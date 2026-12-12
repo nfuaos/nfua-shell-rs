@@ -3,6 +3,7 @@
 use crate::catalog::{apps_dir, Slot};
 use crate::gate;
 use crate::userlayer::ChoiceEntry;
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -211,23 +212,38 @@ pub fn after_change(
 pub fn summary(res: Option<&Value>) -> Option<String> {
     let r = res?;
     if let Some(err) = r.get("error").and_then(Value::as_str) {
-        return Some(format!("Launcher icons: not refreshed ({err})."));
+        return Some(format!(
+            "{} ({err}).",
+            i18n::tr_dyn("Launcher icons: not refreshed")
+        ));
     }
     let n = r.get("changed").and_then(Value::as_u64).unwrap_or(0);
     let is_plan = r.get("plan").and_then(Value::as_bool).unwrap_or(false);
     let mut bits = vec![if n > 0 {
         format!(
-            "Launcher icons: {n} file{} {}",
-            if n == 1 { "" } else { "s" },
-            if is_plan { "would change" } else { "changed" }
+            "{}: {n} {} {}",
+            i18n::tr("Launcher icons"),
+            if n == 1 {
+                i18n::tr("file")
+            } else {
+                i18n::tr("files")
+            },
+            if is_plan {
+                i18n::tr_dyn("would change")
+            } else {
+                i18n::tr_dyn("changed")
+            }
         )
     } else {
-        "Launcher icons: already up to date".to_string()
+        i18n::tr("Launcher icons: already up to date").to_string()
     }];
     match r.get("menu_reload") {
-        Some(Value::Bool(true)) => bits.push("the Start menu was reloaded".to_string()),
-        Some(Value::String(why)) => bits.push(format!("the Start menu was not reloaded ({why})")),
-        _ if is_plan && n > 0 => bits.push("then the Start menu reloads".to_string()),
+        Some(Value::Bool(true)) => bits.push(i18n::tr("the Start menu was reloaded").to_string()),
+        Some(Value::String(why)) => bits.push(format!(
+            "{} ({why})",
+            i18n::tr("the Start menu was not reloaded")
+        )),
+        _ if is_plan && n > 0 => bits.push(i18n::tr("then the Start menu reloads").to_string()),
         _ => {}
     }
     Some(format!("{}.", bits.join("; ")))

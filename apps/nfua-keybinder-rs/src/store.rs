@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zbus::zvariant::OwnedValue;
 
@@ -88,6 +87,16 @@ fn owned_value_to_string(v: &OwnedValue) -> Option<String> {
     None
 }
 
+/// A session bus connection whose method calls give up after 5 s (a hung settings service must
+/// not freeze the window).
+fn session_bus() -> Option<zbus::blocking::Connection> {
+    zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()
+}
+
 /// Native D-Bus `org.xfce.Xfconf.GetAllProperties` via `zbus::blocking`.
 pub fn zbus_xf_all(channel: &str) -> Option<BTreeMap<String, String>> {
     if env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -96,7 +105,7 @@ pub fn zbus_xf_all(channel: &str) -> Option<BTreeMap<String, String>> {
     {
         return None;
     }
-    let conn = zbus::blocking::Connection::session().ok()?;
+    let conn = session_bus()?;
     let reply = conn
         .call_method(
             Some("org.xfce.Xfconf"),
@@ -117,7 +126,7 @@ pub fn zbus_xf_all(channel: &str) -> Option<BTreeMap<String, String>> {
 }
 
 fn zbus_xf_get(path: &str) -> Option<Option<String>> {
-    let conn = zbus::blocking::Connection::session().ok()?;
+    let conn = session_bus()?;
     match conn.call_method(
         Some("org.xfce.Xfconf"),
         "/org/xfce/Xfconf",
@@ -139,7 +148,7 @@ fn zbus_xf_get(path: &str) -> Option<Option<String>> {
 }
 
 fn zbus_xf_set(path: &str, value: &str, typ: &str) -> Option<Result<(), String>> {
-    let conn = zbus::blocking::Connection::session().ok()?;
+    let conn = session_bus()?;
     let val: zbus::zvariant::Value<'_> = if typ == "bool" {
         zbus::zvariant::Value::Bool(value.eq_ignore_ascii_case("true"))
     } else {
@@ -158,7 +167,7 @@ fn zbus_xf_set(path: &str, value: &str, typ: &str) -> Option<Result<(), String>>
 }
 
 fn zbus_xf_remove(path: &str) -> Option<Result<(), String>> {
-    let conn = zbus::blocking::Connection::session().ok()?;
+    let conn = session_bus()?;
     match conn.call_method(
         Some("org.xfce.Xfconf"),
         "/org/xfce/Xfconf",
@@ -173,12 +182,9 @@ fn zbus_xf_remove(path: &str) -> Option<Result<(), String>> {
 
 fn xq(args: &[&str]) -> Result<std::process::Output, String> {
     let exe = names::which_bin("xfconf-query").ok_or_else(|| "xfconf-query is not installed".to_string())?;
-    Command::new(exe)
-        .arg("-c")
-        .arg(CHANNEL)
-        .args(args)
-        .output()
-        .map_err(|e| format!("xfconf-query failed: {e}"))
+    let mut all = vec!["-c".to_string(), CHANNEL.to_string()];
+    all.extend(args.iter().map(|a| a.to_string()));
+    crate::xkbapply::run_cmd(&exe.to_string_lossy(), &all, None)
 }
 
 /// Where shortcut changes go, for the user to read.
@@ -254,17 +260,32 @@ pub fn symbols_dir() -> PathBuf {
     folder().join("xkb")
 }
 
+pub fn forbidden_remap_target(sym: &str) -> bool {
+    let low = sym.to_ascii_lowercase();
+    low.starts_with("xf86_")
+        || matches!(
+            low.as_str(),
+            "terminate_server"
+                | "xf86poweroff"
+                | "xf86sleep"
+                | "xf86suspend"
+                | "xf86hibernate"
+                | "xf86logoff"
+        )
+}
+
 /// A remap entry is safe to write into an XKB symbols file: the key is an XKB key name
 /// (`AC01`, `CAPS`, `LWIN` ...) and the value a plain keysym name (`Menu`, `XF86AudioMute`,
-/// `U0444`, `0x1008ff13`). Anything else (braces, quotes, `;`, spaces) could rewrite other keys
-/// of the keymap, so it is dropped (corrupt `remaps.json`) or refused (imported profile).
+/// `U0444`, `0x1008ff13`). Anything else (braces, quotes, `;`, spaces) or dangerous
+/// server/VT-switch keysyms (`XF86_*`, `Terminate_Server`, power keys) are dropped/refused.
 pub fn valid_remap(key: &str, sym: &str) -> bool {
     let key_ok = !key.is_empty()
         && key.len() <= 16
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'));
     let sym_ok = !sym.is_empty()
         && sym.len() <= 64
-        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !forbidden_remap_target(sym);
     key_ok && sym_ok
 }
 
@@ -323,17 +344,65 @@ pub fn write_remaps(remaps: &BTreeMap<String, String>) -> Result<(), String> {
     let sym_dir = symbols_dir().join("symbols");
     fs::create_dir_all(&sym_dir).map_err(|e| e.to_string())?;
     let rf = remaps_file();
-    let rtmp = rf.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&json!({"format": 1, "remaps": remaps}))
         .map_err(|e| e.to_string())?;
-    fs::write(&rtmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&rtmp, &rf).map_err(|e| e.to_string())?;
-
-    let sf = sym_dir.join("nfua-keybinder");
-    let stmp = sym_dir.join("nfua-keybinder.tmp");
-    fs::write(&stmp, symbols_text(remaps)).map_err(|e| e.to_string())?;
-    fs::rename(&stmp, &sf).map_err(|e| e.to_string())?;
+    write_if_changed(&rf, &body)?;
+    write_if_changed(&sym_dir.join("nfua-keybinder"), &symbols_text(remaps))?;
     Ok(())
+}
+
+/// Durable replace (unique temp file, fsync, rename, folder fsync), skipped when the file already
+/// holds exactly `text`: loading the same remaps again on every keyboard plug-in writes nothing.
+fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
+    if fs::read_to_string(path).is_ok_and(|cur| cur == text) {
+        return Ok(());
+    }
+    durable_write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Replace `path` with `text` so a crash leaves either the old or the new file, never a torn
+/// one: a uniquely named temp file next to it (no clash between two programs), fsync, rename,
+/// folder fsync. An existing file keeps its permissions; symlinked folders are followed.
+pub fn durable_write(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{base}.tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).ok();
+    let res = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        if let Some(m) = mode {
+            f.set_permissions(fs::Permissions::from_mode(m))?;
+        }
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// fsync a folder so a rename or removal inside it survives a power cut.
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 // ------------------------------------------------------------------ autostart
@@ -367,21 +436,21 @@ pub fn read_file(path: &Path) -> Option<String> {
 
 pub fn write_file(path: &Path, text: Option<&str>) -> Result<(), String> {
     match text {
-        None => {
-            match fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
+        None => match fs::remove_file(path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    sync_dir(parent);
+                }
+                Ok(())
             }
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
         Some(content) => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-            fs::write(&tmp, content).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-            Ok(())
+            durable_write(path, content).map_err(|e| e.to_string())
         }
     }
 }

@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.DevMgr1
+Exec=/usr/libexec/nfua/nfua-helperd --service devmgr
+User=root
+SystemdService=nfua-helperd@devmgr.service

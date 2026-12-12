@@ -254,6 +254,11 @@ esac
             .env("NFUA_TASKSCHED_UNIT_DIR", &self.unit_dir)
             .env("NFUA_TASKSCHED_ETC", &self.etc_dir)
             .env("NFUA_TASKSCHED_BUS", "off")
+            .env("NFUA_HARNESS", "parity")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-bus", self.run_dir.display()),
+            )
             .env("NFUA_SHELL_REGION", "en_US:en_US:12")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env_remove("SESSION_MANAGER")

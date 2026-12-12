@@ -1,30 +1,53 @@
 <div align="center">
 
-# NFUA OS Pure-Rust Desktop Stack (`nfua-shell-rs`)
+# NFUA OS Desktop Stack (`nfua-shell-rs`)
 
-**100% Xfce-free, zero-Qt, zero-GTK, zero-Electron X11 desktop environment written from scratch in Pure Rust.**  
-Native window manager (`nfua-wm`) · Session supervisor (`nfua-sessiond`) · Root Polkit daemon (`nfua-helperd`) · 86 built-in desktop &amp; system apps compiled into one **~45 MB** LTO multicall binary.
+**The whole NFUA OS desktop, written from scratch in Rust: no compositor, no Qt, no GTK, no Electron.**
+Window manager, display manager, session supervisor, installer, CPU scheduler and 89 built-in apps, with the apps in one **~76 MB** multicall binary.
 
-[![NFUA OS](https://img.shields.io/badge/NFUA%20OS-26.04%20Beta%203.3-0ea5e9?style=flat-square)](https://nfuaos.org)
-[![Pure Rust](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28X11%29-f97316?style=flat-square)](https://nfuaos.org/inside)
-[![Idle RAM](https://img.shields.io/badge/idle%20RAM-0.69%20GB%20%2879.5%20MB%20shell%20PSS%29-22c55e?style=flat-square)](https://nfuaos.org/patches#beta-3.3)
+[![NFUA OS](https://img.shields.io/badge/NFUA%20OS-26.04%20Beta%209.0-0ea5e9?style=flat-square)](https://nfuaos.org)
+[![Apps](https://img.shields.io/badge/built--in%20apps-89-f97316?style=flat-square)](https://nfuaos.org/inside)
+[![Tests](https://img.shields.io/badge/tests-7%2C040-22c55e?style=flat-square)](#build-test--benchmark)
 [![License](https://img.shields.io/badge/license-The%20Unlicense-64748b?style=flat-square)](LICENSE)
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.3 Patch Notes](https://nfuaos.org/patches#beta-3.3)** · **[Main Distro Repo](https://github.com/nfuaos/nfua-os)** · **[Discord](https://nfuaos.org/discord)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[All 89 Apps](https://nfuaos.org/inside)** · **[Beta 9.0 Patch Notes](https://nfuaos.org/patches#beta-9.0)** · **[Main Distro Repo](https://github.com/nfuaos/nfua-os)** · **[Discord](https://nfuaos.org/discord)**
 
 </div>
 
 ---
 
+## At a Glance
+
+| | Count (measured 2026-12-12) |
+| :--- | :--- |
+| Workspace crates | **101** (92 apps + 9 shared libraries) |
+| Apps inside `nfua-shell-bin` | **89** |
+| Rust code | **1,735,508** lines in **1,450** files (blank and comment lines not counted) |
+| Tests | **7,040** in `cargo test --workspace` (plus 33 ignored) |
+
 ## Engineering Highlights
 
 | Component | Architecture | Verified Result |
 | :--- | :--- | :--- |
-| **`nfua-shell-bin` (~45 MB)** | Single LTO-stripped Rust multicall binary (`tiny-skia` + AVX2 SIMD + FreeType + MIT-SHM + `x11rb`) | **79.5 MB True PSS** across all 23 shell daemons · **15–29 ms** cold app launches |
-| **`nfua-wm` (~1.9 MB)** | Pure-Rust uncomposited reparenting X11 WM with ICCCM/EWMH, magnetic snapping &amp; borderless fullscreen layer | **Real hardware fullscreen** (direct GPU scanout/page-flipping, zero compositor latency) |
+| **`nfua-shell-bin` (~76 MB)** | Single LTO-stripped Rust multicall binary (`tiny-skia` + AVX2 SIMD + FreeType + MIT-SHM + `x11rb`) | **79.5 MB True PSS** across all 23 shell daemons · **15–29 ms** cold app launches |
+| **`nfua-wm` (~1.9 MB)** | Uncomposited reparenting X11 WM with ICCCM/EWMH, magnetic snapping &amp; borderless fullscreen layer | **Real hardware fullscreen** (direct GPU scanout/page-flipping, zero compositor latency) |
 | **`nfua-sessiond` (~1.0 MB)** | Single `poll(2)` session supervisor, XSETTINGS manager &amp; raw XInput2 global hotkeys | **0.00 idle wakeups/s** · fullscreen-proof `Ctrl+Alt+Del` &amp; Laptop Fn keys |
 | **`nfua-helperd` (~2.6 MB)** | 11/11 Polkit-gated D-Bus root helpers (including `ChargeLimit1` Laptop Command Center) | Multi-vendor fan curves, RAPL PL1 unlock, charge limits, `i915.enable_psr=0`, Btrfs restore |
 | **Live Wallpapers** | Pipelined MIT-SHM 4K renderer + `AdaptiveFps` (CPU-time gated) | **144 Hz in 4K** (`~3.8 ms/frame`), auto-pauses in fullscreen games and on battery |
+
+## New Since Beta 3.3
+
+- `apps/nfua-dm-rs/` + `apps/nfua-greeter-rs/` — native display manager and login screen (autologin, keypad in every layout, crash fallback).
+- `apps/nfua-setup-rs/` — OS installer: disk probe, install plan validator, streaming install engine and CLI.
+- `apps/nfua-bootctl-rs/`, `apps/nfua-splash-rs/`, `crates/nfua-bootlogo/`, `crates/nfua-btrfs-rs/`, `data/fastboot/` — boot manager (UKI builder, Secure Boot router, boot counting), boot logo and Btrfs boot environments.
+- `apps/nfua-sched-rs/` + `crates/nfua-bpf/` — `sched_ext` gaming scheduler: games on their own core group, background work on the other.
+- `apps/nfua-dispatcher-rs/` — moves game and background processes between CPU core groups on the fly.
+- `apps/nfua-hud-rs/`, `apps/nfua-hud-settings-rs/`, `apps/nfua-capture-d/`, `crates/nfua-capture-proto/`, `crates/nfua-mux/` — in-game HUD layer, GPU-encoded Instant Replay, recording and screenshots (MP4 / MKV).
+- `apps/nfua-latency-probe-rs/` + `crates/nfua-probe-core/` — input polling and frame-skip proof tool (plus a portable build for other systems in `apps/nfua-latency-probe-win/`).
+- `apps/nfua-archive-rs/`, `apps/nfua-arcworker-rs/`, `crates/nfua-archive-core/` — archive viewer with a sandboxed extraction worker.
+- `apps/nfua-potato-rs/` — low-spec mode for old hardware.
+- `crates/nfua-ui/` — shared UI kit for the Modern look.
+- `data/locales/` — 22 offline language packs.
 
 ## Workspace Layout
 
@@ -36,12 +59,12 @@ Native window manager (`nfua-wm`) · Session supervisor (`nfua-sessiond`) · Roo
   - `inotify`: Pure-`libc` non-blocking Linux `inotify` directory watcher for single-threaded `poll(2)` loops.
   - `ipc`: Single-instance `flock` + OFD holder mark (`lock_pid`), non-blocking Unix domain socket line server/client (`PING`->`PONG`, `SO_PEERCRED`, >107-byte path reachability).
   - `cli`: Reusable key table (`Bool`, `Int`, `Num`, `Word`, `Text`, `Names`, `ReadOnly`, `Action`), `--status`, `--get`, `--set`, `--keys [--json]`, and daemon `serve_hook`.
-  - `x11`: Pure-Rust `x11rb` helpers (`app_scale`, `compositor_running`, `_NET_WORKAREA`, RandR primary monitor) plus compile-time leak-proof RAII `KeyboardGrabGuard` / `PointerGrabGuard` implementing `Drop`.
+  - `x11`: `x11rb` helpers (`app_scale`, `compositor_running`, `_NET_WORKAREA`, RandR primary monitor) plus compile-time leak-proof RAII `KeyboardGrabGuard` / `PointerGrabGuard` implementing `Drop`.
   - `lockwatch`: Fail-closed session lock state detection (gated test override, verified live lockscreen PID markers, bounded logind `LockedHint` check with zero leaked subprocesses).
   - `protected`: Shell-wide critical/session process classifier matching `nfua_common/data/protected.txt` (PID 1, kernel threads, 15-byte `comm` & script-folder checks).
   - `text` *(Phase 0.5)*: Dual-mode FreeType + Fontconfig text engine (`dlopen("libfreetype.so.6")` + `dlopen("libfontconfig.so.1")`, zero `fontdb`/C-build deps) honoring `fonts.json` (`HardPixel` 0-grey-pixel 1-bit monochrome vs `Smooth` `FT_LOAD_TARGET_LIGHT` hintslight AA), NFUA font roles, physical-pixel HiDPI layout, Ukrainian Cyrillic fallback, and a 512-entry LRU glyph cache.
   - `shm_surface` *(Phase 0.5)*: Reusable 24-bit TrueColor X11 MIT-SHM backbuffer (`ShmSurface` with immediate `IPC_RMID`, chunked `PutImage` fallback, instant `release()` on hide), layout-independent `PhysicalKeys` (XKB group-0 keysyms for US + Ukrainian), and strict HiDPI `detect_scale_strict`.
-  - `icon_loader` *(Stage C)*: Fast cached PNG + SVG icon loader resolving explicit paths, `icons.json` slots, `.desktop` `Icon=` entries, XDG icon themes, and smart aliases via bilinear premultiplied PNG scaling + pure-Rust `resvg` (`default-features = false`, zero `fontdb` bloat).
+  - `icon_loader` *(Stage C)*: Fast cached PNG + SVG icon loader resolving explicit paths, `icons.json` slots, `.desktop` `Icon=` entries, XDG icon themes, and smart aliases via bilinear premultiplied PNG scaling + `resvg` (`default-features = false`, zero `fontdb` bloat).
   - `context_menu` *(Stage 8B)*: Shared native X11 override-redirect right-click popup menu (`< 1 ms` open, drops SHM on close, Dark/Light theme, 200% HiDPI FreeType, icons, check/radio marks, nested `▸` submenus, keyboard nav, click-outside dismiss, RAII grab-leak-proof) wired into Desktop, Taskbar (including Win+X Power Menu), Start Menu, Explorer, and Terminal.
 - `apps/nfua-osd-rs/` — Pilot #1 drop-in Volume, Brightness, Media & System OSD (`x11rb` + `tiny-skia` + `swash` + lazy `zbus`, zero Qt/GTK/C++ runtime bloat, single-threaded `poll(2)` loop with zero idle wakeups):
   - Live MPRIS D-Bus discovery/metadata/transport controls (`media prev|play|next|stop|pause`) + `$NFUA_OSD_MEDIA_STUB`.
@@ -84,13 +107,13 @@ Native window manager (`nfua-wm`) · Session supervisor (`nfua-sessiond`) · Roo
   - `nfua-phonelink-rs`: Native `zbus` `io.github.nfuaos.PhoneLink` + loopback TCP pairing/clipboard/notify daemon (**3.33 MB** RSS / **1.36 MB** PSS).
 - `apps/nfua-explorer-rs/` — Stage 8B native File Explorer (**2.13 MB**, `opt-level = 3`, **0.00 MB** on-demand idle or **4.16 MB** optional `--daemon`, **10.79 ms** 10,000-file load, **26.09 MB** active RSS vs Python `163 MB`): multi-tab, Quick Access, live This PC `/proc/mounts` + `statvfs` drive bars, Details & Large Icons views, Trash, 1-click `.AppImage` Allow & Run, Properties modal, threaded Copy/Move progress overlay, `inotify` auto-refresh, and shared right-click `context_menu`.
 - `apps/nfua-settings-rs/` — Stage 9 native Settings + Iconic Classic Control Panel > System (`--classic-system` / `--control-panel`, **1.98 MB**, `opt-level = 3`, **0.00 MB** idle, **25.96 MB** active RSS vs Python `148 MB`, **34.26 ms** cold open): all 12 Settings pages, Live Wallpapers Phase 2 controls, About w/ strict 90° 3×3 logo, NFUA Performance Index ELO Card, and **11.11 ms p50** native `mmap` + 8-way parallel `libc::memchr` Update & Security scanner (**67.3× faster** than `apt list --upgradable`!).
-- `apps/nfua-terminal-rs/` — Stage 10 pure-Rust Terminal Emulator (**1.94 MB**, `opt-level = 3`, zero GTK / zero VTE, **0.00 MB** idle, **19.80 MB** active RSS / **7.59 MB** PSS vs Python GTK3/VTE `124.25 / 44.31 MB`, **19.94 ms** cold open, **1.17 ms** full-screen 200% HiDPI redraw, **65.31 ms** live PTY `seq 1 100000`): `libc::openpty` + VT100/ANSI/xterm-256/24-bit TrueColor + alt-screen + multi-tab + `Noto Mono` dual-mode FreeType + Ukrainian Cyrillic (`є і ї ґ`) + 10k scrollback + selection + `context_menu` + R26 local `~/.bash_history`/`$PATH` inline ghost-text autocomplete (auto-suppressed on password prompts).
+- `apps/nfua-terminal-rs/` — Stage 10 Terminal Emulator (**1.94 MB**, `opt-level = 3`, zero GTK / zero VTE, **0.00 MB** idle, **19.80 MB** active RSS / **7.59 MB** PSS vs Python GTK3/VTE `124.25 / 44.31 MB`, **19.94 ms** cold open, **1.17 ms** full-screen 200% HiDPI redraw, **65.31 ms** live PTY `seq 1 100000`): `libc::openpty` + VT100/ANSI/xterm-256/24-bit TrueColor + alt-screen + multi-tab + `Noto Mono` dual-mode FreeType + Ukrainian Cyrillic (`є і ї ґ`) + 10k scrollback + selection + `context_menu` + R26 local `~/.bash_history`/`$PATH` inline ghost-text autocomplete (auto-suppressed on password prompts).
 - `apps/nfua-filedialog-rs/`, `apps/nfua-run-rs/`, `apps/nfua-notepad-rs/`, `apps/nfua-calc-rs/` — Pilot #11 Reflex & Portal Pack (all **0.00 MB** idle): native `zbus` `xdg-desktop-portal` FileChooser + CLI, classic `Win+R` Run dialog w/ PATH autocomplete, multi-tab Cyrillic Notepad w/ Find/Replace & undo/redo, and Standard/Scientific/Programmer Calculator w/ History tape.
 - `apps/nfua-overlay-rs/`, `apps/nfua-gamemode-rs/`, `apps/nfua-games-rs/` — Pilot #12 Gaming Flagship Pack: zero-overhead `Alt+Z` gaming overlay (**2.56 MB** hidden RSS / **0.71 MB** PSS), **1.13 ms** Game Mode controller, and native Steam VDF/ACF + Heroic + Lutris Game Library w/ real Steam cover art, R22 random picker, and R23 1-click Apply & Play banner.
   - Instant Replay (`src/replay.rs`): `gpu-screen-recorder` buffer encoded on the graphics card (NVENC / VAAPI, no frame readback, no processor fallback), settings `replay.{enabled,seconds,fps,quality,audio,dir,target}`, `--replay-start|stop|toggle|save [S]|status [--json]`, socket `REPLAY on|off|toggle|save [S]|status|reload`.
 - `apps/nfua-install-rs/`, `apps/nfua-greeter-rs/` — Pilot #13 App Store & Boot-to-Login Pack: zero-copy `mmap` dpkg/Flatpak App Store (**2,568** pkgs scanned in **1.35 ms**, Craft Early Alpha / Gaming / Browsers / Essentials catalog) and native LightDM Login Greeter w/ blurred wallpaper, clock/date, and strict 90° cyan+gold 3×3 NFUA emblem.
 - `apps/nfua-paint-rs/`, `apps/nfua-clock-rs/`, `apps/nfua-sticky-rs/`, `apps/nfua-sound-rs/` — Pilot #14 Creative & Desk Pack (all **0.00 MB** idle): 9-tool raster Paint w/ BFS flood fill & PNG/JPEG roundtrip, Pomodoro/Timer/Stopwatch/World Clock/Alarms, coloured Desktop Sticky Notes w/ atomic JSON auto-save, and `mmsys.cpl` Sound dialog.
-- `apps/nfua-wm-rs/` — `nfua-wm` (Milestone 1): pure-Rust uncomposited reparenting X11 window manager. ICCCM `WM_S0` takeover (`--replace`) and clean release of every client on exit (save-set protects them on a crash), EWMH root/window properties, dock struts, RandR monitors, pure stacking rules (`stack.rs`), server-side frames whose title strip is a self-repainting background pixmap, click / sloppy focus, interactive move & resize. Frame synchronization (`framesync.rs`): `_NET_WM_FRAME_DRAWN` / `_NET_WM_FRAME_TIMINGS` go to **every** window with an extended sync counter, menus and embedded ones too, because toolkits stop drawing until they arrive. Selectively composited windows (`composite.rs`) show finished frames only, at the vertical blank through the Present extension (`--status`: `"vblank": true`). Ctrl+Alt+Del always opens the security screen, whatever the settings and hotkeys say, unless root creates `/etc/nfua/allow-rebind-cad`. Settings: `~/.config/nfua/wm/config.json` (`nfua-wm --keys`). Tests: `cargo test -p nfua-wm-rs` (unit + real hidden Xvfb `:252` and up).
+- `apps/nfua-wm-rs/` — `nfua-wm` (Milestone 1): uncomposited reparenting X11 window manager. ICCCM `WM_S0` takeover (`--replace`) and clean release of every client on exit (save-set protects them on a crash), EWMH root/window properties, dock struts, RandR monitors, pure stacking rules (`stack.rs`), server-side frames whose title strip is a self-repainting background pixmap, click / sloppy focus, interactive move & resize. Frame synchronization (`framesync.rs`): `_NET_WM_FRAME_DRAWN` / `_NET_WM_FRAME_TIMINGS` go to **every** window with an extended sync counter, menus and embedded ones too, because toolkits stop drawing until they arrive. Selectively composited windows (`composite.rs`) show finished frames only, at the vertical blank through the Present extension (`--status`: `"vblank": true`). Ctrl+Alt+Del always opens the security screen, whatever the settings and hotkeys say, unless root creates `/etc/nfua/allow-rebind-cad`. Settings: `~/.config/nfua/wm/config.json` (`nfua-wm --keys`). Tests: `cargo test -p nfua-wm-rs` (unit + real hidden Xvfb `:252` and up).
 - `apps/nfua-session-rs/` — `nfua-sessiond`, session supervisor + XSETTINGS manager + global hotkeys in one `poll(2)` loop:
   - `--start` runs the window manager, the shell services (crash back-off) and XDG autostart; `--xsettings-only [--replace]` only publishes XSETTINGS and `RESOURCE_MANAGER`.
   - Settings in `~/.config/nfua/session/config.json` (`--keys`), hotkeys in `hotkeys.json` next to it (`"raw": true` also works while a fullscreen program holds the keyboard; volume, lock, Task Manager and the other system keys always do); old shortcut files are imported once or with `--import-shortcuts FILE`.

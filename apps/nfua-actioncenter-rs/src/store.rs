@@ -6,9 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,43 @@ use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
 
 pub const MAX_ENTRIES: usize = 300;
+pub const MAX_APP_CHARS: usize = 128;
+pub const MAX_ICON_CHARS: usize = 512;
+pub const MAX_SUMMARY_CHARS: usize = 500;
+pub const MAX_BODY_CHARS: usize = 4000;
+pub const MAX_ACTIONS: usize = 8;
+pub const MAX_ACTION_CHARS: usize = 128;
+
+fn is_unsafe_display_char(c: char, allow_newline: bool) -> bool {
+    // Strip NUL, C0 controls (except \n/\t when allowed), DEL, C1 controls, and Unicode BiDi
+    // override/isolate characters that spoof notification text direction.
+    if c == '\0' {
+        return true;
+    }
+    if c.is_control() {
+        if allow_newline && (c == '\n' || c == '\t') {
+            return false;
+        }
+        return true;
+    }
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub fn trim_clean(s: &str, max_chars: usize, strip_outer_ws: bool) -> String {
+    let base = if strip_outer_ws { s.trim() } else { s };
+    let allow_nl = !strip_outer_ws;
+    base.chars()
+        .filter(|c| !is_unsafe_display_char(*c, allow_nl))
+        .take(max_chars)
+        .collect()
+}
 
 pub fn now_unix() -> f64 {
     SystemTime::now()
@@ -47,7 +84,7 @@ pub fn plain(text: &str, markup: bool) -> String {
     } else {
         slice
     };
-    s.retain(|c| c != '\0');
+    s.retain(|c| !is_unsafe_display_char(c, true));
     s.trim().to_string()
 }
 
@@ -136,7 +173,7 @@ pub fn links(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_url = |cand: &str| {
         let u = unescape_html(cand);
-        let u = u.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'));
+        let u = u.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
         if (u.starts_with("http://") || u.starts_with("https://"))
             && u.len() < 2048
             && !out.iter().any(|x| x == u)
@@ -231,14 +268,12 @@ impl Entry {
     pub fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         let uid = obj.get("uid")?.as_u64()?;
-        let get_s = |k: &str| {
-            obj.get(k)
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string()
+        let get_s = |k: &str, max_c: usize, trim_ws: bool| {
+            let raw = obj.get(k).and_then(|x| x.as_str()).unwrap_or("");
+            trim_clean(raw, max_c, trim_ws)
         };
-        let app = get_s("app");
-        let mut key = get_s("key");
+        let app = get_s("app", MAX_APP_CHARS, true);
+        let mut key = get_s("key", MAX_APP_CHARS, true);
         if key.is_empty() {
             key = if app.is_empty() {
                 "Notifications".into()
@@ -246,7 +281,7 @@ impl Entry {
                 app.clone()
             };
         }
-        let mut image = get_s("image");
+        let mut image = get_s("image", MAX_APP_CHARS, true);
         if image.contains('/') || image.starts_with('.') {
             image.clear();
         }
@@ -258,14 +293,18 @@ impl Entry {
                     .filter_map(|item| {
                         let a = item.as_array()?;
                         if a.len() == 2 {
-                            Some((
-                                a[0].as_str()?.to_string(),
-                                a[1].as_str()?.to_string(),
-                            ))
+                            let k = trim_clean(a[0].as_str()?, MAX_ACTION_CHARS, true);
+                            let lbl = trim_clean(a[1].as_str()?, MAX_ACTION_CHARS, true);
+                            if k.is_empty() {
+                                None
+                            } else {
+                                Some((k, lbl))
+                            }
                         } else {
                             None
                         }
                     })
+                    .take(MAX_ACTIONS)
                     .collect()
             })
             .unwrap_or_default();
@@ -296,17 +335,17 @@ impl Entry {
         Some(Self {
             uid,
             nid: obj.get("nid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-            owner: get_s("owner"),
+            owner: get_s("owner", MAX_APP_CHARS, true),
             key,
             app,
-            desktop: get_s("desktop"),
-            icon: get_s("icon"),
-            summary: get_s("summary"),
-            body: get_s("body"),
+            desktop: get_s("desktop", MAX_APP_CHARS, true),
+            icon: get_s("icon", MAX_ICON_CHARS, true),
+            summary: get_s("summary", MAX_SUMMARY_CHARS, false),
+            body: get_s("body", MAX_BODY_CHARS, false),
             actions,
             time: obj.get("time").and_then(|x| x.as_f64()).unwrap_or(0.0),
             image,
-            image_icon: get_s("image_icon"),
+            image_icon: get_s("image_icon", MAX_ICON_CHARS, true),
             urgency: obj.get("urgency").and_then(|x| x.as_u64()).unwrap_or(1) as u8,
             pid: obj.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             resident: obj.get("resident").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -388,7 +427,14 @@ impl Store {
             "entries": entries_val,
         });
         let tmp = self.path.join(format!(".history.{}.tmp", std::process::id()));
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
         f.write_all(&bytes).map_err(|e| e.to_string())?;
         let _ = f.sync_all();
@@ -438,6 +484,22 @@ impl Store {
     }
 
     pub fn add(&mut self, mut e: Entry, replaces_nid: u32) -> Entry {
+        e.owner = trim_clean(&e.owner, MAX_APP_CHARS, true);
+        e.app = trim_clean(&e.app, MAX_APP_CHARS, true);
+        e.key = trim_clean(&e.key, MAX_APP_CHARS, true);
+        e.desktop = trim_clean(&e.desktop, MAX_APP_CHARS, true);
+        e.icon = trim_clean(&e.icon, MAX_ICON_CHARS, true);
+        e.summary = trim_clean(&e.summary, MAX_SUMMARY_CHARS, false);
+        e.body = trim_clean(&e.body, MAX_BODY_CHARS, false);
+        e.image_icon = trim_clean(&e.image_icon, MAX_ICON_CHARS, true);
+        e.actions.truncate(MAX_ACTIONS);
+        if e.key.is_empty() {
+            e.key = if e.app.is_empty() {
+                "Notifications".into()
+            } else {
+                e.app.clone()
+            };
+        }
         if replaces_nid != 0 {
             if let Some(pos) = self
                 .entries
@@ -687,8 +749,8 @@ where
         };
 
         let mut keys: HashMap<String, Vec<usize>> = HashMap::new();
-        for j in (i + 1)..end {
-            let s = lines[j].trim();
+        for (j, line) in lines.iter().enumerate().take(end).skip(i + 1) {
+            let s = line.trim();
             if s.starts_with('#') || s.starts_with(';') {
                 continue;
             }
@@ -774,7 +836,16 @@ pub fn prune_notifyrc_file(path: &std::path::Path) -> Option<NotifyrcPruneReport
         let _ = fs::copy(path, &bak);
     }
     let tmp = path.with_extension("prune.tmp");
-    if fs::write(&tmp, &new_text).is_ok() && fs::rename(&tmp, path).is_ok() {
+    let wrote = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(new_text.as_bytes()))
+        .is_ok();
+    if wrote && fs::rename(&tmp, path).is_ok() {
         Some(rep)
     } else {
         let _ = fs::remove_file(&tmp);
@@ -855,5 +926,20 @@ mod tests {
             let _ = links(s);
         }
         assert_eq!(unescape_html("&lt;ї&gt;"), "<ї>");
+    }
+
+    #[test]
+    fn trim_clean_and_plain_strip_bidi_and_control_chars() {
+        let hostile = "hello\u{202E}fdp.exe\x1b[31m\u{0085}\u{2066}world\x07\nline2";
+        let cleaned_inline = trim_clean(hostile, 256, true);
+        assert!(!cleaned_inline.contains('\u{202E}'));
+        assert!(!cleaned_inline.contains('\u{2066}'));
+        assert!(!cleaned_inline.contains('\x1b'));
+        assert!(!cleaned_inline.contains('\u{0085}'));
+        assert!(!cleaned_inline.contains('\x07'));
+        assert!(!cleaned_inline.contains('\n'));
+
+        let cleaned_body = plain("<b>safe</b>\u{202E}spoof\x1b[1m\nnext", true);
+        assert_eq!(cleaned_body, "safespoof[1m\nnext");
     }
 }

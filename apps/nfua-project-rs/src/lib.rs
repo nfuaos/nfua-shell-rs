@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -47,11 +48,11 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
 use crate::guard_modal::{run_keep_or_revert_modal, GuardDecision};
-use crate::keymap::LayoutKeys;
+use crate::keymap::{digit_choice, grid_step, GridDir, LayoutKeys};
 use crate::render::{render_flyout, HitRegions, HoverTarget, RenderState, PANEL_W};
 use crate::topology::{
-    apply_choice, apply_rate, build_snapshot, choice_title, detect_backend, query_outputs,
-    ApplyOutcome, OutputInfo, TopologySnapshot, CHOICES,
+    apply_choice, apply_rate, badge_line, build_snapshot, choice_title, detect_backend,
+    monitor_badges, query_outputs, ApplyOutcome, OutputInfo, TopologySnapshot, CHOICES,
 };
 
 const APP: &str = "nfua-settings-project";
@@ -106,12 +107,6 @@ fn state_path() -> PathBuf {
         .join("nfua")
         .join("settings")
         .join("project.json")
-}
-
-fn settings_config_dir() -> PathBuf {
-    paths::xdg_base(XdgKind::Config)
-        .join("nfua")
-        .join("settings")
 }
 
 fn key_table() -> KeyTable {
@@ -315,6 +310,7 @@ fn loop_timeout_ms(hotplug_left: Option<Duration>, need_grab_retry: bool, client
 
 struct LaunchOpts {
     resident: bool,
+    theme: Option<ThemeMode>,
     dry_run: bool,
     shot: Option<PathBuf>,
     test_sock: Option<PathBuf>,
@@ -350,6 +346,7 @@ fn apply_topology_update(
 
 fn run_app(opts: LaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
     install_signals();
 
     if opts.dry_run {
@@ -443,7 +440,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
     let mut message_is_err = false;
     let mut last_result = String::new();
     let mut open_ms: f64 = 0.0;
-    let mut theme_override: Option<ThemeMode> = None;
+    let mut theme_override: Option<ThemeMode> = opts.theme;
 
     // Lazy TextEngine + lazy ShmSurface so hidden idle RSS stays < 5 MB!
     let mut text_engine: Option<TextEngine> = None;
@@ -453,6 +450,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
     let mut ptr_grab: Option<PointerGrabGuard<'_, RustConnection>> = None;
     let mut panel_w_cur: i32 = 1;
     let mut panel_h_cur: i32 = 1;
+    let mut panel_xy_cur: (i32, i32) = (0, 0);
 
     let wake = WakePipe::new();
     if let Some(ref w) = wake {
@@ -480,13 +478,15 @@ fn run_app(opts: LaunchOpts) -> i32 {
             });
     };
 
-    // Watch theme/fonts + settings/project.json for live changes
-    let mut watch_dirs = vec![paths::shell_config_dir()];
-    let sdir = settings_config_dir();
-    if sdir.is_dir() {
-        watch_dirs.push(sdir);
-    }
-    let mut watcher = FileWatcher::new(&watch_dirs).ok();
+    // Watch theme/fonts + locale.json + settings/project.json for live changes
+    let locale_file = i18n::locale_file();
+    let watch_files = vec![
+        theme::theme_file(),
+        theme::fonts_file(),
+        locale_file.clone(),
+        state_path(),
+    ];
+    let mut watcher = FileWatcher::new(&watch_files).ok();
 
     let current_theme_eff = |ov: Option<ThemeMode>| -> ThemeSnapshot {
         let mut th = theme::current_theme();
@@ -520,6 +520,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     snap: &TopologySnapshot,
                     selected: usize,
                     hovered: HoverTarget,
+                    pressed: HoverTarget,
                     message: &str,
                     message_is_err: bool,
                     theme_ov: Option<ThemeMode>|
@@ -538,6 +539,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                 snap,
                 selected,
                 hovered,
+                pressed,
                 busy: false,
                 message,
                 message_is_err,
@@ -585,6 +587,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                        open_ms: &mut f64,
                        panel_w_cur: &mut i32,
                        panel_h_cur: &mut i32,
+                       panel_xy_cur: &mut (i32, i32),
                        theme_ov: Option<ThemeMode>,
                        acquire_grabs: bool|
      -> (
@@ -608,6 +611,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
         let (px, py, pw, ph) = compute_panel_rect(&conn, screen_num, scale);
         *panel_w_cur = pw as i32;
         *panel_h_cur = ph as i32;
+        *panel_xy_cur = (px, py);
 
         surface.ensure_size(&conn, pw, ph);
         *hits = do_paint(
@@ -616,6 +620,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
             snap,
             *selected,
             *hovered,
+            *pressed_target,
             message,
             *message_is_err,
             theme_ov,
@@ -676,6 +681,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
             &mut open_ms,
             &mut panel_w_cur,
             &mut panel_h_cur,
+            &mut panel_xy_cur,
             theme_override,
             need_grabs,
         );
@@ -705,6 +711,8 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     "displays": snap.outs.len(),
                     "rates": snap.rates,
                     "current_rate": snap.current_rate,
+                    "monitors": badge_line(&monitor_badges(&snap.outs)),
+                    "theme": current_theme_eff(theme_override).apps_mode.as_str(),
                 })
             );
             hide_flyout(
@@ -791,22 +799,34 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     let super_mod = e.state.contains(KeyButMask::MOD4);
                     let one_display = snap.outs.len() < 2;
 
+                    let arrow = match ks {
+                        XK_LEFT => Some(GridDir::Left),
+                        XK_RIGHT => Some(GridDir::Right),
+                        XK_UP => Some(GridDir::Up),
+                        XK_DOWN => Some(GridDir::Down),
+                        _ => None,
+                    };
                     if ks == XK_ESCAPE {
                         dismiss_req = true;
-                    } else if ks == XK_DOWN
-                        || ks == XK_RIGHT
-                        || (ks == XK_TAB && !shift)
+                    } else if let Some(idx) = digit_choice(ks).filter(|_| !super_mod) {
+                        // 1-key pick: digits 1..4 (layout-independent group 0) apply at once.
+                        if !one_display {
+                            selected = idx;
+                            apply_choice_req = Some(idx);
+                        }
+                    } else if let Some(dir) = arrow {
+                        if !one_display {
+                            selected = grid_step(selected, dir);
+                            need_repaint = true;
+                        }
+                    } else if (ks == XK_TAB && !shift)
                         || (super_mod && lkeys.is_letter(e.detail, XK_LOWER_P))
                     {
                         if !one_display {
                             selected = (selected + 1) % CHOICES.len();
                             need_repaint = true;
                         }
-                    } else if ks == XK_UP
-                        || ks == XK_LEFT
-                        || ks == XK_ISO_LEFT_TAB
-                        || (ks == XK_TAB && shift)
-                    {
+                    } else if ks == XK_ISO_LEFT_TAB || (ks == XK_TAB && shift) {
                         if !one_display {
                             selected = (selected + CHOICES.len() - 1) % CHOICES.len();
                             need_repaint = true;
@@ -828,6 +848,8 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     } else if e.detail == 1 {
                         let tiles_enabled = snap.outs.len() >= 2;
                         pressed_target = hits.hit_test(mx, my, tiles_enabled, false);
+                        hovered = pressed_target;
+                        need_repaint = true;
                     }
                 }
                 Event::ButtonRelease(e) if visible && e.detail == 1 => {
@@ -854,6 +876,9 @@ fn run_app(opts: LaunchOpts) -> i32 {
                             HoverTarget::DisplaySettings => open_settings_req = true,
                             HoverTarget::None => {}
                         }
+                    }
+                    if pressed_target != HoverTarget::None {
+                        need_repaint = true;
                     }
                     pressed_target = HoverTarget::None;
                 }
@@ -927,6 +952,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                                 &mut open_ms,
                                 &mut panel_w_cur,
                                 &mut panel_h_cur,
+                                &mut panel_xy_cur,
                                 theme_override,
                                 true,
                             );
@@ -1045,7 +1071,11 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     );
                     let kept = if let Some(secs) = guard_timeout_secs(test_mode, dry_run) {
                         let th = current_theme_eff(theme_override);
-                        let summary = format!("Layout changed to {}", choice_title(choice));
+                        let summary = if i18n::current_locale() == "en" {
+                            format!("Layout changed to {}", choice_title(choice))
+                        } else {
+                            format!("{}: {}", i18n::tr("Display"), choice_title(choice))
+                        };
                         let (dec, rev_err) = run_keep_or_revert_modal(
                             &conn,
                             screen_num,
@@ -1130,7 +1160,11 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     );
                     let kept = if let Some(secs) = guard_timeout_secs(test_mode, dry_run) {
                         let th = current_theme_eff(theme_override);
-                        let summary = format!("Refresh rate changed to {hz} Hz");
+                        let summary = if i18n::current_locale() == "en" {
+                            format!("Refresh rate changed to {hz} Hz")
+                        } else {
+                            format!("{}: {hz} Hz", i18n::tr("Refresh rate"))
+                        };
                         let (dec, rev_err) = run_keep_or_revert_modal(
                             &conn,
                             screen_num,
@@ -1228,6 +1262,19 @@ fn run_app(opts: LaunchOpts) -> i32 {
                         st.insert("current_rate".into(), json!(snap.current_rate));
                         st.insert("backend".into(), json!(detect_backend().as_str()));
                         st.insert("open_ms".into(), json!(open_ms));
+                        st.insert("monitors".into(), json!(badge_line(&monitor_badges(&snap.outs))));
+                        let root_rect = |r: &crate::render::HitRect| {
+                            json!([panel_xy_cur.0 + r.x, panel_xy_cur.1 + r.y, r.w, r.h])
+                        };
+                        st.insert(
+                            "tile_rects".into(),
+                            json!(hits.tiles.iter().map(root_rect).collect::<Vec<_>>()),
+                        );
+                        st.insert(
+                            "rate_rects".into(),
+                            json!(hits.rates.iter().map(|(_, r)| root_rect(r)).collect::<Vec<_>>()),
+                        );
+                        st.insert("detect_rect".into(), json!(hits.detect.as_ref().map(root_rect)));
                         st.insert(
                             "shm_bytes".into(),
                             json!(surface.width() * surface.height() * 4),
@@ -1244,6 +1291,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                 match verb.as_str() {
                     "PING" => Some("PONG".into()),
                     "SHOW" | "PROJECT" => {
+                        let _ = i18n::reload_active_locale();
                         if visible {
                             if snap.outs.len() >= 2 {
                                 selected = (selected + 1) % CHOICES.len();
@@ -1266,6 +1314,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                                 &mut open_ms,
                                 &mut panel_w_cur,
                                 &mut panel_h_cur,
+                                &mut panel_xy_cur,
                                 theme_override,
                                 true,
                             );
@@ -1276,6 +1325,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                         Some("OK".into())
                     }
                     "TOGGLE" => {
+                        let _ = i18n::reload_active_locale();
                         if visible {
                             hide_flyout(
                                 &conn,
@@ -1304,6 +1354,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                                 &mut open_ms,
                                 &mut panel_w_cur,
                                 &mut panel_h_cur,
+                                &mut panel_xy_cur,
                                 theme_override,
                                 true,
                             );
@@ -1365,6 +1416,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                                 &snap,
                                 selected,
                                 hovered,
+                                pressed_target,
                                 &message,
                                 message_is_err,
                                 theme_override,
@@ -1415,9 +1467,13 @@ fn run_app(opts: LaunchOpts) -> i32 {
             }
         }
 
-        // 5. Watch shell theme/fonts & project.json live changes
+        // 5. Watch shell theme/fonts, locale.json & project.json live changes
         if let Some(ref mut w) = watcher {
-            if !w.drain_changes().is_empty() {
+            let changed = w.drain_changes();
+            if !changed.is_empty() {
+                if changed.contains(&locale_file) {
+                    let _ = i18n::reload_active_locale();
+                }
                 state = config::read(&state_path());
                 if visible {
                     need_repaint = true;
@@ -1433,6 +1489,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                 &snap,
                 selected,
                 hovered,
+                pressed_target,
                 &message,
                 message_is_err,
                 theme_override,
@@ -1510,19 +1567,24 @@ fn print_help() {
          \x20 nfua-project-rs --hide            Hide flyout\n\
          \x20 nfua-project-rs --resident        Run resident background daemon\n\
          \x20 nfua-project-rs --standalone      Run one-shot interactive flyout\n\
+         \x20 nfua-project-rs --shot FILE [--theme dark|light]  Render once to PNG and exit\n\
+         \x20 nfua-project-rs --dry-run         Never change the real display layout\n\
          \x20 nfua-project-rs --status          Print JSON daemon status\n\
          \x20 nfua-project-rs --keys            List settable config keys\n\
          \x20 nfua-project-rs --get <key>       Read config key\n\
          \x20 nfua-project-rs --set <k> <v>     Write config key\n\
-         \x20 nfua-project-rs --quit            Stop running daemon"
+         \x20 nfua-project-rs --quit            Stop running daemon\n\n\
+         Keys: 1-4 pick and apply, arrows move in the 2x2 grid, Enter / Space apply, Esc closes."
     );
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -1541,6 +1603,7 @@ fn __nfua_orig_main() {
     let mut dry_run = false;
     let mut shot: Option<PathBuf> = None;
     let mut test_sock: Option<PathBuf> = None;
+    let mut theme: Option<ThemeMode> = None;
     let mut ipc_cmd: Option<&'static str> = None;
 
     let mut i = 0usize;
@@ -1554,6 +1617,16 @@ fn __nfua_orig_main() {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     shot = Some(PathBuf::from(v));
+                }
+            }
+            "--theme" => {
+                i += 1;
+                match args.get(i).and_then(|v| ThemeMode::from_str_opt(v)) {
+                    Some(m) => theme = Some(m),
+                    None => {
+                        eprintln!("{APP}: --theme needs dark or light");
+                        std::process::exit(2);
+                    }
                 }
             }
             "--test-sock" => {
@@ -1577,6 +1650,7 @@ fn __nfua_orig_main() {
     if resident {
         std::process::exit(run_app(LaunchOpts {
             resident: true,
+            theme,
             dry_run,
             shot,
             test_sock,
@@ -1586,6 +1660,7 @@ fn __nfua_orig_main() {
     if standalone || shot.is_some() || test_sock.is_some() {
         std::process::exit(run_app(LaunchOpts {
             resident: false,
+            theme,
             dry_run,
             shot,
             test_sock,
@@ -1604,6 +1679,7 @@ fn __nfua_orig_main() {
         ipc::AskResult::Reply(_) => std::process::exit(0),
         _ => std::process::exit(run_app(LaunchOpts {
             resident: false,
+            theme,
             dry_run,
             shot: None,
             test_sock: None,
@@ -1635,5 +1711,29 @@ mod tests {
         assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), false, false), 500);
         assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), true, true), 30);
         assert_eq!(loop_timeout_ms(Some(Duration::from_millis(120)), false, true), 120);
+    }
+
+    #[test]
+    fn test_project_i18n_uk_and_en() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+
+        i18n::set_active_locale("en").unwrap();
+        assert_eq!(choice_title("duplicate"), "Duplicate");
+        assert_eq!(choice_title("extend"), "Extend");
+        assert_eq!(choice_title("second"), "Second screen only");
+
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(choice_title("duplicate"), "Дублювати");
+        assert_eq!(choice_title("extend"), "Розширити");
+        assert_eq!(choice_title("second"), "Лише другий екран");
+        assert_eq!(i18n::tr("Project"), "Проєктування");
+        assert_eq!(i18n::tr("Refresh rate"), "Частота оновлення");
+        assert_eq!(i18n::tr("Display settings"), "Параметри дисплея");
+        assert_eq!(i18n::tr("Keep changes"), "Зберегти зміни");
+        assert_eq!(i18n::tr("Revert"), "Повернути");
+
+        let _ = i18n::set_active_locale(&prev);
     }
 }

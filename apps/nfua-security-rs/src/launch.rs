@@ -110,7 +110,7 @@ pub fn open_action(act: &Action, probe: &Probe) -> (bool, String) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (k, _) in &probe.env {
+    for k in probe.env.keys() {
         if k.starts_with("NFUA_SECURITY_") {
             cmd.env_remove(k);
         }

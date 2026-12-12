@@ -27,6 +27,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt;
 
 const XK_BACKSPACE: u32 = 0xff08;
+const XK_SHIFT_L: u32 = 0xffe1;
 const XK_CONTROL_L: u32 = 0xffe3;
 
 struct XvfbGuard {
@@ -214,6 +215,16 @@ fn tap_ctrl_key(conn: &RustConnection, ctrl_kc: u8, kc: u8) {
     xtest::fake_input(conn, KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
     xtest::fake_input(conn, KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
     xtest::fake_input(conn, KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    xtest::fake_input(conn, KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    let _ = conn.sync();
+}
+
+fn tap_ctrl_shift_key(conn: &RustConnection, ctrl_kc: u8, shift_kc: u8, kc: u8) {
+    xtest::fake_input(conn, KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    xtest::fake_input(conn, KEY_PRESS_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    xtest::fake_input(conn, KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    xtest::fake_input(conn, KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    xtest::fake_input(conn, KEY_RELEASE_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
     xtest::fake_input(conn, KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
     let _ = conn.sync();
 }
@@ -787,7 +798,7 @@ fn test_cli_contract_keys_status_get_set() {
     assert!(out_keys.status.success());
     let kv: Value = serde_json::from_slice(&out_keys.stdout).expect("keys json");
     for k in [
-        "wrap", "statusbar", "zoom", "theme", "dark", "super", "restore_unsaved",
+        "wrap", "statusbar", "zoom", "theme", "dark", "super", "code_mode", "restore_unsaved",
         "keep_on_close", "font_family", "font_style", "font_pt", "new_eol",
     ] {
         assert!(kv.get(k).is_some(), "missing key {k}");
@@ -796,6 +807,21 @@ fn test_cli_contract_keys_status_get_set() {
     assert!(run(&["--set", "wrap=true"]).status.success());
     assert!(run(&["--set", "theme=light"]).status.success());
     assert!(run(&["--set", "zoom=150"]).status.success());
+    assert!(run(&["--set", "code_mode=auto"]).status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["--get", "code_mode"]).stdout).trim(),
+        "\"auto\""
+    );
+    assert!(run(&["--set", "code_mode=code"]).status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["--get", "super"]).stdout).trim(),
+        "true"
+    );
+    assert!(run(&["--set", "code_mode=plain"]).status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["--get", "super"]).stdout).trim(),
+        "false"
+    );
 
     let out_get = run(&["--get", "wrap"]);
     assert_eq!(String::from_utf8_lossy(&out_get.stdout).trim(), "true");
@@ -920,4 +946,232 @@ fn test_ctrl_navigation_wrapped_rows_and_goto_field() {
     let st = state_json(&sock);
     assert_eq!(st["bar_mode"], "None", "{st}");
     assert_eq!(st["cur_line"], 7, "Go To must jump to line 7: {st}");
+}
+
+#[test]
+fn test_live_x11_plain_default_toggle_json_format_and_markdown_preview() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-notepad-rs"));
+    let mut g = XvfbGuard::start();
+    let (home, cfg, rt) = init_isolated_env(
+        &g.tmp_dir,
+        r#"{"width":1000,"height":640,"x":100,"y":100,"theme":"dark","statusbar":true,"wrap":false}"#,
+    );
+
+    // 1. Plain .txt file starts in classic distraction-free Plain mode (gutter_w == 0)
+    let txt_file = g.tmp_dir.join("plain.txt");
+    fs::write(&txt_file, "alpha beta gamma\nsecond line\n").unwrap();
+    let sock = rt.join("notepad-code-1.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock,
+        &[txt_file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock);
+
+    let (conn, _) = RustConnection::connect(Some(&g.display)).expect("X11 connect");
+    let pkeys = PhysicalKeys::from_connection(&conn);
+    let kc_ctrl = pkeys.code_for_keysym(XK_CONTROL_L).unwrap();
+    let kc_shift = pkeys.code_for_keysym(XK_SHIFT_L).unwrap();
+    let kc_of = |ch: char| pkeys.code_for_keysym(ch as u32).unwrap();
+    let settle = || thread::sleep(Duration::from_millis(90));
+
+    let st = state_json(&sock);
+    assert_eq!(st["code_mode"], false, "plain .txt must start in Plain mode");
+    assert_eq!(st["gutter_w"], 0);
+    assert_eq!(st["lang"], "Plain Text");
+    assert!(st["preview_pill_rect"].is_null());
+
+    // 1-click Code pill enables Code mode + gutter cleanly and preserves caret X offset!
+    let cx = st["code_pill_rect"]["root_cx"].as_i64().unwrap() as i16;
+    let cy = st["code_pill_rect"]["root_cy"].as_i64().unwrap() as i16;
+    click_at(&conn, cx, cy, 1);
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["code_mode"], true);
+    assert!(st["gutter_w"].as_i64().unwrap() > 0);
+    assert!(st["text_x0"].as_i64().unwrap() > st["gutter_w"].as_i64().unwrap());
+
+    let (x16, y16) = pos_xy(&sock, 1, 6);
+    click_at(&conn, x16, y16, 1);
+    settle();
+    let st = state_json(&sock);
+    assert_eq!((st["cur_line"].as_u64(), st["cur_col"].as_u64()), (Some(1), Some(6)));
+    tap_key(&conn, kc_of('x'));
+    settle();
+    assert_eq!(state_json(&sock)["lines"][0].as_str().unwrap(), "alphax beta gamma");
+
+    // 1-click Plain pill returns to distraction-free mode instantaneously
+    let px = st["plain_pill_rect"]["root_cx"].as_i64().unwrap() as i16;
+    let py = st["plain_pill_rect"]["root_cy"].as_i64().unwrap() as i16;
+    click_at(&conn, px, py, 1);
+    settle();
+    let st = state_json(&sock);
+    assert_eq!(st["code_mode"], false);
+    assert_eq!(st["gutter_w"], 0);
+
+    // Ctrl+Shift+M flips Code Mode <-> Plain Mode
+    tap_ctrl_shift_key(&conn, kc_ctrl, kc_shift, kc_of('m'));
+    settle();
+    assert_eq!(state_json(&sock)["code_mode"], true);
+    tap_ctrl_shift_key(&conn, kc_ctrl, kc_shift, kc_of('m'));
+    settle();
+    assert_eq!(state_json(&sock)["code_mode"], false);
+
+    assert_eq!(ask_sock(&sock, "QUIT"), "OK");
+    let _ = g.app.take().unwrap().wait();
+
+    // 2. JSON file: non-intrusive auto-suggest + Ctrl+Shift+F 2-space pretty-print + Ctrl+Z undo + invalid safety
+    let json_file = g.tmp_dir.join("data.json");
+    fs::write(&json_file, r#"{"b":2,"a":[1,true]}"#).unwrap();
+    let sock2 = rt.join("notepad-code-2.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock2,
+        &[json_file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock2);
+    let st = state_json(&sock2);
+    assert_eq!(st["code_mode"], false);
+    assert_eq!(st["lang"], "JSON");
+    assert!(st["status_notice"].as_str().unwrap_or("").contains("JSON detected"));
+
+    tap_ctrl_shift_key(&conn, kc_ctrl, kc_shift, kc_of('f'));
+    settle();
+    let st = state_json(&sock2);
+    assert!(st["line_count"].as_u64().unwrap() >= 5, "Ctrl+Shift+F must pretty-print JSON: {st}");
+    assert_eq!(st["lines"][1].as_str().unwrap(), "  \"a\": [");
+    assert_eq!(st["status_notice"], "Formatted JSON (2-space indent)");
+
+    tap_ctrl_key(&conn, kc_ctrl, kc_of('z'));
+    settle();
+    assert_eq!(state_json(&sock2)["lines"][0].as_str().unwrap(), r#"{"b":2,"a":[1,true]}"#);
+
+    // Corrupt JSON and verify Ctrl+Shift+F refuses cleanly without losing text
+    let (jx, jy) = pos_xy(&sock2, 1, 1);
+    click_at(&conn, jx, jy, 1);
+    settle();
+    tap_key(&conn, kc_of('z'));
+    settle();
+    tap_ctrl_shift_key(&conn, kc_ctrl, kc_shift, kc_of('f'));
+    settle();
+    let st_bad = state_json(&sock2);
+    assert_eq!(st_bad["lines"][0].as_str().unwrap(), r#"z{"b":2,"a":[1,true]}"#);
+    assert!(st_bad["status_notice"].as_str().unwrap_or("").starts_with("Invalid JSON (Ln "));
+
+    assert_eq!(ask_sock(&sock2, "QUIT"), "OK");
+    let _ = g.app.take().unwrap().wait();
+
+    // 3. Markdown file: Code toggle exposes Preview pill -> split preview -> live edit -> Plain closes cleanly
+    let md_file = g.tmp_dir.join("notes.md");
+    fs::write(&md_file, "# Heading\n\nBody with **bold** and `code`.\n\n- item 1\n---\n").unwrap();
+    let sock3 = rt.join("notepad-code-3.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock3,
+        &[md_file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock3);
+    assert_eq!(state_json(&sock3)["lang"], "Markdown");
+    assert!(state_json(&sock3)["preview_pill_rect"].is_null());
+
+    tap_ctrl_shift_key(&conn, kc_ctrl, kc_shift, kc_of('m'));
+    settle();
+    let st_md = state_json(&sock3);
+    assert_eq!(st_md["code_mode"], true);
+    let prx = st_md["preview_pill_rect"]["root_cx"].as_i64().unwrap() as i16;
+    let pry = st_md["preview_pill_rect"]["root_cy"].as_i64().unwrap() as i16;
+    click_at(&conn, prx, pry, 1);
+    settle();
+    let st_split = state_json(&sock3);
+    assert_eq!(st_split["md_preview"], true);
+    assert!(!st_split["preview_rect"].is_null(), "split preview pane must render: {st_split}");
+    assert!(
+        st_split["preview_rect"]["x"].as_i64().unwrap()
+            >= st_split["editor_rect"]["x"].as_i64().unwrap()
+                + st_split["editor_rect"]["w"].as_i64().unwrap()
+    );
+
+    // Live edit in editor while split preview stays active
+    let (mx, my) = pos_xy(&sock3, 1, 1);
+    click_at(&conn, mx, my, 1);
+    settle();
+    tap_key(&conn, kc_of('x'));
+    settle();
+    let st_edited = state_json(&sock3);
+    assert_eq!(st_edited["md_preview"], true);
+    assert_eq!(st_edited["lines"][0].as_str().unwrap(), "x# Heading");
+
+    // Clicking Plain closes split preview + gutter together
+    let ppx = st_split["plain_pill_rect"]["root_cx"].as_i64().unwrap() as i16;
+    let ppy = st_split["plain_pill_rect"]["root_cy"].as_i64().unwrap() as i16;
+    click_at(&conn, ppx, ppy, 1);
+    settle();
+    let st_back = state_json(&sock3);
+    assert_eq!(st_back["code_mode"], false);
+    assert_eq!(st_back["md_preview"], false);
+    assert!(st_back["preview_rect"].is_null());
+    assert_eq!(st_back["gutter_w"], 0);
+
+    assert_eq!(ask_sock(&sock3, "QUIT"), "OK");
+    let _ = g.app.take().unwrap().wait();
+
+    // 4. `code_mode: "auto"` enables Code mode for .rs while keeping .txt distraction-free
+    let rs_file = g.tmp_dir.join("main.rs");
+    fs::write(&rs_file, "fn main() {}\n").unwrap();
+    fs::write(
+        cfg.join("nfua/notepad/settings.json"),
+        r#"{"width":1000,"height":640,"x":100,"y":100,"theme":"dark","code_mode":"auto"}"#,
+    )
+    .unwrap();
+    let sock4 = rt.join("notepad-code-4.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock4,
+        &[rs_file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock4);
+    let st_rs = state_json(&sock4);
+    assert_eq!(st_rs["lang"], "Rust");
+    assert_eq!(st_rs["code_mode"], true);
+    assert!(st_rs["gutter_w"].as_i64().unwrap() > 0);
+    assert_eq!(ask_sock(&sock4, "QUIT"), "OK");
+    let _ = g.app.take().unwrap().wait();
+
+    let sock5 = rt.join("notepad-code-5.sock");
+    g.app = Some(spawn_notepad(
+        &bin,
+        &g.display,
+        &home,
+        &cfg,
+        &rt,
+        &sock5,
+        &[txt_file.to_str().unwrap(), "--standalone"],
+        &[],
+    ));
+    wait_sock_ready(&sock5);
+    let st_txt_auto = state_json(&sock5);
+    assert_eq!(st_txt_auto["lang"], "Plain Text");
+    assert_eq!(st_txt_auto["code_mode"], false);
+    assert_eq!(st_txt_auto["gutter_w"], 0);
+    assert_eq!(ask_sock(&sock5, "QUIT"), "OK");
 }

@@ -17,7 +17,10 @@ use crate::{regdom, sha256};
 
 pub const MARK: &str = "# Written by nfua-hwsetup install.py --distro (NFUA OS distro default).";
 pub const MEMORY: &str = "/etc/sysctl.d/60-nfua-memory.conf";
+pub const MM_TMPFILES: &str = "/etc/tmpfiles.d/60-nfua-mm.conf";
 pub const ZRAM: &str = "/etc/systemd/zram-generator.conf";
+pub const IO_SCHED_RULES: &str = "/etc/udev/rules.d/60-nfua-io-scheduler.rules";
+pub const HID_PM_RULES: &str = "/etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules";
 pub const COREDUMP: &str = "/etc/systemd/coredump.conf.d/60-nfua-coredump.conf";
 pub const NV_DROPIN: &str = "60-nfua-needs-driver.conf";
 pub const NV_WAIT: &str = "61-nfua-wait-for-devices.conf";
@@ -46,10 +49,14 @@ pub const REGDOM: &str = regdom::MODPROBE;
 pub const RECORD: &str = "/var/lib/nfua-hwsetup/distro-record.json";
 pub const BACKUP_DIR: &str = "/var/backups/nfua-hwsetup";
 pub const KIB: u64 = 1024;
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIN_FREE_FLOOR: u64 = 65536;
 pub const MIN_FREE_CAP: u64 = 1048576;
+pub const DIRTY_FLOOR: u64 = 128 * MIB;
+pub const DIRTY_CAP_32G: u64 = 512 * MIB;
+pub const DIRTY_CAP_HIGH: u64 = GIB;
 pub const COREDUMP_MAX: &str = "150M";
-pub const SWAPPINESS: u64 = 100;
 pub const UNDO: &str = "install.py --distro --target <this root> --undo";
 
 pub fn at(root: &str, path: &str) -> PathBuf {
@@ -160,6 +167,111 @@ pub fn min_free_kib(ram_bytes: u64) -> u64 {
     raw.clamp(MIN_FREE_FLOOR, MIN_FREE_CAP)
 }
 
+/// RAM-tiered memory, hugepage, and zram parameters computed from `MemTotal`.
+///
+/// Nominal tier boundaries account for firmware/iGPU memory reservations (e.g. a 32 GiB
+/// system reporting ~31 GiB or a 64 GiB system reporting ~62.7 GiB in `/proc/meminfo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamTuning {
+    pub min_free_kbytes: u64,
+    pub watermark_scale_factor: u64,
+    pub watermark_boost_factor: u64,
+    pub swappiness_zram: u64,
+    pub swappiness_disk: u64,
+    pub dirty_bytes: u64,
+    pub dirty_background_bytes: u64,
+    pub vfs_cache_pressure: u64,
+    pub compaction_proactiveness: u64,
+    pub max_map_count: u64,
+    pub thp_enabled: &'static str,
+    pub zram_size: &'static str,
+}
+
+pub fn ram_tuning(ram_bytes: u64) -> RamTuning {
+    let is_le_8g = ram_bytes <= 8 * GIB;
+    let is_lt_32g = ram_bytes < 28 * GIB;
+    let is_lt_64g = ram_bytes < 56 * GIB;
+
+    let min_free_kbytes = min_free_kib(ram_bytes);
+    let watermark_scale_factor = if is_le_8g {
+        125
+    } else if is_lt_32g {
+        150
+    } else {
+        200
+    };
+    let swappiness_zram = if is_lt_32g {
+        150
+    } else if is_lt_64g {
+        120
+    } else {
+        100
+    };
+    let swappiness_disk = if is_lt_64g { 100 } else { 60 };
+    let dirty_cap = if ram_bytes <= 32 * GIB {
+        DIRTY_CAP_32G
+    } else {
+        DIRTY_CAP_HIGH
+    };
+    let dirty_bytes = (ram_bytes / 64).clamp(DIRTY_FLOOR, dirty_cap);
+    let dirty_background_bytes = dirty_bytes / 4;
+    let vfs_cache_pressure = if is_le_8g {
+        100
+    } else if is_lt_32g {
+        75
+    } else {
+        50
+    };
+    let max_map_count = if is_le_8g { 1_048_576 } else { 2_147_483_642 };
+    let thp_enabled = if is_lt_32g { "madvise" } else { "always" };
+    let zram_size = if is_lt_32g {
+        "min(ram, 8192)"
+    } else if is_lt_64g {
+        "min(ram, 24576)"
+    } else {
+        "min(ram, 32768)"
+    };
+
+    RamTuning {
+        min_free_kbytes,
+        watermark_scale_factor,
+        watermark_boost_factor: 0,
+        swappiness_zram,
+        swappiness_disk,
+        dirty_bytes,
+        dirty_background_bytes,
+        vfs_cache_pressure,
+        compaction_proactiveness: 0,
+        max_map_count,
+        thp_enabled,
+        zram_size,
+    }
+}
+
+pub fn has_disk_swap(root: &str) -> bool {
+    if let Some(fstab) = read_text(&at(root, "/etc/fstab")) {
+        for line in fstab.lines() {
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = s.split_whitespace().collect();
+            if fields.len() >= 3 && fields[2] == "swap" && !fields[0].contains("zram") {
+                return true;
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(at(root, "/etc/systemd/system")) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".swap") && !name.contains("zram") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn gib(n: u64) -> String {
     format!("{:.1} GiB", (n as f64) / ((1u64 << 30) as f64))
 }
@@ -222,6 +334,14 @@ pub fn values(
 }
 
 pub fn conf_files(root: &str, single: Option<&str>, folder: &str) -> Vec<String> {
+    files_with_ext(root, single, folder, ".conf")
+}
+
+pub fn rules_files(root: &str, folder: &str) -> Vec<String> {
+    files_with_ext(root, None, folder, ".rules")
+}
+
+fn files_with_ext(root: &str, single: Option<&str>, folder: &str, ext: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(s) = single {
         out.push(s.to_string());
@@ -232,7 +352,7 @@ pub fn conf_files(root: &str, single: Option<&str>, folder: &str) -> Vec<String>
         .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".conf"))
+        .filter(|n| n.ends_with(ext))
         .collect();
     names.sort();
     for n in names {
@@ -404,46 +524,117 @@ impl DistroPart {
     }
 }
 
-pub fn memory_text(ram: u64, keys: &[&str], zram: &str) -> Vec<u8> {
-    let kib = min_free_kib(ram);
+pub fn memory_text(
+    ram: u64,
+    entries: &[(&str, String)],
+    zram: &str,
+    disk_swap: bool,
+) -> Vec<u8> {
+    let t = ram_tuning(ram);
     let raw_pct = ((ram as f64) / (KIB as f64) / 100.0).round() as u64;
+    let swap_kind = if disk_swap {
+        "disk swap present"
+    } else {
+        zram
+    };
     let mut lines = vec![
         MARK.to_string(),
         format!(
-            "# Memory defaults for this computer's RAM: MemTotal {} = {} KiB.",
+            "# Memory, kernel, and network defaults scaled to RAM: MemTotal {} = {} KiB.",
             gib(ram),
             ram / KIB
         ),
         format!(
-            "# vm.min_free_kbytes = 1 % of RAM in KiB ({} / 100 = {raw_pct}), at least {MIN_FREE_FLOOR} KiB (64 MiB), at most {MIN_FREE_CAP} KiB",
+            "# vm.min_free_kbytes = 1 % of RAM in KiB ({} / 100 = {raw_pct}), clamped [{MIN_FREE_FLOOR}, {MIN_FREE_CAP}].",
             ram / KIB
         ),
-        "#   (1 GiB): the kernel keeps this much free for allocations that cannot wait (network, disk, the".to_string(),
-        "#   compressed swap in RAM itself), so a full memory slows down instead of freezing.".to_string(),
+        format!(
+            "# Dirty writeback cap: {} MiB ({} MiB background); swappiness source: {swap_kind}.",
+            t.dirty_bytes / MIB,
+            t.dirty_background_bytes / MIB,
+        ),
+        format!("# Remove: {UNDO}"),
     ];
-    if keys.contains(&"vm.swappiness") {
-        lines.push(format!(
-            "# vm.swappiness = {SWAPPINESS}: swap goes to zram (compressed RAM, {zram}), far cheaper than reading files"
-        ));
-        lines.push(
-            "#   back from disk, so moving idle memory there early is the better trade.".to_string(),
-        );
-    }
-    lines.push(format!("# Remove: {UNDO}"));
-    if keys.contains(&"vm.min_free_kbytes") {
-        lines.push(format!("vm.min_free_kbytes = {kib}"));
-    }
-    if keys.contains(&"vm.swappiness") {
-        lines.push(format!("vm.swappiness = {SWAPPINESS}"));
+    for (k, v) in entries {
+        lines.push(format!("{k} = {v}"));
     }
     format!("{}\n", lines.join("\n")).into_bytes()
 }
 
-pub fn zram_text(zstd: Option<bool>) -> Vec<u8> {
+pub fn mm_tmpfiles_entries(ram: Option<u64>) -> Vec<(&'static str, &'static str)> {
+    let thp_enabled = ram.map(|r| ram_tuning(r).thp_enabled).unwrap_or("madvise");
+    vec![
+        (
+            "/sys/kernel/mm/transparent_hugepage/defrag",
+            "defer+madvise",
+        ),
+        ("/sys/kernel/mm/transparent_hugepage/enabled", thp_enabled),
+        (
+            "/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled",
+            "always",
+        ),
+        (
+            "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",
+            "inherit",
+        ),
+        (
+            "/sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none",
+            "0",
+        ),
+        ("/sys/kernel/mm/lru_gen/min_ttl_ms", "1000"),
+    ]
+}
+
+pub fn mm_tmpfiles_text(ram: Option<u64>, entries: &[(&str, &str)]) -> Vec<u8> {
+    let ram_desc = ram
+        .map(gib)
+        .unwrap_or_else(|| "unknown (defaulting THP to madvise)".to_string());
     let mut lines = vec![
         MARK.to_string(),
-        "# Compressed swap in RAM: zram-size = ram gives a swap device as large as the RAM; what it holds is".to_string(),
-        "# compressed (typically to a third), so it uses far less. Read by systemd's zram generator at start.".to_string(),
+        format!("# Linux 6.17-7.0 THP, mTHP, and MGLRU defaults for RAM: {ram_desc}."),
+        "# Uses w! so absent sysfs nodes on older kernels are ignored cleanly.".to_string(),
+        format!("# Remove: {UNDO}"),
+    ];
+    for (path, val) in entries {
+        lines.push(format!("w! {path} - - - - {val}"));
+    }
+    format!("{}\n", lines.join("\n")).into_bytes()
+}
+
+pub fn io_scheduler_rules_text() -> Vec<u8> {
+    format!(
+        "{MARK}\n\
+         # Block I/O schedulers: NVMe = none, SATA SSD (non-rotational) = mq-deadline, HDD (rotational) = bfq.\n\
+         # Remove: {UNDO}\n\
+         ACTION==\"add|change\", SUBSYSTEM==\"block\", KERNEL==\"nvme[0-9]*n[0-9]*\", TEST==\"queue/scheduler\", ATTR{{queue/scheduler}}=\"none\"\n\
+         ACTION==\"add|change\", SUBSYSTEM==\"block\", KERNEL==\"sd[a-z]*\", ATTR{{queue/rotational}}==\"0\", TEST==\"queue/scheduler\", ATTR{{queue/scheduler}}=\"mq-deadline\"\n\
+         ACTION==\"add|change\", SUBSYSTEM==\"block\", KERNEL==\"sd[a-z]*\", ATTR{{queue/rotational}}==\"1\", TEST==\"queue/scheduler\", ATTR{{queue/scheduler}}=\"bfq\"\n"
+    )
+    .into_bytes()
+}
+
+pub fn hid_pm_rules_text() -> Vec<u8> {
+    format!(
+        "{MARK}\n\
+         # Disable USB autosuspend strictly for USB HID input devices (class 03) so high-polling mice and\n\
+         # keyboards never stall on resume, while keeping autosuspend active for non-HID USB devices.\n\
+         # Remove: {UNDO}\n\
+         ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{{bInterfaceClass}}==\"03\", TEST==\"../power/control\", ATTR{{../power/control}}=\"on\"\n"
+    )
+    .into_bytes()
+}
+
+pub fn zram_text(zstd: Option<bool>, ram: Option<u64>) -> Vec<u8> {
+    let zram_size = ram
+        .map(|r| ram_tuning(r).zram_size)
+        .unwrap_or("min(ram, 8192)");
+    let mut lines = vec![
+        MARK.to_string(),
+        format!(
+            "# Compressed swap in RAM: zram-size = {zram_size} caps zram metadata overhead on large-RAM"
+        ),
+        "# systems while giving ample compressed swap. Read by systemd's zram generator at start."
+            .to_string(),
     ];
     if zstd == Some(true) {
         lines.push(
@@ -458,7 +649,7 @@ pub fn zram_text(zstd: Option<bool>) -> Vec<u8> {
     }
     lines.push(format!("# Remove: {UNDO}"));
     lines.push("[zram0]".to_string());
-    lines.push("zram-size = ram".to_string());
+    lines.push(format!("zram-size = {zram_size}"));
     if zstd == Some(true) {
         lines.push("compression-algorithm = zstd".to_string());
     }
@@ -538,7 +729,7 @@ pub fn firstboot_unit_text(script: &str, mark: Option<&str>, undo: Option<&str>)
     .into_bytes()
 }
 
-fn zram_plan(root: &str) -> (DistroPart, bool, String) {
+fn zram_plan(root: &str, ram: Option<u64>) -> (DistroPart, bool, String) {
     let mut p = DistroPart::empty("zram", format!("Compressed swap in RAM ({ZRAM})"));
     let own = at(root, ZRAM).exists()
         && !read_text(&at(root, ZRAM))
@@ -557,49 +748,102 @@ fn zram_plan(root: &str) -> (DistroPart, bool, String) {
         return (p, false, "the zram generator is not installed".to_string());
     }
     let zstd = zstd_in_kernel(root);
+    let zram_size = ram
+        .map(|r| ram_tuning(r).zram_size)
+        .unwrap_or("min(ram, 8192)");
     p.install = true;
     p.why = match zstd {
-        Some(true) => "zram-size = ram, compression zstd".to_string(),
-        Some(false) => {
-            "zram-size = ram (kernel default compression: zstd not in the target's kernel)"
-                .to_string()
-        }
-        None => "zram-size = ram (kernel default compression: zstd not found)".to_string(),
+        Some(true) => format!("zram-size = {zram_size}, compression zstd"),
+        Some(false) => format!(
+            "zram-size = {zram_size} (kernel default compression: zstd not in the target's kernel)"
+        ),
+        None => format!("zram-size = {zram_size} (kernel default compression: zstd not found)"),
     };
     p.files.push(PlannedFile {
         dest: ZRAM.to_string(),
-        data: zram_text(zstd),
+        data: zram_text(zstd, ram),
         mode: 0o644,
     });
     (p, true, "configured here".to_string())
 }
 
 fn memory_plans(root: &str, v: &DistroValues, zram_configured: bool, zram_src: &str) -> DistroPart {
-    let mut p = DistroPart::empty("memory", format!("Memory defaults scaled to the RAM ({MEMORY})"));
+    let mut p = DistroPart::empty(
+        "memory",
+        format!("Memory, kernel, and network defaults scaled to RAM ({MEMORY})"),
+    );
     let Some(ram) = v.ram_bytes else {
         p.why = "the RAM size is not known (no --ram-bytes, no /proc/meminfo): not written"
             .to_string();
         return p;
     };
-    let mut keys: Vec<&str> = Vec::new();
-    for key in ["vm.min_free_kbytes", "vm.swappiness"] {
+    let t = ram_tuning(ram);
+    let disk_swap = has_disk_swap(root);
+    let swappiness = if disk_swap {
+        t.swappiness_disk
+    } else {
+        t.swappiness_zram
+    };
+
+    let mut desired: Vec<(&str, String)> = vec![
+        ("vm.min_free_kbytes", t.min_free_kbytes.to_string()),
+        (
+            "vm.watermark_scale_factor",
+            t.watermark_scale_factor.to_string(),
+        ),
+        (
+            "vm.watermark_boost_factor",
+            t.watermark_boost_factor.to_string(),
+        ),
+    ];
+    if zram_configured || disk_swap {
+        desired.push(("vm.swappiness", swappiness.to_string()));
+    } else {
+        p.notes.push(format!(
+            "vm.swappiness: no zram or disk swap on the target ({zram_src}): the kernel default stays"
+        ));
+    }
+    if zram_configured {
+        desired.push(("vm.page-cluster", "0".to_string()));
+    } else {
+        p.notes.push(format!(
+            "vm.page-cluster: no zram on the target ({zram_src}): the kernel default stays"
+        ));
+    }
+    desired.extend([
+        ("vm.dirty_bytes", t.dirty_bytes.to_string()),
+        (
+            "vm.dirty_background_bytes",
+            t.dirty_background_bytes.to_string(),
+        ),
+        ("vm.vfs_cache_pressure", t.vfs_cache_pressure.to_string()),
+        (
+            "vm.compaction_proactiveness",
+            t.compaction_proactiveness.to_string(),
+        ),
+        ("vm.max_map_count", t.max_map_count.to_string()),
+        ("kernel.split_lock_mitigate", "0".to_string()),
+        ("kernel.nmi_watchdog", "0".to_string()),
+        ("net.core.default_qdisc", "fq".to_string()),
+        ("net.ipv4.tcp_congestion_control", "bbr".to_string()),
+    ]);
+
+    let mut entries: Vec<(&str, String)> = Vec::new();
+    for (key, val) in desired {
         if let Some((file, line)) = sysctl_own(root, key) {
-            p.notes
-                .push(format!("{key}: the target sets it itself ({file}: {line}): left alone"));
-        } else if key == "vm.swappiness" && !zram_configured {
             p.notes.push(format!(
-                "vm.swappiness: no zram on the target ({zram_src}): the kernel default stays"
+                "{key}: the target sets it itself ({file}: {line}): left alone"
             ));
         } else {
-            keys.push(key);
+            entries.push((key, val));
         }
     }
-    if keys.is_empty() {
+    if entries.is_empty() {
         p.why = format!("nothing to set: {}", p.notes.join("; "));
         return p;
     }
     p.install = true;
-    let kib = min_free_kib(ram);
+    let kib = t.min_free_kbytes;
     let tag = if kib == MIN_FREE_FLOOR {
         " (the floor)"
     } else if kib == MIN_FREE_CAP {
@@ -608,16 +852,129 @@ fn memory_plans(root: &str, v: &DistroValues, zram_configured: bool, zram_src: &
         " (1 %)"
     };
     p.why = format!(
-        "RAM {} ({}): vm.min_free_kbytes = {kib} KiB{tag}",
+        "RAM {} ({}): vm.min_free_kbytes = {kib} KiB{tag}, watermark_scale = {}, dirty = {} MiB",
         gib(ram),
-        v.ram_from
+        v.ram_from,
+        t.watermark_scale_factor,
+        t.dirty_bytes / MIB,
     );
-    if keys.contains(&"vm.swappiness") {
-        p.why.push_str(&format!(", vm.swappiness = {SWAPPINESS} (zram)"));
+    if entries.iter().any(|(k, _)| *k == "vm.swappiness") {
+        let mode = if disk_swap { "disk swap" } else { "zram" };
+        p.why.push_str(&format!(", vm.swappiness = {swappiness} ({mode})"));
     }
     p.files.push(PlannedFile {
         dest: MEMORY.to_string(),
-        data: memory_text(ram, &keys, ZRAM),
+        data: memory_text(ram, &entries, ZRAM, disk_swap),
+        mode: 0o644,
+    });
+    p
+}
+
+fn tmpfiles_line_matches(line: &str, sysfs_path: &str) -> bool {
+    let s = line.trim_start();
+    if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
+        return false;
+    }
+    s.split_whitespace().nth(1) == Some(sysfs_path)
+}
+
+fn mm_tmpfiles_plan(root: &str, v: &DistroValues) -> DistroPart {
+    let mut p = DistroPart::empty(
+        "mm-tmpfiles",
+        format!("THP, mTHP, and MGLRU defaults ({MM_TMPFILES})"),
+    );
+    let files = conf_files(root, None, "/etc/tmpfiles.d");
+    let mut entries = Vec::new();
+    for (path, val) in mm_tmpfiles_entries(v.ram_bytes) {
+        if let Some((file, line)) =
+            own_setting_match(root, &files, &[MM_TMPFILES], |ln| {
+                tmpfiles_line_matches(ln, path)
+            })
+        {
+            p.notes.push(format!(
+                "{path}: the target sets it itself ({file}: {line}): left alone"
+            ));
+        } else {
+            entries.push((path, val));
+        }
+    }
+    if entries.is_empty() {
+        p.why = format!("nothing to set: {}", p.notes.join("; "));
+        return p;
+    }
+    let thp_mode = v
+        .ram_bytes
+        .map(|r| ram_tuning(r).thp_enabled)
+        .unwrap_or("madvise");
+    p.install = true;
+    p.why = format!(
+        "THP {thp_mode} (defrag defer+madvise), mTHP 64kB=always/16kB=inherit, MGLRU min_ttl_ms=1000"
+    );
+    p.files.push(PlannedFile {
+        dest: MM_TMPFILES.to_string(),
+        data: mm_tmpfiles_text(v.ram_bytes, &entries),
+        mode: 0o644,
+    });
+    p
+}
+
+fn io_scheduler_plan(root: &str) -> DistroPart {
+    let mut p = DistroPart::empty(
+        "io-scheduler",
+        format!("Block I/O scheduler udev rules ({IO_SCHED_RULES})"),
+    );
+    let files = rules_files(root, "/etc/udev/rules.d");
+    if let Some((file, line)) = own_setting_match(root, &files, &[IO_SCHED_RULES], |ln| {
+        let s = ln.trim_start();
+        !s.starts_with('#') && s.contains("queue/scheduler")
+    }) {
+        p.why = format!("the target sets I/O schedulers itself ({file}: {line}): left alone");
+        return p;
+    }
+    if at(root, IO_SCHED_RULES).exists()
+        && !read_text(&at(root, IO_SCHED_RULES))
+            .unwrap_or_default()
+            .contains(MARK)
+    {
+        p.why = format!("the target has its own {IO_SCHED_RULES}: left alone");
+        return p;
+    }
+    p.install = true;
+    p.why = "NVMe = none, SATA SSD = mq-deadline, HDD = bfq".to_string();
+    p.files.push(PlannedFile {
+        dest: IO_SCHED_RULES.to_string(),
+        data: io_scheduler_rules_text(),
+        mode: 0o644,
+    });
+    p
+}
+
+fn hid_pm_plan(root: &str) -> DistroPart {
+    let mut p = DistroPart::empty(
+        "hid-pm",
+        format!("USB HID no-autosuspend udev rule ({HID_PM_RULES})"),
+    );
+    let files = rules_files(root, "/etc/udev/rules.d");
+    if let Some((file, line)) = own_setting_match(root, &files, &[HID_PM_RULES], |ln| {
+        let s = ln.trim_start();
+        !s.starts_with('#') && s.contains("bInterfaceClass") && s.contains("power/control")
+    }) {
+        p.why = format!("the target configures USB HID power itself ({file}: {line}): left alone");
+        return p;
+    }
+    if at(root, HID_PM_RULES).exists()
+        && !read_text(&at(root, HID_PM_RULES))
+            .unwrap_or_default()
+            .contains(MARK)
+    {
+        p.why = format!("the target has its own {HID_PM_RULES}: left alone");
+        return p;
+    }
+    p.install = true;
+    p.why = "USB HID (bInterfaceClass==03) power/control=on".to_string();
+    p.files.push(PlannedFile {
+        dest: HID_PM_RULES.to_string(),
+        data: hid_pm_rules_text(),
         mode: 0o644,
     });
     p
@@ -856,10 +1213,13 @@ fn distributor_plan(root: &str) -> DistroPart {
 }
 
 pub fn plan_all(root: &str, v: &DistroValues) -> Vec<DistroPart> {
-    let (zp, zram_on, zram_src) = zram_plan(root);
+    let (zp, zram_on, zram_src) = zram_plan(root, v.ram_bytes);
     vec![
         memory_plans(root, v, zram_on, &zram_src),
+        mm_tmpfiles_plan(root, v),
         zp,
+        io_scheduler_plan(root),
+        hid_pm_plan(root),
         coredump_plan(root),
         nvidia_plan(root),
         firstboot_plan(root),
@@ -898,14 +1258,20 @@ pub fn atomic_write(root: &str, dest: &str, data: &[u8], mode: u32) -> std::io::
         fs::create_dir_all(parent)?;
     }
     let tmp = PathBuf::from(format!("{}.nfua-{}", p.display(), std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let res = (|| -> std::io::Result<()> {
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    res
 }
 
 pub fn copy_in_root(root: &str, src: &str, dest: &str, backup: bool) -> std::io::Result<()> {
@@ -1167,17 +1533,22 @@ pub fn as_json(root: &str, v: &DistroValues, parts: &[DistroPart], refused: Opti
     })
 }
 
+pub struct DistroOpts<'a> {
+    pub target: Option<&'a str>,
+    pub ram: Option<u64>,
+    pub locale: Option<&'a str>,
+    pub timezone: Option<&'a str>,
+    pub dry: bool,
+    pub js: bool,
+    pub do_undo: bool,
+}
+
 pub fn main_distro(
-    target: Option<&str>,
-    ram: Option<u64>,
-    locale: Option<&str>,
-    timezone: Option<&str>,
-    dry: bool,
-    js: bool,
-    do_undo: bool,
+    opts: DistroOpts<'_>,
     env: &EnvMap,
     out: &mut dyn FnMut(&str),
 ) -> i32 {
+    let DistroOpts { target, ram, locale, timezone, dry, js, do_undo } = opts;
     if let Some(why) = target_problem(target, env) {
         if js {
             let payload = serde_json::json!({

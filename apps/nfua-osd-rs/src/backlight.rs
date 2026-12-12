@@ -85,6 +85,30 @@ pub fn to_raw(pct: i32, max: i64) -> i64 {
     raw.max(floor_raw(max)).min(max)
 }
 
+/// Step an internal panel cleanly by at least 1 raw hardware step even on coarse
+/// (e.g. 10-level) panels where small percentage increments would round back to `cur_raw`.
+pub fn step_raw_and_percent(cur_raw: i64, max: i64, step_pct: i32, up: bool) -> (i64, i32) {
+    if max <= 0 {
+        return (0, MIN_PERCENT);
+    }
+    let fl = floor_raw(max);
+    let cur = cur_raw.clamp(0, max);
+    let cur_pct = to_percent(cur, max);
+    let step = step_pct.max(1);
+    let target_pct = if up {
+        (cur_pct + step).min(100)
+    } else {
+        (cur_pct - step).max(MIN_PERCENT)
+    };
+    let mut raw = to_raw(target_pct, max);
+    if up && cur < max && raw <= cur {
+        raw = (cur + 1).min(max);
+    } else if !up && cur > fl && raw >= cur {
+        raw = (cur - 1).max(fl);
+    }
+    (raw, to_percent(raw, max).max(MIN_PERCENT))
+}
+
 fn type_rank(t: &str) -> u8 {
     match t {
         "firmware" => 0,
@@ -111,9 +135,17 @@ pub fn panels() -> Vec<BrightnessDevice> {
         let Some(mx) = read_i64(&d.join("max_brightness")).filter(|&v| v > 0) else {
             continue;
         };
-        let Some(raw) = read_i64(&d.join("actual_brightness"))
-            .or_else(|| read_i64(&d.join("brightness")))
-        else {
+        let bl_power = read_i64(&d.join("bl_power")).unwrap_or(0);
+        let actual = read_i64(&d.join("actual_brightness"));
+        let bright = read_i64(&d.join("brightness"));
+        // When DPMS is off (`bl_power != 0`) or the hardware reports `actual_brightness == 0`
+        // while `brightness > 0`, trust `brightness` so waking/stepping never resets 100% -> 10%.
+        let raw_opt = if bl_power != 0 || matches!((actual, bright), (Some(0), Some(b)) if b > 0) {
+            bright.or(actual)
+        } else {
+            actual.or(bright)
+        };
+        let Some(raw) = raw_opt else {
             continue;
         };
         let dev_type = match read_trim(&d.join("type")).as_deref() {
@@ -139,7 +171,7 @@ pub fn panels() -> Vec<BrightnessDevice> {
     out
 }
 
-fn logind_set(name: &str, raw: i64) -> Result<(), String> {
+fn logind_set_subsystem(subsystem: &str, name: &str, raw: i64) -> Result<(), String> {
     let conn = if let Ok(addr) = env::var("NFUA_OSD_LOGIND_BUS") {
         if !addr.is_empty() {
             zbus::blocking::connection::Builder::address(addr.as_str())
@@ -178,16 +210,14 @@ fn logind_set(name: &str, raw: i64) -> Result<(), String> {
         session_path.as_str(),
         Some("org.freedesktop.login1.Session"),
         "SetBrightness",
-        &("backlight", name, raw.max(0) as u32),
+        &(subsystem, name, raw.max(0) as u32),
     )
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn set_panel(dev: &BrightnessDevice, pct: i32) -> (bool, String) {
-    let mx = dev.max.unwrap_or(100);
-    let raw = to_raw(pct, mx);
-    match logind_set(&dev.name, raw) {
+fn set_sysfs_or_logind(dev: &BrightnessDevice, subsystem: &str, raw: i64) -> (bool, String) {
+    match logind_set_subsystem(subsystem, &dev.name, raw) {
         Ok(()) => (true, "logind".into()),
         Err(err) => {
             if let Some(ref p) = dev.path {
@@ -201,6 +231,80 @@ fn set_panel(dev: &BrightnessDevice, pct: i32) -> (bool, String) {
             )
         }
     }
+}
+
+fn set_panel(dev: &BrightnessDevice, pct: i32) -> (bool, String) {
+    let mx = dev.max.unwrap_or(100);
+    let raw = to_raw(pct, mx);
+    set_sysfs_or_logind(dev, "backlight", raw)
+}
+
+pub fn set_raw_level(dev: &BrightnessDevice, raw: i64) -> (bool, String) {
+    if dev.kind == "kbd" {
+        let mx = dev.max.unwrap_or(1).max(1);
+        return set_sysfs_or_logind(dev, "leds", raw.clamp(0, mx));
+    }
+    if dev.kind == "internal" {
+        let mx = dev.max.unwrap_or(100).max(1);
+        let clamped = raw.max(floor_raw(mx)).min(mx);
+        return set_sysfs_or_logind(dev, "backlight", clamped);
+    }
+    set_level(dev, to_percent(raw, dev.max.unwrap_or(100)))
+}
+
+/// Enumerate keyboard backlight LEDs (`/sys/class/leds/*::kbd_backlight`).
+pub fn kbd_backlights() -> Vec<BrightnessDevice> {
+    let base = sysfs_root().join("class").join("leds");
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with("::kbd_backlight") || n == "kbd_backlight")
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let d = base.join(&name);
+        let Some(mx) = read_i64(&d.join("max_brightness")).filter(|&v| v > 0) else {
+            continue;
+        };
+        let Some(raw) = read_i64(&d.join("brightness")) else {
+            continue;
+        };
+        out.push(BrightnessDevice {
+            id: format!("kbd:{name}"),
+            name,
+            kind: "kbd".into(),
+            dev_type: "leds".into(),
+            level: to_percent(raw, mx),
+            raw: raw.clamp(0, mx),
+            max: Some(mx),
+            min: Some(0),
+            bus: None,
+            path: Some(d),
+        });
+    }
+    out
+}
+
+pub fn step_kbd_raw_and_percent(cur_raw: i64, max: i64, up: bool) -> (i64, i32) {
+    if max <= 0 {
+        return (0, 0);
+    }
+    let cur = cur_raw.clamp(0, max);
+    let step = if max <= 4 {
+        1
+    } else {
+        ((max * 20 + 99) / 100).max(1)
+    };
+    let next = if up {
+        (cur + step).min(max)
+    } else {
+        (cur - step).max(0)
+    };
+    (next, to_percent(next, max))
 }
 
 fn run_ddcutil(args: &[&str]) -> Option<String> {
@@ -350,6 +454,9 @@ pub fn find(dev_id: &str) -> Option<BrightnessDevice> {
     if dev_id.starts_with("backlight:") {
         return panels().into_iter().find(|p| p.id == dev_id);
     }
+    if dev_id.starts_with("kbd:") {
+        return kbd_backlights().into_iter().find(|k| k.id == dev_id);
+    }
     if let Some(rest) = dev_id.strip_prefix("ddc:") {
         let bus: i32 = rest.parse().ok()?;
         let (cur, mx) = ddc_vcp(bus)?;
@@ -370,6 +477,11 @@ pub fn find(dev_id: &str) -> Option<BrightnessDevice> {
 }
 
 pub fn set_level(dev: &BrightnessDevice, pct: i32) -> (bool, String) {
+    if dev.kind == "kbd" {
+        let mx = dev.max.unwrap_or(1).max(1);
+        let raw = ((f64::from(pct.clamp(0, 100)) * (mx as f64)) / 100.0).round() as i64;
+        return set_raw_level(dev, raw);
+    }
     if dev.kind == "internal" {
         set_panel(dev, pct)
     } else {
@@ -393,5 +505,53 @@ mod tests {
         assert_eq!(ddc_raw(35, Some(255)), 89);
         assert_eq!(ddc_raw(0, Some(100)), 0);
         assert_eq!(ddc_percent(89, Some(255)), 35);
+
+        // 10-level panel rounding: stepping 5% never gets stuck on same raw value
+        assert_eq!(step_raw_and_percent(4, 10, 5, true), (5, 50));
+        assert_eq!(step_raw_and_percent(5, 10, 5, false), (4, 40));
+        assert_eq!(step_raw_and_percent(2, 10, 4, true), (3, 30));
+
+        // Keyboard backlight stepping on discrete 0..3 LEDs
+        assert_eq!(step_kbd_raw_and_percent(0, 3, true), (1, 33));
+        assert_eq!(step_kbd_raw_and_percent(1, 3, true), (2, 67));
+        assert_eq!(step_kbd_raw_and_percent(1, 3, false), (0, 0));
+    }
+
+    #[test]
+    fn test_dpms_off_reads_brightness_and_kbd_backlight_enumeration() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = env::var_os("NFUA_OSD_SYSFS");
+        let dir = env::temp_dir().join(format!("nfua-osd-bl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bl = dir.join("class/backlight/intel_backlight");
+        fs::create_dir_all(&bl).unwrap();
+        fs::write(bl.join("max_brightness"), "1000\n").unwrap();
+        fs::write(bl.join("brightness"), "1000\n").unwrap();
+        fs::write(bl.join("actual_brightness"), "0\n").unwrap();
+        fs::write(bl.join("bl_power"), "4\n").unwrap();
+        fs::write(bl.join("type"), "raw\n").unwrap();
+
+        let led = dir.join("class/leds/tpacpi::kbd_backlight");
+        fs::create_dir_all(&led).unwrap();
+        fs::write(led.join("max_brightness"), "2\n").unwrap();
+        fs::write(led.join("brightness"), "1\n").unwrap();
+
+        env::set_var("NFUA_OSD_SYSFS", &dir);
+        let p = panels();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].level, 100, "DPMS off must read brightness instead of actual_brightness=0");
+        assert_eq!(p[0].raw, 1000);
+
+        let kbds = kbd_backlights();
+        assert_eq!(kbds.len(), 1);
+        assert_eq!(kbds[0].id, "kbd:tpacpi::kbd_backlight");
+        assert_eq!(kbds[0].raw, 1);
+        assert_eq!(kbds[0].max, Some(2));
+
+        match prev {
+            Some(v) => env::set_var("NFUA_OSD_SYSFS", v),
+            None => env::remove_var("NFUA_OSD_SYSFS"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

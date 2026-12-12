@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use crate::conditions::which;
 use crate::safety;
+use crate::secret::Secret;
 use crate::settings::{APP, DISPLAY_NAME};
 
 pub fn tool() -> Result<PathBuf, String> {
@@ -25,17 +26,30 @@ pub fn tool() -> Result<PathBuf, String> {
     })
 }
 
+/// Longest password read back from the keyring.
+const MAX_SECRET_BYTES: usize = 1024 * 1024;
+
 /// Look up password for repository `key`; returns `Ok(None)` when absent.
-pub fn lookup(key: &str) -> Result<Option<String>, String> {
+///
+/// The answer is read straight into a [`Secret`], never into an ordinary growing buffer.
+pub fn lookup(key: &str) -> Result<Option<Secret>, String> {
     let bin = tool()?;
-    let out = Command::new(bin)
+    let mut child = Command::new(bin)
         .args(["lookup", "application", APP, "repository", key])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| e.to_string())?;
-    if !out.status.success() {
+    let read = match child.stdout.take() {
+        Some(mut out) => Secret::read_from(&mut out, MAX_SECRET_BYTES),
+        None => Ok(Secret::new()),
+    };
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let pw = read.map_err(|e| e.to_string())?;
+    if !status.success() {
         return Ok(None);
     }
-    let pw = String::from_utf8_lossy(&out.stdout).to_string();
     Ok((!pw.is_empty()).then_some(pw))
 }
 

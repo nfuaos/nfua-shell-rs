@@ -1,0 +1,9 @@
+#!/bin/sh
+# NFUA OS snapshot boot entries. nfua-snapshot writes them to ${prefix}/nfua-snapshots.cfg, so a package run
+# never needs update-grub to refresh them. Missing file = no entries.
+set -e
+cat <<'EOT'
+if [ -f "${prefix}/nfua-snapshots.cfg" ]; then
+  source "${prefix}/nfua-snapshots.cfg"
+fi
+EOT

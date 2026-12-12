@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::display_hz;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::shm_surface::{detect_scale_strict, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::TextEngine;
@@ -24,6 +26,17 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::viewer::{document_icon, Effect, Key, Viewer};
+
+/// Minimum spacing of pointer-only repaints (hover, content drag, scrollbar drag). A full 4K
+/// frame is ~33 MB of fill + upload, so a 1000-8000 Hz mouse must not drive one per event.
+/// Clicks, wheel, keys and render results are never delayed.
+const MOTION_PACE: Duration = Duration::from_millis(6);
+
+/// Whether to repaint now: always for immediate input, and for pending pointer-only changes
+/// once the motion pace since the last present has elapsed.
+fn repaint_now(immediate: bool, motion_pending: bool, now: Instant, last_present: Instant) -> bool {
+    immediate || (motion_pending && now >= last_present + MOTION_PACE)
+}
 use crate::worker::Notifier;
 
 const APP: &str = "nfua-pdf";
@@ -110,18 +123,31 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
     let xkb_event = xkb::enable_xkb_text_input(&conn);
     let mut keys = PhysicalKeys::from_connection(&conn);
     let mut text_keys = TextKeys::from_connection(&conn);
-    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watch =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
 
-    let mut surf = ShmSurface::new(&conn);
+    // Double-buffered: the next frame is painted while Xorg still reads the previous one, so a
+    // repaint never waits on a blocking sync round trip.
+    let mut surf = ShmSurface::new_double_buffered(&conn);
     surf.ensure_size(&conn, w, h);
     viewer.render(&mut surf);
     conn.map_window(win).map_err(|e| format!("map window: {e}"))?;
-    surf.present(&conn, win, zw.gc, zw.depth)?;
+    surf.present_and_swap(&conn, win, zw.gc, zw.depth)?;
+    let mut last_present = Instant::now();
+    // Hover/drag repaints waiting for the motion pace.
+    let mut motion_pending = false;
+
+    // Persistent poll set: X connection, wake socket, optional theme watcher.
+    let mut fds = vec![poll_in(conn.stream().as_raw_fd()), poll_in(wake.as_raw_fd())];
+    if let Some(watch) = &theme_watch {
+        fds.push(poll_in(watch.as_raw_fd()));
+    }
 
     let mut size = (w, h);
     let mut running = true;
     while running {
         let mut dirty = false;
+        let mut motion_dirty = false;
         let mut exposed = false;
         let mut busy = false;
         let mut motion: Option<(i32, i32)> = None;
@@ -136,7 +162,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
             // Only the newest pointer position matters, but it must not jump over a click.
             if !matches!(ev, Event::MotionNotify(_)) {
                 if let Some((mx, my)) = motion.take() {
-                    dirty |= viewer.on_motion(mx, my);
+                    motion_dirty |= viewer.on_motion(mx, my);
                 }
             }
             match ev {
@@ -156,7 +182,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
                     text_keys = TextKeys::from_connection(&conn);
                 }
                 // An XKB-aware client gets XKB NewKeyboard / Map notifies instead.
-                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keys = PhysicalKeys::from_connection(&conn);
                     text_keys = TextKeys::from_connection(&conn);
                 }
@@ -202,7 +228,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
             }
         }
         if let Some((mx, my)) = motion {
-            dirty |= viewer.on_motion(mx, my);
+            motion_dirty |= viewer.on_motion(mx, my);
         }
 
         // Background results. Empty the wake socket first, so no wake-up is ever lost.
@@ -213,6 +239,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
         }
         if let Some(watch) = theme_watch.as_mut() {
             if !watch.drain_changes().is_empty() {
+                let _ = i18n::reload_active_locale();
                 viewer.reload_theme();
                 dirty = true;
             }
@@ -249,16 +276,24 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
         if !running {
             break;
         }
+        // Clicks, wheel, keys and background results repaint at once; pointer-only repaints
+        // (hover, content and scrollbar drags from a 1000-8000 Hz mouse) are paced.
+        motion_pending |= motion_dirty;
+        dirty = repaint_now(dirty, motion_pending, Instant::now(), last_present);
         if dirty {
+            motion_pending = false;
+            surf.sync_before_draw(&conn)?;
             viewer.render(&mut surf);
             let new_title = viewer.window_title();
             if new_title != title {
                 title = new_title;
                 window_geom::set_window_title(&conn, win, &title);
             }
-        }
-        if dirty || exposed {
-            surf.present(&conn, win, zw.gc, zw.depth)?;
+            surf.present_and_swap(&conn, win, zw.gc, zw.depth)?;
+            last_present = Instant::now();
+        } else if exposed {
+            // Repair from the last presented frame (the back buffer is one frame old).
+            surf.present_rect(&conn, win, zw.gc, zw.depth, 0, 0, surf.width() as i32, surf.height() as i32)?;
         }
         let _ = conn.flush();
         // Round trips may have queued events inside x11rb, where poll(2) cannot see them.
@@ -266,18 +301,15 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
             continue;
         }
 
-        let mut fds = vec![poll_in(conn.stream().as_raw_fd()), poll_in(wake.as_raw_fd())];
-        if let Some(watch) = &theme_watch {
-            fds.push(poll_in(watch.as_raw_fd()));
+        let next = [next_timer, motion_pending.then_some(last_present + MOTION_PACE)]
+            .into_iter()
+            .flatten()
+            .min();
+        let timeout = next.map(|t| t.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)));
+        for f in &mut fds {
+            f.revents = 0;
         }
-        let timeout = next_timer.map_or(-1, |t| {
-            let left = t.saturating_duration_since(Instant::now());
-            left.as_millis().min(60_000) as libc::c_int + 1
-        });
-        // SAFETY: `fds` is a valid array of `fds.len()` pollfd structs for the whole call.
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
-        }
+        display_hz::ppoll_ns(&mut fds, timeout).map_err(|e| format!("poll: {e}"))?;
     }
 
     if let Some(store) = store {
@@ -407,5 +439,34 @@ impl TextKeys {
             }
         }
         xkb::keysym_to_char(self.map.lookup_with_level3(keycode, state, self.level3_mask))
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_only_repaints_are_paced_and_input_is_immediate() {
+        let t0 = Instant::now();
+        // Immediate input repaints at once, even right after a present.
+        assert!(repaint_now(true, false, t0, t0));
+        assert!(repaint_now(true, true, t0, t0));
+        // Pointer-only changes wait for the pace.
+        assert!(!repaint_now(false, true, t0 + Duration::from_millis(2), t0));
+        assert!(repaint_now(false, true, t0 + MOTION_PACE, t0));
+        // Nothing pending: nothing to do.
+        assert!(!repaint_now(false, false, t0 + Duration::from_secs(1), t0));
+        // An 8000 Hz burst over 60 ms yields at most one repaint per pace window.
+        let mut last = t0;
+        let mut frames = 0;
+        for i in 0..480u64 {
+            let now = t0 + Duration::from_micros(125 * i);
+            if repaint_now(false, true, now, last) {
+                frames += 1;
+                last = now;
+            }
+        }
+        assert!((9..=11).contains(&frames), "{frames}");
     }
 }

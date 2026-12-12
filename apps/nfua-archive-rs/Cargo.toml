@@ -1,0 +1,17 @@
+[package]
+name = "nfua-archive-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "NFUA Archive: standalone archive viewer"
+
+[dependencies]
+nfua-archive-core = { path = "../../crates/nfua-archive-core" }
+nfua-arcworker-rs = { path = "../nfua-arcworker-rs" }
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+nfua-explorer-rs = { path = "../nfua-explorer-rs" }
+libc.workspace = true
+serde_json.workspace = true
+x11rb.workspace = true
+zeroize = "1.8"

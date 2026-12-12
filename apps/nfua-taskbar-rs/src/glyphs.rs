@@ -22,7 +22,7 @@ use crate::config::BarEdge;
 
 pub type Rgb = (u8, u8, u8);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IconRgba {
     pub w: u32,
     pub h: u32,
@@ -171,6 +171,83 @@ pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, target: u32) -> IconRgba {
     }
 }
 
+/// Physical size of one tray icon (16 logical px) at `scale`: shared by the bar slots and the
+/// overflow flyout grid so an item never changes size when it moves between them.
+pub fn tray_icon_px(scale: f32) -> u32 {
+    (16.0 * scale).round().max(16.0) as u32
+}
+
+/// Pixels at or below this alpha count as empty margin when measuring an icon's content.
+const ICON_MARGIN_ALPHA: u8 = 16;
+
+/// Largest enlargement [`fit_icon_content`] applies to the content, so a deliberately tiny glyph
+/// (a status dot) is not blown up into a blob.
+pub const ICON_MAX_CONTENT_ZOOM: f32 = 1.5;
+
+/// Scale a tray icon to exactly `target`×`target`, first cropping the transparent margin the
+/// app baked around its artwork, so a padded pixmap (e.g. a 13 px glyph on a 16 px canvas)
+/// fills the slot like an edge-to-edge one.
+///
+/// The same amount is cut from every side (the smallest of the four margins), so the artwork
+/// keeps its own centring and aspect, and the crop never zooms the content more than
+/// [`ICON_MAX_CONTENT_ZOOM`]. Non-square canvases are centred on a square first.
+pub fn fit_icon_content(ic: &IconRgba, target: u32) -> IconRgba {
+    let target = target.max(1);
+    let (w, h) = (ic.w, ic.h);
+    if w == 0 || h == 0 || ic.rgba.len() < (w as usize) * (h as usize) * 4 {
+        return IconRgba {
+            w: target,
+            h: target,
+            rgba: vec![0; (target as usize) * (target as usize) * 4],
+        };
+    }
+    // Opaque bounding box.
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if ic.rgba[((y * w + x) as usize) * 4 + 3] > ICON_MARGIN_ALPHA {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return scale_rgba(&ic.rgba, w, h, target);
+    }
+    // Square canvas of side `side` with the source centred on it, then an equal crop all round.
+    let side = w.max(h);
+    let (ox, oy) = ((side - w) / 2, (side - h) / 2);
+    let margin = (x0 + ox)
+        .min(y0 + oy)
+        .min(side - (x1 + ox))
+        .min(side - (y1 + oy));
+    let min_side = ((side as f32 / ICON_MAX_CONTENT_ZOOM).ceil() as u32).clamp(1, side);
+    let margin = margin.min((side - min_side) / 2);
+    let crop = side - 2 * margin;
+    if margin == 0 && w == h {
+        return scale_rgba(&ic.rgba, w, h, target);
+    }
+    let mut sq = vec![0u8; (crop as usize) * (crop as usize) * 4];
+    for cy in 0..crop {
+        let sy = (cy + margin) as i64 - oy as i64;
+        if sy < 0 || sy >= h as i64 {
+            continue;
+        }
+        for cx in 0..crop {
+            let sx = (cx + margin) as i64 - ox as i64;
+            if sx < 0 || sx >= w as i64 {
+                continue;
+            }
+            let s = ((sy as usize) * (w as usize) + sx as usize) * 4;
+            let d = ((cy * crop + cx) as usize) * 4;
+            sq[d..d + 4].copy_from_slice(&ic.rgba[s..s + 4]);
+        }
+    }
+    scale_rgba(&sq, crop, crop, target)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_tile(
     surf: &mut ShmSurface,
@@ -192,7 +269,7 @@ pub fn draw_rounded_tile(
     let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
     let wf = w as f32;
     let hf = h as f32;
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to(r, 0.0);
     pb.line_to(wf - r, 0.0);
@@ -415,7 +492,50 @@ pub fn draw_grip_dots(surf: &mut ShmSurface, rect: [i32; 4], vertical_bar: bool,
     }
 }
 
+pub const LOGO_MIN_CONTRAST: f64 = 1.8;
+
+/// Paint one strict-90° Start logo square, applying `low_contrast` (`"outline"`, `"lift"`,
+/// or `"as_is"`) whenever a coloured square falls below `LOGO_MIN_CONTRAST` against `bar_bg`.
 #[allow(clippy::too_many_arguments)]
+fn paint_start_logo_square(
+    surf: &mut ShmSurface,
+    rx: i32,
+    ry: i32,
+    sq: i32,
+    col: Rgb,
+    ink: Rgb,
+    bar_bg: Rgb,
+    low_contrast: &str,
+) {
+    let low = col != ink
+        && nfua_common_rs::theme::contrast_ratio_rgb(col, bar_bg) < LOGO_MIN_CONTRAST;
+    if !low {
+        surf.fill_rect(rx, ry, sq, sq, col);
+        return;
+    }
+    match low_contrast {
+        "as_is" | "as-is" => {
+            surf.fill_rect(rx, ry, sq, sq, col);
+        }
+        "lift" | "shade" => {
+            let lifted = nfua_common_rs::theme::ensure_visible_on_bg(col, bar_bg, LOGO_MIN_CONTRAST);
+            surf.fill_rect(rx, ry, sq, sq, lifted);
+        }
+        _ => {
+            // "outline" (default): 1 px sharp-corner ink frame around the low-contrast square.
+            if sq >= 4 {
+                surf.fill_rect(rx, ry, sq, sq, ink);
+                surf.fill_rect(rx + 1, ry + 1, sq - 2, sq - 2, col);
+            } else {
+                let lifted =
+                    nfua_common_rs::theme::ensure_visible_on_bg(col, bar_bg, LOGO_MIN_CONTRAST);
+                surf.fill_rect(rx, ry, sq, sq, lifted);
+            }
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_start_logo(
     surf: &mut ShmSurface,
     cx: i32,
@@ -427,98 +547,30 @@ pub fn draw_start_logo(
     active_states: &HashSet<String>,
     glow: Option<(Rgb, u8, [i32; 4])>,
 ) {
-    if let Some((gc, strength, bounds)) = glow {
-        draw_start_glow(surf, bounds, gc, strength);
-    }
-
-    // Canonical NFUA brand emblem via shared dialogs::draw_nfua_logo_3x3 (strict 90° sharp corners!)
-    if colours == "nfua" && pattern == "all" && active_states.is_empty() {
-        let x0 = cx - size_px / 2;
-        let y0 = cy - size_px / 2;
-        dialogs::draw_nfua_logo_3x3(surf, x0, y0, size_px);
-        return;
-    }
-
-    let (m, sq, gap) = logo_grid_geometry(size_px);
-    let x0 = cx - size_px / 2;
-    let y0 = cy - size_px / 2;
-
-    let mut squares: [Option<Rgb>; 9] = [None; 9];
-    let mask = logo_pattern_mask(pattern);
-    for i in 0..9 {
-        if !mask[i] {
-            continue;
-        }
-        let c = match colours {
-            "nfua" => {
-                if i == 4 {
-                    dialogs::NFUA_LOGO_YELLOW
-                } else {
-                    dialogs::NFUA_LOGO_BLUE
-                }
-            }
-            "esports" => {
-                if i == 4 {
-                    (0x38, 0xbd, 0xf8)
-                } else {
-                    (0x00, 0x78, 0xd7)
-                }
-            }
-            "ua-dual" => {
-                if i < 6 {
-                    (0x00, 0x78, 0xff)
-                } else {
-                    (0xff, 0xd5, 0x00)
-                }
-            }
-            "ua-left-flag" => match i {
-                3 => (0x00, 0x78, 0xff),
-                6 => (0xff, 0xd5, 0x00),
-                _ => ink,
-            },
-            _ => ink,
-        };
-        squares[i] = Some(c);
-    }
-
-    if active_states.contains("game") {
-        let green = (0x2b, 0xd9, 0x4a);
-        squares = [
-            None,
-            Some(green),
-            None,
-            Some(green),
-            None,
-            Some(green),
-            None,
-            Some(green),
-            None,
-        ];
-    }
-    if active_states.contains("mic") {
-        squares[4] = Some((0xe8, 0x22, 0x2b));
-    }
-    if active_states.contains("camera") {
-        squares[3] = Some((0x00, 0x80, 0x80));
-        squares[5] = Some((0x00, 0x80, 0x80));
-    }
-
-    // Strict 90° sharp corners (rx=0): exact integer pixel rectangles!
-    for r in 0..3 {
-        for c in 0..3 {
-            if let Some(col) = squares[r * 3 + c] {
-                let rx = x0 + m + c as i32 * (sq + gap);
-                let ry = y0 + m + r as i32 * (sq + gap);
-                surf.fill_rect(rx, ry, sq, sq, col);
-            }
-        }
-    }
+    let dark = nfua_common_rs::theme::relative_luminance_rgb(ink) > 0.35;
+    let bar_bg: Rgb = if dark { (0x10, 0x10, 0x10) } else { (0xcc, 0xcc, 0xcc) };
+    draw_start_logo_with_options(
+        surf,
+        cx,
+        cy,
+        size_px,
+        ink,
+        (0x00, 0x78, 0xd7),
+        dark,
+        bar_bg,
+        "outline",
+        pattern,
+        colours,
+        active_states,
+        None,
+        glow,
+    );
 }
 
 /// Draw the 3×3 Start logo with an optional dynamic `LogoPattern` rule layer (priority 60,
 /// between Game Mode (50) and Mic/Camera/Clock-ringing (80+)).
 /// Strictly preserves 90° sharp corners (`rx=0`) on EVERY square!
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_start_logo_with_rule(
     surf: &mut ShmSurface,
     cx: i32,
@@ -533,22 +585,66 @@ pub fn draw_start_logo_with_rule(
     rule_pattern: Option<&crate::logo_patterns::LogoPattern>,
     glow: Option<(Rgb, u8, [i32; 4])>,
 ) {
-    if rule_pattern.is_none() {
-        draw_start_logo(
-            surf,
-            cx,
-            cy,
-            size_px,
-            ink,
-            pattern,
-            colours,
-            active_states,
-            glow,
-        );
-        return;
-    }
+    let bar_bg: Rgb = if dark { (0x10, 0x10, 0x10) } else { (0xcc, 0xcc, 0xcc) };
+    draw_start_logo_with_options(
+        surf,
+        cx,
+        cy,
+        size_px,
+        ink,
+        accent,
+        dark,
+        bar_bg,
+        "outline",
+        pattern,
+        colours,
+        active_states,
+        rule_pattern,
+        glow,
+    );
+}
+
+/// Draw the 3×3 Start logo with full contrast-guard options (`bar_bg` + `low_contrast`:
+/// `"outline"`, `"lift"`, or `"as_is"`). Strictly preserves 90° sharp corners (`rx=0`)!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_start_logo_with_options(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    size_px: i32,
+    ink: Rgb,
+    accent: Rgb,
+    dark: bool,
+    bar_bg: Rgb,
+    low_contrast: &str,
+    pattern: &str,
+    colours: &str,
+    active_states: &HashSet<String>,
+    rule_pattern: Option<&crate::logo_patterns::LogoPattern>,
+    glow: Option<(Rgb, u8, [i32; 4])>,
+) {
     if let Some((gc, strength, bounds)) = glow {
         draw_start_glow(surf, bounds, gc, strength);
+    }
+
+    // Canonical NFUA brand emblem via shared dialogs::draw_nfua_logo_3x3 (strict 90° sharp corners!)
+    // Skip shortcut if low_contrast protection needs to outline/lift against a matching custom bar bg.
+    let nfua_needs_guard = low_contrast != "as_is"
+        && low_contrast != "as-is"
+        && (nfua_common_rs::theme::contrast_ratio_rgb(dialogs::NFUA_LOGO_BLUE, bar_bg)
+            < LOGO_MIN_CONTRAST
+            || nfua_common_rs::theme::contrast_ratio_rgb(dialogs::NFUA_LOGO_YELLOW, bar_bg)
+                < LOGO_MIN_CONTRAST);
+    if rule_pattern.is_none()
+        && colours == "nfua"
+        && pattern == "all"
+        && active_states.is_empty()
+        && !nfua_needs_guard
+    {
+        let x0 = cx - size_px / 2;
+        let y0 = cy - size_px / 2;
+        dialogs::draw_nfua_logo_3x3(surf, x0, y0, size_px);
+        return;
     }
 
     let (m, sq, gap) = logo_grid_geometry(size_px);
@@ -611,7 +707,7 @@ pub fn draw_start_logo_with_rule(
 
     let safe_accent = nfua_common_rs::theme::ensure_visible_on_bg(
         accent,
-        if dark { (0x10, 0x10, 0x10) } else { (0xee, 0xee, 0xee) },
+        bar_bg,
         3.5,
     );
 
@@ -647,8 +743,96 @@ pub fn draw_start_logo_with_rule(
             if let Some(col) = squares[r * 3 + c] {
                 let rx = x0 + m + c as i32 * (sq + gap);
                 let ry = y0 + m + r as i32 * (sq + gap);
-                surf.fill_rect(rx, ry, sq, sq, col);
+                paint_start_logo_square(surf, rx, ry, sq, col, ink, bar_bg, low_contrast);
             }
+        }
+    }
+}
+
+/// Remote-Active Security Alert palette for the Start button 3×3 NFUA emblem.
+pub const REMOTE_ACTIVE_OUTER_RGB: Rgb = (0xef, 0x44, 0x44);
+pub const REMOTE_ACTIVE_OUTER_HOVER_RGB: Rgb = (0xff, 0x4d, 0x4d);
+pub const REMOTE_ACTIVE_CENTER_RGB: Rgb = (0xff, 0xd7, 0x00);
+
+/// Render the Start button in unmistakable Remote-Active Security Alert mode:
+/// - Subtle crimson red (`0xEF4444`) radial glow behind the Start button
+/// - 8 outer NFUA 3×3 squares in vivid crimson red (`0xEF4444`, `#FF4D4D` on hover)
+/// - Center NFUA square in bright gold (`0xFFD700`) for maximum contrast & brand identity
+/// - 100% strict 90° sharp corners (`rx=0`) on every square and the edge accent bar
+/// - Crisp 2 logical-px red accent bar along the Start button edge, DPI-scaled cleanly across
+///   100%/125%/150%/175%/200%.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_remote_active_start_button(
+    surf: &mut ShmSurface,
+    start_rect: [i32; 4],
+    size_px: i32,
+    scale: f32,
+    hovered: bool,
+    dark: bool,
+    bar_bg: Rgb,
+    ink: Rgb,
+    low_contrast: &str,
+    glow_bounds: [i32; 4],
+    edge: crate::config::BarEdge,
+) {
+    let outer_rgb = if hovered {
+        REMOTE_ACTIVE_OUTER_HOVER_RGB
+    } else {
+        REMOTE_ACTIVE_OUTER_RGB
+    };
+    let glow_strength: u8 = if dark {
+        if hovered { 68 } else { 52 }
+    } else if hovered {
+        34
+    } else {
+        24
+    };
+    draw_start_glow(surf, glow_bounds, REMOTE_ACTIVE_OUTER_RGB, glow_strength);
+
+    let [sx, sy, sw, sh] = start_rect;
+    let cx = sx + sw / 2;
+    let cy = sy + sh / 2;
+    let (m, sq, gap) = logo_grid_geometry(size_px);
+    let x0 = cx - size_px / 2;
+    let y0 = cy - size_px / 2;
+
+    // Strict 90° sharp corners (rx=0): exact integer pixel rectangles!
+    for r in 0..3 {
+        for c in 0..3 {
+            let col = if r == 1 && c == 1 {
+                REMOTE_ACTIVE_CENTER_RGB
+            } else {
+                outer_rgb
+            };
+            let rx = x0 + m + c * (sq + gap);
+            let ry = y0 + m + r * (sq + gap);
+            paint_start_logo_square(surf, rx, ry, sq, col, ink, bar_bg, low_contrast);
+        }
+    }
+
+    // Crisp 2 logical-px red accent underline/bar (strict 90° sharp pixels, DPI-scaled).
+    let bar_t = (2.0 * scale).round().max(2.0) as i32;
+    let inset = (4.0 * scale).round().max(2.0) as i32;
+    match edge {
+        crate::config::BarEdge::Bottom => {
+            let bw = (sw - inset * 2).max(4);
+            let bx = sx + (sw - bw) / 2;
+            surf.fill_rect(bx, sy + sh - bar_t, bw, bar_t, outer_rgb);
+        }
+        crate::config::BarEdge::Top => {
+            let bw = (sw - inset * 2).max(4);
+            let bx = sx + (sw - bw) / 2;
+            surf.fill_rect(bx, sy, bw, bar_t, outer_rgb);
+        }
+        crate::config::BarEdge::Left => {
+            let bh = (sh - inset * 2).max(4);
+            let by = sy + (sh - bh) / 2;
+            surf.fill_rect(sx, by, bar_t, bh, outer_rgb);
+        }
+        crate::config::BarEdge::Right => {
+            let bh = (sh - inset * 2).max(4);
+            let by = sy + (sh - bh) / 2;
+            surf.fill_rect(sx + sw - bar_t, by, bar_t, bh, outer_rgb);
         }
     }
 }
@@ -894,6 +1078,7 @@ pub fn draw_network_glyph(
     dark: bool,
 ) {
     let sz = (h_px + 4).max(16) as u32;
+    let szi = sz as i32;
     let Some(mut pm) = tiny_skia::Pixmap::new(sz, sz) else {
         return;
     };
@@ -902,14 +1087,64 @@ pub fn draw_network_glyph(
     paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
     paint.anti_alias = true;
 
+    // Hard-pixel integer rectangle helper (zero fractional anti-alias blur at 100%-200%).
+    let fill_px = |pm: &mut tiny_skia::Pixmap, x0: i32, y0: i32, w: i32, h: i32, col: Rgb| {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let rx0 = x0.max(0);
+        let ry0 = y0.max(0);
+        let rx1 = (x0 + w).min(pw);
+        let ry1 = (y0 + h).min(ph);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let data = pm.data_mut();
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let off = ((y * pw + x) as usize) * 4;
+                data[off] = col.0;
+                data[off + 1] = col.1;
+                data[off + 2] = col.2;
+                data[off + 3] = 255;
+            }
+        }
+    };
+    let clear_px = |pm: &mut tiny_skia::Pixmap, x0: i32, y0: i32, w: i32, h: i32| {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let rx0 = x0.max(0);
+        let ry0 = y0.max(0);
+        let rx1 = (x0 + w).min(pw);
+        let ry1 = (y0 + h).min(ph);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let data = pm.data_mut();
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let off = ((y * pw + x) as usize) * 4;
+                data[off] = 0;
+                data[off + 1] = 0;
+                data[off + 2] = 0;
+                data[off + 3] = 0;
+            }
+        }
+    };
+
     match kind {
         NetKind::Wifi(level) => {
             let h = h_px as f32;
-            let lw = (h / 14.0).max(1.2);
-            let y0 = (sf - h) / 2.0;
-            let mcx = sf / 2.0;
-            let dot_r = (lw * 0.78).max(1.4);
-            let base = y0 + h - dot_r;
+            let lw = if szi < 24 { 1.45 } else { (h / 13.0).round().max(2.0) };
+            let y0 = ((sf - h) / 2.0).floor();
+            let mcx = (sf / 2.0).floor() + if sz % 2 == 1 { 0.5 } else { 0.0 };
+            let dot_r = (lw * 0.85).max(1.35);
+            let base = (y0 + h - dot_r).round();
             let r_max = (base - (y0 + lw / 2.0)).max(3.0);
 
             if let Some(dot) = tiny_skia::PathBuilder::from_circle(mcx, base, dot_r) {
@@ -927,13 +1162,13 @@ pub fn draw_network_glyph(
                 ..Default::default()
             };
             for i in 1..=3 {
-                let r = r_max * (i as f32) / 3.0;
+                let r = (r_max * (i as f32) / 3.0).round().max(2.5);
                 let a_alpha = if i <= level.max(1) as i32 { 255u8 } else { 102u8 };
                 let mut ap = tiny_skia::Paint::default();
                 ap.set_color_rgba8(ink.0, ink.1, ink.2, a_alpha);
                 ap.anti_alias = true;
                 let mut pb = tiny_skia::PathBuilder::new();
-                let steps = 16;
+                let steps = 20;
                 for st in 0..=steps {
                     let deg = 225.0 + 90.0 * (st as f32 / steps as f32);
                     let rad = deg.to_radians();
@@ -951,33 +1186,65 @@ pub fn draw_network_glyph(
             }
         }
         NetKind::Airplane => {
-            let h = h_px as f32;
-            let x0 = (sf - h) / 2.0;
-            let y0 = (sf - h) / 2.0;
-            let mcx = x0 + h / 2.0;
-            let fw = ((h / 14.0) * 0.95).max(1.5);
+            // Crisp horizontal right-pointing airplane silhouette on an integer-aligned centerline,
+            // clearly legible at 100% (18 px) through 200% (32 px).
+            let t_body = (sf / 9.0).round().max(2.0) as i32; // 2 px @ 100%, 4 px @ 200%
+            let cy_top = (szi - t_body) / 2;
+            let cy_mid = cy_top as f32 + (t_body as f32) * 0.5;
+            let x_tail = (sf * 0.08).round() as i32;
+            let x_nose = szi - (sf * 0.06).round() as i32;
+            let wing_x_front = (sf * 0.64).round() as i32;
+            let wing_x_back = (sf * 0.42).round() as i32;
+            let wing_x_tip_front = (sf * 0.46).round() as i32;
+            let wing_x_tip_back = (sf * 0.30).round() as i32;
+            let wing_y_top = (sf * 0.08).round() as i32;
+            let wing_y_bot = szi - wing_y_top;
+            let tail_x_back = x_tail;
+            let tail_x_front = (sf * 0.25).round() as i32;
+            let tail_y_top = (sf * 0.24).round() as i32;
+            let tail_y_bot = szi - tail_y_top;
+
+            // Fuselage bar (strictly pixel-snapped horizontal bar + tapered nose)
+            let nose_len = (sf * 0.14).round().max(2.0) as i32;
+            fill_px(&mut pm, x_tail + 1, cy_top, (x_nose - nose_len - (x_tail + 1)).max(2), t_body, ink);
+            // Tapered nose & swept wings + tail fin rendered crisp with exact symmetry
             let mut pb = tiny_skia::PathBuilder::new();
-            pb.move_to(mcx, y0 + 0.5);
-            pb.line_to(mcx + fw / 2.0, y0 + h * 0.30);
-            pb.line_to(x0 + h - 0.5, y0 + h * 0.56);
-            pb.line_to(x0 + h - 0.5, y0 + h * 0.68);
-            pb.line_to(mcx + fw / 2.0, y0 + h * 0.54);
-            pb.line_to(mcx + fw / 2.0, y0 + h * 0.80);
-            pb.line_to(mcx + h * 0.22, y0 + h * 0.94);
-            pb.line_to(mcx + h * 0.22, y0 + h);
-            pb.line_to(mcx, y0 + h * 0.92);
-            pb.line_to(mcx - h * 0.22, y0 + h);
-            pb.line_to(mcx - h * 0.22, y0 + h * 0.94);
-            pb.line_to(mcx - fw / 2.0, y0 + h * 0.80);
-            pb.line_to(mcx - fw / 2.0, y0 + h * 0.54);
-            pb.line_to(x0 + 0.5, y0 + h * 0.68);
-            pb.line_to(x0 + 0.5, y0 + h * 0.56);
-            pb.line_to(mcx - fw / 2.0, y0 + h * 0.30);
+            // Nose cone
+            pb.move_to((x_nose - nose_len) as f32, cy_top as f32);
+            pb.line_to(x_nose as f32, cy_mid);
+            pb.line_to((x_nose - nose_len) as f32, (cy_top + t_body) as f32);
+            pb.close();
+            // Upper swept wing
+            pb.move_to(wing_x_front as f32, cy_top as f32);
+            pb.line_to(wing_x_tip_front as f32, wing_y_top as f32);
+            pb.line_to(wing_x_tip_back as f32, wing_y_top as f32);
+            pb.line_to(wing_x_back as f32, cy_top as f32);
+            pb.close();
+            // Lower swept wing (exact mirror)
+            pb.move_to(wing_x_front as f32, (cy_top + t_body) as f32);
+            pb.line_to(wing_x_tip_front as f32, wing_y_bot as f32);
+            pb.line_to(wing_x_tip_back as f32, wing_y_bot as f32);
+            pb.line_to(wing_x_back as f32, (cy_top + t_body) as f32);
+            pb.close();
+            // Upper tail fin
+            pb.move_to(tail_x_front as f32, cy_top as f32);
+            pb.line_to((tail_x_back + 2) as f32, tail_y_top as f32);
+            pb.line_to(tail_x_back as f32, tail_y_top as f32);
+            pb.line_to((tail_x_back + 1) as f32, cy_top as f32);
+            pb.close();
+            // Lower tail fin (exact mirror)
+            pb.move_to(tail_x_front as f32, (cy_top + t_body) as f32);
+            pb.line_to((tail_x_back + 2) as f32, tail_y_bot as f32);
+            pb.line_to(tail_x_back as f32, tail_y_bot as f32);
+            pb.line_to((tail_x_back + 1) as f32, (cy_top + t_body) as f32);
             pb.close();
             if let Some(p) = pb.finish() {
+                let mut hp = tiny_skia::Paint::default();
+                hp.set_color_rgba8(ink.0, ink.1, ink.2, 255);
+                hp.anti_alias = sz >= 24;
                 pm.fill_path(
                     &p,
-                    &paint,
+                    &hp,
                     tiny_skia::FillRule::Winding,
                     tiny_skia::Transform::identity(),
                     None,
@@ -985,84 +1252,80 @@ pub fn draw_network_glyph(
             }
         }
         NetKind::Wired | NetKind::Disconnected => {
-            // Exact geometry from `icons/net/wired.svg` (viewBox 2.7188 2.6719 26.5625 26.5625)
-            let map_x = |vx: f32| -> f32 { (vx - 2.7188) / 26.5625 * sf };
-            let map_y = |vy: f32| -> f32 { (vy - 2.6719) / 26.5625 * sf };
-            let sw1 = (1.8 / 26.5625 * sf).max(1.5);
-            let sw2 = (1.3 / 26.5625 * sf).max(1.1);
-            let st1 = tiny_skia::Stroke {
-                width: sw1,
-                line_cap: tiny_skia::LineCap::Butt,
-                line_join: tiny_skia::LineJoin::Miter,
-                ..Default::default()
-            };
-            let st2 = tiny_skia::Stroke {
-                width: sw2,
-                line_cap: tiny_skia::LineCap::Butt,
-                ..Default::default()
-            };
+            // Hard-pixel integer geometry matching `icons/net/wired.svg` (Monitor top-right +
+            // RJ45 Ethernet plug bottom-left): zero fractional anti-alias blur at 100%-200%.
+            let t = (sf / 15.0).round().max(1.0) as i32; // 1 px @ 100%/125%, 2 px @ 150%-200%
+            let tp = if szi >= 30 { 2 } else { 1 };
 
-            // Monitor top-right
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.move_to(map_x(10.4), map_y(12.8));
-            pb.line_to(map_x(10.4), map_y(4.8));
-            pb.line_to(map_x(28.4), map_y(4.8));
-            pb.line_to(map_x(28.4), map_y(19.2));
-            pb.line_to(map_x(15.0), map_y(19.2));
-            if let Some(p) = pb.finish() {
-                pm.stroke_path(&p, &paint, &st1, tiny_skia::Transform::identity(), None);
+            // RJ45 Ethernet plug (bottom-left) with guaranteed symmetric pins & dead-center cord
+            let plug_x0 = (sf * 0.04).round().max(1.0) as i32;
+            let plug_y0 = (sf * 0.48).round() as i32;
+            let plug_h = ((sf * 0.34).round() as i32).max(3 * t + 2);
+            let min_plug_w = 2 * t + 2 * tp + 3;
+            let mut plug_w = ((sf * 0.34).round() as i32).max(min_plug_w);
+            if (plug_w - t) % 2 != 0 {
+                plug_w += 1;
             }
-            // Monitor neck & foot
-            let mut pb2 = tiny_skia::PathBuilder::new();
-            pb2.move_to(map_x(19.4), map_y(19.2));
-            pb2.line_to(map_x(19.4), map_y(24.2));
-            pb2.move_to(map_x(15.6), map_y(24.2));
-            pb2.line_to(map_x(23.2), map_y(24.2));
-            if let Some(p) = pb2.finish() {
-                pm.stroke_path(&p, &paint, &st1, tiny_skia::Transform::identity(), None);
+            let plug_x1 = plug_x0 + plug_w;
+            let plug_y1 = (plug_y0 + plug_h).min(szi - 2 * t);
+            let cord_x = plug_x0 + (plug_w - t) / 2;
+            let cord_y1 = (szi - (sf * 0.03).round() as i32).min(szi);
+
+            // Monitor (top-right) with clean separation gap around the plug
+            let mon_x0 = (sf * 0.29).round() as i32;
+            let mon_y0 = (sf * 0.08).round().max(1.0) as i32;
+            let mon_x1 = (szi - (sf * 0.04).round().max(1.0) as i32).max(mon_x0 + 6 * t);
+            let mon_y1 = (sf * 0.65).round() as i32;
+            let gap = t.max(1);
+
+            // Monitor top, right, partial left (above plug), partial bottom (right of plug)
+            fill_px(&mut pm, mon_x0, mon_y0, mon_x1 - mon_x0, t, ink);
+            fill_px(&mut pm, mon_x1 - t, mon_y0, t, mon_y1 - mon_y0, ink);
+            let mon_left_y1 = (plug_y0 - gap).max(mon_y0 + t);
+            fill_px(&mut pm, mon_x0, mon_y0, t, mon_left_y1 - mon_y0, ink);
+            let mon_bot_x0 = (plug_x1 + gap).min(mon_x1 - t);
+            fill_px(&mut pm, mon_bot_x0, mon_y1 - t, mon_x1 - mon_bot_x0, t, ink);
+
+            // Monitor neck & foot (centered on monitor)
+            let neck_x = mon_x0 + (mon_x1 - mon_x0 - t) / 2;
+            let foot_y = (sf * 0.84).round().min(sf - t as f32) as i32;
+            fill_px(&mut pm, neck_x, mon_y1, t, (foot_y - mon_y1).max(t), ink);
+            let mut foot_w = ((sf * 0.30).round() as i32).max(3 * t);
+            if (foot_w - t) % 2 != 0 {
+                foot_w += 1;
             }
-            // RJ45 Ethernet plug bottom-left
-            if let Some(rect) = tiny_skia::Rect::from_xywh(
-                map_x(3.6),
-                map_y(15.2),
-                map_x(11.6) - map_x(3.6),
-                map_y(23.6) - map_y(15.2),
-            ) {
-                let p = tiny_skia::PathBuilder::from_rect(rect);
-                pm.stroke_path(&p, &paint, &st1, tiny_skia::Transform::identity(), None);
-            }
-            let mut pins = tiny_skia::PathBuilder::new();
-            pins.move_to(map_x(6.3), map_y(15.2));
-            pins.line_to(map_x(6.3), map_y(18.2));
-            pins.move_to(map_x(8.9), map_y(15.2));
-            pins.line_to(map_x(8.9), map_y(18.2));
-            if let Some(p) = pins.finish() {
-                pm.stroke_path(&p, &paint, &st2, tiny_skia::Transform::identity(), None);
-            }
-            let mut cord = tiny_skia::PathBuilder::new();
-            cord.move_to(map_x(7.6), map_y(23.6));
-            cord.line_to(map_x(7.6), map_y(28.0));
-            if let Some(p) = cord.finish() {
-                pm.stroke_path(&p, &paint, &st1, tiny_skia::Transform::identity(), None);
-            }
+            let foot_x0 = neck_x - (foot_w - t) / 2;
+            fill_px(&mut pm, foot_x0, foot_y, foot_w, t, ink);
+
+            // RJ45 plug frame
+            fill_px(&mut pm, plug_x0, plug_y0, plug_w, t, ink);
+            fill_px(&mut pm, plug_x0, plug_y1 - t, plug_w, t, ink);
+            fill_px(&mut pm, plug_x0, plug_y0, t, plug_y1 - plug_y0, ink);
+            fill_px(&mut pm, plug_x1 - t, plug_y0, t, plug_y1 - plug_y0, ink);
+
+            // Two symmetric RJ45 pins hanging from plug top
+            let pin_span = plug_w - 2 * t;
+            let side_gap = ((pin_span - 2 * tp) / 3).max(1);
+            let pin1_x = plug_x0 + t + side_gap;
+            let pin2_x = plug_x1 - t - side_gap - tp;
+            let pin_h = ((plug_y1 - plug_y0 - 2 * t) / 2).max(1);
+            fill_px(&mut pm, pin1_x, plug_y0 + t, tp, pin_h, ink);
+            fill_px(&mut pm, pin2_x, plug_y0 + t, tp, pin_h, ink);
+
+            // Bottom Ethernet cable cord (dead center)
+            fill_px(&mut pm, cord_x, plug_y1, t, (cord_y1 - plug_y1).max(t), ink);
 
             if kind == NetKind::Disconnected {
                 let off_col: Rgb = if dark { (0xff, 0x5a, 0x4f) } else { (0xc4, 0x23, 0x1a) };
-                let mut xp = tiny_skia::Paint::default();
-                xp.set_color_rgba8(off_col.0, off_col.1, off_col.2, 255);
-                xp.anti_alias = true;
-                let xst = tiny_skia::Stroke {
-                    width: (sf * 0.08).max(1.5),
-                    line_cap: tiny_skia::LineCap::Round,
-                    ..Default::default()
-                };
-                let mut xb = tiny_skia::PathBuilder::new();
-                xb.move_to(sf * 0.62, sf * 0.62);
-                xb.line_to(sf * 0.94, sf * 0.94);
-                xb.move_to(sf * 0.94, sf * 0.62);
-                xb.line_to(sf * 0.62, sf * 0.94);
-                if let Some(p) = xb.finish() {
-                    pm.stroke_path(&p, &xp, &xst, tiny_skia::Transform::identity(), None);
+                // Crisp pixel-snapped red X in bottom-right with 1px knockout clearance
+                let x_sz = ((sf * 0.36).round() as i32).max(5);
+                let bx0 = szi - x_sz;
+                let by0 = szi - x_sz;
+                clear_px(&mut pm, bx0 - 1, by0 - 1, x_sz + 2, x_sz + 2);
+                let arm = t.max(1);
+                for i in 0..x_sz {
+                    fill_px(&mut pm, bx0 + i, by0 + i, arm, arm, off_col);
+                    fill_px(&mut pm, bx0 + (x_sz - 1 - i), by0 + i, arm, arm, off_col);
                 }
             }
         }
@@ -1097,10 +1360,75 @@ pub fn draw_mute_slash(surf: &mut ShmSurface, x: i32, y: i32, size: i32, red: Rg
     blit_premul_pixmap(surf, x, y, &pm);
 }
 
+/// Microphone: capsule, holder arc and stand, stroked in `ink` inside a `box_px` square centred
+/// on (`cx`, `cy`). Muted adds the red slash of the speaker glyph, rimmed in `rim`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mic_glyph(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    box_px: i32,
+    ink: Rgb,
+    muted: bool,
+    red: Rgb,
+    rim: Rgb,
+) {
+    let size = box_px.max(10);
+    let Some(mut pm) = tiny_skia::Pixmap::new(size as u32, size as u32) else {
+        return;
+    };
+    let s = size as f32;
+    let lw = (s / 12.0).max(1.25);
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
+    paint.anti_alias = true;
+    // Capsule
+    let (cw, ch) = (s * 0.30, s * 0.50);
+    let (cx0, cy0) = ((s - cw) / 2.0, s * 0.08);
+    if let Some(r) = tiny_skia::Rect::from_xywh(cx0, cy0, cw, ch) {
+        let mut pb = tiny_skia::PathBuilder::new();
+        let rad = cw / 2.0;
+        pb.move_to(r.left(), r.top() + rad);
+        pb.quad_to(r.left(), r.top(), r.left() + rad, r.top());
+        pb.quad_to(r.right(), r.top(), r.right(), r.top() + rad);
+        pb.line_to(r.right(), r.bottom() - rad);
+        pb.quad_to(r.right(), r.bottom(), r.left() + rad, r.bottom());
+        pb.quad_to(r.left(), r.bottom(), r.left(), r.bottom() - rad);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+    }
+    // Holder arc, stem and foot
+    let mut pb = tiny_skia::PathBuilder::new();
+    let (al, ar, at) = (s * 0.22, s * 0.78, s * 0.40);
+    let ab = s * 0.70;
+    pb.move_to(al, at);
+    pb.cubic_to(al, ab + s * 0.02, ar, ab + s * 0.02, ar, at);
+    pb.move_to(s / 2.0, ab);
+    pb.line_to(s / 2.0, s * 0.88);
+    pb.move_to(s * 0.32, s * 0.90);
+    pb.line_to(s * 0.68, s * 0.90);
+    if let Some(path) = pb.finish() {
+        let stroke = tiny_skia::Stroke {
+            width: lw,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+    let (x, y) = (cx - size / 2, cy - size / 2);
+    blit_premul_pixmap(surf, x, y, &pm);
+    if muted {
+        draw_mute_slash(surf, x, y, size, red, rim);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Volume Speaker Glyph (Exact `glyphs.py` surface_volume: Outline Speaker + Waves / X)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_speaker_glyph(
     surf: &mut ShmSurface,
     cx: i32,
@@ -1296,7 +1624,7 @@ pub fn draw_ac_bubble_glyph(
     let rw = w as f32 - t as f32;
     let rh = body_h as f32 - t as f32;
     let r = (lw * 0.65).min(2.0).min(rw / 2.0).min(rh / 2.0);
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to(rx + r, ry);
     pb.line_to(rx + rw - r, ry);
@@ -1348,8 +1676,10 @@ pub fn draw_ac_bubble_glyph(
     cpb.line_to(tx - tf, (y0 + h) as f32 - 2.0 * tf);
     cpb.close();
     if let Some(p) = cpb.finish() {
-        let mut clear_p = tiny_skia::Paint::default();
-        clear_p.blend_mode = tiny_skia::BlendMode::Clear;
+        let clear_p = tiny_skia::Paint {
+            blend_mode: tiny_skia::BlendMode::Clear,
+            ..Default::default()
+        };
         pm.fill_path(
             &p,
             &clear_p,
@@ -1446,4 +1776,64 @@ pub fn draw_wall_dot(
     }
 
     [dx, dy, outer, outer]
+}
+
+#[cfg(test)]
+mod net_glyph_tests {
+    use super::*;
+
+    #[test]
+    fn wired_glyph_has_zero_antialiased_blur_pixels_at_all_scales() {
+        let bg: Rgb = (0x10, 0x10, 0x10);
+        let ink: Rgb = (0xff, 0xff, 0xff);
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let gh = glyph_height(scale);
+            let mut surf = ShmSurface::new_offscreen(64, 64);
+            surf.fill_rect(0, 0, 64, 64, bg);
+            draw_network_glyph(&mut surf, 32, 32, gh, NetKind::Wired, ink, true);
+            let px = surf.pixels();
+            let mut lit = 0usize;
+            for chunk in px.as_chunks::<4>().0 {
+                let rgb = (chunk[2], chunk[1], chunk[0]);
+                assert!(
+                    rgb == bg || rgb == ink,
+                    "wired glyph at scale={scale} (gh={gh}) produced blurry intermediate pixel {rgb:?}"
+                );
+                if rgb == ink {
+                    lit += 1;
+                }
+            }
+            assert!(lit >= 30, "wired glyph at scale={scale} drew too few pixels: {lit}");
+        }
+
+        // Optional visual inspection sheet when NFUA_DUMP_NET_GLYPHS is set
+        if let Ok(out_path) = std::env::var("NFUA_DUMP_NET_GLYPHS") {
+            let scales = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+            let kinds = [
+                NetKind::Wired,
+                NetKind::Disconnected,
+                NetKind::Wifi(4),
+                NetKind::Airplane,
+            ];
+            let cell = 44i32;
+            let w = (scales.len() as i32) * cell;
+            let h = (kinds.len() as i32) * cell;
+            let mut sheet = ShmSurface::new_offscreen(w as u32, h as u32);
+            sheet.fill_rect(0, 0, w, h, (0x14, 0x14, 0x14));
+            for (r, &kind) in kinds.iter().enumerate() {
+                for (c, &sc) in scales.iter().enumerate() {
+                    let cx = c as i32 * cell + cell / 2;
+                    let cy = r as i32 * cell + cell / 2;
+                    draw_network_glyph(&mut sheet, cx, cy, glyph_height(sc), kind, ink, true);
+                }
+            }
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in sheet.pixels().as_chunks::<4>().0 {
+                ppm.push(px[2]);
+                ppm.push(px[1]);
+                ppm.push(px[0]);
+            }
+            let _ = std::fs::write(&out_path, ppm);
+        }
+    }
 }

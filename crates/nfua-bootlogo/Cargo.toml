@@ -1,0 +1,18 @@
+[package]
+name = "nfua-bootlogo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "NFUA OS boot logo: the sharp 90-degree 3x3 emblem as BMP, PNG and raw framebuffer pixels"
+
+[features]
+default = []
+# PNG output (GRUB background). Off for the initramfs painter, which only needs raw pixels.
+png = ["dep:png"]
+
+[dependencies]
+png = { workspace = true, optional = true }
+
+[dev-dependencies]
+png.workspace = true

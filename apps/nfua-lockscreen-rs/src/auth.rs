@@ -539,10 +539,7 @@ impl AuthSession {
         let mut cancelled = false;
         let mut submitted = false;
 
-        loop {
-            let Ok(Some((kind, msg))) = read_authproto_packet(&mut in_f, 511) else {
-                break;
-            };
+        while let Ok(Some((kind, msg))) = read_authproto_packet(&mut in_f, 511) {
             match kind {
                 b'i' => self.say(&format!("info {msg}"))?,
                 b'e' => self.say(&format!("error {msg}"))?,

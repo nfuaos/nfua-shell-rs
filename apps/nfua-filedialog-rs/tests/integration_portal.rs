@@ -261,6 +261,7 @@ fn test_filedialog_portal_dbus_open_save_savefiles_and_version() {
     let daemon = Command::new(&bin)
         .arg("--serve")
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
+        .env("NFUA_FILEDIALOG_ALLOW_DIRECT", "1")
         .env("NFUA_FILEDIALOG_MOCK_URI", &sample)
         .env("XDG_RUNTIME_DIR", &tmp)
         .env("XDG_CONFIG_HOME", tmp.join("cfg"))
@@ -342,6 +343,27 @@ fn test_filedialog_portal_dbus_open_save_savefiles_and_version() {
         .unwrap();
     assert_eq!(code3, 0);
     assert!(map3.contains_key("uris"));
+
+    // 4. Settings portal ReadAll bounds check over D-Bus
+    let settings_proxy = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.impl.portal.desktop.nfua",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.impl.portal.Settings",
+    )
+    .unwrap();
+    let ok_settings: HashMap<String, HashMap<String, OwnedValue>> = settings_proxy
+        .call("ReadAll", &(vec!["org.gnome.*".to_string()],))
+        .unwrap();
+    assert_eq!(ok_settings.len(), 1);
+    assert!(ok_settings.contains_key("org.gnome.desktop.interface"));
+    let too_many_ns: Vec<String> = vec!["org.gnome.*".to_string(); 65];
+    assert!(
+        settings_proxy
+            .call::<_, _, HashMap<String, HashMap<String, OwnedValue>>>("ReadAll", &(too_many_ns,))
+            .is_err(),
+        "Settings.ReadAll must reject > 64 namespace filters"
+    );
 }
 
 #[test]
@@ -530,6 +552,8 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
         .env("XDG_RUNTIME_DIR", &rt)
         .env("QT_SCREEN_SCALE_FACTORS", "2")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+        .env("NFUA_LOCALE", "en")
+        .env("LANG", "C.UTF-8")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -607,6 +631,8 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
         .env("XDG_RUNTIME_DIR", &rt)
         .env("QT_SCREEN_SCALE_FACTORS", "2")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+        .env("NFUA_LOCALE", "en")
+        .env("LANG", "C.UTF-8")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -615,6 +641,8 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
     wait_sock_ready(&sock_s);
     let (swin, _, _, _, _) = find_window(&conn, "XTestSaveDialog");
     focus_window(&conn, swin);
+    // Wait past SUBMIT_ARM_DELAY (400ms) so the dialog arms submission against clickjacking.
+    std::thread::sleep(Duration::from_millis(450));
 
     // File name box has focus with "existing" stem selected -> Enter triggers "Confirm Save As"!
     xtest_key(&conn, 0xff0d);
@@ -650,6 +678,8 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
         .env("XDG_RUNTIME_DIR", &rt)
         .env("QT_SCREEN_SCALE_FACTORS", "2")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+        .env("NFUA_LOCALE", "en")
+        .env("LANG", "C.UTF-8")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -685,14 +715,49 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    // Unauthorized caller (not owning org.freedesktop.portal.Desktop) must be rejected on FileChooser and Settings!
+    {
+        let h_unauth = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1/unauth").unwrap();
+        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let unauth_res = fc_proxy.call::<_, _, (u32, HashMap<String, OwnedValue>)>(
+            "OpenFile",
+            &(h_unauth, "org.evil.Sandbox", "", "Spoof", empty_opts),
+        );
+        assert!(
+            unauth_res.is_err(),
+            "Direct FileChooser backend call from non-portal sender must be rejected"
+        );
+        let settings_unauth = zbus::blocking::Proxy::new(
+            &bus_conn,
+            "org.freedesktop.impl.portal.desktop.nfua",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.impl.portal.Settings",
+        )
+        .unwrap();
+        assert!(
+            settings_unauth
+                .call::<_, _, HashMap<String, HashMap<String, OwnedValue>>>(
+                    "ReadAll",
+                    &(Vec::<String>::new(),),
+                )
+                .is_err(),
+            "Direct Settings backend call from non-portal sender must be rejected"
+        );
+    }
+
     let req_path = "/org/freedesktop/portal/desktop/request/1/close_live";
     let bus_addr_bg = bus_addr.clone();
     let sample_str = sample.display().to_string();
+    let (conn_tx, conn_rx) = std::sync::mpsc::channel::<zbus::blocking::Connection>();
     let caller = std::thread::spawn(move || {
+        // Authorized xdg-desktop-portal frontend claims org.freedesktop.portal.Desktop.
         let c = zbus::blocking::connection::Builder::address(bus_addr_bg.as_str())
+            .unwrap()
+            .name("org.freedesktop.portal.Desktop")
             .unwrap()
             .build()
             .unwrap();
+        let _ = conn_tx.send(c.clone());
         let p = zbus::blocking::Proxy::new(
             &c,
             "org.freedesktop.impl.portal.desktop.nfua",
@@ -711,11 +776,27 @@ fn test_filedialog_live_x11_xtest_search_newfolder_save_overwrite_and_portal_clo
         )
         .unwrap()
     });
+    let creator_conn = conn_rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
-    // Wait for live X11 dialog to appear, then call Request.Close()
+    // Wait for live X11 dialog to appear
     let _ = find_window(&conn, "LivePortalClose");
-    let req_proxy = zbus::blocking::Proxy::new(
+
+    // Unauthorized sender calling Request.Close() must be rejected!
+    let unauth_req_proxy = zbus::blocking::Proxy::new(
         &bus_conn,
+        "org.freedesktop.impl.portal.desktop.nfua",
+        req_path,
+        "org.freedesktop.impl.portal.Request",
+    )
+    .unwrap();
+    assert!(
+        unauth_req_proxy.call::<_, _, ()>("Close", &()).is_err(),
+        "Unauthorized sender must not be able to close another sender's portal request"
+    );
+
+    // Authorized creator / org.freedesktop.portal.Desktop calling Request.Close() succeeds
+    let req_proxy = zbus::blocking::Proxy::new(
+        &creator_conn,
         "org.freedesktop.impl.portal.desktop.nfua",
         req_path,
         "org.freedesktop.impl.portal.Request",

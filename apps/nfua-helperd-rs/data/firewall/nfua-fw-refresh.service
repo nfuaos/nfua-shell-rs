@@ -1,0 +1,12 @@
+[Unit]
+Description=NFUA Firewall: pick up programs with app rules that changed on disk
+After=nfua-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-helperd --firewall-refresh-idents
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf /etc/nfua-firewall /var/lib/nfua-firewall
+RestrictAddressFamilies=AF_NETLINK AF_UNIX

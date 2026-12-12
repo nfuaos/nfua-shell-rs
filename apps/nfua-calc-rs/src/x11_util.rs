@@ -278,7 +278,7 @@ pub fn set_window_icon(conn: &RustConnection, win: Window, atoms: &X11Atoms) {
     let mut data = Vec::with_capacity(2 + (ic.w as usize) * (ic.h as usize));
     data.push(ic.w);
     data.push(ic.h);
-    for px in ic.rgba.chunks_exact(4) {
+    for px in ic.rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
         let r = px[0] as u32;
         let g = px[1] as u32;
@@ -335,11 +335,10 @@ pub fn handle_selection_request(
             {
                 reply_prop = prop;
             }
-        } else if req.target == atoms.utf8_string
+        } else if (req.target == atoms.utf8_string
             || req.target == atoms.text_plain_utf8
-            || req.target == Atom::from(AtomEnum::STRING)
-        {
-            if conn
+            || req.target == Atom::from(AtomEnum::STRING))
+            && conn
                 .change_property8(
                     PropMode::REPLACE,
                     req.requestor,
@@ -348,9 +347,8 @@ pub fn handle_selection_request(
                     clip_text.as_bytes(),
                 )
                 .is_ok()
-            {
-                reply_prop = prop;
-            }
+        {
+            reply_prop = prop;
         }
     }
     let notify = SelectionNotifyEvent {

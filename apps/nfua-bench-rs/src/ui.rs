@@ -13,11 +13,13 @@
 use crate::assets::{self, AssetCache};
 use crate::settings::{APP, DISPLAY_NAME, INDEX_VERSION, SEASON};
 use crate::{
-    benchmarks, card, history, privacy, safety, scoring, settings, sysinfo, textinput, upload,
+    benchmarks, card, history, privacy, proof_card, safety, scoring, settings, sysinfo, textinput,
+    upload,
 };
 use nfua_common_rs::cli;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, LineServer};
@@ -166,6 +168,7 @@ enum WidgetId {
     SubmitBtn,
     ShareUrlLink,
     ExportJsonBtn,
+    ExportProofCardBtn,
     BaseCombo,
     HistoryRow(usize),
     ExportSelectedBtn,
@@ -451,6 +454,31 @@ fn draw_text(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_text_fit(
+    surf: &mut ShmSurface,
+    te: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    logical_px: f32,
+    min_px: f32,
+    scale: f32,
+    role: FontRole,
+    color: (u8, u8, u8),
+    align_h: i8,
+) -> i32 {
+    if w <= 0 || text.is_empty() {
+        return 0;
+    }
+    let sz = textinput::fit_font_size(logical_px, min_px, |candidate| {
+        te.measure_width(text, candidate, scale, role) <= w
+    });
+    draw_text(surf, te, x, y, w, h, text, sz, scale, role, color, align_h)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_wrapped(
     surf: &mut ShmSurface,
     te: &mut TextEngine,
@@ -724,7 +752,22 @@ fn draw_pill_badge(
     if let Some(bc) = border {
         stroke_rounded_rect(surf, x, y, w, h, r, bw, bc);
     }
-    draw_text(surf, te, x, y, w, h, label, font_lpx, scale, FontRole::UiBold, fg, 0);
+    let pad = (8.0 * scale).round() as i32;
+    draw_text_fit(
+        surf,
+        te,
+        x + pad / 2,
+        y,
+        (w - pad).max(1),
+        h,
+        label,
+        font_lpx,
+        (font_lpx - 2.5).max(8.0),
+        scale,
+        FontRole::UiBold,
+        fg,
+        0,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +812,7 @@ struct BenchApp {
 
     copy_ack_until: Option<Instant>,
     export_ack_until: Option<Instant>,
+    proof_ack_until: Option<Instant>,
     gate_why: Option<String>,
     hover: Option<WidgetId>,
     hits: Vec<HitRect>,
@@ -784,11 +828,12 @@ impl BenchApp {
         let mounts = sysinfo::storage_mounts();
         let mount_path = mounts.first().map(|(_, p)| p.as_path());
         let specs = sysinfo::collect(mount_path, None);
+        let unk = i18n::tr("Unknown");
         let specs_text = format!(
-            "{} · {} · {} · 6 Distinct Hardware Channels",
-            specs.get("cpu").and_then(Value::as_str).unwrap_or("Unknown"),
-            specs.get("gpu").and_then(Value::as_str).unwrap_or("Unknown"),
-            specs.get("ram").and_then(Value::as_str).unwrap_or("Unknown"),
+            "{} · {} · {}",
+            specs.get("cpu").and_then(Value::as_str).unwrap_or(unk),
+            specs.get("gpu").and_then(Value::as_str).unwrap_or(unk),
+            specs.get("ram").and_then(Value::as_str).unwrap_or(unk),
         );
 
         let mut app = Self {
@@ -818,12 +863,13 @@ impl BenchApp {
             running: false,
             prog_step: 0,
             prog_total: 6,
-            prog_label: "Idle".to_string(),
+            prog_label: i18n::tr("Idle").to_string(),
             prog_hide_at: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             bench_rx: None,
             copy_ack_until: None,
             export_ack_until: None,
+            proof_ack_until: None,
             gate_why: safety::gate(),
             hover: None,
             hits: Vec::new(),
@@ -843,6 +889,26 @@ impl BenchApp {
 
     fn pal(&self) -> Palette {
         palette(self.theme_mode == ThemeMode::Light, &self.accent)
+    }
+
+    fn refresh_localized_fields(&mut self) {
+        self.gate_why = safety::gate();
+        if let Some(res) = self.current_result.clone() {
+            self.update_specs_from_result(&res);
+        } else {
+            let unk = i18n::tr("Unknown");
+            self.specs_text = format!(
+                "{} · {} · {}",
+                self.specs_map.get("cpu").and_then(Value::as_str).unwrap_or(unk),
+                self.specs_map.get("gpu").and_then(Value::as_str).unwrap_or(unk),
+                self.specs_map.get("ram").and_then(Value::as_str).unwrap_or(unk),
+            );
+        }
+        if !self.running {
+            self.prog_label = i18n::tr("Idle").to_string();
+        }
+        self.refresh_history();
+        self.dirty = true;
     }
 
     fn reload_theme(&mut self) {
@@ -867,7 +933,7 @@ impl BenchApp {
         if let Some(sp) = res.get("specs").and_then(Value::as_object) {
             self.specs_map = sp.clone();
             self.specs_text = format!(
-                "{} · {} · {} · {} · 6 Distinct Hardware Channels",
+                "{} · {} · {} · {}",
                 sp.get("cpu").and_then(Value::as_str).unwrap_or(""),
                 sp.get("gpu").and_then(Value::as_str).unwrap_or(""),
                 sp.get("ram").and_then(Value::as_str).unwrap_or(""),
@@ -883,31 +949,31 @@ impl BenchApp {
                 .get("cpu")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Processor"),
+                .unwrap_or_else(|| i18n::tr("Processor")),
             "memory" => self
                 .specs_map
                 .get("ram")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("System RAM"),
+                .unwrap_or_else(|| i18n::tr("System RAM")),
             "graphics_3d" => self
                 .specs_map
                 .get("gpu")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Graphics Adapter"),
+                .unwrap_or_else(|| i18n::tr("Graphics Adapter")),
             "storage" => self
                 .specs_map
                 .get("storage")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Primary Drive"),
+                .unwrap_or_else(|| i18n::tr("Primary Drive")),
             "desktop_media" => self
                 .specs_map
                 .get("display")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Display & Media"),
+                .unwrap_or_else(|| i18n::tr("Display & Media")),
             _ => "",
         }
     }
@@ -926,9 +992,9 @@ impl BenchApp {
                 }
                 if history::is_compatible(cur, r) {
                     let mode_tag = if r.get("quick").and_then(Value::as_bool).unwrap_or(false) {
-                        "Quick"
+                        i18n::tr("Quick")
                     } else {
-                        "Full"
+                        i18n::tr("Full")
                     };
                     let lbl = format!(
                         "{} [{}] ({} ELO)",
@@ -980,7 +1046,7 @@ impl BenchApp {
         self.running = true;
         self.prog_step = 0;
         self.prog_total = 6;
-        self.prog_label = "Starting benchmark...".to_string();
+        self.prog_label = i18n::tr("Starting benchmark...").to_string();
         self.prog_hide_at = None;
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.cancel_flag);
@@ -1026,7 +1092,7 @@ impl BenchApp {
                     BenchMsg::Stage(idx, tot, lbl) => {
                         self.prog_step = idx.saturating_sub(1);
                         self.prog_total = tot;
-                        self.prog_label = format!("Running {idx}/{tot}: {lbl}...");
+                        self.prog_label = format!("{idx}/{tot}: {lbl}...");
                     }
                     BenchMsg::Done(v) => {
                         finish_val = Some(v);
@@ -1049,7 +1115,7 @@ impl BenchApp {
             self.update_specs_from_result(&saved);
             self.current_result = Some(saved);
             self.prog_step = 6;
-            self.prog_label = "Completed!".to_string();
+            self.prog_label = i18n::tr("Completed!").to_string();
             self.prog_hide_at = Some(Instant::now() + Duration::from_millis(1400));
             self.refresh_history();
             self.dirty = true;
@@ -1061,8 +1127,8 @@ impl BenchApp {
             self.bench_rx = None;
             self.prog_hide_at = None;
             self.modal = ModalState::Notice {
-                title: DISPLAY_NAME.to_string(),
-                body: format!("Benchmark failed:\n{err}"),
+                title: i18n::tr(DISPLAY_NAME).to_string(),
+                body: format!("{}\n{err}", i18n::tr("Error")),
             };
             self.dirty = true;
             return true;
@@ -1086,6 +1152,13 @@ impl BenchApp {
         if let Some(t) = self.export_ack_until {
             if now >= t {
                 self.export_ack_until = None;
+                self.dirty = true;
+                changed = true;
+            }
+        }
+        if let Some(t) = self.proof_ack_until {
+            if now >= t {
+                self.proof_ack_until = None;
                 self.dirty = true;
                 changed = true;
             }
@@ -1162,15 +1235,16 @@ impl BenchApp {
         if let Some(brand_pm) = cache.brand() {
             draw_image_on_shm(surf, brand_pm, pad_x, sy, brand_sz, brand_sz);
         }
-        draw_text(
+        draw_text_fit(
             surf,
             te,
             pad_x + brand_sz + px(10.0),
             sy - px(2.0),
             inner_w - brand_sz - px(10.0),
             px(18.0),
-            "NFUA Index",
+            i18n::tr("NFUA Index"),
             15.5,
+            11.5,
             s,
             FontRole::UiBold,
             tok.text,
@@ -1183,7 +1257,7 @@ impl BenchApp {
             sy + px(16.0),
             inner_w - brand_sz - px(10.0),
             px(14.0),
-            SEASON,
+            i18n::tr(SEASON),
             10.0,
             s,
             FontRole::UiRegular,
@@ -1193,7 +1267,11 @@ impl BenchApp {
         sy += brand_sz + px(16.0);
 
         // 3 Navigation Tabs (Code C rounded tiles + 4 lpx left neon accent bar)
-        let nav_labels = ["Benchmark", "History & Compare", "Tiers & Guide"];
+        let nav_labels = [
+            i18n::tr("Benchmark"),
+            i18n::tr("History & Compare"),
+            i18n::tr("Tiers & Guide"),
+        ];
         let nav_h = px(36.0);
         let nav_gap = px(4.0);
         let nav_r = ModernTokens::radius_px(tok.r_tile, inner_w, nav_h, s);
@@ -1242,7 +1320,7 @@ impl BenchApp {
             } else {
                 FontRole::UiRegular
             };
-            draw_text(
+            draw_text_fit(
                 surf,
                 te,
                 pad_x + px(14.0),
@@ -1251,6 +1329,7 @@ impl BenchApp {
                 nav_h,
                 lbl,
                 12.5,
+                10.0,
                 s,
                 role,
                 fg,
@@ -1274,15 +1353,16 @@ impl BenchApp {
         sy += px(10.0);
 
         // QUICK ACTIONS
-        draw_text(
+        draw_text_fit(
             surf,
             te,
             pad_x + px(6.0),
             sy,
             inner_w - px(6.0),
             px(16.0),
-            "QUICK ACTIONS",
+            i18n::tr("QUICK ACTIONS"),
             10.0,
+            8.5,
             s,
             FontRole::UiBold,
             tok.muted,
@@ -1316,15 +1396,16 @@ impl BenchApp {
                 qa_ic,
                 ic_col,
             );
-            draw_text(
+            draw_text_fit(
                 surf,
                 te,
                 pad_x + px(9.0) + qa_ic + px(8.0),
                 sy,
                 inner_w - px(24.0) - qa_ic,
                 qa_h,
-                lbl,
+                i18n::tr(lbl),
                 12.0,
+                9.5,
                 s,
                 FontRole::UiRegular,
                 tok.text,
@@ -1343,7 +1424,9 @@ impl BenchApp {
         }
 
         // Bottom Theme Selector
-        let th_lbl_w = px(44.0);
+        let th_lbl_txt = i18n::tr("Theme");
+        let th_lbl_w = (te.measure_width(th_lbl_txt, 11.0, s, FontRole::UiRegular) + px(6.0))
+            .clamp(px(44.0), px(74.0));
         draw_text(
             surf,
             te,
@@ -1351,7 +1434,7 @@ impl BenchApp {
             th_y,
             th_lbl_w,
             th_h,
-            "Theme",
+            th_lbl_txt,
             11.0,
             s,
             FontRole::UiRegular,
@@ -1361,9 +1444,9 @@ impl BenchApp {
         let cb_x = pad_x + th_lbl_w + px(4.0);
         let cb_w = inner_w - th_lbl_w - px(4.0);
         let theme_label = match self.theme_pin.as_str() {
-            "dark" => "Dark",
-            "light" => "Light",
-            _ => "Follow Shell",
+            "dark" => i18n::tr("Dark"),
+            "light" => i18n::tr("Light"),
+            _ => i18n::tr("Follow Shell"),
         };
         self.draw_combo(
             surf,
@@ -1410,21 +1493,28 @@ impl BenchApp {
         let btn_h = px(32.0);
         let btn_y = ry + (hdr_h - btn_h) / 2;
 
+        let disp_name = i18n::tr(DISPLAY_NAME);
+        let quick_lbl = i18n::tr("Quick Run (~2 s)");
         let primary_lbl = if self.running {
-            "Stop Benchmark"
+            i18n::tr("Stop Benchmark")
         } else {
-            "Run Full Benchmark"
+            i18n::tr("Run Full Benchmark")
         };
-        let run_w = te.measure_width(primary_lbl, 12.0, s, FontRole::UiBold) + px(34.0);
-        let quick_w = te.measure_width("Quick Run (~2 s)", 12.0, s, FontRole::UiRegular) + px(28.0);
+        let run_w = (te.measure_width(primary_lbl, 12.0, s, FontRole::UiBold) + px(30.0))
+            .min(rw * 38 / 100);
+        let quick_w = (te.measure_width(quick_lbl, 12.0, s, FontRole::UiRegular) + px(26.0))
+            .min(rw * 28 / 100);
         let run_x = rx + rw - run_w;
         let quick_x = run_x - px(8.0) - quick_w;
 
         let ver_w = te.measure_width(INDEX_VERSION, 10.5, s, FontRole::UiBold) + px(22.0);
         let ver_h = px(24.0);
         let ver_y = ry + (hdr_h - ver_h) / 2;
-        let raw_title_w = te.measure_width(DISPLAY_NAME, 20.5, s, FontRole::UiBold) + px(4.0);
         let avail_hdr_left = (quick_x - rx - px(12.0)).max(px(140.0));
+        let title_sz = textinput::fit_font_size(20.5, 14.5, |sz| {
+            te.measure_width(disp_name, sz, s, FontRole::UiBold) + px(4.0) <= avail_hdr_left
+        });
+        let raw_title_w = te.measure_width(disp_name, title_sz, s, FontRole::UiBold) + px(4.0);
         let show_ver_pill = avail_hdr_left >= raw_title_w + ver_w + px(10.0);
         let title_draw_w = if show_ver_pill {
             raw_title_w
@@ -1439,8 +1529,8 @@ impl BenchApp {
             ry,
             title_draw_w,
             hdr_h,
-            DISPLAY_NAME,
-            20.5,
+            disp_name,
+            title_sz,
             s,
             FontRole::UiBold,
             tok.text,
@@ -1477,7 +1567,7 @@ impl BenchApp {
             btn_y,
             quick_w,
             btn_h,
-            "Quick Run (~2 s)",
+            quick_lbl,
             BtnStyle::Secondary,
             !self.running,
             WidgetId::QuickBtn,
@@ -1519,8 +1609,8 @@ impl BenchApp {
         let mount_lbl = self
             .mounts
             .get(self.mount_idx)
-            .map(|(l, _)| l.clone())
-            .unwrap_or_else(|| "System (/)".to_string());
+            .map(|(l, _)| i18n::tr_dyn(l).into_owned())
+            .unwrap_or_else(|| i18n::tr("System (/)").to_string());
         let mount_w = (te.measure_width(&mount_lbl, 11.5, s, FontRole::UiRegular) + px(40.0))
             .max(px(210.0))
             .min(px(330.0));
@@ -1728,7 +1818,7 @@ impl BenchApp {
                 };
                 let is_weak = weak_key == Some(*key);
 
-                // Code C elevated card with crisp 12% top specular rim
+                // Code C elevated card
                 draw_card(surf, cx, cy, cw, row_h, s, &tok);
                 if is_weak {
                     let r_c = ModernTokens::radius_px(tok.r_card, cw, row_h, s);
@@ -1789,15 +1879,16 @@ impl BenchApp {
                 // Title + Hardware Label
                 let hdr_x = in_x + icon_well_sz + px(10.0);
                 let hdr_w = (in_x + in_w - hdr_x).max(40);
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     hdr_x,
                     cy + pad_top,
                     hdr_w,
                     px(18.0),
-                    st.title,
+                    i18n::tr(st.title),
                     13.0,
+                    10.0,
                     s,
                     FontRole::UiBold,
                     tok.text,
@@ -1828,7 +1919,7 @@ impl BenchApp {
                 let summary = row
                     .and_then(|r| r.get("summary"))
                     .and_then(Value::as_str)
-                    .unwrap_or("Ready to benchmark");
+                    .unwrap_or_else(|| i18n::tr("Ready to benchmark"));
 
                 let bar_h = px(8.0);
                 let bar_y = cy + row_h - px(12.0) - bar_h;
@@ -1919,7 +2010,7 @@ impl BenchApp {
                     }
                 }
                 if !badge_drawn && is_weak {
-                    let w_txt = "Limiting";
+                    let w_txt = i18n::tr("Limiting");
                     let ww = te.measure_width(w_txt, 9.5, s, FontRole::UiBold) + px(14.0);
                     let wh = px(19.0);
                     draw_pill_badge(
@@ -2012,7 +2103,7 @@ impl BenchApp {
                 let summary = row
                     .and_then(|r| r.get("summary"))
                     .and_then(Value::as_str)
-                    .unwrap_or("Ready to benchmark");
+                    .unwrap_or_else(|| i18n::tr("Ready to benchmark"));
 
                 let top_y = cy + px(6.0);
                 let top_h = px(18.0);
@@ -2031,15 +2122,16 @@ impl BenchApp {
                     score_col,
                     1,
                 );
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     tx,
                     top_y,
                     (tw - pts_w - px(8.0)).max(60),
                     top_h,
-                    st.title,
+                    i18n::tr(st.title),
                     13.0,
+                    10.0,
                     s,
                     FontRole::UiBold,
                     tok.text,
@@ -2126,10 +2218,30 @@ impl BenchApp {
             .filter(|u| !u.is_empty());
 
         let mut btn_y = ry + rh - px(14.0) - ab_h;
-        let exp_lbl = if self.export_ack_until.is_some() {
-            "Exported JSON ✓"
+        let proof_lbl = if self.proof_ack_until.is_some() {
+            i18n::tr("Proof Card Saved ✓")
         } else {
-            "Export Sanitized JSON…"
+            i18n::tr("Export Proof Card PNG")
+        };
+        self.draw_button(
+            surf,
+            te,
+            h_in_x,
+            btn_y,
+            h_in_w,
+            ab_h,
+            proof_lbl,
+            BtnStyle::Secondary,
+            true,
+            WidgetId::ExportProofCardBtn,
+            pal,
+        );
+
+        btn_y -= ab_h + ab_gap;
+        let exp_lbl = if self.export_ack_until.is_some() {
+            i18n::tr("Exported JSON ✓")
+        } else {
+            i18n::tr("Export Sanitized JSON…")
         };
         self.draw_button(
             surf,
@@ -2185,9 +2297,9 @@ impl BenchApp {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            "Submit (Full Run Only)"
+            i18n::tr("Submit (Full Run Only)")
         } else {
-            "Submit to Leaderboard"
+            i18n::tr("Submit to Leaderboard")
         };
         self.draw_button(
             surf,
@@ -2204,12 +2316,14 @@ impl BenchApp {
         );
 
         btn_y -= ab_h + ab_gap;
-        let save_w = te.measure_width("Save PNG…", 12.0, s, FontRole::UiRegular) + px(28.0);
+        let save_btn_lbl = i18n::tr("Save PNG…");
+        let save_w = (te.measure_width(save_btn_lbl, 12.0, s, FontRole::UiRegular) + px(24.0))
+            .min(h_in_w * 42 / 100);
         let copy_w = h_in_w - ab_gap - save_w;
         let copy_lbl = if self.copy_ack_until.is_some() {
-            "Copied ✓"
+            i18n::tr("Copied ✓")
         } else {
-            "Copy Flex Card"
+            i18n::tr("Copy Flex Card")
         };
         self.draw_button(
             surf,
@@ -2231,7 +2345,7 @@ impl BenchApp {
             btn_y,
             save_w,
             ab_h,
-            "Save PNG…",
+            save_btn_lbl,
             BtnStyle::Secondary,
             has_res,
             WidgetId::SaveCardBtn,
@@ -2247,8 +2361,9 @@ impl BenchApp {
             .unwrap_or(&empty);
         let (weak_hdr_txt, weak_tip_txt, is_balanced) = if !has_res {
             (
-                "Limiting Factor: —".to_string(),
-                "Run a benchmark to identify the lowest-scoring hardware channel.".to_string(),
+                i18n::tr("Limiting Factor: —").to_string(),
+                i18n::tr("Run a benchmark to identify the lowest-scoring hardware channel.")
+                    .to_string(),
                 false,
             )
         } else if weak.get("balanced").and_then(Value::as_bool).unwrap_or(false)
@@ -2256,11 +2371,8 @@ impl BenchApp {
                 && weak.get("label").and_then(Value::as_str).is_some())
         {
             (
-                "System Balance: Well Balanced".to_string(),
-                weak.get("tip")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                i18n::tr("System Balance: Well Balanced").to_string(),
+                i18n::tr_dyn(weak.get("tip").and_then(Value::as_str).unwrap_or("")).into_owned(),
                 true,
             )
         } else {
@@ -2269,16 +2381,19 @@ impl BenchApp {
                 .or_else(|| weak.get("points"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            let w_lbl_disp = weak
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|s| i18n::tr_dyn(s).into_owned())
+                .unwrap_or_else(|| "—".to_string());
             (
                 format!(
-                    "Limiting Factor: {} ({} ELO)",
-                    weak.get("label").and_then(Value::as_str).unwrap_or("—"),
+                    "{}: {} ({} ELO)",
+                    i18n::tr("Limiting"),
+                    w_lbl_disp,
                     scoring::format_commas(w_elo)
                 ),
-                weak.get("tip")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                i18n::tr_dyn(weak.get("tip").and_then(Value::as_str).unwrap_or("")).into_owned(),
                 false,
             )
         };
@@ -2389,11 +2504,12 @@ impl BenchApp {
 
         // Prominent Full-Pill Tier Badge
         let pill_txt = if has_res {
-            tier_name.to_ascii_uppercase()
+            i18n::tr_dyn(&tier_name).to_uppercase()
         } else {
-            "READY".to_string()
+            i18n::tr("Ready").to_uppercase()
         };
-        let pill_w = te.measure_width(&pill_txt, 12.0, s, FontRole::UiBold) + px(30.0);
+        let pill_w = (te.measure_width(&pill_txt, 12.0, s, FontRole::UiBold) + px(30.0))
+            .min(h_in_w);
         let pill_h = px(26.0);
         let pill_x = hero_x + (hero_w - pill_w) / 2;
         let pill_bg = hero_accent;
@@ -2435,7 +2551,16 @@ impl BenchApp {
                 .and_then(Value::as_i64)
                 .unwrap_or_else(|| scoring::world_percentile(total_elo));
             (
-                format!("Top {wp}% in the world"),
+                {
+                    let tmpl = i18n::tr("Top 0.1% in the world");
+                    if tmpl.contains("0.1") {
+                        tmpl.replacen("0.1", &wp.to_string(), 1)
+                    } else if tmpl.contains("0,1") {
+                        tmpl.replacen("0,1", &wp.to_string(), 1)
+                    } else {
+                        format!("Top {wp}% in the world")
+                    }
+                },
                 if pal.light {
                     mix_rgb(t_col, (0, 0, 0), 0.16)
                 } else {
@@ -2444,11 +2569,15 @@ impl BenchApp {
             )
         } else {
             (
-                format!("Run a benchmark for your {SEASON} score."),
+                format!(
+                    "{}: {}",
+                    i18n::tr(SEASON),
+                    i18n::tr("Ready to benchmark")
+                ),
                 tok.muted,
             )
         };
-        draw_text(
+        draw_text_fit(
             surf,
             te,
             h_in_x,
@@ -2457,6 +2586,7 @@ impl BenchApp {
             px(19.0),
             &world_txt,
             12.5,
+            10.0,
             s,
             FontRole::UiBold,
             world_col,
@@ -2523,7 +2653,7 @@ impl BenchApp {
                     .filter_map(|t| {
                         let lbl = t.get("label")?.as_str()?;
                         let tone = t.get("tone").and_then(Value::as_str).unwrap_or("flex");
-                        Some((lbl.to_string(), tone.to_string()))
+                        Some((i18n::tr_dyn(lbl).into_owned(), tone.to_string()))
                     })
                     .take(6)
                     .collect()
@@ -2599,7 +2729,8 @@ impl BenchApp {
 
         let bar_h = px(32.0);
         let bar_y = ry + (cmp_card_h - bar_h) / 2;
-        let lbl_w = te.measure_width("Compare Baseline:", 13.0, s, FontRole::UiBold) + px(6.0);
+        let cmp_lbl = i18n::tr("Compare Baseline:");
+        let lbl_w = te.measure_width(cmp_lbl, 13.0, s, FontRole::UiBold) + px(6.0);
         draw_text(
             surf,
             te,
@@ -2607,7 +2738,7 @@ impl BenchApp {
             bar_y,
             lbl_w,
             bar_h,
-            "Compare Baseline:",
+            cmp_lbl,
             13.0,
             s,
             FontRole::UiBold,
@@ -2619,7 +2750,7 @@ impl BenchApp {
             .compat_baselines
             .get(self.base_idx)
             .map(|(l, _)| l.clone())
-            .unwrap_or_else(|| "No compatible baseline".to_string());
+            .unwrap_or_else(|| i18n::tr("No compatible baseline").to_string());
         let cb_x = rx + px(14.0) + lbl_w + px(8.0);
         let cb_w = (te.measure_width(&base_lbl, 11.5, s, FontRole::UiRegular) + px(40.0))
             .clamp(px(180.0), px(320.0));
@@ -2697,9 +2828,9 @@ impl BenchApp {
             }
         } else {
             let empty_cmp = if self.current_result.is_some() && self.runs.len() >= 2 {
-                "Quick vs Full runs cannot be compared."
+                i18n::tr("Quick vs Full runs cannot be compared.")
             } else {
-                "Need at least 2 runs in history to compare."
+                i18n::tr("Need at least 2 runs in history to compare.")
             };
             draw_text(
                 surf,
@@ -2745,14 +2876,14 @@ impl BenchApp {
         surf.fill_rect(rx + bw, tbl_y + hdr_h, rw - bw * 2, bw, tok.border);
 
         let headers = [
-            "Date",
-            "Total Elo",
-            "Tier",
-            "CPU 1T",
-            "CPU MT",
-            "Memory",
-            "GPU",
-            "Storage",
+            i18n::tr("Date"),
+            i18n::tr("Total Elo"),
+            i18n::tr("Tier"),
+            i18n::tr("CPU 1T"),
+            i18n::tr("CPU MT"),
+            i18n::tr("Memory"),
+            i18n::tr("GPU"),
+            i18n::tr("Storage"),
         ];
         let col_fracs = [0.23f32, 0.125, 0.145, 0.10, 0.10, 0.10, 0.10, 0.10];
         let mut col_xs = [0i32; 8];
@@ -2773,7 +2904,7 @@ impl BenchApp {
             } else {
                 1
             };
-            draw_text(
+            draw_text_fit(
                 surf,
                 te,
                 col_xs[i] + px(4.0),
@@ -2782,6 +2913,7 @@ impl BenchApp {
                 hdr_h,
                 headers[i],
                 11.0,
+                9.0,
                 s,
                 FontRole::UiBold,
                 tok.muted,
@@ -2800,15 +2932,16 @@ impl BenchApp {
         }
 
         if self.runs.is_empty() {
-            draw_text(
+            draw_text_fit(
                 surf,
                 te,
                 rx + px(20.0),
                 body_top,
                 rw - px(40.0),
                 body_h,
-                "No benchmark runs recorded yet. Click Run Full Benchmark or Quick Run to begin.",
+                i18n::tr("No benchmark runs recorded yet. Click Run Full Benchmark or Quick Run to begin."),
                 12.5,
+                10.0,
                 s,
                 FontRole::UiRegular,
                 tok.muted,
@@ -2841,9 +2974,9 @@ impl BenchApp {
                 }
 
                 let mode_tag = if r.get("quick").and_then(Value::as_bool).unwrap_or(false) {
-                    "Quick"
+                    i18n::tr("Quick")
                 } else {
-                    "Full"
+                    i18n::tr("Full")
                 };
                 let cats = r.get("categories").and_then(Value::as_object);
                 let ce = |k: &str| -> String {
@@ -2858,13 +2991,14 @@ impl BenchApp {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let tier_disp = i18n::tr_dyn(&tier_str).into_owned();
                 let vals = [
                     format!(
                         "{} [{mode_tag}]",
                         r.get("iso_time").and_then(Value::as_str).unwrap_or("")
                     ),
                     format!("{} ELO", scoring::format_commas(history::run_elo(r))),
-                    tier_str.clone(),
+                    tier_disp.clone(),
                     ce("cpu_single"),
                     ce("cpu_multi"),
                     ce("memory"),
@@ -2876,7 +3010,7 @@ impl BenchApp {
                     if c_idx == 2 && !tier_str.is_empty() {
                         let t_inf = scoring::tier_info(&tier_str);
                         let tc = hex(t_inf.color);
-                        let pw = (te.measure_width(&tier_str, 10.0, s, FontRole::UiBold)
+                        let pw = (te.measure_width(&tier_disp, 10.0, s, FontRole::UiBold)
                             + px(14.0))
                         .min(col_ws[2] - px(6.0));
                         let ph = px(20.0);
@@ -2894,7 +3028,7 @@ impl BenchApp {
                             py_pos,
                             pw,
                             ph,
-                            &tier_str,
+                            &tier_disp,
                             10.0,
                             s,
                             mix_rgb(tok.card, tc, if pal.light { 0.14 } else { 0.18 }),
@@ -2984,9 +3118,12 @@ impl BenchApp {
 
         // Bottom full-pill footer buttons
         let foot_y = tbl_y + tbl_h + px(12.0);
-        let exp_sel_w =
-            te.measure_width("Export Selected Card…", 12.0, s, FontRole::UiRegular) + px(32.0);
-        let clr_w = te.measure_width("Clear History", 12.0, s, FontRole::UiBold) + px(32.0);
+        let exp_sel_lbl = i18n::tr("Export Selected Card…");
+        let clr_lbl = i18n::tr("Clear History");
+        let exp_sel_w = (te.measure_width(exp_sel_lbl, 12.0, s, FontRole::UiRegular) + px(32.0))
+            .min(rw * 55 / 100);
+        let clr_w = (te.measure_width(clr_lbl, 12.0, s, FontRole::UiBold) + px(32.0))
+            .min(rw * 40 / 100);
         self.draw_button(
             surf,
             te,
@@ -2994,7 +3131,7 @@ impl BenchApp {
             foot_y,
             exp_sel_w,
             foot_h,
-            "Export Selected Card…",
+            exp_sel_lbl,
             BtnStyle::Secondary,
             self.selected_hist_row.is_some() && !self.runs.is_empty(),
             WidgetId::ExportSelectedBtn,
@@ -3007,7 +3144,7 @@ impl BenchApp {
             foot_y,
             clr_w,
             foot_h,
-            "Clear History",
+            clr_lbl,
             BtnStyle::Danger,
             !self.runs.is_empty() || self.gate_why.is_some(),
             WidgetId::ClearHistoryBtn,
@@ -3033,8 +3170,8 @@ impl BenchApp {
         let bw = px(1.0);
         let mut ty = ry + px(2.0);
 
-        let title = format!("{INDEX_VERSION} — Performance Tiers & Scoring Guide");
-        draw_text(
+        let title = format!("{INDEX_VERSION} — {}", i18n::tr("Tiers & Guide"));
+        draw_text_fit(
             surf,
             te,
             rx,
@@ -3043,6 +3180,7 @@ impl BenchApp {
             px(28.0),
             &title,
             20.0,
+            14.5,
             s,
             FontRole::UiBold,
             tok.text,
@@ -3050,14 +3188,16 @@ impl BenchApp {
         );
         ty += px(32.0);
 
-        let sub = "At-a-glance hardware ladder · +400 composite ELO ≈ 2× balanced system speed · Zero resets for future GPUs & CPUs";
-        draw_text(
+        let sub = i18n::tr(
+            "At-a-glance hardware ladder · +400 composite ELO ≈ 2× balanced system speed · Zero resets for future GPUs & CPUs",
+        );
+        let sub_h = draw_wrapped(
             surf,
             te,
             rx,
             ty,
             rw,
-            px(18.0),
+            2,
             sub,
             11.5,
             s,
@@ -3065,7 +3205,7 @@ impl BenchApp {
             tok.muted,
             -1,
         );
-        ty += px(26.0);
+        ty += sub_h.max(px(18.0)) + px(8.0);
 
         let active_tier = self
             .current_result
@@ -3145,8 +3285,8 @@ impl BenchApp {
 
             let ny = iy + icon_sz + px(12.0);
             // Long names ("SUPERCOMPUTER") shrink to fit the column instead of being elided.
-            let tier_upper = t_def.name.to_ascii_uppercase();
-            let name_sz = textinput::fit_font_size(10.5, 8.0, |sz| {
+            let tier_upper = i18n::tr_dyn(t_def.name).to_uppercase();
+            let name_sz = textinput::fit_font_size(10.5, 7.5, |sz| {
                 te.measure_width(&tier_upper, sz, s, FontRole::UiBold) <= col_w - px(4.0)
             });
             draw_text(
@@ -3166,7 +3306,7 @@ impl BenchApp {
 
             let py = ny + px(24.0);
             let pill_txt = if t_def.elo_max.is_none() {
-                "3,000+ ELO"
+                i18n::tr("3,000+ ELO")
             } else {
                 t_def.range
             };
@@ -3208,20 +3348,20 @@ impl BenchApp {
         // 3-bullet scoring footer card
         let bullets = [
             (
-                "Logarithmic Elo Scale (Composite K ≈ 400):",
-                "Every +400 composite ELO corresponds to ~2× balanced overall hardware speed; Compare mode computes per-channel % deltas directly from raw measured metrics (no flat-slope distortion).",
+                i18n::tr("Logarithmic Elo Scale (Composite K ≈ 400):"),
+                i18n::tr("Every +400 composite ELO corresponds to ~2× balanced overall hardware speed; Compare mode computes per-channel % deltas directly from raw measured metrics (no flat-slope distortion)."),
             ),
             (
-                "6 Hardware Channels & Bottlenecks:",
-                "Weighted average across CPU Single, CPU Multi, Memory (RAM), GPU, Primary Storage (QD1 + QD32 4K IOPS + sequential), and Desktop & Media — exposes exact Elo drag.",
+                i18n::tr("6 Hardware Channels & Bottlenecks:"),
+                i18n::tr("Weighted average across CPU Single, CPU Multi, Memory (RAM), GPU, Primary Storage (QD1 + QD32 4K IOPS + sequential), and Desktop & Media — exposes exact Elo drag."),
             ),
             (
-                "World Percentile & Hardware Tags:",
-                "Every run shows your global standing (Top X% in the world), real % deltas in Compare mode, and auto Flex Card badges (RAM Millionaire, Sold a Kidney, Zero Load Screens).",
+                i18n::tr("World Percentile & Hardware Tags:"),
+                i18n::tr("Every run shows your global standing (Top X% in the world), real % deltas in Compare mode, and auto Flex Card badges (RAM Millionaire, Sold a Kidney, Zero Load Screens)."),
             ),
         ];
 
-        let foot_h = (ry + rh - ty).clamp(px(156.0), px(210.0));
+        let foot_h = (ry + rh - ty).max(px(156.0));
         draw_card(surf, rx, ty, rw, foot_h, s, &tok);
 
         let mut by = ty + px(16.0);
@@ -3316,7 +3456,8 @@ impl BenchApp {
                     tok.muted,
                     -1,
                 );
-                let btn_w = px(96.0);
+                let ok_lbl = i18n::tr("OK");
+                let btn_w = (te.measure_width(ok_lbl, 12.0, s, FontRole::UiBold) + px(30.0)).max(px(96.0));
                 let btn_h = px(32.0);
                 self.draw_button(
                     surf,
@@ -3325,7 +3466,7 @@ impl BenchApp {
                     dy + dh - px(16.0) - btn_h,
                     btn_w,
                     btn_h,
-                    "OK",
+                    ok_lbl,
                     BtnStyle::Primary,
                     true,
                     WidgetId::ModalClose,
@@ -3342,7 +3483,7 @@ impl BenchApp {
                 let dr = ModernTokens::radius_px(tok.r_card, dw, dh, s);
                 draw_card(surf, dx, dy, dw, dh, s, &tok);
                 stroke_rounded_rect(surf, dx, dy, dw, dh, dr, bw, tok.border_strong);
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     dx + px(20.0),
@@ -3351,20 +3492,22 @@ impl BenchApp {
                     px(24.0),
                     &title,
                     15.0,
+                    12.0,
                     s,
                     FontRole::UiBold,
                     tok.text,
                     -1,
                 );
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     dx + px(20.0),
                     dy + px(46.0),
                     dw - px(40.0),
                     px(18.0),
-                    "Output file path (type to edit, Enter to save):",
+                    i18n::tr("Output file path (type to edit, Enter to save):"),
                     11.0,
+                    9.5,
                     s,
                     FontRole::UiRegular,
                     tok.muted,
@@ -3404,8 +3547,10 @@ impl BenchApp {
 
                 let bh = px(32.0);
                 let by = dy + dh - px(16.0) - bh;
-                let save_w = px(100.0);
-                let can_w = px(100.0);
+                let save_lbl = i18n::tr("Save");
+                let can_lbl = i18n::tr("Cancel");
+                let save_w = (te.measure_width(save_lbl, 12.0, s, FontRole::UiBold) + px(28.0)).max(px(100.0));
+                let can_w = (te.measure_width(can_lbl, 12.0, s, FontRole::UiRegular) + px(28.0)).max(px(100.0));
                 self.draw_button(
                     surf,
                     te,
@@ -3413,7 +3558,7 @@ impl BenchApp {
                     by,
                     save_w,
                     bh,
-                    "Save",
+                    save_lbl,
                     BtnStyle::Primary,
                     !path.trim().is_empty(),
                     WidgetId::ModalConfirm,
@@ -3426,7 +3571,7 @@ impl BenchApp {
                     by,
                     can_w,
                     bh,
-                    "Cancel",
+                    can_lbl,
                     BtnStyle::Secondary,
                     true,
                     WidgetId::ModalClose,
@@ -3461,15 +3606,16 @@ impl BenchApp {
                 let mut my = dy + px(16.0);
                 let mx = dx + px(20.0);
                 let mw = dw - px(40.0);
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     mx,
                     my,
                     mw,
                     px(24.0),
-                    "Opt-In Leaderboard Submission Preview",
+                    i18n::tr("Opt-In Leaderboard Submission Preview"),
                     16.0,
+                    12.5,
                     s,
                     FontRole::UiBold,
                     tok.text,
@@ -3482,8 +3628,8 @@ impl BenchApp {
                     mx,
                     my,
                     mw,
-                    2,
-                    "Only sanitized hardware telemetry and an anonymous salted rig_hash are uploaded. Zero hostnames, usernames, mount paths, serials, or IP addresses are sent.",
+                    3,
+                    i18n::tr("Only sanitized hardware telemetry and an anonymous salted rig_hash are uploaded. Zero hostnames, usernames, mount paths, serials, or IP addresses are sent."),
                     11.0,
                     s,
                     FontRole::UiRegular,
@@ -3493,31 +3639,33 @@ impl BenchApp {
                 my += sub_used + px(10.0);
 
                 // Display Handle + Form Factor row
-                let ff_w = px(176.0);
+                let ff_w = px(190.0);
                 let h_w = mw - ff_w - px(12.0);
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     mx,
                     my,
                     h_w,
                     px(16.0),
-                    "Display Handle (optional)",
+                    i18n::tr("Display Handle (optional)"),
                     11.0,
+                    9.0,
                     s,
                     FontRole::UiRegular,
                     tok.muted,
                     -1,
                 );
-                draw_text(
+                draw_text_fit(
                     surf,
                     te,
                     mx + h_w + px(12.0),
                     my,
                     ff_w,
                     px(16.0),
-                    "Form Factor (click to cycle)",
+                    i18n::tr("Form Factor (click to cycle)"),
                     11.0,
+                    9.0,
                     s,
                     FontRole::UiRegular,
                     tok.muted,
@@ -3530,7 +3678,7 @@ impl BenchApp {
                 fill_rounded_rect(surf, mx, my, h_w, ih, ir, tok.card2);
                 stroke_rounded_rect(surf, mx, my, h_w, ih, ir, px(1.5), tok.accent);
                 let disp_h = if handle.is_empty() {
-                    "Anonymous|".to_string()
+                    format!("{}|", i18n::tr("Anonymous"))
                 } else {
                     format!("{handle}|")
                 };
@@ -3563,10 +3711,12 @@ impl BenchApp {
                     cursor: CursorKind::Text,
                 });
 
-                let ff_lbl = FORM_FACTORS
-                    .get(form_factor_idx)
-                    .map(|(l, _)| *l)
-                    .unwrap_or("Desktop");
+                let ff_lbl = i18n::tr(
+                    FORM_FACTORS
+                        .get(form_factor_idx)
+                        .map(|(l, _)| *l)
+                        .unwrap_or("Desktop"),
+                );
                 self.draw_combo(
                     surf,
                     te,
@@ -3687,12 +3837,13 @@ impl BenchApp {
                 }
 
                 let up_lbl = if uploading {
-                    "Uploading..."
+                    i18n::tr("Uploading...")
                 } else {
-                    "Upload Result"
+                    i18n::tr("Upload Result")
                 };
+                let can_lbl = i18n::tr("Cancel");
                 let up_w = te.measure_width(up_lbl, 12.0, s, FontRole::UiBold) + px(34.0);
-                let can_w = px(96.0);
+                let can_w = (te.measure_width(can_lbl, 12.0, s, FontRole::UiRegular) + px(28.0)).max(px(96.0));
                 self.draw_button(
                     surf,
                     te,
@@ -3713,7 +3864,7 @@ impl BenchApp {
                     by,
                     can_w,
                     bh,
-                    "Cancel",
+                    can_lbl,
                     BtnStyle::Secondary,
                     !uploading,
                     WidgetId::ModalClose,
@@ -3812,7 +3963,7 @@ impl BenchApp {
                     (
                         tok.danger,
                         Some(tok.danger),
-                        (255, 255, 255),
+                        theme::contrast_ink(tok.danger),
                         FontRole::UiBold,
                         if !pal.light { Some(tok.danger) } else { None },
                     )
@@ -3845,7 +3996,7 @@ impl BenchApp {
         if let Some(bc) = border {
             stroke_rounded_rect(surf, x, y, w, h, r, bw, bc);
         }
-        draw_text(
+        draw_text_fit(
             surf,
             te,
             x + self.px(8.0),
@@ -3854,6 +4005,7 @@ impl BenchApp {
             h,
             label,
             12.0,
+            9.5,
             s,
             role,
             fg,
@@ -3897,7 +4049,7 @@ impl BenchApp {
         fill_rounded_rect(surf, x, y, w, h, r, bg);
         stroke_rounded_rect(surf, x, y, w, h, r, bw, bc);
         let dd_w = self.px(24.0);
-        draw_text(
+        draw_text_fit(
             surf,
             te,
             x + self.px(10.0),
@@ -3906,6 +4058,7 @@ impl BenchApp {
             h,
             label,
             11.5,
+            9.0,
             s,
             FontRole::UiRegular,
             tok.text,
@@ -3940,7 +4093,7 @@ impl BenchApp {
         let (allowed, reason) = upload::can_submit(res);
         if !allowed {
             self.modal = ModalState::Notice {
-                title: DISPLAY_NAME.to_string(),
+                title: i18n::tr(DISPLAY_NAME).to_string(),
                 body: reason,
             };
             self.dirty = true;
@@ -3970,7 +4123,7 @@ impl BenchApp {
             handle,
             form_factor_idx: ff_idx,
             preview: String::new(),
-            size_label: "Payload Preview".to_string(),
+            size_label: i18n::tr("Payload Preview").to_string(),
             scroll_lines: 0,
             uploading: false,
             error: None,
@@ -3998,7 +4151,8 @@ impl BenchApp {
                     let compact = serde_json::to_string(&payload).unwrap_or_default();
                     let sz_kb = compact.len() as f64 / 1024.0;
                     *size_label = format!(
-                        "Payload Preview ({sz_kb:.1} KB / 15.0 KB limit · {})",
+                        "{} ({sz_kb:.1} KB / 15.0 KB · {})",
+                        i18n::tr("Payload Preview"),
                         upload::DEFAULT_BASE_URL
                     );
                     *preview = serde_json::to_string_pretty(&payload).unwrap_or_default();
@@ -4058,7 +4212,7 @@ impl BenchApp {
         };
         let default_path = base_dir.join(format!("nfua-bench-{date_str}.json"));
         self.modal = ModalState::SavePath {
-            title: "Export Sanitized Leaderboard JSON".to_string(),
+            title: i18n::tr("Export Sanitized Leaderboard JSON").to_string(),
             path: default_path.to_string_lossy().into_owned(),
             kind: SaveKind::SanitizedJson,
         };
@@ -4069,10 +4223,11 @@ impl BenchApp {
         let Some(&(label, cmd, extra)) = QUICK_ACTIONS.get(idx) else {
             return;
         };
+        let disp_lbl = i18n::tr(label);
         if safety::gate().is_some() {
             self.modal = ModalState::Notice {
-                title: DISPLAY_NAME.to_string(),
-                body: safety::dry_run_message(label, cmd),
+                title: i18n::tr(DISPLAY_NAME).to_string(),
+                body: safety::dry_run_message(disp_lbl, cmd),
             };
             self.dirty = true;
             return;
@@ -4080,8 +4235,8 @@ impl BenchApp {
         let exe = find_executable(cmd);
         let Some(exe_path) = exe else {
             self.modal = ModalState::Notice {
-                title: DISPLAY_NAME.to_string(),
-                body: format!("{label} ({cmd}) is not installed on this system."),
+                title: i18n::tr(DISPLAY_NAME).to_string(),
+                body: format!("{disp_lbl} ({cmd}) — {}", i18n::tr("Not installed")),
             };
             self.dirty = true;
             return;
@@ -4159,6 +4314,7 @@ fn open_url(url: &str) {
 // ---------------------------------------------------------------------------
 
 pub fn run_gui(quick_mode: bool) -> i32 {
+    i18n::reload_active_locale();
     // Install clean signal handlers (self-pipe first so no signal is missed while idle)
     let sig_pipe = signal_pipe();
     if let Some((_, ref w)) = sig_pipe {
@@ -4258,7 +4414,7 @@ pub fn run_gui(quick_mode: bool) -> i32 {
     let depth = win_info.depth;
     let root = win_info.root;
 
-    window_geom::set_window_title(&conn, win, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, win, i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, win, APP, APP);
     set_window_icon(&conn, win);
 
@@ -4303,9 +4459,14 @@ pub fn run_gui(quick_mode: bool) -> i32 {
     let mut keys = PhysicalKeys::from_connection(&conn);
     let mut text_keys = CoreKeymap::from_connection(&conn);
     let mut l3_mask = xkb::level3_mask(&conn, &text_keys);
-    // Live theme / font changes: inotify-driven (zero idle wakeups); a timed re-check only
+    // Live theme / font / locale changes: inotify-driven (zero idle wakeups); a timed re-check only
     // when inotify is unavailable.
-    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watch = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        i18n::locale_file(),
+    ])
+    .ok();
     let mut last_theme_poll = Instant::now();
 
     if quick_mode {
@@ -4388,6 +4549,11 @@ pub fn run_gui(quick_mode: bool) -> i32 {
         };
         if theme_due {
             last_theme_poll = Instant::now();
+            let prev_locale = i18n::current_locale();
+            if i18n::reload_active_locale() != prev_locale {
+                window_geom::set_window_title(&conn, win, i18n::tr(DISPLAY_NAME));
+                app.refresh_localized_fields();
+            }
             app.reload_theme();
             text.reload_smoothing();
         }
@@ -4422,9 +4588,7 @@ pub fn run_gui(quick_mode: bool) -> i32 {
                         clip.handle_selection_request(&conn, &req);
                     }
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keys = PhysicalKeys::from_connection(&conn);
                     text_keys = CoreKeymap::from_connection(&conn);
                     l3_mask = xkb::level3_mask(&conn, &text_keys);
@@ -4622,12 +4786,20 @@ pub fn run_gui(quick_mode: bool) -> i32 {
             }
         }
 
+        if should_quit || SIG_STOP.load(Ordering::Relaxed) {
+            break;
+        }
+
         if app.dirty {
             app.dirty = false;
             app.render(&mut text, &mut cache, &mut surf);
             let _ = surf.present(&conn, win, gc, depth);
         } else if need_present {
             let _ = surf.present(&conn, win, gc, depth);
+        }
+
+        if should_quit || SIG_STOP.load(Ordering::Relaxed) {
+            break;
         }
 
         // 4. Wait efficiently via poll(2) (zero busy spin, zero idle wakeups)
@@ -4766,9 +4938,9 @@ fn handle_click(
         }
         WidgetId::ThemeCombo => {
             let items = vec![
-                MenuItem::action("follow", "Follow Shell"),
-                MenuItem::action("dark", "Dark"),
-                MenuItem::action("light", "Light"),
+                MenuItem::action("follow", i18n::tr("Follow Shell")),
+                MenuItem::action("dark", i18n::tr("Dark")),
+                MenuItem::action("light", i18n::tr("Light")),
             ];
             if let Some(picked) = show_dropdown(
                 conn, screen_num, win, root, gc, depth, app, text, icons, surf, &items, &hit,
@@ -4825,7 +4997,7 @@ fn handle_click(
         WidgetId::RunBtn => app.start_benchmark(false),
         WidgetId::StopBtn => {
             app.cancel_active();
-            app.prog_label = "Benchmark cancelled.".to_string();
+            app.prog_label = i18n::tr("Benchmark cancelled.").to_string();
             app.prog_hide_at = Some(Instant::now() + Duration::from_millis(1200));
             app.dirty = true;
         }
@@ -4846,7 +5018,7 @@ fn handle_click(
                     .join("Desktop")
                     .join("nfua-performance-card.png");
                 app.modal = ModalState::SavePath {
-                    title: "Save Flex Card PNG".to_string(),
+                    title: i18n::tr("Save Flex Card PNG").to_string(),
                     path: default_p.to_string_lossy().into_owned(),
                     kind: SaveKind::FlexCard,
                 };
@@ -4865,6 +5037,60 @@ fn handle_click(
             }
         }
         WidgetId::ExportJsonBtn => app.export_sanitized_json_action(),
+        WidgetId::ExportProofCardBtn => {
+            let out_path = if paths::in_test() {
+                env::var("NFUA_BENCH_EXPORT_PROOF_PATH")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let desk = paths::home_dir().join("Desktop");
+                if desk.is_dir() {
+                    desk.join("nfua-proof-card.png")
+                } else {
+                    paths::home_dir().join("nfua-proof-card.png")
+                }
+            });
+
+            if !safety::can_save_history(&out_path) {
+                app.modal = ModalState::Notice {
+                    title: i18n::tr(DISPLAY_NAME).to_string(),
+                    body: safety::gate_message(&[]),
+                };
+                app.dirty = true;
+                return;
+            }
+
+            let data = proof_card::collect_proof_data(app.current_result.as_ref(), &[]);
+            match proof_card::save_proof_png_with_bytes(&data, &out_path, &[]) {
+                Ok((saved, bytes)) => {
+                    if let Some(clip) = clipboard {
+                        clip.set_png(conn, win, bytes);
+                    }
+                    app.proof_ack_until = Some(Instant::now() + Duration::from_millis(2200));
+                    app.prog_step = 6;
+                    app.prog_total = 6;
+                    app.prog_label = format!(
+                        "{}: {} ({} {}/100)",
+                        i18n::tr("Saved"),
+                        saved.display(),
+                        data.grade.as_str(),
+                        data.score,
+                    );
+                    app.prog_hide_at = Some(Instant::now() + Duration::from_millis(3800));
+                }
+                Err(e) => {
+                    app.modal = ModalState::Notice {
+                        title: i18n::tr(DISPLAY_NAME).to_string(),
+                        body: format!("{}\n{e}", i18n::tr("Error")),
+                    };
+                }
+            }
+            app.dirty = true;
+        }
         WidgetId::HistoryRow(idx) => {
             app.selected_hist_row = Some(idx);
             app.dirty = true;
@@ -4875,7 +5101,7 @@ fn handle_click(
                     .join("Desktop")
                     .join("nfua-performance-card.png");
                 app.modal = ModalState::SavePath {
-                    title: "Export Flex Card PNG".to_string(),
+                    title: i18n::tr("Export Flex Card PNG").to_string(),
                     path: default_p.to_string_lossy().into_owned(),
                     kind: SaveKind::SelectedCard,
                 };
@@ -4885,7 +5111,7 @@ fn handle_click(
         WidgetId::ClearHistoryBtn => {
             if !safety::can_save_history(&history::path()) {
                 app.modal = ModalState::Notice {
-                    title: DISPLAY_NAME.to_string(),
+                    title: i18n::tr(DISPLAY_NAME).to_string(),
                     body: safety::gate_message(&[]),
                 };
                 app.dirty = true;
@@ -5016,12 +5242,22 @@ fn confirm_modal(app: &mut BenchApp) {
                         }
                     }
                     app.refresh_history();
-                    let mut msg = format!("Submitted! Standing: Top {wp}% in the world.");
+                    let standing = {
+                        let tmpl = i18n::tr("Top 0.1% in the world");
+                        if tmpl.contains("0.1") {
+                            tmpl.replacen("0.1", &wp.to_string(), 1)
+                        } else if tmpl.contains("0,1") {
+                            tmpl.replacen("0,1", &wp.to_string(), 1)
+                        } else {
+                            format!("Top {wp}% in the world")
+                        }
+                    };
+                    let mut msg = standing;
                     if !share.is_empty() {
-                        msg.push_str(&format!("\nShare URL: {share}"));
+                        msg.push_str(&format!("\n{share}"));
                     }
                     app.modal = ModalState::Notice {
-                        title: DISPLAY_NAME.to_string(),
+                        title: i18n::tr(DISPLAY_NAME).to_string(),
                         body: msg,
                     };
                 }
@@ -5146,4 +5382,31 @@ fn handle_keypress(app: &mut BenchApp, sym: u32, ctrl: bool, typed: Option<char>
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_export_proof_card_button_renders_and_enabled_without_bench_run() {
+        let Some(mut te) = TextEngine::new(None) else {
+            return;
+        };
+        let mut cache = AssetCache::default();
+        let mut app = BenchApp::new(2.0);
+        app.current_result = None;
+        app.width = 2320;
+        app.height = 1480;
+        let mut surf = ShmSurface::new_offscreen(app.width, app.height);
+        app.render(&mut te, &mut cache, &mut surf);
+
+        let hit = app
+            .hits
+            .iter()
+            .find(|h| h.id == WidgetId::ExportProofCardBtn)
+            .expect("ExportProofCardBtn hit box missing");
+        assert!(hit.enabled);
+        assert!(hit.w > 100 && hit.h > 20);
+    }
 }

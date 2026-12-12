@@ -229,10 +229,8 @@ pub fn reconcile_button_order(
             }
         }
         // Insert any newly added pinned IDs right after the last pinned slot.
-        let mut insert_at = pin_slots.last().map(|&i| i + 1).unwrap_or(0);
-        for pid in pin_iter {
+        for (insert_at, pid) in (pin_slots.last().map(|&i| i + 1).unwrap_or(0)..).zip(pin_iter) {
             result.insert(insert_at, pid.clone());
-            insert_at += 1;
         }
         seen = result.iter().cloned().collect();
     } else {

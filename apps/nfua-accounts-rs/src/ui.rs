@@ -13,7 +13,7 @@ use crate::accounts::{self as A, Bus, State, User};
 use crate::autologin as AL;
 use crate::changes::{self as C, Changes, ExpiryPolicy};
 use crate::names;
-use crate::palette::Palette;
+use crate::palette::{CornerStyle, Palette};
 use crate::pictures;
 use crate::rules::{self, Level, Verdict};
 use crate::widgets::{self, px, Rect, TextField};
@@ -24,6 +24,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::modern_ui::{
@@ -119,15 +120,15 @@ impl CplPage {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Home => "User Accounts",
-            Self::Manage => "Manage Accounts",
-            Self::User => "Change an Account",
-            Self::Name => "Rename Account",
-            Self::Password => "Change Password",
-            Self::Picture => "Change Picture",
-            Self::Type => "Change Account Type",
-            Self::Create => "Create New Account",
-            Self::Delete | Self::Confirm => "Delete Account",
+            Self::Home => i18n::tr("User Accounts"),
+            Self::Manage => i18n::tr("Manage Accounts"),
+            Self::User => i18n::tr("Change an Account"),
+            Self::Name => i18n::tr("Rename Account"),
+            Self::Password => i18n::tr("Change Password"),
+            Self::Picture => i18n::tr("Change Picture"),
+            Self::Type => i18n::tr("Change Account Type"),
+            Self::Create => i18n::tr("Create New Account"),
+            Self::Delete | Self::Confirm => i18n::tr("Delete Account"),
         }
     }
 
@@ -233,6 +234,7 @@ struct HitRegion {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 enum Modal {
     Message {
         title: String,
@@ -460,6 +462,7 @@ struct AppState {
     settings: AppSettings,
     theme_override: Option<ThemeMode>,
     theme_cache: ThemeCache,
+    corner_style: CornerStyle,
     // Interactive UI state
     hits: Vec<HitRegion>,
     menubar_rects: Vec<(i32, i32, i32, i32)>,
@@ -489,7 +492,7 @@ impl AppState {
             cpl_scroll: 0,
             cpl_max_scroll: 0,
             f_name: TextField::new("", 100),
-            f_display: TextField::new("", 100).with_placeholder("New account name"),
+            f_display: TextField::new("", 100).with_placeholder(i18n::tr("New account name")),
             f_login: TextField::new("", names::MAX_LEN),
             f_new_pw: TextField::password(256),
             f_confirm_pw: TextField::password(256),
@@ -518,6 +521,7 @@ impl AppState {
             settings,
             theme_override: opts.theme_override,
             theme_cache: ThemeCache::new(),
+            corner_style: CornerStyle::current("accounts"),
             hits: Vec::new(),
             menubar_rects: Vec::new(),
             hover_idx: None,
@@ -590,7 +594,7 @@ impl AppState {
 
     fn palette(&self) -> Palette {
         let (mode, accent) = self.effective_theme();
-        Palette::for_mode(mode, &accent)
+        Palette::for_mode_corners(mode, &accent, self.corner_style)
     }
 
     fn refresh(&mut self) {
@@ -631,15 +635,30 @@ impl AppState {
     fn window_title(&self) -> String {
         match self.mode {
             ViewMode::Cpl => self.page.title().to_string(),
-            ViewMode::Netplwiz => "User Accounts".to_string(),
-            ViewMode::Lusrmgr => format!(
-                "lusrmgr - [Local Users and Groups (Local)\\{}]",
-                if self.lusr_node == LusrNode::Groups {
-                    "Groups"
+            ViewMode::Netplwiz => i18n::tr("User Accounts").to_string(),
+            ViewMode::Lusrmgr => {
+                if i18n::active_locale() == "en" {
+                    format!(
+                        "lusrmgr - [Local Users and Groups (Local)\\{}]",
+                        if self.lusr_node == LusrNode::Groups {
+                            "Groups"
+                        } else {
+                            "Users"
+                        }
+                    )
                 } else {
-                    "Users"
+                    format!(
+                        "lusrmgr - [{} ({})\\{}]",
+                        i18n::tr("Local Users and Groups"),
+                        i18n::tr("Local"),
+                        if self.lusr_node == LusrNode::Groups {
+                            i18n::tr("Groups")
+                        } else {
+                            i18n::tr("Users")
+                        }
+                    )
                 }
-            ),
+            }
         }
     }
 
@@ -908,7 +927,9 @@ impl AppState {
         if !verdict.ok {
             self.modal = Some(Modal::Message {
                 title: title.into(),
-                body: verdict.reason.unwrap_or_else(|| "Action blocked.".into()),
+                body: verdict
+                    .reason
+                    .unwrap_or_else(|| i18n::tr("Action blocked.").into()),
                 is_error: false,
             });
             return;
@@ -939,8 +960,8 @@ impl AppState {
     fn execute_pending(&mut self, op: PendingOp, expect: Option<Vec<(String, Option<i64>)>>) {
         if let Some(why) = self.gate_reason.clone() {
             self.modal = Some(Modal::Message {
-                title: "User Accounts".into(),
-                body: why,
+                title: i18n::tr("User Accounts").into(),
+                body: i18n::tr_dyn(&why).into_owned(),
                 is_error: false,
             });
             return;
@@ -1011,12 +1032,12 @@ impl AppState {
                 }
                 for g in added {
                     if r.is_ok() {
-                        r = ch.set_members(&g, &[login.clone()], &[]).map(|_| ());
+                        r = ch.set_members(&g, std::slice::from_ref(&login), &[]).map(|_| ());
                     }
                 }
                 for g in removed {
                     if r.is_ok() {
-                        r = ch.set_members(&g, &[], &[login.clone()]).map(|_| ());
+                        r = ch.set_members(&g, &[], std::slice::from_ref(&login)).map(|_| ());
                     }
                 }
                 r
@@ -1061,7 +1082,7 @@ impl AppState {
             }
             Err(err) => {
                 self.modal = Some(Modal::Message {
-                    title: "User Accounts".into(),
+                    title: i18n::tr("User Accounts").into(),
                     body: err.to_string(),
                     is_error: matches!(err, C::ChangeError::Failed { .. }),
                 });
@@ -1323,7 +1344,7 @@ fn painted_bottom(surf: &ShmSurface, x0: i32, y_from: i32, y_to: i32, bg: (u8, u
         let Some(line) = px.get(row + x0 * 4..row + w * 4) else {
             continue;
         };
-        if line.chunks_exact(4).any(|p| p[..3] != pat) {
+        if line.as_chunks::<4>().0.iter().any(|p| p[..3] != pat) {
             return Some(y + 1);
         }
     }
@@ -1383,7 +1404,20 @@ fn render_cpl(
     let t = px(1.0, scale).max(1);
     let ic16 = px(16.0, scale);
     let addr_h = px(44.0, scale);
-    let nav_w = px(220.0, scale);
+    let mut nav_w = px(220.0, scale);
+    for lbl in [
+        i18n::tr("Your Account"),
+        i18n::tr("Other Users"),
+        i18n::tr("Groups"),
+        i18n::tr("Local Users & Groups"),
+        i18n::tr("Sign-in Options (netplwiz)"),
+        i18n::tr("PC Settings"),
+        i18n::tr("Control Panel Home"),
+    ] {
+        let need = text.measure_width(lbl, 12.5, scale, FontRole::UiBold) + px(68.0, scale);
+        nav_w = nav_w.max(need);
+    }
+    nav_w = nav_w.min(px(280.0, scale)).min((w / 3).max(px(220.0, scale)));
     let body_y = addr_h;
     let body_h = (h - body_y).max(1);
 
@@ -1397,7 +1431,7 @@ fn render_cpl(
 
     let mut notes: Vec<String> = Vec::new();
     if let Some(ref g) = app.gate_reason {
-        notes.push(g.clone());
+        notes.push(i18n::tr_dyn(g).into_owned());
     }
     for e in app.state.errors.iter().take(2) {
         notes.push(e.clone());
@@ -1484,6 +1518,11 @@ fn render_cpl(
     let pill_h = px(34.0, scale);
     let sec_h = px(18.0, scale);
 
+    let accounts_sec = if i18n::active_locale() == "en" {
+        "ACCOUNTS".to_string()
+    } else {
+        i18n::tr("Accounts").to_uppercase()
+    };
     widgets::draw_text_vcenter(
         surf,
         text,
@@ -1491,7 +1530,7 @@ fn render_cpl(
         ny,
         sec_h,
         nx + nw,
-        "ACCOUNTS",
+        &accounts_sec,
         10.5,
         scale,
         FontRole::UiBold,
@@ -1512,19 +1551,19 @@ fn render_cpl(
 
     let primary_nav = [
         (
-            "Your Account",
+            i18n::tr("Your Account"),
             None,
             on_your,
             HitAction::CplPage(CplPage::Home, None),
         ),
         (
-            "Other Users",
+            i18n::tr("Other Users"),
             Some(user_count),
             on_users,
             HitAction::CplPage(CplPage::Manage, None),
         ),
         (
-            "Groups",
+            i18n::tr("Groups"),
             Some(group_count),
             false,
             HitAction::NavLink("lusrmgr_groups".into()),
@@ -1547,6 +1586,11 @@ fn render_cpl(
     surf.fill_rect(nx + px(6.0, scale), ny, nw - px(12.0, scale), t, pal.line);
     ny += px(12.0, scale);
 
+    let adv_sec = if i18n::active_locale() == "en" {
+        "ADVANCED".to_string()
+    } else {
+        i18n::tr("Advanced").to_uppercase()
+    };
     widgets::draw_text_vcenter(
         surf,
         text,
@@ -1554,7 +1598,7 @@ fn render_cpl(
         ny,
         sec_h,
         nx + nw,
-        "ADVANCED",
+        &adv_sec,
         10.5,
         scale,
         FontRole::UiBold,
@@ -1563,10 +1607,10 @@ fn render_cpl(
     ny += sec_h + px(6.0, scale);
 
     let tool_nav = [
-        ("Local Users & Groups", "lusrmgr"),
-        ("Sign-in Options (netplwiz)", "netplwiz"),
-        ("PC Settings", "pcsettings"),
-        ("Control Panel Home", "controlpanel"),
+        (i18n::tr("Local Users & Groups"), "lusrmgr"),
+        (i18n::tr("Sign-in Options (netplwiz)"), "netplwiz"),
+        (i18n::tr("PC Settings"), "pcsettings"),
+        (i18n::tr("Control Panel Home"), "controlpanel"),
     ];
     for (lbl, href) in tool_nav {
         let r = Rect::new(nx, ny, nw, px(32.0, scale));
@@ -1628,7 +1672,7 @@ fn render_cpl(
     ax += app_ic + px(8.0, scale);
 
     // Right side: Refresh pill button + optional Read-only badge
-    let ref_lbl = "Refresh";
+    let ref_lbl = i18n::t(MsgKey::Refresh);
     let ref_w = text.measure_width(ref_lbl, 11.5, scale, FontRole::UiRegular) + px(38.0, scale);
     let ref_h = px(28.0, scale);
     let ref_r = Rect::new(w - px(14.0, scale) - ref_w, (addr_h - ref_h) / 2, ref_w, ref_h);
@@ -1685,7 +1729,8 @@ fn render_cpl(
 
     let mut right_edge = ref_r.x - px(10.0, scale);
     if app.gate_reason.is_some() {
-        let ro_w = text.measure_width("Read-only", 11.0, scale, FontRole::UiBold) + px(28.0, scale);
+        let ro_lbl = i18n::tr("Read-only");
+        let ro_w = text.measure_width(ro_lbl, 11.0, scale, FontRole::UiBold) + px(28.0, scale);
         let ro_x = right_edge - ro_w;
         if ro_x > ax + px(100.0, scale) {
             widgets::draw_pill_badge(
@@ -1693,7 +1738,7 @@ fn render_cpl(
                 text,
                 ro_x,
                 (addr_h - px(22.0, scale)) / 2,
-                "Read-only",
+                ro_lbl,
                 pal.pill_warn_bg,
                 pal.pill_warn_fg,
                 Some(pal.tok.warning),
@@ -1705,7 +1750,7 @@ fn render_cpl(
     }
 
     // Breadcrumb text
-    let mut crumbs = vec!["User Accounts"];
+    let mut crumbs = vec![i18n::tr("User Accounts")];
     let cur_u = app.current_cpl_user().cloned();
     if app.page != CplPage::Home {
         let not_me = cur_u.as_ref().map(|u| !u.me).unwrap_or(false);
@@ -1714,10 +1759,10 @@ fn render_cpl(
             CplPage::Manage | CplPage::User | CplPage::Create | CplPage::Delete | CplPage::Confirm
         ) || not_me
         {
-            crumbs.push("Other Users");
+            crumbs.push(i18n::tr("Other Users"));
         }
         if !matches!(app.page, CplPage::Manage | CplPage::Home | CplPage::Create) && not_me {
-            crumbs.push(cur_u.as_ref().map(|u| u.display()).unwrap_or("Account"));
+            crumbs.push(cur_u.as_ref().map(|u| u.display()).unwrap_or_else(|| i18n::tr("Account")));
         }
         if !matches!(app.page, CplPage::Manage | CplPage::User | CplPage::Home) {
             crumbs.push(app.page.title());
@@ -1861,24 +1906,24 @@ fn user_role_pills(u: &User, auto_user: &str, pal: &Palette) -> Vec<UserPill> {
     let mut pills: Vec<UserPill> = Vec::new();
     if u.admin() {
         pills.push((
-            "Administrator",
+            i18n::tr("Administrator"),
             pal.pill_admin_bg,
             pal.pill_admin_fg,
             Some(pal.accent),
         ));
     } else {
-        pills.push(("Standard", pal.pill_std_bg, pal.pill_std_fg, None));
+        pills.push((i18n::tr("Standard"), pal.pill_std_bg, pal.pill_std_fg, None));
     }
     if u.me {
         pills.push((
-            "Current Session",
+            i18n::tr("Current Session"),
             pal.pill_signed_bg,
             pal.pill_signed_fg,
             Some(pal.tok.success),
         ));
     } else if u.signed_in {
         pills.push((
-            "Signed in",
+            i18n::tr("Signed in"),
             pal.pill_signed_bg,
             pal.pill_signed_fg,
             Some(pal.tok.success),
@@ -1886,14 +1931,14 @@ fn user_role_pills(u: &User, auto_user: &str, pal: &Palette) -> Vec<UserPill> {
     }
     if u.locked {
         pills.push((
-            "Disabled",
+            i18n::tr("Disabled"),
             pal.pill_danger_bg,
             pal.pill_danger_fg,
             Some(pal.tok.danger),
         ));
     } else if u.password_mode == A::MODE_NONE {
         pills.push((
-            "No password",
+            i18n::tr("No password"),
             pal.pill_warn_bg,
             pal.pill_warn_fg,
             Some(pal.tok.warning),
@@ -1901,13 +1946,46 @@ fn user_role_pills(u: &User, auto_user: &str, pal: &Palette) -> Vec<UserPill> {
     }
     if u.autologin || (!auto_user.is_empty() && auto_user == u.name) {
         pills.push((
-            "Auto sign-in",
+            i18n::tr("Auto sign-in"),
             pal.pill_admin_bg,
             pal.pill_admin_fg,
             Some(pal.accent),
         ));
     }
     pills
+}
+
+/// Exact wrapped height of [`draw_pill_action_row`] for `(label, shield, is_primary)` tuples.
+fn pill_action_row_height(
+    text: &mut TextEngine,
+    max_w: i32,
+    actions: &[(&str, bool, bool)],
+    scale: f32,
+) -> i32 {
+    if actions.is_empty() {
+        return 0;
+    }
+    let bh = px(30.0, scale);
+    let gap_x = px(8.0, scale);
+    let gap_y = px(8.0, scale);
+    let mut cx = 0;
+    let mut rows = 1;
+    for (lbl, shield, primary) in actions {
+        let role = if *primary {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let tw = text.measure_width(lbl, 12.0, scale, role);
+        let sh_extra = if *shield { px(20.0, scale) } else { 0 };
+        let bw = (tw + sh_extra + px(26.0, scale)).max(px(96.0, scale));
+        if cx > 0 && cx + bw > max_w {
+            rows += 1;
+            cx = 0;
+        }
+        cx += bw + gap_x;
+    }
+    rows * bh + (rows - 1) * gap_y
 }
 
 /// Draw a horizontal wrapping row of Code C full-pill buttons. Returns bottom Y.
@@ -2075,7 +2153,7 @@ fn draw_user_tile(
         pal.cp_text,
     );
     ty += name_h;
-    let sub = format!("@{}  ·  {}", u.name, u.password_text());
+    let sub = format!("@{}  ·  {}", u.name, u.password_display());
     widgets::draw_text_vcenter(
         surf,
         text,
@@ -2157,14 +2235,14 @@ fn render_cpl_home(
     pal: &Palette,
 ) {
     let Some(me) = app.state.me().cloned() else {
-        y = draw_cpl_heading(surf, text, x, y, w, "User Accounts", scale, pal);
+        y = draw_cpl_heading(surf, text, x, y, w, i18n::tr("User Accounts"), scale, pal);
         widgets::draw_wrapped_text(
             surf,
             text,
             x,
             y,
             w,
-            "The accounts could not be read.",
+            i18n::tr("The accounts could not be read."),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2188,15 +2266,31 @@ fn render_cpl_home(
     let info_x = inner_x + av_sz + px(16.0, scale);
     let info_w = (inner_w - av_sz - px(16.0, scale)).max(px(160.0, scale));
 
-    // Estimate hero height dynamically for narrow vs wide viewports
-    let hero_actions_w = px(480.0, scale);
-    let hero_btn_rows = if inner_w < hero_actions_w { 2 } else { 1 };
+    let hero_pills_h = user_role_pills_height(text, &me, &auto_user, info_w, scale, pal);
+    let info_block_h = px(24.0, scale) + px(6.0, scale) + hero_pills_h + px(4.0, scale);
+    let top_block_h = av_sz.max(info_block_h);
+
+    let hero_action_specs: [(&str, bool, bool); 4] = [
+        (i18n::tr("Change password…"), true, true),
+        (i18n::tr("Change picture…"), false, false),
+        (i18n::tr("Edit name…"), false, false),
+        (i18n::tr("Account type…"), true, false),
+    ];
+    let hero_btns_h = pill_action_row_height(text, inner_w, &hero_action_specs, scale);
+    let type_blocked_msg = i18n::tr(
+        "Only administrator on this PC — promote another account before changing your account type.",
+    );
+    let type_blocked_h = if type_blocked {
+        let lines = widgets::wrap_lines(text, type_blocked_msg, inner_w, 11.0, scale, FontRole::UiRegular);
+        (lines.len() as i32) * px(15.5, scale) + px(6.0, scale)
+    } else {
+        0
+    };
     let hero_h = pad
-        + av_sz
+        + top_block_h
         + px(14.0, scale)
-        + hero_btn_rows * px(30.0, scale)
-        + (hero_btn_rows - 1) * px(8.0, scale)
-        + if type_blocked { px(20.0, scale) } else { 0 }
+        + hero_btns_h
+        + type_blocked_h
         + pad;
 
     draw_card(surf, x, y, w, hero_h, scale, &pal.tok);
@@ -2292,7 +2386,7 @@ fn render_cpl_home(
     );
 
     // Quick full-pill actions row inside Hero Card
-    let act_y = y + pad + av_sz + px(14.0, scale);
+    let act_y = y + pad + top_block_h + px(14.0, scale);
     let after_btns = draw_pill_action_row(
         app,
         surf,
@@ -2303,28 +2397,28 @@ fn render_cpl_home(
         inner_w,
         &[
             (
-                "Change password…",
+                i18n::tr("Change password…"),
                 true,
                 true,
                 true,
                 HitAction::CplPage(CplPage::Password, Some(me.name.clone())),
             ),
             (
-                "Change picture…",
+                i18n::tr("Change picture…"),
                 false,
                 true,
                 false,
                 HitAction::CplPage(CplPage::Picture, Some(me.name.clone())),
             ),
             (
-                "Edit name…",
+                i18n::tr("Edit name…"),
                 false,
                 true,
                 false,
                 HitAction::CplPage(CplPage::Name, Some(me.name.clone())),
             ),
             (
-                "Account type…",
+                i18n::tr("Account type…"),
                 true,
                 !type_blocked,
                 false,
@@ -2335,14 +2429,13 @@ fn render_cpl_home(
         pal,
     );
     if type_blocked {
-        widgets::draw_text_vcenter(
+        widgets::draw_wrapped_text(
             surf,
             text,
             inner_x,
             after_btns + px(4.0, scale),
-            px(16.0, scale),
-            inner_x + inner_w,
-            "Only administrator on this PC — promote another account before changing your account type.",
+            inner_w,
+            type_blocked_msg,
             11.0,
             scale,
             FontRole::UiRegular,
@@ -2357,12 +2450,21 @@ fn render_cpl_home(
     let auto_on = !auto_user.is_empty();
     let blockers = AL::blockers();
     let status_line = if auto_on {
-        format!("Automatic sign-in is enabled for @{auto_user}. Takes effect at next startup.")
+        if i18n::active_locale() == "en" {
+            format!("Automatic sign-in is enabled for @{auto_user}. Takes effect at next startup.")
+        } else {
+            format!(
+                "{}: @{auto_user} ({})",
+                i18n::tr("Automatic Sign-in"),
+                i18n::tr("takes effect at next login")
+            )
+        }
     } else {
-        "Password sign-in is required at startup (automatic sign-in is off).".to_string()
+        i18n::tr("Password sign-in is required at startup (automatic sign-in is off).").to_string()
     };
-    let keyring_note = "Your login keyring keeps its own password so saved browser and app \
-        sign-ins stay unlocked. The lock screen still protects your session when locked.";
+    let keyring_note = i18n::tr(
+        "Your login keyring keeps its own password so saved browser and app sign-ins stay unlocked. The lock screen still protects your session when locked.",
+    );
     let note_lines = widgets::wrap_lines(
         text,
         keyring_note,
@@ -2373,7 +2475,7 @@ fn render_cpl_home(
     );
     // "Choose account…" sits right of the status text; the keyring note starts below both, so
     // its full-width lines never run under the button (seen in Light at 200%).
-    let ch_lbl = "Choose account…";
+    let ch_lbl = i18n::tr("Choose account…");
     let has_chooser = app.state.users.len() > 1;
     let ch_w = text.measure_width(ch_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
     let ch_h = px(26.0, scale);
@@ -2410,18 +2512,54 @@ fn render_cpl_home(
 
     draw_card(surf, x, y, w, sign_h, scale, &pal.tok);
     let mut sy = y + pad;
+    let auto_title = i18n::tr("Automatic Sign-in");
     let tog_r = widgets::draw_toggle_row(
         surf,
         text,
         inner_x,
         sy,
         inner_w,
-        "Automatic Sign-in",
+        auto_title,
         auto_on,
         can,
         scale,
         pal,
     );
+    // Crisp Auto-login status badge next to "Automatic Sign-in"
+    let title_w = text.measure_width(auto_title, 12.5, scale, FontRole::UiBold);
+    let (badge_lbl, badge_bg, badge_fg, badge_dot) = if auto_on {
+        (
+            i18n::tr("Auto-login: On"),
+            pal.pill_signed_bg,
+            pal.pill_signed_fg,
+            Some(pal.tok.success),
+        )
+    } else {
+        (i18n::tr("Auto-login: Off"), pal.pill_std_bg, pal.pill_std_fg, None)
+    };
+    let badge_x = inner_x + title_w + px(10.0, scale);
+    let badge_w = px(18.0, scale)
+        + if badge_dot.is_some() {
+            px(6.0, scale).max(5) + px(5.0, scale)
+        } else {
+            0
+        }
+        + text.measure_width(badge_lbl, 11.0, scale, FontRole::UiBold);
+    let sw_left = inner_x + inner_w - px(42.0, scale) - px(10.0, scale);
+    if badge_x + badge_w <= sw_left {
+        widgets::draw_pill_badge(
+            surf,
+            text,
+            badge_x,
+            sy + (tog_r.h - px(22.0, scale)) / 2,
+            badge_lbl,
+            badge_bg,
+            badge_fg,
+            badge_dot,
+            scale,
+            pal,
+        );
+    }
     app.hits.push(HitRegion {
         rect: tog_r,
         action: HitAction::ToggleAutologin,
@@ -2481,10 +2619,11 @@ fn render_cpl_home(
     );
     sy += nh;
     if !blockers.is_empty() {
-        let bmsg = format!(
-            "Also set in {} (outside AccountsService).",
-            blockers.join(", ")
-        );
+        let bmsg = if i18n::active_locale() == "en" {
+            format!("Also set in {} (outside AccountsService).", blockers.join(", "))
+        } else {
+            format!("{}: {}", i18n::tr("Automatic Sign-in"), blockers.join(", "))
+        };
         widgets::draw_text_vcenter(
             surf,
             text,
@@ -2544,7 +2683,7 @@ fn render_cpl_home(
     let mut uy = y + pad;
 
     // Header row with title + "+ Add account" primary pill + "All users" secondary pill
-    let add_lbl = "+ Add account";
+    let add_lbl = i18n::tr("+ Add account");
     let add_w = text.measure_width(add_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
     let btn_h = px(28.0, scale);
     let add_r = Rect::new(inner_x + inner_w - add_w, uy, add_w, btn_h);
@@ -2563,7 +2702,7 @@ fn render_cpl_home(
         enabled: can,
     });
 
-    let all_lbl = "Manage all";
+    let all_lbl = i18n::tr("Manage all");
     let all_w = text.measure_width(all_lbl, 12.0, scale, FontRole::UiRegular) + px(24.0, scale);
     let all_r = Rect::new(add_r.x - px(8.0, scale) - all_w, uy, all_w, btn_h);
     let all_hov = app.hover_idx == Some(app.hits.len());
@@ -2577,11 +2716,22 @@ fn render_cpl_home(
         enabled: true,
     });
 
-    let u_summary = format!(
-        "Accounts on this PC  ·  {} total, {} admin",
-        users.len(),
-        admin_cnt
-    );
+    let u_summary = if i18n::active_locale() == "en" {
+        format!(
+            "Accounts on this PC  ·  {} total, {} admin",
+            users.len(),
+            admin_cnt
+        )
+    } else {
+        format!(
+            "{}  ·  {}: {}, {}: {}",
+            i18n::tr("Accounts on this PC"),
+            i18n::tr("Total"),
+            users.len(),
+            i18n::tr("Admin"),
+            admin_cnt
+        )
+    };
     widgets::draw_text_vcenter(
         surf,
         text,
@@ -2637,13 +2787,13 @@ fn render_cpl_home(
         let mut rx = rr.x + rr.w - px(10.0, scale);
         let (rlbl, rbg, rfg, rdot) = if u.admin() {
             (
-                "Administrator",
+                i18n::tr("Administrator"),
                 pal.pill_admin_bg,
                 pal.pill_admin_fg,
                 Some(pal.accent),
             )
         } else {
-            ("Standard", pal.pill_std_bg, pal.pill_std_fg, None)
+            (i18n::tr("Standard"), pal.pill_std_bg, pal.pill_std_fg, None)
         };
         let rdot_w = if rdot.is_some() {
             px(6.0, scale).max(5) + px(5.0, scale)
@@ -2667,7 +2817,7 @@ fn render_cpl_home(
             pal,
         );
         if u.me {
-            let slbl = "You";
+            let slbl = i18n::tr("You");
             let sw = px(18.0, scale)
                 + px(6.0, scale).max(5)
                 + px(5.0, scale)
@@ -2686,7 +2836,7 @@ fn render_cpl_home(
                 pal,
             );
         } else if u.locked {
-            let slbl = "Disabled";
+            let slbl = i18n::tr("Disabled");
             let sw = px(18.0, scale)
                 + px(6.0, scale).max(5)
                 + px(5.0, scale)
@@ -2720,7 +2870,7 @@ fn render_cpl_home(
             FontRole::UiBold,
             pal.text,
         );
-        let sub = format!("@{}  ·  {}", u.name, u.password_text());
+        let sub = format!("@{}  ·  {}", u.name, u.password_display());
         widgets::draw_text_vcenter(
             surf,
             text,
@@ -2753,7 +2903,7 @@ fn render_cpl_home(
     uy += px(12.0, scale);
 
     // Group memberships header + "Edit groups…" button
-    let eg_lbl = "Edit groups…";
+    let eg_lbl = i18n::tr("Edit groups…");
     let eg_w = text.measure_width(eg_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
     let eg_h = px(24.0, scale);
     let eg_r = Rect::new(inner_x + inner_w - eg_w, uy, eg_w, eg_h);
@@ -2774,7 +2924,7 @@ fn render_cpl_home(
         uy,
         eg_h,
         eg_r.x - px(8.0, scale),
-        "Group Memberships",
+        i18n::tr("Group Memberships"),
         12.5,
         scale,
         FontRole::UiBold,
@@ -2805,7 +2955,7 @@ fn render_cpl_home(
         x + px(4.0, scale),
         y,
         w - px(8.0, scale),
-        "Administrator elevation is handled via polkit password prompts (replaces legacy UAC sliders).",
+        i18n::tr("Administrator elevation is handled via polkit password prompts (replaces legacy UAC sliders)."),
         11.0,
         scale,
         FontRole::UiRegular,
@@ -2826,7 +2976,7 @@ fn render_cpl_manage(
     pal: &Palette,
 ) {
     let can = app.gate_reason.is_none();
-    let add_lbl = "+ Add account";
+    let add_lbl = i18n::tr("+ Add account");
     let add_w = text.measure_width(add_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
     let add_h = px(30.0, scale);
     let add_r = Rect::new(x + w - add_w, y, add_w, add_h);
@@ -2852,7 +3002,7 @@ fn render_cpl_manage(
         y,
         add_h,
         add_r.x - px(12.0, scale),
-        "Accounts on this PC",
+        i18n::tr("Accounts on this PC"),
         18.5,
         scale,
         FontRole::UiBold,
@@ -2917,7 +3067,7 @@ fn render_cpl_manage(
     }
 
     row_y += px(4.0, scale);
-    let _ = draw_info_box(surf, text, x, row_y, w, NEW_ACCOUNT_NOTE, "info", scale, pal);
+    let _ = draw_info_box(surf, text, x, row_y, w, i18n::tr(NEW_ACCOUNT_NOTE), "info", scale, pal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2933,7 +3083,16 @@ fn render_cpl_user(
     pal: &Palette,
 ) {
     let Some(u) = app.current_cpl_user().cloned() else {
-        let _ = draw_cpl_heading(surf, text, x, y, w, "This account no longer exists.", scale, pal);
+        let _ = draw_cpl_heading(
+            surf,
+            text,
+            x,
+            y,
+            w,
+            i18n::tr("This account no longer exists."),
+            scale,
+            pal,
+        );
         return;
     };
     let auto_user = AL::effective().user;
@@ -2952,13 +3111,34 @@ fn render_cpl_user(
     let type_block = type_v
         .as_ref()
         .and_then(|v| if !v.ok { v.reason.as_deref() } else { None });
-    let btn_rows = if inner_w < px(560.0, scale) { 2 } else { 1 };
+    let info_x = inner_x + av_sz + px(16.0, scale);
+    let info_w = (inner_w - av_sz - px(16.0, scale)).max(px(160.0, scale));
+    let u_pills_h = user_role_pills_height(text, &u, &auto_user, info_w, scale, pal);
+    let top_block_h = av_sz.max(px(24.0, scale) + px(16.0, scale) + px(4.0, scale) + u_pills_h);
+    let pw_label = if u.password_mode != A::MODE_REGULAR {
+        i18n::tr("Create password…")
+    } else {
+        i18n::tr("Change password…")
+    };
+    let u_action_specs: [(&str, bool, bool); 5] = [
+        (pw_label, true, true),
+        (i18n::tr("Edit name…"), true, false),
+        (i18n::tr("Change picture…"), true, false),
+        (i18n::tr("Account type…"), true, false),
+        (i18n::tr("Properties…"), false, false),
+    ];
+    let btns_h = pill_action_row_height(text, inner_w, &u_action_specs, scale);
+    let type_block_h = if let Some(reason) = type_block {
+        let lines = widgets::wrap_lines(text, reason, inner_w, 11.0, scale, FontRole::UiRegular);
+        (lines.len() as i32) * px(15.5, scale) + px(6.0, scale)
+    } else {
+        0
+    };
     let hero_h = pad
-        + av_sz
+        + top_block_h
         + px(14.0, scale)
-        + btn_rows * px(30.0, scale)
-        + (btn_rows - 1) * px(8.0, scale)
-        + if type_block.is_some() { px(20.0, scale) } else { 0 }
+        + btns_h
+        + type_block_h
         + pad;
 
     draw_card(surf, x, y, w, hero_h, scale, &pal.tok);
@@ -2987,7 +3167,6 @@ fn render_cpl_user(
         enabled: true,
     });
 
-    let info_x = inner_x + av_sz + px(16.0, scale);
     let mut ty = y + pad;
     widgets::draw_text_vcenter(
         surf,
@@ -3003,7 +3182,7 @@ fn render_cpl_user(
         pal.text,
     );
     ty += px(24.0, scale);
-    let sub = format!("@{}  ·  UID {}  ·  {}", u.name, u.uid, u.password_text());
+    let sub = format!("@{}  ·  UID {}  ·  {}", u.name, u.uid, u.password_display());
     widgets::draw_text_vcenter(
         surf,
         text,
@@ -3030,18 +3209,13 @@ fn render_cpl_user(
         pal,
     );
 
-    let pw_label = if u.password_mode != A::MODE_REGULAR {
-        "Create password…"
-    } else {
-        "Change password…"
-    };
     let after_btns = draw_pill_action_row(
         app,
         surf,
         text,
         icons,
         inner_x,
-        y + pad + av_sz + px(14.0, scale),
+        y + pad + top_block_h + px(14.0, scale),
         inner_w,
         &[
             (
@@ -3052,28 +3226,28 @@ fn render_cpl_user(
                 HitAction::CplPage(CplPage::Password, Some(u.name.clone())),
             ),
             (
-                "Edit name…",
+                i18n::tr("Edit name…"),
                 true,
                 true,
                 false,
                 HitAction::CplPage(CplPage::Name, Some(u.name.clone())),
             ),
             (
-                "Change picture…",
+                i18n::tr("Change picture…"),
                 true,
                 true,
                 false,
                 HitAction::CplPage(CplPage::Picture, Some(u.name.clone())),
             ),
             (
-                "Account type…",
+                i18n::tr("Account type…"),
                 true,
                 type_block.is_none(),
                 false,
                 HitAction::CplPage(CplPage::Type, Some(u.name.clone())),
             ),
             (
-                "Properties…",
+                i18n::tr("Properties…"),
                 false,
                 true,
                 false,
@@ -3084,13 +3258,12 @@ fn render_cpl_user(
         pal,
     );
     if let Some(reason) = type_block {
-        widgets::draw_text_vcenter(
+        widgets::draw_wrapped_text(
             surf,
             text,
             inner_x,
             after_btns + px(4.0, scale),
-            px(16.0, scale),
-            inner_x + inner_w,
+            inner_w,
             reason,
             11.0,
             scale,
@@ -3121,7 +3294,7 @@ fn render_cpl_user(
         + pad;
     draw_card(surf, x, y, w, grp_h, scale, &pal.tok);
     let gy0 = y + pad;
-    let eg_lbl = "Edit groups…";
+    let eg_lbl = i18n::tr("Edit groups…");
     let eg_w = text.measure_width(eg_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale);
     let eg_r = Rect::new(inner_x + inner_w - eg_w, gy0, eg_w, px(26.0, scale));
     let eg_hov = app.hover_idx == Some(app.hits.len());
@@ -3141,7 +3314,7 @@ fn render_cpl_user(
         gy0,
         px(26.0, scale),
         eg_r.x - px(8.0, scale),
-        "Group Memberships",
+        i18n::tr("Group Memberships"),
         13.0,
         scale,
         FontRole::UiBold,
@@ -3167,17 +3340,26 @@ fn render_cpl_user(
     let del_v = rules::delete(&app.state, &u, false);
     let del_desc = if let Some(ref why) = del_v.reason {
         why.clone()
-    } else {
+    } else if i18n::active_locale() == "en" {
         format!(
             "Delete {}'s account with options to keep, delete, or leave files in {}.",
             u.display(),
             u.home
         )
+    } else {
+        format!(
+            "{}: {} ({})",
+            i18n::tr("Delete Account"),
+            u.display(),
+            u.home
+        )
     };
-    let del_btn_w = px(152.0, scale);
+    let del_lbl = i18n::tr("Delete Account");
+    let del_btn_w = (text.measure_width(del_lbl, 12.0, scale, FontRole::UiBold) + px(46.0, scale))
+        .max(px(152.0, scale));
     let desc_w = (inner_w - del_btn_w - px(16.0, scale)).max(px(160.0, scale));
     let dlines = widgets::wrap_lines(text, &del_desc, desc_w, 12.0, scale, FontRole::UiRegular);
-    let dz_h = pad + px(22.0, scale) + (dlines.len() as i32) * px(17.0, scale) + pad;
+    let dz_h = pad + px(28.0, scale) + (dlines.len() as i32) * px(17.0, scale) + pad;
     let dz_rad = ModernTokens::radius_px(pal.tok.r_card, w, dz_h, scale);
     fill_rounded_rect(surf, x, y, w, dz_h, dz_rad, pal.tok.card);
     stroke_rounded_rect(
@@ -3191,24 +3373,50 @@ fn render_cpl_user(
         if del_v.ok { pal.red_line } else { pal.tok.border },
     );
 
-    widgets::draw_text_vcenter(
+    let dz_title_w = widgets::draw_text_vcenter(
         surf,
         text,
         inner_x,
         y + pad,
-        px(20.0, scale),
+        px(22.0, scale),
         inner_x + desc_w,
-        "Delete Account",
+        del_lbl,
         13.0,
         scale,
         FontRole::UiBold,
         if del_v.ok { pal.pill_danger_fg } else { pal.text_dim },
     );
+    let (dz_lbl, dz_bg, dz_fg, dz_dot) = if del_v.ok {
+        (
+            i18n::tr("Danger Zone"),
+            pal.pill_danger_bg,
+            pal.pill_danger_fg,
+            Some(pal.tok.danger),
+        )
+    } else {
+        (i18n::tr("Protected"), pal.pill_std_bg, pal.pill_std_fg, None)
+    };
+    let dz_badge_x = inner_x + dz_title_w + px(10.0, scale);
+    let dz_badge_w = user_pill_width(text, dz_lbl, dz_dot.is_some(), scale);
+    if dz_badge_x + dz_badge_w <= inner_x + desc_w {
+        widgets::draw_pill_badge(
+            surf,
+            text,
+            dz_badge_x,
+            y + pad,
+            dz_lbl,
+            dz_bg,
+            dz_fg,
+            dz_dot,
+            scale,
+            pal,
+        );
+    }
     widgets::draw_wrapped_text(
         surf,
         text,
         inner_x,
-        y + pad + px(22.0, scale),
+        y + pad + px(26.0, scale),
         desc_w,
         &del_desc,
         11.5,
@@ -3229,7 +3437,7 @@ fn render_cpl_user(
         text,
         icons,
         dr,
-        "Delete Account",
+        del_lbl,
         true,
         del_en,
         dhov,
@@ -3349,14 +3557,17 @@ fn render_cpl_name(
         return;
     };
     let head = if u.me {
-        "Change your account name".to_string()
-    } else {
+        i18n::tr("Change your account name").to_string()
+    } else if i18n::active_locale() == "en" {
         format!("Rename {}'s display name", u.display())
+    } else {
+        format!("{}: {}", i18n::tr("Rename Account"), u.display())
     };
     y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
 
     let pad = px(18.0, scale);
-    let card_h = px(270.0, scale);
+    let err_h = if app.form_error.is_some() { px(34.0, scale) } else { 0 };
+    let card_h = px(270.0, scale) + err_h;
     draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let ix = x + pad;
     let iw = w - pad * 2;
@@ -3370,7 +3581,7 @@ fn render_cpl_name(
         ix,
         cy,
         iw,
-        "New display name",
+        i18n::tr("New display name"),
         12.0,
         scale,
         FontRole::UiBold,
@@ -3392,7 +3603,7 @@ fn render_cpl_name(
         ix,
         cy,
         iw,
-        "This name will appear on the sign-in screen and in the Start menu.",
+        i18n::tr("This name will appear on the sign-in screen and in the Start menu."),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3408,8 +3619,8 @@ fn render_cpl_name(
         cy,
         iw,
         &[
-            ("Change Name", !u.me, can, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::tr("Change Name"), !u.me, can, HitAction::CplSubmit),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         scale,
         pal,
@@ -3431,51 +3642,92 @@ fn render_cpl_password(
     let Some(u) = app.current_cpl_user().cloned() else {
         return;
     };
+    let is_en = i18n::active_locale() == "en";
     let head = if u.me {
-        "Change your password".to_string()
+        i18n::tr("Change your password").to_string()
     } else if u.password_mode != A::MODE_REGULAR {
-        format!("Create a password for {}'s account", u.display())
-    } else {
+        if is_en {
+            format!("Create a password for {}'s account", u.display())
+        } else {
+            format!("{}: {}", i18n::tr("Create password"), u.display())
+        }
+    } else if is_en {
         format!("Change {}'s password", u.display())
+    } else {
+        format!("{}: {}", i18n::tr("Change password"), u.display())
     };
     y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
 
     let pad = px(18.0, scale);
-    let card_h = px(440.0, scale);
-    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let err_h = if app.form_error.is_some() { px(34.0, scale) } else { 0 };
     let ix = x + pad;
     let iw = w - pad * 2;
+    let info_note = if u.me {
+        Some(if is_en {
+            format!(
+                "You will be asked for your current password (the administrator prompt) when you press \
+                 Change password.\n\n{}",
+                rules::KEYRING_TEXT
+            )
+        } else {
+            format!(
+                "{}\n\n{}",
+                i18n::tr("Change your password"),
+                i18n::tr(rules::KEYRING_TEXT)
+            )
+        })
+    } else if u.password_mode == A::MODE_REGULAR {
+        Some(if is_en {
+            format!(
+                "You are resetting {}'s password. {}'s saved passwords (their \
+                 keyring) stay locked with the old password; {} can unlock them once by typing the old \
+                 one.",
+                u.display(),
+                u.display(),
+                u.display()
+            )
+        } else {
+            format!(
+                "{}: {}\n\n{}",
+                i18n::tr("Change Password"),
+                u.display(),
+                i18n::tr(rules::KEYRING_TEXT)
+            )
+        })
+    } else {
+        None
+    };
+    let info_h = if let Some(ref note) = info_note {
+        let lines = widgets::wrap_lines(text, note, (iw - px(38.0, scale)).max(px(120.0, scale)), 12.0, scale, FontRole::UiRegular);
+        ((lines.len() as i32) * px(17.5, scale)).max(px(16.0, scale)) + px(30.0, scale)
+    } else {
+        0
+    };
+    let auto_user = AL::effective().user;
+    let tile_h = user_tile_height(text, &u, &auto_user, iw, 48.0, scale, pal);
+    let card_h = (pad + tile_h + px(12.0, scale) + info_h + px(210.0, scale) + err_h + pad)
+        .max(px(440.0, scale) + err_h);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let mut cy = y + pad;
 
     cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
         + px(12.0, scale);
-    if u.me {
-        let note = format!(
-            "You will be asked for your current password (the administrator prompt) when you press \
-             Change password.\n\n{}",
-            rules::KEYRING_TEXT
-        );
-        cy = draw_info_box(surf, text, ix, cy, iw, &note, "info", scale, pal);
-    } else if u.password_mode == A::MODE_REGULAR {
-        let note = format!(
-            "You are changing the password for {}. If you do this, {}'s saved passwords (their \
-             keyring) stay locked with the old password; {} can unlock them once by typing the old \
-             one.",
-            u.display(),
-            u.display(),
-            u.display()
-        );
-        cy = draw_info_box(surf, text, ix, cy, iw, &note, "info", scale, pal);
+    if let Some(ref note) = info_note {
+        cy = draw_info_box(surf, text, ix, cy, iw, note, "info", scale, pal);
     }
 
-    let lbl_w = px(155.0, scale);
+    let rows = [
+        (i18n::tr("New password"), "new_pw", app.f_new_pw.clone()),
+        (i18n::tr("Confirm new password"), "confirm_pw", app.f_confirm_pw.clone()),
+        (i18n::tr("Password hint"), "hint", app.f_hint.clone()),
+    ];
+    let mut lbl_w = px(155.0, scale);
+    for (lbl, _, _) in &rows {
+        lbl_w = lbl_w.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+    }
+    lbl_w = lbl_w.min(iw / 2);
     let fh = px(30.0, scale);
     let fw = px(280.0, scale).min((iw - lbl_w - px(10.0, scale)).max(px(140.0, scale)));
-    let rows = [
-        ("New password", "new_pw", app.f_new_pw.clone()),
-        ("Confirm new password", "confirm_pw", app.f_confirm_pw.clone()),
-        ("Password hint", "hint", app.f_hint.clone()),
-    ];
     for (lbl, key, fld) in rows {
         widgets::draw_text_vcenter(
             surf,
@@ -3507,7 +3759,7 @@ fn render_cpl_password(
         ix,
         cy,
         iw,
-        "The password hint will be visible to everyone who uses this computer.",
+        i18n::tr("The password hint will be visible to everyone who uses this computer."),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3515,9 +3767,9 @@ fn render_cpl_password(
     ) + px(6.0, scale);
 
     let btn_lbl = if u.password_mode == A::MODE_REGULAR {
-        "Change password"
+        i18n::tr("Change password")
     } else {
-        "Create password"
+        i18n::tr("Create password")
     };
     let can = app.gate_reason.is_none();
     draw_form_buttons(
@@ -3530,7 +3782,7 @@ fn render_cpl_password(
         iw,
         &[
             (btn_lbl, true, can, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         scale,
         pal,
@@ -3553,9 +3805,11 @@ fn render_cpl_picture(
         return;
     };
     let head = if u.me {
-        "Choose your account picture".to_string()
-    } else {
+        i18n::tr("Choose your account picture").to_string()
+    } else if i18n::active_locale() == "en" {
         format!("Choose a picture for {}'s account", u.display())
+    } else {
+        format!("{}: {}", i18n::tr("Change Picture"), u.display())
     };
     y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
 
@@ -3564,7 +3818,7 @@ fn render_cpl_picture(
     let gallery_rows = if gallery.is_empty() {
         0
     } else {
-        ((gallery.len() + 3) / 4) as i32
+        gallery.len().div_ceil(4) as i32
     };
     let btn_sz = px(60.0, scale);
     let gap = px(10.0, scale);
@@ -3581,9 +3835,15 @@ fn render_cpl_picture(
     let iw = w - pad * 2;
     let mut cy = y + pad;
     let sub = if u.me {
-        "Your picture appears on the sign-in screen, lock screen, and Start menu.".to_string()
-    } else {
+        i18n::tr("Your picture appears on the sign-in screen, lock screen, and Start menu.").to_string()
+    } else if i18n::active_locale() == "en" {
         format!("{}'s picture appears on the sign-in screen.", u.display())
+    } else {
+        format!(
+            "{}: {}",
+            u.display(),
+            i18n::tr("Your picture appears on the sign-in screen, lock screen, and Start menu.")
+        )
     };
     cy += widgets::draw_wrapped_text(
         surf,
@@ -3686,7 +3946,7 @@ fn render_cpl_picture(
             gx0,
             gy,
             iw - (gx0 - ix),
-            "Choose an avatar",
+            i18n::tr("Choose an avatar"),
             12.0,
             scale,
             FontRole::UiBold,
@@ -3750,7 +4010,7 @@ fn render_cpl_picture(
     }
 
     // "Browse for more pictures..." button
-    let browse_lbl = "Browse for more pictures...";
+    let browse_lbl = i18n::tr("Browse for more pictures...");
     let browse_w = (text.measure_width(browse_lbl, 12.0, scale, FontRole::UiRegular)
         + px(28.0, scale))
     .max(px(190.0, scale));
@@ -3789,8 +4049,8 @@ fn render_cpl_picture(
         end_y,
         iw,
         &[
-            ("Change Picture", !u.me, can, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::tr("Change Picture"), !u.me, can, HitAction::CplSubmit),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         scale,
         pal,
@@ -3812,10 +4072,22 @@ fn render_cpl_type(
     let Some(u) = app.current_cpl_user().cloned() else {
         return;
     };
-    let head = format!(
-        "Choose a new account type for {}",
-        if u.me { "your account" } else { u.display() }
-    );
+    let head = if i18n::active_locale() == "en" {
+        format!(
+            "Choose a new account type for {}",
+            if u.me { "your account" } else { u.display() }
+        )
+    } else {
+        format!(
+            "{}: {}",
+            i18n::tr("Change Account Type"),
+            if u.me {
+                i18n::tr("Your Account")
+            } else {
+                u.display()
+            }
+        )
+    };
     y = draw_cpl_heading(surf, text, x, y, w, &head, scale, pal);
 
     let pad = px(18.0, scale);
@@ -3825,10 +4097,35 @@ fn render_cpl_type(
     } else {
         None
     };
-    let card_h = px(390.0, scale) + if block_std.is_some() { px(56.0, scale) } else { 0 };
-    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let ix = x + pad;
     let iw = w - pad * 2;
+    let auto_user = AL::effective().user;
+    let tile_h = user_tile_height(text, &u, &auto_user, iw, 48.0, scale, pal);
+    let std_desc = i18n::tr(STANDARD_TEXT);
+    let adm_desc = i18n::tr(ADMIN_TEXT);
+    let opt_heights: Vec<i32> = [std_desc, adm_desc]
+        .iter()
+        .map(|d| {
+            let lines = widgets::wrap_lines(text, d, iw - px(46.0, scale), 11.5, scale, FontRole::UiRegular);
+            px(44.0, scale) + (lines.len() as i32) * px(16.0, scale)
+        })
+        .collect();
+    let block_h = if let Some(ref why) = block_std {
+        let lines = widgets::wrap_lines(text, why, (iw - px(38.0, scale)).max(px(120.0, scale)), 12.0, scale, FontRole::UiRegular);
+        ((lines.len() as i32) * px(17.5, scale)).max(px(16.0, scale)) + px(30.0, scale)
+    } else {
+        0
+    };
+    let card_h = (pad
+        + tile_h
+        + px(14.0, scale)
+        + opt_heights.iter().sum::<i32>()
+        + px(20.0, scale)
+        + block_h
+        + px(54.0, scale)
+        + pad)
+        .max(px(390.0, scale) + if block_std.is_some() { px(56.0, scale) } else { 0 });
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let mut cy = y + pad;
 
     cy += draw_user_tile(app, surf, text, icons, &u, ix, cy, iw, 48.0, false, 0, scale, pal)
@@ -3836,8 +4133,8 @@ fn render_cpl_type(
 
     let t = px(1.0, scale).max(1);
     for (val, title, desc, en) in [
-        (A::STANDARD, "Standard", STANDARD_TEXT, block_std.is_none()),
-        (A::ADMINISTRATOR, "Administrator", ADMIN_TEXT, true),
+        (A::STANDARD, i18n::tr("Standard"), std_desc, block_std.is_none()),
+        (A::ADMINISTRATOR, i18n::tr("Administrator"), adm_desc, true),
     ] {
         let sel = app.radio_type == val;
         let dlines = widgets::wrap_lines(
@@ -3921,8 +4218,8 @@ fn render_cpl_type(
         cy,
         iw,
         &[
-            ("Change Account Type", true, can, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::tr("Change Account Type"), true, can, HitAction::CplSubmit),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         scale,
         pal,
@@ -3947,27 +4244,51 @@ fn render_cpl_create(
         x,
         y,
         w,
-        "Create a new account",
+        i18n::tr("Create a new account"),
         scale,
         pal,
     );
     let pad = px(18.0, scale);
-    let card_h = px(510.0, scale);
-    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+    let err_h = if app.form_error.is_some() { px(34.0, scale) } else { 0 };
     let ix = x + pad;
     let iw = w - pad * 2;
+    let rows = [
+        (i18n::tr("Account name"), "display", app.f_display.clone()),
+        (i18n::tr("Sign-in name"), "login", app.f_login.clone()),
+        (i18n::tr("Password"), "new_pw", app.f_new_pw.clone()),
+        (i18n::tr("Confirm password"), "confirm_pw", app.f_confirm_pw.clone()),
+        (i18n::tr("Password hint"), "hint", app.f_hint.clone()),
+    ];
+    let mut lbl_w = px(140.0, scale);
+    for (lbl, _, _) in &rows {
+        lbl_w = lbl_w.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+    }
+    lbl_w = lbl_w.min(iw / 2);
+    let fh = px(28.0, scale);
+    let fw = px(280.0, scale).min((iw - lbl_w - px(10.0, scale)).max(px(140.0, scale)));
+
+    let std_desc = i18n::tr(STANDARD_TEXT);
+    let adm_desc = i18n::tr(ADMIN_TEXT);
+    let note_txt = i18n::tr(NEW_ACCOUNT_NOTE);
+    let mut radio_total_h = 0i32;
+    for d in [std_desc, adm_desc] {
+        let dl = widgets::wrap_lines(text, d, iw - px(46.0, scale), 11.5, scale, FontRole::UiRegular);
+        radio_total_h += px(38.0, scale) + (dl.len() as i32) * px(15.5, scale) + px(8.0, scale);
+    }
+    let note_lines = widgets::wrap_lines(text, note_txt, (iw - px(38.0, scale)).max(px(120.0, scale)), 12.0, scale, FontRole::UiRegular);
+    let note_box_h = ((note_lines.len() as i32) * px(17.5, scale)).max(px(16.0, scale)) + px(30.0, scale);
+    let card_h = (pad
+        + (rows.len() as i32) * (fh + px(8.0, scale))
+        + px(6.0, scale)
+        + radio_total_h
+        + note_box_h
+        + px(52.0, scale)
+        + err_h
+        + pad)
+        .max(px(525.0, scale) + err_h);
+    draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let mut cy = y + pad;
 
-    let lbl_w = px(140.0, scale);
-    let fw = px(280.0, scale).min((iw - lbl_w - px(10.0, scale)).max(px(140.0, scale)));
-    let fh = px(28.0, scale);
-    let rows = [
-        ("Account name", "display", app.f_display.clone()),
-        ("Sign-in name", "login", app.f_login.clone()),
-        ("Password", "new_pw", app.f_new_pw.clone()),
-        ("Confirm password", "confirm_pw", app.f_confirm_pw.clone()),
-        ("Password hint", "hint", app.f_hint.clone()),
-    ];
     for (lbl, key, fld) in rows {
         widgets::draw_text_vcenter(
             surf,
@@ -3997,8 +4318,8 @@ fn render_cpl_create(
     cy += px(6.0, scale);
     let t = px(1.0, scale).max(1);
     for (val, title, desc) in [
-        (A::STANDARD, "Standard user", STANDARD_TEXT),
-        (A::ADMINISTRATOR, "Administrator", ADMIN_TEXT),
+        (A::STANDARD, i18n::tr("Standard user"), std_desc),
+        (A::ADMINISTRATOR, i18n::tr("Administrator"), adm_desc),
     ] {
         let sel = app.radio_type == val;
         let dlines = widgets::wrap_lines(
@@ -4065,7 +4386,7 @@ fn render_cpl_create(
         cy += rh + px(8.0, scale);
     }
 
-    cy = draw_info_box(surf, text, ix, cy, iw, NEW_ACCOUNT_NOTE, "info", scale, pal);
+    cy = draw_info_box(surf, text, ix, cy, iw, note_txt, "info", scale, pal);
     let can = app.gate_reason.is_none();
     draw_form_buttons(
         app,
@@ -4076,8 +4397,8 @@ fn render_cpl_create(
         cy,
         iw,
         &[
-            ("Create Account", true, can, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::tr("Create Account"), true, can, HitAction::CplSubmit),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         scale,
         pal,
@@ -4099,18 +4420,15 @@ fn render_cpl_delete(
     let Some(u) = app.current_cpl_user().cloned() else {
         return;
     };
-    y = draw_cpl_heading(
-        surf,
-        text,
-        x,
-        y,
-        w,
-        &format!("Do you want to keep {}'s files?", u.display()),
-        scale,
-        pal,
-    );
+    let del_head = if i18n::active_locale() == "en" {
+        format!("Do you want to keep {}'s files?", u.display())
+    } else {
+        format!("{}: {} ({})", i18n::tr("Keep Files"), u.display(), u.home)
+    };
+    y = draw_cpl_heading(surf, text, x, y, w, &del_head, scale, pal);
     let pad = px(18.0, scale);
-    let card_h = px(340.0, scale);
+    let err_h = if app.form_error.is_some() { px(34.0, scale) } else { 0 };
+    let card_h = px(355.0, scale) + err_h;
     draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let ix = x + pad;
     let iw = w - pad * 2;
@@ -4139,20 +4457,31 @@ fn render_cpl_delete(
             ix,
             cy,
             iw,
-            &[("Cancel", false, true, HitAction::CplCancel)],
+            &[(i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel)],
             scale,
             pal,
         );
         return;
     }
-    let body = format!(
-        "Before you delete {}'s account, the whole home folder {} (desktop, documents, pictures, \
-         downloads and settings) can be copied to a new folder called \"{}'s files\" on your \
-         desktop.",
-        u.display(),
-        u.home,
-        u.display()
-    );
+    let body = if i18n::active_locale() == "en" {
+        format!(
+            "Before you delete {}'s account, the whole home folder {} (desktop, documents, pictures, \
+             downloads and settings) can be copied to a new folder called \"{}'s files\" on your \
+             desktop.",
+            u.display(),
+            u.home,
+            u.display()
+        )
+    } else {
+        format!(
+            "{}: {} ({})\n• {}\n• {}",
+            i18n::tr("Delete Account"),
+            u.display(),
+            u.home,
+            i18n::tr("Keep Files"),
+            i18n::tr("Delete Files")
+        )
+    };
     cy += widgets::draw_wrapped_text(
         surf,
         text,
@@ -4167,23 +4496,33 @@ fn render_cpl_delete(
     ) + px(12.0, scale);
     let keep = rules::keep_files(&app.state, &u, app.state.helper);
     if !keep.ok {
-        let note = format!(
-            "Keep Files {}. Until then, Leave Files is the safe choice: it deletes the account \
-             but leaves its home folder at {}, where only an administrator can open it.",
-            rules::HELPER_NEEDED,
-            u.home
-        );
+        let note = if i18n::active_locale() == "en" {
+            format!(
+                "Keep Files {}. Until then, Leave Files is the safe choice: it deletes the account \
+                 but leaves its home folder at {}, where only an administrator can open it.",
+                rules::HELPER_NEEDED,
+                u.home
+            )
+        } else {
+            format!(
+                "{}: {} ({}: {})",
+                i18n::tr("Keep Files"),
+                i18n::tr(rules::HELPER_NEEDED),
+                i18n::tr("Leave Files"),
+                u.home
+            )
+        };
         cy = draw_info_box(surf, text, ix, cy, iw, &note, "block", scale, pal);
     }
     let can = app.gate_reason.is_none();
     let mut btns = vec![
-        ("Delete Files", true, can, HitAction::CplDeleteMode("delete".into())),
-        ("Keep Files", true, can && keep.ok, HitAction::CplDeleteMode("keep".into())),
+        (i18n::tr("Delete Files"), true, can, HitAction::CplDeleteMode("delete".into())),
+        (i18n::tr("Keep Files"), true, can && keep.ok, HitAction::CplDeleteMode("keep".into())),
     ];
     if !keep.ok {
-        btns.push(("Leave Files", true, can, HitAction::CplDeleteMode("leave".into())));
+        btns.push((i18n::tr("Leave Files"), true, can, HitAction::CplDeleteMode("leave".into())));
     }
-    btns.push(("Cancel", false, true, HitAction::CplCancel));
+    btns.push((i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel));
     draw_form_buttons_styled(app, surf, text, icons, ix, cy, iw, &btns, true, scale, pal);
 }
 
@@ -4202,18 +4541,15 @@ fn render_cpl_confirm(
     let Some(u) = app.current_cpl_user().cloned() else {
         return;
     };
-    y = draw_cpl_heading(
-        surf,
-        text,
-        x,
-        y,
-        w,
-        &format!("Are you sure you want to delete {}'s account?", u.display()),
-        scale,
-        pal,
-    );
+    let conf_head = if i18n::active_locale() == "en" {
+        format!("Are you sure you want to delete {}'s account?", u.display())
+    } else {
+        format!("{}: {}", i18n::tr("Delete Account"), u.display())
+    };
+    y = draw_cpl_heading(surf, text, x, y, w, &conf_head, scale, pal);
     let pad = px(18.0, scale);
-    let card_h = px(370.0, scale);
+    let err_h = if app.form_error.is_some() { px(34.0, scale) } else { 0 };
+    let card_h = px(385.0, scale) + err_h;
     draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     let ix = x + pad;
     let iw = w - pad * 2;
@@ -4244,7 +4580,7 @@ fn render_cpl_confirm(
             ix,
             cy,
             iw,
-            &[("Cancel", false, true, HitAction::CplCancel)],
+            &[(i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel)],
             scale,
             pal,
         );
@@ -4265,13 +4601,18 @@ fn render_cpl_confirm(
     let mut ready = app.gate_reason.is_none();
     if v.level == Level::Typed {
         let want = v.typed.as_deref().unwrap_or("");
+        let prompt = if i18n::active_locale() == "en" {
+            format!("To delete the account and its files, type {want}:")
+        } else {
+            format!("{}: {want}", i18n::tr("Confirm"))
+        };
         cy += widgets::draw_wrapped_text(
             surf,
             text,
             ix,
             cy,
             iw,
-            &format!("To delete the account and its files, type {want}:"),
+            &prompt,
             12.0,
             scale,
             FontRole::UiBold,
@@ -4298,8 +4639,8 @@ fn render_cpl_confirm(
         cy,
         iw,
         &[
-            ("Delete Account", true, ready, HitAction::CplSubmit),
-            ("Cancel", false, true, HitAction::CplCancel),
+            (i18n::tr("Delete Account"), true, ready, HitAction::CplSubmit),
+            (i18n::t(MsgKey::Cancel), false, true, HitAction::CplCancel),
         ],
         app.delete_mode != "keep",
         scale,
@@ -4328,13 +4669,18 @@ fn render_lusrmgr(
     // 1. Menubar (File, Action, View, Help)
     let mb_h = px(26.0, scale);
     surf.fill_rect(0, 0, w, mb_h, pal.cp_nav);
-    let menus = ["File", "Action", "View", "Help"];
+    let menus = [
+        i18n::tr("File"),
+        i18n::tr("Action"),
+        i18n::tr("View"),
+        i18n::tr("Help"),
+    ];
     let mut mx = px(8.0, scale);
     for (i, lbl) in menus.iter().enumerate() {
         let mw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(18.0, scale);
         let r = Rect::new(mx, px(2.0, scale), mw, mb_h - px(4.0, scale));
         if app.hover_idx == Some(app.hits.len()) {
-            let rad = ModernTokens::radius_px(6, r.w, r.h, scale);
+            let rad = pal.radius(6, r.w, r.h, scale);
             fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.hover);
         }
         widgets::draw_text_vcenter(
@@ -4371,7 +4717,7 @@ fn render_lusrmgr(
     let by = tb_y + (tb_h - bsz) / 2;
 
     // Quick "Overview" pill to switch back to Account Overview
-    let ov_lbl = "Overview";
+    let ov_lbl = i18n::tr("Overview");
     let ov_w = text.measure_width(ov_lbl, 11.5, scale, FontRole::UiRegular) + px(26.0, scale);
     let ov_r = Rect::new(bx, by, ov_w, bsz);
     let ov_hov = app.hover_idx == Some(app.hits.len());
@@ -4438,12 +4784,12 @@ fn render_lusrmgr(
     let gate_ok = app.gate_reason.is_none();
     let (cta_lbl, cta_key, cta_en) = if app.lusr_node == LusrNode::Groups {
         (
-            "+ New Group",
+            i18n::tr("+ New Group"),
             "newGroup",
             gate_ok && rules::group_create(&app.state, app.state.helper).ok,
         )
     } else {
-        ("+ New User", "newUser", gate_ok)
+        (i18n::tr("+ New User"), "newUser", gate_ok)
     };
     let cta_w = text.measure_width(cta_lbl, 12.0, scale, FontRole::UiBold) + px(42.0, scale);
     let cta_r = Rect::new(w - px(12.0, scale) - cta_w, by, cta_w, bsz);
@@ -4466,8 +4812,31 @@ fn render_lusrmgr(
     let body_y = tb_y + tb_h;
     let body_h = (h - body_y).max(1);
     let pad = px(12.0, scale);
-    let tree_w = if app.tree_visible { px(208.0, scale) } else { 0 };
-    let act_w = px(206.0, scale);
+    let actions = lusr_actions(app);
+    let tree_hdr = i18n::tr("LOCAL MACHINE");
+    let mut tree_w = px(208.0, scale);
+    if app.tree_visible {
+        tree_w = tree_w.max(text.measure_width(tree_hdr, 10.5, scale, FontRole::UiBold) + px(40.0, scale));
+        for lbl in [i18n::tr("Users"), i18n::tr("Groups")] {
+            tree_w = tree_w.max(text.measure_width(lbl, 12.5, scale, FontRole::UiBold) + px(72.0, scale));
+        }
+        tree_w = tree_w.min(px(250.0, scale));
+    } else {
+        tree_w = 0;
+    }
+    let act_hdr = if app.lusr_node == LusrNode::Groups {
+        i18n::tr("Group Actions")
+    } else {
+        i18n::tr("User Actions")
+    };
+    let mut act_w = px(206.0, scale).max(text.measure_width(act_hdr, 13.0, scale, FontRole::UiBold) + px(28.0, scale));
+    for (k, lbl, sh, _) in &actions {
+        if *k != "sep" {
+            let extra = if *sh { ic16 + px(8.0, scale) } else { 0 };
+            act_w = act_w.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + extra + px(48.0, scale));
+        }
+    }
+    act_w = act_w.min(px(260.0, scale));
     let mid_x = if app.tree_visible { tree_w + pad } else { pad };
     let mid_w = (w - mid_x - act_w - pad * 2).max(px(220.0, scale));
     let act_x = mid_x + mid_w + pad;
@@ -4487,7 +4856,7 @@ fn render_lusrmgr(
             ty,
             px(18.0, scale),
             nx + nw,
-            "LOCAL MACHINE",
+            tree_hdr,
             10.5,
             scale,
             FontRole::UiBold,
@@ -4499,8 +4868,8 @@ fn render_lusrmgr(
         let g_cnt = app.lusr_groups().len();
         let nav_h = px(34.0, scale);
         for (node, lbl, cnt) in [
-            (LusrNode::Users, "Users", u_cnt),
-            (LusrNode::Groups, "Groups", g_cnt),
+            (LusrNode::Users, i18n::tr("Users"), u_cnt),
+            (LusrNode::Groups, i18n::tr("Groups"), g_cnt),
         ] {
             let r = Rect::new(nx, ty, nw, nav_h);
             let sel = app.lusr_node == node;
@@ -4519,14 +4888,22 @@ fn render_lusrmgr(
     // Middle Table Card + optional bottom note
     let mut notes = Vec::new();
     if let Some(ref g) = app.gate_reason {
-        notes.push(g.clone());
+        notes.push(i18n::tr_dyn(g).into_owned());
     }
     if !app.state.helper {
-        notes.push(format!(
-            "Groups are shown read-only: creating, deleting and renaming groups and changing \
-             members {}.",
-            rules::HELPER_NEEDED
-        ));
+        if i18n::active_locale() == "en" {
+            notes.push(format!(
+                "Groups are shown read-only: creating, deleting and renaming groups and changing \
+                 members {}.",
+                rules::HELPER_NEEDED
+            ));
+        } else {
+            notes.push(format!(
+                "{}: {}",
+                i18n::tr("Groups"),
+                i18n::tr(rules::HELPER_NEEDED)
+            ));
+        }
     }
     let note_text = notes.join("\n");
     let note_h = if note_text.is_empty() {
@@ -4563,18 +4940,32 @@ fn render_lusrmgr(
     let max_rows = ((table_h - hdr_h - px(14.0, scale)) / row_h).max(1) as usize;
     app.lusr_rows_visible = max_rows;
 
+    let is_en = i18n::active_locale() == "en";
     if app.lusr_node == LusrNode::Users {
-        let c0 = px(150.0, scale);
-        let c1 = px(150.0, scale);
-        let c2 = px(92.0, scale);
+        let c0 = px(145.0, scale);
+        let c1 = px(140.0, scale);
+        let max_role_w = [
+            i18n::tr("System"),
+            i18n::tr("Admin"),
+            i18n::tr("Standard"),
+        ]
+        .iter()
+        .map(|s| text.measure_width(s, 11.0, scale, FontRole::UiBold) + px(24.0, scale))
+        .max()
+        .unwrap_or(0);
+        let c2 = max_role_w.max(px(92.0, scale)).min(px(140.0, scale));
+        let h_user = if is_en { "USER".to_string() } else { i18n::tr("User").to_uppercase() };
+        let h_full = i18n::tr("FULL NAME").to_string();
+        let h_role = if is_en { "ROLE".to_string() } else { i18n::tr("Role").to_uppercase() };
+        let h_desc = if is_en { "DESCRIPTION".to_string() } else { i18n::tr("Description").to_uppercase() };
         let cols = [
-            (mid_x + px(14.0, scale), c0, "USER"),
-            (mid_x + c0 + px(8.0, scale), c1, "FULL NAME"),
-            (mid_x + c0 + c1 + px(8.0, scale), c2, "ROLE"),
+            (mid_x + px(14.0, scale), c0, h_user.as_str()),
+            (mid_x + c0 + px(8.0, scale), c1, h_full.as_str()),
+            (mid_x + c0 + c1 + px(8.0, scale), c2, h_role.as_str()),
             (
                 mid_x + c0 + c1 + c2 + px(8.0, scale),
                 (mid_w - c0 - c1 - c2 - px(14.0, scale)).max(40),
-                "DESCRIPTION",
+                h_desc.as_str(),
             ),
         ];
         for (cx, cw, lbl) in cols {
@@ -4607,7 +4998,7 @@ fn render_lusrmgr(
             );
             let sel = idx == app.lusr_sel_user;
             let hov = app.hover_idx == Some(app.hits.len());
-            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            let rrad = pal.radius(8, r.w, r.h, scale);
             let row_bg = if sel {
                 pal.tree_sel
             } else if hov {
@@ -4620,13 +5011,14 @@ fn render_lusrmgr(
             }
             if sel {
                 let bar_w = px(3.0, scale).max(3);
+                let bar_rad = if pal.corners.is_sharp() { 0 } else { bar_w / 2 };
                 fill_rounded_rect(
                     surf,
                     r.x + px(2.0, scale),
                     r.y + px(5.0, scale),
                     bar_w,
                     r.h - px(10.0, scale),
-                    bar_w / 2,
+                    bar_rad,
                     pal.accent,
                 );
             }
@@ -4694,11 +5086,11 @@ fn render_lusrmgr(
                 fg,
             );
             let (rlbl, rbg, rfg) = if !(A::UID_MIN..=A::UID_MAX).contains(&u.uid) {
-                ("System", pal.pill_std_bg, pal.disabled_text)
+                (i18n::tr("System"), pal.pill_std_bg, pal.disabled_text)
             } else if u.admin() {
-                ("Admin", pal.pill_admin_bg, pal.pill_admin_fg)
+                (i18n::tr("Admin"), pal.pill_admin_bg, pal.pill_admin_fg)
             } else {
-                ("Standard", pal.pill_std_bg, pal.pill_std_fg)
+                (i18n::tr("Standard"), pal.pill_std_bg, pal.pill_std_fg)
             };
             widgets::draw_pill_badge(
                 surf,
@@ -4720,7 +5112,7 @@ fn render_lusrmgr(
                 .cloned()
                 .unwrap_or_else(|| {
                     if u.system || u.uid < A::UID_MIN {
-                        "System account".into()
+                        i18n::tr("System account").into()
                     } else {
                         String::new()
                     }
@@ -4754,7 +5146,10 @@ fn render_lusrmgr(
         }
     } else {
         let c0 = px(150.0, scale);
-        let c1 = px(92.0, scale);
+        let h_grp = if is_en { "GROUP".to_string() } else { i18n::tr("Group").to_uppercase() };
+        let h_mem = if is_en { "MEMBERS".to_string() } else { i18n::tr("Members").to_uppercase() };
+        let h_desc = if is_en { "DESCRIPTION".to_string() } else { i18n::tr("Description").to_uppercase() };
+        let c1 = (text.measure_width(&h_mem, 10.5, scale, FontRole::UiBold) + px(22.0, scale)).max(px(92.0, scale));
         widgets::draw_text_vcenter(
             surf,
             text,
@@ -4762,7 +5157,7 @@ fn render_lusrmgr(
             card_y + px(4.0, scale),
             hdr_h,
             mid_x + c0,
-            "GROUP",
+            &h_grp,
             10.5,
             scale,
             FontRole::UiBold,
@@ -4775,7 +5170,7 @@ fn render_lusrmgr(
             card_y + px(4.0, scale),
             hdr_h,
             mid_x + c0 + c1,
-            "MEMBERS",
+            &h_mem,
             10.5,
             scale,
             FontRole::UiBold,
@@ -4788,7 +5183,7 @@ fn render_lusrmgr(
             card_y + px(4.0, scale),
             hdr_h,
             mid_x + mid_w - px(10.0, scale),
-            "DESCRIPTION",
+            &h_desc,
             10.5,
             scale,
             FontRole::UiBold,
@@ -4808,17 +5203,18 @@ fn render_lusrmgr(
             );
             let sel = idx == app.lusr_sel_group;
             let hov = app.hover_idx == Some(app.hits.len());
-            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            let rrad = pal.radius(8, r.w, r.h, scale);
             if sel {
                 fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, pal.tree_sel);
                 let bar_w = px(3.0, scale).max(3);
+                let bar_rad = if pal.corners.is_sharp() { 0 } else { bar_w / 2 };
                 fill_rounded_rect(
                     surf,
                     r.x + px(2.0, scale),
                     r.y + px(5.0, scale),
                     bar_w,
                     r.h - px(10.0, scale),
-                    bar_w / 2,
+                    bar_rad,
                     pal.accent,
                 );
             } else if hov {
@@ -4862,9 +5258,9 @@ fn render_lusrmgr(
                 mid_x + c0 + px(8.0, scale),
                 r.y + (r.h - px(22.0, scale)) / 2,
                 &m_lbl,
-                if powerful { pal.pill_admin_bg } else { pal.pill_std_bg },
-                if powerful { pal.pill_admin_fg } else { pal.pill_std_fg },
-                if powerful { Some(pal.accent) } else { None },
+                if powerful { pal.pill_danger_bg } else { pal.pill_std_bg },
+                if powerful { pal.pill_danger_fg } else { pal.pill_std_fg },
+                if powerful { Some(pal.tok.danger) } else { None },
                 scale,
                 pal,
             );
@@ -4875,7 +5271,7 @@ fn render_lusrmgr(
                 .get(&g.name)
                 .cloned()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| g.description.clone());
+                .unwrap_or_else(|| i18n::tr_dyn(&g.description).into_owned());
             let d_el = text.elide_right(
                 &desc,
                 (mid_w - c0 - c1 - px(20.0, scale)).max(20),
@@ -4932,11 +5328,7 @@ fn render_lusrmgr(
         card_y + px(8.0, scale),
         ah,
         act_x + act_w - px(10.0, scale),
-        if app.lusr_node == LusrNode::Groups {
-            "Group Actions"
-        } else {
-            "User Actions"
-        },
+        act_hdr,
         13.0,
         scale,
         FontRole::UiBold,
@@ -4950,7 +5342,6 @@ fn render_lusrmgr(
         pal.line,
     );
 
-    let actions = lusr_actions(app);
     let mut ay = card_y + px(48.0, scale);
     let arow_h = px(30.0, scale);
     for (key, lbl, shield, enabled) in actions {
@@ -4972,7 +5363,7 @@ fn render_lusrmgr(
             arow_h,
         );
         let hov = enabled && app.hover_idx == Some(app.hits.len());
-        let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+        let rrad = pal.radius(8, r.w, r.h, scale);
         if hov {
             fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, pal.hover);
             stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rrad, t, pal.tok.border_strong);
@@ -5027,34 +5418,34 @@ fn lusr_actions(app: &AppState) -> Vec<(&'static str, &'static str, bool, bool)>
     let gate_ok = app.gate_reason.is_none();
     let mut out = Vec::new();
     if app.lusr_node == LusrNode::Users {
-        out.push(("newUser", "New User…", true, gate_ok));
+        out.push(("newUser", i18n::tr("New User…"), true, gate_ok));
         if let Some(u) = app.lusr_users().get(app.lusr_sel_user).copied() {
             out.push(("sep", "", false, false));
             if (A::UID_MIN..=A::UID_MAX).contains(&u.uid) {
                 let d_ok = gate_ok && rules::delete(&app.state, u, false).ok;
                 let r_ok = gate_ok && rules::rename(&app.state, u).ok;
-                out.push(("setPassword", "Set Password…", true, gate_ok));
-                out.push(("delete", "Delete", true, d_ok));
-                out.push(("rename", "Rename", true, r_ok));
-                out.push(("properties", "Properties", false, true));
+                out.push(("setPassword", i18n::tr("Set Password…"), true, gate_ok));
+                out.push(("delete", i18n::t(MsgKey::Delete), true, d_ok));
+                out.push(("rename", i18n::t(MsgKey::Rename), true, r_ok));
+                out.push(("properties", i18n::t(MsgKey::Properties), false, true));
             } else {
-                out.push(("properties", "Properties", false, true));
+                out.push(("properties", i18n::t(MsgKey::Properties), false, true));
             }
         }
     } else {
         let c_ok = gate_ok && rules::group_create(&app.state, app.state.helper).ok;
-        out.push(("newGroup", "New Group…", true, c_ok));
+        out.push(("newGroup", i18n::tr("New Group…"), true, c_ok));
         if let Some(g) = app.lusr_groups().get(app.lusr_sel_group).copied() {
             out.push(("sep", "", false, false));
             let d_ok = gate_ok && rules::group_delete(&app.state, &g.name, app.state.helper).ok;
             let r_ok = gate_ok && rules::group_rename(&app.state, &g.name, app.state.helper).ok;
-            out.push(("delete", "Delete", true, d_ok));
-            out.push(("rename", "Rename", true, r_ok));
-            out.push(("properties", "Properties", false, true));
+            out.push(("delete", i18n::t(MsgKey::Delete), true, d_ok));
+            out.push(("rename", i18n::t(MsgKey::Rename), true, r_ok));
+            out.push(("properties", i18n::t(MsgKey::Properties), false, true));
         }
     }
     out.push(("sep", "", false, false));
-    out.push(("refresh", "Refresh", false, true));
+    out.push(("refresh", i18n::t(MsgKey::Refresh), false, true));
     out
 }
 
@@ -5080,12 +5471,20 @@ fn render_netplwiz(
     let tab_bar_h = px(32.0, scale);
 
     // Modern segmented pill tab bar
-    let seg_w = px(200.0, scale).min(w - pad * 2);
+    let net_tabs = [(0usize, i18n::tr("Users")), (1usize, i18n::tr("Advanced"))];
+    let max_tab_w = net_tabs
+        .iter()
+        .map(|(_, l)| text.measure_width(l, 12.0, scale, FontRole::UiBold) + px(26.0, scale))
+        .max()
+        .unwrap_or(0);
+    let seg_w = (max_tab_w * 2 + px(6.0, scale))
+        .max(px(200.0, scale))
+        .min(w - pad * 2);
     let seg_r = ModernTokens::radius_px(pal.tok.r_pill, seg_w, tab_bar_h, scale);
     fill_rounded_rect(surf, pad, pad, seg_w, tab_bar_h, seg_r, pal.tok.sidebar);
     stroke_rounded_rect(surf, pad, pad, seg_w, tab_bar_h, seg_r, t, pal.tok.border);
     let half_w = (seg_w - px(6.0, scale)) / 2;
-    for (idx, lbl) in [(0usize, "Users"), (1usize, "Advanced")] {
+    for (idx, lbl) in net_tabs {
         let tx = pad + px(3.0, scale) + (idx as i32) * half_w;
         let r = Rect::new(tx, pad + px(3.0, scale), half_w, tab_bar_h - px(6.0, scale));
         let sel = app.net_tab == idx;
@@ -5143,7 +5542,7 @@ fn render_netplwiz(
             ix + cpad,
             iy + px(10.0, scale),
             iw - cpad * 2,
-            "Require user name & password",
+            i18n::tr("Require user name & password"),
             app.net_must_sign_in,
             can,
             scale,
@@ -5160,9 +5559,17 @@ fn render_netplwiz(
             enabled: can,
         });
         let sub_note = if !auto.is_empty() {
-            format!("Auto sign-in: @{auto}. Keyring stays unlocked; applies next startup.")
+            if i18n::active_locale() == "en" {
+                format!("Auto sign-in: @{auto}. Keyring stays unlocked; applies next startup.")
+            } else {
+                format!(
+                    "{}: @{auto}. {}",
+                    i18n::tr("Auto sign-in"),
+                    i18n::tr("Done. Takes effect the next time the PC starts.")
+                )
+            }
         } else {
-            "Sign-in screen prompts for password at startup.".into()
+            i18n::tr("Sign-in screen prompts for password at startup.").into()
         };
         widgets::draw_wrapped_text(
             surf,
@@ -5190,7 +5597,7 @@ fn render_netplwiz(
             uy,
             px(20.0, scale),
             ix + iw - cpad,
-            "Users for this computer",
+            i18n::tr("Users for this computer"),
             12.5,
             scale,
             FontRole::UiBold,
@@ -5210,7 +5617,7 @@ fn render_netplwiz(
             let r = Rect::new(ix + px(8.0, scale), ry, iw - px(16.0, scale), row_h - px(2.0, scale));
             let sel = i == app.net_sel;
             let hov = app.hover_idx == Some(app.hits.len());
-            let rrad = ModernTokens::radius_px(8, r.w, r.h, scale);
+            let rrad = pal.radius(8, r.w, r.h, scale);
             let row_bg = if sel {
                 pal.tree_sel
             } else if hov {
@@ -5237,7 +5644,11 @@ fn render_netplwiz(
                 true,
                 pal,
             );
-            let rlbl = if u.admin() { "Admin" } else { "Standard" };
+            let rlbl = if u.admin() {
+                i18n::tr("Admin")
+            } else {
+                i18n::tr("Standard")
+            };
             let rw = text.measure_width(rlbl, 10.5, scale, FontRole::UiBold) + px(18.0, scale);
             widgets::draw_pill_badge(
                 surf,
@@ -5280,14 +5691,30 @@ fn render_netplwiz(
                 .map(|u| rules::delete(&app.state, u, false).ok)
                 .unwrap_or(false);
         let btn_y = iy + users_card_h - px(36.0, scale);
-        let bw = px(92.0, scale);
         let gap = px(8.0, scale);
-        let mut bx = ix + iw - cpad - (bw * 3 + gap * 2);
-        for (lbl, sh, en, act) in [
-            ("Add…", true, can, HitAction::NetAdd),
-            ("Remove", true, can_rm, HitAction::NetRemove),
-            ("Properties", false, sel_u.is_some(), HitAction::NetProps),
-        ] {
+        let net_btns = [
+            (i18n::tr("Add…"), true, can, HitAction::NetAdd),
+            (i18n::tr("Remove"), true, can_rm, HitAction::NetRemove),
+            (i18n::t(MsgKey::Properties), false, sel_u.is_some(), HitAction::NetProps),
+        ];
+        let mut widths: Vec<i32> = net_btns
+            .iter()
+            .map(|(lbl, sh, _, _)| {
+                let extra = if *sh { px(20.0, scale) } else { 0 };
+                (text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + extra + px(22.0, scale))
+                    .max(px(82.0, scale))
+            })
+            .collect();
+        let avail_btns = iw - cpad * 2;
+        let tot_w: i32 = widths.iter().sum::<i32>() + gap * 2;
+        if tot_w > avail_btns && tot_w > 0 {
+            let scale_down = (avail_btns - gap * 2) as f32 / widths.iter().sum::<i32>() as f32;
+            for bw in &mut widths {
+                *bw = ((*bw as f32) * scale_down).floor() as i32;
+            }
+        }
+        let mut bx = ix + iw - cpad - (widths.iter().sum::<i32>() + gap * 2);
+        for ((lbl, sh, en, act), bw) in net_btns.into_iter().zip(widths) {
             let r = Rect::new(bx, btn_y, bw, px(26.0, scale));
             let hov = en && app.hover_idx == Some(app.hits.len());
             widgets::draw_button(surf, text, icons, r, lbl, sh, en, hov, false, scale, pal);
@@ -5304,8 +5731,14 @@ fn render_netplwiz(
         // 3. Password Card
         let pw_title = sel_u
             .as_ref()
-            .map(|u| format!("Password for {}", u.name))
-            .unwrap_or_else(|| "Password".into());
+            .map(|u| {
+                if i18n::active_locale() == "en" {
+                    format!("Password for {}", u.name)
+                } else {
+                    format!("{}: @{}", i18n::tr("Password"), u.name)
+                }
+            })
+            .unwrap_or_else(|| i18n::tr("Password").into());
         let gbox = Rect::new(ix, iy, iw, pw_box_h);
         widgets::draw_group_box(surf, text, gbox, &pw_title, scale, pal);
         pictures::draw_glyph(
@@ -5318,14 +5751,26 @@ fn render_netplwiz(
             true,
         );
         let (pw_msg, pw_btn_lbl) = match sel_u.as_ref() {
-            Some(u) if u.me => ("Change your account password.".to_string(), "Change Password…"),
-            Some(u) => (
-                format!("Reset password for @{}.", u.name),
-                "Reset Password…",
+            Some(u) if u.me => (
+                i18n::tr("Change your account password.").to_string(),
+                i18n::tr("Change Password…"),
             ),
-            None => ("Select an account.".to_string(), "Reset Password…"),
+            Some(u) => (
+                if i18n::active_locale() == "en" {
+                    format!("Reset password for @{}.", u.name)
+                } else {
+                    format!("{}: @{}", i18n::tr("Reset Password"), u.name)
+                },
+                i18n::tr("Reset Password…"),
+            ),
+            None => (
+                i18n::tr("Select an account.").to_string(),
+                i18n::tr("Reset Password…"),
+            ),
         };
-        let pbw = px(152.0, scale);
+        let pbw = (text.measure_width(pw_btn_lbl, 12.0, scale, FontRole::UiRegular) + px(42.0, scale))
+            .max(px(152.0, scale))
+            .min(gbox.w - px(80.0, scale));
         widgets::draw_wrapped_text(
             surf,
             text,
@@ -5359,18 +5804,20 @@ fn render_netplwiz(
         // Advanced tab — 3 elevated Code C cards
         let boxes = [
             (
-                "Passwords",
-                "Manage passwords stored on this computer.",
-                Some(("Manage Passwords", false, None)),
+                i18n::tr("Passwords"),
+                i18n::tr("Manage passwords stored on this computer."),
+                Some((i18n::tr("Manage Passwords"), false, None)),
             ),
             (
-                "Advanced user management",
-                "Local Users and Groups can be used to manage users, roles, and group memberships.",
-                Some(("Advanced…", true, Some(HitAction::NetAdvancedLusrmgr))),
+                i18n::tr("Advanced user management"),
+                i18n::tr(
+                    "Local Users and Groups can be used to manage users, roles, and group memberships.",
+                ),
+                Some((i18n::tr("Advanced…"), true, Some(HitAction::NetAdvancedLusrmgr))),
             ),
             (
-                "Secure sign-in",
-                "Require users to press Ctrl+Alt+Delete when signing in.",
+                i18n::tr("Secure sign-in"),
+                i18n::tr("Require users to press Ctrl+Alt+Delete when signing in."),
                 None,
             ),
         ];
@@ -5391,7 +5838,9 @@ fn render_netplwiz(
                 pal.text_dim,
             );
             if let Some((blbl, en, act_opt)) = btn {
-                let bw = px(140.0, scale);
+                let bw = (text.measure_width(blbl, 12.0, scale, FontRole::UiRegular) + px(28.0, scale))
+                    .max(px(140.0, scale))
+                    .min(r.w - px(28.0, scale));
                 let br = Rect::new(
                     r.x + r.w - bw - px(14.0, scale),
                     r.y + r.h - px(36.0, scale),
@@ -5415,7 +5864,7 @@ fn render_netplwiz(
                     r.x + px(14.0, scale),
                     r.y + r.h - px(32.0, scale),
                     r.w - px(28.0, scale),
-                    "Require users to press Ctrl+Alt+Delete",
+                    i18n::tr("Require users to press Ctrl+Alt+Delete"),
                     false,
                     false,
                     scale,
@@ -5430,19 +5879,24 @@ fn render_netplwiz(
     let sy = h - strip_h;
     surf.fill_rect(0, sy, w, strip_h, pal.dialog_strip);
     surf.fill_rect(0, sy, w, t, pal.dialog_strip_line);
-    let bw = px(82.0, scale);
     let bh = px(28.0, scale);
     let gap = px(8.0, scale);
-    let mut bx = w - pad - (bw * 3 + gap * 2);
+    let strip_btns = [
+        (i18n::t(MsgKey::Ok), HitAction::NetOk),
+        (i18n::t(MsgKey::Cancel), HitAction::NetCancel),
+        (i18n::t(MsgKey::Apply), HitAction::NetApply),
+    ];
+    let widths: Vec<i32> = strip_btns
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, _))| {
+            let role = if i == 0 { FontRole::UiBold } else { FontRole::UiRegular };
+            (text.measure_width(lbl, 12.0, scale, role) + px(24.0, scale)).max(px(82.0, scale))
+        })
+        .collect();
+    let mut bx = w - pad - (widths.iter().sum::<i32>() + gap * 2);
     let by = sy + (strip_h - bh) / 2;
-    for (i, (lbl, act)) in [
-        ("OK", HitAction::NetOk),
-        ("Cancel", HitAction::NetCancel),
-        ("Apply", HitAction::NetApply),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, ((lbl, act), bw)) in strip_btns.into_iter().zip(widths).enumerate() {
         let r = Rect::new(bx, by, bw, bh);
         let hov = app.hover_idx == Some(app.hits.len());
         widgets::draw_button(surf, text, icons, r, lbl, false, true, hov, i == 0, scale, pal);
@@ -5477,6 +5931,7 @@ fn render_modal(
     let sh = surf.height() as i32;
     let t = px(1.0, scale).max(1);
 
+    let is_en = i18n::active_locale() == "en";
     let (mw, mh, title) = match &modal {
         Modal::Message { title, .. } => (px(470.0, scale), px(220.0, scale), title.clone()),
         Modal::Warn { title, verdict, .. } => (
@@ -5489,38 +5944,60 @@ fn render_modal(
             title.clone(),
         ),
         Modal::UserProps { user_name, .. } => (
-            px(510.0, scale),
+            px(530.0, scale),
             px(480.0, scale),
-            format!("{user_name} Properties"),
+            if is_en {
+                format!("{user_name} Properties")
+            } else {
+                format!("{}: {user_name}", i18n::t(MsgKey::Properties))
+            },
         ),
         Modal::GroupProps { group_name, .. } => (
-            px(480.0, scale),
+            px(490.0, scale),
             px(420.0, scale),
             group_name
                 .as_ref()
-                .map(|g| format!("{g} Properties"))
-                .unwrap_or_else(|| "New Group".into()),
+                .map(|g| {
+                    if is_en {
+                        format!("{g} Properties")
+                    } else {
+                        format!("{}: {g}", i18n::t(MsgKey::Properties))
+                    }
+                })
+                .unwrap_or_else(|| i18n::tr("New Group").into()),
         ),
         Modal::PasswordModal { user_name, .. } => {
             let own = app.state.me_name.as_deref() == Some(user_name.as_str());
             (
-                px(490.0, scale),
+                px(500.0, scale),
                 px(360.0, scale),
                 if own {
-                    "Change Password".into()
+                    i18n::tr("Change Password").into()
                 } else {
-                    "Reset Password".into()
+                    i18n::tr("Reset Password").into()
                 },
             )
         }
-        Modal::AddUserModal { .. } => (px(500.0, scale), px(468.0, scale), "Add a user".into()),
-        Modal::DeleteModal { .. } => (px(510.0, scale), px(380.0, scale), "Delete Account".into()),
-        Modal::AutologinModal { .. } => (
-            px(470.0, scale),
-            px(340.0, scale),
-            "Automatic Sign-in".into(),
+        Modal::AddUserModal { .. } => (
+            px(520.0, scale),
+            px(468.0, scale),
+            i18n::tr("Add a user").into(),
         ),
-        Modal::RenameModal { .. } => (px(430.0, scale), px(216.0, scale), "Rename".into()),
+        Modal::DeleteModal { .. } => (
+            px(520.0, scale),
+            px(380.0, scale),
+            i18n::tr("Delete Account").into(),
+        ),
+        Modal::AutologinModal { .. } => (
+            px(480.0, scale),
+            px(340.0, scale),
+            i18n::tr("Automatic Sign-in").into(),
+        ),
+        Modal::RenameModal { .. } => (
+            px(430.0, scale),
+            px(216.0, scale),
+            i18n::t(MsgKey::Rename).into(),
+        ),
     };
 
     let mw = mw.min(sw - px(24.0, scale));
@@ -5557,7 +6034,7 @@ fn render_modal(
     let mut by = my + tb_h + px(14.0, scale);
     let can = app.gate_reason.is_none();
 
-    let mut ok_lbl = "OK".to_string();
+    let mut ok_lbl = i18n::t(MsgKey::Ok).to_string();
     let mut ok_shield = false;
     let mut ok_en = true;
     let mut ok_danger = false;
@@ -5612,13 +6089,18 @@ fn render_modal(
             );
             if verdict.level == Level::Typed {
                 let want = verdict.typed.as_deref().unwrap_or("");
+                let prompt = if is_en {
+                    format!("To go ahead, type {want}:")
+                } else {
+                    format!("{}: {want}", i18n::tr("Confirm"))
+                };
                 by += widgets::draw_wrapped_text(
                     surf,
                     text,
                     bx0,
                     by,
                     bw,
-                    &format!("To go ahead, type {want}:"),
+                    &prompt,
                     12.0,
                     scale,
                     FontRole::UiBold,
@@ -5634,13 +6116,15 @@ fn render_modal(
                     enabled: true,
                 });
                 let matched = typed.value.trim() == want;
-                if matched && fr.x + fr.w + px(84.0, scale) <= bx0 + bw {
+                let matched_lbl = i18n::tr("Matched");
+                let matched_w = user_pill_width(text, matched_lbl, true, scale);
+                if matched && fr.x + fr.w + px(10.0, scale) + matched_w <= bx0 + bw {
                     widgets::draw_pill_badge(
                         surf,
                         text,
                         fr.x + fr.w + px(10.0, scale),
                         fr.y + (fr.h - px(22.0, scale)) / 2,
-                        "Matched",
+                        matched_lbl,
                         pal.pill_signed_bg,
                         pal.pill_signed_fg,
                         Some(pal.tok.success),
@@ -5690,7 +6174,11 @@ fn render_modal(
             fill_rounded_rect(surf, bx0, by, bw, tab_bar_h, seg_rad, pal.tok.sidebar);
             stroke_rounded_rect(surf, bx0, by, bw, tab_bar_h, seg_rad, t, pal.tok.border);
             let seg_w = (bw - px(6.0, scale)) / 3;
-            for (i, lbl) in [(0, "General"), (1, "Member Of"), (2, "Profile")] {
+            for (i, lbl) in [
+                (0, i18n::tr("General")),
+                (1, i18n::tr("Member Of")),
+                (2, i18n::tr("Profile")),
+            ] {
                 let r = Rect::new(
                     bx0 + px(3.0, scale) + (i as i32) * seg_w,
                     by + px(3.0, scale),
@@ -5786,12 +6274,17 @@ fn render_modal(
                 );
                 iy += av_sz + px(12.0, scale);
 
-                let lw = px(92.0, scale);
+                let prop_rows = [
+                    (i18n::tr("Full name"), "modal_full", &full, true),
+                    (i18n::tr("Description"), "modal_desc", &desc, app.state.helper),
+                ];
+                let mut lw = px(92.0, scale);
+                for (lbl, _, _, _) in &prop_rows {
+                    lw = lw.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+                }
+                lw = lw.min(bw / 2);
                 let fh = px(28.0, scale);
-                for (lbl, key, fld, en) in [
-                    ("Full name", "modal_full", &full, true),
-                    ("Description", "modal_desc", &desc, app.state.helper),
-                ] {
+                for (lbl, key, fld, en) in prop_rows {
                     widgets::draw_text_vcenter(
                         surf,
                         text,
@@ -5843,15 +6336,15 @@ fn render_modal(
                     .unwrap_or(false);
 
                 for (key, lbl, val, en) in [
-                    ("must", "Must change password at next logon", must_change, mv_ok),
-                    ("cant", "User cannot change password", cannot_change, known),
+                    ("must", i18n::tr("Must change password at next logon"), must_change, mv_ok),
+                    ("cant", i18n::tr("User cannot change password"), cannot_change, known),
                     (
                         "never",
-                        "Password never expires",
+                        i18n::tr("Password never expires"),
                         never_expires,
                         known && (fv_ok || !never_expires),
                     ),
-                    ("disabled", "Account is disabled", disabled, dis_ok),
+                    ("disabled", i18n::tr("Account is disabled"), disabled, dis_ok),
                 ] {
                     let sw_w = px(38.0, scale);
                     let sw_h = px(20.0, scale);
@@ -5891,14 +6384,19 @@ fn render_modal(
 
                 if !known {
                     iy += px(6.0, scale);
-                    let rb = Rect::new(bx0, iy, px(196.0, scale), px(28.0, scale));
+                    let r_lbl = i18n::tr("Read password settings");
+                    let rb_w = (text.measure_width(r_lbl, 12.0, scale, FontRole::UiRegular)
+                        + px(44.0, scale))
+                    .max(px(196.0, scale))
+                    .min(bw);
+                    let rb = Rect::new(bx0, iy, rb_w, px(28.0, scale));
                     let hov = can && app.hover_idx == Some(app.hits.len());
                     widgets::draw_button(
                         surf,
                         text,
                         icons,
                         rb,
-                        "Read password settings",
+                        r_lbl,
                         true,
                         can,
                         hov,
@@ -5922,9 +6420,11 @@ fn render_modal(
                     iy,
                     bw,
                     if h_ok {
-                        "Click any group chip to toggle membership (changes apply at next sign-in):"
+                        i18n::tr(
+                            "Click any group chip to toggle membership (changes apply at next sign-in):",
+                        )
                     } else {
-                        "Group memberships (install the accounts helper to modify):"
+                        i18n::tr("Group memberships (install the accounts helper to modify):")
                     },
                     11.5,
                     scale,
@@ -5983,16 +6483,21 @@ fn render_modal(
                 fill_rounded_rect(surf, bx0, iy, bw, card_h, crad, pal.tok.card2);
                 stroke_rounded_rect(surf, bx0, iy, bw, card_h, crad, t, pal.tok.border);
                 let mut py = iy + px(12.0, scale);
-                let lw = px(112.0, scale);
-                let rh = px(26.0, scale);
                 let uid_s = u.uid.to_string();
-                let type_s = A::type_name(if u.admin() { A::ADMINISTRATOR } else { A::STANDARD });
-                for (k, v) in [
-                    ("Home folder", u.home.as_str()),
-                    ("Login shell", u.shell.as_str()),
-                    ("User ID", uid_s.as_str()),
-                    ("Account type", type_s),
-                ] {
+                let type_s = A::type_display(if u.admin() { A::ADMINISTRATOR } else { A::STANDARD });
+                let prof_rows = [
+                    (i18n::tr("Home folder"), u.home.as_str()),
+                    (i18n::tr("Login shell"), u.shell.as_str()),
+                    (i18n::tr("User ID"), uid_s.as_str()),
+                    (i18n::tr("Account type"), type_s),
+                ];
+                let mut lw = px(112.0, scale);
+                for (k, _) in &prof_rows {
+                    lw = lw.max(text.measure_width(k, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+                }
+                lw = lw.min(bw / 2);
+                let rh = px(26.0, scale);
+                for (k, v) in prof_rows {
                     widgets::draw_text_vcenter(
                         surf,
                         text,
@@ -6047,23 +6552,28 @@ fn render_modal(
             ..
         } => {
             ok_lbl = if group_name.is_none() {
-                "Create Group".into()
+                i18n::tr("Create Group").into()
             } else {
-                "Save".into()
+                i18n::t(MsgKey::Save).into()
             };
             ok_shield = true;
             ok_en = can && app.state.helper;
-            let lw = px(100.0, scale);
-            let fh = px(28.0, scale);
-            for (lbl, key, fld, en) in [
+            let grp_rows = [
                 (
-                    "Group name",
+                    i18n::tr("Group name"),
                     "modal_gname",
                     &name_field,
                     group_name.is_none() && app.state.helper,
                 ),
-                ("Description", "modal_desc", &desc_field, app.state.helper),
-            ] {
+                (i18n::tr("Description"), "modal_desc", &desc_field, app.state.helper),
+            ];
+            let mut lw = px(100.0, scale);
+            for (lbl, _, _, _) in &grp_rows {
+                lw = lw.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+            }
+            lw = lw.min(bw / 2);
+            let fh = px(28.0, scale);
+            for (lbl, key, fld, en) in grp_rows {
                 widgets::draw_text_vcenter(
                     surf,
                     text,
@@ -6105,9 +6615,9 @@ fn render_modal(
                 by,
                 bw,
                 if h_ok {
-                    "Members (click a user chip to add or remove):"
+                    i18n::tr("Members (click a user chip to add or remove):")
                 } else {
-                    "Members:"
+                    i18n::tr("Members:")
                 },
                 12.0,
                 scale,
@@ -6179,14 +6689,16 @@ fn render_modal(
             hint,
             error,
         } => {
-            ok_lbl = "Save Password".into();
+            ok_lbl = i18n::tr("Save Password").into();
             ok_shield = true;
             ok_en = can;
             let own = app.state.me_name.as_deref() == Some(user_name.as_str());
             let head = if own {
-                "Type a new password for your account.".to_string()
-            } else {
+                i18n::tr("Type a new password for your account.").to_string()
+            } else if is_en {
                 format!("Type a new password for @{user_name}.")
+            } else {
+                format!("{}: @{user_name}", i18n::tr("New password"))
             };
             by += widgets::draw_wrapped_text(
                 surf,
@@ -6200,14 +6712,29 @@ fn render_modal(
                 FontRole::UiBold,
                 pal.text,
             ) + px(8.0, scale);
-            by = draw_info_box(surf, text, bx0, by, bw, rules::KEYRING_TEXT, "info", scale, pal);
-            let lw = px(146.0, scale);
+            by = draw_info_box(
+                surf,
+                text,
+                bx0,
+                by,
+                bw,
+                i18n::tr(rules::KEYRING_TEXT),
+                "info",
+                scale,
+                pal,
+            );
+            let pw_rows = [
+                (i18n::tr("New password"), "modal_pw1", &new_pw),
+                (i18n::tr("Confirm password"), "modal_pw2", &confirm_pw),
+                (i18n::tr("Password hint"), "modal_hint", &hint),
+            ];
+            let mut lw = px(146.0, scale);
+            for (lbl, _, _) in &pw_rows {
+                lw = lw.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+            }
+            lw = lw.min(bw / 2);
             let fh = px(28.0, scale);
-            for (lbl, key, fld) in [
-                ("New password", "modal_pw1", &new_pw),
-                ("Confirm password", "modal_pw2", &confirm_pw),
-                ("Password hint", "modal_hint", &hint),
-            ] {
+            for (lbl, key, fld) in pw_rows {
                 widgets::draw_text_vcenter(
                     surf,
                     text,
@@ -6265,18 +6792,23 @@ fn render_modal(
             error,
             ..
         } => {
-            ok_lbl = "Create Account".into();
+            ok_lbl = i18n::tr("Create Account").into();
             ok_shield = true;
             ok_en = can;
-            let lw = px(136.0, scale);
+            let add_rows = [
+                (i18n::tr("Account name"), "modal_disp", &display),
+                (i18n::tr("Sign-in name"), "modal_login", &login),
+                (i18n::tr("Password"), "modal_pw1", &new_pw),
+                (i18n::tr("Confirm password"), "modal_pw2", &confirm_pw),
+                (i18n::tr("Password hint"), "modal_hint", &hint),
+            ];
+            let mut lw = px(136.0, scale);
+            for (lbl, _, _) in &add_rows {
+                lw = lw.max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(14.0, scale));
+            }
+            lw = lw.min(bw / 2);
             let fh = px(28.0, scale);
-            for (lbl, key, fld) in [
-                ("Account name", "modal_disp", &display),
-                ("Sign-in name", "modal_login", &login),
-                ("Password", "modal_pw1", &new_pw),
-                ("Confirm password", "modal_pw2", &confirm_pw),
-                ("Password hint", "modal_hint", &hint),
-            ] {
+            for (lbl, key, fld) in add_rows {
                 widgets::draw_text_vcenter(
                     surf,
                     text,
@@ -6313,8 +6845,8 @@ fn render_modal(
             let half_w = (bw - px(10.0, scale)) / 2;
             let opt_h = px(42.0, scale);
             for (col, (val, lbl)) in [
-                (A::STANDARD, "Standard user"),
-                (A::ADMINISTRATOR, "Administrator"),
+                (A::STANDARD, i18n::tr("Standard user")),
+                (A::ADMINISTRATOR, i18n::tr("Administrator")),
             ]
             .into_iter()
             .enumerate()
@@ -6383,19 +6915,24 @@ fn render_modal(
             choice,
             error,
         } => {
-            ok_lbl = "Delete Account".into();
+            ok_lbl = i18n::tr("Delete Account").into();
             ok_shield = true;
             ok_danger = true;
             if let Some(u) = app.state.user(&user_name).cloned() {
                 let base = rules::delete(&app.state, &u, false);
                 ok_en = can && base.ok;
+                let del_q = if is_en {
+                    format!("Do you want to keep {}'s files?", u.display())
+                } else {
+                    format!("{}: {}", i18n::tr("Keep Files"), u.display())
+                };
                 by += widgets::draw_wrapped_text(
                     surf,
                     text,
                     bx0,
                     by,
                     bw,
-                    &format!("Do you want to keep {}'s files?", u.display()),
+                    &del_q,
                     14.5,
                     scale,
                     FontRole::UiBold,
@@ -6418,20 +6955,32 @@ fn render_modal(
                     for (idx, head, sub, en) in [
                         (
                             0,
-                            "Keep Files",
-                            format!("Copy {} to your desktop, then delete account", u.home),
+                            i18n::tr("Keep Files"),
+                            if is_en {
+                                format!("Copy {} to your desktop, then delete account", u.home)
+                            } else {
+                                format!("{}: {}", i18n::tr("Keep Files"), u.home)
+                            },
                             keep.ok,
                         ),
                         (
                             1,
-                            "Delete Files",
-                            format!("Permanently delete account and everything in {}", u.home),
+                            i18n::tr("Delete Files"),
+                            if is_en {
+                                format!("Permanently delete account and everything in {}", u.home)
+                            } else {
+                                format!("{}: {}", i18n::tr("Delete Files"), u.home)
+                            },
                             true,
                         ),
                         (
                             2,
-                            "Leave Files",
-                            format!("Delete account but leave {} on this PC", u.home),
+                            i18n::tr("Leave Files"),
+                            if is_en {
+                                format!("Delete account but leave {} on this PC", u.home)
+                            } else {
+                                format!("{}: {}", i18n::tr("Leave Files"), u.home)
+                            },
                             true,
                         ),
                     ] {
@@ -6519,7 +7068,7 @@ fn render_modal(
             selected_idx,
             error,
         } => {
-            ok_lbl = "Enable Auto Sign-in".into();
+            ok_lbl = i18n::tr("Enable Auto Sign-in").into();
             ok_shield = true;
             ok_en = can && !app.state.users.is_empty();
             by += widgets::draw_wrapped_text(
@@ -6528,8 +7077,9 @@ fn render_modal(
                 bx0,
                 by,
                 bw,
-                "Choose the account that signs in automatically when this PC starts. Your keyring \
-                 stays unlocked for apps; the lock screen still protects your session.",
+                i18n::tr(
+                    "Choose the account that signs in automatically when this PC starts. Your keyring stays unlocked for apps; the lock screen still protects your session.",
+                ),
                 11.5,
                 scale,
                 FontRole::UiRegular,
@@ -6580,7 +7130,11 @@ fn render_modal(
                     true,
                     pal,
                 );
-                let rlbl = if u.admin() { "Administrator" } else { "Standard" };
+                let rlbl = if u.admin() {
+                    i18n::tr("Administrator")
+                } else {
+                    i18n::tr("Standard")
+                };
                 let rw = text.measure_width(rlbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale);
                 widgets::draw_pill_badge(
                     surf,
@@ -6649,16 +7203,21 @@ fn render_modal(
             error,
             ..
         } => {
-            ok_lbl = "Rename".into();
+            ok_lbl = i18n::t(MsgKey::Rename).into();
             ok_shield = true;
             ok_en = can;
+            let ren_prompt = if is_en {
+                format!("New name for {old_name}:")
+            } else {
+                format!("{} {old_name}", i18n::tr("New name:"))
+            };
             by += widgets::draw_wrapped_text(
                 surf,
                 text,
                 bx0,
                 by,
                 bw,
-                &format!("New name for {old_name}:"),
+                &ren_prompt,
                 12.5,
                 scale,
                 FontRole::UiBold,
@@ -6702,7 +7261,10 @@ fn render_modal(
     let btn_h = px(30.0, scale);
     let btn_y = sy + (strip_h - btn_h) / 2;
     let gap = px(10.0, scale);
-    let cancel_w = px(88.0, scale);
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let cancel_w =
+        (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + px(28.0, scale))
+            .max(px(88.0, scale));
     let ok_w = (text.measure_width(&ok_lbl, 12.0, scale, FontRole::UiBold)
         + if ok_shield { px(42.0, scale) } else { px(28.0, scale) })
     .max(px(96.0, scale));
@@ -6712,7 +7274,7 @@ fn render_modal(
         let cr = Rect::new(rx, btn_y, cancel_w, btn_h);
         let hov = app.hover_idx == Some(app.hits.len());
         widgets::draw_button(
-            surf, text, icons, cr, "Cancel", false, true, hov, false, scale, pal,
+            surf, text, icons, cr, cancel_lbl, false, true, hov, false, scale, pal,
         );
         app.hits.push(HitRegion {
             rect: cr,
@@ -6831,23 +7393,23 @@ fn handle_action(
         HitAction::ToggleAutologin => {
             if let Some(why) = app.gate_reason.clone() {
                 app.modal = Some(Modal::Message {
-                    title: "Automatic sign-in".into(),
-                    body: why,
+                    title: i18n::tr("Automatic sign-in").into(),
+                    body: i18n::tr_dyn(&why).into_owned(),
                     is_error: false,
                 });
             } else if !AL::effective().user.is_empty() {
                 if let Err(why) = AL::can_turn_off() {
                     app.modal = Some(Modal::Message {
-                        title: "Automatic sign-in".into(),
+                        title: i18n::tr("Automatic sign-in").into(),
                         body: why,
                         is_error: false,
                     });
                 } else {
                     let v = rules::autologin(&app.state, None, false);
                     app.open_warn(
-                        "Automatic sign-in",
+                        i18n::tr("Automatic sign-in"),
                         v,
-                        "Turn off",
+                        i18n::tr("Turn off"),
                         PendingOp::SetAutologin { login: None },
                     );
                 }
@@ -6886,10 +7448,7 @@ fn handle_action(
         }
         HitAction::LusrAction(key) => dispatch_lusr_action(app, &key),
         HitAction::MenuBar(mut idx) => {
-            loop {
-                let Some(&(rx, ry, _rw, rh)) = app.menubar_rects.get(idx) else {
-                    break;
-                };
+            while let Some(&(rx, ry, _rw, rh)) = app.menubar_rects.get(idx) {
                 let (wx, wy) = window_origin(conn, win);
                 let items = build_menubar_items(app, idx);
                 let (mode, _) = app.effective_theme();
@@ -7059,8 +7618,8 @@ fn handle_action(
                 let u = user_name.clone();
                 if let Some(why) = app.gate_reason.clone() {
                     app.modal = Some(Modal::Message {
-                        title: "Local Users and Groups".into(),
-                        body: why,
+                        title: i18n::tr("Local Users and Groups").into(),
+                        body: i18n::tr_dyn(&why).into_owned(),
                         is_error: false,
                     });
                 } else {
@@ -7105,16 +7664,16 @@ fn apply_netplwiz(app: &mut AppState, close_if_clean: bool) {
         app.open_autologin_modal();
     } else if let Err(why) = AL::can_turn_off() {
         app.modal = Some(Modal::Message {
-            title: "User Accounts".into(),
+            title: i18n::tr("User Accounts").into(),
             body: why,
             is_error: false,
         });
     } else {
         let v = rules::autologin(&app.state, None, false);
         app.open_warn(
-            "User Accounts",
+            i18n::tr("User Accounts"),
             v,
-            "Continue",
+            i18n::t(MsgKey::Continue),
             PendingOp::SetAutologin { login: None },
         );
     }
@@ -7154,9 +7713,9 @@ fn dispatch_lusr_action(app: &mut AppState, key: &str) {
                 let n = g.name.clone();
                 let v = rules::group_delete(&app.state, &n, app.state.helper);
                 app.open_warn(
-                    "Local Users and Groups",
+                    i18n::tr("Local Users and Groups"),
                     v,
-                    "Yes",
+                    i18n::t(MsgKey::Yes),
                     PendingOp::DeleteGroup { name: n },
                 );
             }
@@ -7168,7 +7727,7 @@ fn dispatch_lusr_action(app: &mut AppState, key: &str) {
                     let v = rules::rename(&app.state, u);
                     if !v.ok {
                         app.modal = Some(Modal::Message {
-                            title: "Local Users and Groups".into(),
+                            title: i18n::tr("Local Users and Groups").into(),
                             body: v.reason.unwrap_or_default(),
                             is_error: false,
                         });
@@ -7187,7 +7746,7 @@ fn dispatch_lusr_action(app: &mut AppState, key: &str) {
                 let v = rules::group_rename(&app.state, &n, app.state.helper);
                 if !v.ok {
                     app.modal = Some(Modal::Message {
-                        title: "Local Users and Groups".into(),
+                        title: i18n::tr("Local Users and Groups").into(),
                         body: v.reason.unwrap_or_default(),
                         is_error: false,
                     });
@@ -7242,9 +7801,10 @@ fn submit_cpl_form(app: &mut AppState) {
             };
             if app.f_new_pw.value != app.f_confirm_pw.value {
                 app.form_error = Some(
-                    "The passwords you typed don't match. Please retype the new password in both \
-                     boxes."
-                        .into(),
+                    i18n::tr(
+                        "The passwords you typed don't match. Please retype the new password in both boxes.",
+                    )
+                    .into(),
                 );
                 app.f_new_pw.clear();
                 app.f_confirm_pw.clear();
@@ -7254,7 +7814,7 @@ fn submit_cpl_form(app: &mut AppState) {
             let hint = app.f_hint.value.trim().to_string();
             if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
             {
-                app.form_error = Some("The password hint can't contain the password.".into());
+                app.form_error = Some(i18n::tr("The password hint can't contain the password.").into());
                 return;
             }
             app.f_new_pw.clear();
@@ -7262,9 +7822,9 @@ fn submit_cpl_form(app: &mut AppState) {
             app.form_error = None;
             let v = rules::password(&app.state, &u, pw.is_empty(), None);
             app.open_warn(
-                "Change password",
+                i18n::tr("Change password"),
                 v,
-                "Change password",
+                i18n::tr("Change password"),
                 PendingOp::SetPassword {
                     login: u.name,
                     pw,
@@ -7280,7 +7840,7 @@ fn submit_cpl_form(app: &mut AppState) {
                 return;
             };
             if let Some(why) = app.gate_reason.clone() {
-                app.form_error = Some(why);
+                app.form_error = Some(i18n::tr_dyn(&why).into_owned());
                 return;
             }
             let mut ch = Changes::new(Bus::new(None), false);
@@ -7312,12 +7872,12 @@ fn submit_cpl_form(app: &mut AppState) {
             }
             let v = rules::set_type(&app.state, &u, app.radio_type);
             let go = if app.radio_type == A::ADMINISTRATOR {
-                "Make administrator"
+                i18n::tr("Make administrator")
             } else {
-                "Make standard user"
+                i18n::tr("Make standard user")
             };
             app.open_warn(
-                "Change Account Type",
+                i18n::tr("Change Account Type"),
                 v,
                 go,
                 PendingOp::SetType {
@@ -7345,8 +7905,10 @@ fn submit_cpl_form(app: &mut AppState) {
             }
             if app.f_new_pw.value != app.f_confirm_pw.value {
                 app.form_error = Some(
-                    "The passwords you typed don't match. Please retype the password in both boxes."
-                        .into(),
+                    i18n::tr(
+                        "The passwords you typed don't match. Please retype the password in both boxes.",
+                    )
+                    .into(),
                 );
                 app.f_new_pw.clear();
                 app.f_confirm_pw.clear();
@@ -7356,7 +7918,7 @@ fn submit_cpl_form(app: &mut AppState) {
             let hint = app.f_hint.value.trim().to_string();
             if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
             {
-                app.form_error = Some("The password hint can't contain the password.".into());
+                app.form_error = Some(i18n::tr("The password hint can't contain the password.").into());
                 return;
             }
             app.f_new_pw.clear();
@@ -7369,9 +7931,9 @@ fn submit_cpl_form(app: &mut AppState) {
                 pw.is_empty(),
             );
             app.open_warn(
-                "Create New Account",
+                i18n::tr("Create New Account"),
                 v,
-                "Create Account",
+                i18n::tr("Create Account"),
                 PendingOp::CreateUser {
                     display,
                     login,
@@ -7392,7 +7954,7 @@ fn submit_cpl_form(app: &mut AppState) {
             };
             if let Some(why) = rules::confirm_problem(&app.state, &v, typed) {
                 app.modal = Some(Modal::Message {
-                    title: "Delete Account".into(),
+                    title: i18n::tr("Delete Account").into(),
                     body: why,
                     is_error: false,
                 });
@@ -7519,16 +8081,84 @@ fn submit_modal(app: &mut AppState) {
                 app.modal = None;
                 return;
             }
-            let v = if let Some(l) = lock_chg {
+            let mut v = if let Some(l) = lock_chg {
                 rules::set_locked(&app.state, &u, l)
             } else {
                 Verdict::plain()
             };
+            if !v.ok {
+                if let Some(Modal::UserProps { error, .. }) = &mut app.modal {
+                    *error = v.reason;
+                }
+                return;
+            }
+            for g in &added {
+                let gv = rules::group_member(&app.state, &u, g, true, app.state.helper);
+                if !gv.ok {
+                    if let Some(Modal::UserProps { error, .. }) = &mut app.modal {
+                        *error = gv.reason;
+                    }
+                    return;
+                }
+                if gv.level > v.level {
+                    let prev_warn = v.warning.take();
+                    v = gv;
+                    if let Some(pw) = prev_warn {
+                        let cur_warn = v.warning.take().unwrap_or_default();
+                        v.warning = Some(format!("{pw}\n\n{cur_warn}"));
+                    }
+                } else if let Some(gw) = gv.warning {
+                    if !A::POWERFUL_GROUPS.contains(&g.as_str())
+                        && !A::ADMIN_GROUPS.contains(&g.as_str())
+                    {
+                        continue;
+                    }
+                    match &mut v.warning {
+                        Some(cur) => {
+                            cur.push_str("\n\n");
+                            cur.push_str(&gw);
+                        }
+                        None => v.warning = Some(gw),
+                    }
+                }
+            }
+            for g in &removed {
+                let gv = rules::group_member(&app.state, &u, g, false, app.state.helper);
+                if !gv.ok {
+                    if let Some(Modal::UserProps { error, .. }) = &mut app.modal {
+                        *error = gv.reason;
+                    }
+                    return;
+                }
+                if gv.level > v.level {
+                    v.level = gv.level;
+                    if v.typed.is_none() {
+                        v.typed = gv.typed;
+                    }
+                    if v.target.is_empty() {
+                        v.target = gv.target;
+                    }
+                    if let Some(gw) = gv.warning {
+                        match &mut v.warning {
+                            Some(cur) => {
+                                cur.push_str("\n\n");
+                                cur.push_str(&gw);
+                            }
+                            None => v.warning = Some(gw),
+                        }
+                    }
+                }
+            }
             app.modal = None;
+            let props_title = if i18n::active_locale() == "en" {
+                format!("{} Properties", u.name)
+            } else {
+                format!("{}: {}", i18n::t(MsgKey::Properties), u.name)
+            };
             app.open_warn(
-                &format!("{} Properties", u.name),
+                &props_title,
                 v,
-                "Continue",
+                i18n::t(MsgKey::Continue),
                 PendingOp::ApplyUserProps {
                     login: u.name,
                     full: full_chg,
@@ -7561,17 +8191,56 @@ fn submit_modal(app: &mut AppState) {
                     return;
                 }
             }
+            let mut v = Verdict::plain();
+            if group_name.is_some() {
+                for uname in &added {
+                    if let Some(u) = app.state.user(uname) {
+                        let gv = rules::group_member(&app.state, u, &name, true, app.state.helper);
+                        if !gv.ok {
+                            if let Some(Modal::GroupProps { error, .. }) = &mut app.modal {
+                                *error = gv.reason;
+                            }
+                            return;
+                        }
+                        if gv.level > v.level {
+                            let prev_warn = v.warning.take();
+                            v = gv;
+                            if let Some(pw) = prev_warn {
+                                let cur_warn = v.warning.take().unwrap_or_default();
+                                v.warning = Some(format!("{pw}\n\n{cur_warn}"));
+                            }
+                        } else if matches!(gv.level, Level::Red | Level::Typed) {
+                            if let Some(gw) = gv.warning {
+                                match &mut v.warning {
+                                    Some(cur) => {
+                                        cur.push_str("\n\n");
+                                        cur.push_str(&gw);
+                                    }
+                                    None => v.warning = Some(gw),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             app.modal = None;
-            app.execute_pending(
-                PendingOp::ApplyGroupProps {
-                    name,
-                    is_new: group_name.is_none(),
-                    desc,
-                    added,
-                    removed,
-                },
-                None,
-            );
+            let op = PendingOp::ApplyGroupProps {
+                name: name.clone(),
+                is_new: group_name.is_none(),
+                desc,
+                added,
+                removed,
+            };
+            if v.level > Level::Plain {
+                let props_title = if i18n::active_locale() == "en" {
+                    format!("{name} Properties")
+                } else {
+                    format!("{}: {name}", i18n::t(MsgKey::Properties))
+                };
+                app.open_warn(&props_title, v, i18n::t(MsgKey::Continue), op);
+            } else {
+                app.execute_pending(op, None);
+            }
         }
         Modal::PasswordModal {
             user_name,
@@ -7590,7 +8259,7 @@ fn submit_modal(app: &mut AppState) {
                 {
                     a.clear();
                     b.clear();
-                    *error = Some("The passwords you typed don't match.".into());
+                    *error = Some(i18n::tr("The passwords you typed don't match.").into());
                 }
                 return;
             }
@@ -7600,9 +8269,9 @@ fn submit_modal(app: &mut AppState) {
             let v = rules::password(&app.state, &u, new_pw.value.is_empty(), None);
             app.modal = None;
             app.open_warn(
-                "Password",
+                i18n::tr("Password"),
                 v,
-                "Change password",
+                i18n::tr("Change password"),
                 PendingOp::SetPassword {
                     login: user_name,
                     pw: new_pw.value,
@@ -7638,16 +8307,16 @@ fn submit_modal(app: &mut AppState) {
             }
             if new_pw.value != confirm_pw.value {
                 if let Some(Modal::AddUserModal { error, .. }) = &mut app.modal {
-                    *error = Some("The passwords you typed don't match.".into());
+                    *error = Some(i18n::tr("The passwords you typed don't match.").into());
                 }
                 return;
             }
             let v = rules::create(&d, &l, account_type == A::ADMINISTRATOR, new_pw.value.is_empty());
             app.modal = None;
             app.open_warn(
-                "Add a user",
+                i18n::tr("Add a user"),
                 v,
-                "Create Account",
+                i18n::tr("Create Account"),
                 PendingOp::CreateUser {
                     display: d,
                     login: l,
@@ -7675,9 +8344,9 @@ fn submit_modal(app: &mut AppState) {
             };
             app.modal = None;
             app.open_warn(
-                "Delete Account",
+                i18n::tr("Delete Account"),
                 v,
-                "Delete Account",
+                i18n::tr("Delete Account"),
                 PendingOp::DeleteUser {
                     login: user_name,
                     files: mode.into(),
@@ -7689,9 +8358,9 @@ fn submit_modal(app: &mut AppState) {
                 let v = rules::autologin(&app.state, Some(&u), true);
                 app.modal = None;
                 app.open_warn(
-                    "Automatically sign in",
+                    i18n::tr("Automatically sign in"),
                     v,
-                    "Sign in automatically",
+                    i18n::tr("Sign in automatically"),
                     PendingOp::SetAutologin {
                         login: Some(u.name),
                     },
@@ -7726,9 +8395,9 @@ fn submit_modal(app: &mut AppState) {
                 let v = rules::rename(&app.state, &u);
                 app.modal = None;
                 app.open_warn(
-                    "Rename",
+                    i18n::t(MsgKey::Rename),
                     v,
-                    "Rename",
+                    i18n::t(MsgKey::Rename),
                     PendingOp::RenameUser {
                         login: old_name,
                         new_name: new_s,
@@ -7742,10 +8411,10 @@ fn submit_modal(app: &mut AppState) {
 fn build_menubar_items(app: &AppState, idx: usize) -> Vec<MenuItem> {
     match idx {
         0 => vec![
-            MenuItem::action("switch_cpl", "User Accounts (Control Panel)"),
-            MenuItem::action("switch_netplwiz", "Advanced user accounts (netplwiz)"),
+            MenuItem::action("switch_cpl", i18n::tr("User Accounts (Control Panel)")),
+            MenuItem::action("switch_netplwiz", i18n::tr("Advanced user accounts (netplwiz)")),
             MenuItem::Separator,
-            MenuItem::action("exit", "Exit").with_shortcut("Alt+F4"),
+            MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Alt+F4"),
         ],
         1 => lusr_actions(app)
             .into_iter()
@@ -7758,14 +8427,14 @@ fn build_menubar_items(app: &AppState, idx: usize) -> Vec<MenuItem> {
             })
             .collect(),
         2 => vec![
-            MenuItem::action("toggle_all_groups", "Show all groups").with_mark(
+            MenuItem::action("toggle_all_groups", i18n::tr("Show all groups")).with_mark(
                 if app.settings.show_all_groups {
                     MenuMark::Check
                 } else {
                     MenuMark::None
                 },
             ),
-            MenuItem::action("toggle_sys_users", "Show system accounts").with_mark(
+            MenuItem::action("toggle_sys_users", i18n::tr("Show system accounts")).with_mark(
                 if app.settings.show_system_accounts {
                     MenuMark::Check
                 } else {
@@ -7774,23 +8443,23 @@ fn build_menubar_items(app: &AppState, idx: usize) -> Vec<MenuItem> {
             ),
             MenuItem::Separator,
             MenuItem::submenu(
-                "Theme",
+                i18n::tr("Theme"),
                 vec![
-                    MenuItem::action("theme:follow", "Follow shell").with_mark(
+                    MenuItem::action("theme:follow", i18n::tr("Follow shell")).with_mark(
                         if app.settings.theme == "follow" {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
                         },
                     ),
-                    MenuItem::action("theme:dark", "Dark").with_mark(
+                    MenuItem::action("theme:dark", i18n::t(MsgKey::Dark)).with_mark(
                         if app.settings.theme == "dark" {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
                         },
                     ),
-                    MenuItem::action("theme:light", "Light").with_mark(
+                    MenuItem::action("theme:light", i18n::t(MsgKey::Light)).with_mark(
                         if app.settings.theme == "light" {
                             MenuMark::Radio
                         } else {
@@ -7800,9 +8469,9 @@ fn build_menubar_items(app: &AppState, idx: usize) -> Vec<MenuItem> {
                 ],
             ),
             MenuItem::Separator,
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
         ],
-        _ => vec![MenuItem::action("about", "About Local Users and Groups")],
+        _ => vec![MenuItem::action("about", i18n::tr("About Local Users and Groups"))],
     }
 }
 
@@ -7851,6 +8520,13 @@ fn handle_menu_pick(
             let mut repaint = || {
                 let _ = surf.present(conn, win, gc, depth);
             };
+            let bullets = [
+                i18n::tr("Create, rename, delete, and configure local user accounts (full name, description, account flags, group membership, and profile)."),
+                i18n::tr("Set or reset user passwords via AccountsService SetPassword (never PAM/passwd)."),
+                i18n::tr("Create, rename, and delete local groups and edit group members via the accounts helper."),
+                i18n::tr("Toggle display of personal/daemon groups and system accounts from the View menu."),
+            ];
+            let shortcuts = [("F5", i18n::tr("Refresh users and groups"))];
             dialogs::show_about_dialog(
                 conn,
                 screen_num,
@@ -7859,17 +8535,12 @@ fn handle_menu_pick(
                 scale,
                 mode == ThemeMode::Light,
                 &AboutInfo {
-                    app_name: "Local Users and Groups",
+                    app_name: i18n::tr("Local Users and Groups"),
                     version: env!("CARGO_PKG_VERSION"),
-                    summary: "Manage local user accounts, groups, and group memberships on this PC.",
-                    bullets: &[
-                        "Create, rename, delete, and configure local user accounts (full name, description, account flags, group membership, and profile).",
-                        "Set or reset user passwords via AccountsService SetPassword (never PAM/passwd).",
-                        "Create, rename, and delete local groups and edit group members via the accounts helper.",
-                        "Toggle display of personal/daemon groups and system accounts from the View menu.",
-                    ],
-                    shortcuts: &[("F5", "Refresh users and groups")],
-                    footer: "NFUA OS — AccountsService + Polkit",
+                    summary: i18n::tr("Manage local user accounts, groups, and group memberships on this PC."),
+                    bullets: &bullets,
+                    shortcuts: &shortcuts,
+                    footer: i18n::tr("NFUA OS — AccountsService + Polkit"),
                 },
                 &mut repaint,
             );
@@ -8037,6 +8708,7 @@ fn typed_char(keys: &TextKeymap, keycode: u8, state: u16) -> Option<char> {
 // ---------------------------------------------------------------------------
 
 pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
+    let _ = i18n::reload_active_locale();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -8113,8 +8785,8 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
         }
     };
 
-    let _ = window_geom::set_window_title(&conn, win.window, &app.window_title());
-    let _ = window_geom::set_wm_class(&conn, win.window, "nfua-accounts", "nfua-accounts");
+    window_geom::set_window_title(&conn, win.window, &app.window_title());
+    window_geom::set_wm_class(&conn, win.window, "nfua-accounts", "nfua-accounts");
 
     // Optional XEMBED reparenting for Computer Management (`--embed-into SLOT`)
     if let Some(slot_id) = opts.embed_into {
@@ -8214,6 +8886,11 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                 text.set_mode(TextMode::from(app.theme_cache.snapshot().font_smoothing));
                 dirty = true;
             }
+            let next_corners = CornerStyle::current("accounts");
+            if next_corners != app.corner_style {
+                app.corner_style = next_corners;
+                dirty = true;
+            }
         }
 
         // Drain all queued X11 events (coalesce motion!)
@@ -8238,9 +8915,7 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     text_keys = TextKeymap::from_connection(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| keymap::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     text_keys = TextKeymap::from_connection(&conn);
                 }
@@ -8601,7 +9276,7 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
             dirty = false;
             let new_title = app.window_title();
             if new_title != last_title {
-                let _ = window_geom::set_window_title(&conn, win.window, &new_title);
+                window_geom::set_window_title(&conn, win.window, &new_title);
                 last_title = new_title;
             }
             render(&mut app, &mut surf, &mut text, &mut icons, scale);
@@ -8851,5 +9526,22 @@ mod qa_tests {
         // Ctrl / Alt chords never insert text (Ctrl+Z, Alt+G …), in any group.
         assert_eq!(typed_char(&keys, 42, 1 << 2), None);
         assert_eq!(typed_char(&keys, 42, g2 | (1 << 3)), None);
+    }
+
+    #[test]
+    fn pill_action_row_height_tracks_wrapping() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let actions = [
+            ("Change password…", true, true),
+            ("Change picture…", false, false),
+            ("Edit name…", false, false),
+            ("Account type…", true, false),
+        ];
+        let h_wide = pill_action_row_height(&mut text, px(800.0, 2.0), &actions, 2.0);
+        let h_narrow = pill_action_row_height(&mut text, px(320.0, 2.0), &actions, 2.0);
+        assert_eq!(h_wide, px(30.0, 2.0));
+        assert!(h_narrow >= px(68.0, 2.0), "narrow={h_narrow}");
     }
 }

@@ -750,11 +750,10 @@ pub fn handle_selection_request(
             {
                 reply_prop = prop;
             }
-        } else if req.target == atoms.utf8_string
+        } else if (req.target == atoms.utf8_string
             || req.target == atoms.text_plain_utf8
-            || req.target == Atom::from(AtomEnum::STRING)
-        {
-            if conn
+            || req.target == Atom::from(AtomEnum::STRING))
+            && conn
                 .change_property8(
                     PropMode::REPLACE,
                     req.requestor,
@@ -763,9 +762,8 @@ pub fn handle_selection_request(
                     clip_text.as_bytes(),
                 )
                 .is_ok()
-            {
-                reply_prop = prop;
-            }
+        {
+            reply_prop = prop;
         }
     }
 

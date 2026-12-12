@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::placement::LayoutMode;
 
-pub const TABS: [(&str, &str); 9] = [
+pub const TABS: [(&str, &str); 10] = [
     ("all", "All"),
     ("apps", "Apps"),
     ("documents", "Documents"),
@@ -20,6 +20,7 @@ pub const TABS: [(&str, &str); 9] = [
     ("pictures", "Pictures"),
     ("videos", "Videos"),
     ("music", "Music"),
+    ("files", "Files"),
     ("settings", "Settings"),
     ("web", "Web"),
 ];
@@ -118,7 +119,7 @@ pub struct JumpAction {
     pub argv: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchItem {
     pub item_type: String,
     pub key: String,
@@ -136,6 +137,15 @@ pub struct SearchItem {
     pub network: bool,
     pub url: String,
     pub value: String,
+    pub unit: String,
+    pub badge: String,
+    pub color_rgb: Option<[u8; 3]>,
+    pub swatch_colors: Vec<[u8; 3]>,
+    pub meta_rows: Vec<(String, String)>,
+    pub alt_value: String,
+    pub third_value: String,
+    pub cmd_kind: String,
+    pub cmd_target: String,
     pub desktop: String,
     pub terminal: bool,
     pub install: bool,
@@ -143,7 +153,40 @@ pub struct SearchItem {
     pub actions: Vec<JumpAction>,
 }
 
+fn parse_rgb_triple(v: &Value) -> Option<[u8; 3]> {
+    let arr = v.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let r = u8::try_from(arr[0].as_u64()?).ok()?;
+    let g = u8::try_from(arr[1].as_u64()?).ok()?;
+    let b = u8::try_from(arr[2].as_u64()?).ok()?;
+    Some([r, g, b])
+}
+
 impl SearchItem {
+    pub fn from_palette(p: &crate::power_cmd::PaletteItem) -> Self {
+        Self {
+            item_type: p.item_type.clone(),
+            key: p.key.clone(),
+            name: p.name.clone(),
+            sub: p.sub.clone(),
+            cat: p.cat.clone(),
+            value: p.value.clone(),
+            unit: p.unit.clone(),
+            badge: p.badge.clone(),
+            color_rgb: p.color_rgb,
+            swatch_colors: p.swatch_colors.clone(),
+            meta_rows: p.meta_rows.clone(),
+            alt_value: p.alt_value.clone(),
+            third_value: p.third_value.clone(),
+            cmd_kind: p.cmd_kind.clone(),
+            cmd_target: p.cmd_target.clone(),
+            argv: p.argv.clone(),
+            ..Default::default()
+        }
+    }
+
     pub fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
         let name = obj
@@ -250,6 +293,60 @@ impl SearchItem {
             }
         }
 
+        let unit_str = obj
+            .get("unit")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let badge = obj
+            .get("badge")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let color_rgb = obj.get("color_rgb").and_then(parse_rgb_triple);
+        let swatch_colors = obj
+            .get("swatch_colors")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(parse_rgb_triple).collect())
+            .unwrap_or_default();
+        let meta_rows = obj
+            .get("meta_rows")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|row| {
+                        let pair = row.as_array()?;
+                        if pair.len() < 2 {
+                            return None;
+                        }
+                        let k = pair[0].as_str()?.to_string();
+                        let val = pair[1].as_str()?.to_string();
+                        Some((k, val))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let alt_value = obj
+            .get("alt_value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let third_value = obj
+            .get("third_value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cmd_kind = obj
+            .get("cmd_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cmd_target = obj
+            .get("cmd_target")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
         Some(Self {
             item_type,
             key,
@@ -298,6 +395,15 @@ impl SearchItem {
                 .unwrap_or("")
                 .to_string(),
             value: value_str,
+            unit: unit_str,
+            badge,
+            color_rgb,
+            swatch_colors,
+            meta_rows,
+            alt_value,
+            third_value,
+            cmd_kind,
+            cmd_target,
             desktop: obj
                 .get("desktop")
                 .and_then(Value::as_str)
@@ -460,7 +566,22 @@ pub fn type_name(item: &SearchItem) -> String {
         "setting" => "System settings".into(),
         "web" => "See web results".into(),
         "url" => "Web address".into(),
-        "calc" => "Calculator".into(),
+        "calc" => {
+            if !item.badge.is_empty() && !item.unit.is_empty() {
+                format!("Unit Converter ({})", item.unit)
+            } else if !item.badge.is_empty() {
+                "Unit Converter".into()
+            } else {
+                "Calculator".into()
+            }
+        }
+        "color" => "Color Swatch".into(),
+        "command" => match item.cmd_kind.as_str() {
+            "theme" => "Theme Preset".into(),
+            "lang" => "Display Language".into(),
+            "wallpaper" => "Desktop Wallpaper".into(),
+            _ => "Command".into(),
+        },
         "folder" => "File folder".into(),
         _ => file_type_name(&item.name),
     }
@@ -544,7 +665,7 @@ pub fn fmt_thousands(n: u64) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     let len = s.len();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push('\u{00a0}');
         }
         out.push(ch);
@@ -552,6 +673,7 @@ pub fn fmt_thousands(n: u64) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn subtitle(it: &SearchItem) -> String {
     if it.install {
         return if it.sub.is_empty() {
@@ -573,6 +695,7 @@ pub fn subtitle(it: &SearchItem) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn row_extra(it: &SearchItem) -> String {
     if it.install {
         return "App Installer".into();
@@ -586,7 +709,7 @@ pub fn row_extra(it: &SearchItem) -> String {
             }
         }
         "web" => "- See web results".into(),
-        "url" | "calc" => it.sub.clone(),
+        "url" | "calc" | "color" | "command" => it.sub.clone(),
         _ => String::new(),
     }
 }
@@ -1031,11 +1154,64 @@ pub fn build_actions(
                 label: "Copy result".into(),
                 glyph: GlyphKind::Copy,
             });
+            if !it.alt_value.is_empty() && it.alt_value != it.value {
+                acts.push(ActionItem {
+                    id: "copy_alt".into(),
+                    label: format!("Copy number ({})", it.alt_value),
+                    glyph: GlyphKind::Copy,
+                });
+            }
             if !it.argv.is_empty() {
                 acts.push(ActionItem {
                     id: "calc".into(),
                     label: "Open in Calculator".into(),
                     glyph: GlyphKind::Calc,
+                });
+            }
+        }
+        "color" => {
+            acts.push(ActionItem {
+                id: "copy".into(),
+                label: format!("Copy HEX ({})", it.value),
+                glyph: GlyphKind::Copy,
+            });
+            if !it.alt_value.is_empty() {
+                acts.push(ActionItem {
+                    id: "copy_alt".into(),
+                    label: format!("Copy RGB ({})", it.alt_value),
+                    glyph: GlyphKind::Copy,
+                });
+            }
+            if !it.third_value.is_empty() {
+                acts.push(ActionItem {
+                    id: "copy_third".into(),
+                    label: format!("Copy HSL ({})", it.third_value),
+                    glyph: GlyphKind::Copy,
+                });
+            }
+        }
+        "command" => {
+            let apply_label = match it.cmd_kind.as_str() {
+                "theme" => "Apply theme",
+                "lang" => "Switch language",
+                "wallpaper" => "Apply wallpaper",
+                _ => "Run command",
+            };
+            acts.push(ActionItem {
+                id: "apply".into(),
+                label: apply_label.into(),
+                glyph: GlyphKind::Play,
+            });
+            let settings_label = match it.cmd_kind.as_str() {
+                "theme" | "wallpaper" => Some("Open Personalization"),
+                "lang" => Some("Open Language settings"),
+                _ => None,
+            };
+            if let Some(lbl) = settings_label {
+                acts.push(ActionItem {
+                    id: "open_settings".into(),
+                    label: lbl.into(),
+                    glyph: GlyphKind::OpenExternal,
                 });
             }
         }
@@ -1376,6 +1552,19 @@ impl Launcher {
         self.admin_note.clear();
         self.run(&final_cmd, None)
     }
+
+    pub fn execute_power(&mut self, kind: &str, target: &str) -> bool {
+        let rep = crate::power_cmd::execute_power_command(kind, target, None, self.dryrun);
+        self.admin_note = rep.message;
+        if self.dryrun && rep.ok {
+            self.launched
+                .push(vec!["power-cmd".into(), kind.into(), target.into()]);
+            if self.launched.len() > 40 {
+                self.launched.drain(..20);
+            }
+        }
+        rep.ok
+    }
 }
 
 pub fn terminal_argv(argv: &[String]) -> Vec<String> {
@@ -1525,6 +1714,7 @@ mod tests {
                 install: false,
                 argv: vec!["nfua-calc".into()],
                 actions: Vec::new(),
+                ..Default::default()
             }],
             recent: Vec::new(),
             searches: vec!["display".into()],
@@ -1631,6 +1821,7 @@ mod tests {
             install: false,
             argv: vec!["/usr/bin/demo-app".into()],
             actions: Vec::new(),
+            ..Default::default()
         };
 
         let acts = build_actions(Some(&item), None);
@@ -1699,5 +1890,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_power_palette_actions_unit_color_and_commands() {
+        // Unit conversion keeps primary copy result + copy number alt
+        let unit_p = crate::power_cmd::evaluate_unit_conversion("64 gb to mib").unwrap();
+        let unit_it = SearchItem::from_palette(&unit_p);
+        assert_eq!(type_name(&unit_it), "Unit Converter (MiB)");
+        let unit_acts: Vec<String> = build_actions(Some(&unit_it), None)
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(unit_acts, vec!["copy", "copy_alt"]);
+
+        // Color swatch provides HEX, RGB, and HSL copy actions
+        let col_p = crate::power_cmd::evaluate_color_inspector("rgb(0, 120, 215)").unwrap();
+        let col_it = SearchItem::from_palette(&col_p);
+        assert_eq!(type_name(&col_it), "Color Swatch");
+        let col_acts: Vec<String> = build_actions(Some(&col_it), None)
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(col_acts, vec!["copy", "copy_alt", "copy_third"]);
+
+        // Theme / Lang / Wallpaper commands expose 1-keypress apply + settings
+        let cmds = crate::power_cmd::evaluate_os_commands("theme warm cream");
+        let th_it = SearchItem::from_palette(&cmds[0]);
+        assert_eq!(type_name(&th_it), "Theme Preset");
+        let th_acts: Vec<String> = build_actions(Some(&th_it), None)
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(th_acts, vec!["apply", "open_settings"]);
+
+        let mut launcher = Launcher::new(true);
+        assert!(launcher.execute_power("theme", "warm-cream"));
+        assert!(launcher.execute_power("lang", "uk"));
+        assert!(launcher.execute_power("wallpaper", "borealis"));
+        assert_eq!(launcher.launched.len(), 3);
+        assert_eq!(
+            launcher.launched[0],
+            vec!["power-cmd".to_string(), "theme".into(), "warm-cream".into()]
+        );
     }
 }

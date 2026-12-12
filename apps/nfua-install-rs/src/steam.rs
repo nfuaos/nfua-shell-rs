@@ -4,7 +4,8 @@
 //! "Install?" again and then downloads the client. [`bootstrap`] does that step right after the
 //! package is installed, with the address and SHA-256 the (apt-signed) wrapper itself pins, so the
 //! first Launch opens the client. The second half merges GE-Proton into Steam's `config.vdf` as the
-//! default compatibility tool, changing nothing else in that file.
+//! default compatibility tool, changing nothing else in that file, and turns shader pre-caching off
+//! unless the user already chose otherwise.
 
 use std::collections::HashSet;
 use std::fs;
@@ -158,6 +159,7 @@ pub fn bootstrap(cancelled: &AtomicBool, mut on_progress: impl FnMut(String)) ->
         let mut child = Command::new("curl")
             .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5"])
             .args(["--connect-timeout", "20", "--max-filesize", &MAX_BOOTSTRAP_BYTES.to_string()])
+            .args(["--speed-limit", deb::STALL_BYTES_PER_SEC, "--speed-time", deb::STALL_SECS])
             .args(["-A", "nfua-install", "-o"])
             .arg(&archive)
             .args(["--", &b.url])
@@ -179,7 +181,7 @@ pub fn bootstrap(cancelled: &AtomicBool, mut on_progress: impl FnMut(String)) ->
             }
         };
         if !status.success() {
-            return Err(format!("The Steam client could not be downloaded (curl: {status})."));
+            return Err(deb::download_error_message("The Steam client", status.code(), ""));
         }
         on_progress("Checking and unpacking the Steam client...".to_string());
         unpack_bootstrap(&archive, &b.sha256, &work, &dir)
@@ -191,6 +193,8 @@ pub fn bootstrap(cancelled: &AtomicBool, mut on_progress: impl FnMut(String)) ->
 // --------------------------------------------------------------------------- VDF (KeyValues text)
 
 const DEFAULT_PATH: [&str; 6] = ["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping", "0"];
+const SHADER_PATH: [&str; 5] = ["InstallConfigStore", "Software", "Valve", "Steam", "ShaderCacheManager"];
+const SHADER_OFF: [(&str, &str); 2] = [("DisableShaderCache", "1"), ("EnableShaderBackgroundProcessing", "0")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
@@ -224,7 +228,8 @@ impl<'a> Vdf<'a> {
         let b = src.as_bytes();
         let mut toks = Vec::new();
         let mut depth = 0usize;
-        let mut i = 0;
+        // A byte-order mark (left by some text editors) is not part of the first name.
+        let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
         while i < b.len() {
             let start = i;
             let tok = match b[i] {
@@ -349,24 +354,32 @@ pub fn default_compat_tool(text: &str) -> Result<Option<String>, String> {
     })
 }
 
-/// Return `text` with CompatToolMapping → "0" set to `tool`. Every other byte stays as it is.
+/// Return `text` with CompatToolMapping → "0" set to `tool` at global fallback priority ("75",
+/// so non-native titles use `tool` while native Linux builds stay native instead of being
+/// forced into a compatibility layer). Every other byte stays as it is.
 pub fn set_default_compat_tool(text: &str, tool: &str) -> Result<String, String> {
     if tool.is_empty() || tool.contains(['"', '\\', '\n', '{', '}']) {
         return Err("invalid compatibility tool name".to_string());
     }
-    let want = [("name", tool), ("config", ""), ("priority", "250")];
+    merge_pairs(text, &DEFAULT_PATH, &[("name", tool), ("config", ""), ("priority", "75")], true)
+}
+
+/// Return `text` with the block at `path` holding every `want` pair: missing blocks and keys are
+/// added as new lines, keys that exist get the wanted value only when `replace` is set. Every other
+/// byte stays as it is.
+fn merge_pairs(text: &str, path: &[&str], want: &[(&str, &str)], replace: bool) -> Result<String, String> {
     let tabs = |n: usize| "\t".repeat(n);
     let pairs = |depth: usize, list: &[(&str, &str)]| -> String {
         list.iter().map(|(k, v)| format!("{}\"{k}\"\t\t\"{v}\"\n", tabs(depth))).collect()
     };
-    // DEFAULT_PATH[from..] as nested blocks, outermost at depth `from`.
+    // path[from..] as nested blocks, outermost at depth `from`.
     let nested = |from: usize| -> String {
-        let n = DEFAULT_PATH.len();
+        let n = path.len();
         let mut s = String::new();
-        for (d, key) in DEFAULT_PATH.iter().enumerate().skip(from) {
+        for (d, key) in path.iter().enumerate().skip(from) {
             s.push_str(&format!("{0}\"{key}\"\n{0}{{\n", tabs(d)));
         }
-        s.push_str(&pairs(n, &want));
+        s.push_str(&pairs(n, want));
         for d in (from..n).rev() {
             s.push_str(&format!("{}}}\n", tabs(d)));
         }
@@ -387,7 +400,7 @@ pub fn set_default_compat_tool(text: &str, tool: &str) -> Result<String, String>
         return Ok(format!("{text}{}", nested(0)));
     }
     let (mut first, mut close) = (0, None);
-    for (depth, key) in DEFAULT_PATH.iter().enumerate() {
+    for (depth, key) in path.iter().enumerate() {
         match (v.find(first, key)?, close) {
             (Some(Val::Block { first: f, close: c }), _) => (first, close) = (f, Some(c)),
             (Some(Val::Text(_)), _) => return Err(format!("{key} is not a block in this file")),
@@ -399,9 +412,10 @@ pub fn set_default_compat_tool(text: &str, tool: &str) -> Result<String, String>
 
     let mut missing = Vec::new();
     let mut edits = Vec::new();
-    for (k, val) in want {
+    for &(k, val) in want {
         match v.find(first, k)? {
-            Some(Val::Text(i)) => edits.push((v.toks[i], val)),
+            Some(Val::Text(i)) if replace => edits.push((v.toks[i], val)),
+            Some(Val::Text(_)) => {}
             Some(Val::Block { .. }) => return Err(format!("{k} is a block in this file")),
             None => missing.push((k, val)),
         }
@@ -410,13 +424,39 @@ pub fn set_default_compat_tool(text: &str, tool: &str) -> Result<String, String>
     let mut out = if missing.is_empty() {
         text.to_string()
     } else {
-        insert(v.toks[close].start, DEFAULT_PATH.len() - 1, &pairs(DEFAULT_PATH.len(), &missing))
+        insert(v.toks[close].start, path.len() - 1, &pairs(path.len(), &missing))
     };
     edits.sort_by_key(|(t, _)| std::cmp::Reverse(t.start));
     for (t, val) in edits {
         out.replace_range(t.start..t.end, &format!("\"{val}\""));
     }
     Ok(out)
+}
+
+/// Value of `key` in the block at `path`; `None` when the block or the key is missing.
+fn value_at(text: &str, path: &[&str], key: &str) -> Result<Option<String>, String> {
+    let v = Vdf::parse(text)?;
+    let mut first = 0;
+    for p in path {
+        match v.find(first, p)? {
+            Some(Val::Block { first: f, .. }) => first = f,
+            _ => return Ok(None),
+        }
+    }
+    Ok(match v.find(first, key)? {
+        Some(Val::Text(i)) => Some(v.text(i).to_string()),
+        _ => None,
+    })
+}
+
+/// Return `text` with Steam's "Enable Shader Pre-Caching" off (and its background processing with
+/// it), the way Steam's own Downloads setting writes it. A `DisableShaderCache` that is already in
+/// the file is the user's own choice: then nothing changes. Every other byte stays as it is.
+pub fn disable_shader_precaching_in_text(text: &str) -> Result<String, String> {
+    if value_at(text, &SHADER_PATH, "DisableShaderCache")?.is_some() {
+        return Ok(text.to_string());
+    }
+    merge_pairs(text, &SHADER_PATH, &SHADER_OFF, false)
 }
 
 /// The name Steam knows a tool folder by (`compatibilitytool.vdf`), else the folder's own name.
@@ -472,13 +512,18 @@ fn config_files(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Write `new` atomically, keeping the mode of the file it replaces. The first time App Installer
+/// changes a file the user already had, that file is copied to `config.vdf.nfua-backup`; later
+/// changes (shader setting, then GE-Proton, then a newer GE-Proton) keep that copy, so the backup
+/// always holds the user's own settings rather than an earlier App Installer edit.
 fn write_config(path: &Path, old: Option<&str>, new: &str) -> std::io::Result<()> {
     let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    if old.is_some() {
-        fs::copy(path, path.with_extension("vdf.nfua-backup"))?;
+    let backup = path.with_extension("vdf.nfua-backup");
+    if old.is_some() && fs::symlink_metadata(&backup).is_err() {
+        fs::copy(path, &backup)?;
     }
     let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
     let tmp = path.with_extension(format!("vdf.{}.tmp", std::process::id()));
@@ -553,6 +598,47 @@ pub fn apply_default(home: &Path, tool: &str, replace_other: bool) -> Result<Def
     Ok(kept.map_or(DefaultOutcome::Set, DefaultOutcome::KeptOther))
 }
 
+// --------------------------------------------------------------------------- Shader pre-caching
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShaderOutcome {
+    /// Pre-caching is off now in every Steam folder, or a choice was already there.
+    Set,
+    /// Steam rewrites the file when it closes, so a change now would be lost.
+    SteamRunning,
+    NoSteam,
+}
+
+/// Turn Steam's shader pre-caching off in every Steam installation in `home`, creating `config.vdf`
+/// where it is missing. A file that already says what to do with the shader cache keeps it.
+pub fn disable_shader_precaching_for_home(home: &Path) -> Result<ShaderOutcome, String> {
+    let files = config_files(home);
+    if files.is_empty() {
+        return Ok(ShaderOutcome::NoSteam);
+    }
+    let mut changes = Vec::new();
+    for path in files {
+        let fail = |e: String| format!("{} was not changed: {e}", path.display());
+        let old = match fs::read_to_string(&path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(fail(e.to_string())),
+        };
+        let text = old.as_deref().unwrap_or("");
+        let new = disable_shader_precaching_in_text(text).map_err(fail)?;
+        if old.is_none() || new != text {
+            changes.push((path, old, new));
+        }
+    }
+    if !changes.is_empty() && steam_running(home) {
+        return Ok(ShaderOutcome::SteamRunning);
+    }
+    for (path, old, new) in &changes {
+        write_config(path, old.as_deref(), new).map_err(|e| format!("{} was not changed: {e}", path.display()))?;
+    }
+    Ok(ShaderOutcome::Set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,7 +672,7 @@ mod tests {
             "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\
              \t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"0\"\n\t\t\t\t\t{\n\
              \t\t\t\t\t\t\"name\"\t\t\"GE-Proton10-4\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\
-             \t\t\t\t\t\t\"priority\"\t\t\"250\"\n\
+             \t\t\t\t\t\t\"priority\"\t\t\"75\"\n\
              \t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
         );
         balanced(&t);
@@ -629,13 +715,14 @@ mod tests {
         assert!(t.contains("proton_9") && t.contains("\"1\""));
         let short = old
             .replace("\t\t\t\t\t\t\"config\"\t\t\"\"\n", "")
-            .replace("\t\t\t\t\t\t\"priority\"\t\t\"250\"\n", "");
+            .replace("\t\t\t\t\t\t\"priority\"\t\t\"75\"\n", "");
         let t = set_default_compat_tool(&short, GE).unwrap();
         balanced(&t);
-        assert!(t.contains("\"config\"\t\t\"\"") && t.contains("\"priority\"\t\t\"250\""));
-        // Steam's own lower priority is raised.
-        let t = set_default_compat_tool(&old.replace("\"250\"", "\"75\""), GE).unwrap();
-        assert!(t.contains("\"250\"") && !t.contains("\"75\""));
+        assert!(t.contains("\"config\"\t\t\"\"") && t.contains("\"priority\"\t\t\"75\""));
+        // An overly high forced priority ("250") on global "0" is lowered to "75" so native Linux
+        // games are never forced into Proton.
+        let t = set_default_compat_tool(&old.replace("\"75\"", "\"250\""), GE).unwrap();
+        assert!(t.contains("\"75\"") && !t.contains("\"250\""));
     }
 
     #[test]
@@ -675,7 +762,11 @@ mod tests {
         let cfg = dir.join("config/config.vdf");
         assert_eq!(apply_default(&h.0, "GE-Proton10-5", false), Ok(DefaultOutcome::Set));
         assert!(fs::read_to_string(&cfg).unwrap().contains("GE-Proton10-5"));
-        assert!(fs::read_to_string(dir.join("config/config.vdf.nfua-backup")).unwrap().contains(GE));
+        let backup = fs::read_to_string(dir.join("config/config.vdf.nfua-backup")).unwrap();
+        assert!(backup.contains(GE));
+        // A third change keeps that first backup instead of overwriting it.
+        assert_eq!(apply_default(&h.0, "GE-Proton10-6", false), Ok(DefaultOutcome::Set));
+        assert_eq!(fs::read_to_string(dir.join("config/config.vdf.nfua-backup")).unwrap(), backup);
     }
 
     #[test]
@@ -802,5 +893,177 @@ mod tests {
         unpack_bootstrap(&archive, &sha, &work, &dir).unwrap();
         assert!(is_bootstrapped(&dir));
         assert!(dir.join("bootstrap.tar.xz").is_file());
+    }
+
+    #[test]
+    fn vdf_byte_order_mark_and_crlf_files_are_merged() {
+        let crlf = "\"InstallConfigStore\"\r\n{\r\n\t\"Software\"\r\n\t{\r\n\t\t\"Valve\"\r\n\t\t{\r\n\
+                    \t\t\t\"Steam\"\r\n\t\t\t{\r\n\t\t\t\t\"AutoUpdateWindowEnabled\"\t\t\"0\"\r\n\
+                    \t\t\t}\r\n\t\t}\r\n\t}\r\n}\r\n";
+        let t = set_default_compat_tool(crlf, GE).unwrap();
+        balanced(&t);
+        assert!(t.contains("\"AutoUpdateWindowEnabled\"\t\t\"0\""));
+        let bom = format!("\u{feff}{crlf}");
+        let t = set_default_compat_tool(&bom, GE).unwrap();
+        assert!(t.starts_with('\u{feff}'), "the mark stays where it was");
+        balanced(&t);
+        assert_eq!(t.matches("InstallConfigStore").count(), 1);
+        shader_off(&disable_shader_precaching_in_text(&t).unwrap());
+    }
+
+    #[test]
+    fn fresh_steam_with_empty_or_missing_config_is_set_up() {
+        let h = Home::new();
+        let dir = ensure_steam_dir(&h.0).unwrap();
+        // A brand-new client has no config folder yet at all.
+        assert!(!dir.join("config").exists());
+        assert_eq!(disable_shader_precaching_for_home(&h.0), Ok(ShaderOutcome::Set));
+        assert!(!dir.join("config/config.vdf.nfua-backup").exists(), "nothing of the user's to back up");
+        shader_off(&fs::read_to_string(dir.join("config/config.vdf")).unwrap());
+
+        // An empty file (client stopped while writing it) is treated like a new one.
+        fs::write(dir.join("config/config.vdf"), "").unwrap();
+        fs::remove_file(dir.join("config/config.vdf.nfua-backup")).ok();
+        assert_eq!(apply_default(&h.0, GE, false), Ok(DefaultOutcome::Set));
+        balanced(&fs::read_to_string(dir.join("config/config.vdf")).unwrap());
+    }
+
+    #[test]
+    fn backup_keeps_the_users_own_settings_across_later_changes() {
+        let h = Home::new();
+        let dir = ensure_steam_dir(&h.0).unwrap();
+        fs::create_dir_all(dir.join("config")).unwrap();
+        let own = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\
+                   \t\t\t\t\"SteamDefaultDialog\"\t\t\"#app_games\"\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let cfg = dir.join("config/config.vdf");
+        fs::write(&cfg, own).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(disable_shader_precaching_for_home(&h.0), Ok(ShaderOutcome::Set));
+        assert_eq!(apply_default(&h.0, GE, false), Ok(DefaultOutcome::Set));
+        assert_eq!(apply_default(&h.0, "GE-Proton10-5", false), Ok(DefaultOutcome::Set));
+        assert_eq!(fs::read_to_string(dir.join("config/config.vdf.nfua-backup")).unwrap(), own);
+        let now = fs::read_to_string(&cfg).unwrap();
+        assert!(now.contains("\"SteamDefaultDialog\"\t\t\"#app_games\""));
+        assert!(now.contains("GE-Proton10-5"));
+        shader_off(&now);
+        assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    // ----------------------------------------------------------------------- Shader pre-caching
+
+    fn shader_value(t: &str, key: &str) -> Option<String> {
+        value_at(t, &SHADER_PATH, key).unwrap()
+    }
+
+    fn shader_off(t: &str) {
+        Vdf::parse(t).unwrap();
+        assert_eq!(shader_value(t, "DisableShaderCache").as_deref(), Some("1"));
+        assert_eq!(shader_value(t, "EnableShaderBackgroundProcessing").as_deref(), Some("0"));
+        assert_eq!(t.matches("\"DisableShaderCache\"").count(), 1);
+        assert_eq!(t.matches("\"EnableShaderBackgroundProcessing\"").count(), 1);
+        assert_eq!(t.matches("\"ShaderCacheManager\"").count(), 1);
+    }
+
+    #[test]
+    fn shader_fresh_file() {
+        let t = disable_shader_precaching_in_text("").unwrap();
+        assert_eq!(
+            t,
+            "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\
+             \t\t\t\t\"ShaderCacheManager\"\n\t\t\t\t{\n\
+             \t\t\t\t\t\"DisableShaderCache\"\t\t\"1\"\n\
+             \t\t\t\t\t\"EnableShaderBackgroundProcessing\"\t\t\"0\"\n\
+             \t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n"
+        );
+        shader_off(&t);
+        assert_eq!(disable_shader_precaching_in_text(&t).unwrap(), t, "idempotent");
+    }
+
+    #[test]
+    fn shader_block_added_next_to_compat_mapping() {
+        let old = set_default_compat_tool("", GE).unwrap();
+        let t = disable_shader_precaching_in_text(&old).unwrap();
+        shader_off(&t);
+        balanced(&t);
+        // Only lines were added: without them the file is the old one, byte for byte.
+        let i = t.find("\t\t\t\t\"ShaderCacheManager\"").unwrap();
+        let j = t[i..].find("\n\t\t\t\t}\n").unwrap() + i + "\n\t\t\t\t}\n".len();
+        assert_eq!(format!("{}{}", &t[..i], &t[j..]), old);
+        assert_eq!(disable_shader_precaching_in_text(&t).unwrap(), t, "idempotent");
+        // Both settings live side by side in either order.
+        assert_eq!(set_default_compat_tool(&t, GE).unwrap(), t);
+    }
+
+    #[test]
+    fn shader_keys_join_an_existing_block() {
+        let block = "\t\t\t\t\"ShaderCacheManager\"\n\t\t\t\t{\n\
+                     \t\t\t\t\t\"HasCurrentBucket\"\t\t\"1\"\n\
+                     \t\t\t\t\t\"CurrentBucketGPU\"\t\t\"abc123\"\n\
+                     \t\t\t\t}\n";
+        let old = format!(
+            "\"InstallConfigStore\"\n{{\n\t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\
+             {block}\t\t\t}}\n\t\t}}\n\t}}\n}}\n"
+        );
+        let t = disable_shader_precaching_in_text(&old).unwrap();
+        shader_off(&t);
+        assert_eq!(shader_value(&t, "HasCurrentBucket").as_deref(), Some("1"));
+        assert_eq!(shader_value(&t, "CurrentBucketGPU").as_deref(), Some("abc123"));
+        let added = "\t\t\t\t\t\"DisableShaderCache\"\t\t\"1\"\n\
+                     \t\t\t\t\t\"EnableShaderBackgroundProcessing\"\t\t\"0\"\n";
+        assert_eq!(t.replacen(added, "", 1), old, "only the two lines were added");
+        assert_eq!(disable_shader_precaching_in_text(&t).unwrap(), t, "idempotent");
+
+        // Background processing set on its own keeps its value; only the switch is added.
+        let own_bg = old.replace("\"HasCurrentBucket\"", "\"EnableShaderBackgroundProcessing\"");
+        let t = disable_shader_precaching_in_text(&own_bg).unwrap();
+        assert_eq!(shader_value(&t, "DisableShaderCache").as_deref(), Some("1"));
+        assert_eq!(shader_value(&t, "EnableShaderBackgroundProcessing").as_deref(), Some("1"));
+        assert_eq!(t.matches("EnableShaderBackgroundProcessing").count(), 1);
+    }
+
+    #[test]
+    fn shader_own_choice_is_kept() {
+        let own = disable_shader_precaching_in_text("").unwrap().replace(
+            "\t\t\t\t\t\"DisableShaderCache\"\t\t\"1\"\n\t\t\t\t\t\"EnableShaderBackgroundProcessing\"\t\t\"0\"\n",
+            "\t\t\t\t\t\"disableshadercache\"\t\t\"0\"\n",
+        );
+        assert_eq!(disable_shader_precaching_in_text(&own).unwrap(), own, "case-blind, untouched");
+        for bad in ["\"InstallConfigStore\"\n{\n", "\"Other\" { }", "{ }"] {
+            assert!(disable_shader_precaching_in_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shader_setting_written_to_every_steam_folder() {
+        let h = Home::new();
+        assert_eq!(disable_shader_precaching_for_home(&h.0), Ok(ShaderOutcome::NoSteam));
+        assert!(!h.0.join(".local").exists(), "no phantom Steam folder");
+
+        // A freshly set-up Steam gets a new file; a second one keeps its other settings.
+        let dir = ensure_steam_dir(&h.0).unwrap();
+        let other = h.0.join(".local/share/Steam");
+        fs::create_dir_all(other.join("config")).unwrap();
+        let mapped = set_default_compat_tool("", GE).unwrap();
+        fs::write(other.join("config/config.vdf"), &mapped).unwrap();
+        assert_eq!(disable_shader_precaching_for_home(&h.0), Ok(ShaderOutcome::Set));
+        let fresh = fs::read_to_string(dir.join("config/config.vdf")).unwrap();
+        shader_off(&fresh);
+        let merged = fs::read_to_string(other.join("config/config.vdf")).unwrap();
+        shader_off(&merged);
+        balanced(&merged);
+        assert_eq!(fs::read_to_string(other.join("config/config.vdf.nfua-backup")).unwrap(), mapped);
+
+        // Running again changes nothing; GE-Proton after it keeps the shader setting.
+        assert_eq!(disable_shader_precaching_for_home(&h.0), Ok(ShaderOutcome::Set));
+        assert_eq!(fs::read_to_string(dir.join("config/config.vdf")).unwrap(), fresh);
+        assert_eq!(apply_default(&h.0, GE, false), Ok(DefaultOutcome::Set));
+        let both = fs::read_to_string(dir.join("config/config.vdf")).unwrap();
+        shader_off(&both);
+        balanced(&both);
+
+        // A damaged file is refused and stays as it is.
+        fs::write(dir.join("config/config.vdf"), "\"InstallConfigStore\" {").unwrap();
+        assert!(disable_shader_precaching_for_home(&h.0).is_err());
+        assert_eq!(fs::read_to_string(dir.join("config/config.vdf")).unwrap(), "\"InstallConfigStore\" {");
     }
 }

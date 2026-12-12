@@ -13,6 +13,7 @@ mod touchpad;
 mod wire;
 
 use nfua_common_rs::cli::{self, OK, REFUSED, USAGE};
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::paths;
 use nfua_common_rs::theme::{self, ThemeTarget};
@@ -23,7 +24,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE_LINE: &str = "usage: nfua-osd-rs volume up|down|mute|N | brightness N|up|down [--device ID] [--no-show] | airplane key|toggle|on|off|status [--json] | media prev|play|next|stop|pause | touchpad toggle|on|off|status [--json] | --get-brightness [--json] [--ddc] | screen-off [--dry-run] | nightlight on|off|toggle|status [--json]|--daemon|--quit|--restore | text TEXT [--sub T] [--icon I] [--ms N] | --status | --get K | --set K=V | --keys [--json] | --daemon [--show LINE] | --quit | --restart";
+const USAGE_LINE: &str = "usage: nfua-osd-rs volume up|down|mute|N | brightness N|up|down [--device ID] [--no-show] | kbd-brightness N|up|down [--device ID] [--no-show] | airplane key|toggle|on|off|status [--json] | media prev|play|next|stop|pause | touchpad toggle|on|off|status [--json] | --get-brightness [--json] [--ddc] | screen-off [--dry-run] | nightlight on|off|toggle|status [--json]|--daemon|--quit|--restore | text TEXT [--sub T] [--icon I] [--ms N] | --status | --get K | --set K=V | --keys [--json] | --daemon [--show LINE] | --quit | --restart";
 const TEXT_USAGE: &str =
     "usage: nfua-osd-rs text TEXT [--sub TEXT] [--icon NAME|/path.png] [--ms N (200..60000)]";
 
@@ -158,6 +159,44 @@ fn show_state(title: &str, slot: &str) -> i32 {
     send_show(&format!("TEXT {payload}"))
 }
 
+fn airplane_osd_title(on: bool) -> String {
+    if i18n::current_locale() == "en" {
+        if on {
+            "Airplane mode on".into()
+        } else {
+            "Airplane mode off".into()
+        }
+    } else if on {
+        let on_txt = i18n::tr("Airplane mode is on");
+        if on_txt != "Airplane mode is on" {
+            on_txt.to_string()
+        } else {
+            format!("{} ({})", i18n::tr("Airplane mode"), i18n::tr("On"))
+        }
+    } else {
+        format!("{} ({})", i18n::tr("Airplane mode"), i18n::tr("Off"))
+    }
+}
+
+fn touchpad_osd_title(on: bool) -> String {
+    if i18n::current_locale() == "en" {
+        if on {
+            "Touchpad on".into()
+        } else {
+            "Touchpad off".into()
+        }
+    } else if on {
+        let on_txt = i18n::tr("Touchpad enabled");
+        if on_txt != "Touchpad enabled" {
+            on_txt.to_string()
+        } else {
+            format!("{} ({})", i18n::tr("Touchpad"), i18n::tr("On"))
+        }
+    } else {
+        format!("{} ({})", i18n::tr("Touchpad"), i18n::tr("Off"))
+    }
+}
+
 fn guard_automation(what: &str) -> Option<i32> {
     if paths::in_automation() && !paths::in_test() {
         eprintln!(
@@ -194,7 +233,7 @@ fn cmd_volume(action: &str) -> i32 {
             );
             if s.enabled {
                 let payload = json!({
-                    "title": "No audio output device",
+                    "title": i18n::tr("No audio output device"),
                     "sub": "",
                     "icon": "audio-volume-muted",
                     "ms": Value::Null,
@@ -300,19 +339,31 @@ fn cmd_brightness(args: &[String]) -> i32 {
         return send_show(&format!("brightness {target_n}"));
     };
 
+    let mut step_raw: Option<i64> = None;
     if is_step {
-        target_n = audio::next_level(dev.level, s.brightness_step, val == "up").clamp(0, 100);
+        if dev.kind == "internal" {
+            let mx = dev.max.unwrap_or(100);
+            let (nr, np) = backlight::step_raw_and_percent(dev.raw, mx, s.brightness_step, val == "up");
+            step_raw = Some(nr);
+            target_n = np;
+        } else {
+            target_n = audio::next_level(dev.level, s.brightness_step, val == "up").clamp(0, 100);
+        }
     }
     if dev.kind == "internal" {
         target_n = target_n.max(backlight::MIN_PERCENT);
     }
-    if target_n != dev.level || !is_step {
+    let changed = step_raw.map_or(target_n != dev.level, |r| r != dev.raw);
+    if changed || !is_step {
         if !brightness_write_allowed() {
             if let Some(rc) = guard_automation("brightness changes") {
                 return rc;
             }
         }
-        let (ok, detail) = backlight::set_level(&dev, target_n);
+        let (ok, detail) = match step_raw {
+            Some(r) => backlight::set_raw_level(&dev, r),
+            None => backlight::set_level(&dev, target_n),
+        };
         if !ok {
             eprintln!("{}: {detail}", wire::APP);
             return REFUSED;
@@ -322,6 +373,85 @@ fn cmd_brightness(args: &[String]) -> i32 {
         return OK;
     }
     send_show(&format!("brightness {target_n}"))
+}
+
+fn cmd_kbd_brightness(args: &[String]) -> i32 {
+    let mut value: Option<&str> = None;
+    let mut dev_id: Option<&str> = None;
+    let mut quiet = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--device" if i + 1 < args.len() => {
+                dev_id = Some(&args[i + 1]);
+                i += 2;
+            }
+            "--no-show" => {
+                quiet = true;
+                i += 1;
+            }
+            a if value.is_none() && !a.starts_with("--") => {
+                value = Some(a);
+                i += 1;
+            }
+            _ => {
+                eprintln!("{USAGE_LINE}");
+                return USAGE;
+            }
+        }
+    }
+    let Some(val) = value else {
+        eprintln!("{USAGE_LINE}");
+        return USAGE;
+    };
+    let kbds = backlight::kbd_backlights();
+    let dev = match dev_id {
+        Some(id) => kbds.into_iter().find(|k| k.id == id || k.name == id),
+        None => kbds.into_iter().next(),
+    };
+    let Some(dev) = dev else {
+        eprintln!("{}: no keyboard backlight (/sys/class/leds/*::kbd_backlight)", wire::APP);
+        return REFUSED;
+    };
+    let mx = dev.max.unwrap_or(1).max(1);
+    let (next_raw, next_pct) = match val {
+        "up" => backlight::step_kbd_raw_and_percent(dev.raw, mx, true),
+        "down" => backlight::step_kbd_raw_and_percent(dev.raw, mx, false),
+        _ => match val.parse::<i32>() {
+            Ok(n) if (0..=100).contains(&n) => {
+                let raw = ((f64::from(n) * (mx as f64)) / 100.0).round() as i64;
+                (raw.clamp(0, mx), backlight::to_percent(raw.clamp(0, mx), mx))
+            }
+            _ => {
+                eprintln!("{}: kbd-brightness wants a number 0..100, up or down", wire::APP);
+                return USAGE;
+            }
+        },
+    };
+    if next_raw != dev.raw || !matches!(val, "up" | "down") {
+        let has_stub = env::var("NFUA_OSD_SYSFS").map(|v| !v.is_empty()).unwrap_or(false)
+            && env::var("NFUA_OSD_LOGIND_BUS").map(|v| !v.is_empty()).unwrap_or(false);
+        if !has_stub {
+            if let Some(rc) = guard_automation("keyboard backlight changes") {
+                return rc;
+            }
+        }
+        let (ok, detail) = backlight::set_raw_level(&dev, next_raw);
+        if !ok {
+            eprintln!("{}: {detail}", wire::APP);
+            return REFUSED;
+        }
+    }
+    if quiet || !wire::OsdSettings::load().enabled {
+        return OK;
+    }
+    let payload = json!({
+        "title": format!("{} {next_pct}%", i18n::tr("Keyboard backlight")),
+        "sub": "",
+        "icon": "brightness",
+        "ms": Value::Null,
+    });
+    send_show(&format!("TEXT {payload}"))
 }
 
 fn cmd_get_brightness(args: &[String]) -> i32 {
@@ -681,10 +811,7 @@ fn cmd_airplane(args: &[String]) -> i32 {
     if how == "show" {
         let now = radios::settle(before);
         let word = if now { "on" } else { "off" };
-        show_state(
-            &format!("Airplane mode {word}"),
-            &format!("osd.airplane-{word}"),
-        );
+        show_state(&airplane_osd_title(now), &format!("osd.airplane-{word}"));
         return OK;
     }
 
@@ -699,10 +826,7 @@ fn cmd_airplane(args: &[String]) -> i32 {
     };
     let now = radios::set_mode(want).unwrap_or(before);
     let word = if now { "on" } else { "off" };
-    show_state(
-        &format!("Airplane mode {word}"),
-        &format!("osd.airplane-{word}"),
-    );
+    show_state(&airplane_osd_title(now), &format!("osd.airplane-{word}"));
     if now != want {
         eprintln!(
             "{}: airplane mode is still {word} (a radio refused: hardware switch?)",
@@ -784,10 +908,7 @@ fn cmd_touchpad(args: &[String]) -> i32 {
         after.iter().all(|p| p.enabled)
     };
     let word = if now { "on" } else { "off" };
-    show_state(
-        &format!("Touchpad {word}"),
-        &format!("osd.touchpad-{word}"),
-    );
+    show_state(&touchpad_osd_title(now), &format!("osd.touchpad-{word}"));
     if !ok {
         eprintln!("{}: touchpad: {detail}", wire::APP);
         return REFUSED;
@@ -833,7 +954,7 @@ fn cmd_media(args: &[String]) -> i32 {
             .trim_matches(|c| c == ' ' || c == '-')
             .to_string();
         let payload = json!({
-            "title": "Stopped",
+            "title": i18n::tr("Stopped"),
             "sub": sub,
             "icon": "",
             "ms": Value::Null,
@@ -966,10 +1087,12 @@ fn cmd_restart() -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     // `env::args()` panics on a non-UTF-8 argument; take them lossily so a bad byte gives a
     // usage error instead of an abort.
     let args: Vec<String> = env::args_os()
@@ -1005,6 +1128,7 @@ fn __nfua_orig_main() {
     let rc = match args[0].as_str() {
         "volume" if args.len() == 2 => cmd_volume(&args[1]),
         "brightness" if args.len() >= 2 => cmd_brightness(&args[1..]),
+        "kbd-brightness" if args.len() >= 2 => cmd_kbd_brightness(&args[1..]),
         "--get-brightness" => cmd_get_brightness(&args[1..]),
         "airplane" => cmd_airplane(&args[1..]),
         "touchpad" => cmd_touchpad(&args[1..]),
@@ -1055,6 +1179,10 @@ fn __nfua_orig_main() {
     std::process::exit(rc);
 }
 
+/// Every test in this crate that changes the process environment holds this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,5 +1222,33 @@ mod tests {
         assert_eq!(wire_request("volume 40 0"), "SHOW volume 40 0");
         assert_eq!(wire_request("KEY up"), "KEY up");
         assert_eq!(wire_request("TEXT {}"), "TEXT {}");
+    }
+
+    #[test]
+    fn test_osd_i18n_labels_en_and_uk() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+
+        i18n::set_active_locale("en").unwrap();
+        assert_eq!(airplane_osd_title(true), "Airplane mode on");
+        assert_eq!(airplane_osd_title(false), "Airplane mode off");
+        assert_eq!(touchpad_osd_title(true), "Touchpad on");
+        assert_eq!(touchpad_osd_title(false), "Touchpad off");
+        assert_eq!(i18n::tr("No audio output device"), "No audio output device");
+        assert_eq!(i18n::tr("Stopped"), "Stopped");
+
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(airplane_osd_title(true), "Режим польоту увімкнено");
+        assert_eq!(airplane_osd_title(false), "Режим польоту (Вимк.)");
+        assert_eq!(touchpad_osd_title(true), "Сенсорну панель увімкнено");
+        assert_eq!(touchpad_osd_title(false), "Сенсорна панель (Вимк.)");
+        assert_eq!(
+            i18n::tr("No audio output device"),
+            "Немає пристрою виведення звуку"
+        );
+        assert_eq!(i18n::tr("Stopped"), "Зупинено");
+
+        let _ = i18n::set_active_locale(&prev);
     }
 }

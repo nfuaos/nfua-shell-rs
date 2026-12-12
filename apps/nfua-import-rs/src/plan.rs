@@ -4,6 +4,7 @@ use crate::devices::Device;
 use crate::media::{self, Bundle, ScannedFile};
 use crate::settings::{self, Destinations, Settings};
 use crate::state::{self, State};
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -309,7 +310,7 @@ pub fn fmt_num_u64(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -325,6 +326,7 @@ pub fn fmt_num_f64(v: f64) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn plural(n: usize, one: &str, many: Option<&str>) -> String {
     if n == 1 {
         format!("{} {one}", fmt_num_u64(n as u64))
@@ -445,6 +447,210 @@ pub fn gap_text(v: f64) -> String {
     }
 }
 
+pub fn uk_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let m100 = n % 100;
+    let m10 = n % 10;
+    if m10 == 1 && m100 != 11 {
+        one
+    } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+        few
+    } else {
+        many
+    }
+}
+
+pub fn plural_uk(n: usize, one: &'static str, few: &'static str, many: &'static str) -> String {
+    format!("{} {}", fmt_num_u64(n as u64), uk_plural(n, one, few, many))
+}
+
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
+    } else {
+        translated
+    }
+}
+
+pub fn fmt_size_ui(bytes: u64) -> String {
+    let loc = i18n::current_locale();
+    if loc == "en" {
+        return fmt_size(bytes);
+    }
+    if bytes < 1024 {
+        if loc == "uk" {
+            return format!(
+                "{bytes} {}",
+                uk_plural(bytes as usize, "байт", "байти", "байтів")
+            );
+        }
+        return if bytes == 1 {
+            tr_tpl("1 byte", "1 байт").to_string()
+        } else {
+            tr_tpl("{0} bytes", "{0} байтів").replace("{0}", &bytes.to_string())
+        };
+    }
+    let units = [
+        tr_tpl("KB", "КБ"),
+        tr_tpl("MB", "МБ"),
+        tr_tpl("GB", "ГБ"),
+        tr_tpl("TB", "ТБ"),
+    ];
+    let mut val = bytes as f64 / 1024.0;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx + 1 < units.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val < 10.0 {
+        format!("{val:.2} {}", units[idx])
+    } else if val < 100.0 {
+        format!("{val:.1} {}", units[idx])
+    } else {
+        format!("{:.0} {}", val, units[idx])
+    }
+}
+
+const MONTHS_UK_GEN: &[&str] = &[
+    "січня",
+    "лютого",
+    "березня",
+    "квітня",
+    "травня",
+    "червня",
+    "липня",
+    "серпня",
+    "вересня",
+    "жовтня",
+    "листопада",
+    "грудня",
+];
+
+pub fn fmt_date_ui(ts: f64, long: bool) -> String {
+    let loc = i18n::current_locale();
+    if loc == "en" {
+        return fmt_date(ts, long);
+    }
+    let tm = local_tm(ts);
+    let y = tm.tm_year + 1900;
+    let m = (tm.tm_mon as usize).min(11);
+    let d = tm.tm_mday;
+    if loc == "uk" {
+        if long {
+            let wd = (tm.tm_wday as usize).min(6);
+            format!("{}, {d} {} {y}", i18n::tr(WEEKDAYS[wd]), MONTHS_UK_GEN[m])
+        } else {
+            format!("{d} {} {y}", i18n::tr(MONTHS_SHORT[m]).to_lowercase())
+        }
+    } else if long {
+        let wd = (tm.tm_wday as usize).min(6);
+        format!(
+            "{}, {} {}, {}",
+            i18n::tr(WEEKDAYS[wd]),
+            i18n::tr(MONTHS[m]),
+            d,
+            y
+        )
+    } else {
+        format!("{} {}, {}", i18n::tr(MONTHS_SHORT[m]), d, y)
+    }
+}
+
+pub fn fmt_time_ui(ts: f64) -> String {
+    if i18n::current_locale() == "en" {
+        return fmt_time(ts);
+    }
+    let tm = local_tm(ts);
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+pub fn fmt_datetime_ui(ts: f64) -> String {
+    if i18n::current_locale() == "en" {
+        return fmt_datetime(ts);
+    }
+    format!("{}, {}", fmt_date_ui(ts, false), fmt_time_ui(ts))
+}
+
+pub fn group_heading_ui(g: &Group) -> String {
+    if i18n::current_locale() == "en" {
+        return group_heading(g);
+    }
+    if local_ymd(g.start) == local_ymd(g.end) {
+        if g.end - g.start >= 60.0 {
+            format!(
+                "{}, {} – {}",
+                fmt_date_ui(g.start, true),
+                fmt_time_ui(g.start),
+                fmt_time_ui(g.end)
+            )
+        } else {
+            format!("{}, {}", fmt_date_ui(g.start, true), fmt_time_ui(g.start))
+        }
+    } else {
+        format!(
+            "{} – {}",
+            fmt_date_ui(g.start, false),
+            fmt_date_ui(g.end, false)
+        )
+    }
+}
+
+pub fn gap_text_ui(v: f64) -> String {
+    let loc = i18n::current_locale();
+    if loc == "en" {
+        return gap_text(v);
+    }
+    if v <= 0.0 {
+        return i18n::tr("one group per day").to_string();
+    }
+    if (v - 1.0).abs() < 1e-9 {
+        return i18n::tr("new group after 1 hour").to_string();
+    }
+    if loc == "uk" {
+        if v < 1.0 {
+            let mins = (v * 60.0).round() as usize;
+            return format!(
+                "нова група через {}",
+                plural_uk(mins, "хвилину", "хвилини", "хвилин")
+            );
+        }
+        if v >= 48.0 && (v % 24.0).abs() < 1e-9 {
+            let days = (v / 24.0).round() as usize;
+            return format!("нова група через {}", plural_uk(days, "день", "дні", "днів"));
+        }
+        if (v - v.trunc()).abs() < 1e-9 && v >= 0.0 {
+            let h = v.round() as usize;
+            return format!(
+                "нова група через {}",
+                plural_uk(h, "годину", "години", "годин")
+            );
+        }
+        return format!("нова група через {} години", fmt_num_f64(v));
+    }
+    if v < 1.0 {
+        let mins = (v * 60.0).round() as usize;
+        return if mins == 1 {
+            tr_tpl("new group after 1 minute", "нова група через 1 хвилину").to_string()
+        } else {
+            tr_tpl("new group after {0} minutes", "нова група через {0} хвилин")
+                .replace("{0}", &fmt_num_u64(mins as u64))
+        };
+    }
+    if v >= 48.0 && (v % 24.0).abs() < 1e-9 {
+        let days = (v / 24.0).round() as usize;
+        return tr_tpl("new group after {0} days", "нова група через {0} днів")
+            .replace("{0}", &fmt_num_u64(days as u64));
+    }
+    if (v - v.trunc()).abs() < 1e-9 && v >= 0.0 {
+        let h = v.round() as usize;
+        return tr_tpl("new group after {0} hours", "нова група через {0} годин")
+            .replace("{0}", &fmt_num_u64(h as u64));
+    }
+    tr_tpl("new group after {0} hours", "нова група через {0} години")
+        .replace("{0}", &fmt_num_f64(v))
+}
+
 pub fn gap_step_for(hours: f64) -> usize {
     if hours <= 0.0 {
         return GAPS.len() - 1;
@@ -513,5 +719,16 @@ mod tests {
         }
         // A pattern that collapses to nothing still yields the dated folder.
         assert_eq!(folder_name("../..//", ts, ""), "2026-11-20");
+    }
+
+    #[test]
+    fn uk_plural_follows_three_form_agreement() {
+        assert_eq!(plural_uk(0, "елемент", "елементи", "елементів"), "0 елементів");
+        assert_eq!(plural_uk(1, "елемент", "елементи", "елементів"), "1 елемент");
+        assert_eq!(plural_uk(2, "елемент", "елементи", "елементів"), "2 елементи");
+        assert_eq!(plural_uk(5, "елемент", "елементи", "елементів"), "5 елементів");
+        assert_eq!(plural_uk(11, "елемент", "елементи", "елементів"), "11 елементів");
+        assert_eq!(plural_uk(21, "елемент", "елементи", "елементів"), "21 елемент");
+        assert_eq!(plural_uk(24, "елемент", "елементи", "елементів"), "24 елементи");
     }
 }

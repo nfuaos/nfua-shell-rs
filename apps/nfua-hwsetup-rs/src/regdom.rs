@@ -112,7 +112,7 @@ pub fn territory(locale: Option<&str>) -> Option<String> {
 }
 
 pub fn read_locale(root: &str) -> BTreeMap<String, String> {
-    for rel in ["etc/default/locale", "etc/locale.conf"] {
+    for rel in ["etc/locale.conf", "etc/default/locale"] {
         if let Some(text) = read_utf8(&at(root, rel)) {
             let mut out = BTreeMap::new();
             for line in text.lines() {

@@ -286,9 +286,24 @@ impl XvfbGuard {
 
 impl Drop for XvfbGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_child(&mut self.child);
     }
+}
+
+/// SIGTERM first (Xvfb then removes its lock and socket), SIGKILL only if it lingers.
+fn stop_child(ch: &mut Child) {
+    if ch.try_wait().ok().flatten().is_none() {
+        // SAFETY: our own child's PID, still unreaped, so it cannot have been reused.
+        unsafe {
+            libc::kill(ch.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < dl && ch.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    let _ = ch.kill();
+    let _ = ch.wait();
 }
 
 struct ChildGuard(Option<Child>);

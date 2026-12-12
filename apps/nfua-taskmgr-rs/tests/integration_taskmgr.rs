@@ -32,6 +32,9 @@ impl XvfbGuard {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("home/.config/nfua/shell")).unwrap();
         fs::create_dir_all(tmp.join("rt")).unwrap();
+        // A runtime dir must be private, or the app falls back to the shared one and every
+        // test instance meets the same single-instance lock.
+        fs::set_permissions(tmp.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::write(
             tmp.join("home/.config/nfua/shell/theme.json"),
             r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
@@ -721,13 +724,13 @@ fn test_hw_polish_kernel_graph_summary_menubar_flyover_and_tray_sni() {
     let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
     let root = conn.setup().roots[screen_num].root;
 
-    // 1. Default always_on_top == true + PERCORE 1 + KERNEL_TIMES 1
+    // 1. Default always_on_top == false (on-top is opt-in since beta 3.2) + PERCORE 1 + KERNEL_TIMES 1
     assert_eq!(ask(&sock, "PERF cpu"), "OK");
     assert_eq!(ask(&sock, "PERCORE 1"), "OK");
     assert_eq!(ask(&sock, "KERNEL_TIMES 1"), "OK");
     std::thread::sleep(Duration::from_millis(120));
     let st = status_json(&sock);
-    assert_eq!(st["always_on_top"], true, "default always_on_top must be true");
+    assert_eq!(st["always_on_top"], false, "default always_on_top must be off (opt-in)");
     assert_eq!(st["cpu_per_core"], true);
     assert_eq!(st["show_kernel_times"], true);
     assert!(st["rects"]["perf_graph"].is_array(), "missing perf_graph hit rect");
@@ -1017,6 +1020,8 @@ fn test_column_resizing_all_tabs_drag_autofit_cursor_menu_and_state_json() {
         .join("bench/out/taskmgr_cols");
     fs::create_dir_all(&proof_dir).unwrap();
     let proof_png = proof_dir.join("shot_resized_cols.png");
+    // The app never overwrites a shot; drop the proof from the previous run first.
+    let _ = fs::remove_file(&proof_png);
     assert_eq!(ask(&sock, &format!("SHOT {}", proof_png.display())), "OK");
     assert_eq!(ask(&sock, "PING"), "PONG");
     assert!(

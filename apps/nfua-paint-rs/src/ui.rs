@@ -2,8 +2,11 @@
 //! collapsible Layers panel, native Help/About/Unsaved modals, wheel burst coalescing,
 //! interactive widgets, and live canvas tool overlays matching `nfua-paint`.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::time::Instant;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -59,6 +62,93 @@ pub const COLORBAR_H: i32 = 46;
 pub const STATUSBAR_H: i32 = 26;
 
 pub const MENU_TITLES: [&str; 6] = ["File", "Edit", "Image", "View", "Tools", "Help"];
+
+fn display_layer_name(raw: &str) -> Cow<'_, str> {
+    if raw == "Background" {
+        return Cow::Borrowed(i18n::tr("Background"));
+    }
+    if raw == "Pasted Image" {
+        return Cow::Borrowed(i18n::tr("Pasted Image"));
+    }
+    if raw == "Highlights" {
+        return Cow::Borrowed(i18n::tr("Highlights"));
+    }
+    if let Some(stem) = raw.strip_suffix(" copy") {
+        return Cow::Owned(format!("{} ({})", display_layer_name(stem), i18n::tr("Copy")));
+    }
+    if let Some(rest) = raw.strip_prefix("Layer ") {
+        return Cow::Owned(format!("{}{rest}", i18n::tr("Layer ")));
+    }
+    i18n::tr_dyn(raw)
+}
+
+fn wrap_lines(
+    text: &mut TextEngine,
+    s: &str,
+    max_w: i32,
+    px: f32,
+    scale: f32,
+    role: FontRole,
+) -> Vec<String> {
+    if max_w <= 8 || text.measure_width(s, px, scale, role) <= max_w {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && text.measure_width(&cand, px, scale, role) > max_w {
+            out.push(cur);
+            cur = word.to_string();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(s.to_string());
+    }
+    out
+}
+
+fn shortcut_key_label(k: &str) -> Cow<'static, str> {
+    match k {
+        "Mouse wheel"
+        | "Ctrl+wheel"
+        | "Shift+wheel"
+        | "Wheel / Ctrl+Wheel"
+        | "Space+drag / Middle"
+        | "Drag handle / edge"
+        | "Arrows / Shift+arrows"
+        | "Up / Down arrows"
+        | "Enter / Esc"
+        | "Layers panel + / Trash"
+        | "Merge Down / Flatten"
+        | "Eye icon / Opacity"
+        | "Right mouse button" => Cow::Borrowed(i18n::tr(match k {
+            "Mouse wheel" => "Mouse wheel",
+            "Ctrl+wheel" => "Ctrl+wheel",
+            "Shift+wheel" => "Shift+wheel",
+            "Wheel / Ctrl+Wheel" => "Wheel / Ctrl+Wheel",
+            "Space+drag / Middle" => "Space+drag / Middle",
+            "Drag handle / edge" => "Drag handle / edge",
+            "Arrows / Shift+arrows" => "Arrows / Shift+arrows",
+            "Up / Down arrows" => "Up / Down arrows",
+            "Enter / Esc" => "Enter / Esc",
+            "Layers panel + / Trash" => "Layers panel + / Trash",
+            "Merge Down / Flatten" => "Merge Down / Flatten",
+            "Eye icon / Opacity" => "Eye icon / Opacity",
+            _ => "Right mouse button",
+        })),
+        _ => Cow::Owned(k.to_string()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelKind {
@@ -538,8 +628,7 @@ impl Viewport {
         let mut z = ZOOM_PRESETS
             .iter()
             .copied()
-            .filter(|&p| p <= raw * 1.0001)
-            .last()
+            .rfind(|&p| p <= raw * 1.0001)
             .unwrap_or(ZOOM_PRESETS[0]);
         if let Some(c) = cap {
             z = z.min(c);
@@ -714,6 +803,8 @@ pub struct RenderState<'a> {
     pub view: &'a Viewport,
     pub active_tool: ToolKind,
     pub hover_action: Option<&'a HitAction>,
+    /// Modal control held down by a left press (drawn pressed while the pointer is on it).
+    pub pressed_action: Option<&'a HitAction>,
     pub cursor_win: Option<(i32, i32)>,
     pub cursor_img: Option<(i32, i32)>,
     pub status_note: &'a str,
@@ -739,6 +830,16 @@ pub struct FrameLayout {
     pub layers_sb: Option<VScrollbar>,
     pub canvas_hsb: Option<HScrollbar>,
     pub canvas_vsb: Option<VScrollbar>,
+}
+
+/// The modal control drawn pressed: the armed one, only while the pointer is still on it.
+pub(crate) fn pressed_modal_hit<'h>(
+    modal_hits: &'h [HitBox],
+    pressed: Option<&HitAction>,
+    cursor: Option<(i32, i32)>,
+) -> Option<&'h HitBox> {
+    let (pressed, (cx, cy)) = (pressed?, cursor?);
+    modal_hits.iter().rev().find(|h| h.contains(cx, cy)).filter(|h| &h.action == pressed)
 }
 
 /// Draw the ENTIRE 1:1 NFUA Paint window into `surf` atomically (single buffer, zero flicker!).
@@ -779,7 +880,8 @@ pub fn render_frame(
     // -----------------------------------------------------------------------
     surf.fill_rect(0, 0, w, menubar_h, pal.title);
     let mut mx = s(4);
-    for (idx, title) in MENU_TITLES.iter().enumerate() {
+    for (idx, title_key) in MENU_TITLES.iter().enumerate() {
+        let title = i18n::tr(title_key);
         let tw = text.measure_width(title, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
         let pad_x = s(11);
         let bw = tw + pad_x * 2;
@@ -901,9 +1003,9 @@ pub fn render_frame(
 
     // Right-aligned "Layers" toggle button
     let layers_lbl = if st.canvas.layers.len() > 1 {
-        format!("Layers ({})", st.canvas.layers.len())
+        format!("{} ({})", i18n::tr("Layers"), st.canvas.layers.len())
     } else {
-        "Layers".to_string()
+        i18n::tr("Layers").to_string()
     };
     let l_tw = text.measure_width(&layers_lbl, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
     let l_bw = l_tw + s(32);
@@ -1034,6 +1136,7 @@ pub fn render_frame(
             st.active_tool,
             ToolKind::Text | ToolKind::Fill | ToolKind::Blur | ToolKind::Pixelate
         );
+        let mut lbl_buf = String::with_capacity(12);
         for &val in st.active_tool.box_presets() {
             if ry + row_h > ob_y + ob_h - s(2) {
                 break;
@@ -1045,14 +1148,15 @@ pub fn render_frame(
             let fg = if sel { contrast_ink(pal.accent) } else { pal.text };
             if is_label_kind {
                 let unit = if st.active_tool == ToolKind::Fill { " %" } else { " px" };
-                let lbl = format!("{val}{unit}");
-                let tw = text.measure_width(&lbl, SMALL_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
+                lbl_buf.clear();
+                let _ = write!(lbl_buf, "{val}{unit}");
+                let tw = text.measure_width(&lbl_buf, SMALL_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     rx + (rw - tw) / 2,
                     center_y8(ry, row_h),
                     rx + rw,
-                    &lbl,
+                    &lbl_buf,
                     SMALL_FONT_LOGICAL_PX,
                     st.scale,
                     FontRole::UiRegular,
@@ -1140,7 +1244,7 @@ pub fn render_frame(
     }
 
     // "Edit colours..." button
-    let ec_lbl = "Edit colours...";
+    let ec_lbl = i18n::tr("Edit colours...");
     let ec_x = cbox_x + s(52 + 14 * 18 + 8);
     let ec_h = s(30);
     let ec_y = cb_y + (colorbar_h - ec_h) / 2;
@@ -1164,7 +1268,7 @@ pub fn render_frame(
     // Active layer indicator pill on right side of colour bar when multi-layer
     if st.canvas.layers.len() > 1 {
         let al = st.canvas.active_layer_ref();
-        let linfo = format!("Active layer: {} ({}/{})", al.name, st.canvas.active_layer + 1, st.canvas.layers.len());
+        let linfo = format!("{}: {} ({}/{})", i18n::tr("Layers"), display_layer_name(&al.name), st.canvas.active_layer + 1, st.canvas.layers.len());
         let ltw = text.measure_width(&linfo, SMALL_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
         let lx = w - ltw - s(14);
         if lx > ec_x + ec_w + s(12) {
@@ -1201,20 +1305,21 @@ pub fn render_frame(
         let zlbl_x = minus_x - zlbl_w - s(4);
         let right_edge = zlbl_x - s(4);
 
-        let pos_text = st.cursor_img.map(|(x, y)| format!("{x}, {y} px")).unwrap_or_default();
+        let px_unit = i18n::tr("px");
+        let pos_text = st.cursor_img.map(|(x, y)| format!("{x}, {y} {px_unit}")).unwrap_or_default();
         let sel_text = if let Some(c) = st.crop {
-            format!("{} × {} px", c.rect.width(), c.rect.height())
+            format!("{} × {} {px_unit}", c.rect.width(), c.rect.height())
         } else if let Some(ref fp) = st.select.floating {
-            format!("{} × {} px", fp.w, fp.h)
+            format!("{} × {} {px_unit}", fp.w, fp.h)
         } else if let Some(r) = st.select.rect {
-            if !r.is_empty() { format!("{} × {} px", r.width(), r.height()) } else { String::new() }
+            if !r.is_empty() { format!("{} × {} {px_unit}", r.width(), r.height()) } else { String::new() }
         } else {
             String::new()
         };
         let size_text = if let Some((pw, ph)) = st.canvas_resize_preview {
-            format!("{pw} × {ph} px")
+            format!("{pw} × {ph} {px_unit}")
         } else {
-            format!("{} × {} px", st.canvas.w, st.canvas.h)
+            format!("{} × {} {px_unit}", st.canvas.w, st.canvas.h)
         };
         let file_text = st.canvas.file_size.map(human_bytes).unwrap_or_default();
 
@@ -1363,6 +1468,7 @@ pub fn render_frame(
     // 9. Active Native X11 Modal (ColorPicker / Shortcuts / About / UnsavedConfirm)
     // -----------------------------------------------------------------------
     if let Some(modal) = st.modal {
+        let modal_hits_from = hits.len();
         match modal {
             ActiveModal::ColorPicker(m) => render_color_modal(surf, text, m, pal, st.scale, &mut hits),
             ActiveModal::Resize(m) => render_resize_modal(surf, text, m, pal, st.scale, st.hover_action, &mut hits),
@@ -1380,6 +1486,9 @@ pub fn render_frame(
                     .unwrap_or("Untitled");
                 render_unsaved_modal(surf, text, doc_name, pal, st.scale, st.hover_action, &mut hits);
             }
+        }
+        if let Some(hb) = pressed_modal_hit(&hits[modal_hits_from..], st.pressed_action, st.cursor_win) {
+            surf.blend_rect(hb.x, hb.y, hb.w, hb.h, (0, 0, 0), 48);
         }
     }
 
@@ -1425,7 +1534,7 @@ fn render_layers_panel(
         px + s(10),
         cy9(py, hdr_h),
         px + pw - s(30),
-        &format!("Layers ({})", st.canvas.layers.len()),
+        &format!("{} ({})", i18n::tr("Layers"), st.canvas.layers.len()),
         UI_FONT_LOGICAL_PX,
         st.scale,
         FontRole::UiBold,
@@ -1445,19 +1554,19 @@ fn render_layers_panel(
     let op_h = s(38);
     let active_layer = st.canvas.active_layer_ref();
     let op_pct = ((active_layer.opacity as u32 * 100 + 127) / 255) as i32;
+    let pct_str = format!("{op_pct}%");
+    let pct_w = text.measure_width(&pct_str, SMALL_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         px + s(10),
         op_y + s(6) + asc8,
-        px + pw - s(50),
-        "Opacity",
+        px + pw - s(14) - pct_w,
+        i18n::tr("Opacity"),
         SMALL_FONT_LOGICAL_PX,
         st.scale,
         FontRole::UiRegular,
         pal.dim,
     );
-    let pct_str = format!("{op_pct}%");
-    let pct_w = text.measure_width(&pct_str, SMALL_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         px + pw - s(10) - pct_w,
@@ -1519,8 +1628,8 @@ fn render_layers_panel(
     let fbh = s(24);
     let fby = foot_y + (foot_h - fbh) / 2;
     for (i, (lbl, en, act)) in [
-        ("Duplicate", true, HitAction::LayerDuplicate),
-        ("Flatten", n_layers > 1, HitAction::LayerFlatten),
+        (i18n::tr("Duplicate"), true, HitAction::LayerDuplicate),
+        (i18n::tr("Flatten"), n_layers > 1, HitAction::LayerFlatten),
     ]
     .into_iter()
     .enumerate()
@@ -1623,12 +1732,13 @@ fn render_layers_panel(
             let max_tx = px + pw - s(6);
             let role = if is_active { FontRole::UiBold } else { FontRole::UiRegular };
             let name_col = if layer.visible { pal.text } else { pal.dim };
-            surf.draw_text(text, tx, y + s(7) + asc9, max_tx, &layer.name, UI_FONT_LOGICAL_PX, st.scale, role, name_col);
+            let dname = display_layer_name(&layer.name);
+            surf.draw_text(text, tx, y + s(7) + asc9, max_tx, &dname, UI_FONT_LOGICAL_PX, st.scale, role, name_col);
             let pct = ((layer.opacity as u32 * 100 + 127) / 255) as i32;
             let sub = if layer.visible {
                 format!("{pct}%")
             } else {
-                format!("Hidden · {pct}%")
+                format!("{} · {pct}%", i18n::tr("Hidden"))
             };
             surf.draw_text(
                 text,
@@ -1867,19 +1977,26 @@ fn render_options_bar(
         | ToolKind::Arrow
         | ToolKind::Rect
         | ToolKind::Ellipse => {
-            draw_dim(surf, text, &mut x, "Size");
+            draw_dim(surf, text, &mut x, i18n::tr("Size"));
+            let px_u = i18n::tr("px");
             let val_txt = if let Some(ed) = st.spin_editing {
                 format!("{ed}_")
             } else {
-                format!("{} px", st.cfg.opts.size_for(st.active_tool))
+                format!("{} {px_u}", st.cfg.opts.size_for(st.active_tool))
             };
             draw_spin(surf, text, hits, &mut x, &val_txt, 64, st.spin_editing.is_some(), HitAction::SpinSize);
 
             if matches!(st.active_tool, ToolKind::Rect | ToolKind::Ellipse) {
                 x += s(8);
-                draw_dim(surf, text, &mut x, "Style");
+                draw_dim(surf, text, &mut x, i18n::tr("Style"));
                 let mode = st.cfg.opts.shape_mode_for(st.active_tool);
-                let bw = s(148);
+                let bw = [ShapeMode::Outline, ShapeMode::Both, ShapeMode::Fill]
+                    .into_iter()
+                    .map(|m| text.measure_width(m.label(), UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    .max(s(120))
+                    + s(26);
                 let bh = s(22);
                 let by = oy + (oh - bh) / 2;
                 if x + bw <= max_x {
@@ -1893,31 +2010,31 @@ fn render_options_bar(
             }
             if matches!(st.active_tool, ToolKind::Line | ToolKind::Arrow | ToolKind::Rect | ToolKind::Ellipse) {
                 x += s(4);
-                draw_checkbox(surf, text, hits, &mut x, "Smooth edges", st.cfg.opts.smooth_for(st.active_tool), HitAction::ToggleSmooth);
+                draw_checkbox(surf, text, hits, &mut x, i18n::tr("Smooth edges"), st.cfg.opts.smooth_for(st.active_tool), HitAction::ToggleSmooth);
                 let hint = if matches!(st.active_tool, ToolKind::Line | ToolKind::Arrow) {
-                    "Shift: 45° steps"
+                    i18n::tr("Shift: 45° steps")
                 } else {
-                    "Shift: square / circle, Alt: from the centre"
+                    i18n::tr("Shift: square / circle, Alt: from the centre")
                 };
                 draw_dim(surf, text, &mut x, hint);
             } else if st.active_tool == ToolKind::Highlighter {
                 x += s(8);
-                draw_dim(surf, text, &mut x, "Marks over text without hiding it; one stroke never darkens itself.");
+                draw_dim(surf, text, &mut x, i18n::tr("Marks over text without hiding it; one stroke never darkens itself."));
             } else if matches!(st.active_tool, ToolKind::Pencil | ToolKind::Brush) {
                 x += s(8);
-                draw_dim(surf, text, &mut x, "Right button: colour 2.  Shift: straight horizontal / vertical.");
+                draw_dim(surf, text, &mut x, i18n::tr("Right button: colour 2.  Shift: straight horizontal / vertical."));
             } else if st.active_tool == ToolKind::Eraser {
                 x += s(8);
                 let hint = if st.canvas.active_layer > 0 {
-                    "Erases to transparent on this layer."
+                    i18n::tr("Erases to transparent on this layer.")
                 } else {
-                    "Paints colour 2 on Background."
+                    i18n::tr("Paints colour 2 on Background.")
                 };
                 draw_dim(surf, text, &mut x, hint);
             }
         }
         ToolKind::Fill => {
-            draw_dim(surf, text, &mut x, "Tolerance");
+            draw_dim(surf, text, &mut x, i18n::tr("Tolerance"));
             let val_txt = if let Some(ed) = st.spin_editing {
                 format!("{ed}_")
             } else {
@@ -1926,54 +2043,56 @@ fn render_options_bar(
             draw_spin(surf, text, hits, &mut x, &val_txt, 64, st.spin_editing.is_some(), HitAction::SpinSize);
         }
         ToolKind::Picker => {
-            draw_dim(surf, text, &mut x, "Left click: colour 1, right click: colour 2.");
+            draw_dim(surf, text, &mut x, i18n::tr("Left click: colour 1, right click: colour 2."));
         }
         ToolKind::Text => {
-            draw_dim(surf, text, &mut x, "Size");
+            draw_dim(surf, text, &mut x, i18n::tr("Size"));
+            let px_u = i18n::tr("px");
             let val_txt = if let Some(ed) = st.spin_editing {
                 format!("{ed}_")
             } else {
-                format!("{} px", st.cfg.opts.text_size)
+                format!("{} {px_u}", st.cfg.opts.text_size)
             };
             draw_spin(surf, text, hits, &mut x, &val_txt, 64, st.spin_editing.is_some(), HitAction::SpinSize);
             x += s(4);
-            draw_checkbox(surf, text, hits, &mut x, "Bold", st.cfg.opts.text_bold, HitAction::ToggleTextBold);
-            draw_checkbox(surf, text, hits, &mut x, "Italic", st.cfg.opts.text_italic, HitAction::ToggleTextItalic);
-            draw_checkbox(surf, text, hits, &mut x, "Smooth", st.cfg.opts.text_smooth, HitAction::ToggleSmooth);
-            draw_checkbox(surf, text, hits, &mut x, "Background (colour 2)", st.cfg.opts.text_opaque, HitAction::ToggleTextOpaque);
-            draw_dim(surf, text, &mut x, "Ctrl+Enter or click outside places the text.");
+            draw_checkbox(surf, text, hits, &mut x, i18n::tr("Bold"), st.cfg.opts.text_bold, HitAction::ToggleTextBold);
+            draw_checkbox(surf, text, hits, &mut x, i18n::tr("Italic"), st.cfg.opts.text_italic, HitAction::ToggleTextItalic);
+            draw_checkbox(surf, text, hits, &mut x, i18n::tr("Smooth"), st.cfg.opts.text_smooth, HitAction::ToggleSmooth);
+            draw_checkbox(surf, text, hits, &mut x, i18n::tr("Background (colour 2)"), st.cfg.opts.text_opaque, HitAction::ToggleTextOpaque);
+            draw_dim(surf, text, &mut x, i18n::tr("Ctrl+Enter or click outside places the text."));
         }
         ToolKind::Select | ToolKind::Free => {
             if let Some(ref fp) = st.select.floating {
-                let crop_lbl = if fp.is_pasted { "Crop pasted image" } else { "Crop selection" };
-                let layer_lbl = if fp.is_pasted { "Paste as layer" } else { "Move to new layer" };
+                let crop_lbl = if fp.is_pasted { i18n::tr("Crop pasted image") } else { i18n::tr("Crop selection") };
+                let layer_lbl = if fp.is_pasted { i18n::tr("Paste as layer") } else { i18n::tr("Move to new layer") };
                 draw_pill_btn(surf, text, hits, &mut x, crop_lbl, Some("autocrop"), true, HitAction::CropPastedImage);
                 draw_pill_btn(surf, text, hits, &mut x, layer_lbl, Some("layers"), false, HitAction::FloatToLayer);
             } else {
-                draw_pill_btn(surf, text, hits, &mut x, "Crop to selection", None, false, HitAction::SelectCrop);
+                draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Crop to selection"), None, false, HitAction::SelectCrop);
             }
-            draw_pill_btn(surf, text, hits, &mut x, "Copy", None, false, HitAction::SelectCopy);
-            draw_pill_btn(surf, text, hits, &mut x, "Delete", None, false, HitAction::SelectDelete);
-            draw_pill_btn(surf, text, hits, &mut x, "Select all", None, false, HitAction::SelectAll);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Copy"), None, false, HitAction::SelectCopy);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Delete"), None, false, HitAction::SelectDelete);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Select all"), None, false, HitAction::SelectAll);
             x += s(6);
-            draw_dim(surf, text, &mut x, "Drag to move, arrows nudge, Enter places it.");
+            draw_dim(surf, text, &mut x, i18n::tr("Drag to move, arrows nudge, Enter places it."));
         }
         ToolKind::Blur | ToolKind::Pixelate => {
             draw_dim(
                 surf,
                 text,
                 &mut x,
-                if st.active_tool == ToolKind::Blur { "Blur radius" } else { "Block size" },
+                if st.active_tool == ToolKind::Blur { i18n::tr("Blur radius") } else { i18n::tr("Block size") },
             );
+            let px_u = i18n::tr("px");
             let val_txt = if let Some(ed) = st.spin_editing {
                 format!("{ed}_")
             } else {
-                format!("{} px", st.cfg.opts.size_for(st.active_tool))
+                format!("{} {px_u}", st.cfg.opts.size_for(st.active_tool))
             };
             draw_spin(surf, text, hits, &mut x, &val_txt, 64, st.spin_editing.is_some(), HitAction::SpinSize);
             x += s(6);
-            draw_dim(surf, text, &mut x, "Drag a rectangle over what should be hidden.");
-            draw_pill_btn(surf, text, hits, &mut x, "Apply to selection", None, false, HitAction::ApplyEffect);
+            draw_dim(surf, text, &mut x, i18n::tr("Drag a rectangle over what should be hidden."));
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Apply to selection"), None, false, HitAction::ApplyEffect);
         }
         ToolKind::Crop => {
             if let Some(c) = st.crop {
@@ -1983,7 +2102,7 @@ fn render_options_bar(
                         text,
                         hits,
                         &mut x,
-                        "Crop pasted image",
+                        i18n::tr("Crop pasted image"),
                         None,
                         c.target == CropTarget::PastedImage,
                         HitAction::CropTargetPasted,
@@ -1993,21 +2112,22 @@ fn render_options_bar(
                         text,
                         hits,
                         &mut x,
-                        "Crop whole canvas",
+                        i18n::tr("Crop whole canvas"),
                         None,
                         c.target == CropTarget::Canvas,
                         HitAction::CropTargetCanvas,
                     );
                     x += s(4);
                 } else {
-                    draw_dim(surf, text, &mut x, "Aspect");
-                    let bw = s(78);
+                    draw_dim(surf, text, &mut x, i18n::tr("Aspect"));
+                    let aspect_lbl = i18n::tr_dyn(&st.cfg.opts.crop_aspect);
+                    let bw = text.measure_width(&aspect_lbl, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular).max(s(54)) + s(24);
                     let bh = s(22);
                     let by = oy + (oh - bh) / 2;
                     if x + bw <= max_x {
                         surf.fill_rect(x, by, bw, bh, pal.field);
                         surf.stroke_rect(x, by, bw, bh, line_px, pal.field_border);
-                        surf.draw_text(text, x + s(5), by + (bh + asc9 - desc9) / 2, x + bw - s(14), &st.cfg.opts.crop_aspect, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular, pal.text);
+                        surf.draw_text(text, x + s(5), by + (bh + asc9 - desc9) / 2, x + bw - s(14), &aspect_lbl, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular, pal.text);
                         icons::draw_dropdown_arrow(surf, (x + bw - s(7)) as f32, by as f32 + bh as f32 * 0.5, st.scale, pal.text);
                         hits.push(HitBox { x, y: by, w: bw, h: bh, action: HitAction::CropAspectCycle });
                         x += bw + s(4);
@@ -2028,6 +2148,7 @@ fn render_options_bar(
                 let by = oy + (oh - bh) / 2;
                 let rel_x = c.rect.x0 - c.bounds.x0;
                 let rel_y = c.rect.y0 - c.bounds.y0;
+                let mut val_buf = String::with_capacity(8);
                 for (lbl, v) in [("W", c.rect.width()), ("H", c.rect.height()), ("X", rel_x), ("Y", rel_y)] {
                     if x + s(74) > max_x {
                         break;
@@ -2036,14 +2157,16 @@ fn render_options_bar(
                     let wbox = s(52);
                     surf.fill_rect(x, by, wbox, bh, pal.field);
                     surf.stroke_rect(x, by, wbox, bh, line_px, pal.field_border);
-                    surf.draw_text(text, x + s(4), by + (bh + asc9 - desc9) / 2, x + wbox - s(2), &v.to_string(), UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular, pal.text);
+                    val_buf.clear();
+                    let _ = write!(val_buf, "{v}");
+                    surf.draw_text(text, x + s(4), by + (bh + asc9 - desc9) / 2, x + wbox - s(2), &val_buf, UI_FONT_LOGICAL_PX, st.scale, FontRole::UiRegular, pal.text);
                     x += wbox + s(6);
                 }
             }
-            draw_pill_btn(surf, text, hits, &mut x, "Auto-crop", Some("autocrop"), false, HitAction::CropAuto);
-            draw_checkbox(surf, text, hits, &mut x, "Snap", st.cfg.opts.crop_snap, HitAction::CropSnapToggle);
-            draw_pill_btn(surf, text, hits, &mut x, "Apply", Some("check"), false, HitAction::CropApply);
-            draw_pill_btn(surf, text, hits, &mut x, "Cancel", Some("cancel"), false, HitAction::CropCancel);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Auto-crop"), Some("autocrop"), false, HitAction::CropAuto);
+            draw_checkbox(surf, text, hits, &mut x, i18n::tr("Edge Snap"), st.cfg.opts.crop_snap, HitAction::CropSnapToggle);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Apply"), Some("check"), false, HitAction::CropApply);
+            draw_pill_btn(surf, text, hits, &mut x, i18n::tr("Cancel"), Some("cancel"), false, HitAction::CropCancel);
         }
     }
 }
@@ -2272,7 +2395,7 @@ fn render_canvas_viewport(
         }
         let pw = (b.0 - a.0).abs().round() as i32 + 1;
         let ph = (b.1 - a.1).abs().round() as i32 + 1;
-        let pill_txt = format!("{pw} × {ph} px");
+        let pill_txt = format!("{pw} × {ph} {}", i18n::tr("px"));
         draw_size_pill(surf, text, v, wa0.min(wb0) as i32, wa1.max(wb1) as i32, (wb0 - wa0).abs() as i32, &pill_txt, st.scale);
     }
 
@@ -2396,9 +2519,9 @@ fn render_canvas_viewport(
             bar(surf, rx1, my - arm / 2, t, arm, "e");
         }
         let pill_txt = if c.target == CropTarget::PastedImage {
-            format!("{} × {} px (pasted image)", c.rect.width(), c.rect.height())
+            format!("{} × {} {} ({})", c.rect.width(), c.rect.height(), i18n::tr("px"), i18n::tr("Pasted Image").to_lowercase())
         } else {
-            format!("{} × {} px", c.rect.width(), c.rect.height())
+            format!("{} × {} {}", c.rect.width(), c.rect.height(), i18n::tr("px"))
         };
         draw_size_pill(surf, text, v, rx0, ry1, rx1 - rx0, &pill_txt, st.scale);
     }
@@ -2408,7 +2531,7 @@ fn render_canvas_viewport(
         let (rx0, ry0) = v.img_to_win(0.0, 0.0);
         let (rx1, ry1) = v.img_to_win(pw as f32, ph as f32);
         draw_marching_ants_rect(surf, rx0.round() as i32, ry0.round() as i32, rx1.round() as i32, ry1.round() as i32);
-        let pill_txt = format!("{pw} × {ph} px");
+        let pill_txt = format!("{pw} × {ph} {}", i18n::tr("px"));
         draw_size_pill(surf, text, v, rx0 as i32, ry1 as i32, (rx1 - rx0) as i32, &pill_txt, st.scale);
     }
 
@@ -2423,18 +2546,16 @@ fn render_canvas_viewport(
     {
         if let Some((wx, wy)) = st.cursor_win {
             if v.contains_win(wx, wy) && st.cursor_img.is_some() {
-                let dia = st.cfg.opts.size_for(st.active_tool) as f32 * z;
+                let tool_sz = st.cfg.opts.size_for(st.active_tool);
+                let dia = tool_sz as f32 * z;
                 if dia >= 6.0 {
-                    let r = dia * 0.5;
                     if st.active_tool == ToolKind::Brush {
+                        let r = dia * 0.5;
                         icons::draw_aa_ellipse_stroke(surf, wx as f32, wy as f32, r, r, 2.5, (0, 0, 0));
                         icons::draw_aa_ellipse_stroke(surf, wx as f32, wy as f32, r, r, 1.0, (255, 255, 255));
-                    } else {
-                        let rx0 = (wx as f32 - r).round() as i32;
-                        let ry0 = (wy as f32 - r).round() as i32;
-                        let sz = dia.round().max(2.0) as i32;
-                        surf.stroke_rect(rx0 - 1, ry0 - 1, sz + 2, sz + 2, 1, (0, 0, 0));
-                        surf.stroke_rect(rx0, ry0, sz, sz, 1, (255, 255, 255));
+                    } else if let Some((rx0, ry0, rw, rh)) = snapped_cursor_box(v, st.active_tool, tool_sz, wx, wy) {
+                        surf.stroke_rect(rx0 - 1, ry0 - 1, rw + 2, rh + 2, 1, (0, 0, 0));
+                        surf.stroke_rect(rx0, ry0, rw, rh, 1, (255, 255, 255));
                     }
                 }
             }
@@ -2475,6 +2596,30 @@ fn render_canvas_viewport(
         surf.fill_rect(vb.track_x, h.track_y, vb.track_w, h.track_h, st.pal.sb_track);
     }
     (hsb, vsb)
+}
+
+/// Compute the pixel-snapped screen rectangle `(rx, ry, rw, rh)` for square cursor
+/// previews (`Pencil`, `Eraser`, `Highlighter`) over canvas window point `(wx, wy)`.
+pub fn snapped_cursor_box(
+    v: &Viewport,
+    tool: ToolKind,
+    size: i32,
+    wx: i32,
+    wy: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let dia = size.max(1) as f32 * v.zoom;
+    if dia < 6.0 {
+        return None;
+    }
+    let (ix, iy) = v.win_to_img(wx as f32, wy as f32);
+    let bounds = crate::canvas::square_stamp_bounds(tool, ix, iy, size)?;
+    let (fx0, fy0) = v.img_to_win(bounds.x0 as f32, bounds.y0 as f32);
+    let (fx1, fy1) = v.img_to_win(bounds.x1 as f32, bounds.y1 as f32);
+    let rx0 = fx0.round() as i32;
+    let ry0 = fy0.round() as i32;
+    let rx1 = fx1.round() as i32;
+    let ry1 = fy1.round() as i32;
+    Some((rx0, ry0, (rx1 - rx0).max(2), (ry1 - ry0).max(2)))
 }
 
 pub fn resolve_shape_endpoints(sd: &ShapeDrag) -> ((f32, f32), (f32, f32)) {
@@ -2577,23 +2722,23 @@ fn draw_size_pill(
 fn tooltip_for_action(act: &HitAction) -> Option<String> {
     match act {
         HitAction::Tool(t) => Some(format!("{} ({})", t.label(), t.shortcut_letter())),
-        HitAction::Undo => Some("Undo (Ctrl+Z)".into()),
-        HitAction::Redo => Some("Redo (Ctrl+Y)".into()),
-        HitAction::RotateMenu => Some("Rotate or flip".into()),
-        HitAction::ResizeQuick => Some("Resize / Auto-crop".into()),
-        HitAction::ToggleLayersPanel => Some("Layers panel (Ctrl+L)".into()),
-        HitAction::LayerAdd => Some("Add new layer".into()),
-        HitAction::LayerDelete => Some("Delete active layer".into()),
-        HitAction::LayerMoveUp => Some("Move layer up (in front)".into()),
-        HitAction::LayerMoveDown => Some("Move layer down (behind)".into()),
-        HitAction::LayerMergeDown => Some("Merge active layer down".into()),
-        HitAction::LayerDuplicate => Some("Duplicate active layer".into()),
-        HitAction::LayerFlatten => Some("Flatten all visible layers".into()),
-        HitAction::LayerToggleVisible(_) => Some("Toggle layer visibility".into()),
-        HitAction::CropPastedImage => Some("Crop only the pasted image (canvas untouched)".into()),
-        HitAction::FloatToLayer => Some("Keep pasted image on its own layer".into()),
-        HitAction::ZoomIn => Some("Zoom in (Ctrl++)".into()),
-        HitAction::ZoomOut => Some("Zoom out (Ctrl+-)".into()),
+        HitAction::Undo => Some(i18n::tr("Undo (Ctrl+Z)").into()),
+        HitAction::Redo => Some(i18n::tr("Redo (Ctrl+Y)").into()),
+        HitAction::RotateMenu => Some(i18n::tr("Rotate or flip").into()),
+        HitAction::ResizeQuick => Some(i18n::tr("Resize / Auto-crop").into()),
+        HitAction::ToggleLayersPanel => Some(i18n::tr("Layers panel (Ctrl+L)").into()),
+        HitAction::LayerAdd => Some(i18n::tr("Add new layer").into()),
+        HitAction::LayerDelete => Some(i18n::tr("Delete active layer").into()),
+        HitAction::LayerMoveUp => Some(i18n::tr("Move layer up (in front)").into()),
+        HitAction::LayerMoveDown => Some(i18n::tr("Move layer down (behind)").into()),
+        HitAction::LayerMergeDown => Some(i18n::tr("Merge active layer down").into()),
+        HitAction::LayerDuplicate => Some(i18n::tr("Duplicate active layer").into()),
+        HitAction::LayerFlatten => Some(i18n::tr("Flatten all visible layers").into()),
+        HitAction::LayerToggleVisible(_) => Some(i18n::tr("Toggle layer visibility").into()),
+        HitAction::CropPastedImage => Some(i18n::tr("Crop only the pasted image (canvas untouched)").into()),
+        HitAction::FloatToLayer => Some(i18n::tr("Keep pasted image on its own layer").into()),
+        HitAction::ZoomIn => Some(i18n::tr("Zoom in (Ctrl++)").into()),
+        HitAction::ZoomOut => Some(i18n::tr("Zoom out (Ctrl+-)").into()),
         _ => None,
     }
 }
@@ -2745,7 +2890,7 @@ fn render_color_modal(
         mx + s(16),
         my + s(18) + asc9,
         mx + mw - s(16),
-        &format!("Edit colour {}  (#{:02X}{:02X}{:02X})", modal.slot, modal.r, modal.g, modal.b),
+        &format!("{} {}  (#{:02X}{:02X}{:02X})", i18n::tr("Colour"), modal.slot, modal.r, modal.g, modal.b),
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -2774,14 +2919,15 @@ fn render_color_modal(
         hits.push(HitBox { x: sx, y: sy, w: sw, h: sw, action: HitAction::ColorPickerApply(c) });
     }
 
-    let cbx = mx + mw - s(92);
+    let close_lbl = i18n::tr("Close");
+    let tw = text.measure_width(close_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let cbw = (tw + s(24)).max(s(76));
+    let cbx = mx + mw - s(16) - cbw;
     let cby = my + mh - s(38);
-    let cbw = s(76);
     let cbh = s(26);
     surf.fill_rect(cbx, cby, cbw, cbh, pal.btn);
     surf.stroke_rect(cbx, cby, cbw, cbh, line_px, pal.btn_border);
-    let tw = text.measure_width("Close", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, cbx + (cbw - tw) / 2, cby + (cbh + asc9 - desc9) / 2, cbx + cbw, "Close", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, cbx + (cbw - tw) / 2, cby + (cbh + asc9 - desc9) / 2, cbx + cbw, close_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
     hits.push(HitBox { x: cbx, y: cby, w: cbw, h: cbh, action: HitAction::ModalClose });
 }
 
@@ -2862,8 +3008,8 @@ fn render_shortcuts_modal(
     let h = surf.height() as i32;
     surf.blend_rect(0, 0, w, h, (0, 0, 0), 125);
 
-    let mw = s(940).min(w - s(40)).max(s(520));
-    let mh = s(600).min(h - s(40)).max(s(360));
+    let mw = s(980).min(w - s(40)).max(s(520));
+    let mh = s(640).min(h - s(40)).max(s(360));
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
 
@@ -2883,7 +3029,7 @@ fn render_shortcuts_modal(
         mx + s(18),
         my + (hdr_h + asc_b - desc_b) / 2,
         mx + mw - s(48),
-        "Paint Keyboard Shortcuts",
+        i18n::tr("Paint Keyboard Shortcuts"),
         UI_FONT_LOGICAL_PX + 2.0,
         scale,
         FontRole::UiBold,
@@ -2898,18 +3044,19 @@ fn render_shortcuts_modal(
     let foot_h = s(48);
     let foot_y = my + mh - foot_h;
     surf.fill_rect(mx + line_px, foot_y, mw - line_px * 2, line_px, pal.line);
-    let ok_w = s(84);
+    let ok_lbl = i18n::tr("OK");
+    let ok_tw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let ok_w = (ok_tw + s(28)).max(s(84));
     let ok_h = s(28);
     let ok_x = mx + mw - ok_w - s(18);
     let ok_y = foot_y + (foot_h - ok_h) / 2;
     surf.fill_rect(ok_x, ok_y, ok_w, ok_h, pal.accent);
-    let ok_tw = text.measure_width("OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         ok_x + (ok_w - ok_tw) / 2,
         ok_y + (ok_h + asc9 - desc9) / 2,
         ok_x + ok_w,
-        "OK",
+        ok_lbl,
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -2936,7 +3083,7 @@ fn render_shortcuts_modal(
                 x0,
                 *y + asc9,
                 x0 + col_w,
-                heading,
+                i18n::tr(heading),
                 UI_FONT_LOGICAL_PX,
                 scale,
                 FontRole::UiBold,
@@ -2945,33 +3092,50 @@ fn render_shortcuts_modal(
         }
         *y += s(22);
 
-        let key_col_w = s(148);
+        let max_kw = rows
+            .iter()
+            .map(|(k, _)| {
+                let kl = shortcut_key_label(k);
+                text.measure_width(&kl, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiBold)
+            })
+            .max()
+            .unwrap_or(0);
+        let key_col_w = (max_kw + s(14)).max(s(148)).min(col_w / 2);
+        let desc_max_w = (col_w - key_col_w).max(s(80));
         for (k, desc) in *rows {
-            if *y >= body_top && *y + s(18) <= body_bot {
+            let kl = shortcut_key_label(k);
+            let lines = wrap_lines(text, i18n::tr(desc), desc_max_w, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let row_step = s(17) * (lines.len() as i32).max(1) + s(2);
+            if *y >= body_top && *y + s(16) <= body_bot {
                 surf.draw_text(
                     text,
                     x0,
                     *y + asc8,
                     x0 + key_col_w - s(6),
-                    k,
+                    &kl,
                     SMALL_FONT_LOGICAL_PX,
                     scale,
                     FontRole::UiBold,
                     pal.snap,
                 );
-                surf.draw_text(
-                    text,
-                    x0 + key_col_w,
-                    *y + asc8,
-                    x0 + col_w,
-                    desc,
-                    SMALL_FONT_LOGICAL_PX,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.text,
-                );
+                for (li, ln) in lines.iter().enumerate() {
+                    let ly = *y + (li as i32) * s(16);
+                    if ly + s(16) <= body_bot {
+                        surf.draw_text(
+                            text,
+                            x0 + key_col_w,
+                            ly + asc8,
+                            x0 + col_w,
+                            ln,
+                            SMALL_FONT_LOGICAL_PX,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.text,
+                        );
+                    }
+                }
             }
-            *y += s(19);
+            *y += row_step;
         }
         *y += s(12);
     }
@@ -3012,8 +3176,8 @@ fn render_about_modal(
     let h = surf.height() as i32;
     surf.blend_rect(0, 0, w, h, (0, 0, 0), 125);
 
-    let mw = s(620).min(w - s(40)).max(s(460));
-    let mh = s(610).min(h - s(40)).max(s(380));
+    let mw = s(720).min(w - s(40)).max(s(460));
+    let mh = s(640).min(h - s(40)).max(s(380));
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
 
@@ -3031,19 +3195,20 @@ fn render_about_modal(
     let ly = my + s(18);
     icons::draw_nfua_logo_3x3(surf, lx, ly, logo_sz, pal.accent);
 
+    let app_title = i18n::tr("Paint");
     let tx = lx + logo_sz + s(14);
     surf.draw_text(
         text,
         tx,
         ly + asc_t,
         mx + mw - pad,
-        "Paint",
+        app_title,
         UI_FONT_LOGICAL_PX + 5.0,
         scale,
         FontRole::UiBold,
         pal.text,
     );
-    let title_w = text.measure_width("Paint", UI_FONT_LOGICAL_PX + 5.0, scale, FontRole::UiBold);
+    let title_w = text.measure_width(app_title, UI_FONT_LOGICAL_PX + 5.0, scale, FontRole::UiBold);
     let ver = "NFUA OS · 0.2.0";
     let ver_w = text.measure_width(ver, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiRegular) + s(12);
     let ver_h = s(18);
@@ -3067,7 +3232,7 @@ fn render_about_modal(
         tx,
         ly + s(26) + asc8,
         mx + mw - pad,
-        "A crisp native picture editor with lossless cropping, layers, and screenshot markup.",
+        i18n::tr("A crisp native picture editor with lossless cropping, layers, and screenshot markup."),
         SMALL_FONT_LOGICAL_PX,
         scale,
         FontRole::UiRegular,
@@ -3086,24 +3251,37 @@ fn render_about_modal(
 
     // Features bullets
     for feat in ABOUT_FEATURES {
-        if y >= body_top && y + s(18) <= foot_y - s(6) {
+        let flines = wrap_lines(
+            text,
+            i18n::tr(feat),
+            (content_max - (content_x + s(14))).max(s(120)),
+            SMALL_FONT_LOGICAL_PX,
+            scale,
+            FontRole::UiRegular,
+        );
+        if y >= body_top && y + s(16) <= foot_y - s(6) {
             surf.fill_rect(content_x + s(2), y + s(5), s(4), s(4), pal.accent);
-            surf.draw_text(
-                text,
-                content_x + s(14),
-                y + asc8,
-                content_max,
-                feat,
-                SMALL_FONT_LOGICAL_PX,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
         }
-        y += s(20);
+        for ln in &flines {
+            if y >= body_top && y + s(16) <= foot_y - s(6) {
+                surf.draw_text(
+                    text,
+                    content_x + s(14),
+                    y + asc8,
+                    content_max,
+                    ln,
+                    SMALL_FONT_LOGICAL_PX,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+            y += s(17);
+        }
+        y += s(3);
     }
 
-    y += s(8);
+    y += s(6);
     if y >= body_top && y + s(4) <= foot_y - s(6) {
         surf.fill_rect(content_x, y, mw - pad * 2, line_px, pal.line);
     }
@@ -3114,7 +3292,7 @@ fn render_about_modal(
             content_x,
             y + asc9,
             content_max,
-            "Keyboard Shortcuts",
+            i18n::tr("Keyboard Shortcuts"),
             UI_FONT_LOGICAL_PX,
             scale,
             FontRole::UiBold,
@@ -3123,9 +3301,30 @@ fn render_about_modal(
     }
     y += s(24);
 
+    let key_badge_col = ABOUT_SHORTCUTS
+        .iter()
+        .map(|(k, _)| {
+            let kl = shortcut_key_label(k);
+            text.measure_width(&kl, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiBold) + s(12)
+        })
+        .max()
+        .unwrap_or(s(150))
+        .clamp(s(140), s(230));
     for (keys, desc) in ABOUT_SHORTCUTS {
-        if y >= body_top && y + s(22) <= foot_y - s(6) {
-            let kw = (text.measure_width(keys, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiBold) + s(12)).min(s(190));
+        let kl = shortcut_key_label(keys);
+        let dl = i18n::tr(desc);
+        let desc_x = content_x + key_badge_col + s(12);
+        let dlines = wrap_lines(
+            text,
+            dl,
+            (content_max - desc_x).max(s(120)),
+            SMALL_FONT_LOGICAL_PX,
+            scale,
+            FontRole::UiRegular,
+        );
+        let row_h = (s(20) * (dlines.len() as i32)).max(s(22));
+        if y >= body_top && y + s(20) <= foot_y - s(6) {
+            let kw = (text.measure_width(&kl, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiBold) + s(12)).min(key_badge_col);
             let kh = s(19);
             surf.fill_rect(content_x, y, kw, kh, pal.field);
             surf.stroke_rect(content_x, y, kw, kh, line_px, pal.border);
@@ -3134,52 +3333,58 @@ fn render_about_modal(
                 content_x + s(6),
                 y + (kh + asc8 - desc8) / 2,
                 content_x + kw - s(2),
-                keys,
+                &kl,
                 SMALL_FONT_LOGICAL_PX,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
-            surf.draw_text(
-                text,
-                content_x + s(202),
-                y + (kh + asc8 - desc8) / 2,
-                content_max,
-                desc,
-                SMALL_FONT_LOGICAL_PX,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
+            for (li, ln) in dlines.iter().enumerate() {
+                let ly = y + (li as i32) * s(17);
+                if ly + s(16) <= foot_y - s(6) {
+                    surf.draw_text(
+                        text,
+                        desc_x,
+                        ly + (kh + asc8 - desc8) / 2,
+                        content_max,
+                        ln,
+                        SMALL_FONT_LOGICAL_PX,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                }
+            }
         }
-        y += s(23);
+        y += row_h + s(2);
     }
 
     // Footer with F1 hint + OK button
+    let ok_lbl = i18n::tr("OK");
+    let ok_tw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let ok_w = (ok_tw + s(28)).max(s(84));
+    let ok_h = s(28);
+    let ok_x = mx + mw - ok_w - pad;
+    let ok_y = foot_y + (foot_h - ok_h) / 2;
     surf.fill_rect(mx + line_px, foot_y, mw - line_px * 2, line_px, pal.line);
     surf.draw_text(
         text,
         mx + pad,
         foot_y + (foot_h + asc8 - desc8) / 2,
-        mx + mw - s(116),
-        "Press F1 anytime for the full tool, crop, and layer shortcut reference.",
+        ok_x - s(10),
+        i18n::tr("Press F1 anytime for the full tool, crop, and layer shortcut reference."),
         SMALL_FONT_LOGICAL_PX,
         scale,
         FontRole::UiRegular,
         pal.dim,
     );
-    let ok_w = s(84);
-    let ok_h = s(28);
-    let ok_x = mx + mw - ok_w - pad;
-    let ok_y = foot_y + (foot_h - ok_h) / 2;
     surf.fill_rect(ok_x, ok_y, ok_w, ok_h, pal.accent);
-    let ok_tw = text.measure_width("OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         ok_x + (ok_w - ok_tw) / 2,
         ok_y + (ok_h + asc9 - desc9) / 2,
         ok_x + ok_w,
-        "OK",
+        ok_lbl,
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -3203,7 +3408,25 @@ fn render_unsaved_modal(
     let h = surf.height() as i32;
     surf.blend_rect(0, 0, w, h, (0, 0, 0), 125);
 
-    let mw = s(430).min(w - s(32));
+    let save_lbl = i18n::tr("Save");
+    let discard_lbl = i18n::tr("Don't Save");
+    let cancel_lbl = i18n::tr("Cancel");
+    let stw = text.measure_width(save_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let dtw = text.measure_width(discard_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let ctw = text.measure_width(cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let save_w = (stw + s(24)).max(s(84));
+    let discard_w = (dtw + s(24)).max(s(98));
+    let cancel_w = (ctw + s(24)).max(s(84));
+    let gap = s(8);
+    let doc_disp = if doc_name == "Untitled" { i18n::tr("Untitled") } else { doc_name };
+    let prompt_msg = format!("{} — {doc_disp}?", i18n::tr("Save changes"));
+    let sub_msg = i18n::tr("If you don't save, your recent changes will be lost.");
+    let min_btn_mw = save_w + discard_w + cancel_w + gap * 2 + s(36);
+    let min_txt_mw = text
+        .measure_width(&prompt_msg, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(sub_msg, SMALL_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        + s(40);
+    let mw = s(430).max(min_btn_mw).max(min_txt_mw).min(w - s(32));
     let mh = s(156);
     let mx = (w - mw) / 2;
     let my = (h - mh) / 2;
@@ -3220,7 +3443,7 @@ fn render_unsaved_modal(
         mx + s(20),
         my + s(20) + asc_b,
         mx + mw - s(20),
-        "Paint",
+        i18n::tr("Paint"),
         UI_FONT_LOGICAL_PX + 2.0,
         scale,
         FontRole::UiBold,
@@ -3231,7 +3454,7 @@ fn render_unsaved_modal(
         mx + s(20),
         my + s(50) + asc9,
         mx + mw - s(20),
-        &format!("Do you want to save changes to {doc_name}?"),
+        &prompt_msg,
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiRegular,
@@ -3242,7 +3465,7 @@ fn render_unsaved_modal(
         mx + s(20),
         my + s(74) + asc8,
         mx + mw - s(20),
-        "If you don't save, your recent changes will be lost.",
+        sub_msg,
         SMALL_FONT_LOGICAL_PX,
         scale,
         FontRole::UiRegular,
@@ -3255,47 +3478,38 @@ fn render_unsaved_modal(
 
     let bh = s(28);
     let by = foot_y + (foot_h - bh) / 2;
-    let gap = s(8);
-    let cancel_w = s(84);
-    let discard_w = s(98);
-    let save_w = s(84);
     let cancel_x = mx + mw - s(18) - cancel_w;
     let discard_x = cancel_x - gap - discard_w;
     let save_x = discard_x - gap - save_w;
 
     // Save (primary accent)
     surf.fill_rect(save_x, by, save_w, bh, if hover == Some(&HitAction::UnsavedSave) { pal.accent_hi } else { pal.accent });
-    let stw = text.measure_width("Save", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
-    surf.draw_text(text, save_x + (save_w - stw) / 2, by + (bh + asc9 - desc9) / 2, save_x + save_w, "Save", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
+    surf.draw_text(text, save_x + (save_w - stw) / 2, by + (bh + asc9 - desc9) / 2, save_x + save_w, save_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
     hits.push(HitBox { x: save_x, y: by, w: save_w, h: bh, action: HitAction::UnsavedSave });
 
     // Don't Save
     surf.fill_rect(discard_x, by, discard_w, bh, if hover == Some(&HitAction::UnsavedDiscard) { pal.hover } else { pal.btn });
     surf.stroke_rect(discard_x, by, discard_w, bh, line_px, pal.btn_border);
-    let dtw = text.measure_width("Don't Save", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, discard_x + (discard_w - dtw) / 2, by + (bh + asc9 - desc9) / 2, discard_x + discard_w, "Don't Save", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, discard_x + (discard_w - dtw) / 2, by + (bh + asc9 - desc9) / 2, discard_x + discard_w, discard_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
     hits.push(HitBox { x: discard_x, y: by, w: discard_w, h: bh, action: HitAction::UnsavedDiscard });
 
     // Cancel
     surf.fill_rect(cancel_x, by, cancel_w, bh, if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
     surf.stroke_rect(cancel_x, by, cancel_w, bh, line_px, pal.btn_border);
-    let ctw = text.measure_width("Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, cancel_x + (cancel_w - ctw) / 2, by + (bh + asc9 - desc9) / 2, cancel_x + cancel_w, "Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, cancel_x + (cancel_w - ctw) / 2, by + (bh + asc9 - desc9) / 2, cancel_x + cancel_w, cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
     hits.push(HitBox { x: cancel_x, y: by, w: cancel_w, h: bh, action: HitAction::ModalClose });
 }
 
 fn draw_modal_input(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     val: &str,
     focused: bool,
     pal: &PaintPalette,
     scale: f32,
 ) {
+    let (x, y, w, h) = rect;
     let line_px = (scale.round() as i32).max(1);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let (asc, desc, _) = text.line_metrics(UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
@@ -3334,7 +3548,47 @@ fn render_resize_modal(
     let wh = surf.height() as i32;
     surf.blend_rect(0, 0, ww, wh, (0, 0, 0), 120);
 
-    let mw = s(430).min(ww - s(32));
+    let by_lbl = i18n::tr("By:");
+    let by_w = text.measure_width(by_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular).max(s(40));
+    let unit_pct_txt = format!("(o) {}", i18n::tr("Percentage"));
+    let unit_px_txt = format!("(o) {}", i18n::tr("Pixels"));
+    let unit_bw = text
+        .measure_width(&unit_pct_txt, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(&unit_px_txt, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        .max(s(92))
+        + s(20);
+    let horiz_lbl = i18n::tr("Horizontal:");
+    let vert_lbl = i18n::tr("Vertical:");
+    let hv_lbl_w = text
+        .measure_width(horiz_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(vert_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        .max(s(88));
+    let asp_lbl = format!("{} {}", if m.keep_aspect { "[x]" } else { "[ ]" }, i18n::tr("Aspect"));
+    let asp_w = text.measure_width(&asp_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular).max(s(120)) + s(20);
+    let sm_lbl = if m.smooth { i18n::tr("Resampling: Smooth") } else { i18n::tr("Resampling: Nearest") };
+    let sm_w = text
+        .measure_width(i18n::tr("Resampling: Smooth"), UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(i18n::tr("Resampling: Nearest"), UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        .max(s(170))
+        + s(20);
+    let sk_h_lbl = i18n::tr("Horiz:");
+    let sk_v_lbl = i18n::tr("Vert:");
+    let sk_lbl_w = text
+        .measure_width(sk_h_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(sk_v_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        .max(s(54));
+    let sk_pair_w = (sk_lbl_w + s(118)) * 2 + s(16);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_tw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let cancel_tw = text.measure_width(cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let ok_bw = (ok_tw + s(28)).max(s(84));
+    let cancel_bw = (cancel_tw + s(28)).max(s(84));
+    let min_mw = (by_w + s(10) + unit_bw * 2 + s(12) + s(32))
+        .max(asp_w + s(10) + sm_w + s(32))
+        .max(sk_pair_w + s(32))
+        .max(hv_lbl_w + s(220));
+    let mw = s(430).max(min_mw).min(ww - s(32));
     let mh = s(360).min(wh - s(32));
     let mx = (ww - mw) / 2;
     let my = (wh - mh) / 2;
@@ -3351,7 +3605,7 @@ fn render_resize_modal(
         mx + s(14),
         my + (title_h + ascb - descb) / 2,
         mx + mw - s(40),
-        &format!("Resize and Skew  ({} × {} px)", m.orig_w, m.orig_h),
+        &format!("{}  ({} × {} {})", i18n::tr("Resize and skew"), m.orig_w, m.orig_h, i18n::tr("px")),
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -3363,16 +3617,15 @@ fn render_resize_modal(
     let bh = s(26);
 
     // By: Percentage / Pixels
-    surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + s(60), "By:", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-    for (i, (lbl, pct_flag)) in [("Percentage", true), ("Pixels", false)].into_iter().enumerate() {
-        let bx = pad + s(68) + (i as i32) * s(118);
-        let bw = s(108);
+    surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + by_w + s(4), by_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    for (i, (lbl, pct_flag)) in [(i18n::tr("Percentage"), true), (i18n::tr("Pixels"), false)].into_iter().enumerate() {
+        let bx = pad + by_w + s(10) + (i as i32) * (unit_bw + s(10));
         let active = m.by_percent == pct_flag;
-        surf.fill_rect(bx, y, bw, bh, if active { pal.checked } else { pal.btn });
-        surf.stroke_rect(bx, y, bw, bh, line_px, if active { pal.accent } else { pal.btn_border });
+        surf.fill_rect(bx, y, unit_bw, bh, if active { pal.checked } else { pal.btn });
+        surf.stroke_rect(bx, y, unit_bw, bh, line_px, if active { pal.accent } else { pal.btn_border });
         let txt = format!("{} {lbl}", if active { "(o)" } else { "( )" });
-        surf.draw_text(text, bx + s(8), y + (bh + asc9 - desc9) / 2, bx + bw - s(4), &txt, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-        hits.push(HitBox { x: bx, y, w: bw, h: bh, action: HitAction::ResizeUnit(pct_flag) });
+        surf.draw_text(text, bx + s(8), y + (bh + asc9 - desc9) / 2, bx + unit_bw - s(4), &txt, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+        hits.push(HitBox { x: bx, y, w: unit_bw, h: bh, action: HitAction::ResizeUnit(pct_flag) });
     }
     y += s(36);
 
@@ -3380,31 +3633,29 @@ fn render_resize_modal(
     let (tw, th) = m.target_size();
     let (kh, kv) = m.skew_degrees();
     let (fw, fh) = crate::canvas::skewed_dimensions(tw, th, kh, kv);
-    let suffix = if m.by_percent { "%" } else { "px" };
-    for (fld, lbl, val) in [(0u8, "Horizontal:", m.w_text.as_str()), (1u8, "Vertical:", m.h_text.as_str())] {
-        surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + s(88), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-        let ix = pad + s(92);
+    let px_unit = i18n::tr("px");
+    let suffix = if m.by_percent { "%" } else { px_unit };
+    for (fld, lbl, val) in [(0u8, horiz_lbl, m.w_text.as_str()), (1u8, vert_lbl, m.h_text.as_str())] {
+        surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + hv_lbl_w + s(4), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+        let ix = pad + hv_lbl_w + s(8);
         let iw = s(96);
-        draw_modal_input(surf, text, ix, y, iw, bh, val, m.active_field == fld, pal, scale);
+        draw_modal_input(surf, text, (ix, y, iw, bh), val, m.active_field == fld, pal, scale);
         hits.push(HitBox { x: ix, y, w: iw, h: bh, action: HitAction::ResizeField(fld) });
-        surf.draw_text(text, ix + iw + s(6), y + (bh + asc9 - desc9) / 2, ix + iw + s(32), suffix, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.dim);
+        surf.draw_text(text, ix + iw + s(6), y + (bh + asc9 - desc9) / 2, ix + iw + s(38), suffix, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.dim);
         if fld == 0 {
-            let prev = format!("-> {fw} × {fh} px");
-            surf.draw_text(text, ix + iw + s(38), y + (bh + asc9 - desc9) / 2, mx + mw - s(12), &prev, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, pal.accent);
+            let prev = format!("-> {fw} × {fh} {px_unit}");
+            surf.draw_text(text, ix + iw + s(42), y + (bh + asc9 - desc9) / 2, mx + mw - s(12), &prev, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, pal.accent);
         }
         y += s(32);
     }
 
     // Aspect ratio & Resampling toggles
-    let asp_lbl = format!("{} Maintain aspect ratio", if m.keep_aspect { "[x]" } else { "[ ]" });
-    surf.fill_rect(pad, y, s(195), bh, if hover == Some(&HitAction::ResizeToggleAspect) { pal.hover } else { pal.btn });
-    surf.stroke_rect(pad, y, s(195), bh, line_px, pal.btn_border);
-    surf.draw_text(text, pad + s(8), y + (bh + asc9 - desc9) / 2, pad + s(190), &asp_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-    hits.push(HitBox { x: pad, y, w: s(195), h: bh, action: HitAction::ResizeToggleAspect });
+    surf.fill_rect(pad, y, asp_w, bh, if hover == Some(&HitAction::ResizeToggleAspect) { pal.hover } else { pal.btn });
+    surf.stroke_rect(pad, y, asp_w, bh, line_px, pal.btn_border);
+    surf.draw_text(text, pad + s(8), y + (bh + asc9 - desc9) / 2, pad + asp_w - s(4), &asp_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    hits.push(HitBox { x: pad, y, w: asp_w, h: bh, action: HitAction::ResizeToggleAspect });
 
-    let sm_x = pad + s(205);
-    let sm_w = s(192);
-    let sm_lbl = if m.smooth { "Resampling: Smooth" } else { "Resampling: Nearest" };
+    let sm_x = pad + asp_w + s(10);
     surf.fill_rect(sm_x, y, sm_w, bh, if hover == Some(&HitAction::ResizeToggleSmooth) { pal.hover } else { pal.btn });
     surf.stroke_rect(sm_x, y, sm_w, bh, line_px, pal.btn_border);
     surf.draw_text(text, sm_x + s(8), y + (bh + asc9 - desc9) / 2, sm_x + sm_w - s(4), sm_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
@@ -3412,14 +3663,14 @@ fn render_resize_modal(
     y += s(38);
 
     // Skew (degrees)
-    surf.draw_text(text, pad, y + ascb, mx + mw - s(16), "Skew (degrees, -89..89)", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, pal.text);
+    surf.draw_text(text, pad, y + ascb, mx + mw - s(16), i18n::tr("Skew (degrees, -89..89)"), UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, pal.text);
     y += s(24);
-    for (i, (fld, lbl, val)) in [(2u8, "Horiz:", m.skew_h_text.as_str()), (3u8, "Vert:", m.skew_v_text.as_str())].into_iter().enumerate() {
-        let ox = pad + (i as i32) * s(185);
-        surf.draw_text(text, ox, y + (bh + asc9 - desc9) / 2, ox + s(54), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-        let ix = ox + s(56);
+    for (i, (fld, lbl, val)) in [(2u8, sk_h_lbl, m.skew_h_text.as_str()), (3u8, sk_v_lbl, m.skew_v_text.as_str())].into_iter().enumerate() {
+        let ox = pad + (i as i32) * (sk_lbl_w + s(124));
+        surf.draw_text(text, ox, y + (bh + asc9 - desc9) / 2, ox + sk_lbl_w + s(4), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+        let ix = ox + sk_lbl_w + s(6);
         let iw = s(84);
-        draw_modal_input(surf, text, ix, y, iw, bh, val, m.active_field == fld, pal, scale);
+        draw_modal_input(surf, text, (ix, y, iw, bh), val, m.active_field == fld, pal, scale);
         hits.push(HitBox { x: ix, y, w: iw, h: bh, action: HitAction::ResizeField(fld) });
         surf.draw_text(text, ix + iw + s(5), y + (bh + asc9 - desc9) / 2, ix + iw + s(24), "°", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.dim);
     }
@@ -3429,18 +3680,16 @@ fn render_resize_modal(
     let foot_y = my + mh - foot_h;
     surf.fill_rect(mx + line_px, foot_y, mw - line_px * 2, line_px, pal.line);
     let fby = foot_y + (foot_h - s(28)) / 2;
-    let cancel_x = mx + mw - s(16) - s(84);
-    let ok_x = cancel_x - s(8) - s(84);
-    surf.fill_rect(ok_x, fby, s(84), s(28), if hover == Some(&HitAction::ResizeApply) { pal.accent_hi } else { pal.accent });
-    let okw = text.measure_width("OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
-    surf.draw_text(text, ok_x + (s(84) - okw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + s(84), "OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
-    hits.push(HitBox { x: ok_x, y: fby, w: s(84), h: s(28), action: HitAction::ResizeApply });
+    let cancel_x = mx + mw - s(16) - cancel_bw;
+    let ok_x = cancel_x - s(8) - ok_bw;
+    surf.fill_rect(ok_x, fby, ok_bw, s(28), if hover == Some(&HitAction::ResizeApply) { pal.accent_hi } else { pal.accent });
+    surf.draw_text(text, ok_x + (ok_bw - ok_tw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + ok_bw, ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
+    hits.push(HitBox { x: ok_x, y: fby, w: ok_bw, h: s(28), action: HitAction::ResizeApply });
 
-    surf.fill_rect(cancel_x, fby, s(84), s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
-    surf.stroke_rect(cancel_x, fby, s(84), s(28), line_px, pal.btn_border);
-    let cw = text.measure_width("Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, cancel_x + (s(84) - cw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + s(84), "Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-    hits.push(HitBox { x: cancel_x, y: fby, w: s(84), h: s(28), action: HitAction::ModalClose });
+    surf.fill_rect(cancel_x, fby, cancel_bw, s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
+    surf.stroke_rect(cancel_x, fby, cancel_bw, s(28), line_px, pal.btn_border);
+    surf.draw_text(text, cancel_x + (cancel_bw - cancel_tw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + cancel_bw, cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    hits.push(HitBox { x: cancel_x, y: fby, w: cancel_bw, h: s(28), action: HitAction::ModalClose });
 }
 
 fn render_canvas_size_modal(
@@ -3458,7 +3707,27 @@ fn render_canvas_size_modal(
     let wh = surf.height() as i32;
     surf.blend_rect(0, 0, ww, wh, (0, 0, 0), 120);
 
-    let mw = s(400).min(ww - s(32));
+    let w_lbl = i18n::tr("Width:");
+    let h_lbl = i18n::tr("Height:");
+    let wh_lbl_w = text
+        .measure_width(w_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular)
+        .max(text.measure_width(h_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular))
+        .max(s(62));
+    let tr_lbl = format!(
+        "{} {} ({})",
+        if m.transparent { "[x]" } else { "[ ]" },
+        i18n::tr("Transparent"),
+        i18n::tr("Background (colour 2)")
+    );
+    let tr_tw = text.measure_width(&tr_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_tw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let cancel_tw = text.measure_width(cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let ok_bw = (ok_tw + s(28)).max(s(84));
+    let cancel_bw = (cancel_tw + s(28)).max(s(84));
+    let min_mw = (wh_lbl_w + s(270)).max(tr_tw + s(52));
+    let mw = s(400).max(min_mw).min(ww - s(32));
     let mh = s(276).min(wh - s(32));
     let mx = (ww - mw) / 2;
     let my = (wh - mh) / 2;
@@ -3470,12 +3739,13 @@ fn render_canvas_size_modal(
     let title_h = s(32);
     surf.fill_rect(mx + line_px, my + line_px, mw - line_px * 2, title_h, pal.title);
     surf.fill_rect(mx + line_px, my + title_h, mw - line_px * 2, line_px, pal.line);
+    let px_unit = i18n::tr("px");
     surf.draw_text(
         text,
         mx + s(14),
         my + (title_h + ascb - descb) / 2,
         mx + mw - s(20),
-        &format!("Canvas Size  (now {} × {} px)", m.orig_w, m.orig_h),
+        &format!("{}  ({} × {} {px_unit})", i18n::tr("Canvas size"), m.orig_w, m.orig_h),
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -3488,21 +3758,21 @@ fn render_canvas_size_modal(
 
     // Width & Height fields on the left
     for (fld, lbl, val, dy) in [
-        (0u8, "Width:", m.w_text.as_str(), 0),
-        (1u8, "Height:", m.h_text.as_str(), s(36)),
+        (0u8, w_lbl, m.w_text.as_str(), 0),
+        (1u8, h_lbl, m.h_text.as_str(), s(36)),
     ] {
         let y = top_y + dy;
-        surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + s(62), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-        let ix = pad + s(66);
+        surf.draw_text(text, pad, y + (bh + asc9 - desc9) / 2, pad + wh_lbl_w + s(4), lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+        let ix = pad + wh_lbl_w + s(8);
         let iw = s(96);
-        draw_modal_input(surf, text, ix, y, iw, bh, val, m.active_field == fld, pal, scale);
+        draw_modal_input(surf, text, (ix, y, iw, bh), val, m.active_field == fld, pal, scale);
         hits.push(HitBox { x: ix, y, w: iw, h: bh, action: HitAction::CanvasField(fld) });
-        surf.draw_text(text, ix + iw + s(6), y + (bh + asc9 - desc9) / 2, ix + iw + s(30), "px", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.dim);
+        surf.draw_text(text, ix + iw + s(6), y + (bh + asc9 - desc9) / 2, ix + iw + s(38), px_unit, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.dim);
     }
 
     // 3x3 Interactive AnchorGrid on the right
     let grid_x = mx + mw - s(112);
-    surf.draw_text(text, grid_x, top_y - s(2) + asc9, grid_x + s(96), "Anchor:", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, grid_x, top_y - s(2) + asc9, mx + mw - s(12), i18n::tr("Anchor:"), UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
     let gx0 = grid_x;
     let gy0 = top_y + s(20);
     let cell = s(28);
@@ -3532,10 +3802,6 @@ fn render_canvas_size_modal(
 
     // Transparent fill checkbox
     let ty = top_y + s(116);
-    let tr_lbl = format!(
-        "{} Fill new area with transparency (else Colour 2)",
-        if m.transparent { "[x]" } else { "[ ]" }
-    );
     surf.fill_rect(pad, ty, mw - s(32), bh, if hover == Some(&HitAction::CanvasToggleTransparent) { pal.hover } else { pal.btn });
     surf.stroke_rect(pad, ty, mw - s(32), bh, line_px, pal.btn_border);
     surf.draw_text(text, pad + s(8), ty + (bh + asc9 - desc9) / 2, mx + mw - s(20), &tr_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
@@ -3546,18 +3812,16 @@ fn render_canvas_size_modal(
     let foot_y = my + mh - foot_h;
     surf.fill_rect(mx + line_px, foot_y, mw - line_px * 2, line_px, pal.line);
     let fby = foot_y + (foot_h - s(28)) / 2;
-    let cancel_x = mx + mw - s(16) - s(84);
-    let ok_x = cancel_x - s(8) - s(84);
-    surf.fill_rect(ok_x, fby, s(84), s(28), if hover == Some(&HitAction::CanvasApply) { pal.accent_hi } else { pal.accent });
-    let okw = text.measure_width("OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
-    surf.draw_text(text, ok_x + (s(84) - okw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + s(84), "OK", UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
-    hits.push(HitBox { x: ok_x, y: fby, w: s(84), h: s(28), action: HitAction::CanvasApply });
+    let cancel_x = mx + mw - s(16) - cancel_bw;
+    let ok_x = cancel_x - s(8) - ok_bw;
+    surf.fill_rect(ok_x, fby, ok_bw, s(28), if hover == Some(&HitAction::CanvasApply) { pal.accent_hi } else { pal.accent });
+    surf.draw_text(text, ok_x + (ok_bw - ok_tw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + ok_bw, ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
+    hits.push(HitBox { x: ok_x, y: fby, w: ok_bw, h: s(28), action: HitAction::CanvasApply });
 
-    surf.fill_rect(cancel_x, fby, s(84), s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
-    surf.stroke_rect(cancel_x, fby, s(84), s(28), line_px, pal.btn_border);
-    let cw = text.measure_width("Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, cancel_x + (s(84) - cw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + s(84), "Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-    hits.push(HitBox { x: cancel_x, y: fby, w: s(84), h: s(28), action: HitAction::ModalClose });
+    surf.fill_rect(cancel_x, fby, cancel_bw, s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
+    surf.stroke_rect(cancel_x, fby, cancel_bw, s(28), line_px, pal.btn_border);
+    surf.draw_text(text, cancel_x + (cancel_bw - cancel_tw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + cancel_bw, cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    hits.push(HitBox { x: cancel_x, y: fby, w: cancel_bw, h: s(28), action: HitAction::ModalClose });
 }
 
 fn render_quality_modal(
@@ -3575,7 +3839,16 @@ fn render_quality_modal(
     let wh = surf.height() as i32;
     surf.blend_rect(0, 0, ww, wh, (0, 0, 0), 120);
 
-    let mw = s(380).min(ww - s(32));
+    let q_word = i18n::tr("Quality:").trim_end_matches(':');
+    let title_str = format!("{} — {q_word}", m.fmt_label);
+    let body_str = format!("{q_word} ({}) : {}%", "1-100", m.quality);
+    let ok_lbl = if m.target_path.is_some() { i18n::tr("Save") } else { i18n::tr("OK") };
+    let cancel_lbl = i18n::tr("Cancel");
+    let okw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
+    let cw = text.measure_width(cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let ok_bw = (okw + s(28)).max(s(84));
+    let cancel_bw = (cw + s(28)).max(s(84));
+    let mw = s(380).max(ok_bw + cancel_bw + s(48)).min(ww - s(32));
     let mh = s(188).min(wh - s(32));
     let mx = (ww - mw) / 2;
     let my = (wh - mh) / 2;
@@ -3592,7 +3865,7 @@ fn render_quality_modal(
         mx + s(14),
         my + (title_h + ascb - descb) / 2,
         mx + mw - s(20),
-        &format!("{} Quality", m.fmt_label),
+        &title_str,
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiBold,
@@ -3606,7 +3879,7 @@ fn render_quality_modal(
         pad,
         y1 + asc9,
         mx + mw - s(16),
-        &format!("{} quality (1-100, higher = sharper): {}%", m.fmt_label, m.quality),
+        &body_str,
         UI_FONT_LOGICAL_PX,
         scale,
         FontRole::UiRegular,
@@ -3639,24 +3912,21 @@ fn render_quality_modal(
     let foot_y = my + mh - foot_h;
     surf.fill_rect(mx + line_px, foot_y, mw - line_px * 2, line_px, pal.line);
     let fby = foot_y + (foot_h - s(28)) / 2;
-    let cancel_x = mx + mw - s(16) - s(84);
-    let ok_x = cancel_x - s(8) - s(84);
-    let ok_lbl = if m.target_path.is_some() { "Save" } else { "OK" };
-    surf.fill_rect(ok_x, fby, s(84), s(28), if hover == Some(&HitAction::QualityApply) { pal.accent_hi } else { pal.accent });
-    let okw = text.measure_width(ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold);
-    surf.draw_text(text, ok_x + (s(84) - okw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + s(84), ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
-    hits.push(HitBox { x: ok_x, y: fby, w: s(84), h: s(28), action: HitAction::QualityApply });
+    let cancel_x = mx + mw - s(16) - cancel_bw;
+    let ok_x = cancel_x - s(8) - ok_bw;
+    surf.fill_rect(ok_x, fby, ok_bw, s(28), if hover == Some(&HitAction::QualityApply) { pal.accent_hi } else { pal.accent });
+    surf.draw_text(text, ok_x + (ok_bw - okw) / 2, fby + (s(28) + asc9 - desc9) / 2, ok_x + ok_bw, ok_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiBold, contrast_ink(pal.accent));
+    hits.push(HitBox { x: ok_x, y: fby, w: ok_bw, h: s(28), action: HitAction::QualityApply });
 
-    surf.fill_rect(cancel_x, fby, s(84), s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
-    surf.stroke_rect(cancel_x, fby, s(84), s(28), line_px, pal.btn_border);
-    let cw = text.measure_width("Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    surf.draw_text(text, cancel_x + (s(84) - cw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + s(84), "Cancel", UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
-    hits.push(HitBox { x: cancel_x, y: fby, w: s(84), h: s(28), action: HitAction::ModalClose });
+    surf.fill_rect(cancel_x, fby, cancel_bw, s(28), if hover == Some(&HitAction::ModalClose) { pal.hover } else { pal.btn });
+    surf.stroke_rect(cancel_x, fby, cancel_bw, s(28), line_px, pal.btn_border);
+    surf.draw_text(text, cancel_x + (cancel_bw - cw) / 2, fby + (s(28) + asc9 - desc9) / 2, cancel_x + cancel_bw, cancel_lbl, UI_FONT_LOGICAL_PX, scale, FontRole::UiRegular, pal.text);
+    hits.push(HitBox { x: cancel_x, y: fby, w: cancel_bw, h: s(28), action: HitAction::ModalClose });
 }
 
 pub fn build_recent_dropdown(cfg: &PaintConfig) -> Vec<DropdownEntry> {
     if cfg.recent.is_empty() {
-        return vec![DropdownEntry::act("recent_empty", "(No recent files)", "").with_enabled(false)];
+        return vec![DropdownEntry::act("recent_empty", i18n::tr("(No recent files)"), "").with_enabled(false)];
     }
     let mut out: Vec<DropdownEntry> = cfg
         .recent
@@ -3672,7 +3942,7 @@ pub fn build_recent_dropdown(cfg: &PaintConfig) -> Vec<DropdownEntry> {
         })
         .collect();
     out.push(DropdownEntry::sep());
-    out.push(DropdownEntry::act("clear_recent", "Clear recent list", ""));
+    out.push(DropdownEntry::act("clear_recent", i18n::tr("Clear recent list"), ""));
     out
 }
 
@@ -3685,78 +3955,79 @@ pub fn build_menubar_dropdown(
     layers_panel_open: bool,
     is_fullscreen: bool,
 ) -> Vec<DropdownEntry> {
+    let q_word = i18n::tr("Quality:").trim_end_matches(':');
     match index {
         0 => vec![
-            DropdownEntry::act("new", "New", "Ctrl+N"),
-            DropdownEntry::act("new_clip", "New from clipboard", "Ctrl+Alt+N"),
-            DropdownEntry::act("open", "Open...", "Ctrl+O"),
-            DropdownEntry::act("open_recent_menu", "Open recent  ▸", "").with_enabled(!cfg.recent.is_empty()),
+            DropdownEntry::act("new", i18n::tr("New"), "Ctrl+N"),
+            DropdownEntry::act("new_clip", i18n::tr("New from clipboard"), "Ctrl+Alt+N"),
+            DropdownEntry::act("open", i18n::tr("Open..."), "Ctrl+O"),
+            DropdownEntry::act("open_recent_menu", i18n::tr("Open recent  ▸"), "").with_enabled(!cfg.recent.is_empty()),
             DropdownEntry::sep(),
-            DropdownEntry::act("save", "Save", "Ctrl+S"),
-            DropdownEntry::act("save_as", "Save as...", "Ctrl+Shift+S"),
-            DropdownEntry::act("jpeg_quality", &format!("JPEG quality ({}%)...", cfg.jpeg_quality), ""),
-            DropdownEntry::act("webp_quality", &format!("WebP quality ({}%)...", cfg.webp_quality), ""),
+            DropdownEntry::act("save", i18n::tr("Save"), "Ctrl+S"),
+            DropdownEntry::act("save_as", i18n::tr("Save as..."), "Ctrl+Shift+S"),
+            DropdownEntry::act("jpeg_quality", &format!("{} ({}%)...", i18n::tr("JPEG save quality"), cfg.jpeg_quality), ""),
+            DropdownEntry::act("webp_quality", &format!("{q_word} WebP ({}%)...", cfg.webp_quality), ""),
             DropdownEntry::sep(),
-            DropdownEntry::act("show_in_folder", "Show in folder", "").with_enabled(canvas.path.is_some()),
+            DropdownEntry::act("show_in_folder", i18n::tr("Show in folder"), "").with_enabled(canvas.path.is_some()),
             DropdownEntry::sep(),
-            DropdownEntry::act("finish_close", "Save, copy and close", "Ctrl+Return"),
-            DropdownEntry::act("finish_stay", "Save and copy", "Ctrl+Shift+Return"),
-            DropdownEntry::act("copy_whole", "Copy picture to clipboard", "Ctrl+Shift+C"),
+            DropdownEntry::act("finish_close", i18n::tr("Save, copy and close"), "Ctrl+Return"),
+            DropdownEntry::act("finish_stay", i18n::tr("Save and copy"), "Ctrl+Shift+Return"),
+            DropdownEntry::act("copy_whole", i18n::tr("Copy picture to clipboard"), "Ctrl+Shift+C"),
             DropdownEntry::sep(),
-            DropdownEntry::act("exit", "Exit", "Ctrl+Q"),
+            DropdownEntry::act("exit", i18n::tr("Exit"), "Ctrl+Q"),
         ],
         1 => {
             let undo_lbl = match canvas.undo_name() {
-                Some(n) => format!("Undo {n}"),
-                None => "Undo".into(),
+                Some(n) => format!("{} {}", i18n::tr("Undo"), i18n::tr_dyn(n)),
+                None => i18n::tr("Undo").into(),
             };
             let redo_lbl = match canvas.redo_name() {
-                Some(n) => format!("Redo {n}"),
-                None => "Redo".into(),
+                Some(n) => format!("{} {}", i18n::tr("Redo"), i18n::tr_dyn(n)),
+                None => i18n::tr("Redo").into(),
             };
             vec![
                 DropdownEntry::act("undo", &undo_lbl, "Ctrl+Z").with_enabled(canvas.can_undo()),
                 DropdownEntry::act("redo", &redo_lbl, "Ctrl+Y").with_enabled(canvas.can_redo()),
                 DropdownEntry::sep(),
-                DropdownEntry::act("cut", "Cut", "Ctrl+X"),
-                DropdownEntry::act("copy", "Copy", "Ctrl+C"),
-                DropdownEntry::act("paste", "Paste", "Ctrl+V"),
-                DropdownEntry::act("paste_layer", "Paste as new layer", "Ctrl+Shift+V"),
-                DropdownEntry::act("paste_file", "Paste from file...", ""),
-                DropdownEntry::act("delete", "Delete selection", "Del"),
+                DropdownEntry::act("cut", i18n::tr("Cut"), "Ctrl+X"),
+                DropdownEntry::act("copy", i18n::tr("Copy"), "Ctrl+C"),
+                DropdownEntry::act("paste", i18n::tr("Paste"), "Ctrl+V"),
+                DropdownEntry::act("paste_layer", i18n::tr("Paste as new layer"), "Ctrl+Shift+V"),
+                DropdownEntry::act("paste_file", i18n::tr("Paste from file..."), ""),
+                DropdownEntry::act("delete", i18n::tr("Delete selection"), "Del"),
                 DropdownEntry::sep(),
-                DropdownEntry::act("select_all", "Select all", "Ctrl+A"),
-                DropdownEntry::act("deselect", "Deselect", "Ctrl+D"),
+                DropdownEntry::act("select_all", i18n::tr("Select all"), "Ctrl+A"),
+                DropdownEntry::act("deselect", i18n::tr("Deselect"), "Ctrl+D"),
             ]
         }
         2 => vec![
-            DropdownEntry::act("tool:crop", "Crop...", "C"),
-            DropdownEntry::act("crop_sel", "Crop to selection", "Ctrl+Shift+X"),
-            DropdownEntry::act("autocrop", "Auto-crop (trim borders)", "Ctrl+Shift+T"),
+            DropdownEntry::act("tool:crop", i18n::tr("Crop..."), "C"),
+            DropdownEntry::act("crop_sel", i18n::tr("Crop to selection"), "Ctrl+Shift+X"),
+            DropdownEntry::act("autocrop", i18n::tr("Auto-crop (trim borders)"), "Ctrl+Shift+T"),
             DropdownEntry::sep(),
-            DropdownEntry::act("resize_skew", "Resize and skew...", "Ctrl+W"),
-            DropdownEntry::act("canvas_size", "Canvas size...", "Ctrl+Shift+W"),
+            DropdownEntry::act("resize_skew", i18n::tr("Resize and skew..."), "Ctrl+W"),
+            DropdownEntry::act("canvas_size", i18n::tr("Canvas size..."), "Ctrl+Shift+W"),
             DropdownEntry::sep(),
-            DropdownEntry::act("rot90", "Rotate right 90°", "Ctrl+R"),
-            DropdownEntry::act("rot270", "Rotate left 90°", "Ctrl+Shift+R"),
-            DropdownEntry::act("rot180", "Rotate 180°", ""),
-            DropdownEntry::act("fliph", "Flip horizontal", ""),
-            DropdownEntry::act("flipv", "Flip vertical", ""),
+            DropdownEntry::act("rot90", i18n::tr("Rotate right 90°"), "Ctrl+R"),
+            DropdownEntry::act("rot270", i18n::tr("Rotate left 90°"), "Ctrl+Shift+R"),
+            DropdownEntry::act("rot180", i18n::tr("Rotate 180°"), ""),
+            DropdownEntry::act("fliph", i18n::tr("Flip horizontal"), ""),
+            DropdownEntry::act("flipv", i18n::tr("Flip vertical"), ""),
             DropdownEntry::sep(),
-            DropdownEntry::act("blur_sel", "Blur selection", ""),
-            DropdownEntry::act("pix_sel", "Pixelate selection", ""),
-            DropdownEntry::act("invert", "Invert colours", "Ctrl+Shift+I"),
+            DropdownEntry::act("blur_sel", i18n::tr("Blur selection"), ""),
+            DropdownEntry::act("pix_sel", i18n::tr("Pixelate selection"), ""),
+            DropdownEntry::act("invert", i18n::tr("Invert colours"), "Ctrl+Shift+I"),
         ],
         3 => vec![
-            DropdownEntry::act("zoom_in", "Zoom in", "Ctrl++"),
-            DropdownEntry::act("zoom_out", "Zoom out", "Ctrl+-"),
-            DropdownEntry::act("zoom_fit", "Fit to window", "Ctrl+0"),
-            DropdownEntry::act("zoom_100", "Actual size (100%)", "Ctrl+1"),
+            DropdownEntry::act("zoom_in", i18n::tr("Zoom in"), "Ctrl++"),
+            DropdownEntry::act("zoom_out", i18n::tr("Zoom out"), "Ctrl+-"),
+            DropdownEntry::act("zoom_fit", i18n::tr("Fit to window"), "Ctrl+0"),
+            DropdownEntry::act("zoom_100", i18n::tr("Actual size (100%)"), "Ctrl+1"),
             DropdownEntry::sep(),
-            DropdownEntry::check("toggle_layers", "Layers", "Ctrl+L", layers_panel_open),
-            DropdownEntry::check("toggle_grid", "Pixel grid", "Ctrl+G", cfg.grid),
-            DropdownEntry::check("toggle_status", "Status bar", "", cfg.statusbar),
-            DropdownEntry::check("toggle_fullscreen", "Full screen", "F11", is_fullscreen),
+            DropdownEntry::check("toggle_layers", i18n::tr("Layers"), "Ctrl+L", layers_panel_open),
+            DropdownEntry::check("toggle_grid", i18n::tr("Pixel grid"), "Ctrl+G", cfg.grid),
+            DropdownEntry::check("toggle_status", i18n::tr("Status bar"), "", cfg.statusbar),
+            DropdownEntry::check("toggle_fullscreen", i18n::tr("Full screen"), "F11", is_fullscreen),
         ],
         4 => {
             let mut out = Vec::new();
@@ -3769,32 +4040,32 @@ pub fn build_menubar_dropdown(
                 ));
             }
             out.push(DropdownEntry::sep());
-            out.push(DropdownEntry::act("swap_colors", "Swap colours", "X"));
-            out.push(DropdownEntry::act("default_colors", "Black and white", "D"));
-            out.push(DropdownEntry::act("edit_colors", "Edit colours...", ""));
+            out.push(DropdownEntry::act("swap_colors", i18n::tr("Swap colours"), "X"));
+            out.push(DropdownEntry::act("default_colors", i18n::tr("Black and white"), "D"));
+            out.push(DropdownEntry::act("edit_colors", i18n::tr("Edit colours..."), ""));
             out
         }
         _ => vec![
-            DropdownEntry::act("shortcuts", "Keyboard shortcuts", "F1"),
-            DropdownEntry::act("about", "About Paint", ""),
+            DropdownEntry::act("shortcuts", i18n::tr("Keyboard shortcuts"), "F1"),
+            DropdownEntry::act("about", i18n::tr("About Paint"), ""),
         ],
     }
 }
 
 pub fn build_rotate_dropdown() -> Vec<DropdownEntry> {
     vec![
-        DropdownEntry::act("rot90", "Rotate right 90°", ""),
-        DropdownEntry::act("rot270", "Rotate left 90°", ""),
-        DropdownEntry::act("rot180", "Rotate 180°", ""),
+        DropdownEntry::act("rot90", i18n::tr("Rotate right 90°"), ""),
+        DropdownEntry::act("rot270", i18n::tr("Rotate left 90°"), ""),
+        DropdownEntry::act("rot180", i18n::tr("Rotate 180°"), ""),
         DropdownEntry::sep(),
-        DropdownEntry::act("fliph", "Flip horizontal", ""),
-        DropdownEntry::act("flipv", "Flip vertical", ""),
+        DropdownEntry::act("fliph", i18n::tr("Flip horizontal"), ""),
+        DropdownEntry::act("flipv", i18n::tr("Flip vertical"), ""),
     ]
 }
 
 pub fn build_zoom_dropdown() -> Vec<DropdownEntry> {
     vec![
-        DropdownEntry::act("zoom_fit", "Fit to window", ""),
+        DropdownEntry::act("zoom_fit", i18n::tr("Fit to window"), ""),
         DropdownEntry::sep(),
         DropdownEntry::act("zoom:0.25", "25%", ""),
         DropdownEntry::act("zoom:0.5", "50%", ""),

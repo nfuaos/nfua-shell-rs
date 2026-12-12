@@ -167,10 +167,8 @@ impl CoverLoader {
 
     fn insert(&mut self, key: CacheKey, img: Option<DecodedImage>) {
         let bytes = img.as_ref().map(|i| i.bgra.len()).unwrap_or(0);
-        if let Some(old) = self.cache.insert(key.clone(), img) {
-            if let Some(o) = old {
-                self.cache_bytes = self.cache_bytes.saturating_sub(o.bgra.len());
-            }
+        if let Some(Some(o)) = self.cache.insert(key.clone(), img) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(o.bgra.len());
         }
         self.order.push_back(key);
         self.cache_bytes += bytes;
@@ -242,7 +240,7 @@ pub fn decode_file(path: &Path, target_w: u32, target_h: u32, mode: CoverMode) -
     let raw = resized.into_raw();
     let mut bgra = vec![0u8; raw.len()];
     let mut has_alpha = false;
-    for (s, d) in raw.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (s, d) in raw.as_chunks::<4>().0.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];

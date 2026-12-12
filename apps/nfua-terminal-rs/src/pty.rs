@@ -74,6 +74,10 @@ impl PtyPane {
         if rc != 0 {
             return Err("openpty failed".into());
         }
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
 
         let work_dir = cwd
             .filter(|p| p.is_dir())
@@ -96,6 +100,35 @@ impl PtyPane {
             return Err("empty command".into());
         }
 
+        // Prepare chdir path, argv pointers, and sanitized environment BEFORE fork() so the
+        // child only executes async-signal-safe syscalls (never locking `std::env` or `malloc`).
+        let work_dir_cstr = CString::new(work_dir.to_string_lossy().as_bytes())
+            .unwrap_or_else(|_| CString::new("/").unwrap());
+        let mut ptrs: Vec<*const libc::c_char> =
+            prog_and_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+
+        let mut env_entries: Vec<CString> = Vec::new();
+        for (k, v) in env::vars() {
+            if nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
+                || k.starts_with("NFUA_TERMINAL_")
+                || k == "TERM"
+                || k == "COLORTERM"
+            {
+                continue;
+            }
+            if let Ok(entry) = CString::new(format!("{k}={v}")) {
+                env_entries.push(entry);
+            }
+        }
+        env_entries.push(CString::new("TERM=xterm-256color").unwrap());
+        env_entries.push(CString::new("COLORTERM=truecolor").unwrap());
+        let mut env_ptrs: Vec<*mut libc::c_char> = env_entries
+            .iter()
+            .map(|s| s.as_ptr() as *mut libc::c_char)
+            .collect();
+        env_ptrs.push(std::ptr::null_mut());
+
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             unsafe {
@@ -106,6 +139,15 @@ impl PtyPane {
         }
         if pid == 0 {
             unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
                 libc::close(master);
                 libc::setsid();
                 libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
@@ -115,21 +157,10 @@ impl PtyPane {
                 if slave > 2 {
                     libc::close(slave);
                 }
-            }
-            let _ = env::set_current_dir(&work_dir);
-            // Strip agent/internal markers cleanly
-            for (k, _) in env::vars() {
-                if k.starts_with("CLAUDE") || k.starts_with("NFUA_TERMINAL_") {
-                    env::remove_var(&k);
-                }
-            }
-            env::set_var("TERM", "xterm-256color");
-            env::set_var("COLORTERM", "truecolor");
-            let mut ptrs: Vec<*const libc::c_char> =
-                prog_and_args.iter().map(|s| s.as_ptr()).collect();
-            ptrs.push(std::ptr::null());
-            unsafe {
-                libc::execvp(ptrs[0], ptrs.as_ptr());
+                let _ = libc::chdir(work_dir_cstr.as_ptr());
+                // Pass pre-built envp directly via execvpe: zero allocations and zero mutation
+                // of global `environ` after fork().
+                libc::execvpe(ptrs[0], ptrs.as_ptr(), env_ptrs.as_ptr().cast());
                 libc::_exit(127);
             }
         }
@@ -180,15 +211,9 @@ impl PtyPane {
     }
 
     pub fn write_paste(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.grid.bracketed_paste {
-            self.write_bytes(b"\x1b[200~");
-            self.write_bytes(text.as_bytes());
-            self.write_bytes(b"\x1b[201~");
-        } else {
-            self.write_bytes(text.as_bytes());
+        let bytes = paste_bytes(text, self.grid.bracketed_paste);
+        if !bytes.is_empty() {
+            self.write_bytes(&bytes);
         }
     }
 
@@ -196,18 +221,23 @@ impl PtyPane {
         if !self.alive {
             return false;
         }
+        const MAX_READ_PER_TICK: usize = 256 * 1024;
         let mut buf = [0u8; 32768];
         let mut got = false;
-        loop {
+        let mut total_read = 0usize;
+        while total_read < MAX_READ_PER_TICK {
+            let chunk = buf.len().min(MAX_READ_PER_TICK - total_read);
             let n = unsafe {
                 libc::read(
                     self.master_fd,
                     buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
+                    chunk,
                 )
             };
             if n > 0 {
-                self.grid.feed(&buf[..n as usize]);
+                let n = n as usize;
+                self.grid.feed(&buf[..n]);
+                total_read += n;
                 got = true;
             } else if n == 0 {
                 self.alive = false;
@@ -313,17 +343,17 @@ impl PtyPane {
     }
 
     pub fn current_dir(&self) -> PathBuf {
-        if let Some(ref uri) = self.grid.cwd_uri {
-            if let Some(path) = file_uri_to_path(uri) {
-                if path.is_dir() {
-                    return path;
-                }
-            }
-        }
         if self.child_pid > 0 {
             if let Ok(p) = fs::read_link(format!("/proc/{}/cwd", self.child_pid)) {
                 if p.is_dir() {
                     return p;
+                }
+            }
+        }
+        if let Some(ref uri) = self.grid.cwd_uri {
+            if let Some(path) = file_uri_to_path(uri) {
+                if path.is_dir() {
+                    return path;
                 }
             }
         }
@@ -546,10 +576,10 @@ impl PtyPane {
         {
             return None;
         }
-        if !allow_without_pty_check {
-            if self.has_foreground_child() || !pty_allows_suggestions(self.master_fd) {
-                return None;
-            }
+        if !allow_without_pty_check
+            && (self.has_foreground_child() || !pty_allows_suggestions(self.master_fd))
+        {
+            return None;
         }
         let prefix = self.grid.current_line_prefix();
         let typed = LocalSuggester::extract_typed_command(
@@ -630,28 +660,37 @@ fn default_shell() -> String {
     "/bin/sh".into()
 }
 
-fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let encoded = &rest[slash..];
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let raw = encoded.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(v) = u8::from_str_radix(
-                std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or(""),
-                16,
-            ) {
-                bytes.push(v);
-                i += 3;
-                continue;
+/// Sanitize text for terminal paste by stripping ESC (`0x1b`), dangerous C0
+/// controls (keeping `\t`, `\n`, `\r`), and C1 controls (`U+0080..=U+009F`).
+/// When `bracketed` is true, wraps the sanitized bytes in `\x1b[200~...\x1b[201~`.
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let cleaned: String = text
+        .chars()
+        .filter(|&c| {
+            let u = c as u32;
+            if u <= 0x1f || u == 0x7f || (0x80..=0x9f).contains(&u) {
+                matches!(c, '\t' | '\n' | '\r')
+            } else {
+                true
             }
-        }
-        bytes.push(raw[i]);
-        i += 1;
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return Vec::new();
     }
-    Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()))
+    if bracketed {
+        let mut out = Vec::with_capacity(cleaned.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(cleaned.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        cleaned.into_bytes()
+    }
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    crate::vt::parse_local_file_uri(uri)
 }
 
 #[cfg(test)]
@@ -742,5 +781,55 @@ mod tests {
         pane.sel_start = Some((0, 0));
         pane.sel_end = Some((0, 5));
         assert_eq!(pane.selected_text(), "a日本b");
+    }
+
+    #[test]
+    fn test_paste_bytes_strips_esc_c0_c1_and_preserves_utf8() {
+        // Attempting bracketed-paste breakout with ESC or C1 CSI must fail cleanly.
+        let payload = "hello\x1b[201~;rm -rf /\u{009b}201~!\x03\x07\x7f\t\n\rПривіт";
+        let bracketed = paste_bytes(payload, true);
+        let s = std::str::from_utf8(&bracketed).unwrap();
+        assert!(s.starts_with("\x1b[200~"));
+        assert!(s.ends_with("\x1b[201~"));
+        let inner = &s["\x1b[200~".len()..s.len() - "\x1b[201~".len()];
+        assert_eq!(inner, "hello[201~;rm -rf /201~!\t\n\rПривіт");
+        assert!(!inner.contains('\x1b'));
+        assert!(!inner.contains('\x03'));
+        assert!(!inner.contains('\u{009b}'));
+        assert_eq!(paste_bytes("\x1b\x00\u{009b}", true), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_pty_child_sigpipe_is_default() {
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "yes | head -n 1".to_string(),
+        ];
+        let mut pane = PtyPane::spawn(9, 40, 10, true, 1000, None, Some(&args)).expect("spawn");
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while pane.alive && std::time::Instant::now() < dl {
+            let mut pfd = libc::pollfd {
+                fd: pane.master_fd,
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut pfd, 1, 50) };
+            pane.read_available();
+        }
+        assert!(!pane.alive, "yes | head -n 1 must exit cleanly instead of hanging on SIGPIPE");
+    }
+
+    #[test]
+    fn test_read_available_caps_per_tick() {
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "dd if=/dev/zero bs=65536 count=8 2>/dev/null | tr '\\0' 'A'".to_string(),
+        ];
+        let mut pane = PtyPane::spawn(10, 40, 10, true, 1000, None, Some(&args)).expect("spawn");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        // One call reads at most 256 KiB; pane stays alive/readable for remaining bytes.
+        assert!(pane.read_available());
     }
 }

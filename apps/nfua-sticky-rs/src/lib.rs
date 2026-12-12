@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -78,7 +79,11 @@ pub(crate) fn stop_requested() -> bool {
 /// An event x11rb already buffered (read while waiting for a reply) never makes the socket
 /// readable again, so it is returned straight away instead of sleeping on it. `Err(())` means
 /// the X connection is gone: the caller must stop instead of spinning on a hung-up socket.
-pub(crate) fn wait_x_or_signal(conn: &RustConnection, xfd: i32) -> Result<Option<Event>, ()> {
+pub(crate) fn wait_x_or_signal_until(
+    conn: &RustConnection,
+    xfd: i32,
+    deadline: Option<Instant>,
+) -> Result<Option<Event>, ()> {
     match conn.poll_for_event() {
         Ok(Some(ev)) => return Ok(Some(ev)),
         Ok(None) => {}
@@ -89,14 +94,19 @@ pub(crate) fn wait_x_or_signal(conn: &RustConnection, xfd: i32) -> Result<Option
         libc::pollfd { fd: SIG_WAKE_RX.load(Ordering::SeqCst), events: libc::POLLIN, revents: 0 },
     ];
     let n = if pfds[1].fd >= 0 { 2 } else { 1 };
+    let timeout_ms = poll_timeout_ms(deadline, Instant::now());
     // SAFETY: `pfds` is a valid array of `n` pollfd structs.
     unsafe {
-        libc::poll(pfds.as_mut_ptr(), n, -1);
+        libc::poll(pfds.as_mut_ptr(), n, timeout_ms);
     }
     if x_fd_hung_up(pfds[0].revents) {
         return Err(());
     }
     Ok(None)
+}
+
+pub(crate) fn wait_x_or_signal(conn: &RustConnection, xfd: i32) -> Result<Option<Event>, ()> {
+    wait_x_or_signal_until(conn, xfd, None)
 }
 
 /// True when `poll(2)` reports the X socket as closed or broken.
@@ -320,8 +330,8 @@ impl AppState {
         }
         let geom = self.new_place(near);
         let col = colour.unwrap_or(self.settings.colour.as_str());
-        let note = NoteRecord::new(text, Some(col), Some(geom), None);
-        if let Err(e) = store::save_note(&note, self.bypass_gate) {
+        let mut note = NoteRecord::new(text, Some(col), Some(geom), None);
+        if let Err(e) = store::save_note(&mut note, self.bypass_gate) {
             self.last_error = e;
             return None;
         }
@@ -348,7 +358,7 @@ impl AppState {
             return false;
         }
         d.open = true;
-        if let Err(e) = store::save_note(&d, self.bypass_gate) {
+        if let Err(e) = store::save_note(&mut d, self.bypass_gate) {
             self.last_error = e;
             return false;
         }
@@ -444,9 +454,9 @@ impl AppState {
                 self.scale,
                 self.light,
                 self.accent,
-                DISPLAY_NAME,
-                "Delete this note?\nIt will be moved to Recently deleted for 7 days.",
-                "Delete",
+                i18n::tr(DISPLAY_NAME),
+                i18n::tr("Delete this note?\nIt will be moved to Recently deleted for 7 days."),
+                i18n::tr("Delete"),
                 true,
             );
             if !ok {
@@ -466,7 +476,7 @@ impl AppState {
             if d.text != self.notes[idx].note.text || d.html != self.notes[idx].note.html {
                 d.modified = store::now_unix();
             }
-            store::save_note(&d, self.bypass_gate)
+            store::save_note(&mut d, self.bypass_gate)
         };
         if let Err(e) = res {
             self.last_error = e.clone();
@@ -501,7 +511,7 @@ impl AppState {
                 } else {
                     d.deleted = Some(store::now_unix());
                     d.open = false;
-                    let _ = store::save_note(&d, self.bypass_gate);
+                    let _ = store::save_note(&mut d, self.bypass_gate);
                 }
             }
         }
@@ -514,7 +524,7 @@ impl AppState {
                 if d.deleted.is_some() {
                     d.deleted = None;
                     d.open = false;
-                    let _ = store::save_note(&d, self.bypass_gate);
+                    let _ = store::save_note(&mut d, self.bypass_gate);
                 }
             }
         }
@@ -526,8 +536,13 @@ impl AppState {
             return;
         }
         let n = ids.len();
-        let msg = if n == 1 {
-            "Delete this note for good? This cannot be undone.".to_string()
+        let msg = if n == 1 || i18n::current_locale() != "en" {
+            let base = i18n::tr("Delete this note for good? This cannot be undone.");
+            if n == 1 {
+                base.to_owned()
+            } else {
+                format!("({n}) {base}")
+            }
         } else {
             format!("Delete these {n} notes for good? This cannot be undone.")
         };
@@ -540,9 +555,9 @@ impl AppState {
             self.scale,
             self.light,
             self.accent,
-            DISPLAY_NAME,
+            i18n::tr(DISPLAY_NAME),
             &msg,
-            "Delete",
+            i18n::tr("Delete"),
             true,
         );
         if !ok {
@@ -727,6 +742,7 @@ impl AppState {
 
 fn run_gui(opts: LaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     install_signal_wake_pipe();
     unsafe {
         libc::signal(
@@ -743,8 +759,20 @@ fn run_gui(opts: LaunchOpts) -> i32 {
     let _lock: Option<InstanceLock>;
     let mut server: Option<LineServer> = None;
 
-    if opts.standalone || opts.shot_note.is_some() || opts.shot_list.is_some() {
+    if opts.shot_note.is_some() || opts.shot_list.is_some() {
         _lock = None;
+    } else if opts.standalone {
+        match InstanceLock::acquire_at(&ipc::lock_path(APP), Duration::from_millis(60)) {
+            Ok(Some(lk)) => _lock = Some(lk),
+            Ok(None) => {
+                eprintln!("{APP}: another Sticky Notes instance holds the instance lock");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{APP}: cannot acquire instance lock: {e}");
+                return 1;
+            }
+        }
     } else {
         match InstanceLock::acquire_at(&ipc::lock_path(APP), Duration::from_millis(60)) {
             Ok(Some(lk)) => {
@@ -763,8 +791,9 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                     _ => 1,
                 };
             }
-            Err(_) => {
-                _lock = None;
+            Err(e) => {
+                eprintln!("{APP}: cannot acquire instance lock: {e}");
+                return 1;
             }
         }
     }
@@ -832,7 +861,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         tray: None,
         clip: ClipboardData::default(),
         quitting: false,
-        bypass_gate: opts.standalone || opts.shot_note.is_some() || opts.shot_list.is_some(),
+        bypass_gate: false,
         last_error: String::new(),
         last_theme_check: Instant::now(),
     };
@@ -892,8 +921,15 @@ fn run_gui(opts: LaunchOpts) -> i32 {
 
     let xfd = state.conn.stream().as_raw_fd();
     let settings_file = store::settings_path();
-    let mut theme_watch =
-        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), settings_file.clone()]).ok();
+    let locale_file = i18n::locale_file();
+    let mut locale_sig = config::signature(&locale_file);
+    let mut theme_watch = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        locale_file.clone(),
+        settings_file.clone(),
+    ])
+    .ok();
 
     // An event x11rb buffered while rendering (reply requests read the socket) never makes the
     // fd readable again: it is fetched before sleeping and handled first in the next round.
@@ -925,11 +961,11 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 }
                 TrayAction::ContextMenu(rx, ry) => {
                     let items = vec![
-                        MenuItem::action("new_note", "New Note"),
-                        MenuItem::action("notes_list", "Notes List"),
-                        MenuItem::action("show_all", "Show All"),
+                        MenuItem::action("new_note", i18n::tr("New Note")),
+                        MenuItem::action("notes_list", i18n::tr("Notes List")),
+                        MenuItem::action("show_all", i18n::tr("Show All")),
                         MenuItem::Separator,
-                        MenuItem::action("quit", "Quit"),
+                        MenuItem::action("quit", i18n::tr("Quit")),
                     ];
                     if let Some(chosen) = context_menu::show_context_menu(
                         &state.conn,
@@ -998,16 +1034,16 @@ fn run_gui(opts: LaunchOpts) -> i32 {
             // Flush any pending coalesced motion before handling discrete events
             if let Some((mw, mx, my, rx, ry)) = last_motion.take() {
                 if let Some(idx) = state.notes.iter().position(|n| n.win == mw) {
-                    if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry) {
-                        dirty_notes.push(state.notes[idx].win);
-                    } else if state.notes[idx].update_hover_and_cursor(
-                        &state.conn,
-                        &mut state.cursors,
-                        mx,
-                        my,
-                        rx,
-                        ry,
-                    ) {
+                    if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry)
+                        || state.notes[idx].update_hover_and_cursor(
+                            &state.conn,
+                            &mut state.cursors,
+                            mx,
+                            my,
+                            rx,
+                            ry,
+                        )
+                    {
                         dirty_notes.push(state.notes[idx].win);
                     }
                 } else if let Some(ref mut lw) = state.list_win {
@@ -1066,16 +1102,17 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 Event::FocusOut(fo) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == fo.event) {
                         state.notes[idx].focused = false;
-                        if state.notes[idx].dirty {
-                            if state.notes[idx].flush(
+                        state.notes[idx].clear_pressed_strip();
+                        if state.notes[idx].dirty
+                            && state.notes[idx].flush(
                                 &state.conn,
                                 state.root,
                                 &state.atoms,
                                 false,
                                 state.bypass_gate,
-                            ) {
-                                state.refresh_list_if_open();
-                            }
+                            )
+                        {
+                            state.refresh_list_if_open();
                         }
                         dirty_notes.push(state.notes[idx].win);
                     }
@@ -1106,8 +1143,15 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 }
                 Event::ButtonRelease(br) => {
                     if let Some(idx) = state.notes.iter().position(|n| n.win == br.event) {
-                        state.notes[idx].on_button_release();
-                        dirty_notes.push(state.notes[idx].win);
+                        let (need, act) = state.notes[idx].on_button_release(
+                            br.event_x as i32,
+                            br.event_y as i32,
+                            br.detail,
+                        );
+                        if need {
+                            dirty_notes.push(state.notes[idx].win);
+                        }
+                        handle_note_action(&mut state, idx, act);
                     } else if let Some(ref mut lw) = state.list_win {
                         if lw.win == br.event && lw.on_button_release() {
                             dirty_list = true;
@@ -1203,9 +1247,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     state.reload_keymaps();
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     state.reload_keymaps();
                 }
                 _ => {}
@@ -1215,16 +1257,16 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         // Flush trailing coalesced motion event
         if let Some((mw, mx, my, rx, ry)) = last_motion.take() {
             if let Some(idx) = state.notes.iter().position(|n| n.win == mw) {
-                if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry) {
-                    dirty_notes.push(state.notes[idx].win);
-                } else if state.notes[idx].update_hover_and_cursor(
-                    &state.conn,
-                    &mut state.cursors,
-                    mx,
-                    my,
-                    rx,
-                    ry,
-                ) {
+                if state.notes[idx].maybe_start_wm_drag(&state.conn, state.root, &state.atoms, rx, ry)
+                    || state.notes[idx].update_hover_and_cursor(
+                        &state.conn,
+                        &mut state.cursors,
+                        mx,
+                        my,
+                        rx,
+                        ry,
+                    )
+                {
                     dirty_notes.push(state.notes[idx].win);
                 }
             } else if let Some(ref mut lw) = state.list_win {
@@ -1261,11 +1303,15 @@ fn run_gui(opts: LaunchOpts) -> i32 {
 
         // 4. Live theme / font / settings check: inotify-driven (zero idle wakeups); a timed
         //    re-read only when inotify is unavailable.
+        let mut locale_changed = false;
         let theme_due = match theme_watch.as_mut() {
             Some(w) => {
                 let changed = w.drain_changes();
-                if changed.iter().any(|p| *p == settings_file) {
+                if changed.contains(&settings_file) {
                     state.settings = StickySettings::load();
+                }
+                if changed.contains(&locale_file) {
+                    locale_changed = true;
                 }
                 !changed.is_empty()
             }
@@ -1273,7 +1319,20 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         };
         if theme_due {
             state.last_theme_check = Instant::now();
-            if state.refresh_theme_and_fonts() {
+            let lsig = config::signature(&locale_file);
+            if locale_changed || lsig != locale_sig {
+                locale_sig = lsig;
+                i18n::reload_active_locale();
+                let title = i18n::tr(DISPLAY_NAME);
+                for nw in &state.notes {
+                    x11_util::set_window_title(&state.conn, nw.win, &state.atoms, title);
+                }
+                if let Some(ref lw) = state.list_win {
+                    x11_util::set_window_title(&state.conn, lw.win, &state.atoms, title);
+                }
+                locale_changed = true;
+            }
+            if state.refresh_theme_and_fonts() || locale_changed {
                 state.repaint_all();
                 dirty_notes.clear();
                 dirty_list = false;
@@ -1561,10 +1620,12 @@ fn handle_list_action(state: &mut AppState, act: ListAction) {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let raw_args: Vec<String> = env::args().skip(1).collect();
 
     if raw_args.first().map(String::as_str) == Some("--help")
@@ -1725,11 +1786,9 @@ fn __nfua_orig_main() {
         i += 1;
     }
 
-    if !standalone && shot_note.is_none() && shot_list.is_none() {
-        if let Some(why) = store::gate_reason() {
-            eprintln!("{APP}: {why}");
-            std::process::exit(cli::REFUSED);
-        }
+    if let Some(why) = store::gate_reason() {
+        eprintln!("{APP}: {why}");
+        std::process::exit(cli::REFUSED);
     }
 
     // Fast-path --restore: exit 0 immediately without opening X11 if restore=false or 0 open notes
@@ -1885,14 +1944,19 @@ mod tests {
 
     #[test]
     fn test_modern_c6_titanium_neon_palettes() {
-        let dark_list = list_palette(false, (56, 152, 255));
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        let dark_list = crate::theme_look::list_palette_with_tokens(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff"),
+        );
         assert_eq!(dark_list.window, (0x06, 0x07, 0x09));
         assert_eq!(dark_list.card, (0x12, 0x15, 0x1c));
         assert_eq!(dark_list.tok.r_card, 12);
         assert_eq!(dark_list.tok.r_input, 10);
         assert_eq!(dark_list.tok.r_pill, 999);
 
-        let light_list = list_palette(true, (0, 120, 215));
+        let light_list = crate::theme_look::list_palette_with_tokens(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
+        );
         assert_eq!(light_list.window, (0xf5, 0xf6, 0xf9));
         assert_eq!(light_list.card, (0xff, 0xff, 0xff));
 
@@ -2088,6 +2152,19 @@ mod tests {
     }
 
     #[test]
+    fn test_i18n_uk_sticky_labels_and_tray_menu() {
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(store::colour_display_name("yellow"), "Жовтий");
+        assert_eq!(store::colour_display_name("blue"), "Синій");
+        let (_, _, children) = tray::build_dbusmenu_root();
+        assert_eq!(children.len(), 5);
+        assert_eq!(i18n::tr("Search notes…"), "Пошук нотаток…");
+        assert_eq!(i18n::tr("Take a note…"), "Записати нотатку…");
+        assert_eq!(i18n::tr("About Sticky Notes"), "Про Наліпки");
+        let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
     fn w2_note_files_are_private_and_leave_no_temp_files() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("nfua-sticky-w2-perm-{}", std::process::id()));
@@ -2108,6 +2185,75 @@ mod tests {
         let blocked = dir.join("blocked.json");
         std::fs::create_dir_all(&blocked).expect("mkdir");
         assert!(store::atomic_write_json(&blocked, &json!({})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn laser44_limits_mtime_lock_gate_and_geometry_bounds() {
+        let dir = std::env::temp_dir().join(format!("nfua-sticky-laser44-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let prev_data = env::var("XDG_DATA_HOME").ok();
+        let prev_cfg = env::var("XDG_CONFIG_HOME").ok();
+        let prev_ro = env::var("NFUA_STICKY_READONLY").ok();
+        env::set_var("XDG_DATA_HOME", dir.join("data"));
+        env::set_var("XDG_CONFIG_HOME", dir.join("cfg"));
+
+        // 1. JSON geometry bounds reject non-positive / non-finite & clamp huge coordinates
+        assert!(store::clamp_geometry_f64(0.0, 0.0, 0.0, 100.0).is_none());
+        assert!(store::clamp_geometry_f64(f64::NAN, 0.0, 100.0, 100.0).is_none());
+        let clamped = store::clamp_geometry_f64(1e9, -1e9, 1_000_000.0, 20.0).unwrap();
+        assert_eq!(clamped, [32_768, -32_768, 8192, 64]);
+
+        // 2. Cap note size (1M chars) & undo char budget
+        let over = "a".repeat(store::MAX_NOTE_CHARS + 5000);
+        let mut doc = NoteDoc::from_plain(&over);
+        assert_eq!(doc.total_len(), store::MAX_NOTE_CHARS);
+        doc.insert_char('x');
+        assert_eq!(doc.total_len(), store::MAX_NOTE_CHARS);
+
+        // Repeated edits on a 900k-char note keep undo stack bounded by MAX_UNDO_CHARS (4M)
+        let big = "b".repeat(900_000);
+        let mut d2 = NoteDoc::from_plain(&big);
+        for _ in 0..10 {
+            let len = d2.total_len();
+            d2.caret = len;
+            d2.anchor = len;
+            d2.backspace(false);
+        }
+        let mut undo_count = 0usize;
+        while d2.undo() {
+            undo_count += 1;
+        }
+        assert!((1..=doc::MAX_UNDO_CHARS / 899_000 + 1).contains(&undo_count));
+
+        // Paste size capped at 4 MiB even with multi-byte UTF-8
+        let huge_paste = "ї".repeat(store::MAX_PASTE_BYTES / 2 + 10_000);
+        let mut d3 = NoteDoc::new();
+        d3.insert_plain_text(&huge_paste);
+        assert!(d3.total_len() <= store::MAX_NOTE_CHARS);
+
+        // 3. Automation / readonly gate blocks even bypassed attempts unless unset
+        env::set_var("NFUA_STICKY_READONLY", "1");
+        assert!(store::gate_reason().is_some());
+        let mut rec = NoteRecord::new("hi", Some("yellow"), None, None);
+        assert!(store::save_note(&mut rec, false).is_err());
+        env::remove_var("NFUA_STICKY_READONLY");
+
+        // 4. Concurrent external modification detected via mtime + inode check on save
+        let mut rec_a = NoteRecord::new("v1", Some("yellow"), None, None);
+        store::save_note(&mut rec_a, true).unwrap();
+        let mut rec_b = store::load_note(&rec_a.id).expect("load_note");
+        rec_b.text = "v2".into();
+        std::thread::sleep(Duration::from_millis(15));
+        store::save_note(&mut rec_b, true).unwrap();
+        rec_a.text = "stale".into();
+        assert!(store::save_note(&mut rec_a, true).is_err());
+
+        match prev_ro { Some(v) => env::set_var("NFUA_STICKY_READONLY", v), None => env::remove_var("NFUA_STICKY_READONLY") }
+        match prev_data { Some(v) => env::set_var("XDG_DATA_HOME", v), None => env::remove_var("XDG_DATA_HOME") }
+        match prev_cfg { Some(v) => env::set_var("XDG_CONFIG_HOME", v), None => env::remove_var("XDG_CONFIG_HOME") }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

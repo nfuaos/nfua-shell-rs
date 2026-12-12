@@ -161,9 +161,11 @@ fn svg_markup(kind: IconKind, rgb: (u8, u8, u8)) -> String {
     )
 }
 
+type IconCacheKey = (IconKind, u32, (u8, u8, u8));
+
 #[derive(Default)]
 pub struct SecurityIcons {
-    cache: HashMap<(IconKind, u32, (u8, u8, u8)), IconPixmap>,
+    cache: HashMap<IconCacheKey, IconPixmap>,
 }
 
 impl SecurityIcons {

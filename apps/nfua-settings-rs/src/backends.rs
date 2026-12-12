@@ -46,7 +46,7 @@ pub fn own_key_table() -> KeyTable {
         KeySpec::word(
             "classic",
             &["classic", "modern"],
-            "shell and menu UI style: classic (sharp 90° flyouts & menus) or modern (Soft Fluent rounded floating cards)",
+            "shell and menu UI style: classic (sharp 90° flyouts & menus) or modern (Modern (Soft) rounded floating cards)",
         ),
     );
     t.insert(
@@ -92,7 +92,8 @@ pub fn is_sandboxed() -> bool {
     if cfg.starts_with("/tmp") {
         return true;
     }
-    env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
 }
 
 /// Read a nested JSON value by dotted path (e.g. `"wallpaper.live"`).
@@ -119,6 +120,20 @@ pub fn write_dotted(path: &Path, dotted: &str, val: Value) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
+/// The frames settings file under `~/.config/nfua/frames/`, shared by Welcome, Personalization,
+/// Settings and the window manager.
+pub const FRAMES_FILE: &str = "config.json";
+
+/// `~/.config/nfua/frames/config.json`.
+pub fn frames_cfg_path() -> PathBuf {
+    app_cfg_path("frames", FRAMES_FILE)
+}
+
+/// Make the window frames show a theme or frames change: the window manager reads the files itself.
+pub fn notify_frames() {
+    run_detached("nfua-wm", &["--reload"]);
+}
+
 /// Where a setting's backing JSON file lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageRoot {
@@ -139,6 +154,11 @@ pub enum SettingHook {
         cmd: &'static str,
         on_args: &'static [&'static str],
         off_args: &'static [&'static str],
+    },
+    /// `<cmd> <args...>` whatever the value: the program reads the file itself (`nfua-wm --reload`).
+    Reload {
+        cmd: &'static str,
+        args: &'static [&'static str],
     },
     /// `<cmd> <prefix...> <VAL> <suffix...>` (e.g. `nfua-osd brightness 80 --no-show`).
     SubcmdValue {
@@ -184,6 +204,19 @@ impl SettingBinding {
             file,
             key,
             hook: SettingHook::SetKey(hook_cmd),
+            default_val,
+        }
+    }
+
+    /// A window-frame setting: `frames/config.json` (the file Welcome, Personalization and the window
+    /// manager share), shown at once through `nfua-wm --reload`.
+    pub fn frames(key: &'static str, default_val: Value) -> Self {
+        Self {
+            root: StorageRoot::Config,
+            app: "frames",
+            file: FRAMES_FILE,
+            key,
+            hook: SettingHook::Reload { cmd: "nfua-wm", args: &["--reload"] },
             default_val,
         }
     }
@@ -353,6 +386,13 @@ impl SettingBinding {
         let p = self.path();
         write_dotted(&p, self.key, val.clone())?;
 
+        // Snap Assist is enforced by both nfua-alttab (picker) and nfua-wm (snap trigger).
+        if self.app == "alttab" && self.key == "snap_assist" {
+            let wm_path = app_cfg_path("wm", "config.json");
+            let _ = write_dotted(&wm_path, "snap_assist", val.clone());
+            notify_frames();
+        }
+
         if !is_sandboxed() {
             match self.hook {
                 SettingHook::None => {}
@@ -377,6 +417,9 @@ impl SettingBinding {
                         cmd.to_string(),
                         chosen.iter().map(|s| (*s).to_string()).collect(),
                     );
+                }
+                SettingHook::Reload { cmd, args } => {
+                    run_detached_owned(cmd.to_string(), args.iter().map(|s| (*s).to_string()).collect());
                 }
                 SettingHook::SubcmdValue {
                     cmd,
@@ -439,15 +482,27 @@ pub fn own_write(key: &str, val: Value) -> Result<(), String> {
     write_dotted(&own_cfg_path(), key, val)
 }
 
-/// Read/write shell theme (`~/.config/nfua/shell/theme.json`) and sync accent-following frames.
+/// Read/write shell theme (`~/.config/nfua/shell/theme.json`), clear preset taskbar overrides
+/// (`taskbar_bg`, `colors.background`, `colors.text`), and sync accent-following frames.
 pub fn write_shell_theme(shell_mode: &str, apps_mode: &str, accent: &str) -> Result<(), String> {
     let mut obj = Map::new();
     obj.insert("shell".into(), json!(shell_mode));
     obj.insert("apps".into(), json!(apps_mode));
     obj.insert("accent".into(), json!(accent));
-    config::merge_write(&theme::theme_file(), &obj, &[], true)
+    config::merge_write(&theme::theme_file(), &obj, &["taskbar_bg"], true)
         .map_err(|e| e.to_string())?;
-    run_detached("nfua-frames", &["--sync-accent"]);
+    let tb_path = app_cfg_path("taskbar", "config.json");
+    if tb_path.exists() {
+        let _ = config::merge_write(
+            &tb_path,
+            &Map::new(),
+            &["colors.background", "colors.text"],
+            true,
+        );
+    }
+    run_detached("nfua-taskbar", &["--set", "colors.background=null"]);
+    run_detached("nfua-taskbar", &["--set", "colors.text=null"]);
+    notify_frames();
     Ok(())
 }
 
@@ -464,7 +519,7 @@ pub fn write_ui_style(style: UiStyle) -> Result<(), String> {
     obj.insert("ui_style".into(), json!(style.as_str()));
     config::merge_write(&theme::theme_file(), &obj, &[], true)
         .map_err(|e| e.to_string())?;
-    run_detached("nfua-frames", &["--sync-accent"]);
+    notify_frames();
     Ok(())
 }
 
@@ -473,15 +528,21 @@ pub fn read_modern_palette() -> ModernPaletteId {
     current_palette_id()
 }
 
-/// Atomically update `"modern_palette"` in `~/.config/nfua/shell/theme.json` while preserving
-/// `shell`, `apps`, `accent`, `ui_style`, `modern_colors`, and any other sibling keys, and
-/// trigger the live-refresh notification path (`nfua-frames --sync-accent`).
+/// Atomically update `"modern_palette"` in `~/.config/nfua/shell/theme.json`, removing
+/// preset-injected `"modern_colors"` and `"active_preset"` overrides so the chosen palette
+/// takes effect immediately while preserving `shell`, `apps`, `accent`, `ui_style`, and
+/// any other sibling keys, and trigger the live-refresh notification path (`nfua-wm --reload`).
 pub fn write_modern_palette(palette: ModernPaletteId) -> Result<(), String> {
     let mut patch = Map::new();
     patch.insert("modern_palette".into(), json!(palette.as_str()));
-    config::merge_write(&theme::theme_file(), &patch, &[], true)
-        .map_err(|e| e.to_string())?;
-    run_detached("nfua-frames", &["--sync-accent"]);
+    config::merge_write(
+        &theme::theme_file(),
+        &patch,
+        &["modern_colors", "active_preset"],
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    notify_frames();
     Ok(())
 }
 
@@ -491,22 +552,224 @@ pub fn read_font_smoothing() -> bool {
 }
 
 pub fn write_font_smoothing(on: bool) -> Result<(), String> {
-    let val = if on { "on" } else { "off" };
-    let mut obj = Map::new();
-    obj.insert("smoothing".into(), json!(val));
-    config::merge_write(&theme::fonts_file(), &obj, &[], true).map_err(|e| e.to_string())?;
-    if !is_sandboxed() {
-        let arg = val.to_string();
-        std::thread::spawn(move || {
-            let _ = Command::new("nfua-fonts")
-                .args(["--smoothing", &arg])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+    // `fonts.json` + the user's Fontconfig file always; X resources and shell reloads only live.
+    theme::apply_font_smoothing_in(on, &theme::fonts_file(), &theme::fontconfig_file(), !is_sandboxed())
+}
+
+/// Font roles the Fonts page edits in `font-roles.json` (`"ui"` and `"mono"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRoleKey {
+    Ui,
+    Mono,
+}
+
+impl FontRoleKey {
+    pub fn json_key(self) -> &'static str {
+        match self {
+            FontRoleKey::Ui => "ui",
+            FontRoleKey::Mono => "mono",
+        }
+    }
+
+    /// Families tried in order when the role is not set (same chain as the shell's text engine).
+    fn auto_candidates(self) -> &'static [&'static str] {
+        match self {
+            FontRoleKey::Ui => &["Arial", "Liberation Sans", "Arimo", "Selawik"],
+            FontRoleKey::Mono => &["Noto Mono", "Liberation Mono"],
+        }
+    }
+
+    fn generic(self) -> &'static str {
+        match self {
+            FontRoleKey::Ui => "Sans",
+            FontRoleKey::Mono => "Monospace",
+        }
+    }
+}
+
+/// Dropdown value meaning "no override" (the role key is removed from `font-roles.json`).
+pub const FONT_AUTO_VALUE: &str = "";
+/// Dropdown label for the "no override" entry.
+pub const FONT_AUTO_LABEL: &str = "Automatic (default)";
+
+/// Read one role from a `font-roles.json` map: `"ui": "Family"` or `"ui": {"family": "Family"}`.
+pub fn font_role_from_map(map: &Map<String, Value>, role: FontRoleKey) -> Option<String> {
+    let entry = map.get(role.json_key())?;
+    entry
+        .as_str()
+        .or_else(|| entry.get("family").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+pub fn read_font_role_at(path: &Path, role: FontRoleKey) -> Option<String> {
+    font_role_from_map(&config::read(path), role)
+}
+
+/// Current override for `role` in the shell's `font-roles.json` (`None` = Automatic).
+pub fn read_font_role(role: FontRoleKey) -> Option<String> {
+    read_font_role_at(&theme::font_roles_file(), role)
+}
+
+/// A family name that is safe to store: trimmed, 1..=128 chars, no control characters.
+pub fn clean_family_name(raw: &str) -> Option<String> {
+    let fam = raw.trim();
+    if fam.is_empty() || fam.chars().count() > 128 || fam.chars().any(char::is_control) {
+        return None;
+    }
+    Some(fam.to_string())
+}
+
+/// Set (`Some`) or clear (`None` / Automatic) one role in `path`, keeping every other key.
+pub fn write_font_role_at(path: &Path, role: FontRoleKey, family: Option<&str>) -> Result<(), String> {
+    let family = family.filter(|f| !f.trim().is_empty());
+    match family {
+        Some(raw) => {
+            let fam = clean_family_name(raw).ok_or_else(|| format!("Invalid font family name: {raw:?}"))?;
+            let mut patch = Map::new();
+            patch.insert(role.json_key().into(), json!(fam));
+            config::merge_write(path, &patch, &[], true)?;
+        }
+        None => {
+            // Nothing to clear when the file is absent: don't create an empty one.
+            if path.exists() {
+                config::merge_write(path, &Map::new(), &[role.json_key()], true)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Bump the mtime of an existing file so `stat()`-based watchers re-read it. Never creates it.
+pub fn bump_mtime_at(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let f = std::fs::OpenOptions::new().append(true).open(path)?;
+    f.set_modified(std::time::SystemTime::now())
+}
+
+/// Persist a role in the shell's `font-roles.json` and nudge live watchers: the session's
+/// XSETTINGS manager watches `font-roles.json` itself; apps that only watch `fonts.json`
+/// see its mtime move.
+pub fn write_font_role(role: FontRoleKey, family: Option<&str>) -> Result<(), String> {
+    write_font_role_at(&theme::font_roles_file(), role, family)?;
+    let _ = bump_mtime_at(&theme::fonts_file());
+    Ok(())
+}
+
+/// Clear both overrides (Reset to default).
+pub fn reset_font_roles() -> Result<(), String> {
+    write_font_role_at(&theme::font_roles_file(), FontRoleKey::Ui, None)?;
+    write_font_role_at(&theme::font_roles_file(), FontRoleKey::Mono, None)?;
+    let _ = bump_mtime_at(&theme::fonts_file());
+    Ok(())
+}
+
+/// First family of one `fc-list` output line: splits on unescaped `,` and drops `\` escapes.
+fn first_family(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            ',' => break,
+            _ => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parse `fc-list` family output into a deduplicated (case-insensitive), sorted list.
+/// Hidden families (leading `.`) and empty lines are skipped.
+pub fn parse_font_families(output: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let fam = first_family(line);
+        if fam.is_empty() || fam.starts_with('.') || fam.chars().any(char::is_control) {
+            continue;
+        }
+        if seen.insert(fam.to_lowercase()) {
+            out.push(fam);
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out
+}
+
+/// Installed font families for the two pickers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontLists {
+    pub ui: Vec<String>,
+    pub mono: Vec<String>,
+}
+
+impl FontLists {
+    pub fn list(&self, role: FontRoleKey) -> &[String] {
+        match role {
+            FontRoleKey::Ui => &self.ui,
+            FontRoleKey::Mono => &self.mono,
+        }
+    }
+}
+
+fn fc_list(pattern: &str) -> String {
+    Command::new("fc-list")
+        .args(["--format", "%{family}\\n", pattern])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Ask fontconfig for every family (`:`) and the monospace ones (`:spacing=100`, then
+/// `:spacing=90` dual-width if that is empty). Read-only.
+pub fn load_font_lists() -> FontLists {
+    let ui = parse_font_families(&fc_list(":"));
+    let mut mono = parse_font_families(&fc_list(":spacing=100"));
+    if mono.is_empty() {
+        mono = parse_font_families(&fc_list(":spacing=90"));
+    }
+    FontLists { ui, mono }
+}
+
+/// The family "Automatic" resolves to on this system: the first installed family of the
+/// shell's fallback chain, else the generic fontconfig alias.
+pub fn auto_font_family(installed: &[String], role: FontRoleKey) -> String {
+    role.auto_candidates()
+        .iter()
+        .find_map(|c| installed.iter().find(|f| f.eq_ignore_ascii_case(c)).cloned())
+        .unwrap_or_else(|| role.generic().to_string())
+}
+
+/// Dropdown options: Automatic first, then every installed family. A stored family that is
+/// no longer installed stays listed (marked) so the current value is always visible.
+pub fn font_dropdown_options(installed: &[String], current: Option<&str>) -> Vec<(String, String)> {
+    let mut opts = vec![(FONT_AUTO_VALUE.to_string(), FONT_AUTO_LABEL.to_string())];
+    if let Some(cur) = current {
+        if !installed.iter().any(|f| f.eq_ignore_ascii_case(cur)) {
+            opts.push((cur.to_string(), format!("{cur} (not installed)")));
+        }
+    }
+    opts.extend(installed.iter().map(|f| (f.clone(), f.clone())));
+    opts
+}
+
+/// Text shown in the closed picker: the override, or "Automatic (default) — <family>".
+pub fn font_picker_label(installed: &[String], role: FontRoleKey, current: Option<&str>) -> String {
+    match current {
+        Some(f) => f.to_string(),
+        None => format!("{FONT_AUTO_LABEL} — {}", auto_font_family(installed, role)),
+    }
 }
 
 /// Safely open an external URL or application (no-op in test sandbox / dry-run).
@@ -594,6 +857,98 @@ mod tests {
         assert_eq!(read_dotted(&f, "wallpaper.live"), Some(json!("aurora-silk")));
         assert_eq!(read_dotted(&f, "wallpaper.live_fps"), Some(json!(20)));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn font_tmp(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("nfua-settings-fonts-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn font_roles_write_read_and_keep_other_keys() {
+        let dir = font_tmp("rw");
+        let f = dir.join("font-roles.json");
+        fs::write(&f, r#"{"title": "Keep Me", "mono": {"family": "Old Mono"}}"#).unwrap();
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Mono).as_deref(), Some("Old Mono"));
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Ui), None);
+
+        write_font_role_at(&f, FontRoleKey::Ui, Some("  Test Sans ")).unwrap();
+        write_font_role_at(&f, FontRoleKey::Mono, Some("Test Mono")).unwrap();
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Ui).as_deref(), Some("Test Sans"));
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Mono).as_deref(), Some("Test Mono"));
+
+        // The exact schema the shell's readers use: a plain string under "ui" / "mono".
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(raw["ui"], json!("Test Sans"));
+        assert_eq!(raw["mono"], json!("Test Mono"));
+        assert_eq!(raw["title"], json!("Keep Me"));
+
+        assert!(write_font_role_at(&f, FontRoleKey::Ui, Some("bad\nname")).is_err());
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Ui).as_deref(), Some("Test Sans"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_roles_reset_to_automatic() {
+        let dir = font_tmp("reset");
+        let f = dir.join("font-roles.json");
+        write_font_role_at(&f, FontRoleKey::Ui, Some("Test Sans")).unwrap();
+        write_font_role_at(&f, FontRoleKey::Mono, Some("Test Mono")).unwrap();
+        // Empty string = the "Automatic (default)" dropdown value.
+        write_font_role_at(&f, FontRoleKey::Ui, Some(FONT_AUTO_VALUE)).unwrap();
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Ui), None);
+        assert_eq!(read_font_role_at(&f, FontRoleKey::Mono).as_deref(), Some("Test Mono"));
+        write_font_role_at(&f, FontRoleKey::Mono, None).unwrap();
+        let raw = config::read(&f);
+        assert!(!raw.contains_key("ui") && !raw.contains_key("mono"));
+
+        // Clearing a missing file does not create it.
+        let missing = dir.join("absent.json");
+        write_font_role_at(&missing, FontRoleKey::Ui, None).unwrap();
+        assert!(!missing.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bump_mtime_moves_existing_file_and_never_creates() {
+        let dir = font_tmp("mtime");
+        let f = dir.join("fonts.json");
+        fs::write(&f, r#"{"smoothing": "off"}"#).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::OpenOptions::new().append(true).open(&f).unwrap().set_modified(old).unwrap();
+        bump_mtime_at(&f).unwrap();
+        assert!(fs::metadata(&f).unwrap().modified().unwrap() > old);
+        assert_eq!(fs::read_to_string(&f).unwrap(), r#"{"smoothing": "off"}"#);
+        let missing = dir.join("none.json");
+        bump_mtime_at(&missing).unwrap();
+        assert!(!missing.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_list_parsing_dedups_and_sorts() {
+        let out = "Zeta Sans\nalpha mono,Alpha Mono Light\nAlpha Mono\n\n.Hidden UI\nBeta\\-Dash\nZeta Sans\nbeta\\-dash,Other\n";
+        assert_eq!(parse_font_families(out), vec!["alpha mono", "Beta-Dash", "Zeta Sans"]);
+        assert!(parse_font_families("").is_empty());
+    }
+
+    #[test]
+    fn font_dropdown_options_and_labels() {
+        let installed = vec!["Arimo".to_string(), "Test Sans".to_string()];
+        let opts = font_dropdown_options(&installed, None);
+        assert_eq!(opts[0], (FONT_AUTO_VALUE.to_string(), FONT_AUTO_LABEL.to_string()));
+        assert_eq!(opts.len(), 3);
+        let opts = font_dropdown_options(&installed, Some("Gone Font"));
+        assert_eq!(opts[1], ("Gone Font".to_string(), "Gone Font (not installed)".to_string()));
+        assert_eq!(font_dropdown_options(&installed, Some("test sans")).len(), 3);
+
+        assert_eq!(auto_font_family(&installed, FontRoleKey::Ui), "Arimo");
+        assert_eq!(auto_font_family(&[], FontRoleKey::Ui), "Sans");
+        assert_eq!(auto_font_family(&[], FontRoleKey::Mono), "Monospace");
+        assert_eq!(font_picker_label(&installed, FontRoleKey::Ui, None), "Automatic (default) — Arimo");
+        assert_eq!(font_picker_label(&installed, FontRoleKey::Ui, Some("Test Sans")), "Test Sans");
     }
 
     #[test]

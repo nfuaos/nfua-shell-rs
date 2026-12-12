@@ -5,6 +5,7 @@ use crate::draw::{self, Palette, Rgb};
 use crate::durations;
 use crate::engine::{self, Engine, FocusPhase, FocusRunState, Settings, TimerState};
 use crate::typing::keysym_to_char;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -16,6 +17,7 @@ use nfua_common_rs::shm_surface::{
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use serde_json::json;
+use std::borrow::Cow;
 
 pub const DEFAULT_W: i32 = 640;
 pub const DEFAULT_H: i32 = 560;
@@ -43,12 +45,13 @@ impl ClockTab {
     }
 
     pub fn title(self) -> &'static str {
-        match self {
+        let key = match self {
             Self::Timer => "Timer",
             Self::Stopwatch => "Stopwatch",
             Self::Focus => "Focus",
             Self::Alarm => "Alarm",
-        }
+        };
+        i18n::tr(key)
     }
 
     pub fn index(self) -> usize {
@@ -209,7 +212,6 @@ enum BtnStyle {
 const MAX_LABEL_CHARS: usize = 60;
 
 const DAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const DAY_LETTER: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 const DAY_PRESETS: [(&str, &[u8]); 4] = [
     ("Once", &[]),
     ("Daily", &[0, 1, 2, 3, 4, 5, 6]),
@@ -360,9 +362,9 @@ impl ClockUi {
         let rx = cx + self.px(14);
         let col_x = rx + ring_d + self.px(16);
         let by = cy + card_h - self.px(14) - btn_h;
-        let slot0_w = self.px(94);
-        let slot1_w = self.px(92);
-        let slot2_w = self.px(74);
+        let slot0_w = self.px(108);
+        let slot1_w = self.px(104);
+        let slot2_w = self.px(72);
 
         let slot0_x = col_x;
         let slot1_x = slot0_x + slot0_w + gap;
@@ -393,20 +395,27 @@ impl ClockUi {
     }
 
     pub fn window_title(&self, eng: &Engine, now: f64) -> String {
+        let app_name = i18n::tr(engine::DISPLAY_NAME);
         let items = eng.live_items(now);
         for it in items {
             let paused = it.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
             if !paused {
-                let lbl = it.get("label").and_then(|v| v.as_str()).unwrap_or("Timer");
+                let raw_lbl = it.get("label").and_then(|v| v.as_str()).unwrap_or("Timer");
+                let kind = it.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let lbl: Cow<'_, str> = if kind == "focus" || raw_lbl == "Timer" || raw_lbl == "Alarm (snoozed)" {
+                    i18n::tr_dyn(raw_lbl)
+                } else {
+                    Cow::Borrowed(raw_lbl)
+                };
                 let left = it.get("left").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                return format!(
-                    "{lbl} · {} left · {}",
-                    durations::clock_text(left, true),
-                    engine::DISPLAY_NAME
-                );
+                let t = durations::clock_text(left, true);
+                if i18n::current_locale() == "en" {
+                    return format!("{lbl} · {t} left · {app_name}");
+                }
+                return format!("{lbl} · {t} · {app_name}");
             }
         }
-        engine::DISPLAY_NAME.to_string()
+        app_name.to_owned()
     }
 
     /// Begin editing an existing alarm in-place by loading its fields into the editor.
@@ -676,6 +685,26 @@ impl ClockUi {
         (days_end + self.px(6) + presets_total > ex_end + self.px(2), widths)
     }
 
+    fn alarm_preset_layout_measured(&self, w: i32, text: &mut TextEngine) -> (bool, [i32; 4]) {
+        let (base_wrap, mut widths) = self.alarm_preset_layout(w);
+        if i18n::current_locale() == "en" {
+            return (base_wrap, widths);
+        }
+        let pad = self.px(14);
+        let ed_pad = self.px(12);
+        let day_w = self.px(36);
+        let day_gap = self.px(4);
+        for (i, (key, _)) in DAY_PRESETS.iter().enumerate() {
+            let lbl = i18n::tr(key);
+            let tw = text.measure_width(lbl, 12.0, self.scale, FontRole::UiBold);
+            widths[i] = widths[i].max(tw + self.px(18));
+        }
+        let days_end = pad + ed_pad + 7 * (day_w + day_gap);
+        let presets_total: i32 = widths.iter().sum::<i32>() + 3 * day_gap;
+        let ex_end = w - pad - ed_pad;
+        (days_end + self.px(6) + presets_total > ex_end + self.px(2), widths)
+    }
+
     /// Width and gap of the seven M T W T F S S day chips in an alarm row with `avail`
     /// pixels: full size when they fit, squeezed when the window is narrow, and `None` when
     /// even squeezed chips would not fit (the row then shows the repeat text instead), so
@@ -731,15 +760,33 @@ impl ClockUi {
     ) -> (bool, UiEffect) {
         match id {
             HitId::MenuFile => {
-                self.popup = Popup::FileMenu(self.px(10), self.px(24));
+                let mx = self
+                    .hits
+                    .iter()
+                    .find(|h| h.id == HitId::MenuFile)
+                    .map(|h| h.x)
+                    .unwrap_or_else(|| self.px(10));
+                self.popup = Popup::FileMenu(mx, self.px(24));
                 (true, UiEffect::None)
             }
             HitId::MenuView => {
-                self.popup = Popup::ViewMenu(self.px(48), self.px(24));
+                let mx = self
+                    .hits
+                    .iter()
+                    .find(|h| h.id == HitId::MenuView)
+                    .map(|h| h.x)
+                    .unwrap_or_else(|| self.px(48));
+                self.popup = Popup::ViewMenu(mx, self.px(24));
                 (true, UiEffect::None)
             }
             HitId::MenuHelp => {
-                self.popup = Popup::HelpMenu(self.px(92), self.px(24));
+                let mx = self
+                    .hits
+                    .iter()
+                    .find(|h| h.id == HitId::MenuHelp)
+                    .map(|h| h.x)
+                    .unwrap_or_else(|| self.px(92));
+                self.popup = Popup::HelpMenu(mx, self.px(24));
                 (true, UiEffect::None)
             }
             HitId::MenuCloseWin => {
@@ -1217,7 +1264,7 @@ impl ClockUi {
         }
         let text = self.timer_len_text.trim().to_string();
         if text.is_empty() {
-            self.timer_msg = "Type a length first, e.g. 5m or 1:30.".into();
+            self.timer_msg = i18n::tr("Type a length first, e.g. 5m or 1:30.").to_owned();
             return (true, UiEffect::None);
         }
         match durations::parse(&text) {
@@ -1231,7 +1278,7 @@ impl ClockUi {
                 (true, UiEffect::StateChanged)
             }
             Err(why) => {
-                self.timer_msg = why;
+                self.timer_msg = i18n::tr_dyn(&why).into_owned();
                 (true, UiEffect::None)
             }
         }
@@ -1246,10 +1293,19 @@ impl ClockUi {
             Ok(secs) => {
                 if !settings.presets.contains(&secs) {
                     if settings.presets.len() >= engine::MAX_PRESETS {
-                        self.timer_msg = format!(
-                            "At most {} presets: right-click one to remove it first.",
-                            engine::MAX_PRESETS
-                        );
+                        self.timer_msg = if i18n::current_locale() == "en" {
+                            format!(
+                                "At most {} presets: right-click one to remove it first.",
+                                engine::MAX_PRESETS
+                            )
+                        } else {
+                            format!(
+                                "{} ({}) — {}",
+                                i18n::tr("Presets"),
+                                engine::MAX_PRESETS,
+                                i18n::tr("Remove preset")
+                            )
+                        };
                         return (true, UiEffect::None);
                     }
                     settings.presets.push(secs);
@@ -1262,7 +1318,7 @@ impl ClockUi {
                 (true, UiEffect::None)
             }
             Err(why) => {
-                self.timer_msg = why;
+                self.timer_msg = i18n::tr_dyn(&why).into_owned();
                 (true, UiEffect::None)
             }
         }
@@ -1557,11 +1613,12 @@ impl ClockUi {
 
         // ---- 1. Slim Menu Bar (y = 0..24 logical) ----
         let mut mx = self.px(8);
-        for (lbl, id, active_popup) in [
+        for (lbl_key, id, active_popup) in [
             ("File", HitId::MenuFile, matches!(self.popup, Popup::FileMenu(_, _))),
             ("View", HitId::MenuView, matches!(self.popup, Popup::ViewMenu(_, _))),
             ("Help", HitId::MenuHelp, matches!(self.popup, Popup::HelpMenu(_, _))),
         ] {
+            let lbl = i18n::tr(lbl_key);
             let tw = text.measure_width(lbl, 11.5, self.scale, FontRole::UiRegular);
             let mw = tw + self.px(16);
             let is_hov = self.hover.as_ref() == Some(&id) || active_popup;
@@ -1608,7 +1665,8 @@ impl ClockUi {
             } else {
                 FontRole::UiRegular
             };
-            let lw = text.measure_width(t.title(), 12.0, self.scale, role);
+            let title = t.title();
+            let lw = text.measure_width(title, 12.0, self.scale, role);
             tab_widths[i] = self.px(14) + icon_sz + self.px(6) + lw + self.px(14);
         }
         let mic_sz = self.px(32);
@@ -1676,12 +1734,13 @@ impl ClockUi {
                 FontRole::UiRegular
             };
             let (ta, td, _) = text.line_metrics(12.0, self.scale, role);
+            let title = t.title();
             surf.draw_text(
                 text,
                 ix + icon_sz + self.px(6),
                 ty + (pill_h + ta - td) / 2,
                 tx + tw - self.px(6),
-                t.title(),
+                title,
                 12.0,
                 self.scale,
                 role,
@@ -1929,7 +1988,7 @@ impl ClockUi {
             let ic_sz = self.px(12);
             let gap = if label.is_empty() { 0 } else { self.px(5) };
             let total_inner = ic_sz + gap + tw;
-            let start_x = x + (w - total_inner) / 2;
+            let start_x = (x + (w - total_inner) / 2).max(x + self.px(6));
             let iy = y + (h - ic_sz) / 2;
             match icon {
                 BtnIcon::Play => draw::draw_play_icon(surf, start_x, iy, ic_sz, fg),
@@ -2325,7 +2384,7 @@ impl ClockUi {
         let mut p_x = 0i32;
         let mut p_y = 0i32;
         for &secs in &settings.presets {
-            let lbl = durations::human(secs as f64);
+            let lbl = durations::human_display(secs as f64);
             let pw = (text.measure_width(&lbl, 12.0, self.scale, FontRole::UiRegular)
                 + self.px(26))
             .max(self.px(66));
@@ -2374,13 +2433,21 @@ impl ClockUi {
         }
 
         // Row 2: Length + Name + Start + Save preset
-        let start_w = self.px(86);
-        let save_w = self.px(100);
+        let start_lbl = i18n::tr("Start");
+        let save_lbl = i18n::tr("Save preset");
+        let start_w = (text.measure_width(start_lbl, 12.0, self.scale, FontRole::UiBold)
+            + self.px(38))
+        .max(self.px(86));
+        let save_w = (text.measure_width(save_lbl, 12.0, self.scale, FontRole::UiRegular)
+            + self.px(24))
+        .max(self.px(100));
         let avail = (inner_w - start_w - save_w - 3 * gap).max(self.px(110));
         let len_w = (avail * 42) / 100;
         let lbl_w = avail - len_w;
         let len_val = self.timer_len_text.clone();
         let lbl_val = self.timer_label_text.clone();
+        let len_ph = i18n::tr("Length: 5m, 1:30, 90s");
+        let name_ph = i18n::tr("Name (optional)");
         self.draw_text_field(
             surf,
             text,
@@ -2390,7 +2457,7 @@ impl ClockUi {
             len_w,
             input_h,
             &len_val,
-            "Length: 5m, 1:30, 90s",
+            len_ph,
             self.focus == FocusField::TimerLength,
             HitId::TimerLengthInput,
         );
@@ -2403,7 +2470,7 @@ impl ClockUi {
             lbl_w,
             input_h,
             &lbl_val,
-            "Name (optional)",
+            name_ph,
             self.focus == FocusField::TimerLabel,
             HitId::TimerLabelInput,
         );
@@ -2416,7 +2483,7 @@ impl ClockUi {
             start_w,
             input_h,
             BtnIcon::Play,
-            "Start",
+            start_lbl,
             HitId::TimerStartBtn,
             BtnStyle::Primary,
             true,
@@ -2430,7 +2497,7 @@ impl ClockUi {
             cy_in,
             save_w,
             input_h,
-            "Save preset",
+            save_lbl,
             HitId::TimerSavePresetBtn,
             BtnStyle::Secondary,
             false,
@@ -2467,12 +2534,12 @@ impl ClockUi {
                 ic_sz,
                 pal.text_faint,
             );
-            let hint = "No timers yet. Pick a preset above or type a length.";
+            let hint = i18n::tr("No timers yet. Pick a preset above or type a length.");
             let (asc, _, _) = text.line_metrics(12.5, self.scale, FontRole::UiRegular);
             let hw = text.measure_width(hint, 12.5, self.scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
-                (w - hw) / 2,
+                ((w - hw) / 2).max(pad + self.px(12)),
                 y + self.px(66) + asc,
                 w - pad - self.px(12),
                 hint,
@@ -2607,8 +2674,13 @@ impl ClockUi {
             self.draw_circle_x_button(surf, pal, rm_x, rm_y, rm_sz, HitId::CardRemove(t.id.clone()));
 
             // Bold title
+            let title_disp = if t.label == "Alarm (snoozed)" {
+                i18n::tr("Alarm (snoozed)")
+            } else {
+                t.label.as_str()
+            };
             let elided_title = text.elide_right(
-                &t.label,
+                title_disp,
                 (rm_x - col_x - self.px(10)).max(self.px(40)),
                 15.0,
                 self.scale,
@@ -2629,21 +2701,29 @@ impl ClockUi {
             // Status pill badge + muted metadata
             let badge_y = cy + self.px(44);
             let badge_h = self.px(20);
+            let is_en = i18n::current_locale() == "en";
+            let missed_sfx = if t.missed {
+                i18n::tr(" (missed)")
+            } else {
+                ""
+            };
             let (st_lbl, st_bg, st_fg, st_dot, meta_line) = match t.state {
                 TimerState::Done if is_ringing => {
                     let at = t
                         .done_at
                         .map(|ts| engine::fmt_time_local(ts, false))
                         .unwrap_or_default();
+                    let line = if is_en {
+                        format!("Ended at {at}{missed_sfx}")
+                    } else {
+                        format!("{} {at}{missed_sfx}", i18n::tr("Ended"))
+                    };
                     (
-                        "Ringing",
+                        i18n::tr("Ringing"),
                         pal.warning_soft,
                         pal.ring_done,
                         Some(pal.ring_done),
-                        format!(
-                            "Ended at {at}{}",
-                            if t.missed { " (missed)" } else { "" }
-                        ),
+                        line,
                     )
                 }
                 TimerState::Done => {
@@ -2651,15 +2731,17 @@ impl ClockUi {
                         .done_at
                         .map(|ts| engine::fmt_time_local(ts, false))
                         .unwrap_or_default();
+                    let line = if is_en {
+                        format!("Ended at {at}{missed_sfx}")
+                    } else {
+                        format!("{} {at}{missed_sfx}", i18n::tr("Ended"))
+                    };
                     (
-                        "Done",
+                        i18n::tr("Done"),
                         pal.card2,
                         pal.text_dim,
                         None,
-                        format!(
-                            "Ended at {at}{}",
-                            if t.missed { " (missed)" } else { "" }
-                        ),
+                        line,
                     )
                 }
                 TimerState::Running => {
@@ -2667,27 +2749,32 @@ impl ClockUi {
                         .ends_at
                         .map(|ts| engine::fmt_time_local(ts, true))
                         .unwrap_or_default();
+                    let line = if is_en {
+                        format!("Ends at {at} · {}", durations::human(t.total))
+                    } else {
+                        format!("{at} · {}", durations::human_display(t.total))
+                    };
                     (
-                        "Running",
+                        i18n::tr("Running"),
                         pal.accent_soft,
                         pal.accent,
                         Some(pal.accent),
-                        format!("Ends at {at} · {}", durations::human(t.total)),
+                        line,
                     )
                 }
                 TimerState::Paused => (
-                    "Paused",
+                    i18n::tr("Paused"),
                     pal.card2,
                     pal.text_dim,
                     Some(pal.ring_paused),
-                    durations::human(t.total),
+                    durations::human_display(t.total),
                 ),
                 TimerState::Idle => (
-                    "Ready",
+                    i18n::tr("Ready"),
                     pal.card2,
                     pal.text_dim,
                     None,
-                    durations::human(t.total),
+                    durations::human_display(t.total),
                 ),
             };
             let bw = self.draw_pill_badge(
@@ -2719,7 +2806,7 @@ impl ClockUi {
             let by = s0.y;
             let btn_h = s0.h;
 
-            let (main_icon, main_lbl, main_style) = if is_ringing {
+            let (main_icon, main_key, main_style) = if is_ringing {
                 (BtnIcon::Stop, "Stop", BtnStyle::Danger)
             } else {
                 match t.state {
@@ -2729,6 +2816,7 @@ impl ClockUi {
                     TimerState::Done => (BtnIcon::Play, "Start", BtnStyle::Primary),
                 }
             };
+            let main_lbl = i18n::tr(main_key);
             self.draw_button_with_icon(
                 surf,
                 text,
@@ -2746,7 +2834,7 @@ impl ClockUi {
             );
 
             // Slot 1: Restart (Running / Ringing) or Reset (Paused / Done / Idle-disabled)
-            let (rst_lbl, rst_id, rst_en) = match t.state {
+            let (rst_key, rst_id, rst_en) = match t.state {
                 TimerState::Idle => ("Reset", HitId::CardReset(t.id.clone()), false),
                 TimerState::Running => ("Restart", HitId::CardRestart(t.id.clone()), true),
                 TimerState::Paused => ("Reset", HitId::CardReset(t.id.clone()), true),
@@ -2755,6 +2843,7 @@ impl ClockUi {
                 }
                 TimerState::Done => ("Reset", HitId::CardReset(t.id.clone()), true),
             };
+            let rst_lbl = i18n::tr(rst_key);
             self.draw_button_with_icon(
                 surf,
                 text,
@@ -2772,6 +2861,7 @@ impl ClockUi {
             );
 
             // Slot 2: +1 min (always fixed!)
+            let plus1_lbl = i18n::tr("+1 min");
             self.draw_button(
                 surf,
                 text,
@@ -2780,7 +2870,7 @@ impl ClockUi {
                 by,
                 s2.w,
                 btn_h,
-                "+1 min",
+                plus1_lbl,
                 HitId::CardPlus(t.id.clone()),
                 BtnStyle::Secondary,
                 false,
@@ -2789,7 +2879,11 @@ impl ClockUi {
 
             // Slot 3: Snooze N min (rightmost slot, visible when Done/Ringing)
             if t.state == TimerState::Done {
-                let snz_lbl = format!("Snooze {}m", settings.snooze_minutes);
+                let snz_lbl = if is_en {
+                    format!("Snooze {}m", settings.snooze_minutes)
+                } else {
+                    format!("+{} {}", settings.snooze_minutes, durations::min_unit())
+                };
                 let avail_snz = col_r - slot3_x;
                 if avail_snz >= self.px(64) {
                     let snz_w = (text.measure_width(&snz_lbl, 12.0, self.scale, FontRole::UiRegular)
@@ -2863,13 +2957,14 @@ impl ClockUi {
         draw_card(surf, pad, hero_y, card_w, hero_h, self.scale, &pal.tok);
 
         let sw = &eng.stopwatch;
-        let (st_lbl, st_bg, st_fg, st_dot) = if sw.running {
+        let (st_key, st_bg, st_fg, st_dot) = if sw.running {
             ("Running", pal.success_soft, pal.best, Some(pal.break_col))
         } else if sw.base > 0.0 {
             ("Paused", pal.warning_soft, pal.ring_done, Some(pal.ring_done))
         } else {
             ("Ready", pal.card2, pal.text_dim, Some(pal.text_faint))
         };
+        let st_lbl = i18n::tr(st_key);
         let badge_h = self.px(22);
         let est_w = text.measure_width(st_lbl, 10.5, self.scale, FontRole::UiBold)
             + self.px(29);
@@ -2907,20 +3002,41 @@ impl ClockUi {
         let btn_h = self.px(32);
         let btn_y = hero_y + hero_h - self.px(18) - btn_h;
         let gap = self.px(8);
-        let w_go = self.px(102);
-        let w_lap = self.px(80);
-        let w_rst = self.px(92);
-        let w_copy = self.px(114);
+        let go_max_w = ["Pause", "Resume", "Start"]
+            .iter()
+            .map(|k| text.measure_width(i18n::tr(k), 12.0, self.scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0)
+            + self.px(38);
+        let lap_lbl = i18n::tr("Lap");
+        let rst_lbl = i18n::tr("Reset");
+        let copy_lbl = i18n::tr("Copy laps");
+        let mut w_go = go_max_w.max(self.px(102));
+        let mut w_lap = (text.measure_width(lap_lbl, 12.0, self.scale, FontRole::UiRegular) + self.px(26)).max(self.px(80));
+        let mut w_rst = (text.measure_width(rst_lbl, 12.0, self.scale, FontRole::UiRegular) + self.px(38)).max(self.px(92));
+        let mut w_copy = (text.measure_width(copy_lbl, 12.0, self.scale, FontRole::UiRegular) + self.px(38)).max(self.px(114));
+        let raw_total = w_go + w_lap + w_rst + w_copy + 3 * gap;
+        let max_btn_row = (card_w - self.px(20)).max(self.px(240));
+        if raw_total > max_btn_row {
+            let sum_b = (w_go + w_lap + w_rst + w_copy).max(1) as f32;
+            let avail_b = (max_btn_row - 3 * gap).max(self.px(160)) as f32;
+            let f = avail_b / sum_b;
+            w_go = ((w_go as f32) * f).floor() as i32;
+            w_lap = ((w_lap as f32) * f).floor() as i32;
+            w_rst = ((w_rst as f32) * f).floor() as i32;
+            w_copy = (max_btn_row - 3 * gap - w_go - w_lap - w_rst).max(self.px(40));
+        }
         let total_w = w_go + gap + w_lap + gap + w_rst + gap + w_copy;
         let bx0 = (w - total_w) / 2;
 
-        let (go_icon, go_lbl) = if sw.running {
+        let (go_icon, go_key) = if sw.running {
             (BtnIcon::Pause, "Pause")
         } else if sw.base > 0.0 {
             (BtnIcon::Play, "Resume")
         } else {
             (BtnIcon::Play, "Start")
         };
+        let go_lbl = i18n::tr(go_key);
         let lap_en = sw.running;
         let rst_en = sw.running || sw.base > 0.0 || !sw.laps.is_empty();
         let copy_en = !sw.laps.is_empty();
@@ -2948,7 +3064,7 @@ impl ClockUi {
             btn_y,
             w_lap,
             btn_h,
-            "Lap",
+            lap_lbl,
             HitId::SwLap,
             BtnStyle::Secondary,
             false,
@@ -2963,7 +3079,7 @@ impl ClockUi {
             w_rst,
             btn_h,
             BtnIcon::Restart,
-            "Reset",
+            rst_lbl,
             HitId::SwReset,
             BtnStyle::Secondary,
             false,
@@ -2978,7 +3094,7 @@ impl ClockUi {
             w_copy,
             btn_h,
             BtnIcon::Copy,
-            "Copy laps",
+            copy_lbl,
             HitId::SwCopy,
             BtnStyle::Secondary,
             false,
@@ -3027,12 +3143,15 @@ impl ClockUi {
         let col1 = list_x + (list_w * 34) / 100;
         let col2 = list_x + (list_w * 66) / 100;
         let hdr_ty = list_y + (hdr_h + asc11 - desc11) / 2;
+        let col_lap_lbl = i18n::tr("Lap");
+        let col_split_lbl = i18n::tr("Split time");
+        let col_tot_lbl = i18n::tr("Total");
         surf.draw_text(
             text,
             col0,
             hdr_ty,
             col1 - self.px(6),
-            "Lap",
+            col_lap_lbl,
             11.5,
             self.scale,
             FontRole::UiBold,
@@ -3043,7 +3162,7 @@ impl ClockUi {
             col1,
             hdr_ty,
             col2 - self.px(6),
-            "Split time",
+            col_split_lbl,
             11.5,
             self.scale,
             FontRole::UiBold,
@@ -3054,7 +3173,7 @@ impl ClockUi {
             col2,
             hdr_ty,
             list_x + list_w - self.px(12),
-            "Total",
+            col_tot_lbl,
             11.5,
             self.scale,
             FontRole::UiBold,
@@ -3067,11 +3186,11 @@ impl ClockUi {
         let body_bot = list_y + list_h - self.px(6);
 
         if rows.is_empty() {
-            let empty_msg = "Press Lap while running to record split times.";
+            let empty_msg = i18n::tr("Press Lap while running to record split times.");
             let ew = text.measure_width(empty_msg, 12.0, self.scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
-                list_x + (list_w - ew) / 2,
+                (list_x + (list_w - ew) / 2).max(list_x + self.px(12)),
                 body_top + ((body_bot - body_top) + asc12 - desc12) / 2,
                 list_x + list_w - self.px(12),
                 empty_msg,
@@ -3115,13 +3234,14 @@ impl ClockUi {
                     pal.text,
                 );
                 let lap_col = if best == Some(n) {
+                    let best_lbl = i18n::tr("Best");
                     self.draw_pill_badge(
                         surf,
                         text,
                         col0 + nw + self.px(8),
                         ry + (row_h - self.px(18)) / 2,
                         self.px(18),
-                        "Best",
+                        best_lbl,
                         pal.success_soft,
                         None,
                         pal.best,
@@ -3129,13 +3249,14 @@ impl ClockUi {
                     );
                     pal.best
                 } else if worst == Some(n) {
+                    let worst_lbl = i18n::tr("Worst");
                     self.draw_pill_badge(
                         surf,
                         text,
                         col0 + nw + self.px(8),
                         ry + (row_h - self.px(18)) / 2,
                         self.px(18),
-                        "Worst",
+                        worst_lbl,
                         pal.danger_soft,
                         None,
                         pal.worst,
@@ -3224,16 +3345,22 @@ impl ClockUi {
         let f = &eng.focus;
         let rbl = settings.rounds_before_long.max(1) as u32;
         let is_break = matches!(f.phase, FocusPhase::Short | FocusPhase::Long);
+        let is_en = i18n::current_locale() == "en";
         let (frac, rtext, sub, arc_col, phase_line, badge_lbl, badge_bg, badge_fg, badge_dot) =
             if f.state == FocusRunState::Idle {
                 let total = Engine::phase_length(FocusPhase::Focus, settings);
+                let line = if is_en {
+                    format!("Focus · {rbl} rounds before long break")
+                } else {
+                    format!("{} · {}: {rbl}", i18n::tr("Focus"), i18n::tr("Rounds before long"))
+                };
                 (
                     0.0f32,
                     durations::clock_text(total, true),
-                    "Ready",
+                    i18n::tr("Ready"),
                     pal.accent,
-                    format!("Focus · {rbl} rounds before long break"),
-                    "Ready",
+                    line,
+                    i18n::tr("Ready"),
                     pal.accent_soft,
                     pal.accent,
                     Some(pal.accent),
@@ -3250,29 +3377,35 @@ impl ClockUi {
                 };
                 let sub = match f.state {
                     FocusRunState::Running => "",
-                    FocusRunState::Paused => "Paused",
-                    FocusRunState::Waiting => "Next up",
-                    FocusRunState::Idle => "Ready",
+                    FocusRunState::Paused => i18n::tr("Paused"),
+                    FocusRunState::Waiting => i18n::tr("Next up"),
+                    FocusRunState::Idle => i18n::tr("Ready"),
                 };
                 let round_in_cycle = (f.round.saturating_sub(1)) % rbl + 1;
                 let (bl, bbg, bfg, bdot) = if is_break {
                     (
-                        f.phase.display_name(),
+                        f.phase.localized_name(),
                         pal.success_soft,
                         pal.best,
                         Some(pal.break_col),
                     )
                 } else if f.state == FocusRunState::Paused {
-                    ("Paused", pal.warning_soft, pal.ring_done, Some(pal.ring_done))
+                    (i18n::tr("Paused"), pal.warning_soft, pal.ring_done, Some(pal.ring_done))
                 } else {
-                    ("Focus", pal.accent_soft, pal.accent, Some(pal.accent))
+                    (i18n::tr("Focus"), pal.accent_soft, pal.accent, Some(pal.accent))
+                };
+                let pname = f.phase.localized_name();
+                let line = if is_en {
+                    format!("{pname} · round {round_in_cycle} of {rbl}")
+                } else {
+                    format!("{pname} · {round_in_cycle}/{rbl}")
                 };
                 (
                     (1.0 - left / total) as f32,
                     durations::clock_text(left, true),
                     sub,
                     col,
-                    format!("{} · round {round_in_cycle} of {rbl}", f.phase.display_name()),
+                    line,
                     bl,
                     bbg,
                     bfg,
@@ -3417,19 +3550,21 @@ impl ClockUi {
         let btn_area_w = left_w - 2 * btn_pad;
         let bw = (btn_area_w - 2 * bgap) / 3;
         let (main_icon, main_lbl) = match f.state {
-            FocusRunState::Running => (BtnIcon::Pause, "Pause".to_string()),
-            FocusRunState::Paused => (BtnIcon::Play, "Resume".to_string()),
-            FocusRunState::Idle => (BtnIcon::Play, "Start".to_string()),
+            FocusRunState::Running => (BtnIcon::Pause, i18n::tr("Pause")),
+            FocusRunState::Paused => (BtnIcon::Play, i18n::tr("Resume")),
+            FocusRunState::Idle => (BtnIcon::Play, i18n::tr("Start")),
             FocusRunState::Waiting => (
                 BtnIcon::Play,
                 if f.phase == FocusPhase::Focus {
-                    "Focus".to_string()
+                    i18n::tr("Focus")
                 } else {
-                    "Break".to_string()
+                    i18n::tr("Break")
                 },
             ),
         };
         let active = f.state != FocusRunState::Idle;
+        let skip_lbl = i18n::tr("Skip");
+        let reset_lbl = i18n::tr("Reset");
         self.draw_button_with_icon(
             surf,
             text,
@@ -3439,7 +3574,7 @@ impl ClockUi {
             bw,
             btn_h,
             main_icon,
-            &main_lbl,
+            main_lbl,
             HitId::FocusMain,
             BtnStyle::Primary,
             true,
@@ -3454,7 +3589,7 @@ impl ClockUi {
             bw,
             btn_h,
             BtnIcon::Skip,
-            "Skip",
+            skip_lbl,
             HitId::FocusSkip,
             BtnStyle::Secondary,
             false,
@@ -3469,7 +3604,7 @@ impl ClockUi {
             btn_area_w - 2 * (bw + bgap),
             btn_h,
             BtnIcon::Restart,
-            "Reset",
+            reset_lbl,
             HitId::FocusStop,
             BtnStyle::Secondary,
             false,
@@ -3478,7 +3613,11 @@ impl ClockUi {
 
         // Today counter pill
         let n = eng.today_count(now);
-        let today_txt = format!("Today: {n} focus round{}", if n == 1 { "" } else { "s" });
+        let today_txt = if is_en {
+            format!("Today: {n} focus round{}", if n == 1 { "" } else { "s" })
+        } else {
+            format!("{}: {n}", i18n::tr("Today"))
+        };
         let (asc12, desc12, _) = text.line_metrics(12.0, self.scale, FontRole::UiRegular);
         let tw = text.measure_width(&today_txt, 12.0, self.scale, FontRole::UiRegular);
         surf.draw_text(
@@ -3501,12 +3640,13 @@ impl ClockUi {
 
         let (asc14, _, lh14) = text.line_metrics(14.0, self.scale, FontRole::UiBold);
         let mut sy = card_y + rp;
+        let sess_hdr = i18n::tr("Session lengths");
         surf.draw_text(
             text,
             rx0,
             sy + asc14,
             rx0 + rw_in,
-            "Session lengths",
+            sess_hdr,
             14.0,
             self.scale,
             FontRole::UiBold,
@@ -3524,7 +3664,8 @@ impl ClockUi {
         let spin_h = if tight { self.px(26) } else { self.px(30) };
         let spin_step = spin_h + if tight { self.px(4) } else { self.px(10) };
         let spin_x = rx0 + rw_in - spin_w;
-        for (idx, (lbl, val)) in spin_rows.iter().enumerate() {
+        for (idx, (lbl_key, val)) in spin_rows.iter().enumerate() {
+            let lbl = i18n::tr(lbl_key);
             let elided_lbl = text.elide_right(
                 lbl,
                 (spin_x - rx0 - self.px(8)).max(self.px(40)),
@@ -3568,6 +3709,7 @@ impl ClockUi {
         surf.fill_rect(rx0, sy, rw_in, b1, pal.line);
         sy += if tight { self.px(8) } else { self.px(14) };
 
+        let auto_lbl = i18n::tr("Auto-start next phase");
         self.draw_toggle_row(
             surf,
             text,
@@ -3575,13 +3717,14 @@ impl ClockUi {
             rx0,
             sy,
             rw_in,
-            "Auto-start next phase",
+            auto_lbl,
             settings.focus_auto_start,
             true,
             HitId::FocusAutoCheck,
         );
         sy += if tight { self.px(28) } else { self.px(32) };
         let dnd_en = self.dnd_available || settings.focus_dnd;
+        let dnd_lbl = i18n::tr("Do not disturb");
         self.draw_toggle_row(
             surf,
             text,
@@ -3589,19 +3732,21 @@ impl ClockUi {
             rx0,
             sy,
             rw_in,
-            "Do not disturb",
+            dnd_lbl,
             settings.focus_dnd,
             dnd_en,
             HitId::FocusDndCheck,
         );
         if !self.dnd_available {
             sy += if tight { self.px(24) } else { self.px(30) };
+            let nc_msg = i18n::tr("Notification Center is not installed.");
+            let elided_nc = text.elide_right(nc_msg, rw_in, 11.0, self.scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 rx0,
                 sy + asc12,
                 rx0 + rw_in,
-                "Notification Center is not installed.",
+                &elided_nc,
                 11.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -3726,7 +3871,7 @@ impl ClockUi {
         let row1_h = self.px(32);
         let row2_h = self.px(26);
         let ed_w = w - 2 * pad;
-        let (presets_on_own_row, _) = self.alarm_preset_layout(w);
+        let (presets_on_own_row, preset_widths) = self.alarm_preset_layout_measured(w, text);
         let ed_h = ed_pad
             + ed_hdr_h
             + (if is_editing { self.px(6) } else { 0 })
@@ -3752,12 +3897,14 @@ impl ClockUi {
         let ex_end = pad + ed_w - ed_pad;
 
         if is_editing {
+            let edit_banner = i18n::tr("Editing alarm — adjust HH:MM, name or repeat days, then click Save (Esc cancels)");
+            let elided_banner = text.elide_right(edit_banner, ex_end - ex0, 11.0, self.scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 ex0,
                 ey + (ed_hdr_h + asc12 - desc12) / 2,
                 ex_end,
-                "Editing alarm — adjust HH:MM, name or repeat days, then click Save (Esc cancels)",
+                &elided_banner,
                 11.0,
                 self.scale,
                 FontRole::UiBold,
@@ -3821,14 +3968,21 @@ impl ClockUi {
             HitId::AlarmMinDown,
         );
 
+        let save_lbl = i18n::tr("Save");
+        let cancel_lbl = i18n::tr("Cancel");
+        let add_lbl = i18n::tr("Add alarm");
         let (btn_area_w, save_w, cancel_w) = if is_editing {
-            (self.px(68) + gap + self.px(70), self.px(68), self.px(70))
+            let sw = (text.measure_width(save_lbl, 12.0, self.scale, FontRole::UiBold) + self.px(22)).max(self.px(68));
+            let cw = (text.measure_width(cancel_lbl, 12.0, self.scale, FontRole::UiRegular) + self.px(22)).max(self.px(70));
+            (sw + gap + cw, sw, cw)
         } else {
-            (self.px(96), self.px(96), 0)
+            let aw = (text.measure_width(add_lbl, 12.0, self.scale, FontRole::UiBold) + self.px(24)).max(self.px(96));
+            (aw, aw, 0)
         };
         let name_x = min_x + spin_w + self.px(8);
         let name_w = (ex_end - name_x - gap - btn_area_w).max(self.px(80));
         let lbl_val = self.alarm_label_text.clone();
+        let name_ph = i18n::tr("Name (optional)");
         self.draw_text_field(
             surf,
             text,
@@ -3838,7 +3992,7 @@ impl ClockUi {
             name_w,
             row1_h - self.px(2),
             &lbl_val,
-            "Name (optional)",
+            name_ph,
             self.focus == FocusField::AlarmLabel,
             HitId::AlarmLabelInput,
         );
@@ -3855,7 +4009,7 @@ impl ClockUi {
                 btn_y,
                 save_w,
                 btn_h,
-                "Save",
+                save_lbl,
                 HitId::AlarmSaveOrAddBtn,
                 BtnStyle::Primary,
                 true,
@@ -3869,7 +4023,7 @@ impl ClockUi {
                 btn_y,
                 cancel_w,
                 btn_h,
-                "Cancel",
+                cancel_lbl,
                 HitId::AlarmCancelEditBtn,
                 BtnStyle::Secondary,
                 false,
@@ -3884,7 +4038,7 @@ impl ClockUi {
                 btn_y,
                 save_w,
                 btn_h,
-                "Add alarm",
+                add_lbl,
                 HitId::AlarmSaveOrAddBtn,
                 BtnStyle::Primary,
                 true,
@@ -3897,9 +4051,10 @@ impl ClockUi {
         let day_w = self.px(36);
         let day_gap = self.px(4);
         let mut dx = ex0;
-        for (d_idx, day_lbl) in DAY_SHORT.iter().enumerate() {
+        for (d_idx, day_key) in DAY_SHORT.iter().enumerate() {
             let d = d_idx as u8;
             let selected = self.alarm_days.contains(&d);
+            let day_lbl = i18n::tr(day_key);
             self.draw_button(
                 surf,
                 text,
@@ -3921,7 +4076,6 @@ impl ClockUi {
             dx += day_w + day_gap;
         }
 
-        let (presets_on_own_row, preset_widths) = self.alarm_preset_layout(w);
         let presets_total: i32 = preset_widths.iter().sum::<i32>() + 3 * day_gap;
         let mut px_p = if presets_on_own_row {
             // Too narrow for days + presets on one line: presets get their own row.
@@ -3930,10 +4084,11 @@ impl ClockUi {
         } else {
             (ex_end - presets_total).max(dx + self.px(6))
         };
-        for (p_idx, (p_lbl, p_days)) in DAY_PRESETS.iter().enumerate() {
+        for (p_idx, (p_key, p_days)) in DAY_PRESETS.iter().enumerate() {
             let pw = preset_widths[p_idx];
             if px_p + pw <= ex_end + self.px(2) {
                 let matched = self.alarm_days.as_slice() == *p_days;
+                let p_lbl = i18n::tr(p_key);
                 self.draw_button(
                     surf,
                     text,
@@ -3975,32 +4130,49 @@ impl ClockUi {
                 true,
             );
             let mut ry = y + self.px(8);
+            let is_en = i18n::current_locale() == "en";
+            let stop_lbl = i18n::tr("Stop");
+            let stop_w = (text.measure_width(stop_lbl, 12.0, self.scale, FontRole::UiBold) + self.px(38)).max(self.px(92));
             for ra in &ringing {
-                let snz_lbl = format!("Snooze {}m", settings.snooze_minutes);
+                let snz_lbl = if is_en {
+                    format!("Snooze {}m", settings.snooze_minutes)
+                } else {
+                    format!("+{} {}", settings.snooze_minutes, durations::min_unit())
+                };
                 let snz_w =
                     text.measure_width(&snz_lbl, 12.0, self.scale, FontRole::UiRegular) + self.px(26);
-                let stop_w = self.px(92);
                 let snz_x = w - pad - self.px(12) - snz_w;
                 let stop_x = snz_x - gap - stop_w;
                 let b_h = self.px(28);
                 let by = ry + (r_row_h - b_h) / 2;
 
+                let ra_disp = if ra.label == "Alarm" {
+                    i18n::tr("Alarm")
+                } else {
+                    ra.label.as_str()
+                };
                 let lw = surf.draw_text(
                     text,
                     pad + self.px(14),
                     ry + (r_row_h + asc14 - desc14) / 2,
                     stop_x - self.px(8),
-                    &ra.label,
+                    ra_disp,
                     14.0,
                     self.scale,
                     FontRole::UiBold,
                     pal.text,
                 );
-                let when_txt = format!(
-                    "Rang at {}{}",
-                    engine::fmt_time_local(ra.at, false),
-                    if ra.missed { " (missed)" } else { "" }
-                );
+                let t_str = engine::fmt_time_local(ra.at, false);
+                let missed_s = if ra.missed {
+                    i18n::tr(" (missed)")
+                } else {
+                    ""
+                };
+                let when_txt = if is_en {
+                    format!("Rang at {t_str}{missed_s}")
+                } else {
+                    format!("{t_str}{missed_s}")
+                };
                 surf.draw_text(
                     text,
                     pad + self.px(14) + lw + self.px(8),
@@ -4021,7 +4193,7 @@ impl ClockUi {
                     stop_w,
                     b_h,
                     BtnIcon::Stop,
-                    "Stop",
+                    stop_lbl,
                     HitId::AlarmRingStop(ra.id.clone()),
                     BtnStyle::Danger,
                     true,
@@ -4063,14 +4235,15 @@ impl ClockUi {
                 ic_sz,
                 pal.text_faint,
             );
-            let empty_msg = "No alarms yet. Set a time above and click Add alarm.";
-            let ew = text.measure_width(empty_msg, 12.5, self.scale, FontRole::UiRegular);
+            let empty_msg = i18n::tr("No alarms yet. Set a time above and click Add alarm.");
+            let elided_empty = text.elide_right(empty_msg, ed_w - self.px(24), 12.5, self.scale, FontRole::UiRegular);
+            let ew = text.measure_width(&elided_empty, 12.5, self.scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 (w - ew) / 2,
                 area_top + self.px(64) + asc12,
                 w - pad - self.px(12),
-                empty_msg,
+                &elided_empty,
                 12.5,
                 self.scale,
                 FontRole::UiRegular,
@@ -4090,7 +4263,8 @@ impl ClockUi {
 
             let sw_w = self.px(40);
             let sw_h = self.px(22);
-            let edit_w = self.px(60);
+            let edit_lbl = i18n::tr("Edit");
+            let edit_w = (text.measure_width(edit_lbl, 12.0, self.scale, FontRole::UiBold) + self.px(34)).max(self.px(60));
             let del_sz = self.px(26);
             let act_btn_h = self.px(26);
 
@@ -4185,12 +4359,17 @@ impl ClockUi {
 
                     let next_disp = a
                         .next
-                        .map(|ts| format!("Next {}", engine::fmt_datetime_local(ts)))
-                        .unwrap_or_else(|| "Off".into());
+                        .map(|ts| format!("{} {}", i18n::tr("Next"), engine::fmt_datetime_local(ts)))
+                        .unwrap_or_else(|| i18n::tr("Off").to_owned());
                     let next_w = text.measure_width(&next_disp, 11.0, self.scale, FontRole::UiRegular);
                     let max_name_w = (mid_r - mid_x - next_w - self.px(14)).max(self.px(60));
+                    let a_disp = if a.label == "Alarm" {
+                        i18n::tr("Alarm")
+                    } else {
+                        a.label.as_str()
+                    };
                     let elided_name = text.elide_right(
-                        &a.label,
+                        a_disp,
                         max_name_w,
                         14.0,
                         self.scale,
@@ -4250,7 +4429,7 @@ impl ClockUi {
                     } else {
                         let (chip_w, chip_gap) = day_chips.unwrap_or_default();
                         let mut cx = mid_x;
-                        for (d_idx, letter) in DAY_LETTER.iter().enumerate() {
+                        for (d_idx, day_key) in DAY_SHORT.iter().enumerate() {
                             let d = d_idx as u8;
                             let active_day = a.days.contains(&d);
                             let cr = ModernTokens::radius_px(999, chip_w, chip_h, self.scale);
@@ -4267,14 +4446,27 @@ impl ClockUi {
                             };
                             fill_rounded_rect(surf, cx, chip_y, chip_w, chip_h, cr, cbg);
                             stroke_rounded_rect(surf, cx, chip_y, chip_w, chip_h, cr, b1, cbdr);
+                            let day_tr = i18n::tr(day_key);
+                            let chip_str: String = if i18n::current_locale() != "en"
+                                && text.measure_width(day_tr, 10.0, self.scale, FontRole::UiBold)
+                                    <= chip_w - self.px(3)
+                            {
+                                day_tr.to_owned()
+                            } else {
+                                day_tr
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_default()
+                            };
                             let lw =
-                                text.measure_width(letter, 10.0, self.scale, FontRole::UiBold);
+                                text.measure_width(&chip_str, 10.0, self.scale, FontRole::UiBold);
                             surf.draw_text(
                                 text,
                                 cx + (chip_w - lw) / 2,
                                 chip_y + (chip_h + asc10b - desc10b) / 2,
                                 cx + chip_w,
-                                letter,
+                                &chip_str,
                                 10.0,
                                 self.scale,
                                 FontRole::UiBold,
@@ -4305,7 +4497,7 @@ impl ClockUi {
                         edit_w,
                         act_btn_h,
                         BtnIcon::Edit,
-                        "Edit",
+                        edit_lbl,
                         edit_id,
                         if row_editing {
                             BtnStyle::Primary
@@ -4348,12 +4540,14 @@ impl ClockUi {
 
         // Footer note
         let foot_y = h - pad - footer_h + (footer_h + asc12 - desc12) / 2;
+        let foot_txt = i18n::tr("Alarms ring while Clock runs in the background; click any alarm or Edit to modify it.");
+        let elided_foot = text.elide_right(foot_txt, w - 2 * pad, 11.5, self.scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pad,
             foot_y,
             w - pad,
-            "Alarms ring while Clock runs in the background; click any alarm or Edit to modify it.",
+            &elided_foot,
             11.5,
             self.scale,
             FontRole::UiRegular,
@@ -4388,10 +4582,20 @@ impl ClockUi {
             stroke_rounded_rect(surf, x, y, mw, mh, r, b1, pal.menu_border);
         };
 
+        let menu_w = |text: &mut TextEngine, labels: &[&str], min_w: i32| -> i32 {
+            let max_lw = labels
+                .iter()
+                .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(0);
+            min_w.max(max_lw + self.px(44))
+        };
+
         match popup {
             Popup::None => {}
             Popup::FileMenu(mx, my) => {
-                let mw = self.px(156);
+                let lbl = i18n::tr("Close window");
+                let mw = menu_w(text, &[lbl], self.px(156));
                 let mh = item_h + 2 * pad_m;
                 draw_menu_box(surf, mx, my, mw, mh);
                 self.draw_menu_row(
@@ -4402,18 +4606,21 @@ impl ClockUi {
                     my + pad_m,
                     mw - 2 * pad_m,
                     item_h,
-                    "Close window",
+                    lbl,
                     false,
                     HitId::MenuCloseWin,
                 );
             }
             Popup::ViewMenu(mx, my) => {
-                let mw = self.px(208);
+                let l0 = i18n::tr("Theme: Follow apps");
+                let l1 = i18n::tr("Theme: Light");
+                let l2 = i18n::tr("Theme: Dark");
                 let items: [(&str, &str); 3] = [
-                    ("follow", "Theme: Follow apps"),
-                    ("light", "Theme: Light"),
-                    ("dark", "Theme: Dark"),
+                    ("follow", l0),
+                    ("light", l1),
+                    ("dark", l2),
                 ];
+                let mw = menu_w(text, &[l0, l1, l2], self.px(208));
                 let mh = (items.len() as i32) * item_h + 2 * pad_m;
                 draw_menu_box(surf, mx, my, mw, mh);
                 for (i, (key, lbl)) in items.iter().enumerate() {
@@ -4432,7 +4639,8 @@ impl ClockUi {
                 }
             }
             Popup::HelpMenu(mx, my) => {
-                let mw = self.px(156);
+                let lbl = i18n::tr("About Clock");
+                let mw = menu_w(text, &[lbl], self.px(156));
                 let mh = item_h + 2 * pad_m;
                 draw_menu_box(surf, mx, my, mw, mh);
                 self.draw_menu_row(
@@ -4443,13 +4651,14 @@ impl ClockUi {
                     my + pad_m,
                     mw - 2 * pad_m,
                     item_h,
-                    "About Clock",
+                    lbl,
                     false,
                     HitId::MenuAbout,
                 );
             }
             Popup::PresetCtx(px, py, secs) => {
-                let mw = self.px(156);
+                let lbl = i18n::tr("Remove preset");
+                let mw = menu_w(text, &[lbl], self.px(156));
                 let mh = item_h + 2 * pad_m;
                 let x = px.min(w - mw - self.px(6)).max(self.px(6));
                 let y = py.min(h - mh - self.px(6)).max(self.px(6));
@@ -4462,13 +4671,15 @@ impl ClockUi {
                     y + pad_m,
                     mw - 2 * pad_m,
                     item_h,
-                    "Remove preset",
+                    lbl,
                     false,
                     HitId::CtxRemovePreset(secs),
                 );
             }
             Popup::AlarmCtx(px, py, aid) => {
-                let mw = self.px(164);
+                let l0 = i18n::tr("Edit alarm");
+                let l1 = i18n::tr("Remove alarm");
+                let mw = menu_w(text, &[l0, l1], self.px(164));
                 let mh = 2 * item_h + 2 * pad_m;
                 let x = px.min(w - mw - self.px(6)).max(self.px(6));
                 let y = py.min(h - mh - self.px(6)).max(self.px(6));
@@ -4481,7 +4692,7 @@ impl ClockUi {
                     y + pad_m,
                     mw - 2 * pad_m,
                     item_h,
-                    "Edit alarm",
+                    l0,
                     false,
                     HitId::CtxEditAlarm(aid.clone()),
                 );
@@ -4493,14 +4704,25 @@ impl ClockUi {
                     y + pad_m + item_h,
                     mw - 2 * pad_m,
                     item_h,
-                    "Remove alarm",
+                    l1,
                     false,
                     HitId::CtxRemoveAlarm(aid),
                 );
             }
             Popup::About => {
                 surf.dim_all(160);
-                let dw = self.px(396);
+                let title_lbl = i18n::tr("Clock");
+                let ver_lbl = format!("{} {} (NFUA OS)", i18n::tr("Version"), engine::VERSION);
+                let desc1 = i18n::tr("Named timers, stopwatch with laps, focus rounds,");
+                let desc2 = i18n::tr("and repeating alarms for NFUA OS.");
+                let shortcut_lbl = i18n::tr("Shortcut: Esc stops ringing timers or alarms.");
+                let ok_lbl = i18n::tr("OK");
+                let max_line_w = [ver_lbl.as_str(), desc1, desc2, shortcut_lbl]
+                    .iter()
+                    .map(|l| text.measure_width(l, 12.0, self.scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                let dw = self.px(396).max(max_line_w + self.px(44)).min((w - self.px(24)).max(self.px(240)));
                 let dh = self.px(224);
                 let dx = (w - dw) / 2;
                 let dy = (h - dh) / 2;
@@ -4527,7 +4749,7 @@ impl ClockUi {
                     dx + self.px(54),
                     dy + self.px(20) + asc16,
                     dx + dw - self.px(20),
-                    "Clock",
+                    title_lbl,
                     17.0,
                     self.scale,
                     FontRole::UiBold,
@@ -4538,7 +4760,7 @@ impl ClockUi {
                     dx + self.px(20),
                     dy + self.px(56) + asc12,
                     dx + dw - self.px(20),
-                    &format!("Version {} (NFUA OS)", engine::VERSION),
+                    &ver_lbl,
                     12.0,
                     self.scale,
                     FontRole::UiRegular,
@@ -4549,7 +4771,7 @@ impl ClockUi {
                     dx + self.px(20),
                     dy + self.px(86) + asc12,
                     dx + dw - self.px(20),
-                    "Named timers, stopwatch with laps, focus rounds,",
+                    desc1,
                     12.0,
                     self.scale,
                     FontRole::UiRegular,
@@ -4560,7 +4782,7 @@ impl ClockUi {
                     dx + self.px(20),
                     dy + self.px(106) + asc12,
                     dx + dw - self.px(20),
-                    "and repeating alarms for NFUA OS.",
+                    desc2,
                     12.0,
                     self.scale,
                     FontRole::UiRegular,
@@ -4571,14 +4793,15 @@ impl ClockUi {
                     dx + self.px(20),
                     dy + self.px(136) + asc12,
                     dx + dw - self.px(20),
-                    "Shortcut: Esc stops ringing timers or alarms.",
+                    shortcut_lbl,
                     11.5,
                     self.scale,
                     FontRole::UiRegular,
                     pal.note_text,
                 );
 
-                let ok_w = self.px(88);
+                let ok_tw = text.measure_width(ok_lbl, 12.0, self.scale, FontRole::UiBold);
+                let ok_w = self.px(88).max(ok_tw + self.px(32));
                 let ok_h = self.px(30);
                 let ok_x = dx + dw - self.px(20) - ok_w;
                 let ok_y = dy + dh - self.px(18) - ok_h;
@@ -4590,13 +4813,12 @@ impl ClockUi {
                     pal.accent_text_bg
                 };
                 fill_rounded_rect(surf, ok_x, ok_y, ok_w, ok_h, ok_r, bg);
-                let tw = text.measure_width("OK", 12.0, self.scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
-                    ok_x + (ok_w - tw) / 2,
+                    ok_x + (ok_w - ok_tw) / 2,
                     ok_y + (ok_h + asc12 - desc12) / 2,
                     ok_x + ok_w,
-                    "OK",
+                    ok_lbl,
                     12.0,
                     self.scale,
                     FontRole::UiBold,
@@ -4757,6 +4979,7 @@ mod tests {
 
     #[test]
     fn test_scrolled_timer_list_draws_partial_card_but_keeps_header_clickable() {
+        let _guard = crate::tests::test_locale_guard("en");
         let mut ui = new_ui(ClockTab::Timer);
         let mut eng = Engine::default();
         let settings = Settings::default();
@@ -4873,6 +5096,7 @@ mod tests {
     // Bug: at narrow widths the Weekdays / Weekends chips were silently dropped.
     #[test]
     fn test_alarm_repeat_presets_wrap_instead_of_disappearing() {
+        let _guard = crate::tests::test_locale_guard("en");
         let mut eng = Engine::default();
         let settings = Settings::default();
         for (w, h) in [(1280, 1120), (960, 720)] {
@@ -4912,6 +5136,7 @@ mod tests {
     // Bug: at the minimum window height the Focus Start / Skip / Reset buttons were off-screen.
     #[test]
     fn test_focus_tab_controls_stay_on_screen_at_minimum_size() {
+        let _guard = crate::tests::test_locale_guard("en");
         let mut eng = Engine::default();
         let settings = Settings::default();
         for (w, h) in [(960, 720), (1280, 1120), (1600, 900)] {
@@ -4976,7 +5201,7 @@ mod chaos_tests {
     #[test]
     fn test_hostile_state_file_never_panics_engine_or_render() {
         let mut eng = Engine::default();
-        eng.from_map(&hostile_state());
+        eng.load_map(&hostile_state());
         let settings = Settings::default();
         let _ = eng.due(T0, Some(T0), &settings);
         let _ = eng.next_deadline();
@@ -5008,7 +5233,7 @@ mod chaos_tests {
     fn test_empty_and_wrong_typed_state_loads_defaults() {
         for v in [json!({}), json!({"timers": {}, "stopwatch": [], "focus": 3, "alarms": "x"})] {
             let mut eng = Engine::default();
-            eng.from_map(v.as_object().expect("object"));
+            eng.load_map(v.as_object().expect("object"));
             assert!(eng.timers.is_empty());
             assert!(eng.alarms.is_empty());
             assert!(eng.next_deadline().is_none());

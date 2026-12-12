@@ -120,22 +120,20 @@ fn fnv1a_hex(data: &[u8]) -> String {
 }
 
 fn atomic_write_0600(path: &Path, data: &[u8]) -> Result<(), String> {
-    let pid = std::process::id();
-    let tmp = PathBuf::from(format!("{}.{pid}.tmp", path.display()));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("sess");
+    let (tmp, mut f) = crate::doc::create_unique_temp(parent, stem, "tmp")
         .map_err(|e| format!("create tmp: {e}"))?;
+    let mut guard = crate::doc::TempGuard(Some(tmp.clone()));
     f.write_all(data).map_err(|e| format!("write tmp: {e}"))?;
     let _ = f.sync_all();
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename tmp: {e}")
-    })
+    fs::rename(&tmp, path).map_err(|e| format!("rename tmp: {e}"))?;
+    guard.0 = None;
+    Ok(())
 }
 
 fn fsync_dir(dir: &Path) {
@@ -218,7 +216,7 @@ impl SessionEntry {
         Err("no readable session snapshot".into())
     }
 
-    pub fn into_document(&self) -> Result<Document, String> {
+    pub fn to_document(&self) -> Result<Document, String> {
         let text = self.load_text()?;
         Ok(Document::from_restored(
             &text,
@@ -242,6 +240,7 @@ impl ClaimGuard {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(&lock_path)
             .map_err(|e| format!("open restore.lock: {e}"))?;

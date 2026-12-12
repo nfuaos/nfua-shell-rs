@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "product": "NFUA OS",
+  "source": "/cdrom/casper/filesystem.squashfs",
+  "target_prefix": "/tmp/nfua-setup-root-",
+  "locale": {
+    "default": "en_US.UTF-8",
+    "timezone": "America/New_York",
+    "geoip": false
+  },
+  "keyboard": {
+    "xorg_conf": "/etc/X11/xorg.conf.d/00-keyboard.conf",
+    "write_etc_default_keyboard": true,
+    "omit_empty_variant": true
+  },
+  "machine_id": {
+    "systemd": true,
+    "dbus": true,
+    "dbus_symlink": true
+  },
+  "initramfs_kernels": "all",
+  "finished": {
+    "restart": "user-checked",
+    "restart_command": "systemctl -i reboot"
+  },
+  "step_command": "/usr/libexec/nfua-live/install-step",
+  "sequence": [
+    "partition",
+    "mount",
+    "install-step:espcheck",
+    "unpack",
+    "machine-id",
+    "fstab",
+    "locale",
+    "keyboard",
+    "users",
+    "display-manager",
+    "network",
+    "hwclock",
+    "install-step:clock",
+    "install-step:bootpkg",
+    "install-step:removelive",
+    "install-step:gpudriver",
+    "install-step:defaults",
+    "initramfs",
+    "grub-config",
+    "bootloader",
+    "install-step:finish",
+    "umount"
+  ],
+  "step_timeouts": {
+    "espcheck": 86400,
+    "clock": 600,
+    "bootpkg": 1800,
+    "removelive": 1800,
+    "gpudriver": 1800,
+    "defaults": 1800,
+    "finish": 1800
+  },
+  "extra_mounts": [
+    {
+      "device": "proc",
+      "fs": "proc",
+      "mount_point": "/proc"
+    },
+    {
+      "device": "sys",
+      "fs": "sysfs",
+      "mount_point": "/sys"
+    },
+    {
+      "device": "/dev",
+      "mount_point": "/dev",
+      "options": [
+        "bind"
+      ]
+    },
+    {
+      "device": "tmpfs",
+      "fs": "tmpfs",
+      "mount_point": "/run"
+    },
+    {
+      "device": "/run/udev",
+      "mount_point": "/run/udev",
+      "options": [
+        "bind"
+      ]
+    },
+    {
+      "device": "efivarfs",
+      "fs": "efivarfs",
+      "mount_point": "/sys/firmware/efi/efivars",
+      "efi_only": true
+    }
+  ],
+  "efi": {
+    "mount_point": "/boot/efi",
+    "recommended_mib": 512,
+    "minimum_mib": 96,
+    "label": "EFI",
+    "mount_options": [
+      "defaults",
+      "umask=0077"
+    ],
+    "bootloader_id": "ubuntu",
+    "install_fallback": false
+  },
+  "filesystem": {
+    "default": "btrfs",
+    "choices": [
+      "btrfs",
+      "ext4"
+    ],
+    "root_size": "100%"
+  },
+  "btrfs": {
+    "subvolumes": [
+      {
+        "name": "@",
+        "mount_point": "/"
+      },
+      {
+        "name": "@home",
+        "mount_point": "/home"
+      },
+      {
+        "name": "@log",
+        "mount_point": "/var/log"
+      },
+      {
+        "name": "@restore",
+        "mount_point": "/var/lib/nfua-restore/snapshots"
+      }
+    ],
+    "swap_subvolume": "@swap",
+    "mount_options": [
+      "defaults",
+      "noatime",
+      "compress=zstd:1"
+    ],
+    "swap_mount_options": [
+      "defaults",
+      "noatime"
+    ]
+  },
+  "other_mount_options": [
+    "defaults"
+  ],
+  "swap": {
+    "choices": [
+      "none",
+      "file"
+    ],
+    "default": "none"
+  },
+  "encryption": {
+    "luks": "luks2",
+    "automated": false,
+    "crypttab_options": "luks"
+  },
+  "users": {
+    "groups": [
+      {
+        "name": "adm"
+      },
+      {
+        "name": "cdrom"
+      },
+      {
+        "name": "dip"
+      },
+      {
+        "name": "lpadmin"
+      },
+      {
+        "name": "plugdev"
+      },
+      {
+        "name": "sudo"
+      },
+      {
+        "name": "sambashare",
+        "must_exist": false,
+        "system": true
+      },
+      {
+        "name": "systemd-journal",
+        "must_exist": false,
+        "system": true
+      }
+    ],
+    "sudo_group": "sudo",
+    "autologin_group": "autologin",
+    "autologin_default": false,
+    "shell": "/bin/bash",
+    "forbidden_names": [
+      "root",
+      "nfua",
+      "empower"
+    ],
+    "root_password": false,
+    "weak_passwords_allowed": true,
+    "password_min_length": 1,
+    "hostname_template": "${first}-pc",
+    "write_hosts_file": true
+  },
+  "display_manager": {
+    "name": "lightdm",
+    "session": "nfua",
+    "session_executable": "nfua-sessiond",
+    "preferred_greeters": [
+      "nfua-greeter",
+      "lightdm-gtk-greeter"
+    ]
+  },
+  "grub": {
+    "distributor": "NFUA OS",
+    "keep_distributor": false,
+    "kernel_params": [],
+    "defaults": {
+      "GRUB_TIMEOUT": "5",
+      "GRUB_DEFAULT": "0",
+      "GRUB_DISABLE_SUBMENU": "false",
+      "GRUB_TERMINAL_OUTPUT": "console",
+      "GRUB_DISABLE_RECOVERY": "false"
+    }
+  },
+  "requirements": {
+    "storage_gb": 18,
+    "ram_gib": 2.8,
+    "required": [
+      "storage",
+      "ram",
+      "root"
+    ],
+    "checked": [
+      "storage",
+      "ram",
+      "power",
+      "root",
+      "screen"
+    ]
+  }
+}

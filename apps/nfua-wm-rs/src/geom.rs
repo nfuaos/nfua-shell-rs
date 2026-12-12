@@ -212,9 +212,77 @@ pub fn clamp_into(r: Rect, area: Rect) -> Rect {
     }
 }
 
+/// `r` moved (never resized) so that [`monitor_for`] gives `m`: as it is when it already does,
+/// else pulled into `area` (`m`'s workarea), else centred on `m`. Keeps a fullscreen, maximized or
+/// snapped window on its output when its floating size changes.
+pub fn pin_to_monitor(monitors: &[Rect], r: Rect, m: usize, area: Rect) -> Rect {
+    let Some(&mon) = monitors.get(m) else { return r };
+    if monitor_for(monitors, r) == m {
+        return r;
+    }
+    let pulled = clamp_into(r, area);
+    if monitor_for(monitors, pulled) == m {
+        return pulled;
+    }
+    Rect { x: mon.x + (mon.w - r.w) / 2, y: mon.y + (mon.h - r.h) / 2, ..r }
+}
+
+/// Most spots [`cascade_slot`] tries before giving up.
+pub const CASCADE_TRIES: usize = 64;
+
+/// First free spot for a frame that wants to start at `first`: while another frame's top-left
+/// (`taken`) lies within `near` px on both axes, step `step` px down-right. A step that would leave
+/// `area` wraps back to its top edge, one column further right each time. `first` itself is returned
+/// untouched when it is free, and when every spot tried is taken.
+pub fn cascade_slot(first: Rect, area: Rect, step: i32, near: i32, taken: &[(i32, i32)]) -> Rect {
+    let free = |r: Rect| !taken.iter().any(|&(x, y)| (x - r.x).abs() <= near && (y - r.y).abs() <= near);
+    if free(first) {
+        return first;
+    }
+    let step = step.max(1);
+    let mut r = clamp_into(first, area);
+    let mut wraps = 0;
+    for _ in 0..CASCADE_TRIES {
+        if free(r) {
+            return r;
+        }
+        let next = Rect { x: r.x + step, y: r.y + step, ..r };
+        r = if next.right() <= area.right() && next.bottom() <= area.bottom() {
+            next
+        } else {
+            wraps += 1;
+            clamp_into(Rect { x: area.x + wraps * step, y: area.y, ..r }, area)
+        };
+    }
+    first
+}
+
 /// Centre a `w` x `h` box on `over`.
 pub fn centred(w: i32, h: i32, over: Rect) -> Rect {
     Rect::new(over.x + (over.w - w) / 2, over.y + (over.h - h) / 2, w, h)
+}
+
+/// Super+Shift+Left/Right: the monitor `delta` places away from the one holding the centre of
+/// `outer`, counted left to right (then top to bottom) and wrapping around. `(from, to)` as indexes
+/// into `monitors`; `None` with fewer than two monitors.
+pub fn monitor_step(monitors: &[Rect], outer: Rect, delta: i32) -> Option<(usize, usize)> {
+    if monitors.len() < 2 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..monitors.len()).collect();
+    order.sort_by_key(|&i| (monitors[i].x, monitors[i].y));
+    let (cx, cy) = (outer.x + outer.w / 2, outer.y + outer.h / 2);
+    let from = monitors.iter().position(|m| m.contains(cx, cy)).unwrap_or_else(|| monitor_for(monitors, outer));
+    let at = order.iter().position(|&i| i == from).unwrap_or(0) as i32;
+    let to = order[(at + delta).rem_euclid(order.len() as i32) as usize];
+    Some((from, to))
+}
+
+/// `r` moved from workarea `from` to workarea `to`, keeping its offset from the workarea corner and
+/// its size; shrunk to fit and clamped inside `to` when the destination is smaller.
+pub fn transfer_rect(r: Rect, from: Rect, to: Rect) -> Rect {
+    let (w, h) = (r.w.min(to.w).max(1), r.h.min(to.h).max(1));
+    clamp_into(Rect::new(r.x - from.x + to.x, r.y - from.y + to.y, w, h), to)
 }
 
 /// The subset of `WM_NORMAL_HINTS` the WM acts on.
@@ -333,6 +401,26 @@ mod tests {
     const E: Extents = Extents { left: 2, right: 2, top: 62, bottom: 2 };
     const FULL: Rect = Rect::new(0, 0, 3840, 2160);
 
+    #[test]
+    fn a_held_window_stays_on_the_output_it_is_shown_on() {
+        // Two 1920 px monitors side by side. A floating restore rect 500 wide at x=1650 overlaps
+        // LEFT by 270 and RIGHT by 230: LEFT. Doubled by a scale change it overlaps RIGHT by 730.
+        let mons = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1920, 1080)];
+        let before = Rect::new(1650, 100, 500, 400);
+        assert_eq!(monitor_for(&mons, before), 0);
+        let grown = Rect::new(1650, 100, 1000, 800);
+        assert_eq!(monitor_for(&mons, grown), 1, "this is how fullscreen used to jump outputs");
+        let pinned = pin_to_monitor(&mons, grown, 0, mons[0]);
+        assert_eq!(monitor_for(&mons, pinned), 0);
+        assert_eq!((pinned.w, pinned.h), (1000, 800), "moved, never resized");
+        // Already right: untouched. Larger than the monitor: centred on it, still its output.
+        assert_eq!(pin_to_monitor(&mons, before, 0, mons[0]), before);
+        let huge = Rect::new(3000, 0, 2500, 1000);
+        let p = pin_to_monitor(&mons, huge, 0, mons[0]);
+        assert_eq!(monitor_for(&mons, p), 0);
+        assert_eq!(pin_to_monitor(&mons, huge, 7, mons[0]), huge, "no such monitor");
+    }
+
     fn bottom_strut(px: u32, x0: u32, x1: u32) -> Strut {
         Strut::from_cardinals(&[0, 0, 0, px, 0, 0, 0, 0, 0, 0, x0, x1], 3840, 2160).unwrap()
     }
@@ -434,6 +522,127 @@ mod tests {
         assert_eq!(clamp_into(Rect::new(900, 700, 300, 200), wa), Rect::new(700, 600, 300, 200));
         assert_eq!(clamp_into(Rect::new(-50, -50, 3000, 2000), wa), Rect::new(0, 0, 3000, 2000));
         assert_eq!(centred(200, 100, wa), Rect::new(400, 350, 200, 100));
+    }
+
+    // Listed out of order on purpose: the step follows the left-to-right order, not the list.
+    const RIGHT: Rect = Rect::new(3840, 0, 1920, 1080);
+    const LEFT: Rect = Rect::new(-1920, 0, 1920, 1080);
+    const MIDDLE: Rect = Rect::new(0, 0, 3840, 2160);
+
+    #[test]
+    fn monitor_step_needs_two_monitors() {
+        assert_eq!(monitor_step(&[], Rect::new(0, 0, 10, 10), 1), None);
+        assert_eq!(monitor_step(&[MIDDLE], Rect::new(0, 0, 10, 10), 1), None);
+        assert_eq!(monitor_step(&[MIDDLE], Rect::new(0, 0, 10, 10), -1), None);
+    }
+
+    #[test]
+    fn monitor_step_goes_left_to_right_and_wraps() {
+        let ms = [RIGHT, LEFT, MIDDLE];
+        let on_middle = Rect::new(100, 100, 800, 600);
+        assert_eq!(monitor_step(&ms, on_middle, 1), Some((2, 0)));
+        assert_eq!(monitor_step(&ms, on_middle, -1), Some((2, 1)));
+        let on_right = Rect::new(4000, 100, 800, 600);
+        assert_eq!(monitor_step(&ms, on_right, 1), Some((0, 1)), "wraps to the leftmost");
+        assert_eq!(monitor_step(&ms, Rect::new(-1000, 0, 400, 300), -1), Some((1, 0)), "wraps to the rightmost");
+        // The centre decides, not the larger overlap: mostly on the middle, centre on the right.
+        let straddling = Rect::new(3000, 0, 1900, 500);
+        assert_eq!(monitor_step(&ms, straddling, -1), Some((0, 2)));
+        // Stacked monitors with the same x: top before bottom.
+        let (top, bottom) = (Rect::new(0, 0, 1920, 1080), Rect::new(0, 1080, 1920, 1080));
+        assert_eq!(monitor_step(&[bottom, top], Rect::new(10, 10, 100, 100), 1), Some((1, 0)));
+    }
+
+    #[test]
+    fn transfer_keeps_offset_and_size() {
+        let (from, to) = (Rect::new(0, 0, 3840, 2100), Rect::new(3840, 0, 3840, 2100));
+        let r = Rect::new(200, 150, 1200, 800);
+        assert_eq!(transfer_rect(r, from, to), Rect::new(4040, 150, 1200, 800));
+        assert_eq!(transfer_rect(transfer_rect(r, from, to), to, from), r, "round trip");
+    }
+
+    #[test]
+    fn transfer_clamps_and_shrinks_into_a_smaller_workarea() {
+        let from = Rect::new(0, 0, 3840, 2100);
+        let to = Rect::new(3840, 0, 1920, 1040);
+        // Fits in size, but its offset would push it past the edge: clamped inside.
+        let r = Rect::new(2000, 1200, 1000, 600);
+        assert_eq!(transfer_rect(r, from, to), Rect::new(3840 + 920, 440, 1000, 600));
+        // Larger than the destination: shrunk to fit and pinned to the workarea corner.
+        let big = Rect::new(100, 100, 3000, 1800);
+        assert_eq!(transfer_rect(big, from, to), to);
+        let out = transfer_rect(Rect::new(-50, -50, 400, 300), from, to);
+        assert!(out.x >= to.x && out.y >= to.y && out.right() <= to.right() && out.bottom() <= to.bottom());
+    }
+
+    /// A maximized (or snapped) window's frame is derived from the monitor of its floating geometry,
+    /// so carrying the floating geometry carries the maximized frame along to the new workarea.
+    #[test]
+    fn maximized_window_follows_its_floating_geometry() {
+        let ms = [MIDDLE, RIGHT];
+        let mut taskbar = [0; 12];
+        (taskbar[3], taskbar[10], taskbar[11]) = (60, 0, 3839);
+        let struts = [Strut(taskbar)];
+        let areas: Vec<Rect> = ms.iter().map(|&m| workarea(m, &struts, 5760, 2160)).collect();
+        let float = Rect::new(300, 200, 1600, 1000);
+        let maximized_frame = areas[monitor_for(&ms, float)];
+        assert_eq!(maximized_frame, areas[0]);
+        let (from, to) = monitor_step(&ms, maximized_frame, 1).unwrap();
+        assert_eq!((from, to), (0, 1));
+        let moved = transfer_rect(float, areas[monitor_for(&ms, float)], areas[to]);
+        assert_eq!(monitor_for(&ms, moved), 1);
+        assert_eq!(areas[monitor_for(&ms, moved)], areas[1], "re-maximizes on the destination workarea");
+        // And back again with the opposite key.
+        let (_, back) = monitor_step(&ms, areas[1], -1).unwrap();
+        assert_eq!(back, 0);
+    }
+
+    #[test]
+    fn cascade_slot_keeps_a_free_spot() {
+        let area = Rect::new(0, 0, 3840, 2080);
+        let r = Rect::new(500, 400, 1000, 700);
+        assert_eq!(cascade_slot(r, area, 62, 32, &[]), r);
+        assert_eq!(cascade_slot(r, area, 62, 32, &[(600, 400), (500, 500)]), r, "far enough on one axis");
+        // Even outside the workarea: a free spot is the caller's business.
+        let off = Rect::new(-50, 3000, 100, 100);
+        assert_eq!(cascade_slot(off, area, 62, 32, &[]), off);
+    }
+
+    #[test]
+    fn cascade_slot_steps_down_right_past_near_misses() {
+        let area = Rect::new(0, 0, 3840, 2080);
+        let r = Rect::new(500, 400, 1000, 700);
+        let taken = [(500, 400), (570, 455), (624, 524)];
+        assert_eq!(cascade_slot(r, area, 62, 32, &taken), Rect::new(686, 586, 1000, 700));
+        // Five windows wanting the same spot all end up apart.
+        let mut taken = Vec::new();
+        for _ in 0..5 {
+            let s = cascade_slot(r, area, 62, 32, &taken);
+            assert!(area.x <= s.x && s.right() <= area.right() && area.y <= s.y && s.bottom() <= area.bottom());
+            taken.push((s.x, s.y));
+        }
+        assert_eq!(taken, [(500, 400), (562, 462), (624, 524), (686, 586), (748, 648)]);
+    }
+
+    #[test]
+    fn cascade_slot_wraps_to_the_top_and_gives_up_cleanly() {
+        let area = Rect::new(0, 0, 1000, 800);
+        let r = Rect::new(300, 400, 400, 400);
+        // (300,400) is taken and one step would cross the bottom: next column at the top.
+        assert_eq!(cascade_slot(r, area, 50, 10, &[(300, 400)]), Rect::new(50, 0, 400, 400));
+        let mut taken: Vec<(i32, i32)> = Vec::new();
+        for _ in 0..20 {
+            let s = cascade_slot(r, area, 50, 10, &taken);
+            assert!(s.x >= 0 && s.y >= 0 && s.right() <= area.right() && s.bottom() <= area.bottom());
+            taken.push((s.x, s.y));
+        }
+        let mut uniq = taken.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), taken.len(), "no two alike: {taken:?}");
+        // A frame as big as the area has nowhere else to go: it stays where it asked to be.
+        let full = Rect::new(0, 0, 1000, 800);
+        assert_eq!(cascade_slot(full, area, 50, 10, &[(0, 0)]), full);
     }
 }
 

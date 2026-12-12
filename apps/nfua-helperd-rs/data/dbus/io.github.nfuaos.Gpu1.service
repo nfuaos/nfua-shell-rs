@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Gpu1
+Exec=/usr/libexec/nfua/nfua-helperd --service gpu
+User=root
+SystemdService=nfua-helperd@gpu.service

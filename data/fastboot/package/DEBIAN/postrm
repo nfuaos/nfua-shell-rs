@@ -1,0 +1,25 @@
+#!/bin/sh
+# nfua-bootctl package: forget the start-up health units' enable state on purge.
+set -e
+UNITS="nfua-boot-bless.service nfua-boot-heal.service"
+case "$1" in
+remove)
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null 2>&1 || true
+	fi
+	if command -v deb-systemd-helper >/dev/null 2>&1; then
+		for u in $UNITS; do
+			deb-systemd-helper mask "$u" >/dev/null 2>&1 || true
+		done
+	fi
+	;;
+purge)
+	if command -v deb-systemd-helper >/dev/null 2>&1; then
+		for u in $UNITS; do
+			deb-systemd-helper purge "$u" >/dev/null 2>&1 || true
+			deb-systemd-helper unmask "$u" >/dev/null 2>&1 || true
+		done
+	fi
+	;;
+esac
+exit 0

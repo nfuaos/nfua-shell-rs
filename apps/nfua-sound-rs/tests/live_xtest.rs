@@ -561,21 +561,21 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
         assert_eq!((g.width, g.height), (1520, 1120), "200% main window should be 1520x1120");
 
         // 1. Click all 5 segmented pill tabs via real XTest pointer clicks!
-        // Header segmented pill bar centers at y = 56 (logical 28):
-        // Output ~ 680, Input ~ 816, Apps & Mixer ~ 984, Profiles & Cards ~ 1214, Sounds ~ 1412
-        xtest_click(&conn, root, ox + 816, oy + 56, 1);
+        // Header segmented pill bar centers at y = 58 (logical 29):
+        // Playback ~ 886, Recording ~ 1032, Mixer ~ 1166, Profiles ~ 1290, Sounds ~ 1420
+        xtest_click(&conn, root, ox + 1032, oy + 58, 1);
         let st_rec: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
-        assert_eq!(st_rec["tab"], "recording", "XTest click did not switch to Input (recording) tab");
+        assert_eq!(st_rec["tab"], "recording", "XTest click did not switch to Recording tab");
 
-        xtest_click(&conn, root, ox + 984, oy + 56, 1);
+        xtest_click(&conn, root, ox + 1166, oy + 58, 1);
         let st_mix: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
-        assert_eq!(st_mix["tab"], "mixer", "XTest click did not switch to Apps & Mixer tab");
+        assert_eq!(st_mix["tab"], "mixer", "XTest click did not switch to Mixer tab");
 
-        xtest_click(&conn, root, ox + 1214, oy + 56, 1);
+        xtest_click(&conn, root, ox + 1290, oy + 58, 1);
         let st_prof: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
-        assert_eq!(st_prof["tab"], "profiles", "XTest click did not switch to Profiles & Cards tab");
+        assert_eq!(st_prof["tab"], "profiles", "XTest click did not switch to Profiles tab");
 
-        xtest_click(&conn, root, ox + 1412, oy + 56, 1);
+        xtest_click(&conn, root, ox + 1420, oy + 58, 1);
         let st_snd: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
         assert_eq!(st_snd["tab"], "sounds", "XTest click did not switch to Sounds tab");
 
@@ -584,13 +584,13 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
         let st_com: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
         assert_eq!(st_com["tab"], "communications", "IPC TAB communications did not switch tab");
 
-        xtest_click(&conn, root, ox + 680, oy + 56, 1);
+        xtest_click(&conn, root, ox + 886, oy + 58, 1);
         let st_pb: serde_json::Value = serde_json::from_str(&ask_sock(&sock, "STATUS")).unwrap();
-        assert_eq!(st_pb["tab"], "playback", "XTest click did not switch back to Output (playback) tab");
+        assert_eq!(st_pb["tab"], "playback", "XTest click did not switch back to Playback tab");
 
         // 2. Click Set Default pill directly on Card 0 (MON27Q)!
-        // Card 0 Set Default button center at 200%: x = 1188, y = 258
-        xtest_click(&conn, root, ox + 1188, oy + 258, 1);
+        // Card 0 Set Default button center at 200%: x = 1188, y = 264
+        xtest_click(&conn, root, ox + 1188, oy + 264, 1);
         std::thread::sleep(Duration::from_millis(250));
 
         let calls_after_def = fs::read_to_string(tmp.join("sound.calls")).unwrap();

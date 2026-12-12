@@ -170,8 +170,8 @@ mod tests {
         assert!(!root.join("f.txt").exists());
         // A folder pasted into itself or into its own child is skipped
         fs::create_dir_all(dest.join("child")).unwrap();
-        paste_into(&[dest.clone()], &dest.join("child"), false);
-        paste_into(&[dest.clone()], &dest, false);
+        paste_into(std::slice::from_ref(&dest), &dest.join("child"), false);
+        paste_into(std::slice::from_ref(&dest), &dest, false);
         assert_eq!(fs::read_dir(dest.join("child")).unwrap().count(), 0);
         assert!(!dest.join("dest").exists());
         let _ = fs::remove_dir_all(&root);

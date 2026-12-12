@@ -6,10 +6,12 @@ use std::env;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
@@ -106,13 +108,27 @@ pub const REPLY_ENV_APP: &str = "NFUA_PHONELINK_REPLY_APP";
 pub const REPLY_ENV_TITLE: &str = "NFUA_PHONELINK_REPLY_TITLE";
 pub const REPLY_ENV_TEXT: &str = "NFUA_PHONELINK_REPLY_TEXT";
 
-/// Read and remove one reply env value (so it is not passed on to anything the window starts).
+static REPLY_ENV_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+fn reply_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+    REPLY_ENV_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Inject a reply value into the thread-safe side-channel without touching process `environ`.
+#[allow(dead_code)]
+pub fn set_reply_value(key: &str, value: String) {
+    let mut g = reply_cache().lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(key.to_string(), Some(value));
+}
+
+/// Read and consume one reply value via a thread-safe side-channel (never calls `env::remove_var`).
 pub fn take_reply_env(key: &str) -> Option<String> {
-    let v = env::var(key).ok();
-    if v.is_some() {
-        // Called once at startup of the `--reply` process, before any other thread exists.
-        env::remove_var(key);
+    let mut g = reply_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = g.get_mut(key) {
+        return slot.take();
     }
+    let v = env::var(key).ok();
+    g.insert(key.to_string(), None);
     v
 }
 
@@ -141,7 +157,8 @@ pub fn safety_gate() -> Option<String> {
             .unwrap_or(false)
         {
             return Some(
-                "Read-only mode ($NFUA_PHONELINK_READONLY): nothing is changed.".into(),
+                i18n::tr("Read-only mode ($NFUA_PHONELINK_READONLY): nothing is changed.")
+                    .into(),
             );
         }
         return None;
@@ -150,66 +167,87 @@ pub fn safety_gate() -> Option<String> {
         if v.is_empty() {
             continue;
         }
-        if k.starts_with("CLAUDE") || k == "ANTIGRAVITY_AGENT" || k == "AGY_SESSION" {
-            return Some(AGENT_GATE_MSG.into());
+        if nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes()) {
+            return Some(i18n::tr(AGENT_GATE_MSG).into());
         }
     }
     if env::var("NFUA_PHONELINK_READONLY")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
-        return Some("Read-only mode ($NFUA_PHONELINK_READONLY): nothing is changed.".into());
+        return Some(
+            i18n::tr("Read-only mode ($NFUA_PHONELINK_READONLY): nothing is changed.").into(),
+        );
     }
     None
 }
 
 pub fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
-    t.insert("enabled", KeySpec::bool(true, "Enable local Phone Link daemon"));
+    t.insert(
+        "enabled",
+        KeySpec::bool(true, i18n::tr("Enable local Phone Link daemon")),
+    );
     t.insert(
         "notifications",
-        KeySpec::bool(true, "Show the phone's notifications on this PC"),
+        KeySpec::bool(true, i18n::tr("Show the phone's notifications on this PC")),
     );
     t.insert(
         "dismiss_on_phone",
-        KeySpec::bool(true, "Dismissing a notification here dismisses it on the phone too"),
+        KeySpec::bool(
+            true,
+            i18n::tr("Dismissing a notification here dismisses it on the phone too"),
+        ),
     );
-    t.insert("files", KeySpec::bool(true, "Receive files from the phone"));
+    t.insert("files", KeySpec::bool(true, i18n::tr("Receive files from the phone")));
     t.insert(
         "open_links",
-        KeySpec::bool(true, "Open links from the phone at once"),
+        KeySpec::bool(true, i18n::tr("Open links from the phone at once")),
     );
     t.insert(
         "clipboard_from_phone",
-        KeySpec::bool(true, "Copy text from the phone's clipboard to this PC"),
+        KeySpec::bool(
+            true,
+            i18n::tr("Copy text from the phone's clipboard to this PC"),
+        ),
     );
     t.insert(
         "clipboard_to_phone",
-        KeySpec::bool(true, "Send text copied on this PC to the phone"),
+        KeySpec::bool(true, i18n::tr("Send text copied on this PC to the phone")),
     );
     t.insert(
         "clipboard_sync",
-        KeySpec::bool(true, "Sync clipboard text with paired devices"),
+        KeySpec::bool(true, i18n::tr("Sync clipboard text with paired devices")),
     );
     t.insert(
         "notifications_sync",
-        KeySpec::bool(true, "Relay phone notifications to desktop"),
+        KeySpec::bool(true, i18n::tr("Relay phone notifications to desktop")),
     );
     t.insert(
         "battery_low",
-        KeySpec::bool(true, "Tell me when the phone's battery runs low"),
+        KeySpec::bool(true, i18n::tr("Tell me when the phone's battery runs low")),
     );
     t.insert(
         "ring_seconds",
-        KeySpec::int(60, 5, 600, "How long this PC rings when the phone looks for it"),
+        KeySpec::int(
+            60,
+            5,
+            600,
+            i18n::tr("How long this PC rings when the phone looks for it"),
+        ),
     );
     t.insert(
         "downloads",
-        KeySpec::text("", 512, true, "Folder for received files (empty = Downloads)"),
+        KeySpec::text(
+            "",
+            512,
+            true,
+            i18n::tr("Folder for received files (empty = Downloads)"),
+        ),
     );
     t.insert(
         "port",
-        KeySpec::int(1716, 1024, 65535, "Local pairing/sync TCP port"),
+        KeySpec::int(1716, 1024, 65535, i18n::tr("Local pairing/sync TCP port")),
     );
     t
 }
@@ -357,7 +395,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -732,6 +770,7 @@ impl DeviceInfo {
         self.incoming.is_empty() || self.incoming.iter().any(|c| c == T_FINDMYPHONE)
     }
 
+    #[allow(dead_code)]
     pub fn state_text(&self) -> String {
         match self.state.as_str() {
             "requested" => return "Pairing...".into(),
@@ -916,6 +955,7 @@ impl TransferInfo {
         })
     }
 
+    #[allow(dead_code)]
     pub fn label_text(&self) -> String {
         let arrow = if self.direction == "out" { "→" } else { "←" };
         match self.ok {
@@ -1023,80 +1063,75 @@ pub struct StatusSnapshot {
     pub listen_port: u16,
     pub notifications_relayed: u64,
     pub clipboard_synced: u64,
-    pub last_clipboard: String,
 }
 
 impl StatusSnapshot {
     pub fn from_json(v: &Value) -> Self {
-        let mut s = Self::default();
-        s.running = v.get("running").and_then(Value::as_bool).unwrap_or(true);
-        s.device_id = v
-            .get("id")
-            .or_else(|| v.get("identity").and_then(|i| i.get("id")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        s.pc_name = v
+        let mut pc_name = v
             .get("name")
             .or_else(|| v.get("identity").and_then(|i| i.get("name")))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if s.pc_name == DISPLAY_NAME {
+        if pc_name == DISPLAY_NAME {
             if let Some(n) = v
                 .get("identity")
                 .and_then(|i| i.get("name"))
                 .and_then(Value::as_str)
             {
-                s.pc_name = n.to_string();
+                pc_name = n.to_string();
             }
         }
-        s.fingerprint = v
-            .get("fingerprint")
-            .or_else(|| v.get("identity").and_then(|i| i.get("fingerprint")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if let Some(arr) = v.get("devices").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(dev) = DeviceInfo::from_json(item) {
-                    s.devices.push(dev);
-                }
-            }
+        let devices = v
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(DeviceInfo::from_json).collect())
+            .unwrap_or_default();
+        let transfers = v
+            .get("transfers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(TransferInfo::from_json).collect())
+            .unwrap_or_default();
+        let notifications = v
+            .get("notifications")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(NotificationItem::from_json).collect())
+            .unwrap_or_default();
+        let settings = v
+            .get("settings")
+            .and_then(Value::as_object)
+            .map(PhoneSettings::from_json_map)
+            .unwrap_or_default();
+        Self {
+            running: v.get("running").and_then(Value::as_bool).unwrap_or(true),
+            device_id: v
+                .get("id")
+                .or_else(|| v.get("identity").and_then(|i| i.get("id")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            pc_name,
+            fingerprint: v
+                .get("fingerprint")
+                .or_else(|| v.get("identity").and_then(|i| i.get("fingerprint")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            devices,
+            transfers,
+            notifications,
+            settings,
+            ringing: v.get("ringing").and_then(Value::as_bool).unwrap_or(false),
+            listen_port: v.get("listen_port").and_then(Value::as_u64).unwrap_or(0) as u16,
+            notifications_relayed: v
+                .get("notifications_relayed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            clipboard_synced: v
+                .get("clipboard_synced")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         }
-        if let Some(arr) = v.get("transfers").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(tr) = TransferInfo::from_json(item) {
-                    s.transfers.push(tr);
-                }
-            }
-        }
-        if let Some(arr) = v.get("notifications").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(n) = NotificationItem::from_json(item) {
-                    s.notifications.push(n);
-                }
-            }
-        }
-        if let Some(obj) = v.get("settings").and_then(Value::as_object) {
-            s.settings = PhoneSettings::from_json_map(obj);
-        }
-        s.ringing = v.get("ringing").and_then(Value::as_bool).unwrap_or(false);
-        s.listen_port = v.get("listen_port").and_then(Value::as_u64).unwrap_or(0) as u16;
-        s.notifications_relayed = v
-            .get("notifications_relayed")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        s.clipboard_synced = v
-            .get("clipboard_synced")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        s.last_clipboard = v
-            .get("last_clipboard")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        s
     }
 
     pub fn sorted_devices(&self) -> Vec<DeviceInfo> {
@@ -1174,6 +1209,9 @@ impl IdentityStore {
         let devs_raw = config::read(&folder.join("devices.json"));
         if let Some(devs_obj) = devs_raw.get("devices").and_then(Value::as_object) {
             for (id, entry) in devs_obj {
+                if entry.get("paired").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
                 let dname = entry
                     .get("name")
                     .and_then(Value::as_str)
@@ -1396,10 +1434,12 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nfua-pl-set-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
         let p = tmp.join("settings.json");
-        let mut s = PhoneSettings::default();
-        s.open_links = false;
-        s.downloads = "/tmp/rx".into();
-        s.ring_seconds = 30;
+        let s = PhoneSettings {
+            open_links: false,
+            downloads: "/tmp/rx".into(),
+            ring_seconds: 30,
+            ..PhoneSettings::default()
+        };
         s.save_to(&p).expect("save");
         let loaded = PhoneSettings::load_from(&p);
         assert!(!loaded.open_links);
@@ -1407,5 +1447,13 @@ mod tests {
         assert_eq!(loaded.ring_seconds, 30);
         assert!(loaded.notifications);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_take_reply_env_thread_safe_side_channel() {
+        let key = "NFUA_PHONELINK_TEST_REPLY_SIDE_CHANNEL";
+        set_reply_value(key, "Secret code 9999".to_string());
+        assert_eq!(take_reply_env(key).as_deref(), Some("Secret code 9999"));
+        assert_eq!(take_reply_env(key), None, "second take must consume once");
     }
 }

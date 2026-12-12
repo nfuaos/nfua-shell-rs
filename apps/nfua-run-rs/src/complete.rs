@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::fuzzy::{self, exec_hint, exec_program, Candidate, Source};
 use crate::resolver::{expand_path, Context};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,7 @@ pub struct Completer {
     name_set_cache: Option<HashSet<String>>,
     drives_cache: Option<Vec<(String, String)>>,
     cmds_cache: Option<Vec<String>>,
+    live_cache: Option<Vec<Candidate>>,
 }
 
 impl Completer {
@@ -133,7 +135,150 @@ impl Completer {
             name_set_cache: None,
             drives_cache: None,
             cmds_cache: None,
+            live_cache: None,
         }
+    }
+
+    /// Static candidate index for the live dropdown (`.desktop` apps by Name + Exec, aliases,
+    /// drives, `$PATH` commands). Built once, lazily, on the first keystroke.
+    fn live_index(&mut self, ctx: &mut Context) -> &[Candidate] {
+        if self.live_cache.is_none() {
+            let mut out: Vec<Candidate> = Vec::new();
+            let mut programs: HashSet<String> = HashSet::new();
+            for e in ctx.desktop_entries().iter().filter(|e| !e.no_display) {
+                let name = if e.name.is_empty() { e.id.clone() } else { e.name.clone() };
+                let prog = exec_program(&e.exec);
+                let mut keys = vec![name.clone()];
+                if !prog.is_empty() {
+                    keys.push(prog.clone());
+                    programs.insert(prog.to_ascii_lowercase());
+                }
+                keys.push(e.id.clone());
+                let weak_from = keys.len();
+                if !e.generic_name.is_empty() {
+                    keys.push(e.generic_name.clone());
+                }
+                keys.extend(
+                    e.keywords
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                        .map(String::from),
+                );
+                let hint = exec_hint(&e.exec);
+                out.push(Candidate {
+                    label: name,
+                    hint: if hint.is_empty() { e.id.clone() } else { hint },
+                    run_text: e.id.clone(),
+                    keys,
+                    weak_from,
+                    source: Source::App,
+                });
+            }
+            let mut rows: Vec<(String, String, String)> = Vec::new();
+            if let Some(map) = ctx.section("names") {
+                for (alias, v) in map {
+                    let Some(spec) = v.as_object() else { continue };
+                    if spec.contains_key("unavailable") {
+                        continue;
+                    }
+                    let app_key = spec.get("app").and_then(Value::as_str).unwrap_or("").to_string();
+                    let page = spec.get("page").and_then(Value::as_str).unwrap_or("");
+                    let hint = if !page.is_empty() {
+                        page.to_string()
+                    } else if !app_key.is_empty() {
+                        app_key.clone()
+                    } else {
+                        "Command alias".to_string()
+                    };
+                    rows.push((alias.clone(), app_key, hint));
+                }
+            }
+            rows.sort();
+            for (alias, app_key, hint) in rows {
+                if !app_key.is_empty() && ctx.app(&app_key).is_none() {
+                    continue;
+                }
+                out.push(Candidate {
+                    label: alias.clone(),
+                    hint,
+                    run_text: alias.clone(),
+                    keys: vec![alias],
+                    weak_from: usize::MAX,
+                    source: Source::Alias,
+                });
+            }
+            for (label, mp) in self.drives(ctx).to_vec() {
+                let base = Path::new(mp.trim_end_matches('/'))
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(Candidate {
+                    label: label.clone(),
+                    hint: mp.clone(),
+                    run_text: mp,
+                    keys: vec![label, base],
+                    weak_from: usize::MAX,
+                    source: Source::Drive,
+                });
+            }
+            for cmd in self.path_commands(ctx).to_vec() {
+                if programs.contains(&cmd.to_ascii_lowercase()) {
+                    continue; // the app row already carries this program
+                }
+                out.push(Candidate {
+                    label: cmd.clone(),
+                    hint: "Command".into(),
+                    run_text: cmd.clone(),
+                    keys: vec![cmd],
+                    weak_from: usize::MAX,
+                    source: Source::Command,
+                });
+            }
+            self.live_cache = Some(out);
+        }
+        self.live_cache.as_deref().unwrap_or(&[])
+    }
+
+    /// Live fuzzy dropdown rows for `text`: recent Run history first, then `.desktop` apps,
+    /// aliases, drives and `$PATH` commands, ranked by `fuzzy::rank`.
+    pub fn live_suggest(&mut self, text: &str, ctx: &mut Context, limit: usize) -> Vec<Suggestion> {
+        let q = text.trim();
+        if q.is_empty()
+            || q.contains('/')
+            || q.starts_with('~')
+            || q.starts_with('$')
+            || q.starts_with("\\\\")
+        {
+            return Vec::new();
+        }
+        let mut cands: Vec<Candidate> = self
+            .history
+            .iter()
+            .filter(|h| !h.trim().is_empty() && !h.trim().eq_ignore_ascii_case(q))
+            .map(|h| Candidate {
+                label: h.clone(),
+                hint: "Recent".into(),
+                run_text: h.clone(),
+                keys: vec![h.clone()],
+                weak_from: usize::MAX,
+                source: Source::History,
+            })
+            .collect();
+        cands.extend(self.live_index(ctx).iter().cloned());
+        fuzzy::rank(q, &cands, limit)
+            .into_iter()
+            .map(|i| {
+                let c = &cands[i];
+                Suggestion {
+                    label: c.label.clone(),
+                    detail: c.hint.clone(),
+                    run_text: c.run_text.clone(),
+                    kind: c.source.kind().into(),
+                }
+            })
+            .collect()
     }
 
     pub fn set_history(&mut self, history: Vec<String>) {
@@ -565,9 +710,9 @@ fn lcs_match_count(a: &[char], b: &[char]) -> usize {
     let mut best_i = 0usize;
     let mut best_j = 0usize;
     let mut dp = vec![0usize; b.len() + 1];
-    for i in 0..a.len() {
+    for (i, &ca) in a.iter().enumerate() {
         for j in (0..b.len()).rev() {
-            if a[i] == b[j] {
+            if ca == b[j] {
                 dp[j + 1] = dp[j] + 1;
                 if dp[j + 1] > best_len {
                     best_len = dp[j + 1];
@@ -604,5 +749,65 @@ mod tests {
 
         let misses = suggest_for_miss("notepd", &mut ctx, 3);
         assert!(!misses.is_empty());
+    }
+
+    fn sandbox_ctx(tag: &str) -> (Context, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nfua-run-live-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let apps = root.join("data/applications");
+        let bin = root.join("bin");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            apps.join("org.example.TextPad.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Text Pad\nExec=/usr/bin/textpad-bin %F\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("hidden.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=hidden-tool\nNoDisplay=true\n",
+        )
+        .unwrap();
+        for name in ["textpad-bin", "texture-gen", "tetris-cli", "ztool"] {
+            let f = bin.join(name);
+            fs::write(&f, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), root.to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), root.join("cfg").to_string_lossy().into_owned());
+        env.insert("XDG_DATA_HOME".into(), root.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_DATA_DIRS".into(), root.join("none").to_string_lossy().into_owned());
+        env.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        env.insert("NFUA_RUN_MOUNTS".into(), root.join("no-mounts").to_string_lossy().into_owned());
+        (Context::from_env(env, None), root)
+    }
+
+    #[test]
+    fn live_suggest_history_first_apps_by_exec_and_path_commands() {
+        let (mut ctx, root) = sandbox_ctx("rank");
+        let mut c = Completer::new(vec!["texture-gen --fast".into(), "ztool".into()]);
+        let t0 = std::time::Instant::now();
+        let rows = c.live_suggest("tex", &mut ctx, 6);
+        assert!(t0.elapsed().as_millis() < 500, "first keystroke index too slow");
+        assert!(!rows.is_empty() && rows.len() <= 6);
+        assert_eq!(rows[0].kind, "history");
+        assert_eq!(rows[0].run_text, "texture-gen --fast");
+        // The app is found and its PATH twin is folded into the app row.
+        let app = rows.iter().find(|r| r.kind == "launcher").expect("app row");
+        assert_eq!(app.label, "Text Pad");
+        assert_eq!(app.detail, "textpad-bin");
+        assert!(!rows.iter().any(|r| r.kind == "command" && r.run_text == "textpad-bin"));
+        assert!(rows.iter().any(|r| r.kind == "command" && r.run_text == "texture-gen"));
+        assert!(!rows.iter().any(|r| r.label == "Hidden Tool"));
+        // Exec name matches too, and a scattered subsequence still finds the program.
+        assert!(c.live_suggest("textpad-b", &mut ctx, 6).iter().any(|r| r.label == "Text Pad"));
+        assert!(c.live_suggest("ttrs", &mut ctx, 6).iter().any(|r| r.run_text == "tetris-cli"));
+        // Paths and empty input give no dropdown.
+        assert!(c.live_suggest("", &mut ctx, 6).is_empty());
+        assert!(c.live_suggest("/usr/b", &mut ctx, 6).is_empty());
+        assert!(c.live_suggest("~/x", &mut ctx, 6).is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 }

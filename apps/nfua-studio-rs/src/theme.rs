@@ -1,9 +1,10 @@
 //! Elevated Dark & Light color palettes for NFUA Studio's modern appearance studio.
 
-use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::modern_ui::{self, ModernPaletteId, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self as shell_theme, ThemeMode, ThemeTarget};
+use nfua_common_rs::theme::{self as shell_theme, ThemeMode, ThemeTarget, UiStyle};
+use serde_json::{Map, Value};
 
 pub type Rgb = (u8, u8, u8);
 
@@ -60,6 +61,69 @@ fn mix_rgb_u8(a: Rgb, b: Rgb, t: f32) -> Rgb {
         (a.1 as f32 * inv + b.1 as f32 * t).round().clamp(0.0, 255.0) as u8,
         (a.2 as f32 * inv + b.2 as f32 * t).round().clamp(0.0, 255.0) as u8,
     )
+}
+
+/// Perceived luminance check so dark and Cozy Warm / Pastel light `modern_colors` match mode polarity.
+#[inline]
+pub fn color_is_light(rgb: Rgb) -> bool {
+    (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
+}
+
+/// Apply `modern_colors` overrides for BOTH dark and Cozy Warm / Pastel light themes while
+/// checking surface luminance polarity against `tok.is_light` and keeping contrast WCAG-safe.
+pub fn apply_modern_color_overrides(tok: &mut ModernTokens, overrides: &Map<String, Value>) {
+    if overrides.is_empty() {
+        return;
+    }
+    let get = |k: &str| {
+        overrides
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(shell_theme::hex_to_rgb)
+    };
+    let override_light = get("canvas")
+        .or_else(|| get("card"))
+        .map(color_is_light);
+    if tok.is_light {
+        if override_light == Some(true) {
+            if let Some(c) = get("canvas") { tok.canvas = c; }
+            if let Some(c) = get("sidebar") { tok.sidebar = c; }
+            if let Some(c) = get("card") { tok.card = c; }
+            if let Some(c) = get("card2") { tok.card2 = c; }
+            if let Some(c) = get("hover") { tok.hover = c; }
+            if let Some(c) = get("border") { tok.border = c; }
+            if let Some(c) = get("border_strong") { tok.border_strong = c; }
+            if let Some(c) = get("text") { tok.text = c; }
+            if let Some(c) = get("muted") { tok.muted = c; }
+            if let Some(c) = get("key_num") { tok.key_num = c; }
+            if let Some(c) = get("key_op") { tok.key_op = c; }
+            if let Some(c) = get("success") { tok.success = c; }
+            if let Some(c) = get("warning") { tok.warning = c; }
+            if let Some(c) = get("danger") { tok.danger = c; }
+            tok.accent = shell_theme::ensure_visible_on_bg(tok.accent, tok.card, 3.5);
+            if shell_theme::contrast_ratio_rgb(tok.accent, tok.canvas) < 3.5 {
+                tok.accent = shell_theme::ensure_visible_on_bg(tok.accent, tok.canvas, 3.5);
+            }
+            tok.accent_ink = shell_theme::contrast_ink(tok.accent);
+            tok.accent_soft = mix_rgb_u8(tok.card, tok.accent, 0.14);
+            tok.text = shell_theme::ensure_visible_on_bg(tok.text, tok.card, 4.5);
+            tok.muted = shell_theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+        }
+    } else if override_light != Some(true) {
+        tok.apply_overrides(overrides);
+        tok.muted = shell_theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    }
+}
+
+/// Radius helper honoring `UiStyle::Classic` (sharp 0px chrome) vs `UiStyle::Modern` (rounded chrome).
+/// NOTE: Strict NFUA 3×3 Logo Rule #1 grids NEVER use this helper — their 9 squares always stay `rx = 0`.
+#[inline]
+pub fn ui_radius(style: UiStyle, modern_px: i32, scale: f32) -> i32 {
+    if style.is_modern() {
+        (modern_px as f32 * scale).round() as i32
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,7 +211,7 @@ impl Palette {
                 button: tok.card2,
                 button_hover: tok.hover,
                 button_disabled: tok.sidebar,
-                field: (0xff, 0xff, 0xff),
+                field: mix_rgb_u8(tok.card, (0xff, 0xff, 0xff), 0.55),
                 field_text: tok.text,
                 field_border: tok.border_strong,
                 field_border_focus: accent,
@@ -226,9 +290,21 @@ impl Palette {
         }
     }
 
-    pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+    pub fn resolve(
+        light: bool,
+        palette_id: ModernPaletteId,
+        accent_hex: &str,
+        overrides: &Map<String, Value>,
+    ) -> Self {
+        let mut tok = ModernTokens::for_palette(palette_id, light, accent_hex);
+        apply_modern_color_overrides(&mut tok, overrides);
         Self::from_modern_tokens(&tok)
+    }
+
+    pub fn for_mode(light: bool, accent_hex: &str) -> Self {
+        let palette_id = modern_ui::current_palette_id();
+        let overrides = modern_ui::current_custom_colors();
+        Self::resolve(light, palette_id, accent_hex, &overrides)
     }
 
     pub fn state_color(&self, state: &str) -> Rgb {

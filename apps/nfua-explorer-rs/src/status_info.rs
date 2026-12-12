@@ -11,6 +11,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n::{self, MsgKey};
+
 use crate::fs_ops::{self, DirEntryItem};
 
 pub type Dims = (u32, u32);
@@ -213,25 +215,53 @@ impl StatusProbe {
 // Text
 // ---------------------------------------------------------------------------
 
-/// The parts of the status bar, in order. `dims` as from [`StatusProbe::dimensions`].
-/// `folder_file_bytes` is the total size of direct files in the current view when nothing is selected.
-pub fn segments(
+/// Format an item count for an explicit BCP-47 `lang` tag via [`i18n::format_items_count`],
+/// preserving English singular `"1 item"` and comma-grouped integers for `"en"`.
+pub fn format_count_for(lang: &str, n: usize) -> String {
+    let resolved = i18n::resolve_locale(lang).code;
+    if resolved == "en" {
+        if n == 1 {
+            return "1 item".to_string();
+        }
+        return i18n::t_for("en", MsgKey::ItemsCount)
+            .replace("{count}", &fs_ops::fmt_num_commas(n as u64));
+    }
+    i18n::format_items_count(resolved, n)
+}
+
+/// The parts of the status bar, in order, for an explicit `lang` tag. `dims` as from
+/// [`StatusProbe::dimensions`]. `folder_file_bytes` is the total size of direct files in
+/// the current view when nothing is selected.
+pub fn segments_for(
+    lang: &str,
     total: usize,
     folder_file_bytes: Option<u64>,
     selected: &[&DirEntryItem],
     free: Option<u64>,
     dims: Option<Option<Dims>>,
 ) -> Vec<String> {
-    let count = |n: usize| format!("{} item{}", fs_ops::fmt_num_commas(n as u64), if n == 1 { "" } else { "s" });
+    let resolved = i18n::resolve_locale(lang).code;
+    let count = |n: usize| format_count_for(lang, n);
     let mut out = vec![count(total)];
     if selected.is_empty() {
         if let Some(bytes) = folder_file_bytes {
             out.push(fs_ops::fmt_size(bytes));
         }
-        out.extend(free.map(|b| format!("{} free", fs_ops::fmt_size(b))));
+        out.extend(free.map(|b| {
+            let sz = fs_ops::fmt_size(b);
+            if resolved == "en" {
+                format!("{sz} free")
+            } else {
+                format!("{} {sz}", i18n::tr_locale(resolved, "Free space:"))
+            }
+        }));
         return out;
     }
-    let mut sel = format!("{} selected", count(selected.len()));
+    let mut sel = if resolved == "en" {
+        format!("{} selected", count(selected.len()))
+    } else {
+        format!("{} {}", i18n::tr_locale(resolved, "Items:"), count(selected.len()))
+    };
     if selected.iter().any(|e| !e.is_dir) {
         let bytes = selected.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
         sel.push_str(&format!("  {}", fs_ops::fmt_size(bytes)));
@@ -241,13 +271,19 @@ pub fn segments(
         let when = fs_ops::fmt_mtime(e.mtime);
         if e.is_dir {
             if !when.is_empty() {
-                out.push(format!("Modified: {when}"));
+                if resolved == "en" {
+                    out.push(format!("Modified: {when}"));
+                } else {
+                    out.push(format!("{} {when}", i18n::tr_locale(resolved, "Modified:")));
+                }
             }
             return out;
         }
         match dims {
             Some(Some((w, h))) => out.push(format!("{w} × {h}")),
-            Some(None) if !e.kind_label.is_empty() => out.push(e.kind_label.clone()),
+            Some(None) if !e.kind_label.is_empty() => {
+                out.push(i18n::tr_dyn_locale(resolved, &e.kind_label).into_owned());
+            }
             _ => {}
         }
         if !when.is_empty() {
@@ -255,6 +291,19 @@ pub fn segments(
         }
     }
     out
+}
+
+/// The parts of the status bar, in order, using the active i18n locale. `dims` as from
+/// [`StatusProbe::dimensions`]. `folder_file_bytes` is the total size of direct files in
+/// the current view when nothing is selected.
+pub fn segments(
+    total: usize,
+    folder_file_bytes: Option<u64>,
+    selected: &[&DirEntryItem],
+    free: Option<u64>,
+    dims: Option<Option<Dims>>,
+) -> Vec<String> {
+    segments_for(&i18n::active_locale(), total, folder_file_bytes, selected, free, dims)
 }
 
 #[cfg(test)]
@@ -360,6 +409,7 @@ mod tests {
 
     #[test]
     fn status_text() {
+        let _i18n_guard = crate::test_locale_guard("en");
         const MB: u64 = 1024 * 1024;
         let (pic, txt, dir) = (entry("a.png", false, 5 * MB), entry("b.txt", false, 3 * MB), entry("d", true, 4096));
         let mut vid = entry("clip.mp4", false, 842 * MB);
@@ -396,6 +446,17 @@ mod tests {
         // Unknown date.
         let undated = DirEntryItem { mtime: 0, ..dir.clone() };
         assert_eq!(segments(2, None, &[&undated], None, None), ["2 items", "1 item selected"]);
+    }
+
+    #[test]
+    fn status_text_localizes_items_count_uk_and_de() {
+        assert_eq!(segments_for("uk", 251, None, &[], None, None), [i18n::format_items_count("uk", 251)]);
+        assert_eq!(segments_for("uk", 251, None, &[], None, None)[0], "251 елементів");
+        assert_eq!(segments_for("de", 251, None, &[], None, None), [i18n::format_items_count("de", 251)]);
+        assert_eq!(segments_for("de", 251, None, &[], None, None)[0], "251 Elemente");
+
+        let _uk_guard = crate::test_locale_guard("uk");
+        assert_eq!(segments(17, None, &[], None, None), ["17 елементів"]);
     }
 
     #[test]

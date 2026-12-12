@@ -4,7 +4,7 @@ use crate::catalog::{Catalog, Slot};
 use crate::picture;
 use crate::store::format_date_today;
 use crate::userlayer;
-use nfua_common_rs::config;
+use nfua_common_rs::{config, i18n};
 use std::path::Path;
 
 pub const HOUSE_MARGIN: &str =
@@ -44,50 +44,51 @@ pub fn guidelines(slot: &Slot) -> Vec<(&'static str, String)> {
 
     let mut out = vec![
         (
-            "Shows",
+            i18n::tr("Shows"),
             if slot.where_text.is_empty() {
                 "-".to_string()
             } else {
-                slot.where_text.clone()
+                i18n::tr_dyn(&slot.where_text).into_owned()
             },
         ),
-        ("Drawn at", format!("{s100} px at 100 %; {s200} px at 200 %")),
         (
-            "Best format",
-            format!(
-                "One SVG (sharp at every size). Else PNGs for each of {dev_s} px; at least one of {max_dev} px so nothing is scaled up."
-            ),
+            i18n::tr("Drawn at"),
+            format!("{s100} px (100%); {s200} px (200%)"),
+        ),
+        (
+            i18n::tr("Best format"),
+            format!("SVG / PNG ({dev_s} px, max {max_dev} px)"),
         ),
     ];
 
     if slot.tint {
         out.push((
-            "Colour",
-            "Recoloured at paint time to the text or accent colour of light and dark mode: draw it in ONE colour on a transparent background (an SVG with currentColor is best, in a svg-tintable folder of a set)."
+            i18n::tr("Colour"),
+            i18n::tr("Recoloured at paint time to the text or accent colour of light and dark mode: draw it in ONE colour on a transparent background (an SVG with currentColor is best, in a svg-tintable folder of a set).")
                 .to_string(),
         ));
     } else if kind_of(slot) == "app" {
         out.push((
-            "Colour",
-            "Full colour. It sits on light and dark backgrounds (taskbar, Start menu, title bars): check both; a thin darker edge keeps light shapes visible on white."
+            i18n::tr("Colour"),
+            i18n::tr("Full colour. It sits on light and dark backgrounds (taskbar, Start menu, title bars): check both; a thin darker edge keeps light shapes visible on white.")
                 .to_string(),
         ));
     } else {
         out.push((
-            "Colour",
-            "Drawn as it is (not recoloured): full colour allowed; it must read on light and on dark."
+            i18n::tr("Colour"),
+            i18n::tr("Drawn as it is (not recoloured): full colour allowed; it must read on light and on dark.")
                 .to_string(),
         ));
     }
     out.push((
-        "Shape",
-        format!("Square canvas, transparent background, {HOUSE_MARGIN}."),
+        i18n::tr("Shape"),
+        i18n::tr(HOUSE_MARGIN).to_string(),
     ));
     if small <= 20 {
         out.push((
-            "Small sizes",
+            i18n::tr("Small sizes"),
             format!(
-                "At {small} px every stroke is 1 or 2 whole pixels: keep it simple, align lines to the pixel grid, leave out fine detail."
+                "{small} px: 1–2 px, align strokes to pixel grid"
             ),
         ));
     }

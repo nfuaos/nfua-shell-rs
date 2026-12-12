@@ -98,8 +98,7 @@ fn test_editor_flick_tail_pinned_routing_and_redo() {
     let before = mapped_toplevels(&conn, root);
     let bar = *before
         .iter()
-        .filter(|w| w.4 < 200 && w.3 > 300)
-        .last()
+        .rfind(|w| w.4 < 200 && w.3 > 300)
         .expect("post-capture bar window");
     // First bar entry = "Pin on screen".
     xtest_move(&conn, (bar.1 + (bar.3 as i32) / 10) as i16, (bar.2 + bar.4 as i32 / 2) as i16);
@@ -194,8 +193,137 @@ fn test_editor_flick_tail_pinned_routing_and_redo() {
     assert!(wait_status(&env, "editor_strokes", &Value::from(1), 2000), "Ctrl+Y redo");
     assert_eq!(env.status()["editor_can_redo"], Value::Bool(false));
 
+    // With strokes on the canvas, Esc asks about unsaved changes; undo back to a clean
+    // canvas so Esc closes the editor straight away.
+    chord(kz);
+    assert!(wait_status(&env, "editor_strokes", &Value::from(0), 2000), "Ctrl+Z before Esc");
+
     xtest_key(&conn, phys.code_for_keysym(XK_ESCAPE).unwrap_or(9), 30);
     assert!(wait_status(&env, "editor_open", &Value::Bool(false), 2000));
+
+    let _ = conn.destroy_window(red_win);
+    let _ = conn.destroy_window(reader_win);
+    let _ = conn.flush();
+}
+
+/// A dirty editor gets Esc: the unsaved-changes prompt opens and runs its own loop. While it
+/// is open the daemon must keep answering its socket (STATUS within the normal timeout,
+/// captures refused with a clean "ERR busy") and keep serving the CLIPBOARD image it owns.
+/// Then the prompt closes cleanly: Esc = Cancel keeps the editor, N = Don't Save closes it.
+#[test]
+fn test_dirty_editor_prompt_keeps_ipc_and_clipboard_alive() {
+    let mut env = HiddenXvfb::start("snip-editor-prompt");
+    env.start_daemon();
+    let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[screen_num].root;
+    let red_win = draw_red_backdrop(&conn, screen_num);
+    let phys = PhysicalKeys::from_connection(&conn);
+    let reader_clip = ClipboardManager::new(&conn).unwrap();
+    let (reader_win, _) =
+        create_popup_window(&conn, screen_num, -20, -20, 1, 1, EventMask::PROPERTY_CHANGE).unwrap();
+    let kc_esc = phys.code_for_keysym(XK_ESCAPE).unwrap_or(9);
+
+    // Editor via right-drag.
+    assert_eq!(
+        ipc::ask(&env.sock(), "snip test -", OVERLAY_ASK),
+        AskResult::Reply("ok".into())
+    );
+    assert!(wait_status(&env, "overlay_open", &Value::Bool(true), 2000));
+    xtest_move(&conn, 1500, 700);
+    xtest_btn(&conn, 3, true);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_move(&conn, 1900, 900);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_move(&conn, 2300, 1100);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_btn(&conn, 3, false);
+    assert!(wait_status(&env, "editor_open", &Value::Bool(true), 3000), "editor opened");
+    let ed = *mapped_toplevels(&conn, root)
+        .iter()
+        .find(|w| wm_class_of(&conn, w.0).contains("nfua-snip"))
+        .expect("editor window");
+    let (cx, cy) = (ed.1 + ed.3 as i32 / 2, ed.2 + ed.4 as i32 / 2 + 40);
+
+    // One stroke makes the editor dirty.
+    xtest_move(&conn, (cx - 200) as i16, cy as i16);
+    std::thread::sleep(Duration::from_millis(40));
+    xtest_btn(&conn, 1, true);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_move(&conn, cx as i16, cy as i16);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_move(&conn, (cx + 200) as i16, cy as i16);
+    std::thread::sleep(Duration::from_millis(30));
+    xtest_btn(&conn, 1, false);
+    assert!(wait_status(&env, "editor_strokes", &Value::from(1), 2000), "stroke drawn");
+    xtest_move(&conn, cx as i16, (cy + 60) as i16);
+
+    // Esc on a dirty editor opens the prompt; STATUS keeps answering (env.status() panics
+    // after its 2 s timeout, so every poll here is the regression check).
+    xtest_key(&conn, kc_esc, 30);
+    assert!(
+        wait_status(&env, "prompt_open", &Value::Bool(true), 3000),
+        "unsaved-changes prompt did not open"
+    );
+    let st = env.status();
+    assert_eq!(st["editor_open"], Value::Bool(true));
+    assert_eq!(st["editor_strokes"], Value::from(1));
+
+    let t0 = Instant::now();
+    assert_eq!(
+        ipc::ask(&env.sock(), "PING", Duration::from_secs(2)),
+        AskResult::Reply("PONG".into())
+    );
+    for verb in ["snip test -", "quicksave", "pickcolor test -"] {
+        assert_eq!(
+            ipc::ask(&env.sock(), verb, Duration::from_secs(2)),
+            AskResult::Reply("ERR busy".into()),
+            "{verb} while the prompt is open"
+        );
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2), "socket replies were slow: {:?}", t0.elapsed());
+    // GET still works off the live settings file.
+    let AskResult::Reply(g) = ipc::ask(&env.sock(), "GET png_quality", Duration::from_secs(2)) else {
+        panic!("GET failed while the prompt is open");
+    };
+    assert!(g.starts_with("OK "), "{g}");
+
+    // The daemon owns CLIPBOARD; a paste while the prompt is open must be answered live.
+    let png = reader_clip
+        .read_target(&conn, reader_win, false, reader_clip.image_png, Duration::from_secs(2))
+        .expect("CLIPBOARD paste was not answered while the prompt was open");
+    assert_eq!(png_dimensions(&png), (801, 401));
+
+    // Esc in the prompt = Cancel: the editor stays, strokes intact.
+    std::thread::sleep(Duration::from_millis(150));
+    xtest_key(&conn, kc_esc, 30);
+    assert!(
+        wait_status(&env, "prompt_open", &Value::Bool(false), 2000),
+        "Esc did not cancel the prompt"
+    );
+    let st = env.status();
+    assert_eq!(st["editor_open"], Value::Bool(true));
+    assert_eq!(st["editor_strokes"], Value::from(1));
+
+    // Esc on the editor again, then N = Don't Save: the editor closes.
+    std::thread::sleep(Duration::from_millis(150));
+    xtest_key(&conn, kc_esc, 30);
+    assert!(wait_status(&env, "prompt_open", &Value::Bool(true), 3000), "prompt reopened");
+    std::thread::sleep(Duration::from_millis(150));
+    let kc_n = phys.code_for_keysym(0x006e).unwrap_or(57);
+    xtest_key(&conn, kc_n, 30);
+    assert!(
+        wait_status(&env, "editor_open", &Value::Bool(false), 2000),
+        "Don't Save did not close the editor"
+    );
+    assert_eq!(env.status()["prompt_open"], Value::Bool(false));
+    // Captures work again once the prompt is gone.
+    assert_eq!(
+        ipc::ask(&env.sock(), "snip test -", OVERLAY_ASK),
+        AskResult::Reply("ok".into())
+    );
+    assert!(wait_status(&env, "overlay_open", &Value::Bool(true), 2000));
+    xtest_key(&conn, kc_esc, 30);
+    assert!(wait_status(&env, "overlay_open", &Value::Bool(false), 2000));
 
     let _ = conn.destroy_window(red_win);
     let _ = conn.destroy_window(reader_win);

@@ -15,11 +15,11 @@ pub const CRITICAL_NAMES: &[&str] = &[
     "X",
     "Xwayland",
     "lightdm",
-    "lightdm-gtk-greeter",
+    "nfua-dm",
     "nfua-greeter",
     // Desktop session
-    "xfce4-session",
-    "xfwm4",
+    "nfua-wm",
+    "nfua-sessiond",
     "dbus-daemon",
     "dbus-broker",
     // systemd & logind
@@ -48,12 +48,10 @@ pub const CRITICAL_NAMES: &[&str] = &[
 
 /// Non-critical desktop session helpers (allowed only after explicit confirmation).
 pub const SESSION_NAMES: &[&str] = &[
-    "xfsettingsd",
     "pipewire",
     "pipewire-pulse",
     "wireplumber",
     "pulseaudio",
-    "xfconfd",
     "gnome-keyring-daemon",
     "polkit-gnome-authentication-agent-1",
     "xdg-desktop-portal",
@@ -198,8 +196,9 @@ mod tests {
     fn test_protected_pid1_and_critical_names() {
         assert_eq!(classify_by_names(1, "systemd", &[]), Protection::Critical);
         assert_eq!(classify_by_names(42, "Xorg", &[]), Protection::Critical);
+        assert_eq!(classify_by_names(43, "lightdm", &[]), Protection::Critical);
         assert_eq!(
-            classify_by_names(43, "lightdm-gtk-gre", &[]),
+            classify_by_names(50, "nfua-dm", &[]),
             Protection::Critical
         );
         assert_eq!(
@@ -207,13 +206,25 @@ mod tests {
             Protection::Critical
         );
         assert_eq!(
+            classify_by_names(48, "nfua-wm", &[]),
+            Protection::Critical
+        );
+        assert_eq!(
+            classify_by_names(49, "nfua-sessiond", &[]),
+            Protection::Critical
+        );
+        assert_eq!(
             classify_by_names(45, "python3", &["python3".into(), "/opt/nfua-cad/run.py".into()]),
             Protection::Critical
         );
         assert_eq!(
-            classify_by_names(46, "xfsettingsd", &[]),
+            classify_by_names(46, "wireplumber", &[]),
             Protection::Session
         );
+        // Legacy desktop names from before the native session are no longer special.
+        for legacy in ["xfwm4", "xfce4-session", "xfsettingsd", "lightdm-gtk-gre"] {
+            assert_eq!(classify_by_names(51, legacy, &[]), Protection::None, "{legacy}");
+        }
         assert_eq!(classify_by_names(47, "notepad", &[]), Protection::None);
     }
 }

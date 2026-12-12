@@ -4,6 +4,7 @@
 //! Reads MangoHud / NFUA overlay CSV frame logs, computes:
 //!   - Avg FPS, 1% Low FPS, 0.1% Low FPS, Min FPS, Max FPS
 //!   - Avg Frametime (ms), P99 Frametime (ms), Worst Frametime (ms), Stutters
+//!
 //! Renders a native C6 Titanium Neon desktop window with KPI summary cards,
 //! toggleable Frametime / FPS chart, run comparison overlay, and run deletion.
 
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -33,6 +36,7 @@ use x11rb::protocol::xproto::{ConnectionExt, EventMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+use crate::draw;
 use crate::settings;
 
 #[derive(Debug, Clone)]
@@ -295,7 +299,7 @@ pub fn load_runs() -> Vec<BenchRun> {
 /// Remove a run from the Benchmarks Viewer (deletes overlay-owned CSVs or records hidden in runs.json).
 pub fn delete_run(run: &BenchRun, readonly: bool) -> Result<(), String> {
     if readonly {
-        return Err("Read-only inside agent session".into());
+        return Err(i18n::tr("Read-only inside agent session").to_string());
     }
     let root = settings::bench_root();
     if run.path.starts_with(&root) {
@@ -441,7 +445,7 @@ impl BenchViewerState {
                                 self.selected = self.runs.len() - 1;
                             }
                             self.compare_idx = None;
-                            self.status_msg = format!("Removed {}", run.game);
+                            self.status_msg = format!("{}: {}", i18n::tr("Removed"), run.game);
                         }
                         Err(e) => self.status_msg = e,
                     }
@@ -456,7 +460,7 @@ impl BenchViewerState {
                     self.selected = 0;
                 }
                 self.compare_idx = None;
-                self.status_msg = format!("Loaded {} benchmark run(s)", self.runs.len());
+                self.status_msg = format!("{} ({})", i18n::tr("Refresh"), self.runs.len());
             }
         }
     }
@@ -467,12 +471,11 @@ fn draw_pill_btn(
     text: &mut TextEngine,
     r: HitRect,
     label: &str,
-    accent: bool,
-    danger: bool,
-    hovered: bool,
+    flags: (bool, bool, bool),
     tok: &ModernTokens,
     scale: f32,
 ) {
+    let (accent, danger, hovered) = flags;
     let rad = ModernTokens::radius_px(tok.r_input, r.w, r.h, scale);
     let bw = (1.0 * scale).round().max(1.0) as i32;
     let bg = if accent {
@@ -514,17 +517,16 @@ fn draw_pill_btn(
     } else {
         tok.text
     };
-    let (a, d, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-    let tw = text
-        .layout_line(label, 11.5, scale, FontRole::UiBold)
-        .width_phys;
-    surf.draw_text(
+    draw::draw_text_centered_fit(
+        surf,
         text,
-        r.x + (r.w - tw) / 2,
-        r.y + (r.h + a - d) / 2,
-        r.x + r.w - 4,
+        r.x + 4,
+        r.y,
+        (r.w - 8).max(2),
+        r.h,
         label,
         11.5,
+        8.0,
         scale,
         FontRole::UiBold,
         fg,
@@ -555,55 +557,56 @@ pub fn render_bench_viewer(
     let (a_dim, _, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
 
     // Header Row
-    surf.draw_text(
+    let ref_lbl = i18n::tr("Refresh");
+    let ref_w = (text.measure_width(ref_lbl, 11.5, scale, FontRole::UiBold) + s(24.0)).max(s(92.0));
+    let mode_lbl = i18n::tr(if st.show_fps_chart {
+        "Chart: FPS"
+    } else {
+        "Chart: Frametime"
+    });
+    let mode_w = (text.measure_width(mode_lbl, 11.5, scale, FontRole::UiBold) + s(24.0)).max(s(132.0));
+    let ref_r = HitRect {
+        x: pad + cw - ref_w,
+        y,
+        w: ref_w,
+        h: s(30.0),
+    };
+    let mode_r = HitRect {
+        x: ref_r.x - s(8.0) - mode_w,
+        y,
+        w: mode_w,
+        h: s(30.0),
+    };
+    let title_lbl = i18n::tr("NFUA Overlay — Benchmarks");
+    draw::draw_text_fit(
+        surf,
         text,
         pad,
         y + a_h1,
-        pad + cw - s(240.0),
-        "NFUA Overlay — Benchmarks",
+        mode_r.x - s(10.0),
+        title_lbl,
         19.0,
         scale,
         FontRole::UiBold,
         tok.text,
     );
-    let mode_lbl = if st.show_fps_chart {
-        "Chart: FPS"
-    } else {
-        "Chart: Frametime"
-    };
-    let mode_r = HitRect {
-        x: pad + cw - s(232.0),
-        y,
-        w: s(132.0),
-        h: s(30.0),
-    };
     draw_pill_btn(
         surf,
         text,
         mode_r,
         mode_lbl,
-        false,
-        false,
-        st.hovered == Some(BenchAction::ToggleChartMode),
+        (false, false, st.hovered == Some(BenchAction::ToggleChartMode)),
         tok,
         scale,
     );
     st.hits.push((mode_r, BenchAction::ToggleChartMode));
 
-    let ref_r = HitRect {
-        x: pad + cw - s(92.0),
-        y,
-        w: s(92.0),
-        h: s(30.0),
-    };
     draw_pill_btn(
         surf,
         text,
         ref_r,
-        "Refresh",
-        true,
-        false,
-        st.hovered == Some(BenchAction::Refresh),
+        ref_lbl,
+        (true, false, st.hovered == Some(BenchAction::Refresh)),
         tok,
         scale,
     );
@@ -613,26 +616,38 @@ pub fn render_bench_viewer(
     if st.runs.is_empty() {
         let eh = s(100.0);
         draw_card(surf, pad, y, cw, eh, scale, tok);
-        surf.draw_text(
+        let empty_title = i18n::tr("No benchmark CSV runs found");
+        draw::draw_text_fit(
+            surf,
             text,
             pad + s(18.0),
             y + s(20.0) + a_h2,
             pad + cw - s(18.0),
-            "No benchmark CSV runs found",
+            empty_title,
             14.5,
             scale,
             FontRole::UiBold,
             tok.text,
         );
-        surf.draw_text(
+        let empty_hint = if i18n::current_locale() == "en" {
+            format!(
+                "Press Alt+Shift+F2 in-game or drop MangoHud CSVs in {}",
+                settings::bench_root().display()
+            )
+        } else {
+            format!(
+                "{} (Alt+Shift+F2): {}",
+                i18n::tr("Benchmarks & Frame Logs"),
+                settings::bench_root().display()
+            )
+        };
+        draw::draw_text_fit(
+            surf,
             text,
             pad + s(18.0),
             y + s(50.0) + a_body,
             pad + cw - s(18.0),
-            &format!(
-                "Press Alt+Shift+F2 in-game or drop MangoHud CSVs in {}",
-                settings::bench_root().display()
-            ),
+            &empty_hint,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -650,17 +665,18 @@ pub fn render_bench_viewer(
     let gap = s(10.0);
     let kw = (cw - gap * 2) / 3;
     let kh = s(64.0);
+    let ms_unit = i18n::tr("ms");
     let kpis = [
-        ("Avg FPS", format!("{:.1}", m.avg_fps), tok.accent),
-        ("1% Low FPS", format!("{:.1}", m.low1_fps), tok.success),
-        ("0.1% Low FPS", format!("{:.1}", m.low01_fps), tok.warning),
+        (i18n::tr("Avg FPS"), format!("{:.1}", m.avg_fps), tok.accent),
+        (i18n::tr("1% Low FPS"), format!("{:.1}", m.low1_fps), tok.success),
+        (i18n::tr("0.1% Low FPS"), format!("{:.1}", m.low01_fps), tok.warning),
         (
-            "Min / Max FPS",
+            i18n::tr("Min / Max FPS"),
             format!("{:.0} / {:.0}", m.min_fps, m.max_fps),
             tok.text,
         ),
-        ("Avg Frametime", format!("{:.2} ms", m.avg_ft_ms), tok.accent),
-        ("P99 Frametime", format!("{:.2} ms", m.p99_ft_ms), tok.danger),
+        (i18n::tr("Avg Frametime"), format!("{:.2} {ms_unit}", m.avg_ft_ms), tok.accent),
+        (i18n::tr("P99 Frametime"), format!("{:.2} {ms_unit}", m.p99_ft_ms), tok.danger),
     ];
     for (idx, (lbl, val, col)) in kpis.iter().enumerate() {
         let col_i = (idx % 3) as i32;
@@ -668,7 +684,8 @@ pub fn render_bench_viewer(
         let kx = pad + col_i * (kw + gap);
         let ky = y + row_i * (kh + gap);
         draw_card(surf, kx, ky, kw, kh, scale, tok);
-        surf.draw_text(
+        draw::draw_text_fit(
+            surf,
             text,
             kx + s(12.0),
             ky + s(10.0) + a_dim,
@@ -699,19 +716,30 @@ pub fn render_bench_viewer(
     let header = if let Some(cr) = cmp {
         let dfps = m.avg_fps - cr.metrics.avg_fps;
         format!(
-            "{} vs {}   |   Delta Avg FPS: {:+.1}   |   1% Low: {:+.1}",
+            "{} vs {}   |   {} {:+.1}   |   {}: {:+.1}",
             run.game,
             cr.game,
+            i18n::tr("Avg FPS"),
             dfps,
+            i18n::tr("1% Low"),
             m.low1_fps - cr.metrics.low1_fps
         )
     } else {
+        let lbl_tr = i18n::tr_dyn(&run.label);
+        let s_unit = i18n::tr("s");
         format!(
-            "{}  ({})  •  {} frames ({:.1}s)  •  {} stutters",
-            run.game, run.label, m.frames, m.seconds, m.stutters
+            "{}  ({})  •  {}  •  {:.1}{s_unit}  •  {} {} ({})",
+            run.game,
+            lbl_tr,
+            m.frames,
+            m.seconds,
+            m.stutters,
+            i18n::tr("Frame time (ms)"),
+            m.worst_ft_ms
         )
     };
-    surf.draw_text(
+    draw::draw_text_fit(
+        surf,
         text,
         pad + s(14.0),
         y + s(12.0) + a_body,
@@ -782,18 +810,29 @@ pub fn render_bench_viewer(
     y += chart_h + s(16.0);
 
     // Runs List
+    let runs_hdr = format!("{} ({})", i18n::tr("Benchmarks"), st.runs.len());
     surf.draw_text(
         text,
         pad,
         y + a_h2,
         pad + cw,
-        &format!("Saved Runs ({})", st.runs.len()),
+        &runs_hdr,
         13.5,
         scale,
         FontRole::UiBold,
         tok.text,
     );
     y += lh_h2 + s(8.0);
+
+    let del_lbl = i18n::tr("Delete");
+    let del_w = (text.measure_width(del_lbl, 11.5, scale, FontRole::UiBold) + s(20.0)).max(s(70.0));
+    let cmp_lbl_on = i18n::tr("Comparing");
+    let cmp_lbl_off = i18n::tr("Compare");
+    let cmp_w_max = text
+        .measure_width(cmp_lbl_on, 11.5, scale, FontRole::UiBold)
+        .max(text.measure_width(cmp_lbl_off, 11.5, scale, FontRole::UiBold));
+    let cmp_w = (cmp_w_max + s(20.0)).max(s(84.0));
+    let right_reserved = del_w + cmp_w + s(26.0);
 
     let row_h = s(48.0);
     for (idx, r) in st.runs.iter().enumerate() {
@@ -832,15 +871,22 @@ pub fn render_bench_viewer(
             },
         );
 
+        let ms_unit = i18n::tr("ms");
+        let fps_unit = i18n::tr("FPS");
         let line = format!(
-            "{}  •  Avg {:.1} FPS  •  1% {:.1}  •  P99 {:.1} ms",
-            r.game, r.metrics.avg_fps, r.metrics.low1_fps, r.metrics.p99_ft_ms
+            "{}  •  {}: {:.1} {fps_unit}  •  1% {:.1}  •  P99 {:.1} {ms_unit}",
+            r.game,
+            i18n::tr("Avg FPS"),
+            r.metrics.avg_fps,
+            r.metrics.low1_fps,
+            r.metrics.p99_ft_ms
         );
-        surf.draw_text(
+        draw::draw_text_fit(
+            surf,
             text,
             pad + s(14.0),
             y + (row_h + a_body - d_body) / 2,
-            pad + cw - s(190.0),
+            pad + cw - right_reserved,
             &line,
             12.0,
             scale,
@@ -851,47 +897,44 @@ pub fn render_bench_viewer(
             HitRect {
                 x: pad,
                 y,
-                w: cw - s(184.0),
+                w: (cw - right_reserved + s(6.0)).max(s(80.0)),
                 h: row_h,
             },
             BenchAction::SelectRun(idx),
         ));
 
+        let del_r = HitRect {
+            x: pad + cw - s(12.0) - del_w,
+            y: y + (row_h - s(28.0)) / 2,
+            w: del_w,
+            h: s(28.0),
+        };
         if !is_sel {
             let cmp_r = HitRect {
-                x: pad + cw - s(174.0),
+                x: del_r.x - s(8.0) - cmp_w,
                 y: y + (row_h - s(28.0)) / 2,
-                w: s(84.0),
+                w: cmp_w,
                 h: s(28.0),
             };
+            let cmp_lbl = if is_cmp { cmp_lbl_on } else { cmp_lbl_off };
             draw_pill_btn(
                 surf,
                 text,
                 cmp_r,
-                if is_cmp { "Comparing" } else { "Compare" },
-                is_cmp,
-                false,
-                st.hovered == Some(BenchAction::ToggleCompare(idx)),
+                cmp_lbl,
+                (is_cmp, false, st.hovered == Some(BenchAction::ToggleCompare(idx))),
                 tok,
                 scale,
             );
             st.hits.push((cmp_r, BenchAction::ToggleCompare(idx)));
         }
 
-        let del_r = HitRect {
-            x: pad + cw - s(82.0),
-            y: y + (row_h - s(28.0)) / 2,
-            w: s(70.0),
-            h: s(28.0),
-        };
         draw_pill_btn(
             surf,
             text,
             del_r,
-            "Delete",
-            false,
-            true,
-            st.hovered == Some(BenchAction::DeleteRun(idx)),
+            del_lbl,
+            (false, true, st.hovered == Some(BenchAction::DeleteRun(idx))),
             tok,
             scale,
         );
@@ -949,6 +992,7 @@ pub fn render_bench_viewer(
 
 /// Open the native C6 — Titanium Neon Benchmarks Viewer window.
 pub fn open_benchmarks_window(dry_run: bool) -> i32 {
+    i18n::reload_active_locale();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -984,7 +1028,7 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
             maximized: false,
             scale,
         });
-    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+    let (wx, wy, ww, wh) = window_geom::clamp_client_to_workarea(
         &conn, screen_num, saved.x, saved.y, saved.w, saved.h, min_w, min_h,
     );
 
@@ -1008,7 +1052,7 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
     ) else {
         return 1;
     };
-    window_geom::set_window_title(&conn, win.window, "NFUA Overlay — Benchmarks");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("NFUA Overlay — Benchmarks"));
     window_geom::set_wm_class(&conn, win.window, "nfua-overlay-benchmarks", "nfua-overlay-benchmarks");
 
     let wm_delete = conn
@@ -1052,10 +1096,22 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
     let mut cur_x = wx;
     let mut cur_y = wy;
     let mut pressed: Option<BenchAction> = None;
+    let mut locale_watch = FileWatcher::new(&[i18n::locale_file()]).ok();
     let xfd = conn.stream().as_raw_fd();
 
     'evloop: loop {
         let mut dirty = false;
+        if let Some(ref mut fw) = locale_watch {
+            let prev = i18n::current_locale();
+            if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
+                window_geom::set_window_title(
+                    &conn,
+                    win.window,
+                    i18n::tr("NFUA Overlay — Benchmarks"),
+                );
+                dirty = true;
+            }
+        }
         while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
@@ -1155,10 +1211,8 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
                     }
                     pressed = None;
                 }
-                Event::KeyPress(kp) => {
-                    if pkeys.group0_keysym(kp.detail) == XK_ESCAPE {
-                        break 'evloop;
-                    }
+                Event::KeyPress(kp) if pkeys.group0_keysym(kp.detail) == XK_ESCAPE => {
+                    break 'evloop;
                 }
                 _ => {}
             }
@@ -1171,13 +1225,21 @@ pub fn open_benchmarks_window(dry_run: bool) -> i32 {
         if crate::stop_requested() {
             break 'evloop;
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: locale_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
         unsafe {
-            libc::poll(&mut pfd, 1, 200);
+            libc::poll(pfds.as_mut_ptr(), nfds, 200);
         }
     }
 
@@ -1205,6 +1267,7 @@ mod tests {
 
     #[test]
     fn test_csv_analysis_metrics_and_offscreen_viewer() {
+        let _guard = crate::test_locale_guard("en");
         let mut csv = String::from(
             "os,cpu,gpu,ram,kernel,driver\nLinux,CPU,GPU,64GB,6.12,595\n\
              fps,frametime,cpu_load,gpu_load\n",

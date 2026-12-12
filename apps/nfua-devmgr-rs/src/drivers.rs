@@ -20,7 +20,6 @@ pub const APP: &str = "nfua-devmgr";
 pub const VAAPI_PKG: &str = "nvidia-vaapi-driver";
 const TOOLS: &[&str] = &["ubuntu-drivers", "dpkg-query", "fwupdmgr", "dkms", "apt-cache"];
 const BOOT_KEY_PLUGINS: &[&str] = &["uefi_db", "uefi_dbx", "uefi_kek", "uefi_pk", "uefi_sbat"];
-const AGENT_ENV_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY", "CODEX", "MCP_"];
 
 pub const AGENT_GATE: &str =
     "Not from an automation session: a driver or firmware change is only made by the user.";
@@ -76,7 +75,13 @@ pub fn in_automation_env() -> bool {
         if v.is_empty() {
             continue;
         }
-        if AGENT_ENV_PREFIXES.iter().any(|p| k.starts_with(p)) {
+        // Agent-session / tool-family prefixes are hashed (see `agent_gate`).
+        let kb = k.as_bytes();
+        if nfua_common_rs::agent_gate::is_agent_env_key(kb)
+            || nfua_common_rs::agent_gate::is_family_env_key(kb)
+            || k.starts_with("MCP_")
+            || nfua_common_rs::agent_gate::is_agent_env_pair(kb, v.as_bytes())
+        {
             return true;
         }
     }

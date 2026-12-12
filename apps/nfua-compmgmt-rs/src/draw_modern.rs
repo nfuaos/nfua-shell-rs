@@ -1,10 +1,17 @@
-//! Crisp anti-aliased modern UI drawing primitives on `ShmSurface` (BGRA32).
+//! Crisp anti-aliased modern/classic UI drawing primitives on `ShmSurface` (BGRA32).
+//!
+//! Delegates rounded rectangle fill & stroke to `nfua_common_rs::modern_ui` so `Modern`
+//! (rounded) and `Classic` (`radius == 0` sharp) share exact SIMD SDF geometry.
 
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::shm_surface::ShmSurface;
 
 use crate::theme_mmc::Rgb;
 
+pub use nfua_common_rs::modern_ui::{fill_rounded_rect, stroke_rounded_rect};
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn blend_px(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb: Rgb, alpha: f32) {
     if x < 0 || y < 0 || x >= bw || y >= bh || alpha <= 0.004 {
         return;
@@ -25,116 +32,7 @@ fn blend_px(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb
     buf[idx + 3] = 255;
 }
 
-/// Fill an anti-aliased rounded rectangle.
-pub fn fill_rounded_rect(
-    surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: i32,
-    rgb: Rgb,
-) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let r = radius.max(0).min(w / 2).min(h / 2);
-    if r <= 0 {
-        surf.fill_rect(x, y, w, h, rgb);
-        return;
-    }
-
-    // Fast solid fills for interior bands
-    surf.fill_rect(x + r, y, w - 2 * r, h, rgb);
-    surf.fill_rect(x, y + r, r, h - 2 * r, rgb);
-    surf.fill_rect(x + w - r, y + r, r, h - 2 * r, rgb);
-
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let stride = surf.width() as usize;
-    let buf = surf.pixels_mut();
-    let rf = r as f32;
-
-    let corners = [
-        (x, y, (x + r) as f32, (y + r) as f32),
-        (x + w - r, y, (x + w - r) as f32, (y + r) as f32),
-        (x, y + h - r, (x + r) as f32, (y + h - r) as f32),
-        (x + w - r, y + h - r, (x + w - r) as f32, (y + h - r) as f32),
-    ];
-    for (bx, by, cx, cy) in corners {
-        for py in by..(by + r) {
-            for px in bx..(bx + r) {
-                let dx = (px as f32 + 0.5) - cx;
-                let dy = (py as f32 + 0.5) - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let cov = (rf - dist + 0.5).clamp(0.0, 1.0);
-                if cov > 0.004 {
-                    blend_px(buf, stride, bw, bh, px, py, rgb, cov);
-                }
-            }
-        }
-    }
-}
-
-/// Stroke an anti-aliased rounded rectangle hairline border.
-#[allow(clippy::too_many_arguments)]
-pub fn stroke_rounded_rect(
-    surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: i32,
-    thickness: i32,
-    rgb: Rgb,
-) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let t = thickness.max(1);
-    let r = radius.max(0).min(w / 2).min(h / 2);
-    if r <= 0 {
-        surf.stroke_rect(x, y, w, h, t, rgb);
-        return;
-    }
-
-    // Straight edges
-    surf.fill_rect(x + r, y, w - 2 * r, t, rgb);
-    surf.fill_rect(x + r, y + h - t, w - 2 * r, t, rgb);
-    surf.fill_rect(x, y + r, t, h - 2 * r, rgb);
-    surf.fill_rect(x + w - t, y + r, t, h - 2 * r, rgb);
-
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let stride = surf.width() as usize;
-    let buf = surf.pixels_mut();
-    let r_out = r as f32;
-    let r_in = (r - t).max(0) as f32;
-
-    let corners = [
-        (x, y, (x + r) as f32, (y + r) as f32),
-        (x + w - r, y, (x + w - r) as f32, (y + r) as f32),
-        (x, y + h - r, (x + r) as f32, (y + h - r) as f32),
-        (x + w - r, y + h - r, (x + w - r) as f32, (y + h - r) as f32),
-    ];
-    for (bx, by, cx, cy) in corners {
-        for py in by..(by + r) {
-            for px in bx..(bx + r) {
-                let dx = (px as f32 + 0.5) - cx;
-                let dy = (py as f32 + 0.5) - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let outer = (r_out - dist + 0.5).clamp(0.0, 1.0);
-                let inner = (dist - r_in + 0.5).clamp(0.0, 1.0);
-                let cov = outer.min(inner);
-                if cov > 0.004 {
-                    blend_px(buf, stride, bw, bh, px, py, rgb, cov);
-                }
-            }
-        }
-    }
-}
-
-/// Fill and hairline-stroke a rounded card.
+/// Fill and hairline-stroke a card with explicit corner radius (`0` = Classic sharp).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card(
     surf: &mut ShmSurface,
@@ -147,11 +45,32 @@ pub fn draw_card(
     border: Rgb,
     stroke_w: i32,
 ) {
-    fill_rounded_rect(surf, x, y, w, h, radius, fill);
-    stroke_rounded_rect(surf, x, y, w, h, radius, stroke_w, border);
+    draw_card_specular(surf, x, y, w, h, radius, fill, border, stroke_w, false);
 }
 
-/// Fill a rounded pill with optional 1px border.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_card_specular(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    fill: Rgb,
+    border: Rgb,
+    stroke_w: i32,
+    _specular: bool,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = radius.max(0).min(w / 2).min(h / 2);
+    let bw = stroke_w.max(1);
+    fill_rounded_rect(surf, x, y, w, h, r, fill);
+    stroke_rounded_rect(surf, x, y, w, h, r, bw, border);
+}
+
+/// Fill a pill or sharp badge with explicit corner radius (`0` = Classic sharp) and optional border.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill(
     surf: &mut ShmSurface,
@@ -159,17 +78,21 @@ pub fn draw_pill(
     y: i32,
     w: i32,
     h: i32,
+    radius: i32,
     fill: Rgb,
     border: Option<(Rgb, i32)>,
 ) {
-    let r = (h / 2).max(1);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = radius.max(0).min(w / 2).min(h / 2);
     fill_rounded_rect(surf, x, y, w, h, r, fill);
     if let Some((bcol, sw)) = border {
-        stroke_rounded_rect(surf, x, y, w, h, r, sw, bcol);
+        stroke_rounded_rect(surf, x, y, w, h, r, sw.max(1), bcol);
     }
 }
 
-/// Draw a sleek rounded progress bar (`pct` in `0.0..=100.0`).
+/// Draw a sleek progress bar (`pct` in `0.0..=100.0`) with explicit radius (`0` = Classic sharp).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_progress_bar(
     surf: &mut ShmSurface,
@@ -177,6 +100,7 @@ pub fn draw_progress_bar(
     y: i32,
     w: i32,
     h: i32,
+    radius: i32,
     pct: f64,
     track: Rgb,
     fill: Rgb,
@@ -184,13 +108,23 @@ pub fn draw_progress_bar(
     if w <= 0 || h <= 0 {
         return;
     }
-    let r = (h / 2).max(1);
+    let r = radius.max(0).min(w / 2).min(h / 2);
     fill_rounded_rect(surf, x, y, w, h, r, track);
     let clamped = pct.clamp(0.0, 100.0);
     if clamped > 0.2 {
         let fw = ((w as f64) * (clamped / 100.0)).round() as i32;
         let fw = fw.clamp(h.min(w), w);
         fill_rounded_rect(surf, x, y, fw, h, r, fill);
+    }
+}
+
+/// Draw a small anti-aliased solid circle dot, or crisp square dot when `sharp` is true.
+pub fn draw_dot_styled(surf: &mut ShmSurface, cx: i32, cy: i32, radius: f32, rgb: Rgb, sharp: bool) {
+    if sharp {
+        let sz = (radius * 2.0).round().max(2.0) as i32;
+        modern_ui::fill_rounded_rect(surf, cx - sz / 2, cy - sz / 2, sz, sz, 0, rgb);
+    } else {
+        draw_dot(surf, cx, cy, radius, rgb);
     }
 }
 

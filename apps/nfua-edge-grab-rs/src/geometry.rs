@@ -297,7 +297,7 @@ pub fn pick_monitor_workarea(
         let dx = i64::from(px) - i64::from(m.x + m.w / 2);
         let dy = i64::from(py) - i64::from(m.y + m.h / 2);
         let d = dx * dx + dy * dy;
-        if best_dist.map_or(true, |bd| d < bd) {
+        if best_dist.is_none_or(|bd| d < bd) {
             best_dist = Some(d);
             best = i;
         }

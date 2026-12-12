@@ -18,6 +18,7 @@ use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{
     self, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
@@ -28,7 +29,7 @@ use nfua_common_rs::shm_surface::{
     XK_RIGHT, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{ThemeCache, ThemeMode, ThemeTarget};
+use nfua_common_rs::theme::{ThemeCache, ThemeMode, ThemeTarget, UiStyle};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
@@ -255,7 +256,7 @@ const NAV_ENTRIES: &[NavEntry] = &[
         id: "compmgmt",
         label: "Overview",
         icon: "computer",
-        section: None,
+        section: Some("OVERVIEW"),
     },
     NavEntry {
         id: "taskschd",
@@ -291,6 +292,12 @@ const NAV_ENTRIES: &[NavEntry] = &[
         id: "devmgmt",
         label: "Device Manager",
         icon: "devmgmt",
+        section: None,
+    },
+    NavEntry {
+        id: "msinfo",
+        label: "System Information",
+        icon: "msinfo",
         section: None,
     },
     NavEntry {
@@ -363,6 +370,14 @@ const TOOL_CARDS: &[ToolCardSpec] = &[
         title: "Device Manager",
         short_desc: "Inspect hardware devices, buses, and kernel drivers",
         icon: "devmgmt",
+        external_open: true,
+    },
+    ToolCardSpec {
+        id: "msinfo",
+        category: "systemtools",
+        title: "System Information",
+        short_desc: "Live hardware, firmware, kernel, and software summary",
+        icon: "msinfo",
         external_open: true,
     },
     ToolCardSpec {
@@ -447,6 +462,52 @@ fn count_active_services() -> Option<usize> {
     Some(n)
 }
 
+fn display_nav_section(raw: &str) -> String {
+    match raw {
+        "OVERVIEW" => i18n::tr("Overview").to_uppercase(),
+        "SYSTEM TOOLS" => i18n::tr("SYSTEM TOOLS").to_owned(),
+        "STORAGE" => i18n::t(MsgKey::Storage).to_uppercase(),
+        "SERVICES" => i18n::tr("Services").to_uppercase(),
+        other => i18n::tr_dyn(other).into_owned(),
+    }
+}
+
+fn display_count_noun(n: usize, one: &'static str, many: &'static str) -> String {
+    if i18n::current_locale() == "en" {
+        count_label(n, one, many)
+    } else if one == "Share" {
+        format!("{n} {}", i18n::tr(many))
+    } else if n == 1 {
+        format!("1 {}", i18n::tr(one))
+    } else {
+        format!("{n} {}", i18n::tr(many))
+    }
+}
+
+fn display_loading_text(title: &str) -> String {
+    if i18n::current_locale() == "en" {
+        format!("Loading {title}...")
+    } else {
+        format!("{} — {}", i18n::tr_dyn(title), i18n::tr("Loading..."))
+    }
+}
+
+fn display_open_tool_text(title: &str) -> String {
+    if i18n::current_locale() == "en" {
+        format!("Open {title}")
+    } else {
+        format!("{} {}", i18n::t(MsgKey::Open), i18n::tr_dyn(title))
+    }
+}
+
+fn display_props_title(name: &str) -> String {
+    if i18n::current_locale() == "en" {
+        format!("{name} Properties")
+    } else {
+        format!("{name} — {}", i18n::t(MsgKey::Properties))
+    }
+}
+
 fn tool_highlights(snap: &str) -> (&'static str, &'static [&'static str]) {
     match snap {
         "taskschd" => (
@@ -489,11 +550,12 @@ fn tool_highlights(snap: &str) -> (&'static str, &'static [&'static str]) {
                 "Protected session-critical services cannot accidentally break login",
             ],
         ),
-        "wmimgmt" => (
-            "Legacy WMI management is not used on Linux.",
+        "msinfo" => (
+            "A live, read-only summary of this computer: hardware, firmware, kernel, drivers, and software environment.",
             &[
-                "Use System Information or Device Manager for hardware details",
-                "Use Services and Performance for live telemetry and unit control",
+                "CPU, memory, GPU, storage, and motherboard/firmware details at a glance",
+                "Kernel, session, and loaded-module overview for troubleshooting",
+                "Secret-looking environment values are masked before they are shown",
             ],
         ),
         _ => (
@@ -682,7 +744,7 @@ impl CompMgmtApp {
         let mode = self.effective_theme_mode();
         let accent = self.theme_cache.snapshot().accent.clone();
         let new_pal = MmcPalette::for_mode(mode, &accent);
-        if changed || new_pal.light != self.pal.light || new_pal.accent != self.pal.accent {
+        if changed || new_pal != self.pal {
             self.pal = new_pal;
             icons.clear();
             return true;
@@ -773,7 +835,7 @@ impl CompMgmtApp {
         }
         out.push(TreeRow {
             key: id.to_string(),
-            text: node.name.to_string(),
+            text: i18n::tr_dyn(node.name).into_owned(),
         });
         if self.expanded.contains(id) {
             for c in snapins::children_of(id) {
@@ -896,14 +958,19 @@ impl CompMgmtApp {
         match kind {
             NodeKind::Folder => {
                 if !self.list_pages.contains_key(snap) {
-                    let mut lp = ListPageState::new(&["Name", "Description"], false);
+                    let c_name = i18n::tr("Name");
+                    let c_desc = i18n::tr("Description");
+                    let mut lp = ListPageState::new(&[c_name, c_desc], false);
                     let hosted_acc = snapins::accounts_hosted();
                     let rows = snapins::children_of(snap)
                         .into_iter()
                         .filter(|c| !(hosted_acc && c.parent == Some("lusrmgr")))
                         .map(|c| ListRow {
                             key: c.id.to_string(),
-                            cols: vec![c.name.to_string(), c.desc.to_string()],
+                            cols: vec![
+                                i18n::tr_dyn(c.name).into_owned(),
+                                i18n::tr_dyn(c.desc).into_owned(),
+                            ],
                             enabled: true,
                         })
                         .collect();
@@ -914,12 +981,17 @@ impl CompMgmtApp {
             NodeKind::Users => {
                 self.kick_settings_probe();
                 if !self.list_pages.contains_key("lusrmgr") {
-                    let mut lp = ListPageState::new(&["Name", "Description"], false);
+                    let c_name = i18n::tr("Name");
+                    let c_desc = i18n::tr("Description");
+                    let mut lp = ListPageState::new(&[c_name, c_desc], false);
                     let rows = snapins::children_of("lusrmgr")
                         .into_iter()
                         .map(|c| ListRow {
                             key: c.id.to_string(),
-                            cols: vec![c.name.to_string(), c.desc.to_string()],
+                            cols: vec![
+                                i18n::tr_dyn(c.name).into_owned(),
+                                i18n::tr_dyn(c.desc).into_owned(),
+                            ],
                             enabled: true,
                         })
                         .collect();
@@ -933,9 +1005,15 @@ impl CompMgmtApp {
                 };
                 if !self.list_pages.contains_key(target_tab) {
                     let lp = if target_tab == "lusrmgr/users" {
-                        ListPageState::new(&["Account", "Full Name", "Role", "UID", "Shell"], true)
+                        let c0 = i18n::tr("Account");
+                        let c1 = i18n::tr("Full Name");
+                        let c2 = i18n::tr("Role");
+                        ListPageState::new(&[c0, c1, c2, "UID", "Shell"], true)
                     } else {
-                        ListPageState::new(&["Group", "GID", "Members", "Description"], true)
+                        let c0 = i18n::tr("Group");
+                        let c2 = i18n::tr("Members");
+                        let c3 = i18n::tr("Description");
+                        ListPageState::new(&[c0, "GID", c2, c3], true)
                     };
                     self.list_pages.insert(target_tab.to_string(), lp);
                     self.reload_users(target_tab);
@@ -946,12 +1024,17 @@ impl CompMgmtApp {
                     return;
                 }
                 if !self.list_pages.contains_key("fsmgmt") {
-                    let mut lp = ListPageState::new(&["Name", "Description"], false);
+                    let c_name = i18n::tr("Name");
+                    let c_desc = i18n::tr("Description");
+                    let mut lp = ListPageState::new(&[c_name, c_desc], false);
                     let rows = snapins::children_of("fsmgmt")
                         .into_iter()
                         .map(|c| ListRow {
                             key: c.id.to_string(),
-                            cols: vec![c.name.to_string(), c.desc.to_string()],
+                            cols: vec![
+                                i18n::tr_dyn(c.name).into_owned(),
+                                i18n::tr_dyn(c.desc).into_owned(),
+                            ],
                             enabled: true,
                         })
                         .collect();
@@ -964,12 +1047,31 @@ impl CompMgmtApp {
                     _ => "fsmgmt/shares",
                 };
                 if !self.list_pages.contains_key(target_tab) {
-                    let cols: &[&str] = match target_tab {
-                        "fsmgmt/shares" => &["Share Name", "Folder Path", "Type", "Clients", "Description"],
-                        "fsmgmt/sessions" => &["User", "Computer", "Protocol", "Open Files", "Guest"],
-                        _ => &["Open File", "Accessed By", "Mode", "Locks"],
+                    let lp = match target_tab {
+                        "fsmgmt/shares" => {
+                            let c0 = i18n::tr("Share Name");
+                            let c1 = i18n::tr("Folder Path");
+                            let c2 = i18n::tr("Type");
+                            let c3 = i18n::tr("Clients");
+                            let c4 = i18n::tr("Description");
+                            ListPageState::new(&[c0, c1, c2, c3, c4], true)
+                        }
+                        "fsmgmt/sessions" => {
+                            let c0 = i18n::tr("User");
+                            let c1 = i18n::tr("Computer");
+                            let c2 = i18n::tr("Protocol");
+                            let c3 = i18n::tr("Open Files");
+                            let c4 = i18n::tr("Guest");
+                            ListPageState::new(&[c0, c1, c2, c3, c4], true)
+                        }
+                        _ => {
+                            let c0 = i18n::tr("Open File");
+                            let c1 = i18n::tr("Accessed By");
+                            let c2 = i18n::tr("Mode");
+                            let c3 = i18n::tr("Locks");
+                            ListPageState::new(&[c0, c1, c2, c3], true)
+                        }
                     };
-                    let lp = ListPageState::new(cols, true);
                     self.list_pages.insert(target_tab.to_string(), lp);
                     self.kick_shares_reload(target_tab);
                 }
@@ -978,7 +1080,6 @@ impl CompMgmtApp {
                 self.perf.sample();
                 self.last_perf_tick = Instant::now();
             }
-            NodeKind::Absent => {}
             NodeKind::Hosted => {
                 let Some(info) = snapins::app_info(snap) else {
                     return;
@@ -1001,7 +1102,7 @@ impl CompMgmtApp {
                             self.host_notices.insert(
                                 snap.to_string(),
                                 NoticeState {
-                                    text: format!("Loading {}...", info.title),
+                                    text: display_loading_text(info.title),
                                 },
                             );
                         }
@@ -1046,7 +1147,7 @@ impl CompMgmtApp {
                     cols: vec![
                         a.name.clone(),
                         a.full.clone(),
-                        a.description(),
+                        a.display_description(),
                         a.uid.to_string(),
                         a.shell.clone(),
                     ],
@@ -1059,11 +1160,13 @@ impl CompMgmtApp {
                 .map(|g| {
                     let count = g.all_members().len();
                     let members_lbl = if count == 0 {
-                        "0 members".to_string()
+                        i18n::tr("0 members").to_owned()
                     } else if count == 1 {
-                        "1 member".to_string()
-                    } else {
+                        i18n::tr("1 member").to_owned()
+                    } else if i18n::current_locale() == "en" {
                         format!("{count} members")
+                    } else {
+                        format!("{count} — {}", i18n::tr("Members"))
                     };
                     ListRow {
                         key: g.name.clone(),
@@ -1071,7 +1174,7 @@ impl CompMgmtApp {
                             g.name.clone(),
                             g.gid.to_string(),
                             members_lbl,
-                            g.description().to_string(),
+                            g.display_description(),
                         ],
                         enabled: true,
                     }
@@ -1108,7 +1211,7 @@ impl CompMgmtApp {
                 lp.set_rows(
                     vec![ListRow {
                         key: String::new(),
-                        cols: vec!["Reading shared folders...".to_string()],
+                        cols: vec![i18n::tr("Reading shared folders...").to_owned()],
                         enabled: false,
                     }],
                     false,
@@ -1131,8 +1234,7 @@ impl CompMgmtApp {
 
     fn apply_shares_snapshot(&mut self, snap: &str, sh: &SharesSnapshot) {
         let mut rows: Vec<ListRow> = Vec::new();
-        let note: String;
-        match snap {
+        let note: String = match snap {
             "fsmgmt/shares" => {
                 for x in &sh.shares {
                     rows.push(ListRow {
@@ -1141,9 +1243,9 @@ impl CompMgmtApp {
                             x.name.clone(),
                             x.path.clone(),
                             if x.is_printer {
-                                "Printer".to_string()
+                                i18n::tr("Printer").to_owned()
                             } else if x.user_share {
-                                "User SMB".to_string()
+                                i18n::tr("User SMB").to_owned()
                             } else {
                                 SHARE_TYPE.to_string()
                             },
@@ -1155,17 +1257,17 @@ impl CompMgmtApp {
                         enabled: true,
                     });
                 }
-                note = if sh.shares.is_empty() {
+                if sh.shares.is_empty() {
                     if !sh.usershares_note.is_empty() {
-                        sh.usershares_note.clone()
+                        i18n::tr_dyn(&sh.usershares_note).into_owned()
                     } else if !sh.why.is_empty() {
-                        sh.why.clone()
+                        i18n::tr_dyn(&sh.why).into_owned()
                     } else {
-                        "No shared folders are configured.".to_string()
+                        i18n::tr("No shared folders are configured.").to_owned()
                     }
                 } else {
                     String::new()
-                };
+                }
             }
             "fsmgmt/sessions" => {
                 for s in &sh.sessions {
@@ -1184,20 +1286,20 @@ impl CompMgmtApp {
                                 s.connected.clone()
                             },
                             s.open_files.to_string(),
-                            s.guest.clone(),
+                            i18n::tr_dyn(&s.guest).into_owned(),
                         ],
                         enabled: true,
                     });
                 }
-                note = if sh.sessions.is_empty() {
+                if sh.sessions.is_empty() {
                     if !sh.why.is_empty() {
-                        sh.why.clone()
+                        i18n::tr_dyn(&sh.why).into_owned()
                     } else {
-                        "No active network sessions.".to_string()
+                        i18n::tr("No active network sessions.").to_owned()
                     }
                 } else {
                     String::new()
-                };
+                }
             }
             _ => {
                 for f in &sh.open_files {
@@ -1206,23 +1308,23 @@ impl CompMgmtApp {
                         cols: vec![
                             f.path.clone(),
                             f.by.clone(),
-                            f.mode.clone(),
+                            i18n::tr_dyn(&f.mode).into_owned(),
                             f.locks.to_string(),
                         ],
                         enabled: true,
                     });
                 }
-                note = if sh.open_files.is_empty() {
+                if sh.open_files.is_empty() {
                     if !sh.why.is_empty() {
-                        sh.why.clone()
+                        i18n::tr_dyn(&sh.why).into_owned()
                     } else {
-                        "No files are currently opened over the network.".to_string()
+                        i18n::tr("No files are currently opened over the network.").to_owned()
                     }
                 } else {
                     String::new()
-                };
+                }
             }
-        }
+        };
         if rows.is_empty() && !note.is_empty() {
             rows.push(ListRow {
                 key: String::new(),
@@ -1413,11 +1515,18 @@ impl CompMgmtApp {
         if focus_mgr.owner.as_deref() == Some(snap) {
             focus_mgr.give_to_us(conn);
         }
+        let text = if i18n::current_locale() == "en" {
+            format!("{reason} Start it again, or open it in its own window.")
+        } else {
+            format!(
+                "{} — {}",
+                i18n::tr_dyn(reason),
+                i18n::tr("Restart Embedded")
+            )
+        };
         self.host_notices.insert(
             snap.to_string(),
-            NoticeState {
-                text: format!("{reason} Start it again, or open it in its own window."),
-            },
+            NoticeState { text },
         );
         self.sync_host_slots(conn);
         self.update_status_text();
@@ -1431,7 +1540,7 @@ impl CompMgmtApp {
             self.host_notices.insert(
                 snap.to_string(),
                 NoticeState {
-                    text: format!("Loading {title}..."),
+                    text: display_loading_text(&title),
                 },
             );
             self.sync_host_slots(conn);
@@ -1586,10 +1695,17 @@ impl CompMgmtApp {
             return false;
         }
         let ok = snapins::start_detached(&info.command);
+        let disp = i18n::tr_dyn(info.title);
         self.status_text = if ok {
-            format!("Opened {} in its own window.", info.title)
+            if i18n::current_locale() == "en" {
+                format!("Opened {disp} in its own window.")
+            } else {
+                format!("{} {} ({})", i18n::tr("Opened"), disp, i18n::tr("Own Window"))
+            }
+        } else if i18n::current_locale() == "en" {
+            format!("{disp} could not be started.")
         } else {
-            format!("{} could not be started.", info.title)
+            format!("{disp}: {}", i18n::tr("Unavailable"))
         };
         ok
     }
@@ -1605,9 +1721,9 @@ impl CompMgmtApp {
             })
             .unwrap_or(false);
         self.status_text = if ok {
-            "Opened Task Manager's Performance tab.".to_string()
+            i18n::tr("Opened Task Manager's Performance tab.").to_owned()
         } else {
-            "Task Manager is not installed.".to_string()
+            i18n::tr("Task Manager is not installed.").to_owned()
         };
         ok
     }
@@ -1622,9 +1738,9 @@ impl CompMgmtApp {
             })
             .unwrap_or(false);
         self.status_text = if ok {
-            "Opened Folder Sharing.".to_string()
+            i18n::tr("Opened Folder Sharing.").to_owned()
         } else {
-            "Folder Sharing is not installed.".to_string()
+            i18n::tr("Folder Sharing is not installed.").to_owned()
         };
         ok
     }
@@ -1633,9 +1749,9 @@ impl CompMgmtApp {
         if let Some(exe) = snapins::find_command("nfua-accounts") {
             let ok = snapins::start_detached(&[exe.to_string_lossy().into_owned()]);
             self.status_text = if ok {
-                "Opened User Accounts.".to_string()
+                i18n::tr("Opened User Accounts.").to_owned()
             } else {
-                "User Accounts could not be started.".to_string()
+                i18n::tr("User Accounts could not be started.").to_owned()
             };
             return ok;
         }
@@ -1650,13 +1766,13 @@ impl CompMgmtApp {
                 page.to_string(),
             ]);
             self.status_text = if ok {
-                "Opened Settings > Accounts.".to_string()
+                i18n::tr("Opened Settings > Accounts.").to_owned()
             } else {
-                "Settings could not be started.".to_string()
+                i18n::tr("Settings could not be started.").to_owned()
             };
             return ok;
         }
-        self.status_text = "User Accounts is not installed.".to_string();
+        self.status_text = i18n::tr("User Accounts is not installed.").to_owned();
         false
     }
 
@@ -1681,9 +1797,15 @@ impl CompMgmtApp {
             })
             .unwrap_or(false);
         self.status_text = if ok {
-            format!("Opened the sharing properties of {path_owned}.")
-        } else {
+            if i18n::current_locale() == "en" {
+                format!("Opened the sharing properties of {path_owned}.")
+            } else {
+                format!("{}: {path_owned}", i18n::tr("Opened Folder Sharing."))
+            }
+        } else if i18n::current_locale() == "en" {
             format!("{path_owned}: folder sharing could not start.")
+        } else {
+            format!("{path_owned}: {}", i18n::tr("Folder Sharing is not installed."))
         };
         ok
     }
@@ -1759,7 +1881,10 @@ impl CompMgmtApp {
                                     arr.iter().find_map(|it| {
                                         let txt =
                                             it.get("text").and_then(Value::as_str).unwrap_or("");
-                                        if plain_mnemonic(txt).eq_ignore_ascii_case("refresh") {
+                                        let pl = plain_mnemonic(txt);
+                                        if pl.eq_ignore_ascii_case("refresh")
+                                            || pl.eq_ignore_ascii_case(i18n::t(MsgKey::Refresh))
+                                        {
                                             it.get("id").and_then(Value::as_i64)
                                         } else {
                                             None
@@ -1773,7 +1898,6 @@ impl CompMgmtApp {
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1783,17 +1907,36 @@ impl CompMgmtApp {
             self.status_text.clear();
             return;
         };
+        let en = i18n::current_locale() == "en";
         let text = match kind {
             NodeKind::Users if snap != "lusrmgr" => {
                 if let Some(ref s) = self.users_snap {
                     if snap == "lusrmgr/users" {
-                        format!(
-                            "{} accounts ({} people), read-only",
-                            s.accounts.len(),
-                            s.people_count()
-                        )
-                    } else {
+                        if en {
+                            format!(
+                                "{} accounts ({} people), read-only",
+                                s.accounts.len(),
+                                s.people_count()
+                            )
+                        } else {
+                            format!(
+                                "{}: {} ({}: {}), {}",
+                                i18n::tr("Accounts"),
+                                s.accounts.len(),
+                                i18n::tr("People"),
+                                s.people_count(),
+                                i18n::tr("Read-only")
+                            )
+                        }
+                    } else if en {
                         format!("{} groups, read-only", s.groups.len())
+                    } else {
+                        format!(
+                            "{}: {}, {}",
+                            i18n::tr("Groups"),
+                            s.groups.len(),
+                            i18n::tr("Read-only")
+                        )
                     }
                 } else {
                     String::new()
@@ -1806,14 +1949,30 @@ impl CompMgmtApp {
                 ) =>
             {
                 if let Some(ref sh) = self.shares_snap {
-                    let (n, noun) = match snap {
-                        "fsmgmt/shares" => (sh.shares.len(), "shares"),
-                        "fsmgmt/sessions" => (sh.sessions.len(), "sessions"),
-                        _ => (sh.open_files.len(), "open files"),
+                    let mut t = if en {
+                        let (n, noun) = match snap {
+                            "fsmgmt/shares" => (sh.shares.len(), "shares"),
+                            "fsmgmt/sessions" => (sh.sessions.len(), "sessions"),
+                            _ => (sh.open_files.len(), "open files"),
+                        };
+                        format!("{n} {noun}, read-only")
+                    } else {
+                        let (n, lbl) = match snap {
+                            "fsmgmt/shares" => (sh.shares.len(), i18n::tr("Shares")),
+                            "fsmgmt/sessions" => (sh.sessions.len(), i18n::tr("Sessions")),
+                            _ => (sh.open_files.len(), i18n::tr("Open Files")),
+                        };
+                        format!("{lbl}: {n}, {}", i18n::tr("Read-only"))
                     };
-                    let mut t = format!("{n} {noun}, read-only");
                     if !sh.running {
-                        t.push_str(" - the Server service (smbd) isn't running");
+                        if en {
+                            t.push_str(" - the Server service (smbd) isn't running");
+                        } else {
+                            t.push_str(&format!(
+                                " — {}",
+                                i18n::tr("The Server service (smbd) isn't running.")
+                            ));
+                        }
                     }
                     t
                 } else {
@@ -1823,7 +1982,16 @@ impl CompMgmtApp {
             NodeKind::Hosted => {
                 if let Some(h) = self.hosts.get(snap) {
                     if h.state == HostState::Ready {
-                        format!("{} (process {})", h.title, h.pid())
+                        if en {
+                            format!("{} (process {})", h.title, h.pid())
+                        } else {
+                            format!(
+                                "{} ({} {})",
+                                i18n::tr_dyn(&h.title),
+                                i18n::tr("Process"),
+                                h.pid()
+                            )
+                        }
                     } else {
                         String::new()
                     }
@@ -1864,11 +2032,13 @@ impl CompMgmtApp {
             }
             if let Some(sub) = it.get("sub").and_then(Value::as_array) {
                 let sub_items = Self::convert_host_menu_items(sub, snap, &[]);
-                out.push(MenuItem::submenu(label, sub_items));
+                out.push(MenuItem::submenu(i18n::tr_dyn(&label), sub_items));
             } else {
                 let id = it.get("id").and_then(Value::as_i64).unwrap_or(0);
                 let on = it.get("on").and_then(Value::as_bool).unwrap_or(true);
-                let mut mi = MenuItem::action(format!("host:{snap}:{id}"), label).with_enabled(on);
+                let mut mi =
+                    MenuItem::action(format!("host:{snap}:{id}"), i18n::tr_dyn(&label))
+                        .with_enabled(on);
                 if let Some(sc) = it
                     .get("key")
                     .and_then(Value::as_str)
@@ -1893,8 +2063,11 @@ impl CompMgmtApp {
 
     pub fn build_action_menu(&self) -> Vec<MenuItem> {
         let (snap, _) = Self::split_key(&self.current_key);
+        let help_lbl = i18n::tr("Help Topics");
+        let refresh_lbl = i18n::t(MsgKey::Refresh);
+        let props_lbl = i18n::t(MsgKey::Properties);
         let Some(kind) = snapins::effective_kind(snap) else {
-            return vec![MenuItem::action("help", "Help Topics")];
+            return vec![MenuItem::action("help", help_lbl)];
         };
         if kind == NodeKind::Hosted {
             if let Some(host) = self.current_host() {
@@ -1915,53 +2088,53 @@ impl CompMgmtApp {
             if let Some(info) = snapins::app_info(snap) {
                 let enabled = !matches!(info.state, "missing" | "not_installed");
                 return vec![
-                    MenuItem::action(format!("open:{snap}"), format!("Open {}", info.title))
+                    MenuItem::action(format!("open:{snap}"), display_open_tool_text(info.title))
                         .with_enabled(enabled),
                     MenuItem::Separator,
-                    MenuItem::action("help", "Help Topics"),
+                    MenuItem::action("help", help_lbl),
                 ];
             }
         }
         match kind {
             NodeKind::Folder => vec![
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("refresh", refresh_lbl).with_shortcut("F5"),
                 MenuItem::Separator,
-                MenuItem::action("help", "Help Topics"),
+                MenuItem::action("help", help_lbl),
             ],
             NodeKind::Users => vec![
-                MenuItem::action("manage_accounts", "Manage Accounts"),
+                MenuItem::action("manage_accounts", i18n::tr("Manage Accounts")),
                 MenuItem::Separator,
-                MenuItem::action("properties", "Properties")
+                MenuItem::action("properties", props_lbl)
                     .with_shortcut("Alt+Enter")
                     .with_enabled(self.current_account().is_some()),
                 MenuItem::Separator,
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("refresh", refresh_lbl).with_shortcut("F5"),
                 MenuItem::Separator,
-                MenuItem::action("help", "Help Topics"),
+                MenuItem::action("help", help_lbl),
             ],
             NodeKind::Shares => {
                 let installed = snapins::sharing_installed();
                 vec![
-                    MenuItem::action("properties", "Properties")
+                    MenuItem::action("properties", props_lbl)
                         .with_shortcut("Alt+Enter")
                         .with_enabled(self.current_account().is_some()),
                     MenuItem::Separator,
-                    MenuItem::action("sharing_advanced", "Manage Sharing...")
+                    MenuItem::action("sharing_advanced", i18n::tr("Manage Sharing..."))
                         .with_enabled(installed),
                     MenuItem::Separator,
-                    MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                    MenuItem::action("refresh", refresh_lbl).with_shortcut("F5"),
                     MenuItem::Separator,
-                    MenuItem::action("help", "Help Topics"),
+                    MenuItem::action("help", help_lbl),
                 ]
             }
             NodeKind::Perf => vec![
-                MenuItem::action("open_taskmgr", "Open Task Manager"),
+                MenuItem::action("open_taskmgr", i18n::tr("Open Task Manager")),
                 MenuItem::Separator,
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("refresh", refresh_lbl).with_shortcut("F5"),
                 MenuItem::Separator,
-                MenuItem::action("help", "Help Topics"),
+                MenuItem::action("help", help_lbl),
             ],
-            _ => vec![MenuItem::action("help", "Help Topics")],
+            _ => vec![MenuItem::action("help", help_lbl)],
         }
     }
 
@@ -1981,32 +2154,32 @@ impl CompMgmtApp {
                         }
                     }
                 }
-                items.push(MenuItem::action("exit", "Exit"));
+                items.push(MenuItem::action("exit", i18n::tr("Exit")));
                 items
             }
             1 => self.build_action_menu(),
             2 => {
                 // View
                 let mut items = vec![
-                    MenuItem::action("customize", "Customize..."),
+                    MenuItem::action("customize", i18n::tr("Customize...")),
                     MenuItem::submenu(
-                        "Theme",
+                        i18n::tr("Theme"),
                         vec![
-                            MenuItem::action("theme:follow", "Follow the shell").with_mark(
+                            MenuItem::action("theme:follow", i18n::tr("Follow the shell")).with_mark(
                                 if self.settings.theme == "follow" {
                                     MenuMark::Radio
                                 } else {
                                     MenuMark::None
                                 },
                             ),
-                            MenuItem::action("theme:dark", "Dark").with_mark(
+                            MenuItem::action("theme:dark", i18n::t(MsgKey::Dark)).with_mark(
                                 if self.settings.theme == "dark" {
                                     MenuMark::Radio
                                 } else {
                                     MenuMark::None
                                 },
                             ),
-                            MenuItem::action("theme:light", "Light").with_mark(
+                            MenuItem::action("theme:light", i18n::t(MsgKey::Light)).with_mark(
                                 if self.settings.theme == "light" {
                                     MenuMark::Radio
                                 } else {
@@ -2029,7 +2202,7 @@ impl CompMgmtApp {
             }
             _ => {
                 // Help
-                let mut items = vec![MenuItem::action("help", "Help Topics")];
+                let mut items = vec![MenuItem::action("help", i18n::tr("Help Topics"))];
                 if let Some(h) = host {
                     if let Some(hitems) = Self::snap_menu_items(h, "Help") {
                         let conv = Self::convert_host_menu_items(hitems, snap, &[]);
@@ -2040,7 +2213,7 @@ impl CompMgmtApp {
                     }
                 }
                 items.push(MenuItem::Separator);
-                items.push(MenuItem::action("about", "About Computer Management"));
+                items.push(MenuItem::action("about", i18n::tr("About Computer Management")));
                 items
             }
         }
@@ -2048,26 +2221,26 @@ impl CompMgmtApp {
 
     pub fn build_quick_menu(&self) -> Vec<MenuItem> {
         let mut items = vec![
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
             MenuItem::Separator,
             MenuItem::submenu(
-                "Theme",
+                i18n::tr("Theme"),
                 vec![
-                    MenuItem::action("theme:follow", "Follow the shell").with_mark(
+                    MenuItem::action("theme:follow", i18n::tr("Follow the shell")).with_mark(
                         if self.settings.theme == "follow" {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
                         },
                     ),
-                    MenuItem::action("theme:dark", "Dark").with_mark(
+                    MenuItem::action("theme:dark", i18n::t(MsgKey::Dark)).with_mark(
                         if self.settings.theme == "dark" {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
                         },
                     ),
-                    MenuItem::action("theme:light", "Light").with_mark(
+                    MenuItem::action("theme:light", i18n::t(MsgKey::Light)).with_mark(
                         if self.settings.theme == "light" {
                             MenuMark::Radio
                         } else {
@@ -2076,17 +2249,17 @@ impl CompMgmtApp {
                     ),
                 ],
             ),
-            MenuItem::action("customize", "Customize View..."),
+            MenuItem::action("customize", i18n::tr("Customize View...")),
         ];
         if self.current_host().is_some() {
             items.push(MenuItem::Separator);
-            items.push(MenuItem::submenu("File", self.build_menubar_menu(0)));
-            items.push(MenuItem::submenu("Action", self.build_menubar_menu(1)));
-            items.push(MenuItem::submenu("View", self.build_menubar_menu(2)));
+            items.push(MenuItem::submenu(i18n::tr("File"), self.build_menubar_menu(0)));
+            items.push(MenuItem::submenu(i18n::tr("Action"), self.build_menubar_menu(1)));
+            items.push(MenuItem::submenu(i18n::t(MsgKey::View), self.build_menubar_menu(2)));
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("about", "About Computer Management"));
-        items.push(MenuItem::action("exit", "Exit"));
+        items.push(MenuItem::action("about", i18n::tr("About Computer Management")));
+        items.push(MenuItem::action("exit", i18n::tr("Exit")));
         items
     }
 
@@ -2176,7 +2349,9 @@ impl CompMgmtApp {
             .into_iter()
             .find(|r| r.key == self.current_key)
             .map(|r| r.text)
-            .or_else(|| snapins::node_by_id(snap).map(|n| n.name.to_string()));
+            .or_else(|| {
+                snapins::node_by_id(snap).map(|n| i18n::tr_dyn(n.name).into_owned())
+            });
         let mut hosted = Map::new();
         for (k, h) in &self.hosts {
             hosted.insert(k.clone(), h.status_json(win_origin));
@@ -2236,6 +2411,7 @@ impl CompMgmtApp {
         );
         st.insert("theme_which".into(), json!("apps"));
         st.insert("theme_setting".into(), json!(self.settings.theme));
+        st.insert("ui_style".into(), json!(self.pal.ui_style.as_str()));
         st.insert("has_light".into(), json!(true));
         st
     }
@@ -2250,6 +2426,7 @@ impl CompMgmtApp {
             "lusrmgr" | "lusrmgr/users" | "lusrmgr/groups" => "lusrmgr",
             "perfmon" => "perfmon",
             "devmgmt" => "devmgmt",
+            "msinfo" => "msinfo",
             "diskmgmt" => "diskmgmt",
             "services" => "services",
             _ => "",
@@ -2289,8 +2466,23 @@ impl CompMgmtApp {
 
         let show_sidebar = self.settings.console_tree;
         let sb_w = if show_sidebar {
-            self.px(self.sidebar_w_logical)
-                .clamp(self.px(180), (w / 3).max(self.px(180)))
+            let max_nav_w = NAV_ENTRIES
+                .iter()
+                .map(|e| {
+                    let lbl = i18n::tr_dyn(e.label);
+                    text.measure_width(lbl.as_ref(), 12.0, self.scale, FontRole::UiBold)
+                })
+                .max()
+                .unwrap_or(0);
+            let hdr_w = text.measure_width(
+                i18n::tr("System Management"),
+                12.5,
+                self.scale,
+                FontRole::UiBold,
+            );
+            let needed = (max_nav_w + self.px(66)).max(hdr_w + self.px(74));
+            let base = self.px(self.sidebar_w_logical).max(needed);
+            base.clamp(self.px(180), ((w * 38) / 100).max(self.px(180)))
         } else {
             0
         };
@@ -2318,6 +2510,7 @@ impl CompMgmtApp {
         let scale = self.scale;
         let r = self.sidebar_rect;
         let line_px = self.px(1).max(1);
+        let sharp = pal.ui_style == UiStyle::Classic;
 
         surf.fill_rect(r.x, r.y, r.w, r.h, pal.sidebar);
 
@@ -2329,7 +2522,12 @@ impl CompMgmtApp {
         surf.draw_nfua_logo_3x3(logo_x, logo_y, logo_sz);
 
         let menu_sz = self.px(22);
-        let menu_r = Rect::new(r.x + r.w - self.px(8) - menu_sz, r.y + self.px(3), menu_sz, self.px(20));
+        let menu_r = Rect::new(
+            r.x + r.w - self.px(8) - menu_sz,
+            r.y + self.px(3),
+            menu_sz,
+            self.px(20),
+        );
         self.menu_anchor_rect = menu_r;
         if self.is_hovered(&HitAction::MenuButton) {
             draw_modern::fill_rounded_rect(
@@ -2338,7 +2536,7 @@ impl CompMgmtApp {
                 menu_r.y,
                 menu_r.w,
                 menu_r.h,
-                self.px(5),
+                pal.rad(6, menu_r.w, menu_r.h, scale),
                 pal.nav_hover,
             );
         }
@@ -2351,12 +2549,13 @@ impl CompMgmtApp {
         );
         self.hit_targets.push((HitAction::MenuButton, menu_r));
 
+        let sys_mgmt_lbl = i18n::tr("System Management");
         surf.draw_text(
             text,
             logo_x + logo_sz + self.px(8),
             r.y + self.px(18),
             menu_r.x - self.px(4),
-            "System Management",
+            sys_mgmt_lbl,
             12.5,
             scale,
             FontRole::UiBold,
@@ -2390,7 +2589,7 @@ impl CompMgmtApp {
                     br.y,
                     br.w,
                     br.h,
-                    self.px(5),
+                    pal.rad(6, br.w, br.h, scale),
                     pal.nav_hover,
                 );
             }
@@ -2417,15 +2616,17 @@ impl CompMgmtApp {
                 pill_y,
                 pill_w,
                 pill_h,
+                pal.pill_rad(pill_w, pill_h, scale),
                 pal.pill_bg,
                 Some((pal.hairline, line_px)),
             );
-            draw_modern::draw_dot(
+            draw_modern::draw_dot_styled(
                 surf,
                 pill_x + self.px(9),
                 pill_y + pill_h / 2,
                 (2.5 * scale).max(2.0),
                 pal.green,
+                sharp,
             );
             surf.draw_text(
                 text,
@@ -2443,30 +2644,56 @@ impl CompMgmtApp {
         let header_bottom = r.y + self.px(54);
         surf.fill_rect(r.x, header_bottom, r.w, line_px, pal.divider);
 
-        // --- Sidebar Footer (Theme toggle + About) ---
+        // --- Sidebar Footer bounds ---
         let footer_h = self.px(42);
         let footer_y = r.y + r.h - footer_h;
 
-        // --- Scrollable Grouped Nav Items ---
-        let list_top = header_bottom + self.px(8);
-        let list_bottom = (footer_y - self.px(6)).max(list_top + self.px(40));
+        // --- Elevated Left Navigation Tree Card ---
+        let card_mx = self.px(8);
+        let card_mt = self.px(8);
+        let card_mb = self.px(8);
+        let nav_card = Rect::new(
+            r.x + card_mx,
+            header_bottom + card_mt,
+            (r.w - card_mx * 2).max(self.px(100)),
+            (footer_y - header_bottom - card_mt - card_mb).max(self.px(64)),
+        );
+        let card_r = pal.card_rad(nav_card.w, nav_card.h, scale);
+        pal.draw_elevated_card(
+            surf,
+            nav_card.x,
+            nav_card.y,
+            nav_card.w,
+            nav_card.h,
+            pal.tok.r_card,
+            scale,
+            pal.card,
+            pal.hairline,
+        );
+
+        let card_hdr_h = self.px(28);
+        let list_top = nav_card.y + card_hdr_h + self.px(4);
+        let list_bottom = (nav_card.y + nav_card.h - self.px(6)).max(list_top + self.px(32));
         let view_h = list_bottom - list_top;
 
         let active_nav = self.active_nav_id();
-        let pad_x = self.px(10);
-        let item_w = (r.w - pad_x * 2).max(self.px(80));
-        let item_h = self.px(31);
+        let pad_x = self.px(8);
+        let item_w = (nav_card.w - pad_x * 2).max(self.px(80));
+        let item_h = self.px(30);
         let item_gap = self.px(2);
-        let sec_h = self.px(22);
-        let sec_gap = self.px(8);
+        let sec_h = self.px(20);
+        let sec_gap = self.px(6);
         let ic_sz = self.px(16).max(12) as u32;
-        let rx = self.px(6);
+        let rx = pal.rad(8, item_w, item_h, scale);
 
         // Precompute total height to clamp sidebar_scroll
         let mut total_h = 0;
-        for entry in NAV_ENTRIES {
+        for (idx, entry) in NAV_ENTRIES.iter().enumerate() {
             if entry.section.is_some() {
-                total_h += sec_gap + sec_h;
+                if idx > 0 {
+                    total_h += sec_gap;
+                }
+                total_h += sec_h;
             }
             total_h += item_h + item_gap;
         }
@@ -2475,28 +2702,38 @@ impl CompMgmtApp {
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_s);
 
         let mut cy = list_top - self.sidebar_scroll;
-        for entry in NAV_ENTRIES {
-            if let Some(sec_label) = entry.section {
-                cy += sec_gap;
-                if cy + sec_h > list_top && cy < list_bottom {
+        for (idx, entry) in NAV_ENTRIES.iter().enumerate() {
+            if let Some(sec_raw) = entry.section {
+                if idx > 0 {
+                    cy += sec_gap;
+                }
+                if cy >= list_top && cy + sec_h <= list_bottom {
+                    let sec_label = display_nav_section(sec_raw);
+                    let sx = nav_card.x + pad_x + self.px(6);
+                    let sw = text.measure_width(&sec_label, 9.5, scale, FontRole::UiBold);
                     surf.draw_text(
                         text,
-                        r.x + pad_x + self.px(8),
-                        cy + self.px(15),
-                        r.x + r.w - pad_x,
-                        sec_label,
-                        10.0,
+                        sx,
+                        cy + self.px(13),
+                        nav_card.x + nav_card.w - pad_x,
+                        &sec_label,
+                        9.5,
                         scale,
                         FontRole::UiBold,
                         pal.text_muted,
                     );
+                    let rule_x = sx + sw + self.px(8);
+                    let rule_w = nav_card.x + nav_card.w - pad_x - self.px(4) - rule_x;
+                    if rule_w > self.px(10) {
+                        surf.fill_rect(rule_x, cy + self.px(9), rule_w, line_px, pal.divider);
+                    }
                 }
                 cy += sec_h;
             }
 
-            let ir = Rect::new(r.x + pad_x, cy, item_w, item_h);
+            let ir = Rect::new(nav_card.x + pad_x, cy, item_w, item_h);
             let act = HitAction::SidebarItem(entry.id.to_string());
-            if ir.y + ir.h > list_top && ir.y < list_bottom {
+            if ir.y >= list_top - self.px(2) && ir.y + ir.h <= list_bottom + self.px(2) {
                 let is_active = active_nav == entry.id;
                 let is_hov = self.is_hovered(&act);
                 let greyed = entry.id != "compmgmt"
@@ -2507,29 +2744,28 @@ impl CompMgmtApp {
 
                 if is_active {
                     draw_modern::fill_rounded_rect(surf, ir.x, ir.y, ir.w, ir.h, rx, pal.nav_active);
-                    if pal.light {
-                        draw_modern::stroke_rounded_rect(
-                            surf,
-                            ir.x,
-                            ir.y,
-                            ir.w,
-                            ir.h,
-                            rx,
-                            line_px,
-                            pal.hairline,
-                        );
-                    }
-                    // Vibrant 3px left accent indicator bar
-                    let bar_w = self.px(3).max(3);
-                    let bar_h = self.px(16).min(ir.h - self.px(8));
+                    draw_modern::stroke_rounded_rect(
+                        surf,
+                        ir.x,
+                        ir.y,
+                        ir.w,
+                        ir.h,
+                        rx,
+                        line_px,
+                        pal.accent_border,
+                    );
+                    // Signature NFUA 5.0 3-4px left accent indicator bar
+                    let bar_w = self.px(pal.tok.accent_bar_w).max(3);
+                    let bar_h = self.px(17).min(ir.h - self.px(8));
                     let bar_y = ir.y + (ir.h - bar_h) / 2;
+                    let bar_r = if sharp { 0 } else { bar_w / 2 };
                     draw_modern::fill_rounded_rect(
                         surf,
-                        ir.x + self.px(2),
+                        ir.x + self.px(3),
                         bar_y,
                         bar_w,
                         bar_h,
-                        bar_w / 2,
+                        bar_r,
                         pal.accent,
                     );
                 } else if is_hov {
@@ -2543,29 +2779,34 @@ impl CompMgmtApp {
 
                 let fg = if greyed && !is_active {
                     pal.disabled_text
-                } else if is_active {
-                    pal.text
                 } else {
-                    pal.tree_text
+                    pal.text
                 };
                 let role = if is_active {
                     FontRole::UiBold
                 } else {
                     FontRole::UiRegular
                 };
+                let entry_lbl = i18n::tr_dyn(entry.label);
                 surf.draw_text(
                     text,
-                    ix + ic_sz as i32 + self.px(9),
+                    ix + ic_sz as i32 + self.px(8),
                     ir.y + (ir.h + self.px(9)) / 2,
                     ir.x + ir.w - self.px(8),
-                    entry.label,
+                    entry_lbl.as_ref(),
                     12.0,
                     scale,
                     role,
                     fg,
                 );
 
-                // Clamp clickable rect to visible list area
+                let vis_top = ir.y.max(list_top);
+                let vis_bot = (ir.y + ir.h).min(list_bottom);
+                if vis_bot > vis_top {
+                    self.hit_targets
+                        .push((act, Rect::new(ir.x, vis_top, ir.w, vis_bot - vis_top)));
+                }
+            } else if ir.y + ir.h > list_top && ir.y < list_bottom {
                 let vis_top = ir.y.max(list_top);
                 let vis_bot = (ir.y + ir.h).min(list_bottom);
                 if vis_bot > vis_top {
@@ -2580,10 +2821,10 @@ impl CompMgmtApp {
             let bar_w = self.px(6).max(4);
             let min_hit_w = (14.0 * self.scale).round() as i32;
             if let Some(sb) = VScrollbar::compute(
-                r.x + r.w - bar_w - self.px(3),
-                list_top + self.px(4),
+                nav_card.x + nav_card.w - bar_w - self.px(3),
+                list_top + self.px(2),
                 bar_w,
-                (view_h - self.px(8)).max(1),
+                (view_h - self.px(4)).max(1),
                 view_h,
                 total_h,
                 self.sidebar_scroll,
@@ -2599,17 +2840,101 @@ impl CompMgmtApp {
                     sb.thumb_y,
                     sb.track_w,
                     sb.thumb_h,
-                    sb.track_w / 2,
+                    pal.pill_rad(sb.track_w, sb.thumb_h, scale),
                     self.scroll_thumb_color(active),
                 );
             }
         }
 
-        // Paint Footer over bottom edge (cleanly clips any scrolled nav items)
+        // Elevated Console Tree card header strip + count badge (painted cleanly over top edge)
+        let hdr_fill_h = (card_hdr_h + card_r).min(nav_card.h - line_px);
+        draw_modern::fill_rounded_rect(
+            surf,
+            nav_card.x + line_px,
+            nav_card.y + line_px,
+            (nav_card.w - 2 * line_px).max(1),
+            hdr_fill_h.max(1),
+            (card_r - line_px).max(0),
+            pal.table_head,
+        );
+        let below_hdr_y = nav_card.y + card_hdr_h;
+        let restore_h = (nav_card.y + line_px + hdr_fill_h - below_hdr_y).max(0);
+        if restore_h > 0 {
+            surf.fill_rect(
+                nav_card.x + line_px,
+                below_hdr_y,
+                (nav_card.w - 2 * line_px).max(1),
+                restore_h.min(self.px(4)),
+                pal.card,
+            );
+        }
+        surf.fill_rect(
+            nav_card.x + line_px,
+            nav_card.y + card_hdr_h - line_px,
+            (nav_card.w - 2 * line_px).max(1),
+            line_px,
+            pal.hairline,
+        );
+        let hdr_lbl = i18n::tr("CONSOLE TREE");
+        let cnt_lbl = format!("{}", NAV_ENTRIES.len());
+        let cnt_w = text.measure_width(&cnt_lbl, 9.5, scale, FontRole::UiBold) + self.px(12);
+        let cnt_h = self.px(16);
+        let cnt_x = nav_card.x + nav_card.w - self.px(10) - cnt_w;
+        let cnt_y = nav_card.y + (card_hdr_h - cnt_h) / 2;
+        surf.draw_text(
+            text,
+            nav_card.x + self.px(12),
+            nav_card.y + (card_hdr_h + self.px(8)) / 2,
+            cnt_x - self.px(6),
+            hdr_lbl,
+            9.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_muted,
+        );
+        draw_modern::draw_pill(
+            surf,
+            cnt_x,
+            cnt_y,
+            cnt_w,
+            cnt_h,
+            pal.pill_rad(cnt_w, cnt_h, scale),
+            pal.card,
+            Some((pal.hairline, line_px)),
+        );
+        let ctw = text.measure_width(&cnt_lbl, 9.5, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            cnt_x + (cnt_w - ctw) / 2,
+            cnt_y + (cnt_h + self.px(7)) / 2,
+            cnt_x + cnt_w,
+            &cnt_lbl,
+            9.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+        // Re-stroke card border crisply
+        draw_modern::stroke_rounded_rect(
+            surf,
+            nav_card.x,
+            nav_card.y,
+            nav_card.w,
+            nav_card.h,
+            card_r,
+            line_px,
+            pal.hairline,
+        );
+
+        // Paint Footer over bottom edge (cleanly frames below elevated Console Tree card)
         surf.fill_rect(r.x, footer_y, r.w, footer_h, pal.sidebar);
         surf.fill_rect(r.x, footer_y, r.w, line_px, pal.divider);
 
-        let theme_lbl = if pal.light { "Dark Mode" } else { "Light Mode" };
+        let theme_lbl = if pal.light {
+            i18n::tr("Dark Mode")
+        } else {
+            i18n::tr("Light Mode")
+        };
         let btn_h = self.px(26);
         let btn_y = footer_y + (footer_h - btn_h) / 2;
         let about_w = self.px(28);
@@ -2626,16 +2951,16 @@ impl CompMgmtApp {
         } else {
             pal.card
         };
-        draw_modern::draw_card(
+        pal.draw_elevated_card(
             surf,
             theme_r.x,
             theme_r.y,
             theme_r.w,
             theme_r.h,
-            self.px(6),
+            pal.tok.r_tile,
+            scale,
             th_bg,
             pal.hairline,
-            line_px,
         );
         let tw = text.measure_width(theme_lbl, 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
@@ -2656,16 +2981,16 @@ impl CompMgmtApp {
         } else {
             pal.card
         };
-        draw_modern::draw_card(
+        pal.draw_elevated_card(
             surf,
             about_r.x,
             about_r.y,
             about_r.w,
             about_r.h,
-            self.px(6),
+            pal.tok.r_tile,
+            scale,
             ab_bg,
             pal.hairline,
-            line_px,
         );
         let qw = text.measure_width("?", 12.0, scale, FontRole::UiBold);
         surf.draw_text(
@@ -2721,7 +3046,7 @@ impl CompMgmtApp {
                         br.y,
                         br.w,
                         br.h,
-                        self.px(5),
+                        pal.rad(6, br.w, br.h, self.scale),
                         pal.nav_hover,
                     );
                 }
@@ -2774,15 +3099,33 @@ impl CompMgmtApp {
         let line_px = self.px(1).max(1);
         let hdr_h = self.px(46);
 
-        surf.fill_rect(r.x, r.y, r.w, hdr_h, pal.card);
+        surf.fill_rect(r.x, r.y, r.w, hdr_h, pal.table_head);
         surf.fill_rect(r.x, r.y + hdr_h - line_px, r.w, line_px, pal.hairline);
 
         let icon_name = snapins::node_by_id(snap).map(|n| n.icon).unwrap_or("folder");
-        let ic_sz = self.px(20).max(14) as u32;
+        let tile_sz = self.px(28);
+        let tile_x = r.x + self.px(14);
+        let tile_y = r.y + (hdr_h - tile_sz) / 2;
+        draw_modern::draw_card(
+            surf,
+            tile_x,
+            tile_y,
+            tile_sz,
+            tile_sz,
+            pal.tile_rad(tile_sz, tile_sz, scale),
+            pal.accent_soft,
+            pal.accent_border,
+            line_px,
+        );
+        let ic_sz = self.px(18).max(14) as u32;
         let pix = icons.get(icon_name, ic_sz, &pal, false);
-        surf.blit_icon(r.x + self.px(16), r.y + (hdr_h - ic_sz as i32) / 2, pix);
+        surf.blit_icon(
+            tile_x + (tile_sz - ic_sz as i32) / 2,
+            tile_y + (tile_sz - ic_sz as i32) / 2,
+            pix,
+        );
 
-        let (title, pid, dyn_items) = self
+        let (raw_title, pid, dyn_items) = self
             .hosts
             .get(snap)
             .map(|h| {
@@ -2794,9 +3137,12 @@ impl CompMgmtApp {
                             && !i.get("sep").and_then(Value::as_bool).unwrap_or(false)
                     })
                     .map(|i| {
+                        let raw_lbl = plain_mnemonic(
+                            i.get("text").and_then(Value::as_str).unwrap_or(""),
+                        );
                         (
                             i.get("id").and_then(Value::as_i64).unwrap_or(0),
-                            plain_mnemonic(i.get("text").and_then(Value::as_str).unwrap_or("")),
+                            i18n::tr_dyn(&raw_lbl).into_owned(),
                             i.get("icon")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
@@ -2808,8 +3154,9 @@ impl CompMgmtApp {
                 (h.title.clone(), h.pid(), items)
             })
             .unwrap_or_else(|| (snap.to_string(), 0, Vec::new()));
+        let title = i18n::tr_dyn(&raw_title).into_owned();
 
-        let tx = r.x + self.px(16) + ic_sz as i32 + self.px(10);
+        let tx = tile_x + tile_sz + self.px(10);
         let tw = text.measure_width(&title, 14.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
@@ -2824,13 +3171,26 @@ impl CompMgmtApp {
         );
 
         // Status pill
-        let badge_txt = format!("Embedded · PID {pid}");
-        let bw = text.measure_width(&badge_txt, 10.5, scale, FontRole::UiRegular) + self.px(16);
+        let badge_txt = if i18n::current_locale() == "en" {
+            format!("Embedded · PID {pid}")
+        } else {
+            format!("{} · PID {pid}", i18n::tr("Embedded Snap-In"))
+        };
+        let bw = text.measure_width(&badge_txt, 10.5, scale, FontRole::UiBold) + self.px(16);
         let bh = self.px(20);
         let bx = tx + tw + self.px(10);
         let by = r.y + (hdr_h - bh) / 2;
         if bx + bw < r.x + r.w - self.px(120) {
-            draw_modern::draw_pill(surf, bx, by, bw, bh, pal.badge_ok_bg, None);
+            draw_modern::draw_pill(
+                surf,
+                bx,
+                by,
+                bw,
+                bh,
+                pal.pill_rad(bw, bh, scale),
+                pal.badge_ok_bg,
+                None,
+            );
             surf.draw_text(
                 text,
                 bx + self.px(8),
@@ -2839,7 +3199,7 @@ impl CompMgmtApp {
                 &badge_txt,
                 10.5,
                 scale,
-                FontRole::UiRegular,
+                FontRole::UiBold,
                 pal.badge_ok_fg,
             );
         }
@@ -2867,16 +3227,20 @@ impl CompMgmtApp {
             } else {
                 pal.button
             };
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 br.x,
                 br.y,
                 br.w,
                 br.h,
-                self.px(6),
+                pal.tok.r_tile,
+                scale,
                 bg,
-                pal.hairline,
-                line_px,
+                if enabled && self.is_hovered(&act) {
+                    pal.border_strong
+                } else {
+                    pal.hairline
+                },
             );
             let mut lx = br.x + self.px(9);
             if let Some(pix) = icons.decode_b64(&icon_b64, dyn_ic) {
@@ -2902,6 +3266,74 @@ impl CompMgmtApp {
 
         self.embed_rect = Rect::new(r.x, r.y + hdr_h, r.w, (r.h - hdr_h).max(1));
         self.content_max_scroll = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_section_header(
+        &self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        x: i32,
+        y: i32,
+        w: i32,
+        title: &str,
+        count: Option<usize>,
+    ) -> i32 {
+        let pal = self.pal;
+        let scale = self.scale;
+        let line_px = self.px(1).max(1);
+        let h = self.px(26);
+
+        surf.draw_text(
+            text,
+            x,
+            y + self.px(16),
+            x + w,
+            title,
+            13.0,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        let stw = text.measure_width(title, 13.0, scale, FontRole::UiBold);
+        let mut rule_x = x + stw + self.px(10);
+
+        if let Some(n) = count {
+            let cnt_lbl = format!("{n}");
+            let btw = text.measure_width(&cnt_lbl, 10.0, scale, FontRole::UiBold);
+            let cw = btw + self.px(14);
+            let ch = self.px(18);
+            let cx = x + stw + self.px(8);
+            let cy = y + self.px(2);
+            draw_modern::draw_pill(
+                surf,
+                cx,
+                cy,
+                cw,
+                ch,
+                pal.pill_rad(cw, ch, scale),
+                pal.pill_bg,
+                Some((pal.hairline, line_px)),
+            );
+            surf.draw_text(
+                text,
+                cx + (cw - btw) / 2,
+                cy + (ch + self.px(7)) / 2,
+                cx + cw,
+                &cnt_lbl,
+                10.0,
+                scale,
+                FontRole::UiBold,
+                pal.text_dim,
+            );
+            rule_x = cx + cw + self.px(10);
+        }
+
+        let rule_w = x + w - rule_x;
+        if rule_w > self.px(20) {
+            surf.fill_rect(rule_x, y + self.px(11), rule_w, line_px, pal.divider);
+        }
+        y + h
     }
 
     // -------------------------------------------------------------------------
@@ -2936,8 +3368,8 @@ impl CompMgmtApp {
         let snap_h = self.px(82);
         let rows_count = filtered_tools.len().div_ceil(cols);
 
-        // 1. Page Title + Subtitle + Category filter pills
-        let (heading, subtitle) = match filter_snap {
+        // 1. Page Title + Subtitle
+        let (heading_raw, subtitle_raw) = match filter_snap {
             "systemtools" => (
                 "System Tools",
                 "Scheduling, event logs, shared folders, accounts, performance, and devices.",
@@ -2952,21 +3384,28 @@ impl CompMgmtApp {
                 "Monitor live system health and launch native NFUA administration tools.",
             ),
         };
+        let heading = i18n::tr(heading_raw);
+        let subtitle = i18n::tr(subtitle_raw);
         let sub_line_h = ((12.0 * 1.4) * scale).round() as i32;
         let sub_lines =
-            if text.measure_width(subtitle, 12.0, scale, FontRole::UiRegular) > inner_w { 2 } else { 1 };
+            if text.measure_width(subtitle, 12.0, scale, FontRole::UiRegular) > inner_w {
+                2
+            } else {
+                1
+            };
         let snap_cols = if inner_w >= self.px(480) { 3 } else { 1 };
 
         // Compute total scrollable height
-        let header_block_h = self.px(56) + (sub_lines - 1) * sub_line_h;
+        let header_block_h = self.px(52) + (sub_lines - 1) * sub_line_h;
+        let snap_sec_h = self.px(26);
         let snap_strip_h = snapshot_strip_h(snap_cols, snap_h, self.px(20), self.px(32));
-        let sec_hdr_h = self.px(30);
+        let sec_hdr_h = self.px(28);
         let grid_h = if rows_count > 0 {
             (rows_count as i32) * card_h + ((rows_count as i32) - 1) * card_gap
         } else {
             0
         };
-        let total_h = pad_y + header_block_h + snap_strip_h + sec_hdr_h + grid_h + pad_y;
+        let total_h = pad_y + header_block_h + snap_sec_h + snap_strip_h + sec_hdr_h + grid_h + pad_y;
         self.content_max_scroll = (total_h - r.h).max(0);
         self.content_scroll = self.content_scroll.clamp(0, self.content_max_scroll);
 
@@ -2998,10 +3437,25 @@ impl CompMgmtApp {
         );
         cy += header_block_h;
 
-        // 2. Live System Snapshot Strip (3 sleek metric cards)
+        // 2. Live System Snapshot Strip (section header + 3 sleek elevated cards)
+        if cy + snap_sec_h > r.y && cy < r.y + r.h {
+            let sec_snap_title = i18n::tr("System Snapshot");
+            self.draw_section_header(
+                surf,
+                text,
+                x0,
+                cy,
+                inner_w,
+                sec_snap_title,
+                None,
+            );
+        }
+        cy += snap_sec_h;
+
         let snap_gap = self.px(12);
         let snap_card_w = (inner_w - snap_gap * (snap_cols - 1)) / snap_cols;
 
+        let en = i18n::current_locale() == "en";
         let cpu_val = self.perf.cpu_pct.unwrap_or(0.0);
         let cpu_text = self
             .perf
@@ -3011,46 +3465,79 @@ impl CompMgmtApp {
         let cpu_sub = self
             .perf
             .procs
-            .map(|p| format!("{} processes", perf::fmt_thousands(p as u64)))
-            .unwrap_or_else(|| "Sampling...".to_string());
+            .map(|p| {
+                let n = perf::fmt_thousands(p as u64);
+                if en {
+                    format!("{n} processes")
+                } else {
+                    format!("{n} {}", i18n::tr("Processes").to_lowercase())
+                }
+            })
+            .unwrap_or_else(|| i18n::tr("Sampling...").to_owned());
 
         let mem_val = self.perf.mem_pct.unwrap_or(0.0);
         let (mem_text, mem_sub) = if let Some((used, tot)) = self.perf.mem_used_gb() {
             let free = (tot - used).max(0.0);
+            let used_w = if en {
+                "used".to_string()
+            } else {
+                i18n::tr("Used").to_lowercase()
+            };
+            let free_w = if en {
+                "free".to_string()
+            } else {
+                i18n::tr("Free").to_lowercase()
+            };
             (
                 format!("{used:.1} / {tot:.1} GB"),
-                format!("{mem_val:.0}% used · {free:.1} GB free"),
+                format!("{mem_val:.0}% {used_w} · {free:.1} GB {free_w}"),
             )
         } else {
-            ("—".to_string(), "Reading memory...".to_string())
+            ("—".to_string(), i18n::tr("Reading memory...").to_owned())
         };
 
         let svc_str = self
             .active_services_count
-            .map(|n| count_label(n, "Service", "Services"))
-            .unwrap_or_else(|| "Services".to_string());
+            .map(|n| display_count_noun(n, "Service", "Services"))
+            .unwrap_or_else(|| i18n::tr("Services").to_owned());
         let usr_str = self
             .users_snap
             .as_ref()
-            .map(|u| count_label(u.people_count(), "User", "Users"))
-            .unwrap_or_else(|| "Users".to_string());
+            .map(|u| display_count_noun(u.people_count(), "User", "Users"))
+            .unwrap_or_else(|| i18n::tr("Users").to_owned());
         let sh_part = self
             .shares_snap
             .as_ref()
             .map(|s| s.shares.len())
             .or(self.shares_count_cached)
-            .map(|n| format!(" · {}", count_label(n, "Share", "Shares")))
+            .map(|n| format!(" · {}", display_count_noun(n, "Share", "Shares")))
             .unwrap_or_default();
         let sys_text = format!("{svc_str} · {usr_str}{sh_part}");
         let sys_sub = self
             .perf
             .uptime_s
-            .map(|u| format!("Uptime {}", perf::fmt_uptime_human(u)))
-            .unwrap_or_else(|| format!("Host {}", self.hostname));
+            .map(|u| {
+                let up = perf::fmt_uptime_human(u);
+                if en {
+                    format!("Uptime {up}")
+                } else {
+                    format!("{}: {up}", i18n::tr("Up time"))
+                }
+            })
+            .unwrap_or_else(|| {
+                if en {
+                    format!("Host {}", self.hostname)
+                } else {
+                    self.hostname.clone()
+                }
+            });
 
+        let lbl_proc = i18n::tr("Processor").to_uppercase();
+        let lbl_mem = i18n::tr("Memory").to_uppercase();
+        let lbl_snap = i18n::tr("SYSTEM SNAPSHOT").to_owned();
         let metric_cards = [
             (
-                "PROCESSOR",
+                lbl_proc,
                 cpu_text,
                 cpu_sub,
                 Some(cpu_val),
@@ -3059,7 +3546,7 @@ impl CompMgmtApp {
                 "perfmon",
             ),
             (
-                "MEMORY",
+                lbl_mem,
                 mem_text,
                 mem_sub,
                 Some(mem_val),
@@ -3068,7 +3555,7 @@ impl CompMgmtApp {
                 "perfmon",
             ),
             (
-                "SYSTEM SNAPSHOT",
+                lbl_snap,
                 sys_text,
                 sys_sub,
                 None,
@@ -3094,16 +3581,16 @@ impl CompMgmtApp {
             let hov = self.is_hovered(&act);
 
             if cr.y + cr.h > r.y && cr.y < r.y + r.h {
-                draw_modern::draw_card(
+                pal.draw_elevated_card(
                     surf,
                     cr.x,
                     cr.y,
                     cr.w,
                     cr.h,
-                    self.px(8),
+                    pal.tok.r_card,
+                    scale,
                     if hov { pal.card_hover } else { pal.card },
                     if hov { pal.accent } else { pal.hairline },
-                    line_px,
                 );
                 let px_in = self.px(14);
                 surf.draw_text(
@@ -3111,7 +3598,7 @@ impl CompMgmtApp {
                     cr.x + px_in,
                     cr.y + self.px(20),
                     cr.x + cr.w - self.px(32),
-                    label,
+                    &label,
                     9.5,
                     scale,
                     FontRole::UiBold,
@@ -3144,13 +3631,17 @@ impl CompMgmtApp {
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
+                let pb_w = cr.w - px_in * 2;
+                let pb_h = self.px(4).max(3);
+                let pb_r = pal.pill_rad(pb_w, pb_h, scale);
                 if let Some(p) = pct {
                     draw_modern::draw_progress_bar(
                         surf,
                         cr.x + px_in,
                         cr.y + cr.h - self.px(10),
-                        cr.w - px_in * 2,
-                        self.px(4).max(3),
+                        pb_w,
+                        pb_h,
+                        pb_r,
                         p,
                         pal.track,
                         bar_col,
@@ -3161,8 +3652,9 @@ impl CompMgmtApp {
                         surf,
                         cr.x + px_in,
                         cr.y + cr.h - self.px(10),
-                        cr.w - px_in * 2,
-                        self.px(4).max(3),
+                        pb_w,
+                        pb_h,
+                        pb_r,
                         100.0,
                         pal.track,
                         pal.accent_tint(pal.track, 0.55),
@@ -3173,50 +3665,29 @@ impl CompMgmtApp {
         }
         cy += snap_strip_h;
 
-        // 3. Section header + count pill
-        let sec_title = "Administration Tools";
-        surf.draw_text(
-            text,
-            x0,
-            cy + self.px(16),
-            x0 + inner_w,
-            sec_title,
-            13.5,
-            scale,
-            FontRole::UiBold,
-            pal.text,
-        );
-        let stw = text.measure_width(sec_title, 13.5, scale, FontRole::UiBold);
-        let cnt_lbl = format!("{}", filtered_tools.len());
-        let cw = text.measure_width(&cnt_lbl, 10.5, scale, FontRole::UiBold) + self.px(14);
-        let ch = self.px(18);
-        draw_modern::draw_pill(
-            surf,
-            x0 + stw + self.px(8),
-            cy + self.px(3),
-            cw,
-            ch,
-            pal.pill_bg,
-            None,
-        );
-        surf.draw_text(
-            text,
-            x0 + stw + self.px(15),
-            cy + self.px(15),
-            x0 + inner_w,
-            &cnt_lbl,
-            10.5,
-            scale,
-            FontRole::UiBold,
-            pal.text_dim,
-        );
+        // 3. Section header + count pill + hairline divider
+        if cy + sec_hdr_h > r.y && cy < r.y + r.h {
+            let admin_tools_hdr = i18n::tr("Administration Tools");
+            self.draw_section_header(
+                surf,
+                text,
+                x0,
+                cy,
+                inner_w,
+                admin_tools_hdr,
+                Some(filtered_tools.len()),
+            );
+        }
         cy += sec_hdr_h;
 
         // 4. Modern 2-Column Tool Cards Grid (~86 lpx tall cards)
         let card_w = (inner_w - card_gap * (cols as i32 - 1)) / (cols as i32);
         let tile_sz = self.px(44);
         let ic_sz = self.px(26).max(18) as u32;
-        let open_w = self.px(64);
+        let open_lbl = i18n::t(MsgKey::Open);
+        let open_w =
+            (text.measure_width(open_lbl, 11.5, scale, FontRole::UiBold) + self.px(22))
+                .max(self.px(64));
         let open_h = self.px(28);
 
         for (idx, spec) in filtered_tools.iter().enumerate() {
@@ -3244,38 +3715,39 @@ impl CompMgmtApp {
             let card_hov = self.is_hovered(&card_act);
             let btn_hov = btn_enabled && self.is_hovered(&btn_act);
 
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 cr.x,
                 cr.y,
                 cr.w,
                 cr.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 if card_hov || btn_hov {
                     pal.card_hover
                 } else {
                     pal.card
                 },
                 if card_hov || btn_hov {
-                    pal.accent_tint(pal.hairline, 0.55)
+                    pal.accent_border
                 } else {
                     pal.hairline
                 },
-                line_px,
             );
 
             // Crisp icon tile on left
             let tile_x = cr.x + self.px(14);
             let tile_y = cr.y + (cr.h - tile_sz) / 2;
-            let tile_bg = pal.accent_tint(pal.card, if pal.light { 0.08 } else { 0.14 });
-            draw_modern::fill_rounded_rect(
+            draw_modern::draw_card(
                 surf,
                 tile_x,
                 tile_y,
                 tile_sz,
                 tile_sz,
-                self.px(8),
-                tile_bg,
+                pal.tile_rad(tile_sz, tile_sz, scale),
+                pal.accent_soft,
+                pal.accent_border,
+                line_px,
             );
             let pix = icons.get(spec.icon, ic_sz, &pal, !btn_enabled);
             surf.blit_icon(
@@ -3284,7 +3756,7 @@ impl CompMgmtApp {
                 pix,
             );
 
-            // Sleek rounded accent "Open" pill button on right
+            // Sleek accent "Open" pill button on right
             let btn_r = Rect::new(
                 cr.x + cr.w - self.px(14) - open_w,
                 cr.y + (cr.h - open_h) / 2,
@@ -3303,8 +3775,16 @@ impl CompMgmtApp {
             } else {
                 pal.disabled_text
             };
-            draw_modern::draw_pill(surf, btn_r.x, btn_r.y, btn_r.w, btn_r.h, btn_fill, None);
-            let open_lbl = "Open";
+            draw_modern::draw_pill(
+                surf,
+                btn_r.x,
+                btn_r.y,
+                btn_r.w,
+                btn_r.h,
+                pal.pill_rad(btn_r.w, btn_r.h, scale),
+                btn_fill,
+                None,
+            );
             let otw = text.measure_width(open_lbl, 11.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
@@ -3321,12 +3801,14 @@ impl CompMgmtApp {
             // Center title + wrapped 2-line description
             let tx = tile_x + tile_sz + self.px(12);
             let text_w = (btn_r.x - self.px(12) - tx).max(self.px(60));
+            let card_title = i18n::tr_dyn(spec.title);
+            let card_desc = i18n::tr_dyn(spec.short_desc);
             surf.draw_text(
                 text,
                 tx,
                 cr.y + self.px(29),
                 tx + text_w,
-                spec.title,
+                card_title.as_ref(),
                 13.0,
                 scale,
                 FontRole::UiBold,
@@ -3338,7 +3820,7 @@ impl CompMgmtApp {
                 tx,
                 cr.y + self.px(36),
                 text_w,
-                spec.short_desc,
+                card_desc.as_ref(),
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -3378,8 +3860,30 @@ impl CompMgmtApp {
         self.content_max_scroll = 0;
 
         // Header row: Title + Status pill + Manage Sharing button
-        let title = "Shared Folders";
+        let title = i18n::tr("Shared Folders");
         let title_w = text.measure_width(title, 19.0, scale, FontRole::UiBold);
+
+        let installed = snapins::sharing_installed();
+        let (st_lbl, st_bg, st_fg) = if !installed {
+            (i18n::tr("Not installed"), pal.badge_muted_bg, pal.badge_muted_fg)
+        } else if let Some(ref sh) = self.shares_snap {
+            if sh.running {
+                (i18n::tr("smbd active"), pal.badge_ok_bg, pal.badge_ok_fg)
+            } else {
+                (i18n::tr("smbd stopped"), pal.badge_warn_bg, pal.badge_warn_fg)
+            }
+        } else {
+            (i18n::tr("Checking..."), pal.badge_info_bg, pal.badge_info_fg)
+        };
+        let sw = text.measure_width(st_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
+        let sh_h = self.px(20);
+        let btn_lbl = i18n::tr("Manage Sharing");
+        let btn_w = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
+        let btn_h = self.px(32);
+
+        let left_end = x0 + title_w + self.px(12) + sw;
+        let wrap_hdr = left_end + self.px(12) > x0 + inner_w - btn_w;
+
         surf.draw_text(
             text,
             x0,
@@ -3391,27 +3895,13 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
-
-        let installed = snapins::sharing_installed();
-        let (st_lbl, st_bg, st_fg) = if !installed {
-            ("Not installed", pal.badge_muted_bg, pal.badge_muted_fg)
-        } else if let Some(ref sh) = self.shares_snap {
-            if sh.running {
-                ("smbd active", pal.badge_ok_bg, pal.badge_ok_fg)
-            } else {
-                ("smbd stopped", pal.badge_warn_bg, pal.badge_warn_fg)
-            }
-        } else {
-            ("Checking...", pal.badge_info_bg, pal.badge_info_fg)
-        };
-        let sw = text.measure_width(st_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
-        let sh_h = self.px(20);
         draw_modern::draw_pill(
             surf,
             x0 + title_w + self.px(12),
             cy + self.px(3),
             sw,
             sh_h,
+            pal.pill_rad(sw, sh_h, scale),
             st_bg,
             None,
         );
@@ -3427,11 +3917,9 @@ impl CompMgmtApp {
             st_fg,
         );
 
-        // Right-aligned Manage Sharing accent button
-        let btn_lbl = "Manage Sharing";
-        let btn_w = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
-        let btn_h = self.px(32);
-        let btn_r = Rect::new(x0 + inner_w - btn_w, cy - self.px(2), btn_w, btn_h);
+        let btn_y = if wrap_hdr { cy + self.px(34) } else { cy - self.px(2) };
+        let btn_x = if wrap_hdr { x0 } else { x0 + inner_w - btn_w };
+        let btn_r = Rect::new(btn_x, btn_y, btn_w, btn_h);
         let btn_hov = installed && self.is_hovered(&HitAction::ManageSharing);
         draw_modern::draw_pill(
             surf,
@@ -3439,6 +3927,7 @@ impl CompMgmtApp {
             btn_r.y,
             btn_r.w,
             btn_r.h,
+            pal.pill_rad(btn_r.w, btn_r.h, scale),
             if !installed {
                 pal.pill_bg
             } else if btn_hov {
@@ -3468,21 +3957,26 @@ impl CompMgmtApp {
             self.hit_targets.push((HitAction::ManageSharing, btn_r));
         }
 
-        cy += self.px(44);
+        cy += if wrap_hdr { self.px(78) } else { self.px(44) };
 
         if !installed {
+            let ic_title = i18n::tr("Folder Sharing Is Not Installed");
+            let ic_badge = i18n::tr("Not Installed");
+            let ic_body = i18n::tr(
+                "Shared Folders shows network shares, connected clients, and open files. Install nfua-sharing to enable folder sharing on this computer.",
+            );
             self.render_info_card(
                 surf,
                 text,
                 icons,
-                Rect::new(x0, cy, inner_w.min(self.px(640)), self.px(150)),
+                Rect::new(x0, cy, inner_w.min(self.px(640)), self.px(164)),
                 "fsmgmt",
                 true,
-                "Folder Sharing Is Not Installed",
-                "Not Installed",
+                ic_title,
+                ic_badge,
                 pal.badge_muted_bg,
                 pal.badge_muted_fg,
-                "Shared Folders shows network shares, connected clients, and open files. Install nfua-sharing to enable folder sharing on this computer.",
+                ic_body,
             );
             return;
         }
@@ -3500,9 +3994,9 @@ impl CompMgmtApp {
             .unwrap_or((0, 0, 0));
 
         let tabs = [
-            ("fsmgmt/shares", format!("Shares ({n_sh})")),
-            ("fsmgmt/sessions", format!("Sessions ({n_se})")),
-            ("fsmgmt/openfiles", format!("Open Files ({n_of})")),
+            ("fsmgmt/shares", format!("{} ({n_sh})", i18n::tr("Shares"))),
+            ("fsmgmt/sessions", format!("{} ({n_se})", i18n::tr("Sessions"))),
+            ("fsmgmt/openfiles", format!("{} ({n_of})", i18n::tr("Open Files"))),
         ];
         cy = self.render_pill_tabs(surf, text, x0, cy, &tabs, active_tab);
         cy += self.px(14);
@@ -3541,8 +4035,25 @@ impl CompMgmtApp {
         self.content_max_scroll = 0;
 
         // Header row
-        let title = "Local Users & Groups";
+        let title = i18n::tr("Local Users & Groups");
         let title_w = text.measure_width(title, 19.0, scale, FontRole::UiBold);
+        let ro_lbl = i18n::tr("Read-only");
+        let row_w = text.measure_width(ro_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
+        let ro_h = self.px(20);
+
+        let btn_h = self.px(32);
+        let mg_lbl = i18n::tr("Manage Accounts");
+        let mg_w = text.measure_width(mg_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
+        let props_on = self.current_account().is_some();
+        let pr_lbl = i18n::t(MsgKey::Properties);
+        let pr_w = if props_on {
+            text.measure_width(pr_lbl, 12.0, scale, FontRole::UiRegular) + self.px(22)
+        } else {
+            0
+        };
+        let btns_total_w = mg_w + if props_on { pr_w + self.px(8) } else { 0 };
+        let wrap_hdr = x0 + title_w + self.px(12) + row_w + self.px(12) > x0 + inner_w - btns_total_w;
+
         surf.draw_text(
             text,
             x0,
@@ -3554,15 +4065,13 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
-
-        let ro_lbl = "Read-only";
-        let row_w = text.measure_width(ro_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
         draw_modern::draw_pill(
             surf,
             x0 + title_w + self.px(12),
             cy + self.px(3),
             row_w,
-            self.px(20),
+            ro_h,
+            pal.pill_rad(row_w, ro_h, scale),
             pal.badge_muted_bg,
             None,
         );
@@ -3578,12 +4087,13 @@ impl CompMgmtApp {
             pal.badge_muted_fg,
         );
 
-        // Right-aligned buttons: Manage Accounts (accent) + Properties (secondary when selected)
-        let btn_h = self.px(32);
-        let btn_y = cy - self.px(2);
-        let mg_lbl = "Manage Accounts";
-        let mg_w = text.measure_width(mg_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
-        let mg_r = Rect::new(x0 + inner_w - mg_w, btn_y, mg_w, btn_h);
+        let btn_y = if wrap_hdr { cy + self.px(34) } else { cy - self.px(2) };
+        let mg_x = if wrap_hdr {
+            x0 + if props_on { pr_w + self.px(8) } else { 0 }
+        } else {
+            x0 + inner_w - mg_w
+        };
+        let mg_r = Rect::new(mg_x, btn_y, mg_w, btn_h);
         let mg_hov = self.is_hovered(&HitAction::ManageAccounts);
         draw_modern::draw_pill(
             surf,
@@ -3591,6 +4101,7 @@ impl CompMgmtApp {
             mg_r.y,
             mg_r.w,
             mg_r.h,
+            pal.pill_rad(mg_r.w, mg_r.h, scale),
             if mg_hov { pal.accent_hover() } else { pal.accent },
             None,
         );
@@ -3608,11 +4119,9 @@ impl CompMgmtApp {
         );
         self.hit_targets.push((HitAction::ManageAccounts, mg_r));
 
-        let props_on = self.current_account().is_some();
         if props_on {
-            let pr_lbl = "Properties";
-            let pr_w = text.measure_width(pr_lbl, 12.0, scale, FontRole::UiRegular) + self.px(22);
-            let pr_r = Rect::new(mg_r.x - self.px(8) - pr_w, btn_y, pr_w, btn_h);
+            let pr_x = if wrap_hdr { x0 } else { mg_r.x - self.px(8) - pr_w };
+            let pr_r = Rect::new(pr_x, btn_y, pr_w, btn_h);
             let pr_hov = self.is_hovered(&HitAction::OpenProperties);
             draw_modern::draw_pill(
                 surf,
@@ -3620,6 +4129,7 @@ impl CompMgmtApp {
                 pr_r.y,
                 pr_r.w,
                 pr_r.h,
+                pal.pill_rad(pr_r.w, pr_r.h, scale),
                 if pr_hov { pal.button_hover } else { pal.card },
                 Some((pal.hairline, line_px)),
             );
@@ -3638,7 +4148,7 @@ impl CompMgmtApp {
             self.hit_targets.push((HitAction::OpenProperties, pr_r));
         }
 
-        cy += self.px(44);
+        cy += if wrap_hdr { self.px(78) } else { self.px(44) };
 
         let active_tab = if snap == "lusrmgr/groups" {
             "lusrmgr/groups"
@@ -3651,8 +4161,8 @@ impl CompMgmtApp {
             .map(|u| (u.accounts.len(), u.groups.len()))
             .unwrap_or((0, 0));
         let tabs = [
-            ("lusrmgr/users", format!("Users ({n_u})")),
-            ("lusrmgr/groups", format!("Groups ({n_g})")),
+            ("lusrmgr/users", format!("{} ({n_u})", i18n::tr("Users"))),
+            ("lusrmgr/groups", format!("{} ({n_g})", i18n::tr("Groups"))),
         ];
         cy = self.render_pill_tabs(surf, text, x0, cy, &tabs, active_tab);
         cy += self.px(14);
@@ -3660,7 +4170,7 @@ impl CompMgmtApp {
         let table_h = (r.y + r.h - cy - pad_y).max(self.px(120));
         let table_r = Rect::new(x0, cy, inner_w, table_h);
         let weights: &[f32] = if active_tab == "lusrmgr/users" {
-            &[0.24, 0.22, 0.24, 0.10, 0.20]
+            &[0.20, 0.20, 0.30, 0.09, 0.21]
         } else {
             &[0.24, 0.10, 0.18, 0.48]
         };
@@ -3694,11 +4204,31 @@ impl CompMgmtApp {
         let x0 = r.x + pad_x;
         let inner_w = (r.w - pad_x * 2 - sb_w).max(self.px(240));
 
+        let en = i18n::current_locale() == "en";
         let cols = if inner_w >= self.px(520) { 2 } else { 1 };
         let gap = self.px(12);
         let tele_h = self.px(122);
         let tele_rows = if cols == 2 { 2 } else { 4 };
-        let header_h = self.px(48);
+        let title = i18n::tr("Performance");
+        let tw = text.measure_width(title, 19.0, scale, FontRole::UiBold);
+        let up_pill = self.perf.uptime_s.map(|up| {
+            let uh = perf::fmt_uptime_human(up);
+            if en {
+                format!("Up {uh}")
+            } else {
+                format!("{}: {uh}", i18n::tr("Up time"))
+            }
+        });
+        let uw = up_pill
+            .as_deref()
+            .map(|s| text.measure_width(s, 10.5, scale, FontRole::UiBold) + self.px(16))
+            .unwrap_or(0);
+        let btn_lbl = i18n::tr("Open Task Manager");
+        let btn_w = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
+        let wrap_hdr = x0 + tw + (if uw > 0 { self.px(12) + uw } else { 0 }) + self.px(12)
+            > x0 + inner_w - btn_w;
+
+        let header_h = if wrap_hdr { self.px(82) } else { self.px(48) };
         let tele_block_h = tele_rows * tele_h + (tele_rows - 1) * gap + self.px(18);
         let counters_card_h = self.px(38) + 7 * self.px(32) + self.px(8);
         let total_h = pad_y + header_h + tele_block_h + counters_card_h + pad_y;
@@ -3709,8 +4239,6 @@ impl CompMgmtApp {
         let mut cy = r.y + pad_y - self.content_scroll;
 
         // Header row: Performance + Uptime pill + Open Task Manager accent button
-        let title = "Performance";
-        let tw = text.measure_width(title, 19.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             x0,
@@ -3722,15 +4250,15 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
-        if let Some(up) = self.perf.uptime_s {
-            let up_lbl = format!("Up {}", perf::fmt_uptime_human(up));
-            let uw = text.measure_width(&up_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
+        if let Some(ref up_lbl) = up_pill {
+            let uh = self.px(20);
             draw_modern::draw_pill(
                 surf,
                 x0 + tw + self.px(12),
                 cy + self.px(3),
                 uw,
-                self.px(20),
+                uh,
+                pal.pill_rad(uw, uh, scale),
                 pal.badge_info_bg,
                 None,
             );
@@ -3739,7 +4267,7 @@ impl CompMgmtApp {
                 x0 + tw + self.px(20),
                 cy + self.px(16),
                 x0 + inner_w,
-                &up_lbl,
+                up_lbl,
                 10.5,
                 scale,
                 FontRole::UiBold,
@@ -3747,10 +4275,10 @@ impl CompMgmtApp {
             );
         }
 
-        let btn_lbl = "Open Task Manager";
-        let btn_w = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold) + self.px(26);
         let btn_h = self.px(32);
-        let btn_r = Rect::new(x0 + inner_w - btn_w, cy - self.px(2), btn_w, btn_h);
+        let btn_y = if wrap_hdr { cy + self.px(34) } else { cy - self.px(2) };
+        let btn_x = if wrap_hdr { x0 } else { x0 + inner_w - btn_w };
+        let btn_r = Rect::new(btn_x, btn_y, btn_w, btn_h);
         let btn_hov = self.is_hovered(&HitAction::OpenTaskMgr);
         draw_modern::draw_pill(
             surf,
@@ -3758,6 +4286,7 @@ impl CompMgmtApp {
             btn_r.y,
             btn_r.w,
             btn_r.h,
+            pal.pill_rad(btn_r.w, btn_r.h, scale),
             if btn_hov { pal.accent_hover() } else { pal.accent },
             None,
         );
@@ -3793,25 +4322,26 @@ impl CompMgmtApp {
         // Card 0: Processor
         let c0 = card_pos(0);
         if c0.y + c0.h > r.y && c0.y < r.y + r.h {
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 c0.x,
                 c0.y,
                 c0.w,
                 c0.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 pal.card,
                 pal.hairline,
-                line_px,
             );
             let ix = c0.x + self.px(16);
             let iw = c0.w - self.px(32);
+            let hdr_proc = i18n::tr("Processor").to_uppercase();
             surf.draw_text(
                 text,
                 ix,
                 c0.y + self.px(22),
                 ix + iw,
-                "PROCESSOR",
+                &hdr_proc,
                 10.0,
                 scale,
                 FontRole::UiBold,
@@ -3837,7 +4367,14 @@ impl CompMgmtApp {
             let sub_s = self
                 .perf
                 .procs
-                .map(|p| format!("{} active processes", perf::fmt_thousands(p as u64)))
+                .map(|p| {
+                    let n = perf::fmt_thousands(p as u64);
+                    if en {
+                        format!("{n} active processes")
+                    } else {
+                        format!("{n} {}", i18n::tr("Processes").to_lowercase())
+                    }
+                })
                 .unwrap_or_default();
             surf.draw_text(
                 text,
@@ -3865,12 +4402,14 @@ impl CompMgmtApp {
                     self.px(2).max(1),
                 );
             }
+            let pb_h = self.px(6).max(4);
             draw_modern::draw_progress_bar(
                 surf,
                 ix,
                 c0.y + c0.h - self.px(18),
                 iw,
-                self.px(6).max(4),
+                pb_h,
+                pal.pill_rad(iw, pb_h, scale),
                 cpu_p,
                 pal.track,
                 col_cpu,
@@ -3880,35 +4419,41 @@ impl CompMgmtApp {
         // Card 1: Memory
         let c1 = card_pos(1);
         if c1.y + c1.h > r.y && c1.y < r.y + r.h {
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 c1.x,
                 c1.y,
                 c1.w,
                 c1.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 pal.card,
                 pal.hairline,
-                line_px,
             );
             let ix = c1.x + self.px(16);
             let iw = c1.w - self.px(32);
+            let hdr_mem = i18n::tr("Memory").to_uppercase();
             surf.draw_text(
                 text,
                 ix,
                 c1.y + self.px(22),
                 ix + iw,
-                "MEMORY",
+                &hdr_mem,
                 10.0,
                 scale,
                 FontRole::UiBold,
                 pal.text_muted,
             );
             let col_mem = load_color(mem_p, &pal);
+            let free_w = if en {
+                "free".to_string()
+            } else {
+                i18n::tr("Free").to_lowercase()
+            };
             let (m_big, m_sub) = if let Some((used, tot)) = self.perf.mem_used_gb() {
                 (
                     format!("{mem_p:.1}%"),
-                    format!("{used:.1} / {tot:.1} GB ({:.1} GB free)", (tot - used).max(0.0)),
+                    format!("{used:.1} / {tot:.1} GB ({:.1} GB {free_w})", (tot - used).max(0.0)),
                 )
             } else {
                 ("—".to_string(), String::new())
@@ -3950,12 +4495,14 @@ impl CompMgmtApp {
                     self.px(2).max(1),
                 );
             }
+            let pb_h = self.px(6).max(4);
             draw_modern::draw_progress_bar(
                 surf,
                 ix,
                 c1.y + c1.h - self.px(18),
                 iw,
-                self.px(6).max(4),
+                pb_h,
+                pal.pill_rad(iw, pb_h, scale),
                 mem_p,
                 pal.track,
                 col_mem,
@@ -3965,25 +4512,26 @@ impl CompMgmtApp {
         // Card 2: Disk & Storage
         let c2 = card_pos(2);
         if c2.y + c2.h > r.y && c2.y < r.y + r.h {
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 c2.x,
                 c2.y,
                 c2.w,
                 c2.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 pal.card,
                 pal.hairline,
-                line_px,
             );
             let ix = c2.x + self.px(16);
             let iw = c2.w - self.px(32);
+            let hdr_disk = i18n::tr("STORAGE & DISK I/O");
             surf.draw_text(
                 text,
                 ix,
                 c2.y + self.px(22),
                 ix + iw,
-                "STORAGE & DISK I/O",
+                hdr_disk,
                 10.0,
                 scale,
                 FontRole::UiBold,
@@ -3994,12 +4542,28 @@ impl CompMgmtApp {
                 _ => "—".to_string(),
             };
             let d_io = match (self.perf.disk_read_kbs, self.perf.disk_write_kbs) {
-                (Some(rd), Some(wr)) => format!(
-                    "Root {disk_p:.0}% · R {} · W {}",
-                    perf::fmt_rate_kbs(rd),
-                    perf::fmt_rate_kbs(wr)
-                ),
-                _ => format!("Root filesystem {disk_p:.0}% used"),
+                (Some(rd), Some(wr)) => {
+                    if en {
+                        format!(
+                            "Root {disk_p:.0}% · R {} · W {}",
+                            perf::fmt_rate_kbs(rd),
+                            perf::fmt_rate_kbs(wr)
+                        )
+                    } else {
+                        format!(
+                            "/ {disk_p:.0}% · {} · {}",
+                            perf::fmt_rate_kbs(rd),
+                            perf::fmt_rate_kbs(wr)
+                        )
+                    }
+                }
+                _ => {
+                    if en {
+                        format!("Root filesystem {disk_p:.0}% used")
+                    } else {
+                        format!("/ — {disk_p:.0}% {}", i18n::tr("Used").to_lowercase())
+                    }
+                }
             };
             surf.draw_text(
                 text,
@@ -4023,12 +4587,14 @@ impl CompMgmtApp {
                 FontRole::UiRegular,
                 pal.text_dim,
             );
+            let pb_h = self.px(6).max(4);
             draw_modern::draw_progress_bar(
                 surf,
                 ix,
                 c2.y + c2.h - self.px(18),
                 iw,
-                self.px(6).max(4),
+                pb_h,
+                pal.pill_rad(iw, pb_h, scale),
                 disk_p,
                 pal.track,
                 load_color(disk_p, &pal),
@@ -4038,25 +4604,26 @@ impl CompMgmtApp {
         // Card 3: Network & Paging
         let c3 = card_pos(3);
         if c3.y + c3.h > r.y && c3.y < r.y + r.h {
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 c3.x,
                 c3.y,
                 c3.w,
                 c3.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 pal.card,
                 pal.hairline,
-                line_px,
             );
             let ix = c3.x + self.px(16);
             let iw = c3.w - self.px(32);
+            let hdr_net = i18n::tr("NETWORK & PAGING");
             surf.draw_text(
                 text,
                 ix,
                 c3.y + self.px(22),
                 ix + iw,
-                "NETWORK & PAGING",
+                hdr_net,
                 10.0,
                 scale,
                 FontRole::UiBold,
@@ -4066,9 +4633,13 @@ impl CompMgmtApp {
                 (Some(rx), Some(tx)) => {
                     format!("↓ {}  ↑ {}", perf::fmt_rate_kbs(rx), perf::fmt_rate_kbs(tx))
                 }
-                _ => "Sampling...".to_string(),
+                _ => i18n::tr("Sampling...").to_owned(),
             };
-            let swap_sub = format!("Swap / Paging usage: {swap_p:.1}%");
+            let swap_sub = if en {
+                format!("Swap / Paging usage: {swap_p:.1}%")
+            } else {
+                format!("{}: {swap_p:.1}%", i18n::tr("Swap"))
+            };
             surf.draw_text(
                 text,
                 ix,
@@ -4091,12 +4662,14 @@ impl CompMgmtApp {
                 FontRole::UiRegular,
                 pal.text_dim,
             );
+            let pb_h = self.px(6).max(4);
             draw_modern::draw_progress_bar(
                 surf,
                 ix,
                 c3.y + c3.h - self.px(18),
                 iw,
-                self.px(6).max(4),
+                pb_h,
+                pal.pill_rad(iw, pb_h, scale),
                 swap_p,
                 pal.track,
                 pal.blue,
@@ -4108,25 +4681,26 @@ impl CompMgmtApp {
         // System Counters Table Card
         let cc_r = Rect::new(x0, cy, inner_w, counters_card_h);
         if cc_r.y + cc_r.h > r.y && cc_r.y < r.y + r.h {
-            draw_modern::draw_card(
+            pal.draw_elevated_card(
                 surf,
                 cc_r.x,
                 cc_r.y,
                 cc_r.w,
                 cc_r.h,
-                self.px(8),
+                pal.tok.r_card,
+                scale,
                 pal.card,
                 pal.hairline,
-                line_px,
             );
             let hdr_h = self.px(36);
             surf.fill_rect(cc_r.x + line_px, cc_r.y + hdr_h, cc_r.w - line_px * 2, line_px, pal.divider);
+            let hdr_cnt = i18n::tr("System Counters");
             surf.draw_text(
                 text,
                 cc_r.x + self.px(16),
                 cc_r.y + self.px(23),
                 cc_r.x + cc_r.w - self.px(16),
-                "System Counters",
+                hdr_cnt,
                 12.5,
                 scale,
                 FontRole::UiBold,
@@ -4140,15 +4714,19 @@ impl CompMgmtApp {
                 let act = HitAction::PerfRow(i);
                 let sel = self.perf_selected == Some(i);
                 let hov = self.is_hovered(&act);
+                let rr_rad = pal.rad(6, rr.w, rr.h, scale);
                 if sel {
+                    draw_modern::fill_rounded_rect(surf, rr.x, rr.y, rr.w, rr.h, rr_rad, pal.nav_active);
+                    let bar_w = self.px(3).max(2);
+                    let bar_r = if pal.ui_style == UiStyle::Classic { 0 } else { bar_w / 2 };
                     draw_modern::fill_rounded_rect(
                         surf,
-                        rr.x,
-                        rr.y,
-                        rr.w,
-                        rr.h,
-                        self.px(5),
-                        pal.accent_tint(pal.card, if pal.light { 0.14 } else { 0.25 }),
+                        rr.x + self.px(2),
+                        rr.y + self.px(5),
+                        bar_w,
+                        (rr.h - self.px(10)).max(4),
+                        bar_r,
+                        pal.accent,
                     );
                 } else if hov {
                     draw_modern::fill_rounded_rect(
@@ -4157,23 +4735,34 @@ impl CompMgmtApp {
                         rr.y,
                         rr.w,
                         rr.h,
-                        self.px(5),
+                        rr_rad,
                         pal.table_row_hover,
+                    );
+                } else if i % 2 == 1 {
+                    draw_modern::fill_rounded_rect(
+                        surf,
+                        rr.x,
+                        rr.y,
+                        rr.w,
+                        rr.h,
+                        rr_rad,
+                        pal.row_alt,
                     );
                 }
                 let by = rr.y + (rr.h + self.px(9)) / 2;
+                let cname_loc = i18n::tr(cname);
+                let vw = text.measure_width(&cval, 12.0, scale, FontRole::Mono);
                 surf.draw_text(
                     text,
                     rr.x + self.px(10),
                     by,
-                    rr.x + rr.w - self.px(110),
-                    cname,
+                    (rr.x + rr.w - vw - self.px(22)).max(rr.x + self.px(80)),
+                    cname_loc,
                     12.0,
                     scale,
                     FontRole::UiRegular,
                     pal.text,
                 );
-                let vw = text.measure_width(&cval, 12.0, scale, FontRole::Mono);
                 surf.draw_text(
                     text,
                     (rr.x + rr.w - self.px(12) - vw).max(rr.x + self.px(10)),
@@ -4194,7 +4783,7 @@ impl CompMgmtApp {
     }
 
     // -------------------------------------------------------------------------
-    // View E: Hosted Tool Launch Card (Task Scheduler, Event Viewer, Device Mgr, Disk Mgmt, Services, WMI)
+    // View E: Hosted Tool Launch Card (Task Scheduler, Event Viewer, Device Mgr, System Info, Disk Mgmt, Services)
     // -------------------------------------------------------------------------
     fn render_hosted_tool_view(
         &mut self,
@@ -4207,49 +4796,55 @@ impl CompMgmtApp {
         let pal = self.pal;
         let scale = self.scale;
         let line_px = self.px(1).max(1);
+        let sharp = pal.ui_style == UiStyle::Classic;
         let pad_x = self.px(28);
-        let pad_y = self.px(28);
+        let pad_y = self.px(24);
         self.content_max_scroll = 0;
 
+        let en = i18n::current_locale() == "en";
         let node = snapins::node_by_id(snap);
         let icon_name = node.map(|n| n.icon).unwrap_or("folder");
-        let title = node.map(|n| n.name).unwrap_or(snap);
-        let (summary, bullets) = tool_highlights(snap);
+        let title = node
+            .map(|n| i18n::tr_dyn(n.name).into_owned())
+            .unwrap_or_else(|| snap.to_string());
+        let (summary_raw, bullets_raw) = tool_highlights(snap);
+        let summary = i18n::tr_dyn(summary_raw);
+        let bullets: Vec<String> = bullets_raw
+            .iter()
+            .map(|b| i18n::tr_dyn(b).into_owned())
+            .collect();
 
         let info = snapins::app_info(snap);
         let host_st = self.hosts.get(snap).map(|h| h.state);
 
-        let (status_lbl, st_bg, st_fg, can_open, can_restart, disabled_icon, custom_msg) =
-            if snap == "wmimgmt" {
-                (
-                    "Not Available",
-                    pal.badge_muted_bg,
-                    pal.badge_muted_fg,
-                    false,
-                    false,
-                    true,
-                    Some(
-                        "WMI Control configures a legacy management service that is not used on this system. Use Device Manager, Services, and Performance instead."
-                            .to_string(),
-                    ),
-                )
-            } else if let Some(ref inf) = info {
+        let (status_lbl, mode_lbl, st_bg, st_fg, can_open, can_restart, disabled_icon, custom_msg) =
+            if let Some(ref inf) = info {
                 match inf.state {
                     "missing" => (
-                        "Not Installed",
+                        i18n::tr("Not Installed"),
+                        i18n::tr("Missing Binary"),
                         pal.badge_muted_bg,
                         pal.badge_muted_fg,
                         false,
                         false,
                         true,
-                        Some(format!(
-                            "{} was not found on this system. Install the corresponding NFUA applet to launch it here.",
-                            inf.title
-                        )),
+                        Some(if en {
+                            format!(
+                                "{} was not found on this system. Install the corresponding NFUA applet to launch it here.",
+                                inf.title
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                i18n::tr_dyn(inf.title),
+                                i18n::tr("Not found")
+                            )
+                        }),
                     ),
                     "embed" => match host_st {
                         Some(HostState::Starting) => (
-                            "Starting...",
+                            i18n::tr("Starting..."),
+                            i18n::tr("Embedded Snap-In"),
                             pal.badge_info_bg,
                             pal.badge_info_fg,
                             true,
@@ -4258,7 +4853,8 @@ impl CompMgmtApp {
                             self.host_notices.get(snap).map(|n| n.text.clone()),
                         ),
                         Some(HostState::Ended | HostState::Failed) => (
-                            "Stopped",
+                            i18n::tr("Stopped"),
+                            i18n::tr("Embedded Snap-In"),
                             pal.badge_warn_bg,
                             pal.badge_warn_fg,
                             true,
@@ -4267,7 +4863,8 @@ impl CompMgmtApp {
                             self.host_notices.get(snap).map(|n| n.text.clone()),
                         ),
                         _ => (
-                            "Ready · Native App",
+                            i18n::tr("Ready · Native App"),
+                            i18n::tr("Embedded Snap-In"),
                             pal.badge_ok_bg,
                             pal.badge_ok_fg,
                             true,
@@ -4277,7 +4874,8 @@ impl CompMgmtApp {
                         ),
                     },
                     _ => (
-                        "Ready · Native App",
+                        i18n::tr("Ready · Native App"),
+                        i18n::tr("Own Window"),
                         pal.badge_ok_bg,
                         pal.badge_ok_fg,
                         true,
@@ -4288,7 +4886,8 @@ impl CompMgmtApp {
                 }
             } else {
                 (
-                    "Unavailable",
+                    i18n::tr("Unavailable"),
+                    i18n::tr("Not Installed"),
                     pal.badge_muted_bg,
                     pal.badge_muted_fg,
                     false,
@@ -4298,37 +4897,82 @@ impl CompMgmtApp {
                 )
             };
 
-        let card_w = (r.w - pad_x * 2).min(self.px(660)).max(self.px(280));
+        let card_w = (r.w - pad_x * 2).min(self.px(700)).max(self.px(280));
         let card_x = r.x + pad_x;
         let card_y = r.y + pad_y;
-        let card_h = self.px(280 + (bullets.len() as i32) * 24).min(r.h - pad_y * 2).max(self.px(240));
+        let extra_notice = if custom_msg.is_some() { 34 } else { 0 };
+        let card_h = self
+            .px(324 + (bullets.len() as i32) * 26 + extra_notice)
+            .min(r.h - pad_y * 2)
+            .max(self.px(260));
         let cr = Rect::new(card_x, card_y, card_w, card_h);
+        let card_r = pal.card_rad(cr.w, cr.h, scale);
 
-        draw_modern::draw_card(
+        pal.draw_elevated_card(
             surf,
             cr.x,
             cr.y,
             cr.w,
             cr.h,
-            self.px(12),
+            pal.tok.r_card,
+            scale,
             pal.card,
             pal.hairline,
+        );
+
+        // Elevated top header band inside the host/launch card
+        let hdr_band_h = self.px(92).min(cr.h / 2);
+        let band_fill_h = (hdr_band_h + card_r).min(cr.h - line_px);
+        draw_modern::fill_rounded_rect(
+            surf,
+            cr.x + line_px,
+            cr.y + line_px,
+            (cr.w - line_px * 2).max(1),
+            band_fill_h.max(1),
+            (card_r - line_px).max(0),
+            pal.table_head,
+        );
+        let below_band_y = cr.y + hdr_band_h;
+        let restore_h = (cr.y + line_px + band_fill_h - below_band_y).max(0);
+        if restore_h > 0 {
+            surf.fill_rect(
+                cr.x + line_px,
+                below_band_y,
+                (cr.w - line_px * 2).max(1),
+                restore_h,
+                pal.card,
+            );
+        }
+        surf.fill_rect(
+            cr.x + line_px,
+            below_band_y - line_px,
+            (cr.w - line_px * 2).max(1),
             line_px,
+            pal.hairline,
         );
 
         let ix = cr.x + self.px(24);
         let iw = cr.w - self.px(48);
-        let mut cy = cr.y + self.px(24);
 
-        // Top row: 56x56 icon tile + Title + Status pill
+        // Header row: 56x56 accent-tinted icon tile + Title + Status pill + Mode pill
         let tile_sz = self.px(56);
-        let tile_bg = pal.accent_tint(pal.card, if pal.light { 0.08 } else { 0.16 });
-        draw_modern::fill_rounded_rect(surf, ix, cy, tile_sz, tile_sz, self.px(12), tile_bg);
+        let tile_y = cr.y + (hdr_band_h - tile_sz) / 2;
+        draw_modern::draw_card(
+            surf,
+            ix,
+            tile_y,
+            tile_sz,
+            tile_sz,
+            pal.tile_rad(tile_sz, tile_sz, scale),
+            pal.accent_soft,
+            pal.accent_border,
+            line_px,
+        );
         let ic_sz = self.px(32).max(22) as u32;
         let pix = icons.get(icon_name, ic_sz, &pal, disabled_icon);
         surf.blit_icon(
             ix + (tile_sz - ic_sz as i32) / 2,
-            cy + (tile_sz - ic_sz as i32) / 2,
+            tile_y + (tile_sz - ic_sz as i32) / 2,
             pix,
         );
 
@@ -4337,9 +4981,9 @@ impl CompMgmtApp {
         surf.draw_text(
             text,
             tx,
-            cy + self.px(24),
+            tile_y + self.px(22),
             tx + tw_avail,
-            title,
+            &title,
             19.0,
             scale,
             FontRole::UiBold,
@@ -4348,11 +4992,21 @@ impl CompMgmtApp {
 
         let sw = text.measure_width(status_lbl, 10.5, scale, FontRole::UiBold) + self.px(16);
         let sh = self.px(20);
-        draw_modern::draw_pill(surf, tx, cy + self.px(32), sw, sh, st_bg, None);
+        let pill_y = tile_y + self.px(32);
+        draw_modern::draw_pill(
+            surf,
+            tx,
+            pill_y,
+            sw,
+            sh,
+            pal.pill_rad(sw, sh, scale),
+            st_bg,
+            None,
+        );
         surf.draw_text(
             text,
             tx + self.px(8),
-            cy + self.px(45),
+            pill_y + (sh + self.px(7)) / 2,
             tx + tw_avail,
             status_lbl,
             10.5,
@@ -4361,115 +5015,221 @@ impl CompMgmtApp {
             st_fg,
         );
 
-        cy += tile_sz + self.px(20);
+        let mw = text.measure_width(mode_lbl, 10.5, scale, FontRole::UiRegular) + self.px(14);
+        let mx = tx + sw + self.px(8);
+        if mx + mw <= ix + iw {
+            draw_modern::draw_pill(
+                surf,
+                mx,
+                pill_y,
+                mw,
+                sh,
+                pal.pill_rad(mw, sh, scale),
+                pal.card,
+                Some((pal.hairline, line_px)),
+            );
+            surf.draw_text(
+                text,
+                mx + self.px(7),
+                pill_y + (sh + self.px(7)) / 2,
+                ix + iw,
+                mode_lbl,
+                10.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+        }
 
-        // Description paragraph
-        let desc = custom_msg.as_deref().unwrap_or(summary);
+        let mut cy = below_band_y + self.px(18);
+        let footer_top = cr.y + cr.h - self.px(64);
+
+        // Description summary
         cy = draw_wrapped_lines(
             surf,
             text,
             ix,
             cy,
             iw,
-            desc,
+            summary.as_ref(),
             13.0,
             scale,
             FontRole::UiRegular,
-            pal.text_dim,
+            pal.text,
             3,
         );
-        cy += self.px(12);
 
-        // Divider
-        surf.fill_rect(ix, cy, iw, line_px, pal.divider);
-        cy += self.px(16);
-
-        // Capability bullets
-        for b in bullets {
-            if cy + self.px(22) > cr.y + cr.h - self.px(64) {
-                break;
+        // Optional status / notice callout banner (Starting / Stopped / Missing)
+        if let Some(ref msg) = custom_msg {
+            cy += self.px(8);
+            let note_h = self.px(32);
+            if cy + note_h < footer_top - self.px(10) {
+                draw_modern::draw_card(
+                    surf,
+                    ix,
+                    cy,
+                    iw,
+                    note_h,
+                    pal.tile_rad(iw, note_h, scale),
+                    st_bg,
+                    pal.hairline,
+                    line_px,
+                );
+                surf.draw_text(
+                    text,
+                    ix + self.px(12),
+                    cy + (note_h + self.px(8)) / 2,
+                    ix + iw - self.px(10),
+                    msg,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    st_fg,
+                );
+                cy += note_h;
             }
-            draw_modern::draw_dot(
-                surf,
-                ix + self.px(5),
-                cy + self.px(8),
-                (2.5 * scale).max(2.0),
-                pal.accent,
-            );
+        }
+        cy += self.px(14);
+
+        // Modern "CAPABILITIES" section header + hairline rule
+        if cy + self.px(24) < footer_top {
+            let cap_lbl = if en {
+                "CAPABILITIES".to_string()
+            } else {
+                i18n::tr("Details").to_uppercase()
+            };
+            let clw = text.measure_width(&cap_lbl, 9.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
-                ix + self.px(16),
-                cy + self.px(12),
+                ix,
+                cy + self.px(11),
                 ix + iw,
-                b,
-                12.0,
+                &cap_lbl,
+                9.5,
                 scale,
-                FontRole::UiRegular,
-                pal.text,
+                FontRole::UiBold,
+                pal.text_muted,
             );
-            cy += self.px(24);
+            let r_x = ix + clw + self.px(8);
+            let r_w = ix + iw - r_x;
+            if r_w > self.px(16) {
+                surf.fill_rect(r_x, cy + self.px(7), r_w, line_px, pal.divider);
+            }
+            cy += self.px(18);
         }
 
-        // Primary Action Button at bottom of card
-        let btn_y = cr.y + cr.h - self.px(24) - self.px(36);
-        let btn_h = self.px(36);
+        // Elevated inset capabilities panel
+        let cap_avail = (footer_top - cy - self.px(10)).max(0);
+        let cap_needed = (bullets.len() as i32) * self.px(24) + self.px(12);
+        let cap_box_h = cap_needed.min(cap_avail);
+        if cap_box_h >= self.px(32) {
+            draw_modern::draw_card(
+                surf,
+                ix,
+                cy,
+                iw,
+                cap_box_h,
+                pal.tile_rad(iw, cap_box_h, scale),
+                pal.tok.card2,
+                pal.divider,
+                line_px,
+            );
+            let mut by = cy + self.px(8);
+            for b in &bullets {
+                if by + self.px(22) > cy + cap_box_h {
+                    break;
+                }
+                draw_modern::draw_dot_styled(
+                    surf,
+                    ix + self.px(14),
+                    by + self.px(9),
+                    (2.5 * scale).max(2.0),
+                    pal.accent,
+                    sharp,
+                );
+                surf.draw_text(
+                    text,
+                    ix + self.px(26),
+                    by + self.px(13),
+                    ix + iw - self.px(10),
+                    b,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+                by += self.px(24);
+            }
+        }
+
+        // Bottom Footer Divider + Primary/Secondary Action Pill Buttons
+        surf.fill_rect(
+            cr.x + line_px,
+            footer_top,
+            (cr.w - line_px * 2).max(1),
+            line_px,
+            pal.divider,
+        );
+        let btn_h = self.px(34);
+        let btn_y = footer_top + (cr.y + cr.h - footer_top - btn_h) / 2;
         let mut bx = ix;
         if can_open {
-            let lbl = format!("Open {title}");
-            let bw = text.measure_width(&lbl, 13.0, scale, FontRole::UiBold) + self.px(32);
+            let lbl = display_open_tool_text(node.map(|n| n.name).unwrap_or(snap));
+            let bw = text.measure_width(&lbl, 12.5, scale, FontRole::UiBold) + self.px(32);
             let br = Rect::new(bx, btn_y, bw.min(iw), btn_h);
             let act = HitAction::OpenTool(snap.to_string());
             let hov = self.is_hovered(&act);
-            draw_modern::fill_rounded_rect(
+            let fill = if hov { pal.accent_hover() } else { pal.accent };
+            draw_modern::draw_pill(
                 surf,
                 br.x,
                 br.y,
                 br.w,
                 br.h,
-                self.px(8),
-                if hov { pal.accent_hover() } else { pal.accent },
+                pal.pill_rad(br.w, br.h, scale),
+                fill,
+                None,
             );
-            let lw = text.measure_width(&lbl, 13.0, scale, FontRole::UiBold);
+            let lw = text.measure_width(&lbl, 12.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 br.x + (br.w - lw) / 2,
-                br.y + (br.h + self.px(10)) / 2,
+                br.y + (br.h + self.px(9)) / 2,
                 br.x + br.w - self.px(8),
                 &lbl,
-                13.0,
+                12.5,
                 scale,
                 FontRole::UiBold,
-                pal.ink_on(if hov { pal.accent_hover() } else { pal.accent }),
+                pal.ink_on(fill),
             );
             self.hit_targets.push((act, br));
             bx += br.w + self.px(10);
         }
 
         if can_restart {
-            let rlbl = "Restart Embedded";
-            let rw = text.measure_width(rlbl, 12.5, scale, FontRole::UiRegular) + self.px(24);
-            let rr = Rect::new(bx, btn_y, rw, btn_h);
+            let rlbl = i18n::tr("Restart Embedded");
+            let rw = text.measure_width(rlbl, 12.0, scale, FontRole::UiRegular) + self.px(24);
+            let rr = Rect::new(bx, btn_y, rw.min((ix + iw - bx).max(self.px(80))), btn_h);
             let ract = HitAction::RestartHost(snap.to_string());
             let rhov = self.is_hovered(&ract);
-            draw_modern::draw_card(
+            draw_modern::draw_pill(
                 surf,
                 rr.x,
                 rr.y,
                 rr.w,
                 rr.h,
-                self.px(8),
+                pal.pill_rad(rr.w, rr.h, scale),
                 if rhov { pal.button_hover } else { pal.button },
-                pal.hairline,
-                line_px,
+                Some((if rhov { pal.border_strong } else { pal.hairline }, line_px)),
             );
-            let lw = text.measure_width(rlbl, 12.5, scale, FontRole::UiRegular);
+            let lw = text.measure_width(rlbl, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 rr.x + (rr.w - lw) / 2,
                 rr.y + (rr.h + self.px(9)) / 2,
                 rr.x + rr.w - self.px(6),
                 rlbl,
-                12.5,
+                12.0,
                 scale,
                 FontRole::UiRegular,
                 pal.text,
@@ -4506,13 +5266,22 @@ impl CompMgmtApp {
         }
         total_w = total_w.saturating_sub(self.px(2));
 
-        draw_modern::fill_rounded_rect(surf, x0, y0, total_w, bar_h, self.px(8), pal.pill_bg);
+        draw_modern::fill_rounded_rect(
+            surf,
+            x0,
+            y0,
+            total_w,
+            bar_h,
+            pal.rad(10, total_w, bar_h, scale),
+            pal.pill_bg,
+        );
         let mut tx = x0 + pad;
-        for ((id, lbl), tw) in tabs.iter().zip(tab_widths.into_iter()) {
+        for ((id, lbl), tw) in tabs.iter().zip(tab_widths) {
             let tr = Rect::new(tx, y0 + pad, tw, tab_h);
             let act = HitAction::SelectNode((*id).to_string());
             let is_act = *id == active_id;
             let is_hov = self.is_hovered(&act);
+            let tr_rad = pal.rad(8, tr.w, tr.h, scale);
 
             if is_act {
                 draw_modern::draw_card(
@@ -4521,7 +5290,7 @@ impl CompMgmtApp {
                     tr.y,
                     tr.w,
                     tr.h,
-                    self.px(6),
+                    tr_rad,
                     pal.card,
                     pal.hairline,
                     line_px,
@@ -4533,7 +5302,7 @@ impl CompMgmtApp {
                     tr.y,
                     tr.w,
                     tr.h,
-                    self.px(6),
+                    tr_rad,
                     pal.nav_hover,
                 );
             }
@@ -4574,17 +5343,18 @@ impl CompMgmtApp {
         let pal = self.pal;
         let scale = self.scale;
         let line_px = self.px(1).max(1);
+        let card_r = pal.card_rad(r.w, r.h, scale);
 
-        draw_modern::draw_card(
+        pal.draw_elevated_card(
             surf,
             r.x,
             r.y,
             r.w,
             r.h,
-            self.px(8),
+            pal.tok.r_card,
+            scale,
             pal.card,
             pal.hairline,
-            line_px,
         );
 
         let Some(lp) = self.list_pages.get(snap).cloned() else {
@@ -4602,18 +5372,31 @@ impl CompMgmtApp {
         let sb_w = if need_sb { self.px(10) } else { 0 };
         let inner_w = (r.w - self.px(2) - sb_w).max(self.px(80));
 
-        // Header strip
-        surf.fill_rect(
+        // Header strip with rounded/sharp top corners matching card_r
+        let hdr_fill_h = (head_h + card_r).min(r.h - line_px);
+        draw_modern::fill_rounded_rect(
+            surf,
             r.x + line_px,
             r.y + line_px,
-            r.w - line_px * 2,
-            head_h - line_px,
+            (r.w - line_px * 2).max(1),
+            hdr_fill_h.max(1),
+            (card_r - line_px).max(0),
             pal.table_head,
         );
+        let restore_h = (r.y + line_px + hdr_fill_h - (r.y + head_h)).max(0);
+        if restore_h > 0 {
+            surf.fill_rect(
+                r.x + line_px,
+                r.y + head_h,
+                (r.w - line_px * 2).max(1),
+                restore_h,
+                pal.card,
+            );
+        }
         surf.fill_rect(
             r.x + line_px,
             r.y + head_h - line_px,
-            r.w - line_px * 2,
+            (r.w - line_px * 2).max(1),
             line_px,
             pal.hairline,
         );
@@ -4667,6 +5450,7 @@ impl CompMgmtApp {
         let scroll_y = lp.scroll_y.min(lp.rows.len().saturating_sub(vis_rows));
 
         let users_ref = self.users_snap.clone();
+        let sharp = pal.ui_style == UiStyle::Classic;
 
         for (vi, row) in lp.rows.iter().skip(scroll_y).take(vis_rows).enumerate() {
             let ry = r.y + head_h + (vi as i32) * row_h;
@@ -4677,16 +5461,20 @@ impl CompMgmtApp {
             };
             let is_sel = row.enabled && lp.selected.as_deref() == Some(row.key.as_str());
             let is_hov = row.enabled && self.is_hovered(&act);
+            let row_rad = pal.rad(6, rr.w, rr.h, scale);
 
             if is_sel {
+                draw_modern::fill_rounded_rect(surf, rr.x, rr.y, rr.w, rr.h, row_rad, pal.nav_active);
+                let bar_w = self.px(3).max(2);
+                let bar_r = if sharp { 0 } else { bar_w / 2 };
                 draw_modern::fill_rounded_rect(
                     surf,
-                    rr.x,
-                    rr.y,
-                    rr.w,
-                    rr.h,
-                    self.px(6),
-                    pal.accent_tint(pal.card, if pal.light { 0.14 } else { 0.26 }),
+                    rr.x + self.px(2),
+                    rr.y + self.px(5),
+                    bar_w,
+                    (rr.h - self.px(10)).max(4),
+                    bar_r,
+                    pal.accent,
                 );
             } else if is_hov {
                 draw_modern::fill_rounded_rect(
@@ -4695,8 +5483,18 @@ impl CompMgmtApp {
                     rr.y,
                     rr.w,
                     rr.h,
-                    self.px(6),
+                    row_rad,
                     pal.table_row_hover,
+                );
+            } else if vi % 2 == 1 && row.enabled {
+                draw_modern::fill_rounded_rect(
+                    surf,
+                    rr.x,
+                    rr.y,
+                    rr.w,
+                    rr.h,
+                    row_rad,
+                    pal.row_alt,
                 );
             }
 
@@ -4738,29 +5536,56 @@ impl CompMgmtApp {
                 // Special badge rendering for Users Role column (ci == 2)
                 if is_users_table && ci == 2 {
                     let acct = users_ref.as_ref().and_then(|u| u.account(&row.key));
-                    let (badge_txt, bg, fg) = if let Some(a) = acct {
-                        if a.admin {
-                            ("Admin", pal.badge_info_bg, pal.badge_info_fg)
-                        } else if a.kind == "user" {
-                            ("Standard", pal.badge_ok_bg, pal.badge_ok_fg)
+                    let (badge_txt, bg, fg): (std::borrow::Cow<'_, str>, _, _) =
+                        if let Some(a) = acct {
+                            if a.admin {
+                                (
+                                    std::borrow::Cow::Borrowed(i18n::tr("Admin")),
+                                    pal.badge_info_bg,
+                                    pal.badge_info_fg,
+                                )
+                            } else if a.kind == "user" {
+                                (
+                                    std::borrow::Cow::Borrowed(i18n::tr("Standard")),
+                                    pal.badge_ok_bg,
+                                    pal.badge_ok_fg,
+                                )
+                            } else {
+                                (
+                                    std::borrow::Cow::Borrowed(i18n::t(MsgKey::System)),
+                                    pal.badge_muted_bg,
+                                    pal.badge_muted_fg,
+                                )
+                            }
                         } else {
-                            ("System", pal.badge_muted_bg, pal.badge_muted_fg)
-                        }
-                    } else {
-                        (cell.as_str(), pal.badge_muted_bg, pal.badge_muted_fg)
-                    };
-                    let bw = text.measure_width(badge_txt, 10.5, scale, FontRole::UiBold) + self.px(14);
+                            (
+                                std::borrow::Cow::Borrowed(cell.as_str()),
+                                pal.badge_muted_bg,
+                                pal.badge_muted_fg,
+                            )
+                        };
+                    let bw = text.measure_width(badge_txt.as_ref(), 10.5, scale, FontRole::UiBold)
+                        + self.px(14);
                     let bh = self.px(20);
                     let py = ry + (row_h - bh) / 2;
                     let bx = cell_x + self.px(4);
                     if bx + bw <= clip_r {
-                        draw_modern::draw_pill(surf, bx, py, bw, bh, bg, None);
+                        draw_modern::draw_pill(
+                            surf,
+                            bx,
+                            py,
+                            bw,
+                            bh,
+                            pal.pill_rad(bw, bh, scale),
+                            bg,
+                            None,
+                        );
                         surf.draw_text(
                             text,
                             bx + self.px(7),
                             py + (bh + self.px(8)) / 2,
                             clip_r,
-                            badge_txt,
+                            badge_txt.as_ref(),
                             10.5,
                             scale,
                             FontRole::UiBold,
@@ -4770,11 +5595,21 @@ impl CompMgmtApp {
                     // Secondary "No login" pill if applicable
                     if let Some(a) = acct {
                         if !a.can_sign_in() {
-                            let nl = "No login";
-                            let nw = text.measure_width(nl, 10.0, scale, FontRole::UiRegular) + self.px(12);
+                            let nl = i18n::tr("No login");
+                            let nw = text.measure_width(nl, 10.0, scale, FontRole::UiRegular)
+                                + self.px(12);
                             let nx = bx + bw + self.px(6);
                             if nx + nw <= clip_r {
-                                draw_modern::draw_pill(surf, nx, py, nw, bh, pal.badge_warn_bg, None);
+                                draw_modern::draw_pill(
+                                    surf,
+                                    nx,
+                                    py,
+                                    nw,
+                                    bh,
+                                    pal.pill_rad(nw, bh, scale),
+                                    pal.badge_warn_bg,
+                                    None,
+                                );
                                 surf.draw_text(
                                     text,
                                     nx + self.px(6),
@@ -4846,7 +5681,7 @@ impl CompMgmtApp {
                     sb.thumb_y,
                     sb.track_w,
                     sb.thumb_h,
-                    sb.track_w / 2,
+                    pal.pill_rad(sb.track_w, sb.thumb_h, scale),
                     self.scroll_thumb_color(active),
                 );
             }
@@ -4872,21 +5707,31 @@ impl CompMgmtApp {
         let scale = self.scale;
         let line_px = self.px(1).max(1);
 
-        draw_modern::draw_card(
+        pal.draw_elevated_card(
             surf,
             cr.x,
             cr.y,
             cr.w,
             cr.h,
-            self.px(10),
+            pal.tok.r_card,
+            scale,
             pal.card,
             pal.hairline,
-            line_px,
         );
         let tile_sz = self.px(44);
         let ix = cr.x + self.px(20);
         let iy = cr.y + self.px(20);
-        draw_modern::fill_rounded_rect(surf, ix, iy, tile_sz, tile_sz, self.px(8), pal.pill_bg);
+        draw_modern::draw_card(
+            surf,
+            ix,
+            iy,
+            tile_sz,
+            tile_sz,
+            pal.tile_rad(tile_sz, tile_sz, scale),
+            pal.pill_bg,
+            pal.hairline,
+            line_px,
+        );
         let ic_sz = self.px(24).max(16) as u32;
         let pix = icons.get(icon, ic_sz, &pal, disabled_icon);
         surf.blit_icon(
@@ -4908,7 +5753,17 @@ impl CompMgmtApp {
             pal.text,
         );
         let bw = text.measure_width(badge, 10.5, scale, FontRole::UiBold) + self.px(14);
-        draw_modern::draw_pill(surf, tx, iy + self.px(26), bw, self.px(18), badge_bg, None);
+        let bh = self.px(18);
+        draw_modern::draw_pill(
+            surf,
+            tx,
+            iy + self.px(26),
+            bw,
+            bh,
+            pal.pill_rad(bw, bh, scale),
+            badge_bg,
+            None,
+        );
         surf.draw_text(
             text,
             tx + self.px(7),
@@ -4937,11 +5792,7 @@ impl CompMgmtApp {
 
     fn scroll_thumb_color(&self, active: bool) -> Rgb {
         if active {
-            if self.pal.light {
-                (0x92, 0x9c, 0xad)
-            } else {
-                (0x6e, 0x7e, 0x9c)
-            }
+            self.pal.text_dim
         } else {
             self.pal.scroll_handle
         }
@@ -4976,7 +5827,7 @@ impl CompMgmtApp {
                 sb.thumb_y,
                 sb.track_w,
                 sb.thumb_h,
-                sb.track_w / 2,
+                self.pal.pill_rad(sb.track_w, sb.thumb_h, self.scale),
                 self.scroll_thumb_color(active),
             );
         }
@@ -5179,6 +6030,7 @@ pub fn run_window(
     mut server: Option<LineServer>,
     opts: RunOptions,
 ) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
 
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
@@ -5240,7 +6092,8 @@ pub fn run_window(
         return 1;
     };
 
-    window_geom::set_window_title(&conn, win.window, snapins::TITLE);
+    let win_title = i18n::tr(snapins::TITLE);
+    window_geom::set_window_title(&conn, win.window, win_title);
     window_geom::set_wm_class(&conn, win.window, snapins::APP_NAME, snapins::APP_NAME);
 
     let mut focus_mgr = match FocusManager::new(&conn, screen_num, win.window) {
@@ -6383,6 +7236,10 @@ pub fn run_window(
             dirty = false;
         }
 
+        if app.quit_requested || wake::stop_requested() {
+            break;
+        }
+
         // 8. Efficient poll(2) sleep (zero busy spin)
         let mut fds = Vec::with_capacity(6);
         fds.push(libc::pollfd {
@@ -6597,7 +7454,7 @@ fn open_account_props(
 
     if snap == "lusrmgr/users" {
         if let Some(acct) = users_snap.account(key) {
-            app.active_dialog = Some(format!("{} Properties", acct.name));
+            app.active_dialog = Some(display_props_title(&acct.name));
             let mut repaint = || {
                 let _ = surf.present(conn, win, gc, depth);
                 let _ = conn.flush();
@@ -6618,7 +7475,7 @@ fn open_account_props(
             app.active_dialog = None;
         }
     } else if let Some(grp) = users_snap.group(key) {
-        app.active_dialog = Some(format!("{} Properties", grp.name));
+        app.active_dialog = Some(display_props_title(&grp.name));
         let mut repaint = || {
             let _ = surf.present(conn, win, gc, depth);
             let _ = conn.flush();
@@ -6730,7 +7587,7 @@ fn dispatch_action(
                 statusbar: app.settings.statusbar,
                 actions_pane: app.settings.actions_pane,
             };
-            app.active_dialog = Some("Customize View".to_string());
+            app.active_dialog = Some(i18n::tr("Customize View").to_owned());
             let mut on_toggle = |k: &str, v: bool, txt: &mut TextEngine| {
                 let _ = app.set_option(k, json!(v), true, mmc_icons);
                 app.render(surf, txt, mmc_icons);
@@ -6755,7 +7612,7 @@ fn dispatch_action(
         "help" | "about" => {
             let light = app.pal.light;
             let scale = app.scale;
-            app.active_dialog = Some("About Computer Management".to_string());
+            app.active_dialog = Some(i18n::tr("About Computer Management").to_owned());
             let mut repaint = || {
                 let _ = surf.present(conn, win, gc, depth);
                 let _ = conn.flush();
@@ -6801,7 +7658,7 @@ fn copy_selected_text(app: &CompMgmtApp) -> Option<String> {
         let rows = app.perf.rows();
         if let Some(i) = app.perf_selected {
             if let Some((k, v)) = rows.get(i) {
-                return Some(format!("{k}\t{v}"));
+                return Some(format!("{}\t{v}", i18n::tr(k)));
             }
         }
         return None;

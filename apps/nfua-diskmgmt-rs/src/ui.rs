@@ -1,6 +1,11 @@
-//! Modern Disk Management main window renderer, layout engine, hit-tester,
-//! column sorting, contextual action toolbar, and Graphical Disk Map widget.
+//! NFUA OS 5.0 (Titanium Neon C6) Disk Management main window renderer, layout engine,
+//! hit-tester, column sorting, contextual pill toolbar, elevated card frames, and
+//! Graphical Disk & Partition Map widget.
 
+use std::borrow::Cow;
+
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::{draw_card, mix_rgb};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -10,7 +15,7 @@ use crate::icons::{
     draw_drive_icon, draw_padlock, draw_sort_arrow, draw_tool_glyph, DriveIconKind, ToolGlyph,
 };
 use crate::model::{
-    format_gb, format_pct, Disk, ItemRef, Layout, Segment, Volume, BASIC_DATA,
+    format_gb, format_pct, Disk, ItemRef, Layout, Segment, Volume, BASIC_DATA, GIB, MIB,
 };
 use crate::ntfs_fstab;
 use crate::palette::{Palette, Rgb};
@@ -27,7 +32,7 @@ pub const VOL_COL_NAMES: &[&str] = &[
     "Free Space",
     "% Free",
 ];
-pub const VOL_COL_DEFAULT_W: &[i32] = &[165, 58, 52, 86, 200, 86, 86, 110];
+pub const VOL_COL_DEFAULT_W: &[i32] = &[165, 68, 56, 136, 190, 90, 116, 108];
 
 pub const DISK_COL_NAMES: &[&str] = &[
     "Disk",
@@ -38,7 +43,37 @@ pub const DISK_COL_NAMES: &[&str] = &[
     "Device Type",
     "Partition Style",
 ];
-pub const DISK_COL_DEFAULT_W: &[i32] = &[95, 76, 92, 120, 86, 92, 100];
+pub const DISK_COL_DEFAULT_W: &[i32] = &[95, 76, 94, 158, 90, 102, 114];
+
+fn vol_col_label(col: &'static str) -> &'static str {
+    if col == "Volume" && i18n::current_locale() != "en" {
+        i18n::tr("Volumes")
+    } else {
+        i18n::tr(col)
+    }
+}
+
+fn pane_counts_summary(disks: usize, volumes: usize) -> String {
+    if i18n::current_locale() == "en" {
+        format!("{disks} disks \u{00b7} {volumes} volumes")
+    } else {
+        format!(
+            "{}: {disks} \u{00b7} {}: {volumes}",
+            i18n::tr("Disks"),
+            i18n::tr("Volumes")
+        )
+    }
+}
+
+fn disk_display_name(raw: &str) -> String {
+    if i18n::current_locale() == "en" {
+        raw.to_string()
+    } else if let Some(rest) = raw.strip_prefix("Disk ") {
+        format!("{} {rest}", i18n::tr("Disk"))
+    } else {
+        i18n::tr_dyn(raw).into_owned()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneView {
@@ -164,6 +199,7 @@ pub struct UiState {
     pub hover_menu: Option<usize>,
     pub active_menu: Option<usize>,
     pub hover_tool: Option<ToolId>,
+    pub pressed_tool: Option<ToolId>,
     pub hover_splitter: bool,
     pub dragging_splitter: bool,
     pub hover_vol_col_sep: Option<usize>,
@@ -205,6 +241,7 @@ impl Default for UiState {
             hover_menu: None,
             active_menu: None,
             hover_tool: None,
+            pressed_tool: None,
             hover_splitter: false,
             dragging_splitter: false,
             hover_vol_col_sep: None,
@@ -579,6 +616,106 @@ pub(crate) fn fill_circle(surf: &mut ShmSurface, cx: f32, cy: f32, radius: f32, 
     }
 }
 
+/// Mask out pixels in the four `rad x rad` outer corner regions of `r` with `outer_bg`
+/// so scrolled rectangular row/map content respects crisp rounded inner wells.
+pub(crate) fn mask_rounded_outer_corners(surf: &mut ShmSurface, r: Rect, radius: i32, outer_bg: Rgb) {
+    let rad = radius.clamp(0, r.w.min(r.h) / 2);
+    if rad <= 0 {
+        return;
+    }
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = r.right().min(sw);
+    let y1 = r.bottom().min(sh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let cx = r.x as f32 + r.w as f32 * 0.5;
+    let cy = r.y as f32 + r.h as f32 * 0.5;
+    let hx = r.w as f32 * 0.5;
+    let hy = r.h as f32 * 0.5;
+    let rad_f = rad as f32;
+    let mid_y0 = (r.y + rad).clamp(y0, y1);
+    let mid_y1 = (r.bottom() - rad).clamp(y0, y1);
+    let inner_x0 = (r.x + rad).clamp(x0, x1);
+    let inner_x1 = (r.right() - rad).clamp(x0, x1);
+    let buf = surf.pixels_mut();
+
+    for py in (y0..mid_y0).chain(mid_y1..y1) {
+        let py_f = py as f32 + 0.5;
+        let row_off = (py * sw) as usize;
+        for px_i in (x0..inner_x0).chain(inner_x1..x1) {
+            let d = rounded_rect_sdf(px_i as f32 + 0.5, py_f, cx, cy, hx, hy, rad_f);
+            let out_a = (d + 0.5).clamp(0.0, 1.0);
+            if out_a > 0.005 {
+                let idx = (row_off + px_i as usize) * 4;
+                blend_px_buf(buf, idx, outer_bg, out_a);
+            }
+        }
+    }
+}
+
+/// Draw an elevated NFUA 5.0 pane card with a 3px accent bar, bold title, optional
+/// right-side summary badge, and return the inner well rect below the card header.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_pane_card_frame(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    title: &str,
+    summary_pill: &str,
+    active_focus: bool,
+    scale: f32,
+    pal: &Palette,
+) -> Rect {
+    draw_card(surf, r.x, r.y, r.w, r.h, scale, &pal.tok);
+    let pad_x = px(12, scale);
+    let pad_top = px(9, scale);
+    let head_h = px(22, scale);
+    let bar_w = px(3, scale).max(2);
+    let bar_r = Rect::new(r.x + pad_x, r.y + pad_top + px(2, scale), bar_w, px(16, scale));
+    let bar_col = if active_focus {
+        pal.accent
+    } else {
+        mix_rgb(pal.accent, pal.text_dim, 0.38)
+    };
+    fill_rounded_rect(surf, bar_r, (bar_w / 2).max(1), bar_col);
+
+    let title_lpx = 12.5f32;
+    let lm = text.layout_line(title, title_lpx, scale, FontRole::UiBold);
+    let tx = bar_r.right() + px(8, scale);
+    let ty = r.y + pad_top + (head_h - lm.line_height_phys) / 2 + lm.ascent_phys;
+
+    let sum_w = if !summary_pill.is_empty() {
+        let sm_lm = text.layout_line(summary_pill, 10.5, scale, FontRole::UiBold);
+        let sw = (sm_lm.width_phys + px(14, scale)).min((r.w / 3).max(px(40, scale)));
+        draw_badge_pill(
+            surf,
+            text,
+            r.right() - pad_x - sw,
+            r.y + pad_top + head_h / 2,
+            sw,
+            summary_pill,
+            pal.badge_neutral_bg,
+            pal.badge_neutral_fg,
+            10.5,
+            scale,
+        )
+    } else {
+        0
+    };
+
+    let max_tr = r.right() - pad_x - if sum_w > 0 { sum_w + px(8, scale) } else { 0 };
+    let shown = elide_dots(text, title, (max_tr - tx).max(20), title_lpx, scale, FontRole::UiBold);
+    surf.draw_text(text, tx, ty, max_tr, &shown, title_lpx, scale, FontRole::UiBold, pal.text);
+
+    let top = r.y + pad_top + head_h + px(6, scale);
+    let bot = r.bottom() - px(10, scale);
+    Rect::new(r.x + pad_x, top, (r.w - pad_x * 2).max(12), (bot - top).max(20))
+}
+
 /// Choose distinct badge pill colors for a filesystem display string.
 pub(crate) fn fs_badge_colors(fs: &str, pal: &Palette) -> (Rgb, Rgb) {
     let low = fs.to_ascii_lowercase();
@@ -658,11 +795,30 @@ fn draw_badge_pill(
     font_lpx: f32,
     scale: f32,
 ) -> i32 {
-    if label.is_empty() || max_w < px(16, scale) {
+    draw_badge_pill_pad(surf, text, x, cy, max_w, label, bg, fg, font_lpx, 7, 19, scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_badge_pill_pad(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    cy: i32,
+    max_w: i32,
+    label: &str,
+    bg: Rgb,
+    fg: Rgb,
+    font_lpx: f32,
+    pad_lpx: i32,
+    h_lpx: i32,
+    scale: f32,
+) -> i32 {
+    if label.is_empty() || max_w < px(14, scale) {
         return 0;
     }
-    let pad_x = px(6, scale);
-    let h = px(18, scale);
+    let one = px(1, scale).max(1);
+    let pad_x = px(pad_lpx, scale);
+    let h = px(h_lpx, scale);
     let shown = elide_dots(
         text,
         label,
@@ -674,7 +830,9 @@ fn draw_badge_pill(
     let lm = text.layout_line(&shown, font_lpx, scale, FontRole::UiBold);
     let pw = (lm.width_phys + pad_x * 2).min(max_w);
     let r = Rect::new(x, cy - h / 2, pw, h);
-    fill_rounded_rect(surf, r, px(4, scale), bg);
+    let rad = px(5, scale).min(h / 2);
+    fill_rounded_rect(surf, r, rad, bg);
+    stroke_rounded_rect(surf, r, rad, one, mix_rgb(bg, fg, 0.24));
     let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
     surf.draw_text(
         text,
@@ -688,6 +846,24 @@ fn draw_badge_pill(
         fg,
     );
     pw
+}
+
+fn format_compact_cap(n: u64, ultra: bool) -> String {
+    if n < GIB {
+        let mb = ((n as f64) / (MIB as f64)).round() as u64;
+        if ultra {
+            format!("{mb}M")
+        } else {
+            format!("{mb} MB")
+        }
+    } else {
+        let gb = (n as f64) / (GIB as f64);
+        if ultra {
+            format!("{gb:.0}G")
+        } else {
+            format!("{gb:.1} GB")
+        }
+    }
 }
 
 /// Scroll offset that shows the item at content offset `top` (height `h`) inside a
@@ -953,6 +1129,7 @@ struct ToolbarSpec {
     enabled: bool,
     locked: bool,
     primary: bool,
+    danger: bool,
     tooltip: Option<String>,
 }
 
@@ -962,8 +1139,8 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
     // 1. Open
     let (open_en, open_tip) = match &sel_item {
         Some(ItemRef::Volume(v)) if v.mounted() => (true, None),
-        Some(ItemRef::Volume(_)) => (false, Some("Mount this volume first to open it.".into())),
-        _ => (false, Some("Select a mounted volume to open it.".into())),
+        Some(ItemRef::Volume(_)) => (false, Some(i18n::tr("Mount this volume first to open it.").into())),
+        _ => (false, Some(i18n::tr("Select a mounted volume to open it.").into())),
     };
 
     // 2. Resize (unified Shrink / Extend)
@@ -975,16 +1152,16 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             if s_why.is_none() || e_why.is_none() {
                 (true, false, None)
             } else {
-                let tip = s_why.or(e_why);
+                let tip = s_why.or(e_why).map(|s| i18n::tr_dyn(&s).into_owned());
                 (false, locked, tip)
             }
         }
         Some(ItemRef::Disk(d)) if d.protected() => (
             false,
             true,
-            Some("Protected (Tier A): select a non-system volume to resize.".into()),
+            Some(i18n::tr("Protected (Tier A): select a non-system volume to resize.").into()),
         ),
-        _ => (false, false, Some("Select a volume to shrink or extend.".into())),
+        _ => (false, false, Some(i18n::tr("Select a volume to shrink or extend.").into())),
     };
 
     // 3. Change Letter
@@ -992,12 +1169,12 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         Some(item @ ItemRef::Volume(v)) => {
             let why = available(lay, item, "paths");
             let locked = v.protected();
-            (why.is_none(), locked && why.is_some(), why)
+            (why.is_none(), locked && why.is_some(), why.map(|s| i18n::tr_dyn(&s).into_owned()))
         }
         _ => (
             false,
             false,
-            Some("Select a volume to change its drive letter or paths.".into()),
+            Some(i18n::tr("Select a volume to change its drive letter or paths.").into()),
         ),
     };
 
@@ -1007,17 +1184,27 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             if v.mounted() {
                 let why = available(lay, item, "unmount");
                 let locked = v.protected();
-                ("Unmount".to_string(), why.is_none(), locked && why.is_some(), why)
+                (
+                    i18n::tr("Unmount").to_string(),
+                    why.is_none(),
+                    locked && why.is_some(),
+                    why.map(|s| i18n::tr_dyn(&s).into_owned()),
+                )
             } else {
                 let why = available(lay, item, "mount");
-                ("Mount".to_string(), why.is_none(), false, why)
+                (
+                    i18n::tr("Mount").to_string(),
+                    why.is_none(),
+                    false,
+                    why.map(|s| i18n::tr_dyn(&s).into_owned()),
+                )
             }
         }
         _ => (
-            "Mount".to_string(),
+            i18n::tr("Mount").to_string(),
             false,
             false,
-            Some("Select a volume to mount or unmount it.".into()),
+            Some(i18n::tr("Select a volume to mount or unmount it.").into()),
         ),
     };
 
@@ -1027,16 +1214,16 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             let st = ntfs_fstab::automount_status(v, false);
             let locked = v.protected() || v.is_efi() || v.swap;
             let tip = if st.eligible {
-                Some("Auto-mount at boot (for games & apps)".into())
+                Some(i18n::tr("Auto-mount at boot (for games & apps)").into())
             } else {
-                Some(st.why)
+                Some(i18n::tr_dyn(&st.why).into_owned())
             };
             (st.eligible, locked && !st.eligible, tip)
         }
         _ => (
             false,
             false,
-            Some("Select a data volume to configure auto-mount at boot (for games & apps).".into()),
+            Some(i18n::tr("Select a data volume to configure auto-mount at boot (for games & apps).").into()),
         ),
     };
 
@@ -1045,14 +1232,14 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         Some(item @ ItemRef::Volume(v)) => {
             let why = available(lay, item, "format");
             let locked = v.protected();
-            (why.is_none(), locked && why.is_some(), why)
+            (why.is_none(), locked && why.is_some(), why.map(|s| i18n::tr_dyn(&s).into_owned()))
         }
         Some(ItemRef::Disk(d)) if d.protected() => (
             false,
             true,
-            Some("Protected (Tier A): the running system disk cannot be formatted.".into()),
+            Some(i18n::tr("Protected (Tier A): the running system disk cannot be formatted.").into()),
         ),
-        _ => (false, false, Some("Select a volume to format.".into())),
+        _ => (false, false, Some(i18n::tr("Select a volume to format.").into())),
     };
 
     // 6. New Volume
@@ -1060,12 +1247,12 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         Some(item @ ItemRef::Gap(g, _)) => {
             let why = available(lay, item, "new");
             let locked = !g.disk_refuse.is_empty();
-            (why.is_none(), locked && why.is_some(), why)
+            (why.is_none(), locked && why.is_some(), why.map(|s| i18n::tr_dyn(&s).into_owned()))
         }
         _ => (
             false,
             false,
-            Some("Select unallocated space to create a new volume.".into()),
+            Some(i18n::tr("Select unallocated space to create a new volume.").into()),
         ),
     };
 
@@ -1074,7 +1261,7 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         Some(ItemRef::Disk(_)) | Some(ItemRef::Volume(_)) => (true, None),
         _ => (
             false,
-            Some("Select a disk or volume to view its properties.".into()),
+            Some(i18n::tr("Select a disk or volume to view its properties.").into()),
         ),
     };
 
@@ -1082,28 +1269,35 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
         ToolbarSpec {
             id: ToolId::Open,
             glyph: ToolGlyph::Open,
-            label: "Open".into(),
+            label: i18n::tr("Open").into(),
             enabled: open_en,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: open_tip,
         },
         ToolbarSpec {
             id: ToolId::Resize,
             glyph: ToolGlyph::Resize,
-            label: "Resize".into(),
+            label: if compact && i18n::current_locale() == "uk" {
+                "Розмір".into()
+            } else {
+                i18n::tr("Resize").into()
+            },
             enabled: resize_en,
             locked: resize_locked,
             primary: false,
+            danger: false,
             tooltip: resize_tip,
         },
         ToolbarSpec {
             id: ToolId::ChangeLetter,
             glyph: ToolGlyph::Letter,
-            label: if compact { "Letter".into() } else { "Change Letter".into() },
+            label: if compact { i18n::tr("Letter").into() } else { i18n::tr("Change Letter").into() },
             enabled: letter_en,
             locked: letter_locked,
             primary: false,
+            danger: false,
             tooltip: letter_tip,
         },
         ToolbarSpec {
@@ -1113,51 +1307,65 @@ fn build_toolbar_specs(lay: &Layout, selected: Option<&str>, compact: bool) -> V
             enabled: mount_en,
             locked: mount_locked,
             primary: false,
+            danger: false,
             tooltip: mount_tip,
         },
         ToolbarSpec {
             id: ToolId::AutoMount,
             glyph: ToolGlyph::Mount,
-            label: if compact { "Auto-Mount".into() } else { "Auto-Mount at Boot".into() },
+            label: if compact {
+                if i18n::current_locale() == "uk" {
+                    "Автомонт.".into()
+                } else {
+                    i18n::tr("Auto-Mount").into()
+                }
+            } else {
+                i18n::tr("Auto-Mount at Boot").into()
+            },
             enabled: auto_en,
             locked: auto_locked,
             primary: false,
+            danger: false,
             tooltip: auto_tip,
         },
         ToolbarSpec {
             id: ToolId::Format,
             glyph: ToolGlyph::Format,
-            label: "Format".into(),
+            label: i18n::tr("Format").into(),
             enabled: fmt_en,
             locked: fmt_locked,
             primary: false,
+            danger: true,
             tooltip: fmt_tip,
         },
         ToolbarSpec {
             id: ToolId::NewVolume,
             glyph: ToolGlyph::NewVol,
-            label: if compact { "New Vol".into() } else { "New Volume".into() },
+            label: if compact { i18n::tr("New Vol").into() } else { i18n::tr("New Volume").into() },
             enabled: new_en,
             locked: new_locked,
             primary: new_en,
+            danger: false,
             tooltip: new_tip,
         },
         ToolbarSpec {
             id: ToolId::Properties,
             glyph: ToolGlyph::Properties,
-            label: "Properties".into(),
+            label: i18n::tr("Properties").into(),
             enabled: props_en,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: props_tip,
         },
         ToolbarSpec {
             id: ToolId::WriteIso,
             glyph: ToolGlyph::Usb,
-            label: if compact { "Write USB".into() } else { "Write ISO to USB".into() },
+            label: if compact { i18n::tr("Write USB").into() } else { i18n::tr("Write ISO to USB").into() },
             enabled: true,
             locked: false,
             primary: false,
+            danger: false,
             tooltip: None,
         },
     ]
@@ -1173,32 +1381,59 @@ fn draw_toolbar_pill(
     enabled: bool,
     locked: bool,
     primary: bool,
+    danger: bool,
     hovered: bool,
+    pressed: bool,
     scale: f32,
     pal: &Palette,
 ) {
     let one = px(1, scale).max(1);
-    let rad = px(6, scale);
+    let rad = r.h / 2;
     let font_lpx = 11.5f32;
+    let active_press = enabled && pressed && hovered;
 
     let (bg, border, fg, on_accent) = if !enabled {
         (
             pal.pill_disabled_bg,
             if locked && hovered {
                 pal.warn_border
+            } else if hovered {
+                pal.border
             } else {
                 pal.line
             },
             pal.disabled_text,
             false,
         )
+    } else if danger {
+        if active_press {
+            (pal.bad, pal.bad, pal.on_accent, true)
+        } else if hovered {
+            (
+                blend_rgb(pal.bad, pal.pill_bg, 0.78),
+                pal.bad,
+                pal.bad,
+                false,
+            )
+        } else {
+            (
+                blend_rgb(pal.bad, pal.pill_bg, 0.89),
+                blend_rgb(pal.bad, pal.pill_border, 0.45),
+                pal.bad,
+                false,
+            )
+        }
     } else if primary {
-        let base = if hovered {
+        let base = if active_press {
+            blend_rgb(pal.accent, (0, 0, 0), 0.14)
+        } else if hovered {
             blend_rgb(pal.accent, (255, 255, 255), 0.14)
         } else {
             pal.accent
         };
         (base, base, pal.on_accent, true)
+    } else if active_press {
+        (pal.pressed, pal.accent, pal.text, false)
     } else if hovered {
         (pal.button_hover, pal.tb_hover_border, pal.text, false)
     } else {
@@ -1214,6 +1449,11 @@ fn draw_toolbar_pill(
     let iy = r.y + (r.h - ic) / 2;
     if locked {
         draw_padlock(surf, r.x + pad_l, iy, ic);
+    } else if danger && enabled && !on_accent {
+        let mut danger_pal = *pal;
+        danger_pal.glyph = pal.bad;
+        danger_pal.glyph_blue = pal.bad;
+        draw_tool_glyph(surf, r.x + pad_l, iy, ic, glyph, enabled, false, &danger_pal);
     } else {
         draw_tool_glyph(surf, r.x + pad_l, iy, ic, glyph, enabled, on_accent, pal);
     }
@@ -1261,10 +1501,11 @@ pub fn render_main_window(
         surf.fill_rect(0, y, w, mb_h, pal.toolbar_bg);
         let mut mx = px(6, scale);
         let pad_x = px(8, scale);
-        let lm = text.layout_line("File", font_lpx, scale, FontRole::UiRegular);
+        let lm = text.layout_line(i18n::tr("File"), font_lpx, scale, FontRole::UiRegular);
         let text_top = y + (mb_h - lm.line_height_phys) / 2;
 
-        for (i, &label) in TOP_MENU_LABELS.iter().enumerate() {
+        for (i, &raw_label) in TOP_MENU_LABELS.iter().enumerate() {
+            let label = i18n::tr(raw_label);
             let lw = text
                 .layout_line(label, font_lpx, scale, FontRole::UiRegular)
                 .width_phys;
@@ -1293,22 +1534,21 @@ pub fn render_main_window(
         surf.fill_rect(0, y - one, w, one, pal.line);
 
         // 2. Modern Contextual Action Toolbar
-        let tb_h = px(40, scale);
+        let tb_h = px(42, scale);
         surf.fill_rect(0, y, w, tb_h, pal.toolbar_bg);
         surf.fill_rect(0, y + tb_h - one, w, one, pal.line);
 
-        let pill_h = px(26, scale);
+        let pill_h = px(28, scale);
         let pill_y = y + (tb_h - one - pill_h) / 2;
         let ic = px(13, scale);
-        let pad_l = px(8, scale);
-        let pad_r = px(10, scale);
+        let pad_l = px(10, scale);
+        let pad_r = px(12, scale);
         let ic_gap = px(5, scale);
         let btn_gap = px(6, scale);
-        let compact = logical_w < 890;
         let tb_font = 11.5f32;
 
         // Right-aligned Refresh pill
-        let ref_lbl = "Refresh";
+        let ref_lbl = i18n::tr("Refresh");
         let ref_tw = text
             .layout_line(ref_lbl, tb_font, scale, FontRole::UiRegular)
             .width_phys;
@@ -1323,7 +1563,9 @@ pub fn render_main_window(
             true,
             false,
             false,
+            false,
             ui.hover_tool == Some(ToolId::Refresh),
+            ui.pressed_tool == Some(ToolId::Refresh),
             scale,
             pal,
         );
@@ -1335,18 +1577,30 @@ pub fn render_main_window(
             tooltip: None,
         });
 
-        // Left contextual action pills
-        let specs = build_toolbar_specs(lay, ui.selected.as_deref(), compact);
-        let mut bx = px(10, scale);
+        // Left contextual action pills — measure full translated width first so
+        // long localized labels automatically switch to compact before any button is dropped.
+        let left_margin = px(10, scale);
         let max_right = ref_r.x - px(10, scale);
+        let avail_w = (max_right - left_margin).max(0);
+        let mut compact = logical_w < 890;
+        let mut specs = build_toolbar_specs(lay, ui.selected.as_deref(), compact);
+        if !compact {
+            let full_w = measure_toolbar_width(
+                text, &specs, tb_font, scale, pad_l, ic, ic_gap, pad_r, btn_gap,
+            );
+            if full_w > avail_w {
+                compact = true;
+                specs = build_toolbar_specs(lay, ui.selected.as_deref(), true);
+            }
+        }
+        let (use_pad_l, use_pad_r, use_btn_gap) = if compact {
+            (px(8, scale), px(10, scale), px(5, scale))
+        } else {
+            (pad_l, pad_r, btn_gap)
+        };
+        let mut bx = left_margin;
         for spec in specs {
-            let role = if spec.primary {
-                FontRole::UiBold
-            } else {
-                FontRole::UiRegular
-            };
-            let tw = text.layout_line(&spec.label, tb_font, scale, role).width_phys;
-            let bw = pad_l + ic + ic_gap + tw + pad_r;
+            let bw = toolbar_pill_width(text, &spec, tb_font, scale, use_pad_l, ic, ic_gap, use_pad_r);
             if bx + bw > max_right {
                 break;
             }
@@ -1360,7 +1614,9 @@ pub fn render_main_window(
                 spec.enabled,
                 spec.locked,
                 spec.primary,
+                spec.danger,
                 ui.hover_tool == Some(spec.id),
+                ui.pressed_tool == Some(spec.id),
                 scale,
                 pal,
             );
@@ -1371,19 +1627,22 @@ pub fn render_main_window(
                 locked: spec.locked,
                 tooltip: spec.tooltip,
             });
-            bx += bw + btn_gap;
+            bx += bw + use_btn_gap;
         }
         y += tb_h;
     }
 
     // 3. Status Bar geometry (at bottom)
-    let sb_h = px(26, scale);
+    let sb_h = px(28, scale);
     let panes_top = y;
-    let panes_h = (h - panes_top - sb_h).max(px(80, scale));
+    let panes_h = (h - panes_top - sb_h).max(px(120, scale));
+    let card_mx = px(12, scale);
+    let card_my = px(10, scale);
+    let card_w = (w - card_mx * 2).max(px(160, scale));
 
-    // 4. Split Panes
+    // 4. Split Elevated Card Panes
     if ui.bottom_view == PaneView::Hidden {
-        let top_rect = Rect::new(0, panes_top, w, panes_h);
+        let top_rect = Rect::new(card_mx, panes_top + card_my, card_w, (panes_h - card_my * 2).max(px(90, scale)));
         hits.top_pane_rect = top_rect;
         render_pane(
             surf,
@@ -1398,17 +1657,17 @@ pub fn render_main_window(
             &mut hits,
         );
     } else {
-        let split_h = px(8, scale);
-        let min_pane = px(90, scale);
-        let avail_h = (panes_h - split_h).max(min_pane * 2);
+        let split_h = px(12, scale);
+        let min_pane = px(100, scale);
+        let avail_h = (panes_h - card_my * 2 - split_h).max(min_pane * 2);
         let top_h = ((avail_h as f32) * ui.split_ratio)
             .round()
             .clamp(min_pane as f32, (avail_h - min_pane) as f32) as i32;
         let bot_h = (avail_h - top_h).max(min_pane);
 
-        let top_rect = Rect::new(0, panes_top, w, top_h);
-        let split_rect = Rect::new(0, panes_top + top_h, w, split_h);
-        let bot_rect = Rect::new(0, split_rect.bottom(), w, bot_h);
+        let top_rect = Rect::new(card_mx, panes_top + card_my, card_w, top_h);
+        let split_rect = Rect::new(card_mx, top_rect.bottom(), card_w, split_h);
+        let bot_rect = Rect::new(card_mx, split_rect.bottom(), card_w, bot_h);
 
         hits.top_pane_rect = top_rect;
         hits.splitter_rect = Some(split_rect);
@@ -1427,41 +1686,22 @@ pub fn render_main_window(
             &mut hits,
         );
 
-        // Modern draggable horizontal splitter with centered grip dots
+        // Clean NFUA 5.0 floating pill splitter grip between top and bottom cards
         let split_active = ui.hover_splitter || ui.dragging_splitter;
-        let split_bg = if split_active {
-            pal.hover
-        } else {
-            pal.toolbar_bg
-        };
-        surf.fill_rect(split_rect.x, split_rect.y, split_rect.w, split_rect.h, split_bg);
-        surf.fill_rect(
-            split_rect.x,
-            split_rect.y,
-            split_rect.w,
-            one,
-            if split_active { pal.accent } else { pal.line },
-        );
-        surf.fill_rect(
-            split_rect.x,
-            split_rect.bottom() - one,
-            split_rect.w,
-            one,
-            if split_active { pal.accent } else { pal.line },
+        let grip_w = px(44, scale);
+        let grip_h = px(4, scale).max(3);
+        let grip_r = Rect::new(
+            split_rect.x + (split_rect.w - grip_w) / 2,
+            split_rect.y + (split_rect.h - grip_h) / 2,
+            grip_w,
+            grip_h,
         );
         let grip_col = if split_active {
             pal.accent
         } else {
             pal.splitter_grip
         };
-        let dot_sz = px(2, scale).max(2);
-        let dot_step = px(6, scale);
-        let num_dots = 7;
-        let start_x = split_rect.x + (split_rect.w - (num_dots - 1) * dot_step - dot_sz) / 2;
-        let dot_y = split_rect.y + (split_rect.h - dot_sz) / 2;
-        for i in 0..num_dots {
-            surf.fill_rect(start_x + i * dot_step, dot_y, dot_sz, dot_sz, grip_col);
-        }
+        fill_rounded_rect(surf, grip_r, grip_h / 2, grip_col);
 
         render_pane(
             surf,
@@ -1483,21 +1723,45 @@ pub fn render_main_window(
     surf.fill_rect(0, sb_y, w, one, pal.line);
 
     let sb_font = 11.5f32;
-    let lm = text.layout_line("Primary", sb_font, scale, FontRole::UiRegular);
+    let lm = text.layout_line(i18n::tr("Primary"), sb_font, scale, FontRole::UiRegular);
     let sb_text_top = sb_y + (sb_h - lm.line_height_phys) / 2;
 
+    let hover_disabled_tip = if ui.status_msg.is_empty() && ui.active_menu.is_none() && !ui.dragging_splitter {
+        ui.hover_tool
+            .and_then(|tid| hits.tool_hit(tid))
+            .filter(|tb| !tb.enabled)
+            .and_then(|tb| tb.tooltip.as_deref())
+    } else {
+        None
+    };
+
     if !ui.status_msg.is_empty() {
+        let smsg = i18n::tr_dyn(&ui.status_msg);
         draw_clipped_text(
             surf,
             text,
             px(10, scale),
             sb_text_top,
             w - px(28, scale),
-            &ui.status_msg,
+            &smsg,
             sb_font,
             scale,
             FontRole::UiRegular,
             pal.text,
+            false,
+        );
+    } else if let Some(tip) = hover_disabled_tip {
+        draw_clipped_text(
+            surf,
+            text,
+            px(10, scale),
+            sb_text_top,
+            w - px(28, scale),
+            tip,
+            sb_font,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
             false,
         );
     } else {
@@ -1506,17 +1770,13 @@ pub fn render_main_window(
         let sw_h = px(8, scale);
         let sw_y = sb_y + (sb_h - sw_h) / 2;
         let legend_items: &[(Rgb, &str)] = &[
-            (pal.band_primary, "Primary"),
-            (pal.band_data, "Data"),
-            (pal.band_efi, "EFI / System"),
-            (pal.band_swap, "Swap"),
-            (pal.band_free, "Unallocated"),
+            (pal.band_primary, i18n::tr("Primary")),
+            (pal.band_data, i18n::tr("Data")),
+            (pal.band_efi, i18n::tr("EFI / System")),
+            (pal.band_swap, i18n::tr("Swap")),
+            (pal.band_free, i18n::tr("Unallocated")),
         ];
-        let summary = format!(
-            "{} disks \u{00b7} {} volumes",
-            lay.disks.len(),
-            lay.volumes.len()
-        );
+        let summary = pane_counts_summary(lay.disks.len(), lay.volumes.len());
         let sum_w = text
             .layout_line(&summary, sb_font, scale, FontRole::UiRegular)
             .width_phys;
@@ -1672,13 +1932,31 @@ fn render_volume_list(
     text: &mut TextEngine,
     lay: &Layout,
     ui: &mut UiState,
-    rect: Rect,
+    card_rect: Rect,
     pane_slot: FocusPane,
     scale: f32,
     pal: &Palette,
     hits: &mut FrameHits,
 ) {
-    surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.list_bg);
+    let active_pane = ui.window_focused && ui.focus_pane == pane_slot;
+    let sum_pill = if i18n::current_locale() == "en" {
+        format!("{} volumes", lay.volumes.len())
+    } else {
+        format!("{}: {}", i18n::tr("Volumes"), lay.volumes.len())
+    };
+    let rect = draw_pane_card_frame(
+        surf,
+        text,
+        card_rect,
+        i18n::tr("Volumes"),
+        &sum_pill,
+        active_pane,
+        scale,
+        pal,
+    );
+
+    let rad = px(8, scale).min((rect.w.min(rect.h) / 2).max(0));
+    fill_rounded_rect(surf, rect, rad, pal.list_bg);
     let one = px(1, scale).max(1);
     let hdr_h = px(26, scale);
     let row_h = px(28, scale);
@@ -1706,15 +1984,16 @@ fn render_volume_list(
     hits.vol_max_scroll = max_scroll;
 
     // Header row
-    surf.fill_rect(rect.x, rect.y, rect.w, hdr_h, pal.table_header_bg);
+    fill_rounded_top_bar(surf, Rect::new(rect.x, rect.y, rect.w, hdr_h + rad), hdr_h, rad, pal.table_header_bg);
     surf.fill_rect(rect.x, rect.y + hdr_h - one, rect.w, one, pal.line);
 
-    let lm_hdr = text.layout_line("Volume", hdr_lpx, scale, FontRole::UiBold);
+    let lm_hdr = text.layout_line(vol_col_label("Volume"), hdr_lpx, scale, FontRole::UiBold);
     let hdr_text_top = rect.y + (hdr_h - one - lm_hdr.line_height_phys) / 2;
-    let lm = text.layout_line("Volume", font_lpx, scale, FontRole::UiRegular);
+    let lm = text.layout_line(vol_col_label("Volume"), font_lpx, scale, FontRole::UiRegular);
 
     let mut cx = rect.x;
-    for (ci, &name) in VOL_COL_NAMES.iter().enumerate() {
+    for (ci, &raw_name) in VOL_COL_NAMES.iter().enumerate() {
+        let name = vol_col_label(raw_name);
         let cw = px(ui.vol_col_widths.get(ci).copied().unwrap_or(80), scale);
         if cx < rect.x + list_w {
             let clip_w = (cx + cw).min(rect.x + list_w) - cx;
@@ -1765,7 +2044,6 @@ fn render_volume_list(
 
     // Rows
     let ic = px(16, scale);
-    let active_pane = ui.window_focused && ui.focus_pane == pane_slot;
     let row_sep_col = blend_rgb(pal.list_bg, pal.line, 0.45);
     for (ri, v) in vols.iter().enumerate() {
         let ry = body_y + ri as i32 * row_h - ui.vol_scroll_y;
@@ -1807,13 +2085,14 @@ fn render_volume_list(
             let row_cy = ry + row_h / 2;
             let free = v.free();
             let fs_str = v.fs_name();
+            let fs_disp = i18n::tr_dyn(&fs_str).into_owned();
             let pct_str = format_pct(free, v.capacity());
             let vals = [
                 v.name(),
-                v.layout_str().to_string(),
-                v.vtype_str().to_string(),
-                fs_str,
-                v.status(),
+                i18n::tr_dyn(v.layout_str()).into_owned(),
+                i18n::tr_dyn(v.vtype_str()).into_owned(),
+                fs_disp,
+                i18n::tr_dyn(&v.status()).into_owned(),
                 format_gb(v.capacity()),
                 free.map(format_gb).unwrap_or_default(),
                 pct_str,
@@ -1844,8 +2123,7 @@ fn render_volume_list(
                         false,
                     );
                 } else if ci == 3 && !val.is_empty() {
-                    // Crisp colored filesystem badge pill!
-                    let (bbg, bfg) = fs_badge_colors(val, pal);
+                    let (bbg, bfg) = fs_badge_colors(&fs_str, pal);
                     draw_badge_pill(
                         surf,
                         text,
@@ -1859,7 +2137,6 @@ fn render_volume_list(
                         scale,
                     );
                 } else if ci == 7 {
-                    // Inline mini usage bar next to "% Free"
                     let cell_w = (clip_w - pad_x * 2).max(0);
                     let pct_w = px(38, scale);
                     if let Some(f) = free {
@@ -1936,7 +2213,7 @@ fn render_volume_list(
     }
 
     if needs_sb {
-        let track = Rect::new(rect.right() - sb_w, body_y, sb_w, body_h);
+        let track = Rect::new(rect.right() - sb_w, body_y, sb_w, (body_h - rad / 2).max(1));
         let active = ui.dragging_scroll == Some(ScrollPane::Vol)
             || ui.hover_scroll == Some(ScrollPane::Vol);
         if let Some((sb, thumb)) =
@@ -1947,6 +2224,9 @@ fn render_volume_list(
             hits.vol_vscroll_thumb = Some(thumb);
         }
     }
+
+    mask_rounded_outer_corners(surf, rect, rad, pal.card_bg);
+    stroke_rounded_rect(surf, rect, rad, one, pal.border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,13 +2235,31 @@ fn render_disk_list(
     text: &mut TextEngine,
     lay: &Layout,
     ui: &mut UiState,
-    rect: Rect,
+    card_rect: Rect,
     pane_slot: FocusPane,
     scale: f32,
     pal: &Palette,
     hits: &mut FrameHits,
 ) {
-    surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.list_bg);
+    let active_pane = ui.window_focused && ui.focus_pane == pane_slot;
+    let sum_pill = if i18n::current_locale() == "en" {
+        format!("{} disks", lay.all_disks().count())
+    } else {
+        format!("{}: {}", i18n::tr("Disks"), lay.all_disks().count())
+    };
+    let rect = draw_pane_card_frame(
+        surf,
+        text,
+        card_rect,
+        i18n::tr("Disks"),
+        &sum_pill,
+        active_pane,
+        scale,
+        pal,
+    );
+
+    let rad = px(8, scale).min((rect.w.min(rect.h) / 2).max(0));
+    fill_rounded_rect(surf, rect, rad, pal.list_bg);
     let one = px(1, scale).max(1);
     let hdr_h = px(26, scale);
     let row_h = px(28, scale);
@@ -1991,15 +2289,16 @@ fn render_disk_list(
     }
     hits.disk_max_scroll = max_scroll;
 
-    surf.fill_rect(rect.x, rect.y, rect.w, hdr_h, pal.table_header_bg);
+    fill_rounded_top_bar(surf, Rect::new(rect.x, rect.y, rect.w, hdr_h + rad), hdr_h, rad, pal.table_header_bg);
     surf.fill_rect(rect.x, rect.y + hdr_h - one, rect.w, one, pal.line);
 
-    let lm_hdr = text.layout_line("Disk", hdr_lpx, scale, FontRole::UiBold);
+    let lm_hdr = text.layout_line(i18n::tr("Disk"), hdr_lpx, scale, FontRole::UiBold);
     let hdr_text_top = rect.y + (hdr_h - one - lm_hdr.line_height_phys) / 2;
-    let lm = text.layout_line("Disk", font_lpx, scale, FontRole::UiRegular);
+    let lm = text.layout_line(i18n::tr("Disk"), font_lpx, scale, FontRole::UiRegular);
 
     let mut cx = rect.x;
-    for (ci, &name) in DISK_COL_NAMES.iter().enumerate() {
+    for (ci, &raw_name) in DISK_COL_NAMES.iter().enumerate() {
+        let name = i18n::tr(raw_name);
         let cw = px(ui.disk_col_widths.get(ci).copied().unwrap_or(85), scale);
         if cx < rect.x + list_w {
             let clip_w = (cx + cw).min(rect.x + list_w) - cx;
@@ -2054,7 +2353,6 @@ fn render_disk_list(
     });
 
     let ic = px(16, scale);
-    let active_pane = ui.window_focused && ui.focus_pane == pane_slot;
     let row_sep_col = blend_rgb(pal.list_bg, pal.line, 0.45);
     for (ri, d) in disks.iter().enumerate() {
         let ry = body_y + ri as i32 * row_h - ui.disk_scroll_y;
@@ -2094,14 +2392,15 @@ fn render_disk_list(
             let text_top = ry + (row_h - lm.line_height_phys) / 2;
             let row_cy = ry + row_h / 2;
             let unalloc = d.unallocated();
+            let raw_status = d.status();
             let vals = [
-                d.name(),
-                d.dtype().to_string(),
+                disk_display_name(&d.name()),
+                i18n::tr_dyn(d.dtype()).into_owned(),
                 if d.size > 0 { format_gb(d.size) } else { String::new() },
-                if unalloc > 0 { format_gb(unalloc) } else { "0 MB".into() },
-                d.status().to_string(),
-                d.device_type(),
-                d.style().to_string(),
+                if unalloc > 0 { format_gb(unalloc) } else { i18n::tr("0 MB").into() },
+                i18n::tr_dyn(raw_status).into_owned(),
+                i18n::tr_dyn(&d.device_type()).into_owned(),
+                i18n::tr_dyn(d.style()).into_owned(),
             ];
             let mut col_x = rect.x;
             for (ci, val) in vals.iter().enumerate() {
@@ -2137,7 +2436,7 @@ fn render_disk_list(
                     );
                 } else if ci == 4 {
                     let dot_r = (3.0 * scale).max(2.5);
-                    let dot_col = if d.status() == "Online" {
+                    let dot_col = if raw_status == "Online" {
                         pal.good
                     } else {
                         pal.text_dim
@@ -2198,7 +2497,7 @@ fn render_disk_list(
     }
 
     if needs_sb {
-        let track = Rect::new(rect.right() - sb_w, body_y, sb_w, body_h);
+        let track = Rect::new(rect.right() - sb_w, body_y, sb_w, (body_h - rad / 2).max(1));
         let active = ui.dragging_scroll == Some(ScrollPane::Disk)
             || ui.hover_scroll == Some(ScrollPane::Disk);
         if let Some((sb, thumb)) =
@@ -2209,6 +2508,9 @@ fn render_disk_list(
             hits.disk_vscroll_thumb = Some(thumb);
         }
     }
+
+    mask_rounded_outer_corners(surf, rect, rad, pal.card_bg);
+    stroke_rounded_rect(surf, rect, rad, one, pal.border);
 }
 
 pub fn compute_segment_widths(sizes: &[u64], avail: i32, min_w: i32, sep: i32) -> Vec<i32> {
@@ -2244,24 +2546,38 @@ fn render_disk_map(
     text: &mut TextEngine,
     lay: &Layout,
     ui: &mut UiState,
-    rect: Rect,
+    card_rect: Rect,
     pane_slot: FocusPane,
     scale: f32,
     pal: &Palette,
     hits: &mut FrameHits,
 ) {
-    surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.map_bg);
+    let active_pane = ui.window_focused && ui.focus_pane == pane_slot;
+    let sum_pill = pane_counts_summary(lay.disks.len(), lay.volumes.len());
+    let rect = draw_pane_card_frame(
+        surf,
+        text,
+        card_rect,
+        i18n::tr("Disk & Partition Map"),
+        &sum_pill,
+        active_pane,
+        scale,
+        pal,
+    );
+
+    let rad = px(8, scale).min((rect.w.min(rect.h) / 2).max(0));
+    fill_rounded_rect(surf, rect, rad, pal.map_bg);
     let one = px(1, scale).max(1);
     let two = px(2, scale).max(2);
     let margin = px(10, scale);
-    let head_w = px(174, scale);
-    let row_h = px(76, scale);
-    let row_gap = px(8, scale);
-    let band_h = px(4, scale);
-    let min_w = px(104, scale);
-    let pad = px(8, scale);
+    let head_w = px(188, scale);
+    let row_h = px(94, scale);
+    let row_gap = px(10, scale);
+    let band_h = px(5, scale);
+    let min_w = px(114, scale);
+    let pad = px(10, scale);
     let line_h = px(16, scale);
-    let sep = px(6, scale);
+    let sep = px(7, scale);
     let sb_w = px(14, scale);
     let font_lpx = 12.0f32;
     let hatch_step = px(8, scale).max(6);
@@ -2289,7 +2605,7 @@ fn render_disk_map(
     let lm = text.layout_line("Disk 0", font_lpx, scale, FontRole::UiBold);
     let ic = px(16, scale);
 
-    // Guard pixel bands outside [rect.y .. rect.bottom()] for exact viewport clipping
+    // Guard pixel bands outside [rect.y .. rect.bottom()] for exact viewport clipping inside the card
     let sw_bytes = (surf.width() as usize) * 4;
     let sh_i32 = surf.height() as i32;
     let top_guard_y0 = (rect.y - row_h - row_gap).max(0) as usize;
@@ -2336,23 +2652,17 @@ fn render_disk_map(
 
             let head_sel = ui.selected.as_deref() == Some(d.id.as_str());
             let head_hov = ui.hover_map_item.as_deref() == Some(d.id.as_str());
-            let head_rad = px(6, scale);
+            let head_rad = px(8, scale);
 
-            // Sleek rounded Disk card (rx=6)
+            // Sleek rounded Disk header card
             let card_bg = if head_sel {
-                blend_rgb(pal.head_bg, pal.accent, if pal.light { 0.08 } else { 0.14 })
+                blend_rgb(pal.head_bg, pal.accent, if pal.light { 0.10 } else { 0.16 })
             } else if head_hov {
                 blend_rgb(pal.head_bg, pal.hover, 0.45)
             } else {
                 pal.head_bg
             };
             fill_rounded_rect(surf, head_r, head_rad, card_bg);
-            if head_sel {
-                stroke_rounded_rect(surf, head_r, head_rad, two, pal.accent);
-            } else {
-                let brd = if head_hov { pal.tb_hover_border } else { pal.head_line };
-                stroke_rounded_rect(surf, head_r, head_rad, one, brd);
-            }
 
             // Row 1: Drive icon + bold Disk N + bus pill (NVMe / SSD / USB / HDD)
             let kind = if d.is_rom {
@@ -2362,12 +2672,12 @@ fn render_disk_map(
             } else {
                 DriveIconKind::Disk
             };
-            let r1_y = head_r.y + px(8, scale);
+            let r1_y = head_r.y + px(11, scale);
             draw_drive_icon(surf, head_r.x + pad, r1_y, ic, kind, d.protected());
 
             let (bus_lbl, bus_bg, bus_fg) = disk_bus_pill(d, pal);
             let bus_lm = text.layout_line(bus_lbl, 10.0, scale, FontRole::UiBold);
-            let bus_w = bus_lm.width_phys + px(12, scale);
+            let bus_w = bus_lm.width_phys + px(14, scale);
             let bus_x = head_r.right() - pad - bus_w;
             draw_badge_pill(
                 surf,
@@ -2385,13 +2695,14 @@ fn render_disk_map(
             let tx = head_r.x + pad + ic + px(6, scale);
             let ty = r1_y + ((ic - lm.line_height_phys) / 2).max(0);
             let tw = (bus_x - tx - px(4, scale)).max(0);
+            let disp_dname = disk_display_name(&d.name());
             draw_clipped_text(
                 surf,
                 text,
                 tx,
                 ty,
                 tw,
-                &d.name(),
+                &disp_dname,
                 font_lpx,
                 scale,
                 FontRole::UiBold,
@@ -2399,34 +2710,47 @@ fn render_disk_map(
                 false,
             );
 
-            // Row 2: Capacity + Partition Style
-            let r2_y = r1_y + ic + px(7, scale);
-            let cap_line = if d.size > 0 {
-                let st = d.style();
-                if st.is_empty() {
-                    format_gb(d.size)
-                } else {
-                    format!("{} \u{00b7} {st}", format_gb(d.size))
-                }
+            // Row 2: Crisp Capacity badge + Partition Style badge
+            let r2_cy = r1_y + ic + px(18, scale);
+            let cap_txt = if d.size > 0 {
+                format_gb(d.size)
             } else {
-                d.dtype().to_string()
+                i18n::tr_dyn(d.dtype()).into_owned()
             };
-            draw_clipped_text(
+            let cap_w = draw_badge_pill(
                 surf,
                 text,
                 head_r.x + pad,
-                r2_y,
+                r2_cy,
                 head_r.w - pad * 2,
-                &cap_line,
-                11.5,
+                &cap_txt,
+                pal.badge_neutral_bg,
+                pal.badge_neutral_fg,
+                10.5,
                 scale,
-                FontRole::UiRegular,
-                pal.part_dim,
-                false,
             );
+            let st_lbl = i18n::tr_dyn(d.style());
+            if !st_lbl.is_empty() && cap_w > 0 {
+                let st_x = head_r.x + pad + cap_w + px(5, scale);
+                let rem_w = (head_r.right() - pad - st_x).max(0);
+                if rem_w >= px(30, scale) {
+                    draw_badge_pill(
+                        surf,
+                        text,
+                        st_x,
+                        r2_cy,
+                        rem_w,
+                        &st_lbl,
+                        pal.badge_neutral_bg,
+                        pal.text_dim,
+                        10.0,
+                        scale,
+                    );
+                }
+            }
 
-            // Row 3: Green Online status dot + status text
-            let r3_y = r2_y + px(19, scale);
+            // Row 3: Online green status dot + System badge
+            let r3_y = r2_cy + px(17, scale);
             let is_online = d.status() == "Online";
             let dot_r = (3.2 * scale).max(2.5);
             let dot_cx = (head_r.x + pad) as f32 + dot_r;
@@ -2439,24 +2763,45 @@ fn render_disk_map(
                 if is_online { pal.good } else { pal.text_dim },
             );
             let st_x = head_r.x + pad + (dot_r * 2.0).round() as i32 + px(6, scale);
-            let st_text = if d.protected() {
-                format!("{} \u{00b7} System", d.status())
+            let sys_lbl = i18n::tr("System");
+            let sys_w = if d.protected() {
+                let sw = text.layout_line(sys_lbl, 10.0, scale, FontRole::UiBold).width_phys + px(14, scale);
+                draw_badge_pill(
+                    surf,
+                    text,
+                    head_r.right() - pad - sw,
+                    r3_y + lm.line_height_phys / 2,
+                    sw,
+                    sys_lbl,
+                    pal.badge_amber_bg,
+                    pal.badge_amber_fg,
+                    10.0,
+                    scale,
+                )
             } else {
-                d.status().to_string()
+                0
             };
+            let st_max = head_r.right() - pad - if sys_w > 0 { sys_w + px(4, scale) } else { 0 };
             draw_clipped_text(
                 surf,
                 text,
                 st_x,
                 r3_y,
-                head_r.right() - st_x - pad,
-                &st_text,
+                (st_max - st_x).max(16),
+                &i18n::tr_dyn(d.status()),
                 11.0,
                 scale,
                 FontRole::UiRegular,
-                if is_online { pal.good } else { pal.text_dim },
+                if is_online { pal.good } else { pal.part_dim },
                 false,
             );
+
+            if head_sel {
+                stroke_rounded_rect(surf, head_r, head_rad, two, pal.accent);
+            } else {
+                let brd = if head_hov { pal.tb_hover_border } else { pal.head_line };
+                stroke_rounded_rect(surf, head_r, head_rad, one, brd);
+            }
 
             // Paint partition tiles
             let mut sx = rect.x + margin + head_w + sep;
@@ -2464,19 +2809,19 @@ fn render_disk_map(
 
             if d.segments.is_empty() {
                 let empty_r = Rect::new(sx, y, avail, row_h);
-                fill_rounded_rect(surf, empty_r, px(4, scale), pal.part_unalloc_bg);
-                stroke_rounded_rect(surf, empty_r, px(4, scale), one, pal.part_line);
+                fill_rounded_rect(surf, empty_r, px(8, scale), pal.part_unalloc_bg);
+                stroke_rounded_rect(surf, empty_r, px(8, scale), one, pal.part_line);
                 draw_clipped_text(
                     surf,
                     text,
                     empty_r.x + pad,
                     empty_r.y + (empty_r.h - lm.line_height_phys) / 2,
                     empty_r.w - pad * 2,
-                    if d.is_rom { "No Media" } else { "Not Initialized" },
+                    if d.is_rom { i18n::tr("No Media") } else { i18n::tr("Not Initialized") },
                     font_lpx,
                     scale,
                     FontRole::UiRegular,
-                    pal.text_dim,
+                    pal.part_dim,
                     false,
                 );
                 let clip_e = Rect::new(
@@ -2523,7 +2868,7 @@ fn render_disk_map(
         y += row_h + row_gap;
     }
 
-    // Restore outside guard bands to enforce crisp exact viewport clipping
+    // Restore outside guard bands and mask corners so scrolling respects card inner well cleanly
     if !saved_top.is_empty() {
         surf.pixels_mut()[top_guard_y0 * sw_bytes..top_guard_y1 * sw_bytes]
             .copy_from_slice(&saved_top);
@@ -2534,7 +2879,12 @@ fn render_disk_map(
     }
 
     if needs_sb {
-        let track = Rect::new(rect.right() - sb_w, rect.y, sb_w, rect.h);
+        let track = Rect::new(
+            rect.right() - sb_w,
+            rect.y + rad / 2,
+            sb_w,
+            (rect.h - rad).max(1),
+        );
         let active = ui.dragging_scroll == Some(ScrollPane::Map)
             || ui.hover_scroll == Some(ScrollPane::Map);
         if let Some((sb, thumb)) =
@@ -2545,6 +2895,9 @@ fn render_disk_map(
             hits.map_vscroll_thumb = Some(thumb);
         }
     }
+
+    mask_rounded_outer_corners(surf, rect, rad, pal.card_bg);
+    stroke_rounded_rect(surf, rect, rad, one, pal.border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2565,7 +2918,7 @@ fn paint_segment_box(
     scale: f32,
     pal: &Palette,
 ) {
-    let rad = px(4, scale);
+    let rad = px(8, scale);
     let (is_gap, band_col) = match seg {
         Segment::Gap(_) => (true, pal.band_free),
         Segment::Volume(vid) => {
@@ -2580,15 +2933,15 @@ fn paint_segment_box(
     // Base rounded tile fill
     let base_bg = if is_gap { pal.part_unalloc_bg } else { pal.part_bg };
     let tile_bg = if selected {
-        blend_rgb(base_bg, pal.accent, if pal.light { 0.08 } else { 0.13 })
+        blend_rgb(base_bg, pal.accent, if pal.light { 0.10 } else { 0.16 })
     } else if hovered {
-        blend_rgb(base_bg, pal.hover, 0.45)
+        blend_rgb(base_bg, pal.hover, 0.48)
     } else {
         base_bg
     };
     fill_rounded_rect(surf, r, rad, tile_bg);
 
-    // Subtle diagonal hatch for Unallocated space only (never covers selected volume text!)
+    // Subtle diagonal hatch for Unallocated space only
     if is_gap {
         let hatch_r = Rect::new(
             r.x + two,
@@ -2599,12 +2952,12 @@ fn paint_segment_box(
         draw_hatch(surf, hatch_r, hatch_step, one, pal.hatch);
     }
 
-    // Crisp 4px top accent stripe
+    // Crisp color-coded top partition bar clipped smoothly to rounded top corners
     fill_rounded_top_bar(surf, r, band_h, rad, band_col);
 
-    // Text content inside tile
+    // Text & badges inside tile
     let tx = r.x + pad;
-    let mut ty = r.y + band_h + px(6, scale);
+    let mut ty = r.y + band_h + px(7, scale);
     let tw = (r.w - 2 * pad).max(0);
 
     match seg {
@@ -2623,55 +2976,50 @@ fn paint_segment_box(
                 pal.part_text,
                 false,
             );
-            ty += line_h + px(2, scale);
-            draw_clipped_text(
+            ty += line_h + px(10, scale);
+            let unalloc_lbl = i18n::tr("Unallocated");
+            let free_lbl = i18n::tr("Free");
+            let gap_lbl: Cow<'_, str> =
+                if text.layout_line(unalloc_lbl, 10.5, scale, FontRole::UiBold).width_phys + px(14, scale) <= tw {
+                    Cow::Borrowed(unalloc_lbl)
+                } else if i18n::current_locale() == "en"
+                    && text.layout_line("Unalloc.", 10.0, scale, FontRole::UiBold).width_phys + px(10, scale) <= tw
+                {
+                    Cow::Borrowed("Unalloc.")
+                } else {
+                    Cow::Borrowed(free_lbl)
+                };
+            draw_badge_pill_pad(
                 surf,
                 text,
                 tx,
                 ty,
                 tw,
-                "Unallocated",
-                11.0,
+                &gap_lbl,
+                pal.badge_neutral_bg,
+                pal.badge_neutral_fg,
+                10.0,
+                5,
+                18,
                 scale,
-                FontRole::UiRegular,
-                pal.part_dim,
-                false,
             );
         }
         Segment::Volume(vid) => {
             if let Some(v) = lay.volume(vid) {
                 let mut tw0 = tw;
                 if v.protected() {
-                    let ls = px(13, scale);
+                    let ls = px(14, scale);
                     draw_padlock(surf, r.right() - pad - ls, ty, ls);
                     tw0 = (tw - ls - px(4, scale)).max(0);
                 }
-                let title = {
+                let title: String = {
                     let mt = v.map_title();
                     if mt.is_empty() {
-                        v.part_kind().to_string()
+                        i18n::tr_dyn(v.part_kind()).into_owned()
                     } else {
-                        mt
+                        i18n::tr_dyn(&mt).into_owned()
                     }
                 };
-                let fs_disp = v.fs_name();
-                let line1 = if fs_disp.is_empty() {
-                    format_gb(v.size)
-                } else {
-                    format!("{} \u{00b7} {fs_disp}", format_gb(v.size))
-                };
-                let line2 = if let Some(free) = v.free() {
-                    if v.capacity() > 0 {
-                        let used_pct =
-                            ((1.0 - free as f64 / v.capacity() as f64) * 100.0).round() as i32;
-                        format!("{used_pct}% used \u{00b7} {} free", format_gb(free))
-                    } else {
-                        v.status()
-                    }
-                } else {
-                    v.status()
-                };
-
                 draw_clipped_text(
                     surf,
                     text,
@@ -2685,21 +3033,125 @@ fn paint_segment_box(
                     pal.part_text,
                     false,
                 );
-                ty += line_h;
-                draw_clipped_text(
-                    surf,
-                    text,
-                    tx,
-                    ty,
-                    tw,
-                    &line1,
-                    11.0,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.part_dim,
-                    false,
-                );
-                ty += px(14, scale);
+
+                // Row 2: Crisp capacity pill + color-coded filesystem pill
+                let cap_str = format_gb(v.size);
+                let fs_disp = v.fs_name();
+                let b_cy = ty + line_h + px(11, scale);
+                if fs_disp.is_empty() {
+                    draw_badge_pill(
+                        surf,
+                        text,
+                        tx,
+                        b_cy,
+                        tw,
+                        &cap_str,
+                        pal.badge_neutral_bg,
+                        pal.badge_neutral_fg,
+                        10.5,
+                        scale,
+                    );
+                } else {
+                    let cap_lm = text.layout_line(&cap_str, 10.5, scale, FontRole::UiBold);
+                    let fs_lm = text.layout_line(&fs_disp, 10.5, scale, FontRole::UiBold);
+                    let need_cap = cap_lm.width_phys + px(14, scale);
+                    let need_fs = fs_lm.width_phys + px(14, scale);
+                    let (bbg, bfg) = fs_badge_colors(&fs_disp, pal);
+                    if need_cap + px(5, scale) + need_fs <= tw {
+                        let cw = draw_badge_pill(
+                            surf,
+                            text,
+                            tx,
+                            b_cy,
+                            need_cap,
+                            &cap_str,
+                            pal.badge_neutral_bg,
+                            pal.badge_neutral_fg,
+                            10.5,
+                            scale,
+                        );
+                        draw_badge_pill(
+                            surf,
+                            text,
+                            tx + cw + px(5, scale),
+                            b_cy,
+                            tw - cw - px(5, scale),
+                            &fs_disp,
+                            bbg,
+                            bfg,
+                            10.5,
+                            scale,
+                        );
+                    } else {
+                        // Tight tile: always show legible color-coded FS pill + best-fitting non-elided size
+                        let tight_fs_lm = text.layout_line(&fs_disp, 9.5, scale, FontRole::UiBold);
+                        let tight_fs_w = (tight_fs_lm.width_phys + px(8, scale)).min(tw);
+                        let fw = draw_badge_pill_pad(
+                            surf,
+                            text,
+                            tx,
+                            b_cy,
+                            tight_fs_w,
+                            &fs_disp,
+                            bbg,
+                            bfg,
+                            9.5,
+                            4,
+                            17,
+                            scale,
+                        );
+                        let rem_w = (tw - fw - px(4, scale)).max(0);
+                        let compact1 = format_compact_cap(v.size, false);
+                        let compact0 = format_compact_cap(v.size, true);
+                        let (cap_disp, cap_lpx) =
+                            if text.layout_line(&cap_str, 10.5, scale, FontRole::UiRegular).width_phys <= rem_w {
+                                (cap_str.as_str(), 10.5)
+                            } else if text.layout_line(&compact1, 10.0, scale, FontRole::UiRegular).width_phys <= rem_w {
+                                (compact1.as_str(), 10.0)
+                            } else {
+                                (compact0.as_str(), 9.5)
+                            };
+                        let clm = text.layout_line(cap_disp, cap_lpx, scale, FontRole::UiRegular);
+                        if rem_w >= px(18, scale) {
+                            draw_clipped_text(
+                                surf,
+                                text,
+                                tx + fw + px(4, scale),
+                                b_cy - clm.line_height_phys / 2,
+                                rem_w,
+                                cap_disp,
+                                cap_lpx,
+                                scale,
+                                FontRole::UiRegular,
+                                pal.part_text,
+                                false,
+                            );
+                        }
+                    }
+                }
+
+                // Row 3: Usage summary or status in high-contrast part_dim
+                let line2 = if let Some(free) = v.free() {
+                    if v.capacity() > 0 {
+                        let used_pct =
+                            ((1.0 - free as f64 / v.capacity() as f64) * 100.0).round() as i32;
+                        if i18n::current_locale() == "en" {
+                            format!("{used_pct}% used \u{00b7} {} free", format_gb(free))
+                        } else {
+                            format!(
+                                "{}: {used_pct}% \u{00b7} {}: {}",
+                                i18n::tr("Used"),
+                                i18n::tr("Free"),
+                                format_gb(free)
+                            )
+                        }
+                    } else {
+                        i18n::tr_dyn(&v.status()).into_owned()
+                    }
+                } else {
+                    i18n::tr_dyn(&v.status()).into_owned()
+                };
+                ty = b_cy + px(13, scale);
                 draw_clipped_text(
                     surf,
                     text,
@@ -2707,20 +3159,20 @@ fn paint_segment_box(
                     ty,
                     tw,
                     &line2,
-                    10.5,
+                    11.0,
                     scale,
                     FontRole::UiRegular,
-                    pal.text_dim,
+                    pal.part_dim,
                     false,
                 );
 
-                // Thin bottom used-space bar showing how full each mounted partition is at a glance
+                // Row 4: Full-pill usage fill bar inside each mounted partition
                 if let Some(free) = v.free() {
                     if v.capacity() > 0 && tw >= px(24, scale) {
                         let used_frac =
                             (1.0 - (free as f64 / v.capacity() as f64)).clamp(0.0, 1.0);
-                        let bar_h = px(4, scale).max(3);
-                        let bar_y = r.bottom() - px(6, scale) - bar_h;
+                        let bar_h = px(6, scale).max(4);
+                        let bar_y = r.bottom() - px(7, scale) - bar_h;
                         let bar_r = Rect::new(tx, bar_y, tw, bar_h);
                         fill_rounded_rect(surf, bar_r, bar_h / 2, pal.usage_track);
                         let fw = ((tw as f64 * used_frac).round() as i32).clamp(0, tw);
@@ -2738,11 +3190,161 @@ fn paint_segment_box(
         }
     }
 
-    // Bright 2px accent selection outline (or subtle 1px border)
+    // Crisp 2px accent border on selected partition (or 1px hover/normal border)
     if selected {
         stroke_rounded_rect(surf, r, rad, two, pal.accent);
     } else {
         let brd = if hovered { pal.tb_hover_border } else { pal.part_line };
         stroke_rounded_rect(surf, r, rad, one, brd);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_pill_width(
+    text: &mut TextEngine,
+    spec: &ToolbarSpec,
+    tb_font: f32,
+    scale: f32,
+    pad_l: i32,
+    ic: i32,
+    ic_gap: i32,
+    pad_r: i32,
+) -> i32 {
+    let role = if spec.primary {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
+    let tw = text.layout_line(&spec.label, tb_font, scale, role).width_phys;
+    pad_l + ic + ic_gap + tw + pad_r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_toolbar_width(
+    text: &mut TextEngine,
+    specs: &[ToolbarSpec],
+    tb_font: f32,
+    scale: f32,
+    pad_l: i32,
+    ic: i32,
+    ic_gap: i32,
+    pad_r: i32,
+    btn_gap: i32,
+) -> i32 {
+    let mut total = 0;
+    for (idx, spec) in specs.iter().enumerate() {
+        if idx > 0 {
+            total += btn_gap;
+        }
+        total += toolbar_pill_width(text, spec, tb_font, scale, pad_l, ic, ic_gap, pad_r);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleRestore(&'static str);
+    impl Drop for LocaleRestore {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.0);
+        }
+    }
+
+    #[test]
+    fn test_toolbar_all_buttons_fit_at_default_width_en_and_uk() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+        let lay = Layout {
+            disks: Vec::new(),
+            roms: Vec::new(),
+            volumes: Vec::new(),
+            volume_map: std::collections::HashMap::new(),
+            keep: Vec::new(),
+            keep_notes: std::collections::HashMap::new(),
+            reboot: std::collections::HashMap::new(),
+            reboot_names: std::collections::HashMap::new(),
+            reboot_cmd: String::new(),
+            user: String::new(),
+            root_prefix: String::new(),
+            proc_dir: std::path::PathBuf::new(),
+        };
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let pal = Palette::dark_with_accent((56, 189, 248));
+
+        for loc in ["en", "uk"] {
+            let _ = i18n::set_active_locale(loc);
+            for scale in [1.0f32, 2.0f32] {
+                let w = (1100.0 * scale).round() as u32;
+                let h = (680.0 * scale).round() as u32;
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let mut ui = UiState::default();
+                let hits = render_main_window(&mut surf, &mut text, &lay, &mut ui, scale, &pal);
+
+                let expected_ids = [
+                    ToolId::Refresh,
+                    ToolId::Open,
+                    ToolId::Resize,
+                    ToolId::ChangeLetter,
+                    ToolId::MountToggle,
+                    ToolId::AutoMount,
+                    ToolId::Format,
+                    ToolId::NewVolume,
+                    ToolId::Properties,
+                    ToolId::WriteIso,
+                ];
+                assert_eq!(
+                    hits.tool_rects.len(),
+                    expected_ids.len(),
+                    "locale={loc} scale={scale}: expected all {} toolbar pills to fit at 1100 lpx, got {}",
+                    expected_ids.len(),
+                    hits.tool_rects.len()
+                );
+                for id in expected_ids {
+                    assert!(
+                        hits.tool_rects.iter().any(|b| b.id == id),
+                        "locale={loc} scale={scale}: missing toolbar button {id:?}"
+                    );
+                }
+                let ref_r = hits
+                    .tool_rects
+                    .iter()
+                    .find(|b| b.id == ToolId::Refresh)
+                    .unwrap()
+                    .rect;
+                for btn in hits.tool_rects.iter().filter(|b| b.id != ToolId::Refresh) {
+                    assert!(
+                        btn.rect.right() <= ref_r.x - px(10, scale),
+                        "locale={loc} scale={scale}: button {:?} right={} overlaps Refresh x={}",
+                        btn.id,
+                        btn.rect.right(),
+                        ref_r.x
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_file_system_column_default_width_fits_uk_header() {
+        let _lock = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = LocaleRestore(i18n::current_locale());
+        assert_eq!(VOL_COL_DEFAULT_W[3], 136);
+        let _ = i18n::set_active_locale("uk");
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let hdr = vol_col_label(VOL_COL_NAMES[3]);
+        assert_eq!(hdr, "Файлова система");
+        let tw_200 = text
+            .layout_line(hdr, 12.0, 2.0, FontRole::UiBold)
+            .width_phys;
+        assert!(
+            tw_200 + px(16, 2.0) <= px(VOL_COL_DEFAULT_W[3], 2.0),
+            "UK File System header width ({tw_200} + 32) must fit in {}px",
+            px(VOL_COL_DEFAULT_W[3], 2.0)
+        );
     }
 }

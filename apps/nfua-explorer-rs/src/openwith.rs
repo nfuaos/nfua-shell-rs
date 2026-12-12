@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
@@ -220,7 +221,7 @@ pub fn scan_all_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -262,9 +263,10 @@ pub fn mime_for_ext(ext: &str) -> String {
 
 pub fn mime_of_path(path: &Path) -> String {
     if path.exists() {
+        let safe_p = fs_ops::safe_path_cli_arg(path);
         if let Ok(out) = Command::new("xdg-mime")
             .args(["query", "filetype"])
-            .arg(path)
+            .arg(&safe_p)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
@@ -310,7 +312,7 @@ pub fn parse_gio_mime_output(out: &str) -> (Option<String>, Vec<String>) {
 
 pub fn query_gio_mime(mime: &str) -> (Option<String>, Vec<String>) {
     let Ok(out) = Command::new("gio")
-        .args(["mime", mime])
+        .args(["mime", "--", mime])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output()
@@ -359,7 +361,7 @@ pub fn default_app_display_name(path: &Path) -> String {
     let disc = discover_apps_for_file(path);
     disc.default_app
         .map(|a| a.name)
-        .unwrap_or_else(|| "System Default".to_string())
+        .unwrap_or_else(|| i18n::tr("System Default").to_owned())
 }
 
 /// Persist `<desktop_id>` as the default handler for `<mime>` via `xdg-mime default`.
@@ -409,6 +411,13 @@ fn with_locked_choice(
 }
 
 fn run_xdg_mime_default(desktop_id: &str, mime: &str) -> Result<(), String> {
+    if desktop_id.starts_with('-')
+        || mime.starts_with('-')
+        || desktop_id.chars().any(|c| c.is_control())
+        || mime.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid desktop entry or MIME type.".into());
+    }
     let out = Command::new("xdg-mime")
         .args(["default", desktop_id, mime])
         .stdin(Stdio::null())
@@ -476,8 +485,9 @@ pub fn create_user_app_entry(command_str: &str, mime: &str) -> Result<DesktopApp
 /// Launch `app` with `paths` using `gio launch` (falling back to Exec token parsing).
 pub fn launch_desktop_app(app: &DesktopApp, paths: &[PathBuf]) -> Result<(), String> {
     if app.path.is_file() {
+        let safe_app = fs_ops::safe_path_cli_arg(&app.path);
         let mut cmd = Command::new("gio");
-        cmd.arg("launch").arg(&app.path).arg("--");
+        cmd.arg("launch").arg("--").arg(&safe_app);
         for p in paths {
             cmd.arg(p);
         }
@@ -561,9 +571,9 @@ pub fn show_choose_app_dialog(
 ) -> Option<ChooseAppOutcome> {
     let disc = discover_apps_for_file(path);
     let title = if mode == ChooseAppMode::ChangeDefault {
-        "Change default app"
+        i18n::tr("Change default app")
     } else {
-        "Open with"
+        i18n::tr("Open with")
     };
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, title, 430, 520, scale) else {
         return None;
@@ -573,13 +583,13 @@ pub fn show_choose_app_dialog(
     let mut rows: Vec<ListRow> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     if let Some(ref def) = disc.default_app {
-        rows.push(ListRow::Header("Keep using this app".into()));
+        rows.push(ListRow::Header(i18n::tr("Keep using this app").to_owned()));
         let disabled = mode == ChooseAppMode::ChangeDefault && is_never_default(&def.id);
         seen_ids.insert(def.id.clone());
         rows.push(ListRow::App { app: def.clone(), disabled });
     }
     if !disc.registered.is_empty() {
-        rows.push(ListRow::Header("Other options".into()));
+        rows.push(ListRow::Header(i18n::tr("Other options").to_owned()));
         for a in &disc.registered {
             if seen_ids.insert(a.id.clone()) {
                 let disabled = mode == ChooseAppMode::ChangeDefault && is_never_default(&a.id);
@@ -591,7 +601,7 @@ pub fn show_choose_app_dialog(
     let mut expanded_more = false;
     if rows.is_empty() {
         expanded_more = true;
-        rows.push(ListRow::Header("Installed apps".into()));
+        rows.push(ListRow::Header(i18n::tr("Installed apps").to_owned()));
         for a in all_apps() {
             if seen_ids.insert(a.id.clone()) {
                 let disabled = mode == ChooseAppMode::ChangeDefault && is_never_default(&a.id);
@@ -620,23 +630,36 @@ pub fn show_choose_app_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
+    let is_en = i18n::active_locale() == "en";
     let heading = if mode == ChooseAppMode::ChangeDefault {
         if disc.ext.is_empty() {
-            "How do you want to open files of this type from now on?".to_string()
-        } else {
+            i18n::tr("How do you want to open files of this type from now on?").to_owned()
+        } else if is_en {
             format!("How do you want to open .{} files from now on?", disc.ext)
+        } else {
+            format!(
+                "{} (.{})",
+                i18n::tr("How do you want to open files of this type from now on?"),
+                disc.ext
+            )
         }
     } else {
-        "How do you want to open this file?".to_string()
+        i18n::tr("How do you want to open this file?").to_owned()
     };
 
     let always_label = if disc.ext.is_empty() {
-        "Always use this app to open files of this type".to_string()
-    } else {
+        i18n::tr("Always use this app to open files of this type").to_owned()
+    } else if is_en {
         format!("Always use this app to open .{} files", disc.ext)
+    } else {
+        format!(
+            "{} (.{})",
+            i18n::tr("Always use this app to open files of this type"),
+            disc.ext
+        )
     };
 
-    fn selected_app<'a>(rows: &'a [ListRow], idx: Option<usize>) -> Option<&'a DesktopApp> {
+    fn selected_app(rows: &[ListRow], idx: Option<usize>) -> Option<&DesktopApp> {
         idx.and_then(|i| rows.get(i)).and_then(|r| match r {
             ListRow::App { app, disabled: false } => Some(app),
             _ => None,
@@ -654,7 +677,7 @@ pub fn show_choose_app_dialog(
             .filter(|a| seen_ids.insert(a.id.clone()))
             .collect();
         if !more.is_empty() {
-            rows.push(ListRow::Header("More apps".into()));
+            rows.push(ListRow::Header(i18n::tr("More apps").to_owned()));
             for a in more {
                 let disabled = mode == ChooseAppMode::ChangeDefault && is_never_default(&a.id);
                 rows.push(ListRow::App { app: a, disabled });
@@ -679,11 +702,17 @@ pub fn show_choose_app_dialog(
         let always_y = custom_y + custom_h + sp(6, scale);
         let always_r = (list_x, always_y, list_w, sp(24, scale));
         let err_y = always_y + sp(26, scale);
-        let btn_w = sp(90, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let mut bw = |lbl: &str| {
+            sp(90, scale).max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+        };
+        let cancel_w = bw(cancel_lbl);
+        let ok_w = bw(ok_lbl);
         let btn_h = sp(28, scale);
         let btn_y = h - sp(42, scale);
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         let row_height = |r: &ListRow| -> i32 {
             match r {
@@ -775,7 +804,14 @@ pub fn show_choose_app_dialog(
                                 let fg = if *disabled { pal.disabled } else { pal.text };
                                 let nm = text.elide_right(&app.name, list_w - sp(52, scale), 12.0, scale, FontRole::UiRegular);
                                 draw_text_top(&mut dlg.surf, text, &nm, list_x + sp(42, scale), ry + sp(6, scale), list_x + list_w - sp(10, scale), 12.0, scale, FontRole::UiRegular, fg);
-                                let sub = if *disabled { PAINT_TIP } else { app.id.as_str() };
+                                let paint_tip_loc = i18n::tr(
+                                    "Live XDG MIME defaults (gio mime / xdg-mime default). Paint is Open-with only.",
+                                );
+                                let sub = if *disabled {
+                                    if is_en { PAINT_TIP } else { paint_tip_loc }
+                                } else {
+                                    app.id.as_str()
+                                };
                                 let sub_el = text.elide_right(sub, list_w - sp(52, scale), 10.5, scale, FontRole::UiRegular);
                                 draw_text_top(&mut dlg.surf, text, &sub_el, list_x + sp(42, scale), ry + sp(22, scale), list_x + list_w - sp(10, scale), 10.5, scale, FontRole::UiRegular, pal.dim);
                             }
@@ -786,9 +822,9 @@ pub fn show_choose_app_dialog(
                             }
                             if ry >= list_y && ry + rh <= list_y + list_h {
                                 let label = if matches!(row, ListRow::MoreLink) {
-                                    "More apps \u{2193}"
+                                    i18n::tr("More apps \u{2193}")
                                 } else {
-                                    "Browse / custom command..."
+                                    i18n::tr("Browse / custom command...")
                                 };
                                 draw_text_top(&mut dlg.surf, text, label, list_x + sp(12, scale), ry + sp(7, scale), list_x + list_w - sp(10, scale), 12.0, scale, FontRole::UiRegular, pal.link);
                             }
@@ -799,13 +835,18 @@ pub fn show_choose_app_dialog(
             }
 
             if custom_open {
+                let cmd_ph = if is_en {
+                    "Enter binary or command (e.g. code, mpv, /usr/bin/my-app)"
+                } else {
+                    i18n::tr("Command:")
+                };
                 draw_flat_input(
                     &mut dlg.surf,
                     text,
                     pal,
                     custom_r,
                     &custom_cmd,
-                    "Enter binary or command (e.g. code, mpv, /usr/bin/my-app)",
+                    cmd_ph,
                     true,
                     false,
                     0,
@@ -836,10 +877,13 @@ pub fn show_choose_app_dialog(
                 draw_text_top(&mut dlg.surf, text, &al_el, always_r.0 + sp(20, scale), always_r.1 + sp(4, scale), always_r.0 + always_r.2, 12.0, scale, FontRole::UiRegular, fg);
             }
 
+            let paint_tip_loc = i18n::tr(
+                "Live XDG MIME defaults (gio mime / xdg-mime default). Paint is Open-with only.",
+            );
             let tip_or_err = if !err_msg.is_empty() {
                 err_msg.as_str()
             } else if cur_is_paint {
-                PAINT_TIP
+                if is_en { PAINT_TIP } else { paint_tip_loc }
             } else {
                 ""
             };
@@ -849,8 +893,8 @@ pub fn show_choose_app_dialog(
                 draw_text_top(&mut dlg.surf, text, &el, pad, err_y, w - pad, 11.0, scale, FontRole::UiRegular, col);
             }
 
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_btn == 1, true, can_ok, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_btn == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_btn == 1, true, can_ok, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_btn == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();

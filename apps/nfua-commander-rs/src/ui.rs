@@ -3,6 +3,7 @@
 //! Renders completely into an offscreen MIT-SHM `ShmSurface` using `CommanderFontEngine`
 //! for zero-flicker uncomposited X11 presentation at 100%-250% HiDPI scaling.
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::FontRole;
@@ -252,20 +253,11 @@ pub enum HitTarget {
     FKeyBtn(usize),
 }
 
+#[derive(Default)]
 pub struct CmdLineState {
     pub text: String,
     pub cursor: usize,
     pub focused: bool,
-}
-
-impl Default for CmdLineState {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            cursor: 0,
-            focused: false,
-        }
-    }
 }
 
 pub struct RenderState<'a> {
@@ -294,7 +286,7 @@ pub fn default_col_widths_phys(
     let pad = space2 + sc(16.0, scale);
     let ext_w = text
         .measure_width("<DIR>", logical_px, scale, panel_role)
-        .max(text.measure_width("Ext", logical_px, scale, panel_role))
+        .max(text.measure_width(i18n::tr("Ext"), logical_px, scale, panel_role))
         + 2 * pad;
     let size_w = text.measure_width("4 294 967 296", logical_px, scale, panel_role) + pad;
     let date_w = text.measure_width("06.11.2026 14:00", logical_px, scale, panel_role) + pad;
@@ -335,7 +327,7 @@ pub fn compute_layout(
     let mut mx = sc(4.0, scale);
     lay.menubar_items = Vec::with_capacity(MENUBAR_NAMES.len());
     for (i, &name) in MENUBAR_NAMES.iter().enumerate() {
-        let tw = text.measure_width(name, logical_px, scale, FontRole::UiRegular);
+        let tw = text.measure_width(i18n::tr(name), logical_px, scale, FontRole::UiRegular);
         let item_w = tw + pad_x * 2;
         if i == MENUBAR_NAMES.len() - 1 {
             // Right-aligned Help button (exact 1:1 with Qt TopRightCorner widget)
@@ -370,12 +362,38 @@ pub fn compute_layout(
     lay.fkey_bar = Rect::new(0, fkey_y, width, fkey_h);
     lay.fkey_div_y = fkey_y - 2;
 
-    let n_fk = FKEY_LABELS.len() as i32;
+    let n_fk = FKEY_LABELS.len();
+    let pad_fk = sc(8.0, scale);
+    let mut fk_widths: Vec<i32> = FKEY_LABELS
+        .iter()
+        .map(|(_, lbl)| {
+            text.measure_width(i18n::tr(lbl), logical_px, scale, FontRole::UiRegular) + pad_fk
+        })
+        .collect();
+    let min_sum: i32 = fk_widths.iter().sum();
+    if width > min_sum && n_fk > 0 {
+        let extra = width - min_sum;
+        let per = extra / n_fk as i32;
+        let mut rem = extra % n_fk as i32;
+        for w in &mut fk_widths {
+            *w += per + if rem > 0 { rem -= 1; 1 } else { 0 };
+        }
+    } else if min_sum > 0 && width > 0 {
+        let mut used = 0;
+        for (i, w) in fk_widths.iter_mut().enumerate() {
+            if i + 1 == n_fk {
+                *w = (width - used).max(0);
+            } else {
+                let scaled = ((*w as i64 * width as i64) / min_sum as i64) as i32;
+                *w = scaled;
+                used += scaled;
+            }
+        }
+    }
     let mut fx = 0;
-    for i in 0..n_fk {
-        let next_x = (width * (i + 1)) / n_fk;
-        lay.fkey_btns.push(Rect::new(fx, fkey_y, next_x - fx, fkey_h));
-        fx = next_x;
+    for w in fk_widths {
+        lay.fkey_btns.push(Rect::new(fx, fkey_y, w, fkey_h));
+        fx += w;
     }
 
     let cmd_h = (ui_line_h + sc(3.5, scale)).max(sc(17.0, scale));
@@ -655,14 +673,14 @@ fn hit_test_pane(
     }
     if pl.col_header.contains(px, py) {
         let grab = sc(4.0, scale).max(4);
-        for i in 0..3 {
-            let div_x = pl.col_rects[i].x + pl.col_rects[i].w;
+        for (i, r) in pl.col_rects.iter().enumerate().take(3) {
+            let div_x = r.x + r.w;
             if (px - div_x).abs() <= grab {
                 return HitTarget::ColDivider(side, i);
             }
         }
-        for i in 0..4 {
-            if pl.col_rects[i].contains(px, py) {
+        for (i, r) in pl.col_rects.iter().enumerate() {
+            if r.contains(px, py) {
                 return HitTarget::ColHeader(side, i);
             }
         }
@@ -688,6 +706,8 @@ fn hit_test_pane(
 // Drawing helpers
 // ---------------------------------------------------------------------------
 
+type TextStyle = (f32, f32, FontRole, (u8, u8, u8));
+
 fn draw_text_clipped(
     surf: &mut ShmSurface,
     text: &mut CommanderFontEngine,
@@ -695,11 +715,9 @@ fn draw_text_clipped(
     x: i32,
     y_center: i32,
     max_w: i32,
-    logical_px: f32,
-    scale: f32,
-    role: FontRole,
-    color: (u8, u8, u8),
+    style: TextStyle,
 ) {
+    let (logical_px, scale, role, color) = style;
     if s.is_empty() || max_w <= 2 {
         return;
     }
@@ -730,17 +748,15 @@ fn draw_text_right(
     right_x: i32,
     y_center: i32,
     max_w: i32,
-    logical_px: f32,
-    scale: f32,
-    role: FontRole,
-    color: (u8, u8, u8),
+    style: TextStyle,
 ) {
+    let (logical_px, scale, role, _) = style;
     if s.is_empty() || max_w <= 2 {
         return;
     }
     let tw = text.measure_width(s, logical_px, scale, role);
     let x = (right_x - tw).max(right_x - max_w);
-    draw_text_clipped(surf, text, s, x, y_center, max_w, logical_px, scale, role, color);
+    draw_text_clipped(surf, text, s, x, y_center, max_w, style);
 }
 
 fn draw_text_centered(
@@ -748,11 +764,9 @@ fn draw_text_centered(
     text: &mut CommanderFontEngine,
     s: &str,
     rect: Rect,
-    logical_px: f32,
-    scale: f32,
-    role: FontRole,
-    color: (u8, u8, u8),
+    style: TextStyle,
 ) {
+    let (logical_px, scale, role, _) = style;
     let tw = text.measure_width(s, logical_px, scale, role);
     let x = rect.x + (rect.w - tw) / 2;
     draw_text_clipped(
@@ -762,10 +776,7 @@ fn draw_text_centered(
         x.max(rect.x + 2),
         rect.y + rect.h / 2,
         rect.w - 4,
-        logical_px,
-        scale,
-        role,
-        color,
+        style,
     );
 }
 
@@ -906,7 +917,7 @@ pub fn render(
             surf.fill_rect(r.x, r.y, r.w, r.h, pal.button_hover);
         }
         let fg = if active { pal.highlighted_text } else { pal.window_text };
-        draw_text_centered(surf, text, name, r, lpx, scale, FontRole::UiRegular, fg);
+        draw_text_centered(surf, text, i18n::tr(name), r, (lpx, scale, FontRole::UiRegular, fg));
     }
     surf.fill_rect(0, lay.menubar.h, lay.width, 1, pal.dark_bdr);
 
@@ -954,8 +965,13 @@ pub fn render(
             surf.blit_icon(ix, iy, &ic);
         } else {
             // Crisp minimal fallback label if theme icon missing
-            let ch = &spec.tooltip[..1];
-            draw_text_centered(surf, text, ch, r, lpx * 0.85, scale, FontRole::UiBold, pal.window_text);
+            let mut buf = [0u8; 4];
+            let ch = i18n::tr(spec.tooltip)
+                .chars()
+                .next()
+                .map(|c| c.encode_utf8(&mut buf) as &str)
+                .unwrap_or("?");
+            draw_text_centered(surf, text, ch, r, (lpx * 0.85, scale, FontRole::UiBold, pal.window_text));
         }
     }
     surf.fill_rect(0, lay.toolbar.y + lay.toolbar.h, lay.width, 1, pal.dark_bdr);
@@ -994,10 +1010,7 @@ pub fn render(
         lay.cmd_label.x + lay.cmd_label.w - 2,
         lay.cmd_label.y + lay.cmd_label.h / 2,
         lay.cmd_label.w,
-        lpx,
-        scale,
-        FontRole::UiRegular,
-        pal.window_text,
+        (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
     draw_sunken_box(surf, lay.cmd_input, pal.input_bg, &pal);
     if state.cmd.focused {
@@ -1019,10 +1032,7 @@ pub fn render(
             lay.cmd_input.x + sc(4.0, scale),
             lay.cmd_input.y + lay.cmd_input.h / 2,
             cmd_text_max,
-            lpx,
-            scale,
-            FontRole::UiRegular,
-            pal.text,
+            (lpx, scale, FontRole::UiRegular, pal.text),
         );
     }
     if state.cmd.focused {
@@ -1063,7 +1073,7 @@ pub fn render(
             surf.fill_rect(r.x, r.y + 3, 1, r.h - 6, pal.mid);
             surf.fill_rect(r.x + 1, r.y + 3, 1, r.h - 6, pal.light_bdr);
         }
-        draw_text_centered(surf, text, label, r, lpx, scale, FontRole::UiRegular, pal.window_text);
+        draw_text_centered(surf, text, i18n::tr(label), r, (lpx, scale, FontRole::UiRegular, pal.window_text));
     }
 
     // 8. Optional inline progress banner if a background file operation is running
@@ -1124,10 +1134,7 @@ fn render_pane(
         drv_tx,
         dc.y + dc.h / 2,
         dc.w - (drv_tx - dc.x) - sc(16.0, scale),
-        lpx,
-        scale,
-        FontRole::UiRegular,
-        pal.window_text,
+        (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
     draw_down_triangle(
         surf,
@@ -1154,10 +1161,7 @@ fn render_pane(
         fl.x + free_pad,
         fl.y + fl.h / 2,
         free_room,
-        lpx,
-        scale,
-        FontRole::UiRegular,
-        pal.window_text,
+        (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
 
     // Quick drive nav buttons: /  ~  ..
@@ -1170,7 +1174,7 @@ fn render_pane(
             surf.fill_rect(r.x, r.y, r.w, r.h, pal.button_hover);
             surf.stroke_rect(r.x, r.y, r.w, r.h, 1, pal.mid);
         }
-        draw_text_centered(surf, text, lbl, r, lpx, scale, FontRole::UiRegular, pal.window_text);
+        draw_text_centered(surf, text, lbl, r, (lpx, scale, FontRole::UiRegular, pal.window_text));
     }
 
     // B. Optional folder tab bar
@@ -1201,7 +1205,7 @@ fn render_pane(
             surf.fill_rect(r.x, r.y, r.w, r.h, bg);
             surf.stroke_rect(r.x, r.y, r.w, r.h, 1, pal.mid);
             let title = tab.title();
-            draw_text_centered(surf, text, &title, r, lpx * 0.92, scale, FontRole::UiRegular, fg);
+            draw_text_centered(surf, text, &title, r, (lpx * 0.92, scale, FontRole::UiRegular, fg));
         }
     }
 
@@ -1248,10 +1252,7 @@ fn render_pane(
             er.x + 4,
             er.y + er.h / 2,
             er.w - 8,
-            lpx,
-            scale,
-            FontRole::UiRegular,
-            if sel_all { pal.highlighted_text } else { pal.text },
+            (lpx, scale, FontRole::UiRegular, if sel_all { pal.highlighted_text } else { pal.text }),
         );
         if !sel_all {
             let pref: String = ed_text.chars().take(cursor).collect();
@@ -1267,10 +1268,7 @@ fn render_pane(
             pl.path_label.x + 2,
             pl.path_label.y + pl.path_label.h / 2,
             pl.path_label.w - 4,
-            lpx,
-            scale,
-            FontRole::UiRegular,
-            ph_fg,
+            (lpx, scale, FontRole::UiRegular, ph_fg),
         );
     }
 
@@ -1278,7 +1276,7 @@ fn render_pane(
     if state.hover == HitTarget::HotlistBtn(side) {
         surf.blend_rect(pl.btn_hot.x, pl.btn_hot.y + 2, pl.btn_hot.w, pl.btn_hot.h - 4, (255, 255, 255), 35);
     }
-    draw_text_centered(surf, text, "*", pl.btn_hot, lpx, scale, FontRole::UiRegular, ph_fg);
+    draw_text_centered(surf, text, "*", pl.btn_hot, (lpx, scale, FontRole::UiRegular, ph_fg));
 
     // Crumb button ▾
     if state.hover == HitTarget::CrumbBtn(side) {
@@ -1296,7 +1294,12 @@ fn render_pane(
     draw_sunken_box(surf, pl.list_frame, pal.base, pal);
 
     // Column Headers
-    let col_names = ["Name", "Ext", "Size", "Date"];
+    let col_names = [
+        i18n::tr("Name"),
+        i18n::tr("Ext"),
+        i18n::tr("Size"),
+        i18n::tr("Date"),
+    ];
     for i in 0..4 {
         let cr = pl.col_rects[i];
         let bg = if i == pane.sort_col {
@@ -1319,10 +1322,7 @@ fn render_pane(
             cr.x + sc(3.0, scale),
             cr.y + cr.h / 2,
             cr.w - sc(5.0, scale),
-            lpx,
-            scale,
-            panel_role,
-            pal.text,
+            (lpx, scale, panel_role, pal.text),
         );
     }
     // Fill strip above scrollbar if present
@@ -1401,10 +1401,7 @@ fn render_pane(
                 name_x,
                 ry + pl.row_h / 2,
                 name_max,
-                lpx,
-                scale,
-                panel_role,
-                fg,
+                (lpx, scale, panel_role, fg),
             );
             // Col 1: Ext
             let c1 = pl.col_rects[1];
@@ -1415,10 +1412,7 @@ fn render_pane(
                 c1.x + sc(2.5, scale),
                 ry + pl.row_h / 2,
                 c1.w - sc(4.0, scale),
-                lpx,
-                scale,
-                panel_role,
-                fg,
+                (lpx, scale, panel_role, fg),
             );
             // Col 2: Size (right aligned with 2-en gap before Date)
             let c2 = pl.col_rects[2];
@@ -1429,10 +1423,7 @@ fn render_pane(
                 c2.x + c2.w - size_gap,
                 ry + pl.row_h / 2,
                 c2.w - size_gap - sc(2.0, scale),
-                lpx,
-                scale,
-                panel_role,
-                fg,
+                (lpx, scale, panel_role, fg),
             );
             // Col 3: Date
             let c3 = pl.col_rects[3];
@@ -1443,10 +1434,7 @@ fn render_pane(
                 c3.x + sc(2.5, scale),
                 ry + pl.row_h / 2,
                 c3.w - sc(4.0, scale),
-                lpx,
-                scale,
-                panel_role,
-                fg,
+                (lpx, scale, panel_role, fg),
             );
         }
 
@@ -1502,10 +1490,7 @@ fn render_pane(
                     tx,
                     er.y + er.h / 2,
                     tmax,
-                    lpx,
-                    scale,
-                    panel_role,
-                    pal.highlighted_text,
+                    (lpx, scale, panel_role, pal.highlighted_text),
                 );
             }
             if !rest.is_empty() && sel_w < tmax {
@@ -1516,10 +1501,7 @@ fn render_pane(
                     tx + sel_w,
                     er.y + er.h / 2,
                     tmax - sel_w,
-                    lpx,
-                    scale,
-                    panel_role,
-                    pal.text,
+                    (lpx, scale, panel_role, pal.text),
                 );
             }
             if !ren.sel_all {
@@ -1537,7 +1519,11 @@ fn render_pane(
         let qr = Rect::new(vp.x + sc(3.0, scale), vp.y + vp.h - qh - sc(3.0, scale), qw, qh);
         surf.fill_rect(qr.x, qr.y, qr.w, qr.h, pal.input_bg);
         surf.stroke_rect(qr.x, qr.y, qr.w, qr.h, sc(1.0, scale).max(1), pal.cursor_border);
-        let prefix = if pane.quick.filter_mode { "Filter: " } else { "Search: " };
+        let prefix = if pane.quick.filter_mode {
+            i18n::tr("Filter: ")
+        } else {
+            i18n::tr("Search: ")
+        };
         let shown = format!("{prefix}{}", pane.quick.text);
         draw_text_clipped(
             surf,
@@ -1546,10 +1532,7 @@ fn render_pane(
             qr.x + sc(5.0, scale),
             qr.y + qr.h / 2,
             qr.w - sc(10.0, scale),
-            lpx,
-            scale,
-            FontRole::UiRegular,
-            pal.text,
+            (lpx, scale, FontRole::UiRegular, pal.text),
         );
         let cx = qr.x + sc(5.0, scale) + text.measure_width(&shown, lpx, scale, FontRole::UiRegular);
         surf.fill_rect(cx.min(qr.x + qr.w - 4), qr.y + 4, sc(1.0, scale).max(1), qr.h - 8, pal.text);
@@ -1577,10 +1560,7 @@ fn render_pane(
         pl.status_bar.x + sc(3.0, scale),
         pl.status_bar.y + pl.status_bar.h / 2,
         pl.status_bar.w - sc(6.0, scale),
-        lpx,
-        scale,
-        FontRole::UiRegular,
-        pal.window_text,
+        (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
 }
 
@@ -1617,10 +1597,7 @@ fn render_progress_banner(
         bx + sc(10.0, scale),
         by + sc(18.0, scale),
         bw - sc(20.0, scale),
-        lpx * 0.95,
-        scale,
-        FontRole::UiRegular,
-        pal.window_text,
+        (lpx * 0.95, scale, FontRole::UiRegular, pal.window_text),
     );
     let bar_x = bx + sc(10.0, scale);
     let bar_y = by + sc(36.0, scale);

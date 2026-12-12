@@ -4,13 +4,19 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::fs;
-use std::io::{Cursor, Write};
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageFormat};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, Limits};
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 
 // ---------------------------------------------------------------------------
@@ -41,6 +47,674 @@ pub const VIDEO_EXTS: &[&str] = &[
 ];
 
 const MAX_EXTERNAL_PNG_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IMAGE_FILE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_GIF_BYTES: usize = 512 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 2048;
+const MAX_GIF_DIM: u32 = 16_384;
+const MAX_IMAGE_DIM: u32 = 32_768;
+const MAX_SVGZ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VIDEO_PROBE_BYTES: usize = 16 * 1024 * 1024;
+const EXTERNAL_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+
+static PV_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn random_hex_64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = OpenOptions::new().read(true).open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_ne_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let seq = PV_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    nanos ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ ((std::process::id() as u64) << 32)
+}
+
+/// Create an exclusive (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0600`) temporary file with a
+/// random suffix in `dir`.
+pub(crate) fn create_unique_temp(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let rnd = random_hex_64();
+        let cand = dir.join(format!("{prefix}-{pid}-{rnd:016x}{suffix}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&cand)
+        {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp {}: {e}", cand.display())),
+        }
+    }
+    Err("could not allocate unique temp file".into())
+}
+
+/// Why a path the viewer was asked to show cannot be opened as a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unopenable {
+    /// Nothing is there.
+    NotFound,
+    /// A symbolic link whose target is gone (or loops).
+    BrokenLink,
+    /// A named pipe, socket, device or folder.
+    NotRegular,
+    NoPermission,
+    Other(String),
+}
+
+/// Check that `path` is a regular file this user can open, without ever blocking and without
+/// opening anything that is not a regular file: the type is looked up first, then the file
+/// is opened non-blocking and its type checked again on the descriptor (so a file swapped for
+/// a FIFO in between is still caught).
+pub(crate) fn check_openable(path: &Path) -> Result<(), Unopenable> {
+    use std::io::ErrorKind;
+    let classify = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Unopenable::NotFound,
+        ErrorKind::PermissionDenied => Unopenable::NoPermission,
+        _ if e.raw_os_error() == Some(libc::ELOOP) => Unopenable::BrokenLink,
+        _ => Unopenable::Other(e.to_string()),
+    };
+    let link = fs::symlink_metadata(path).map_err(classify)?;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if (link.file_type().is_symlink() && e.kind() == ErrorKind::NotFound) || e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Unopenable::BrokenLink);
+        }
+        Err(e) => return Err(classify(e)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(Unopenable::NotRegular);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(classify)?;
+    match file.metadata() {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        Ok(_) => Err(Unopenable::NotRegular),
+        Err(e) => Err(classify(e)),
+    }
+}
+
+/// Open a file non-blockingly (`O_NONBLOCK`), verify it is a regular file, and read at most
+/// `max_bytes` bytes (rejecting FIFOs, device nodes like `/dev/zero`, sockets, and oversized inputs).
+pub(crate) fn read_regular_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file too large ({} bytes, max {max_bytes}): {}",
+            meta.len(),
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file exceeded max size ({max_bytes} bytes): {}",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Atomically rename `src` to `dst` without overwriting an existing `dst` (`RENAME_NOREPLACE`),
+/// using a `create_new` copy only on `EXDEV`.
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> Result<(), String> {
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| "invalid source path".to_string())?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| "invalid destination path".to_string())?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Err("A file with that name is already there.".into());
+    }
+    if err.raw_os_error() != Some(libc::EXDEV) {
+        return Err(err.to_string());
+    }
+    let src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(src)
+        .map_err(|e| e.to_string())?;
+    let src_meta = src_file.metadata().map_err(|e| e.to_string())?;
+    if !src_meta.is_file() {
+        return Err("source is not a regular file".into());
+    }
+    let mode = src_meta.permissions().mode() & 0o7777;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "A file with that name is already there.".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+    let mut reader = src_file;
+    let copy_res = std::io::copy(&mut reader, &mut dst_file)
+        .and_then(|_| dst_file.sync_all())
+        .and_then(|_| dst_file.set_permissions(fs::Permissions::from_mode(mode)));
+    drop(dst_file);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(dst);
+        return Err(e.to_string());
+    }
+    fs::remove_file(src).map_err(|e| format!("remove moved file: {e}"))?;
+    Ok(())
+}
+
+/// Run an external command with bounded stdout (`max_bytes`) and wall-clock `timeout`.
+fn run_cmd_capped_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    run_cmd_capped_timeout_with_stdin(cmd, Stdio::null(), timeout, max_bytes)
+}
+
+fn run_cmd_capped_timeout_with_stdin(
+    cmd: &mut Command,
+    stdin_cfg: Stdio,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut child = cmd
+        .stdin(stdin_cfg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing stdout pipe".to_string())?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("command output exceeded {max_bytes} bytes"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("command timed out".into());
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 250) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe {
+                    let _ = libc::poll(&mut pfd, 1, rem_ms);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("read pipe: {e}"));
+            }
+        }
+    }
+    drop(stdout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if st.success() {
+                    return Ok(out);
+                }
+                return Err(format!("command exited with {st}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("command exit timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait: {e}"));
+            }
+        }
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+struct BitReader<'a> {
+    src: &'a [u8],
+    pos: usize,
+    bitbuf: u64,
+    bitcnt: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(src: &'a [u8], pos: usize) -> Self {
+        Self {
+            src,
+            pos,
+            bitbuf: 0,
+            bitcnt: 0,
+        }
+    }
+
+    fn ensure(&mut self, n: u8) -> Result<(), String> {
+        while self.bitcnt < n {
+            let b = *self
+                .src
+                .get(self.pos)
+                .ok_or_else(|| "truncated deflate stream".to_string())?;
+            self.pos += 1;
+            self.bitbuf |= u64::from(b) << self.bitcnt;
+            self.bitcnt += 8;
+        }
+        Ok(())
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ensure(n)?;
+        let v = (self.bitbuf & ((1u64 << n) - 1)) as u32;
+        self.bitbuf >>= n;
+        self.bitcnt -= n;
+        Ok(v)
+    }
+
+    fn align_byte(&mut self) {
+        let discard = self.bitcnt & 7;
+        self.bitbuf >>= discard;
+        self.bitcnt -= discard;
+        let whole_bytes = (self.bitcnt / 8) as usize;
+        self.pos = self.pos.saturating_sub(whole_bytes);
+        self.bitbuf = 0;
+        self.bitcnt = 0;
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        self.align_byte();
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "deflate offset overflow".to_string())?;
+        let slice = self
+            .src
+            .get(self.pos..end)
+            .ok_or_else(|| "truncated stored deflate block".to_string())?;
+        self.pos = end;
+        Ok(slice)
+    }
+}
+
+struct HuffTable {
+    count: [i32; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn build(lengths: &[u8]) -> Result<Self, String> {
+        let mut count = [0i32; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err("invalid Huffman length".into());
+            }
+            count[len as usize] += 1;
+        }
+        if count[0] as usize == lengths.len() {
+            return Ok(Self {
+                count,
+                symbols: Vec::new(),
+            });
+        }
+        let mut left = 1i32;
+        for &c in &count[1..=15] {
+            left = (left << 1) - c;
+            if left < 0 {
+                return Err("oversubscribed Huffman table".into());
+            }
+        }
+        let mut offs = [0i32; 16];
+        for len in 1..15 {
+            offs[len + 1] = offs[len] + count[len];
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                let idx = offs[len as usize] as usize;
+                offs[len as usize] += 1;
+                symbols[idx] = sym as u16;
+            }
+        }
+        Ok(Self { count, symbols })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=15 {
+            code |= br.read_bits(1)? as i32;
+            let c = self.count[len];
+            if code - c < first {
+                return self
+                    .symbols
+                    .get((index + (code - first)) as usize)
+                    .copied()
+                    .ok_or_else(|| "Huffman symbol out of bounds".into());
+            }
+            index += c;
+            first = (first + c) << 1;
+            code <<= 1;
+        }
+        Err("invalid Huffman code".into())
+    }
+}
+
+fn fixed_tables() -> Result<(HuffTable, HuffTable), String> {
+    let mut ll = [0u8; 288];
+    ll[0..=143].fill(8);
+    ll[144..=255].fill(9);
+    ll[256..=279].fill(7);
+    ll[280..=287].fill(8);
+    let dist = [5u8; 32];
+    Ok((HuffTable::build(&ll)?, HuffTable::build(&dist)?))
+}
+
+fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), String> {
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 || hclen > 19 {
+        return Err("invalid dynamic Huffman header".into());
+    }
+    let mut cl_lens = [0u8; 19];
+    for &idx in &CL_ORDER[..hclen] {
+        cl_lens[idx] = br.read_bits(3)? as u8;
+    }
+    let cl_tbl = HuffTable::build(&cl_lens)?;
+    let total = hlit + hdist;
+    let mut lens = vec![0u8; total];
+    let mut i = 0usize;
+    while i < total {
+        let sym = cl_tbl.decode(br)?;
+        match sym {
+            0..=15 => {
+                lens[i] = sym as u8;
+                i += 1;
+            }
+            16 => {
+                if i == 0 {
+                    return Err("invalid repeat code in Huffman lengths".into());
+                }
+                let prev = lens[i - 1];
+                let rep = 3 + br.read_bits(2)? as usize;
+                if i + rep > total {
+                    return Err("Huffman lengths overflow".into());
+                }
+                lens[i..i + rep].fill(prev);
+                i += rep;
+            }
+            17 => {
+                let rep = 3 + br.read_bits(3)? as usize;
+                if i + rep > total {
+                    return Err("Huffman lengths overflow".into());
+                }
+                lens[i..i + rep].fill(0);
+                i += rep;
+            }
+            18 => {
+                let rep = 11 + br.read_bits(7)? as usize;
+                if i + rep > total {
+                    return Err("Huffman lengths overflow".into());
+                }
+                lens[i..i + rep].fill(0);
+                i += rep;
+            }
+            _ => return Err("invalid code length symbol".into()),
+        }
+    }
+    if lens[256] == 0 {
+        return Err("missing end-of-block symbol".into());
+    }
+    Ok((
+        HuffTable::build(&lens[..hlit])?,
+        HuffTable::build(&lens[hlit..])?,
+    ))
+}
+
+/// Decompress gzip (`RFC 1952` + `RFC 1951`) completely in memory with strict `max_out` cap
+/// (`<= 16 MiB` for `.svgz` / compressed `.svg`). Never spawns external `gzip` subprocesses.
+pub(crate) fn gunzip_capped(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < src.len() {
+        let hdr_start = pos;
+        if pos + 10 > src.len() {
+            return Err("truncated gzip header".into());
+        }
+        if src[pos] != 0x1f || src[pos + 1] != 0x8b || src[pos + 2] != 8 {
+            return Err("not a valid gzip stream".into());
+        }
+        let flg = src[pos + 3];
+        if (flg & 0xe0) != 0 {
+            return Err("unsupported gzip header flags".into());
+        }
+        pos += 10;
+        if (flg & 0x04) != 0 {
+            if pos + 2 > src.len() {
+                return Err("truncated gzip FEXTRA".into());
+            }
+            let xlen = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+            pos = pos.checked_add(2 + xlen).ok_or("gzip header overflow")?;
+            if pos > src.len() {
+                return Err("truncated gzip extra field".into());
+            }
+        }
+        for flag_bit in [0x08u8, 0x10u8] {
+            if (flg & flag_bit) != 0 {
+                let rel = src[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| "unterminated gzip string field".to_string())?;
+                pos += rel + 1;
+            }
+        }
+        if (flg & 0x02) != 0 {
+            if pos + 2 > src.len() {
+                return Err("truncated gzip FHCRC".into());
+            }
+            let want = u16::from_le_bytes([src[pos], src[pos + 1]]);
+            let got = (crc32_ieee(&src[hdr_start..pos]) & 0xffff) as u16;
+            if want != got {
+                return Err("gzip header CRC mismatch".into());
+            }
+            pos += 2;
+        }
+
+        let member_start = out.len();
+        let mut br = BitReader::new(src, pos);
+        loop {
+            let bfinal = br.read_bits(1)?;
+            let btype = br.read_bits(2)?;
+            match btype {
+                0 => {
+                    let hdr = br.read_bytes(4)?;
+                    let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                    let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                    if (len as u16) != !nlen {
+                        return Err("corrupt stored deflate block".into());
+                    }
+                    if out.len().saturating_add(len) > max_out {
+                        return Err(format!("decompressed data exceeds {max_out} byte cap"));
+                    }
+                    let raw = br.read_bytes(len)?;
+                    out.extend_from_slice(raw);
+                }
+                1 | 2 => {
+                    let (ll_tbl, dist_tbl) = if btype == 1 {
+                        fixed_tables()?
+                    } else {
+                        dynamic_tables(&mut br)?
+                    };
+                    loop {
+                        let sym = ll_tbl.decode(&mut br)?;
+                        if sym < 256 {
+                            if out.len() >= max_out {
+                                return Err(format!("decompressed data exceeds {max_out} byte cap"));
+                            }
+                            out.push(sym as u8);
+                        } else if sym == 256 {
+                            break;
+                        } else {
+                            let lidx = (sym - 257) as usize;
+                            if lidx >= LEN_BASE.len() {
+                                return Err("invalid deflate length code".into());
+                            }
+                            let length = LEN_BASE[lidx] as usize
+                                + br.read_bits(LEN_EXTRA[lidx])? as usize;
+                            let dsym = dist_tbl.decode(&mut br)? as usize;
+                            if dsym >= DIST_BASE.len() {
+                                return Err("invalid deflate distance code".into());
+                            }
+                            let dist = DIST_BASE[dsym] as usize
+                                + br.read_bits(DIST_EXTRA[dsym])? as usize;
+                            if dist == 0 || dist > out.len() - member_start {
+                                return Err("invalid deflate back-reference distance".into());
+                            }
+                            if out.len().saturating_add(length) > max_out {
+                                return Err(format!("decompressed data exceeds {max_out} byte cap"));
+                            }
+                            for _ in 0..length {
+                                let b = out[out.len() - dist];
+                                out.push(b);
+                            }
+                        }
+                    }
+                }
+                _ => return Err("reserved deflate block type".into()),
+            }
+            if bfinal == 1 {
+                break;
+            }
+        }
+        br.align_byte();
+        pos = br.pos;
+        if pos + 8 > src.len() {
+            return Err("truncated gzip trailer".into());
+        }
+        let want_crc = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+        let want_isize =
+            u32::from_le_bytes([src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]]);
+        pos += 8;
+        let member = &out[member_start..];
+        if crc32_ieee(member) != want_crc || (member.len() as u32) != want_isize {
+            return Err("gzip checksum or size mismatch".into());
+        }
+    }
+    if out.is_empty() {
+        return Err("empty gzip stream".into());
+    }
+    Ok(out)
+}
 
 pub fn ext_of(path: &Path) -> String {
     path.extension()
@@ -65,38 +739,38 @@ pub fn is_supported_media_path(path: &Path, include_videos: bool) -> bool {
 
 pub fn mime_for_ext(ext: &str) -> (&'static str, &'static str) {
     match ext {
-        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => ("JPEG image", "image/jpeg"),
-        "png" | "apng" => ("PNG image", "image/png"),
-        "gif" => ("GIF image", "image/gif"),
-        "webp" => ("WebP image", "image/webp"),
-        "avif" | "avifs" => ("AVIF image", "image/avif"),
-        "heic" | "heif" | "hif" => ("HEIF image", "image/heif"),
-        "jxl" => ("JPEG XL image", "image/jxl"),
-        "bmp" | "dib" => ("BMP image", "image/bmp"),
-        "ico" | "cur" => ("Icon image", "image/x-icon"),
-        "tif" | "tiff" => ("TIFF image", "image/tiff"),
-        "svg" | "svgz" => ("SVG vector image", "image/svg+xml"),
-        "tga" | "icb" | "vda" | "vst" => ("TGA image", "image/x-tga"),
-        "psd" | "psb" | "pdd" | "psdt" => ("Photoshop image", "image/vnd.adobe.photoshop"),
-        "jp2" | "j2k" | "jpf" | "jpx" | "jpm" | "j2c" => ("JPEG 2000 image", "image/jp2"),
-        "qoi" => ("QOI image", "image/qoi"),
-        "exr" => ("OpenEXR image", "image/x-exr"),
-        "hdr" => ("Radiance HDR image", "image/vnd.radiance"),
-        "dds" => ("DDS texture", "image/vnd-ms.dds"),
-        "ppm" | "pgm" | "pbm" | "pnm" | "pam" => ("PNM image", "image/x-portable-anymap"),
-        "mp4" | "m4v" => ("MP4 video", "video/mp4"),
-        "mov" => ("QuickTime video", "video/quicktime"),
-        "mkv" => ("Matroska video", "video/x-matroska"),
-        "webm" => ("WebM video", "video/webm"),
-        "avi" => ("AVI video", "video/x-msvideo"),
-        "wmv" => ("WMV video", "video/x-ms-wmv"),
-        "flv" => ("Flash video", "video/x-flv"),
-        "ts" | "mts" | "m2ts" => ("MPEG transport stream", "video/mp2t"),
-        "mpg" | "mpeg" => ("MPEG video", "video/mpeg"),
-        "3gp" | "3g2" => ("3GP video", "video/3gpp"),
-        "ogv" => ("Ogg video", "video/ogg"),
-        e if RAW_EXTS.contains(&e) => ("Camera RAW image", "image/x-raw"),
-        _ => ("Media file", "application/octet-stream"),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => (i18n::tr("JPEG image"), "image/jpeg"),
+        "png" | "apng" => (i18n::tr("PNG image"), "image/png"),
+        "gif" => (i18n::tr("GIF image"), "image/gif"),
+        "webp" => (i18n::tr("WebP image"), "image/webp"),
+        "avif" | "avifs" => (i18n::tr("AVIF image"), "image/avif"),
+        "heic" | "heif" | "hif" => (i18n::tr("HEIF image"), "image/heif"),
+        "jxl" => (i18n::tr("JPEG XL image"), "image/jxl"),
+        "bmp" | "dib" => (i18n::tr("BMP image"), "image/bmp"),
+        "ico" | "cur" => (i18n::tr("Icon image"), "image/x-icon"),
+        "tif" | "tiff" => (i18n::tr("TIFF image"), "image/tiff"),
+        "svg" | "svgz" => (i18n::tr("SVG vector image"), "image/svg+xml"),
+        "tga" | "icb" | "vda" | "vst" => (i18n::tr("TGA image"), "image/x-tga"),
+        "psd" | "psb" | "pdd" | "psdt" => (i18n::tr("Photoshop image"), "image/vnd.adobe.photoshop"),
+        "jp2" | "j2k" | "jpf" | "jpx" | "jpm" | "j2c" => (i18n::tr("JPEG 2000 image"), "image/jp2"),
+        "qoi" => (i18n::tr("QOI image"), "image/qoi"),
+        "exr" => (i18n::tr("OpenEXR image"), "image/x-exr"),
+        "hdr" => (i18n::tr("Radiance HDR image"), "image/vnd.radiance"),
+        "dds" => (i18n::tr("DDS texture"), "image/vnd-ms.dds"),
+        "ppm" | "pgm" | "pbm" | "pnm" | "pam" => (i18n::tr("PNM image"), "image/x-portable-anymap"),
+        "mp4" | "m4v" => (i18n::tr("MP4 video"), "video/mp4"),
+        "mov" => (i18n::tr("QuickTime video"), "video/quicktime"),
+        "mkv" => (i18n::tr("Matroska video"), "video/x-matroska"),
+        "webm" => (i18n::tr("WebM video"), "video/webm"),
+        "avi" => (i18n::tr("AVI video"), "video/x-msvideo"),
+        "wmv" => (i18n::tr("WMV video"), "video/x-ms-wmv"),
+        "flv" => (i18n::tr("Flash video"), "video/x-flv"),
+        "ts" | "mts" | "m2ts" => (i18n::tr("MPEG transport stream"), "video/mp2t"),
+        "mpg" | "mpeg" => (i18n::tr("MPEG video"), "video/mpeg"),
+        "3gp" | "3g2" => (i18n::tr("3GP video"), "video/3gpp"),
+        "ogv" => (i18n::tr("Ogg video"), "video/ogg"),
+        e if RAW_EXTS.contains(&e) => (i18n::tr("Camera RAW image"), "image/x-raw"),
+        _ => (i18n::tr("Media file"), "application/octet-stream"),
     }
 }
 
@@ -219,13 +893,16 @@ pub fn list_folder_images(folder: &Path, include: Option<&Path>, include_videos:
             rows.push((name, path, meta.len(), mtime));
         }
     }
+    // The picture asked for always has its own place in the list, even when it is missing, a
+    // broken link or not a regular file: it then shows its own error instead of a neighbour.
+    // Only its name and link are looked at here, never its contents.
     if let Some(inc) = include {
-        if inc.is_file() && !rows.iter().any(|r| r.1 == inc) {
+        if !rows.iter().any(|r| r.1 == inc) {
             let name = inc
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let meta = fs::metadata(inc).ok();
+            let meta = fs::metadata(inc).or_else(|_| fs::symlink_metadata(inc)).ok();
             let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta
                 .and_then(|m| m.modified().ok())
@@ -553,26 +1230,20 @@ pub fn compute_histogram(w: u32, h: u32, rgba: &[u8]) -> HistogramData {
 }
 
 pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bytes = read_regular_capped(path, MAX_IMAGE_FILE_BYTES)?;
     if bytes.is_empty() {
         return Err("Empty file".to_string());
     }
     let ext = ext_of(path);
 
-    // SVG / SVGZ vector decoding via resvg + tiny-skia
-    if ext == "svgz" {
-        if let Ok(out) = Command::new("gzip")
-            .args(["-dc"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() && !out.stdout.is_empty() && out.stdout.len() <= 16 * 1024 * 1024 {
-                if let Some(img) = try_decode_svg_bytes(&out.stdout) {
-                    return Ok(img);
-                }
-            }
+    // SVG / SVGZ vector decoding via bounded in-process inflate + resvg/tiny-skia
+    if ext == "svgz" || bytes.starts_with(&[0x1f, 0x8b]) {
+        let inflated = gunzip_capped(&bytes, MAX_SVGZ_BYTES)?;
+        if let Some(img) = try_decode_svg_bytes(&inflated) {
+            return Ok(img);
+        }
+        if ext == "svgz" || ext == "svg" {
+            return Err("Invalid SVGZ vector image".into());
         }
     }
     let trimmed = bytes
@@ -603,56 +1274,83 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
         _ => "IMG",
     };
 
-    // Animated GIF multi-frame decode
+    // Animated GIF multi-frame decode with explicit Limits + cumulative byte/frame cap
     if fmt == Some(ImageFormat::Gif) {
-        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)) {
-            if let Ok(raw_frames) = decoder.into_frames().collect_frames() {
-                if !raw_frames.is_empty() {
-                    let (w, h) = raw_frames[0].buffer().dimensions();
-                    let frames: Vec<AnimFrame> = raw_frames
-                        .into_iter()
-                        .map(|f| {
-                            let (num, den) = f.delay().numer_denom_ms();
-                            let ms = if den == 0 {
-                                100
-                            } else {
-                                (num / den).clamp(20, 10_000)
-                            };
-                            AnimFrame {
-                                rgba: f.into_buffer().into_raw(),
-                                delay_ms: ms,
-                            }
-                        })
-                        .collect();
-                    let first = frames[0].rgba.clone();
-                    let mut img = DecodedImage {
-                        w,
-                        h,
-                        rgba: first,
-                        mips: Vec::new(),
-                        format_name: "GIF".into(),
-                        bit_depth: "8-bit".into(),
-                        has_alpha: false,
-                        is_svg: false,
-                        vector_size: None,
-                        frames,
-                        cur_frame: 0,
-                        histogram: HistogramData {
-                            r: [0; 256],
-                            g: [0; 256],
-                            b: [0; 256],
-                            l: [0; 256],
-                        },
-                    };
-                    img.rebuild_derived();
-                    return Ok(img);
+        if let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)) {
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_GIF_DIM);
+            limits.max_image_height = Some(MAX_GIF_DIM);
+            limits.max_alloc = Some(MAX_GIF_BYTES as u64);
+            decoder
+                .set_limits(limits)
+                .map_err(|e| format!("GIF exceeds decoder limits: {e}"))?;
+            let (w, h) = decoder.dimensions();
+            let frame_rgba_bytes = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or_else(|| "GIF dimensions overflow".to_string())?;
+            if frame_rgba_bytes > MAX_GIF_BYTES {
+                return Err("GIF frame exceeds 512 MiB memory budget".into());
+            }
+            let mut frames = Vec::new();
+            let mut total_bytes = 0usize;
+            for frame_res in decoder.into_frames() {
+                if frames.len() >= MAX_GIF_FRAMES {
+                    break;
                 }
+                let next_total = total_bytes.saturating_add(frame_rgba_bytes);
+                if next_total > MAX_GIF_BYTES {
+                    if frames.is_empty() {
+                        return Err("GIF exceeds 512 MiB memory budget".into());
+                    }
+                    break;
+                }
+                let Ok(f) = frame_res else {
+                    break;
+                };
+                let (num, den) = f.delay().numer_denom_ms();
+                let ms = num.checked_div(den).map_or(100, |v| v.clamp(20, 10_000));
+                let rgba = f.into_buffer().into_raw();
+                total_bytes = total_bytes.saturating_add(rgba.len());
+                frames.push(AnimFrame { rgba, delay_ms: ms });
+            }
+            if !frames.is_empty() {
+                let first = frames[0].rgba.clone();
+                let mut img = DecodedImage {
+                    w,
+                    h,
+                    rgba: first,
+                    mips: Vec::new(),
+                    format_name: "GIF".into(),
+                    bit_depth: "8-bit".into(),
+                    has_alpha: false,
+                    is_svg: false,
+                    vector_size: None,
+                    frames,
+                    cur_frame: 0,
+                    histogram: HistogramData {
+                        r: [0; 256],
+                        g: [0; 256],
+                        b: [0; 256],
+                        l: [0; 256],
+                    },
+                };
+                img.rebuild_derived();
+                return Ok(img);
             }
         }
     }
 
     let orient = read_exif_orientation(&bytes);
-    let dyn_img = match image::load_from_memory(&bytes) {
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("decode format: {e}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_FILE_BYTES as u64);
+    reader.limits(limits);
+    let dyn_img = match reader.decode() {
         Ok(d) => d,
         Err(native_err) => {
             // Graceful fallback for exotic formats not compiled into Rust `image`
@@ -703,7 +1401,8 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedImage, String> {
 }
 
 fn try_decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
-    let opt = resvg::usvg::Options::default();
+    let mut opt = resvg::usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_data(bytes, &opt).ok()?;
     let sz = tree.size();
     let scale = (1024.0 / sz.width().max(sz.height()).max(1.0)).clamp(1.0, 8.0);
@@ -743,75 +1442,136 @@ fn try_decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     Some(img)
 }
 
+/// Map file extensions to an explicit allowlisted raster-only ImageMagick coder prefix.
+/// Never permits delegate/scriptable/network coders (`mvg`, `msl`, `svg`, `url`, `text`, `@file`).
+fn allowlisted_magick_coder(ext: &str) -> Option<&'static str> {
+    match ext {
+        "heic" | "heif" | "hif" => Some("heic"),
+        "avif" => Some("avif"),
+        "tif" | "tiff" => Some("tiff"),
+        "webp" => Some("webp"),
+        "jxl" => Some("jxl"),
+        "jp2" | "j2k" => Some("jp2"),
+        "psd" => Some("psd"),
+        "dds" => Some("dds"),
+        "tga" => Some("tga"),
+        "exr" => Some("exr"),
+        "hdr" => Some("hdr"),
+        "pbm" => Some("pbm"),
+        "pgm" => Some("pgm"),
+        "ppm" => Some("ppm"),
+        "pam" => Some("pam"),
+        "xbm" => Some("xbm"),
+        "xpm" => Some("xpm"),
+        "ico" | "cur" => Some("ico"),
+        "bmp" => Some("bmp"),
+        "gif" => Some("gif"),
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        _ => None,
+    }
+}
+
+fn open_verified_regular_for_decoder(path: &Path, max_bytes: u64) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    Some(file)
+}
+
 fn decode_external_fallback(path: &Path, ext: &str) -> Result<DynamicImage, String> {
     // 1. Dedicated HEIF/HEIC decoder if installed
     if matches!(ext, "heic" | "heif" | "hif") {
-        let tmp_png = std::env::temp_dir().join(format!(
-            "nfua-pv-heif-{}-{}.png",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-        for bin in ["heif-dec", "heif-convert"] {
-            if let Ok(st) = Command::new(bin)
-                .arg(path)
-                .arg(&tmp_png)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                if st.success() && tmp_png.is_file() {
-                    let res = fs::read(&tmp_png)
-                        .ok()
-                        .filter(|b| b.len() <= MAX_EXTERNAL_PNG_BYTES)
-                        .and_then(|b| image::load_from_memory(&b).ok());
-                    let _ = fs::remove_file(&tmp_png);
-                    if let Some(img) = res {
-                        return Ok(img);
+        let tmp_dir = std::env::temp_dir();
+        if let Ok((tmp_png, tmp_file)) = create_unique_temp(&tmp_dir, "nfua-pv-heif", ".png") {
+            drop(tmp_file);
+            for bin in ["heif-dec", "heif-convert"] {
+                if let Ok(mut child) = Command::new(bin)
+                    .arg(path)
+                    .arg(&tmp_png)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    let deadline = Instant::now() + EXTERNAL_CMD_TIMEOUT;
+                    let ok = loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break st.success(),
+                            Ok(None) if Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                        }
+                    };
+                    if ok && tmp_png.is_file() {
+                        let res = read_regular_capped(&tmp_png, MAX_EXTERNAL_PNG_BYTES)
+                            .ok()
+                            .and_then(|b| image::load_from_memory(&b).ok());
+                        let _ = fs::remove_file(&tmp_png);
+                        if let Some(img) = res {
+                            return Ok(img);
+                        }
                     }
                 }
+                let _ = fs::remove_file(&tmp_png);
             }
-            let _ = fs::remove_file(&tmp_png);
         }
     }
 
-    // 2. ffmpeg single-frame PNG pipe (supports AVIF, HEIC, JXL, JP2, PSD, EXR, XBM, XPM, PCX, SGI, DPX, etc.)
-    if let Ok(out) = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
+    // 2. ffmpeg single-frame PNG pipe (protocol-whitelisted to local files, capped + timed out)
+    let mut ff_cmd = Command::new("ffmpeg");
+    ff_cmd
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
         .arg(path)
-        .args(["-frames:v", "1", "-an", "-f", "image2pipe", "-c:v", "png", "-"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success()
-            && out.stdout.len() <= MAX_EXTERNAL_PNG_BYTES
-            && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
-        {
-            if let Ok(img) = image::load_from_memory(&out.stdout) {
+        .args(["-frames:v", "1", "-an", "-f", "image2pipe", "-c:v", "png", "-"]);
+    if let Ok(stdout) = run_cmd_capped_timeout(&mut ff_cmd, EXTERNAL_CMD_TIMEOUT, MAX_EXTERNAL_PNG_BYTES) {
+        if stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Ok(img) = image::load_from_memory(&stdout) {
                 return Ok(img);
             }
         }
     }
 
-    // 3. ImageMagick (`magick` or `convert`) fallback
-    let src_spec = format!("{}[0]", path.display());
-    for bin in ["magick", "convert"] {
-        if let Ok(out) = Command::new(bin)
-            .args([&src_spec, "png:-"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success()
-                && out.stdout.len() <= MAX_EXTERNAL_PNG_BYTES
-                && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
-            {
-                if let Ok(img) = image::load_from_memory(&out.stdout) {
-                    return Ok(img);
+    // 3. ImageMagick (`magick` or `convert`) fallback — locked down to verified regular files
+    //    fed via stdin with an explicit allowlisted raster coder and strict resource limits.
+    if let Some(coder) = allowlisted_magick_coder(ext) {
+        let src_spec = format!("{coder}:-[0]");
+        for bin in ["magick", "convert"] {
+            let Some(file) = open_verified_regular_for_decoder(path, 64 * 1024 * 1024) else {
+                break;
+            };
+            let mut im_cmd = Command::new(bin);
+            im_cmd.args([
+                "-limit", "memory", "256MiB",
+                "-limit", "map", "256MiB",
+                "-limit", "disk", "512MiB",
+                "-limit", "area", "128MP",
+                "-limit", "time", "10",
+                &src_spec,
+                "png:-",
+            ]);
+            if let Ok(stdout) = run_cmd_capped_timeout_with_stdin(
+                &mut im_cmd,
+                Stdio::from(file),
+                EXTERNAL_CMD_TIMEOUT,
+                MAX_EXTERNAL_PNG_BYTES,
+            ) {
+                if stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    if let Ok(img) = image::load_from_memory(&stdout) {
+                        return Ok(img);
+                    }
                 }
             }
         }
@@ -821,7 +1581,7 @@ fn decode_external_fallback(path: &Path, ext: &str) -> Result<DynamicImage, Stri
 }
 
 fn unpremultiply_rgba(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = a as f32 / 255.0;
@@ -859,7 +1619,15 @@ pub struct CameraInfo {
 }
 
 impl CameraInfo {
+    #[allow(dead_code)]
     pub fn describe(&self) -> Vec<(String, String)> {
+        self.describe_labeled()
+            .into_iter()
+            .map(|(raw, _, v)| (raw.to_string(), v))
+            .collect()
+    }
+
+    pub fn describe_labeled(&self) -> Vec<(&'static str, &'static str, String)> {
         let mut rows = Vec::new();
         if let Some(ref md) = self.model {
             let mk = self.make.as_deref().unwrap_or("");
@@ -869,13 +1637,13 @@ impl CameraInfo {
             } else {
                 format!("{mk} {md}").trim().to_string()
             };
-            rows.push(("Camera".into(), text));
+            rows.push(("Camera", i18n::tr("Camera"), text));
         }
         if let Some(ref lens) = self.lens {
-            rows.push(("Lens".into(), lens.clone()));
+            rows.push(("Lens", i18n::tr("Lens"), lens.clone()));
         }
         if let Some(d) = self.taken.as_ref().or(self.datetime.as_ref()) {
-            rows.push(("Date taken".into(), format_exif_date(d)));
+            rows.push(("Date taken", i18n::tr("Date taken"), format_exif_date(d)));
         }
         if let Some(e) = self.exposure {
             if e > 0.0 {
@@ -884,16 +1652,16 @@ impl CameraInfo {
                 } else {
                     format!("{:.2} sec.", e).replace(".00 ", " ")
                 };
-                rows.push(("Exposure time".into(), s));
+                rows.push(("Exposure time", i18n::tr("Exposure time"), s));
             }
         }
         if let Some(f) = self.fnumber {
             if f > 0.0 {
-                rows.push(("F-stop".into(), format!("f/{:.1}", f).replace(".0", "")));
+                rows.push(("F-stop", i18n::tr("F-stop"), format!("f/{:.1}", f).replace(".0", "")));
             }
         }
         if let Some(iso) = self.iso {
-            rows.push(("ISO speed".into(), format!("ISO-{iso}")));
+            rows.push(("ISO speed", i18n::tr("ISO speed"), format!("ISO-{iso}")));
         }
         if let Some(fl) = self.focal {
             if fl > 0.0 {
@@ -901,32 +1669,33 @@ impl CameraInfo {
                 if let Some(f35) = self.focal35 {
                     txt.push_str(&format!(" (35 mm: {f35} mm)"));
                 }
-                rows.push(("Focal length".into(), txt));
+                rows.push(("Focal length", i18n::tr("Focal length"), txt));
             }
         }
         if let Some(b) = self.bias {
             if b.abs() > 1e-6 {
-                rows.push(("Exposure bias".into(), format!("{b:+.1} step")));
+                rows.push(("Exposure bias", i18n::tr("Exposure bias"), format!("{b:+.1} step")));
             }
         }
         if let Some(fl) = self.flash {
             rows.push((
-                "Flash".into(),
+                "Flash",
+                i18n::tr("Flash"),
                 if (fl & 1) != 0 {
-                    "Flash fired".into()
+                    i18n::tr("Flash fired").into()
                 } else {
-                    "No flash".into()
+                    i18n::tr("No flash").into()
                 },
             ));
         }
         if let Some(ref sw) = self.software {
-            rows.push(("Program name".into(), sw.clone()));
+            rows.push(("Program name", i18n::tr("Program name"), sw.clone()));
         }
         if let Some(ref a) = self.artist {
-            rows.push(("Authors".into(), a.clone()));
+            rows.push(("Authors", i18n::tr("Authors"), a.clone()));
         }
         if let Some(ref c) = self.copyright {
-            rows.push(("Copyright".into(), c.clone()));
+            rows.push(("Copyright", i18n::tr("Copyright"), c.clone()));
         }
         rows
     }
@@ -1110,13 +1879,13 @@ impl<'a> TiffView<'a> {
             return None;
         }
         let mut vals = [0.0f64; 3];
-        for i in 0..3 {
+        for (i, val) in vals.iter_mut().enumerate() {
             let n = self.u32_at(pos + i * 8)? as f64;
             let d = self.u32_at(pos + i * 8 + 4)? as f64;
             if d == 0.0 {
                 return None;
             }
-            vals[i] = n / d;
+            *val = n / d;
         }
         Some(vals[0] + vals[1] / 60.0 + vals[2] / 3600.0)
     }
@@ -1203,7 +1972,7 @@ pub fn read_exif_orientation(bytes: &[u8]) -> u16 {
 }
 
 pub fn read_camera_info(path: &Path) -> CameraInfo {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = read_regular_capped(path, MAX_IMAGE_FILE_BYTES) else {
         return CameraInfo::default();
     };
     let Some(t) = find_tiff_block(&bytes) else {
@@ -1385,7 +2154,7 @@ pub fn save_rotated_image(path: &Path, img: &DecodedImage, quarter_turns: i32) -
 
 fn rotate_jpeg_exif(path: &Path, quarter_turns: i32) -> Result<u16, String> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut data = fs::read(&target).map_err(|e| e.to_string())?;
+    let mut data = read_regular_capped(&target, MAX_IMAGE_FILE_BYTES)?;
     let segs = find_jpeg_segments(&data);
     if segs.is_empty() {
         return Err("not a JPEG file".into());
@@ -1513,7 +2282,7 @@ fn rotate_jpeg_exif(path: &Path, quarter_turns: i32) -> Result<u16, String> {
 /// without touching image strips/tiles.
 pub fn rotate_tiff_exif(path: &Path, quarter_turns: i32) -> Result<u16, String> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut data = fs::read(&target).map_err(|e| e.to_string())?;
+    let mut data = read_regular_capped(&target, MAX_IMAGE_FILE_BYTES)?;
     let Some(t) = TiffView::parse(&data, 0) else {
         return Err("not a TIFF file".into());
     };
@@ -1764,7 +2533,9 @@ pub fn expand_desktop_exec(exec: &str, target: &Path) -> Option<Vec<String>> {
         return None;
     }
     let path_str = target.to_string_lossy().into_owned();
-    let uri_str = format!("file://{path_str}");
+    let uri_str = nfua_common_rs::xdnd::format_uri_list(&[target.to_path_buf()])
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
     let mut out = Vec::with_capacity(tokens.len() + 1);
     let mut placed = false;
     for tok in tokens {
@@ -1883,14 +2654,19 @@ fn atomic_replace_file(target: &Path, data: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("img");
-    let tmp = dir.join(format!(".{name}.{}.pvtmp", std::process::id()));
-    let perms = fs::metadata(target).ok().map(|m| m.permissions());
-    let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(data).map_err(|e| e.to_string())?;
-    let _ = f.sync_all();
+    let orig_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let (tmp, mut f) = create_unique_temp(dir, &format!(".{name}"), ".pvtmp")?;
+    let write_res = f.write_all(data).and_then(|_| f.sync_all()).and_then(|_| {
+        if let Some(p) = orig_perms {
+            f.set_permissions(p)
+        } else {
+            Ok(())
+        }
+    });
     drop(f);
-    if let Some(p) = perms {
-        let _ = fs::set_permissions(&tmp, p);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
     if let Err(e) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
@@ -1970,7 +2746,7 @@ pub fn restore_from_trash(entry: &TrashedEntry) -> Result<(), String> {
         return Err("A file with that name is already there.".into());
     }
     if let (Some(tf), Some(ti)) = (&entry.trash_file, &entry.trash_info) {
-        fs::rename(tf, &entry.orig_path).map_err(|e| e.to_string())?;
+        rename_noreplace(tf, &entry.orig_path)?;
         let _ = fs::remove_file(ti);
         return Ok(());
     }
@@ -1995,7 +2771,7 @@ pub fn restore_from_trash(entry: &TrashedEntry) -> Result<(), String> {
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                     let src = files_dir.join(stem);
                     if src.exists() {
-                        fs::rename(&src, &entry.orig_path).map_err(|e| e.to_string())?;
+                        rename_noreplace(&src, &entry.orig_path)?;
                         let _ = fs::remove_file(&p);
                         return Ok(());
                     }
@@ -2019,13 +2795,13 @@ fn percent_encode_path(s: &str) -> String {
 }
 
 fn iso_now() -> String {
-    let mut t = SystemTime::now()
+    let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
-        libc::localtime_r(&mut t, &mut tm);
+        libc::localtime_r(&t, &mut tm);
     }
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
@@ -2069,24 +2845,23 @@ pub fn format_duration(secs: f64) -> String {
 }
 
 pub fn probe_video_info(path: &Path) -> Option<VideoInfo> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    // ffprobe opens by name and would wait for ever on a named pipe.
+    check_openable(path).ok()?;
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        "-i",
+    ])
+    .arg(path);
+    let stdout = run_cmd_capped_timeout(&mut cmd, Duration::from_secs(10), MAX_VIDEO_PROBE_BYTES).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
     let mut info = VideoInfo::default();
     if let Some(fmt) = v.get("format") {
         if let Some(d) = fmt
@@ -2145,29 +2920,35 @@ fn make_video_thumbnail(path: &Path, box_w: u32, box_h: u32) -> Option<ThumbPixm
     let bh = box_h.max(16);
     let vf = format!("scale={bw}:{bh}:force_original_aspect_ratio=decrease");
     for seek in ["0.5", "0"] {
-        let Ok(out) = Command::new("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-ss", seek, "-i"])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-an",
-                "-vf",
-                &vf,
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            return None;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            seek,
+            "-i",
+        ])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-an",
+            "-vf",
+            &vf,
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "-",
+        ]);
+        let Ok(stdout) = run_cmd_capped_timeout(&mut cmd, Duration::from_secs(10), 32 * 1024 * 1024) else {
+            continue;
         };
-        if out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if let Ok(img) = image::load_from_memory(&out.stdout) {
+        if stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if let Ok(img) = image::load_from_memory(&stdout) {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
                 if w > 0 && h > 0 {
@@ -2235,6 +3016,8 @@ impl ThumbCache {
 }
 
 pub fn make_thumbnail(path: &Path, box_w: u32, box_h: u32) -> Option<ThumbPixmap> {
+    // ffmpeg opens by name: never hand it a pipe or a device.
+    check_openable(path).ok()?;
     if is_video_path(path) {
         return make_video_thumbnail(path, box_w, box_h);
     }
@@ -2251,4 +3034,25 @@ pub fn make_thumbnail(path: &Path, box_w: u32, box_h: u32) -> Option<ThumbPixmap
         h: th,
         rgba: resized.into_raw(),
     })
+}
+
+#[cfg(test)]
+mod sec_tests {
+    use super::*;
+
+    #[test]
+    fn test_magick_coder_allowlist_and_percent_encoded_desktop_uri() {
+        assert_eq!(allowlisted_magick_coder("heic"), Some("heic"));
+        assert_eq!(allowlisted_magick_coder("avif"), Some("avif"));
+        assert_eq!(allowlisted_magick_coder("tiff"), Some("tiff"));
+        assert_eq!(allowlisted_magick_coder("mvg"), None);
+        assert_eq!(allowlisted_magick_coder("msl"), None);
+        assert_eq!(allowlisted_magick_coder("svg"), None);
+        assert_eq!(allowlisted_magick_coder("txt"), None);
+
+        let argv = expand_desktop_exec("viewer %u", Path::new("/tmp/a\nb file.png")).unwrap();
+        assert_eq!(argv[0], "viewer");
+        assert_eq!(argv[1], "file:///tmp/a%0Ab%20file.png");
+        assert!(!argv[1].contains('\n'));
+    }
 }

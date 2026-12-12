@@ -1,0 +1,19 @@
+[package]
+name = "nfua-splash-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "NFUA OS boot logo painter for /dev/fb* (initramfs and fbdev hotplug)"
+
+[lib]
+name = "nfua_splash"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nfua-splash"
+path = "src/main.rs"
+
+[dependencies]
+nfua-bootlogo = { path = "../../crates/nfua-bootlogo" }
+libc.workspace = true

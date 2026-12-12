@@ -267,8 +267,20 @@ impl Scan {
     }
 }
 
-/// Scan below `root` (`/` on a real machine).
-pub fn scan_in(root: &Path) -> Vec<RemovableDrive> {
+/// Snapshot of `/proc/mounts`, `/proc/swaps`, `/dev/disk/by-label`, and `/sys/block`
+/// captured once so callers scanning both USB disks and SD cards never re-read those tables.
+#[allow(dead_code)]
+pub(crate) struct SysBlockScan {
+    pub(crate) drives: Vec<RemovableDrive>,
+    pub(crate) block_names: Vec<String>,
+    pub(crate) mounts: HashMap<String, Vec<String>>,
+    pub(crate) swaps: HashSet<String>,
+    pub(crate) labels: HashMap<String, String>,
+}
+
+/// Scan below `root` (`/` on a real machine), returning the shared sysfs/proc tables too.
+#[allow(dead_code)]
+pub(crate) fn scan_with_tables_in(root: &Path) -> Option<SysBlockScan> {
     let by_label = root.join("dev/disk/by-label");
     let labels = names_in(&by_label)
         .into_iter()
@@ -280,9 +292,7 @@ pub fn scan_in(root: &Path) -> Vec<RemovableDrive> {
         .collect();
     let swaps = fs::read_to_string(root.join("proc/swaps")).unwrap_or_default();
     // Without the mount table the system disk cannot be told apart: offer nothing.
-    let Ok(mounts) = fs::read_to_string(root.join("proc/mounts")) else {
-        return Vec::new();
-    };
+    let mounts = fs::read_to_string(root.join("proc/mounts")).ok()?;
     let scan = Scan {
         sys_block: root.join("sys/block"),
         mounts: parse_mounts(&mounts),
@@ -292,10 +302,23 @@ pub fn scan_in(root: &Path) -> Vec<RemovableDrive> {
             .collect(),
         labels,
     };
-    names_in(&scan.sys_block)
+    let block_names = names_in(&scan.sys_block);
+    let drives = block_names
         .iter()
         .filter_map(|n| scan.drive(n))
-        .collect()
+        .collect();
+    Some(SysBlockScan {
+        drives,
+        block_names,
+        mounts: scan.mounts,
+        swaps: scan.swaps,
+        labels: scan.labels,
+    })
+}
+
+/// Scan below `root` (`/` on a real machine).
+pub fn scan_in(root: &Path) -> Vec<RemovableDrive> {
+    scan_with_tables_in(root).map(|s| s.drives).unwrap_or_default()
 }
 
 pub fn scan() -> Vec<RemovableDrive> {

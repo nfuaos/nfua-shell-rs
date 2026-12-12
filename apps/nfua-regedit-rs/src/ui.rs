@@ -1,13 +1,20 @@
-//! Pixel-perfect 200% HiDPI UI state, palette, layout, hit-testing, and offscreen
+//! Pixel-perfect 200% HiDPI UI state, NFUA 5.0 Titanium Neon / Clean Light + Cozy Warm
+//! palette (`UiStyle::Modern` rounded vs `Classic` sharp), layout, hit-testing, and offscreen
 //! `ShmSurface` rendering for `nfua-regedit-rs`.
 
 use crate::icons;
 use crate::registry::{self, KeyPath, Registry};
+use nfua_common_rs::config;
+use nfua_common_rs::modern_ui::{self, mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot};
+use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, UiStyle};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+
+pub type Rgb = (u8, u8, u8);
 
 pub const MENUBAR_ITEMS: &[&str] = &["File", "Edit", "View", "Favorites", "Help"];
 pub const DEFAULT_NAME: &str = "(Default)";
@@ -24,119 +31,355 @@ pub fn menubar_mnemonic(base_ks: u32) -> Option<usize> {
     }
 }
 
+/// Returns `true` when Registry Editor should use sharp `0`-radius corners instead of
+/// rounded Titanium Neon corners (`app_ui_styles.regedit == "classic"`, global `ui_style == "classic"`,
+/// or `$NFUA_REGEDIT_CORNERS=sharp`).
+pub fn should_use_sharp_corners() -> bool {
+    if let Ok(pin) = env::var("NFUA_REGEDIT_CORNERS") {
+        let t = pin.trim().to_ascii_lowercase();
+        if t == "sharp" || t == "classic" || t == "0" {
+            return true;
+        }
+        if t == "rounded" || t == "modern" {
+            return false;
+        }
+    }
+    if let Ok(pin) = env::var("NFUA_SHELL_UI_STYLE") {
+        if !pin.is_empty() {
+            return UiStyle::from_str_opt(&pin).unwrap_or(UiStyle::Classic) == UiStyle::Classic;
+        }
+    }
+    let map = config::read(&theme::theme_file());
+    if let Some(per_app) = map.get("app_ui_styles").and_then(Value::as_object) {
+        if let Some(ov) = per_app
+            .get("regedit")
+            .or_else(|| per_app.get("nfua-regedit"))
+            .and_then(Value::as_str)
+            .and_then(UiStyle::from_str_opt)
+        {
+            return ov == UiStyle::Classic;
+        }
+    }
+    theme::effective_ui_style("regedit") == UiStyle::Classic
+}
+
+#[inline]
+/// Build `ModernTokens` honoring `modern_palette` and `modern_colors` for both dark themes
+/// and Cozy Warm / Pastel Soft light presets.
+pub fn resolve_tokens(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &serde_json::Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+    tok.apply_overrides(overrides);
+    tok
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub tok: ModernTokens,
     pub light: bool,
-    pub window: (u8, u8, u8),
-    pub tree: (u8, u8, u8),
-    pub table: (u8, u8, u8),
-    pub table_text: (u8, u8, u8),
-    pub text: (u8, u8, u8),
-    pub text_dim: (u8, u8, u8),
-    pub chevron: (u8, u8, u8),
-    pub line: (u8, u8, u8),
-    pub border: (u8, u8, u8),
-    pub header_line: (u8, u8, u8),
-    pub row_sel: (u8, u8, u8),
-    pub row_sel_text: (u8, u8, u8),
-    pub selected_inactive: (u8, u8, u8),
-    pub hover: (u8, u8, u8),
-    pub hover_list: (u8, u8, u8),
-    pub address: (u8, u8, u8),
-    pub status: (u8, u8, u8),
-    pub accent: (u8, u8, u8),
-    pub on_accent: (u8, u8, u8),
-    pub dialog: (u8, u8, u8),
-    pub field: (u8, u8, u8),
-    pub field_text: (u8, u8, u8),
-    pub field_border: (u8, u8, u8),
-    pub btn: (u8, u8, u8),
-    pub btn_hover: (u8, u8, u8),
-    pub btn_border: (u8, u8, u8),
-    pub btn_disabled_text: (u8, u8, u8),
-    pub scroll_bg: (u8, u8, u8),
-    pub scroll_thumb: (u8, u8, u8),
-    pub danger_text: (u8, u8, u8),
-    pub danger_band: (u8, u8, u8),
+    pub sharp: bool,
+    pub window: Rgb,
+    pub menubar: Rgb,
+    pub tree: Rgb,
+    pub table: Rgb,
+    pub table_header: Rgb,
+    pub row_alt: Rgb,
+    pub table_text: Rgb,
+    pub text: Rgb,
+    pub text_dim: Rgb,
+    pub chevron: Rgb,
+    pub line: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub header_line: Rgb,
+    pub row_sel: Rgb,
+    pub row_sel_text: Rgb,
+    pub selected_inactive: Rgb,
+    pub hover: Rgb,
+    pub hover_list: Rgb,
+    pub address: Rgb,
+    pub status: Rgb,
+    pub accent: Rgb,
+    pub accent_soft: Rgb,
+    pub accent_border: Rgb,
+    pub on_accent: Rgb,
+    pub dialog: Rgb,
+    pub field: Rgb,
+    pub field_text: Rgb,
+    pub field_border: Rgb,
+    pub btn: Rgb,
+    pub btn_hover: Rgb,
+    pub btn_border: Rgb,
+    pub btn_disabled_text: Rgb,
+    pub scroll_bg: Rgb,
+    pub scroll_thumb: Rgb,
+    pub danger_text: Rgb,
+    pub danger_band: Rgb,
+    // Semantic type badge pills (String / Numeric / Bool / Other)
+    pub badge_str_bg: Rgb,
+    pub badge_str_fg: Rgb,
+    pub badge_str_border: Rgb,
+    pub badge_num_bg: Rgb,
+    pub badge_num_fg: Rgb,
+    pub badge_num_border: Rgb,
+    pub badge_bool_bg: Rgb,
+    pub badge_bool_fg: Rgb,
+    pub badge_bool_border: Rgb,
+    pub badge_other_bg: Rgb,
+    pub badge_other_fg: Rgb,
+    pub badge_other_border: Rgb,
+    pub ro_badge_bg: Rgb,
+    pub ro_badge_fg: Rgb,
+    pub ro_badge_border: Rgb,
 }
 
 impl Palette {
     pub fn from_theme(snap: &ThemeSnapshot, override_light: Option<bool>) -> Self {
+        Self::from_theme_with_style(snap, override_light, !should_use_sharp_corners())
+    }
+
+    #[allow(dead_code)]
+    pub fn from_theme_with_style(
+        snap: &ThemeSnapshot,
+        override_light: Option<bool>,
+        rounded: bool,
+    ) -> Self {
         let light = override_light.unwrap_or(snap.apps_mode == ThemeMode::Light);
-        let raw = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
-        let window = if light { (0xf0, 0xf0, 0xf0) } else { (0x20, 0x20, 0x20) };
-        let accent = theme::ensure_visible_on_bg(raw, window, 3.5);
-        let on_accent = theme::contrast_ink(accent);
+        let overrides = modern_ui::current_custom_colors();
+        let tok = resolve_tokens(
+            modern_ui::current_palette_id(),
+            light,
+            &snap.accent,
+            &overrides,
+        );
+        Self::from_tokens(tok, !rounded)
+    }
+
+    #[cfg(test)]
+    pub fn for_palette_style(
+        palette: ModernPaletteId,
+        light: bool,
+        accent_hex: &str,
+        sharp: bool,
+    ) -> Self {
+        let tok = ModernTokens::for_palette(palette, light, accent_hex);
+        Self::from_tokens(tok, sharp)
+    }
+
+    pub fn from_tokens(mut tok: ModernTokens, sharp: bool) -> Self {
+        if sharp {
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
+        }
+        let light = tok.is_light;
+        let accent = tok.accent;
+        let on_accent = tok.accent_ink;
+        let card = tok.card;
+        let row_alt = mix_rgb(card, tok.canvas, if light { 0.45 } else { 0.30 });
+
         if light {
+            let badge_str_bg = mix_rgb(card, (0x02, 0x84, 0xc7), 0.12);
+            let badge_str_fg = theme::ensure_visible_on_bg((0x03, 0x69, 0xa1), badge_str_bg, 4.5);
+            let badge_num_bg = mix_rgb(card, (0x16, 0xa3, 0x4a), 0.13);
+            let badge_num_fg = theme::ensure_visible_on_bg((0x15, 0x80, 0x3d), badge_num_bg, 4.5);
+            let badge_bool_bg = mix_rgb(card, (0x7c, 0x3a, 0xed), 0.12);
+            let badge_bool_fg = theme::ensure_visible_on_bg((0x6d, 0x28, 0xd9), badge_bool_bg, 4.5);
+            let badge_other_bg = tok.card2;
+            let badge_other_fg = theme::ensure_visible_on_bg(tok.muted, badge_other_bg, 4.5);
+            let ro_badge_bg = mix_rgb(card, tok.warning, 0.14);
+            let ro_badge_fg = theme::ensure_visible_on_bg((0x9a, 0x42, 0x06), ro_badge_bg, 4.5);
+            let danger_text = theme::ensure_visible_on_bg((0xc4, 0x2b, 0x1c), card, 4.5);
+
             Self {
+                tok,
                 light: true,
-                window: (0xf0, 0xf0, 0xf0),
-                tree: (0xff, 0xff, 0xff),
-                table: (0xff, 0xff, 0xff),
-                table_text: (0x00, 0x00, 0x00),
-                text: (0x00, 0x00, 0x00),
-                text_dim: (0x55, 0x55, 0x55),
-                chevron: (0x5f, 0x5f, 0x5f),
-                line: (0xd0, 0xd0, 0xd0),
-                border: (0xc8, 0xc8, 0xc8),
-                header_line: (0xd7, 0xd7, 0xd7),
-                row_sel: (0xcc, 0xe8, 0xff),
-                row_sel_text: (0x00, 0x00, 0x00),
-                selected_inactive: (0xe5, 0xe5, 0xe5),
-                hover: (0xe5, 0xf3, 0xff),
-                hover_list: (0xe5, 0xf3, 0xff),
-                address: (0xff, 0xff, 0xff),
-                status: (0xf0, 0xf0, 0xf0),
+                sharp,
+                window: tok.canvas,
+                menubar: tok.sidebar,
+                tree: card,
+                table: card,
+                table_header: tok.card2,
+                row_alt,
+                table_text: tok.text,
+                text: tok.text,
+                text_dim: tok.muted,
+                chevron: mix_rgb(tok.muted, tok.text, 0.25),
+                line: tok.border,
+                border: tok.border,
+                border_strong: tok.border_strong,
+                header_line: tok.border,
+                row_sel: tok.accent_soft,
+                row_sel_text: tok.text,
+                selected_inactive: tok.card2,
+                hover: tok.hover,
+                hover_list: tok.hover,
+                address: card,
+                status: tok.sidebar,
                 accent,
+                accent_soft: tok.accent_soft,
+                accent_border: mix_rgb(tok.border, accent, 0.55),
                 on_accent,
-                dialog: (0xf0, 0xf0, 0xf0),
-                field: (0xff, 0xff, 0xff),
-                field_text: (0x00, 0x00, 0x00),
-                field_border: (0xab, 0xab, 0xab),
-                btn: (0xe1, 0xe1, 0xe1),
-                btn_hover: (0xe5, 0xf1, 0xfb),
-                btn_border: (0xad, 0xad, 0xad),
-                btn_disabled_text: (0x88, 0x88, 0x88),
-                scroll_bg: (0xf0, 0xf0, 0xf0),
-                scroll_thumb: (0xcd, 0xcd, 0xcd),
-                danger_text: (0xc4, 0x2b, 0x1c),
+                dialog: tok.canvas,
+                field: card,
+                field_text: tok.text,
+                field_border: tok.border_strong,
+                btn: tok.card2,
+                btn_hover: tok.hover,
+                btn_border: tok.border_strong,
+                btn_disabled_text: mix_rgb(tok.muted, tok.canvas, 0.30),
+                scroll_bg: tok.sidebar,
+                scroll_thumb: tok.border_strong,
+                danger_text,
                 danger_band: (0xc4, 0x2b, 0x1c),
+                badge_str_bg,
+                badge_str_fg,
+                badge_str_border: mix_rgb(tok.border, badge_str_fg, 0.40),
+                badge_num_bg,
+                badge_num_fg,
+                badge_num_border: mix_rgb(tok.border, badge_num_fg, 0.40),
+                badge_bool_bg,
+                badge_bool_fg,
+                badge_bool_border: mix_rgb(tok.border, badge_bool_fg, 0.40),
+                badge_other_bg,
+                badge_other_fg,
+                badge_other_border: tok.border,
+                ro_badge_bg,
+                ro_badge_fg,
+                ro_badge_border: mix_rgb(tok.border, ro_badge_fg, 0.40),
             }
         } else {
+            let badge_str_bg = mix_rgb(card, (0x38, 0xbd, 0xf8), 0.16);
+            let badge_str_fg = theme::ensure_visible_on_bg((0x7d, 0xd3, 0xfc), badge_str_bg, 4.5);
+            let badge_num_bg = mix_rgb(card, (0x10, 0xb9, 0x81), 0.16);
+            let badge_num_fg = theme::ensure_visible_on_bg((0x34, 0xd3, 0x99), badge_num_bg, 4.5);
+            let badge_bool_bg = mix_rgb(card, (0xa7, 0x8b, 0xfa), 0.18);
+            let badge_bool_fg = theme::ensure_visible_on_bg((0xc4, 0xb5, 0xfd), badge_bool_bg, 4.5);
+            let badge_other_bg = tok.card2;
+            let badge_other_fg = theme::ensure_visible_on_bg(
+                mix_rgb(tok.muted, tok.text, 0.22),
+                badge_other_bg,
+                4.5,
+            );
+            let ro_badge_bg = mix_rgb(card, tok.warning, 0.18);
+            let ro_badge_fg = theme::ensure_visible_on_bg((0xfb, 0xbf, 0x24), ro_badge_bg, 4.5);
+            let danger_text = theme::ensure_visible_on_bg((0xff, 0x99, 0xa4), card, 4.5);
+
             Self {
+                tok,
                 light: false,
-                window: (0x20, 0x20, 0x20),
-                tree: (0x19, 0x19, 0x19),
-                table: (0x19, 0x19, 0x19),
-                table_text: (0xff, 0xff, 0xff),
-                text: (0xff, 0xff, 0xff),
-                text_dim: (0xb0, 0xb0, 0xb0),
-                chevron: (0xb8, 0xb8, 0xb8),
-                line: (0x3d, 0x3d, 0x3d),
-                border: (0x3d, 0x3d, 0x3d),
-                header_line: (0x63, 0x63, 0x63),
-                row_sel: accent,
-                row_sel_text: on_accent,
-                selected_inactive: (0x38, 0x38, 0x38),
-                hover: (0x38, 0x38, 0x38),
-                hover_list: (0x2d, 0x2d, 0x2d),
-                address: (0x2b, 0x2b, 0x2b),
-                status: (0x2b, 0x2b, 0x2b),
+                sharp,
+                window: tok.canvas,
+                menubar: tok.sidebar,
+                tree: card,
+                table: card,
+                table_header: tok.card2,
+                row_alt,
+                table_text: tok.text,
+                text: tok.text,
+                text_dim: tok.muted,
+                chevron: mix_rgb(tok.muted, tok.text, 0.30),
+                line: tok.border,
+                border: tok.border,
+                border_strong: tok.border_strong,
+                header_line: tok.border_strong,
+                row_sel: tok.accent_soft,
+                row_sel_text: tok.text,
+                selected_inactive: tok.card2,
+                hover: tok.hover,
+                hover_list: tok.hover,
+                address: card,
+                status: tok.sidebar,
                 accent,
+                accent_soft: tok.accent_soft,
+                accent_border: mix_rgb(tok.border, accent, 0.65),
                 on_accent,
-                dialog: (0x20, 0x20, 0x20),
-                field: (0x2b, 0x2b, 0x2b),
-                field_text: (0xff, 0xff, 0xff),
-                field_border: (0x55, 0x55, 0x55),
-                btn: (0x33, 0x33, 0x33),
-                btn_hover: (0x3e, 0x3e, 0x3e),
-                btn_border: (0x55, 0x55, 0x55),
-                btn_disabled_text: (0x77, 0x77, 0x77),
-                scroll_bg: (0x20, 0x20, 0x20),
-                scroll_thumb: (0x4d, 0x4d, 0x4d),
-                danger_text: (0xff, 0x99, 0xa4),
+                dialog: tok.canvas,
+                field: tok.sidebar,
+                field_text: tok.text,
+                field_border: tok.border_strong,
+                btn: tok.card2,
+                btn_hover: tok.hover,
+                btn_border: tok.border_strong,
+                btn_disabled_text: mix_rgb(tok.muted, tok.canvas, 0.30),
+                scroll_bg: tok.sidebar,
+                scroll_thumb: tok.border_strong,
+                danger_text,
                 danger_band: (0xc4, 0x2b, 0x1c),
+                badge_str_bg,
+                badge_str_fg,
+                badge_str_border: mix_rgb(tok.border, badge_str_fg, 0.40),
+                badge_num_bg,
+                badge_num_fg,
+                badge_num_border: mix_rgb(tok.border, badge_num_fg, 0.40),
+                badge_bool_bg,
+                badge_bool_fg,
+                badge_bool_border: mix_rgb(tok.border, badge_bool_fg, 0.40),
+                badge_other_bg,
+                badge_other_fg,
+                badge_other_border: tok.border,
+                ro_badge_bg,
+                ro_badge_fg,
+                ro_badge_border: mix_rgb(tok.border, ro_badge_fg, 0.45),
             }
+        }
+    }
+
+    #[inline]
+    pub fn rad(&self, r_lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.sharp {
+            0
+        } else {
+            ModernTokens::radius_px(r_lpx, w, h, scale)
+        }
+    }
+
+    #[inline]
+    pub fn card_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_card, w, h, scale)
+    }
+
+    #[inline]
+    pub fn input_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_input, w, h, scale)
+    }
+
+    #[inline]
+    pub fn tile_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_tile, w, h, scale)
+    }
+
+    #[inline]
+    pub fn pill_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_pill, w, h, scale)
+    }
+
+    pub fn draw_card(&self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+        if self.sharp {
+            let bw = (1.0 * scale).round().max(1.0) as i32;
+            surf.fill_rect(x, y, w, h, self.tree);
+            surf.stroke_rect(x, y, w, h, bw, self.border);
+        } else {
+            modern_ui::draw_card(surf, x, y, w, h, scale, &self.tok);
+        }
+    }
+
+    pub fn type_badge_colors(&self, reg_type: &str) -> (Rgb, Rgb, Rgb) {
+        let up = reg_type.to_ascii_uppercase();
+        if up.contains("BOOL") {
+            (self.badge_bool_bg, self.badge_bool_fg, self.badge_bool_border)
+        } else if up.contains("DWORD") || up.contains("QWORD") || up.contains("DOUBLE") {
+            (self.badge_num_bg, self.badge_num_fg, self.badge_num_border)
+        } else if up.contains("SZ") {
+            (self.badge_str_bg, self.badge_str_fg, self.badge_str_border)
+        } else {
+            (self.badge_other_bg, self.badge_other_fg, self.badge_other_border)
         }
     }
 }
@@ -292,7 +535,7 @@ impl TextInput {
     }
 }
 
-/// Draw a single-line text input box onto `ShmSurface`.
+/// Draw a single-line text input box onto `ShmSurface` (rounded pill/input in Modern, sharp in Classic).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_input(
     surf: &mut ShmSurface,
@@ -305,13 +548,50 @@ pub fn draw_text_input(
     scale: f32,
     pal: &Palette,
 ) {
+    draw_text_input_with_radius(
+        surf,
+        text_eng,
+        rect,
+        input,
+        focused,
+        readonly,
+        border_override,
+        pal.input_rad(rect.2, rect.3, scale),
+        scale,
+        pal,
+    );
+}
+
+/// Draw a single-line text input box with an explicit corner radius (`0` for sharp Classic).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_input_with_radius(
+    surf: &mut ShmSurface,
+    text_eng: &mut TextEngine,
+    rect: (i32, i32, i32, i32),
+    input: &TextInput,
+    focused: bool,
+    readonly: bool,
+    border_override: Option<(u8, u8, u8)>,
+    radius: i32,
+    scale: f32,
+    pal: &Palette,
+) {
     let (x, y, w, h) = rect;
     let px1 = scale.round().max(1.0) as i32;
-    let pad_x = (5.0 * scale).round() as i32;
-    let bg = pal.field;
+    let pad_x = if radius >= h / 2 && h > 0 {
+        (10.0 * scale).round() as i32
+    } else {
+        (7.0 * scale).round() as i32
+    };
+    let bg = if readonly { pal.btn } else { pal.field };
     let border = border_override.unwrap_or(if focused { pal.accent } else { pal.field_border });
-    surf.fill_rect(x, y, w, h, bg);
-    surf.stroke_rect(x, y, w, h, px1, border);
+    let border_w = if focused || border_override.is_some() {
+        (1.5 * scale).round().max(1.0) as i32
+    } else {
+        px1
+    };
+    modern_ui::fill_rounded_rect(surf, x, y, w, h, radius, bg);
+    modern_ui::stroke_rounded_rect(surf, x, y, w, h, radius, border_w, border);
 
     let fg = if readonly { pal.text_dim } else { pal.field_text };
     let font_px = 12.0;
@@ -497,6 +777,7 @@ pub struct UiState {
     pub find_opts: FindOptions,
     pub status_text: String,
     pub status_extra: Option<String>,
+    pub is_readonly: bool,
 
     pub hovered_menu: Option<usize>,
     pub active_menu: Option<usize>,
@@ -529,6 +810,7 @@ impl UiState {
             find_opts: FindOptions::default(),
             status_text: registry::COMPUTER.to_string(),
             status_extra: None,
+            is_readonly: false,
             hovered_menu: None,
             active_menu: None,
             drag: DragMode::None,
@@ -622,6 +904,11 @@ impl UiState {
         if !note.is_empty() {
             parts.push(note.to_string());
         }
+        let is_ro = (!self.selected_path.is_empty()
+            && reg.resolve(&self.selected_path).is_some()
+            && reg.readonly_reason(&self.selected_path).is_some())
+            || reg.readonly.is_some();
+        self.is_readonly = is_ro;
         if !self.selected_path.is_empty()
             && reg.resolve(&self.selected_path).is_some()
             && reg.readonly_reason(&self.selected_path).is_some()
@@ -727,7 +1014,9 @@ pub struct MainLayout {
     pub icon_sz: i32,
     pub scroll_w: i32,
 
+    pub menubar_rect: (i32, i32, i32, i32),
     pub menu_item_rects: Vec<(i32, i32, i32, i32)>,
+    pub address_strip_rect: Option<(i32, i32, i32, i32)>,
     pub address_rect: Option<(i32, i32, i32, i32)>,
     pub tree_rect: (i32, i32, i32, i32),
     pub splitter_rect: (i32, i32, i32, i32),
@@ -738,6 +1027,8 @@ pub struct MainLayout {
     pub status_rect: Option<(i32, i32, i32, i32)>,
 }
 
+pub type ScrollbarRects = ((i32, i32, i32, i32), (i32, i32, i32, i32));
+
 impl MainLayout {
     pub fn compute(
         width: i32,
@@ -747,50 +1038,61 @@ impl MainLayout {
         text: &mut TextEngine,
     ) -> Self {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
-        let menubar_h = s(22);
-        let addr_h = s(24);
-        let status_h = s(22);
-        let split_w = s(4).max(2);
-        let row_h = s(19);
+        let pad = s(10);
+        let menubar_h = s(26);
+        let addr_strip_h = s(36);
+        let addr_pill_h = s(26);
+        let status_h = s(24);
+        let split_w = s(8).max(4);
+        let row_h = s(23);
         let indent = s(19);
         let icon_sz = s(16);
-        let scroll_w = s(17);
-        let vals_header_h = s(22);
+        let scroll_w = s(14);
+        let vals_header_h = s(26);
 
+        let menubar_rect = (0, 0, width, menubar_h);
         let mut menu_item_rects = Vec::with_capacity(MENUBAR_ITEMS.len());
-        let mut mx = s(2);
-        let pad_x = s(7);
+        let mut mx = s(6);
+        let pad_x = s(9);
+        let item_y = s(3);
+        let item_h = menubar_h - s(6);
         for &label in MENUBAR_ITEMS {
-            let tw = text.measure_width(label, 12.0, scale, FontRole::UiRegular);
+            let lbl = crate::i18n::tr(label);
+            let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular);
             let iw = tw + pad_x * 2;
-            menu_item_rects.push((mx, 0, iw, menubar_h));
-            mx += iw;
+            menu_item_rects.push((mx, item_y, iw, item_h));
+            mx += iw + s(2);
         }
 
         let mut y = menubar_h;
-        let address_rect = if state.show_address_bar {
-            let r = (0, y, width, addr_h);
-            y += addr_h;
-            Some(r)
+        let (address_strip_rect, address_rect) = if state.show_address_bar {
+            let strip = (0, y, width, addr_strip_h);
+            let pill_y = y + (addr_strip_h - addr_pill_h) / 2;
+            let pill = (pad, pill_y, (width - pad * 2).max(40), addr_pill_h);
+            y += addr_strip_h;
+            (Some(strip), Some(pill))
         } else {
-            None
+            (None, None)
         };
+        let top_gap = if state.show_address_bar { s(6) } else { pad };
         let bottom_h = if state.show_status_bar { status_h } else { 0 };
-        let body_h = (height - y - bottom_h).max(40);
+        let body_y = y + top_gap;
+        let body_h = (height - body_y - pad - bottom_h).max(40);
         let status_rect = if state.show_status_bar {
-            Some((0, y + body_h, width, status_h))
+            Some((0, (height - status_h).max(body_y + body_h), width, status_h))
         } else {
             None
         };
 
+        let inner_w = (width - pad * 2).max(120);
         let min_tree = s(100);
-        let max_tree = (width - s(160) - split_w).max(min_tree);
+        let max_tree = (inner_w - s(160) - split_w).max(min_tree);
         let tree_w = s(state.splitter_logical).clamp(min_tree, max_tree);
-        let tree_rect = (0, y, tree_w, body_h);
-        let splitter_rect = (tree_w, y, split_w, body_h);
-        let vals_x = tree_w + split_w;
-        let vals_w = (width - vals_x).max(40);
-        let vals_rect = (vals_x, y, vals_w, body_h);
+        let tree_rect = (pad, body_y, tree_w, body_h);
+        let splitter_rect = (pad + tree_w, body_y, split_w, body_h);
+        let vals_x = pad + tree_w + split_w;
+        let vals_w = (width - pad - vals_x).max(40);
+        let vals_rect = (vals_x, body_y, vals_w, body_h);
 
         let col0_w = s(state.col_widths_logical[0]).clamp(s(60), (vals_w - s(120)).max(s(60)));
         let col1_w = s(state.col_widths_logical[1]).clamp(s(50), (vals_w - col0_w - s(60)).max(s(50)));
@@ -801,7 +1103,9 @@ impl MainLayout {
             indent,
             icon_sz,
             scroll_w,
+            menubar_rect,
             menu_item_rects,
+            address_strip_rect,
             address_rect,
             tree_rect,
             splitter_rect,
@@ -858,7 +1162,7 @@ impl MainLayout {
         top_offset: i32,
         content_h: i32,
         scroll_y: i32,
-    ) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    ) -> Option<ScrollbarRects> {
         let px1 = self.scale.round().max(1.0) as i32;
         let vh = pane_rect.3 - top_offset - px1 * 2;
         if content_h <= vh || vh <= 8 {
@@ -881,6 +1185,114 @@ pub fn pt_in(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
     x >= rect.0 && y >= rect.1 && x < rect.0 + rect.2 && y < rect.1 + rect.3
 }
 
+/// Clip any row overflow outside the four rounded corners of a card back to `outside_col`,
+/// then stroke the crisp card border and dark-mode top specular rim.
+#[allow(clippy::too_many_arguments)]
+fn finish_card_frame(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: f32,
+    pal: &Palette,
+) {
+    let r = pal.card_rad(w, h, scale);
+    let bw = (1.0 * scale).round().max(1.0) as i32;
+    if r > 0 {
+        let sw = surf.width() as i32;
+        let sh = surf.height() as i32;
+        let rf = r as f32;
+        let cx_l = x as f32 + rf;
+        let cx_r = (x + w) as f32 - rf;
+        let cy_t = y as f32 + rf;
+        let cy_b = (y + h) as f32 - rf;
+        let outside = pal.window;
+        let buf = surf.pixels_mut();
+        for &(qy0, qy1, is_top) in &[(y, y + r, true), (y + h - r, y + h, false)] {
+            for py in qy0.max(0)..qy1.min(sh) {
+                let fy = py as f32 + 0.5;
+                let dy = if is_top { cy_t - fy } else { fy - cy_b };
+                let row_off = (py as usize) * (sw as usize) * 4;
+                for &(qx0, qx1, is_left) in &[(x, x + r, true), (x + w - r, x + w, false)] {
+                    for px in qx0.max(0)..qx1.min(sw) {
+                        let fx = px as f32 + 0.5;
+                        let dx = if is_left { cx_l - fx } else { fx - cx_r };
+                        let d = (dx * dx + dy * dy).sqrt();
+                        let out_cov = (d - (rf + 0.5)).clamp(0.0, 1.0);
+                        if out_cov >= 0.999 {
+                            let idx = row_off + (px as usize) * 4;
+                            buf[idx] = outside.2;
+                            buf[idx + 1] = outside.1;
+                            buf[idx + 2] = outside.0;
+                            buf[idx + 3] = 255;
+                        } else if out_cov > 0.001 {
+                            let idx = row_off + (px as usize) * 4;
+                            let inv = 1.0 - out_cov;
+                            buf[idx] = ((buf[idx] as f32) * inv + (outside.2 as f32) * out_cov)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            buf[idx + 1] = ((buf[idx + 1] as f32) * inv
+                                + (outside.1 as f32) * out_cov)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            buf[idx + 2] = ((buf[idx + 2] as f32) * inv
+                                + (outside.0 as f32) * out_cov)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            buf[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, bw, pal.border);
+}
+
+/// Draw a sleek pill badge (`REG_SZ`, `REG_DWORD`, `BOOL`, `Read-only`, etc.).
+#[allow(clippy::too_many_arguments)]
+fn draw_badge_pill(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    bg: Rgb,
+    fg: Rgb,
+    border: Rgb,
+    scale: f32,
+    pal: &Palette,
+) {
+    if w <= 4 || h <= 4 {
+        return;
+    }
+    let px1 = scale.round().max(1.0) as i32;
+    let r = pal.pill_rad(w, h, scale);
+    modern_ui::fill_rounded_rect(surf, x, y, w, h, r, bg);
+    modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, px1, border);
+    let pad_x = ((7.0 * scale).round() as i32).min(w / 4);
+    let avail = (w - pad_x * 2).max(1);
+    let el = text.elide_right(label, avail, 10.5, scale, FontRole::UiBold);
+    let tw = text.measure_width(&el, 10.5, scale, FontRole::UiBold);
+    let (asc, desc, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
+    let tx = x + (w - tw) / 2;
+    let ty = y + (h + asc - desc) / 2;
+    surf.draw_text(
+        text,
+        tx.max(x + pad_x),
+        ty,
+        x + w - pad_x,
+        &el,
+        10.5,
+        scale,
+        FontRole::UiBold,
+        fg,
+    );
+}
+
 /// Render the entire Registry Editor window atomically into `surf` (zero flicker!).
 pub fn render_main_window(
     surf: &mut ShmSurface,
@@ -894,32 +1306,46 @@ pub fn render_main_window(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let (asc, _desc, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
-    // 1. Background (covers menubar + splitter handle)
+    // 1. Canvas Background
     surf.clear(pal.window);
 
-    // 2. Menubar
+    // 2. Menubar Strip
+    let (mb_x, mb_y, mb_w, mb_h) = layout.menubar_rect;
+    surf.fill_rect(mb_x, mb_y, mb_w, mb_h, pal.menubar);
+    surf.fill_rect(mb_x, mb_y + mb_h - px1, mb_w, px1, pal.line);
     for (idx, (&label, &rect)) in MENUBAR_ITEMS
         .iter()
         .zip(layout.menu_item_rects.iter())
         .enumerate()
     {
+        let r = pal.tile_rad(rect.2, rect.3, scale);
         if state.active_menu == Some(idx) {
-            surf.fill_rect(rect.0, rect.1, rect.2, rect.3, pal.hover_list);
+            modern_ui::fill_rounded_rect(surf, rect.0, rect.1, rect.2, rect.3, r, pal.accent_soft);
+            modern_ui::stroke_rounded_rect(surf, rect.0, rect.1, rect.2, rect.3, r, px1, pal.accent_border);
         } else if state.hovered_menu == Some(idx) {
-            surf.fill_rect(rect.0, rect.1, rect.2, rect.3, pal.hover);
+            modern_ui::fill_rounded_rect(surf, rect.0, rect.1, rect.2, rect.3, r, pal.hover);
         }
-        let tx = rect.0 + s(7);
+        let label = crate::i18n::tr(label);
+        let tw = text.measure_width(label, 12.0, scale, FontRole::UiRegular);
+        let tx = rect.0 + (rect.2 - tw) / 2;
         let ty = rect.1 + (rect.3 - lh) / 2 + asc;
-        surf.draw_text(text, tx, ty, rect.0 + rect.2, label, 12.0, scale, FontRole::UiRegular, pal.text);
+        let fg = if state.active_menu == Some(idx) {
+            pal.accent
+        } else {
+            pal.text
+        };
+        surf.draw_text(text, tx, ty, rect.0 + rect.2, label, 12.0, scale, FontRole::UiRegular, fg);
     }
 
-    // 3. Address Bar
+    // 3. Modern Address / Path Pill Bar
+    if let Some((sx, sy, sw, sh)) = layout.address_strip_rect {
+        surf.fill_rect(sx, sy, sw, sh, pal.menubar);
+        surf.fill_rect(sx, sy + sh - px1, sw, px1, pal.line);
+    }
     if let Some((ax, ay, aw, ah)) = layout.address_rect {
-        surf.fill_rect(ax, ay, aw, ah, pal.address);
-        surf.fill_rect(ax, ay, aw, px1, pal.line);
-        surf.fill_rect(ax, ay + ah - px1, aw, px1, pal.line);
+        let pill_r = pal.pill_rad(aw, ah, scale);
         if state.focus == PaneFocus::Address {
-            draw_text_input(
+            draw_text_input_with_radius(
                 surf,
                 text,
                 (ax, ay, aw, ah),
@@ -927,21 +1353,92 @@ pub fn render_main_window(
                 true,
                 false,
                 Some(pal.accent),
+                pill_r,
                 scale,
                 pal,
             );
         } else {
-            let pad = s(6);
-            let elided = text.elide_right(&state.address_input.text, (aw - pad * 2).max(1), 12.0, scale, FontRole::UiRegular);
+            modern_ui::fill_rounded_rect(surf, ax, ay, aw, ah, pill_r, pal.address);
+            modern_ui::stroke_rounded_rect(surf, ax, ay, aw, ah, pill_r, px1, pal.border_strong);
+
+            // Optional Read-only pill on right end of address bar
+            let mut text_right = ax + aw - s(12);
+            if state.is_readonly {
+                let ro_lbl = crate::i18n::tr("Read-only");
+                let ro_tw = text.measure_width(ro_lbl, 10.5, scale, FontRole::UiBold);
+                let ro_w = ro_tw + s(14);
+                let ro_h = (ah - s(8)).max(s(16));
+                let ro_x = ax + aw - s(6) - ro_w;
+                let ro_y = ay + (ah - ro_h) / 2;
+                if ro_x > ax + s(80) {
+                    draw_badge_pill(
+                        surf,
+                        text,
+                        ro_x,
+                        ro_y,
+                        ro_w,
+                        ro_h,
+                        ro_lbl,
+                        pal.ro_badge_bg,
+                        pal.ro_badge_fg,
+                        pal.ro_badge_border,
+                        scale,
+                        pal,
+                    );
+                    text_right = ro_x - s(8);
+                }
+            }
+
+            let pad_l = s(12);
+            let avail = (text_right - (ax + pad_l)).max(1);
+            let addr_disp = crate::i18n::address_display_text(&state.address_input.text);
+            let elided = text.elide_right(&addr_disp, avail, 12.0, scale, FontRole::UiRegular);
             let ty = ay + (ah - lh) / 2 + asc;
-            surf.draw_text(text, ax + pad, ty, ax + aw - pad, &elided, 12.0, scale, FontRole::UiRegular, pal.text);
+            if let Some((prefix, tail)) = elided.rsplit_once('\\') {
+                let prefix_with_sep = format!("{prefix}\\");
+                let pw = text.measure_width(&prefix_with_sep, 12.0, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    ax + pad_l,
+                    ty,
+                    text_right,
+                    &prefix_with_sep,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                surf.draw_text(
+                    text,
+                    ax + pad_l + pw,
+                    ty,
+                    text_right,
+                    tail,
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+            } else {
+                surf.draw_text(
+                    text,
+                    ax + pad_l,
+                    ty,
+                    text_right,
+                    &elided,
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+            }
         }
     }
 
-    // 4. Left Pane: Key Tree
+    // 4. Elevated Left Pane: Hive Tree Card
     {
         let (tx, ty, tw, th) = layout.tree_rect;
-        surf.fill_rect(tx, ty, tw, th, pal.tree);
+        pal.draw_card(surf, tx, ty, tw, th, scale);
         let tree_sb = layout.scrollbar_rects(
             layout.tree_rect,
             0,
@@ -970,28 +1467,37 @@ pub fn render_main_window(
 
             let is_sel = row.path == state.selected_path;
             let is_hover = state.tree_hover == Some(idx);
-            let indent_x = tx + px1 + s(2) + (row.depth as i32) * layout.indent;
+            let indent_x = tx + px1 + s(4) + (row.depth as i32) * layout.indent;
             let icon_x = indent_x + layout.indent;
-            let label_x = icon_x + layout.icon_sz + s(4);
+            let label_x = icon_x + layout.icon_sz + s(5);
 
-            // Selection / hover bar starts at icon_x (`show-decoration-selected: 0`!)
-            let bar_x = icon_x.saturating_sub(s(2)).max(tx + px1);
-            let bar_w = (tx + px1 + usable_w - bar_x).max(0);
+            // Selection / hover pill inset cleanly inside card
+            let bar_x = tx + s(4);
+            let bar_w = (usable_w - s(6)).max(0);
+            let pill_y = row_clip_y0 + s(1);
+            let pill_h = (row_clip_h - s(2)).max(1);
+            let row_r = pal.rad(6, bar_w, pill_h, scale);
+
             let fg = if is_sel {
                 let bg = if state.focus == PaneFocus::Tree {
                     pal.row_sel
                 } else {
                     pal.selected_inactive
                 };
-                surf.fill_rect(bar_x, row_clip_y0, bar_w, row_clip_h, bg);
+                modern_ui::fill_rounded_rect(surf, bar_x, pill_y, bar_w, pill_h, row_r, bg);
                 if state.focus == PaneFocus::Tree {
+                    modern_ui::stroke_rounded_rect(surf, bar_x, pill_y, bar_w, pill_h, row_r, px1, pal.accent_border);
+                    let ind_w = s(3).max(2);
+                    let ind_h = (pill_h - s(6)).max(4);
+                    let ind_y = pill_y + (pill_h - ind_h) / 2;
+                    modern_ui::fill_rounded_rect(surf, bar_x + s(2), ind_y, ind_w, ind_h, ind_w / 2, pal.accent);
                     pal.row_sel_text
                 } else {
                     pal.table_text
                 }
             } else {
                 if is_hover {
-                    surf.fill_rect(bar_x, row_clip_y0, bar_w, row_clip_h, pal.hover_list);
+                    modern_ui::fill_rounded_rect(surf, bar_x, pill_y, bar_w, pill_h, row_r, pal.hover_list);
                 }
                 pal.table_text
             };
@@ -1022,11 +1528,11 @@ pub fn render_main_window(
                 }) = state.inline_rename
                 {
                     if *rpath == row.path {
-                        let rw = (tx + px1 + usable_w - label_x - s(2)).max(s(60));
+                        let rw = (tx + px1 + usable_w - label_x - s(4)).max(s(60));
                         draw_text_input(
                             surf,
                             text,
-                            (label_x - s(2), ry, rw, layout.row_h),
+                            (label_x - s(2), ry + s(1), rw, (layout.row_h - s(2)).max(12)),
                             input,
                             true,
                             false,
@@ -1037,33 +1543,46 @@ pub fn render_main_window(
                         continue;
                     }
                 }
-                let avail_w = (tx + px1 + usable_w - label_x - s(4)).max(1);
-                let elided = text.elide_right(&row.label, avail_w, 12.0, scale, FontRole::UiRegular);
+                let avail_w = (tx + px1 + usable_w - label_x - s(6)).max(1);
+                let row_lbl = if row.path.is_empty() {
+                    crate::i18n::tr("Computer")
+                } else {
+                    row.label.as_str()
+                };
+                let elided = text.elide_right(row_lbl, avail_w, 12.0, scale, FontRole::UiRegular);
                 let text_y = ry + (layout.row_h - lh) / 2 + asc;
-                surf.draw_text(text, label_x, text_y, tx + px1 + usable_w - s(2), &elided, 12.0, scale, FontRole::UiRegular, fg);
+                let role = if is_sel && state.focus == PaneFocus::Tree {
+                    FontRole::UiBold
+                } else {
+                    FontRole::UiRegular
+                };
+                surf.draw_text(text, label_x, text_y, tx + px1 + usable_w - s(4), &elided, 12.0, scale, role, fg);
             }
         }
 
-        // Clean bottom/top edge clipping over partial rows
         if let Some((track, thumb)) = tree_sb {
-            surf.fill_rect(track.0, track.1, track.2, track.3, pal.scroll_bg);
-            surf.fill_rect(
-                thumb.0 + s(2),
-                thumb.1,
-                (thumb.2 - s(4)).max(2),
-                thumb.3,
+            let tx_sb = track.0 - s(2);
+            let sb_r = pal.rad(4, thumb.2 - s(4), thumb.3, scale);
+            surf.fill_rect(tx_sb, track.1, track.2, track.3, pal.scroll_bg);
+            modern_ui::fill_rounded_rect(
+                surf,
+                tx_sb + s(2),
+                thumb.1 + s(2),
+                (thumb.2 - s(4)).max(3),
+                (thumb.3 - s(4)).max(6),
+                sb_r,
                 pal.scroll_thumb,
             );
         }
-        surf.stroke_rect(tx, ty, tw, th, px1, pal.border);
+        finish_card_frame(surf, tx, ty, tw, th, scale, pal);
     }
 
-    // 5. Right Pane: Value List
+    // 5. Elevated Right Pane: Key/Value Card
     {
         let (vx, vy, vw, vh) = layout.vals_rect;
-        surf.fill_rect(vx, vy, vw, vh, pal.table);
+        pal.draw_card(surf, vx, vy, vw, vh, scale);
 
-        // Header row
+        // Header row (`card2` band)
         let hy = vy + px1;
         let hh = layout.vals_header_h;
         let c0_x = vx + px1;
@@ -1071,15 +1590,19 @@ pub fn render_main_window(
         let c2_x = c1_x + layout.col1_w;
         let right_edge = vx + vw - px1;
 
+        surf.fill_rect(c0_x, hy, (vw - px1 * 2).max(1), hh, pal.table_header);
         let hdr_text_y = hy + (hh - lh) / 2 + asc;
-        surf.draw_text(text, c0_x + s(4), hdr_text_y, c1_x - s(2), "Name", 12.0, scale, FontRole::UiRegular, pal.text_dim);
-        surf.draw_text(text, c1_x + s(4), hdr_text_y, c2_x - s(2), "Type", 12.0, scale, FontRole::UiRegular, pal.text_dim);
-        surf.draw_text(text, c2_x + s(4), hdr_text_y, right_edge - s(2), "Data", 12.0, scale, FontRole::UiRegular, pal.text_dim);
+        let h_name = text.elide_right(crate::i18n::tr("Name"), (c1_x - c0_x - s(14)).max(1), 11.5, scale, FontRole::UiBold);
+        let h_type = text.elide_right(crate::i18n::tr("Type"), (c2_x - c1_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
+        let h_data = text.elide_right(crate::i18n::tr("Data"), (right_edge - c2_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
+        surf.draw_text(text, c0_x + s(10), hdr_text_y, c1_x - s(4), &h_name, 11.5, scale, FontRole::UiBold, pal.text_dim);
+        surf.draw_text(text, c1_x + s(8), hdr_text_y, c2_x - s(4), &h_type, 11.5, scale, FontRole::UiBold, pal.text_dim);
+        surf.draw_text(text, c2_x + s(8), hdr_text_y, right_edge - s(4), &h_data, 11.5, scale, FontRole::UiBold, pal.text_dim);
 
-        // Column dividers and bottom header line
-        surf.fill_rect(c1_x - px1, hy, px1, hh, pal.header_line);
-        surf.fill_rect(c2_x - px1, hy, px1, hh, pal.header_line);
-        surf.fill_rect(vx + px1, hy + hh - px1, vw - px1 * 2, px1, pal.line);
+        // Subtle column dividers and bottom header hairline
+        surf.fill_rect(c1_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
+        surf.fill_rect(c2_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
+        surf.fill_rect(c0_x, hy + hh - px1, (vw - px1 * 2).max(1), px1, pal.line);
 
         // Value rows
         let vals_sb = layout.scrollbar_rects(
@@ -1111,27 +1634,44 @@ pub fn render_main_window(
 
             let is_sel = state.selected_vals.contains(&idx);
             let is_hover = state.vals_hover == Some(idx);
+            let row_w = (row_right - c0_x).max(0);
+            let pill_x = c0_x + s(4);
+            let pill_w = (row_w - s(8)).max(0);
+            let pill_y = y0 + s(1);
+            let pill_h = (rh - s(2)).max(1);
+            let row_r = pal.rad(6, pill_w, pill_h, scale);
+
+            // Subtle alternating row tint
+            if idx % 2 == 1 && !is_sel && !is_hover {
+                surf.fill_rect(c0_x, y0, row_w, rh, pal.row_alt);
+            }
+
             let fg = if is_sel {
                 let bg = if state.focus == PaneFocus::Values {
                     pal.row_sel
                 } else {
                     pal.selected_inactive
                 };
-                surf.fill_rect(c0_x, y0, (row_right - c0_x).max(0), rh, bg);
+                modern_ui::fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, row_r, bg);
                 if state.focus == PaneFocus::Values {
+                    modern_ui::stroke_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, row_r, px1, pal.accent_border);
+                    let ind_w = s(3).max(2);
+                    let ind_h = (pill_h - s(6)).max(4);
+                    let ind_y = pill_y + (pill_h - ind_h) / 2;
+                    modern_ui::fill_rounded_rect(surf, pill_x + s(2), ind_y, ind_w, ind_h, ind_w / 2, pal.accent);
                     pal.row_sel_text
                 } else {
                     pal.table_text
                 }
             } else {
                 if is_hover {
-                    surf.fill_rect(c0_x, y0, (row_right - c0_x).max(0), rh, pal.hover_list);
+                    modern_ui::fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, row_r, pal.hover_list);
                 }
                 pal.table_text
             };
 
             if ry >= clip_top - s(2) && ry + layout.row_h <= clip_bot + s(4) {
-                let icon_x = c0_x + s(3);
+                let icon_x = c0_x + s(10);
                 let icon_y = ry + (layout.row_h - layout.icon_sz) / 2;
                 icons::draw_value_icon(
                     surf,
@@ -1144,7 +1684,7 @@ pub fn render_main_window(
                 );
 
                 let text_y = ry + (layout.row_h - lh) / 2 + asc;
-                let name_x = icon_x + layout.icon_sz + s(4);
+                let name_x = icon_x + layout.icon_sz + s(6);
                 let name_w = (c1_x - name_x - s(6)).max(1);
 
                 let mut drew_inline = false;
@@ -1158,7 +1698,7 @@ pub fn render_main_window(
                         draw_text_input(
                             surf,
                             text,
-                            (name_x - s(2), ry, name_w + s(4), layout.row_h),
+                            (name_x - s(2), ry + s(1), name_w + s(4), (layout.row_h - s(2)).max(12)),
                             input,
                             true,
                             false,
@@ -1170,62 +1710,97 @@ pub fn render_main_window(
                     }
                 }
                 if !drew_inline {
+                    let disp_name = if row.name.is_none() {
+                        crate::i18n::tr("(Default)")
+                    } else {
+                        row.display_name.as_str()
+                    };
                     let el_name =
-                        text.elide_right(&row.display_name, name_w, 12.0, scale, FontRole::UiRegular);
-                    surf.draw_text(text, name_x, text_y, c1_x - s(2), &el_name, 12.0, scale, FontRole::UiRegular, fg);
+                        text.elide_right(disp_name, name_w, 12.0, scale, FontRole::UiRegular);
+                    let name_fg = if row.name.is_none() && !is_sel {
+                        pal.text_dim
+                    } else {
+                        fg
+                    };
+                    surf.draw_text(text, name_x, text_y, c1_x - s(4), &el_name, 12.0, scale, FontRole::UiRegular, name_fg);
                 }
 
-                let type_w = (c2_x - c1_x - s(8)).max(1);
-                let el_type = text.elide_right(&row.reg_type, type_w, 12.0, scale, FontRole::UiRegular);
-                surf.draw_text(
+                // Type badge pill (`REG_SZ`, `REG_DWORD`, `BOOL`, etc.)
+                let col1_avail = (c2_x - c1_x - s(10)).max(1);
+                let badge_tw = text.measure_width(&row.reg_type, 10.5, scale, FontRole::UiBold);
+                let badge_w = (badge_tw + s(14)).min(col1_avail).max(s(22));
+                let badge_h = (layout.row_h - s(6)).max(s(14));
+                let badge_x = c1_x + s(6);
+                let badge_y = ry + (layout.row_h - badge_h) / 2;
+                let (b_bg, b_fg, b_bdr) = pal.type_badge_colors(&row.reg_type);
+                draw_badge_pill(
+                    surf,
                     text,
-                    c1_x + s(4),
-                    text_y,
-                    c2_x - s(2),
-                    &el_type,
-                    12.0,
+                    badge_x,
+                    badge_y,
+                    badge_w,
+                    badge_h,
+                    &row.reg_type,
+                    b_bg,
+                    b_fg,
+                    b_bdr,
                     scale,
-                    FontRole::UiRegular,
-                    fg,
+                    pal,
                 );
 
-                let data_w = (row_right - c2_x - s(8)).max(1);
-                let el_data = text.elide_right(&row.data_text, data_w, 12.0, scale, FontRole::UiRegular);
+                let data_w = (row_right - c2_x - s(14)).max(1);
+                let disp_data = if row.name.is_none() && row.data_text == "(value not set)" {
+                    crate::i18n::tr("(value not set)")
+                } else {
+                    row.data_text.as_str()
+                };
+                let el_data = text.elide_right(disp_data, data_w, 12.0, scale, FontRole::UiRegular);
+                let data_fg = if row.name.is_none() && !is_sel {
+                    pal.text_dim
+                } else {
+                    fg
+                };
                 surf.draw_text(
                     text,
-                    c2_x + s(4),
+                    c2_x + s(8),
                     text_y,
-                    row_right - s(2),
+                    row_right - s(6),
                     &el_data,
                     12.0,
                     scale,
                     FontRole::UiRegular,
-                    fg,
+                    data_fg,
                 );
             }
         }
 
         if let Some((track, thumb)) = vals_sb {
-            surf.fill_rect(track.0, track.1, track.2, track.3, pal.scroll_bg);
-            surf.fill_rect(
-                thumb.0 + s(2),
-                thumb.1,
-                (thumb.2 - s(4)).max(2),
-                thumb.3,
+            let tx_sb = track.0 - s(2);
+            let sb_r = pal.rad(4, thumb.2 - s(4), thumb.3, scale);
+            surf.fill_rect(tx_sb, track.1, track.2, track.3, pal.scroll_bg);
+            modern_ui::fill_rounded_rect(
+                surf,
+                tx_sb + s(2),
+                thumb.1 + s(2),
+                (thumb.2 - s(4)).max(3),
+                (thumb.3 - s(4)).max(6),
+                sb_r,
                 pal.scroll_thumb,
             );
         }
-        surf.stroke_rect(vx, vy, vw, vh, px1, pal.border);
+        finish_card_frame(surf, vx, vy, vw, vh, scale, pal);
     }
 
     // 6. Status Bar
     if let Some((sx, sy, sw, sh)) = layout.status_rect {
         surf.fill_rect(sx, sy, sw, sh, pal.status);
         surf.fill_rect(sx, sy, sw, px1, pal.line);
-        let pad = s(6);
-        let elided = text.elide_right(&state.status_text, (sw - pad * 2).max(1), 12.0, scale, FontRole::UiRegular);
-        let ty = sy + (sh - lh) / 2 + asc;
-        surf.draw_text(text, sx + pad, ty, sx + sw - pad, &elided, 12.0, scale, FontRole::UiRegular, pal.text);
+        let pad = s(10);
+        let status_disp = crate::i18n::status_display(&state.status_text);
+        let elided = text.elide_right(&status_disp, (sw - pad * 2).max(1), 11.5, scale, FontRole::UiRegular);
+        let (asc_s, _, lh_s) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+        let ty = sy + (sh - lh_s) / 2 + asc_s;
+        surf.draw_text(text, sx + pad, ty, sx + sw - pad, &elided, 11.5, scale, FontRole::UiRegular, pal.text_dim);
     }
 }
 
@@ -1233,26 +1808,110 @@ pub fn render_main_window(
 mod contrast_tests {
     use super::*;
 
-    fn snap(acc: &str) -> ThemeSnapshot {
-        ThemeSnapshot {
-            apps_mode: ThemeMode::Dark,
-            shell_mode: ThemeMode::Dark,
-            accent: acc.into(),
-            font_smoothing: nfua_common_rs::theme::FontSmoothing::Off,
-        }
-    }
-
     /// Pitch-black, pure-white and mid-tone accents must never blend into the window.
     #[test]
     fn accent_stays_visible_and_readable() {
         for light in [false, true] {
             for acc in ["#000000", "#ffffff", "#202020", "#f0f0f0", "#ffff00", "#0078d7"] {
-                let p = Palette::from_theme(&snap(acc), Some(light));
+                let p = Palette::for_palette_style(ModernPaletteId::TitaniumNeon, light, acc, false);
                 let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.window);
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
                 assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
             }
         }
+    }
+
+    #[test]
+    fn type_badges_and_cozy_warm_overrides_have_legible_contrast() {
+        for light in [false, true] {
+            let p = Palette::for_palette_style(ModernPaletteId::TitaniumNeon, light, "#3898ff", false);
+            for ty in ["REG_SZ", "REG_DWORD", "BOOL", "GVariant(s)"] {
+                let (bg, fg, _) = p.type_badge_colors(ty);
+                let ratio = theme::contrast_ratio_rgb(fg, bg);
+                assert!(ratio >= 4.5, "{ty} light={light}: contrast {ratio:.2}");
+            }
+            assert!(theme::contrast_ratio_rgb(p.ro_badge_fg, p.ro_badge_bg) >= 4.5);
+        }
+
+        // Cozy Warm light override (Warm Cream)
+        let mut ov = serde_json::Map::new();
+        ov.insert("canvas".into(), serde_json::json!("#faf5eb"));
+        ov.insert("card".into(), serde_json::json!("#fffdf8"));
+        ov.insert("text".into(), serde_json::json!("#2c241e"));
+        ov.insert("muted".into(), serde_json::json!("#645549"));
+        let warm_tok = resolve_tokens(ModernPaletteId::TitaniumNeon, true, "#c85a32", &ov);
+        assert_eq!(warm_tok.canvas, (0xfa, 0xf5, 0xeb));
+        assert_eq!(warm_tok.card, (0xff, 0xfd, 0xf8));
+        assert!(theme::contrast_ratio_rgb(warm_tok.text, warm_tok.card) >= 7.0);
+
+        // UiStyle::Classic collapses all radii to 0; Modern uses rounded radii
+        let sharp = Palette::for_palette_style(ModernPaletteId::TitaniumNeon, false, "#0078d7", true);
+        assert_eq!(sharp.card_rad(200, 120, 2.0), 0);
+        assert_eq!(sharp.pill_rad(100, 60, 2.0), 0);
+        let round = Palette::for_palette_style(ModernPaletteId::TitaniumNeon, false, "#0078d7", false);
+        assert_eq!(round.card_rad(200, 120, 2.0), 24);
+        assert_eq!(round.pill_rad(100, 60, 2.0), 30);
+    }
+
+    #[test]
+    fn offscreen_render_modern_and_classic_both_themes() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut reg = Registry::new();
+        let mut ui = UiState::new();
+        ui.select_key(&mut reg, crate::registry::parse_path("HKLM\\SOFTWARE"), None);
+        let lay = MainLayout::compute(1600, 1000, 2.0, &ui, &mut text);
+        for light in [false, true] {
+            for sharp in [false, true] {
+                let pal = Palette::for_palette_style(
+                    ModernPaletteId::TitaniumNeon,
+                    light,
+                    "#3898ff",
+                    sharp,
+                );
+                let mut surf = ShmSurface::new_offscreen(1600, 1000);
+                render_main_window(&mut surf, &mut text, &ui, &lay, &pal);
+                assert_ne!(surf.pixels()[0..4], [0, 0, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn ukrainian_main_window_renders_distinct_non_overlapping_chrome() {
+        static LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct LocaleReset(&'static str);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = nfua_common_rs::i18n::set_active_locale(self.0);
+            }
+        }
+        let _guard = LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = nfua_common_rs::i18n::current_locale();
+        let _reset = LocaleReset(prev);
+
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut reg = Registry::new();
+        let mut ui = UiState::new();
+        ui.select_key(&mut reg, crate::registry::parse_path("HKLM\\SOFTWARE"), None);
+        let pal = Palette::for_palette_style(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+            false,
+        );
+
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+        let lay_en = MainLayout::compute(1600, 1000, 2.0, &ui, &mut text);
+        let mut surf_en = ShmSurface::new_offscreen(1600, 1000);
+        render_main_window(&mut surf_en, &mut text, &ui, &lay_en, &pal);
+
+        let _ = nfua_common_rs::i18n::set_active_locale("uk");
+        let lay_uk = MainLayout::compute(1600, 1000, 2.0, &ui, &mut text);
+        for w in lay_uk.menu_item_rects.windows(2) {
+            assert!(w[0].0 + w[0].2 < w[1].0, "uk menubar rects overlapped: {w:?}");
+        }
+        let mut surf_uk = ShmSurface::new_offscreen(1600, 1000);
+        render_main_window(&mut surf_uk, &mut text, &ui, &lay_uk, &pal);
+        assert_ne!(surf_en.pixels(), surf_uk.pixels());
     }
 }
 

@@ -7,6 +7,7 @@
 mod fdcore;
 mod file_jobs;
 mod fs_data;
+mod placement;
 mod portal;
 mod ui;
 mod wake;
@@ -18,10 +19,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fdcore::{
-    bus_name, config_file, key_table, path_to_uri, sanitize_name, DialogMode, DialogRequest,
+    bus_name, config_file, key_table, path_to_uri, sanitize_entry_name, DialogMode, DialogRequest,
     FileFilter, APP_NAME,
 };
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::json;
 use ui::{run_chooser_ui, RunOptions};
@@ -52,11 +54,13 @@ fn print_help() {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     wake::install_signals();
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -155,7 +159,7 @@ fn __nfua_orig_main() {
             }
             "--name" => {
                 if let Some(v) = args.get(i + 1) {
-                    req.current_name = sanitize_name(v);
+                    req.current_name = sanitize_entry_name(v);
                     i += 1;
                 }
             }
@@ -253,4 +257,36 @@ fn __nfua_orig_main() {
     }
     file_jobs::wait_for_all();
     std::process::exit(res.code as i32);
+}
+
+#[cfg(test)]
+pub(crate) struct TestLocaleGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_code: String,
+    prev_env: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl Drop for TestLocaleGuard {
+    fn drop(&mut self) {
+        match &self.prev_env {
+            Some(v) => env::set_var("NFUA_LOCALE_FILE", v),
+            None => env::remove_var("NFUA_LOCALE_FILE"),
+        }
+        let _ = i18n::set_active_locale(&self.prev_code);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> TestLocaleGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_code = i18n::active_locale();
+    let prev_env = env::var_os("NFUA_LOCALE_FILE");
+    let _ = i18n::set_active_locale(code);
+    TestLocaleGuard {
+        _lock: lock,
+        prev_code,
+        prev_env,
+    }
 }

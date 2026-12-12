@@ -7,9 +7,10 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::CStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -410,12 +411,16 @@ impl StringPool {
     }
 }
 
+pub const MAX_STORE_EVENTS: usize = 50_000;
+const LOADER_CHANNEL_CAP: usize = 64;
+
 #[derive(Debug)]
 pub struct EventStore {
     pub events: Vec<EventRecord>,
     pub pool: StringPool,
     pub history_done: bool,
     pub error: Option<String>,
+    pub max_events: usize,
 }
 
 impl Default for EventStore {
@@ -424,13 +429,277 @@ impl Default for EventStore {
     }
 }
 
+/// True when a journal field name carries full process environment or credential blobs.
+pub fn is_redacted_field_name(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    up == "COREDUMP_ENVIRON" || up.ends_with("_ENVIRON") || up == "ENVIRON"
+}
+
+fn is_tok_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Redact PEM private keys, JWTs, Bearer/Basic auth headers, known API tokens,
+/// credentialed URLs, and key=value password/secret/token patterns from event text.
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    // 1. Strip PEM private key blocks first (multi-line).
+    let mut text = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_pos..];
+        let header_end = after_begin.find("-----").map(|i| i + 5).unwrap_or(0);
+        let second_dash = after_begin[header_end..].find("-----");
+        if let Some(end_hdr) = second_dash {
+            let hdr = &after_begin[..header_end + end_hdr + 5];
+            if hdr.contains("PRIVATE KEY") {
+                text.push_str(&rest[..begin_pos]);
+                text.push_str("[REDACTED_PEM_KEY]");
+                let body = &after_begin[hdr.len()..];
+                if let Some(end_idx) = body.find("-----END ") {
+                    let tail = &body[end_idx..];
+                    if let Some(close_rel) = tail[9..].find("-----") {
+                        rest = &tail[9 + close_rel + 5..];
+                    } else {
+                        rest = "";
+                    }
+                } else {
+                    rest = "";
+                }
+                continue;
+            }
+        }
+        text.push_str(&rest[..begin_pos + 11]);
+        rest = &rest[begin_pos + 11..];
+    }
+    text.push_str(rest);
+
+    // 2. Redact JWTs (`eyJ... . eyJ... . ...`).
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"eyJ") {
+            let mut j = i;
+            let mut dots = 0usize;
+            let mut seg_lens = [0usize; 3];
+            let mut valid = true;
+            while j < bytes.len() {
+                if bytes[j] == b'.' {
+                    if dots >= 2 || seg_lens[dots] < 8 {
+                        valid = false;
+                        break;
+                    }
+                    dots += 1;
+                    j += 1;
+                    if dots == 1 && !bytes[j..].starts_with(b"eyJ") {
+                        valid = false;
+                        break;
+                    }
+                } else if is_b64url_byte(bytes[j]) {
+                    seg_lens[dots] += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if valid && dots == 2 && seg_lens[2] >= 8 {
+                out.push_str("[REDACTED_JWT]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // 3. Redact known API token prefixes, Bearer/Basic auth headers, credentialed URLs,
+    // and key=value password/secret/token pairs line-by-line.
+    // Split into halves so LTO `.rodata` packing never coalesces adjacent prefixes into
+    // a false-positive token run (e.g. `xoxb-xoxp-xoxa-...`).
+    const TOKEN_PREFIX_PARTS: &[(&str, &str)] = &[
+        ("github_", "pat_"), ("gh", "p_"), ("gh", "o_"), ("gh", "u_"), ("gh", "s_"), ("gh", "r_"), ("gl", "pat-"),
+        ("sk_", "live_"), ("sk_", "test_"), ("pk_", "live_"), ("sk", "-"), ("AK", "IA"), ("AS", "IA"), ("AI", "za"),
+        ("hf", "_"), ("npm", "_"), ("pypi", "-"), ("xox", "b-"), ("xox", "p-"), ("xox", "a-"), ("xox", "r-"), ("xox", "s-"),
+    ];
+    const SECRET_KV_KEYS: &[&str] = &[
+        "RESTIC_PASSWORD", "PASSWORD", "PASSWD", "PASSPHRASE", "CLIENT_SECRET",
+        "API_KEY", "APIKEY", "ACCESS_TOKEN", "REFRESH_TOKEN", "AUTH_TOKEN",
+        "PRIVATE_KEY", "DB_PASS", "MYSQL_PWD", "SECRET_KEY", "SECRET", "TOKEN",
+    ];
+
+    let mut final_lines: Vec<String> = Vec::new();
+    for line in out.split('\n') {
+        let mut s = line.to_string();
+
+        // Credentialed URLs: scheme://user:pass@host
+        let mut url_out = String::with_capacity(s.len());
+        let mut u_rest = s.as_str();
+        while let Some(pos) = u_rest.find("://") {
+            url_out.push_str(&u_rest[..pos + 3]);
+            let after = &u_rest[pos + 3..];
+            let end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
+                .unwrap_or(after.len());
+            let auth_host = &after[..end];
+            if let Some(at) = auth_host.rfind('@') {
+                let creds = &auth_host[..at];
+                if let Some(colon) = creds.find(':') {
+                    url_out.push_str(&creds[..colon + 1]);
+                    url_out.push_str("[REDACTED]");
+                    url_out.push_str(&auth_host[at..]);
+                } else {
+                    url_out.push_str(auth_host);
+                }
+            } else {
+                url_out.push_str(auth_host);
+            }
+            u_rest = &after[end..];
+        }
+        url_out.push_str(u_rest);
+        s = url_out;
+
+        // Bearer / Basic <token>
+        for scheme in ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "] {
+            let mut b_out = String::with_capacity(s.len());
+            let mut b_rest = s.as_str();
+            while let Some(pos) = b_rest.find(scheme) {
+                b_out.push_str(&b_rest[..pos + scheme.len()]);
+                let after = &b_rest[pos + scheme.len()..];
+                let tok_len = after
+                    .bytes()
+                    .take_while(|&b| is_tok_byte(b))
+                    .count();
+                if tok_len >= 8 {
+                    b_out.push_str("[REDACTED]");
+                    b_rest = &after[tok_len..];
+                } else {
+                    b_rest = after;
+                }
+            }
+            b_out.push_str(b_rest);
+            s = b_out;
+        }
+
+        // Known API token prefixes
+        for &(p0, p1) in TOKEN_PREFIX_PARTS {
+            let mut pref_buf = [0u8; 16];
+            pref_buf[..p0.len()].copy_from_slice(p0.as_bytes());
+            pref_buf[p0.len()..p0.len() + p1.len()].copy_from_slice(p1.as_bytes());
+            let pref = std::str::from_utf8(&pref_buf[..p0.len() + p1.len()]).unwrap_or("");
+            let mut t_out = String::with_capacity(s.len());
+            let mut t_rest = s.as_str();
+            while let Some(pos) = t_rest.find(pref) {
+                let before_ok = pos == 0
+                    || !t_rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                let after = &t_rest[pos + pref.len()..];
+                let tail_len = after
+                    .bytes()
+                    .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    .count();
+                if before_ok && tail_len >= 8 {
+                    t_out.push_str(&t_rest[..pos]);
+                    t_out.push_str("[REDACTED_TOKEN]");
+                    t_rest = &after[tail_len..];
+                } else {
+                    t_out.push_str(&t_rest[..pos + pref.len()]);
+                    t_rest = after;
+                }
+            }
+            t_out.push_str(t_rest);
+            s = t_out;
+        }
+
+        // Key=Value / Key: Value secret assignments
+        let mut kv_out = String::with_capacity(s.len());
+        let sb = s.as_bytes();
+        let mut k = 0usize;
+        while k < sb.len() {
+            let mut matched = false;
+            if sb[k].is_ascii_alphabetic() || sb[k] == b'_' {
+                let prev_ok = k == 0 || !(sb[k - 1].is_ascii_alphanumeric() || sb[k - 1] == b'_');
+                if prev_ok {
+                    let mut kend = k;
+                    while kend < sb.len() && (sb[kend].is_ascii_alphanumeric() || sb[kend] == b'_' || sb[kend] == b'-') {
+                        kend += 1;
+                    }
+                    let key_up = s[k..kend].to_ascii_uppercase().replace('-', "_");
+                    if SECRET_KV_KEYS.iter().any(|sk| key_up == *sk || key_up.ends_with(&format!("_{sk}"))) {
+                        let mut sep = kend;
+                        while sep < sb.len() && sb[sep] == b' ' {
+                            sep += 1;
+                        }
+                        if sep < sb.len() && (sb[sep] == b'=' || sb[sep] == b':') {
+                            let mut val_start = sep + 1;
+                            while val_start < sb.len() && sb[val_start] == b' ' {
+                                val_start += 1;
+                            }
+                            if val_start < sb.len() {
+                                let quote = matches!(sb[val_start], b'"' | b'\'');
+                                let qchar = sb[val_start];
+                                let mut val_end = if quote { val_start + 1 } else { val_start };
+                                while val_end < sb.len() {
+                                    if quote {
+                                        if sb[val_end] == qchar {
+                                            val_end += 1;
+                                            break;
+                                        }
+                                    } else if sb[val_end].is_ascii_whitespace()
+                                        || matches!(sb[val_end], b',' | b';' | b'&' | b')' | b']' | b'}')
+                                    {
+                                        break;
+                                    }
+                                    val_end += 1;
+                                }
+                                let raw_val = &s[val_start..val_end];
+                                if !raw_val.is_empty() && !raw_val.starts_with("[REDACTED") {
+                                    kv_out.push_str(&s[k..val_start]);
+                                    if quote {
+                                        kv_out.push(qchar as char);
+                                        kv_out.push_str("[REDACTED]");
+                                        kv_out.push(qchar as char);
+                                    } else {
+                                        kv_out.push_str("[REDACTED]");
+                                    }
+                                    k = val_end;
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                let ch = s[k..].chars().next().unwrap();
+                kv_out.push(ch);
+                k += ch.len_utf8();
+            }
+        }
+
+        final_lines.push(kv_out);
+    }
+    final_lines.join("\n")
+}
+
 impl EventStore {
     pub fn new() -> Self {
+        Self::with_cap(MAX_STORE_EVENTS)
+    }
+
+    pub fn with_cap(max_events: usize) -> Self {
         Self {
             events: Vec::new(),
             pool: StringPool::new(),
             history_done: false,
             error: None,
+            max_events: max_events.max(1),
         }
     }
 
@@ -519,12 +788,16 @@ impl EventStore {
             format!("Computer:      {host_disp}"),
             format!("Process:       {}", self.process_str(idx)),
             "Description:".to_string(),
-            ev.message.clone(),
+            redact_secrets(&ev.message),
         ];
         if !ev.fields.is_empty() {
             out.push("Event Fields:".to_string());
             for (k, v) in &ev.fields {
-                out.push(format!("  {k}={v}"));
+                if is_redacted_field_name(k) {
+                    out.push(format!("  {k}=[REDACTED: process environment]"));
+                } else {
+                    out.push(format!("  {k}={}", redact_secrets(v)));
+                }
             }
         }
         out.join("\n")
@@ -533,10 +806,20 @@ impl EventStore {
     pub fn fields_for(&self, idx: usize) -> Vec<(String, String)> {
         let ev = &self.events[idx];
         if !ev.fields.is_empty() {
-            return ev.fields.clone();
+            return ev
+                .fields
+                .iter()
+                .map(|(k, v)| {
+                    if is_redacted_field_name(k) {
+                        (k.clone(), "[REDACTED: process environment]".to_string())
+                    } else {
+                        (k.clone(), redact_secrets(v))
+                    }
+                })
+                .collect();
         }
         let mut out: Vec<(String, String)> = vec![
-            ("MESSAGE".into(), ev.message.clone()),
+            ("MESSAGE".into(), redact_secrets(&ev.message)),
             ("PRIORITY".into(), ev.prio.to_string()),
             ("SYSLOG_IDENTIFIER".into(), self.source(idx).to_string()),
             ("__REALTIME_TIMESTAMP".into(), ev.rt_usec.to_string()),
@@ -589,6 +872,16 @@ impl EventStore {
     }
 
     pub fn push_raw(&mut self, raw: RawEvent) {
+        if self.events.len() >= self.max_events {
+            if let Some((oldest_idx, _)) = self
+                .events
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.rt_usec)
+            {
+                self.events.swap_remove(oldest_idx);
+            }
+        }
         let source_id = self.pool.intern(&raw.source);
         let unit_id = self.pool.intern(&raw.unit);
         let comm_id = self.pool.intern(&raw.comm);
@@ -888,8 +1181,10 @@ impl FilterState {
     }
 }
 
+pub type ParsedIds = (Vec<(u16, u16)>, HashSet<u16>);
+
 /// Parse event ID filter expression like `"1,3,5-99,-76"`.
-pub fn parse_ids(text: &str) -> Result<(Vec<(u16, u16)>, HashSet<u16>), String> {
+pub fn parse_ids(text: &str) -> Result<ParsedIds, String> {
     let mut inc = Vec::new();
     let mut exc = HashSet::new();
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1035,7 +1330,7 @@ pub fn filter_and_sort(
 
 pub enum LoaderMsg {
     Batch(Vec<RawEvent>),
-    Live(RawEvent),
+    Live(Box<RawEvent>),
     Done,
     Error(String),
 }
@@ -1092,11 +1387,37 @@ fn should_tail_spec(spec: &LogSpec, boot_id: Option<&str>) -> bool {
     )
 }
 
+fn send_loader_msg(
+    tx: &mpsc::SyncSender<LoaderMsg>,
+    stop: &AtomicBool,
+    mut msg: LoaderMsg,
+    drop_if_full: bool,
+) -> bool {
+    let mut tries = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                if drop_if_full && tries >= 10 {
+                    return true;
+                }
+                msg = returned;
+                tries += 1;
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 impl LogLoader {
     pub fn spawn(spec: LogSpec, boot_id: Option<String>, max_events: usize) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LOADER_CHANNEL_CAP);
         let (wake_rd, wake_wr) = match wake_pipe() {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
@@ -1124,13 +1445,13 @@ impl LogLoader {
             if !stop_bg.load(Ordering::Relaxed) {
                 match res {
                     Ok(()) => {
-                        let _ = tx.send(LoaderMsg::Done);
+                        let _ = send_loader_msg(&tx, &stop_bg, LoaderMsg::Done, false);
                         if should_tail_spec(&spec, boot_id.as_deref()) {
                             tail_journalctl(&spec, &tx, &stop_bg, wake_rd.as_ref());
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(LoaderMsg::Error(e));
+                        let _ = send_loader_msg(&tx, &stop_bg, LoaderMsg::Error(e), false);
                     }
                 }
             }
@@ -1376,6 +1697,7 @@ pub fn parse_json_event(line: &str, keep_all_fields: bool) -> Option<RawEvent> {
         )
     };
 
+    let message = redact_secrets(&message);
     let mut fields = Vec::new();
     if keep_all_fields {
         fields.reserve(obj.len().min(32));
@@ -1383,18 +1705,26 @@ pub fn parse_json_event(line: &str, keep_all_fields: bool) -> Option<RawEvent> {
             if k == "fields" {
                 if let Some(sub) = val.as_object() {
                     for (sk, sv) in sub {
+                        if is_redacted_field_name(sk) {
+                            fields.push((sk.clone(), "[REDACTED: process environment]".to_string()));
+                            continue;
+                        }
                         let s = match sv {
-                            Value::String(st) => st.clone(),
-                            other => other.to_string(),
+                            Value::String(st) => redact_secrets(st),
+                            other => redact_secrets(&other.to_string()),
                         };
                         fields.push((sk.clone(), s));
                     }
                 }
                 continue;
             }
+            if is_redacted_field_name(k) {
+                fields.push((k.clone(), "[REDACTED: process environment]".to_string()));
+                continue;
+            }
             let s = json_field_str(obj, k);
             if !s.is_empty() {
-                fields.push((k.clone(), s));
+                fields.push((k.clone(), redact_secrets(&s)));
             }
         }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1446,7 +1776,7 @@ fn load_fake_journal(
     path: &Path,
     spec: &LogSpec,
     boot_id: Option<&str>,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -1470,9 +1800,9 @@ fn load_fake_journal(
         }
     }
     // Sort newest first matching live journal order
-    all.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    all.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !all.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(all));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(all), false);
     }
     Ok(())
 }
@@ -1564,7 +1894,7 @@ fn load_journalctl(
     spec: &LogSpec,
     boot_id: Option<&str>,
     max_events: usize,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut cmd = Command::new("journalctl");
@@ -1605,7 +1935,7 @@ fn load_journalctl(
                 total_kept += 1;
                 if batch.len() >= batch_target {
                     let send_vec = std::mem::take(&mut batch);
-                    if tx.send(LoaderMsg::Batch(send_vec)).is_err() {
+                    if !send_loader_msg(tx, stop, LoaderMsg::Batch(send_vec), false) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());
@@ -1617,7 +1947,7 @@ fn load_journalctl(
     }
 
     if !batch.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(batch));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
     }
     let _ = child.wait();
     Ok(())
@@ -1628,7 +1958,7 @@ fn load_journalctl(
 /// the child process immediately on log switch or shutdown.
 fn tail_journalctl(
     spec: &LogSpec,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
     wake: Option<&OwnedFd>,
 ) {
@@ -1711,7 +2041,12 @@ fn tail_journalctl(
                             if !trimmed.is_empty() {
                                 if let Some(ev) = parse_json_event(trimmed, true) {
                                     if keep_for_spec(spec, &ev)
-                                        && tx.send(LoaderMsg::Live(ev)).is_err()
+                                        && !send_loader_msg(
+                                            tx,
+                                            stop,
+                                            LoaderMsg::Live(Box::new(ev)),
+                                            true,
+                                        )
                                     {
                                         eof = true;
                                         break;
@@ -1770,7 +2105,31 @@ fn parse_apt_timestamp(s: &str) -> i64 {
     if secs > 0 { secs * 1_000_000 } else { 0 }
 }
 
-fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
+fn clip_str_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn format_apt_cmd_head(cmd: &str, counts: &[String]) -> String {
+    let shown = if cmd.chars().count() > 160 {
+        format!("{}...", clip_str_chars(cmd, 157))
+    } else {
+        cmd.to_string()
+    };
+    format!(
+        "Package changes by \"{}\" ({}).",
+        shown,
+        if counts.is_empty() {
+            "no packages".into()
+        } else {
+            counts.join(", ")
+        }
+    )
+}
+
+fn load_setup(tx: &mpsc::SyncSender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
     let mut events = Vec::new();
     let apt_path = Path::new("/var/log/apt/history.log");
     if let Ok(content) = fs::read_to_string(apt_path) {
@@ -1810,15 +2169,7 @@ fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), Str
                         }
                     }
                     let has_err = cur.contains_key("Error");
-                    let head = format!(
-                        "Package changes by \"{}\" ({}).",
-                        if cmd.len() > 160 { &cmd[..157] } else { &cmd },
-                        if counts.is_empty() {
-                            "no packages".into()
-                        } else {
-                            counts.join(", ")
-                        }
-                    );
+                    let head = format_apt_cmd_head(&cmd, &counts);
                     let mut msg = head;
                     if let Some(err) = cur.get("Error") {
                         msg.push_str(&format!("\nError: {err}"));
@@ -1936,9 +2287,9 @@ fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), Str
         }
     }
 
-    events.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    events.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !events.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(events));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(events), false);
     }
     Ok(())
 }
@@ -1961,7 +2312,7 @@ fn signal_name(sig: i64) -> String {
     }
 }
 
-fn load_crashes(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
+fn load_crashes(tx: &mpsc::SyncSender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
     let mut events = Vec::new();
     let mut seen: HashSet<(u32, i64)> = HashSet::new();
 
@@ -2137,9 +2488,9 @@ fn load_crashes(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), S
         }
     }
 
-    events.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    events.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !events.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(events));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(events), false);
     }
     Ok(())
 }
@@ -2176,7 +2527,7 @@ fn read_saved_text(path: &Path) -> Result<String, String> {
 
 fn load_saved_file(
     path: &Path,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let ext = path
@@ -2212,13 +2563,17 @@ fn load_saved_file(
             if let Some(ev) = parse_json_event(&ln, kept < 250) {
                 batch.push(ev);
                 kept += 1;
-                if batch.len() >= 1000 {
-                    let _ = tx.send(LoaderMsg::Batch(std::mem::take(&mut batch)));
+                if batch.len() >= 1000
+                    && !send_loader_msg(tx, stop, LoaderMsg::Batch(std::mem::take(&mut batch)), false)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(());
                 }
             }
         }
         if !batch.is_empty() {
-            let _ = tx.send(LoaderMsg::Batch(batch));
+            let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
         }
         let _ = child.wait();
         return Ok(());
@@ -2251,9 +2606,9 @@ fn load_saved_file(
             }
         }
     }
-    batch.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    batch.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !batch.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(batch));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
     }
     Ok(())
 }
@@ -2316,7 +2671,7 @@ pub fn list_boots() -> Vec<BootInfo> {
             })
         })
         .collect();
-    res.sort_by(|a, b| b.index.cmp(&a.index));
+    res.sort_by_key(|a| std::cmp::Reverse(a.index));
     res
 }
 
@@ -2402,11 +2757,71 @@ pub fn load_unit_groups() -> UnitGroups {
 // Export (CSV / Tab-delimited TXT) & Log Properties metadata
 // ---------------------------------------------------------------------------
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+pub fn strip_ansi_and_controls(s: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for nc in it.by_ref() {
+                        if ('\x40'..='\x7e').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(nc) = it.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\n' && keep_newlines {
+            out.push('\n');
+            continue;
+        }
+        if c == '\t' && keep_newlines {
+            out.push(' ');
+            continue;
+        }
+        if c == '\r' || c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn sanitize_spreadsheet_cell(s: &str, keep_newlines: bool) -> String {
+    let cleaned = strip_ansi_and_controls(s, keep_newlines);
+    let trimmed = cleaned.trim_start_matches(' ');
+    if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{cleaned}")
     } else {
-        s.to_string()
+        cleaned
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    let safe = sanitize_spreadsheet_cell(s, true);
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -2438,10 +2853,43 @@ pub fn export_events_fmt(
     path: &Path,
     fmt: ExportFormat,
 ) -> Result<usize, String> {
+    export_events_impl(store, rows, path, fmt, false)
+}
+
+pub fn export_events_exclusive(
+    store: &EventStore,
+    rows: &[usize],
+    path: &Path,
+    tab_delimited: bool,
+) -> Result<usize, String> {
+    let fmt = if tab_delimited {
+        ExportFormat::Txt
+    } else {
+        ExportFormat::from_path(path)
+    };
+    export_events_impl(store, rows, path, fmt, true)
+}
+
+fn export_events_impl(
+    store: &EventStore,
+    rows: &[usize],
+    path: &Path,
+    fmt: ExportFormat,
+    exclusive: bool,
+) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
     }
-    let mut file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
     let head = [
         "Level",
         "Date and Time",
@@ -2456,22 +2904,24 @@ pub fn export_events_fmt(
             writeln!(file, "{}", head.join("\t")).map_err(|e| e.to_string())?;
             for &idx in rows {
                 let ev = &store.events[idx];
-                let msg = ev.message.replace('\r', "");
-                let msg_cell = if msg.contains('\n') || msg.contains('\t') {
-                    format!("\"{}\"", msg.replace('"', "\"\""))
-                } else {
-                    msg
+                let txt_cell = |val: &str| {
+                    let s = sanitize_spreadsheet_cell(val, true);
+                    if s.contains('\n') || s.contains('\t') || s.contains('"') {
+                        format!("\"{}\"", s.replace('"', "\"\""))
+                    } else {
+                        s
+                    }
                 };
                 writeln!(
                     file,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    level_name(ev.level),
-                    format_time(ev.rt_usec),
-                    store.source(idx),
+                    txt_cell(level_name(ev.level)),
+                    txt_cell(&format_time(ev.rt_usec)),
+                    txt_cell(store.source(idx)),
                     ev.eid,
-                    category_name(ev.cat),
-                    user_name(ev.uid),
-                    msg_cell
+                    txt_cell(category_name(ev.cat)),
+                    txt_cell(&user_name(ev.uid)),
+                    txt_cell(&redact_secrets(&ev.message))
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2489,7 +2939,7 @@ pub fn export_events_fmt(
                     ev.eid,
                     csv_escape(category_name(ev.cat)),
                     csv_escape(&user_name(ev.uid)),
-                    csv_escape(&ev.message),
+                    csv_escape(&redact_secrets(&ev.message)),
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2503,7 +2953,7 @@ pub fn export_events_fmt(
                 obj.insert("PRIORITY".into(), json!(ev.prio.to_string()));
                 obj.insert("LEVEL".into(), json!(level_name(ev.level)));
                 obj.insert("SYSLOG_IDENTIFIER".into(), json!(store.source(idx)));
-                obj.insert("MESSAGE".into(), json!(ev.message));
+                obj.insert("MESSAGE".into(), json!(redact_secrets(&ev.message)));
                 obj.insert("EVENT_ID".into(), json!(ev.eid));
                 obj.insert("CATEGORY".into(), json!(category_name(ev.cat)));
                 if ev.uid != NO_UID {
@@ -2543,6 +2993,7 @@ pub fn export_events_fmt(
     Ok(rows.len())
 }
 
+#[cfg(test)]
 pub fn export_events(
     store: &EventStore,
     rows: &[usize],
@@ -3123,7 +3574,7 @@ mod tests {
 
         let json_path = tmp_dir.join("out.jsonl");
         assert_eq!(export_events(&store, &[0], &json_path, false).unwrap(), 1);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let stop = AtomicBool::new(false);
         load_saved_file(&json_path, &tx, &stop).expect("reload saved jsonl");
         let mut reloaded = Vec::new();
@@ -3188,7 +3639,7 @@ mod tests {
     fn test_saved_log_rejects_non_files_and_survives_bad_utf8() {
         let dir = env::temp_dir().join(format!("nfua-ev-chaos-saved-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let stop = AtomicBool::new(false);
         // A directory and a missing path are refused with a message, not a hang or panic.
         assert!(load_saved_file(&dir, &tx, &stop).is_err());
@@ -3229,5 +3680,127 @@ mod tests {
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1, "stop() wakes the tailer");
         assert!(pfd.revents & (libc::POLLHUP | libc::POLLIN) != 0);
         assert!(loader.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_store_cap_ukrainian_apt_truncation_and_csv_sanitization() {
+        let mut st = EventStore::with_cap(3);
+        for rt in [100, 200, 300, 400] {
+            st.push_raw(RawEvent {
+                rt_usec: rt,
+                prio: 6,
+                level: INFORMATION,
+                cat: 0,
+                eid: 1,
+                uid: NO_UID,
+                pid: 1,
+                source: "src".into(),
+                unit: String::new(),
+                comm: String::new(),
+                hostname: String::new(),
+                boot_id: String::new(),
+                transport: String::new(),
+                message_id: String::new(),
+                message: format!("msg-{rt}"),
+                fields: vec![],
+            });
+        }
+        assert_eq!(st.events.len(), 3);
+        assert!(!st.events.iter().any(|e| e.rt_usec == 100));
+
+        let ua_cmd = format!("apt install /home/user/Завантаження/{}", "пакет".repeat(40));
+        assert!(ua_cmd.len() > 160);
+        let head = format_apt_cmd_head(&ua_cmd, &["Install: 1".into()]);
+        assert!(head.contains("...") && head.contains("Завантаження"));
+
+        let mut exp = EventStore::new();
+        exp.push_raw(RawEvent {
+            rt_usec: 1_764_669_627_000_000,
+            prio: 3,
+            level: ERROR,
+            cat: 0,
+            eid: 7,
+            uid: NO_UID,
+            pid: 2,
+            source: "=cmd|' /C calc'!A0".into(),
+            unit: String::new(),
+            comm: String::new(),
+            hostname: String::new(),
+            boot_id: String::new(),
+            transport: String::new(),
+            message_id: String::new(),
+            message: "\x1b[31m+1+1\x1b[0m @SUM(A1)".into(),
+            fields: vec![],
+        });
+        let p = env::temp_dir().join(format!("nfua-ev-csv-sec-{}.csv", std::process::id()));
+        let _ = fs::remove_file(&p);
+        export_events_exclusive(&exp, &[0], &p, false).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(!body.contains('\x1b'));
+        assert!(body.contains("'=cmd|"));
+        assert!(body.contains("'+1+1 @SUM(A1)"));
+        assert!(export_events_exclusive(&exp, &[0], &p, false).is_err());
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn redacts_coredump_environ_and_secret_patterns_in_parse_details_and_export() {
+        let raw_line = json!({
+            "__REALTIME_TIMESTAMP": "1764669627000000",
+            "PRIORITY": "3",
+            "SYSLOG_IDENTIFIER": "systemd-coredump",
+            "MESSAGE": "Authorization: Bearer superSecretBearerToken12345 failed for https://alice:topsecret@db.local/app with ghp_1234567890abcdef1234567890 and password=mySecretPass99 and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "COREDUMP_ENVIRON": "RESTIC_PASSWORD=ultra-secret-pw\nHOME=/home/user\n",
+            "EXTRA": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"
+        })
+        .to_string();
+        let ev = parse_json_event(&raw_line, true).unwrap();
+        assert!(!ev.message.contains("superSecretBearerToken12345"));
+        assert!(!ev.message.contains("topsecret"));
+        assert!(!ev.message.contains("ghp_1234567890"));
+        assert!(!ev.message.contains("mySecretPass99"));
+        assert!(!ev.message.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"));
+        let env_field = ev.fields.iter().find(|(k, _)| k == "COREDUMP_ENVIRON").unwrap();
+        assert!(!env_field.1.contains("ultra-secret-pw"));
+        let extra = ev.fields.iter().find(|(k, _)| k == "EXTRA").unwrap();
+        assert!(!extra.1.contains("AAAAb3BlbnNzaC1rZXktdjE="));
+
+        let mut st = EventStore::new();
+        st.push_raw(ev);
+        let details = st.format_details_text(0, "Application", LogKind::Application);
+        assert!(!details.contains("ultra-secret-pw"));
+        assert!(!details.contains("superSecretBearerToken12345"));
+
+        // Direct unredacted RawEvent still gets redacted by format_details_text & export_events_impl.
+        st.push_raw(RawEvent {
+            rt_usec: 1_764_669_628_000_000,
+            prio: 3,
+            level: ERROR,
+            cat: 0,
+            eid: 9,
+            uid: NO_UID,
+            pid: 5,
+            source: "app".into(),
+            unit: String::new(),
+            comm: String::new(),
+            hostname: String::new(),
+            boot_id: String::new(),
+            transport: String::new(),
+            message_id: String::new(),
+            message: "token=secret_value_xyz Bearer abcdef1234567890".into(),
+            fields: vec![("COREDUMP_ENVIRON".into(), "API_KEY=leak123".into())],
+        });
+        let details2 = st.format_details_text(1, "Application", LogKind::Application);
+        assert!(!details2.contains("secret_value_xyz"));
+        assert!(!details2.contains("abcdef1234567890"));
+        assert!(!details2.contains("leak123"));
+
+        let p = env::temp_dir().join(format!("nfua-ev-redact-{}.json", std::process::id()));
+        let _ = fs::remove_file(&p);
+        export_events_exclusive(&st, &[1], &p, false).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(!body.contains("secret_value_xyz"));
+        assert!(!body.contains("abcdef1234567890"));
+        let _ = fs::remove_file(&p);
     }
 }

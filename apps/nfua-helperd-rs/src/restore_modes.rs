@@ -49,11 +49,13 @@ pub struct Job {
     pub log: Log,
 }
 
-/// Names of a Claude / automation session or a test harness.
+/// Names of an agent / automation session (hashed prefixes, see `agent_gate`) or a test harness.
 fn automation(env: &[(String, String)]) -> bool {
-    env.iter().any(|(k, _)| {
-        k == "CLAUDECODE"
-            || k.starts_with("ANTIGRAVITY")
+    use nfua_common_rs::agent_gate;
+    env.iter().any(|(k, v)| {
+        agent_gate::is_agent_env_key(k.as_bytes())
+            || agent_gate::is_family_env_key(k.as_bytes())
+            || agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
             || matches!(k.as_str(), "NFUA_HARNESS" | "NFUA_NO_BUS" | "NFUA_HIDDEN_DISPLAY")
     })
 }
@@ -125,7 +127,20 @@ impl Job {
     pub fn boot(&self) -> i32 {
         let (pending, running) = (self.state("pending.json"), self.state("running.json"));
         if !pending.exists() && !running.exists() {
-            return 0;
+            // A swap that a power cut interrupted leaves its journal outside both roots (in the
+            // snapshot store): found here even when neither root says a restore runs.
+            match self.points().interrupted_journal() {
+                Some(tx) => {
+                    if let Err(why) = self.guard(true) {
+                        self.say(&format!("nfua-restore: {why}"));
+                        return 3;
+                    }
+                    if !self.resume_from_journal(&tx) {
+                        return 0;
+                    }
+                }
+                None => return self.promote_from_menu(),
+            }
         }
         if let Err(why) = self.guard(true) {
             self.say(&format!("nfua-restore: {why}"));
@@ -141,8 +156,97 @@ impl Job {
         let res = self.boot_run();
         let Some(res) = res else { return 0 };
         if res["reboot"] == true {
+            // SAFETY: `sync` has no preconditions.
             unsafe { libc::sync() };
             self.say("nfua-restore: restarting to start the restored system");
+            if let Err(e) = self.runner.run(Tool::Systemctl, &["--no-block", "reboot"]) {
+                self.say(&format!("nfua-restore: the restart could not be asked for: {e}"));
+            }
+        }
+        0
+    }
+
+    /// Turn an interrupted journal into `running.json`, so the normal boot step finishes (or puts back)
+    /// that swap. Counted in the journal: after `ATTEMPTS` + 1 discoveries it is left for the user.
+    fn resume_from_journal(&self, tx: &Value) -> bool {
+        let (Some(id), Some(undo)) = (tx["id"].as_str().filter(|i| points::is_id(i)), tx["undo_id"].as_str().filter(|u| points::is_id(u))) else {
+            return false;
+        };
+        let seen = tx["discovered"].as_u64().unwrap_or(0) + 1;
+        if let Err(e) = self.points().mark_journal(seen) {
+            self.say(&format!("nfua-restore: the interrupted restore of {id} was found, but not marked: {}", e.message));
+        }
+        if seen > ATTEMPTS + 1 {
+            self.say(&format!("nfua-restore: the interrupted restore of {id} keeps failing; left for System Restore (undo point {undo})"));
+            return false;
+        }
+        self.say(&format!("nfua-restore: finishing the interrupted restore of {id} (phase {})", tx["phase"].as_str().unwrap_or("?")));
+        let p = json!({"id": id, "undo_id": undo, "requested": tx["opened"].clone(), "by_uid": 0, "from": "journal", "attempt": seen.saturating_sub(1)});
+        match points::write_json(&self.state("running.json"), &p, 0o644) {
+            Ok(()) => true,
+            Err(e) => {
+                self.say(&format!("nfua-restore: {}", e.message));
+                false
+            }
+        }
+    }
+
+    /// The boot menu's "restore it now" entry: the snapshot runs as an overlay (`nfua.snapshot.mode=
+    /// promote`) and is made the system right away, with the emergency carry policy (state only, nothing
+    /// from the possibly broken `@`). One more restart, and the broken `@` never started.
+    pub fn promote_from_menu(&self) -> i32 {
+        let cmdline = fs::read_to_string(self.cfg.path("/proc/cmdline")).unwrap_or_default();
+        let words: Vec<&str> = cmdline.split_whitespace().collect();
+        if !words.contains(&"nfua.snapshot.mode=promote") {
+            return 0;
+        }
+        let Some(id) = words.iter().find_map(|w| w.strip_prefix("nfua.snapshot=")).filter(|i| points::is_id(i)) else {
+            return 0;
+        };
+        let pts = self.points();
+        let active = points::read_json(&self.cfg.path(points::TRIAL_FILE)).unwrap_or(Value::Null);
+        let trial_ok = pts.trial.as_ref().is_some_and(|t| t.id == id && t.mode == "promote");
+        // The root really is that snapshot: the tree id the initramfs saw is the one on record.
+        let recorded = pts.get(id).and_then(|m| m["subvol"]["treeid"].as_u64());
+        let tree_ok = recorded.is_none_or(|t| active["treeid"].as_u64() == Some(t));
+        if !trial_ok || !tree_ok {
+            self.say(&format!("nfua-restore: promote of {id} refused: the running system is not that snapshot"));
+            return 0;
+        }
+        if let Err(why) = self.guard(true) {
+            self.say(&format!("nfua-restore: {why}"));
+            return 3;
+        }
+        let _lock = match JobLock::take(&self.cfg, Duration::from_secs(10)) {
+            Ok(l) => l,
+            Err(e) => {
+                self.say(&format!("nfua-restore: {}", e.message));
+                return 0;
+            }
+        };
+        let log = |t: &str| self.say(&format!("nfua-restore: {t}"));
+        let out = pts.restore_with(id, None, points::CarryPolicy::Emergency, &|_, _, _| {}, &log);
+        let mut res = match out {
+            Ok(r) => {
+                if let Some(next) = &r.next_state_dir {
+                    let mut v = r.result.clone();
+                    v["finished"] = store::unix_now_f64().into();
+                    v["by_uid"] = 0.into();
+                    v["from"] = "boot-menu".into();
+                    if let Err(e) = points::write_json(&next.join("last-result.json"), &v, 0o644) {
+                        self.say(&format!("nfua-restore: {}", e.message));
+                    }
+                }
+                r.result
+            }
+            Err(e) => json!({"id": id, "ok": false, "changed": false, "message": e.message}),
+        };
+        let msg = res["message"].as_str().unwrap_or("").to_string();
+        self.say(&format!("nfua-restore: restore of {id} from the boot menu: {msg}"));
+        res["reboot"] = (res["changed"] == true).into();
+        if res["reboot"] == true {
+            // SAFETY: `sync` has no preconditions.
+            unsafe { libc::sync() };
             if let Err(e) = self.runner.run(Tool::Systemctl, &["--no-block", "reboot"]) {
                 self.say(&format!("nfua-restore: the restart could not be asked for: {e}"));
             }
@@ -165,12 +269,22 @@ impl Job {
         let attempt = p["attempt"].as_u64().unwrap_or(0) + 1;
         p["attempt"] = attempt.into();
         p["started"] = now.into();
+        if let Err(e) = points::write_json(&self.state("running.json"), &p, 0o644) {
+            self.say(&format!("nfua-restore: {}; leaving restore pending", e.message));
+            return Some(json!({
+                "id": id,
+                "ok": false,
+                "changed": false,
+                "undo_id": p["undo_id"].clone(),
+                "message": format!("The restore did not start ({}). Nothing was changed.", e.message),
+                "reboot": false,
+            }));
+        }
         let write_running = |p: &Value| {
             if let Err(e) = points::write_json(&self.state("running.json"), p, 0o644) {
                 self.say(&format!("nfua-restore: {}", e.message));
             }
         };
-        write_running(&p);
         let _ = fs::remove_file(self.state("pending.json"));
         let undo_before = p["undo_id"].as_str().map(str::to_string);
         let mut next_state_dir = None;
@@ -178,7 +292,7 @@ impl Job {
             json!({"id": id, "ok": false, "changed": false, "undo_id": null,
                    "message": "The restore did not start (the scheduled point is not a restore point id). Nothing was changed."})
         } else if attempt > ATTEMPTS {
-            let undo = undo_before.clone();
+            let undo = undo_before.clone().or_else(|| self.points().tx_undo_id(&id));
             let tail = match &undo {
                 Some(u) => format!("Undo point {u} holds the system as it was before."),
                 None => "Nothing was changed.".into(),
@@ -208,7 +322,11 @@ impl Job {
                 }
             };
             let log = |t: &str| self.say(&format!("nfua-restore: {t}"));
-            let pts = self.points();
+            let mut pts = self.points();
+            // The caller's choice for this restore, kept for every attempt.
+            if let Some(k) = p["keep_identity"].as_bool() {
+                pts.settings.insert("keep_identity".into(), k.into());
+            }
             let out = pts.restore(&id, undo_before.as_deref(), &progress, &log);
             p = shared.into_inner();
             match out {
@@ -279,7 +397,16 @@ impl Job {
     /// user's own state file, without trusting the user's folder (no link anywhere, owner checked,
     /// small regular file only).
     pub fn gamemode_on(&self) -> bool {
-        let seat = fs::read_to_string(self.cfg.path("/run/systemd/seats/seat0")).unwrap_or_default();
+        gamemode_on(&self.cfg)
+    }
+}
+
+/// The user of the active session on seat0 has Game Mode on. Read from logind's seat file and the
+/// user's own state file, without trusting the user's folder (no link anywhere, owner checked,
+/// small regular file only).
+pub fn gamemode_on(cfg: &Config) -> bool {
+    {
+        let seat = fs::read_to_string(cfg.path("/run/systemd/seats/seat0")).unwrap_or_default();
         let Some(uid) = seat.lines().find_map(|l| l.strip_prefix("ACTIVE_UID=")).and_then(|u| u.trim().parse::<u32>().ok())
         else {
             return false;
@@ -289,18 +416,19 @@ impl Job {
             use std::ffi::OsStr;
             use std::io::Read;
             use std::os::fd::FromRawFd;
-            let top = Dir::open(&self.cfg.path(&format!("/run/user/{uid}"))).ok()?;
+            let top = Dir::open(&cfg.path(&format!("/run/user/{uid}"))).ok()?;
             if top.stat().ok()?.st_uid != uid {
                 return None;
             }
             let dir = top.sub(OsStr::new("nfua")).ok()?.sub(OsStr::new("gamemode")).ok()?;
             let name = c"state.json";
             let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
-            // A valid folder descriptor and name; the new descriptor is owned by the File below.
+            // SAFETY: a valid folder descriptor and name; the new descriptor is owned by the File below.
             let fd = unsafe { libc::openat(dir.fd(), name.as_ptr(), flags) };
             if fd < 0 {
                 return None;
             }
+            // SAFETY: a fresh descriptor that nothing else owns.
             let f = unsafe { fs::File::from_raw_fd(fd) };
             let m = f.metadata().ok()?;
             use std::os::unix::fs::MetadataExt;
@@ -313,7 +441,9 @@ impl Job {
         };
         read().is_some_and(|v| v["on"] == true)
     }
+}
 
+impl Job {
     // ---------------------------------------------------------------------------------------------
     // --restore-apt-hook
     // ---------------------------------------------------------------------------------------------
@@ -354,7 +484,7 @@ impl Job {
             "NFUA OS: making a restore point ({kind}) before the package changes. This can take a few minutes..."
         ));
         let made = (|| {
-            let _lock = JobLock::take(&self.cfg, Duration::ZERO).map_err(|e| e.message)?;
+            let _lock = JobLock::take(&self.cfg, Duration::from_millis(50)).map_err(|e| e.message)?;
             let minutes = s.get("rate_minutes").and_then(Value::as_u64).unwrap_or(30);
             let pts = self.points();
             if minutes > 0 {

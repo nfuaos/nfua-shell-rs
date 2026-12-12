@@ -59,13 +59,8 @@ pub(crate) fn keysym_to_char(sym: u32) -> Option<char> {
     })
 }
 
-/// `KP_Separator`..=`KP_9`: the keypad keys whose level depends on Num Lock.
-fn is_keypad_numeric(sym: u32) -> bool {
-    (0xffac..=0xffb9).contains(&sym) && sym != 0xffad && sym != 0xffaf
-}
-
 /// Full keyboard mapping (all groups) for decoding typed text; a thin wrapper over
-/// [`xkb::CoreKeymap`] (active group, AltGr levels, Caps Lock) that adds the keypad.
+/// [`xkb::CoreKeymap`] (active group, AltGr levels, Caps Lock, Num Lock keypad digits).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TextKeymap {
     map: xkb::CoreKeymap,
@@ -89,17 +84,7 @@ impl TextKeymap {
 
     /// Keysym the key produces in the active group / shift level of `state`.
     pub(crate) fn keysym(&self, detail: u8, state: u16) -> u32 {
-        let sym = self.map.lookup_with_level3(detail, state, self.level3_mask);
-        if state & STATE_NUM_LOCK == 0 {
-            return sym;
-        }
-        // Num Lock swaps the keypad's levels (KEYPAD type): KP_Home <-> KP_7.
-        let other = self.map.lookup_with_level3(detail, state ^ xkb::STATE_SHIFT, self.level3_mask);
-        if is_keypad_numeric(sym) || is_keypad_numeric(other) {
-            other
-        } else {
-            sym
-        }
+        self.map.lookup_with_level3(detail, state, self.level3_mask)
     }
 
     /// Character typed by one key press, or `None` for non-text keys and for any press with
@@ -113,6 +98,7 @@ impl TextKeymap {
 }
 
 /// Num Lock's core modifier (`Mod2` in every stock XKB compat map).
+#[cfg(test)]
 const STATE_NUM_LOCK: u16 = 1 << 4;
 
 #[cfg(test)]

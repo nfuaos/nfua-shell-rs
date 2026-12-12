@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths;
 use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection as BlockingConnection;
@@ -130,6 +131,9 @@ pub struct AuthRequest {
     pub cookie: String,
     pub identities: Vec<RawIdentity>,
     pub reply: Option<ReplyHandle>,
+    /// [`AgentQueue::owner_gen`] when the request was accepted: a request of a previous polkitd
+    /// instance is never shown or completed.
+    pub owner_gen: u64,
 }
 
 impl AuthRequest {
@@ -146,6 +150,8 @@ impl AuthRequest {
     }
 }
 
+pub const MAX_PENDING_REQUESTS: usize = 16;
+
 pub struct AgentQueue {
     pub pending: VecDeque<AuthRequest>,
     pub cancelled: Vec<String>,
@@ -154,6 +160,8 @@ pub struct AgentQueue {
     pub registered: bool,
     pub last_error: String,
     pub wake_fd: i32,
+    /// Bumped whenever the authority's bus owner changes or goes away.
+    pub owner_gen: u64,
 }
 
 impl AgentQueue {
@@ -166,6 +174,32 @@ impl AgentQueue {
             registered: false,
             last_error: String::new(),
             wake_fd,
+            owner_gen: 0,
+        }
+    }
+
+    /// Whether `req` is still wanted: not cancelled by polkitd and accepted under the current
+    /// authority owner. Requests without a D-Bus reply (preview / mock) always are.
+    pub fn is_live(&self, req: &AuthRequest) -> bool {
+        req.reply.is_none()
+            || (req.owner_gen == self.owner_gen && !self.cancelled.contains(&req.cookie))
+    }
+
+    /// The authority went away or changed hands: forget the owner, cancel everything queued,
+    /// and move to a new generation so the open dialog is ended too.
+    pub fn invalidate_owner(&mut self, reason: &str) {
+        self.owner_gen = self.owner_gen.wrapping_add(1);
+        self.authority_owner = None;
+        self.registered = false;
+        self.cancel_all(reason);
+        self.wake();
+    }
+
+    /// Only the authority (or, in tests without one, anybody) may call the agent.
+    fn sender_allowed(&self, sender: Option<&str>) -> bool {
+        match self.authority_owner {
+            Some(ref owner) => sender == Some(owner.as_str()),
+            None => self.allow_direct_test_calls,
         }
     }
 
@@ -177,6 +211,15 @@ impl AgentQueue {
                 let _ = libc::write(self.wake_fd, b.as_ptr().cast::<libc::c_void>(), 1);
             }
         }
+    }
+
+    pub fn try_enqueue(&mut self, mut req: AuthRequest) -> Result<(), &'static str> {
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
+            return Err("Too many pending authentication requests");
+        }
+        req.owner_gen = self.owner_gen;
+        self.pending.push_back(req);
+        Ok(())
     }
 
     pub fn cancel_all(&mut self, reason: &str) {
@@ -227,31 +270,22 @@ struct PolkitAgentIface {
     q: Arc<Mutex<AgentQueue>>,
 }
 
-impl PolkitAgentIface {
-    fn check_sender(&self, hdr: &zbus::message::Header<'_>) -> Result<(), PolkitError> {
-        let sender = hdr.sender().map(|s| s.as_str().to_string());
-        let Ok(g) = self.q.lock() else {
-            return Err(PolkitError::Failed("Agent queue lock poisoned".into()));
-        };
-        if let Some(ref owner) = g.authority_owner {
-            if sender.as_deref() == Some(owner.as_str()) {
-                return Ok(());
-            }
-            return Err(PolkitError::Failed(
-                "Unauthorized D-Bus sender for PolicyKit AuthenticationAgent".into(),
-            ));
-        }
-        if g.allow_direct_test_calls {
-            return Ok(());
-        }
+/// Sender check, done under the same queue lock as the change it guards so an owner change in
+/// between can never let a request of the old owner in under the new generation.
+fn check_sender(g: &AgentQueue, hdr: &zbus::message::Header<'_>) -> Result<(), PolkitError> {
+    let sender = hdr.sender().map(|s| s.as_str().to_string());
+    if g.sender_allowed(sender.as_deref()) {
+        Ok(())
+    } else {
         Err(PolkitError::Failed(
-            "Unauthorized D-Bus sender for PolicyKit AuthenticationAgent".into(),
+            i18n::tr("Unauthorized D-Bus sender for PolicyKit AuthenticationAgent").into(),
         ))
     }
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl PolkitAgentIface {
+    #[allow(clippy::too_many_arguments)]
     async fn begin_authentication(
         &self,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
@@ -262,21 +296,24 @@ impl PolkitAgentIface {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
     ) -> Result<(), PolkitError> {
-        self.check_sender(&hdr)?;
         let (tx, fut) = new_reply_pair();
         let parsed_idents = parse_raw_identities(identities);
         {
             let Ok(mut g) = self.q.lock() else {
-                return Err(PolkitError::Failed("Agent queue unavailable".into()));
+                return Err(PolkitError::Failed(i18n::tr("Agent queue unavailable").into()));
             };
-            g.pending.push_back(AuthRequest {
+            check_sender(&g, &hdr)?;
+            if let Err(msg) = g.try_enqueue(AuthRequest {
                 action_id,
                 message,
                 details,
                 cookie,
                 identities: parsed_idents,
                 reply: Some(tx),
-            });
+                owner_gen: 0,
+            }) {
+                return Err(PolkitError::Failed(i18n::tr(msg).into()));
+            }
             g.wake();
         }
         match fut.await {
@@ -291,25 +328,28 @@ impl PolkitAgentIface {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
         cookie: String,
     ) -> Result<(), PolkitError> {
-        self.check_sender(&hdr)?;
-        if let Ok(mut g) = self.q.lock() {
-            // Cancel immediately if still queued (never popped by UI yet)
-            let mut removed = None;
-            let mut kept = VecDeque::with_capacity(g.pending.len());
-            while let Some(item) = g.pending.pop_front() {
-                if removed.is_none() && item.cookie == cookie {
-                    removed = Some(item);
-                } else {
-                    kept.push_back(item);
-                }
+        let Ok(mut g) = self.q.lock() else {
+            return Err(PolkitError::Failed(
+                i18n::tr("Agent queue lock poisoned").into(),
+            ));
+        };
+        check_sender(&g, &hdr)?;
+        // Cancel immediately if still queued (never popped by UI yet)
+        let mut removed = None;
+        let mut kept = VecDeque::with_capacity(g.pending.len());
+        while let Some(item) = g.pending.pop_front() {
+            if removed.is_none() && item.cookie == cookie {
+                removed = Some(item);
+            } else {
+                kept.push_back(item);
             }
-            g.pending = kept;
-            if let Some(req) = removed {
-                req.cancel("Authentication canceled by PolicyKit daemon");
-            }
-            g.cancelled.push(cookie);
-            g.wake();
         }
+        g.pending = kept;
+        if let Some(req) = removed {
+            req.cancel(i18n::tr("Authentication canceled by PolicyKit daemon"));
+        }
+        g.cancelled.push(cookie);
+        g.wake();
         Ok(())
     }
 }
@@ -521,6 +561,54 @@ fn unregister_from_authority(conn: &BlockingConnection, subject: &SubjectSpec) {
     );
 }
 
+/// A `NameOwnerChanged` for the authority resets everything unless it only announces the owner
+/// we already registered with (the signal can trail our own lookup at startup).
+fn owner_change_needs_reset(queue: &Arc<Mutex<AgentQueue>>, new_owner: &str) -> bool {
+    queue.lock().map_or(true, |g| {
+        new_owner.is_empty() || g.authority_owner.as_deref() != Some(new_owner)
+    })
+}
+
+/// True when `addr` refers to the real host system D-Bus socket or well-known system bus
+/// transport and must be refused in `NFUA_POLKIT_BUS_ADDRESS` test mode.
+pub fn is_real_system_bus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "system" | "systemd:" | "kernel:") {
+        return true;
+    }
+    if lower.contains("/run/dbus/system_bus_socket") || lower.contains("/var/run/dbus/system_bus_socket") {
+        return true;
+    }
+    for part in trimmed.split(';') {
+        for kv in part.split(',') {
+            if let Some(val) = kv.strip_prefix("unix:path=").or_else(|| kv.strip_prefix("path=")) {
+                let p = std::path::Path::new(val);
+                if p == std::path::Path::new("/run/dbus/system_bus_socket")
+                    || p == std::path::Path::new("/var/run/dbus/system_bus_socket")
+                {
+                    return true;
+                }
+                if let Ok(canon) = std::fs::canonicalize(p) {
+                    if canon == std::path::Path::new("/run/dbus/system_bus_socket") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(sys_addr) = env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        let sys_t = sys_addr.trim();
+        if !sys_t.is_empty() && trimmed == sys_t {
+            return true;
+        }
+    }
+    false
+}
+
 /// Spawn the background D-Bus AuthenticationAgent thread.
 ///
 /// Safety rule: NEVER touches the host system bus in test or automation mode!
@@ -538,6 +626,16 @@ pub fn spawn_dbus_thread(
     } else {
         None
     };
+    if let Some(ref addr) = bus_override {
+        if is_real_system_bus_address(addr) {
+            if let Ok(mut g) = queue.lock() {
+                g.last_error =
+                    "Refusing real system bus address in NFUA_POLKIT_BUS_ADDRESS test mode".into();
+                g.wake();
+            }
+            return thread::spawn(|| {});
+        }
+    }
     let use_session_bus = bus_override.is_none()
         && (test_mode
             || env::var("NFUA_POLKIT_USE_SESSION_BUS").as_deref() == Ok("1")
@@ -583,13 +681,31 @@ pub fn spawn_dbus_thread(
             let _ = conn.request_name("io.github.nfuaos.PolkitAgentTest");
         }
 
+        // Subscribe to the authority's `NameOwnerChanged` BEFORE looking up its owner and
+        // registering: a polkitd restart in between is then still seen.
+        let owner_watch = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .and_then(|b| b.interface("org.freedesktop.DBus"))
+            .and_then(|b| b.member("NameOwnerChanged"))
+            .and_then(|b| b.arg(0, BUS_AUTHORITY))
+            .map(|b| b.build())
+            .ok()
+            .and_then(|rule| {
+                zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None).ok()
+            });
+        if owner_watch.is_none() {
+            if let Ok(mut g) = queue.lock() {
+                g.last_error = "Failed to watch the PolicyKit authority on the bus".into();
+            }
+        }
+
         let mut active_subject = register_with_authority(&conn, &queue);
         dbus_ready.store(true, Ordering::SeqCst);
         if let Ok(g) = queue.lock() {
             g.wake();
         }
 
-        // Watch `NameOwnerChanged` for `org.freedesktop.PolicyKit1` in a helper signal thread
         let stop_sig = Arc::clone(&stop);
         let q_sig = Arc::clone(&queue);
         let conn_sig = conn.clone();
@@ -597,19 +713,7 @@ pub fn spawn_dbus_thread(
         let subj_sig = Arc::clone(&subj_slot);
 
         let _sig_thread = thread::spawn(move || {
-            let rule = match zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender("org.freedesktop.DBus")
-                .and_then(|b| b.interface("org.freedesktop.DBus"))
-                .and_then(|b| b.member("NameOwnerChanged"))
-                .and_then(|b| b.arg(0, BUS_AUTHORITY))
-                .map(|b| b.build())
-            {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn_sig, None)
-            else {
+            let Some(iter) = owner_watch else {
                 return;
             };
             for msg_res in iter {
@@ -619,22 +723,31 @@ pub fn spawn_dbus_thread(
                 let Ok(msg) = msg_res else {
                     break;
                 };
-                if let Ok((_name, _old_owner, new_owner)) =
+                let Ok((_name, _old_owner, new_owner)) =
                     msg.body().deserialize::<(String, String, String)>()
-                {
-                    let trimmed = new_owner.trim();
-                    if trimmed.is_empty() {
-                        if let Ok(mut g) = q_sig.lock() {
-                            g.authority_owner = None;
-                            g.registered = false;
-                            g.last_error = "PolicyKit daemon disconnected".into();
-                        }
-                    } else {
-                        let new_sub = register_with_authority(&conn_sig, &q_sig);
-                        if let Ok(mut s) = subj_sig.lock() {
-                            *s = new_sub;
-                        }
+                else {
+                    continue;
+                };
+                let new_owner = new_owner.trim();
+                if !owner_change_needs_reset(&q_sig, new_owner) {
+                    continue;
+                }
+                if let Ok(mut g) = q_sig.lock() {
+                    g.invalidate_owner(i18n::tr("PolicyKit daemon disconnected"));
+                    if new_owner.is_empty() {
+                        g.last_error = i18n::tr("PolicyKit daemon disconnected").into();
                     }
+                }
+                let new_sub = if new_owner.is_empty() {
+                    None
+                } else {
+                    register_with_authority(&conn_sig, &q_sig)
+                };
+                if let Ok(mut s) = subj_sig.lock() {
+                    *s = new_sub;
+                }
+                if let Ok(g) = q_sig.lock() {
+                    g.wake();
                 }
             }
         });
@@ -654,7 +767,7 @@ pub fn spawn_dbus_thread(
         }
         if let Ok(mut g) = queue.lock() {
             g.registered = false;
-            g.cancel_all("Authentication agent shutting down");
+            g.cancel_all(i18n::tr("Authentication agent shutting down"));
         }
         drop(conn);
     })
@@ -681,9 +794,149 @@ mod tests {
             cookie: "c1".into(),
             identities: vec![],
             reply: Some(tx),
+            owner_gen: 0,
         });
         assert_eq!(q.pending.len(), 1);
         q.cancel_all("shutdown");
         assert!(q.pending.is_empty());
+    }
+
+    #[test]
+    fn test_agent_queue_pending_cap() {
+        let mut q = AgentQueue::new(-1, true);
+        for i in 0..MAX_PENDING_REQUESTS {
+            let (tx, _fut) = new_reply_pair();
+            assert!(q
+                .try_enqueue(AuthRequest {
+                    action_id: "io.github.nfuaos.test".into(),
+                    message: "Test".into(),
+                    details: HashMap::new(),
+                    cookie: format!("c{i}"),
+                    identities: vec![],
+                    reply: Some(tx),
+                    owner_gen: 0,
+                })
+                .is_ok());
+        }
+        let (tx, _fut) = new_reply_pair();
+        assert!(q
+            .try_enqueue(AuthRequest {
+                action_id: "io.github.nfuaos.test".into(),
+                message: "Overflow".into(),
+                details: HashMap::new(),
+                cookie: "overflow".into(),
+                identities: vec![],
+                reply: Some(tx),
+                owner_gen: 0,
+            })
+            .is_err());
+        assert_eq!(q.pending.len(), MAX_PENDING_REQUESTS);
+    }
+
+    fn req(cookie: &str) -> (AuthRequest, OneshotFuture) {
+        let (tx, fut) = new_reply_pair();
+        (
+            AuthRequest {
+                action_id: "io.github.nfuaos.test".into(),
+                message: "Test".into(),
+                details: HashMap::new(),
+                cookie: cookie.into(),
+                identities: vec![],
+                reply: Some(tx),
+                owner_gen: 99,
+            },
+            fut,
+        )
+    }
+
+    fn reply_of(fut: &OneshotFuture) -> Option<AuthReplyResult> {
+        fut.inner.lock().unwrap().value.clone()
+    }
+
+    #[test]
+    fn test_owner_change_invalidates_queued_and_active_requests() {
+        let mut fds = [-1i32; 2];
+        // SAFETY: Fresh non-blocking pipe for this test.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let mut q = AgentQueue::new(fds[1], false);
+        q.authority_owner = Some(":1.5".into());
+        q.registered = true;
+
+        let (queued, queued_fut) = req("queued");
+        q.try_enqueue(queued).unwrap();
+        // The UI already took this one.
+        let (active, active_fut) = req("active");
+        q.try_enqueue(active).unwrap();
+        let active = q.pending.pop_back().unwrap();
+        assert_eq!(
+            active.owner_gen, q.owner_gen,
+            "stamped on accept, not by the caller"
+        );
+        assert!(q.is_live(&active));
+
+        q.invalidate_owner("gone");
+        assert!(q.pending.is_empty());
+        assert!(matches!(reply_of(&queued_fut), Some(Err((true, _)))));
+        assert!(
+            reply_of(&active_fut).is_none(),
+            "the loop cancels the open one"
+        );
+        assert!(
+            !q.is_live(&active),
+            "a request of the old owner is never completed"
+        );
+        assert_eq!(q.authority_owner, None);
+        assert!(!q.registered);
+        // The UI loop was woken.
+        let mut b = [0u8; 8];
+        // SAFETY: Reading from our own pipe into a stack buffer.
+        assert!(unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), b.len()) } > 0);
+        // Without an owner, nobody may call in (outside test mode).
+        assert!(!q.sender_allowed(Some(":1.5")));
+        q.authority_owner = Some(":1.9".into());
+        assert!(q.sender_allowed(Some(":1.9")));
+        assert!(!q.sender_allowed(Some(":1.5")));
+        assert!(!q.sender_allowed(None));
+
+        // A cancel by cookie makes the request dead until the loop drains it.
+        let (fresh, _f) = req("fresh");
+        q.try_enqueue(fresh).unwrap();
+        let fresh = q.pending.pop_front().unwrap();
+        assert!(q.is_live(&fresh));
+        q.cancelled.push("fresh".into());
+        assert!(!q.is_live(&fresh));
+        // Preview / mock requests have no reply and are always live.
+        let mock = AuthRequest {
+            reply: None,
+            ..fresh
+        };
+        assert!(q.is_live(&mock));
+        // SAFETY: Closing our own pipe.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    fn test_owner_signal_for_our_own_owner_is_not_a_reset() {
+        let q = Arc::new(Mutex::new(AgentQueue::new(-1, false)));
+        q.lock().unwrap().authority_owner = Some(":1.5".into());
+        assert!(!owner_change_needs_reset(&q, ":1.5"));
+        assert!(owner_change_needs_reset(&q, ":1.7"));
+        assert!(owner_change_needs_reset(&q, ""));
+        q.lock().unwrap().authority_owner = None;
+        assert!(owner_change_needs_reset(&q, ":1.5"));
+    }
+
+    #[test]
+    fn test_refuses_real_system_bus_address_in_override() {
+        assert!(is_real_system_bus_address("unix:path=/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("unix:path=/var/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("system"));
+        assert!(!is_real_system_bus_address("unix:path=/tmp/nfua-test-bus-123/bus"));
     }
 }

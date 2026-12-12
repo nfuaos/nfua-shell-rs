@@ -17,7 +17,10 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ParseError;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceType, EventMask as XiEventMask};
-use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, ModMask, ScreenSaver, Window};
+use x11rb::protocol::dpms::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GrabMode, ModMask, ScreenSaver, Window,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
@@ -61,6 +64,37 @@ pub enum PowerXEvent {
     DevicesChanged,
     Brightness { up: bool },
     Alarm { id: u32 },
+    /// A property of the root window changed (selected only while idle timers are armed).
+    RootProperty { atom: u32 },
+}
+
+/// The X server's actual blanking settings (core screen saver + DPMS extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlankingState {
+    pub saver_timeout: i16,
+    pub dpms_enabled: bool,
+    pub dpms_standby: u16,
+    pub dpms_suspend: u16,
+    pub dpms_off: u16,
+}
+
+impl BlankingState {
+    /// True when the server already runs the policy `apply_all` wants: screen saver off and
+    /// DPMS either disabled (`want_dpms_secs == None`) or enabled with only the off timeout.
+    pub fn matches(&self, want_dpms_secs: Option<i64>) -> bool {
+        if self.saver_timeout != 0 {
+            return false;
+        }
+        match want_dpms_secs {
+            None => !self.dpms_enabled,
+            Some(secs) => {
+                self.dpms_enabled
+                    && self.dpms_standby == 0
+                    && self.dpms_suspend == 0
+                    && i64::from(self.dpms_off) == secs.clamp(0, i64::from(u16::MAX))
+            }
+        }
+    }
 }
 
 /// RAII passive grab guard for laptop brightness keys (`XF86MonBrightnessUp` / `Down`).
@@ -147,7 +181,7 @@ pub struct PowerX11 {
 impl Drop for PowerX11 {
     fn drop(&mut self) {
         self.bright_guard.release(&self.conn);
-        let ids: Vec<u32> = self.alarms.drain(..).collect();
+        let ids: Vec<u32> = std::mem::take(&mut self.alarms);
         for id in ids {
             self.destroy_alarm_raw(id);
         }
@@ -156,8 +190,13 @@ impl Drop for PowerX11 {
 
 impl PowerX11 {
     pub fn connect() -> Result<Self, String> {
-        let (conn, screen_num) =
-            RustConnection::connect(None).map_err(|e| format!("cannot open X11 display: {e}"))?;
+        Self::connect_to(None)
+    }
+
+    /// [`connect`](Self::connect) to an explicit display (`None` = `$DISPLAY`).
+    pub fn connect_to(display: Option<&str>) -> Result<Self, String> {
+        let (conn, screen_num) = RustConnection::connect(display)
+            .map_err(|e| format!("cannot open X11 display: {e}"))?;
         let root = conn.setup().roots[screen_num].root;
 
         // Require XInput 2.2
@@ -203,6 +242,67 @@ impl PowerX11 {
     pub fn reset_screen_saver(&self) {
         let _ = self.conn.force_screen_saver(ScreenSaver::RESET);
         let _ = self.conn.flush();
+    }
+
+    /// Select (or stop selecting) root `PropertyNotify` on this connection only. Selected while
+    /// idle timers are armed so a fullscreen switch is seen at once, without any polling.
+    pub fn select_root_properties(&self, on: bool) {
+        let mask = if on {
+            EventMask::PROPERTY_CHANGE
+        } else {
+            EventMask::NO_EVENT
+        };
+        let _ = self
+            .conn
+            .change_window_attributes(self.root, &ChangeWindowAttributesAux::new().event_mask(mask));
+        let _ = self.conn.flush();
+    }
+
+    /// Read the server's real screen-saver and DPMS settings (`None` without the DPMS extension
+    /// or on a lost connection).
+    pub fn blanking_state(&self) -> Option<BlankingState> {
+        let ss = self.conn.get_screen_saver().ok()?.reply().ok()?;
+        let info = self.conn.dpms_info().ok()?.reply().ok()?;
+        let t = self.conn.dpms_get_timeouts().ok()?.reply().ok()?;
+        Some(BlankingState {
+            saver_timeout: ss.timeout as i16,
+            dpms_enabled: info.state,
+            dpms_standby: t.standby_timeout,
+            dpms_suspend: t.suspend_timeout,
+            dpms_off: t.off_timeout,
+        })
+    }
+
+    /// Arm a one-shot "user is back" alarm: `IDLETIME` negative transition through 1 ms, i.e.
+    /// the first real input after a forced display-off. Replaces `old`; returns the new id (0
+    /// without XSync).
+    pub fn set_wake_alarm(&mut self, old: u32) -> u32 {
+        if old != 0 {
+            self.destroy_alarm_raw(old);
+            self.alarms.retain(|&a| a != old);
+        }
+        let (Some(op), Some(counter)) = (self.sync_opcode, self.idle_counter) else {
+            return 0;
+        };
+        let Ok(alarm_id) = self.conn.generate_id() else {
+            return 0;
+        };
+        if create_xsync_alarm_with(&self.conn, op, alarm_id, counter, 1, XSYNC_NEGATIVE_TRANSITION) {
+            self.alarms.push(alarm_id);
+            let _ = self.conn.flush();
+            alarm_id
+        } else {
+            0
+        }
+    }
+
+    /// Destroy one alarm created by [`Self::set_alarm`] / [`Self::set_wake_alarm`].
+    pub fn clear_alarm(&mut self, id: u32) {
+        if id != 0 {
+            self.destroy_alarm_raw(id);
+            self.alarms.retain(|&a| a != id);
+            let _ = self.conn.flush();
+        }
     }
 
     pub fn select_devices(&mut self) {
@@ -340,10 +440,16 @@ impl PowerX11 {
                     out.push(PowerXEvent::Brightness { up });
                 }
             }
+            Event::PropertyNotify(pn) if pn.window == self.root => {
+                out.push(PowerXEvent::RootProperty { atom: pn.atom });
+            }
+            Event::SyncAlarmNotify(an) => {
+                out.push(PowerXEvent::Alarm { id: an.alarm });
+            }
+            // Raw fallback, should SYNC ever be missing from this connection's extension cache.
             Event::Unknown(raw) => {
                 if let Some(alarm_ev) = self.sync_alarm_event {
-                    if raw.len() >= 12 && (raw[0] & 0x7f) == alarm_ev {
-                        let id = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                    if let Some(id) = parse_xsync_alarm_notify(&raw, alarm_ev) {
                         out.push(PowerXEvent::Alarm { id });
                     }
                 }
@@ -406,12 +512,12 @@ fn build_keymaps(conn: &RustConnection) -> (HashMap<u8, &'static str>, HashMap<u
 }
 
 fn init_xsync(conn: &RustConnection) -> (Option<u8>, Option<u8>, Option<u32>) {
-    let Ok(ext) = conn.query_extension(b"SYNC").ok().and_then(|c| c.reply().ok()).ok_or(()) else {
+    // Through x11rb's extension cache, not a bare QueryExtension: once SYNC is cached its
+    // AlarmNotify parses as typed `Event::SyncAlarmNotify` on this connection, instead of
+    // depending on which cached extension happens to sit at the nearest lower event base.
+    let Some(ext) = conn.extension_information("SYNC").ok().flatten() else {
         return (None, None, None);
     };
-    if !ext.present {
-        return (None, None, None);
-    }
     let op = ext.major_opcode;
     let alarm_ev = ext.first_event.wrapping_add(XSYNC_ALARM_NOTIFY_OFFSET);
 
@@ -489,12 +595,27 @@ fn query_xsync_counter(conn: &RustConnection, op: u8, counter: u32) -> Option<i6
     Some((hi << 32) | lo)
 }
 
+/// XSync alarm test types.
+const XSYNC_POSITIVE_TRANSITION: u32 = 0;
+const XSYNC_NEGATIVE_TRANSITION: u32 = 1;
+
 fn create_xsync_alarm(
     conn: &RustConnection,
     op: u8,
     alarm_id: u32,
     counter: u32,
     wait_ms: i64,
+) -> bool {
+    create_xsync_alarm_with(conn, op, alarm_id, counter, wait_ms, XSYNC_POSITIVE_TRANSITION)
+}
+
+fn create_xsync_alarm_with(
+    conn: &RustConnection,
+    op: u8,
+    alarm_id: u32,
+    counter: u32,
+    wait_ms: i64,
+    test_type: u32,
 ) -> bool {
     let mask = XSYNC_CA_COUNTER
         | XSYNC_CA_VALUE_TYPE
@@ -518,8 +639,8 @@ fn create_xsync_alarm(
     let lo = (wait_ms & 0xffff_ffff) as u32;
     req[20..24].copy_from_slice(&hi.to_ne_bytes());
     req[24..28].copy_from_slice(&lo.to_ne_bytes());
-    // test_type = PositiveTransition (0)
-    req[28..32].copy_from_slice(&0u32.to_ne_bytes());
+    // test_type
+    req[28..32].copy_from_slice(&test_type.to_ne_bytes());
     // delta hi, lo = (0, 0)
     req[32..36].copy_from_slice(&0i32.to_ne_bytes());
     req[36..40].copy_from_slice(&0u32.to_ne_bytes());
@@ -527,4 +648,95 @@ fn create_xsync_alarm(
     req[40..44].copy_from_slice(&1u32.to_ne_bytes());
     let bufs = [IoSlice::new(&req)];
     conn.send_request_without_reply(&bufs, Vec::new()).is_ok()
+}
+
+/// Extract the `XSyncAlarm` ID from a raw XSync `AlarmNotify` wire event (`raw[4..8]`).
+pub fn parse_xsync_alarm_notify(raw: &[u8], alarm_ev: u8) -> Option<u32> {
+    if raw.len() < 8 || (raw[0] & 0x7f) != alarm_ev {
+        return None;
+    }
+    Some(u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live: an IDLETIME alarm on a private `Xvfb :250..:254` must come back from
+    /// `drain_events` as `PowerXEvent::Alarm` with the id `set_alarm` returned (this is what
+    /// drives idle display-off, sleep and the display-back-on wake). Xvfb is torn down on drop.
+    #[test]
+    fn idle_alarm_fires_live_xvfb() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        struct Xvfb(std::process::Child);
+        impl Drop for Xvfb {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let Some((xvfb, display)) = (250..=254).find_map(|d| {
+            let sock = format!("/tmp/.X11-unix/X{d}");
+            if std::path::Path::new(&format!("/tmp/.X{d}-lock")).exists()
+                || std::path::Path::new(&sock).exists()
+            {
+                return None;
+            }
+            let ch = Command::new("Xvfb")
+                .args([&format!(":{d}"), "-screen", "0", "640x480x24", "-noreset"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let g = Xvfb(ch);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if std::path::Path::new(&sock).exists() {
+                    return Some((g, format!(":{d}")));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            None
+        }) else {
+            eprintln!("no Xvfb display free in :250..:254; skipping");
+            return;
+        };
+        let mut x = PowerX11::connect_to(Some(&display)).expect("connect Xvfb");
+        assert!(x.sync_alarm_event.is_some() && x.idle_counter.is_some(), "Xvfb has SYNC IDLETIME");
+        let id = x.set_alarm(0.3, 0, true);
+        assert_ne!(id, 0, "set_alarm created no alarm");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fired = false;
+        while !fired && Instant::now() < deadline {
+            let evs = x.drain_events().expect("X connection");
+            fired = evs.iter().any(|e| matches!(e, PowerXEvent::Alarm { id: got } if *got == id));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(x);
+        drop(xvfb);
+        assert!(fired, "IDLETIME alarm {id:#x} never reached drain_events");
+    }
+
+    #[test]
+    fn xsync_alarm_notify_reads_alarm_id_from_bytes_4_to_8() {
+        let alarm_ev = 92u8;
+        let expected_id = 0x0140_0007u32;
+        let mut raw = [0u8; 32];
+        raw[0] = alarm_ev;
+        raw[1] = 1; // XSyncAlarmNotify
+        raw[4..8].copy_from_slice(&expected_id.to_ne_bytes());
+        // Put non-matching counter_value_hi in bytes 8..12 to prove we do not read 8..12.
+        raw[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_ne_bytes());
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), Some(expected_id));
+
+        // SendEvent bit (0x80) should still match
+        raw[0] = alarm_ev | 0x80;
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), Some(expected_id));
+
+        // Wrong event code or truncated event rejected
+        raw[0] = alarm_ev + 1;
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), None);
+        assert_eq!(parse_xsync_alarm_notify(&[alarm_ev, 1, 0, 0, 1, 2, 3], alarm_ev), None);
+    }
 }

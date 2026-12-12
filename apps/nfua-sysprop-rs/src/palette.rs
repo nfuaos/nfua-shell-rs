@@ -1,7 +1,8 @@
-//! Exact Dark & Light palettes matching `nfua_common/theme.py` + `nfua-sysprop/look.py`,
+//! NFUA OS 5.0 (Titanium Neon C6) Dark & Light palettes via `nfua_common_rs::modern_ui::ModernTokens`,
 //! plus crisp procedural icons (with strict 90-degree sharp-corner 3x3 NFUA emblem).
 
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::theme::{self, ThemeMode};
 
@@ -13,17 +14,20 @@ pub const GRID_GOLD: Rgb = (0xff, 0xd7, 0x00);
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    pub tok: ModernTokens,
     pub dialog: Rgb,
     pub page: Rgb,
+    pub sidebar: Rgb,
+    pub card2: Rgb,
     pub text: Rgb,
     pub text_dim: Rgb,
     pub disabled_text: Rgb,
     pub error_text: Rgb,
     pub link: Rgb,
     pub border: Rgb,
-    pub group_line: Rgb,
     pub accent: Rgb,
     pub on_accent: Rgb,
+    pub accent_soft: Rgb,
     pub button: Rgb,
     pub button_hover: Rgb,
     pub button_pressed: Rgb,
@@ -65,116 +69,70 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(mode: ThemeMode, accent_hex: &str) -> Self {
-        let raw = theme::hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
-        let dialog = match mode {
-            ThemeMode::Dark => (0x20, 0x20, 0x20),
-            ThemeMode::Light => (0xf0, 0xf0, 0xf0),
-        };
-        let accent = theme::ensure_visible_on_bg(raw, dialog, 3.5);
-        let on_accent = theme::contrast_ink(accent);
-        match mode {
-            ThemeMode::Dark => Self {
-                light: false,
-                dialog: (0x20, 0x20, 0x20),
-                page: (0x2b, 0x2b, 0x2b),
-                text: (0xff, 0xff, 0xff),
-                text_dim: (0xa6, 0xa6, 0xa6),
-                disabled_text: (0x8a, 0x8a, 0x8a),
-                error_text: (0xff, 0x6b, 0x6b),
-                link: (0x4c, 0xc2, 0xff),
-                border: (0x53, 0x53, 0x53),
-                group_line: (0x5a, 0x5a, 0x5a),
-                accent,
-                on_accent,
-                button: (0x33, 0x33, 0x33),
-                button_hover: (0x45, 0x45, 0x45),
-                button_pressed: (0x55, 0x55, 0x55),
-                button_border: (0x9b, 0x9b, 0x9b),
-                button_border_hover: (0xd6, 0xd6, 0xd6),
-                button_border_disabled: (0x55, 0x55, 0x55),
-                field: (0x19, 0x19, 0x19),
-                field_text: (0xff, 0xff, 0xff),
-                field_border: (0x9b, 0x9b, 0x9b),
-                field_border_hover: (0xd6, 0xd6, 0xd6),
-                field_border_focus: accent,
-                table: (0x19, 0x19, 0x19),
-                table_text: (0xff, 0xff, 0xff),
-                table_sel: accent,
-                table_sel_text: on_accent,
-                table_hover: (0x4d, 0x4d, 0x4d),
-                header_line: (0x63, 0x63, 0x63),
-                row_dim: (0x8a, 0x8a, 0x8a),
-                box_bg: (0x1a, 0x1a, 0x1a),
-                box_border: (0xc8, 0xc8, 0xc8),
-                box_hover: (0xff, 0xff, 0xff),
-                box_disabled: (0x55, 0x55, 0x55),
-                box_disabled_bg: (0x2b, 0x2b, 0x2b),
-                scroll_track: (0x17, 0x17, 0x17),
-                scroll_handle: (0x4d, 0x4d, 0x4d),
-                scroll_handle_hover: (0x6e, 0x6e, 0x6e),
-                scroll_handle_active: (0x92, 0x92, 0x92),
-                bezel_line: (0x8a, 0x8a, 0x8a),
-                warn_head: (0xc5, 0x0f, 0x1f),
-                warn_head_text: (0xff, 0xff, 0xff),
-                warn_bg: (0x3a, 0x20, 0x23),
-                warn_line: (0xe8, 0x11, 0x23),
-                note_bg: (0x2b, 0x3a, 0x4a),
-                note_line: (0x3a, 0x7b, 0xd5),
-                mono: (0xd0, 0xd0, 0xd0),
-                diff_add: (0x7e, 0xe7, 0x87),
-                diff_del: (0xff, 0x7b, 0x72),
-            },
-            ThemeMode::Light => Self {
-                light: true,
-                dialog: (0xf0, 0xf0, 0xf0),
-                page: (0xff, 0xff, 0xff),
-                text: (0x00, 0x00, 0x00),
-                text_dim: (0x57, 0x57, 0x57),
-                disabled_text: (0x6d, 0x6d, 0x6d),
-                error_text: (0xc5, 0x0f, 0x1f),
-                link: (0x00, 0x66, 0xcc),
-                border: (0xad, 0xad, 0xad),
-                group_line: (0xdc, 0xdc, 0xdc),
-                accent,
-                on_accent,
-                button: (0xe1, 0xe1, 0xe1),
-                button_hover: (0xe5, 0xf1, 0xfb),
-                button_pressed: (0xcc, 0xe4, 0xf7),
-                button_border: (0xad, 0xad, 0xad),
-                button_border_hover: accent,
-                button_border_disabled: (0xbf, 0xbf, 0xbf),
-                field: (0xff, 0xff, 0xff),
-                field_text: (0x00, 0x00, 0x00),
-                field_border: (0x7a, 0x7a, 0x7a),
-                field_border_hover: (0x17, 0x17, 0x17),
-                field_border_focus: accent,
-                table: (0xff, 0xff, 0xff),
-                table_text: (0x00, 0x00, 0x00),
-                table_sel: (0xcc, 0xe8, 0xff),
-                table_sel_text: (0x00, 0x00, 0x00),
-                table_hover: (0xe5, 0xf3, 0xff),
-                header_line: (0xd7, 0xd7, 0xd7),
-                row_dim: (0x6d, 0x6d, 0x6d),
-                box_bg: (0xff, 0xff, 0xff),
-                box_border: (0x33, 0x33, 0x33),
-                box_hover: accent,
-                box_disabled: (0xbf, 0xbf, 0xbf),
-                box_disabled_bg: (0xf0, 0xf0, 0xf0),
-                scroll_track: (0xf0, 0xf0, 0xf0),
-                scroll_handle: (0xcd, 0xcd, 0xcd),
-                scroll_handle_hover: (0xa6, 0xa6, 0xa6),
-                scroll_handle_active: (0x60, 0x60, 0x60),
-                bezel_line: (0x2b, 0x2b, 0x2b),
-                warn_head: (0xc5, 0x0f, 0x1f),
-                warn_head_text: (0xff, 0xff, 0xff),
-                warn_bg: (0xfd, 0xf1, 0xf1),
-                warn_line: (0xd7, 0x0f, 0x1f),
-                note_bg: (0xe5, 0xf1, 0xfb),
-                note_line: (0x2a, 0x62, 0xc9),
-                mono: (0x20, 0x20, 0x20),
-                diff_add: (0x11, 0x63, 0x29),
-                diff_del: (0xa4, 0x0e, 0x26),
-            },
+        let light = mode == ThemeMode::Light;
+        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+        let accent = tok.accent;
+        let on_accent = tok.accent_ink;
+        let disabled_text = mix_rgb(tok.muted, tok.card, 0.42);
+        let link = theme::ensure_visible_on_bg(accent, tok.card, 4.5);
+        let error_text = theme::ensure_visible_on_bg(tok.danger, tok.card, 4.5);
+        let field = if light { tok.card } else { tok.sidebar };
+        let table = if light { tok.card } else { tok.sidebar };
+        let table_sel = mix_rgb(tok.card, accent, if light { 0.16 } else { 0.26 });
+
+        Self {
+            light,
+            tok,
+            dialog: tok.canvas,
+            page: tok.card,
+            sidebar: tok.sidebar,
+            card2: tok.card2,
+            text: tok.text,
+            text_dim: tok.muted,
+            disabled_text,
+            error_text,
+            link,
+            border: tok.border,
+            accent,
+            on_accent,
+            accent_soft: tok.accent_soft,
+            button: tok.card2,
+            button_hover: tok.hover,
+            button_pressed: mix_rgb(tok.hover, accent, 0.16),
+            button_border: tok.border,
+            button_border_hover: tok.border_strong,
+            button_border_disabled: mix_rgb(tok.border, tok.card, 0.45),
+            field,
+            field_text: tok.text,
+            field_border: tok.border,
+            field_border_hover: tok.border_strong,
+            field_border_focus: accent,
+            table,
+            table_text: tok.text,
+            table_sel,
+            table_sel_text: tok.text,
+            table_hover: tok.hover,
+            header_line: tok.border,
+            row_dim: tok.muted,
+            box_bg: field,
+            box_border: tok.border_strong,
+            box_hover: accent,
+            box_disabled: mix_rgb(tok.border, tok.card, 0.45),
+            box_disabled_bg: tok.card2,
+            scroll_track: if light { tok.card2 } else { tok.sidebar },
+            scroll_handle: tok.border,
+            scroll_handle_hover: tok.border_strong,
+            scroll_handle_active: tok.muted,
+            bezel_line: if light { (0x2b, 0x2b, 0x2b) } else { tok.border_strong },
+            warn_head: (0xb9, 0x1c, 0x1c),
+            warn_head_text: (0xff, 0xff, 0xff),
+            warn_bg: if light { (0xfe, 0xf2, 0xf2) } else { (0x2b, 0x11, 0x16) },
+            warn_line: if light { (0xdc, 0x26, 0x26) } else { (0xef, 0x44, 0x44) },
+            note_bg: tok.accent_soft,
+            note_line: mix_rgb(tok.card, accent, 0.65),
+            mono: if light { tok.text } else { (0xd5, 0xdc, 0xe6) },
+            diff_add: if light { (0x15, 0x80, 0x3d) } else { (0x4a, 0xde, 0x80) },
+            diff_del: if light { (0xb9, 0x1c, 0x1c) } else { (0xf8, 0x71, 0x71) },
         }
     }
 }
@@ -244,7 +202,7 @@ pub fn draw_shield_icon(
     if let Some(pix) = icons.load("symbol.admin-shield", size.max(16) as u32) {
         if disabled {
             let mut grey = pix.clone();
-            for chunk in grey.rgba.chunks_exact_mut(4) {
+            for chunk in grey.rgba.as_chunks_mut::<4>().0 {
                 let luma = ((chunk[0] as u32 * 77 + chunk[1] as u32 * 150 + chunk[2] as u32 * 29) >> 8) as u8;
                 chunk[0] = luma;
                 chunk[1] = luma;
@@ -406,23 +364,6 @@ pub fn fill_circle(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, rgb: Rgb) {
     for dy in -r..=r {
         let dx_max = ((r2 - dy * dy).max(0) as f32).sqrt() as i32;
         surf.fill_rect(cx - dx_max, cy + dy, dx_max * 2 + 1, 1, rgb);
-    }
-}
-
-pub fn stroke_circle(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, thick: i32, rgb: Rgb) {
-    if r <= 0 {
-        return;
-    }
-    let outer2 = r * r;
-    let inner = (r - thick.max(1)).max(0);
-    let inner2 = inner * inner;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let d2 = dx * dx + dy * dy;
-            if d2 <= outer2 && d2 >= inner2 {
-                surf.fill_rect(cx + dx, cy + dy, 1, 1, rgb);
-            }
-        }
     }
 }
 

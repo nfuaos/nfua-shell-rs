@@ -26,6 +26,55 @@ pub struct LinkProps {
     pub carrier: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsbTetherKind {
+    #[serde(rename = "iphone")]
+    IPhone,
+    #[serde(rename = "android")]
+    Android,
+}
+
+impl UsbTetherKind {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IPhone => "iphone",
+            Self::Android => "android",
+        }
+    }
+
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Self::IPhone => "iPhone USB Tethering",
+            Self::Android => "Android USB Tethering",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::IPhone => "iPhone USB",
+            Self::Android => "Android USB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbTetherInfo {
+    pub kind: UsbTetherKind,
+    #[serde(default)]
+    pub product: String,
+}
+
+impl UsbTetherInfo {
+    pub fn display_title(&self) -> &'static str {
+        self.kind.display_title()
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        self.kind.short_label()
+    }
+}
+
 pub fn sysfs_root() -> String {
     env::var("NFUA_NETWORK_SYSFS").unwrap_or_default()
 }
@@ -355,9 +404,198 @@ pub fn hotspot_clients(iface: &str) -> Vec<(String, String, String)> {
     out
 }
 
+fn sanitize_usb_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(32).collect()
+}
+
+fn read_usb_attr(dev_dir: &Path, attr: &str) -> String {
+    // USB network interfaces live under <usb_dev>/<usb_iface>, so product/manufacturer
+    // sit on the parent USB device (`device/../product`). Also fall back to `device/<attr>`
+    // for flat test fixtures.
+    let parent_val = dev_dir.parent().and_then(|_| read_trimmed(&dev_dir.join("..").join(attr)));
+    let raw = parent_val
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_trimmed(&dev_dir.join(attr)))
+        .unwrap_or_default();
+    sanitize_usb_label(&raw)
+}
+
+/// Pure testable USB tethering detector over a `class/net` directory.
+pub fn detect_usb_tether_in(sys_net_dir: &Path, iface: &str) -> Option<UsbTetherInfo> {
+    if iface.is_empty() || iface.contains('/') || iface.starts_with('.') {
+        return None;
+    }
+    let dev_dir = sys_net_dir.join(iface).join("device");
+    let driver_link = fs::read_link(dev_dir.join("driver")).ok()?;
+    let driver = driver_link.file_name()?.to_string_lossy().into_owned();
+    let product = read_usb_attr(&dev_dir, "product");
+
+    match driver.as_str() {
+        "ipheth" => Some(UsbTetherInfo {
+            kind: UsbTetherKind::IPhone,
+            product,
+        }),
+        "rndis_host" => Some(UsbTetherInfo {
+            kind: UsbTetherKind::Android,
+            product,
+        }),
+        "cdc_ether" | "cdc_ncm" | "cdc_mbim" | "qmi_wwan" => {
+            let manufacturer = read_usb_attr(&dev_dir, "manufacturer");
+            let combined = format!("{manufacturer} {product}").to_ascii_lowercase();
+            if combined.contains("iphone") || combined.contains("ipad") || combined.contains("apple") {
+                return Some(UsbTetherInfo {
+                    kind: UsbTetherKind::IPhone,
+                    product,
+                });
+            }
+            let is_usb_device = driver_link.to_string_lossy().contains("usb")
+                || fs::canonicalize(&dev_dir)
+                    .ok()
+                    .is_some_and(|p| p.to_string_lossy().contains("/usb"))
+                || fs::read_link(&dev_dir)
+                    .ok()
+                    .is_some_and(|p| p.to_string_lossy().contains("usb"))
+                || dev_dir.join("../idVendor").exists()
+                || dev_dir.join("idVendor").exists();
+            let looks_phone = [
+                "android",
+                "pixel",
+                "galaxy",
+                "phone",
+                "samsung",
+                "google",
+                "xiaomi",
+                "redmi",
+                "poco",
+                "oneplus",
+                "oppo",
+                "vivo",
+                "realme",
+                "motorola",
+                "huawei",
+                "honor",
+                "nothing",
+                "xperia",
+                "sony",
+                "fairphone",
+                "tether",
+                "hotspot",
+                "mobile",
+                "modem",
+                "wwan",
+                "cellular",
+            ]
+            .iter()
+            .any(|k| combined.contains(k));
+            let looks_lan_dock = [
+                "ethernet",
+                "gigabit",
+                "10/100",
+                "2.5g",
+                "lan",
+                "dock",
+                "hub",
+                "realtek",
+                "asix",
+                "belkin",
+                "tp-link",
+                "ugreen",
+                "anker",
+                "ax88",
+            ]
+            .iter()
+            .any(|k| combined.contains(k));
+            let always_cellular = matches!(driver.as_str(), "cdc_mbim" | "qmi_wwan");
+            if always_cellular || looks_phone || (is_usb_device && !looks_lan_dock) {
+                Some(UsbTetherInfo {
+                    kind: UsbTetherKind::Android,
+                    product,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detect full USB tethering info (`kind` + USB `product`) for `iface` via sysfs.
+pub fn detect_usb_tether(iface: &str) -> Option<UsbTetherInfo> {
+    let root = sysfs_root();
+    let sys_net_dir = if root.is_empty() {
+        PathBuf::from("/sys/class/net")
+    } else {
+        PathBuf::from(root).join("class/net")
+    };
+    detect_usb_tether_in(&sys_net_dir, iface)
+}
+
+/// Detect the USB tethering kind (`IPhone` / `Android`) for `iface` via sysfs.
+#[allow(dead_code)]
+pub fn detect_usb_tether_kind(iface: &str) -> Option<UsbTetherKind> {
+    detect_usb_tether(iface).map(|info| info.kind)
+}
+
+/// Fallback classification from NetworkManager's `Driver` string when sysfs isn't available.
+pub fn detect_usb_tether_from_driver(driver: &str) -> Option<UsbTetherInfo> {
+    match driver.trim() {
+        "ipheth" => Some(UsbTetherInfo {
+            kind: UsbTetherKind::IPhone,
+            product: String::new(),
+        }),
+        "rndis_host" => Some(UsbTetherInfo {
+            kind: UsbTetherKind::Android,
+            product: String::new(),
+        }),
+        _ => None,
+    }
+}
+
+/// Pure testable scan over a `bus/usb/devices` directory for an Apple iPhone (`05ac:12a*` / `05ac:129*`).
+pub fn detect_usb_iphone_in(usb_devices_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(usb_devices_dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(vendor) = read_trimmed(&p.join("idVendor")) else {
+            continue;
+        };
+        if !vendor.eq_ignore_ascii_case("05ac") {
+            continue;
+        }
+        let Some(product) = read_trimmed(&p.join("idProduct")) else {
+            continue;
+        };
+        let low = product.to_ascii_lowercase();
+        if low.starts_with("12a") || low.starts_with("129") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight zero-subprocess scan of `/sys/bus/usb/devices/*/idVendor` + `idProduct`
+/// to detect a plugged-in Apple iPhone (`05ac:12a*` or `05ac:129*`).
+pub fn detect_unpaired_usb_iphone() -> bool {
+    let root = sysfs_root();
+    let usb_dir = if root.is_empty() {
+        PathBuf::from("/sys/bus/usb/devices")
+    } else {
+        PathBuf::from(root).join("bus/usb/devices")
+    };
+    detect_usb_iphone_in(&usb_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn test_duration_text() {
@@ -365,5 +603,93 @@ mod tests {
         assert_eq!(duration_text(Some(3725.0)), "01:02:05");
         assert_eq!(duration_text(Some(90061.0)), "1 day 01:01:01");
         assert_eq!(duration_text(Some(172800.0)), "2 days 00:00:00");
+    }
+
+    #[test]
+    fn test_detect_usb_tether_ipheth_rndis_and_pci() {
+        let base = std::env::temp_dir().join(format!(
+            "nfua-usb-tether-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let sys_net = base.join("class/net");
+        let usb_parent_ip = base.join("devices/pci0/usb1/1-2");
+        let usb_iface_ip = usb_parent_ip.join("1-2:4.2");
+        fs::create_dir_all(&usb_iface_ip).unwrap();
+        fs::write(usb_parent_ip.join("product"), "iPhone\n").unwrap();
+        fs::write(usb_parent_ip.join("idVendor"), "05ac\n").unwrap();
+        symlink("../../../../../bus/usb/drivers/ipheth", usb_iface_ip.join("driver")).unwrap();
+        fs::create_dir_all(sys_net.join("enp0s20f0u2c4i2")).unwrap();
+        symlink(&usb_iface_ip, sys_net.join("enp0s20f0u2c4i2/device")).unwrap();
+
+        let usb_parent_and = base.join("devices/pci0/usb1/1-3");
+        let usb_iface_and = usb_parent_and.join("1-3:1.0");
+        fs::create_dir_all(&usb_iface_and).unwrap();
+        fs::write(
+            usb_parent_and.join("product"),
+            "  Pixel 9 Pro   \t\nWith Extra Long Product Name Over 32 Chars",
+        )
+        .unwrap();
+        symlink("../../../../../bus/usb/drivers/rndis_host", usb_iface_and.join("driver"))
+            .unwrap();
+        fs::create_dir_all(sys_net.join("usb0")).unwrap();
+        symlink(&usb_iface_and, sys_net.join("usb0/device")).unwrap();
+
+        // Normal PCI Ethernet (r8169 + igc) must return None
+        let pci_r8169 = base.join("devices/pci0/0000:04:00.0");
+        fs::create_dir_all(&pci_r8169).unwrap();
+        symlink("../../../bus/pci/drivers/r8169", pci_r8169.join("driver")).unwrap();
+        fs::create_dir_all(sys_net.join("enp4s0")).unwrap();
+        symlink(&pci_r8169, sys_net.join("enp4s0/device")).unwrap();
+
+        let pci_igc = base.join("devices/pci0/0000:05:00.0");
+        fs::create_dir_all(&pci_igc).unwrap();
+        symlink("../../../bus/pci/drivers/igc", pci_igc.join("driver")).unwrap();
+        fs::create_dir_all(sys_net.join("enp5s0")).unwrap();
+        symlink(&pci_igc, sys_net.join("enp5s0/device")).unwrap();
+
+        // USB-C Gigabit LAN dock using cdc_ncm must NOT be flagged as phone tether
+        let usb_dock = base.join("devices/pci0/usb1/1-4");
+        let usb_dock_if = usb_dock.join("1-4:1.0");
+        fs::create_dir_all(&usb_dock_if).unwrap();
+        fs::write(usb_dock.join("product"), "USB 10/100/1000 LAN").unwrap();
+        fs::write(usb_dock.join("manufacturer"), "Realtek").unwrap();
+        symlink("../../../../../bus/usb/drivers/cdc_ncm", usb_dock_if.join("driver")).unwrap();
+        fs::create_dir_all(sys_net.join("enx001122334455")).unwrap();
+        symlink(&usb_dock_if, sys_net.join("enx001122334455/device")).unwrap();
+
+        let ip = detect_usb_tether_in(&sys_net, "enp0s20f0u2c4i2").expect("ipheth detected");
+        assert_eq!(ip.kind, UsbTetherKind::IPhone);
+        assert_eq!(ip.kind.as_str(), "iphone");
+        assert_eq!(ip.product, "iPhone");
+        assert_eq!(ip.display_title(), "iPhone USB Tethering");
+
+        let and = detect_usb_tether_in(&sys_net, "usb0").expect("rndis_host detected");
+        assert_eq!(and.kind, UsbTetherKind::Android);
+        assert_eq!(and.kind.as_str(), "android");
+        assert!(and.product.starts_with("Pixel 9 Pro"));
+        assert!(and.product.chars().count() <= 32);
+
+        assert!(detect_usb_tether_in(&sys_net, "enp4s0").is_none());
+        assert!(detect_usb_tether_in(&sys_net, "enp5s0").is_none());
+        assert!(detect_usb_tether_in(&sys_net, "enx001122334455").is_none());
+        assert!(detect_usb_tether_in(&sys_net, "../bad").is_none());
+
+        // USB iPhone presence detection (05ac:12a8)
+        let usb_bus = base.join("bus/usb/devices");
+        let other_dev = usb_bus.join("1-1");
+        fs::create_dir_all(&other_dev).unwrap();
+        fs::write(other_dev.join("idVendor"), "046d\n").unwrap();
+        fs::write(other_dev.join("idProduct"), "c52b\n").unwrap();
+        assert!(!detect_usb_iphone_in(&usb_bus));
+
+        let iphone_dev = usb_bus.join("1-2");
+        fs::create_dir_all(&iphone_dev).unwrap();
+        fs::write(iphone_dev.join("idVendor"), "05ac\n").unwrap();
+        fs::write(iphone_dev.join("idProduct"), "12a8\n").unwrap();
+        assert!(detect_usb_iphone_in(&usb_bus));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

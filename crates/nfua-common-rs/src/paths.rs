@@ -5,11 +5,13 @@
 //! `<XDG_CONFIG_HOME>/nfua/shell/`.
 
 use std::env;
-use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Top-level folder under every XDG base directory.
@@ -68,27 +70,37 @@ pub fn in_test() -> bool {
             .unwrap_or(false)
 }
 
-/// Built-in automation env-var prefixes always enforced even if `/usr/share/nfua/automation.txt`
-/// is absent.
-const BUILTIN_AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY_", "AGY_"];
+fn read_small_regular(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a small regular file"));
+    }
+    let mut buf = Vec::new();
+    f.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds cap"));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 
-fn in_automation_with<I>(vars: I, extra_files: &[PathBuf]) -> bool
+pub(crate) fn in_automation_with<I>(vars: I, extra_files: &[PathBuf]) -> bool
 where
     I: IntoIterator<Item = (String, String)>,
 {
     let entries: Vec<(String, String)> = vars.into_iter().collect();
     if entries
         .iter()
-        .any(|(k, v)| k == "NFUA_AUTOMATION" && !v.is_empty() && v != "0")
+        .any(|(k, v)| crate::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes()))
     {
         return true;
     }
-    let mut prefixes: Vec<String> = BUILTIN_AUTOMATION_PREFIXES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut prefixes: Vec<String> = Vec::new();
     for cand in extra_files {
-        if let Ok(text) = fs::read_to_string(cand) {
+        if let Ok(text) = read_small_regular(cand, 64 * 1024) {
             for line in text.lines() {
                 let body = line.split('#').next().unwrap_or("").trim();
                 if let Some(rest) = body.strip_prefix("prefix ") {
@@ -98,7 +110,6 @@ where
                     }
                 }
             }
-            break;
         }
     }
     entries.iter().any(|(k, v)| {
@@ -106,9 +117,9 @@ where
     })
 }
 
-/// Returns true when started from an automated agent session (honouring `NFUA_AUTOMATION`,
-/// built-in prefixes `CLAUDE`, `ANTIGRAVITY_`, `AGY_`, and any extra prefixes from
-/// `$NFUA_AUTOMATION_FILE` or `/usr/share/nfua/automation.txt`).
+/// Returns true when started from an automated agent session (honouring `NFUA_AGENT_READONLY`,
+/// `NFUA_AUTOMATION`, the built-in hashed prefixes of [`crate::agent_gate`], and any extra
+/// prefixes from `$NFUA_AUTOMATION_FILE` or `/usr/share/nfua/automation.txt`).
 pub fn in_automation() -> bool {
     let mut candidates = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
@@ -137,37 +148,79 @@ fn ensure_private_dir(path: &Path, uid: u32) -> bool {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(_) => return false,
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(dir_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = dir_fd.metadata() else {
         return false;
     };
     if !meta.file_type().is_dir() || meta.uid() != uid {
         return false;
     }
     if (meta.permissions().mode() & 0o777) != 0o700
-        && fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_err()
+        && dir_fd.set_permissions(fs::Permissions::from_mode(0o700)).is_err()
     {
         return false;
     }
     verify_private_dir(path, uid)
 }
 
+fn create_mkdtemp_private(tag: &str, uid: u32) -> Option<PathBuf> {
+    let tmpl_str = format!("/tmp/nfua-{tag}-{uid}-XXXXXX");
+    let c_tmpl = CString::new(tmpl_str).ok()?;
+    let mut buf = c_tmpl.into_bytes_with_nul();
+    // SAFETY: `buf` is a NUL-terminated mutable path ending in six `X` bytes.
+    let ptr = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+    if ptr.is_null() {
+        return None;
+    }
+    buf.pop();
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&buf));
+    if verify_private_dir(&path, uid) {
+        Some(path)
+    } else {
+        let _ = fs::remove_dir(&path);
+        None
+    }
+}
+
 /// Create and verify a private `0700` fallback directory under `/tmp/nfua-<tag>-<uid>`
-/// owned by the current user (`libc::getuid()` / effective UID). Never trusts a symlink or
-/// another user's directory; falls back to a PID-scoped private directory if contested.
+/// owned by the current user (`libc::getuid()` / effective UID). Never returns an unverified
+/// directory, never trusts a symlink or another user's directory, and uses `mkdtemp(3)` when
+/// the deterministic path is contested.
 pub fn safe_tmp_dir(tag: &str) -> PathBuf {
+    let clean_tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_tag = if clean_tag.is_empty() {
+        "tmp"
+    } else {
+        clean_tag.as_str()
+    };
     let ruid = real_uid();
     let euid = effective_uid();
     let owner_uid = if euid != ruid { euid } else { ruid };
-    let primary = PathBuf::from(format!("/tmp/nfua-{tag}-{owner_uid}"));
+    let primary = PathBuf::from(format!("/tmp/nfua-{safe_tag}-{owner_uid}"));
     if ensure_private_dir(&primary, owner_uid) {
         return primary;
     }
-    let fallback = PathBuf::from(format!(
-        "/tmp/nfua-{tag}-{owner_uid}-{}",
-        std::process::id()
-    ));
-    let _ = ensure_private_dir(&fallback, owner_uid);
-    fallback
+    for _ in 0..8 {
+        if let Some(dir) = create_mkdtemp_private(safe_tag, owner_uid) {
+            return dir;
+        }
+    }
+    panic!("safe_tmp_dir: could not create a verified private directory in /tmp");
 }
 
 /// Current effective user home directory (`$HOME`, else private `/tmp/nfua-home-<uid>`).
@@ -201,12 +254,39 @@ pub fn xdg_base(kind: XdgKind) -> PathBuf {
     }
 }
 
-/// `$XDG_RUNTIME_DIR` if set and non-empty, else private `/tmp/nfua-runtime-<uid>`.
+fn is_sane_runtime_dir(path: &Path, uid: u32) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut normalized = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return false,
+            Component::Normal(s) => normalized.push(s.as_bytes()),
+        }
+    }
+    if matches!(
+        normalized.as_slice(),
+        [] | [b"tmp"] | [b"var", b"tmp"] | [b"dev", b"shm"]
+    ) {
+        return false;
+    }
+    verify_private_dir(path, uid)
+}
+
+/// `$XDG_RUNTIME_DIR` if set, safe, and passing [`verify_private_dir`], else private `/tmp/nfua-runtime-<uid>`.
 pub fn runtime_dir() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
+    let owner_uid = effective_uid();
+    if let Some(p) = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| safe_tmp_dir("runtime"))
+    {
+        if is_sane_runtime_dir(&p, owner_uid) {
+            return p;
+        }
+    }
+    safe_tmp_dir("runtime")
 }
 
 /// How the running NFUA binary was installed.
@@ -458,9 +538,51 @@ pub fn ensure_app_dir(kind: XdgKind, app: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Create a directory tree with `0700` permissions on newly created leaf.
+/// Create a private (`0700`) directory (creating missing parents with `0700`), refusing
+/// symlinks, non-directories, or foreign-owned directories, and explicitly enforcing mode
+/// `0700` even if the directory already existed with looser permissions.
 pub fn create_dir_0700(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    let target: PathBuf = path.components().collect();
+    if target.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty directory path",
+        ));
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlink directory",
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "path exists and is not a directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    if !ensure_private_dir(&target, effective_uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("could not ensure private 0700 directory: {}", target.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// `~/.config/nfua/<app>`.
@@ -715,5 +837,90 @@ mod tests {
         let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_runtime_dir_rejects_tmp_and_symlink_and_safe_tmp_dir_handles_contested() {
+        use std::os::unix::fs::symlink;
+
+        let uid = effective_uid();
+        assert!(!is_sane_runtime_dir(Path::new("/tmp"), uid));
+        assert!(!is_sane_runtime_dir(Path::new("/var/tmp"), uid));
+        assert!(!is_sane_runtime_dir(Path::new("/dev/shm"), uid));
+        assert!(!is_sane_runtime_dir(Path::new("relative/dir"), uid));
+        assert!(!is_sane_runtime_dir(Path::new("/tmp/../tmp"), uid));
+
+        let real_sub = env::temp_dir().join(format!("nfua-rt-real-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&real_sub);
+        fs::DirBuilder::new().mode(0o700).create(&real_sub).unwrap();
+        assert!(is_sane_runtime_dir(&real_sub, uid));
+        let sym_sub = env::temp_dir().join(format!("nfua-rt-sym-{}", std::process::id()));
+        let _ = fs::remove_file(&sym_sub);
+        symlink(&real_sub, &sym_sub).unwrap();
+        assert!(!is_sane_runtime_dir(&sym_sub, uid));
+        let _ = fs::remove_file(&sym_sub);
+        let _ = fs::remove_dir_all(&real_sub);
+
+        // If the primary deterministic `/tmp/nfua-<tag>-<uid>` path is pre-planted as a symlink,
+        // `safe_tmp_dir` falls back via `mkdtemp(3)` to a verified private directory.
+        let tag = format!("contested-{}", std::process::id());
+        let primary = PathBuf::from(format!("/tmp/nfua-{tag}-{uid}"));
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_file(&primary);
+        symlink("/tmp", &primary).unwrap();
+        let chosen = safe_tmp_dir(&tag);
+        assert_ne!(chosen, primary);
+        assert!(verify_private_dir(&chosen, uid));
+        let _ = fs::remove_file(&primary);
+        let _ = fs::remove_dir(&chosen);
+    }
+
+    #[test]
+    fn test_create_dir_0700_refuses_symlinks_and_tightens_existing_mode() {
+        use std::os::unix::fs::symlink;
+
+        let root = env::temp_dir().join(format!("nfua-cdir700-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Creates nested directories with 0700 leaf
+        let nested = root.join("a/b/c");
+        create_dir_0700(&nested).expect("create nested 0700");
+        assert_eq!(
+            fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Tightens an existing directory with looser 0755 permissions to 0700
+        let loose = root.join("loose");
+        fs::DirBuilder::new().mode(0o755).create(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        create_dir_0700(&loose).expect("tighten existing dir");
+        assert_eq!(
+            fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Refuses symlink to directory and leaves target untouched
+        let target = root.join("target");
+        fs::DirBuilder::new().mode(0o755).create(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(create_dir_0700(&link).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Refuses regular file
+        let reg = root.join("file");
+        fs::write(&reg, b"x").unwrap();
+        assert!(create_dir_0700(&reg).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

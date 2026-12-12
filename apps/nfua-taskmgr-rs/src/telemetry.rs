@@ -217,8 +217,11 @@ pub struct ProcEntry {
     pub user: String,
     pub status: String,
     pub is_app: bool,
+    pub is_kthread: bool,
     pub cpu_pct: f32,
     pub mem_kb: u64,
+    pub rss_anon_kb: u64,
+    pub rss_shmem_kb: u64,
     pub rss_kb: u64,
     pub vsize_kb: u64,
     pub disk_bps: f64,
@@ -226,6 +229,7 @@ pub struct ProcEntry {
     pub gpu_pct: f32,
     pub gpu_engine: String,
     pub power_score: f32,
+    pub power_trend_score: f32,
     pub threads: u32,
     pub nice: i32,
     pub start_ticks: u64,
@@ -247,6 +251,7 @@ pub struct ProcGroup {
     pub gpu_pct: f32,
     pub gpu_engine: String,
     pub power_score: f32,
+    pub power_trend_score: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -524,6 +529,9 @@ pub struct UserRow {
     pub groups: Vec<ProcGroup>,
 }
 
+type SessionUsersList = Vec<(u32, String, String)>;
+type DiskStatCounters = (u64, u64, u64, u64, u64, u64, u64);
+
 pub struct Telemetry {
     pub cpu_meta: CpuMeta,
     pub cpu_pct: f32,
@@ -574,17 +582,32 @@ pub struct Telemetry {
     pub services: Vec<ServiceItem>,
     pub app_history: HashMap<String, AppHistEntry>,
     pub app_history_since: String,
+    app_history_since_iso: String,
+    app_history_dirty: bool,
+    app_history_save_ticks: usize,
     pub record_app_history: bool,
     pub users: Vec<UserRow>,
 
     pub tick_phase: usize,
+    /// Set when a tray-only tick skipped the disk / network hot-plug rescan; the next full
+    /// sample (window shown) rescans at once instead of waiting for its 3-tick phase.
+    hotplug_rescan_owed: bool,
     nvml: Option<NvmlReader>,
+    /// NVML loader (`NvmlReader::try_open`); swapped in tests to prove when NVML is (not) opened.
+    nvml_open: fn() -> Option<NvmlReader>,
+    /// A tray-tick NVML open failed; do not retry (dlopen) every tick until the window is shown.
+    nvml_tray_open_failed: bool,
+    gpu_active: bool,
     drm: DrmScanner,
     uid_map: HashMap<u32, String>,
     desktop_reg: DesktopRegistry,
     prev_total_cpu: StatCpu,
     prev_core_cpu: Vec<StatCpu>,
-    prev_pid_ticks: HashMap<u32, (u64, u64)>, // (cpu_ticks, io_bytes)
+    prev_pid_ticks: HashMap<u32, (u64, u64, u64, u32)>, // (self_ticks, child_ticks, io_bytes, ppid)
+    prev_proc_uptime_ticks: Option<u64>,
+    last_proc_sample: Option<Instant>,
+    power_trend_ema: HashMap<String, f32>,
+    pid_power_trend_ema: HashMap<u32, f32>,
     last_sample: Instant,
     started_at: Instant,
     services_loaded: bool,
@@ -593,7 +616,7 @@ pub struct Telemetry {
     startup_loaded: bool,
     history_loaded: bool,
     session_users: Vec<(u32, String, String)>, // (uid, username, status) from loginctl
-    sessions_pending: Arc<Mutex<Option<Vec<(u32, String, String)>>>>,
+    sessions_pending: Arc<Mutex<Option<SessionUsersList>>>,
     sessions_in_flight: bool,
     sessions_at: Option<Instant>,
     saved_disk_names: HashMap<String, String>,
@@ -615,9 +638,8 @@ pub fn is_whole_disk(name: &str) -> bool {
         // nvme0n1 is whole; nvme0n1p1 is a partition
         return !name.contains('p') || name.rfind('p').unwrap_or(0) < name.find('n').unwrap_or(0);
     }
-    if name.starts_with("mmcblk") {
+    if let Some(tail) = name.strip_prefix("mmcblk") {
         // mmcblk0 is whole; mmcblk0p1, mmcblk0boot0, mmcblk0rpmb are not whole user disks
-        let tail = &name["mmcblk".len()..];
         return !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit());
     }
     !name.chars().last().is_some_and(|c| c.is_ascii_digit())
@@ -838,7 +860,12 @@ pub fn read_cpu_meta_at(sysroot: &Path) -> CpuMeta {
                     }
                 }
             } else if let Some(v) = ln.strip_prefix("flags") {
-                if v.contains(" svm") || v.contains(" vmx") {
+                if v.split(':')
+                    .nth(1)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .any(|f| f == "svm" || f == "vmx")
+                {
                     virt = true;
                 }
             }
@@ -894,10 +921,10 @@ pub fn read_cpu_meta_at(sysroot: &Path) -> CpuMeta {
         0.0
     };
 
-    let (l1, l2, l3) = read_cpu_caches_at(sysroot, cores);
+    let (l1, l2, l3) = read_cpu_caches_at(sysroot);
     CpuMeta {
         model,
-        base_ghz: if base_ghz > 0.1 { base_ghz } else { 3.5 },
+        base_ghz: if base_ghz > 0.1 { base_ghz } else { 0.0 },
         sockets,
         cores,
         logical,
@@ -935,17 +962,17 @@ fn parse_cache_kb(s: &str) -> u64 {
 fn fmt_cache_kb(kb: u64) -> String {
     if kb == 0 {
         "—".into()
-    } else if kb >= 1024 && kb % 1024 == 0 {
-        format!("{} MB", kb / 1024)
+    } else if kb >= 1024 && kb.is_multiple_of(1024) {
+        loc_units(format!("{} MB", kb / 1024))
     } else if kb >= 1024 {
-        format!("{:.1} MB", kb as f64 / 1024.0)
+        loc_units(format!("{:.1} MB", kb as f64 / 1024.0))
     } else {
-        format!("{kb} KB")
+        loc_units(format!("{kb} KB"))
     }
 }
 
 /// Deduplicate L1/L2/L3 caches by `(level, type, shared_cpu_list)` matching C++ `tab_perf.cpp:217`!
-fn read_cpu_caches_at(sysroot: &Path, cores: u32) -> (String, String, String) {
+fn read_cpu_caches_at(sysroot: &Path) -> (String, String, String) {
     let mut l1_kb = 0u64;
     let mut l2_kb = 0u64;
     let mut l3_kb = 0u64;
@@ -983,9 +1010,6 @@ fn read_cpu_caches_at(sysroot: &Path, cores: u32) -> (String, String, String) {
                 }
             }
         }
-    }
-    if l1_kb == 0 && cores > 0 {
-        l1_kb = cores as u64 * 64;
     }
     (fmt_cache_kb(l1_kb), fmt_cache_kb(l2_kb), fmt_cache_kb(l3_kb))
 }
@@ -1123,15 +1147,76 @@ pub fn calc_cpu_pcts(prev: StatCpu, cur: StatCpu) -> (f32, f32) {
     (total_pct, kernel_pct)
 }
 
+/// Exact partition-to-whole-disk check avoiding prefix collisions like `nvme0n1` vs `nvme0n10` or `sda` vs `sdaa`.
+pub fn is_partition_of(mdev: &str, dev: &str) -> bool {
+    if mdev == dev {
+        return true;
+    }
+    let Some(tail) = mdev.strip_prefix(dev) else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    if dev.starts_with("nvme") || dev.starts_with("mmcblk") || dev.starts_with("loop") {
+        if let Some(part) = tail.strip_prefix('p') {
+            return !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        }
+        return false;
+    }
+    tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Resolve a mounted block device (including `/dev/mapper/*`, `dm-*`, LVM/LUKS stacks, mdraid)
+/// down to all backing leaf block device names under `<sysroot>/sys/block/<name>/slaves/*`.
+fn resolve_backing_devs_at(sysroot: &Path, raw_dev: &str) -> HashSet<String> {
+    let mut leaves = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    // Canonicalize `/dev/mapper/...` or `/dev/disk/...` symlinks when possible under sysroot.
+    let mut start = raw_dev.trim_start_matches("/dev/").to_string();
+    if start.contains('/') {
+        let dev_path = sysroot.join("dev").join(&start);
+        if let Ok(canon) = fs::canonicalize(&dev_path) {
+            if let Some(bn) = canon.file_name().and_then(|s| s.to_str()) {
+                start = bn.to_string();
+            }
+        }
+    }
+    stack.push((start, 0usize));
+    let sys_block = sysroot.join("sys/block");
+    while let Some((cur, depth)) = stack.pop() {
+        if cur.is_empty() || depth > 16 || !visited.insert(cur.clone()) {
+            continue;
+        }
+        let slaves_dir = sys_block.join(&cur).join("slaves");
+        let mut found_slave = false;
+        if let Ok(rd) = fs::read_dir(&slaves_dir) {
+            for ent in rd.flatten() {
+                let sname = ent.file_name().to_string_lossy().into_owned();
+                if !sname.is_empty() {
+                    found_slave = true;
+                    stack.push((sname, depth + 1));
+                }
+            }
+        }
+        if !found_slave {
+            leaves.insert(cur);
+        }
+    }
+    leaves
+}
+
 pub fn discover_disks_at(sysroot: &Path) -> Vec<DiskInfo> {
     // Map partition device -> mount point from /proc/mounts (pure procfs read, NEVER calls statvfs!)
-    let mut mounts: Vec<(String, String)> = Vec::new();
+    let mut mounts: Vec<(String, String, HashSet<String>)> = Vec::new();
     if let Ok(raw) = fs::read_to_string(sysroot.join("proc/mounts")) {
         for ln in raw.lines() {
             let p: Vec<&str> = ln.split_whitespace().collect();
             if p.len() >= 2 && p[0].starts_with("/dev/") {
                 let dev = p[0].trim_start_matches("/dev/").to_string();
-                mounts.push((dev, p[1].to_string()));
+                let backing = resolve_backing_devs_at(sysroot, p[0]);
+                mounts.push((dev, p[1].to_string(), backing));
             }
         }
     }
@@ -1159,11 +1244,14 @@ pub fn discover_disks_at(sysroot: &Path) -> Vec<DiskInfo> {
         }
     }
     devs.sort();
-    // Put system disk (the one hosting `/`) FIRST as Disk 0 (C:)!
+    // Put system disk (the one hosting `/`, including via LVM/LUKS dm-slaves) FIRST as Disk 0 (C:)!
+    let mount_matches_disk = |mdev: &str, backing: &HashSet<String>, d: &str| -> bool {
+        is_partition_of(mdev, d) || backing.iter().any(|b| is_partition_of(b, d))
+    };
     let is_dev_hosting_root = |d: &str| {
         mounts
             .iter()
-            .any(|(mdev, mp)| mp == "/" && (mdev == d || mdev.starts_with(d)))
+            .any(|(mdev, mp, backing)| mp == "/" && mount_matches_disk(mdev, backing, d))
     };
     devs.sort_by(|a, b| is_dev_hosting_root(b).cmp(&is_dev_hosting_root(a)).then_with(|| a.cmp(b)));
 
@@ -1229,8 +1317,8 @@ pub fn discover_disks_at(sysroot: &Path) -> Vec<DiskInfo> {
         let mut mp = String::new();
         let mut dev_mounts: Vec<String> = Vec::new();
         let mut fs_lbl = String::new();
-        for (mdev, mpath) in &mounts {
-            if mdev == &dev || mdev.starts_with(&dev) {
+        for (mdev, mpath, backing) in &mounts {
+            if mount_matches_disk(mdev, backing, &dev) {
                 let clean_mp = mpath.replace("\\040", " ");
                 if !dev_mounts.contains(&clean_mp) {
                     dev_mounts.push(clean_mp.clone());
@@ -1247,7 +1335,7 @@ pub fn discover_disks_at(sysroot: &Path) -> Vec<DiskInfo> {
         }
         if fs_lbl.is_empty() {
             for (ldev, l) in &labels {
-                if ldev == &dev || ldev.starts_with(&dev) {
+                if is_partition_of(ldev, &dev) {
                     fs_lbl = l.clone();
                     break;
                 }
@@ -1318,24 +1406,73 @@ fn discover_disks() -> Vec<DiskInfo> {
     discover_disks_at(Path::new("/"))
 }
 
-fn read_wifi_signals_at(sysroot: &Path) -> HashMap<String, i32> {
-    let mut map = HashMap::new();
-    if let Ok(raw) = fs::read_to_string(sysroot.join("proc/net/wireless")) {
-        for ln in raw.lines().skip(2) {
-            if let Some((iface, rest)) = ln.split_once(':') {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if let Some(sig_s) = parts.get(2) {
-                    if let Ok(v) = sig_s.trim_end_matches('.').parse::<f32>() {
-                        let dbm = if v > 0.0 { (v as i32) - 256 } else { v as i32 };
-                        if (-120..=-10).contains(&dbm) {
-                            map.insert(iface.trim().to_string(), dbm);
-                        }
-                    }
-                }
-            }
+fn read_wifi_signals_at(_sysroot: &Path) -> HashMap<String, i32> {
+    // Do NOT read `/proc/net/wireless`: Linux emits WEXT deprecation warnings into dmesg on Wi-Fi 6/7 drivers.
+    // Signal strength is optional (`render.rs` omits it cleanly when `None`), while sysfs `operstate`/`speed` remains active.
+    HashMap::new()
+}
+
+fn is_nvidia_sample(g: &GpuSample) -> bool {
+    crate::nvml::is_nvidia_driver(&g.driver) || g.is_nvml
+}
+
+/// Tray-tick NVML policy: NVML may stay loaded (and be polled) while hidden only when an NVIDIA
+/// card is the awake primary display GPU (`boot_vga`) and no NVIDIA card is runtime-suspended.
+/// A hybrid laptop's NVIDIA dGPU is never `boot_vga`, so on Optimus this is always false and NVML
+/// is never opened from the tray: it cannot wake the dGPU or hold it out of D3.
+pub(crate) fn nvml_tray_safe(cards: &[GpuSample]) -> bool {
+    cards.iter().any(|c| is_nvidia_sample(c) && c.boot_vga && !c.asleep)
+        && !cards.iter().any(|c| is_nvidia_sample(c) && c.asleep)
+}
+
+/// Empty sample for a GPU the tray tick did not poll: identity only, all metrics zero.
+fn tray_placeholder(s: &GpuSample) -> GpuSample {
+    GpuSample {
+        available: s.available,
+        index: s.index,
+        id: s.id.clone(),
+        slot: s.slot.clone(),
+        name: s.name.clone(),
+        driver: s.driver.clone(),
+        is_nvml: s.is_nvml,
+        is_igpu: s.is_igpu,
+        video_unsplit: s.video_unsplit,
+        asleep: s.asleep,
+        boot_vga: s.boot_vga,
+        ..Default::default()
+    }
+}
+
+/// True when `<sysroot>/sys/class/drm/card*` has at least one NVIDIA card whose kernel runtime PM
+/// state is literally `"active"`. Calling `nvmlInit` when all NVIDIA cards are `"suspended"` wakes an
+/// Optimus/hybrid dGPU unnecessarily.
+pub(crate) fn nvidia_drm_active_at(sysroot: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(sysroot.join("sys/class/drm")) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(fname) = name.to_str() else { continue };
+        if !crate::nvml::is_card_entry(fname) {
+            continue;
+        }
+        let dev = ent.path().join("device");
+        let vendor = crate::nvml::parse_hex_u32(
+            &fs::read_to_string(dev.join("vendor")).unwrap_or_default(),
+        );
+        let is_nvidia_drv = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(crate::nvml::is_nvidia_driver))
+            .unwrap_or(false);
+        if vendor != 0x10de && !is_nvidia_drv {
+            continue;
+        }
+        let rt = fs::read_to_string(dev.join("power/runtime_status")).unwrap_or_default();
+        if rt.trim() == "active" {
+            return true;
         }
     }
-    map
+    false
 }
 
 fn read_iface_ipv4(iface: &str) -> String {
@@ -1364,6 +1501,42 @@ fn read_iface_ipv4(iface: &str) -> String {
     }
 }
 
+/// Parse Wi-Fi link bitrate in Mbps from `iw dev <iface> link` output (e.g. `tx bitrate: 866.7 MBit/s`).
+pub fn parse_iw_link_mbps(raw: &str) -> Option<u32> {
+    let mut best: Option<f64> = None;
+    for ln in raw.lines() {
+        let t = ln.trim();
+        let rest = t
+            .strip_prefix("tx bitrate:")
+            .or_else(|| t.strip_prefix("rx bitrate:"));
+        if let Some(v) = rest {
+            let mut it = v.split_whitespace();
+            if let Some(num) = it.next().and_then(|s| s.parse::<f64>().ok()) {
+                let unit = it.next().unwrap_or("");
+                let mbps = if unit.eq_ignore_ascii_case("GBit/s") {
+                    num * 1000.0
+                } else if unit.eq_ignore_ascii_case("KBit/s") {
+                    num / 1000.0
+                } else {
+                    num
+                };
+                if mbps > 0.0 {
+                    best = Some(best.map_or(mbps, |b| b.max(mbps)));
+                }
+            }
+        }
+    }
+    best.map(|m| m.round().max(1.0) as u32)
+}
+
+fn probe_wifi_link_mbps(iface: &str) -> Option<u32> {
+    let out = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_iw_link_mbps(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn discover_nets_at(sysroot: &Path) -> Vec<NetInfo> {
     let mut out = Vec::new();
     let net_dir = sysroot.join("sys/class/net");
@@ -1375,7 +1548,9 @@ pub fn discover_nets_at(sysroot: &Path) -> Vec<NetInfo> {
     names.sort();
     let wifi_signals = read_wifi_signals_at(sysroot);
 
-    let mut cat_counts: HashMap<String, usize> = HashMap::new();
+    // Collect candidates first and put active interfaces BEFORE inactive ones so an unplugged
+    // alphabetically earlier NIC (`enp3s0` down) never steals `"Ethernet"` from live `enp42s0`.
+    let mut candidates: Vec<(String, PathBuf, bool, bool)> = Vec::new();
     for iface in names {
         if iface == "lo"
             || iface.starts_with("docker")
@@ -1395,9 +1570,15 @@ pub fn discover_nets_at(sysroot: &Path) -> Vec<NetInfo> {
             || iface.starts_with("tun")
             || iface.starts_with("tap")
             || iface.starts_with("tailscale");
-        // Keep active interfaces (`up`, or `unknown` for live VPN tunnels); keep first fallback if none are up
         let is_active = oper_t == "up" || (is_vpn && oper_t == "unknown");
-        if !is_active && !out.is_empty() {
+        candidates.push((iface, p, is_active, is_vpn));
+    }
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let any_active = candidates.iter().any(|c| c.2);
+
+    let mut cat_counts: HashMap<String, usize> = HashMap::new();
+    for (iface, p, is_active, is_vpn) in candidates {
+        if !is_active && (any_active || !out.is_empty()) {
             continue;
         }
         let uevent = fs::read_to_string(p.join("uevent")).unwrap_or_default();
@@ -1420,11 +1601,16 @@ pub fn discover_nets_at(sysroot: &Path) -> Vec<NetInfo> {
             ("Ethernet", "Ethernet")
         };
 
-        let speed = fs::read_to_string(p.join("speed"))
+        let mut speed = fs::read_to_string(p.join("speed"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(0) as u32;
+        if speed == 0 && is_wifi && is_active && sysroot == Path::new("/") {
+            if let Some(wmbps) = probe_wifi_link_mbps(&iface) {
+                speed = wmbps;
+            }
+        }
         let cnt = cat_counts.entry(category.to_string()).or_insert(0);
         *cnt += 1;
         let label = if *cnt > 1 {
@@ -1530,16 +1716,27 @@ impl Telemetry {
             services: Vec::new(),
             app_history: HashMap::new(),
             app_history_since: String::new(),
+            app_history_since_iso: String::new(),
+            app_history_dirty: false,
+            app_history_save_ticks: 0,
             record_app_history: true,
             users: Vec::new(),
             tick_phase: 0,
+            hotplug_rescan_owed: false,
             nvml: None,
+            nvml_open: NvmlReader::try_open,
+            nvml_tray_open_failed: false,
+            gpu_active: false,
             drm,
             uid_map,
             desktop_reg: DesktopRegistry::default(),
             prev_total_cpu: tot,
             prev_core_cpu: cores,
             prev_pid_ticks: HashMap::new(),
+            prev_proc_uptime_ticks: None,
+            last_proc_sample: None,
+            power_trend_ema: HashMap::new(),
+            pid_power_trend_ema: HashMap::new(),
             last_sample: started_at,
             started_at,
             services_loaded: false,
@@ -1568,6 +1765,20 @@ impl Telemetry {
 
     pub fn primary_gpu(&self) -> Option<&GpuState> {
         self.gpus.iter().find(|g| g.sample.available).or_else(|| self.gpus.first())
+    }
+
+    pub fn is_gpu_active(&self) -> bool {
+        self.gpu_active
+    }
+
+    /// Peak GPU utilization across ALL awake GPUs (3D, Video Encode, Video Decode).
+    pub fn total_gpu_pct(&self) -> u32 {
+        self.gpus
+            .iter()
+            .filter(|g| g.sample.available && !g.sample.asleep)
+            .map(|g| g.sample.util_3d.max(g.sample.util_enc).max(g.sample.util_dec))
+            .fold(0.0f32, f32::max)
+            .round() as u32
     }
 
     pub fn apply_disk_names(&mut self, names: &HashMap<String, String>) {
@@ -1685,35 +1896,11 @@ impl Telemetry {
             .spawn(move || {
                 let mut found: Vec<(u32, String, String)> = Vec::new();
                 if let Ok(out) = Command::new("loginctl")
-                    .args(["list-sessions", "--output=json", "--no-pager"])
+                    .args(["list-sessions", "--json=short", "--no-pager"])
                     .output()
                 {
                     if out.status.success() {
-                        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(&out.stdout) {
-                            for v in arr {
-                                let cls = v.get("class").and_then(|x| x.as_str()).unwrap_or("");
-                                if !cls.is_empty() && cls != "user" {
-                                    continue;
-                                }
-                                let uid = v.get("uid").and_then(|x| x.as_u64()).unwrap_or(u64::MAX) as u32;
-                                let user = v.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                if user.is_empty() || uid == u32::MAX {
-                                    continue;
-                                }
-                                let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
-                                let idle = v.get("idle").and_then(|x| x.as_bool()).unwrap_or(false);
-                                let status = if state == "closing" {
-                                    "Signing out".to_string()
-                                } else if idle {
-                                    "Idle".to_string()
-                                } else {
-                                    "Active".to_string()
-                                };
-                                if !found.iter().any(|(u, _, _)| *u == uid) {
-                                    found.push((uid, user, status));
-                                }
-                            }
-                        }
+                        found = parse_loginctl_sessions_json(&out.stdout);
                     }
                 }
                 if let Ok(mut g) = slot.lock() {
@@ -1739,20 +1926,37 @@ impl Telemetry {
         self.load_app_history_from_disk();
     }
 
-    pub fn load_app_history_from_disk(&mut self) {
-        self.history_loaded = true;
-        let path = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Data)
+    fn app_history_path() -> PathBuf {
+        nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Data)
             .join("nfua")
             .join("taskmgr")
-            .join("apphistory.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
+            .join("apphistory.json")
+    }
+
+    pub fn load_app_history_from_disk(&mut self) {
+        self.load_app_history_from_path(&Self::app_history_path());
+    }
+
+    pub fn load_app_history_from_path(&mut self, path: &Path) {
+        self.history_loaded = true;
+        let Ok(raw) = fs::read_to_string(path) else {
+            if self.app_history_since_iso.is_empty() {
+                let iso = now_iso_local();
+                self.app_history_since_iso = iso.clone();
+                self.app_history_since = format_iso_since(&iso);
+            }
             return;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return;
         };
-        if let Some(since_iso) = val.get("since").and_then(|v| v.as_str()) {
+        if let Some(since_iso) = val.get("since").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            self.app_history_since_iso = since_iso.to_string();
             self.app_history_since = format_iso_since(since_iso);
+        } else if self.app_history_since_iso.is_empty() {
+            let iso = now_iso_local();
+            self.app_history_since_iso = iso.clone();
+            self.app_history_since = format_iso_since(&iso);
         }
         if let Some(arr) = val.get("apps").and_then(|v| v.as_array()) {
             for item in arr {
@@ -1785,21 +1989,74 @@ impl Telemetry {
         }
     }
 
+    pub fn save_app_history_to_disk(&mut self) {
+        if !self.app_history_dirty {
+            return;
+        }
+        let path = Self::app_history_path();
+        if std::env::var("NFUA_TASKMGR_AUTOMATION").is_ok() || user_write_blocked(&path) {
+            return;
+        }
+        if self.save_app_history_to_path(&path).is_ok() {
+            self.app_history_dirty = false;
+        }
+    }
+
+    pub fn save_app_history_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(par) = path.parent() {
+            fs::create_dir_all(par)?;
+        }
+        let since = if self.app_history_since_iso.is_empty() {
+            now_iso_local()
+        } else {
+            self.app_history_since_iso.clone()
+        };
+        let mut apps: Vec<serde_json::Value> = self
+            .app_history
+            .iter()
+            .filter(|(_, r)| r.cpu_secs >= 0.5 || r.net_bytes >= 1024.0 || r.gpu_secs >= 0.5)
+            .map(|(k, r)| {
+                serde_json::json!({
+                    "key": k,
+                    "name": r.name,
+                    "icon": r.icon,
+                    "cpu": r.cpu_secs,
+                    "net": r.net_bytes,
+                    "gpu": r.gpu_secs,
+                    "seen": r.last_seen,
+                })
+            })
+            .collect();
+        apps.sort_by(|a, b| {
+            let ka = a.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let kb = b.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            ka.cmp(kb)
+        });
+        let doc = serde_json::json!({
+            "since": since,
+            "apps": apps,
+        });
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, doc.to_string())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     pub fn clear_app_history(&mut self) {
         self.app_history.clear();
-        self.app_history_since = "just now".into();
-        let path = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Data)
-            .join("nfua")
-            .join("taskmgr")
-            .join("apphistory.json");
+        let iso = now_iso_local();
+        self.app_history_since_iso = iso.clone();
+        self.app_history_since = format_iso_since(&iso);
+        self.app_history_dirty = false;
+        let path = Self::app_history_path();
         if std::env::var("NFUA_TASKMGR_AUTOMATION").is_err() && !user_write_blocked(&path) {
-            let empty = serde_json::json!({"since": "", "apps": []});
-            let _ = fs::write(path, empty.to_string());
+            let _ = self.save_app_history_to_path(&path);
         }
     }
 
     /// Release heavyweight UI-only process/service tables when hidden to minimize resident RSS!
     pub fn release_hidden_caches(&mut self) {
+        self.save_app_history_to_disk();
         self.procs.clear();
         self.procs.shrink_to_fit();
         self.groups.clear();
@@ -1812,21 +2069,52 @@ impl Telemetry {
         self.startup_loaded = false;
         self.users.clear();
         self.users.shrink_to_fit();
+        self.prev_pid_ticks.clear();
+        self.prev_pid_ticks.shrink_to_fit();
+        self.prev_proc_uptime_ticks = None;
+        self.last_proc_sample = None;
+        for g in &mut self.gpus {
+            g.sample.util_3d = 0.0;
+        }
     }
 
     /// Enable or unload lazy NVML library (unloading when hidden keeps tray RSS `<= 5 MB`!).
+    /// Never initializes NVML unless at least one NVIDIA DRM card reports `runtime_status == "active"`,
+    /// so opening Task Manager does not wake a runtime-suspended Optimus dGPU unnecessarily.
+    ///
+    /// On hide NVML is kept only when [`nvml_tray_safe`] holds (an awake NVIDIA primary display
+    /// GPU, no suspended NVIDIA card), so the tray keeps that GPU's history continuous. Every tray
+    /// tick re-checks the policy against live `runtime_status` and drops NVML when it fails.
     pub fn set_gpu_active(&mut self, active: bool) {
+        self.gpu_active = active;
         if active {
-            if self.nvml.is_none() {
-                self.nvml = NvmlReader::try_open();
+            self.nvml_tray_open_failed = false;
+            if self.nvml.is_none() && nvidia_drm_active_at(&self.drm.sysroot) {
+                self.nvml = (self.nvml_open)();
             }
         } else if self.nvml.is_some() {
-            self.nvml = None;
-            nfua_common_rs::shm_surface::trim_heap();
+            let samples: Vec<GpuSample> = self.gpus.iter().map(|g| g.sample.clone()).collect();
+            if !nvml_tray_safe(&samples) {
+                self.nvml = None;
+                nfua_common_rs::shm_surface::trim_heap();
+            }
         }
     }
 
     pub fn sample_sys(&mut self, include_procs: bool, app_pids: Option<&HashSet<u32>>) {
+        self.sample_inner(include_procs, app_pids, false);
+    }
+
+    /// Tray-only tick while the window is hidden or minimized: feeds the CPU / memory / disk /
+    /// network / GPU history rings and the tray meter, but skips the per-process `/proc/<pid>`
+    /// scan, the per-core `cpufreq` reads, the temperature and Wi-Fi signal reads and the
+    /// hot-plug rescan (owed to the next full [`Self::sample_sys`], which runs as soon as the
+    /// window is shown again).
+    pub fn sample_tray(&mut self) {
+        self.sample_inner(false, None, true);
+    }
+
+    fn sample_inner(&mut self, include_procs: bool, app_pids: Option<&HashSet<u32>>, light: bool) {
         self.poll_async_results();
         let now = Instant::now();
         let dt = now.duration_since(self.last_sample).as_secs_f64().clamp(0.1, 10.0);
@@ -1834,7 +2122,10 @@ impl Telemetry {
         self.tick_phase = self.tick_phase.wrapping_add(1);
 
         // Periodic live hot-plug / hot-unplug check for USB flash drives & network adapters (pure sysfs, zero statvfs!)
-        if self.tick_phase > 1 && self.tick_phase % 3 == 0 {
+        let rescan_phase = self.tick_phase > 1 && self.tick_phase.is_multiple_of(3);
+        if light {
+            self.hotplug_rescan_owed |= rescan_phase;
+        } else if std::mem::take(&mut self.hotplug_rescan_owed) | rescan_phase {
             let fresh_disks = discover_disks();
             self.reconcile_disks(fresh_disks);
             let fresh_nets = discover_nets();
@@ -1871,58 +2162,61 @@ impl Telemetry {
         self.prev_core_cpu = cores;
 
         // Per-core clock GHz (utilization-weighted headline + P/E averages on hybrid CPUs!)
-        let mut khz_sum = 0.0f64;
-        let mut khz_cnt = 0u32;
-        let mut w_sum = 0.0f64;
-        let mut wf_sum = 0.0f64;
-        let mut p_sum = 0.0f64;
-        let mut p_cnt = 0u32;
-        let mut p_max = 0.0f64;
-        let mut e_sum = 0.0f64;
-        let mut e_cnt = 0u32;
-        let mut e_max = 0.0f64;
-        let n_cpu_scan = (self.cpu_meta.logical as usize).min(128);
-        for c in 0..n_cpu_scan {
-            if let Ok(s) = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_cur_freq")) {
-                if let Ok(khz) = s.trim().parse::<u64>() {
-                    if khz > 0 {
-                        let ghz = khz as f64 / 1_000_000.0;
-                        khz_sum += ghz;
-                        khz_cnt += 1;
-                        let w = core_busy_vec.get(c).copied().unwrap_or(0.0) as f64;
-                        if w > 0.0 {
-                            w_sum += w;
-                            wf_sum += w * ghz;
-                        }
-                        match self.cpu_meta.core_kinds.get(c).copied().unwrap_or(CpuKind::Standard) {
-                            CpuKind::Performance => {
-                                p_sum += ghz;
-                                p_cnt += 1;
-                                p_max = p_max.max(ghz);
+        // Only shown in the window: a tray-only tick keeps the last values.
+        if !light {
+            let mut khz_sum = 0.0f64;
+            let mut khz_cnt = 0u32;
+            let mut w_sum = 0.0f64;
+            let mut wf_sum = 0.0f64;
+            let mut p_sum = 0.0f64;
+            let mut p_cnt = 0u32;
+            let mut p_max = 0.0f64;
+            let mut e_sum = 0.0f64;
+            let mut e_cnt = 0u32;
+            let mut e_max = 0.0f64;
+            let n_cpu_scan = (self.cpu_meta.logical as usize).min(128);
+            for c in 0..n_cpu_scan {
+                if let Ok(s) = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_cur_freq")) {
+                    if let Ok(khz) = s.trim().parse::<u64>() {
+                        if khz > 0 {
+                            let ghz = khz as f64 / 1_000_000.0;
+                            khz_sum += ghz;
+                            khz_cnt += 1;
+                            let w = core_busy_vec.get(c).copied().unwrap_or(0.0) as f64;
+                            if w > 0.0 {
+                                w_sum += w;
+                                wf_sum += w * ghz;
                             }
-                            CpuKind::Efficiency => {
-                                e_sum += ghz;
-                                e_cnt += 1;
-                                e_max = e_max.max(ghz);
+                            match self.cpu_meta.core_kinds.get(c).copied().unwrap_or(CpuKind::Standard) {
+                                CpuKind::Performance => {
+                                    p_sum += ghz;
+                                    p_cnt += 1;
+                                    p_max = p_max.max(ghz);
+                                }
+                                CpuKind::Efficiency => {
+                                    e_sum += ghz;
+                                    e_cnt += 1;
+                                    e_max = e_max.max(ghz);
+                                }
+                                CpuKind::Standard => {}
                             }
-                            CpuKind::Standard => {}
                         }
                     }
                 }
             }
+            self.cpu_p_ghz = if p_cnt > 0 { (p_sum / p_cnt as f64) as f32 } else { 0.0 };
+            self.cpu_e_ghz = if e_cnt > 0 { (e_sum / e_cnt as f64) as f32 } else { 0.0 };
+            self.cpu_ghz = if w_sum > 0.0 {
+                (wf_sum / w_sum) as f32
+            } else if self.cpu_meta.is_hybrid && (p_max > 0.0 || e_max > 0.0) {
+                p_max.max(e_max) as f32
+            } else if khz_cnt > 0 {
+                (khz_sum / khz_cnt as f64) as f32
+            } else {
+                self.cpu_meta.base_ghz
+            };
         }
-        self.cpu_p_ghz = if p_cnt > 0 { (p_sum / p_cnt as f64) as f32 } else { 0.0 };
-        self.cpu_e_ghz = if e_cnt > 0 { (e_sum / e_cnt as f64) as f32 } else { 0.0 };
-        self.cpu_ghz = if w_sum > 0.0 {
-            (wf_sum / w_sum) as f32
-        } else if self.cpu_meta.is_hybrid && (p_max > 0.0 || e_max > 0.0) {
-            p_max.max(e_max) as f32
-        } else if khz_cnt > 0 {
-            (khz_sum / khz_cnt as f64) as f32
-        } else {
-            self.cpu_meta.base_ghz
-        };
-        if self.tick_phase % 2 == 0 {
+        if !light && self.tick_phase.is_multiple_of(2) {
             self.cpu_temp_c = read_cpu_temp();
         }
 
@@ -1979,8 +2273,24 @@ impl Telemetry {
             self.mem_dirty_kb = dirty;
             self.mem_writeback_kb = writeback;
             self.mem_shmem_kb = shmem;
-            self.mem_used_kb = self.mem_total_kb.saturating_sub(self.mem_avail_kb);
-            self.mem_cached_kb = buffers + cached + srecl;
+            // Match `In use` (Windows Task Manager / `free -h` used: excludes reclaimable
+            // page cache & buffers while keeping Shmem) so sidebar, graph, and `In use` agree.
+            self.mem_used_kb = self.mem_composition_kb().0;
+            // Exclude Shmem from Cached so Shmem is never double-counted with `In use`.
+            self.mem_cached_kb = buffers
+                .saturating_add(cached)
+                .saturating_add(srecl)
+                .saturating_sub(shmem);
+            let overcommit_mode = fs::read_to_string("/proc/sys/vm/overcommit_memory")
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(0);
+            self.mem_commit_limit_kb = effective_commit_limit_kb(
+                self.mem_total_kb,
+                self.swap_total_kb,
+                self.mem_commit_limit_kb,
+                overcommit_mode,
+            );
             self.swap_used_kb = self.swap_total_kb.saturating_sub(swap_free);
             let mpct = if self.mem_total_kb > 0 {
                 (self.mem_used_kb as f32 / self.mem_total_kb as f32) * 100.0
@@ -2003,7 +2313,7 @@ impl Telemetry {
         if let Ok(raw) = fs::read_to_string("/proc/diskstats") {
             // Fields after dev name:
             // p[3]=rd_ios, p[5]=rd_sec, p[6]=rd_ms, p[7]=wr_ios, p[9]=wr_sec, p[10]=wr_ms, p[12]=io_ms
-            let mut map: HashMap<&str, (u64, u64, u64, u64, u64, u64, u64)> = HashMap::new();
+            let mut map: HashMap<&str, DiskStatCounters> = HashMap::new();
             for ln in raw.lines() {
                 let p: Vec<&str> = ln.split_whitespace().collect();
                 if p.len() >= 14 {
@@ -2069,7 +2379,7 @@ impl Telemetry {
                 n.tx_hist.push((n.tx_bps * 8.0 / 1000.0) as f32); // Kbps
             }
         }
-        if self.nets.iter().any(|n| n.is_wifi) {
+        if !light && self.nets.iter().any(|n| n.is_wifi) {
             let wifi_sigs = read_wifi_signals_at(Path::new("/"));
             for n in &mut self.nets {
                 if n.is_wifi {
@@ -2078,23 +2388,52 @@ impl Telemetry {
             }
         }
 
-        // 5. Multi-GPU (DRM amdgpu/i915/xe + NVML when visible, zero waking sleeping dGPUs!)
+        // 5. Multi-GPU (DRM amdgpu/i915/xe + NVML). Every GPU gets exactly one sample per tick,
+        // hidden or not, so its 30-minute rings stay time-aligned with CPU / Memory / Disk / Net.
         let now_sec = self.started_at.elapsed().as_secs_f64();
-        let drm_cards = self.drm.sample_drm_cards(now_sec, include_procs, self.mem_total_kb);
-        let any_nv_asleep = drm_cards.iter().any(|c| c.driver == "nvidia" && c.asleep);
-        let nvml_devs = if !any_nv_asleep {
-            if let Some(ref mut nv) = self.nvml {
-                nv.sample_all(include_procs)
+        let merged_gpus = if light {
+            // Tray tick: only the awake primary display GPU is really polled (no fdinfo, no
+            // per-PID NVML). Suspended or non-primary cards (Radeon 8670M, Optimus dGPU) get an
+            // empty placeholder from `runtime_status` alone, so they still reach and stay in D3.
+            let drm_cards = self.drm.sample_drm_cards_tray(now_sec, self.mem_total_kb);
+            let nv_ok = nvml_tray_safe(&drm_cards);
+            if !nv_ok {
+                self.nvml_tray_open_failed = false;
+                if self.nvml.take().is_some() {
+                    nfua_common_rs::shm_surface::trim_heap();
+                }
+            } else if self.nvml.is_none() && !self.nvml_tray_open_failed {
+                self.nvml = (self.nvml_open)();
+                self.nvml_tray_open_failed = self.nvml.is_none();
+            }
+            let nvml_devs = match (nv_ok, self.nvml.as_mut()) {
+                (true, Some(nv)) => nv.sample_all(false),
+                _ => Vec::new(),
+            };
+            merge_gpus(drm_cards, nvml_devs)
+        } else {
+            let drm_cards = self.drm.sample_drm_cards(now_sec, include_procs, self.mem_total_kb);
+            let any_nv_drm = drm_cards.iter().any(|c| crate::nvml::is_nvidia_driver(&c.driver));
+            let any_nv_awake = drm_cards.iter().any(|c| crate::nvml::is_nvidia_driver(&c.driver) && !c.asleep);
+            if self.gpu_active && any_nv_awake && self.nvml.is_none() {
+                self.nvml = (self.nvml_open)();
+            } else if any_nv_drm && !any_nv_awake && self.nvml.is_some() {
+                self.nvml = None;
+            }
+            let nvml_devs = if any_nv_awake || !any_nv_drm {
+                if let Some(ref mut nv) = self.nvml {
+                    nv.sample_all(include_procs)
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
+            };
+            merge_gpus(drm_cards, nvml_devs)
         };
-        let merged_gpus = merge_gpus(drm_cards, nvml_devs);
         let mut old_gpus: Vec<GpuState> = std::mem::take(&mut self.gpus);
-        let mut next_gpus = Vec::with_capacity(merged_gpus.len());
-        for sample in merged_gpus {
+        let mut next_gpus = Vec::with_capacity(merged_gpus.len().max(old_gpus.len()));
+        for mut sample in merged_gpus {
             let match_pos = old_gpus
                 .iter()
                 .position(|g| (!sample.slot.is_empty() && g.sample.slot == sample.slot) || g.sample.id == sample.id);
@@ -2103,27 +2442,54 @@ impl Telemetry {
             } else {
                 GpuState::new(sample.clone())
             };
+            if sample.name.is_empty() {
+                // Tray placeholder: keep the name from the last full sample.
+                sample.name = st.sample.name.clone();
+            }
             st.push_sample(sample, self.mem_total_kb);
             next_gpus.push(st);
+        }
+        if light {
+            // A GPU the tray tick cannot see (NVML-only device while NVML is unloaded) keeps its
+            // slot and gets an empty sample; the next full sample reconciles hot-unplugs.
+            for mut st in old_gpus {
+                let placeholder = tray_placeholder(&st.sample);
+                st.push_sample(placeholder, self.mem_total_kb);
+                next_gpus.push(st);
+            }
         }
         self.gpus = next_gpus;
 
         if include_procs {
+            let proc_dt = self
+                .last_proc_sample
+                .map(|t| now.duration_since(t).as_secs_f64().max(0.05))
+                .unwrap_or(dt);
             if let Some(ap) = app_pids {
-                self.sample_procs(dt, ap);
+                self.sample_procs(proc_dt, ap);
             } else {
                 let empty = HashSet::new();
-                self.sample_procs(dt, &empty);
+                self.sample_procs(proc_dt, &empty);
             }
         }
     }
 
     pub fn sample_procs(&mut self, dt: f64, app_pids: &HashSet<u32>) {
         self.ensure_desktop_loaded();
+        let dt = dt.max(0.05);
+        self.last_proc_sample = Some(Instant::now());
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let page_kb = ((unsafe { libc::sysconf(libc::_SC_PAGESIZE) } / 1024).max(1)) as u64;
         let ncpus = self.cpu_meta.logical.max(1) as f64;
         let my_uid = unsafe { libc::getuid() };
+        let cur_uptime_ticks = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|w| w.parse::<f64>().ok()))
+            .map(|u| (u.max(0.0) * hz).floor() as u64)
+            .unwrap_or_else(|| self.uptime_secs.saturating_mul(hz as u64));
+        let prev_uptime_ticks = self.prev_proc_uptime_ticks;
         let mut procs = Vec::with_capacity(512);
+        let mut child_deltas: Vec<u64> = Vec::with_capacity(512);
         let mut next_prev = HashMap::with_capacity(512);
         let mut total_threads = 0u64;
         let mut total_proc_dirs = 0usize;
@@ -2152,6 +2518,8 @@ impl Telemetry {
             let ppid = after[1].parse::<u32>().unwrap_or(0);
             let utime = after[11].parse::<u64>().unwrap_or(0);
             let stime = after[12].parse::<u64>().unwrap_or(0);
+            let cutime = after[13].parse::<u64>().unwrap_or(0);
+            let cstime = after[14].parse::<u64>().unwrap_or(0);
             let nice = after[16].parse::<i32>().unwrap_or(0);
             let threads = after[17].parse::<u32>().unwrap_or(1);
             let start_ticks = after[19].parse::<u64>().unwrap_or(0);
@@ -2173,26 +2541,27 @@ impl Telemetry {
                     }
                 }
             }
-            let total_rss_kb = rss_pages.saturating_mul(4);
-            let mem_kb = rss_anon.map(|a| a + rss_shmem).unwrap_or(total_rss_kb);
-            // Skip kernel threads (0 memory & empty cmdline)
+            let total_rss_kb = rss_pages.saturating_mul(page_kb);
+            let rss_anon_kb = rss_anon.unwrap_or(total_rss_kb);
+            let mem_kb = rss_anon
+                .map(|a| a.saturating_add(rss_shmem))
+                .unwrap_or(total_rss_kb);
             let cmd_bytes = fs::read(pdir.join("cmdline")).unwrap_or_default();
-            if cmd_bytes.is_empty() && rss_pages == 0 {
-                continue;
-            }
+            let exe_path = fs::read_link(pdir.join("exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let is_kthread =
+                pid == 2 || (cmd_bytes.is_empty() && rss_pages == 0 && exe_path.is_empty());
             let cmdline = cmd_bytes
                 .split(|&b| b == 0)
                 .filter(|s| !s.is_empty())
                 .map(|s| String::from_utf8_lossy(s))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let exe_path = fs::read_link(pdir.join("exe"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
 
             let mut cgroup_unit = String::new();
-            if uid != my_uid {
+            if !is_kthread && uid != my_uid {
                 if let Ok(cg) = fs::read_to_string(pdir.join("cgroup")) {
                     for ln in cg.lines() {
                         if let Some(idx) = ln.find("/system.slice/") {
@@ -2210,25 +2579,47 @@ impl Telemetry {
                 }
             }
 
-            let mut io_bytes = 0u64;
-            if let Ok(io_txt) = fs::read_to_string(pdir.join("io")) {
-                for ln in io_txt.lines() {
-                    if let Some(v) = ln.strip_prefix("read_bytes:").or_else(|| ln.strip_prefix("write_bytes:")) {
-                        io_bytes += v.trim().parse::<u64>().unwrap_or(0);
+            let mut read_bytes = 0u64;
+            let mut write_bytes = 0u64;
+            let mut cancelled_write_bytes = 0u64;
+            if !is_kthread {
+                if let Ok(io_txt) = fs::read_to_string(pdir.join("io")) {
+                    for ln in io_txt.lines() {
+                        if let Some(v) = ln.strip_prefix("read_bytes:") {
+                            read_bytes = v.trim().parse::<u64>().unwrap_or(0);
+                        } else if let Some(v) = ln.strip_prefix("write_bytes:") {
+                            write_bytes = v.trim().parse::<u64>().unwrap_or(0);
+                        } else if let Some(v) = ln.strip_prefix("cancelled_write_bytes:") {
+                            cancelled_write_bytes = v.trim().parse::<u64>().unwrap_or(0);
+                        }
                     }
                 }
             }
+            let io_bytes = read_bytes.saturating_add(write_bytes.saturating_sub(cancelled_write_bytes));
 
-            let ticks = utime + stime;
-            let (cpu_pct, disk_bps) = if let Some(&(pt, pio)) = self.prev_pid_ticks.get(&pid) {
-                let d_ticks = ticks.saturating_sub(pt) as f64;
-                let cp = ((d_ticks / (hz * dt * ncpus)) * 100.0).clamp(0.0, 100.0) as f32;
-                let db = io_bytes.saturating_sub(pio) as f64 / dt;
-                (cp, db)
-            } else {
-                (0.0, 0.0)
-            };
-            next_prev.insert(pid, (ticks, io_bytes));
+            let ticks = utime.saturating_add(stime);
+            let cticks = cutime.saturating_add(cstime);
+            let (self_d_ticks, child_d_ticks, disk_bps) =
+                if let Some(&(pt, pct, pio, _)) = self.prev_pid_ticks.get(&pid) {
+                    (
+                        ticks.saturating_sub(pt),
+                        cticks.saturating_sub(pct),
+                        io_bytes.saturating_sub(pio) as f64 / dt,
+                    )
+                } else if let Some(prev_up) = prev_uptime_ticks {
+                    // Brand-new short-lived process spawned during this sample window (e.g. cc1/gcc/cargo):
+                    // count all CPU ticks it accumulated since birth instead of reporting 0.0%!
+                    if start_ticks.saturating_add(2) >= prev_up {
+                        (ticks, cticks, io_bytes as f64 / dt)
+                    } else {
+                        (0, 0, 0.0)
+                    }
+                } else {
+                    (0, 0, 0.0)
+                };
+            let cpu_pct = ((self_d_ticks as f64 / (hz * dt * ncpus)) * 100.0).clamp(0.0, 100.0) as f32;
+            next_prev.insert(pid, (ticks, cticks, io_bytes, ppid));
+            child_deltas.push(child_d_ticks);
 
             let mut gpu_pct = 0.0f32;
             let mut gpu_engine = String::new();
@@ -2256,14 +2647,23 @@ impl Telemetry {
                 group_key: display_name,
                 icon_key,
                 cgroup_unit,
-                cmdline: if cmdline.is_empty() { format!("[{}]", pid) } else { cmdline },
+                cmdline: if is_kthread {
+                    String::new()
+                } else if cmdline.is_empty() {
+                    format!("[{}]", pid)
+                } else {
+                    cmdline
+                },
                 exe_path,
                 uid,
                 user,
                 status: state.into(),
-                is_app,
+                is_app: !is_kthread && is_app,
+                is_kthread,
                 cpu_pct,
                 mem_kb,
+                rss_anon_kb,
+                rss_shmem_kb: rss_shmem,
                 rss_kb: total_rss_kb,
                 vsize_kb,
                 disk_bps,
@@ -2271,6 +2671,7 @@ impl Telemetry {
                 gpu_pct,
                 gpu_engine,
                 power_score,
+                power_trend_score: power_score,
                 threads,
                 nice,
                 start_ticks,
@@ -2279,7 +2680,32 @@ impl Telemetry {
             });
         }
 
+        // Attribute uncounted CPU from short-lived reaped children (e.g. make -> cc1/as/gcc)
+        // to their surviving parent without double-counting ticks already attributed in prior ticks.
+        apply_reaped_child_cpu(
+            &mut procs,
+            &child_deltas,
+            &self.prev_pid_ticks,
+            &next_prev,
+            hz,
+            dt,
+            ncpus,
+        );
+
+        // Update per-PID rolling power usage trend EMA (alpha = 0.04 per tick)
+        let mut next_pid_ema: HashMap<u32, f32> = HashMap::with_capacity(procs.len());
+        for p in &mut procs {
+            let trend = match self.pid_power_trend_ema.get(&p.pid).copied() {
+                Some(prev) => prev * 0.96 + p.power_score * 0.04,
+                None => p.power_score,
+            };
+            p.power_trend_score = trend;
+            next_pid_ema.insert(p.pid, trend);
+        }
+        self.pid_power_trend_ema = next_pid_ema;
+
         self.prev_pid_ticks = next_prev;
+        self.prev_proc_uptime_ticks = Some(cur_uptime_ticks);
         self.proc_count = total_proc_dirs;
         self.thread_count = total_threads;
 
@@ -2327,7 +2753,7 @@ impl Telemetry {
                     | "sshd"
                     | "sddm"
                     | "gdm"
-            ) || p.group_key.starts_with("nfua-")
+            ) || (p.group_key.starts_with("nfua-") && !owns_children(p))
                 || matches!(
                     p.group_key.as_str(),
                     "Terminal"
@@ -2419,6 +2845,9 @@ impl Telemetry {
             );
         }
         for i in 0..n {
+            if procs[i].is_kthread {
+                continue;
+            }
             let r = roots[i];
             let rp = &procs[r];
             let p = &procs[i];
@@ -2426,7 +2855,7 @@ impl Telemetry {
             let (gkey, dname, ikey, is_svc) = if !rp.cgroup_unit.is_empty() && rp.uid != my_uid {
                 (
                     format!("svc:{}", rp.cgroup_unit),
-                    format!("Service Host: {}", rp.cgroup_unit),
+                    crate::memtools::tr_with(crate::memtools::Str::ServiceHost, &[("name", &rp.cgroup_unit)]),
                     ":service".to_string(),
                     true,
                 )
@@ -2463,6 +2892,7 @@ impl Telemetry {
                 gpu_pct: 0.0,
                 gpu_engine: String::new(),
                 power_score: 0.0,
+                power_trend_score: 0.0,
             });
             if p.is_app && rp.uid == my_uid {
                 g.section = ProcSection::Apps;
@@ -2472,9 +2902,6 @@ impl Telemetry {
             g.disk_bps += p.disk_bps;
             g.net_bps += p.net_bps;
             g.gpu_pct = (g.gpu_pct + p.gpu_pct).min(100.0);
-            if g.gpu_engine.is_empty() && !p.gpu_engine.is_empty() {
-                g.gpu_engine = p.gpu_engine.clone();
-            }
             g.power_score += p.power_score;
             g.children.push(p.clone());
 
@@ -2500,6 +2927,7 @@ impl Telemetry {
                     gpu_pct: 0.0,
                     gpu_engine: String::new(),
                     power_score: 0.0,
+                    power_trend_score: 0.0,
                 });
                 ug.cpu_pct = (ug.cpu_pct + p.cpu_pct).min(100.0);
                 ug.mem_kb += p.mem_kb;
@@ -2511,12 +2939,26 @@ impl Telemetry {
             }
         }
 
+        // Select each group's active GPU engine from its highest-gpu_pct child & update rolling power trend EMA.
+        let mut next_group_ema: HashMap<String, f32> = HashMap::with_capacity(gmap.len());
+        for g in gmap.values_mut() {
+            g.gpu_engine = pick_group_gpu_engine(&g.children);
+            let trend = match self.power_trend_ema.get(&g.key).copied() {
+                Some(prev) => prev * 0.96 + g.power_score * 0.04,
+                None => g.power_score,
+            };
+            g.power_trend_score = trend;
+            next_group_ema.insert(g.key.clone(), trend);
+        }
+        self.power_trend_ema = next_group_ema;
+
         // Accumulate live session deltas into App History when enabled (`cfg.record_app_history`)
         if self.record_app_history {
             let now_epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let mut updated_hist = false;
             for g in gmap.values() {
                 if g.cpu_pct > 0.05 || g.gpu_pct > 0.5 {
                     let ah = self.app_history.entry(app_history_key(&g.key)).or_insert_with(|| AppHistEntry {
@@ -2530,7 +2972,21 @@ impl Telemetry {
                     ah.cpu_secs += (g.cpu_pct as f64 / 100.0) * dt * ncpus;
                     ah.gpu_secs += (g.gpu_pct as f64 / 100.0) * dt;
                     ah.last_seen = now_epoch;
+                    updated_hist = true;
                 }
+            }
+            if updated_hist {
+                if self.app_history_since_iso.is_empty() {
+                    let iso = now_iso_local();
+                    self.app_history_since_iso = iso.clone();
+                    self.app_history_since = format_iso_since(&iso);
+                }
+                self.app_history_dirty = true;
+            }
+            self.app_history_save_ticks = self.app_history_save_ticks.wrapping_add(1);
+            if self.app_history_dirty && self.app_history_save_ticks >= 60 {
+                self.save_app_history_to_disk();
+                self.app_history_save_ticks = 0;
             }
         }
 
@@ -2538,7 +2994,11 @@ impl Telemetry {
         self.groups = gmap.into_values().collect();
         self.users = umap
             .into_values()
-            .map(|(mut u, ugmap)| {
+            .map(|(mut u, mut ugmap)| {
+                for ug in ugmap.values_mut() {
+                    ug.gpu_engine = pick_group_gpu_engine(&ug.children);
+                    ug.power_trend_score = ug.power_score;
+                }
                 u.groups = ugmap.into_values().collect();
                 u
             })
@@ -2555,6 +3015,12 @@ impl Telemetry {
 
     pub fn reload_startup(&mut self) {
         self.startup_loaded = true;
+        let cur_desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .split(':')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         let mut items = Vec::new();
         let mut seen = HashSet::new();
         let user_dir = nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config).join("autostart");
@@ -2570,42 +3036,29 @@ impl Telemetry {
                         continue;
                     }
                     if let Ok(raw) = fs::read_to_string(&p) {
-                        let mut name = String::new();
-                        let mut icon = String::new();
-                        let mut exec = String::new();
-                        let mut hidden = false;
-                        let mut comment = String::new();
-                        for ln in raw.lines() {
-                            if let Some(v) = ln.strip_prefix("Name=") {
-                                if name.is_empty() { name = v.trim().to_string(); }
-                            } else if let Some(v) = ln.strip_prefix("Icon=") {
-                                if icon.is_empty() { icon = v.trim().to_string(); }
-                            } else if let Some(v) = ln.strip_prefix("Exec=") {
-                                if exec.is_empty() { exec = v.trim().to_string(); }
-                            } else if let Some(v) = ln.strip_prefix("Comment=") {
-                                if comment.is_empty() { comment = v.trim().to_string(); }
-                            } else if ln.trim() == "Hidden=true" || ln.trim() == "X-GNOME-Autostart-enabled=false" {
-                                hidden = true;
-                            }
+                        if let Some((name, icon, exec, publisher, enabled)) =
+                            parse_autostart_desktop(&raw, is_user, &cur_desktops)
+                        {
+                            items.push(StartupItem {
+                                name,
+                                icon_key: icon,
+                                publisher,
+                                enabled,
+                                impact: if enabled {
+                                    "Not measured".into()
+                                } else {
+                                    "None".into()
+                                },
+                                exec_cmd: exec,
+                                path: p,
+                                is_user,
+                            });
                         }
-                        if name.is_empty() {
-                            continue;
-                        }
-                        items.push(StartupItem {
-                            name,
-                            icon_key: icon,
-                            publisher: if comment.is_empty() { if is_user { "User autostart".into() } else { "System".into() } } else { comment },
-                            enabled: !hidden,
-                            impact: if exec.contains("python") || exec.contains("chrome") { "Medium".into() } else { "Low".into() },
-                            exec_cmd: exec,
-                            path: p,
-                            is_user,
-                        });
                     }
                 }
             }
         }
-        items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        items.sort_by_key(|a| a.name.to_ascii_lowercase());
         self.startup = items;
     }
 
@@ -2617,6 +3070,11 @@ impl Telemetry {
         }
         let Some(item) = self.startup.get_mut(idx) else { return };
         item.enabled = !item.enabled;
+        item.impact = if item.enabled {
+            "Not measured".into()
+        } else {
+            "None".into()
+        };
         let _ = fs::create_dir_all(&user_dir);
         let dst = if item.is_user {
             item.path.clone()
@@ -2663,11 +3121,7 @@ impl Telemetry {
                     for ln in String::from_utf8_lossy(&out.stdout).lines() {
                         let p: Vec<&str> = ln.split_whitespace().collect();
                         if p.len() >= 2 {
-                            let st = match p[1] {
-                                "enabled" | "static" => "Automatic",
-                                "disabled" | "masked" => "Disabled",
-                                _ => "Manual (on demand)",
-                            };
+                            let st = classify_service_startup_type(p[1]);
                             startup_map.insert(p[0].trim_end_matches(".service").to_string(), st.into());
                         }
                     }
@@ -2701,17 +3155,14 @@ impl Telemetry {
                             continue;
                         }
                         let raw_name = p[0].trim_end_matches(".service").to_string();
+                        let active = p[2];
                         let sub = p[3];
-                        let status = match sub {
-                            "running" => "Running",
-                            "exited" => "Finished",
-                            _ => "Stopped",
-                        };
+                        let status = classify_service_status(active, sub);
                         let desc = p[4..].join(" ");
                         let stype = startup_map
                             .get(&raw_name)
                             .cloned()
-                            .unwrap_or_else(|| "Manual (on demand)".into());
+                            .unwrap_or_else(|| "Manual".into());
                         let svc_pid = if status == "Running" {
                             pid_map.get(&raw_name).copied()
                         } else {
@@ -2742,9 +3193,18 @@ impl Telemetry {
     }
 
     pub fn total_net_pct(&self) -> u32 {
+        let has_real_nic = self
+            .nets
+            .iter()
+            .any(|n| !matches!(n.conn_type.as_str(), "WireGuard" | "VPN"));
         let mut share = 0.0f64;
         for n in &self.nets {
-            let cap = (n.link_mbps.max(1) as f64) * 1_000_000.0;
+            let is_virt_tunnel = matches!(n.conn_type.as_str(), "WireGuard" | "VPN");
+            if is_virt_tunnel && n.link_mbps == 0 && has_real_nic {
+                continue;
+            }
+            let eff_mbps = if n.link_mbps > 0 { n.link_mbps } else { 1000 };
+            let cap = (eff_mbps as f64) * 1_000_000.0;
             share = share.max((n.rx_bps.max(n.tx_bps) * 8.0) / cap);
         }
         (share * 100.0).clamp(0.0, 100.0).round() as u32
@@ -2795,7 +3255,7 @@ impl Telemetry {
         match eff_id {
             "copy" => (
                 "Copy",
-                if (g.has & GPU_HAS_ENGINES) != 0 || g.is_nvml {
+                if (g.has & GPU_HAS_ENGINES) != 0 {
                     format!("{}%", g.util_copy.round() as u32)
                 } else {
                     "—".into()
@@ -2805,7 +3265,7 @@ impl Telemetry {
             ),
             "enc" => (
                 if g.video_unsplit { "Video Enhance" } else { "Video Encode" },
-                if (g.has & GPU_HAS_ENGINES) != 0 || g.is_nvml {
+                if (g.has & GPU_HAS_ENGINES) != 0 {
                     format!("{}%", g.util_enc.round() as u32)
                 } else {
                     "—".into()
@@ -2815,7 +3275,7 @@ impl Telemetry {
             ),
             "dec" => (
                 if g.video_unsplit { "Video" } else { "Video Decode" },
-                if (g.has & GPU_HAS_ENGINES) != 0 || g.is_nvml {
+                if (g.has & GPU_HAS_ENGINES) != 0 {
                     format!("{}%", g.util_dec.round() as u32)
                 } else {
                     "—".into()
@@ -2828,7 +3288,7 @@ impl Telemetry {
                 (
                     "Dedicated GPU memory usage",
                     if (g.has & GPU_HAS_VRAM) != 0 || g.vram_total_kb > 0 {
-                        format!("{v_tot:.1} GB")
+                        loc_units(format!("{v_tot:.1} GB"))
                     } else {
                         "—".into()
                     },
@@ -2846,7 +3306,7 @@ impl Telemetry {
                 (
                     "Shared GPU memory usage",
                     if sh_tot_kb > 0 {
-                        format!("{s_tot:.1} GB")
+                        loc_units(format!("{s_tot:.1} GB"))
                     } else {
                         "—".into()
                     },
@@ -2861,7 +3321,7 @@ impl Telemetry {
                 } else {
                     nice_max(peak.max(15.0) * 1.1)
                 };
-                let lbl = if g.is_nvml || (g.has & GPU_HAS_POWER_LIMIT) != 0 {
+                let lbl = if (g.has & GPU_HAS_POWER_LIMIT) != 0 && g.power_limit_w > 0.0 {
                     format!("{cap:.0} W")
                 } else if g.power_w > 0.0 {
                     format!("{:.0} W", g.power_w)
@@ -2896,7 +3356,7 @@ impl Telemetry {
                 let lbl = if g.clock_idle {
                     "Idle".into()
                 } else if g.clock_gfx_mhz > 0 {
-                    format!("{} MHz", g.clock_gfx_mhz)
+                    loc_units(format!("{} MHz", g.clock_gfx_mhz))
                 } else {
                     "—".into()
                 };
@@ -2906,7 +3366,7 @@ impl Telemetry {
                 let peak = gs.hist_mem_clk.max_last(span).max(g.clock_mem_mhz as f32).max(500.0);
                 let top = nice_max(peak * 1.1);
                 let lbl = if g.clock_mem_mhz > 0 {
-                    format!("{} MHz", g.clock_mem_mhz)
+                    loc_units(format!("{} MHz", g.clock_mem_mhz))
                 } else {
                     "—".into()
                 };
@@ -2914,7 +3374,7 @@ impl Telemetry {
             }
             _ => (
                 "3D",
-                if (g.has & GPU_HAS_ENGINES) != 0 || g.is_nvml {
+                if (g.has & GPU_HAS_ENGINES) != 0 {
                     format!("{}%", g.util_3d.round() as u32)
                 } else {
                     "—".into()
@@ -2996,7 +3456,6 @@ pub fn parse_dmi_memory(text: &str) -> (String, String, String) {
     if total == 0 {
         return (String::new(), String::new(), String::new());
     }
-    spd = spd.replace("MT/s", "MHz");
     (spd, format!("{used} of {total}"), ff)
 }
 
@@ -3026,7 +3485,7 @@ fn passwd_home() -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
 
-/// Pure rule behind [`user_write_blocked`]: an automation / Claude session may
+/// Pure rule behind [`user_write_blocked`]: an automation / agent session may
 /// write user files only outside the real home (a private test HOME).
 pub(crate) fn user_write_blocked_for(target: &Path, automation: bool, real_home: Option<&Path>) -> bool {
     if !automation {
@@ -3040,7 +3499,7 @@ pub(crate) fn user_write_blocked_for(target: &Path, automation: bool, real_home:
 }
 
 /// Startup toggles and Clear history change the user's real autostart / data
-/// files. From a Claude / automation session they only run against a private
+/// files. From an agent / automation session they only run against a private
 /// test HOME, never the signed-in user's own files.
 pub(crate) fn user_write_blocked(target: &Path) -> bool {
     user_write_blocked_for(target, crate::in_automation_session().is_some(), passwd_home().as_deref())
@@ -3143,21 +3602,79 @@ fn env_name_is_secret(name: &str) -> bool {
     ["_KEY", "_PASS", "_PWD"].iter().any(|suf| up.ends_with(suf)) && up != "OLDPWD"
 }
 
+/// Units and numbers the way the active language writes them. In Ukrainian: `МБ`, `МБ/с`,
+/// `Мбіт/с`, `ГГц`… and a decimal comma (`1,5 ГБ`), as Trim Idle Apps and Free RAM already do.
+pub fn loc_units(s: String) -> String {
+    if nfua_common_rs::i18n::current_locale() == "uk" {
+        units_uk(&s)
+    } else {
+        s
+    }
+}
+
+/// [`loc_units`] for Ukrainian: whole unit words are replaced, a `.` between digits becomes `,`.
+pub fn units_uk(s: &str) -> String {
+    const UNITS: &[(&str, &str)] = &[
+        ("B", "Б"),
+        ("KB", "КБ"),
+        ("MB", "МБ"),
+        ("GB", "ГБ"),
+        ("TB", "ТБ"),
+        ("KB/s", "КБ/с"),
+        ("MB/s", "МБ/с"),
+        ("GB/s", "ГБ/с"),
+        ("Kbps", "Кбіт/с"),
+        ("Mbps", "Мбіт/с"),
+        ("Gbps", "Гбіт/с"),
+        ("MHz", "МГц"),
+        ("GHz", "ГГц"),
+    ];
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    while i < c.len() {
+        if c[i].is_ascii_alphabetic() && (i == 0 || !c[i - 1].is_alphanumeric()) {
+            let start = i;
+            while i < c.len() && c[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            // `MB/s`: one `/word` belongs to the unit.
+            if i + 1 < c.len() && c[i] == '/' && c[i + 1].is_ascii_alphabetic() {
+                i += 1;
+                while i < c.len() && c[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+            }
+            let word: String = c[start..i].iter().collect();
+            if i < c.len() && c[i].is_alphanumeric() {
+                out.push_str(&word);
+                continue;
+            }
+            out.push_str(UNITS.iter().find(|(en, _)| *en == word).map_or(word.as_str(), |(_, uk)| uk));
+            continue;
+        }
+        let decimal_point = c[i] == '.' && i > 0 && c[i - 1].is_ascii_digit() && c.get(i + 1).is_some_and(char::is_ascii_digit);
+        out.push(if decimal_point { ',' } else { c[i] });
+        i += 1;
+    }
+    out
+}
+
 pub fn fmt_bytes(b: f64, decimals: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     if b < KB {
-        format!("{:.0} B", b.max(0.0))
+        loc_units(format!("{:.0} B", b.max(0.0)))
     } else if b < MB {
-        format!("{:.*} KB", decimals, b / KB)
+        loc_units(format!("{:.*} KB", decimals, b / KB))
     } else if b < GB {
-        format!("{:.*} MB", decimals, b / MB)
+        loc_units(format!("{:.*} MB", decimals, b / MB))
     } else if b < TB {
-        format!("{:.*} GB", decimals, b / GB)
+        loc_units(format!("{:.*} GB", decimals, b / GB))
     } else {
-        format!("{:.*} TB", decimals + 1, b / TB)
+        loc_units(format!("{:.*} TB", decimals + 1, b / TB))
     }
 }
 
@@ -3166,12 +3683,12 @@ pub fn fmt_rate_bytes(v: f64) -> String {
     let v = v.max(0.0);
     if v < 1024.0 * 1024.0 * 0.1 {
         if v < 10240.0 {
-            format!("{:.1} KB/s", v / 1024.0)
+            loc_units(format!("{:.1} KB/s", v / 1024.0))
         } else {
-            format!("{:.0} KB/s", v / 1024.0)
+            loc_units(format!("{:.0} KB/s", v / 1024.0))
         }
     } else {
-        format!("{:.1} MB/s", v / (1024.0 * 1024.0))
+        loc_units(format!("{:.1} MB/s", v / (1024.0 * 1024.0)))
     }
 }
 
@@ -3329,12 +3846,8 @@ pub fn read_process_details(pid: u32, procs: &[ProcEntry], logical_cpus: usize) 
     let p = procs.iter().find(|x| x.pid == pid)?;
     let par = procs.iter().find(|x| x.pid == p.ppid);
     let parent_label = match par {
-        Some(pp) => format!("{} ({})", pp.name, pp.ppid.max(pp.pid)),
-        None => p.ppid.to_string(),
-    };
-    let parent_label = match par {
         Some(pp) => format!("{} ({})", pp.name, pp.pid),
-        None => parent_label,
+        None => p.ppid.to_string(),
     };
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let btime = read_boot_time_secs();
@@ -3346,10 +3859,10 @@ pub fn read_process_details(pid: u32, procs: &[ProcEntry], logical_cpus: usize) 
     };
     let cpu_secs = p.cpu_ticks as f64 / hz;
     let cpu_time = fmt_hms(cpu_secs);
-    let shared_kb = p.rss_kb.saturating_sub(p.mem_kb);
+    let shared_kb = p.rss_kb.saturating_sub(p.rss_anon_kb).max(p.rss_shmem_kb);
     let mem_summary = format!(
         "{:.1} MB private, {:.1} MB RSS ({:.1} MB shared, {:.1} MB virtual)",
-        p.mem_kb as f64 / 1024.0,
+        p.rss_anon_kb as f64 / 1024.0,
         p.rss_kb as f64 / 1024.0,
         shared_kb as f64 / 1024.0,
         p.vsize_kb as f64 / 1024.0
@@ -3561,8 +4074,24 @@ fn nfua_fallback_name_and_icon(canonical: &str) -> Option<(&'static str, &'stati
         "nfua-shell" => ("NFUA Shell", "nfua-settings"),
         "nfua-theme" => ("Theme Service", "nfua-studio"),
         "nfua-fonts" => ("Font Configuration", "nfua-fontmgr"),
+        "nfua-cockpit" => ("NFUA Cockpit", "nfua-cockpit"),
         _ => return None,
     })
+}
+
+impl Telemetry {
+    /// The display name the Processes tab gives a process (`.desktop` Name, built-in NFUA app
+    /// names), from its `comm`, joined command line and executable path.
+    pub(crate) fn friendly_name(&self, comm: &str, cmdline: &str, exe_path: &str) -> String {
+        derive_friendly_name_and_icon(comm, cmdline, exe_path, &self.desktop_reg).0
+    }
+}
+
+/// NFUA apps whose child processes are part of the app (AI CLIs a command center runs),
+/// so they fold under it like a browser's helpers instead of splitting off as launches.
+pub(crate) fn owns_children(p: &ProcEntry) -> bool {
+    matches!(p.group_key.as_str(), "NFUA Cockpit" | "nfua-cockpit")
+        || p.name == "nfua-cockpit"
 }
 
 pub(crate) fn derive_friendly_name_and_icon(
@@ -3712,15 +4241,15 @@ pub fn fmt_total_bytes(bytes: f64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     if bytes < 1.0 {
-        "0 MB".into()
+        loc_units("0 MB".into())
     } else if bytes < MB {
-        format!("{:.1} KB", bytes / KB)
+        loc_units(format!("{:.1} KB", bytes / KB))
     } else if bytes < GB {
-        format!("{:.1} MB", bytes / MB)
+        loc_units(format!("{:.1} MB", bytes / MB))
     } else if bytes < TB {
-        format!("{:.1} GB", bytes / GB)
+        loc_units(format!("{:.1} GB", bytes / GB))
     } else {
-        format!("{:.2} TB", bytes / TB)
+        loc_units(format!("{:.2} TB", bytes / TB))
     }
 }
 
@@ -3729,32 +4258,94 @@ pub fn fmt_net_rate(bps: f64, unit: usize) -> String {
     match unit {
         1 => {
             if bps < 1024.0 {
-                "0 KB/s".into()
+                loc_units("0 KB/s".into())
             } else if bps < 1024.0 * 1024.0 {
-                format!("{:.1} KB/s", bps / 1024.0)
+                loc_units(format!("{:.1} KB/s", bps / 1024.0))
             } else {
-                format!("{:.2} MB/s", bps / (1024.0 * 1024.0))
+                loc_units(format!("{:.2} MB/s", bps / (1024.0 * 1024.0)))
             }
         }
-        2 => format!("{:.0} Kbps", bits / 1000.0),
-        3 => format!("{:.1} Mbps", bits / 1_000_000.0),
-        4 => format!("{:.0} KB/s", bps / 1024.0),
-        5 => format!("{:.2} MB/s", bps / (1024.0 * 1024.0)),
+        2 => loc_units(format!("{:.0} Kbps", bits / 1000.0)),
+        3 => loc_units(format!("{:.1} Mbps", bits / 1_000_000.0)),
+        4 => loc_units(format!("{:.0} KB/s", bps / 1024.0)),
+        5 => loc_units(format!("{:.2} MB/s", bps / (1024.0 * 1024.0))),
         _ => {
             if bits < 1000.0 {
-                "0 Kbps".into()
+                loc_units("0 Kbps".into())
             } else if bits < 1_000_000.0 {
-                format!("{:.1} Kbps", bits / 1000.0)
+                loc_units(format!("{:.1} Kbps", bits / 1000.0))
+            } else if bits < 1_000_000_000.0 {
+                loc_units(format!("{:.1} Mbps", bits / 1_000_000.0))
             } else {
-                format!("{:.1} Mbps", bits / 1_000_000.0)
+                loc_units(format!("{:.2} Gbps", bits / 1_000_000_000.0))
             }
         }
     }
 }
 
+/// Format a network graph Y-axis ceiling (`peak_kbps` in kilobits/sec) using clean units that
+/// honor the user's `net_unit` setting (`Kbps` / `Mbps` / `Gbps` or `KB/s` / `MB/s` / `GB/s`).
+pub fn fmt_net_peak(peak_kbps: f32, unit: usize) -> String {
+    let kbps = peak_kbps.max(0.0) as f64;
+    let bps = kbps * 1000.0 / 8.0;
+    match unit {
+        1 => {
+            if bps < 1024.0 * 1024.0 {
+                loc_units(format!("{:.0} KB/s", bps / 1024.0))
+            } else if bps < 1024.0 * 1024.0 * 1024.0 {
+                loc_units(format!("{:.1} MB/s", bps / (1024.0 * 1024.0)))
+            } else {
+                loc_units(format!("{:.2} GB/s", bps / (1024.0 * 1024.0 * 1024.0)))
+            }
+        }
+        2 => loc_units(format!("{:.0} Kbps", kbps)),
+        3 => loc_units(format!("{:.1} Mbps", kbps / 1000.0)),
+        4 => loc_units(format!("{:.0} KB/s", bps / 1024.0)),
+        5 => loc_units(format!("{:.1} MB/s", bps / (1024.0 * 1024.0))),
+        _ => {
+            if kbps < 1000.0 {
+                loc_units(format!("{:.0} Kbps", kbps))
+            } else if kbps < 1_000_000.0 {
+                let mbps = kbps / 1000.0;
+                if (mbps - mbps.round()).abs() < 0.05 {
+                    loc_units(format!("{:.0} Mbps", mbps))
+                } else {
+                    loc_units(format!("{:.1} Mbps", mbps))
+                }
+            } else {
+                let gbps = kbps / 1_000_000.0;
+                if (gbps - gbps.round()).abs() < 0.05 {
+                    loc_units(format!("{:.0} Gbps", gbps))
+                } else {
+                    loc_units(format!("{:.1} Gbps", gbps))
+                }
+            }
+        }
+    }
+}
+
+/// Snap a raw network peak (in Kbps) up to a clean human-readable graph ceiling
+/// (`100 Kbps`, `500 Kbps`, `1 Mbps`, ..., `1 Gbps`, `2.5 Gbps`, `10 Gbps`, ...).
+pub fn snap_net_peak_kbps(raw_kbps: f32) -> f32 {
+    const STEPS: &[f32] = &[
+        100.0, 500.0, 1_000.0, 5_000.0, 10_000.0, 25_000.0, 50_000.0, 100_000.0, 250_000.0,
+        500_000.0, 1_000_000.0, 2_500_000.0, 5_000_000.0, 10_000_000.0, 25_000_000.0,
+        40_000_000.0, 100_000_000.0,
+    ];
+    for &step in STEPS {
+        if raw_kbps <= step {
+            return step;
+        }
+    }
+    raw_kbps.ceil()
+}
+
 pub fn fmt_net_col(bps: f64, unit: usize) -> String {
+    if bps <= 0.0 || !bps.is_finite() {
+        return "—".into();
+    }
     if unit == 0 {
-        format!("{:.1} Mbps", (bps * 8.0) / 1_000_000.0)
+        loc_units(format!("{:.1} Mbps", (bps * 8.0) / 1_000_000.0))
     } else {
         fmt_net_rate(bps, unit)
     }
@@ -3824,7 +4415,7 @@ pub fn md5_hex(data: &[u8]) -> String {
 
     let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
         (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -3860,7 +4451,7 @@ pub fn md5_hex(data: &[u8]) -> String {
 
 /// Returns `true` when `p` is a Linux kernel thread (kthreadd PID 2 or its children with no cmdline/exe).
 pub fn is_kernel_thread(p: &ProcEntry) -> bool {
-    p.pid == 2 || (p.ppid == 2 && p.cmdline.is_empty() && p.exe_path.is_empty())
+    p.is_kthread || p.pid == 2 || (p.ppid == 2 && p.cmdline.is_empty() && p.exe_path.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,5 +4849,677 @@ mod app_history_tests {
         assert_eq!(e.last_seen, 300);
         assert_eq!(e.icon, "game");
         assert_eq!(e.name, "SampleGame.exe");
+    }
+}
+
+#[cfg(test)]
+mod tray_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_tick_skips_process_scan_and_resumes_on_show() {
+        let mut tel = Telemetry::new();
+        let ghz_before = tel.cpu_ghz;
+        for _ in 0..4 {
+            tel.sample_tray();
+        }
+        // Rings keep moving while hidden (tray meter + history graphs)...
+        assert!(tel.cpu_hist.slice_last(8).len() >= 4, "CPU ring must advance");
+        assert!(tel.mem_total_kb > 0, "meminfo is still sampled");
+        // ...but no /proc/<pid> enumeration, no cpufreq scan, and the hot-plug rescan is owed.
+        assert!(tel.procs.is_empty(), "hidden tick enumerated processes");
+        assert_eq!(tel.cpu_ghz, ghz_before, "hidden tick read per-core cpufreq");
+        assert!(tel.hotplug_rescan_owed, "tick 3 rescan must be deferred, not lost");
+        // Shown again: the very next full sample scans processes and pays the owed rescan.
+        tel.sample_sys(true, None);
+        assert!(!tel.procs.is_empty(), "full sample must resume the process scan");
+        assert!(!tel.hotplug_rescan_owed);
+    }
+
+    #[test]
+    fn test_cli_light_sample_still_full_global() {
+        // `sample_sys(false, ..)` (CLI probes / initial hidden sample) keeps every global
+        // reading; only the tray tick is trimmed.
+        let mut tel = Telemetry::new();
+        tel.sample_sys(false, None);
+        tel.sample_sys(false, None);
+        tel.sample_sys(false, None);
+        assert!(tel.procs.is_empty());
+        assert!(!tel.hotplug_rescan_owed);
+    }
+
+    #[test]
+    fn test_tray_tick_skips_drm_gpu_polling_and_never_reads_proc_net_wireless() {
+        let tmp = std::env::temp_dir().join(format!("nfua-tm-rtd3-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sys/class/drm/card0/device/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/drm/card0/device/power")).unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/vendor"), "0x1002\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/power/runtime_status"), "active\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/hwmon/hwmon0/temp1_input"), "55000\n").unwrap();
+
+        fs::create_dir_all(tmp.join("sys/class/drm/card1/device/power")).unwrap();
+        fs::write(tmp.join("sys/class/drm/card1/device/vendor"), "0x10de\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card1/device/power/runtime_status"), "suspended\n").unwrap();
+
+        // Suspended Optimus card must return false for nvidia_drm_active_at.
+        assert!(!nvidia_drm_active_at(&tmp));
+        // Awake Optimus card returns true.
+        fs::write(tmp.join("sys/class/drm/card1/device/power/runtime_status"), "active\n").unwrap();
+        assert!(nvidia_drm_active_at(&tmp));
+
+        // Poison /proc/net/wireless must never be parsed (zero WEXT warnings).
+        fs::create_dir_all(tmp.join("proc/net")).unwrap();
+        fs::write(
+            tmp.join("proc/net/wireless"),
+            "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise\n wlan0: 0000 50. -45. -90.\n",
+        )
+        .unwrap();
+        assert!(read_wifi_signals_at(&tmp).is_empty());
+
+        let mut tel = Telemetry::new();
+        tel.drm = DrmScanner::with_sysroot(tmp.clone());
+        tel.nvml = None;
+        tel.nvml_open = || panic!("tray tick must not open NVML for a non-primary NVIDIA card");
+        tel.gpus.clear();
+        // Tray tick (`light = true`): neither card is the primary display GPU, so both stay
+        // placeholders (card0's hwmon is never read) and Radeon/Optimus can autosuspend.
+        tel.sample_tray();
+        assert_eq!(tel.gpus.len(), 2, "tray tick keeps every GPU slot");
+        assert!(tel.gpus.iter().all(|g| g.sample.temp_c == 0), "tray tick read a non-primary GPU's hwmon");
+        // Visible tick (`sample_sys`) resumes full DRM GPU scanning!
+        tel.nvml_open = || None;
+        tel.sample_sys(false, None);
+        assert_eq!(tel.gpus.len(), 2);
+        assert!(tel.gpus.iter().any(|g| g.sample.temp_c == 55));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn fake_card(root: &Path, n: u32, driver: &str, vendor: &str, boot_vga: bool, rt: &str, slot: &str) -> PathBuf {
+        let dev = root.join(format!("sys/class/drm/card{n}/device"));
+        fs::create_dir_all(dev.join("power")).unwrap();
+        fs::write(dev.join("vendor"), format!("{vendor}\n")).unwrap();
+        fs::write(dev.join("uevent"), format!("DRIVER={driver}\nPCI_SLOT_NAME={slot}\n")).unwrap();
+        fs::write(dev.join("boot_vga"), if boot_vga { "1\n" } else { "0\n" }).unwrap();
+        fs::write(dev.join("power/runtime_status"), format!("{rt}\n")).unwrap();
+        dev
+    }
+
+    fn fake_amd_metrics(dev: &Path, busy: u32, vram_used_mb: u64, vram_total_mb: u64, power_w: u64) {
+        fs::create_dir_all(dev.join("hwmon/hwmon0")).unwrap();
+        fs::write(dev.join("gpu_busy_percent"), format!("{busy}\n")).unwrap();
+        fs::write(dev.join("mem_info_vram_used"), format!("{}\n", vram_used_mb << 20)).unwrap();
+        fs::write(dev.join("mem_info_vram_total"), format!("{}\n", vram_total_mb << 20)).unwrap();
+        fs::write(dev.join("hwmon/hwmon0/power1_average"), format!("{}\n", power_w * 1_000_000)).unwrap();
+    }
+
+    #[test]
+    fn test_tray_tick_keeps_awake_primary_gpu_history_continuous() {
+        let tmp = std::env::temp_dir().join(format!("nfua-tm-tray-hist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // card0: awake primary display GPU (desktop) -> polled in tray.
+        let d0 = fake_card(&tmp, 0, "amdgpu", "0x1002", true, "active", "0000:03:00.0");
+        fake_amd_metrics(&d0, 42, 2048, 8192, 55);
+        // card1: D3-suspended laptop dGPU (Radeon 8670M) -> poison metrics must never be read.
+        let d1 = fake_card(&tmp, 1, "amdgpu", "0x1002", false, "suspended", "0000:01:00.0");
+        fake_amd_metrics(&d1, 99, 1000, 1000, 99);
+        // card2: awake but non-primary dGPU -> left alone so its autosuspend timer runs out.
+        let d2 = fake_card(&tmp, 2, "amdgpu", "0x1002", false, "active", "0000:02:00.0");
+        fake_amd_metrics(&d2, 77, 1000, 1000, 77);
+
+        let mut tel = Telemetry::new();
+        tel.drm = DrmScanner::with_sysroot(tmp.clone());
+        tel.nvml = None;
+        tel.nvml_open = || panic!("no NVIDIA card here: NVML must never be opened");
+        tel.gpus.clear();
+        // Started hidden: no full sample ever ran; tray ticks alone must build the history.
+        const TICKS: usize = 6;
+        for _ in 0..TICKS {
+            tel.sample_tray();
+        }
+        assert_eq!(tel.gpus.len(), 3);
+        let by_slot = |slot: &str| tel.gpus.iter().find(|g| g.sample.slot == slot).unwrap();
+        let g0 = by_slot("0000:03:00.0");
+        assert_eq!(g0.sample.index, 0, "boot_vga GPU stays GPU 0");
+        assert_eq!(g0.hist_3d.slice_last(TICKS), vec![42.0; TICKS]);
+        assert_eq!(g0.hist_vram.slice_last(TICKS), vec![25.0; TICKS]);
+        assert_eq!(g0.hist_power.slice_last(TICKS), vec![55.0; TICKS]);
+        for slot in ["0000:01:00.0", "0000:02:00.0"] {
+            let g = by_slot(slot);
+            assert_eq!(g.hist_3d.slice_last(TICKS), vec![0.0; TICKS], "{slot} was polled in tray");
+            assert_eq!(g.hist_power.slice_last(TICKS), vec![0.0; TICKS], "{slot} hwmon read in tray");
+            assert_eq!(g.hist_vram.slice_last(TICKS), vec![0.0; TICKS], "{slot} VRAM read in tray");
+        }
+        assert!(by_slot("0000:01:00.0").sample.asleep);
+
+        // Rings advance in lockstep with CPU: one GPU sample per tick, hidden or shown.
+        let cpu_len = tel.cpu_hist.slice_last(RING_CAP).len();
+        tel.sample_sys(false, None);
+        tel.sample_tray();
+        assert_eq!(tel.cpu_hist.slice_last(RING_CAP).len(), cpu_len + 2);
+        for g in &tel.gpus {
+            assert_eq!(g.hist_3d.slice_last(RING_CAP).len(), TICKS + 2, "GPU ring out of sync");
+            assert_eq!(g.hist_power.slice_last(RING_CAP).len(), TICKS + 2);
+        }
+        // The full sample filled in names; the tray placeholder keeps them.
+        assert!(tel.gpus.iter().all(|g| !g.sample.name.is_empty()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    static NVML_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn counting_nvml_open() -> Option<NvmlReader> {
+        NVML_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    }
+
+    #[test]
+    fn test_tray_tick_never_opens_nvml_for_suspended_or_optimus_nvidia() {
+        use std::sync::atomic::Ordering;
+        let tmp = std::env::temp_dir().join(format!("nfua-tm-tray-nvml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        // Optimus laptop: Intel iGPU drives the panel, NVIDIA dGPU is D3-suspended.
+        fake_card(&tmp, 0, "i915", "0x8086", true, "active", "0000:00:02.0");
+        let nv = fake_card(&tmp, 1, "nvidia", "0x10de", false, "suspended", "0000:01:00.0");
+
+        let mut tel = Telemetry::new();
+        tel.drm = DrmScanner::with_sysroot(tmp.clone());
+        tel.nvml = None;
+        tel.nvml_open = counting_nvml_open;
+        tel.gpus.clear();
+        for _ in 0..4 {
+            tel.sample_tray();
+        }
+        assert_eq!(NVML_OPENS.load(Ordering::SeqCst), 0, "tray opened NVML with the dGPU in D3");
+        assert!(tel.nvml.is_none());
+        assert_eq!(tel.gpus.len(), 2, "suspended dGPU keeps its slot");
+        let nv_hist = tel.gpus.iter().find(|g| g.sample.driver == "nvidia").unwrap().hist_3d.slice_last(16);
+        assert_eq!(nv_hist, vec![0.0; 4], "suspended dGPU ring stays time-aligned");
+
+        // Optimus dGPU awake (e.g. a game just closed) but not the display GPU: still no NVML,
+        // so the tray never holds a handle that would keep it out of D3.
+        fs::write(nv.join("power/runtime_status"), "active\n").unwrap();
+        for _ in 0..3 {
+            tel.sample_tray();
+        }
+        assert_eq!(NVML_OPENS.load(Ordering::SeqCst), 0, "tray opened NVML for a non-primary dGPU");
+
+        // Desktop: NVIDIA is the awake primary display GPU -> NVML opened once (failure is not
+        // retried every tick).
+        fs::write(nv.join("boot_vga"), "1\n").unwrap();
+        for _ in 0..3 {
+            tel.sample_tray();
+        }
+        assert_eq!(NVML_OPENS.load(Ordering::SeqCst), 1);
+
+        // Any NVIDIA card suspended -> policy fails again, no further opens.
+        fake_card(&tmp, 2, "nvidia", "0x10de", false, "suspended", "0000:02:00.0");
+        for _ in 0..3 {
+            tel.sample_tray();
+        }
+        assert_eq!(NVML_OPENS.load(Ordering::SeqCst), 1, "tray opened NVML with an NVIDIA card in D3");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_nvml_tray_policy() {
+        let nv = |boot_vga: bool, asleep: bool| GpuSample {
+            available: true,
+            driver: "nvidia".into(),
+            boot_vga,
+            asleep,
+            ..Default::default()
+        };
+        let igpu = GpuSample { available: true, driver: "i915".into(), boot_vga: true, ..Default::default() };
+        // Desktop RTX as primary display GPU.
+        assert!(nvml_tray_safe(&[nv(true, false)]));
+        // Merged NVML sample (driver = version string) keeps `boot_vga` through `merge_gpus`.
+        let merged = merge_gpus(
+            vec![GpuSample { slot: "0000:01:00.0".into(), ..nv(true, false) }],
+            vec![GpuSample { available: true, is_nvml: true, driver: "595.0".into(), slot: "0000:01:00.0".into(), ..Default::default() }],
+        );
+        assert!(merged[0].is_nvml && merged[0].boot_vga);
+        assert!(nvml_tray_safe(&merged));
+        // Optimus: dGPU asleep or awake, never primary.
+        assert!(!nvml_tray_safe(&[igpu.clone(), nv(false, true)]));
+        assert!(!nvml_tray_safe(&[igpu.clone(), nv(false, false)]));
+        // Primary NVIDIA plus a second NVIDIA card in D3: opening NVML could wake it.
+        assert!(!nvml_tray_safe(&[nv(true, false), nv(false, true)]));
+        assert!(!nvml_tray_safe(&[igpu]));
+    }
+
+    #[test]
+    fn test_reaped_short_lived_child_cpu_attributed_without_double_count() {
+        let mk = |pid: u32, ppid: u32, cpu_pct: f32| ProcEntry {
+            pid,
+            ppid,
+            name: format!("p{pid}"),
+            group_key: format!("p{pid}"),
+            icon_key: String::new(),
+            cgroup_unit: String::new(),
+            cmdline: String::new(),
+            exe_path: String::new(),
+            uid: 1000,
+            user: "u".into(),
+            status: "Running".into(),
+            is_app: false,
+            is_kthread: false,
+            cpu_pct,
+            mem_kb: 0,
+            rss_anon_kb: 0,
+            rss_shmem_kb: 0,
+            rss_kb: 0,
+            vsize_kb: 0,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 1,
+            nice: 0,
+            start_ticks: 0,
+            cpu_ticks: 0,
+            priority: "Normal".into(),
+        };
+
+        // Scenario: 16-core PC (hz=100, dt=1.0s => 1600 ticks = 100% total CPU).
+        // Parent `make` (pid 500) reaped:
+        //  - 8 brand-new short-lived cc1 children (not in prev) totaling 800 ticks
+        //  - 1 older cc1 child (pid 501, was in prev with 40 ticks) that burned 20 more ticks -> 60 ticks in cutime
+        // Total delta(cutime+cstime) on make = 860 ticks; already counted = 40 ticks -> net = 820 ticks = 51.25% CPU!
+        let mut procs = vec![mk(1, 0, 0.0), mk(500, 1, 0.2)];
+        let child_deltas = vec![1000, 860]; // PID 1 orphan delta must NOT inflate systemd!
+        let mut prev = HashMap::new();
+        prev.insert(500, (10, 0, 0, 1));
+        prev.insert(501, (40, 0, 0, 500)); // dead child whose 40 ticks were already counted last tick
+        let mut next = HashMap::new();
+        next.insert(1, (0, 1000, 0, 0));
+        next.insert(500, (13, 860, 0, 1));
+
+        apply_reaped_child_cpu(&mut procs, &child_deltas, &prev, &next, 100.0, 1.0, 16.0);
+
+        assert_eq!(procs[0].cpu_pct, 0.0, "PID 1 must not absorb orphaned reaped child CPU");
+        let expected_make = 0.2 + (820.0 / 1600.0) * 100.0;
+        assert!(
+            (procs[1].cpu_pct - expected_make).abs() < 0.05,
+            "make should get net 51.25% reaped child CPU without double counting, got {}",
+            procs[1].cpu_pct
+        );
+    }
+
+    #[test]
+    fn test_multilevel_reaped_child_cpu_and_subreaper_guard() {
+        let mk = |pid: u32, ppid: u32, name: &str, cpu_pct: f32| ProcEntry {
+            pid,
+            ppid,
+            name: name.into(),
+            group_key: name.into(),
+            icon_key: String::new(),
+            cgroup_unit: String::new(),
+            cmdline: String::new(),
+            exe_path: String::new(),
+            uid: 1000,
+            user: "u".into(),
+            status: "Running".into(),
+            is_app: false,
+            is_kthread: false,
+            cpu_pct,
+            mem_kb: 0,
+            rss_anon_kb: 0,
+            rss_shmem_kb: 0,
+            rss_kb: 0,
+            vsize_kb: 0,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 1,
+            nice: 0,
+            start_ticks: 0,
+            cpu_ticks: 0,
+            priority: "Normal".into(),
+        };
+
+        // Multi-level exit: make(500) -> sh(501) -> gcc(502) -> cc1(503).
+        // sh, gcc, cc1 all existed in prev with (10, 20, 100) ticks and ALL exited before next tick.
+        // make's cutime delta includes 10+20+100 (already counted) + 70 new ticks = 200 ticks.
+        // Net attributed to make must be 70 ticks (not 200!), and user-session `systemd` (pid 1500) must NOT absorb orphans!
+        let mut procs = vec![mk(500, 1, "make", 0.0), mk(1500, 1, "systemd", 0.0)];
+        let child_deltas = vec![200, 500];
+        let mut prev = HashMap::new();
+        prev.insert(500, (5, 0, 0, 1));
+        prev.insert(501, (10, 0, 0, 500));
+        prev.insert(502, (20, 0, 0, 501));
+        prev.insert(503, (100, 0, 0, 502));
+        let mut next = HashMap::new();
+        next.insert(500, (5, 200, 0, 1));
+        next.insert(1500, (0, 500, 0, 1));
+
+        apply_reaped_child_cpu(&mut procs, &child_deltas, &prev, &next, 100.0, 1.0, 10.0);
+
+        let expected_make = (70.0 / 1000.0) * 100.0; // 7.0%
+        assert!(
+            (procs[0].cpu_pct - expected_make).abs() < 0.05,
+            "expected multi-level net 7.0%, got {}",
+            procs[0].cpu_pct
+        );
+        assert_eq!(procs[1].cpu_pct, 0.0, "user systemd subreaper must not absorb orphan CPU");
+    }
+
+    #[test]
+    fn test_release_hidden_caches_clears_proc_baseline_preventing_unhide_spike() {
+        let mut tel = Telemetry::new();
+        tel.sample_sys(true, None);
+        assert!(!tel.prev_pid_ticks.is_empty());
+        assert!(tel.prev_proc_uptime_ticks.is_some());
+        assert!(tel.last_proc_sample.is_some());
+
+        tel.release_hidden_caches();
+        assert!(tel.prev_pid_ticks.is_empty(), "prev_pid_ticks must clear on hide");
+        assert!(tel.prev_proc_uptime_ticks.is_none(), "prev_proc_uptime_ticks must clear on hide");
+        assert!(tel.last_proc_sample.is_none(), "last_proc_sample must clear on hide");
+
+        // Tray ticks while hidden must NOT set last_proc_sample
+        tel.sample_tray();
+        assert!(tel.last_proc_sample.is_none());
+
+        // First visible tick after un-hide establishes clean baseline (zero fake spike!)
+        tel.sample_sys(true, None);
+        assert!(tel.last_proc_sample.is_some());
+        assert!(
+            tel.procs.iter().all(|p| p.cpu_pct == 0.0 && p.disk_bps == 0.0),
+            "first proc sample after un-hide must establish clean baseline with zero spike"
+        );
+    }
+
+    #[test]
+    fn test_app_history_atomic_save_and_reload_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nfua-tm-ah-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let p = tmp.join("apphistory.json");
+
+        let mut tel = Telemetry::new();
+        tel.app_history_since_iso = "2026-12-08T08:00:00".into();
+        tel.app_history_since = format_iso_since(&tel.app_history_since_iso);
+        tel.app_history.insert(
+            "firefox".into(),
+            AppHistEntry {
+                name: "Firefox".into(),
+                icon: "firefox".into(),
+                cpu_secs: 42.5,
+                net_bytes: 2048.0,
+                gpu_secs: 3.5,
+                last_seen: 1_796_000_000,
+            },
+        );
+        tel.save_app_history_to_path(&p).expect("save apphistory");
+        assert!(p.exists());
+        assert!(!p.with_extension("json.tmp").exists(), "temp file must be atomically renamed");
+
+        let mut tel2 = Telemetry::new();
+        tel2.load_app_history_from_path(&p);
+        assert_eq!(tel2.app_history_since, "12/08/2026 08:00");
+        let rec = tel2.app_history.get("firefox").expect("reloaded firefox entry");
+        assert_eq!(rec.name, "Firefox");
+        assert!((rec.cpu_secs - 42.5).abs() < 0.01);
+        assert!((rec.gpu_secs - 3.5).abs() < 0.01);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_power_usage_trend_ema_tracks_history_not_instantaneous() {
+        let mut tel = Telemetry::new();
+        // Seed a high prior EMA for a group and verify EMA smoothly decays instead of jumping to 0
+        let prev_ema = 40.0f32;
+        let instant = 0.0f32;
+        let next = prev_ema * 0.96 + instant * 0.04;
+        assert!((next - 38.4).abs() < 0.01);
+        assert_ne!(fmt_power_label(next), fmt_power_label(instant));
+
+        // Verify live sample populates power_trend_ema for every current group
+        tel.sample_sys(true, None);
+        assert!(!tel.power_trend_ema.is_empty());
+        assert!(!tel.pid_power_trend_ema.is_empty());
+    }
+}
+
+/// Compute displayed commit limit matching Windows Task Manager (`RAM + Swap`) under
+/// Linux default overcommit modes (`0` or `1`), and kernel `CommitLimit` under strict mode `2`.
+pub fn effective_commit_limit_kb(
+    mem_total_kb: u64,
+    swap_total_kb: u64,
+    kernel_commit_limit_kb: u64,
+    overcommit_mode: u8,
+) -> u64 {
+    if overcommit_mode == 2 {
+        kernel_commit_limit_kb
+    } else {
+        mem_total_kb.saturating_add(swap_total_kb)
+    }
+}
+
+/// Parse `loginctl list-sessions --json=short --no-pager` stdout into `(uid, user, status)` tuples.
+pub fn parse_loginctl_sessions_json(bytes: &[u8]) -> Vec<(u32, String, String)> {
+    let mut found: Vec<(u32, String, String)> = Vec::new();
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(bytes) else {
+        return found;
+    };
+    for v in arr {
+        let cls = v.get("class").and_then(|x| x.as_str()).unwrap_or("");
+        if !cls.is_empty() && cls != "user" {
+            continue;
+        }
+        let uid = v.get("uid").and_then(|x| x.as_u64()).unwrap_or(u64::MAX) as u32;
+        let user = v.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if user.is_empty() || uid == u32::MAX {
+            continue;
+        }
+        let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        let idle = v.get("idle").and_then(|x| x.as_bool()).unwrap_or(false);
+        let status = if state == "closing" {
+            "Signing out".to_string()
+        } else if idle {
+            "Idle".to_string()
+        } else {
+            "Active".to_string()
+        };
+        if !found.iter().any(|(u, _, _)| *u == uid) {
+            found.push((uid, user, status));
+        }
+    }
+    found
+}
+
+fn now_iso_local() -> String {
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = epoch as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// Pick the active GPU engine for a process group from its highest-`gpu_pct` child.
+pub fn pick_group_gpu_engine(children: &[ProcEntry]) -> String {
+    children
+        .iter()
+        .filter(|c| !c.gpu_engine.is_empty())
+        .max_by(|a, b| a.gpu_pct.total_cmp(&b.gpu_pct))
+        .map(|c| c.gpu_engine.clone())
+        .unwrap_or_default()
+}
+
+/// Parse an XDG autostart `.desktop` file strictly inside `[Desktop Entry]`, honoring
+/// `OnlyShowIn` / `NotShowIn` against `current_desktops`.
+/// Returns `(name, icon, exec, publisher, enabled)`.
+pub fn parse_autostart_desktop(
+    raw: &str,
+    is_user: bool,
+    current_desktops: &[String],
+) -> Option<(String, String, String, String, bool)> {
+    let mut in_main = false;
+    let mut name = String::new();
+    let mut icon = String::new();
+    let mut exec = String::new();
+    let mut comment = String::new();
+    let mut hidden = false;
+    let mut only_show: Vec<String> = Vec::new();
+    let mut not_show: Vec<String> = Vec::new();
+    for raw_ln in raw.lines() {
+        let ln = raw_ln.trim();
+        if ln.is_empty() || ln.starts_with('#') {
+            continue;
+        }
+        if ln.starts_with('[') && ln.ends_with(']') {
+            in_main = ln == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if let Some(v) = ln.strip_prefix("Name=") {
+            if name.is_empty() {
+                name = v.trim().to_string();
+            }
+        } else if let Some(v) = ln.strip_prefix("Icon=") {
+            if icon.is_empty() {
+                icon = v.trim().to_string();
+            }
+        } else if let Some(v) = ln.strip_prefix("Exec=") {
+            if exec.is_empty() {
+                exec = v.trim().to_string();
+            }
+        } else if let Some(v) = ln.strip_prefix("Comment=") {
+            if comment.is_empty() {
+                comment = v.trim().to_string();
+            }
+        } else if ln == "Hidden=true" || ln == "X-GNOME-Autostart-enabled=false" {
+            hidden = true;
+        } else if let Some(v) = ln.strip_prefix("OnlyShowIn=") {
+            only_show = v
+                .split(';')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else if let Some(v) = ln.strip_prefix("NotShowIn=") {
+            not_show = v
+                .split(';')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    if !only_show.is_empty()
+        && !current_desktops.is_empty()
+        && !current_desktops.iter().any(|d| only_show.contains(d))
+    {
+        return None;
+    }
+    if !not_show.is_empty() && current_desktops.iter().any(|d| not_show.contains(d)) {
+        return None;
+    }
+    let publisher = if comment.is_empty() {
+        if is_user {
+            "User autostart".into()
+        } else {
+            "System".into()
+        }
+    } else {
+        comment
+    };
+    Some((name, icon, exec, publisher, !hidden))
+}
+
+pub fn classify_service_startup_type(unit_file_state: &str) -> &'static str {
+    match unit_file_state {
+        "enabled" => "Automatic",
+        "disabled" | "masked" => "Disabled",
+        "static" | "indirect" | "enabled-runtime" => "Manual",
+        _ => "Manual",
+    }
+}
+
+pub fn classify_service_status(active: &str, sub: &str) -> &'static str {
+    match (active, sub) {
+        (_, "running") => "Running",
+        (_, "exited") => "Finished",
+        ("failed", _) | (_, "failed") => "Failed",
+        ("activating", _) | (_, "activating") => "Starting",
+        ("deactivating", _) | (_, "deactivating") => "Stopping",
+        _ => "Stopped",
+    }
+}
+
+/// Add uncounted CPU ticks from short-lived children reaped into `cutime + cstime` during `dt`,
+/// subtracting ticks already attributed while those children were alive in the prior tick.
+/// Walks multi-level vanished ancestor chains (e.g. `make -> sh -> gcc -> cc1`) to the nearest
+/// surviving ancestor and excludes subreapers (`PID <= 1`, `systemd`, `init`).
+fn apply_reaped_child_cpu(
+    procs: &mut [ProcEntry],
+    child_deltas: &[u64],
+    prev_pid_ticks: &HashMap<u32, (u64, u64, u64, u32)>,
+    next_prev: &HashMap<u32, (u64, u64, u64, u32)>,
+    hz: f64,
+    dt: f64,
+    ncpus: f64,
+) {
+    let mut already_counted_dead: HashMap<u32, u64> = HashMap::new();
+    for (&old_pid, &(old_ticks, old_cticks, _old_io, old_ppid)) in prev_pid_ticks {
+        if !next_prev.contains_key(&old_pid) {
+            let mut cur = old_ppid;
+            for _ in 0..32 {
+                if cur <= 1 {
+                    break;
+                }
+                if next_prev.contains_key(&cur) {
+                    *already_counted_dead.entry(cur).or_insert(0) +=
+                        old_ticks.saturating_add(old_cticks);
+                    break;
+                }
+                if let Some(&(_, _, _, gp)) = prev_pid_ticks.get(&cur) {
+                    if gp == cur {
+                        break;
+                    }
+                    cur = gp;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let denom = (hz * dt * ncpus).max(1.0);
+    for (p, &cd) in procs.iter_mut().zip(child_deltas.iter()) {
+        if p.pid <= 1 || p.name == "systemd" || p.name == "init" || cd == 0 {
+            continue;
+        }
+        let already = already_counted_dead.get(&p.pid).copied().unwrap_or(0);
+        let net_child_ticks = cd.saturating_sub(already);
+        if net_child_ticks > 0 {
+            let add_pct = ((net_child_ticks as f64 / denom) * 100.0) as f32;
+            p.cpu_pct = (p.cpu_pct + add_pct).clamp(0.0, 100.0);
+            p.power_score =
+                p.cpu_pct * 0.8 + p.gpu_pct * 0.6 + (p.disk_bps / (1024.0 * 1024.0)) as f32 * 0.2;
+        }
     }
 }

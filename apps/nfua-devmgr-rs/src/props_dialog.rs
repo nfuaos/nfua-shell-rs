@@ -1,6 +1,7 @@
 //! Native 200% HiDPI modal Device Properties dialog (`General`, `Driver`, `Details`,
 //! `Events`, `Resources`) and Driver File Details sub-dialog matching `nfua-devmgr/props.py`.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use x11rb::connection::Connection;
@@ -13,6 +14,7 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::{
@@ -26,6 +28,7 @@ use crate::devctl;
 use crate::hw::{self, Device, DriverInfo, Scan};
 use crate::icons::{Badge, IconCache};
 use crate::theme::Palette;
+use crate::ui::{draw_ellipsized, draw_status_pill, fill_round_rect, stroke_round_rect};
 
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_C: u32 = 0x0063;
@@ -51,11 +54,11 @@ enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::General => "General",
-            Tab::Driver => "Driver",
-            Tab::Details => "Details",
-            Tab::Events => "Events",
-            Tab::Resources => "Resources",
+            Tab::General => i18n::tr("General"),
+            Tab::Driver => i18n::tr("Driver"),
+            Tab::Details => i18n::tr("Details"),
+            Tab::Events => i18n::tr("Events"),
+            Tab::Resources => i18n::tr("Resources"),
         }
     }
 }
@@ -219,8 +222,8 @@ pub fn show_properties_dialog(
     can_rollback_driver: bool,
     mut on_host_expose: impl FnMut(),
 ) -> PropsOutcome {
-    let dlg_w = px(410, scale) as u32;
-    let dlg_h = px(470, scale) as u32;
+    let dlg_w = px(460, scale) as u32;
+    let dlg_h = px(500, scale) as u32;
     let (wx, wy) = center_over_parent(conn, screen_num, parent, dlg_w, dlg_h);
 
     let ev_mask = EventMask::EXPOSURE
@@ -236,14 +239,19 @@ pub fn show_properties_dialog(
         wy,
         dlg_w,
         dlg_h,
-        px(360, scale) as u32,
         px(400, scale) as u32,
+        px(440, scale) as u32,
         None,
         ev_mask,
     ) else {
         return PropsOutcome::Closed;
     };
-    setup_dialog_atoms(conn, zw.window, parent, &format!("{} Properties", dev.name));
+    let dlg_title = if i18n::current_locale() == "en" {
+        format!("{} Properties", dev.name)
+    } else {
+        format!("{} — {}", dev.name, i18n::tr("Properties"))
+    };
+    setup_dialog_atoms(conn, zw.window, parent, &dlg_title);
 
     let drv = hw::driver_info(scan, dev);
     let detail_rows = hw::details(scan, dev);
@@ -314,88 +322,134 @@ pub fn show_properties_dialog(
                  hits: &mut HitAreas| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
-        let m = px(7, scale);
+        let m = px(12, scale);
         let b1 = px(1, scale).max(1);
         let lpx = 12.0f32;
-        let btn_h = px(24, scale);
-        let tab_h = px(22, scale);
+        let btn_h = px(28, scale);
+        let tab_h = px(32, scale);
 
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
 
-        // Tabs bar
+        // Segmented Pill Tabs Bar
         hits.tabs.clear();
-        let mut tx = m;
-        let ty = m;
+        let tab_bar = Rect::new(m, m, (w - 2 * m).max(px(100, scale)), tab_h);
+        let tb_rad = pal.pill_rad(tab_bar.w, tab_bar.h, scale);
+        fill_round_rect(surf, tab_bar.x, tab_bar.y, tab_bar.w, tab_bar.h, tb_rad, pal.chrome);
+        stroke_round_rect(surf, tab_bar.x, tab_bar.y, tab_bar.w, tab_bar.h, tb_rad, b1, pal.border);
+
+        let ins = px(3, scale);
+        let avail = (tab_bar.w - ins * 2).max(1);
+        let desired: Vec<i32> = tabs
+            .iter()
+            .map(|tab| {
+                text.measure_width(tab.label(), 11.5, scale, FontRole::UiBold) + px(14, scale)
+            })
+            .collect();
+        let sum_d: i32 = desired.iter().sum::<i32>().max(1);
+        let mut x = tab_bar.x + ins;
         for (i, tab) in tabs.iter().enumerate() {
-            let tw = text.measure_width(tab.label(), lpx, scale, FontRole::UiRegular) + px(16, scale);
-            let r = Rect::new(tx, ty, tw, tab_h);
+            let rem = tab_bar.x + tab_bar.w - ins - x;
+            let tw = if i + 1 == tabs.len() {
+                rem
+            } else {
+                (((desired[i] as i64 * avail as i64) / sum_d as i64) as i32)
+                    .max(px(36, scale))
+                    .min(rem)
+            };
+            let r = Rect::new(x, tab_bar.y + ins, tw, tab_bar.h - ins * 2);
+            x += tw;
             hits.tabs.push(r);
             let sel = i == cur_tab;
-            surf.fill_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h + if sel { b1 } else { 0 },
-                if sel { pal.dialog } else { pal.dialog_strip },
-            );
-            surf.stroke_rect(r.x, r.y, r.w, r.h, b1, pal.border);
             if sel {
-                // erase bottom border so tab connects to pane
-                surf.fill_rect(r.x + b1, r.y + r.h - b1, r.w - 2 * b1, b1 * 2, pal.dialog);
+                let srad = pal.pill_rad(r.w, r.h, scale);
+                fill_round_rect(surf, r.x, r.y, r.w, r.h, srad, pal.accent);
             }
-            let fg = if sel { pal.text } else { pal.text_dim };
-            surf.draw_text(
+            let role = if sel {
+                FontRole::UiBold
+            } else {
+                FontRole::UiRegular
+            };
+            let fg = if sel { pal.accent_text } else { pal.text_dim };
+            let lbl = tab.label();
+            let lbl_w = text.measure_width(lbl, 11.5, scale, role);
+            draw_ellipsized(
+                surf,
                 text,
-                r.x + px(8, scale),
-                r.y + px(15, scale),
-                r.x + r.w - 2,
-                tab.label(),
-                lpx,
+                r.x + ((r.w - lbl_w) / 2).max(px(4, scale)),
+                r.y + (r.h + px(8, scale)) / 2,
+                (r.w - px(8, scale)).max(8),
+                lbl,
+                11.5,
                 scale,
-                FontRole::UiRegular,
+                role,
                 fg,
             );
-            tx += tw - b1;
         }
 
-        // Tab pane
-        let pane_y = ty + tab_h - b1;
-        let strip_h = btn_h + m * 2;
-        let pane_h = (h - pane_y - strip_h).max(px(120, scale));
-        let pane = Rect::new(m, pane_y, w - 2 * m, pane_h);
-        surf.fill_rect(pane.x, pane.y, pane.w, pane.h, pal.dialog);
-        surf.stroke_rect(pane.x, pane.y, pane.w, pane.h, b1, pal.border);
-        // Keep active tab seamless over top border
-        if let Some(ar) = hits.tabs.get(cur_tab) {
-            surf.fill_rect(ar.x + b1, pane.y, ar.w - 2 * b1, b1, pal.dialog);
-        }
+        // Main Elevated Content Card
+        let pane_y = tab_bar.y + tab_bar.h + px(10, scale);
+        let strip_h = btn_h + px(20, scale);
+        let pane_h = (h - pane_y - strip_h - px(6, scale)).max(px(120, scale));
+        let pane = Rect::new(m, pane_y, (w - 2 * m).max(px(100, scale)), pane_h);
+        pal.draw_card(surf, pane.x, pane.y, pane.w, pane.h, scale);
+        let inp_rad = pal.input_rad(pane.w, px(26, scale), scale);
 
         // Inner page padding
-        let pm = px(10, scale);
+        let pm = px(14, scale);
         let ix = pane.x + pm;
         let iy = pane.y + pm;
         let iw = pane.w - 2 * pm;
         let ib = pane.y + pane.h - pm;
 
-        // Big 32px header icon + device name (present on every tab)
-        let ic_sz = px(32, scale);
+        // Header icon tile + device name + crisp status pill
+        let tile_sz = px(40, scale);
+        let ic_sz = px(26, scale);
+        let tile_rad = pal.tile_rad(tile_sz, tile_sz, scale);
+        fill_round_rect(surf, ix, iy, tile_sz, tile_sz, tile_rad, pal.card2);
+        stroke_round_rect(surf, ix, iy, tile_sz, tile_sz, tile_rad, b1, pal.border);
         let dev_ic = icons
             .device(dev.icon_key(), ic_sz as u32, badge_of(dev), false, pal)
             .clone();
-        dev_ic.blit_to(surf, ix, iy);
-        surf.draw_text(
+        dev_ic.blit_to(surf, ix + (tile_sz - ic_sz) / 2, iy + (tile_sz - ic_sz) / 2);
+
+        let (st_lbl, st_fg, st_bg, st_bdr) = match badge_of(dev) {
+            Badge::Disabled => (i18n::tr("Disabled"), pal.dis_fg, pal.dis_bg, pal.dis_border),
+            Badge::Warning => (i18n::tr("Warning"), pal.warn_fg, pal.warn_bg, pal.warn_border),
+            Badge::None => (i18n::tr("Enabled"), pal.ok_fg, pal.ok_bg, pal.ok_border),
+        };
+        let pill_h = px(22, scale);
+        let est_pw = text.measure_width(st_lbl, 10.5, scale, FontRole::UiBold) + px(24, scale);
+        let pill_x = ix + iw - est_pw;
+        draw_status_pill(
+            surf,
             text,
-            ix + ic_sz + px(18, scale),
-            iy + px(21, scale),
-            ix + iw,
-            &dev.name,
-            lpx,
+            pal,
+            pill_x,
+            iy + (tile_sz - pill_h) / 2,
+            pill_h,
+            est_pw,
+            st_lbl,
+            st_fg,
+            st_bg,
+            st_bdr,
             scale,
-            FontRole::UiRegular,
+        );
+        let title_x = ix + tile_sz + px(12, scale);
+        let title_w = (pill_x - px(8, scale) - title_x).max(px(40, scale));
+        draw_ellipsized(
+            surf,
+            text,
+            title_x,
+            iy + (tile_sz + px(8, scale)) / 2,
+            title_w,
+            &dev.name,
+            13.0,
+            scale,
+            FontRole::UiBold,
             pal.text,
         );
 
-        let mut cy = iy + ic_sz + px(10, scale);
+        let mut cy = iy + tile_sz + px(12, scale);
         hits.drv_btns = [Rect::default(); 5];
         hits.combo = Rect::default();
         hits.combo_popup = Rect::default();
@@ -406,58 +460,77 @@ pub fn show_properties_dialog(
             Tab::General => {
                 surf.fill_rect(ix, cy, iw, b1, pal.line);
                 cy += px(11, scale);
-                let col2 = ix + px(105, scale);
                 let row_h = px(20, scale);
-                let rows = [
-                    ("Device type:", dev.category_name()),
-                    ("Manufacturer:", &dev.manufacturer),
+                let rows: [(&str, Cow<'_, str>); 3] = [
+                    (i18n::tr("Device type:"), i18n::tr_dyn(dev.category_name())),
+                    (i18n::tr("Manufacturer:"), i18n::tr_dyn(&dev.manufacturer)),
                     (
-                        "Location:",
+                        i18n::tr("Location:"),
                         if dev.location.is_empty() {
-                            "Unknown"
+                            Cow::Borrowed(i18n::tr("Unknown"))
                         } else {
-                            &dev.location
+                            i18n::tr_dyn(&dev.location)
                         },
                     ),
                 ];
+                let kw = rows
+                    .iter()
+                    .map(|(k, _)| text.measure_width(k, lpx, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    + px(12, scale);
+                let col2 = ix + kw.clamp(px(105, scale), (iw * 46 / 100).max(px(105, scale)));
                 for (k, v) in rows {
-                    surf.draw_text(text, ix, cy + px(13, scale), col2 - 4, k, lpx, scale, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, col2, cy + px(13, scale), ix + iw, v, lpx, scale, FontRole::UiRegular, pal.text);
+                    draw_ellipsized(
+                        surf,
+                        text,
+                        ix,
+                        cy + px(13, scale),
+                        (col2 - ix - px(6, scale)).max(px(40, scale)),
+                        k,
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                    draw_ellipsized(
+                        surf,
+                        text,
+                        col2,
+                        cy + px(13, scale),
+                        (ix + iw - col2).max(px(40, scale)),
+                        &v,
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
                     cy += row_h;
                 }
                 cy += px(10, scale);
 
-                // Device status groupbox
-                let gb_y = cy + px(7, scale);
-                let gb_h = (ib - gb_y).max(px(80, scale));
-                surf.stroke_rect(ix, gb_y, iw, gb_h, b1, pal.border);
-                let title = "Device status";
-                let ttw = text.measure_width(title, lpx, scale, FontRole::UiRegular);
-                surf.fill_rect(ix + px(16, scale), cy, ttw + px(8, scale), px(14, scale), pal.dialog);
+                // Device status card
                 surf.draw_text(
                     text,
-                    ix + px(20, scale),
+                    ix,
                     cy + px(11, scale),
                     ix + iw,
-                    title,
-                    lpx,
+                    i18n::tr("Device status"),
+                    11.5,
                     scale,
-                    FontRole::UiRegular,
-                    pal.text,
+                    FontRole::UiBold,
+                    pal.text_dim,
                 );
-                let bm = px(8, scale);
-                let bx = ix + bm;
-                let by = gb_y + bm + px(4, scale);
-                let bw = iw - 2 * bm;
-                let bh = (gb_h - bm * 2 - px(4, scale)).max(px(40, scale));
-                surf.fill_rect(bx, by, bw, bh, pal.field);
-                surf.stroke_rect(bx, by, bw, bh, b1, pal.border);
+                let by = cy + px(18, scale);
+                let bh = (ib - by).max(px(56, scale));
+                pal.draw_subcard(surf, ix, by, iw, bh, scale);
+                let bw = iw;
 
-                let mut status_txt = dev.status_text().to_string();
+                let mut status_txt = i18n::tr_dyn(dev.status_text()).into_owned();
                 if dev.problem.as_ref().map(|(c, _)| *c) == Some(28) {
-                    status_txt.push_str(
+                    status_txt.push_str(i18n::tr(
                         "\n\nThere is no driver for this device on this system (no kernel module claims it). Update Driver on the Driver tab lists what the distribution offers for it.",
-                    );
+                    ));
                 }
                 let lines = wrap_lines(text, &status_txt, bw - px(10, scale), lpx, scale, FontRole::UiRegular);
                 let mut sy = by + px(16, scale);
@@ -468,9 +541,9 @@ pub fn show_properties_dialog(
                     if !ln.is_empty() {
                         surf.draw_text(
                             text,
-                            bx + px(5, scale),
+                            ix + px(10, scale),
                             sy,
-                            bx + bw - px(5, scale),
+                            ix + bw - px(10, scale),
                             &ln,
                             lpx,
                             scale,
@@ -484,41 +557,45 @@ pub fn show_properties_dialog(
             Tab::Driver => {
                 surf.fill_rect(ix, cy, iw, b1, pal.line);
                 cy += px(11, scale);
-                let col2 = ix + px(110, scale);
                 let row_h = px(20, scale);
                 let mut rows: Vec<(&str, String)> = Vec::new();
                 if drv.none {
-                    rows.push(("Driver Provider:", "Not available".into()));
-                    rows.push(("Driver Date:", "Not available".into()));
-                    rows.push(("Driver Version:", "Not available".into()));
-                    rows.push(("Digital Signer:", "Not available".into()));
+                    let na = i18n::tr("Not available");
+                    rows.push((i18n::tr("Driver Provider:"), na.into()));
+                    rows.push((i18n::tr("Driver Date:"), na.into()));
+                    rows.push((i18n::tr("Driver Version:"), na.into()));
+                    rows.push((i18n::tr("Digital Signer:"), na.into()));
                 } else {
                     let dlabel = if !drv.module.is_empty() && drv.module != drv.name {
-                        format!("{}  (module {})", drv.name, drv.module)
+                        if i18n::current_locale() == "en" {
+                            format!("{}  (module {})", drv.name, drv.module)
+                        } else {
+                            format!("{}  ({}: {})", drv.name, i18n::tr("Kernel module"), drv.module)
+                        }
                     } else {
                         drv.name.clone()
                     };
-                    rows.push(("Driver:", dlabel));
+                    rows.push((i18n::tr("Driver:"), dlabel));
                     rows.push((
-                        "Driver Provider:",
+                        i18n::tr("Driver Provider:"),
                         if drv.provider.is_empty() {
-                            "Unknown".into()
+                            i18n::tr("Unknown").into()
                         } else {
-                            drv.provider.clone()
+                            i18n::tr_dyn(&drv.provider).into_owned()
                         },
                     ));
                     rows.push((
-                        "Driver Date:",
+                        i18n::tr("Driver Date:"),
                         if drv.date.is_empty() {
-                            "Not available".into()
+                            i18n::tr("Not available").into()
                         } else {
                             drv.date.clone()
                         },
                     ));
                     rows.push((
-                        "Driver Version:",
+                        i18n::tr("Driver Version:"),
                         if drv.version.is_empty() {
-                            "Not available".into()
+                            i18n::tr("Not available").into()
                         } else {
                             drv.version.clone()
                         },
@@ -526,62 +603,97 @@ pub fn show_properties_dialog(
                     let signer = if !drv.signer.is_empty() {
                         drv.signer.clone()
                     } else if drv.builtin {
-                        "Part of the signed kernel image".into()
+                        i18n::tr("Part of the signed kernel image").into()
                     } else {
-                        "Not digitally signed".into()
+                        i18n::tr("Not digitally signed").into()
                     };
-                    rows.push(("Digital Signer:", signer));
+                    rows.push((i18n::tr("Digital Signer:"), signer));
                 }
+                let kw = rows
+                    .iter()
+                    .map(|(k, _)| text.measure_width(k, lpx, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    + px(12, scale);
+                let col2 = ix + kw.clamp(px(110, scale), (iw * 46 / 100).max(px(110, scale)));
                 for (k, v) in &rows {
-                    surf.draw_text(text, ix, cy + px(13, scale), col2 - 4, k, lpx, scale, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, col2, cy + px(13, scale), ix + iw, v, lpx, scale, FontRole::UiRegular, pal.text);
+                    draw_ellipsized(
+                        surf,
+                        text,
+                        ix,
+                        cy + px(13, scale),
+                        (col2 - ix - px(6, scale)).max(px(40, scale)),
+                        k,
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                    draw_ellipsized(
+                        surf,
+                        text,
+                        col2,
+                        cy + px(13, scale),
+                        (ix + iw - col2).max(px(40, scale)),
+                        v,
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
                     cy += row_h;
                 }
                 if drv.none {
                     cy += px(4, scale);
-                    let note = "No driver files are required or have been loaded for this device.";
+                    let note = i18n::tr("No driver files are required or have been loaded for this device.");
                     for ln in wrap_lines(text, note, iw, lpx, scale, FontRole::UiRegular) {
                         surf.draw_text(text, ix, cy + px(13, scale), ix + iw, &ln, lpx, scale, FontRole::UiRegular, pal.text);
                         cy += px(16, scale);
                     }
                 }
                 cy += px(10, scale);
-                let bw = px(110, scale);
-                let desc_x = ix + bw + px(12, scale);
-                let desc_w = (ix + iw - desc_x).max(px(80, scale));
                 let dis_lbl = if disable_word == "Enable" {
-                    "Enable Device"
+                    i18n::tr("Enable Device")
                 } else {
-                    "Disable Device"
+                    i18n::tr("Disable Device")
                 };
                 let dis_desc = if disable_word == "Enable" {
-                    "Enable the device."
+                    i18n::tr("Enable the device.")
                 } else {
-                    "Disable the device."
+                    i18n::tr("Disable the device.")
                 };
                 let actions = [
                     (
-                        "Driver Details",
-                        "View details about the installed driver files.",
+                        i18n::tr("Driver Details"),
+                        i18n::tr("View details about the installed driver files."),
                         !drv.none,
                     ),
                     (
-                        "Update Driver",
-                        "Choose another driver or update the firmware of this device.",
+                        i18n::tr("Update Driver"),
+                        i18n::tr("Choose another driver or update the firmware of this device."),
                         can_update_driver,
                     ),
                     (
-                        "Roll Back Driver",
-                        "If the device fails after a driver change, go back to the driver it used before.",
+                        i18n::tr("Roll Back Driver"),
+                        i18n::tr("If the device fails after a driver change, go back to the driver it used before."),
                         can_rollback_driver,
                     ),
                     (dis_lbl, dis_desc, disable_on),
                     (
-                        "Uninstall Device",
-                        "Uninstall the device from the system (Advanced).",
+                        i18n::tr("Uninstall Device"),
+                        i18n::tr("Uninstall the device from the system (Advanced)."),
                         false,
                     ),
                 ];
+                let max_bw = actions
+                    .iter()
+                    .map(|(lbl, _, _)| text.measure_width(lbl, 11.5, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    + px(22, scale);
+                let bw = max_bw.clamp(px(110, scale), (iw * 46 / 100).max(px(110, scale)));
+                let desc_x = ix + bw + px(12, scale);
+                let desc_w = (ix + iw - desc_x).max(px(80, scale));
                 for (i, (blbl, bdesc, enabled)) in actions.iter().enumerate() {
                     let br = Rect::new(ix, cy, bw, btn_h);
                     hits.drv_btns[i] = br;
@@ -598,18 +710,20 @@ pub fn show_properties_dialog(
                 }
             }
             Tab::Details => {
-                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, "Property", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, i18n::tr("Property"), lpx, scale, FontRole::UiRegular, pal.text);
                 cy += px(18, scale);
                 let ch = px(23, scale);
                 let combo_r = Rect::new(ix, cy, iw, ch);
                 hits.combo = combo_r;
-                surf.fill_rect(combo_r.x, combo_r.y, combo_r.w, combo_r.h, pal.field);
-                surf.stroke_rect(
+                fill_round_rect(surf, combo_r.x, combo_r.y, combo_r.w, combo_r.h, inp_rad, pal.field);
+                stroke_round_rect(
+                    surf,
                     combo_r.x,
                     combo_r.y,
                     combo_r.w,
                     combo_r.h,
-                    b1,
+                    inp_rad,
+                    if combo_open { px(2, scale).max(2) } else { b1 },
                     if combo_open {
                         pal.field_border_focus
                     } else {
@@ -618,14 +732,14 @@ pub fn show_properties_dialog(
                 );
                 let cur_prop = detail_rows
                     .get(prop_idx)
-                    .map(|(k, _)| k.as_str())
-                    .unwrap_or("");
+                    .map(|(k, _)| i18n::tr_dyn(k.as_str()))
+                    .unwrap_or_default();
                 surf.draw_text(
                     text,
                     combo_r.x + px(5, scale),
                     combo_r.y + px(16, scale),
                     combo_r.x + combo_r.w - px(22, scale),
-                    cur_prop,
+                    &cur_prop,
                     lpx,
                     scale,
                     FontRole::UiRegular,
@@ -639,16 +753,17 @@ pub fn show_properties_dialog(
                 );
 
                 cy += ch + px(10, scale);
-                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, "Value", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, i18n::tr("Value"), lpx, scale, FontRole::UiRegular, pal.text);
                 cy += px(18, scale);
 
                 let list_h = (ib - cy).max(px(60, scale));
                 let list_r = Rect::new(ix, cy, iw, list_h);
                 hits.val_list = list_r;
-                let row_h = px(18, scale);
+                let row_h = px(20, scale);
                 hits.val_row_h = row_h;
-                surf.fill_rect(list_r.x, list_r.y, list_r.w, list_r.h, pal.field);
-                surf.stroke_rect(list_r.x, list_r.y, list_r.w, list_r.h, b1, pal.border);
+                let list_rad = pal.tile_rad(list_r.w, list_r.h, scale);
+                fill_round_rect(surf, list_r.x, list_r.y, list_r.w, list_r.h, list_rad, pal.field);
+                stroke_round_rect(surf, list_r.x, list_r.y, list_r.w, list_r.h, list_rad, b1, pal.border);
 
                 if let Some((_, vals)) = detail_rows.get(prop_idx) {
                     let vis = ((list_h - 2 * b1) / row_h).max(1) as usize;
@@ -668,12 +783,13 @@ pub fn show_properties_dialog(
                             );
                         }
                         let fg = if is_sel { pal.accent_text } else { pal.field_text };
+                        let disp_v = i18n::tr_dyn(v);
                         surf.draw_text(
                             text,
                             list_r.x + px(5, scale),
                             ry + px(13, scale),
                             list_r.x + list_r.w - sb_w - px(4, scale),
-                            v,
+                            &disp_v,
                             lpx,
                             scale,
                             FontRole::UiRegular,
@@ -705,8 +821,9 @@ pub fn show_properties_dialog(
                     hits.combo_popup = pr;
                     hits.combo_item_h = ih;
                     hits.combo_visible = ((pr.h - 2 * b1) / ih).max(1) as usize;
-                    surf.fill_rect(pr.x, pr.y, pr.w, pr.h, pal.list);
-                    surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, b1, pal.list_border);
+                    let pop_rad = pal.tile_rad(pr.w, pr.h, scale);
+                    fill_round_rect(surf, pr.x, pr.y, pr.w, pr.h, pop_rad, pal.list);
+                    stroke_round_rect(surf, pr.x, pr.y, pr.w, pr.h, pop_rad, b1, pal.accent);
                     let start = combo_scroll.min(detail_rows.len().saturating_sub(hits.combo_visible));
                     // More properties than fit: show a scrollbar so the hidden ones are discoverable.
                     let pop_sb_w = if detail_rows.len() > hits.combo_visible {
@@ -727,12 +844,13 @@ pub fn show_properties_dialog(
                         if hi {
                             surf.fill_rect(pr.x + b1, ry, pr.w - 2 * b1 - pop_sb_w, ih, pal.hover);
                         }
+                        let disp_k = i18n::tr_dyn(k);
                         surf.draw_text(
                             text,
                             pr.x + px(5, scale),
                             ry + px(14, scale),
                             pr.x + pr.w - pop_sb_w - px(5, scale),
-                            k,
+                            &disp_k,
                             lpx,
                             scale,
                             FontRole::UiRegular,
@@ -763,21 +881,25 @@ pub fn show_properties_dialog(
                 let tbl = Rect::new(ix, cy, iw, tbl_h);
                 hits.evt_list = tbl;
                 hits.evt_row_h = row_h;
-                surf.fill_rect(tbl.x, tbl.y, tbl.w, tbl.h, pal.field);
-                surf.stroke_rect(tbl.x, tbl.y, tbl.w, tbl.h, b1, pal.border);
+                let tbl_rad = pal.tile_rad(tbl.w, tbl.h, scale);
+                fill_round_rect(surf, tbl.x, tbl.y, tbl.w, tbl.h, tbl_rad, pal.field);
+                stroke_round_rect(surf, tbl.x, tbl.y, tbl.w, tbl.h, tbl_rad, b1, pal.border);
 
                 // Size the timestamp column to the widest timestamp so it is never cut off.
+                let ts_hdr = i18n::tr("Timestamp");
+                let ts_hdr_w = text.measure_width(ts_hdr, lpx, scale, FontRole::UiRegular);
                 let widest_ts = events
                     .iter()
                     .map(|(ts, _)| text.measure_width(ts, lpx, scale, FontRole::UiRegular))
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .max(ts_hdr_w);
                 let c1_w = events_ts_col_width(widest_ts, px(150, scale), px(14, scale), tbl.w);
-                surf.fill_rect(tbl.x + b1, tbl.y + b1, tbl.w - 2 * b1, hdr_h, pal.dialog);
+                surf.fill_rect(tbl.x + b1, tbl.y + b1, tbl.w - 2 * b1, hdr_h, pal.card2);
                 surf.fill_rect(tbl.x + b1, tbl.y + hdr_h, tbl.w - 2 * b1, b1, pal.line);
                 surf.fill_rect(tbl.x + c1_w, tbl.y + b1, b1, hdr_h, pal.header_line);
-                surf.draw_text(text, tbl.x + px(5, scale), tbl.y + px(14, scale), tbl.x + c1_w - 4, "Timestamp", lpx, scale, FontRole::UiRegular, pal.text_dim);
-                surf.draw_text(text, tbl.x + c1_w + px(5, scale), tbl.y + px(14, scale), tbl.x + tbl.w - 4, "Description", lpx, scale, FontRole::UiRegular, pal.text_dim);
+                surf.draw_text(text, tbl.x + px(5, scale), tbl.y + px(14, scale), tbl.x + c1_w - 4, ts_hdr, lpx, scale, FontRole::UiRegular, pal.text_dim);
+                surf.draw_text(text, tbl.x + c1_w + px(5, scale), tbl.y + px(14, scale), tbl.x + tbl.w - 4, i18n::tr("Description"), lpx, scale, FontRole::UiRegular, pal.text_dim);
 
                 let vis = ((tbl.h - hdr_h - 2 * b1) / row_h).max(1) as usize;
                 let start = evt_scroll.min(events.len().saturating_sub(vis));
@@ -794,10 +916,11 @@ pub fn show_properties_dialog(
                 }
 
                 let iy2 = tbl.y + tbl.h + px(8, scale);
-                surf.draw_text(text, ix, iy2 + px(12, scale), ix + iw, "Information", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, iy2 + px(12, scale), ix + iw, i18n::tr("Information"), lpx, scale, FontRole::UiRegular, pal.text);
                 let ibox_y = iy2 + px(18, scale);
-                surf.fill_rect(ix, ibox_y, iw, info_h, pal.field);
-                surf.stroke_rect(ix, ibox_y, iw, info_h, b1, pal.border);
+                let ibox_rad = pal.tile_rad(iw, info_h, scale);
+                fill_round_rect(surf, ix, ibox_y, iw, info_h, ibox_rad, pal.field);
+                stroke_round_rect(surf, ix, ibox_y, iw, info_h, ibox_rad, b1, pal.border);
                 if let Some((ts, msg)) = events.get(evt_sel) {
                     let full = format!("{ts}\n{msg}");
                     let mut ly = ibox_y + px(15, scale);
@@ -814,7 +937,7 @@ pub fn show_properties_dialog(
                     ix,
                     ib - px(2, scale),
                     ix + iw,
-                    "Kernel log of this boot (journalctl -k), newest first.",
+                    i18n::tr("Kernel log of this boot (journalctl -k), newest first."),
                     lpx,
                     scale,
                     FontRole::UiRegular,
@@ -822,7 +945,7 @@ pub fn show_properties_dialog(
                 );
             }
             Tab::Resources => {
-                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, "Resource settings:", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, cy + px(12, scale), ix + iw, i18n::tr("Resource settings:"), lpx, scale, FontRole::UiRegular, pal.text);
                 cy += px(18, scale);
                 let conf_h = px(58, scale);
                 let below_h = px(44, scale) + conf_h;
@@ -830,44 +953,75 @@ pub fn show_properties_dialog(
                 let tbl = Rect::new(ix, cy, iw, tbl_h);
                 let hdr_h = px(20, scale);
                 let row_h = px(18, scale);
-                let c1_w = px(120, scale);
-                surf.fill_rect(tbl.x, tbl.y, tbl.w, tbl.h, pal.field);
-                surf.stroke_rect(tbl.x, tbl.y, tbl.w, tbl.h, b1, pal.border);
-                surf.fill_rect(tbl.x + b1, tbl.y + b1, tbl.w - 2 * b1, hdr_h, pal.dialog);
+                let res_hdr = i18n::tr("Resource type");
+                let max_rw = dev
+                    .resources
+                    .iter()
+                    .map(|(k, _)| text.measure_width(&i18n::tr_dyn(k), lpx, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0)
+                    .max(text.measure_width(res_hdr, lpx, scale, FontRole::UiRegular))
+                    + px(14, scale);
+                let c1_w = max_rw.clamp(px(120, scale), (tbl.w * 48 / 100).max(px(120, scale)));
+                let res_rad = pal.tile_rad(tbl.w, tbl.h, scale);
+                fill_round_rect(surf, tbl.x, tbl.y, tbl.w, tbl.h, res_rad, pal.field);
+                stroke_round_rect(surf, tbl.x, tbl.y, tbl.w, tbl.h, res_rad, b1, pal.border);
+                surf.fill_rect(tbl.x + b1, tbl.y + b1, tbl.w - 2 * b1, hdr_h, pal.card2);
                 surf.fill_rect(tbl.x + b1, tbl.y + hdr_h, tbl.w - 2 * b1, b1, pal.line);
                 surf.fill_rect(tbl.x + c1_w, tbl.y + b1, b1, hdr_h, pal.header_line);
-                surf.draw_text(text, tbl.x + px(5, scale), tbl.y + px(14, scale), tbl.x + c1_w - 4, "Resource type", lpx, scale, FontRole::UiRegular, pal.text_dim);
-                surf.draw_text(text, tbl.x + c1_w + px(5, scale), tbl.y + px(14, scale), tbl.x + tbl.w - 4, "Setting", lpx, scale, FontRole::UiRegular, pal.text_dim);
+                surf.draw_text(text, tbl.x + px(5, scale), tbl.y + px(14, scale), tbl.x + c1_w - 4, res_hdr, lpx, scale, FontRole::UiRegular, pal.text_dim);
+                surf.draw_text(text, tbl.x + c1_w + px(5, scale), tbl.y + px(14, scale), tbl.x + tbl.w - 4, i18n::tr("Setting"), lpx, scale, FontRole::UiRegular, pal.text_dim);
 
                 let vis = ((tbl.h - hdr_h - 2 * b1) / row_h).max(1) as usize;
                 let start = res_scroll.min(dev.resources.len().saturating_sub(vis));
                 for (vi, (k, v)) in dev.resources.iter().skip(start).take(vis).enumerate() {
                     let ry = tbl.y + hdr_h + b1 + vi as i32 * row_h;
-                    surf.draw_text(text, tbl.x + px(5, scale), ry + px(13, scale), tbl.x + c1_w - 4, k, lpx, scale, FontRole::UiRegular, pal.field_text);
+                    draw_ellipsized(
+                        surf,
+                        text,
+                        tbl.x + px(5, scale),
+                        ry + px(13, scale),
+                        (c1_w - px(9, scale)).max(px(30, scale)),
+                        &i18n::tr_dyn(k),
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.field_text,
+                    );
                     surf.draw_text(text, tbl.x + c1_w + px(5, scale), ry + px(13, scale), tbl.x + tbl.w - 4, v, lpx, scale, FontRole::UiRegular, pal.field_text);
                 }
 
                 let mut y2 = tbl.y + tbl.h + px(10, scale);
-                surf.draw_text(text, ix, y2 + px(12, scale), ix + iw, "Setting based on:   Current configuration", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, y2 + px(12, scale), ix + iw, i18n::tr("Setting based on:   Current configuration"), lpx, scale, FontRole::UiRegular, pal.text);
                 y2 += px(20, scale);
-                surf.draw_text(text, ix, y2 + px(12, scale), ix + iw, "Conflicting device list:", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, y2 + px(12, scale), ix + iw, i18n::tr("Conflicting device list:"), lpx, scale, FontRole::UiRegular, pal.text);
                 y2 += px(16, scale);
                 let ch2 = (ib - y2).max(px(36, scale));
-                surf.fill_rect(ix, y2, iw, ch2, pal.field);
-                surf.stroke_rect(ix, y2, iw, ch2, b1, pal.border);
-                surf.draw_text(text, ix + px(5, scale), y2 + px(15, scale), ix + iw - 4, "No conflicts.", lpx, scale, FontRole::UiRegular, pal.field_text);
+                let ch2_rad = pal.tile_rad(iw, ch2, scale);
+                fill_round_rect(surf, ix, y2, iw, ch2, ch2_rad, pal.field);
+                stroke_round_rect(surf, ix, y2, iw, ch2, ch2_rad, b1, pal.border);
+                surf.draw_text(text, ix + px(5, scale), y2 + px(15, scale), ix + iw - 4, i18n::tr("No conflicts."), lpx, scale, FontRole::UiRegular, pal.field_text);
             }
         }
 
-        // Bottom strip: [OK] [Cancel]
-        let bw = px(75, scale);
-        let by = h - m - btn_h;
+        // Bottom chrome strip: [OK] [Cancel]
+        let sy = h - strip_h;
+        surf.fill_rect(0, sy, w, strip_h, pal.chrome);
+        surf.fill_rect(0, sy, w, b1, pal.border);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let bw = text
+            .measure_width(ok_lbl, 11.5, scale, FontRole::UiBold)
+            .max(text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiRegular))
+            + px(24, scale);
+        let bw = bw.max(px(82, scale));
+        let by = sy + (strip_h - btn_h) / 2;
         let cx = w - m - bw;
-        let ox = cx - px(7, scale) - bw;
+        let ox = cx - px(8, scale) - bw;
         hits.ok = Rect::new(ox, by, bw, btn_h);
         hits.cancel = Rect::new(cx, by, bw, btn_h);
-        draw_btn(surf, text, hits.ok, "OK", true, true, hover_btn == Some(100), pal, scale);
-        draw_btn(surf, text, hits.cancel, "Cancel", true, false, hover_btn == Some(101), pal, scale);
+        draw_btn(surf, text, hits.ok, ok_lbl, true, true, hover_btn == Some(100), pal, scale);
+        draw_btn(surf, text, hits.cancel, cancel_lbl, true, false, hover_btn == Some(101), pal, scale);
     };
 
     paint(
@@ -909,8 +1063,7 @@ pub fn show_properties_dialog(
     };
 
     let mut outcome = PropsOutcome::Closed;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         let mut dirty = false;
         match ev {
             Event::SelectionRequest(req) => {
@@ -1106,8 +1259,8 @@ pub fn show_properties_dialog(
                     }
                 } else if bp.detail == 3 && tabs[cur_tab] == Tab::Details && hits.val_list.contains(x, y) {
                     let items = vec![
-                        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C"),
-                        MenuItem::action("select_all", "Select All").with_shortcut("Ctrl+A"),
+                        MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C"),
+                        MenuItem::action("select_all", i18n::tr("Select All")).with_shortcut("Ctrl+A"),
                     ];
                     let mut rep = || {
                         let _ = surf.present(conn, zw.window, zw.gc, zw.depth);
@@ -1188,14 +1341,12 @@ pub fn show_properties_dialog(
                         val_scroll = 0;
                         dirty = true;
                     }
-                } else if sym == XK_UP && tabs[cur_tab] == Tab::Details {
-                    if prop_idx > 0 {
-                        prop_idx -= 1;
-                        val_sel = Some(0);
-                        val_all_selected = false;
-                        val_scroll = 0;
-                        dirty = true;
-                    }
+                } else if sym == XK_UP && tabs[cur_tab] == Tab::Details && prop_idx > 0 {
+                    prop_idx -= 1;
+                    val_sel = Some(0);
+                    val_all_selected = false;
+                    val_scroll = 0;
+                    dirty = true;
                 }
             }
             _ => {}
@@ -1245,8 +1396,8 @@ fn show_driver_details_dialog(
     drv: &DriverInfo,
     mut on_host_expose: impl FnMut(),
 ) {
-    let dlg_w = px(380, scale) as u32;
-    let dlg_h = px(400, scale) as u32;
+    let dlg_w = px(420, scale) as u32;
+    let dlg_h = px(420, scale) as u32;
     let (wx, wy) = center_over_parent(conn, screen_num, parent, dlg_w, dlg_h);
     let ev_mask = EventMask::EXPOSURE
         | EventMask::KEY_PRESS
@@ -1266,7 +1417,7 @@ fn show_driver_details_dialog(
     ) else {
         return;
     };
-    setup_dialog_atoms(conn, zw.window, parent, "Driver File Details");
+    setup_dialog_atoms(conn, zw.window, parent, i18n::tr("Driver File Details"));
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, dlg_w, dlg_h);
@@ -1285,35 +1436,37 @@ fn show_driver_details_dialog(
                  list_rect: &mut Rect| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
-        let m = px(10, scale);
+        let m = px(14, scale);
         let b1 = px(1, scale).max(1);
         let lpx = 12.0f32;
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
 
         let ic_sz = px(32, scale);
         let dev_ic = icons
             .device(dev.icon_key(), ic_sz as u32, badge_of(dev), false, pal)
             .clone();
         dev_ic.blit_to(surf, m, m);
-        surf.draw_text(
+        draw_ellipsized(
+            surf,
             text,
-            m + ic_sz + px(18, scale),
+            m + ic_sz + px(14, scale),
             m + px(21, scale),
-            w - m,
+            (w - m * 2 - ic_sz - px(14, scale)).max(px(40, scale)),
             &dev.name,
-            lpx,
+            13.0,
             scale,
-            FontRole::UiRegular,
+            FontRole::UiBold,
             pal.text,
         );
 
         let mut cy = m + ic_sz + px(10, scale);
-        surf.draw_text(text, m, cy + px(12, scale), w - m, "Driver files:", lpx, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, m, cy + px(12, scale), w - m, i18n::tr("Driver files:"), lpx, scale, FontRole::UiBold, pal.text_dim);
         cy += px(18, scale);
         let lh = px(150, scale);
         *list_rect = Rect::new(m, cy, w - 2 * m, lh);
-        surf.fill_rect(list_rect.x, list_rect.y, list_rect.w, list_rect.h, pal.field);
-        surf.stroke_rect(list_rect.x, list_rect.y, list_rect.w, list_rect.h, b1, pal.border);
+        let lrad = pal.tile_rad(list_rect.w, list_rect.h, scale);
+        fill_round_rect(surf, list_rect.x, list_rect.y, list_rect.w, list_rect.h, lrad, pal.field);
+        stroke_round_rect(surf, list_rect.x, list_rect.y, list_rect.w, list_rect.h, lrad, b1, pal.border);
 
         let row_h = px(18, scale);
         for (i, (fname, _)) in drv.files.iter().enumerate() {
@@ -1329,7 +1482,6 @@ fn show_driver_details_dialog(
         }
 
         cy += lh + px(12, scale);
-        let col2 = m + px(95, scale);
         let desc = drv
             .files
             .get(sel_row)
@@ -1337,33 +1489,64 @@ fn show_driver_details_dialog(
             .unwrap_or("");
         let meta = [
             (
-                "Provider:",
-                if drv.provider.is_empty() { "Unknown" } else { &drv.provider },
+                i18n::tr("Provider:"),
+                if drv.provider.is_empty() { i18n::tr("Unknown") } else { &drv.provider },
             ),
             (
-                "File version:",
-                if drv.version.is_empty() { "Not available" } else { &drv.version },
+                i18n::tr("File version:"),
+                if drv.version.is_empty() { i18n::tr("Not available") } else { &drv.version },
             ),
-            ("Description:", desc),
+            (i18n::tr("Description:"), desc),
             (
-                "License:",
-                if drv.license.is_empty() { "Not available" } else { &drv.license },
+                i18n::tr("License:"),
+                if drv.license.is_empty() { i18n::tr("Not available") } else { &drv.license },
             ),
             (
-                "Digital Signer:",
-                if drv.signer.is_empty() { "Not digitally signed" } else { &drv.signer },
+                i18n::tr("Digital Signer:"),
+                if drv.signer.is_empty() { i18n::tr("Not digitally signed") } else { &drv.signer },
             ),
         ];
+        let kw = meta
+            .iter()
+            .map(|(k, _)| text.measure_width(k, lpx, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0)
+            + px(12, scale);
+        let col2 = m + kw.clamp(px(95, scale), ((w - 2 * m) * 44 / 100).max(px(95, scale)));
         for (k, v) in meta {
-            surf.draw_text(text, m, cy + px(13, scale), col2 - 4, k, lpx, scale, FontRole::UiRegular, pal.text);
-            surf.draw_text(text, col2, cy + px(13, scale), w - m, v, lpx, scale, FontRole::UiRegular, pal.text);
+            draw_ellipsized(
+                surf,
+                text,
+                m,
+                cy + px(13, scale),
+                (col2 - m - px(6, scale)).max(px(40, scale)),
+                k,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+            draw_ellipsized(
+                surf,
+                text,
+                col2,
+                cy + px(13, scale),
+                (w - m - col2).max(px(40, scale)),
+                v,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
             cy += px(20, scale);
         }
 
-        let bw = px(75, scale);
-        let bh = px(24, scale);
+        let ok_lbl = i18n::tr("OK");
+        let bw = (text.measure_width(ok_lbl, 11.5, scale, FontRole::UiBold) + px(24, scale))
+            .max(px(75, scale));
+        let bh = px(26, scale);
         *ok_rect = Rect::new(w - m - bw, h - m - bh, bw, bh);
-        draw_btn(surf, text, *ok_rect, "OK", true, true, ok_hover, pal, scale);
+        draw_btn(surf, text, *ok_rect, ok_lbl, true, true, ok_hover, pal, scale);
     };
 
     paint(&mut surf, text, icons, sel_row, ok_hover, &mut ok_rect, &mut list_rect);
@@ -1372,8 +1555,7 @@ fn show_driver_details_dialog(
     let _ = conn.set_input_focus(InputFocus::PARENT, zw.window, x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         let mut dirty = false;
         match ev {
             Event::Expose(e) => {
@@ -1446,35 +1628,34 @@ fn draw_btn(
     pal: &Palette,
     scale: f32,
 ) {
-    let bg = if !enabled {
-        pal.button
-    } else if hovered {
-        pal.button_hover_dialog
-    } else {
-        pal.button
-    };
-    let border = if !enabled {
-        pal.button_border_disabled
+    let rad = pal.pill_rad(r.w, r.h, scale);
+    let b1 = px(1, scale).max(1);
+    let (bg, border, fg, role) = if !enabled {
+        (pal.chrome, pal.button_border_disabled, pal.disabled_text, FontRole::UiRegular)
     } else if is_default {
-        pal.button_default_border
-    } else if hovered {
-        pal.button_border_hover
+        (
+            if hovered { pal.accent_border } else { pal.accent },
+            pal.accent,
+            pal.accent_text,
+            FontRole::UiBold,
+        )
     } else {
-        pal.button_border
+        (
+            if hovered { pal.button_hover_dialog } else { pal.button },
+            if hovered { pal.border_strong } else { pal.button_border },
+            pal.text,
+            FontRole::UiRegular,
+        )
     };
-    let bw = if is_default && enabled {
-        px(2, scale).max(2)
-    } else {
-        px(1, scale).max(1)
-    };
-    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, bw, border);
-    let lpx = 12.0f32;
-    let tw = text.measure_width(label, lpx, scale, FontRole::UiRegular);
-    let tx = r.x + (r.w - tw) / 2;
-    let ty = r.y + (r.h + px(9, scale)) / 2;
-    let fg = if enabled { pal.text } else { pal.disabled_text };
-    surf.draw_text(text, tx, ty, r.x + r.w - 4, label, lpx, scale, FontRole::UiRegular, fg);
+    fill_round_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    if !is_default || !enabled {
+        stroke_round_rect(surf, r.x, r.y, r.w, r.h, rad, b1, border);
+    }
+    let lpx = 11.5f32;
+    let tw = text.measure_width(label, lpx, scale, role);
+    let tx = r.x + ((r.w - tw) / 2).max(px(6, scale));
+    let ty = r.y + (r.h + px(8, scale)) / 2;
+    draw_ellipsized(surf, text, tx, ty, (r.w - px(10, scale)).max(8), label, lpx, scale, role, fg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1489,14 +1670,17 @@ fn draw_vscroll(
     total: usize,
     pal: &Palette,
 ) {
-    surf.fill_rect(x, y, w, h, pal.scroll_track);
+    let tr_rad = pal.pill_rad(w, h, 1.0);
+    fill_round_rect(surf, x, y, w, h, tr_rad, pal.scroll_track);
     if total <= vis || h <= 4 {
         return;
     }
     let handle_h = clamp_len((h as f64 * vis as f64 / total as f64).round() as i32, 24, h);
     let max_s = (total - vis).max(1) as f64;
     let ty = y + ((h - handle_h) as f64 * (scroll as f64 / max_s)).round() as i32;
-    surf.fill_rect(x + 1, ty, (w - 2).max(2), handle_h, pal.scroll_handle);
+    let tw = (w - 4).max(3);
+    let tx = x + (w - tw) / 2;
+    fill_round_rect(surf, tx, ty, tw, handle_h, pal.pill_rad(tw, handle_h, 1.0), pal.scroll_handle);
 }
 
 #[cfg(test)]

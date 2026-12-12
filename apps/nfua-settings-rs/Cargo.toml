@@ -8,8 +8,10 @@ description = "Fast native Rust NFUA Settings & Classic Control Panel System app
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+async-io = "2"
 libc.workspace = true
 png.workspace = true
 serde_json.workspace = true
 tiny-skia.workspace = true
 x11rb = { workspace = true, features = ["xkb"] }
+zbus.workspace = true

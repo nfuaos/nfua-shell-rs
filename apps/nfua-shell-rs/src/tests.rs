@@ -852,29 +852,84 @@ fn test_multi_call_applets_are_told_apart_by_their_command_line() {
         (&["nfua-fmproxy"], "nfua-explorer", "nfua-explorer/fmproxy.py", &[], "fmproxy"),
         (&["nfua-steamwatch"], "nfua-games", "nfua-games/run.py", &["--steam-watch"], "steam watcher"),
         (&["nfua-network-agent"], "nfua-network", "nfua-network/run.py", &["--agent"], "main"),
+        (&["nfua-powerd"], "nfua-power", "nfua-power/run.py", &["--daemon"], "main"),
+        (&["nfua-power", "--daemon"], "nfua-power", "nfua-power/run.py", &["--daemon"], "main"),
         (&["nfua-snip", "--daemon"], "snip", "snip/snip.py", &["--daemon"], "main"),
     ] {
         assert!(is(argv, dir, &spec(script, args, role)), "{argv:?}");
     }
+    assert!(!is(&["nfua-power"], "nfua-power", &spec("nfua-power/run.py", &["--daemon"], "main")));
+    assert!(!is(&["nfua-power", "--status"], "nfua-power", &spec("nfua-power/run.py", &["--daemon"], "main")));
     let window = spec("nfua-eventviewer/eventviewer.py", &[], "main");
     assert!(!is(&["nfua-evtwatch"], "nfua-eventviewer", &window), "the watcher is not the window");
     assert_eq!(SESSION_PROGRAMS[..2], ["nfua-sessiond", "nfua-wm"]);
+
+    // Non-dumpable (`PR_SET_DUMPABLE=0`) nfua-polkit-agent with active launcher/files must not
+    // cause `resident_env_leaks` or `is_guarded_non_dumpable` failures when `/proc/<pid>/environ` is root-only.
+    let mut pa = mock_app("polkit-agent", "nfua-polkit-agent", "resident", 1, tmp.path());
+    pa.launcher = Some("nfua-polkit-agent".into());
+    pa.procs = vec![spec("nfua-polkit-agent/run.py", &["--daemon"], "main")];
+    let live_pa = crate::proc_scan::LiveProc {
+        pid: -1,
+        role: "main".into(),
+        rss: 1024,
+        started: 1.0,
+        files: [PathBuf::from("/usr/bin/nfua-polkit-agent")].into(),
+        env_known: false,
+        applet: Some("nfua-polkit-agent".into()),
+    };
+    let ctx_pa = mock_ctx(tmp.path());
+    assert!(crate::proc_scan::is_guarded_non_dumpable(&live_pa, None, &ctx_pa));
+    assert!(crate::proc_scan::proc_agent_leaks(-1, &ctx_pa).is_none());
+    assert!(!crate::proc_scan::is_guarded_non_dumpable(
+        &crate::proc_scan::LiveProc {
+            applet: Some("nfua-osd".into()),
+            ..live_pa
+        },
+        None,
+        &ctx_pa,
+    ));
+    let mut pa_entry = applet(&["nfua-polkit-agent", "--daemon"]);
+    pa_entry.pid = i32::MAX; // non-existent /proc/<pid>/environ, only matched if pid_exists=true
+    let _ = pa;
+}
+
+#[test]
+fn test_doctor_pure_rust_skips_legacy_python_catalog_and_nfua_common() {
+    let tmp = TempDir::new("doctor-pure-rust");
+    let mut ctx = mock_ctx(tmp.path());
+    let startup_dir = tmp.path().join("nfua-startup");
+    fs::create_dir_all(&startup_dir).unwrap();
+    // Explicitly no `catalog.py` and no `nfua_common/__init__.py` (Pure-Rust mode).
+    let checks = crate::doctor::doctor_checks(&ctx, true);
+    let cat = checks
+        .iter()
+        .find(|c| c.check == "every resident app is in the Autoruns Tuner catalog")
+        .expect("catalog check");
+    assert!(cat.ok, "Pure-Rust catalog check must pass: {cat:?}");
+    let lib = checks
+        .iter()
+        .find(|c| c.check == "the shared library folder is committed and every module of it imports")
+        .expect("library check");
+    assert!(lib.ok, "Pure-Rust library check must pass: {lib:?}");
+    let _ = &mut ctx;
 }
 
 #[test]
 fn test_apps_toml_is_found_from_a_libexec_binary() {
     let tmp = TempDir::new("here");
     let (home, pkg) = (tmp.path().join("home"), tmp.path().join("pkg"));
-    let find = || crate::env_paths::installed_here(&home, &pkg);
+    let find = || crate::env_paths::installed_here(&pkg);
     let put = |d: PathBuf| {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("apps.toml"), "").unwrap();
         fs::canonicalize(d).unwrap()
     };
     let packaged = put(pkg.join("nfua-shell"));
+    assert_eq!(find(), Some(packaged.clone()));
+    // A copy somewhere in the home folder is not guessed at: only the package (or the overrides).
+    put(home.join("projects/nfua-shell"));
     assert_eq!(find(), Some(packaged));
-    let own = put(home.join("Claude/nfua-shell"));
-    assert_eq!(find(), Some(own));
 }
 
 #[test]

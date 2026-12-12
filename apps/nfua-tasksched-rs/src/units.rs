@@ -336,22 +336,39 @@ pub fn free_slug(name: &str, unit_dir: &Path) -> String {
     }
 }
 
+fn reject_ctl_line(text: &str, label: &str) -> Result<(), String> {
+    if text.contains(['\n', '\r', '\0']) {
+        return Err(format!(
+            "{label} cannot contain newlines, carriage returns, or NUL bytes."
+        ));
+    }
+    Ok(())
+}
+
 fn esc_spec(text: &str) -> String {
-    text.split_whitespace()
+    text.replace('\0', "")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .replace('%', "%%")
 }
 
 pub fn quote_word(word: &str) -> String {
-    let w = word.replace('%', "%%").replace('$', "$$");
+    let cleaned = word.replace('\0', "");
+    let w = cleaned.replace('%', "%%").replace('$', "$$");
     let safe = !w.is_empty()
         && w.chars()
             .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
     if safe {
         w
     } else {
-        format!("\"{}\"", w.replace('\\', "\\\\").replace('"', "\\\""))
+        format!(
+            "\"{}\"",
+            w.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
     }
 }
 
@@ -478,23 +495,28 @@ pub fn shell_quote(w: &str) -> String {
 }
 
 pub fn exec_line(action: &ActionSpec) -> Result<String, String> {
+    reject_ctl_line(&action.program, "Program")?;
+    reject_ctl_line(&action.arguments, "Arguments")?;
     let mut prog = action.program.trim().to_string();
     if prog.is_empty() {
         return Err("the action needs a program".to_string());
     }
     if !Path::new(&prog).is_absolute() {
         let expanded = expand_tilde(&prog);
+        reject_ctl_line(&expanded, "Program")?;
         if let Some(found) = find_in_path(&expanded) {
             prog = found.to_string_lossy().to_string();
         } else if prog.starts_with('~') {
             prog = expanded;
         }
     }
+    reject_ctl_line(&prog, "Program")?;
     let args = split_shell_words(&action.arguments)
         .map_err(|e| format!("the arguments cannot be read: {e}"))?;
     let mut words = Vec::with_capacity(1 + args.len());
     words.push(quote_word(&prog));
     for a in args {
+        reject_ctl_line(&a, "Arguments")?;
         words.push(quote_word(&a));
     }
     Ok(words.join(" "))
@@ -577,6 +599,11 @@ pub fn validate_start_in(start_in: &str) -> Result<&str, String> {
 }
 
 pub fn check_spec(spec: &TaskSpec) -> Result<(), String> {
+    reject_ctl_line(&spec.name, "Task name")?;
+    reject_ctl_line(&spec.author, "Author")?;
+    if spec.description.contains('\0') {
+        return Err("Description cannot contain NUL bytes.".to_string());
+    }
     if spec.name.trim().is_empty() {
         return Err("Enter a name for the task.".to_string());
     }
@@ -584,6 +611,13 @@ pub fn check_spec(spec: &TaskSpec) -> Result<(), String> {
         return Err("A task needs at least one trigger.".to_string());
     }
     for t in &spec.triggers {
+        reject_ctl_line(&t.kind, "Trigger kind")?;
+        if let Some(ref tm) = t.time {
+            reject_ctl_line(tm, "Trigger time")?;
+        }
+        if let Some(ref d) = t.date {
+            reject_ctl_line(d, "Trigger date")?;
+        }
         if !KINDS.contains(&t.kind.as_str()) {
             return Err(format!("Unknown trigger {:?}.", t.kind));
         }
@@ -924,5 +958,37 @@ mod tests {
         }
         opts.insert("days".into(), "mon,FRI".into());
         assert!(spec_from_args(&opts).is_ok());
+    }
+
+    #[test]
+    fn unit_fields_reject_newlines_cr_and_nul() {
+        assert_eq!(quote_word("a\nb\rc\0d"), "\"a\\nb\\rcd\"");
+
+        for bad in ["/bin/true\nExecStart=/bin/sh", "/bin/true\r[Service]", "/bin/true\0arg"] {
+            let a = ActionSpec {
+                program: bad.into(),
+                arguments: String::new(),
+                start_in: String::new(),
+            };
+            assert!(exec_line(&a).is_err(), "expected program rejection for {bad:?}");
+
+            let a_arg = ActionSpec {
+                program: "/usr/bin/true".into(),
+                arguments: format!("'--flag={bad}'"),
+                start_in: String::new(),
+            };
+            assert!(exec_line(&a_arg).is_err(), "expected arg rejection for {bad:?}");
+
+            let spec = TaskSpec {
+                name: format!("Bad{bad}"),
+                triggers: vec![TriggerSpec::default()],
+                actions: vec![ActionSpec {
+                    program: "/usr/bin/true".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(check_spec(&spec).is_err(), "expected name rejection for {bad:?}");
+        }
     }
 }

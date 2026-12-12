@@ -165,28 +165,40 @@ fn test_x11_live_input_theme_reload_and_geometry_persist() {
     write_atomic_str(&theme_file, r#"{"apps":"dark","shell":"dark"}"#);
     write_atomic_str(&fonts_file, r#"{"smoothing":"off"}"#);
 
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-tray-rs"));
-    let mut child = Command::new("prlimit")
-        .arg("--core=1:1")
-        .arg(&bin)
-        .arg("--demo")
-        .env_clear()
-        .env("PATH", env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_RUNTIME_DIR", &xdg_run)
-        .env("DISPLAY", &xvfb.disp)
-        .env("NFUA_SCALE_FACTOR", "2")
-        .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
-        .env("NFUA_SHELL_THEME_FILE", &theme_file)
-        .env("NFUA_SHELL_FONTS_FILE", &fonts_file)
-        .env("NFUA_TRAY_CONFIG_DIR", &tray_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn nfua-tray-rs");
+    let mut child_guard = ChildGuard(Some(
+        Command::new("prlimit")
+            .arg("--core=1:1")
+            .arg(&bin)
+            .arg("--demo")
+            .env_clear()
+            .env("PATH", env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &xdg_run)
+            .env("DISPLAY", &xvfb.disp)
+            .env("NFUA_SCALE_FACTOR", "2")
+            .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_SHELL_THEME_FILE", &theme_file)
+            .env("NFUA_SHELL_FONTS_FILE", &fonts_file)
+            .env("NFUA_TRAY_CONFIG_DIR", &tray_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn nfua-tray-rs"),
+    ));
 
     let (conn, screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
     let root = conn.setup().roots[screen_num].root;
@@ -276,16 +288,19 @@ fn test_x11_live_input_theme_reload_and_geometry_persist() {
     let dl5 = Instant::now() + Duration::from_secs(3);
     let mut exited = false;
     while Instant::now() < dl5 {
-        if let Ok(Some(st)) = child.try_wait() {
+        if let Ok(Some(st)) = child_guard.0.as_mut().unwrap().try_wait() {
             assert!(st.success(), "nfua-tray-rs exited non-zero: {st}");
             exited = true;
+            child_guard.0 = None;
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Some(mut child) = child_guard.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         panic!("nfua-tray-rs did not close on Escape");
     }
 

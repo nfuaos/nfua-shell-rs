@@ -6,6 +6,7 @@
 //!   4K fullscreen Ctrl+Alt+Del page, touching only the active UI bounding tiles (~1–3 MB
 //!   instead of 33 MB of solid background pixels!).
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme;
@@ -36,7 +37,7 @@ impl Rgba {
         Self { r, g, b, a: 255 }
     }
 
-    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
@@ -64,14 +65,7 @@ pub struct CadLook {
     pub bg: (u8, u8, u8),
     pub text: (u8, u8, u8),
     pub dim: Rgba,
-    pub frame: (u8, u8, u8),
     pub hover: Rgba,
-    pub press: Rgba,
-    pub btn: Rgba,
-    pub btn_hover: Rgba,
-    pub btn_text: (u8, u8, u8),
-    pub primary: (u8, u8, u8),
-    pub primary_text: (u8, u8, u8),
     pub disabled: Rgba,
     pub panel: Rgba,
     pub panel_border: Rgba,
@@ -85,6 +79,76 @@ pub struct CadLook {
     pub banner: (u8, u8, u8),
     pub banner_text: (u8, u8, u8),
     pub banner_border: (u8, u8, u8),
+    pub light: bool,
+    /// Solid action tile / button face, its 1 px border, and the `[Key]` badge colours.
+    pub tile: (u8, u8, u8),
+    pub tile_bdr: (u8, u8, u8),
+    pub key_bg: (u8, u8, u8),
+    pub key_bdr: (u8, u8, u8),
+}
+
+/// Strict 90-degree 3x3 emblem colours (8 cyan + 1 gold centre).
+pub const LOGO_OUTER: (u8, u8, u8) = (0x29, 0xb6, 0xf6);
+pub const LOGO_CENTER: (u8, u8, u8) = (0xf5, 0xc5, 0x18);
+pub const HEADER_TITLE: &str = "NFUA OS";
+pub const HEADER_SUB: &str = "Security Screen";
+pub const HEADER_HINT: &str = "Press a key or click";
+
+/// Action colour family; the exact shade per theme comes from [`tint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tint {
+    Cyan,
+    Indigo,
+    Amber,
+    Green,
+    Violet,
+    Crimson,
+    Neutral,
+}
+
+/// Colour family of an item by id: session actions cool, restarts amber, kills crimson.
+pub fn tint_for(id: &str) -> Tint {
+    match id {
+        "lock" => Tint::Cyan,
+        "switch" => Tint::Indigo,
+        "signout" => Tint::Amber,
+        "password" => Tint::Violet,
+        "taskmgr" => Tint::Green,
+        "ts:display" => Tint::Indigo,
+        "pick" | "power" => Tint::Crimson,
+        "troubleshoot" => Tint::Amber,
+        "confirm:end" | "confirm:signout" => Tint::Amber,
+        "confirm:force" | "confirm:game" | "confirm:shutdown" | "confirm:restart" => Tint::Crimson,
+        _ if id.starts_with("ts:") => Tint::Amber,
+        _ if id.starts_with("end:") => Tint::Amber,
+        _ if id.starts_with("force:") || id.starts_with("game:") => Tint::Crimson,
+        _ => Tint::Neutral,
+    }
+}
+
+/// Theme shade of `t`, kept at >= 3:1 contrast on the tile face.
+pub fn tint(c: &CadLook, t: Tint) -> (u8, u8, u8) {
+    let raw = match (t, c.light) {
+        (Tint::Cyan, false) => LOGO_OUTER,
+        (Tint::Cyan, true) => (0, 122, 184),
+        (Tint::Indigo, false) => (140, 150, 255),
+        (Tint::Indigo, true) => (79, 70, 229),
+        (Tint::Amber, false) => (245, 166, 35),
+        (Tint::Amber, true) => (176, 96, 0),
+        (Tint::Green, false) => (92, 214, 120),
+        (Tint::Green, true) => (16, 124, 16),
+        (Tint::Violet, false) => (186, 140, 255),
+        (Tint::Violet, true) => (126, 58, 200),
+        (Tint::Crimson, false) => (240, 72, 88),
+        (Tint::Crimson, true) => (200, 30, 48),
+        (Tint::Neutral, _) => c.dim.over(c.tile),
+    };
+    theme::ensure_visible_on_bg(raw, c.tile, 3.0)
+}
+
+pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
 pub fn parse_hex(hex: &str) -> (u8, u8, u8) {
@@ -119,14 +183,7 @@ pub fn look(light: bool, accent_hex: &str) -> CadLook {
             bg: (242, 242, 242),
             text: (0, 0, 0),
             dim: Rgba::rgb(76, 76, 76),
-            frame: (0, 0, 0),
-            hover: Rgba::rgba(0, 0, 0, 20),
-            press: Rgba::rgba(0, 0, 0, 40),
-            btn: Rgba::rgb(204, 204, 204),
-            btn_hover: Rgba::rgb(184, 184, 184),
-            btn_text: (0, 0, 0),
-            primary: (0, 103, 192),
-            primary_text: (255, 255, 255),
+            hover: Rgba::new(0, 0, 0, 20),
             disabled: Rgba::rgb(154, 154, 154),
             panel: Rgba::rgb(255, 255, 255),
             panel_border: Rgba::rgb(196, 196, 196),
@@ -140,26 +197,25 @@ pub fn look(light: bool, accent_hex: &str) -> CadLook {
             banner: (242, 242, 242),
             banner_text: (0, 0, 0),
             banner_border: (196, 196, 196),
+            light: true,
+            tile: (255, 255, 255),
+            tile_bdr: (200, 200, 200),
+            key_bg: (240, 240, 240),
+            key_bdr: (186, 186, 186),
         }
     } else {
-        let bg = page_bg(accent_hex);
+        // Near-black esport page with a faint tint of the accent page colour.
+        let bg = mix(page_bg(accent_hex), (16, 16, 18), 0.86);
         let ink = theme::contrast_ink(bg);
         CadLook {
             bg,
             text: ink,
-            dim: Rgba::rgba(ink.0, ink.1, ink.2, 190),
-            frame: ink,
-            hover: Rgba::rgba(ink.0, ink.1, ink.2, 30),
-            press: Rgba::rgba(ink.0, ink.1, ink.2, 60),
-            btn: Rgba::rgba(ink.0, ink.1, ink.2, 51),
-            btn_hover: Rgba::rgba(ink.0, ink.1, ink.2, 80),
-            btn_text: ink,
-            primary: ink,
-            primary_text: bg,
-            disabled: Rgba::rgba(ink.0, ink.1, ink.2, 110),
-            panel: Rgba::rgba(0, 0, 0, 56),
-            panel_border: Rgba::rgba(ink.0, ink.1, ink.2, 40),
-            warn_bg: Rgba::rgba(0, 0, 0, 70),
+            dim: Rgba::new(ink.0, ink.1, ink.2, 190),
+            hover: Rgba::new(ink.0, ink.1, ink.2, 30),
+            disabled: Rgba::new(ink.0, ink.1, ink.2, 110),
+            panel: Rgba::new(ink.0, ink.1, ink.2, 12),
+            panel_border: Rgba::new(ink.0, ink.1, ink.2, 40),
+            warn_bg: Rgba::new(245, 166, 35, 30),
             warn_text: (255, 241, 168),
             warn_icon: (255, 208, 74),
             menu: (43, 43, 43),
@@ -169,6 +225,11 @@ pub fn look(light: bool, accent_hex: &str) -> CadLook {
             banner: (43, 43, 43),
             banner_text: (255, 255, 255),
             banner_border: (63, 63, 63),
+            light: false,
+            tile: mix(bg, (255, 255, 255), 0.09),
+            tile_bdr: mix(bg, (255, 255, 255), 0.22),
+            key_bg: mix(bg, (0, 0, 0), 0.25),
+            key_bdr: mix(bg, (255, 255, 255), 0.34),
         }
     }
 }
@@ -543,6 +604,17 @@ impl TileBlitter {
             }
         };
 
+        // 0. Header: emblem + title on the left, key hint on the right.
+        if let Some((hx, hy, hw, hh)) = m.header_rect() {
+            if let Some(r) = clamp((hx, hy - 2, m.px(680).min(hw), hh + 4)) {
+                tiles.push(r);
+            }
+            let rw = m.px(440).min(hw);
+            if let Some(r) = clamp((hx + hw - rw, hy - 2, rw, hh + 4)) {
+                tiles.push(r);
+            }
+        }
+
         if m.page == "confirm" && m.confirm.is_some() {
             let cw = m.px(920).min(mw);
             let ch = m.px(320).min(mh);
@@ -557,7 +629,7 @@ impl TileBlitter {
                 }
             } else if m.page == "main" && ((m.checking_n > 0 && !m.checking) || (m.checking && m.raw()))
             {
-                let tw = m.px(760).min(mw);
+                let tw = m.px(980).min(mw);
                 if let Some(r) = clamp((mx + (mw - tw) / 2, my + m.px(86), tw, m.px(40))) {
                     tiles.push(r);
                 }
@@ -615,7 +687,7 @@ impl TileBlitter {
 
             // 6. Bottom-right Power icon (plus open Power menu if visible)
             if let Some(pw) = items.iter().find(|it| it.kind == "icon") {
-                let mut rx0 = pw.rect.0 - 4;
+                let mut rx0 = pw.rect.0 - m.px(34);
                 let mut ry0 = pw.rect.1 - 4;
                 let mut rx1 = pw.rect.0 + pw.rect.2 + 4;
                 let mut ry1 = pw.rect.1 + pw.rect.3 + 4;
@@ -642,7 +714,7 @@ impl TileBlitter {
 
         // 8. Footer limits line
         if m.footer && matches!(m.page, "main" | "troubleshoot") {
-            let fw = m.px(820).min(mw);
+            let fw = m.px(1100).min(mw);
             if let Some(r) = clamp((mx + (mw - fw) / 2, my + mh - m.px(34), fw, m.px(28))) {
                 tiles.push(r);
             }
@@ -818,6 +890,45 @@ fn draw_text_rect(
     cv.draw_text(eng, tx, by, x + w, s, size, scale, role, rgb);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_text_rect_fit(
+    cv: &mut CanvasView<'_>,
+    text: &mut Option<TextEngine>,
+    rect: (i32, i32, i32, i32),
+    align: Align,
+    s: &str,
+    rgb: (u8, u8, u8),
+    size: f32,
+    bold: bool,
+    scale: f32,
+) {
+    if !cv.intersects(rect) || s.is_empty() {
+        return;
+    }
+    let Some(eng) = text.as_mut() else {
+        return;
+    };
+    let role = if bold {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
+    let w = rect.2.max(1);
+    let mut chosen = size;
+    for cand in [size, (size - 1.5).max(9.5), (size - 3.0).max(9.5), (size - 4.5).max(9.5)] {
+        chosen = cand;
+        if eng.measure_width(s, cand, scale, role) <= w {
+            break;
+        }
+    }
+    let fitted = if eng.measure_width(s, chosen, scale, role) > w {
+        eng.elide_right(s, w, chosen, scale, role)
+    } else {
+        s.to_string()
+    };
+    draw_text_rect(cv, text, rect, align, &fitted, rgb, chosen, bold, scale);
+}
+
 fn fill_rgba(cv: &mut CanvasView<'_>, rect: (i32, i32, i32, i32), col: Rgba) {
     cv.blend_rect(rect.0, rect.1, rect.2, rect.3, col.tuple(), col.a);
 }
@@ -829,11 +940,6 @@ fn stroke_rgba(cv: &mut CanvasView<'_>, rect: (i32, i32, i32, i32), width: i32, 
     cv.blend_rect(x, y + h - t, w, t, col.tuple(), col.a);
     cv.blend_rect(x, y + t, t, (h - 2 * t).max(0), col.tuple(), col.a);
     cv.blend_rect(x + w - t, y + t, t, (h - 2 * t).max(0), col.tuple(), col.a);
-}
-
-fn draw_frame(cv: &mut CanvasView<'_>, m: &Model, rect: (i32, i32, i32, i32), col: (u8, u8, u8), width: i32) {
-    let pw = ((m.px(width) / 2) * 2).max(2);
-    cv.stroke_rect(rect.0, rect.1, rect.2, rect.3, pw, col);
 }
 
 fn focused(m: &Model, it: &Item) -> bool {
@@ -870,7 +976,7 @@ fn fill_polygon(cv: &mut CanvasView<'_>, pts: &[(f32, f32)], rgb: (u8, u8, u8)) 
             }
         }
         xs.sort_by(|a, b| a.total_cmp(b));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let xa = (pair[0].floor() as i32).max(cv.ox);
             let xb = (pair[1].ceil() as i32).min(cv.ox + cv.w - 1);
             for px in xa..=xb {
@@ -909,77 +1015,244 @@ fn draw_line(cv: &mut CanvasView<'_>, p0: (f32, f32), p1: (f32, f32), thickness:
     }
 }
 
-fn paint_link(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item, size: f32) {
-    if !cv.intersects(it.rect) {
-        return;
+/// Text of the `[Key]` badge for `it`, if one applies right now.
+fn key_label(m: &Model, it: &Item) -> Option<String> {
+    match it.id.as_str() {
+        "back" | "cancel" | "confirm:cancel" => return Some("Esc".into()),
+        _ => {}
     }
-    let (x, y, w, h) = it.rect;
-    if m.pressed.as_deref() == Some(it.id.as_str()) {
-        fill_rgba(cv, it.rect, c.press);
-    } else if m.hover.as_deref() == Some(it.id.as_str()) {
-        fill_rgba(cv, it.rect, c.hover);
+    if let Some((verb, idx)) = it.id.split_once(':') {
+        if matches!(verb, "end" | "force" | "game") {
+            // E / F / G act on one row only: badge that row's buttons.
+            let row = idx.parse::<usize>().ok()?;
+            if m.page != "main" || m.power_open || m.row_of_focus() != Some(row) {
+                return None;
+            }
+            return Some(verb[..1].to_ascii_uppercase());
+        }
     }
-    if focused(m, it) {
-        draw_frame(cv, m, it.rect, c.frame, 2);
-    }
-    let fg = if it.enabled {
-        c.text
-    } else {
-        c.disabled.over(c.bg)
-    };
-    draw_text_rect(
-        cv,
-        text,
-        (x + m.px(12), y, w - m.px(16), h),
-        Align::Left,
-        &it.label,
-        fg,
-        size,
-        false,
-        m.s,
-    );
+    it.accel.map(|ch| ch.to_ascii_uppercase().to_string())
 }
 
-fn paint_button(
+/// Sharp `[Key]` badge at `(x, y)`, `h` tall; returns its width.
+#[allow(clippy::too_many_arguments)]
+fn paint_badge(
     cv: &mut CanvasView<'_>,
     text: &mut Option<TextEngine>,
     m: &Model,
     c: &CadLook,
-    it: &Item,
-    primary: bool,
-) {
-    if !cv.intersects(it.rect) {
-        return;
-    }
-    let (bg_col, fg) = if !it.enabled {
-        (c.btn, c.disabled.over(c.bg))
-    } else if primary {
-        (Rgba::rgb(c.primary.0, c.primary.1, c.primary.2), c.primary_text)
-    } else {
-        let is_hot = m.hover.as_deref() == Some(it.id.as_str())
-            || m.pressed.as_deref() == Some(it.id.as_str());
-        (if is_hot { c.btn_hover } else { c.btn }, c.btn_text)
-    };
-    fill_rgba(cv, it.rect, bg_col);
-    if m.hover.as_deref() == Some(it.id.as_str()) && it.enabled && primary {
-        fill_rgba(cv, it.rect, c.press);
-    }
-    if focused(m, it) && !primary {
-        draw_frame(cv, m, it.rect, c.frame, 2);
-    }
-    draw_text_rect(cv, text, it.rect, Align::Center, &it.label, fg, 15.0, false, m.s);
+    x: i32,
+    y: i32,
+    h: i32,
+    label: &str,
+    hot: Option<(u8, u8, u8)>,
+) -> i32 {
+    let size = 11.0;
+    let tw = text
+        .as_mut()
+        .map_or(h, |e| e.measure_width(label, size, m.s, FontRole::UiBold));
+    let w = (tw + m.px(8)).max(h);
+    cv.fill_rect(x, y, w, h, c.key_bg);
+    cv.stroke_rect(x, y, w, h, m.px(1).max(1), hot.unwrap_or(c.key_bdr));
+    let ink = hot.unwrap_or_else(|| c.dim.over(c.key_bg));
+    draw_text_rect(cv, text, (x, y, w, h), Align::Center, label, ink, size, true, m.s);
+    w
 }
 
-fn paint_power(cv: &mut CanvasView<'_>, m: &Model, c: &CadLook, it: &Item) {
+fn badge_width(text: &mut Option<TextEngine>, m: &Model, h: i32, label: &str) -> i32 {
+    let tw = text
+        .as_mut()
+        .map_or(h, |e| e.measure_width(label, 11.0, m.s, FontRole::UiBold));
+    (tw + m.px(8)).max(h)
+}
+
+/// Fading tint rings just outside `r` (hover glow, like the Alt+F4 tiles).
+fn paint_glow(cv: &mut CanvasView<'_>, m: &Model, r: (i32, i32, i32, i32), col: (u8, u8, u8)) {
+    let one = m.px(1).max(1);
+    let g = m.px(3).max(2);
+    for k in 1..=g {
+        let alpha = (90 * (g - k + 1) / g) as u8;
+        let (x, y, w, h) = (r.0 - k, r.1 - k, r.2 + 2 * k, r.3 + 2 * k);
+        cv.blend_rect(x, y, w, one, col, alpha);
+        cv.blend_rect(x, y + h - one, w, one, col, alpha);
+        cv.blend_rect(x, y + one, one, h - 2 * one, col, alpha);
+        cv.blend_rect(x + w - one, y + one, one, h - 2 * one, col, alpha);
+    }
+}
+
+/// Face, border and pressed offset shared by tiles and buttons.
+fn paint_face(cv: &mut CanvasView<'_>, m: &Model, c: &CadLook, it: &Item, tint_rgb: (u8, u8, u8)) -> (bool, bool, i32) {
+    let hover = m.hover.as_deref() == Some(it.id.as_str());
+    let down = hover && m.pressed.as_deref() == Some(it.id.as_str());
+    let focus = focused(m, it);
+    let (x, y, w, h) = it.rect;
+    if !it.enabled {
+        cv.fill_rect(x, y, w, h, c.tile);
+        cv.stroke_rect(x, y, w, h, m.px(1).max(1), c.tile_bdr);
+        return (false, false, 0);
+    }
+    let bg = if down {
+        mix(c.tile, tint_rgb, 0.24)
+    } else if hover {
+        mix(c.tile, tint_rgb, 0.11)
+    } else if focus {
+        mix(c.tile, tint_rgb, 0.05)
+    } else {
+        c.tile
+    };
+    if hover && !down {
+        paint_glow(cv, m, it.rect, tint_rgb);
+    }
+    cv.fill_rect(x, y, w, h, bg);
+    if focus {
+        cv.stroke_rect(x, y, w, h, m.px(2).max(2), tint_rgb);
+        cv.fill_rect(x, y, w, m.px(4).max(3), tint_rgb);
+    } else {
+        cv.stroke_rect(x, y, w, h, m.px(1).max(1), if hover { tint_rgb } else { c.tile_bdr });
+    }
+    (hover, focus, if down { m.px(1).max(1) } else { 0 })
+}
+
+/// Split `label` into at most two lines that fit `max_w` (at the best space).
+fn wrap2(text: &mut Option<TextEngine>, label: &str, size: f32, scale: f32, max_w: i32) -> Vec<String> {
+    let Some(eng) = text.as_mut() else {
+        return vec![label.to_string()];
+    };
+    if eng.measure_width(label, size, scale, FontRole::UiBold) <= max_w || !label.contains(' ') {
+        return vec![label.to_string()];
+    }
+    let mut best: Option<(i32, usize)> = None;
+    for (i, ch) in label.char_indices() {
+        if ch == ' ' {
+            let a = eng.measure_width(&label[..i], size, scale, FontRole::UiBold);
+            let b = eng.measure_width(&label[i + 1..], size, scale, FontRole::UiBold);
+            let worst = a.max(b);
+            if best.is_none_or(|(bw, _)| worst < bw) {
+                best = Some((worst, i));
+            }
+        }
+    }
+    match best {
+        Some((_, i)) => vec![label[..i].to_string(), label[i + 1..].to_string()],
+        None => vec![label.to_string()],
+    }
+}
+
+/// Main page action: square tile with a centred icon, bold label and `[Key]` badge.
+fn paint_tile(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
+    if !cv.intersects((it.rect.0 - 4, it.rect.1 - 4, it.rect.2 + 8, it.rect.3 + 8)) {
+        return;
+    }
+    let t = tint(c, tint_for(&it.id));
+    let (hover, focus, off) = paint_face(cv, m, c, it, t);
+    let (x, y, w, _h) = it.rect;
+    // A disabled tile (e.g. Switch user without a display manager) is drawn greyed, no key badge.
+    let dim = c.disabled.over(c.tile);
+    let (icon_rgb, text_rgb) = if it.enabled { (t, c.text) } else { (dim, dim) };
+    if let Some(k) = key_label(m, it).filter(|_| it.enabled) {
+        let kh = m.px(20);
+        let kw = badge_width(text, m, kh, &k);
+        paint_badge(cv, text, m, c, x + w - m.px(8) - kw, y + m.px(8) + off, kh, &k, (hover || focus).then_some(t));
+    }
+    let ib = m.px(36);
+    paint_icon(cv, &it.id, x + (w - ib) / 2, y + m.px(20) + off, ib, icon_rgb);
+    let size = 14.0;
+    let lines = wrap2(text, &it.label, size, m.s, w - m.px(12));
+    let lh = m.px(17);
+    let mut ly = if lines.len() > 1 { y + m.px(64) } else { y + m.px(72) };
+    for ln in &lines {
+        draw_text_rect_fit(cv, text, (x + m.px(4), ly + off, w - m.px(8), lh), Align::Center, ln, text_rgb, size, true, m.s);
+        ly += lh + m.px(1);
+    }
+}
+
+/// Troubleshoot page action: wide list tile with tint stripe, icon, label and badge.
+fn paint_list_tile(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
+    if !cv.intersects((it.rect.0 - 4, it.rect.1 - 4, it.rect.2 + 8, it.rect.3 + 8)) {
+        return;
+    }
+    let t = tint(c, tint_for(&it.id));
+    let (hover, focus, off) = paint_face(cv, m, c, it, t);
+    let (x, y, w, h) = it.rect;
+    if !focus {
+        cv.fill_rect(x, y, m.px(4).max(3), h, t);
+    }
+    let ib = m.px(20);
+    paint_icon(cv, &it.id, x + m.px(16), y + (h - ib) / 2 + off, ib, t);
+    let mut right = x + w - m.px(10);
+    if let Some(k) = key_label(m, it) {
+        let kh = m.px(22);
+        let kw = badge_width(text, m, kh, &k);
+        right -= kw;
+        paint_badge(cv, text, m, c, right, y + (h - kh) / 2 + off, kh, &k, (hover || focus).then_some(t));
+    }
+    let lx = x + m.px(48);
+    draw_text_rect_fit(cv, text, (lx, y + off, (right - m.px(8) - lx).max(1), h), Align::Left, &it.label, c.text, 16.0, true, m.s);
+}
+
+/// Bottom-left `Troubleshoot ▸` corner with its `[R]` badge.
+fn paint_corner(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
     if !cv.intersects(it.rect) {
         return;
     }
+    let t = tint(c, tint_for(&it.id));
+    let hover = m.hover.as_deref() == Some(it.id.as_str());
+    let down = hover && m.pressed.as_deref() == Some(it.id.as_str());
+    let focus = focused(m, it);
     let (x, y, w, h) = it.rect;
-    if m.hover.as_deref() == Some(it.id.as_str()) || m.power_open {
-        fill_rgba(cv, it.rect, c.hover);
+    if hover || down {
+        cv.fill_rect(x, y, w, h, mix(c.tile, t, if down { 0.24 } else { 0.11 }));
     }
-    if focused(m, it) {
-        draw_frame(cv, m, it.rect, c.frame, 2);
+    if focus {
+        cv.stroke_rect(x, y, w, h, m.px(2).max(2), t);
+    } else if hover {
+        cv.stroke_rect(x, y, w, h, m.px(1).max(1), t);
+    }
+    let kh = m.px(22);
+    let mut lx = x + m.px(10);
+    if let Some(k) = key_label(m, it) {
+        lx += paint_badge(cv, text, m, c, lx, y + (h - kh) / 2, kh, &k, (hover || focus).then_some(t)) + m.px(10);
+    }
+    draw_text_rect_fit(cv, text, (lx, y, (x + w - lx - m.px(4)).max(1), h), Align::Left, &it.label, c.text, 16.0, false, m.s);
+}
+
+fn paint_button(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
+    if !cv.intersects((it.rect.0 - 4, it.rect.1 - 4, it.rect.2 + 8, it.rect.3 + 8)) {
+        return;
+    }
+    let t = tint(c, tint_for(&it.id));
+    let (hover, focus, off) = paint_face(cv, m, c, it, t);
+    let (x, y, w, h) = it.rect;
+    let fg = if it.enabled { c.text } else { c.disabled.over(c.tile) };
+    let badge = key_label(m, it).filter(|_| it.enabled);
+    let kh = (h - m.px(12)).max(m.px(14));
+    let kw = badge.as_deref().map_or(0, |k| badge_width(text, m, kh, k));
+    let lab_w = (w - m.px(8) - if kw > 0 { kw + m.px(10) } else { 0 }).max(1);
+    draw_text_rect_fit(cv, text, (x + m.px(4), y + off, lab_w, h), Align::Center, &it.label, fg, 15.0, true, m.s);
+    if let Some(k) = badge {
+        paint_badge(cv, text, m, c, x + w - m.px(8) - kw, y + (h - kh) / 2 + off, kh, &k, (hover || focus).then_some(t));
+    }
+}
+
+fn paint_power(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
+    let (x, y, w, h) = it.rect;
+    if !cv.intersects((x - m.px(34), y, w + m.px(34), h)) {
+        return;
+    }
+    let t = tint(c, tint_for(&it.id));
+    let hover = m.hover.as_deref() == Some(it.id.as_str()) || m.power_open;
+    let focus = focused(m, it);
+    if hover {
+        cv.fill_rect(x, y, w, h, mix(c.tile, t, 0.11));
+        cv.stroke_rect(x, y, w, h, m.px(1).max(1), t);
+    }
+    if focus {
+        cv.stroke_rect(x, y, w, h, m.px(2).max(2), t);
+    }
+    if let Some(k) = key_label(m, it) {
+        let kh = m.px(22);
+        let kw = badge_width(text, m, kh, &k);
+        paint_badge(cv, text, m, c, x - m.px(8) - kw, y + (h - kh) / 2, kh, &k, (hover || focus).then_some(t));
     }
     let r = m.px(10) as f32;
     let cx = x as f32 + w as f32 * 0.5;
@@ -987,6 +1260,7 @@ fn paint_power(cv: &mut CanvasView<'_>, m: &Model, c: &CadLook, it: &Item) {
     let arc_cy = cy + m.px(1) as f32;
     let stroke = (m.pxf(1.5).max(2)) as f32;
     let half = stroke * 0.5;
+    let ink = if hover || focus { t } else { c.text };
 
     let pad = (r + half + 2.0).ceil() as i32;
     for py in ((arc_cy as i32) - pad).max(cv.oy)..=((arc_cy as i32) + pad).min(cv.oy + cv.h - 1) {
@@ -1003,14 +1277,14 @@ fn paint_power(cv: &mut CanvasView<'_>, m: &Model, c: &CadLook, it: &Item) {
                 continue;
             }
             let cov = (half + 0.5 - ring_d).clamp(0.0, 1.0);
-            cv.blend_pixel(px, py, c.text, (cov * 255.0).round() as u8);
+            cv.blend_pixel(px, py, ink, (cov * 255.0).round() as u8);
         }
     }
     let line_x0 = (cx - half).round() as i32;
     let line_w = stroke.round() as i32;
     let line_y0 = (cy - r - m.px(1) as f32).round() as i32;
     let line_y1 = (cy + m.px(1) as f32).round() as i32;
-    cv.fill_rect(line_x0, line_y0, line_w.max(2), (line_y1 - line_y0).max(2), c.text);
+    cv.fill_rect(line_x0, line_y0, line_w.max(2), (line_y1 - line_y0).max(2), ink);
 }
 
 fn paint_menu(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, rows: &[&Item]) {
@@ -1027,13 +1301,22 @@ fn paint_menu(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model,
     cv.stroke_rect(mr.0, mr.1, mr.2, mr.3, m.px(1).max(1), c.menu_border);
     for it in rows {
         let (x, y, w, h) = it.rect;
-        if m.hover.as_deref() == Some(it.id.as_str()) || (m.focus == it.id && m.focus_visible) {
+        let lit = m.hover.as_deref() == Some(it.id.as_str()) || (m.focus == it.id && m.focus_visible);
+        if lit {
             cv.fill_rect(x, y, w, h, c.menu_hover);
+            cv.fill_rect(x, y, m.px(3).max(2), h, tint(c, Tint::Crimson));
         }
-        draw_text_rect(
+        let mut right = x + w - m.px(10);
+        if let Some(k) = key_label(m, it) {
+            let kh = m.px(20);
+            let kw = badge_width(text, m, kh, &k);
+            right -= kw;
+            paint_badge(cv, text, m, c, right, y + (h - kh) / 2, kh, &k, None);
+        }
+        draw_text_rect_fit(
             cv,
             text,
-            (x + m.px(16), y, w - m.px(20), h),
+            (x + m.px(16), y, (right - m.px(8) - x - m.px(16)).max(1), h),
             Align::Left,
             &it.label,
             c.menu_text,
@@ -1041,6 +1324,180 @@ fn paint_menu(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model,
             false,
             m.s,
         );
+    }
+}
+
+/// Header: strict 90-degree 3x3 emblem, bold `NFUA OS`, `Security Screen`, key hint.
+fn paint_header(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook) {
+    let Some((hx, hy, hw, hh)) = m.header_rect() else {
+        return;
+    };
+    let lx = hx + m.px(32);
+    let logo = m.px(32);
+    draw_logo(cv, lx, hy + (hh - logo) / 2, logo);
+    let mut x = lx + logo + m.px(14);
+    if let Some(eng) = text.as_mut() {
+        let tw = eng.measure_width(HEADER_TITLE, 22.0, m.s, FontRole::UiBold);
+        draw_text_rect(cv, text, (x, hy, tw + m.px(4), hh), Align::Left, HEADER_TITLE, c.text, 22.0, true, m.s);
+        x += tw + m.px(14);
+    }
+    let sep = m.px(2).max(1);
+    cv.fill_rect(x, hy + hh / 2 - m.px(10), sep, m.px(20), LOGO_OUTER);
+    x += sep + m.px(14);
+    draw_text_rect_fit(cv, text, (x, hy, m.px(340), hh), Align::Left, i18n::tr(HEADER_SUB), c.dim.over(c.bg), 18.0, false, m.s);
+    let rw = m.px(400);
+    draw_text_rect_fit(
+        cv,
+        text,
+        (hx + hw - m.px(32) - rw, hy, rw, hh),
+        Align::Right,
+        i18n::tr(HEADER_HINT),
+        c.dim.over(c.bg),
+        13.0,
+        false,
+        m.s,
+    );
+}
+
+/// Plain filled squares, no rounding anywhere (NFUA logo rule #1).
+fn draw_logo(cv: &mut CanvasView<'_>, x: i32, y: i32, size: i32) {
+    let gap = (size / 12).max(1);
+    let sq = ((size - 2 * gap) / 3).max(1);
+    let total = sq * 3 + gap * 2;
+    let (x0, y0) = (x + (size - total) / 2, y + (size - total) / 2);
+    for r in 0..3 {
+        for col in 0..3 {
+            let rgb = if r == 1 && col == 1 { LOGO_CENTER } else { LOGO_OUTER };
+            cv.fill_rect(x0 + col * (sq + gap), y0 + r * (sq + gap), sq, sq, rgb);
+        }
+    }
+}
+
+/// Anti-aliased ring arc; angles in degrees clockwise from 12 o'clock.
+#[allow(clippy::too_many_arguments)]
+fn ring_arc(cv: &mut CanvasView<'_>, cx: f32, cy: f32, r: f32, thick: f32, from: f32, to: f32, rgb: (u8, u8, u8)) {
+    let half = thick * 0.5;
+    let pad = (r + half + 2.0).ceil() as i32;
+    for py in ((cy as i32) - pad).max(cv.oy)..=((cy as i32) + pad).min(cv.oy + cv.h - 1) {
+        for px in ((cx as i32) - pad).max(cv.ox)..=((cx as i32) + pad).min(cv.ox + cv.w - 1) {
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - cy;
+            let ring_d = ((dx * dx + dy * dy).sqrt() - r).abs();
+            if ring_d > half + 0.5 {
+                continue;
+            }
+            let ang = dx.atan2(-dy).to_degrees().rem_euclid(360.0);
+            let inside = if to - from >= 360.0 {
+                true
+            } else {
+                let rel = (ang - from).rem_euclid(360.0);
+                rel <= (to - from)
+            };
+            if !inside {
+                continue;
+            }
+            let cov = (half + 0.5 - ring_d).clamp(0.0, 1.0);
+            cv.blend_pixel(px, py, rgb, (cov * 255.0).round() as u8);
+        }
+    }
+}
+
+/// Crisp geometric icon for an action id inside a `size` square at `(x, y)`.
+fn paint_icon(cv: &mut CanvasView<'_>, id: &str, x: i32, y: i32, size: i32, rgb: (u8, u8, u8)) {
+    let b = size as f32;
+    let (fx, fy) = (x as f32, y as f32);
+    let p = |u: f32, v: f32| (fx + u * b, fy + v * b);
+    let th = (b * 0.09).max(1.5);
+    let rect = |cv: &mut CanvasView<'_>, u: f32, v: f32, w: f32, h: f32| {
+        cv.fill_rect(
+            (fx + u * b).round() as i32,
+            (fy + v * b).round() as i32,
+            (w * b).round().max(1.0) as i32,
+            (h * b).round().max(1.0) as i32,
+            rgb,
+        );
+    };
+    // Axis-aligned strokes as crisp rectangles; diagonals anti-aliased.
+    let seg = |cv: &mut CanvasView<'_>, a: (f32, f32), c2: (f32, f32)| {
+        let (pa, pb) = (p(a.0, a.1), p(c2.0, c2.1));
+        if (pa.0 - pb.0).abs() < 0.01 || (pa.1 - pb.1).abs() < 0.01 {
+            let x0 = pa.0.min(pb.0) - th / 2.0;
+            let y0 = pa.1.min(pb.1) - th / 2.0;
+            let w = (pa.0 - pb.0).abs() + th;
+            let h = (pa.1 - pb.1).abs() + th;
+            cv.fill_rect(x0.round() as i32, y0.round() as i32, w.round() as i32, h.round() as i32, rgb);
+        } else {
+            draw_line(cv, pa, pb, th, rgb);
+        }
+    };
+    let poly = |cv: &mut CanvasView<'_>, pts: &[(f32, f32)]| {
+        for w in pts.windows(2) {
+            seg(cv, w[0], w[1]);
+        }
+    };
+    match id {
+        "lock" => {
+            ring_arc(cv, fx + 0.5 * b, fy + 0.34 * b, 0.20 * b, th, 270.0, 450.0, rgb);
+            seg(cv, (0.30, 0.34), (0.30, 0.48));
+            seg(cv, (0.70, 0.34), (0.70, 0.48));
+            rect(cv, 0.16, 0.46, 0.68, 0.46);
+        }
+        "switch" => {
+            rect(cv, 0.14, 0.16, 0.22, 0.22);
+            rect(cv, 0.04, 0.44, 0.42, 0.38);
+            rect(cv, 0.64, 0.16, 0.22, 0.22);
+            rect(cv, 0.54, 0.44, 0.42, 0.38);
+            poly(cv, &[(0.36, 0.92), (0.64, 0.92)]);
+        }
+        "signout" => {
+            poly(cv, &[(0.56, 0.24), (0.56, 0.12), (0.14, 0.12), (0.14, 0.88), (0.56, 0.88), (0.56, 0.76)]);
+            seg(cv, (0.36, 0.5), (0.84, 0.5));
+            poly(cv, &[(0.70, 0.33), (0.88, 0.5), (0.70, 0.67)]);
+        }
+        "password" => {
+            poly(cv, &[(0.08, 0.32), (0.42, 0.32), (0.42, 0.66), (0.08, 0.66), (0.08, 0.32)]);
+            seg(cv, (0.42, 0.49), (0.94, 0.49));
+            seg(cv, (0.82, 0.49), (0.82, 0.68));
+            seg(cv, (0.68, 0.49), (0.68, 0.62));
+        }
+        "taskmgr" => {
+            rect(cv, 0.10, 0.54, 0.20, 0.32);
+            rect(cv, 0.40, 0.34, 0.20, 0.52);
+            rect(cv, 0.70, 0.12, 0.20, 0.74);
+            seg(cv, (0.04, 0.92), (0.96, 0.92));
+        }
+        "ts:display" => {
+            poly(cv, &[(0.08, 0.14), (0.92, 0.14), (0.92, 0.68), (0.08, 0.68), (0.08, 0.14)]);
+            seg(cv, (0.5, 0.70), (0.5, 0.84));
+            seg(cv, (0.28, 0.88), (0.72, 0.88));
+        }
+        "pick" => {
+            poly(cv, &[(0.24, 0.24), (0.76, 0.24), (0.76, 0.76), (0.24, 0.76), (0.24, 0.24)]);
+            seg(cv, (0.5, 0.04), (0.5, 0.36));
+            seg(cv, (0.5, 0.64), (0.5, 0.96));
+            seg(cv, (0.04, 0.5), (0.36, 0.5));
+            seg(cv, (0.64, 0.5), (0.96, 0.5));
+        }
+        "back" => {
+            seg(cv, (0.88, 0.5), (0.16, 0.5));
+            poly(cv, &[(0.42, 0.22), (0.14, 0.5), (0.42, 0.78)]);
+        }
+        _ if id.starts_with("ts:") => {
+            // Restart: open ring with an arrow head at the end of the turn.
+            ring_arc(cv, fx + 0.5 * b, fy + 0.52 * b, 0.36 * b, th, 60.0, 345.0, rgb);
+            let t = 345f32.to_radians();
+            let (ex, ey) = (fx + b * (0.5 + 0.36 * t.sin()), fy + b * (0.52 - 0.36 * t.cos()));
+            let (dx, dy) = (t.cos(), t.sin());
+            let (nx, ny) = (-dy, dx);
+            let a = b * 0.17;
+            let tri = [
+                (ex + dx * a, ey + dy * a),
+                (ex - dx * a * 0.25 + nx * a, ey - dy * a * 0.25 + ny * a),
+                (ex - dx * a * 0.25 - nx * a, ey - dy * a * 0.25 - ny * a),
+            ];
+            fill_polygon(cv, &tri, rgb);
+        }
+        _ => {}
     }
 }
 
@@ -1056,14 +1513,18 @@ fn paint_panel(
         let dim_rgb = c.dim.over(c.bg);
         if m.page == "main" && m.checking_n > 0 && !m.checking {
             let n = m.checking_n;
-            let msg = format!(
-                "Waiting for {n} window{} to answer\u{2026}",
-                if n == 1 { "" } else { "s" }
-            );
-            draw_text_rect(
+            let msg = if i18n::current_locale() == "en" {
+                format!(
+                    "Waiting for {n} window{} to answer\u{2026}",
+                    if n == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{} {n}\u{2026}", i18n::tr("Waiting for"))
+            };
+            draw_text_rect_fit(
                 cv,
                 text,
-                (mx, my + m.px(90), mw, m.px(30)),
+                (mx + m.px(20), my + m.px(90), mw - m.px(40), m.px(30)),
                 Align::Center,
                 &msg,
                 dim_rgb,
@@ -1072,12 +1533,12 @@ fn paint_panel(
                 m.s,
             );
         } else if m.page == "main" && m.checking && m.raw() {
-            draw_text_rect(
+            draw_text_rect_fit(
                 cv,
                 text,
-                (mx, my + m.px(90), mw, m.px(30)),
+                (mx + m.px(20), my + m.px(90), mw - m.px(40), m.px(30)),
                 Align::Center,
-                "Looking for the program that holds the keyboard\u{2026}",
+                i18n::tr("Looking for the program that holds the keyboard\u{2026}"),
                 dim_rgb,
                 16.0,
                 false,
@@ -1104,40 +1565,45 @@ fn paint_panel(
             .iter()
             .any(|r| matches!(r.kind, "focused" | "popup"));
     let head = if has_hung {
-        "Not responding"
+        i18n::tr("Not responding")
     } else if has_slow {
-        "Not answering yet"
+        i18n::tr("Not answering yet")
     } else if has_raw_suspect {
-        "These may be holding the keyboard and mouse"
+        i18n::tr("These may be holding the keyboard and mouse")
     } else {
-        "Programs"
+        i18n::tr("Programs")
     };
-    draw_text_rect(
-        cv,
-        text,
-        (x + m.px(20), y + m.px(10), w - m.px(40), m.px(34)),
-        Align::Left,
-        head,
-        c.text,
-        20.0,
-        false,
-        m.s,
-    );
 
+    let mut more_w = 0;
     if m.rows.len() > 1 {
         let vis = m.visible();
         let vis_len = vis.end.saturating_sub(vis.start);
-        let more = if m.rows.len() > vis_len {
+        let more = if i18n::current_locale() == "en" {
+            if m.rows.len() > vis_len {
+                format!(
+                    "{}\u{2013}{} of {} programs  \u{2191}\u{2193} / wheel",
+                    vis.start + 1,
+                    vis.end,
+                    m.rows.len()
+                )
+            } else {
+                format!("{} programs", m.rows.len())
+            }
+        } else if m.rows.len() > vis_len {
             format!(
-                "{}\u{2013}{} of {} programs  \u{2191}\u{2193} / wheel",
+                "{}\u{2013}{} / {} {}  \u{2191}\u{2193}",
                 vis.start + 1,
                 vis.end,
-                m.rows.len()
+                m.rows.len(),
+                i18n::tr("Programs")
             )
         } else {
-            format!("{} programs", m.rows.len())
+            format!("{} {}", m.rows.len(), i18n::tr("Programs"))
         };
-        draw_text_rect(
+        if let Some(eng) = text.as_mut() {
+            more_w = eng.measure_width(&more, 13.0, m.s, FontRole::UiRegular);
+        }
+        draw_text_rect_fit(
             cv,
             text,
             (x + m.px(20), y + m.px(14), w - m.px(40), m.px(30)),
@@ -1150,6 +1616,23 @@ fn paint_panel(
         );
     }
 
+    let head_max_w = if more_w > 0 {
+        (w - m.px(56) - more_w).max(m.px(180))
+    } else {
+        w - m.px(40)
+    };
+    draw_text_rect_fit(
+        cv,
+        text,
+        (x + m.px(20), y + m.px(10), head_max_w, m.px(34)),
+        Align::Left,
+        head,
+        c.text,
+        20.0,
+        false,
+        m.s,
+    );
+
     for i in m.visible() {
         let r = &m.rows[i];
         let ry = y + m.px(52) + ((i - m.top) as i32) * m.px(56);
@@ -1160,7 +1643,13 @@ fn paint_panel(
         if row_focused {
             fill_rgba(cv, (x + m.px(4), ry, w - m.px(8), m.px(52)), c.hover);
         }
-        let tw = (w - m.px(20) - m.px(360)).max(m.px(100));
+        let first_btn_x = items
+            .iter()
+            .filter(|it| it.row == Some(i))
+            .map(|it| it.rect.0)
+            .min()
+            .unwrap_or(x + w - m.px(20) - m.px(340));
+        let tw = (first_btn_x - x - m.px(32)).max(m.px(100));
         let title_str = if let Some(eng) = text.as_mut() {
             eng.elide_right(&r.title, tw, 16.0, m.s, FontRole::UiBold)
         } else {
@@ -1198,7 +1687,7 @@ fn paint_panel(
 
     for it in items {
         if it.id.starts_with("end:") || it.id.starts_with("force:") || it.id.starts_with("game:") {
-            paint_button(cv, text, m, c, it, focused(m, it));
+            paint_button(cv, text, m, c, it);
         }
     }
 }
@@ -1234,26 +1723,35 @@ fn paint_warning(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mod
         m.s,
     );
 
-    let what = if m.raw_kbd && m.raw_ptr {
-        "keyboard and mouse"
-    } else if m.raw_kbd {
-        "keyboard"
-    } else {
-        "mouse"
-    };
-    let first = if m.raw_kbd {
+    let is_en = i18n::current_locale() == "en";
+    let first = if !m.raw_kbd {
+        i18n::tr("Another program holds the mouse. Clicks here also reach it.").to_string()
+    } else if is_en {
+        let what = if m.raw_kbd && m.raw_ptr {
+            "keyboard and mouse"
+        } else {
+            "keyboard"
+        };
         format!("Another program holds the {what}. Keys you press here also reach it.")
     } else {
-        "Another program holds the mouse. Clicks here also reach it.".to_string()
+        let what_tr = if m.raw_kbd && m.raw_ptr {
+            i18n::tr("keyboard and mouse")
+        } else {
+            i18n::tr("Keyboard")
+        };
+        format!(
+            "{} ({what_tr})",
+            i18n::tr("Another program holds the mouse. Clicks here also reach it.")
+        )
     };
     let second = if !m.rows.is_empty() {
-        "Force kill it (F) to get them back."
+        i18n::tr("Force kill it (F) to get them back.")
     } else {
-        "Pick a window to end (K) if you know which one."
+        i18n::tr("Pick a window to end (K) if you know which one.")
     };
     let lx = tx + s + m.px(14);
     let lw = (w - (lx - x) - m.px(10)).max(20);
-    draw_text_rect(
+    draw_text_rect_fit(
         cv,
         text,
         (lx, y + m.px(6), lw, m.px(22)),
@@ -1264,7 +1762,7 @@ fn paint_warning(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mod
         false,
         m.s,
     );
-    draw_text_rect(
+    draw_text_rect_fit(
         cv,
         text,
         (lx, y + m.px(29), lw, m.px(22)),
@@ -1317,7 +1815,7 @@ fn paint_confirm(
         y += m.px(28);
     }
     for it in items {
-        paint_button(cv, text, m, c, it, focused(m, it));
+        paint_button(cv, text, m, c, it);
     }
 }
 
@@ -1351,6 +1849,7 @@ fn render_page_into(
     pointer: Option<(i32, i32)>,
 ) {
     cv.clear(c.bg);
+    paint_header(cv, text, m, c);
 
     if m.page == "confirm" && m.confirm.is_some() {
         paint_confirm(cv, text, m, c, items);
@@ -1359,12 +1858,12 @@ fn render_page_into(
         if m.page == "troubleshoot" {
             if let Some(first_link) = items.iter().find(|it| it.kind == "link") {
                 let (x, y, _w, _h) = first_link.rect;
-                draw_text_rect(
+                draw_text_rect_fit(
                     cv,
                     text,
                     (x, y - m.px(60), m.px(600), m.px(40)),
                     Align::Left,
-                    "Troubleshoot",
+                    i18n::tr("Troubleshoot"),
                     c.text,
                     28.0,
                     false,
@@ -1374,7 +1873,11 @@ fn render_page_into(
         }
         for it in items {
             if it.kind == "link" {
-                paint_link(cv, text, m, c, it, 20.0);
+                if m.page == "main" {
+                    paint_tile(cv, text, m, c, it);
+                } else {
+                    paint_list_tile(cv, text, m, c, it);
+                }
             }
         }
         paint_warning(cv, text, m, c);
@@ -1387,28 +1890,28 @@ fn render_page_into(
             && !it.id.starts_with("force:")
             && !it.id.starts_with("game:")
         {
-            paint_button(cv, text, m, c, it, false);
+            paint_button(cv, text, m, c, it);
         } else if it.kind == "corner" {
-            paint_link(cv, text, m, c, it, 16.0);
+            paint_corner(cv, text, m, c, it);
         } else if it.kind == "icon" {
-            paint_power(cv, m, c, it);
+            paint_power(cv, text, m, c, it);
         }
     }
 
     if !m.status.is_empty() {
         let sr = m.status_rect();
-        draw_text_rect(cv, text, sr, Align::Center, &m.status, c.text, 16.0, false, m.s);
+        draw_text_rect_fit(cv, text, sr, Align::Center, &m.status, c.text, 16.0, false, m.s);
     }
 
     if m.footer && matches!(m.page, "main" | "troubleshoot") {
         let (mx, my, mw, mh) = m.mon;
         let dim_rgb = c.dim.over(c.bg);
-        draw_text_rect(
+        draw_text_rect_fit(
             cv,
             text,
-            (mx, my + mh - m.px(30), mw, m.px(20)),
+            (mx + m.px(24), my + mh - m.px(30), mw - m.px(48), m.px(20)),
             Align::Center,
-            FOOTER,
+            i18n::tr(FOOTER),
             dim_rgb,
             13.0,
             false,
@@ -1456,26 +1959,26 @@ pub fn render_banner(
     let mut cv = CanvasView::new(surface.pixels_mut(), w, h, 0, 0);
     cv.clear(c.banner);
     cv.stroke_rect(0, 0, w, h, m.px(1).max(1), c.banner_border);
-    draw_text_rect(
+    draw_text_rect_fit(
         &mut cv,
         text,
-        (0, m.px(6), w, m.px(28)),
+        (m.px(16), m.px(6), (w - m.px(32)).max(1), m.px(28)),
         Align::Center,
-        "Click the window you want to end. Esc cancels.",
+        i18n::tr("Click the window you want to end. Esc cancels."),
         c.banner_text,
         17.0,
         false,
         m.s,
     );
     let sub = if raw_ptr {
-        "The click also reaches that window: another program holds the mouse."
+        i18n::tr("The click also reaches that window: another program holds the mouse.")
     } else {
-        "Nothing is ended until you choose on the next page."
+        i18n::tr("Nothing is ended until you choose on the next page.")
     };
-    draw_text_rect(
+    draw_text_rect_fit(
         &mut cv,
         text,
-        (0, m.px(34), w, m.px(22)),
+        (m.px(16), m.px(34), (w - m.px(32)).max(1), m.px(22)),
         Align::Center,
         sub,
         c.banner_text,
@@ -1498,5 +2001,63 @@ mod tests {
         for bad in ["a\u{e9}\u{20ac}", "\u{457}\u{457}\u{457}", "#zzzzzz", "#12345", "#1234567", "#"] {
             assert_eq!(parse_hex(bad), fallback, "input {bad:?}");
         }
+    }
+
+    #[test]
+    fn test_tints_badges_and_sharp_logo() {
+        use crate::model::Model;
+        for light in [false, true] {
+            let c = look(light, "#0078d7");
+            let fams = [Tint::Cyan, Tint::Indigo, Tint::Amber, Tint::Green, Tint::Violet, Tint::Crimson];
+            let cols: Vec<_> = fams.iter().map(|&t| tint(&c, t)).collect();
+            for (i, a) in cols.iter().enumerate() {
+                assert!(cols.iter().skip(i + 1).all(|b| b != a), "distinct tints (light={light})");
+                assert!(theme::contrast_ratio_rgb(*a, c.tile) >= 2.9, "tint readable on tile (light={light})");
+            }
+            assert!(theme::contrast_ratio_rgb(c.text, c.tile) >= 4.5);
+        }
+        assert_eq!(tint_for("force:3"), Tint::Crimson);
+        assert_eq!(tint_for("end:0"), Tint::Amber);
+        assert_eq!(tint_for("ts:wm"), Tint::Amber);
+        assert_eq!(tint_for("lock"), Tint::Cyan);
+
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        let lab = |m: &Model, id: &str| key_label(m, &m.find(id).unwrap());
+        assert_eq!(lab(&m, "lock").as_deref(), Some("L"));
+        assert_eq!(lab(&m, "taskmgr").as_deref(), Some("T"));
+        assert_eq!(lab(&m, "cancel").as_deref(), Some("Esc"));
+        assert_eq!(lab(&m, "troubleshoot").as_deref(), Some("R"));
+        assert_eq!(lab(&m, "power").as_deref(), Some("U"));
+        m.page = "troubleshoot";
+        assert_eq!(lab(&m, "back").as_deref(), Some("Esc"));
+        assert_eq!(lab(&m, "ts:display").as_deref(), Some("Y"));
+
+        // 3x3 emblem: nine plain squares, 8 cyan + 1 gold, corners fully filled (no rounding).
+        let mut buf = vec![0u8; 40 * 40 * 4];
+        let mut cv = CanvasView::new(&mut buf, 40, 40, 0, 0);
+        cv.clear((0, 0, 0));
+        draw_logo(&mut cv, 4, 4, 32);
+        let px = |x: usize, y: usize| {
+            let o = (y * 40 + x) * 4;
+            (buf[o + 2], buf[o + 1], buf[o])
+        };
+        let gap = 32 / 12;
+        let sq = (32 - 2 * gap) / 3;
+        let x0 = 4 + (32 - (sq * 3 + gap * 2)) / 2;
+        assert_eq!(px(x0 as usize, x0 as usize), LOGO_OUTER, "sharp top-left corner pixel");
+        let last = (x0 + 3 * sq + 2 * gap - 1) as usize;
+        assert_eq!(px(last, last), LOGO_OUTER, "sharp bottom-right corner pixel");
+        let mid = (x0 + sq + gap + sq / 2) as usize;
+        assert_eq!(px(mid, mid), LOGO_CENTER);
+        let mut cyan = 0;
+        for r in 0..3 {
+            for col in 0..3 {
+                let (x, y) = ((x0 + col * (sq + gap)) as usize, (x0 + r * (sq + gap)) as usize);
+                if px(x, y) == LOGO_OUTER {
+                    cyan += 1;
+                }
+            }
+        }
+        assert_eq!(cyan, 8);
     }
 }

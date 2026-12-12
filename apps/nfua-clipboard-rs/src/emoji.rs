@@ -8,10 +8,14 @@
 //!   to copy & paste, Escape to clear search or close.
 //! - Atomic recents & skin-tone persistence in `~/.config/nfua/clipboard/emoji.json`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -56,6 +60,7 @@ pub struct PickerItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmojiHit {
     Tab(usize),
+    SearchBox,
     Tone,
     Cat(usize),
     Cell(usize),
@@ -82,6 +87,8 @@ pub struct EmojiPickerState {
     pub tab: usize,
     pub cat: [usize; 3],
     pub filter: String,
+    pub filter_edit: crate::render::FilterEditState,
+    pub filter_focus: bool,
     pub sel: usize,
     pub scroll: i32, // logical px
     pub hover: Option<EmojiHit>,
@@ -98,6 +105,8 @@ impl EmojiPickerState {
             tab: 0,
             cat: [1, 1, 1],
             filter: String::new(),
+            filter_edit: crate::render::FilterEditState::default(),
+            filter_focus: false,
             sel: 0,
             scroll: 0,
             hover: None,
@@ -138,7 +147,16 @@ impl EmojiPickerState {
             "tone": self.tone,
         });
         let tmp = self.file.with_extension(format!("json.{}.tmp", std::process::id()));
-        if fs::write(&tmp, payload.to_string()).is_ok() {
+        let ok = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(payload.to_string().as_bytes()))
+            .is_ok();
+        if ok {
             let _ = fs::rename(&tmp, &self.file);
         } else {
             let _ = fs::remove_file(&tmp);
@@ -157,6 +175,8 @@ impl EmojiPickerState {
 
     pub fn reset_on_open(&mut self) {
         self.filter.clear();
+        self.filter_edit.reset();
+        self.filter_focus = false;
         self.sel = 0;
         self.scroll = 0;
         self.hover = None;
@@ -165,19 +185,19 @@ impl EmojiPickerState {
         self.rebuild();
     }
 
-    pub fn cat_headers(&self) -> Vec<(&'static str, &'static str)> {
+    pub fn cat_headers(&self) -> Vec<(Cow<'static, str>, &'static str)> {
         match self.tab {
             0 => {
-                let mut out = vec![("Recent", "\u{1F558}")];
+                let mut out = vec![(Cow::Borrowed(i18n::tr("Recent")), "\u{1F558}")];
                 for &(name, icon, _) in EMOJI_CATEGORIES {
-                    out.push((name, icon));
+                    out.push((i18n::tr_dyn(name), icon));
                 }
                 out
             }
             2 => {
-                let mut out = vec![("Recent", "\u{23F2}")];
+                let mut out = vec![(Cow::Borrowed(i18n::tr("Recent")), "\u{23F2}")];
                 for &(name, icon, _) in SYMBOL_CATEGORIES {
-                    out.push((name, icon));
+                    out.push((i18n::tr_dyn(name), icon));
                 }
                 out
             }
@@ -355,6 +375,8 @@ impl EmojiPickerState {
         }
         self.cat[self.tab] = c.min(max_c - 1);
         self.filter.clear();
+        self.filter_edit.reset();
+        self.filter_focus = false;
         self.sel = 0;
         self.scroll = 0;
         self.rebuild();
@@ -444,11 +466,13 @@ impl EmojiPickerState {
         if self.tab == 0 && Self::tone_rect().contains(lx, ly) {
             return Some(EmojiHit::Tone);
         }
+        if self.search_rect().contains(lx, ly) {
+            return Some(EmojiHit::SearchBox);
+        }
         let cats = self.cat_headers();
         if self.filter.is_empty()
             && !cats.is_empty()
-            && ly >= EMOJI_TAB_H + EMOJI_SEARCH_H
-            && ly < EMOJI_TAB_H + EMOJI_SEARCH_H + EMOJI_CAT_H
+            && (EMOJI_TAB_H + EMOJI_SEARCH_H..EMOJI_TAB_H + EMOJI_SEARCH_H + EMOJI_CAT_H).contains(&ly)
         {
             for i in 0..cats.len() {
                 if self.cat_rect(i).contains(lx, ly) {
@@ -480,8 +504,14 @@ impl EmojiPickerState {
     }
 }
 
-fn rect_phys(r: Rect, scale: f32) -> Rect {
-    Rect::new(sc(r.x, scale), sc(r.y, scale), sc(r.w, scale), sc(r.h, scale))
+/// Logical rect to device pixels by its edges: `x0 = round(x·s)`, `x1 = round((x+w)·s)`, so
+/// neighbours share an edge at every fractional scale (no seams, no overlaps).
+pub(crate) fn rect_phys(r: Rect, scale: f32) -> Rect {
+    let x0 = sc(r.x, scale);
+    let y0 = sc(r.y, scale);
+    let x1 = ((r.x + r.w) as f32 * scale).round() as i32;
+    let y1 = ((r.y + r.h) as f32 * scale).round() as i32;
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,10 +532,16 @@ fn draw_centered_text(
         return;
     }
     let (asc, _, lh) = e.line_metrics(px, scale, role);
-    let tw = e.measure_width(text, px, scale, role);
-    let tx = r_phys.x + (r_phys.w - tw) / 2;
+    let max_w = r_phys.w.max(8);
+    let shown = if e.measure_width(text, px, scale, role) > max_w {
+        Cow::Owned(e.elide_right(text, max_w, px, scale, role))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let tw = e.measure_width(&shown, px, scale, role);
+    let tx = r_phys.x + ((r_phys.w - tw) / 2).max(0);
     let ty = r_phys.y + (r_phys.h - lh) / 2 + asc;
-    surf.draw_text(e, tx, ty, r_phys.right(), text, px, scale, role, color);
+    surf.draw_text(e, tx, ty, r_phys.right(), &shown, px, scale, role, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,11 +598,11 @@ pub fn render_emoji_picker(
     let vr_p = rect_phys(vr_l, scale);
     if st.items.is_empty() {
         let msg = if !st.filter.is_empty() {
-            "No matches"
+            i18n::tr("No matches")
         } else if st.tab != 1 && st.cat[st.tab] == 0 {
-            "No recent items yet"
+            i18n::tr("No recent items yet")
         } else {
-            "Empty"
+            i18n::tr("(Empty)")
         };
         draw_centered_text(surf, eng, vr_p, msg, 13.0, scale, FontRole::UiRegular, dim_col);
     } else {
@@ -636,7 +672,7 @@ pub fn render_emoji_picker(
             surf,
             eng,
             tr,
-            label,
+            i18n::tr(label),
             13.5,
             scale,
             if active { FontRole::UiBold } else { FontRole::UiRegular },
@@ -665,11 +701,38 @@ pub fn render_emoji_picker(
         surf.fill_rect(sr.x, sr.y, sr.w, sr.h, card_bg);
         surf.stroke_rect(sr.x, sr.y, sr.w, sr.h, b1, frame_col);
     }
-    let text_area = Rect::new(sr.x + sc(10, scale), sr.y, (sr.w - sc(24, scale)).max(8), sr.h);
+    let text_area = Rect::new(sr.x + sc(10, scale), sr.y, (sr.w - sc(20, scale)).max(8), sr.h);
     if st.filter.is_empty() {
-        draw_left_text(surf, eng, text_area, "Search", 13.5, scale, FontRole::UiRegular, dim_col);
-    } else {
-        draw_left_text(surf, eng, text_area, &st.filter, 13.5, scale, FontRole::UiRegular, text_col);
+        draw_left_text(surf, eng, text_area, i18n::tr("Search"), 13.5, scale, FontRole::UiRegular, dim_col);
+        if st.filter_focus {
+            let caret_h = sc(16, scale).min(sr.h - sc(6, scale)).max(8);
+            surf.fill_rect(
+                text_area.x,
+                sr.y + (sr.h - caret_h) / 2,
+                sc(1, scale).max(1),
+                caret_h,
+                accent,
+            );
+        }
+    } else if let Some(text_eng) = eng.as_mut() {
+        let on_accent = if modern { tok.accent_ink } else { (255, 255, 255) };
+        crate::render::draw_filter_text_with_sel(
+            surf,
+            text_eng,
+            text_area.x,
+            sr.y,
+            sr.h,
+            text_area.x + text_area.w,
+            &st.filter,
+            st.filter_edit.cursor,
+            st.filter_edit.sel_range(&st.filter),
+            13.5,
+            scale,
+            text_col,
+            accent,
+            on_accent,
+            accent,
+        );
     }
 
     // Skin tone swatch button (Emoji tab only)
@@ -700,7 +763,7 @@ pub fn render_emoji_picker(
                 eng,
                 cr,
                 icon,
-                if st.tab == 0 { 15.0 } else { 15.0 },
+                15.0,
                 scale,
                 FontRole::UiRegular,
                 if active { text_col } else { dim_col },
@@ -712,7 +775,7 @@ pub fn render_emoji_picker(
         }
     } else if !st.filter.is_empty() {
         let cr = rect_phys(Rect::new(EMOJI_PAD + 4, EMOJI_TAB_H + EMOJI_SEARCH_H, EMOJI_W - 2 * EMOJI_PAD - 8, EMOJI_CAT_H), scale);
-        let msg = format!("{} result{}", st.items.len(), if st.items.len() == 1 { "" } else { "s" });
+        let msg = format!("{}: {}", i18n::tr("Results"), st.items.len());
         draw_left_text(surf, eng, cr, &msg, 12.0, scale, FontRole::UiRegular, dim_col);
     }
 
@@ -728,16 +791,17 @@ pub fn render_emoji_picker(
         .and_then(|i| st.items.get(i))
         .map(|it| it.name.as_str())
         .filter(|s| !s.is_empty())
+        .map(i18n::tr_dyn)
         .or_else(|| {
             if st.filter.is_empty() && st.tab != 1 {
-                cats.get(st.cat[st.tab]).map(|(n, _)| *n)
+                cats.get(st.cat[st.tab]).map(|(n, _)| n.clone())
             } else {
                 None
             }
         })
-        .unwrap_or("");
+        .unwrap_or(Cow::Borrowed(""));
     let foot_r = Rect::new(sc(EMOJI_PAD + 4, scale), foot_y, pw - sc(2 * EMOJI_PAD + 8, scale), ph - foot_y);
-    draw_left_text(surf, eng, foot_r, footer_text, 12.0, scale, FontRole::UiRegular, dim_col);
+    draw_left_text(surf, eng, foot_r, &footer_text, 12.0, scale, FontRole::UiRegular, dim_col);
 
     // Outer frame
     if !modern {
@@ -751,6 +815,23 @@ pub fn render_emoji_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rect_phys_snaps_edges_at_every_scale() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            // A row of cells: each starts exactly where the previous one ended.
+            let mut prev_right = None;
+            for i in 0..12 {
+                let r = rect_phys(Rect::new(EMOJI_PAD + i * EMOJI_CELL, 7, EMOJI_CELL, 13), scale);
+                if let Some(pr) = prev_right {
+                    assert_eq!(r.x, pr, "seam at {scale} cell {i}");
+                }
+                prev_right = Some(r.x + r.w);
+                assert_eq!(r.y, (7.0 * scale).round() as i32);
+                assert_eq!(r.y + r.h, (20.0 * scale).round() as i32);
+            }
+        }
+    }
 
     #[test]
     fn test_emoji_search_categories_tone_and_recents_persistence() {

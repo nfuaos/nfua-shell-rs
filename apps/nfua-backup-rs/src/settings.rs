@@ -86,10 +86,20 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "GrShaderCache/",
     "/.config/*/Crash Reports/",
     "/.local/share/recently-used.xbel",
+    "/.local/share/nfua/clipboard/",
+    "/.local/share/nfua/eventviewer/",
     "/.xsession-errors*",
     "*.tmp",
     "*.swp",
     "*~",
+];
+
+/// Sensitive NFUA config files excluded from default unencrypted `folders` backups.
+pub const UNENCRYPTED_SECRET_EXCLUDES: &[&str] = &[
+    "/.local/share/nfua/clipboard/",
+    "/.local/share/nfua/eventviewer/",
+    "/.config/nfua/actioncenter/home-assistant.json",
+    "/.config/nfua/taskbar/calendars.json",
 ];
 
 pub const SCHEDULE_KEYS: &[&str] = &["schedule", "schedule_time", "schedule_day"];
@@ -604,9 +614,16 @@ pub fn present_sources(src: &[BackupSource], home_dir: Option<&Path>) -> Vec<Bac
     out
 }
 
-/// Standard excludes + user custom excludes.
+/// Standard excludes + unencrypted secret excludes (when `kind != "encrypted"`) + user custom excludes.
 pub fn excludes(s: &BackupSettings) -> Vec<String> {
     let mut out: Vec<String> = DEFAULT_EXCLUDES.iter().map(|x| (*x).to_string()).collect();
+    if s.kind != "encrypted" {
+        for &x in UNENCRYPTED_SECRET_EXCLUDES {
+            if !out.iter().any(|e| e == x) {
+                out.push(x.to_string());
+            }
+        }
+    }
     for x in &s.excludes {
         if !x.trim().is_empty() {
             out.push(x.clone());

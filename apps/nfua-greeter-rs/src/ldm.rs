@@ -1,11 +1,11 @@
-//! LightDM Greeter protocol bindings (`liblightdm-gobject-1.so.0` via `dlopen`) + `MockBackend`.
+//! Display Manager Greeter protocol bindings:
+//! - Native `nfua-dm` IPC (`NfuaDmBackend` over inherited Unix `socketpair` `NFUA_DM_FD`, zero GLib).
+//! - Legacy LightDM fallback (`liblightdm-gobject-1.so.0` via `dlopen` when `LIGHTDM_TO_SERVER_FD` is set).
+//! - Standalone `MockBackend` for `--preview`, `--test-mode`, `--demo`, and unit tests.
 //!
-//! Mirrors `nfua-greeter/greeter/ldm.py` 1:1:
-//! - Fail-closed: never caches or logs secrets; `SecretBuf` zeroes every byte with `write_volatile`
+//! Fail-closed invariants:
+//! - Never caches or logs secrets; `SecretBuf` zeroes every byte with `write_volatile`
 //!   immediately after `respond()`, on `backspace()`, on `wipe()`, and on `Drop`.
-//! - Real mode speaks directly to the installed LightDM daemon over `LIGHTDM_TO_SERVER_FD` /
-//!   `LIGHTDM_FROM_SERVER_FD` through `liblightdm-gobject-1.so.0`, pumping GLib's default main
-//!   context synchronously in the X11 event loop (zero background threads).
 //! - Preview / Test / Demo mode uses `MockBackend`: never loads `liblightdm` or invokes real
 //!   power actions on the host!
 
@@ -13,41 +13,142 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::fs;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const PROMPT_SECRET: c_int = 1;
 const MESSAGE_ERROR: c_int = 1;
 
-/// Secure UTF-8 password buffer that tracks per-character byte lengths for `Backspace`
-/// and wipes every byte via `ptr::write_volatile` on wipe / drop.
-#[derive(Default)]
+const SECRET_MAX_CHARS: usize = 512;
+const SECRET_BUF_CAP: usize = SECRET_MAX_CHARS * 4 + 1;
+
+enum SecretBacking {
+    Mmap {
+        ptr: *mut u8,
+        cap: usize,
+        locked: bool,
+    },
+    Heap(Vec<u8>),
+}
+
+/// Secure UTF-8 password buffer backed by a dedicated `mmap` + `mlock` + `MADV_DONTDUMP` page
+/// (with a clean fallback if `mlock` fails under a small `RLIMIT_MEMLOCK` or if `mmap` fails).
+/// Tracks per-character byte lengths for `Backspace` and wipes every byte via `write_volatile`
+/// + `compiler_fence` on `pop_char`, `wipe`, and `Drop`.
 pub struct SecretBuf {
-    bytes: Vec<u8>,
+    backing: SecretBacking,
+    len: usize,
     char_lens: Vec<usize>,
+}
+
+// SAFETY: `SecretBuf` uniquely owns its private anonymous `mmap` mapping (or heap `Vec`),
+// with no shared mutable aliasing.
+unsafe impl Send for SecretBuf {}
+
+impl Default for SecretBuf {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SecretBuf {
     pub fn new() -> Self {
-        Self::default()
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page > 0 { page as usize } else { 4096 };
+        let cap = SECRET_BUF_CAP.div_ceil(page_size) * page_size;
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let backing = if ptr != libc::MAP_FAILED && !ptr.is_null() {
+            // Best-effort mlock (gracefully tolerates tiny test RLIMIT_MEMLOCK) + MADV_DONTDUMP.
+            let locked = unsafe { libc::mlock(ptr, cap) } == 0;
+            unsafe {
+                let _ = libc::madvise(ptr, cap, libc::MADV_DONTDUMP);
+            }
+            SecretBacking::Mmap {
+                ptr: ptr.cast::<u8>(),
+                cap,
+                locked,
+            }
+        } else {
+            SecretBacking::Heap(vec![0u8; SECRET_BUF_CAP])
+        };
+        Self {
+            backing,
+            len: 0,
+            char_lens: Vec::with_capacity(SECRET_MAX_CHARS),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mmap_backed(&self) -> bool {
+        matches!(self.backing, SecretBacking::Mmap { .. })
+    }
+
+    fn cap(&self) -> usize {
+        match &self.backing {
+            SecretBacking::Mmap { cap, .. } => *cap,
+            SecretBacking::Heap(v) => v.len(),
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            SecretBacking::Mmap { ptr, .. } => *ptr,
+            SecretBacking::Heap(v) => v.as_ptr(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match &mut self.backing {
+            SecretBacking::Mmap { ptr, .. } => *ptr,
+            SecretBacking::Heap(v) => v.as_mut_ptr(),
+        }
     }
 
     pub fn push_char(&mut self, ch: char) {
-        if self.char_lens.len() >= 512 {
+        if self.char_lens.len() >= SECRET_MAX_CHARS {
             return;
         }
         let mut tmp = [0u8; 4];
         let s = ch.encode_utf8(&mut tmp);
-        self.bytes.extend_from_slice(s.as_bytes());
-        self.char_lens.push(s.len());
+        let n = s.len();
+        if self.len + n + 1 > self.cap() {
+            for b in &mut tmp {
+                unsafe { ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        let dst = self.as_mut_ptr();
+        for (i, &b) in s.as_bytes().iter().enumerate() {
+            unsafe { ptr::write_volatile(dst.add(self.len + i), b) };
+        }
+        for b in &mut tmp {
+            unsafe { ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.len += n;
+        self.char_lens.push(n);
     }
 
     pub fn pop_char(&mut self) {
         if let Some(n) = self.char_lens.pop() {
-            let new_len = self.bytes.len().saturating_sub(n);
-            for b in &mut self.bytes[new_len..] {
-                unsafe { ptr::write_volatile(b, 0) };
+            let new_len = self.len.saturating_sub(n);
+            let dst = self.as_mut_ptr();
+            for i in new_len..self.len {
+                unsafe { ptr::write_volatile(dst.add(i), 0) };
             }
-            self.bytes.truncate(new_len);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            self.len = new_len;
         }
     }
 
@@ -61,26 +162,32 @@ impl SecretBuf {
 
     /// Plaintext view strictly for reveal-eye rendering or `MockBackend` comparison (never logged).
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes).unwrap_or("")
+        let slice = unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) };
+        std::str::from_utf8(slice).unwrap_or("")
     }
 
     /// Zero every byte in place and clear lengths.
     pub fn wipe(&mut self) {
-        for b in &mut self.bytes {
-            unsafe { ptr::write_volatile(b, 0) };
+        let cap = self.cap();
+        let dst = self.as_mut_ptr();
+        for i in 0..cap {
+            unsafe { ptr::write_volatile(dst.add(i), 0) };
         }
-        self.bytes.clear();
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.len = 0;
         self.char_lens.clear();
     }
 
-    /// Execute `f` with a temporary NUL-terminated pointer into our own buffer, then remove NUL.
+    /// Execute `f` with a temporary NUL-terminated pointer into our own buffer, then re-zero NUL.
     pub fn with_c_ptr<T>(&mut self, f: impl FnOnce(*const c_char) -> T) -> T {
-        self.bytes.push(0);
-        let res = f(self.bytes.as_ptr().cast::<c_char>());
-        if let Some(last) = self.bytes.last_mut() {
-            unsafe { ptr::write_volatile(last, 0) };
-        }
-        self.bytes.pop();
+        let idx = self.len;
+        let dst = self.as_mut_ptr();
+        unsafe { ptr::write_volatile(dst.add(idx), 0) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        let res = f(self.as_ptr().cast::<c_char>());
+        let dst = self.as_mut_ptr();
+        unsafe { ptr::write_volatile(dst.add(idx), 0) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         res
     }
 }
@@ -88,6 +195,14 @@ impl SecretBuf {
 impl Drop for SecretBuf {
     fn drop(&mut self) {
         self.wipe();
+        if let SecretBacking::Mmap { ptr, cap, locked } = self.backing {
+            unsafe {
+                if locked {
+                    let _ = libc::munlock(ptr.cast(), cap);
+                }
+                let _ = libc::munmap(ptr.cast(), cap);
+            }
+        }
     }
 }
 
@@ -139,6 +254,8 @@ pub enum LdmEvent {
     AutologinExpired,
     Idle,
     Reset,
+    /// The display manager closed the IPC socket or it failed: the greeter must exit.
+    Disconnected,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,6 +318,11 @@ pub trait GreeterBackend {
 
     /// Finish the cycle opened by [`GreeterBackend::poll_prepare`] (dispatches ready sources).
     fn poll_finish(&mut self, _fds: &mut [libc::pollfd]) {}
+
+    /// True once the link to the display manager is gone for good (the greeter must exit).
+    fn disconnected(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +669,11 @@ impl RealLightDmBackend {
                     message: e.to_string(),
                     auth_refused: false,
                 })?;
-                let p = libc::dlopen(cs.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                // GLib/GObject/LightDM register static GType strings and must never be unmapped.
+                let p = libc::dlopen(
+                    cs.as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                );
                 if p.is_null() {
                     return Err(LdmError {
                         message: format!("failed to dlopen {soname}"),
@@ -838,6 +964,13 @@ impl GreeterBackend for RealLightDmBackend {
     }
 
     fn respond_secret(&mut self, secret: &mut SecretBuf) -> Result<(), LdmError> {
+        if secret.as_str().as_bytes().contains(&0) {
+            secret.wipe();
+            return Err(LdmError {
+                message: "password must not contain NUL bytes".to_string(),
+                auth_refused: false,
+            });
+        }
         let mut err: *mut GError = ptr::null_mut();
         let ok = secret.with_c_ptr(|p| unsafe { (self.respond_fn)(self.greeter, p, &mut err) });
         unsafe { self.check_gerr(ok, err) }
@@ -925,15 +1058,8 @@ impl Drop for RealLightDmBackend {
             if !self.greeter.is_null() {
                 (self.g_object_unref)(self.greeter);
             }
-            if !self.lib_ldm.is_null() {
-                libc::dlclose(self.lib_ldm);
-            }
-            if !self.lib_gobj.is_null() {
-                libc::dlclose(self.lib_gobj);
-            }
-            if !self.lib_glib.is_null() {
-                libc::dlclose(self.lib_glib);
-            }
+            // Never dlclose GLib/GObject/liblightdm-gobject (loaded with RTLD_NODELETE).
+            let _ = (self.lib_ldm, self.lib_gobj, self.lib_glib);
         }
     }
 }
@@ -973,8 +1099,8 @@ pub fn discover_system_sessions() -> Vec<SessionInfo> {
     }
     if out.is_empty() {
         out.push(SessionInfo {
-            key: "xfce".to_string(),
-            name: "Xfce Session".to_string(),
+            key: "nfua-rust".to_string(),
+            name: "NFUA OS".to_string(),
         });
     }
     out
@@ -996,6 +1122,8 @@ pub struct MockBackend {
     expecting_username: bool,
     pending_events: VecDeque<LdmEvent>,
     pub valid_password: String,
+    #[cfg(test)]
+    pub autologin_started: bool,
 }
 
 impl MockBackend {
@@ -1004,7 +1132,7 @@ impl MockBackend {
             name: primary_user.to_string(),
             display_name: primary_user.to_string(),
             image: avatar.to_string(),
-            session: "xfce".to_string(),
+            session: "nfua-rust".to_string(),
             logged_in: true,
         }];
         if multi_user {
@@ -1012,23 +1140,11 @@ impl MockBackend {
                 name: "maria".to_string(),
                 display_name: "Maria".to_string(),
                 image: String::new(),
-                session: "xfce".to_string(),
+                session: "nfua-rust".to_string(),
                 logged_in: false,
             });
         }
-        let mut sessions = discover_system_sessions();
-        if sessions.len() == 1 {
-            // Keep preview session picker realistic
-            if !sessions.iter().any(|s| s.key == "xfce") {
-                sessions.insert(
-                    0,
-                    SessionInfo {
-                        key: "xfce".to_string(),
-                        name: "Xfce Session".to_string(),
-                    },
-                );
-            }
-        }
+        let sessions = discover_system_sessions();
         Self {
             users_list: users,
             sessions_list: sessions,
@@ -1041,7 +1157,14 @@ impl MockBackend {
             expecting_username: false,
             pending_events: VecDeque::new(),
             valid_password: "nfua".to_string(),
+            #[cfg(test)]
+            autologin_started: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn push_test_event(&mut self, ev: LdmEvent) {
+        self.pending_events.push_back(ev);
     }
 }
 
@@ -1056,7 +1179,7 @@ impl GreeterBackend for MockBackend {
                 .sessions_list
                 .first()
                 .map(|s| s.key.clone())
-                .unwrap_or_else(|| "xfce".to_string()),
+                .unwrap_or_else(|| "nfua-rust".to_string()),
             hide_users: false,
             show_manual_login: self.show_manual,
             lock_hint: false,
@@ -1120,12 +1243,23 @@ impl GreeterBackend for MockBackend {
     }
 
     fn authenticate_autologin(&mut self) -> Result<(), LdmError> {
+        #[cfg(test)]
+        {
+            self.autologin_started = true;
+        }
         Ok(())
     }
 
     fn cancel_autologin(&mut self) {}
 
     fn respond_secret(&mut self, secret: &mut SecretBuf) -> Result<(), LdmError> {
+        if secret.as_str().as_bytes().contains(&0) {
+            secret.wipe();
+            return Err(LdmError {
+                message: "password must not contain NUL bytes".to_string(),
+                auth_refused: false,
+            });
+        }
         self.authenticated = !secret.is_empty() && secret.as_str() == self.valid_password;
         self.in_auth = false;
         self.pending_events.push_back(LdmEvent::AuthComplete);
@@ -1178,5 +1312,885 @@ impl GreeterBackend for MockBackend {
 
     fn has_pending(&self) -> bool {
         !self.pending_events.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Rust Display Manager (`nfua-dm`) Backend over inherited `NFUA_DM_FD`
+// ---------------------------------------------------------------------------
+
+/// Maximum client -> server IPC frame payload size (strictly 64 KiB).
+pub const NFUA_DM_MAX_CLIENT_FRAME: usize = 64 * 1024;
+/// Backwards-compatible alias for the client frame cap (64 KiB).
+pub const NFUA_DM_MAX_FRAME: usize = NFUA_DM_MAX_CLIENT_FRAME;
+/// Maximum server -> greeter IPC frame payload size (512 KiB for large `ListUsers`).
+pub const NFUA_DM_MAX_SERVER_FRAME: usize = 512 * 1024;
+/// Default cumulative write deadline for a single greeter -> daemon IPC send.
+const NFUA_DM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Probe whether native `nfua-dm` binary or active `NFUA_DM_FD` channel is available.
+pub fn probe_nfua_dm() -> bool {
+    if std::env::var_os("NFUA_DM_FD").is_some() {
+        return true;
+    }
+    [
+        "/usr/bin/nfua-dm",
+        "/usr/sbin/nfua-dm",
+        "/usr/libexec/nfua/nfua-dm",
+        "/usr/local/bin/nfua-dm",
+    ]
+    .iter()
+    .any(|p| std::path::Path::new(p).is_file())
+}
+
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_vec_cap(buf: &mut Vec<u8>) {
+    zeroize_slice(buf.as_mut_slice());
+    for slot in buf.spare_capacity_mut() {
+        unsafe { ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    buf.clear();
+}
+
+/// Zero-GLib greeter backend communicating directly with `nfua-dm` over an inherited
+/// full-duplex Unix `socketpair` (`NFUA_DM_FD`) using 4-byte length-prefixed JSON frames.
+pub struct NfuaDmBackend {
+    fd: c_int,
+    read_buf: Vec<u8>,
+    closed: bool,
+    stop_flag: Option<&'static AtomicBool>,
+    hints: GreeterHints,
+    users_list: Vec<UserInfo>,
+    login_times_map: HashMap<String, u64>,
+    sessions_list: Vec<SessionInfo>,
+    can_suspend_flag: bool,
+    can_shutdown_flag: bool,
+    can_restart_flag: bool,
+    in_auth: bool,
+    authenticated: bool,
+    auth_user: String,
+    pending_events: VecDeque<LdmEvent>,
+    disconnect_reported: bool,
+    /// Greeter-side id of the current authentication attempt, echoed by nfua-dm as `auth_id`.
+    auth_seq: u64,
+}
+
+impl NfuaDmBackend {
+    /// Open backend from inherited `NFUA_DM_FD` environment variable.
+    pub fn from_env() -> Result<Self, LdmError> {
+        let raw = std::env::var("NFUA_DM_FD").map_err(|_| LdmError {
+            message: "missing NFUA_DM_FD environment variable".to_string(),
+            auth_refused: false,
+        })?;
+        let fd: c_int = raw.trim().parse().map_err(|_| LdmError {
+            message: format!("invalid NFUA_DM_FD value: {raw:?}"),
+            auth_refused: false,
+        })?;
+        if fd < 3 {
+            return Err(LdmError {
+                message: format!("refusing reserved NFUA_DM_FD={fd}"),
+                auth_refused: false,
+            });
+        }
+        Self::from_fd(fd)
+    }
+
+    /// Take ownership of an open Unix stream file descriptor connected to `nfua-dm`.
+    pub fn from_fd(fd: c_int) -> Result<Self, LdmError> {
+        if fd < 0 {
+            return Err(LdmError {
+                message: format!("invalid socket fd {fd}"),
+                auth_refused: false,
+            });
+        }
+        // Validate descriptor and mark CLOEXEC so child processes never inherit it.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(LdmError {
+                message: format!("NFUA_DM_FD={fd} is not an open descriptor"),
+                auth_refused: false,
+            });
+        }
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+        Ok(Self {
+            fd,
+            read_buf: Vec::with_capacity(4096),
+            closed: false,
+            stop_flag: None,
+            hints: GreeterHints::default(),
+            users_list: Vec::new(),
+            login_times_map: HashMap::new(),
+            sessions_list: Vec::new(),
+            can_suspend_flag: false,
+            can_shutdown_flag: false,
+            can_restart_flag: false,
+            in_auth: false,
+            authenticated: false,
+            auth_user: String::new(),
+            pending_events: VecDeque::new(),
+            disconnect_reported: false,
+            auth_seq: 0,
+        })
+    }
+
+    /// Mark the IPC link dead and queue exactly one [`LdmEvent::Disconnected`].
+    fn mark_closed(&mut self) {
+        self.closed = true;
+        self.in_auth = false;
+        self.authenticated = false;
+        if !self.disconnect_reported {
+            self.disconnect_reported = true;
+            self.pending_events.push_back(LdmEvent::Disconnected);
+        }
+    }
+
+    /// True when an event carries an `auth_id` from an older authentication attempt.
+    fn is_stale_auth_event(&self, val: &serde_json::Value) -> bool {
+        val.get("auth_id")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|id| id != self.auth_seq)
+    }
+
+    /// Attach a process-wide stop signal flag so blocked IPC reads/writes exit promptly on SIGTERM.
+    pub fn set_stop_flag(&mut self, stop: &'static AtomicBool) {
+        self.stop_flag = Some(stop);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_flag.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    fn write_all_fd(&mut self, data: &[u8]) -> Result<(), LdmError> {
+        self.write_all_fd_with_timeout(data, NFUA_DM_WRITE_TIMEOUT)
+    }
+
+    fn write_all_fd_with_timeout(&mut self, mut data: &[u8], timeout: Duration) -> Result<(), LdmError> {
+        if self.closed {
+            return Err(LdmError {
+                message: "nfua-dm IPC socket is closed".to_string(),
+                auth_refused: false,
+            });
+        }
+        let deadline = Instant::now() + timeout;
+        while !data.is_empty() {
+            if self.is_stopped() {
+                return Err(LdmError {
+                    message: "nfua-dm IPC write aborted by stop signal".to_string(),
+                    auth_refused: false,
+                });
+            }
+            let n = unsafe {
+                libc::send(
+                    self.fd,
+                    data.as_ptr().cast::<c_void>(),
+                    data.len(),
+                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                data = &data[n as usize..];
+            } else if n == 0 {
+                self.mark_closed();
+                return Err(LdmError {
+                    message: "nfua-dm IPC closed while writing".to_string(),
+                    auth_refused: false,
+                });
+            } else {
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR {
+                    if Instant::now() >= deadline {
+                        return Err(LdmError {
+                            message: "nfua-dm IPC write timed out".to_string(),
+                            auth_refused: false,
+                        });
+                    }
+                    continue;
+                }
+                if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(LdmError {
+                            message: "nfua-dm IPC write timed out".to_string(),
+                            auth_refused: false,
+                        });
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    let poll_ms = rem.as_millis().clamp(1, 250) as c_int;
+                    let mut pfd = libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+                    if prc < 0 {
+                        let perr = std::io::Error::last_os_error();
+                        if perr.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        self.mark_closed();
+                        return Err(LdmError {
+                            message: format!("nfua-dm IPC write poll failed: {perr}"),
+                            auth_refused: false,
+                        });
+                    }
+                    if prc > 0
+                        && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    {
+                        self.mark_closed();
+                        return Err(LdmError {
+                            message: "nfua-dm IPC peer closed or errored while writing".to_string(),
+                            auth_refused: false,
+                        });
+                    }
+                    continue;
+                }
+                self.mark_closed();
+                return Err(LdmError {
+                    message: format!("nfua-dm IPC write failed: {err}"),
+                    auth_refused: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn write_frame_bytes(&mut self, payload: &[u8]) -> Result<(), LdmError> {
+        if payload.is_empty() || payload.len() > NFUA_DM_MAX_CLIENT_FRAME {
+            return Err(LdmError {
+                message: format!("invalid IPC frame size {}", payload.len()),
+                auth_refused: false,
+            });
+        }
+        let header = (payload.len() as u32).to_be_bytes();
+        self.write_all_fd(&header)?;
+        self.write_all_fd(payload)
+    }
+
+    fn send_json(&mut self, val: &serde_json::Value) -> Result<(), LdmError> {
+        let bytes = serde_json::to_vec(val).map_err(|e| LdmError {
+            message: format!("IPC serialize failed: {e}"),
+            auth_refused: false,
+        })?;
+        self.write_frame_bytes(&bytes)
+    }
+
+    fn try_pop_frame(&mut self) -> Result<Option<serde_json::Value>, LdmError> {
+        if self.read_buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([
+            self.read_buf[0],
+            self.read_buf[1],
+            self.read_buf[2],
+            self.read_buf[3],
+        ]) as usize;
+        if len == 0 || len > NFUA_DM_MAX_SERVER_FRAME {
+            self.mark_closed();
+            zeroize_vec_cap(&mut self.read_buf);
+            return Err(LdmError {
+                message: format!("nfua-dm sent invalid frame length {len}"),
+                auth_refused: false,
+            });
+        }
+        if self.read_buf.len() < 4 + len {
+            return Ok(None);
+        }
+        let parsed = serde_json::from_slice::<serde_json::Value>(&self.read_buf[4..4 + len])
+            .map_err(|e| LdmError {
+                message: format!("nfua-dm sent invalid JSON: {e}"),
+                auth_refused: false,
+            });
+        zeroize_slice(&mut self.read_buf[..4 + len]);
+        self.read_buf.drain(..4 + len);
+        parsed.map(Some)
+    }
+
+    fn handle_event_value(&mut self, val: &serde_json::Value) -> bool {
+        if val.get("type").and_then(|v| v.as_str()) != Some("event") {
+            return false;
+        }
+        let kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(kind, "prompt" | "message" | "auth_complete") && self.is_stale_auth_event(val) {
+            // Late frame from a cancelled attempt: consume it so it can't touch the new one.
+            return true;
+        }
+        match kind {
+            "prompt" => {
+                let text = val
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let secret = val
+                    .get("secret")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                self.pending_events.push_back(LdmEvent::Prompt { text, secret });
+            }
+            "message" => {
+                let text = val
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_error = val
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.pending_events
+                    .push_back(LdmEvent::Message { text, is_error });
+            }
+            "auth_complete" => {
+                self.in_auth = false;
+                self.authenticated = val
+                    .get("authenticated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(u) = val.get("user").and_then(|v| v.as_str()) {
+                    if !u.is_empty() {
+                        self.auth_user = u.to_string();
+                    }
+                }
+                self.pending_events.push_back(LdmEvent::AuthComplete);
+            }
+            "autologin_expired" => {
+                self.pending_events.push_back(LdmEvent::AutologinExpired);
+            }
+            "idle" => {
+                self.pending_events.push_back(LdmEvent::Idle);
+            }
+            "reset" => {
+                self.in_auth = false;
+                self.authenticated = false;
+                self.pending_events.push_back(LdmEvent::Reset);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Non-blockingly drain any buffered frames from `nfua-dm` into `pending_events`.
+    fn drain_nonblocking(&mut self) -> Result<(), LdmError> {
+        if self.closed {
+            return Ok(());
+        }
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    tmp.as_mut_ptr().cast::<c_void>(),
+                    tmp.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                self.read_buf.extend_from_slice(&tmp[..n as usize]);
+                zeroize_slice(&mut tmp[..n as usize]);
+                if self.read_buf.len() > NFUA_DM_MAX_SERVER_FRAME * 2 {
+                    self.mark_closed();
+                    zeroize_vec_cap(&mut self.read_buf);
+                    return Err(LdmError {
+                        message: "nfua-dm IPC read buffer overflow".to_string(),
+                        auth_refused: false,
+                    });
+                }
+            } else if n == 0 {
+                self.mark_closed();
+                break;
+            } else {
+                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR {
+                    continue;
+                }
+                if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    break;
+                }
+                self.mark_closed();
+                return Err(LdmError {
+                    message: format!("nfua-dm IPC read failed: errno {raw}"),
+                    auth_refused: false,
+                });
+            }
+        }
+        while let Some(frame) = self.try_pop_frame()? {
+            let _ = self.handle_event_value(&frame);
+        }
+        Ok(())
+    }
+
+    fn read_next_frame_blocking(&mut self, timeout_ms: i32) -> Result<serde_json::Value, LdmError> {
+        if let Some(frame) = self.try_pop_frame()? {
+            return Ok(frame);
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+        let mut tmp = [0u8; 4096];
+        loop {
+            if self.closed {
+                return Err(LdmError {
+                    message: "nfua-dm disconnected".to_string(),
+                    auth_refused: false,
+                });
+            }
+            if self.is_stopped() {
+                return Err(LdmError {
+                    message: "nfua-dm IPC read aborted by stop signal".to_string(),
+                    auth_refused: false,
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LdmError {
+                    message: "nfua-dm IPC reply timed out".to_string(),
+                    auth_refused: false,
+                });
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let poll_ms = rem.as_millis().clamp(1, 250) as c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            if rc < 0 {
+                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR {
+                    continue;
+                }
+                return Err(LdmError {
+                    message: format!("nfua-dm IPC poll failed: errno {raw}"),
+                    auth_refused: false,
+                });
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.mark_closed();
+                return Err(LdmError {
+                    message: "nfua-dm IPC socket error".to_string(),
+                    auth_refused: false,
+                });
+            }
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    tmp.as_mut_ptr().cast::<c_void>(),
+                    tmp.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                self.read_buf.extend_from_slice(&tmp[..n as usize]);
+                zeroize_slice(&mut tmp[..n as usize]);
+                if self.read_buf.len() > NFUA_DM_MAX_SERVER_FRAME * 2 {
+                    self.mark_closed();
+                    zeroize_vec_cap(&mut self.read_buf);
+                    return Err(LdmError {
+                        message: "nfua-dm IPC read buffer overflow".to_string(),
+                        auth_refused: false,
+                    });
+                }
+                if let Some(frame) = self.try_pop_frame()? {
+                    return Ok(frame);
+                }
+            } else if n == 0 {
+                self.mark_closed();
+                return Err(LdmError {
+                    message: "nfua-dm closed IPC connection".to_string(),
+                    auth_refused: false,
+                });
+            } else {
+                let raw = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if raw == libc::EINTR || raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                    continue;
+                }
+                self.mark_closed();
+                return Err(LdmError {
+                    message: format!("nfua-dm IPC recv failed: errno {raw}"),
+                    auth_refused: false,
+                });
+            }
+        }
+    }
+
+    fn read_rpc_reply(&mut self) -> Result<serde_json::Value, LdmError> {
+        loop {
+            let frame = self.read_next_frame_blocking(10_000)?;
+            if self.handle_event_value(&frame) {
+                continue;
+            }
+            if frame.get("type").and_then(|v| v.as_str()) == Some("error") {
+                let message = frame
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("nfua-dm refused the request")
+                    .to_string();
+                let auth_refused = frame
+                    .get("auth_refused")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                return Err(LdmError {
+                    message,
+                    auth_refused,
+                });
+            }
+            return Ok(frame);
+        }
+    }
+
+    fn rpc(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, LdmError> {
+        self.send_json(req)?;
+        self.read_rpc_reply()
+    }
+}
+
+impl Drop for NfuaDmBackend {
+    fn drop(&mut self) {
+        zeroize_vec_cap(&mut self.read_buf);
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+impl GreeterBackend for NfuaDmBackend {
+    fn connect(&mut self, resettable: bool) -> Result<GreeterHints, LdmError> {
+        let hints_val = self.rpc(&serde_json::json!({
+            "type": "connect",
+            "resettable": resettable,
+        }))?;
+        self.hints = GreeterHints {
+            default_session: hints_val
+                .get("default_session")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            hide_users: hints_val
+                .get("hide_users")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            show_manual_login: hints_val
+                .get("show_manual_login")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            lock_hint: hints_val
+                .get("lock_hint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            select_user: hints_val
+                .get("select_user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            autologin_user: hints_val
+                .get("autologin_user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            autologin_timeout: hints_val
+                .get("autologin_timeout")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32,
+        };
+
+        let users_val = self.rpc(&serde_json::json!({ "type": "list_users" }))?;
+        self.users_list.clear();
+        self.login_times_map.clear();
+        if let Some(arr) = users_val.get("users").and_then(|v| v.as_array()) {
+            for item in arr {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let disp = item
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let display_name = if disp.is_empty() {
+                    name.clone()
+                } else {
+                    disp.to_string()
+                };
+                let image = item
+                    .get("image")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let session = item
+                    .get("session")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let logged_in = item
+                    .get("logged_in")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(lt) = item.get("login_time").and_then(|v| v.as_u64()) {
+                    if lt > 0 {
+                        self.login_times_map.insert(name.clone(), lt);
+                    }
+                }
+                self.users_list.push(UserInfo {
+                    name,
+                    display_name,
+                    image,
+                    session,
+                    logged_in,
+                });
+            }
+        }
+
+        let sessions_val = self.rpc(&serde_json::json!({ "type": "list_sessions" }))?;
+        self.sessions_list.clear();
+        if let Some(arr) = sessions_val.get("sessions").and_then(|v| v.as_array()) {
+            for item in arr {
+                let key = item
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let name_raw = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let name = if name_raw.is_empty() {
+                    key.clone()
+                } else {
+                    name_raw.to_string()
+                };
+                self.sessions_list.push(SessionInfo { key, name });
+            }
+        }
+        if self.sessions_list.is_empty() {
+            self.sessions_list = discover_system_sessions();
+        }
+
+        let power_val = self.rpc(&serde_json::json!({ "type": "can_power" }))?;
+        self.can_suspend_flag = power_val
+            .get("suspend")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.can_shutdown_flag = power_val
+            .get("shutdown")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        self.can_restart_flag = power_val
+            .get("restart")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Ok(self.hints.clone())
+    }
+
+    fn hints(&self) -> GreeterHints {
+        self.hints.clone()
+    }
+
+    fn users(&self) -> Vec<UserInfo> {
+        self.users_list.clone()
+    }
+
+    fn sessions(&self) -> Vec<SessionInfo> {
+        self.sessions_list.clone()
+    }
+
+    fn login_times(&self, names: &[String]) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for n in names {
+            if let Some(&t) = self.login_times_map.get(n) {
+                out.insert(n.clone(), t);
+            }
+        }
+        out
+    }
+
+    fn can_power(&self, action: PowerAction) -> bool {
+        match action {
+            PowerAction::Suspend => self.can_suspend_flag,
+            PowerAction::Shutdown => self.can_shutdown_flag,
+            PowerAction::Restart => self.can_restart_flag,
+        }
+    }
+
+    fn do_power(&mut self, action: PowerAction) -> Result<(), LdmError> {
+        let act = match action {
+            PowerAction::Suspend => "suspend",
+            PowerAction::Shutdown => "shutdown",
+            PowerAction::Restart => "restart",
+        };
+        let _ = self.rpc(&serde_json::json!({
+            "type": "power",
+            "action": act,
+        }))?;
+        Ok(())
+    }
+
+    fn authenticate(&mut self, user: Option<&str>) -> Result<(), LdmError> {
+        self.in_auth = true;
+        self.authenticated = false;
+        self.auth_user = user.unwrap_or("").to_string();
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        let res = self.rpc(&serde_json::json!({
+            "type": "authenticate",
+            "user": user,
+            "auth_id": self.auth_seq,
+        }));
+        if res.is_err() {
+            self.in_auth = false;
+        }
+        res.map(|_| ())
+    }
+
+    fn authenticate_autologin(&mut self) -> Result<(), LdmError> {
+        self.in_auth = true;
+        self.authenticated = false;
+        self.auth_user = self.hints.autologin_user.clone();
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        let res = self.rpc(&serde_json::json!({
+            "type": "authenticate_autologin",
+            "auth_id": self.auth_seq,
+        }));
+        if res.is_err() {
+            self.in_auth = false;
+        }
+        res.map(|_| ())
+    }
+
+    fn cancel_autologin(&mut self) {
+        let _ = self.rpc(&serde_json::json!({ "type": "cancel_autologin" }));
+    }
+
+    fn respond_secret(&mut self, secret: &mut SecretBuf) -> Result<(), LdmError> {
+        // Strictly reject embedded NUL bytes and wipe secret immediately.
+        if secret.as_str().as_bytes().contains(&0) {
+            secret.wipe();
+            return Err(LdmError {
+                message: "password must not contain NUL bytes".to_string(),
+                auth_refused: false,
+            });
+        }
+        // Pre-allocate worst-case JSON-escaped capacity (frame text + `len * 6`) so `serde_json`
+        // NEVER reallocates and leaves plaintext bytes in an unwiped heap allocation.
+        let mut payload = Vec::with_capacity(128 + secret.as_str().len().saturating_mul(6));
+        payload.extend_from_slice(br#"{"type":"respond","response":"#);
+        let ser_res = serde_json::to_writer(&mut payload, secret.as_str());
+        // Bind the reply to the attempt it answers; nfua-dm refuses a reply for another one.
+        payload.extend_from_slice(format!(r#","secret":true,"auth_id":{}}}"#, self.auth_seq).as_bytes());
+        secret.wipe();
+        if let Err(e) = ser_res {
+            zeroize_vec_cap(&mut payload);
+            return Err(LdmError {
+                message: format!("IPC secret serialize failed: {e}"),
+                auth_refused: false,
+            });
+        }
+        let send_res = self.write_frame_bytes(&payload);
+        zeroize_vec_cap(&mut payload);
+        send_res?;
+        let _ = self.read_rpc_reply()?;
+        Ok(())
+    }
+
+    fn respond_text(&mut self, text: &str) -> Result<(), LdmError> {
+        let _ = self.rpc(&serde_json::json!({
+            "type": "respond",
+            "response": text,
+            "secret": false,
+            "auth_id": self.auth_seq,
+        }))?;
+        Ok(())
+    }
+
+    fn cancel_authentication(&mut self) -> Result<(), LdmError> {
+        if !self.in_auth && !self.authenticated {
+            return Ok(());
+        }
+        // Any frame still in flight for the cancelled attempt is now stale.
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        let _ = self.rpc(&serde_json::json!({ "type": "cancel_auth" }))?;
+        self.in_auth = false;
+        self.authenticated = false;
+        Ok(())
+    }
+
+    fn in_authentication(&self) -> bool {
+        self.in_auth
+    }
+
+    fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    fn authentication_user(&self) -> String {
+        self.auth_user.clone()
+    }
+
+    fn start_session(&mut self, session: Option<&str>) -> Result<(), LdmError> {
+        let _ = self.rpc(&serde_json::json!({
+            "type": "start_session",
+            "session": session,
+        }))?;
+        Ok(())
+    }
+
+    fn pump_events(&mut self) -> Vec<LdmEvent> {
+        let _ = self.drain_nonblocking();
+        self.pending_events.drain(..).collect()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending_events.is_empty()
+    }
+
+    fn disconnected(&self) -> bool {
+        self.closed
+    }
+
+    fn poll_prepare(&mut self) -> Option<(Vec<libc::pollfd>, i32)> {
+        if self.closed || self.fd < 0 {
+            // A dead link never becomes readable again: wake at once so the caller exits.
+            return Some((Vec::new(), 0));
+        }
+        let timeout = if self.has_pending() { 0 } else { -1 };
+        Some((
+            vec![libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }],
+            timeout,
+        ))
+    }
+
+    fn poll_finish(&mut self, fds: &mut [libc::pollfd]) {
+        if let Some(pfd) = fds.first() {
+            let hangup = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+            if (pfd.revents & (libc::POLLIN | hangup)) != 0 {
+                let _ = self.drain_nonblocking();
+            }
+            // A hung-up socket stays "ready" forever: never let it turn into a busy loop.
+            if (pfd.revents & hangup) != 0 && !self.closed {
+                self.mark_closed();
+            }
+        }
     }
 }

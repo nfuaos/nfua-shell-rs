@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
@@ -16,16 +17,28 @@ use crate::graph::draw_text_clipped_vcenter;
 use crate::palette::Palette;
 use crate::table::{ColDef, Rect, RowDim, SortVal, TableRow, TableState};
 
+pub struct DialogHost<'a> {
+    pub conn: &'a RustConnection,
+    pub screen_num: usize,
+    pub parent: Window,
+    pub text: &'a mut TextEngine,
+    pub pal: &'a Palette,
+    pub scale: f32,
+}
+
 pub fn show_wait_chain_dialog(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
-    text: &mut TextEngine,
-    pal: &Palette,
-    scale: f32,
+    host: DialogHost<'_>,
     info: &WaitChainInfo,
     on_host_expose: &mut dyn FnMut(),
 ) {
+    let DialogHost {
+        conn,
+        screen_num,
+        parent,
+        text,
+        pal,
+        scale,
+    } = host;
     let px = |v: i32| ((v as f32) * scale).round() as i32;
     let w = px(820).max(400) as u32;
     let h = px(360).max(240) as u32;
@@ -58,7 +71,7 @@ pub fn show_wait_chain_dialog(
     ) else {
         return;
     };
-    window_geom::set_window_title(conn, win.window, "Analyze Wait Chain");
+    window_geom::set_window_title(conn, win.window, i18n::tr("Analyze Wait Chain"));
     window_geom::set_wm_class(conn, win.window, "nfua-resmon", "nfua-resmon");
     // Transient for parent
     let _ = x11rb::wrapper::ConnectionExt::change_property32(
@@ -99,21 +112,26 @@ pub fn show_wait_chain_dialog(
                 .unwrap_or("")
                 .to_string();
             let thread_lbl = format!("{} ({})", th.name, th.tid);
-            let on = th.on.clone().unwrap_or_default();
+            let state_tr = i18n::tr_dyn(&th.state).into_owned();
+            let on = th
+                .on
+                .as_deref()
+                .map(|s| i18n::tr_dyn(s).into_owned())
+                .unwrap_or_default();
             TableRow {
                 key: th.tid.to_string(),
                 pid: Some(th.tid),
                 start: None,
                 cells: vec![
                     thread_lbl.clone(),
-                    th.state.clone(),
+                    state_tr.clone(),
                     waits_in.clone(),
                     on.clone(),
                     holders.clone(),
                 ],
                 sort_vals: vec![
                     SortVal::Num(th.tid as f64),
-                    SortVal::Text(th.state.to_lowercase()),
+                    SortVal::Text(state_tr.to_lowercase()),
                     SortVal::Text(waits_in.to_lowercase()),
                     SortVal::Text(on.to_lowercase()),
                     SortVal::Text(holders.to_lowercase()),
@@ -126,8 +144,13 @@ pub fn show_wait_chain_dialog(
     table.set_rows(rows, &empty_ticked);
 
     let heading = match &info.error {
-        Some(err) => err.clone(),
-        None => format!("{} (PID {}): {}", info.image, info.pid, info.state),
+        Some(err) => i18n::tr_dyn(err).into_owned(),
+        None => format!(
+            "{} (PID {}): {}",
+            info.image,
+            info.pid,
+            i18n::tr_dyn(&info.state)
+        ),
     };
 
     let mut cur_w = w;
@@ -163,7 +186,9 @@ pub fn show_wait_chain_dialog(
             pal.text,
         );
 
-        let btn_w = px(78);
+        let close_lbl = i18n::tr("Close");
+        let close_lw = text.measure_width(close_lbl, 12.0, scale, FontRole::UiRegular);
+        let btn_w = (close_lw + px(22)).max(px(78));
         let btn_h = px(24);
         let btn_y = ch as i32 - pad - btn_h;
         *close_rect = Rect {
@@ -194,7 +219,8 @@ pub fn show_wait_chain_dialog(
 
         let mut ny = tbl_y + tbl_h + px(4);
         for note in &info.notes {
-            let elided = text.elide_right(note, cw as i32 - 2 * pad, 11.5, scale, FontRole::UiRegular);
+            let note_tr = i18n::tr_dyn(note);
+            let elided = text.elide_right(&note_tr, cw as i32 - 2 * pad, 11.5, scale, FontRole::UiRegular);
             draw_text_clipped_vcenter(
                 surf,
                 text,
@@ -226,7 +252,7 @@ pub fn show_wait_chain_dialog(
             px(2).max(2),
             pal.accent,
         );
-        let lw = text.measure_width("Close", 12.0, scale, FontRole::UiRegular);
+        let lw = text.measure_width(close_lbl, 12.0, scale, FontRole::UiRegular);
         draw_text_clipped_vcenter(
             surf,
             text,
@@ -234,7 +260,7 @@ pub fn show_wait_chain_dialog(
             close_rect.y,
             close_rect.h,
             close_rect.to_clip(),
-            "Close",
+            close_lbl,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -251,129 +277,124 @@ pub fn show_wait_chain_dialog(
 
     let mut dirty = false;
     let mut drag: Option<(bool, i32)> = None; // (is_vertical, grab_off)
-    loop {
-        match conn.wait_for_event() {
-            Ok(ev) => {
-                match ev {
-                    Event::Expose(e) if e.window == win.window => {
-                        if e.count == 0 {
-                            dirty = true;
-                        }
-                    }
-                    Event::Expose(e) if e.window == parent => {
-                        if e.count == 0 {
-                            on_host_expose();
-                        }
-                    }
-                    Event::ConfigureNotify(e) if e.window == win.window => {
-                        if e.width as u32 != cur_w || e.height as u32 != cur_h {
-                            cur_w = e.width as u32;
-                            cur_h = e.height as u32;
-                            dirty = true;
-                        }
-                    }
-                    Event::ClientMessage(cm) if cm.window == win.window => {
-                        if cm.type_ == win.wm_protocols
-                            && cm.data.as_data32().first().copied() == Some(win.wm_delete_window)
-                        {
-                            break;
-                        }
-                    }
-                    Event::MotionNotify(m) if m.event == win.window => {
-                        let next = (m.event_x as i32, m.event_y as i32);
-                        if let Some((is_v, grab_off)) = drag {
-                            if is_v {
-                                if let Some(sb) = table.vscroll {
-                                    table.scroll_y = sb.drag_scroll(next.1, grab_off);
-                                    dirty = true;
-                                }
-                            } else if let Some(sb) = table.hscroll {
-                                table.scroll_x = sb.drag_scroll(next.0, grab_off);
-                                dirty = true;
-                            }
-                            hover = next;
-                        } else {
-                            let sb_prev = table.vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1))
-                                || table.hscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
-                            let sb_next = table.vscroll.is_some_and(|s| s.hit_track(next.0, next.1))
-                                || table.hscroll.is_some_and(|s| s.hit_track(next.0, next.1));
-                            if close_rect.contains(next.0, next.1)
-                                != close_rect.contains(hover.0, hover.1)
-                                || sb_prev != sb_next
-                            {
-                                dirty = true;
-                            }
-                            hover = next;
-                        }
-                    }
-                    Event::ButtonRelease(br) if br.event == win.window && br.detail == 1 => {
-                        if drag.take().is_some() {
-                            table.vscroll_dragging = false;
-                            table.hscroll_dragging = false;
-                            dirty = true;
-                        }
-                    }
-                    Event::ButtonPress(bp) if bp.event == win.window => {
-                        let mx = bp.event_x as i32;
-                        let my = bp.event_y as i32;
-                        if bp.detail == 1 {
-                            if close_rect.contains(mx, my) {
-                                break;
-                            }
-                            if let Some((grab_off, jumped)) =
-                                table.vscroll.and_then(|sb| sb.on_press(mx, my))
-                            {
-                                if let Some(ns) = jumped {
-                                    table.scroll_y = ns;
-                                }
-                                table.vscroll_dragging = true;
-                                drag = Some((true, grab_off));
-                                dirty = true;
-                            } else if let Some((grab_off, jumped)) =
-                                table.hscroll.and_then(|sb| sb.on_press(mx, my))
-                            {
-                                if let Some(ns) = jumped {
-                                    table.scroll_x = ns;
-                                }
-                                table.hscroll_dragging = true;
-                                drag = Some((false, grab_off));
-                                dirty = true;
-                            } else if let Some(col) = table.hit_col_header(mx, my) {
-                                table.toggle_sort(col, &empty_ticked);
-                                dirty = true;
-                            } else if let Some((r, _)) = table.hit_body_row(mx, my, scale) {
-                                table.select_index(r, scale);
-                                dirty = true;
-                            }
-                        } else if bp.detail == 4 {
-                            table.scroll_y = (table.scroll_y - TableState::row_height(scale) * 3).max(0);
-                            dirty = true;
-                        } else if bp.detail == 5 {
-                            table.scroll_y += TableState::row_height(scale) * 3;
-                            table.clamp_scroll(scale);
-                            dirty = true;
-                        }
-                    }
-                    Event::KeyPress(kp) if kp.event == win.window => {
-                        let sym = pkeys.group0_keysym(kp.detail);
-                        if sym == XK_ESCAPE || sym == XK_RETURN {
-                            break;
-                        } else if sym == XK_UP {
-                            table.move_selection(-1, scale);
-                            dirty = true;
-                        } else if sym == XK_DOWN {
-                            table.move_selection(1, scale);
-                            dirty = true;
-                        }
-                    }
-                    _ => {}
-                }
-                if dirty {
-                    paint(&mut surf, text, &mut table, &mut close_rect, cur_w, cur_h, hover);
-                    dirty = false;
+    while let Ok(ev) = conn.wait_for_event() {
+        match ev {
+            Event::Expose(e) if e.window == win.window => {
+                if e.count == 0 {
+                    dirty = true;
                 }
             }
-            Err(_) => break,
+            Event::Expose(e) if e.window == parent => {
+                if e.count == 0 {
+                    on_host_expose();
+                }
+            }
+            Event::ConfigureNotify(e) if e.window == win.window => {
+                if e.width as u32 != cur_w || e.height as u32 != cur_h {
+                    cur_w = e.width as u32;
+                    cur_h = e.height as u32;
+                    dirty = true;
+                }
+            }
+            Event::ClientMessage(cm) if cm.window == win.window => {
+                if cm.type_ == win.wm_protocols
+                    && cm.data.as_data32().first().copied() == Some(win.wm_delete_window)
+                {
+                    break;
+                }
+            }
+            Event::MotionNotify(m) if m.event == win.window => {
+                let next = (m.event_x as i32, m.event_y as i32);
+                if let Some((is_v, grab_off)) = drag {
+                    if is_v {
+                        if let Some(sb) = table.vscroll {
+                            table.scroll_y = sb.drag_scroll(next.1, grab_off);
+                            dirty = true;
+                        }
+                    } else if let Some(sb) = table.hscroll {
+                        table.scroll_x = sb.drag_scroll(next.0, grab_off);
+                        dirty = true;
+                    }
+                    hover = next;
+                } else {
+                    let sb_prev = table.vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1))
+                        || table.hscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
+                    let sb_next = table.vscroll.is_some_and(|s| s.hit_track(next.0, next.1))
+                        || table.hscroll.is_some_and(|s| s.hit_track(next.0, next.1));
+                    if close_rect.contains(next.0, next.1)
+                        != close_rect.contains(hover.0, hover.1)
+                        || sb_prev != sb_next
+                    {
+                        dirty = true;
+                    }
+                    hover = next;
+                }
+            }
+            Event::ButtonRelease(br) if br.event == win.window && br.detail == 1 => {
+                if drag.take().is_some() {
+                    table.vscroll_dragging = false;
+                    table.hscroll_dragging = false;
+                    dirty = true;
+                }
+            }
+            Event::ButtonPress(bp) if bp.event == win.window => {
+                let mx = bp.event_x as i32;
+                let my = bp.event_y as i32;
+                if bp.detail == 1 {
+                    if close_rect.contains(mx, my) {
+                        break;
+                    }
+                    if let Some((grab_off, jumped)) =
+                        table.vscroll.and_then(|sb| sb.on_press(mx, my))
+                    {
+                        if let Some(ns) = jumped {
+                            table.scroll_y = ns;
+                        }
+                        table.vscroll_dragging = true;
+                        drag = Some((true, grab_off));
+                        dirty = true;
+                    } else if let Some((grab_off, jumped)) =
+                        table.hscroll.and_then(|sb| sb.on_press(mx, my))
+                    {
+                        if let Some(ns) = jumped {
+                            table.scroll_x = ns;
+                        }
+                        table.hscroll_dragging = true;
+                        drag = Some((false, grab_off));
+                        dirty = true;
+                    } else if let Some(col) = table.hit_col_header(mx, my) {
+                        table.toggle_sort(col, &empty_ticked);
+                        dirty = true;
+                    } else if let Some((r, _)) = table.hit_body_row(mx, my, scale) {
+                        table.select_index(r, scale);
+                        dirty = true;
+                    }
+                } else if bp.detail == 4 {
+                    table.scroll_y = (table.scroll_y - TableState::row_height(scale) * 3).max(0);
+                    dirty = true;
+                } else if bp.detail == 5 {
+                    table.scroll_y += TableState::row_height(scale) * 3;
+                    table.clamp_scroll(scale);
+                    dirty = true;
+                }
+            }
+            Event::KeyPress(kp) if kp.event == win.window => {
+                let sym = pkeys.group0_keysym(kp.detail);
+                if sym == XK_ESCAPE || sym == XK_RETURN {
+                    break;
+                } else if sym == XK_UP {
+                    table.move_selection(-1, scale);
+                    dirty = true;
+                } else if sym == XK_DOWN {
+                    table.move_selection(1, scale);
+                    dirty = true;
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            paint(&mut surf, text, &mut table, &mut close_rect, cur_w, cur_h, hover);
+            dirty = false;
         }
     }
 

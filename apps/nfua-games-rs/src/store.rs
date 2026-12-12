@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
-use nfua_common_rs::config;
+use nfua_common_rs::{config, i18n};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -17,7 +17,10 @@ pub const APP: &str = "nfua-games";
 pub const SHORT: &str = "games";
 pub const DISPLAY_NAME: &str = "Game Library";
 pub const VERSION: &str = "0.1.0";
-pub const FPS_MAX: i32 = 1000;
+/// Highest per-game FPS cap: the shared display sanity bound (any real panel, 1000 Hz+ included).
+pub const FPS_MAX: i32 = nfua_common_rs::display_hz::MAX_SANE_HZ as i32;
+/// `fps_cap` value meaning "the screen's refresh rate minus 3" (stored as `"auto"`).
+pub const FPS_AUTO: i32 = -1;
 pub const RECENT_DAYS: f64 = 3.0;
 pub const SNOOZE_DAYS: f64 = 30.0;
 pub const DAY_SECS: f64 = 86400.0;
@@ -121,67 +124,71 @@ pub fn key_table() -> KeyTable {
     let mut keys = KeyTable::new();
     keys.insert(
         "theme",
-        KeySpec::word("follow", &["follow", "light", "dark"], "look: follow the apps setting, or pinned light / dark"),
+        KeySpec::word("follow", &["follow", "light", "dark"], i18n::tr("look: follow the apps setting, or pinned light / dark")),
     );
     keys.insert(
         "tile_size",
-        KeySpec::word("large", &["small", "medium", "large"], "size of the game tiles"),
+        KeySpec::word("large", &["small", "medium", "large"], i18n::tr("size of the game tiles")),
     );
     keys.insert(
         "layout",
-        KeySpec::word("tiles", &["tiles", "list"], "the games as tiles (covers) or as a list (dense rows for big libraries: sortable columns, type to find)"),
+        KeySpec::word("tiles", &["tiles", "list"], i18n::tr("the games as tiles (covers) or as a list (dense rows for big libraries: sortable columns, type to find)")),
     );
     keys.insert(
         "sort",
-        KeySpec::word("recent", &["recent", "name", "playtime"], "order of the tiles: last played, name, play time"),
+        KeySpec::word("recent", &["recent", "name", "playtime"], i18n::tr("order of the tiles: last played, name, play time")),
     );
     keys.insert(
         "start_view",
-        KeySpec::word("all", &["all", "recent", "favourites", "steam", "local", "running"], "the list on the left the window opens with: the last one chosen (Hidden is not kept)"),
+        KeySpec::word("all", &["all", "recent", "favourites", "steam", "local", "running"], i18n::tr("the list on the left the window opens with: the last one chosen (Hidden is not kept)")),
     );
     keys.insert(
         "list_sort",
-        KeySpec::word("none", &["none", "name", "source", "state", "size", "last", "time"], "the list view's column sort (a header click); none = the sort box's order"),
+        KeySpec::word("none", &["none", "name", "source", "state", "size", "last", "time"], i18n::tr("the list view's column sort (a header click); none = the sort box's order")),
     );
     keys.insert(
         "list_sort_desc",
-        KeySpec::bool(false, "the list view's column sort goes downwards"),
+        KeySpec::bool(false, i18n::tr("the list view's column sort goes downwards")),
     );
     keys.insert(
         "show",
-        KeySpec::word("all", &["installed", "not_installed", "all"], "the filter on top (all owned / installed / not installed): the last choice, kept across starts"),
+        KeySpec::word("all", &["installed", "not_installed", "all"], i18n::tr("the filter on top (all owned / installed / not installed): the last choice, kept across starts")),
     );
     keys.insert(
         "confirm_play",
-        KeySpec::bool(false, "ask before starting a game"),
+        KeySpec::bool(false, i18n::tr("ask before starting a game")),
     );
     keys.insert(
         "pick_not_installed",
-        KeySpec::bool(true, "What to play?: also pick games that are not installed (the first pick is still one that is, when there is one)"),
+        KeySpec::bool(true, i18n::tr("What to play?: also pick games that are not installed (the first pick is still one that is, when there is one)")),
     );
     keys.insert(
         "ask_password",
-        KeySpec::bool(true, "ask for my password before installing or running programs (polkit's window; off = only the are-you-sure confirmation)"),
+        KeySpec::bool(true, i18n::tr("ask for my password before installing or running programs (polkit's window; off = only the are-you-sure confirmation)")),
     );
     keys.insert(
         "steam_options_all",
-        KeySpec::bool(false, "the automatic Steam setup: every Steam game (new ones too) gets the Game Library's launch option whenever Steam is closed; off = only games switched on one by one"),
+        KeySpec::bool(false, i18n::tr("the automatic Steam setup: every Steam game (new ones too) gets the Game Library's launch option whenever Steam is closed; off = only games switched on one by one")),
     );
     keys.insert(
         "steam_setup_asked",
-        KeySpec::bool(false, "the first-start card about the Steam setup was answered"),
+        KeySpec::bool(false, i18n::tr("the first-start card about the Steam setup was answered")),
     );
     keys.insert(
         "steam_online",
-        KeySpec::bool(false, "the full list of owned games through Steam's Web API"),
+        KeySpec::bool(false, i18n::tr("the full list of owned games through Steam's Web API")),
     );
     keys.insert(
         "online_covers",
-        KeySpec::bool(false, "download covers of games that are not installed from Steam's picture server"),
+        KeySpec::bool(false, i18n::tr("download covers of games that are not installed from Steam's picture server")),
+    );
+    keys.insert(
+        "ui_mode",
+        KeySpec::word("easy", &["easy", "advanced"], i18n::tr("the game panel: easy (three one-click profiles) or advanced (every setting)")),
     );
     keys.insert(
         "steam_shader_precaching",
-        KeySpec::bool(false, "Steam shader pre-caching in config.vdf (off by default once applied; requires Steam closed)"),
+        KeySpec::bool(false, i18n::tr("Steam shader pre-caching in config.vdf (off by default once applied; requires Steam closed)")),
     );
     keys
 }
@@ -204,6 +211,7 @@ pub struct Settings {
     pub steam_online: bool,
     pub online_covers: bool,
     pub steam_shader_precaching: bool,
+    pub ui_mode: String,
 }
 
 impl Default for Settings {
@@ -225,6 +233,7 @@ impl Default for Settings {
             steam_online: false,
             online_covers: false,
             steam_shader_precaching: false,
+            ui_mode: "easy".into(),
         }
     }
 }
@@ -259,6 +268,7 @@ impl Settings {
             steam_online: b("steam_online", false),
             online_covers: b("online_covers", false),
             steam_shader_precaching: b("steam_shader_precaching", false),
+            ui_mode: s("ui_mode", "easy"),
         }
     }
 
@@ -280,6 +290,7 @@ pub struct GameProfile {
     pub cpu_mode: String,
     pub hud: String,
     pub fps_cap: i32,
+    pub vsync: String,
     pub preset: String,
     pub restore_after: bool,
     pub cover: String,
@@ -297,6 +308,7 @@ impl Default for GameProfile {
             cpu_mode: "default".into(),
             hud: "default".into(),
             fps_cap: 0,
+            vsync: "default".into(),
             preset: String::new(),
             restore_after: true,
             cover: String::new(),
@@ -316,7 +328,8 @@ impl GameProfile {
             "game_mode": self.game_mode,
             "cpu_mode": self.cpu_mode,
             "hud": self.hud,
-            "fps_cap": self.fps_cap,
+            "fps_cap": fps_cap_json(self.fps_cap),
+            "vsync": self.vsync,
             "preset": self.preset,
             "restore_after": self.restore_after,
             "cover": self.cover,
@@ -341,7 +354,10 @@ impl GameProfile {
             m.insert("hud".into(), json!(self.hud));
         }
         if self.fps_cap != def.fps_cap {
-            m.insert("fps_cap".into(), json!(self.fps_cap));
+            m.insert("fps_cap".into(), fps_cap_json(self.fps_cap));
+        }
+        if self.vsync != def.vsync {
+            m.insert("vsync".into(), json!(self.vsync));
         }
         if self.preset != def.preset {
             m.insert("preset".into(), json!(self.preset));
@@ -368,6 +384,15 @@ impl GameProfile {
             m.insert("wow64".into(), json!(self.wow64));
         }
         m
+    }
+}
+
+/// `fps_cap` as stored in `profiles.json`: a number, or `"auto"` for the refresh-rate cap.
+pub fn fps_cap_json(cap: i32) -> Value {
+    if cap == FPS_AUTO {
+        json!("auto")
+    } else {
+        json!(cap)
     }
 }
 
@@ -522,6 +547,15 @@ pub fn apply_profile_field(p: &mut GameProfile, key: &str, val: &Value) -> Resul
                 Err("hud: one of default, off, minimal, pro, detailed, custom".into())
             }
         }
+        "vsync" => {
+            let s = as_str(val).trim().to_ascii_lowercase();
+            if matches!(s.as_str(), "default" | "on" | "off") {
+                p.vsync = s;
+                Ok(())
+            } else {
+                Err("vsync: one of default, on, off".into())
+            }
+        }
         "steam_option" => {
             let s = as_str(val).trim().to_ascii_lowercase();
             if matches!(s.as_str(), "default" | "on" | "off") {
@@ -549,9 +583,13 @@ pub fn apply_profile_field(p: &mut GameProfile, key: &str, val: &Value) -> Resul
                 p.fps_cap = 0;
                 return Ok(());
             }
+            if s == "auto" || s == "-1" {
+                p.fps_cap = FPS_AUTO;
+                return Ok(());
+            }
             let n = s
                 .parse::<i32>()
-                .map_err(|_| format!("fps_cap: a number 0..{FPS_MAX} (0 = none)"))?;
+                .map_err(|_| format!("fps_cap: a number 0..{FPS_MAX} (0 = none), or auto (refresh rate - 3)"))?;
             if !(0..=FPS_MAX).contains(&n) || (n > 0 && n < 10) {
                 return Err(format!("fps_cap: 10..{FPS_MAX}, or 0 for none"));
             }

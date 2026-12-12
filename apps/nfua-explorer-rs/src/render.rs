@@ -1,18 +1,36 @@
 //! Pixel-perfect 1:1 NFUA File Explorer MIT-SHM renderer and hit-testing layout.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use nfua_common_rs::filmstrip;
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme;
+use nfua_ui::widgets::{self, WidgetState};
 
 use crate::archive_fs;
 use crate::fs_ops::{self, DirEntryItem, DriveInfo, SortBy, ViewMode};
 use crate::icons::ExplorerIcons;
 use crate::status_info;
 use crate::theme_pal::{ExplorerPalette, FramesSettings, Rgb};
+
+/// Corner radius (logical px) of Modern address / search / filter fields.
+const MODERN_FIELD_R: i32 = 8;
+
+/// Scrollbar thumb: Classic = flat rect; Modern = rounded, slimmer pill.
+fn draw_thumb(surf: &mut ShmSurface, pal: &ExplorerPalette, x: i32, y: i32, w: i32, h: i32, col: Rgb) {
+    if pal.modern {
+        let iw = (w - w / 3).max(2);
+        widgets::draw_hover_pill(surf, x + (w - iw) / 2, y + 1, iw, (h - 2).max(iw), col, 999, 1.0);
+    } else {
+        surf.fill_rect(x, y, w, h, col);
+    }
+}
 
 pub fn sp(logical: i32, scale: f32) -> i32 {
     ((logical as f32) * scale).round() as i32
@@ -33,12 +51,100 @@ impl HitRect {
     }
 }
 
+/// Resolve a sidebar special-section label (`"qa"`, `"recent"`, `"pc"`, `"net"`, `"trash"`)
+/// for an explicit BCP-47 `lang` tag, preserving `"My PC"` / `"Quick access"` / `"Recycle Bin"`
+/// in English (`"en"`) for full compatibility with existing tests.
+pub fn sidebar_special_label_for(lang: &str, kind: &str) -> &'static str {
+    let resolved = i18n::resolve_locale(lang).code;
+    if resolved == "en" {
+        return match kind {
+            "qa" => "Fast Access",
+            "recent" => "Recent files",
+            "pc" => "My PC",
+            "net" => "Network",
+            "trash" => "Recycle Bin",
+            _ => "",
+        };
+    }
+    match kind {
+        "qa" => i18n::t_for(resolved, MsgKey::Home),
+        "recent" => i18n::t_for(resolved, MsgKey::Recent),
+        "pc" => i18n::t_for(resolved, MsgKey::ThisComputer),
+        "net" => i18n::t_for(resolved, MsgKey::Network),
+        "trash" => i18n::t_for(resolved, MsgKey::Trash),
+        _ => "",
+    }
+}
+
+/// Active-locale wrapper around [`sidebar_special_label_for`].
+pub fn sidebar_special_label(kind: &str) -> &'static str {
+    sidebar_special_label_for(&i18n::active_locale(), kind)
+}
+
+/// Resolve the display label for a pinned sidebar directory for an explicit `lang` tag
+/// and explicit `home` directory, translating standard folders (`Home`, `Desktop`,
+/// `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`) via [`i18n::t_for`].
+pub fn sidebar_pin_label_for(lang: &str, path: &Path, home: &Path) -> String {
+    if path == home {
+        return i18n::t_for(lang, MsgKey::Home).to_string();
+    }
+    if path == home.join("Desktop") {
+        return i18n::t_for(lang, MsgKey::Desktop).to_string();
+    }
+    if path == home.join("Documents") {
+        return i18n::t_for(lang, MsgKey::Documents).to_string();
+    }
+    if path == home.join("Downloads") {
+        return i18n::t_for(lang, MsgKey::Downloads).to_string();
+    }
+    if path == home.join("Pictures") {
+        return i18n::t_for(lang, MsgKey::Pictures).to_string();
+    }
+    if path == home.join("Music") {
+        return i18n::t_for(lang, MsgKey::Music).to_string();
+    }
+    if path == home.join("Videos") {
+        return i18n::t_for(lang, MsgKey::Videos).to_string();
+    }
+    let resolved = i18n::resolve_locale(lang).code;
+    let fallback = if resolved == "en" {
+        "Folder"
+    } else {
+        i18n::tr_locale(resolved, "Folder")
+    };
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Active-locale wrapper around [`sidebar_pin_label_for`] using the user's home dir.
+pub fn sidebar_pin_label(path: &Path) -> String {
+    sidebar_pin_label_for(&i18n::active_locale(), path, &paths::home_dir())
+}
+
+pub fn menubar_tab_display(tname: &str) -> &str {
+    if i18n::active_locale() == "en" {
+        return tname;
+    }
+    match tname {
+        "File" => i18n::tr("File"),
+        "Home" => i18n::tr("Home"),
+        "Computer" => i18n::tr("Computer"),
+        "Share" => i18n::tr("Share"),
+        "View" => i18n::tr("View"),
+        _ => tname,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
     ThisPc,
     QuickAccess,
     Recent,
     Network,
+    /// One computer on the network, showing its shared folders (`\\\\host`).
+    NetworkHost(String),
     Trash,
     Dir(PathBuf),
     Search {
@@ -84,6 +190,7 @@ impl Location {
             Self::Archive { archive_path, inner_dir } => {
                 archive_fs::display_address(archive_path, inner_dir).display().to_string()
             }
+            Self::NetworkHost(h) => format!("\\\\{h}"),
             _ => self.title(),
         }
     }
@@ -103,6 +210,7 @@ impl Location {
             Self::QuickAccess => "qa",
             Self::Recent => "recent",
             Self::Network => "net",
+            Self::NetworkHost(_) => "nethost",
             Self::Trash => "trash",
             Self::Dir(_) => "dir",
             Self::Search { .. } => "search",
@@ -112,14 +220,15 @@ impl Location {
 
     pub fn title(&self) -> String {
         match self {
-            Self::ThisPc => "My PC".into(),
-            Self::QuickAccess => "Quick access".into(),
-            Self::Recent => "Recent files".into(),
-            Self::Network => "Network".into(),
-            Self::Trash => "Recycle Bin".into(),
+            Self::ThisPc => sidebar_special_label("pc").into(),
+            Self::QuickAccess => sidebar_special_label("qa").into(),
+            Self::Recent => sidebar_special_label("recent").into(),
+            Self::Network => sidebar_special_label("net").into(),
+            Self::NetworkHost(h) => crate::netdisc::friendly_host(h),
+            Self::Trash => sidebar_special_label("trash").into(),
             Self::Dir(p) => {
                 if p == Path::new("/") {
-                    "Local Disk (C:)".into()
+                    format!("{} (C:)", i18n::tr("Local Disk"))
                 } else {
                     p.file_name()
                         .and_then(|s| s.to_str())
@@ -128,14 +237,24 @@ impl Location {
                 }
             }
             Self::Search { scope, query } => {
+                let pc_lbl = sidebar_special_label("pc");
                 let where_lbl = scope
                     .as_ref()
                     .and_then(|p| p.file_name().and_then(|s| s.to_str()))
-                    .unwrap_or("My PC");
-                if query.trim().is_empty() {
-                    format!("Search Results in {where_lbl}")
+                    .unwrap_or(pc_lbl);
+                if i18n::active_locale() == "en" {
+                    if query.trim().is_empty() {
+                        format!("Search Results in {where_lbl}")
+                    } else {
+                        format!("Search Results in {where_lbl}: {}", query.trim())
+                    }
                 } else {
-                    format!("Search Results in {where_lbl}: {}", query.trim())
+                    let sr = i18n::tr("Search Results");
+                    if query.trim().is_empty() {
+                        format!("{sr} ({where_lbl})")
+                    } else {
+                        format!("{sr} ({where_lbl}): {}", query.trim())
+                    }
                 }
             }
             Self::Archive { archive_path, inner_dir } => {
@@ -159,7 +278,7 @@ impl Location {
     pub fn title_with_drives(&self, local: &[DriveInfo], net: &[DriveInfo]) -> String {
         if let Self::Dir(p) = self {
             if let Some(d) = fs_ops::drive_at(p, local, net) {
-                return d.name.clone();
+                return d.display_name();
             }
         }
         self.title()
@@ -171,6 +290,7 @@ impl Location {
             Self::QuickAccess => "quick_access".into(),
             Self::Recent => "qa_recent".into(),
             Self::Network => "network".into(),
+            Self::NetworkHost(_) => "this_pc".into(),
             Self::Trash => {
                 if fs_ops::trash_is_nonempty() {
                     "trash_full".into()
@@ -217,6 +337,7 @@ pub struct ExplorerTab {
     pub deep_search_active: bool,
     pub selected: HashSet<usize>,
     pub anchor: Option<usize>,
+    pub focus_idx: Option<usize>,
     pub scroll: i32,
     pub back: Vec<Location>,
     pub fwd: Vec<Location>,
@@ -252,6 +373,7 @@ impl ExplorerTab {
             deep_search_active: loc.is_search(),
             selected: HashSet::new(),
             anchor: None,
+            focus_idx: None,
             scroll: 0,
             back: Vec::new(),
             fwd: Vec::new(),
@@ -424,6 +546,18 @@ impl ExplorerTab {
                 self.last_load_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                 self.apply_filter();
             }
+            Location::NetworkHost(host) => {
+                let t0 = std::time::Instant::now();
+                let (entries, view) = fs_ops::list_host_shares(host);
+                self.entries = entries;
+                if self.entries.is_empty() && !view.scanning {
+                    self.load_error = view.error;
+                }
+                fs_ops::sort_entries(&mut self.entries, self.sort, self.sort_desc, folders_first);
+                self.entry_depths = vec![0; self.entries.len()];
+                self.last_load_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+                self.apply_filter();
+            }
             Location::Search { .. } => {
                 // Keep search results intact; drop deleted files and refresh existing metadata in place.
                 let refreshed: Vec<DirEntryItem> = self
@@ -497,21 +631,31 @@ impl ExplorerTab {
     }
 
     /// What an empty content area says.
-    pub fn empty_message(&self, search_loading: bool) -> &str {
+    pub fn empty_message(&self, search_loading: bool) -> Cow<'_, str> {
         if let Some(e) = &self.load_error {
-            e
+            Cow::Owned(crate::archive_text::localize(e))
         } else if self.archive_loading {
-            "Opening the archive..."
+            Cow::Borrowed(i18n::tr("Opening the archive..."))
         } else if search_loading && self.loc.is_search() {
-            "Searching..."
+            Cow::Borrowed(i18n::tr("Searching..."))
         } else if self.loc.is_search() || !self.filter.is_empty() || !self.quick_filter.is_empty() {
-            "No items match your search."
+            Cow::Borrowed(i18n::tr("No items match your search."))
         } else if self.loc == Location::Recent {
-            "No recent files yet."
+            Cow::Borrowed(i18n::tr("No recent files yet."))
         } else if self.loc == Location::Network {
-            "No network locations found."
+            if crate::netdisc::is_scanning() {
+                Cow::Borrowed(i18n::tr("Scanning network..."))
+            } else {
+                Cow::Borrowed(i18n::tr("No network locations found."))
+            }
+        } else if let Location::NetworkHost(h) = &self.loc {
+            if crate::netdisc::cached_shares(h).scanning {
+                Cow::Borrowed(i18n::tr("Looking for shared folders..."))
+            } else {
+                Cow::Borrowed(i18n::tr("No shared folders found."))
+            }
         } else {
-            "This folder is empty."
+            Cow::Borrowed(i18n::tr("This folder is empty."))
         }
     }
 
@@ -534,6 +678,7 @@ impl ExplorerTab {
                 .copied()
                 .find(|&idx| self.entries.get(idx).is_some_and(|e| e.path == ap))
         });
+        self.focus_idx = self.anchor;
     }
 
     pub fn sort_preserving_selection(&mut self, folders_first: bool) {
@@ -610,6 +755,7 @@ impl ExplorerTab {
         self.scroll = 0;
         self.selected.clear();
         self.anchor = None;
+        self.focus_idx = None;
         self.reload_with_mapped(show_hidden, folders_first, mapped);
     }
 
@@ -663,6 +809,7 @@ impl ExplorerTab {
         }
         self.selected = hits.iter().copied().collect();
         self.anchor = hits.first().copied();
+        self.focus_idx = self.anchor;
     }
 
     pub fn selected_entries(&self) -> Vec<&DirEntryItem> {
@@ -839,6 +986,29 @@ impl InlineRename {
         true
     }
 
+    pub fn delete_word_forward(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        if self.cursor >= n {
+            return false;
+        }
+        let mut p = self.cursor;
+        while p < n && (chars[p].is_alphanumeric() || chars[p] == '_' || chars[p] == '-') {
+            p += 1;
+        }
+        while p < n && !(chars[p].is_alphanumeric() || chars[p] == '_' || chars[p] == '-') {
+            p += 1;
+        }
+        let b0 = self.char_to_byte(self.cursor);
+        let b1 = self.char_to_byte(p);
+        self.text.replace_range(b0..b1, "");
+        self.sel_anchor = self.cursor;
+        true
+    }
+
     pub fn move_left(&mut self, extend: bool) {
         if !extend && self.has_selection() {
             let (a, _) = self.sel_range();
@@ -849,6 +1019,21 @@ impl InlineRename {
         self.cursor = self.cursor.saturating_sub(1);
         if !extend {
             self.sel_anchor = self.cursor;
+        }
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut p = self.cursor.min(chars.len());
+        while p > 0 && !(chars[p - 1].is_alphanumeric() || chars[p - 1] == '_' || chars[p - 1] == '-') {
+            p -= 1;
+        }
+        while p > 0 && (chars[p - 1].is_alphanumeric() || chars[p - 1] == '_' || chars[p - 1] == '-') {
+            p -= 1;
+        }
+        self.cursor = p;
+        if !extend {
+            self.sel_anchor = p;
         }
     }
 
@@ -863,6 +1048,22 @@ impl InlineRename {
         self.cursor = (self.cursor + 1).min(len);
         if !extend {
             self.sel_anchor = self.cursor;
+        }
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        let mut p = self.cursor.min(n);
+        while p < n && (chars[p].is_alphanumeric() || chars[p] == '_' || chars[p] == '-') {
+            p += 1;
+        }
+        while p < n && !(chars[p].is_alphanumeric() || chars[p] == '_' || chars[p] == '-') {
+            p += 1;
+        }
+        self.cursor = p;
+        if !extend {
+            self.sel_anchor = p;
         }
     }
 
@@ -886,11 +1087,36 @@ impl InlineRename {
         self.cursor = self.char_len();
     }
 
+    pub fn select_word_at(&mut self, ci: usize) {
+        let (wa, wb) = line_edit_word_bounds(&self.text, ci);
+        self.sel_anchor = wa;
+        self.cursor = wb;
+    }
+
     pub fn set_cursor_at(&mut self, ci: usize, extend: bool) {
         let clamped = ci.min(self.char_len());
         self.cursor = clamped;
         if !extend {
             self.sel_anchor = clamped;
+        }
+    }
+
+    /// Apply a 1st / 2nd / 3rd mouse press at char index `ci`.
+    /// Returns `true` when pointer drag selection should be armed (single click / Shift+click).
+    pub fn apply_mouse_click(&mut self, ci: usize, shift: bool, click_count: u8) -> bool {
+        match click_count {
+            2 if !shift => {
+                self.select_word_at(ci);
+                false
+            }
+            3 if !shift => {
+                self.select_all();
+                false
+            }
+            _ => {
+                self.set_cursor_at(ci, shift);
+                true
+            }
         }
     }
 }
@@ -1176,6 +1402,190 @@ impl LineEditState {
     }
 }
 
+/// Map an X pixel coordinate inside a single-line text box to the nearest character boundary.
+pub fn line_edit_cursor_from_x(
+    text: &mut TextEngine,
+    s: &str,
+    text_x: i32,
+    scroll_x: i32,
+    mx: i32,
+    scale: f32,
+) -> usize {
+    let target = (mx - text_x + scroll_x).max(0);
+    let mut prev_w = 0i32;
+    let mut ci = 0usize;
+    for (b_idx, ch) in s.char_indices() {
+        let end = b_idx + ch.len_utf8();
+        let w = text.measure_width(&s[..end], FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let mid = prev_w + (w - prev_w) / 2;
+        if target < mid {
+            return ci;
+        }
+        prev_w = w;
+        ci += 1;
+    }
+    ci
+}
+
+/// Return `(start_char, end_char)` of the word/token around character index `ci`.
+pub fn line_edit_word_bounds(s: &str, ci: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let idx = ci.min(n - 1);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let target_word = is_word(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) == target_word {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < n && is_word(chars[end]) == target_word {
+        end += 1;
+    }
+    (start, end)
+}
+
+#[cfg(test)]
+mod line_edit_mouse_tests {
+    use super::*;
+
+    #[test]
+    fn search_box_click_drag_word_select_and_partial_replace() {
+        let mut text = TextEngine::new(None).expect("text engine");
+        let s = "hello world";
+        let tx = 100;
+        let full_w = text.measure_width(s, FONT_LOGICAL_PX, 2.0, FontRole::UiRegular);
+        let hello_w = text.measure_width("hello", FONT_LOGICAL_PX, 2.0, FontRole::UiRegular);
+        assert_eq!(line_edit_cursor_from_x(&mut text, s, tx, 0, tx - 10, 2.0), 0);
+        assert_eq!(line_edit_cursor_from_x(&mut text, s, tx, 0, tx + full_w + 20, 2.0), 11);
+        let mid_idx = line_edit_cursor_from_x(&mut text, s, tx, 0, tx + hello_w, 2.0);
+        assert_eq!(mid_idx, 5);
+        assert_eq!(line_edit_word_bounds(s, 1), (0, 5));
+        assert_eq!(line_edit_word_bounds(s, 7), (6, 11));
+
+        let mut ed = LineEditState::from_end(s.to_string());
+        // Simulate click at char 6 ('w') and drag to char 11 (end)
+        ed.sel_anchor = 6;
+        ed.cursor = 11;
+        assert_eq!(ed.selected_text(), "world");
+        ed.insert_str("nfua");
+        assert_eq!(ed.text, "hello nfua");
+    }
+
+    #[test]
+    fn inline_rename_mouse_drag_double_triple_click_shift_and_word_nav() {
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut ren = InlineRename::start(0, "summer photo.png", false);
+        assert_eq!(ren.selected_text(), "summer photo");
+
+        let rect = (100, 200, 260, 28);
+        let pad_x = sp(5, 2.0);
+        let summer_w = text.measure_width("summer ", FONT_LOGICAL_PX, 2.0, FontRole::UiRegular);
+        let ci_photo = rename_cursor_from_click(&mut text, &ren, rect, rect.0 + pad_x + summer_w, 2.0);
+        assert_eq!(ci_photo, 7);
+
+        // Single click places caret and arms drag selection
+        assert!(ren.apply_mouse_click(ci_photo, false, 1));
+        assert_eq!((ren.sel_anchor, ren.cursor), (7, 7));
+
+        // Drag to end of "photo"
+        ren.cursor = 12;
+        assert_eq!(ren.selected_text(), "photo");
+
+        // Shift+click extends selection to end of filename
+        assert!(ren.apply_mouse_click(16, true, 1));
+        assert_eq!(ren.selected_text(), "photo.png");
+
+        // Double-click selects word "summer"
+        assert!(!ren.apply_mouse_click(2, false, 2));
+        assert_eq!(ren.selected_text(), "summer");
+
+        // Triple-click selects entire filename including extension
+        assert!(!ren.apply_mouse_click(2, false, 3));
+        assert_eq!(ren.selected_text(), "summer photo.png");
+
+        // Ctrl+Left/Right word navigation & delete_word_forward
+        ren.move_home(false);
+        ren.move_word_right(false);
+        assert_eq!(ren.cursor, 7);
+        assert!(ren.delete_word_forward());
+        assert_eq!(ren.text, "summer png");
+    }
+}
+
+/// Compute `(scroll_x, clip_right)` and draw a focused single-line editable field with
+/// selection highlight, per-glyph contrast, and caret.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_edit_field(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    ed: &LineEditState,
+    tx: i32,
+    box_y: i32,
+    box_h: i32,
+    max_tw: i32,
+    thick1: i32,
+    scale: f32,
+) -> i32 {
+    let clip_right = tx + max_tw;
+    let cur_b = ed.char_to_byte(ed.cursor);
+    let cur_px = text.measure_width(
+        &ed.text[..cur_b],
+        FONT_LOGICAL_PX,
+        scale,
+        FontRole::UiRegular,
+    );
+    let scroll_x = if cur_px > max_tw - sp(4, scale) {
+        (cur_px - (max_tw - sp(4, scale))).max(0)
+    } else {
+        0
+    };
+    let (sel_a, sel_b) = ed.sel_range();
+    let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let baseline = box_y + (box_h + asc - desc) / 2;
+    if sel_a < sel_b {
+        let ba = ed.char_to_byte(sel_a);
+        let bb = ed.char_to_byte(sel_b);
+        let x0 = tx + text.measure_width(&ed.text[..ba], FONT_LOGICAL_PX, scale, FontRole::UiRegular) - scroll_x;
+        let x1 = tx + text.measure_width(&ed.text[..bb], FONT_LOGICAL_PX, scale, FontRole::UiRegular) - scroll_x;
+        let cx0 = x0.max(tx);
+        let cx1 = x1.min(clip_right);
+        if cx1 > cx0 {
+            surf.fill_rect(cx0, box_y + sp(2, scale), cx1 - cx0, (box_h - sp(4, scale)).max(2), pal.accent);
+        }
+    }
+    let mut cur_x = tx - scroll_x;
+    for (ci, ch) in ed.text.chars().enumerate() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let cw = text.measure_width(s, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        if cur_x + cw > tx && cur_x < clip_right {
+            let col = if ci >= sel_a && ci < sel_b {
+                pal.on_accent
+            } else {
+                pal.text
+            };
+            surf.draw_text(text, cur_x, baseline, clip_right, s, FONT_LOGICAL_PX, scale, FontRole::UiRegular, col);
+        }
+        cur_x += cw;
+        if cur_x >= clip_right {
+            break;
+        }
+    }
+    let caret_x = (tx + cur_px - scroll_x).clamp(tx, clip_right - thick1);
+    let caret_col = if sel_a < sel_b && ed.cursor > sel_a && ed.cursor <= sel_b {
+        pal.on_accent
+    } else {
+        pal.text
+    };
+    surf.fill_rect(caret_x, box_y + sp(3, scale), thick1, (box_h - sp(6, scale)).max(4), caret_col);
+    scroll_x
+}
+
 pub struct RenderState<'a> {
     pub tabs: &'a [ExplorerTab],
     pub active_tab: usize,
@@ -1202,7 +1612,7 @@ pub struct RenderState<'a> {
     pub addr_editing: bool,
     pub addr_edit: &'a LineEditState,
     pub search_focused: bool,
-    pub search_select_all: bool,
+    pub search_edit: &'a LineEditState,
     pub search_loading: bool,
     pub quick_filter_open: bool,
     pub quick_filter: &'a str,
@@ -1219,6 +1629,8 @@ pub struct RenderState<'a> {
     pub secondary_tab: Option<&'a ExplorerTab>,
     pub active_pane: usize,
     pub ntfs_banner: Option<&'a crate::panels_ui::NtfsBannerInfo>,
+    pub quick_look: Option<&'a crate::quicklook::QuickLookState>,
+    pub autoscroll_anchor: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -1237,10 +1649,21 @@ pub struct LayoutOutput {
     pub pane2_sb: Option<VScrollbar>,
     pub splitter_rect: (i32, i32, i32, i32),
     pub addr_rect: (i32, i32, i32, i32),
+    pub addr_text_x: i32,
+    pub addr_scroll_x: i32,
     pub search_rect: (i32, i32, i32, i32),
+    pub search_text_x: i32,
+    pub search_scroll_x: i32,
     pub slider_rect: (i32, i32, i32, i32),
     pub rename_rect: Option<(i32, i32, i32, i32)>,
     pub item_rects: Vec<(usize, i32, i32, i32, i32)>,
+    /// Filename-label rect per visible item `(idx, x, y, w, h)`: the only place a slow second
+    /// click may start inline rename (never the icon / thumbnail body or the empty tile area).
+    pub label_rects: Vec<(usize, i32, i32, i32, i32)>,
+    /// Details-view file-drag rects `(idx, x, y, w, h)` covering the full `Name` column
+    /// `[icon_x .. name_col_right]` (past the expand chevron, up to the `Date modified` divider).
+    /// Empty in non-Details views.
+    pub details_drag_rects: Vec<(usize, i32, i32, i32, i32)>,
     pub pane2_item_rects: Vec<(usize, i32, i32, i32, i32)>,
     pub max_scroll: i32,
     pub pane2_max_scroll: i32,
@@ -1249,6 +1672,12 @@ pub struct LayoutOutput {
     pub pane2_visible_cols: i32,
     pub pane2_visible_rows: i32,
     pub title_h_px: i32,
+    /// Height of the frameless caption drag zone (title bar + menu tab row); 0 with a native frame.
+    pub caption_h_px: i32,
+    pub quicklook_rect: Option<(i32, i32, i32, i32)>,
+    pub quicklook_sb: Option<VScrollbar>,
+    pub quicklook_max_scroll: usize,
+    pub quicklook_page_rows: usize,
 }
 
 const FONT_LOGICAL_PX: f32 = 12.0; // 9pt @ 96 DPI -> 24px @ 200% HiDPI
@@ -1268,6 +1697,19 @@ fn draw_vcentered(
     let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
     let baseline = box_y + (box_h + asc - desc) / 2;
     surf.draw_text(text, x, baseline, clip_max_x, s, FONT_LOGICAL_PX, scale, FontRole::UiRegular, col)
+}
+
+/// The inline rename belongs to the currently active pane (`secondary_tab` when `active_pane == 1`,
+/// otherwise `tabs[active_tab]`), so the inactive pane never gets a phantom rename box.
+fn active_rename<'a>(st: &RenderState<'a>, tab: &ExplorerTab) -> Option<&'a InlineRename> {
+    let target = if st.active_pane == 1 {
+        st.secondary_tab
+            .or_else(|| st.tabs.get(st.active_tab.min(st.tabs.len().saturating_sub(1))))
+    } else {
+        st.tabs.get(st.active_tab.min(st.tabs.len().saturating_sub(1)))
+    };
+    st.inline_rename
+        .filter(|_| target.is_some_and(|t| std::ptr::eq(t, tab)))
 }
 
 /// Compute horizontal pixel scroll offset inside an inline rename box so the caret stays visible.
@@ -1313,10 +1755,12 @@ pub fn rename_cursor_from_click(
     best_ci
 }
 
-/// Compute the grid icon-view inline rename box `(x, y, w, h)`:
-/// - Fits cleanly inside the tile (`cx + 2px`, width `bw - 4px`) when the text fits.
-/// - Expands gracefully centered around the tile ONLY when the measured text + padding
-///   exceeds `bw - 4px`, clamped strictly to the usable content pane width.
+/// Compute the grid icon-view inline rename box `(x, y, w, h)`.
+///
+/// The box always stays inside its own tile: it is the tile width minus a small inset, and a
+/// long name may only borrow the gutter between tiles (at most `sp(2)` per side, so it never
+/// covers a neighbouring tile). Long names scroll horizontally inside the box instead of
+/// widening it. The box is also clamped inside the visible pane `rx..rx+usable_w`.
 #[allow(clippy::too_many_arguments)]
 pub fn grid_inline_rename_rect(
     cx: i32,
@@ -1330,19 +1774,15 @@ pub fn grid_inline_rename_rect(
     scale: f32,
 ) -> (i32, i32, i32, i32) {
     let margin = sp(2, scale);
-    let base_w = (bw - margin * 2).max(sp(40, scale));
+    let base_w = (bw - margin * 2).max(sp(24, scale));
+    // Longest allowed: the tile plus half of the gutter on each side (cell pitch = bw + sp(4)).
+    let max_w = bw + margin * 2;
     let needed_w = measured_text_w + sp(14, scale);
-    let max_w = (usable_w - margin * 2).max(base_w);
-    let want_w = if needed_w <= base_w {
-        base_w
-    } else {
-        needed_w.min(max_w)
-    };
-    let bx = if want_w == base_w {
-        (cx + margin).clamp(rx + margin, (rx + usable_w - want_w - margin).max(rx + margin))
-    } else {
-        (cx + (bw - want_w) / 2).clamp(rx + margin, (rx + usable_w - want_w - margin).max(rx + margin))
-    };
+    let mut want_w = if needed_w <= base_w { base_w } else { max_w };
+    let pane_w = (usable_w - margin * 2).max(sp(24, scale));
+    want_w = want_w.min(pane_w);
+    let centered = cx + (bw - want_w) / 2;
+    let bx = centered.clamp(rx + margin, (rx + usable_w - want_w - margin).max(rx + margin));
     let bh = sp(22, scale);
     // Align vertically right over the first label line (line_h = 16 -> center at lbl_y + 8)
     let by = (lbl_y - sp(3, scale)).clamp(ry + margin, (ry + rh - bh - margin).max(ry + margin));
@@ -1436,26 +1876,131 @@ fn draw_line_simple(surf: &mut ShmSurface, x0: i32, y0: i32, x1: i32, y1: i32, t
     }
 }
 
-fn draw_chevron(surf: &mut ShmSurface, cx: i32, cy: i32, dir: char, sz: i32, thick: i32, c: Rgb) {
-    let h = (sz / 2).max(1);
-    match dir {
-        'r' => {
-            draw_line_simple(surf, cx - h, cy - sz, cx + h, cy, thick, c);
-            draw_line_simple(surf, cx + h, cy, cx - h, cy + sz, thick, c);
+/// Blend a single pixel into `ShmSurface`'s BGRA8888 buffer with alpha `0..=255`.
+#[inline]
+fn blend_px_bgra(surf: &mut ShmSurface, x: i32, y: i32, col: Rgb, alpha: u8) {
+    if alpha == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let w = surf.width() as i32;
+    let h = surf.height() as i32;
+    if x >= w || y >= h {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let pix = surf.pixels_mut();
+    if idx + 3 >= pix.len() {
+        return;
+    }
+    if alpha == 255 {
+        pix[idx] = col.2;
+        pix[idx + 1] = col.1;
+        pix[idx + 2] = col.0;
+        pix[idx + 3] = 255;
+        return;
+    }
+    let a = alpha as u32;
+    let inv = 255 - a;
+    pix[idx] = ((col.2 as u32 * a + pix[idx] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 1] = ((col.1 as u32 * a + pix[idx + 1] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 2] = ((col.0 as u32 * a + pix[idx + 2] as u32 * inv + 127) / 255) as u8;
+    pix[idx + 3] = 255;
+}
+
+/// Exact Euclidean distance from `(px, py)` to the line segment `(ax, ay)-(bx, by)`.
+#[inline]
+fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 1e-6 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (px - (ax + dx * t)).hypot(py - (ay + dy * t))
+}
+
+/// Exact signed distance from `(px, py)` to a filled triangle `(v0, v1, v2)` (negative inside).
+#[inline]
+fn sdf_triangle(
+    px: f32,
+    py: f32,
+    v0: (f32, f32),
+    v1: (f32, f32),
+    v2: (f32, f32),
+) -> f32 {
+    let d0 = sdf_segment(px, py, v0.0, v0.1, v1.0, v1.1);
+    let d1 = sdf_segment(px, py, v1.0, v1.1, v2.0, v2.1);
+    let d2 = sdf_segment(px, py, v2.0, v2.1, v0.0, v0.1);
+    let dist = d0.min(d1).min(d2);
+    let c0 = (v1.0 - v0.0) * (py - v0.1) - (v1.1 - v0.1) * (px - v0.0);
+    let c1 = (v2.0 - v1.0) * (py - v1.1) - (v2.1 - v1.1) * (px - v1.0);
+    let c2 = (v0.0 - v2.0) * (py - v2.1) - (v0.1 - v2.1) * (px - v2.0);
+    let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+    if inside { -dist } else { dist }
+}
+
+/// Exact distance from `(px, py)` to a clockwise circular arc starting at `start_ang`
+/// and sweeping `sweep` radians (`0 < sweep < TAU`), yielding circular round caps at both ends.
+#[inline]
+fn sdf_arc(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_ang: f32,
+    sweep: f32,
+) -> f32 {
+    let dx = px - cx;
+    let dy = py - cy;
+    let mut rel = (dy.atan2(dx) - start_ang) % std::f32::consts::TAU;
+    if rel < 0.0 {
+        rel += std::f32::consts::TAU;
+    }
+    if rel <= sweep {
+        (dx.hypot(dy) - r).abs()
+    } else {
+        let sx = cx + r * start_ang.cos();
+        let sy = cy + r * start_ang.sin();
+        let end_ang = start_ang + sweep;
+        let ex = cx + r * end_ang.cos();
+        let ey = cy + r * end_ang.sin();
+        (px - sx).hypot(py - sy).min((px - ex).hypot(py - ey))
+    }
+}
+
+pub(crate) fn draw_chevron(surf: &mut ShmSurface, cx: i32, cy: i32, dir: char, sz: i32, thick: i32, c: Rgb) {
+    let half_t = (thick as f32 * 0.58).max(0.6);
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
+    let fsz = (sz as f32).max(2.0);
+    let fh = (fsz * 0.52).max(1.2);
+    let (p0, p1, p2) = match dir {
+        'r' => ((fcx - fh, fcy - fsz), (fcx + fh, fcy), (fcx - fh, fcy + fsz)),
+        'l' => ((fcx + fh, fcy - fsz), (fcx - fh, fcy), (fcx + fh, fcy + fsz)),
+        'd' => ((fcx - fsz, fcy - fh), (fcx, fcy + fh), (fcx + fsz, fcy - fh)),
+        'u' => ((fcx - fsz, fcy + fh), (fcx, fcy - fh), (fcx + fsz, fcy + fh)),
+        _ => return,
+    };
+    let pad = (half_t + 1.5).ceil() as i32;
+    let min_x = p0.0.min(p1.0).min(p2.0).floor() as i32 - pad;
+    let max_x = p0.0.max(p1.0).max(p2.0).ceil() as i32 + pad;
+    let min_y = p0.1.min(p1.1).min(p2.1).floor() as i32 - pad;
+    let max_y = p0.1.max(p1.1).max(p2.1).ceil() as i32 + pad;
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let d = sdf_segment(fx, fy, p0.0, p0.1, p1.0, p1.1)
+                .min(sdf_segment(fx, fy, p1.0, p1.1, p2.0, p2.1))
+                - half_t;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_px_bgra(surf, px, py, c, (cov * 255.0).round() as u8);
+            }
         }
-        'l' => {
-            draw_line_simple(surf, cx + h, cy - sz, cx - h, cy, thick, c);
-            draw_line_simple(surf, cx - h, cy, cx + h, cy + sz, thick, c);
-        }
-        'd' => {
-            draw_line_simple(surf, cx - sz, cy - h, cx, cy + h, thick, c);
-            draw_line_simple(surf, cx, cy + h, cx + sz, cy - h, thick, c);
-        }
-        'u' => {
-            draw_line_simple(surf, cx - sz, cy + h, cx, cy - h, thick, c);
-            draw_line_simple(surf, cx, cy - h, cx + sz, cy + h, thick, c);
-        }
-        _ => {}
     }
 }
 
@@ -1493,16 +2038,43 @@ fn draw_help_h(surf: &mut ShmSurface, x: i32, y: i32, px: i32, c: Rgb) {
     }
 }
 
-fn display_entry_name(e: &DirEntryItem, show_ext: bool) -> String {
-    if e.is_dir || show_ext {
-        return e.name.clone();
+/// Strip Unicode BiDi override/isolate control characters (`U+202A..=U+202E`, `U+2066..=U+2069`)
+/// so filenames like `report_\u{202E}fdp.sh` can never visually spoof `report_hs.pdf`.
+pub fn sanitize_display_filename(raw: &str) -> String {
+    if !raw
+        .chars()
+        .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+    {
+        return raw.to_string();
     }
-    if let Some(dot) = e.name.rfind('.') {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
+fn is_always_visible_exec_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("desktop")
+        || ext.eq_ignore_ascii_case("appimage")
+        || ext.eq_ignore_ascii_case("sh")
+        || ext.eq_ignore_ascii_case("run")
+        || ext.eq_ignore_ascii_case("py")
+}
+
+pub(crate) fn display_entry_name(e: &DirEntryItem, show_ext: bool) -> String {
+    let clean = sanitize_display_filename(&e.name);
+    if e.is_dir || show_ext {
+        return clean;
+    }
+    if let Some(dot) = clean.rfind('.') {
         if dot > 0 {
-            return e.name[..dot].to_string();
+            let ext = &clean[dot + 1..];
+            if is_always_visible_exec_ext(ext) {
+                return clean;
+            }
+            return clean[..dot].to_string();
         }
     }
-    e.name.clone()
+    clean
 }
 
 pub fn build_breadcrumbs(
@@ -1511,21 +2083,25 @@ pub fn build_breadcrumbs(
     net_drives: &[DriveInfo],
 ) -> Vec<(String, Location)> {
     match loc {
-        Location::ThisPc => vec![("My PC".into(), Location::ThisPc)],
-        Location::QuickAccess => vec![("Quick access".into(), Location::QuickAccess)],
-        Location::Recent => vec![("Recent files".into(), Location::Recent)],
-        Location::Network => vec![("Network".into(), Location::Network)],
-        Location::Trash => vec![("Recycle Bin".into(), Location::Trash)],
+        Location::ThisPc => vec![(sidebar_special_label("pc").into(), Location::ThisPc)],
+        Location::QuickAccess => vec![(sidebar_special_label("qa").into(), Location::QuickAccess)],
+        Location::Recent => vec![(sidebar_special_label("recent").into(), Location::Recent)],
+        Location::Network => vec![(sidebar_special_label("net").into(), Location::Network)],
+        Location::NetworkHost(h) => vec![
+            (sidebar_special_label("net").into(), Location::Network),
+            (crate::netdisc::friendly_host(h), Location::NetworkHost(h.clone())),
+        ],
+        Location::Trash => vec![(sidebar_special_label("trash").into(), Location::Trash)],
         Location::Dir(path) => {
             let norm = fs_ops::normalize_path(path);
-            let mut crumbs = vec![("My PC".into(), Location::ThisPc)];
+            let mut crumbs = vec![(sidebar_special_label("pc").into(), Location::ThisPc)];
             if let Some(drv) = fs_ops::drive_for(&norm, local_drives, net_drives) {
                 let mp = drv
                     .mount_point
                     .as_deref()
                     .map(fs_ops::normalize_path)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                crumbs.push((drv.name.clone(), Location::Dir(mp.clone())));
+                crumbs.push((drv.display_name(), Location::Dir(mp.clone())));
                 if let Ok(rel) = norm.strip_prefix(&mp) {
                     let mut cur = mp;
                     for comp in rel.components() {
@@ -1552,12 +2128,12 @@ pub fn build_breadcrumbs(
             let mut crumbs = if let Some(dir) = scope {
                 build_breadcrumbs(&Location::Dir(dir.clone()), local_drives, net_drives)
             } else {
-                vec![("My PC".into(), Location::ThisPc)]
+                vec![(sidebar_special_label("pc").into(), Location::ThisPc)]
             };
             let lbl = if query.trim().is_empty() {
-                "Search Results".to_string()
+                i18n::tr("Search Results").to_owned()
             } else {
-                format!("Search: {}", query.trim())
+                format!("{}: {}", i18n::tr("Search"), query.trim())
             };
             crumbs.push((lbl, loc.clone()));
             crumbs
@@ -1619,6 +2195,22 @@ pub(crate) fn size_cell_text(e: &DirEntryItem) -> String {
 }
 
 pub fn render_explorer(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut ExplorerIcons,
+    pal: &ExplorerPalette,
+    scale: f32,
+    st: &RenderState<'_>,
+) -> LayoutOutput {
+    // Thumbnails requested during this paint are the visible ones: stamp them with a fresh
+    // frame, then drop queued work for cells that are no longer painted (scrolled away).
+    icons.begin_thumb_frame();
+    let out = render_explorer_frame(surf, text, icons, pal, scale, st);
+    icons.end_thumb_frame();
+    out
+}
+
+fn render_explorer_frame(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     icons: &mut ExplorerIcons,
@@ -1688,7 +2280,7 @@ pub fn render_explorer(
         // QAT: Properties button
         let q_props = (ix + sp(33, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
         if st.hover_id == Some("qat:props") {
-            surf.fill_rect(q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover);
+            pal.fill_highlight(surf, q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover, 6, 0, scale);
         }
         surf.fill_rect(ix + sp(38, scale), y + sp(7, scale), sp(11, scale), sp(13, scale), pal.qat_sheet);
         let tt = sp(2, scale).max(1);
@@ -1700,7 +2292,7 @@ pub fn render_explorer(
         let can_new = tab.loc.as_dir().is_some();
         let q_new = (ix + sp(55, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
         if can_new && st.hover_id == Some("qat:newfolder") {
-            surf.fill_rect(q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover);
+            pal.fill_highlight(surf, q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover, 6, 0, scale);
         }
         if let Some(pix) = icons.load("folder", px16) {
             surf.blit_icon(ix + sp(58, scale), y + sp(6, scale), &pix);
@@ -1768,21 +2360,26 @@ pub fn render_explorer(
     };
     let mut mx = ix;
     for &tname in menu_tabs {
-        let lbl_w = text.measure_width(tname, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let disp = menubar_tab_display(tname);
+        let lbl_w = text.measure_width(disp.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         let tw = if tname == "File" {
-            sp(55, scale)
+            sp(55, scale).max(lbl_w + sp(20, scale))
         } else {
             lbl_w + sp(23, scale)
         };
         let id = format!("tab:{tname}");
         let hov = st.hover_id == Some(id.as_str()) || st.open_menu_tab == Some(tname);
-        if tname == "File" {
+        if pal.modern && tname == "File" {
+            widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), if hov { pal.file_hover } else { pal.file }, 6, scale);
+        } else if tname == "File" {
             surf.fill_rect(mx, y, tw, tab_h, if hov { pal.file_hover } else { pal.file });
+        } else if hov && pal.modern {
+            widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), pal.tab_hover, 6, scale);
         } else if hov {
             surf.fill_rect(mx, y, tw, tab_h, pal.tab_hover);
         }
         let tcol = if tname == "File" { theme::contrast_ink(pal.file) } else { pal.text };
-        draw_vcentered(surf, text, tname, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
+        draw_vcentered(surf, text, disp, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
         out.hits.push(HitRect { id, x: mx, y, w: tw, h: tab_h });
         out.menubar_rects.push((tname.to_string(), mx, y, tw, tab_h));
         mx += tw;
@@ -1800,6 +2397,8 @@ pub fn render_explorer(
     draw_help_h(surf, help_x + (help_w - h_sz) / 2, y + (tab_h - h_sz) / 2, h_sz, help_col);
     out.hits.push(HitRect { id: "tab:?".into(), x: help_x, y, w: help_w, h: tab_h });
     y += tab_h;
+    // Empty space of the title bar and the menu tab row is window caption (drag / double-click).
+    out.caption_h_px = if st.native_frame { 0 } else { y };
 
     // ------------------------------------------------------------------
     // 3. Chrome / Address / Search Row (37px logical)
@@ -1808,10 +2407,15 @@ pub fn render_explorer(
     surf.fill_rect(ix, y, iw, chrome_h, pal.chrome);
     surf.fill_rect(ix, y + chrome_h - thick1, iw, thick1, pal.chrome_line);
 
+    let addr_tab = if st.active_pane == 1 {
+        st.secondary_tab.unwrap_or(tab)
+    } else {
+        tab
+    };
     let mut bx = ix + sp(5, scale);
-    let can_back = !tab.back.is_empty();
-    let can_fwd = !tab.fwd.is_empty();
-    let can_up = match &tab.loc {
+    let can_back = !addr_tab.back.is_empty();
+    let can_fwd = !addr_tab.fwd.is_empty();
+    let can_up = match &addr_tab.loc {
         Location::ThisPc => false,
         Location::Dir(p) => p != Path::new("/"),
         _ => true,
@@ -1869,91 +2473,91 @@ pub fn render_explorer(
     out.search_rect = (search_x, box_y, search_w, box_h);
 
     // Draw Address Bar
-    surf.fill_rect(addr_x, box_y, addr_w, box_h, pal.nav);
-    surf.stroke_rect(addr_x, box_y, addr_w, box_h, thick1, if st.addr_editing { pal.field_focus } else { pal.border });
+    if pal.modern {
+        let hov = st.hover_id.is_some_and(|h| h.starts_with("addr") || h.starts_with("crumb"));
+        let ws = WidgetState { focused: st.addr_editing, hovered: hov, ..Default::default() };
+        widgets::draw_input(surf, addr_x, box_y, addr_w, box_h, &pal.tok, ws, MODERN_FIELD_R, scale);
+    } else {
+        surf.fill_rect(addr_x, box_y, addr_w, box_h, pal.nav);
+        surf.stroke_rect(addr_x, box_y, addr_w, box_h, thick1, if st.addr_editing { pal.field_focus } else { pal.border });
+    }
     let ref_w = sp(22, scale);
     let drop_w = sp(18, scale);
     let ref_x = addr_x + addr_w - ref_w;
     let drop_x = ref_x - drop_w - thick1;
-    surf.fill_rect(ref_x - thick1, box_y, thick1, box_h, pal.border);
+    if pal.modern {
+        surf.fill_rect(ref_x - thick1, box_y + sp(4, scale), thick1, box_h - sp(8, scale), pal.border);
+    } else {
+        surf.fill_rect(ref_x - thick1, box_y, thick1, box_h, pal.border);
+    }
 
-    if let Some(pix) = icons.load(&tab.loc.icon_with_drives(st.local_drives, st.net_drives), px16) {
+    if let Some(pix) = icons.load(&addr_tab.loc.icon_with_drives(st.local_drives, st.net_drives), px16) {
         surf.blit_icon(addr_x + sp(4, scale), box_y + sp(3, scale), &pix);
     }
 
     if st.addr_editing {
         let tx = addr_x + sp(26, scale);
         let max_tw = (drop_x - tx - sp(4, scale)).max(sp(16, scale));
-        let clip_right = tx + max_tw;
-        let cur_b = st.addr_edit.char_to_byte(st.addr_edit.cursor);
-        let cur_px = text.measure_width(
-            &st.addr_edit.text[..cur_b],
-            FONT_LOGICAL_PX,
-            scale,
-            FontRole::UiRegular,
-        );
-        let scroll_x = if cur_px > max_tw - sp(4, scale) {
-            (cur_px - (max_tw - sp(4, scale))).max(0)
-        } else {
-            0
-        };
-        let (sel_a, sel_b) = st.addr_edit.sel_range();
-        let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        let baseline = box_y + (box_h + asc - desc) / 2;
-        if sel_a < sel_b {
-            let ba = st.addr_edit.char_to_byte(sel_a);
-            let bb = st.addr_edit.char_to_byte(sel_b);
-            let x0 = tx + text.measure_width(&st.addr_edit.text[..ba], FONT_LOGICAL_PX, scale, FontRole::UiRegular) - scroll_x;
-            let x1 = tx + text.measure_width(&st.addr_edit.text[..bb], FONT_LOGICAL_PX, scale, FontRole::UiRegular) - scroll_x;
-            let cx0 = x0.max(tx);
-            let cx1 = x1.min(clip_right);
-            if cx1 > cx0 {
-                surf.fill_rect(cx0, box_y + sp(2, scale), cx1 - cx0, (box_h - sp(4, scale)).max(2), pal.accent);
-            }
-        }
-        let mut cur_x = tx - scroll_x;
-        for (ci, ch) in st.addr_edit.text.chars().enumerate() {
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            let cw = text.measure_width(s, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            if cur_x + cw > tx && cur_x < clip_right {
-                let col = if ci >= sel_a && ci < sel_b {
-                    pal.on_accent
-                } else {
-                    pal.text
-                };
-                surf.draw_text(text, cur_x, baseline, clip_right, s, FONT_LOGICAL_PX, scale, FontRole::UiRegular, col);
-            }
-            cur_x += cw;
-            if cur_x >= clip_right {
+        out.addr_text_x = tx;
+        out.addr_scroll_x = draw_line_edit_field(surf, text, pal, st.addr_edit, tx, box_y, box_h, max_tw, thick1, scale);
+        out.hits.push(HitRect {
+            id: "addr:edit".into(),
+            x: addr_x,
+            y: box_y,
+            w: (drop_x - addr_x).max(0),
+            h: box_h,
+        });
+    } else {
+        let crumbs = build_breadcrumbs(&addr_tab.loc, st.local_drives, st.net_drives);
+        let mut cx = addr_x + sp(24, scale);
+        let chev_w = sp(15, scale);
+        // Reserve trailing clickable whitespace for entering edit mode even on deep paths.
+        let reserve_edit = sp(32, scale).min(((drop_x - cx) / 4).max(0));
+        let limit_x = (drop_x - sp(4, scale) - reserve_edit).max(cx + chev_w + sp(24, scale)).min(drop_x);
+        let widths: Vec<i32> = crumbs
+            .iter()
+            .map(|(label, _)| text.measure_width(label, FONT_LOGICAL_PX, scale, FontRole::UiRegular) + sp(8, scale))
+            .collect();
+        let mut start_idx = 0usize;
+        let max_span = (limit_x - cx - chev_w).max(sp(24, scale));
+        while crumbs.len().saturating_sub(start_idx) > 1 {
+            let total: i32 = widths[start_idx..].iter().map(|&w| w + chev_w).sum();
+            if total <= max_span {
                 break;
             }
+            start_idx += 1;
         }
-        let caret_x = (tx + cur_px - scroll_x).clamp(tx, clip_right - thick1);
-        let caret_col = if sel_a < sel_b && st.addr_edit.cursor > sel_a && st.addr_edit.cursor <= sel_b {
-            pal.on_accent
-        } else {
-            pal.text
-        };
-        surf.fill_rect(caret_x, box_y + sp(3, scale), thick1, (box_h - sp(6, scale)).max(4), caret_col);
-    } else {
-        let crumbs = build_breadcrumbs(&tab.loc, st.local_drives, st.net_drives);
-        let mut cx = addr_x + sp(24, scale);
-        let limit_x = drop_x - sp(4, scale);
-        let chev_w = sp(15, scale);
-        draw_chevron(surf, cx + chev_w / 2, box_y + box_h / 2, 'r', sp(3, scale), thick1, pal.text);
-        cx += chev_w;
-        for (i, (label, _)) in crumbs.iter().enumerate() {
-            let lw = text.measure_width(label, FONT_LOGICAL_PX, scale, FontRole::UiRegular) + sp(8, scale);
-            if cx + lw + chev_w > limit_x && i + 1 < crumbs.len() {
-                continue;
+        if start_idx > 0 {
+            if st.hover_id == Some("crumb_overflow") {
+                if pal.modern {
+                    widgets::draw_hover_pill(surf, cx, box_y + sp(3, scale), chev_w, box_h - sp(6, scale), pal.crumb_hover, 6, scale);
+                } else {
+                    surf.fill_rect(cx, box_y + thick1, chev_w, box_h - thick1 * 2, pal.crumb_hover);
+                }
             }
+            draw_vcentered(surf, text, "\u{00ab}", cx + sp(3, scale), box_y, box_h, cx + chev_w, scale, pal.text);
+            out.hits.push(HitRect { id: "crumb_overflow".into(), x: cx, y: box_y, w: chev_w, h: box_h });
+        } else {
+            draw_chevron(surf, cx + chev_w / 2, box_y + box_h / 2, 'r', sp(3, scale), thick1, pal.text);
+        }
+        cx += chev_w;
+        for i in start_idx..crumbs.len() {
+            let (label, _) = &crumbs[i];
+            let avail = (limit_x - cx).max(0);
+            if avail <= sp(8, scale) {
+                break;
+            }
+            let lw = widths[i].min(avail);
             let cid = format!("crumb:{i}");
             if st.hover_id == Some(cid.as_str()) {
-                surf.fill_rect(cx, box_y + thick1, lw, box_h - thick1 * 2, pal.crumb_hover);
+                if pal.modern {
+                    widgets::draw_hover_pill(surf, cx, box_y + sp(3, scale), lw, box_h - sp(6, scale), pal.crumb_hover, 6, scale);
+                } else {
+                    surf.fill_rect(cx, box_y + thick1, lw, box_h - thick1 * 2, pal.crumb_hover);
+                }
             }
-            let drawn = text.elide_right(label, (limit_x - cx - sp(4, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            draw_vcentered(surf, text, &drawn, cx + sp(4, scale), box_y, box_h, limit_x, scale, pal.text);
+            let drawn = text.elide_right(label, (lw - sp(8, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            draw_vcentered(surf, text, &drawn, cx + sp(4, scale), box_y, box_h, cx + lw, scale, pal.text);
             out.hits.push(HitRect { id: cid, x: cx, y: box_y, w: lw, h: box_h });
             cx += lw;
             if cx + chev_w <= limit_x {
@@ -1978,19 +2582,31 @@ pub fn render_explorer(
     out.hits.push(HitRect { id: "addr:drop".into(), x: drop_x, y: box_y, w: drop_w, h: box_h });
 
     if st.hover_id == Some("addr:refresh") {
-        surf.fill_rect(ref_x, box_y + thick1, ref_w - thick1, box_h - thick1 * 2, pal.crumb_near);
+        if pal.modern {
+            widgets::draw_hover_pill(surf, ref_x + sp(1, scale), box_y + sp(3, scale), ref_w - sp(4, scale), box_h - sp(6, scale), pal.crumb_near, 6, scale);
+        } else {
+            surf.fill_rect(ref_x, box_y + thick1, ref_w - thick1, box_h - thick1 * 2, pal.crumb_near);
+        }
     }
     draw_refresh_glyph(surf, ref_x + ref_w / 2, box_y + box_h / 2, sp(5, scale), thick1, pal.text);
     out.hits.push(HitRect { id: "addr:refresh".into(), x: ref_x, y: box_y, w: ref_w, h: box_h });
 
     // Draw Search Box
-    surf.fill_rect(search_x, box_y, search_w, box_h, pal.nav);
-    surf.stroke_rect(search_x, box_y, search_w, box_h, thick1, if st.search_focused { pal.field_focus } else { pal.border });
+    if pal.modern {
+        let hov = st.hover_id.is_some_and(|h| h.starts_with("search"));
+        let ws = WidgetState { focused: st.search_focused, hovered: hov, ..Default::default() };
+        widgets::draw_input(surf, search_x, box_y, search_w, box_h, &pal.tok, ws, MODERN_FIELD_R, scale);
+    } else {
+        surf.fill_rect(search_x, box_y, search_w, box_h, pal.nav);
+        surf.stroke_rect(search_x, box_y, search_w, box_h, thick1, if st.search_focused { pal.field_focus } else { pal.border });
+    }
     // Push "search:box" BEFORE "search:go" and "search:clear" so reverse hit-testing hits buttons first!
     out.hits.push(HitRect { id: "search:box".into(), x: search_x, y: box_y, w: search_w, h: box_h });
+    out.search_text_x = search_x + sp(7, scale);
+    out.search_scroll_x = 0;
     if tab.filter.is_empty() {
         let search_txt_max = (search_w - sp(28, scale)).max(0);
-        let ph = format!("Search {}", tab.loc.title_with_drives(st.local_drives, st.net_drives));
+        let ph = format!("{} {}", i18n::t(MsgKey::Search), tab.loc.title_with_drives(st.local_drives, st.net_drives));
         let ph_e = text.elide_right(&ph, search_txt_max, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, &ph_e, search_x + sp(7, scale), box_y, box_h, search_x + search_w - sp(22, scale), scale, pal.disabled);
         if st.search_focused {
@@ -2003,18 +2619,13 @@ pub fn render_explorer(
         let btn_w = sp(20, scale);
         let clear_x = search_x + search_w - btn_w;
         let go_x = clear_x - btn_w;
-        let search_txt_max = (go_x - (search_x + sp(10, scale))).max(0);
-        let q_e = text.elide_right(&tab.filter, search_txt_max, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         let tx = search_x + sp(7, scale);
-        if st.search_focused && st.search_select_all {
-            let tw = text.measure_width(&q_e, FONT_LOGICAL_PX, scale, FontRole::UiRegular).min(search_txt_max);
-            surf.fill_rect(tx - thick1, box_y + sp(2, scale), tw + thick1 * 2, box_h - sp(4, scale), pal.accent);
-            draw_vcentered(surf, text, &q_e, tx, box_y, box_h, go_x - sp(2, scale), scale, pal.on_accent);
+        let search_txt_max = (go_x - tx - sp(3, scale)).max(sp(16, scale));
+        if st.search_focused {
+            out.search_scroll_x = draw_line_edit_field(surf, text, pal, st.search_edit, tx, box_y, box_h, search_txt_max, thick1, scale);
         } else {
-            let qw = draw_vcentered(surf, text, &q_e, tx, box_y, box_h, go_x - sp(2, scale), scale, pal.text);
-            if st.search_focused {
-                surf.fill_rect(tx + qw + thick1, box_y + sp(3, scale), thick1, box_h - sp(6, scale), pal.text);
-            }
+            let q_e = text.elide_right(&tab.filter, search_txt_max, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let _ = draw_vcentered(surf, text, &q_e, tx, box_y, box_h, go_x - sp(2, scale), scale, pal.text);
         }
         if st.hover_id == Some("search:go") {
             surf.fill_rect(go_x, box_y + thick1, btn_w, box_h - thick1 * 2, pal.crumb_near);
@@ -2099,29 +2710,29 @@ pub fn render_explorer(
             cy_off += row_h;
         };
 
-        push_row("navitem:qa".into(), "Quick access".into(), "quick_access".into(), 0, tab.loc == Location::QuickAccess, false, 0);
+        push_row("navitem:qa".into(), sidebar_special_label("qa").into(), "quick_access".into(), 0, tab.loc == Location::QuickAccess, false, 0);
         if st.qa_expanded {
             for (i, p) in st.pins.iter().enumerate() {
                 if !p.is_dir() {
                     continue;
                 }
-                let lbl = p.file_name().and_then(|s| s.to_str()).unwrap_or("Folder").to_string();
+                let lbl = sidebar_pin_label(p);
                 let ic = fs_ops::qa_icon_name(p).to_string();
                 let is_cur = tab.loc == Location::Dir(p.clone());
                 push_row(format!("navpin:{i}"), lbl, ic, 1, is_cur, true, 0);
             }
         }
-        push_row("navitem:recent".into(), "Recent files".into(), "qa_recent".into(), 0, tab.loc == Location::Recent, false, 0);
-        push_row("navitem:pc".into(), "My PC".into(), "this_pc".into(), 0, tab.loc == Location::ThisPc, false, sep_gap);
+        push_row("navitem:recent".into(), sidebar_special_label("recent").into(), "qa_recent".into(), 0, tab.loc == Location::Recent, false, 0);
+        push_row("navitem:pc".into(), sidebar_special_label("pc").into(), "this_pc".into(), 0, tab.loc == Location::ThisPc, false, sep_gap);
         if st.pc_expanded {
             for (i, d) in st.local_drives.iter().chain(st.net_drives.iter()).enumerate() {
                 let is_cur = d.mount_point.as_ref().map(|mp| tab.loc == Location::Dir(mp.clone())).unwrap_or(false);
-                push_row(format!("navdrv:{i}"), d.name.clone(), d.icon_name().into(), 1, is_cur, false, 0);
+                push_row(format!("navdrv:{i}"), d.display_name(), d.icon_name().into(), 1, is_cur, false, 0);
             }
         }
-        push_row("navitem:net".into(), "Network".into(), "network".into(), 0, tab.loc == Location::Network, false, 0);
+        push_row("navitem:net".into(), sidebar_special_label("net").into(), "network".into(), 0, tab.loc == Location::Network, false, 0);
         let tr_icon = if fs_ops::trash_is_nonempty() { "trash_full" } else { "trash_empty" };
-        push_row("navitem:trash".into(), "Recycle Bin".into(), tr_icon.into(), 0, tab.loc == Location::Trash, false, 0);
+        push_row("navitem:trash".into(), sidebar_special_label("trash").into(), tr_icon.into(), 0, tab.loc == Location::Trash, false, 0);
 
         let total_nav_h = cy_off + bot_pad;
         out.nav_max_scroll = (total_nav_h - body_h).max(0);
@@ -2136,10 +2747,11 @@ pub fn render_explorer(
                 continue;
             }
             let hov = st.hover_id == Some(r.id.as_str());
+            let nav_inset = if pal.modern { sp(4, scale) } else { 0 };
             if r.is_current {
-                surf.fill_rect(ix, ry, inner_nav_w, row_h, if hov { pal.nav_current_hover } else { pal.nav_current });
+                pal.fill_highlight(surf, ix, ry, inner_nav_w, row_h, if hov { pal.nav_current_hover } else { pal.nav_current }, 6, nav_inset, scale);
             } else if hov {
-                surf.fill_rect(ix, ry, inner_nav_w, row_h, pal.nav_hover);
+                pal.fill_highlight(surf, ix, ry, inner_nav_w, row_h, pal.nav_hover, 6, nav_inset, scale);
             }
             let icon_x = ix + sp(26 + if r.depth >= 1 { 6 } else { 0 } + 10 * (r.depth - 1).max(0), scale);
             if let Some(pix) = icons.load(&r.icon_name, px16) {
@@ -2187,7 +2799,9 @@ pub fn render_explorer(
                 } else {
                     pal.scroll_handle
                 };
-                surf.fill_rect(
+                draw_thumb(
+                    surf,
+                    pal,
                     sb.track_x + thick1,
                     sb.thumb_y,
                     (sb.track_w - thick1 * 2).max(2),
@@ -2228,9 +2842,15 @@ pub fn render_explorer(
             } else {
                 pal.ftab
             };
-            surf.fill_rect(tx, pane_y, per_w - thick1, strip_h, bg);
-            if active {
-                surf.fill_rect(tx, pane_y, per_w - thick1, sp(2, scale), pal.accent);
+            if pal.modern {
+                // Rounded tab pill; the active one carries the accent underline.
+                let (py, ph) = (pane_y + sp(3, scale), strip_h - sp(6, scale));
+                widgets::draw_tab_pill(surf, tx + sp(2, scale), py, per_w - sp(4, scale), ph, &pal.tok, active, hov, scale);
+            } else {
+                surf.fill_rect(tx, pane_y, per_w - thick1, strip_h, bg);
+                if active {
+                    surf.fill_rect(tx, pane_y, per_w - thick1, sp(2, scale), pal.accent);
+                }
             }
             if let Some(pix) = icons.load(&t.loc.icon_with_drives(st.local_drives, st.net_drives), px16) {
                 surf.blit_icon(tx + sp(8, scale), pane_y + (strip_h - px16 as i32) / 2, &pix);
@@ -2239,7 +2859,7 @@ pub fn render_explorer(
             let close_x = tx + per_w - close_w - sp(4, scale);
             let close_id = format!("ftab_close:{i}");
             if st.hover_id == Some(close_id.as_str()) {
-                surf.fill_rect(close_x, pane_y + sp(5, scale), close_w, strip_h - sp(10, scale), pal.hover);
+                pal.fill_highlight(surf, close_x, pane_y + sp(5, scale), close_w, strip_h - sp(10, scale), pal.hover, 999, 0, scale);
             }
             let ccx = close_x + close_w / 2;
             let ccy = pane_y + strip_h / 2;
@@ -2263,7 +2883,7 @@ pub fn render_explorer(
         let plus_w = sp(28, scale);
         let plus_x = tx.min(content_x + content_w - plus_w);
         if st.hover_id == Some("ftab:new") {
-            surf.fill_rect(plus_x, pane_y + sp(2, scale), plus_w, strip_h - sp(4, scale), pal.ftab_hover);
+            pal.fill_highlight(surf, plus_x, pane_y + sp(2, scale), plus_w, strip_h - sp(4, scale), pal.ftab_hover, 999, 0, scale);
         }
         let pcx = plus_x + plus_w / 2;
         let pcy = pane_y + strip_h / 2;
@@ -2281,17 +2901,24 @@ pub fn render_explorer(
         let qf_h = sp(28, scale);
         surf.fill_rect(content_x, pane_y, content_w, qf_h, pal.chrome);
         surf.fill_rect(content_x, pane_y + qf_h - thick1, content_w, thick1, pal.chrome_line);
+        let filter_lbl = i18n::tr("Filter:");
         let lbl_x = content_x + sp(10, scale);
-        let lbl_w = draw_vcentered(surf, text, "Filter:", lbl_x, pane_y, qf_h, content_x + content_w, scale, pal.dim);
+        let lbl_w = draw_vcentered(surf, text, filter_lbl, lbl_x, pane_y, qf_h, content_x + content_w, scale, pal.dim);
         let fx = lbl_x + lbl_w + sp(8, scale);
         let close_w = sp(24, scale);
         let fw = (content_w - (fx - content_x) - close_w - sp(12, scale)).max(sp(80, scale));
         let fy = pane_y + sp(3, scale);
         let fh = qf_h - sp(6, scale);
-        surf.fill_rect(fx, fy, fw, fh, pal.nav);
-        surf.stroke_rect(fx, fy, fw, fh, thick1, pal.field_focus);
+        if pal.modern {
+            let ws = WidgetState { focused: true, ..Default::default() };
+            widgets::draw_input(surf, fx, fy, fw, fh, &pal.tok, ws, MODERN_FIELD_R, scale);
+        } else {
+            surf.fill_rect(fx, fy, fw, fh, pal.nav);
+            surf.stroke_rect(fx, fy, fw, fh, thick1, pal.field_focus);
+        }
+        let qph = i18n::tr("Type to filter current folder (Esc to close)");
         let qdisp = if st.quick_filter.is_empty() {
-            "Type to filter current folder (Esc to close)"
+            qph
         } else {
             st.quick_filter
         };
@@ -2302,7 +2929,7 @@ pub fn render_explorer(
         surf.fill_rect(caret_x.min(fx + fw - sp(4, scale)), fy + sp(3, scale), thick1, (fh - sp(6, scale)).max(4), pal.text);
         let cx_btn = fx + fw + sp(4, scale);
         if st.hover_id == Some("qfilter:close") {
-            surf.fill_rect(cx_btn, fy, close_w, fh, pal.hover);
+            pal.fill_highlight(surf, cx_btn, fy, close_w, fh, pal.hover, 999, 0, scale);
         }
         let ccx = cx_btn + close_w / 2;
         let ccy = fy + fh / 2;
@@ -2348,7 +2975,9 @@ pub fn render_explorer(
         surf.fill_rect(content_x, pane_y + ban_h - thick1, main_content_w, thick1, ban_border);
 
         let close_w = sp(24, scale);
-        let dm_w = sp(154, scale);
+        let dm_lbl = i18n::tr("Open Disk Management");
+        let dtw = text.measure_width(dm_lbl.as_ref(), 11.0, scale, FontRole::UiRegular);
+        let dm_w = sp(154, scale).max(dtw + sp(16, scale));
         let close_x = content_x + main_content_w - close_w - sp(4, scale);
         let dm_x = close_x - dm_w - sp(6, scale);
         let dm_y = pane_y + sp(4, scale);
@@ -2360,8 +2989,7 @@ pub fn render_explorer(
 
         surf.fill_rect(dm_x, dm_y, dm_w, dm_h, if st.hover_id == Some("ntfs:diskmgmt") { pal.button_hover } else { pal.button });
         surf.stroke_rect(dm_x, dm_y, dm_w, dm_h, thick1, ban_border);
-        let dtw = text.measure_width("Open Disk Management", 11.0, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, "Open Disk Management", dm_x + (dm_w - dtw) / 2, dm_y, dm_h, dm_x + dm_w - 2, scale, pal.text);
+        draw_vcentered(surf, text, dm_lbl, dm_x + (dm_w - dtw) / 2, dm_y, dm_h, dm_x + dm_w - 2, scale, pal.text);
         out.hits.push(HitRect { id: "ntfs:diskmgmt".into(), x: dm_x, y: dm_y, w: dm_w, h: dm_h });
 
         if st.hover_id == Some("ntfs:dismiss") {
@@ -2472,6 +3100,9 @@ pub fn render_explorer(
             h.id = format!("pane2:{}", h.id);
             out.hits.push(h);
         }
+        if out2.rename_rect.is_some() {
+            out.rename_rect = out2.rename_rect;
+        }
         out.pane2_item_rects = out2.item_rects;
         out.pane2_max_scroll = out2.max_scroll;
         out.pane2_sb = out2.content_sb;
@@ -2495,7 +3126,11 @@ pub fn render_explorer(
     // Type-ahead floating prefix badge (bottom-right of content pane)
     if let Some(ta) = st.type_ahead_badge {
         if !ta.is_empty() {
-            let label = format!("Jump: {ta}");
+            let label = if i18n::active_locale() == "en" {
+                format!("Jump: {ta}")
+            } else {
+                format!("{}: {ta}", i18n::tr("Search"))
+            };
             let tw = text.measure_width(&label, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             let bw = tw + sp(16, scale);
             let bh = sp(24, scale);
@@ -2509,16 +3144,21 @@ pub fn render_explorer(
 
     // Rubber-band selection rectangle overlay
     if let Some((rx, ry, rw, rh)) = st.rubber_band {
-        if rw > 2 && rh > 2 {
+        if rw > 2 || rh > 2 {
             let x0 = rx.max(content_x);
             let y0 = ry.max(pane_y);
-            let x1 = (rx + rw).min(content_x + content_w);
-            let y1 = (ry + rh).min(pane_y + pane_h);
+            let x1 = (rx + rw.max(thick1)).min(content_x + main_content_w);
+            let y1 = (ry + rh.max(thick1)).min(pane_y + pane_h);
             if x1 > x0 && y1 > y0 {
                 surf.blend_rect(x0, y0, x1 - x0, y1 - y0, pal.accent, 55);
                 surf.stroke_rect(x0, y0, x1 - x0, y1 - y0, thick1, pal.accent);
             }
         }
+    }
+
+    // Middle-click autoscroll circular anchor badge
+    if let Some((ax, ay)) = st.autoscroll_anchor {
+        draw_autoscroll_anchor(surf, pal, ax, ay, (content_x, pane_y, main_content_w, pane_h), scale);
     }
 
     // ------------------------------------------------------------------
@@ -2650,6 +3290,20 @@ pub fn render_explorer(
         out.hits.push(HitRect { id: "status:large".into(), x: large_x, y: sy, w: btn_w, h: status_h });
     }
 
+    if let Some(ql) = st.quick_look {
+        crate::quicklook::render_quick_look_overlay(
+            surf,
+            text,
+            icons,
+            pal,
+            scale,
+            ql,
+            st.hover_id,
+            (ix, m, iw, (h - m * 2).max(1)),
+            &mut out,
+        );
+    }
+
     out
 }
 
@@ -2693,7 +3347,7 @@ fn render_this_pc(
         let gid = format!("pcgroup:{gname}");
         let h_cy = cy + sp(15, scale);
         draw_chevron(surf, rx + sp(14, scale), h_cy, if collapsed { 'r' } else { 'd' }, sp(3, scale), thick1, pal.group_chevron);
-        let htxt = format!("{gname} ({})", drives.len());
+        let htxt = format!("{} ({})", i18n::tr(gname), drives.len());
         let hcol = if st.hover_id == Some(gid.as_str()) { pal.group_hover } else { pal.text };
         let htw = draw_vcentered(surf, text, &htxt, rx + sp(25, scale), cy + sp(3, scale), sp(24, scale), rx + rw - sp(8, scale), scale, hcol);
         let line_x = rx + sp(25, scale) + htw + sp(8, scale);
@@ -2720,9 +3374,9 @@ fn render_this_pc(
             let is_sel = st.selected_drive_key == Some(d.key.as_str());
             let is_hov = st.hover_id == Some(did.as_str());
             if is_sel {
-                surf.fill_rect(tx, ty, tile_w, tile_h, pal.selfocus);
+                pal.fill_highlight(surf, tx, ty, tile_w, tile_h, pal.selfocus, 8, 0, scale);
             } else if is_hov {
-                surf.fill_rect(tx, ty, tile_w, tile_h, pal.hover);
+                pal.fill_highlight(surf, tx, ty, tile_w, tile_h, pal.hover, 8, 0, scale);
             }
 
             if let Some(pix) = icons.load(d.icon_name(), px48) {
@@ -2730,7 +3384,8 @@ fn render_this_pc(
             }
             let label_x = tx + sp(56, scale);
             let max_lw = sp(190, scale);
-            let dname = text.elide_right(&d.name, max_lw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let ddisp = d.display_name();
+            let dname = text.elide_right(&ddisp, max_lw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &dname, label_x, ty + sp(1, scale), sp(18, scale), label_x + max_lw, scale, pal.text);
 
             if let (Some(tot), Some(free)) = (d.total_bytes, d.free_bytes) {
@@ -2747,7 +3402,11 @@ fn render_this_pc(
                         let fcol = if d.is_almost_full() { pal.bar_full } else { pal.bar };
                         surf.fill_rect(bar_x + thick1, bar_y + thick1, fill_w, bar_h - thick1 * 2, fcol);
                     }
-                    let sub = format!("{} free of {}", fs_ops::fmt_size(free), fs_ops::fmt_size(tot));
+                    let sub = if i18n::active_locale() == "en" {
+                        format!("{} free of {}", fs_ops::fmt_size(free), fs_ops::fmt_size(tot))
+                    } else {
+                        format!("{} {} / {}", i18n::tr("Free space:"), fs_ops::fmt_size(free), fs_ops::fmt_size(tot))
+                    };
                     draw_vcentered(surf, text, &sub, label_x, ty + sp(35, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
                 }
             } else if d.locked {
@@ -2757,7 +3416,8 @@ fn render_this_pc(
                 draw_vcentered(surf, text, &s1e, label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
                 draw_vcentered(surf, text, &s2e, label_x, ty + sp(35, scale), sp(17, scale), label_x + max_lw, scale, pal.note);
             } else if d.kind == "disconnected" {
-                draw_vcentered(surf, text, "Disconnected", label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
+                let disc_lbl = i18n::tr("Disconnected");
+                draw_vcentered(surf, text, disc_lbl, label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
             }
 
             out.hits.push(HitRect { id: did, x: tx, y: ty, w: tile_w, h: tile_h });
@@ -2782,7 +3442,8 @@ fn render_quick_access_page(
     surf.fill_rect(rx, ry, rw, rh, pal.bg);
     let thick1 = sp(1, scale).max(1);
 
-    let hw = draw_vcentered(surf, text, "Frequent folders", rx + sp(20, scale), ry + sp(6, scale), sp(24, scale), rx + rw, scale, pal.text);
+    let freq_lbl = i18n::tr("Frequent folders");
+    let hw = draw_vcentered(surf, text, freq_lbl, rx + sp(20, scale), ry + sp(6, scale), sp(24, scale), rx + rw, scale, pal.text);
     surf.fill_rect(rx + sp(28, scale) + hw, ry + sp(18, scale), (rw - sp(44, scale) - hw).max(0), thick1, pal.group_line);
 
     let tile_w = sp(220, scale);
@@ -2799,13 +3460,13 @@ fn render_quick_access_page(
         let ty = ry + sp(38, scale) + row * (tile_h + sp(8, scale));
         let id = format!("qatile:{i}");
         if st.hover_id == Some(id.as_str()) {
-            surf.fill_rect(tx, ty, tile_w, tile_h, pal.hover);
+            pal.fill_highlight(surf, tx, ty, tile_w, tile_h, pal.hover, 8, 0, scale);
         }
         if let Some(pix) = icons.load(fs_ops::qa_icon_name(p), px48) {
             surf.blit_icon(tx + sp(4, scale), ty + sp(3, scale), &pix);
         }
-        let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("Folder");
-        draw_vcentered(surf, text, nm, tx + sp(58, scale), ty + sp(6, scale), sp(20, scale), tx + tile_w - sp(6, scale), scale, pal.text);
+        let nm = sidebar_pin_label(p);
+        draw_vcentered(surf, text, &nm, tx + sp(58, scale), ty + sp(6, scale), sp(20, scale), tx + tile_w - sp(6, scale), scale, pal.text);
         let par = p.parent().map(|x| x.display().to_string()).unwrap_or_default();
         let par_e = text.elide_right(&par, tile_w - sp(64, scale), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, &par_e, tx + sp(58, scale), ty + sp(26, scale), sp(18, scale), tx + tile_w - sp(6, scale), scale, pal.dim);
@@ -2864,19 +3525,19 @@ fn render_details_view(
     };
 
     let mut cols: Vec<(usize, &str, i32, bool)> = vec![
-        (0, "Name", c0, true),
-        (1, "Date modified", c1, true),
-        (2, "Type", c2, true),
-        (3, "Size", c3, true),
+        (0, i18n::t(MsgKey::Name), c0, true),
+        (1, i18n::t(MsgKey::DateModified), c1, true),
+        (2, i18n::tr("Type"), c2, true),
+        (3, i18n::tr("Size"), c3, true),
     ];
     if st.show_col_tags {
-        cols.push((5, "Tags", c_tags, true));
+        cols.push((5, i18n::tr("Tags"), c_tags, true));
     }
     if st.show_col_rating {
-        cols.push((6, "Rating", c_rating, true));
+        cols.push((6, i18n::tr("Rating"), c_rating, true));
     }
     if show_in_folder {
-        cols.push((4, "In folder", c4, false));
+        cols.push((4, i18n::tr("In folder"), c4, false));
     }
 
     let mut hx = rx;
@@ -2926,8 +3587,8 @@ fn render_details_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
         return;
     }
 
@@ -2947,9 +3608,9 @@ fn render_details_view(
         let is_cut = st.cut_paths.contains(&e.path);
 
         if is_sel {
-            surf.fill_rect(rx, row_y, usable_w, row_h, if st.active_window { pal.selfocus } else { pal.sel });
+            pal.fill_highlight(surf, rx, row_y, usable_w, row_h, if st.active_window { pal.selfocus } else { pal.sel }, 4, 0, scale);
         } else if is_hov {
-            surf.fill_rect(rx, row_y, usable_w, row_h, pal.hover);
+            pal.fill_highlight(surf, rx, row_y, usable_w, row_h, pal.hover, 4, 0, scale);
         }
 
         let chev_cx = rx + sp(8, scale) + indent_px;
@@ -2982,10 +3643,12 @@ fn render_details_view(
 
         let name_x = rx + sp(44, scale) + indent_px;
         let name_max_w = (c0 - sp(50, scale) - indent_px).max(sp(30, scale));
+        let name_col_right = (rx + c0).min(rx + usable_w);
+        let drag_x0 = ic_x.min(name_col_right);
         let txt_col = if is_cut { pal.disabled } else { pal.text };
         let dim_col = if is_cut { pal.disabled } else { pal.dim };
 
-        if let Some(ren) = st.inline_rename.filter(|r| r.idx == idx) {
+        let drag_x1 = if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
             let bw = name_max_w.max(sp(140, scale)).min((rx + usable_w - name_x).max(sp(60, scale)));
             draw_inline_rename_box(
                 surf,
@@ -2996,10 +3659,17 @@ fn render_details_view(
                 (name_x - sp(2, scale), row_y + thick1, bw, row_h - thick1 * 2),
                 out,
             );
+            (name_x + bw).min(name_col_right)
         } else {
             let disp_name = display_entry_name(e, st.show_ext);
             let n_e = text.elide_right(&disp_name, name_max_w, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &n_e, name_x, row_y, row_h, rx + c0 - sp(4, scale), scale, txt_col);
+            let nw = text.measure_width(&n_e, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            out.label_rects.push((idx, name_x - sp(2, scale), row_y, nw + sp(4, scale), row_h));
+            name_col_right
+        };
+        if drag_x1 > drag_x0 {
+            out.details_drag_rects.push((idx, drag_x0, row_y, drag_x1 - drag_x0, row_h));
         }
 
         let x1 = rx + c0;
@@ -3011,7 +3681,8 @@ fn render_details_view(
 
         let x2 = x1 + c1;
         if x2 < rx + usable_w {
-            let ty_e = text.elide_right(&e.kind_label, (c2 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let kind_disp = i18n::tr_dyn(&e.kind_label);
+            let ty_e = text.elide_right(kind_disp.as_ref(), (c2 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &ty_e, x2 + sp(6, scale), row_y, row_h, x2 + c2 - sp(4, scale), scale, dim_col);
         }
 
@@ -3090,7 +3761,7 @@ fn render_details_view(
             } else {
                 pal.scroll_handle
             };
-            surf.fill_rect(sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
+            draw_thumb(surf, pal, sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
             out.content_sb = Some(sb);
             out.content_sb_rect = (sb.hit_x, sb.track_y, sb.hit_w, sb.track_h);
             out.hits.push(HitRect {
@@ -3130,8 +3801,8 @@ fn render_icon_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;
     }
 
@@ -3181,9 +3852,9 @@ fn render_icon_view(
         let bh = (cell_h - sp(4, scale)).max(sp(18, scale));
 
         if is_sel {
-            surf.fill_rect(cx, cy, bw, bh, if is_hov { pal.cell_sel_hover } else { pal.selfocus });
+            pal.fill_highlight(surf, cx, cy, bw, bh, if is_hov { pal.cell_sel_hover } else { pal.selfocus }, 6, 0, scale);
         } else if is_hov {
-            surf.fill_rect(cx, cy, bw, bh, pal.hover);
+            pal.fill_highlight(surf, cx, cy, bw, bh, pal.hover, 6, 0, scale);
         }
 
         if compact {
@@ -3193,13 +3864,16 @@ fn render_icon_view(
             }
             let tx = cx + sp(26, scale);
             let max_tw = (bw - sp(30, scale)).max(sp(24, scale));
-            if st.inline_rename.is_some_and(|r| r.idx == idx) {
-                let rbw = max_tw.max(sp(140, scale)).min((rx + usable_w - tx - sp(2, scale)).max(sp(60, scale)));
-                deferred_rename = Some((tx - sp(2, scale), cy, rbw, bh));
+            if active_rename(st, tab).is_some_and(|r| r.idx == idx) {
+                // Stay inside this cell (List / Small icons columns sit side by side).
+                let rbw = (cx + bw - (tx - sp(2, scale))).min((rx + usable_w - tx).max(sp(24, scale)));
+                deferred_rename = Some((tx - sp(2, scale), cy, rbw.max(sp(24, scale)), bh));
             } else {
                 let disp = display_entry_name(e, st.show_ext);
                 let lbl = text.elide_right(&disp, max_tw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
                 draw_vcentered(surf, text, &lbl, tx, cy, bh, cx + bw - sp(4, scale), scale, txt_col);
+                let lw = text.measure_width(&lbl, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                out.label_rects.push((idx, tx - sp(2, scale), cy, lw + sp(4, scale), bh));
             }
         } else {
             // Grid icon cell (Medium 48px, Large 96px, ExtraLarge 256px) with 2-line centered wrapped label
@@ -3207,7 +3881,12 @@ fn render_icon_view(
                 icons
                     .load_folder_preview(&e.path, e.mtime, icon_px)
                     .or_else(|| icons.load(&e.icon_name, icon_px))
-            } else if (e.is_image || e.is_video || e.name_lower.ends_with(".pdf")) && icon_log >= 48 {
+            } else if e.is_video && icon_log >= 48 {
+                // Widescreen filmstrip across the whole cell (minus a hair of padding), centered
+                // over the icon area, instead of a 16:9 frame cramped into the square icon box.
+                let strip_w = filmstrip::strip_width_for_cell(bw.max(0) as u32, icon_px, scale);
+                icons.load_thumb(&e.path, strip_w).or_else(|| icons.load(&e.icon_name, icon_px))
+            } else if (e.is_image || e.name_lower.ends_with(".pdf")) && icon_log >= 48 {
                 icons.load_thumb(&e.path, icon_px).or_else(|| icons.load(&e.icon_name, icon_px))
             } else {
                 icons.load(&e.icon_name, icon_px)
@@ -3220,7 +3899,7 @@ fn render_icon_view(
 
             let lbl_y = cy + sp(10, scale) + icon_px as i32;
             let lbl_max_w = (bw - sp(8, scale)).max(sp(32, scale));
-            if let Some(ren) = st.inline_rename.filter(|r| r.idx == idx) {
+            if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
                 let text_w = text.measure_width(&ren.text, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
                 deferred_rename = Some(grid_inline_rename_rect(
                     cx, bw, lbl_y, rx, ry, usable_w, rh, text_w, scale,
@@ -3231,11 +3910,22 @@ fn render_icon_view(
                     text.measure_width(s, FONT_LOGICAL_PX, scale, FontRole::UiRegular)
                 });
                 let line_h = sp(16, scale);
+                let mut lbl_box: Option<(i32, i32, i32, i32)> = None;
                 for (li, line) in lines.iter().take(2).enumerate() {
                     let lw = text.measure_width(line, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
                     let lx = cx + (bw - lw) / 2;
                     let ly = lbl_y + (li as i32) * line_h;
                     draw_vcentered(surf, text, line, lx, ly, line_h, cx + bw - sp(2, scale), scale, txt_col);
+                    lbl_box = Some(match lbl_box {
+                        None => (lx, ly, lx + lw, ly + line_h),
+                        Some((x0, y0, x1, _)) => (x0.min(lx), y0, x1.max(lx + lw), ly + line_h),
+                    });
+                }
+                if let Some((x0, y0, x1, y1)) = lbl_box {
+                    let p = sp(2, scale);
+                    let lx0 = (x0 - p).max(cx);
+                    let lx1 = (x1 + p).min(cx + bw);
+                    out.label_rects.push((idx, lx0, y0, (lx1 - lx0).max(1), y1 - y0));
                 }
             }
         }
@@ -3244,7 +3934,7 @@ fn render_icon_view(
     }
 
     // Draw active inline rename box LAST so adjacent cells never paint over it
-    if let (Some(ren), Some(rrect)) = (st.inline_rename, deferred_rename) {
+    if let (Some(ren), Some(rrect)) = (active_rename(st, tab), deferred_rename) {
         draw_inline_rename_box(surf, text, pal, scale, ren, rrect, out);
     }
 
@@ -3270,7 +3960,7 @@ fn render_icon_view(
             } else {
                 pal.scroll_handle
             };
-            surf.fill_rect(sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
+            draw_thumb(surf, pal, sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
             out.content_sb = Some(sb);
             out.content_sb_rect = (sb.hit_x, sb.track_y, sb.hit_w, sb.track_h);
             out.hits.push(HitRect {
@@ -3318,8 +4008,8 @@ fn render_tiles_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;
     }
 
@@ -3340,9 +4030,9 @@ fn render_tiles_view(
         let bw = tile_w - sp(6, scale);
         let bh = tile_h - sp(6, scale);
         if is_sel {
-            surf.fill_rect(cx, cy, bw, bh, if is_hov { pal.cell_sel_hover } else { pal.selfocus });
+            pal.fill_highlight(surf, cx, cy, bw, bh, if is_hov { pal.cell_sel_hover } else { pal.selfocus }, 6, 0, scale);
         } else if is_hov {
-            surf.fill_rect(cx, cy, bw, bh, pal.hover);
+            pal.fill_highlight(surf, cx, cy, bw, bh, pal.hover, 6, 0, scale);
         }
 
         let pix = if e.is_dir && e.icon_name == "folder" && st.folder_previews {
@@ -3362,21 +4052,24 @@ fn render_tiles_view(
         let tx = cx + sp(62, scale);
         let max_tw = (cx + bw - tx - sp(6, scale)).max(0);
         let disp = display_entry_name(e, st.show_ext);
-        if let Some(ren) = st.inline_rename.filter(|r| r.idx == idx) {
+        if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
             draw_inline_rename_box(
                 surf,
                 text,
                 pal,
                 scale,
                 ren,
-                (tx - sp(2, scale), cy + sp(4, scale), max_tw.max(sp(140, scale)), sp(22, scale)),
+                (tx - sp(2, scale), cy + sp(4, scale), (cx + bw - (tx - sp(2, scale))).max(sp(24, scale)), sp(22, scale)),
                 out,
             );
         } else {
             let lbl = text.elide_right(&disp, max_tw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &lbl, tx, cy + sp(6, scale), sp(18, scale), cx + bw - sp(4, scale), scale, pal.text);
+            let lw = text.measure_width(&lbl, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            out.label_rects.push((idx, tx - sp(2, scale), cy + sp(6, scale), lw + sp(4, scale), sp(18, scale)));
         }
-        let kind_e = text.elide_right(&e.kind_label, max_tw, 11.0, scale, FontRole::UiRegular);
+        let kind_disp = i18n::tr_dyn(&e.kind_label);
+        let kind_e = text.elide_right(kind_disp.as_ref(), max_tw, 11.0, scale, FontRole::UiRegular);
         let (asc, desc, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
         surf.draw_text(text, tx, cy + sp(24, scale) + (sp(16, scale) + asc - desc) / 2, cx + bw - sp(4, scale), &kind_e, 11.0, scale, FontRole::UiRegular, pal.dim);
         if !e.is_dir {
@@ -3410,7 +4103,7 @@ fn render_tiles_view(
             } else {
                 pal.scroll_handle
             };
-            surf.fill_rect(sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
+            draw_thumb(surf, pal, sb.track_x + thick1, sb.thumb_y, (sb.track_w - thick1 * 2).max(2), sb.thumb_h, hcol);
             out.content_sb = Some(sb);
             out.content_sb_rect = (sb.hit_x, sb.track_y, sb.hit_w, sb.track_h);
             out.hits.push(HitRect {
@@ -3424,37 +4117,204 @@ fn render_tiles_view(
     }
 }
 
-fn draw_refresh_glyph(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, thick: i32, c: Rgb) {
-    // 290-degree clockwise circular arrow matching widgets.py AddressBar refresh glyph
-    let steps = 36;
-    let start_ang = -0.35_f64;
-    let sweep = 4.95_f64;
-    for i in 0..=steps {
-        let a = start_ang + (i as f64 / steps as f64) * sweep;
-        let x = cx + (a.cos() * r as f64).round() as i32;
-        let y = cy + (a.sin() * r as f64).round() as i32;
-        surf.fill_rect(x - thick / 2, y - thick / 2, thick, thick, c);
+/// Subpixel anti-aliased SDF clockwise circular refresh arrow with tangent-aligned triangular head.
+pub(crate) fn draw_refresh_glyph(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, thick: i32, c: Rgb) {
+    let fr = (r as f32).max(2.5);
+    let half_t = (thick as f32 * 0.62).max(0.65);
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
+    // Clockwise 282-degree arc from ~+29 deg (4 o'clock) to ~-49 deg (1:30 o'clock),
+    // leaving a crisp gap at the right/top-right with the arrowhead pointing along the clockwise tangent.
+    let start_ang = 0.50_f32;
+    let sweep = 4.92_f32;
+    let end_ang = start_ang + sweep;
+    let tip_x = fcx + fr * end_ang.cos();
+    let tip_y = fcy + fr * end_ang.sin();
+    // Unit clockwise tangent and outward radial normal at arc end
+    let tx = -end_ang.sin();
+    let ty = end_ang.cos();
+    let nx = end_ang.cos();
+    let ny = end_ang.sin();
+    let head_len = (fr * 0.56).max(2.6);
+    let head_half_w = (fr * 0.34).max(1.8);
+    let v0 = (tip_x + tx * (head_len * 0.62), tip_y + ty * (head_len * 0.62));
+    let v1 = (
+        tip_x - tx * (head_len * 0.38) - nx * head_half_w,
+        tip_y - ty * (head_len * 0.38) - ny * head_half_w,
+    );
+    let v2 = (
+        tip_x - tx * (head_len * 0.38) + nx * head_half_w,
+        tip_y - ty * (head_len * 0.38) + ny * head_half_w,
+    );
+
+    let reach = (fr + head_half_w + half_t + 2.0).ceil() as i32;
+    let min_x = cx - reach;
+    let max_x = cx + reach;
+    let min_y = cy - reach;
+    let max_y = cy + reach;
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let d_arc = sdf_arc(fx, fy, fcx, fcy, fr, start_ang, sweep) - half_t;
+            let d_tri = sdf_triangle(fx, fy, v0, v1, v2);
+            let d = d_arc.min(d_tri);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_px_bgra(surf, px, py, c, (cov * 255.0).round() as u8);
+            }
+        }
     }
-    // Crisp arrowhead at top-right of the circle
-    let ax = cx + (r as f64 * 0.85).round() as i32;
-    let ay = cy - (r as f64 * 0.45).round() as i32;
-    draw_line_simple(surf, ax, ay, ax - thick * 2, ay, thick, c);
-    draw_line_simple(surf, ax, ay, ax, ay - thick * 2, thick, c);
 }
 
-fn draw_search_glyph(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, thick: i32, c: Rgb) {
-    // Lens top-left, handle extending bottom-right matching py_dark.png
-    let ocx = cx - thick;
-    let ocy = cy - thick;
-    for i in 0..28 {
-        let a = (i as f64 / 28.0) * std::f64::consts::TAU;
-        let x = ocx + (a.cos() * r as f64).round() as i32;
-        let y = ocy + (a.sin() * r as f64).round() as i32;
-        surf.fill_rect(x - thick / 2, y - thick / 2, thick, thick, c);
+/// Subpixel anti-aliased SDF magnifying glass (union of circular ring + 45-degree capsule handle).
+pub(crate) fn draw_search_glyph(surf: &mut ShmSurface, cx: i32, cy: i32, r: i32, thick: i32, c: Rgb) {
+    let fr = (r as f32).max(2.5);
+    let half_t = (thick as f32 * 0.62).max(0.65);
+    // Optically center lens + handle together inside the box.
+    let rad = fr * 0.88;
+    let ocx = cx as f32 + 0.5 - fr * 0.24;
+    let ocy = cy as f32 + 0.5 - fr * 0.24;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let hx0 = ocx + rad * inv_sqrt2;
+    let hy0 = ocy + rad * inv_sqrt2;
+    let handle_len = fr * 0.92;
+    let hx1 = hx0 + handle_len * inv_sqrt2;
+    let hy1 = hy0 + handle_len * inv_sqrt2;
+
+    let pad = (half_t + 2.0).ceil() as i32;
+    let min_x = (ocx - rad).min(hx1).floor() as i32 - pad;
+    let max_x = (ocx + rad).max(hx1).ceil() as i32 + pad;
+    let min_y = (ocy - rad).min(hy1).floor() as i32 - pad;
+    let max_y = (ocy + rad).max(hy1).ceil() as i32 + pad;
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let d_ring = ((fx - ocx).hypot(fy - ocy) - rad).abs() - half_t;
+            let d_handle = sdf_segment(fx, fy, hx0, hy0, hx1, hy1) - half_t;
+            let d = d_ring.min(d_handle);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.004 {
+                blend_px_bgra(surf, px, py, c, (cov * 255.0).round() as u8);
+            }
+        }
     }
-    let hx0 = ocx + ((r as f64) * 0.72).round() as i32;
-    let hy0 = ocy + ((r as f64) * 0.72).round() as i32;
-    let hx1 = hx0 + (r as f64 * 0.75).round() as i32;
-    let hy1 = hy0 + (r as f64 * 0.75).round() as i32;
-    draw_line_simple(surf, hx0, hy0, hx1, hy1, thick, c);
+}
+
+/// Subpixel anti-aliased circular autoscroll anchor badge (`r = 12 lpx`):
+/// theme-aware translucent disc, subtle crisp border, center dot, and up/down SDF triangles.
+pub(crate) fn draw_autoscroll_anchor(
+    surf: &mut ShmSurface,
+    pal: &ExplorerPalette,
+    cx: i32,
+    cy: i32,
+    clip: (i32, i32, i32, i32),
+    scale: f32,
+) {
+    let sc = scale.max(0.5);
+    let r = (12.0 * sc).max(6.0);
+    let border_w = (1.1 * sc).max(1.0);
+    let dot_r = (2.1 * sc).max(1.5);
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
+
+    let up_tip = (fcx, fcy - 8.6 * sc);
+    let up_l = (fcx - 3.3 * sc, fcy - 4.7 * sc);
+    let up_r = (fcx + 3.3 * sc, fcy - 4.7 * sc);
+    let dn_tip = (fcx, fcy + 8.6 * sc);
+    let dn_l = (fcx - 3.3 * sc, fcy + 4.7 * sc);
+    let dn_r = (fcx + 3.3 * sc, fcy + 4.7 * sc);
+
+    let (disc_col, disc_alpha, border_col, border_alpha, glyph_col, glyph_alpha) = if pal.light {
+        ((250, 250, 252), 218_u8, (108, 112, 122), 205_u8, (48, 52, 60), 238_u8)
+    } else {
+        ((38, 42, 48), 222_u8, (152, 160, 174), 192_u8, (232, 236, 244), 238_u8)
+    };
+
+    let (clip_x, clip_y, clip_w, clip_h) = clip;
+    let clip_x1 = clip_x + clip_w.max(0);
+    let clip_y1 = clip_y + clip_h.max(0);
+    let reach = (r + 2.0).ceil() as i32;
+    let min_x = (cx - reach).max(clip_x);
+    let max_x = (cx + reach).min(clip_x1 - 1);
+    let min_y = (cy - reach).max(clip_y);
+    let max_y = (cy + reach).min(clip_y1 - 1);
+
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let dist = (fx - fcx).hypot(fy - fcy);
+            let cov_disc = (0.5 - (dist - r)).clamp(0.0, 1.0);
+            if cov_disc <= 0.004 {
+                continue;
+            }
+            blend_px_bgra(surf, px, py, disc_col, (cov_disc * disc_alpha as f32).round() as u8);
+
+            let d_ring = (dist - (r - border_w * 0.5)).abs() - border_w * 0.5;
+            let cov_ring = (0.5 - d_ring).clamp(0.0, 1.0);
+            if cov_ring > 0.004 {
+                blend_px_bgra(surf, px, py, border_col, (cov_ring * border_alpha as f32).round() as u8);
+            }
+
+            let d_dot = dist - dot_r;
+            let d_up = sdf_triangle(fx, fy, up_tip, up_l, up_r);
+            let d_dn = sdf_triangle(fx, fy, dn_tip, dn_l, dn_r);
+            let d_glyph = d_dot.min(d_up).min(d_dn);
+            let cov_glyph = (0.5 - d_glyph).clamp(0.0, 1.0);
+            if cov_glyph > 0.004 {
+                blend_px_bgra(surf, px, py, glyph_col, (cov_glyph * glyph_alpha as f32).round() as u8);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn entry(name: &str, is_dir: bool) -> DirEntryItem {
+        DirEntryItem {
+            name: name.to_string(),
+            name_lower: name.to_ascii_lowercase(),
+            path: PathBuf::from(format!("/tmp/{name}")),
+            is_dir,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn display_entry_name_strips_bidi_and_keeps_exec_extensions() {
+        // BiDi RLO spoofing (`report_\u{202E}fdp.sh` visually spoofing `report_hs.pdf`)
+        let spoof = entry("report_\u{202E}fdp.sh", false);
+        assert_eq!(display_entry_name(&spoof, false), "report_fdp.sh");
+        assert_eq!(display_entry_name(&spoof, true), "report_fdp.sh");
+
+        // All BiDi override and isolate ranges stripped
+        assert_eq!(
+            sanitize_display_filename("a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f\u{2066}g\u{2067}h\u{2068}i\u{2069}j"),
+            "abcdefghij"
+        );
+
+        // Dangerous executable extensions are NEVER stripped even when show_ext == false
+        for name in [
+            "Invoice.pdf.desktop",
+            "Tool.AppImage",
+            "install.sh",
+            "setup.run",
+            "payload.py",
+        ] {
+            assert_eq!(
+                display_entry_name(&entry(name, false), false),
+                name,
+                "must never hide extension for {name}"
+            );
+        }
+
+        // Benign document extensions still respect show_ext == false
+        assert_eq!(display_entry_name(&entry("notes.txt", false), false), "notes");
+        assert_eq!(display_entry_name(&entry("notes.txt", false), true), "notes.txt");
+    }
 }

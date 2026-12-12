@@ -1437,6 +1437,7 @@ pub fn claim_slot(
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(d.join(format!("slot-{}.lock", n)))
         else {
             continue;
@@ -1860,8 +1861,8 @@ pub fn slot_plan(ctx: &ShellContext, todo: &[(&AppSpec, &TestSpec)], jobs: usize
         jobs, cfg.slots, cfg.light, cfg.source
     );
     println!(
-        "{:<28} {:<18} {:>6}  {}",
-        "SUITE", "SLOT KEY", "LIMIT", "WOULD WAIT NOW FOR"
+        "{:<28} {:<18} {:>6}  WOULD WAIT NOW FOR",
+        "SUITE", "SLOT KEY", "LIMIT"
     );
     for &(a, t) in todo {
         let keys = conflict_keys(a, Some(t));
@@ -2217,7 +2218,8 @@ pub fn execute_suites_concurrent(
     }
 
     let worker_count = jobs.clamp(1, todo.len());
-    let pending: Mutex<VecDeque<(usize, &AppSpec, &TestSpec, Instant, bool)>> = Mutex::new(
+    type PendingSuite<'a> = (usize, &'a AppSpec, &'a TestSpec, Instant, bool);
+    let pending: Mutex<VecDeque<PendingSuite<'_>>> = Mutex::new(
         todo.iter()
             .enumerate()
             .map(|(i, &(a, t))| (i, a, t, Instant::now(), false))

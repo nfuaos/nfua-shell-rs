@@ -10,6 +10,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::LineServer;
 
 use nfua_common_rs::modern_ui::{
@@ -112,7 +113,7 @@ pub fn render_guard_modal(
         pad_x,
         y + a_title,
         w - pad_x,
-        "Keep these display settings?",
+        i18n::tr("Keep these display settings?"),
         17.0,
         scale,
         FontRole::UiBold,
@@ -136,11 +137,19 @@ pub fn render_guard_modal(
     y += lh_sub + s(12.0);
 
     // Countdown text
-    let unit = if remaining_secs == 1 { "second" } else { "seconds" };
-    let countdown_txt = format!("Reverting to previous settings in {remaining_secs} {unit}...");
+    let countdown_txt = if i18n::current_locale() == "en" {
+        let unit = if remaining_secs == 1 { "second" } else { "seconds" };
+        format!("Reverting to previous settings in {remaining_secs} {unit}...")
+    } else {
+        format!(
+            "{} — {remaining_secs} {}",
+            i18n::tr("Revert"),
+            i18n::tr("seconds")
+        )
+    };
     let (a_cd, _, lh_cd) = text.line_metrics(13.0, scale, FontRole::UiRegular);
     let cd_col = if remaining_secs <= 5 {
-        tok.warning
+        nfua_common_rs::theme::ensure_visible_on_bg(tok.warning, tok.card, 4.5)
     } else {
         tok.text
     };
@@ -181,8 +190,21 @@ pub fn render_guard_modal(
     let btn_h = s(36.0);
     let btn_y = h - s(22.0) - btn_h;
     let btn_gap = s(10.0);
-    let revert_w = s(112.0);
-    let keep_w = s(146.0);
+    let keep_lbl = i18n::tr("Keep changes");
+    let rev_lbl = i18n::tr("Revert");
+    let kw = text
+        .layout_line(keep_lbl, 13.0, scale, FontRole::UiBold)
+        .width_phys;
+    let rw = text
+        .layout_line(rev_lbl, 13.0, scale, FontRole::UiBold)
+        .width_phys;
+    let avail_btns = (w - pad_x * 2 - btn_gap).max(s(80.0));
+    let mut revert_w = s(112.0).max(rw + s(28.0));
+    let mut keep_w = s(146.0).max(kw + s(28.0));
+    if revert_w + keep_w > avail_btns {
+        revert_w = (rw + s(20.0)).min(avail_btns / 2).max(s(60.0));
+        keep_w = (avail_btns - revert_w).max(s(60.0));
+    }
     let revert_x = w - pad_x - revert_w;
     let keep_x = revert_x - btn_gap - keep_w;
     let btn_r = ModernTokens::radius_px(tok.r_input, keep_w, btn_h, scale);
@@ -198,13 +220,10 @@ pub fn render_guard_modal(
     if focused == GuardButton::Keep {
         stroke_rounded_rect(surf, keep_x, btn_y, keep_w, btn_h, btn_r, s(2.0).max(2), tok.text);
     }
-    let keep_lbl = "Keep changes";
-    let kw = text
-        .layout_line(keep_lbl, 13.0, scale, FontRole::UiBold)
-        .width_phys;
+    let kw_draw = kw.min(keep_w - s(8.0));
     surf.draw_text(
         text,
-        keep_x + (keep_w - kw) / 2,
+        keep_x + (keep_w - kw_draw) / 2,
         btn_y + (btn_h + a_btn - d_btn) / 2,
         keep_x + keep_w - s(4.0),
         keep_lbl,
@@ -232,13 +251,10 @@ pub fn render_guard_modal(
         bw
     };
     stroke_rounded_rect(surf, revert_x, btn_y, revert_w, btn_h, btn_r, rev_bw, rev_border);
-    let rev_lbl = "Revert";
-    let rw = text
-        .layout_line(rev_lbl, 13.0, scale, FontRole::UiBold)
-        .width_phys;
+    let rw_draw = rw.min(revert_w - s(8.0));
     surf.draw_text(
         text,
-        revert_x + (revert_w - rw) / 2,
+        revert_x + (revert_w - rw_draw) / 2,
         btn_y + (btn_h + a_btn - d_btn) / 2,
         revert_x + revert_w - s(4.0),
         rev_lbl,

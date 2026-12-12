@@ -9,6 +9,7 @@
 mod dialogs_ui;
 mod guards;
 mod gvdb;
+mod i18n;
 mod icons;
 mod nfua_config;
 mod registry;
@@ -50,7 +51,6 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value as JsonValue};
 use std::env;
-use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -348,7 +348,7 @@ fn run_cli_op(op: &str, raw_args: &[String]) -> i32 {
                 eprintln!("nfua-regedit: --import needs a file name");
                 return 2;
             };
-            let text = match fs::read_to_string(fn_path) {
+            let text = match registry::read_import_file(Path::new(fn_path)) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("nfua-regedit: {e}");
@@ -429,6 +429,8 @@ struct App {
     geom_store: Option<WindowGeomStore>,
 
     theme_cache: ThemeCache,
+    theme_sig: Option<config::FileSig>,
+    locale_sig: Option<config::FileSig>,
     theme_override: Option<bool>,
     pal: Palette,
     scale: f32,
@@ -446,10 +448,25 @@ struct App {
 }
 
 impl App {
+    fn window_title(reg: &Registry) -> String {
+        let base = i18n::tr(TITLE);
+        if reg.readonly.is_some() {
+            format!("{base} ({})", i18n::tr("read-only"))
+        } else {
+            base.to_string()
+        }
+    }
+
+    fn update_title(&self) {
+        let title = Self::window_title(&self.reg);
+        window_geom::set_window_title(&self.conn, self.win, &title);
+    }
+
     fn new(
         initial_key: Option<&str>,
         theme_override: Option<bool>,
     ) -> Result<Self, String> {
+        i18n::reload();
         let (conn, screen_num) =
             RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
@@ -466,6 +483,8 @@ impl App {
         let xkb_event = xkb::enable_xkb_text_input(&conn);
         load_text_keymap(&conn);
         let theme_cache = ThemeCache::new();
+        let theme_sig = config::signature(&theme::theme_file());
+        let locale_sig = config::signature(&nfua_common_rs::i18n::locale_file());
         let pal = Palette::from_theme(theme_cache.snapshot(), theme_override);
 
         let mut reg = Registry::new();
@@ -545,11 +564,7 @@ impl App {
             None,
             mask,
         )?;
-        let title = if reg.readonly.is_some() {
-            format!("{TITLE} (read-only)")
-        } else {
-            TITLE.to_string()
-        };
+        let title = Self::window_title(&reg);
         window_geom::set_window_title(&conn, zfw.window, &title);
         window_geom::set_wm_class(&conn, zfw.window, APP, APP);
 
@@ -630,6 +645,8 @@ impl App {
             xkb_event,
             geom_store,
             theme_cache,
+            theme_sig,
+            locale_sig,
             theme_override,
             pal,
             scale,
@@ -736,6 +753,7 @@ impl App {
 
     // ------------------------------------------------------------ Dialog helpers
 
+    #[allow(clippy::too_many_arguments)]
     fn msg(
         &mut self,
         title: &str,
@@ -804,23 +822,22 @@ impl App {
         };
         let main_text = custom_text
             .map(String::from)
-            .unwrap_or_else(|| {
-                format!("Changing {what} can break this PC's setup. Are you sure you want to change it?")
-            });
+            .unwrap_or_else(|| i18n::format_change_break_pc(what));
         let mut detail = format!(
-            "{}\n\nThe old value goes to the undo journal first (Edit > Undo Last Change).",
-            rule.text()
+            "{}\n\n{}",
+            i18n::rule_text_tr(rule),
+            i18n::tr("The old value goes to the undo journal first (Edit > Undo Last Change)."),
         );
         if let Some(ex) = extra {
             detail.push_str("\n\n");
             detail.push_str(ex);
         }
         let btns_with_export: &[(&str, &str)] = &[
-            ("Export key first...", "export"),
-            ("Yes", "yes"),
-            ("No", "no"),
+            (i18n::tr("Export key first..."), "export"),
+            (i18n::tr("Yes"), "yes"),
+            (i18n::tr("No"), "no"),
         ];
-        let btns_plain: &[(&str, &str)] = &[("Yes", "yes"), ("No", "no")];
+        let btns_plain: &[(&str, &str)] = &[(i18n::tr("Yes"), "yes"), (i18n::tr("No"), "no")];
         let buttons = if export_path.is_some() {
             btns_with_export
         } else {
@@ -860,23 +877,25 @@ impl App {
             return self.ask_red(title, r, what, export_path, None, None, None);
         }
         if r.level == GuardLevel::Refuse {
+            let rule_txt = i18n::rule_text_tr(r);
             self.msg(
                 title,
-                &format!("{what} is protected: the Registry Editor does not change it."),
+                &i18n::format_protected_refuse(what),
                 MsgKind::Error,
-                &[("OK", "ok")],
-                Some(&r.text()),
+                &[(i18n::tr("OK"), "ok")],
+                Some(&rule_txt),
                 Some("ok"),
                 None,
             );
             return false;
         }
+        let rule_txt = i18n::rule_text_tr(r);
         self.msg(
             title,
-            &format!("{what}: are you sure you want to change it?"),
+            &i18n::format_warn_sure(what),
             MsgKind::Warning,
-            &[("Yes", "yes"), ("No", "no")],
-            Some(&r.text()),
+            &[(i18n::tr("Yes"), "yes"), (i18n::tr("No"), "no")],
+            Some(&rule_txt),
             Some("no"),
             None,
         )
@@ -886,11 +905,12 @@ impl App {
 
     fn readonly_stop(&mut self, path: &[String], title: &str) -> bool {
         if let Some(why) = self.reg.readonly_reason(path) {
+            let localized = i18n::tr_dyn_or(&why).into_owned();
             self.msg(
                 title,
-                &why,
+                &localized,
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -902,14 +922,14 @@ impl App {
 
     fn show_reg_error(&mut self, title: &str, err: RegError) {
         let text = match err {
-            RegError::Store(e) => format!("The change was not made: {e}"),
-            other => other.to_string(),
+            RegError::Store(e) => i18n::format_change_not_made(&e.to_string()),
+            other => i18n::tr_dyn_or(&other.to_string()).into_owned(),
         };
         self.msg(
             title,
             &text,
             MsgKind::Error,
-            &[("OK", "ok")],
+            &[(i18n::tr("OK"), "ok")],
             None,
             Some("ok"),
             None,
@@ -931,13 +951,13 @@ impl App {
 
     fn action_modify(&mut self, name_opt: Option<&str>) {
         let path = self.ui.selected_path.clone();
-        let title = "Edit Value";
+        let title = i18n::tr("Edit Value");
         let Some(name) = name_opt else {
             self.msg(
                 title,
-                "Settings stores have no default value of a key: (Default) cannot be set here.",
+                i18n::tr("Settings stores have no default value of a key: (Default) cannot be set here."),
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -947,9 +967,9 @@ impl App {
         let Some(val) = self.reg.get(&path, name) else {
             self.msg(
                 title,
-                &format!("The value {name} no longer exists (View > Refresh)."),
+                &i18n::format_value_missing(name),
                 MsgKind::Error,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -969,9 +989,9 @@ impl App {
         if !val.editable() {
             self.msg(
                 title,
-                &format!("{name} cannot be edited here: {}", val.tooltip()),
+                &i18n::format_cannot_edit_here(name, &val.tooltip()),
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -979,9 +999,8 @@ impl App {
             return;
         }
         let note = if matches!(self.reg.resolve(&path), Some((StoreId::Apps, _))) {
-            Some(format!(
-                "Saved through {}'s own --set, which checks the value.",
-                path.last().map(String::as_str).unwrap_or("app")
+            Some(i18n::format_saved_via_app_set(
+                path.last().map(String::as_str).unwrap_or("app"),
             ))
         } else {
             None
@@ -1051,13 +1070,13 @@ impl App {
                 }
                 self.repaint();
             }
-            Err(e) => self.show_reg_error("New Key", e),
+            Err(e) => self.show_reg_error(i18n::tr("New Key"), e),
         }
     }
 
     fn action_new_value(&mut self, sig: &str) {
         let path = self.ui.selected_path.clone();
-        let title = "New Value";
+        let title = i18n::tr("New Value");
         if self.readonly_stop(&path, title) {
             return;
         }
@@ -1065,9 +1084,9 @@ impl App {
             if sid == StoreId::Apps {
                 self.msg(
                     title,
-                    "The shell apps define their own options: new values cannot be added, only changed (each through the app's --set).",
+                    i18n::tr("The shell apps define their own options: new values cannot be added, only changed (each through the app's --set)."),
                     MsgKind::Info,
-                    &[("OK", "ok")],
+                    &[(i18n::tr("OK"), "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1081,7 +1100,7 @@ impl App {
         if let Some(r) = rule {
             if is_red {
                 let key_name = path.last().map(String::as_str).unwrap_or("key");
-                let txt = format!("Adding a value in {key_name} can break this PC's setup. Are you sure?");
+                let txt = i18n::format_adding_value_break(key_name);
                 if !self.ask_red(title, r, key_name, Some(&path), None, Some(&txt), None) {
                     return;
                 }
@@ -1117,7 +1136,7 @@ impl App {
             if let Some(idx) = self.ui.active_val {
                 if let Some(name) = self.ui.value_rows.get(idx).and_then(|r| r.name.clone()) {
                     let path = self.ui.selected_path.clone();
-                    if self.readonly_stop(&path, "Rename Value") {
+                    if self.readonly_stop(&path, i18n::tr("Rename Value")) {
                         return;
                     }
                     let mut input = TextInput::new(&name);
@@ -1136,10 +1155,10 @@ impl App {
         let path = self.ui.selected_path.clone();
         if path.len() <= 3 {
             self.msg(
-                "Rename Key",
-                "This key is part of the registry's own layout and cannot be renamed.",
+                i18n::tr("Rename Key"),
+                i18n::tr("This key is part of the registry's own layout and cannot be renamed."),
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -1147,7 +1166,7 @@ impl App {
             return;
         }
         let parent = &path[..path.len() - 1];
-        if self.readonly_stop(parent, "Rename Key") {
+        if self.readonly_stop(parent, i18n::tr("Rename Key")) {
             return;
         }
         if let Some(last) = path.last() {
@@ -1178,7 +1197,7 @@ impl App {
                     self.reg.guard_value(&path, &old_name),
                     self.reg.guard_value(&path, &new_name),
                 ]);
-                if !self.ask_guard("Rename Value", rule, &old_name, Some(&path)) {
+                if !self.ask_guard(i18n::tr("Rename Value"), rule, &old_name, Some(&path)) {
                     self.repaint();
                     return;
                 }
@@ -1186,7 +1205,7 @@ impl App {
                 match self.reg.rename_value(&path, &old_name, &new_name, force_red) {
                     Ok(_) => self.action_refresh(Some(&new_name)),
                     Err(e) => {
-                        self.show_reg_error("Error Renaming Value", e);
+                        self.show_reg_error(i18n::tr("Error Renaming Value"), e);
                         self.action_refresh(Some(&old_name));
                     }
                 }
@@ -1201,7 +1220,7 @@ impl App {
                 let mut target = path[..path.len() - 1].to_vec();
                 target.push(new_name.clone());
                 let rule = guards::worst([self.reg.guard_key(&path), self.reg.guard_key(&target)]);
-                if !self.ask_guard("Rename Key", rule, &old_name, Some(&path)) {
+                if !self.ask_guard(i18n::tr("Rename Key"), rule, &old_name, Some(&path)) {
                     self.repaint();
                     return;
                 }
@@ -1213,7 +1232,7 @@ impl App {
                         self.repaint();
                     }
                     Err(e) => {
-                        self.show_reg_error("Error Renaming Key", e);
+                        self.show_reg_error(i18n::tr("Error Renaming Key"), e);
                         self.action_refresh(None);
                     }
                 }
@@ -1235,7 +1254,7 @@ impl App {
 
     fn action_delete_values(&mut self, names: &[String]) {
         let path = self.ui.selected_path.clone();
-        let title = "Confirm Value Delete";
+        let title = i18n::tr("Confirm Value Delete");
         if self.readonly_stop(&path, title) {
             return;
         }
@@ -1254,15 +1273,8 @@ impl App {
         let warn = guards::worst(rules.iter().copied());
         let detail = warn
             .filter(|r| !r.is_red())
-            .map(Rule::text);
-        let text = format!(
-            "Deleting certain registry values could cause system instability. Are you sure you want to permanently delete {}?",
-            if names.len() == 1 {
-                "this value"
-            } else {
-                "these values"
-            }
-        );
+            .map(i18n::rule_text_tr);
+        let text = i18n::format_delete_values_confirm(names.len());
         let is_red = warn.map(Rule::is_red).unwrap_or(false);
         if is_red {
             let r = warn.unwrap();
@@ -1280,7 +1292,7 @@ impl App {
                 title,
                 &text,
                 MsgKind::Warning,
-                &[("Yes", "yes"), ("No", "no")],
+                &[(i18n::tr("Yes"), "yes"), (i18n::tr("No"), "no")],
                 detail.as_deref(),
                 Some("no"),
                 None,
@@ -1295,19 +1307,19 @@ impl App {
             .map(|n| (path.clone(), n.clone(), None))
             .collect();
         if let Err(e) = self.reg.apply(&ops, "Delete value", true, is_red) {
-            self.show_reg_error("Error Deleting Values", e);
+            self.show_reg_error(i18n::tr("Error Deleting Values"), e);
         }
         self.action_refresh(None);
     }
 
     fn action_delete_key(&mut self, path: &[String]) {
-        let title = "Confirm Key Delete";
+        let title = i18n::tr("Confirm Key Delete");
         if path.len() <= 3 {
             self.msg(
                 title,
-                "This key is part of the registry's own layout and cannot be deleted.",
+                i18n::tr("This key is part of the registry's own layout and cannot be deleted."),
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(i18n::tr("OK"), "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -1325,22 +1337,26 @@ impl App {
                 return;
             }
         }
-        let text = "Are you sure you want to permanently delete this key and all of its subkeys?";
+        let text = i18n::tr("Are you sure you want to permanently delete this key and all of its subkeys?");
         let is_red = r.map(Rule::is_red).unwrap_or(false);
         if is_red {
             if !self.ask_red(title, r.unwrap(), key_name, Some(path), None, Some(text), None) {
                 return;
             }
         } else {
-            let detail = r.map(Rule::text).unwrap_or_else(|| {
-                "Export saves the key to a file first; File > Import puts it back.".into()
+            let detail = r.map(i18n::rule_text_tr).unwrap_or_else(|| {
+                i18n::tr("Export saves the key to a file first; File > Import puts it back.").into()
             });
             loop {
                 let ans = self.msg(
                     title,
                     text,
                     MsgKind::Warning,
-                    &[("Export first...", "export"), ("Yes", "yes"), ("No", "no")],
+                    &[
+                        (i18n::tr("Export first..."), "export"),
+                        (i18n::tr("Yes"), "yes"),
+                        (i18n::tr("No"), "no"),
+                    ],
                     Some(&detail),
                     Some("no"),
                     None,
@@ -1356,7 +1372,7 @@ impl App {
             }
         }
         if let Err(e) = self.reg.delete_key(path, is_red) {
-            self.show_reg_error("Error Deleting Key", e);
+            self.show_reg_error(i18n::tr("Error Deleting Key"), e);
         }
         let parent = path[..path.len() - 1].to_vec();
         self.reg.refresh();
@@ -1430,10 +1446,10 @@ impl App {
         match hit {
             None => {
                 self.msg(
-                    TITLE,
-                    "Finished searching through the registry.",
+                    i18n::tr(TITLE),
+                    i18n::tr("Finished searching through the registry."),
                     MsgKind::Info,
-                    &[("OK", "ok")],
+                    &[(i18n::tr("OK"), "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1458,7 +1474,7 @@ impl App {
     }
 
     fn action_undo(&mut self) {
-        let title = "Undo Last Change";
+        let title = i18n::tr("Undo Last Change");
         let (entry, ops, changed) = match self.reg.undo_plan(None) {
             Ok(v) => v,
             Err(e) => {
@@ -1470,12 +1486,9 @@ impl App {
             if let Some(bad) = registry::journal_incomplete_entry() {
                 self.msg(
                     title,
-                    &format!(
-                        "Cannot undo an earlier change because change #{} ({}) did not finish cleanly.",
-                        bad.id, bad.what
-                    ),
+                    &i18n::format_incomplete_undo(bad.id, &bad.what),
                     MsgKind::Warning,
-                    &[("OK", "ok")],
+                    &[(i18n::tr("OK"), "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1483,9 +1496,9 @@ impl App {
             } else {
                 self.msg(
                     title,
-                    "There is no change to undo.",
+                    i18n::tr("There is no change to undo."),
                     MsgKind::Info,
-                    &[("OK", "ok")],
+                    &[(i18n::tr("OK"), "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1504,23 +1517,8 @@ impl App {
                 }
             })
             .unwrap_or_default();
-        let text = format!(
-            "Undo \"{}\" of {} ({})?",
-            entry.what, first_target, entry.time
-        );
-        let n = entry.rows.len();
-        let mut detail = format!(
-            "{n} value{} go{} back to what {} before.",
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "es" } else { "" },
-            if n == 1 { "it was" } else { "they were" }
-        );
-        if !changed.is_empty() {
-            detail.push_str(&format!(
-                "\n\n{} of them changed again since (by another program or later edit): undo puts the old value back anyway.",
-                changed.len()
-            ));
-        }
+        let text = i18n::format_undo_question(&entry.what, &first_target, &entry.time);
+        let detail = i18n::format_undo_detail(entry.rows.len(), changed.len());
         let red = guards::worst(ops.iter().map(|(p, n, _)| self.reg.guard_value(p, n)));
         let is_red = red.map(Rule::is_red).unwrap_or(false);
         if is_red {
@@ -1530,7 +1528,7 @@ impl App {
                 .find(|(p, n, _)| self.reg.guard_value(p, n) == Some(r))
                 .map(|(p, n, _)| (p.clone(), n.clone()))
                 .unwrap_or_else(|| (Vec::new(), String::new()));
-            let red_text = format!("{text} It changes a protected setting.");
+            let red_text = i18n::format_undo_protected_suffix(&text);
             if !self.ask_red(title, r, &rn, Some(&rp), None, Some(&red_text), Some(&detail)) {
                 return;
             }
@@ -1539,7 +1537,7 @@ impl App {
                 title,
                 &text,
                 MsgKind::Question,
-                &[("Yes", "yes"), ("No", "no")],
+                &[(i18n::tr("Yes"), "yes"), (i18n::tr("No"), "no")],
                 Some(&detail),
                 Some("no"),
                 None,
@@ -1629,7 +1627,13 @@ impl App {
                 wm_icon: &self.wm_icon,
                 on_parent_expose: &mut on_expose,
             };
-            show_prompt_dialog(&mut ctx, "Export Registry File", "Export to file:", &def_path, "Save")
+            show_prompt_dialog(
+                &mut ctx,
+                i18n::tr("Export Registry File"),
+                i18n::tr("Export to file:"),
+                &def_path,
+                i18n::tr("Save"),
+            )
         };
         self.repaint();
         let Some(dest) = dest else {
@@ -1644,10 +1648,10 @@ impl App {
             }
             Err(e) => {
                 self.msg(
-                    "Export Registry File",
-                    &format!("Cannot export to {dest}: {e}"),
+                    i18n::tr("Export Registry File"),
+                    &i18n::format_cannot_export(&dest, &e.to_string()),
                     MsgKind::Error,
-                    &[("OK", "ok")],
+                    &[(i18n::tr("OK"), "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1683,20 +1687,28 @@ impl App {
                 wm_icon: &self.wm_icon,
                 on_parent_expose: &mut on_expose,
             };
-            show_prompt_dialog(&mut ctx, "Import Registry File", "Import from file:", &def_path, "Open")
+            show_prompt_dialog(
+                &mut ctx,
+                i18n::tr("Import Registry File"),
+                i18n::tr("Import from file:"),
+                &def_path,
+                i18n::tr("Open"),
+            )
         };
         self.repaint();
         let Some(src) = src else {
             return;
         };
-        let raw = match fs::read_to_string(&src) {
+        let title_main = i18n::tr(TITLE);
+        let ok_lbl = i18n::tr("OK");
+        let raw = match registry::read_import_file(Path::new(&src)) {
             Ok(s) => s,
             Err(e) => {
                 self.msg(
-                    TITLE,
-                    &format!("Cannot import {src}: {e}"),
+                    title_main,
+                    &i18n::format_cannot_import_err(&src, &e.to_string()),
                     MsgKind::Error,
-                    &[("OK", "ok")],
+                    &[(ok_lbl, "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1708,10 +1720,10 @@ impl App {
             Ok(v) => v,
             Err(e) => {
                 self.msg(
-                    TITLE,
-                    &format!("Cannot import {src}: {e}"),
+                    title_main,
+                    &i18n::format_cannot_import_err(&src, &e.to_string()),
                     MsgKind::Error,
-                    &[("OK", "ok")],
+                    &[(ok_lbl, "ok")],
                     None,
                     Some("ok"),
                     None,
@@ -1722,10 +1734,10 @@ impl App {
         if !problems.is_empty() {
             let det = problems.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
             self.msg(
-                TITLE,
-                &format!("Cannot import {src}: the file has errors."),
+                title_main,
+                &i18n::format_import_has_errors(&src),
                 MsgKind::Error,
-                &[("OK", "ok")],
+                &[(ok_lbl, "ok")],
                 Some(&det),
                 Some("ok"),
                 None,
@@ -1734,10 +1746,10 @@ impl App {
         }
         if ops.is_empty() {
             self.msg(
-                TITLE,
-                &format!("{src} holds nothing that differs from the registry: nothing to import."),
+                title_main,
+                &i18n::format_import_nothing_new(&src),
                 MsgKind::Info,
-                &[("OK", "ok")],
+                &[(ok_lbl, "ok")],
                 None,
                 Some("ok"),
                 None,
@@ -1745,12 +1757,13 @@ impl App {
             return;
         }
         if let Some(why) = self.reg.import_blocked_reason(&ops) {
+            let why_tr = i18n::tr_dyn_or(&why).into_owned();
             self.msg(
-                TITLE,
-                &format!("Cannot import {src}: every key it changes is read-only here. Nothing was written."),
+                title_main,
+                &i18n::format_import_all_readonly(&src),
                 MsgKind::Warning,
-                &[("OK", "ok")],
-                Some(&why),
+                &[(ok_lbl, "ok")],
+                Some(&why_tr),
                 Some("ok"),
                 None,
             );
@@ -1759,14 +1772,15 @@ impl App {
         let mut preview_rows = Vec::with_capacity(ops.len());
         for (p, n, v) in &ops {
             let old = self.reg.get(p, n);
+            let mut is_protected = false;
             let note = if self.reg.readonly_reason(p).is_some() {
-                "read-only".into()
+                i18n::tr("read-only").into()
             } else if let Some(r) = self.reg.guard_value(p, n) {
                 if r.is_red() {
-                    "PROTECTED (red warning)".into()
+                    is_protected = true;
+                    i18n::tr("PROTECTED (red warning)").into()
                 } else {
-                    let short: String = r.reason.chars().take(60).collect();
-                    format!("careful: {short}")
+                    i18n::format_import_preview_note_careful(r.reason)
                 }
             } else {
                 String::new()
@@ -1778,8 +1792,9 @@ impl App {
                 new: v
                     .as_ref()
                     .map(Val::to_text)
-                    .unwrap_or_else(|| "(delete)".into()),
+                    .unwrap_or_else(|| i18n::tr("(delete)").into()),
                 note,
+                is_protected,
             });
         }
         let base = Path::new(&src)
@@ -1820,12 +1835,13 @@ impl App {
         let warns = match self.reg.check(&ops) {
             Ok(w) => w,
             Err(e) => {
+                let e_tr = i18n::tr_dyn_or(&e.to_string()).into_owned();
                 self.msg(
-                    TITLE,
-                    &format!("Cannot import {src}: nothing was written to the registry."),
+                    title_main,
+                    &i18n::format_import_nothing_written(&src),
                     MsgKind::Error,
-                    &[("OK", "ok")],
-                    Some(&e.to_string()),
+                    &[(ok_lbl, "ok")],
+                    Some(&e_tr),
                     Some("ok"),
                     None,
                 );
@@ -1853,20 +1869,16 @@ impl App {
             } else {
                 None
             };
-            let txt = format!(
-                "{base} changes {} protected setting{} of this PC. Are you sure you want to import it?",
-                touched.len(),
-                if touched.len() == 1 { "" } else { "s" }
-            );
+            let txt = i18n::format_import_protected_prompt(base, touched.len());
             let extra = warns
                 .iter()
                 .skip(1)
                 .take(2)
-                .map(|w| w.text())
+                .map(|w| i18n::rule_text_tr(w))
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if !self.ask_red(
-                TITLE,
+                title_main,
                 first_red,
                 base,
                 export_p,
@@ -1880,15 +1892,15 @@ impl App {
             let det = warns
                 .iter()
                 .take(3)
-                .map(|w| w.text())
+                .map(|w| i18n::rule_text_tr(w))
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if self
                 .msg(
-                    TITLE,
-                    "The file changes careful keys: are you sure?",
+                    title_main,
+                    i18n::tr("The file changes careful keys: are you sure?"),
                     MsgKind::Warning,
-                    &[("Yes", "yes"), ("No", "no")],
+                    &[(i18n::tr("Yes"), "yes"), (i18n::tr("No"), "no")],
                     Some(&det),
                     Some("no"),
                     None,
@@ -1903,17 +1915,17 @@ impl App {
             Ok(_) => {
                 self.action_refresh(None);
                 self.msg(
-                    TITLE,
-                    &format!("Keys and values contained in {src} have been successfully added to the registry."),
+                    title_main,
+                    &i18n::format_import_success(&src),
                     MsgKind::Info,
-                    &[("OK", "ok")],
+                    &[(ok_lbl, "ok")],
                     None,
                     Some("ok"),
                     None,
                 );
             }
             Err(e) => {
-                self.show_reg_error(TITLE, e);
+                self.show_reg_error(title_main, e);
                 self.action_refresh(None);
             }
         }
@@ -1949,7 +1961,13 @@ impl App {
                 wm_icon: &self.wm_icon,
                 on_parent_expose: &mut on_expose,
             };
-            show_prompt_dialog(&mut ctx, "Add to Favorites", "Favorite name:", &default_name, "OK")
+            show_prompt_dialog(
+                &mut ctx,
+                i18n::tr("Add to Favorites"),
+                i18n::tr("Favorite name:"),
+                &default_name,
+                i18n::tr("OK"),
+            )
         };
         self.repaint();
         if let Some(name) = chosen {
@@ -2012,11 +2030,14 @@ impl App {
             let _ = surf_ref.present(conn_ref, win, gc, depth);
             let _ = conn_ref.flush();
         };
-        let footer = self
+        let ro_footer = self
             .reg
             .readonly
             .as_deref()
-            .unwrap_or("NFUA OS Desktop Shell");
+            .map(|s| i18n::tr_dyn_or(s).into_owned());
+        let footer = ro_footer
+            .as_deref()
+            .unwrap_or_else(|| i18n::tr("NFUA OS Desktop Shell"));
         common_dialogs::show_about_dialog(
             &self.conn,
             self.screen_num,
@@ -2025,22 +2046,22 @@ impl App {
             self.scale,
             self.pal.light,
             &AboutInfo {
-                app_name: TITLE,
+                app_name: i18n::tr(TITLE),
                 version: "1.0.0",
-                summary: "Browse and edit desktop settings stores in a unified key and value tree.",
+                summary: i18n::tr("Browse and edit desktop settings stores in a unified key and value tree."),
                 bullets: &[
-                    "Edit NFUA OS settings files, dconf user keys, and live app options under HKEY_CURRENT_USER.",
-                    "View package defaults under HKEY_LOCAL_MACHINE (read-only).",
-                    "Import and export .reg files, save Favorites, and search keys, values, or data.",
-                    "Saves changes to an undo journal first (Edit > Changes) and warns before modifying protected keys.",
+                    i18n::tr("Edit NFUA OS settings files, dconf user keys, and live app options under HKEY_CURRENT_USER."),
+                    i18n::tr("View package defaults under HKEY_LOCAL_MACHINE (read-only)."),
+                    i18n::tr("Import and export .reg files, save Favorites, and search keys, values, or data."),
+                    i18n::tr("Saves changes to an undo journal first (Edit > Changes) and warns before modifying protected keys."),
                 ],
                 shortcuts: &[
-                    ("Ctrl+F", "Find keys, values, or data"),
-                    ("F3", "Find next match"),
-                    ("F2", "Rename selected key or value"),
-                    ("Del", "Delete selected key or value"),
-                    ("Ctrl+Z", "Undo last change"),
-                    ("F5", "Refresh tree and values"),
+                    ("Ctrl+F", i18n::tr("Find keys, values, or data")),
+                    ("F3", i18n::tr("Find next match")),
+                    ("F2", i18n::tr("Rename selected key or value")),
+                    ("Del", i18n::tr("Delete selected key or value")),
+                    ("Ctrl+Z", i18n::tr("Undo last change")),
+                    ("F5", i18n::tr("Refresh tree and values")),
                 ],
                 footer,
             },
@@ -2056,16 +2077,16 @@ impl App {
         let ro = path.is_empty() || self.reg.readonly_reason(path).is_some();
         let can_new_key = !ro;
         let mut items = vec![
-            MenuItem::action("new_key", "Key").with_enabled(can_new_key),
+            MenuItem::action("new_key", i18n::tr("Key")).with_enabled(can_new_key),
             MenuItem::Separator,
         ];
         for spec in NEW_KINDS {
             items.push(
-                MenuItem::action(format!("new_{}", spec.kind), spec.label)
+                MenuItem::action(format!("new_{}", spec.kind), i18n::tr(spec.label))
                     .with_enabled(!ro && spec.sig.is_some()),
             );
         }
-        MenuItem::submenu("New", items)
+        MenuItem::submenu(i18n::tr("New"), items)
     }
 
     fn build_menubar_items(&self, idx: usize) -> Vec<MenuItem> {
@@ -2076,60 +2097,60 @@ impl App {
 
         match idx {
             0 => vec![
-                MenuItem::action("import", "Import..."),
-                MenuItem::action("export", "Export..."),
+                MenuItem::action("import", i18n::tr("Import...")),
+                MenuItem::action("export", i18n::tr("Export...")),
                 MenuItem::Separator,
-                MenuItem::action("loadhive", "Load Hive...").with_enabled(false),
-                MenuItem::action("unloadhive", "Unload Hive...").with_enabled(false),
+                MenuItem::action("loadhive", i18n::tr("Load Hive...")).with_enabled(false),
+                MenuItem::action("unloadhive", i18n::tr("Unload Hive...")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("connect", "Connect Network Registry...").with_enabled(false),
-                MenuItem::action("disconnect", "Disconnect Network Registry...").with_enabled(false),
+                MenuItem::action("connect", i18n::tr("Connect Network Registry...")).with_enabled(false),
+                MenuItem::action("disconnect", i18n::tr("Disconnect Network Registry...")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("print", "Print...")
+                MenuItem::action("print", i18n::tr("Print..."))
                     .with_shortcut("Ctrl+P")
                     .with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("exit", "Exit"),
+                MenuItem::action("exit", i18n::tr("Exit")),
             ],
             1 => vec![
-                MenuItem::action("modify", "Modify...")
+                MenuItem::action("modify", i18n::tr("Modify..."))
                     .with_enabled(on_vals && names.len() == 1 && !ro),
-                MenuItem::action("modifybin", "Modify Binary Data...").with_enabled(false),
+                MenuItem::action("modifybin", i18n::tr("Modify Binary Data...")).with_enabled(false),
                 MenuItem::Separator,
                 self.build_new_submenu(),
                 MenuItem::Separator,
-                MenuItem::action("permissions", "Permissions...").with_enabled(false),
+                MenuItem::action("permissions", i18n::tr("Permissions...")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("delete", "Delete")
+                MenuItem::action("delete", i18n::tr("Delete"))
                     .with_shortcut("Del")
                     .with_enabled(!ro && ((on_vals && !names.is_empty()) || (!on_vals && path.len() > 3))),
-                MenuItem::action("rename", "Rename")
+                MenuItem::action("rename", i18n::tr("Rename"))
                     .with_shortcut("F2")
                     .with_enabled(!ro && ((on_vals && names.len() == 1) || (!on_vals && path.len() > 3))),
                 MenuItem::Separator,
-                MenuItem::action("copyname", "Copy Key Name"),
+                MenuItem::action("copyname", i18n::tr("Copy Key Name")),
                 MenuItem::Separator,
-                MenuItem::action("find", "Find...").with_shortcut("Ctrl+F"),
-                MenuItem::action("findnext", "Find Next").with_shortcut("F3"),
+                MenuItem::action("find", i18n::tr("Find...")).with_shortcut("Ctrl+F"),
+                MenuItem::action("findnext", i18n::tr("Find Next")).with_shortcut("F3"),
                 MenuItem::Separator,
-                MenuItem::action("undo", "Undo Last Change")
+                MenuItem::action("undo", i18n::tr("Undo Last Change"))
                     .with_shortcut("Ctrl+Z")
                     .with_enabled(
                         self.reg.readonly.is_none() && registry::journal_last_undoable().is_some(),
                     ),
-                MenuItem::action("changes", "Changes..."),
+                MenuItem::action("changes", i18n::tr("Changes...")),
             ],
             2 => vec![
-                MenuItem::action("toggle_status", "Status Bar").with_mark(
+                MenuItem::action("toggle_status", i18n::tr("Status Bar")).with_mark(
                     if self.ui.show_status_bar {
                         MenuMark::Check
                     } else {
                         MenuMark::None
                     },
                 ),
-                MenuItem::action("split", "Split"),
+                MenuItem::action("split", i18n::tr("Split")),
                 MenuItem::Separator,
-                MenuItem::action("toggle_address", "Address Bar").with_mark(
+                MenuItem::action("toggle_address", i18n::tr("Address Bar")).with_mark(
                     if self.ui.show_address_bar {
                         MenuMark::Check
                     } else {
@@ -2137,13 +2158,13 @@ impl App {
                     },
                 ),
                 MenuItem::Separator,
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
             ],
             3 => {
                 let mut items = vec![
-                    MenuItem::action("add_fav", "Add to Favorites...")
+                    MenuItem::action("add_fav", i18n::tr("Add to Favorites..."))
                         .with_enabled(!self.ui.selected_path.is_empty()),
-                    MenuItem::action("remove_fav", "Remove Favorite...")
+                    MenuItem::action("remove_fav", i18n::tr("Remove Favorite..."))
                         .with_enabled(!self.ui.favorites.is_empty()),
                 ];
                 if !self.ui.favorites.is_empty() {
@@ -2157,9 +2178,9 @@ impl App {
                 items
             }
             4 => vec![
-                MenuItem::action("helptopics", "Help Topics").with_enabled(false),
+                MenuItem::action("helptopics", i18n::tr("Help Topics")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("about", "About Registry Editor"),
+                MenuItem::action("about", i18n::tr("About Registry Editor")),
             ],
             _ => Vec::new(),
         }
@@ -2231,23 +2252,23 @@ impl App {
         let items = vec![
             MenuItem::action(
                 if is_exp { "collapse" } else { "expand" },
-                if is_exp { "Collapse" } else { "Expand" },
+                if is_exp { i18n::tr("Collapse") } else { i18n::tr("Expand") },
             ),
             self.build_new_submenu(),
             MenuItem::Separator,
-            MenuItem::action("find", "Find...").with_shortcut("Ctrl+F"),
+            MenuItem::action("find", i18n::tr("Find...")).with_shortcut("Ctrl+F"),
             MenuItem::Separator,
-            MenuItem::action("delete", "Delete")
+            MenuItem::action("delete", i18n::tr("Delete"))
                 .with_shortcut("Del")
                 .with_enabled(!ro && path.len() > 3),
-            MenuItem::action("rename", "Rename")
+            MenuItem::action("rename", i18n::tr("Rename"))
                 .with_shortcut("F2")
                 .with_enabled(!ro && path.len() > 3),
             MenuItem::Separator,
-            MenuItem::action("export", "Export"),
-            MenuItem::action("permissions", "Permissions...").with_enabled(false),
+            MenuItem::action("export", i18n::tr("Export")),
+            MenuItem::action("permissions", i18n::tr("Permissions...")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("copyname", "Copy Key Name"),
+            MenuItem::action("copyname", i18n::tr("Copy Key Name")),
         ];
         let surf_ref = &self.surf;
         let conn_ref = &self.conn;
@@ -2283,14 +2304,14 @@ impl App {
         let names = self.ui.selected_value_names();
         let items = if on_item {
             vec![
-                MenuItem::action("modify", "Modify...")
+                MenuItem::action("modify", i18n::tr("Modify..."))
                     .with_enabled(names.len() == 1 && !ro),
-                MenuItem::action("modifybin", "Modify Binary Data...").with_enabled(false),
+                MenuItem::action("modifybin", i18n::tr("Modify Binary Data...")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("delete", "Delete")
+                MenuItem::action("delete", i18n::tr("Delete"))
                     .with_shortcut("Del")
                     .with_enabled(!ro && !names.is_empty()),
-                MenuItem::action("rename", "Rename")
+                MenuItem::action("rename", i18n::tr("Rename"))
                     .with_shortcut("F2")
                     .with_enabled(!ro && names.len() == 1),
             ]
@@ -2657,7 +2678,7 @@ impl App {
     fn handle_motion(&mut self, x: i32, y: i32) {
         match self.ui.drag {
             DragMode::Splitter => {
-                let logical = (x as f32 / self.scale).round() as i32;
+                let logical = ((x - self.layout.tree_rect.0) as f32 / self.scale).round() as i32;
                 let max_l = ((self.width as f32 / self.scale).round() as i32 - 160).max(120);
                 self.ui.splitter_logical = logical.clamp(100, max_l);
                 self.repaint();
@@ -3059,9 +3080,7 @@ impl App {
                     Event::KeyPress(k) if k.event == self.win => {
                         self.handle_key_press(k.detail, k.state);
                     }
-                    Event::Unknown(ref raw)
-                        if self.xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                    {
+                    ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, self.xkb_event) => {
                         // A layout was added or removed: read the keyboard map again.
                         self.pkeys = PhysicalKeys::from_connection(&self.conn);
                         load_text_keymap(&self.conn);
@@ -3133,10 +3152,20 @@ impl App {
                 }
             }
 
-            // Live theme / font smoothing watcher (every 250ms)
+            // Live theme / modern_colors / ui_style / font smoothing / locale watcher (every 250ms)
             if last_theme_check.elapsed() >= Duration::from_millis(IDLE_TICK_MS as u64) {
                 last_theme_check = Instant::now();
-                if self.theme_cache.refresh() {
+                let next_sig = config::signature(&theme::theme_file());
+                let file_changed = next_sig != self.theme_sig;
+                self.theme_sig = next_sig;
+                let next_locale_sig = config::signature(&nfua_common_rs::i18n::locale_file());
+                let locale_changed = next_locale_sig != self.locale_sig;
+                self.locale_sig = next_locale_sig;
+                if locale_changed {
+                    i18n::reload();
+                    self.update_title();
+                }
+                if self.theme_cache.refresh() || file_changed || locale_changed {
                     self.pal = Palette::from_theme(self.theme_cache.snapshot(), self.theme_override);
                     self.text.reload_smoothing();
                     self.repaint();
@@ -3197,11 +3226,13 @@ impl App {
 // ====================================================================== Entry point
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     configure_glibc_allocator();
+    i18n::reload();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if matches!(args.first().map(String::as_str), Some("--help" | "-h" | "/?")) {
@@ -3389,17 +3420,21 @@ mod tests {
 
     #[test]
     fn test_palette_dark_and_light_contrast() {
-        let snap = theme::ThemeSnapshot {
-            apps_mode: theme::ThemeMode::Dark,
-            shell_mode: theme::ThemeMode::Dark,
-            accent: "#0078d7".into(),
-            font_smoothing: theme::FontSmoothing::Off,
-        };
-        let dark = Palette::from_theme(&snap, Some(false));
-        let light = Palette::from_theme(&snap, Some(true));
+        let dark = Palette::for_palette_style(
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            false,
+            "#0078d7",
+            false,
+        );
+        let light = Palette::for_palette_style(
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+            false,
+        );
         assert!(!dark.light);
         assert!(light.light);
-        assert_eq!(dark.tree, (0x19, 0x19, 0x19));
+        assert_eq!(dark.tree, (0x12, 0x15, 0x1c));
         assert_eq!(light.tree, (0xff, 0xff, 0xff));
         assert_eq!(dark.danger_band, (0xc4, 0x2b, 0x1c));
         assert_eq!(light.danger_band, (0xc4, 0x2b, 0x1c));

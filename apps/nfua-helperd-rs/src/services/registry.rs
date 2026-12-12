@@ -2,15 +2,16 @@
 //! idle exit that D-Bus activation expects.
 
 use super::{
-    accounts, chargelimit, cleanup, devmgr, diskmgmt, firewall, gpu, hwsetup, install, locale, restore, sharing,
-    sysprop, Access, Bus, Event, Info, Reply, Service,
+    accounts, chargelimit, cleanup, devmgr, diskmgmt, firewall, gpu, hwsetup, install, locale, memory, restore,
+    sharing, sysprop, Access, Bus, Event, Info, Reply, Service,
 };
 use crate::error::{HelperError, Kind};
-use crate::polkit::{authorize, identify, AuditLog, Authority, AutomationGate, BusAuthority, Gate};
+use crate::polkit::{authorize_with_details, build_details, identify, AuditLog, Authority, AutomationGate, BusAuthority, Gate};
 use crate::runner::{Runner, SystemRunner};
 use crate::Config;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,6 +26,9 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 /// Requests handled at the same time, overall and per caller (each may wait for a prompt).
 const MAX_CALLS: usize = 32;
 const MAX_CALLS_PER_SENDER: usize = 4;
+/// `Access::Probe` calls per service, all callers together, in `PROBE_WINDOW`.
+const PROBE_MAX: usize = 20;
+const PROBE_WINDOW: Duration = Duration::from_secs(10);
 
 /// In the order of `docs/MIGRATION-MAP.md`.
 pub const SERVICES: &[&Info] = &[
@@ -41,6 +45,7 @@ pub const SERVICES: &[&Info] = &[
     &gpu::INFO,
     &chargelimit::INFO,
     &locale::INFO,
+    &memory::INFO,
 ];
 
 /// Build one service by its key, or `all` of them.
@@ -64,6 +69,7 @@ pub fn create(which: &str, cfg: &Config, runner: Arc<dyn Runner>) -> Option<Vec<
                 "gpu" => Arc::new(gpu::Gpu::new(c, r)),
                 "chargelimit" => Arc::new(chargelimit::ChargeLimit::new(c, r)),
                 "locale" => Arc::new(locale::Locale::new(c, r)),
+                "memory" => Arc::new(memory::Memory::new(c)),
                 _ => return None,
             })
         })
@@ -113,12 +119,15 @@ struct Entry {
     audit: AuditLog,
     /// One change at a time per service. Not held while a password prompt is open.
     lock: Mutex<()>,
+    /// Shared budget of the `Access::Probe` queries of this service.
+    probe: super::RateLimit,
 }
 
 pub struct Dispatcher {
     entries: Vec<Entry>,
     authority: Arc<dyn Authority>,
     gate: Arc<dyn Gate>,
+    proc_dir: PathBuf,
 }
 
 impl Dispatcher {
@@ -134,9 +143,10 @@ impl Dispatcher {
                 audit: AuditLog::new(&cfg.state_dir(service.info().state_dir)),
                 service,
                 lock: Mutex::new(()),
+                probe: super::RateLimit::new(PROBE_MAX, PROBE_WINDOW),
             })
             .collect();
-        Self { entries, authority, gate }
+        Self { entries, authority, gate, proc_dir: cfg.path("/proc") }
     }
 
     pub fn infos(&self) -> impl Iterator<Item = &'static Info> + '_ {
@@ -196,7 +206,8 @@ impl Dispatcher {
         let log = |event: &str, action: &str, detail: &str| {
             entry.audit.write(event, &caller, name, action, &prepared.request, detail)
         };
-        let ask = |action: &str| authorize(&*self.authority, &caller.sender, action, true);
+        let details = build_details(&self.proc_dir, &caller, &[("nfua.method", name)]);
+        let ask = |action: &str| authorize_with_details(&*self.authority, &caller.sender, action, true, &details);
         // Both are refusals; they stand whether or not they can be recorded.
         let denied = |action: &str, e: HelperError| {
             let _ = log("denied", action, &e.to_string());
@@ -207,9 +218,23 @@ impl Dispatcher {
                 let reply = (prepared.run)(&caller).map_err(helper)?;
                 return Ok(Done { reply, changed: None });
             }
+            Access::Probe(action) => {
+                // Polkit first, so callers that may not ask never use up the budget of those who may.
+                if let Some(action) = action {
+                    authorize_with_details(&*self.authority, &caller.sender, action, false, &details).map_err(helper)?;
+                }
+                entry.probe.check(name).map_err(helper)?;
+                let reply = (prepared.run)(&caller).map_err(helper)?;
+                return Ok(Done { reply, changed: None });
+            }
             Access::Read(action) => {
-                authorize(&*self.authority, &caller.sender, action, false).map_err(helper)?;
+                authorize_with_details(&*self.authority, &caller.sender, action, false, &details).map_err(helper)?;
                 let _one = entry.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let reply = (prepared.run)(&caller).map_err(helper)?;
+                return Ok(Done { reply, changed: None });
+            }
+            Access::Watch(action) => {
+                authorize_with_details(&*self.authority, &caller.sender, action, false, &details).map_err(helper)?;
                 let reply = (prepared.run)(&caller).map_err(helper)?;
                 return Ok(Done { reply, changed: None });
             }
@@ -359,6 +384,8 @@ fn answer(conn: &Connection, msg: &Message, result: Result<Done, CallError>) {
                 Reply::Empty => conn.reply(&h, &()),
                 Reply::Text(s) => conn.reply(&h, s),
                 Reply::Bool(b) => conn.reply(&h, b),
+                Reply::U32(n) => conn.reply(&h, n),
+                Reply::U64(n) => conn.reply(&h, n),
                 Reply::Property(v) => conn.reply(&h, &ZValue::from(*v)),
                 Reply::Properties(all) => {
                     let map: HashMap<&str, ZValue<'_>> = all.iter().map(|(k, v)| (*k, ZValue::from(*v))).collect();
@@ -393,8 +420,12 @@ impl Bus for Line {
             Event::Step { token, phase, package, percent, text } => {
                 c.emit_signal(to, info.path, info.iface, "Step", &(token, phase, package, percent, cut(text, 300)))
             }
-            Event::Question { token, qid, questions } => {
-                c.emit_signal(to, info.path, info.iface, "Question", &(token, qid, questions))
+            Event::Transfer { token, data } => {
+                c.emit_signal(to, info.path, info.iface, "Transfer", &(token, cut(data, 8000)))
+            }
+            Event::Question { destination, token, qid, questions } => {
+                let dest = destination.filter(|s| s.starts_with(':'));
+                c.emit_signal(dest, info.path, info.iface, "Question", &(token, qid, questions))
             }
         };
     }
@@ -412,6 +443,23 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+
+struct InFlight {
+    running: Arc<Mutex<HashMap<String, usize>>>,
+    sender: String,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut map = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.sender) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.sender);
+            }
+        }
+    }
 }
 
 /// Answer requests until nothing was asked for `idle`, or the connection ends.
@@ -484,18 +532,24 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
                     }
                     *own += 1;
                 }
-                let (conn, disp, running) = (conn.clone(), disp.clone(), running.clone());
-                std::thread::spawn(move || {
-                    let result = disp.handle(&msg);
-                    answer(&conn, &msg, result);
-                    let mut map = running.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(n) = map.get_mut(&sender) {
-                        *n -= 1;
-                        if *n == 0 {
-                            map.remove(&sender);
-                        }
-                    }
-                });
+                let guard = InFlight { running: running.clone(), sender };
+                let (w_conn, w_disp, w_msg) = (conn.clone(), disp.clone(), msg.clone());
+                if std::thread::Builder::new()
+                    .spawn(move || {
+                        let _guard = guard;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            w_disp.handle(&w_msg)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(CallError::Bus("Failed", "internal helper error".into()))
+                        });
+                        answer(&w_conn, &w_msg, result);
+                    })
+                    .is_err()
+                {
+                    let e = CallError::Bus("LimitsExceeded", "worker thread unavailable".into());
+                    answer(conn, &msg, Err(e));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if count(&running) > 0 || disp.busy() {
@@ -524,6 +578,8 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
 pub fn run_system(which: &str, cfg: Config) -> Result<(), String> {
     let services = create(which, &cfg, Arc::new(SystemRunner))
         .ok_or_else(|| format!("unknown service {which:?}"))?;
+    // SAFETY: `on_signal` is an `extern "C"` handler that only stores to an atomic, which is
+    // async-signal-safe.
     unsafe {
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, handler);
@@ -564,6 +620,19 @@ mod tests {
         ("firewall", "GetVpnKillSwitch", "", "s"),
         ("firewall", "RestoreDefaults", "", "s"),
         ("firewall", "ImportPolicy", "s", "s"),
+        ("firewall", "GetAppGuard", "", "s"),
+        ("firewall", "ListAppRules", "", "s"),
+        ("firewall", "IdentifyProgram", "s", "s"),
+        ("firewall", "MonitorOpen", "a{sv}", "s"),
+        ("firewall", "MonitorPoll", "st", "s"),
+        ("firewall", "MonitorClose", "s", ""),
+        ("firewall", "SetAppVerdict", "ssa{sv}", "s"),
+        ("firewall", "AddAppNetRule", "sa{sv}", "s"),
+        ("firewall", "CloseConnections", "a(tts)", "u"),
+        ("firewall", "SetAppGuardOptions", "a{sv}", "t"),
+        ("firewall", "ConfirmGeneration", "t", ""),
+        ("firewall", "UndoAppGuard", "", "t"),
+        ("firewall", "ListAppGuardHistory", "", "s"),
         ("sysprop", "GetBootEntries", "", "s"),
         ("sysprop", "PreviewBootSettings", "a{sv}", "s"),
         ("sysprop", "SetBootSettings", "a{sv}", "s"),
@@ -623,10 +692,22 @@ mod tests {
         ("hwsetup", "SetRegdomain", "s", "s"),
         ("gpu", "GetInfo", "", "s"),
         ("gpu", "SetPowerLimit", "u", "s"),
+        ("gpu", "SetClockPolicy", "suub", "s"),
+        ("gpu", "ApplyPowerPlan", "s", "s"),
+        ("gpu", "GetCpuClockInfo", "", "s"),
+        ("gpu", "SetCpuClockPolicy", "suussbb", "s"),
+        ("gpu", "ApplyCpuPowerPlan", "s", "s"),
         ("chargelimit", "GetInfo", "", "s"),
         ("chargelimit", "SetChargeLimit", "u", "s"),
+        ("chargelimit", "GetLaptopInfo", "", "s"),
+        ("chargelimit", "SetCpuPowerUnlock", "b", "s"),
+        ("chargelimit", "SetFanProfile", "s", "s"),
+        ("chargelimit", "SetIntelPsrFix", "b", "s"),
+        ("chargelimit", "SetLaptopExtra", "sb", "s"),
         ("locale", "GetInfo", "", "s"),
         ("locale", "AddLocale", "s", "s"),
+        ("memory", "GetInfo", "", "s"),
+        ("memory", "ReclaimMemory", "", "s"),
     ];
 
     #[test]
@@ -653,7 +734,7 @@ mod tests {
     fn all(r: &crate::testing::TempRoot, idle_runner: Arc<MockRunner>) -> Arc<Dispatcher> {
         let cfg = r.config();
         let services = create("all", &cfg, idle_runner).unwrap();
-        assert_eq!(services.len(), 13);
+        assert_eq!(services.len(), 14);
         let auth = Arc::new(MockAuthority::answering(Ok(Verdict::Authorized)));
         Arc::new(Dispatcher::new(&cfg, services, auth, Arc::new(OpenGate)))
     }
@@ -733,7 +814,7 @@ mod tests {
         for signal in ["Question", "Progress", "Output", "Step"] {
             assert!(x.contains(&format!("<signal name=\"{signal}\">")), "{signal}");
         }
-        for quiet in [&hwsetup::INFO, &gpu::INFO, &chargelimit::INFO, &locale::INFO] {
+        for quiet in [&hwsetup::INFO, &gpu::INFO, &chargelimit::INFO, &locale::INFO, &memory::INFO] {
             assert!(!introspect(SERVICES.iter().copied(), quiet.path).unwrap().contains("<signal"));
         }
         assert!(introspect(SERVICES.iter().copied(), "/").unwrap().contains("<node name=\"io\"/>"));
@@ -863,5 +944,181 @@ mod tests {
         );
         let ran = server.join().unwrap();
         assert!(ran >= Duration::from_secs(2) && ran < Duration::from_secs(60), "{ran:?}");
+    }
+
+    #[test]
+    fn dispatcher_forwards_caller_details_to_polkit_authority() {
+        let r = temp_root("reg-details");
+        // MockAuthority identifies ":1.5" as uid=1000, pid=50.
+        r.write(
+            "/proc/50/stat",
+            "50 (app) S 1 50 50 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 424242 0 0\n",
+        );
+        let run = MockRunner::new(|_, _| ok(""));
+        let svc = Arc::new(firewall::Firewall::new(r.config(), run));
+        let b = Bench::new(&r.config(), svc);
+        b.call("SetLogging", &("low",)).unwrap();
+        let det = b.auth.last_details.lock().unwrap().clone().expect("details passed to check_with_details");
+        assert_eq!(det.get("nfua.caller.uid").map(String::as_str), Some("1000"));
+        assert_eq!(det.get("nfua.caller.pid").map(String::as_str), Some("50"));
+        assert_eq!(det.get("nfua.caller.start_time").map(String::as_str), Some("424242"));
+        assert_eq!(det.get("nfua.method").map(String::as_str), Some("SetLogging"));
+    }
+
+    /// The open getters that make root read hardware or run programs: a flood from any caller is
+    /// cut short with `Busy` before anything runs, and the GPU query (nvidia-smi) needs polkit.
+    #[test]
+    fn root_probes_are_rate_limited_and_the_gpu_query_needs_polkit() {
+        let r = temp_root("reg-probe");
+        let make = |key: &str, run: &Arc<MockRunner>| create(key, &r.config(), run.clone()).unwrap().remove(0);
+        for (key, method) in [
+            ("gpu", "GetCpuClockInfo"),
+            ("chargelimit", "GetInfo"),
+            ("cleanup", "GetInfo"),
+            ("install", "GetInfo"),
+            ("hwsetup", "GetInfo"),
+            ("restore", "GetInfo"),
+        ] {
+            let run = MockRunner::new(|_, _| ok(""));
+            let b = Bench::new(&r.config(), make(key, &run));
+            let mut answered = 0;
+            for _ in 0..PROBE_MAX + 15 {
+                match b.call(method, &()) {
+                    Ok(_) => answered += 1,
+                    Err(e) => assert!(e.name().ends_with(".Error.Busy"), "{key}.{method}: {e:?}"),
+                }
+            }
+            assert_eq!(answered, PROBE_MAX, "{key}.{method}");
+            assert!(b.auth.asked.lock().unwrap().is_empty(), "{key}.{method} needs no polkit");
+        }
+        // Gpu1.GetInfo runs nvidia-smi as root: a caller polkit refuses never starts it.
+        for answer in [Ok(Verdict::Denied), Err("polkit is gone".to_string())] {
+            let run = MockRunner::new(|_, _| ok(""));
+            let b = Bench::with(&r.config(), make("gpu", &run), answer, Arc::new(OpenGate));
+            assert_eq!(b.error("GetInfo", &()), "NotAuthorized");
+            assert!(run.lines().is_empty(), "nothing ran: {:?}", run.lines());
+            assert_eq!(b.auth.asked.lock().unwrap()[0], ("io.github.nfuaos.gpu.apply-power-plan".to_string(), false));
+        }
+        // Refused callers never use up the budget of the active session.
+        let run = MockRunner::new(|_, _| ok(""));
+        let gpu = make("gpu", &run);
+        let auth = Arc::new(MockAuthority::answering(Ok(Verdict::Authorized)));
+        let d = Dispatcher::new(&r.config(), vec![gpu], auth, Arc::new(OpenGate));
+        assert!(d.entries[0].probe.check("x").is_ok());
+    }
+
+    /// Every service has a D-Bus activation file that names its bus name, the helper command and
+    /// a hardened systemd unit; the units run that same command.
+    #[test]
+    fn shipped_activation_files_point_at_the_hardened_units() {
+        macro_rules! bus_file {
+            ($iface:literal) => {
+                ($iface, include_str!(concat!("../../data/dbus/io.github.nfuaos.", $iface, ".service")))
+            };
+        }
+        let files: &[(&str, &str)] = &[
+            bus_file!("Accounts1"),
+            bus_file!("ChargeLimit1"),
+            bus_file!("Cleanup1"),
+            bus_file!("DevMgr1"),
+            bus_file!("DiskMgmt1"),
+            bus_file!("Firewall1"),
+            bus_file!("Gpu1"),
+            bus_file!("HwSetup1"),
+            bus_file!("Install1"),
+            bus_file!("Locale1"),
+            bus_file!("Restore1"),
+            bus_file!("Sharing1"),
+            bus_file!("SysProp1"),
+            ("Memory1", include_str!("../../data/memory/io.github.nfuaos.Memory1.service")),
+        ];
+        let system = include_str!("../../data/systemd/nfua-helperd@.service");
+        let pkg = include_str!("../../data/systemd/nfua-helperd-pkg@.service");
+        let exec = "ExecStart=/usr/libexec/nfua/nfua-helperd --service %i\n";
+        assert!(system.contains(exec) && pkg.contains(exec));
+        let line = |text: &str, key: &str| -> Option<String> {
+            text.lines().find_map(|l| l.strip_prefix(key).map(str::to_string))
+        };
+        // The narrow unit: an explicit capability list without the kernel-wide powers.
+        let caps = line(system, "CapabilityBoundingSet=").unwrap();
+        assert!(!caps.starts_with('~'));
+        for never in ["CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_BOOT", "CAP_SYS_TIME", "CAP_MKNOD", "CAP_NET_RAW", "CAP_MAC_ADMIN"] {
+            assert!(!caps.split(' ').any(|c| c == never), "{never}");
+        }
+        for want in ["NoNewPrivileges=yes", "MemoryDenyWriteExecute=yes", "LockPersonality=yes", "RestrictNamespaces=yes", "LimitCORE=0"] {
+            assert!(system.lines().any(|l| l == want), "{want}");
+        }
+        let pkg_caps = line(pkg, "CapabilityBoundingSet=").unwrap();
+        assert!(pkg_caps.starts_with('~') && pkg_caps.contains("CAP_SYS_BOOT"));
+        assert!(!pkg.lines().any(|l| l.starts_with("NoNewPrivileges=yes")), "package scripts may run setuid programs");
+
+        assert_eq!(files.len(), SERVICES.len());
+        let root = temp_root("reg-units");
+        for info in SERVICES {
+            let (_, text) = files
+                .iter()
+                .find(|(i, _)| format!("io.github.nfuaos.{i}") == info.iface)
+                .unwrap_or_else(|| panic!("no activation file for {}", info.iface));
+            assert_eq!(line(text, "Name=").as_deref(), Some(info.iface));
+            assert_eq!(line(text, "Exec=").unwrap(), format!("/usr/libexec/nfua/nfua-helperd --service {}", info.key));
+            assert_eq!(line(text, "User=").as_deref(), Some("root"));
+            let template = if ["install", "cleanup", "restore"].contains(&info.key) { "nfua-helperd-pkg" } else { "nfua-helperd" };
+            assert_eq!(line(text, "SystemdService=").unwrap(), format!("{template}@{}.service", info.key), "{}", info.iface);
+            assert!(create(info.key, &root.config(), MockRunner::new(|_, _| ok(""))).is_some());
+        }
+    }
+
+    #[test]
+    fn worker_panic_returns_error_and_releases_in_flight_slot() {
+        struct PanicSvc(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+        impl Service for PanicSvc {
+            fn info(&self) -> &'static Info {
+                &locale::INFO
+            }
+            fn prepare(
+                self: Arc<Self>,
+                _m: &str,
+                _: &zbus::message::Body,
+            ) -> crate::error::Result<super::super::Prepared> {
+                panic!("boom in worker");
+            }
+            fn start(&self) {
+                if let Some(tx) = self.0.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let r = temp_root("reg-panic");
+        let (tx, ready) = channel();
+        let cfg = r.config();
+        let auth = Arc::new(MockAuthority::answering(Ok(Verdict::Authorized)));
+        let d = Arc::new(Dispatcher::new(
+            &cfg,
+            vec![Arc::new(PanicSvc(Mutex::new(Some(tx))))],
+            auth,
+            Arc::new(OpenGate),
+        ));
+        let (a, b) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let guid = zbus::Guid::generate();
+            let conn = zbus::blocking::connection::Builder::async_io_unix_stream(a)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .build()
+                .unwrap();
+            serve(&conn, d, Duration::from_millis(200), false).unwrap();
+        });
+        let conn = zbus::blocking::connection::Builder::async_io_unix_stream(b).p2p().build().unwrap();
+        let mut inbox = MessageIterator::from(&conn);
+        ready.recv().unwrap();
+        conn.send(&msg(locale::INFO.path, locale::INFO.iface, "GetInfo", &())).unwrap();
+        let m = inbox.next().unwrap().unwrap();
+        assert_eq!(m.message_type(), Type::Error);
+        assert_eq!(m.header().error_name().unwrap().as_str(), "org.freedesktop.DBus.Error.Failed");
+        // Drop client so server finishes its shutdown drain; if the slot leaked this would hang.
+        drop(inbox);
+        drop(conn);
+        server.join().unwrap();
     }
 }

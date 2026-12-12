@@ -342,7 +342,7 @@ pub fn translate_map(text: &str) -> (String, HashMap<String, String>) {
         .iter()
         .map(|(k, v)| (k.split_whitespace().collect::<Vec<_>>(), *v))
         .collect();
-    keys.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    keys.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let words = extract_words(text);
     let mut out: Vec<String> = Vec::new();

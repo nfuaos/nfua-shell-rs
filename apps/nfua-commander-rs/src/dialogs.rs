@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -14,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
     XK_TAB, XK_UP,
@@ -116,13 +118,18 @@ pub fn show_commander_about(
     light: bool,
     on_host_expose: &mut dyn FnMut(),
 ) {
+    let bullets: Vec<&'static str> = COMMANDER_FEATURES.iter().map(|s| i18n::tr(s)).collect();
+    let shortcuts: Vec<(&'static str, &'static str)> = COMMANDER_CORE_SHORTCUTS
+        .iter()
+        .map(|(k, v)| (i18n::tr(k), i18n::tr(v)))
+        .collect();
     let info = AboutInfo {
-        app_name: APP_NAME,
+        app_name: i18n::tr(APP_NAME),
         version: APP_VERSION,
-        summary: "A classic dual-pane file manager for Linux.",
-        bullets: COMMANDER_FEATURES,
-        shortcuts: COMMANDER_CORE_SHORTCUTS,
-        footer: "NFUA OS · Press F1 anytime for the complete keyboard reference.",
+        summary: i18n::tr("A classic dual-pane file manager for Linux."),
+        bullets: &bullets,
+        shortcuts: &shortcuts,
+        footer: i18n::tr("NFUA OS · Press F1 anytime for the complete keyboard reference."),
     };
     dialogs::show_about_dialog(conn, screen_num, parent, text, scale, light, &info, on_host_expose);
 }
@@ -136,6 +143,23 @@ pub fn show_commander_shortcuts(
     light: bool,
     on_host_expose: &mut dyn FnMut(),
 ) {
+    let owned_groups: Vec<(&'static str, Vec<(&'static str, &'static str)>)> =
+        COMMANDER_SHORTCUT_GROUPS
+            .iter()
+            .map(|(hdr, entries)| {
+                (
+                    i18n::tr(hdr),
+                    entries
+                        .iter()
+                        .map(|(k, v)| (i18n::tr(k), i18n::tr(v)))
+                        .collect(),
+                )
+            })
+            .collect();
+    let groups: Vec<(&'static str, &[(&'static str, &'static str)])> = owned_groups
+        .iter()
+        .map(|(h, v)| (*h, v.as_slice()))
+        .collect();
     dialogs::show_shortcuts_dialog(
         conn,
         screen_num,
@@ -143,16 +167,14 @@ pub fn show_commander_shortcuts(
         text,
         scale,
         light,
-        "Keyboard Shortcuts — NFUA Commander",
-        COMMANDER_SHORTCUT_GROUPS,
+        i18n::tr("Keyboard Shortcuts — NFUA Commander"),
+        &groups,
         on_host_expose,
     );
 }
 
 pub fn show_delete_confirm(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
+    x11: (&RustConnection, usize, Window),
     text: &mut TextEngine,
     scale: f32,
     light: bool,
@@ -160,22 +182,27 @@ pub fn show_delete_confirm(
     permanent: bool,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
+    let (conn, screen_num, parent) = x11;
     let heading = if permanent {
-        format!("Permanently delete {what}?")
+        format!("{} {what}?", i18n::tr("Permanently delete"))
     } else {
-        format!("Move {what} to the trash?")
+        format!("{} {what}?", i18n::tr("Move to trash"))
     };
     let body = if permanent {
-        "This cannot be undone. Files will be erased immediately."
+        i18n::tr("This cannot be undone. Files will be erased immediately.")
     } else {
-        "Selected item(s) will be moved to Trash."
+        i18n::tr("Selected item(s) will be moved to Trash.")
     };
     let opts = ConfirmOpts {
-        title: APP_NAME,
+        title: i18n::tr(APP_NAME),
         heading: &heading,
         body,
-        confirm_label: if permanent { "Delete" } else { "Move to Trash" },
-        cancel_label: "Cancel",
+        confirm_label: if permanent {
+            i18n::tr("Delete")
+        } else {
+            i18n::tr("Move to Trash")
+        },
+        cancel_label: i18n::tr("Cancel"),
         danger: permanent,
     };
     dialogs::show_confirm_dialog(conn, screen_num, parent, text, scale, light, &opts, on_host_expose)
@@ -193,14 +220,18 @@ pub fn show_replace_confirm(
     path: &str,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
-    let heading = "Replace the existing file?";
-    let body = format!("{path}\nalready exists. Its current contents will be lost.");
+    let heading = i18n::tr("Replace the existing file?");
+    let body = format!(
+        "{path}\n{}. {}",
+        i18n::tr("already exists"),
+        i18n::tr("Do you want to replace it?")
+    );
     let opts = ConfirmOpts {
-        title: APP_NAME,
+        title: i18n::tr(APP_NAME),
         heading,
         body: &body,
-        confirm_label: "Replace",
-        cancel_label: "Cancel",
+        confirm_label: i18n::tr("Replace"),
+        cancel_label: i18n::tr("Cancel"),
         danger: true,
     };
     dialogs::show_confirm_dialog(conn, screen_num, parent, text, scale, light, &opts, on_host_expose)
@@ -232,8 +263,8 @@ pub(crate) fn centered_dialog_pos(
         y,
         w.max(1) as u32,
         h.max(1) as u32,
-        w.min(300).max(1) as u32,
-        h.min(120).max(1) as u32,
+        w.clamp(1, 300) as u32,
+        h.clamp(1, 120) as u32,
     );
     (cx, cy)
 }
@@ -443,9 +474,15 @@ pub fn show_text_input_dialog(
     let pal = Palette::for_mode(light);
     let lpx = 12.0;
 
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
     let pad = sc(16.0, scale);
     let input_r = Rect::new(pad, sc(46.0, scale), w - pad * 2, sc(30.0, scale));
-    let btn_w = sc(92.0, scale);
+    let btn_w = sc(92.0, scale).max(
+        text.measure_width(ok_lbl, lpx, scale, FontRole::UiRegular)
+            .max(text.measure_width(cancel_lbl, lpx, scale, FontRole::UiRegular))
+            + sc(24.0, scale),
+    );
     let btn_h = sc(30.0, scale);
     let btn_y = h - pad - btn_h;
     let cancel_r = Rect::new(w - pad - btn_w, btn_y, btn_w, btn_h);
@@ -533,8 +570,8 @@ pub fn show_text_input_dialog(
                 .min(input_r.x + input_r.w - 4);
             surf.fill_rect(cx, input_r.y + 5, sc(1.0, scale).max(1), input_r.h - 10, pal.text);
         }
-        draw_btn(surf, text, ok_r, "OK", true, h_ok, &pal, lpx, scale);
-        draw_btn(surf, text, cancel_r, "Cancel", false, h_cancel, &pal, lpx, scale);
+        draw_btn(surf, text, ok_r, ok_lbl, true, h_ok, &pal, lpx, scale);
+        draw_btn(surf, text, cancel_r, cancel_lbl, false, h_cancel, &pal, lpx, scale);
     };
 
     let prev_focus = conn
@@ -548,10 +585,7 @@ pub fn show_text_input_dialog(
     let _ = conn.flush();
 
     let mut result: Option<String> = None;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = conn.wait_for_event() {
         match ev {
             Event::Expose(e) => {
                 if e.window == win.window && e.count == 0 {
@@ -691,7 +725,14 @@ pub fn show_message_dialog(
     on_host_expose: &mut dyn FnMut(),
 ) {
     let lines: Vec<&str> = message.lines().take(12).collect();
-    let w = sc(440.0, scale);
+    let lpx = 12.0;
+    let ok_lbl = i18n::tr("OK");
+    let max_ln_w = lines
+        .iter()
+        .map(|ln| text.measure_width(ln, lpx, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let w = (max_ln_w + sc(36.0, scale)).clamp(sc(440.0, scale), sc(680.0, scale));
     let line_h = sc(20.0, scale);
     let h = (sc(86.0, scale) + lines.len() as i32 * line_h).max(sc(126.0, scale));
     let (x, y) = centered_dialog_pos(conn, screen_num, parent, w, h);
@@ -714,9 +755,10 @@ pub fn show_message_dialog(
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
     let pal = Palette::for_mode(light);
-    let lpx = 12.0;
     let pad = sc(16.0, scale);
-    let ok_r = Rect::new(w - pad - sc(92.0, scale), h - pad - sc(30.0, scale), sc(92.0, scale), sc(30.0, scale));
+    let ok_w = sc(92.0, scale)
+        .max(text.measure_width(ok_lbl, lpx, scale, FontRole::UiRegular) + sc(24.0, scale));
+    let ok_r = Rect::new(w - pad - ok_w, h - pad - sc(30.0, scale), ok_w, sc(30.0, scale));
     let mut hover = false;
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hov: bool| {
@@ -736,7 +778,7 @@ pub fn show_message_dialog(
                 pal.window_text,
             );
         }
-        draw_btn(surf, text, ok_r, "OK", true, hov, &pal, lpx, scale);
+        draw_btn(surf, text, ok_r, ok_lbl, true, hov, &pal, lpx, scale);
     };
 
     let prev_focus = conn
@@ -749,8 +791,7 @@ pub fn show_message_dialog(
     let _ = conn.set_input_focus(InputFocus::PARENT, win.window, x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 if e.window == win.window {
@@ -802,10 +843,21 @@ pub fn show_message_dialog(
 /// The viewer shows at most this much of a file.
 const LISTER_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Read at most `max_bytes` from the start of `path`, whatever the size of the file.
+/// Read at most `max_bytes` from the start of a regular file `path` (non-blocking, refuses FIFOs/devices).
 fn read_head(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular file (FIFO, device, or directory)",
+        ));
+    }
     let mut buf = Vec::new();
-    fs::File::open(path)?.take(max_bytes).read_to_end(&mut buf)?;
+    file.take(max_bytes).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -844,8 +896,8 @@ pub fn show_lister_dialog(
                 text,
                 scale,
                 light,
-                APP_NAME,
-                &format!("Cannot open {}\n{e}", path.display()),
+                i18n::tr(APP_NAME),
+                &format!("{}: {}\n{e}", i18n::tr("Error"), path.display()),
                 on_host_expose,
             );
             return;
@@ -896,7 +948,8 @@ pub fn show_lister_dialog(
         return;
     };
     let title = format!(
-        "Lister — {}",
+        "{} — {}",
+        i18n::tr("F3 Viewer"),
         path.file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
@@ -916,9 +969,18 @@ pub fn show_lister_dialog(
     let vis_lines = (vp_h / line_h).max(1) as usize;
     let mut scroll: usize = 0;
 
-    let btn_txt = Rect::new(sc(8.0, scale), sc(3.0, scale), sc(74.0, scale), hdr_h - sc(6.0, scale));
-    let btn_hex = Rect::new(btn_txt.x + btn_txt.w + sc(6.0, scale), sc(3.0, scale), sc(74.0, scale), hdr_h - sc(6.0, scale));
-    let btn_close = Rect::new(w - sc(84.0, scale), sc(3.0, scale), sc(76.0, scale), hdr_h - sc(6.0, scale));
+    let lbl_txt = i18n::tr("1 Text");
+    let lbl_hex = i18n::tr("3 Hex");
+    let lbl_close = i18n::tr("Close");
+    let txt_w = sc(74.0, scale)
+        .max(text.measure_width(lbl_txt, 11.0, scale, FontRole::UiRegular) + sc(20.0, scale));
+    let hex_w = sc(74.0, scale)
+        .max(text.measure_width(lbl_hex, 11.0, scale, FontRole::UiRegular) + sc(20.0, scale));
+    let close_w = sc(76.0, scale)
+        .max(text.measure_width(lbl_close, 11.0, scale, FontRole::UiRegular) + sc(20.0, scale));
+    let btn_txt = Rect::new(sc(8.0, scale), sc(3.0, scale), txt_w, hdr_h - sc(6.0, scale));
+    let btn_hex = Rect::new(btn_txt.x + btn_txt.w + sc(6.0, scale), sc(3.0, scale), hex_w, hdr_h - sc(6.0, scale));
+    let btn_close = Rect::new(w - sc(8.0, scale) - close_w, sc(3.0, scale), close_w, hdr_h - sc(6.0, scale));
 
     let render = |surf: &mut ShmSurface,
                   text: &mut TextEngine,
@@ -928,9 +990,9 @@ pub fn show_lister_dialog(
         surf.clear(pal.base);
         surf.fill_rect(0, 0, w, hdr_h, pal.window);
         surf.fill_rect(0, hdr_h, w, 1, pal.mid);
-        draw_btn(surf, text, btn_txt, "1 Text", !hex, false, &pal, 11.0, scale);
-        draw_btn(surf, text, btn_hex, "3 Hex", hex, false, &pal, 11.0, scale);
-        draw_btn(surf, text, btn_close, "Close", false, false, &pal, 11.0, scale);
+        draw_btn(surf, text, btn_txt, lbl_txt, !hex, false, &pal, 11.0, scale);
+        draw_btn(surf, text, btn_hex, lbl_hex, hex, false, &pal, 11.0, scale);
+        draw_btn(surf, text, btn_close, lbl_close, false, false, &pal, 11.0, scale);
 
         let lines = if hex { &hex_lines } else { &text_lines };
         let end = (scroll + vis_lines).min(lines.len());
@@ -953,12 +1015,17 @@ pub fn show_lister_dialog(
         surf.fill_rect(0, h - foot_h, w, foot_h, pal.window);
         surf.fill_rect(0, h - foot_h, w, 1, pal.mid);
         let st = format!(
-            "{}  ·  {} bytes  ·  Line {} / {}  ·  Font: {}  ·  1=Text  3=Hex  Esc/F3=Close",
+            "{}  ·  {} {}  ·  Line {} / {}  ·  {} {}  ·  1={}  3={}  {}",
             if hex { "HEX" } else { "UTF-8" },
             raw.len(),
+            i18n::tr("Bytes").to_lowercase(),
             (scroll + 1).min(lines.len().max(1)),
             lines.len(),
-            viewer_font_label
+            i18n::tr("Font:"),
+            viewer_font_label,
+            i18n::tr("Text"),
+            "Hex",
+            i18n::tr("Close (Esc)"),
         );
         draw_line(
             surf,
@@ -984,8 +1051,7 @@ pub fn show_lister_dialog(
     let _ = conn.set_input_focus(InputFocus::PARENT, win.window, x11rb::CURRENT_TIME);
     let _ = conn.flush();
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         let cur_len = if hex_mode { hex_lines.len() } else { text_lines.len() };
         let max_scroll = cur_len.saturating_sub(vis_lines);
         match ev {
@@ -1097,7 +1163,12 @@ pub fn show_search_dialog(
     ) else {
         return None;
     };
-    setup_transient_dialog(conn, win.window, parent, "Find Files — NFUA Commander");
+    setup_transient_dialog(
+        conn,
+        win.window,
+        parent,
+        i18n::tr("Find Files — NFUA Commander"),
+    );
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1105,11 +1176,24 @@ pub fn show_search_dialog(
     let pal = Palette::for_mode(light);
     let lpx = 12.0;
     let pad = sc(12.0, scale);
-    let inp_r = Rect::new(pad, sc(32.0, scale), w - pad * 3 - sc(90.0, scale), sc(28.0, scale));
-    let btn_search = Rect::new(inp_r.x + inp_r.w + pad, inp_r.y, sc(90.0, scale), inp_r.h);
+    let lbl_search = i18n::tr("Search");
+    let lbl_stop = i18n::tr("Stop");
+    let lbl_go = i18n::tr("Go to file");
+    let lbl_close = i18n::tr("Close");
+    let search_bw = sc(90.0, scale).max(
+        text.measure_width(lbl_search, 11.5, scale, FontRole::UiRegular)
+            .max(text.measure_width(lbl_stop, 11.5, scale, FontRole::UiRegular))
+            + sc(24.0, scale),
+    );
+    let close_bw = sc(96.0, scale)
+        .max(text.measure_width(lbl_close, 11.5, scale, FontRole::UiRegular) + sc(24.0, scale));
+    let go_bw = sc(94.0, scale)
+        .max(text.measure_width(lbl_go, 11.5, scale, FontRole::UiRegular) + sc(24.0, scale));
+    let inp_r = Rect::new(pad, sc(32.0, scale), w - pad * 3 - search_bw, sc(28.0, scale));
+    let btn_search = Rect::new(inp_r.x + inp_r.w + pad, inp_r.y, search_bw, inp_r.h);
     let list_r = Rect::new(pad, sc(70.0, scale), w - pad * 2, h - sc(122.0, scale));
-    let btn_go = Rect::new(w - pad - sc(200.0, scale), h - pad - sc(30.0, scale), sc(94.0, scale), sc(30.0, scale));
-    let btn_close = Rect::new(w - pad - sc(96.0, scale), h - pad - sc(30.0, scale), sc(96.0, scale), sc(30.0, scale));
+    let btn_close = Rect::new(w - pad - close_bw, h - pad - sc(30.0, scale), close_bw, sc(30.0, scale));
+    let btn_go = Rect::new(btn_close.x - sc(8.0, scale) - go_bw, btn_close.y, go_bw, sc(30.0, scale));
     let row_h = sc(20.0, scale);
     let vis_rows = (list_r.h / row_h).max(1) as usize;
 
@@ -1177,12 +1261,12 @@ pub fn show_search_dialog(
                   searching: bool| {
         surf.clear(pal.window);
         surf.stroke_rect(0, 0, w, h, 1, pal.mid);
-        let lbl = format!("Search in {}:", start_dir.display());
+        let lbl = format!("{} {}:", i18n::tr("Search"), start_dir.display());
         draw_line(surf, text, &lbl, pad, sc(16.0, scale), w - pad * 2, 11.0, scale, FontRole::UiRegular, pal.window_text);
         surf.fill_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, pal.input_bg);
         surf.stroke_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, 1, pal.cursor_border);
         draw_line(surf, text, pat, inp_r.x + 6, inp_r.y + inp_r.h / 2, inp_r.w - 12, lpx, scale, FontRole::UiRegular, pal.text);
-        draw_btn(surf, text, btn_search, if searching { "Stop" } else { "Search" }, true, false, &pal, 11.5, scale);
+        draw_btn(surf, text, btn_search, if searching { lbl_stop } else { lbl_search }, true, false, &pal, 11.5, scale);
 
         surf.fill_rect(list_r.x, list_r.y, list_r.w, list_r.h, pal.base);
         surf.stroke_rect(list_r.x, list_r.y, list_r.w, list_r.h, 1, pal.mid);
@@ -1199,13 +1283,13 @@ pub fn show_search_dialog(
         }
 
         let st = if searching {
-            format!("Searching… {} found", results.len())
+            format!("{} {}: {}", i18n::tr("Searching…"), i18n::tr("Found").to_lowercase(), results.len())
         } else {
-            format!("{} file(s) found", results.len())
+            format!("{}: {} ({})", i18n::tr("Found"), results.len(), i18n::tr("Files").to_lowercase())
         };
         draw_line(surf, text, &st, pad, btn_go.y + btn_go.h / 2, btn_go.x - pad * 2, 11.0, scale, FontRole::UiRegular, pal.window_text);
-        draw_btn(surf, text, btn_go, "Go to file", !results.is_empty(), false, &pal, 11.5, scale);
-        draw_btn(surf, text, btn_close, "Close", false, false, &pal, 11.5, scale);
+        draw_btn(surf, text, btn_go, lbl_go, !results.is_empty(), false, &pal, 11.5, scale);
+        draw_btn(surf, text, btn_close, lbl_close, false, false, &pal, 11.5, scale);
     };
 
     let prev_focus = conn
@@ -1470,7 +1554,38 @@ pub fn show_font_dialog(
         (!is_system_default_font(&sel.viewer_font_family)).then_some(sel.viewer_font_family.as_str());
     let mut preview_fonts = CommanderFontEngine::new(init_panel_fam, init_viewer_fam, text.mode());
 
-    let w = sc(620.0, scale);
+    let ui_lpx = 11.5;
+    let lbl_panels = i18n::tr("File Panels");
+    let lbl_viewer = i18n::tr("F3 Viewer");
+    let lbl_reset = i18n::tr("Reset to default");
+    let lbl_ok = i18n::tr("OK");
+    let lbl_apply = i18n::tr("Apply");
+    let lbl_cancel = i18n::tr("Cancel");
+
+    let pad = sc(14.0, scale);
+    let mw_btn = |t: &mut TextEngine, lbl: &str, min_lp: f32| -> i32 {
+        sc(min_lp, scale).max(t.measure_width(lbl, ui_lpx, scale, FontRole::UiRegular) + sc(22.0, scale))
+    };
+    let tab_panels_w = mw_btn(text, lbl_panels, 116.0);
+    let tab_viewer_w = mw_btn(text, lbl_viewer, 108.0);
+    let reset_w = mw_btn(text, lbl_reset, 138.0);
+    let ok_w = mw_btn(text, lbl_ok, 84.0);
+    let apply_w = mw_btn(text, lbl_apply, 84.0);
+    let cancel_w = mw_btn(text, lbl_cancel, 84.0);
+    let min_bottom_w = pad * 2 + reset_w + ok_w + apply_w + cancel_w + sc(48.0, scale);
+    let fam_w = sc(384.0, scale);
+    let right_min_w = sc(240.0, scale)
+        .max(
+            text.measure_width(i18n::tr("Bold panel font"), ui_lpx, scale, FontRole::UiRegular)
+                + sc(40.0, scale),
+        )
+        .max(
+            text.measure_width(i18n::tr("Viewer renders in Regular weight"), 10.5, scale, FontRole::UiRegular)
+                + sc(16.0, scale),
+        );
+    let w = sc(680.0, scale)
+        .max(min_bottom_w)
+        .max(pad * 2 + fam_w + sc(12.0, scale) + right_min_w);
     let h = sc(520.0, scale);
     let (x, y) = centered_dialog_pos(conn, screen_num, parent, w, h);
     let Ok(win) = window_geom::create_zero_flicker_window(
@@ -1491,26 +1606,23 @@ pub fn show_font_dialog(
     ) else {
         return None;
     };
-    setup_transient_dialog(conn, win.window, parent, "Font — NFUA Commander");
+    setup_transient_dialog(conn, win.window, parent, i18n::tr("Font — NFUA Commander"));
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
     let pkeys = PhysicalKeys::from_connection(conn);
     let tkeys = crate::keytext::TextKeymap::from_connection(conn);
     let pal = Palette::for_mode(light);
-    let ui_lpx = 11.5;
 
-    let pad = sc(14.0, scale);
     let tab_h = sc(28.0, scale);
-    let tab_panels_r = Rect::new(pad, pad, sc(116.0, scale), tab_h);
+    let tab_panels_r = Rect::new(pad, pad, tab_panels_w, tab_h);
     let tab_viewer_r = Rect::new(
         tab_panels_r.x + tab_panels_r.w + sc(6.0, scale),
         pad,
-        sc(108.0, scale),
+        tab_viewer_w,
         tab_h,
     );
 
-    let fam_w = sc(384.0, scale);
     let right_x = pad + fam_w + sc(12.0, scale);
     let right_w = (w - pad - right_x).max(sc(120.0, scale));
 
@@ -1549,12 +1661,11 @@ pub fn show_font_dialog(
     let prev_r = Rect::new(pad, sc(348.0, scale), w - pad * 2, sc(114.0, scale));
 
     let btn_h = sc(30.0, scale);
-    let btn_w = sc(84.0, scale);
     let btn_y = h - pad - btn_h;
-    let btn_reset_r = Rect::new(pad, btn_y, sc(138.0, scale), btn_h);
-    let btn_cancel_r = Rect::new(w - pad - btn_w, btn_y, btn_w, btn_h);
-    let btn_apply_r = Rect::new(btn_cancel_r.x - sc(8.0, scale) - btn_w, btn_y, btn_w, btn_h);
-    let btn_ok_r = Rect::new(btn_apply_r.x - sc(8.0, scale) - btn_w, btn_y, btn_w, btn_h);
+    let btn_reset_r = Rect::new(pad, btn_y, reset_w, btn_h);
+    let btn_cancel_r = Rect::new(w - pad - cancel_w, btn_y, cancel_w, btn_h);
+    let btn_apply_r = Rect::new(btn_cancel_r.x - sc(8.0, scale) - apply_w, btn_y, apply_w, btn_h);
+    let btn_ok_r = Rect::new(btn_apply_r.x - sc(8.0, scale) - ok_w, btn_y, ok_w, btn_h);
 
     let mut tab = FontTab::Panels;
     let mut filter = String::new();
@@ -1626,7 +1737,7 @@ pub fn show_font_dialog(
             surf,
             text,
             tab_panels_r,
-            "File Panels",
+            lbl_panels,
             tab == FontTab::Panels,
             hover == FontHover::TabPanels,
             &pal,
@@ -1637,7 +1748,7 @@ pub fn show_font_dialog(
             surf,
             text,
             tab_viewer_r,
-            "F3 Viewer",
+            lbl_viewer,
             tab == FontTab::Viewer,
             hover == FontHover::TabViewer,
             &pal,
@@ -1646,16 +1757,24 @@ pub fn show_font_dialog(
         );
 
         let cur_fam = cur_family_of(tab, sel);
+        let disp_fam = if is_system_default_font(cur_fam) {
+            i18n::tr(SYSTEM_DEFAULT_FONT)
+        } else {
+            cur_fam
+        };
         let cur_sz = cur_size_of(tab, sel);
+        let pt_lbl = i18n::tr("pt");
         let summary = if tab == FontTab::Panels {
             format!(
-                "{} · {} pt{}",
-                cur_fam,
-                cur_sz,
-                if sel.font_bold { " · Bold" } else { "" }
+                "{disp_fam} · {cur_sz} {pt_lbl}{}",
+                if sel.font_bold {
+                    format!(" · {}", i18n::tr("Bold"))
+                } else {
+                    String::new()
+                }
             )
         } else {
-            format!("{} · {} pt", cur_fam, cur_sz)
+            format!("{disp_fam} · {cur_sz} {pt_lbl}")
         };
         let sum_x = tab_viewer_r.x + tab_viewer_r.w + sc(12.0, scale);
         draw_line(
@@ -1673,9 +1792,18 @@ pub fn show_font_dialog(
 
         // 2. Column headers
         let fam_hdr = if filter.trim().is_empty() {
-            format!("Font family ({installed_count} installed):")
+            format!(
+                "{} ({}: {installed_count}):",
+                i18n::tr("Font family"),
+                i18n::tr("Installed").to_lowercase()
+            )
         } else {
-            format!("Font family ({} of {} shown):", shown.len(), all_families.len())
+            format!(
+                "{} ({} / {}):",
+                i18n::tr("Font family"),
+                shown.len(),
+                all_families.len()
+            )
         };
         draw_line(
             surf,
@@ -1692,7 +1820,7 @@ pub fn show_font_dialog(
         draw_line(
             surf,
             text,
-            "Size (8–24 pt):",
+            i18n::tr("Size (8–24 pt):"),
             right_x,
             hdr_y,
             right_w,
@@ -1722,7 +1850,7 @@ pub fn show_font_dialog(
             draw_line(
                 surf,
                 text,
-                "Type to filter fonts (e.g. mono, arial, noto)…",
+                i18n::tr("Type to filter fonts (e.g. mono, arial, noto)…"),
                 search_tx,
                 search_r.y + search_r.h / 2,
                 search_max_w,
@@ -1809,7 +1937,7 @@ pub fn show_font_dialog(
             1,
             pal.mid,
         );
-        let sz_txt = format!("{cur_sz} pt");
+        let sz_txt = format!("{cur_sz} {pt_lbl}");
         let sz_tw = text.measure_width(&sz_txt, ui_lpx, scale, FontRole::UiBold);
         draw_line(
             surf,
@@ -1845,7 +1973,7 @@ pub fn show_font_dialog(
             draw_line(
                 surf,
                 text,
-                "No matching font families",
+                i18n::tr("No matching font families"),
                 fam_list_r.x + sc(8.0, scale),
                 fam_list_r.y + row_h,
                 fam_inner_w - sc(12.0, scale),
@@ -1870,15 +1998,21 @@ pub fn show_font_dialog(
                 } else {
                     pal.text
                 };
-                let role = if fam.eq_ignore_ascii_case(SYSTEM_DEFAULT_FONT) {
+                let is_sys = fam.eq_ignore_ascii_case(SYSTEM_DEFAULT_FONT);
+                let role = if is_sys {
                     FontRole::UiBold
                 } else {
                     FontRole::UiRegular
                 };
+                let fam_disp = if is_sys {
+                    i18n::tr(SYSTEM_DEFAULT_FONT)
+                } else {
+                    fam.as_str()
+                };
                 draw_line(
                     surf,
                     text,
-                    fam,
+                    fam_disp,
                     fam_list_r.x + sc(7.0, scale),
                     ry + row_h / 2,
                     fam_inner_w - sc(12.0, scale),
@@ -1938,9 +2072,9 @@ pub fn show_font_dialog(
                 pal.text
             };
             let lbl = if sz == DEFAULT_FONT_PT {
-                format!("{sz} pt (default)")
+                format!("{sz} {pt_lbl}{}", i18n::tr("  [default]"))
             } else {
-                format!("{sz} pt")
+                format!("{sz} {pt_lbl}")
             };
             draw_line(
                 surf,
@@ -2026,7 +2160,7 @@ pub fn show_font_dialog(
             draw_line(
                 surf,
                 text,
-                "Bold panel font",
+                i18n::tr("Bold panel font"),
                 bx + box_sz + sc(8.0, scale),
                 bold_chk_r.y + bold_chk_r.h / 2,
                 bold_chk_r.w - box_sz - sc(14.0, scale),
@@ -2039,7 +2173,7 @@ pub fn show_font_dialog(
             draw_line(
                 surf,
                 text,
-                "Viewer renders in Regular weight",
+                i18n::tr("Viewer renders in Regular weight"),
                 bold_chk_r.x + sc(2.0, scale),
                 bold_chk_r.y + bold_chk_r.h / 2,
                 bold_chk_r.w - sc(4.0, scale),
@@ -2060,7 +2194,7 @@ pub fn show_font_dialog(
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let prev_title = format!("Preview — {summary}");
+        let prev_title = format!("{} — {summary}", i18n::tr("Preview"));
         let file_w = if resolved_file.is_empty() {
             0
         } else {
@@ -2174,7 +2308,7 @@ pub fn show_font_dialog(
             surf,
             text,
             btn_reset_r,
-            "Reset to default",
+            lbl_reset,
             false,
             hover == FontHover::BtnReset,
             &pal,
@@ -2185,7 +2319,7 @@ pub fn show_font_dialog(
             surf,
             text,
             btn_ok_r,
-            "OK",
+            lbl_ok,
             true,
             hover == FontHover::BtnOk,
             &pal,
@@ -2196,7 +2330,7 @@ pub fn show_font_dialog(
             surf,
             text,
             btn_apply_r,
-            "Apply",
+            lbl_apply,
             false,
             hover == FontHover::BtnApply,
             &pal,
@@ -2207,7 +2341,7 @@ pub fn show_font_dialog(
             surf,
             text,
             btn_cancel_r,
-            "Cancel",
+            lbl_cancel,
             false,
             hover == FontHover::BtnCancel,
             &pal,
@@ -2302,10 +2436,7 @@ pub fn show_font_dialog(
     let _ = conn.flush();
 
     let mut accepted: Option<FontPickerSelection> = None;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = conn.wait_for_event() {
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 if e.window == win.window {
@@ -2723,6 +2854,19 @@ mod tests {
         assert_eq!(read_head(&p, LISTER_MAX_BYTES).unwrap(), b"short");
         let _ = fs::remove_file(&p);
         assert!(read_head(&p, LISTER_MAX_BYTES).is_err());
+    }
+
+    #[test]
+    fn viewer_refuses_fifo_and_dev_zero() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        assert!(read_head(Path::new("/dev/zero"), LISTER_MAX_BYTES).is_err());
+        let fifo = std::env::temp_dir().join(format!("nfua-cmdr-fifo-{}", std::process::id()));
+        let _ = fs::remove_file(&fifo);
+        let cfifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(read_head(&fifo, LISTER_MAX_BYTES).is_err());
+        let _ = fs::remove_file(&fifo);
     }
 
     #[test]

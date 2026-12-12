@@ -50,8 +50,8 @@ fn gf_tables() -> GfTables {
     let mut exp = [0u8; 512];
     let mut log = [0u8; 256];
     let mut x: u16 = 1;
-    for i in 0..255usize {
-        exp[i] = x as u8;
+    for (i, slot) in exp.iter_mut().take(255).enumerate() {
+        *slot = x as u8;
         log[x as usize] = i as u8;
         x <<= 1;
         if (x & 0x100) != 0 {
@@ -305,8 +305,8 @@ fn build_base(version: usize) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
             func[i][8] = true;
         }
     }
-    for i in (size - 8)..size {
-        func[8][i] = true;
+    for cell in &mut func[8][size - 8..size] {
+        *cell = true;
     }
     for item in func.iter_mut().take(size).skip(size - 7) {
         item[8] = true;

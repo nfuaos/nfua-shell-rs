@@ -1,19 +1,21 @@
-//! Exact Dark & Light color palettes matching Control Panel Power Options (`ui.py` PAIRS).
+//! Titanium Neon & Classic 0px Dark & Light colour palettes for `nfua-power-rs`.
 
-use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
+use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
+use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, ThemeTarget, UiStyle};
+use nfua_ui::palette as neon_palette;
 
 pub type Rgb = (u8, u8, u8);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    pub style: UiStyle,
+    pub tok: ModernTokens,
     pub cp_bg: Rgb,
     pub cp_bar: Rgb,
     pub cp_bar_text: Rgb,
-    pub cp_field: Rgb,
     pub cp_field_border: Rgb,
     pub cp_field_hover: Rgb,
-    pub cp_menu: Rgb,
     pub cp_menu_line: Rgb,
     pub cp_menu_hover: Rgb,
     pub cp_heading: Rgb,
@@ -24,20 +26,20 @@ pub struct Palette {
     pub cp_glyph_off: Rgb,
     pub cp_side: Rgb,
     pub cp_side_line: Rgb,
-    pub cp_group: Rgb,
     pub cp_warn: Rgb,
     pub cp_ok: Rgb,
     pub cp_text: Rgb,
     pub cp_text_disabled: Rgb,
-    pub cp_info_bg: Rgb,
-    pub cp_info_line: Rgb,
+    pub card: Rgb,
+    pub card_hover: Rgb,
+    pub card_active: Rgb,
+    pub border_strong: Rgb,
     pub accent: Rgb,
-    #[allow(dead_code)]
     pub accent_ink: Rgb,
+    pub accent_soft: Rgb,
     pub field_bg: Rgb,
     pub field_text: Rgb,
     pub field_border: Rgb,
-    pub field_border_hover: Rgb,
     pub btn_bg: Rgb,
     pub btn_hover: Rgb,
     pub btn_border: Rgb,
@@ -51,111 +53,141 @@ pub struct Palette {
     pub radio_disabled_bg: Rgb,
 }
 
+fn ensure_on_both(fg: Rgb, bg1: Rgb, bg2: Rgb, ratio: f64) -> Rgb {
+    let c = theme::ensure_visible_on_bg(fg, bg1, ratio);
+    theme::ensure_visible_on_bg(c, bg2, ratio)
+}
+
 impl Palette {
-    pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let bg = if light {
-            (0xff, 0xff, 0xff)
+    pub fn for_mode_style(light: bool, accent_hex: &str, style: UiStyle) -> Self {
+        let tok = neon_palette::tokens(light, accent_hex);
+        let s = neon_palette::surfaces_for_tokens(&tok);
+        let accent = tok.accent;
+        let accent_ink = tok.accent_ink;
+        let accent_soft = tok.accent_soft;
+
+        let card = s.surface;
+        let card_hover = s.hover;
+        let card_active = mix_rgb(card, accent, if light { 0.08 } else { 0.14 });
+
+        let cp_heading = ensure_on_both(
+            if light {
+                mix_rgb(s.text, (0x18, 0x3f, 0x99), 0.35)
+            } else {
+                s.text
+            },
+            s.base,
+            card,
+            7.0,
+        );
+        let cp_link_raw = if light {
+            (0x0f, 0x56, 0xb3)
         } else {
-            (0x20, 0x20, 0x20)
+            (0x5c, 0xc8, 0xff)
         };
-        let raw_accent = theme::hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
-        let accent = theme::ensure_visible_on_bg(raw_accent, bg, 3.5);
-        let accent_ink = theme::contrast_ink(accent);
-        if light {
-            Self {
-                light: true,
-                cp_bg: (0xff, 0xff, 0xff),
-                cp_bar: (0xff, 0xff, 0xff),
-                cp_bar_text: (0x00, 0x00, 0x00),
-                cp_field: (0xff, 0xff, 0xff),
-                cp_field_border: (0xd9, 0xd9, 0xd9),
-                cp_field_hover: (0x7e, 0xb4, 0xea),
-                cp_menu: (0xff, 0xff, 0xff),
-                cp_menu_line: (0xed, 0xed, 0xed),
-                cp_menu_hover: (0xe5, 0xf3, 0xff),
-                cp_heading: (0x1e, 0x43, 0xad),
-                cp_link: (0x1e, 0x64, 0xc8),
-                cp_dim: (0x6d, 0x6d, 0x6d),
-                cp_rule: (0xde, 0xec, 0xf9),
-                cp_glyph: (0x00, 0x00, 0x00),
-                cp_glyph_off: (0xb0, 0xb0, 0xb0),
-                cp_side: (0xf0, 0xf6, 0xfd),
-                cp_side_line: (0xd5, 0xe3, 0xf2),
-                cp_group: (0x1e, 0x32, 0x87),
-                cp_warn: (0xc5, 0x0f, 0x1f),
-                cp_ok: (0x10, 0x7c, 0x10),
-                cp_text: (0x00, 0x00, 0x00),
-                cp_text_disabled: (0x83, 0x83, 0x83),
-                cp_info_bg: (0xf5, 0xf9, 0xff),
-                cp_info_line: (0xc9, 0xdc, 0xf3),
-                accent,
-                accent_ink,
-                field_bg: (0xff, 0xff, 0xff),
-                field_text: (0x00, 0x00, 0x00),
-                field_border: (0x7a, 0x7a, 0x7a),
-                field_border_hover: (0x17, 0x17, 0x17),
-                btn_bg: (0xe1, 0xe1, 0xe1),
-                btn_hover: (0xe5, 0xf1, 0xfb),
-                btn_border: (0xad, 0xad, 0xad),
-                btn_text: (0x00, 0x00, 0x00),
-                btn_disabled_text: (0x7a, 0x7a, 0x7a), // 3.3:1 on btn_bg (0x83 was 2.9:1)
-                scroll_track: (0xf0, 0xf0, 0xf0),
-                scroll_handle: (0xcd, 0xcd, 0xcd),
-                scroll_handle_hover: (0xa6, 0xa6, 0xa6),
-                scroll_handle_active: (0x60, 0x60, 0x60),
-                radio_border: (0x33, 0x33, 0x33),
-                radio_disabled_bg: (0xe6, 0xe6, 0xe6),
-            }
-        } else {
-            Self {
-                light: false,
-                cp_bg: (0x20, 0x20, 0x20),
-                cp_bar: (0x19, 0x19, 0x19),
-                cp_bar_text: (0xff, 0xff, 0xff),
-                cp_field: (0x19, 0x19, 0x19),
-                cp_field_border: (0x53, 0x53, 0x53),
-                cp_field_hover: (0x7a, 0x7a, 0x7a),
-                cp_menu: (0x2b, 0x2b, 0x2b),
-                cp_menu_line: (0x3c, 0x3c, 0x3c),
-                cp_menu_hover: (0x41, 0x41, 0x41),
-                cp_heading: (0x8a, 0xb4, 0xff),
-                cp_link: (0x4c, 0xc2, 0xff),
-                cp_dim: (0xa6, 0xa6, 0xa6),
-                cp_rule: (0x3c, 0x3c, 0x3c),
-                cp_glyph: (0xff, 0xff, 0xff),
-                cp_glyph_off: (0x6d, 0x6d, 0x6d),
-                cp_side: (0x1b, 0x1b, 0x1b),
-                cp_side_line: (0x2b, 0x2b, 0x2b),
-                cp_group: (0xd0, 0xd0, 0xd0),
-                cp_warn: (0xff, 0x9c, 0x9c),
-                cp_ok: (0x7e, 0xd4, 0x92),
-                cp_text: (0xff, 0xff, 0xff),
-                cp_text_disabled: (0x78, 0x78, 0x78),
-                cp_info_bg: (0x26, 0x2a, 0x30),
-                cp_info_line: (0x3a, 0x45, 0x52),
-                accent,
-                accent_ink,
-                field_bg: (0x19, 0x19, 0x19),
-                field_text: (0xff, 0xff, 0xff),
-                field_border: (0x85, 0x85, 0x85),
-                field_border_hover: (0xb8, 0xb8, 0xb8),
-                btn_bg: (0x33, 0x33, 0x33),
-                btn_hover: (0x45, 0x45, 0x45),
-                btn_border: (0x66, 0x66, 0x66),
-                btn_text: (0xff, 0xff, 0xff),
-                btn_disabled_text: (0x80, 0x80, 0x80), // 3.2:1 on btn_bg (0x78 was 2.86:1)
-                scroll_track: (0x1f, 0x1f, 0x1f),
-                scroll_handle: (0x52, 0x52, 0x52),
-                scroll_handle_hover: (0x72, 0x72, 0x72),
-                scroll_handle_active: (0x94, 0x94, 0x94),
-                radio_border: (0xce, 0xce, 0xce),
-                radio_disabled_bg: (0x2b, 0x2b, 0x2b),
-            }
+        let cp_link = ensure_on_both(
+            theme::ensure_visible_on_bg(cp_link_raw, s.sidebar, 4.5),
+            s.base,
+            card,
+            4.5,
+        );
+        let cp_dim = ensure_on_both(s.muted, s.base, card, 4.5);
+        let cp_warn = ensure_on_both(
+            if light {
+                (0xc5, 0x0f, 0x1f)
+            } else {
+                (0xff, 0x80, 0x80)
+            },
+            s.base,
+            card,
+            4.5,
+        );
+        let cp_ok = ensure_on_both(
+            if light {
+                (0x12, 0x76, 0x35)
+            } else {
+                (0x50, 0xe0, 0x84)
+            },
+            s.base,
+            card,
+            4.5,
+        );
+        let cp_text_disabled = ensure_on_both(
+            mix_rgb(s.muted, s.base, 0.35),
+            s.base,
+            card,
+            3.2,
+        );
+        let btn_bg = s.header;
+        let btn_disabled_text =
+            theme::ensure_visible_on_bg(mix_rgb(s.muted, btn_bg, 0.35), btn_bg, 3.2);
+
+        Self {
+            light,
+            style,
+            tok,
+            cp_bg: s.base,
+            cp_bar: s.header,
+            cp_bar_text: s.text,
+            cp_field_border: s.border,
+            cp_field_hover: s.border_strong,
+            cp_menu_line: s.border,
+            cp_menu_hover: s.hover,
+            cp_heading,
+            cp_link,
+            cp_dim,
+            cp_rule: s.border,
+            cp_glyph: s.text,
+            cp_glyph_off: cp_text_disabled,
+            cp_side: s.sidebar,
+            cp_side_line: s.border,
+            cp_warn,
+            cp_ok,
+            cp_text: s.text,
+            cp_text_disabled,
+            card,
+            card_hover,
+            card_active,
+            border_strong: s.border_strong,
+            accent,
+            accent_ink,
+            accent_soft,
+            field_bg: if light { card } else { s.sidebar },
+            field_text: s.text,
+            field_border: s.border,
+            btn_bg,
+            btn_hover: s.hover,
+            btn_border: s.border,
+            btn_text: s.text,
+            btn_disabled_text,
+            scroll_track: s.base,
+            scroll_handle: s.border,
+            scroll_handle_hover: s.border_strong,
+            scroll_handle_active: s.muted,
+            radio_border: s.muted,
+            radio_disabled_bg: s.sidebar,
         }
     }
 
     pub fn resolve(pin: &str, cli_override: Option<bool>) -> Self {
+        Self::resolve_with_style(pin, cli_override, None)
+    }
+
+    pub fn resolve_with_style(
+        pin: &str,
+        cli_override: Option<bool>,
+        style_override: Option<UiStyle>,
+    ) -> Self {
         let snap = theme::current_theme();
+        Self::from_snapshot(pin, cli_override, style_override, &snap)
+    }
+
+    pub fn from_snapshot(
+        pin: &str,
+        cli_override: Option<bool>,
+        style_override: Option<UiStyle>,
+        snap: &ThemeSnapshot,
+    ) -> Self {
         let light = if let Some(forced) = cli_override {
             forced
         } else {
@@ -165,7 +197,23 @@ impl Palette {
                 _ => snap.mode(ThemeTarget::Apps) == ThemeMode::Light,
             }
         };
-        Self::for_mode(light, &snap.accent)
+        let style = style_override.unwrap_or_else(|| theme::effective_ui_style("power"));
+        Self::for_mode_style(light, &snap.accent, style)
+    }
+
+    /// Physical corner radius for a logical radius `lpx`: `0` in Classic (`0px` sharp),
+    /// scaled and clamped in Modern.
+    pub fn radius(&self, lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.style.is_modern() {
+            ModernTokens::radius_px(lpx, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    /// Physical corner radius for capsule pills: `0` in Classic, smooth pill in Modern.
+    pub fn pill_radius(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.radius(self.tok.r_pill, w, h, scale)
     }
 }
 
@@ -180,18 +228,17 @@ mod tests {
         // must still be readable (3:1) on its own background, in both themes and any accent.
         for light in [false, true] {
             for accent in ["#0078d7", "#ffff00", "#101010", "not-a-colour", ""] {
-                let p = Palette::for_mode(light, accent);
+                let p = Palette::for_mode_style(light, accent, UiStyle::Modern);
                 let aa = [
                     ("text", p.cp_text, p.cp_bg),
+                    ("card text", p.cp_text, p.card),
                     ("bar", p.cp_bar_text, p.cp_bar),
                     ("heading", p.cp_heading, p.cp_bg),
                     ("link", p.cp_link, p.cp_bg),
                     ("dim", p.cp_dim, p.cp_bg),
-                    ("group", p.cp_group, p.cp_bg),
+                    ("card dim", p.cp_dim, p.card),
                     ("warn", p.cp_warn, p.cp_bg),
                     ("ok", p.cp_ok, p.cp_bg),
-                    ("info", p.cp_text, p.cp_info_bg),
-                    ("menu", p.cp_text, p.cp_menu),
                     ("menu hover", p.cp_text, p.cp_menu_hover),
                     ("field", p.field_text, p.field_bg),
                     ("button", p.btn_text, p.btn_bg),
@@ -206,11 +253,23 @@ mod tests {
                     ("disabled", p.cp_text_disabled, p.cp_bg),
                     ("btn disabled", p.btn_disabled_text, p.btn_bg),
                     ("accent", p.accent, p.cp_bg),
+                    ("accent on card", p.accent, p.card),
+                    ("accent ink", p.accent_ink, p.accent),
                 ] {
                     let r = contrast_ratio_rgb(fg, bg);
                     assert!(r >= 3.0, "light={light} accent={accent:?} {role}: {r:.2}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn corner_style_returns_zero_for_classic_and_rounded_for_modern() {
+        let c = Palette::for_mode_style(false, "#0078d7", UiStyle::Classic);
+        let m = Palette::for_mode_style(false, "#0078d7", UiStyle::Modern);
+        assert_eq!(c.radius(12, 300, 120, 2.0), 0);
+        assert_eq!(c.pill_radius(120, 32, 2.0), 0);
+        assert_eq!(m.radius(12, 300, 120, 2.0), 24);
+        assert_eq!(m.pill_radius(120, 32, 2.0), 16);
     }
 }

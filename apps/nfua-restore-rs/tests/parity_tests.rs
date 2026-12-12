@@ -486,6 +486,14 @@ fn send_key(conn: &RustConnection, keysym: u32) {
     conn.flush().unwrap();
 }
 
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn test_live_x11_wizard_navigation_and_geom_persistence() {
     let tmp = TempDirGuard::new("x11-wizard");
@@ -498,15 +506,17 @@ fn test_live_x11_wizard_navigation_and_geom_persistence() {
     let (conn, screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
     let xroot = conn.setup().roots[screen_num].root;
 
-    let mut child = clean_cmd(&home, &root, &proc_dir)
-        .env("DISPLAY", &xvfb.disp)
-        .env("NFUA_SCALE_FACTOR", "2")
-        .env("NFUA_SHELL_THEME", "dark")
-        .args(["--standalone", "--wizard"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn nfua-restore-rs wizard");
+    let mut child = ChildGuard(
+        clean_cmd(&home, &root, &proc_dir)
+            .env("DISPLAY", &xvfb.disp)
+            .env("NFUA_SCALE_FACTOR", "2")
+            .env("NFUA_SHELL_THEME", "dark")
+            .args(["--standalone", "--wizard"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn nfua-restore-rs wizard"),
+    );
 
     // Wait for window to map
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -552,7 +562,7 @@ fn test_live_x11_wizard_navigation_and_geom_persistence() {
     let exit_dl = Instant::now() + Duration::from_secs(5);
     let mut exited = false;
     while Instant::now() < exit_dl {
-        if let Some(st) = child.try_wait().unwrap() {
+        if let Some(st) = child.0.try_wait().unwrap() {
             assert!(st.success(), "wizard exited with {st:?}");
             exited = true;
             break;
@@ -560,8 +570,8 @@ fn test_live_x11_wizard_navigation_and_geom_persistence() {
         std::thread::sleep(Duration::from_millis(25));
     }
     if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.0.kill();
+        let _ = child.0.wait();
         panic!("wizard did not exit on Escape");
     }
 
@@ -645,15 +655,17 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
     let xroot = conn.setup().roots[screen_num].root;
 
     // 1. Wizard: click Next -> List, click "Show more restore points" checkbox, click "Scan" -> Scan view, Escape -> close
-    let mut child = clean_cmd(&home, &root, &proc_dir)
-        .env("DISPLAY", &xvfb.disp)
-        .env("NFUA_SCALE_FACTOR", "2")
-        .env("NFUA_SHELL_THEME", "dark")
-        .args(["--standalone", "--wizard"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        clean_cmd(&home, &root, &proc_dir)
+            .env("DISPLAY", &xvfb.disp)
+            .env("NFUA_SCALE_FACTOR", "2")
+            .env("NFUA_SHELL_THEME", "dark")
+            .args(["--standalone", "--wizard"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut win = None;
@@ -697,25 +709,26 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
     send_key(&conn, 0xff1b);
     let dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < dl {
-        if let Some(st) = child.try_wait().unwrap() {
+        if let Some(st) = child.0.try_wait().unwrap() {
             assert!(st.success());
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 
     // 2. CreateDialog: real typing changes pixels & enables Create, Escape exits cleanly
-    let mut create_child = clean_cmd(&home, &root, &proc_dir)
-        .env("DISPLAY", &xvfb.disp)
-        .env("NFUA_SCALE_FACTOR", "2")
-        .env("NFUA_SHELL_THEME", "light")
-        .args(["--standalone", "--create-dialog"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut create_child = ChildGuard(
+        clean_cmd(&home, &root, &proc_dir)
+            .env("DISPLAY", &xvfb.disp)
+            .env("NFUA_SCALE_FACTOR", "2")
+            .env("NFUA_SHELL_THEME", "light")
+            .args(["--standalone", "--create-dialog"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     let dl2 = Instant::now() + Duration::from_secs(5);
     let mut cwin = None;
@@ -746,7 +759,7 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
     let dl3 = Instant::now() + Duration::from_secs(5);
     let mut exited = false;
     while Instant::now() < dl3 {
-        if let Some(st) = create_child.try_wait().unwrap() {
+        if let Some(st) = create_child.0.try_wait().unwrap() {
             assert!(st.success());
             exited = true;
             break;
@@ -754,8 +767,6 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
         std::thread::sleep(Duration::from_millis(25));
     }
     if !exited {
-        let _ = create_child.kill();
-        let _ = create_child.wait();
         panic!("create dialog did not exit on Escape");
     }
 }

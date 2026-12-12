@@ -10,10 +10,10 @@ pub const REFUSAL_WORDS: &str =
     "Started from an automation session (agent-session variables): Disk Cleanup only \
      scans here (--scan --json, --plan). Open Disk Cleanup from the Start menu to delete files.";
 
-const DEFAULT_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY_", "AGY_"];
-
+/// Extra plain prefixes from `automation.txt`; the built-in agent-session prefixes are matched by
+/// hash in `agent_gate`.
 fn load_prefixes(env_map: Option<&HashMap<String, String>>) -> Vec<String> {
-    let mut prefixes: Vec<String> = DEFAULT_PREFIXES.iter().map(|s| (*s).to_string()).collect();
+    let mut prefixes: Vec<String> = Vec::new();
 
     let mut candidates = Vec::new();
     let override_path = match env_map {
@@ -47,6 +47,11 @@ pub fn in_environ(env_map: Option<&HashMap<String, String>>) -> bool {
     let prefixes = load_prefixes(env_map);
     let check_pair = |k: &str, v: &str| -> bool {
         if k == "NFUA_AUTOMATION" && !v.is_empty() && v != "0" {
+            return true;
+        }
+        if nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             return true;
         }
         prefixes.iter().any(|p| k.starts_with(p.as_str()))

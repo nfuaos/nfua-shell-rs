@@ -55,7 +55,7 @@ pub fn canonical_system_slot(name: &str) -> Option<&'static str> {
 /// Recolour a monochrome `IconPixmap` preserving its alpha channel.
 pub fn tint_pixmap(src: &IconPixmap, rgb: (u8, u8, u8)) -> IconPixmap {
     let mut out = src.rgba.clone();
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[0] = rgb.0;
         px[1] = rgb.1;
         px[2] = rgb.2;
@@ -272,7 +272,7 @@ impl GlyphCanvas {
 
     fn into_pixmap(self, rgb: (u8, u8, u8)) -> IconPixmap {
         let mut rgba = vec![0u8; self.alpha.len() * 4];
-        for (a, dst) in self.alpha.iter().zip(rgba.chunks_exact_mut(4)) {
+        for (a, dst) in self.alpha.iter().zip(rgba.as_chunks_mut::<4>().0) {
             let av = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
             if av > 0 {
                 dst[0] = rgb.0;
@@ -855,9 +855,9 @@ pub fn set_window_icon<C: Connection>(conn: &C, win: Window) {
                     (r, g, b) = (0x10, 0x38, 0x60);
                 }
                 // Bell body white
-                let in_bell = (fx >= 17.5 && fx <= 30.5 && fy >= 16.0 && fy <= 23.5)
+                let in_bell = ((17.5..=30.5).contains(&fx) && (16.0..=23.5).contains(&fy))
                     || ((fx - 24.0).hypot(fy - 16.5) <= 6.5)
-                    || (fx >= 15.5 && fx <= 32.5 && fy >= 22.0 && fy <= 24.2)
+                    || ((15.5..=32.5).contains(&fx) && (22.0..=24.2).contains(&fy))
                     || ((fx - 24.0).hypot(fy - 25.5) <= 2.0);
                 if in_bell {
                     (r, g, b) = (0xff, 0xff, 0xff);
@@ -912,7 +912,7 @@ mod tests {
             let light = render_system_glyph(slot, 64, (0, 0, 0));
             assert_eq!((dark.w, dark.h), (64, 64));
             assert!(
-                dark.rgba.chunks_exact(4).any(|p| p[3] > 128),
+                dark.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 128),
                 "{slot} dark empty"
             );
             assert_ne!(dark.rgba, light.rgba, "{slot} did not re-tint");

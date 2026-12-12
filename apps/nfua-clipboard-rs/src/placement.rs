@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nfua_common_rs::paths;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
@@ -132,7 +132,7 @@ fn is_desktop_window(conn: &RustConnection, win: Window, win_type_atom: Atom, de
         .unwrap_or(false)
 }
 
-fn saved_tray_point(data_root: &PathBuf, scale: f32) -> Option<(i32, i32)> {
+fn saved_tray_point(data_root: &Path, scale: f32) -> Option<(i32, i32)> {
     let raw = fs::read_to_string(data_root.join("tray.json")).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let x = v.get("x")?.as_i64()? as f32;
@@ -151,7 +151,7 @@ pub fn compute_flyout_pos(
     prev_window: Window,
     win_type_atom: Atom,
     desktop_atom: Atom,
-    data_root: &PathBuf,
+    data_root: &Path,
     geom_store: Option<&WindowGeomStore>,
     w: i32,
     h: i32,

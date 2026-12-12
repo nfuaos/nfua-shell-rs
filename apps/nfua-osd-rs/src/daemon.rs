@@ -17,6 +17,7 @@ use crate::wire::{self, OsdSettings};
 use nfua_common_rs::assets;
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::theme::{self, ThemeCache, ThemeTarget};
@@ -191,6 +192,7 @@ struct OsdDaemon {
     text_renderer: TextRenderer,
     render_state: RenderState,
     render_report: RenderReport,
+    bgrx_scratch: Vec<u8>,
     visible: bool,
     geometry: Rect,
     inside: bool,
@@ -221,8 +223,17 @@ impl OsdDaemon {
         let depth = screen.root_depth;
         let root_visual = screen.root_visual;
 
-        let scale = x11::app_scale(wire::APP);
+        let scale = {
+            let s = x11::app_scale(wire::APP);
+            let strict = f64::from(nfua_common_rs::shm_surface::detect_scale_strict(Some(&conn), screen_num));
+            if (s - 1.0).abs() < 0.01 && (strict - 1.0).abs() > 0.01 {
+                strict.clamp(1.0, 4.0)
+            } else {
+                s
+            }
+        };
         let settings = OsdSettings::load();
+        let _ = i18n::reload_active_locale();
         let theme_cache = ThemeCache::new();
         let text_renderer = TextRenderer::new();
 
@@ -350,6 +361,7 @@ impl OsdDaemon {
             theme::fonts_file(),
             assets::icons_file(),
             bar::geometry_file(),
+            i18n::locale_file(),
         ];
         let file_watcher = FileWatcher::new(&watched_files).ok();
 
@@ -367,6 +379,7 @@ impl OsdDaemon {
             text_renderer,
             render_state,
             render_report: RenderReport::default(),
+            bgrx_scratch: Vec::new(),
             visible: false,
             geometry: Rect {
                 x: 0,
@@ -475,7 +488,7 @@ impl OsdDaemon {
             return;
         }
         let mut rgba = vec![0u8; expected];
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(reply.data.chunks_exact(4)) {
+        for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(reply.data.as_chunks::<4>().0.iter()) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
@@ -531,7 +544,7 @@ impl OsdDaemon {
             return;
         };
         self.render_report = report;
-        let bgrx = render::pixmap_to_bgrx(&pm);
+        render::pixmap_to_bgrx_into(&pm, &mut self.bgrx_scratch);
         let w = pm.width() as usize;
         let h = pm.height() as usize;
         let row_bytes = w * 4;
@@ -551,7 +564,7 @@ impl OsdDaemon {
                 y as i16,
                 0,
                 self.depth,
-                &bgrx[start..end],
+                &self.bgrx_scratch[start..end],
             );
             y += rows;
         }
@@ -661,10 +674,14 @@ impl OsdDaemon {
 
     fn handle_inotify_changes(&mut self, paths: &[std::path::PathBuf]) {
         let tb_path = bar::geometry_file();
+        let loc_path = i18n::locale_file();
         let mut need_reposition = false;
         let mut need_repaint = false;
         for p in paths {
-            if *p == tb_path {
+            if *p == loc_path {
+                let _ = i18n::reload_active_locale();
+                need_repaint = true;
+            } else if *p == tb_path {
                 need_reposition = true;
             } else {
                 need_repaint = true;
@@ -878,8 +895,9 @@ impl OsdDaemon {
             }
             None => {
                 if self.settings.enabled {
+                    let _ = i18n::reload_active_locale();
                     self.show_text(TextContent {
-                        title: "No audio output device".into(),
+                        title: i18n::tr("No audio output device").into(),
                         sub: String::new(),
                         icon: "audio-volume-muted".into(),
                         slot: None,

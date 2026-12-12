@@ -287,19 +287,85 @@ in one read holds that request until the kernel gives up.
 
 ### HwSetup1, Gpu1, ChargeLimit1, Locale1
 
-Each has `GetInfo -> s info` (no polkit) and one change. No signals.
+Each has `GetInfo -> s info` (no polkit) and one change; ChargeLimit1 also carries the Settings
+Laptop page (`GetLaptopInfo` plus four changes under the same action, so an upgrade needs no new
+polkit or D-Bus file). No signals.
 
 | Service | Method | in -> out | Action |
 |---|---|---|---|
 | HwSetup1 | `SetRegdomain` | `s country -> s result` | `hwsetup.regdomain` |
 | Gpu1 | `SetPowerLimit` | `u watts -> s result` | `gpu.set-power-limit` |
+| Gpu1 | `SetClockPolicy` | `s mode, u vram_floor_mhz, u core_cap_mhz, b persist -> s result` | `gpu.set-power-limit` |
+| Gpu1 | `ApplyPowerPlan` | `s plan -> s result` | none (open: only `power-saver`, `balanced`, `performance`, `max-performance`, each within the card's own clocks) |
+| Gpu1 | `GetCpuClockInfo` | `-> s info` | none (open, like `GetInfo`) |
+| Gpu1 | `SetCpuClockPolicy` | `s mode, u min_floor_mhz, u max_cap_mhz, s governor, s epp, b turbo_on, b persist -> s result` | `gpu.set-power-limit` |
+| Gpu1 | `ApplyCpuPowerPlan` | `s plan -> s result` | none (open: the four plans only, each within the processor's own range) |
+| Gpu1 | `ApplyDisplayXorg` | `s spec_json -> s result` | `gpu.set-power-limit` |
+| Gpu1 | `ClearDisplayXorg` | `-> s result` | `gpu.set-power-limit` |
 | ChargeLimit1 | `SetChargeLimit` | `u percent -> s result` | `chargelimit.set-limit` |
+| ChargeLimit1 | `GetLaptopInfo` | `-> s info` | none (open, like `GetInfo`) |
+| ChargeLimit1 | `SetCpuPowerUnlock` | `b enabled -> s result` | `chargelimit.set-limit` |
+| ChargeLimit1 | `SetFanProfile` | `s mode -> s result` | `chargelimit.set-limit` |
+| ChargeLimit1 | `SetIntelPsrFix` | `b disabled -> s result` | `chargelimit.set-limit` |
+| ChargeLimit1 | `SetLaptopExtra` | `s key, b enabled -> s result` | `chargelimit.set-limit` |
 | Locale1 | `AddLocale` | `s name -> s result` | `locale.add` |
 
 The values are checked against the hardware before the prompt; Gpu1 checks again after it. Gpu1,
 ChargeLimit1 and Locale1 share the state folder `/var/lib/nfua-settings` and therefore one `changes.log`
 (the old helpers had one log each; HwSetup1 wrote `regdomain-changes.log`). `AddLocale` of a format that is
 already there answers without a prompt.
+
+Gpu1 clock policy (new in 1.3, no old helper): `GetInfo` adds `telemetry` and `clocks`. Modes `stock`,
+`snappy` (memory clock floor = the card's own memory clock closest to 48 %..55 % of its highest), `max` and
+`custom` are kept in `/etc/nfua/gpu-clocks.json`; with `persist` the unit `nfua-gpu-clocks.service`
+(`ConditionACPower=true`) runs `nfua-helperd --gpu-boot-apply` at boot (no file = the snappy floor). Power
+plans skip a `custom` policy (`follow_power_plan: false`), use stock clocks on battery power, and set the
+AMD driver's `power_dpm_force_performance_level` when there is no NVIDIA card.
+
+Gpu1 hybrid and integrated graphics: Intel `i915` (`gt_min_freq_mhz`) and `xe`
+(`device/tileN/gtN/freq0/min_freq`) get a GT clock floor per plan (battery or power-saver = RPn, balanced =
+50 %, performance = 70 % of RPn..RP0, max-performance = RP0; never above the current upper limit). On a
+laptop whose NVIDIA cards all sleep in runtime D3 (`power/runtime_status` = `suspended`), `ApplyPowerPlan`
+and `--gpu-boot-apply` never start `nvidia-smi` (it would wake the card) and reply
+`nvidia_rtd3_suspended: true`. Next to an NVIDIA card the AMD / Intel part is reported under `integrated`.
+The boot job also sets the AMD level and the Intel floor of the kept plan, and exits 0 without any of these
+graphics; `nfua-gpu-clocks.service` now only needs `/sys/class/drm` (no NVIDIA-only conditions).
+
+Gpu1 processor clocks (new in 1.4, no old helper; sysfs cpufreq only, any AMD or Intel processor):
+`GetCpuClockInfo` (open) reports the driver, the hardware and current range, governor, energy preference
+(EPP), turbo (`intel_pstate/no_turbo`, else `cpufreq/boost`), `form_factor` (`desktop` / `laptop`: a
+battery of the computer itself, never a `scope=Device` mouse or keyboard battery, else a portable SMBIOS
+chassis type) and `on_battery`; without cpufreq (a clock fixed in the firmware) it answers
+`available: false` with a note and the `/proc/cpuinfo` clock. `SetCpuClockPolicy` (`gpu.set-power-limit`)
+takes a plan mode (its preset) or `custom` (min / max MHz within the processor's range, `0` = its own
+limit; governor and EPP from the kernel's lists, empty = unchanged); `ApplyCpuPowerPlan` (open, the four
+plans only) writes a fixed preset for desktop / laptop on AC or a laptop on battery, skips without cpufreq
+(`no_cpufreq`) or under a custom policy (`custom_override_active`). The policy is kept in
+`/etc/nfua/cpu-clocks.json`; with `persist` the separate unit `nfua-cpu-clocks.service`
+(`ConditionPathExists=/sys/devices/system/cpu/cpu0/cpufreq`, `ConditionACPower=true`) runs
+`nfua-helperd --cpu-boot-apply` (no file = the balanced preset), so processors without an NVIDIA card
+keep their policy too. `GetInfo` `clocks` also gains `form_factor`.
+
+## New services (no old helper)
+
+### Memory1
+
+`io.github.nfuaos.Memory1` (`--service memory`), for Task Manager's "Free RAM". Its bus, activation and
+polkit files are in `data/memory/`.
+
+| Method | Signature | Access |
+|---|---|---|
+| `GetInfo` | `-> s` | open: `version`, `available_kb`, `cooldown_secs` |
+| `ReclaimMemory` | `-> s` | `memory.reclaim` (automation gate, prompt, audit log) |
+
+`ReclaimMemory` reads `MemAvailable`, calls `sync()`, writes `3` to `/proc/sys/vm/drop_caches` and `1`
+to `/proc/sys/vm/compact_memory` (a kernel without it is noted once and skipped), reads `MemAvailable`
+again and answers `{"before_kb", "after_kb", "freed_kb", "compacted", "compact_skipped"}` (`freed_kb`
+never below 0). While a game runs (`/run/nfua-sched-pub/state` has `mode=esports`, a non-empty
+`game_pids=`, or `games=` above 0), compaction is left out, `compact_skipped` is `true` and a `status`
+text says why. One request runs at a time: another one, while the first is open (prompt included), gets
+`Busy` at once. A request within 10 s after the last one finished is refused with `Busy` too. Both
+refusals come before the prompt. No signals.
 
 ## Not part of this binary
 

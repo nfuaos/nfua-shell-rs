@@ -7,7 +7,7 @@
 //! Every change goes through AccountsService + polkit (`ALLOW_INTERACTIVE_AUTHORIZATION`) and
 //! the stage-2 root helper `io.github.nfuaos.Accounts1`. Own passwords are set ONLY via
 //! AccountsService `SetPassword` with an in-process yescrypt hash (never `passwd` / PAM).
-//! Automation sessions (`CLAUDE*` in env or ancestor chain) and `$NFUA_ACCOUNTS_READONLY` stay
+//! Agent sessions (see `agent_gate`, in env or ancestor chain) and `$NFUA_ACCOUNTS_READONLY` stay
 //! strictly read-only.
 
 mod accounts;
@@ -27,6 +27,7 @@ use autologin as AL;
 use changes::{self as C, ChangeError, Changes, ExpiryPolicy};
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
 use serde_json::{json, Value};
@@ -468,6 +469,7 @@ fn __nfua_orig_main() -> ExitCode  {
 }
 
 fn run_main(raw_args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     if raw_args.first().map(String::as_str) == Some("-h")
         || raw_args.first().map(String::as_str) == Some("--help")
     {
@@ -855,8 +857,15 @@ mod tests {
 
     #[test]
     fn test_palette_dark_and_light_distinct() {
-        let d = palette::Palette::for_mode(ThemeMode::Dark, "#0078d7");
-        let l = palette::Palette::for_mode(ThemeMode::Light, "#0078d7");
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        let d = palette::Palette::from_tokens_corners(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7"),
+            palette::CornerStyle::Rounded,
+        );
+        let l = palette::Palette::from_tokens_corners(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
+            palette::CornerStyle::Rounded,
+        );
         assert!(!d.light && l.light);
         assert_eq!(d.cp_page, (0x06, 0x07, 0x09));
         assert_eq!(l.cp_page, (0xf5, 0xf6, 0xf9));

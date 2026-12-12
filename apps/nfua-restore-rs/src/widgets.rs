@@ -347,7 +347,7 @@ pub fn draw_button(
 
     if let Some(ic) = st.icon {
         let iy = rect.y + (rect.h - icon_sz) / 2;
-        icons::draw_icon(surf, icons, ic, None, start_x, iy, icon_sz, fg);
+        icons::draw_icon(surf, icons, ic, None, (start_x, iy), icon_sz, fg);
         surf.draw_text(
             text_eng,
             start_x + icon_sz + gap,
@@ -630,10 +630,13 @@ pub fn draw_groupbox(
     let lay = text_eng.layout_line(title, UI_LPX, scale, FontRole::UiRegular);
     let tx = rect.x + spx(8, scale);
     let pad = spx(4, scale);
+    let max_title_w = (rect.w - spx(20, scale)).max(spx(20, scale));
+    let drawn_title = text_eng.elide_right(title, max_title_w, UI_LPX, scale, FontRole::UiRegular);
+    let fill_w = lay.width_phys.min(max_title_w);
     surf.fill_rect(
         tx - pad,
         rect.y,
-        lay.width_phys + pad * 2,
+        fill_w + pad * 2,
         lay.line_height_phys.max(spx(16, scale)),
         pal.dialog,
     );
@@ -642,7 +645,7 @@ pub fn draw_groupbox(
         tx,
         rect.y + lay.ascent_phys,
         rect.x + rect.w - spx(8, scale),
-        title,
+        &drawn_title,
         UI_LPX,
         scale,
         FontRole::UiRegular,

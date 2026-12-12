@@ -1,6 +1,8 @@
 //! Milestone 2 live tests: selective compositing, snapping, window memory, keys, menu, polish.
 
 use super::*;
+
+mod mixed_dpi;
 use serde_json::json;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::sync::{ConnectionExt as _, Int64};
@@ -24,7 +26,7 @@ impl Lab {
         self.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom
     }
 
-    fn key(&self, sym: u32, down: bool) {
+    pub(crate) fn key(&self, sym: u32, down: bool) {
         let min = self.conn.setup().min_keycode;
         let n = self.conn.setup().max_keycode - min + 1;
         let map = self.conn.get_keyboard_mapping(min, n).unwrap().reply().unwrap();
@@ -1065,6 +1067,7 @@ fn alt_f4_sends_wm_delete_window() {
     lab.chord(&[ALT, F4]);
     assert_eq!(asked(win), 1);
     assert!(lab.viewable(win), "graceful: the client decides");
+    assert!(lab.shutdown_dialog_calls().is_empty(), "a window of its own: no Shut Down box");
     // Num Lock on.
     lab.chord(&[NUM_LOCK]);
     lab.chord(&[ALT, F4]);
@@ -1077,6 +1080,8 @@ fn alt_f4_sends_wm_delete_window() {
     lab.chord(&[ALT, F4]);
     assert_eq!(asked(desk), 0);
     assert!(lab.viewable(desk));
+    // Alt+F4 on the desktop opens the Shut Down box instead, once per press.
+    until("the Shut Down box", || lab.shutdown_dialog_calls() == ["--shutdown-dialog"]);
 }
 
 #[test]
@@ -1449,4 +1454,529 @@ fn sources_name_no_third_party_products_or_people() {
         }
     }
     assert!(seen > 15, "looked at {seen} files");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Window physics
+// -------------------------------------------------------------------------------------------------
+
+/// Context switches of a process so far: every wake-up from `poll(2)` counts one.
+fn wakeups(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .filter(|l| l.starts_with("voluntary_ctxt_switches") || l.starts_with("nonvoluntary_ctxt_switches"))
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .sum()
+}
+
+impl Lab {
+    /// Frame geometry of a top-level frame in one request (position and size from the same moment,
+    /// also while the WM moves it every few milliseconds).
+    fn frame_now(&self, win: Window) -> (i32, i32, i32, i32) {
+        let g = self.conn.get_geometry(self.parent(win)).unwrap().reply().unwrap();
+        (g.x.into(), g.y.into(), g.width.into(), g.height.into())
+    }
+
+    /// Frames seen until `win` rests at `want` and the WM reports nothing gliding.
+    fn glide_until(&self, win: Window, want: (i32, i32, i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let now = self.frame_now(win);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+            if now == want && self.status()["gliding_windows"] == 0 {
+                return seen;
+            }
+            assert!(Instant::now() < end, "never came to rest at {want:?}: {seen:?}");
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn physics_setting(&self, mode: &str) {
+        self.frames_config(json!({ "window_physics": mode }));
+        until("the physics setting to reload live", || self.status()["window_physics"] == mode);
+    }
+}
+
+#[test]
+fn window_physics_glides_transitions_settles_exactly_and_then_sleeps() {
+    let mut lab = Lab::bare("physics");
+    lab.configure(json!({"key_bindings": true}));
+    lab.frames_config(json!({"window_physics": "springs"}));
+    let wm = lab.start_wm(&[]);
+    let st = lab.status();
+    assert_eq!((st["window_physics"].clone(), st["frame_look"]["window_physics"].clone()), (json!("springs"), json!("springs")));
+    assert_eq!(st["gliding_windows"], 0);
+    lab.dock();
+    let win = lab.normal(400, 300, 800, 600);
+    let floating = (400, 300, 804, 664);
+    assert_eq!(lab.outer(win), floating, "mapping places at once");
+
+    // Super+Left glides from the floating rect into the left half: frames in between, exact end.
+    lab.chord(&[SUPER, LEFT]);
+    let seen = lab.glide_until(win, (0, 0, 1920, 2080));
+    let between = seen.iter().filter(|r| **r != floating && **r != (0, 0, 1920, 2080)).count();
+    assert!(between >= 2, "a glide, not a jump: {seen:?}");
+    // Crisp springs never swing past the target.
+    assert!(seen.iter().all(|r| r.0 >= 0 && r.0 <= 400 && r.2 <= 1920 && r.3 <= 2080), "{seen:?}");
+    assert_eq!(lab.inner(win), (2, 62, 1916, 2016), "client in sync once still");
+
+    // Maximize and restore (title button double-click path is the same toggle) glide too.
+    lab.chord(&[SUPER, UP]);
+    lab.chord(&[SUPER, UP]);
+    lab.glide_until(win, (0, 0, 3840, 2080));
+    assert!(lab.states(win).contains(&lab.a._NET_WM_STATE_MAXIMIZED_VERT));
+    lab.chord(&[SUPER, DOWN]);
+    lab.glide_until(win, floating);
+
+    // At rest the WM sleeps: no frame timer, no wake-ups while nothing happens.
+    let pid = lab.wms[wm].id();
+    sleep(Duration::from_millis(100));
+    let before = wakeups(pid);
+    sleep(Duration::from_millis(700));
+    let woke = wakeups(pid) - before;
+    assert!(woke <= 2, "an idle WM woke {woke} times in 700 ms");
+
+    // Fullscreen is always instant, also in the middle of a glide.
+    lab.chord(&[SUPER, RIGHT]);
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(win), (0, 0, 3840, 2160), "fullscreen at once");
+    assert_eq!(lab.client_status(win)["gliding"], false);
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(win), (1920, 0, 1920, 2080), "back into its zone at once");
+
+    // Off again (live): instant like before.
+    lab.physics_setting("off");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), floating, "out of the right half at once");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), (0, 0, 1920, 2080));
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), (1920, 0, 1920, 2080), "around to the other side");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), floating);
+
+    // Elastic: snaps glide and settle exactly as well.
+    lab.physics_setting("elastic");
+    lab.chord(&[SUPER, RIGHT]);
+    let seen = lab.glide_until(win, (1920, 0, 1920, 2080));
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.iter().all(|r| r.0 + r.2 <= 3840 && r.1 >= 0), "never past the workarea: {seen:?}");
+    lab.chord(&[SUPER, LEFT]);
+    lab.glide_until(win, floating);
+}
+
+#[test]
+fn an_elastic_flick_glides_on_inside_the_workarea_and_a_held_drag_tracks_the_pointer() {
+    let mut lab = Lab::bare("flick");
+    lab.frames_config(json!({"window_physics": "elastic"}));
+    lab.start_wm(&[]);
+    lab.dock();
+    let win = lab.normal(400, 300, 800, 600);
+    let (ox, oy, w, h) = lab.outer(win);
+    let grab = (ox + 300, oy + 30);
+    lab.pointer(grab.0, grab.1);
+    lab.button(1, true);
+    lab.settle();
+    // While the button is held the frame follows the pointer 1:1, nothing glides.
+    for i in 1..=6 {
+        lab.pointer(grab.0 + 100 * i, grab.1);
+    }
+    lab.settle();
+    assert_eq!(lab.outer(win), (ox + 600, oy, w, h), "held: exactly under the pointer");
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    // A fast flick to the right and let go at once: it carries on, then rests inside the workarea.
+    for i in 1..=6 {
+        lab.pointer(grab.0 + 600 + 50 * i, grab.1);
+    }
+    lab.button(1, false);
+    let released = ox + 900;
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut last = lab.frame_now(win);
+    while lab.status()["gliding_windows"] != 0 {
+        last = lab.frame_now(win);
+        assert!(last.0 >= 0 && last.0 + last.2 <= 3840 && last.1 >= 0 && last.1 + last.3 <= 2080, "{last:?}");
+        assert!(Instant::now() < end, "never came to rest");
+        sleep(Duration::from_millis(2));
+    }
+    let rest = lab.outer(win);
+    assert!(rest.0 > released, "the throw carried it on: released at {released}, rests at {rest:?} (last {last:?})");
+    assert!(rest.0 + rest.2 <= 3840, "fully inside the workarea: {rest:?}");
+    assert_eq!((rest.1, rest.2, rest.3), (oy, w, h), "a sideways flick keeps height and size");
+}
+
+#[test]
+fn the_open_pop_in_runs_only_for_opengl_windows_and_leaves_no_trace() {
+    let mut lab = Lab::bare("popin");
+    lab.configure(json!({"selective_composite_backend": "glx"}));
+    lab.frames_config(json!({"window_physics": "springs"}));
+    lab.start_wm(&[]);
+    // A plain window just appears: no pop-in, no timer.
+    let plain = lab.normal(2400, 300, 600, 400);
+    assert_eq!(lab.client_status(plain)["gliding"], false);
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    let (win, kid, counters) = lab.embedder(2);
+    until("the redirect", || lab.redirected(win));
+    if lab.client_status(win)["backend"] != "glx" {
+        eprintln!("NOT TESTED: no usable GLX on the private server");
+        return;
+    }
+    // Just opened and shown through OpenGL: it pops in (a spring of ~0.3 s, so it is still running).
+    assert_eq!(lab.client_status(win)["gliding"], true, "the pop-in started");
+    let mut frames = 0;
+    for v in [2u32, 4, 6, 8, 10, 12] {
+        lab.count(counters[1], v - 1);
+        lab.fill(kid, 0x102030 * (v / 2));
+        lab.count(counters[1], v);
+        frames += 1;
+        sleep(Duration::from_millis(20));
+    }
+    until("the pop-in to end", || lab.status()["gliding_windows"] == 0);
+    assert_eq!(frames, 6);
+    lab.fill(kid, 0x6699cc);
+    lab.count(counters[1], 13);
+    lab.count(counters[1], 14);
+    // Full size and fully opaque at the end: corners and centre show the client, the border is intact.
+    until("the last frame, full size and opaque", || {
+        lab.pixel(800, 700) == 0x6699cc && lab.pixel(403, 363) == 0x6699cc && lab.pixel(1199, 959) == 0x6699cc
+    });
+    assert_eq!(lab.pixel(400, 600), 0x4c4e51, "the border");
+    assert_eq!(lab.frame_now(win), (400, 300, 804, 664), "the pop-in never moves the frame");
+    // Fullscreen stays direct at once.
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert!(!lab.redirected(win));
+    assert_eq!(lab.outer(win), (0, 0, 3840, 2160));
+    assert_eq!(lab.status()["gliding_windows"], 0);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Fullscreen game launch
+// -------------------------------------------------------------------------------------------------
+
+impl Lab {
+    /// A game window as a fullscreen Vulkan/SDL game creates it: undecorated, placed, asking for direct
+    /// drawing, with the extended frame counter and the sync protocol. Not mapped yet.
+    fn game_window(&self, x: i16, y: i16, w: u16, h: u16, bypass: bool, child: bool) -> Window {
+        let win = self.raw_window(x, y, w, h);
+        self.user_position(win, x.into(), y.into());
+        self.class(win, "game", "Game");
+        let m = self.a._MOTIF_WM_HINTS;
+        self.conn.change_property32(PropMode::REPLACE, win, m, m, &[2, 0, 0, 0, 0]).unwrap();
+        if bypass {
+            let b = self.atom("_NET_WM_BYPASS_COMPOSITOR");
+            self.conn.change_property32(PropMode::REPLACE, win, b, AtomEnum::CARDINAL, &[1]).unwrap();
+        }
+        let sync = self.atom("_NET_WM_SYNC_REQUEST");
+        self.conn.change_property32(PropMode::REPLACE, win, self.a.WM_PROTOCOLS, AtomEnum::ATOM, &[sync]).unwrap();
+        self.counters(win, 2);
+        if child {
+            self.child(win, w, h);
+        }
+        win
+    }
+
+    /// Watch `win` for `ms`: whether it was ever redirected while looked at.
+    fn ever_redirected(&self, win: Window, ms: u64) -> bool {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut seen = false;
+        while Instant::now() < end {
+            seen |= self.redirected(win);
+            sleep(Duration::from_millis(1));
+        }
+        seen
+    }
+
+    /// The geometry notices `win` got (real and synthetic), as `(x, y, w, h)`.
+    fn configures(&self, win: Window) -> Vec<(i16, i16, u16, u16)> {
+        self.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::ConfigureNotify(c) if c.window == win => Some((c.x, c.y, c.width, c.height)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// A game launched straight into borderless fullscreen draws directly from its first frame: it is never
+/// redirected (not even for a moment), never gets a title bar, never sees another geometry than the
+/// monitor, and covers the taskbar at once. A redirect followed by a release is a switch between
+/// composited and direct scanout that a display can show as a blank.
+#[test]
+fn borderless_fullscreen_game_draws_directly_from_its_first_frame() {
+    for backend in ["present", "copy", "glx"] {
+        let lab = Lab::with("game-launch", json!({"selective_composite_auto": true, "selective_composite_backend": backend}));
+        let dock = lab.dock();
+        let fs_active = lab.atom("_NFUA_FULLSCREEN_ACTIVE");
+        for (bypass, child) in [(true, false), (true, true), (false, false), (false, true)] {
+            let what = format!("{backend} bypass={bypass} child={child}");
+            let win = lab.game_window(0, 0, 3840, 2160, bypass, child);
+            lab.events();
+            lab.map(win);
+            assert!(!lab.ever_redirected(win, 300), "{what}: redirected on launch");
+            lab.settle();
+            let sizes = lab.configures(win);
+            assert!(!sizes.is_empty() && sizes.iter().all(|&s| s == (0, 0, 3840, 2160)), "{what}: {sizes:?}");
+            assert_eq!(lab.extents(win), [0, 0, 0, 0], "{what}");
+            assert_eq!(lab.outer(win), (0, 0, 3840, 2160), "{what}");
+            assert_eq!(lab.real_stack(&[dock, win]), [dock, win], "{what}: above the taskbar");
+            assert_eq!(lab.prop32(lab.root, fs_active), [1], "{what}");
+            lab.conn.destroy_window(win).unwrap();
+            lab.settle();
+            assert_eq!(lab.prop32(lab.root, fs_active), [0], "{what}");
+        }
+    }
+}
+
+/// The same game mapped windowed first and switched to fullscreen a moment later (the usual SDL order):
+/// with `_NET_WM_BYPASS_COMPOSITOR` it is never redirected on the way, and the switch lands on the
+/// monitor in one step.
+#[test]
+fn game_asking_for_direct_drawing_is_never_redirected_on_its_way_to_fullscreen() {
+    let lab = Lab::new("game-fs");
+    lab.dock();
+    for child in [false, true] {
+        let win = lab.game_window(1280, 720, 1280, 720, true, child);
+        lab.map_managed(win);
+        assert!(!lab.ever_redirected(win, 200), "child={child}: windowed");
+        lab.events();
+        lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+        assert!(!lab.ever_redirected(win, 200), "child={child}: going fullscreen");
+        let sizes = lab.configures(win);
+        assert!(!sizes.is_empty() && sizes.iter().all(|&s| s == (0, 0, 3840, 2160)), "child={child}: {sizes:?}");
+        assert_eq!(lab.inner(win), (0, 0, 3840, 2160));
+        lab.conn.destroy_window(win).unwrap();
+        lab.settle();
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Smooth synchronized interactive resize
+// -------------------------------------------------------------------------------------------------
+
+/// Unredirected frameless CSD browser-style client with `_NET_WM_SYNC_REQUEST` + extended counter:
+/// frame uses `NorthWest` gravity, interactive resize pairs configures with `_NET_WM_SYNC_REQUEST`,
+/// waits for counter ack (coalescing mid-frame bursts), falls back at 40 ms on a stalled client,
+/// and commits the exact final size immediately on release.
+#[test]
+fn unredirected_sync_client_resizes_in_lockstep_with_timeout_fallback() {
+    let lab = Lab::new("syncresize");
+    let a = &lab.a;
+    let sync_atom = lab.atom("_NET_WM_SYNC_REQUEST");
+
+    let win = lab.raw_window(500, 400, 800, 600);
+    lab.user_position(win, 500, 400);
+    lab.conn
+        .change_property32(PropMode::REPLACE, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])
+        .unwrap();
+    lab.conn
+        .change_property32(PropMode::REPLACE, win, a.WM_PROTOCOLS, AtomEnum::ATOM, &[sync_atom])
+        .unwrap();
+    let counters = lab.counters(win, 2);
+    lab.map_managed(win);
+    assert!(!lab.redirected(win), "frameless client without full child draws directly");
+
+    // Frame parent must keep NorthWest bit gravity so resizing never clears existing pixels.
+    let frame = lab.parent(win);
+    let frame_attrs = lab.conn.get_window_attributes(frame).unwrap().reply().unwrap();
+    assert_eq!(frame_attrs.bit_gravity, Gravity::NORTH_WEST);
+
+    let sync_requests = || -> Vec<(u32, u32)> {
+        lab.events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::ClientMessage(m) if m.window == win && m.type_ == a.WM_PROTOCOLS => {
+                    let d = m.data.as_data32();
+                    (d[0] == sync_atom).then_some((d[2], d[4]))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Start dragging the right outer resize ring (500 + 800 + 6 = 1306).
+    lab.events();
+    lab.pointer(1306, 700);
+    lab.button(1, true);
+    lab.settle();
+
+    // First motion past threshold: sends one _NET_WM_SYNC_REQUEST (extended=1) + resizes to 860x600.
+    lab.pointer(1366, 700);
+    until("first synchronized resize step", || lab.inner(win).2 == 860);
+    let reqs1 = sync_requests();
+    assert_eq!(reqs1.len(), 1, "exactly one sync request for first step: {reqs1:?}");
+    let (v1, ext1) = reqs1[0];
+    assert_eq!(ext1, 1, "uses extended sync counter");
+    assert_eq!(v1 % 2, 0, "target counter value must be even");
+
+    // While v1 is unacknowledged (< 40 ms), rapid pointer bursts must NOT flood new configures.
+    lab.pointer(1406, 700);
+    lab.pointer(1446, 700);
+    sleep(Duration::from_millis(16));
+    assert_eq!(lab.inner(win).2, 860, "held back while awaiting sync counter ack");
+    assert!(sync_requests().is_empty());
+
+    // An odd (painting) counter update must NOT unlock the next configure; the even target does.
+    lab.count(counters[1], v1 - 1);
+    sleep(Duration::from_millis(8));
+    assert_eq!(lab.inner(win).2, 860, "odd counter means frame still painting");
+    lab.count(counters[1], v1);
+    until("held-back resize advances immediately on sync ack", || lab.inner(win).2 == 940);
+    let reqs2 = sync_requests();
+    assert_eq!(reqs2.len(), 1, "coalesced burst produced one clean step: {reqs2:?}");
+    assert!(reqs2[0].0 > v1);
+
+    // Stalled client that stops acknowledging must NOT freeze resize past the 40 ms timeout fallback.
+    lab.pointer(1506, 700);
+    sleep(Duration::from_millis(55));
+    until("40 ms timeout fallback advances stalled resize", || lab.inner(win).2 == 1000);
+
+    // ButtonRelease ALWAYS commits the exact final pointer size immediately regardless of sync wait.
+    lab.pointer(1546, 700);
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.outer(win), (500, 400, 1040, 600), "exact final geometry on release");
+}
+
+#[test]
+fn reduce_motion_in_a11y_json_overrides_window_physics_live_and_at_startup() {
+    let mut lab = Lab::bare("reduce_motion");
+    lab.configure(json!({"key_bindings": true}));
+    lab.frames_config(json!({"window_physics": "elastic"}));
+    let a11y_path = lab.dir.join("config/nfua/shell/a11y.json");
+    fs::write(&a11y_path, json!({"reduce_motion": true}).to_string()).unwrap();
+
+    lab.start_wm(&[]);
+    assert_eq!(lab.status()["frame_look"]["window_physics"], "elastic");
+    assert_eq!(lab.status()["window_physics"], "off", "reduce_motion forces physics off at startup");
+
+    let win = lab.normal(400, 300, 800, 600);
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), (0, 0, 1920, 2160), "instant placement when reduce_motion is true");
+    assert_eq!(lab.status()["gliding_windows"], 0);
+
+    // Turning reduce_motion off reloads live without --reload.
+    fs::write(&a11y_path, json!({"reduce_motion": false}).to_string()).unwrap();
+    until("reduce_motion off live reload", || lab.status()["window_physics"] == "elastic");
+    lab.chord(&[SUPER, RIGHT]);
+    let seen = lab.glide_until(win, (400, 300, 804, 664));
+    assert!(seen.len() >= 2, "glides once reduce_motion is turned off: {seen:?}");
+
+    // Turning reduce_motion back on turns physics back off live.
+    fs::write(&a11y_path, json!({"reduce_motion": true}).to_string()).unwrap();
+    until("reduce_motion on live reload", || lab.status()["window_physics"] == "off");
+}
+
+#[test]
+fn background_activate_during_drag_or_fullscreen_demotes_to_demands_attention() {
+    let lab = Lab::new("activate_block");
+    let a = lab.normal(200, 200, 800, 600);
+    let b = lab.normal(1400, 200, 800, 600);
+    let attention = lab.atom("_NET_WM_STATE_DEMANDS_ATTENTION");
+
+    // Over a fullscreen window, background app activation (source = 1) must not steal focus.
+    lab.message(a, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    lab.change_state(a, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.active(), a);
+
+    lab.message(b, lab.a._NET_ACTIVE_WINDOW, [1, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), a, "background app must not steal focus from fullscreen game");
+    assert!(lab.states(b).contains(&attention), "demoted to _NET_WM_STATE_DEMANDS_ATTENTION");
+
+    // Switcher/taskbar activation (source = 2) still switches away from fullscreen when not dragging.
+    lab.message(b, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), b);
+
+    // During an active pointer drag, even source = 2 activation must not interrupt the drag.
+    lab.change_state(a, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.message(a, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    let start = lab.title_point(a);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    lab.pointer(start.0 + 40, start.1 + 20);
+    lab.settle();
+    lab.message(b, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), a, "active drag keeps focus");
+    assert!(lab.states(b).contains(&attention), "demoted during drag");
+    lab.button(1, false);
+    lab.settle();
+}
+
+#[test]
+fn scroll_wheel_keeps_drag_mid_glide_click_holds_and_super_z_outside_click_ungrabs() {
+    let mut lab = Lab::bare("drag_wheel_flyout");
+    lab.configure(json!({"key_bindings": true}));
+    lab.frames_config(json!({"window_physics": "springs"}));
+    lab.start_wm(&[]);
+    let win = lab.normal(400, 300, 800, 600);
+    let _other = lab.normal(2400, 1000, 600, 400);
+    lab.message(win, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), win);
+
+    // 1. Clicking a snapped window mid-glide must hold in place rather than teleporting to target.
+    lab.key(SUPER, true);
+    lab.key(RIGHT, true);
+    lab.key(RIGHT, false);
+    lab.key(SUPER, false);
+    until("window to start gliding toward 1920", || {
+        let cur = lab.frame_now(win);
+        cur.0 > 400 && cur.0 < 1850
+    });
+    let mid = lab.frame_now(win);
+    lab.pointer(mid.0 + mid.2 / 2, mid.1 + 14);
+    lab.button(1, true);
+    lab.settle();
+    let held = lab.frame_now(win);
+    assert!(held.0 < 1900, "mid-glide click must not teleport window to 1920: held={held:?}");
+    lab.button(1, false);
+    lab.glide_until(win, (1920, 0, 1920, 2160));
+
+    // 2. Scroll-wheel Button4/5 press+release during an active Button1 drag must not terminate drag.
+    lab.chord(&[SUPER, LEFT]);
+    lab.glide_until(win, (400, 300, 804, 664));
+    let start = lab.title_point(win);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    lab.pointer(start.0 + 100, start.1);
+    lab.settle();
+    lab.button(4, true);
+    lab.button(4, false);
+    lab.button(5, true);
+    lab.button(5, false);
+    lab.pointer(start.0 + 300, start.1);
+    lab.settle();
+    assert_eq!(lab.outer(win).0, 700, "drag continued past scroll wheel events");
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.status()["gliding_windows"], 0, "springs drops window where released");
+
+    // 3. Super+Z flyout followed by clicking outside releases keyboard grab so clients receive keys.
+    let probe = lab.raw_window(200, 200, 500, 400);
+    let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS);
+    lab.conn.change_window_attributes(probe, &aux).unwrap();
+    lab.map_managed(probe);
+    lab.message(probe, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    const XK_Z: u32 = 0x7a;
+    const XK_A: u32 = 0x61;
+    lab.key(SUPER, true);
+    lab.key(XK_Z, true);
+    lab.key(XK_Z, false);
+    lab.key(SUPER, false);
+    lab.settle();
+    // Click outside flyout (inside probe's client area).
+    lab.click(250, 300);
+    lab.events();
+    lab.key(XK_A, true);
+    lab.key(XK_A, false);
+    lab.settle();
+    let evs = lab.events();
+    assert!(
+        evs.iter().any(|e| matches!(e, Event::KeyPress(k) if k.event == probe)),
+        "focused window received KeyPress after outside click dismissed Super+Z flyout"
+    );
 }

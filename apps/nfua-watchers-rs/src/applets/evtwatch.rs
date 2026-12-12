@@ -38,7 +38,6 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -55,8 +54,9 @@ const UNTRUSTED_NOTICE: &str =
 const HELP: &str = "\
 nfua-evtwatch-rs: drop-in zero-Qt, zero-sidecar Event Viewer journal watcher.
 
-    nfua-evtwatch-rs [--daemon] [--levels L] [--since T]
+    nfua-evtwatch-rs [--daemon] [--force] [--levels L] [--since T]
                                      run the resident journal/error watcher + SNI tray icon
+                                     (opt-in: exits 0 unless enabled=true in watcher.json or --force)
     nfua-evtwatch-rs --status        print JSON watcher & inbox status (read-only)
     nfua-evtwatch-rs --get KEY       print effective setting as JSON
     nfua-evtwatch-rs --set K=V ...   validate and write watcher.json key(s)
@@ -92,6 +92,10 @@ fn state_path() -> PathBuf {
 
 fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
+    t.insert(
+        "enabled",
+        KeySpec::bool(false, "enable the resident Event Viewer tray watcher (opt-in)"),
+    );
     t.insert(
         "badge_levels",
         KeySpec::Names {
@@ -985,10 +989,106 @@ fn current_hostname() -> String {
 // Native libsystemd.so.0 (`dlopen`) journal follower — ZERO evtread subprocess!
 // ---------------------------------------------------------------------------
 
+/// True if `name` is an active live systemd journal file (e.g. `system.journal`,
+/// `user-1000.journal`) rather than a rotated archive (`*@*.journal`, `*.journal~`).
+fn is_active_journal_filename(name: &str) -> bool {
+    name.ends_with(".journal") && !name.contains('@')
+}
+
+/// Discover active (non-archived) readable journal files under `/run/log/journal` and
+/// `/var/log/journal`, along with their unique parent machine-id directories.
+/// Opening only active files via `sd_journal_open_files` avoids mmap'ing dozens of historical
+/// rotated `@*.journal` archives (~20 MB PSS saved per desktop session).
+fn discover_active_journal_files() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for base in ["/run/log/journal", "/var/log/journal"] {
+        let Ok(rd) = fs::read_dir(base) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            let Ok(sub_rd) = fs::read_dir(&sub) else {
+                continue;
+            };
+            let mut found_here = false;
+            for f in sub_rd.flatten() {
+                let p = f.path();
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_active_journal_filename(name) {
+                    continue;
+                }
+                let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated path passed to `access(R_OK)`.
+                if unsafe { libc::access(cpath.as_ptr(), libc::R_OK) } == 0 {
+                    files.push(p);
+                    found_here = true;
+                }
+            }
+            if found_here {
+                dirs.push(sub);
+            }
+        }
+    }
+    files.sort();
+    dirs.sort();
+    dirs.dedup();
+    (files, dirs)
+}
+
+fn snapshot_journal_inodes(files: &[PathBuf]) -> Vec<(PathBuf, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    files
+        .iter()
+        .filter_map(|p| {
+            let m = fs::metadata(p).ok()?;
+            Some((p.clone(), m.dev(), m.ino()))
+        })
+        .collect()
+}
+
+fn open_rotation_inotify(dirs: &[PathBuf]) -> RawFd {
+    use std::os::unix::ffi::OsStrExt;
+    if dirs.is_empty() {
+        return -1;
+    }
+    // SAFETY: Standard Linux inotify initialization.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return -1;
+    }
+    let mask = libc::IN_CREATE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+    let mut watched = 0usize;
+    for d in dirs {
+        if let Ok(cp) = CString::new(d.as_os_str().as_bytes()) {
+            // SAFETY: Valid inotify fd and NUL-terminated directory path.
+            if unsafe { libc::inotify_add_watch(fd, cp.as_ptr(), mask) } >= 0 {
+                watched += 1;
+            }
+        }
+    }
+    if watched == 0 {
+        // SAFETY: Valid fd created above.
+        unsafe { libc::close(fd) };
+        return -1;
+    }
+    fd
+}
+
 struct SdJournal {
     handle: *mut libc::c_void,
     j: *mut libc::c_void,
     fd: RawFd,
+    rot_fd: RawFd,
+    opened_inodes: Vec<(PathBuf, u64, u64)>,
     process_fn: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     next_fn: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     get_data_fn: unsafe extern "C" fn(
@@ -1003,6 +1103,7 @@ struct SdJournal {
 
 impl SdJournal {
     fn open_tail() -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
         unsafe {
             let lib = CString::new("libsystemd.so.0").ok()?;
             let h = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY);
@@ -1010,6 +1111,7 @@ impl SdJournal {
                 return None;
             }
             let open_sym = libc::dlsym(h, c"sd_journal_open".as_ptr());
+            let open_files_sym = libc::dlsym(h, c"sd_journal_open_files".as_ptr());
             let close_sym = libc::dlsym(h, c"sd_journal_close".as_ptr());
             let add_match_sym = libc::dlsym(h, c"sd_journal_add_match".as_ptr());
             let seek_tail_sym = libc::dlsym(h, c"sd_journal_seek_tail".as_ptr());
@@ -1063,8 +1165,40 @@ impl SdJournal {
                 std::mem::transmute(get_rt_sym);
 
             let mut j: *mut libc::c_void = std::ptr::null_mut();
-            // SD_JOURNAL_LOCAL_ONLY = 1
-            if open_fn(&mut j, 1) < 0 || j.is_null() {
+            let mut rot_fd: RawFd = -1;
+            let mut opened_inodes = Vec::new();
+
+            // Prefer opening ONLY active live journal files (`system.journal`, `user-*.journal`)
+            // so libsystemd does not mmap dozens of rotated `@*.journal` archives into PSS.
+            let (active_files, active_dirs) = discover_active_journal_files();
+            if !active_files.is_empty() && !open_files_sym.is_null() {
+                let open_files_fn: unsafe extern "C" fn(
+                    *mut *mut libc::c_void,
+                    *const *const libc::c_char,
+                    libc::c_int,
+                ) -> libc::c_int = std::mem::transmute(open_files_sym);
+                let cpaths: Vec<CString> = active_files
+                    .iter()
+                    .filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok())
+                    .collect();
+                if !cpaths.is_empty() {
+                    let mut ptrs: Vec<*const libc::c_char> =
+                        cpaths.iter().map(|c| c.as_ptr()).collect();
+                    ptrs.push(std::ptr::null());
+                    if open_files_fn(&mut j, ptrs.as_ptr(), 0) >= 0 && !j.is_null() {
+                        opened_inodes = snapshot_journal_inodes(&active_files);
+                        rot_fd = open_rotation_inotify(&active_dirs);
+                    } else {
+                        j = std::ptr::null_mut();
+                    }
+                }
+            }
+
+            // Fallback: standard SD_JOURNAL_LOCAL_ONLY = 1 when no active files were found.
+            if j.is_null() && (open_fn(&mut j, 1) < 0 || j.is_null()) {
+                if rot_fd >= 0 {
+                    libc::close(rot_fd);
+                }
                 libc::dlclose(h);
                 return None;
             }
@@ -1077,6 +1211,9 @@ impl SdJournal {
             let fd = get_fd_fn(j);
             if fd < 0 {
                 close_fn(j);
+                if rot_fd >= 0 {
+                    libc::close(rot_fd);
+                }
                 libc::dlclose(h);
                 return None;
             }
@@ -1084,6 +1221,8 @@ impl SdJournal {
                 handle: h,
                 j,
                 fd,
+                rot_fd,
+                opened_inodes,
                 process_fn,
                 next_fn,
                 get_data_fn,
@@ -1091,6 +1230,29 @@ impl SdJournal {
                 close_fn,
             })
         }
+    }
+
+    fn rot_fd(&self) -> Option<RawFd> {
+        (self.rot_fd >= 0).then_some(self.rot_fd)
+    }
+
+    /// Drain the journal-dir rotation inotify fd and return true if the set of active journal
+    /// files or their `(dev, ino)` changed (i.e. systemd rotated `system.journal`/`user-*.journal`).
+    fn check_rotation(&self) -> bool {
+        if self.rot_fd < 0 {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            // SAFETY: Non-blocking read from our owned inotify fd.
+            let n = unsafe { libc::read(self.rot_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        let (now_files, _) = discover_active_journal_files();
+        let now_inodes = snapshot_journal_inodes(&now_files);
+        !now_inodes.is_empty() && now_inodes != self.opened_inodes
     }
 
     fn field(&self, name: &std::ffi::CStr) -> Option<String> {
@@ -1179,6 +1341,9 @@ impl Drop for SdJournal {
     fn drop(&mut self) {
         unsafe {
             (self.close_fn)(self.j);
+            if self.rot_fd >= 0 {
+                libc::close(self.rot_fd);
+            }
             libc::dlclose(self.handle);
         }
     }
@@ -1592,7 +1757,8 @@ impl Engine {
     }
 
     fn send_alert(&mut self, ev: &LogEvent, sess: Option<&Connection>) {
-        let title = format!("Critical: {}", ev.source);
+        nfua_common_rs::i18n::reload_active_locale();
+        let title = format!("{}: {}", nfua_common_rs::i18n::tr("Critical"), ev.source);
         let text = redact_first_line(&ev.message, 300, &self.secret_values);
         if let Ok(log_p) = env::var("NFUA_EVENTVIEWER_NOTIFY_LOG") {
             if !log_p.is_empty() {
@@ -1615,7 +1781,7 @@ impl Engine {
         if let Some(c) = sess {
             let nid = send_notification_on(
                 c,
-                "Event Viewer",
+                nfua_common_rs::i18n::tr("Event Viewer"),
                 "nfua-eventviewer",
                 &title,
                 &text,
@@ -1768,12 +1934,24 @@ fn read_new_test_events(
     out
 }
 
+/// Returns true only when `watcher.json` explicitly enables the tray watcher (`"enabled": true`).
+/// Fresh installs with missing or empty config default to `false` (opt-in).
+fn watcher_enabled_in(cfg_path: &Path) -> bool {
+    if !cfg_path.exists() {
+        return false;
+    }
+    config::read(cfg_path)
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn watcher_pid() -> Option<u32> {
     let raw = fs::read_to_string(lock_path()).ok()?;
     let pid = raw.trim().parse::<u32>().ok()?;
     if pid > 0
         && proc_alive(pid)
-        && (proc_cmdline_contains(pid, "nfua-evtwatch-rs") || proc_cmdline_contains(pid, "watcher.py"))
+        && (proc_cmdline_contains(pid, "nfua-evtwatch") || proc_cmdline_contains(pid, "watcher.py"))
     {
         Some(pid)
     } else {
@@ -2124,6 +2302,9 @@ impl EventSniObject {
     }
 }
 
+type TrayIconPix = (i32, i32, Vec<u8>);
+type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
 #[interface(name = "org.kde.StatusNotifierItem")]
 impl EventSniObject {
     #[zbus(property)]
@@ -2204,7 +2385,7 @@ impl EventSniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> (String, Vec<TrayIconPix>, String, String) {
         let s = self.current();
         (String::new(), Vec::new(), s.tooltip, String::new())
     }
@@ -2266,7 +2447,7 @@ impl EventDbusMenu {
         _parent_id: i32,
         _recursion_depth: i32,
         _property_names: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, DbusMenuItem) {
         let rev = self.revision.lock().map(|g| *g).unwrap_or(1);
         let snap = self
             .snap
@@ -2392,7 +2573,7 @@ impl EventTray {
                     tx,
                     wake_tx,
                 };
-                let Ok(builder) = BusBuilder::session() else {
+                let Ok(builder) = crate::session_bus_builder() else {
                     return;
                 };
                 let Ok(builder) = builder.name(service_name.as_str()) else {
@@ -2604,6 +2785,7 @@ fn spawn_event_viewer(since_us: u64) {
 
 #[derive(Debug, Default)]
 struct DaemonOpts {
+    force: bool,
     levels: Option<HashSet<String>>,
     since_us: Option<u64>,
 }
@@ -2614,6 +2796,10 @@ fn parse_daemon_opts(args: &[String]) -> Result<DaemonOpts, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--daemon" => i += 1,
+            "--force" => {
+                opts.force = true;
+                i += 1;
+            }
             "--levels" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("--levels requires a comma-separated level list".into());
@@ -2649,6 +2835,10 @@ fn quit_running_watcher() {
 
 fn restart_watcher() -> i32 {
     quit_running_watcher();
+    if !watcher_enabled_in(&config_path()) {
+        println!("watcher disabled in watcher.json (set enabled=true to start)");
+        return 0;
+    }
     let argv = paths::self_exec_argv("nfua-evtwatch");
     let spawned = if let Some(srun) = which_exe("systemd-run") {
         let mut cmd = Command::new(srun);
@@ -2694,9 +2884,20 @@ fn restart_watcher() -> i32 {
 }
 
 fn run_daemon(opts: DaemonOpts) -> i32 {
+    let cfg_p = config_path();
+    if !opts.force && !watcher_enabled_in(&cfg_p) {
+        return 0;
+    }
+
     let lp = lock_path();
     ensure_parent(&lp);
-    let Ok(lock_f) = OpenOptions::new().create(true).read(true).write(true).open(&lp) else {
+    let Ok(lock_f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lp)
+    else {
         eprintln!("{APP}: cannot open lock {}", lp.display());
         return 1;
     };
@@ -2716,7 +2917,6 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
     };
 
     let table = key_table();
-    let cfg_p = config_path();
     if !cfg_p.exists() {
         let mut defaults = table.effective(&Map::new());
         defaults.insert("ignore".into(), json!([]));
@@ -2741,7 +2941,7 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
     let mut test_offset = 0u64;
 
     // Only open real libsystemd journal when NOT in injectable test-events mode
-    let journal = if test_events_path.is_none() && !in_hidden_test() {
+    let mut journal = if test_events_path.is_none() && !in_hidden_test() {
         SdJournal::open_tail()
     } else {
         None
@@ -2773,6 +2973,16 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
         let j_idx = if let Some(ref j) = journal {
             pfds.push(libc::pollfd {
                 fd: j.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+        let jrot_idx = if let Some(rfd) = journal.as_ref().and_then(SdJournal::rot_fd) {
+            pfds.push(libc::pollfd {
+                fd: rfd,
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -2828,13 +3038,26 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
                 }
             }
         }
+        if let Some(ri) = jrot_idx {
+            if pfds[ri].revents & libc::POLLIN != 0
+                && journal.as_ref().is_some_and(SdJournal::check_rotation)
+            {
+                if let Some(reopened) = SdJournal::open_tail() {
+                    journal = Some(reopened);
+                }
+            }
+        }
         if let Some(ii) = ino_idx {
             if pfds[ii].revents & libc::POLLIN != 0 {
                 if let Some(ref mut w) = ino {
                     let changed = w.drain_changes();
                     if changed.iter().any(|p| p == &cfg_p) {
-                        engine.reload_cfg(&table);
-                        tray_dirty = true;
+                        if !opts.force && !watcher_enabled_in(&cfg_p) {
+                            quit_requested = true;
+                        } else {
+                            engine.reload_cfg(&table);
+                            tray_dirty = true;
+                        }
                     }
                     if let Some(ref tp) = test_events_path {
                         for ev in read_new_test_events(tp, &mut test_offset, &auto_filter) {
@@ -2886,7 +3109,8 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -2895,7 +3119,7 @@ fn __nfua_orig_main() {
     let cfg_p = config_path();
 
     let rc = match args.first().map(String::as_str) {
-        None | Some("--daemon" | "--levels" | "--since") => match parse_daemon_opts(&args) {
+        None | Some("--daemon" | "--force" | "--levels" | "--since") => match parse_daemon_opts(&args) {
             Ok(opts) => run_daemon(opts),
             Err(e) => {
                 eprintln!("{APP}: {e}");
@@ -3004,7 +3228,7 @@ mod tests {
         let a = compute_event_id(None, "kernel", "segfault at 0xdeadbeef ip 12345 in foo");
         let b = compute_event_id(None, "kernel", "segfault at 0x11223344 ip 99999 in foo");
         assert_eq!(a, b);
-        assert!(a >= 1 && a <= 65535);
+        assert!((1..=65535).contains(&a));
         // Different error messages produce distinct event IDs
         let c = compute_event_id(None, "kernel", "ext4 filesystem read error on sda");
         assert_ne!(a, c);
@@ -3214,5 +3438,52 @@ mod tests {
         assert!(!d.is_dup("src", 2, 5));
         assert_eq!(d.take_suppressed("src", 1), 1);
         assert_eq!(d.take_suppressed("src", 1), 0);
+    }
+
+    #[test]
+    fn test_active_journal_filename_filter() {
+        assert!(is_active_journal_filename("system.journal"));
+        assert!(is_active_journal_filename("user-1000.journal"));
+        assert!(!is_active_journal_filename("system@abc123-0001.journal"));
+        assert!(!is_active_journal_filename("user-1000@def456.journal~"));
+        assert!(!is_active_journal_filename("system.journal~"));
+        assert!(!is_active_journal_filename("notes.txt"));
+    }
+
+    #[test]
+    fn test_evtwatch_opt_in_default_off_and_force_flag() {
+        let table = key_table();
+        let eff = table.effective(&Map::new());
+        assert_eq!(eff.get("enabled"), Some(&json!(false)));
+
+        let dir = PathBuf::from(format!(
+            "/tmp/nfua-rust-lab-evtwatch-optin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("watcher.json");
+
+        // Missing file -> default off
+        assert!(!watcher_enabled_in(&cfg));
+        // Empty config -> default off
+        fs::write(&cfg, "{}").unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Explicitly false -> off
+        fs::write(&cfg, r#"{"enabled": false}"#).unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Wrong type -> fail-safe off
+        fs::write(&cfg, r#"{"enabled": "yes"}"#).unwrap();
+        assert!(!watcher_enabled_in(&cfg));
+        // Explicitly enabled -> on
+        fs::write(&cfg, r#"{"enabled": true}"#).unwrap();
+        assert!(watcher_enabled_in(&cfg));
+
+        let _ = fs::remove_dir_all(&dir);
+
+        let default_opts = parse_daemon_opts(&["--daemon".into()]).unwrap();
+        assert!(!default_opts.force);
+        let forced_opts = parse_daemon_opts(&["--daemon".into(), "--force".into()]).unwrap();
+        assert!(forced_opts.force);
     }
 }

@@ -466,7 +466,7 @@ struct SpanBlock {
     open_brace: usize,
     close_brace: usize,
     indent: String,
-    values: Vec<(String, usize, usize, usize, usize)>, // (key, line_start, line_end, val_start, val_end)
+    values: Vec<(String, usize, usize, usize, usize, bool)>, // (key, line_start, line_end, val_start, val_end, val_quoted)
     children: Vec<SpanBlock>,
 }
 
@@ -492,6 +492,16 @@ fn scan_vdf_spans(raw: &[u8]) -> Option<SpanBlock> {
         }
         if b == b'/' && i + 1 < n && raw[i + 1] == b'/' {
             while i < n && raw[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            while i < n && raw[i] != b']' && raw[i] != b'\n' {
+                i += 1;
+            }
+            if i < n && raw[i] == b']' {
                 i += 1;
             }
             continue;
@@ -551,7 +561,7 @@ fn scan_vdf_spans(raw: &[u8]) -> Option<SpanBlock> {
             }
             s
         } else {
-            while i < n && !raw[i].is_ascii_whitespace() && !matches!(raw[i], b'"' | b'{' | b'}') {
+            while i < n && !raw[i].is_ascii_whitespace() && !matches!(raw[i], b'"' | b'{' | b'}' | b'[' | b']') {
                 i += 1;
             }
             String::from_utf8_lossy(&raw[tok_start..i]).into_owned()
@@ -559,21 +569,34 @@ fn scan_vdf_spans(raw: &[u8]) -> Option<SpanBlock> {
         let tok_end = i;
 
         if let Some((k, k_line_start)) = pending.take() {
+            // Skip any trailing `[condition]` on the same line so deletions cover the whole entry cleanly.
+            let mut end_scan = tok_end;
+            while end_scan < n && matches!(raw[end_scan], b' ' | b'\t') {
+                end_scan += 1;
+            }
+            if end_scan < n && raw[end_scan] == b'[' {
+                while end_scan < n && raw[end_scan] != b']' && raw[end_scan] != b'\n' {
+                    end_scan += 1;
+                }
+                if end_scan < n && raw[end_scan] == b']' {
+                    end_scan += 1;
+                }
+            }
             // Find end of line for deletion span
-            let mut line_end = tok_end;
+            let mut line_end = end_scan;
             while line_end < n && raw[line_end] != b'\n' {
                 line_end += 1;
             }
             if line_end < n && raw[line_end] == b'\n' {
                 line_end += 1;
             }
-            let (vs, ve) = if raw.get(tok_start) == Some(&b'"') && tok_end >= tok_start + 2 {
-                (tok_start + 1, tok_end - 1)
+            let (vs, ve, quoted) = if raw.get(tok_start) == Some(&b'"') && tok_end >= tok_start + 2 {
+                (tok_start + 1, tok_end - 1, true)
             } else {
-                (tok_start, tok_end)
+                (tok_start, tok_end, false)
             };
             if let Some(cur) = stack.last_mut() {
-                cur.values.push((k, k_line_start, line_end, vs, ve));
+                cur.values.push((k, k_line_start, line_end, vs, ve, quoted));
             }
         } else {
             let mut ls = tok_start;
@@ -623,16 +646,22 @@ pub fn edit_vdf_set_value(raw: &[u8], block_path: &[&str], key: &str, value: Opt
     }
     let root = scan_vdf_spans(raw)?;
     if let Some(blk) = find_span_block(&root, block_path) {
-        if let Some((_, line_s, line_e, val_s, val_e)) = blk
+        if let Some((_, line_s, line_e, val_s, val_e, quoted)) = blk
             .values
             .iter()
             .rev()
-            .find(|(k, _, _, _, _)| k.eq_ignore_ascii_case(key))
+            .find(|(k, _, _, _, _, _)| k.eq_ignore_ascii_case(key))
         {
             let mut out = Vec::with_capacity(raw.len() + 64);
             if let Some(v) = value {
                 out.extend_from_slice(&raw[..*val_s]);
-                out.extend_from_slice(vdf_escape(v).as_bytes());
+                if *quoted {
+                    out.extend_from_slice(vdf_escape(v).as_bytes());
+                } else {
+                    out.push(b'"');
+                    out.extend_from_slice(vdf_escape(v).as_bytes());
+                    out.push(b'"');
+                }
                 out.extend_from_slice(&raw[*val_e..]);
             } else {
                 // Delete key line cleanly
@@ -753,5 +782,29 @@ mod chaos_tests {
             deep.extend_from_slice(&[0, b'k', 0]);
         }
         let _ = parse_binary_vdf(&deep);
+    }
+
+    #[test]
+    fn edit_vdf_handles_conditions_and_unquoted_values() {
+        let src = b"\"Apps\"\n{\n\t\"570\" [$LINUX]\n\t{\n\t\tLaunchOptions foo [$LINUX]\n\t}\n}\n";
+        let updated = edit_vdf_set_value(
+            src,
+            &["Apps", "570"],
+            "LaunchOptions",
+            Some("nfua-games --run %command%"),
+        )
+        .expect("updated vdf");
+        let txt = String::from_utf8_lossy(&updated);
+        assert!(
+            txt.contains("\"nfua-games --run %command%\""),
+            "unquoted value must be wrapped in quotes:\n{txt}"
+        );
+        let parsed = parse_vdf(&txt);
+        assert_eq!(
+            parsed
+                .get_path(&["Apps", "570", "LaunchOptions"])
+                .and_then(VdfNode::as_str),
+            Some("nfua-games --run %command%")
+        );
     }
 }

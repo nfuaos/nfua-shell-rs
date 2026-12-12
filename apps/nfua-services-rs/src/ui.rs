@@ -12,8 +12,10 @@
 //!     `Properties / Recovery`), Startup Type segmented selector, and monospace dark Recent
 //!     Journal Logs preview card (`journalctl -n 8 -u <unit>`).
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -407,21 +409,144 @@ pub fn visible_selection<'a>(all: &'a [Service], ui: &UiState) -> Option<&'a Ser
     visible_services(all, ui).into_iter().find(|sv| sv.id() == id)
 }
 
-fn status_visuals(svc: &Service, pal: &Palette) -> (&'static str, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+type StatusVisuals = (&'static str, (u8, u8, u8), (u8, u8, u8), (u8, u8, u8));
+
+fn status_visuals(svc: &Service, pal: &Palette) -> StatusVisuals {
     match svc.status() {
-        "Running" => ("Running", pal.emerald, pal.emerald_bg, pal.emerald_border),
-        "Failed" => ("Failed", pal.crimson, pal.crimson_bg, pal.crimson_border),
-        "Paused" => ("Paused", pal.amber, pal.amber_bg, pal.amber_border),
-        "Starting" => ("Starting", pal.accent, pal.accent_soft, pal.accent_border),
-        "Stopping" => ("Stopping", pal.amber, pal.amber_bg, pal.amber_border),
-        _ => ("Stopped", pal.muted_pill_text, pal.muted_pill_bg, pal.hairline),
+        "Running" => (i18n::tr("Running"), pal.emerald, pal.emerald_bg, pal.emerald_border),
+        "Failed" => (i18n::tr("Failed"), pal.crimson, pal.crimson_bg, pal.crimson_border),
+        "Paused" => (i18n::tr("Paused"), pal.amber, pal.amber_bg, pal.amber_border),
+        "Starting" => (i18n::tr("Starting"), pal.accent, pal.accent_soft, pal.accent_border),
+        "Stopping" => (i18n::tr("Stopping"), pal.amber, pal.amber_bg, pal.amber_border),
+        _ => (
+            i18n::tr("Stopped"),
+            pal.muted_pill_text,
+            pal.muted_pill_bg,
+            pal.muted_pill_border,
+        ),
     }
+}
+
+/// Translate canonical model/protection strings for display while keeping `--list --json`,
+/// `--status`, and unit tests in canonical English.
+pub fn tr_text(s: &str) -> Cow<'_, str> {
+    if i18n::current_locale() == "en" || s.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let direct = i18n::tr_dyn(s);
+    if direct.as_ref() != s {
+        return direct;
+    }
+    if s == "Automatic (Trigger Start)" {
+        return Cow::Owned(format!(
+            "{} ({})",
+            i18n::tr("Automatic"),
+            i18n::tr("Triggered by")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Dynamic User (") {
+        if let Some(u) = rest.strip_suffix(')') {
+            return Cow::Owned(format!("{} ({u})", i18n::tr("Dynamic User")));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("The unit file cannot be loaded (") {
+        if let Some(load) = rest.strip_suffix(").") {
+            return Cow::Owned(format!("{}: {} ({load})", i18n::tr("Error"), i18n::tr("Unit")));
+        }
+    }
+    if s.starts_with("This unit has no unit file of its own (") {
+        if let Some(inner) = s.strip_prefix("This unit has no unit file of its own (") {
+            if let Some((kind, _)) = inner.split_once(')') {
+                return Cow::Owned(format!("{}: {kind}", i18n::tr("Unit")));
+            }
+        }
+    }
+    if s.starts_with("This unit has no [Install] section (") {
+        return Cow::Owned(format!("{}: [Install]", i18n::tr("Disabled")));
+    }
+    if let Some(rest) = s.strip_prefix("this shell's own app \"") {
+        if let Some((app_id, _)) = rest.split_once('"') {
+            return Cow::Owned(format!("{}: \"{app_id}\"", i18n::tr("This shell's services")));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Why: ") {
+        let cap_part = rest.split(".\n\n").next().unwrap_or(rest).trim_end_matches('.');
+        let mut chars = cap_part.chars();
+        let low = match chars.next() {
+            Some(c) => format!("{}{}", c.to_lowercase(), chars.as_str()),
+            None => String::new(),
+        };
+        let why_tr = {
+            let t1 = i18n::tr_dyn(cap_part);
+            if t1.as_ref() != cap_part {
+                t1.into_owned()
+            } else {
+                let t2 = i18n::tr_dyn(&low);
+                if t2.as_ref() != low {
+                    t2.into_owned()
+                } else {
+                    cap_part.to_string()
+                }
+            }
+        };
+        return Cow::Owned(format!(
+            "{}: {why_tr}.\n\n{}",
+            i18n::tr("Blocked"),
+            i18n::tr("Protected session-critical services cannot accidentally break login")
+        ));
+    }
+    if s.contains("\n\n") {
+        let mut out_paras: Vec<String> = Vec::new();
+        for (idx, para) in s.split("\n\n").enumerate() {
+            let with_prefix = format!("\n\n{para}");
+            let tr_pref = i18n::tr_dyn(&with_prefix);
+            if tr_pref.as_ref() != with_prefix {
+                out_paras.push(tr_pref.trim_start_matches('\n').to_string());
+                continue;
+            }
+            if let Some(why_body) = para.strip_prefix("What it does: ") {
+                let trimmed = why_body.trim_end_matches('.');
+                let wt = tr_text(trimmed);
+                out_paras.push(wt.into_owned());
+                continue;
+            }
+            if idx == 0 && para.ends_with('?') {
+                let mut translated = para.to_string();
+                for prefix in [
+                    "Stop ",
+                    "Restart ",
+                    "Pause ",
+                    "Change the recovery settings of ",
+                    "Set the startup type of ",
+                ] {
+                    if let Some(rest) = para.strip_prefix(prefix) {
+                        let key = prefix.trim_end();
+                        let rest_tr = if let Some((head, to_val)) = rest.split_once(" to ") {
+                            let val_clean = to_val.trim_end_matches('?');
+                            let suffix = if rest.ends_with('?') { "?" } else { "" };
+                            format!("{head} -> {}{suffix}", tr_text(val_clean))
+                        } else {
+                            rest.to_string()
+                        };
+                        translated = format!("{} {rest_tr}", i18n::tr_dyn(key));
+                        break;
+                    }
+                }
+                out_paras.push(translated);
+                continue;
+            }
+            out_paras.push(tr_text(para).into_owned());
+        }
+        return Cow::Owned(out_paras.join("\n\n"));
+    }
+    Cow::Borrowed(s)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_status_pill(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
+    pal: &Palette,
     x: i32,
     y: i32,
     h: i32,
@@ -430,19 +555,25 @@ fn draw_status_pill(
     dot_col: (u8, u8, u8),
     bg_col: (u8, u8, u8),
     bdr_col: (u8, u8, u8),
+    bold: bool,
     scale: f32,
 ) -> i32 {
     let b1 = s(1, scale).max(1);
     let dot_r = (3.0 * scale).max(2.5);
-    let pad_l = s(8, scale);
+    let pad_l = s(9, scale);
     let dot_gap = s(6, scale);
-    let pad_r = s(9, scale);
-    let tw = text.measure_width(label, 11.0, scale, FontRole::UiBold);
+    let pad_r = s(10, scale);
+    let role = if bold {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
+    let tw = text.measure_width(label, 11.0, scale, role);
     let pill_w = (pad_l + (dot_r * 2.0).round() as i32 + dot_gap + tw + pad_r).min(max_w);
     if pill_w < s(32, scale) {
         return 0;
     }
-    let rad = h / 2;
+    let rad = pal.pill_rad(pill_w, h, scale);
     fill_round_rect(surf, x, y, pill_w, h, rad, bg_col);
     stroke_round_rect(surf, x, y, pill_w, h, rad, b1, bdr_col);
     let dcx = x as f32 + pad_l as f32 + dot_r;
@@ -459,7 +590,7 @@ fn draw_status_pill(
         label,
         11.0,
         scale,
-        FontRole::UiBold,
+        role,
         dot_col,
     );
     pill_w
@@ -482,13 +613,23 @@ fn draw_badge_pill(
     scale: f32,
 ) -> i32 {
     let tw = text.measure_width(label, lpx, scale, role);
-    let pw = tw + s(14, scale);
+    let pw = tw + s(16, scale);
     fill_round_rect(surf, x, y, pw, h, radius, bg);
     if let Some(bc) = bdr {
         stroke_round_rect(surf, x, y, pw, h, radius, s(1, scale).max(1), bc);
     }
     let baseline = y + (h + s(8, scale)) / 2;
-    surf.draw_text(text, x + s(7, scale), baseline, x + pw - s(4, scale), label, lpx, scale, role, fg);
+    surf.draw_text(
+        text,
+        x + s(8, scale),
+        baseline,
+        x + pw - s(4, scale),
+        label,
+        lpx,
+        scale,
+        role,
+        fg,
+    );
     pw
 }
 
@@ -536,7 +677,7 @@ pub fn render_main_window(
         .and_then(|id| rows.iter().copied().find(|sv| sv.id() == id));
 
     let pad = s(14, scale);
-    let top_bar_h = if ui.embedded { s(44, scale) } else { s(92, scale) };
+    let top_bar_h = if ui.embedded { s(46, scale) } else { s(94, scale) };
 
     // ================================================================ 1. Modern Top Bar
     surf.fill_rect(0, 0, w, top_bar_h, pal.chrome);
@@ -544,10 +685,9 @@ pub fn render_main_window(
 
     if !ui.embedded {
         // ---- Row 1: Title + Live Count Summary Pills (Left) | Search + Refresh + Overflow (Right)
-        let r1_h = s(50, scale);
-        let ctrl_h = s(30, scale);
+        let r1_h = s(52, scale);
+        let ctrl_h = s(31, scale);
         let ctrl_y = (r1_h - ctrl_h) / 2;
-        let rad_ctrl = s(7, scale);
 
         // Right-side controls laid out right-to-left
         let mut rx = w - pad;
@@ -558,13 +698,14 @@ pub fn render_main_window(
         let r_more = Rect::new(rx, ctrl_y, more_w, ctrl_h);
         layout.overflow_rect = r_more;
         let more_hov = ui.hover == HitTarget::OverflowMenu;
+        let more_rad = pal.tile_rad(r_more.w, r_more.h, scale);
         fill_round_rect(
             surf,
             r_more.x,
             r_more.y,
             r_more.w,
             r_more.h,
-            rad_ctrl,
+            more_rad,
             if more_hov { pal.btn_hover } else { pal.btn_bg },
         );
         stroke_round_rect(
@@ -573,7 +714,7 @@ pub fn render_main_window(
             r_more.y,
             r_more.w,
             r_more.h,
-            rad_ctrl,
+            more_rad,
             b1,
             if more_hov { pal.border_strong } else { pal.hairline },
         );
@@ -590,20 +731,21 @@ pub fn render_main_window(
         rx -= s(8, scale);
 
         // Refresh button (`F5`)
-        let ref_lbl = "Refresh";
+        let ref_lbl = i18n::tr("Refresh");
         let ref_tw = text.measure_width(ref_lbl, 12.0, scale, FontRole::UiRegular);
-        let ref_w = s(12, scale) + ico14 + s(6, scale) + ref_tw + s(12, scale);
+        let ref_w = s(12, scale) + ico14 + s(6, scale) + ref_tw + s(14, scale);
         rx -= ref_w;
         let r_ref = Rect::new(rx, ctrl_y, ref_w, ctrl_h);
         layout.refresh_rect = r_ref;
         let ref_hov = ui.hover == HitTarget::RefreshBtn;
+        let ref_rad = pal.tile_rad(r_ref.w, r_ref.h, scale);
         fill_round_rect(
             surf,
             r_ref.x,
             r_ref.y,
             r_ref.w,
             r_ref.h,
-            rad_ctrl,
+            ref_rad,
             if ref_hov { pal.btn_hover } else { pal.btn_bg },
         );
         stroke_round_rect(
@@ -612,7 +754,7 @@ pub fn render_main_window(
             r_ref.y,
             r_ref.w,
             r_ref.h,
-            rad_ctrl,
+            ref_rad,
             b1,
             if ref_hov { pal.border_strong } else { pal.hairline },
         );
@@ -638,16 +780,24 @@ pub fn render_main_window(
         );
         rx -= s(10, scale);
 
-        // Rounded live Search box
-        let search_max_w = s(310, scale);
+        // Rounded / sharp-aware live Search box
+        let search_max_w = s(320, scale);
         let search_min_w = s(170, scale);
         let search_w = ((w as f32 * 0.28).round() as i32).clamp(search_min_w, search_max_w);
         rx -= search_w;
         let r_search = Rect::new(rx, ctrl_y, search_w, ctrl_h);
         layout.search_rect = r_search;
         let s_foc = ui.focus == FocusPane::Search;
-        let s_rad = s(8, scale);
-        fill_round_rect(surf, r_search.x, r_search.y, r_search.w, r_search.h, s_rad, pal.input_bg);
+        let s_hov = ui.hover == HitTarget::SearchBox;
+        let s_rad = pal.input_rad(r_search.w, r_search.h, scale);
+        let s_bg = if s_foc {
+            mix_rgb(pal.input_bg, pal.accent, 6, 100)
+        } else if s_hov {
+            mix_rgb(pal.input_bg, pal.btn_hover, 45, 100)
+        } else {
+            pal.input_bg
+        };
+        fill_round_rect(surf, r_search.x, r_search.y, r_search.w, r_search.h, s_rad, s_bg);
         stroke_round_rect(
             surf,
             r_search.x,
@@ -658,7 +808,7 @@ pub fn render_main_window(
             if s_foc { s(2, scale).max(2) } else { b1 },
             if s_foc {
                 pal.accent
-            } else if ui.hover == HitTarget::SearchBox {
+            } else if s_hov {
                 pal.border_strong
             } else {
                 pal.hairline
@@ -667,25 +817,48 @@ pub fn render_main_window(
         icons.draw(
             surf,
             Glyph::Search,
-            r_search.x + s(9, scale),
+            r_search.x + s(10, scale),
             r_search.y + (r_search.h - ico14) / 2,
             ico14,
             pal,
             true,
         );
         let clear_w = if !ui.search_query.is_empty() {
-            s(24, scale)
+            s(26, scale)
         } else {
             0
         };
-        let stx = r_search.x + s(9, scale) + ico14 + s(7, scale);
-        let stw = (r_search.w - (stx - r_search.x) - clear_w - s(8, scale)).max(20);
+        let stx = r_search.x + s(10, scale) + ico14 + s(7, scale);
+        let kbd_hint = if ui.search_query.is_empty() && !s_foc && r_search.w >= s(220, scale) {
+            let hw = text.measure_width("Ctrl+F", 9.5, scale, FontRole::UiBold) + s(12, scale);
+            let hh = s(18, scale);
+            let hx = r_search.x + r_search.w - hw - s(7, scale);
+            let hy = r_search.y + (r_search.h - hh) / 2;
+            let hrad = pal.rad(5, hw, hh, scale);
+            fill_round_rect(surf, hx, hy, hw, hh, hrad, pal.card_elevated);
+            stroke_round_rect(surf, hx, hy, hw, hh, hrad, b1, pal.hairline);
+            surf.draw_text(
+                text,
+                hx + s(6, scale),
+                hy + (hh + s(7, scale)) / 2,
+                hx + hw - s(4, scale),
+                "Ctrl+F",
+                9.5,
+                scale,
+                FontRole::UiBold,
+                pal.text_muted,
+            );
+            hw + s(10, scale)
+        } else {
+            0
+        };
+        let stw = (r_search.w - (stx - r_search.x) - clear_w - kbd_hint - s(8, scale)).max(20);
         let s_base = r_search.y + (r_search.h + s(9, scale)) / 2;
         if ui.search_query.is_empty() {
-            let ph = if stw >= s(220, scale) {
-                "Search services by name or description..."
+            let ph = if stw >= s(190, scale) {
+                i18n::tr("Search services or descriptions...")
             } else {
-                "Search services..."
+                i18n::tr("Search services...")
             };
             draw_ellipsized(
                 surf,
@@ -700,7 +873,13 @@ pub fn render_main_window(
                 pal.text_muted,
             );
             if s_foc {
-                surf.fill_rect(stx, r_search.y + s(6, scale), s(1, scale).max(1), r_search.h - s(12, scale), pal.accent);
+                surf.fill_rect(
+                    stx,
+                    r_search.y + s(6, scale),
+                    s(1, scale).max(1),
+                    r_search.h - s(12, scale),
+                    pal.accent,
+                );
             }
         } else {
             let tw = draw_ellipsized(
@@ -717,15 +896,40 @@ pub fn render_main_window(
             );
             if s_foc {
                 let cx = (stx + tw + s(2, scale)).min(stx + stw);
-                surf.fill_rect(cx, r_search.y + s(6, scale), s(1, scale).max(1), r_search.h - s(12, scale), pal.accent);
+                surf.fill_rect(
+                    cx,
+                    r_search.y + s(6, scale),
+                    s(1, scale).max(1),
+                    r_search.h - s(12, scale),
+                    pal.accent,
+                );
             }
-            let cr = Rect::new(r_search.x + r_search.w - clear_w, r_search.y, clear_w, r_search.h);
+            let cr = Rect::new(
+                r_search.x + r_search.w - clear_w,
+                r_search.y,
+                clear_w,
+                r_search.h,
+            );
             layout.search_clear_rect = cr;
+            if ui.hover == HitTarget::SearchClear {
+                let csz = s(20, scale);
+                let cx0 = cr.x + (cr.w - csz) / 2;
+                let cy0 = cr.y + (cr.h - csz) / 2;
+                fill_round_rect(
+                    surf,
+                    cx0,
+                    cy0,
+                    csz,
+                    csz,
+                    pal.pill_rad(csz, csz, scale),
+                    pal.btn_hover,
+                );
+            }
             surf.draw_x_mark(
-                cr.x + s(7, scale),
-                cr.y + (cr.h - s(10, scale)) / 2,
-                s(10, scale),
-                s(10, scale),
+                cr.x + (cr.w - s(9, scale)) / 2,
+                cr.y + (cr.h - s(9, scale)) / 2,
+                s(9, scale),
+                s(9, scale),
                 s(1, scale),
                 b1,
                 if ui.hover == HitTarget::SearchClear {
@@ -746,7 +950,7 @@ pub fn render_main_window(
             lx,
             r1_h / 2 + s(6, scale),
             rx - s(10, scale),
-            "Services",
+            i18n::tr("Services"),
             17.0,
             scale,
             FontRole::UiBold,
@@ -759,24 +963,24 @@ pub fn render_main_window(
         let count_specs = [
             (
                 StatusFilter::Running,
-                format!("Running: {cnt_running}"),
+                format!("{}: {cnt_running}", i18n::tr("Running")),
                 pal.emerald,
                 pal.emerald_bg,
                 pal.emerald_border,
             ),
             (
-                StatusFilter::Failed,
-                format!("Failed: {cnt_failed}"),
-                if cnt_failed > 0 { pal.crimson } else { pal.text_muted },
-                if cnt_failed > 0 { pal.crimson_bg } else { pal.muted_pill_bg },
-                if cnt_failed > 0 { pal.crimson_border } else { pal.hairline },
-            ),
-            (
                 StatusFilter::Stopped,
-                format!("Stopped: {cnt_stopped}"),
+                format!("{}: {cnt_stopped}", i18n::tr("Stopped")),
                 pal.muted_pill_text,
                 pal.muted_pill_bg,
-                pal.hairline,
+                pal.muted_pill_border,
+            ),
+            (
+                StatusFilter::Failed,
+                format!("{}: {cnt_failed}", i18n::tr("Failed")),
+                if cnt_failed > 0 { pal.crimson } else { pal.text_muted },
+                if cnt_failed > 0 { pal.crimson_bg } else { pal.muted_pill_bg },
+                if cnt_failed > 0 { pal.crimson_border } else { pal.muted_pill_border },
             ),
         ];
         for (sf, lbl, fg, bg, bdr) in count_specs {
@@ -784,7 +988,23 @@ pub fn render_main_window(
             if avail < s(70, scale) {
                 break;
             }
-            let pw = draw_status_pill(surf, text, lx, pill_y, pill_h, avail, &lbl, fg, bg, bdr, scale);
+            let active = ui.status_filter == sf;
+            let hov = ui.hover == HitTarget::CountPill(sf);
+            let pw = draw_status_pill(
+                surf,
+                text,
+                pal,
+                lx,
+                pill_y,
+                pill_h,
+                avail,
+                &lbl,
+                fg,
+                if hov && !active { mix_rgb(bg, pal.btn_hover, 50, 100) } else { bg },
+                if active { fg } else if hov { pal.border_strong } else { bdr },
+                true,
+                scale,
+            );
             if pw > 0 {
                 layout.count_pills.push((sf, Rect::new(lx, pill_y, pw, pill_h)));
                 lx += pw + s(8, scale);
@@ -796,7 +1016,7 @@ pub fn render_main_window(
         let r2_h = top_bar_h - r1_h - b1;
         let fp_h = s(26, scale);
         let fp_y = r2_y + (r2_h - fp_h) / 2;
-        let fp_rad = fp_h / 2;
+        let fp_rad = pal.pill_rad(s(120, scale), fp_h, scale);
         let mut fx = pad;
 
         // `All` pill
@@ -809,7 +1029,7 @@ pub fn render_main_window(
             fp_y,
             fp_h,
             fp_rad,
-            "All",
+            i18n::tr("All"),
             if all_active { pal.on_accent } else { pal.text_secondary },
             if all_active {
                 pal.accent
@@ -818,7 +1038,7 @@ pub fn render_main_window(
             } else {
                 pal.btn_bg
             },
-            if all_active { None } else { Some(pal.hairline) },
+            if all_active { None } else { Some(if all_hov { pal.border_strong } else { pal.hairline }) },
             11.5,
             if all_active { FontRole::UiBold } else { FontRole::UiRegular },
             scale,
@@ -826,11 +1046,29 @@ pub fn render_main_window(
         layout.filter_all_rect = Rect::new(fx, fp_y, all_w, fp_h);
         fx += all_w + s(6, scale);
 
-        // Status filter pills: Running | Failed | Stopped
+        // Status filter pills: Running | Stopped | Failed
         let st_specs = [
-            (StatusFilter::Running, "Running", pal.emerald, pal.emerald_bg, pal.emerald_border),
-            (StatusFilter::Failed, "Failed", pal.crimson, pal.crimson_bg, pal.crimson_border),
-            (StatusFilter::Stopped, "Stopped", pal.muted_pill_text, pal.muted_pill_bg, pal.border_strong),
+            (
+                StatusFilter::Running,
+                i18n::tr("Running"),
+                pal.emerald,
+                pal.emerald_bg,
+                pal.emerald_border,
+            ),
+            (
+                StatusFilter::Stopped,
+                i18n::tr("Stopped"),
+                pal.text,
+                mix_rgb(pal.card_elevated, pal.text_secondary, 16, 100),
+                pal.border_strong,
+            ),
+            (
+                StatusFilter::Failed,
+                i18n::tr("Failed"),
+                pal.crimson,
+                pal.crimson_bg,
+                pal.crimson_border,
+            ),
         ];
         for (sf, lbl, col, bg_on, bdr_on) in st_specs {
             let active = ui.status_filter == sf;
@@ -838,10 +1076,11 @@ pub fn render_main_window(
             let pw = draw_status_pill(
                 surf,
                 text,
+                pal,
                 fx,
                 fp_y,
                 fp_h,
-                s(120, scale),
+                s(180, scale),
                 lbl,
                 if active { col } else { pal.text_secondary },
                 if active {
@@ -851,7 +1090,14 @@ pub fn render_main_window(
                 } else {
                     pal.btn_bg
                 },
-                if active { bdr_on } else { pal.hairline },
+                if active {
+                    bdr_on
+                } else if hov {
+                    pal.border_strong
+                } else {
+                    pal.hairline
+                },
+                active,
                 scale,
             );
             layout.status_pills.push((sf, Rect::new(fx, fp_y, pw, fp_h)));
@@ -865,13 +1111,31 @@ pub fn render_main_window(
 
         // Scope filter pills: System | User (+ Shell if active via embed)
         let mut sc_specs = vec![
-            (ScopeFilter::System, "System", pal.scope_sys_text, pal.scope_sys_bg),
-            (ScopeFilter::User, "User", pal.scope_usr_text, pal.scope_usr_bg),
+            (
+                ScopeFilter::System,
+                i18n::tr("System"),
+                pal.scope_sys_text,
+                pal.scope_sys_bg,
+                pal.scope_sys_border,
+            ),
+            (
+                ScopeFilter::User,
+                i18n::tr("User"),
+                pal.scope_usr_text,
+                pal.scope_usr_bg,
+                pal.scope_usr_border,
+            ),
         ];
         if ui.scope_filter == ScopeFilter::Shell {
-            sc_specs.push((ScopeFilter::Shell, "Shell", pal.accent, pal.accent_soft));
+            sc_specs.push((
+                ScopeFilter::Shell,
+                i18n::tr("NFUA Shell"),
+                pal.accent,
+                pal.accent_soft,
+                pal.accent_border,
+            ));
         }
-        for (sc, lbl, fg_on, bg_on) in sc_specs {
+        for (sc, lbl, fg_on, bg_on, bdr_on) in sc_specs {
             let active = ui.scope_filter == sc;
             let hov = ui.hover == HitTarget::FilterScope(sc);
             let pw = draw_badge_pill(
@@ -890,7 +1154,13 @@ pub fn render_main_window(
                 } else {
                     pal.btn_bg
                 },
-                Some(if active { fg_on } else { pal.hairline }),
+                Some(if active {
+                    bdr_on
+                } else if hov {
+                    pal.border_strong
+                } else {
+                    pal.hairline
+                }),
                 11.5,
                 if active { FontRole::UiBold } else { FontRole::UiRegular },
                 scale,
@@ -900,19 +1170,20 @@ pub fn render_main_window(
         }
 
         // Right side of Row 2: Inspector toggle pill + Showing count
-        let insp_lbl = "Inspector";
+        let insp_lbl = i18n::tr("Inspector");
         let insp_tw = text.measure_width(insp_lbl, 11.5, scale, FontRole::UiRegular);
-        let insp_w = s(10, scale) + ico14 + s(6, scale) + insp_tw + s(10, scale);
+        let insp_w = s(10, scale) + ico14 + s(6, scale) + insp_tw + s(12, scale);
         let r_insp = Rect::new(w - pad - insp_w, fp_y, insp_w, fp_h);
         layout.inspector_toggle_rect = r_insp;
         let insp_hov = ui.hover == HitTarget::InspectorToggle;
+        let insp_rad = pal.pill_rad(r_insp.w, r_insp.h, scale);
         fill_round_rect(
             surf,
             r_insp.x,
             r_insp.y,
             r_insp.w,
             r_insp.h,
-            fp_rad,
+            insp_rad,
             if ui.show_inspector {
                 pal.accent_soft
             } else if insp_hov {
@@ -927,9 +1198,15 @@ pub fn render_main_window(
             r_insp.y,
             r_insp.w,
             r_insp.h,
-            fp_rad,
+            insp_rad,
             b1,
-            if ui.show_inspector { pal.accent_border } else { pal.hairline },
+            if ui.show_inspector {
+                pal.accent_border
+            } else if insp_hov {
+                pal.border_strong
+            } else {
+                pal.hairline
+            },
         );
         icons.draw(
             surf,
@@ -948,18 +1225,33 @@ pub fn render_main_window(
             insp_lbl,
             11.5,
             scale,
-            FontRole::UiRegular,
+            if ui.show_inspector { FontRole::UiBold } else { FontRole::UiRegular },
             if ui.show_inspector { pal.accent } else { pal.text_secondary },
         );
 
         let info_right = r_insp.x - s(12, scale);
         if info_right > fx + s(70, scale) {
             let info_txt = if let Some(err) = scope_error {
-                format!("Read error: {err}")
+                if i18n::current_locale() == "en" {
+                    format!("Read error: {err}")
+                } else {
+                    format!("{}: {}", i18n::tr("Error"), tr_text(err))
+                }
             } else if rows.len() == scope_total {
-                format!("{} services", rows.len())
-            } else {
+                if i18n::current_locale() == "en" {
+                    format!("{} services", rows.len())
+                } else {
+                    i18n::format_items_count(i18n::current_locale(), rows.len())
+                }
+            } else if i18n::current_locale() == "en" {
                 format!("Showing {} of {}", rows.len(), scope_total)
+            } else {
+                format!(
+                    "{}/{} {}",
+                    rows.len(),
+                    scope_total,
+                    i18n::tr("Services")
+                )
             };
             let itw = text.measure_width(&info_txt, 11.5, scale, FontRole::UiRegular);
             let ix = (info_right - itw).max(fx + s(8, scale));
@@ -984,7 +1276,7 @@ pub fn render_main_window(
         // Embedded compact top bar (Computer Management slot)
         let ctrl_h = s(28, scale);
         let ctrl_y = (top_bar_h - b1 - ctrl_h) / 2;
-        let fp_rad = ctrl_h / 2;
+        let fp_rad = pal.pill_rad(s(120, scale), ctrl_h, scale);
         let mut fx = pad;
         let ico14 = s(14, scale);
 
@@ -996,34 +1288,54 @@ pub fn render_main_window(
             ctrl_y,
             ctrl_h,
             fp_rad,
-            "All",
+            i18n::tr("All"),
             if all_active { pal.on_accent } else { pal.text_secondary },
             if all_active { pal.accent } else { pal.btn_bg },
             if all_active { None } else { Some(pal.hairline) },
             11.5,
-            FontRole::UiRegular,
+            if all_active { FontRole::UiBold } else { FontRole::UiRegular },
             scale,
         );
         layout.filter_all_rect = Rect::new(fx, ctrl_y, all_w, ctrl_h);
         fx += all_w + s(6, scale);
 
         for (sf, lbl, col, bg_on, bdr_on) in [
-            (StatusFilter::Running, "Running", pal.emerald, pal.emerald_bg, pal.emerald_border),
-            (StatusFilter::Failed, "Failed", pal.crimson, pal.crimson_bg, pal.crimson_border),
-            (StatusFilter::Stopped, "Stopped", pal.muted_pill_text, pal.muted_pill_bg, pal.border_strong),
+            (
+                StatusFilter::Running,
+                i18n::tr("Running"),
+                pal.emerald,
+                pal.emerald_bg,
+                pal.emerald_border,
+            ),
+            (
+                StatusFilter::Stopped,
+                i18n::tr("Stopped"),
+                pal.text,
+                mix_rgb(pal.card_elevated, pal.text_secondary, 16, 100),
+                pal.border_strong,
+            ),
+            (
+                StatusFilter::Failed,
+                i18n::tr("Failed"),
+                pal.crimson,
+                pal.crimson_bg,
+                pal.crimson_border,
+            ),
         ] {
             let active = ui.status_filter == sf;
             let pw = draw_status_pill(
                 surf,
                 text,
+                pal,
                 fx,
                 ctrl_y,
                 ctrl_h,
-                s(110, scale),
+                s(170, scale),
                 lbl,
                 if active { col } else { pal.text_secondary },
                 if active { bg_on } else { pal.btn_bg },
                 if active { bdr_on } else { pal.hairline },
+                active,
                 scale,
             );
             layout.status_pills.push((sf, Rect::new(fx, ctrl_y, pw, ctrl_h)));
@@ -1036,8 +1348,17 @@ pub fn render_main_window(
         rx -= ref_w;
         let r_ref = Rect::new(rx, ctrl_y, ref_w, ctrl_h);
         layout.refresh_rect = r_ref;
-        fill_round_rect(surf, r_ref.x, r_ref.y, r_ref.w, r_ref.h, s(6, scale), pal.btn_bg);
-        stroke_round_rect(surf, r_ref.x, r_ref.y, r_ref.w, r_ref.h, s(6, scale), b1, pal.hairline);
+        let ref_rad = pal.tile_rad(r_ref.w, r_ref.h, scale);
+        fill_round_rect(
+            surf,
+            r_ref.x,
+            r_ref.y,
+            r_ref.w,
+            r_ref.h,
+            ref_rad,
+            if ui.hover == HitTarget::RefreshBtn { pal.btn_hover } else { pal.btn_bg },
+        );
+        stroke_round_rect(surf, r_ref.x, r_ref.y, r_ref.w, r_ref.h, ref_rad, b1, pal.hairline);
         icons.draw(
             surf,
             Glyph::Refresh,
@@ -1054,19 +1375,20 @@ pub fn render_main_window(
             let sr = Rect::new(rx - sw, ctrl_y, sw, ctrl_h);
             layout.search_rect = sr;
             let s_foc = ui.focus == FocusPane::Search;
-            fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, s(7, scale), pal.input_bg);
+            let sr_rad = pal.input_rad(sr.w, sr.h, scale);
+            fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, sr_rad, pal.input_bg);
             stroke_round_rect(
                 surf,
                 sr.x,
                 sr.y,
                 sr.w,
                 sr.h,
-                s(7, scale),
+                sr_rad,
                 if s_foc { s(2, scale).max(2) } else { b1 },
                 if s_foc { pal.accent } else { pal.hairline },
             );
             let txt = if ui.search_query.is_empty() {
-                "Search services..."
+                i18n::tr("Search services...")
             } else {
                 &ui.search_query
             };
@@ -1095,7 +1417,6 @@ pub fn render_main_window(
     let ws_w = (w - pad * 2).max(s(280, scale));
     let ws_h = (h - ws_y - s(12, scale)).max(s(160, scale));
     let gap = s(12, scale);
-    let card_rad = s(8, scale);
 
     let insp_w = if ui.show_inspector && ws_w >= s(540, scale) {
         s(ui.inspector_w_logical, scale).clamp(s(260, scale), (ws_w * 42 / 100).max(s(260, scale)))
@@ -1115,9 +1436,10 @@ pub fn render_main_window(
     }
 
     // ================================================================ 2A. Sleek Service Table Card
-    fill_round_rect(surf, tbl_x, ws_y, tbl_w, ws_h, card_rad, pal.card);
+    let tbl_rad = pal.card_rad(tbl_w, ws_h, scale);
+    pal.draw_card(surf, tbl_x, ws_y, tbl_w, ws_h, scale);
 
-    let hdr_h = s(32, scale);
+    let hdr_h = s(34, scale);
     let row_h = s(ROW_H_LOGICAL, scale).max(28);
     let sb_w = s(10, scale);
     let need_v = (rows.len() as i32 * row_h) > (ws_h - hdr_h - s(4, scale));
@@ -1133,21 +1455,64 @@ pub fn render_main_window(
     // Responsive column widths (Status | Service | Scope | Startup)
     let show_scope = vp_w >= s(360, scale);
     let show_startup = vp_w >= s(440, scale);
-    let c_status_w = if vp_w >= s(520, scale) { s(102, scale) } else { s(88, scale) };
-    let c_scope_w = if show_scope { s(74, scale) } else { 0 };
-    let c_startup_w = if show_startup { s(104, scale) } else { 0 };
+    let max_status_tw = ["Running", "Stopped", "Failed", "Paused", "Starting", "Stopping"]
+        .into_iter()
+        .map(|k| text.measure_width(i18n::tr(k), 11.0, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0)
+        .max(text.measure_width(i18n::tr("Status"), 11.0, scale, FontRole::UiBold));
+    let min_status_w = if vp_w >= s(520, scale) { s(104, scale) } else { s(90, scale) };
+    let c_status_w = (max_status_tw + s(40, scale)).max(min_status_w);
+
+    let max_scope_tw = text
+        .measure_width(i18n::tr("System"), 10.5, scale, FontRole::UiBold)
+        .max(text.measure_width(i18n::tr("User"), 10.5, scale, FontRole::UiBold))
+        .max(text.measure_width(i18n::tr("Scope"), 11.0, scale, FontRole::UiBold));
+    let c_scope_w = if show_scope {
+        (max_scope_tw + s(32, scale)).max(s(76, scale))
+    } else {
+        0
+    };
+
+    let max_startup_tw = ["Automatic", "Manual", "Disabled", "Startup"]
+        .into_iter()
+        .map(|k| text.measure_width(i18n::tr(k), 11.0, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0);
+    let c_startup_w = if show_startup {
+        (max_startup_tw + s(32, scale)).max(s(106, scale))
+    } else {
+        0
+    };
+
     let c_service_w = (vp_w - c_status_w - c_scope_w - c_startup_w).max(s(120, scale));
 
     let cols: &[(usize, &str, i32)] = &[
-        (0, "Status", c_status_w),
-        (1, "Service", c_service_w),
-        (2, "Scope", c_scope_w),
-        (3, "Startup", c_startup_w),
+        (0, i18n::tr("Status"), c_status_w),
+        (1, i18n::tr("Service"), c_service_w),
+        (2, i18n::tr("Scope"), c_scope_w),
+        (3, i18n::tr("Startup"), c_startup_w),
     ];
 
-    // Table Header Bar
-    surf.fill_rect(tbl_x + b1, ws_y + b1, tbl_w - b1 * 2, hdr_h - b1, pal.card_elevated);
-    surf.fill_rect(tbl_x + b1, ws_y + hdr_h - b1, tbl_w - b1 * 2, b1, pal.hairline);
+    // Table Header Bar (inset below card's 1px top hairline/specular rim)
+    fill_round_rect(
+        surf,
+        tbl_x + b1,
+        ws_y + b1,
+        (tbl_w - b1 * 2).max(0),
+        (hdr_h - b1).max(0),
+        (tbl_rad - b1).max(0),
+        pal.card_elevated,
+    );
+    // Square bottom edge of the header strip
+    surf.fill_rect(
+        tbl_x + b1,
+        ws_y + hdr_h / 2,
+        (tbl_w - b1 * 2).max(0),
+        (hdr_h - hdr_h / 2 - b1).max(0),
+        pal.card_elevated,
+    );
+    surf.fill_rect(tbl_x + b1, ws_y + hdr_h - b1, (tbl_w - b1 * 2).max(0), b1, pal.hairline);
 
     let mut cx = vp_x;
     for &(ci, cname, cw) in cols {
@@ -1157,7 +1522,15 @@ pub fn render_main_window(
         let hr = Rect::new(cx, ws_y + b1, cw, hdr_h - b1 * 2);
         layout.col_headers.push((ci, hr));
         if ui.hover == HitTarget::ColHeader(ci) {
-            surf.fill_rect(hr.x, hr.y, hr.w, hr.h, pal.row_hover);
+            fill_round_rect(
+                surf,
+                hr.x + s(3, scale),
+                hr.y + s(2, scale),
+                (hr.w - s(6, scale)).max(0),
+                (hr.h - s(4, scale)).max(0),
+                pal.rad(6, hr.w, hr.h, scale),
+                pal.row_hover,
+            );
         }
         let tx = cx + s(12, scale);
         let tw = draw_ellipsized(
@@ -1190,43 +1563,46 @@ pub fn render_main_window(
     }
 
     // Table Rows or Empty State
-    let row_sep = mix_rgb(pal.card, pal.hairline, 60, 100);
+    let row_sep = mix_rgb(pal.card, pal.hairline, 55, 100);
     if rows.is_empty() {
         let mid_y = vp_y + vp_h / 2 - s(16, scale);
-        let msg = "No services match the current filter.";
+        let msg = i18n::tr("No services match the current filter.");
         let mw = text.measure_width(msg, 12.5, scale, FontRole::UiRegular);
-        surf.draw_text(
+        let msg_x = vp_x + ((vp_w - mw) / 2).max(s(10, scale));
+        draw_ellipsized(
+            surf,
             text,
-            vp_x + (vp_w - mw) / 2,
+            msg_x,
             mid_y,
-            vp_x + vp_w - s(10, scale),
+            (vp_w - s(20, scale)).max(20),
             msg,
             12.5,
             scale,
             FontRole::UiRegular,
             pal.text_muted,
         );
-        let reset_lbl = "Reset filters";
-        let rw = text.measure_width(reset_lbl, 11.5, scale, FontRole::UiBold) + s(24, scale);
+        let reset_lbl = i18n::tr("Reset filters");
+        let rw = text.measure_width(reset_lbl, 11.5, scale, FontRole::UiBold) + s(26, scale);
         let rh = s(28, scale);
         let rx = vp_x + (vp_w - rw) / 2;
         let ry = mid_y + s(16, scale);
         let rr = Rect::new(rx, ry, rw, rh);
         layout.reset_filters_rect = rr;
         let hov = ui.hover == HitTarget::ResetFilters;
+        let rrad = pal.pill_rad(rr.w, rr.h, scale);
         fill_round_rect(
             surf,
             rr.x,
             rr.y,
             rr.w,
             rr.h,
-            rh / 2,
+            rrad,
             if hov { pal.accent } else { pal.accent_soft },
         );
-        stroke_round_rect(surf, rr.x, rr.y, rr.w, rr.h, rh / 2, b1, pal.accent_border);
+        stroke_round_rect(surf, rr.x, rr.y, rr.w, rr.h, rrad, b1, pal.accent_border);
         surf.draw_text(
             text,
-            rr.x + s(12, scale),
+            rr.x + s(13, scale),
             rr.y + (rr.h + s(8, scale)) / 2,
             rr.x + rr.w - s(6, scale),
             reset_lbl,
@@ -1240,14 +1616,19 @@ pub fn render_main_window(
         let vis_rows = (vp_h / row_h + 2) as usize;
         let accent_bar_w = s(3, scale).max(3);
         let ico12 = s(12, scale);
+        let row_ins = s(5, scale);
         // Rows cut by the viewport edge are painted whole, then the header above and the
         // card edge below are put back, so a half-scrolled row shows clipped content instead
         // of an empty strip.
         let band_above = save_band(surf, tbl_x, vp_y - row_h, tbl_w, row_h);
         let band_below = save_band(surf, tbl_x, vp_y + vp_h, tbl_w, row_h);
 
-        for idx in first_row..(first_row + vis_rows).min(rows.len()) {
-            let sv = rows[idx];
+        for (idx, &sv) in rows
+            .iter()
+            .enumerate()
+            .take((first_row + vis_rows).min(rows.len()))
+            .skip(first_row)
+        {
             let ry = vp_y + (idx as i32 * row_h) - ui.scroll_y;
             if ry + row_h <= vp_y || ry >= vp_y + vp_h {
                 continue;
@@ -1259,17 +1640,35 @@ pub fn render_main_window(
 
             let selected = ui.selected_id.as_deref() == Some(sv.id().as_str());
             let hov = ui.hover == HitTarget::TableRow(idx);
+            let pr = Rect::new(
+                vp_x + row_ins,
+                ry + s(2, scale),
+                (vp_w - row_ins * 2).max(16),
+                (row_h - s(4, scale)).max(16),
+            );
+            let row_rad = pal.rad(7, pr.w, pr.h, scale);
 
             if selected {
-                surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.row_selected);
-                surf.fill_rect(rr.x, rr.y, accent_bar_w, rr.h, pal.accent);
+                fill_round_rect(surf, pr.x, pr.y, pr.w, pr.h, row_rad, pal.row_selected);
+                stroke_round_rect(surf, pr.x, pr.y, pr.w, pr.h, row_rad, b1, pal.accent_border);
+                let bar_h = (pr.h - s(10, scale)).max(s(10, scale));
+                let bar_y = pr.y + (pr.h - bar_h) / 2;
+                fill_round_rect(
+                    surf,
+                    pr.x + s(2, scale),
+                    bar_y,
+                    accent_bar_w,
+                    bar_h,
+                    pal.pill_rad(accent_bar_w, bar_h, scale),
+                    pal.accent,
+                );
             } else if hov {
-                surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.row_hover);
+                fill_round_rect(surf, pr.x, pr.y, pr.w, pr.h, row_rad, pal.row_hover);
             }
 
             // Bottom subtle row hairline
-            if ry + row_h - b1 >= vp_y && ry + row_h <= vp_y + vp_h {
-                surf.fill_rect(vp_x + s(10, scale), ry + row_h - b1, vp_w - s(20, scale), b1, row_sep);
+            if !selected && ry + row_h - b1 >= vp_y && ry + row_h <= vp_y + vp_h {
+                surf.fill_rect(vp_x + s(12, scale), ry + row_h - b1, vp_w - s(24, scale), b1, row_sep);
             }
 
             let mut rx = vp_x;
@@ -1282,14 +1681,16 @@ pub fn render_main_window(
                 draw_status_pill(
                     surf,
                     text,
-                    rx + s(10, scale),
+                    pal,
+                    rx + s(12, scale),
                     py,
                     ph,
-                    c_status_w - s(14, scale),
+                    c_status_w - s(16, scale),
                     st_lbl,
                     st_fg,
                     st_bg,
                     st_bdr,
+                    true,
                     scale,
                 );
                 rx += c_status_w;
@@ -1339,9 +1740,9 @@ pub fn render_main_window(
             if show_scope {
                 let ph = s(20, scale);
                 let py = ry + (row_h - ph) / 2;
-                let (lbl, fg, bg) = match sv.scope {
-                    Scope::System => ("System", pal.scope_sys_text, pal.scope_sys_bg),
-                    Scope::User => ("User", pal.scope_usr_text, pal.scope_usr_bg),
+                let (lbl, fg, bg, bdr) = match sv.scope {
+                    Scope::System => (i18n::tr("System"), pal.scope_sys_text, pal.scope_sys_bg, pal.scope_sys_border),
+                    Scope::User => (i18n::tr("User"), pal.scope_usr_text, pal.scope_usr_bg, pal.scope_usr_border),
                 };
                 draw_badge_pill(
                     surf,
@@ -1349,11 +1750,11 @@ pub fn render_main_window(
                     rx + s(8, scale),
                     py,
                     ph,
-                    ph / 2,
+                    pal.pill_rad(s(120, scale), ph, scale),
                     lbl,
                     fg,
                     bg,
-                    None,
+                    Some(bdr),
                     10.5,
                     FontRole::UiBold,
                     scale,
@@ -1369,7 +1770,7 @@ pub fn render_main_window(
                 let (fg, bg, bdr) = match base {
                     "Automatic" => (pal.accent, pal.accent_soft, Some(pal.accent_border)),
                     "Disabled" => (pal.crimson, pal.crimson_bg, Some(pal.crimson_border)),
-                    _ => (pal.text_secondary, pal.muted_pill_bg, Some(pal.hairline)),
+                    _ => (pal.text_secondary, pal.muted_pill_bg, Some(pal.muted_pill_border)),
                 };
                 draw_badge_pill(
                     surf,
@@ -1377,8 +1778,8 @@ pub fn render_main_window(
                     rx + s(8, scale),
                     py,
                     ph,
-                    s(5, scale),
-                    base,
+                    pal.rad(6, s(120, scale), ph, scale),
+                    &tr_text(base),
                     fg,
                     bg,
                     bdr,
@@ -1419,7 +1820,8 @@ pub fn render_main_window(
         ) {
             layout.vscroll = Some(sb);
             layout.vscroll_track = vt;
-            fill_round_rect(surf, vt.x, vt.y, vt.w, vt.h, vt.w / 2, pal.scroll_track);
+            let sb_rad = pal.pill_rad(vt.w, vt.h, scale);
+            fill_round_rect(surf, vt.x, vt.y, vt.w, vt.h, sb_rad, pal.scroll_track);
             let th = Rect::new(
                 vt.x + s(2, scale),
                 sb.thumb_y,
@@ -1434,17 +1836,18 @@ pub fn render_main_window(
             } else {
                 pal.scroll_thumb
             };
-            fill_round_rect(surf, th.x, th.y, th.w, th.h, th.w / 2, col);
+            fill_round_rect(surf, th.x, th.y, th.w, th.h, pal.pill_rad(th.w, th.h, scale), col);
         }
     }
 
-    // Crisp outer border of table card (drawn last so corners look razor-clean!)
-    stroke_round_rect(surf, tbl_x, ws_y, tbl_w, ws_h, card_rad, b1, pal.hairline);
+    // Re-stroke bottom & outer border of table card cleanly after row draws
+    stroke_round_rect(surf, tbl_x, ws_y, tbl_w, ws_h, tbl_rad, b1, pal.hairline);
 
     // ================================================================ 2B. Right-Hand Inspector Card
     if insp_w > 0 {
         let ir = Rect::new(insp_x, ws_y, insp_w, ws_h);
-        fill_round_rect(surf, ir.x, ir.y, ir.w, ir.h, card_rad, pal.card);
+        let ir_rad = pal.card_rad(ir.w, ir.h, scale);
+        pal.draw_card(surf, ir.x, ir.y, ir.w, ir.h, scale);
 
         let ip = s(14, scale);
         let ix = ir.x + ip;
@@ -1455,13 +1858,13 @@ pub fn render_main_window(
         if let Some(sv) = selected_svc {
             let al = sv.allowed();
 
-            // 1. Service Display Title (bold 14.5 lpx, max 2 lines)
+            // 1. Service Display Title (bold 15.0 lpx, max 2 lines)
             let title_lines = clamp_lines(
-                wrap_text(text, &sv.display, iw, 14.5, scale, FontRole::UiBold),
+                wrap_text(text, &sv.display, iw, 15.0, scale, FontRole::UiBold),
                 2,
             );
             for line in title_lines.iter() {
-                if iy + s(18, scale) > max_y {
+                if iy + s(19, scale) > max_y {
                     break;
                 }
                 draw_ellipsized(
@@ -1471,7 +1874,7 @@ pub fn render_main_window(
                     iy + s(13, scale),
                     iw,
                     line,
-                    14.5,
+                    15.0,
                     scale,
                     FontRole::UiBold,
                     pal.text,
@@ -1480,11 +1883,11 @@ pub fn render_main_window(
             }
             iy += s(4, scale);
 
-            // 2. Unit Name chip (clickable to copy!) + Scope Pill + Live Status Badge
+            // 2. Unit Name chip (clickable to copy!)
             let row_h_meta = s(22, scale);
             let unit_copied = ui.copied_active("unit");
             let unit_lbl = if unit_copied {
-                "Copied!".to_string()
+                i18n::tr("Copied!").to_string()
             } else {
                 sv.name.clone()
             };
@@ -1495,13 +1898,14 @@ pub fn render_main_window(
             let r_unit = Rect::new(ix, iy, u_pw, row_h_meta);
             layout.inspector_copy_unit = r_unit;
             let u_hov = ui.hover == HitTarget::InspectorCopyUnit;
+            let u_rad = pal.rad(6, r_unit.w, r_unit.h, scale);
             fill_round_rect(
                 surf,
                 r_unit.x,
                 r_unit.y,
                 r_unit.w,
                 r_unit.h,
-                s(5, scale),
+                u_rad,
                 if unit_copied {
                     pal.emerald_bg
                 } else if u_hov {
@@ -1516,9 +1920,15 @@ pub fn render_main_window(
                 r_unit.y,
                 r_unit.w,
                 r_unit.h,
-                s(5, scale),
+                u_rad,
                 b1,
-                if unit_copied { pal.emerald_border } else { pal.hairline },
+                if unit_copied {
+                    pal.emerald_border
+                } else if u_hov {
+                    pal.border_strong
+                } else {
+                    pal.hairline
+                },
             );
             draw_ellipsized(
                 surf,
@@ -1543,15 +1953,29 @@ pub fn render_main_window(
             );
             iy += row_h_meta + s(8, scale);
 
-            // Live status badge + Scope badge + PID / Memory chips
+            // Live status badge + Scope badge + PID chip
             let mut bx = ix;
             let (st_lbl, st_fg, st_bg, st_bdr) = status_visuals(sv, pal);
-            let st_w = draw_status_pill(surf, text, bx, iy, row_h_meta, iw, st_lbl, st_fg, st_bg, st_bdr, scale);
+            let st_w = draw_status_pill(
+                surf,
+                text,
+                pal,
+                bx,
+                iy,
+                row_h_meta,
+                iw,
+                st_lbl,
+                st_fg,
+                st_bg,
+                st_bdr,
+                true,
+                scale,
+            );
             bx += st_w + s(6, scale);
 
-            let (sc_lbl, sc_fg, sc_bg) = match sv.scope {
-                Scope::System => ("System", pal.scope_sys_text, pal.scope_sys_bg),
-                Scope::User => ("User", pal.scope_usr_text, pal.scope_usr_bg),
+            let (sc_lbl, sc_fg, sc_bg, sc_bdr) = match sv.scope {
+                Scope::System => (i18n::tr("System"), pal.scope_sys_text, pal.scope_sys_bg, pal.scope_sys_border),
+                Scope::User => (i18n::tr("User"), pal.scope_usr_text, pal.scope_usr_bg, pal.scope_usr_border),
             };
             let sc_w = draw_badge_pill(
                 surf,
@@ -1559,11 +1983,11 @@ pub fn render_main_window(
                 bx,
                 iy,
                 row_h_meta,
-                row_h_meta / 2,
+                pal.pill_rad(s(80, scale), row_h_meta, scale),
                 sc_lbl,
                 sc_fg,
                 sc_bg,
-                None,
+                Some(sc_bdr),
                 10.5,
                 FontRole::UiBold,
                 scale,
@@ -1572,7 +1996,7 @@ pub fn render_main_window(
 
             if sv.main_pid > 0 {
                 let pid_lbl = format!("PID {}", sv.main_pid);
-                let pid_need = text.measure_width(&pid_lbl, 10.5, scale, FontRole::Mono) + s(14, scale);
+                let pid_need = text.measure_width(&pid_lbl, 10.5, scale, FontRole::Mono) + s(16, scale);
                 if bx + pid_need <= ix + iw {
                     draw_badge_pill(
                         surf,
@@ -1580,7 +2004,7 @@ pub fn render_main_window(
                         bx,
                         iy,
                         row_h_meta,
-                        s(5, scale),
+                        pal.rad(6, pid_need, row_h_meta, scale),
                         &pid_lbl,
                         pal.text_secondary,
                         pal.muted_pill_bg,
@@ -1591,36 +2015,34 @@ pub fn render_main_window(
                     );
                 }
             }
-            iy += row_h_meta + s(6, scale);
+            iy += row_h_meta + s(10, scale);
 
-            // Secondary telemetry line (Memory, Log On As, Restarts / Exit status)
+            // 3. Elevated Description & Telemetry Sub-Card
             let mut meta_parts: Vec<String> = Vec::new();
             if let Some(mem) = sv.memory_display() {
-                meta_parts.push(format!("Mem {mem}"));
+                if i18n::current_locale() == "en" {
+                    meta_parts.push(format!("Mem {mem}"));
+                } else {
+                    meta_parts.push(format!("{}: {mem}", i18n::tr("Memory")));
+                }
             }
-            meta_parts.push(format!("Log on: {}", sv.logon()));
+            if i18n::current_locale() == "en" {
+                meta_parts.push(format!("Log on: {}", sv.logon()));
+            } else {
+                meta_parts.push(format!("{} {}", i18n::tr("Log on as:"), tr_text(&sv.logon())));
+            }
             if sv.n_restarts > 0 {
-                meta_parts.push(format!("Restarts: {}", sv.n_restarts));
+                if i18n::current_locale() == "en" {
+                    meta_parts.push(format!("Restarts: {}", sv.n_restarts));
+                } else {
+                    meta_parts.push(format!("{} {}", i18n::tr("Restarts so far:"), sv.n_restarts));
+                }
             }
             if sv.active == "failed" && sv.exec_main_status != 0 {
-                meta_parts.push(format!("Exit: {}", sv.exec_main_status));
+                meta_parts.push(format!("{}: {}", i18n::tr("Exit"), sv.exec_main_status));
             }
             let meta_line = meta_parts.join("  ·  ");
-            draw_ellipsized(
-                surf,
-                text,
-                ix,
-                iy + s(11, scale),
-                iw,
-                &meta_line,
-                10.5,
-                scale,
-                FontRole::UiRegular,
-                pal.text_muted,
-            );
-            iy += s(18, scale);
 
-            // 3. Full Description (compact wrapped 2–3 lines)
             let mut desc_parts: Vec<String> = Vec::new();
             if !sv.long_desc.is_empty() {
                 desc_parts.push(sv.long_desc.clone());
@@ -1629,46 +2051,91 @@ pub fn render_main_window(
                 desc_parts.push(sv.description.clone());
             }
             if !sv.package.is_empty() {
-                desc_parts.push(format!("Package: {}", sv.package));
+                desc_parts.push(format!("{}: {}", i18n::tr("Package"), sv.package));
             }
             let desc_text = if desc_parts.is_empty() {
-                "No additional description provided by this unit.".to_string()
+                i18n::tr("No additional description provided by this unit.").to_string()
             } else {
                 desc_parts.join(" — ")
             };
-            let dlines = wrap_text(text, &desc_text, iw, 11.5, scale, FontRole::UiRegular);
+            let sub_pad = s(10, scale);
+            let sub_tw = (iw - sub_pad * 2).max(s(80, scale));
+            let dlines = wrap_text(text, &desc_text, sub_tw, 11.5, scale, FontRole::UiRegular);
             let max_desc_lines = if sv.protected.is_some() || !sv.blocks.is_empty() { 2 } else { 3 };
-            for line in dlines.iter().take(max_desc_lines) {
-                if iy + s(15, scale) > max_y {
-                    break;
+            let shown_desc: Vec<&str> = dlines.iter().take(max_desc_lines).map(String::as_str).collect();
+            let desc_h = (shown_desc.len().max(1) as i32) * s(15, scale);
+            let card_h = sub_pad + desc_h + s(6, scale) + s(14, scale) + sub_pad;
+
+            if iy + card_h + s(60, scale) < max_y {
+                let d_rad = pal.tile_rad(iw, card_h, scale);
+                fill_round_rect(surf, ix, iy, iw, card_h, d_rad, pal.card_elevated);
+                stroke_round_rect(surf, ix, iy, iw, card_h, d_rad, b1, pal.hairline);
+                let mut cy = iy + sub_pad;
+                for line in &shown_desc {
+                    surf.draw_text(
+                        text,
+                        ix + sub_pad,
+                        cy + s(11, scale),
+                        ix + iw - sub_pad,
+                        line,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_secondary,
+                    );
+                    cy += s(15, scale);
                 }
-                surf.draw_text(
+                cy += s(5, scale);
+                draw_ellipsized(
+                    surf,
+                    text,
+                    ix + sub_pad,
+                    cy + s(10, scale),
+                    sub_tw,
+                    &meta_line,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_muted,
+                );
+                iy += card_h + s(10, scale);
+            } else {
+                draw_ellipsized(
+                    surf,
                     text,
                     ix,
                     iy + s(11, scale),
-                    ix + iw,
-                    line,
-                    11.5,
+                    iw,
+                    &meta_line,
+                    10.5,
                     scale,
                     FontRole::UiRegular,
-                    pal.text_secondary,
+                    pal.text_muted,
                 );
-                iy += s(15, scale);
+                iy += s(18, scale);
             }
-            iy += s(8, scale);
 
             // 4. Safety / Protection Callout (if protected or hard-blocked)
             if (sv.protected.is_some() || !sv.blocks.is_empty()) && iy + s(40, scale) < max_y {
                 let is_blocked = !sv.blocks.is_empty();
                 let banner_txt = if is_blocked {
                     let ks: Vec<&str> = sv.blocks.keys().map(|k| k.as_str()).collect();
-                    let extra = sv.protected.as_deref().unwrap_or("critical session service");
-                    format!("Protected ({} blocked): {extra}.", ks.join("/"))
+                    let extra_raw = sv.protected.as_deref().unwrap_or("critical session service");
+                    let extra = tr_text(extra_raw);
+                    if i18n::current_locale() == "en" {
+                        format!("Protected ({} blocked): {extra}.", ks.join("/"))
+                    } else {
+                        format!("{} ({}): {extra}.", i18n::tr("Protected"), ks.join("/"))
+                    }
                 } else {
-                    format!("Caution: {}.", sv.protected.as_deref().unwrap_or(""))
+                    let why = tr_text(sv.protected.as_deref().unwrap_or(""));
+                    if i18n::current_locale() == "en" {
+                        format!("Caution: {why}.")
+                    } else {
+                        format!("{}: {why}.", i18n::tr("Warning"))
+                    }
                 };
-                // Up to 3 lines when the drawer has room (the full reason of a protected
-                // service used to be cut after 2 lines), else 2 with "…".
+                // Up to 3 lines when the drawer has room, else 2 with "…".
                 let max_b = if iy + s(3 * 14 + 12 + 120, scale) < max_y { 3 } else { 2 };
                 let blines = clamp_lines(
                     wrap_text(text, &banner_txt, iw - s(34, scale), 10.5, scale, FontRole::UiRegular),
@@ -1681,8 +2148,9 @@ pub fn render_main_window(
                 } else {
                     (pal.amber_bg, pal.amber_border, pal.amber, Glyph::Shield)
                 };
-                fill_round_rect(surf, ix, iy, iw, bh, s(6, scale), bg);
-                stroke_round_rect(surf, ix, iy, iw, bh, s(6, scale), b1, bdr);
+                let brad = pal.tile_rad(iw, bh, scale);
+                fill_round_rect(surf, ix, iy, iw, bh, brad, bg);
+                stroke_round_rect(surf, ix, iy, iw, bh, brad, b1, bdr);
                 icons.draw(surf, glyph, ix + s(8, scale), iy + s(7, scale), s(14, scale), pal, true);
                 for (li, line) in blines.iter().take(show_b).enumerate() {
                     draw_ellipsized(
@@ -1701,26 +2169,26 @@ pub fn render_main_window(
                 iy += bh + s(10, scale);
             }
 
-            // Divider
-            surf.fill_rect(ix, iy, iw, b1, pal.hairline);
-            iy += s(10, scale);
-
-            // 5. Prominent Modern Action Pills (2x2 grid)
-            let act_gap = s(8, scale);
+            // 5. Prominent Modern Pill Actions (2x2 grid with generous breathing room)
+            let act_gap = s(10, scale);
             let act_w = (iw - act_gap) / 2;
-            let act_h = s(30, scale);
-            let act_rad = s(6, scale);
+            let act_h = s(32, scale);
+            let act_rad = pal.pill_rad(act_w, act_h, scale);
             let ico13 = s(13, scale);
 
             let primary_key = if sv.paused() { "resume" } else { "start" };
-            let primary_lbl = if sv.paused() { "Resume" } else { "Start" };
+            let primary_lbl = if sv.paused() {
+                i18n::tr("Resume")
+            } else {
+                i18n::tr("Start")
+            };
             let primary_glyph = if sv.paused() { Glyph::Resume } else { Glyph::Start };
 
             let act_grid: [(&'static str, &str, Glyph, bool, u8); 4] = [
                 (primary_key, primary_lbl, primary_glyph, al[primary_key].0, 0), // 0 = emerald solid
-                ("stop", "Stop", Glyph::Stop, al["stop"].0, 1),                 // 1 = crimson outline
-                ("restart", "Restart", Glyph::Restart, al["restart"].0, 2),     // 2 = accent outline
-                ("properties", "Properties", Glyph::Properties, true, 3),       // 3 = neutral card
+                ("stop", i18n::tr("Stop"), Glyph::Stop, al["stop"].0, 1),                 // 1 = crimson pill
+                ("restart", i18n::tr("Restart"), Glyph::Restart, al["restart"].0, 2),     // 2 = accent pill
+                ("properties", i18n::tr("Properties"), Glyph::Properties, true, 3),       // 3 = neutral pill
             ];
 
             for (idx, &(key, lbl, glyph, enabled, style)) in act_grid.iter().enumerate() {
@@ -1745,7 +2213,11 @@ pub fn render_main_window(
                             (if hov { solid_hov } else { solid }, solid, ON_STATUS)
                         }
                         1 => (
-                            if hov { pal.crimson_bg } else { pal.card_elevated },
+                            if hov {
+                                mix_rgb(pal.crimson_bg, pal.card_elevated, 20, 100)
+                            } else {
+                                pal.crimson_bg
+                            },
                             if hov { pal.crimson } else { pal.crimson_border },
                             pal.crimson,
                         ),
@@ -1766,14 +2238,14 @@ pub fn render_main_window(
 
                 let tw = text.measure_width(lbl, 11.5, scale, FontRole::UiBold);
                 let content_w = ico13 + s(6, scale) + tw;
-                let cx = br.x + ((br.w - content_w) / 2).max(s(6, scale));
+                let cx = br.x + ((br.w - content_w) / 2).max(s(8, scale));
                 icons.draw(surf, glyph, cx, br.y + (br.h - ico13) / 2, ico13, pal, enabled);
                 draw_ellipsized(
                     surf,
                     text,
                     cx + ico13 + s(6, scale),
                     br.y + (br.h + s(8, scale)) / 2,
-                    (br.x + br.w - s(6, scale) - (cx + ico13 + s(6, scale))).max(10),
+                    (br.x + br.w - s(8, scale) - (cx + ico13 + s(6, scale))).max(10),
                     lbl,
                     11.5,
                     scale,
@@ -1783,25 +2255,26 @@ pub fn render_main_window(
             }
             iy += act_h * 2 + act_gap + s(12, scale);
 
-            // 6. Startup Type Segmented Selector
+            // 6. Startup Type Segmented Pill Selector
             if iy + s(50, scale) <= max_y {
-                surf.draw_text(
-                    text,
-                    ix,
-                    iy + s(10, scale),
-                    ix + iw,
-                    "STARTUP TYPE",
-                    10.0,
-                    scale,
-                    FontRole::UiBold,
-                    pal.text_muted,
-                );
                 let fs_txt = if sv.file_state.is_empty() {
                     "transient"
                 } else {
                     sv.file_state.as_str()
                 };
                 let fstw = text.measure_width(fs_txt, 10.0, scale, FontRole::Mono);
+                draw_ellipsized(
+                    surf,
+                    text,
+                    ix,
+                    iy + s(10, scale),
+                    (iw - fstw - s(8, scale)).max(40),
+                    i18n::tr("STARTUP TYPE"),
+                    10.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text_muted,
+                );
                 surf.draw_text(
                     text,
                     ix + iw - fstw,
@@ -1817,8 +2290,9 @@ pub fn render_main_window(
 
                 let seg_h = s(28, scale);
                 let seg_pad = s(2, scale);
-                fill_round_rect(surf, ix, iy, iw, seg_h, s(7, scale), pal.input_bg);
-                stroke_round_rect(surf, ix, iy, iw, seg_h, s(7, scale), b1, pal.hairline);
+                let track_rad = pal.pill_rad(iw, seg_h, scale);
+                fill_round_rect(surf, ix, iy, iw, seg_h, track_rad, pal.input_bg);
+                stroke_round_rect(surf, ix, iy, iw, seg_h, track_rad, b1, pal.hairline);
 
                 let choices = sv.startup_choices();
                 let st_allowed = al["startup"].0;
@@ -1838,6 +2312,7 @@ pub fn render_main_window(
                     let enabled = st_allowed && choices.get(kind).map(|(ok, _)| *ok).unwrap_or(false);
                     layout.inspector_startup_segs.push((kind, sr, enabled));
                     let hov = enabled && !active && ui.hover == HitTarget::InspectorStartup(kind);
+                    let srad = pal.pill_rad(sr.w, sr.h, scale);
 
                     if active {
                         let fill = if kind == "Disabled" {
@@ -1845,9 +2320,9 @@ pub fn render_main_window(
                         } else {
                             pal.accent
                         };
-                        fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, s(5, scale), fill);
+                        fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, srad, fill);
                     } else if hov {
-                        fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, s(5, scale), pal.btn_hover);
+                        fill_round_rect(surf, sr.x, sr.y, sr.w, sr.h, srad, pal.btn_hover);
                     }
 
                     let fg = if active {
@@ -1857,14 +2332,20 @@ pub fn render_main_window(
                     } else {
                         pal.text_secondary
                     };
-                    let tw = text.measure_width(kind, 11.0, scale, if active { FontRole::UiBold } else { FontRole::UiRegular });
+                    let seg_lbl = i18n::tr(kind);
+                    let tw = text.measure_width(
+                        seg_lbl,
+                        11.0,
+                        scale,
+                        if active { FontRole::UiBold } else { FontRole::UiRegular },
+                    );
                     draw_ellipsized(
                         surf,
                         text,
                         sr.x + ((sr.w - tw) / 2).max(s(4, scale)),
                         sr.y + (sr.h + s(8, scale)) / 2,
                         sr.w - s(6, scale),
-                        kind,
+                        seg_lbl,
                         11.0,
                         scale,
                         if active { FontRole::UiBold } else { FontRole::UiRegular },
@@ -1877,24 +2358,42 @@ pub fn render_main_window(
             // 7. Recent Journal Logs Preview Box (fills remaining height!)
             if iy + s(64, scale) <= max_y {
                 let hdr_row_h = s(20, scale);
-                surf.draw_text(
-                    text,
-                    ix,
-                    iy + s(13, scale),
-                    ix + iw - s(76, scale),
-                    "RECENT JOURNAL LOGS",
-                    10.0,
-                    scale,
-                    FontRole::UiBold,
-                    pal.text_muted,
-                );
+                let logs_copied = ui.copied_active("logs");
+                let cp_lbl = if logs_copied {
+                    i18n::tr("Copied")
+                } else {
+                    i18n::tr("Copy")
+                };
+                let cp_tw = text.measure_width(cp_lbl, 10.0, scale, FontRole::UiRegular);
+                let cp_w = ico12 + s(4, scale) + cp_tw + s(10, scale);
 
                 // Refresh logs mini button + Copy logs mini pill
                 let mini_h = s(20, scale);
                 let ref_r = Rect::new(ix + iw - mini_h, iy, mini_h, mini_h);
                 layout.inspector_refresh_logs = ref_r;
+                let cp_r = Rect::new(ref_r.x - s(4, scale) - cp_w, iy, cp_w, mini_h);
+                draw_ellipsized(
+                    surf,
+                    text,
+                    ix,
+                    iy + s(13, scale),
+                    (cp_r.x - s(8, scale) - ix).max(40),
+                    i18n::tr("RECENT JOURNAL LOGS"),
+                    10.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text_muted,
+                );
                 if ui.hover == HitTarget::InspectorRefreshLogs {
-                    fill_round_rect(surf, ref_r.x, ref_r.y, ref_r.w, ref_r.h, s(4, scale), pal.btn_hover);
+                    fill_round_rect(
+                        surf,
+                        ref_r.x,
+                        ref_r.y,
+                        ref_r.w,
+                        ref_r.h,
+                        pal.rad(5, ref_r.w, ref_r.h, scale),
+                        pal.btn_hover,
+                    );
                 }
                 icons.draw(
                     surf,
@@ -1906,11 +2405,6 @@ pub fn render_main_window(
                     true,
                 );
 
-                let logs_copied = ui.copied_active("logs");
-                let cp_lbl = if logs_copied { "Copied" } else { "Copy" };
-                let cp_tw = text.measure_width(cp_lbl, 10.0, scale, FontRole::UiRegular);
-                let cp_w = ico12 + s(4, scale) + cp_tw + s(10, scale);
-                let cp_r = Rect::new(ref_r.x - s(4, scale) - cp_w, iy, cp_w, mini_h);
                 layout.inspector_copy_logs = cp_r;
                 let cp_hov = ui.hover == HitTarget::InspectorCopyLogs;
                 fill_round_rect(
@@ -1919,7 +2413,7 @@ pub fn render_main_window(
                     cp_r.y,
                     cp_r.w,
                     cp_r.h,
-                    s(4, scale),
+                    pal.rad(5, cp_r.w, cp_r.h, scale),
                     if logs_copied {
                         pal.emerald_bg
                     } else if cp_hov {
@@ -1946,8 +2440,9 @@ pub fn render_main_window(
                 let log_h = (max_y - iy).max(s(46, scale));
                 let log_r = Rect::new(ix, iy, iw, log_h);
                 layout.inspector_logs_box = log_r;
-                fill_round_rect(surf, log_r.x, log_r.y, log_r.w, log_r.h, s(6, scale), pal.code_bg);
-                stroke_round_rect(surf, log_r.x, log_r.y, log_r.w, log_r.h, s(6, scale), b1, pal.hairline);
+                let log_rad = pal.tile_rad(log_r.w, log_r.h, scale);
+                fill_round_rect(surf, log_r.x, log_r.y, log_r.w, log_r.h, log_rad, pal.code_bg);
+                stroke_round_rect(surf, log_r.x, log_r.y, log_r.w, log_r.h, log_rad, b1, pal.hairline);
 
                 let lp = s(8, scale);
                 let lh = s(14, scale);
@@ -1962,7 +2457,7 @@ pub fn render_main_window(
                         lx,
                         log_r.y + lp + s(11, scale),
                         lw,
-                        "Loading recent journal logs...",
+                        i18n::tr("Loading recent journal logs..."),
                         10.0,
                         scale,
                         FontRole::Mono,
@@ -1971,7 +2466,7 @@ pub fn render_main_window(
                 } else if ui.journal.dry_run {
                     let note = wrap_text(
                         text,
-                        "Journal preview is paused in dry-run / test mode.",
+                        i18n::tr("Journal preview is paused in dry-run / test mode."),
                         lw,
                         10.0,
                         scale,
@@ -1997,7 +2492,7 @@ pub fn render_main_window(
                         lx,
                         log_r.y + lp + s(11, scale),
                         lw,
-                        "No recent journal entries.",
+                        i18n::tr("No recent journal entries."),
                         10.0,
                         scale,
                         FontRole::Mono,
@@ -2059,7 +2554,7 @@ pub fn render_main_window(
                                 sb.track_y,
                                 sb.track_w,
                                 sb.track_h,
-                                sb.track_w / 2,
+                                pal.pill_rad(sb.track_w, sb.track_h, scale),
                                 pal.scroll_track,
                             );
                             let active = ui.log_vscroll_dragging
@@ -2079,7 +2574,7 @@ pub fn render_main_window(
                                 sb.thumb_y,
                                 tw,
                                 sb.thumb_h,
-                                tw / 2,
+                                pal.pill_rad(tw, sb.thumb_h, scale),
                                 col,
                             );
                         }
@@ -2099,13 +2594,15 @@ pub fn render_main_window(
                 pal,
                 false,
             );
-            let t1 = "Select a service";
+            let t1 = i18n::tr("Select a service");
             let t1w = text.measure_width(t1, 13.5, scale, FontRole::UiBold);
-            surf.draw_text(
+            let t1x = ir.x + ((ir.w - t1w) / 2).max(ip);
+            draw_ellipsized(
+                surf,
                 text,
-                ir.x + (ir.w - t1w) / 2,
+                t1x,
                 cy + ico32 + s(20, scale),
-                ir.x + ir.w - ip,
+                (ir.w - ip * 2).max(20),
                 t1,
                 13.5,
                 scale,
@@ -2114,7 +2611,7 @@ pub fn render_main_window(
             );
             let hint_lines = wrap_text(
                 text,
-                "Click any service row to inspect its status, controls, startup type, and recent journal logs.",
+                i18n::tr("Click any service row to inspect its status, controls, startup type, and recent journal logs."),
                 iw - s(12, scale),
                 11.5,
                 scale,
@@ -2138,7 +2635,7 @@ pub fn render_main_window(
             }
         }
 
-        stroke_round_rect(surf, ir.x, ir.y, ir.w, ir.h, card_rad, b1, pal.hairline);
+        stroke_round_rect(surf, ir.x, ir.y, ir.w, ir.h, ir_rad, b1, pal.hairline);
     }
 
     layout
@@ -2300,6 +2797,87 @@ mod qa_regression_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn modern_filter_pills_status_badges_and_rounded_vs_sharp_modes() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconCache::new();
+        let mut s_run = svc(Scope::System, "sshd.service", "OpenSSH Server", true);
+        s_run.long_desc = "Remote shell daemon".into();
+        s_run.main_pid = 4242;
+        let mut s_stop = svc(Scope::User, "backup.service", "User Backup", false);
+        s_stop.file_state = "disabled".into();
+        let mut s_fail = svc(Scope::System, "broken.service", "Broken Unit", false);
+        s_fail.active = "failed".into();
+        s_fail.sub = "failed".into();
+        let all = vec![s_run, s_stop, s_fail];
+
+        for light in [false, true] {
+            for sharp in [false, true] {
+                let pal = Palette::for_mode_style(light, "#3898ff", sharp);
+                let mut ui = UiState::new(ViewMode::Extended, true, false);
+                ui.selected_id = Some("system:sshd.service".into());
+                let mut surf = ShmSurface::new_offscreen(1400, 820);
+                let lay = render_main_window(&mut surf, &mut text, &mut icons, &pal, 1.0, &mut ui, &all, None);
+
+                assert_eq!(lay.count_pills.len(), 3);
+                assert_eq!(lay.status_pills.len(), 3);
+                assert!(lay.scope_pills.len() >= 2);
+                assert!(lay.filter_all_rect.w > 0);
+                assert!(lay.search_rect.w > 0);
+                assert_eq!(lay.inspector_actions.len(), 4);
+                assert_eq!(lay.inspector_startup_segs.len(), 3);
+                assert!(lay.inspector_logs_box.h > 40);
+                let cx = lay.inspector_actions[0].1.x + 8;
+                let cy = lay.inspector_actions[0].1.y + 8;
+                assert!(matches!(lay.hit_test(cx, cy), HitTarget::InspectorAction(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn ukrainian_render_and_column_widths_fit() {
+        struct LocaleReset(String);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _guard = LocaleReset(i18n::active_locale());
+        i18n::set_active_locale("uk").unwrap();
+
+        assert_eq!(i18n::tr("Services"), "Служби");
+        assert!(tr_text("Dynamic User (www)").contains("Динамічний користувач"));
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconCache::new();
+        let pal = Palette::for_mode(false, "#3898ff");
+        let mut s_run = svc(Scope::System, "sshd.service", "OpenSSH Server", true);
+        s_run.protected = Some("the display manager runs the login screen and this desktop session".into());
+        let s_usr = svc(Scope::User, "notes.service", "Notes", false);
+        let all = vec![s_run, s_usr];
+
+        for scale in [1.0f32, 2.0] {
+            let mut ui = UiState::new(ViewMode::Extended, true, false);
+            ui.selected_id = Some("system:sshd.service".into());
+            let mut surf = ShmSurface::new_offscreen((1200.0 * scale) as u32, (680.0 * scale) as u32);
+            let lay = render_main_window(&mut surf, &mut text, &mut icons, &pal, scale, &mut ui, &all, None);
+            assert_eq!(lay.col_headers.len(), 4);
+            // Status column must comfortably fit "Виконується"
+            assert!(
+                lay.col_headers[0].1.w >= text.measure_width(i18n::tr("Running"), 11.0, scale, FontRole::UiBold) + s(24, scale),
+                "Status column too narrow for Ukrainian badge"
+            );
+            // Empty filtered view renders cleanly
+            ui.search_query = "zzz_no_match".into();
+            let lay_empty = render_main_window(&mut surf, &mut text, &mut icons, &pal, scale, &mut ui, &all, None);
+            assert!(lay_empty.reset_filters_rect.w > 0);
         }
     }
 }

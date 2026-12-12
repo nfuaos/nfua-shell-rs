@@ -1,6 +1,6 @@
 //! 1:1 backend model for `nfua-presets-rs`:
 //! - Presets store (`~/.config/nfua/presets/settings.json`) & state (`~/.local/state/nfua/presets/state.json`)
-//! - `CLAUDE*` / automation dry-run safety gate & test-harness path/command fence
+//! - Agent-session / automation dry-run safety gate & test-harness path/command fence
 //! - Key-value file updater (`environment.d`, `MangoHud.conf`, Proton `user_settings.py`)
 //! - Levers & Engine (plan, snapshot, apply, restore, recover, `--sync-fps`, `--game-env`, session ref-count)
 //! - Start button logo patterns & program rules (`~/.config/nfua/taskbar/logo-patterns.json`, contract v1)
@@ -12,11 +12,15 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::io::AsRawFd;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
+
+use crate::l10n;
 
 pub const APP: &str = "nfua-presets";
 pub const ID: &str = "presets";
@@ -77,43 +81,48 @@ pub const AGENT_GATE: &str = "started from an automation session (agent-session 
     Performance Presets only lists and plans here (--list --json, --apply NAME --plan); \
     the user applies presets";
 
+pub fn display_name() -> &'static str {
+    i18n::tr(DISPLAY_NAME)
+}
+
 pub fn icon_title(slot: &str) -> &'static str {
     match slot {
-        "presets.maxfps" => "Speed",
-        "presets.smooth" => "Gauge",
-        "presets.normal" => "Back",
-        "presets.beauty" => "Sparkle",
-        _ => "Flash",
+        "presets.maxfps" => i18n::tr("Speed"),
+        "presets.smooth" => i18n::tr("Gauge"),
+        "presets.normal" => i18n::tr("Back"),
+        "presets.beauty" => i18n::tr("Sparkle"),
+        _ => i18n::tr("Flash"),
     }
 }
 
 pub fn setting_title(key: &str) -> &'static str {
     match key {
-        "compositor" => "Compositor",
-        "gamemode" => "Game Mode",
-        "gamemode_cpu" => "Game Mode CPUs",
-        "fps_cap" => "Frame cap",
-        "vsync" => "V-Sync",
-        "gpu_watts" => "GPU power limit",
-        "power_plan" => "Power plan",
-        _ => "Setting",
+        "compositor" => i18n::tr("Compositor"),
+        "gamemode" => i18n::tr("Game Mode"),
+        "gamemode_cpu" => i18n::tr("Game Mode CPUs"),
+        "fps_cap" => i18n::tr("Frame cap"),
+        "vsync" => i18n::tr("V-Sync"),
+        "gpu_watts" => i18n::tr("GPU power limit"),
+        "power_plan" => i18n::tr("Power plan"),
+        _ => i18n::tr("Setting"),
     }
 }
 
 pub fn plan_title(plan: &str) -> &str {
     match plan {
-        "balanced" => "Balanced",
-        "power-saver" => "Power saver",
-        "performance" => "High performance",
+        "balanced" => i18n::tr("Balanced"),
+        "power-saver" => i18n::tr("Power saver"),
+        "performance" => i18n::tr("High performance"),
+        "max-performance" => i18n::tr("Maximum performance"),
         other => other,
     }
 }
 
 pub fn cpu_title(mode: &str) -> &str {
     match mode {
-        "auto" => "automatic split",
-        "manual" => "your CPU map",
-        "off" => "no split",
+        "auto" => i18n::tr("automatic split"),
+        "manual" => i18n::tr("your CPU map"),
+        "off" => i18n::tr("no split"),
         other => other,
     }
 }
@@ -159,16 +168,13 @@ pub fn in_automation_env(env_map: &HashMap<String, String>) -> bool {
     {
         return true;
     }
-    env_map.iter().any(|(k, v)| {
-        !v.is_empty() && (k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_"))
-    })
+    env_map
+        .iter()
+        .any(|(k, v)| nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes()))
 }
 
 pub fn in_automation() -> bool {
-    paths::in_automation()
-        || env::vars().any(|(k, v)| {
-            !v.is_empty() && (k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_"))
-        })
+    paths::in_automation() || nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 pub fn gate(env_map: Option<&HashMap<String, String>>) -> Option<&'static str> {
@@ -331,7 +337,7 @@ pub fn glow_colour(preset: &Preset) -> Option<String> {
         h = (h / 6.0).rem_euclid(1.0);
         (h, s)
     };
-    let nl = (l + (1.0 - l) * 0.25).max(0.68).min(1.0);
+    let nl = (l + (1.0 - l) * 0.25).clamp(0.68, 1.0);
     let (nr, ng, nb) = if s.abs() < 1e-12 {
         (nl, nl, nl)
     } else {
@@ -370,7 +376,7 @@ pub fn glow_colour(preset: &Preset) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FpsCap {
     Auto,
-    Fixed(u32), // 0 = no cap, 1..=1000
+    Fixed(u32), // 0 = no cap, 1..=FPS_CAP_MAX
 }
 
 impl FpsCap {
@@ -389,11 +395,11 @@ impl FpsCap {
             return Ok(Some(Self::Auto));
         }
         if let Some(n) = v.as_i64() {
-            if (0..=1000).contains(&n) {
+            if (0..=i64::from(FPS_CAP_MAX)).contains(&n) {
                 return Ok(Some(Self::Fixed(n as u32)));
             }
         }
-        Err("fps_cap: 0 (no cap), 1 to 1000, \"auto\" or null".into())
+        Err(format!("fps_cap: 0 (no cap), 1 to {FPS_CAP_MAX}, \"auto\" or null"))
     }
 }
 
@@ -579,7 +585,7 @@ pub fn default_presets() -> Vec<Preset> {
                 fps_cap: Some(FpsCap::Fixed(0)),
                 vsync: Some(false),
                 gpu_watts: None,
-                power_plan: Some("performance".into()),
+                power_plan: Some("max-performance".into()),
             },
         },
         Preset {
@@ -634,9 +640,16 @@ fn slugify(name: &str, fallback: &str) -> String {
     }
 }
 
+fn between_presets_err() -> String {
+    l10n::fill(
+        "between {min} and {max} presets",
+        &[("min", &MIN_PRESETS.to_string()), ("max", &MAX_PRESETS.to_string())],
+    )
+}
+
 pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
     if items.len() < MIN_PRESETS || items.len() > MAX_PRESETS {
-        return Err(format!("between {MIN_PRESETS} and {MAX_PRESETS} presets"));
+        return Err(between_presets_err());
     }
     let mut out = Vec::with_capacity(items.len());
     let mut ids = HashSet::new();
@@ -644,11 +657,11 @@ pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
     for (i, p) in items.iter().enumerate() {
         let name = p.name.trim().to_string();
         if name.is_empty() || name.chars().count() > 32 {
-            return Err(format!("preset {}: a name of 1 to 32 characters", i + 1));
+            return Err(l10n::fill("preset {n}: a name of 1 to 32 characters", &[("n", &(i + 1).to_string())]));
         }
         let low = name.to_lowercase();
         if !names.insert(low) {
-            return Err(format!("two presets are called {name}"));
+            return Err(l10n::fill("two presets are called {name}", &[("name", &name)]));
         }
         let mut pid = if p.id.trim().is_empty() {
             slugify(&name, &format!("p{i}"))
@@ -676,7 +689,7 @@ pub fn check_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
                 if t.is_empty() {
                     None
                 } else if t.len() > 4096 || t.contains('\0') {
-                    return Err(format!("preset {name}: icon_file must be a path or null"));
+                    return Err(l10n::fill("preset {name}: icon_file must be a path or null", &[("name", &name)]));
                 } else {
                     Some(t.to_string())
                 }
@@ -708,12 +721,12 @@ pub fn icon_file_loadable(path: &Path) -> bool {
 
 fn parse_presets_json(arr: &[Value]) -> Result<Vec<Preset>, String> {
     if arr.len() < MIN_PRESETS || arr.len() > MAX_PRESETS {
-        return Err(format!("between {MIN_PRESETS} and {MAX_PRESETS} presets"));
+        return Err(between_presets_err());
     }
     let mut raw = Vec::with_capacity(arr.len());
     for (i, v) in arr.iter().enumerate() {
         let Some(obj) = v.as_object() else {
-            return Err(format!("preset {} is not an object", i + 1));
+            return Err(l10n::fill("preset {n} is not an object", &[("n", &(i + 1).to_string())]));
         };
         let name = obj
             .get("name")
@@ -771,6 +784,34 @@ pub fn filter_visible(items: Vec<Preset>) -> Vec<Preset> {
     }
 }
 
+/// Marker written by the retired scheduler-coupling migration, which switched Game Mode on for
+/// untouched built-in Max FPS / Max smoothness presets.
+pub const LEGACY_GAMEMODE_MARKER: &str = "gamemode_sched_coupled";
+
+/// Undo the retired Game Mode coupling: a built-in Max FPS / Max smoothness preset that still
+/// equals its default except for `gamemode: true` (and the file carries the old marker) gets its
+/// pure FPS + V-Sync defaults back. Presets the user changed in any other way are left alone.
+pub fn migrate_legacy_gamemode(data: &Map<String, Value>, items: &mut [Preset]) -> bool {
+    if data.get(LEGACY_GAMEMODE_MARKER).and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let defs = default_presets();
+    let mut changed = false;
+    for p in items.iter_mut() {
+        if p.restore || !(p.id == "max-fps" || p.id == "smooth") || p.settings.gamemode != Some(true) {
+            continue;
+        }
+        let Some(d) = defs.iter().find(|x| x.id == p.id) else { continue };
+        let mut untouched = p.settings.clone();
+        untouched.gamemode = d.settings.gamemode;
+        if untouched == d.settings {
+            p.settings.gamemode = d.settings.gamemode;
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn load_presets() -> (Vec<Preset>, Option<String>) {
     let data = config::read(&config_path());
     let mut err: Option<String> = None;
@@ -786,20 +827,8 @@ pub fn load_presets() -> (Vec<Preset>, Option<String>) {
         default_presets()
     };
 
-    // Legacy decoupling migration: if gamemode_decoupled is not set and built-ins have legacy gamemode=true
-    if err.is_none() && !data.get("gamemode_decoupled").and_then(Value::as_bool).unwrap_or(false) {
-        let defs = default_presets();
-        for p in &mut out {
-            if !p.restore && (p.id == "max-fps" || p.id == "smooth") {
-                if let Some(d) = defs.iter().find(|x| x.id == p.id) {
-                    let mut legacy = d.settings.clone();
-                    legacy.gamemode = Some(true);
-                    if p.settings == legacy {
-                        p.settings.gamemode = None;
-                    }
-                }
-            }
-        }
+    if err.is_none() {
+        migrate_legacy_gamemode(&data, &mut out);
     }
 
     // Apply colour_* overrides
@@ -832,6 +861,9 @@ pub fn wheel_order(items: &[Preset]) -> Vec<Preset> {
 }
 
 pub fn save_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
+    if in_automation() && !in_harness(None) {
+        return Err(AGENT_GATE.into());
+    }
     let clean = check_presets(items)?;
     let p = config_path();
     check_path(&p, None)?;
@@ -843,7 +875,6 @@ pub fn save_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
         "presets".into(),
         Value::Array(clean.iter().map(Preset::to_json).collect()),
     );
-    data.insert("gamemode_decoupled".into(), Value::Bool(true));
     for pr in &clean {
         for &(k, pid) in COLOUR_KEYS {
             if pr.id == pid {
@@ -851,7 +882,7 @@ pub fn save_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
             }
         }
     }
-    config::merge_write(&p, &data, &[], true).map_err(|e| e.to_string())?;
+    config::merge_write(&p, &data, &[LEGACY_GAMEMODE_MARKER], true).map_err(|e| e.to_string())?;
     Ok(clean)
 }
 
@@ -872,8 +903,43 @@ pub fn find_preset<'a>(items: &'a [Preset], name: &str) -> Option<&'a Preset> {
 // State file & Session tracking
 // ---------------------------------------------------------------------------
 
+/// Read `state.json` for display only. A damaged file reads as empty here; the writers
+/// (`apply_preset`, sessions, `--recover`) use [`read_state_checked`], which sets it aside.
 pub fn read_state() -> Map<String, Value> {
     config::read(&state_path())
+}
+
+/// Path a damaged `state.json` is moved to so its snapshot can still be inspected by hand.
+pub fn broken_state_path() -> PathBuf {
+    state_path().with_file_name("state.json.broken")
+}
+
+/// Read `state.json` for a writer. A missing file is an empty state. A file that does not parse
+/// is renamed to `state.json.broken` (never overwritten silently, since it may hold the only
+/// record of the user's original settings) and the caller must refuse to apply anything.
+pub fn read_state_checked() -> Result<Map<String, Value>, String> {
+    let p = state_path();
+    match fs::read_to_string(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
+            return Err(format!("{}: {e}", p.display()));
+        }
+        _ => {}
+    }
+    match config::read_checked(&p) {
+        Ok(m) => Ok(m),
+        Err(_) => {
+            let broken = broken_state_path();
+            let file = match fs::rename(&p, &broken) {
+                Ok(()) => broken.display().to_string(),
+                Err(_) => p.display().to_string(),
+            };
+            Err(l10n::fill(
+                "the presets state file was damaged and was set aside as {file}: nothing was changed",
+                &[("file", &file)],
+            ))
+        }
+    }
 }
 
 pub fn write_state(mut st: Map<String, Value>, env_map: Option<&HashMap<String, String>>) -> Result<Map<String, Value>, String> {
@@ -889,11 +955,141 @@ pub fn write_state(mut st: Map<String, Value>, env_map: Option<&HashMap<String, 
     Ok(st)
 }
 
+/// How long a writer waits for another writer's `state.json.lock` before giving up.
+pub const STATE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn state_lock_path() -> PathBuf {
+    state_path().with_file_name("state.json.lock")
+}
+
+/// Exclusive advisory `flock` on `state.json.lock`, held for one read-modify-write of
+/// `state.json` (apply, session acquire/release, recover). Released on drop.
+#[derive(Debug)]
+pub struct StateLock {
+    file: fs::File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // SAFETY: `file` owns a valid open descriptor until this struct is dropped.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Take an exclusive `flock` on `path`, polling until `timeout` runs out (never waits forever).
+pub fn flock_with_timeout(path: &Path, timeout: Duration) -> Result<fs::File, String> {
+    let f = open_lock_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: valid open descriptor; non-blocking exclusive advisory lock.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(f);
+        }
+        let err = std::io::Error::last_os_error();
+        let code = err.raw_os_error();
+        if code != Some(libc::EWOULDBLOCK) && code != Some(libc::EINTR) {
+            return Err(format!("{}: {err}", path.display()));
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                l10n::t("a lock on the presets state file is held by another process: try again").into_owned(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn lock_state(env_map: Option<&HashMap<String, String>>, timeout: Duration) -> Result<StateLock, String> {
+    let p = state_lock_path();
+    check_path(&p, env_map)?;
+    flock_with_timeout(&p, timeout).map(|file| StateLock { file })
+}
+
+/// True while some process holds `state.json.lock` (an apply, session change or recover is
+/// running). Never blocks and never creates the lock file.
+pub fn state_lock_busy() -> bool {
+    let Ok(f) = fs::OpenOptions::new().read(true).open(state_lock_path()) else {
+        return false;
+    };
+    // SAFETY: valid open descriptor; non-blocking probe, released right away on success.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        // SAFETY: same descriptor, releasing the probe lock.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        true
+    }
+}
+
 fn pid_alive(pid: i64, proc_root: &str) -> bool {
     if pid <= 0 {
         return false;
     }
     Path::new(proc_root).join(pid.to_string()).is_dir()
+}
+
+/// Field 22 of `<proc_root>/<pid>/stat` (start time in clock ticks since boot). With the PID's
+/// start time a recycled PID is never mistaken for the game that registered the session.
+pub fn proc_start_time(pid: i64, proc_root: &str) -> Option<u64> {
+    if pid <= 0 || proc_root.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(Path::new(proc_root).join(pid.to_string()).join("stat")).ok()?;
+    // `comm` may contain spaces and parentheses: fields restart after the LAST ')'.
+    let rest = &raw[raw.rfind(')')? + 1..];
+    // After ')' come fields 3.. so field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The kernel's per-boot random id (`<proc_root>/sys/kernel/random/boot_id`).
+pub fn current_boot_id(proc_root: &str) -> Option<String> {
+    if proc_root.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(Path::new(proc_root).join("sys/kernel/random/boot_id")).ok()?;
+    let id = raw.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// A recorded game session is alive only when its PID exists AND (when recorded) the boot id and
+/// the PID's start time still match, so a reboot or a recycled PID never keeps a stale session.
+pub fn session_alive(rec: &Value, proc_root: &str) -> bool {
+    let pid = rec.get("pid").and_then(Value::as_i64).unwrap_or(0);
+    if pid <= 0 {
+        return false;
+    }
+    if proc_root.is_empty() {
+        return true;
+    }
+    if !pid_alive(pid, proc_root) {
+        return false;
+    }
+    if let Some(want) = rec.get("boot_id").and_then(Value::as_str) {
+        if current_boot_id(proc_root).is_some_and(|now| now != want) {
+            return false;
+        }
+    }
+    if let Some(want) = rec.get("start_time").and_then(Value::as_u64) {
+        if proc_start_time(pid, proc_root).is_some_and(|now| now != want) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn prune_dead_sessions(st: &Map<String, Value>, proc_root: &str) -> (Map<String, Value>, bool) {
@@ -905,20 +1101,9 @@ pub fn prune_dead_sessions(st: &Map<String, Value>, proc_root: &str) -> (Map<Str
     if sessions.is_empty() {
         return (sessions, false);
     }
-    let mut changed = false;
-    let keys: Vec<String> = sessions.keys().cloned().collect();
-    for sid in keys {
-        let pid = sessions
-            .get(&sid)
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("pid"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if pid <= 0 || (!proc_root.is_empty() && !pid_alive(pid, proc_root)) {
-            sessions.remove(&sid);
-            changed = true;
-        }
-    }
+    let before = sessions.len();
+    sessions.retain(|_, rec| session_alive(rec, proc_root));
+    let changed = sessions.len() != before;
     (sessions, changed)
 }
 
@@ -935,12 +1120,19 @@ pub fn acquire_session(
     if pid <= 0 {
         return Err("positive pid required".into());
     }
-    let mut st = read_state();
+    let _lock = lock_state(None, STATE_LOCK_TIMEOUT)?;
+    let mut st = read_state_checked()?;
     let (mut sessions, _) = prune_dead_sessions(&st, proc_root);
     if proc_root.is_empty() || pid_alive(pid, proc_root) {
         sessions.insert(
             sid.to_string(),
-            json!({"pid": pid, "preset": preset_id, "at": now_unix_f64()}),
+            json!({
+                "pid": pid,
+                "preset": preset_id,
+                "at": now_unix_f64(),
+                "start_time": proc_start_time(pid, proc_root),
+                "boot_id": current_boot_id(proc_root),
+            }),
         );
     }
     st.insert("active_sessions".into(), Value::Object(sessions.clone()));
@@ -950,7 +1142,8 @@ pub fn acquire_session(
 
 pub fn release_session(session_id: &str, proc_root: &str) -> Result<Map<String, Value>, String> {
     let sid = session_id.trim();
-    let mut st = read_state();
+    let _lock = lock_state(None, STATE_LOCK_TIMEOUT)?;
+    let mut st = read_state_checked()?;
     let (mut sessions, _) = prune_dead_sessions(&st, proc_root);
     sessions.remove(sid);
     st.insert("active_sessions".into(), Value::Object(sessions.clone()));
@@ -1094,12 +1287,42 @@ pub fn kv_read(path: &Path, form: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Follow a symlink chain (also a dangling one) to the final path a write should land on.
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf, String> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let t = fs::read_link(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+                cur = if t.is_absolute() {
+                    t
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new("/")).join(t)
+                };
+            }
+            _ => return Ok(cur),
+        }
+    }
+    Err(format!("{}: too many levels of symbolic links", path.display()))
+}
+
 fn kv_write_atomic(
     path: &Path,
     text: &str,
     env_map: Option<&HashMap<String, String>>,
 ) -> Result<(), String> {
     check_path(path, env_map)?;
+    // A symlinked config (dotfiles repo, shared profile) stays a symlink: write to the file it
+    // points at, with the temp file in the TARGET's folder so the rename stays atomic.
+    let resolved;
+    let path = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            resolved = resolve_symlink_target(path)?;
+            check_path(&resolved, env_map)?;
+            resolved.as_path()
+        }
+        _ => path,
+    };
     let dir = path.parent().ok_or("invalid path")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let old_mode = fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777);
@@ -1307,28 +1530,45 @@ impl Ctx {
         self.gpu_info_cache = None;
     }
 
-    pub fn has_nvidia_read(&self) -> bool {
-        if let Some(v) = self.has_nvidia_cache {
-            return v;
-        }
+    fn drm_root(&self) -> PathBuf {
         let root = self
             .env
             .get("NFUA_GPU_ROOT")
             .or_else(|| self.env.get("NFUA_SYSROOT"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let drm = root.join("sys/class/drm");
+        root.join("sys/class/drm")
+    }
+
+    fn card_is_active_nvidia(card_path: &Path) -> bool {
+        let dev = card_path.join("device");
+        let is_nv = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|t| t.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .is_some_and(|n| n == "nvidia");
+        if !is_nv {
+            return false;
+        }
+        let status = fs::read_to_string(dev.join("power/runtime_status"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        !matches!(status.as_str(), "suspended" | "suspending")
+    }
+
+    pub fn has_nvidia_read(&self) -> bool {
+        if let Some(v) = self.has_nvidia_cache {
+            return v;
+        }
+        let drm = self.drm_root();
         if let Ok(rd) = fs::read_dir(drm) {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 if !name.starts_with("card") || name.contains('-') {
                     continue;
                 }
-                let drv = ent.path().join("device/driver");
-                if let Ok(target) = fs::read_link(drv) {
-                    if target.file_name().and_then(|s| s.to_str()) == Some("nvidia") {
-                        return true;
-                    }
+                if Self::card_is_active_nvidia(&ent.path()) {
+                    return true;
                 }
             }
         }
@@ -1341,6 +1581,15 @@ impl Ctx {
 
     pub fn mangohud_file(&self) -> PathBuf {
         self.config_home.join("MangoHud").join("MangoHud.conf")
+    }
+
+    /// NFUA HUD's config file: `NFUA_HUD_CONFIG` when set (same override the HUD itself reads),
+    /// else `$XDG_CONFIG_HOME/nfua/hud/config.conf`.
+    pub fn nfuahud_file(&self) -> PathBuf {
+        if let Some(p) = self.env.get("NFUA_HUD_CONFIG").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            return PathBuf::from(p);
+        }
+        self.config_home.join("nfua").join("hud").join("config.conf")
     }
 
     pub fn proton_files(&self) -> Vec<PathBuf> {
@@ -1383,6 +1632,7 @@ impl Ctx {
         for p in self.proton_files() {
             t.push((p, "py", "proton"));
         }
+        t.push((self.nfuahud_file(), "env", "nfuahud"));
         t.push((self.mangohud_file(), "env", "mangohud"));
         t
     }
@@ -1417,7 +1667,13 @@ impl Ctx {
         None
     }
 
+    /// Run a helper with the default [`RUN_TIMEOUT`].
     pub fn run(&self, argv: &[String]) -> Result<(i32, String, String), String> {
+        self.run_timeout(argv, RUN_TIMEOUT)
+    }
+
+    /// Run a helper, killing it (and its process group) if it is still running after `timeout`.
+    pub fn run_timeout(&self, argv: &[String], timeout: Duration) -> Result<(i32, String, String), String> {
         if argv.is_empty() {
             return Err("empty command".into());
         }
@@ -1429,20 +1685,20 @@ impl Ctx {
             .stderr(Stdio::piped())
             .env_clear();
         for (k, v) in &self.env {
-            if k == "NFUA_AUTOMATION"
-                || k.starts_with("CLAUDE")
-                || k.starts_with("ANTIGRAVITY_")
-            {
+            if k == "NFUA_AUTOMATION" || nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) {
                 continue;
             }
             cmd.env(k, v);
         }
-        match cmd.output() {
+        match output_with_timeout(&mut cmd, timeout) {
             Ok(out) => Ok((
                 out.status.code().unwrap_or(1),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             )),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Ok((124, String::new(), format!("{}: {e}", argv[0])))
+            }
             Err(e) => Ok((127, String::new(), e.to_string())),
         }
     }
@@ -1467,12 +1723,11 @@ impl Ctx {
                 }
             }
         } else if self.env.get("DISPLAY").is_some_and(|d| !d.is_empty()) {
-            if let Ok(out) = Command::new("xrandr")
-                .arg("--current")
+            let mut cmd = Command::new("xrandr");
+            cmd.arg("--current")
                 .env("DISPLAY", self.env.get("DISPLAY").cloned().unwrap_or_default())
-                .stdin(Stdio::null())
-                .output()
-            {
+                .stdin(Stdio::null());
+            if let Ok(out) = output_with_timeout(&mut cmd, QUERY_TIMEOUT) {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 let mut primary: Option<f64> = None;
                 let mut in_connected = false;
@@ -1500,33 +1755,17 @@ impl Ctx {
         val
     }
 
+    /// Drop the cached refresh rate so the next [`Ctx::refresh`] reads the display again (the
+    /// user may have switched modes since the wheel daemon started).
+    pub fn forget_refresh(&mut self) {
+        self.refresh_cache = None;
+    }
+
     pub fn has_nvidia(&mut self) -> bool {
         if let Some(v) = self.has_nvidia_cache {
             return v;
         }
-        let root = self
-            .env
-            .get("NFUA_GPU_ROOT")
-            .or_else(|| self.env.get("NFUA_SYSROOT"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let drm = root.join("sys/class/drm");
-        let mut found = false;
-        if let Ok(rd) = fs::read_dir(drm) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if !name.starts_with("card") || name.contains('-') {
-                    continue;
-                }
-                let drv = ent.path().join("device/driver");
-                if let Ok(target) = fs::read_link(drv) {
-                    if target.file_name().and_then(|s| s.to_str()) == Some("nvidia") {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let found = self.has_nvidia_read();
         self.has_nvidia_cache = Some(found);
         found
     }
@@ -1555,26 +1794,94 @@ impl Ctx {
     }
 }
 
-pub fn auto_cap_for_hz(hz: Option<u32>, vrr: bool) -> Option<u32> {
-    if !vrr {
-        return Some(0);
-    }
+/// `FpsCap::Auto` = the display refresh rate minus 3 (e.g. 141 FPS on 144 Hz, 157 FPS on
+/// 160 Hz, 57 FPS on 60 Hz) so frame pacing stays safely below the monitor ceiling and avoids
+/// V-Sync backpressure queues. Returns `None` when the refresh rate is unknown.
+/// Highest FPS cap: the shared display sanity bound (1000 Hz+ panels included).
+pub const FPS_CAP_MAX: u32 = nfua_common_rs::display_hz::MAX_SANE_HZ as u32;
+
+/// Lowest refresh rate the Auto cap trusts. Below it (a bogus or half-read mode), "refresh − 3"
+/// would cap games to a slideshow, so the rate counts as unknown and the cap is left as is.
+pub const AUTO_CAP_MIN_HZ: u32 = 24;
+
+pub fn auto_cap_for_hz(hz: Option<u32>, _vrr: bool) -> Option<u32> {
     let h = hz?;
-    if h == 0 {
+    if h < AUTO_CAP_MIN_HZ {
         return None;
     }
-    Some(h.saturating_sub(3).clamp(1, 1000))
+    Some(h.saturating_sub(3).min(FPS_CAP_MAX))
+}
+
+/// Default deadline for helper commands (status queries, OSD, taskbar).
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for quick read-only queries (`xrandr --current`).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Deadline for commands that change a setting and may show a password prompt.
+pub const SET_TIMEOUT: Duration = Duration::from_secs(120);
+/// Deadline for NFUA HUD's config lock.
+pub const HUD_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `Command::output` with a deadline. The child runs in its own process group; on timeout the
+/// whole group is killed (by PID, never by name) and reaped, so no helper can hang the wheel.
+pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as libc::pid_t;
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(ref mut r) = so {
+            let _ = r.read_to_end(&mut b);
+        }
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(ref mut r) = se {
+            let _ = r.read_to_end(&mut b);
+        }
+        b
+    });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            // SAFETY: kill the child's own process group (pgid == child pid via process_group(0)).
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !timed_out {
+        // Grandchildren that kept our pipes open would block the readers: end the group now.
+        // SAFETY: same process group as above; ESRCH when it is already gone is harmless.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    if timed_out {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {} s", timeout.as_secs()),
+        ));
+    }
+    Ok(std::process::Output { status, stdout, stderr })
 }
 
 pub fn cap_value(cap: &FpsCap, ctx: &mut Ctx) -> Option<u32> {
     match cap {
         FpsCap::Auto => {
             let vrr = ctx.vrr_active();
-            if !vrr {
-                return Some(0);
-            }
             let hz = ctx.refresh();
-            auto_cap_for_hz(hz, true)
+            auto_cap_for_hz(hz, vrr)
         }
         FpsCap::Fixed(n) => Some(*n),
     }
@@ -1584,12 +1891,18 @@ pub fn short_when(texts: &[String]) -> String {
     let mut out = Vec::new();
     for w in texts {
         let mapped = match w.as_str() {
-            WHEN_NOW => "now",
-            WHEN_GM_ON => "when Game Mode turns on",
-            "games started from now on (Proton)" => "Proton games: next start",
-            WHEN_LIVE_MH => "MangoHud: live",
-            "games started from now on (MangoHud)" => "MangoHud: next start",
-            "games started from now on (launch wrapper)" => "OpenGL games: per-game wrapper",
+            WHEN_NOW => {
+                if i18n::current_locale() == "en" {
+                    "now"
+                } else {
+                    i18n::tr("Now")
+                }
+            }
+            WHEN_GM_ON => i18n::tr("when Game Mode turns on"),
+            "games started from now on (Proton)" => i18n::tr("Proton games: next start"),
+            WHEN_LIVE_MH => i18n::tr("MangoHud: live"),
+            "games started from now on (MangoHud)" => i18n::tr("MangoHud: next start"),
+            "games started from now on (launch wrapper)" => i18n::tr("OpenGL games: per-game wrapper"),
             _ => w.as_str(),
         };
         out.push(mapped.to_string());
@@ -1597,43 +1910,71 @@ pub fn short_when(texts: &[String]) -> String {
     out.join(" · ")
 }
 
-/// Exact Python `wheel.short(preset, hz, vrr)`.
-pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
+/// Crisp display subtitle used inside the radial wheel pill badge.
+pub fn wheel_subtitle(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
     if preset.restore {
-        return "Restore Settings".into();
+        return i18n::tr("Restore Settings").into();
     }
     let mut bits: Vec<String> = Vec::new();
     if let Some(ref cap) = preset.settings.fps_cap {
         match cap {
-            FpsCap::Auto => {
-                let c = if vrr {
-                    hz.and_then(|h| auto_cap_for_hz(Some(h), true))
-                } else {
-                    Some(0)
-                };
-                match c {
-                    Some(0) => bits.push("No cap".into()),
-                    Some(n) => bits.push(format!("{n} FPS")),
-                    None => bits.push(if vrr { "cap: refresh - 3" } else { "No cap" }.into()),
-                }
-            }
-            FpsCap::Fixed(0) => bits.push("No cap".into()),
-            FpsCap::Fixed(n) => bits.push(format!("{n} FPS")),
+            FpsCap::Auto => match auto_cap_for_hz(hz, vrr) {
+                Some(0) => bits.push(i18n::tr("Uncapped").into()),
+                Some(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+                None => bits.push(i18n::tr("Hz - 3 Cap").into()),
+            },
+            FpsCap::Fixed(0) => bits.push(i18n::tr("Uncapped").into()),
+            FpsCap::Fixed(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
         }
     }
     if let Some(vs) = preset.settings.vsync {
-        bits.push(if vs { "V-Sync on" } else { "V-Sync off" }.into());
+        bits.push(if vs { i18n::tr("V-Sync On") } else { i18n::tr("V-Sync Off") }.into());
     }
     if preset.settings.compositor == Some(true) {
-        bits.insert(0, "compositor on".into());
+        bits.insert(0, i18n::tr("Compositor On").into());
     }
     if bits.is_empty() {
         if let Some(gm) = preset.settings.gamemode {
-            bits.push(if gm { "Game Mode on" } else { "Game Mode off" }.into());
+            bits.push(if gm { i18n::tr("Game Mode On") } else { i18n::tr("Game Mode Off") }.into());
         }
     }
     if bits.is_empty() {
-        "no changes".into()
+        i18n::tr("No Changes").into()
+    } else {
+        bits.join(" · ")
+    }
+}
+
+/// Exact Python `wheel.short(preset, hz, vrr)`.
+pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
+    if preset.restore {
+        return i18n::tr("Restore Settings").into();
+    }
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(ref cap) = preset.settings.fps_cap {
+        match cap {
+            FpsCap::Auto => match auto_cap_for_hz(hz, vrr) {
+                Some(0) => bits.push(i18n::tr("No cap").into()),
+                Some(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+                None => bits.push(i18n::tr("Hz - 3 cap").into()),
+            },
+            FpsCap::Fixed(0) => bits.push(i18n::tr("No cap").into()),
+            FpsCap::Fixed(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+        }
+    }
+    if let Some(vs) = preset.settings.vsync {
+        bits.push(if vs { i18n::tr("V-Sync on") } else { i18n::tr("V-Sync off") }.into());
+    }
+    if preset.settings.compositor == Some(true) {
+        bits.insert(0, i18n::tr("compositor on").into());
+    }
+    if bits.is_empty() {
+        if let Some(gm) = preset.settings.gamemode {
+            bits.push(if gm { i18n::tr("Game Mode on") } else { i18n::tr("Game Mode off") }.into());
+        }
+    }
+    if bits.is_empty() {
+        i18n::tr("no changes").into()
     } else {
         bits.join(" · ")
     }
@@ -1641,33 +1982,36 @@ pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
 
 pub fn describe_value(setting: &str, value: &Value, ctx: &mut Ctx) -> String {
     if value.is_null() {
-        return "left as is".into();
+        return i18n::tr("left as is").into();
     }
     match setting {
         "gamemode" | "compositor" | "vsync" => {
             if value.as_bool() == Some(true) {
-                "on".into()
+                if i18n::current_locale() == "en" { "on" } else { i18n::tr("On") }.into()
             } else {
-                "off".into()
+                if i18n::current_locale() == "en" { "off" } else { i18n::tr("Off") }.into()
             }
         }
         "gamemode_cpu" => cpu_title(value.as_str().unwrap_or("")).to_string(),
         "fps_cap" => {
             if value.as_str() == Some("auto") {
-                if !ctx.vrr_active() {
-                    return "no cap (VRR off)".into();
-                }
-                if let Some(n) = cap_value(&FpsCap::Auto, ctx) {
-                    format!("refresh rate - 3 ({n})")
-                } else {
-                    "refresh rate - 3".into()
+                match cap_value(&FpsCap::Auto, ctx) {
+                    Some(0) => i18n::tr("no cap").into(),
+                    Some(n) => {
+                        if i18n::current_locale() == "en" {
+                            format!("{n} FPS (refresh rate - 3)")
+                        } else {
+                            format!("{n} {} ({} − 3)", i18n::tr("FPS"), i18n::tr("Refresh rate"))
+                        }
+                    }
+                    None => i18n::tr("Hz - 3 cap (refresh rate not known)").into(),
                 }
             } else {
                 let n = value.as_i64().unwrap_or(0);
                 if n == 0 {
-                    "no cap".into()
+                    i18n::tr("no cap").into()
                 } else {
-                    format!("{n} FPS")
+                    format!("{n} {}", i18n::tr("FPS"))
                 }
             }
         }
@@ -1699,29 +2043,15 @@ pub fn power_info(ctx: &Ctx) -> Option<Value> {
 
 /// Said where a preset wants to switch the compositor under `nfua-wm`.
 const NO_COMPOSITOR: &str = "this window manager always draws without a compositor";
+/// Said where a preset wants to turn a compositor on: presets only ever switch it off.
+pub const NO_COMPOSITOR_ON: &str = "presets only switch the compositor off, never on";
 
+/// Said where the window manager is not `nfua-wm`: presets have no compositor switch there.
+pub const NO_COMPOSITOR_CONTROL: &str = "no compositor control for this window manager";
+
+/// `nfua-wm` never composites. Any other window manager: unknown (presets do not drive it).
 pub fn compositor_now(ctx: &Ctx) -> Option<bool> {
-    if ctx.nfua_wm() {
-        return Some(false);
-    }
-    let cmd = ctx.which("xfconf-query")?;
-    let (rc, out, _) = ctx
-        .run(&[
-            cmd.to_string_lossy().to_string(),
-            "-c".into(),
-            "xfwm4".into(),
-            "-p".into(),
-            "/general/use_compositing".into(),
-        ])
-        .ok()?;
-    if rc != 0 {
-        return Some(true);
-    }
-    match out.trim() {
-        "false" => Some(false),
-        "true" => Some(true),
-        _ => Some(true),
-    }
+    ctx.nfua_wm().then_some(false)
 }
 
 pub fn game_running(ctx: &Ctx, state: &Map<String, Value>) -> bool {
@@ -1742,10 +2072,8 @@ pub fn game_running(ctx: &Ctx, state: &Map<String, Value>) -> bool {
         .unwrap_or("/proc");
     if let Some(sessions) = state.get("active_sessions").and_then(Value::as_object) {
         for s in sessions.values() {
-            if let Some(pid) = s.get("pid").and_then(Value::as_i64) {
-                if pid_alive(pid, proc_root) {
-                    return true;
-                }
+            if session_alive(s, proc_root) {
+                return true;
             }
         }
     }
@@ -1792,6 +2120,9 @@ pub fn parse_gpu_info_json(txt: &str) -> Option<GpuInfo> {
 }
 
 fn fetch_gpu_info(ctx: &Ctx) -> Option<GpuInfo> {
+    if !ctx.has_nvidia_read() {
+        return None;
+    }
     let conn = gpu_conn(ctx)?;
     let dbus = zbus::blocking::Proxy::new(
         &conn,
@@ -1839,28 +2170,32 @@ pub fn gpu_now(ctx: &Ctx) -> Option<u32> {
 
 pub fn gpu_set(ctx: &mut Ctx, watts: u32) -> (bool, String) {
     if let Some(why) = gate(Some(&ctx.env)) {
-        return (false, format!("GPU power limit: {why}"));
+        return (false, format!("{}: {why}", i18n::tr("GPU power limit")));
     }
     if !ctx.has_nvidia() {
-        return (false, format!("GPU power limit: {NOT_GPU}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_GPU)));
     }
     let Some(info) = gpu_info(ctx) else {
-        return (false, format!("GPU power limit: {NOT_YET}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_YET)));
     };
     if let (Some(lo), Some(hi)) = (info.limits.min, info.limits.max) {
         if watts < lo || watts > hi {
             return (
                 false,
-                format!("GPU power limit: outside the card's range {lo} to {hi} W"),
+                if i18n::current_locale() == "en" {
+                    format!("GPU power limit: outside the card's range {lo} to {hi} W")
+                } else {
+                    format!("{}: {} {lo}–{hi} W", i18n::tr("GPU power limit"), i18n::tr("Range"))
+                },
             );
         }
     }
     let Some(conn) = gpu_conn(ctx) else {
-        return (false, format!("GPU power limit: {NOT_YET}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_YET)));
     };
     let proxy = match zbus::blocking::Proxy::new(&conn, GPU_BUS_NAME, GPU_OBJ_PATH, GPU_BUS_NAME) {
         Ok(p) => p,
-        Err(e) => return (false, format!("GPU power limit: {e}")),
+        Err(e) => return (false, format!("{}: {e}", i18n::tr("GPU power limit"))),
     };
     let res = proxy.call_with_flags::<_, _, String>(
         "SetPowerLimit",
@@ -1880,22 +2215,22 @@ pub fn gpu_set(ctx: &mut Ctx, watts: u32) -> (bool, String) {
                     .get("previous")
                     .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)));
                 let detail = match prev {
-                    Some(p) => format!("GPU power limit {applied} W (was {p} W)"),
-                    None => format!("GPU power limit {applied} W"),
+                    Some(p) => format!("{} {applied} W (was {p} W)", i18n::tr("GPU power limit")),
+                    None => format!("{} {applied} W", i18n::tr("GPU power limit")),
                 };
                 (true, detail)
             } else {
-                (true, format!("GPU power limit {watts} W"))
+                (true, format!("{} {watts} W", i18n::tr("GPU power limit")))
             }
         }
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("Dismissed") {
-                (false, "GPU power limit: the password prompt was closed".into())
+                (false, i18n::tr("GPU power limit: the password prompt was closed").into())
             } else {
                 let tail = msg.rsplit(':').next().unwrap_or(&msg).trim();
                 let short: String = tail.chars().take(200).collect();
-                (false, format!("GPU power limit: {short}"))
+                (false, format!("{}: {short}", i18n::tr("GPU power limit")))
             }
         }
     }
@@ -1951,23 +2286,20 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
     match setting {
         "compositor" if ctx.nfua_wm() => {
             step.available = false;
-            step.notes.push(NO_COMPOSITOR.into());
+            step.notes.push(i18n::tr(NO_COMPOSITOR).into());
+        }
+        "compositor" if value.as_bool() == Some(true) => {
+            step.available = false;
+            step.notes.push(i18n::tr(NO_COMPOSITOR_ON).into());
         }
         "compositor" => {
-            if ctx.which("xfconf-query").is_none() {
-                step.available = false;
-                step.notes.push("xfconf-query is not installed".into());
-            } else {
-                step.when.push(WHEN_NOW.into());
-                if value.as_bool() == Some(true) {
-                    step.notes.push("costs frames in games".into());
-                }
-            }
+            step.available = false;
+            step.notes.push(l10n::t(NO_COMPOSITOR_CONTROL).into_owned());
         }
         "gamemode" => {
             if ctx.which("nfua-gamemode").is_none() {
                 step.available = false;
-                step.notes.push("Game Mode is not installed".into());
+                step.notes.push(i18n::tr("Game Mode is not installed").into());
             } else {
                 step.when.push(WHEN_NOW.into());
             }
@@ -1975,7 +2307,7 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
         "gamemode_cpu" => {
             if ctx.which("nfua-gamemode").is_none() {
                 step.available = false;
-                step.notes.push("Game Mode is not installed".into());
+                step.notes.push(i18n::tr("Game Mode is not installed").into());
             } else {
                 step.when.push(WHEN_GM_ON.into());
             }
@@ -1987,45 +2319,49 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                     if cap_value(&c, ctx).is_none() {
                         step.available = false;
                         step.notes
-                            .push("the refresh rate is not known: left as is".into());
+                            .push(i18n::tr("the refresh rate is not known: left as is").into());
                         return step;
                     }
                 }
             }
             let targets = ctx.file_targets();
+            let has_nfuahud = nfuahud_is_active(ctx);
             let has_proton = targets.iter().any(|(_, _, k)| *k == "proton");
-            if has_proton {
-                step.when.push(format!("{WHEN_GAMES} (Proton)"));
+            if has_nfuahud {
+                step.when.push(WHEN_NOW.into());
             } else {
-                step.notes
-                    .push("no Proton user_settings.py found: Proton games keep their cap".into());
-            }
-            if setting == "fps_cap" {
-                step.when.push(WHEN_LIVE_MH.into());
-                if value.as_str() == Some("auto") && !ctx.vrr_active() {
-                    step.notes.push(
-                        "refresh - 3 applies only when variable refresh rate (VRR) is active; left uncapped on fixed refresh"
-                            .into(),
-                    );
+                if has_proton {
+                    step.when.push(format!("{WHEN_GAMES} (Proton)"));
+                } else {
+                    step.notes
+                        .push(i18n::tr("no Proton user_settings.py found: Proton games keep their cap").into());
                 }
-            } else {
-                step.when.push(format!("{WHEN_GAMES} (MangoHud)"));
-                step.when.push(format!("{WHEN_GAMES} (launch wrapper)"));
+                if setting == "fps_cap" {
+                    step.when.push(WHEN_LIVE_MH.into());
+                } else {
+                    step.when.push(format!("{WHEN_GAMES} (MangoHud)"));
+                    step.when.push(format!("{WHEN_GAMES} (launch wrapper)"));
+                }
             }
         }
         "gpu_watts" => {
             if !ctx.has_nvidia() {
                 step.available = false;
-                step.notes.push(format!(
-                    "{NOT_GPU} (the power limit needs an NVIDIA card on NVIDIA's driver)"
-                ));
+                step.notes.push(if i18n::current_locale() == "en" {
+                    format!("{NOT_GPU} (the power limit needs an NVIDIA card on NVIDIA's driver)")
+                } else {
+                    i18n::tr(NOT_GPU).into()
+                });
             } else if let Some(info) = gpu_info(ctx) {
                 let want = value.as_u64().map(|v| v as u32).unwrap_or(0);
                 if let (Some(lo), Some(hi)) = (info.limits.min, info.limits.max) {
                     if want < lo || want > hi {
                         step.available = false;
-                        step.notes
-                            .push(format!("outside the card's range {lo} to {hi} W"));
+                        step.notes.push(if i18n::current_locale() == "en" {
+                            format!("outside the card's range {lo} to {hi} W")
+                        } else {
+                            format!("{}: {lo}–{hi} W", i18n::tr("Range"))
+                        });
                     } else {
                         step.when.push(format!(
                             "{WHEN_NOW} (asks for the password; also kept for the next start)"
@@ -2038,9 +2374,11 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 }
             } else {
                 step.available = false;
-                step.notes.push(format!(
-                    "{NOT_YET} (the Settings app's GPU helper is not installed)"
-                ));
+                step.notes.push(if i18n::current_locale() == "en" {
+                    format!("{NOT_YET} (the Settings app's GPU helper is not installed)")
+                } else {
+                    i18n::tr(NOT_YET).into()
+                });
             }
         }
         "power_plan" => {
@@ -2054,13 +2392,13 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 let want = value.as_str().unwrap_or("");
                 if !offered.contains(&want) {
                     step.available = false;
-                    step.notes.push("not offered on this PC".into());
+                    step.notes.push(i18n::tr("not offered on this PC").into());
                 } else {
                     step.when.push(WHEN_NOW.into());
                 }
             } else {
                 step.available = false;
-                step.notes.push("Power Options is not installed".into());
+                step.notes.push(i18n::tr("Power Options is not installed").into());
             }
         }
         _ => {}
@@ -2068,13 +2406,44 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
     step
 }
 
+/// Restoring while a game is running is only refused when it would re-enable a desktop compositor
+/// on a composited WM; on uncomposited `nfua-wm` (or when no compositor is being restored), live
+/// restore of FPS cap / V-Sync / Game Mode works immediately mid-game.
+/// True when the state records a non-restore preset as active whose settings included the frame
+/// cap or V-Sync: only then may Normal (with no snapshot left) reset NFUA HUD's cap.
+pub fn preset_left_hud_cap(state: &Map<String, Value>, presets: &[Preset]) -> bool {
+    let Some(active) = state.get("active").and_then(Value::as_str) else {
+        return false;
+    };
+    if presets.iter().any(|p| p.restore && p.id == active) {
+        return false;
+    }
+    state
+        .get("active_settings")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.contains_key("fps_cap") || o.contains_key("vsync"))
+}
+
+fn restore_refused_for_game(ctx: &Ctx, state: &Map<String, Value>) -> bool {
+    if ctx.nfua_wm() {
+        return false;
+    }
+    let would_enable_comp = state
+        .get("snapshot")
+        .and_then(|s| s.get("commands"))
+        .and_then(|c| c.get("compositor"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    would_enable_comp && game_running(ctx, state)
+}
+
 pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -> Value {
     let mut steps = Vec::new();
     let mut refused: Option<String> = None;
     let snap = state.get("snapshot").and_then(Value::as_object);
     if preset.restore {
-        if snap.is_some() && game_running(ctx, state) {
-            refused = Some(REFUSED_RESTORE_GAME.into());
+        if snap.is_some() && restore_refused_for_game(ctx, state) {
+            refused = Some(i18n::tr(REFUSED_RESTORE_GAME).into());
         }
         if let Some(sn) = snap {
             if let Some(files) = sn.get("files").and_then(Value::as_object) {
@@ -2083,8 +2452,8 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
                     fnames.sort_unstable();
                     steps.push(json!({
                         "setting": "files",
-                        "title": "Frame cap / V-Sync files",
-                        "text": "back to the saved values",
+                        "title": i18n::tr("Frame cap / V-Sync files"),
+                        "text": i18n::tr("back to the saved values"),
                         "files": fnames,
                         "when": [WHEN_GAMES],
                         "available": true,
@@ -2104,8 +2473,8 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
         } else {
             steps.push(json!({
                 "setting": Value::Null,
-                "title": "Nothing to put back",
-                "text": "no preset has changed anything yet",
+                "title": i18n::tr("Nothing to put back"),
+                "text": i18n::tr("no preset has changed anything yet"),
                 "when": [],
                 "available": true,
                 "notes": []
@@ -2113,7 +2482,7 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
         }
     } else {
         if preset.settings.compositor == Some(true) && game_running(ctx, state) {
-            refused = Some(REFUSED_GAME.into());
+            refused = Some(i18n::tr(REFUSED_GAME).into());
         }
         for (k, v) in preset.settings.active_pairs() {
             steps.push(plan_setting(k, &v, ctx).to_json());
@@ -2132,17 +2501,95 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
     out
 }
 
-pub fn file_keys(
+/// Single authoritative frame limiter (avoids dual-limiter beat stutter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameLimiter {
+    NfuaHud,
+    MangoHud,
+    Proton,
+}
+
+/// True when native NFUA HUD is installed (`nfua-hud-ctl` on PATH) or configured.
+pub fn nfuahud_is_active(ctx: &Ctx) -> bool {
+    ctx.which("nfua-hud-ctl").is_some() || ctx.nfuahud_file().is_file()
+}
+
+/// True when MangoHud is the single authoritative frame limiter (avoiding dual-limiter beat
+/// stutter from running both MangoHud `fps_limit` and `DXVK_FRAME_RATE`/`VKD3D_FRAME_RATE`
+/// simultaneously). Prefers MangoHud when installed or when no Proton `user_settings.py` exists.
+pub fn mangohud_is_authoritative(ctx: &Ctx, targets: &[(PathBuf, &str, &str)]) -> bool {
+    let has_proton = targets.iter().any(|(p, _, k)| *k == "proton" && p.is_file());
+    ctx.which("mangohud").is_some() || !has_proton
+}
+
+/// Choose the single authoritative frame limiter: native NFUA HUD first, else MangoHud, else Proton.
+pub fn authoritative_limiter(ctx: &Ctx, targets: &[(PathBuf, &str, &str)]) -> FrameLimiter {
+    if nfuahud_is_active(ctx) {
+        FrameLimiter::NfuaHud
+    } else if mangohud_is_authoritative(ctx, targets) {
+        FrameLimiter::MangoHud
+    } else {
+        FrameLimiter::Proton
+    }
+}
+
+/// Acquire NFUA HUD's advisory config lock (`.config.conf.lock`) when updating `nfuahud` so
+/// concurrent writes from `nfua-hud-settings` / `nfua-hud-ctl` never race.
+fn update_target_file(
+    path: &Path,
+    form: &str,
+    kind: &str,
+    keys: &BTreeMap<String, Option<String>>,
+    env_map: Option<&HashMap<String, String>>,
+) -> Result<bool, String> {
+    if kind == "nfuahud" {
+        check_path(path, env_map)?;
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            // Same sibling lock NFUA HUD uses: `<dir>/.<file name>.lock`.
+            let lock_path = dir.join(format!(".{}.lock", name.to_string_lossy()));
+            check_path(&lock_path, env_map)?;
+            let lock_file = flock_with_timeout(&lock_path, HUD_LOCK_TIMEOUT)?;
+            let res = kv_update(path, form, keys, env_map);
+            // SAFETY: release the advisory flock before dropping the descriptor.
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+            return res;
+        }
+    }
+    kv_update(path, form, keys, env_map)
+}
+
+/// Best-effort live reload notification to running NFUA HUD instances after `config.conf` changes.
+fn notify_nfuahud_reload(ctx: &Ctx) {
+    if let Some(cmd) = ctx.which("nfua-hud-ctl") {
+        let argv = vec![cmd.to_string_lossy().to_string(), "reload".into()];
+        let _ = ctx.run(&argv);
+    }
+}
+
+/// Compute target file key updates for `nfuahud`, `mangohud`, `proton`, and `envd` enforcing a
+/// single authoritative frame limiter (`NfuaHud`, `MangoHud`, or `Proton`).
+pub fn file_keys_for_target(
     setting: &str,
     value: &Value,
     kind: &str,
     current: &BTreeMap<String, String>,
+    limiter: FrameLimiter,
 ) -> BTreeMap<String, Option<String>> {
     let mut out = BTreeMap::new();
     if setting == "fps_cap" {
-        let n = value.as_i64().unwrap_or(0).to_string();
-        if kind == "mangohud" {
-            out.insert("fps_limit".into(), Some(n));
+        let n_i64 = value.as_i64().unwrap_or(0);
+        let n = n_i64.to_string();
+        if kind == "nfuahud" {
+            let eff = if limiter == FrameLimiter::NfuaHud || n_i64 == 0 {
+                // nfua-hud clamps non-zero limits to 24..=1000; 0 disables the cap.
+                if n_i64 == 0 { "0".into() } else { n_i64.clamp(24, 1000).to_string() }
+            } else {
+                "0".into()
+            };
+            out.insert("fps_limit".into(), Some(eff));
+        } else if kind == "mangohud" {
+            let eff = if limiter == FrameLimiter::MangoHud || n_i64 == 0 { n } else { "0".into() };
+            out.insert("fps_limit".into(), Some(eff));
         } else if kind == "envd" {
             for &k in ENVD_RETIRE {
                 if current.contains_key(k) {
@@ -2150,16 +2597,17 @@ pub fn file_keys(
                 }
             }
         } else {
-            out.insert("DXVK_FRAME_RATE".into(), Some(n.clone()));
-            out.insert("VKD3D_FRAME_RATE".into(), Some(n));
+            let eff = if limiter == FrameLimiter::Proton || n_i64 == 0 { n } else { "0".into() };
+            out.insert("DXVK_FRAME_RATE".into(), Some(eff.clone()));
+            out.insert("VKD3D_FRAME_RATE".into(), Some(eff));
         }
     } else if setting == "vsync" {
-        let on = if value.as_bool() == Some(true) { "1" } else { "0" };
-        if kind == "mangohud" {
-            out.insert(
-                "vsync".into(),
-                Some(if value.as_bool() == Some(true) { "3" } else { "1" }.into()),
-            );
+        let on_bool = value.as_bool() == Some(true);
+        let on = if on_bool { "1" } else { "0" };
+        if kind == "nfuahud" {
+            out.insert("vsync".into(), Some(if on_bool { "on" } else { "off" }.into()));
+        } else if kind == "mangohud" {
+            out.insert("vsync".into(), Some(if on_bool { "3" } else { "1" }.into()));
             out.insert("gl_vsync".into(), Some(on.into()));
         } else if kind == "envd" {
             for &k in ENVD_RETIRE {
@@ -2180,6 +2628,14 @@ pub fn file_keys(
 
 pub fn game_env(ctx: &mut Ctx, state: &Map<String, Value>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    // "Use HDR": only inside the HDR game session, where gamescope drives the display; on the X11
+    // desktop this adds nothing (and the file is not even read unless the session says so).
+    if nfua_common_rs::hdr::in_session() {
+        let cfg = nfua_common_rs::hdr::HdrConfig::load();
+        for (k, v) in nfua_common_rs::hdr::game_env(&cfg, true) {
+            out.insert(k.to_string(), v.to_string());
+        }
+    }
     let Some(vs) = state
         .get("active_settings")
         .and_then(Value::as_object)
@@ -2245,61 +2701,45 @@ pub fn sync_fps_to_hz(hz_arg: Option<&str>, ctx: &mut Ctx, plan_only: bool, forc
     if let Some(why) = gate_why {
         return json!({"ok": false, "synced": false, "hz": hz, "vrr": vrr, "fps_cap": cap, "refused": why});
     }
+    let limiter = authoritative_limiter(ctx, &targets);
     let mut changed = Vec::new();
+    let mut touched_hud = false;
     for (p, form, kind) in targets {
+        if kind == "nfuahud" && limiter != FrameLimiter::NfuaHud {
+            continue;
+        }
+        if limiter != FrameLimiter::MangoHud && kind == "mangohud" && !p.is_file() {
+            continue;
+        }
         let cur = kv_read(&p, form);
-        let keys = file_keys("fps_cap", &json!(cap), kind, &cur);
-        if !keys.is_empty() && kv_update(&p, form, &keys, Some(&ctx.env)).unwrap_or(false) {
+        let keys = file_keys_for_target("fps_cap", &json!(cap), kind, &cur, limiter);
+        if !keys.is_empty() && update_target_file(&p, form, kind, &keys, Some(&ctx.env)).unwrap_or(false) {
+            if kind == "nfuahud" {
+                touched_hud = true;
+            }
             changed.push(p.to_string_lossy().to_string());
         }
+    }
+    if touched_hud {
+        notify_nfuahud_reload(ctx);
     }
     json!({"ok": true, "synced": true, "hz": hz, "vrr": vrr, "fps_cap": cap, "files": changed})
 }
 
 fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
     match setting {
-        "compositor" if ctx.nfua_wm() => (value.as_bool() != Some(true), NO_COMPOSITOR.into()),
-        "compositor" => {
-            let on = value.as_bool().unwrap_or(false);
-            let Some(cmd) = ctx.which("xfconf-query") else {
-                return (false, "xfconf-query is not installed".into());
-            };
-            let argv = vec![
-                cmd.to_string_lossy().to_string(),
-                "-c".into(),
-                "xfwm4".into(),
-                "-p".into(),
-                "/general/use_compositing".into(),
-                "-n".into(),
-                "-t".into(),
-                "bool".into(),
-                "-s".into(),
-                if on { "true" } else { "false" }.into(),
-            ];
-            match ctx.run(&argv) {
-                Ok((rc, out, err)) => {
-                    let msg = if !err.trim().is_empty() {
-                        err.trim().to_string()
-                    } else if !out.trim().is_empty() {
-                        out.trim().to_string()
-                    } else {
-                        format!("compositor {}", if on { "on" } else { "off" })
-                    };
-                    (rc == 0, msg)
-                }
-                Err(e) => (false, e),
-            }
-        }
+        "compositor" if ctx.nfua_wm() => (value.as_bool() != Some(true), i18n::tr(NO_COMPOSITOR).into()),
+        "compositor" => (false, l10n::t(NO_COMPOSITOR_CONTROL).into_owned()),
         "gamemode" => {
             let on = value.as_bool().unwrap_or(false);
             let Some(cmd) = ctx.which("nfua-gamemode") else {
-                return (false, "Game Mode is not installed".into());
+                return (false, i18n::tr("Game Mode is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
                 if on { "--on" } else { "--off" }.into(),
             ];
-            match ctx.run(&argv) {
+            match ctx.run_timeout(&argv, SET_TIMEOUT) {
                 Ok((rc, out, err)) => (
                     rc == 0,
                     if !err.trim().is_empty() {
@@ -2307,7 +2747,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
                     } else if !out.trim().is_empty() {
                         out.trim().to_string()
                     } else {
-                        format!("Game Mode {}", if on { "on" } else { "off" })
+                        if on { i18n::tr("Game Mode on") } else { i18n::tr("Game Mode off") }.into()
                     },
                 ),
                 Err(e) => (false, e),
@@ -2316,18 +2756,18 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         "gamemode_cpu" => {
             let mode = value.as_str().unwrap_or("auto");
             let Some(cmd) = ctx.which("nfua-gamemode") else {
-                return (false, "Game Mode is not installed".into());
+                return (false, i18n::tr("Game Mode is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
                 "--set".into(),
                 format!("cpu_mode={mode}"),
             ];
-            match ctx.run(&argv) {
+            match ctx.run_timeout(&argv, SET_TIMEOUT) {
                 Ok((rc, out, err)) => (
                     rc == 0,
                     if rc == 0 {
-                        format!("Game Mode CPUs: {}", cpu_title(mode))
+                        format!("{}: {}", i18n::tr("Game Mode CPUs"), cpu_title(mode))
                     } else {
                         format!("{}{}", err.trim(), out.trim())
                     },
@@ -2338,14 +2778,14 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         "power_plan" => {
             let name = value.as_str().unwrap_or("balanced");
             let Some(cmd) = ctx.which("nfua-power") else {
-                return (false, "Power Options is not installed".into());
+                return (false, i18n::tr("Power Options is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
                 "--plan".into(),
                 name.into(),
             ];
-            match ctx.run(&argv) {
+            match ctx.run_timeout(&argv, SET_TIMEOUT) {
                 Ok((rc, out, err)) => (
                     rc == 0,
                     if !err.trim().is_empty() {
@@ -2361,11 +2801,11 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         }
         "gpu_watts" => {
             let Some(w) = value.as_u64().and_then(|v| u32::try_from(v).ok()) else {
-                return (false, "gpu_watts: invalid value".into());
+                return (false, format!("gpu_watts: {}", i18n::tr("Invalid value")));
             };
             gpu_set(ctx, w)
         }
-        _ => (false, format!("{setting}: not available")),
+        _ => (false, format!("{setting}: {}", i18n::tr("not available"))),
     }
 }
 
@@ -2377,24 +2817,50 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
             "at": at, "steps": [], "ok": false, "refused": why
         });
     }
-    let mut state = read_state();
-    if preset.restore && !force && state.get("snapshot").is_some_and(|v| !v.is_null()) && game_running(ctx, &state) {
+    // One writer at a time: two quick wheel picks must never record already-changed values
+    // as the user's originals.
+    let _lock = match lock_state(Some(&ctx.env), STATE_LOCK_TIMEOUT) {
+        Ok(l) => l,
+        Err(e) => {
+            return json!({
+                "preset": preset.name, "id": preset.id, "restore": preset.restore,
+                "at": at, "steps": [], "ok": false, "refused": e
+            });
+        }
+    };
+    apply_preset_locked(preset, ctx, presets, force, at)
+}
+
+/// [`apply_preset`] body; the caller holds [`StateLock`].
+fn apply_preset_locked(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: bool, at: f64) -> Value {
+    let mut state = match read_state_checked() {
+        Ok(st) => st,
+        Err(e) => {
+            return json!({
+                "preset": preset.name, "id": preset.id, "restore": preset.restore,
+                "at": at, "steps": [], "ok": false, "refused": e
+            });
+        }
+    };
+    if preset.restore && !force && state.get("snapshot").is_some_and(|v| !v.is_null()) && restore_refused_for_game(ctx, &state) {
         return json!({
             "preset": preset.name, "id": preset.id, "restore": preset.restore,
-            "at": at, "steps": [], "ok": false, "refused": REFUSED_RESTORE_GAME
+            "at": at, "steps": [], "ok": false, "refused": i18n::tr(REFUSED_RESTORE_GAME)
         });
     }
     if !preset.restore && preset.settings.compositor == Some(true) && !force && game_running(ctx, &state) {
         return json!({
             "preset": preset.name, "id": preset.id, "restore": preset.restore,
-            "at": at, "steps": [], "ok": false, "refused": REFUSED_GAME
+            "at": at, "steps": [], "ok": false, "refused": i18n::tr(REFUSED_GAME)
         });
     }
-    if let Err(e) = write_state(state.clone(), Some(&ctx.env)) {
-        return json!({
-            "preset": preset.name, "id": preset.id, "restore": preset.restore,
-            "at": at, "steps": [], "ok": false, "refused": e
-        });
+    if preset.restore {
+        if let Err(e) = write_state(state.clone(), Some(&ctx.env)) {
+            return json!({
+                "preset": preset.name, "id": preset.id, "restore": preset.restore,
+                "at": at, "steps": [], "ok": false, "refused": e
+            });
+        }
     }
 
     let before = state.get("active").and_then(Value::as_str).map(String::from);
@@ -2411,6 +2877,7 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
             if !files_map.is_empty() {
                 let mut errors = Vec::new();
                 let mut changed = 0usize;
+                let mut touched_hud = false;
                 let paths_list: Vec<String> = files_map.keys().cloned().collect();
                 for path_str in paths_list {
                     let rec = files_map.get(&path_str).and_then(Value::as_object).cloned();
@@ -2433,10 +2900,13 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                             }
                         }
                     }
-                    match kv_update(p, form, &keys, Some(&ctx.env)) {
+                    match update_target_file(p, form, kind, &keys, Some(&ctx.env)) {
                         Ok(did) => {
                             if did {
                                 changed += 1;
+                                if kind == "nfuahud" {
+                                    touched_hud = true;
+                                }
                             }
                             if !existed && kv_only_header_left(p) {
                                 let _ = fs::remove_file(p);
@@ -2446,14 +2916,17 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                         Err(e) => errors.push(e),
                     }
                 }
+                if touched_hud {
+                    notify_nfuahud_reload(ctx);
+                }
                 let ok = errors.is_empty();
                 if !ok {
                     all_ok = false;
                 }
                 steps.push(json!({
                     "setting": "files",
-                    "title": "Frame cap / V-Sync",
-                    "text": "put back",
+                    "title": i18n::tr("Frame cap / V-Sync"),
+                    "text": if i18n::current_locale() == "en" { "put back" } else { i18n::tr("back to the saved values") },
                     "when": [WHEN_GAMES],
                     "ok": ok,
                     "detail": if errors.is_empty() { format!("{changed} file(s) put back") } else { errors.join("; ") }
@@ -2477,8 +2950,13 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                     } else {
                         all_ok = false;
                     }
+                    let step_text = if i18n::current_locale() == "en" {
+                        format!("back to {desc}")
+                    } else {
+                        desc
+                    };
                     steps.push(json!({
-                        "setting": k, "title": setting_title(k), "text": format!("back to {desc}"),
+                        "setting": k, "title": setting_title(k), "text": step_text,
                         "when": [WHEN_NOW], "ok": ok, "detail": detail
                     }));
                 }
@@ -2491,13 +2969,50 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                 state.insert("snapshot".into(), Value::Object(snap));
             }
         } else {
-            steps.push(json!({
-                "setting": Value::Null,
-                "title": "Nothing to put back",
-                "ok": Value::Null,
-                "detail": "no preset has changed anything yet",
-                "when": []
-            }));
+            // No saved snapshot: only when the state says a non-Normal preset set the frame cap or
+            // V-Sync (its snapshot was lost) is a leftover NFUA HUD cap cleared. Otherwise the
+            // cap in the HUD file is the user's own and stays untouched.
+            let mut cleared_hud = false;
+            if preset_left_hud_cap(&state, presets) && nfuahud_is_active(ctx) {
+                let hud_path = ctx.nfuahud_file();
+                if hud_path.is_file() {
+                    let cur = kv_read(&hud_path, "env");
+                    let set_by_preset = state.get("active_settings").and_then(Value::as_object);
+                    let had_cap = set_by_preset.is_some_and(|o| o.contains_key("fps_cap"));
+                    let had_vs = set_by_preset.is_some_and(|o| o.contains_key("vsync"));
+                    let mut keys = BTreeMap::new();
+                    if had_cap && cur.get("fps_limit").map(String::as_str).unwrap_or("0") != "0" {
+                        keys.insert("fps_limit".into(), Some("0".into()));
+                    }
+                    if had_vs && cur.get("vsync").map(String::as_str).unwrap_or("auto") != "auto" {
+                        keys.insert("vsync".into(), Some("auto".into()));
+                    }
+                    if !keys.is_empty()
+                        && update_target_file(&hud_path, "env", "nfuahud", &keys, Some(&ctx.env)).unwrap_or(false)
+                    {
+                        notify_nfuahud_reload(ctx);
+                        cleared_hud = true;
+                    }
+                }
+            }
+            if cleared_hud {
+                steps.push(json!({
+                    "setting": "files",
+                    "title": i18n::tr("Frame cap / V-Sync"),
+                    "text": if i18n::current_locale() == "en" { "reset to default" } else { i18n::tr("back to the saved values") },
+                    "ok": true,
+                    "detail": "NFUA HUD reset to unlimited / auto",
+                    "when": [WHEN_NOW]
+                }));
+            } else {
+                steps.push(json!({
+                    "setting": Value::Null,
+                    "title": i18n::tr("Nothing to put back"),
+                    "ok": Value::Null,
+                    "detail": i18n::tr("no preset has changed anything yet"),
+                    "when": []
+                }));
+            }
         }
     } else {
         let mut snap = state
@@ -2513,54 +3028,131 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
             });
 
         let pairs = preset.settings.active_pairs();
+        let targets = ctx.file_targets();
+        let limiter = authoritative_limiter(ctx, &targets);
+
+        // Phase 1: plan all levers and capture the full restore snapshot BEFORE mutating any
+        // file or running any system command, then persist it to state.json immediately so a
+        // crash or interruption mid-apply can always restore cleanly.
+        /// `(file, form, kind, key -> new value or removal)` of one planned config file edit.
+        type FileOp = (PathBuf, &'static str, &'static str, BTreeMap<String, Option<String>>);
+        struct PlannedLever {
+            key: &'static str,
+            val: Value,
+            plan: PlanStep,
+            file_ops: Vec<FileOp>,
+        }
+        let mut planned: Vec<PlannedLever> = Vec::with_capacity(pairs.len());
+        let mut files_snap = snap
+            .get("files")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut cmds_snap = snap
+            .get("commands")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
         for (k, v) in &pairs {
-            let p = plan_setting(k, v, ctx);
+            let mut p = plan_setting(k, v, ctx);
+            let mut file_ops = Vec::new();
+            if p.available {
+                if *k == "fps_cap" || *k == "vsync" {
+                    let val_for_file = if *k == "fps_cap" {
+                        let cap = FpsCap::from_json(v).ok().flatten().unwrap_or(FpsCap::Fixed(0));
+                        json!(cap_value(&cap, ctx).unwrap_or(0))
+                    } else {
+                        v.clone()
+                    };
+                    for &(ref path, form, kind) in &targets {
+                        if form == "py" && !path.is_file() {
+                            continue;
+                        }
+                        if kind == "nfuahud" && limiter != FrameLimiter::NfuaHud {
+                            continue;
+                        }
+                        if limiter != FrameLimiter::MangoHud && kind == "mangohud" && !path.is_file() {
+                            continue;
+                        }
+                        let cur = kv_read(path, form);
+                        let keys = file_keys_for_target(k, &val_for_file, kind, &cur, limiter);
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        let p_str = path.to_string_lossy().to_string();
+                        let entry = files_snap.entry(p_str).or_insert_with(|| {
+                            json!({"form": form, "kind": kind, "existed": path.is_file(), "keys": {}})
+                        });
+                        if let Some(kobj) = entry.get_mut("keys").and_then(Value::as_object_mut) {
+                            for key_name in keys.keys() {
+                                if !kobj.contains_key(key_name) {
+                                    kobj.insert(
+                                        key_name.clone(),
+                                        cur.get(key_name)
+                                            .map(|s| Value::String(s.clone()))
+                                            .unwrap_or(Value::Null),
+                                    );
+                                }
+                            }
+                        }
+                        file_ops.push((path.clone(), form, kind, keys));
+                    }
+                } else if !cmds_snap.contains_key(*k) {
+                    let old = lever_now(k, ctx);
+                    if old.is_null() {
+                        // Without the current value Normal could never put it back: skip.
+                        p.available = false;
+                        p.notes.push(
+                            l10n::t("skipped: the current value could not be read, so it could not be put back")
+                                .into_owned(),
+                        );
+                    } else {
+                        cmds_snap.insert((*k).to_string(), old);
+                    }
+                }
+            }
+            planned.push(PlannedLever {
+                key: k,
+                val: v.clone(),
+                plan: p,
+                file_ops,
+            });
+        }
+        snap.insert("files".into(), Value::Object(files_snap));
+        snap.insert("commands".into(), Value::Object(cmds_snap));
+        state.insert("snapshot".into(), Value::Object(snap));
+        if let Err(e) = write_state(state.clone(), Some(&ctx.env)) {
+            return json!({
+                "preset": preset.name, "id": preset.id, "restore": preset.restore,
+                "at": at, "steps": [], "ok": false, "refused": e
+            });
+        }
+
+        // Phase 2: apply all planned levers now that the restore snapshot is durable on disk.
+        let mut touched_hud = false;
+        for item in planned {
+            let k = item.key;
+            let p = item.plan;
             if !p.available {
                 steps.push(json!({
                     "setting": k, "title": p.title, "text": p.text, "ok": Value::Null,
-                    "detail": if p.notes.is_empty() { "not available".into() } else { p.notes.join("; ") },
+                    "detail": if p.notes.is_empty() { i18n::tr("not available").into() } else { p.notes.join("; ") },
                     "when": []
                 }));
                 continue;
             }
-            if *k == "fps_cap" || *k == "vsync" {
-                let val_for_file = if *k == "fps_cap" {
-                    let cap = FpsCap::from_json(v).ok().flatten().unwrap_or(FpsCap::Fixed(0));
-                    json!(cap_value(&cap, ctx).unwrap_or(0))
-                } else {
-                    v.clone()
-                };
+            if k == "fps_cap" || k == "vsync" {
                 let mut changed_files = Vec::new();
-                let mut files_snap = snap
-                    .get("files")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
                 let mut err_str: Option<String> = None;
-                for (path, form, kind) in ctx.file_targets() {
-                    if form == "py" && !path.is_file() {
-                        continue;
-                    }
-                    let cur = kv_read(&path, form);
-                    let keys = file_keys(k, &val_for_file, kind, &cur);
-                    let p_str = path.to_string_lossy().to_string();
-                    let entry = files_snap.entry(p_str.clone()).or_insert_with(|| {
-                        json!({"form": form, "kind": kind, "existed": path.is_file(), "keys": {}})
-                    });
-                    if let Some(kobj) = entry.get_mut("keys").and_then(Value::as_object_mut) {
-                        for key_name in keys.keys() {
-                            if !kobj.contains_key(key_name) {
-                                kobj.insert(
-                                    key_name.clone(),
-                                    cur.get(key_name)
-                                        .map(|s| Value::String(s.clone()))
-                                        .unwrap_or(Value::Null),
-                                );
+                for (path, form, kind, keys) in item.file_ops {
+                    match update_target_file(&path, form, kind, &keys, Some(&ctx.env)) {
+                        Ok(true) => {
+                            if kind == "nfuahud" {
+                                touched_hud = true;
                             }
+                            changed_files.push(path.to_string_lossy().to_string());
                         }
-                    }
-                    match kv_update(&path, form, &keys, Some(&ctx.env)) {
-                        Ok(true) => changed_files.push(p_str),
                         Ok(false) => {}
                         Err(e) => {
                             err_str = Some(e);
@@ -2568,7 +3160,6 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                         }
                     }
                 }
-                snap.insert("files".into(), Value::Object(files_snap));
                 if let Some(e) = err_str {
                     all_ok = false;
                     steps.push(json!({
@@ -2583,19 +3174,7 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                     }));
                 }
             } else {
-                let mut cmds_snap = snap
-                    .get("commands")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                if !cmds_snap.contains_key(*k) {
-                    let old = lever_now(k, ctx);
-                    if !old.is_null() {
-                        cmds_snap.insert((*k).to_string(), old);
-                    }
-                }
-                snap.insert("commands".into(), Value::Object(cmds_snap));
-                let (ok, detail) = set_command(k, v, ctx);
+                let (ok, detail) = set_command(k, &item.val, ctx);
                 if !ok {
                     all_ok = false;
                 }
@@ -2605,7 +3184,9 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                 }));
             }
         }
-        state.insert("snapshot".into(), Value::Object(snap));
+        if touched_hud {
+            notify_nfuahud_reload(ctx);
+        }
     }
 
     // Notify taskbar --logo-state (best effort)
@@ -2641,7 +3222,7 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                 };
                 logo_res.push(json!({"state": st_name, "word": word, "ok": ok, "detail": detail}));
             } else {
-                logo_res.push(json!({"state": st_name, "word": word, "ok": false, "detail": "the taskbar is not installed"}));
+                logo_res.push(json!({"state": st_name, "word": word, "ok": false, "detail": i18n::tr("the taskbar is not installed")}));
             }
         }
     }
@@ -2680,29 +3261,39 @@ pub fn recover(ctx: &mut Ctx, presets: &[Preset]) -> Value {
     if let Some(why) = gate(Some(&ctx.env)) {
         return json!({"ok": false, "recovered": false, "refused": why});
     }
-    let mut state = read_state();
+    let _lock = match lock_state(Some(&ctx.env), STATE_LOCK_TIMEOUT) {
+        Ok(l) => l,
+        Err(e) => return json!({"ok": false, "recovered": false, "refused": e}),
+    };
+    let mut state = match read_state_checked() {
+        Ok(st) => st,
+        Err(e) => return json!({"ok": false, "recovered": false, "refused": e}),
+    };
     let proc_root = ctx
         .env
         .get("NFUA_PRESETS_PROC")
-        .map(String::as_str)
-        .unwrap_or("/proc");
-    let (sessions, pruned) = prune_dead_sessions(&state, proc_root);
+        .cloned()
+        .unwrap_or_else(|| "/proc".into());
+    // Dead sessions (crash, reboot, recycled PID) are always dropped, snapshot or not, so the
+    // daemon stops its 5 s session check once no game is left.
+    let (sessions, pruned) = prune_dead_sessions(&state, &proc_root);
     if pruned {
         state.insert("active_sessions".into(), Value::Object(sessions));
         let _ = write_state(state.clone(), Some(&ctx.env));
     }
     if state.get("snapshot").is_none_or(|v| v.is_null()) {
-        return json!({"ok": true, "recovered": false, "reason": "no pending snapshot"});
+        return json!({"ok": true, "recovered": false, "pruned": pruned, "reason": i18n::tr("no pending snapshot")});
     }
     if game_running(ctx, &state) {
-        return json!({"ok": true, "recovered": false, "reason": "game still running"});
+        return json!({"ok": true, "recovered": false, "pruned": pruned, "reason": i18n::tr("game still running")});
     }
     let Some(norm) = presets.iter().find(|p| p.restore) else {
-        return json!({"ok": false, "recovered": false, "reason": "no restore preset"});
+        return json!({"ok": false, "recovered": false, "reason": i18n::tr("no restore preset")});
     };
-    let mut res = apply_preset(norm, ctx, presets, false);
+    let mut res = apply_preset_locked(norm, ctx, presets, false, now_unix_f64());
     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
     res["recovered"] = json!(ok);
+    res["pruned"] = json!(pruned);
     res
 }
 
@@ -2727,6 +3318,17 @@ pub const QUICK_COLOURS: &[(&str, &str)] = &[
     ("Teal", "#008080"),
     ("Blue", "#0078d7"),
     ("Violet", "#a855f7"),
+];
+pub const CURATED_NEON_SWATCHES: &[(&str, &str)] = &[
+    ("Crimson Red", "#ff374b"),
+    ("Electric Violet", "#a855f7"),
+    ("Cyber Cyan", "#00e5ff"),
+    ("Emerald Frost", "#10b981"),
+    ("Pure Frost", "#ffffff"),
+    ("Sky Blue", "#38bdf8"),
+    ("Solar Amber", "#ff7a00"),
+    ("Gold Spark", "#f59e0b"),
+    ("Neon Rose", "#ec4899"),
 ];
 pub const NO_RULES: &[&str] = &[
     "builtin:mic",
@@ -2903,9 +3505,17 @@ fn is_valid_square(s: &str) -> bool {
 }
 
 pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    load_logo_patterns_from(&logo_patterns_path(), dark_bar, accent)
+}
+
+pub fn load_logo_patterns_from(
+    p: &Path,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> (LogoPatternsData, Option<String>) {
     let builtins = builtin_patterns();
-    let p = logo_patterns_path();
-    let Ok(txt) = fs::read_to_string(&p) else {
+    let Ok(txt) = fs::read_to_string(p) else {
         return (
             LogoPatternsData {
                 builtins,
@@ -3009,7 +3619,7 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
                 .and_then(Value::as_u64)
                 .unwrap_or(2400)
                 .clamp(600, 10000) as u32;
-            custom.push(LogoPattern {
+            let mut pat = LogoPattern {
                 id: pid.clone(),
                 name,
                 squares,
@@ -3018,7 +3628,9 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
                 anim,
                 period_ms,
                 builtin: false,
-            });
+            };
+            crate::configurator::sanitize_logo_tricolor_inversion(&mut pat, dark_bar, accent);
+            custom.push(pat);
         }
     }
     let mut rules = Vec::new();
@@ -3075,15 +3687,30 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
 }
 
 pub fn save_logo_patterns(data: &LogoPatternsData) -> Result<(), String> {
+    if in_automation() && !in_harness(None) {
+        return Err(AGENT_GATE.into());
+    }
     let p = logo_patterns_path();
     check_path(&p, None)?;
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    save_logo_patterns_to(data, &p, dark_bar, accent)
+}
+
+pub fn save_logo_patterns_to(
+    data: &LogoPatternsData,
+    p: &Path,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> Result<(), String> {
     let mut pats_map = Map::new();
     for pat in &data.patterns {
         let name = pat.name.trim();
         if name.is_empty() || name.chars().count() > 60 {
             return Err(format!("pattern {}: a name of 1 to 60 characters", pat.id));
         }
-        pats_map.insert(pat.id.clone(), pat.to_json());
+        let mut safe_pat = pat.clone();
+        crate::configurator::sanitize_logo_tricolor_inversion(&mut safe_pat, dark_bar, accent);
+        pats_map.insert(safe_pat.id.clone(), safe_pat.to_json());
     }
     let mut rules_arr = Vec::with_capacity(data.rules.len());
     for (i, r) in data.rules.iter().enumerate() {
@@ -3099,7 +3726,7 @@ pub fn save_logo_patterns(data: &LogoPatternsData) -> Result<(), String> {
     if let Some(dir) = p.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    config::atomic_write_json(&p, &obj).map_err(|e| e.to_string())
+    config::atomic_write_json(p, &obj).map_err(|e| e.to_string())
 }
 
 pub fn new_pattern_id(data: &LogoPatternsData, name: &str) -> String {
@@ -3181,7 +3808,7 @@ pub fn taskbar_get_str(ctx: &Ctx, key: &str, default: &str) -> String {
 
 pub fn taskbar_set_setting(ctx: &Ctx, key: &str, value: &Value) -> (bool, String) {
     let Some(cmd) = ctx.which("nfua-taskbar") else {
-        return (false, "the taskbar is not installed".into());
+        return (false, i18n::tr("the taskbar is not installed").into());
     };
     let argv = vec![
         cmd.to_string_lossy().to_string(),
@@ -3485,7 +4112,7 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
         .and_then(Value::as_u64)
         .unwrap_or(2400)
         .clamp(600, 10000) as u32;
-    Ok(LogoPattern {
+    let mut pat = LogoPattern {
         id: po
             .get("id")
             .and_then(Value::as_str)
@@ -3498,7 +4125,62 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
         anim,
         period_ms,
         builtin: false,
-    })
+    };
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    crate::configurator::sanitize_logo_tricolor_inversion(&mut pat, dark_bar, accent);
+    Ok(pat)
+}
+
+/// One OSD line saying what `apply_preset` really did, e.g.
+/// `Frame cap 157 FPS (refresh rate - 3) · V-Sync on · Compositor off`.
+/// Failed steps are named with a `failed:` mark, skipped ones with `skipped:`,
+/// so a click never looks like it worked when a lever did not move.
+pub fn apply_summary(res: &Value) -> String {
+    if let Some(why) = res.get("refused").and_then(Value::as_str) {
+        return if i18n::current_locale() == "en" {
+            format!("Not applied: {why}")
+        } else {
+            format!("{}: {why}", i18n::tr("Failed"))
+        };
+    }
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    for st in res.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        let title = st.get("title").and_then(Value::as_str).unwrap_or("");
+        let text = st.get("text").and_then(Value::as_str).unwrap_or("");
+        let line = if text.is_empty() { title.to_string() } else { format!("{title} {text}") };
+        match st.get("ok").and_then(Value::as_bool) {
+            Some(true) => done.push(line),
+            Some(false) => failed.push(line),
+            None => skipped.push(line),
+        }
+    }
+    let mut parts = Vec::new();
+    if !done.is_empty() {
+        parts.push(done.join(" · "));
+    }
+    if !failed.is_empty() {
+        let prefix = if i18n::current_locale() == "en" {
+            "failed".to_string()
+        } else {
+            i18n::tr("Failed").to_lowercase()
+        };
+        parts.push(format!("{prefix}: {}", failed.join(", ")));
+    }
+    if !skipped.is_empty() {
+        let prefix = if i18n::current_locale() == "en" {
+            "skipped".to_string()
+        } else {
+            i18n::tr("Skipped").to_lowercase()
+        };
+        parts.push(format!("{prefix}: {}", skipped.join(", ")));
+    }
+    if parts.is_empty() {
+        i18n::tr("Applied (no changes)").into()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 /// Show short on-screen confirmation via `nfua-osd` or `notify-send` (best effort, never in harness).
@@ -3524,7 +4206,7 @@ pub fn show_feedback(ctx: &Ctx, title: &str, line: &str) -> &'static str {
         let argv = vec![
             ns.to_string_lossy().to_string(),
             "-a".into(),
-            DISPLAY_NAME.into(),
+            display_name().into(),
             "-i".into(),
             APP.into(),
             "-t".into(),
@@ -3666,15 +4348,306 @@ mod tests {
 
     #[test]
     fn test_short_summary_vrr_off_and_on() {
+        let _g = crate::test_locale_guard("en");
         let defs = default_presets();
+        assert_eq!(defs[0].settings.power_plan.as_deref(), Some("max-performance"));
+        assert_eq!(defs[0].settings.gamemode, None);
+        assert_eq!(defs[1].settings.gamemode, None);
         assert_eq!(short_summary(&defs[0], Some(160), false), "No cap · V-Sync off");
-        assert_eq!(short_summary(&defs[1], Some(160), false), "No cap · V-Sync on");
+        // Always Hz - 3 regardless of VRR state.
+        assert_eq!(short_summary(&defs[1], Some(160), false), "157 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], Some(144), false), "141 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], Some(60), false), "57 FPS · V-Sync on");
+        assert_eq!(wheel_subtitle(&defs[1], Some(160), false), "157 FPS · V-Sync On");
+        assert_eq!(wheel_subtitle(&defs[1], Some(144), false), "141 FPS · V-Sync On");
         assert_eq!(short_summary(&defs[1], Some(160), true), "157 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], Some(144), true), "141 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], None, true), "Hz - 3 cap · V-Sync on");
         assert_eq!(short_summary(&defs[2], Some(160), false), "Restore Settings");
     }
 
     #[test]
-    fn test_automation_gate_blocks_claude_env() {
+    fn test_auto_cap_uses_hz_minus_3_and_single_authoritative_limiter() {
+        let _g = crate::test_locale_guard("en");
+        // Always Hz - 3 clamped [1, FPS_CAP_MAX], None if refresh unknown (VRR on or off).
+        assert_eq!(auto_cap_for_hz(Some(160), false), Some(157));
+        assert_eq!(auto_cap_for_hz(Some(144), false), Some(141));
+        assert_eq!(auto_cap_for_hz(Some(60), false), Some(57));
+        assert_eq!(auto_cap_for_hz(Some(0), false), None);
+        assert_eq!(auto_cap_for_hz(None, false), None);
+        assert_eq!(auto_cap_for_hz(Some(160), true), Some(157));
+        assert_eq!(auto_cap_for_hz(Some(60), true), Some(57));
+        assert_eq!(auto_cap_for_hz(Some(2), true), None);
+        assert_eq!(auto_cap_for_hz(Some(4), false), None);
+        assert_eq!(auto_cap_for_hz(Some(23), false), None);
+        assert_eq!(auto_cap_for_hz(Some(24), false), Some(21));
+        assert_eq!(auto_cap_for_hz(Some(5000), true), Some(4997));
+        assert_eq!(auto_cap_for_hz(Some(1000), false), Some(997));
+        assert_eq!(auto_cap_for_hz(Some(250_000), false), Some(FPS_CAP_MAX));
+        assert_eq!(auto_cap_for_hz(Some(0), true), None);
+        assert_eq!(auto_cap_for_hz(None, true), None);
+
+        // VRR OFF context: cap_value still returns Hz - 3 (157 FPS on 160 Hz).
+        let mut env_off = HashMap::new();
+        env_off.insert("NFUA_HARNESS".into(), "1".into());
+        env_off.insert("NFUA_PRESETS_REFRESH".into(), "160".into());
+        env_off.insert("NFUA_PRESETS_VRR".into(), "0".into());
+        let mut ctx_off = Ctx::from_env(env_off);
+        assert_eq!(cap_value(&FpsCap::Auto, &mut ctx_off), Some(157));
+        assert_eq!(
+            describe_value("fps_cap", &json!("auto"), &mut ctx_off),
+            "157 FPS (refresh rate - 3)"
+        );
+        assert!(plan_setting("fps_cap", &json!("auto"), &mut ctx_off).available);
+
+        // VRR ON context: cap_value returns Some(157).
+        let mut env_on = HashMap::new();
+        env_on.insert("NFUA_HARNESS".into(), "1".into());
+        env_on.insert("NFUA_PRESETS_REFRESH".into(), "160".into());
+        env_on.insert("NFUA_PRESETS_VRR".into(), "1".into());
+        let mut ctx = Ctx::from_env(env_on);
+        assert_eq!(cap_value(&FpsCap::Auto, &mut ctx), Some(157));
+        assert_eq!(
+            describe_value("fps_cap", &json!("auto"), &mut ctx),
+            "157 FPS (refresh rate - 3)"
+        );
+        let step = plan_setting("fps_cap", &json!("auto"), &mut ctx);
+        assert!(step.available);
+
+        // A preset can switch the compositor off, never on.
+        let on = plan_setting("compositor", &json!(true), &mut ctx);
+        assert!(!on.available && on.notes == [NO_COMPOSITOR_ON], "{:?}", on.notes);
+        assert!(!plan_setting("compositor", &json!(false), &mut ctx).notes.iter().any(|n| n == NO_COMPOSITOR_ON));
+
+        // Single authoritative limiter: NFUA HUD active -> MangoHud & Proton disarmed to 0.
+        let nh = file_keys_for_target("fps_cap", &json!(141), "nfuahud", &BTreeMap::new(), FrameLimiter::NfuaHud);
+        let mh_off = file_keys_for_target("fps_cap", &json!(141), "mangohud", &BTreeMap::new(), FrameLimiter::NfuaHud);
+        let pr_off = file_keys_for_target("fps_cap", &json!(141), "proton", &BTreeMap::new(), FrameLimiter::NfuaHud);
+        assert_eq!(nh.get("fps_limit"), Some(&Some("141".to_string())));
+        assert_eq!(mh_off.get("fps_limit"), Some(&Some("0".to_string())));
+        assert_eq!(pr_off.get("DXVK_FRAME_RATE"), Some(&Some("0".to_string())));
+        assert_eq!(pr_off.get("VKD3D_FRAME_RATE"), Some(&Some("0".to_string())));
+        let nh_vs_on = file_keys_for_target("vsync", &json!(true), "nfuahud", &BTreeMap::new(), FrameLimiter::NfuaHud);
+        let nh_vs_off = file_keys_for_target("vsync", &json!(false), "nfuahud", &BTreeMap::new(), FrameLimiter::NfuaHud);
+        assert_eq!(nh_vs_on.get("vsync"), Some(&Some("on".to_string())));
+        assert_eq!(nh_vs_off.get("vsync"), Some(&Some("off".to_string())));
+
+        // Fallback: MangoHud active -> Proton gets 0 (no dual-limiter beat stutter).
+        let mh = file_keys_for_target("fps_cap", &json!(157), "mangohud", &BTreeMap::new(), FrameLimiter::MangoHud);
+        let pr = file_keys_for_target("fps_cap", &json!(157), "proton", &BTreeMap::new(), FrameLimiter::MangoHud);
+        assert_eq!(mh.get("fps_limit"), Some(&Some("157".to_string())));
+        assert_eq!(pr.get("DXVK_FRAME_RATE"), Some(&Some("0".to_string())));
+        assert_eq!(pr.get("VKD3D_FRAME_RATE"), Some(&Some("0".to_string())));
+        // Proton authoritative -> MangoHud gets 0, Proton gets 157.
+        let mh2 = file_keys_for_target("fps_cap", &json!(157), "mangohud", &BTreeMap::new(), FrameLimiter::Proton);
+        let pr2 = file_keys_for_target("fps_cap", &json!(157), "proton", &BTreeMap::new(), FrameLimiter::Proton);
+        assert_eq!(mh2.get("fps_limit"), Some(&Some("0".to_string())));
+        assert_eq!(pr2.get("DXVK_FRAME_RATE"), Some(&Some("157".to_string())));
+        assert_eq!(pr2.get("VKD3D_FRAME_RATE"), Some(&Some("157".to_string())));
+
+        let mut env_unknown = HashMap::new();
+        env_unknown.insert("NFUA_HARNESS".into(), "1".into());
+        env_unknown.insert("NFUA_PRESETS_REFRESH".into(), "0".into());
+        env_unknown.insert("NFUA_PRESETS_VRR".into(), "1".into());
+        let mut ctx2 = Ctx::from_env(env_unknown);
+        assert_eq!(cap_value(&FpsCap::Auto, &mut ctx2), None);
+        assert_eq!(
+            describe_value("fps_cap", &json!("auto"), &mut ctx2),
+            "Hz - 3 cap (refresh rate not known)"
+        );
+    }
+
+    #[test]
+    fn test_apply_and_restore_syncs_nfuahud_config_and_reloads() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::test_locale_guard("en");
+        let dir = chaos_dir("nfuahud-sync");
+        let bin_dir = dir.join("bin");
+        let cfg_home = dir.join("cfg");
+        let state_home = dir.join("state");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(cfg_home.join("nfua/hud")).unwrap();
+        fs::create_dir_all(&state_home).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let hud_conf = cfg_home.join("nfua/hud/config.conf");
+        fs::write(
+            &hud_conf,
+            "# NFUA HUD config\npreset=minimalist\nfps_limit=0\nhud_visible=1\nvsync=off\n",
+        )
+        .unwrap();
+
+        let reload_log = dir.join("reload.log");
+        let fake_ctl = bin_dir.join("nfua-hud-ctl");
+        fs::write(
+            &fake_ctl,
+            format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", reload_log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NFUA_HARNESS".into(), "1".into());
+        env_map.insert("NFUA_PRESETS_FENCE".into(), dir.to_string_lossy().to_string());
+        env_map.insert("HOME".into(), home_dir.to_string_lossy().to_string());
+        env_map.insert("XDG_CONFIG_HOME".into(), cfg_home.to_string_lossy().to_string());
+        env_map.insert("XDG_STATE_HOME".into(), state_home.to_string_lossy().to_string());
+        env_map.insert("PATH".into(), bin_dir.to_string_lossy().to_string());
+        env_map.insert("NFUA_PRESETS_REFRESH".into(), "144".into());
+        env_map.insert("NFUA_PRESETS_VRR".into(), "0".into());
+
+        // Set thread/process env for read_state/write_state paths inside fence.
+        let prev_state = std::env::var("XDG_STATE_HOME").ok();
+        let prev_cfg = std::env::var("XDG_CONFIG_HOME").ok();
+        let prev_home = std::env::var("HOME").ok();
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", &state_home);
+            std::env::set_var("XDG_CONFIG_HOME", &cfg_home);
+            std::env::set_var("HOME", &home_dir);
+        }
+
+        let mut ctx = Ctx::from_env(env_map);
+        let defs = default_presets();
+
+        // 1. Apply Max smoothness (144 Hz -> 141 FPS, V-Sync On).
+        let res = apply_preset(&defs[1], &mut ctx, &defs, false);
+        assert_eq!(res["ok"], json!(true), "apply failed: {res}");
+        let txt = fs::read_to_string(&hud_conf).unwrap();
+        assert!(txt.contains("fps_limit=141\n"), "hud conf:\n{txt}");
+        assert!(txt.contains("vsync=on\n"), "hud conf:\n{txt}");
+        assert!(txt.contains("preset=minimalist\n"), "other hud keys preserved:\n{txt}");
+        assert!(txt.contains("hud_visible=1\n"), "other hud keys preserved:\n{txt}");
+        assert!(!cfg_home.join("MangoHud/MangoHud.conf").exists(), "should not create stray MangoHud.conf");
+        let log1 = fs::read_to_string(&reload_log).unwrap_or_default();
+        assert_eq!(log1.lines().filter(|l| *l == "reload").count(), 1, "reload log: {log1:?}");
+
+        // 2. Apply Max FPS (Uncapped 0, V-Sync Off).
+        let res2 = apply_preset(&defs[0], &mut ctx, &defs, false);
+        assert_eq!(res2["ok"], json!(true), "max-fps failed: {res2}");
+        let txt2 = fs::read_to_string(&hud_conf).unwrap();
+        assert!(txt2.contains("fps_limit=0\n"), "hud conf:\n{txt2}");
+        assert!(txt2.contains("vsync=off\n"), "hud conf:\n{txt2}");
+
+        // 3. Re-apply Max smoothness, then Restore (3 · Normal) -> restores original 0 & off.
+        let _ = apply_preset(&defs[1], &mut ctx, &defs, false);
+        let res3 = apply_preset(&defs[2], &mut ctx, &defs, false);
+        assert_eq!(res3["ok"], json!(true), "restore failed: {res3}");
+        let txt3 = fs::read_to_string(&hud_conf).unwrap();
+        assert!(txt3.contains("fps_limit=0\n"), "restored fps_limit:\n{txt3}");
+        assert!(txt3.contains("vsync=off\n"), "restored vsync:\n{txt3}");
+        assert!(txt3.contains("preset=minimalist\n"), "other keys intact:\n{txt3}");
+
+        unsafe {
+            match prev_state {
+                Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+            match prev_cfg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_restore_snapshot_is_persisted_before_levers_apply() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = chaos_dir("snap-order");
+        let bin_dir = dir.join("bin");
+        let cfg_home = dir.join("cfg");
+        let state_home = dir.join("state");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cfg_home).unwrap();
+        fs::create_dir_all(&state_home).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let state_file = state_home.join("nfua/presets/state.json");
+        let observed = dir.join("observed_state.json");
+        let fake_power = bin_dir.join("nfua-power");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--plan\" ] && [ -z \"$2\" ]; then\n\
+               echo '{{\"active\":\"balanced\",\"offered\":[\"balanced\",\"power-saver\",\"performance\",\"max-performance\"]}}'\n\
+               exit 0\n\
+             fi\n\
+             /bin/cp {:?} {:?}\n\
+             exit 0\n",
+            state_file, observed
+        );
+        fs::write(&fake_power, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_power, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Write a pre-existing MangoHud.conf so snapshot.files captures its original fps_limit.
+        let mh = cfg_home.join("MangoHud/MangoHud.conf");
+        fs::create_dir_all(mh.parent().unwrap()).unwrap();
+        fs::write(&mh, "fps_limit=60\n").unwrap();
+
+        let prev_state = env::var_os("XDG_STATE_HOME");
+        env::set_var("XDG_STATE_HOME", &state_home);
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NFUA_HARNESS".into(), "1".into());
+        env_map.insert("NFUA_PRESETS_FENCE".into(), dir.to_string_lossy().into_owned());
+        env_map.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
+        env_map.insert("XDG_CONFIG_HOME".into(), cfg_home.to_string_lossy().into_owned());
+        env_map.insert("XDG_STATE_HOME".into(), state_home.to_string_lossy().into_owned());
+        env_map.insert("PATH".into(), format!("{}:/bin:/usr/bin", bin_dir.display()));
+        let mut ctx = Ctx::from_env(env_map);
+
+        let defs = default_presets();
+        let res = apply_preset(&defs[0], &mut ctx, &defs, false);
+        match prev_state {
+            Some(v) => env::set_var("XDG_STATE_HOME", v),
+            None => env::remove_var("XDG_STATE_HOME"),
+        }
+
+        assert_eq!(res["ok"], json!(true), "apply failed: {res}");
+        let seen_raw = fs::read_to_string(&observed)
+            .expect("nfua-power must see state.json already on disk before running");
+        let seen: Value = serde_json::from_str(&seen_raw).unwrap();
+        assert_eq!(
+            seen["snapshot"]["commands"]["power_plan"],
+            json!("balanced"),
+            "snapshot.commands must be saved BEFORE set_command runs: {seen}"
+        );
+        assert_eq!(
+            seen["snapshot"]["files"][mh.to_string_lossy().as_ref()]["keys"]["fps_limit"],
+            json!("60"),
+            "snapshot.files must be saved BEFORE levers run: {seen}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_summary_names_every_step() {
+        let _g = crate::test_locale_guard("en");
+        let res = json!({"ok": false, "steps": [
+            {"title": "Frame cap", "text": "157 FPS (refresh rate - 3)", "ok": true},
+            {"title": "V-Sync", "text": "on", "ok": true},
+            {"title": "Power plan", "text": "High performance", "ok": false},
+            {"title": "Compositor", "text": "off", "ok": null},
+        ]});
+        assert_eq!(
+            apply_summary(&res),
+            "Frame cap 157 FPS (refresh rate - 3) · V-Sync on · failed: Power plan High performance · skipped: Compositor off"
+        );
+        assert_eq!(apply_summary(&json!({"refused": "a game is running"})), "Not applied: a game is running");
+        assert_eq!(apply_summary(&json!({"steps": []})), "Applied (no changes)");
+    }
+
+    #[test]
+    fn test_automation_gate_blocks_agent_env() {
         let mut m = HashMap::new();
         assert!(gate(Some(&m)).is_none());
         m.insert("CLAUDECODE".into(), "1".into());
@@ -3721,6 +4694,7 @@ mod tests {
 
     #[test]
     fn test_parse_gpu_info_json_and_harness_guard() {
+        let _g = crate::test_locale_guard("en");
         let info = parse_gpu_info_json(
             r#"{"limits":{"current":240.0,"min":100,"max":285.4,"default":285}}"#,
         )
@@ -3737,9 +4711,9 @@ mod tests {
         assert!(gpu_conn(&ctx).is_none());
 
         // Automation gate refuses gpu_set.
-        let mut env_claude = HashMap::new();
-        env_claude.insert("CLAUDECODE".into(), "1".into());
-        let mut ctx2 = Ctx::from_env(env_claude);
+        let mut env_agent = HashMap::new();
+        env_agent.insert("CLAUDECODE".into(), "1".into());
+        let mut ctx2 = Ctx::from_env(env_agent);
         let (ok, msg) = gpu_set(&mut ctx2, 240);
         assert!(!ok);
         assert!(msg.contains("GPU power limit:"));
@@ -3792,5 +4766,359 @@ mod tests {
         let found = find_preset(&ok, "ТИША").expect("upper-case Cyrillic finds the preset");
         assert_eq!(found.name, "Тиша");
         assert!(find_preset(&ok, "гРА").is_some());
+    }
+
+    #[test]
+    fn test_has_nvidia_respects_rtd3_runtime_status() {
+        let dir = std::env::temp_dir().join(format!("nfua-presets-rtd3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dev = dir.join("sys/class/drm/card1/device");
+        fs::create_dir_all(dev.join("power")).unwrap();
+        let drv_target = dir.join("sys/bus/pci/drivers/nvidia");
+        fs::create_dir_all(&drv_target).unwrap();
+        std::os::unix::fs::symlink(&drv_target, dev.join("driver")).unwrap();
+        fs::write(dev.join("power/runtime_status"), "suspended\n").unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NFUA_GPU_ROOT".into(), dir.to_string_lossy().into_owned());
+        let mut ctx = Ctx::from_env(env_map);
+        assert!(!ctx.has_nvidia_read(), "suspended dGPU must be skipped");
+        assert!(!ctx.has_nvidia(), "has_nvidia must not treat suspended GPU as active");
+        assert!(gpu_info(&mut ctx).is_none());
+
+        fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+        ctx.has_nvidia_cache = None;
+        ctx.gpu_info_cache = None;
+        assert!(ctx.has_nvidia_read());
+        assert!(ctx.has_nvidia());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- polish: state lock, sessions, null-skip, Normal, migration, HUD path, symlinks ----
+
+    /// Serializes tests that point `XDG_STATE_HOME` / `XDG_CONFIG_HOME` / `HOME` at a private
+    /// dir (process-wide env), so they never see each other's `state.json`.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct PrivateEnv {
+        _g: std::sync::MutexGuard<'static, ()>,
+        dir: PathBuf,
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl PrivateEnv {
+        /// Private XDG dirs under `/var/tmp` (not tmpfs `/tmp`), process env pointed at them.
+        fn new(tag: &str) -> Self {
+            let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = PathBuf::from("/var/tmp").join(format!("nfua-presets-polish-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            for sub in ["bin", "cfg", "state", "home"] {
+                fs::create_dir_all(dir.join(sub)).expect("private dir");
+            }
+            let mut prev = Vec::new();
+            for (k, sub) in [("XDG_STATE_HOME", "state"), ("XDG_CONFIG_HOME", "cfg"), ("HOME", "home")] {
+                prev.push((k, env::var_os(k)));
+                env::set_var(k, dir.join(sub));
+            }
+            Self { _g: g, dir, prev }
+        }
+
+        fn ctx(&self, extra: &[(&str, String)]) -> Ctx {
+            let mut m = HashMap::new();
+            m.insert("NFUA_HARNESS".into(), "1".into());
+            m.insert("NFUA_PRESETS_FENCE".into(), self.dir.to_string_lossy().into_owned());
+            m.insert("HOME".into(), self.dir.join("home").to_string_lossy().into_owned());
+            m.insert("XDG_CONFIG_HOME".into(), self.dir.join("cfg").to_string_lossy().into_owned());
+            m.insert("XDG_STATE_HOME".into(), self.dir.join("state").to_string_lossy().into_owned());
+            m.insert("PATH".into(), format!("{}:/bin:/usr/bin", self.dir.join("bin").display()));
+            m.insert("NFUA_PRESETS_REFRESH".into(), "144".into());
+            m.insert("NFUA_PRESETS_VRR".into(), "0".into());
+            for (k, v) in extra {
+                m.insert((*k).to_string(), v.clone());
+            }
+            Ctx::from_env(m)
+        }
+
+        fn script(&self, name: &str, body: &str) {
+            let p = self.dir.join("bin").join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    impl Drop for PrivateEnv {
+        fn drop(&mut self) {
+            for (k, v) in self.prev.drain(..) {
+                match v {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn test_null_old_value_skips_lever_and_never_applies_it() {
+        let pe = PrivateEnv::new("nullskip");
+        let log = pe.dir.join("power.log");
+        // Offers the plan but cannot say which one is active: the old value reads as null.
+        pe.script(
+            "nfua-power",
+            &format!(
+                "echo \"$@\" >> {:?}\nif [ -z \"$2\" ]; then echo '{{\"offered\":[\"balanced\",\"max-performance\"]}}'; fi\nexit 0\n",
+                log
+            ),
+        );
+        let mut ctx = pe.ctx(&[]);
+        let defs = default_presets();
+        let res = apply_preset(&defs[0], &mut ctx, &defs, false);
+        let step = res["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["setting"] == "power_plan")
+            .cloned()
+            .expect("power_plan step");
+        assert_eq!(step["ok"], Value::Null, "skipped, not applied: {step}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!calls.contains("max-performance"), "lever must not run: {calls:?}");
+        let st = read_state();
+        assert!(st["snapshot"]["commands"].get("power_plan").is_none(), "{st:?}");
+    }
+
+    fn write_hud(pe: &PrivateEnv, txt: &str) -> PathBuf {
+        let hud = pe.dir.join("cfg/nfua/hud/config.conf");
+        fs::create_dir_all(hud.parent().unwrap()).unwrap();
+        fs::write(&hud, txt).unwrap();
+        hud
+    }
+
+    #[test]
+    fn test_normal_without_snapshot_keeps_users_own_hud_cap() {
+        let pe = PrivateEnv::new("normal-nosnap");
+        let hud = write_hud(&pe, "fps_limit=90\nvsync=on\n");
+        let mut ctx = pe.ctx(&[]);
+        let defs = default_presets();
+        let res = apply_preset(&defs[2], &mut ctx, &defs, false);
+        assert_eq!(fs::read_to_string(&hud).unwrap(), "fps_limit=90\nvsync=on\n", "{res}");
+
+        // A non-Normal preset set the cap but its snapshot was lost: only the cap is reset.
+        let mut st = Map::new();
+        st.insert("active".into(), json!("max-fps"));
+        st.insert("active_settings".into(), json!({"fps_cap": 0}));
+        write_state(st, None).unwrap();
+        let _ = apply_preset(&defs[2], &mut ctx, &defs, false);
+        let txt = fs::read_to_string(&hud).unwrap();
+        assert!(txt.contains("fps_limit=0\n"), "{txt}");
+        assert!(txt.contains("vsync=on\n"), "V-Sync was never set by the preset: {txt}");
+
+        // Normal already active: nothing is touched again.
+        fs::write(&hud, "fps_limit=75\nvsync=off\n").unwrap();
+        let _ = apply_preset(&defs[2], &mut ctx, &defs, false);
+        assert_eq!(fs::read_to_string(&hud).unwrap(), "fps_limit=75\nvsync=off\n");
+    }
+
+    #[test]
+    fn test_sessions_pruned_on_reboot_or_recycled_pid() {
+        let root = PathBuf::from("/var/tmp").join(format!("nfua-presets-polish-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sys/kernel/random")).unwrap();
+        fs::write(root.join("sys/kernel/random/boot_id"), "boot-b\n").unwrap();
+        fs::create_dir_all(root.join("4242")).unwrap();
+        let stat = "4242 (my game (x)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777000 9 9\n";
+        fs::write(root.join("4242/stat"), stat).unwrap();
+        let r = root.to_string_lossy().into_owned();
+        assert_eq!(proc_start_time(4242, &r), Some(777_000));
+        assert_eq!(current_boot_id(&r).as_deref(), Some("boot-b"));
+
+        let mut st = Map::new();
+        st.insert(
+            "active_sessions".into(),
+            json!({
+                "ok": {"pid": 4242, "start_time": 777_000, "boot_id": "boot-b"},
+                "old-boot": {"pid": 4242, "start_time": 777_000, "boot_id": "boot-a"},
+                "recycled": {"pid": 4242, "start_time": 5, "boot_id": "boot-b"},
+                "legacy": {"pid": 4242},
+                "gone": {"pid": 999_999_999},
+            }),
+        );
+        let (live, changed) = prune_dead_sessions(&st, &r);
+        assert!(changed);
+        let mut keys: Vec<&str> = live.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["legacy", "ok"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_acquire_session_records_start_time_and_boot_id() {
+        let _pe = PrivateEnv::new("acquire");
+        let me = std::process::id() as i64;
+        let sessions = acquire_session("g1", me, Some("max-fps"), "/proc").expect("acquire");
+        let rec = &sessions["g1"];
+        assert_eq!(rec["start_time"].as_u64(), proc_start_time(me, "/proc"));
+        assert_eq!(rec["boot_id"].as_str().map(String::from), current_boot_id("/proc"));
+        assert!(session_alive(rec, "/proc"));
+        let left = release_session("g1", "/proc").expect("release");
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn test_state_lock_contention_times_out_then_frees() {
+        let pe = PrivateEnv::new("lock");
+        let held = lock_state(None, Duration::from_secs(1)).expect("first lock");
+        assert!(state_lock_busy());
+        let t0 = Instant::now();
+        let second = flock_with_timeout(&state_lock_path(), Duration::from_millis(150));
+        assert!(second.is_err(), "second writer must wait, then give up");
+        assert!(t0.elapsed() >= Duration::from_millis(150) && t0.elapsed() < Duration::from_secs(3));
+        // An apply while the lock is held is refused cleanly instead of racing.
+        let mut ctx = pe.ctx(&[]);
+        let defs = default_presets();
+        let mut short = defs.clone();
+        short.truncate(3);
+        drop(held);
+        assert!(!state_lock_busy());
+        let res = apply_preset(&short[1], &mut ctx, &short, false);
+        assert_eq!(res["ok"], json!(true), "{res}");
+    }
+
+    #[test]
+    fn test_corrupt_state_is_set_aside_and_apply_refused() {
+        let pe = PrivateEnv::new("corrupt");
+        let sp = state_path();
+        fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        fs::write(&sp, "{\"snapshot\": {\"commands\": ").unwrap();
+        let mut ctx = pe.ctx(&[]);
+        let defs = default_presets();
+        let res = apply_preset(&defs[0], &mut ctx, &defs, false);
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert!(res["refused"].as_str().unwrap().contains("state.json.broken"), "{res}");
+        assert!(!sp.exists(), "damaged file moved away");
+        assert_eq!(fs::read_to_string(broken_state_path()).unwrap(), "{\"snapshot\": {\"commands\": ");
+        // The next apply starts from a clean state.
+        let res2 = apply_preset(&defs[1], &mut ctx, &defs, false);
+        assert_eq!(res2["ok"], json!(true), "{res2}");
+    }
+
+    #[test]
+    fn test_legacy_gamemode_cleared_only_on_untouched_builtins() {
+        let mut data = Map::new();
+        let mut items = default_presets();
+        items[0].settings.gamemode = Some(true);
+        items[1].settings.gamemode = Some(true);
+        items[1].settings.vsync = Some(false); // user changed Max smoothness: keep their Game Mode
+        assert!(!migrate_legacy_gamemode(&data, &mut items), "no marker: user's own choice");
+        assert_eq!(items[0].settings.gamemode, Some(true));
+        data.insert(LEGACY_GAMEMODE_MARKER.into(), json!(true));
+        assert!(migrate_legacy_gamemode(&data, &mut items));
+        assert_eq!(items[0].settings, default_presets()[0].settings);
+        assert_eq!(items[1].settings.gamemode, Some(true));
+    }
+
+    #[test]
+    fn test_load_presets_clears_legacy_gamemode_from_file() {
+        let pe = PrivateEnv::new("legacy-file");
+        let cfg = pe.dir.join("cfg/nfua/presets/settings.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let mut arr: Vec<Value> = default_presets().iter().map(Preset::to_json).collect();
+        arr[0]["settings"]["gamemode"] = json!(true);
+        arr[1]["settings"]["gamemode"] = json!(true);
+        fs::write(&cfg, json!({"presets": arr, LEGACY_GAMEMODE_MARKER: true}).to_string()).unwrap();
+        let (items, err) = load_presets();
+        assert!(err.is_none(), "{err:?}");
+        let mf = items.iter().find(|p| p.id == "max-fps").unwrap();
+        let sm = items.iter().find(|p| p.id == "smooth").unwrap();
+        assert_eq!(mf.settings.gamemode, None);
+        assert_eq!(sm.settings.gamemode, None);
+    }
+
+    #[test]
+    fn test_nfua_hud_config_env_is_respected() {
+        let mut m = HashMap::new();
+        m.insert("HOME".to_string(), "/home/x".to_string());
+        let ctx = Ctx::from_env(m.clone());
+        assert_eq!(ctx.nfuahud_file(), PathBuf::from("/home/x/.config/nfua/hud/config.conf"));
+        m.insert("NFUA_HUD_CONFIG".into(), " /srv/hud/custom.conf ".into());
+        let ctx = Ctx::from_env(m.clone());
+        assert_eq!(ctx.nfuahud_file(), PathBuf::from("/srv/hud/custom.conf"));
+        m.insert("NFUA_HUD_CONFIG".into(), "  ".into());
+        assert_eq!(Ctx::from_env(m).nfuahud_file(), PathBuf::from("/home/x/.config/nfua/hud/config.conf"));
+    }
+
+    #[test]
+    fn test_kv_update_keeps_symlinked_config_a_symlink() {
+        let dir = PathBuf::from("/var/tmp").join(format!("nfua-presets-polish-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        fs::create_dir_all(dir.join("cfg/MangoHud")).unwrap();
+        let real = dir.join("dotfiles/MangoHud.conf");
+        fs::write(&real, "fps_limit=60\nlegacy_layout=0\n").unwrap();
+        let link = dir.join("cfg/MangoHud/MangoHud.conf");
+        std::os::unix::fs::symlink("../../dotfiles/MangoHud.conf", &link).unwrap();
+        let mut ch = BTreeMap::new();
+        ch.insert("fps_limit".to_string(), Some("141".to_string()));
+        assert!(kv_update(&link, "env", &ch, None).expect("update"));
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a symlink");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "fps_limit=141\nlegacy_layout=0\n");
+        let leftovers: Vec<_> = fs::read_dir(dir.join("dotfiles")).unwrap().flatten().collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hud_lock_times_out_instead_of_hanging() {
+        let pe = PrivateEnv::new("hudlock");
+        let hud = write_hud(&pe, "fps_limit=0\n");
+        let lock = hud.parent().unwrap().join(".config.conf.lock");
+        let _held = flock_with_timeout(&lock, Duration::from_secs(1)).unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert("fps_limit".to_string(), Some("141".to_string()));
+        let mut m = HashMap::new();
+        m.insert("NFUA_HARNESS".to_string(), "1".to_string());
+        m.insert("NFUA_PRESETS_FENCE".to_string(), pe.dir.to_string_lossy().into_owned());
+        let t0 = Instant::now();
+        assert!(update_target_file(&hud, "env", "nfuahud", &keys, Some(&m)).is_err());
+        assert!(t0.elapsed() < HUD_LOCK_TIMEOUT + Duration::from_secs(2));
+        assert_eq!(fs::read_to_string(&hud).unwrap(), "fps_limit=0\n");
+    }
+
+    #[test]
+    fn test_output_with_timeout_kills_hung_helper() {
+        let t0 = Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]).stdin(Stdio::null());
+        let err = output_with_timeout(&mut cmd, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+        let mut ok = Command::new("/bin/echo");
+        ok.arg("hi");
+        let out = output_with_timeout(&mut ok, Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
+    }
+
+    #[test]
+    fn test_recover_prunes_dead_sessions_without_snapshot() {
+        let pe = PrivateEnv::new("recover-prune");
+        let mut st = Map::new();
+        st.insert("active_sessions".into(), json!({"g": {"pid": 999_999_999}}));
+        write_state(st, None).unwrap();
+        let mut ctx = pe.ctx(&[]);
+        let res = recover(&mut ctx, &default_presets());
+        assert_eq!(res["pruned"], json!(true), "{res}");
+        let after = read_state();
+        assert!(after["active_sessions"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_validation_errors_are_ukrainian_in_uk() {
+        let _g = crate::test_locale_guard("uk");
+        let mut items = default_presets();
+        items[1].name = items[0].name.clone();
+        let e = check_presets(&items).unwrap_err();
+        assert_eq!(e, "два набори мають назву «Max FPS»");
+        let e = check_presets(&items[..1]).unwrap_err();
+        assert_eq!(e, "від 2 до 6 наборів");
     }
 }

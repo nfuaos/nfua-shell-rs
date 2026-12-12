@@ -1,0 +1,12 @@
+[package]
+name = "nfua-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared NFUA OS UI kit: Modern (Titanium Neon) palette, rounded widgets and popup shape helpers"
+
+[dependencies]
+nfua-common-rs = { path = "../nfua-common-rs" }
+serde_json.workspace = true
+x11rb.workspace = true

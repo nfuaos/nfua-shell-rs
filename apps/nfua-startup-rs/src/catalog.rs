@@ -599,6 +599,83 @@ fn parse_str_list(obj: &serde_json::Map<String, Value>, key: &str, iid: &str) ->
     Ok(Some(out))
 }
 
+fn is_plain_file_name(s: &str, ext: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+        && !s.chars().any(char::is_control)
+        && s.ends_with(ext)
+        && s.len() > ext.len()
+}
+
+fn is_dropin_dir_name(s: &str) -> bool {
+    let Some(stem) = s.strip_suffix(".d") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem != "."
+        && stem != ".."
+        && !stem.starts_with('.')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':'))
+}
+
+fn strip_config_template_prefix(f: &str) -> Option<&str> {
+    f.strip_prefix("{config}/")
+        .or_else(|| f.strip_prefix("{home}/.config/"))
+}
+
+/// Restrict user `catalog.json` paths to `{config}/autostart/*.desktop` (or `{home}/.config/...`)
+/// and `{config}/systemd/user/<unit>.d/*.conf` drop-ins.
+pub fn validate_user_catalog_file(kind: ItemKind, f: &str) -> Result<(), String> {
+    if f.is_empty()
+        || f.contains('\0')
+        || f.contains('\\')
+        || Path::new(f)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+    {
+        return Err("file must not be empty or contain '..' or '\\'".into());
+    }
+    let Some(rel) = strip_config_template_prefix(f) else {
+        return Err(
+            "user entry file must be inside {config}/autostart/*.desktop or {config}/systemd/user/*.d/*.conf"
+                .into(),
+        );
+    };
+    match kind {
+        ItemKind::Xdg | ItemKind::XdgGen | ItemKind::KeptOff => {
+            let Some(fname) = rel.strip_prefix("autostart/") else {
+                return Err("user autostart entry file must be {config}/autostart/<name>.desktop".into());
+            };
+            if !is_plain_file_name(fname, ".desktop") {
+                return Err("user autostart entry file must be a direct *.desktop file in {config}/autostart/".into());
+            }
+            Ok(())
+        }
+        ItemKind::DropIn => {
+            let Some(rest) = rel.strip_prefix("systemd/user/") else {
+                return Err("user drop-in file must be {config}/systemd/user/<unit>.d/<name>.conf".into());
+            };
+            let Some((dir, fname)) = rest.split_once('/') else {
+                return Err("user drop-in file must be {config}/systemd/user/<unit>.d/<name>.conf".into());
+            };
+            if !is_dropin_dir_name(dir) || !is_plain_file_name(fname, ".conf") {
+                return Err("user drop-in file must match {config}/systemd/user/<unit>.d/<name>.conf".into());
+            }
+            Ok(())
+        }
+        ItemKind::UserUnit | ItemKind::SystemUnit => {
+            Err("unit entries cannot specify a file path".into())
+        }
+    }
+}
+
 fn parse_user_item(v: &Value, taken: &HashSet<String>) -> Result<CatalogItem, String> {
     let Some(obj) = v.as_object() else {
         return Err("not an object".into());
@@ -627,12 +704,16 @@ fn parse_user_item(v: &Value, taken: &HashSet<String>) -> Result<CatalogItem, St
     {
         return Err(format!("{iid}: file missing"));
     }
-    // A `..` step in a user entry's file would let a typo (or a pasted catalog) point a
-    // `Hidden=true` write outside the folder it names.
+    // Restrict user catalog entries strictly to ~/.config/autostart/*.desktop and user systemd
+    // drop-ins (~/.config/systemd/user/*.d/*.conf) so pasted or tampered catalogs cannot target
+    // arbitrary files outside autostart or user systemd drop-ins.
     if let Some(f) = obj.get("file").and_then(|x| x.as_str()) {
-        if f.is_empty() || f.contains('\0') || Path::new(f).components().any(|c| c == std::path::Component::ParentDir) {
-            return Err(format!("{iid}: file must not be empty or contain '..'"));
+        if let Err(why) = validate_user_catalog_file(kind, f) {
+            return Err(format!("{iid}: {why}"));
         }
+    }
+    if obj.get("file").is_some_and(|v| !v.is_string() && !v.is_null()) {
+        return Err(format!("{iid}: file must be a string"));
     }
     if let Some(u) = obj.get("unit").and_then(|x| x.as_str()) {
         if u.is_empty() || u.contains('/') || u.contains('\0') {
@@ -879,8 +960,13 @@ mod tests {
     fn user_items_are_validated() {
         let body = br#"{"items": [
             {"id": "ok", "kind": "xdg", "name": "Ok", "group": "Other", "file": "{config}/autostart/ok.desktop"},
+            {"id": "ok_dropin", "kind": "dropin", "name": "Drop", "group": "Other", "file": "{config}/systemd/user/demo.service.d/override.conf"},
             {"id": "ok", "kind": "xdg", "name": "Dup", "group": "Other", "file": "{config}/autostart/dup.desktop"},
             {"id": "trav", "kind": "xdg", "name": "T", "group": "Other", "file": "{config}/autostart/../../.profile"},
+            {"id": "etcfile", "kind": "xdg", "name": "E", "group": "Other", "file": "/etc/passwd"},
+            {"id": "bashrc", "kind": "xdg", "name": "B", "group": "Other", "file": "{home}/.bashrc"},
+            {"id": "badext", "kind": "xdg", "name": "X2", "group": "Other", "file": "{config}/autostart/evil.sh"},
+            {"id": "badunitfile", "kind": "dropin", "name": "D2", "group": "Other", "file": "{config}/systemd/user/demo.service"},
             {"id": "unit", "kind": "user-unit", "name": "U", "group": "Other", "unit": "../evil.service"},
             {"id": "other:x", "kind": "xdg", "name": "X", "group": "Other", "file": "a"},
             {"id": "q", "kind": "xdg", "name": "Q", "group": "Other", "file": "a", "quit": [1, 2]},
@@ -889,7 +975,7 @@ mod tests {
             {"id": "", "kind": "xdg"}
         ]}"#;
         let cat = load_with("validate", body);
-        assert_eq!(cat.user_ids, vec!["ok".to_string()]);
-        assert_eq!(cat.errors.len(), 8, "{:?}", cat.errors);
+        assert_eq!(cat.user_ids, vec!["ok".to_string(), "ok_dropin".to_string()]);
+        assert_eq!(cat.errors.len(), 12, "{:?}", cat.errors);
     }
 }

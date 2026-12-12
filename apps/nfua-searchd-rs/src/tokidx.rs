@@ -39,6 +39,8 @@ pub struct TokenIndex {
     delta: BTreeMap<Box<str>, Vec<u32>>,
     /// Tokens in `delta` that are not also in the base (keeps `len()` O(1)).
     delta_new: usize,
+    /// IDs held across all `delta` lists (keeps [`fast_heap_bytes`](Self::fast_heap_bytes) O(1)).
+    delta_ids: usize,
     bulk: Option<Bulk>,
     max_ids: usize,
     max_vocab: usize,
@@ -296,18 +298,21 @@ impl TokenIndex {
         if let Some(list) = self.delta.get_mut(tok) {
             if base_n + list.len() < max_ids && list.last().copied() != Some(eid) {
                 list.push(eid);
+                self.delta_ids += 1;
             }
             return;
         }
         if base_i.is_some() {
             if base_n < max_ids {
                 self.delta.insert(tok.into(), vec![eid]);
+                self.delta_ids += 1;
             }
             return;
         }
         if self.len() < self.max_vocab {
             self.delta.insert(tok.into(), vec![eid]);
             self.delta_new += 1;
+            self.delta_ids += 1;
         }
     }
 
@@ -397,6 +402,7 @@ impl TokenIndex {
         let old_post = std::mem::take(&mut self.post);
         let delta = std::mem::take(&mut self.delta);
         self.delta_new = 0;
+        self.delta_ids = 0;
         let old_n = old_tok_off.len().saturating_sub(1);
         let old_tok = |i: usize| -> &str {
             old_text
@@ -487,6 +493,26 @@ impl TokenIndex {
         for v in self.delta.values_mut() {
             v.shrink_to_fit();
         }
+    }
+
+    /// O(1) heap estimate for budget checks on every insert (no walk over the vocabulary).
+    pub fn fast_heap_bytes(&self) -> usize {
+        let base = self.tok_text.capacity()
+            + (self.tok_off.capacity() + self.post_off.capacity()) * 4
+            + self.post.capacity();
+        // Per delta token: B-tree slot + boxed key + Vec header (~80 bytes), plus 4 per ID.
+        let delta = self.delta.len() * 80 + self.delta_ids * 4;
+        let bulk = self
+            .bulk
+            .as_ref()
+            .map(|b| {
+                // Hash slot + boxed key (~40 bytes per token, keys average well below 16 bytes).
+                b.vocab.capacity() * 40
+                    + (b.base_cnt.capacity() + b.cnt.capacity() + b.last.capacity()) * 4
+                    + b.pairs.capacity() * 8
+            })
+            .unwrap_or(0);
+        base + delta + bulk
     }
 
     /// Heap bytes held (array capacities + an estimate for the small live delta).

@@ -131,6 +131,12 @@ fn parse_hm(text: &str, default_min: i32) -> i32 {
 }
 
 fn local_now_epoch_and_minutes() -> (i64, i32) {
+    let (epoch, mins, _, _) = local_now_details();
+    (epoch, mins)
+}
+
+/// Returns `(epoch_secs, local_minutes_since_midnight, day_of_year_1_to_366, tz_offset_minutes)`.
+fn local_now_details() -> (i64, i32, i32, i32) {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -141,7 +147,149 @@ fn local_now_epoch_and_minutes() -> (i64, i32) {
         libc::localtime_r(&epoch, &mut tm);
     }
     let mins = tm.tm_hour * 60 + tm.tm_min;
-    (epoch, mins)
+    let day_of_year = (tm.tm_yday + 1).clamp(1, 366);
+    let tz_offset_min = (tm.tm_gmtoff / 60) as i32;
+    (epoch, mins, day_of_year, tz_offset_min)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolarWindow {
+    /// Normal solar day with local sunrise and sunset minutes in `0..1440`.
+    Times { sunrise_min: i32, sunset_min: i32 },
+    /// Midnight sun: sun stays above the horizon all day (night light OFF).
+    PolarDay,
+    /// Polar night: sun stays below the horizon all day (night light ON).
+    PolarNight,
+}
+
+fn valid_coords(lat: Option<f64>, lon: Option<f64>) -> Option<(f64, f64)> {
+    let (la, lo) = (lat?, lon?);
+    if !la.is_finite() || !lo.is_finite() {
+        return None;
+    }
+    if !(-90.0..=90.0).contains(&la) || !(-180.0..=180.0).contains(&lo) {
+        return None;
+    }
+    if la == 0.0 && lo == 0.0 {
+        return None;
+    }
+    Some((la, lo))
+}
+
+/// Compute local solar sunrise and sunset minutes using the NOAA solar declination and
+/// hour-angle equations (90.833° zenith for standard refraction + solar radius).
+fn solar_sunrise_sunset(
+    lat_deg: f64,
+    lon_deg: f64,
+    day_of_year: i32,
+    tz_offset_min: i32,
+) -> SolarWindow {
+    use std::f64::consts::PI;
+    let doy = f64::from(day_of_year.clamp(1, 366));
+    let gamma = (2.0 * PI / 365.0) * (doy - 1.0);
+    let eqtime = 229.18
+        * (0.000075
+            + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+    let decl = 0.006918
+        - 0.399912 * gamma.cos()
+        + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.00148 * (3.0 * gamma).sin();
+
+    let lat_rad = lat_deg.to_radians();
+    let zenith_rad = 90.833_f64.to_radians();
+    let denom = lat_rad.cos() * decl.cos();
+    let numer = zenith_rad.cos() - lat_rad.sin() * decl.sin();
+
+    if denom.abs() < 1e-12 {
+        return if numer < 0.0 {
+            SolarWindow::PolarDay
+        } else {
+            SolarWindow::PolarNight
+        };
+    }
+
+    let cos_ha = numer / denom;
+    if cos_ha <= -1.0 {
+        return SolarWindow::PolarDay;
+    }
+    if cos_ha >= 1.0 {
+        return SolarWindow::PolarNight;
+    }
+
+    let ha_deg = cos_ha.acos().to_degrees();
+    let solar_noon_local = 720.0 - 4.0 * lon_deg - eqtime + f64::from(tz_offset_min);
+    let sunrise_min = ((solar_noon_local - 4.0 * ha_deg).round() as i32).rem_euclid(1440);
+    let sunset_min = ((solar_noon_local + 4.0 * ha_deg).round() as i32).rem_euclid(1440);
+    SolarWindow::Times {
+        sunrise_min,
+        sunset_min,
+    }
+}
+
+fn scheduled_at(
+    s: &OsdSettings,
+    epoch: i64,
+    now_min: i32,
+    day_of_year: i32,
+    tz_offset_min: i32,
+) -> (bool, Option<i64>) {
+    if s.nightlight_schedule == "off" {
+        return (false, None);
+    }
+    let day_start = epoch - i64::from(now_min) * 60;
+
+    let (start, end) = if s.nightlight_schedule == "sunset" {
+        if let Some((lat, lon)) = valid_coords(s.nightlight_lat, s.nightlight_lon) {
+            match solar_sunrise_sunset(lat, lon, day_of_year, tz_offset_min) {
+                SolarWindow::PolarDay => return (false, Some(day_start + 86_400)),
+                SolarWindow::PolarNight => return (true, Some(day_start + 86_400)),
+                SolarWindow::Times {
+                    sunrise_min,
+                    sunset_min,
+                } => (sunset_min, sunrise_min),
+            }
+        } else {
+            (
+                parse_hm(&s.nightlight_from, 21 * 60),
+                parse_hm(&s.nightlight_to, 7 * 60),
+            )
+        }
+    } else {
+        (
+            parse_hm(&s.nightlight_from, 21 * 60),
+            parse_hm(&s.nightlight_to, 7 * 60),
+        )
+    };
+
+    if start == end {
+        return (false, None);
+    }
+    let (on, next_min_offset) = if start < end {
+        if now_min >= start && now_min < end {
+            (true, end - now_min)
+        } else if now_min < start {
+            (false, start - now_min)
+        } else {
+            (false, 1440 - now_min + start)
+        }
+    } else {
+        // Overnight window (e.g., 21:00 -> 07:00 or sunset -> sunrise)
+        if now_min >= start {
+            (true, 1440 - now_min + end)
+        } else if now_min < end {
+            (true, end - now_min)
+        } else {
+            (false, start - now_min)
+        }
+    };
+    let next_epoch = day_start + i64::from(now_min + next_min_offset) * 60;
+    (on, Some(next_epoch))
 }
 
 fn format_local_iso(epoch: i64) -> String {
@@ -162,37 +310,8 @@ fn format_local_iso(epoch: i64) -> String {
 
 /// Compute `(scheduled_on, next_change_epoch)` from schedule settings.
 pub fn scheduled(s: &OsdSettings) -> (bool, Option<i64>) {
-    if s.nightlight_schedule == "off" {
-        return (false, None);
-    }
-    let start = parse_hm(&s.nightlight_from, 21 * 60);
-    let end = parse_hm(&s.nightlight_to, 7 * 60);
-    let (epoch, now_min) = local_now_epoch_and_minutes();
-    let day_start = epoch - i64::from(now_min) * 60;
-
-    if start == end {
-        return (false, None);
-    }
-    let (on, next_min_offset) = if start < end {
-        if now_min >= start && now_min < end {
-            (true, end - now_min)
-        } else if now_min < start {
-            (false, start - now_min)
-        } else {
-            (false, 1440 - now_min + start)
-        }
-    } else {
-        // Overnight window (e.g., 21:00 -> 07:00)
-        if now_min >= start {
-            (true, 1440 - now_min + end)
-        } else if now_min < end {
-            (true, end - now_min)
-        } else {
-            (false, start - now_min)
-        }
-    };
-    let next_epoch = day_start + i64::from(now_min + next_min_offset) * 60;
-    (on, Some(next_epoch))
+    let (epoch, now_min, day_of_year, tz_offset_min) = local_now_details();
+    scheduled_at(s, epoch, now_min, day_of_year, tz_offset_min)
 }
 
 pub fn read_state() -> Map<String, Value> {
@@ -697,6 +816,103 @@ mod tests {
         assert_eq!(parse_hm(" 7 : 05 ", 0), 425);
         for bad in ["", "24:00", "12:60", "-1:00", "ab:cd", "12", "1:2:3", "９:00"] {
             assert_eq!(parse_hm(bad, 99), 99, "{bad}");
+        }
+    }
+
+    fn settings_for_sunset(lat: Option<&str>, lon: Option<&str>) -> OsdSettings {
+        let mut map = Map::new();
+        map.insert("nightlight_schedule".into(), json!("sunset"));
+        map.insert("nightlight_from".into(), json!("21:00"));
+        map.insert("nightlight_to".into(), json!("07:00"));
+        if let Some(la) = lat {
+            map.insert("nightlight_lat".into(), json!(la));
+        }
+        if let Some(lo) = lon {
+            map.insert("nightlight_lon".into(), json!(lo));
+        }
+        let eff = wire::key_table().effective(&map);
+        OsdSettings::from_effective(&eff)
+    }
+
+    #[test]
+    fn test_solar_mid_latitude_summer_and_winter() {
+        // Kyiv (50.45 N, 30.52 E)
+        // Summer solstice (day 172, UTC+3 = +180 min): sunrise ~04:46 (286), sunset ~21:13 (1273)
+        let summer = solar_sunrise_sunset(50.45, 30.52, 172, 180);
+        let SolarWindow::Times {
+            sunrise_min: s_rise,
+            sunset_min: s_set,
+        } = summer
+        else {
+            panic!("expected normal summer solar times, got {summer:?}");
+        };
+        assert!((275..=298).contains(&s_rise), "summer sunrise {s_rise}");
+        assert!((1260..=1285).contains(&s_set), "summer sunset {s_set}");
+
+        // Winter solstice (day 355, UTC+2 = +120 min): sunrise ~07:56 (476), sunset ~15:56 (956)
+        let winter = solar_sunrise_sunset(50.45, 30.52, 355, 120);
+        let SolarWindow::Times {
+            sunrise_min: w_rise,
+            sunset_min: w_set,
+        } = winter
+        else {
+            panic!("expected normal winter solar times, got {winter:?}");
+        };
+        assert!((465..=490).contains(&w_rise), "winter sunrise {w_rise}");
+        assert!((945..=970).contains(&w_set), "winter sunset {w_set}");
+        assert!(w_set < s_set - 250, "winter sunset must be hours earlier than summer");
+
+        // Verify scheduled_at uses winter sunset (~15:56) rather than fixed 21:00!
+        let s = settings_for_sunset(Some("50.45"), Some("30.52"));
+        assert_eq!(s.nightlight_lat, Some(50.45));
+        assert_eq!(s.nightlight_lon, Some(30.52));
+        let day_start = 1_700_000_000_i64;
+        // At 17:00 local in winter (1020 min): after sunset (~15:56), before fixed 21:00!
+        let (on_17, next_17) = scheduled_at(&s, day_start + 1020 * 60, 1020, 355, 120);
+        assert!(on_17, "night light must be ON at 17:00 in mid-latitude winter");
+        assert!(next_17.is_some());
+        // At 12:00 local in winter (720 min): daytime -> OFF
+        let (on_12, next_12) = scheduled_at(&s, day_start + 720 * 60, 720, 355, 120);
+        assert!(!on_12, "night light must be OFF at noon in mid-latitude winter");
+        assert_eq!(next_12, Some(day_start + i64::from(w_set) * 60));
+    }
+
+    #[test]
+    fn test_solar_polar_day_and_polar_night() {
+        let day_start = 1_700_000_000_i64;
+        // Svalbard (78.22 N, 15.65 E, UTC+2/+1)
+        assert_eq!(solar_sunrise_sunset(78.22, 15.65, 172, 120), SolarWindow::PolarDay);
+        assert_eq!(solar_sunrise_sunset(78.22, 15.65, 355, 60), SolarWindow::PolarNight);
+        // Exact poles (+90 / -90) must never produce NaN or panic
+        assert_eq!(solar_sunrise_sunset(90.0, 0.0, 172, 0), SolarWindow::PolarDay);
+        assert_eq!(solar_sunrise_sunset(90.0, 0.0, 355, 0), SolarWindow::PolarNight);
+        assert_eq!(solar_sunrise_sunset(-90.0, 0.0, 172, 0), SolarWindow::PolarNight);
+        assert_eq!(solar_sunrise_sunset(-90.0, 0.0, 355, 0), SolarWindow::PolarDay);
+
+        let s = settings_for_sunset(Some("78.22"), Some("15.65"));
+        let (on_summer, nxt_summer) = scheduled_at(&s, day_start + 720 * 60, 720, 172, 120);
+        assert!(!on_summer, "polar day keeps night light OFF");
+        assert_eq!(nxt_summer, Some(day_start + 86_400));
+
+        let (on_winter, nxt_winter) = scheduled_at(&s, day_start + 720 * 60, 720, 355, 60);
+        assert!(on_winter, "polar night keeps night light ON");
+        assert_eq!(nxt_winter, Some(day_start + 86_400));
+    }
+
+    #[test]
+    fn test_sunset_invalid_or_zero_coords_fall_back_to_fixed_hours() {
+        let day_start = 1_700_000_000_i64;
+        for (la, lo) in [
+            (None, None),
+            (Some("0.0"), Some("0.0")),
+            (Some("95.0"), Some("30.0")),
+            (Some("50.0"), Some("200.0")),
+        ] {
+            let s = settings_for_sunset(la, lo);
+            // Fixed hours 21:00 -> 07:00: at 17:00 (1020 min) must be OFF, next at 21:00 (1260 min)
+            let (on, nxt) = scheduled_at(&s, day_start + 1020 * 60, 1020, 355, 120);
+            assert!(!on, "unset/invalid coords ({la:?}, {lo:?}) must fall back to 21:00..07:00");
+            assert_eq!(nxt, Some(day_start + 1260 * 60));
         }
     }
 }

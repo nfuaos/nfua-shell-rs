@@ -5,7 +5,6 @@
 //! returns or panics.
 
 use crate::{config, paths};
-use serde_json::Value;
 use std::env;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -268,28 +267,26 @@ pub fn primary_monitor<C: Connection>(
         .map(|r| r.output)
         .unwrap_or(x11rb::NONE);
     if primary_out != x11rb::NONE {
-        if let Ok(info) = conn
+        if let Ok(Ok(info)) = conn
             .randr_get_output_info(primary_out, CURRENT_TIME)
-            .and_then(|c| Ok(c.reply()))
+            .map(|c| c.reply())
         {
-            if let Ok(info) = info {
-                let name = String::from_utf8_lossy(&info.name).into_owned();
-                if info.crtc != x11rb::NONE {
-                    if let Ok(Ok(crtc)) = conn
-                        .randr_get_crtc_info(info.crtc, CURRENT_TIME)
-                        .map(|c| c.reply())
-                    {
-                        if crtc.width > 0 && crtc.height > 0 {
-                            return (
-                                Rect {
-                                    x: i32::from(crtc.x),
-                                    y: i32::from(crtc.y),
-                                    width: i32::from(crtc.width),
-                                    height: i32::from(crtc.height),
-                                },
-                                Some(name),
-                            );
-                        }
+            let name = String::from_utf8_lossy(&info.name).into_owned();
+            if info.crtc != x11rb::NONE {
+                if let Ok(Ok(crtc)) = conn
+                    .randr_get_crtc_info(info.crtc, CURRENT_TIME)
+                    .map(|c| c.reply())
+                {
+                    if crtc.width > 0 && crtc.height > 0 {
+                        return (
+                            Rect {
+                                x: i32::from(crtc.x),
+                                y: i32::from(crtc.y),
+                                width: i32::from(crtc.width),
+                                height: i32::from(crtc.height),
+                            },
+                            Some(name),
+                        );
                     }
                 }
             }
@@ -299,12 +296,19 @@ pub fn primary_monitor<C: Connection>(
 }
 
 fn parse_first_scale_number(text: &str) -> Option<f64> {
-    for token in text.split([';', ',', ' ', '\t']) {
+    // Split on `;` and whitespace only — never `,`, because non-English locales (e.g. uk_UA, de_DE)
+    // can produce comma decimal separators like `1,5;1,5`.
+    for token in text.split([';', ' ', '\t']) {
         if token.is_empty() {
             continue;
         }
         let val_str = token.rsplit_once('=').map(|(_, v)| v).unwrap_or(token);
-        if let Ok(v) = val_str.parse::<f64>() {
+        let normalized = if val_str.contains(',') && !val_str.contains('.') {
+            std::borrow::Cow::Owned(val_str.replace(',', "."))
+        } else {
+            std::borrow::Cow::Borrowed(val_str)
+        };
+        if let Ok(v) = normalized.parse::<f64>() {
             if v.is_finite() && v > 0.0 {
                 return Some(v);
             }
@@ -349,14 +353,7 @@ pub fn app_scale(app: &str) -> f64 {
         }
     }
     // Shell scale.json fallback
-    let scale_path = paths::shell_file("scale.json");
-    let map = config::read(&scale_path);
-    if let Some(v) = map.get("scale").and_then(Value::as_f64) {
-        if v.is_finite() && v > 0.0 {
-            return v.clamp(1.0, 4.0);
-        }
-    }
-    1.0
+    crate::monitor_scale::shell_scale_of(&config::read(&paths::shell_file("scale.json"))).unwrap_or(1.0)
 }
 
 /// X11 ClientMessage atom sent to root so `nfua-wm` switches the cursor to the animated

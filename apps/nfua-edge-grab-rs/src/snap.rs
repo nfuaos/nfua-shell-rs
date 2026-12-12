@@ -79,13 +79,39 @@ impl SnapAssist {
     }
 }
 
-pub fn default_snap_socket(display_str: &str) -> String {
+fn is_private_runtime_dir(path: &Path, uid: u32) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == uid && (meta.mode() & 0o777) == 0o700
+}
+
+fn default_snap_socket_with(display_str: &str, xdg_runtime: Option<&str>, uid: u32) -> String {
     let norm = normalize_display(display_str).replace('/', "_");
-    let rt = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp".to_string());
-    format!("{rt}/nfua-alttab{norm}.sock")
+    if let Some(rt) = xdg_runtime.filter(|s| !s.is_empty()) {
+        if is_private_runtime_dir(Path::new(rt), uid) {
+            return format!("{rt}/nfua-alttab{norm}.sock");
+        }
+    }
+    let run_user = format!("/run/user/{uid}");
+    if is_private_runtime_dir(Path::new(&run_user), uid) {
+        return format!("{run_user}/nfua-alttab{norm}.sock");
+    }
+    // Never fall back to world-writable `/tmp`: disable Snap Assist IPC when no private 0700 runtime dir exists.
+    String::new()
+}
+
+pub fn default_snap_socket(display_str: &str) -> String {
+    let uid = unsafe { libc::geteuid() };
+    let xdg = env::var("XDG_RUNTIME_DIR").ok();
+    default_snap_socket_with(display_str, xdg.as_deref(), uid)
 }
 
 /// Non-blocking `AF_UNIX` connect + write, transparently falling back to `/proc/self/fd/<dfd>/<file>`
@@ -224,5 +250,44 @@ mod tests {
 
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_default_snap_socket_requires_0700_and_never_uses_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = unsafe { libc::geteuid() };
+        let base = std::env::temp_dir().join(format!("nfua-eg-rtcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let priv_dir = base.join("priv");
+        let wide_dir = base.join("wide");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::create_dir_all(&wide_dir).unwrap();
+        std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Private 0700 XDG_RUNTIME_DIR is accepted.
+        let ok_sock = default_snap_socket_with(":470.0", priv_dir.to_str(), uid);
+        assert_eq!(ok_sock, format!("{}/nfua-alttab:470.sock", priv_dir.display()));
+
+        // World/group-readable dir (or `/tmp`) is rejected; fallback never uses `/tmp`.
+        let wide_sock = default_snap_socket_with(":470.0", wide_dir.to_str(), uid);
+        assert!(!wide_sock.starts_with("/tmp/"), "must never fall back to /tmp: {wide_sock}");
+        assert!(
+            wide_sock.is_empty() || wide_sock == format!("/run/user/{uid}/nfua-alttab:470.sock"),
+            "unexpected fallback: {wide_sock}"
+        );
+
+        let tmp_sock = default_snap_socket_with(":470.0", Some("/tmp"), uid);
+        assert!(!tmp_sock.starts_with("/tmp/"), "must reject /tmp: {tmp_sock}");
+
+        let missing_sock = default_snap_socket_with(":470.0", None, uid);
+        assert!(!missing_sock.starts_with("/tmp/"), "must never fall back to /tmp: {missing_sock}");
+
+        // Impossible UID has no `/run/user/<uid>` -> returns empty string (disabled) instead of `/tmp`.
+        let no_uid_sock = default_snap_socket_with(":470.0", None, u32::MAX - 1);
+        assert_eq!(no_uid_sock, "");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

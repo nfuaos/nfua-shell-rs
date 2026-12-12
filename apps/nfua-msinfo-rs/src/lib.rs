@@ -20,6 +20,7 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -97,6 +98,7 @@ fn stopped_state() -> Map<String, Value> {
     for (k, v) in theme::status_fields(ThemeTarget::Apps) {
         st.insert(k, v);
     }
+    st.insert("ui_style".into(), json!(ui::resolve_ui_style().as_str()));
     st
 }
 
@@ -146,7 +148,8 @@ fn run_do_hook(args: &[String], sock: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -156,6 +159,7 @@ fn __nfua_orig_main() {
 }
 
 fn run_cli() -> i32 {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{HELP_TEXT}");
@@ -532,7 +536,7 @@ fn run_gui(
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, zwin.window, TITLE);
+    window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -575,8 +579,9 @@ fn run_gui(
         None
     };
 
-    // Watch ~/.config/nfua/shell/theme.json & fonts.json for live updates
-    let mut watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    // Watch ~/.config/nfua/shell/theme.json, fonts.json, and locale.json for live updates
+    let mut watcher =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
 
     let keys = key_table();
     let mut cur_w = ww;
@@ -606,6 +611,7 @@ fn run_gui(
                     for (k, v) in theme::status_fields(ThemeTarget::Apps) {
                         st.insert(k, v);
                     }
+                    st.insert("ui_style".into(), json!(state.ui_style.as_str()));
                     st
                 };
                 if let Some(r) = cli::serve_hook(line, &keys, Map::new, |_k, _v| Ok(()), status_fn) {
@@ -646,15 +652,22 @@ fn run_gui(
             }
         }
 
-        // 2. Poll live theme.json / fonts.json changes
+        // 2. Poll live theme.json / fonts.json / locale.json changes
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
+                let _ = i18n::reload_active_locale();
                 let (new_light, new_accent) = ui::current_theme_mode();
+                let new_style = ui::resolve_ui_style();
                 text.reload_smoothing();
-                if new_light != state.light || new_accent != state.accent {
-                    state.light = new_light;
-                    state.accent = new_accent;
-                }
+                state.light = new_light;
+                state.accent = new_accent;
+                state.ui_style = new_style;
+                state.hero_cards = None;
+                state.col_widths_auto_fitted = false;
+                state.col_widths.clear();
+                let cur = state.current_page;
+                state.show_page(cur);
+                window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
                 dirty = true;
             }
         }
@@ -951,7 +964,14 @@ fn run_gui(
                             dirty = true;
                             continue;
                         }
-                        // 8. Table row click (single = select, double = copy value)
+                        // 8. Inline row "Copy" pill button, else table row click (single = select, double = copy value)
+                        if let Some((ri, r)) = state.layout.row_copy_btn {
+                            if r.contains(bx, by) {
+                                state.pressed_btn = HoverTarget::RowCopyBtn(ri);
+                                dirty = true;
+                                continue;
+                            }
+                        }
                         if state.layout.table_body.contains(bx, by) {
                             state.focus = FocusZone::Table;
                             let row_h = state.table_row_h();
@@ -1020,6 +1040,14 @@ fn run_gui(
                         }
                         HoverTarget::CloseFindBtn if state.layout.close_find_btn.contains(bx, by) => {
                             state.close_find();
+                        }
+                        HoverTarget::RowCopyBtn(ri)
+                            if state
+                                .layout
+                                .row_copy_btn
+                                .is_some_and(|(i, r)| i == ri && r.contains(bx, by)) =>
+                        {
+                            pending_action = Some(format!("copy_row:{ri}"));
                         }
                         _ => {}
                     }
@@ -1340,7 +1368,7 @@ fn run_gui(
                         if let Some(ref mut cb) = clipboard {
                             cb.set_text(&conn, zwin.window, txt);
                         }
-                        state.set_toast("Copied to clipboard");
+                        state.set_toast(i18n::tr("Copied to clipboard"));
                         dirty = true;
                     }
                 }
@@ -1353,7 +1381,7 @@ fn run_gui(
                         if let Some(ref mut cb) = clipboard {
                             cb.set_text(&conn, zwin.window, txt);
                         }
-                        state.set_toast("Copied to clipboard");
+                        state.set_toast(i18n::tr("Copied to clipboard"));
                         dirty = true;
                     }
                 }
@@ -1363,7 +1391,7 @@ fn run_gui(
                         if let Some(ref mut cb) = clipboard {
                             cb.set_text(&conn, zwin.window, txt);
                         }
-                        state.set_toast("Copied value");
+                        state.set_toast(i18n::tr("Copied value"));
                         dirty = true;
                     }
                 }
@@ -1381,7 +1409,7 @@ fn run_gui(
                 }
                 "refresh" => {
                     state.refresh();
-                    state.set_toast("Refreshed");
+                    state.set_toast(i18n::tr("Refreshed"));
                     dirty = true;
                 }
                 "about" => {
@@ -1417,10 +1445,15 @@ fn run_gui(
                         let start = state.current_page_def().path.clone();
                         let report = info::export_text(&mut state.src, Some(&start));
                         match fs::write(&dest, report) {
-                            Ok(()) => state.set_toast("Report exported"),
+                            Ok(()) => state.set_toast(i18n::tr("Report exported")),
                             Err(e) => {
                                 eprintln!("{APP}: export to {} failed: {e}", dest.display());
-                                state.set_error_toast(format!("Export failed: {e}"));
+                                let err_msg = if i18n::current_locale() == "en" {
+                                    format!("Export failed: {e}")
+                                } else {
+                                    format!("{}: {e}", i18n::tr("Error"))
+                                };
+                                state.set_error_toast(err_msg);
                             }
                         }
                     }
@@ -1430,6 +1463,21 @@ fn run_gui(
                     if let Some(pid) = other.strip_prefix("modules:") {
                         state.show_modules_for_pid(pid.to_string());
                         dirty = true;
+                    } else if let Some(ri_s) = other.strip_prefix("copy_row:") {
+                        if let Ok(ri) = ri_s.parse::<usize>() {
+                            let txt = state.copy_single_row_text(ri);
+                            if !txt.is_empty() {
+                                state.selected_rows.clear();
+                                state.selected_rows.insert(ri);
+                                state.current_row = Some(ri);
+                                state.anchor_row = Some(ri);
+                                if let Some(ref mut cb) = clipboard {
+                                    cb.set_text(&conn, zwin.window, txt);
+                                }
+                                state.set_toast(i18n::tr("Copied row"));
+                                dirty = true;
+                            }
+                        }
                     } else if let Some(idx_s) = other.strip_prefix("copy_hero:") {
                         if let Ok(idx) = idx_s.parse::<usize>() {
                             let txt = state.hero_copy_text(idx);
@@ -1437,7 +1485,11 @@ fn run_gui(
                                 if let Some(ref mut cb) = clipboard {
                                     cb.set_text(&conn, zwin.window, txt);
                                 }
-                                state.set_toast("Copied spec");
+                                state.set_toast(if i18n::current_locale() == "en" {
+                                    "Copied spec"
+                                } else {
+                                    i18n::tr("Copied")
+                                });
                                 dirty = true;
                             }
                         }
@@ -1574,6 +1626,25 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+    struct TestLocaleGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: String,
+    }
+
+    impl Drop for TestLocaleGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(&self.prev);
+        }
+    }
+
+    fn test_locale_guard(code: &str) -> TestLocaleGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale(code);
+        TestLocaleGuard { _lock: lock, prev }
+    }
+
     fn fake_root(name: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
             "nfua-rust-lab-msinfo-test-{}-{}",
@@ -1633,6 +1704,10 @@ mod tests {
         assert!(secrets::session_var("ANTIGRAVITY_AGENT"));
         assert!(secrets::session_var("AGY_SESSION"));
         assert!(!secrets::session_var("XCLAUDE"));
+        assert!(secrets::session_var("ANTHROPIC_API_KEY"));
+        assert!(secrets::session_var("OPENAI_API_KEY"));
+        assert!(secrets::session_var("GEMINI_CLI_IDE_PORT"));
+        assert!(secrets::session_var("CODEX_SANDBOX"));
         assert!(!secrets::session_var("EDITOR"));
 
         let sid = "e85df423-fb32-4cdc-8f00-e1cf98d0a930";
@@ -1749,6 +1824,7 @@ mod tests {
 
     #[test]
     fn test_standin_machine_and_find_state() {
+        let _locale_guard = test_locale_guard("en");
         let root = fake_root("standin");
         write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0 LTS\"\nNAME=\"Testix\"\nVERSION=\"1.0 LTS\"\nID=testix\n");
         write_rel(&root, "/etc/hostname", "test-pc\n");
@@ -2151,5 +2227,135 @@ mod tests {
         let sum = info::rows_of(&mut src, PageId::SystemSummary);
         assert!(sum.iter().any(|r| r[0] == "OS Name" && !r[1].is_empty()));
         assert!(sum.iter().any(|r| r[0] == "x86-64 Level" && r[1].starts_with("x86-64")));
+    }
+
+    #[test]
+    fn test_warm_pastel_modern_colors_and_ui_style_contrast() {
+        use nfua_common_rs::theme::{contrast_ratio_rgb as cr, UiStyle};
+        use nfua_common_rs::themes_gallery;
+
+        for preset_id in [
+            "warm-cream",
+            "latte-linen",
+            "sakura-pastel",
+            "sky-pastel",
+            "amber-dusk",
+        ] {
+            let preset = themes_gallery::find_theme(preset_id).unwrap();
+            let colors = preset.modern_colors_map();
+            let tok = ui::resolve_tokens_with(
+                preset.modern_palette_id(),
+                !preset.dark_mode,
+                preset.accent_hex,
+                &colors,
+                UiStyle::Modern,
+            );
+            let p = ui::Palette::for_tokens(tok, UiStyle::Modern);
+            assert_eq!(p.window, preset.surface_bg, "{preset_id} window");
+            assert_eq!(p.table, preset.card_bg, "{preset_id} card");
+            assert!(cr(p.text, p.window) >= 7.0, "{preset_id} text/window");
+            assert!(cr(p.table_text, p.table) >= 7.0, "{preset_id} text/table");
+            assert!(cr(p.table_text, p.table_alt) >= 7.0, "{preset_id} text/table_alt");
+            assert!(cr(p.spec_key_text, p.table_alt) >= 4.5, "{preset_id} spec_key/table_alt");
+            assert!(cr(p.row_sel_text, p.row_sel) >= 4.5, "{preset_id} row_sel");
+            assert!(cr(p.text, p.hover) >= 4.5, "{preset_id} text/hover");
+            assert!(cr(p.text_dim, p.table) >= 4.5, "{preset_id} text_dim/table");
+            assert!(cr(p.field_text, p.field) >= 7.0, "{preset_id} field");
+            assert!(cr(p.redacted_fg, p.redacted_bg) >= 4.5, "{preset_id} redacted");
+            assert!(p.rad(12, 200, 100, 2.0) > 0);
+        }
+
+        let classic = ui::Palette::for_mode_style(false, "#e53935", UiStyle::Classic);
+        assert_eq!(classic.ui_style, UiStyle::Classic);
+        assert_eq!(classic.tok.r_window, 0);
+        assert_eq!(classic.tok.r_card, 0);
+        assert_eq!(classic.tok.r_input, 0);
+        assert_eq!(classic.tok.r_tile, 0);
+        assert_eq!(classic.tok.r_pill, 0);
+        assert_eq!(classic.rad(12, 300, 120, 2.0), 0);
+
+        let dir = env::temp_dir().join(format!("nfua-msinfo-uistyle-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("theme.json");
+        fs::write(&p, r#"{"corner_style":"sharp","app_ui_styles":{"msinfo":"classic"}}"#).unwrap();
+        assert_eq!(ui::resolve_ui_style_from(&p), UiStyle::Classic);
+        fs::write(&p, r#"{"corner_style":"rounded","app_ui_styles":{"msinfo":"modern"}}"#).unwrap();
+        assert_eq!(ui::resolve_ui_style_from(&p), UiStyle::Modern);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_row_copy_pill_and_elevated_two_pane_render() {
+        use nfua_common_rs::theme::UiStyle;
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = fake_root("rowcopy");
+        write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0\"\n");
+        write_rel(&root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 500 kB\n");
+        write_rel(&root, "/proc/cmdline", "ro quiet\n");
+
+        for style in [UiStyle::Modern, UiStyle::Classic] {
+            let mut app = AppState::new_with_style(
+                Src::new(Some(&root)),
+                2.0,
+                false,
+                "#0078d7".into(),
+                style,
+            );
+            let mut surf = ShmSurface::new_offscreen(1920, 1280);
+            app.render(&mut surf, &mut text);
+            assert!(app.layout.tree_card.w > 100 && app.layout.tree_card.h > 100);
+            assert!(app.layout.tree_outer.contains(
+                app.layout.tree_inner.x + 2,
+                app.layout.tree_inner.y + 2,
+            ));
+
+            // Hover over row 0 in SystemSummary populates inline RowCopyBtn inside table_body
+            let body = app.layout.table_body;
+            let rh = app.table_row_h();
+            app.update_hover(body.x + 40, body.y + rh / 2);
+            let (ri, copy_r) = app.layout.row_copy_btn.expect("row copy pill present on hovered row");
+            assert_eq!(ri, 0);
+            assert!(body.contains(copy_r.x, copy_r.y));
+
+            app.update_hover(copy_r.x + copy_r.w / 2, copy_r.y + copy_r.h / 2);
+            assert_eq!(app.hover, HoverTarget::RowCopyBtn(0));
+            assert!(!app.copy_single_row_text(0).is_empty());
+
+            app.render(&mut surf, &mut text);
+            // Redacted rows never expose secret strings when copied via copy_single_row_text
+            app.current_rows = vec![vec!["API_TOKEN".into(), secrets::HIDDEN.into()]];
+            app.render(&mut surf, &mut text);
+            assert_eq!(
+                app.copy_single_row_text(0),
+                format!("API_TOKEN\t{}", secrets::HIDDEN)
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_and_buttons_fit() {
+        let _locale_guard = test_locale_guard("uk");
+        let root = fake_root("i18n_uk");
+        write_rel(&root, "/etc/os-release", "PRETTY_NAME=\"Testix 1.0\"\n");
+        write_rel(&root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 500 kB\n");
+        let mut app = AppState::new(Src::new(Some(&root)), 2.0, false, "#0078d7".into());
+        app.open_find();
+        assert_eq!(app.find_btn_label(), "Знайти");
+        assert_eq!(i18n::tr(TITLE), "Відомості про систему");
+        assert!(matches!(
+            &ui::AppState::more_menu_items()[0],
+            nfua_common_rs::context_menu::MenuItem::Action { label, .. } if label == "Відомості про систему"
+        ));
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut surf = ShmSurface::new_offscreen(1920, 1280);
+            app.render(&mut surf, &mut text);
+            assert!(app.row_copy_btn_w > app.px(54.0));
+            assert!(app.layout.btn_refresh.w > app.px(74.0));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -24,6 +24,10 @@ pub const ID: &str = "sharing";
 pub const REAL_SMBCONF: &str = "/etc/samba/smb.conf";
 pub const INCLUDE_FILE: &str = "/etc/samba/nfua-sharing.conf";
 pub const SERVICE_FILE: &str = "/usr/share/dbus-1/system-services/io.github.nfuaos.Sharing1.service";
+/// mDNS announcement the root helper writes while file sharing is on (`_smb._tcp`, port 445).
+pub const MDNS_SMB_SERVICE: &str = "/etc/avahi/services/smb.service";
+/// Marker inside the helper's announcement; a file without it was written by somebody else.
+pub const MDNS_MARK: &str = "nfua-sharing: announces this computer's file sharing";
 pub const EVERYONE: &str = "S-1-1-0";
 pub const USER_SID_PREFIX: &str = "S-1-22-1-";
 pub const GROUP_SID_PREFIX: &str = "S-1-22-2-";
@@ -321,7 +325,9 @@ pub fn resolve_name(text: &str) -> Option<String> {
     if let Some((_, right)) = t.split_once('\\') {
         t = right.trim();
     }
-    if t.eq_ignore_ascii_case("everyone") {
+    if t.eq_ignore_ascii_case("everyone")
+        || t.to_lowercase() == nfua_common_rs::i18n::tr("Everyone").to_lowercase()
+    {
         return Some(EVERYONE.to_string());
     }
     if is_valid_sid(t) {
@@ -712,6 +718,9 @@ pub fn name_problem(
     if name != name.trim() {
         return Some("A share name can't start or end with a space.".to_string());
     }
+    if name.starts_with('-') {
+        return Some("A share name can't start with '-'.".to_string());
+    }
     if name.chars().count() > NAME_MAX {
         return Some(format!(
             "A share name can have at most {NAME_MAX} characters."
@@ -751,9 +760,19 @@ pub fn clean_name(folder_name: &str) -> String {
         .chars()
         .filter(|&c| !BAD_NAME_CHARS.contains(c) && c != ',' && !c.is_control())
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim().trim_start_matches('-').trim();
     let base = if trimmed.is_empty() { "Share" } else { trimmed };
     base.chars().take(NAME_MAX).collect::<String>().trim().to_string()
+}
+
+pub fn comment_problem(comment: &str) -> Option<String> {
+    if comment.chars().any(char::is_control) || comment.chars().count() > 256 {
+        return Some("The comment must be one line of at most 256 characters.".to_string());
+    }
+    if comment.starts_with('-') {
+        return Some("The comment can't start with '-'.".to_string());
+    }
+    None
 }
 
 pub fn unique_name(path: &Path, conf: &Conf, existing: &[Share]) -> String {
@@ -1185,20 +1204,13 @@ pub fn check_folder(path: &Path, scan: bool) -> Verdict {
 }
 
 // ---------------------------------------------------------------------------
-// Strict write gate (CLAUDE* / automation / readonly / sandbox)
+// Strict write gate (agent session / automation / readonly / sandbox)
 // ---------------------------------------------------------------------------
 
-/// True if running inside an automated agent session (`CLAUDE*`, `ANTIGRAVITY_*`, `AGY_*`, `NFUA_AUTOMATION`).
+/// True if running inside an automated agent session (agent-session env prefixes, see
+/// `agent_gate`; `NFUA_AGENT_READONLY`, `NFUA_AUTOMATION`).
 pub fn in_automation_session() -> bool {
-    if paths::in_automation() {
-        return true;
-    }
-    env::vars().any(|(k, v)| {
-        !v.is_empty()
-            && (k.starts_with("CLAUDE")
-                || k.starts_with("ANTIGRAVITY_")
-                || k.starts_with("AGY_"))
-    })
+    paths::in_automation() || nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 /// True if `$HOME` differs from the current user's real passwd home dir.
@@ -1360,8 +1372,8 @@ pub fn add_share(
     if guest_ok && conf.password_protected() {
         return Err("Password protected sharing is on: guests can't be let in.".to_string());
     }
-    if comment.chars().any(char::is_control) || comment.chars().count() > 256 {
-        return Err("The comment must be one line of at most 256 characters.".to_string());
+    if let Some(prob) = comment_problem(comment) {
+        return Err(prob);
     }
     let rp = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let rp_str = share_path_arg(&rp)?;
@@ -1378,6 +1390,9 @@ pub fn add_share(
 pub fn delete_share(name: &str, conf: &Conf) -> Result<(), String> {
     if let Some(why) = write_gate() {
         return Err(why);
+    }
+    if name.starts_with('-') {
+        return Err("A share name can't start with '-'.".to_string());
     }
     if !read_shares(conf)
         .iter()
@@ -1420,6 +1435,12 @@ pub fn set_guest_flags(guest_ok: bool, conf: &Conf) -> Result<Vec<String>, Strin
         }
         let acl_s = acl_text(&acl);
         let guest_arg = format!("guest_ok={}", if guest_ok { "y" } else { "n" });
+        if s.name.starts_with('-') {
+            return Err("A share name can't start with '-'.".to_string());
+        }
+        if let Some(prob) = comment_problem(&s.comment) {
+            return Err(prob);
+        }
         run_net(&["add", &s.name, &s.path, &s.comment, &acl_s, &guest_arg])?;
         done.push(s.name);
     }
@@ -1448,6 +1469,39 @@ pub fn own_share_network_paths(conf: &Conf) -> Vec<String> {
 }
 
 /// Complete state snapshot matching Python `shares.state()`.
+/// Whether this computer announces its file sharing on the local network (read-only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsState {
+    /// The mDNS daemon's services folder exists.
+    pub installed: bool,
+    /// The helper's own `_smb._tcp` announcement is in place.
+    pub advertised: bool,
+    /// A file of the same name that the helper did not write (left alone).
+    pub foreign: bool,
+}
+
+impl MdnsState {
+    pub fn summary(&self) -> &'static str {
+        match (self.installed, self.advertised, self.foreign) {
+            (false, _, _) => "mDNS daemon not installed",
+            (_, true, _) => "on (_smb._tcp, port 445)",
+            (_, _, true) => "a service file of its own is in place (left as it is)",
+            _ => "off (announced while file sharing is on)",
+        }
+    }
+}
+
+pub fn mdns_state_at(service_file: &Path) -> MdnsState {
+    let installed = service_file.parent().is_some_and(Path::is_dir);
+    let text = fs::read_to_string(service_file).ok();
+    let advertised = text.as_deref().is_some_and(|t| t.contains(MDNS_MARK) && t.contains("_smb._tcp"));
+    MdnsState { installed, advertised, foreign: text.is_some() && !advertised }
+}
+
+pub fn mdns_state() -> MdnsState {
+    mdns_state_at(Path::new(&prog("mdns_smb_service", MDNS_SMB_SERVICE)))
+}
+
 pub fn state_json(with_units: bool) -> Value {
     let conf = Conf::load(None);
     let shares: Vec<Value> = read_shares(&conf).iter().map(Share::as_json).collect();
@@ -1475,6 +1529,7 @@ pub fn state_json(with_units: bool) -> Value {
     obj.insert("conf_shares".into(), json!(conf.sections));
     if with_units {
         obj.insert("units".into(), serde_json::to_value(unit_states()).unwrap_or(json!({})));
+        obj.insert("mdns".into(), serde_json::to_value(mdns_state()).unwrap_or(json!({})));
     }
     Value::Object(obj)
 }

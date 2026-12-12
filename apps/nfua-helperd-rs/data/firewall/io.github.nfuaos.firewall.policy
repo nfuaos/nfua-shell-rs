@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- NFUA Firewall (nfua-helperd firewall service). Installed as
+     /usr/share/polkit-1/actions/io.github.nfuaos.firewall.policy. -->
+<policyconfig>
+  <vendor>NFUA OS</vendor>
+  <icon_name>security-high</icon_name>
+
+  <action id="io.github.nfuaos.firewall.read">
+    <description>Read the NFUA Firewall settings</description>
+    <message>Authentication is required to read the firewall rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <!-- The live connection view. Only the active local session may open it, without a prompt;
+       callers who are not administrators see full program paths of their own processes only. -->
+  <action id="io.github.nfuaos.firewall.monitor">
+    <description>Show live network connections of all programs</description>
+    <message>Authentication is required to show the network connections of all programs</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.firewall.change">
+    <description>Change the NFUA Firewall rules</description>
+    <message>NFUA Firewall: authentication is required to change the firewall rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.firewall.switch">
+    <description>Turn NFUA Firewall on or off, restore its defaults or import a policy</description>
+    <message>NFUA Firewall: authentication is required to turn the firewall on or off, restore its defaults or import a policy</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

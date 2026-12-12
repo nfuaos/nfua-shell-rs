@@ -41,6 +41,7 @@ use geometry::{
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
 use nfua_common_rs::paths::{self, XdgKind};
@@ -56,7 +57,8 @@ use nfua_common_rs::xdnd::XdndTarget;
 use pty::PtyPane;
 use serde_json::{json, Map, Value};
 use suggest::{
-    inspect_paste, shell_quote_path, strip_trailing_newlines, LocalSuggester, SuggestionPopup,
+    has_control_chars, inspect_paste, shell_quote_path, strip_trailing_newlines, LocalSuggester,
+    SuggestionPopup,
 };
 use ui::{
     calc_pane_cols_rows, layout_tab_panes, pane_grid_origin, render_terminal, top_chrome_height_px,
@@ -242,6 +244,13 @@ fn build_key_table() -> KeyTable {
             "warn before closing a tab with an active foreground command",
         ),
     );
+    keys.insert(
+        "osc52_write",
+        KeySpec::bool(
+            true,
+            "allow OSC 52 clipboard writes from the active pane of a focused window",
+        ),
+    );
     keys
 }
 
@@ -260,6 +269,7 @@ struct TermConfig {
     cursor_blink: bool,
     audible_bell: bool,
     confirm_close_running: bool,
+    osc52_write: bool,
 }
 
 impl TermConfig {
@@ -297,6 +307,7 @@ impl TermConfig {
             cursor_blink: get_bool("cursor_blink", true),
             audible_bell: get_bool("audible_bell", false),
             confirm_close_running: get_bool("confirm_close_running", true),
+            osc52_write: get_bool("osc52_write", true),
         }
     }
 
@@ -346,6 +357,7 @@ impl TermConfig {
             "confirm_close_running".into(),
             json!(self.confirm_close_running),
         );
+        m.insert("osc52_write".into(), json!(self.osc52_write));
         m
     }
 
@@ -414,6 +426,11 @@ impl TermConfig {
             "confirm_close_running" => {
                 if let Some(b) = val.as_bool() {
                     self.confirm_close_running = b;
+                }
+            }
+            "osc52_write" => {
+                if let Some(b) = val.as_bool() {
+                    self.osc52_write = b;
                 }
             }
             _ => return Err(format!("unknown key {key:?}")),
@@ -486,6 +503,9 @@ impl WheelBurstCoalescer {
 }
 
 fn open_url_detached(url: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+        return;
+    }
     if let Ok(log_path) = env::var("NFUA_TERMINAL_OPEN_LOG") {
         if !log_path.is_empty() {
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -841,7 +861,7 @@ fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let src = surf.pixels();
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -950,6 +970,7 @@ fn set_window_title(conn: &RustConnection, win: u32, title: &str) {
 
 fn run_terminal(opts: LaunchOpts) -> i32 {
     let t_start = Instant::now();
+    let mut last_locale = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     install_signals();
 
@@ -1090,7 +1111,9 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     set_window_title(
         &conn,
         win,
-        opts.title_override.as_deref().unwrap_or("NFUA Terminal"),
+        opts.title_override
+            .as_deref()
+            .unwrap_or_else(|| i18n::tr("NFUA Terminal")),
     );
     nfua_common_rs::window_geom::set_wm_class(&conn, win, "nfua-terminal", "nfua-terminal");
     nfua_common_rs::window_icon::set_window_icon(&conn, win, "nfua-terminal");
@@ -1202,8 +1225,9 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     // `BLINK_IDLE_STOP` after the last key, then it stays solid and the loop sleeps.
     let mut win_focused = false;
     let mut last_input = Instant::now();
-    // Theme / font changes arrive through inotify; a slow stat() poll is only the fallback.
-    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    // Theme / font / locale changes arrive through inotify; a slow stat() poll is only the fallback.
+    let mut theme_watcher =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
     let mut repaint_count: u64 = 0;
 
     let mut surface = ShmSurface::new(&conn);
@@ -1259,23 +1283,13 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
         );
         tabs[0].active_pane_mut().grid.title = "~".into();
         tabs[0].active_pane_mut().grid.clear_all();
-        let demo_text = if dark {
-            "\x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ echo \"Hello NFUA OS — Привіт Київ є і ї ґ 0123456789\"\r\n\
+        let demo_text = "\x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ echo \"Hello NFUA OS — Привіт Київ є і ї ґ 0123456789\"\r\n\
              Hello NFUA OS — Привіт Київ є і ї ґ 0123456789\r\n\
              \x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ printf truecolor-bar\r\n\
              \x1b[48;2;239;68;68m   \x1b[48;2;249;115;22m   \x1b[48;2;245;158;11m   \
              \x1b[48;2;34;197;94m   \x1b[48;2;6;182;212m   \x1b[48;2;59;130;246m   \
              \x1b[48;2;139;92;246m   \x1b[48;2;236;72;153m   \x1b[0m  24-bit TrueColor OK\r\n\
-             \x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ cargo te"
-        } else {
-            "\x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ echo \"Hello NFUA OS — Привіт Київ є і ї ґ 0123456789\"\r\n\
-             Hello NFUA OS — Привіт Київ є і ї ґ 0123456789\r\n\
-             \x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ printf truecolor-bar\r\n\
-             \x1b[48;2;239;68;68m   \x1b[48;2;249;115;22m   \x1b[48;2;245;158;11m   \
-             \x1b[48;2;34;197;94m   \x1b[48;2;6;182;212m   \x1b[48;2;59;130;246m   \
-             \x1b[48;2;139;92;246m   \x1b[48;2;236;72;153m   \x1b[0m  24-bit TrueColor OK\r\n\
-             \x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ cargo te"
-        };
+             \x1b[32muser@nfua-os\x1b[0m:\x1b[34m~\x1b[0m$ cargo te";
         tabs[0].active_pane_mut().grid.feed(demo_text.as_bytes());
         if opts.shot_selection {
             tabs[0].active_pane_mut().sel_start = Some((1, 0));
@@ -1333,7 +1347,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
     let mut last_win_title = opts
         .title_override
         .clone()
-        .unwrap_or_else(|| "NFUA Terminal".into());
+        .unwrap_or_else(|| i18n::tr("NFUA Terminal").into());
 
     // Helper closure for relayouting active tab
     let relayout_all = |tabs: &mut [Tab],
@@ -1392,10 +1406,17 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
 
         // 1. Read PTY output from all panes in all tabs (+ apply OSC 52 clipboard writes!)
         for (ti, t) in tabs.iter_mut().enumerate() {
+            let tab_active_pane = t.active_pane_id;
             for p in &mut t.panes {
                 if p.read_available() {
                     if let Some(clip_txt) = p.grid.pending_clipboard.take() {
-                        clip.set_clipboard(&conn, win, clip_txt);
+                        if cfg.osc52_write
+                            && win_focused
+                            && ti == active_tab
+                            && p.id == tab_active_pane
+                        {
+                            clip.set_clipboard(&conn, win, clip_txt);
+                        }
                     }
                     if p.take_bell() && cfg.audible_bell && last_bell.elapsed() >= Duration::from_millis(200) {
                         last_bell = Instant::now();
@@ -1461,13 +1482,18 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
             need_repaint = true;
         }
 
-        // 2. Live theme/font watcher: inotify (zero idle wakeups), stat() fallback every 2 s.
+        // 2. Live theme/font/locale watcher: inotify (zero idle wakeups), stat() fallback every 2 s.
         let theme_due = match theme_watcher.as_mut() {
             Some(w) => !w.drain_changes().is_empty(),
             None => last_theme_poll.elapsed() >= THEME_FALLBACK_POLL,
         };
         if theme_due {
             last_theme_poll = Instant::now();
+            let cur_locale = i18n::reload_active_locale();
+            if cur_locale != last_locale {
+                last_locale = cur_locale;
+                need_repaint = true;
+            }
             if theme_cache.refresh() {
                 apply_theme_refresh(
                     &cfg,
@@ -1752,9 +1778,7 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                     pkeys = PhysicalKeys::from_connection(&conn);
                 }
                 // XKB-aware clients get XKB NewKeyboardNotify / MapNotify instead.
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keymap = CoreKeymap::from_connection(&conn);
                     level3_mask = xkb::level3_mask(&conn, &keymap);
                     pkeys = PhysicalKeys::from_connection(&conn);
@@ -1868,6 +1892,14 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                                     .collect::<Vec<_>>()
                                     .join(" ")
                                     + " ";
+                                if cfg.safe_paste_warn {
+                                    let chk = inspect_paste(&joined);
+                                    if chk.needs_confirm {
+                                        modal = TermModal::SafePaste(chk);
+                                        need_repaint = true;
+                                        continue;
+                                    }
+                                }
                                 tabs[active_tab].active_pane().write_paste(&joined);
                                 need_repaint = true;
                                 continue;
@@ -2034,7 +2066,11 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                         if let Some(h) = hits.iter().find(|h| h.contains(mx, my)).cloned() {
                             if let Some(idx) = h.id.strip_prefix("sug:").and_then(|n| n.parse::<usize>().ok()) {
                                 if let Some(item) = suggestion_popup.items.get(idx).cloned() {
-                                    tabs[active_tab].active_pane().write_bytes(item.insert_suffix.as_bytes());
+                                    if !has_control_chars(&item.insert_suffix) {
+                                        tabs[active_tab]
+                                            .active_pane()
+                                            .write_bytes(item.insert_suffix.as_bytes());
+                                    }
                                     suggestion_popup.clear();
                                     need_repaint = true;
                                     continue;
@@ -2242,22 +2278,28 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                         // Right-click context menu!
                         let has_sel = !tabs[active_tab].active_pane().selected_text().is_empty();
                         let menu = vec![
-                            MenuItem::action("copy", "Copy")
+                            MenuItem::action("copy", i18n::tr("Copy"))
                                 .with_shortcut("Ctrl+Shift+C")
                                 .with_enabled(has_sel),
-                            MenuItem::action("paste", "Paste").with_shortcut("Ctrl+Shift+V"),
-                            MenuItem::action("select_all", "Select All").with_shortcut("Ctrl+A"),
+                            MenuItem::action("paste", i18n::tr("Paste"))
+                                .with_shortcut("Ctrl+Shift+V"),
+                            MenuItem::action("select_all", i18n::tr("Select All"))
+                                .with_shortcut("Ctrl+A"),
                             MenuItem::Separator,
-                            MenuItem::action("clear", "Clear"),
-                            MenuItem::action("new_tab", "New Tab").with_shortcut("Ctrl+Shift+T"),
-                            MenuItem::action("split_h", "Split Horizontal")
+                            MenuItem::action("clear", i18n::tr("Clear")),
+                            MenuItem::action("new_tab", i18n::tr("New Tab"))
+                                .with_shortcut("Ctrl+Shift+T"),
+                            MenuItem::action("split_h", i18n::tr("Split Horizontal"))
                                 .with_shortcut("Ctrl+Shift+O"),
-                            MenuItem::action("split_v", "Split Vertical")
+                            MenuItem::action("split_v", i18n::tr("Split Vertical"))
                                 .with_shortcut("Ctrl+Shift+E"),
                             MenuItem::Separator,
-                            MenuItem::action("zoom_in", "Zoom In").with_shortcut("Ctrl++"),
-                            MenuItem::action("zoom_out", "Zoom Out").with_shortcut("Ctrl+-"),
-                            MenuItem::action("zoom_reset", "Reset Zoom").with_shortcut("Ctrl+0"),
+                            MenuItem::action("zoom_in", i18n::tr("Zoom In"))
+                                .with_shortcut("Ctrl++"),
+                            MenuItem::action("zoom_out", i18n::tr("Zoom Out"))
+                                .with_shortcut("Ctrl+-"),
+                            MenuItem::action("zoom_reset", i18n::tr("Reset Zoom"))
+                                .with_shortcut("Ctrl+0"),
                         ];
                         if let Some(act) = context_menu::show_context_menu(
                             &conn,
@@ -2578,51 +2620,61 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                             }
                             if h.id == "menu" {
                                 let app_menu = vec![
-                                    MenuItem::action("new_tab", "New Tab")
+                                    MenuItem::action("new_tab", i18n::tr("New Tab"))
                                         .with_shortcut("Ctrl+Shift+T"),
-                                    MenuItem::action("split_h", "Split Horizontal")
+                                    MenuItem::action("split_h", i18n::tr("Split Horizontal"))
                                         .with_shortcut("Ctrl+Shift+O"),
-                                    MenuItem::action("split_v", "Split Vertical")
+                                    MenuItem::action("split_v", i18n::tr("Split Vertical"))
                                         .with_shortcut("Ctrl+Shift+E"),
-                                    MenuItem::action("find", "Find in Scrollback")
+                                    MenuItem::action("find", i18n::tr("Find in Scrollback"))
                                         .with_shortcut("Ctrl+F"),
                                     MenuItem::Separator,
-                                    MenuItem::action("toggle_mode", "Easy / Notepad Mode")
-                                        .with_mark(if cfg.is_easy() {
-                                            MenuMark::Check
-                                        } else {
-                                            MenuMark::None
-                                        }),
+                                    MenuItem::action(
+                                        "toggle_mode",
+                                        i18n::tr("Easy / Notepad Mode"),
+                                    )
+                                    .with_mark(if cfg.is_easy() {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    }),
                                     MenuItem::action(
                                         "toggle_theme",
                                         if dark {
-                                            "Switch to White Mode"
+                                            i18n::tr("Switch to White Mode")
                                         } else {
-                                            "Switch to Dark Mode"
+                                            i18n::tr("Switch to Dark Mode")
                                         },
                                     ),
-                                    MenuItem::action("toggle_helper", "Beginner Helper Bar")
-                                        .with_mark(if cfg.helper_bar {
-                                            MenuMark::Check
-                                        } else {
-                                            MenuMark::None
-                                        }),
-                                    MenuItem::action("toggle_suggest", "Command Suggestions")
-                                        .with_mark(if cfg.suggestions {
-                                            MenuMark::Check
-                                        } else {
-                                            MenuMark::None
-                                        }),
+                                    MenuItem::action(
+                                        "toggle_helper",
+                                        i18n::tr("Beginner Helper Bar"),
+                                    )
+                                    .with_mark(if cfg.helper_bar {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    }),
+                                    MenuItem::action(
+                                        "toggle_suggest",
+                                        i18n::tr("Command Suggestions"),
+                                    )
+                                    .with_mark(if cfg.suggestions {
+                                        MenuMark::Check
+                                    } else {
+                                        MenuMark::None
+                                    }),
                                     MenuItem::Separator,
-                                    MenuItem::action("clear", "Clear Screen"),
-                                    MenuItem::action("zoom_in", "Zoom In").with_shortcut("Ctrl++"),
-                                    MenuItem::action("zoom_out", "Zoom Out")
+                                    MenuItem::action("clear", i18n::tr("Clear Screen")),
+                                    MenuItem::action("zoom_in", i18n::tr("Zoom In"))
+                                        .with_shortcut("Ctrl++"),
+                                    MenuItem::action("zoom_out", i18n::tr("Zoom Out"))
                                         .with_shortcut("Ctrl+-"),
-                                    MenuItem::action("zoom_reset", "Reset Zoom")
+                                    MenuItem::action("zoom_reset", i18n::tr("Reset Zoom"))
                                         .with_shortcut("Ctrl+0"),
                                     MenuItem::Separator,
-                                    MenuItem::action("preferences", "Preferences..."),
-                                    MenuItem::action("about", "About Terminal"),
+                                    MenuItem::action("preferences", i18n::tr("Preferences...")),
+                                    MenuItem::action("about", i18n::tr("About Terminal")),
                                 ];
                                 if let Some(act) = context_menu::show_context_menu(
                                     &conn,
@@ -3184,7 +3236,9 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                         }
                         if g0 == XK_TAB {
                             if let Some(suf) = suggestion_popup.selected_suffix().map(ToOwned::to_owned) {
-                                tabs[active_tab].active_pane().write_bytes(suf.as_bytes());
+                                if !has_control_chars(&suf) {
+                                    tabs[active_tab].active_pane().write_bytes(suf.as_bytes());
+                                }
                                 suggestion_popup.clear();
                                 need_repaint = true;
                                 continue;
@@ -3905,7 +3959,9 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
                                 pane.compute_ghost(&suggester, cfg.suggestions, false)
                             {
                                 pane.dismissed_ghost_for = None;
-                                pane.write_bytes(ghost.as_bytes());
+                                if !has_control_chars(&ghost) {
+                                    pane.write_bytes(ghost.as_bytes());
+                                }
                                 continue;
                             }
                         } else if matches!(g0, XK_RETURN | XK_KP_ENTER) {
@@ -3995,7 +4051,11 @@ fn run_terminal(opts: LaunchOpts) -> i32 {
 
         // Sync window title with active tab
         if opts.title_override.is_none() {
-            let want_title = format!("{} — NFUA Terminal", tabs[active_tab].title());
+            let want_title = format!(
+                "{} — {}",
+                tabs[active_tab].title(),
+                i18n::tr("NFUA Terminal")
+            );
             if want_title != last_win_title {
                 set_window_title(&conn, win, &want_title);
                 last_win_title = want_title;
@@ -4370,10 +4430,12 @@ fn pane_at_point(tab: &Tab, mx: i32, my: i32) -> Option<u64> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nfua-terminal 0.1.0");
@@ -4438,5 +4500,23 @@ mod tests {
         assert!(!blink_active(false, true, Duration::ZERO));
         assert!(!blink_active(true, false, Duration::ZERO));
         assert!(!blink_active(true, true, BLINK_IDLE_STOP));
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = nfua_common_rs::i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_terminal_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(i18n::tr("NFUA Terminal"), "Термінал NFUA");
+        assert_eq!(i18n::tr("Find in Scrollback"), "Знайти в історії буфера");
+        assert_eq!(i18n::tr("Terminal Preferences"), "Параметри термінала");
+        let chk = inspect_paste("sudo rm -rf /tmp/foo");
+        assert!(chk.reasons.iter().any(|r| r.contains("sudo")));
+        let _ = i18n::set_active_locale("en");
     }
 }

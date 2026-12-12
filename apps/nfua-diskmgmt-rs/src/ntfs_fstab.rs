@@ -18,7 +18,7 @@ use std::thread;
 use serde_json::{json, Value};
 use zbus::proxy::MethodFlags;
 
-use crate::actions::mutation_gate;
+use crate::actions::{in_harness, mutation_gate, verify_standin_bus_socket};
 use crate::model::{Layout, Volume};
 use crate::usbwriter;
 
@@ -31,11 +31,6 @@ pub const FSTAB_DEFAULT: &str = "/etc/fstab";
 pub const AUTOMOUNT_DIR: &str = "/mnt/nfua-disks";
 #[allow(dead_code)]
 pub const AUTOMOUNT_OPTS: &str = "nofail,nosuid,nodev,x-systemd.device-timeout=5s,x-gvfs-show";
-
-const SYSTEM_BUS_SOCKETS: &[&str] = &[
-    "/run/dbus/system_bus_socket",
-    "/var/run/dbus/system_bus_socket",
-];
 
 const CRITICAL_MOUNTS: &[&str] = &[
     "/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "/opt", "/srv", "/tmp", "/root",
@@ -71,45 +66,15 @@ pub fn helper_bus_address() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn in_test_harness() -> bool {
-    let home = env::var("HOME").unwrap_or_default();
-    if home.starts_with("/tmp") || home.starts_with("/var/tmp") || home.starts_with("/dev/shm") {
-        return true;
-    }
-    for k in [
-        "PYTEST_CURRENT_TEST",
-        "NFUA_TEST",
-        "NFUA_DISKMGMT_TEST",
-        "RUST_TEST_THREADS",
-    ] {
-        if env::var(k).map(|v| !v.is_empty()).unwrap_or(false) {
-            return true;
-        }
-    }
-    false
-}
-
 fn open_helper_connection() -> Result<zbus::blocking::Connection, String> {
     if let Some(addr) = helper_bus_address() {
-        let sock = addr
-            .strip_prefix("unix:path=")
-            .and_then(|rest| rest.split(',').next())
-            .unwrap_or("");
-        let sys_env = env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
-        if !addr.starts_with("unix:path=")
-            || SYSTEM_BUS_SOCKETS.contains(&sock)
-            || (!sys_env.is_empty() && addr == sys_env)
-        {
-            return Err(format!(
-                "refusing helper bus {addr:?}: it looks like the real system bus"
-            ));
-        }
+        verify_standin_bus_socket(&addr, "helper")?;
         return zbus::blocking::connection::Builder::address(addr.as_str())
             .map_err(|e| format!("invalid helper bus address: {e}"))?
             .build()
             .map_err(|e| format!("could not connect to stand-in helper bus: {e}"));
     }
-    if in_test_harness() {
+    if in_harness() {
         return Err("inside a test harness the real helper is never contacted".into());
     }
     zbus::blocking::Connection::system()
@@ -1204,7 +1169,10 @@ mod tests {
             parttype: String::new(),
             parttypename: String::new(),
             partflags: String::new(),
-            mounts: vec!["/run/media/user/kubuntu_qvo".into()],
+            mounts: vec!["/run/media/user/backup_ssd".into()],
+            held_mounts: Vec::new(),
+            held_paths: Vec::new(),
+            held_swap: false,
             fsavail: Some(500_000_000_000),
             fssize: Some(2_000_000_000_000),
             number: 1,
@@ -1260,7 +1228,7 @@ UUID=dddd-4444 none swap sw 0 0
         );
 
         // Unconfigured internal data drive shows clear manual-mount warning
-        let v_unconf = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
+        let v_unconf = sample_data_vol("eeee-5555", "backup_ssd", "/dev/sdf1", "ext4");
         assert_eq!(
             automount_status_line(&v_unconf, &entries),
             AUTOMOUNT_STATUS_NOT_CONFIGURED
@@ -1298,7 +1266,7 @@ UUID=dddd-4444 none swap sw 0 0
             assert!(automount_dry_run_preview(&sys_vol, true).starts_with("Refused:"));
 
             // Non-protected volume mounted at a root-owned unwritable path emits the exact tip.
-            let mut data_ro = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
+            let mut data_ro = sample_data_vol("eeee-5555", "backup_ssd", "/dev/sdf1", "ext4");
             data_ro.mounts = vec!["/".into()];
             assert_eq!(
                 root_owned_warning_for_volume(&data_ro),

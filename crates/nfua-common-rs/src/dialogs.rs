@@ -3,6 +3,8 @@
 //! Provides drop-in modal dialogs shared by NFUA OS Rust apps:
 //! - [`draw_nfua_logo_3x3`] — canonical strict 90° sharp-corner 3×3 NFUA emblem (`rx=0` always)
 //! - [`show_unsaved_changes_dialog`] — classic `Save` / `Don't Save` / `Cancel` guard
+//!   ([`show_unsaved_changes_dialog_hosted`] keeps the app serving its selections, sockets
+//!   and other windows through a [`ModalHost`] while the dialog is open)
 //! - [`show_confirm_dialog`] — standard or red danger confirmation modal
 //! - [`show_about_dialog`] — 1:1 with `nfua_common/qt/about.py` (logo, version badge, summary,
 //!   feature bullets, divider, monospace keycap shortcuts, scrollable when tall, `OK` button)
@@ -11,7 +13,7 @@
 //! Each dialog also exports a deterministic `render_*_into` function for offline pixel tests
 //! and `--shot` captures.
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -98,6 +100,49 @@ impl DlgRect {
 
     fn contains(self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// Index of the first rect containing `(px, py)`.
+fn hit_index(rects: &[DlgRect], px: i32, py: i32) -> Option<usize> {
+    rects.iter().position(|r| r.contains(px, py))
+}
+
+/// Mouse-up button activation: a left press arms the button under the pointer, the left
+/// release fires it only if the pointer is still over that same button; dragging off and
+/// releasing elsewhere cancels the click (classic push-button behaviour).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ButtonClick {
+    pressed: Option<usize>,
+}
+
+impl ButtonClick {
+    /// Left button went down over `hit` (or over no button).
+    fn press(&mut self, hit: Option<usize>) {
+        self.pressed = hit;
+    }
+
+    /// Left button went up over `hit`: returns the button to activate, if any.
+    fn release(&mut self, hit: Option<usize>) -> Option<usize> {
+        let armed = self.pressed.take();
+        if armed.is_some() && armed == hit {
+            armed
+        } else {
+            None
+        }
+    }
+
+    /// The button drawn pressed: the armed one, while the pointer is still over it.
+    fn shown(&self, hover: Option<usize>) -> Option<usize> {
+        if self.pressed.is_some() && self.pressed == hover {
+            self.pressed
+        } else {
+            None
+        }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.pressed.is_some()
     }
 }
 
@@ -230,6 +275,7 @@ fn draw_button(
     style: BtnStyle,
     focused: bool,
     hovered: bool,
+    pressed: bool,
 ) {
     let bdr_px = (1.0 * scale).round().max(1.0) as i32;
     let focus_px = (2.0 * scale).round().max(1.0) as i32;
@@ -256,6 +302,7 @@ fn draw_button(
             pal.fg,
         ),
     };
+    let bg = if pressed { pressed_shade(bg, pal.accent, style) } else { bg };
 
     surf.fill_rect(r.x, r.y, r.w, r.h, bg);
     surf.stroke_rect(r.x, r.y, r.w, r.h, if focused { focus_px } else { bdr_px }, bdr);
@@ -274,6 +321,15 @@ fn draw_button(
         FontRole::UiRegular,
         fg,
     );
+}
+
+/// Pressed-button fill: filled buttons darken, standard buttons take an accent tint.
+fn pressed_shade(bg: (u8, u8, u8), accent: (u8, u8, u8), style: BtnStyle) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8, t: f32| (f32::from(a) * (1.0 - t) + f32::from(b) * t).round() as u8;
+    match style {
+        BtnStyle::Standard => (mix(bg.0, accent.0, 0.3), mix(bg.1, accent.1, 0.3), mix(bg.2, accent.2, 0.3)),
+        BtnStyle::Primary | BtnStyle::Danger => (mix(bg.0, 0, 0.18), mix(bg.1, 0, 0.18), mix(bg.2, 0, 0.18)),
+    }
 }
 
 fn wrap_lines(
@@ -614,14 +670,20 @@ impl<'a> ModalWindow<'a> {
 
     /// Swallow the trailing `ButtonRelease` of a click that closed the modal, so it is not
     /// delivered to (and does not activate) the control under the pointer in the parent.
-    fn drain_held_buttons(&mut self) {
+    /// Events for other windows read meanwhile go to `forward`.
+    fn drain_held_buttons(&mut self, forward: &mut dyn FnMut(Event)) {
         if self.held_buttons == 0 {
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while self.held_buttons != 0 && Instant::now() < deadline {
             match self.conn.poll_for_event() {
-                Ok(Some(ev)) => self.held_buttons = update_held_buttons(self.held_buttons, &ev, self.win),
+                Ok(Some(ev)) => {
+                    self.held_buttons = update_held_buttons(self.held_buttons, &ev, self.win);
+                    if event_window(&ev) != Some(self.win) {
+                        forward(ev);
+                    }
+                }
                 Ok(None) => poll_x11(self.conn, 10),
                 Err(_) => break,
             }
@@ -654,7 +716,7 @@ impl<'a> ModalWindow<'a> {
 
 impl Drop for ModalWindow<'_> {
     fn drop(&mut self) {
-        self.drain_held_buttons();
+        self.drain_held_buttons(&mut |_| {});
         let _ = self.conn.unmap_window(self.win);
         self.surf.release(self.conn);
         let _ = self.conn.free_gc(self.gc);
@@ -675,6 +737,89 @@ fn poll_x11(conn: &RustConnection, timeout_ms: i32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hosted modals: the app keeps serving its clipboard, sockets and other windows
+// ---------------------------------------------------------------------------
+
+/// Lets the app that opened a modal keep the rest of its work going while the dialog runs
+/// its own event loop: X events the dialog does not use, and the app's own file descriptors.
+///
+/// The plain `show_*` functions use a host that drops foreign events and waits on nothing
+/// but the X connection, which is the classic modal behaviour.
+pub trait ModalHost {
+    /// An X event the dialog did not use: a `SelectionRequest` for a selection the app
+    /// owns, events for the app's other windows, input sent to the parent, and so on.
+    /// Selection requests should be answered right away; the rest may be queued.
+    fn foreign_event(&mut self, _ev: Event) {}
+
+    /// Extra file descriptors to wait on next to the X connection. Asked again on every
+    /// tick, so a socket server's changing client list is fine.
+    fn wait_fds(&mut self, _fds: &mut Vec<RawFd>) {}
+
+    /// Called after every wait (an extra descriptor became readable or the tick ran out).
+    fn service(&mut self) {}
+
+    /// `true` closes the dialog as Cancel at its next tick (the app is quitting).
+    fn wants_close(&self) -> bool {
+        false
+    }
+}
+
+/// The classic modal: foreign events are dropped, only the X connection is watched.
+struct NoHost;
+
+impl ModalHost for NoHost {}
+
+/// The window an event is addressed to, when it has one.
+fn event_window(ev: &Event) -> Option<Window> {
+    Some(match ev {
+        Event::Expose(e) => e.window,
+        Event::GraphicsExposure(e) => e.drawable,
+        Event::NoExposure(e) => e.drawable,
+        Event::KeyPress(e) => e.event,
+        Event::KeyRelease(e) => e.event,
+        Event::ButtonPress(e) => e.event,
+        Event::ButtonRelease(e) => e.event,
+        Event::MotionNotify(e) => e.event,
+        Event::EnterNotify(e) => e.event,
+        Event::LeaveNotify(e) => e.event,
+        Event::FocusIn(e) => e.event,
+        Event::FocusOut(e) => e.event,
+        Event::MapNotify(e) => e.window,
+        Event::UnmapNotify(e) => e.window,
+        Event::ConfigureNotify(e) => e.window,
+        Event::DestroyNotify(e) => e.window,
+        Event::ReparentNotify(e) => e.window,
+        Event::VisibilityNotify(e) => e.window,
+        Event::PropertyNotify(e) => e.window,
+        Event::ClientMessage(e) => e.window,
+        Event::ShmCompletion(e) => e.drawable,
+        _ => return None,
+    })
+}
+
+/// Wait up to `timeout_ms` for the X connection or any of the host's descriptors, then let
+/// the host service whatever became ready.
+fn poll_x11_hosted(conn: &RustConnection, timeout_ms: i32, host: &mut dyn ModalHost, fds: &mut Vec<RawFd>) {
+    fds.clear();
+    host.wait_fds(fds);
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(fds.len() + 1);
+    pfds.push(libc::pollfd {
+        fd: conn.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pfds.extend(fds.iter().filter(|&&fd| fd >= 0).map(|&fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }));
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+    host.service();
+}
+
 // ===========================================================================
 // 1. Unsaved Changes Confirmation Dialog ("Save" / "Don't Save" / "Cancel")
 // ===========================================================================
@@ -689,6 +834,7 @@ fn render_unsaved_inner(
     doc_name: &str,
     focused_btn: usize,
     hovered_btn: Option<usize>,
+    pressed_btn: Option<usize>,
 ) -> [DlgRect; 3] {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pal = DlgPalette::for_mode(light);
@@ -702,7 +848,7 @@ fn render_unsaved_inner(
     surf.fill_rect(0, top_h, w, h - top_h, pal.band_bg);
     surf.fill_rect(0, top_h, w, bdr_px, pal.divider);
 
-    let message = format!("Do you want to save changes to {doc_name}?");
+    let message = crate::i18n::tr("Do you want to save changes to {doc}?").replace("{doc}", doc_name);
     let msg_lpx = 11.5 * PT_TO_PX;
     let max_text_w = (w - s(40)).max(s(120));
     let lines = wrap_lines(text, &message, msg_lpx, scale, FontRole::UiRegular, max_text_w);
@@ -725,12 +871,20 @@ fn render_unsaved_inner(
         y += step_y;
     }
 
+    let labels = [
+        crate::i18n::tr("Save"),
+        crate::i18n::tr("Don't Save"),
+        crate::i18n::tr("Cancel"),
+    ];
     let bh = s(28);
     let by = top_h + (band_h - bh) / 2;
     let gap = s(8);
-    let w_cancel = s(80);
-    let w_dont = s(96);
-    let w_save = s(80);
+    let w_save = (text.measure_width(labels[0], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let w_dont = (text.measure_width(labels[1], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(96));
+    let w_cancel = (text.measure_width(labels[2], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
     let x_cancel = w - s(16) - w_cancel;
     let x_dont = x_cancel - gap - w_dont;
     let x_save = x_dont - gap - w_save;
@@ -740,7 +894,6 @@ fn render_unsaved_inner(
         DlgRect::new(x_dont, by, w_dont, bh),
         DlgRect::new(x_cancel, by, w_cancel, bh),
     ];
-    let labels = ["Save", "Don't Save", "Cancel"];
     for i in 0..3 {
         draw_button(
             surf,
@@ -756,6 +909,7 @@ fn render_unsaved_inner(
             },
             focused_btn == i,
             hovered_btn == Some(i),
+            pressed_btn == Some(i),
         );
     }
     rects
@@ -772,7 +926,7 @@ pub fn render_unsaved_changes_into(
     focused_btn: usize,
     hovered_btn: Option<usize>,
 ) {
-    let _ = render_unsaved_inner(surf, text, scale, light, doc_name, focused_btn, hovered_btn);
+    let _ = render_unsaved_inner(surf, text, scale, light, doc_name, focused_btn, hovered_btn, None);
 }
 
 /// Show a native modal Unsaved Changes dialog (`"Do you want to save changes to <doc_name>?"`)
@@ -788,31 +942,68 @@ pub fn show_unsaved_changes_dialog(
     doc_name: &str,
     on_parent_expose: &mut dyn FnMut(),
 ) -> UnsavedChoice {
+    show_unsaved_changes_dialog_hosted(
+        conn,
+        screen_num,
+        parent,
+        text,
+        scale,
+        light,
+        doc_name,
+        on_parent_expose,
+        &mut NoHost,
+    )
+}
+
+/// [`show_unsaved_changes_dialog`] for apps that must stay responsive while it is open:
+/// every X event the dialog does not use goes to `host` (in arrival order), and the
+/// host's descriptors are waited on and serviced on every tick.
+#[allow(clippy::too_many_arguments)]
+pub fn show_unsaved_changes_dialog_hosted(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    scale: f32,
+    light: bool,
+    doc_name: &str,
+    on_parent_expose: &mut dyn FnMut(),
+    host: &mut dyn ModalHost,
+) -> UnsavedChoice {
     let eff_scale = scale.max(0.5);
     let s = |v: i32| ((v as f32) * eff_scale).round() as i32;
-    let log_w = 436;
-    let msg = format!("Do you want to save changes to {doc_name}?");
+    let w_save = (text.measure_width(crate::i18n::tr("Save"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let w_dont = (text.measure_width(crate::i18n::tr("Don't Save"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(96));
+    let w_cancel = (text.measure_width(crate::i18n::tr("Cancel"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let min_btn_log_w = (((w_save + w_dont + w_cancel + s(16) + s(32)) as f32) / eff_scale).ceil() as i32;
+    let log_w = 436.max(min_btn_log_w);
+    let msg = crate::i18n::tr("Do you want to save changes to {doc}?").replace("{doc}", doc_name);
     let msg_lpx = 11.5 * PT_TO_PX;
     let lines = wrap_lines(text, &msg, msg_lpx, eff_scale, FontRole::UiRegular, s(log_w - 40));
     let (_, _, msg_lh) = text.line_metrics(msg_lpx, eff_scale, FontRole::UiRegular);
     let block_h = ((lines.len() as i32) * (msg_lh + s(4))).max(s(28));
     let log_h = ((block_h as f32 / eff_scale).ceil() as i32 + 104).clamp(150, 290);
 
-    let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, "Unsaved Changes", log_w, log_h, eff_scale) else {
+    let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, crate::i18n::tr("Unsaved Changes"), log_w, log_h, eff_scale) else {
         return UnsavedChoice::Cancel;
     };
 
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut focused: usize = 0; // 0 = Save (default), 1 = Don't Save, 2 = Cancel
     let mut hovered: Option<usize> = None;
+    let mut click = ButtonClick::default();
 
-    let mut btn_rects = render_unsaved_inner(&mut mw.surf, text, eff_scale, light, doc_name, focused, hovered);
+    let mut btn_rects = render_unsaved_inner(&mut mw.surf, text, eff_scale, light, doc_name, focused, hovered, click.shown(hovered));
     mw.map_and_present();
 
     let mut choice = UnsavedChoice::Cancel;
     let mut open = true;
+    let mut host_fds: Vec<RawFd> = Vec::new();
     while open {
-        if dialog_abort_requested() {
+        if dialog_abort_requested() || host.wants_close() {
             break;
         }
         let mut dirty = false;
@@ -856,10 +1047,14 @@ pub fn show_unsaved_changes_dialog(
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win && bp.detail == 1 => {
-                    if let Some(idx) = btn_rects
-                        .iter()
-                        .position(|r| r.contains(i32::from(bp.event_x), i32::from(bp.event_y)))
-                    {
+                    click.press(hit_index(&btn_rects, i32::from(bp.event_x), i32::from(bp.event_y)));
+                    dirty |= click.is_armed();
+                }
+                Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
+                    let was_armed = click.is_armed();
+                    let hit = hit_index(&btn_rects, i32::from(br.event_x), i32::from(br.event_y));
+                    dirty |= was_armed;
+                    if let Some(idx) = click.release(hit) {
                         choice = match idx {
                             0 => UnsavedChoice::Save,
                             1 => UnsavedChoice::DontSave,
@@ -913,19 +1108,24 @@ pub fn show_unsaved_changes_dialog(
                         _ => {}
                     }
                 }
-                _ => {}
+                other => {
+                    if event_window(&other) != Some(mw.win) {
+                        host.foreign_event(other);
+                    }
+                }
             }
         }
         if !open {
             break;
         }
         if dirty {
-            btn_rects = render_unsaved_inner(&mut mw.surf, text, eff_scale, light, doc_name, focused, hovered);
+            btn_rects = render_unsaved_inner(&mut mw.surf, text, eff_scale, light, doc_name, focused, hovered, click.shown(hovered));
             mw.present();
         }
-        poll_x11(conn, 16);
+        poll_x11_hosted(conn, 16, host, &mut host_fds);
     }
 
+    mw.drain_held_buttons(&mut |ev| host.foreign_event(ev));
     drop(mw);
     on_parent_expose();
     shm_surface::trim_heap();
@@ -945,6 +1145,7 @@ fn render_confirm_inner(
     opts: &ConfirmOpts<'_>,
     focused_btn: usize,
     hovered_btn: Option<usize>,
+    pressed_btn: Option<usize>,
 ) -> [DlgRect; 2] {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pal = DlgPalette::for_mode(light);
@@ -1016,12 +1217,12 @@ fn render_confirm_inner(
     }
 
     let confirm_lbl = if opts.confirm_label.is_empty() {
-        "OK"
+        crate::i18n::tr("OK")
     } else {
         opts.confirm_label
     };
     let cancel_lbl = if opts.cancel_label.is_empty() {
-        "Cancel"
+        crate::i18n::tr("Cancel")
     } else {
         opts.cancel_label
     };
@@ -1055,6 +1256,7 @@ fn render_confirm_inner(
         },
         focused_btn == 0,
         hovered_btn == Some(0),
+        pressed_btn == Some(0),
     );
     draw_button(
         surf,
@@ -1066,6 +1268,7 @@ fn render_confirm_inner(
         BtnStyle::Standard,
         focused_btn == 1,
         hovered_btn == Some(1),
+        pressed_btn == Some(1),
     );
     rects
 }
@@ -1081,7 +1284,7 @@ pub fn render_confirm_into(
     focused_btn: usize,
     hovered_btn: Option<usize>,
 ) {
-    let _ = render_confirm_inner(surf, text, scale, light, opts, focused_btn, hovered_btn);
+    let _ = render_confirm_inner(surf, text, scale, light, opts, focused_btn, hovered_btn, None);
 }
 
 /// Show a reusable confirmation dialog (`true` if confirmed, `false` if cancelled).
@@ -1122,7 +1325,7 @@ pub fn show_confirm_dialog(
     let log_h = ((content_px as f32 / eff_scale).ceil() as i32).clamp(160, 420);
 
     let title = if opts.title.is_empty() {
-        "Confirm"
+        crate::i18n::tr("Confirm")
     } else {
         opts.title
     };
@@ -1134,9 +1337,10 @@ pub fn show_confirm_dialog(
     // Safe default: Cancel focused on danger dialogs, Confirm focused on normal dialogs.
     let mut focused: usize = if opts.danger { 1 } else { 0 };
     let mut hovered: Option<usize> = None;
+    let mut click = ButtonClick::default();
 
     let mut btn_rects =
-        render_confirm_inner(&mut mw.surf, text, eff_scale, light, opts, focused, hovered);
+        render_confirm_inner(&mut mw.surf, text, eff_scale, light, opts, focused, hovered, click.shown(hovered));
     mw.map_and_present();
 
     let mut confirmed = false;
@@ -1186,10 +1390,14 @@ pub fn show_confirm_dialog(
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win && bp.detail == 1 => {
-                    if let Some(idx) = btn_rects
-                        .iter()
-                        .position(|r| r.contains(i32::from(bp.event_x), i32::from(bp.event_y)))
-                    {
+                    click.press(hit_index(&btn_rects, i32::from(bp.event_x), i32::from(bp.event_y)));
+                    dirty |= click.is_armed();
+                }
+                Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
+                    let was_armed = click.is_armed();
+                    let hit = hit_index(&btn_rects, i32::from(br.event_x), i32::from(br.event_y));
+                    dirty |= was_armed;
+                    if let Some(idx) = click.release(hit) {
                         confirmed = idx == 0;
                         open = false;
                     }
@@ -1220,7 +1428,7 @@ pub fn show_confirm_dialog(
         }
         if dirty {
             btn_rects =
-                render_confirm_inner(&mut mw.surf, text, eff_scale, light, opts, focused, hovered);
+                render_confirm_inner(&mut mw.surf, text, eff_scale, light, opts, focused, hovered, click.shown(hovered));
             mw.present();
         }
         poll_x11(conn, 16);
@@ -1252,6 +1460,7 @@ fn render_about_inner(
     info: &AboutInfo<'_>,
     scroll_px: &mut i32,
     hover_ok: bool,
+    pressed_ok: bool,
 ) -> ScrollRenderInfo {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pal = DlgPalette::for_mode(light);
@@ -1272,7 +1481,7 @@ fn render_about_inner(
     let title_lpx = 13.5 * PT_TO_PX;
     let (t_asc, t_desc, _) = text.line_metrics(title_lpx, scale, FontRole::UiBold);
     let app_label = if info.app_name.is_empty() {
-        "About"
+        crate::i18n::tr("About")
     } else {
         info.app_name
     };
@@ -1405,7 +1614,7 @@ fn render_about_inner(
             pad_x,
             y + sh_asc,
             w - pad_x,
-            "Keyboard Shortcuts",
+            crate::i18n::tr("Keyboard Shortcuts"),
             sec_lpx,
             scale,
             FontRole::UiBold,
@@ -1518,19 +1727,21 @@ fn render_about_inner(
         );
     }
 
-    let ok_w = s(84);
+    let ok_lbl = crate::i18n::tr("OK");
+    let ok_w = (text.measure_width(ok_lbl, UI_LPX, scale, FontRole::UiRegular) + s(28)).max(s(84));
     let ok_h = s(28);
     let ok_rect = DlgRect::new(w - pad_x - ok_w, h - s(16) - ok_h, ok_w, ok_h);
     draw_button(
         surf,
         text,
         ok_rect,
-        "OK",
+        ok_lbl,
         scale,
         &pal,
         BtnStyle::Primary,
         true,
         hover_ok,
+        pressed_ok,
     );
 
     ScrollRenderInfo {
@@ -1553,7 +1764,7 @@ pub fn render_about_into(
     hover_ok: bool,
 ) {
     let mut sp = scroll_px;
-    let _ = render_about_inner(surf, text, scale, light, info, &mut sp, hover_ok);
+    let _ = render_about_inner(surf, text, scale, light, info, &mut sp, hover_ok, false);
 }
 
 /// Show the standard NFUA OS About dialog (`Esc`/`Enter`/`OK`/close button dismisses).
@@ -1581,11 +1792,11 @@ pub fn show_about_dialog(
     let log_h = base_h.clamp(240, 680);
 
     let win_title = if info.app_name.is_empty() {
-        "About".to_string()
+        crate::i18n::tr("About").to_string()
     } else if info.app_name.to_ascii_lowercase().starts_with("about ") {
         info.app_name.to_string()
     } else {
-        format!("About {}", info.app_name)
+        format!("{} {}", crate::i18n::tr("About"), info.app_name)
     };
 
     let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, &win_title, log_w, log_h, eff_scale) else {
@@ -1595,9 +1806,10 @@ pub fn show_about_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut scroll_px = 0i32;
     let mut hover_ok = false;
+    let mut ok_click = ButtonClick::default();
     let mut dragging_sb: Option<i32> = None;
 
-    let mut info_r = render_about_inner(&mut mw.surf, text, eff_scale, light, info, &mut scroll_px, hover_ok);
+    let mut info_r = render_about_inner(&mut mw.surf, text, eff_scale, light, info, &mut scroll_px, hover_ok, ok_click.is_armed() && hover_ok);
     mw.map_and_present();
 
     let scroll_step = ((36.0 * eff_scale).round() as i32).max(16);
@@ -1657,12 +1869,20 @@ pub fn show_about_dialog(
                 }
                 Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
                     dragging_sb = None;
+                    if ok_click.is_armed() {
+                        dirty = true;
+                        let hit = hit_index(&[info_r.ok_rect], i32::from(br.event_x), i32::from(br.event_y));
+                        if ok_click.release(hit).is_some() {
+                            open = false;
+                        }
+                    }
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win => {
                     let (px, py) = (i32::from(bp.event_x), i32::from(bp.event_y));
                     if bp.detail == 1 {
                         if info_r.ok_rect.contains(px, py) {
-                            open = false;
+                            ok_click.press(Some(0));
+                            dirty = true;
                         } else if let Some(th) = info_r.sb_thumb {
                             if th.contains(px, py) {
                                 dragging_sb = Some(py - th.y);
@@ -1722,11 +1942,9 @@ pub fn show_about_dialog(
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != info_r.max_scroll {
-                                scroll_px = info_r.max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != info_r.max_scroll => {
+                            scroll_px = info_r.max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -1738,7 +1956,7 @@ pub fn show_about_dialog(
             break;
         }
         if dirty {
-            info_r = render_about_inner(&mut mw.surf, text, eff_scale, light, info, &mut scroll_px, hover_ok);
+            info_r = render_about_inner(&mut mw.surf, text, eff_scale, light, info, &mut scroll_px, hover_ok, ok_click.is_armed() && hover_ok);
             mw.present();
         }
         poll_x11(conn, 16);
@@ -1768,6 +1986,7 @@ fn render_shortcuts_inner(
     sections: &[(&str, &[(&str, &str)])],
     scroll_px: &mut i32,
     hover_ok: bool,
+    pressed_ok: bool,
 ) -> ScrollRenderInfo {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pal = DlgPalette::for_mode(light);
@@ -1912,7 +2131,7 @@ fn render_shortcuts_inner(
     let title_lpx = 12.5 * PT_TO_PX;
     let (t_asc, _, _) = text.line_metrics(title_lpx, scale, FontRole::UiBold);
     let heading_txt = if title.is_empty() {
-        "Keyboard Shortcuts"
+        crate::i18n::tr("Keyboard Shortcuts")
     } else {
         title
     };
@@ -1934,19 +2153,21 @@ fn render_shortcuts_inner(
     surf.fill_rect(0, foot_y, w, footer_h, pal.bg);
     surf.fill_rect(pad_x, foot_y + s(2), w - pad_x * 2, bdr_px, pal.divider);
 
-    let ok_w = s(84);
+    let ok_lbl = crate::i18n::tr("OK");
+    let ok_w = (text.measure_width(ok_lbl, UI_LPX, scale, FontRole::UiRegular) + s(28)).max(s(84));
     let ok_h = s(28);
     let ok_rect = DlgRect::new(w - pad_x - ok_w, foot_y + (footer_h - ok_h) / 2, ok_w, ok_h);
     draw_button(
         surf,
         text,
         ok_rect,
-        "OK",
+        ok_lbl,
         scale,
         &pal,
         BtnStyle::Primary,
         true,
         hover_ok,
+        pressed_ok,
     );
 
     ScrollRenderInfo {
@@ -1970,7 +2191,7 @@ pub fn render_shortcuts_into(
     hover_ok: bool,
 ) {
     let mut sp = scroll_px;
-    let _ = render_shortcuts_inner(surf, text, scale, light, title, sections, &mut sp, hover_ok);
+    let _ = render_shortcuts_inner(surf, text, scale, light, title, sections, &mut sp, hover_ok, false);
 }
 
 /// Show a clean 2-column scrollable Keyboard Shortcuts modal grouped by section headings.
@@ -1994,7 +2215,7 @@ pub fn show_shortcuts_dialog(
     let log_w = 560;
     let log_h = (130 + row_count * 32).clamp(260, 640);
     let win_title = if title.is_empty() {
-        "Keyboard Shortcuts"
+        crate::i18n::tr("Keyboard Shortcuts")
     } else {
         title
     };
@@ -2006,6 +2227,7 @@ pub fn show_shortcuts_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut scroll_px = 0i32;
     let mut hover_ok = false;
+    let mut ok_click = ButtonClick::default();
     let mut dragging_sb: Option<i32> = None;
 
     let mut info_r = render_shortcuts_inner(
@@ -2017,6 +2239,7 @@ pub fn show_shortcuts_dialog(
         sections,
         &mut scroll_px,
         hover_ok,
+        ok_click.is_armed() && hover_ok,
     );
     mw.map_and_present();
 
@@ -2077,12 +2300,20 @@ pub fn show_shortcuts_dialog(
                 }
                 Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
                     dragging_sb = None;
+                    if ok_click.is_armed() {
+                        dirty = true;
+                        let hit = hit_index(&[info_r.ok_rect], i32::from(br.event_x), i32::from(br.event_y));
+                        if ok_click.release(hit).is_some() {
+                            open = false;
+                        }
+                    }
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win => {
                     let (px, py) = (i32::from(bp.event_x), i32::from(bp.event_y));
                     if bp.detail == 1 {
                         if info_r.ok_rect.contains(px, py) {
-                            open = false;
+                            ok_click.press(Some(0));
+                            dirty = true;
                         } else if let Some(th) = info_r.sb_thumb {
                             if th.contains(px, py) {
                                 dragging_sb = Some(py - th.y);
@@ -2142,11 +2373,9 @@ pub fn show_shortcuts_dialog(
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != info_r.max_scroll {
-                                scroll_px = info_r.max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != info_r.max_scroll => {
+                            scroll_px = info_r.max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -2167,6 +2396,7 @@ pub fn show_shortcuts_dialog(
                 sections,
                 &mut scroll_px,
                 hover_ok,
+                ok_click.is_armed() && hover_ok,
             );
             mw.present();
         }
@@ -2181,6 +2411,41 @@ pub fn show_shortcuts_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_event_window_routes_foreign_events_and_selection_requests() {
+        use x11rb::protocol::xproto::{ExposeEvent, SelectionRequestEvent};
+        let expose = Event::Expose(ExposeEvent {
+            response_type: 12,
+            sequence: 0,
+            window: 0x42,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            count: 0,
+        });
+        assert_eq!(event_window(&expose), Some(0x42));
+        // Selection requests carry no "our window" and must always reach the host.
+        let sel = Event::SelectionRequest(SelectionRequestEvent {
+            response_type: 30,
+            sequence: 0,
+            time: 0,
+            owner: 0x42,
+            requestor: 0x77,
+            selection: 1,
+            target: 2,
+            property: 3,
+        });
+        assert_eq!(event_window(&sel), None);
+        // The default host drops everything and never asks the dialog to close.
+        let mut h = NoHost;
+        h.foreign_event(sel);
+        let mut fds = Vec::new();
+        h.wait_fds(&mut fds);
+        assert!(fds.is_empty());
+        assert!(!h.wants_close());
+    }
 
     #[test]
     fn test_focus_restore_target_prefers_parent_then_previous() {
@@ -2206,6 +2471,57 @@ mod tests {
         assert_eq!(held, 1 << 1);
         assert_eq!(update_held_buttons(held, &other, win), held, "other windows don't count");
         assert_eq!(update_held_buttons(held, &release, win), 0);
+    }
+
+    fn three_buttons() -> [DlgRect; 3] {
+        [DlgRect::new(10, 10, 80, 28), DlgRect::new(100, 10, 80, 28), DlgRect::new(190, 10, 80, 28)]
+    }
+
+    #[test]
+    fn test_button_press_then_release_inside_fires() {
+        let rects = three_buttons();
+        let mut click = ButtonClick::default();
+        click.press(hit_index(&rects, 120, 20));
+        assert!(click.is_armed());
+        assert_eq!(click.shown(Some(1)), Some(1), "armed button drawn pressed while hovered");
+        assert_eq!(click.release(hit_index(&rects, 150, 30)), Some(1), "release on the same button fires");
+        assert!(!click.is_armed(), "release always disarms");
+    }
+
+    #[test]
+    fn test_button_press_drag_off_release_cancels() {
+        let rects = three_buttons();
+        let mut click = ButtonClick::default();
+        click.press(hit_index(&rects, 20, 20));
+        assert_eq!(click.shown(None), None, "dragged off: no longer drawn pressed");
+        assert_eq!(click.release(hit_index(&rects, 400, 200)), None, "release outside cancels");
+        // Press on one button, release on another: nothing fires.
+        click.press(hit_index(&rects, 20, 20));
+        assert_eq!(click.shown(Some(2)), None);
+        assert_eq!(click.release(hit_index(&rects, 200, 20)), None);
+        // Drag off and back on before releasing still fires, like any push button.
+        click.press(hit_index(&rects, 200, 20));
+        assert_eq!(click.release(hit_index(&rects, 260, 30)), Some(2));
+    }
+
+    #[test]
+    fn test_button_release_without_press_never_fires() {
+        let rects = three_buttons();
+        let mut click = ButtonClick::default();
+        // The trailing release of the click that opened the dialog must not activate anything.
+        assert_eq!(click.release(hit_index(&rects, 20, 20)), None);
+        // A press on empty space arms nothing.
+        click.press(hit_index(&rects, 5, 5));
+        assert!(!click.is_armed());
+        assert_eq!(click.release(hit_index(&rects, 20, 20)), None);
+    }
+
+    #[test]
+    fn test_pressed_shade_differs_from_rest() {
+        let pal = DlgPalette::for_mode(true);
+        for (bg, style) in [(pal.btn_hover, BtnStyle::Standard), (pal.accent_hover, BtnStyle::Primary), (pal.danger_hover, BtnStyle::Danger)] {
+            assert_ne!(pressed_shade(bg, pal.accent, style), bg);
+        }
     }
 
     static APP_HANDLER_HITS: AtomicUsize = AtomicUsize::new(0);

@@ -178,6 +178,19 @@ fn resolve_service(
             &(iface, proto, name, stype, domain, 0i32, 0u32),
         )
         .ok()?;
+    type AvahiResolvedItem = (
+        i32,
+        i32,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        String,
+        u16,
+        Vec<Vec<u8>>,
+        u32,
+    );
     let (
         _i,
         _p,
@@ -190,19 +203,7 @@ fn resolve_service(
         port,
         txt,
         _flags,
-    ): (
-        i32,
-        i32,
-        String,
-        String,
-        String,
-        String,
-        i32,
-        String,
-        u16,
-        Vec<Vec<u8>>,
-        u32,
-    ) = reply.body().deserialize().ok()?;
+    ): AvahiResolvedItem = reply.body().deserialize().ok()?;
     Some(build_printer_entry(&rname, &rstype, &address, port, &txt))
 }
 
@@ -240,9 +241,16 @@ fn notify_printer(
     sess: Option<&Connection>,
     sent_ids: &Mutex<HashSet<u32>>,
 ) -> u32 {
-    let summary = format!("Printer ready: {}", p.name);
-    let where_str = if p.usb { "on USB" } else { "on the network" };
-    let body = format!("Found {where_str}. Open {TITLE} to add it with one click.");
+    nfua_common_rs::i18n::reload_active_locale();
+    let app_title = nfua_common_rs::i18n::tr(TITLE);
+    let summary = format!("{}: {}", nfua_common_rs::i18n::tr("Printer ready"), p.name);
+    let body = if p.usb {
+        nfua_common_rs::i18n::tr("Found on USB. Open Devices and Printers to add it with one click.")
+            .to_owned()
+    } else {
+        nfua_common_rs::i18n::tr("Found on the network. Open Devices and Printers to add it with one click.")
+            .to_owned()
+    };
 
     if let Ok(log_path) = env::var("NFUA_DEVICES_NOTIFY_LOG") {
         if !log_path.is_empty() {
@@ -252,7 +260,7 @@ fn notify_printer(
                 let line = json!({
                     "summary": summary,
                     "body": body,
-                    "app": TITLE,
+                    "app": app_title,
                     "uri": p.uri,
                     "secure": p.secure,
                 });
@@ -267,12 +275,12 @@ fn notify_printer(
     if let Some(c) = sess {
         let nid = send_notification_on(
             c,
-            TITLE,
+            app_title,
             APP,
             &summary,
             &body,
             false,
-            &["default", "Open"],
+            &["default", nfua_common_rs::i18n::tr("Open")],
             Some(APP),
         );
         if nid > 0 {
@@ -425,7 +433,13 @@ fn run_once() -> i32 {
 fn acquire_watch_lock() -> Option<fs::File> {
     let p = watch_lock_path();
     ensure_parent(&p);
-    let f = OpenOptions::new().create(true).read(true).write(true).open(&p).ok()?;
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&p)
+        .ok()?;
     // SAFETY: `flock` on an open file descriptor.
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -436,7 +450,7 @@ fn acquire_watch_lock() -> Option<fs::File> {
     Some(f)
 }
 
-fn spawn_action_click_listener(state: Arc<WatcherState>) {
+fn spawn_action_click_listener(state: Arc<WatcherState>, sess: Option<Connection>) {
     if env::var("NFUA_DEVICES_NOTIFY_LOG")
         .ok()
         .filter(|s| !s.is_empty())
@@ -445,7 +459,7 @@ fn spawn_action_click_listener(state: Arc<WatcherState>) {
     {
         return;
     }
-    let Ok(sess) = connect_session() else { return };
+    let Some(sess) = sess else { return };
     thread::spawn(move || {
         let Ok(rule) = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -512,7 +526,8 @@ fn run_watch() -> i32 {
         sent_ids: Mutex::new(HashSet::new()),
     });
 
-    spawn_action_click_listener(Arc::clone(&state));
+    let shared_sess = connect_session().ok();
+    spawn_action_click_listener(Arc::clone(&state), shared_sess.clone());
 
     // Background Avahi signal + NameOwnerChanged listener thread (zero polling!)
     let st_avahi = Arc::clone(&state);
@@ -533,7 +548,7 @@ fn run_watch() -> i32 {
         .browsers_active
         .store(initial_bpaths.len(), Ordering::Relaxed);
     thread::spawn(move || {
-        let sess = connect_session().ok();
+        let sess = shared_sess;
         let mut bpaths = initial_bpaths;
         let mut known_in_proc: HashSet<(String, String)> = HashSet::new();
         for msg in signals {
@@ -653,7 +668,8 @@ fn run_watch() -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -778,8 +794,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let seen = dir.join("printers-seen.json");
         let p = build_printer_entry("P1", "_ipps._tcp", "192.0.2.1", 631, &[b"uuid=id1".to_vec()]);
-        assert_eq!(mark_first_time_at(&seen, &[p.clone()]).len(), 1);
-        assert_eq!(mark_first_time_at(&seen, &[p]).len(), 0);
+        assert_eq!(mark_first_time_at(&seen, std::slice::from_ref(&p)).len(), 1);
+        assert_eq!(mark_first_time_at(&seen, std::slice::from_ref(&p)).len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

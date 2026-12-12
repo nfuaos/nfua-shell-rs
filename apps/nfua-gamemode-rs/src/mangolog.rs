@@ -100,8 +100,11 @@ pub fn stats(frames: &[f64]) -> Option<Map<String, Value>> {
     Some(m)
 }
 
+type NameTime = (usize, (i32, i32, i32, i32, i32, i32));
+type FieldStats<'a> = HashMap<&'a str, (Option<f64>, Option<f64>, usize)>;
+
 /// Find `YYYY-MM-DD_HH-MM-SS` inside `name`, returning `(byte_start, (y, m, d, hh, mm, ss))`.
-fn find_name_time(name: &str) -> Option<(usize, (i32, i32, i32, i32, i32, i32))> {
+fn find_name_time(name: &str) -> Option<NameTime> {
     let bytes = name.as_bytes();
     if bytes.len() < 19 {
         return None;
@@ -463,7 +466,7 @@ pub fn compare(run_list: &[Value], game: Option<&str>, a: &str, b: &str) -> Valu
     let mut spread = Map::new();
     let mut n_map = Map::new();
     let mut groups = Map::new();
-    let mut raw: HashMap<String, HashMap<&str, (Option<f64>, Option<f64>, usize)>> = HashMap::new();
+    let mut raw: HashMap<String, FieldStats<'_>> = HashMap::new();
 
     for (k, rs) in &by {
         counts.insert(k.clone(), json!(rs.len()));
@@ -619,7 +622,7 @@ pub fn next_mode(run_list: &[Value], game: &str, per_mode: usize, since: f64) ->
 
 pub fn launch_option(folder: &str, seconds: u64, wrapper: &str) -> String {
     let cfg = format!(
-        "read_cfg,no_display,output_folder={folder},log_duration={seconds},toggle_logging=Shift_L+F2,log_interval=0"
+        "read_cfg,output_folder={folder},log_duration={seconds},toggle_logging=Shift_L+F2,log_interval=0"
     );
     if wrapper.is_empty() {
         format!("MANGOHUD=1 MANGOHUD_CONFIG={cfg} %command%")

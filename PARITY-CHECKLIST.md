@@ -178,6 +178,7 @@ Tracks every completed and in-progress pilot inside `nfua-rust-lab`, verified A/
 - **Verified 4K Live Benchmarks (`bench/out/live_wallpapers/results.json`):**
   - **Aurora Silk 4K (`3840×2160`):** **`p50 = 3.19 ms` / `p95 = 3.29 ms`** (Q12 1024-entry sine LUT + 8-band `std::thread::scope`)
   - **Starfield 4K (`3840×2160`):** **`p50 = 1.62 ms` / `p95 = 2.32 ms`** (320-star 3-layer parallax drift)
+  - **Polyhedra 4K (`3840×2160`):** **`≈ 1.4–1.8 ms` / incremental frame** (release, 16 cores; `polyhedra_preview` ignored test). Morphing octahedron → stella octangula → cuboctahedron → icosahedron → small stellated dodecahedron → great dodecahedron → great stellated dodecahedron → dodecahedron; exact face planes unit-tested; fixed ≈ 19 % dirty square with a `1/z` z-buffer; incremental frames pixel-identical to full ones.
   - **R18 Hue-Shift 4K (`3840×2160`):** **`p50 = 5.54 ms` / `p95 = 5.65 ms`**
   - **Strict `0.00%` CPU Auto-Pause Proof:** Active 20 FPS Aurora (`27.5%` across 8 threads, `42.52 MB` RSS / `19.31 MB` PSS) drops to **`0.00%` CPU** with **`0` frames ticked** the instant a fullscreen/maximized window covers the desktop (or on battery / LockWatch), resuming cleanly in **`19.83 ms`**!
   - **Hardware Video Wallpapers (`mpv --wid=<xid>`):** `MpvWallpaperGuard` with JSON IPC `set_property pause` + `SIGSTOP`/`SIGCONT` fallback + compile-time leak-proof RAII `Drop` (zero orphaned `mpv` processes) + graceful fallback to static wallpaper when file/binary is missing.

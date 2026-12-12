@@ -148,7 +148,11 @@ pub fn note_palette(colour: &str, light: bool, accent: Rgb) -> NotePalette {
 }
 
 pub fn list_palette(light: bool, accent: Rgb) -> ListPalette {
-    let tok = tokens_for(light, accent);
+    list_palette_with_tokens(tokens_for(light, accent))
+}
+
+pub fn list_palette_with_tokens(tok: ModernTokens) -> ListPalette {
+    let light = tok.is_light;
     let accent_hover = if light {
         mix_rgb(tok.accent, (0, 0, 0), 0.12)
     } else {
@@ -570,12 +574,12 @@ pub fn draw_format_icon(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     key: &str,
-    x: i32,
-    y: i32,
+    pos: (i32, i32),
     size: i32,
     scale: f32,
     rgb: Rgb,
 ) {
+    let (x, y) = pos;
     let stroke = ((size as f32) / 14.0).max(1.3);
     match key {
         "bold" => {

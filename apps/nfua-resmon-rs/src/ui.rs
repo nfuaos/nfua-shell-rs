@@ -9,6 +9,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -414,6 +415,7 @@ fn proc_dim(p: &Proc) -> RowDim {
 
 fn proc_cpu_row(p: &Proc) -> TableRow {
     let status = p.status();
+    let status_tr = i18n::tr(status);
     let cpu_r = p.cpu.round();
     TableRow {
         key: format!("{}:{}", p.pid, p.start),
@@ -423,7 +425,7 @@ fn proc_cpu_row(p: &Proc) -> TableRow {
             p.image.clone(),
             p.pid.to_string(),
             p.desc.clone(),
-            status.to_string(),
+            status_tr.to_string(),
             n0(p.threads as f64),
             pct0(cpu_r),
             n2(p.cpu_avg),
@@ -432,7 +434,7 @@ fn proc_cpu_row(p: &Proc) -> TableRow {
             SortVal::Text(p.image.to_lowercase()),
             SortVal::Num(p.pid as f64),
             SortVal::Text(p.desc.to_lowercase()),
-            SortVal::Text(status.to_lowercase()),
+            SortVal::Text(status_tr.to_lowercase()),
             SortVal::Num(p.threads as f64),
             SortVal::Num(cpu_r),
             SortVal::Num((p.cpu_avg * 100.0).round() / 100.0),
@@ -565,7 +567,7 @@ impl ResMonApp {
             search_text: String::new(),
             search_focused: false,
             search_active: false,
-            search_note: "Tick processes above to see their handles and modules, or search.".into(),
+            search_note: i18n::tr("Tick processes above to see their handles and modules, or search.").into(),
             search_rect: Rect::default(),
             search_clear_rect: Rect::default(),
             detail_for: None,
@@ -594,6 +596,40 @@ impl ResMonApp {
 
     pub fn px(&self, v: i32) -> i32 {
         ((v as f32) * self.scale).round() as i32
+    }
+
+    pub fn window_title(&self) -> String {
+        if self.monitoring {
+            i18n::tr(DISPLAY_NAME).to_string()
+        } else if i18n::current_locale() == "en" {
+            format!("{DISPLAY_NAME} (Monitoring Stopped)")
+        } else {
+            format!(
+                "{} ({}: {})",
+                i18n::tr(DISPLAY_NAME),
+                i18n::tr("Monitoring"),
+                i18n::tr("Stopped")
+            )
+        }
+    }
+
+    pub fn on_locale_changed(&mut self) {
+        for tab_secs in &mut self.sections {
+            for sec in tab_secs {
+                if let Some(t) = sec.table.as_mut() {
+                    t.widths_initialized = false;
+                }
+            }
+        }
+        self.detail_for = None;
+        if self.search_active {
+            self.run_handle_search();
+        } else {
+            if self.ticked.is_empty() {
+                self.search_note = i18n::tr("Tick processes above to see their handles and modules, or search.").into();
+            }
+            self.refresh_tab_tables();
+        }
     }
 
     pub fn current_tab_name(&self) -> &'static str {
@@ -770,10 +806,12 @@ impl ResMonApp {
         if names.is_empty() {
             Vec::new()
         } else {
-            vec![HeaderPart {
-                color: None,
-                text: format!("Filtered by {}", names.join(", ")),
-            }]
+            let text = if i18n::current_locale() == "en" {
+                format!("Filtered by {}", names.join(", "))
+            } else {
+                format!("{} {}", i18n::tr("Filter:"), names.join(", "))
+            };
+            vec![HeaderPart { color: None, text }]
         }
     }
 
@@ -809,6 +847,7 @@ impl ResMonApp {
                         let s = a.send_bps.round();
                         let r = a.receive_bps.round();
                         let tot = a.total_bps.round();
+                        let addr = i18n::tr_dyn(&a.address).into_owned();
                         TableRow {
                             key: format!("{}:{}", a.pid, a.address),
                             pid: Some(a.pid),
@@ -816,7 +855,7 @@ impl ResMonApp {
                             cells: vec![
                                 a.image.clone(),
                                 a.pid.to_string(),
-                                a.address.clone(),
+                                addr.clone(),
                                 n0(s),
                                 n0(r),
                                 n0(tot),
@@ -824,7 +863,7 @@ impl ResMonApp {
                             sort_vals: vec![
                                 SortVal::Text(a.image.to_lowercase()),
                                 SortVal::Num(a.pid as f64),
-                                SortVal::Text(a.address.to_lowercase()),
+                                SortVal::Text(addr.to_lowercase()),
                                 SortVal::Num(s),
                                 SortVal::Num(r),
                                 SortVal::Num(tot),
@@ -840,9 +879,13 @@ impl ResMonApp {
                     .collect();
 
                 let freq_text = if self.sampler.freq_available {
-                    format!("{}% Maximum Frequency", pct0(self.sampler.freq_pct))
+                    if i18n::current_locale() == "en" {
+                        format!("{}% Maximum Frequency", pct0(self.sampler.freq_pct))
+                    } else {
+                        format!("{}% {}", pct0(self.sampler.freq_pct), i18n::tr("maximum frequency"))
+                    }
                 } else {
-                    "Maximum Frequency n/a".to_string()
+                    i18n::tr("Maximum Frequency n/a").to_string()
                 };
                 let disk_io_sum = self.sampler.disk_total.0 + self.sampler.disk_total.1;
                 let net_io_sum = self.sampler.net_total.0 + self.sampler.net_total.1;
@@ -859,8 +902,16 @@ impl ResMonApp {
                         t.set_rows(cpu_rows, &self.ticked);
                     }
                 }
+                let en_loc = i18n::current_locale() == "en";
                 secs[0].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Cpu), text: format!("{}% CPU Usage", pct0(self.sampler.cpu_total)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Cpu),
+                        text: if en_loc {
+                            format!("{}% CPU Usage", pct0(self.sampler.cpu_total))
+                        } else {
+                            format!("{}% {}", pct0(self.sampler.cpu_total), i18n::tr("CPU"))
+                        },
+                    },
                     HeaderPart { color: Some(ColorKey::Cpu2), text: freq_text },
                 ];
 
@@ -870,8 +921,22 @@ impl ResMonApp {
                     }
                 }
                 secs[1].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Disk), text: format!("{} Disk I/O", bps_text(disk_io_sum)) },
-                    HeaderPart { color: Some(ColorKey::Disk2), text: format!("{}% Highest Active Time", pct0(self.sampler.disk_busiest)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Disk),
+                        text: if en_loc {
+                            format!("{} Disk I/O", bps_text(disk_io_sum))
+                        } else {
+                            format!("{} — {}", i18n::tr("Disk"), bps_text(disk_io_sum))
+                        },
+                    },
+                    HeaderPart {
+                        color: Some(ColorKey::Disk2),
+                        text: if en_loc {
+                            format!("{}% Highest Active Time", pct0(self.sampler.disk_busiest))
+                        } else {
+                            format!("{}% {}", pct0(self.sampler.disk_busiest), i18n::tr("Active time"))
+                        },
+                    },
                 ];
                 secs[1].parts.extend(fp.clone());
 
@@ -881,8 +946,22 @@ impl ResMonApp {
                     }
                 }
                 secs[2].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Net), text: format!("{} Network I/O", bits(net_io_sum)) },
-                    HeaderPart { color: Some(ColorKey::Net2), text: format!("{}% Network Utilization", pct0(net_util)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Net),
+                        text: if en_loc {
+                            format!("{} Network I/O", bits(net_io_sum))
+                        } else {
+                            format!("{} — {}", i18n::tr("Network"), bits(net_io_sum))
+                        },
+                    },
+                    HeaderPart {
+                        color: Some(ColorKey::Net2),
+                        text: if en_loc {
+                            format!("{}% Network Utilization", pct0(net_util))
+                        } else {
+                            format!("{}% {}", pct0(net_util), i18n::tr("Utilization"))
+                        },
+                    },
                 ];
                 secs[2].parts.extend(fp.clone());
 
@@ -892,8 +971,18 @@ impl ResMonApp {
                     }
                 }
                 secs[3].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Mem), text: format!("{} Hard Faults/sec", n0(self.sampler.hard_faults)) },
-                    HeaderPart { color: Some(ColorKey::Mem2), text: format!("{}% Used Physical Memory", pct0(self.sampler.mem.used_pct)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Mem),
+                        text: format!("{} {}", n0(self.sampler.hard_faults), i18n::tr("Hard Faults/sec")),
+                    },
+                    HeaderPart {
+                        color: Some(ColorKey::Mem2),
+                        text: if en_loc {
+                            format!("{}% Used Physical Memory", pct0(self.sampler.mem.used_pct))
+                        } else {
+                            format!("{}% {}", pct0(self.sampler.mem.used_pct), i18n::tr("Used Physical Memory"))
+                        },
+                    },
                 ];
                 secs[3].parts.extend(fp);
             }
@@ -910,10 +999,21 @@ impl ResMonApp {
                 } else {
                     all_procs.clone()
                 };
+                let en_loc = i18n::current_locale() == "en";
                 let svc_rows: Vec<TableRow> = details::services(&svc_procs)
                     .into_iter()
                     .map(|sv| {
                         let cpu_r = sv.cpu.round();
+                        let status_tr = i18n::tr_dyn(&sv.status).into_owned();
+                        let group_tr = if en_loc {
+                            sv.group.clone()
+                        } else if sv.group == "user" {
+                            i18n::tr("User").to_string()
+                        } else if sv.group == "system" {
+                            i18n::tr("System").to_string()
+                        } else {
+                            i18n::tr_dyn(&sv.group).into_owned()
+                        };
                         TableRow {
                             key: format!("{}:{}", sv.unit, sv.pid),
                             pid: Some(sv.pid),
@@ -922,8 +1022,8 @@ impl ResMonApp {
                                 sv.name.clone(),
                                 sv.pid.to_string(),
                                 sv.description.clone(),
-                                sv.status.clone(),
-                                sv.group.clone(),
+                                status_tr.clone(),
+                                group_tr.clone(),
                                 pct0(cpu_r),
                                 n2(sv.cpu_avg),
                             ],
@@ -931,8 +1031,8 @@ impl ResMonApp {
                                 SortVal::Text(sv.name.to_lowercase()),
                                 SortVal::Num(sv.pid as f64),
                                 SortVal::Text(sv.description.to_lowercase()),
-                                SortVal::Text(sv.status.to_lowercase()),
-                                SortVal::Text(sv.group.to_lowercase()),
+                                SortVal::Text(status_tr.to_lowercase()),
+                                SortVal::Text(group_tr.to_lowercase()),
                                 SortVal::Num(cpu_r),
                                 SortVal::Num((sv.cpu_avg * 100.0).round() / 100.0),
                             ],
@@ -947,9 +1047,13 @@ impl ResMonApp {
                     .map(|p| p.cpu)
                     .sum();
                 let freq_text = if self.sampler.freq_available {
-                    format!("{}% Maximum Frequency", pct0(self.sampler.freq_pct))
+                    if en_loc {
+                        format!("{}% Maximum Frequency", pct0(self.sampler.freq_pct))
+                    } else {
+                        format!("{}% {}", pct0(self.sampler.freq_pct), i18n::tr("maximum frequency"))
+                    }
                 } else {
-                    "Maximum Frequency n/a".to_string()
+                    i18n::tr("Maximum Frequency n/a").to_string()
                 };
 
                 let handles_open = self.sections[1][2].open;
@@ -969,21 +1073,31 @@ impl ResMonApp {
                                 let (h, d1) = details::handles(p.pid, &p.image, &self.sampler.root);
                                 let (m, d2) = details::modules(p.pid, &p.image, &self.sampler.root);
                                 for x in h {
+                                    let kind_tr = i18n::tr_dyn(&x.kind).into_owned();
                                     hs.push(TableRow {
                                         key: format!("{}:{}", x.pid, x.fd),
                                         pid: Some(x.pid),
                                         start: Some(p.start),
-                                        cells: vec![x.image.clone(), x.pid.to_string(), x.kind.clone(), x.name.clone()],
+                                        cells: vec![x.image.clone(), x.pid.to_string(), kind_tr.clone(), x.name.clone()],
                                         sort_vals: vec![
                                             SortVal::Text(x.image.to_lowercase()),
                                             SortVal::Num(x.pid as f64),
-                                            SortVal::Text(x.kind.to_lowercase()),
+                                            SortVal::Text(kind_tr.to_lowercase()),
                                             SortVal::Text(x.name.to_lowercase()),
                                         ],
                                         dim: RowDim::Normal,
                                     });
                                 }
                                 for x in m {
+                                    let disp_path = if !en_loc {
+                                        if let Some(stem) = x.path.strip_suffix(" (deleted)") {
+                                            format!("{stem}{}", i18n::tr(" (deleted)"))
+                                        } else {
+                                            x.path.clone()
+                                        }
+                                    } else {
+                                        x.path.clone()
+                                    };
                                     ms.push(TableRow {
                                         key: format!("{}:{}", x.pid, x.path),
                                         pid: Some(x.pid),
@@ -993,14 +1107,14 @@ impl ResMonApp {
                                             x.pid.to_string(),
                                             x.name.clone(),
                                             x.version.clone(),
-                                            x.path.clone(),
+                                            disp_path.clone(),
                                         ],
                                         sort_vals: vec![
                                             SortVal::Text(x.image.to_lowercase()),
                                             SortVal::Num(x.pid as f64),
                                             SortVal::Text(x.name.to_lowercase()),
                                             SortVal::Text(x.version.to_lowercase()),
-                                            SortVal::Text(x.path.to_lowercase()),
+                                            SortVal::Text(disp_path.to_lowercase()),
                                         ],
                                         dim: RowDim::Normal,
                                     });
@@ -1017,11 +1131,15 @@ impl ResMonApp {
                             t.set_rows(ms, &self.ticked);
                         }
                         self.search_note = if denied > 0 {
-                            format!("Access denied for {denied} ticked process(es) of other users.")
+                            if en_loc {
+                                format!("Access denied for {denied} ticked process(es) of other users.")
+                            } else {
+                                format!("{} ({denied})", i18n::tr("Access denied"))
+                            }
                         } else if has_filter {
                             String::new()
                         } else {
-                            "Tick processes above to see their handles and modules, or search.".into()
+                            i18n::tr("Tick processes above to see their handles and modules, or search.").into()
                         };
                     }
                 }
@@ -1033,7 +1151,14 @@ impl ResMonApp {
                     }
                 }
                 secs[0].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Cpu), text: format!("{}% CPU Usage", pct0(self.sampler.cpu_total)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Cpu),
+                        text: if en_loc {
+                            format!("{}% CPU Usage", pct0(self.sampler.cpu_total))
+                        } else {
+                            format!("{}% {}", pct0(self.sampler.cpu_total), i18n::tr("CPU"))
+                        },
+                    },
                     HeaderPart { color: Some(ColorKey::Cpu2), text: freq_text },
                 ];
 
@@ -1044,12 +1169,16 @@ impl ResMonApp {
                 }
                 secs[1].parts = vec![HeaderPart {
                     color: Some(ColorKey::Cpu),
-                    text: format!("{}% Service CPU Usage", pct0(svc_cpu)),
+                    text: if en_loc {
+                        format!("{}% Service CPU Usage", pct0(svc_cpu))
+                    } else {
+                        format!("{}% {}", pct0(svc_cpu), i18n::tr("Service CPU Usage"))
+                    },
                 }];
                 secs[1].parts.extend(fp.clone());
 
                 secs[2].parts = if self.search_active {
-                    vec![HeaderPart { color: None, text: "Search results".into() }]
+                    vec![HeaderPart { color: None, text: i18n::tr("Search results").into() }]
                 } else {
                     fp.clone()
                 };
@@ -1060,6 +1189,7 @@ impl ResMonApp {
                 let mem_rows: Vec<TableRow> =
                     self.sampler.procs.values().map(proc_mem_row).collect();
                 let m = &self.sampler.mem;
+                let en_loc = i18n::current_locale() == "en";
                 let secs = &mut self.sections[2];
                 if secs[0].open {
                     if let Some(t) = secs[0].table.as_mut() {
@@ -1068,11 +1198,29 @@ impl ResMonApp {
                 }
                 secs[0].parts = vec![HeaderPart {
                     color: Some(ColorKey::Mem),
-                    text: format!("{}% Used Physical Memory", pct0(m.used_pct)),
+                    text: if en_loc {
+                        format!("{}% Used Physical Memory", pct0(m.used_pct))
+                    } else {
+                        format!("{}% {}", pct0(m.used_pct), i18n::tr("Used Physical Memory"))
+                    },
                 }];
                 secs[1].parts = vec![
-                    HeaderPart { color: None, text: format!("{} MB In Use", mb(m.in_use)) },
-                    HeaderPart { color: None, text: format!("{} MB Available", mb(m.available)) },
+                    HeaderPart {
+                        color: None,
+                        text: if en_loc {
+                            format!("{} MB In Use", mb(m.in_use))
+                        } else {
+                            format!("{} {} {}", mb(m.in_use), i18n::tr("MB"), i18n::tr("In Use"))
+                        },
+                    },
+                    HeaderPart {
+                        color: None,
+                        text: if en_loc {
+                            format!("{} MB Available", mb(m.available))
+                        } else {
+                            format!("{} {} {}", mb(m.available), i18n::tr("MB"), i18n::tr("Available"))
+                        },
+                    },
                 ];
             }
             3 => {
@@ -1162,6 +1310,7 @@ impl ResMonApp {
 
                 let disk_io_sum = self.sampler.disk_total.0 + self.sampler.disk_total.1;
                 let n_disks = self.sampler.disks.len();
+                let en_loc = i18n::current_locale() == "en";
                 let secs = &mut self.sections[3];
                 if secs[0].open {
                     if let Some(t) = secs[0].table.as_mut() {
@@ -1169,8 +1318,22 @@ impl ResMonApp {
                     }
                 }
                 secs[0].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Disk), text: format!("{} Disk I/O", bps_text(disk_io_sum)) },
-                    HeaderPart { color: Some(ColorKey::Disk2), text: format!("{}% Highest Active Time", pct0(self.sampler.disk_busiest)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Disk),
+                        text: if en_loc {
+                            format!("{} Disk I/O", bps_text(disk_io_sum))
+                        } else {
+                            format!("{} — {}", i18n::tr("Disk"), bps_text(disk_io_sum))
+                        },
+                    },
+                    HeaderPart {
+                        color: Some(ColorKey::Disk2),
+                        text: if en_loc {
+                            format!("{}% Highest Active Time", pct0(self.sampler.disk_busiest))
+                        } else {
+                            format!("{}% {}", pct0(self.sampler.disk_busiest), i18n::tr("Active time"))
+                        },
+                    },
                 ];
                 if secs[1].open {
                     if let Some(t) = secs[1].table.as_mut() {
@@ -1185,7 +1348,11 @@ impl ResMonApp {
                 }
                 secs[2].parts = vec![HeaderPart {
                     color: None,
-                    text: format!("{n_disks} disk(s)"),
+                    text: if en_loc {
+                        format!("{n_disks} disk(s)")
+                    } else {
+                        format!("{}: {n_disks}", i18n::tr("Disks"))
+                    },
                 }];
             }
             4 => {
@@ -1206,6 +1373,7 @@ impl ResMonApp {
                         let s = a.send_bps.round();
                         let r = a.receive_bps.round();
                         let tot = a.total_bps.round();
+                        let addr = i18n::tr_dyn(&a.address).into_owned();
                         TableRow {
                             key: format!("{}:{}", a.pid, a.address),
                             pid: Some(a.pid),
@@ -1213,7 +1381,7 @@ impl ResMonApp {
                             cells: vec![
                                 a.image.clone(),
                                 a.pid.to_string(),
-                                a.address.clone(),
+                                addr.clone(),
                                 n0(s),
                                 n0(r),
                                 n0(tot),
@@ -1221,7 +1389,7 @@ impl ResMonApp {
                             sort_vals: vec![
                                 SortVal::Text(a.image.to_lowercase()),
                                 SortVal::Num(a.pid as f64),
-                                SortVal::Text(a.address.to_lowercase()),
+                                SortVal::Text(addr.to_lowercase()),
                                 SortVal::Num(s),
                                 SortVal::Num(r),
                                 SortVal::Num(tot),
@@ -1291,7 +1459,7 @@ impl ResMonApp {
                         .map(|l| {
                             let pid_s = l.pid.map(|p| p.to_string()).unwrap_or_default();
                             let fw_s = if self.fw_value.is_some() {
-                                firewall::status_of(self.fw_value.as_ref(), l.port, &l.protocol).to_string()
+                                i18n::tr(firewall::status_of(self.fw_value.as_ref(), l.port, &l.protocol)).to_string()
                             } else {
                                 String::new()
                             };
@@ -1331,6 +1499,7 @@ impl ResMonApp {
                     .map(|a| a.util)
                     .fold(0.0f64, f64::max);
                 let n_conns = self.sampler.conns.len();
+                let en_loc = i18n::current_locale() == "en";
                 let secs = &mut self.sections[4];
                 if secs[0].open {
                     if let Some(t) = secs[0].table.as_mut() {
@@ -1338,8 +1507,22 @@ impl ResMonApp {
                     }
                 }
                 secs[0].parts = vec![
-                    HeaderPart { color: Some(ColorKey::Net), text: format!("{} Network I/O", bits(net_io_sum)) },
-                    HeaderPart { color: Some(ColorKey::Net2), text: format!("{}% Network Utilization", pct0(net_util)) },
+                    HeaderPart {
+                        color: Some(ColorKey::Net),
+                        text: if en_loc {
+                            format!("{} Network I/O", bits(net_io_sum))
+                        } else {
+                            format!("{} — {}", i18n::tr("Network"), bits(net_io_sum))
+                        },
+                    },
+                    HeaderPart {
+                        color: Some(ColorKey::Net2),
+                        text: if en_loc {
+                            format!("{}% Network Utilization", pct0(net_util))
+                        } else {
+                            format!("{}% {}", pct0(net_util), i18n::tr("Utilization"))
+                        },
+                    },
                 ];
                 if secs[1].open {
                     if let Some(t) = secs[1].table.as_mut() {
@@ -1354,7 +1537,11 @@ impl ResMonApp {
                 }
                 secs[2].parts = vec![HeaderPart {
                     color: None,
-                    text: format!("{n_conns} Active TCP Connections"),
+                    text: if en_loc {
+                        format!("{n_conns} Active TCP Connections")
+                    } else {
+                        format!("{}: {n_conns}", i18n::tr("TCP Connections"))
+                    },
                 }];
                 secs[2].parts.extend(fp.clone());
                 if secs[3].open {
@@ -1379,25 +1566,37 @@ impl ResMonApp {
         let count = rows.len();
         let trows: Vec<TableRow> = rows
             .into_iter()
-            .map(|x| TableRow {
-                key: format!("{}:{}", x.pid, x.fd),
-                pid: Some(x.pid),
-                start: self.sampler.procs.get(&x.pid).map(|p| p.start),
-                cells: vec![x.image.clone(), x.pid.to_string(), x.kind.clone(), x.name.clone()],
-                sort_vals: vec![
-                    SortVal::Text(x.image.to_lowercase()),
-                    SortVal::Num(x.pid as f64),
-                    SortVal::Text(x.kind.to_lowercase()),
-                    SortVal::Text(x.name.to_lowercase()),
-                ],
-                dim: RowDim::Normal,
+            .map(|x| {
+                let kind_tr = i18n::tr_dyn(&x.kind).into_owned();
+                TableRow {
+                    key: format!("{}:{}", x.pid, x.fd),
+                    pid: Some(x.pid),
+                    start: self.sampler.procs.get(&x.pid).map(|p| p.start),
+                    cells: vec![x.image.clone(), x.pid.to_string(), kind_tr.clone(), x.name.clone()],
+                    sort_vals: vec![
+                        SortVal::Text(x.image.to_lowercase()),
+                        SortVal::Num(x.pid as f64),
+                        SortVal::Text(kind_tr.to_lowercase()),
+                        SortVal::Text(x.name.to_lowercase()),
+                    ],
+                    dim: RowDim::Normal,
+                }
             })
             .collect();
         self.search_active = true;
-        self.search_note = if denied > 0 {
-            format!("{count} handle(s) match “{q}” ({denied} processes of other users not searched: Access denied)")
+        self.search_note = if i18n::current_locale() == "en" {
+            if denied > 0 {
+                format!("{count} handle(s) match “{q}” ({denied} processes of other users not searched: Access denied)")
+            } else {
+                format!("{count} handle(s) match “{q}”")
+            }
         } else {
-            format!("{count} handle(s) match “{q}”")
+            let cnt = i18n::format_items_count(i18n::current_locale(), count);
+            if denied > 0 {
+                format!("{cnt} — {q} ({}: {denied})", i18n::tr("Access denied"))
+            } else {
+                format!("{cnt} — {q}")
+            }
         };
         self.sections[1][2].open = true;
         if let Some(t) = self.sections[1][2].table.as_mut() {
@@ -1405,7 +1604,7 @@ impl ResMonApp {
         }
         self.sections[1][2].parts = vec![HeaderPart {
             color: None,
-            text: "Search results".into(),
+            text: i18n::tr("Search results").into(),
         }];
     }
 
@@ -1480,7 +1679,8 @@ impl ResMonApp {
         let mb_labels = ["File", "Monitor", "View", "Help"];
         let pad_x = self.px(7);
         for (i, &lbl) in mb_labels.iter().enumerate() {
-            let lw = text.measure_width(lbl, 12.0, self.scale, FontRole::UiRegular);
+            let lbl_tr = i18n::tr(lbl);
+            let lw = text.measure_width(lbl_tr, 12.0, self.scale, FontRole::UiRegular);
             let r = Rect { x: mx, y: 0, w: lw + pad_x * 2, h: mb_h };
             self.menubar_rects[i] = r;
             if r.contains(self.hover_pos.0, self.hover_pos.1) {
@@ -1493,7 +1693,7 @@ impl ResMonApp {
                 r.y,
                 r.h,
                 r.to_clip(),
-                lbl,
+                lbl_tr,
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -1512,7 +1712,8 @@ impl ResMonApp {
         surf.fill_rect(0, pane_top - b, w, b, self.pal.line);
 
         for (i, &title) in TAB_TITLES.iter().enumerate() {
-            let tw = text.measure_width(title, 12.0, self.scale, FontRole::UiRegular);
+            let title_tr = i18n::tr(title);
+            let tw = text.measure_width(title_tr, 12.0, self.scale, FontRole::UiRegular);
             let r = Rect { x: tx, y: tab_y, w: tw + tab_pad_x * 2, h: tab_h };
             self.tab_rects[i] = r;
             let sel = i == self.tab;
@@ -1534,7 +1735,7 @@ impl ResMonApp {
                 r.y,
                 r.h,
                 r.to_clip(),
-                title,
+                title_tr,
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -1645,7 +1846,7 @@ impl ResMonApp {
             }
             let h_rect = Rect { x: area.x, y: cur_y, w: area.w, h: hdr_h };
             let open = self.sections[self.tab][i].open;
-            let title = self.sections[self.tab][i].title;
+            let title = i18n::tr(self.sections[self.tab][i].title);
             let hover = h_rect.contains(self.hover_pos.0, self.hover_pos.1);
             self.sections[self.tab][i].header_rect = h_rect;
 
@@ -1714,8 +1915,10 @@ impl ResMonApp {
                     }
                 } else if self.tab == 3 && i == 1 {
                     // Disk Activity: table + note below
-                    let note_text = "Per file: from the file positions of your own processes. Positioned and mapped reads / writes and other users' processes are not seen without root.";
-                    let note_h = self.px(28);
+                    let note_text = i18n::tr("Per file: from the file positions of your own processes. Positioned and mapped reads / writes and other users' processes are not seen without root.");
+                    let line_h = self.px(14);
+                    let n_lines = wrapped_note_lines(text, b_rect.w, note_text, 11.0, self.scale);
+                    let note_h = (n_lines * line_h).max(self.px(28));
                     let tbl_h = (b_rect.h - note_h - self.px(2)).max(self.px(30));
                     let tbl_rect = Rect { x: b_rect.x, y: b_rect.y, w: b_rect.w, h: tbl_h };
                     let focused = self.window_focused && self.focused_sec[self.tab] == i;
@@ -1724,7 +1927,7 @@ impl ResMonApp {
                     }
                     let ny = b_rect.y + tbl_h + self.px(2);
                     let n_clip = Rect { x: b_rect.x, y: ny, w: b_rect.w, h: note_h }.to_clip();
-                    render_wrapped_note(surf, text, b_rect.x, ny, b_rect.w, self.px(14), n_clip, note_text, 11.0, self.scale, self.pal.text_dim);
+                    render_wrapped_note(surf, text, b_rect.x, ny, b_rect.w, line_h, n_clip, note_text, 11.0, self.scale, self.pal.text_dim);
                 } else {
                     let focused = self.window_focused && self.focused_sec[self.tab] == i;
                     if let Some(t) = self.sections[self.tab][i].table.as_mut() {
@@ -1783,7 +1986,7 @@ impl ResMonApp {
                 text_area.y,
                 text_area.h,
                 text_area.to_clip(),
-                "Search Handles",
+                i18n::tr("Search Handles"),
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -1818,7 +2021,7 @@ impl ResMonApp {
     fn render_right_pane(&mut self, surf: &mut ShmSurface, text: &mut TextEngine, area: Rect, _clip_all: ClipRect) {
         let b = self.px(1).max(1);
         // Top row: right-aligned "Views ▾" button
-        let lbl = "Views";
+        let lbl = i18n::tr("Views");
         let lw = text.measure_width(lbl, 12.0, self.scale, FontRole::UiRegular);
         let btn_w = lw + self.px(22);
         let btn_h = self.px(22);
@@ -1880,12 +2083,13 @@ impl ResMonApp {
 
         let mut gy = vp_y - scroll;
         let s = &self.sampler;
+        let en_loc = i18n::current_locale() == "en";
         match self.tab {
             0 => {
                 // Overview: CPU, Disk, Network, Memory
                 let specs = [
                     GraphSpec {
-                        title: "CPU".into(),
+                        title: i18n::tr("CPU").into(),
                         value_text: Some(format!("{}%", pct0(s.cpu_total))),
                         series: vec![
                             GraphSeries { data: &s.hist_cpu, color: ColorKey::Cpu, fill: true },
@@ -1896,7 +2100,7 @@ impl ResMonApp {
                         fmt_top: fmt_pct_top,
                     },
                     GraphSpec {
-                        title: "Disk".into(),
+                        title: i18n::tr("Disk").into(),
                         value_text: None,
                         series: vec![GraphSeries { data: &s.hist_disk_bps, color: ColorKey::Disk, fill: true }],
                         auto_scale: true,
@@ -1904,7 +2108,7 @@ impl ResMonApp {
                         fmt_top: fmt_bytes_top,
                     },
                     GraphSpec {
-                        title: "Network".into(),
+                        title: i18n::tr("Network").into(),
                         value_text: None,
                         series: vec![GraphSeries { data: &s.hist_net_bps, color: ColorKey::Net, fill: true }],
                         auto_scale: true,
@@ -1912,7 +2116,7 @@ impl ResMonApp {
                         fmt_top: fmt_bits_top,
                     },
                     GraphSpec {
-                        title: "Memory".into(),
+                        title: i18n::tr("Memory").into(),
                         value_text: None,
                         series: vec![GraphSeries { data: &s.hist_faults, color: ColorKey::Mem, fill: true }],
                         auto_scale: true,
@@ -1928,7 +2132,7 @@ impl ResMonApp {
             1 => {
                 // CPU: CPU - Total, Service CPU Usage, then 2-column core grid
                 let total_spec = GraphSpec {
-                    title: "CPU - Total".into(),
+                    title: i18n::tr("CPU - Total").into(),
                     value_text: Some(format!("{}%", pct0(s.cpu_total))),
                     series: vec![
                         GraphSeries { data: &s.hist_cpu, color: ColorKey::Cpu, fill: true },
@@ -1942,7 +2146,7 @@ impl ResMonApp {
                 gy += gh + gap;
 
                 let svc_spec = GraphSpec {
-                    title: "Service CPU Usage".into(),
+                    title: i18n::tr("Service CPU Usage").into(),
                     value_text: None,
                     series: vec![GraphSeries { data: &s.hist_service, color: ColorKey::Cpu, fill: true }],
                     auto_scale: false,
@@ -1963,7 +2167,7 @@ impl ResMonApp {
                     }
                     let cw = if col == 1 { draw_w - (col_w + gap) } else { col_w };
                     let sp = GraphSpec {
-                        title: format!("CPU {i}"),
+                        title: format!("{} {i}", i18n::tr("CPU")),
                         value_text: None,
                         series: vec![GraphSeries { data: hist, color: ColorKey::Cpu, fill: true }],
                         auto_scale: false,
@@ -1978,7 +2182,7 @@ impl ResMonApp {
                 let commit_pct = s.hist_commit.back().copied().unwrap_or(0.0);
                 let specs = [
                     GraphSpec {
-                        title: "Used Physical Memory".into(),
+                        title: i18n::tr("Used Physical Memory").into(),
                         value_text: Some(format!("{}%", pct0(s.mem.used_pct))),
                         series: vec![GraphSeries { data: &s.hist_mem, color: ColorKey::Mem, fill: true }],
                         auto_scale: false,
@@ -1986,7 +2190,7 @@ impl ResMonApp {
                         fmt_top: fmt_pct_top,
                     },
                     GraphSpec {
-                        title: "Commit Charge".into(),
+                        title: i18n::tr("Commit Charge").into(),
                         value_text: Some(format!("{}%", pct0(commit_pct))),
                         series: vec![GraphSeries { data: &s.hist_commit, color: ColorKey::Mem, fill: true }],
                         auto_scale: false,
@@ -1994,7 +2198,7 @@ impl ResMonApp {
                         fmt_top: fmt_pct_top,
                     },
                     GraphSpec {
-                        title: "Hard Faults/sec".into(),
+                        title: i18n::tr("Hard Faults/sec").into(),
                         value_text: None,
                         series: vec![GraphSeries { data: &s.hist_faults, color: ColorKey::Mem, fill: true }],
                         auto_scale: true,
@@ -2010,7 +2214,7 @@ impl ResMonApp {
             3 => {
                 // Disk: Disk total + per-disk Queue Length
                 let total_sp = GraphSpec {
-                    title: "Disk".into(),
+                    title: i18n::tr("Disk").into(),
                     value_text: None,
                     series: vec![GraphSeries { data: &s.hist_disk_bps, color: ColorKey::Disk, fill: true }],
                     auto_scale: true,
@@ -2023,8 +2227,12 @@ impl ResMonApp {
                 for (name, ds) in &s.disks {
                     if let Some(hist) = s.hist_disk_queue.get(name) {
                         let sp = GraphSpec {
-                            title: format!("{name} Queue Length"),
-                            value_text: Some(format!("{}% Active", pct0(ds.active))),
+                            title: if en_loc {
+                                format!("{name} Queue Length")
+                            } else {
+                                format!("{name} — {}", i18n::tr("Queue"))
+                            },
+                            value_text: Some(format!("{}% {}", pct0(ds.active), i18n::tr("Active"))),
                             series: vec![GraphSeries { data: hist, color: ColorKey::Disk, fill: true }],
                             auto_scale: true,
                             floor: 1.0,
@@ -2038,7 +2246,7 @@ impl ResMonApp {
             4 => {
                 // Network: Network total, TCP Connections, per-adapter utilization
                 let net_sp = GraphSpec {
-                    title: "Network".into(),
+                    title: i18n::tr("Network").into(),
                     value_text: None,
                     series: vec![GraphSeries { data: &s.hist_net_bps, color: ColorKey::Net, fill: true }],
                     auto_scale: true,
@@ -2049,7 +2257,7 @@ impl ResMonApp {
                 gy += gh + gap;
 
                 let tcp_sp = GraphSpec {
-                    title: "TCP Connections".into(),
+                    title: i18n::tr("TCP Connections").into(),
                     value_text: None,
                     series: vec![GraphSeries { data: &s.hist_tcp, color: ColorKey::Net, fill: true }],
                     auto_scale: true,
@@ -2063,7 +2271,11 @@ impl ResMonApp {
                     if let Some(hist) = s.hist_net_util.get(name) {
                         let sp = GraphSpec {
                             title: name.clone(),
-                            value_text: Some(format!("{}% Network Utilization", n2(ad.util))),
+                            value_text: Some(if en_loc {
+                                format!("{}% Network Utilization", n2(ad.util))
+                            } else {
+                                format!("{}% {}", n2(ad.util), i18n::tr("Utilization"))
+                            }),
                             series: vec![GraphSeries { data: hist, color: ColorKey::Net, fill: true }],
                             auto_scale: false,
                             floor: 100.0,
@@ -2561,28 +2773,28 @@ impl ResMonApp {
 
         loop {
             let items = match active {
-                0 => vec![MenuItem::action("exit", "Exit").with_shortcut("Ctrl+Q")],
+                0 => vec![MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Ctrl+Q")],
                 1 => vec![
-                    MenuItem::action("stop", "Stop Monitoring").with_enabled(self.monitoring),
-                    MenuItem::action("start", "Start Monitoring").with_enabled(!self.monitoring),
+                    MenuItem::action("stop", i18n::tr("Stop Monitoring")).with_enabled(self.monitoring),
+                    MenuItem::action("start", i18n::tr("Start Monitoring")).with_enabled(!self.monitoring),
                     MenuItem::Separator,
-                    MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                    MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
                 ],
                 2 => vec![MenuItem::submenu(
-                    "Theme",
+                    i18n::tr("Theme"),
                     vec![
-                        MenuItem::action("theme-follow", "Follow the Apps Setting").with_mark(
+                        MenuItem::action("theme-follow", i18n::tr("Follow the Apps Setting")).with_mark(
                             if self.theme_setting == ThemeSetting::Follow { MenuMark::Radio } else { MenuMark::None },
                         ),
-                        MenuItem::action("theme-light", "Light").with_mark(
+                        MenuItem::action("theme-light", i18n::tr("Light")).with_mark(
                             if self.theme_setting == ThemeSetting::Light { MenuMark::Radio } else { MenuMark::None },
                         ),
-                        MenuItem::action("theme-dark", "Dark").with_mark(
+                        MenuItem::action("theme-dark", i18n::tr("Dark")).with_mark(
                             if self.theme_setting == ThemeSetting::Dark { MenuMark::Radio } else { MenuMark::None },
                         ),
                     ],
                 )],
-                _ => vec![MenuItem::action("about", format!("About {DISPLAY_NAME}")).with_shortcut("F1")],
+                _ => vec![MenuItem::action("about", i18n::tr("About Resource Monitor")).with_shortcut("F1")],
             };
 
             let r = self.menubar_rects[active];
@@ -2643,9 +2855,9 @@ impl ResMonApp {
         root_y: i32,
     ) {
         let items = vec![
-            MenuItem::action("large", "Large").with_mark(if self.graph_size == GraphSize::Large { MenuMark::Radio } else { MenuMark::None }),
-            MenuItem::action("medium", "Medium").with_mark(if self.graph_size == GraphSize::Medium { MenuMark::Radio } else { MenuMark::None }),
-            MenuItem::action("small", "Small").with_mark(if self.graph_size == GraphSize::Small { MenuMark::Radio } else { MenuMark::None }),
+            MenuItem::action("large", i18n::tr("Large")).with_mark(if self.graph_size == GraphSize::Large { MenuMark::Radio } else { MenuMark::None }),
+            MenuItem::action("medium", i18n::tr("Medium")).with_mark(if self.graph_size == GraphSize::Medium { MenuMark::Radio } else { MenuMark::None }),
+            MenuItem::action("small", i18n::tr("Small")).with_mark(if self.graph_size == GraphSize::Small { MenuMark::Radio } else { MenuMark::None }),
         ];
         let mut repaint = || {
             let _ = surf.present(conn, win, gc, depth);
@@ -2711,14 +2923,14 @@ impl ResMonApp {
             .is_some();
 
         let items = vec![
-            MenuItem::action("end", "End Process").with_enabled(!ended && !gated),
-            MenuItem::action("end-tree", "End Process Tree").with_enabled(!ended && !gated),
+            MenuItem::action("end", i18n::tr("End Process")).with_enabled(!ended && !gated),
+            MenuItem::action("end-tree", i18n::tr("End Process Tree")).with_enabled(!ended && !gated),
             MenuItem::Separator,
-            MenuItem::action("chain", "Analyze Wait Chain...").with_enabled(!ended),
+            MenuItem::action("chain", i18n::tr("Analyze Wait Chain...")).with_enabled(!ended),
             MenuItem::Separator,
-            MenuItem::action("suspend", "Suspend Process")
+            MenuItem::action("suspend", i18n::tr("Suspend Process"))
                 .with_enabled(!ended && !is_suspended && !suspend_blocked && !gated),
-            MenuItem::action("resume", "Resume Process")
+            MenuItem::action("resume", i18n::tr("Resume Process"))
                 .with_enabled(!ended && is_suspended && !gated),
         ];
 
@@ -2763,12 +2975,14 @@ impl ResMonApp {
                 let _ = surf.present(conn, win, gc, depth);
             };
             waitchain::show_wait_chain_dialog(
-                conn,
-                screen_num,
-                win,
-                text,
-                &self.pal,
-                self.scale,
+                waitchain::DialogHost {
+                    conn,
+                    screen_num,
+                    parent: win,
+                    text,
+                    pal: &self.pal,
+                    scale: self.scale,
+                },
                 &info,
                 &mut repaint,
             );
@@ -2784,6 +2998,7 @@ impl ResMonApp {
                 let mut repaint = || {
                     let _ = surf.present(conn, win, gc, depth);
                 };
+                let why_tr = i18n::tr_dyn(&why);
                 dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -2792,11 +3007,11 @@ impl ResMonApp {
                     self.scale,
                     self.pal.light,
                     &ConfirmOpts {
-                        title: DISPLAY_NAME,
-                        heading: "Action Refused",
-                        body: &why,
-                        confirm_label: "OK",
-                        cancel_label: "Close",
+                        title: i18n::tr(DISPLAY_NAME),
+                        heading: i18n::tr("Action Refused"),
+                        body: &why_tr,
+                        confirm_label: i18n::tr("OK"),
+                        cancel_label: i18n::tr("Close"),
                         danger: true,
                     },
                     &mut repaint,
@@ -2816,29 +3031,48 @@ impl ResMonApp {
             targets = list;
         }
 
+        let en_loc = i18n::current_locale() == "en";
+        let warning_tr = warning.as_deref().map(|w| i18n::tr_dyn(w).into_owned());
         let mut repaint = || {
             let _ = surf.present(conn, win, gc, depth);
         };
         match action {
             "end" | "end-tree" => {
-                let heading = if action == "end" {
-                    format!("End {name}?")
+                let heading = if en_loc {
+                    if action == "end" {
+                        format!("End {name}?")
+                    } else {
+                        format!("End process tree of {name}?")
+                    }
+                } else if action == "end" {
+                    format!("{} {name}?", i18n::tr("End process"))
                 } else {
-                    format!("End process tree of {name}?")
+                    format!("{} — {name}?", i18n::tr("End process tree"))
                 };
                 let base_body = if action == "end" {
-                    "If an open program is associated with this process, it will close and you will lose any unsaved data.".to_string()
-                } else {
+                    i18n::tr("If an open program is associated with this process, it will close and you will lose any unsaved data.").to_string()
+                } else if en_loc {
                     format!(
                         "This ends {name} and the {} process(es) it started. Open programs among them close and unsaved data is lost.",
                         targets.len().saturating_sub(1)
                     )
+                } else {
+                    format!(
+                        "{}: {name} (+{}). {}",
+                        i18n::tr("End process tree"),
+                        targets.len().saturating_sub(1),
+                        i18n::tr("If an open program is associated with this process, it will close and you will lose any unsaved data.")
+                    )
                 };
-                let body = match warning {
+                let body = match warning_tr {
                     Some(ref w) => format!("{w}\n\n{base_body}"),
                     None => base_body,
                 };
-                let confirm_lbl = if action == "end" { "End process" } else { "End process tree" };
+                let confirm_lbl = if action == "end" {
+                    i18n::tr("End process")
+                } else {
+                    i18n::tr("End process tree")
+                };
                 let ok = dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -2851,7 +3085,7 @@ impl ResMonApp {
                         heading: &heading,
                         body: &body,
                         confirm_label: confirm_lbl,
-                        cancel_label: "Cancel",
+                        cancel_label: i18n::tr("Cancel"),
                         danger: warning.is_some(),
                     },
                     &mut repaint,
@@ -2869,11 +3103,19 @@ impl ResMonApp {
                 self.refresh_now();
             }
             "suspend" => {
-                let heading = format!("Suspend {name}?");
-                let base_body = format!(
-                    "Suspending {name} pauses it until you resume it. Any window or task waiting on it will stop responding."
-                );
-                let body = match warning {
+                let heading = if en_loc {
+                    format!("Suspend {name}?")
+                } else {
+                    format!("{} {name}?", i18n::tr("Suspend process"))
+                };
+                let base_body = if en_loc {
+                    format!(
+                        "Suspending {name} pauses it until you resume it. Any window or task waiting on it will stop responding."
+                    )
+                } else {
+                    format!("{}: {name}", i18n::tr("Suspend Process"))
+                };
+                let body = match warning_tr {
                     Some(ref w) => format!("{w}\n\n{base_body}"),
                     None => base_body,
                 };
@@ -2888,8 +3130,8 @@ impl ResMonApp {
                         title: &heading,
                         heading: &heading,
                         body: &body,
-                        confirm_label: "Suspend",
-                        cancel_label: "Cancel",
+                        confirm_label: i18n::tr("Suspend"),
+                        cancel_label: i18n::tr("Cancel"),
                         danger: warning.is_some(),
                     },
                     &mut repaint,
@@ -2910,12 +3152,7 @@ impl ResMonApp {
 
     pub fn set_monitoring(&mut self, conn: &RustConnection, win: Window, on: bool) {
         self.monitoring = on;
-        let title = if on {
-            DISPLAY_NAME.to_string()
-        } else {
-            format!("{DISPLAY_NAME} (Monitoring Stopped)")
-        };
-        window_geom::set_window_title(conn, win, &title);
+        window_geom::set_window_title(conn, win, &self.window_title());
         let _ = conn.flush();
         if on {
             self.refresh_now();
@@ -2944,21 +3181,21 @@ impl ResMonApp {
             self.scale,
             self.pal.light,
             &AboutInfo {
-                app_name: DISPLAY_NAME,
+                app_name: i18n::tr(DISPLAY_NAME),
                 version: VERSION,
-                summary: "Live system monitor showing per-process processor, memory, disk, and network activity.",
+                summary: i18n::tr("Live system monitor showing per-process processor, memory, disk, and network activity."),
                 bullets: &[
-                    "Overview, CPU, Memory, Disk, and Network tabs with live graphs",
-                    "Per-process filtering across tables, plus handle, module, and port views",
-                    "Process controls: End, End Tree, Suspend, Resume, and Wait Chain",
+                    i18n::tr("Overview, CPU, Memory, Disk, and Network tabs with live graphs"),
+                    i18n::tr("Per-process filtering across tables, plus handle, module, and port views"),
+                    i18n::tr("Process controls: End, End Tree, Suspend, Resume, and Wait Chain"),
                 ],
                 shortcuts: &[
-                    ("F5", "Refresh readings now"),
-                    ("F1", "About Resource Monitor"),
-                    ("Menu / Shift+F10", "Open process context menu"),
-                    ("Ctrl+Tab", "Switch to next tab"),
-                    ("Space", "Tick / untick the selected process"),
-                    ("Ctrl+Q", "Exit"),
+                    ("F5", i18n::tr("Refresh readings now")),
+                    ("F1", i18n::tr("About Resource Monitor")),
+                    (i18n::tr("Menu / Shift+F10"), i18n::tr("Open process context menu")),
+                    ("Ctrl+Tab", i18n::tr("Switch to next tab")),
+                    ("Space", i18n::tr("Tick / untick the selected process")),
+                    ("Ctrl+Q", i18n::tr("Exit")),
                 ],
                 footer: "NFUA OS",
             },
@@ -3032,11 +3269,11 @@ fn render_memory_bar(
     .to_clip();
 
     let parts: [(&str, u64, ColorKey); 5] = [
-        ("Hardware Reserved", m.reserved, ColorKey::GraphFrame),
-        ("In Use", m.in_use, ColorKey::Disk),
-        ("Modified", m.modified, ColorKey::Net),
-        ("Standby", m.standby, ColorKey::Cpu),
-        ("Free", m.free, ColorKey::GraphGrid),
+        (i18n::tr("Hardware Reserved"), m.reserved, ColorKey::GraphFrame),
+        (i18n::tr("In Use"), m.in_use, ColorKey::Disk),
+        (i18n::tr("Modified"), m.modified, ColorKey::Net),
+        (i18n::tr("Standby"), m.standby, ColorKey::Cpu),
+        (i18n::tr("Free"), m.free, ColorKey::GraphGrid),
     ];
     let sum_parts: u64 = parts.iter().map(|p| p.1).sum();
     let total = m.installed.max(m.total).max(sum_parts).max(1) as f64;
@@ -3084,7 +3321,7 @@ fn render_memory_bar(
             FontRole::UiBold,
             pal.table_text,
         );
-        let mb_txt = format!("{} MB", mb(val));
+        let mb_txt = format!("{} {}", mb(val), i18n::tr("MB"));
         draw_text_clipped_vcenter(
             surf,
             text,
@@ -3103,16 +3340,22 @@ fn render_memory_bar(
     // 4 summary lines below legend
     let sy = ly + px(46);
     let inst_lbl = if m.installed_source == "modules" {
-        "Installed"
+        i18n::tr("Installed")
     } else {
-        "Installed (est.)"
+        i18n::tr("Installed (est.)")
     };
     let lines = [
-        ("Available", m.available),
-        ("Cached", m.cached),
-        ("Total", m.total),
+        (i18n::tr("Available"), m.available),
+        (i18n::tr("Cached"), m.cached),
+        (i18n::tr("Total"), m.total),
         (inst_lbl, m.installed),
     ];
+    let max_lbl_w = lines
+        .iter()
+        .map(|&(l, _)| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let val_x = (x0 + px(14) + max_lbl_w + px(16)).max(x0 + px(134));
     for (i, &(label, val)) in lines.iter().enumerate() {
         let y = sy + i as i32 * px(17);
         draw_text_clipped_vcenter(
@@ -3128,11 +3371,11 @@ fn render_memory_bar(
             FontRole::UiRegular,
             pal.text_dim,
         );
-        let vtxt = format!("{} MB", format::mb(val));
+        let vtxt = format!("{} {}", format::mb(val), i18n::tr("MB"));
         draw_text_clipped_vcenter(
             surf,
             text,
-            x0 + px(134),
+            val_x,
             y,
             px(16),
             clip,
@@ -3143,6 +3386,28 @@ fn render_memory_bar(
             pal.table_text,
         );
     }
+}
+
+fn wrapped_note_lines(text: &mut TextEngine, max_w: i32, msg: &str, font_px: f32, scale: f32) -> i32 {
+    let mut cur = String::new();
+    let mut count = 0i32;
+    for word in msg.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && text.measure_width(&cand, font_px, scale, FontRole::UiRegular) > max_w {
+            count += 1;
+            cur = word.to_string();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        count += 1;
+    }
+    count.max(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3186,6 +3451,7 @@ mod tests {
 
     #[test]
     fn test_resmon_app_tabs_filter_and_status() {
+        let _g = crate::tests::test_locale_guard("en");
         let mut app = ResMonApp::new(
             2.0,
             2160,
@@ -3259,5 +3525,42 @@ mod tests {
         app.drag = DragMode::HSplit;
         assert!(!app.resync_hover(Some((900, 900))));
         assert_eq!(app.hover_pos, (10, 10));
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_and_widths() {
+        let _g = crate::tests::test_locale_guard("uk");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut app = ResMonApp::new(
+            2.0,
+            2160,
+            1320,
+            GraphSize::Medium,
+            ThemeSetting::Follow,
+            ThemeMode::Dark,
+            "#0078d7".into(),
+        );
+        app.refresh_now();
+        assert_eq!(app.window_title(), "Монітор ресурсів");
+        app.monitoring = false;
+        assert!(app.window_title().contains("Зупинено"));
+        app.monitoring = true;
+
+        let mut surf = ShmSurface::new_offscreen(2160, 1320);
+        for ti in 0..5 {
+            app.tab = ti;
+            app.refresh_tab_tables();
+            app.render(&mut surf, &mut text);
+        }
+        // Menubar and tab rects fit cleanly without overlap.
+        for pair in app.menubar_rects.windows(2) {
+            assert!(pair[0].x + pair[0].w <= pair[1].x);
+        }
+        for pair in app.tab_rects.windows(2) {
+            assert!(pair[0].x + pair[0].w <= pair[1].x);
+        }
+        assert!(app.views_btn_rect.w > 0);
     }
 }

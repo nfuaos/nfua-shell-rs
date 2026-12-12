@@ -1,77 +1,186 @@
-//! X11 window PID discovery (`_NET_CLIENT_LIST`) and clipboard owner PID detection
-//! (`CLIPBOARD` / `PRIMARY` via X-Resource extension `libXRes` + `libX11` `dlopen`,
-//! mirroring `xowners.py` and `core.window_pids()` with zero extra crates).
+//! X11 window PID discovery (`_NET_CLIENT_LIST`), fullscreen state probing, and
+//! clipboard owner PID detection (`CLIPBOARD` / `PRIMARY` via X-Resource extension
+//! `libXRes` + `libX11` `dlopen`, mirroring `xowners.py` and `core.window_pids()`).
 
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
-use std::process::{Command, Stdio};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState, Window};
+use x11rb::rust_connection::RustConnection;
 
 use crate::sys;
 
 pub type WindowMap = BTreeMap<u32, Vec<(String, String)>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowProbeInfo {
+    pub pid: u32,
+    pub wm_class: String,
+    pub title: String,
+    pub fullscreen: bool,
+    pub active: bool,
+}
+
+fn parse_wm_class(raw: &[u8]) -> String {
+    let parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.last().cloned().unwrap_or_default()
+}
+
+/// Inspect managed top-level X11 windows (`_NET_CLIENT_LIST`) via `x11rb` in one
+/// pipelined round trip: PID, `WM_CLASS`, title, active status, and fullscreen state.
+pub fn window_details() -> Vec<WindowProbeInfo> {
+    if env::var("DISPLAY").map(|d| d.is_empty()).unwrap_or(true) {
+        return Vec::new();
+    }
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return Vec::new();
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return Vec::new();
+    };
+    let root = screen.root;
+    let scr_w = i32::from(screen.width_in_pixels);
+    let scr_h = i32::from(screen.height_in_pixels);
+
+    let intern = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+    };
+    let (
+        Some(a_client_list),
+        Some(a_active),
+        Some(a_pid),
+        Some(a_net_name),
+        Some(a_wm_name),
+        Some(a_wm_class),
+        Some(a_wm_state),
+        Some(a_fs),
+        Some(a_wm_type),
+        Some(a_type_desktop),
+        Some(a_type_dock),
+    ) = (
+        intern(b"_NET_CLIENT_LIST"),
+        intern(b"_NET_ACTIVE_WINDOW"),
+        intern(b"_NET_WM_PID"),
+        intern(b"_NET_WM_NAME"),
+        intern(b"WM_NAME"),
+        intern(b"WM_CLASS"),
+        intern(b"_NET_WM_STATE"),
+        intern(b"_NET_WM_STATE_FULLSCREEN"),
+        intern(b"_NET_WM_WINDOW_TYPE"),
+        intern(b"_NET_WM_WINDOW_TYPE_DESKTOP"),
+        intern(b"_NET_WM_WINDOW_TYPE_DOCK"),
+    )
+    else {
+        return Vec::new();
+    };
+
+    let active_win: Window = conn
+        .get_property(false, root, a_active, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .unwrap_or(0);
+
+    let wins: Vec<Window> = conn
+        .get_property(false, root, a_client_list, AtomEnum::WINDOW, 0, 2048)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.filter(|&w| w != 0).collect()))
+        .unwrap_or_default();
+    if wins.is_empty() {
+        return Vec::new();
+    }
+
+    let pending: Vec<_> = wins
+        .into_iter()
+        .filter_map(|w| {
+            let c_attr = conn.get_window_attributes(w).ok()?;
+            let c_geom = conn.get_geometry(w).ok()?;
+            let c_pid = conn.get_property(false, w, a_pid, AtomEnum::CARDINAL, 0, 1).ok()?;
+            let c_cls = conn.get_property(false, w, a_wm_class, AtomEnum::STRING, 0, 256).ok()?;
+            let c_name = conn.get_property(false, w, a_net_name, AtomEnum::ANY, 0, 512).ok()?;
+            let c_wname = conn.get_property(false, w, a_wm_name, AtomEnum::ANY, 0, 512).ok()?;
+            let c_state = conn.get_property(false, w, a_wm_state, AtomEnum::ATOM, 0, 32).ok()?;
+            let c_type = conn.get_property(false, w, a_wm_type, AtomEnum::ATOM, 0, 16).ok()?;
+            Some((w, c_attr, c_geom, c_pid, c_cls, c_name, c_wname, c_state, c_type))
+        })
+        .collect();
+    let _ = conn.flush();
+
+    let mut out = Vec::new();
+    for (w, c_attr, c_geom, c_pid, c_cls, c_name, c_wname, c_state, c_type) in pending {
+        let Ok(pid_rep) = c_pid.reply() else { continue };
+        let pid = pid_rep.value32().and_then(|mut it| it.next()).unwrap_or(0);
+        let wm_class = c_cls
+            .reply()
+            .ok()
+            .map(|r| parse_wm_class(&r.value))
+            .unwrap_or_default();
+        if pid == 0 && wm_class.is_empty() {
+            continue;
+        }
+        let title = c_name
+            .reply()
+            .ok()
+            .filter(|r| !r.value.is_empty())
+            .or_else(|| c_wname.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).trim_end_matches('\0').to_string())
+            .unwrap_or_default();
+
+        let viewable = c_attr
+            .reply()
+            .ok()
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+        let types: Vec<u32> = c_type
+            .reply()
+            .ok()
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        let is_shell_surface = types.contains(&a_type_desktop) || types.contains(&a_type_dock);
+        let has_fs_state = c_state
+            .reply()
+            .ok()
+            .and_then(|r| r.value32().map(|it| it.collect::<Vec<_>>()))
+            .is_some_and(|st| st.contains(&a_fs));
+        let covers_screen = c_geom.reply().ok().is_some_and(|g| {
+            scr_w > 0
+                && scr_h > 0
+                && i32::from(g.x) <= 0
+                && i32::from(g.y) <= 0
+                && i32::from(g.width) >= scr_w
+                && i32::from(g.height) >= scr_h
+        });
+        let fullscreen = viewable && !is_shell_surface && (has_fs_state || covers_screen);
+
+        out.push(WindowProbeInfo {
+            pid,
+            wm_class,
+            title,
+            fullscreen,
+            active: w == active_win,
+        });
+    }
+    out
+}
+
 /// PIDs owning managed top-level X11 windows (`_NET_CLIENT_LIST`), with `(WM_CLASS, _NET_WM_NAME)`.
 pub fn window_pids() -> WindowMap {
     let mut out: WindowMap = BTreeMap::new();
-    if env::var("DISPLAY").map(|d| d.is_empty()).unwrap_or(true) {
-        return out;
-    }
-    let Ok(r) = Command::new("xprop")
-        .args(["-root", "-notype", "_NET_CLIENT_LIST"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return out;
-    };
-    let text = String::from_utf8_lossy(&r.stdout);
-    let Some((_, rhs)) = text.split_once('#') else {
-        return out;
-    };
-    for raw in rhs.split_whitespace() {
-        let wid = raw.trim().trim_end_matches(',');
-        if !wid.starts_with("0x") {
-            continue;
-        }
-        let Ok(q) = Command::new("xprop")
-            .args(["-id", wid, "-notype", "_NET_WM_PID", "_NET_WM_NAME", "WM_CLASS"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        let qtext = String::from_utf8_lossy(&q.stdout);
-        let mut pid: Option<u32> = None;
-        let mut title = String::new();
-        let mut cls = String::new();
-        for line in qtext.lines() {
-            if line.starts_with("_NET_WM_PID") {
-                if let Some((_, v)) = line.split_once('=') {
-                    pid = v.trim().parse::<u32>().ok();
-                }
-            } else if line.starts_with("_NET_WM_NAME") {
-                if let Some((_, v)) = line.split_once('=') {
-                    title = v.trim().trim_matches('"').to_string();
-                }
-            } else if line.starts_with("WM_CLASS") {
-                if let Some((_, v)) = line.split_once('=') {
-                    let parts: Vec<&str> = v
-                        .split(',')
-                        .map(|s| s.trim().trim_matches('"'))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if let Some(last) = parts.last() {
-                        cls = (*last).to_string();
-                    }
-                }
-            }
-        }
-        if let Some(p) = pid {
-            out.entry(p).or_default().push((cls, title));
+    for info in window_details() {
+        if info.pid > 0 {
+            out.entry(info.pid)
+                .or_default()
+                .push((info.wm_class, info.title));
         }
     }
     out

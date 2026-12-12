@@ -437,6 +437,12 @@ impl HotstringMatcher {
     }
 
     pub fn reset(&mut self) {
+        for slot in &mut self.buf {
+            // SAFETY: volatile write ensures sensitive keystrokes are zeroed before clearing.
+            unsafe {
+                std::ptr::write_volatile(slot, '\0');
+            }
+        }
         self.buf.clear();
     }
 
@@ -837,14 +843,17 @@ impl<B: ExecBackend> MacroExecutor<B> {
     }
 }
 
+/// Callback invoked when a rotating snippet advances `(rule_id, next_index)`.
+pub type RotateCallback = Box<dyn FnMut(&str, usize)>;
+
 /// Real X11/XTest execution backend used by the resident watcher daemon.
 pub struct X11ExecBackend {
     pub display: Option<String>,
-    pub on_rotate_cb: Option<Box<dyn FnMut(&str, usize)>>,
+    pub on_rotate_cb: Option<RotateCallback>,
 }
 
 impl X11ExecBackend {
-    pub fn new(display: Option<String>, on_rotate_cb: Option<Box<dyn FnMut(&str, usize)>>) -> Self {
+    pub fn new(display: Option<String>, on_rotate_cb: Option<RotateCallback>) -> Self {
         Self {
             display,
             on_rotate_cb,

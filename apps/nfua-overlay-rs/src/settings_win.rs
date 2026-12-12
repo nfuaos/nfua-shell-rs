@@ -3,23 +3,25 @@
 //!
 //! 6 Settings pages:
 //!   0. Capture  — Resolution, FPS, Quality, Bitrate, Encoder/Codec, Backend, Container,
-//!                 Replay Buffer Length, Capture Cursor.
+//!      Replay Buffer Length, Capture Cursor.
 //!   1. Audio    — Desktop Audio, Microphone, Separate Tracks, Mic Gain dB, Desktop & Mic
-//!                 source selectors (via PipeWire/PulseAudio `pactl`), Replay Mic mode.
+//!      source selectors (via PipeWire/PulseAudio `pactl`), Replay Mic mode.
 //!   2. HUD      — Corner Position, Preset, Metrics Toggles, Font Scale, Opacity, Layout,
-//!                 Outline, Compact, and **Live Preview** button!
+//!      Outline, Compact, and **Live Preview** button!
 //!   3. Hotkeys  — Global Hotkeys toggle + interactive click-to-rebind for every shortcut
-//!                 + Reset Defaults.
+//!      + Reset Defaults.
 //!   4. Storage  — Output Folder presets, Max Disk Quota (GB), Min Free Space (GB),
-//!                 Auto-Cleanup Days, Replay Mode & Replay at Sign-In.
+//!      Auto-Cleanup Days, Replay Mode & Replay at Sign-In.
 //!   5. Privacy  — Desktop Capture toggle, Show Cursor, Status Dot corner, Panel Corner,
-//!                 GPU Stats in Panel.
+//!      GPU Stats in Panel.
 
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -40,16 +42,19 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+use crate::bench;
+use crate::capture;
 use crate::corner::{self, CornerHudState};
+use crate::draw;
 use crate::gpu::{self, SysSampler};
 use crate::hotkeys::{self, keybut_to_mods};
-use crate::settings::{self, hotkey_default, hotkey_help, OverlaySettings, HOTKEY_ACTIONS};
+use crate::settings::{self, hotkey_default, hotkey_help, BenchSettings, OverlaySettings, HOTKEY_ACTIONS};
 use crate::theme::Palette;
 
 const XK_BACKSPACE: u32 = 0xff08;
 
 const RESOLUTIONS: &[&str] = &["native", "2160", "1440", "1080", "720"];
-const FPS_OPTS: &[&str] = &["30", "60", "120"];
+const FPS_OPTS: &[&str] = &["30", "60", "120", "160"];
 const QUALITIES: &[&str] = &["low", "balanced", "high", "custom"];
 const CODECS: &[&str] = &["hevc", "h264", "av1"];
 const BACKENDS: &[&str] = &["auto", "gsr", "ffmpeg"];
@@ -67,6 +72,9 @@ const HUD_POSITIONS: &[&str] = &[
     "bottom-right",
 ];
 const HUD_PRESETS: &[&str] = &["minimal", "pro", "detailed", "custom"];
+const HUD_BACKDROPS: &[&str] = &["transparent", "card"];
+const FPS_CAPS: &[i32] = &[0, 60, 120, 141, 144, 157, 160, 240];
+const VSYNC_MODES: &[&str] = &["game", "off", "on"];
 const HUD_SCALES: &[i64] = &[75, 100, 125, 150, 200];
 const HUD_LAYOUTS: &[&str] = &["vertical", "horizontal"];
 const DOT_CORNERS: &[&str] = &["top-right", "top-left", "bottom-right", "bottom-left", "off"];
@@ -114,14 +122,14 @@ impl SettingsPage {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        i18n::tr(match self {
             Self::Capture => "Capture",
             Self::Audio => "Audio",
-            Self::Hud => "HUD",
+            Self::Hud => "Perf & HUD",
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
             Self::Privacy => "Privacy",
-        }
+        })
     }
 
     pub fn from_name(name: Option<&str>) -> Self {
@@ -159,6 +167,12 @@ enum SetAction {
     StepInt(&'static str, i64, i64, i64),
     CycleAudioSource(bool), // true = desktop, false = mic
     ToggleHudItem(&'static str),
+    CycleHudMode,
+    CycleFpsCap,
+    StepFpsCap(i32),
+    CycleVsync,
+    OpenBenchmarks,
+    ToggleBench,
     OpenHudPreview,
     StartRebind(String),
     ResetHotkeys,
@@ -188,6 +202,8 @@ fn discover_audio_sources(monitors: bool) -> Vec<String> {
 pub struct SettingsWinState {
     pub page: SettingsPage,
     pub cfg: OverlaySettings,
+    pub bench_cfg: BenchSettings,
+    pub bench_running: bool,
     pub readonly: bool,
     pub scroll_y: [i32; 6],
     pub max_scroll: [i32; 6],
@@ -199,6 +215,7 @@ pub struct SettingsWinState {
     pub mic_sources: Vec<String>,
     pub status_msg: String,
     pub launch_preview: bool,
+    pub launch_benchmarks: bool,
     hovered: Option<SetAction>,
     hits: Vec<(HitRect, SetAction)>,
 }
@@ -208,6 +225,8 @@ impl SettingsWinState {
         Self {
             page: initial,
             cfg: OverlaySettings::load(),
+            bench_cfg: BenchSettings::load(),
+            bench_running: capture::bench_is_running(),
             readonly,
             scroll_y: [0; 6],
             max_scroll: [0; 6],
@@ -219,6 +238,7 @@ impl SettingsWinState {
             mic_sources: discover_audio_sources(false),
             status_msg: String::new(),
             launch_preview: false,
+            launch_benchmarks: false,
             hovered: None,
             hits: Vec::new(),
         }
@@ -226,7 +246,7 @@ impl SettingsWinState {
 
     fn apply_patch(&mut self, patch: Map<String, Value>, note: &str) {
         if self.readonly {
-            self.status_msg = "Read-only inside agent session".into();
+            self.status_msg = i18n::tr("Read-only inside agent session").to_string();
             return;
         }
         match settings::apply_settings(patch) {
@@ -234,7 +254,7 @@ impl SettingsWinState {
                 self.cfg = OverlaySettings::load();
                 self.status_msg = note.to_string();
             }
-            Err(e) => self.status_msg = format!("Error: {e}"),
+            Err(e) => self.status_msg = format!("{}: {e}", i18n::tr("Error")),
         }
     }
 
@@ -255,7 +275,7 @@ impl SettingsWinState {
                 let cur = self.cfg.raw.get(key).and_then(Value::as_bool).unwrap_or(false);
                 let mut m = Map::new();
                 m.insert(key.into(), json!(!cur));
-                self.apply_patch(m, "Saved");
+                self.apply_patch(m, i18n::tr("Saved"));
             }
             SetAction::CycleStr(key, choices) => {
                 let cur = self
@@ -268,7 +288,12 @@ impl SettingsWinState {
                 let next = choices[(idx + 1) % choices.len()];
                 let mut m = Map::new();
                 m.insert(key.into(), json!(next));
-                self.apply_patch(m, &format!("Set {key} = {}", if next.is_empty() { "Default" } else { next }));
+                let disp = if next.is_empty() {
+                    i18n::tr("Default")
+                } else {
+                    next
+                };
+                self.apply_patch(m, &format!("{}: {disp}", i18n::tr("Saved")));
             }
             SetAction::CycleInt(key, choices) => {
                 let cur = self
@@ -281,7 +306,7 @@ impl SettingsWinState {
                 let next = choices[(idx + 1) % choices.len()];
                 let mut m = Map::new();
                 m.insert(key.into(), json!(next));
-                self.apply_patch(m, &format!("Set {key} = {next}"));
+                self.apply_patch(m, &format!("{}: {next}", i18n::tr("Saved")));
             }
             SetAction::StepInt(key, delta, lo, hi) => {
                 let cur = self.cfg.raw.get(key).and_then(Value::as_i64).unwrap_or(lo);
@@ -291,7 +316,7 @@ impl SettingsWinState {
                 if key == "bitrate" {
                     m.insert("quality".into(), json!("custom"));
                 }
-                self.apply_patch(m, &format!("Set {key} = {next}"));
+                self.apply_patch(m, &format!("{}: {next}", i18n::tr("Saved")));
             }
             SetAction::CycleAudioSource(is_desktop) => {
                 let (key, cur, list) = if is_desktop {
@@ -306,7 +331,7 @@ impl SettingsWinState {
                 let next = list[(idx + 1) % list.len()].clone();
                 let mut m = Map::new();
                 m.insert(key.into(), json!(next));
-                self.apply_patch(m, "Audio source updated");
+                self.apply_patch(m, i18n::tr("Audio source updated"));
             }
             SetAction::ToggleHudItem(item) => {
                 let mut items: BTreeSet<String> = self
@@ -333,17 +358,94 @@ impl SettingsWinState {
                 let mut m = Map::new();
                 m.insert("hud_preset".into(), json!("custom"));
                 m.insert("hud_items".into(), json!(ordered.join(",")));
-                self.apply_patch(m, "HUD metrics updated");
+                self.apply_patch(m, i18n::tr("HUD metrics updated"));
+            }
+            SetAction::CycleHudMode => {
+                let (patch, next_mode) = settings::cycle_hud_mode_patch(&self.cfg);
+                let mode_tr = i18n::tr(match next_mode {
+                    "minimal" => "Minimal",
+                    "full" => "Full",
+                    _ => "Off",
+                });
+                self.apply_patch(patch, &format!("{}: {mode_tr}", i18n::tr("Performance HUD")));
+            }
+            SetAction::CycleFpsCap => {
+                if self.readonly {
+                    self.status_msg = i18n::tr("Read-only inside agent session").to_string();
+                    return;
+                }
+                let cur = self.bench_cfg.fps_limit;
+                let idx = FPS_CAPS.iter().position(|&v| v == cur).unwrap_or(0);
+                let next = FPS_CAPS[(idx + 1) % FPS_CAPS.len()];
+                self.bench_cfg.fps_limit = next;
+                self.bench_cfg.save_and_sync();
+                self.status_msg = if next == 0 {
+                    i18n::tr("FPS Cap: Off").to_string()
+                } else {
+                    format!("{} {next} {}", i18n::tr("FPS Cap:"), i18n::tr("FPS"))
+                };
+            }
+            SetAction::StepFpsCap(delta) => {
+                if self.readonly {
+                    self.status_msg = i18n::tr("Read-only inside agent session").to_string();
+                    return;
+                }
+                let next = (self.bench_cfg.fps_limit + delta).clamp(0, 1000);
+                self.bench_cfg.fps_limit = next;
+                self.bench_cfg.save_and_sync();
+                self.status_msg = if next == 0 {
+                    i18n::tr("FPS Cap: Off").to_string()
+                } else {
+                    format!("{} {next} {}", i18n::tr("FPS Cap:"), i18n::tr("FPS"))
+                };
+            }
+            SetAction::CycleVsync => {
+                if self.readonly {
+                    self.status_msg = i18n::tr("Read-only inside agent session").to_string();
+                    return;
+                }
+                let idx = VSYNC_MODES
+                    .iter()
+                    .position(|&m| m == self.bench_cfg.vsync)
+                    .unwrap_or(0);
+                let next = VSYNC_MODES[(idx + 1) % VSYNC_MODES.len()];
+                self.bench_cfg.vsync = next.to_string();
+                self.bench_cfg.save_and_sync();
+                let next_tr = i18n::tr(match next {
+                    "off" => "Off",
+                    "on" => "On",
+                    _ => "App",
+                });
+                self.status_msg = format!("{} {next_tr}", i18n::tr("V-Sync:"));
+            }
+            SetAction::OpenBenchmarks => {
+                self.launch_benchmarks = true;
+            }
+            SetAction::ToggleBench => {
+                if self.readonly {
+                    self.status_msg = i18n::tr("Read-only inside agent session").to_string();
+                    return;
+                }
+                let (started, label) = capture::toggle_bench_state(&self.bench_cfg, "Desktop");
+                self.bench_running = started;
+                self.status_msg = if started {
+                    format!("{}: {label}", i18n::tr("Benchmark started"))
+                } else {
+                    format!("{}: {label}", i18n::tr("Benchmark saved"))
+                };
             }
             SetAction::OpenHudPreview => {
                 self.launch_preview = true;
             }
             SetAction::StartRebind(action) => {
                 if self.readonly {
-                    self.status_msg = "Read-only inside agent session".into();
+                    self.status_msg = i18n::tr("Read-only inside agent session").to_string();
                 } else {
                     self.rebinding_action = Some(action);
-                    self.status_msg = "Press new key combination (Esc cancels, BackSpace clears)".into();
+                    self.status_msg = i18n::tr(
+                        "Press new key combination (Esc cancels, BackSpace clears)",
+                    )
+                    .to_string();
                 }
             }
             SetAction::ResetHotkeys => {
@@ -351,7 +453,7 @@ impl SettingsWinState {
                 for &a in HOTKEY_ACTIONS {
                     m.insert(format!("key_{a}"), json!(hotkey_default(a)));
                 }
-                self.apply_patch(m, "Restored default hotkeys");
+                self.apply_patch(m, i18n::tr("Restored default hotkeys"));
             }
         }
     }
@@ -360,22 +462,28 @@ impl SettingsWinState {
         if let Some(action) = self.rebinding_action.take() {
             let title = settings::hotkey_title(&action);
             if let Some(other) = settings::hotkey_conflict(&self.cfg, &action, combo) {
-                self.status_msg = format!(
-                    "{combo} is already used by {}: not changed",
-                    settings::hotkey_title(other)
-                );
+                let other_title = settings::hotkey_title(other);
+                self.status_msg = if i18n::current_locale() == "en" {
+                    format!("{combo} is already used by {other_title}: not changed")
+                } else {
+                    format!("{combo} \u{2014} {other_title}")
+                };
                 return;
             }
             let mut m = Map::new();
             m.insert(format!("key_{action}"), json!(combo));
-            self.apply_patch(
-                m,
-                &format!(
-                    "{title}: {}",
-                    if combo.is_empty() { "Unbound" } else { combo }
-                ),
-            );
+            let val_lbl = if combo.is_empty() {
+                i18n::tr("Unbound")
+            } else {
+                combo
+            };
+            self.apply_patch(m, &format!("{title}: {val_lbl}"));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hit_count(&self) -> usize {
+        self.hits.len()
     }
 }
 
@@ -384,11 +492,11 @@ fn draw_btn(
     text: &mut TextEngine,
     r: HitRect,
     label: &str,
-    accent: bool,
-    hovered: bool,
+    state: (bool, bool),
     tok: &ModernTokens,
     scale: f32,
 ) {
+    let (accent, hovered) = state;
     let rad = ModernTokens::radius_px(tok.r_input, r.w, r.h, scale);
     let bw = (1.0 * scale).round().max(1.0) as i32;
     let bg = if accent {
@@ -416,17 +524,16 @@ fn draw_btn(
         );
     }
     let fg = if accent { tok.accent_ink } else { tok.text };
-    let (a, d, _) = text.line_metrics(12.0, scale, FontRole::UiBold);
-    let tw = text
-        .layout_line(label, 12.0, scale, FontRole::UiBold)
-        .width_phys;
-    surf.draw_text(
+    draw::draw_text_centered_fit(
+        surf,
         text,
-        r.x + (r.w - tw) / 2,
-        r.y + (r.h + a - d) / 2,
-        r.x + r.w - 4,
+        r.x + 4,
+        r.y,
+        (r.w - 8).max(2),
+        r.h,
         label,
         12.0,
+        8.0,
         scale,
         FontRole::UiBold,
         fg,
@@ -447,17 +554,28 @@ pub fn render_settings_window(
     st.hits.clear();
 
     surf.clear(tok.canvas);
-    let sb_w = s(196.0);
+    let max_nav_tw = SettingsPage::ALL
+        .iter()
+        .map(|p| text.measure_width(p.label(), 13.0, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0);
+    let sb_title = i18n::tr("Overlay Settings");
+    let sb_title_tw = text.measure_width(sb_title, 17.0, scale, FontRole::UiBold);
+    let sb_w = s(196.0)
+        .max(max_nav_tw + s(48.0))
+        .max(sb_title_tw + s(32.0))
+        .min(s(244.0));
     surf.fill_rect(0, 0, sb_w, h, tok.sidebar);
     surf.fill_rect(sb_w - bw, 0, bw, h, tok.border);
 
     let (a_h1, _, lh_h1) = text.line_metrics(17.0, scale, FontRole::UiBold);
-    surf.draw_text(
+    draw::draw_text_fit(
+        surf,
         text,
         s(16.0),
         s(20.0) + a_h1,
         sb_w - s(14.0),
-        "Overlay Settings",
+        sb_title,
         17.0,
         scale,
         FontRole::UiBold,
@@ -492,12 +610,14 @@ pub fn render_settings_window(
         } else if hov {
             fill_rounded_rect(surf, r.x, r.y, r.w, r.h, nav_r, tok.hover);
         }
-        surf.draw_text(
+        let plbl = p.label();
+        draw::draw_text_fit(
+            surf,
             text,
             r.x + s(14.0),
             r.y + (r.h + a_nav - d_nav) / 2,
             r.x + r.w - s(8.0),
-            p.label(),
+            plbl,
             13.0,
             scale,
             if active { FontRole::UiBold } else { FontRole::UiRegular },
@@ -513,12 +633,14 @@ pub fn render_settings_window(
     let scroll = st.scroll_y[st.page as usize];
     let mut cy = s(20.0) - scroll;
 
-    surf.draw_text(
+    let page_title = st.page.label();
+    draw::draw_text_fit(
+        surf,
         text,
         cx,
         cy + a_h1,
         cx + cw,
-        st.page.label(),
+        page_title,
         19.0,
         scale,
         FontRole::UiBold,
@@ -540,23 +662,27 @@ pub fn render_settings_window(
          on: bool,
          key: &'static str| {
             draw_card(surf, cx, *y, cw, row_h, scale, tok);
-            surf.draw_text(
+            let title_tr = i18n::tr_dyn(title);
+            let desc_tr = i18n::tr_dyn(desc);
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(10.0) + a_body,
                 cx + cw - s(84.0),
-                title,
+                &title_tr,
                 13.0,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(30.0) + a_dim,
                 cx + cw - s(84.0),
-                desc,
+                &desc_tr,
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -584,36 +710,43 @@ pub fn render_settings_window(
          val_lbl: &str,
          act: SetAction| {
             draw_card(surf, cx, *y, cw, row_h, scale, tok);
-            surf.draw_text(
+            let val_w = text.measure_width(val_lbl, 12.0, scale, FontRole::UiBold);
+            let btn_w = (val_w + s(24.0)).clamp(s(126.0), s(210.0));
+            let text_max = cx + cw - s(24.0) - btn_w;
+            let title_tr = i18n::tr_dyn(title);
+            let desc_tr = i18n::tr_dyn(desc);
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(10.0) + a_body,
-                cx + cw - s(150.0),
-                title,
+                text_max,
+                &title_tr,
                 13.0,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(30.0) + a_dim,
-                cx + cw - s(150.0),
-                desc,
+                text_max,
+                &desc_tr,
                 11.0,
                 scale,
                 FontRole::UiRegular,
                 tok.muted,
             );
             let btn = HitRect {
-                x: cx + cw - s(16.0) - s(126.0),
+                x: cx + cw - s(16.0) - btn_w,
                 y: *y + (row_h - s(30.0)) / 2,
-                w: s(126.0),
+                w: btn_w,
                 h: s(30.0),
             };
             let is_hov = hovered.as_ref() == Some(&act);
-            draw_btn(surf, text, btn, val_lbl, false, is_hov, tok, scale);
+            draw_btn(surf, text, btn, val_lbl, (false, is_hov), tok, scale);
             hits.push((btn, act));
             *y += row_h + s(8.0);
         };
@@ -632,23 +765,27 @@ pub fn render_settings_window(
          lo: i64,
          hi: i64| {
             draw_card(surf, cx, *y, cw, row_h, scale, tok);
-            surf.draw_text(
+            let title_tr = i18n::tr_dyn(title);
+            let desc_tr = i18n::tr_dyn(desc);
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(10.0) + a_body,
                 cx + cw - s(170.0),
-                title,
+                &title_tr,
                 13.0,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 *y + s(30.0) + a_dim,
                 cx + cw - s(170.0),
-                desc,
+                &desc_tr,
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -674,8 +811,7 @@ pub fn render_settings_window(
                 text,
                 minus_r,
                 "-",
-                false,
-                hovered.as_ref() == Some(&minus_act),
+                (false, hovered.as_ref() == Some(&minus_act)),
                 tok,
                 scale,
             );
@@ -696,8 +832,7 @@ pub fn render_settings_window(
                 text,
                 plus_r,
                 "+",
-                false,
-                hovered.as_ref() == Some(&plus_act),
+                (false, hovered.as_ref() == Some(&plus_act)),
                 tok,
                 scale,
             );
@@ -709,7 +844,7 @@ pub fn render_settings_window(
     match st.page {
         SettingsPage::Capture => {
             let res_lbl = if st.cfg.resolution == "native" {
-                "Native".to_string()
+                i18n::tr("Native").to_string()
             } else {
                 format!("{}p", st.cfg.resolution)
             };
@@ -732,9 +867,15 @@ pub fn render_settings_window(
                 &mut cy,
                 "Frame Rate (FPS)",
                 "Video capture refresh rate for recordings.",
-                &format!("{} FPS", st.cfg.fps),
+                &format!("{} {}", st.cfg.fps, i18n::tr("FPS")),
                 SetAction::CycleStr("fps", FPS_OPTS),
             );
+            let q_lbl = i18n::tr(match st.cfg.quality.as_str() {
+                "low" => "Low",
+                "balanced" => "Balanced",
+                "high" => "High",
+                _ => "Custom",
+            });
             draw_cycle_row(
                 surf,
                 text,
@@ -743,7 +884,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "Quality Preset",
                 "Low 20, Balanced 35, High 60 Mbit/s, or Custom.",
-                &st.cfg.quality,
+                q_lbl,
                 SetAction::CycleStr("quality", QUALITIES),
             );
             draw_stepper_row(
@@ -754,7 +895,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "Bitrate",
                 "Video target bitrate in Mbit/s (switches quality to Custom).",
-                &format!("{} Mbps", st.cfg.bitrate_now()),
+                &format!("{} {}", st.cfg.bitrate_now(), i18n::tr("Mbps")),
                 "bitrate",
                 5,
                 5,
@@ -771,6 +912,11 @@ pub fn render_settings_window(
                 &st.cfg.codec.to_uppercase(),
                 SetAction::CycleStr("codec", CODECS),
             );
+            let bk_lbl = match st.cfg.backend.as_str() {
+                "auto" => i18n::tr("Auto"),
+                "gsr" => "GSR",
+                _ => "FFmpeg",
+            };
             draw_cycle_row(
                 surf,
                 text,
@@ -779,14 +925,10 @@ pub fn render_settings_window(
                 &mut cy,
                 "Capture Backend",
                 "Auto uses GPU Screen Recorder when installed, else FFmpeg.",
-                &st.cfg.backend,
+                bk_lbl,
                 SetAction::CycleStr("backend", BACKENDS),
             );
-            let rlen_lbl = if st.cfg.replay_seconds >= 60 {
-                format!("{} min", st.cfg.replay_seconds / 60)
-            } else {
-                format!("{} s", st.cfg.replay_seconds)
-            };
+            let rlen_lbl = settings::format_length_text(st.cfg.replay_seconds);
             draw_cycle_row(
                 surf,
                 text,
@@ -806,9 +948,14 @@ pub fn render_settings_window(
                 &mut cy,
                 "Instant Replay Frame Rate",
                 "Frames per second of the replay buffer.",
-                &format!("{} FPS", st.cfg.replay.fps),
+                &format!("{} {}", st.cfg.replay.fps, i18n::tr("FPS")),
                 SetAction::CycleInt("replay.fps", REPLAY_FPS),
             );
+            let rq_lbl = i18n::tr(match st.cfg.replay.quality.as_str() {
+                "medium" => "Medium",
+                "high" => "High",
+                _ => "Very high",
+            });
             draw_cycle_row(
                 surf,
                 text,
@@ -817,11 +964,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "Instant Replay Quality",
                 "Picture quality of the replay buffer, encoded on the graphics card.",
-                match st.cfg.replay.quality.as_str() {
-                    "medium" => "Medium",
-                    "high" => "High",
-                    _ => "Very high",
-                },
+                rq_lbl,
                 SetAction::CycleStr("replay.quality", REPLAY_QUALITIES),
             );
             draw_cycle_row(
@@ -883,7 +1026,7 @@ pub fn render_settings_window(
                 20,
             );
             let ds_lbl = if st.cfg.desktop_source.is_empty() {
-                "System Default".to_string()
+                i18n::tr("System Default").to_string()
             } else {
                 st.cfg.desktop_source.chars().take(16).collect()
             };
@@ -899,7 +1042,7 @@ pub fn render_settings_window(
                 SetAction::CycleAudioSource(true),
             );
             let ms_lbl = if st.cfg.mic_source.is_empty() {
-                "System Default".to_string()
+                i18n::tr("System Default").to_string()
             } else {
                 st.cfg.mic_source.chars().take(16).collect()
             };
@@ -914,6 +1057,11 @@ pub fn render_settings_window(
                 &ms_lbl,
                 SetAction::CycleAudioSource(false),
             );
+            let rmic_lbl = i18n::tr(match st.cfg.replay_mic.as_str() {
+                "always" => "Always",
+                "never" => "Never",
+                _ => "Game",
+            });
             draw_cycle_row(
                 surf,
                 text,
@@ -922,7 +1070,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "Instant Replay Microphone",
                 "When to record mic inside the rolling replay buffer.",
-                &st.cfg.replay_mic,
+                rmic_lbl,
                 SetAction::CycleStr("replay_mic", REPLAY_MIC_MODES),
             );
         }
@@ -931,46 +1079,250 @@ pub fn render_settings_window(
             // Live Preview CTA card
             let pv_h = s(58.0);
             draw_card(surf, cx, cy, cw, pv_h, scale, tok);
-            surf.draw_text(
+            let pv_lbl = i18n::tr("Live Preview");
+            let pv_w = (text.measure_width(pv_lbl, 12.0, scale, FontRole::UiBold) + s(24.0)).max(s(132.0));
+            let pv_tmax = cx + cw - s(24.0) - pv_w;
+            let pv_title = i18n::tr("Interactive HUD Live Preview");
+            let pv_desc = i18n::tr("Preview live HUD styling & jump between screen corners.");
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 cy + s(11.0) + a_body,
-                cx + cw - s(160.0),
-                "Interactive HUD Live Preview",
+                pv_tmax,
+                pv_title,
                 13.5,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx + s(16.0),
                 cy + s(32.0) + a_dim,
-                cx + cw - s(160.0),
-                "Preview live HUD styling & jump between screen corners.",
+                pv_tmax,
+                pv_desc,
                 11.0,
                 scale,
                 FontRole::UiRegular,
                 tok.muted,
             );
             let pv_btn = HitRect {
-                x: cx + cw - s(16.0) - s(132.0),
+                x: cx + cw - s(16.0) - pv_w,
                 y: cy + (pv_h - s(32.0)) / 2,
-                w: s(132.0),
+                w: pv_w,
                 h: s(32.0),
             };
             draw_btn(
                 surf,
                 text,
                 pv_btn,
-                "Live Preview",
-                true,
-                st.hovered == Some(SetAction::OpenHudPreview),
+                pv_lbl,
+                (true, st.hovered == Some(SetAction::OpenHudPreview)),
                 tok,
                 scale,
             );
             st.hits.push((pv_btn, SetAction::OpenHudPreview));
             cy += pv_h + s(10.0);
+
+            let mode_lbl = i18n::tr(match settings::hud_mode_of(&st.cfg) {
+                "minimal" => "Minimal",
+                "full" => "Full",
+                _ => "Off",
+            });
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "In-Game Performance HUD (Alt+R)",
+                "Cycle live MangoHud display: Off, Minimal, or Full.",
+                mode_lbl,
+                SetAction::CycleHudMode,
+            );
+
+            let cap_lbl = if st.bench_cfg.fps_limit <= 0 {
+                i18n::tr("Off").to_string()
+            } else {
+                format!("{} {}", st.bench_cfg.fps_limit, i18n::tr("FPS"))
+            };
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "FPS Cap Preset",
+                "MangoHud frame rate cap applied live to games (0 = Off).",
+                &cap_lbl,
+                SetAction::CycleFpsCap,
+            );
+            {
+                draw_card(surf, cx, cy, cw, row_h, scale, tok);
+                let fc_title = i18n::tr("Fine FPS Cap");
+                let fc_desc = i18n::tr("Adjust custom frame limit in 5 FPS increments.");
+                draw::draw_text_fit(
+                    surf,
+                    text,
+                    cx + s(16.0),
+                    cy + s(10.0) + a_body,
+                    cx + cw - s(170.0),
+                    fc_title,
+                    13.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                draw::draw_text_fit(
+                    surf,
+                    text,
+                    cx + s(16.0),
+                    cy + s(30.0) + a_dim,
+                    cx + cw - s(170.0),
+                    fc_desc,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                let minus_act = SetAction::StepFpsCap(-5);
+                let plus_act = SetAction::StepFpsCap(5);
+                let by = cy + (row_h - s(28.0)) / 2;
+                let plus_r = HitRect {
+                    x: cx + cw - s(16.0) - s(32.0),
+                    y: by,
+                    w: s(32.0),
+                    h: s(28.0),
+                };
+                let minus_r = HitRect {
+                    x: plus_r.x - s(112.0),
+                    y: by,
+                    w: s(32.0),
+                    h: s(28.0),
+                };
+                draw_btn(
+                    surf,
+                    text,
+                    minus_r,
+                    "-",
+                    (false, st.hovered.as_ref() == Some(&minus_act)),
+                    tok,
+                    scale,
+                );
+                let vw = text.layout_line(&cap_lbl, 12.0, scale, FontRole::UiBold).width_phys;
+                surf.draw_text(
+                    text,
+                    minus_r.x + minus_r.w + (s(80.0) - vw) / 2,
+                    cy + s(19.0) + a_body,
+                    plus_r.x - s(4.0),
+                    &cap_lbl,
+                    12.0,
+                    scale,
+                    FontRole::UiBold,
+                    tok.accent,
+                );
+                draw_btn(
+                    surf,
+                    text,
+                    plus_r,
+                    "+",
+                    (false, st.hovered.as_ref() == Some(&plus_act)),
+                    tok,
+                    scale,
+                );
+                st.hits.push((minus_r, minus_act));
+                st.hits.push((plus_r, plus_act));
+                cy += row_h + s(8.0);
+            }
+
+            let vs_lbl = i18n::tr(match st.bench_cfg.vsync.as_str() {
+                "off" => "Off",
+                "on" => "On",
+                _ => "App",
+            });
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "V-Sync Override",
+                "Control Vulkan/GL vertical sync via MangoHud (App, Off, On).",
+                vs_lbl,
+                SetAction::CycleVsync,
+            );
+
+            // Benchmarks CTA card
+            {
+                let b_h = s(58.0);
+                draw_card(surf, cx, cy, cw, b_h, scale, tok);
+                let res_lbl = i18n::tr("Results");
+                let tog_lbl = i18n::tr(if st.bench_running { "Stop Bench" } else { "Start Bench" });
+                let res_w = (text.measure_width(res_lbl, 12.0, scale, FontRole::UiBold) + s(22.0)).max(s(114.0));
+                let tog_w = (text.measure_width(tog_lbl, 12.0, scale, FontRole::UiBold) + s(22.0)).max(s(114.0));
+                let res_btn = HitRect {
+                    x: cx + cw - s(16.0) - res_w,
+                    y: cy + (b_h - s(32.0)) / 2,
+                    w: res_w,
+                    h: s(32.0),
+                };
+                let tog_btn = HitRect {
+                    x: res_btn.x - s(8.0) - tog_w,
+                    y: res_btn.y,
+                    w: tog_w,
+                    h: s(32.0),
+                };
+                let b_tmax = tog_btn.x - s(12.0);
+                let b_title = i18n::tr("Benchmarks & Frame Logs");
+                let b_desc = i18n::tr("Analyze MangoHud CSV runs (Avg, 1% low) or toggle capture.");
+                draw::draw_text_fit(
+                    surf,
+                    text,
+                    cx + s(16.0),
+                    cy + s(11.0) + a_body,
+                    b_tmax,
+                    b_title,
+                    13.5,
+                    scale,
+                    FontRole::UiBold,
+                    tok.text,
+                );
+                draw::draw_text_fit(
+                    surf,
+                    text,
+                    cx + s(16.0),
+                    cy + s(32.0) + a_dim,
+                    b_tmax,
+                    b_desc,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                draw_btn(
+                    surf,
+                    text,
+                    tog_btn,
+                    tog_lbl,
+                    (st.bench_running, st.hovered == Some(SetAction::ToggleBench)),
+                    tok,
+                    scale,
+                );
+                draw_btn(
+                    surf,
+                    text,
+                    res_btn,
+                    res_lbl,
+                    (false, st.hovered == Some(SetAction::OpenBenchmarks)),
+                    tok,
+                    scale,
+                );
+                st.hits.push((tog_btn, SetAction::ToggleBench));
+                st.hits.push((res_btn, SetAction::OpenBenchmarks));
+                cy += b_h + s(10.0);
+            }
 
             draw_cycle_row(
                 surf,
@@ -983,6 +1335,12 @@ pub fn render_settings_window(
                 &st.cfg.hud_position,
                 SetAction::CycleStr("hud_position", HUD_POSITIONS),
             );
+            let hp_lbl = i18n::tr(match st.cfg.hud_preset.as_str() {
+                "minimal" => "Minimal",
+                "pro" => "Pro",
+                "detailed" => "Detailed",
+                _ => "Custom",
+            });
             draw_cycle_row(
                 surf,
                 text,
@@ -991,7 +1349,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "HUD Preset",
                 "Minimal, Pro, Detailed, or Custom metrics set.",
-                &st.cfg.hud_preset,
+                hp_lbl,
                 SetAction::CycleStr("hud_preset", HUD_PRESETS),
             );
             draw_cycle_row(
@@ -1004,6 +1362,22 @@ pub fn render_settings_window(
                 "Performance overlay text & graph scaling percentage.",
                 &format!("{}%", st.cfg.hud_scale),
                 SetAction::CycleInt("hud_scale", HUD_SCALES),
+            );
+            let bd_lbl = i18n::tr(if st.cfg.is_transparent_backdrop() {
+                "Transparent"
+            } else {
+                "Solid Card"
+            });
+            draw_cycle_row(
+                surf,
+                text,
+                &mut st.hits,
+                &st.hovered,
+                &mut cy,
+                "HUD Backdrop",
+                "Transparent (floating letters only) or Solid Card.",
+                bd_lbl,
+                SetAction::CycleStr("hud_backdrop", HUD_BACKDROPS),
             );
             draw_stepper_row(
                 surf,
@@ -1049,12 +1423,14 @@ pub fn render_settings_window(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            surf.draw_text(
+            let mt_lbl = i18n::tr("Metrics Toggles (click to include/exclude in Custom HUD):");
+            draw::draw_text_fit(
+                surf,
                 text,
                 cx,
                 cy + s(4.0) + a_dim,
                 cx + cw,
-                "Metrics Toggles (click to include/exclude in Custom HUD):",
+                mt_lbl,
                 11.5,
                 scale,
                 FontRole::UiBold,
@@ -1076,13 +1452,13 @@ pub fn render_settings_window(
                 };
                 let is_on = active_set.contains(item_id);
                 let act = SetAction::ToggleHudItem(item_id);
+                let item_tr = i18n::tr(item_lbl);
                 draw_btn(
                     surf,
                     text,
                     r,
-                    item_lbl,
-                    is_on,
-                    st.hovered == Some(act.clone()),
+                    item_tr,
+                    (is_on, st.hovered == Some(act.clone())),
                     tok,
                     scale,
                 );
@@ -1106,41 +1482,48 @@ pub fn render_settings_window(
 
             for &action in HOTKEY_ACTIONS {
                 draw_card(surf, cx, cy, cw, row_h, scale, tok);
-                surf.draw_text(
+                let is_rebind = st.rebinding_action.as_deref() == Some(action);
+                let cur_key = st.cfg.key_for(action);
+                let lbl = if is_rebind {
+                    i18n::tr("Press keys...").to_string()
+                } else if cur_key.is_empty() {
+                    i18n::tr("Unbound").to_string()
+                } else {
+                    cur_key
+                };
+                let btn_w = (text.measure_width(&lbl, 12.0, scale, FontRole::UiBold) + s(24.0))
+                    .clamp(s(142.0), s(210.0));
+                let tmax = cx + cw - s(24.0) - btn_w;
+                let htitle = settings::hotkey_title(action);
+                let hhelp = hotkey_help(action);
+                draw::draw_text_fit(
+                    surf,
                     text,
                     cx + s(16.0),
                     cy + s(10.0) + a_body,
-                    cx + cw - s(170.0),
-                    settings::hotkey_title(action),
+                    tmax,
+                    htitle,
                     13.0,
                     scale,
                     FontRole::UiBold,
                     tok.text,
                 );
-                surf.draw_text(
+                draw::draw_text_fit(
+                    surf,
                     text,
                     cx + s(16.0),
                     cy + s(30.0) + a_dim,
-                    cx + cw - s(170.0),
-                    hotkey_help(action),
+                    tmax,
+                    hhelp,
                     11.0,
                     scale,
                     FontRole::UiRegular,
                     tok.muted,
                 );
-                let is_rebind = st.rebinding_action.as_deref() == Some(action);
-                let cur_key = st.cfg.key_for(action);
-                let lbl = if is_rebind {
-                    "Press keys...".to_string()
-                } else if cur_key.is_empty() {
-                    "Unbound".to_string()
-                } else {
-                    cur_key
-                };
                 let btn = HitRect {
-                    x: cx + cw - s(16.0) - s(142.0),
+                    x: cx + cw - s(16.0) - btn_w,
                     y: cy + (row_h - s(30.0)) / 2,
-                    w: s(142.0),
+                    w: btn_w,
                     h: s(30.0),
                 };
                 let act = SetAction::StartRebind(action.to_string());
@@ -1149,8 +1532,7 @@ pub fn render_settings_window(
                     text,
                     btn,
                     &lbl,
-                    is_rebind,
-                    st.hovered == Some(act.clone()),
+                    (is_rebind, st.hovered == Some(act.clone())),
                     tok,
                     scale,
                 );
@@ -1158,19 +1540,20 @@ pub fn render_settings_window(
                 cy += row_h + s(6.0);
             }
 
+            let rst_lbl = i18n::tr("Reset Defaults");
+            let rst_w = (text.measure_width(rst_lbl, 12.0, scale, FontRole::UiBold) + s(28.0)).max(s(156.0));
             let rst = HitRect {
                 x: cx,
                 y: cy + s(6.0),
-                w: s(156.0),
+                w: rst_w,
                 h: s(34.0),
             };
             draw_btn(
                 surf,
                 text,
                 rst,
-                "Reset Defaults",
-                false,
-                st.hovered == Some(SetAction::ResetHotkeys),
+                rst_lbl,
+                (false, st.hovered == Some(SetAction::ResetHotkeys)),
                 tok,
                 scale,
             );
@@ -1196,7 +1579,7 @@ pub fn render_settings_window(
                 SetAction::CycleStr("folder", FOLDER_PRESETS),
             );
             let q_lbl = if st.cfg.max_disk_gb <= 0 {
-                "Unlimited".to_string()
+                i18n::tr("Unlimited").to_string()
             } else {
                 format!("{} GB", st.cfg.max_disk_gb)
             };
@@ -1223,9 +1606,11 @@ pub fn render_settings_window(
                 SetAction::CycleInt("min_free_gb", MIN_FREE_OPTS),
             );
             let cl_lbl = if st.cfg.cleanup_days <= 0 {
-                "Never".to_string()
-            } else {
+                i18n::tr("Never").to_string()
+            } else if i18n::current_locale() == "en" {
                 format!("{} days", st.cfg.cleanup_days)
+            } else {
+                format!("{} {}", st.cfg.cleanup_days, i18n::tr("Days"))
             };
             draw_cycle_row(
                 surf,
@@ -1238,6 +1623,11 @@ pub fn render_settings_window(
                 &cl_lbl,
                 SetAction::CycleInt("cleanup_days", CLEANUP_OPTS),
             );
+            let rm_lbl = i18n::tr(if st.cfg.replay_mode == "always" {
+                "Always"
+            } else {
+                "Game"
+            });
             draw_cycle_row(
                 surf,
                 text,
@@ -1246,7 +1636,7 @@ pub fn render_settings_window(
                 &mut cy,
                 "Instant Replay Run Mode",
                 "Keep replay buffer active only in games or always.",
-                &st.cfg.replay_mode,
+                rm_lbl,
                 SetAction::CycleStr("replay_mode", REPLAY_MODES),
             );
             draw_toggle_row(
@@ -1282,6 +1672,11 @@ pub fn render_settings_window(
                 st.cfg.cursor,
                 "cursor",
             );
+            let dot_lbl = if st.cfg.dot == "off" {
+                i18n::tr("Off")
+            } else {
+                st.cfg.dot.as_str()
+            };
             draw_cycle_row(
                 surf,
                 text,
@@ -1290,9 +1685,25 @@ pub fn render_settings_window(
                 &mut cy,
                 "Recording Status Dot Corner",
                 "Corner indicator shown while replay or recording is active.",
-                &st.cfg.dot,
+                dot_lbl,
                 SetAction::CycleStr("dot", DOT_CORNERS),
             );
+            let pc_lbl = i18n::tr(match st.cfg.panel_corner.as_str() {
+                "left" => "Left",
+                "right" => "Right",
+                _ => "Top",
+            });
+            let panel_key = st.cfg.key_for("panel");
+            let panel_anchor_desc = if panel_key.trim().is_empty() {
+                "Screen edge where the overlay panel opens.".to_string()
+            } else {
+                format!("Screen edge where {} overlay panel opens.", panel_key)
+            };
+            let gpu_stats_desc = if panel_key.trim().is_empty() {
+                "Display GPU load, temperature, and VRAM in the overlay bar.".to_string()
+            } else {
+                format!("Display GPU load, temperature, and VRAM in the {} bar.", panel_key)
+            };
             draw_cycle_row(
                 surf,
                 text,
@@ -1300,8 +1711,8 @@ pub fn render_settings_window(
                 &st.hovered,
                 &mut cy,
                 "Overlay Panel Anchor",
-                "Screen edge where Alt+Z overlay panel opens.",
-                &st.cfg.panel_corner,
+                &panel_anchor_desc,
+                pc_lbl,
                 SetAction::CycleStr("panel_corner", PANEL_CORNERS),
             );
             draw_toggle_row(
@@ -1310,7 +1721,7 @@ pub fn render_settings_window(
                 &mut st.hits,
                 &mut cy,
                 "Show Live GPU Telemetry in Panel",
-                "Display GPU load, temperature, and VRAM in the Alt+Z bar.",
+                &gpu_stats_desc,
                 st.cfg.gpu_stats,
                 "gpu_stats",
             );
@@ -1371,6 +1782,7 @@ pub fn render_settings_window(
 /// Shows the live Performance HUD at its active corner with 5 clickable corner buttons (`TL..BR`)
 /// and live GPU/CPU telemetry updates.
 pub fn open_hud_preview_window(dry_run: bool) -> i32 {
+    i18n::reload_active_locale();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(_) => return 1,
@@ -1403,7 +1815,7 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         let (hw, hh) = corner::measure_corner_hud(cfg, scale);
         let tw = hw.max(s(260.0) as u32);
         let th_px = hh + bar_h as u32 + s(6.0) as u32;
-        let (x, y) = corner::place_corner_hud(cfg, 0, 0, scr_w, scr_h, tw as i32, th_px as i32, scale);
+        let (x, y) = corner::place_corner_hud(cfg, (0, 0, scr_w, scr_h), (tw as i32, th_px as i32), scale);
         (x, y, tw, th_px)
     };
 
@@ -1435,12 +1847,21 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         ("BR", "bottom-right"),
     ];
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PreviewBtn {
+        Close,
+        Corner(&'static str),
+    }
+    let mut pressed_btn: Option<PreviewBtn> = None;
+    let mut drag_origin: Option<(i32, i32, i32, i32)> = None;
+
     let paint_preview = |surf: &mut ShmSurface,
                          text: &mut TextEngine,
                          cfg: &OverlaySettings,
                          gpu_now: &Option<gpu::GpuStats>,
                          sys: &SysSampler,
-                         hud_st: &CornerHudState|
+                         hud_st: &CornerHudState,
+                         pressed: Option<PreviewBtn>|
      -> (Vec<(HitRect, &'static str)>, HitRect) {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
@@ -1452,6 +1873,17 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         corner::render_corner_hud_area(
             surf, text, cfg, &pal, gpu_now.as_ref(), sys, hud_st, scale, hud_h,
         );
+        if cfg.is_transparent_backdrop() || cfg.hud_opacity <= 0 {
+            let stride = (w as usize) * 4;
+            let end = (hud_h as usize).min(h as usize) * stride;
+            let bg = [tok.canvas.2, tok.canvas.1, tok.canvas.0, 255];
+            let px = surf.pixels_mut();
+            for chunk in px[..end].as_chunks_mut::<4>().0 {
+                if chunk[3] == 0 {
+                    chunk.copy_from_slice(&bg);
+                }
+            }
+        }
         // Bottom interactive corner switcher strip
         surf.fill_rect(0, by, w, bar_h, tok.sidebar);
         surf.fill_rect(0, by, w, s(1.0).max(1), tok.border);
@@ -1466,22 +1898,34 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
                 w: s(32.0),
                 h: btn_h,
             };
-            draw_btn(surf, text, r, short, cfg.hud_position == pos, false, &tok, scale);
+            let is_prs = pressed == Some(PreviewBtn::Corner(pos));
+            draw_btn(
+                surf,
+                text,
+                r,
+                short,
+                (cfg.hud_position == pos || is_prs, is_prs),
+                &tok,
+                scale,
+            );
             corner_hits.push((r, pos));
             bx += s(36.0);
         }
+        let done_lbl = i18n::tr("Done");
+        let close_w = (text.measure_width(done_lbl, 12.0, scale, FontRole::UiBold) + s(20.0)).max(s(50.0));
         let close_r = HitRect {
-            x: w - s(56.0),
+            x: w - s(6.0) - close_w,
             y: btn_y,
-            w: s(50.0),
+            w: close_w,
             h: btn_h,
         };
-        draw_btn(surf, text, close_r, "Done", false, false, &tok, scale);
+        let done_prs = pressed == Some(PreviewBtn::Close);
+        draw_btn(surf, text, close_r, done_lbl, (done_prs, done_prs), &tok, scale);
         (corner_hits, close_r)
     };
 
     let (mut c_hits, mut close_r) =
-        paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+        paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st, pressed_btn);
     let _ = conn.map_window(win);
     let _ = surf.present(&conn, win, gc, depth);
     let _ = conn.flush();
@@ -1489,11 +1933,45 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
     // (focus as fallback) so Esc closes the preview wherever the pointer is.
     let kb_grab = grab_preview_keyboard(&conn, win);
 
+    let mut cfg_watch = FileWatcher::new(&[i18n::locale_file(), settings::settings_path()]).ok();
     let xfd = conn.stream().as_raw_fd();
     let mut last_tick = Instant::now();
 
     'pv: loop {
         let mut dirty = false;
+        if let Some(ref mut fw) = cfg_watch {
+            if !fw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+                if drag_origin.is_none() {
+                    let latest = OverlaySettings::load();
+                    let geom_changed = latest.hud_position != cfg.hud_position
+                        || latest.hud_offset_x != cfg.hud_offset_x
+                        || latest.hud_offset_y != cfg.hud_offset_y
+                        || latest.hud_scale != cfg.hud_scale
+                        || latest.hud_preset != cfg.hud_preset
+                        || latest.hud_layout != cfg.hud_layout;
+                    cfg = latest;
+                    if geom_changed {
+                        let (nx, ny, nw, nh) = compute_geom(&cfg);
+                        wx = nx;
+                        wy = ny;
+                        ww = nw;
+                        wh = nh;
+                        surf.ensure_size(&conn, ww, wh);
+                        let _ = conn.configure_window(
+                            win,
+                            &ConfigureWindowAux::new()
+                                .x(wx)
+                                .y(wy)
+                                .width(ww)
+                                .height(wh)
+                                .stack_mode(StackMode::ABOVE),
+                        );
+                    }
+                }
+                dirty = true;
+            }
+        }
         while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
@@ -1504,37 +1982,110 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
                         break 'pv;
                     }
                 }
-                Event::ButtonRelease(br) if br.detail == 1 => {
-                    let px = i32::from(br.event_x);
-                    let py = i32::from(br.event_y);
+                Event::ButtonPress(bp) if bp.detail == 1 => {
+                    let px = i32::from(bp.event_x);
+                    let py = i32::from(bp.event_y);
+                    pressed_btn = None;
+                    drag_origin = None;
                     if close_r.contains(px, py) {
-                        break 'pv;
+                        pressed_btn = Some(PreviewBtn::Close);
+                        dirty = true;
+                    } else if let Some(&(_, pos)) = c_hits.iter().find(|&&(r, _)| r.contains(px, py)) {
+                        pressed_btn = Some(PreviewBtn::Corner(pos));
+                        dirty = true;
+                    } else if py < (wh as i32 - bar_h) {
+                        drag_origin = Some((i32::from(bp.root_x), i32::from(bp.root_y), wx, wy));
                     }
-                    for &(r, pos) in &c_hits {
-                        if r.contains(px, py) {
-                            cfg.hud_position = pos.to_string();
-                            if !readonly {
-                                let mut m = Map::new();
-                                m.insert("hud_position".into(), json!(pos));
-                                let _ = settings::apply_settings(m);
-                            }
-                            let (nx, ny, nw, nh) = compute_geom(&cfg);
+                }
+                Event::MotionNotify(mn) => {
+                    if let Some((rx0, ry0, wx0, wy0)) = drag_origin {
+                        let nx = (wx0 + (i32::from(mn.root_x) - rx0))
+                            .clamp(0, (scr_w - ww as i32).max(0));
+                        let ny = (wy0 + (i32::from(mn.root_y) - ry0))
+                            .clamp(0, (scr_h - wh as i32).max(0));
+                        if nx != wx || ny != wy {
                             wx = nx;
                             wy = ny;
-                            ww = nw;
-                            wh = nh;
-                            surf.ensure_size(&conn, ww, wh);
                             let _ = conn.configure_window(
                                 win,
                                 &ConfigureWindowAux::new()
                                     .x(wx)
                                     .y(wy)
-                                    .width(ww)
-                                    .height(wh)
                                     .stack_mode(StackMode::ABOVE),
                             );
+                            let _ = conn.flush();
+                            let (pos, ox, oy) = corner::coords_to_hud_offset(
+                                (0, 0, scr_w, scr_h),
+                                (wx, wy),
+                                (ww as i32, wh as i32),
+                                scale,
+                            );
+                            cfg.hud_position = pos;
+                            cfg.hud_offset_x = ox;
+                            cfg.hud_offset_y = oy;
                             dirty = true;
                         }
+                    }
+                }
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    let px = i32::from(br.event_x);
+                    let py = i32::from(br.event_y);
+                    if drag_origin.take().is_some() {
+                        let (pos, ox, oy) = corner::coords_to_hud_offset(
+                            (0, 0, scr_w, scr_h),
+                            (wx, wy),
+                            (ww as i32, wh as i32),
+                            scale,
+                        );
+                        cfg.hud_position = pos.clone();
+                        cfg.hud_offset_x = ox;
+                        cfg.hud_offset_y = oy;
+                        if !readonly {
+                            let mut m = Map::new();
+                            m.insert("hud_position".into(), json!(pos));
+                            m.insert("hud_offset_x".into(), json!(ox));
+                            m.insert("hud_offset_y".into(), json!(oy));
+                            let _ = settings::apply_settings(m);
+                        }
+                        dirty = true;
+                    } else if let Some(armed) = pressed_btn.take() {
+                        match armed {
+                            PreviewBtn::Close => {
+                                if close_r.contains(px, py) {
+                                    break 'pv;
+                                }
+                            }
+                            PreviewBtn::Corner(pos) => {
+                                if c_hits.iter().any(|&(r, p)| p == pos && r.contains(px, py)) {
+                                    cfg.hud_position = pos.to_string();
+                                    cfg.hud_offset_x = 0;
+                                    cfg.hud_offset_y = 0;
+                                    if !readonly {
+                                        let mut m = Map::new();
+                                        m.insert("hud_position".into(), json!(pos));
+                                        m.insert("hud_offset_x".into(), json!(0));
+                                        m.insert("hud_offset_y".into(), json!(0));
+                                        let _ = settings::apply_settings(m);
+                                    }
+                                    let (nx, ny, nw, nh) = compute_geom(&cfg);
+                                    wx = nx;
+                                    wy = ny;
+                                    ww = nw;
+                                    wh = nh;
+                                    surf.ensure_size(&conn, ww, wh);
+                                    let _ = conn.configure_window(
+                                        win,
+                                        &ConfigureWindowAux::new()
+                                            .x(wx)
+                                            .y(wy)
+                                            .width(ww)
+                                            .height(wh)
+                                            .stack_mode(StackMode::ABOVE),
+                                    );
+                                }
+                            }
+                        }
+                        dirty = true;
                     }
                 }
                 _ => {}
@@ -1548,8 +2099,15 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
             dirty = true;
         }
         if dirty {
-            let (ch, cr) =
-                paint_preview(&mut surf, &mut text_eng, &cfg, &gpu_now, &sys, &hud_st);
+            let (ch, cr) = paint_preview(
+                &mut surf,
+                &mut text_eng,
+                &cfg,
+                &gpu_now,
+                &sys,
+                &hud_st,
+                pressed_btn,
+            );
             c_hits = ch;
             close_r = cr;
             let _ = surf.present(&conn, win, gc, depth);
@@ -1558,13 +2116,21 @@ pub fn open_hud_preview_window(dry_run: bool) -> i32 {
         if crate::stop_requested() {
             break 'pv;
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cfg_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
         unsafe {
-            libc::poll(&mut pfd, 1, 150);
+            libc::poll(pfds.as_mut_ptr(), nfds, 150);
         }
     }
 
@@ -1605,6 +2171,7 @@ fn grab_preview_keyboard(
 
 /// Open the full 6-page C6 — Titanium Neon Overlay Settings window.
 pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
+    i18n::reload_active_locale();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -1640,7 +2207,7 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
             maximized: false,
             scale,
         });
-    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+    let (wx, wy, ww, wh) = window_geom::clamp_client_to_workarea(
         &conn, screen_num, saved.x, saved.y, saved.w, saved.h, min_w, min_h,
     );
 
@@ -1664,7 +2231,7 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
     ) else {
         return 1;
     };
-    window_geom::set_window_title(&conn, win.window, "NFUA Overlay — Settings");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("NFUA Overlay — Settings"));
     window_geom::set_wm_class(&conn, win.window, "nfua-overlay-settings", "nfua-overlay-settings");
 
     let wm_delete = conn
@@ -1711,10 +2278,22 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
     let mut cur_x = wx;
     let mut cur_y = wy;
     let mut pressed: Option<SetAction> = None;
+    let mut locale_watch = FileWatcher::new(&[i18n::locale_file()]).ok();
     let xfd = conn.stream().as_raw_fd();
 
     'evloop: loop {
         let mut dirty = false;
+        if let Some(ref mut fw) = locale_watch {
+            let prev = i18n::current_locale();
+            if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
+                window_geom::set_window_title(
+                    &conn,
+                    win.window,
+                    i18n::tr("NFUA Overlay — Settings"),
+                );
+                dirty = true;
+            }
+        }
         while let Some(ev) = crate::next_x_event(&conn) {
             match ev {
                 Event::Expose(_) => {
@@ -1822,7 +2401,7 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
                     if state.rebinding_action.is_some() {
                         if ks == XK_ESCAPE {
                             state.rebinding_action = None;
-                            state.status_msg = "Rebind cancelled".into();
+                            state.status_msg = i18n::tr("Rebind cancelled").to_string();
                             dirty = true;
                         } else if ks == XK_BACKSPACE {
                             state.finish_rebind("");
@@ -1845,6 +2424,12 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
             state.cfg = OverlaySettings::load();
             dirty = true;
         }
+        if state.launch_benchmarks {
+            state.launch_benchmarks = false;
+            let _ = bench::open_benchmarks_window(dry_run);
+            state.bench_running = capture::bench_is_running();
+            dirty = true;
+        }
 
         if dirty {
             render_settings_window(&mut surf, &mut text_eng, &mut state, &tok, scale);
@@ -1854,13 +2439,21 @@ pub fn open_settings_window(initial_page: Option<&str>, dry_run: bool) -> i32 {
         if crate::stop_requested() {
             break 'evloop;
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: locale_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
         unsafe {
-            libc::poll(&mut pfd, 1, 200);
+            libc::poll(pfds.as_mut_ptr(), nfds, 200);
         }
     }
 
@@ -1888,6 +2481,7 @@ mod tests {
 
     #[test]
     fn test_render_all_six_settings_pages_offscreen() {
+        let _guard = crate::test_locale_guard("en");
         let mut surf = ShmSurface::new_offscreen(1840, 1280);
         let mut eng = TextEngine::new(None).expect("text engine");
         let tok = ModernTokens::from_mode_accent(false, "#3898ff");
@@ -1907,10 +2501,11 @@ mod tests {
 
     #[test]
     fn test_rebind_refuses_a_combo_already_in_use() {
+        let _guard = crate::test_locale_guard("en");
         let mut st = SettingsWinState::new(SettingsPage::Hotkeys, true);
         st.cfg = OverlaySettings::from_path(std::path::Path::new("/nonexistent/settings.json"));
         st.rebinding_action = Some("open_last".into());
-        st.finish_rebind("alt+z");
+        st.finish_rebind("alt+shift+z");
         assert_eq!(st.rebinding_action, None);
         assert!(
             st.status_msg.contains("already used by Overlay panel"),
@@ -1925,6 +2520,7 @@ mod tests {
 
     #[test]
     fn test_hotkey_rows_show_titles_not_config_names() {
+        let _guard = crate::test_locale_guard("en");
         for &a in HOTKEY_ACTIONS {
             let t = settings::hotkey_title(a);
             assert!(!t.is_empty(), "{a} has no title");

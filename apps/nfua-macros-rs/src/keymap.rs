@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use x11rb::rust_connection::RustConnection;
 
-pub use nfua_common_rs::xkb::{enable_xkb_text_input, is_xkb_keymap_change, keysym_to_char};
+pub use nfua_common_rs::xkb::{enable_xkb_text_input, keysym_to_char};
 use nfua_common_rs::xkb::{self, CoreKeymap};
 
 /// Multi-group core keymap + the live AltGr modifier mask (shared decoding rules live in
@@ -67,6 +67,7 @@ pub fn text_char(keycode: u8, state: u16) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfua_common_rs::xkb::is_xkb_keymap_change;
 
     // Two keycodes (min 10), 4 columns: [us lower, us upper, ua lower, ua upper].
     fn us_ua() -> TextKeymap {

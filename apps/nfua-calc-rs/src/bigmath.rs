@@ -273,8 +273,8 @@ impl BigUint {
         }
         let mut limbs = Vec::with_capacity(self.limbs.len());
         let mut borrow = 0i64;
-        for i in 0..self.limbs.len() {
-            let a = self.limbs[i] as i64;
+        for (i, &limb) in self.limbs.iter().enumerate() {
+            let a = limb as i64;
             let b = other.limbs.get(i).copied().unwrap_or(0) as i64;
             let mut d = a - b - borrow;
             if d < 0 {
@@ -1820,7 +1820,9 @@ fn rad_quarter_turn(d: &BigDec, pi: &BigDec, p: usize) -> Option<u32> {
     Some(if k.neg { (4 - r) % 4 } else { r })
 }
 
-fn sin_cos_exact_or_dec(x: &BigRat, unit: &str) -> Result<(Result<BigRat, BigDec>, Result<BigRat, BigDec>), CalcError> {
+type TrigPair = (Result<BigRat, BigDec>, Result<BigRat, BigDec>);
+
+fn sin_cos_exact_or_dec(x: &BigRat, unit: &str) -> Result<TrigPair, CalcError> {
     let p = WORK + 10;
     let pi = pi_dec(p);
     let two_pi = pi.mul(&BigDec::from_i64(2), p);
@@ -2136,7 +2138,7 @@ pub fn sci_power(a: &BigRat, b: &BigRat) -> Result<BigRat, CalcError> {
         // Fast overflow/underflow guard for integer bases >= 2 (e.g. 999999^5000, 999999^999999, 10^5000^9999)
         if a.den.is_one() {
             let d = a.num.num_digits() as u64;
-            let min_log10 = ((d.saturating_sub(1)) as f64).max(0.3010299956);
+            let min_log10 = ((d.saturating_sub(1)) as f64).max(std::f64::consts::LOG10_2);
             if (e as f64) * min_log10 > 10050.0 {
                 return if !b.neg {
                     Err(CalcError(ERR_OVERFLOW))

@@ -100,6 +100,11 @@ impl Locale {
         if !out.ok {
             return Err(HelperError::failed(format!("locale-gen: {}", out.why().lines().last().unwrap_or(""))));
         }
+        if !self.installed(full) {
+            return Err(HelperError::failed(format!(
+                "locale-gen succeeded, but {full} is not present in `locale -a`"
+            )));
+        }
         let detail: String = out.stdout.trim().lines().last().unwrap_or("done").chars().take(200).collect();
         Ok(json!({"added": full, "already": false, "detail": detail}))
     }
@@ -118,12 +123,12 @@ impl Service for Locale {
             "AddLocale" => {
                 let (name,): (String,) = args(body)?;
                 let full = check_name(&self.cfg, &name)?;
-                if self.installed(&full) {
-                    // Nothing to change, so nothing to ask for.
-                    let v = json!({"added": full, "already": true, "detail": "already installed"});
-                    return Ok(Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(v.to_string()))));
-                }
+                // Whether it is installed is looked at only after polkit said yes, so a refused
+                // caller never learns it (the clients ask only for a missing locale anyway).
                 Prepared::new(Access::Change(ACTION), json!({"locale": full}), move |_| {
+                    if self.installed(&full) {
+                        return Ok(Reply::Text(json!({"added": full, "already": true, "detail": "already installed"}).to_string()));
+                    }
                     self.add(&full).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -144,10 +149,14 @@ mod tests {
     }
 
     fn system(broken: bool) -> Arc<MockRunner> {
+        let made = std::sync::Arc::new(std::sync::Mutex::new(vec!["C".to_string(), "uk_UA.utf8".to_string()]));
         MockRunner::new(move |t, a| match t {
-            Tool::Locale => ok("C\nuk_UA.utf8\n"),
+            Tool::Locale => ok(&(made.lock().unwrap().join("\n") + "\n")),
             Tool::LocaleGen if broken => fail("cannot open"),
-            Tool::LocaleGen => ok(&format!("Generating locales\n  {} done\n", a[0])),
+            Tool::LocaleGen => {
+                made.lock().unwrap().push(a[0].replace(".UTF-8", ".utf8"));
+                ok(&format!("Generating locales\n  {} done\n", a[0]))
+            }
             _ => fail("?"),
         })
     }
@@ -164,10 +173,23 @@ mod tests {
         assert_eq!(b.json("AddLocale", &("sr_RS@latin",))["added"], "sr_RS.UTF-8@latin");
         assert_eq!(run.lines().iter().filter(|l| l.starts_with("LocaleGen")).collect::<Vec<_>>(), ["LocaleGen de_AT.UTF-8", "LocaleGen sr_RS.UTF-8@latin"]);
         assert_eq!(b.auth.asked.lock().unwrap().len(), 2);
-        // Already there: no password for nothing.
+        // Already there: nothing runs, but polkit is asked first, so a refused caller never learns
+        // what is installed.
         assert_eq!(b.json("AddLocale", &("uk_UA",))["already"], true);
-        assert_eq!(b.auth.asked.lock().unwrap().len(), 2);
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 3);
+        assert_eq!(run.lines().iter().filter(|l| l.starts_with("LocaleGen")).count(), 2);
+        for (answer, gate, kind) in refusals() {
+            let denied = Bench::with(&r.config(), Arc::new(Locale::new(r.config(), run.clone())), answer, gate);
+            assert_eq!(denied.error("AddLocale", &("uk_UA",)), kind, "installed or not, the refusal is the same");
+        }
         assert_eq!(bench(&r, &system(true)).error("AddLocale", &("de_AT",)), "Failed");
+        // If locale-gen exits 0 without making the locale appear in `locale -a`, fail honestly.
+        let silent = MockRunner::new(|t, _| match t {
+            Tool::Locale => ok("C\nuk_UA.utf8\n"),
+            Tool::LocaleGen => ok("Generating locales\n"),
+            _ => fail("?"),
+        });
+        assert_eq!(bench(&r, &silent).error("AddLocale", &("de_AT",)), "Failed");
     }
 
     #[test]

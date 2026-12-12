@@ -1,11 +1,15 @@
 //! Modern Audio Center rendering and hit-testing for `nfua-sound-rs`
 //! (Main Audio Center window, `<device> Properties` sub-dialog, and `F1` Help modal).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::mix_rgb;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_ui::math_ui::{self, SQUIRCLE_N};
 
 use crate::icons::SoundIconCache;
 use crate::pa::{self, Direction, Snapshot};
@@ -130,7 +134,28 @@ pub enum MainHit {
     CommRadio(usize),
     RefreshBtn,
     CloseBtn,
+    FooterSetDefault,
+    FooterProperties,
+    FooterConfigure,
     AboutOk,
+}
+
+impl MainHit {
+    /// Returns `(direction, row_index)` when hovering any part of a device card so
+    /// moving the cursor onto inner sliders/buttons keeps the card highlighted cleanly.
+    pub fn device_card(self) -> Option<(Direction, usize)> {
+        match self {
+            Self::DeviceCard(d, i)
+            | Self::DeviceSlider(d, i)
+            | Self::DeviceMute(d, i)
+            | Self::CardSetDefault(d, i)
+            | Self::CardProperties(d, i)
+            | Self::CardToggleEnable(d, i) => Some((d, i)),
+            Self::CardTest(i) => Some((Direction::Playback, i)),
+            Self::CardListenToggle(i) => Some((Direction::Recording, i)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +248,7 @@ pub struct MainLayout {
     pub events_scroll_max: i32,
     pub events_scroll_thumb: Option<VScrollbar>,
     pub scheme_combo_rect: Option<HitRect>,
+    pub footer_configure_rect: Option<HitRect>,
 }
 
 impl MainLayout {
@@ -257,6 +283,417 @@ impl PropsTab {
             Self::Listen => "Listen",
         }
     }
+}
+
+pub(crate) fn is_uk() -> bool {
+    i18n::active_locale() == "uk"
+}
+
+pub(crate) fn uk_plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let abs = n % 100;
+    let ones = abs % 10;
+    if (11..=19).contains(&abs) {
+        many
+    } else if ones == 1 {
+        one
+    } else if (2..=4).contains(&ones) {
+        few
+    } else {
+        many
+    }
+}
+
+pub(crate) fn tr_sound<'a>(s: &'a str) -> Cow<'a, str> {
+    let cat = i18n::tr_dyn(s);
+    if cat.as_ref() != s {
+        return cat;
+    }
+    if !is_uk() {
+        return Cow::Borrowed(s);
+    }
+    // The microphone filter's own capture device.
+    if let Some(m) = [crate::micfx::Mode::Gate, crate::micfx::Mode::Suppression]
+        .into_iter()
+        .find(|m| m.device_description() == s)
+    {
+        return Cow::Borrowed(m.device_label("uk"));
+    }
+    match s {
+        "Sound" => Cow::Borrowed("Звук"),
+        "Sound — Audio Center" => Cow::Borrowed("Звук — Аудіоцентр"),
+        "Audio Center" => Cow::Borrowed("Аудіоцентр"),
+        "Audio Center — NFUA OS" => Cow::Borrowed("Аудіоцентр — NFUA OS"),
+        "Native PipeWire / PulseAudio Audio Center" => {
+            Cow::Borrowed("Нативний аудіоцентр PipeWire / PulseAudio")
+        }
+        "Playback" => Cow::Borrowed("Відтворення"),
+        "Recording" => Cow::Borrowed("Запис"),
+        "Mixer" => Cow::Borrowed("Мікшер"),
+        "Profiles" => Cow::Borrowed("Профілі"),
+        "Sounds" => Cow::Borrowed("Звуки"),
+        "General" => Cow::Borrowed("Загальні"),
+        "Levels" => Cow::Borrowed("Рівні"),
+        "Advanced" => Cow::Borrowed("Додатково"),
+        "Listen" => Cow::Borrowed("Прослуховування"),
+        "Show Disabled" => Cow::Borrowed("Показати вимкнені"),
+        "Show Disconnected" => Cow::Borrowed("Показати від’єднані"),
+        "Show Disabled Devices" => Cow::Borrowed("Показати вимкнені пристрої"),
+        "Show Disconnected Devices" => Cow::Borrowed("Показати від’єднані пристрої"),
+        "No audio devices match the current filters." => {
+            Cow::Borrowed("Немає аудіопристроїв, що відповідають поточним фільтрам.")
+        }
+        "Reading audio devices..." => Cow::Borrowed("Зчитування аудіопристроїв..."),
+        "\u{2713} Default" => Cow::Borrowed("\u{2713} Типовий"),
+        "Set Default" => Cow::Borrowed("Зробити типовим"),
+        "Set as Default Device" => Cow::Borrowed("Зробити типовим пристроєм"),
+        "Unplugged" => Cow::Borrowed("Від’єднано"),
+        "Not plugged in" => Cow::Borrowed("Не підключено"),
+        "Default" => Cow::Borrowed("Типовий"),
+        "Disabled" => Cow::Borrowed("Вимкнено"),
+        "Properties" => Cow::Borrowed("Властивості"),
+        "Test" => Cow::Borrowed("Перевірити"),
+        "Listen: On" => Cow::Borrowed("Прослух.: Увімк."),
+        "Enable" => Cow::Borrowed("Увімкнути"),
+        "Disable" => Cow::Borrowed("Вимкнути"),
+        "Muted" => Cow::Borrowed("Без звуку"),
+        "Lock Bluetooth headphones to High-Quality Stereo (don't drop to mono headset mic)" => {
+            Cow::Borrowed("Фіксувати Bluetooth-навушники у високій якості стерео (не перемикати на моно-гарнітуру)")
+        }
+        "Per-app volume and mute; output choices are remembered" => {
+            Cow::Borrowed("Гучність і звук для кожної програми; вибір виводу запам’ятовується")
+        }
+        "No applications are currently playing audio" => {
+            Cow::Borrowed("Жодна програма зараз не відтворює звук")
+        }
+        "Start playback in a browser, media player, or game to adjust its per-app level or route it to any output device." => {
+            Cow::Borrowed("Запустіть відтворення у браузері, плеєрі або грі, щоб керувати гучністю чи спрямувати звук на будь-який пристрій виводу.")
+        }
+        "Output Device (remembered)" => Cow::Borrowed("Пристрій виводу (запам’ятовано)"),
+        "Output Device" => Cow::Borrowed("Пристрій виводу"),
+        "Default Output" => Cow::Borrowed("Типовий вивід"),
+        "Default output (do not remember)" => Cow::Borrowed("Типовий вивід (не запам’ятовувати)"),
+        "Paused" => Cow::Borrowed("Пауза"),
+        "Not connected" => Cow::Borrowed("Не підключено"),
+        "Forget" => Cow::Borrowed("Забути"),
+        "Not playing; used when it plays again" => {
+            Cow::Borrowed("Не відтворює; застосується при наступному запуску")
+        }
+        "Plays on the default output until this device is back" => {
+            Cow::Borrowed("Грає на типовому виводі, доки пристрій не повернеться")
+        }
+        "Click any profile pill to switch immediately" => {
+            Cow::Borrowed("Натисніть профіль, щоб перемкнутися миттєво")
+        }
+        "No physical audio cards detected." => {
+            Cow::Borrowed("Фізичні звукові карти не виявлено.")
+        }
+        "Device Manager" => Cow::Borrowed("Диспетчер пристроїв"),
+        "Enable desktop event sounds" => Cow::Borrowed("Увімкнути звуки подій робочого столу"),
+        "Sound Scheme:" => Cow::Borrowed("Звукова схема:"),
+        "NFUA Default" => Cow::Borrowed("Типова NFUA"),
+        "No Sounds" => Cow::Borrowed("Без звуків"),
+        "Custom" => Cow::Borrowed("Користувацька"),
+        "Event sounds are turned off." => Cow::Borrowed("Звуки подій вимкнено."),
+        "All desktop event sounds are muted (No Sounds)." => {
+            Cow::Borrowed("Усі звуки подій робочого столу вимкнено («Без звуків»).")
+        }
+        "Custom event sound overrides active." => {
+            Cow::Borrowed("Діють користувацькі заміни звуків подій.")
+        }
+        "Select any program event below to preview or customize its sound." => {
+            Cow::Borrowed("Виберіть подію нижче, щоб прослухати або змінити її звук.")
+        }
+        "Call Ducking..." => Cow::Borrowed("Приглушення дзвінків..."),
+        "Program Events" => Cow::Borrowed("Програмні події"),
+        "Select an event above" => Cow::Borrowed("Виберіть подію вище"),
+        "(None)" => Cow::Borrowed("(Немає)"),
+        "Browse..." => Cow::Borrowed("Огляд..."),
+        "\u{2190} Back to Sounds" => Cow::Borrowed("\u{2190} Назад до звуків"),
+        "Communications & Call Ducking: control how other audio behaves while you make or take voice calls." => {
+            Cow::Borrowed("Зв’язок і приглушення дзвінків: керуйте поведінкою інших звуків під час голосових викликів.")
+        }
+        "Mute all other sounds" => Cow::Borrowed("Вимкнути всі інші звуки"),
+        "Reduce the volume of other sounds by 80%" => {
+            Cow::Borrowed("Зменшити гучність інших звуків на 80%")
+        }
+        "Reduce the volume of other sounds by 50%" => {
+            Cow::Borrowed("Зменшити гучність інших звуків на 50%")
+        }
+        "Do nothing" => Cow::Borrowed("Нічого не робити"),
+        "Only \u{201c}Do nothing\u{201d} is active on this sound server: PipeWire has no automatic role-ducking module enabled and exposes one default device per direction." => {
+            Cow::Borrowed("На цьому звуковому сервері активний лише варіант «Нічого не робити»: PipeWire не має увімкненого модуля автоприглушення за ролями та надає один типовий пристрій на напрямок.")
+        }
+        "Refresh" => Cow::Borrowed("Оновити"),
+        "Close" => Cow::Borrowed("Закрити"),
+        "Configure" => Cow::Borrowed("Налаштувати"),
+        "Audio Server" => Cow::Borrowed("Звуковий сервер"),
+        "Connecting..." => Cow::Borrowed("З’єднання..."),
+        "1 \u{2013} 5 / Ctrl+Tab" => Cow::Borrowed("1 \u{2013} 5 / Ctrl+Tab"),
+        "Switch Audio Center tabs" => Cow::Borrowed("Перемикання вкладок Аудіоцентру"),
+        "Up / Down" => Cow::Borrowed("Вгору / Вниз"),
+        "Select device or sound event" => Cow::Borrowed("Вибір пристрою або звукової події"),
+        "Enter / Double-Click" => Cow::Borrowed("Enter / Подвійний клік"),
+        "Open Device Properties" => Cow::Borrowed("Відкрити властивості пристрою"),
+        "Right-Click" => Cow::Borrowed("Права кнопка"),
+        "Test, Disable/Enable, Default, Theme" => {
+            Cow::Borrowed("Перевірка, Увімк./Вимк., Типовий, Тема")
+        }
+        "Refresh devices & streams" => Cow::Borrowed("Оновити пристрої та потоки"),
+        "F1 / Esc" => Cow::Borrowed("F1 / Esc"),
+        "Toggle Help / Close window" => Cow::Borrowed("Довідка / Закрити вікно"),
+        "OK" => Cow::Borrowed("Гаразд"),
+        "Cancel" => Cow::Borrowed("Скасувати"),
+        "Apply" => Cow::Borrowed("Застосувати"),
+        "Controller Information" => Cow::Borrowed("Відомості про контролер"),
+        "Jack Information" => Cow::Borrowed("Відомості про роз’єми"),
+        "No jack information" => Cow::Borrowed("Немає відомостей про роз’єми"),
+        "Connector:" => Cow::Borrowed("Роз’єм:"),
+        "Profile:" => Cow::Borrowed("Профіль:"),
+        "Device usage:" => Cow::Borrowed("Застосування:"),
+        "Use this device (enable)" => Cow::Borrowed("Використовувати цей пристрій (увімк.)"),
+        "Don't use this device (disable)" => Cow::Borrowed("Не використовувати цей пристрій (вимк.)"),
+        "not available" => Cow::Borrowed("недоступно"),
+        "Balance..." => Cow::Borrowed("Баланс..."),
+        "Channel Balance" => Cow::Borrowed("Баланс каналів"),
+        "Default Format" => Cow::Borrowed("Типовий формат"),
+        "The sample rate and bit depth used by the sound server:" => {
+            Cow::Borrowed("Частота дискретизації та бітність звукового сервера:")
+        }
+        "PipeWire runs every device at the graph's active rate and chooses the format dynamically." => {
+            Cow::Borrowed("PipeWire запускає кожен пристрій на активній частоті графа і динамічно підбирає формат.")
+        }
+        "Listen to this device" => Cow::Borrowed("Прослуховувати цей пристрій"),
+        "Listen to This Device" => Cow::Borrowed("Прослуховувати цей пристрій"),
+        "Stop Listening" => Cow::Borrowed("Зупинити прослуховування"),
+        "Test Speaker / Output" => Cow::Borrowed("Перевірити динамік / вивід"),
+        "Connector / Port" => Cow::Borrowed("Роз’єм / Порт"),
+        "Card Profile" => Cow::Borrowed("Профіль карти"),
+        "Open in Device Manager..." => Cow::Borrowed("Відкрити в Диспетчері пристроїв..."),
+        "Open Profiles Tab..." => Cow::Borrowed("Відкрити вкладку «Профілі»..."),
+        "Theme" => Cow::Borrowed("Тема"),
+        "Follow the shell" => Cow::Borrowed("Як в оболонці"),
+        "Dark" => Cow::Borrowed("Темна"),
+        "Light" => Cow::Borrowed("Світла"),
+        "About Sound..." => Cow::Borrowed("Про програму «Звук»..."),
+        "Playback through this device:" => Cow::Borrowed("Відтворювати через цей пристрій:"),
+        "Default Playback Device" => Cow::Borrowed("Типовий пристрій відтворення"),
+        "Routes this input through a playback device via a tagged loopback module that this dialog manages cleanly (foreign modules are never touched)." => {
+            Cow::Borrowed("Спрямовує цей вхід на пристрій відтворення через тегований модуль зворотної петлі, яким керує лише цей діалог (сторонні модулі не зачіпаються).")
+        }
+        "This device is gone (unplugged or switched off elsewhere): nothing here can be changed until it is back." => {
+            Cow::Borrowed("Цей пристрій зник (від’єднано або вимкнено ззовні): нічого не можна змінити, доки він не повернеться.")
+        }
+        "Read-only in automation session: WirePlumber config not modified." => {
+            Cow::Borrowed("Лише читання у сесії автоматизації: конфігурацію WirePlumber не змінено.")
+        }
+        "Bluetooth High-Quality Stereo (A2DP) lock enabled." => {
+            Cow::Borrowed("Фіксацію Bluetooth у високій якості стерео (A2DP) увімкнено.")
+        }
+        "Bluetooth High-Quality Stereo (A2DP) lock disabled." => {
+            Cow::Borrowed("Фіксацію Bluetooth у високій якості стерео (A2DP) вимкнено.")
+        }
+        "unknown" => Cow::Borrowed("невідомо"),
+        "Mono" => Cow::Borrowed("Моно"),
+        "Sub" => Cow::Borrowed("Саб"),
+        "Rear L" => Cow::Borrowed("Задн. Л"),
+        "Rear R" => Cow::Borrowed("Задн. П"),
+        "Side L" => Cow::Borrowed("Бічн. Л"),
+        "Side R" => Cow::Borrowed("Бічн. П"),
+        "Rear C" => Cow::Borrowed("Задн. Ц"),
+        "L" => Cow::Borrowed("Л"),
+        "R" => Cow::Borrowed("П"),
+        "C" => Cow::Borrowed("Ц"),
+        "plugged in" => Cow::Borrowed("підключено"),
+        "unplugged" => Cow::Borrowed("від’єднано"),
+        "no jack detection" => Cow::Borrowed("без визначення роз’єму"),
+        "Speakers" => Cow::Borrowed("Динаміки"),
+        "Microphone" => Cow::Borrowed("Мікрофон"),
+        "Choose Sound File" => Cow::Borrowed("Виберіть звуковий файл"),
+        "Sound Files" => Cow::Borrowed("Звукові файли"),
+        "Default Beep" => Cow::Borrowed("Типовий сигнал"),
+        "Error" => Cow::Borrowed("Помилка"),
+        "Exclamation" => Cow::Borrowed("Попередження"),
+        "Asterisk" => Cow::Borrowed("Зірочка"),
+        "Device Connect" => Cow::Borrowed("Підключення пристрою"),
+        "Device Disconnect" => Cow::Borrowed("Відключення пристрою"),
+        "New Text Message Notification" => Cow::Borrowed("Нове текстове повідомлення"),
+        "Notification" => Cow::Borrowed("Сповіщення"),
+        "Complete" => Cow::Borrowed("Завершено"),
+        "Empty Trash" => Cow::Borrowed("Очищення кошика"),
+        "Window Attention" => Cow::Borrowed("Увага до вікна"),
+        "Power Plugged In" => Cow::Borrowed("Живлення підключено"),
+        "Power Unplugged" => Cow::Borrowed("Живлення відключено"),
+        "Sign In" => Cow::Borrowed("Вхід до системи"),
+        "Sign Out" => Cow::Borrowed("Вихід із системи"),
+        "Screen Capture" => Cow::Borrowed("Знімок екрана"),
+        "Camera Shutter" => Cow::Borrowed("Затвор камери"),
+        "Alarm" => Cow::Borrowed("Будильник"),
+        "Incoming Call" => Cow::Borrowed("Вхідний виклик"),
+        "Suspend Error" => Cow::Borrowed("Помилка сну"),
+        "Volume Change" => Cow::Borrowed("Зміна гучності"),
+        "Network Connected" => Cow::Borrowed("Мережу підключено"),
+        "Network Disconnected" => Cow::Borrowed("Мережу відключено"),
+        "Test Signal" => Cow::Borrowed("Тестовий сигнал"),
+        "running" => Cow::Borrowed("активний"),
+        "idle" => Cow::Borrowed("очікування"),
+        "suspended" => Cow::Borrowed("призупинено"),
+        _ => Cow::Borrowed(s),
+    }
+}
+
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = i18n::tr(en);
+    if translated == en && i18n::current_locale() == "uk" {
+        uk_fallback
+    } else {
+        translated
+    }
+}
+
+pub(crate) fn tr_props_title(dev_title: &str) -> String {
+    let dt = tr_sound(dev_title);
+    tr_tpl("{0} Properties", "Властивості: {0}").replace("{0}", &dt)
+}
+
+/// Ukrainian for the reasons the sound helpers give (the server's own text in brackets stays).
+pub(crate) fn tr_err_detail(err: &str) -> Cow<'_, str> {
+    if !is_uk() {
+        return Cow::Borrowed(err);
+    }
+    const EXACT: &[(&str, &str)] = &[
+        ("pactl is not installed", "pactl не встановлено"),
+        ("no such stream", "такого потоку немає"),
+        ("a disabled device cannot be the default", "вимкнений пристрій не може бути типовим"),
+        ("only a recording device can be listened to", "прослуховувати можна лише пристрій запису"),
+        (
+            "Read-only in automation session: WirePlumber config not modified.",
+            "Автоматизований сеанс лише для читання: конфігурацію WirePlumber не змінено.",
+        ),
+    ];
+    const WRAPPED: &[(&str, &str)] = &[
+        ("the sound server does not answer (", "звуковий сервер не відповідає ("),
+        ("the sound server refused it (", "звуковий сервер відхилив запит ("),
+    ];
+    if let Some((_, uk)) = EXACT.iter().find(|(en, _)| *en == err) {
+        return Cow::Borrowed(uk);
+    }
+    for (en, uk) in WRAPPED {
+        if let Some(rest) = err.strip_prefix(en) {
+            return Cow::Owned(format!("{uk}{rest}"));
+        }
+    }
+    Cow::Borrowed(err)
+}
+
+pub(crate) fn tr_action_err(what: &str, err: &str) -> String {
+    let err = tr_err_detail(err);
+    let err = err.as_ref();
+    match what {
+        "change connector" => tr_tpl(
+            "Could not change connector: {0}",
+            "Не вдалося змінити роз\u{2019}єм: {0}",
+        )
+        .replace("{0}", err),
+        "switch profile" => tr_tpl(
+            "Could not switch profile: {0}",
+            "Не вдалося перемкнути профіль: {0}",
+        )
+        .replace("{0}", err),
+        "set the default device" => tr_tpl(
+            "Could not set the default device: {0}",
+            "Не вдалося встановити типовий пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "change volume" => tr_tpl(
+            "Could not change volume: {0}",
+            "Не вдалося змінити гучність: {0}",
+        )
+        .replace("{0}", err),
+        "toggle mute" => tr_tpl(
+            "Could not toggle mute: {0}",
+            "Не вдалося перемкнути звук: {0}",
+        )
+        .replace("{0}", err),
+        "stop listening" => tr_tpl(
+            "Could not stop listening: {0}",
+            "Не вдалося зупинити прослуховування: {0}",
+        )
+        .replace("{0}", err),
+        "listen to device" => tr_tpl(
+            "Could not listen to device: {0}",
+            "Не вдалося увімкнути прослуховування пристрою: {0}",
+        )
+        .replace("{0}", err),
+        "change app volume" => tr_tpl(
+            "Could not change app volume: {0}",
+            "Не вдалося змінити гучність програми: {0}",
+        )
+        .replace("{0}", err),
+        "toggle app mute" => tr_tpl(
+            "Could not toggle app mute: {0}",
+            "Не вдалося перемкнути звук програми: {0}",
+        )
+        .replace("{0}", err),
+        "change the output of the app" => tr_tpl(
+            "Could not change the output of the app: {0}",
+            "Не вдалося змінити вивід програми: {0}",
+        )
+        .replace("{0}", err),
+        "change card profile" => tr_tpl(
+            "Could not change card profile: {0}",
+            "Не вдалося змінити профіль карти: {0}",
+        )
+        .replace("{0}", err),
+        "enable the device" => tr_tpl(
+            "Could not enable the device: {0}",
+            "Не вдалося увімкнути пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "disable the device" => tr_tpl(
+            "Could not disable the device: {0}",
+            "Не вдалося вимкнути пристрій: {0}",
+        )
+        .replace("{0}", err),
+        "change it" => tr_tpl(
+            "Could not change it: {0}",
+            "Не вдалося змінити параметр: {0}",
+        )
+        .replace("{0}", err),
+        other => tr_tpl("Could not {0}: {1}", "Не вдалося {0}: {1}")
+            .replace("{0}", other)
+            .replace("{1}", err),
+    }
+}
+
+fn tr_format_text(spec: &str) -> String {
+    let eng = pa::format_text(spec);
+    if i18n::current_locale() == "en" {
+        return eng;
+    }
+    if eng == "unknown" {
+        return tr_tpl("unknown", "невідомо").into();
+    }
+    let ch_unit = format!(" {}, ", tr_tpl("channel", "кан."));
+    let bit_unit = format!(" {}, ", tr_tpl("bit", "біт"));
+    let hz_unit = format!(" {}", tr_tpl("Hz", "Гц"));
+    if let Some((main_part, tail)) = eng.split_once(" (") {
+        let q = tail.trim_end_matches(')');
+        let q_tr = match q {
+            "CD Quality" => tr_tpl("CD Quality", "Якість CD"),
+            "DVD Quality" => tr_tpl("DVD Quality", "Якість DVD"),
+            "Studio Quality" => tr_tpl("Studio Quality", "Студійна якість"),
+            other => other,
+        };
+        let m_tr = main_part
+            .replace(" channel, ", &ch_unit)
+            .replace(" bit, ", &bit_unit)
+            .replace(" Hz", &hz_unit);
+        return format!("{m_tr} ({q_tr})");
+    }
+    eng.replace(" channel, ", &ch_unit)
+        .replace(" bit, ", &bit_unit)
+        .replace(" Hz", &hz_unit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +851,7 @@ fn s(v: i32, scale: f32) -> i32 {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn blend_px_bgra(buf: &mut [u8], stride: usize, px: i32, py: i32, bw: i32, bh: i32, rgb: Rgb, a: u32) {
     if px < 0 || py < 0 || px >= bw || py >= bh || a == 0 {
         return;
@@ -432,101 +870,81 @@ fn blend_px_bgra(buf: &mut [u8], stride: usize, px: i32, py: i32, bw: i32, bh: i
     buf[off + 3] = 255;
 }
 
-fn fill_rounded_rect(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, rgb: Rgb) {
+fn fill_box(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, rgb: Rgb) {
     if w <= 0 || h <= 0 {
         return;
     }
     let r = r_in.clamp(0, (w / 2).min(h / 2));
-    if r <= 1 {
+    if r <= 0 {
         surf.fill_rect(x, y, w, h, rgb);
-        return;
-    }
-    // Fast solid center & strips
-    surf.fill_rect(x + r, y, w - 2 * r, h, rgb);
-    surf.fill_rect(x, y + r, r, h - 2 * r, rgb);
-    surf.fill_rect(x + w - r, y + r, r, h - 2 * r, rgb);
-
-    // Anti-aliased 4 corners only
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let stride = surf.width() as usize;
-    let buf = surf.pixels_mut();
-    let rf = r as f32;
-    let corners = [
-        (x, y, x as f32 + rf, y as f32 + rf),
-        (x + w - r, y, (x + w) as f32 - rf, y as f32 + rf),
-        (x, y + h - r, x as f32 + rf, (y + h) as f32 - rf),
-        (x + w - r, y + h - r, (x + w) as f32 - rf, (y + h) as f32 - rf),
-    ];
-    for (bx, by, cx, cy) in corners {
-        let x0 = bx.max(0);
-        let y0 = by.max(0);
-        let x1 = (bx + r).min(bw);
-        let y1 = (by + r).min(bh);
-        for py in y0..y1 {
-            let dy = py as f32 + 0.5 - cy;
-            for px in x0..x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let d = dx.hypot(dy) - rf;
-                if d < 0.75 {
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    let a = (cov * 255.0).round() as u32;
-                    blend_px_bgra(buf, stride, px, py, bw, bh, rgb, a);
-                }
-            }
-        }
+    } else {
+        math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, rgb);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_rounded_rect(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, thick: i32, rgb: Rgb) {
+fn stroke_box(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r_in: i32, thick: i32, rgb: Rgb) {
     if w <= 0 || h <= 0 || thick <= 0 {
         return;
     }
     let r = r_in.clamp(0, (w / 2).min(h / 2));
-    if r <= 1 {
+    if r <= 0 {
         surf.stroke_rect(x, y, w, h, thick, rgb);
-        return;
+    } else {
+        math_ui::stroke_squircle_rect(surf, x, y, w, h, r, thick, SQUIRCLE_N, rgb);
     }
-    let t = thick.max(1);
-    // Straight segments
-    surf.fill_rect(x + r, y, (w - 2 * r).max(0), t, rgb);
-    surf.fill_rect(x + r, y + h - t, (w - 2 * r).max(0), t, rgb);
-    surf.fill_rect(x, y + r, t, (h - 2 * r).max(0), rgb);
-    surf.fill_rect(x + w - t, y + r, t, (h - 2 * r).max(0), rgb);
+}
 
-    // Anti-aliased corner arcs
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let stride = surf.width() as usize;
-    let buf = surf.pixels_mut();
-    let tf = t as f32;
-    let rf_mid = (r as f32) - tf * 0.5;
-    let hw = tf * 0.5;
-    let corners = [
-        (x, y, x as f32 + r as f32, y as f32 + r as f32),
-        (x + w - r, y, (x + w) as f32 - r as f32, y as f32 + r as f32),
-        (x, y + h - r, x as f32 + r as f32, (y + h) as f32 - r as f32),
-        (x + w - r, y + h - r, (x + w) as f32 - r as f32, (y + h) as f32 - r as f32),
-    ];
-    for (bx, by, cx, cy) in corners {
-        let x0 = bx.max(0);
-        let y0 = by.max(0);
-        let x1 = (bx + r).min(bw);
-        let y1 = (by + r).min(bh);
-        for py in y0..y1 {
-            let dy = py as f32 + 0.5 - cy;
-            for px in x0..x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let d = (dx.hypot(dy) - rf_mid).abs() - hw;
-                if d < 0.75 {
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    let a = (cov * 255.0).round() as u32;
-                    blend_px_bgra(buf, stride, px, py, bw, bh, rgb, a);
-                }
-            }
-        }
-    }
+/// Elevated Titanium Neon card: smooth squircle in Modern, razor-sharp 0px in Classic.
+#[allow(clippy::too_many_arguments)]
+fn draw_surface_card(
+    surf: &mut ShmSurface,
+    rect: HitRect,
+    bg: Rgb,
+    border: Rgb,
+    border_w: i32,
+    pal: &Palette,
+    scale: f32,
+) {
+    let r = pal.radius(pal.tok.r_card, rect.w, rect.h, scale);
+    let bw = border_w.max(1);
+    fill_box(surf, rect.x, rect.y, rect.w, rect.h, r, bg);
+    stroke_box(surf, rect.x, rect.y, rect.w, rect.h, r, bw, border);
+}
+
+/// Crisp NFUA 5.0 3px accent left-stripe section header (personalize.rs benchmark).
+#[allow(clippy::too_many_arguments)]
+fn draw_section_header(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    title: &str,
+    pal: &Palette,
+    scale: f32,
+) -> i32 {
+    let bar_w = s(3, scale).max(2);
+    let bar_gap = s(8, scale);
+    let (asc, _desc, lh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+    let bar_h = (lh - s(3, scale)).max(s(11, scale));
+    let bar_y = y + (lh - bar_h) / 2;
+    let bar_r = pal.radius(bar_w, bar_w, bar_h, scale);
+    fill_box(surf, x, bar_y, bar_w, bar_h, bar_r, pal.accent);
+    let tx = x + bar_w + bar_gap;
+    let shown = elide_text(text, title, (max_w - bar_w - bar_gap).max(20), 11.5, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        tx,
+        y + asc,
+        x + max_w,
+        &shown,
+        11.5,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    lh
 }
 
 fn fill_circle_aa(surf: &mut ShmSurface, cx: f32, cy: f32, r: f32, rgb: Rgb) {
@@ -684,14 +1102,14 @@ fn draw_pill_button(
     pressed: bool,
 ) {
     let px1 = s(1, scale).max(1);
-    let rx = s(6, scale);
+    let rx = pal.radius(8, rect.w, rect.h, scale);
     let (bg, border, fg) = if !enabled {
         (pal.surface_alt, pal.border, pal.text_disabled)
     } else {
         match style {
             PillStyle::Primary => {
                 let bg = if pressed || hovered { pal.accent_hover } else { pal.accent };
-                (bg, bg, (255, 255, 255))
+                (bg, bg, pal.accent_ink)
             }
             PillStyle::Emerald => {
                 let bg = if pressed {
@@ -699,7 +1117,11 @@ fn draw_pill_button(
                 } else {
                     pal.emerald_bg
                 };
-                let fg = if pressed { (255, 255, 255) } else { pal.emerald };
+                let fg = if pressed {
+                    nfua_common_rs::theme::contrast_ink(bg)
+                } else {
+                    pal.emerald
+                };
                 (bg, pal.emerald_border, fg)
             }
             PillStyle::Danger => {
@@ -730,8 +1152,10 @@ fn draw_pill_button(
         }
     };
 
-    fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
-    stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
+    fill_box(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
+    if !matches!(style, PillStyle::Primary) || !enabled {
+        stroke_box(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
+    }
 
     let pt = 11.0;
     let role = if matches!(style, PillStyle::Primary | PillStyle::Emerald) && enabled {
@@ -767,6 +1191,7 @@ fn draw_badge_pill(
     bg: Rgb,
     border: Rgb,
     fg: Rgb,
+    pal: &Palette,
     scale: f32,
 ) -> i32 {
     let pt = 9.5;
@@ -775,10 +1200,10 @@ fn draw_badge_pill(
     let pad_x = s(7, scale);
     let h = s(18, scale);
     let w = tw + 2 * pad_x;
-    let rx = h / 2;
+    let rx = pal.pill_radius(w, h, scale);
     let px1 = s(1, scale).max(1);
-    fill_rounded_rect(surf, x, y, w, h, rx, bg);
-    stroke_rounded_rect(surf, x, y, w, h, rx, px1, border);
+    fill_box(surf, x, y, w, h, rx, bg);
+    stroke_box(surf, x, y, w, h, rx, px1, border);
     let ty = y + (h + asc - desc) / 2;
     surf.draw_text(text, x + pad_x, ty, x + w - pad_x + 2, label, pt, scale, FontRole::UiBold, fg);
     w
@@ -805,8 +1230,12 @@ fn draw_combobox(
     hovered: bool,
 ) {
     let px1 = s(1, scale).max(1);
-    let rx = s(6, scale);
-    let bg = if enabled { pal.field } else { pal.surface_alt };
+    let rx = pal.radius(pal.tok.r_input, rect.w, rect.h, scale);
+    let bg = if enabled {
+        if hovered { pal.pill_hover } else { pal.field }
+    } else {
+        pal.surface_alt
+    };
     let border = if !enabled {
         pal.border
     } else if hovered {
@@ -815,8 +1244,8 @@ fn draw_combobox(
         pal.field_border
     };
     let fg = if enabled { pal.text } else { pal.text_disabled };
-    fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
-    stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
+    fill_box(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
+    stroke_box(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
     let arrow_w = s(22, scale);
     let pad_l = s(9, scale);
     let max_tw = (rect.w - pad_l - arrow_w - s(2, scale)).max(8);
@@ -858,7 +1287,7 @@ fn draw_line_edit(
     centered: bool,
 ) {
     let px1 = s(1, scale).max(1);
-    let rx = s(6, scale);
+    let rx = pal.radius(pal.tok.r_input, rect.w, rect.h, scale);
     let bg = if !enabled || read_only { pal.surface_alt } else { pal.field };
     let border = if !enabled {
         pal.border
@@ -868,8 +1297,8 @@ fn draw_line_edit(
         pal.field_border
     };
     let fg = if enabled { pal.text } else { pal.text_disabled };
-    fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
-    stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
+    fill_box(surf, rect.x, rect.y, rect.w, rect.h, rx, bg);
+    stroke_box(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
     let pad = s(8, scale);
     let shown = elide_text(text, value, rect.w - 2 * pad, 11.5, scale, FontRole::UiRegular);
     let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
@@ -912,28 +1341,28 @@ fn draw_checkbox(
 ) -> HitRect {
     let px1 = s(1, scale).max(1);
     let bsz = s(16, scale);
-    let rx = s(4, scale);
+    let rx = pal.radius(4, bsz, bsz, scale);
     let row_h = s(22, scale).max(bsz);
     let by = y + (row_h - bsz) / 2;
     if !enabled {
-        fill_rounded_rect(surf, x, by, bsz, bsz, rx, pal.surface_alt);
-        stroke_rounded_rect(surf, x, by, bsz, bsz, rx, px1, pal.border);
+        fill_box(surf, x, by, bsz, bsz, rx, pal.surface_alt);
+        stroke_box(surf, x, by, bsz, bsz, rx, px1, pal.border);
     } else if checked {
-        fill_rounded_rect(surf, x, by, bsz, bsz, rx, pal.accent);
+        fill_box(surf, x, by, bsz, bsz, rx, pal.accent);
         let t = s(1, scale).max(1) + if scale >= 1.5 { 1 } else { 0 };
         let cx = x + (bsz as f32 * 0.40).round() as i32;
         let cy = by + (bsz as f32 * 0.68).round() as i32;
         let leg1 = (bsz as f32 * 0.20).round() as i32;
         let leg2 = (bsz as f32 * 0.40).round() as i32;
         for i in 0..=leg1 {
-            surf.fill_rect(cx - i, cy - i, t, t, (255, 255, 255));
+            surf.fill_rect(cx - i, cy - i, t, t, pal.accent_ink);
         }
         for i in 0..=leg2 {
-            surf.fill_rect(cx + i, cy - i, t, t, (255, 255, 255));
+            surf.fill_rect(cx + i, cy - i, t, t, pal.accent_ink);
         }
     } else {
-        fill_rounded_rect(surf, x, by, bsz, bsz, rx, pal.field);
-        stroke_rounded_rect(
+        fill_box(surf, x, by, bsz, bsz, rx, pal.field);
+        stroke_box(
             surf,
             x,
             by,
@@ -1034,9 +1463,9 @@ fn draw_modern_slider(
     let track_w = (rect.w - 2 * pad).max(4);
     let track_h = s(if compact { 4 } else { 5 }, scale).max(3);
     let track_y = rect.y + (rect.h - track_h) / 2;
-    let track_rx = track_h / 2;
+    let track_rx = pal.radius(track_h, track_w, track_h, scale);
 
-    fill_rounded_rect(surf, track_x, track_y, track_w, track_h, track_rx, pal.slider_track);
+    fill_box(surf, track_x, track_y, track_w, track_h, track_rx, pal.slider_track);
 
     let frac = v as f32 / 100.0;
     let fill_w = (track_w as f32 * frac).round() as i32;
@@ -1048,7 +1477,7 @@ fn draw_modern_slider(
         pal.accent
     };
     if fill_w > 0 {
-        fill_rounded_rect(surf, track_x, track_y, fill_w.min(track_w), track_h, track_rx, fill_col);
+        fill_box(surf, track_x, track_y, fill_w.min(track_w), track_h, track_rx, fill_col);
     }
 
     let cx = (track_x as f32 + track_w as f32 * frac)
@@ -1076,35 +1505,47 @@ pub fn slider_value_from_x(rect: HitRect, px: i32, scale: f32) -> i32 {
     (frac * 100.0).round() as i32
 }
 
+/// Crisp segmented peak level meter bar with distinct emerald / amber / danger zones.
 #[allow(clippy::too_many_arguments)]
-fn draw_vu_bar(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, level: f32, pal: &Palette) {
+fn draw_vu_bar(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, level: f32, pal: &Palette, scale: f32) {
     if w <= 0 || h <= 0 {
         return;
     }
-    let rx = (h / 2).max(1);
-    fill_rounded_rect(surf, x, y, w, h, rx, pal.vu_track);
-    let lv = level.clamp(0.0, 1.0);
-    let fill_w = (w as f32 * lv).round() as i32;
-    if fill_w <= 1 {
+    let segs: i32 = 28;
+    let gap = s(2, scale).max(1);
+    let total_gaps = (segs - 1) * gap;
+    if w < segs * 2 + total_gaps {
+        let rx = pal.radius(2, w, h, scale);
+        fill_box(surf, x, y, w, h, rx, pal.vu_track);
+        let fill_w = (w as f32 * level.clamp(0.0, 1.0)).round() as i32;
+        if fill_w > 1 {
+            fill_box(surf, x, y, fill_w, h, rx, pal.emerald);
+        }
         return;
     }
-    let z1 = ((w as f32) * 0.70).round() as i32;
-    let z2 = ((w as f32) * 0.88).round() as i32;
-    let w1 = fill_w.min(z1);
-    if w1 > 0 {
-        fill_rounded_rect(surf, x, y, w1, h, rx, pal.emerald);
-    }
-    if fill_w > z1 {
-        let w2 = (fill_w.min(z2) - z1).max(0);
-        if w2 > 0 {
-            surf.fill_rect(x + z1, y, w2, h, pal.amber);
-        }
-    }
-    if fill_w > z2 {
-        let w3 = (fill_w - z2).max(0);
-        if w3 > 0 {
-            fill_rounded_rect(surf, x + z2, y, w3, h, rx, pal.danger);
-        }
+
+    let usable_w = w - total_gaps;
+    let lv = level.clamp(0.0, 1.0);
+    let lit = if lv <= 0.005 {
+        0
+    } else {
+        ((lv * segs as f32).ceil() as i32).clamp(1, segs)
+    };
+    for i in 0..segs {
+        let sx = x + i * usable_w / segs + i * gap;
+        let next_x = x + (i + 1) * usable_w / segs + i * gap;
+        let sw = (next_x - sx).max(1);
+        let sr = pal.radius(1, sw, h, scale);
+        let col = if i >= lit {
+            pal.vu_track
+        } else if i * 100 >= segs * 88 {
+            pal.danger
+        } else if i * 100 >= segs * 70 {
+            pal.amber
+        } else {
+            pal.emerald
+        };
+        fill_box(surf, sx, y, sw, h, sr, col);
     }
 }
 
@@ -1142,15 +1583,16 @@ fn draw_scrollbar(
     } else {
         pal.scroll_handle
     };
-    fill_rounded_rect(surf, sb.track_x + pad, sb.thumb_y, tw, sb.thumb_h, tw / 2, col);
+    let tr = pal.radius(999, tw, sb.thumb_h, scale);
+    fill_box(surf, sb.track_x + pad, sb.thumb_y, tw, sb.thumb_h, tr, col);
     Some(sb)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_segmented_pills<T: Copy + PartialEq>(
+fn draw_segmented_pills<T: Copy + PartialEq, S: AsRef<str>>(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    items: &[(T, &str, i32)], // (id, label, min_logical_w)
+    items: &[(T, S, i32)], // (id, label, min_logical_w)
     active: T,
     hovered: Option<T>,
     tray_x: i32,
@@ -1167,9 +1609,9 @@ fn draw_segmented_pills<T: Copy + PartialEq>(
 
     let mut widths = Vec::with_capacity(items.len());
     let mut total_w = 2 * pad;
-    for (i, &(_, lbl, min_lw)) in items.iter().enumerate() {
-        let tw = text.measure_width(lbl, 11.0, scale, FontRole::UiBold);
-        let pw = s(min_lw, scale).max(tw + s(16, scale));
+    for (i, (_, lbl, min_lw)) in items.iter().enumerate() {
+        let tw = text.measure_width(lbl.as_ref(), 11.0, scale, FontRole::UiBold);
+        let pw = s(*min_lw, scale).max(tw + s(16, scale));
         widths.push(pw);
         total_w += pw;
         if i + 1 < items.len() {
@@ -1178,35 +1620,38 @@ fn draw_segmented_pills<T: Copy + PartialEq>(
     }
 
     let tray_r = HitRect::new(tray_x, tray_y, total_w, tray_h);
-    fill_rounded_rect(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, s(8, scale), pal.surface_alt);
-    stroke_rounded_rect(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, s(8, scale), px1, pal.border);
+    let tray_rad = pal.radius(10, tray_r.w, tray_r.h, scale);
+    fill_box(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, tray_rad, pal.surface_alt);
+    stroke_box(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, tray_rad, px1, pal.border);
 
     let (asc, desc, _) = text.line_metrics(11.0, scale, FontRole::UiBold);
     let mut cx = tray_x + pad;
     let mut out = Vec::with_capacity(items.len());
 
-    for (&(id, lbl, _), &pw) in items.iter().zip(widths.iter()) {
+    for ((id, lbl, _), &pw) in items.iter().zip(widths.iter()) {
         let pr = HitRect::new(cx, pill_y, pw, pill_h);
-        let is_act = id == active;
-        let is_hov = !is_act && hovered == Some(id);
+        let prad = pal.radius(7, pr.w, pr.h, scale);
+        let is_act = *id == active;
+        let is_hov = !is_act && hovered == Some(*id);
         let role = if is_act { FontRole::UiBold } else { FontRole::UiRegular };
         if is_act {
-            fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, s(6, scale), pal.accent);
+            fill_box(surf, pr.x, pr.y, pr.w, pr.h, prad, pal.accent);
         } else if is_hov {
-            fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, s(6, scale), pal.pill_hover);
+            fill_box(surf, pr.x, pr.y, pr.w, pr.h, prad, pal.pill_hover);
         }
         let fg = if is_act {
-            (255, 255, 255)
+            pal.accent_ink
         } else if is_hov {
             pal.text
         } else {
             pal.text_muted
         };
-        let tw = text.measure_width(lbl, 11.0, scale, role);
+        let label_s = lbl.as_ref();
+        let tw = text.measure_width(label_s, 11.0, scale, role);
         let tx = pr.x + ((pr.w - tw) / 2).max(s(4, scale));
         let ty = pr.y + (pr.h + asc - desc) / 2;
-        surf.draw_text(text, tx, ty, pr.x + pr.w - s(4, scale), lbl, 11.0, scale, role, fg);
-        out.push((pr, id));
+        surf.draw_text(text, tx, ty, pr.x + pr.w - s(4, scale), label_s, 11.0, scale, role, fg);
+        out.push((pr, *id));
         cx += pw + gap;
     }
 
@@ -1232,7 +1677,7 @@ fn draw_filter_chip(
     let dot_d = s(6, scale);
     let tw = text.measure_width(label, pt, scale, FontRole::UiRegular);
     let w = pad_l + dot_d + s(6, scale) + tw + pad_r;
-    let rx = h / 2;
+    let rx = pal.pill_radius(w, h, scale);
     let px1 = s(1, scale).max(1);
 
     let (bg, border, fg, dot_col) = if active {
@@ -1250,15 +1695,19 @@ fn draw_filter_chip(
             pal.text_disabled,
         )
     };
-    fill_rounded_rect(surf, x, y, w, h, rx, bg);
-    stroke_rounded_rect(surf, x, y, w, h, rx, px1, border);
-    fill_circle_aa(
-        surf,
-        x as f32 + pad_l as f32 + dot_d as f32 * 0.5,
-        y as f32 + h as f32 * 0.5,
-        dot_d as f32 * 0.5,
-        dot_col,
-    );
+    fill_box(surf, x, y, w, h, rx, bg);
+    stroke_box(surf, x, y, w, h, rx, px1, border);
+    if pal.is_modern() {
+        fill_circle_aa(
+            surf,
+            x as f32 + pad_l as f32 + dot_d as f32 * 0.5,
+            y as f32 + h as f32 * 0.5,
+            dot_d as f32 * 0.5,
+            dot_col,
+        );
+    } else {
+        surf.fill_rect(x + pad_l, y + (h - dot_d) / 2, dot_d, dot_d, dot_col);
+    }
     let (asc, desc, _) = text.line_metrics(pt, scale, FontRole::UiRegular);
     let ty = y + (h + asc - desc) / 2;
     surf.draw_text(
@@ -1273,6 +1722,28 @@ fn draw_filter_chip(
         fg,
     );
     HitRect::new(x, y, w, h)
+}
+
+/// Resolves the device targeted by the bottom action bar (`Set Default`, `Properties`, `Configure`):
+/// prefers the explicitly selected row on `dir`, otherwise falls back to the active default or first device.
+pub fn effective_selected_device<'a>(
+    state: &MainViewState,
+    snap: &'a Snapshot,
+    dir: Direction,
+    settings: &SoundSettings,
+) -> Option<(usize, &'a pa::Device)> {
+    let shown = shown_devices(snap, dir, settings);
+    if let Some(sel) = state.selected_key(dir) {
+        if let Some(hit) = shown.iter().enumerate().find(|(_, d)| d.key() == sel) {
+            return Some((hit.0, *hit.1));
+        }
+    }
+    shown
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.default)
+        .or_else(|| shown.iter().enumerate().next())
+        .map(|(i, d)| (i, *d))
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,7 +1808,7 @@ pub fn render_main_dialog(
     // -----------------------------------------------------------------------
     // 1. Sleek Top Header & Segmented Pill Navigation Bar
     // -----------------------------------------------------------------------
-    let header_h = s(56, scale);
+    let header_h = s(58, scale);
     surf.fill_rect(0, 0, w, header_h, pal.header);
     surf.fill_rect(0, header_h - px1, w, px1, pal.border);
     layout.hits.push((HitRect::new(0, 0, w, header_h), MainHit::TabBarBg));
@@ -1348,16 +1819,19 @@ pub fn render_main_dialog(
     let logo_y = (header_h - logo_sz) / 2;
     surf.draw_nfua_logo_3x3(logo_x, logo_y, logo_sz);
 
-    let (asc_h, desc_h, _) = text.line_metrics(13.5, scale, FontRole::UiBold);
-    let title_x = logo_x + logo_sz + s(9, scale);
+    let (asc_h, desc_h, _) = text.line_metrics(14.0, scale, FontRole::UiBold);
+    let title_x = logo_x + logo_sz + s(10, scale);
     let title_y = (header_h + asc_h - desc_h) / 2;
+    let app_title = tr_sound("Audio Center");
+    let app_title_w = text.measure_width(&app_title, 14.0, scale, FontRole::UiBold);
+    let title_max_x = title_x + s(130, scale).max(app_title_w + s(8, scale));
     surf.draw_text(
         text,
         title_x,
         title_y,
-        title_x + s(130, scale),
-        "Audio Center",
-        13.5,
+        title_max_x,
+        &app_title,
+        14.0,
         scale,
         FontRole::UiBold,
         pal.text,
@@ -1365,25 +1839,25 @@ pub fn render_main_dialog(
 
     // Right-aligned 5-pill segmented navigation bar
     let nav_spec = [
-        (MainTab::Playback, "Output", 70),
-        (MainTab::Recording, "Input", 62),
-        (MainTab::Mixer, "Apps & Mixer", 102),
-        (MainTab::Profiles, "Profiles & Cards", 124),
-        (MainTab::Sounds, "Sounds", 70),
+        (MainTab::Playback, tr_sound("Playback"), 68),
+        (MainTab::Recording, tr_sound("Recording"), 74),
+        (MainTab::Mixer, tr_sound("Mixer"), 56),
+        (MainTab::Profiles, tr_sound("Profiles"), 64),
+        (MainTab::Sounds, tr_sound("Sounds"), 62),
     ];
     let pad = s(3, scale);
     let gap = s(2, scale);
     let mut nav_total_w = 2 * pad;
-    for (i, &(_, lbl, min_lw)) in nav_spec.iter().enumerate() {
-        let tw = text.measure_width(lbl, 11.0, scale, FontRole::UiBold);
-        nav_total_w += s(min_lw, scale).max(tw + s(16, scale));
+    for (i, (_, lbl, min_lw)) in nav_spec.iter().enumerate() {
+        let tw = text.measure_width(lbl.as_ref(), 11.0, scale, FontRole::UiBold);
+        nav_total_w += s(*min_lw, scale).max(tw + s(16, scale));
         if i + 1 < nav_spec.len() {
             nav_total_w += gap;
         }
     }
     let tray_h = s(34, scale);
     let tray_y = (header_h - tray_h) / 2;
-    let tray_x = (w - s(16, scale) - nav_total_w).max(title_x + s(106, scale));
+    let tray_x = (w - s(16, scale) - nav_total_w).max(title_x + s(108, scale).max(app_title_w + s(12, scale)));
     let hov_tab = match state.hover_hit {
         Some(MainHit::Tab(t)) => Some(t),
         _ => None,
@@ -1407,7 +1881,7 @@ pub fn render_main_dialog(
     // -----------------------------------------------------------------------
     // 2. Content Body Region
     // -----------------------------------------------------------------------
-    let footer_h = s(44, scale);
+    let footer_h = s(52, scale);
     let body_x = s(16, scale);
     let body_y = header_h + s(12, scale);
     let body_w = (w - s(32, scale)).max(100);
@@ -1427,39 +1901,39 @@ pub fn render_main_dialog(
             // Sub-header: section title + filter chips
             let sub_h = s(24, scale);
             let sec_label = if dir == Direction::Playback {
-                format!("Output Devices ({})", devs.len())
+                tr_tpl("Playback Devices ({0})", "Пристрої відтворення ({0})")
+                    .replace("{0}", &devs.len().to_string())
             } else {
-                format!("Input Devices ({})", devs.len())
+                tr_tpl("Recording Devices ({0})", "Пристрої запису ({0})")
+                    .replace("{0}", &devs.len().to_string())
             };
-            let (asc_s, desc_s, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            surf.draw_text(
-                text,
-                body_x,
-                body_y + (sub_h + asc_s - desc_s) / 2,
-                body_x + body_w / 2,
-                &sec_label,
-                11.5,
-                scale,
-                FontRole::UiBold,
-                pal.text_muted,
-            );
 
             // Right-aligned filter chips
-            let dis_lbl = "Show Disabled";
-            let unp_lbl = "Show Disconnected";
+            let dis_lbl = tr_sound("Show Disabled");
+            let unp_lbl = tr_sound("Show Disconnected");
             let unp_w = s(8 + 6 + 6 + 9, scale)
-                + text.measure_width(unp_lbl, 10.0, scale, FontRole::UiRegular);
+                + text.measure_width(&unp_lbl, 10.0, scale, FontRole::UiRegular);
             let dis_w = s(8 + 6 + 6 + 9, scale)
-                + text.measure_width(dis_lbl, 10.0, scale, FontRole::UiRegular);
+                + text.measure_width(&dis_lbl, 10.0, scale, FontRole::UiRegular);
             let unp_x = body_x + body_w - unp_w;
             let dis_x = unp_x - s(8, scale) - dis_w;
+            draw_section_header(
+                surf,
+                text,
+                body_x,
+                body_y + s(3, scale),
+                (dis_x - s(8, scale) - body_x).max(body_w / 3),
+                &sec_label,
+                pal,
+                scale,
+            );
             let chip_y = body_y + (sub_h - s(22, scale)) / 2;
             let r_dis = draw_filter_chip(
                 surf,
                 text,
                 dis_x,
                 chip_y,
-                dis_lbl,
+                &dis_lbl,
                 settings.show_disabled,
                 state.hover_hit == Some(MainHit::ToggleShowDisabled),
                 pal,
@@ -1470,7 +1944,7 @@ pub fn render_main_dialog(
                 text,
                 unp_x,
                 chip_y,
-                unp_lbl,
+                &unp_lbl,
                 settings.show_disconnected,
                 state.hover_hit == Some(MainHit::ToggleShowDisconnected),
                 pal,
@@ -1479,8 +1953,8 @@ pub fn render_main_dialog(
             layout.hits.push((r_dis, MainHit::ToggleShowDisabled));
             layout.hits.push((r_unp, MainHit::ToggleShowDisconnected));
 
-            // Scrollable cards viewport (reserve bottom option card on Output tab for BT A2DP lock)
-            let bt_card_h = if dir == Direction::Playback { s(38, scale) } else { 0 };
+            // Scrollable cards viewport (reserve bottom option card on Playback tab for BT A2DP lock)
+            let bt_card_h = if dir == Direction::Playback { s(40, scale) } else { 0 };
             let bt_gap = if dir == Direction::Playback { s(10, scale) } else { 0 };
             let list_y = body_y + sub_h + s(10, scale);
             let list_h = (body_bottom - list_y - bt_card_h - bt_gap).max(s(60, scale));
@@ -1488,7 +1962,7 @@ pub fn render_main_dialog(
             layout.device_list_rect = Some(list_r);
             layout.hits.push((list_r, MainHit::DeviceListBg(dir)));
 
-            let card_h = s(88, scale);
+            let card_h = s(94, scale);
             let card_gap = s(10, scale);
             let stride = card_h + card_gap;
             let total_h = if devs.is_empty() {
@@ -1510,14 +1984,18 @@ pub fn render_main_dialog(
             if devs.is_empty() {
                 let empty_h = s(110, scale).min(list_h);
                 let ey = list_y + (list_h - empty_h) / 2;
-                fill_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), pal.card);
-                stroke_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), px1, pal.border);
+                let er = HitRect::new(body_x, ey, content_w, empty_h);
+                draw_surface_card(surf, er, pal.card, pal.border, px1, pal, scale);
                 let msg = if let Some(ref err) = state.error {
-                    format!("The sound server does not answer.\n{err}")
+                    tr_tpl(
+                        "The sound server does not answer.\n{0}",
+                        "Звуковий сервер не відповідає.\n{0}",
+                    )
+                    .replace("{0}", err)
                 } else if snap.is_some() {
-                    "No audio devices match the current filters.".to_string()
+                    tr_sound("No audio devices match the current filters.").into_owned()
                 } else {
-                    "Reading audio devices...".to_string()
+                    tr_sound("Reading audio devices...").into_owned()
                 };
                 let lines = wrap_lines(text, &msg, content_w - s(32, scale), 12.0, scale, FontRole::UiRegular);
                 let block_h = (lines.len() as i32) * lh;
@@ -1539,23 +2017,44 @@ pub fn render_main_dialog(
                 }
             } else if let Some(sn) = snap {
                 let sel_key = state.selected_key(dir);
-                let rx_card = s(8, scale);
                 let tile_sz = s(44, scale);
                 let icon_sz = s(28, scale) as u32;
-                let col1_w = s(104, scale);
-                let col2_w = s(78, scale);
+                let lbl_def = tr_sound("\u{2713} Default");
+                let lbl_setdef = tr_sound("Set Default");
+                let lbl_unpl = tr_sound("Unplugged");
+                let lbl_test = tr_sound("Test");
+                let lbl_lon = tr_sound("Listen: On");
+                let lbl_l = tr_sound("Listen");
+                let lbl_props = tr_sound("Properties");
+                let lbl_en = tr_sound("Enable");
+                let lbl_dis = tr_sound("Disable");
+                let col1_w = s(104, scale).max(
+                    [&lbl_def, &lbl_setdef, &lbl_unpl, &lbl_test, &lbl_lon, &lbl_l]
+                        .iter()
+                        .map(|l| text.measure_width(l, 11.0, scale, FontRole::UiBold) + s(18, scale))
+                        .max()
+                        .unwrap_or(0),
+                );
+                let col2_w = s(78, scale).max(
+                    [&lbl_props, &lbl_en, &lbl_dis]
+                        .iter()
+                        .map(|l| text.measure_width(l, 11.0, scale, FontRole::UiBold) + s(18, scale))
+                        .max()
+                        .unwrap_or(0),
+                );
                 let btn_gap = s(6, scale);
                 let btn_h = s(26, scale);
                 let right_w = col1_w + btn_gap + col2_w;
+                let px2 = s(2, scale).max(2);
+                let hov_card = state.hover_hit.and_then(|h| h.device_card());
 
                 for (i, d) in devs.iter().enumerate() {
                     let cy = list_y + (i as i32) * stride - scroll;
                     if cy + card_h <= list_y || cy >= list_y + list_h {
                         continue;
                     }
-                    // Skip partially clipped cards only if outside viewport bounds
+                    // Draw clipped shell cleanly if partially visible at scroll viewport edges
                     if cy < list_y - s(2, scale) || cy + card_h > list_y + list_h + s(2, scale) {
-                        // Draw clipped shell cleanly if partially visible
                         let vis_y0 = cy.max(list_y);
                         let vis_y1 = (cy + card_h).min(list_y + list_h);
                         let cr = HitRect::new(body_x, vis_y0, content_w, vis_y1 - vis_y0);
@@ -1567,7 +2066,7 @@ pub fn render_main_dialog(
 
                     let key = d.key();
                     let is_sel = sel_key == Some(key.as_str());
-                    let is_hov = state.hover_hit == Some(MainHit::DeviceCard(dir, i));
+                    let is_hov = hov_card == Some((dir, i));
                     let cr = HitRect::new(body_x, cy, content_w, card_h);
                     layout.hits.push((cr, MainHit::DeviceCard(dir, i)));
 
@@ -1575,28 +2074,46 @@ pub fn render_main_dialog(
                         pal.card_sel
                     } else if is_hov {
                         pal.card_hover
+                    } else if d.default {
+                        mix_rgb(pal.card, pal.accent, if pal.light { 0.04 } else { 0.08 })
+                    } else if d.disabled {
+                        pal.surface_alt
                     } else {
                         pal.card
                     };
-                    let card_bdr = if is_sel {
-                        pal.accent
+                    let (card_bdr, bdr_w) = if is_sel {
+                        (pal.accent, px2)
                     } else if d.default {
-                        pal.emerald_border
+                        (mix_rgb(pal.border_strong, pal.accent, 0.55), px1)
                     } else if is_hov {
-                        pal.border_strong
+                        (pal.border_strong, px1)
+                    } else {
+                        (pal.border, px1)
+                    };
+                    draw_surface_card(surf, cr, card_bg, card_bdr, bdr_w, pal, scale);
+
+                    // Accent left-indicator bar for the Default device
+                    if d.default {
+                        let bar_w = s(4, scale).max(3);
+                        let bar_x = cr.x + s(5, scale);
+                        let bar_y = cr.y + s(10, scale);
+                        let bar_h = (cr.h - s(20, scale)).max(s(12, scale));
+                        let bar_r = pal.radius(bar_w, bar_w, bar_h, scale);
+                        fill_box(surf, bar_x, bar_y, bar_w, bar_h, bar_r, pal.accent);
+                    }
+
+                    // Left icon tile
+                    let tile_x = cr.x + s(16, scale);
+                    let tile_y = cr.y + (card_h - tile_sz) / 2;
+                    let tile_r = pal.radius(pal.tok.r_tile, tile_sz, tile_sz, scale);
+                    let tile_bg = if d.default { pal.accent_soft } else { pal.surface_alt };
+                    let tile_bdr = if d.default {
+                        mix_rgb(pal.border, pal.accent, 0.55)
                     } else {
                         pal.border
                     };
-                    fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rx_card, card_bg);
-                    stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rx_card, px1, card_bdr);
-
-                    // Left icon tile
-                    let tile_x = cr.x + s(14, scale);
-                    let tile_y = cr.y + (card_h - tile_sz) / 2;
-                    let tile_bg = if d.default { pal.emerald_bg } else { pal.surface_alt };
-                    let tile_bdr = if d.default { pal.emerald_border } else { pal.border };
-                    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), tile_bg);
-                    stroke_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), px1, tile_bdr);
+                    fill_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, tile_bg);
+                    stroke_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, px1, tile_bdr);
                     let ic = icons.device(d.icon(), icon_sz, "");
                     surf.blit_icon(
                         tile_x + (tile_sz - icon_sz as i32) / 2,
@@ -1606,8 +2123,8 @@ pub fn render_main_dialog(
 
                     // Right action buttons (2x2 sleek grid)
                     let right_x = cr.x + cr.w - s(14, scale) - right_w;
-                    let row1_y = cr.y + s(14, scale);
-                    let row2_y = cr.y + s(48, scale);
+                    let row1_y = cr.y + s(15, scale);
+                    let row2_y = cr.y + s(49, scale);
 
                     // Button 1: Set Default / ✓ Default / Enable
                     let sd_r = HitRect::new(right_x, row1_y, col1_w, btn_h);
@@ -1616,7 +2133,7 @@ pub fn render_main_dialog(
                             surf,
                             text,
                             sd_r,
-                            "\u{2713} Default",
+                            &lbl_def,
                             pal,
                             scale,
                             PillStyle::Emerald,
@@ -1630,7 +2147,7 @@ pub fn render_main_dialog(
                             surf,
                             text,
                             sd_r,
-                            if d.unplugged() { "Unplugged" } else { "Set Default" },
+                            if d.unplugged() { &lbl_unpl } else { &lbl_setdef },
                             pal,
                             scale,
                             PillStyle::Primary,
@@ -1649,7 +2166,7 @@ pub fn render_main_dialog(
                         surf,
                         text,
                         prop_r,
-                        "Properties",
+                        &lbl_props,
                         pal,
                         scale,
                         PillStyle::Secondary,
@@ -1667,7 +2184,7 @@ pub fn render_main_dialog(
                             surf,
                             text,
                             aux_r,
-                            "Test",
+                            &lbl_test,
                             pal,
                             scale,
                             PillStyle::Secondary,
@@ -1685,7 +2202,7 @@ pub fn render_main_dialog(
                             surf,
                             text,
                             aux_r,
-                            if listening { "Listen: On" } else { "Listen" },
+                            if listening { &lbl_lon } else { &lbl_l },
                             pal,
                             scale,
                             if listening { PillStyle::Emerald } else { PillStyle::Secondary },
@@ -1705,7 +2222,7 @@ pub fn render_main_dialog(
                         surf,
                         text,
                         dis_r,
-                        if d.disabled { "Enable" } else { "Disable" },
+                        if d.disabled { &lbl_en } else { &lbl_dis },
                         pal,
                         scale,
                         // The one Enable button of a disabled row stands out; it is not repeated
@@ -1724,21 +2241,23 @@ pub fn render_main_dialog(
                     let mid_w = (right_x - s(16, scale) - mid_x).max(80);
 
                     // Line 1: Title + Status Badge
-                    let badge_spec: Option<(&str, Rgb, Rgb, Rgb)> = if d.default {
-                        Some(("Default", pal.emerald_bg, pal.emerald_border, pal.emerald))
+                    let badge_spec: Option<(Cow<'static, str>, Rgb, Rgb, Rgb)> = if d.default {
+                        Some((tr_sound("Default"), pal.accent_soft, mix_rgb(pal.border, pal.accent, 0.55), pal.accent))
                     } else if d.disabled {
-                        Some(("Disabled", pal.surface_alt, pal.border, pal.text_disabled))
+                        Some((tr_sound("Disabled"), pal.surface_alt, pal.border, pal.text_disabled))
                     } else if d.unplugged() {
-                        Some(("Unplugged", pal.danger_bg, pal.danger_border, pal.danger))
+                        Some((tr_sound("Unplugged"), pal.danger_bg, pal.danger_border, pal.danger))
                     } else {
                         None
                     };
                     let badge_reserve = badge_spec
+                        .as_ref()
                         .map(|(lbl, _, _, _)| {
                             text.measure_width(lbl, 9.5, scale, FontRole::UiBold) + s(22, scale)
                         })
                         .unwrap_or(0);
-                    let title_str = d.title(&sn.cards);
+                    let title_raw = d.title(&sn.cards);
+                    let title_str = tr_sound(&title_raw);
                     let title_el = elide_text(
                         text,
                         &title_str,
@@ -1752,7 +2271,7 @@ pub fn render_main_dialog(
                     surf.draw_text(
                         text,
                         mid_x,
-                        cr.y + s(11, scale) + asc_t,
+                        cr.y + s(12, scale) + asc_t,
                         mid_x + mid_w,
                         &title_el,
                         12.5,
@@ -1763,7 +2282,7 @@ pub fn render_main_dialog(
                     if let Some((blbl, bbg, bbdr, bfg)) = badge_spec {
                         let tw_title = text.measure_width(&title_el, 12.5, scale, FontRole::UiBold);
                         let bx = (mid_x + tw_title + s(8, scale)).min(mid_x + mid_w - badge_reserve + s(8, scale));
-                        draw_badge_pill(surf, text, bx, cr.y + s(10, scale), blbl, bbg, bbdr, bfg, scale);
+                        draw_badge_pill(surf, text, bx, cr.y + s(11, scale), &blbl, bbg, bbdr, bfg, pal, scale);
                     }
 
                     // Line 2: Controller · Active Port subtitle
@@ -1773,7 +2292,7 @@ pub fn render_main_dialog(
                     surf.draw_text(
                         text,
                         mid_x,
-                        cr.y + s(31, scale) + asc_sub,
+                        cr.y + s(32, scale) + asc_sub,
                         mid_x + mid_w,
                         &sub_el,
                         10.5,
@@ -1783,10 +2302,11 @@ pub fn render_main_dialog(
                     );
 
                     // Line 3: Mute button + Live Draggable Volume Slider + % Readout
-                    let ctrl_y = cr.y + s(50, scale);
+                    let ctrl_y = cr.y + s(51, scale);
                     let ctrl_h = s(22, scale);
                     let mute_w = s(24, scale);
-                    let pct_w = s(40, scale);
+                    let muted_lbl = tr_sound("Muted");
+                    let pct_w = s(40, scale).max(text.measure_width(&muted_lbl, 10.5, scale, FontRole::UiBold) + s(4, scale));
                     let mute_r = HitRect::new(mid_x, ctrl_y, mute_w, ctrl_h);
                     let sl_x = mid_x + mute_w + s(6, scale);
                     let sl_w = (mid_w - mute_w - s(6, scale) - pct_w - s(6, scale)).max(40);
@@ -1818,8 +2338,9 @@ pub fn render_main_dialog(
                     } else {
                         pal.border
                     };
-                    fill_rounded_rect(surf, mute_r.x, mute_r.y, mute_r.w, mute_r.h, s(5, scale), mute_bg);
-                    stroke_rounded_rect(surf, mute_r.x, mute_r.y, mute_r.w, mute_r.h, s(5, scale), px1, mute_bdr);
+                    let mute_rx = pal.radius(6, mute_r.w, mute_r.h, scale);
+                    fill_box(surf, mute_r.x, mute_r.y, mute_r.w, mute_r.h, mute_rx, mute_bg);
+                    stroke_box(surf, mute_r.x, mute_r.y, mute_r.w, mute_r.h, mute_rx, px1, mute_bdr);
                     let gsz = s(15, scale) as u32;
                     let spk = icons.speaker_glyph(
                         gsz,
@@ -1865,7 +2386,7 @@ pub fn render_main_dialog(
                     let pct_txt = if d.disabled {
                         "\u{2014}".to_string()
                     } else if d.mute {
-                        "Muted".to_string()
+                        muted_lbl.into_owned()
                     } else {
                         format!("{live_vol}%")
                     };
@@ -1890,7 +2411,7 @@ pub fn render_main_dialog(
                         pct_col,
                     );
 
-                    // Line 4: Live horizontal peak VU meter bar right under slider
+                    // Line 4: Crisp segmented LED peak VU meter bar right under slider
                     let vu_level = if d.disabled || d.mute {
                         0.0
                     } else {
@@ -1900,11 +2421,12 @@ pub fn render_main_dialog(
                     draw_vu_bar(
                         surf,
                         sl_r.x + vu_pad,
-                        cr.y + s(76, scale),
+                        cr.y + s(78, scale),
                         (sl_r.w - 2 * vu_pad).max(16),
-                        s(4, scale).max(3),
+                        s(6, scale).max(4),
                         vu_level,
                         pal,
+                        scale,
                     );
                 }
             }
@@ -1937,16 +2459,14 @@ pub fn render_main_dialog(
                 let bt_y = list_y + list_h + bt_gap;
                 let bt_r = HitRect::new(body_x, bt_y, body_w, bt_card_h);
                 let bt_hov = state.hover_hit == Some(MainHit::ToggleBtStereoLock);
-                fill_rounded_rect(surf, bt_r.x, bt_r.y, bt_r.w, bt_r.h, s(8, scale), pal.card);
-                stroke_rounded_rect(
+                draw_surface_card(
                     surf,
-                    bt_r.x,
-                    bt_r.y,
-                    bt_r.w,
-                    bt_r.h,
-                    s(8, scale),
-                    px1,
+                    bt_r,
+                    if bt_hov { pal.card_hover } else { pal.card },
                     if bt_hov { pal.accent } else { pal.border },
+                    px1,
+                    pal,
+                    scale,
                 );
                 let cb_y = bt_y + (bt_card_h - s(22, scale)) / 2;
                 let _ = draw_checkbox(
@@ -1954,7 +2474,7 @@ pub fn render_main_dialog(
                     text,
                     body_x + s(12, scale),
                     cb_y,
-                    "Lock Bluetooth headphones to High-Quality Stereo (don't drop to mono headset mic)",
+                    &tr_sound("Lock Bluetooth headphones to High-Quality Stereo (don't drop to mono headset mic)"),
                     state.bt_stereo_lock,
                     true,
                     bt_hov,
@@ -1970,27 +2490,28 @@ pub fn render_main_dialog(
             let idle = snap.map(Snapshot::idle_routes).unwrap_or_default();
             let cards = streams.len() + idle.len();
             let sub_h = s(24, scale);
-            let sec_label = format!("Active Audio Streams ({})", streams.len());
-            let (asc_s, desc_s, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            surf.draw_text(
+            let sec_label = tr_tpl("Active Audio Streams ({0})", "Активні аудіопотоки ({0})")
+                .replace("{0}", &streams.len().to_string());
+            let (_, _, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
+            let (asc_s, desc_s, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+            let hint = tr_sound("Per-app volume and mute; output choices are remembered");
+            let hw = text.measure_width(&hint, 10.5, scale, FontRole::UiRegular);
+            draw_section_header(
+                surf,
                 text,
                 body_x,
-                body_y + (sub_h + asc_s - desc_s) / 2,
-                body_x + body_w / 2,
+                body_y + s(3, scale),
+                (body_w - hw - s(12, scale)).max(body_w / 3),
                 &sec_label,
-                11.5,
+                pal,
                 scale,
-                FontRole::UiBold,
-                pal.text_muted,
             );
-            let hint = "Per-app volume and mute; output choices are remembered";
-            let hw = text.measure_width(hint, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 body_x + body_w - hw,
                 body_y + (sub_h + asc_s - desc_s) / 2,
                 body_x + body_w,
-                hint,
+                &hint,
                 10.5,
                 scale,
                 FontRole::UiRegular,
@@ -2020,27 +2541,27 @@ pub fn render_main_dialog(
             if cards == 0 {
                 let empty_h = s(148, scale).min(list_h);
                 let ey = list_y + (list_h - empty_h) / 2;
-                fill_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), pal.card);
-                stroke_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), px1, pal.border);
+                let er = HitRect::new(body_x, ey, content_w, empty_h);
+                draw_surface_card(surf, er, pal.card, pal.border, px1, pal, scale);
                 let isz = s(32, scale) as u32;
                 let app_ic = icons.device("app", isz, "");
                 surf.blit_icon(body_x + (content_w - isz as i32) / 2, ey + s(20, scale), app_ic);
-                let heading = "No applications are currently playing audio";
-                let htw = text.measure_width(heading, 12.5, scale, FontRole::UiBold);
+                let heading = tr_sound("No applications are currently playing audio");
+                let htw = text.measure_width(&heading, 12.5, scale, FontRole::UiBold);
                 let (ah, _, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     body_x + ((content_w - htw) / 2).max(s(12, scale)),
                     ey + s(62, scale) + ah,
                     body_x + content_w - s(12, scale),
-                    heading,
+                    &heading,
                     12.5,
                     scale,
                     FontRole::UiBold,
                     pal.text,
                 );
-                let sub = "Start playback in a browser, media player, or game to adjust its per-app level or route it to any output device.";
-                let lines = wrap_lines(text, sub, (content_w - s(64, scale)).min(s(480, scale)), 11.0, scale, FontRole::UiRegular);
+                let sub = tr_sound("Start playback in a browser, media player, or game to adjust its per-app level or route it to any output device.");
+                let lines = wrap_lines(text, &sub, (content_w - s(64, scale)).min(s(480, scale)), 11.0, scale, FontRole::UiRegular);
                 let mut cy = ey + s(88, scale);
                 for ln in &lines {
                     let tw = text.measure_width(ln, 11.0, scale, FontRole::UiRegular);
@@ -2058,10 +2579,15 @@ pub fn render_main_dialog(
                     cy += lh;
                 }
             } else if let Some(sn) = snap {
-                let rx_card = s(8, scale);
                 let tile_sz = s(40, scale);
                 let icon_sz = s(24, scale) as u32;
-                let right_w = s(196, scale);
+                let out_rem_lbl = tr_sound("Output Device (remembered)");
+                let out_lbl = tr_sound("Output Device");
+                let right_w = s(196, scale).max(
+                    text.measure_width(&out_rem_lbl, 9.5, scale, FontRole::UiBold)
+                        .max(text.measure_width(&out_lbl, 9.5, scale, FontRole::UiBold))
+                        + s(4, scale),
+                );
 
                 for (i, si) in streams.iter().enumerate() {
                     let cy = list_y + (i as i32) * stride - scroll;
@@ -2076,13 +2602,33 @@ pub fn render_main_dialog(
                         continue;
                     }
                     let cr = HitRect::new(body_x, cy, content_w, card_h);
-                    fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rx_card, pal.card);
-                    stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rx_card, px1, pal.border);
+                    let row_hov = matches!(
+                        state.hover_hit,
+                        Some(MainHit::StreamSlider(id) | MainHit::StreamMute(id) | MainHit::StreamOutputCombo(id))
+                        if id == si.index
+                    );
+                    draw_surface_card(
+                        surf,
+                        cr,
+                        if row_hov { pal.card_hover } else { pal.card },
+                        if row_hov { pal.border_strong } else { pal.border },
+                        px1,
+                        pal,
+                        scale,
+                    );
+                    // Active playing stream indicator
+                    if !si.corked && !si.mute {
+                        let bar_w = s(3, scale).max(2);
+                        let bar_h = (cr.h - s(20, scale)).max(s(12, scale));
+                        let bar_r = pal.radius(bar_w, bar_w, bar_h, scale);
+                        fill_box(surf, cr.x + s(5, scale), cr.y + s(10, scale), bar_w, bar_h, bar_r, pal.accent);
+                    }
 
-                    let tile_x = cr.x + s(14, scale);
+                    let tile_x = cr.x + s(16, scale);
                     let tile_y = cr.y + (card_h - tile_sz) / 2;
-                    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), pal.surface_alt);
-                    stroke_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), px1, pal.border);
+                    let tile_r = pal.radius(pal.tok.r_tile, tile_sz, tile_sz, scale);
+                    fill_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, pal.surface_alt);
+                    stroke_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, px1, pal.border);
                     let ic = icons.device("app", icon_sz, "");
                     surf.blit_icon(
                         tile_x + (tile_sz - icon_sz as i32) / 2,
@@ -2099,9 +2645,9 @@ pub fn render_main_dialog(
                         cr.y + s(16, scale) + asc_lbl,
                         right_x + right_w,
                         if sn.routes.contains_key(&si.route_key) {
-                            "Output Device (remembered)"
+                            &out_rem_lbl
                         } else {
-                            "Output Device"
+                            &out_lbl
                         },
                         9.5,
                         scale,
@@ -2111,8 +2657,8 @@ pub fn render_main_dialog(
                     let sink_lbl = si
                         .sink_index
                         .and_then(|idx| sn.sink_by_index(idx))
-                        .map(|d| d.title(&sn.cards))
-                        .unwrap_or_else(|| "Default Output".to_string());
+                        .map(|d| tr_sound(&d.title(&sn.cards)).into_owned())
+                        .unwrap_or_else(|| tr_sound("Default Output").into_owned());
                     let combo_r = HitRect::new(right_x, cr.y + s(34, scale), right_w, s(28, scale));
                     draw_combobox(
                         surf,
@@ -2131,7 +2677,12 @@ pub fn render_main_dialog(
                     let mid_x = tile_x + tile_sz + s(12, scale);
                     let mid_w = (right_x - s(16, scale) - mid_x).max(80);
                     let title = si.display_title();
-                    let badge_res = if si.corked { s(62, scale) } else { 0 };
+                    let paused_lbl = tr_sound("Paused");
+                    let badge_res = if si.corked {
+                        text.measure_width(&paused_lbl, 9.5, scale, FontRole::UiBold) + s(20, scale)
+                    } else {
+                        0
+                    };
                     let title_el = elide_text(text, &title, (mid_w - badge_res).max(40), 12.5, scale, FontRole::UiBold);
                     let (asc_t, _, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
                     surf.draw_text(
@@ -2152,10 +2703,11 @@ pub fn render_main_dialog(
                             text,
                             mid_x + tw_t + s(8, scale),
                             cr.y + s(11, scale),
-                            "Paused",
+                            &paused_lbl,
                             pal.surface_alt,
                             pal.border,
                             pal.text_muted,
+                            pal,
                             scale,
                         );
                     }
@@ -2165,7 +2717,7 @@ pub fn render_main_dialog(
                     } else if !si.binary.is_empty() && si.binary != title {
                         si.binary.clone()
                     } else {
-                        format!("Stream #{}", si.index)
+                        tr_tpl("Stream #{0}", "Потік #{0}").replace("{0}", &si.index.to_string())
                     };
                     let sub_el = elide_text(text, &media_sub, mid_w, 10.5, scale, FontRole::UiRegular);
                     let (asc_sub, _, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
@@ -2185,7 +2737,8 @@ pub fn render_main_dialog(
                     let ctrl_y = cr.y + s(52, scale);
                     let ctrl_h = s(22, scale);
                     let mute_w = s(24, scale);
-                    let pct_w = s(40, scale);
+                    let muted_lbl = tr_sound("Muted");
+                    let pct_w = s(40, scale).max(text.measure_width(&muted_lbl, 10.5, scale, FontRole::UiBold) + s(4, scale));
                     let mute_r = HitRect::new(mid_x, ctrl_y, mute_w, ctrl_h);
                     let sl_x = mid_x + mute_w + s(6, scale);
                     let sl_w = (mid_w - mute_w - s(6, scale) - pct_w - s(6, scale)).max(40);
@@ -2197,13 +2750,14 @@ pub fn render_main_dialog(
                     };
 
                     let mute_hov = state.hover_hit == Some(MainHit::StreamMute(si.index));
-                    fill_rounded_rect(
+                    let mute_rx = pal.radius(6, mute_r.w, mute_r.h, scale);
+                    fill_box(
                         surf,
                         mute_r.x,
                         mute_r.y,
                         mute_r.w,
                         mute_r.h,
-                        s(5, scale),
+                        mute_rx,
                         if si.mute {
                             pal.danger_bg
                         } else if mute_hov {
@@ -2212,13 +2766,13 @@ pub fn render_main_dialog(
                             pal.surface_alt
                         },
                     );
-                    stroke_rounded_rect(
+                    stroke_box(
                         surf,
                         mute_r.x,
                         mute_r.y,
                         mute_r.w,
                         mute_r.h,
-                        s(5, scale),
+                        mute_rx,
                         px1,
                         if si.mute { pal.danger_border } else { pal.border },
                     );
@@ -2252,7 +2806,7 @@ pub fn render_main_dialog(
                     layout.hits.push((sl_r, MainHit::StreamSlider(si.index)));
 
                     let pct_txt = if si.mute {
-                        "Muted".to_string()
+                        muted_lbl.into_owned()
                     } else {
                         format!("{live_vol}%")
                     };
@@ -2284,12 +2838,25 @@ pub fn render_main_dialog(
                         surf.stroke_rect(body_x, vis_y0, content_w, vis_y1 - vis_y0, px1, pal.border);
                         continue;
                     }
-                    fill_rounded_rect(surf, body_x, cy, content_w, card_h, rx_card, pal.card);
-                    stroke_rounded_rect(surf, body_x, cy, content_w, card_h, rx_card, px1, pal.border);
-                    let tile_x = body_x + s(14, scale);
+                    let cr = HitRect::new(body_x, cy, content_w, card_h);
+                    let idle_hov = matches!(
+                        state.hover_hit,
+                        Some(MainHit::IdleRouteCombo(idx) | MainHit::IdleRouteForget(idx)) if idx == i
+                    );
+                    draw_surface_card(
+                        surf,
+                        cr,
+                        if idle_hov { pal.card_hover } else { pal.card },
+                        if idle_hov { pal.border_strong } else { pal.border },
+                        px1,
+                        pal,
+                        scale,
+                    );
+                    let tile_x = body_x + s(16, scale);
                     let tile_y = cy + (card_h - tile_sz) / 2;
-                    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), pal.surface_alt);
-                    stroke_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(8, scale), px1, pal.border);
+                    let tile_r = pal.radius(pal.tok.r_tile, tile_sz, tile_sz, scale);
+                    fill_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, pal.surface_alt);
+                    stroke_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, px1, pal.border);
                     let off = (tile_sz - icon_sz as i32) / 2;
                     let ic = icons.device("app", icon_sz, "");
                     surf.blit_icon(tile_x + off, tile_y + off, ic);
@@ -2301,19 +2868,20 @@ pub fn render_main_dialog(
                         right_x,
                         cy + s(16, scale) + asc_lbl,
                         right_x + right_w,
-                        "Output Device (remembered)",
+                        &out_rem_lbl,
                         9.5,
                         scale,
                         FontRole::UiBold,
                         pal.text_muted,
                     );
-                    let connected = sn.sink_title(sink);
+                    let connected = sn.sink_title(sink).map(|t| tr_sound(&t).into_owned());
                     let combo_r = HitRect::new(right_x, cy + s(34, scale), right_w, s(28, scale));
+                    let not_conn_lbl = tr_sound("Not connected");
                     draw_combobox(
                         surf,
                         text,
                         combo_r,
-                        connected.as_deref().unwrap_or("Not connected"),
+                        connected.as_deref().unwrap_or(not_conn_lbl.as_ref()),
                         pal,
                         scale,
                         true,
@@ -2322,17 +2890,19 @@ pub fn render_main_dialog(
                     layout.idle_combo_rects.push((i, combo_r));
                     layout.hits.push((combo_r, MainHit::IdleRouteCombo(i)));
 
+                    let forget_lbl = tr_sound("Forget");
+                    let forget_w = s(72, scale).max(text.measure_width(&forget_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
                     let forget_r = HitRect::new(
-                        right_x - s(12, scale) - s(72, scale),
+                        right_x - s(12, scale) - forget_w,
                         combo_r.y,
-                        s(72, scale),
+                        forget_w,
                         combo_r.h,
                     );
                     draw_pill_button(
                         surf,
                         text,
                         forget_r,
-                        "Forget",
+                        &forget_lbl,
                         pal,
                         scale,
                         PillStyle::Secondary,
@@ -2345,13 +2915,13 @@ pub fn render_main_dialog(
                     let mid_x = tile_x + tile_sz + s(12, scale);
                     let mid_w = (forget_r.x - s(12, scale) - mid_x).max(60);
                     let sub = if connected.is_some() {
-                        "Not playing; used when it plays again"
+                        tr_sound("Not playing; used when it plays again")
                     } else {
-                        "Plays on the default output until this device is back"
+                        tr_sound("Plays on the default output until this device is back")
                     };
                     for (line, y, pt, role, col) in [
                         (key.as_str(), 22, 12.5, FontRole::UiBold, pal.text),
-                        (sub, 44, 10.5, FontRole::UiRegular, pal.text_muted),
+                        (sub.as_ref(), 44, 10.5, FontRole::UiRegular, pal.text_muted),
                     ] {
                         let el = elide_text(text, line, mid_w, pt, scale, role);
                         let (asc_l, _, _) = text.line_metrics(pt, scale, role);
@@ -2388,27 +2958,30 @@ pub fn render_main_dialog(
         MainTab::Profiles => {
             let cards_count = snap.map(|sn| sn.card_order.len()).unwrap_or(0);
             let sub_h = s(24, scale);
-            let sec_label = format!("Audio Hardware & Profiles ({cards_count})");
-            let (asc_s, desc_s, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            surf.draw_text(
+            let sec_label = tr_tpl(
+                "Audio Hardware & Profiles ({0})",
+                "Аудіоапаратура та профілі ({0})",
+            )
+            .replace("{0}", &cards_count.to_string());
+            let (asc_s, desc_s, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+            let hint = tr_sound("Click any profile pill to switch immediately");
+            let hw = text.measure_width(&hint, 10.5, scale, FontRole::UiRegular);
+            draw_section_header(
+                surf,
                 text,
                 body_x,
-                body_y + (sub_h + asc_s - desc_s) / 2,
-                body_x + body_w / 2,
+                body_y + s(3, scale),
+                (body_w - hw - s(12, scale)).max(body_w / 3),
                 &sec_label,
-                11.5,
+                pal,
                 scale,
-                FontRole::UiBold,
-                pal.text_muted,
             );
-            let hint = "Click any profile pill to switch immediately";
-            let hw = text.measure_width(hint, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 body_x + body_w - hw,
                 body_y + (sub_h + asc_s - desc_s) / 2,
                 body_x + body_w,
-                hint,
+                &hint,
                 10.5,
                 scale,
                 FontRole::UiRegular,
@@ -2437,7 +3010,7 @@ pub fn render_main_dialog(
                         let lbl = if p.name == card.active_profile {
                             format!("\u{2713} {}", p.description)
                         } else if !p.available {
-                            format!("{} (unavail.)", p.description)
+                            tr_tpl("{0} (unavail.)", "{0} (недоступ.)").replace("{0}", &p.description)
                         } else {
                             p.description.clone()
                         };
@@ -2492,16 +3065,16 @@ pub fn render_main_dialog(
                 if sn.card_order.is_empty() {
                     let empty_h = s(100, scale).min(list_h);
                     let ey = list_y + (list_h - empty_h) / 2;
-                    fill_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), pal.card);
-                    stroke_rounded_rect(surf, body_x, ey, content_w, empty_h, s(8, scale), px1, pal.border);
-                    let msg = "No physical audio cards detected.";
-                    let tw = text.measure_width(msg, 12.0, scale, FontRole::UiRegular);
+                    let er = HitRect::new(body_x, ey, content_w, empty_h);
+                    draw_surface_card(surf, er, pal.card, pal.border, px1, pal, scale);
+                    let msg = tr_sound("No physical audio cards detected.");
+                    let tw = text.measure_width(&msg, 12.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
                         body_x + (content_w - tw) / 2,
                         ey + (empty_h + asc - desc) / 2,
                         body_x + content_w - s(12, scale),
-                        msg,
+                        &msg,
                         12.0,
                         scale,
                         FontRole::UiRegular,
@@ -2528,8 +3101,15 @@ pub fn render_main_dialog(
                             continue;
                         }
 
-                        fill_rounded_rect(surf, body_x, cy, content_w, ch, s(8, scale), pal.card);
-                        stroke_rounded_rect(surf, body_x, cy, content_w, ch, s(8, scale), px1, pal.border);
+                        let cr = HitRect::new(body_x, cy, content_w, ch);
+                        let active_on = card.active_profile != "off";
+                        draw_surface_card(surf, cr, pal.card, pal.border, px1, pal, scale);
+                        if active_on {
+                            let bar_w = s(3, scale).max(2);
+                            let bar_h = s(24, scale);
+                            let bar_r = pal.radius(bar_w, bar_w, bar_h, scale);
+                            fill_box(surf, body_x + s(5, scale), cy + s(14, scale), bar_w, bar_h, bar_r, pal.accent);
+                        }
 
                         // Card header
                         let is_hdmi = card.ports.values().any(|p| {
@@ -2538,9 +3118,10 @@ pub fn render_main_dialog(
                         });
                         let icon_name = if is_hdmi { "hdmi" } else { "speakers" };
                         let tile_sz = s(32, scale);
-                        let tile_x = body_x + pad_x;
+                        let tile_x = body_x + pad_x + s(2, scale);
                         let tile_y = cy + s(10, scale);
-                        fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(6, scale), pal.surface_alt);
+                        let tile_r = pal.radius(8, tile_sz, tile_sz, scale);
+                        fill_box(surf, tile_x, tile_y, tile_sz, tile_sz, tile_r, pal.surface_alt);
                         let isz = s(20, scale) as u32;
                         let ic = icons.device(icon_name, isz, "");
                         surf.blit_icon(
@@ -2549,8 +3130,9 @@ pub fn render_main_dialog(
                             ic,
                         );
 
+                        let dm_lbl = tr_sound("Device Manager");
                         let dm_btn_w = if devmgr_available && card.sysfs_path.is_some() {
-                            s(112, scale)
+                            s(112, scale).max(text.measure_width(&dm_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale))
                         } else {
                             0
                         };
@@ -2611,7 +3193,7 @@ pub fn render_main_dialog(
                                 surf,
                                 text,
                                 dm_r,
-                                "Device Manager",
+                                &dm_lbl,
                                 pal,
                                 scale,
                                 PillStyle::Ghost,
@@ -2634,7 +3216,8 @@ pub fn render_main_dialog(
                             let lbl = if is_active {
                                 format!("\u{2713} {}", prof.description)
                             } else if !prof.available {
-                                format!("{} (unavail.)", prof.description)
+                                tr_tpl("{0} (unavail.)", "{0} (недоступ.)")
+                                    .replace("{0}", &prof.description)
                             } else {
                                 prof.description.clone()
                             };
@@ -2706,8 +3289,7 @@ pub fn render_main_dialog(
             // Card 1: Event Sound Scheme controls
             let top_card_h = s(86, scale);
             let top_r = HitRect::new(body_x, body_y, body_w, top_card_h);
-            fill_rounded_rect(surf, top_r.x, top_r.y, top_r.w, top_r.h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, top_r.x, top_r.y, top_r.w, top_r.h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, top_r, pal.card, pal.border, px1, pal, scale);
 
             let pad_c = s(14, scale);
             let cb_r = draw_checkbox(
@@ -2715,7 +3297,7 @@ pub fn render_main_dialog(
                 text,
                 top_r.x + pad_c,
                 top_r.y + s(14, scale),
-                "Enable desktop event sounds",
+                &tr_sound("Enable desktop event sounds"),
                 settings.enable_event_sounds,
                 true,
                 state.hover_hit == Some(MainHit::EnableEventSounds),
@@ -2726,11 +3308,12 @@ pub fn render_main_dialog(
 
             // Right-aligned Sound Scheme selector
             let schemes = sounds::available_schemes();
-            let cur_scheme_title = schemes
+            let cur_scheme_raw = schemes
                 .iter()
                 .find(|(id, _)| id == &scheme_model.scheme)
                 .map(|(_, t)| t.as_str())
                 .unwrap_or(&scheme_model.scheme);
+            let cur_scheme_title = tr_sound(cur_scheme_raw);
             let combo_w = s(220, scale).min(body_w / 2);
             let combo_h = s(28, scale);
             let combo_r = HitRect::new(
@@ -2739,15 +3322,15 @@ pub fn render_main_dialog(
                 combo_w,
                 combo_h,
             );
-            let slbl = "Sound Scheme:";
-            let slbl_w = text.measure_width(slbl, 11.0, scale, FontRole::UiRegular);
+            let slbl = tr_sound("Sound Scheme:");
+            let slbl_w = text.measure_width(&slbl, 11.0, scale, FontRole::UiRegular);
             let (asc_sl, desc_sl, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 combo_r.x - s(8, scale) - slbl_w,
                 combo_r.y + (combo_h + asc_sl - desc_sl) / 2,
                 combo_r.x - s(4, scale),
-                slbl,
+                &slbl,
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -2757,7 +3340,7 @@ pub fn render_main_dialog(
                 surf,
                 text,
                 combo_r,
-                cur_scheme_title,
+                &cur_scheme_title,
                 pal,
                 scale,
                 true,
@@ -2766,7 +3349,7 @@ pub fn render_main_dialog(
             layout.scheme_combo_rect = Some(combo_r);
             layout.hits.push((combo_r, MainHit::SchemeCombo));
 
-            let note_txt = if !scheme_model.enabled {
+            let note_txt = tr_sound(if !scheme_model.enabled {
                 "Event sounds are turned off."
             } else if scheme_model.scheme == "none" {
                 "All desktop event sounds are muted (No Sounds)."
@@ -2774,13 +3357,15 @@ pub fn render_main_dialog(
                 "Custom event sound overrides active."
             } else {
                 "Select any program event below to preview or customize its sound."
-            };
+            });
+            let comm_lbl = tr_sound("Call Ducking...");
+            let comm_w = s(134, scale).max(text.measure_width(&comm_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
             surf.draw_text(
                 text,
                 top_r.x + pad_c,
                 top_r.y + s(54, scale) + asc,
-                top_r.x + top_r.w - s(160, scale),
-                note_txt,
+                top_r.x + top_r.w - pad_c - comm_w - s(10, scale),
+                &note_txt,
                 10.5,
                 scale,
                 FontRole::UiRegular,
@@ -2788,7 +3373,6 @@ pub fn render_main_dialog(
             );
 
             // Subtle Communications link button on bottom-right of top card
-            let comm_w = s(134, scale);
             let comm_r = HitRect::new(
                 top_r.x + top_r.w - pad_c - comm_w,
                 top_r.y + s(50, scale),
@@ -2799,7 +3383,7 @@ pub fn render_main_dialog(
                 surf,
                 text,
                 comm_r,
-                "Call Ducking...",
+                &comm_lbl,
                 pal,
                 scale,
                 PillStyle::Ghost,
@@ -2813,32 +3397,31 @@ pub fn render_main_dialog(
             let ev_card_y = top_r.y + top_r.h + s(12, scale);
             let ev_card_h = (body_bottom - ev_card_y).max(s(140, scale));
             let ev_card_r = HitRect::new(body_x, ev_card_y, body_w, ev_card_h);
-            fill_rounded_rect(surf, ev_card_r.x, ev_card_r.y, ev_card_r.w, ev_card_r.h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ev_card_r.x, ev_card_r.y, ev_card_r.w, ev_card_r.h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, ev_card_r, pal.card, pal.border, px1, pal, scale);
 
-            let (asc_hdr, _, _) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            surf.draw_text(
+            let pe_lbl = tr_sound("Program Events");
+            draw_section_header(
+                surf,
                 text,
                 ev_card_r.x + pad_c,
-                ev_card_r.y + s(11, scale) + asc_hdr,
-                ev_card_r.x + ev_card_r.w - pad_c,
-                "Program Events",
-                11.5,
+                ev_card_r.y + s(11, scale),
+                ev_card_r.w - 2 * pad_c,
+                &pe_lbl,
+                pal,
                 scale,
-                FontRole::UiBold,
-                pal.text_muted,
             );
 
             let bar_h = s(44, scale);
             let list_x = ev_card_r.x + pad_c;
-            let list_y = ev_card_r.y + s(34, scale);
+            let list_y = ev_card_r.y + s(36, scale);
             let list_w = ev_card_r.w - 2 * pad_c;
-            let list_h = (ev_card_r.h - s(34, scale) - bar_h - s(6, scale)).max(s(60, scale));
+            let list_h = (ev_card_r.h - s(36, scale) - bar_h - s(6, scale)).max(s(60, scale));
             let ev_list_r = HitRect::new(list_x, list_y, list_w, list_h);
             layout.events_list_rect = Some(ev_list_r);
 
-            fill_rounded_rect(surf, ev_list_r.x, ev_list_r.y, ev_list_r.w, ev_list_r.h, s(6, scale), pal.surface_alt);
-            stroke_rounded_rect(surf, ev_list_r.x, ev_list_r.y, ev_list_r.w, ev_list_r.h, s(6, scale), px1, pal.border);
+            let ev_rad = pal.radius(8, ev_list_r.w, ev_list_r.h, scale);
+            fill_box(surf, ev_list_r.x, ev_list_r.y, ev_list_r.w, ev_list_r.h, ev_rad, pal.surface_alt);
+            stroke_box(surf, ev_list_r.x, ev_list_r.y, ev_list_r.w, ev_list_r.h, ev_rad, px1, pal.border);
 
             let inner_x = ev_list_r.x + px1;
             let inner_y = ev_list_r.y + px1;
@@ -2874,12 +3457,13 @@ pub fn render_main_dialog(
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| p.clone()),
-                        None => "(None)".to_string(),
+                        None => tr_sound("(None)").into_owned(),
                     };
                     let fn_w = text.measure_width(&fname, 10.5, scale, FontRole::UiRegular).min(content_w / 2);
+                    let ev_lbl_tr = tr_sound(&ev.label);
                     let el_lbl = elide_text(
                         text,
-                        &ev.label,
+                        &ev_lbl_tr,
                         (content_w - fn_w - s(28, scale)).max(40),
                         11.5,
                         scale,
@@ -2941,19 +3525,28 @@ pub fn render_main_dialog(
             let has_ev = sel_ev.is_some();
             let act_y = ev_card_r.y + ev_card_r.h - s(36, scale);
             let act_h = s(26, scale);
-            let b_w = s(84, scale);
+            let test_ev_lbl = tr_sound("Test");
+            let none_ev_lbl = tr_sound("(None)");
+            let browse_ev_lbl = tr_sound("Browse...");
+            let b_w = s(84, scale).max(
+                [&test_ev_lbl, &none_ev_lbl, &browse_ev_lbl]
+                    .iter()
+                    .map(|l| text.measure_width(l, 11.0, scale, FontRole::UiBold) + s(18, scale))
+                    .max()
+                    .unwrap_or(0),
+            );
             let browse_r = HitRect::new(ev_card_r.x + ev_card_r.w - pad_c - b_w, act_y, b_w, act_h);
             let none_r = HitRect::new(browse_r.x - s(8, scale) - b_w, act_y, b_w, act_h);
             let test_r = HitRect::new(none_r.x - s(8, scale) - b_w, act_y, b_w, act_h);
 
             let file_txt = match sel_ev {
-                None => "Select an event above".to_string(),
+                None => tr_sound("Select an event above").into_owned(),
                 Some(ev) => match &ev.path {
                     Some(p) => std::path::Path::new(p)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| p.clone()),
-                    None => "(None)".to_string(),
+                    None => tr_sound("(None)").into_owned(),
                 },
             };
             let field_r = HitRect::new(list_x, act_y, (test_r.x - s(10, scale) - list_x).max(60), act_h);
@@ -2963,7 +3556,7 @@ pub fn render_main_dialog(
                 surf,
                 text,
                 test_r,
-                "Test",
+                &test_ev_lbl,
                 pal,
                 scale,
                 PillStyle::Primary,
@@ -2975,7 +3568,7 @@ pub fn render_main_dialog(
                 surf,
                 text,
                 none_r,
-                "(None)",
+                &none_ev_lbl,
                 pal,
                 scale,
                 PillStyle::Secondary,
@@ -2987,7 +3580,7 @@ pub fn render_main_dialog(
                 surf,
                 text,
                 browse_r,
-                "Browse...",
+                &browse_ev_lbl,
                 pal,
                 scale,
                 PillStyle::Secondary,
@@ -3003,8 +3596,7 @@ pub fn render_main_dialog(
         MainTab::Communications => {
             let card_h = s(310, scale).min(body_h);
             let cr = HitRect::new(body_x, body_y, body_w, card_h);
-            fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, cr, pal.card, pal.border, px1, pal, scale);
 
             let pad_c = s(18, scale);
             let ix = cr.x + pad_c;
@@ -3015,13 +3607,14 @@ pub fn render_main_dialog(
             let phone_ic = icons.device("phone", isz, "");
             surf.blit_icon(ix, cy, phone_ic);
             let tx = ix + isz as i32 + s(12, scale);
-            let back_w = s(122, scale);
+            let back_lbl = tr_sound("\u{2190} Back to Sounds");
+            let back_w = s(122, scale).max(text.measure_width(&back_lbl, 11.0, scale, FontRole::UiRegular) + s(20, scale));
             let back_r = HitRect::new(cr.x + cr.w - pad_c - back_w, cy, back_w, s(26, scale));
             draw_pill_button(
                 surf,
                 text,
                 back_r,
-                "\u{2190} Back to Sounds",
+                &back_lbl,
                 pal,
                 scale,
                 PillStyle::Secondary,
@@ -3032,13 +3625,14 @@ pub fn render_main_dialog(
             layout.hits.push((back_r, MainHit::BackToSounds));
 
             let tw = (back_r.x - s(12, scale) - tx).max(60);
+            let comm_intro = tr_sound("Communications & Call Ducking: control how other audio behaves while you make or take voice calls.");
             let after_intro = draw_wrapped(
                 surf,
                 text,
                 tx,
                 cy,
                 tw,
-                "Communications & Call Ducking: control how other audio behaves while you make or take voice calls.",
+                &comm_intro,
                 11.5,
                 scale,
                 pal.text,
@@ -3046,10 +3640,10 @@ pub fn render_main_dialog(
             cy = after_intro.max(cy + isz as i32) + s(14, scale);
 
             let opts = [
-                "Mute all other sounds",
-                "Reduce the volume of other sounds by 80%",
-                "Reduce the volume of other sounds by 50%",
-                "Do nothing",
+                tr_sound("Mute all other sounds"),
+                tr_sound("Reduce the volume of other sounds by 80%"),
+                tr_sound("Reduce the volume of other sounds by 50%"),
+                tr_sound("Do nothing"),
             ];
             for (i, lbl) in opts.iter().enumerate() {
                 let rr = draw_radio(surf, text, ix, cy, lbl, i == 3, i == 3, pal, scale);
@@ -3057,13 +3651,14 @@ pub fn render_main_dialog(
                 cy += rr.h + s(6, scale);
             }
             cy += s(10, scale);
+            let comm_note = tr_sound("Only \u{201c}Do nothing\u{201d} is active on this sound server: PipeWire has no automatic role-ducking module enabled and exposes one default device per direction.");
             draw_wrapped(
                 surf,
                 text,
                 ix,
                 cy,
                 iw,
-                "Only \u{201c}Do nothing\u{201d} is active on this sound server: PipeWire has no automatic role-ducking module enabled and exposes one default device per direction.",
+                &comm_note,
                 11.0,
                 scale,
                 pal.text_muted,
@@ -3072,7 +3667,7 @@ pub fn render_main_dialog(
     }
 
     // -----------------------------------------------------------------------
-    // 3. Clean Bottom Status Bar + Refresh + Close
+    // 3. Neatly Grouped Bottom Action Bar (Set Default / Properties / Configure / Status / Refresh / Close)
     // -----------------------------------------------------------------------
     let fy = h - footer_h;
     surf.fill_rect(0, fy, w, footer_h, pal.header);
@@ -3080,8 +3675,10 @@ pub fn render_main_dialog(
 
     let fbtn_h = s(28, scale);
     let fbtn_y = fy + (footer_h - fbtn_h) / 2;
-    let close_w = s(76, scale);
-    let ref_w = s(82, scale);
+    let close_lbl = tr_sound("Close");
+    let ref_lbl = tr_sound("Refresh");
+    let close_w = s(74, scale).max(text.measure_width(&close_lbl, 11.0, scale, FontRole::UiBold) + s(20, scale));
+    let ref_w = s(76, scale).max(text.measure_width(&ref_lbl, 11.0, scale, FontRole::UiRegular) + s(20, scale));
     let close_r = HitRect::new(w - s(16, scale) - close_w, fbtn_y, close_w, fbtn_h);
     let ref_r = HitRect::new(close_r.x - s(8, scale) - ref_w, fbtn_y, ref_w, fbtn_h);
 
@@ -3089,7 +3686,7 @@ pub fn render_main_dialog(
         surf,
         text,
         ref_r,
-        "Refresh",
+        &ref_lbl,
         pal,
         scale,
         PillStyle::Secondary,
@@ -3101,7 +3698,7 @@ pub fn render_main_dialog(
         surf,
         text,
         close_r,
-        "Close",
+        &close_lbl,
         pal,
         scale,
         PillStyle::Primary,
@@ -3112,9 +3709,86 @@ pub fn render_main_dialog(
     layout.hits.push((ref_r, MainHit::RefreshBtn));
     layout.hits.push((close_r, MainHit::CloseBtn));
 
-    // Left status dot + live summary or message
-    let dot_r = s(4, scale).max(3) as f32;
-    let dot_cx = s(20, scale) as f32;
+    // Left grouped device actions on Playback / Recording tabs
+    let mut left_end_x = s(16, scale);
+    if let Some(dir) = state.tab.direction() {
+        let target = snap.and_then(|sn| effective_selected_device(state, sn, dir, settings)).map(|(_, d)| d);
+        let can_default = target.is_some_and(|d| !d.default && !d.disabled && !d.unplugged());
+        let has_target = target.is_some();
+
+        let grp_pad = s(3, scale);
+        let grp_gap = s(4, scale);
+        let f_sd_lbl = tr_sound("Set Default");
+        let f_pr_lbl = tr_sound("Properties");
+        let f_cfg_lbl = tr_sound("Configure");
+        let sd_w = s(86, scale).max(text.measure_width(&f_sd_lbl, 11.0, scale, FontRole::UiBold) + s(18, scale));
+        let pr_w = s(78, scale).max(text.measure_width(&f_pr_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
+        let cfg_w = s(78, scale).max(text.measure_width(&f_cfg_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
+        let grp_w = grp_pad * 2 + sd_w + pr_w + cfg_w + grp_gap * 2;
+        let grp_h = fbtn_h + grp_pad * 2;
+        let grp_x = s(16, scale);
+        let grp_y = fy + (footer_h - grp_h) / 2;
+        let grp_r = HitRect::new(grp_x, grp_y, grp_w, grp_h);
+        let grp_rad = pal.radius(10, grp_r.w, grp_r.h, scale);
+        fill_box(surf, grp_r.x, grp_r.y, grp_r.w, grp_r.h, grp_rad, pal.surface_alt);
+        stroke_box(surf, grp_r.x, grp_r.y, grp_r.w, grp_r.h, grp_rad, px1, pal.border);
+
+        let f_sd_r = HitRect::new(grp_x + grp_pad, fbtn_y, sd_w, fbtn_h);
+        let f_pr_r = HitRect::new(f_sd_r.x + sd_w + grp_gap, fbtn_y, pr_w, fbtn_h);
+        let f_cfg_r = HitRect::new(f_pr_r.x + pr_w + grp_gap, fbtn_y, cfg_w, fbtn_h);
+
+        draw_pill_button(
+            surf,
+            text,
+            f_sd_r,
+            &f_sd_lbl,
+            pal,
+            scale,
+            PillStyle::Primary,
+            can_default,
+            state.hover_hit == Some(MainHit::FooterSetDefault),
+            state.pressed_hit == Some(MainHit::FooterSetDefault),
+        );
+        draw_pill_button(
+            surf,
+            text,
+            f_pr_r,
+            &f_pr_lbl,
+            pal,
+            scale,
+            PillStyle::Secondary,
+            has_target,
+            state.hover_hit == Some(MainHit::FooterProperties),
+            state.pressed_hit == Some(MainHit::FooterProperties),
+        );
+        draw_pill_button(
+            surf,
+            text,
+            f_cfg_r,
+            &f_cfg_lbl,
+            pal,
+            scale,
+            PillStyle::Secondary,
+            has_target,
+            state.hover_hit == Some(MainHit::FooterConfigure),
+            state.pressed_hit == Some(MainHit::FooterConfigure),
+        );
+
+        if can_default {
+            layout.hits.push((f_sd_r, MainHit::FooterSetDefault));
+        }
+        if has_target {
+            layout.hits.push((f_pr_r, MainHit::FooterProperties));
+            layout.hits.push((f_cfg_r, MainHit::FooterConfigure));
+            layout.footer_configure_rect = Some(f_cfg_r);
+        }
+        left_end_x = grp_x + grp_w + s(12, scale);
+    }
+
+    // Center / left live status dot + concise summary or message
+    let dot_d = s(8, scale).max(6);
+    let dot_r = dot_d as f32 * 0.5;
+    let dot_cx = (left_end_x + dot_d / 2) as f32;
     let dot_cy = fy as f32 + footer_h as f32 * 0.5;
     let dot_col = if state.error.is_some() {
         pal.danger
@@ -3123,63 +3797,122 @@ pub fn render_main_dialog(
     } else {
         pal.amber
     };
-    fill_circle_aa(surf, dot_cx, dot_cy, dot_r, dot_col);
+    if pal.is_modern() {
+        fill_circle_aa(surf, dot_cx, dot_cy, dot_r, dot_col);
+    } else {
+        surf.fill_rect(left_end_x, fy + (footer_h - dot_d) / 2, dot_d, dot_d, dot_col);
+    }
 
     let status_txt = if !state.message.is_empty() {
         state.message.clone()
     } else if let Some(ref err) = state.error {
         err.clone()
     } else if let Some(sn) = snap {
-        let srv = if sn.server.is_empty() {
-            "Audio Server"
+        let srv_cow = if sn.server.is_empty() {
+            tr_sound("Audio Server")
         } else if sn.server.contains("PipeWire") {
-            "PipeWire"
+            Cow::Borrowed("PipeWire")
         } else {
-            sn.server.as_str()
+            Cow::Borrowed(sn.server.as_str())
         };
         let outs = sn.playback.iter().filter(|d| !d.disabled).count();
         let ins = sn.recording.iter().filter(|d| !d.disabled).count();
         let apps = sn.sink_inputs.len();
-        format!(
-            "{srv} \u{00b7} {outs} output{} \u{00b7} {ins} input{} \u{00b7} {apps} stream{}",
-            if outs == 1 { "" } else { "s" },
-            if ins == 1 { "" } else { "s" },
-            if apps == 1 { "" } else { "s" },
-        )
-    } else {
-        "Connecting to audio server...".to_string()
-    };
-    let st_x = s(32, scale);
-    let st_max_w = (ref_r.x - s(12, scale) - st_x).max(60);
-    let st_el = elide_text(text, &status_txt, st_max_w, 10.5, scale, FontRole::UiRegular);
-    let (asc_st, desc_st, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
-    surf.draw_text(
-        text,
-        st_x,
-        fy + (footer_h + asc_st - desc_st) / 2,
-        ref_r.x - s(10, scale),
-        &st_el,
-        10.5,
-        scale,
-        FontRole::UiRegular,
-        if !state.message.is_empty() || state.error.is_some() {
-            pal.amber
+        if state.tab.direction().is_some() {
+            tr_tpl(
+                "{0} \u{00b7} {1} out \u{00b7} {2} in",
+                "{0} \u{00b7} {1} вих. \u{00b7} {2} вх.",
+            )
+            .replace("{0}", &srv_cow)
+            .replace("{1}", &outs.to_string())
+            .replace("{2}", &ins.to_string())
+        } else if is_uk() {
+            let ow = uk_plural(outs, "вивід", "виводи", "виводів");
+            let iw = uk_plural(ins, "вхід", "входи", "входів");
+            let aw = uk_plural(apps, "потік", "потоки", "потоків");
+            format!("{srv_cow} \u{00b7} {outs} {ow} \u{00b7} {ins} {iw} \u{00b7} {apps} {aw}")
         } else {
-            pal.text_muted
-        },
-    );
+            let out_s = if outs == 1 {
+                tr_tpl("1 output", "1 вивід").to_string()
+            } else {
+                tr_tpl("{0} outputs", "{0} виводів").replace("{0}", &outs.to_string())
+            };
+            let in_s = if ins == 1 {
+                tr_tpl("1 input", "1 вхід").to_string()
+            } else {
+                tr_tpl("{0} inputs", "{0} входів").replace("{0}", &ins.to_string())
+            };
+            let app_s = if apps == 1 {
+                tr_tpl("1 stream", "1 потік").to_string()
+            } else {
+                tr_tpl("{0} streams", "{0} потоків").replace("{0}", &apps.to_string())
+            };
+            format!("{srv_cow} \u{00b7} {out_s} \u{00b7} {in_s} \u{00b7} {app_s}")
+        }
+    } else {
+        tr_sound("Connecting...").into_owned()
+    };
+    let st_x = left_end_x + dot_d + s(7, scale);
+    let st_max_w = (ref_r.x - s(10, scale) - st_x).max(24);
+    if st_max_w > s(36, scale) {
+        let st_el = elide_text(text, &status_txt, st_max_w, 10.5, scale, FontRole::UiRegular);
+        let (asc_st, desc_st, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            st_x,
+            fy + (footer_h + asc_st - desc_st) / 2,
+            ref_r.x - s(8, scale),
+            &st_el,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            if !state.message.is_empty() || state.error.is_some() {
+                pal.amber
+            } else {
+                pal.text_muted
+            },
+        );
+    }
 
     // -----------------------------------------------------------------------
     // 4. Optional F1 Help / About Modal
     // -----------------------------------------------------------------------
     if state.show_about {
         surf.dim_all(120);
-        let mw = s(380, scale).min(w - s(28, scale));
+        let shortcuts = [
+            (tr_sound("1 \u{2013} 5 / Ctrl+Tab"), tr_sound("Switch Audio Center tabs")),
+            (tr_sound("Up / Down"), tr_sound("Select device or sound event")),
+            (tr_sound("Enter / Double-Click"), tr_sound("Open Device Properties")),
+            (tr_sound("Right-Click"), tr_sound("Test, Disable/Enable, Default, Theme")),
+            (Cow::Borrowed("F5"), tr_sound("Refresh devices & streams")),
+            (tr_sound("F1 / Esc"), tr_sound("Toggle Help / Close window")),
+        ];
+        let about_title = tr_sound("Audio Center — NFUA OS");
+        let about_sub = tr_sound("Native PipeWire / PulseAudio Audio Center");
+        let max_k_w = shortcuts
+            .iter()
+            .map(|(k, _)| text.measure_width(k, 11.0, scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0);
+        let key_col_w = s(146, scale).max(max_k_w + s(14, scale));
+        let max_d_w = shortcuts
+            .iter()
+            .map(|(_, d)| text.measure_width(d, 11.0, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0);
+        let max_hdr_w = text
+            .measure_width(&about_title, 13.5, scale, FontRole::UiBold)
+            .max(text.measure_width(&about_sub, 11.0, scale, FontRole::UiRegular))
+            + s(84, scale);
+        let need_mw = s(380, scale)
+            .max(s(36, scale) + key_col_w + max_d_w + s(12, scale))
+            .max(max_hdr_w);
+        let mw = need_mw.min(w - s(28, scale));
         let mh = s(292, scale).min(h - s(28, scale));
         let mx = (w - mw) / 2;
         let my = (h - mh) / 2;
-        fill_rounded_rect(surf, mx, my, mw, mh, s(10, scale), pal.card);
-        stroke_rounded_rect(surf, mx, my, mw, mh, s(10, scale), px1, pal.border_strong);
+        let mr = HitRect::new(mx, my, mw, mh);
+        draw_surface_card(surf, mr, pal.card, pal.border_strong, px1, pal, scale);
 
         let alogo = s(36, scale);
         surf.draw_nfua_logo_3x3(mx + s(18, scale), my + s(18, scale), alogo);
@@ -3188,7 +3921,7 @@ pub fn render_main_dialog(
             mx + s(66, scale),
             my + s(20, scale) + asc_h,
             mx + mw - s(16, scale),
-            "Audio Center — NFUA OS",
+            &about_title,
             13.5,
             scale,
             FontRole::UiBold,
@@ -3199,7 +3932,7 @@ pub fn render_main_dialog(
             mx + s(66, scale),
             my + s(40, scale) + asc,
             mx + mw - s(16, scale),
-            "Native PipeWire / PulseAudio Audio Center",
+            &about_sub,
             11.0,
             scale,
             FontRole::UiRegular,
@@ -3208,20 +3941,12 @@ pub fn render_main_dialog(
         let mut cy = my + s(68, scale);
         surf.fill_rect(mx + s(18, scale), cy, mw - s(36, scale), px1, pal.line);
         cy += s(12, scale);
-        let shortcuts = [
-            ("1 \u{2013} 5 / Ctrl+Tab", "Switch Audio Center tabs"),
-            ("Up / Down", "Select device or sound event"),
-            ("Enter / Double-Click", "Open Device Properties"),
-            ("Right-Click", "Test, Disable/Enable, Default, Theme"),
-            ("F5", "Refresh devices & streams"),
-            ("F1 / Esc", "Toggle Help / Close window"),
-        ];
-        for (k, dsc) in shortcuts {
+        for (k, dsc) in &shortcuts {
             surf.draw_text(
                 text,
                 mx + s(18, scale),
                 cy + asc,
-                mx + s(164, scale),
+                mx + s(18, scale) + key_col_w,
                 k,
                 11.0,
                 scale,
@@ -3230,7 +3955,7 @@ pub fn render_main_dialog(
             );
             surf.draw_text(
                 text,
-                mx + s(170, scale),
+                mx + s(18, scale) + key_col_w + s(6, scale),
                 cy + asc,
                 mx + mw - s(16, scale),
                 dsc,
@@ -3241,14 +3966,15 @@ pub fn render_main_dialog(
             );
             cy += s(22, scale);
         }
-        let aok_w = s(84, scale);
+        let ok_lbl = tr_sound("OK");
+        let aok_w = s(84, scale).max(text.measure_width(&ok_lbl, 11.0, scale, FontRole::UiBold) + s(22, scale));
         let aok_h = s(28, scale);
         let aok = HitRect::new(mx + mw - s(18, scale) - aok_w, my + mh - s(16, scale) - aok_h, aok_w, aok_h);
         draw_pill_button(
             surf,
             text,
             aok,
-            "OK",
+            &ok_lbl,
             pal,
             scale,
             PillStyle::Primary,
@@ -3292,7 +4018,8 @@ pub fn render_props_dialog(
     surf.fill_rect(0, header_h - px1, w, px1, pal.border);
 
     let vis_tabs = ps.visible_tabs(dev);
-    let tabs_spec: Vec<(PropsTab, &str, i32)> = vis_tabs.iter().map(|&t| (t, t.title(), 88)).collect();
+    let tabs_spec: Vec<(PropsTab, Cow<'static, str>, i32)> =
+        vis_tabs.iter().map(|&t| (t, tr_sound(t.title()), 88)).collect();
     let active_tab = if vis_tabs.contains(&ps.tab) {
         ps.tab
     } else {
@@ -3327,12 +4054,17 @@ pub fn render_props_dialog(
     surf.fill_rect(0, fy, w, px1, pal.border);
 
     let btn_h = s(28, scale);
-    let btn_w = s(80, scale);
+    let ok_lbl = tr_sound("OK");
+    let cancel_lbl = tr_sound("Cancel");
+    let apply_lbl = tr_sound("Apply");
+    let ok_w = s(80, scale).max(text.measure_width(&ok_lbl, 11.0, scale, FontRole::UiBold) + s(20, scale));
+    let cancel_w = s(80, scale).max(text.measure_width(&cancel_lbl, 11.0, scale, FontRole::UiRegular) + s(20, scale));
+    let apply_w = s(80, scale).max(text.measure_width(&apply_lbl, 11.0, scale, FontRole::UiRegular) + s(20, scale));
     let btn_gap = s(8, scale);
     let btn_y = fy + (footer_h - btn_h) / 2;
-    let apply_r = HitRect::new(w - s(16, scale) - btn_w, btn_y, btn_w, btn_h);
-    let cancel_r = HitRect::new(apply_r.x - btn_gap - btn_w, btn_y, btn_w, btn_h);
-    let ok_r = HitRect::new(cancel_r.x - btn_gap - btn_w, btn_y, btn_w, btn_h);
+    let apply_r = HitRect::new(w - s(16, scale) - apply_w, btn_y, apply_w, btn_h);
+    let cancel_r = HitRect::new(apply_r.x - btn_gap - cancel_w, btn_y, cancel_w, btn_h);
+    let ok_r = HitRect::new(cancel_r.x - btn_gap - ok_w, btn_y, ok_w, btn_h);
 
     let ix = s(16, scale);
     let iy = header_h + s(16, scale);
@@ -3349,8 +4081,7 @@ pub fn render_props_dialog(
             let mut cy = iy;
             // Device identity card
             let id_h = s(58, scale);
-            fill_rounded_rect(surf, ix, cy, iw, id_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, id_h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, id_h), pal.card, pal.border, px1, pal, scale);
             let isz = s(32, scale) as u32;
             let icon_name = dev.map(pa::Device::icon).unwrap_or("speakers");
             let status = dev.map(pa::Device::status).unwrap_or("");
@@ -3362,7 +4093,8 @@ pub fn render_props_dialog(
                 iw - s(72, scale),
                 s(28, scale),
             );
-            draw_line_edit(surf, text, name_r, &ps.title, pal, scale, true, enabled, false, false);
+            let shown_title = tr_sound(&ps.title);
+            draw_line_edit(surf, text, name_r, &shown_title, pal, scale, true, enabled, false, false);
             cy += id_h + s(12, scale);
 
             // Controller Information card
@@ -3382,22 +4114,23 @@ pub fn render_props_dialog(
                     }
                 }
             }
-            let c1_h = s(76, scale) + if vendor_lines.len() >= 2 { s(14, scale) } else { 0 };
-            fill_rounded_rect(surf, ix, cy, iw, c1_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, c1_h, s(8, scale), px1, pal.border);
+            let c1_h = s(80, scale) + if vendor_lines.len() >= 2 { s(14, scale) } else { 0 };
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, c1_h), pal.card, pal.border, px1, pal, scale);
             let gx = ix + s(14, scale);
-            let mut gy = cy + s(10, scale);
-            let (asc_b, _, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
-            surf.draw_text(text, gx, gy + asc_b, ix + iw - s(14, scale), "Controller Information", 10.5, scale, FontRole::UiBold, pal.text_muted);
-            gy += s(20, scale);
+            let mut gy = cy + s(11, scale);
+            let ctrl_hdr = tr_sound("Controller Information");
+            draw_section_header(surf, text, gx, gy, iw - s(28, scale), &ctrl_hdr, pal, scale);
+            gy += s(22, scale);
 
-            let dm_btn = HitRect::new(ix + iw - s(14, scale) - s(86, scale), gy, s(86, scale), s(26, scale));
+            let dm_lbl = tr_sound("Properties");
+            let dm_w = s(86, scale).max(text.measure_width(&dm_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
+            let dm_btn = HitRect::new(ix + iw - s(14, scale) - dm_w, gy, dm_w, s(26, scale));
             let dm_en = enabled && card.and_then(|c| c.sysfs_path.as_ref()).is_some() && devmgr_available;
             draw_pill_button(
                 surf,
                 text,
                 dm_btn,
-                "Properties",
+                &dm_lbl,
                 pal,
                 scale,
                 PillStyle::Secondary,
@@ -3438,22 +4171,24 @@ pub fn render_props_dialog(
             cy += c1_h + s(12, scale);
 
             // Jack Information card
-            let c2_h = s(96, scale);
-            fill_rounded_rect(surf, ix, cy, iw, c2_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, c2_h, s(8, scale), px1, pal.border);
-            surf.draw_text(text, gx, cy + s(10, scale) + asc_b, ix + iw - s(14, scale), "Jack Information", 10.5, scale, FontRole::UiBold, pal.text_muted);
-            let j_r = HitRect::new(gx, cy + s(28, scale), iw - s(28, scale), s(56, scale));
-            fill_rounded_rect(surf, j_r.x, j_r.y, j_r.w, j_r.h, s(6, scale), pal.surface_alt);
-            stroke_rounded_rect(surf, j_r.x, j_r.y, j_r.w, j_r.h, s(6, scale), px1, pal.border);
+            let c2_h = s(98, scale);
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, c2_h), pal.card, pal.border, px1, pal, scale);
+            let jack_hdr = tr_sound("Jack Information");
+            draw_section_header(surf, text, gx, cy + s(10, scale), iw - s(28, scale), &jack_hdr, pal, scale);
+            let j_r = HitRect::new(gx, cy + s(32, scale), iw - s(28, scale), s(54, scale));
+            let j_rad = pal.radius(pal.tok.r_input, j_r.w, j_r.h, scale);
+            fill_box(surf, j_r.x, j_r.y, j_r.w, j_r.h, j_rad, pal.surface_alt);
+            stroke_box(surf, j_r.x, j_r.y, j_r.w, j_r.h, j_rad, px1, pal.border);
             let mut jy = j_r.y + s(6, scale);
             let ports = dev.map(|d| d.ports.as_slice()).unwrap_or(&[]);
             if ports.is_empty() {
+                let no_jack = tr_sound("No jack information");
                 surf.draw_text(
                     text,
                     j_r.x + s(8, scale),
                     jy + asc,
                     j_r.x + j_r.w - s(8, scale),
-                    "No jack information",
+                    &no_jack,
                     11.0,
                     scale,
                     FontRole::UiRegular,
@@ -3461,7 +4196,8 @@ pub fn render_props_dialog(
                 );
             } else {
                 for p in ports.iter().take(3) {
-                    let mut line = format!("{} ({})", p.description, pa::avail_label(&p.availability));
+                    let av_tr = tr_sound(pa::avail_label(&p.availability));
+                    let mut line = format!("{} ({av_tr})", p.description);
                     if let Some(ref prod) = p.product_name {
                         if !prod.is_empty() {
                             line.push_str(": ");
@@ -3486,7 +4222,15 @@ pub fn render_props_dialog(
             cy += c2_h + s(12, scale);
 
             // Connector / Profile / Device usage dropdowns
-            let lbl_w = s(92, scale);
+            let conn_lbl = tr_sound("Connector:");
+            let prof_lbl_t = tr_sound("Profile:");
+            let usage_lbl_t = tr_sound("Device usage:");
+            let max_lbl_w = [&conn_lbl, &prof_lbl_t, &usage_lbl_t]
+                .iter()
+                .map(|l| text.measure_width(l, 11.5, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let lbl_w = s(92, scale).max(max_lbl_w + s(12, scale));
             let combo_x = ix + lbl_w;
             let combo_w = (iw - lbl_w).max(80);
             let combo_h = s(28, scale);
@@ -3500,7 +4244,7 @@ pub fn render_props_dialog(
                     ix,
                     cy + (combo_h + asc - desc) / 2,
                     combo_x - s(6, scale),
-                    "Connector:",
+                    &conn_lbl,
                     11.5,
                     scale,
                     FontRole::UiRegular,
@@ -3512,7 +4256,7 @@ pub fn render_props_dialog(
                     .find(|p| p.name == ps.selected_port)
                     .map(|p| {
                         if p.availability == "not available" {
-                            format!("{} (unplugged)", p.description)
+                            format!("{} ({})", p.description, tr_sound("unplugged"))
                         } else {
                             p.description.clone()
                         }
@@ -3540,7 +4284,7 @@ pub fn render_props_dialog(
                     ix,
                     cy + (combo_h + asc - desc) / 2,
                     combo_x - s(6, scale),
-                    "Profile:",
+                    &prof_lbl_t,
                     11.5,
                     scale,
                     FontRole::UiRegular,
@@ -3570,23 +4314,23 @@ pub fn render_props_dialog(
                     ix,
                     cy + (combo_h + asc - desc) / 2,
                     combo_x - s(6, scale),
-                    "Device usage:",
+                    &usage_lbl_t,
                     11.5,
                     scale,
                     FontRole::UiRegular,
                     if enabled { pal.text_muted } else { pal.text_disabled },
                 );
-                let usage_lbl = if ps.usage_enabled {
+                let usage_lbl = tr_sound(if ps.usage_enabled {
                     "Use this device (enable)"
                 } else {
                     "Don't use this device (disable)"
-                };
+                });
                 let ur = HitRect::new(combo_x, cy, combo_w, combo_h);
                 draw_combobox(
                     surf,
                     text,
                     ur,
-                    usage_lbl,
+                    &usage_lbl,
                     pal,
                     scale,
                     enabled,
@@ -3600,27 +4344,17 @@ pub fn render_props_dialog(
         PropsTab::Levels => {
             let mut cy = iy;
             let card_h = s(94, scale);
-            fill_rounded_rect(surf, ix, cy, iw, card_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, card_h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, card_h), pal.card, pal.border, px1, pal, scale);
 
             let gx = ix + s(16, scale);
             let gw = iw - s(32, scale);
-            let (asc_t, _, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
-            surf.draw_text(
-                text,
-                gx,
-                cy + s(14, scale) + asc_t,
-                gx + gw,
-                &ps.title,
-                12.5,
-                scale,
-                FontRole::UiBold,
-                if enabled { pal.text } else { pal.text_disabled },
-            );
+            let levels_hdr = tr_sound(&ps.title);
+            draw_section_header(surf, text, gx, cy + s(12, scale), gw, &levels_hdr, pal, scale);
 
             let ctrl_y = cy + s(44, scale);
             let ctrl_h = s(28, scale);
-            let bal_w = s(90, scale);
+            let bal_lbl = tr_sound("Balance...");
+            let bal_w = s(90, scale).max(text.measure_width(&bal_lbl, 11.0, scale, FontRole::UiRegular) + s(18, scale));
             let mute_w = s(32, scale);
             let val_w = s(46, scale);
             let gap = s(8, scale);
@@ -3659,13 +4393,14 @@ pub fn render_props_dialog(
 
             // Mute pill button
             let m_hov = state_eq(ps.hover_hit, PropsHit::MuteBtn) && enabled;
-            fill_rounded_rect(
+            let mute_rx = pal.radius(8, mute_r.w, mute_r.h, scale);
+            fill_box(
                 surf,
                 mute_r.x,
                 mute_r.y,
                 mute_r.w,
                 mute_r.h,
-                s(6, scale),
+                mute_rx,
                 if !enabled {
                     pal.surface_alt
                 } else if ps.muted {
@@ -3676,13 +4411,13 @@ pub fn render_props_dialog(
                     pal.pill_bg
                 },
             );
-            stroke_rounded_rect(
+            stroke_box(
                 surf,
                 mute_r.x,
                 mute_r.y,
                 mute_r.w,
                 mute_r.h,
-                s(6, scale),
+                mute_rx,
                 px1,
                 if ps.muted && enabled { pal.danger_border } else { pal.border },
             );
@@ -3710,7 +4445,7 @@ pub fn render_props_dialog(
                 surf,
                 text,
                 bal_r,
-                "Balance...",
+                &bal_lbl,
                 pal,
                 scale,
                 PillStyle::Secondary,
@@ -3725,35 +4460,26 @@ pub fn render_props_dialog(
                 if let Some(d) = dev {
                     let nch = d.channels.len();
                     let row_step = s(28, scale);
-                    let gb_h = s(36, scale) + (nch as i32) * row_step + s(10, scale);
-                    fill_rounded_rect(surf, ix, cy, iw, gb_h, s(8, scale), pal.card);
-                    stroke_rounded_rect(surf, ix, cy, iw, gb_h, s(8, scale), px1, pal.border);
-                    let (asc_b, _, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
-                    surf.draw_text(
-                        text,
-                        gx,
-                        cy + s(12, scale) + asc_b,
-                        gx + gw,
-                        "Channel Balance",
-                        10.5,
-                        scale,
-                        FontRole::UiBold,
-                        pal.text_muted,
-                    );
-                    let mut by = cy + s(34, scale);
+                    let gb_h = s(38, scale) + (nch as i32) * row_step + s(10, scale);
+                    draw_surface_card(surf, HitRect::new(ix, cy, iw, gb_h), pal.card, pal.border, px1, pal, scale);
+                    let ch_bal_hdr = tr_sound("Channel Balance");
+                    draw_section_header(surf, text, gx, cy + s(12, scale), gw, &ch_bal_hdr, pal, scale);
+                    let mut by = cy + s(36, scale);
                     let max_ch_w = d
                         .channels
                         .iter()
                         .map(|(cname, _)| {
                             let l = pa::channel_display_name(cname);
-                            text.measure_width(&l, 11.5, scale, FontRole::UiRegular)
+                            let lt = tr_sound(&l);
+                            text.measure_width(&lt, 11.5, scale, FontRole::UiRegular)
                         })
                         .max()
                         .unwrap_or(s(14, scale));
                     let ch_lbl_w = (max_ch_w + s(10, scale)).max(s(22, scale));
                     let ch_val_w = s(32, scale);
                     for (ci, (cname, _)) in d.channels.iter().enumerate() {
-                        let ch_txt = pa::channel_display_name(cname);
+                        let ch_raw = pa::channel_display_name(cname);
+                        let ch_txt = tr_sound(&ch_raw);
                         let rv = ps.real_levels.get(ci).copied().unwrap_or(0);
                         surf.draw_text(
                             text,
@@ -3808,21 +4534,19 @@ pub fn render_props_dialog(
 
         PropsTab::Advanced => {
             let mut cy = iy;
-            let gb_h = s(172, scale);
-            fill_rounded_rect(surf, ix, cy, iw, gb_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, gb_h, s(8, scale), px1, pal.border);
+            let gb_h = s(174, scale);
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, gb_h), pal.card, pal.border, px1, pal, scale);
             let gx = ix + s(16, scale);
             let gw = iw - s(32, scale);
             let mut gy = cy + s(14, scale);
-            let (asc_b, _, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
-            surf.draw_text(text, gx, gy + asc_b, gx + gw, "Default Format", 10.5, scale, FontRole::UiBold, pal.text_muted);
-            gy += s(22, scale);
+            draw_section_header(surf, text, gx, gy, gw, &tr_sound("Default Format"), pal, scale);
+            gy += s(24, scale);
             surf.draw_text(
                 text,
                 gx,
                 gy + asc,
                 gx + gw,
-                "The sample rate and bit depth used by the sound server:",
+                &tr_sound("The sample rate and bit depth used by the sound server:"),
                 11.5,
                 scale,
                 FontRole::UiRegular,
@@ -3832,18 +4556,20 @@ pub fn render_props_dialog(
             let show_test = dev.is_some_and(|d| d.direction == Direction::Playback);
             let test_en = enabled && dev.is_some_and(|d| !d.unplugged());
             let fmt_str = dev
-                .map(|d| pa::format_text(&d.spec))
-                .unwrap_or_else(|| "unknown".to_string());
-            let fmt_w = if show_test { gw - s(84, scale) - s(8, scale) } else { gw };
+                .map(|d| tr_format_text(&d.spec))
+                .unwrap_or_else(|| tr_sound("unknown").into_owned());
+            let test_adv_lbl = tr_sound("Test");
+            let test_adv_w = s(84, scale).max(text.measure_width(&test_adv_lbl, 11.0, scale, FontRole::UiBold) + s(18, scale));
+            let fmt_w = if show_test { gw - test_adv_w - s(8, scale) } else { gw };
             let fmt_r = HitRect::new(gx, gy, fmt_w, s(28, scale));
             draw_combobox(surf, text, fmt_r, &fmt_str, pal, scale, false, false);
             if show_test {
-                let tr = HitRect::new(gx + gw - s(84, scale), gy, s(84, scale), s(28, scale));
+                let tr = HitRect::new(gx + gw - test_adv_w, gy, test_adv_w, s(28, scale));
                 draw_pill_button(
                     surf,
                     text,
                     tr,
-                    "Test",
+                    &test_adv_lbl,
                     pal,
                     scale,
                     PillStyle::Primary,
@@ -3860,7 +4586,7 @@ pub fn render_props_dialog(
                 gx,
                 gy,
                 gw,
-                "PipeWire runs every device at the graph's active rate and chooses the format dynamically.",
+                &tr_sound("PipeWire runs every device at the graph's active rate and chooses the format dynamically."),
                 10.5,
                 scale,
                 if enabled { pal.text_muted } else { pal.text_disabled },
@@ -3868,15 +4594,15 @@ pub fn render_props_dialog(
             cy += gb_h + s(12, scale);
 
             let info_h = s(92, scale);
-            fill_rounded_rect(surf, ix, cy, iw, info_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, cy, iw, info_h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, HitRect::new(ix, cy, iw, info_h), pal.card, pal.border, px1, pal, scale);
+            let unk_tr = tr_sound("unknown");
             let dev_spec = dev
-                .map(|d| if d.spec.is_empty() { "unknown" } else { d.spec.as_str() })
-                .unwrap_or("unknown");
+                .map(|d| if d.spec.is_empty() { unk_tr.as_ref() } else { d.spec.as_str() })
+                .unwrap_or(unk_tr.as_ref());
             let srv_spec = snap
-                .map(|sn| if sn.spec.is_empty() { "unknown" } else { sn.spec.as_str() })
-                .unwrap_or("unknown");
-            let st_str = dev
+                .map(|sn| if sn.spec.is_empty() { unk_tr.as_ref() } else { sn.spec.as_str() })
+                .unwrap_or(unk_tr.as_ref());
+            let st_raw = dev
                 .map(|d| {
                     if d.state.is_empty() {
                         "unknown".to_string()
@@ -3885,9 +4611,14 @@ pub fn render_props_dialog(
                     }
                 })
                 .unwrap_or_else(|| "unknown".to_string());
-            let info = format!(
-                "Device format: {dev_spec}\nServer default: {srv_spec}\nStream state: {st_str}"
-            );
+            let st_tr = tr_sound(&st_raw);
+            let info = tr_tpl(
+                "Device format: {0}\nServer default: {1}\nStream state: {2}",
+                "Формат пристрою: {0}\nТиповий на сервері: {1}\nСтан потоку: {2}",
+            )
+            .replace("{0}", dev_spec)
+            .replace("{1}", srv_spec)
+            .replace("{2}", &st_tr);
             draw_wrapped(
                 surf,
                 text,
@@ -3903,8 +4634,7 @@ pub fn render_props_dialog(
 
         PropsTab::Listen => {
             let card_h = s(210, scale);
-            fill_rounded_rect(surf, ix, iy, iw, card_h, s(8, scale), pal.card);
-            stroke_rounded_rect(surf, ix, iy, iw, card_h, s(8, scale), px1, pal.border);
+            draw_surface_card(surf, HitRect::new(ix, iy, iw, card_h), pal.card, pal.border, px1, pal, scale);
 
             let gx = ix + s(16, scale);
             let gw = iw - s(32, scale);
@@ -3915,7 +4645,7 @@ pub fn render_props_dialog(
                 text,
                 gx,
                 cy,
-                "Listen to this device",
+                &tr_sound("Listen to this device"),
                 ps.listen_checked,
                 enabled,
                 state_eq(ps.hover_hit, PropsHit::ListenCheck),
@@ -3931,7 +4661,7 @@ pub fn render_props_dialog(
                 gx,
                 cy + asc,
                 gx + gw,
-                "Playback through this device:",
+                &tr_sound("Playback through this device:"),
                 11.5,
                 scale,
                 FontRole::UiRegular,
@@ -3940,12 +4670,12 @@ pub fn render_props_dialog(
             cy += lh + s(8, scale);
 
             let thr_lbl = if ps.through_sink.is_empty() {
-                "Default Playback Device".to_string()
+                tr_sound("Default Playback Device").into_owned()
             } else if let Some(sn) = snap {
                 sn.playback
                     .iter()
                     .find(|d| d.name == ps.through_sink)
-                    .map(|d| format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards)))
+                    .map(|d| format!("{} ({})", tr_sound(&d.title(&sn.cards)), d.controller(&sn.cards)))
                     .unwrap_or_else(|| ps.through_sink.clone())
             } else {
                 ps.through_sink.clone()
@@ -3971,7 +4701,7 @@ pub fn render_props_dialog(
                 gx,
                 cy,
                 gw,
-                "Routes this input through a playback device via a tagged loopback module that this dialog manages cleanly (foreign modules are never touched).",
+                &tr_sound("Routes this input through a playback device via a tagged loopback module that this dialog manages cleanly (foreign modules are never touched)."),
                 10.5,
                 scale,
                 if enabled { pal.text_muted } else { pal.text_disabled },
@@ -3992,7 +4722,7 @@ pub fn render_props_dialog(
         surf,
         text,
         ok_r,
-        "OK",
+        &ok_lbl,
         pal,
         scale,
         PillStyle::Primary,
@@ -4004,7 +4734,7 @@ pub fn render_props_dialog(
         surf,
         text,
         cancel_r,
-        "Cancel",
+        &cancel_lbl,
         pal,
         scale,
         PillStyle::Secondary,
@@ -4016,7 +4746,7 @@ pub fn render_props_dialog(
         surf,
         text,
         apply_r,
-        "Apply",
+        &apply_lbl,
         pal,
         scale,
         PillStyle::Secondary,

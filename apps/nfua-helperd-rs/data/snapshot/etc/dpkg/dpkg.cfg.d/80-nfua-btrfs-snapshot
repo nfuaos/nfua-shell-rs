@@ -1,0 +1,4 @@
+# NFUA OS: snapshot before a direct dpkg run (dpkg -i), and the record of what changed after it.
+# Inside apt both return at once (apt's own hooks do the work).
+pre-invoke "/usr/libexec/nfua/nfua-snapshot dpkg-pre"
+post-invoke "/usr/libexec/nfua/nfua-snapshot dpkg-post || true"

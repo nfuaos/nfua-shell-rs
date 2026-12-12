@@ -1,7 +1,9 @@
 # NFUA OS restore points: a restore the user scheduled runs here, early at the start, before the desktop and
-# most services. Runs only when a restore is pending (or was interrupted); then the computer restarts once
-# more. Kernel parameter nfua-restore.skip leaves it pending. Shipped disabled: the first scheduled restore
-# enables it (io.github.nfuaos.Restore1).
+# most services. Runs only when a restore is pending or was interrupted (also an instant restore whose swap a
+# power cut stopped: its journal is in the snapshot store); then the computer restarts once
+# more. Kernel parameter nfua-restore.skip leaves it pending. The boot menu's "restore it now" entry
+# (nfua.snapshot.mode=promote) makes the running snapshot the system the same way. Shipped disabled: the
+# first scheduled restore enables it (io.github.nfuaos.Restore1); btrfs installs have it on.
 [Unit]
 Description=Restore the system to a restore point (NFUA OS)
 DefaultDependencies=no
@@ -11,6 +13,10 @@ Before=sysinit.target shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=|/var/lib/nfua-restore/pending.json
 ConditionPathExists=|/var/lib/nfua-restore/running.json
+# The journal of a swap a power cut interrupted lives in the snapshot store, outside both roots.
+ConditionPathExists=|/.snapshots/.tx.json
+ConditionPathExists=|/var/lib/nfua-restore/snapshots/.tx.json
+ConditionKernelCommandLine=|nfua.snapshot.mode=promote
 
 [Service]
 Type=oneshot

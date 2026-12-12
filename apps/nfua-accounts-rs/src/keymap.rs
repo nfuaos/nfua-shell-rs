@@ -5,7 +5,7 @@
 //! XKB opt-in and the Ukrainian keysym decoder live in [`nfua_common_rs::xkb`]; this module
 //! only keeps the app's historical names so the call sites stay unchanged.
 
-pub use nfua_common_rs::xkb::{enable_xkb_text_input, is_xkb_keymap_change, keysym_to_char};
+pub use nfua_common_rs::xkb::{enable_xkb_text_input, keysym_to_char};
 
 /// Full multi-group core keymap (the shared [`nfua_common_rs::xkb::CoreKeymap`]).
 pub type TextKeymap = nfua_common_rs::xkb::CoreKeymap;
@@ -13,6 +13,7 @@ pub type TextKeymap = nfua_common_rs::xkb::CoreKeymap;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfua_common_rs::xkb::is_xkb_keymap_change;
 
     // Two keycodes (min 10), 4 columns: [us lower, us upper, ua lower, ua upper].
     fn us_ua() -> TextKeymap {

@@ -1,0 +1,11 @@
+# One instance per program with an app rule (the instance is the escaped path,
+# `systemd-escape --path /usr/bin/app`). PID 1 watches the file; nothing else stays running.
+[Unit]
+Description=NFUA Firewall: watch %f for updates
+
+[Path]
+PathChanged=%f
+Unit=nfua-fw-refresh.service
+
+[Install]
+WantedBy=paths.target

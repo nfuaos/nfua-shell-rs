@@ -1,0 +1,63 @@
+# One io.github.nfuaos.* system service, started by the system bus on the first call
+# (SystemdService=nfua-helperd@<name>.service in /usr/share/dbus-1/system-services/).
+# The helper exits after 60 s without requests; the next call starts it again.
+#
+# Used by: firewall, sysprop, devmgr, accounts, sharing, diskmgmt, hwsetup, gpu, chargelimit,
+# locale, memory. The package services (install, cleanup, restore) run maintainer scripts and
+# copy whole systems, so they use nfua-helperd-pkg@.service instead.
+#
+# No mount namespace on purpose (no ProtectSystem=, ProtectHome=, PrivateTmp=, ProtectKernel*=,
+# ProtectProc=): Device Manager unmounts a removed device and Disk Management edits /etc/fstab
+# for mounts the whole system must see, and the services write /etc, /boot (update-grub,
+# update-initramfs), /usr/lib/locale (locale-gen), /home (Accounts) and /sys. The limits below
+# need no namespace: a capability bounding set, a system call filter and no new privileges.
+
+[Unit]
+Description=NFUA OS system helper (%i)
+Documentation=man:nfua-helperd(8)
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/nfua/nfua-helperd --service %i
+# The bus starts it again on the next call; a crash answers that call with an error.
+Restart=no
+
+# Capabilities, each with what needs it:
+#   CAP_SYS_ADMIN        gpu: the NVIDIA driver takes clock and power locks only with it;
+#                        devmgr: unmount a removed device; sysprop: os-prober (update-grub) mounts
+#                        other systems, and kexec_load_disabled is a CAP_SYS_ADMIN sysctl
+#   CAP_NET_ADMIN        firewall: nftables, cgroup socket hooks, closing connections (sock_diag);
+#                        hwsetup: wireless country (nl80211)
+#   CAP_BPF, CAP_PERFMON firewall: App Guard loads and pins its programs (as nfua-firewall.service)
+#   CAP_SYS_PTRACE       memory: /proc/<pid>/environ of the running game; firewall: program identity
+#                        of other users' processes; all: caller details for polkit
+#   CAP_DAC_OVERRIDE,    accounts: copy a removed user's files into another home; firewall: identify
+#   CAP_DAC_READ_SEARCH  programs inside private homes; sharing: users' shared folders
+#   CAP_CHOWN, CAP_FOWNER, CAP_FSETID
+#                        accounts and sharing set owners; replaced state files keep theirs; shadow
+#                        tools create /etc/group and /etc/gshadow as root:shadow
+#   CAP_SETUID, CAP_SETGID
+#                        Samba tools (smbpasswd, pdbedit) set their ids and groups even as root
+#   CAP_AUDIT_WRITE      shadow tools (groupadd, gpasswd, chage) record changes in the audit log
+#   CAP_IPC_LOCK         LVM tools run by os-prober lock their memory while scanning
+# Not given: module loading, raw I/O, reboot/kexec, clock, mknod, raw sockets, MAC policy,
+# chroot, nice, resource limits. NVIDIA device nodes and modules come from the driver's own
+# udev rules at boot, never from this helper.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_IPC_LOCK
+AmbientCapabilities=
+# Every program runs as root already; a setuid bit can give it nothing more.
+NoNewPrivileges=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+# Netlink: nftables, ip, iw, sock_diag, udev. Inet: the tools' interface queries.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Not RestrictSUIDSGID=: shared folders keep their setgid bit, and copied files their modes.
+KeyringMode=private
+UMask=0022
+# No core files: the memory of a root helper can hold passwords (Samba, accounts).
+LimitCORE=0

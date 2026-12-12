@@ -3,6 +3,7 @@
 //! admin shield fallback). 1:1 with `nfua-accounts/pictures.py` + `icons.py`.
 
 use crate::palette::Palette;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect};
 use nfua_common_rs::paths::{self, XdgKind};
@@ -136,7 +137,7 @@ pub fn recent_pictures() -> Vec<PathBuf> {
             }
         })
         .collect();
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
     files.into_iter().take(3).map(|(p, _)| p).collect()
 }
 
@@ -225,7 +226,7 @@ pub fn prepare_into(
         .map_err(|e| format!("This file isn't a picture that can be used ({e})."))?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
-        return Err("This picture has zero dimensions.".to_string());
+        return Err(i18n::tr("This picture has zero dimensions.").to_string());
     }
     let side = w.min(h);
     let x0 = (w - side) / 2;
@@ -264,7 +265,7 @@ pub fn prepare_into(
     let final_sz = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
     if final_sz > AVATAR_MAX_BYTES {
         let _ = fs::remove_file(&dst);
-        return Err("The picture is still over 1 MB after scaling.".to_string());
+        return Err(i18n::tr("The picture is still over 1 MB after scaling.").to_string());
     }
 
     remember_in(&dst, out_recent_dir, 3);
@@ -296,19 +297,22 @@ pub fn pick_image_file(light: bool) -> Option<PathBuf> {
     let dir_str = start_dir.to_string_lossy().into_owned();
     let theme_arg = if light { "light" } else { "dark" };
 
+    let dlg_title = i18n::tr("Browse for more pictures");
+    let flt_imgs = format!("{}|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif", i18n::tr("Images"));
+    let flt_all = format!("{}|*", i18n::tr("All files"));
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Browse for more pictures",
+            dlg_title,
             "--dir",
             &dir_str,
             "--theme",
             theme_arg,
             "--filter",
-            "Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif",
+            &flt_imgs,
             "--filter",
-            "All files|*",
+            &flt_all,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -333,13 +337,16 @@ pub fn pick_image_file(light: bool) -> Option<PathBuf> {
     } else {
         format!("{dir_str}/")
     };
+    let z_title = format!("--title={dlg_title}");
+    let z_flt_imgs = format!("{} | *.png *.jpg *.jpeg *.webp *.bmp *.gif", i18n::tr("Images"));
+    let z_flt_all = format!("{} | *", i18n::tr("All files"));
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Browse for more pictures",
+            &z_title,
             &format!("--filename={with_slash}"),
-            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.bmp *.gif",
-            "--file-filter=All files | *",
+            &format!("--file-filter={z_flt_imgs}"),
+            &format!("--file-filter={z_flt_all}"),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -359,11 +366,12 @@ pub fn pick_image_file(light: bool) -> Option<PathBuf> {
         return None;
     }
 
+    let kd_flt = format!("*.png *.jpg *.jpeg *.webp *.bmp *.gif|{}", i18n::tr("Images"));
     if let Ok(out) = Command::new("kdialog")
         .args([
             "--getopenfilename",
             &dir_str,
-            "*.png *.jpg *.jpeg *.webp *.bmp *.gif|Images",
+            &kd_flt,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -552,6 +560,8 @@ fn blit_icon_circle(
 
 /// Draw a Code C circular user avatar: clipped user photo or crisp initial badge, optional
 /// accent ring, and optional bottom-right status dot with card cutout ring.
+pub type StatusDotColors = ((u8, u8, u8), (u8, u8, u8));
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_circular_avatar(
     surf: &mut ShmSurface,
@@ -565,7 +575,7 @@ pub fn draw_circular_avatar(
     scale: f32,
     disabled: bool,
     ring_color: Option<(u8, u8, u8)>,
-    status_dot: Option<((u8, u8, u8), (u8, u8, u8))>,
+    status_dot: Option<StatusDotColors>,
     prefer_initials: bool,
     pal: &Palette,
 ) {
@@ -1105,7 +1115,7 @@ mod tests {
             blit_icon_circle(&mut surf, &ok, x, y, size, false);
         }
         blit_icon_circle(&mut surf, &ok, 4, 4, 32, false);
-        assert!(surf.pixels().iter().any(|&b| b == 200));
+        assert!(surf.pixels().contains(&200));
     }
 }
 

@@ -4,6 +4,7 @@
 
 use crate::durations;
 use crate::engine::{self, DueEvent, Engine, FocusPhase, FocusRunState, Settings, APP, DISPLAY_NAME};
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -315,7 +316,7 @@ pub fn build_notify_argv(
         "4".into(),
         "--method".into(),
         "org.freedesktop.Notifications.Notify".into(),
-        DISPLAY_NAME.into(),
+        i18n::tr(DISPLAY_NAME).to_owned(),
         format!("uint32 {replaces}"),
         icon.into(),
         summary.into(),
@@ -331,7 +332,15 @@ pub fn build_event_notification(
     ev: &DueEvent,
     settings: &Settings,
 ) -> (String, String, Vec<(&'static str, String)>, u8, NoteKey) {
-    let snz_lbl = format!("Snooze {} min", settings.snooze_minutes);
+    let is_en = i18n::current_locale() == "en";
+    let snz_lbl = if is_en {
+        format!("Snooze {} min", settings.snooze_minutes)
+    } else {
+        format!("+{} {}", settings.snooze_minutes, durations::min_unit())
+    };
+    let stop_lbl = i18n::tr("Stop").to_owned();
+    let open_lbl = i18n::tr("Open").to_owned();
+    let restart_lbl = i18n::tr("Restart").to_owned();
     match ev {
         DueEvent::Timer {
             id,
@@ -340,20 +349,40 @@ pub fn build_event_notification(
             missed,
             total,
         } => {
-            let summary = format!("{label} is done");
-            let body = if *missed {
-                format!(
-                    "Ended at {} while Clock was not running.",
-                    engine::fmt_time_local(*at, false)
-                )
+            let disp_lbl: &str = if label == "Alarm (snoozed)" {
+                i18n::tr("Alarm (snoozed)")
             } else {
+                label.as_str()
+            };
+            let summary = if is_en {
+                format!("{disp_lbl} is done")
+            } else {
+                format!("{disp_lbl} — {}", i18n::tr("Done"))
+            };
+            let body = if *missed {
+                if is_en {
+                    format!(
+                        "Ended at {} while Clock was not running.",
+                        engine::fmt_time_local(*at, false)
+                    )
+                } else {
+                    format!(
+                        "{} {} ({})",
+                        i18n::tr("Ended"),
+                        engine::fmt_time_local(*at, false),
+                        i18n::tr(" (missed)").trim()
+                    )
+                }
+            } else if is_en {
                 format!("{} is up.", durations::human(*total))
+            } else {
+                format!("{} — {}", durations::human_display(*total), i18n::tr("Done"))
             };
             let actions = vec![
-                ("stop", "Stop".into()),
+                ("stop", stop_lbl),
                 ("snooze", snz_lbl),
-                ("restart", "Restart".into()),
-                ("default", "Open".into()),
+                ("restart", restart_lbl),
+                ("default", open_lbl),
             ];
             (summary, body, actions, 2, NoteKey::Timer(id.clone()))
         }
@@ -364,20 +393,43 @@ pub fn build_event_notification(
             missed,
             waiting,
         } => {
-            let summary = format!("{phase_name} is over");
-            let body = if *missed {
-                format!(
-                    "Ended at {} while Clock was not running. Next: {next_name}.",
-                    engine::fmt_time_local(*at, false)
-                )
+            let pn = i18n::tr_dyn(phase_name);
+            let nn = i18n::tr_dyn(next_name);
+            let summary = if is_en {
+                format!("{pn} is over")
             } else {
-                format!("Next: {next_name}.")
+                format!("{pn} — {}", i18n::tr("Ended"))
             };
-            let mut actions = vec![("stop", "Stop".into())];
+            let body = if *missed {
+                if is_en {
+                    format!(
+                        "Ended at {} while Clock was not running. Next: {nn}.",
+                        engine::fmt_time_local(*at, false)
+                    )
+                } else {
+                    format!(
+                        "{} {} ({}). {}: {nn}.",
+                        i18n::tr("Ended"),
+                        engine::fmt_time_local(*at, false),
+                        i18n::tr(" (missed)").trim(),
+                        i18n::tr("Next")
+                    )
+                }
+            } else if is_en {
+                format!("Next: {nn}.")
+            } else {
+                format!("{}: {nn}.", i18n::tr("Next"))
+            };
+            let mut actions = vec![("stop", stop_lbl)];
             if *waiting {
-                actions.push(("start", format!("Start {}", next_name.to_ascii_lowercase())));
+                let start_act = if is_en {
+                    format!("Start {}", nn.to_ascii_lowercase())
+                } else {
+                    format!("{} — {nn}", i18n::tr("Start"))
+                };
+                actions.push(("start", start_act));
             }
-            actions.push(("default", "Open".into()));
+            actions.push(("default", open_lbl));
             (summary, body, actions, 1, NoteKey::Focus)
         }
         DueEvent::Alarm {
@@ -387,17 +439,34 @@ pub fn build_event_notification(
             missed,
         } => {
             let t = engine::fmt_time_local(*at, false);
-            let body = if *missed {
-                format!("Alarm at {t} (missed while Clock was not running).")
+            let disp_lbl = if label == "Alarm" {
+                i18n::tr("Alarm").to_owned()
             } else {
-                format!("Alarm at {t}.")
+                label.clone()
+            };
+            let body = if is_en {
+                if *missed {
+                    format!("Alarm at {t} (missed while Clock was not running).")
+                } else {
+                    format!("Alarm at {t}.")
+                }
+            } else {
+                format!(
+                    "{} {t}{}",
+                    i18n::tr("Alarm"),
+                    if *missed {
+                        i18n::tr(" (missed)")
+                    } else {
+                        ""
+                    }
+                )
             };
             let actions = vec![
-                ("stop", "Stop".into()),
+                ("stop", stop_lbl),
                 ("snooze", snz_lbl),
-                ("default", "Open".into()),
+                ("default", open_lbl),
             ];
-            (label.clone(), body, actions, 2, NoteKey::Alarm(id.clone()))
+            (disp_lbl, body, actions, 2, NoteKey::Alarm(id.clone()))
         }
     }
 }
@@ -815,12 +884,7 @@ fn dnd_blocked_by_env() -> bool {
     if in_harness() || paths::in_test() || paths::in_automation() {
         return true;
     }
-    for (k, v) in env::vars_os() {
-        if !v.is_empty() && k.to_str().is_some_and(|ks| ks.starts_with("CLAUDE")) {
-            return true;
-        }
-    }
-    false
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 fn default_dnd_runner(argv: &[String]) -> bool {
@@ -967,6 +1031,7 @@ mod tests {
 
     #[test]
     fn test_notify_payload_timer_alarm_focus_actions() {
+        let _guard = crate::tests::test_locale_guard("en");
         let settings = Settings::default();
         let t0 = 1_800_000_000.0;
 
@@ -1087,9 +1152,11 @@ mod tests {
         env::set_var("NFUA_CLOCK_PLAYER", "/bin/sh -c sleep\\ 30\\ #");
         // Simpler: use `sleep` with a numeric sound name "30"
         env::set_var("NFUA_CLOCK_PLAYER", "sleep");
-        let mut settings = Settings::default();
-        settings.sound = "30".into();
-        settings.sound_repeat = 3;
+        let settings = Settings {
+            sound: "30".into(),
+            sound_repeat: 3,
+            ..Default::default()
+        };
 
         let player = SoundPlayer::new();
         player.start(&settings);
@@ -1132,10 +1199,12 @@ mod tests {
         let log: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let log_cl = Arc::clone(&log);
 
-        let mut settings = Settings::default();
-        settings.focus_minutes = 25;
-        settings.short_break_minutes = 5;
-        settings.focus_dnd = true;
+        let settings = Settings {
+            focus_minutes: 25,
+            short_break_minutes: 5,
+            focus_dnd: true,
+            ..Default::default()
+        };
 
         let mut eng = Engine::default();
         let mut now = 1_800_000_000.0;

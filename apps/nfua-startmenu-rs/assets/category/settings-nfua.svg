@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="gearM" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="coreY" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+  </defs>
+  <path fill-rule="evenodd" d="M52.30,27.46 L59.19,27.89 L59.19,36.11 L52.30,36.54 L49.56,43.14 L54.13,48.32 L48.32,54.13 L43.14,49.56 L36.54,52.30 L36.11,59.19 L27.89,59.19 L27.46,52.30 L20.86,49.56 L15.68,54.13 L9.87,48.32 L14.44,43.14 L11.70,36.54 L4.81,36.11 L4.81,27.89 L11.70,27.46 L14.44,20.86 L9.87,15.68 L15.68,9.87 L20.86,14.44 L27.46,11.70 L27.89,4.81 L36.11,4.81 L36.54,11.70 L43.14,14.44 L48.32,9.87 L54.13,15.68 L49.56,20.86 Z M32,20.5 A11.5,11.5 0 1,0 32,43.5 A11.5,11.5 0 1,0 32,20.5 Z" fill="url(#gearM)" stroke="#082f49" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="16.2" fill="none" stroke="#e0f2fe" stroke-opacity="0.45" stroke-width="1.2"/>
+  <circle cx="32" cy="32" r="6.5" fill="url(#coreY)" stroke="#713f12" stroke-width="1.5"/>
+</svg>

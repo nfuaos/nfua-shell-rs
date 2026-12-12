@@ -1,0 +1,17 @@
+[Unit]
+Description=Rebuild the lean NFUA OS start-up image after a fallback start
+DefaultDependencies=no
+After=local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionKernelCommandLine=nfua.boot=full
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/nfua/nfua-bootctl heal
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

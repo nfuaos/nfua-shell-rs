@@ -55,14 +55,19 @@ impl Ctx {
             .cloned()
             .unwrap_or_else(|| "/proc".to_string());
 
+        let home = home.map(|h| guard::normpath(&h));
+        let mut protect = Vec::new();
+        if let Some(ref h) = home {
+            protect.push(format!("{h}/.config"));
+        }
         Self {
             uid,
-            home: home.map(|h| guard::normpath(&h)),
+            home,
             root: guard::normpath(&root),
             proc,
             fixed_now: None,
             env: env_map,
-            protect: Vec::new(),
+            protect,
             runner: Arc::new(default_run),
         }
     }
@@ -91,11 +96,22 @@ impl Ctx {
         }
     }
 
-    /// Resolve XDG base directory strictly under `self.home` (untrusted paths fall back to default).
+    /// Resolve XDG base directory strictly under `self.home` (untrusted or overlapping paths fall back to default).
     pub fn xdg(&self, var: &str, default_rel: &str) -> String {
         let home = self.home.as_deref().unwrap_or("/tmp");
         if let Some(v) = self.env.get(var) {
             if !v.is_empty() && guard::normal(v) && guard::inside(v, home) && v != home {
+                if matches!(var, "XDG_CACHE_HOME" | "XDG_STATE_HOME") {
+                    let dot_config = format!("{home}/.config");
+                    let dot_share = format!("{home}/.local/share");
+                    let overlaps = guard::inside(v, &dot_config)
+                        || guard::inside(&dot_config, v)
+                        || guard::inside(v, &dot_share)
+                        || guard::inside(&dot_share, v);
+                    if overlaps {
+                        return format!("{home}/{default_rel}");
+                    }
+                }
                 return v.clone();
             }
         }
@@ -128,11 +144,24 @@ impl Ctx {
     }
 
     pub fn fence(&self, roots: &[String], system: bool) -> Result<Fence, Refused> {
-        Fence::new(
+        if !system && self.home.is_none() {
+            return Err(Refused("home folder is unknown".to_string()));
+        }
+        let mut protect = self.protect.clone();
+        if !system {
+            if let Some(ref home) = self.home {
+                let cfg = format!("{home}/.config");
+                if !protect.iter().any(|p| p == &cfg) {
+                    protect.push(cfg);
+                }
+            }
+        }
+        Fence::new_with_proc(
             roots,
             if system { None } else { self.home.as_deref() },
-            &self.protect,
+            &protect,
             &self.root,
+            Some(&self.proc),
         )
     }
 

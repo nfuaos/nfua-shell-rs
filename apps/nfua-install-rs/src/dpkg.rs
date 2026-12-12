@@ -360,6 +360,10 @@ pub fn apt_last_checked() -> Option<u64> {
         if matches!(s.as_ref(), "lock" | "partial" | "auxfiles") || s.starts_with('.') {
             continue;
         }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -879,7 +883,7 @@ pub fn scan_flatpak_state() -> (bool, bool, Vec<FlatpakApp>) {
             });
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     (available, has_flathub, apps)
 }
 

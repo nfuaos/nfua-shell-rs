@@ -252,19 +252,46 @@ impl RestoreClient {
         self.job("Delete", req, on_progress)
     }
 
-    pub fn restore<F>(
+    /// `now = true`: the helper makes the snapshot the system right away (btrfs, one restart);
+    /// otherwise the restore runs at the next start.
+    pub fn restore_when<F>(
         &self,
         pid: &str,
+        now: bool,
         on_progress: Option<F>,
     ) -> Result<Map<String, Value>, ServiceError>
     where
         F: FnMut(&str, f64, &str) + Send + 'static,
     {
-        let req = json!({
+        let mut req = json!({
             "id": pid,
             "token": names::new_token(),
         });
+        if now {
+            req["when"] = json!("now");
+        }
         self.job("Restore", req, on_progress)
+    }
+
+    /// The full record of a snapshot: whether the boot menu can start it, and what changed.
+    pub fn describe(&self, pid: &str) -> Result<Map<String, Value>, ServiceError> {
+        let p = self.proxy()?;
+        let payload = json!({ "id": pid }).to_string();
+        let s: String = p.call("Describe", &(payload.as_str(),)).map_err(map_zbus_error)?;
+        parse_json_obj(&s)
+    }
+
+    /// Start a snapshot once at the next start (`"current"` = back to the current system).
+    pub fn boot_once(&self, pid: &str) -> Result<Map<String, Value>, ServiceError> {
+        let p = self.proxy()?;
+        let payload = json!({ "id": pid, "token": names::new_token() }).to_string();
+        let s: String = p.call("BootOnce", &(payload.as_str(),)).map_err(map_zbus_error)?;
+        parse_json_obj(&s)
+    }
+
+    /// The helper can restore a btrfs snapshot at once (one restart instead of two).
+    pub fn instant_restore(&self) -> bool {
+        self.get_info().is_ok_and(|i| instant_from_info(&i))
     }
 
     fn job<F>(
@@ -362,8 +389,26 @@ fn parse_json_obj(s: &str) -> Result<Map<String, Value>, ServiceError> {
         .ok_or_else(|| ServiceError::new("Failed", "helper response was not a JSON object"))
 }
 
+/// `GetInfo` says: btrfs engine and the `instant-restore` feature.
+pub fn instant_from_info(info: &Map<String, Value>) -> bool {
+    info.get("engine").and_then(Value::as_str) == Some("btrfs")
+        && info
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|f| f.iter().any(|x| x == "instant-restore"))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn instant_restore_is_feature_detected() {
+        let info = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(instant_from_info(&info(json!({"engine": "btrfs", "features": ["instant-restore", "boot-once"]}))));
+        assert!(!instant_from_info(&info(json!({"engine": "rsync", "features": ["instant-restore"]}))));
+        assert!(!instant_from_info(&info(json!({"engine": "btrfs", "version": "1.0"}))), "older helpers schedule as before");
+    }
+
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};

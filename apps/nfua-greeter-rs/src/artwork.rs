@@ -11,13 +11,18 @@
 
 use std::env;
 use std::f32::consts::PI;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
 use nfua_common_rs::shm_surface::{self, ShmSurface};
 
 const AVATAR_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const AVATAR_MAX_DIM: u32 = 4096;
+const AVATAR_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Compact RGB24 image buffer (3 bytes/pixel) for fast, low-RSS background layers.
 #[derive(Clone)]
@@ -27,16 +32,67 @@ pub struct RgbImage {
     pub data: Vec<u8>,
 }
 
+/// Stored wallpaper size for an output: native up to 3840x2160 (aspect kept when capping).
+pub fn wallpaper_target_size(screen_w: u32, screen_h: u32) -> (u32, u32) {
+    let (w, h) = (screen_w.max(320), screen_h.max(180));
+    let k = (3840.0 / w as f32).min(2160.0 / h as f32).min(1.0);
+    (((w as f32) * k).round() as u32, ((h as f32) * k).round() as u32)
+}
+
+/// 8x8 ordered-dither (Bayer) rank in `0..64` for pixel `(x, y)`.
+#[inline(always)]
+fn bayer8(x: u32, y: u32) -> u32 {
+    let a = x ^ y;
+    ((a & 1) << 5)
+        | ((y & 1) << 4)
+        | (((a >> 1) & 1) << 3)
+        | (((y >> 1) & 1) << 2)
+        | (((a >> 2) & 1) << 1)
+        | ((y >> 2) & 1)
+}
+
+/// Ordered-dither threshold in `(0, 1)` (mean 0.5) added before truncating to 8 bits.
+#[inline(always)]
+fn dither_f32(x: u32, y: u32) -> f32 {
+    (bayer8(x, y) as f32 + 0.5) * (1.0 / 64.0)
+}
+
 impl RgbImage {
     /// Solid-color RGB24 image (e.g. `plain_signin` `#0063b1`).
     pub fn solid(w: u32, h: u32, rgb: (u8, u8, u8)) -> Self {
         let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
-        for px in data.chunks_exact_mut(3) {
+        for px in data.as_chunks_mut::<3>().0 {
             px[0] = rgb.0;
             px[1] = rgb.1;
             px[2] = rgb.2;
         }
         Self { w, h, data }
+    }
+
+    /// True when the sampled average luminance indicates a bright Cozy Warm / Pastel backdrop.
+    pub fn is_light(&self) -> bool {
+        let w = self.w as usize;
+        let h = self.h as usize;
+        if w == 0 || h == 0 || self.data.len() < w * h * 3 {
+            return false;
+        }
+        let cols = w.min(16);
+        let rows = h.min(16);
+        let mut lum = 0.0f64;
+        let mut cnt = 0u32;
+        for ry in 0..rows {
+            let y = (ry * h) / rows;
+            for rx in 0..cols {
+                let x = (rx * w) / cols;
+                let off = (y * w + x) * 3;
+                let r = f64::from(self.data[off]) / 255.0;
+                let g = f64::from(self.data[off + 1]) / 255.0;
+                let b = f64::from(self.data[off + 2]) / 255.0;
+                lum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                cnt += 1;
+            }
+        }
+        cnt > 0 && (lum / f64::from(cnt)) >= 0.45
     }
 
     /// Exact 1:1 procedural default lock-screen picture from `lockui.py::default_picture`.
@@ -90,12 +146,29 @@ impl RgbImage {
         let inv_glow_rad = 1.0 / glow_rad.max(1.0);
         let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
 
-        for y in 0..h {
+        // Rows are independent: split them over a few threads so a native 4K picture stays cheap.
+        let row_bytes = (w as usize) * 3;
+        if row_bytes == 0 || h == 0 {
+            return Self { w, h, data };
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(((h as usize) / 64).max(1));
+        let rows_per = (h as usize).div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ci, chunk) in data.chunks_mut(rows_per * row_bytes).enumerate() {
+                let beams: &[BeamPre; 6] = &beams;
+                scope.spawn(move || {
+        let y_begin = (ci * rows_per) as u32;
+        let y_end = y_begin + (chunk.len() / row_bytes) as u32;
+        for y in y_begin..y_end {
             let yf = y as f32 + 0.5;
             let dy_raw = yf - cy;
             let ly = -dy_raw * (1.0 / 0.55);
             let dy2 = dy_raw * dy_raw;
-            let row_off = (y as usize) * (w as usize) * 3;
+            let row_off = ((y - y_begin) as usize) * row_bytes;
             for x in 0..w {
                 let xf = x as f32 + 0.5;
                 // 1. Diagonal linear gradient (0,0) -> (w,h): #020b1f -> #03215a @0.55 -> #010a1c
@@ -116,7 +189,7 @@ impl RgbImage {
                 let lx = -dx;
                 if lx > -1.0 && dist < beam_rad {
                     let u = (dist * inv_beam_rad).clamp(0.0, 1.0);
-                    for bm in &beams {
+                    for bm in beams.iter() {
                         let d_lo = -lx * bm.s_lo + ly * bm.c_lo;
                         if d_lo <= -1.2 {
                             continue;
@@ -183,23 +256,28 @@ impl RgbImage {
                     b = b * inv_a + gb * a;
                 }
 
+                // 8x8 ordered dither: this navy ramp only spans ~20 8-bit levels across 3840 px,
+                // so plain truncation paints ~100 px wide vertical bands.
+                let d = dither_f32(x, y);
                 let idx = row_off + (x as usize) * 3;
-                data[idx] = r.clamp(0.0, 255.0) as u8;
-                data[idx + 1] = g.clamp(0.0, 255.0) as u8;
-                data[idx + 2] = b.clamp(0.0, 255.0) as u8;
+                chunk[idx] = (r + d).clamp(0.0, 255.0) as u8;
+                chunk[idx + 1] = (g + d).clamp(0.0, 255.0) as u8;
+                chunk[idx + 2] = (b + d).clamp(0.0, 255.0) as u8;
             }
         }
+                });
+            }
+        });
         Self { w, h, data }
     }
 
-    /// Load a wallpaper file, center-cropped to match `(screen_w, screen_h)` aspect ratio,
-    /// stored compactly at up to `max_w x max_h` to stay well under 12 MB RSS.
+    /// Load a wallpaper file once, center-cropped and resampled to the output's native size
+    /// (capped at 4K), so the lock view blits it 1:1 instead of upscaling a 720p copy.
     pub fn load_wallpaper(path: &Path, screen_w: u32, screen_h: u32) -> Option<Self> {
         let im = image::open(path).ok()?;
         let iw = im.width().max(1);
         let ih = im.height().max(1);
-        let target_w = screen_w.min(1280).max(320);
-        let target_h = screen_h.min(720).max(180);
+        let (target_w, target_h) = wallpaper_target_size(screen_w, screen_h);
 
         let scale = (target_w as f32 / iw as f32).max(target_h as f32 / ih as f32);
         let sw = ((iw as f32) * scale).round().max(target_w as f32) as u32;
@@ -264,11 +342,58 @@ impl RgbImage {
         }
     }
 
+    /// Box-filter (area average) downscale to `(nw, nh)`: every source pixel contributes, so thin
+    /// beam edges in a native 4K backdrop cannot alias away the way point-sampled bilinear does.
+    /// Falls back to bilinear when the target is not smaller than the source.
+    pub fn resize_area(&self, nw: u32, nh: u32) -> Self {
+        let nw = nw.max(1);
+        let nh = nh.max(1);
+        let (sw, sh) = (self.w as usize, self.h as usize);
+        if sw < nw as usize
+            || sh < nh as usize
+            || self.data.len() < sw * sh * 3
+            || (nw as usize == sw && nh as usize == sh)
+        {
+            return self.resize_bilinear(nw, nh);
+        }
+        let (nwu, nhu) = (nw as usize, nh as usize);
+        let mut out = vec![0u8; nwu * nhu * 3];
+        let mut col = vec![0u32; sw * 3];
+        for dy in 0..nhu {
+            let y0 = dy * sh / nhu;
+            let y1 = ((dy + 1) * sh / nhu).max(y0 + 1);
+            col.fill(0);
+            for sy in y0..y1 {
+                let row = &self.data[sy * sw * 3..(sy + 1) * sw * 3];
+                for (c, &v) in col.iter_mut().zip(row) {
+                    *c += v as u32;
+                }
+            }
+            let rows = (y1 - y0) as u32;
+            for dx in 0..nwu {
+                let x0 = dx * sw / nwu;
+                let x1 = ((dx + 1) * sw / nwu).max(x0 + 1);
+                let n = rows * (x1 - x0) as u32;
+                let mut acc = [0u32; 3];
+                for sx in x0..x1 {
+                    acc[0] += col[sx * 3];
+                    acc[1] += col[sx * 3 + 1];
+                    acc[2] += col[sx * 3 + 2];
+                }
+                let o = (dy * nwu + dx) * 3;
+                out[o] = ((acc[0] + n / 2) / n) as u8;
+                out[o + 1] = ((acc[1] + n / 2) / n) as u8;
+                out[o + 2] = ((acc[2] + n / 2) / n) as u8;
+            }
+        }
+        Self { w: nw, h: nh, data: out }
+    }
+
     /// Exact 1:1 acrylic blur from `lockui.py::acrylic` (compact blur + `(0,0,0,56)` scrim).
     pub fn acrylic_blur(&self, screen_w: u32, screen_h: u32, radius_phys: f32) -> Self {
         let bw = (screen_w / 16).clamp(64, 240);
         let bh = (screen_h / 16).clamp(36, 135);
-        let mut img = self.resize_bilinear(bw, bh);
+        let mut img = self.resize_area(bw, bh);
         // 3-pass separable box blur matches Gaussian sigma cleanly in < 0.4 ms
         let r = ((radius_phys / 16.0) * 0.68).round().clamp(2.0, 14.0) as i32;
         let mut tmp = vec![0u8; img.data.len()];
@@ -340,21 +465,30 @@ impl RgbImage {
 
             let row0 = &self.data[y0 * sw * 3..(y0 + 1) * sw * 3];
             let row1 = &self.data[y1 * sw * 3..(y1 + 1) * sw * 3];
-            // Step 1: vertical lerp over ONLY `sw` pixels (fits in L1 cache!)
+            // Step 1: vertical lerp over ONLY `sw` pixels (fits in L1 cache!), keeping 8 fraction
+            // bits (max 255 * 256 = 65280 fits u16).
             for i in 0..(sw * 3) {
-                vrow[i] = ((row0[i] as u32 * inv_wy + row1[i] as u32 * wy + 128) >> 8) as u16;
+                vrow[i] = (row0[i] as u32 * inv_wy + row1[i] as u32 * wy) as u16;
             }
 
-            // Step 2: horizontal lerp directly into BGRA u32 pixels
+            // Step 2: horizontal lerp directly into BGRA u32 pixels. The result carries 16
+            // fraction bits; an 8x8 ordered dither (keyed to the screen position, so band seams
+            // and the curtain slide stay invisible) replaces rounding, so smooth ramps that were
+            // stretched from a small 8-bit source do not show 8-bit bands. At 1:1 the fraction
+            // is zero and the pixels pass through unchanged.
             let dst_row = &mut buf[(local_y as usize) * bw * 4..((local_y as usize) + 1) * bw * 4];
-            for (dst_px, &(i0, i1, wx)) in dst_row.chunks_exact_mut(4).zip(x_lut.iter()) {
+            let dy = (screen_y as u32) & 7;
+            for (x, (dst_px, &(i0, i1, wx))) in
+                dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_lut.iter()).enumerate()
+            {
                 let inv_wx = 256 - wx;
-                let r = (vrow[i0] as u32 * inv_wx + vrow[i1] as u32 * wx + 128) >> 8;
-                let g = (vrow[i0 + 1] as u32 * inv_wx + vrow[i1 + 1] as u32 * wx + 128) >> 8;
-                let b = (vrow[i0 + 2] as u32 * inv_wx + vrow[i1 + 2] as u32 * wx + 128) >> 8;
-                dst_px[0] = b as u8;
-                dst_px[1] = g as u8;
-                dst_px[2] = r as u8;
+                let t = bayer8(x as u32, dy) * 1024 + 512;
+                let r = (vrow[i0] as u32 * inv_wx + vrow[i1] as u32 * wx + t) >> 16;
+                let g = (vrow[i0 + 1] as u32 * inv_wx + vrow[i1 + 1] as u32 * wx + t) >> 16;
+                let b = (vrow[i0 + 2] as u32 * inv_wx + vrow[i1 + 2] as u32 * wx + t) >> 16;
+                dst_px[0] = b.min(255) as u8;
+                dst_px[1] = g.min(255) as u8;
+                dst_px[2] = r.min(255) as u8;
                 dst_px[3] = 255;
             }
         }
@@ -468,20 +602,45 @@ impl AvatarBitmap {
     /// center-cropped and anti-aliased inside a circle of diameter `size` pixels.
     pub fn load(path: &str, size: u32) -> Self {
         let size = size.max(16);
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        // (path, user supplied): a user's picture (`~/.face`, AccountsService icon) is opened
+        // with O_NOFOLLOW so a planted symlink can't make the greeter read another file.
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
         if !path.is_empty() {
-            candidates.push(PathBuf::from(path));
+            candidates.push((PathBuf::from(path), true));
         }
-        candidates.extend(default_avatar_candidates(size));
+        candidates.extend(default_avatar_candidates(size).into_iter().map(|p| (p, false)));
 
-        for cand in candidates {
-            let Ok(meta) = fs::metadata(&cand) else {
+        for (cand, user_supplied) in candidates {
+            let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+            if user_supplied {
+                flags |= libc::O_NOFOLLOW;
+            }
+            let Ok(file) = OpenOptions::new().read(true).custom_flags(flags).open(&cand) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
                 continue;
             };
             if !meta.is_file() || meta.len() == 0 || meta.len() > AVATAR_MAX_BYTES {
                 continue;
             }
-            if let Ok(im) = image::open(&cand) {
+            let mut buf = Vec::with_capacity(meta.len().min(AVATAR_MAX_BYTES) as usize);
+            if file.take(AVATAR_MAX_BYTES + 1).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if buf.is_empty() || (buf.len() as u64) > AVATAR_MAX_BYTES {
+                continue;
+            }
+            let Ok(reader) = ImageReader::new(Cursor::new(&buf)).with_guessed_format() else {
+                continue;
+            };
+            let mut reader = reader;
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(AVATAR_MAX_DIM);
+            limits.max_image_height = Some(AVATAR_MAX_DIM);
+            limits.max_alloc = Some(AVATAR_MAX_ALLOC);
+            reader.limits(limits);
+            if let Ok(im) = reader.decode() {
                 let iw = im.width().max(1);
                 let ih = im.height().max(1);
                 let scale = (size as f32 / iw as f32).max(size as f32 / ih as f32);
@@ -813,9 +972,17 @@ pub fn draw_aa_arc(
 }
 
 /// Power button glyph (exact 1:1 with `lockui.py::paint_power`: 300° arc + vertical top stem).
-pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+pub fn draw_power_glyph_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let w = (1.4 * scale).round().max(1.5);
-    draw_aa_arc(surf, cx, cy + 1.0 * scale, 8.0 * scale, w, 30.0, band_y, (255, 255, 255), opacity);
+    draw_aa_arc(surf, cx, cy + 1.0 * scale, 8.0 * scale, w, 30.0, band_y, col, opacity);
     draw_aa_line(
         surf,
         cx,
@@ -824,15 +991,27 @@ pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, ban
         cy - 1.0 * scale,
         w,
         band_y,
-        (255, 255, 255),
+        col,
         opacity,
     );
 }
 
+#[allow(dead_code)]
+pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+    draw_power_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
 /// Submit right arrow glyph `→` (exact 1:1 with `lockui.py::paint_field`).
-pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+pub fn draw_submit_arrow_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let w = (1.3 * scale).round().max(1.5);
-    let col = (255, 255, 255);
     draw_aa_line(surf, cx - 7.0 * scale, cy, cx + 7.0 * scale, cy, w, band_y, col, opacity);
     draw_aa_line(
         surf,
@@ -856,6 +1035,11 @@ pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, ba
         col,
         opacity,
     );
+}
+
+#[allow(dead_code)]
+pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+    draw_submit_arrow_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
 }
 
 /// Password reveal-eye glyph (inside right edge of password field).
@@ -904,16 +1088,16 @@ pub fn draw_reveal_eye(
 }
 
 /// Crisp Accessibility (Ease of Access) icon matching NFUA / desktop login aesthetic.
-pub fn draw_accessibility_glyph(
+pub fn draw_accessibility_glyph_col(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
     scale: f32,
     band_y: i32,
+    col: (u8, u8, u8),
     opacity: u8,
 ) {
     let w = (1.35 * scale).round().max(1.5);
-    let col = (255, 255, 255);
     // Outer ring
     draw_aa_arc(surf, cx, cy, 9.0 * scale, w, 0.0, band_y, col, opacity);
     // Head dot
@@ -966,8 +1150,8 @@ pub fn draw_accessibility_glyph(
     );
 }
 
-/// Crisp Session / Desktop chooser glyph (clean monitor with stand).
-pub fn draw_session_glyph(
+#[allow(dead_code)]
+pub fn draw_accessibility_glyph(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
@@ -975,12 +1159,50 @@ pub fn draw_session_glyph(
     band_y: i32,
     opacity: u8,
 ) {
+    draw_accessibility_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
+/// Crisp Globe glyph for the 111-Language Picker pill.
+pub fn draw_globe_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
+    let w = (1.25 * scale).round().max(1.3);
+    let r = 7.6 * scale;
+    draw_aa_arc(surf, cx, cy, r, w, 0.0, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.9, cy, cx + r * 0.9, cy, w * 0.85, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.72, cy - r * 0.45, cx + r * 0.72, cy - r * 0.45, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.72, cy + r * 0.45, cx + r * 0.72, cy + r * 0.45, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx, cy - r * 0.92, cx, cy + r * 0.92, w * 0.85, band_y, col, opacity);
+    // Meridian curve segments left/right
+    let mx = 3.6 * scale;
+    let ry = r * 0.88;
+    draw_aa_line(surf, cx - mx * 0.7, cy - ry * 0.7, cx - mx, cy, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx - mx, cy, cx - mx * 0.7, cy + ry * 0.7, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx + mx * 0.7, cy - ry * 0.7, cx + mx, cy, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx + mx, cy, cx + mx * 0.7, cy + ry * 0.7, w * 0.8, band_y, col, opacity);
+}
+
+/// Crisp Session / Desktop chooser glyph (clean monitor with stand).
+pub fn draw_session_glyph_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let t = (1.35 * scale).round().max(1.0) as i32;
     let rw = (18.0 * scale).round() as i32;
     let rh = (12.0 * scale).round() as i32;
     let rx = (cx - (rw as f32) * 0.5).round() as i32;
     let ry = (cy - 8.0 * scale).round() as i32 - band_y;
-    let col = (255, 255, 255);
     // Crisp rectangular monitor frame
     surf.blend_rect(rx, ry, rw, t, col, opacity);
     surf.blend_rect(rx, ry + rh - t, rw, t, col, opacity);
@@ -997,14 +1219,28 @@ pub fn draw_session_glyph(
     surf.blend_rect(cx.round() as i32 - base_w / 2, ry + rh + stem_h, base_w, t, col, opacity);
 }
 
+#[allow(dead_code)]
+pub fn draw_session_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    opacity: u8,
+) {
+    draw_session_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
 /// Ethernet network glyph (exact 1:1 with `lockui.py::paint_network`).
-pub fn draw_network_glyph(
+#[allow(clippy::too_many_arguments)]
+pub fn draw_network_glyph_col(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
     scale: f32,
     net_up: bool,
     band_y: i32,
+    col: (u8, u8, u8),
     opacity: u8,
 ) {
     let t = scale.round().max(1.0) as i32;
@@ -1012,7 +1248,6 @@ pub fn draw_network_glyph(
     let rh = (12.0 * scale).round() as i32;
     let rx = (cx - 9.0 * scale).round() as i32;
     let ry = (cy - 8.0 * scale).round() as i32 - band_y;
-    let col = (255, 255, 255);
     surf.blend_rect(rx, ry, rw, t, col, opacity);
     surf.blend_rect(rx, ry + rh - t, rw, t, col, opacity);
     surf.blend_rect(rx, ry, t, rh, col, opacity);
@@ -1031,6 +1266,96 @@ pub fn draw_network_glyph(
     }
 }
 
+#[allow(dead_code)]
+pub fn draw_network_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    net_up: bool,
+    band_y: i32,
+    opacity: u8,
+) {
+    draw_network_glyph_col(surf, cx, cy, scale, net_up, band_y, (255, 255, 255), opacity);
+}
+
 /// Ensure PI is referenced cleanly if needed in unit tests.
 #[allow(dead_code)]
 pub const TWO_PI: f32 = PI * 2.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Longest run of identical RGB pixels along row `y` between `x0..x1`.
+    fn longest_run(img: &RgbImage, y: u32, x0: u32, x1: u32) -> u32 {
+        let px = |x: u32| {
+            let o = ((y * img.w + x) * 3) as usize;
+            [img.data[o], img.data[o + 1], img.data[o + 2]]
+        };
+        let (mut best, mut run) = (1, 1);
+        for x in x0 + 1..x1 {
+            run = if px(x) == px(x - 1) { run + 1 } else { 1 };
+            best = best.max(run);
+        }
+        best
+    }
+
+    #[test]
+    fn native_default_picture_gradient_is_dithered_not_banded() {
+        let pic = RgbImage::default_picture(3840, 2160);
+        assert_eq!((pic.w, pic.h), (3840, 2160));
+        assert_eq!(pic.data.len(), 3840 * 2160 * 3);
+        // Beam-free, glow-free strip at the bottom right: the ramp changes < 1 level per ~100 px
+        // there, so without dither the runs of one colour are ~100 px long.
+        let run = longest_run(&pic, 2100, 3000, 3800);
+        assert!(run <= 16, "gradient banded: {run} identical pixels in a row");
+    }
+
+    #[test]
+    fn upscaled_ramp_is_dithered_and_one_to_one_blit_is_exact() {
+        // 2-pixel wide ramp 10 -> 11 stretched across 800 px must mix both levels, not step once.
+        let ramp = RgbImage { w: 2, h: 1, data: vec![10, 10, 10, 11, 11, 11] };
+        let mut surf = ShmSurface::new_offscreen(800, 1);
+        ramp.blit_band_bgra(&mut surf, 800, 1, 0, 1, 0, 1);
+        let row = surf.pixels_mut();
+        let mid: Vec<u8> = (200..600).map(|x| row[x * 4]).collect();
+        assert!(mid.contains(&10) && mid.contains(&11));
+        assert!(mid.windows(2).filter(|w| w[0] != w[1]).count() > 40, "no dither mixing");
+
+        // Native-size blit leaves every byte untouched.
+        let pic = RgbImage::default_picture(64, 36);
+        let mut surf = ShmSurface::new_offscreen(64, 36);
+        pic.blit_band_bgra(&mut surf, 64, 36, 0, 36, 0, 36);
+        let out = surf.pixels_mut();
+        for i in 0..64 * 36 {
+            assert_eq!([out[i * 4 + 2], out[i * 4 + 1], out[i * 4]], pic.data[i * 3..i * 3 + 3]);
+        }
+    }
+
+    #[test]
+    fn resize_area_averages_every_source_pixel() {
+        let mut img = RgbImage::solid(8, 8, (0, 0, 0));
+        // One bright pixel in a 4x4 block must survive point sampling's blind spots.
+        let o = (3 * 8 + 3) * 3;
+        img.data[o..o + 3].copy_from_slice(&[160, 160, 160]);
+        let small = img.resize_area(2, 2);
+        assert_eq!(small.data[0], 10);
+        assert_eq!(small.data[3], 0);
+    }
+
+    #[test]
+    #[ignore = "timing probe: cargo test --release -p nfua-greeter-rs time_native -- --ignored --nocapture"]
+    fn time_native_default_picture() {
+        let t = std::time::Instant::now();
+        let pic = RgbImage::default_picture(3840, 2160);
+        let t_pic = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = pic.acrylic_blur(3840, 2160, 120.0);
+        let t_acr = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = RgbImage::default_picture(384, 216);
+        let t_old = t.elapsed();
+        eprintln!("default_picture 3840x2160: {t_pic:?}, acrylic_blur: {t_acr:?}, old 384x216: {t_old:?}");
+    }
+}

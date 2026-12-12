@@ -9,10 +9,12 @@
 //! Iron Rule #1: Any NFUA 3x3 square-grid logo MUST ALWAYS use strict 90-degree sharp
 //! corners (`rx = 0`), regardless of `UiStyle::Modern`.
 
-use crate::config;
+use crate::config::{self, FileSig};
 use crate::shm_surface::ShmSurface;
 use crate::theme::{self, ThemeMode, ThemeTarget};
 use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// Built-in high-contrast dark palettes for NFUA OS Modern Design Code (Code C Shapes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,22 +72,115 @@ impl ModernPaletteId {
     }
 }
 
-/// Read the active `modern_palette` id from `theme.json` (default: `TitaniumNeon`).
-pub fn current_palette_id() -> ModernPaletteId {
-    let map = config::read(&theme::theme_file());
-    map.get("modern_palette")
+#[derive(Clone)]
+struct CachedThemeJson {
+    path: PathBuf,
+    sig: Option<FileSig>,
+    env_theme: Option<String>,
+    env_accent: Option<String>,
+    palette: ModernPaletteId,
+    overrides: serde_json::Map<String, Value>,
+    apps_tokens: ModernTokens,
+    shell_tokens: ModernTokens,
+}
+
+static THEME_JSON_CACHE: Mutex<Option<CachedThemeJson>> = Mutex::new(None);
+
+fn load_cached_theme_json() -> CachedThemeJson {
+    let path = theme::theme_file();
+    let sig = config::signature(&path);
+    let env_theme = std::env::var("NFUA_SHELL_THEME").ok().filter(|s| !s.is_empty());
+    let env_accent = std::env::var("NFUA_SHELL_ACCENT").ok().filter(|s| !s.is_empty());
+
+    if let Ok(guard) = THEME_JSON_CACHE.lock() {
+        if let Some(ref c) = *guard {
+            if c.path == path
+                && c.sig == sig
+                && c.env_theme == env_theme
+                && c.env_accent == env_accent
+            {
+                return c.clone();
+            }
+        }
+    }
+
+    let map = config::read(&path);
+    let mut apps_mode = map
+        .get("apps")
+        .and_then(Value::as_str)
+        .and_then(ThemeMode::from_str_opt)
+        .unwrap_or(ThemeMode::Dark);
+    let mut shell_mode = map
+        .get("shell")
+        .and_then(Value::as_str)
+        .and_then(ThemeMode::from_str_opt)
+        .unwrap_or(ThemeMode::Dark);
+    let mut accent = map
+        .get("accent")
+        .and_then(Value::as_str)
+        .and_then(theme::parse_hex)
+        .unwrap_or_else(|| theme::DEFAULT_ACCENT.to_string());
+
+    if let Some(ref pin) = env_theme {
+        let (a, s) = match pin.split_once(':') {
+            Some((a, s)) => (a, s),
+            None => (pin.as_str(), pin.as_str()),
+        };
+        apps_mode = ThemeMode::from_str_opt(a).unwrap_or(ThemeMode::Dark);
+        shell_mode = ThemeMode::from_str_opt(s).unwrap_or(ThemeMode::Dark);
+    }
+    if let Some(ref pin) = env_accent {
+        if let Some(valid) = theme::parse_hex(pin) {
+            accent = valid;
+        }
+    }
+
+    let palette = map
+        .get("modern_palette")
         .and_then(Value::as_str)
         .and_then(ModernPaletteId::from_str_opt)
-        .unwrap_or(ModernPaletteId::TitaniumNeon)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    let overrides = map
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut apps_tokens =
+        ModernTokens::for_palette(palette, apps_mode == ThemeMode::Light, &accent);
+    if !overrides.is_empty() {
+        apps_tokens.apply_overrides(&overrides);
+    }
+    let mut shell_tokens =
+        ModernTokens::for_palette(palette, shell_mode == ThemeMode::Light, &accent);
+    if !overrides.is_empty() {
+        shell_tokens.apply_overrides(&overrides);
+    }
+
+    let fresh = CachedThemeJson {
+        path,
+        sig,
+        env_theme,
+        env_accent,
+        palette,
+        overrides,
+        apps_tokens,
+        shell_tokens,
+    };
+    if let Ok(mut guard) = THEME_JSON_CACHE.lock() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+/// Read the active `modern_palette` id from `theme.json` (default: `TitaniumNeon`).
+pub fn current_palette_id() -> ModernPaletteId {
+    load_cached_theme_json().palette
 }
 
 /// Read custom per-slot `#rrggbb` color overrides (`modern_colors`) from `theme.json`.
 pub fn current_custom_colors() -> serde_json::Map<String, Value> {
-    let map = config::read(&theme::theme_file());
-    map.get("modern_colors")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+    load_cached_theme_json().overrides
 }
 
 /// Unified design tokens for **Code C — Soft Fluent**.
@@ -120,6 +215,63 @@ pub struct ModernTokens {
     pub r_tile: i32,
     pub r_pill: i32,
     pub accent_bar_w: i32,
+}
+
+fn min_contrast_on(fg: (u8, u8, u8), bgs: &[(u8, u8, u8)]) -> f64 {
+    bgs.iter()
+        .map(|&bg| theme::contrast_ratio_rgb(fg, bg))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn ensure_ink_on_surfaces(
+    fg: (u8, u8, u8),
+    bgs: &[(u8, u8, u8)],
+    is_light: bool,
+    min_ratio: f64,
+    anchor: Option<(u8, u8, u8)>,
+) -> (u8, u8, u8) {
+    if min_contrast_on(fg, bgs) >= min_ratio {
+        return fg;
+    }
+    if let Some(target) = anchor {
+        for step in 1..=20 {
+            let cand = mix_rgb(fg, target, step as f32 / 20.0);
+            if min_contrast_on(cand, bgs) >= min_ratio {
+                return cand;
+            }
+        }
+        if min_contrast_on(target, bgs) >= min_contrast_on(fg, bgs) {
+            return target;
+        }
+    }
+    let primary = if is_light { (16, 18, 24) } else { (248, 250, 255) };
+    for step in 1..=20 {
+        let cand = mix_rgb(fg, primary, step as f32 / 20.0);
+        if min_contrast_on(cand, bgs) >= min_ratio {
+            return cand;
+        }
+    }
+    if min_contrast_on(primary, bgs) >= min_ratio {
+        return primary;
+    }
+    let white = (255, 255, 255);
+    let black = (0, 0, 0);
+    let best_ext = if min_contrast_on(white, bgs) >= min_contrast_on(black, bgs) {
+        white
+    } else {
+        black
+    };
+    if min_contrast_on(best_ext, bgs) >= min_ratio {
+        return best_ext;
+    }
+    (0u8..=255)
+        .map(|v| (v, v, v))
+        .max_by(|a, b| {
+            min_contrast_on(*a, bgs)
+                .partial_cmp(&min_contrast_on(*b, bgs))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(best_ext)
 }
 
 fn ensure_accent_on_surfaces(
@@ -249,45 +401,216 @@ impl ModernTokens {
     }
 
     /// Apply optional per-slot `#rrggbb` overrides (`modern_colors` map in `theme.json`).
+    ///
+    /// Enforces light/dark polarity so Light theme overrides (e.g. Warm Cream, Sakura Pastel)
+    /// apply cleanly in Light mode without bleeding onto per-app Dark mode (or vice versa),
+    /// auto-derives missing secondary surface/key slots (`key_num`, `key_op`, `card2`, `hover`,
+    /// `sidebar`, `border`, `border_strong`), and upholds WCAG contrast invariants.
     pub fn apply_overrides(&mut self, overrides: &serde_json::Map<String, Value>) {
-        let get = |k: &str| overrides.get(k).and_then(Value::as_str).and_then(theme::hex_to_rgb);
-        if !self.is_light {
-            if let Some(c) = get("canvas") { self.canvas = c; }
-            if let Some(c) = get("sidebar") { self.sidebar = c; }
-            if let Some(c) = get("card") { self.card = c; }
-            if let Some(c) = get("card2") { self.card2 = c; }
-            if let Some(c) = get("hover") { self.hover = c; }
-            if let Some(c) = get("border") { self.border = c; }
-            if let Some(c) = get("border_strong") { self.border_strong = c; }
-            if let Some(c) = get("text") { self.text = c; }
-            if let Some(c) = get("muted") { self.muted = c; }
-            if let Some(c) = get("key_num") { self.key_num = c; }
-            if let Some(c) = get("key_op") { self.key_op = c; }
+        if overrides.is_empty() {
+            return;
         }
-        if let Some(c) = get("success") { self.success = c; }
-        if let Some(c) = get("warning") { self.warning = c; }
-        if let Some(c) = get("danger") { self.danger = c; }
+        let get = |k: &str| {
+            overrides
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(theme::hex_to_rgb)
+        };
+        let is_light_rgb = |c: (u8, u8, u8)| theme::relative_luminance_rgb(c) >= 0.45;
+
+        let bg = get("canvas")
+            .or_else(|| get("card"))
+            .or_else(|| get("sidebar"));
+        let polarity_ok = bg
+            .map(is_light_rgb)
+            .is_none_or(|ov_light| ov_light == self.is_light);
+
+        if polarity_ok {
+            let ov_canvas = get("canvas").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_card = get("card").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_sidebar = get("sidebar").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_card2 = get("card2").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_hover = get("hover").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_key_num = get("key_num").filter(|&c| is_light_rgb(c) == self.is_light);
+            let ov_key_op = get("key_op").filter(|&c| is_light_rgb(c) == self.is_light);
+
+            if let Some(c) = ov_canvas {
+                self.canvas = c;
+            }
+            if let Some(c) = ov_card {
+                self.card = c;
+            }
+            if let Some(c) = get("text") {
+                self.text = c;
+            }
+            if let Some(c) = get("muted") {
+                self.muted = c;
+            }
+
+            let primary_surface_changed = ov_canvas.is_some() || ov_card.is_some();
+
+            if let Some(c) = ov_sidebar {
+                self.sidebar = c;
+            } else if primary_surface_changed {
+                self.sidebar = if self.is_light {
+                    mix_rgb(self.canvas, self.text, 0.04)
+                } else {
+                    mix_rgb(self.canvas, (0, 0, 0), 0.16)
+                };
+            }
+
+            if let Some(c) = ov_card2 {
+                self.card2 = c;
+            } else if primary_surface_changed {
+                self.card2 = if self.is_light {
+                    mix_rgb(self.card, self.canvas, 0.55)
+                } else {
+                    mix_rgb(self.card, (255, 255, 255), 0.06)
+                };
+            }
+
+            if let Some(c) = ov_hover {
+                self.hover = c;
+            } else if primary_surface_changed {
+                self.hover = if self.is_light {
+                    mix_rgb(self.canvas, self.text, 0.08)
+                } else {
+                    mix_rgb(self.card, (255, 255, 255), 0.12)
+                };
+            }
+
+            let border_ok = |c: (u8, u8, u8)| {
+                theme::contrast_ratio_rgb(c, self.card) >= 1.12
+                    && if self.is_light {
+                        theme::relative_luminance_rgb(c) >= 0.12
+                    } else {
+                        theme::relative_luminance_rgb(c) <= 0.35
+                    }
+            };
+            let ov_border = get("border").filter(|&c| border_ok(c));
+            let ov_border_strong = get("border_strong").filter(|&c| border_ok(c));
+            let rejected_border = overrides.contains_key("border") && ov_border.is_none();
+            if let Some(c) = ov_border {
+                self.border = c;
+            } else if primary_surface_changed || rejected_border {
+                self.border = if self.is_light {
+                    mix_rgb(self.canvas, self.text, 0.14)
+                } else {
+                    mix_rgb(self.card, self.text, 0.16)
+                };
+            }
+
+            let rejected_border_strong =
+                overrides.contains_key("border_strong") && ov_border_strong.is_none();
+            if let Some(c) = ov_border_strong {
+                self.border_strong = c;
+            } else if primary_surface_changed || rejected_border_strong {
+                self.border_strong = if self.is_light {
+                    mix_rgb(self.canvas, self.text, 0.26)
+                } else {
+                    mix_rgb(self.card, self.text, 0.28)
+                };
+            }
+
+            let rejected_key_num = overrides.contains_key("key_num") && ov_key_num.is_none();
+            if let Some(c) = ov_key_num {
+                self.key_num = c;
+            } else if primary_surface_changed || rejected_key_num {
+                self.key_num = if self.is_light {
+                    self.card
+                } else {
+                    mix_rgb(self.card, (255, 255, 255), 0.06)
+                };
+            }
+
+            let rejected_key_op = overrides.contains_key("key_op") && ov_key_op.is_none();
+            if let Some(c) = ov_key_op {
+                self.key_op = c;
+            } else if primary_surface_changed || rejected_key_op {
+                self.key_op = if self.is_light {
+                    mix_rgb(self.canvas, self.text, 0.05)
+                } else {
+                    mix_rgb(self.canvas, self.card, 0.65)
+                };
+            }
+        }
+
+        if let Some(c) = get("success") {
+            if polarity_ok || theme::contrast_ratio_rgb(c, self.card) >= 3.0 {
+                self.success = c;
+            }
+        }
+        if let Some(c) = get("warning") {
+            if polarity_ok || theme::contrast_ratio_rgb(c, self.card) >= 3.0 {
+                self.warning = c;
+            }
+        }
+        if let Some(c) = get("danger") {
+            if polarity_ok || theme::contrast_ratio_rgb(c, self.card) >= 3.0 {
+                self.danger = c;
+            }
+        }
+
+        self.text = ensure_ink_on_surfaces(
+            self.text,
+            &[self.card, self.canvas],
+            self.is_light,
+            4.5,
+            None,
+        );
+        if theme::contrast_ratio_rgb(self.text, self.key_num) < 4.5 {
+            self.key_num = self.card;
+        }
+        if theme::contrast_ratio_rgb(self.text, self.key_op) < 4.5 {
+            self.key_op = if theme::contrast_ratio_rgb(self.text, self.card2) >= 4.5 {
+                self.card2
+            } else {
+                self.card
+            };
+        }
+        self.text = ensure_ink_on_surfaces(
+            self.text,
+            &[self.card, self.canvas, self.key_num, self.key_op],
+            self.is_light,
+            4.5,
+            None,
+        );
+        self.muted = ensure_ink_on_surfaces(
+            self.muted,
+            &[self.card, self.canvas],
+            self.is_light,
+            3.2,
+            Some(self.text),
+        );
+
         self.accent = ensure_accent_on_surfaces(self.accent, self.card, self.canvas, 3.5);
         self.accent_ink = theme::contrast_ink(self.accent);
         self.accent_soft = mix_rgb(self.card, self.accent, if self.is_light { 0.14 } else { 0.24 });
-        self.text = theme::ensure_visible_on_bg(self.text, self.card, 4.5);
+
+        self.success = theme::ensure_visible_on_bg(self.success, self.card, 3.0);
+        self.warning = theme::ensure_visible_on_bg(self.warning, self.card, 3.0);
+        self.danger = theme::ensure_visible_on_bg(self.danger, self.card, 3.0);
     }
 
     /// Build tokens for an explicit light/dark flag and `#rrggbb` accent, automatically
     /// honouring the user's chosen `modern_palette` & `modern_colors` in `theme.json`.
     pub fn from_mode_accent(is_light: bool, accent_hex: &str) -> Self {
-        let mut tok = Self::for_palette(current_palette_id(), is_light, accent_hex);
-        let overrides = current_custom_colors();
-        if !overrides.is_empty() {
-            tok.apply_overrides(&overrides);
+        let st = load_cached_theme_json();
+        let mut tok = Self::for_palette(st.palette, is_light, accent_hex);
+        if !st.overrides.is_empty() {
+            tok.apply_overrides(&st.overrides);
         }
         tok
     }
 
-    /// Build Code C tokens from the current live `theme.json` for `target` (`Apps` or `Shell`).
+    /// Build Code C tokens from the current live `theme.json` for `target` (`Apps` or `Shell`),
+    /// cached by `theme.json` metadata signature (1 parse across mtime changes).
     pub fn current(target: ThemeTarget) -> Self {
-        let snap = theme::current_theme();
-        Self::from_mode_accent(snap.mode(target) == ThemeMode::Light, &snap.accent)
+        let st = load_cached_theme_json();
+        match target {
+            ThemeTarget::Apps => st.apps_tokens,
+            ThemeTarget::Shell => st.shell_tokens,
+        }
     }
 
     /// Scale a logical radius cleanly to physical pixels, clamped to half the rect's short side.
@@ -533,7 +856,7 @@ pub fn stroke_rounded_rect(
     }
 }
 
-/// Draw a Code C — Soft Fluent elevated card with subtle top specular hairline.
+/// Draw a Code C — Soft Fluent elevated card.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card(
     surf: &mut ShmSurface,
@@ -548,11 +871,6 @@ pub fn draw_card(
     let bw = (1.0 * scale).round().max(1.0) as i32;
     fill_rounded_rect(surf, x, y, w, h, r, tok.card);
     stroke_rounded_rect(surf, x, y, w, h, r, bw, tok.border);
-    // Crisp 1px top specular highlight inside dark C6 Titanium Neon cards
-    if !tok.is_light && w > r * 2 + 4 {
-        let spec = mix_rgb(tok.card, (255, 255, 255), 0.12);
-        surf.fill_rect(x + r, y + bw, w - r * 2, bw, spec);
-    }
 }
 
 /// Draw a Code C — Soft Fluent full-pill toggle switch.
@@ -595,7 +913,7 @@ mod tests {
 
     #[test]
     fn test_modern_tokens_code_c_soft_fluent() {
-        let dark = ModernTokens::from_mode_accent(false, "#3898ff");
+        let dark = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff");
         assert_eq!(dark.canvas, (0x06, 0x07, 0x09));
         assert_eq!(dark.card, (0x12, 0x15, 0x1c));
         assert_eq!(dark.border_strong, (0x4a, 0x57, 0x72));
@@ -605,10 +923,10 @@ mod tests {
         assert_eq!(dark.r_pill, 999);
 
         // Near-black accent auto-lifts on dark surfaces
-        let lifted = ModernTokens::from_mode_accent(false, "#0a0a0a");
+        let lifted = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0a0a0a");
         assert_eq!(lifted.accent, (76, 194, 255));
 
-        let light = ModernTokens::from_mode_accent(true, "#0078d7");
+        let light = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7");
         assert_eq!(light.canvas, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.card, (0xff, 0xff, 0xff));
 
@@ -889,5 +1207,159 @@ mod tests {
             let tidx = (ky * surf.width() as usize + tx) * 4;
             assert_eq!((b[tidx + 2], b[tidx + 1], b[tidx]), tok.border_strong);
         }
+    }
+
+    #[test]
+    fn test_apply_overrides_all_builtin_themes_polarity_and_wcag() {
+        use crate::themes_gallery::{all_themes, find_theme};
+
+        let px = |s: &ShmSurface, x: i32, y: i32| {
+            let i = ((y as usize) * (s.width() as usize) + x as usize) * 4;
+            let b = s.pixels();
+            (b[i + 2], b[i + 1], b[i])
+        };
+
+        for preset in all_themes() {
+            let full_map = preset.modern_colors_map();
+            assert!(full_map.contains_key("key_num"), "{} missing key_num", preset.id);
+            assert!(full_map.contains_key("key_op"), "{} missing key_op", preset.id);
+
+            let mut legacy_map = full_map.clone();
+            legacy_map.remove("key_num");
+            legacy_map.remove("key_op");
+
+            let native_light = !preset.dark_mode;
+            for (kind, map) in [("full", &full_map), ("legacy9", &legacy_map)] {
+                let mut tok =
+                    ModernTokens::for_palette(preset.modern_palette_id(), native_light, preset.accent_hex);
+                tok.apply_overrides(map);
+
+                assert_eq!(tok.canvas, preset.surface_bg, "{} {kind} canvas", preset.id);
+                assert_eq!(tok.card, preset.card_bg, "{} {kind} card", preset.id);
+                assert_eq!(tok.text, preset.text_fg, "{} {kind} text", preset.id);
+                assert!(
+                    theme::contrast_ratio_rgb(tok.text, tok.card) >= 4.5,
+                    "{} {kind} text/card",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.text, tok.canvas) >= 4.5,
+                    "{} {kind} text/canvas",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.text, tok.key_num) >= 4.5,
+                    "{} {kind} text/key_num",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.text, tok.key_op) >= 4.5,
+                    "{} {kind} text/key_op",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.muted, tok.card) >= 3.2,
+                    "{} {kind} muted/card",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.accent, tok.card) >= 3.5,
+                    "{} {kind} accent/card",
+                    preset.id
+                );
+                assert!(
+                    theme::contrast_ratio_rgb(tok.accent, tok.canvas) >= 3.5,
+                    "{} {kind} accent/canvas",
+                    preset.id
+                );
+
+                // Flip polarity (per-app Light/Dark toggle overriding theme.json) must NEVER hybridize!
+                let base_flipped =
+                    ModernTokens::for_palette(preset.modern_palette_id(), !native_light, preset.accent_hex);
+                let mut flipped = base_flipped;
+                flipped.apply_overrides(map);
+                assert_eq!(flipped.canvas, base_flipped.canvas, "{} flipped canvas", preset.id);
+                assert_eq!(flipped.card, base_flipped.card, "{} flipped card", preset.id);
+                assert_eq!(flipped.text, base_flipped.text, "{} flipped text", preset.id);
+                assert_eq!(flipped.key_num, base_flipped.key_num, "{} flipped key_num", preset.id);
+                assert_eq!(flipped.key_op, base_flipped.key_op, "{} flipped key_op", preset.id);
+            }
+        }
+
+        // Partial light override (only canvas + text, no key_num/key_op/card2) must auto-derive cleanly
+        let mut partial_light = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#c85a32");
+        let mut part = serde_json::Map::new();
+        part.insert("canvas".into(), serde_json::json!("#faf5eb"));
+        part.insert("card".into(), serde_json::json!("#fffdf8"));
+        part.insert("text".into(), serde_json::json!("#2c241e"));
+        part.insert("key_num".into(), serde_json::json!("#101218")); // opposite polarity must be rejected!
+        partial_light.apply_overrides(&part);
+        assert_eq!(partial_light.canvas, (0xfa, 0xf5, 0xeb));
+        assert_eq!(partial_light.key_num, partial_light.card);
+        assert!(theme::relative_luminance_rgb(partial_light.key_op) >= 0.45);
+        assert!(theme::contrast_ratio_rgb(partial_light.text, partial_light.key_num) >= 4.5);
+        assert!(theme::contrast_ratio_rgb(partial_light.text, partial_light.key_op) >= 4.5);
+
+        // Warm Cream Calculator scenario regression: Dark button polarity stays pure dark
+        let warm = find_theme("warm-cream").unwrap();
+        let warm_map = warm.modern_colors_map();
+        let mut dark_calc = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, warm.accent_hex);
+        dark_calc.apply_overrides(&warm_map);
+        assert!(theme::relative_luminance_rgb(dark_calc.card) < 0.2);
+        assert!(theme::relative_luminance_rgb(dark_calc.key_num) < 0.2);
+        assert!(theme::contrast_ratio_rgb(dark_calc.text, dark_calc.key_num) >= 12.0);
+
+        // 200% HiDPI draw_card must NOT emit a flat top grey specular shelf at y + bw
+        let tok_dark = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff");
+        let mut s = ShmSurface::new_offscreen(240, 120);
+        s.clear(tok_dark.canvas);
+        draw_card(&mut s, 10, 10, 220, 100, 2.0, &tok_dark);
+        let bw = 2;
+        assert_eq!(px(&s, 120, 10), tok_dark.border, "top edge is border");
+        assert_eq!(px(&s, 120, 10 + bw), tok_dark.card, "no top specular shelf inside dark card");
+        assert_eq!(px(&s, 120, 10 + bw + 2), tok_dark.card);
+
+        // Border contrast & polarity guard rejects invisible/wrong-polarity border overrides
+        let mut bad_dark = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff");
+        let mut bmap = serde_json::Map::new();
+        bmap.insert("border".into(), serde_json::json!("#ffffff")); // wrong polarity on dark
+        bmap.insert("border_strong".into(), serde_json::json!("#12151c")); // identical to card
+        bad_dark.apply_overrides(&bmap);
+        assert_ne!(bad_dark.border, (255, 255, 255));
+        assert_eq!(bad_dark.border, mix_rgb(bad_dark.card, bad_dark.text, 0.16));
+        assert_eq!(bad_dark.border_strong, mix_rgb(bad_dark.card, bad_dark.text, 0.28));
+
+        // ModernTokens::current reads cached theme.json across repeated calls and invalidates on write
+        let _env_guard = crate::theme::lock_theme_env_for_test();
+        let tmp_dir = std::env::temp_dir().join(format!("nfua-modern-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let theme_p = tmp_dir.join("theme.json");
+        std::fs::write(
+            &theme_p,
+            r##"{"apps":"dark","shell":"dark","accent":"#3898ff","modern_palette":"oled_obsidian"}"##,
+        )
+        .unwrap();
+        let prev_f = std::env::var_os("NFUA_SHELL_THEME_FILE");
+        unsafe {
+            std::env::set_var("NFUA_SHELL_THEME_FILE", &theme_p);
+        }
+        let t1 = ModernTokens::current(ThemeTarget::Apps);
+        let t2 = ModernTokens::current(ThemeTarget::Apps);
+        assert_eq!(t1, t2);
+        assert_eq!(t1.canvas, (0x0b, 0x0c, 0x0f));
+        std::fs::write(
+            &theme_p,
+            r##"{"apps":"light","shell":"dark","accent":"#ff6600","modern_palette":"titanium_neon","modern_colors":{"border_strong":"#000000"}}"##,
+        )
+        .unwrap();
+        let t3 = ModernTokens::current(ThemeTarget::Apps);
+        assert!(t3.is_light);
+        assert_ne!(t3.border_strong, (0, 0, 0), "pitch-black border rejected in light mode");
+        match prev_f {
+            Some(v) => unsafe { std::env::set_var("NFUA_SHELL_THEME_FILE", v) },
+            None => unsafe { std::env::remove_var("NFUA_SHELL_THEME_FILE") },
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

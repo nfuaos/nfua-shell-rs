@@ -1,14 +1,19 @@
-//! Firewall data model, strict `CLAUDE*`/automation/harness read-only gate,
+//! Firewall data model, strict agent-session/automation/harness read-only gate,
 //! `zbus` D-Bus client for `io.github.nfuaos.Firewall1`, read-only `/etc/ufw` fallback,
 //! network/listener inspection, validation, Turn-on plan, and `--list`/`--scan` JSON.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
@@ -84,13 +89,13 @@ pub fn in_harness() -> bool {
         .any(|k| env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
 }
 
-/// Detect whether the current process or any ancestor up to depth 64 carries a `CLAUDE*`
-/// or automation marker variable. Fails closed on read-only operations.
-pub fn in_claude_or_automation_env() -> bool {
+/// Detect whether the current process or any ancestor up to depth 64 carries an agent-session
+/// (see `agent_gate`) or automation marker variable. Fails closed on read-only operations.
+pub fn in_agent_or_automation_env() -> bool {
     if paths::in_automation() {
         return true;
     }
-    if env::vars().any(|(k, v)| !v.is_empty() && k.starts_with("CLAUDE")) {
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
         return true;
     }
     // Check parent process chain via /proc/<pid>/environ (depth-bounded)
@@ -104,10 +109,9 @@ pub fn in_claude_or_automation_env() -> bool {
                 if let Some(eq) = entry.iter().position(|&b| b == b'=') {
                     let k = &entry[..eq];
                     let v = &entry[eq + 1..];
-                    if !v.is_empty()
-                        && (k.starts_with(b"CLAUDE")
-                            || k.starts_with(b"ANTIGRAVITY_")
-                            || k == b"NFUA_AUTOMATION")
+                    if (!v.is_empty()
+                        && (nfua_common_rs::agent_gate::is_agent_env_key(k) || k == b"NFUA_AUTOMATION"))
+                        || nfua_common_rs::agent_gate::is_agent_env_pair(k, v)
                     {
                         return true;
                     }
@@ -140,11 +144,10 @@ pub fn change_gate() -> Option<String> {
     if in_harness() {
         return Some("inside a test harness only the stand-in service may be changed".into());
     }
-    if in_claude_or_automation_env() {
+    if in_agent_or_automation_env() {
         return Some(
             "Started from an automation session: this window only shows the firewall. \
-             To change something, open NFUA Firewall from the Start menu, the Control Panel \
-             or the Run box (firewall.cpl, or wf.msc for the advanced settings)."
+             To change something, open NFUA Firewall from the Start menu or Control Panel."
                 .into(),
         );
     }
@@ -389,6 +392,46 @@ impl Default for FirewallState {
     }
 }
 
+/// The live firewall state as far as it could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatus {
+    /// The ruleset is loaded in the kernel.
+    Active,
+    /// The service answered: no ruleset loaded, incoming connections are not filtered.
+    Off,
+    /// The state could not be read (no service, no permission, no answer). Never shown as Off.
+    Unknown,
+}
+
+impl FirewallState {
+    /// True only when live kernel firewall state is `"active"`.
+    pub fn is_live_active(&self) -> bool {
+        self.status == "active"
+    }
+
+    /// `active` and `inactive` come only from the service; anything else (`unknown`,
+    /// `unknown: <reason>`, a fallback read from files) means the state is not known.
+    pub fn live_status(&self) -> LiveStatus {
+        match self.status.as_str() {
+            "active" => LiveStatus::Active,
+            "inactive" => LiveStatus::Off,
+            _ => LiveStatus::Unknown,
+        }
+    }
+
+    /// The state is unknown because reading it was refused (D-Bus policy or polkit, e.g. an app
+    /// started outside the user's session).
+    pub fn read_denied(&self) -> bool {
+        if self.live_status() != LiveStatus::Unknown {
+            return false;
+        }
+        let t = format!("{} {}", self.status, self.note).to_ascii_lowercase();
+        ["(denied)", "(notauthorized)", "accessdenied", "access denied", "permission denied", "not authorized", "not permitted"]
+            .iter()
+            .any(|k| t.contains(k))
+    }
+}
+
 /// One row of the Inbound / Outbound Rules table (`model.py::row`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleRow {
@@ -490,6 +533,7 @@ pub struct AllowPortSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct FilterSettings {
     #[serde(default)]
     pub profile: String,
@@ -499,15 +543,6 @@ pub struct FilterSettings {
     pub group: String,
 }
 
-impl Default for FilterSettings {
-    fn default() -> Self {
-        Self {
-            profile: String::new(),
-            state: String::new(),
-            group: String::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -727,7 +762,7 @@ pub fn check_ports(raw: &str) -> Result<String, String> {
         }
     }
     if count > 15 {
-        return Err("ufw takes at most 15 ports in one rule (a range counts as 2)".into());
+        return Err("one rule takes at most 15 ports (a range counts as 2)".into());
     }
     Ok(norm.join(","))
 }
@@ -864,11 +899,9 @@ impl FwClient {
     }
 
     fn connect(&self) -> Result<Connection, ServiceError> {
-        if let Some(ref addr) = self.address {
+        let builder = if let Some(ref addr) = self.address {
             zbus::blocking::connection::Builder::address(addr.as_str())
                 .map_err(|e| ServiceError::new("Bus", e.to_string()))?
-                .build()
-                .map_err(|e| ServiceError::new("Bus", e.to_string()))
         } else {
             if in_harness() {
                 return Err(ServiceError::new(
@@ -876,12 +909,18 @@ impl FwClient {
                     "inside a test harness the real system bus is not used",
                 ));
             }
-            Connection::system().map_err(|e| ServiceError::new("Bus", e.to_string()))
-        }
+            zbus::blocking::connection::Builder::system()
+                .map_err(|e| ServiceError::new("Bus", e.to_string()))?
+        };
+        // Plain calls (reads, live polls) never wait longer than READ_TIMEOUT.
+        builder
+            .method_timeout(READ_TIMEOUT)
+            .build()
+            .map_err(|e| ServiceError::new("Bus", e.to_string()))
     }
 
     pub fn installed(&self) -> bool {
-        if mock_state_path().is_some() {
+        if mock_state_path().is_some() || crate::live::mock_live() {
             return true;
         }
         let Ok(conn) = self.connect() else {
@@ -928,8 +967,13 @@ impl FwClient {
         let reply = if interactive {
             let proxy = zbus::blocking::Proxy::new(&conn, BUS_NAME, OBJ_PATH, IFACE_NAME)
                 .map_err(map_zbus_err)?;
-            proxy
-                .call_with_flags::<_, _, R>(method, MethodFlags::AllowInteractiveAuth.into(), body)
+            let call = proxy.inner().call_with_flags::<_, _, R>(
+                method,
+                MethodFlags::AllowInteractiveAuth.into(),
+                body,
+            );
+            with_deadline(call, CHANGE_TIMEOUT)
+                .ok_or_else(change_timed_out)?
                 .map_err(map_zbus_err)?
                 .ok_or_else(|| ServiceError::new("NoReply", "empty D-Bus reply"))?
         } else {
@@ -954,8 +998,13 @@ impl FwClient {
         if interactive {
             let proxy = zbus::blocking::Proxy::new(&conn, BUS_NAME, OBJ_PATH, IFACE_NAME)
                 .map_err(map_zbus_err)?;
-            let _: Option<()> = proxy
-                .call_with_flags(method, MethodFlags::AllowInteractiveAuth.into(), body)
+            let call = proxy.inner().call_with_flags::<_, _, ()>(
+                method,
+                MethodFlags::AllowInteractiveAuth.into(),
+                body,
+            );
+            let _: Option<()> = with_deadline(call, CHANGE_TIMEOUT)
+                .ok_or_else(change_timed_out)?
                 .map_err(map_zbus_err)?;
         } else {
             conn.call_method(Some(BUS_NAME), OBJ_PATH, Some(IFACE_NAME), method, body)
@@ -970,6 +1019,9 @@ impl FwClient {
                 .map_err(|e| ServiceError::new("Failed", format!("mock state {}: {e}", path.display())))?;
             return serde_json::from_str::<FirewallState>(&text)
                 .map_err(|e| ServiceError::new("Failed", format!("mock JSON: {e}")));
+        }
+        if crate::live::mock_live() {
+            return Ok(demo_mock_state(true));
         }
         let raw: String = self.call_dbus("GetState", &(), false)?;
         serde_json::from_str::<FirewallState>(&raw)
@@ -1056,13 +1108,184 @@ impl FwClient {
     }
 }
 
-// Keep `call_raw` unused warning free by removing it — let's double check.
+// ---------------------------------------------------------------------------
+// App Guard (per-app outbound rules in the kernel)
+// ---------------------------------------------------------------------------
+
+/// `a{sv}` options of the App Guard methods (texts, flags and lists of texts).
+pub fn guard_options(v: &Value) -> HashMap<String, zbus::zvariant::OwnedValue> {
+    json_to_variant_map(v)
+}
+
+impl FwClient {
+    /// A system bus connection kept open by the caller: live view sessions belong to the unique
+    /// bus name that opened them.
+    pub fn open_connection(&self) -> Result<Connection, ServiceError> {
+        self.connect()
+    }
+
+    pub fn get_app_guard(&self) -> Result<String, ServiceError> {
+        if crate::live::mock_live() {
+            return Ok(crate::live::demo_status_json());
+        }
+        self.call_dbus("GetAppGuard", &(), false)
+    }
+
+    pub fn list_app_rules(&self) -> Result<String, ServiceError> {
+        if crate::live::mock_live() {
+            return Ok(crate::live::demo_rules_json());
+        }
+        self.call_dbus("ListAppRules", &(), false)
+    }
+
+    pub fn identify_program(&self, path: &str) -> Result<String, ServiceError> {
+        if crate::live::mock_live() {
+            return Ok(json!({"path": path, "display": path.rsplit('/').next().unwrap_or(path), "exists": true}).to_string());
+        }
+        self.call_dbus("IdentifyProgram", &(path,), false)
+    }
+
+    pub fn set_app_verdict(&self, path: &str, verdict: &str, opts: &Value) -> Result<String, ServiceError> {
+        self.call_dbus("SetAppVerdict", &(path, verdict, guard_options(opts)), true)
+    }
+
+    pub fn add_app_net_rule(&self, path: &str, fields: &Value) -> Result<String, ServiceError> {
+        self.call_dbus("AddAppNetRule", &(path, guard_options(fields)), true)
+    }
+
+    pub fn close_connections(&self, socks: &[(u64, u64)]) -> Result<u32, ServiceError> {
+        let list: Vec<(u64, u64, String)> = socks.iter().map(|(c, s)| (*c, *s, String::new())).collect();
+        self.call_dbus("CloseConnections", &(list,), true)
+    }
+
+    pub fn set_app_guard_options(&self, opts: &Value) -> Result<u64, ServiceError> {
+        self.call_dbus("SetAppGuardOptions", &(guard_options(opts),), true)
+    }
+
+    pub fn confirm_generation(&self, generation: u64) -> Result<(), ServiceError> {
+        self.call_dbus_void("ConfirmGeneration", &(generation,), true)
+    }
+
+    pub fn undo_app_guard(&self) -> Result<u64, ServiceError> {
+        self.call_dbus("UndoAppGuard", &(), true)
+    }
+}
+
+/// Reads and live polls: the helper answers these from memory.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Changes may wait on the password prompt: bounded, but long enough to type it.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn change_timed_out() -> ServiceError {
+    ServiceError::new(
+        "NoReply",
+        format!("no reply from the firewall service within {} s", CHANGE_TIMEOUT.as_secs()),
+    )
+}
+
+/// Shared between a [`Deadline`] and its sleeper thread.
+#[derive(Default)]
+struct DeadlineState {
+    waker: Option<Waker>,
+    /// The race is over (the call answered or the deadline fired): the sleeper leaves.
+    done: bool,
+}
+
+/// A future that becomes ready after `limit`. One sleeper thread per deadline, woken early
+/// (and gone) as soon as the deadline is dropped, so a quick reply leaves nothing behind.
+struct Deadline {
+    at: Instant,
+    shared: Arc<(Mutex<DeadlineState>, Condvar)>,
+    started: bool,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        Self { at: Instant::now() + limit, shared: Arc::default(), started: false }
+    }
+}
+
+impl Future for Deadline {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if Instant::now() >= self.at {
+            return Poll::Ready(());
+        }
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.waker = Some(cx.waker().clone());
+        }
+        if !self.started {
+            self.started = true;
+            let shared = Arc::clone(&self.shared);
+            let at = self.at;
+            std::thread::spawn(move || {
+                let (lock, cv) = &*shared;
+                let Ok(mut st) = lock.lock() else { return };
+                loop {
+                    if st.done {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= at {
+                        break;
+                    }
+                    match cv.wait_timeout(st, at - now) {
+                        Ok((g, _)) => st = g,
+                        Err(_) => return,
+                    }
+                }
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+            });
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.done = true;
+            st.waker = None;
+        }
+        cv.notify_all();
+    }
+}
+
+/// Run `fut` to completion unless `limit` passes first (`None`).
+pub(crate) fn with_deadline<F: Future>(fut: F, limit: Duration) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let mut deadline = std::pin::pin!(Deadline::new(limit));
+    zbus::block_on(std::future::poll_fn(move |cx| {
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(v));
+        }
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }))
+}
+
 fn map_zbus_err(e: zbus::Error) -> ServiceError {
+    if let zbus::Error::InputOutput(io) = &e {
+        if io.kind() == std::io::ErrorKind::TimedOut {
+            return ServiceError::new("NoReply", "no reply from the firewall service in time");
+        }
+    }
     if let zbus::Error::MethodError(name, detail, _) = &e {
         let n = name.as_str();
         let msg = detail.clone().unwrap_or_else(|| e.to_string());
         if let Some(kind) = n.strip_prefix(ERR_PREFIX) {
             return ServiceError::new(kind, msg);
+        }
+        if n == "org.freedesktop.DBus.Error.AccessDenied"
+            || n == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+        {
+            return ServiceError::new("Denied", msg);
         }
         if n == "org.freedesktop.DBus.Error.ServiceUnknown"
             || n == "org.freedesktop.DBus.Error.NameHasNoOwner"
@@ -1105,7 +1328,8 @@ fn json_to_variant_map(v: &Value) -> HashMap<String, zbus::zvariant::OwnedValue>
     out
 }
 
-/// Read state from D-Bus service (or mock), falling back to world-readable `/etc/ufw` files.
+/// Read state from D-Bus service (or mock), falling back to world-readable `/etc/nfua-firewall`
+/// (with `/etc/ufw` compat fallback) files.
 pub fn read_state(client: &FwClient) -> (FirewallState, Option<String>) {
     match client.get_state() {
         Ok(st) => (st, None),
@@ -1117,49 +1341,184 @@ pub fn read_state(client: &FwClient) -> (FirewallState, Option<String>) {
 }
 
 pub fn fallback_state(note: &str) -> FirewallState {
-    let conf = read_kv(Path::new("/etc/ufw/ufw.conf"));
-    let dflt = read_kv(Path::new("/etc/default/ufw"));
-    let nets = read_interfaces(Path::new("/sys/class/net"));
-    let enabled = conf.get("ENABLED").map(|s| s == "yes").unwrap_or(false);
-    let mut categories = HashMap::new();
+    fallback_state_from(
+        note,
+        Path::new("/etc/ufw/ufw.conf"),
+        Path::new("/etc/default/ufw"),
+        Path::new("/sys/class/net"),
+        Path::new("/etc/ufw/applications.d"),
+        Path::new("/var/lib/nfua-firewall/state.json"),
+    )
+}
+
+fn read_persisted_categories(state_json: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(text) = fs::read_to_string(state_json) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(nets) = val.get("networks").and_then(Value::as_object) {
+        for (k, v) in nets {
+            if let Some(cat) = v.as_str() {
+                if cat == "private" || cat == "public" {
+                    out.insert(k.clone(), cat.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn norm_policy_name(raw: &str, default: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" | "accept" => "accept".into(),
+        "deny" | "drop" => "drop".into(),
+        "reject" => "reject".into(),
+        _ => default.into(),
+    }
+}
+
+pub fn fallback_state_from(
+    note: &str,
+    ufw_conf: &Path,
+    ufw_defaults: &Path,
+    sys_net: &Path,
+    apps_dir: &Path,
+    state_json: &Path,
+) -> FirewallState {
+    let sibling_nfua_conf = ufw_conf
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("nfua-firewall/config.json"))
+        .unwrap_or_else(|| PathBuf::from("/etc/nfua-firewall/config.json"));
+    let sibling_nfua_apps = apps_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("nfua-firewall/applications.d"));
+    let mut dirs: Vec<&Path> = Vec::new();
+    if let Some(ref d) = sibling_nfua_apps {
+        if d != apps_dir {
+            dirs.push(d.as_path());
+        }
+    }
+    dirs.push(apps_dir);
+    fallback_state_from_all(
+        note,
+        &sibling_nfua_conf,
+        ufw_conf,
+        ufw_defaults,
+        sys_net,
+        &dirs,
+        state_json,
+    )
+}
+
+pub fn fallback_state_from_all(
+    note: &str,
+    nfua_conf: &Path,
+    ufw_conf: &Path,
+    ufw_defaults: &Path,
+    sys_net: &Path,
+    apps_dirs: &[&Path],
+    state_json: &Path,
+) -> FirewallState {
+    let nfua_json = fs::read_to_string(nfua_conf)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(Value::is_object);
+    let conf = read_kv(ufw_conf);
+    let dflt = read_kv(ufw_defaults);
+    let nets = read_interfaces(sys_net);
+    let saved_cats = read_persisted_categories(state_json);
+    let (enabled, logging, defaults, ipv6) = if let Some(ref v) = nfua_json {
+        let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let logging = v
+            .get("loglevel")
+            .and_then(Value::as_str)
+            .filter(|l| LOG_LEVELS.contains(l))
+            .unwrap_or("low")
+            .to_string();
+        let defaults = Defaults {
+            incoming: v
+                .get("default_input")
+                .and_then(Value::as_str)
+                .map(|s| norm_policy_name(s, "drop"))
+                .unwrap_or_else(|| "drop".into()),
+            outgoing: v
+                .get("default_output")
+                .and_then(Value::as_str)
+                .map(|s| norm_policy_name(s, "accept"))
+                .unwrap_or_else(|| "accept".into()),
+            routed: v
+                .get("default_forward")
+                .and_then(Value::as_str)
+                .map(|s| norm_policy_name(s, "drop"))
+                .unwrap_or_else(|| "drop".into()),
+        };
+        let ipv6 = v.get("ipv6").and_then(Value::as_bool).unwrap_or(true);
+        (enabled, logging, defaults, ipv6)
+    } else {
+        let enabled = conf.get("ENABLED").map(|s| s == "yes").unwrap_or(false);
+        let logging = conf.get("LOGLEVEL").cloned().unwrap_or_else(|| "low".into());
+        let defaults = Defaults {
+            incoming: dflt
+                .get("DEFAULT_INPUT_POLICY")
+                .map(|s| norm_policy_name(s, "drop"))
+                .unwrap_or_else(|| "drop".into()),
+            outgoing: dflt
+                .get("DEFAULT_OUTPUT_POLICY")
+                .map(|s| norm_policy_name(s, "accept"))
+                .unwrap_or_else(|| "accept".into()),
+            routed: dflt
+                .get("DEFAULT_FORWARD_POLICY")
+                .map(|s| norm_policy_name(s, "drop"))
+                .unwrap_or_else(|| "drop".into()),
+        };
+        let ipv6 = dflt.get("IPV6").map(|s| s == "yes").unwrap_or(true);
+        (enabled, logging, defaults, ipv6)
+    };
+    let mut categories = saved_cats.clone();
     let mut networks = Vec::new();
     for (name, st) in nets {
-        categories.insert(name.clone(), "public".to_string());
+        let cat = saved_cats
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| "public".to_string());
+        categories.insert(name.clone(), cat.clone());
         networks.push(NetworkItem {
             name,
             state: st,
-            category: "public".into(),
+            category: cat,
         });
+    }
+    let mut profiles = Vec::new();
+    let mut seen_profiles = BTreeSet::new();
+    for dir in apps_dirs {
+        for p in read_app_profiles(dir) {
+            if seen_profiles.insert(p.name.clone()) {
+                profiles.push(p);
+            }
+        }
     }
     FirewallState {
         service: None,
         enabled,
-        status: if enabled { "active" } else { "inactive" }.into(),
-        logging: conf.get("LOGLEVEL").cloned().unwrap_or_else(|| "low".into()),
-        defaults: Defaults {
-            incoming: dflt
-                .get("DEFAULT_INPUT_POLICY")
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "drop".into()),
-            outgoing: dflt
-                .get("DEFAULT_OUTPUT_POLICY")
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "accept".into()),
-            routed: dflt
-                .get("DEFAULT_FORWARD_POLICY")
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "drop".into()),
-        },
-        ipv6: dflt.get("IPV6").map(|s| s == "yes").unwrap_or(true),
+        // Never fabricate "active" from config files when Firewall1 live status is unreachable.
+        status: "unknown".into(),
+        logging,
+        defaults,
+        ipv6,
         networks,
         categories,
         rules: None,
         builtin: Vec::new(),
-        profiles: read_app_profiles(Path::new("/etc/ufw/applications.d")),
+        profiles,
         block_all: BlockAll::default(),
         kill_switch: KillSwitch::default(),
         note: if note.is_empty() {
-            "the rules need the firewall service (re-run the NFUA OS system setup): /etc/ufw/user.rules is root-only".into()
+            "the rules need the firewall service (re-run the NFUA OS system setup): nftables ruleset access is root-only".into()
         } else {
             note.to_string()
         },
@@ -1591,8 +1950,8 @@ pub fn ports_contain(spec: &str, port: u16) -> bool {
     false
 }
 
-fn rule_lets_in(rule: &FwRule, proto: &str, port: u16, profiles: &[AppProfile]) -> bool {
-    if rule.direction != "in" || !matches!(rule.action.as_str(), "allow" | "limit") {
+fn rule_matches_in_port(rule: &FwRule, proto: &str, port: u16, profiles: &[AppProfile]) -> bool {
+    if rule.direction != "in" {
         return false;
     }
     if !rule.app.is_empty() {
@@ -1606,14 +1965,49 @@ fn rule_lets_in(rule: &FwRule, proto: &str, port: u16, profiles: &[AppProfile]) 
     ports_contain(&rule.local_ports, port)
 }
 
+fn rule_lets_in(rule: &FwRule, proto: &str, port: u16, profiles: &[AppProfile]) -> bool {
+    matches!(rule.action.as_str(), "allow" | "limit")
+        && rule_matches_in_port(rule, proto, port, profiles)
+}
+
+fn rule_blocks_in(rule: &FwRule, proto: &str, port: u16, profiles: &[AppProfile]) -> bool {
+    matches!(rule.action.as_str(), "deny" | "reject")
+        && !rule.id.starts_with("block-all-")
+        && rule_matches_in_port(rule, proto, port, profiles)
+}
+
+fn is_unrestricted_remote(r: &FwRule) -> bool {
+    r.remote_addresses.is_empty()
+        || r.remote_addresses
+            .iter()
+            .any(|a| matches!(a.as_str(), "0.0.0.0/0" | "::/0"))
+}
+
+fn rule_covers_profile(r: &FwRule, profile: &str) -> bool {
+    r.profiles.is_empty() || r.profiles.iter().any(|p| p == profile)
+}
+
 pub fn verdicts(state: &FirewallState, socks: &[ListeningSocket]) -> Vec<SocketVerdict> {
+    let live_active = state.is_live_active();
+    let default_open = matches!(state.defaults.incoming.as_str(), "allow" | "accept");
     let active_rules: Vec<&FwRule> = state
         .rules
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .filter(|r| r.enabled && matches!(r.status.as_str(), "active" | "waiting" | ""))
+        .filter(|r| r.enabled && matches!(r.status.as_str(), "active" | ""))
         .collect();
+    let block_priv =
+        state.block_all.private || active_rules.iter().any(|r| r.id == "block-all-private");
+    let block_pub =
+        state.block_all.public || active_rules.iter().any(|r| r.id == "block-all-public");
+    let has_priv = state.networks.iter().any(|n| n.category == "private");
+    let has_pub = state.networks.iter().any(|n| n.category != "private");
+    let open_priv = has_priv && !block_priv;
+    // Unknown/absent networks default to public (hotplug-safe).
+    let open_pub = (has_pub || !has_priv) && !block_pub;
+    let all_blocked = !open_priv && !open_pub;
+
     let mut out = Vec::with_capacity(socks.len());
     for s in socks {
         let (verdict, why) = if s.scope == "loopback" {
@@ -1621,39 +2015,102 @@ pub fn verdicts(state: &FirewallState, socks: &[ListeningSocket]) -> Vec<SocketV
                 "not affected".to_string(),
                 "only this PC can reach it (loopback)".to_string(),
             )
-        } else if let Some(bwhy) = before_rule_reason(&s.proto, s.port) {
-            ("allowed".to_string(), bwhy.to_string())
-        } else {
-            let hit: Vec<&FwRule> = active_rules
-                .iter()
-                .copied()
-                .filter(|r| rule_lets_in(r, &s.proto, s.port, &state.profiles))
-                .collect();
-            let open_all: Vec<&FwRule> = hit
-                .iter()
-                .copied()
-                .filter(|r| r.remote_addresses.is_empty())
-                .collect();
-            if let Some(first) = open_all.first() {
-                (
-                    "allowed".to_string(),
-                    format!("by the rule \u{201c}{}\u{201d}", first.name),
-                )
-            } else if !hit.is_empty() {
-                let list: Vec<String> = hit
-                    .iter()
-                    .take(3)
-                    .map(|r| format!("{} (\u{201c}{}\u{201d})", r.remote_addresses.join(", "), r.name))
-                    .collect();
-                (
-                    "blocked, except from some addresses".to_string(),
-                    format!("allowed only from {}", list.join("; ")),
-                )
+        } else if !live_active {
+            if state.status == "inactive" {
+                ("allowed".to_string(), "the firewall is off".to_string())
             } else {
                 (
-                    "blocked".to_string(),
-                    format!("no rule allows {} {} in", s.proto.to_ascii_uppercase(), s.port),
+                    "unknown".to_string(),
+                    "firewall live status could not be verified".to_string(),
                 )
+            }
+        } else if matches!((s.proto.as_str(), s.port), ("udp", 68 | 546)) {
+            // DHCP / DHCPv6 client rules sit strictly above block-all-* in chain input.
+            (
+                "allowed".to_string(),
+                before_rule_reason(&s.proto, s.port)
+                    .unwrap_or("DHCP client")
+                    .to_string(),
+            )
+        } else if all_blocked {
+            (
+                "blocked".to_string(),
+                "Block all incoming connections is on".to_string(),
+            )
+        } else {
+            // Explicit inbound deny/reject rules take strict precedence over allow/limit and default_open.
+            let uncond_denies: Vec<&FwRule> = active_rules
+                .iter()
+                .copied()
+                .filter(|r| {
+                    rule_blocks_in(r, &s.proto, s.port, &state.profiles)
+                        && r.interface.is_empty()
+                        && r.remote_addresses.is_empty()
+                })
+                .collect();
+            let deny_priv_rule = uncond_denies.iter().copied().find(|r| rule_covers_profile(r, "private"));
+            let deny_pub_rule = uncond_denies.iter().copied().find(|r| rule_covers_profile(r, "public"));
+            let eff_open_priv = open_priv && deny_priv_rule.is_none();
+            let eff_open_pub = open_pub && deny_pub_rule.is_none();
+
+            if !eff_open_priv && !eff_open_pub {
+                let first = deny_priv_rule.or(deny_pub_rule).or_else(|| uncond_denies.first().copied());
+                (
+                    "blocked".to_string(),
+                    match first {
+                        Some(r) => format!("blocked by the rule \u{201c}{}\u{201d}", r.name),
+                        None => "Block all incoming connections is on".to_string(),
+                    },
+                )
+            } else if default_open {
+                (
+                    "allowed".to_string(),
+                    "default incoming policy allows connections".to_string(),
+                )
+            } else if let Some(bwhy) = before_rule_reason(&s.proto, s.port) {
+                ("allowed".to_string(), bwhy.to_string())
+            } else {
+                let hit: Vec<&FwRule> = active_rules
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        rule_lets_in(r, &s.proto, s.port, &state.profiles)
+                            && ((eff_open_priv && rule_covers_profile(r, "private"))
+                                || (eff_open_pub && rule_covers_profile(r, "public")))
+                    })
+                    .collect();
+                let open_all: Vec<&FwRule> = hit
+                    .iter()
+                    .copied()
+                    .filter(|r| is_unrestricted_remote(r))
+                    .collect();
+                if let Some(first) = open_all.first() {
+                    (
+                        "allowed".to_string(),
+                        format!("by the rule \u{201c}{}\u{201d}", first.name),
+                    )
+                } else if !hit.is_empty() {
+                    let list: Vec<String> = hit
+                        .iter()
+                        .take(3)
+                        .map(|r| {
+                            format!(
+                                "{} (\u{201c}{}\u{201d})",
+                                r.remote_addresses.join(", "),
+                                r.name
+                            )
+                        })
+                        .collect();
+                    (
+                        "blocked, except from some addresses".to_string(),
+                        format!("allowed only from {}", list.join("; ")),
+                    )
+                } else {
+                    (
+                        "blocked".to_string(),
+                        format!("no rule allows {} {} in", s.proto.to_ascii_uppercase(), s.port),
+                    )
+                }
             }
         };
         out.push(SocketVerdict {
@@ -1672,10 +2129,10 @@ pub fn verdicts(state: &FirewallState, socks: &[ListeningSocket]) -> Vec<SocketV
 
 fn before_rule_reason(proto: &str, port: u16) -> Option<&'static str> {
     match (proto, port) {
-        ("udp", 5353) => Some("mDNS (ufw's before.rules)"),
-        ("udp", 68) => Some("DHCP client (ufw's before.rules)"),
-        ("udp", 1900) => Some("SSDP multicast (ufw's before.rules)"),
-        ("udp", 546) => Some("DHCPv6 client (ufw's before.rules)"),
+        ("udp", 5353) => Some("mDNS (built-in rule)"),
+        ("udp", 68) => Some("DHCP client (built-in rule)"),
+        ("udp", 1900) => Some("SSDP multicast (built-in rule)"),
+        ("udp", 546) => Some("DHCPv6 client (built-in rule)"),
         _ => None,
     }
 }
@@ -1687,11 +2144,8 @@ pub fn turn_on_plan(
 ) -> Vec<PlanItem> {
     let (iface, lan) = private_lan(state, info);
     let prof_names: BTreeSet<&str> = state.profiles.iter().map(|p| p.name.as_str()).collect();
-    let lan_profile: Vec<String> = if iface.is_some() {
-        vec!["private".into()]
-    } else {
-        vec!["private".into(), "public".into()]
-    };
+    // Never fall back to ["private", "public"] on Public Wi-Fi: keep LAN/peer rules scoped to Private.
+    let lan_profile: Vec<String> = vec!["private".into()];
     let on_clause = iface
         .as_deref()
         .map(|i| format!("in on {i} "))
@@ -1715,7 +2169,7 @@ pub fn turn_on_plan(
             key: "torrent".into(),
             title: format!("Torrent client: incoming TCP and UDP {port_str} from anywhere (its peers)"),
             why: "Without it other peers cannot connect to you; downloads still work, slower.".into(),
-            on: true,
+            on: iface.is_some(),
             exists,
             fields,
             also: None,
@@ -1724,10 +2178,11 @@ pub fn turn_on_plan(
     }
     if let Some(ref lan_cidr) = lan {
         let fields = json!({
-            "name": "UPnP discovery replies",
+            "name": "UPnP SSDP multicast discovery",
             "group": "Network discovery",
             "protocol": "udp",
-            "remote_ports": "1900",
+            "local_ports": "1900",
+            "local_addresses": "239.255.255.250",
             "remote_addresses": lan_cidr,
             "profiles": lan_profile,
         });
@@ -1736,21 +2191,23 @@ pub fn turn_on_plan(
             "in",
             "allow",
             "udp",
-            "",
             "1900",
+            "",
             "",
             std::slice::from_ref(lan_cidr),
         );
         plan.push(PlanItem {
             key: "upnp".into(),
-            title: format!("UPnP discovery replies: incoming UDP from {lan_cidr}, source port 1900"),
-            why: "The torrent client's port mapping on the router and a browser's cast discovery need the router's answers.".into(),
-            on: true,
+            title: format!(
+                "UPnP / SSDP multicast discovery: incoming UDP 1900 from {lan_cidr} to 239.255.255.250"
+            ),
+            why: "Scoped strictly to SSDP multicast destination port 1900; ufw before.rules already covers multicast discovery on most LANs.".into(),
+            on: false,
             exists,
             fields,
             also: None,
             commands: vec![format!(
-                "ufw allow {on_clause}proto udp from {lan_cidr} port 1900 to any comment 'UPnP discovery replies'"
+                "ufw allow {on_clause}proto udp from {lan_cidr} to 239.255.255.250 port 1900 comment 'UPnP SSDP multicast discovery'"
             )],
         });
         for (name, addr) in trusted {
@@ -2023,11 +2480,14 @@ pub fn rule_to_row(rule: &FwRule, profiles: &[AppProfile]) -> RuleRow {
     }
 }
 
+/// Group of the built-in rules (loopback, DHCP, mDNS…); shown through `crate::group_ui`.
+pub const CORE_GROUP: &str = "Core Networking (built-in rules)";
+
 pub fn builtin_to_row(b: &BuiltinRule) -> RuleRow {
     RuleRow {
         id: format!("builtin:{}", b.name),
         name: b.name.clone(),
-        group: "Core Networking (ufw before.rules)".into(),
+        group: CORE_GROUP.into(),
         profile: "All".into(),
         enabled: "Yes".into(),
         action: "Allow".into(),
@@ -2145,7 +2605,7 @@ pub fn allowed_apps(state: &FirewallState) -> Vec<AllowedAppRow> {
             });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -2233,26 +2693,12 @@ pub fn scan_json(
     trusted: &[(String, String)],
 ) -> Value {
     let socks = listeners();
-    let now: Vec<SocketVerdict> = if state.enabled {
-        verdicts(state, &socks)
-    } else {
-        socks
-            .iter()
-            .map(|s| SocketVerdict {
-                proto: s.proto.clone(),
-                address: s.address.clone(),
-                port: s.port,
-                process: s.process.clone(),
-                pid: s.pid,
-                scope: s.scope.clone(),
-                verdict: "allowed".into(),
-                why: "the firewall is off".into(),
-            })
-            .collect()
-    };
+    let now: Vec<SocketVerdict> = verdicts(state, &socks);
     let info = network_info();
     let plan = turn_on_plan(state, trusted, &info);
-    let if_on = verdicts(state, &socks);
+    let mut sim = state.clone();
+    sim.status = "active".into();
+    let if_on = verdicts(&sim, &socks);
     let proposed: Vec<Value> = plan
         .iter()
         .map(|p| {
@@ -2280,11 +2726,12 @@ pub fn result_message(kind: &str, raw: &str) -> String {
         "Dismissed" => "The permission prompt was closed: nothing was changed.".into(),
         "AutomationSession" => "Changes are refused in a window started from an automation session.".into(),
         "NotInstalled" => "The firewall service is not installed: re-run the NFUA OS system setup.".into(),
-        "Refused" => "Changes are refused here (test harness).".into(),
-        "Invalid" => format!("The firewall refused the request:\n\n{raw}"),
-        "Failed" => format!("ufw could not make the change:\n\n{raw}"),
-        "NoReply" => format!("The firewall service did not answer:\n\n{raw}"),
-        "Bus" => format!("The system bus refused the call:\n\n{raw}"),
+        "Refused" => crate::tr_tpl("Changes are refused here (test harness).", "Тут зміни заборонено (тестове середовище).").into(),
+        // The reason itself comes from the service as it is: only the sentence before it is ours.
+        "Invalid" => crate::tr_tpl("The firewall refused the request:\n\n{0}", "Брандмауер відхилив запит:\n\n{0}").replace("{0}", raw),
+        "Failed" => crate::tr_tpl("ufw could not make the change:\n\n{0}", "ufw не зміг застосувати зміну:\n\n{0}").replace("{0}", raw),
+        "NoReply" => crate::tr_tpl("The firewall service did not answer:\n\n{0}", "Служба брандмауера не відповіла:\n\n{0}").replace("{0}", raw),
+        "Bus" => crate::tr_tpl("The system bus refused the call:\n\n{0}", "Системна шина відхилила виклик:\n\n{0}").replace("{0}", raw),
         _ => raw.to_string(),
     }
 }
@@ -2554,9 +3001,9 @@ pub fn demo_mock_state(enabled: bool) -> FirewallState {
             direction: "in".into(),
             action: "allow".into(),
             protocol: "udp".into(),
-            local_ports: String::new(),
-            remote_ports: "1900".into(),
-            local_addresses: vec![],
+            local_ports: "1900".into(),
+            remote_ports: String::new(),
+            local_addresses: vec!["239.255.255.250".into()],
             remote_addresses: vec!["10.1.2.0/24".into()],
             profiles: vec!["private".into()],
             app: String::new(),
@@ -2590,6 +3037,20 @@ pub fn demo_mock_state(enabled: bool) -> FirewallState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bus_calls_are_bounded() {
+        // A reply that never comes ends at the deadline.
+        let t0 = Instant::now();
+        assert_eq!(with_deadline(std::future::pending::<u8>(), Duration::from_millis(60)), None);
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(60) && took < Duration::from_secs(5), "{took:?}");
+        // A quick reply wins and does not wait for the deadline.
+        let t0 = Instant::now();
+        assert_eq!(with_deadline(std::future::ready(7u8), CHANGE_TIMEOUT), Some(7));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(READ_TIMEOUT < CHANGE_TIMEOUT && READ_TIMEOUT.as_secs() <= 10);
+    }
 
     #[test]
     fn test_port_validation() {
@@ -2736,6 +3197,279 @@ tcp   LISTEN 0 128 0.0.0.0:27036 0.0.0.0:* users:((\"game-store\",pid=400,fd=7))
         let partial: Defaults = serde_json::from_str("{\"incoming\": \"reject\"}").unwrap();
         assert_eq!((partial.incoming.as_str(), partial.outgoing.as_str()), ("reject", "accept"));
         assert_eq!(demo_mock_state(true).defaults.incoming, "drop");
+    }
+
+    #[test]
+    fn test_turn_on_plan_upnp_never_opens_all_local_udp_ports() {
+        let mut st = demo_mock_state(true);
+        st.enabled = false;
+        let mut info = HashMap::new();
+        info.insert(
+            "enp1s0".into(),
+            NetInfo {
+                name: "enp1s0".into(),
+                networks: vec!["10.1.2.0/24".into()],
+                addresses: vec!["10.1.2.50".into()],
+                state: "UP".into(),
+                gateway: "10.1.2.1".into(),
+            },
+        );
+        let plan = turn_on_plan(&st, &[], &info);
+        let upnp = plan.iter().find(|p| p.key == "upnp").expect("upnp item");
+        assert_eq!(upnp.fields["local_ports"], "1900");
+        assert_eq!(upnp.fields["local_addresses"], "239.255.255.250");
+        assert!(upnp.fields.get("remote_ports").is_none());
+        assert!(
+            upnp.commands
+                .iter()
+                .all(|c| !c.contains("port 1900 to any")),
+            "must never open all local UDP ports from sport 1900: {:?}",
+            upnp.commands
+        );
+    }
+
+    #[test]
+    fn test_fallback_state_never_fabricates_active_and_reads_state_json() {
+        let dir = std::env::temp_dir().join(format!("nfua-fw-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/wlan0")).unwrap();
+        fs::create_dir_all(dir.join("apps")).unwrap();
+        fs::write(dir.join("ufw.conf"), "ENABLED=yes\nLOGLEVEL=low\n").unwrap();
+        fs::write(dir.join("default_ufw"), "DEFAULT_INPUT_POLICY=\"DROP\"\n").unwrap();
+        fs::write(dir.join("sys/wlan0/operstate"), "up\n").unwrap();
+        fs::write(dir.join("state.json"), r#"{"networks":{"wlan0":"private"}}"#).unwrap();
+        let st = fallback_state_from(
+            "helper unreachable",
+            &dir.join("ufw.conf"),
+            &dir.join("default_ufw"),
+            &dir.join("sys"),
+            &dir.join("apps"),
+            &dir.join("state.json"),
+        );
+        assert!(st.enabled);
+        assert_eq!(st.status, "unknown", "must never fabricate active from ufw.conf");
+        assert!(!st.is_live_active());
+        assert_eq!(st.categories.get("wlan0").map(String::as_str), Some("private"));
+
+        // Native /etc/nfua-firewall/config.json takes precedence over /etc/ufw/ufw.conf,
+        // and /etc/nfua-firewall/applications.d merges ahead of /etc/ufw/applications.d.
+        fs::create_dir_all(dir.join("etc/nfua-firewall/applications.d")).unwrap();
+        fs::create_dir_all(dir.join("etc/ufw/applications.d")).unwrap();
+        fs::write(
+            dir.join("etc/nfua-firewall/config.json"),
+            r#"{"enabled":true,"loglevel":"high","default_input":"reject","default_output":"accept","default_forward":"drop","ipv6":false}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("etc/ufw/ufw.conf"), "ENABLED=no\nLOGLEVEL=low\n").unwrap();
+        fs::write(
+            dir.join("etc/nfua-firewall/applications.d/nfua-fw-web"),
+            "[Web]\ntitle=NFUA Web\nports=8443/tcp\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/ufw/applications.d/nfua-fw-web"),
+            "[Web]\ntitle=Old Web\nports=80/tcp\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/ufw/applications.d/openssh"),
+            "[OpenSSH]\ntitle=OpenSSH\nports=22/tcp\n",
+        )
+        .unwrap();
+        let st2 = fallback_state_from_all(
+            "helper unreachable",
+            &dir.join("etc/nfua-firewall/config.json"),
+            &dir.join("etc/ufw/ufw.conf"),
+            &dir.join("default_ufw"),
+            &dir.join("sys"),
+            &[
+                &dir.join("etc/nfua-firewall/applications.d"),
+                &dir.join("etc/ufw/applications.d"),
+            ],
+            &dir.join("state.json"),
+        );
+        assert!(st2.enabled);
+        assert_eq!(st2.status, "unknown");
+        assert_eq!(st2.logging, "high");
+        assert_eq!(st2.defaults.incoming, "reject");
+        assert!(!st2.ipv6);
+        assert_eq!(st2.profiles.len(), 2);
+        let web_p = st2.profiles.iter().find(|p| p.name == "Web").expect("Web profile");
+        assert_eq!(web_p.ports, "8443/tcp", "nfua-firewall/applications.d must override ufw/applications.d");
+        assert!(st2.profiles.iter().any(|p| p.name == "OpenSSH"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verdicts_gate_on_live_status_default_policy_and_active_rules() {
+        let sock = ListeningSocket {
+            proto: "tcp".into(),
+            address: "0.0.0.0".into(),
+            port: 8080,
+            process: "srv".into(),
+            pid: Some(42),
+            scope: "all".into(),
+        };
+        let mut st = demo_mock_state(true);
+        st.status = "inactive".into();
+        assert_eq!(verdicts(&st, std::slice::from_ref(&sock))[0].verdict, "allowed");
+
+        st.status = "unknown".into();
+        assert_eq!(verdicts(&st, std::slice::from_ref(&sock))[0].verdict, "unknown");
+
+        st.status = "active".into();
+        st.defaults.incoming = "accept".into();
+        assert_eq!(verdicts(&st, std::slice::from_ref(&sock))[0].verdict, "allowed");
+
+        st.defaults.incoming = "drop".into();
+        st.rules = Some(vec![FwRule {
+            id: "r1".into(),
+            name: "Waiting rule".into(),
+            group: String::new(),
+            description: String::new(),
+            direction: "in".into(),
+            action: "allow".into(),
+            protocol: "tcp".into(),
+            local_ports: "8080".into(),
+            remote_ports: String::new(),
+            local_addresses: vec![],
+            remote_addresses: vec![],
+            profiles: vec!["private".into()],
+            app: String::new(),
+            program: String::new(),
+            interface: String::new(),
+            origin: "nfua-firewall".into(),
+            enabled: true,
+            status: "waiting".into(),
+            route: false,
+        }]);
+        assert_eq!(verdicts(&st, &[sock])[0].verdict, "blocked", "waiting rules must not count as active");
+    }
+
+    #[test]
+    fn test_verdicts_respect_block_all_and_explicit_deny_reject_precedence() {
+        let tcp_sock = ListeningSocket {
+            proto: "tcp".into(),
+            address: "0.0.0.0".into(),
+            port: 51413,
+            process: "torrent".into(),
+            pid: Some(10),
+            scope: "network".into(),
+        };
+        let mdns_sock = ListeningSocket {
+            proto: "udp".into(),
+            address: "0.0.0.0".into(),
+            port: 5353,
+            process: "avahi".into(),
+            pid: Some(11),
+            scope: "network".into(),
+        };
+        let dhcp_sock = ListeningSocket {
+            proto: "udp".into(),
+            address: "0.0.0.0".into(),
+            port: 68,
+            process: "dhclient".into(),
+            pid: Some(12),
+            scope: "network".into(),
+        };
+
+        // 1. block_all on private (the only network in demo_mock_state) overrides allow rules,
+        //    mDNS, and even default_open, while DHCP client (above block-all) stays allowed.
+        let mut st = demo_mock_state(true);
+        st.block_all.private = true;
+        st.defaults.incoming = "accept".into();
+        let vs = verdicts(&st, &[tcp_sock.clone(), mdns_sock.clone(), dhcp_sock.clone()]);
+        assert_eq!(vs[0].verdict, "blocked");
+        assert_eq!(vs[1].verdict, "blocked");
+        assert_eq!(vs[2].verdict, "allowed");
+
+        // 2. Explicit inbound deny/reject overrides both allow rules AND default_open!
+        let mut st2 = demo_mock_state(true);
+        st2.defaults.incoming = "accept".into();
+        st2.rules.as_mut().unwrap().push(FwRule {
+            id: "r-deny".into(),
+            name: "Block Torrent".into(),
+            group: String::new(),
+            description: String::new(),
+            direction: "in".into(),
+            action: "reject".into(),
+            protocol: "tcp".into(),
+            local_ports: "51413".into(),
+            remote_ports: String::new(),
+            local_addresses: vec![],
+            remote_addresses: vec![],
+            profiles: vec!["private".into(), "public".into()],
+            app: String::new(),
+            program: String::new(),
+            interface: String::new(),
+            origin: "nfua-firewall".into(),
+            enabled: true,
+            status: "active".into(),
+            route: false,
+        });
+        let vs2 = verdicts(&st2, std::slice::from_ref(&tcp_sock));
+        assert_eq!(vs2[0].verdict, "blocked");
+        assert!(vs2[0].why.contains("Block Torrent"), "{}", vs2[0].why);
+
+        // 3. Partial block-all-public blocks a public-only allow rule even when private network is open.
+        let mut st3 = demo_mock_state(true);
+        st3.networks.push(NetworkItem {
+            name: "wlan0".into(),
+            state: "up".into(),
+            category: "public".into(),
+        });
+        st3.block_all.public = true;
+        st3.rules = Some(vec![FwRule {
+            id: "r-pub".into(),
+            name: "Public only 8080".into(),
+            group: String::new(),
+            description: String::new(),
+            direction: "in".into(),
+            action: "allow".into(),
+            protocol: "tcp".into(),
+            local_ports: "8080".into(),
+            remote_ports: String::new(),
+            local_addresses: vec![],
+            remote_addresses: vec![],
+            profiles: vec!["public".into()],
+            app: String::new(),
+            program: String::new(),
+            interface: String::new(),
+            origin: "nfua-firewall".into(),
+            enabled: true,
+            status: "active".into(),
+            route: false,
+        }]);
+        let sock_8080 = ListeningSocket {
+            proto: "tcp".into(),
+            address: "0.0.0.0".into(),
+            port: 8080,
+            process: "web".into(),
+            pid: Some(13),
+            scope: "network".into(),
+        };
+        assert_eq!(verdicts(&st3, &[sock_8080])[0].verdict, "blocked");
+    }
+
+    #[test]
+    fn test_turn_on_plan_public_only_never_prechecks_torrent_or_public_profile() {
+        let mut st = demo_mock_state(false);
+        st.categories.insert("wlan0".into(), "public".into());
+        st.networks = vec![NetworkItem {
+            name: "wlan0".into(),
+            state: "up".into(),
+            category: "public".into(),
+        }];
+        st.profiles.push(AppProfile {
+            name: "Torrent Client".into(),
+            title: "Torrent Client".into(),
+            ports: "51413/tcp|51413/udp".into(),
+            ..Default::default()
+        });
+        let plan = turn_on_plan(&st, &[], &HashMap::new());
+        let torrent = plan.iter().find(|p| p.key == "torrent").expect("torrent item");
+        assert!(!torrent.on, "Torrent Client must default off when only Public networks exist");
+        assert_eq!(torrent.fields["profiles"], json!(["private"]));
     }
 }
 

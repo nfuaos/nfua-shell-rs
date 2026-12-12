@@ -12,6 +12,7 @@ mod gate;
 mod journal;
 mod kb_view;
 mod keyboard;
+mod layouts;
 mod look;
 mod model;
 mod names;
@@ -32,7 +33,9 @@ use readers::CollectResult;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -54,8 +57,8 @@ usage: nfua-keybinder [--list [--json] [--all] [--layer L] [--key K]] [--plan \"
   --undo [ID]         undo the last change (or change ID) of the journal
   --changes [--json]  the journal: every change, what it did, its backup
   --changed-keys      shortcut properties changed through Key Binder (net of undos), one per line
-  --export FILE       write a profile of the own shortcut lists + remaps (read only)
-  --import FILE       make the shortcut lists + remaps equal to a profile (backup first)
+  --export FILE       write a profile of the own shortcut lists + remaps (read only, 0600, fails if exists)
+  --import FILE [--yes]  dry-run planned changes for a profile; pass --yes to backup and apply
   --backups           list the automatic backups
   --restore-backup F  put a backup (or profile) back
   --reset-remaps      remove every own key remap and load the plain keyboard map again
@@ -70,6 +73,32 @@ usage: nfua-keybinder [--list [--json] [--all] [--layer L] [--key K]] [--plan \"
   --theme dark|light  override theme for this window session
   --shot FILE       render window offscreen at current HiDPI scale, save PNG, and exit
 ";
+
+/// Every command word other than `--list`: with one of these, `--json` is only an output format.
+const COMMANDS: [&str; 15] = [
+    "--changes",
+    "--status",
+    "--undo",
+    "--import",
+    "--restore-backup",
+    "--reset-remaps",
+    "--apply-remaps",
+    "--plan",
+    "--plan-restore-all",
+    "--export",
+    "--backups",
+    "--changed-keys",
+    "--overlay",
+    "--overlay-status",
+    "--version",
+];
+
+/// Whether the arguments ask for the binding list: `--list`, or `--json` alone. Next to another
+/// command `--json` only shapes that command's output (`--import F --json`, `--changes --json`).
+fn lists_bindings(args: &[String]) -> bool {
+    has_flag(args, "--list")
+        || (has_flag(args, "--json") && !COMMANDS.iter().any(|c| has_flag(args, c)))
+}
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
@@ -205,6 +234,36 @@ fn setup_running(display: &str) -> bool {
     false
 }
 
+/// Exclusive lock for loading the remaps, released when the returned file closes. `None` (no
+/// lock file possible) still loads: the lock only orders loaders, it guards no data.
+fn apply_lock() -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(store::folder);
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(dir.join("nfua-keybinder-remaps.lock"))
+        .ok()?;
+    // Bounded: a loader holds the lock for at most a few tool runs of `xkbapply::CMD_TIMEOUT`.
+    let end = Instant::now() + xkbapply::CMD_TIMEOUT * 4;
+    loop {
+        // SAFETY: `f` is an open descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(f);
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn cmd_apply_remaps(after_login: bool) -> i32 {
     let rem = store::read_remaps();
     if rem.is_empty() {
@@ -216,6 +275,14 @@ fn cmd_apply_remaps(after_login: bool) -> i32 {
         return 1;
     }
     let disp = env::var("DISPLAY").unwrap_or_default();
+    if disp.is_empty() {
+        eprintln!("{APP}: no X display to load the remaps into");
+        return 1;
+    }
+    // One loader at a time (a keyboard that is plugged in and out quickly starts several): the
+    // next one waits for the running one, then loads on top of the newest keyboard map. Every
+    // step below has a time limit, so the wait is bounded.
+    let _lock = apply_lock();
     if after_login {
         let end = Instant::now() + Duration::from_secs(30);
         std::thread::sleep(Duration::from_secs(2));
@@ -298,6 +365,47 @@ fn write_command(word: &str, args: &[String]) -> i32 {
                 println!("nothing to change: the settings already equal {f}");
                 return 0;
             }
+            if word == "--import" && !has_flag(args, "--yes") {
+                if has_flag(args, "--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "dry_run": true,
+                            "file": f,
+                            "ops": ops,
+                        }))
+                        .unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!("Planned changes for {f} ({} op(s)):", ops.len());
+                    for op in &ops {
+                        let kind = op.get("kind").and_then(Value::as_str).unwrap_or("op");
+                        match kind {
+                            "xfconf" => {
+                                let p = op.get("path").and_then(Value::as_str).unwrap_or("");
+                                match op.get("after").and_then(Value::as_str) {
+                                    Some(v) => println!("  set {p} = {v:?}"),
+                                    None => println!("  reset {p}"),
+                                }
+                            }
+                            "remaps" => {
+                                println!("  xkb remaps = {}", op.get("after").unwrap_or(&Value::Null));
+                            }
+                            "file" => {
+                                let p = op.get("path").and_then(Value::as_str).unwrap_or("");
+                                if op.get("after").is_some_and(Value::is_null) {
+                                    println!("  remove {p}");
+                                } else {
+                                    println!("  write {p}");
+                                }
+                            }
+                            _ => println!("  {op}"),
+                        }
+                    }
+                    println!("(dry run: nothing changed; pass --yes to apply)");
+                }
+                return 0;
+            }
             let base = Path::new(&f)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -359,15 +467,16 @@ fn write_command(word: &str, args: &[String]) -> i32 {
             }
             match apply::reset_remaps() {
                 Ok(e) => {
-                    println!(
-                        "the own key remaps are gone (journal entry {}){}",
-                        e["id"],
-                        if has_disp {
-                            ""
-                        } else {
-                            "; no X display here: sign in again for a clean keyboard"
+                    let tail = match apply::x_reload_error(&e) {
+                        Some(why) => format!(
+                            "; the X display could not be reached ({why}): sign in again for a clean keyboard"
+                        ),
+                        None if !has_disp => {
+                            "; no X display here: sign in again for a clean keyboard".to_string()
                         }
-                    );
+                        None => String::new(),
+                    };
+                    println!("the own key remaps are gone (journal entry {}){tail}", e["id"]);
                     0
                 }
                 Err(apply::ApplyError::Permission(why)) => {
@@ -394,7 +503,7 @@ fn dispatch(args: &[String]) -> i32 {
         println!("{APP} {VERSION}");
         return 0;
     }
-    if has_flag(args, "--list") || (has_flag(args, "--json") && !has_flag(args, "--changes")) {
+    if lists_bindings(args) {
         let r = readers::collect();
         let bs = match filter_bindings(&r, args) {
             Ok(v) => v,
@@ -532,9 +641,23 @@ fn dispatch(args: &[String]) -> i32 {
             }
         };
         let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
-        if let Err(e) = fs::write(&dst, body) {
-            eprintln!("{APP}: {e}");
-            return 1;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&dst)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(body.as_bytes()) {
+                    eprintln!("{APP}: {e}");
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("{APP}: {e}");
+                return 1;
+            }
         }
         let n_xf = snap["xfconf"].as_object().map(|m| m.len()).unwrap_or(0);
         let n_rm = snap["xkb"]["remaps"]
@@ -605,7 +728,8 @@ fn dispatch(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

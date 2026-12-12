@@ -4,6 +4,8 @@
 use crate::combo::{self, Mods};
 use crate::draw::{self, RectF};
 use crate::keyboard::{self, KeyDef};
+use crate::layouts;
+pub use crate::layouts::KeyLegend;
 use crate::look::Palette;
 use crate::model::{is_shown, Binding, KINDS};
 use crate::readers::CollectResult;
@@ -11,6 +13,8 @@ use crate::xkb::Keymap;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub type TooltipLine = ((u8, u8, u8), String, String, String);
 
 pub fn mod_of_key(name: &str) -> Option<&'static str> {
     match name {
@@ -80,53 +84,80 @@ fn extra_short(sym: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns `(main_label, small_upper_label)` of a physical key in layout `group`.
-pub fn key_label(name: &str, keymap: Option<&Keymap>, group: usize, keysym: Option<&str>) -> (String, String) {
+/// Resolve `(main, shifted, altgr)` keycap legend for a physical key in `group`
+/// (using live compiled XKB `keymap` when it matches `layout_code`, with built-in
+/// global layout tables as a seamless fallback).
+pub fn key_legend_for(
+    name: &str,
+    keymap: Option<&Keymap>,
+    group: usize,
+    layout_code: Option<&str>,
+    keysym: Option<&str>,
+) -> KeyLegend {
     if let Some(rest) = name.strip_prefix("FK") {
         if let Ok(n) = rest.parse::<u32>() {
-            return (format!("F{n}"), String::new());
+            return KeyLegend::new(format!("F{n}"), "", "");
         }
     }
     if let Some(sp) = special_label(name) {
-        return (sp.to_string(), String::new());
+        return KeyLegend::new(sp, "", "");
     }
-    let Some(km) = keymap else {
-        return (name.to_string(), String::new());
-    };
     if name.starts_with("KP") {
-        let c1 = km.char_at(name, 0, 1);
-        let c0 = km.char_at(name, 0, 0);
-        let chosen = if !c1.is_empty() {
-            c1
-        } else if !c0.is_empty() {
-            c0
-        } else {
-            name
-        };
-        return (chosen.to_string(), String::new());
+        if let Some(km) = keymap {
+            let c1 = km.char_at(name, 0, 1);
+            let c0 = km.char_at(name, 0, 0);
+            let chosen = if !c1.is_empty() {
+                c1
+            } else if !c0.is_empty() {
+                c0
+            } else {
+                name
+            };
+            return KeyLegend::new(chosen, "", "");
+        }
+        return KeyLegend::new(name, "", "");
     }
+
+    let km_code = keymap.and_then(|km| km.layout_codes.get(group).map(String::as_str));
+    let eff_code = layout_code.or(km_code);
+    let code_matches = match (km_code, layout_code) {
+        (Some(kc), Some(lc)) => layouts::base_layout_code(kc) == layouts::base_layout_code(lc),
+        (Some(_), None) => true,
+        _ => false,
+    };
+
     let sym = keysym
-        .or_else(|| km.sym(name, group, 0))
-        .or_else(|| km.sym(name, 0, 0));
+        .or_else(|| keymap.filter(|_| code_matches).and_then(|km| km.exact_sym(name, group, 0)))
+        .or_else(|| keymap.and_then(|km| km.sym(name, 0, 0)));
     if let Some(s) = sym {
         if let Some(short) = extra_short(s) {
-            return (short.to_string(), String::new());
+            return KeyLegend::new(short, "", "");
         }
     }
-    let mut c0 = km.char_at(name, group, 0);
-    let mut c1 = km.char_at(name, group, 1);
-    if c0.is_empty() && group > 0 {
-        c0 = km.char_at(name, 0, 0);
-        c1 = km.char_at(name, 0, 1);
-    }
-    if !c0.is_empty() {
-        let up = c0.to_uppercase();
-        if up == c1 || (c1.is_empty() && c0.chars().all(|c| c.is_alphabetic())) {
-            return (up, String::new());
+
+    if let Some(km) = keymap.filter(|_| code_matches) {
+        let c0 = km.exact_char_at(name, group, 0);
+        let c1 = km.exact_char_at(name, group, 1);
+        if !c0.is_empty() || !c1.is_empty() {
+            let (main, shifted) = layouts::normalize_pair(c0, c1);
+            let altgr = eff_code
+                .map(|c| layouts::altgr_legend(c, name))
+                .unwrap_or("")
+                .to_string();
+            return KeyLegend::new(main, shifted, altgr);
         }
-        return (c0.to_string(), c1.to_string());
     }
+
+    if let Some(code) = eff_code.or(if keymap.is_none() { Some("us") } else { None }) {
+        if let Some(leg) = layouts::fallback_key_legend(code, name) {
+            return leg;
+        }
+    }
+
     if let Some(s) = sym {
+        if let Some(glyph) = layouts::dead_keysym_glyph(s) {
+            return KeyLegend::new(glyph, "", "");
+        }
         let t = combo::key_text(Some(s));
         let shown = if t.chars().count() <= 6 {
             t
@@ -134,9 +165,21 @@ pub fn key_label(name: &str, keymap: Option<&Keymap>, group: usize, keysym: Opti
             let cut: String = t.chars().take(5).collect();
             format!("{cut}…")
         };
-        return (shown, String::new());
+        return KeyLegend::new(shown, "", "");
     }
-    (name.to_string(), String::new())
+    KeyLegend::new(name, "", "")
+}
+
+/// Returns `(main_label, small_upper_label)` of a physical key in layout `group`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn key_label(
+    name: &str,
+    keymap: Option<&Keymap>,
+    group: usize,
+    keysym: Option<&str>,
+) -> (String, String) {
+    let leg = key_legend_for(name, keymap, group, None, keysym);
+    (leg.main, leg.shifted)
 }
 
 pub struct KeyboardCanvas {
@@ -333,11 +376,30 @@ impl KeyboardCanvas {
             draw::fill_rrect_corner_tri(surf, r, rad, side, pal.text_dim, pal.corner_alpha);
         }
 
-        // Key labels
-        let (main_text, small) = key_label(&k.name, result.keymap.as_ref(), self.group, k.keysym.as_deref());
+        // Key labels (primary + shifted secondary + optional AltGr/IME legend)
+        let layouts = result.spec.layouts();
+        let layout_code = layouts.get(self.group).map(String::as_str);
+        let leg = key_legend_for(
+            &k.name,
+            result.keymap.as_ref(),
+            self.group,
+            layout_code,
+            k.keysym.as_deref(),
+        );
+        let main_text = leg.main;
+        let small = leg.shifted;
+        let altgr_text = leg.altgr;
         let inset = u * 0.1;
         let main_lpx = ((u * if main_text.chars().count() <= 2 { 0.26 } else { 0.20 }) / scale).max(6.0);
-        let main_col = if lit_mod { pal.layer_mod } else { pal.text };
+        let shift_on = self.layer.contains("shift");
+        let main_col = if lit_mod {
+            pal.layer_mod
+        } else if shift_on && !small.is_empty() {
+            pal.text_dim
+        } else {
+            pal.text
+        };
+        let small_col = if shift_on { pal.layer_mod } else { pal.text_dim };
         let clip_x = (r.right() - inset * 0.5) as i32;
 
         if !small.is_empty() {
@@ -353,7 +415,7 @@ impl KeyboardCanvas {
                 sm_lpx,
                 scale,
                 FontRole::UiRegular,
-                pal.text_dim,
+                small_col,
             );
             let (m_asc, _, _) = text.line_metrics(main_lpx, scale, FontRole::UiRegular);
             let ty2 = (r.y + inset * 0.6 + u * 0.22) as i32 + m_asc;
@@ -366,7 +428,7 @@ impl KeyboardCanvas {
                 main_lpx,
                 scale,
                 FontRole::UiRegular,
-                pal.text,
+                main_col,
             );
         } else if !main_text.is_empty() {
             let (m_asc, _, _) = text.line_metrics(main_lpx, scale, FontRole::UiRegular);
@@ -410,12 +472,13 @@ impl KeyboardCanvas {
         }
 
         // Layer binding count (bottom-right, bold)
+        let mut count_w = 0i32;
         if !in_layer.is_empty() {
             let cnt_s = in_layer.len().to_string();
             let c_lpx = ((u * 0.27) / scale).max(6.0);
-            let cw = text.measure_width(&cnt_s, c_lpx, scale, FontRole::UiBold);
+            count_w = text.measure_width(&cnt_s, c_lpx, scale, FontRole::UiBold);
             let (_, desc, _) = text.line_metrics(c_lpx, scale, FontRole::UiBold);
-            let cx = (r.right() - inset) as i32 - cw;
+            let cx = (r.right() - inset) as i32 - count_w;
             let cy = (r.bottom() - inset * 0.5) as i32 - desc.abs().min(4);
             surf.draw_text(
                 text,
@@ -429,6 +492,8 @@ impl KeyboardCanvas {
                 pal.text_count,
             );
         }
+
+        let mut bottom_left_busy = !remaps.is_empty();
 
         // All-layer total Σn (top-right or bottom-left when label is wide)
         if !total.is_empty() && total.len() != in_layer.len() {
@@ -461,6 +526,7 @@ impl KeyboardCanvas {
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
+                bottom_left_busy = true;
             }
         }
 
@@ -481,6 +547,7 @@ impl KeyboardCanvas {
                 pal.conflict,
                 255,
             );
+            bottom_left_busy = true;
         }
         if in_layer.iter().any(|b| b.state == "missing" && b.mods == self.layer) {
             let m_lpx = ((u * 0.22) / scale).max(6.0);
@@ -496,6 +563,34 @@ impl KeyboardCanvas {
                 FontRole::UiBold,
                 pal.missing,
             );
+            bottom_left_busy = true;
+        }
+
+        // AltGr / IME tertiary legend (bottom-left, subtle, non-colliding)
+        if !bottom_left_busy && !altgr_text.is_empty() {
+            let a_lpx = ((u * 0.16) / scale).max(6.0);
+            let aw = text.measure_width(&altgr_text, a_lpx, scale, FontRole::UiRegular);
+            let ax = (r.x + inset) as i32;
+            let right_lim = if count_w > 0 {
+                (r.right() - inset) as i32 - count_w - (2.0 * scale).round() as i32
+            } else {
+                clip_x
+            };
+            if ax + aw <= right_lim {
+                let (_, a_desc, _) = text.line_metrics(a_lpx, scale, FontRole::UiRegular);
+                let ay = (r.bottom() - inset * 0.5) as i32 - a_desc.abs().min(3);
+                surf.draw_text(
+                    text,
+                    ax,
+                    ay,
+                    right_lim,
+                    &altgr_text,
+                    a_lpx,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
         }
 
         // Outlines: search, hover, selection glow
@@ -522,7 +617,7 @@ impl KeyboardCanvas {
         }
     }
 
-    pub fn tooltip_lines(&self, result: &CollectResult, key: &str) -> Vec<((u8, u8, u8), String, String, String)> {
+    pub fn tooltip_lines(&self, result: &CollectResult, key: &str) -> Vec<TooltipLine> {
         let mut bs = Self::bindings_on(result, key, None);
         if bs.is_empty() {
             return Vec::new();

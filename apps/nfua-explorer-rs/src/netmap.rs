@@ -12,7 +12,7 @@
 //! - `"map_history": ["\\\\server\\share", "/path", ...]`
 //!
 //! Credentials are never logged, stored in argv, or passed via environment variables.
-//! Automated/test sessions (`CLAUDE*` / `NFUA_AUTOMATION`) never run live `gio mount`
+//! Automated/test sessions (agent-session env / `NFUA_AUTOMATION`) never run live `gio mount`
 //! against real network shares unless explicitly overridden by `NFUA_EXPLORER_NETMOUNT`
 //! or `NFUA_EXPLORER_ALLOW_LIVE_GIO`.
 
@@ -153,7 +153,7 @@ sys.exit(0)
 // Target Parsing & Normalization
 // ---------------------------------------------------------------------------
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -173,7 +173,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn percent_encode_segment(s: &str) -> String {
+pub(crate) fn percent_encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -429,8 +429,7 @@ fn last_meaningful_line(stderr: &str, stdout: &str) -> String {
     let pick = |s: &str| -> Option<String> {
         s.lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
-            .last()
+            .rfind(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
             .map(|l| {
                 if let Some(rest) = l.strip_prefix("gio: ") {
                     rest.split_once(": ").map(|(_, tail)| tail).unwrap_or(rest).to_string()
@@ -558,7 +557,7 @@ pub fn mount_target(target: &MapTarget, creds: Option<&Credentials>) -> Result<P
                     }
                     used_gio = true;
                     let out = Command::new("gio")
-                        .args(["mount", &uri])
+                        .args(["mount", "--", &uri])
                         .env("LC_ALL", "C.UTF-8")
                         .env_remove("LANGUAGE")
                         .env_remove("LC_MESSAGES")
@@ -617,7 +616,7 @@ pub fn unmount_target(target: &MapTarget) -> Result<(), String> {
         return Ok(());
     };
     let out = Command::new("gio")
-        .args(["mount", "-u", &uri])
+        .args(["mount", "-u", "--", &uri])
         .stdin(Stdio::null())
         .output()
         .map_err(|_| "The gio program is not installed.".to_string())?;

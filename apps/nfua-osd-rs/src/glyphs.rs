@@ -49,8 +49,8 @@ pub fn draw(pixmap: &mut Pixmap, name: &str, cx: f32, cy: f32, size: f32, color:
         "speaker3" => draw_speaker(pixmap, 3, &stroke_paint, &stroke, transform),
         "mute" => {
             draw_speaker_body(pixmap, &stroke_paint, &stroke, transform);
-            stroke_line(pixmap, 3.5, -4.0, 11.0, 3.5, &stroke_paint, &stroke, transform);
-            stroke_line(pixmap, 11.0, -4.0, 3.5, 3.5, &stroke_paint, &stroke, transform);
+            stroke_line(pixmap, (3.5, -4.0), (11.0, 3.5), &stroke_paint, &stroke, transform);
+            stroke_line(pixmap, (11.0, -4.0), (3.5, 3.5), &stroke_paint, &stroke, transform);
         }
         "sun" => draw_sun(pixmap, &stroke_paint, &stroke, transform),
         "play" => fill_poly(
@@ -84,12 +84,12 @@ pub fn draw(pixmap: &mut Pixmap, name: &str, cx: f32, cy: f32, size: f32, color:
         "airplane" => draw_airplane(pixmap, &stroke_paint, &stroke, transform),
         "airplane_off" => {
             draw_airplane(pixmap, &stroke_paint, &stroke, transform);
-            stroke_line(pixmap, -11.0, -11.0, 11.0, 11.0, &stroke_paint, &stroke, transform);
+            stroke_line(pixmap, (-11.0, -11.0), (11.0, 11.0), &stroke_paint, &stroke, transform);
         }
         "touchpad" => draw_touchpad(pixmap, &stroke_paint, &stroke, transform),
         "touchpad_off" => {
             draw_touchpad(pixmap, &stroke_paint, &stroke, transform);
-            stroke_line(pixmap, -11.0, -11.0, 11.0, 11.0, &stroke_paint, &stroke, transform);
+            stroke_line(pixmap, (-11.0, -11.0), (11.0, 11.0), &stroke_paint, &stroke, transform);
         }
         _ => return false,
     }
@@ -151,10 +151,8 @@ fn draw_sun(pixmap: &mut Pixmap, paint: &Paint, stroke: &Stroke, transform: Tran
         let a = (i as f32) * PI / 4.0;
         stroke_line(
             pixmap,
-            7.5 * a.cos(),
-            7.5 * a.sin(),
-            11.0 * a.cos(),
-            11.0 * a.sin(),
+            (7.5 * a.cos(), 7.5 * a.sin()),
+            (11.0 * a.cos(), 11.0 * a.sin()),
             paint,
             stroke,
             transform,
@@ -195,23 +193,21 @@ fn draw_touchpad(pixmap: &mut Pixmap, paint: &Paint, stroke: &Stroke, transform:
     if let Some(path) = rounded_rect_path(-9.5, -8.0, 19.0, 16.0, 2.0) {
         pixmap.stroke_path(&path, paint, stroke, transform, None);
     }
-    stroke_line(pixmap, -9.5, 3.5, 9.5, 3.5, paint, stroke, transform);
-    stroke_line(pixmap, 0.0, 3.5, 0.0, 8.0, paint, stroke, transform);
+    stroke_line(pixmap, (-9.5, 3.5), (9.5, 3.5), paint, stroke, transform);
+    stroke_line(pixmap, (0.0, 3.5), (0.0, 8.0), paint, stroke, transform);
 }
 
 fn stroke_line(
     pixmap: &mut Pixmap,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
     paint: &Paint,
     stroke: &Stroke,
     transform: Transform,
 ) {
     let mut pb = PathBuilder::new();
-    pb.move_to(x0, y0);
-    pb.line_to(x1, y1);
+    pb.move_to(p0.0, p0.1);
+    pb.line_to(p1.0, p1.1);
     if let Some(path) = pb.finish() {
         pixmap.stroke_path(&path, paint, stroke, transform, None);
     }

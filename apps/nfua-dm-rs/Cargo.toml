@@ -1,0 +1,21 @@
+[package]
+name = "nfua-dm-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Pure-Rust X11 display manager (nfua-dm)"
+
+[[bin]]
+name = "nfua-dm"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+nfua-greeter-rs = { path = "../nfua-greeter-rs" }
+x11rb.workspace = true

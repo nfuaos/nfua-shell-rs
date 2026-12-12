@@ -45,8 +45,16 @@ pub struct Palette {
 impl Palette {
     pub fn from_snapshot(snap: &ThemeSnapshot, ui_style: UiStyle) -> Self {
         let is_light = snap.apps_mode == ThemeMode::Light;
-        let dark = !is_light;
         let tok = ModernTokens::from_mode_accent(is_light, &snap.accent);
+        Self::from_snapshot_with_tokens(snap, ui_style, tok)
+    }
+
+    pub fn from_snapshot_with_tokens(
+        snap: &ThemeSnapshot,
+        ui_style: UiStyle,
+        tok: ModernTokens,
+    ) -> Self {
+        let dark = !tok.is_light;
         let body = if dark { (0x20, 0x20, 0x20) } else { (0xff, 0xff, 0xff) };
         let accent = theme::ensure_visible_on_bg(
             theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7)),
@@ -209,10 +217,7 @@ pub fn load_error_icon(target_px: u32, critical: Rgb) -> IconPixmap {
         }
         let diag2 = ((px_f + py_f) - 32.0 * u).abs() * std::f32::consts::FRAC_1_SQRT_2;
         let along2 = (px_f - py_f + 32.0 * u) * 0.5;
-        if diag2 <= half_stroke && along2 >= x_min - half_stroke * 0.7 && along2 <= x_max + half_stroke * 0.7 {
-            return true;
-        }
-        false
+        diag2 <= half_stroke && along2 >= x_min - half_stroke * 0.7 && along2 <= x_max + half_stroke * 0.7
     };
 
     for y in 0..sz {
@@ -261,14 +266,51 @@ pub fn load_error_icon(target_px: u32, critical: Rgb) -> IconPixmap {
 mod tests {
     use super::*;
 
+    struct ThemeEnvGuard(Option<std::ffi::OsString>);
+    impl ThemeEnvGuard {
+        fn isolate() -> Self {
+            let prev = std::env::var_os("NFUA_SHELL_THEME_FILE");
+            // SAFETY: unit test runs serially with unique nonexistent file path; restored on drop.
+            unsafe {
+                std::env::set_var(
+                    "NFUA_SHELL_THEME_FILE",
+                    format!("/tmp/nfua-run-test-nonexistent-theme-{}.json", std::process::id()),
+                );
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for ThemeEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("NFUA_SHELL_THEME_FILE", v),
+                    None => std::env::remove_var("NFUA_SHELL_THEME_FILE"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_dual_mode_palette_classic_and_modern_c6() {
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        let _guard = ThemeEnvGuard::isolate();
         let classic = Palette::from_mode(ThemeMode::Dark, "#0078d7", UiStyle::Classic);
         assert!(!classic.is_modern());
         assert_eq!(classic.body, (0x20, 0x20, 0x20));
         assert_eq!(classic.error_badge_color(), classic.critical);
 
-        let modern_dark = Palette::from_mode(ThemeMode::Dark, "#3898ff", UiStyle::Modern);
+        let snap_dark = ThemeSnapshot {
+            apps_mode: ThemeMode::Dark,
+            shell_mode: ThemeMode::Dark,
+            accent: "#3898ff".to_string(),
+            font_smoothing: theme::font_smoothing(),
+        };
+        let modern_dark = Palette::from_snapshot_with_tokens(
+            &snap_dark,
+            UiStyle::Modern,
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff"),
+        );
         assert!(modern_dark.is_modern());
         assert_eq!(modern_dark.tok.canvas, (0x06, 0x07, 0x09));
         assert_eq!(modern_dark.tok.card, (0x12, 0x15, 0x1c));
@@ -278,7 +320,17 @@ mod tests {
         assert_eq!(modern_dark.tok.r_pill, 999);
         assert_eq!(modern_dark.error_badge_color(), modern_dark.tok.danger);
 
-        let modern_light = Palette::from_mode(ThemeMode::Light, "#0078d7", UiStyle::Modern);
+        let snap_light = ThemeSnapshot {
+            apps_mode: ThemeMode::Light,
+            shell_mode: ThemeMode::Light,
+            accent: "#0078d7".to_string(),
+            font_smoothing: theme::font_smoothing(),
+        };
+        let modern_light = Palette::from_snapshot_with_tokens(
+            &snap_light,
+            UiStyle::Modern,
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
+        );
         assert!(modern_light.is_modern());
         assert_eq!(modern_light.tok.canvas, (0xf5, 0xf6, 0xf9));
         assert_eq!(modern_light.tok.card, (0xff, 0xff, 0xff));

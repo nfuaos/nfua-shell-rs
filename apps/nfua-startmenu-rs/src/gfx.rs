@@ -11,7 +11,7 @@ use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt, SK, SO};
 use x11rb::protocol::xproto::{Rectangle, Window};
 use x11rb::rust_connection::RustConnection;
 
-use crate::catalog::{IconCache, NfuaOsLink, Rgb};
+use crate::catalog::{FileKind, IconCache, NfuaOsLink, Rgb};
 use crate::settings::home_dir;
 
 pub fn blend_rgb(fg: Rgb, bg: Rgb, a: f32) -> Rgb {
@@ -22,6 +22,7 @@ pub fn blend_rgb(fg: Rgb, bg: Rgb, a: f32) -> Rgb {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text_centered_v(
     surf: &mut ShmSurface,
     eng: &mut Option<TextEngine>,
@@ -43,6 +44,7 @@ pub fn draw_text_centered_v(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text_centered_hv(
     surf: &mut ShmSurface,
     eng: &mut Option<TextEngine>,
@@ -421,7 +423,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny
         pb.close();
         return pb.finish();
     }
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
     pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
@@ -435,6 +437,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny
     pb.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_rect(
     surface: &mut ShmSurface,
     x: i32,
@@ -491,6 +494,7 @@ pub fn draw_rounded_rect(
     blit_premul_pixmap(surface, x, y, &pm);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_border_only(
     surface: &mut ShmSurface,
     x: i32,
@@ -587,6 +591,27 @@ pub fn draw_vertical_gradient(
     }
 }
 
+/// Sample a 1-D color gradient at normalized `t` in `0.0..=1.0` from `(stop, Rgb)` pairs.
+fn sample_rgb_stops(stops: &[(f32, Rgb)], t: f32) -> Rgb {
+    let mut c = stops[0].1;
+    for pair in stops.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t >= t0 && t <= t1 {
+            let frac = if (t1 - t0).abs() < 1e-6 {
+                0.0
+            } else {
+                (t - t0) / (t1 - t0)
+            };
+            return blend_rgb(c1, c0, frac);
+        }
+    }
+    if t >= stops.last().unwrap().0 {
+        c = stops.last().unwrap().1;
+    }
+    c
+}
+
 /// Draw a 4-stop grayscale vertical gradient (exact match for Classic Shut down glass button).
 pub fn draw_stops_vgradient(
     surface: &mut ShmSurface,
@@ -599,27 +624,26 @@ pub fn draw_stops_vgradient(
     if w <= 0 || h <= 0 || stops.is_empty() {
         return;
     }
+    let rgb_stops: Vec<(f32, Rgb)> = stops.iter().map(|&(t, v)| (t, (v, v, v))).collect();
+    draw_rgb_stops_vgradient(surface, x, y, w, h, &rgb_stops);
+}
+
+/// Draw a multi-stop RGB vertical gradient (used by themed Classic Shut down glass buttons).
+pub fn draw_rgb_stops_vgradient(
+    surface: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    stops: &[(f32, Rgb)],
+) {
+    if w <= 0 || h <= 0 || stops.is_empty() {
+        return;
+    }
     let denom = (h - 1).max(1) as f32;
     for row in 0..h {
         let t = row as f32 / denom;
-        let mut v = stops[0].1;
-        for pair in stops.windows(2) {
-            let (t0, v0) = pair[0];
-            let (t1, v1) = pair[1];
-            if t >= t0 && t <= t1 {
-                let frac = if (t1 - t0).abs() < 1e-6 {
-                    0.0
-                } else {
-                    (t - t0) / (t1 - t0)
-                };
-                v = (v0 as f32 + (v1 as f32 - v0 as f32) * frac).round() as u8;
-                break;
-            }
-        }
-        if t >= stops.last().unwrap().0 {
-            v = stops.last().unwrap().1;
-        }
-        surface.fill_rect(x, y + row, w, 1, (v, v, v));
+        surface.fill_rect(x, y + row, w, 1, sample_rgb_stops(stops, t));
     }
 }
 
@@ -916,6 +940,7 @@ pub fn draw_modern_glyph(
 }
 
 /// Circular user avatar matching `modern_view.py::user_avatar_pixmap`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_user_avatar(
     surface: &mut ShmSurface,
     engine: &mut Option<TextEngine>,
@@ -1005,6 +1030,7 @@ pub fn draw_user_avatar(
 }
 
 /// 2x2 mini-icon folder preview tile matching `modern_view.py::render_folder_preview`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_folder_preview_2x2(
     surface: &mut ShmSurface,
     icons: &mut IconCache,
@@ -1048,6 +1074,7 @@ pub fn draw_folder_preview_2x2(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_app_icon(
     surface: &mut ShmSurface,
     icons: &mut IconCache,
@@ -1059,6 +1086,15 @@ pub fn draw_app_icon(
     size_px: i32,
     scale: f32,
 ) {
+    // Recent Items file-type icons: theme candidates, then crisp built-in vector art.
+    if let Some(kind) = FileKind::from_icon_name(icon_name) {
+        if let Some(img) = icons.load_file_kind(kind, size_px.max(1) as u32) {
+            let dx = x + (size_px - img.w as i32) / 2;
+            let dy = y + (size_px - img.h as i32) / 2;
+            blit_rgba_on_surface(surface, dx, dy, img.w, img.h, &img.rgba);
+            return;
+        }
+    }
     if !icon_name.is_empty() {
         if let Some(img) = icons.load_scaled(icon_name, size_px.max(1) as u32) {
             let dx = x + (size_px - img.w as i32) / 2;
@@ -1158,6 +1194,7 @@ pub fn draw_folder_icon(surface: &mut ShmSurface, x: i32, y: i32, size_px: i32) 
     surface.stroke_rect(x + 1, body_y, size_px - 2, body_h, 1, (0xb5, 0x7e, 0x18));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_link_icon(
     surface: &mut ShmSurface,
     icons: &mut IconCache,

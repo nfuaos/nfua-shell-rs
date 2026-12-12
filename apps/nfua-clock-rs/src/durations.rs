@@ -1,5 +1,7 @@
 //! Duration parsing and formatting matching `nfua_clock/durations.py` 1:1.
 
+use nfua_common_rs::i18n;
+
 pub const MAX_SECS: u64 = 7 * 24 * 3600;
 
 fn unit_seconds(u: &str) -> Option<f64> {
@@ -219,6 +221,53 @@ pub fn human(secs: f64) -> String {
     }
     if sec > 0 || parts.is_empty() {
         parts.push(format!("{sec} s"));
+    }
+    parts.join(" ")
+}
+
+/// Localized minute unit token extracted from `"+1 min"` (e.g. `"хв"` in Ukrainian).
+pub fn min_unit() -> String {
+    let tr = i18n::tr("+1 min");
+    let stripped = tr.trim_start_matches("+1").trim();
+    if stripped.is_empty() {
+        "min".into()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Localized duration formatting for display text (UI presets, cards, notifications).
+pub fn human_display(secs: f64) -> String {
+    let raw = human(secs);
+    if i18n::current_locale() == "en" {
+        return raw;
+    }
+    let tr_exact = i18n::tr_dyn(&raw);
+    if tr_exact.as_ref() != raw {
+        return tr_exact.into_owned();
+    }
+    let s = secs.round().max(0.0) as u64;
+    let h = s / 3600;
+    let rem = s % 3600;
+    let m = rem / 60;
+    let sec = rem % 60;
+    let min_tok = min_unit();
+    let sec_tok = i18n::tr("s");
+    if h == 1 && m == 0 && sec == 0 {
+        return i18n::tr("1 hour").to_owned();
+    }
+    if h == 2 && m == 0 && sec == 0 {
+        return i18n::tr("2 hours").to_owned();
+    }
+    let mut parts = Vec::new();
+    if h > 0 {
+        parts.push(format!("{h} h"));
+    }
+    if m > 0 {
+        parts.push(format!("{m} {min_tok}"));
+    }
+    if sec > 0 || parts.is_empty() {
+        parts.push(format!("{sec} {sec_tok}"));
     }
     parts.join(" ")
 }

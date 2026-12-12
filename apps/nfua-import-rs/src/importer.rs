@@ -8,20 +8,22 @@ use crate::safety;
 use crate::settings::{self, Settings, APP, DISPLAY_NAME};
 use crate::sha256::{open_nofollow, sha256_file};
 use crate::state::State;
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub const STAGE: &str = ".nfua-import-partial";
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -211,15 +213,96 @@ fn numbered(name: &str, n: usize) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn free_names(folder: &Path, names: &[String]) -> Vec<String> {
-    let mut n = 1usize;
+    free_names_from(folder, names, 1).1
+}
+
+fn free_names_from(folder: &Path, names: &[String], start_n: usize) -> (usize, Vec<String>) {
+    let mut n = start_n.max(1);
     while names
         .iter()
         .any(|x| fs::symlink_metadata(folder.join(numbered(x, n))).is_ok())
     {
         n += 1;
     }
-    names.iter().map(|x| numbered(x, n)).collect()
+    (n, names.iter().map(|x| numbered(x, n)).collect())
+}
+
+/// Atomically move `src` to `dst` without overwriting an existing destination.
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_dst = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(());
+            }
+            Err(le) if le.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            Err(le)
+                if matches!(
+                    le.raw_os_error(),
+                    Some(libc::EPERM | libc::EOPNOTSUPP | libc::EXDEV | libc::ENOSYS)
+                ) =>
+            {
+                if fs::symlink_metadata(dst).is_ok() {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                return fs::rename(src, dst);
+            }
+            Err(le) => return Err(le),
+        }
+    }
+    Err(err)
+}
+
+fn create_private_stage_dir(folder: &Path) -> Result<PathBuf, CopyErr> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = folder.join(format!("{STAGE}-{pid}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&stage) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&stage)
+                    .map_err(|e| CopyErr::Io(e.to_string()))?;
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                    return Err(CopyErr::Io("staging directory is not a real folder".into()));
+                }
+                if (meta.permissions().mode() & 0o777) != 0o700 {
+                    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| CopyErr::Io(e.to_string()))?;
+                }
+                return Ok(stage);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CopyErr::Io(e.to_string())),
+        }
+    }
+    Err(CopyErr::Io("could not create private staging directory".into()))
 }
 
 fn fsync_file(path: &Path) -> io::Result<()> {
@@ -279,6 +362,7 @@ fn copy_timestamps(src_meta: &fs::Metadata, dst_fd: libc::c_int) {
     }
 }
 
+#[derive(Debug)]
 enum CopyErr {
     Io(String),
     Gio(GioError),
@@ -291,7 +375,16 @@ fn copy_one(dev: &Device, f: &ScannedFile, dest: &Path) -> Result<(), CopyErr> {
         if let Some(ref src_path) = f.path {
             let mut src = open_nofollow(src_path).map_err(|e| CopyErr::Io(e.to_string()))?;
             let meta = src.metadata().map_err(|e| CopyErr::Io(e.to_string()))?;
-            let mut dst = File::create(dest).map_err(|e| CopyErr::Io(e.to_string()))?;
+            if !meta.file_type().is_file() {
+                return Err(CopyErr::Io("source is not a regular file".into()));
+            }
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(dest)
+                .map_err(|e| CopyErr::Io(e.to_string()))?;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
                 let n = src.read(&mut buf).map_err(|e| CopyErr::Io(e.to_string()))?;
@@ -351,7 +444,7 @@ fn verify_before_delete(dev: &Device, staged: &[StagedItem<'_>]) -> Result<(bool
         let Some(dest_path) = dest else {
             return Ok((false, Some("destination file verification failed".into())));
         };
-        if dev.kind == "folder" {
+        if dev.path.is_some() {
             if let Some(ref src_p) = x.file.path {
                 if same_local_file(dest_path, src_p) {
                     return Ok((false, Some("destination is identical to source".into())));
@@ -425,7 +518,7 @@ where
     };
 
     let mut sizes = SizeIndex::new(vec![plan.dest.photo.clone(), plan.dest.video.clone()]);
-    let mut stages: HashSet<PathBuf> = HashSet::new();
+    let mut stages: HashMap<PathBuf, PathBuf> = HashMap::new();
     // Target folders this run created: removed again at the end if nothing landed in them
     // (every item a duplicate, or the import was cancelled / failed).
     let mut created: Vec<PathBuf> = Vec::new();
@@ -464,9 +557,13 @@ where
                 created.push(folder.clone());
             }
             fs::create_dir_all(&folder).map_err(|e| CopyErr::Io(e.to_string()))?;
-            let stage = folder.join(STAGE);
-            fs::create_dir_all(&stage).map_err(|e| CopyErr::Io(e.to_string()))?;
-            stages.insert(stage.clone());
+            let stage = if let Some(existing) = stages.get(&folder) {
+                existing.clone()
+            } else {
+                let sdir = create_private_stage_dir(&folder)?;
+                stages.insert(folder.clone(), sdir.clone());
+                sdir
+            };
 
             for (n, f) in b.files.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
@@ -492,7 +589,7 @@ where
                 }
                 let digest = sha256_file(&sp).map_err(|e| CopyErr::Io(e.to_string()))?;
                 let mut skip = HashSet::new();
-                if dev.kind == "folder" {
+                if dev.path.is_some() {
                     if let Some(ref src_p) = f.path {
                         skip.insert(safety::resolve_realpath(src_p));
                     }
@@ -517,19 +614,61 @@ where
                 .iter()
                 .map(|&idx| staged[idx].file.name.clone())
                 .collect();
-            let assigned = free_names(&folder, &fresh_names);
-
-            for (idx, nm) in fresh_indices.iter().copied().zip(assigned.into_iter()) {
-                let final_p = folder.join(&nm);
-                fs::rename(&staged[idx].stage_path, &final_p)
-                    .map_err(|e| CopyErr::Io(e.to_string()))?;
-                let sz = fs::metadata(&final_p)
-                    .map_err(|e| CopyErr::Io(e.to_string()))?
-                    .len();
-                st.add_hash(&staged[idx].digest, &final_p, sz);
-                sizes.add(&final_p, sz, &staged[idx].digest);
-                staged[idx].final_path = Some(final_p);
-                res.files += 1;
+            if !fresh_indices.is_empty() {
+                let mut next_n = 1usize;
+                const MAX_RENAME_ATTEMPTS: usize = 10_000;
+                let mut placed_ok = false;
+                for _attempt in 0..MAX_RENAME_ATTEMPTS {
+                    let (used_n, assigned) = free_names_from(&folder, &fresh_names, next_n);
+                    let mut moved: Vec<(usize, PathBuf)> = Vec::new();
+                    let mut collision = false;
+                    for (idx, nm) in fresh_indices.iter().copied().zip(assigned) {
+                        let final_p = folder.join(&nm);
+                        match rename_noreplace(&staged[idx].stage_path, &final_p) {
+                            Ok(()) => moved.push((idx, final_p)),
+                            Err(e)
+                                if e.kind() == io::ErrorKind::AlreadyExists
+                                    || e.raw_os_error() == Some(libc::EEXIST) =>
+                            {
+                                collision = true;
+                                break;
+                            }
+                            Err(e) => {
+                                for (midx, mp) in moved.into_iter().rev() {
+                                    let _ = rename_noreplace(&mp, &staged[midx].stage_path);
+                                }
+                                return Err(CopyErr::Io(e.to_string()));
+                            }
+                        }
+                    }
+                    if collision {
+                        for (midx, mp) in moved.into_iter().rev() {
+                            if let Err(re) = rename_noreplace(&mp, &staged[midx].stage_path) {
+                                return Err(CopyErr::Io(format!(
+                                    "rollback failed after collision: {re}"
+                                )));
+                            }
+                        }
+                        next_n = used_n.saturating_add(1);
+                        continue;
+                    }
+                    for (idx, final_p) in moved {
+                        let sz = fs::metadata(&final_p)
+                            .map_err(|e| CopyErr::Io(e.to_string()))?
+                            .len();
+                        st.add_hash(&staged[idx].digest, &final_p, sz);
+                        sizes.add(&final_p, sz, &staged[idx].digest);
+                        staged[idx].final_path = Some(final_p);
+                        res.files += 1;
+                    }
+                    placed_ok = true;
+                    break;
+                }
+                if !placed_ok {
+                    return Err(CopyErr::Io(
+                        "could not find a free filename after retries".into(),
+                    ));
+                }
             }
 
             for x in &staged {
@@ -645,9 +784,9 @@ where
         tell(i + 1, "", &res);
     }
 
-    // Cleanup staging dirs
+    // Cleanup per-run staging dirs
     let prefix = format!("{pid}-");
-    for stage in stages {
+    for (_, stage) in stages {
         if let Ok(rd) = fs::read_dir(&stage) {
             for ent in rd.flatten() {
                 if ent.file_name().to_string_lossy().starts_with(&prefix) {
@@ -699,6 +838,43 @@ pub fn result_text(res: &ImportResult) -> String {
     parts.join(", ")
 }
 
+pub fn result_text_ui(res: &ImportResult) -> String {
+    if i18n::current_locale() != "uk" {
+        return result_text(res);
+    }
+    let mut parts = Vec::new();
+    let n = res.imported;
+    parts.push(format!(
+        "імпортовано {}",
+        plan::plural_uk(n, "елемент", "елементи", "елементів")
+    ));
+    if res.duplicates > 0 {
+        parts.push(format!(
+            "{} уже на цьому ПК",
+            plan::fmt_num_u64(res.duplicates as u64)
+        ));
+    }
+    if res.deleted > 0 {
+        parts.push(format!(
+            "{} видалено з пристрою",
+            plan::fmt_num_u64(res.deleted as u64)
+        ));
+    }
+    if res.kept_on_device > 0 {
+        parts.push(format!(
+            "{} залишено на пристрої (копію не перевірено)",
+            plan::fmt_num_u64(res.kept_on_device as u64)
+        ));
+    }
+    if res.failed > 0 {
+        parts.push(format!(
+            "{} не вдалося",
+            plan::fmt_num_u64(res.failed as u64)
+        ));
+    }
+    parts.join(", ")
+}
+
 pub fn notify_send(summary: &str, body: &str, urgent: bool) -> bool {
     let cmd = match std::env::var("NFUA_IMPORT_NOTIFY") {
         Ok(c) if !c.is_empty() => c,
@@ -715,7 +891,7 @@ pub fn notify_send(summary: &str, body: &str, urgent: bool) -> bool {
     Command::new(cmd)
         .args([
             "-a",
-            DISPLAY_NAME,
+            i18n::tr(DISPLAY_NAME),
             "-i",
             APP,
             "-u",
@@ -773,4 +949,65 @@ pub fn capitalize_first(s: &str) -> String {
 #[allow(dead_code)]
 pub fn default_settings_ref() -> Settings {
     settings::load()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rename_noreplace_never_overwrites_and_private_stage_perms() {
+        let root = std::env::temp_dir().join(format!(
+            "nfua-import-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let stage = create_private_stage_dir(&root).unwrap();
+        let st_mode = fs::symlink_metadata(&stage).unwrap().permissions().mode() & 0o777;
+        assert_eq!(st_mode, 0o700);
+
+        let src = stage.join("a.jpg");
+        let dst = root.join("IMG_1.jpg");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&dst, b"EXISTING").unwrap();
+
+        let err = rename_noreplace(&src, &dst).unwrap_err();
+        assert!(
+            err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(libc::EEXIST)
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+
+        let dst2 = root.join("IMG_1 (2).jpg");
+        rename_noreplace(&src, &dst2).unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"NEW");
+
+        // verify_before_delete must refuse deleting a "card" file whose dup points to itself
+        let mut dev = crate::devices::folder_device(&root);
+        dev.kind = "card".into();
+        let digest = sha256_file(&dst2).unwrap();
+        let sf = ScannedFile {
+            rel: "IMG_1 (2).jpg".into(),
+            name: "IMG_1 (2).jpg".into(),
+            size: 3,
+            mtime: None,
+            uri: format!("file://{}", dst2.display()),
+            path: Some(dst2.clone()),
+            time: None,
+            time_src: None,
+        };
+        let staged = vec![StagedItem {
+            file: &sf,
+            stage_path: stage.join("unused"),
+            digest,
+            dup: Some(dst2.clone()),
+            final_path: None,
+        }];
+        let (ok, why) = verify_before_delete(&dev, &staged).unwrap();
+        assert!(!ok);
+        assert_eq!(why.as_deref(), Some("destination is identical to source"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

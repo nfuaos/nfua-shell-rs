@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window};
 use x11rb::rust_connection::RustConnection;
 
 /// How long a real gamepad button/axis event inhibits idle blanking and suspend.
@@ -113,13 +113,13 @@ impl GamepadTracker {
         self.last_activity
     }
 
-    pub fn is_active(&self, now: Instant) -> bool {
-        should_inhibit_idle(false, self.last_activity, now)
+    /// Time of the last real controller input seen so far.
+    pub fn last_activity_at(&self) -> Option<Instant> {
+        self.last_activity
     }
 
-    /// Drain pending non-blocking `js_event` packets from `js0..js3` and report whether
-    /// controller input occurred within [`GAMEPAD_INHIBIT_DURATION`].
-    pub fn poll(&mut self, now: Instant) -> bool {
+    /// Open any `js0..js3` that appeared since the last call (device hotplug).
+    pub fn rescan(&mut self) {
         for idx in 0..MAX_JS_SLOTS {
             if self.slots[idx].is_none() {
                 let path = self.input_dir.join(format!("js{idx}"));
@@ -131,6 +131,29 @@ impl GamepadTracker {
                     self.slots[idx] = Some(file);
                 }
             }
+        }
+    }
+
+    /// Open controller fds, for the daemon's `poll()` set.
+    pub fn raw_fds(&self) -> Vec<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        self.slots.iter().flatten().map(AsRawFd::as_raw_fd).collect()
+    }
+
+    /// The directory watched for controller hotplug.
+    pub fn input_dir(&self) -> &std::path::Path {
+        &self.input_dir
+    }
+
+    pub fn is_active(&self, now: Instant) -> bool {
+        should_inhibit_idle(false, self.last_activity, now)
+    }
+
+    /// Drain pending non-blocking `js_event` packets from `js0..js3` and report whether
+    /// controller input occurred within [`GAMEPAD_INHIBIT_DURATION`].
+    pub fn poll(&mut self, now: Instant) -> bool {
+        self.rescan();
+        for idx in 0..MAX_JS_SLOTS {
             if let Some(ref mut file) = self.slots[idx] {
                 let mut close_slot = false;
                 let mut buf = [0u8; 8];
@@ -168,6 +191,7 @@ impl GamepadTracker {
 #[derive(Debug, Clone, Copy)]
 pub struct FullscreenAtoms {
     pub nfua_fullscreen_active: u32,
+    pub net_supporting_wm_check: u32,
     pub net_active_window: u32,
     pub net_wm_state: u32,
     pub net_wm_state_fullscreen: u32,
@@ -178,6 +202,7 @@ impl FullscreenAtoms {
         let intern = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
         Some(Self {
             nfua_fullscreen_active: intern(b"_NFUA_FULLSCREEN_ACTIVE")?,
+            net_supporting_wm_check: intern(b"_NET_SUPPORTING_WM_CHECK")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             net_wm_state: intern(b"_NET_WM_STATE")?,
             net_wm_state_fullscreen: intern(b"_NET_WM_STATE_FULLSCREEN")?,
@@ -185,44 +210,114 @@ impl FullscreenAtoms {
     }
 }
 
-/// Query X11 for whether a fullscreen window is currently active.
-///
-/// Prefers root `_NFUA_FULLSCREEN_ACTIVE` published by `nfua-wm`; if that property is absent,
-/// falls back to checking `_NET_ACTIVE_WINDOW`'s `_NET_WM_STATE` for `_NET_WM_STATE_FULLSCREEN`.
-pub fn is_fullscreen_active_on(
+/// Standard EWMH liveness check: `_NET_SUPPORTING_WM_CHECK` on root must name a live child
+/// window whose own `_NET_SUPPORTING_WM_CHECK` points back to itself.
+fn wm_is_alive(conn: &RustConnection, root: Window, atoms: &FullscreenAtoms) -> bool {
+    let wm_win = conn
+        .get_property(
+            false,
+            root,
+            atoms.net_supporting_wm_check,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        )
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .unwrap_or(0);
+    if wm_win == 0 {
+        return false;
+    }
+    conn.get_property(
+        false,
+        wm_win,
+        atoms.net_supporting_wm_check,
+        AtomEnum::WINDOW,
+        0,
+        1,
+    )
+    .ok()
+    .and_then(|c| c.reply().ok())
+    .and_then(|r| r.value32().and_then(|mut it| it.next()))
+    == Some(wm_win)
+}
+
+/// True when `_NET_ACTIVE_WINDOW` is currently mapped (`MapState::VIEWABLE`) and either carries
+/// `_NET_WM_STATE_FULLSCREEN` or covers the entire root screen geometry.
+fn active_window_is_viewable_fullscreen(
     conn: &RustConnection,
     root: Window,
     atoms: &FullscreenAtoms,
 ) -> bool {
-    if let Ok(cookie) = conn.get_property(
-        false,
-        root,
-        atoms.nfua_fullscreen_active,
-        AtomEnum::CARDINAL,
-        0,
-        1,
-    ) {
-        if let Ok(reply) = cookie.reply() {
-            if let Some(val) = reply.value32().and_then(|mut it| it.next()) {
-                return val != 0;
-            }
-        }
-    }
-
     let active_win = conn
         .get_property(false, root, atoms.net_active_window, AtomEnum::WINDOW, 0, 1)
         .ok()
         .and_then(|c| c.reply().ok())
         .and_then(|r| r.value32().and_then(|mut it| it.next()))
         .unwrap_or(0);
-    if active_win == 0 {
+    if active_win == 0 || active_win == root {
         return false;
     }
-    conn.get_property(false, active_win, atoms.net_wm_state, AtomEnum::ATOM, 0, 64)
+    let viewable = conn
+        .get_window_attributes(active_win)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+    if !viewable {
+        return false;
+    }
+    let has_fs_state = conn
+        .get_property(false, active_win, atoms.net_wm_state, AtomEnum::ATOM, 0, 64)
         .ok()
         .and_then(|c| c.reply().ok())
         .and_then(|r| r.value32().map(|it| it.collect::<Vec<_>>()))
-        .is_some_and(|states| states.contains(&atoms.net_wm_state_fullscreen))
+        .is_some_and(|states| states.contains(&atoms.net_wm_state_fullscreen));
+    if has_fs_state {
+        return true;
+    }
+    if let (Ok(rg_c), Ok(wg_c)) = (conn.get_geometry(root), conn.get_geometry(active_win)) {
+        if let (Ok(rg), Ok(wg)) = (rg_c.reply(), wg_c.reply()) {
+            if wg.width >= rg.width && wg.height >= rg.height {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Query X11 for whether a fullscreen window is currently active.
+///
+/// Never blindly trusts `_NFUA_FULLSCREEN_ACTIVE` (which any X11 client can spoof or a crashed WM
+/// can leave stuck at `1`): validates EWMH `_NET_SUPPORTING_WM_CHECK` liveness AND requires a
+/// real viewable fullscreen `_NET_ACTIVE_WINDOW`.
+pub fn is_fullscreen_active_on(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &FullscreenAtoms,
+) -> bool {
+    let live_wm = wm_is_alive(conn, root, atoms);
+    if live_wm {
+        if let Ok(cookie) = conn.get_property(
+            false,
+            root,
+            atoms.nfua_fullscreen_active,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        ) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(val) = reply.value32().and_then(|mut it| it.next()) {
+                    if val == 0 {
+                        return false;
+                    }
+                    // Even when _NFUA_FULLSCREEN_ACTIVE == 1, corroborate against a real viewable fullscreen window.
+                    return active_window_is_viewable_fullscreen(conn, root, atoms);
+                }
+            }
+        }
+    }
+    active_window_is_viewable_fullscreen(conn, root, atoms)
 }
 
 #[cfg(test)]
@@ -388,18 +483,58 @@ mod tests {
             )
             .map_err(|e| e.to_string())?;
             conn.sync().map_err(|e| e.to_string())?;
+            // Unmapped window must NOT inhibit idle.
+            assert!(!is_fullscreen_active_on(&conn, root, &a));
+
+            // Mapped viewable window with _NET_WM_STATE_FULLSCREEN inhibits idle.
+            conn.map_window(win).map_err(|e| e.to_string())?;
+            conn.sync().map_err(|e| e.to_string())?;
             assert!(is_fullscreen_active_on(&conn, root, &a));
 
+            // Stale/spoofed _NFUA_FULLSCREEN_ACTIVE=1 without live WM or viewable fullscreen window is ignored.
+            conn.delete_property(root, a.net_active_window).map_err(|e| e.to_string())?;
+            conn.change_property32(PropMode::REPLACE, root, a.nfua_fullscreen_active, AtomEnum::CARDINAL, &[1])
+                .map_err(|e| e.to_string())?;
+            conn.sync().map_err(|e| e.to_string())?;
+            assert!(!is_fullscreen_active_on(&conn, root, &a));
+
+            // With a live _NET_SUPPORTING_WM_CHECK window, explicit _NFUA_FULLSCREEN_ACTIVE=0 overrides to false,
+            // and _NFUA_FULLSCREEN_ACTIVE=1 requires a viewable fullscreen _NET_ACTIVE_WINDOW.
+            let wm_win = conn.generate_id().map_err(|e| e.to_string())?;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                wm_win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            conn.change_property32(PropMode::REPLACE, root, a.net_supporting_wm_check, AtomEnum::WINDOW, &[wm_win])
+                .map_err(|e| e.to_string())?;
+            conn.change_property32(PropMode::REPLACE, wm_win, a.net_supporting_wm_check, AtomEnum::WINDOW, &[wm_win])
+                .map_err(|e| e.to_string())?;
+            conn.change_property32(PropMode::REPLACE, root, a.net_active_window, AtomEnum::WINDOW, &[win])
+                .map_err(|e| e.to_string())?;
             conn.change_property32(PropMode::REPLACE, root, a.nfua_fullscreen_active, AtomEnum::CARDINAL, &[0])
                 .map_err(|e| e.to_string())?;
             conn.sync().map_err(|e| e.to_string())?;
             assert!(!is_fullscreen_active_on(&conn, root, &a));
 
-            conn.delete_property(root, a.net_active_window).map_err(|e| e.to_string())?;
             conn.change_property32(PropMode::REPLACE, root, a.nfua_fullscreen_active, AtomEnum::CARDINAL, &[1])
                 .map_err(|e| e.to_string())?;
             conn.sync().map_err(|e| e.to_string())?;
             assert!(is_fullscreen_active_on(&conn, root, &a));
+
+            // Destroying the active window clears fullscreen even if _NFUA_FULLSCREEN_ACTIVE stays 1.
+            conn.destroy_window(win).map_err(|e| e.to_string())?;
+            conn.sync().map_err(|e| e.to_string())?;
+            assert!(!is_fullscreen_active_on(&conn, root, &a));
 
             Ok(())
         })();

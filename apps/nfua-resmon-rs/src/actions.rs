@@ -70,8 +70,8 @@ pub fn in_harness() -> bool {
 
 pub fn gate() -> Option<String> {
     if env::vars_os().any(|(k, v)| {
-        let ks = k.to_string_lossy();
-        !v.is_empty() && (ks.starts_with("CLAUDE") || ks == "ANTHROPIC_CLAUDE_SESSION")
+        (!v.is_empty() && nfua_common_rs::agent_gate::is_secret_env_key(k.as_encoded_bytes()))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
     }) {
         return Some(AUTOMATION_GATE.to_string());
     }

@@ -128,12 +128,10 @@ fn in_automation_write_gate() -> bool {
     if env::var("NFUA_ALLOW_AUTOMATION_WRITE").ok().as_deref() == Some("1") {
         return false;
     }
-    for (k, v) in env::vars() {
-        if !v.is_empty() && (k.starts_with("CLAUDE") || k == "NFUA_AUTOMATION") {
-            return true;
-        }
-    }
-    false
+    env::vars_os().any(|(k, v)| {
+        (!v.is_empty() && k == "NFUA_AUTOMATION")
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
+    })
 }
 
 fn cooling_sysroot(explicit: Option<&Path>) -> PathBuf {
@@ -226,12 +224,10 @@ fn sync_cooling_for_plan(
                 for f in files.flatten() {
                     let fname = f.file_name();
                     let Some(s) = fname.to_str() else { continue };
-                    if s.starts_with("pwm") && s.ends_with("_enable") {
-                        if !gate {
-                            let val = if want_boost { "0\n" } else { "2\n" };
-                            if fs::write(f.path(), val).is_ok() {
-                                touched += 1;
-                            }
+                    if s.starts_with("pwm") && s.ends_with("_enable") && !gate {
+                        let val = if want_boost { "0\n" } else { "2\n" };
+                        if fs::write(f.path(), val).is_ok() {
+                            touched += 1;
                         }
                     }
                 }
@@ -394,9 +390,7 @@ impl XButtonWatcher {
     }
 
     fn open() -> Option<Self> {
-        if env::var("DISPLAY").ok().filter(|s| !s.is_empty()).is_none() {
-            return None;
-        }
+        env::var("DISPLAY").ok().filter(|s| !s.is_empty())?;
         unsafe {
             let x11_name = CString::new("libX11.so.6").ok()?;
             let xi_name = CString::new("libXi.so.6").ok()?;
@@ -801,7 +795,7 @@ fn logind_has_inhibitor(bus: &Connection) -> bool {
         who == APP
             && mode == "block"
             && what.contains("handle-power-key")
-            && (*pid == me || (in_hidden_test() && (*pid == 0 || *pid > 0)))
+            && (*pid == me || in_hidden_test())
     })
 }
 
@@ -950,10 +944,11 @@ impl DaemonState {
                         return spawn_detached(&ovr, &[]);
                     }
                 }
-                if self.display_method_in_force(table) == "brightness" {
-                    if which_exe("screen-off-keyonly").is_some() && !in_hidden_test() {
-                        return spawn_detached("screen-off-keyonly", &[]);
-                    }
+                if self.display_method_in_force(table) == "brightness"
+                    && which_exe("screen-off-keyonly").is_some()
+                    && !in_hidden_test()
+                {
+                    return spawn_detached("screen-off-keyonly", &[]);
                 }
                 if in_hidden_test() {
                     return (true, "display_off".into());
@@ -1309,7 +1304,7 @@ impl DaemonState {
     }
 }
 
-/// Automation sessions (`CLAUDE*` / `NFUA_AUTOMATION` in the peer's environment) may never
+/// Automation sessions (agent-session env / `NFUA_AUTOMATION` in the peer's environment) may never
 /// put the real PC to sleep or power it off through the control socket. Inside the hidden test
 /// harness every action is a stand-in, so nothing is refused there.
 fn do_action_refused(action: &str, peer_pid: u32) -> bool {
@@ -1321,7 +1316,7 @@ fn do_action_refused(action: &str, peer_pid: u32) -> bool {
 fn handle_set_plan_timeouts(
     payload_str: &str,
     table: &KeyTable,
-    cfg_path: &PathBuf,
+    cfg_path: &Path,
     shared: &Arc<Mutex<DaemonState>>,
     bus: Option<&Connection>,
 ) -> String {
@@ -1540,15 +1535,16 @@ fn run_daemon() -> i32 {
                             && next_up.battery_warning != old_warn
                             && matches!(next_up.battery_warning.as_str(), "low" | "critical" | "action")
                         {
+                            nfua_common_rs::i18n::reload_active_locale();
                             let pct = next_up.battery_percent.unwrap_or(0.0).round() as i64;
                             let urgent = next_up.battery_warning != "low";
                             let icon = if urgent { "battery-empty" } else { "battery-low" };
                             let text = if urgent {
-                                format!(
-                                    "Battery very low: {pct} % left. Plug in now or your PC will sleep or shut down soon."
-                                )
+                                nfua_common_rs::i18n::tr("Battery very low: {pct}% left. Plug in now or your PC will sleep or shut down soon.")
+                                    .replace("{pct}", &pct.to_string())
                             } else {
-                                format!("Battery low: {pct} % left. Plug in your PC.")
+                                nfua_common_rs::i18n::tr("Battery low: {pct}% left. Plug in your PC.")
+                                    .replace("{pct}", &pct.to_string())
                             };
                             let label = if urgent { "critical" } else { "low" };
                             if !(label == "low" && matches!(old_warn.as_str(), "critical" | "action")) {
@@ -1558,10 +1554,11 @@ fn run_daemon() -> i32 {
                                     st.warned.drain(0..drain);
                                 }
                                 if !in_hidden_test() {
+                                    let title = nfua_common_rs::i18n::tr("Power Options");
                                     let _ = send_notification(
-                                        "Power Options",
+                                        title,
                                         icon,
-                                        "Power Options",
+                                        title,
                                         &text,
                                         urgent,
                                         &[],
@@ -1762,7 +1759,8 @@ fn run_daemon() -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

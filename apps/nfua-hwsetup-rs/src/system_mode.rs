@@ -77,9 +77,19 @@ pub fn write_record(env: &EnvMap, rec: &SystemRecord) -> std::io::Result<()> {
     let tmp = PathBuf::from(format!("{}.tmp", p.display()));
     let json = serde_json::to_string_pretty(rec)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    let res = (|| -> std::io::Result<()> {
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn has_tty() -> bool {
@@ -309,37 +319,44 @@ impl<'a> Root<'a> {
             if !self.fake_step(&["write", dest]) {
                 return Ok(false);
             }
-            let p = self.r(dest);
-            if let Some(parent) = p.parent() {
-                if fs::create_dir_all(parent).is_err() {
-                    return Ok(false);
-                }
-            }
-            if fs::write(&p, data).is_err() {
-                return Ok(false);
-            }
-            if fs::set_permissions(&p, fs::Permissions::from_mode(mode)).is_err() {
-                return Ok(false);
-            }
-            return Ok(true);
+            return Ok(distro_mode::atomic_write(&self.fake, dest, data, mode).is_ok());
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "nfua-hwsetup-{}-{}.tmp",
+        // Atomic root write: stage temp file in the destination's own directory, fsync, then rename.
+        let stage = format!(
+            "{dest}.nfua-tmp-{}-{}",
             std::process::id(),
             sha256::now_stamp()
-        ));
-        if fs::write(&tmp, data).is_err() {
-            return Ok(false);
-        }
-        let tmp_s = tmp.to_string_lossy().into_owned();
-        let mode_s = format!("{mode:o}");
-        let rc = Command::new("sudo")
-            .args(["install", "-D", "-o", "root", "-g", "root", "-m", &mode_s, &tmp_s, dest])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let _ = fs::remove_file(&tmp);
-        Ok(rc)
+        );
+        let mode_s = format!("{mode:04o}");
+        const ATOMIC_ROOT_WRITE_SH: &str = "\
+dest=$1; stage=$2; mode=$3\n\
+dir=$(dirname -- \"$dest\")\n\
+install -d -o root -g root -m 755 -- \"$dir\"\n\
+trap 'rm -f -- \"$stage\"' EXIT\n\
+umask 077\n\
+cat > \"$stage\"\n\
+chown 0:0 -- \"$stage\"\n\
+chmod \"$mode\" -- \"$stage\"\n\
+sync -- \"$stage\"\n\
+mv -f -- \"$stage\" \"$dest\"\n\
+sync -- \"$dir\" 2>/dev/null || true\n\
+trap - EXIT\n";
+        let mut child = match Command::new("sudo")
+            .args(["sh", "-eu", "-c", ATOMIC_ROOT_WRITE_SH, "_", dest, &stage, &mode_s])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return Ok(false),
+        };
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(data).is_ok()
+        } else {
+            false
+        };
+        let status_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        Ok(write_ok && status_ok)
     }
 
     pub fn copy(
@@ -1259,7 +1276,7 @@ pub fn stage_destdir(destdir: &str, out: &mut dyn FnMut(&str)) -> i32 {
 Type=Application
 NoDisplay=true
 StartupNotify=false
-OnlyShowIn=XFCE;
+OnlyShowIn=NFUA;XFCE;
 Name=Hardware setup (video and hybrid GPU defaults)
 Comment=Applies VA-API video decoding and hybrid GPU defaults at sign-in (nfua-hwsetup)
 Exec=/usr/bin/nfua-hwsetup --user --auto

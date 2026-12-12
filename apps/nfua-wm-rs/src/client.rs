@@ -4,6 +4,7 @@ use crate::composite::Redirect;
 use crate::ewmh::{Atoms, Ewmh, ALL_DESKTOPS};
 use crate::geom::{Extents, Rect, SizeHints, Strut, MAX_DIM};
 use crate::icon::Icon;
+use crate::organize::TilePlacement;
 use crate::snap::{Place, Zone};
 use crate::stack::Layer;
 use std::sync::Arc;
@@ -70,6 +71,17 @@ impl WinType {
     pub fn takes_focus_on_map(self) -> bool {
         matches!(self, Self::Normal | Self::Dialog | Self::Utility)
     }
+}
+
+/// `WM_CLASS` names of the authentication and security surfaces: the polkit password prompt, the
+/// Ctrl+Alt+Del security screen and the lock screen. A window counts only when its instance or
+/// class is exactly one of them *and* the X server says it belongs to an NFUA program of the
+/// same user (a name alone is easy to copy).
+pub const SECURE_CLASSES: &[&str] = &["nfua-polkit-agent", "nfua-cad", "nfua-lockscreen"];
+
+/// Whether `WM_CLASS` names a security surface (see [`SECURE_CLASSES`]).
+pub fn is_secure_class(instance: &str, class: &str) -> bool {
+    SECURE_CLASSES.iter().any(|&n| n == instance || n == class)
 }
 
 /// `_MOTIF_WM_HINTS` reduced to what matters here.
@@ -150,6 +162,18 @@ impl State {
         })
     }
 
+    /// State of a window found already mapped at startup (after a crash or `--replace`), from what
+    /// the previous window manager left on it: `net` is its `_NET_WM_STATE` (`None` = never
+    /// written), `wm_iconic` whether `WM_STATE` says IconicState.
+    ///
+    /// Everything `_NET_WM_STATE` records (fullscreen, maximized, above, ...) is kept as it is, and
+    /// it also decides "minimized" whenever it exists: a WM writes it before `WM_STATE`, so one
+    /// killed between the two writes left the newer intent there. `WM_STATE` only speaks for a
+    /// window whose WM never wrote `_NET_WM_STATE`.
+    pub fn adopted(net: Option<Self>, wm_iconic: bool) -> Self {
+        net.unwrap_or(Self { hidden: wm_iconic, ..Self::default() })
+    }
+
     pub fn from_atoms(a: &Atoms, atoms: &[u32]) -> Self {
         let mut s = Self::default();
         for &at in atoms {
@@ -213,9 +237,14 @@ pub struct Client {
     pub protocols: Protocols,
     /// `WM_HINTS.input`
     pub input: bool,
+    /// A trusted authentication or security surface (see [`is_secure_class`]), verified to come
+    /// from an NFUA program of this user: stacked over everything and always given the keyboard.
+    pub secure: bool,
     pub name: String,
     pub instance: String,
     pub class: String,
+    /// `WM_WINDOW_ROLE` (GTK and Chromium name each kind of window: `browser`, `pop-up`, ...).
+    pub role: String,
     pub transient_for: Option<Window>,
     /// `None` = every desktop.
     pub desktop: Option<u32>,
@@ -224,6 +253,8 @@ pub struct Client {
     pub float: Rect,
     /// Fills this half or quarter instead of the floating geometry.
     pub snap: Option<Zone>,
+    /// Arbitrary layout tile / custom split ratio (superset of `snap`).
+    pub tile: Option<TilePlacement>,
     /// Current outer frame geometry.
     pub outer: Rect,
     pub extents: Extents,
@@ -252,6 +283,68 @@ pub struct Client {
     pub life: Life,
     /// What the title pixmap currently shows; `None` forces a repaint.
     pub painted: Option<crate::frame::TitleLook>,
+    /// Rounded corners of the frame.
+    pub rounding: Rounding,
+    /// Damage watch (`ReportLevel::NON_EMPTY`) on a client that has not drawn anything since it was
+    /// mapped; `NONE` once it has. Until then a window without a background shows only the stale
+    /// screen it was mapped over, which the server would carry along with every move.
+    pub unpainted: u32,
+    /// Per-monitor scale of this window.
+    pub dpi: Dpi,
+}
+
+/// Per-monitor scale state of a client.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dpi {
+    /// Scale of the home monitor: the frame is drawn at it, and so is the client when `aware`.
+    pub scale: f32,
+    /// Index into `Wm.monitors` (= entry of the root scale table); `None` until placed.
+    pub home: Option<usize>,
+    /// The client set `_NFUA_DPI_AWARE`: its size follows the scale. Others keep their size and
+    /// only the frame changes.
+    pub aware: bool,
+    /// Client size in logical px, the source of truth across scale changes (never re-derived from
+    /// rounded pixels while the size is the one it produced).
+    pub logical: (f64, f64),
+    /// Client size `logical` gave at `scale`; any other size means the window was resized since.
+    pub logical_px: (i32, i32),
+    /// Last `_NFUA_WINDOW_SCALE` written to the client.
+    pub pushed: Option<nfua_common_rs::monitor_scale::WindowScaleValue>,
+    /// Identity (name and place) of the table entry `pushed.monitor` pointed at then.
+    pub pushed_monitor: u64,
+    /// Scale changes so far (`--status`, tests).
+    pub rescales: u32,
+}
+
+impl Default for Dpi {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl Dpi {
+    pub fn new(scale: f32) -> Self {
+        Self { scale, home: None, aware: false, logical: (0.0, 0.0), logical_px: (-1, -1), pushed: None, pushed_monitor: 0, rescales: 0 }
+    }
+
+    /// Logical size of a client that is `size` px now.
+    pub fn logical_for(&self, size: (i32, i32)) -> (f64, f64) {
+        if size == self.logical_px {
+            return self.logical;
+        }
+        let s = f64::from(self.scale);
+        (f64::from(size.0) / s, f64::from(size.1) / s)
+    }
+}
+
+/// Rounded-corner state of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rounding {
+    /// Border-coloured corner pieces (children of the frame, above the title bar and the client),
+    /// in [`crate::frame::Corner::ALL`] order; `NONE` until first needed.
+    pub pieces: [Window; 4],
+    /// Frame size and radius the bounding shape was last set for; `None` = the plain rectangle.
+    pub applied: Option<(i32, i32, i32)>,
 }
 
 impl Client {
@@ -288,7 +381,12 @@ impl Client {
     /// Neither maximized nor fullscreen nor snapped: `float` is what the user sees.
     pub fn is_normal(&self) -> bool {
         let s = &self.state;
-        !s.fullscreen && !s.max_h && !s.max_v && self.snap.is_none()
+        !s.fullscreen && !s.max_h && !s.max_v && self.snap.is_none() && self.tile.is_none()
+    }
+
+    /// True if currently snapped to a classic zone or arbitrary layout tile.
+    pub fn is_snapped(&self) -> bool {
+        self.snap.is_some() || self.tile.is_some()
     }
 
     pub fn can_snap(&self) -> bool {
@@ -303,9 +401,16 @@ impl Client {
         }
     }
 
-    /// Windows whose geometry is worth remembering: main windows, not dialogs or helpers.
+    /// Windows whose geometry is worth remembering: main windows, not dialogs or helpers. Tool
+    /// windows, toasts and splash screens hide from the taskbar or pager; an undecorated window
+    /// that cannot be resized (a Wine popup, an updater box) is a fixed-size helper too.
     pub fn memorable(&self) -> bool {
-        self.kind == WinType::Normal && self.transient_for.is_none() && !self.state.modal
+        self.kind == WinType::Normal
+            && self.transient_for.is_none()
+            && !self.state.modal
+            && !self.state.skip_taskbar
+            && !self.state.skip_pager
+            && (self.decorated() || self.can_resize())
     }
 
     /// Client area relative to the frame.
@@ -320,15 +425,19 @@ impl Client {
         Rect::new(self.outer.x + self.extents.left, self.outer.y + self.extents.top, w, h)
     }
 
-    /// Stacking layer. `fullscreen_on_top` says whether a fullscreen window currently covers docks.
-    pub fn layer(&self, fullscreen_on_top: bool) -> Layer {
+    /// Stacking layer. `borderless_fullscreen` covers undecorated normal windows sized to a whole
+    /// monitor without `_NET_WM_STATE_FULLSCREEN`; `fullscreen_on_top` says whether a fullscreen
+    /// window currently covers docks.
+    pub fn layer(&self, borderless_fullscreen: bool, fullscreen_on_top: bool) -> Layer {
+        let fs = self.state.fullscreen || borderless_fullscreen;
         match self.kind {
+            _ if self.secure => Layer::Secure,
             WinType::Desktop => Layer::Desktop,
             WinType::Popup => Layer::Popup,
-            _ if self.state.fullscreen && fullscreen_on_top => Layer::Fullscreen,
+            _ if fs && fullscreen_on_top => Layer::Fullscreen,
             _ if self.state.below => Layer::Below,
             // Games like to ask for "above" as well; out of use they give way all the same.
-            _ if self.state.fullscreen => Layer::Normal,
+            _ if fs => Layer::Normal,
             WinType::Dock => Layer::Dock,
             _ if self.state.above => Layer::Above,
             _ => Layer::Normal,
@@ -360,6 +469,18 @@ impl Ewmh {
             })),
             None => String::new(),
         }
+    }
+
+    /// `WM_WINDOW_ROLE`, trimmed (empty when unset).
+    pub fn read_role(&self, win: Window) -> String {
+        let reply = self
+            .conn
+            .get_property(false, win, self.atoms.WM_WINDOW_ROLE, AtomEnum::STRING, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        reply.map_or_else(String::new, |r| {
+            String::from_utf8_lossy(&r.value).trim_matches(|c: char| c.is_control() || c.is_whitespace()).to_string()
+        })
     }
 
     pub fn read_class(&self, win: Window) -> (String, String) {
@@ -446,6 +567,17 @@ impl Ewmh {
         })
     }
 
+    /// `_NET_WM_STATE`, `None` when the window has no such property at all (an empty list is a
+    /// state too: nothing set).
+    pub fn read_net_state(&self, win: Window) -> Option<Vec<u32>> {
+        let r = self
+            .conn
+            .get_property(false, win, self.atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 64)
+            .ok()
+            .and_then(|c| c.reply().ok())?;
+        (r.type_ != x11rb::NONE).then(|| r.value32().map(Iterator::collect).unwrap_or_default())
+    }
+
     /// `WM_STATE` value: 0 withdrawn, 1 normal, 3 iconic.
     pub fn read_wm_state(&self, win: Window) -> Option<u32> {
         let a = self.atoms.WM_STATE;
@@ -523,6 +655,36 @@ mod tests {
         assert!(s.positioned && s.user_position && !s.user_size);
         h.position = Some((WmSizeHintsSpecification::ProgramSpecified, 1, 1));
         assert!(size_hints(&h).positioned && !size_hints(&h).user_position);
+    }
+
+    #[test]
+    fn adoption_keeps_every_recorded_state_and_trusts_the_newer_write() {
+        let fs = State { fullscreen: true, above: true, ..State::default() };
+        let max = State { max_h: true, max_v: true, sticky: true, ..State::default() };
+        let min = State { hidden: true, max_h: true, max_v: true, ..State::default() };
+        for s in [fs, max, min, State::default()] {
+            for iconic in [false, true] {
+                let got = State::adopted(Some(s), iconic);
+                assert_eq!(got, s, "{s:?} iconic {iconic}: nothing recorded is lost or added");
+            }
+        }
+        // Killed after `_NET_WM_STATE` (restored) but before `WM_STATE`: shown, as asked last.
+        assert!(!State::adopted(Some(State::default()), true).hidden);
+        // Killed after `_NET_WM_STATE` (minimized) but before `WM_STATE`: minimized.
+        assert!(State::adopted(Some(State { hidden: true, ..State::default() }), false).hidden);
+        // No `_NET_WM_STATE` ever written: `WM_STATE` decides, nothing else is invented.
+        assert_eq!(State::adopted(None, true), State { hidden: true, ..State::default() });
+        assert_eq!(State::adopted(None, false), State::default());
+    }
+
+    #[test]
+    fn only_the_exact_security_class_names_count() {
+        assert!(is_secure_class("nfua-polkit-agent", "nfua-polkit-agent"));
+        assert!(is_secure_class("nfua-cad", ""));
+        assert!(is_secure_class("", "nfua-lockscreen"));
+        for (i, c) in [("nfua-polkit-agent-x", "x"), ("NFUA-POLKIT-AGENT", "Nfua-polkit-agent"), ("polkit", "Polkit"), ("", "")] {
+            assert!(!is_secure_class(i, c), "{i} {c}");
+        }
     }
 
     #[test]

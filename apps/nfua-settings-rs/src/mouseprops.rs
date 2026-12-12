@@ -1,4 +1,5 @@
-//! Classic 5-tab **Mouse Properties** dialog (`nfua-settings --mouse [--tab NAME]`).
+//! Classic **Mouse Properties** dialog (`nfua-settings --mouse [--tab NAME]`, also
+//! `--mouse-properties`).
 //!
 //! Pure-Rust X11 (`ShmSurface` + `TextEngine` + `tiny-skia`) standalone window with its own
 //! single-instance lock & IPC socket (`nfua-mouseprops`) so it opens cleanly alongside the
@@ -13,11 +14,14 @@
 //!    and live theme apply (`~/.icons/default/index.theme`, `gtk-3.0/settings.ini`,
 //!    `~/.Xresources`, `xrdb -merge`, `xsetroot`, session XSETTINGS).
 //! 3. **Pointer Options** — pointer speed slider (1..11), Enhance pointer precision
-//!    (Adaptive vs Flat libinput accel profile), plus honest X11 Snap To / Visibility groups.
+//!    (Adaptive vs Flat libinput accel profile), a live Esports Input Profile summary with a jump
+//!    to the Esports Pro tester, and live Quick Access shortcuts (no greyed-out placeholders).
 //! 4. **Wheel** — `nfua-scroll` enable/disable, vertical scroll lines stepper (`1..20`),
 //!    modifier one-step-per-notch toggle, and horizontal scroll note.
 //! 5. **Hardware** — live table of detected pointer devices (`xinput list` with `/sys/class/input`
 //!    fallback) + Device Properties summary box and Device Manager shortcut.
+//! 6. **Esports Pro** — live polling-rate / jitter tester, raw-vs-screen flatness verifier with a
+//!    flick pad, and a hardware & kernel checklist (see `mouse_esports.rs`).
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -56,8 +60,11 @@ use crate::backends;
 use crate::sys_backends::{self, MOUSE_NOTCHES, PROFILE_PROP, SPEED_PROP};
 
 pub const MP_APP_ID: &str = "nfua-mouseprops";
-pub const MP_WIN_W: i32 = 436;
-pub const MP_WIN_H: i32 = 504;
+pub const MP_WIN_W: i32 = 480;
+/// Tall enough for the Esports Pro tab at the narrowest window (420 px), where `[ Reset Test ]`
+/// and `[ Full proof tool... ]` stack on two rows and the verifier box grows to keep its verdict
+/// badge under them (the tab then needs 553 px; a few px of headroom for font metrics).
+pub const MP_WIN_H: i32 = 556;
 
 pub const DCLICK_MIN: i64 = 200;
 pub const DCLICK_MAX: i64 = 900;
@@ -100,6 +107,9 @@ pub const CURSOR_ROLES: &[(&str, &[&str])] = &[
     ("Link Select", &["pointer", "hand2", "hand1", "pointing_hand"]),
 ];
 
+#[path = "mouse_esports.rs"]
+pub mod mouse_esports;
+
 static MP_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_mp_sig(_: libc::c_int) {
@@ -130,15 +140,17 @@ pub enum MouseTab {
     Options,
     Wheel,
     Hardware,
+    Esports,
 }
 
 impl MouseTab {
-    pub const ALL: [MouseTab; 5] = [
+    pub const ALL: [MouseTab; 6] = [
         MouseTab::Buttons,
         MouseTab::Pointers,
         MouseTab::Options,
         MouseTab::Wheel,
         MouseTab::Hardware,
+        MouseTab::Esports,
     ];
 
     pub fn id(self) -> &'static str {
@@ -148,6 +160,7 @@ impl MouseTab {
             MouseTab::Options => "options",
             MouseTab::Wheel => "wheel",
             MouseTab::Hardware => "hardware",
+            MouseTab::Esports => "esports",
         }
     }
 
@@ -158,6 +171,7 @@ impl MouseTab {
             MouseTab::Options => "Pointer Options",
             MouseTab::Wheel => "Wheel",
             MouseTab::Hardware => "Hardware",
+            MouseTab::Esports => "Esports Pro",
         }
     }
 
@@ -168,6 +182,7 @@ impl MouseTab {
             MouseTab::Options => 2,
             MouseTab::Wheel => 3,
             MouseTab::Hardware => 4,
+            MouseTab::Esports => 5,
         }
     }
 
@@ -180,6 +195,9 @@ impl MouseTab {
             }
             "wheel" | "scroll" => Some(MouseTab::Wheel),
             "hardware" | "devices" => Some(MouseTab::Hardware),
+            "esports" | "esports-pro" | "esports-mouse" | "polling" | "flatness" => {
+                Some(MouseTab::Esports)
+            }
             _ => None,
         }
     }
@@ -215,7 +233,7 @@ impl XcursorImage {
     /// Convert premultiplied BGRA pixels to straight RGBA (`[R, G, B, A]`) bytes.
     pub fn to_rgba_unpremul(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bgra_premul.len());
-        for px in self.bgra_premul.chunks_exact(4) {
+        for px in self.bgra_premul.as_chunks::<4>().0 {
             let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
             if a == 0 {
                 out.extend_from_slice(&[0, 0, 0, 0]);
@@ -817,7 +835,7 @@ fn update_xsessionrc_cursor(path: &Path, theme: &str, size: u32) -> Result<(), S
             let prefix = &l[..pos + "XCURSOR_THEME=".len()];
             let rest = &l[pos + "XCURSOR_THEME=".len()..];
             let tail = rest
-                .find(|c: char| c == ';' || c == '\n')
+                .find([';', '\n'])
                 .map(|i| &rest[i..])
                 .unwrap_or("");
             *l = format!("{prefix}{safe_theme}{tail}");
@@ -1039,6 +1057,8 @@ pub struct MousePropsCapabilities {
     pub find_cursor_ok: bool,
     pub find_cursor_note: String,
     pub scroll_ok: bool,
+    /// The wheel helper is running and scaling the wheel right now.
+    pub scroll_active: bool,
     pub scroll_status: String,
     pub devmgr_available: bool,
 }
@@ -1049,9 +1069,10 @@ impl Default for MousePropsCapabilities {
             pointer_ok: true,
             pointer_note: String::new(),
             find_cursor_ok: false,
-            find_cursor_note: "Requires xfce4-find-cursor under an Xfce session.".into(),
+            find_cursor_note: String::new(),
             scroll_ok: false,
-            scroll_status: "nfua-scroll is not installed".into(),
+            scroll_active: false,
+            scroll_status: "Wheel helper (nfua-scroll-watch) is not installed".into(),
             devmgr_available: false,
         }
     }
@@ -1127,61 +1148,11 @@ impl MousePropsModel {
             false
         };
         let find_cursor_ok = xf_active && has_find_tool;
-        let find_cursor_note = if find_cursor_ok {
-            String::new()
-        } else if !xf_active {
-            "Not available in this session (requires Xfce accessibility daemon).".into()
-        } else {
-            "xfce4-find-cursor is not installed.".into()
-        };
+        // NFUA OS sessions never need a pointer-locator helper (the hardware cursor is always
+        // drawn), so the toggle is simply hidden there instead of shown greyed out.
+        let find_cursor_note = String::new();
 
-        // Cursor theme & size discovery chain
-        let (gtk_theme, gtk_size) = read_gtk_ini_cursor(&cp.gtk3_settings);
-        let (xr_theme, xr_size) = read_xresources_cursor(&cp.xresources);
-        let sess_theme = session_map
-            .get("cursor_theme")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let sess_size = session_map
-            .get("cursor_size")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&s| s > 0);
-        let xf_theme = if xf_active {
-            sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeName")
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        let xf_size = if xf_active {
-            sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeSize")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&s| s > 0)
-        } else {
-            None
-        };
-
-        let cursor_theme = xf_theme
-            .or(sess_theme)
-            .or_else(|| read_default_index_theme(&cp.default_index_theme))
-            .or(gtk_theme)
-            .or(xr_theme)
-            .or_else(|| env::var("XCURSOR_THEME").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| pick_default_theme(&themes));
-
-        let cursor_size = xf_size
-            .or(sess_size)
-            .or(gtk_size)
-            .or(xr_size)
-            .or_else(|| {
-                env::var("XCURSOR_SIZE")
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .filter(|&n| n > 0)
-            })
-            .unwrap_or(24)
-            .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX);
+        let (cursor_theme, cursor_size) = current_cursor(&cp, &session_map, &themes, xf_active);
 
         let applied = MousePropsValues {
             left_handed: ms.left_handed,
@@ -1211,6 +1182,7 @@ impl MousePropsModel {
             find_cursor_ok,
             find_cursor_note,
             scroll_ok: ms.scroll_available,
+            scroll_active: ms.scroll_active,
             scroll_status: ms.scroll_status,
             devmgr_available: sys_backends::has_tool("nfua-devmgr"),
         };
@@ -1250,6 +1222,7 @@ impl MousePropsModel {
                 find_cursor_ok: false,
                 find_cursor_note: String::new(),
                 scroll_ok: true,
+                scroll_active: true,
                 scroll_status: "Helper running · 3 lines/notch · driver patched".into(),
                 devmgr_available: false,
             },
@@ -1485,6 +1458,155 @@ impl MousePropsModel {
             Err(errors.join("; "))
         }
     }
+}
+
+/// The pointer theme and size in use, in the order the desktop reads them: xfconf (old desktop),
+/// the session settings, `~/.icons/default`, GTK, Xresources, the environment, then the best theme.
+fn current_cursor(
+    cp: &CursorPaths,
+    session_map: &Map<String, Value>,
+    themes: &[CursorThemeInfo],
+    xf_active: bool,
+) -> (String, u32) {
+    let (gtk_theme, gtk_size) = read_gtk_ini_cursor(&cp.gtk3_settings);
+    let (xr_theme, xr_size) = read_xresources_cursor(&cp.xresources);
+    let sess_theme = session_map
+        .get("cursor_theme")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sess_size = session_map
+        .get("cursor_size")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&s| s > 0);
+    let xf_theme = if xf_active {
+        sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeName")
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let xf_size = if xf_active {
+        sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeSize")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&s| s > 0)
+    } else {
+        None
+    };
+
+    let cursor_theme = xf_theme
+        .or(sess_theme)
+        .or_else(|| read_default_index_theme(&cp.default_index_theme))
+        .or(gtk_theme)
+        .or(xr_theme)
+        .or_else(|| env::var("XCURSOR_THEME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| pick_default_theme(themes));
+
+    let cursor_size = xf_size
+        .or(sess_size)
+        .or(gtk_size)
+        .or(xr_size)
+        .or_else(|| {
+            env::var("XCURSOR_SIZE")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or(24)
+        .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX);
+    (cursor_theme, cursor_size)
+}
+
+/// Pointer theme and size for the Settings > Mouse pickers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorPick {
+    pub theme: String,
+    pub size: u32,
+    /// `(theme name, shown name)` of every installed pointer theme.
+    pub themes: Vec<(String, String)>,
+    /// Sizes the current theme ships (plus the current one).
+    pub sizes: Vec<u32>,
+}
+
+impl CursorPick {
+    /// Read the current pointer theme and size and every choice, from `dirs` (tests pass their own).
+    pub fn load_in(dirs: &[PathBuf], xf_active: bool) -> Self {
+        let themes = discover_themes_in(dirs);
+        let cp = CursorPaths::for_user();
+        let session_map = config::read(&cp.session_config);
+        let (theme, size) = current_cursor(&cp, &session_map, &themes, xf_active);
+        Self::from_parts(dirs, &themes, theme, size)
+    }
+
+    pub fn load() -> Self {
+        Self::load_in(&icon_search_dirs(), sys_backends::xfconf_in_use())
+    }
+
+    fn from_parts(dirs: &[PathBuf], themes: &[CursorThemeInfo], theme: String, size: u32) -> Self {
+        let mut list: Vec<(String, String)> =
+            themes.iter().map(|t| (t.name.clone(), t.display_name.clone())).collect();
+        if !list.iter().any(|(n, _)| *n == theme) {
+            list.insert(0, (theme.clone(), theme.clone()));
+        }
+        let sizes = available_sizes_for(dirs, &theme, size);
+        Self { theme, size, themes: list, sizes }
+    }
+
+    /// Shown name of the current theme.
+    pub fn theme_label(&self) -> String {
+        self.themes
+            .iter()
+            .find(|(n, _)| *n == self.theme)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| self.theme.clone())
+    }
+
+    /// Choose another theme: keeps the size when the new theme has it, else the closest one it has.
+    pub fn with_theme_in(&self, dirs: &[PathBuf], theme: &str) -> Self {
+        let sizes = available_sizes_for(dirs, theme, self.size);
+        let size = closest_size(&sizes, self.size);
+        Self { theme: theme.to_string(), size, themes: self.themes.clone(), sizes }
+    }
+
+    pub fn size_options(&self) -> Vec<(String, String)> {
+        self.sizes.iter().map(|s| (s.to_string(), cursor_size_label(*s))).collect()
+    }
+}
+
+/// "32 px (standard)" style label of a pointer size.
+pub fn cursor_size_label(size: u32) -> String {
+    match size {
+        24 => "24 px (small)".into(),
+        32 => "32 px (standard)".into(),
+        48 => "48 px (large)".into(),
+        64 => "64 px (extra large)".into(),
+        96 => "96 px (huge)".into(),
+        n => format!("{n} px"),
+    }
+}
+
+fn closest_size(sizes: &[u32], want: u32) -> u32 {
+    sizes
+        .iter()
+        .copied()
+        .min_by_key(|s| s.abs_diff(want))
+        .unwrap_or(want)
+        .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
+}
+
+/// Apply a pointer theme and size the way the Mouse Properties dialog does (dry-run in tests and
+/// automation: nothing outside the sandbox changes).
+pub fn apply_cursor_choice(theme: &str, size: u32) -> Result<String, String> {
+    if theme.trim().is_empty() || theme.contains(['/', '\n']) {
+        return Err("Not a pointer theme name.".into());
+    }
+    if !(CURSOR_SIZE_MIN..=CURSOR_SIZE_MAX).contains(&size) {
+        return Err(format!("Pointer size must be {CURSOR_SIZE_MIN} to {CURSOR_SIZE_MAX} px."));
+    }
+    if is_apply_blocked() {
+        return Ok(format!("Dry-run: would set the pointer scheme to {theme} ({size} px)."));
+    }
+    apply_cursor_live(theme, size)
 }
 
 fn pick_default_theme(themes: &[CursorThemeInfo]) -> String {
@@ -1725,6 +1847,7 @@ struct MpOpenDropdown {
     scroll: i32,
     options: Vec<(String, String)>,
     current: String,
+    selected: usize,
 }
 
 #[derive(Default)]
@@ -1737,14 +1860,17 @@ struct MpLayout {
     hw_sb: Option<VScrollbar>,
     dd_rect: Option<(i32, i32, i32, i32)>,
     dd_sb: Option<VScrollbar>,
+    /// Esports Pro tab geometry (set while that tab is shown).
+    esports: Option<mouse_esports::EspGeom>,
 }
 
-struct MpUiState {
+pub(crate) struct MpUiState {
     tab: MouseTab,
     model: MousePropsModel,
     folder: TestFolderState,
     light: bool,
     accent_hex: String,
+    active_locale: String,
     hover_id: Option<String>,
     selected_role: usize,
     roles_scroll: i32,
@@ -1755,6 +1881,11 @@ struct MpUiState {
     dragging_sb: Option<(&'static str, i32)>,
     message: String,
     message_err: bool,
+    /// Button armed by a left press; it runs on release over the same button.
+    pressed_btn: Option<String>,
+    /// `--theme dark|light` for screenshots (otherwise the shell theme).
+    theme_override: Option<bool>,
+    esp: mouse_esports::EsportsUi,
 }
 
 impl MpUiState {
@@ -1771,6 +1902,7 @@ impl MpUiState {
             folder: TestFolderState::default(),
             light: th.apps_mode == ThemeMode::Light,
             accent_hex: th.accent,
+            active_locale: nfua_common_rs::i18n::active_locale(),
             hover_id: None,
             selected_role: 0,
             roles_scroll: 0,
@@ -1781,20 +1913,34 @@ impl MpUiState {
             dragging_sb: None,
             message: String::new(),
             message_err: false,
+            pressed_btn: None,
+            theme_override: None,
+            esp: mouse_esports::EsportsUi::default(),
         }
     }
 
     fn refresh_theme(&mut self) {
         let th = theme::current_theme();
-        self.light = th.apps_mode == ThemeMode::Light;
+        self.light = self
+            .theme_override
+            .unwrap_or(th.apps_mode == ThemeMode::Light);
         self.accent_hex = th.accent;
     }
 
+    fn refresh_locale(&mut self) {
+        self.active_locale = nfua_common_rs::i18n::reload_active_locale();
+    }
+
     fn set_tab(&mut self, tab: MouseTab) {
+        let entering_esports = tab == MouseTab::Esports && self.tab != MouseTab::Esports;
         self.tab = tab;
         self.open_dd = None;
         self.dragging_slider = None;
         self.dragging_sb = None;
+        self.pressed_btn = None;
+        if entering_esports {
+            self.esp.refresh_hw(&self.model);
+        }
     }
 
     fn reload_live(&mut self) {
@@ -1809,6 +1955,10 @@ impl MpUiState {
             .selected_device
             .min(self.model.devices.len().saturating_sub(1));
         self.refresh_theme();
+        self.refresh_locale();
+        if self.tab == MouseTab::Esports {
+            self.esp.refresh_hw(&self.model);
+        }
     }
 
     fn do_apply(&mut self) -> bool {
@@ -2209,6 +2359,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_group_box(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -2224,7 +2375,9 @@ fn draw_group_box(
     let top_y = y + sc(6, scale);
     surf.stroke_rect(x, top_y, w, h - sc(6, scale), b, pal.border);
     let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let tw = text.measure_width(title, 12.0, scale, FontRole::UiRegular);
+    let max_tw = (w - sc(16, scale)).max(0);
+    let title_el = text.elide_right(title, max_tw, 12.0, scale, FontRole::UiRegular);
+    let tw = text.measure_width(&title_el, 12.0, scale, FontRole::UiRegular).min(max_tw);
     let pad = sc(4, scale);
     let tx = x + sc(8, scale);
     surf.fill_rect(tx - pad, y, tw + pad * 2, lh, pal.pane_bg);
@@ -2233,7 +2386,7 @@ fn draw_group_box(
         tx,
         y + asc,
         x + w - sc(8, scale),
-        title,
+        &title_el,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -2252,6 +2405,7 @@ fn draw_checkbox(
     checked: bool,
     enabled: bool,
     hovered: bool,
+    pressed: bool,
     x: i32,
     y: i32,
     max_w: i32,
@@ -2264,7 +2418,16 @@ fn draw_checkbox(
     let by = y + (row_h - box_sz) / 2;
 
     if checked && enabled {
-        surf.fill_rect(x, by, box_sz, box_sz, pal.accent);
+        let fill = if pressed {
+            (
+                ((pal.accent.0 as u16) * 4 / 5) as u8,
+                ((pal.accent.1 as u16) * 4 / 5) as u8,
+                ((pal.accent.2 as u16) * 4 / 5) as u8,
+            )
+        } else {
+            pal.accent
+        };
+        surf.fill_rect(x, by, box_sz, box_sz, fill);
         // Crisp checkmark inside box
         let mut pb = PathBuilder::new();
         let s = box_sz as f32;
@@ -2293,10 +2456,11 @@ fn draw_checkbox(
             blit_skia_pixmap_clipped(surf, x, by, &pm, None);
         }
     } else {
-        surf.fill_rect(x, by, box_sz, box_sz, pal.field);
+        let fill = if pressed && enabled { pal.tab_hover } else { pal.field };
+        surf.fill_rect(x, by, box_sz, box_sz, fill);
         let bc = if !enabled {
             pal.button_disabled_border
-        } else if hovered {
+        } else if pressed || hovered {
             pal.accent
         } else {
             pal.field_border
@@ -2306,12 +2470,19 @@ fn draw_checkbox(
 
     let tx = x + box_sz + sc(7, scale);
     let tc = if enabled { pal.text } else { pal.disabled };
+    let el = text.elide_right(
+        label,
+        (x + max_w - tx - sc(2, scale)).max(sc(20, scale)),
+        12.0,
+        scale,
+        FontRole::UiRegular,
+    );
     surf.draw_text(
         text,
         tx,
         y + (row_h - lh) / 2 + asc,
         x + max_w,
-        label,
+        &el,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -2319,7 +2490,7 @@ fn draw_checkbox(
     );
 
     if enabled {
-        let hit_w = (box_sz + sc(10, scale) + text.measure_width(label, 12.0, scale, FontRole::UiRegular))
+        let hit_w = (box_sz + sc(10, scale) + text.measure_width(&el, 12.0, scale, FontRole::UiRegular))
             .min(max_w);
         hits.push(MpHit {
             id: id.to_string(),
@@ -2533,6 +2704,7 @@ fn draw_slider(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_wrapped_text(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -2579,6 +2751,7 @@ fn render_mouseprops(
     scale: f32,
 ) -> MpLayout {
     let pal = MpPalette::for_theme(st.light, &st.accent_hex);
+    let loc = crate::l10n::view_locale(&st.active_locale).to_string();
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
     surf.clear(pal.dialog_bg);
@@ -2601,13 +2774,47 @@ fn render_mouseprops(
     surf.fill_rect(pane_x, pane_y, pane_w, pane_h, pal.pane_bg);
     surf.stroke_rect(pane_x, pane_y, pane_w, pane_h, b, pal.border);
 
-    // 2. Classic 5-tab strip along top
+    // 2. Classic tab strip along top (fits cleanly inside `pane_w` for all 111 locales)
     let mut tx = pane_x;
-    let (t_asc, _, t_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    for tab in MouseTab::ALL {
-        let title = tab.title();
-        let tw = text.measure_width(title, 12.0, scale, FontRole::UiRegular) + sc(16, scale);
-        let active = st.tab == tab;
+    let n_tabs = MouseTab::ALL.len() as i32;
+    let avail_tabs_w = pane_w + b * (n_tabs - 1);
+    let titles: Vec<&'static str> = MouseTab::ALL
+        .iter()
+        .map(|t| crate::l10n::tr_for(&loc, t.title()))
+        .collect();
+    let titles_w_12: i32 = titles
+        .iter()
+        .map(|t| text.measure_width(t, 12.0, scale, FontRole::UiRegular))
+        .sum();
+    let (tab_px, tab_pad) = if titles_w_12 + n_tabs * sc(6, scale) <= avail_tabs_w {
+        let pad = ((avail_tabs_w - titles_w_12) / n_tabs).clamp(sc(6, scale), sc(16, scale));
+        (12.0, pad)
+    } else {
+        let titles_w_11: i32 = titles
+            .iter()
+            .map(|t| text.measure_width(t, 11.0, scale, FontRole::UiRegular))
+            .sum();
+        let pad = ((avail_tabs_w - titles_w_11) / n_tabs).clamp(sc(4, scale), sc(12, scale));
+        (11.0, pad)
+    };
+    let (t_asc, _, t_lh) = text.line_metrics(tab_px, scale, FontRole::UiRegular);
+    let raw_widths: Vec<i32> = titles
+        .iter()
+        .map(|t| text.measure_width(t, tab_px, scale, FontRole::UiRegular) + tab_pad)
+        .collect();
+    let raw_sum: i32 = raw_widths.iter().sum();
+    let excess = (raw_sum - avail_tabs_w).max(0);
+    for (idx, (tab, title)) in MouseTab::ALL.iter().zip(titles.iter()).enumerate() {
+        let mut tw = raw_widths[idx];
+        if excess > 0 && raw_sum > 0 {
+            let cut = ((tw as f32 / raw_sum as f32) * excess as f32).ceil() as i32;
+            tw = (tw - cut).max(sc(28, scale));
+        }
+        let max_right = pane_x + pane_w;
+        if (idx + 1 == MouseTab::ALL.len() && tx + tw > max_right) || tx + tw - b > max_right {
+            tw = (max_right - tx).max(sc(24, scale));
+        }
+        let active = st.tab == *tab;
         let id = format!("tab:{}", tab.id());
         let hov = st.hover_id.as_deref() == Some(id.as_str());
         let ty = if active { tab_top } else { tab_top + sc(2, scale) };
@@ -2630,17 +2837,20 @@ fn render_mouseprops(
         surf.fill_rect(tx + tw - b, ty, b, th, pal.border);
         if active {
             // Erase bottom border seam into pane
-            surf.fill_rect(tx + b, pane_y, tw - b * 2, b * 2, pal.pane_bg);
+            surf.fill_rect(tx + b, pane_y, (tw - b * 2).max(0), b * 2, pal.pane_bg);
         }
-        let text_x = tx + sc(8, scale);
+        let inner_w = (tw - sc(6, scale)).max(sc(12, scale));
+        let el = text.elide_right(title, inner_w, tab_px, scale, FontRole::UiRegular);
+        let el_w = text.measure_width(&el, tab_px, scale, FontRole::UiRegular);
+        let text_x = tx + ((tw - el_w) / 2).max(sc(3, scale));
         let text_y = ty + (th - t_lh) / 2 + t_asc;
         surf.draw_text(
             text,
             text_x,
             text_y,
-            tx + tw - sc(4, scale),
-            title,
-            12.0,
+            tx + tw - sc(3, scale),
+            &el,
+            tab_px,
             scale,
             FontRole::UiRegular,
             pal.text,
@@ -2673,13 +2883,17 @@ fn render_mouseprops(
         MouseTab::Hardware => {
             render_tab_hardware(surf, text, &pal, st, &mut lay, cx, cy, cw, ch, scale)
         }
+        MouseTab::Esports => mouse_esports::render_tab_esports(
+            surf, text, &pal, st, &mut lay, cx, cy, cw, ch, scale,
+        ),
     }
 
     // 4. Status message strip
     if !st.message.is_empty() {
         let (ma, _, mlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
         let mc = if st.message_err { pal.err } else { pal.dim };
-        let elided = text.elide_right(&st.message, pane_w, 11.5, scale, FontRole::UiRegular);
+        let msg_tr = crate::l10n::translate_backend_message(&loc, &st.message);
+        let elided = text.elide_right(&msg_tr, pane_w, 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pane_x,
@@ -2694,11 +2908,19 @@ fn render_mouseprops(
     }
 
     // 5. Bottom classic OK / Cancel / Apply action strip
-    let bw = sc(76, scale);
+    let ok_lbl = crate::l10n::tr_for(&loc, "OK");
+    let cancel_lbl = crate::l10n::tr_for(&loc, "Cancel");
+    let apply_lbl = crate::l10n::tr_for(&loc, "Apply");
+    let bw_for = |t: &mut TextEngine, l: &str| {
+        (t.measure_width(l, 12.0, scale, FontRole::UiRegular) + sc(22, scale)).max(sc(76, scale))
+    };
+    let ok_w = bw_for(text, ok_lbl);
+    let cancel_w = bw_for(text, cancel_lbl);
+    let apply_w = bw_for(text, apply_lbl);
     let gap = sc(6, scale);
-    let apply_x = pane_x + pane_w - bw;
-    let cancel_x = apply_x - gap - bw;
-    let ok_x = cancel_x - gap - bw;
+    let apply_x = pane_x + pane_w - apply_w;
+    let cancel_x = apply_x - gap - cancel_w;
+    let ok_x = cancel_x - gap - ok_w;
     let dirty = st.model.is_dirty();
     draw_button(
         surf,
@@ -2706,10 +2928,10 @@ fn render_mouseprops(
         &mut lay.hits,
         &pal,
         "btn:ok",
-        "OK",
+        ok_lbl,
         ok_x,
         btn_y,
-        bw,
+        ok_w,
         btn_h,
         true,
         true,
@@ -2722,10 +2944,10 @@ fn render_mouseprops(
         &mut lay.hits,
         &pal,
         "btn:cancel",
-        "Cancel",
+        cancel_lbl,
         cancel_x,
         btn_y,
-        bw,
+        cancel_w,
         btn_h,
         true,
         false,
@@ -2738,10 +2960,10 @@ fn render_mouseprops(
         &mut lay.hits,
         &pal,
         "btn:apply",
-        "Apply",
+        apply_lbl,
         apply_x,
         btn_y,
-        bw,
+        apply_w,
         btn_h,
         dirty,
         false,
@@ -2769,12 +2991,13 @@ fn render_tab_buttons(
     w: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let pad = sc(10, scale);
     let gap = sc(10, scale);
 
     // Group 1: Button configuration
     let g1_h = sc(108, scale);
-    draw_group_box(surf, text, pal, x, y, w, g1_h, "Button configuration", scale);
+    draw_group_box(surf, text, pal, x, y, w, g1_h, crate::l10n::tr_for(loc, "Button configuration"), scale);
     let pic_sz = sc(76, scale);
     let left_w = w - pad * 3 - pic_sz;
     let mut ly = y + sc(20, scale);
@@ -2784,10 +3007,11 @@ fn render_tab_buttons(
         &mut lay.hits,
         pal,
         "chk:left_handed",
-        "Switch primary and secondary buttons",
+        crate::l10n::tr_for(loc, "Switch primary and secondary buttons"),
         st.model.draft.left_handed,
         st.model.caps.pointer_ok,
         st.hover_id.as_deref() == Some("chk:left_handed"),
+        st.pressed_btn.as_deref() == Some("chk:left_handed") && st.hover_id.as_deref() == Some("chk:left_handed"),
         x + pad,
         ly,
         left_w,
@@ -2800,7 +3024,10 @@ fn render_tab_buttons(
         x + pad + sc(2, scale),
         ly,
         left_w - sc(2, scale),
-        "Select this check box to make the button on the right the one you use for primary functions such as selecting and dragging.",
+        crate::l10n::tr_for(
+            loc,
+            "Select this check box to make the button on the right the one you use for primary functions such as selecting and dragging.",
+        ),
         11.0,
         pal.dim,
         scale,
@@ -2816,15 +3043,18 @@ fn render_tab_buttons(
 
     // Group 2: Double-click speed
     let g2_y = y + g1_h + gap;
-    let g2_h = sc(124, scale);
-    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, "Double-click speed", scale);
+    let g2_h = sc(126, scale);
+    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, crate::l10n::tr_for(loc, "Double-click speed"), scale);
     let desc_end = draw_wrapped_text(
         surf,
         text,
         x + pad,
         g2_y + sc(20, scale),
         w - pad * 2,
-        "Double-click the folder to test your setting. If the folder does not open or close, try using a slower setting.",
+        crate::l10n::tr_for(
+            loc,
+            "Double-click the folder to test your setting. If the folder does not open or close, try using a slower setting.",
+        ),
         11.0,
         pal.dim,
         scale,
@@ -2863,22 +3093,24 @@ fn render_tab_buttons(
 
     let sl_row_y = folder_y + sc(6, scale);
     let (la, _, llh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let slow_w = text.measure_width("Slow", 11.5, scale, FontRole::UiRegular);
-    let fast_w = text.measure_width("Fast", 11.5, scale, FontRole::UiRegular);
+    let slow_lbl = crate::l10n::tr_for(loc, "Slow");
+    let fast_lbl = crate::l10n::tr_for(loc, "Fast");
+    let slow_w = text.measure_width(slow_lbl, 11.5, scale, FontRole::UiRegular);
+    let fast_w = text.measure_width(fast_lbl, 11.5, scale, FontRole::UiRegular);
     let sl_area_w = folder_x - (x + pad) - sc(12, scale);
     surf.draw_text(
         text,
         x + pad,
         sl_row_y + sc(2, scale) + la,
         x + pad + slow_w + sc(4, scale),
-        "Slow",
+        slow_lbl,
         11.5,
         scale,
         FontRole::UiRegular,
         pal.text,
     );
     let sl_x = x + pad + slow_w + sc(8, scale);
-    let sl_w = (sl_area_w - slow_w - fast_w - sc(16, scale)).max(sc(80, scale));
+    let sl_w = (sl_area_w - slow_w - fast_w - sc(16, scale)).max(sc(72, scale));
     draw_slider(
         surf,
         &mut lay.hits,
@@ -2904,23 +3136,20 @@ fn render_tab_buttons(
         sl_x + sl_w + sc(8, scale),
         sl_row_y + sc(2, scale) + la,
         folder_x - sc(6, scale),
-        "Fast",
+        fast_lbl,
         11.5,
         scale,
         FontRole::UiRegular,
         pal.text,
     );
-    let ms_txt = format!(
-        "{} ms  (folder: {})",
-        st.model.draft.double_click_ms,
-        if st.folder.open { "open" } else { "closed" }
-    );
+    let ms_txt = crate::l10n::format_dclick_status(loc, st.model.draft.double_click_ms, st.folder.open);
+    let ms_el = text.elide_right(&ms_txt, (folder_x - sc(6, scale) - sl_x).max(sc(40, scale)), 11.0, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         sl_x,
         sl_row_y + sc(28, scale) + la,
         folder_x - sc(6, scale),
-        &ms_txt,
+        &ms_el,
         11.0,
         scale,
         FontRole::UiRegular,
@@ -2931,17 +3160,18 @@ fn render_tab_buttons(
     // Group 3: Middle-click paste
     let g3_y = g2_y + g2_h + gap;
     let g3_h = sc(74, scale);
-    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, "Middle-click paste", scale);
+    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, crate::l10n::tr_for(loc, "Middle-click paste"), scale);
     let mb_h = draw_checkbox(
         surf,
         text,
         &mut lay.hits,
         pal,
         "chk:middle_paste",
-        "Enable middle-click paste (primary selection)",
+        crate::l10n::tr_for(loc, "Enable middle-click paste (primary selection)"),
         st.model.draft.middle_paste,
         true,
         st.hover_id.as_deref() == Some("chk:middle_paste"),
+        st.pressed_btn.as_deref() == Some("chk:middle_paste") && st.hover_id.as_deref() == Some("chk:middle_paste"),
         x + pad,
         g3_y + sc(20, scale),
         w - pad * 2,
@@ -2953,7 +3183,10 @@ fn render_tab_buttons(
         x + pad + sc(2, scale),
         g3_y + sc(22, scale) + mb_h + sc(4, scale),
         w - pad * 2,
-        "Paste highlighted text when clicking the middle mouse button in apps and terminals.",
+        crate::l10n::tr_for(
+            loc,
+            "Paste highlighted text when clicking the middle mouse button in apps and terminals.",
+        ),
         11.0,
         pal.dim,
         scale,
@@ -2966,7 +3199,10 @@ fn render_tab_buttons(
         x + sc(2, scale),
         g3_y + g3_h + sc(8, scale),
         w - sc(4, scale),
-        "ClickLock is not shown: nothing on this system holds the primary button down after a long press.",
+        crate::l10n::tr_for(
+            loc,
+            "ClickLock is not shown: nothing on this system holds the primary button down after a long press.",
+        ),
         11.0,
         pal.dim,
         scale,
@@ -2986,6 +3222,7 @@ fn render_tab_pointers(
     h: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let pad = sc(10, scale);
     let b = sc(1, scale).max(1);
     let prev_sz = sc(78, scale);
@@ -2993,7 +3230,7 @@ fn render_tab_pointers(
     let scheme_w = w - prev_sz - sc(10, scale);
 
     // Group: Scheme
-    draw_group_box(surf, text, pal, x, y, scheme_w, top_h, "Scheme", scale);
+    draw_group_box(surf, text, pal, x, y, scheme_w, top_h, crate::l10n::tr_for(loc, "Scheme"), scale);
     let cur_theme_lbl = st
         .model
         .themes
@@ -3001,16 +3238,20 @@ fn render_tab_pointers(
         .find(|t| t.name == st.model.draft.cursor_theme)
         .map(|t| {
             if t.display_name == t.name {
-                t.name.clone()
+                if t.name == "Default" {
+                    crate::l10n::tr_for(loc, "Default").to_string()
+                } else {
+                    t.name.clone()
+                }
             } else {
                 format!("{} ({})", t.display_name, t.name)
             }
         })
         .unwrap_or_else(|| {
             if st.model.draft.cursor_theme.is_empty() {
-                "(none)".into()
+                crate::l10n::tr_for(loc, "(none)").into()
             } else {
-                format!("{} (not installed)", st.model.draft.cursor_theme)
+                crate::l10n::tr_mp_theme_not_installed(loc, &st.model.draft.cursor_theme)
             }
         });
     let dd_h = sc(24, scale);
@@ -3033,7 +3274,7 @@ fn render_tab_pointers(
     // Size dropdown + Use Default button
     let row2_y = y + sc(56, scale);
     let (la, _, llh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let sz_lbl = "Size:";
+    let sz_lbl = crate::l10n::tr_for(loc, "Size:");
     let sz_lw = text.measure_width(sz_lbl, 12.0, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
@@ -3046,15 +3287,22 @@ fn render_tab_pointers(
         FontRole::UiRegular,
         pal.text,
     );
+    let def_lbl = crate::l10n::tr_for(loc, "Use Default");
+    let def_w = (text.measure_width(def_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
+        .max(sc(96, scale))
+        .min((scheme_w / 2).max(sc(88, scale)));
+    let def_x = x + scheme_w - pad - def_w;
     let sz_dd_x = x + pad + sz_lw + sc(6, scale);
-    let sz_dd_w = sc(72, scale);
+    let sz_dd_w = (def_x - sc(6, scale) - sz_dd_x)
+        .min(sc(86, scale))
+        .max(sc(58, scale));
     draw_combo_field(
         surf,
         text,
         &mut lay.hits,
         pal,
         "dd:size",
-        &format!("{} px", st.model.draft.cursor_size),
+        &crate::l10n::tr_px(loc, st.model.draft.cursor_size),
         sz_dd_x,
         row2_y,
         sz_dd_w,
@@ -3063,15 +3311,13 @@ fn render_tab_pointers(
         st.hover_id.as_deref() == Some("dd:size"),
         scale,
     );
-    let def_w = sc(96, scale);
-    let def_x = x + scheme_w - pad - def_w;
     draw_button(
         surf,
         text,
         &mut lay.hits,
         pal,
         "btn:use_default",
-        "Use Default",
+        def_lbl,
         def_x,
         row2_y,
         def_w,
@@ -3099,7 +3345,7 @@ fn render_tab_pointers(
             );
         } else {
             let (na, _, nlh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
-            let msg = "N/A";
+            let msg = crate::l10n::tr_for(loc, "N/A");
             let mw = text.measure_width(msg, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
@@ -3122,7 +3368,7 @@ fn render_tab_pointers(
         x,
         cust_y + la,
         x + w,
-        "Customize:",
+        crate::l10n::tr_for(loc, "Customize:"),
         12.0,
         scale,
         FontRole::UiRegular,
@@ -3186,11 +3432,7 @@ fn render_tab_pointers(
                 blit_xcursor_centered(surf, img, icon_x, icon_y, mini_sz, mini_sz);
             }
         }
-        let label = if rp.image.is_some() {
-            rp.role.to_string()
-        } else {
-            format!("{}  (not in scheme)", rp.role)
-        };
+        let label = crate::l10n::tr_mp_role_label(loc, rp.role, rp.image.is_some());
         let tc = if selected {
             pal.accent_text
         } else if rp.image.is_some() {
@@ -3200,12 +3442,20 @@ fn render_tab_pointers(
         };
         let ty = ry + (row_h - rlh) / 2 + ra;
         if ty - ra >= list_y + b && ty <= list_y + list_h - b {
+            let lbl_x = icon_x + mini_sz + sc(8, scale);
+            let el = text.elide_right(
+                &label,
+                (x + b + content_w - sc(6, scale) - lbl_x).max(sc(40, scale)),
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            );
             surf.draw_text(
                 text,
-                icon_x + mini_sz + sc(8, scale),
+                lbl_x,
                 ty,
                 x + b + content_w - sc(6, scale),
-                &label,
+                &el,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -3236,12 +3486,17 @@ fn render_tab_pointers(
 
     // Footer note
     let (na, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    let foot = crate::l10n::tr_for(
+        loc,
+        "Click a cursor role to inspect its real bitmap preview. Press Apply or OK to activate.",
+    );
+    let foot_el = text.elide_right(foot, w, 11.0, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         x,
         list_y + list_h + sc(6, scale) + na,
         x + w,
-        "Click a cursor role to inspect its real bitmap preview. Press Apply or OK to activate.",
+        &foot_el,
         11.0,
         scale,
         FontRole::UiRegular,
@@ -3261,20 +3516,21 @@ fn render_tab_options(
     w: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let pad = sc(10, scale);
     let gap = sc(10, scale);
     let (la, _, llh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
     // Group 1: Motion
     let g1_h = sc(140, scale);
-    draw_group_box(surf, text, pal, x, y, w, g1_h, "Motion", scale);
+    draw_group_box(surf, text, pal, x, y, w, g1_h, crate::l10n::tr_for(loc, "Motion"), scale);
     let mut cy = y + sc(20, scale);
     surf.draw_text(
         text,
         x + pad,
         cy + la,
         x + w - pad,
-        "Select a pointer speed:",
+        crate::l10n::tr_for(loc, "Select a pointer speed:"),
         12.0,
         scale,
         FontRole::UiRegular,
@@ -3282,22 +3538,24 @@ fn render_tab_options(
     );
     cy += llh + sc(6, scale);
 
-    let slow_w = text.measure_width("Slow", 11.5, scale, FontRole::UiRegular);
-    let fast_w = text.measure_width("Fast", 11.5, scale, FontRole::UiRegular);
+    let slow_lbl = crate::l10n::tr_for(loc, "Slow");
+    let fast_lbl = crate::l10n::tr_for(loc, "Fast");
+    let slow_w = text.measure_width(slow_lbl, 11.5, scale, FontRole::UiRegular);
+    let fast_w = text.measure_width(fast_lbl, 11.5, scale, FontRole::UiRegular);
     let (sa, _, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         x + pad,
         cy + sc(2, scale) + sa,
         x + pad + slow_w + sc(4, scale),
-        "Slow",
+        slow_lbl,
         11.5,
         scale,
         FontRole::UiRegular,
         pal.text,
     );
     let sl_x = x + pad + slow_w + sc(10, scale);
-    let sl_w = (w - pad * 2 - slow_w - fast_w - sc(20, scale)).max(sc(100, scale));
+    let sl_w = (w - pad * 2 - slow_w - fast_w - sc(20, scale)).max(sc(90, scale));
     draw_slider(
         surf,
         &mut lay.hits,
@@ -3323,7 +3581,7 @@ fn render_tab_options(
         sl_x + sl_w + sc(10, scale),
         cy + sc(2, scale) + sa,
         x + w - pad,
-        "Fast",
+        fast_lbl,
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3337,10 +3595,11 @@ fn render_tab_options(
         &mut lay.hits,
         pal,
         "chk:precision",
-        "Enhance pointer precision",
+        crate::l10n::tr_for(loc, "Enhance pointer precision"),
         st.model.draft.adaptive_profile,
         st.model.caps.pointer_ok,
         st.hover_id.as_deref() == Some("chk:precision"),
+        st.pressed_btn.as_deref() == Some("chk:precision") && st.hover_id.as_deref() == Some("chk:precision"),
         x + pad,
         cy,
         w - pad * 2,
@@ -3349,139 +3608,201 @@ fn render_tab_options(
     cy += prec_h + sc(6, scale);
     let spd = sys_backends::notch_to_speed(st.model.draft.speed_notch);
     let spd_desc = if !st.model.caps.pointer_note.is_empty() {
-        st.model.caps.pointer_note.clone()
+        crate::l10n::tr_pointer_note(loc, &st.model.caps.pointer_note).into_owned()
     } else {
-        format!(
-            "Speed {spd:+.1} ({}/11), {}",
-            st.model.draft.speed_notch,
-            if st.model.draft.adaptive_profile {
-                "Adaptive acceleration (libinput)"
-            } else {
-                "Flat profile (no pointer acceleration)"
-            }
-        )
+        crate::l10n::format_mp_speed_desc(loc, spd, st.model.draft.speed_notch, st.model.draft.adaptive_profile)
     };
     draw_wrapped_text(surf, text, x + pad, cy, w - pad * 2, &spd_desc, 11.0, pal.dim, scale);
 
-    // Group 2: Snap To (honestly disabled on X11)
+    // Group 2: Esports Input Profile (live status of the draft values + jump to the tester)
     let g2_y = y + g1_h + gap;
-    let g2_h = sc(68, scale);
-    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, "Snap To", scale);
-    let snap_h = draw_checkbox(
+    let g2_h = sc(124, scale);
+    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, crate::l10n::tr_for(loc, "Esports Input Profile"), scale);
+    let (va, _, vlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let lbl_w = sc(168, scale).min(w / 2);
+    let mut ey = g2_y + sc(22, scale);
+    for (label, value) in crate::l10n::tr_esports_profile_rows(loc, &st.model.draft, &st.model.caps) {
+        let l_el = text.elide_right(label, lbl_w - sc(6, scale), 11.5, scale, FontRole::UiRegular);
+        surf.draw_text(
+            text,
+            x + pad,
+            ey + va,
+            x + pad + lbl_w - sc(6, scale),
+            &l_el,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.dim,
+        );
+        let v_el = text.elide_right(
+            &value,
+            (w - pad * 2 - lbl_w).max(sc(40, scale)),
+            11.5,
+            scale,
+            FontRole::UiBold,
+        );
+        surf.draw_text(
+            text,
+            x + pad + lbl_w,
+            ey + va,
+            x + w - pad,
+            &v_el,
+            11.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        ey += vlh + sc(4, scale);
+    }
+    let esp_lbl = crate::l10n::tr_for(loc, "Open Esports Pro Tester...");
+    let esp_btn_w = (text.measure_width(esp_lbl, 12.0, scale, FontRole::UiRegular) + sc(20, scale))
+        .max(sc(190, scale))
+        .min(w - pad * 2);
+    let btn_h = sc(24, scale);
+    draw_button(
         surf,
         text,
         &mut lay.hits,
         pal,
-        "chk:snap_disabled",
-        "Automatically move pointer to the default button in a dialog",
+        "btn:open_esports",
+        esp_lbl,
+        x + w - pad - esp_btn_w,
+        g2_y + g2_h - pad - btn_h,
+        esp_btn_w,
+        btn_h,
+        true,
         false,
-        false,
-        false,
-        x + pad,
-        g2_y + sc(20, scale),
-        w - pad * 2,
+        st.hover_id.as_deref() == Some("btn:open_esports"),
         scale,
     );
+
+    // Group 3: Quick Access (live shortcuts only; nothing permanently disabled)
+    let g3_y = g2_y + g2_h + gap;
+    let show_find = st.model.caps.find_cursor_ok;
+    let g3_h = sc(if show_find { 150 } else { 124 }, scale);
+    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, crate::l10n::tr_for(loc, "Fast Access"), scale);
+    let mut qy = g3_y + sc(20, scale);
+    let w_btn_lbl = crate::l10n::tr_for(loc, "Wheel...");
+    let p_btn_lbl = crate::l10n::tr_for(loc, "Pointers...");
+    let small_btn_w = text
+        .measure_width(w_btn_lbl, 12.0, scale, FontRole::UiRegular)
+        .max(text.measure_width(p_btn_lbl, 12.0, scale, FontRole::UiRegular))
+        .saturating_add(sc(20, scale))
+        .max(sc(130, scale))
+        .min(w / 2 - pad);
+    let row_h = sc(26, scale);
+    let quick_rows: [(&str, String, &str); 2] = [
+        ("btn:open_wheel", crate::l10n::tr_mp_wheel_summary(loc, &st.model.draft, &st.model.caps), w_btn_lbl),
+        (
+            "btn:open_pointers",
+            crate::l10n::tr_mp_pointer_scheme_summary(loc, &st.model.draft),
+            p_btn_lbl,
+        ),
+    ];
+    for (id, summary, btn_label) in quick_rows {
+        let sum_el = text.elide_right(
+            &summary,
+            (w - pad * 2 - small_btn_w - sc(8, scale)).max(sc(40, scale)),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        surf.draw_text(
+            text,
+            x + pad,
+            qy + (row_h - vlh) / 2 + va,
+            x + w - pad - small_btn_w - sc(8, scale),
+            &sum_el,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        draw_button(
+            surf,
+            text,
+            &mut lay.hits,
+            pal,
+            id,
+            btn_label,
+            x + w - pad - small_btn_w,
+            qy + (row_h - btn_h) / 2,
+            small_btn_w,
+            btn_h,
+            true,
+            false,
+            st.hover_id.as_deref() == Some(id),
+            scale,
+        );
+        qy += row_h + sc(2, scale);
+    }
+    if show_find {
+        let h = draw_checkbox(
+            surf,
+            text,
+            &mut lay.hits,
+            pal,
+            "chk:find_cursor",
+            crate::l10n::tr_for(loc, "Show location of pointer when I press the CTRL key"),
+            st.model.draft.find_cursor,
+            true,
+            st.hover_id.as_deref() == Some("chk:find_cursor"),
+            st.pressed_btn.as_deref() == Some("chk:find_cursor") && st.hover_id.as_deref() == Some("chk:find_cursor"),
+            x + pad,
+            qy + sc(2, scale),
+            w - pad * 2,
+            scale,
+        );
+        qy += h + sc(6, scale);
+    }
     draw_wrapped_text(
         surf,
         text,
-        x + pad + sc(21, scale),
-        g2_y + sc(22, scale) + snap_h + sc(2, scale),
-        w - pad * 2 - sc(21, scale),
-        "Not available on X11 (the window manager does not warp pointers to dialog buttons).",
+        x + pad,
+        qy + sc(4, scale),
+        w - pad * 2,
+        crate::l10n::tr_mp_latency_note(loc),
         10.5,
         pal.dim,
         scale,
     );
+}
 
-    // Group 3: Visibility
-    let g3_y = g2_y + g2_h + gap;
-    let g3_h = sc(148, scale);
-    draw_group_box(surf, text, pal, x, g3_y, w, g3_h, "Visibility", scale);
-    let mut vy = g3_y + sc(20, scale);
-    let h1 = draw_checkbox(
-        surf,
-        text,
-        &mut lay.hits,
-        pal,
-        "chk:trails_disabled",
-        "Display pointer trails",
-        false,
-        false,
-        false,
-        x + pad,
-        vy,
-        w - pad * 2,
-        scale,
-    );
-    vy += h1 + sc(2, scale);
-    vy = draw_wrapped_text(
-        surf,
-        text,
-        x + pad + sc(21, scale),
-        vy,
-        w - pad * 2 - sc(21, scale),
-        "Not supported on X11 (the display server renders a single hardware cursor sprite).",
-        10.5,
-        pal.dim,
-        scale,
-    ) + sc(6, scale);
+/// Note shown under Quick Access: the pointer is a hardware cursor sprite.
+pub const CURSOR_LATENCY_NOTE: &str =
+    "nfua-wm keeps hardware cursor latency at 0 frames: the display server draws the pointer as a hardware sprite, independent of window compositing.";
 
-    let h2 = draw_checkbox(
-        surf,
-        text,
-        &mut lay.hits,
-        pal,
-        "chk:hide_disabled",
-        "Hide pointer while typing",
-        false,
-        false,
-        false,
-        x + pad,
-        vy,
-        w - pad * 2,
-        scale,
-    );
-    vy += h2 + sc(2, scale);
-    vy = draw_wrapped_text(
-        surf,
-        text,
-        x + pad + sc(21, scale),
-        vy,
-        w - pad * 2 - sc(21, scale),
-        "No pointer-hiding daemon (such as unclutter or xbanish) is managed here.",
-        10.5,
-        pal.dim,
-        scale,
-    ) + sc(6, scale);
+/// Human label for the active acceleration profile.
+pub fn accel_profile_label(adaptive: bool) -> &'static str {
+    if adaptive {
+        "Adaptive (libinput acceleration)"
+    } else {
+        "Flat 1:1 (zero acceleration)"
+    }
+}
 
-    let h3 = draw_checkbox(
-        surf,
-        text,
-        &mut lay.hits,
-        pal,
-        "chk:find_cursor",
-        "Show location of pointer when I press the CTRL key",
-        st.model.draft.find_cursor,
-        st.model.caps.find_cursor_ok,
-        st.hover_id.as_deref() == Some("chk:find_cursor"),
-        x + pad,
-        vy,
-        w - pad * 2,
-        scale,
-    );
-    if !st.model.caps.find_cursor_note.is_empty() {
-        draw_wrapped_text(
-            surf,
-            text,
-            x + pad + sc(21, scale),
-            vy + h3 + sc(2, scale),
-            w - pad * 2 - sc(21, scale),
-            &st.model.caps.find_cursor_note,
-            10.5,
-            pal.dim,
-            scale,
-        );
+/// Live `(label, value)` rows for the Esports Input Profile group.
+pub fn esports_profile_rows(
+    v: &MousePropsValues,
+    caps: &MousePropsCapabilities,
+) -> [(&'static str, String); 3] {
+    let notch = v.speed_notch.clamp(1, MOUSE_NOTCHES);
+    [
+        ("Acceleration profile:", accel_profile_label(v.adaptive_profile).to_string()),
+        (
+            "Raw libinput speed:",
+            format!("{:+.2} (notch {notch}/{MOUSE_NOTCHES})", sys_backends::notch_to_speed(notch)),
+        ),
+        ("Wheel rate:", wheel_rate_label(v, caps)),
+    ]
+}
+
+fn wheel_rate_label(v: &MousePropsValues, caps: &MousePropsCapabilities) -> String {
+    if caps.scroll_ok && v.scroll_enabled {
+        let n = v.scroll_lines.clamp(WHEEL_MIN, WHEEL_MAX);
+        format!("{n} {} / notch", if n == 1 { "line" } else { "lines" })
+    } else {
+        "Application default (wheel scaling off)".into()
     }
 }
 
@@ -3497,13 +3818,14 @@ fn render_tab_wheel(
     w: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let pad = sc(10, scale);
     let b = sc(1, scale).max(1);
     let (la, _, llh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
     // Group 1: Vertical Scrolling
     let g1_h = sc(226, scale);
-    draw_group_box(surf, text, pal, x, y, w, g1_h, "Vertical Scrolling", scale);
+    draw_group_box(surf, text, pal, x, y, w, g1_h, crate::l10n::tr_for(loc, "Vertical Scrolling"), scale);
     let wheel_ok = st.model.caps.scroll_ok;
     let mut cy = y + sc(22, scale);
     let en_h = draw_checkbox(
@@ -3512,10 +3834,11 @@ fn render_tab_wheel(
         &mut lay.hits,
         pal,
         "chk:scroll_enabled",
-        "Enable custom wheel scroll scaling",
+        crate::l10n::tr_for(loc, "Enable custom wheel scroll scaling"),
         st.model.draft.scroll_enabled,
         wheel_ok,
         st.hover_id.as_deref() == Some("chk:scroll_enabled"),
+        st.pressed_btn.as_deref() == Some("chk:scroll_enabled") && st.hover_id.as_deref() == Some("chk:scroll_enabled"),
         x + pad,
         cy,
         w - pad * 2,
@@ -3525,12 +3848,19 @@ fn render_tab_wheel(
 
     let sub_en = wheel_ok && st.model.draft.scroll_enabled;
     let tc = if sub_en { pal.text } else { pal.disabled };
+    let line_lbl = text.elide_right(
+        crate::l10n::tr_for(loc, "The following number of lines at a time:"),
+        w - pad * 2,
+        12.0,
+        scale,
+        FontRole::UiRegular,
+    );
     surf.draw_text(
         text,
         x + pad,
         cy + la,
         x + w - pad,
-        "The following number of lines at a time:",
+        &line_lbl,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -3603,12 +3933,15 @@ fn render_tab_wheel(
         st.hover_id.as_deref() == Some("btn:wheel_inc"),
         scale,
     );
+    let rng_x = vx + val_w + btn_w + sc(14, scale);
+    let rng_lbl = crate::l10n::format_mp_wheel_range(loc);
+    let rng_el = text.elide_right(&rng_lbl, (x + w - pad - rng_x).max(sc(40, scale)), 11.0, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
-        vx + val_w + btn_w + sc(14, scale),
+        rng_x,
         cy + (st_h - llh) / 2 + la,
         x + w - pad,
-        &format!("({WHEEL_MIN}..{WHEEL_MAX} lines per notch)"),
+        &rng_el,
         11.0,
         scale,
         FontRole::UiRegular,
@@ -3622,10 +3955,11 @@ fn render_tab_wheel(
         &mut lay.hits,
         pal,
         "chk:scroll_mod_once",
-        "One step per notch while holding Ctrl / Alt / Shift",
+        crate::l10n::tr_for(loc, "One step per notch while holding Ctrl / Alt / Shift"),
         st.model.draft.scroll_modifier_once,
         sub_en,
         st.hover_id.as_deref() == Some("chk:scroll_mod_once"),
+        st.pressed_btn.as_deref() == Some("chk:scroll_mod_once") && st.hover_id.as_deref() == Some("chk:scroll_mod_once"),
         x + pad,
         cy,
         w - pad * 2,
@@ -3633,24 +3967,20 @@ fn render_tab_wheel(
     );
     cy += mo_h + sc(10, scale);
 
-    let w_note = if st.model.caps.scroll_status.is_empty() {
-        "Configured via nfua-scroll (per-application rules remain unchanged).".into()
-    } else {
-        format!("Wheel helper: {}.", st.model.caps.scroll_status)
-    };
+    let w_note = crate::l10n::format_mp_wheel_helper_note(loc, &st.model.caps.scroll_status);
     draw_wrapped_text(surf, text, x + pad, cy, w - pad * 2, &w_note, 11.0, pal.dim, scale);
 
     // Group 2: Horizontal Scrolling
     let g2_y = y + g1_h + sc(10, scale);
     let g2_h = sc(84, scale);
-    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, "Horizontal Scrolling", scale);
+    draw_group_box(surf, text, pal, x, g2_y, w, g2_h, crate::l10n::tr_for(loc, "Horizontal Scrolling"), scale);
     let hy = draw_wrapped_text(
         surf,
         text,
         x + pad,
         g2_y + sc(20, scale),
         w - pad * 2,
-        "Tilt the wheel to scroll horizontally:",
+        crate::l10n::tr_for(loc, "Tilt the wheel to scroll horizontally:"),
         12.0,
         pal.disabled,
         scale,
@@ -3661,7 +3991,10 @@ fn render_tab_wheel(
         x + pad,
         hy + sc(4, scale),
         w - pad * 2,
-        "Horizontal wheel tilt is passed straight through to each application; the wheel helper only scales vertical scrolling.",
+        crate::l10n::tr_for(
+            loc,
+            "Horizontal wheel tilt is passed straight through to each application; the wheel helper only scales vertical scrolling.",
+        ),
         11.0,
         pal.dim,
         scale,
@@ -3681,11 +4014,12 @@ fn render_tab_hardware(
     h: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let pad = sc(10, scale);
     let b = sc(1, scale).max(1);
     let (la, _, llh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
-    surf.draw_text(text, x, y + la, x + w, "Devices:", 12.0, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, x, y + la, x + w, crate::l10n::tr_for(loc, "Devices:"), 12.0, scale, FontRole::UiRegular, pal.text);
     let tbl_y = y + llh + sc(4, scale);
     let tbl_h = sc(152, scale);
     surf.fill_rect(x, tbl_y, w, tbl_h, pal.field);
@@ -3697,8 +4031,8 @@ fn render_tab_hardware(
     surf.fill_rect(x + b, tbl_y + b, w - b * 2, hdr_h, pal.pane_bg);
     surf.fill_rect(x + b, tbl_y + b + hdr_h - b, w - b * 2, b, pal.line);
 
-    let col_name_w = sc(212, scale);
-    let col_type_w = sc(108, scale);
+    let col_name_w = sc(196, scale);
+    let col_type_w = sc(118, scale);
     let col_stat_x = x + b + col_name_w + col_type_w;
     let (ha, _, hlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
     let hy = tbl_y + b + (hdr_h - hlh) / 2 + ha;
@@ -3707,7 +4041,7 @@ fn render_tab_hardware(
         x + b + sc(6, scale),
         hy,
         x + b + col_name_w - sc(4, scale),
-        "Name",
+        crate::l10n::tr_for(loc, "Name"),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3719,7 +4053,7 @@ fn render_tab_hardware(
         x + b + col_name_w + sc(6, scale),
         hy,
         col_stat_x - sc(4, scale),
-        "Type",
+        crate::l10n::tr_for(loc, "Type"),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3731,7 +4065,7 @@ fn render_tab_hardware(
         col_stat_x + sc(6, scale),
         hy,
         x + w - b - sc(4, scale),
-        "Status",
+        crate::l10n::tr_for(loc, "Status"),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -3766,7 +4100,7 @@ fn render_tab_hardware(
             x + sc(8, scale),
             body_y + sc(10, scale) + ha,
             x + w - sc(8, scale),
-            "No pointer devices detected.",
+            crate::l10n::tr_for(loc, "No pointer devices detected."),
             11.5,
             scale,
             FontRole::UiRegular,
@@ -3802,8 +4136,9 @@ fn render_tab_hardware(
                     scale,
                     FontRole::UiRegular,
                 );
+                let type_tr = crate::l10n::tr_dyn_for(loc, &dev.dev_type);
                 let t_el = text.elide_right(
-                    &dev.dev_type,
+                    &type_tr,
                     col_type_w - sc(10, scale),
                     11.5,
                     scale,
@@ -3838,12 +4173,20 @@ fn render_tab_hardware(
                 } else {
                     pal.dim
                 };
+                let stat_tr = crate::l10n::tr_dyn_for(loc, &dev.status);
+                let s_el = text.elide_right(
+                    &stat_tr,
+                    (x + b + content_w - sc(8, scale) - col_stat_x).max(sc(24, scale)),
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                );
                 surf.draw_text(
                     text,
                     col_stat_x + sc(6, scale),
                     ty,
                     x + b + content_w - sc(4, scale),
-                    &dev.status,
+                    &s_el,
                     11.5,
                     scale,
                     FontRole::UiRegular,
@@ -3877,43 +4220,54 @@ fn render_tab_hardware(
     let props_y = tbl_y + tbl_h + sc(10, scale);
     let btn_h = sc(24, scale);
     let props_h = (y + h - btn_h - sc(8, scale) - props_y).max(sc(110, scale));
-    draw_group_box(surf, text, pal, x, props_y, w, props_h, "Device Properties", scale);
+    draw_group_box(surf, text, pal, x, props_y, w, props_h, crate::l10n::tr_for(loc, "Device Properties"), scale);
 
     let sel = st.model.devices.get(st.selected_device);
-    let label_col = sc(86, scale);
+    let label_col = sc(104, scale).min(w / 3);
     let mut py = props_y + sc(20, scale);
     let rows: [(&str, String); 4] = if let Some(d) = sel {
         [
-            ("Name:", d.name.clone()),
-            ("Location:", format!("{} (ID {})", d.node, d.id)),
+            (crate::l10n::tr_for(loc, "Name:"), d.name.clone()),
+            (crate::l10n::tr_for(loc, "Location:"), crate::l10n::tr_mp_dev_location(loc, &d.node, &d.id)),
             (
-                "Device status:",
-                if d.status == "Working" {
-                    "This device is working properly.".into()
-                } else {
-                    "This device is currently disabled.".into()
-                },
+                crate::l10n::tr_for(loc, "Device status:"),
+                crate::l10n::tr_for(
+                    loc,
+                    if d.status == "Working" {
+                        "This device is working properly."
+                    } else {
+                        "This device is currently disabled."
+                    },
+                )
+                .into(),
             ),
-            ("Properties:", d.props_summary.clone()),
+            (
+                crate::l10n::tr_for(loc, "Properties:"),
+                crate::l10n::tr_mp_dev_props(loc, &d.props_summary).into_owned(),
+            ),
         ]
     } else {
         [
-            ("Name:", "—".into()),
-            ("Location:", "—".into()),
-            ("Device status:", "No pointing device selected.".into()),
-            ("Properties:", "—".into()),
+            (crate::l10n::tr_for(loc, "Name:"), "—".into()),
+            (crate::l10n::tr_for(loc, "Location:"), "—".into()),
+            (
+                crate::l10n::tr_for(loc, "Device status:"),
+                crate::l10n::tr_for(loc, "No pointing device selected.").into(),
+            ),
+            (crate::l10n::tr_for(loc, "Properties:"), "—".into()),
         ]
     };
     for (k, v) in rows {
         if py + llh > props_y + props_h - sc(6, scale) {
             break;
         }
+        let k_el = text.elide_right(k, label_col - sc(4, scale), 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             x + pad,
             py + ha,
             x + pad + label_col,
-            k,
+            &k_el,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -3925,7 +4279,10 @@ fn render_tab_hardware(
         py = next_y + sc(4, scale);
     }
 
-    let prop_btn_w = sc(96, scale);
+    let prop_lbl = crate::l10n::tr_for(loc, "Properties...");
+    let prop_btn_w = (text.measure_width(prop_lbl, 12.0, scale, FontRole::UiRegular) + sc(20, scale))
+        .max(sc(96, scale))
+        .min(w);
     let prop_btn_y = y + h - btn_h;
     draw_button(
         surf,
@@ -3933,7 +4290,7 @@ fn render_tab_hardware(
         &mut lay.hits,
         pal,
         "btn:dev_props",
-        "Properties...",
+        prop_lbl,
         x + w - prop_btn_w,
         prop_btn_y,
         prop_btn_w,
@@ -3968,7 +4325,7 @@ fn render_open_dropdown(
 ) {
     let b = sc(1, scale).max(1);
     let row_h = sc(24, scale);
-    let vis_rows = dd.options.len().min(DD_MAX_ROWS).max(1);
+    let vis_rows = dd.options.len().clamp(1, DD_MAX_ROWS);
     let box_h = (vis_rows as i32) * row_h + b * 2;
     let box_y = if dd.y + box_h + sc(4, scale) <= win_h {
         dd.y
@@ -4013,11 +4370,12 @@ fn render_open_dropdown(
             continue;
         }
         let oid = format!("ddopt:{idx}");
-        let selected = val == &dd.current;
+        let selected = idx == dd.selected;
+        let is_cur = val == &dd.current;
         let hov = hover_id == Some(oid.as_str());
         if selected {
             surf.fill_rect(dd.x + b, vis_top, content_w, vis_h, pal.accent);
-        } else if hov {
+        } else if hov || is_cur {
             surf.fill_rect(dd.x + b, vis_top, content_w, vis_h, pal.tab_hover);
         }
         let ty = ry + (row_h - lh) / 2 + asc;
@@ -4094,16 +4452,7 @@ fn handle_click(
                 .and_then(|s| s.parse::<usize>().ok())
             {
                 if let Some(dd) = st.open_dd.take() {
-                    if let Some((val, _)) = dd.options.get(idx) {
-                        match dd.kind {
-                            MpDropdownKind::Scheme => st.model.set_cursor_theme(val.clone()),
-                            MpDropdownKind::Size => {
-                                if let Ok(sz) = val.parse::<u32>() {
-                                    st.model.set_cursor_size(sz);
-                                }
-                            }
-                        }
-                    }
+                    apply_mp_dropdown_pick(st, &dd, idx);
                 }
                 return (true, false);
             }
@@ -4156,13 +4505,153 @@ fn handle_click(
         st.set_tab(t);
         return (true, false);
     }
+    // Buttons and checkboxes arm on press; they run strictly on matching release.
+    if id.starts_with("btn:") || id.starts_with("chk:") {
+        st.pressed_btn = Some(id.to_string());
+        st.hover_id = Some(id.to_string());
+        return (true, false);
+    }
+    match id {
+        "test:folder" => {
+            st.folder.on_press(timestamp_ms, st.model.draft.double_click_ms);
+            (true, false)
+        }
+        "dd:scheme" => {
+            let loc = crate::l10n::view_locale(&st.active_locale);
+            let options: Vec<(String, String)> = st
+                .model
+                .themes
+                .iter()
+                .map(|t| {
+                    let lbl = if t.display_name == t.name {
+                        if t.name == "Default" {
+                            crate::l10n::tr_for(loc, "Default").to_string()
+                        } else {
+                            t.name.clone()
+                        }
+                    } else {
+                        format!("{} ({})", t.display_name, t.name)
+                    };
+                    (t.name.clone(), lbl)
+                })
+                .collect();
+            let cur_idx = options
+                .iter()
+                .position(|(k, _)| k == &st.model.draft.cursor_theme)
+                .unwrap_or(0);
+            let scroll = dd_initial_scroll(cur_idx, options.len(), sc(24, scale));
+            st.open_dd = Some(MpOpenDropdown {
+                kind: MpDropdownKind::Scheme,
+                x: hit.x,
+                y: hit.y + hit.h,
+                w: hit.w,
+                scroll,
+                options,
+                current: st.model.draft.cursor_theme.clone(),
+                selected: cur_idx,
+            });
+            (true, false)
+        }
+        "dd:size" => {
+            let loc = crate::l10n::view_locale(&st.active_locale);
+            let options: Vec<(String, String)> = st
+                .model
+                .sizes
+                .iter()
+                .map(|&s| (s.to_string(), crate::l10n::tr_px(loc, s)))
+                .collect();
+            let cur = st.model.draft.cursor_size.to_string();
+            let cur_idx = options.iter().position(|(k, _)| *k == cur).unwrap_or(0);
+            let scroll = dd_initial_scroll(cur_idx, options.len(), sc(24, scale));
+            st.open_dd = Some(MpOpenDropdown {
+                kind: MpDropdownKind::Size,
+                x: hit.x,
+                y: hit.y + hit.h,
+                w: hit.w.max(sc(86, scale)),
+                scroll,
+                options,
+                current: st.model.draft.cursor_size.to_string(),
+                selected: cur_idx,
+            });
+            (true, false)
+        }
+        _ => {
+            if let Some(idx) = id
+                .strip_prefix("role:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if idx < st.model.roles.len() {
+                    st.selected_role = idx;
+                    return (true, false);
+                }
+            }
+            if let Some(idx) = id
+                .strip_prefix("dev:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if idx < st.model.devices.len() {
+                    st.selected_device = idx;
+                    return (true, false);
+                }
+            }
+            (false, false)
+        }
+    }
+}
+
+/// Left release: run the armed button when the pointer is still over it (drag-off cancels).
+fn handle_release(st: &mut MpUiState, lay: &MpLayout, mx: i32, my: i32) -> (bool, bool) {
+    let Some(armed) = st.pressed_btn.take() else {
+        return (false, false);
+    };
+    let still_over = lay
+        .hits
+        .iter()
+        .rev()
+        .find(|h| h.contains(mx, my))
+        .is_some_and(|h| h.id == armed);
+    if !still_over {
+        return (true, false);
+    }
+    activate_button(st, &armed)
+}
+
+fn apply_mp_dropdown_pick(st: &mut MpUiState, dd: &MpOpenDropdown, idx: usize) {
+    if let Some((val, _)) = dd.options.get(idx) {
+        match dd.kind {
+            MpDropdownKind::Scheme => st.model.set_cursor_theme(val.clone()),
+            MpDropdownKind::Size => {
+                if let Ok(sz) = val.parse::<u32>() {
+                    st.model.set_cursor_size(sz);
+                }
+            }
+        }
+    }
+}
+
+fn mp_dd_ensure_visible(dd: &mut MpOpenDropdown, scale: f32) {
+    let row_h = sc(24, scale).max(1);
+    let vis_rows = dd.options.len().clamp(1, DD_MAX_ROWS) as i32;
+    let vis_h = vis_rows * row_h;
+    let max_s = ((dd.options.len() as i32) * row_h - vis_h).max(0);
+    let sel_top = (dd.selected as i32) * row_h;
+    let sel_bot = sel_top + row_h;
+    if sel_top < dd.scroll {
+        dd.scroll = sel_top;
+    } else if sel_bot > dd.scroll + vis_h {
+        dd.scroll = sel_bot - vis_h;
+    }
+    dd.scroll = dd.scroll.clamp(0, max_s);
+}
+
+/// Run an armed `btn:` or `chk:` action. Returns `(need_repaint, should_close)`.
+fn activate_button(st: &mut MpUiState, id: &str) -> (bool, bool) {
+    if let Some(r) = mouse_esports::activate(st, id) {
+        return r;
+    }
     match id {
         "chk:left_handed" => {
             st.model.draft.left_handed = !st.model.draft.left_handed;
-            (true, false)
-        }
-        "test:folder" => {
-            st.folder.on_press(timestamp_ms, st.model.draft.double_click_ms);
             (true, false)
         }
         "chk:middle_paste" => {
@@ -4185,6 +4674,18 @@ fn handle_click(
             st.model.draft.scroll_modifier_once = !st.model.draft.scroll_modifier_once;
             (true, false)
         }
+        "btn:open_esports" => {
+            st.set_tab(MouseTab::Esports);
+            (true, false)
+        }
+        "btn:open_wheel" => {
+            st.set_tab(MouseTab::Wheel);
+            (true, false)
+        }
+        "btn:open_pointers" => {
+            st.set_tab(MouseTab::Pointers);
+            (true, false)
+        }
         "btn:wheel_dec" => {
             st.model.draft.scroll_lines =
                 (st.model.draft.scroll_lines - 1).clamp(WHEEL_MIN, WHEEL_MAX);
@@ -4193,57 +4694,6 @@ fn handle_click(
         "btn:wheel_inc" => {
             st.model.draft.scroll_lines =
                 (st.model.draft.scroll_lines + 1).clamp(WHEEL_MIN, WHEEL_MAX);
-            (true, false)
-        }
-        "dd:scheme" => {
-            let options: Vec<(String, String)> = st
-                .model
-                .themes
-                .iter()
-                .map(|t| {
-                    let lbl = if t.display_name == t.name {
-                        t.name.clone()
-                    } else {
-                        format!("{} ({})", t.display_name, t.name)
-                    };
-                    (t.name.clone(), lbl)
-                })
-                .collect();
-            let cur_idx = options
-                .iter()
-                .position(|(k, _)| k == &st.model.draft.cursor_theme)
-                .unwrap_or(0);
-            let scroll = dd_initial_scroll(cur_idx, options.len(), sc(24, scale));
-            st.open_dd = Some(MpOpenDropdown {
-                kind: MpDropdownKind::Scheme,
-                x: hit.x,
-                y: hit.y + hit.h,
-                w: hit.w,
-                scroll,
-                options,
-                current: st.model.draft.cursor_theme.clone(),
-            });
-            (true, false)
-        }
-        "dd:size" => {
-            let options: Vec<(String, String)> = st
-                .model
-                .sizes
-                .iter()
-                .map(|&s| (s.to_string(), format!("{s} px")))
-                .collect();
-            let cur = st.model.draft.cursor_size.to_string();
-            let cur_idx = options.iter().position(|(k, _)| *k == cur).unwrap_or(0);
-            let scroll = dd_initial_scroll(cur_idx, options.len(), sc(24, scale));
-            st.open_dd = Some(MpOpenDropdown {
-                kind: MpDropdownKind::Size,
-                x: hit.x,
-                y: hit.y + hit.h,
-                w: hit.w.max(sc(86, scale)),
-                scroll,
-                options,
-                current: st.model.draft.cursor_size.to_string(),
-            });
             (true, false)
         }
         "btn:use_default" => {
@@ -4274,27 +4724,7 @@ fn handle_click(
             st.model.discard();
             (false, true)
         }
-        _ => {
-            if let Some(idx) = id
-                .strip_prefix("role:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                if idx < st.model.roles.len() {
-                    st.selected_role = idx;
-                    return (true, false);
-                }
-            }
-            if let Some(idx) = id
-                .strip_prefix("dev:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                if idx < st.model.devices.len() {
-                    st.selected_device = idx;
-                    return (true, false);
-                }
-            }
-            (false, false)
-        }
+        _ => (false, false),
     }
 }
 
@@ -4387,6 +4817,7 @@ pub fn run_mouseprops_gui(
     initial_tab: MouseTab,
     standalone: bool,
     shot_path: Option<PathBuf>,
+    theme_override: Option<bool>,
 ) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_mp_signals();
@@ -4433,7 +4864,7 @@ pub fn run_mouseprops_gui(
     let def_pw = sc(MP_WIN_W, scale).max(400) as u32;
     let def_ph = sc(MP_WIN_H, scale).max(440) as u32;
     let min_pw = sc(420, scale).max(380) as u32;
-    let min_ph = sc(480, scale).max(420) as u32;
+    let min_ph = sc(MP_WIN_H, scale).max(420) as u32;
 
     let geom_store = WindowGeomStore::for_app("settings").ok();
     let saved = if shot_path.is_some() {
@@ -4475,7 +4906,15 @@ pub fn run_mouseprops_gui(
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
 
-    window_geom::set_window_title(&conn, win, "Mouse Properties");
+    let model = MousePropsModel::load_live();
+    let mut state = MpUiState::new(initial_tab, model);
+    state.refresh_locale();
+    let mut title_locale = state.active_locale.clone();
+    window_geom::set_window_title(
+        &conn,
+        win,
+        crate::l10n::tr_for(&title_locale, "Mouse Properties"),
+    );
     window_geom::set_wm_class(&conn, win, MP_APP_ID, MP_APP_ID);
 
     let font_mode = match theme::font_smoothing() {
@@ -4490,8 +4929,12 @@ pub fn run_mouseprops_gui(
     let mut surface = ShmSurface::new(&conn);
     surface.ensure_size(&conn, cur_w, cur_h);
 
-    let model = MousePropsModel::load_live();
-    let mut state = MpUiState::new(initial_tab, model);
+    state.theme_override = theme_override;
+    state.refresh_theme();
+    state.esp.autoload = true;
+    if state.tab == MouseTab::Esports {
+        state.esp.refresh_hw(&state.model);
+    }
     let mut layout = render_mouseprops(&mut surface, &mut text, &mut state, scale);
 
     let _ = conn.map_window(win);
@@ -4514,7 +4957,12 @@ pub fn run_mouseprops_gui(
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut cur_smoothing = theme::font_smoothing();
-    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watcher = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        nfua_common_rs::i18n::locale_file(),
+    ])
+    .ok();
 
     let xfd = conn.stream().as_raw_fd();
     let ipc_fd = ipc_server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
@@ -4536,6 +4984,8 @@ pub fn run_mouseprops_gui(
                 }
                 let cur_tab = state.tab.id().to_string();
                 let is_light = state.light;
+                let esports = (state.tab == MouseTab::Esports)
+                    .then(|| mouse_esports::status_json(&state.esp));
                 let hook_reply = cli::serve_hook(
                     line,
                     &empty_keys,
@@ -4547,6 +4997,9 @@ pub fn run_mouseprops_gui(
                         m.insert("visible".into(), json!(true));
                         m.insert("page".into(), json!("mouse-properties"));
                         m.insert("tab".into(), json!(cur_tab));
+                        if let Some(ref e) = esports {
+                            m.insert("esports".into(), e.clone());
+                        }
                         m.insert(
                             "theme".into(),
                             json!(if is_light { "light" } else { "dark" }),
@@ -4621,6 +5074,18 @@ pub fn run_mouseprops_gui(
                 Event::ButtonRelease(br) if br.detail == 1 => {
                     state.dragging_slider = None;
                     state.dragging_sb = None;
+                    let (rep, close) = handle_release(
+                        &mut state,
+                        &layout,
+                        br.event_x as i32,
+                        br.event_y as i32,
+                    );
+                    if rep {
+                        need_repaint = true;
+                    }
+                    if close {
+                        MP_STOP.store(true, Ordering::SeqCst);
+                    }
                 }
                 Event::ButtonPress(bp) => {
                     let mx = bp.event_x as i32;
@@ -4657,24 +5122,22 @@ pub fn run_mouseprops_gui(
                             MP_STOP.store(true, Ordering::SeqCst);
                         }
                     } else if sym == XK_RETURN || sym == XK_KP_ENTER {
-                        if state.open_dd.is_some() {
-                            state.open_dd = None;
+                        if let Some(dd) = state.open_dd.take() {
+                            apply_mp_dropdown_pick(&mut state, &dd, dd.selected);
                             need_repaint = true;
                         } else if state.do_apply() {
                             MP_STOP.store(true, Ordering::SeqCst);
                         } else {
                             need_repaint = true;
                         }
-                    } else if ctrl && sym == XK_TAB {
-                        let next = if shift {
-                            state.tab.prev()
-                        } else {
-                            state.tab.next()
-                        };
-                        state.set_tab(next);
-                        need_repaint = true;
                     } else if sym == XK_UP {
-                        if state.tab == MouseTab::Pointers && state.selected_role > 0 {
+                        if let Some(ref mut dd) = state.open_dd {
+                            if dd.selected > 0 {
+                                dd.selected -= 1;
+                                mp_dd_ensure_visible(dd, scale);
+                                need_repaint = true;
+                            }
+                        } else if state.tab == MouseTab::Pointers && state.selected_role > 0 {
                             state.selected_role -= 1;
                             need_repaint = true;
                         } else if state.tab == MouseTab::Hardware && state.selected_device > 0 {
@@ -4682,7 +5145,13 @@ pub fn run_mouseprops_gui(
                             need_repaint = true;
                         }
                     } else if sym == XK_DOWN {
-                        if state.tab == MouseTab::Pointers
+                        if let Some(ref mut dd) = state.open_dd {
+                            if dd.selected + 1 < dd.options.len() {
+                                dd.selected += 1;
+                                mp_dd_ensure_visible(dd, scale);
+                                need_repaint = true;
+                            }
+                        } else if state.tab == MouseTab::Pointers
                             && state.selected_role + 1 < state.model.roles.len()
                         {
                             state.selected_role += 1;
@@ -4693,6 +5162,14 @@ pub fn run_mouseprops_gui(
                             state.selected_device += 1;
                             need_repaint = true;
                         }
+                    } else if ctrl && sym == XK_TAB {
+                        let next = if shift {
+                            state.tab.prev()
+                        } else {
+                            state.tab.next()
+                        };
+                        state.set_tab(next);
+                        need_repaint = true;
                     } else if ctrl && sym == XK_LEFT {
                         state.set_tab(state.tab.prev());
                         need_repaint = true;
@@ -4771,6 +5248,18 @@ pub fn run_mouseprops_gui(
                 let new_hov = hit_opt.map(|h| h.id.clone());
                 let cur_kind = hit_opt.map(|h| h.cursor).unwrap_or(CursorKind::Arrow);
                 cursors.set(&conn, win, cur_kind);
+                if let (Some(ref mut dd), Some(idx)) = (
+                    &mut state.open_dd,
+                    new_hov
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("ddopt:"))
+                        .and_then(|s| s.parse::<usize>().ok()),
+                ) {
+                    if idx < dd.options.len() && dd.selected != idx {
+                        dd.selected = idx;
+                        need_repaint = true;
+                    }
+                }
                 if new_hov != state.hover_id {
                     state.hover_id = new_hov;
                     need_repaint = true;
@@ -4778,12 +5267,13 @@ pub fn run_mouseprops_gui(
             }
         }
 
-        // 4. Theme/font live reload
+        // 4. Theme/font/locale live reload
         if theme_watcher
             .as_mut()
             .is_some_and(|w| !w.drain_changes().is_empty())
         {
             state.refresh_theme();
+            state.refresh_locale();
             let ns = theme::font_smoothing();
             if ns != cur_smoothing {
                 cur_smoothing = ns;
@@ -4795,17 +5285,35 @@ pub fn run_mouseprops_gui(
             need_repaint = true;
         }
 
+        // 5. Esports Pro: the raw-input probe runs only while its tab is shown; live frames are
+        //    paced to about 60 fps.
+        state.esp.sync_probe(state.tab == MouseTab::Esports, win);
+        if state.esp.frame_due() {
+            need_repaint = true;
+        }
+
         if need_repaint {
+            if state.active_locale != title_locale {
+                title_locale = state.active_locale.clone();
+                window_geom::set_window_title(
+                    &conn,
+                    win,
+                    crate::l10n::tr_for(&title_locale, "Mouse Properties"),
+                );
+            }
             layout = render_mouseprops(&mut surface, &mut text, &mut state, scale);
             let _ = surface.present(&conn, win, gc, depth);
             let _ = conn.flush();
+            if state.tab == MouseTab::Esports {
+                state.esp.mark_painted();
+            }
         }
 
         if MP_STOP.load(Ordering::SeqCst) {
             break;
         }
 
-        // 5. Block cleanly on X11 + IPC + inotify fds
+        // 6. Block cleanly on X11 + IPC + inotify fds
         let mut pfds = Vec::with_capacity(4);
         pfds.push(libc::pollfd {
             fd: xfd,
@@ -4837,11 +5345,18 @@ pub fn run_mouseprops_gui(
         }
         unsafe {
             // Nothing here is timed: X11 / IPC / inotify fds wake the loop and SIGTERM interrupts
-            // the poll, so only the rare heartbeat remains (0 % CPU while idle).
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, crate::IDLE_HEARTBEAT_MS);
+            // the poll, so only the rare heartbeat remains (0 % CPU while idle). Only the Esports
+            // Pro tab ticks faster, and only while its live tests are moving.
+            let timeout = if state.tab == MouseTab::Esports {
+                state.esp.poll_timeout_ms()
+            } else {
+                crate::IDLE_HEARTBEAT_MS
+            };
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
         }
     }
 
+    state.esp.sync_probe(false, win);
     if let Some(ref gs) = geom_store {
         if let Some((gx, gy, _, _)) = window_geom::query_outer_geometry(&conn, root, win) {
             let _ = gs.save(
@@ -4862,9 +5377,11 @@ pub fn run_mouseprops_gui(
 mod tests {
     use super::*;
 
+    type SynthFrame = (u32, u32, u32, u32, u32, Vec<u8>);
+
     /// Build a valid synthetic Xcursor (`Xcur`) binary buffer containing the given image frames.
     /// Each frame is `(nominal_size, width, height, xhot, yhot, bgra_premul_pixels)`.
-    fn build_synthetic_xcur(frames: &[(u32, u32, u32, u32, u32, Vec<u8>)]) -> Vec<u8> {
+    fn build_synthetic_xcur(frames: &[SynthFrame]) -> Vec<u8> {
         let header_size = 16u32;
         let ntoc = frames.len() as u32;
         let mut buf = Vec::new();
@@ -5002,6 +5519,47 @@ mod tests {
         let busy = roles.iter().find(|r| r.role == "Busy").unwrap();
         assert!(busy.image.is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_settings_cursor_pick_lists_themes_sizes_and_keeps_size_on_theme_change() {
+        let root = temp_dir("pick");
+        let icons = root.join("icons");
+        let arrow = |size: u32| build_synthetic_xcur(&[(size, 2, 2, 0, 0, make_solid_bgra(2, 2, [0xff, 0xff, 0xff, 0xff]))]);
+        for (name, shown, size) in [("PlainLight", "Plain Light", 24u32), ("BigDark", "Big Dark", 96)] {
+            fs::create_dir_all(icons.join(name).join("cursors")).unwrap();
+            fs::write(icons.join(name).join("index.theme"), format!("[Icon Theme]\nName={shown}\n")).unwrap();
+            fs::write(icons.join(name).join("cursors/left_ptr"), arrow(size)).unwrap();
+        }
+        let dirs = vec![icons.clone()];
+        let themes = discover_themes_in(&dirs);
+        let pick = CursorPick::from_parts(&dirs, &themes, "PlainLight".into(), 32);
+        assert_eq!(pick.themes, [("BigDark".to_string(), "Big Dark".to_string()), ("PlainLight".into(), "Plain Light".into())]);
+        assert_eq!(pick.theme_label(), "Plain Light");
+        assert!(pick.sizes.contains(&32) && pick.sizes.contains(&24));
+        assert!(pick.size_options().contains(&("32".to_string(), "32 px (standard)".to_string())));
+
+        // A theme that is not installed any more is still shown, so the row never goes blank.
+        let gone = CursorPick::from_parts(&dirs, &themes, "Removed".into(), 24);
+        assert_eq!(gone.themes[0], ("Removed".to_string(), "Removed".to_string()));
+        assert_eq!(gone.theme_label(), "Removed");
+
+        let big = pick.with_theme_in(&dirs, "BigDark");
+        assert_eq!(big.theme, "BigDark");
+        assert!(big.sizes.contains(&96));
+        assert!(big.sizes.contains(&big.size), "the size is one the theme offers");
+        assert_eq!(big.size, closest_size(&big.sizes, 32));
+        assert_eq!(big.themes, pick.themes);
+
+        assert_eq!(closest_size(&[24, 48], 40), 48);
+        assert_eq!(closest_size(&[], 4), CURSOR_SIZE_MIN);
+        assert_eq!(cursor_size_label(64), "64 px (extra large)");
+        assert_eq!(cursor_size_label(40), "40 px");
+        assert!(apply_cursor_choice("", 32).is_err());
+        assert!(apply_cursor_choice("../evil", 32).is_err());
+        assert!(apply_cursor_choice("BigDark", 4).is_err());
+        assert!(apply_cursor_choice("BigDark", 512).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5197,6 +5755,69 @@ mod tests {
     }
 
     #[test]
+    fn test_pointer_options_live_esports_profile_and_quick_access() {
+        env::set_var("NFUA_SETTINGS_DRY_RUN", "1");
+        let root = temp_dir("options");
+        let vals = MousePropsValues {
+            cursor_theme: "Demo".into(),
+            speed_notch: 6,
+            adaptive_profile: false,
+            scroll_lines: 3,
+            ..MousePropsValues::default()
+        };
+        let model = MousePropsModel::from_parts(vals, vec![root.join("icons")], Vec::new());
+
+        // Live status rows follow the draft values.
+        let rows = esports_profile_rows(&model.draft, &model.caps);
+        assert_eq!(rows[0].1, "Flat 1:1 (zero acceleration)");
+        assert_eq!(rows[1].1, "+0.00 (notch 6/11)");
+        assert_eq!(rows[2].1, "3 lines / notch");
+        let mut adaptive = model.draft.clone();
+        adaptive.adaptive_profile = true;
+        adaptive.speed_notch = 11;
+        adaptive.scroll_lines = 1;
+        let rows = esports_profile_rows(&adaptive, &model.caps);
+        assert_eq!(rows[0].1, "Adaptive (libinput acceleration)");
+        assert_eq!(rows[1].1, "+1.00 (notch 11/11)");
+        assert_eq!(rows[2].1, "1 line / notch");
+        assert!(CURSOR_LATENCY_NOTE.contains("0 frames"));
+
+        let mut st = MpUiState::new(MouseTab::Options, model);
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let scale = 1.0f32;
+        let mut surf = ShmSurface::new_offscreen(MP_WIN_W as u32, MP_WIN_H as u32);
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        let ids: Vec<&str> = lay.hits.iter().map(|h| h.id.as_str()).collect();
+        for gone in ["chk:snap_disabled", "chk:trails_disabled", "chk:hide_disabled", "chk:find_cursor"] {
+            assert!(!ids.contains(&gone), "dead placeholder {gone} still drawn");
+        }
+        for live in ["slider:speed", "chk:precision", "btn:open_esports", "btn:open_wheel", "btn:open_pointers"] {
+            assert!(ids.contains(&live), "missing {live}");
+        }
+        // Every hit on this tab stays inside the window.
+        for h in &lay.hits {
+            assert!(h.y + h.h <= surf.height() as i32, "{} overflows", h.id);
+        }
+
+        // "Open Esports Pro Tester..." jumps to the Esports Pro tab (index 5) on release.
+        let h = lay.hits.iter().find(|h| h.id == "btn:open_esports").unwrap();
+        let (bx, by) = (h.x + h.w / 2, h.y + h.h / 2);
+        handle_click(&mut st, &lay, bx, by, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, bx, by), (true, false));
+        assert_eq!(st.tab, MouseTab::Esports);
+        assert_eq!(st.tab.index(), 5);
+
+        // The CTRL locator toggle only appears when the session actually provides it.
+        st.set_tab(MouseTab::Options);
+        st.model.caps.find_cursor_ok = true;
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        assert!(lay.hits.iter().any(|h| h.id == "chk:find_cursor"));
+        assert!(MousePropsCapabilities::default().find_cursor_note.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_wheel_down_scrolls_lists_down_and_up_scrolls_back() {
         // Regression: the wheel was inverted (wheel down moved the Customize list up).
         let root = temp_dir("wheel");
@@ -5233,6 +5854,178 @@ mod tests {
     }
 
     #[test]
+    fn test_esports_tab_parsing_and_order() {
+        for alias in ["esports", "Esports", "esports-pro", "esports-mouse", "polling", "flatness"] {
+            assert_eq!(MouseTab::parse(alias), Some(MouseTab::Esports), "{alias}");
+        }
+        assert_eq!(MouseTab::ALL.len(), 6);
+        assert_eq!(MouseTab::Esports.index(), 5);
+        assert_eq!(MouseTab::Esports.id(), "esports");
+        assert_eq!(MouseTab::Esports.title(), "Esports Pro");
+        assert_eq!(MouseTab::Hardware.next(), MouseTab::Esports);
+        assert_eq!(MouseTab::Esports.next(), MouseTab::Buttons);
+        assert_eq!(MouseTab::Buttons.prev(), MouseTab::Esports);
+    }
+
+    fn esports_state(light: bool) -> MpUiState {
+        use mouse_esports::{AccelStatus, EsportsHw, HidrawAccess, UsbMouse};
+        let model = MousePropsModel::from_parts(MousePropsValues::default(), Vec::new(), Vec::new());
+        let mut st = MpUiState::new(MouseTab::Esports, model);
+        st.light = light;
+        let mouse = UsbMouse {
+            sysname: "3-1".into(),
+            manufacturer: "Example".into(),
+            product: "Wireless Receiver".into(),
+            vid: "abcd".into(),
+            pid: "8000".into(),
+            speed: "480".into(),
+            power_control: Some("on".into()),
+            hidraw: vec!["hidraw5".into()],
+        };
+        let accel = AccelStatus { devices: 1, flat: 1, max_abs_speed: 0.0 };
+        st.esp.hw = Some(EsportsHw::from_parts(vec![mouse], accel, HidrawAccess::Ready, &st.model));
+        st
+    }
+
+    /// Fill the live trackers: 1000 Hz with a few drops, a flat slow sweep and fast flick.
+    fn feed_live(st: &MpUiState) {
+        let mut g = st.esp.live.lock().unwrap();
+        g.pad = Some((0, 0, 100_000, 100_000));
+        g.epoch = Instant::now() - Duration::from_secs(2);
+        let now = g.now_ns();
+        let ms = 1_000_000u64;
+        let start = now.saturating_sub(600 * ms);
+        let mut t = start;
+        for i in 0..560u64 {
+            t += if i % 97 == 96 { 3 * ms } else if i % 13 == 12 { 2 * ms } else { ms };
+            g.poll.on_packet(t);
+        }
+        let (mut x, mut y) = (200.0, 200.0);
+        let mut tt = start;
+        for (speed, n) in [(1.0, 120u64), (20.0, 120u64)] {
+            g.flat.break_segment();
+            g.flat.on_pointer(tt, x, y);
+            for _ in 0..n {
+                tt += ms;
+                g.flat.on_raw(speed * 0.6, speed * 0.8);
+                x += speed * 0.6;
+                y += speed * 0.8;
+                g.flat.on_pointer(tt, x, y);
+            }
+        }
+        for i in 0..120u64 {
+            let a = i as f32 * 0.08;
+            g.trail.push_back((260.0 + a.cos() * 150.0, 445.0 + a.sin() * 60.0, now - (120 - i) * 4 * ms));
+        }
+    }
+
+    #[test]
+    fn test_esports_tab_renders_live_data_dark_and_light() {
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let scale = 2.0f32;
+        for light in [false, true] {
+            let mut st = esports_state(light);
+            let mut surf = ShmSurface::new_offscreen(
+                (MP_WIN_W as f32 * scale) as u32,
+                (MP_WIN_H as f32 * scale) as u32,
+            );
+            // Empty state first (collecting), then with live data.
+            let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            assert!(lay.hits.iter().any(|h| h.id == "btn:esp_reset"));
+            assert!(lay.hits.iter().any(|h| h.id == "btn:esp_flat"));
+            // All six tabs fit inside the window.
+            let last_tab = lay.hits.iter().find(|h| h.id == "tab:esports").expect("esports tab");
+            assert!(last_tab.x + last_tab.w <= surf.width() as i32, "tab strip overflows");
+            let pad = st.esp.live.lock().unwrap().pad.expect("flick pad rect");
+            assert!(pad.2 > 100 && pad.3 > 100);
+
+            feed_live(&st);
+            {
+                let g = st.esp.live.lock().unwrap();
+                assert_eq!(g.poll.tier(), Some(1000));
+                assert!(g.flat.ready());
+                assert!(matches!(
+                    g.flat.verdict(true, 0.0),
+                    mouse_esports::FlatVerdict::Verified { .. }
+                ));
+            }
+            let _ = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            // The green "verified" badge and green sparkline bars are on screen.
+            let good = if light { (0x10, 0x7c, 0x10) } else { (0x4c, 0xd9, 0x64) };
+            let px = surf.pixels();
+            let greens = px
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| (p[2], p[1], p[0]) == good)
+                .count();
+            assert!(greens > 500, "green pixels: {greens}");
+            if let Ok(dir) = env::var("NFUA_ESPORTS_TEST_SHOT_DIR") {
+                let name = if light { "light" } else { "dark" };
+                let _ = surf.save_png(&PathBuf::from(dir).join(format!("mouse-esports-live-{name}.png")));
+            }
+        }
+    }
+
+    #[test]
+    fn test_buttons_fire_on_mouse_up_with_drag_off_cancel() {
+        env::set_var("NFUA_SETTINGS_DRY_RUN", "1");
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let scale = 1.0f32;
+        let mut surf = ShmSurface::new_offscreen(MP_WIN_W as u32, MP_WIN_H as u32);
+        let mut st = esports_state(false);
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        let center = |id: &str| {
+            let h = lay.hits.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{id}"));
+            (h.x + h.w / 2, h.y + h.h / 2)
+        };
+
+        // Press on OK does nothing yet; releasing elsewhere cancels.
+        let (ox, oy) = center("btn:ok");
+        assert_eq!(handle_click(&mut st, &lay, ox, oy, 0, scale), (true, false));
+        assert_eq!(st.pressed_btn.as_deref(), Some("btn:ok"));
+        assert_eq!(handle_release(&mut st, &lay, 1, 1), (true, false));
+        assert!(st.pressed_btn.is_none());
+        // Press + release on OK closes.
+        handle_click(&mut st, &lay, ox, oy, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, ox, oy), (true, true));
+        // Release without a press is ignored.
+        assert_eq!(handle_release(&mut st, &lay, ox, oy), (false, false));
+
+        // Cancel closes on release only.
+        let (cx, cy) = center("btn:cancel");
+        assert_eq!(handle_click(&mut st, &lay, cx, cy, 0, scale), (true, false));
+        assert_eq!(handle_release(&mut st, &lay, cx, cy), (false, true));
+
+        // Reset Test clears the live trackers on release.
+        feed_live(&st);
+        let (rx, ry) = center("btn:esp_reset");
+        handle_click(&mut st, &lay, rx, ry, 0, scale);
+        assert!(st.esp.live.lock().unwrap().poll.packets() > 0, "not on press");
+        handle_release(&mut st, &lay, rx, ry);
+        assert_eq!(st.esp.live.lock().unwrap().poll.packets(), 0);
+
+        // Force Pure Flat is a dry-run in tests and leaves the model alone.
+        st.model.applied.adaptive_profile = true;
+        st.model.draft.adaptive_profile = true;
+        let (fx, fy) = center("btn:esp_flat");
+        handle_click(&mut st, &lay, fx, fy, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, fx, fy), (true, false));
+        assert!(st.message.starts_with("Dry-run"), "{}", st.message);
+        assert!(st.model.applied.adaptive_profile);
+
+        // Drag-off from Apply to OK runs neither.
+        st.model.draft.left_handed = true;
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        let h = lay.hits.iter().find(|h| h.id == "btn:apply").unwrap();
+        let (ax, ay) = (h.x + 2, h.y + 2);
+        let h = lay.hits.iter().find(|h| h.id == "btn:ok").unwrap();
+        handle_click(&mut st, &lay, ax, ay, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, h.x + 2, h.y + 2), (true, false));
+        assert!(st.model.is_dirty());
+    }
+
+    #[test]
     fn test_dropdown_opens_with_the_current_choice_in_view() {
         let row = 48;
         assert_eq!(dd_initial_scroll(0, 12, row), 0);
@@ -5245,5 +6038,258 @@ mod tests {
         // Never past the end, and short lists never scroll.
         assert_eq!(dd_initial_scroll(11, 12, row), (12 - DD_MAX_ROWS as i32) * row);
         assert_eq!(dd_initial_scroll(5, 6, row), 0);
+    }
+
+    #[test]
+    fn uk_mouseprops_renders_all_six_tabs_within_bounds_1x_and_2x() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        const { assert!(MP_WIN_W >= 472); }
+        for scale in [1.0_f32, 2.0] {
+            for light in [false, true] {
+                let mut surf = ShmSurface::new_offscreen(
+                    (MP_WIN_W as f32 * scale) as u32,
+                    (MP_WIN_H as f32 * scale) as u32,
+                );
+                let mut st = esports_state(light);
+                st.active_locale = "uk".into();
+                st.model.draft.left_handed = !st.model.applied.left_handed;
+                st.message = "Settings applied.".into();
+                for tab in MouseTab::ALL {
+                    st.tab = tab;
+                    let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+                    for t in MouseTab::ALL {
+                        let hit = lay
+                            .hits
+                            .iter()
+                            .find(|h| h.id == format!("tab:{}", t.id()))
+                            .unwrap_or_else(|| panic!("tab {}", t.id()));
+                        let title = crate::l10n::tr_for("uk", t.title());
+                        let inner_w = (hit.w - sc(6, scale)).max(sc(12, scale));
+                        let el = text.elide_right(title, inner_w, 11.0, scale, FontRole::UiRegular);
+                        assert_eq!(el, title, "Ukrainian tab {title:?} clipped at {scale}x in w={}", hit.w);
+                    }
+                    let last_tab = lay
+                        .hits
+                        .iter()
+                        .find(|h| h.id == "tab:esports")
+                        .expect("esports tab");
+                    assert!(
+                        last_tab.x + last_tab.w <= surf.width() as i32,
+                        "Ukrainian tab strip overflows on {tab:?} @ {scale}x: {last_tab:?}"
+                    );
+                    for id in ["btn:ok", "btn:cancel", "btn:apply"] {
+                        let btn = lay.hits.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{id}"));
+                        assert!(
+                            btn.x >= 0
+                                && btn.x + btn.w <= surf.width() as i32
+                                && btn.y >= 0
+                                && btn.y + btn.h <= surf.height() as i32,
+                            "button {id} out of bounds on {tab:?} @ {scale}x: {btn:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_esports_spotter_buttons_non_overlapping_and_equal_width() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for scale in [1.0_f32, 2.0] {
+            let mut surf = ShmSurface::new_offscreen(
+                (MP_WIN_W as f32 * scale) as u32,
+                (MP_WIN_H as f32 * scale) as u32,
+            );
+            let mut st = esports_state(false);
+            st.tab = MouseTab::Esports;
+            let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            let usb_btn = lay
+                .hits
+                .iter()
+                .find(|h| h.id == mouse_esports::USB_PORTS_BTN)
+                .expect("USB Ports button");
+            let flat_btn = lay
+                .hits
+                .iter()
+                .find(|h| h.id == "btn:esp_flat")
+                .expect("Force Pure Flat 1:1 button");
+            assert_eq!(
+                usb_btn.w, flat_btn.w,
+                "USB Ports and Force Pure Flat 1:1 buttons must share width at {scale}x"
+            );
+            assert!(
+                flat_btn.y >= usb_btn.y + usb_btn.h + sc(4, scale),
+                "Esports Spotter buttons overlap at {scale}x: usb={usb_btn:?} flat={flat_btn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_esports_full_proof_button_sits_beside_reset() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let mut surf = ShmSurface::new_offscreen(
+                    (MP_WIN_W as f32 * scale) as u32,
+                    (MP_WIN_H as f32 * scale) as u32,
+                );
+                let mut st = esports_state(false);
+                st.tab = MouseTab::Esports;
+                st.active_locale = loc.into();
+                let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+                let tag = format!("{loc} {scale}x");
+                let reset = lay.hits.iter().find(|h| h.id == "btn:esp_reset").expect("Reset Test");
+                let probe = lay.hits.iter().find(|h| h.id == mouse_esports::PROBE_BTN).unwrap_or_else(|| panic!("Full proof tool {tag}"));
+                let same_row = probe.y == reset.y && probe.x >= reset.x + reset.w;
+                let stacked = probe.x == reset.x && probe.y >= reset.y + reset.h;
+                assert!(same_row || stacked, "beside or under Reset, no overlap at {tag}: {reset:?} {probe:?}");
+                assert!(probe.x + probe.w <= surf.width() as i32, "inside the window at {tag}");
+                let (_, pad_y, _, pad_h) = st.esp.live.lock().unwrap().pad.expect("pad rect");
+                assert!(probe.y + probe.h <= pad_y + pad_h, "above the verdict badge at {tag}: {probe:?} {reset:?} pad {pad_y}+{pad_h}");
+                // Both labels are whole: the buttons are as wide as their text plus padding.
+                for (hit, en) in [(reset, "Reset Test"), (probe, "Full proof tool...")] {
+                    let lbl = crate::l10n::tr_for(loc, en);
+                    if loc == "uk" {
+                        assert_ne!(lbl, en, "{en:?} has no Ukrainian");
+                    }
+                    let need = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale);
+                    assert!(hit.w >= need, "{tag}: {lbl:?} needs {need} px, button is {} px", hit.w);
+                }
+            }
+        }
+        assert_eq!(mouse_esports::PROBE_ARGS, &["--tab", "input"]);
+    }
+
+    /// The verdict badge never lands on `[ Reset Test ]` / `[ Full proof tool... ]`, even when the
+    /// two buttons stack (narrow windows, long labels); the spotter box moves down and still fits.
+    #[test]
+    fn test_esports_verdict_below_stacked_buttons_at_every_window_size() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for loc in ["en", "uk"] {
+            let mut stacked = 0;
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                // Smallest window the dialog allows, the default one, and a wide one.
+                let min_w = sc(420, scale).max(380);
+                let min_h = sc(MP_WIN_H, scale).max(420);
+                for (pw, ph) in [
+                    (min_w, min_h),
+                    (sc(MP_WIN_W, scale), sc(MP_WIN_H, scale)),
+                    (sc(900, scale), sc(760, scale)),
+                ] {
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let mut st = esports_state(false);
+                    st.tab = MouseTab::Esports;
+                    st.active_locale = loc.into();
+                    feed_live(&st);
+                    let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+                    let tag = format!("{loc} {scale}x {pw}x{ph}");
+                    let g = lay.esports.clone().unwrap_or_else(|| panic!("{tag}: no esports geometry"));
+                    let hit = |id: &str| {
+                        let h = lay.hits.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{tag}: {id}"));
+                        mouse_esports::EspRect { x: h.x, y: h.y, w: h.w, h: h.h }
+                    };
+                    let reset = hit("btn:esp_reset");
+                    let probe = hit(mouse_esports::PROBE_BTN);
+                    assert_eq!(reset, g.reset, "{tag}: Reset drawn where laid out");
+                    assert_eq!(Some(probe), g.probe, "{tag}: proof tool drawn where laid out");
+                    if !g.one_row {
+                        stacked += 1;
+                    }
+                    let gap = sc(6, scale);
+                    let v = g.verdict;
+                    assert!(
+                        v.y >= g.pad.bottom().max(reset.bottom()).max(probe.bottom()) + gap,
+                        "{tag}: verdict {v:?} under the buttons {reset:?} {probe:?}"
+                    );
+                    assert!(!v.overlaps(&reset) && !v.overlaps(&probe), "{tag}: verdict {v:?} covers a button");
+                    let vb = g.verifier_box;
+                    for r in [reset, probe, v, g.pad] {
+                        assert!(vb.contains(&r), "{tag}: {r:?} outside the verifier box {vb:?}");
+                    }
+                    assert!(vb.bottom() + gap <= g.spotter_box.y, "{tag}: verifier {vb:?} into spotter {:?}", g.spotter_box);
+                    // Nothing is clipped: the spotter and its buttons end inside the tab pane.
+                    assert!(
+                        g.spotter_box.bottom() <= g.content.bottom(),
+                        "{tag}: spotter {:?} past the tab {:?} by {} px",
+                        g.spotter_box,
+                        g.content,
+                        g.spotter_box.bottom() - g.content.bottom()
+                    );
+                    for id in [mouse_esports::USB_PORTS_BTN, "btn:esp_flat"] {
+                        assert!(g.spotter_box.contains(&hit(id)), "{tag}: {id} outside the spotter box");
+                    }
+                    if let Ok(dir) = env::var("NFUA_ESPORTS_TEST_SHOT_DIR") {
+                        let _ = surf.save_png(&PathBuf::from(dir).join(format!("esports-{loc}-{scale}x-{pw}x{ph}.png")));
+                    }
+                }
+            }
+            if loc == "uk" {
+                assert!(stacked > 0, "the long Ukrainian labels stack in the narrow window");
+            }
+        }
+    }
+
+    #[test]
+    fn test_mouseprops_checkboxes_run_on_release_and_dropdown_keyboard_nav() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut surf = ShmSurface::new_offscreen(MP_WIN_W as u32, MP_WIN_H as u32);
+        let mut st = esports_state(false);
+        st.tab = MouseTab::Buttons;
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, 1.0);
+        let chk = lay
+            .hits
+            .iter()
+            .find(|h| h.id == "chk:left_handed")
+            .expect("chk:left_handed")
+            .clone();
+        let before = st.model.draft.left_handed;
+
+        // Press only arms the checkbox; does NOT flip state yet.
+        let (rep, close) = handle_click(&mut st, &lay, chk.x + 4, chk.y + 4, 1, 1.0);
+        assert!(rep && !close);
+        assert_eq!(st.pressed_btn.as_deref(), Some("chk:left_handed"));
+        assert_eq!(st.model.draft.left_handed, before);
+
+        // Release off-target cancels without flipping.
+        let (rep_cancel, _) = handle_release(&mut st, &lay, 0, 0);
+        assert!(rep_cancel);
+        assert_eq!(st.model.draft.left_handed, before);
+
+        // Press + release on target flips state.
+        let _ = handle_click(&mut st, &lay, chk.x + 4, chk.y + 4, 2, 1.0);
+        let (rep_ok, _) = handle_release(&mut st, &lay, chk.x + 4, chk.y + 4);
+        assert!(rep_ok);
+        assert_eq!(st.model.draft.left_handed, !before);
+
+        // Dropdown Up/Down/Enter helper updates cursor size cleanly.
+        let mut dd = MpOpenDropdown {
+            kind: MpDropdownKind::Size,
+            x: 10,
+            y: 40,
+            w: 100,
+            scroll: 0,
+            options: vec![
+                ("24".into(), "24 px".into()),
+                ("32".into(), "32 px".into()),
+                ("48".into(), "48 px".into()),
+            ],
+            current: "24".into(),
+            selected: 0,
+        };
+        dd.selected = (dd.selected + 1).min(dd.options.len() - 1);
+        mp_dd_ensure_visible(&mut dd, 1.0);
+        assert_eq!(dd.selected, 1);
+        apply_mp_dropdown_pick(&mut st, &dd, dd.selected);
+        assert_eq!(st.model.draft.cursor_size, 32);
     }
 }

@@ -1,7 +1,7 @@
 //! Enable / Disable safety assessment & D-Bus helper client matching `nfua-devmgr/devctl.py`
 //! and `service/devservice.py`.
 //!
-//! Strictly read-only inside automation sessions (`CLAUDE*` / `ANTIGRAVITY*`) and test harnesses.
+//! Strictly read-only inside automation sessions (agent-session env, see `agent_gate`) and test harnesses.
 //! Never touches sysfs bind/unbind or udev rules directly: all changes go strictly through the
 //! polkit-gated system D-Bus helper `io.github.nfuaos.DevMgr1`.
 
@@ -92,10 +92,63 @@ impl Assessment {
     }
 }
 
-pub fn stand_in_bus() -> Option<String> {
+fn raw_bus_env() -> Option<String> {
     env::var("NFUA_DEVMGR_BUS_ADDRESS")
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub fn is_real_system_bus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.starts_with("system:")
+    {
+        return true;
+    }
+    for entry in trimmed.split(';') {
+        let entry = entry.trim();
+        let first = entry.split(',').next().unwrap_or("").trim();
+        if matches!(
+            first,
+            "unix:path=/run/dbus/system_bus_socket"
+                | "unix:path=/var/run/dbus/system_bus_socket"
+                | "/run/dbus/system_bus_socket"
+                | "/var/run/dbus/system_bus_socket"
+        ) {
+            return true;
+        }
+        if let Some((_, rest)) = entry.split_once(':') {
+            for kv in rest.split(',') {
+                if let Some(p) = kv.trim().strip_prefix("path=") {
+                    let p = p.trim();
+                    if p == "/run/dbus/system_bus_socket" || p == "/var/run/dbus/system_bus_socket"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn stand_in_bus() -> Option<String> {
+    if env::var("NFUA_DEVMGR_READONLY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !in_harness() {
+        return None;
+    }
+    let addr = raw_bus_env()?;
+    if addr.chars().any(char::is_control) || is_real_system_bus_address(&addr) {
+        return None;
+    }
+    Some(addr)
 }
 
 pub fn in_harness() -> bool {
@@ -113,21 +166,34 @@ pub fn is_automation_session() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| {
-        !v.is_empty() && (k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY"))
-    })
+    nfua_common_rs::agent_gate::current_env_is_agent()
+        || env::vars_os().any(|(k, v)| {
+            !v.is_empty()
+                && nfua_common_rs::agent_gate::is_family_env_key(k.as_encoded_bytes())
+        })
 }
 
 /// Returns `None` when the window may request a change, or `Some(reason)` when gated read-only.
 pub fn gate() -> Option<&'static str> {
-    if stand_in_bus().is_some() {
-        return None;
-    }
     if env::var("NFUA_DEVMGR_READONLY")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
         return Some("read-only mode ($NFUA_DEVMGR_READONLY): nothing is changed");
+    }
+    if let Some(addr) = raw_bus_env() {
+        if !in_harness() {
+            if is_automation_session() {
+                return Some(AGENT_GATE);
+            }
+            return Some(
+                "stand-in bus ($NFUA_DEVMGR_BUS_ADDRESS) is only allowed inside a test harness",
+            );
+        }
+        if addr.chars().any(char::is_control) || is_real_system_bus_address(&addr) {
+            return Some("stand-in bus ($NFUA_DEVMGR_BUS_ADDRESS) cannot point to the system bus");
+        }
+        return None;
     }
     if in_harness() {
         return Some("inside a test harness only the stand-in helper may be changed");
@@ -261,10 +327,10 @@ impl Machine {
             let mut best: Option<(&str, &str)> = None;
             for (mp, mm, _, _) in &mounts {
                 let pre = format!("{}/", mp.trim_end_matches('/'));
-                if name == mp || name.starts_with(&pre) {
-                    if best.map(|(b, _)| mp.len() > b.len()).unwrap_or(true) {
-                        best = Some((mp.as_str(), mm.as_str()));
-                    }
+                if (name == mp || name.starts_with(&pre))
+                    && best.map(|(b, _)| mp.len() > b.len()).unwrap_or(true)
+                {
+                    best = Some((mp.as_str(), mm.as_str()));
                 }
             }
             if let Some((_, mm)) = best {
@@ -331,7 +397,7 @@ impl Machine {
         out
     }
 
-    fn inputs(&self) -> Vec<(String, &'static str, String)> {
+    fn inputs_detailed(&self) -> Vec<(String, &'static str, String, bool, String)> {
         let mut out = Vec::new();
         for (name, d) in self.class_devices("input") {
             if !name.starts_with("input") {
@@ -341,19 +407,106 @@ impl Machine {
             let nm = self
                 .src
                 .attr(&d, "name")
-                .map(|s| s.trim_matches('"').to_string())
+                .map(|s| crate::hw::sanitize_hw_str(s.trim_matches('"')))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| name.clone());
+            let is_bt = pr.get("ID_BUS").map(String::as_str) == Some("bluetooth")
+                || self
+                    .src
+                    .attr(&d, "id/bustype")
+                    .as_deref()
+                    .map(|v| v.trim().eq_ignore_ascii_case("0005"))
+                    .unwrap_or(false);
+            let phys = pr
+                .get("PHYS")
+                .map(|s| s.trim_matches('"').to_string())
+                .or_else(|| self.src.attr(&d, "phys"))
+                .unwrap_or_default();
             if pr.get("ID_INPUT_KEYBOARD").map(String::as_str) == Some("1") {
-                out.push((d.clone(), "keyboard", nm.clone()));
+                out.push((d.clone(), "keyboard", nm.clone(), is_bt, phys.clone()));
             }
             if pr.get("ID_INPUT_MOUSE").map(String::as_str) == Some("1")
                 || pr.get("ID_INPUT_TOUCHPAD").map(String::as_str) == Some("1")
             {
-                out.push((d, "mouse", nm));
+                out.push((d, "mouse", nm, is_bt, phys));
             }
         }
         out
+    }
+
+    fn bluetooth_adapters_under(&self, devpath: &str, pre: &str) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (name, p) in self.class_devices("bluetooth") {
+            if p == devpath || p.starts_with(pre) {
+                let addr = self
+                    .src
+                    .attr(&p, "address")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                out.push((name, p, addr));
+            }
+        }
+        out
+    }
+
+    fn has_bluetooth_child(&self, devpath: &str) -> bool {
+        let bus = self.bus(devpath);
+        if bus == "bluetooth" {
+            return true;
+        }
+        if bus == "usb" {
+            if self.src.attr(devpath, "bDeviceClass").as_deref() == Some("e0") {
+                return true;
+            }
+            for child in self.src.listdir(&format!("/sys{devpath}")) {
+                let cp = format!("{devpath}/{child}");
+                if self.src.attr(&cp, "bInterfaceClass").as_deref() == Some("e0")
+                    && self.src.attr(&cp, "bInterfaceSubClass").as_deref() == Some("01")
+                    && self.src.attr(&cp, "bInterfaceProtocol").as_deref() == Some("01")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn bt_input_matches_device(
+        &self,
+        devpath: &str,
+        pre: &str,
+        bt_hcis: &[(String, String, String)],
+        all_hcis: &[(String, String, String)],
+        phys: &str,
+    ) -> bool {
+        if bt_hcis.is_empty() {
+            return self.has_bluetooth_child(devpath);
+        }
+        let phys_low = phys.to_ascii_lowercase();
+        if phys_low.is_empty() {
+            return true;
+        }
+        // Match against adapters hosted under `devpath` (MAC address or hciN prefix).
+        for (hci_name, _, addr) in bt_hcis {
+            let hci_low = hci_name.to_ascii_lowercase();
+            if (!addr.is_empty() && phys_low.contains(addr))
+                || phys_low.starts_with(&format!("{hci_low}:"))
+                || phys_low == hci_low
+            {
+                return true;
+            }
+        }
+        // If `phys` explicitly names a *different* host Bluetooth adapter, don't false-positive.
+        let targets_other_adapter = all_hcis.iter().any(|(hci_name, hci_p, addr)| {
+            if hci_p == devpath || hci_p.starts_with(pre) {
+                return false;
+            }
+            let hci_low = hci_name.to_ascii_lowercase();
+            (!addr.is_empty() && phys_low.contains(addr))
+                || phys_low.starts_with(&format!("{hci_low}:"))
+                || phys_low == hci_low
+        });
+        !targets_other_adapter
     }
 
     fn default_ifaces(&self) -> HashSet<String> {
@@ -382,14 +535,16 @@ impl Machine {
             .collect()
     }
 
-    fn risks(&self) -> Vec<(String, &'static str, String, bool)> {
+    fn risks(&self) -> Vec<(String, &'static str, String, bool, bool, String)> {
         let mut out = Vec::new();
-        for (d, kind, name) in self.inputs() {
+        for (d, kind, name, is_bt, phys) in self.inputs_detailed() {
             out.push((
                 d,
                 "input",
                 format!("the {kind} \"{name}\" stops working"),
                 true,
+                is_bt,
+                phys,
             ));
         }
         let default = self.default_ifaces();
@@ -416,9 +571,18 @@ impl Machine {
                         "the network connection {name} goes down: the internet, network shares and other computers on the network go offline.{shares}"
                     ),
                     true,
+                    false,
+                    String::new(),
                 ));
             } else {
-                out.push((d, "net", format!("the network adapter {name} goes away"), false));
+                out.push((
+                    d,
+                    "net",
+                    format!("the network adapter {name} goes away"),
+                    false,
+                    false,
+                    String::new(),
+                ));
             }
         }
         for (name, d) in self.class_devices("sound") {
@@ -429,6 +593,8 @@ impl Machine {
                     "sound",
                     format!("the sound card {cid} goes silent; programs playing on it lose it"),
                     true,
+                    false,
+                    String::new(),
                 ));
             }
         }
@@ -444,6 +610,8 @@ impl Machine {
                         "the drive mounted at {mp} ({src}) is unmounted first; if a program is using it, nothing is disabled and the program is named"
                     ),
                     true,
+                    false,
+                    String::new(),
                 ));
             }
         }
@@ -570,9 +738,28 @@ impl Machine {
             return out;
         }
         out.method = Some(m);
+        let bt_hcis = self.bluetooth_adapters_under(&devpath, &pre);
+        let all_hcis = if bt_hcis.is_empty() {
+            Vec::new()
+        } else {
+            self.class_devices("bluetooth")
+                .into_iter()
+                .map(|(name, p)| {
+                    let addr = self
+                        .src
+                        .attr(&p, "address")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    (name, p, addr)
+                })
+                .collect()
+        };
         let mut seen = HashSet::new();
-        for (d, kind, text, red) in self.risks() {
-            if (d == devpath || d.starts_with(&pre)) && seen.insert(text.clone()) {
+        for (d, kind, text, red, is_bt, phys) in self.risks() {
+            let direct = d == devpath || d.starts_with(&pre);
+            let bt_match = is_bt
+                && self.bt_input_matches_device(&devpath, &pre, &bt_hcis, &all_hcis, &phys);
+            if (direct || bt_match) && seen.insert(text.clone()) {
                 if kind == "input" {
                     out.revert = true;
                 }
@@ -657,15 +844,15 @@ pub struct HelperClient;
 
 impl HelperClient {
     fn connect() -> Result<zbus::blocking::Connection, String> {
+        if let Some(g) = gate() {
+            return Err(g.into());
+        }
         if let Some(addr) = stand_in_bus() {
             let builder = zbus::blocking::connection::Builder::address(addr.as_str())
                 .map_err(|e| format!("Invalid bus address: {e}"))?;
             return builder
                 .build()
                 .map_err(|e| format!("Could not connect to stand-in bus: {e}"));
-        }
-        if gate().is_some() {
-            return Err("Changes are refused in this session.".into());
         }
         zbus::blocking::Connection::system()
             .map_err(|e| format!("Could not connect to system D-Bus: {e}"))
@@ -688,7 +875,7 @@ impl HelperClient {
     }
 
     pub fn is_installed() -> bool {
-        if gate().is_some() && stand_in_bus().is_none() {
+        if gate().is_some() {
             return false;
         }
         let Ok(conn) = Self::connect() else {

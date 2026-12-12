@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -46,10 +47,10 @@ impl GhostBadge {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::OpenInApp => Some("Open in app"),
-            Self::Copy => Some("Copy"),
-            Self::Move => Some("Move"),
-            Self::Trash => Some("Move to Recycle Bin"),
+            Self::OpenInApp => Some(i18n::tr("Open in app")),
+            Self::Copy => Some(i18n::tr("Copy")),
+            Self::Move => Some(i18n::tr("Move")),
+            Self::Trash => Some(i18n::tr("Move to Recycle Bin")),
         }
     }
 }
@@ -644,7 +645,7 @@ impl DragGhostPopup {
                 let st_w = (1.0 * scale).round().max(1.0) as i32;
                 stroke_rounded_rect(&mut self.surface, px, py, pill_w, pill_h, pr, st_w, scol);
             }
-            if let Some(eng) = text_engine.as_deref_mut() {
+            if let Some(eng) = text_engine {
                 let tx = px + (pill_w - pill_text_w) / 2;
                 let ty = py + (pill_h + pill_asc - pill_desc) / 2;
                 self.surface.draw_text(
@@ -717,6 +718,7 @@ mod tests {
 
     #[test]
     fn test_ghost_badge_labels() {
+        let _g = crate::LocaleTestGuard::set("en");
         assert_eq!(GhostBadge::None.label(), None);
         assert_eq!(GhostBadge::OpenInApp.label(), Some("Open in app"));
         assert_eq!(GhostBadge::Copy.label(), Some("Copy"));

@@ -25,9 +25,23 @@ pub fn active() -> bool {
     }
 }
 
-/// The list in use: the file, or the built-in one while there is no file.
+/// The list in use, read exactly as `nfua-sessiond` reads it: the file, or the built-in one while
+/// there is no file or the file holds an empty list (`[]`). Showing `[]` as "no hotkeys" here
+/// while the session grabs the built-in ones would make the window lie about live keys. A broken
+/// file reads as the defaults the session falls back to; [`notices`] says why.
 fn load(file: &Path) -> Result<Vec<Hotkey>, String> {
-    Ok(hotkeys::load_hotkeys(file)?.unwrap_or_else(hotkeys::default_hotkeys))
+    Ok(hotkeys::read_for_use(file, Path::new(hotkeys::SKEL_HOTKEYS)).list)
+}
+
+/// Problems with the hotkey list for the `errors` of the inventory: a broken file in use, or a
+/// broken one that was replaced by the defaults and is kept as `hotkeys.json.bad`. Each one is
+/// ready to show, `hotkeys: ` prefix included.
+pub fn notices() -> Vec<String> {
+    notices_at(&hotkeys_file(), Path::new(hotkeys::SKEL_HOTKEYS))
+}
+
+fn notices_at(file: &Path, skel: &Path) -> Vec<String> {
+    hotkeys::hotkey_notices(file, skel).into_iter().map(|n| format!("hotkeys: {n}")).collect()
 }
 
 /// The list as settings paths. A switched off hotkey shows as an empty command.
@@ -65,6 +79,10 @@ fn edit(list: &mut Vec<Hotkey>, path: &str, value: Option<&str>) -> Result<bool,
     });
     match (at, value) {
         (Some(i), None) => {
+            if combo.as_ref().is_ok_and(Accel::is_security_chord) && !session::cad_rebind_allowed()
+            {
+                return Err(crate::plan::cad_notice());
+            }
             list.remove(i);
         }
         (None, None) => return Ok(false),
@@ -94,6 +112,12 @@ fn edit(list: &mut Vec<Hotkey>, path: &str, value: Option<&str>) -> Result<bool,
 
 /// Write one change and let the running session take it over. A list it refuses is put back.
 fn write(file: &Path, sock: &Path, path: &str, value: Option<&str>) -> Result<(), String> {
+    // A change on top of a broken file starts from the defaults; the broken file is kept aside
+    // as hotkeys.json.bad instead of being overwritten.
+    let skel = Path::new(hotkeys::SKEL_HOTKEYS);
+    if hotkeys::read_for_use(file, skel).problem.is_some() {
+        hotkeys::recover_broken(file, skel);
+    }
     let old = std::fs::read_to_string(file).ok();
     let mut list = load(file)?;
     if !edit(&mut list, path, value)? {
@@ -166,8 +190,8 @@ mod tests {
             let path = format!("{CUSTOM}{accel}");
             assert_eq!(edit(&mut l, &path, Some(v)).is_ok(), free, "{accel}");
             assert_eq!(edit(&mut l, &path, Some("")).is_ok(), free, "{accel} off");
+            assert_eq!(edit(&mut l, &path, None).is_ok(), free, "{accel} remove");
             assert!(edit(&mut l, &path, Some("/usr/bin/nfua-cad --show")).unwrap());
-            assert!(edit(&mut l, &path, None).unwrap(), "restoring the defaults removes first");
         }
 
         // The note about fullscreen programs survives a new command.
@@ -182,6 +206,75 @@ mod tests {
             assert!(!edit(&mut list, p, v).unwrap());
         }
         assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn empty_list_reads_like_the_session_reads_it() {
+        let dir = std::env::temp_dir().join(format!("nfua-kb-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hotkeys.json");
+        let defaults = hotkeys::default_hotkeys();
+        assert_eq!(load(&file).unwrap(), defaults, "no file");
+        std::fs::write(&file, "[]").unwrap();
+        assert_eq!(load(&file).unwrap(), hotkeys::effective_hotkeys(Some(Vec::new())), "[] as the session reads it");
+        // A broken file shows the defaults the session falls back to, and says so.
+        std::fs::write(&file, "not json").unwrap();
+        let fallback = hotkeys::fallback_hotkeys(Path::new(hotkeys::SKEL_HOTKEYS));
+        assert_eq!(load(&file).unwrap(), fallback);
+        let notes = notices_at(&file, &dir.join("no-skel"));
+        assert!(notes.len() == 1 && notes[0].starts_with("hotkeys: ") && notes[0].contains("is broken"), "{notes:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_truncated_file_lists_every_default_and_an_edit_keeps_the_broken_copy() {
+        let dir = std::env::temp_dir().join(format!("nfua-kb-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, sock) = (dir.join("hotkeys.json"), dir.join("no-such.sock"));
+        let good = serde_json::to_vec_pretty(&hotkeys::default_hotkeys()).unwrap();
+        let mut broken = good[..180].to_vec();
+        broken.extend([0xde, 0xad, 0xbe, 0xef, 0x00, 0xff]);
+        std::fs::write(&file, &broken).unwrap();
+
+        let v = as_values(&load(&file).unwrap());
+        let live = v.keys().filter(|k| k.starts_with(CUSTOM) && !k.ends_with("/override")).count();
+        assert!(live > 30, "{live} hotkeys listed");
+        assert_eq!(cmd(&v, "<Alt>z").as_deref(), Some("nfua-capture-ctl menu"));
+
+        write(&file, &sock, "/commands/custom/<Alt><Shift>k", Some("nfua-calc")).unwrap();
+        assert_eq!(std::fs::read(hotkeys::bad_copy_path(&file)).unwrap(), broken);
+        let list = hotkeys::load_hotkeys(&file).unwrap().unwrap();
+        let fallback = hotkeys::fallback_hotkeys(Path::new(hotkeys::SKEL_HOTKEYS));
+        assert_eq!(list.len(), fallback.len() + 1);
+        let notes = notices_at(&file, &dir.join("no-skel"));
+        assert!(notes.len() == 1 && notes[0].contains("hotkeys.json.bad"), "{notes:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both notices (a broken file in use, a kept `.bad` copy) carry the `hotkeys: ` prefix exactly
+    /// once, and the inventory adds nothing to them (the Beta 9.0 gate saw `hotkeys: hotkeys:`).
+    #[test]
+    fn every_notice_says_hotkeys_exactly_once() {
+        let dir = std::env::temp_dir().join(format!("nfua-kb-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hotkeys.json");
+        std::fs::write(&file, "{\"broken\": [1,").unwrap();
+        std::fs::write(hotkeys::bad_copy_path(&file), "{\"broken\": [1,").unwrap();
+        let notes = notices_at(&file, &dir.join("no-skel"));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for msg in &notes {
+            assert!(msg.starts_with("hotkeys: "), "{msg}");
+            assert!(!msg.contains("hotkeys: hotkeys:"), "{msg}");
+            assert_eq!(msg.matches("hotkeys: ").count(), 1, "{msg}");
+        }
+        let readers = include_str!("readers.rs");
+        let call = readers.find("session_keys::notices()").expect("the inventory reads the notices");
+        let line = &readers[call..readers[call..].find('\n').map_or(readers.len(), |e| call + e)];
+        assert!(!line.contains("format!"), "the inventory must not prefix the notices again: {line}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

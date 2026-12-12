@@ -151,10 +151,11 @@ pub fn font_roles_file() -> PathBuf {
 /// Validate and normalize `#rrggbb` hex colour string.
 pub fn parse_hex(s: &str) -> Option<String> {
     let trimmed = s.trim();
-    if trimmed.len() == 7 && trimmed.starts_with('#') {
-        if u32::from_str_radix(&trimmed[1..], 16).is_ok() {
-            return Some(trimmed.to_ascii_lowercase());
-        }
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && u32::from_str_radix(&trimmed[1..], 16).is_ok()
+    {
+        return Some(trimmed.to_ascii_lowercase());
     }
     None
 }
@@ -189,7 +190,8 @@ pub fn mix_hex(a: &str, b: &str, t: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", mix(r1, r2), mix(g1, g2), mix(b1, b2))
 }
 
-fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+/// WCAG 2.1 relative luminance (`0.0..=1.0`) for an sRGB `(r, g, b)` triple.
+pub fn relative_luminance_rgb(rgb: (u8, u8, u8)) -> f64 {
     let lin = |c: u8| {
         let x = f64::from(c) / 255.0;
         if x <= 0.03928 {
@@ -203,8 +205,8 @@ fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
 
 /// WCAG contrast ratio between two RGB triples (`1.0..=21.0`).
 pub fn contrast_ratio_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
+    let la = relative_luminance_rgb(a);
+    let lb = relative_luminance_rgb(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -225,7 +227,7 @@ pub fn ensure_visible_on_bg(fg: (u8, u8, u8), bg: (u8, u8, u8), min_ratio: f64) 
     if contrast_ratio_rgb(fg, bg) >= min_ratio {
         return fg;
     }
-    let bg_dark = relative_luminance(bg) < 0.2;
+    let bg_dark = relative_luminance_rgb(bg) < 0.2;
     let max_ch = fg.0.max(fg.1).max(fg.2);
     let min_ch = fg.0.min(fg.1).min(fg.2);
     let chroma = max_ch.saturating_sub(min_ch);
@@ -376,11 +378,8 @@ pub fn read_smoothing_from(path: &Path, default: FontSmoothing) -> FontSmoothing
 }
 
 /// Inspect `~/.config/fontconfig/fonts.conf` for an explicit `<edit mode="assign" name="antialias">`.
-fn fontconfig_antialias_fallback() -> Option<FontSmoothing> {
-    let fc = paths::xdg_base(paths::XdgKind::Config)
-        .join("fontconfig")
-        .join("fonts.conf");
-    let text = fs::read_to_string(fc).ok()?;
+fn fontconfig_antialias_fallback(path: &Path) -> Option<FontSmoothing> {
+    let text = fs::read_to_string(path).ok()?;
     // Find last occurrence of name="antialias" followed by <bool>false|true</bool>.
     let mut found = None;
     let mut rest = text.as_str();
@@ -401,24 +400,148 @@ fn fontconfig_antialias_fallback() -> Option<FontSmoothing> {
     found
 }
 
+/// Font smoothing of a user who never chose: off. NFUA OS draws sharp, unsmoothed text
+/// system-wide; smoothing is an opt-in (Settings, Font Manager, Performance Options).
+pub const DEFAULT_FONT_SMOOTHING: FontSmoothing = FontSmoothing::Off;
+
 /// Current font smoothing setting (`$NFUA_SHELL_FONT_SMOOTHING` pin, else `fonts.json`,
-/// else user's `fonts.conf`, else `FontSmoothing::On`).
+/// else user's `fonts.conf`, else [`DEFAULT_FONT_SMOOTHING`]).
 pub fn font_smoothing() -> FontSmoothing {
-    if let Ok(pin) = env::var("NFUA_SHELL_FONT_SMOOTHING") {
-        if !pin.is_empty() {
-            return FontSmoothing::from_str_opt(&pin).unwrap_or(FontSmoothing::Off);
-        }
+    let pin = env::var("NFUA_SHELL_FONT_SMOOTHING").ok();
+    smoothing_of(pin.as_deref(), &fonts_file(), &fontconfig_file())
+}
+
+/// [`font_smoothing`] with explicit inputs.
+fn smoothing_of(pin: Option<&str>, fonts_json: &Path, fontconfig: &Path) -> FontSmoothing {
+    if let Some(pin) = pin.filter(|p| !p.is_empty()) {
+        return FontSmoothing::from_str_opt(pin).unwrap_or(FontSmoothing::Off);
     }
-    let path = fonts_file();
-    let map = config::read(&path);
-    if let Some(s) = map
+    if let Some(s) = config::read(fonts_json)
         .get("smoothing")
         .and_then(Value::as_str)
         .and_then(FontSmoothing::from_str_opt)
     {
         return s;
     }
-    fontconfig_antialias_fallback().unwrap_or(FontSmoothing::On)
+    fontconfig_antialias_fallback(fontconfig).unwrap_or(DEFAULT_FONT_SMOOTHING)
+}
+
+/// Path to the user's Fontconfig file (`~/.config/fontconfig/fonts.conf`).
+pub fn fontconfig_file() -> PathBuf {
+    paths::xdg_base(paths::XdgKind::Config)
+        .join("fontconfig")
+        .join("fonts.conf")
+}
+
+const FONTCONFIG_MARK: &str = "Written by NFUA OS";
+
+/// Fontconfig XML that every toolkit (GTK, Qt, browsers, game launchers) reads for smoothing.
+pub fn fontconfig_xml(on: bool) -> String {
+    let (aa, style, rgba) = if on {
+        ("true", "hintslight", "rgb")
+    } else {
+        ("false", "hintfull", "none")
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- {FONTCONFIG_MARK} (Smooth edges of screen fonts). Changes here are replaced on the next switch. -->
+<fontconfig>
+  <match target="font">
+    <edit mode="assign" name="antialias"><bool>{aa}</bool></edit>
+    <edit mode="assign" name="hinting"><bool>true</bool></edit>
+    <edit mode="assign" name="hintstyle"><const>{style}</const></edit>
+    <edit mode="assign" name="rgba"><const>{rgba}</const></edit>
+  </match>
+</fontconfig>
+"#
+    )
+}
+
+/// `Xft.*` resources matching [`fontconfig_xml`] for `xrdb -merge`.
+pub fn xft_resources(on: bool) -> String {
+    let (aa, style, rgba) = if on {
+        (1, "hintslight", "rgb")
+    } else {
+        (0, "hintfull", "none")
+    };
+    format!("Xft.antialias: {aa}\nXft.hinting: 1\nXft.hintstyle: {style}\nXft.rgba: {rgba}\n")
+}
+
+/// Ask running shell daemons to re-read their settings (best effort, never blocks, never fails).
+/// Skipped inside test harnesses and without an X display.
+pub fn reload_shell_daemons(daemons: &[&str]) {
+    if paths::in_test() || env::var("DISPLAY").map(|d| d.is_empty()).unwrap_or(true) {
+        return;
+    }
+    for d in daemons {
+        let mut cmd = std::process::Command::new(d);
+        cmd.arg("--reload")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = paths::spawn_reaped(&mut cmd);
+    }
+}
+
+fn merge_xft_resources(on: bool) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("xrdb")
+        .arg("-merge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(xft_resources(on).as_bytes());
+    }
+    let _ = std::thread::Builder::new()
+        .name("nfua-xrdb-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Switch font smoothing for the whole session: `fonts.json`, the user's Fontconfig file, the X
+/// resources and the running shell. No external helper is needed.
+pub fn apply_font_smoothing(on: bool) -> Result<(), String> {
+    apply_font_smoothing_in(on, &fonts_file(), &fontconfig_file(), true)
+}
+
+/// [`apply_font_smoothing`] with explicit files. `run_xrdb` (ignored inside test harnesses and
+/// without `$DISPLAY`) also merges the `Xft.*` resources and asks the shell daemons to reload.
+pub fn apply_font_smoothing_in(
+    on: bool,
+    fonts_json: &Path,
+    fontconfig_file: &Path,
+    run_xrdb: bool,
+) -> Result<(), String> {
+    let mut patch = Map::new();
+    patch.insert(
+        "smoothing".into(),
+        json!(if on { FontSmoothing::On } else { FontSmoothing::Off }.as_str()),
+    );
+    config::merge_write(fonts_json, &patch, &[], true)
+        .map_err(|e| format!("write font smoothing: {e}"))?;
+    // A hand-written file is kept once as `fonts.conf.bak` before NFUA OS takes it over.
+    if let Ok(old) = fs::read_to_string(fontconfig_file) {
+        let bak = PathBuf::from(format!("{}.bak", fontconfig_file.display()));
+        if !old.contains(FONTCONFIG_MARK) && !bak.exists() {
+            let _ = fs::write(&bak, old);
+        }
+    }
+    config::atomic_write_text(fontconfig_file, &fontconfig_xml(on))
+        .map_err(|e| format!("{}: {e}", fontconfig_file.display()))?;
+    let display = env::var("DISPLAY").map(|d| !d.is_empty()).unwrap_or(false);
+    if run_xrdb && display && !paths::in_test() {
+        merge_xft_resources(on);
+        reload_shell_daemons(&["nfua-wm", "nfua-taskbar", "nfua-desktop"]);
+    }
+    Ok(())
 }
 
 /// Read the current effective `ThemeSnapshot` honouring env pins and config files.
@@ -519,50 +642,84 @@ fn parse_xsettings_font_name(xml: &str) -> Option<String> {
     if fam.is_empty() { None } else { Some(fam) }
 }
 
-/// Cached watcher state for `theme.json` + `fonts.json` using cheap `stat()` checks.
+/// Cached watcher state for `theme.json`, `fonts.json`, `font-roles.json`, and `a11y.json`
+/// using cheap `stat()` checks.
 #[derive(Debug, Clone)]
 pub struct ThemeCache {
     theme_sig: Option<FileSig>,
     fonts_sig: Option<FileSig>,
+    roles_sig: Option<FileSig>,
+    a11y_sig: Option<FileSig>,
     snapshot: ThemeSnapshot,
     ui_style: UiStyle,
+    modern_palette: crate::modern_ui::ModernPaletteId,
+    modern_colors: Map<String, Value>,
 }
 
 impl ThemeCache {
     pub fn new() -> Self {
         let theme_sig = config::signature(&theme_file());
         let fonts_sig = config::signature(&fonts_file());
+        let roles_sig = config::signature(&font_roles_file());
+        let a11y_sig = config::signature(&crate::a11y::a11y_file());
         let snapshot = current_theme();
         let ui_style = ui_style();
+        let modern_palette = crate::modern_ui::current_palette_id();
+        let modern_colors = crate::modern_ui::current_custom_colors();
         Self {
             theme_sig,
             fonts_sig,
+            roles_sig,
+            a11y_sig,
             snapshot,
             ui_style,
+            modern_palette,
+            modern_colors,
         }
     }
 
-    /// Refresh if either `theme.json` or `fonts.json` changed on disk (or env pin active).
-    /// Returns `true` if the snapshot or `ui_style` changed.
+    /// Refresh if `theme.json`, `fonts.json`, `font-roles.json`, or `a11y.json` changed on disk
+    /// (or env pin active).
+    /// Returns `true` if the snapshot, `ui_style`, `modern_palette`, `modern_colors`, font roles,
+    /// or `a11y.json` changed (reloading the global a11y/color-vision gate on `a11y.json` changes).
     pub fn refresh(&mut self) -> bool {
         let t_sig = config::signature(&theme_file());
         let f_sig = config::signature(&fonts_file());
+        let r_sig = config::signature(&font_roles_file());
+        let a_sig = config::signature(&crate::a11y::a11y_file());
+        let roles_changed = r_sig != self.roles_sig;
+        let a11y_changed = a_sig != self.a11y_sig;
+        if a11y_changed {
+            self.a11y_sig = a_sig;
+            crate::a11y::apply_config_to_gate(&crate::a11y::load());
+        }
+        let mut changed = a11y_changed;
         let pinned = env::var_os("NFUA_SHELL_THEME").is_some()
             || env::var_os("NFUA_SHELL_ACCENT").is_some()
             || env::var_os("NFUA_SHELL_UI_STYLE").is_some()
             || env::var_os("NFUA_SHELL_FONT_SMOOTHING").is_some();
-        if pinned || t_sig != self.theme_sig || f_sig != self.fonts_sig {
+        if pinned || t_sig != self.theme_sig || f_sig != self.fonts_sig || roles_changed {
             self.theme_sig = t_sig;
             self.fonts_sig = f_sig;
+            self.roles_sig = r_sig;
             let next = current_theme();
             let next_style = ui_style();
-            if next != self.snapshot || next_style != self.ui_style {
+            let next_palette = crate::modern_ui::current_palette_id();
+            let next_colors = crate::modern_ui::current_custom_colors();
+            if next != self.snapshot
+                || next_style != self.ui_style
+                || next_palette != self.modern_palette
+                || next_colors != self.modern_colors
+                || roles_changed
+            {
                 self.snapshot = next;
                 self.ui_style = next_style;
-                return true;
+                self.modern_palette = next_palette;
+                self.modern_colors = next_colors;
+                changed = true;
             }
         }
-        false
+        changed
     }
 
     pub fn snapshot(&self) -> &ThemeSnapshot {
@@ -572,6 +729,18 @@ impl ThemeCache {
     pub fn ui_style(&self) -> UiStyle {
         self.ui_style
     }
+
+    pub fn modern_palette(&self) -> crate::modern_ui::ModernPaletteId {
+        self.modern_palette
+    }
+}
+
+#[cfg(test)]
+static THEME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_theme_env_for_test() -> std::sync::MutexGuard<'static, ()> {
+    THEME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Default for ThemeCache {
@@ -640,6 +809,29 @@ mod tests {
         let _ = fs::remove_dir_all(f.parent().unwrap());
     }
 
+    /// A brand-new home (no `fonts.json`, no `fonts.conf`) gets sharp text, and the X resources
+    /// the session publishes for it say `Xft.antialias: 0`.
+    #[test]
+    fn test_a_fresh_home_has_smoothing_off() {
+        let f = temp_file("fonts.json");
+        let fc = f.parent().unwrap().join("fonts.conf");
+        assert_eq!(DEFAULT_FONT_SMOOTHING, FontSmoothing::Off);
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
+        assert_eq!(smoothing_of(Some(""), &f, &fc), FontSmoothing::Off);
+        assert!(xft_resources(smoothing_of(None, &f, &fc).is_smooth()).starts_with("Xft.antialias: 0\n"));
+        // An own choice still wins: the user's fonts.conf, then fonts.json, then the pin.
+        fs::write(&fc, fontconfig_xml(true)).unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::On);
+        fs::write(&f, r#"{"smoothing":"off"}"#).unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
+        assert_eq!(smoothing_of(Some("on"), &f, &fc), FontSmoothing::On);
+        // A broken choice falls back to the default, never to smoothing.
+        fs::write(&f, r#"{"smoothing":"bogus"}"#).unwrap();
+        fs::write(&fc, "<fontconfig/>").unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
+        let _ = fs::remove_dir_all(f.parent().unwrap());
+    }
+
     #[test]
     fn test_xsettings_font_parser() {
         let xml = r#"<property name="FontName" type="string" value="Liberation Sans Regular 10"/>"#;
@@ -689,5 +881,176 @@ mod tests {
         assert_eq!(contrast_ink((0xff, 0xd7, 0x00)), (16, 16, 16));
         // Deep red #e81123 -> white ink
         assert_eq!(contrast_ink((0xe8, 0x11, 0x23)), (255, 255, 255));
+    }
+
+    #[test]
+    fn test_apply_font_smoothing_writes_json_and_fontconfig() {
+        let fonts = temp_file("fonts.json");
+        let fc = fonts.parent().unwrap().join("fontconfig").join("fonts.conf");
+        fs::write(&fonts, r#"{"ui_size": 9, "hinting": "slight"}"#).unwrap();
+        fs::create_dir_all(fc.parent().unwrap()).unwrap();
+        fs::write(&fc, "<fontconfig><!-- mine --></fontconfig>").unwrap();
+
+        apply_font_smoothing_in(true, &fonts, &fc, false).unwrap();
+        assert_eq!(read_smoothing_from(&fonts, FontSmoothing::Off), FontSmoothing::On);
+        let m = config::read(&fonts);
+        assert_eq!(m.get("ui_size"), Some(&json!(9)));
+        assert_eq!(m.get("hinting"), Some(&json!("slight")));
+        let xml = fs::read_to_string(&fc).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\""));
+        assert!(xml.contains("<!DOCTYPE fontconfig"));
+        assert!(xml.contains(r#"name="antialias"><bool>true</bool>"#));
+        assert!(xml.contains(r#"name="hinting"><bool>true</bool>"#));
+        assert!(xml.contains("<const>hintslight</const>"));
+        assert!(xml.contains("<const>rgb</const>"));
+        assert_eq!(xml.matches("<fontconfig>").count(), 1);
+        assert_eq!(xml.matches("</fontconfig>").count(), 1);
+        assert_eq!(xml.matches("<edit ").count(), xml.matches("</edit>").count());
+
+        apply_font_smoothing_in(false, &fonts, &fc, false).unwrap();
+        assert_eq!(read_smoothing_from(&fonts, FontSmoothing::On), FontSmoothing::Off);
+        assert_eq!(config::read(&fonts).get("ui_size"), Some(&json!(9)));
+        let xml = fs::read_to_string(&fc).unwrap();
+        assert!(xml.contains(r#"name="antialias"><bool>false</bool>"#));
+        assert!(xml.contains("<const>hintfull</const>"));
+        assert!(xml.contains("<const>none</const>"));
+        assert!(!xml.contains("hintslight"));
+        // The hand-written file was kept once and never overwritten by our own output.
+        let bak = fs::read_to_string(fc.with_file_name("fonts.conf.bak")).unwrap();
+        assert_eq!(bak, "<fontconfig><!-- mine --></fontconfig>");
+    }
+
+    #[test]
+    fn test_xft_resources_match_fontconfig() {
+        assert_eq!(
+            xft_resources(true),
+            "Xft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\nXft.rgba: rgb\n"
+        );
+        assert_eq!(
+            xft_resources(false),
+            "Xft.antialias: 0\nXft.hinting: 1\nXft.hintstyle: hintfull\nXft.rgba: none\n"
+        );
+    }
+
+    #[test]
+    fn test_theme_cache_tracks_modern_palette_and_modern_colors() {
+        let _env_guard = lock_theme_env_for_test();
+        let theme_p = temp_file("theme.json");
+        let dir = theme_p.parent().unwrap().to_path_buf();
+        let fonts_p = dir.join("fonts.json");
+        let roles_p = dir.join("font-roles.json");
+        let a11y_p = dir.join("a11y.json");
+
+        let mut init = Map::new();
+        init.insert("apps".into(), json!("dark"));
+        init.insert("shell".into(), json!("dark"));
+        init.insert("accent".into(), json!("#3898ff"));
+        init.insert("ui_style".into(), json!("modern"));
+        init.insert("modern_palette".into(), json!("titanium_neon"));
+        config::merge_write(&theme_p, &init, &[], true).unwrap();
+
+        let prev_t = env::var_os("NFUA_SHELL_THEME_FILE");
+        let prev_f = env::var_os("NFUA_SHELL_FONTS_FILE");
+        let prev_r = env::var_os("NFUA_SHELL_FONT_ROLES_FILE");
+        let prev_a = env::var_os(crate::a11y::A11Y_FILE_ENV);
+        unsafe {
+            env::set_var("NFUA_SHELL_THEME_FILE", &theme_p);
+            env::set_var("NFUA_SHELL_FONTS_FILE", &fonts_p);
+            env::set_var("NFUA_SHELL_FONT_ROLES_FILE", &roles_p);
+            env::set_var(crate::a11y::A11Y_FILE_ENV, &a11y_p);
+        }
+
+        let mut cache = ThemeCache::new();
+        assert_eq!(cache.modern_palette(), crate::modern_ui::ModernPaletteId::TitaniumNeon);
+        assert!(!cache.refresh(), "unchanged files must not trigger repaint");
+
+        // Switch modern_palette only (apps/shell/accent/ui_style unchanged)
+        let mut p1 = Map::new();
+        p1.insert("modern_palette".into(), json!("oled_obsidian"));
+        config::merge_write(&theme_p, &p1, &[], true).unwrap();
+        assert!(cache.refresh(), "switching modern_palette must trigger live repaint");
+        assert_eq!(cache.modern_palette(), crate::modern_ui::ModernPaletteId::OledObsidian);
+        assert!(!cache.refresh(), "second refresh without changes must be quiet");
+
+        // Add modern_colors override
+        let mut p2 = Map::new();
+        p2.insert("modern_colors".into(), json!({"card": "#1b1c24"}));
+        config::merge_write(&theme_p, &p2, &[], true).unwrap();
+        assert!(cache.refresh(), "setting modern_colors must trigger live repaint");
+        assert!(!cache.refresh());
+
+        // Clear modern_colors override
+        config::merge_write(&theme_p, &Map::new(), &["modern_colors"], true).unwrap();
+        assert!(cache.refresh(), "clearing modern_colors must trigger live repaint");
+        assert!(!cache.refresh());
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
+            Some(val) => unsafe { env::set_var(k, val) },
+            None => unsafe { env::remove_var(k) },
+        };
+        restore("NFUA_SHELL_THEME_FILE", prev_t);
+        restore("NFUA_SHELL_FONTS_FILE", prev_f);
+        restore("NFUA_SHELL_FONT_ROLES_FILE", prev_r);
+        restore(crate::a11y::A11Y_FILE_ENV, prev_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_theme_cache_reloads_a11y_color_vision_gate() {
+        let _env_guard = lock_theme_env_for_test();
+        let _a11y_guard = crate::a11y::lock_gate_for_test();
+        let theme_p = temp_file("theme.json");
+        let dir = theme_p.parent().unwrap().to_path_buf();
+        let fonts_p = dir.join("fonts.json");
+        let roles_p = dir.join("font-roles.json");
+        let a11y_p = dir.join("a11y.json");
+
+        let prev_t = env::var_os("NFUA_SHELL_THEME_FILE");
+        let prev_f = env::var_os("NFUA_SHELL_FONTS_FILE");
+        let prev_r = env::var_os("NFUA_SHELL_FONT_ROLES_FILE");
+        let prev_a = env::var_os(crate::a11y::A11Y_FILE_ENV);
+        unsafe {
+            env::set_var("NFUA_SHELL_THEME_FILE", &theme_p);
+            env::set_var("NFUA_SHELL_FONTS_FILE", &fonts_p);
+            env::set_var("NFUA_SHELL_FONT_ROLES_FILE", &roles_p);
+            env::set_var(crate::a11y::A11Y_FILE_ENV, &a11y_p);
+        }
+
+        // Start with default (color filter off)
+        let mut cfg = crate::a11y::A11yConfig::default();
+        crate::a11y::save_to(&a11y_p, &cfg).unwrap();
+        crate::a11y::apply_config_to_gate(&cfg);
+        assert_eq!(crate::a11y::active_color_filter(), None);
+
+        let mut cache = ThemeCache::new();
+        assert!(!cache.refresh());
+
+        // Enable Deuteranopia color-vision filter in a11y.json -> ThemeCache live-reloads gate
+        cfg.color_vision_mode = crate::a11y::ColorVisionMode::Deuteranopia;
+        cfg.color_vision_strength = 80;
+        crate::a11y::save_to(&a11y_p, &cfg).unwrap();
+        assert!(cache.refresh(), "a11y.json change must make ThemeCache::refresh() return true");
+        assert_eq!(
+            crate::a11y::active_color_filter(),
+            Some((crate::a11y::ColorVisionMode::Deuteranopia, 80))
+        );
+        assert!(!cache.refresh(), "unchanged a11y.json must not retrigger");
+
+        // Disable filter again -> gate clears cleanly
+        cfg.color_vision_mode = crate::a11y::ColorVisionMode::Off;
+        crate::a11y::save_to(&a11y_p, &cfg).unwrap();
+        assert!(cache.refresh());
+        assert_eq!(crate::a11y::active_color_filter(), None);
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
+            Some(val) => unsafe { env::set_var(k, val) },
+            None => unsafe { env::remove_var(k) },
+        };
+        restore("NFUA_SHELL_THEME_FILE", prev_t);
+        restore("NFUA_SHELL_FONTS_FILE", prev_f);
+        restore("NFUA_SHELL_FONT_ROLES_FILE", prev_r);
+        restore(crate::a11y::A11Y_FILE_ENV, prev_a);
+        crate::a11y::apply_config_to_gate(&crate::a11y::A11yConfig::default());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

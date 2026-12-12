@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::Value;
@@ -28,6 +29,29 @@ pub enum SortCol {
     Date,
     Type,
     Size,
+}
+
+impl SortCol {
+    /// Key used in `folders.json` (shared spelling with Explorer).
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Date => "date",
+            Self::Type => "type",
+            Self::Size => "size",
+        }
+    }
+
+    /// Parse an Explorer / dialog sort key; columns the dialog does not have give `None`.
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "name" => Some(Self::Name),
+            "date" | "mtime" => Some(Self::Date),
+            "type" | "kind" => Some(Self::Type),
+            "size" => Some(Self::Size),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +73,19 @@ impl ViewMode {
             "large" => Self::Large,
             "xlarge" => Self::XLarge,
             _ => Self::Details,
+        }
+    }
+
+    /// Strict parse of an Explorer / dialog view key (`None` for unknown or `thispc`/`tiles`).
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "details" => Some(Self::Details),
+            "list" => Some(Self::List),
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" | "icons" => Some(Self::Large),
+            "xlarge" => Some(Self::XLarge),
+            _ => None,
         }
     }
 
@@ -113,10 +150,10 @@ impl Location {
                 .and_then(|s| s.to_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| p.display().to_string()),
-            Self::ThisPc => "My PC".to_string(),
-            Self::Recent => "Recent files".to_string(),
-            Self::Network => "Network".to_string(),
-            Self::Trash => "Recycle Bin".to_string(),
+            Self::ThisPc => i18n::tr("My PC").to_string(),
+            Self::Recent => i18n::tr("Recent files").to_string(),
+            Self::Network => i18n::t(MsgKey::Network).to_string(),
+            Self::Trash => i18n::tr("Recycle Bin").to_string(),
         }
     }
 }
@@ -134,10 +171,15 @@ pub struct DriveInfo {
 
 impl DriveInfo {
     pub fn display_name(&self) -> String {
-        if let Some(ref l) = self.letter {
-            format!("{} ({}:)", self.label, l)
+        let base = if self.label == "Local Disk" && i18n::current_locale() != "en" {
+            i18n::tr("Local Disk")
         } else {
-            self.label.clone()
+            self.label.as_str()
+        };
+        if let Some(ref l) = self.letter {
+            format!("{base} ({l}:)")
+        } else {
+            base.to_string()
         }
     }
 
@@ -229,6 +271,76 @@ impl ExplorerPrefs {
             show_hidden,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Folder Sort & View (Explorer's `folders.json`, read-only)
+// ---------------------------------------------------------------------------
+
+/// How a folder wants to be shown. `sort` is `(column, ascending)`; `None` fields mean
+/// "no preference" (dialog defaults apply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderViewPref {
+    pub sort: Option<(SortCol, bool)>,
+    pub view: Option<ViewMode>,
+}
+
+impl FolderViewPref {
+    /// Parse one `{"sort": "date", "desc": true, "view": "large"}` entry.
+    pub fn from_json(v: &Value) -> Self {
+        let Some(obj) = v.as_object() else {
+            return Self::default();
+        };
+        let sort = obj
+            .get("sort")
+            .and_then(Value::as_str)
+            .and_then(SortCol::from_key)
+            .map(|col| {
+                let desc = obj.get("desc").and_then(Value::as_bool).unwrap_or(false);
+                (col, !desc)
+            });
+        let view = obj.get("view").and_then(Value::as_str).and_then(ViewMode::from_key);
+        Self { sort, view }
+    }
+
+    /// Fields set in `over` win; the rest come from `self`.
+    pub fn overlay(self, over: Self) -> Self {
+        Self {
+            sort: over.sort.or(self.sort),
+            view: over.view.or(self.view),
+        }
+    }
+}
+
+/// Explorer's per-folder memory file under a config home (`$XDG_CONFIG_HOME`).
+pub fn explorer_folders_file(config_home: &Path) -> PathBuf {
+    config_home.join("nfua").join("explorer").join("folders.json")
+}
+
+/// Keys a folder may be stored under: the normalized path as given, then its canonical form
+/// (a symlinked or `..`-containing path still finds Explorer's entry).
+pub fn folder_pref_keys(dir: &Path) -> Vec<String> {
+    let mut keys = vec![normalize_path(dir).to_string_lossy().into_owned()];
+    if let Ok(c) = fs::canonicalize(dir) {
+        let c = c.to_string_lossy().into_owned();
+        if !keys.contains(&c) {
+            keys.push(c);
+        }
+    }
+    keys
+}
+
+/// Look `dir` up in a `folders.json`-style map (read-only).
+pub fn folder_pref_in(map: &serde_json::Map<String, Value>, dir: &Path) -> Option<FolderViewPref> {
+    folder_pref_keys(dir)
+        .iter()
+        .find_map(|k| map.get(k))
+        .map(FolderViewPref::from_json)
+}
+
+/// Explorer's saved sort / view for `dir` (never writes Explorer's file).
+pub fn explorer_folder_pref(folders_file: &Path, dir: &Path) -> Option<FolderViewPref> {
+    folder_pref_in(&config::read(folders_file), dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +530,11 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+pub struct SortOrder {
+    pub col: SortCol,
+    pub asc: bool,
+}
+
 pub fn list_directory(
     dir: &Path,
     show_hidden: bool,
@@ -425,9 +542,9 @@ pub fn list_directory(
     type_filter: Option<&FileFilter>,
     typed_patterns: Option<&[String]>,
     search_query: &str,
-    sort_col: SortCol,
-    sort_asc: bool,
+    sort: SortOrder,
 ) -> Vec<DirEntryItem> {
+    let SortOrder { col: sort_col, asc: sort_asc } = sort;
     let q = search_query.trim().to_lowercase();
     let mut items = Vec::with_capacity(64);
     if let Ok(rd) = fs::read_dir(dir) {
@@ -505,8 +622,7 @@ pub fn search_directory_recursive(
             type_filter,
             typed_patterns,
             "",
-            sort_col,
-            sort_asc,
+            SortOrder { col: sort_col, asc: sort_asc },
         );
     }
 
@@ -555,10 +671,12 @@ pub fn search_directory_recursive(
             };
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
 
-            if is_dir && !is_link && depth < MAX_DEPTH {
-                if visited.insert((lmeta.dev(), lmeta.ino())) {
-                    queue.push_back((path.clone(), depth + 1));
-                }
+            if is_dir
+                && !is_link
+                && depth < MAX_DEPTH
+                && visited.insert((lmeta.dev(), lmeta.ino()))
+            {
+                queue.push_back((path.clone(), depth + 1));
             }
 
             if dirs_only && !is_dir {
@@ -659,7 +777,7 @@ pub fn list_recent_files(
             }
         }
     }
-    out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+    out.sort_by_key(|a| std::cmp::Reverse(a.mtime));
     out.truncate(80);
     out
 }
@@ -676,8 +794,7 @@ pub fn list_trash_entries(search_query: &str) -> Vec<DirEntryItem> {
         None,
         None,
         search_query,
-        SortCol::Name,
-        true,
+        SortOrder { col: SortCol::Name, asc: true },
     )
 }
 
@@ -825,10 +942,10 @@ pub fn populate_drive_stats(drives: &mut [DriveInfo]) {
 /// Build classic Explorer breadcrumb chain: `[(label, Location)]`.
 pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, Location)> {
     match loc {
-        Location::ThisPc => vec![("My PC".to_string(), Location::ThisPc)],
-        Location::Recent => vec![("Recent files".to_string(), Location::Recent)],
-        Location::Network => vec![("Network".to_string(), Location::Network)],
-        Location::Trash => vec![("Recycle Bin".to_string(), Location::Trash)],
+        Location::ThisPc => vec![(i18n::tr("My PC").to_string(), Location::ThisPc)],
+        Location::Recent => vec![(i18n::tr("Recent files").to_string(), Location::Recent)],
+        Location::Network => vec![(i18n::t(MsgKey::Network).to_string(), Location::Network)],
+        Location::Trash => vec![(i18n::tr("Recycle Bin").to_string(), Location::Trash)],
         Location::Dir(dir) => {
             let norm = normalize_path(dir);
             // Find deepest matching drive mount point
@@ -836,7 +953,7 @@ pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, L
                 .iter()
                 .filter(|d| norm.starts_with(&d.mount_point))
                 .max_by_key(|d| d.mount_point.as_os_str().len());
-            let mut crumbs = vec![("My PC".to_string(), Location::ThisPc)];
+            let mut crumbs = vec![(i18n::tr("My PC").to_string(), Location::ThisPc)];
             if let Some(drv) = best_drive {
                 crumbs.push((drv.display_name(), Location::Dir(drv.mount_point.clone())));
                 if let Ok(rel) = norm.strip_prefix(&drv.mount_point) {
@@ -906,15 +1023,107 @@ pub fn qa_fallback_icon(path: &Path) -> &'static str {
 // Icon Asset Resolver (Explorer PNG pack + IconLoader XDG fallback)
 // ---------------------------------------------------------------------------
 
+type ThumbKey = (PathBuf, u32);
+
+/// Most queued thumbnail requests kept; older (long scrolled-past) ones are dropped.
+const THUMB_QUEUE_CAP: usize = 96;
+/// Decoded thumbnails kept in memory; entries not drawn in the current frame go first.
+const THUMB_CACHE_CAP: usize = 320;
+
+/// Pending thumbnail decodes, served newest-request-first.
+///
+/// Every frame re-requests the thumbnails it draws, which moves them to the top, so the items
+/// on screen are always decoded before anything scrolled past. Requests not repeated in the
+/// latest frame (scrolled off) and every request of a previous folder are dropped before the
+/// decoder wastes time on them.
+#[derive(Debug, Default)]
+pub struct ThumbQueue {
+    /// `(key, frame it was last requested in)`; the back is the most urgent.
+    items: Vec<(ThumbKey, u64)>,
+    frame: u64,
+    scope: Option<PathBuf>,
+    closed: bool,
+}
+
+impl ThumbQueue {
+    /// Queue `key` (or move it to the top). Returns keys dropped to respect the cap.
+    pub fn request(&mut self, key: ThumbKey) -> Vec<ThumbKey> {
+        let frame = self.frame;
+        if let Some(pos) = self.items.iter().position(|(k, _)| *k == key) {
+            self.items.remove(pos);
+        }
+        self.items.push((key, frame));
+        let over = self.items.len().saturating_sub(THUMB_QUEUE_CAP);
+        self.items.drain(..over).map(|(k, _)| k).collect()
+    }
+
+    pub fn contains(&self, key: &ThumbKey) -> bool {
+        self.items.iter().any(|(k, _)| k == key)
+    }
+
+    /// Start a new frame: requests not repeated during the previous frame are off-screen now.
+    pub fn begin_frame(&mut self) -> Vec<ThumbKey> {
+        let prev = self.frame;
+        self.frame += 1;
+        let mut dropped = Vec::new();
+        self.items.retain(|(k, f)| {
+            let keep = *f >= prev;
+            if !keep {
+                dropped.push(k.clone());
+            }
+            keep
+        });
+        dropped
+    }
+
+    /// The folder being shown changed: everything queued for the old one is stale.
+    pub fn set_scope(&mut self, scope: Option<&Path>) -> Vec<ThumbKey> {
+        if self.scope.as_deref() == scope {
+            return Vec::new();
+        }
+        self.scope = scope.map(Path::to_path_buf);
+        self.items.drain(..).map(|(k, _)| k).collect()
+    }
+
+    /// Most urgent request.
+    pub fn pop(&mut self) -> Option<ThumbKey> {
+        self.items.pop().map(|(k, _)| k)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+type SharedThumbQueue = std::sync::Arc<(std::sync::Mutex<ThumbQueue>, std::sync::Condvar)>;
+
 pub struct AssetIcons {
     pub loader: IconLoader,
     icon_dirs: Vec<PathBuf>,
-    thumbs: HashMap<(PathBuf, u32), Option<IconPixmap>>,
-    thumb_pending: HashSet<(PathBuf, u32)>,
-    thumb_tx: mpsc::Sender<(PathBuf, u32)>,
+    /// Decoded thumbnails and the frame each was last drawn in.
+    thumbs: HashMap<ThumbKey, (Option<IconPixmap>, u64)>,
+    thumb_pending: HashSet<ThumbKey>,
+    thumb_queue: SharedThumbQueue,
+    thumb_frame: u64,
     /// Notified after every decoded thumbnail so the dialog loop can block in poll().
     thumb_wake: crate::wake::Wake,
-    thumb_rx: mpsc::Receiver<((PathBuf, u32), Option<IconPixmap>)>,
+    thumb_rx: mpsc::Receiver<(ThumbKey, Option<IconPixmap>)>,
+}
+
+impl Drop for AssetIcons {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.thumb_queue;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+        }
+        cv.notify_all();
+    }
 }
 
 impl AssetIcons {
@@ -953,17 +1162,31 @@ impl AssetIcons {
         }
         icon_dirs.retain(|d| d.is_dir());
 
-        let (req_tx, req_rx) = mpsc::channel::<(PathBuf, u32)>();
-        let (res_tx, res_rx) = mpsc::channel::<((PathBuf, u32), Option<IconPixmap>)>();
+        let thumb_queue: SharedThumbQueue = Default::default();
+        let (res_tx, res_rx) = mpsc::channel::<(ThumbKey, Option<IconPixmap>)>();
         let thumb_wake = crate::wake::Wake::new();
         let thread_wake = thumb_wake.clone();
+        let worker_queue = thumb_queue.clone();
         let _ = thread::Builder::new()
             .name("fd-thumbs".into())
             .spawn(move || {
-                while let Ok((path, max_px)) = req_rx.recv() {
-                    let pix = decode_image_thumb(&path, max_px);
-                    if res_tx.send(((path, max_px), pix)).is_err() {
-                        break;
+                let (lock, cv) = &*worker_queue;
+                loop {
+                    let key = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if q.closed {
+                                return;
+                            }
+                            if let Some(k) = q.pop() {
+                                break k;
+                            }
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let pix = decode_image_thumb(&key.0, key.1);
+                    if res_tx.send((key, pix)).is_err() {
+                        return;
                     }
                     thread_wake.notify();
                 }
@@ -974,10 +1197,42 @@ impl AssetIcons {
             icon_dirs,
             thumbs: HashMap::new(),
             thumb_pending: HashSet::new(),
-            thumb_tx: req_tx,
+            thumb_queue,
+            thumb_frame: 0,
             thumb_wake,
             thumb_rx: res_rx,
         }
+    }
+
+    /// Run `f` on the shared request queue, then forget the keys it dropped as "pending" so a
+    /// later frame can ask for them again.
+    fn with_queue(&mut self, f: impl FnOnce(&mut ThumbQueue) -> Vec<ThumbKey>) {
+        let dropped = {
+            let mut q = self.thumb_queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut q)
+        };
+        for k in dropped {
+            self.thumb_pending.remove(&k);
+        }
+    }
+
+    /// Call once per rendered frame, before drawing: thumbnails requested in the previous frame
+    /// but not drawn again are dropped from the decode queue.
+    pub fn begin_thumb_frame(&mut self) {
+        self.thumb_frame += 1;
+        self.with_queue(ThumbQueue::begin_frame);
+    }
+
+    /// The folder on screen (`None` outside folders). Changing it drops every queued request
+    /// of the previous folder at once.
+    pub fn set_thumb_scope(&mut self, dir: Option<&Path>) {
+        self.with_queue(|q| q.set_scope(dir));
+    }
+
+    /// Requests still waiting for the decoder.
+    #[cfg(test)]
+    pub fn queued_thumbs(&self) -> usize {
+        self.thumb_queue.0.lock().map(|q| q.len()).unwrap_or(0)
     }
 
     pub fn is_thumb_ext(path: &Path) -> bool {
@@ -1000,31 +1255,54 @@ impl AssetIcons {
         let mut got = false;
         while let Ok((key, pix)) = self.thumb_rx.try_recv() {
             self.thumb_pending.remove(&key);
-            if self.thumbs.len() >= 320 {
-                self.thumbs.clear();
+            if self.thumbs.len() >= THUMB_CACHE_CAP {
+                self.evict_thumbs();
             }
-            self.thumbs.insert(key, pix);
+            self.thumbs.insert(key, (pix, self.thumb_frame));
             got = true;
         }
         got
     }
 
+    /// Drop the least recently drawn thumbnails (never the ones of the current frame).
+    fn evict_thumbs(&mut self) {
+        let mut by_age: Vec<(u64, ThumbKey)> = self
+            .thumbs
+            .iter()
+            .filter(|(_, (_, f))| *f < self.thumb_frame)
+            .map(|(k, (_, f))| (*f, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(f, _)| *f);
+        let excess = self.thumbs.len().saturating_sub(THUMB_CACHE_CAP * 3 / 4);
+        for (_, k) in by_age.into_iter().take(excess.max(1)) {
+            self.thumbs.remove(&k);
+        }
+    }
+
     pub fn get_thumbnail(&mut self, path: &Path, max_px: u32) -> Option<&IconPixmap> {
         let sz = max_px.clamp(32, 256);
         let key = (path.to_path_buf(), sz);
+        let frame = self.thumb_frame;
         if self.thumbs.contains_key(&key) {
-            return self.thumbs.get(&key).and_then(|o| o.as_ref());
+            let entry = self.thumbs.get_mut(&key)?;
+            entry.1 = frame;
+            return entry.0.as_ref();
         }
-        if !self.thumb_pending.contains(&key) {
-            let ok_size = fs::metadata(path)
-                .map(|m| m.is_file() && m.len() > 0 && m.len() <= 32 * 1024 * 1024)
-                .unwrap_or(false);
-            if ok_size {
-                self.thumb_pending.insert(key.clone());
-                let _ = self.thumb_tx.send(key);
-            } else {
-                self.thumbs.insert(key, None);
-            }
+        if self.thumb_pending.contains(&key) {
+            // Still wanted (on screen): move it to the top of the queue.
+            let k = key.clone();
+            self.with_queue(|q| if q.contains(&k) { q.request(k) } else { Vec::new() });
+            return None;
+        }
+        let ok_size = fs::metadata(path)
+            .map(|m| m.is_file() && m.len() > 0 && m.len() <= 32 * 1024 * 1024)
+            .unwrap_or(false);
+        if ok_size {
+            self.thumb_pending.insert(key.clone());
+            self.with_queue(|q| q.request(key));
+            self.thumb_queue.1.notify_one();
+        } else {
+            self.thumbs.insert(key, (None, frame));
         }
         None
     }
@@ -1138,11 +1416,16 @@ pub fn move_to_trash(src: &Path) -> std::io::Result<PathBuf> {
     let info_txt = format!("[Trash Info]\nPath={encoded_src}\nDeletionDate={stamp}\n");
     fs::write(info_dir.join(format!("{dest_name}.trashinfo")), info_txt)?;
     if fs::rename(src, &dest).is_err() {
-        if src.is_dir() {
+        let sm = fs::symlink_metadata(src)?;
+        if sm.file_type().is_symlink() {
+            let target = fs::read_link(src)?;
+            std::os::unix::fs::symlink(target, &dest)?;
+            fs::remove_file(src)?;
+        } else if sm.file_type().is_dir() {
             copy_recursive(src, &dest)?;
             fs::remove_dir_all(src)?;
         } else {
-            fs::copy(src, &dest)?;
+            copy_recursive(src, &dest)?;
             fs::remove_file(src)?;
         }
     }
@@ -1150,15 +1433,64 @@ pub fn move_to_trash(src: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let sm = fs::symlink_metadata(src)?;
+    let ft = sm.file_type();
+    if ft.is_symlink() {
+        // Never follow symlinks when copying untrusted trees; preserve the link itself.
+        let target = fs::read_link(src)?;
+        if dst.symlink_metadata().is_ok() {
+            return Err(Error::new(ErrorKind::AlreadyExists, "destination exists"));
+        }
+        std::os::unix::fs::symlink(target, dst)?;
+        return Ok(());
+    }
+    if ft.is_dir() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "destination directory is a symlink or non-directory",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dst)?;
+        }
         for ent in fs::read_dir(src)? {
             let ent = ent?;
             copy_recursive(&ent.path(), &dst.join(ent.file_name()))?;
         }
-    } else {
-        fs::copy(src, dst)?;
+        return Ok(());
     }
+    if !ft.is_file() {
+        // Refuse FIFOs, sockets, and device nodes so copies can never hang or read devices.
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
+    }
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)?;
+    let rmeta = reader.metadata()?;
+    if !rmeta.file_type().is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "source changed to non-regular file",
+        ));
+    }
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    let mode = rmeta.permissions().mode() & 0o777;
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     Ok(())
 }
 
@@ -1177,10 +1509,151 @@ fn percent_encode_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn k(n: &str) -> ThumbKey {
+        (PathBuf::from(format!("/pics/{n}.png")), 96)
+    }
+
+    #[test]
+    fn visible_thumbnails_decode_before_scrolled_past_ones() {
+        let mut q = ThumbQueue::default();
+        q.set_scope(Some(Path::new("/pics")));
+        // Frame 1: rows 0-27 on screen
+        q.begin_frame();
+        for i in 0..28 {
+            q.request(k(&format!("a{i}")));
+        }
+        // Frame 2: user scrolled; rows 1000-1027 on screen now
+        q.begin_frame();
+        for i in 0..28 {
+            q.request(k(&format!("b{i}")));
+        }
+        // Newest requests first: the items on screen now
+        assert_eq!(q.pop(), Some(k("b27")));
+        // Frame 3: still at rows 1000-1027, the old rows are not drawn any more -> dropped
+        let dropped = q.begin_frame();
+        assert_eq!(dropped.len(), 28, "old screen's requests purged");
+        assert!(dropped.contains(&k("a0")));
+        for i in 0..27 {
+            q.request(k(&format!("b{i}")));
+        }
+        let mut order = Vec::new();
+        while let Some(x) = q.pop() {
+            order.push(x);
+        }
+        assert_eq!(order.len(), 27);
+        assert!(order.iter().all(|(p, _)| p.to_string_lossy().contains("/b")));
+
+        // Re-requesting a queued item moves it to the top
+        q.begin_frame();
+        q.request(k("x"));
+        q.request(k("y"));
+        q.request(k("x"));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop(), Some(k("x")));
+    }
+
+    #[test]
+    fn switching_folders_drops_the_old_folders_requests_at_once() {
+        let mut q = ThumbQueue::default();
+        assert!(q.set_scope(Some(Path::new("/old"))).is_empty());
+        q.begin_frame();
+        for i in 0..50 {
+            q.request(k(&format!("old{i}")));
+        }
+        assert!(q.set_scope(Some(Path::new("/old"))).is_empty(), "same folder keeps its queue");
+        let dropped = q.set_scope(Some(Path::new("/new")));
+        assert_eq!(dropped.len(), 50);
+        assert!(q.is_empty());
+        assert_eq!(q.set_scope(None).len(), 0);
+    }
+
+    #[test]
+    fn queue_is_bounded_and_drops_the_oldest_requests() {
+        let mut q = ThumbQueue::default();
+        q.begin_frame();
+        let mut dropped = Vec::new();
+        for i in 0..(THUMB_QUEUE_CAP + 10) {
+            dropped.extend(q.request(k(&format!("i{i}"))));
+        }
+        assert_eq!(q.len(), THUMB_QUEUE_CAP);
+        assert_eq!(dropped.len(), 10);
+        assert_eq!(dropped[0], k("i0"));
+        assert_eq!(q.pop(), Some(k(&format!("i{}", THUMB_QUEUE_CAP + 9))));
+    }
+
+    #[test]
+    fn asset_icons_decode_only_what_is_still_on_screen() {
+        let dir = std::env::temp_dir().join(format!("nfua-fd-thumbq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 30, 255]));
+        let mut paths = Vec::new();
+        for i in 0..40 {
+            let p = dir.join(format!("img{i:02}.png"));
+            img.save(&p).unwrap();
+            paths.push(p);
+        }
+        let mut icons = AssetIcons::new();
+        icons.set_thumb_scope(Some(&dir));
+        icons.begin_thumb_frame();
+        for p in &paths {
+            assert!(icons.get_thumbnail(p, 48).is_none());
+        }
+        // Next frame shows only the last 4; switching folder right after drops the rest
+        icons.begin_thumb_frame();
+        for p in &paths[36..] {
+            let _ = icons.get_thumbnail(p, 48);
+        }
+        icons.begin_thumb_frame();
+        assert!(icons.queued_thumbs() <= 4, "queued {}", icons.queued_thumbs());
+        // Keep drawing the visible four until they are decoded
+        let t0 = std::time::Instant::now();
+        loop {
+            icons.poll_thumbs();
+            let ready = paths[36..].iter().filter(|p| icons.get_thumbnail(p, 48).is_some()).count();
+            if ready == 4 {
+                break;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "visible thumbs never decoded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            icons.begin_thumb_frame();
+        }
+        icons.set_thumb_scope(Some(Path::new("/elsewhere")));
+        assert_eq!(icons.queued_thumbs(), 0);
+        drop(icons);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_pref_parsing_matches_explorer_keys() {
+        let p = FolderViewPref::from_json(&serde_json::json!({"sort": "date", "desc": true, "view": "large"}));
+        assert_eq!(p.sort, Some((SortCol::Date, false)));
+        assert_eq!(p.view, Some(ViewMode::Large));
+        let p = FolderViewPref::from_json(&serde_json::json!({"sort": "size"}));
+        assert_eq!(p.sort, Some((SortCol::Size, true)), "missing desc = ascending");
+        assert_eq!(p.view, None);
+        // Explorer-only columns / views fall back to dialog defaults
+        let p = FolderViewPref::from_json(&serde_json::json!({"sort": "rating", "desc": true, "view": "tiles"}));
+        assert_eq!(p, FolderViewPref::default());
+        assert_eq!(FolderViewPref::from_json(&serde_json::json!("junk")), FolderViewPref::default());
+        for c in [SortCol::Name, SortCol::Date, SortCol::Type, SortCol::Size] {
+            assert_eq!(SortCol::from_key(c.as_key()), Some(c));
+        }
+        let e = FolderViewPref { sort: Some((SortCol::Date, false)), view: Some(ViewMode::Large) };
+        let o = FolderViewPref { sort: Some((SortCol::Name, true)), view: None };
+        assert_eq!(e.overlay(o), FolderViewPref { sort: Some((SortCol::Name, true)), view: Some(ViewMode::Large) });
+        assert_eq!(
+            explorer_folders_file(Path::new("/x/cfg")),
+            PathBuf::from("/x/cfg/nfua/explorer/folders.json")
+        );
+        assert_eq!(explorer_folder_pref(Path::new("/nonexistent/folders.json"), Path::new("/tmp")), None);
+    }
     use std::ffi::OsStr;
 
     #[test]
     fn breadcrumbs_keep_raw_non_utf8_names_in_their_paths() {
+        let _guard = crate::test_locale_guard("en");
         // A folder named with invalid UTF-8 shows a lossy label, but clicking the crumb must
         // navigate to the real folder, not to a path containing U+FFFD.
         let raw = OsStr::from_bytes(b"bad\xffname");

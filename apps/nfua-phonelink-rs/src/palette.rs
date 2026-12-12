@@ -68,7 +68,11 @@ fn readable_on(fg: Rgb, bg: Rgb, light: bool) -> Rgb {
 
 impl Palette {
     pub fn from_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+        Self::from_tokens(ModernTokens::from_mode_accent(light, accent_hex))
+    }
+
+    pub fn from_tokens(tok: ModernTokens) -> Self {
+        let light = tok.is_light;
         let text_disabled = mix_rgb(tok.muted, tok.card, 0.35);
         let accent_hover = if light {
             mix_rgb(tok.accent, (0, 0, 0), 0.10)
@@ -139,7 +143,12 @@ mod tests {
 
     #[test]
     fn test_palette_c6_titanium_neon_and_light_tokens() {
-        let dark = Palette::from_mode(false, "#3898ff");
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        let dark = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
         assert!(!dark.light);
         assert_eq!(dark.tok.canvas, (0x06, 0x07, 0x09));
         assert_eq!(dark.tok.sidebar, (0x0c, 0x0e, 0x13));
@@ -151,7 +160,11 @@ mod tests {
         assert_eq!(dark.tok.text, (0xff, 0xff, 0xff));
         assert_eq!(dark.tok.muted, (0x8f, 0x9b, 0xb0));
 
-        let light = Palette::from_mode(true, "#0078d7");
+        let light = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+        ));
         assert!(light.light);
         assert_eq!(light.tok.canvas, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.tok.sidebar, (0xef, 0xf1, 0xf6));

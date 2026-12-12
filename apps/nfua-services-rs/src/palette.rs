@@ -1,18 +1,48 @@
-//! Modern Dark and Light color palettes for NFUA Services.
+//! NFUA 5.0 (C6 — Titanium Neon + Clean Light) color palettes for NFUA Services,
+//! backed by `nfua_common_rs::modern_ui::ModernTokens`.
 //!
-//! Dark mode:  `#060709` canvas, `#12151c` cards, `#0c0e13` chrome, `#2c3445` hairlines (C6 — Titanium Neon).
-//! Light mode: `#f5f6f8` canvas, `#ffffff` cards/chrome, `#dfe3e8` hairlines.
+//! Honors `modern_palette` & `modern_colors` from `theme.json`, and supports both
+//! rounded (Titanium Neon default) and sharp (`sharp = true` when `app_ui_styles.services`
+//! is `"classic"` or `$NFUA_SERVICES_CORNERS=sharp`) corner geometry.
 
-use nfua_common_rs::theme;
+use std::env;
 
-use crate::draw::mix_rgb;
+use nfua_common_rs::config;
+use nfua_common_rs::modern_ui::{self, mix_rgb as modern_mix, ModernTokens};
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::theme::{self, UiStyle};
+use serde_json::Value;
 
 /// Text and glyphs on the solid green / red status buttons (not accent-coloured).
 pub const ON_STATUS: (u8, u8, u8) = (0xff, 0xff, 0xff);
 
+/// Returns `true` when Services should use crisp `0`-radius sharp corners instead of
+/// rounded Titanium Neon corners (explicit per-app `"classic"` override in `theme.json`
+/// or `$NFUA_SERVICES_CORNERS=sharp`). Defaults to `false` (rounded NFUA 5.0).
+pub fn should_use_sharp_corners() -> bool {
+    if let Ok(pin) = env::var("NFUA_SERVICES_CORNERS") {
+        let t = pin.trim().to_ascii_lowercase();
+        if t == "sharp" || t == "classic" || t == "0" {
+            return true;
+        }
+        if t == "rounded" || t == "modern" {
+            return false;
+        }
+    }
+    let map = config::read(&theme::theme_file());
+    map.get("app_ui_styles")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("services"))
+        .and_then(Value::as_str)
+        .and_then(UiStyle::from_str_opt)
+        .is_some_and(|s| s == UiStyle::Classic)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub tok: ModernTokens,
     pub light: bool,
+    pub sharp: bool,
     // Surfaces & borders
     pub canvas: (u8, u8, u8),
     pub card: (u8, u8, u8),
@@ -58,12 +88,15 @@ pub struct Palette {
     pub amber_border: (u8, u8, u8),
     pub muted_pill_bg: (u8, u8, u8),
     pub muted_pill_text: (u8, u8, u8),
+    pub muted_pill_border: (u8, u8, u8),
 
     // Scope badges
     pub scope_sys_bg: (u8, u8, u8),
     pub scope_sys_text: (u8, u8, u8),
+    pub scope_sys_border: (u8, u8, u8),
     pub scope_usr_bg: (u8, u8, u8),
     pub scope_usr_text: (u8, u8, u8),
+    pub scope_usr_border: (u8, u8, u8),
 
     // Icon palette
     pub glyph: (u8, u8, u8),
@@ -74,118 +107,208 @@ pub struct Palette {
     pub gear_dark: (u8, u8, u8),
 }
 
-fn hex(s: &str) -> (u8, u8, u8) {
-    theme::hex_to_rgb(s).unwrap_or((0x3b, 0x82, 0xf6))
-}
-
 impl Palette {
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        // Checked against the canvas (light) / elevated card (dark), the closest surface per mode
-        let bg = if light { (0xf5, 0xf6, 0xf8) } else { (0x1b, 0x20, 0x2b) };
-        let accent = theme::ensure_visible_on_bg(hex(accent_hex), bg, 3.5);
-        let on_accent = theme::contrast_ink(accent);
+        Self::for_mode_style(light, accent_hex, should_use_sharp_corners())
+    }
+
+    pub fn for_mode_style(light: bool, accent_hex: &str, sharp: bool) -> Self {
+        let mut tok = ModernTokens::from_mode_accent(light, accent_hex);
+        if sharp {
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
+        }
+        let accent = tok.accent;
+        let on_accent = tok.accent_ink;
+        let card = tok.card;
+
         if light {
-            let card = (0xff, 0xff, 0xff);
+            let emerald_bg = modern_mix(card, tok.success, 0.13);
+            let emerald = theme::ensure_visible_on_bg((0x15, 0x80, 0x3d), emerald_bg, 4.5);
+            let crimson_bg = modern_mix(card, tok.danger, 0.11);
+            let crimson = theme::ensure_visible_on_bg((0xc8, 0x1e, 0x1e), crimson_bg, 4.5);
+            let amber_bg = modern_mix(card, tok.warning, 0.14);
+            let amber = theme::ensure_visible_on_bg((0x9a, 0x42, 0x06), amber_bg, 4.5);
+            let muted_pill_bg = tok.card2;
+            let muted_pill_text = theme::ensure_visible_on_bg(tok.muted, muted_pill_bg, 4.5);
+            let scope_sys_bg = (0xe6, 0xf2, 0xfc);
+            let scope_sys_text =
+                theme::ensure_visible_on_bg((0x03, 0x69, 0xa1), scope_sys_bg, 4.5);
+            let scope_usr_bg = (0xf1, 0xeb, 0xfe);
+            let scope_usr_text =
+                theme::ensure_visible_on_bg((0x6d, 0x28, 0xd9), scope_usr_bg, 4.5);
+
             Self {
+                tok,
                 light: true,
-                canvas: (0xf5, 0xf6, 0xf8),
+                sharp,
+                canvas: tok.canvas,
                 card,
-                card_elevated: (0xf8, 0xf9, 0xfb),
-                chrome: (0xff, 0xff, 0xff),
-                hairline: (0xdf, 0xe3, 0xe8),
-                border_strong: (0xc4, 0xcb, 0xd4),
-                input_bg: (0xf3, 0xf5, 0xf8),
-                code_bg: (0x18, 0x1a, 0x1f),
+                card_elevated: tok.card2,
+                chrome: tok.sidebar,
+                hairline: tok.border,
+                border_strong: tok.border_strong,
+                input_bg: tok.card,
+                code_bg: (0x16, 0x1a, 0x22),
                 code_text: (0xd5, 0xdc, 0xe6),
                 code_err: (0xf8, 0x71, 0x71),
                 code_warn: (0xfb, 0xbf, 0x24),
-                text: (0x16, 0x19, 0x1f),
-                text_secondary: (0x52, 0x5a, 0x66),
-                text_muted: (0x7d, 0x86, 0x94),
+                text: tok.text,
+                text_secondary: modern_mix(tok.text, tok.muted, 0.45),
+                text_muted: tok.muted,
                 on_accent,
-                row_hover: (0xf2, 0xf5, 0xf9),
-                row_selected: mix_rgb(card, accent, 14, 100),
-                btn_bg: (0xf1, 0xf3, 0xf6),
-                btn_hover: (0xe6, 0xea, 0xf0),
-                scroll_track: (0xf2, 0xf4, 0xf7),
-                scroll_thumb: (0xc7, 0xce, 0xd8),
-                scroll_thumb_hover: (0xa6, 0xb0, 0xbe),
+                row_hover: tok.hover,
+                row_selected: tok.accent_soft,
+                btn_bg: tok.card2,
+                btn_hover: tok.hover,
+                scroll_track: tok.sidebar,
+                scroll_thumb: tok.border_strong,
+                scroll_thumb_hover: modern_mix(tok.border_strong, tok.text, 0.25),
                 accent,
-                accent_soft: mix_rgb(card, accent, 14, 100),
-                accent_border: mix_rgb(card, accent, 55, 100),
-                emerald: (0x15, 0x80, 0x3d),
-                emerald_bg: (0xe6, 0xf7, 0xec),
-                emerald_border: (0xa7, 0xe3, 0xbc),
-                crimson: (0xdc, 0x26, 0x26),
-                crimson_bg: (0xfd, 0xea, 0xea),
-                crimson_border: (0xf5, 0xbc, 0xbc),
-                amber: (0xb4, 0x53, 0x09),
-                amber_bg: (0xfe, 0xf5, 0xe4),
-                amber_border: (0xf3, 0xd2, 0x93),
-                muted_pill_bg: (0xec, 0xef, 0xf3),
-                muted_pill_text: (0x5c, 0x64, 0x70),
-                scope_sys_bg: (0xe6, 0xf2, 0xfc),
-                scope_sys_text: (0x03, 0x69, 0xa1),
-                scope_usr_bg: (0xf1, 0xeb, 0xfe),
-                scope_usr_text: (0x6d, 0x28, 0xd9),
+                accent_soft: tok.accent_soft,
+                accent_border: modern_mix(tok.border, accent, 0.55),
+                emerald,
+                emerald_bg,
+                emerald_border: modern_mix(tok.border, emerald, 0.45),
+                crimson,
+                crimson_bg,
+                crimson_border: modern_mix(tok.border, crimson, 0.45),
+                amber,
+                amber_bg,
+                amber_border: modern_mix(tok.border, amber, 0.45),
+                muted_pill_bg,
+                muted_pill_text,
+                muted_pill_border: tok.border,
+                scope_sys_bg,
+                scope_sys_text,
+                scope_sys_border: modern_mix(tok.border, scope_sys_text, 0.35),
+                scope_usr_bg,
+                scope_usr_text,
+                scope_usr_border: modern_mix(tok.border, scope_usr_text, 0.35),
                 glyph: (0x38, 0x40, 0x4c),
                 glyph_dim: (0x98, 0xa1, 0xae),
-                paper: (0xff, 0xff, 0xff),
+                paper: tok.card,
                 paper_line: (0x6b, 0x73, 0x80),
                 gear: (0x76, 0x83, 0x94),
                 gear_dark: (0x45, 0x50, 0x5e),
             }
         } else {
-            let card = (0x12, 0x15, 0x1c);
+            let emerald_bg = modern_mix(card, (0x10, 0xb9, 0x81), 0.16);
+            let emerald = theme::ensure_visible_on_bg((0x34, 0xd3, 0x99), emerald_bg, 4.5);
+            let crimson_bg = modern_mix(card, tok.danger, 0.20);
+            let crimson = theme::ensure_visible_on_bg((0xf8, 0x71, 0x71), crimson_bg, 4.5);
+            let amber_bg = modern_mix(card, tok.warning, 0.18);
+            let amber = theme::ensure_visible_on_bg((0xfb, 0xbf, 0x24), amber_bg, 4.5);
+            let muted_pill_bg = tok.card2;
+            let muted_pill_text = theme::ensure_visible_on_bg(
+                modern_mix(tok.muted, tok.text, 0.22),
+                muted_pill_bg,
+                4.5,
+            );
+            let scope_sys_bg = modern_mix(card, (0x38, 0xbd, 0xf8), 0.16);
+            let scope_sys_text =
+                theme::ensure_visible_on_bg((0x7d, 0xd3, 0xfc), scope_sys_bg, 4.5);
+            let scope_usr_bg = modern_mix(card, (0xa7, 0x8b, 0xfa), 0.18);
+            let scope_usr_text =
+                theme::ensure_visible_on_bg((0xc4, 0xb5, 0xfd), scope_usr_bg, 4.5);
+
             Self {
+                tok,
                 light: false,
-                canvas: (0x06, 0x07, 0x09),
+                sharp,
+                canvas: tok.canvas,
                 card,
-                card_elevated: (0x1b, 0x20, 0x2b),
-                chrome: (0x0c, 0x0e, 0x13),
-                hairline: (0x2c, 0x34, 0x45),
-                border_strong: (0x4a, 0x57, 0x72),
-                input_bg: (0x0c, 0x0e, 0x13),
-                code_bg: (0x06, 0x07, 0x09),
+                card_elevated: tok.card2,
+                chrome: tok.sidebar,
+                hairline: tok.border,
+                border_strong: tok.border_strong,
+                input_bg: tok.sidebar,
+                code_bg: tok.canvas,
                 code_text: (0xd5, 0xdc, 0xe6),
-                code_err: (0xef, 0x44, 0x44),
-                code_warn: (0xf5, 0x9e, 0x0b),
-                text: (0xff, 0xff, 0xff),
-                text_secondary: (0x8f, 0x9b, 0xb0),
-                text_muted: (0x68, 0x74, 0x8a),
+                code_err: (0xf8, 0x71, 0x71),
+                code_warn: (0xfb, 0xbf, 0x24),
+                text: tok.text,
+                text_secondary: modern_mix(tok.text, tok.muted, 0.45),
+                text_muted: tok.muted,
                 on_accent,
-                row_hover: (0x24, 0x2b, 0x3a),
-                row_selected: mix_rgb(card, accent, 18, 100),
-                btn_bg: (0x1b, 0x20, 0x2b),
-                btn_hover: (0x24, 0x2b, 0x3a),
-                scroll_track: (0x0c, 0x0e, 0x13),
-                scroll_thumb: (0x2c, 0x34, 0x45),
-                scroll_thumb_hover: (0x4a, 0x57, 0x72),
+                row_hover: tok.hover,
+                row_selected: tok.accent_soft,
+                btn_bg: tok.card2,
+                btn_hover: tok.hover,
+                scroll_track: tok.sidebar,
+                scroll_thumb: tok.border,
+                scroll_thumb_hover: tok.border_strong,
                 accent,
-                accent_soft: mix_rgb(card, accent, 22, 100),
-                accent_border: mix_rgb(card, accent, 68, 100),
-                emerald: (0x22, 0xc5, 0x5e),
-                emerald_bg: (0x0d, 0x26, 0x19),
-                emerald_border: (0x1b, 0x4d, 0x32),
-                crimson: (0xef, 0x44, 0x44),
-                crimson_bg: (0x2b, 0x11, 0x16),
-                crimson_border: (0x64, 0x22, 0x2a),
-                amber: (0xf5, 0x9e, 0x0b),
-                amber_bg: (0x2a, 0x1f, 0x0c),
-                amber_border: (0x66, 0x4c, 0x1e),
-                muted_pill_bg: (0x1b, 0x20, 0x2b),
-                muted_pill_text: (0x8f, 0x9b, 0xb0),
-                scope_sys_bg: (0x11, 0x23, 0x38),
-                scope_sys_text: (0x7c, 0xc4, 0xfa),
-                scope_usr_bg: (0x21, 0x17, 0x33),
-                scope_usr_text: (0xc4, 0xb5, 0xfd),
+                accent_soft: tok.accent_soft,
+                accent_border: modern_mix(tok.border, accent, 0.65),
+                emerald,
+                emerald_bg,
+                emerald_border: modern_mix(tok.border, (0x22, 0xc5, 0x5e), 0.50),
+                crimson,
+                crimson_bg,
+                crimson_border: modern_mix(tok.border, tok.danger, 0.52),
+                amber,
+                amber_bg,
+                amber_border: modern_mix(tok.border, tok.warning, 0.52),
+                muted_pill_bg,
+                muted_pill_text,
+                muted_pill_border: tok.border,
+                scope_sys_bg,
+                scope_sys_text,
+                scope_sys_border: modern_mix(tok.border, scope_sys_text, 0.40),
+                scope_usr_bg,
+                scope_usr_text,
+                scope_usr_border: modern_mix(tok.border, scope_usr_text, 0.40),
                 glyph: (0xe2, 0xe6, 0xed),
-                glyph_dim: (0x8f, 0x9b, 0xb0),
-                paper: (0x1b, 0x20, 0x2b),
-                paper_line: (0x8f, 0x9b, 0xb0),
+                glyph_dim: tok.muted,
+                paper: tok.card2,
+                paper_line: tok.muted,
                 gear: (0xa2, 0xae, 0xbd),
                 gear_dark: (0x64, 0x71, 0x82),
             }
+        }
+    }
+
+    #[inline]
+    pub fn rad(&self, r_lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.sharp {
+            0
+        } else {
+            ModernTokens::radius_px(r_lpx, w, h, scale)
+        }
+    }
+
+    #[inline]
+    pub fn card_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_card, w, h, scale)
+    }
+
+    #[inline]
+    pub fn input_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_input, w, h, scale)
+    }
+
+    #[inline]
+    pub fn tile_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_tile, w, h, scale)
+    }
+
+    #[inline]
+    pub fn pill_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_pill, w, h, scale)
+    }
+
+    /// Draw an elevated Titanium Neon card (rounded or sharp 0-radius).
+    pub fn draw_card(&self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+        if self.sharp {
+            let bw = (1.0 * scale).round().max(1.0) as i32;
+            surf.fill_rect(x, y, w, h, self.card);
+            surf.stroke_rect(x, y, w, h, bw, self.hairline);
+        } else {
+            modern_ui::draw_card(surf, x, y, w, h, scale, &self.tok);
         }
     }
 }
@@ -199,11 +322,62 @@ mod contrast_tests {
     fn accent_stays_visible_and_readable() {
         for light in [false, true] {
             for acc in ["#000000", "#ffffff", "#202020", "#f0f0f0", "#ffff00", "#0078d7"] {
-                let p = Palette::for_mode(light, acc);
-                let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.canvas);
+                let p = Palette::for_mode_style(light, acc, false);
+                let r = theme::contrast_ratio_rgb(p.accent, p.canvas);
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
-                assert_eq!(p.on_accent, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
+                assert_eq!(
+                    p.on_accent,
+                    theme::contrast_ink(p.accent),
+                    "{acc} light={light}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn status_and_scope_pills_have_legible_contrast() {
+        for light in [false, true] {
+            let p = Palette::for_mode_style(light, "#0078d7", false);
+            assert!(
+                theme::contrast_ratio_rgb(p.emerald, p.emerald_bg) >= 4.5,
+                "emerald light={light}"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(p.crimson, p.crimson_bg) >= 4.5,
+                "crimson light={light}"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(p.amber, p.amber_bg) >= 4.5,
+                "amber light={light}"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(p.muted_pill_text, p.muted_pill_bg) >= 4.5,
+                "muted pill light={light}"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(p.scope_sys_text, p.scope_sys_bg) >= 4.5,
+                "sys pill light={light}"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(p.scope_usr_text, p.scope_usr_bg) >= 4.5,
+                "usr pill light={light}"
+            );
+        }
+    }
+
+    #[test]
+    fn sharp_mode_collapses_radii_while_rounded_uses_modern_tokens() {
+        let rnd = Palette::for_mode_style(false, "#0078d7", false);
+        assert!(!rnd.sharp);
+        assert_eq!(rnd.card_rad(200, 120, 2.0), 24);
+        assert_eq!(rnd.input_rad(200, 60, 2.0), 20);
+        assert_eq!(rnd.input_rad(200, 32, 2.0), 16);
+        assert_eq!(rnd.pill_rad(100, 60, 2.0), 30);
+
+        let shp = Palette::for_mode_style(false, "#0078d7", true);
+        assert!(shp.sharp);
+        assert_eq!(shp.card_rad(200, 120, 2.0), 0);
+        assert_eq!(shp.input_rad(200, 32, 2.0), 0);
+        assert_eq!(shp.pill_rad(100, 30, 2.0), 0);
     }
 }

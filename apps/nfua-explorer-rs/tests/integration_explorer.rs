@@ -161,8 +161,12 @@ fn test_explorer_daemon_500_files_filter_views_menu_shot_and_shm_drop() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -336,8 +340,12 @@ fn test_explorer_ux_polish_up_drive_props_ctx_menus_and_seethrough_folders() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .env("NFUA_EXPLORER_FAKE_DRIVES", &fake_drives)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -543,8 +551,12 @@ fn test_explorer_live_xtest_tabs_rename_undo_copy_paste_and_archive() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -733,6 +745,10 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
     for d in [&rt, &cfg_dir, &work, &dest, &src.join("docs"), &stub] {
         fs::create_dir_all(d).unwrap();
     }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs::write(src.join("docs/guide.md"), b"# guide").unwrap();
     fs::write(src.join("note one.txt"), b"a note").unwrap();
     let arc = work.join("bundle.tar.gz");
@@ -760,8 +776,12 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
             .env("NFUA_EXPLORER_SERVER", &sock)
             .env("NFUA_EXPLORER_FENCE", &tmp)
+            .env("NFUA_HARNESS", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -851,6 +871,28 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
     // 7. An address inside the archive can be opened directly
     let _ = ipc::ask(&sock, &format!("OPEN\t{at_docs}"), Duration::from_secs(2));
     wait_status(&sock, "address", |j| j["address"] == at_docs.as_str() && j["entries"] == 1);
+
+    // 8. Live XTEST Spacebar Quick-Look open -> Arrow stepping -> Esc / Space close
+    let _ = ipc::ask(&sock, &format!("OPEN\t{}", dest.display()), Duration::from_secs(2));
+    wait_status(&sock, "dest open", |j| j["location"] == "dir" && j["entries"] == 2);
+    let _ = conn.set_input_focus(InputFocus::PARENT, win_id, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    std::thread::sleep(Duration::from_millis(40));
+    xtest_key(&conn, down);
+    wait_status(&sock, "select first item", |j| j["selection_count"] == 1);
+    let kc_space = key(0x0020);
+    let kc_esc = key(0xff1b);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look open on Space", |j| j["quick_look_open"] == true);
+    xtest_key(&conn, down);
+    let j_ql = wait_status(&sock, "quick look arrow down", |j| j["quick_look_open"] == true && j["selection_count"] == 1);
+    assert_eq!(j_ql["quick_look_open"], true);
+    xtest_key(&conn, kc_esc);
+    wait_status(&sock, "quick look closed on Esc", |j| j["quick_look_open"] == false);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look reopened on Space", |j| j["quick_look_open"] == true);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look toggled off on Space", |j| j["quick_look_open"] == false);
 
     let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
     if let Some(mut c) = daemon.0.take() {

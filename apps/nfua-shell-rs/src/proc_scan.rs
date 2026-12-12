@@ -45,6 +45,7 @@ fn applets_for(app: &AppSpec, spec: &ProcSpec) -> Vec<(String, bool)> {
     let mut own: Vec<(String, bool)> = match (app.new_dir.as_str(), spec.role.as_str()) {
         ("nfua-search", "main") => vec![("nfua-search-daemon".into(), false)],
         ("nfua-search", "flyout") => vec![("nfua-search-ui".into(), false)],
+        ("nfua-power", "main") => vec![("nfua-powerd".into(), false)],
         ("nfua-eventviewer", "main") if spec.script.ends_with("watcher.py") => vec![("nfua-evtwatch".into(), false)],
         ("nfua-games", "steam watcher") => vec![("nfua-steamwatch".into(), false)],
         ("nfua-network", "main") if spec.args.iter().any(|a| a == "--agent") => {
@@ -529,6 +530,39 @@ pub fn proc_agent_leaks(pid: i32, ctx: &ShellContext) -> Option<Vec<String>> {
     Some(leaks)
 }
 
+pub fn is_guarded_non_dumpable(p: &LiveProc, unit: Option<&str>, ctx: &ShellContext) -> bool {
+    if p.env_known {
+        return false;
+    }
+    let has_polkit_file = p.files.iter().any(|f| {
+        f.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "nfua-polkit-agent" || n == "nfua-polkit-agent-rs")
+    });
+    let is_polkit = match p.applet.as_deref() {
+        Some(name) => name == "nfua-polkit-agent",
+        None => has_polkit_file,
+    };
+    if !is_polkit {
+        return false;
+    }
+    if has_polkit_file || ctx.launcher_path("nfua-polkit-agent").is_some() {
+        return true;
+    }
+    let cu = cgroup_unit(p.pid);
+    if unit.is_some() || !cu.is_empty() {
+        let table = crate::units::list_units(None);
+        let is_act = |name: &str| {
+            let clean = name.strip_suffix(".service").unwrap_or(name);
+            table.get(clean).is_some_and(|v| v.0 == "active")
+        };
+        if unit.is_some_and(is_act) || (!cu.is_empty() && is_act(&cu)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn resident_env_leaks(
     apps: &[&AppSpec],
     table: &[ProcEntry],
@@ -545,6 +579,7 @@ pub fn resident_env_leaks(
         for p in live {
             n += 1;
             match proc_agent_leaks(p.pid, ctx) {
+                None if is_guarded_non_dumpable(&p, a.unit.as_deref(), ctx) => {}
                 None => bad.push(format!(
                     "{} ({}, pid {}): cannot read process environment",
                     a.id, p.role, p.pid
@@ -569,6 +604,7 @@ pub fn restart_env_problems(app: &AppSpec, ctx: &ShellContext, real: &[String]) 
     let mut probs = Vec::new();
     for p in live {
         match proc_agent_leaks(p.pid, ctx) {
+            None if is_guarded_non_dumpable(&p, app.unit.as_deref(), ctx) => {}
             None => probs.push(format!(
                 "process {} ({}) environment is unreadable",
                 p.pid, p.role
@@ -593,7 +629,8 @@ pub const SESSION_PROGRAMS: [&str; 5] = ["nfua-sessiond", "nfua-wm", "xfce4-sess
 pub fn session_env(ctx: &ShellContext, real: &[String]) -> Option<(BTreeMap<String, String>, String)> {
     let table = scan();
     let home_str = ctx.home.to_string_lossy();
-    let mut best: Option<((usize, usize, i32), BTreeMap<String, String>, String, i32)> = None;
+    type EnvScore = (usize, usize, i32);
+    let mut best: Option<(EnvScore, BTreeMap<String, String>, String, i32)> = None;
     for p in &table {
         let Some(name_rank) = SESSION_PROGRAMS.iter().position(|&n| n == p.name) else {
             continue;

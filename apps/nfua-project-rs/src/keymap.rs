@@ -1,4 +1,5 @@
-//! Layout-independent letter shortcuts (`Super+P`, guard `K` / `R`).
+//! Layout-independent shortcuts: letters (`Super+P`, guard `K` / `R`), digit tiles `1`..`4`
+//! and 2×2 grid arrow moves.
 //!
 //! `PhysicalKeys::group0_keysym` only reads the first layout group. With a Ukrainian-first
 //! layout list (`ua,us`) the physical `P` key reports `Cyrillic_ze` in group 0, so letter
@@ -55,9 +56,62 @@ impl LayoutKeys {
     }
 }
 
+/// Direction of an arrow key inside the 2×2 tile grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Next tile in the 2×2 grid (`[1 PC][2 Duplicate]` / `[3 Extend][4 Second]`).
+/// Left / Right walk in reading order and wrap; Up / Down flip the row.
+pub fn grid_step(selected: usize, dir: GridDir) -> usize {
+    let sel = selected % 4;
+    match dir {
+        GridDir::Right => (sel + 1) % 4,
+        GridDir::Left => (sel + 3) % 4,
+        GridDir::Up | GridDir::Down => (sel + 2) % 4,
+    }
+}
+
+/// Tile index for the top-row digit keys `1`..`4` and keypad `KP_1`..`KP_4`.
+/// Call it with `PhysicalKeys::group0_keysym`, so the same physical keys work in any layout.
+pub fn digit_choice(keysym: u32) -> Option<usize> {
+    match keysym {
+        0x31..=0x34 => Some((keysym - 0x31) as usize),
+        0xffb1..=0xffb4 => Some((keysym - 0xffb1) as usize),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_arrows_move_in_two_by_two_and_wrap() {
+        assert_eq!(grid_step(0, GridDir::Right), 1);
+        assert_eq!(grid_step(1, GridDir::Right), 2);
+        assert_eq!(grid_step(3, GridDir::Right), 0);
+        assert_eq!(grid_step(0, GridDir::Left), 3);
+        assert_eq!(grid_step(0, GridDir::Down), 2);
+        assert_eq!(grid_step(1, GridDir::Down), 3);
+        assert_eq!(grid_step(3, GridDir::Up), 1);
+        assert_eq!(grid_step(2, GridDir::Up), 0);
+        assert_eq!(grid_step(9, GridDir::Right), 2);
+    }
+
+    #[test]
+    fn digits_one_to_four_pick_tiles() {
+        assert_eq!(digit_choice(0x31), Some(0));
+        assert_eq!(digit_choice(0x34), Some(3));
+        assert_eq!(digit_choice(0xffb2), Some(1));
+        assert_eq!(digit_choice(0x30), None);
+        assert_eq!(digit_choice(0x35), None);
+        assert_eq!(digit_choice(0x6da), None); // a Cyrillic letter is never a tile key
+    }
 
     const XK_P: u32 = 0x70;
     const XK_K: u32 = 0x6b;

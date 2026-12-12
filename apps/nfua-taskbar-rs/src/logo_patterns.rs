@@ -900,7 +900,7 @@ pub fn cli_logo_render(
     let bg: Rgb = if light { (0xee, 0xee, 0xee) } else { (0x10, 0x10, 0x10) };
 
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         p[0] = bg.0;
         p[1] = bg.1;
         p[2] = bg.2;

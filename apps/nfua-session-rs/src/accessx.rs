@@ -117,13 +117,17 @@ impl AccessxPrefs {
     }
 }
 
+/// Pseudo variable name `gated` asks its probe for: "is this an agent session" (hashed agent-session
+/// and tool-family prefixes or a neutral marker, see `agent_gate`).
+pub const AGENT_SESSION: &str = "agent session";
+
 /// Why the step is skipped: no display, or an automation session / test harness on a display that is
 /// not a private hidden one (`:100` and up).
 pub fn gated(display: &str, env: &dyn Fn(&str) -> bool) -> Option<String> {
     if display.is_empty() {
         return Some("no DISPLAY".into());
     }
-    let automation = env("CLAUDECODE") || env("NFUA_HARNESS") || env("NFUA_HIDDEN_DISPLAY") || env("ANTIGRAVITY");
+    let automation = env(AGENT_SESSION) || env("NFUA_HARNESS") || env("NFUA_HIDDEN_DISPLAY");
     let number = display.rsplit(':').next().and_then(|n| n.split('.').next()).and_then(|n| n.parse::<u32>().ok());
     (automation && number.is_none_or(|n| n < 100)).then(|| format!("skipped in a test or automation session on {display}"))
 }
@@ -185,8 +189,14 @@ pub fn legacy_value(files: &[PathBuf], name: &str) -> Option<bool> {
 pub fn sign_in(cfg: &SessionConfig) -> String {
     let display = std::env::var("DISPLAY").unwrap_or_default();
     let env = |k: &str| {
-        if k == "ANTIGRAVITY" {
-            std::env::vars_os().any(|(n, _)| n.to_string_lossy().starts_with("ANTIGRAVITY"))
+        if k == AGENT_SESSION {
+            use nfua_common_rs::agent_gate;
+            std::env::vars_os().any(|(n, v)| {
+                let n = n.as_encoded_bytes();
+                agent_gate::is_agent_env_key(n)
+                    || agent_gate::is_family_env_key(n)
+                    || agent_gate::is_agent_env_pair(n, v.as_encoded_bytes())
+            })
         } else {
             std::env::var_os(k).is_some()
         }
@@ -300,7 +310,7 @@ mod tests {
 
     #[test]
     fn automation_never_touches_a_real_display() {
-        let auto = |k: &str| k == "CLAUDECODE";
+        let auto = |k: &str| k == AGENT_SESSION;
         let plain = |_: &str| false;
         assert!(gated("", &plain).is_some());
         assert!(gated(":0", &auto).is_some());

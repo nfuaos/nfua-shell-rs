@@ -1,0 +1,7 @@
+{
+  "mode": {"type": "replace_partition", "root_part": "/dev/nvme0n1p4", "efi_part": "/dev/nvme0n1p1"},
+  "account": {"full_name": "Anna Smith", "username": "anna", "password": "test pass", "hostname": "anna-pc", "autologin": true},
+  "region": {"locale": "uk_UA.UTF-8", "timezone": "Europe/Kyiv", "kb_layout": "us", "kb_extra": "ua"},
+  "uefi": true,
+  "squashfs_path": "/cdrom/casper/filesystem.squashfs"
+}

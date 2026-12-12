@@ -28,6 +28,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{
@@ -69,7 +70,7 @@ pub struct WindowRequest {
 
 fn default_logical_size(view: &ViewMode) -> (i32, i32) {
     match view {
-        ViewMode::Main { .. } => (920, 690),
+        ViewMode::Main { .. } => (920, 580),
         ViewMode::Adapters => (860, 460),
         ViewMode::StatusDialog { .. } => (440, 440),
         ViewMode::DetailsDialog { .. } => (520, 400),
@@ -223,17 +224,11 @@ pub fn run_gui(
         st.wifi_reg_helper = crate::regdomain::helper_ready(&mut nm_client);
         st.kill_switch = actions::kill_switch_state(&mut nm_client);
     }
-    if let Some(ref vpn_file) = req.import_vpn {
-        match actions::vpn_import_file(vpn_file) {
-            Ok(msg) => {
-                st.vpn_status_msg = msg;
-                st.update_snapshot(model::snapshot(&mut nm_client));
-            }
-            Err(e) => {
-                st.vpn_status_msg = e;
-            }
-        }
-    }
+    let mut pending_import_vpn = if req.shot.is_none() {
+        req.import_vpn.clone()
+    } else {
+        None
+    };
 
     // Open X11 connection
     let (conn, screen_num) = match RustConnection::connect(None) {
@@ -269,15 +264,22 @@ pub fn run_gui(
     let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let mut key_text = crate::keytext::KeyText::load(&conn);
 
-    // Theme & font file watchers (honors C1-C6 Modern palettes + Light Mode + live accent + overrides)
+    // Theme, font & locale file watchers (honors C1-C6 Modern palettes + Light Mode + live accent + i18n)
+    let _ = i18n::reload_active_locale();
     let theme_path = theme::theme_file();
     let fonts_path = theme::fonts_file();
+    let locale_path = i18n::locale_file();
     let mut theme_sig = config::signature(&theme_path);
     let mut fonts_sig = config::signature(&fonts_path);
-    // inotify on the theme/font files: zero idle wakeups. Without inotify the loop falls back
+    let mut locale_sig = config::signature(&locale_path);
+    // inotify on the theme/font/locale files: zero idle wakeups. Without inotify the loop falls back
     // to checking the files' signatures every 500 ms.
-    let mut theme_watch =
-        nfua_common_rs::inotify::FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
+    let mut theme_watch = nfua_common_rs::inotify::FileWatcher::new(&[
+        theme_path.clone(),
+        fonts_path.clone(),
+        locale_path.clone(),
+    ])
+    .ok();
     let mut pal = NetPalette::resolve(req.theme_pin.as_deref());
 
     // Window geometry load + zero-flicker creation
@@ -297,7 +299,7 @@ pub fn run_gui(
     let (wx, wy, ww, wh) = if req.shot.is_some() {
         (0, 0, phys_def_w, phys_def_h)
     } else {
-        window_geom::clamp_to_workarea(
+        window_geom::clamp_client_to_workarea(
             &conn,
             screen_num,
             init_g.x,
@@ -334,7 +336,7 @@ pub fn run_gui(
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, &st.window_title());
+    window_geom::set_window_title(&conn, win.window, &render::tr_window_title(&st));
     window_geom::set_wm_class(&conn, win.window, K::APP, K::APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -373,11 +375,67 @@ pub fn run_gui(
     let mut last_theme_check = Instant::now();
     let mut cur_w = ww;
     let mut cur_h = wh;
-    let mut last_title = st.window_title();
+    let mut last_title = render::tr_window_title(&st);
 
     while running {
         if term_signal::requested() {
             break;
+        }
+        if let Some(vpn_file) = pending_import_vpn.take() {
+            if let Some(ref why) = st.gate {
+                st.vpn_status_msg = why.clone();
+                dirty = true;
+            } else {
+                let fname = Path::new(&vpn_file)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(vpn_file.as_str());
+                let heading = render::tr_text("Import VPN profile?");
+                let body = format!(
+                    "Import \"{fname}\" ({vpn_file})?\n\n{}",
+                    render::tr_text(
+                        "This adds a VPN configuration to NetworkManager with automatic connection disabled."
+                    )
+                );
+                let conf_lbl = render::tr_text("Import");
+                let canc_lbl = i18n::tr("Cancel");
+                let mut repaint = || {
+                    let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                };
+                let proceed = dialogs::show_confirm_dialog(
+                    &conn,
+                    screen_num,
+                    win.window,
+                    &mut text,
+                    scale,
+                    pal.light,
+                    &ConfirmOpts {
+                        title: &heading,
+                        heading: &heading,
+                        body: &body,
+                        confirm_label: &conf_lbl,
+                        cancel_label: canc_lbl,
+                        danger: false,
+                    },
+                    &mut repaint,
+                );
+                if proceed {
+                    match actions::vpn_import_file(&vpn_file) {
+                        Ok(msg) => {
+                            st.vpn_status_msg = if msg.is_empty() {
+                                format!("Imported VPN profile from {fname}.")
+                            } else {
+                                msg
+                            };
+                            st.update_snapshot(model::snapshot(&mut nm_client));
+                        }
+                        Err(e) => st.vpn_status_msg = e,
+                    }
+                } else {
+                    st.vpn_status_msg = "VPN import cancelled.".to_string();
+                }
+                dirty = true;
+            }
         }
         // 1. Poll IPC socket
         if let Some(ref mut srv) = server {
@@ -453,6 +511,9 @@ pub fn run_gui(
             }
             if want_refresh {
                 st.update_snapshot(model::snapshot(&mut nm_client));
+                if st.snap.running {
+                    st.kill_switch = actions::kill_switch_state(&mut nm_client);
+                }
                 dirty = true;
             }
             if let Some(v) = want_show {
@@ -466,6 +527,12 @@ pub fn run_gui(
                     theme_pin: req.theme_pin.clone(),
                 };
                 st.view = resolve_initial_view(&r, &st.snap, &st.start_page);
+                if matches!(&st.view, ViewMode::Main { page } if page == "vpn") && st.snap.running {
+                    st.kill_switch = actions::kill_switch_state(&mut nm_client);
+                }
+                if let Some(vpn_file) = r.import_vpn {
+                    pending_import_vpn = Some(vpn_file);
+                }
                 st.scroll_y = 0;
                 st.scroll_dragging = false;
                 window_geom::raise_and_activate(&conn, win.root, win.window);
@@ -506,10 +573,7 @@ pub fn run_gui(
                 Event::MappingNotify(_) => {
                     key_text = crate::keytext::KeyText::load(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event
-                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     key_text = crate::keytext::KeyText::load(&conn);
                 }
                 Event::SelectionRequest(req_ev) => {
@@ -710,7 +774,7 @@ pub fn run_gui(
             }
         }
 
-        // 4. Live theme / font smoothing reload (inotify, or a 500 ms fallback check)
+        // 4. Live theme / font smoothing / locale reload (inotify, or a 500 ms fallback check)
         let theme_due = match theme_watch.as_mut() {
             Some(w) => !w.drain_changes().is_empty(),
             None => now.duration_since(last_theme_check) >= Duration::from_millis(500),
@@ -719,6 +783,7 @@ pub fn run_gui(
             last_theme_check = now;
             let tsig = config::signature(&theme_path);
             let fsig = config::signature(&fonts_path);
+            let lsig = config::signature(&locale_path);
             if tsig != theme_sig {
                 theme_sig = tsig;
                 pal = NetPalette::resolve(req.theme_pin.as_deref());
@@ -730,10 +795,19 @@ pub fn run_gui(
                 text.reload_smoothing();
                 dirty = true;
             }
+            if lsig != locale_sig {
+                locale_sig = lsig;
+                let _ = i18n::reload_active_locale();
+                dirty = true;
+            }
+        }
+
+        if !running {
+            break;
         }
 
         if dirty {
-            let new_title = st.window_title();
+            let new_title = render::tr_window_title(&st);
             if new_title != last_title {
                 window_geom::set_window_title(&conn, win.window, &new_title);
                 last_title = new_title;
@@ -741,6 +815,10 @@ pub fn run_gui(
             render::render(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             dirty = false;
+        }
+
+        if !running {
+            break;
         }
 
         // 5. Wait cleanly with poll(2) on X11 fd + IPC listener/client fds + inotify + the
@@ -914,6 +992,8 @@ fn handle_action(
                 if let Some(d) = st.snap.devices.iter().find(|d| d.kind == "wifi") {
                     let _ = nm_client.request_scan(&d.path);
                 }
+            } else if page == "vpn" && st.snap.running {
+                st.kill_switch = actions::kill_switch_state(nm_client);
             }
             st.view = ViewMode::Main { page };
             st.scroll_y = 0;
@@ -966,6 +1046,33 @@ fn handle_action(
         HitAction::OpenReset => {
             st.reset_word.clear();
             st.push_view(ViewMode::ResetDialog);
+        }
+        HitAction::UsbTetherConnect(iface) => {
+            match actions::usb_tether_connect(&iface) {
+                Ok(()) => {
+                    st.toast_msg = format!("Connecting to {iface}…");
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
+        }
+        HitAction::UsbTetherDisconnect(iface) => {
+            match actions::usb_tether_disconnect(&iface) {
+                Ok(()) => {
+                    st.toast_msg = format!("Disconnected {iface}.");
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
+        }
+        HitAction::UsbTrustIPhone => {
+            match actions::usb_trust_iphone() {
+                Ok(msg) => {
+                    st.toast_msg = msg;
+                    st.update_snapshot(model::snapshot(nm_client));
+                }
+                Err(e) => st.toast_msg = e.message,
+            }
         }
         HitAction::EthSelect(iface) => {
             st.eth_detail_iface = Some(iface);
@@ -1204,7 +1311,7 @@ fn handle_action(
         HitAction::KnownCopyPw => {
             if let Some(ref info) = st.known_qr_info {
                 if !info.password.is_empty() {
-                    clipboard.set_text(conn, win.window, info.password.clone());
+                    clipboard.set_secret_text(conn, win.window, info.password.clone());
                     st.toast_msg = format!("Copied password for \"{}\".", info.ssid);
                 }
             }
@@ -1399,7 +1506,12 @@ fn handle_action(
                 actions::connect(nm_client, &pp, K::NO_PATH).map(|_| ())
             };
             match res {
-                Ok(()) => st.update_snapshot(model::snapshot(nm_client)),
+                Ok(()) => {
+                    st.update_snapshot(model::snapshot(nm_client));
+                    if st.snap.running {
+                        st.kill_switch = actions::kill_switch_state(nm_client);
+                    }
+                }
                 Err(e) => st.vpn_status_msg = e.message,
             }
         }
@@ -1431,12 +1543,20 @@ fn handle_action(
             let cur = model::find_profile(&st.snap, &pp)
                 .map(|p| p.dns_leak)
                 .unwrap_or(false);
-            match actions::set_vpn_dns_leak(nm_client, &pp, !cur) {
-                Ok(()) => {
-                    st.vpn_status_msg = format!(
-                        "DNS leak protection {}.",
-                        if !cur { "enabled" } else { "disabled" }
-                    );
+            match actions::set_vpn_dns_leak(nm_client, &st.snap, &pp, !cur) {
+                Ok(outcome) => {
+                    let state_word = if !cur { "enabled" } else { "disabled" };
+                    st.vpn_status_msg = match outcome {
+                        actions::VpnDnsApplyOutcome::Reapplied => {
+                            format!("DNS leak protection {state_word} and applied live.")
+                        }
+                        actions::VpnDnsApplyOutcome::NeedsReconnect => {
+                            format!("DNS leak protection {state_word}. Reconnect VPN to apply.")
+                        }
+                        actions::VpnDnsApplyOutcome::SavedInactive => {
+                            format!("DNS leak protection {state_word}.")
+                        }
+                    };
                     st.update_snapshot(model::snapshot(nm_client));
                 }
                 Err(e) => st.vpn_status_msg = e.message,
@@ -1445,14 +1565,40 @@ fn handle_action(
         HitAction::VpnToggleAllowLan(pp) => {
             let cur = model::find_profile(&st.snap, &pp)
                 .map(|p| p.allow_lan)
-                .unwrap_or(true);
-            match actions::set_vpn_allow_lan(nm_client, &pp, !cur) {
+                .unwrap_or(false);
+            let want_allow_lan = !cur;
+            match actions::set_vpn_allow_lan(nm_client, &pp, want_allow_lan) {
                 Ok(()) => {
-                    st.vpn_status_msg = format!(
-                        "Local network access {}.",
-                        if !cur { "allowed" } else { "blocked" }
-                    );
                     st.update_snapshot(model::snapshot(nm_client));
+                    if st.kill_switch.active {
+                        let sel_prof = model::find_profile(&st.snap, &pp).cloned();
+                        match actions::set_vpn_kill_switch(
+                            nm_client,
+                            true,
+                            sel_prof.as_ref(),
+                            want_allow_lan,
+                        ) {
+                            Ok(ks) => {
+                                st.kill_switch = ks;
+                                st.vpn_status_msg = format!(
+                                    "Local network access {} and Kill Switch rules updated.",
+                                    if want_allow_lan { "allowed" } else { "blocked" }
+                                );
+                            }
+                            Err(e) => {
+                                st.kill_switch = actions::kill_switch_state(nm_client);
+                                st.vpn_status_msg = format!(
+                                    "Local network setting saved, but Kill Switch update failed: {}",
+                                    e.message
+                                );
+                            }
+                        }
+                    } else {
+                        st.vpn_status_msg = format!(
+                            "Local network access {}.",
+                            if want_allow_lan { "allowed" } else { "blocked" }
+                        );
+                    }
                 }
                 Err(e) => st.vpn_status_msg = e.message,
             }
@@ -1484,7 +1630,7 @@ fn handle_action(
                     .as_deref()
                     .and_then(|u| st.snap.profiles.iter().find(|p| p.uuid == u))
                     .cloned();
-                let allow_lan = sel_prof.as_ref().map(|p| p.allow_lan).unwrap_or(true);
+                let allow_lan = sel_prof.as_ref().map(|p| p.allow_lan).unwrap_or(false);
                 match actions::set_vpn_kill_switch(nm_client, want, sel_prof.as_ref(), allow_lan) {
                     Ok(ks) => {
                         st.kill_switch = ks;
@@ -2038,17 +2184,22 @@ fn pick_vpn_file() -> Option<String> {
     let dir = nfua_common_rs::paths::home_dir()
         .to_string_lossy()
         .to_string();
+    let dlg_title = render::tr_text("Import VPN configuration");
+    let f_vpn_lbl = render::tr_text("VPN configurations");
+    let f_all_lbl = i18n::tr("All files");
+    let nfua_vpn_f = format!("{f_vpn_lbl} (*.conf;*.ovpn)|*.conf;*.ovpn");
+    let nfua_all_f = format!("{f_all_lbl}|*");
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Import VPN configuration",
+            &dlg_title,
             "--dir",
             &dir,
             "--filter",
-            "VPN configurations (*.conf;*.ovpn)|*.conf;*.ovpn",
+            &nfua_vpn_f,
             "--filter",
-            "All files|*",
+            &nfua_all_f,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -2062,13 +2213,11 @@ fn pick_vpn_file() -> Option<String> {
         }
         return None;
     }
+    let z_title = format!("--title={dlg_title}");
+    let z_vpn = format!("--file-filter={f_vpn_lbl} | *.conf *.ovpn");
+    let z_all = format!("--file-filter={f_all_lbl} | *");
     if let Ok(out) = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Import VPN configuration",
-            "--file-filter=VPN configurations | *.conf *.ovpn",
-            "--file-filter=All files | *",
-        ])
+        .args(["--file-selection", &z_title, &z_vpn, &z_all])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -2267,6 +2416,10 @@ fn confirm_if_needed(
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
     };
+    let head_tr = render::tr_text(heading);
+    let body_tr = render::tr_text(body);
+    let conf_tr = render::tr_text(confirm_label);
+    let canc_tr = i18n::tr("Cancel");
     dialogs::show_confirm_dialog(
         conn,
         screen_num,
@@ -2275,11 +2428,11 @@ fn confirm_if_needed(
         scale,
         pal.light,
         &ConfirmOpts {
-            title: heading,
-            heading,
-            body,
-            confirm_label,
-            cancel_label: "Cancel",
+            title: &head_tr,
+            heading: &head_tr,
+            body: &body_tr,
+            confirm_label: &conf_tr,
+            cancel_label: canc_tr,
             danger: tier == "red",
         },
         &mut repaint,
@@ -2309,21 +2462,32 @@ fn open_adapter_context_menu(
     };
     let ro = st.gate.is_some();
     let has_prof = model::profile_for_device(&st.snap, &d).is_some();
-    let dis_lbl = if d.disabled { "Enable" } else { "Disable" };
+    let dis_lbl = if d.disabled {
+        i18n::tr("Enable")
+    } else {
+        i18n::tr("Disable")
+    };
     let ip = model::device_ip(&d);
 
     let mut items = vec![
         MenuItem::action("disable", dis_lbl).with_enabled(!ro && d.managed),
-        MenuItem::action("status", "Status"),
+        MenuItem::action("status", i18n::tr("Status")),
     ];
     if !ip.is_empty() {
-        items.push(MenuItem::action("copy_ip", format!("Copy local IP ({ip})")));
+        items.push(MenuItem::action(
+            "copy_ip",
+            format!("{} ({ip})", i18n::tr("Copy local IP")),
+        ));
     }
-    items.push(MenuItem::action("diagnose", "Diagnose"));
+    items.push(MenuItem::action("diagnose", i18n::tr("Diagnose")));
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("rename", "Rename").with_shortcut("F2").with_enabled(!ro && has_prof));
+    items.push(
+        MenuItem::action("rename", i18n::tr("Rename"))
+            .with_shortcut("F2")
+            .with_enabled(!ro && has_prof),
+    );
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("props", "Properties").with_enabled(has_prof));
+    items.push(MenuItem::action("props", i18n::tr("Properties")).with_enabled(has_prof));
 
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -2407,44 +2571,44 @@ fn open_menubar(
         .map(|&(x, y, w, h)| (origin.0 + x, origin.1 + y, w, h))
         .collect();
 
-    loop {
-        let Some(&(rx, ry, _rw, rh)) = root_rects.get(active_idx) else {
-            break;
-        };
+    while let Some(&(rx, ry, _rw, rh)) = root_rects.get(active_idx) {
         let items = if active_idx == 0 {
+            let t_lbl = i18n::tr("Tiles");
+            let d_lbl = i18n::tr("Details");
+            let h_lbl = render::tr_text("Show hidden adapters");
             vec![
                 MenuItem::action(
                     "tiles",
                     if st.adapters_view == "tiles" {
-                        "● Tiles"
+                        format!("● {t_lbl}")
                     } else {
-                        "   Tiles"
+                        format!("   {t_lbl}")
                     },
                 ),
                 MenuItem::action(
                     "details",
                     if st.adapters_view == "details" {
-                        "● Details"
+                        format!("● {d_lbl}")
                     } else {
-                        "   Details"
+                        format!("   {d_lbl}")
                     },
                 ),
                 MenuItem::Separator,
                 MenuItem::action(
                     "hidden",
                     if st.show_hidden_adapters {
-                        "✓ Show hidden adapters"
+                        format!("✓ {h_lbl}")
                     } else {
-                        "   Show hidden adapters"
+                        format!("   {h_lbl}")
                     },
                 ),
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
             ]
         } else {
             vec![
-                MenuItem::action("shortcuts", "Keyboard Shortcuts"),
+                MenuItem::action("shortcuts", render::tr_text("Keyboard Shortcuts").into_owned()),
                 MenuItem::Separator,
-                MenuItem::action("about", "About Network Settings"),
+                MenuItem::action("about", i18n::tr("About Network Settings")),
             ]
         };
 
@@ -2487,11 +2651,20 @@ fn open_menubar(
                     }
                     "refresh" => {
                         st.update_snapshot(model::snapshot(nm_client));
+                        if st.snap.running {
+                            st.kill_switch = actions::kill_switch_state(nm_client);
+                        }
                     }
                     "shortcuts" => {
                         let mut rep = || {
                             let _ = surf.present(conn, win.window, win.gc, win.depth);
                         };
+                        let sc_title = render::tr_text("Network Settings — Keyboard Shortcuts");
+                        let sc_sec = render::tr_text("General");
+                        let sc_r1 = render::tr_text("Refresh NetworkManager state");
+                        let sc_r2 = render::tr_text("Rename selected connection");
+                        let sc_r3 = render::tr_text("Close dialog / Cancel rename");
+                        let sc_r4 = render::tr_text("Paste into active field");
                         dialogs::show_shortcuts_dialog(
                             conn,
                             screen_num,
@@ -2499,14 +2672,14 @@ fn open_menubar(
                             text,
                             scale,
                             pal.light,
-                            "Network Settings — Keyboard Shortcuts",
+                            &sc_title,
                             &[(
-                                "General",
+                                &sc_sec,
                                 &[
-                                    ("F5", "Refresh NetworkManager state"),
-                                    ("F2", "Rename selected connection"),
-                                    ("Esc", "Close dialog / Cancel rename"),
-                                    ("Ctrl+V", "Paste into active field"),
+                                    ("F5", &sc_r1),
+                                    ("F2", &sc_r2),
+                                    ("Esc", &sc_r3),
+                                    ("Ctrl+V", &sc_r4),
                                 ],
                             )],
                             &mut rep,
@@ -2516,6 +2689,13 @@ fn open_menubar(
                         let mut rep = || {
                             let _ = surf.present(conn, win.window, win.gc, win.depth);
                         };
+                        let summary = render::tr_text("Native NFUA OS network manager for Ethernet, Wi-Fi, VPN, proxy, mobile hotspot, and diagnostics.");
+                        let b1 = render::tr_text("Native zbus NetworkManager D-Bus client with checkpoint keep-or-revert");
+                        let b2 = render::tr_text("Zero-flicker 200% HiDPI MIT-SHM rendering");
+                        let b3 = render::tr_text("Interface-bound read-only network troubleshooter");
+                        let s_ref = i18n::tr("Refresh");
+                        let s_ren = render::tr_text("Rename adapter");
+                        let s_esc = render::tr_text("Back / Close");
                         dialogs::show_about_dialog(
                             conn,
                             screen_num,
@@ -2524,15 +2704,11 @@ fn open_menubar(
                             scale,
                             pal.light,
                             &AboutInfo {
-                                app_name: K::NAME,
+                                app_name: i18n::tr(K::NAME),
                                 version: K::VERSION,
-                                summary: "Native NFUA OS network manager for Ethernet, Wi-Fi, VPN, proxy, mobile hotspot, and diagnostics.",
-                                bullets: &[
-                                    "Native zbus NetworkManager D-Bus client with checkpoint keep-or-revert",
-                                    "Zero-flicker 200% HiDPI MIT-SHM rendering",
-                                    "Interface-bound read-only network troubleshooter",
-                                ],
-                                shortcuts: &[("F5", "Refresh"), ("F2", "Rename adapter"), ("Esc", "Back / Close")],
+                                summary: &summary,
+                                bullets: &[&b1, &b2, &b3],
+                                shortcuts: &[("F5", s_ref), ("F2", &s_ren), ("Esc", &s_esc)],
                                 footer: "NFUA OS",
                             },
                             &mut rep,
@@ -2562,6 +2738,9 @@ fn handle_key(
 ) -> bool {
     if sym == XK_F5 || g0 == XK_F5 {
         st.update_snapshot(model::snapshot(nm_client));
+        if st.snap.running {
+            st.kill_switch = actions::kill_switch_state(nm_client);
+        }
         return false;
     }
     if (sym == XK_F2 || g0 == XK_F2) && st.view == ViewMode::Adapters && st.gate.is_none() {

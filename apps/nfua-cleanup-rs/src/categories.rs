@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Instant;
 
@@ -471,8 +472,40 @@ fn temp_skip_first(first: &str) -> bool {
         "dbus-",
         "ssh-",
         "tmux-",
+        "nfua-",
     ];
     prefixes.iter().any(|p| first.starts_with(p))
+}
+
+/// Probe any `*.lock` regular file with non-blocking `flock(LOCK_EX | LOCK_NB)` (`O_NOFOLLOW`)
+/// so live daemon lockfiles are never unlinked out from under running processes.
+fn is_actively_locked_lockfile(path: &str) -> bool {
+    if !path.ends_with(".lock") {
+        return false;
+    }
+    let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+        }
+        false
+    } else {
+        let err = std::io::Error::last_os_error();
+        err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+    }
 }
 
 fn is_shell_log_name(name: &str) -> bool {
@@ -495,11 +528,9 @@ fn wanted_stat(
     ctx: &Ctx,
     roots: &[String],
     path: &str,
-    mode: u32,
-    uid: u32,
-    mtime: i64,
-    atime: i64,
+    stat: (u32, u32, i64, i64),
 ) -> bool {
+    let (mode, uid, mtime, atime) = stat;
     let ftype = mode & libc::S_IFMT;
     if matches!(
         ftype,
@@ -560,6 +591,9 @@ fn wanted_stat(
 }
 
 fn usable_roots(cid: &str, ctx: &Ctx, system: bool) -> (Option<Fence>, Vec<String>, String) {
+    if !system && ctx.home.is_none() {
+        return (None, Vec::new(), "home folder is unknown".to_string());
+    }
     let all_roots = category_roots(cid, ctx);
     let existing: Vec<String> = all_roots
         .into_iter()
@@ -598,8 +632,7 @@ fn collect_files(
 ) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     for r in roots {
-        let dev = fence.dev[r];
-        for (top, _dirs, names) in guard::walk(r, Some(dev)) {
+        for (top, _dirs, names) in fence.walk(r) {
             for n in names {
                 let p = format!("{top}/{n}");
                 let Ok(md) = fs::symlink_metadata(&p) else {
@@ -614,10 +647,7 @@ fn collect_files(
                     ctx,
                     roots,
                     &p,
-                    md.mode(),
-                    md.uid(),
-                    md.mtime(),
-                    md.atime(),
+                    (md.mode(), md.uid(), md.mtime(), md.atime()),
                 ) {
                     out.push((p, guard::allocated(&md)));
                 }
@@ -637,7 +667,11 @@ fn scan_file_category(cid: &str, ctx: &Ctx) -> ScanResult {
     };
     let (fence_opt, roots, why) = usable_roots(cid, ctx, pol.system);
     let Some(fence) = fence_opt else {
-        let fallback_view = category_roots(cid, ctx).into_iter().next();
+        let fallback_view = if !pol.system && ctx.home.is_none() {
+            None
+        } else {
+            category_roots(cid, ctx).into_iter().next()
+        };
         return ScanResult {
             available: why.is_empty(),
             reason: why,
@@ -696,8 +730,7 @@ where
     if !pol.keep_dirs {
         let mut seen = HashSet::new();
         for r in &roots {
-            let dev = fence.dev[r];
-            for d in guard::all_dirs(r, Some(dev)) {
+            for d in fence.all_dirs(r) {
                 if d == *r {
                     continue;
                 }
@@ -713,10 +746,7 @@ where
                             ctx,
                             &roots,
                             &d,
-                            md.mode(),
-                            md.uid(),
-                            md.mtime(),
-                            md.atime(),
+                            (md.mode(), md.uid(), md.mtime(), md.atime()),
                         )
                     } else {
                         true
@@ -731,6 +761,10 @@ where
 
     let files = collect_files(cid, &pol, ctx, &fence, &roots);
     for (p, _sz) in files {
+        if is_actively_locked_lockfile(&p) {
+            out.skipped.push(p);
+            continue;
+        }
         let p_clone = p.clone();
         let keep_fn = |st: &libc::stat| -> bool {
             !wanted_stat(
@@ -739,11 +773,8 @@ where
                 ctx,
                 &roots,
                 &p_clone,
-                st.st_mode,
-                st.st_uid,
-                st.st_mtime,
-                st.st_atime,
-            )
+                (st.st_mode, st.st_uid, st.st_mtime, st.st_atime),
+            ) || is_actively_locked_lockfile(&p_clone)
         };
         match fence.remove_file(&p, Some(keep_fn)) {
             Ok(freed) => {
@@ -1228,7 +1259,73 @@ pub fn running_kernel_version(ctx: &Ctx) -> String {
     }
 }
 
+/// The helper's plan as rows: what it keeps (and why) is never offered.
+pub fn scan_from_plan(plan: &Value) -> ScanResult {
+    if let Some(text) = plan["refuse"]["text"].as_str() {
+        return ScanResult { available: false, reason: text.to_string(), ..ScanResult::default() };
+    }
+    let mut rows = Vec::new();
+    let mut offer_items = Vec::new();
+    let mut offered = 0u64;
+    for k in plan["kernels"].as_array().into_iter().flatten() {
+        let mut packages: Vec<String> =
+            k["packages"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect();
+        if packages.is_empty() {
+            continue;
+        }
+        packages.sort();
+        let why_codes: Vec<&str> = k["why"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let keep = k["keep"] == true;
+        let running = why_codes.contains(&"running");
+        let why = if running {
+            "This is the kernel running now.".to_string()
+        } else if keep {
+            "This is the way back: the newest other kernel, kept in case the running one fails to start.".to_string()
+        } else {
+            String::new()
+        };
+        let version = k["abi"].as_str().unwrap_or("").to_string();
+        let size = k["bytes"].as_u64().unwrap_or(0);
+        if !keep {
+            offer_items.push(format!("{version} ({} packages)", packages.len()));
+            offered += size;
+        }
+        rows.push(KernelRow {
+            version,
+            packages,
+            size,
+            running,
+            newest: why_codes.iter().any(|w| w.starts_with("newest")),
+            fallback: keep && !running,
+            blocked: keep,
+            why,
+        });
+    }
+    let mut extra = Map::new();
+    extra.insert("offered".into(), json!(offered));
+    extra.insert("running".into(), plan["running"].clone());
+    extra.insert("plan_id".into(), plan["plan_id"].clone());
+    ScanResult {
+        size: 0,
+        files: 0,
+        items: offer_items,
+        available: true,
+        reason: String::new(),
+        view: None,
+        options: json!({"kernels": rows, "default": {"versions": []}}),
+        extra,
+        estimate: false,
+    }
+}
+
 fn scan_kernels(ctx: &Ctx) -> ScanResult {
+    // On the real system App Installer's helper decides (one planner for every window).
+    let real = ctx.root.is_empty() || ctx.root == "/";
+    if real && !ctx.env.contains_key("NFUA_CLEANUP_BUS_ADDRESS") {
+        if let Some(plan) = crate::dbus_client::kernel_plan() {
+            return scan_from_plan(&plan);
+        }
+    }
     let (rc, out, _err) = ctx.run(
         &[
             "dpkg-query",
@@ -1289,7 +1386,7 @@ fn scan_kernels(ctx: &Ctx) -> ScanResult {
     let fallback = kernel_fallbacks(&images, &run);
 
     let mut versions: Vec<String> = found.keys().cloned().collect();
-    versions.sort_by(|a, b| kernel_vkey(b).cmp(&kernel_vkey(a)));
+    versions.sort_by_key(|a| std::cmp::Reverse(kernel_vkey(a)));
 
     let mut rows = Vec::new();
     let mut offer_items = Vec::new();
@@ -1639,7 +1736,7 @@ where
         }
 
         if let Some(spec) = browser_spec(cid) {
-            if browser_running_pid(ctx, spec).is_some() {
+            if ctx.home.is_some() && browser_running_pid(ctx, spec).is_some() {
                 let (title, _, _) = browser_naming(Some(ctx), spec);
                 out.push(CleanedResult {
                     id: cid.clone(),
@@ -1668,4 +1765,39 @@ where
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn temp_skip_protects_nfua_prefix_and_active_lockfiles() {
+        assert!(temp_skip_first("nfua-runtime-1000"));
+        assert!(temp_skip_first("nfua-lockscreen-1000"));
+        assert!(!temp_skip_first("ordinary-tmp-dir"));
+
+        let dir = std::env::temp_dir().join(format!("nfua-cleanup-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let held_path = dir.join("live.lock");
+        let stale_path = dir.join("stale.lock");
+        let held_f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&held_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(held_f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        fs::write(&stale_path, "0").unwrap();
+
+        assert!(is_actively_locked_lockfile(held_path.to_str().unwrap()));
+        assert!(!is_actively_locked_lockfile(stale_path.to_str().unwrap()));
+
+        drop(held_f);
+        assert!(!is_actively_locked_lockfile(held_path.to_str().unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

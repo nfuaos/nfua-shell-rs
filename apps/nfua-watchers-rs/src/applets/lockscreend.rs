@@ -31,6 +31,7 @@ use crate::{
     XssIdleProbe,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -40,7 +41,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
@@ -53,6 +53,9 @@ const SLEEP_WAIT_DEFAULT: f64 = 4.5;
 const SLEEP_WAIT_MAX: f64 = 8.0;
 const DBUS_NAME: &str = "io.github.nfuaos.LockScreen";
 const DBUS_PATH: &str = "/io/github/nfuaos/LockScreen";
+const SCREENSAVER_DBUS_NAME: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_DBUS_PATH: &str = "/org/freedesktop/ScreenSaver";
+const SCREENSAVER_ALT_PATH: &str = "/ScreenSaver";
 
 const HELP: &str = "\
 nfua-lockscreend-rs: fail-closed Rust lock screen watcher daemon.
@@ -79,7 +82,7 @@ fn key_table() -> KeyTable {
     t.insert("clock_24h", KeySpec::bool(true, "24-hour clock"));
     t.insert("show_date", KeySpec::bool(true, "show date under clock"));
     t.insert("user_picture", KeySpec::text("~/.face", 1000, true, "round user picture path"));
-    t.insert("smooth_text", KeySpec::bool(true, "smooth text on lock screen"));
+    t.insert("smooth_text", KeySpec::bool(false, "smooth text on lock screen (off: hard-pixel)"));
     t.insert("show_network", KeySpec::bool(true, "network icon at bottom right"));
     t.insert("show_power", KeySpec::bool(true, "power button on lock screen"));
     t.insert("show_switch_user", KeySpec::bool(true, "Other user button on lock screen"));
@@ -183,6 +186,8 @@ fn wakeup_password_enabled() -> bool {
 
 fn normalize_power_plan(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "max" | "max-performance" | "max_performance" | "maximum" | "maximum-performance"
+        | "ultimate" | "ultimate-performance" => Some("max-performance"),
         "performance" | "high-performance" | "high_performance" => Some("performance"),
         "power-saver" | "power_saver" | "saver" | "powersaver" => Some("power-saver"),
         "balanced" => Some("balanced"),
@@ -194,7 +199,7 @@ fn normalize_power_plan(raw: &str) -> Option<&'static str> {
 /// `(display_off, sleep_after, display_off_battery, sleep_after_battery)` in minutes (`0` = Never).
 fn plan_timeout_defaults(plan: &str) -> (i64, i64, i64, i64) {
     match plan {
-        "performance" => (0, 0, 30, 60),
+        "performance" | "max-performance" => (0, 0, 30, 60),
         "power-saver" => (5, 15, 3, 10),
         _ => (10, 30, 5, 15),
     }
@@ -261,13 +266,12 @@ fn is_on_battery_in(sys_power_supply: &Path) -> bool {
                     any_external_online = true;
                 }
             }
-            "usb" => {
+            "usb"
                 if fs::read_to_string(p.join("online"))
                     .map(|s| s.trim() == "1")
-                    .unwrap_or(false)
-                {
-                    any_external_online = true;
-                }
+                    .unwrap_or(false) =>
+            {
+                any_external_online = true;
             }
             _ => {}
         }
@@ -613,6 +617,59 @@ enum ProbeSlot {
     Unavailable,
 }
 
+#[derive(Clone, Debug)]
+struct ScreenSaverInhibit {
+    sender: Option<String>,
+    _application: String,
+    _reason: String,
+}
+
+#[derive(Default)]
+struct ScreenSaverInhibitTable {
+    next_cookie: u32,
+    entries: HashMap<u32, ScreenSaverInhibit>,
+}
+
+impl ScreenSaverInhibitTable {
+    const MAX_ENTRIES: usize = 256;
+
+    fn add(&mut self, sender: Option<String>, application: String, reason: String) -> u32 {
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some(&oldest) = self.entries.keys().min() {
+                self.entries.remove(&oldest);
+            }
+        }
+        loop {
+            self.next_cookie = self.next_cookie.wrapping_add(1);
+            if self.next_cookie != 0 && !self.entries.contains_key(&self.next_cookie) {
+                let cookie = self.next_cookie;
+                self.entries.insert(
+                    cookie,
+                    ScreenSaverInhibit {
+                        sender,
+                        _application: application,
+                        _reason: reason,
+                    },
+                );
+                return cookie;
+            }
+        }
+    }
+
+    fn remove(&mut self, cookie: u32, caller_sender: Option<&str>) -> bool {
+        let Some(entry) = self.entries.get(&cookie) else {
+            return false;
+        };
+        if let (Some(owner), Some(caller)) = (entry.sender.as_deref(), caller_sender) {
+            if owner != caller {
+                return false;
+            }
+        }
+        self.entries.remove(&cookie);
+        true
+    }
+}
+
 struct LockCoordinator {
     started: Instant,
     session_path: Mutex<Option<String>>,
@@ -623,6 +680,8 @@ struct LockCoordinator {
     sleep_missed: AtomicBool,
     lock_triggers: AtomicU64,
     unlock_triggers: AtomicU64,
+    locked_since: Mutex<Option<Instant>>,
+    screensaver_inhibits: Mutex<ScreenSaverInhibitTable>,
     last_reason: Mutex<String>,
     last_error: Mutex<Option<String>>,
 }
@@ -639,6 +698,8 @@ impl LockCoordinator {
             sleep_missed: AtomicBool::new(false),
             lock_triggers: AtomicU64::new(0),
             unlock_triggers: AtomicU64::new(0),
+            locked_since: Mutex::new(None),
+            screensaver_inhibits: Mutex::new(ScreenSaverInhibitTable::default()),
             last_reason: Mutex::new(String::new()),
             last_error: Mutex::new(None),
         }
@@ -732,6 +793,12 @@ impl LockCoordinator {
 
     fn trigger_lock(&self, reason: &str, must: bool) -> bool {
         self.lock_triggers.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut since = self.locked_since.lock().unwrap_or_else(|e| e.into_inner());
+            if since.is_none() {
+                *since = Some(Instant::now());
+            }
+        }
         *self
             .last_reason
             .lock()
@@ -789,6 +856,7 @@ impl LockCoordinator {
 
     fn trigger_unlock(&self, reason: &str) {
         self.unlock_triggers.fetch_add(1, Ordering::Relaxed);
+        *self.locked_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(pid) = ipc::lock_pid(&format!("{APP}-locker")) {
             // SAFETY: Sending SIGUSR2 to our own locker runner process.
             unsafe {
@@ -799,6 +867,65 @@ impl LockCoordinator {
         patch.insert("last_unlock".into(), json!(format_local_datetime()));
         patch.insert("last_unlock_by".into(), json!(reason));
         write_state_patch(patch);
+    }
+
+    fn active_lock_seconds(&self) -> u32 {
+        if !self.lock_verified() {
+            *self.locked_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return 0;
+        }
+        self.locked_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed().as_secs().min(u32::MAX as u64) as u32)
+            .unwrap_or(0)
+    }
+
+    fn has_active_screensaver_inhibitor(&self, session_bus: Option<&Connection>) -> bool {
+        let senders_to_check: Vec<(u32, String)> = {
+            let tbl = self
+                .screensaver_inhibits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tbl.entries.is_empty() {
+                return false;
+            }
+            tbl.entries
+                .iter()
+                .filter_map(|(&cookie, e)| e.sender.clone().map(|s| (cookie, s)))
+                .collect()
+        };
+        if let Some(bus) = session_bus {
+            let mut dead_cookies = Vec::new();
+            for (cookie, sender) in senders_to_check {
+                if let Ok(rep) = bus.call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "NameHasOwner",
+                    &(sender,),
+                ) {
+                    if let Ok(false) = rep.body().deserialize::<bool>() {
+                        dead_cookies.push(cookie);
+                    }
+                }
+            }
+            if !dead_cookies.is_empty() {
+                let mut tbl = self
+                    .screensaver_inhibits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for c in dead_cookies {
+                    tbl.entries.remove(&c);
+                }
+            }
+        }
+        !self
+            .screensaver_inhibits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .is_empty()
     }
 
     fn take_sleep_inhibitor(&self, bus: &Connection) {
@@ -881,11 +1008,13 @@ impl LockCoordinator {
         );
         self.record_error(&msg);
         if !in_hidden_test() {
+            nfua_common_rs::i18n::reload_active_locale();
+            let title = nfua_common_rs::i18n::tr("Lock screen");
             let _ = send_notification(
-                "Lock screen",
+                title,
                 "system-lock-screen",
-                "Lock screen",
-                "The PC went to sleep NOT locked: another program held the keyboard or mouse. It locks as soon as it can.",
+                title,
+                nfua_common_rs::i18n::tr("The PC went to sleep NOT locked: another program held the keyboard or mouse. It locks as soon as it can."),
                 true,
                 &[],
                 Some(APP),
@@ -952,6 +1081,15 @@ impl LockCoordinator {
         );
         m.insert("lock_before_sleep".into(), json!(wakeup_password_enabled()));
         m.insert(
+            "screensaver_inhibitors".into(),
+            json!(self
+                .screensaver_inhibits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len()),
+        );
+        m.insert(
             "lock_before_sleep_from".into(),
             json!(power_config_path().to_string_lossy()),
         );
@@ -976,11 +1114,108 @@ impl LockScreenIface {
     }
 }
 
+struct ScreenSaverIface {
+    coord: Arc<LockCoordinator>,
+}
+
+#[interface(name = "org.freedesktop.ScreenSaver")]
+impl ScreenSaverIface {
+    #[zbus(name = "Lock")]
+    fn lock(&self) {
+        let _ = self.coord.trigger_lock("screensaver Lock", false);
+    }
+
+    #[zbus(name = "GetActive")]
+    fn get_active(&self) -> bool {
+        self.coord.lock_verified()
+    }
+
+    #[zbus(name = "GetActiveTime")]
+    fn get_active_time(&self) -> u32 {
+        self.coord.active_lock_seconds()
+    }
+
+    #[zbus(name = "SetActive")]
+    fn set_active(&self, state: bool) -> bool {
+        if state {
+            self.coord.trigger_lock("screensaver SetActive", false)
+        } else {
+            // Fail-closed: ScreenSaver SetActive(false) must never unlock an active lock.
+            false
+        }
+    }
+
+    #[zbus(name = "SimulateUserActivity")]
+    fn simulate_user_activity(&self) {}
+
+    #[zbus(name = "Inhibit")]
+    fn inhibit(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        application_name: String,
+        reason_for_inhibit: String,
+    ) -> u32 {
+        let sender = hdr.sender().map(|s| s.as_str().to_string());
+        self.coord
+            .screensaver_inhibits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(sender, application_name, reason_for_inhibit)
+    }
+
+    #[zbus(name = "UnInhibit")]
+    fn un_inhibit(&self, #[zbus(header)] hdr: zbus::message::Header<'_>, cookie: u32) {
+        let sender = hdr.sender().map(|s| s.as_str());
+        let _ = self
+            .coord
+            .screensaver_inhibits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cookie, sender);
+    }
+}
+
 fn is_our_session_signal(expected_path: Option<&str>, sig_path: &str) -> bool {
     match expected_path {
         Some(exp) if !exp.is_empty() => exp == sig_path,
         _ => false, // Fail-closed: never accept Session.Unlock without a known session path!
     }
+}
+
+/// Fail-closed validation of `org.freedesktop.login1` D-Bus signals:
+/// - Must have a resolved unique owner for `org.freedesktop.login1`
+/// - Signal `sender` must match that exact unique bus owner
+/// - When `expected_session` is `Some` (for `Session.Lock`/`Session.Unlock`), the
+///   session path must be non-empty and match `sig_path` verbatim.
+fn is_trusted_logind_signal(
+    expected_owner: Option<&str>,
+    msg_sender: Option<&str>,
+    expected_session: Option<&str>,
+    sig_path: Option<&str>,
+) -> bool {
+    let Some(owner) = expected_owner.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if msg_sender != Some(owner) {
+        return false;
+    }
+    match expected_session {
+        Some(exp) => is_our_session_signal(Some(exp), sig_path.unwrap_or("")),
+        None => true,
+    }
+}
+
+fn query_name_owner(bus: &Connection, name: &str) -> Option<String> {
+    bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetNameOwner",
+        &(name,),
+    )
+    .ok()
+    .and_then(|m| m.body().deserialize::<String>().ok())
+    .filter(|s| !s.is_empty())
 }
 
 fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
@@ -1045,36 +1280,49 @@ fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
     let b_ret = bus.clone();
     // Subscribe to Session.Lock, Session.Unlock, Manager.PrepareForSleep, and NameOwnerChanged
     let b_listen = bus;
-    // Only these four signals: a bare `type='signal'` rule would wake the daemon for every
-    // broadcast on the system bus. Session Lock/Unlock stay filtered to OUR path below too.
+    // Pin logind signals to `.sender("org.freedesktop.login1")` AND verify the unique bus owner
+    // in-process so no peer on the system bus can forge Session.Unlock or PrepareForSleep.
+    const LOGIND_DEST: &str = "org.freedesktop.login1";
     const SESSION_IFACE: &str = "org.freedesktop.login1.Session";
     let our_path = session_path.as_ref().map(|p| p.to_string());
     let rules = vec![
-        name_owner_rule("org.freedesktop.login1"),
-        signal_rule(None, SESSION_IFACE, "Lock", our_path.as_deref(), None),
-        signal_rule(None, SESSION_IFACE, "Unlock", our_path.as_deref(), None),
-        signal_rule(None, "org.freedesktop.login1.Manager", "PrepareForSleep", None, None),
+        name_owner_rule(LOGIND_DEST),
+        signal_rule(Some(LOGIND_DEST), SESSION_IFACE, "Lock", our_path.as_deref(), None),
+        signal_rule(Some(LOGIND_DEST), SESSION_IFACE, "Unlock", our_path.as_deref(), None),
+        signal_rule(Some(LOGIND_DEST), "org.freedesktop.login1.Manager", "PrepareForSleep", None, None),
     ];
     let Some(signals) = spawn_signal_fanin(&b_listen, rules, "nfua-lockscreend") else {
         coord.record_error("logind signal subscription failed");
         return Some(b_ret);
     };
+    let mut login1_owner = query_name_owner(&b_listen, LOGIND_DEST);
     thread::spawn(move || {
         for msg in signals {
             let hdr = msg.header();
             let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
             let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
             let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+            let sender = hdr.sender().map(|s| s.as_str());
 
             match (iface, member) {
                 ("org.freedesktop.DBus", "NameOwnerChanged") => {
+                    if sender != Some("org.freedesktop.DBus") {
+                        continue;
+                    }
                     if let Ok((name, _old, new_owner)) =
                         msg.body().deserialize::<(String, String, String)>()
                     {
-                        if name == "org.freedesktop.login1" && !new_owner.is_empty() {
-                            coord.release_sleep_inhibitor();
-                            if !coord.sleeping.load(Ordering::SeqCst) {
-                                coord.take_sleep_inhibitor(&b_listen);
+                        if name == LOGIND_DEST {
+                            login1_owner = if new_owner.is_empty() {
+                                None
+                            } else {
+                                Some(new_owner.clone())
+                            };
+                            if !new_owner.is_empty() {
+                                coord.release_sleep_inhibitor();
+                                if !coord.sleeping.load(Ordering::SeqCst) {
+                                    coord.take_sleep_inhibitor(&b_listen);
+                                }
                             }
                         }
                     }
@@ -1085,7 +1333,12 @@ fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    if is_our_session_signal(expected.as_deref(), path) {
+                    if is_trusted_logind_signal(
+                        login1_owner.as_deref(),
+                        sender,
+                        Some(expected.as_deref().unwrap_or("")),
+                        Some(path),
+                    ) {
                         coord.trigger_lock("logind Lock", false);
                     }
                 }
@@ -1095,11 +1348,18 @@ fn spawn_logind_listener(coord: Arc<LockCoordinator>) -> Option<Connection> {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    if is_our_session_signal(expected.as_deref(), path) {
+                    if is_trusted_logind_signal(
+                        login1_owner.as_deref(),
+                        sender,
+                        Some(expected.as_deref().unwrap_or("")),
+                        Some(path),
+                    ) {
                         coord.trigger_unlock("logind Unlock");
                     }
                 }
-                ("org.freedesktop.login1.Manager", "PrepareForSleep") => {
+                ("org.freedesktop.login1.Manager", "PrepareForSleep")
+                    if is_trusted_logind_signal(login1_owner.as_deref(), sender, None, None) =>
+                {
                     if let Ok(going) = msg.body().deserialize::<bool>() {
                         coord.handle_prepare_sleep(going, &b_listen);
                     }
@@ -1144,8 +1404,8 @@ fn run_daemon() -> i32 {
         coord.trigger_lock("was-locked on startup", true);
     }
 
-    // Export `io.github.nfuaos.LockScreen` on session bus if reachable
-    let _session_dbus = ConnBuilder::session()
+    // Export `io.github.nfuaos.LockScreen` + `org.freedesktop.ScreenSaver` on session bus if reachable
+    let _session_dbus = crate::session_bus_builder()
         .and_then(|b| b.name(DBUS_NAME))
         .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
@@ -1156,8 +1416,28 @@ fn run_daemon() -> i32 {
                 },
             )
         })
+        .and_then(|b| {
+            b.serve_at(
+                SCREENSAVER_DBUS_PATH,
+                ScreenSaverIface {
+                    coord: Arc::clone(&coord),
+                },
+            )
+        })
+        .and_then(|b| {
+            b.serve_at(
+                SCREENSAVER_ALT_PATH,
+                ScreenSaverIface {
+                    coord: Arc::clone(&coord),
+                },
+            )
+        })
         .and_then(|b| b.build())
-        .ok();
+        .ok()
+        .inspect(|conn| {
+            let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+            let _ = conn.request_name_with_flags(SCREENSAVER_DBUS_NAME, flags);
+        });
 
     let logind_bus = spawn_logind_listener(Arc::clone(&coord));
 
@@ -1298,7 +1578,8 @@ fn run_daemon() -> i32 {
                 && probe.idle_ms() >= (fresh_idle_mins as u64) * idle_unit_ms
             {
                 let xset_suppressed = !fresh_pinned && xset_suppresses_idle_lock(&power_cfg_path);
-                if !xset_suppressed {
+                let ss_inhibited = coord.has_active_screensaver_inhibitor(_session_dbus.as_ref());
+                if !xset_suppressed && !ss_inhibited {
                     coord.trigger_lock(&format!("idle {fresh_idle_mins} min"), true);
                 }
             }
@@ -1311,7 +1592,8 @@ fn run_daemon() -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -1369,6 +1651,7 @@ fn __nfua_orig_main() {
                         )),
                     );
                     m.insert("lock_before_sleep".into(), json!(wakeup_password_enabled()));
+                    m.insert("screensaver_inhibitors".into(), json!(0));
                     m.insert(
                         "lock_before_sleep_from".into(),
                         json!(power_config_path().to_string_lossy()),
@@ -1624,6 +1907,29 @@ DPMS (Display Power Management Signaling):
     }
 
     #[test]
+    fn test_idle_poll_timeout_never_sub_second_when_idle() {
+        const MIN: u64 = 60_000;
+        // Never auto-lock (pinned 0): block forever for every observed idle time.
+        for idle_now in [0, 499, 30 * MIN, u64::MAX] {
+            assert_eq!(idle_poll_timeout_ms(0, MIN, Some(idle_now), true, false, 15_000), -1);
+        }
+        // Lock in 10 min, user active a moment ago: one wakeup at the deadline, not every 500 ms.
+        let t = idle_poll_timeout_ms(10, MIN, Some(500), true, false, 15_000);
+        assert_eq!(t as u64, 10 * MIN - 500 + 50);
+        // Every reachable state sleeps at least ~1 s unless the deadline is truly that close.
+        for (mins, idle_now, pinned, retry) in [
+            (10, 0, true, false),
+            (10, 0, false, false),
+            (0, 0, false, false),
+            (10, 10 * MIN, true, false),
+            (10, 0, true, true),
+        ] {
+            let t = idle_poll_timeout_ms(mins, MIN, Some(idle_now), pinned, retry, 15_000);
+            assert!(t == -1 || t >= 1_000, "{mins} {idle_now} {pinned} {retry} -> {t}");
+        }
+    }
+
+    #[test]
     fn test_power_timeout_parsing_malformed() {
         assert_eq!(parse_power_timeout(&json!(-3)), Some(0));
         assert_eq!(parse_power_timeout(&json!(99_999)), Some(1440));
@@ -1640,5 +1946,43 @@ DPMS (Display Power Management Signaling):
         assert!(!power_suppresses_idle_lock(&p, Some("balanced"), false));
         assert!(!parse_xset_q_suppresses_idle(""));
         assert!(!parse_xset_q_suppresses_idle("\u{0}\u{1}garbage\n  timeout:\n"));
+    }
+
+    #[test]
+    fn test_trusted_logind_signal_and_max_performance_plan_and_screensaver_table() {
+        // Fake / missing / mismatched logind sender MUST be rejected (HIGH F1 guard).
+        let sp = "/org/freedesktop/login1/session/_1";
+        assert!(!is_trusted_logind_signal(None, Some(":1.5"), Some(sp), Some(sp)));
+        assert!(!is_trusted_logind_signal(Some(""), Some(":1.5"), Some(sp), Some(sp)));
+        assert!(!is_trusted_logind_signal(Some(":1.5"), Some(":1.99"), Some(sp), Some(sp)));
+        assert!(!is_trusted_logind_signal(Some(":1.5"), None, Some(sp), Some(sp)));
+        assert!(!is_trusted_logind_signal(
+            Some(":1.5"),
+            Some(":1.5"),
+            Some(sp),
+            Some("/org/freedesktop/login1/session/_2")
+        ));
+        assert!(!is_trusted_logind_signal(Some(":1.5"), Some(":1.5"), Some(""), Some(sp)));
+        assert!(is_trusted_logind_signal(Some(":1.5"), Some(":1.5"), Some(sp), Some(sp)));
+        // Manager.PrepareForSleep has expected_session = None, still requires matching owner
+        assert!(!is_trusted_logind_signal(Some(":1.5"), Some(":1.99"), None, None));
+        assert!(is_trusted_logind_signal(Some(":1.5"), Some(":1.5"), None, None));
+
+        // max-performance normalizes distinctly and shares AC (0, 0) Never defaults
+        assert_eq!(normalize_power_plan("max-performance"), Some("max-performance"));
+        assert_eq!(normalize_power_plan("  Max  "), Some("max-performance"));
+        assert_eq!(plan_timeout_defaults("max-performance"), (0, 0, 30, 60));
+        let p = Map::new();
+        assert!(power_suppresses_idle_lock(&p, Some("max-performance"), false));
+        assert!(!power_suppresses_idle_lock(&p, Some("max-performance"), true));
+
+        // ScreenSaver inhibit table enforces caller identity when removing cookies
+        let mut tbl = ScreenSaverInhibitTable::default();
+        let c1 = tbl.add(Some(":1.10".into()), "chromium".into(), "video".into());
+        assert_ne!(c1, 0);
+        assert!(!tbl.remove(c1, Some(":1.99")), "foreign caller must not clear another app's inhibit");
+        assert_eq!(tbl.entries.len(), 1);
+        assert!(tbl.remove(c1, Some(":1.10")));
+        assert!(tbl.entries.is_empty());
     }
 }

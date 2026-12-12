@@ -1,6 +1,6 @@
 //! Live X11 XTest interaction & contract integration tests for `nfua-run-rs`.
 //!
-//! Strictly isolated on private `Xvfb :231..:234` (NEVER touches `:0`..`:99` or live configs),
+//! Strictly isolated on private `Xvfb :231..:237` (NEVER touches `:0`..`:99` or live configs),
 //! with RAII `Drop` cleanup of every spawned Xvfb and child process.
 
 use std::fs;
@@ -36,7 +36,7 @@ impl XvfbGuard {
     fn start() -> Self {
         loop {
             let d = NEXT_DISPLAY.fetch_add(1, Ordering::SeqCst);
-            if d > 234 {
+            if d > 237 {
                 break;
             }
             if Path::new(&format!("/tmp/.X{d}-lock")).exists()
@@ -174,7 +174,8 @@ impl TempEnv {
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_RUN_DRYRUN", "1")
-            .env("NFUA_RUN_NO_PORTAL", "1");
+            .env("NFUA_RUN_NO_PORTAL", "1")
+            .env("NFUA_RUN_TEST", "1");
         if let Some(d) = disp {
             c.env("DISPLAY", d);
         } else {
@@ -571,4 +572,101 @@ fn test_live_manual_qa_regressions() {
     let st = state(&sock);
     assert_eq!(st["error_open"], json!(false), "{st}");
     let _ = ask_sock(&sock, "QUIT");
+}
+
+fn xtest_ctrl_key(conn: &RustConnection, keysym: u32) {
+    let (ctrl_kc, _) = keysym_to_keycode(conn, 0xffe3); // Control_L
+    let (kc, _) = keysym_to_keycode(conn, keysym);
+    conn.xtest_fake_input(2, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(2, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(3, kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.xtest_fake_input(3, ctrl_kc, 0, x11rb::NONE, 0, 0, 0).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+#[test]
+fn test_live_fuzzy_dropdown_tab_and_ctrl_enter_admin_dry_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let xvfb = XvfbGuard::start();
+    let env = TempEnv::new("admin");
+    fs::write(
+        env.cfg.join("nfua/run/history.json"),
+        json!({"items": ["notepad"]}).to_string(),
+    )
+    .unwrap();
+    let bin = env.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("zqtoolx");
+    fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = env.root.join("launch.jsonl");
+    let sock = env.rt.join("run-admin.sock");
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let ch = env
+        .cmd(Some(&xvfb.disp))
+        .env("PATH", format!("{}:{sys_path}", bin.display()))
+        .env("NFUA_RUN_DRYRUN", &log)
+        .args(["--standalone", "--dry-run", "--test-sock", sock.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(ch));
+    wait_sock(&sock);
+    let (conn, _screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
+
+    // Typing opens the live fuzzy dropdown (PATH indexed lazily on this first keystroke).
+    xtest_type_ascii(&conn, "zqto");
+    std::thread::sleep(Duration::from_millis(120));
+    let st = state(&sock);
+    assert_eq!(st["suggest_open"], json!(true), "{st}");
+
+    // Tab completes the top suggestion and closes the dropdown.
+    xtest_key(&conn, 0xff09);
+    std::thread::sleep(Duration::from_millis(60));
+    let st = state(&sock);
+    assert_eq!(st["text"], json!("zqtoolx"), "{st}");
+    assert_eq!(st["suggest_open"], json!(false), "{st}");
+
+    // Ctrl+Enter runs it elevated: the dry-run log records a pkexec argv, nothing is spawned.
+    xtest_ctrl_key(&conn, 0xff0d);
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl && guard.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = guard.0.as_mut().unwrap().try_wait().unwrap();
+    assert!(status.is_some_and(|s| s.success()), "Run box should close after Ctrl+Enter");
+    guard.0 = None;
+    let line = fs::read_to_string(&log).expect("dry-run launch log");
+    let rec: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(rec["argv"].clone()).unwrap();
+    assert_eq!(argv[0], "pkexec", "{argv:?}");
+    assert!(argv.iter().any(|a| a.ends_with("zqtoolx")), "{argv:?}");
+    // Verify SHOT & SET_TEXT are rejected when NFUA_RUN_TEST is NOT enabled
+    let sock_prod = env.rt.join("run-prod-mode.sock");
+    let ch_prod = Command::new("prlimit")
+        .arg("--core=1:1")
+        .arg(bin_path())
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", &env.cfg)
+        .env("XDG_DATA_HOME", env.home.join(".local/share"))
+        .env("XDG_CACHE_HOME", &env.cache)
+        .env("XDG_RUNTIME_DIR", &env.rt)
+        .env("NFUA_RUN_DRYRUN", "1")
+        .env("NFUA_RUN_NO_PORTAL", "1")
+        .env_remove("NFUA_RUN_TEST")
+        .env("DISPLAY", &xvfb.disp)
+        .args(["--standalone", "--dry-run", "--test-sock", sock_prod.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard_prod = ChildGuard(Some(ch_prod));
+    wait_sock(&sock_prod);
+    let shot_attempt = env.root.join("blocked-shot.png");
+    assert_eq!(ask_sock(&sock_prod, &format!("SHOT {}", shot_attempt.display())).unwrap(), "ERR test mode only");
+    assert_eq!(ask_sock(&sock_prod, "SET_TEXT blocked").unwrap(), "ERR test mode only");
+    assert!(!shot_attempt.exists());
+    let _ = ask_sock(&sock_prod, "QUIT");
 }

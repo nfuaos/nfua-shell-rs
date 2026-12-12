@@ -9,13 +9,8 @@ use crate::schedule;
 use crate::settings::{self, SCHEDULE_KEYS};
 
 pub fn write_many(raw_vals: &Map<String, Value>) -> Result<(), String> {
+    safety::require()?;
     let mut vals = raw_vals.clone();
-    let needs_gate = vals
-        .keys()
-        .any(|k| SCHEDULE_KEYS.contains(&k.as_str()) || k == "target" || k == "kind");
-    if needs_gate {
-        safety::require()?;
-    }
 
     if let Some(tval) = vals.remove("target") {
         let tstr = tval

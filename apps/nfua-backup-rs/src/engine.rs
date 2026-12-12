@@ -9,11 +9,30 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::paths;
 use serde_json::{json, Map, Value};
+
+static PLAN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A destination path for planning that does not exist (and is never created).
+fn absent_plan_root() -> PathBuf {
+    let parent = paths::runtime_dir().join("backup");
+    loop {
+        let seq = PLAN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(
+            "plan-{}-{}-{seq}",
+            std::process::id(),
+            (now_unix() * 1000.0) as u64
+        ));
+        if fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+    }
+}
 
 use crate::conditions::which;
 use crate::drives;
@@ -21,6 +40,9 @@ use crate::fmt_util::{format_stamp, is_version_name, now_unix, parse_stamp, Loca
 use crate::safety;
 use crate::settings::{self, BackupSettings, BackupSource, FOLDER, VERSION};
 
+/// rsync exit codes that still produce a usable version. Only `0` means every file was
+/// copied; `23` (some files could not be transferred) and `24` (files vanished while copying)
+/// give a partial version.
 pub const OK_CODES: &[i32] = &[0, 23, 24];
 
 pub fn rsync_bin() -> Option<PathBuf> {
@@ -28,6 +50,107 @@ pub fn rsync_bin() -> Option<PathBuf> {
         return Some(PathBuf::from(v));
     }
     which("rsync")
+}
+
+/// True when this rsync has `--fsync` (asked once per binary through `rsync --help`).
+pub fn rsync_supports_fsync(bin: &Path) -> bool {
+    static CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some(v) = guard.as_ref().and_then(|m| m.get(bin)) {
+            return *v;
+        }
+    }
+    let found = Command::new(bin)
+        .arg("--help")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim_start().starts_with("--fsync"))
+        })
+        .unwrap_or(false);
+    if let Ok(mut guard) = CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(bin.to_path_buf(), found);
+    }
+    found
+}
+
+/// True when a folder version finished with every file copied. Versions written before this
+/// flag existed count as complete only when their status is `ok`.
+pub fn is_complete(manifest: &Map<String, Value>) -> bool {
+    match manifest.get("complete").and_then(Value::as_bool) {
+        Some(c) => c,
+        None => manifest.get("status").and_then(Value::as_str) == Some("ok"),
+    }
+}
+
+fn open_for_sync(path: &Path, dir: bool) -> io::Result<fs::File> {
+    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if dir {
+        flags |= libc::O_DIRECTORY;
+    }
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+fn fsync_file(f: &fs::File) -> io::Result<()> {
+    match f.sync_all() {
+        // Some file systems cannot sync directories; their data is covered by `syncfs`.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EROFS)) => Ok(()),
+        other => other,
+    }
+}
+
+/// `fsync` one directory (its entries reach the disk).
+pub fn sync_dir(path: &Path) -> io::Result<()> {
+    fsync_file(&open_for_sync(path, true)?)
+}
+
+fn syncfs_at(path: &Path) -> io::Result<()> {
+    let f = open_for_sync(path, true)?;
+    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Flush a finished version to the drive: the whole file system first, then every directory
+/// (and every file too when rsync could not `--fsync` them itself).
+fn flush_tree(root: &Path, files_too: bool) -> io::Result<()> {
+    syncfs_at(root)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            // Folders copied without read permission were flushed by `syncfs` above.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in rd {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if files_too && ft.is_file() {
+                match open_for_sync(&entry.path(), false) {
+                    Ok(f) => fsync_file(&f)?,
+                    // Unreadable copies (mode 000) were flushed by `syncfs` above.
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        match open_for_sync(&dir, true) {
+            Ok(f) => fsync_file(&f)?,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub fn rsync_version() -> Option<String> {
@@ -97,9 +220,21 @@ pub struct SnapshotEntry {
 }
 
 pub fn read_manifest(snap: &Path) -> Map<String, Value> {
-    let Ok(bytes) = fs::read(snap.join("manifest.json")) else {
+    let mp = snap.join("manifest.json");
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&mp)
+    else {
         return Map::new();
     };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024) {
+        return Map::new();
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return Map::new();
+    }
     serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| v.as_object().cloned())
@@ -145,6 +280,48 @@ pub fn find(sdir: &Path, name: &str) -> Option<SnapshotEntry> {
     snaps.into_iter().find(|s| s.name.starts_with(&norm))
 }
 
+/// Retention for a backup set: the keep rules count complete versions only, so partial ones
+/// can never push a complete version out. The newest complete version is always kept. Partial
+/// versions newer than it are kept too (they hold the latest copies that could be read);
+/// partial versions older than it are dropped, because a later complete version replaces them.
+/// With no complete version at all, nothing is deleted.
+pub fn retention_plan(
+    snaps: &[SnapshotEntry],
+    keep_last: i64,
+    keep_daily: i64,
+    keep_weekly: i64,
+    keep_monthly: i64,
+    now_opt: Option<f64>,
+) -> (Vec<String>, Vec<String>) {
+    let (complete, partial): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = snaps
+        .iter()
+        .cloned()
+        .partition(|s| is_complete(&s.manifest));
+    let Some(newest_complete) = complete.iter().map(|s| s.name.clone()).max() else {
+        let mut all: Vec<String> = snaps.iter().map(|s| s.name.clone()).collect();
+        all.sort_by(|a, b| b.cmp(a));
+        return (all, Vec::new());
+    };
+    let (mut keep, mut del) = prune_plan(
+        &complete,
+        keep_last,
+        keep_daily,
+        keep_weekly,
+        keep_monthly,
+        now_opt,
+    );
+    for p in partial {
+        if p.name > newest_complete {
+            keep.push(p.name);
+        } else {
+            del.push(p.name);
+        }
+    }
+    keep.sort_by(|a, b| b.cmp(a));
+    del.sort_by(|a, b| b.cmp(a));
+    (keep, del)
+}
+
 /// Compute `(keep_names, delete_names)` according to keep rules; newest version is always kept.
 pub fn prune_plan(
     snaps: &[SnapshotEntry],
@@ -162,7 +339,8 @@ pub fn prune_plan(
     for s in sorted.iter().take(last_n) {
         kept.insert(s.name.clone());
     }
-    let rules: [(i64, f64, fn(LocalTm) -> String); 3] = [
+    type RuleSpec = (i64, f64, fn(LocalTm) -> String);
+    let rules: [RuleSpec; 3] = [
         (keep_daily, 1.0, |tm| {
             format!("{:04}-{:02}-{:02}", tm.year, tm.month, tm.day)
         }),
@@ -361,7 +539,7 @@ fn parse_stat_num(text: &str, label: &str) -> u64 {
     let prefix = format!("{label}:");
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(&prefix) {
-            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let tok = rest.split_whitespace().next().unwrap_or("");
             let clean: String = tok
                 .split('.')
                 .next()
@@ -404,7 +582,7 @@ fn parse_progress2(line: &str) -> Option<(u32, String, String)> {
     Some((pct, parts[2].to_string(), eta.to_string()))
 }
 
-/// Dry run of rsync to count files and bytes; writes only to a temporary folder.
+/// Dry run of rsync to count files and bytes; writes nothing at all.
 pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<String, Value> {
     let src_all = settings::sources(s, None);
     let src = settings::present_sources(&src_all, None);
@@ -448,32 +626,25 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
         return out;
     }
 
-    let tmp_root = env::temp_dir().join(format!(
-        "nfua-backup-plan-{}-{}",
-        std::process::id(),
-        (now_unix() * 1000.0) as u64
-    ));
-    if fs::create_dir_all(&tmp_root).is_err() {
-        out.insert("error".into(), json!("could not create temporary folder"));
-        return out;
-    }
-    let exf = tmp_root.join("excludes");
-    let _ = fs::write(&exf, format!("{}\n", ex.join("\n")));
+    // Write-free: `rsync --dry-run` never creates its destination, so the plan points at a
+    // folder that does not exist, and the exclude list goes in on standard input. Planning
+    // therefore works the same in read-only mode and leaves nothing behind.
+    let absent_root = absent_plan_root();
 
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
     let mut total_files_new = 0u64;
     let mut total_bytes_new = 0u64;
     let mut group_map = Map::new();
+    let ex_text = format!("{}\n", ex.join("\n"));
 
     for (g, srcs) in groups(&src) {
-        let dest = tmp_root.join("dest").join(g);
-        let _ = fs::create_dir_all(&dest);
+        let dest = absent_root.join(g);
         let mut cmd = Command::new(&b);
         cmd.args(base_args(true))
             .arg("--dry-run")
             .arg("--stats")
-            .arg(format!("--exclude-from={}", exf.display()));
+            .arg("--exclude-from=-");
         if let Some(lat) = latest {
             let lg = lat.join(g);
             if lg.is_dir() {
@@ -482,8 +653,24 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
         }
         cmd.args(&srcs)
             .arg(format!("{}/", dest.display()))
-            .env("LC_ALL", "C");
-        if let Ok(r) = cmd.output() {
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let feeder = child.stdin.take().map(|mut stdin| {
+            let data = ex_text.clone();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(data.as_bytes());
+            })
+        });
+        let res = child.wait_with_output();
+        if let Some(h) = feeder {
+            let _ = h.join();
+        }
+        if let Ok(r) = res {
             let stdout = String::from_utf8_lossy(&r.stdout);
             let st = parse_stats(&stdout);
             let rc = r.status.code().unwrap_or(-1);
@@ -503,7 +690,6 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
             total_bytes_new += st.bytes_new;
         }
     }
-    let _ = rmtree(&tmp_root);
     if latest.is_none() {
         total_bytes_new = total_bytes;
     }
@@ -516,7 +702,15 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
 }
 
 fn chmod_private(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        unsafe {
+            libc::fchmod(f.as_raw_fd(), mode as libc::mode_t);
+        }
+    }
 }
 
 fn write_private_synced(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -524,12 +718,21 @@ fn write_private_synced(path: &Path, content: &[u8]) -> io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination is not a regular file",
+        ));
+    }
     f.write_all(content)?;
     f.flush()?;
     f.sync_all()?;
-    chmod_private(path, 0o600);
+    unsafe {
+        libc::fchmod(f.as_raw_fd(), 0o600);
+    }
     Ok(())
 }
 
@@ -570,7 +773,19 @@ pub fn run_backup(
     let sdir = set_dir(target);
     safety::check_write(&sdir)?;
     fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(&sdir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Err(format!("backup folder is not a real directory: {}", sdir.display()));
+    }
     chmod_private(&sdir, 0o700);
+    // Mark `NFUA Backup` root and this backup set with `.noindex` so search indexers skip backups.
+    let backup_root = target.join(FOLDER);
+    if backup_root.is_dir() && safety::check_write(&backup_root.join(".noindex")).is_ok() {
+        let _ = write_private_synced(&backup_root.join(".noindex"), b"");
+    }
+    let _ = write_private_synced(&sdir.join(".noindex"), b"");
     sweep(&sdir)?;
 
     let linked = drives::links_work(&sdir);
@@ -597,6 +812,8 @@ pub fn run_backup(
     safety::check_write(&part)?;
     fs::create_dir_all(&part).map_err(|e| e.to_string())?;
     chmod_private(&part, 0o700);
+    // Mark each snapshot root with `.noindex` so search indexers never index restored/backup snapshots.
+    let _ = write_private_synced(&part.join(".noindex"), b"");
 
     let exf = part.join(".excludes");
     let ex = exclude_lines(s, target, &src);
@@ -635,6 +852,10 @@ pub fn run_backup(
         lead.push("-n7".into());
     }
 
+    // rsync flushes every file it writes; without `--fsync` the files are flushed one by one
+    // after the copy instead (see `flush_tree`).
+    let rsync_fsyncs = rsync_supports_fsync(&b);
+
     let mut done_pct = 0.0f64;
     let mut stats = RsyncStats::default();
     let mut errors: Vec<String> = Vec::new();
@@ -653,6 +874,9 @@ pub fn run_backup(
             }
             full_argv.push("--info=progress2".into());
             full_argv.push("--stats".into());
+            if rsync_fsyncs {
+                full_argv.push("--fsync".into());
+            }
             full_argv.push(format!("--exclude-from={}", exf.display()));
             if let Some(ref lat) = latest {
                 let lg = lat.join(g);
@@ -706,11 +930,16 @@ pub fn run_backup(
     }
 
     let _ = fs::remove_file(&exf);
-    let status_str = if rc_all != 0 || !errors.is_empty() {
-        "warnings"
-    } else {
-        "ok"
-    };
+    // Complete only when rsync copied every file (exit 0, nothing reported). A partial
+    // version (exit 23/24 or any error line) is kept but never counts for retention.
+    let complete = rc_all == 0 && errors.is_empty();
+    let status_str = if complete { "ok" } else { "warnings" };
+
+    // Everything must be on the drive before the version is published or anything is pruned.
+    if let Err(e) = flush_tree(&part, !rsync_fsyncs) {
+        let _ = rmtree(&part);
+        return Err(format!("could not write the backup to the drive: {e}"));
+    }
     let mut man = Map::new();
     man.insert("format".into(), json!(1));
     man.insert("program".into(), json!("nfua-backup"));
@@ -741,6 +970,7 @@ pub fn run_backup(
         },
     );
     man.insert("status".into(), json!(status_str));
+    man.insert("complete".into(), json!(complete));
     let warn_slice: Vec<String> = errors.iter().take(50).cloned().collect();
     man.insert("warnings".into(), json!(warn_slice));
     man.insert("warning_count".into(), json!(errors.len()));
@@ -757,29 +987,43 @@ pub fn run_backup(
         return Err(e.to_string());
     }
 
+    if let Err(e) = sync_dir(&part) {
+        let _ = rmtree(&part);
+        return Err(format!("could not write the backup to the drive: {e}"));
+    }
+
     let final_dir = sdir.join(&name);
     if let Err(e) = fs::rename(&part, &final_dir) {
         let _ = rmtree(&part);
         return Err(e.to_string());
+    }
+    // The new name must be on the drive before older versions are removed.
+    if let Err(e) = sync_dir(&sdir) {
+        return Err(format!("could not write the backup to the drive: {e}"));
     }
 
     if let Ok(sjson) = serde_json::to_string_pretty(&Value::Object(s.to_map())) {
         let _ = write_private_synced(&sdir.join("settings.json"), sjson.as_bytes());
     }
 
-    let (_, gone) = prune_plan(
-        &snapshots(&sdir),
-        s.keep_last,
-        s.keep_daily,
-        s.keep_weekly,
-        s.keep_monthly,
-        None,
-    );
     let mut pruned = Vec::new();
-    for gname in gone {
-        if delete(&sdir, &gname).is_ok() {
-            pruned.push(gname);
+    if complete {
+        let (_, gone) = retention_plan(
+            &snapshots(&sdir),
+            s.keep_last,
+            s.keep_daily,
+            s.keep_weekly,
+            s.keep_monthly,
+            None,
+        );
+        for gname in gone {
+            if delete(&sdir, &gname).is_ok() {
+                pruned.push(gname);
+            }
         }
+    } else {
+        // Never prune after a partial run: old versions may hold files this run missed.
+        man.insert("prune_skipped".into(), json!(true));
     }
     man.insert("pruned".into(), json!(pruned));
     Ok(man)
@@ -946,4 +1190,126 @@ pub fn snapshot_size(path: &Path) -> (u64, u64) {
         }
     }
     (own, total)
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    fn snap(name: &str, manifest: Value) -> SnapshotEntry {
+        SnapshotEntry {
+            name: name.to_string(),
+            path: PathBuf::new(),
+            time: parse_stamp(name),
+            manifest: manifest.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn done(name: &str) -> SnapshotEntry {
+        snap(name, json!({"status": "ok", "complete": true}))
+    }
+
+    fn partial(name: &str) -> SnapshotEntry {
+        snap(name, json!({"status": "warnings", "complete": false}))
+    }
+
+    #[test]
+    fn completeness_flag_and_older_manifests() {
+        assert!(is_complete(&done("2026-11-01_100000").manifest));
+        assert!(!is_complete(&partial("2026-11-01_100000").manifest));
+        // Written before the flag existed: status decides.
+        assert!(is_complete(&snap("2026-11-01_100000", json!({"status": "ok"})).manifest));
+        assert!(!is_complete(
+            &snap("2026-11-01_100000", json!({"status": "warnings"})).manifest
+        ));
+        // No readable manifest: never counted as complete.
+        assert!(!is_complete(&Map::new()));
+    }
+
+    #[test]
+    fn partial_versions_never_push_out_the_newest_complete_one() {
+        let snaps = vec![
+            partial("2026-11-28_120000"),
+            partial("2026-11-28_110000"),
+            partial("2026-11-28_100000"),
+            done("2026-11-27_100000"),
+            done("2026-11-26_100000"),
+        ];
+        let now = parse_stamp("2026-11-28_120000");
+        let (keep, del) = retention_plan(&snaps, 1, 0, 0, 0, now);
+        assert!(keep.contains(&"2026-11-27_100000".to_string()), "{keep:?}");
+        // Partial versions newer than the newest complete one stay.
+        for p in ["2026-11-28_120000", "2026-11-28_110000", "2026-11-28_100000"] {
+            assert!(keep.contains(&p.to_string()), "{p} must stay: {keep:?}");
+        }
+        assert_eq!(del, vec!["2026-11-26_100000".to_string()]);
+    }
+
+    #[test]
+    fn keep_rules_count_complete_versions_only() {
+        let snaps = vec![
+            partial("2026-11-28_120000"),
+            done("2026-11-28_110000"),
+            partial("2026-11-28_100000"),
+            done("2026-11-27_100000"),
+            done("2026-11-26_100000"),
+            partial("2026-11-25_100000"),
+        ];
+        let (keep, del) = retention_plan(&snaps, 2, 0, 0, 0, parse_stamp("2026-11-28_120000"));
+        assert_eq!(
+            keep,
+            vec![
+                "2026-11-28_120000".to_string(),
+                "2026-11-28_110000".to_string(),
+                "2026-11-27_100000".to_string(),
+            ]
+        );
+        assert_eq!(
+            del,
+            vec![
+                "2026-11-28_100000".to_string(),
+                "2026-11-26_100000".to_string(),
+                "2026-11-25_100000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_deleted_without_a_complete_version() {
+        let snaps = vec![
+            partial("2026-11-28_120000"),
+            partial("2026-11-27_120000"),
+            snap("2026-11-26_120000", json!({})),
+        ];
+        let (keep, del) = retention_plan(&snaps, 1, 0, 0, 0, None);
+        assert_eq!(keep.len(), 3);
+        assert!(del.is_empty());
+    }
+
+    #[test]
+    fn flush_tree_syncs_files_and_directories() {
+        let root = env::temp_dir().join(format!("nfua-backup-flush-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home/a/b")).unwrap();
+        fs::write(root.join("home/a/b/f"), b"data").unwrap();
+        fs::write(root.join("home/a/locked"), b"x").unwrap();
+        fs::set_permissions(root.join("home/a/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir_all(root.join("home/closed/inner")).unwrap();
+        fs::set_permissions(root.join("home/closed"), fs::Permissions::from_mode(0o000)).unwrap();
+        flush_tree(&root, true).expect("flush with files");
+        flush_tree(&root, false).expect("flush directories only");
+        sync_dir(&root).expect("sync dir");
+        fs::set_permissions(root.join("home/a/locked"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(root.join("home/closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fsync_probe_reads_rsync_help() {
+        if let Some(b) = rsync_bin() {
+            // Probing twice answers from the cache the second time.
+            assert_eq!(rsync_supports_fsync(&b), rsync_supports_fsync(&b));
+        }
+        assert!(!rsync_supports_fsync(Path::new("/nonexistent/rsync-standin")));
+    }
 }

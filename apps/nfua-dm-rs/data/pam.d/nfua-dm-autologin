@@ -1,0 +1,16 @@
+# PAM stack for nfua-dm-autologin (same modules and order as the distribution's standard
+# display-manager stack, so keyring unlock and logind registration behave identically).
+auth      required pam_succeed_if.so shell notin /sbin/nologin:/usr/sbin/nologin:/bin/false:/usr/bin/false
+auth      requisite pam_nologin.so
+session      required pam_env.so readenv=1
+session      required pam_env.so readenv=1 envfile=/etc/default/locale
+auth      required pam_succeed_if.so user != root quiet_success
+auth      required pam_permit.so
+@include common-account
+session  [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so close
+session  required        pam_limits.so
+session  required        pam_loginuid.so
+@include common-session
+session [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so open
+password  required pam_deny.so
+@include common-password

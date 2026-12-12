@@ -54,7 +54,7 @@ impl TempRoot {
         std::os::unix::fs::symlink(target, f).unwrap();
     }
     /// A link to a device, absolute but inside the fake root.
-    fn dev_link(&self, p: &str, dev: &str) {
+    pub fn dev_link(&self, p: &str, dev: &str) {
         self.link(p, self.path(&format!("/sys{dev}")).to_str().unwrap());
     }
     pub fn use_mapper_root(&self) {
@@ -94,6 +94,8 @@ pub fn fake_pc(tag: &str) -> TempRoot {
     r.write("/sys/bus/pci/drivers_probe", "");
     dev("/devices/pci0000:00/0000:00:01.0", "pci", "pcieport", "0x060400\n");
     dev(GPU, "pci", "gfx", "0x030000\n");
+    r.write(&format!("/sys{GPU}/vendor"), "0x10de\n");
+    r.write(&format!("/sys{GPU}/device"), "0x2684\n");
     r.write(&format!("/sys{GPU}/boot_vga"), "1\n");
     r.write(&format!("/sys{GPU}/drm/card0/card0-DP-1/status"), "connected\n");
     r.dev_link("/sys/class/drm/card0-DP-1", &format!("{GPU}/drm/card0/card0-DP-1"));
@@ -102,11 +104,19 @@ pub fn fake_pc(tag: &str) -> TempRoot {
     r.write(&format!("/sys{DISK}/nvme0n1p2/uevent"), "");
     r.dev_link("/sys/dev/block/259:2", &format!("{DISK}/nvme0n1p2"));
     dev(NIC, "pci", "netdrv", "0x020000\n");
+    r.write(&format!("/sys{NIC}/vendor"), "0x8086\n");
+    r.write(&format!("/sys{NIC}/device"), "0x15f3\n");
     dev(SOUND, "pci", "snd", "0x040300\n");
+    r.write(&format!("/sys{SOUND}/vendor"), "0x8086\n");
+    r.write(&format!("/sys{SOUND}/device"), "0x1234\n");
     dev("/devices/pci0000:00/0000:00:04.0", "pci", "xhci", "0x0c0330\n");
+    r.write("/sys/devices/pci0000:00/0000:00:04.0/vendor", "0x8086\n");
+    r.write("/sys/devices/pci0000:00/0000:00:04.0/device", "0xa12f\n");
     for (d, input) in [(USB_KBD, true), (USB_STICK, false)] {
         dev(d, "usb", "usb", "");
         r.write(&format!("/sys{d}/authorized"), "1\n");
+        r.write(&format!("/sys{d}/idVendor"), "046d\n");
+        r.write(&format!("/sys{d}/idProduct"), if input { "c52b\n" } else { "abcd\n" });
         if input {
             r.write(&format!("/sys{d}/1-1:1.0/input/input5/uevent"), "");
             r.dev_link("/sys/class/input/input5", &format!("{d}/1-1:1.0/input/input5"));
@@ -132,11 +142,12 @@ pub fn caller(pid: u32) -> Caller {
 pub struct MockAuthority {
     answer: std::result::Result<Verdict, String>,
     pub asked: Mutex<Vec<(String, bool)>>,
+    pub last_details: Mutex<Option<std::collections::HashMap<String, String>>>,
 }
 
 impl MockAuthority {
     pub fn answering(answer: std::result::Result<Verdict, String>) -> Self {
-        Self { answer, asked: Mutex::default() }
+        Self { answer, asked: Mutex::default(), last_details: Mutex::default() }
     }
 }
 
@@ -146,6 +157,7 @@ impl Authority for MockAuthority {
             ":1.5" => 1000,
             ":1.6" => 1001,
             // Whoever runs the tests: for what depends on the owner of real files.
+            // SAFETY: `getuid` has no preconditions.
             ":1.7" => unsafe { libc::getuid() },
             _ => return Err("no such name".into()),
         };
@@ -154,6 +166,16 @@ impl Authority for MockAuthority {
     fn check(&self, _: &str, action: &str, interactive: bool) -> std::result::Result<Verdict, String> {
         self.asked.lock().unwrap().push((action.into(), interactive));
         self.answer.clone()
+    }
+    fn check_with_details(
+        &self,
+        sender: &str,
+        action: &str,
+        interactive: bool,
+        details: &std::collections::HashMap<String, String>,
+    ) -> std::result::Result<Verdict, String> {
+        *self.last_details.lock().unwrap() = Some(details.clone());
+        self.check(sender, action, interactive)
     }
 }
 
@@ -211,9 +233,26 @@ impl MockRunner {
     }
 }
 
+thread_local! {
+    static CURRENT_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The folder the scripted program runs in (for scripts that write files, like a download).
+pub fn current_dir() -> Option<PathBuf> {
+    CURRENT_DIR.with(|c| c.borrow().clone())
+}
+
+impl MockRunner {
+    /// What the script answers, without recording a call (for a script that wraps another one).
+    pub fn respond(&self, tool: Tool, args: &[&str]) -> std::result::Result<Output, String> {
+        (self.script)(tool, args)
+    }
+}
+
 impl Runner for MockRunner {
     /// A watcher gets the scripted output line by line, then one tick; a stop ends the program.
     fn run_io(&self, tool: Tool, args: &[&str], io: Io<'_>) -> std::result::Result<Output, String> {
+        CURRENT_DIR.with(|c| *c.borrow_mut() = io.dir.map(Path::to_path_buf));
         self.calls.lock().unwrap().push((tool, args.iter().map(|s| s.to_string()).collect()));
         self.stdin.lock().unwrap().extend(io.stdin.map(str::to_string));
         self.env.lock().unwrap().extend(io.env.iter().map(|(k, v)| format!("{k}={v}")));
@@ -250,7 +289,8 @@ impl Bus for MockBus {
             Event::Progress { token, phase, percent, .. } => format!("{token} {phase} {percent}"),
             Event::Output { token, line } => format!("{token} output {line}"),
             Event::Step { token, phase, package, percent, .. } => format!("{token} step {phase} {package} {percent}"),
-            Event::Question { token, qid, questions } => format!("{token} question {qid} {questions}"),
+            Event::Question { token, qid, questions, .. } => format!("{token} question {qid} {questions}"),
+            Event::Transfer { token, data } => format!("{token} transfer {data}"),
         });
     }
     fn has_name(&self, _: &str) -> bool {
@@ -318,6 +358,16 @@ impl Bench {
     {
         serde_json::from_str(&self.text(method, body)).unwrap()
     }
+    /// The error message of a call that must fail.
+    pub fn error_text<B>(&self, method: &str, body: &B) -> String
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        match self.call(method, body).expect_err("the call must fail") {
+            CallError::Bus(_, m) => m,
+            CallError::Helper(_, e) => e.message,
+        }
+    }
     /// The error kind (last part of the error name) of a call that must fail.
     pub fn error<B>(&self, method: &str, body: &B) -> String
     where
@@ -344,4 +394,80 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     out.sort();
     out
+}
+
+/// Btrfs stand-in for the snapshot engine: snapshots are folder copies with made-up tree ids, free
+/// space is whatever the test says, and every delete / wait is counted.
+pub struct MockSubvols {
+    pub space: Mutex<std::result::Result<nfua_btrfs::Space, String>>,
+    pub deleted: Mutex<Vec<PathBuf>>,
+    pub syncs: AtomicU32,
+    next: AtomicU32,
+}
+
+impl MockSubvols {
+    pub fn new(free: u64) -> Arc<Self> {
+        Arc::new(Self {
+            space: Mutex::new(Ok(nfua_btrfs::Space { free_data: free, unallocated: 0, meta_free: 4 << 30 })),
+            deleted: Mutex::default(),
+            syncs: AtomicU32::new(0),
+            next: AtomicU32::new(300),
+        })
+    }
+    pub fn set_space(&self, s: std::result::Result<nfua_btrfs::Space, String>) {
+        *self.space.lock().unwrap() = s;
+    }
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).into_iter().flatten().flatten() {
+            let (a, b) = (e.path(), to.join(e.file_name()));
+            let t = e.file_type().unwrap();
+            // Never into the store itself (it sits inside the source in these trees).
+            if t.is_dir() && !matches!(e.file_name().to_str(), Some(".snapshots" | "run" | "proc")) {
+                Self::copy(&a, &b);
+            } else if t.is_file() {
+                fs::copy(&a, &b).unwrap();
+            }
+        }
+    }
+}
+
+impl crate::points::SubvolOps for MockSubvols {
+    fn snapshot_ro(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<crate::points::SubvolMeta> {
+        let dst = dst_parent.join(name);
+        Self::copy(src, &dst);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        fs::write(dst.join(".mock-tree"), id.to_string()).unwrap();
+        Ok(crate::points::SubvolMeta { treeid: u64::from(id), uuid: format!("uuid-{id}"), readonly: true, ..Default::default() })
+    }
+    fn snapshot_rw(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<()> {
+        Self::copy(src, &dst_parent.join(name));
+        Ok(())
+    }
+    fn info(&self, path: &Path) -> Result<crate::points::SubvolMeta> {
+        let id: u64 = fs::read_to_string(path.join(".mock-tree"))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .ok_or_else(|| HelperError::failed("not a mock subvolume"))?;
+        Ok(crate::points::SubvolMeta { treeid: id, uuid: format!("uuid-{id}"), readonly: true, ..Default::default() })
+    }
+    fn delete(&self, path: &Path, expect: Option<&crate::points::SubvolMeta>) -> Result<()> {
+        let now = self.info(path)?;
+        if expect.is_some_and(|x| x.treeid != now.treeid || x.uuid != now.uuid) {
+            return Err(HelperError::failed("refusing to delete: not the snapshot that was recorded"));
+        }
+        fs::remove_dir_all(path).unwrap();
+        self.deleted.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    }
+    fn set_readonly(&self, _: &Path, _: bool) -> Result<()> {
+        Ok(())
+    }
+    fn sync(&self, _: &Path) -> Result<()> {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn space(&self, _: &Path) -> Result<nfua_btrfs::Space> {
+        self.space.lock().unwrap().clone().map_err(HelperError::failed)
+    }
 }

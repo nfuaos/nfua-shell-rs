@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -117,7 +118,18 @@ impl Rect {
     pub fn expanded(&self, dx: i32, dy: i32) -> Self {
         Self::new(self.x - dx, self.y - dy, self.w + 2 * dx, self.h + 2 * dy)
     }
-    pub fn to_phys(&self, scale: f32) -> Self {
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 > x0 && y1 > y0 {
+            Some(Self::new(x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
+    }
+    pub fn to_phys(self, scale: f32) -> Self {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         Self::new(s(self.x), s(self.y), s(self.w), s(self.h))
     }
@@ -242,8 +254,8 @@ pub fn now_date_line() -> String {
         "November",
         "December",
     ];
-    let d = DAYS.get(tm.tm_wday as usize).copied().unwrap_or("Day");
-    let m = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("Month");
+    let d = DAYS.get(tm.tm_wday as usize).copied().map(i18n::tr).unwrap_or("Day");
+    let m = MONTHS.get(tm.tm_mon as usize).copied().map(i18n::tr).unwrap_or("Month");
     format!("{d}, {} {m}", tm.tm_mday)
 }
 
@@ -267,11 +279,11 @@ pub fn fmt_entry_time(t: f64, now: f64) -> String {
     let mid_t = unsafe { libc::mktime(&mut midnight) } as f64;
     let days = (mid_t - t) / 86400.0;
     if days <= 1.0 {
-        return "Yesterday".into();
+        return i18n::tr("Yesterday").into();
     }
     if days <= 6.0 {
         const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        return SHORT.get(lt.tm_wday as usize).copied().unwrap_or("Day").into();
+        return SHORT.get(lt.tm_wday as usize).copied().map(i18n::tr).unwrap_or("Day").into();
     }
     format!(
         "{:02}.{:02}.{:02}",
@@ -362,7 +374,7 @@ pub fn wrap_text(
                 let mut lo = 1usize;
                 let mut hi = chars.len();
                 while lo < hi {
-                    let mid = (lo + hi + 1) / 2;
+                    let mid = (lo + hi).div_ceil(2);
                     let sub: String = chars[..mid].iter().collect();
                     if text_w_logical(eng, &sub, px, scale, role) <= max_w_logical {
                         lo = mid;
@@ -463,9 +475,10 @@ pub enum RowKind {
     More {
         key: String,
         title: String,
+        expanded: bool,
     },
     Card {
-        entry: Entry,
+        entry: Box<Entry>,
         title: String,
         body: Vec<String>,
         time_str: String,
@@ -494,6 +507,7 @@ pub struct PanelRenderState<'a> {
     pub edit_tiles: bool,
     pub awake: bool,
     pub awake_until: f64,
+    pub auto_focus_active: bool,
     pub load: &'a SystemLoad,
     pub glance: &'a RoomGlance,
     pub volume: Option<(f32, bool)>,
@@ -517,6 +531,7 @@ pub struct PanelRenderState<'a> {
     pub sb_drag: bool,
     pub swipe: Option<(u64, i32)>,
     pub drag_tile_id: Option<&'a str>,
+    pub screen_off_armed: bool,
     pub scroll: i32,
     pub now: f64,
 }
@@ -546,6 +561,7 @@ pub struct PanelLayout {
     pub tiles_y: i32,
     pub awake_rect: Rect,
     pub awake_drop_rect: Rect,
+    pub focus_pill_rect: Option<Rect>,
     pub load_rect: Option<Rect>,
     pub speaker_rect: Rect,
     pub vol_track: Rect,
@@ -586,13 +602,13 @@ impl PanelLayout {
 
 fn awake_label(awake: bool, awake_until: f64, now: f64) -> String {
     if !awake {
-        return "Keep awake".into();
+        return i18n::tr("Keep awake").into();
     }
     if awake_until > 0.0 {
         let mins = ((awake_until - now) / 60.0).ceil().max(1.0) as i64;
-        return format!("Awake · {mins}m");
+        return format!("{} · {mins}m", i18n::tr("Awake"));
     }
-    "Awake".into()
+    i18n::tr("Awake").into()
 }
 
 fn load_text(load: &SystemLoad) -> String {
@@ -663,8 +679,18 @@ pub fn compute_panel_layout(
         lay.load_rect = Some(Rect::new(TILE_SIDE + 2, 58, lw, 20));
     }
 
-    // Top blocks: volume + optional mixer + optional media
+    // Top blocks: optional Auto-Focus status pill + volume + optional mixer + optional media
     let mut y = HEADER_H;
+    if st.auto_focus_active {
+        let label = i18n::tr("Focus Mode active");
+        let ftw = text_w_logical(eng, label, F_SMALL, scale, FontRole::UiBold).ceil() as i32;
+        let max_pw = (w - 2 * TILE_SIDE).max(120);
+        let pw = (ftw + 36).clamp(120, max_pw);
+        lay.focus_pill_rect = Some(Rect::new(TILE_SIDE, y, pw, 24));
+        y += 28;
+    } else {
+        lay.focus_pill_rect = None;
+    }
     lay.vol_y = y;
     lay.speaker_rect = Rect::new(TILE_SIDE, y + (SL_H - 34) / 2, 34, 34);
     lay.vol_track = Rect::new(TILE_SIDE + 46, y, (w - TILE_SIDE - 46 - 90).max(40), SL_H);
@@ -713,13 +739,49 @@ pub fn compute_panel_layout(
 
     lay.head_y = y + 4;
 
-    // Bottom blocks: tiles + brightness + collapse
-    let slots = shown_tile_slots(st);
+    // Bottom blocks: tiles + brightness (omitted when unavailable) + collapse
+    let mut slots = shown_tile_slots(st);
     let cols = st.tile_cols.max(1);
-    let tile_rows = ((slots.len() as i32) + cols - 1).max(1) / cols;
-    let grid_h = tile_rows * st.tile_h + (tile_rows - 1).max(0) * tile_gap;
+    let has_bri = st.brightness.is_some();
+    let bri_h = if has_bri { SL_H + if modern { 8 } else { 6 } } else { 0 };
+    let mut tile_rows = ((slots.len() as i32) + cols - 1).max(1) / cols;
+    let mut eff_tile_h = st.tile_h;
+    let mut grid_h = tile_rows * eff_tile_h + (tile_rows - 1).max(0) * tile_gap;
+
+    // On short laptop workareas (e.g. 646 lpx tall), preserve >= 140 lpx for notifications.
+    if st.sub_panel == SubPanel::None {
+        const MIN_VIEW_H: i32 = 140;
+        let max_bottom_start = h - (lay.head_y + HEAD_H + MIN_VIEW_H);
+        let avail_grid = max_bottom_start - bottom_pad - bri_h - COLL_H;
+        if grid_h > avail_grid && tile_rows > 0 {
+            let min_tile_h = 44.min(st.tile_h);
+            let fit_h = (avail_grid - (tile_rows - 1).max(0) * tile_gap) / tile_rows;
+            if fit_h >= min_tile_h {
+                eff_tile_h = fit_h.min(st.tile_h);
+            } else if !st.edit_tiles {
+                let mut rows = tile_rows;
+                while rows > 1 {
+                    rows -= 1;
+                    let h_at_rows = (avail_grid - (rows - 1).max(0) * tile_gap) / rows;
+                    if h_at_rows >= min_tile_h {
+                        eff_tile_h = h_at_rows.min(st.tile_h);
+                        break;
+                    }
+                    if rows == 1 {
+                        eff_tile_h = h_at_rows.clamp(32, st.tile_h);
+                    }
+                }
+                tile_rows = rows;
+                slots.truncate((tile_rows * cols) as usize);
+            } else {
+                eff_tile_h = fit_h.max(32);
+            }
+            grid_h = tile_rows * eff_tile_h + (tile_rows - 1).max(0) * tile_gap;
+        }
+    }
+
     let tiles_y = h - bottom_pad - grid_h;
-    let bri_y = tiles_y - (if modern { 8 } else { 6 }) - SL_H;
+    let bri_y = tiles_y - bri_h;
     let coll_y = bri_y - COLL_H;
     lay.tiles_y = tiles_y;
     lay.bri_y = bri_y;
@@ -754,7 +816,9 @@ pub fn compute_panel_layout(
         lay.sub_close_rect = Rect::new(sr.right() - 28, sr.y + 4, 24, 26);
         lay.sub_refresh_rect = Rect::new(sr.right() - 56, sr.y + 4, 24, 26);
         lay.sub_power_rect = Rect::new(sr.right() - 126, sr.y + 5, 64, 24);
-        lay.sub_settings_rect = Rect::new(sr.x + 8, sr.bottom() - SUB_FOOT_H + 2, 120, SUB_FOOT_H - 4);
+        let settings_w =
+            120.max(text_w_logical(eng, i18n::tr("All settings"), F_LINK, scale, FontRole::UiRegular).ceil() as i32 + 12);
+        lay.sub_settings_rect = Rect::new(sr.x + 8, sr.bottom() - SUB_FOOT_H + 2, settings_w, SUB_FOOT_H - 4);
 
         let mut ry = sr.y + SUB_HEAD_H;
         let max_ry = sr.bottom() - SUB_FOOT_H;
@@ -793,16 +857,19 @@ pub fn compute_panel_layout(
 
     let edit_on_bri = st.brightness.is_some();
     lay.collapse_hidden = st.edit_tiles && edit_on_bri;
-    let coll_w = text_w_logical(eng, "Collapse", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+    let coll_w = text_w_logical(eng, i18n::tr("Collapse"), F_LINK, scale, FontRole::UiRegular)
+        .max(text_w_logical(eng, i18n::tr("Expand"), F_LINK, scale, FontRole::UiRegular))
+        .max(text_w_logical(eng, i18n::tr("Done"), F_LINK, scale, FontRole::UiRegular))
+        .ceil() as i32;
     lay.collapse_rect = if modern {
         Rect::new(w - TILE_SIDE - coll_w - 16, coll_y + 4, coll_w + 16, COLL_H - 6)
     } else {
         Rect::new(w - TILE_SIDE - coll_w - 4, coll_y + 4, coll_w + 4, COLL_H - 6)
     };
 
-    let edit_w = text_w_logical(eng, "Edit", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+    let edit_w = text_w_logical(eng, i18n::tr("Edit"), F_LINK, scale, FontRole::UiRegular).ceil() as i32;
     if edit_on_bri {
-        let done_w = text_w_logical(eng, "Done", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+        let done_w = text_w_logical(eng, i18n::tr("Done"), F_LINK, scale, FontRole::UiRegular).ceil() as i32;
         let ww = (edit_w + 20).max(done_w) + if modern { 12 } else { 4 };
         lay.edit_rect = Some(Rect::new(w - TILE_SIDE - ww, bri_y + (SL_H - 26) / 2, ww, 26));
     } else if !st.edit_tiles {
@@ -810,14 +877,19 @@ pub fn compute_panel_layout(
         lay.edit_rect = Some(Rect::new(c.x - 24 - 20 - edit_w, c.y, edit_w + 24, c.h));
     }
 
-    lay.sun_rect = Rect::new(TILE_SIDE, bri_y + (SL_H - 34) / 2, 34, 34);
-    let bri_cut = if edit_on_bri { if modern { 32 } else { 24 } } else { 0 };
-    lay.bri_track = Rect::new(
-        TILE_SIDE + 46,
-        bri_y,
-        (w - TILE_SIDE - 46 - 90 - bri_cut).max(40),
-        SL_H,
-    );
+    if has_bri {
+        lay.sun_rect = Rect::new(TILE_SIDE, bri_y + (SL_H - 34) / 2, 34, 34);
+        let bri_cut = if edit_on_bri { if modern { 32 } else { 24 } } else { 0 };
+        lay.bri_track = Rect::new(
+            TILE_SIDE + 46,
+            bri_y,
+            (w - TILE_SIDE - 46 - 90 - bri_cut).max(40),
+            SL_H,
+        );
+    } else {
+        lay.sun_rect = Rect::default();
+        lay.bri_track = Rect::default();
+    }
 
     let tw = (w - 2 * TILE_SIDE - (cols - 1) * tile_gap) / cols;
     for (i, slot) in slots.iter().enumerate() {
@@ -825,9 +897,9 @@ pub fn compute_panel_layout(
         let c = (i as i32) % cols;
         let rect = Rect::new(
             TILE_SIDE + c * (tw + tile_gap),
-            tiles_y + r * (st.tile_h + tile_gap),
+            tiles_y + r * (eff_tile_h + tile_gap),
             tw,
-            st.tile_h,
+            eff_tile_h,
         );
         lay.tile_rects.push((slot.map(|t| t.id.clone()), rect));
     }
@@ -835,7 +907,7 @@ pub fn compute_panel_layout(
     // List header rects
     lay.manage_rect = Rect::new(w - TILE_SIDE - 28, lay.head_y + 6, 28, 28);
     if modern {
-        let clw = text_w_logical(eng, "Clear all", F_SMALL, scale, FontRole::UiRegular).ceil() as i32;
+        let clw = text_w_logical(eng, i18n::tr("Clear all"), F_SMALL, scale, FontRole::UiRegular).ceil() as i32;
         let pill_w = clw + 22;
         let pill_h = 26;
         lay.clear_rect = Rect::new(
@@ -845,7 +917,7 @@ pub fn compute_panel_layout(
             pill_h,
         );
     } else {
-        let clw = text_w_logical(eng, "Clear all", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+        let clw = text_w_logical(eng, i18n::tr("Clear all"), F_LINK, scale, FontRole::UiRegular).ceil() as i32;
         lay.clear_rect = Rect::new(w - TILE_SIDE - 36 - clw - 2, lay.head_y, clw + 2, HEAD_H);
     }
 
@@ -893,17 +965,23 @@ pub fn compute_panel_layout(
 
         let mut show_ents: Vec<Entry> = ents.clone();
         if q.is_empty() && ents.len() > STACK {
-            let title = if st.open_groups.contains(&key) {
-                "Show less".to_string()
+            let is_open = st.open_groups.contains(&key);
+            let title = if is_open {
+                i18n::tr("Show less").to_string()
             } else {
                 let n_older = ents.len() - STACK;
                 show_ents = ents[..STACK].to_vec();
-                format!("{n_older} older")
+                if i18n::active_locale() == "en" {
+                    format!("{n_older} older")
+                } else {
+                    format!("{} (+{n_older})", i18n::tr("Expand"))
+                }
             };
             lay.rows.push(PanelRow {
                 kind: RowKind::More {
                     key: key.clone(),
                     title,
+                    expanded: is_open,
                 },
                 y: ry,
                 h: MORE_H,
@@ -972,7 +1050,7 @@ pub fn compute_panel_layout(
             let links = e.links.clone();
             lay.rows.push(PanelRow {
                 kind: RowKind::Card {
-                    entry: e,
+                    entry: Box::new(e),
                     title: title_elided,
                     body: body_lines,
                     time_str: tstr,
@@ -1000,13 +1078,13 @@ pub fn compute_panel_layout(
         } else {
             lay.manage_rect.x - 8
         };
-        let uw = text_w_logical(eng, "Undo", F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 20;
+        let uw = text_w_logical(eng, i18n::tr("Undo"), F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 20;
         lay.undo_rect = Rect::new(uright - uw, pill_y, uw, pill_h);
 
-        let spw = text_w_logical(eng, "Search PC", F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 20;
+        let spw = text_w_logical(eng, i18n::tr("Search PC"), F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 20;
         lay.searchpc_rect = Rect::new(uright - spw, pill_y, spw, pill_h);
     } else {
-        let uw = text_w_logical(eng, "Undo", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+        let uw = text_w_logical(eng, i18n::tr("Undo"), F_LINK, scale, FontRole::UiRegular).ceil() as i32;
         let uright = if !lay.rows.is_empty() {
             lay.clear_rect.x - 16
         } else {
@@ -1014,27 +1092,34 @@ pub fn compute_panel_layout(
         };
         lay.undo_rect = Rect::new(uright - uw - 2, lay.head_y, uw + 2, HEAD_H);
 
-        let spw = text_w_logical(eng, "Search PC", F_LINK, scale, FontRole::UiRegular).ceil() as i32;
+        let spw = text_w_logical(eng, i18n::tr("Search PC"), F_LINK, scale, FontRole::UiRegular).ceil() as i32;
         lay.searchpc_rect = Rect::new(uright - spw - 2, lay.head_y, spw + 2, HEAD_H);
     }
 
     // Populate hit zones (back-to-front order so hit_test `.rev()` matches topmost element!)
-    // 1. Scrollable list items (clipped to view_rect)
+    // 1. Scrollable list items (strictly clipped to view_rect so obscured scrolled cards
+    //    behind the header or Quick Actions dock can never receive clicks or hover)
+    let vr = lay.view_rect;
     for r in &lay.rows {
         let sy = lay.list_top + r.y;
-        if sy + r.h <= lay.view_rect.y || sy >= lay.view_rect.bottom() {
+        if sy + r.h <= vr.y || sy >= vr.bottom() {
             continue;
         }
+        let mut push_clipped = |hit: PanelHit, rect: Rect| {
+            if let Some(clipped) = rect.intersect(vr) {
+                lay.hits.push((hit, clipped));
+            }
+        };
         match &r.kind {
             RowKind::Group { key, .. } => {
-                lay.hits.push((PanelHit::Group(key.clone()), Rect::new(side, sy, cw, r.h)));
-                lay.hits.push((
+                push_clipped(PanelHit::Group(key.clone()), Rect::new(side, sy, cw, r.h));
+                push_clipped(
                     PanelHit::GroupClose(key.clone()),
                     Rect::new(side + cw - 32, sy + 3, 28, 28),
-                ));
+                );
             }
             RowKind::More { key, .. } => {
-                lay.hits.push((PanelHit::More(key.clone()), Rect::new(side, sy, cw, r.h)));
+                push_clipped(PanelHit::More(key.clone()), Rect::new(side, sy, cw, r.h));
             }
             RowKind::Card {
                 entry,
@@ -1046,17 +1131,17 @@ pub fn compute_panel_layout(
             } => {
                 let card = Rect::new(side, sy, cw, r.h);
                 let uid = entry.uid;
-                lay.hits.push((PanelHit::Card(uid), card));
+                push_clipped(PanelHit::Card(uid), card);
                 if *more {
-                    lay.hits.push((
+                    push_clipped(
                         PanelHit::CardChev(uid),
                         Rect::new(card.right() - 62, card.y + 4, 28, 28),
-                    ));
+                    );
                 }
-                lay.hits.push((
+                push_clipped(
                     PanelHit::CardClose(uid),
                     Rect::new(card.right() - 32, card.y + 4, 28, 28),
-                ));
+                );
                 if st.expanded.contains(&uid) && !links.is_empty() {
                     let has_img = !entry.image.is_empty() || !entry.image_icon.is_empty();
                     let show_icon_box = has_img || modern;
@@ -1076,15 +1161,15 @@ pub fn compute_panel_layout(
                         ly = ly.max((card.y + PAD + IMG + 4) as f32);
                     }
                     for i in 0..links.len() {
-                        lay.hits.push((
+                        push_clipped(
                             PanelHit::CardLink(uid, i),
                             Rect::new(tx, ly as i32 + (i as i32) * LINK_H, card.right() - PAD - tx, LINK_H),
-                        ));
+                        );
                     }
                 }
                 if !buttons.is_empty() {
                     for (i, br) in card_button_rects(card, buttons.len(), modern).into_iter().enumerate() {
-                        lay.hits.push((PanelHit::CardBtn(uid, buttons[i].0.clone()), br));
+                        push_clipped(PanelHit::CardBtn(uid, buttons[i].0.clone()), br);
                     }
                 }
             }
@@ -1392,9 +1477,9 @@ pub fn render_panel(
     let vr = lay.view_rect;
     if lay.rows.is_empty() {
         let msg = if !st.filter.is_empty() {
-            "No matching notifications. Enter searches the PC."
+            i18n::tr("No matching notifications. Enter searches the PC.")
         } else {
-            "No new notifications"
+            i18n::tr("No new notifications")
         };
         draw_text_in_rect(
             surf,
@@ -1477,30 +1562,35 @@ pub fn render_panel(
                         st.hover,
                         Some(PanelHit::Group(k)) | Some(PanelHit::GroupClose(k)) if k == key
                     );
-                    if hov {
-                        let cr = Rect::new(side + cw - 32, y + 3, 28, 28);
-                        if matches!(st.hover, Some(PanelHit::GroupClose(k)) if k == key) {
-                            let pcr = cr.to_phys(scale);
-                            if modern {
-                                let r_cl = ModernTokens::radius_px(tok.r_pill, pcr.w, pcr.h, scale);
-                                modern_ui::fill_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, tok.hover);
-                                modern_ui::stroke_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, edge_w, tok.border);
-                            } else {
-                                surf.fill_rect(pcr.x, pcr.y, pcr.w, pcr.h, look.btn_hover);
-                            }
+                    let cr = Rect::new(side + cw - 32, y + 3, 28, 28);
+                    if hov && matches!(st.hover, Some(PanelHit::GroupClose(k)) if k == key) {
+                        let pcr = cr.to_phys(scale);
+                        if modern {
+                            let r_cl = ModernTokens::radius_px(tok.r_pill, pcr.w, pcr.h, scale);
+                            modern_ui::fill_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, tok.hover);
+                            modern_ui::stroke_rounded_rect(surf, pcr.x, pcr.y, pcr.w, pcr.h, r_cl, edge_w, tok.border);
+                        } else {
+                            surf.fill_rect(pcr.x, pcr.y, pcr.w, pcr.h, look.btn_hover);
                         }
-                        draw_icon(
-                            surf,
-                            "close",
-                            sf(cr.cx()),
-                            sf(cr.cy()),
-                            10.0,
-                            if modern { tok.text } else { look.text },
-                            scale,
-                        );
                     }
+                    let close_col = if hov {
+                        if modern { tok.text } else { look.text }
+                    } else if modern {
+                        mix_rgb(tok.canvas, tok.muted, 0.55)
+                    } else {
+                        mix_rgb(look.bg, look.dim, 0.55)
+                    };
+                    draw_icon(
+                        surf,
+                        "close",
+                        sf(cr.cx()),
+                        sf(cr.cy()),
+                        10.0,
+                        close_col,
+                        scale,
+                    );
                 }
-                RowKind::More { key, title } => {
+                RowKind::More { key, title, expanded } => {
                     let mr = Rect::new(side, y, cw, row.h);
                     let pmr = mr.to_phys(scale);
                     let hov = matches!(st.hover, Some(PanelHit::More(k)) if k == key);
@@ -1534,10 +1624,10 @@ pub fn render_panel(
                             if hov { look.card_hover } else { look.more },
                         );
                     }
-                    let icon_name = if title == "Show less" {
-                        "chevron_down"
-                    } else {
+                    let icon_name = if *expanded {
                         "chevron_up"
+                    } else {
+                        "chevron_down"
                     };
                     draw_icon(
                         surf,
@@ -1617,10 +1707,6 @@ pub fn render_panel(
                                 edge_w,
                                 tok.border_strong,
                             );
-                            if !tok.is_light && pcard.w > r_card * 2 + 4 {
-                                let spec = mix_rgb(cbg, (255, 255, 255), 0.06);
-                                surf.fill_rect(pcard.x + r_card, pcard.y + edge_w, pcard.w - r_card * 2, edge_w, spec);
-                            }
                         }
                         if entry.urgency >= 2 {
                             let bar_w = s(3).max(2);
@@ -1855,7 +1941,8 @@ pub fn render_panel(
                                         if bh { tok.border_strong } else { tok.border },
                                     );
                                 }
-                                let el = elide_logical(eng, blabel, (br.w - 16).max(10) as f32, F_TILE, scale, b_role);
+                                let lbl = i18n::tr_dyn(blabel);
+                                let el = elide_logical(eng, &lbl, (br.w - 16).max(10) as f32, F_TILE, scale, b_role);
                                 draw_text_in_rect(
                                     surf,
                                     eng,
@@ -1869,7 +1956,8 @@ pub fn render_panel(
                                 );
                             } else {
                                 surf.fill_rect(pbr.x, pbr.y, pbr.w, pbr.h, if bh { look.btn_hover } else { look.btn });
-                                let el = elide_logical(eng, blabel, (br.w - 12).max(10) as f32, F_BODY, scale, FontRole::UiRegular);
+                                let lbl = i18n::tr_dyn(blabel);
+                                let el = elide_logical(eng, &lbl, (br.w - 12).max(10) as f32, F_BODY, scale, FontRole::UiRegular);
                                 draw_text_in_rect(
                                     surf,
                                     eng,
@@ -2102,6 +2190,42 @@ pub fn render_panel(
         scale,
     );
 
+    // Optional Auto-Focus status pill ("Focus Mode active")
+    if let Some(fr) = lay.focus_pill_rect {
+        let pfr = fr.to_phys(scale);
+        let fg = if modern {
+            let r_pill = ModernTokens::radius_px(tok.r_pill, pfr.w, pfr.h, scale);
+            let bg = tok.accent_soft;
+            let fg = theme::ensure_visible_on_bg(tok.accent, bg, 4.5);
+            modern_ui::fill_rounded_rect(surf, pfr.x, pfr.y, pfr.w, pfr.h, r_pill, bg);
+            modern_ui::stroke_rounded_rect(surf, pfr.x, pfr.y, pfr.w, pfr.h, r_pill, edge_w, tok.accent);
+            fg
+        } else {
+            draw_rounded_rect(surf, pfr.x, pfr.y, pfr.w, pfr.h, 12.0 * scale, Some(look.accent), None);
+            look.on_accent
+        };
+        draw_icon(
+            surf,
+            "dnd",
+            sf((fr.x + 14) as f32),
+            sf(fr.cy()),
+            12.0,
+            fg,
+            scale,
+        );
+        draw_text_in_rect(
+            surf,
+            eng,
+            Rect::new(fr.x + 26, fr.y, (fr.w - 34).max(10), fr.h),
+            i18n::tr("Focus Mode active"),
+            F_SMALL,
+            scale,
+            FontRole::UiBold,
+            fg,
+            Align::Left,
+        );
+    }
+
     // Volume slider row
     let muted = st.volume.is_some_and(|(_, m)| m);
     if matches!(st.hover, Some(PanelHit::Speaker)) {
@@ -2208,11 +2332,12 @@ pub fn render_panel(
         }
         for (kind, id, r) in &lay.mix_rows {
             if let Some(lbl) = kind.strip_prefix("label:") {
+                let lbl_tr = i18n::tr_dyn(lbl);
                 draw_text_in_rect(
                     surf,
                     eng,
                     Rect::new(r.x + 8, r.y, r.w - 8, r.h),
-                    lbl,
+                    &lbl_tr,
                     F_SMALL,
                     scale,
                     if modern { FontRole::UiBold } else { FontRole::UiRegular },
@@ -2224,7 +2349,7 @@ pub fn render_panel(
                     surf,
                     eng,
                     Rect::new(r.x + 8, r.y, r.w - 8, r.h),
-                    "No app is playing sound",
+                    i18n::tr("No app is playing sound"),
                     F_BODY,
                     scale,
                     FontRole::UiRegular,
@@ -2352,7 +2477,7 @@ pub fn render_panel(
                 if let Some(pm) = icon_loader.load(art_s, art_px) {
                     let ix = par.x + (par.w - pm.w as i32) / 2;
                     let iy = par.y + (par.h - pm.h as i32) / 2;
-                    blit_icon_pixmap(surf, ix, iy, &pm);
+                    blit_icon_pixmap(surf, ix, iy, pm);
                     drew_art = true;
                 }
             }
@@ -2470,7 +2595,7 @@ pub fn render_panel(
             surf,
             eng,
             Rect::new(TILE_SIDE + 2, y0, 170, HEAD_H),
-            "Notifications",
+            i18n::tr("Notifications"),
             F_LINK,
             scale,
             if modern { FontRole::UiBold } else { FontRole::UiRegular },
@@ -2533,7 +2658,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 lay.undo_rect,
-                "Undo",
+                i18n::tr("Undo"),
                 F_SMALL,
                 scale,
                 FontRole::UiBold,
@@ -2542,7 +2667,7 @@ pub fn render_panel(
             );
         } else {
             let col = if hov_u { look.url_hover } else { look.url };
-            draw_text_in_rect(surf, eng, lay.undo_rect, "Undo", F_LINK, scale, FontRole::UiRegular, col, Align::Right);
+            draw_text_in_rect(surf, eng, lay.undo_rect, i18n::tr("Undo"), F_LINK, scale, FontRole::UiRegular, col, Align::Right);
         }
     } else if !st.filter.is_empty() {
         let hov_sp = matches!(st.hover, Some(PanelHit::SearchPc));
@@ -2563,7 +2688,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 lay.searchpc_rect,
-                "Search PC",
+                i18n::tr("Search PC"),
                 F_SMALL,
                 scale,
                 FontRole::UiBold,
@@ -2576,7 +2701,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 lay.searchpc_rect,
-                "Search PC",
+                i18n::tr("Search PC"),
                 F_LINK,
                 scale,
                 FontRole::UiRegular,
@@ -2613,7 +2738,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 lay.clear_rect,
-                "Clear all",
+                i18n::tr("Clear all"),
                 F_SMALL,
                 scale,
                 FontRole::UiRegular,
@@ -2626,7 +2751,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 lay.clear_rect,
-                "Clear all",
+                i18n::tr("Clear all"),
                 F_LINK,
                 scale,
                 FontRole::UiRegular,
@@ -2659,8 +2784,8 @@ pub fn render_panel(
         }
 
         let (sub_title, powered) = match st.sub_panel {
-            SubPanel::Wifi => ("Wi-Fi", st.wifi.powered),
-            SubPanel::Bluetooth => ("Bluetooth", st.bt.powered),
+            SubPanel::Wifi => (i18n::tr("Wi-Fi"), st.wifi.powered),
+            SubPanel::Bluetooth => (i18n::tr("Bluetooth"), st.bt.powered),
             SubPanel::None => ("", false),
         };
         draw_text_in_rect(
@@ -2703,7 +2828,7 @@ pub fn render_panel(
             surf,
             eng,
             lay.sub_power_rect,
-            if powered { "On" } else { "Off" },
+            if powered { i18n::tr("On") } else { i18n::tr("Off") },
             F_SMALL,
             scale,
             FontRole::UiBold,
@@ -2762,8 +2887,8 @@ pub fn render_panel(
         // Sub-panel body rows
         if !powered {
             let msg = match st.sub_panel {
-                SubPanel::Wifi => "Wi-Fi is off",
-                SubPanel::Bluetooth => "Bluetooth is off",
+                SubPanel::Wifi => i18n::tr("Wi-Fi is off"),
+                SubPanel::Bluetooth => i18n::tr("Bluetooth is off"),
                 SubPanel::None => "",
             };
             draw_text_in_rect(
@@ -2779,8 +2904,8 @@ pub fn render_panel(
             );
         } else if lay.sub_rows.is_empty() {
             let msg = match st.sub_panel {
-                SubPanel::Wifi => "No networks found",
-                SubPanel::Bluetooth => "No paired devices",
+                SubPanel::Wifi => i18n::tr("No networks found"),
+                SubPanel::Bluetooth => i18n::tr("No paired devices"),
                 SubPanel::None => "",
             };
             draw_text_in_rect(
@@ -2823,7 +2948,14 @@ pub fn render_panel(
                             },
                             scale,
                         );
-                        let btn_w = 82;
+                        let btn_lbl = if ap.active {
+                            i18n::tr("Disconnect")
+                        } else {
+                            i18n::tr("Connect")
+                        };
+                        let btn_w = 82.max(
+                            text_w_logical(eng, btn_lbl, F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 16,
+                        );
                         let tw = (r.w - 38 - btn_w - 8).max(40);
                         let name_el = elide_logical(eng, &ap.ssid, tw as f32, F_BODY, scale, FontRole::UiRegular);
                         draw_text_in_rect(
@@ -2839,8 +2971,8 @@ pub fn render_panel(
                         );
                         let sub = format!(
                             "{}{} · {}%",
-                            if ap.active { "Connected" } else { "Available" },
-                            if ap.secure { " · Secured" } else { "" },
+                            if ap.active { i18n::tr("Connected") } else { i18n::tr("Available") },
+                            if ap.secure { i18n::tr(" · Secured") } else { "" },
                             ap.signal
                         );
                         draw_text_in_rect(
@@ -2873,7 +3005,7 @@ pub fn render_panel(
                             surf,
                             eng,
                             br,
-                            if ap.active { "Disconnect" } else { "Connect" },
+                            btn_lbl,
                             F_SMALL,
                             scale,
                             FontRole::UiRegular,
@@ -2907,7 +3039,14 @@ pub fn render_panel(
                             },
                             scale,
                         );
-                        let btn_w = 82;
+                        let btn_lbl = if dev.connected {
+                            i18n::tr("Disconnect")
+                        } else {
+                            i18n::tr("Connect")
+                        };
+                        let btn_w = 82.max(
+                            text_w_logical(eng, btn_lbl, F_SMALL, scale, FontRole::UiRegular).ceil() as i32 + 16,
+                        );
                         let tw = (r.w - 38 - btn_w - 8).max(40);
                         let name_el = elide_logical(eng, &dev.name, tw as f32, F_BODY, scale, FontRole::UiRegular);
                         draw_text_in_rect(
@@ -2952,7 +3091,7 @@ pub fn render_panel(
                             surf,
                             eng,
                             br,
-                            if dev.connected { "Disconnect" } else { "Connect" },
+                            btn_lbl,
                             F_SMALL,
                             scale,
                             FontRole::UiRegular,
@@ -2970,7 +3109,7 @@ pub fn render_panel(
             surf,
             eng,
             lay.sub_settings_rect,
-            "All settings",
+            i18n::tr("All settings"),
             F_LINK,
             scale,
             FontRole::UiRegular,
@@ -2988,11 +3127,11 @@ pub fn render_panel(
     // Collapse / Expand link
     if !lay.collapse_hidden {
         let lbl = if st.edit_tiles {
-            "Done"
+            i18n::tr("Done")
         } else if st.collapsed {
-            "Expand"
+            i18n::tr("Expand")
         } else {
-            "Collapse"
+            i18n::tr("Collapse")
         };
         let hov_c = matches!(st.hover, Some(PanelHit::Collapse));
         if modern {
@@ -3038,7 +3177,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 er,
-                "Done",
+                i18n::tr("Done"),
                 if modern { F_SMALL } else { F_LINK },
                 scale,
                 FontRole::UiRegular,
@@ -3061,7 +3200,7 @@ pub fn render_panel(
                 surf,
                 eng,
                 Rect::new(er.x + tx_off, er.y, (er.w - tx_off).max(4), er.h),
-                "Edit",
+                i18n::tr("Edit"),
                 if modern { F_SMALL } else { F_LINK },
                 scale,
                 FontRole::UiRegular,
@@ -3071,57 +3210,51 @@ pub fn render_panel(
         }
     }
 
-    // Brightness slider row
-    if matches!(st.hover, Some(PanelHit::Sun)) {
-        let ps = lay.sun_rect.to_phys(scale);
-        if modern {
-            let rp = ModernTokens::radius_px(tok.r_pill, ps.w, ps.h, scale);
-            modern_ui::fill_rounded_rect(surf, ps.x, ps.y, ps.w, ps.h, rp, tok.hover);
-            modern_ui::stroke_rounded_rect(surf, ps.x, ps.y, ps.w, ps.h, rp, edge_w, tok.border);
-        } else {
-            surf.fill_rect(ps.x, ps.y, ps.w, ps.h, look.tile_hover);
-        }
-    }
-    draw_icon(
-        surf,
-        "sun",
-        sf(lay.sun_rect.cx()),
-        sf(lay.sun_rect.cy()),
-        18.0,
-        if st.brightness.is_some() {
-            if modern { tok.text } else { look.text }
-        } else if modern {
-            tok.muted
-        } else {
-            look.disabled
-        },
-        scale,
-    );
-    let bri_hot = matches!(st.hover, Some(PanelHit::Bri)) || matches!(st.drag, Some(PanelHit::Bri));
-    if modern {
-        paint_slider_modern(
-            surf,
-            lay.bri_track,
-            st.brightness.unwrap_or(0) as f32 / 100.0,
-            st.brightness.is_some(),
-            bri_hot,
-            false,
-            tok,
-            scale,
-        );
-    } else {
-        paint_slider(
-            surf,
-            lay.bri_track,
-            st.brightness.unwrap_or(0) as f32 / 100.0,
-            st.brightness.is_some(),
-            bri_hot,
-            false,
-            look,
-            scale,
-        );
-    }
+    // Brightness slider row (omitted completely when hardware brightness is unavailable)
     if let Some(b) = st.brightness {
+        if matches!(st.hover, Some(PanelHit::Sun)) {
+            let ps = lay.sun_rect.to_phys(scale);
+            if modern {
+                let rp = ModernTokens::radius_px(tok.r_pill, ps.w, ps.h, scale);
+                modern_ui::fill_rounded_rect(surf, ps.x, ps.y, ps.w, ps.h, rp, tok.hover);
+                modern_ui::stroke_rounded_rect(surf, ps.x, ps.y, ps.w, ps.h, rp, edge_w, tok.border);
+            } else {
+                surf.fill_rect(ps.x, ps.y, ps.w, ps.h, look.tile_hover);
+            }
+        }
+        draw_icon(
+            surf,
+            "sun",
+            sf(lay.sun_rect.cx()),
+            sf(lay.sun_rect.cy()),
+            18.0,
+            if modern { tok.text } else { look.text },
+            scale,
+        );
+        let bri_hot = matches!(st.hover, Some(PanelHit::Bri)) || matches!(st.drag, Some(PanelHit::Bri));
+        if modern {
+            paint_slider_modern(
+                surf,
+                lay.bri_track,
+                b as f32 / 100.0,
+                true,
+                bri_hot,
+                false,
+                tok,
+                scale,
+            );
+        } else {
+            paint_slider(
+                surf,
+                lay.bri_track,
+                b as f32 / 100.0,
+                true,
+                bri_hot,
+                false,
+                look,
+                scale,
+            );
+        }
         draw_text_in_rect(
             surf,
             eng,
@@ -3155,10 +3288,10 @@ pub fn render_panel(
                     edge_w,
                     if hot { tok.accent } else { tok.border_strong },
                 );
-                draw_text_in_rect(surf, eng, *r, "+ Add", F_TILE, scale, FontRole::UiRegular, tok.text, Align::Center);
+                draw_text_in_rect(surf, eng, *r, i18n::tr("+ Add"), F_TILE, scale, FontRole::UiRegular, tok.text, Align::Center);
             } else {
                 surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, s(1).max(1), if hot { look.text } else { look.disabled });
-                draw_text_in_rect(surf, eng, *r, "+ Add", F_TILE, scale, FontRole::UiRegular, look.text, Align::Center);
+                draw_text_in_rect(surf, eng, *r, i18n::tr("+ Add"), F_TILE, scale, FontRole::UiRegular, look.text, Align::Center);
             }
             continue;
         };
@@ -3169,9 +3302,37 @@ pub fn render_panel(
         let hov = matches!(st.hover, Some(PanelHit::Tile(id)) if id == tid);
         let down = matches!(st.pressed, Some(PanelHit::Tile(id)) if id == tid) && hov;
         let accent = on && st.accent_tiles;
-        let fg = if modern {
+        let is_caution = tid == "screen_off";
+        let is_armed = is_caution && st.screen_off_armed && !st.edit_tiles;
+        let (fg, icon_fg) = if modern {
             let r_tile = ModernTokens::radius_px(tok.r_card, pr.w, pr.h, scale);
-            let (bg, border, show_spec) = if accent {
+            let (bg, border, text_col, ic_col) = if is_armed {
+                let b = if down {
+                    mix_rgb(tok.danger, (0, 0, 0), 0.16)
+                } else if hov {
+                    mix_rgb(tok.danger, (255, 255, 255), 0.10)
+                } else {
+                    tok.danger
+                };
+                let ink = theme::contrast_ink(b);
+                (b, mix_rgb(b, (255, 255, 255), 0.18), ink, ink)
+            } else if is_caution {
+                let base_bg = mix_rgb(tok.card, tok.warning, if tok.is_light { 0.10 } else { 0.13 });
+                let b = if down {
+                    mix_rgb(tok.card2, tok.warning, 0.20)
+                } else if hov {
+                    mix_rgb(tok.hover, tok.warning, 0.22)
+                } else {
+                    base_bg
+                };
+                let brd = mix_rgb(
+                    if hov { tok.border_strong } else { tok.border },
+                    tok.warning,
+                    if hov { 0.72 } else { 0.50 },
+                );
+                let ic = theme::ensure_visible_on_bg(tok.warning, b, 3.2);
+                (b, brd, if !tl.available { tok.muted } else { tok.text }, ic)
+            } else if accent {
                 let b = if down {
                     mix_rgb(tok.accent, (0, 0, 0), 0.16)
                 } else if hov {
@@ -3179,7 +3340,8 @@ pub fn render_panel(
                 } else {
                     tok.accent
                 };
-                (b, mix_rgb(b, (255, 255, 255), 0.14), false)
+                let ink = if !tl.available { tok.muted } else { tok.accent_ink };
+                (b, mix_rgb(b, (255, 255, 255), 0.14), ink, ink)
             } else if on {
                 let b = if down {
                     tok.card2
@@ -3188,7 +3350,8 @@ pub fn render_panel(
                 } else {
                     tok.accent_soft
                 };
-                (b, tok.accent, false)
+                let ink = if !tl.available { tok.muted } else { tok.text };
+                (b, tok.accent, ink, ink)
             } else {
                 let b = if down {
                     tok.card2
@@ -3197,71 +3360,93 @@ pub fn render_panel(
                 } else {
                     tok.card
                 };
-                (b, if hov { tok.border_strong } else { tok.border }, !tok.is_light)
+                let ink = if !tl.available { tok.muted } else { tok.text };
+                (b, if hov { tok.border_strong } else { tok.border }, ink, ink)
             };
             modern_ui::fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, r_tile, bg);
             modern_ui::stroke_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, r_tile, edge_w, border);
-            if show_spec && pr.w > r_tile * 2 + 4 {
-                let spec = mix_rgb(bg, (255, 255, 255), 0.06);
-                surf.fill_rect(pr.x + r_tile, pr.y + edge_w, pr.w - r_tile * 2, edge_w, spec);
-            }
-            if !tl.available {
-                tok.muted
-            } else if accent {
-                tok.accent_ink
-            } else {
-                tok.text
-            }
+            (text_col, ic_col)
         } else {
-            let bg = if accent {
-                if down {
+            let (bg, text_col, ic_col, caution_brd) = if is_armed {
+                let danger = (0xc4, 0x2b, 0x1c);
+                let b = if down {
+                    mix_rgb(danger, (0, 0, 0), 0.16)
+                } else if hov {
+                    mix_rgb(danger, (255, 255, 255), 0.10)
+                } else {
+                    danger
+                };
+                (b, (255, 255, 255), (255, 255, 255), Some(mix_rgb(b, (255, 255, 255), 0.25)))
+            } else if is_caution {
+                let b = if down {
+                    mix_rgb(look.tile_down, look.warn, 0.22)
+                } else if hov {
+                    mix_rgb(look.tile_hover, look.warn, 0.22)
+                } else {
+                    mix_rgb(look.tile, look.warn, 0.12)
+                };
+                let ic = theme::ensure_visible_on_bg(look.warn, b, 3.2);
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ic, Some(mix_rgb(look.edge, look.warn, 0.55)))
+            } else if accent {
+                let b = if down {
                     look.accent_down
                 } else if hov {
                     look.accent_hover
                 } else {
                     look.accent
-                }
+                };
+                let ink = if !tl.available { look.disabled } else { look.on_accent };
+                (b, ink, ink, None)
             } else if on {
-                if down {
+                let b = if down {
                     look.tile_down
                 } else if hov {
                     look.tile_hover
                 } else {
                     look.btn_hover
-                }
-            } else if down {
-                look.tile_down
-            } else if hov {
-                look.tile_hover
+                };
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ink, None)
             } else {
-                look.tile
+                let b = if down {
+                    look.tile_down
+                } else if hov {
+                    look.tile_hover
+                } else {
+                    look.tile
+                };
+                let ink = if !tl.available { look.disabled } else { look.text };
+                (b, ink, ink, None)
             };
             surf.fill_rect(pr.x, pr.y, pr.w, pr.h, bg);
-            if !tl.available {
-                look.disabled
-            } else if accent {
-                look.on_accent
-            } else {
-                look.text
+            if let Some(cb) = caution_brd {
+                surf.stroke_rect(pr.x, pr.y, pr.w, pr.h, edge_w, cb);
             }
+            (text_col, ic_col)
         };
 
         let avail_w = (r.w - 12).max(20) as f32;
-        if text_w_logical(eng, &tl.label, F_TILE, scale, FontRole::UiRegular) <= avail_w {
+        let tile_label = if is_armed {
+            std::borrow::Cow::Borrowed(i18n::tr("Click again to turn screen off"))
+        } else {
+            i18n::tr_dyn(&tl.label)
+        };
+        if text_w_logical(eng, &tile_label, F_TILE, scale, FontRole::UiRegular) <= avail_w {
             draw_icon(
                 surf,
                 &tl.icon,
                 sf((r.x + 20) as f32),
                 sf((r.y + 19) as f32),
                 18.0,
-                fg,
+                icon_fg,
                 scale,
             );
             draw_text_in_rect(
                 surf,
                 eng,
                 Rect::new(r.x + 9, r.bottom() - 22, r.w - 12, 18),
-                &tl.label,
+                &tile_label,
                 F_TILE,
                 scale,
                 FontRole::UiRegular,
@@ -3269,14 +3454,14 @@ pub fn render_panel(
                 Align::Left,
             );
         } else {
-            let (lines, _) = wrap_text(eng, &tl.label, F_TILE, scale, FontRole::UiRegular, avail_w, 2);
+            let (lines, _) = wrap_text(eng, &tile_label, F_TILE, scale, FontRole::UiRegular, avail_w, 2);
             draw_icon(
                 surf,
                 &tl.icon,
                 sf((r.x + 20) as f32),
                 sf((r.y + 13) as f32),
                 18.0,
-                fg,
+                icon_fg,
                 scale,
             );
             let lh = line_h_logical(eng, F_TILE, scale, FontRole::UiRegular);
@@ -3297,11 +3482,12 @@ pub fn render_panel(
         }
         if !st.edit_tiles {
             if let Some(ref sub) = tl.sub {
+                let sub_tr = i18n::tr_dyn(sub);
                 draw_text_in_rect(
                     surf,
                     eng,
                     Rect::new(r.x + 36, r.y + 10, (r.w - 44).max(10), 18),
-                    sub,
+                    &sub_tr,
                     F_SMALL,
                     scale,
                     FontRole::UiRegular,
@@ -3429,11 +3615,13 @@ impl ToastLayout {
     }
 }
 
+type PackedToastButtons = (Vec<Vec<(usize, i32, i32)>>, i32);
+
 fn pack_toast_buttons(
     buttons: &[(String, String)],
     eng: &mut Option<TextEngine>,
     scale: f32,
-) -> (Vec<Vec<(usize, i32, i32)>>, i32) {
+) -> PackedToastButtons {
     if buttons.is_empty() {
         return (Vec::new(), 0);
     }
@@ -3442,7 +3630,8 @@ fn pack_toast_buttons(
     let widths: Vec<i32> = buttons
         .iter()
         .map(|(_, lbl)| {
-            (text_w_logical(eng, lbl, TF_BODY, scale, FontRole::UiRegular).ceil() as i32 + 18)
+            let l_tr = i18n::tr_dyn(lbl);
+            (text_w_logical(eng, &l_tr, TF_BODY, scale, FontRole::UiRegular).ceil() as i32 + 18)
                 .min(avail)
         })
         .collect();
@@ -3864,7 +4053,8 @@ pub fn render_toast(
                     if bh { tok.border_strong } else { tok.border },
                 );
             }
-            let el = elide_logical(eng, blabel, (r.w - 16).max(10) as f32, TF_BODY, scale, role);
+            let lbl_tr = i18n::tr_dyn(blabel);
+            let el = elide_logical(eng, &lbl_tr, (r.w - 16).max(10) as f32, TF_BODY, scale, role);
             draw_text_in_rect(
                 surf,
                 eng,
@@ -3885,7 +4075,8 @@ pub fn render_toast(
                 look.btn
             };
             draw_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, 4.0 * scale, Some(bg), None);
-            let el = elide_logical(eng, blabel, (r.w - 12).max(10) as f32, TF_BODY, scale, FontRole::UiRegular);
+            let lbl_tr = i18n::tr_dyn(blabel);
+            let el = elide_logical(eng, &lbl_tr, (r.w - 12).max(10) as f32, TF_BODY, scale, FontRole::UiRegular);
             draw_text_in_rect(
                 surf,
                 eng,
@@ -3905,10 +4096,6 @@ pub fn render_toast(
         let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
         let border_col = if crit { tok.danger } else { tok.border_strong };
         modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, bw, border_col);
-        if !crit && !tok.is_light && pw > r_win * 2 + 4 {
-            let spec = mix_rgb(tok.sidebar, (255, 255, 255), 0.06);
-            surf.fill_rect(r_win, bw, pw - r_win * 2, bw, spec);
-        }
     } else {
         let border_col = if crit { look.crit } else { look.edge };
         draw_rounded_rect(
@@ -3938,7 +4125,12 @@ pub fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String>
     let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
     let bgra = surface.pixels();
     let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+    for (dst, src) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(bgra.as_chunks::<4>().0.iter())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];

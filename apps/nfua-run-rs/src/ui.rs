@@ -4,6 +4,7 @@
 //! - Live semantic suggestions popup (up to 6 items: `label  —  detail`)
 //! - Modal Error Box (`'<name>' was not found`, `"Did you mean…?"` buttons, `"Search NFUA OS"`, `OK`)
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -179,6 +180,55 @@ impl MainLayout {
             },
             strip_y,
         }
+    }
+
+    pub fn compute_for_engine(engine: &mut TextEngine, scale: f32, ui_style: UiStyle) -> Self {
+        let mut layout = Self::compute(scale, ui_style);
+        let l = |v: i32| px(v, scale);
+        let modern = ui_style.is_modern();
+        let open_x = if modern { l(20) } else { l(11) };
+        let open_max_x = if modern { l(60) } else { l(53) };
+        let open_lbl = i18n::tr("Open:");
+        let open_w = engine.measure_width(open_lbl, FONT_PX, scale, FontRole::UiRegular);
+        let gap = l(4);
+        let extra = ((open_x + open_w + gap) - open_max_x).max(0).min(l(64));
+        if extra > 0 {
+            layout.combo.x += extra;
+            layout.combo.w = (layout.combo.w - extra).max(l(120));
+            layout.combo_text.x += extra;
+            layout.combo_text.w = (layout.combo_text.w - extra).max(l(80));
+        }
+
+        // Expand OK / Cancel / Browse... leftwards if translated labels exceed default button width.
+        let btn_pad = l(16);
+        let gap_btn = if modern { l(8) } else { l(6) };
+        let right_edge = layout.browse.x + layout.browse.w;
+        let browse_w = layout
+            .browse
+            .w
+            .max(engine.measure_width(i18n::tr("Browse..."), FONT_PX, scale, FontRole::UiRegular) + btn_pad);
+        let cancel_w = layout
+            .cancel
+            .w
+            .max(engine.measure_width(i18n::tr("Cancel"), FONT_PX, scale, FontRole::UiRegular) + btn_pad);
+        let ok_w = layout
+            .ok
+            .w
+            .max(engine.measure_width(i18n::tr("OK"), FONT_PX, scale, FontRole::UiRegular) + btn_pad);
+
+        let left_limit = if modern { l(10) } else { l(11) };
+        if browse_w > layout.browse.w || cancel_w > layout.cancel.w || ok_w > layout.ok.w {
+            let bx = (right_edge - browse_w).max(left_limit);
+            let cx = (bx - gap_btn - cancel_w).max(left_limit);
+            let ox = (cx - gap_btn - ok_w).max(left_limit);
+            layout.browse.x = bx;
+            layout.browse.w = right_edge - bx;
+            layout.cancel.x = cx;
+            layout.cancel.w = bx - gap_btn - cx;
+            layout.ok.x = ox;
+            layout.ok.w = cx - gap_btn - ox;
+        }
+        layout
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> Option<MainHit> {
@@ -511,7 +561,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
     let pal = st.pal;
     let modern = pal.is_modern();
     let tok = &pal.tok;
-    let layout = MainLayout::compute(s, pal.ui_style);
+    let layout = MainLayout::compute_for_engine(engine, s, pal.ui_style);
     let w = surf.width() as i32;
     let h = surf.height() as i32;
     let b1 = l(1);
@@ -527,7 +577,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         fill_rounded_rect(surf, cont_x, cont_y, cont_w, cont_h, r_win, tok.canvas);
         stroke_rounded_rect(surf, cont_x, cont_y, cont_w, cont_h, r_win, b1, tok.border);
 
-        // Elevated 12 lpx inner form card (1px border + 12% top specular rim in dark mode)
+        // Elevated 12 lpx inner form card
         draw_card(surf, l(10), l(9), (w - l(20)).max(1), l(82), s, tok);
     } else {
         surf.fill_rect(0, 0, w, layout.strip_y, pal.body);
@@ -547,35 +597,47 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         surf.blit_icon(icon_x, l(17), ic);
     }
 
-    // 3. Explanatory two-line description
+    // 3. Explanatory description (2 lines at default 12 lpx; tightens to 11 lpx only if locale wraps to 3)
     let (desc_x, desc_w, desc_col) = if modern {
         (l(62), l(315), tok.muted)
     } else {
         (l(54), l(332), pal.text)
     };
-    let (asc, desc, lh) = engine.line_metrics(FONT_PX, s, FontRole::UiRegular);
-    let desc_lines = wrap_text(engine, DESCRIPTION, desc_w, FONT_PX, s, FontRole::UiRegular);
-    let line_step = lh.max(asc + desc);
-    for (idx, ln) in desc_lines.iter().take(2).enumerate() {
-        let base_y = l(17) + asc + (idx as i32) * line_step;
+    let desc_text = i18n::tr(DESCRIPTION);
+    let mut desc_font_px = FONT_PX;
+    let mut desc_lines = wrap_text(engine, desc_text, desc_w, desc_font_px, s, FontRole::UiRegular);
+    if desc_lines.len() > 2 {
+        let smaller = wrap_text(engine, desc_text, desc_w, 11.0, s, FontRole::UiRegular);
+        if smaller.len() <= 2 {
+            desc_font_px = 11.0;
+            desc_lines = smaller;
+        }
+    }
+    let (asc_d, desc_d, lh_d) = engine.line_metrics(desc_font_px, s, FontRole::UiRegular);
+    let line_step = lh_d.max(asc_d + desc_d);
+    let desc_top = if desc_lines.len() > 2 { l(12) } else { l(17) };
+    let max_desc_lines = if desc_lines.len() > 2 { 3 } else { 2 };
+    for (idx, ln) in desc_lines.iter().take(max_desc_lines).enumerate() {
+        let base_y = desc_top + asc_d + (idx as i32) * line_step;
         surf.draw_text(
             engine,
             desc_x,
             base_y,
             desc_x + desc_w,
             ln,
-            FONT_PX,
+            desc_font_px,
             s,
             FontRole::UiRegular,
             desc_col,
         );
     }
+    let (asc, desc, _) = engine.line_metrics(FONT_PX, s, FontRole::UiRegular);
 
     // 4. "Open:" label vertically centered with combo
     let text_col = if modern { tok.text } else { pal.text };
     let open_x = if modern { l(20) } else { l(11) };
-    let open_max_x = if modern { l(60) } else { l(53) };
-    let open_lbl = "Open:";
+    let open_max_x = (layout.combo.x - l(2)).max(open_x + l(20));
+    let open_lbl = i18n::tr("Open:");
     let open_layout = engine.layout_line(open_lbl, FONT_PX, s, FontRole::UiRegular);
     let open_base = layout.combo.y + (layout.combo.h + asc - desc) / 2;
     surf.draw_text(
@@ -784,14 +846,14 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         surf,
         engine,
         layout.ok,
-        "OK",
+        i18n::tr("OK"),
         None,
         st.alt_held,
         ok_enabled,
         ok_is_default,
         st.focus == Focus::Ok,
         st.hover == Some(MainHit::Ok),
-        st.pressed == Some(MainHit::Ok),
+        st.pressed == Some(MainHit::Ok) && st.hover == Some(MainHit::Ok),
         pal,
         s,
     );
@@ -799,14 +861,14 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         surf,
         engine,
         layout.cancel,
-        "Cancel",
+        i18n::tr("Cancel"),
         None,
         st.alt_held,
         true,
         false,
         st.focus == Focus::Cancel,
         st.hover == Some(MainHit::Cancel),
-        st.pressed == Some(MainHit::Cancel),
+        st.pressed == Some(MainHit::Cancel) && st.hover == Some(MainHit::Cancel),
         pal,
         s,
     );
@@ -814,14 +876,14 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         surf,
         engine,
         layout.browse,
-        "Browse...",
+        i18n::tr("Browse..."),
         Some(0),
         st.alt_held,
         true,
         false,
         st.focus == Focus::Browse,
         st.hover == Some(MainHit::Browse),
-        st.pressed == Some(MainHit::Browse),
+        st.pressed == Some(MainHit::Browse) && st.hover == Some(MainHit::Browse),
         pal,
         s,
     );
@@ -833,17 +895,31 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
 
 pub const DROPDOWN_MAX_VISIBLE: usize = 10;
 
-pub fn dropdown_size(item_count: usize, scale: f32, ui_style: UiStyle) -> (u32, u32) {
+pub fn dropdown_size_for_width(
+    combo_w: i32,
+    item_count: usize,
+    scale: f32,
+    ui_style: UiStyle,
+) -> (u32, u32) {
     let vis = item_count.clamp(1, DROPDOWN_MAX_VISIBLE) as i32;
+    let w = combo_w.max(1) as u32;
     if ui_style.is_modern() {
-        let w = px(315, scale).max(1) as u32;
         let h = (vis * px(26, scale) + 2 * px(4, scale)).max(1) as u32;
         (w, h)
     } else {
-        let w = px(332, scale).max(1) as u32;
         let h = (vis * px(20, scale) + 2 * px(1, scale)).max(1) as u32;
         (w, h)
     }
+}
+
+#[cfg(test)]
+pub fn dropdown_size(item_count: usize, scale: f32, ui_style: UiStyle) -> (u32, u32) {
+    let w = if ui_style.is_modern() {
+        px(315, scale)
+    } else {
+        px(332, scale)
+    };
+    dropdown_size_for_width(w, item_count, scale, ui_style)
 }
 
 pub fn dropdown_scrollbar(
@@ -1058,17 +1134,80 @@ pub fn dropdown_hit_row(
 
 pub const SUGGEST_MAX_VISIBLE: usize = 6;
 
-pub fn suggest_size(count: usize, scale: f32, ui_style: UiStyle) -> (u32, u32) {
-    let rows = count.clamp(1, SUGGEST_MAX_VISIBLE) as i32;
+/// Key hint shown in the footer of the live suggestions dropdown.
+pub const SUGGEST_HINT: &str = "Enter: Run \u{00b7} Ctrl+Enter: Admin \u{00b7} Tab: Complete";
+const HINT_PX: f32 = 11.0;
+
+/// Footer height (logical px) that carries `SUGGEST_HINT` under the rows.
+fn suggest_footer_h(ui_style: UiStyle) -> i32 {
     if ui_style.is_modern() {
-        let w = px(315, scale).max(1) as u32;
-        let h = (rows * px(26, scale) + 2 * px(4, scale)).max(1) as u32;
+        22
+    } else {
+        18
+    }
+}
+
+pub fn suggest_size_for_width(
+    combo_w: i32,
+    count: usize,
+    scale: f32,
+    ui_style: UiStyle,
+) -> (u32, u32) {
+    let rows = count.clamp(1, SUGGEST_MAX_VISIBLE) as i32;
+    let foot = px(suggest_footer_h(ui_style), scale);
+    let w = combo_w.max(1) as u32;
+    if ui_style.is_modern() {
+        let h = (rows * px(26, scale) + 2 * px(4, scale) + foot).max(1) as u32;
         (w, h)
     } else {
-        let w = px(332, scale).max(1) as u32;
-        let h = (rows * px(22, scale) + px(4, scale)).max(1) as u32;
+        let h = (rows * px(22, scale) + px(4, scale) + foot).max(1) as u32;
         (w, h)
     }
+}
+
+#[cfg(test)]
+pub fn suggest_size(count: usize, scale: f32, ui_style: UiStyle) -> (u32, u32) {
+    let w = if ui_style.is_modern() {
+        px(315, scale)
+    } else {
+        px(332, scale)
+    };
+    suggest_size_for_width(w, count, scale, ui_style)
+}
+
+/// Subtle one-line key hint along the bottom of the suggestions dropdown.
+#[allow(clippy::too_many_arguments)]
+fn draw_suggest_hint(
+    surf: &mut ShmSurface,
+    engine: &mut TextEngine,
+    w: i32,
+    h: i32,
+    inset: i32,
+    line: Rgb,
+    ink: Rgb,
+    scale: f32,
+    ui_style: UiStyle,
+) {
+    let l = |v: i32| px(v, scale);
+    let foot_h = l(suggest_footer_h(ui_style));
+    let top = h - inset - foot_h;
+    if top <= 0 {
+        return;
+    }
+    surf.fill_rect(inset + l(6), top, (w - 2 * inset - l(12)).max(1), l(1).max(1), line);
+    let (asc, desc, _) = engine.line_metrics(HINT_PX, scale, FontRole::UiRegular);
+    let base_y = top + (foot_h + asc - desc) / 2;
+    surf.draw_text(
+        engine,
+        inset + l(10),
+        base_y,
+        w - inset - l(6),
+        i18n::tr(SUGGEST_HINT),
+        HINT_PX,
+        scale,
+        FontRole::UiRegular,
+        ink,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1133,7 +1272,8 @@ pub fn render_suggest(
                 let lw = engine.measure_width(&sug.label, FONT_PX, scale, role);
                 let det_x = tx + lw;
                 if det_x + l(12) < max_x {
-                    let suffix = format!("  \u{2014}  {}", sug.detail);
+                    let det_tr = i18n::tr_dyn(&sug.detail);
+                    let suffix = format!("  \u{2014}  {det_tr}");
                     surf.draw_text(
                         engine,
                         det_x,
@@ -1148,6 +1288,7 @@ pub fn render_suggest(
                 }
             }
         }
+        draw_suggest_hint(surf, engine, w, h, l(4), tok.border, tok.muted, scale, pal.ui_style);
         return;
     }
 
@@ -1172,7 +1313,8 @@ pub fn render_suggest(
             pal.text
         };
         let label = if !sug.detail.is_empty() && !sug.detail.eq_ignore_ascii_case(&sug.label) {
-            format!("{}  —  {}", sug.label, sug.detail)
+            let det_tr = i18n::tr_dyn(&sug.detail);
+            format!("{}  —  {det_tr}", sug.label)
         } else {
             sug.label.clone()
         };
@@ -1189,6 +1331,7 @@ pub fn render_suggest(
             ink,
         );
     }
+    draw_suggest_hint(surf, engine, w, h, b1, pal.list_border, pal.text_disabled, scale, pal.ui_style);
 }
 
 pub fn suggest_hit_row(y: i32, count: usize, scale: f32, ui_style: UiStyle) -> Option<usize> {
@@ -1246,7 +1389,8 @@ impl ErrorLayout {
         let text_w = l(330);
         let (asc, desc, lh) = engine.line_metrics(FONT_PX, scale, FontRole::UiRegular);
         let line_step = (lh + l(1)).max(asc + desc + l(2));
-        let msg_lines = wrap_text(engine, message, text_w, FONT_PX, scale, FontRole::UiRegular);
+        let msg_tr = i18n::tr_dyn(message);
+        let msg_lines = wrap_text(engine, &msg_tr, text_w, FONT_PX, scale, FontRole::UiRegular);
         let text_h = (msg_lines.len() as i32) * line_step;
         let msg_y = if text_h < l(32) {
             l(26) + (l(32) - text_h) / 2
@@ -1281,8 +1425,11 @@ impl ErrorLayout {
         let strip_h = if modern { l(48) } else { l(42) };
         let btn_h = if modern { l(28) } else { l(23) };
         let margin_x = if modern { l(10) } else { l(11) };
-        let search_w = if modern { l(146) } else { l(138) };
-        let ok_w = if modern { l(80) } else { l(75) };
+        let btn_pad = l(16);
+        let search_w = (if modern { l(146) } else { l(138) })
+            .max(engine.measure_width(i18n::tr("Search NFUA OS"), FONT_PX, scale, FontRole::UiRegular) + btn_pad);
+        let ok_w = (if modern { l(80) } else { l(75) })
+            .max(engine.measure_width(i18n::tr("OK"), FONT_PX, scale, FontRole::UiRegular) + btn_pad);
         let search_rect = show_search.then(|| RectI {
             x: margin_x,
             y: body + l(10),
@@ -1336,6 +1483,7 @@ pub fn render_error_box(
     sugs: &[Suggestion],
     hover: Option<ErrorHit>,
     pressed: Option<ErrorHit>,
+    focus: ErrorHit,
     pal: &Palette,
     scale: f32,
 ) {
@@ -1395,7 +1543,7 @@ pub fn render_error_box(
             l(70),
             hy + asc,
             w - l(20),
-            "Did you mean\u{2026}?",
+            i18n::tr("Did you mean\u{2026}?"),
             FONT_PX,
             scale,
             FontRole::UiRegular,
@@ -1405,6 +1553,7 @@ pub fn render_error_box(
             let Some(sug) = sugs.get(i) else { break };
             let is_hov = hover == Some(ErrorHit::Suggest(i));
             let is_prs = pressed == Some(ErrorHit::Suggest(i));
+            let is_foc = focus == ErrorHit::Suggest(i);
             if modern {
                 let bg = if is_prs {
                     mix_rgb(tok.card2, tok.accent, 0.22)
@@ -1413,16 +1562,16 @@ pub fn render_error_box(
                 } else {
                     tok.card2
                 };
-                let bdr = if is_prs {
-                    tok.accent
+                let (bw, bdr) = if is_prs || is_foc {
+                    (focus_border_px(scale), tok.accent)
                 } else if is_hov {
-                    mix_rgb(tok.border_strong, tok.accent, 0.45)
+                    (b1, mix_rgb(tok.border_strong, tok.accent, 0.45))
                 } else {
-                    tok.border_strong
+                    (b1, tok.border_strong)
                 };
                 let rr = ModernTokens::radius_px(tok.r_input, r.w, r.h, scale);
                 fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, bg);
-                stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, b1, bdr);
+                stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rr, bw, bdr);
             } else {
                 let bg = if is_prs {
                     pal.pressed
@@ -1431,16 +1580,19 @@ pub fn render_error_box(
                 } else {
                     pal.button
                 };
-                let bdr = if is_hov {
+                let bdr = if is_foc {
+                    pal.accent
+                } else if is_hov {
                     pal.button_hover_line
                 } else {
                     pal.button_border
                 };
                 surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-                surf.stroke_rect(r.x, r.y, r.w, r.h, b1, bdr);
+                surf.stroke_rect(r.x, r.y, r.w, r.h, if is_foc { b1.max(2) } else { b1 }, bdr);
             }
             let lbl = if !sug.detail.is_empty() && !sug.detail.eq_ignore_ascii_case(&sug.label) {
-                format!("{}  ({})", sug.label, sug.detail)
+                let det_tr = i18n::tr_dyn(&sug.detail);
+                format!("{}  ({det_tr})", sug.label)
             } else {
                 sug.label.clone()
             };
@@ -1466,12 +1618,12 @@ pub fn render_error_box(
             surf,
             engine,
             sr,
-            "Search NFUA OS",
+            i18n::tr("Search NFUA OS"),
             None,
             false,
             true,
-            false,
-            false,
+            focus == ErrorHit::Search,
+            focus == ErrorHit::Search,
             hover == Some(ErrorHit::Search),
             pressed == Some(ErrorHit::Search),
             pal,
@@ -1482,12 +1634,12 @@ pub fn render_error_box(
         surf,
         engine,
         layout.ok_rect,
-        "OK",
+        i18n::tr("OK"),
         None,
         false,
         true,
-        true,
-        true,
+        focus == ErrorHit::Ok,
+        focus == ErrorHit::Ok,
         hover == Some(ErrorHit::Ok),
         pressed == Some(ErrorHit::Ok),
         pal,
@@ -1539,7 +1691,88 @@ mod tests {
         // Modern dropdown & suggest dimensions & hit-testing match combo width.
         assert_eq!(dropdown_size(4, 2.0, UiStyle::Modern), (630, 224));
         assert_eq!(dropdown_hit_row(8 + 2 * 52 + 10, 4, 0, 2.0, UiStyle::Modern), Some(2));
-        assert_eq!(suggest_size(3, 2.0, UiStyle::Modern), (630, 172));
+        assert_eq!(suggest_size(3, 2.0, UiStyle::Modern), (630, 172 + 44));
         assert_eq!(suggest_hit_row(8 + 52 + 10, 3, 2.0, UiStyle::Modern), Some(1));
+    }
+
+    #[test]
+    fn test_uk_i18n_translations_and_locale_layout() {
+        assert_eq!(i18n::tr_locale("uk", "Run"), "Виконати");
+        assert_eq!(
+            i18n::tr_locale("uk", DESCRIPTION),
+            "Введіть назву програми, теки, документа або вебадресу, і вона відкриється."
+        );
+        assert_eq!(i18n::tr_locale("uk", "Open:"), "Відкрити:");
+        assert_eq!(i18n::tr_locale("uk", "Browse..."), "Огляд...");
+        assert_eq!(i18n::tr_locale("uk", "OK"), "Гаразд");
+        assert_eq!(i18n::tr_locale("uk", "Cancel"), "Скасувати");
+        assert_eq!(i18n::tr_locale("uk", "Did you mean\u{2026}?"), "Можливо, ви мали на увазі…?");
+        assert_eq!(i18n::tr_locale("uk", "Search NFUA OS"), "Пошук у NFUA OS");
+        assert_eq!(
+            i18n::tr_locale("uk", SUGGEST_HINT),
+            "Enter: Виконати · Ctrl+Enter: Адмін · Tab: Доповнити"
+        );
+        assert_eq!(i18n::tr_locale("uk", "Recent"), "Нещодавні");
+
+        // Verify TextEngine fits UK description and widens combo left edge cleanly for "Відкрити:".
+        struct LocaleGuard(String);
+        impl Drop for LocaleGuard {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let prev = i18n::active_locale();
+        i18n::set_active_locale("uk").expect("set_active_locale uk");
+        let _lg = LocaleGuard(prev);
+
+        let mut te = TextEngine::new(None).expect("TextEngine");
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0f32, 2.0f32] {
+                let lay = MainLayout::compute_for_engine(&mut te, scale, style);
+                let open_x = if style.is_modern() {
+                    px(20, scale)
+                } else {
+                    px(11, scale)
+                };
+                let open_w = te.measure_width(i18n::tr("Open:"), FONT_PX, scale, FontRole::UiRegular);
+                assert!(
+                    open_x + open_w <= lay.combo.x - px(2, scale),
+                    "Open: label overlaps combo in {style:?}@{scale}: {} > {}",
+                    open_x + open_w,
+                    lay.combo.x
+                );
+                assert!(lay.ok.x + lay.ok.w <= lay.cancel.x);
+                assert!(lay.cancel.x + lay.cancel.w <= lay.browse.x);
+                assert!(lay.browse.x + lay.browse.w <= px(LOGICAL_W, scale));
+
+                for (lbl, rect) in [
+                    (i18n::tr("OK"), lay.ok),
+                    (i18n::tr("Cancel"), lay.cancel),
+                    (i18n::tr("Browse..."), lay.browse),
+                ] {
+                    let lw = te.measure_width(lbl, FONT_PX, scale, FontRole::UiRegular);
+                    assert!(
+                        lw + px(8, scale) <= rect.w,
+                        "Button '{lbl}' ({lw}px) does not fit in {}px ({style:?}@{scale})",
+                        rect.w
+                    );
+                }
+
+                let desc_w = if style.is_modern() {
+                    px(315, scale)
+                } else {
+                    px(332, scale)
+                };
+                let mut desc_lines = wrap_text(&mut te, i18n::tr(DESCRIPTION), desc_w, FONT_PX, scale, FontRole::UiRegular);
+                if desc_lines.len() > 2 {
+                    desc_lines = wrap_text(&mut te, i18n::tr(DESCRIPTION), desc_w, 11.0, scale, FontRole::UiRegular);
+                }
+                assert!(
+                    desc_lines.len() <= 2,
+                    "UK DESCRIPTION wrapped to {} lines ({style:?}@{scale}): {desc_lines:?}",
+                    desc_lines.len()
+                );
+            }
+        }
     }
 }

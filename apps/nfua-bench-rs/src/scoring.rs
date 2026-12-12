@@ -245,7 +245,7 @@ pub fn format_commas(n: i64) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
     for (i, ch) in s.chars().enumerate() {
         let rem = s.len() - i;
-        if i > 0 && rem % 3 == 0 {
+        if i > 0 && rem.is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -406,10 +406,8 @@ fn parse_pos_f64(v: Option<&Value>) -> Option<f64> {
     }
     let num = if let Some(f) = v.as_f64() {
         f
-    } else if let Some(s) = v.as_str() {
-        s.trim().parse::<f64>().ok()?
     } else {
-        return None;
+        v.as_str()?.trim().parse::<f64>().ok()?
     };
     if num.is_finite() && num > 0.0 {
         Some(num)

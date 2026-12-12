@@ -1,11 +1,13 @@
 //! NFUA OS BusyBox-style multi-call binary (`nfua-shell-bin`).
 //!
-//! Links all 85 NFUA OS applets (apps, shell surfaces, admin consoles, control-panel dialogs,
+//! Links all 89 NFUA OS applets (apps, shell surfaces, admin consoles, control-panel dialogs,
 //! background daemons, and CLI tools) into one shared ELF executable so the Linux kernel
 //! maps `.text` and `.rodata` once across every running process.
 
 use std::env;
 use std::ffi::CString;
+use std::fmt;
+use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -13,10 +15,77 @@ use std::process::{Command, ExitCode};
 
 type AppletFn = fn() -> ExitCode;
 
+/// The reader of our stdout/stderr went away (`head`, a closed parent such as System Check
+/// mid-scan). There is nobody left to tell anything, so leave quietly and successfully.
+fn exit_on_closed_pipe() -> ! {
+    // SAFETY: `_exit` skips atexit/stdio flushing on purpose: the buffered output has
+    // nowhere to go, and flushing it could hit the same closed pipe again.
+    unsafe { libc::_exit(0) }
+}
+
+/// `println!`/`eprintln!` panic when the pipe is closed (EPIPE: Rust ignores SIGPIPE), and the
+/// release build aborts on panic, so a vanished reader used to leave a core dump. True for
+/// exactly that panic message from std's print macros.
+fn is_closed_stdio_pipe_panic(msg: &str) -> bool {
+    let msg = msg.trim_start();
+    (msg.starts_with("failed printing to stdout") || msg.starts_with("failed printing to stderr"))
+        && msg.contains(&format!("(os error {})", libc::EPIPE))
+}
+
+/// Turn the print macros' broken-pipe panic into a quiet exit for every applet linked here,
+/// including CLI paths in crates that print with `println!` (e.g. `nfua-shell --doctor`).
+/// Every other panic keeps the default report.
+fn install_closed_pipe_exit() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = match payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+        {
+            Some(m) => m.to_string(),
+            // "panicked at <file>:<line>:\n<message>"
+            None => info.to_string().split_once('\n').map(|(_, m)| m.to_string()).unwrap_or_default(),
+        };
+        if is_closed_stdio_pipe_panic(&msg) {
+            exit_on_closed_pipe();
+        }
+        previous(info);
+    }));
+}
+
+/// Fallible write of this binary's own stdout: once the reader is gone, exit quietly. Other
+/// errors are dropped (there is no better place to report them).
+fn write_out(args: fmt::Arguments<'_>) {
+    let mut w = io::stdout().lock();
+    if let Err(e) = w.write_fmt(args).and_then(|()| w.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            exit_on_closed_pipe();
+        }
+    }
+}
+
+/// Fallible write of a diagnostic: if stderr is gone the message is lost, but the caller still
+/// returns its own exit code.
+fn write_err(args: fmt::Arguments<'_>) {
+    let _ = io::stderr().lock().write_fmt(args);
+}
+
+macro_rules! outln {
+    ($($t:tt)*) => { write_out(format_args!("{}\n", format_args!($($t)*))) };
+}
+
+macro_rules! errln {
+    ($($t:tt)*) => { write_err(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 pub const APPLETS: &[&str] = &[
     "nfua-accounts",
     "nfua-actioncenter",
     "nfua-alttab",
+    "nfua-arcworker",
+    "nfua-archive",
     "nfua-backup",
     "nfua-bench",
     "nfua-cad",
@@ -46,8 +115,10 @@ pub const APPLETS: &[&str] = &[
     "nfua-greeter",
     "nfua-hwsetup",
     "nfua-import",
+    "nfua-input-guard",
     "nfua-install",
     "nfua-keybinder",
+    "nfua-latency-probe",
     "nfua-lockscreen",
     "nfua-lockscreend",
     "nfua-macros",
@@ -106,6 +177,8 @@ fn lookup_applet(name: &str) -> Option<AppletFn> {
         "nfua-accounts" | "nfua-accounts-rs" => Some(nfua_accounts_rs::__nfua_applet_main),
         "nfua-actioncenter" | "nfua-actioncenter-rs" => Some(nfua_actioncenter_rs::__nfua_applet_main),
         "nfua-alttab" | "nfua-alttab-rs" => Some(nfua_alttab_rs::__nfua_applet_main),
+        "nfua-arcworker" | "nfua-arcworker-rs" => Some(nfua_arcworker_rs::__nfua_applet_main),
+        "nfua-archive" | "nfua-archive-rs" => Some(nfua_archive_rs::__nfua_applet_main),
         "nfua-backup" | "nfua-backup-rs" => Some(nfua_backup_rs::__nfua_applet_main),
         "nfua-bench" | "nfua-bench-rs" => Some(nfua_bench_rs::__nfua_applet_main),
         "nfua-cad" | "nfua-cad-rs" => Some(nfua_cad_rs::__nfua_applet_main),
@@ -132,6 +205,7 @@ fn lookup_applet(name: &str) -> Option<AppletFn> {
         "nfua-import" | "nfua-import-rs" => Some(nfua_import_rs::__nfua_applet_main),
         "nfua-install" | "nfua-install-rs" => Some(nfua_install_rs::__nfua_applet_main),
         "nfua-keybinder" | "nfua-keybinder-rs" => Some(nfua_keybinder_rs::__nfua_applet_main),
+        "nfua-latency-probe" | "nfua-latency-probe-rs" => Some(nfua_latency_probe_rs::__nfua_applet_main),
         "nfua-lockscreen" | "nfua-lockscreen-rs" => Some(nfua_lockscreen_rs::__nfua_applet_main),
         "nfua-macros" | "nfua-macros-rs" => Some(nfua_macros_rs::__nfua_applet_main),
         "nfua-msinfo" | "nfua-msinfo-rs" => Some(nfua_msinfo_rs::__nfua_applet_main),
@@ -180,6 +254,7 @@ fn lookup_applet(name: &str) -> Option<AppletFn> {
         "nfua-devicesd" | "nfua-devicesd-rs" => Some(|| nfua_devices_rs::devicesd_main(nfua_watchers_rs::applets::devicesd::__nfua_applet_main)),
         "nfua-evtwatch" | "nfua-evtwatch-rs" => Some(nfua_watchers_rs::applets::evtwatch::__nfua_applet_main),
         "nfua-fmproxy" | "nfua-fmproxy-rs" => Some(nfua_watchers_rs::applets::fmproxy::__nfua_applet_main),
+        "nfua-input-guard" | "nfua-input-guard-rs" => Some(nfua_watchers_rs::applets::input_guard::__nfua_applet_main),
         "nfua-lockscreend" | "nfua-lockscreend-rs" => Some(nfua_watchers_rs::applets::lockscreend::__nfua_applet_main),
         "nfua-powerd" | "nfua-powerd-rs" => Some(nfua_watchers_rs::applets::powerd::__nfua_applet_main),
         "nfua-steamwatch" | "nfua-steamwatch-rs" => Some(nfua_watchers_rs::applets::steamwatch::__nfua_applet_main),
@@ -208,7 +283,7 @@ fn dispatch(applet_name: &str, entry: AppletFn) -> ExitCode {
 
 fn install_symlinks(dir: &Path, target: &Path) -> ExitCode {
     if let Err(e) = std::fs::create_dir_all(dir) {
-        eprintln!("nfua-shell-bin: cannot create {}: {e}", dir.display());
+        errln!("nfua-shell-bin: cannot create {}: {e}", dir.display());
         return ExitCode::from(1);
     }
     let mut created = 0usize;
@@ -216,30 +291,31 @@ fn install_symlinks(dir: &Path, target: &Path) -> ExitCode {
         let link_path = dir.join(name);
         if link_path.exists() || link_path.symlink_metadata().is_ok() {
             if let Err(e) = std::fs::remove_file(&link_path) {
-                eprintln!("nfua-shell-bin: cannot replace {}: {e}", link_path.display());
+                errln!("nfua-shell-bin: cannot replace {}: {e}", link_path.display());
                 return ExitCode::from(1);
             }
         }
         if let Err(e) = symlink(target, &link_path) {
-            eprintln!("nfua-shell-bin: cannot symlink {} -> {}: {e}", link_path.display(), target.display());
+            errln!("nfua-shell-bin: cannot symlink {} -> {}: {e}", link_path.display(), target.display());
             return ExitCode::from(1);
         }
         created += 1;
     }
-    println!("installed {created} symlinks in {} -> {}", dir.display(), target.display());
+    outln!("installed {created} symlinks in {} -> {}", dir.display(), target.display());
     ExitCode::SUCCESS
 }
 
 fn print_help() {
-    println!("nfua-shell-bin {} — NFUA OS multi-call binary ({} applets)", env!("CARGO_PKG_VERSION"), APPLETS.len());
-    println!("Usage:");
-    println!("  nfua-shell-bin <applet> [args...]");
-    println!("  nfua-shell-bin --list");
-    println!("  nfua-shell-bin --install-symlinks <dir> [--target <bin-path>]");
-    println!("  <symlink-name> [args...]");
+    outln!("nfua-shell-bin {} — NFUA OS multi-call binary ({} applets)", env!("CARGO_PKG_VERSION"), APPLETS.len());
+    outln!("Usage:");
+    outln!("  nfua-shell-bin <applet> [args...]");
+    outln!("  nfua-shell-bin --list");
+    outln!("  nfua-shell-bin --install-symlinks <dir> [--target <bin-path>]");
+    outln!("  <symlink-name> [args...]");
 }
 
 fn main() -> ExitCode {
+    install_closed_pipe_exit();
     let args: Vec<String> = env::args().collect();
     let argv0_base = args
         .first()
@@ -260,25 +336,25 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("--version" | "-V") => {
-            println!("nfua-shell-bin {} ({} applets)", env!("CARGO_PKG_VERSION"), APPLETS.len());
+            outln!("nfua-shell-bin {} ({} applets)", env!("CARGO_PKG_VERSION"), APPLETS.len());
             return ExitCode::SUCCESS;
         }
         Some("--list") => {
             for &name in APPLETS {
-                println!("{name}");
+                outln!("{name}");
             }
             return ExitCode::SUCCESS;
         }
         Some("--install-symlinks") => {
             let Some(dir) = args.get(2) else {
-                eprintln!("nfua-shell-bin: --install-symlinks requires a target directory");
+                errln!("nfua-shell-bin: --install-symlinks requires a target directory");
                 return ExitCode::from(2);
             };
             let target = if args.get(3).map(String::as_str) == Some("--target") {
                 match args.get(4) {
                     Some(t) => std::path::PathBuf::from(t),
                     None => {
-                        eprintln!("nfua-shell-bin: --target requires a path");
+                        errln!("nfua-shell-bin: --target requires a path");
                         return ExitCode::from(2);
                     }
                 }
@@ -294,7 +370,7 @@ fn main() -> ExitCode {
             if lookup_applet(sub).is_some() {
                 let exe = env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("/proc/self/exe"));
                 let err = Command::new(exe).arg0(sub).args(&args[2..]).exec();
-                eprintln!("nfua-shell-bin: exec failed for {sub}: {err}");
+                errln!("nfua-shell-bin: exec failed for {sub}: {err}");
                 return ExitCode::from(126);
             }
         }
@@ -314,7 +390,7 @@ fn main() -> ExitCode {
         }
     }
 
-    eprintln!("nfua-shell-bin: unknown applet '{}'. Run `nfua-shell-bin --list`.", arg1.unwrap_or(argv0_base));
+    errln!("nfua-shell-bin: unknown applet '{}'. Run `nfua-shell-bin --list`.", arg1.unwrap_or(argv0_base));
     ExitCode::from(2)
 }
 
@@ -323,8 +399,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_print_macros_broken_pipe_panic_is_swallowed() {
+        let epipe = libc::EPIPE;
+        assert!(is_closed_stdio_pipe_panic(&format!(
+            "failed printing to stdout: Broken pipe (os error {epipe})"
+        )));
+        assert!(is_closed_stdio_pipe_panic(&format!(
+            "failed printing to stderr: Broken pipe (os error {epipe})"
+        )));
+        assert!(!is_closed_stdio_pipe_panic(
+            "failed printing to stdout: No space left on device (os error 28)"
+        ));
+        assert!(!is_closed_stdio_pipe_panic(&format!(
+            "index out of bounds (os error {epipe})"
+        )));
+        assert!(!is_closed_stdio_pipe_panic(""));
+    }
+
+    #[test]
     fn test_all_applets_registered_and_unique() {
-        assert_eq!(APPLETS.len(), 85, "expected 85 applets, got {}", APPLETS.len());
+        assert_eq!(APPLETS.len(), 89, "expected 89 applets, got {}", APPLETS.len());
         let mut seen = std::collections::BTreeSet::new();
         for &name in APPLETS {
             assert!(seen.insert(name), "duplicate applet name: {name}");
@@ -333,7 +427,11 @@ mod tests {
         // Also check -rs suffixes resolve cleanly
         assert!(lookup_applet("nfua-taskbar-rs").is_some());
         assert!(lookup_applet("nfua-powerd-rs").is_some());
+        assert!(lookup_applet("nfua-input-guard-rs").is_some());
         assert!(lookup_applet("nfua-polkit-agent-rs").is_some());
         assert!(lookup_applet("nfua-shell-rs").is_some());
+        assert!(lookup_applet("nfua-latency-probe-rs").is_some());
+        assert!(lookup_applet("nfua-archive-rs").is_some());
+        assert!(lookup_applet("nfua-arcworker-rs").is_some());
     }
 }

@@ -172,14 +172,16 @@ pub fn can_submit_env(result: &Value, env_map: &HashMap<String, String>) -> (boo
     if !has_cats {
         return (
             false,
-            "Run a Full Calibration benchmark before submitting.".into(),
+            nfua_common_rs::i18n::tr("Run a Full Calibration benchmark before submitting.").into(),
         );
     }
     if result.get("quick").and_then(Value::as_bool).unwrap_or(false) {
         return (
             false,
-            "Quick Run results cannot be submitted to the leaderboard. Run a Full Benchmark."
-                .into(),
+            nfua_common_rs::i18n::tr(
+                "Quick Run results cannot be submitted to the leaderboard. Run a Full Benchmark.",
+            )
+            .into(),
         );
     }
     (true, String::new())
@@ -214,10 +216,8 @@ pub fn sanitize_share_url(url: Option<&str>) -> String {
         return String::new();
     }
     // Reject unbalanced IPv6 brackets
-    if authority.contains('[') {
-        if !authority.starts_with('[') || !authority.contains(']') {
-            return String::new();
-        }
+    if authority.contains('[') && (!authority.starts_with('[') || !authority.contains(']')) {
+        return String::new();
     }
     // Host portion (strip optional :port)
     let host = if authority.starts_with('[') {

@@ -13,9 +13,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config::{self, FileSig};
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::modern_ui::{self, mix_rgb as modern_mix, ModernPaletteId, ModernTokens};
+use nfua_common_rs::paths;
 
 use crate::wake::Wake;
 use nfua_common_rs::scrollbar::VScrollbar;
@@ -25,7 +30,7 @@ use nfua_common_rs::shm_surface::{
     XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, UiStyle};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::json;
@@ -44,10 +49,11 @@ use crate::fdcore::{
 };
 use crate::file_jobs::{self, JobWaker};
 use crate::fs_data::{
-    build_breadcrumbs, create_new_folder, format_bytes_compact, list_directory,
+    build_breadcrumbs, create_new_folder, format_bytes_compact, list_directory, SortOrder,
     list_drives, list_recent_files, list_trash_entries, move_to_trash, populate_drive_stats,
     qa_fallback_icon, qa_icon_key, search_directory_recursive, sort_entries, AssetIcons,
     DirEntryItem, DriveInfo, ExplorerPrefs, Location, SortCol, ViewMode,
+    explorer_folder_pref, explorer_folders_file, folder_pref_in, FolderViewPref,
 };
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -67,7 +73,11 @@ const ROW_H: i32 = 22;
 const HEADER_H: i32 = 25;
 const NAV_ROW_H: i32 = 22;
 const SCROLL_W: i32 = 17;
+/// Smallest list scrollbar thumb (logical px). With 24 px a 2,000-item folder showed only a
+/// tiny nub in the top corner that read as "no scrollbar at all".
+const LIST_MIN_THUMB: i32 = 40;
 
+#[derive(Default)]
 pub struct RunOptions {
     pub theme_override: Option<bool>, // Some(true)=light, Some(false)=dark
     pub shot: Option<PathBuf>,
@@ -78,172 +88,229 @@ pub struct RunOptions {
     pub cancel_wake: Option<Wake>,
 }
 
-impl Default for RunOptions {
-    fn default() -> Self {
-        Self {
-            theme_override: None,
-            shot: None,
-            test_sock: None,
-            cancel_flag: None,
-            stop_flag: None,
-            cancel_wake: None,
-        }
-    }
+// ---------------------------------------------------------------------------
+// Palette (NFUA 5.0 Titanium Neon Dark / Clean Light + Cozy Warm / Pastel overrides)
+// ---------------------------------------------------------------------------
+
+type Rgb = (u8, u8, u8);
+
+#[cfg(test)]
+fn relative_luminance(rgb: Rgb) -> f64 {
+    theme::relative_luminance_rgb(rgb)
 }
 
-// ---------------------------------------------------------------------------
-// Palette (1:1 with look.py + chooser.py PAIRS)
-// ---------------------------------------------------------------------------
+fn channel_diff(a: Rgb, b: Rgb) -> i32 {
+    (i32::from(a.0) - i32::from(b.0))
+        .abs()
+        .max((i32::from(a.1) - i32::from(b.1)).abs())
+        .max((i32::from(a.2) - i32::from(b.2)).abs())
+}
+
+fn ensure_channel_diff(col: Rgb, bg: Rgb, towards: Rgb, min_diff: i32) -> Rgb {
+    if channel_diff(col, bg) >= min_diff {
+        return col;
+    }
+    for step in 1..=20 {
+        let cand = modern_mix(col, towards, step as f32 / 20.0);
+        if channel_diff(cand, bg) >= min_diff {
+            return cand;
+        }
+    }
+    towards
+}
+
+fn build_modern_tokens(
+    light: bool,
+    accent: Rgb,
+    palette_id: ModernPaletteId,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+) -> ModernTokens {
+    let accent_hex = format!("#{:02x}{:02x}{:02x}", accent.0, accent.1, accent.2);
+    let mut tok = ModernTokens::for_palette(palette_id, light, &accent_hex);
+    tok.apply_overrides(overrides);
+    tok
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Palette {
-    chrome: (u8, u8, u8),
-    chrome_line: (u8, u8, u8),
-    nav: (u8, u8, u8),
-    bg: (u8, u8, u8),
-    fd_bar: (u8, u8, u8),
-    fd_bar_line: (u8, u8, u8),
-    fd_bar_hover: (u8, u8, u8),
-    fd_bottom: (u8, u8, u8),
-    fd_bottom_line: (u8, u8, u8),
-    fd_field: (u8, u8, u8),
-    fd_field_border: (u8, u8, u8),
-    fd_field_hover: (u8, u8, u8),
-    text: (u8, u8, u8),
-    dim: (u8, u8, u8),
-    disabled: (u8, u8, u8),
-    placeholder: (u8, u8, u8),
-    border: (u8, u8, u8),
-    field_focus: (u8, u8, u8),
-    hover: (u8, u8, u8),
-    selfocus: (u8, u8, u8),
-    sel: (u8, u8, u8),
-    accent: (u8, u8, u8),
-    on_accent: (u8, u8, u8),
-    link: (u8, u8, u8),
-    arrow_hover: (u8, u8, u8),
-    crumb_hover: (u8, u8, u8),
-    crumb_near: (u8, u8, u8),
-    search_glyph: (u8, u8, u8),
-    nav_hover: (u8, u8, u8),
-    nav_current: (u8, u8, u8),
-    head_text: (u8, u8, u8),
-    head_line: (u8, u8, u8),
-    head_hover: (u8, u8, u8),
-    scroll_track: (u8, u8, u8),
-    scroll_handle: (u8, u8, u8),
-    button: (u8, u8, u8),
-    button_hover: (u8, u8, u8),
-    button_border: (u8, u8, u8),
-    button_border_hover: (u8, u8, u8),
-    bar_fill: (u8, u8, u8),
-    bar_full: (u8, u8, u8),
-    progress_track: (u8, u8, u8),
-    progress_border: (u8, u8, u8),
-    pin_tint: (u8, u8, u8),
+    rounded: bool,
+    chrome: Rgb,
+    chrome_line: Rgb,
+    nav: Rgb,
+    bg: Rgb,
+    fd_bar: Rgb,
+    fd_bar_line: Rgb,
+    fd_bar_hover: Rgb,
+    fd_bottom: Rgb,
+    fd_bottom_line: Rgb,
+    fd_field: Rgb,
+    fd_field_border: Rgb,
+    fd_field_hover: Rgb,
+    card2: Rgb,
+    text: Rgb,
+    dim: Rgb,
+    disabled: Rgb,
+    placeholder: Rgb,
+    border: Rgb,
+    field_focus: Rgb,
+    hover: Rgb,
+    selfocus: Rgb,
+    sel: Rgb,
+    accent: Rgb,
+    on_accent: Rgb,
+    link: Rgb,
+    arrow_hover: Rgb,
+    crumb_hover: Rgb,
+    crumb_near: Rgb,
+    search_glyph: Rgb,
+    nav_hover: Rgb,
+    nav_current: Rgb,
+    head_text: Rgb,
+    head_line: Rgb,
+    head_hover: Rgb,
+    scroll_track: Rgb,
+    /// 1 px line on the track's inner edge: the track stays visible even with a tiny thumb.
+    scroll_edge: Rgb,
+    scroll_handle: Rgb,
+    scroll_handle_hover: Rgb,
+    button: Rgb,
+    button_hover: Rgb,
+    button_pressed: Rgb,
+    button_border: Rgb,
+    button_border_hover: Rgb,
+    bar_fill: Rgb,
+    bar_full: Rgb,
+    progress_track: Rgb,
+    progress_border: Rgb,
+    pin_tint: Rgb,
 }
 
 impl Palette {
-    fn for_mode(light: bool, accent: (u8, u8, u8)) -> Self {
-        // Check boxes, the default button border and the name selection sit on this surface
-        let surface = if light { (0xf0, 0xf0, 0xf0) } else { (0x20, 0x20, 0x20) };
-        let accent = theme::ensure_visible_on_bg(accent, surface, 3.5);
-        let on_accent = theme::contrast_ink(accent);
-        if light {
-            Self {
-                chrome: (0xf5, 0xf6, 0xf7),
-                chrome_line: (0xda, 0xdb, 0xdc),
-                nav: (0xff, 0xff, 0xff),
-                bg: (0xff, 0xff, 0xff),
-                fd_bar: (0xff, 0xff, 0xff),
-                fd_bar_line: (0xe5, 0xe5, 0xe5),
-                fd_bar_hover: (0xe5, 0xf3, 0xff),
-                fd_bottom: (0xf0, 0xf0, 0xf0),
-                fd_bottom_line: (0xdf, 0xdf, 0xdf),
-                fd_field: (0xff, 0xff, 0xff),
-                fd_field_border: (0x7a, 0x7a, 0x7a),
-                fd_field_hover: (0x17, 0x17, 0x17),
-                text: (0x00, 0x00, 0x00),
-                dim: (0x44, 0x44, 0x44),
-                disabled: (0x6d, 0x6d, 0x6d),
-                placeholder: (0x6d, 0x6d, 0x6d),
-                border: (0xd9, 0xd9, 0xd9),
-                field_focus: accent,
-                hover: (0xe5, 0xf3, 0xff),
-                selfocus: (0xcc, 0xe8, 0xff),
-                sel: (0xd9, 0xd9, 0xd9),
-                accent,
-                on_accent,
-                link: (0x00, 0x66, 0xcc),
-                arrow_hover: (0x00, 0x67, 0xc0),
-                crumb_hover: (0xcc, 0xe8, 0xff),
-                crumb_near: (0xe5, 0xf3, 0xff),
-                search_glyph: (0x6d, 0x6d, 0x6d),
-                nav_hover: (0xe5, 0xf3, 0xff),
-                nav_current: (0xcc, 0xe8, 0xff),
-                head_text: (0x4c, 0x60, 0x7a),
-                head_line: (0xe5, 0xe5, 0xe5),
-                head_hover: (0xd9, 0xeb, 0xf9),
-                scroll_track: (0xf0, 0xf0, 0xf0),
-                scroll_handle: (0xcd, 0xcd, 0xcd),
-                button: (0xe1, 0xe1, 0xe1),
-                button_hover: (0xe5, 0xf1, 0xfb),
-                button_border: (0xad, 0xad, 0xad),
-                button_border_hover: accent,
-                bar_fill: (0x26, 0xa0, 0xda),
-                bar_full: (0xda, 0x26, 0x26),
-                progress_track: (0xe6, 0xe6, 0xe6),
-                progress_border: (0xbc, 0xbc, 0xbc),
-                pin_tint: (0x1f, 0x73, 0xc4),
-            }
-        } else {
-            Self {
-                chrome: (0x19, 0x19, 0x19),
-                chrome_line: (0x19, 0x19, 0x19),
-                nav: (0x19, 0x19, 0x19),
-                bg: (0x20, 0x20, 0x20),
-                fd_bar: (0x19, 0x19, 0x19),
-                fd_bar_line: (0x2b, 0x2b, 0x2b),
-                fd_bar_hover: (0x33, 0x33, 0x33),
-                fd_bottom: (0x20, 0x20, 0x20),
-                fd_bottom_line: (0x2b, 0x2b, 0x2b),
-                fd_field: (0x19, 0x19, 0x19),
-                fd_field_border: (0x7a, 0x7a, 0x7a),
-                fd_field_hover: (0xc8, 0xc8, 0xc8),
-                text: (0xff, 0xff, 0xff),
-                dim: (0xde, 0xde, 0xde),
-                disabled: (0x6d, 0x6d, 0x6d),
-                placeholder: (0xa0, 0xa0, 0xa0),
-                border: (0x53, 0x53, 0x53),
-                field_focus: (0x7a, 0x7a, 0x7a),
-                hover: (0x4d, 0x4d, 0x4d),
-                selfocus: (0x77, 0x77, 0x77),
-                sel: (0x33, 0x33, 0x33),
-                accent,
-                on_accent,
-                link: (0x4c, 0xc2, 0xff),
-                arrow_hover: (0x5f, 0xb7, 0xf5),
-                crumb_hover: (0x4d, 0x4d, 0x4d),
-                crumb_near: (0x3a, 0x3a, 0x3a),
-                search_glyph: (0xc8, 0xc8, 0xc8),
-                nav_hover: (0x2d, 0x2d, 0x2d),
-                nav_current: (0x33, 0x33, 0x33),
-                head_text: (0xde, 0xde, 0xde),
-                head_line: (0x63, 0x63, 0x63),
-                head_hover: (0x43, 0x43, 0x43),
-                scroll_track: (0x17, 0x17, 0x17),
-                scroll_handle: (0x4d, 0x4d, 0x4d),
-                button: (0x33, 0x33, 0x33),
-                button_hover: (0x3d, 0x3d, 0x3d),
-                button_border: (0x9b, 0x9b, 0x9b),
-                button_border_hover: (0xd6, 0xd6, 0xd6),
-                bar_fill: (0x26, 0xa0, 0xda),
-                bar_full: (0xda, 0x26, 0x26),
-                progress_track: (0xe6, 0xe6, 0xe6),
-                progress_border: (0xbc, 0xbc, 0xbc),
-                pin_tint: (0x3d, 0x8d, 0xd8),
-            }
+    #[cfg(test)]
+    fn for_mode(light: bool, accent: Rgb) -> Self {
+        Self::for_theme(
+            light,
+            accent,
+            UiStyle::Modern,
+            ModernPaletteId::TitaniumNeon,
+            &serde_json::Map::new(),
+        )
+    }
+
+    fn for_theme(
+        light: bool,
+        accent: Rgb,
+        style: UiStyle,
+        palette_id: ModernPaletteId,
+        overrides: &serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        let tok = build_modern_tokens(light, accent, palette_id, overrides);
+        let bg = tok.card;
+        let fd_bottom = tok.canvas;
+        let mut eff_accent = theme::ensure_visible_on_bg(tok.accent, fd_bottom, 3.5);
+        eff_accent = theme::ensure_visible_on_bg(eff_accent, bg, 3.5);
+        let on_accent = theme::contrast_ink(eff_accent);
+        let accent_soft = modern_mix(bg, eff_accent, if light { 0.14 } else { 0.24 });
+
+        let text = theme::ensure_visible_on_bg(tok.text, bg, 4.5);
+        let dim = theme::ensure_visible_on_bg(tok.muted, bg, 3.5);
+        let scroll_track = ensure_channel_diff(tok.card2, bg, text, 14);
+        let scroll_edge = ensure_channel_diff(tok.border, bg, text, 24);
+        let scroll_handle = ensure_channel_diff(tok.border_strong, bg, text, 56);
+        let scroll_handle_hover = modern_mix(scroll_handle, text, 0.25);
+
+        Self {
+            rounded: style.is_modern(),
+            chrome: tok.canvas,
+            chrome_line: tok.border,
+            nav: tok.sidebar,
+            bg,
+            fd_bar: tok.card2,
+            fd_bar_line: tok.border,
+            fd_bar_hover: tok.hover,
+            fd_bottom,
+            fd_bottom_line: tok.border,
+            fd_field: if light { tok.card } else { tok.sidebar },
+            fd_field_border: tok.border_strong,
+            fd_field_hover: modern_mix(tok.border_strong, text, 0.30),
+            card2: tok.card2,
+            text,
+            dim,
+            disabled: modern_mix(tok.muted, bg, 0.45),
+            placeholder: theme::ensure_visible_on_bg(tok.muted, bg, 3.2),
+            border: tok.border,
+            field_focus: eff_accent,
+            hover: tok.hover,
+            selfocus: modern_mix(bg, eff_accent, if light { 0.22 } else { 0.28 }),
+            sel: modern_mix(bg, tok.border_strong, if light { 0.32 } else { 0.42 }),
+            accent: eff_accent,
+            on_accent,
+            link: eff_accent,
+            arrow_hover: eff_accent,
+            crumb_hover: accent_soft,
+            crumb_near: tok.hover,
+            search_glyph: tok.muted,
+            nav_hover: tok.hover,
+            nav_current: modern_mix(tok.sidebar, eff_accent, if light { 0.16 } else { 0.24 }),
+            head_text: tok.muted,
+            head_line: tok.border,
+            head_hover: tok.hover,
+            scroll_track,
+            scroll_edge,
+            scroll_handle,
+            scroll_handle_hover,
+            button: tok.card2,
+            button_hover: tok.hover,
+            button_pressed: modern_mix(tok.hover, eff_accent, if light { 0.22 } else { 0.30 }),
+            button_border: tok.border_strong,
+            button_border_hover: eff_accent,
+            bar_fill: eff_accent,
+            bar_full: tok.danger,
+            progress_track: tok.card2,
+            progress_border: tok.border_strong,
+            pin_tint: eff_accent,
         }
+    }
+
+    fn radius(&self, lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.rounded {
+            ModernTokens::radius_px(lpx, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_box(
+        &self,
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r_lpx: i32,
+        scale: f32,
+        col: Rgb,
+    ) {
+        let r = self.radius(r_lpx, w, h, scale);
+        modern_ui::fill_rounded_rect(surf, x, y, w, h, r, col);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_box(
+        &self,
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r_lpx: i32,
+        thickness: i32,
+        scale: f32,
+        col: Rgb,
+    ) {
+        let r = self.radius(r_lpx, w, h, scale);
+        modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, thickness, col);
     }
 }
 
@@ -256,6 +323,8 @@ struct TextInput {
     text: String,
     cursor: usize, // char index
     anchor: Option<usize>,
+    dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
 }
 
 impl TextInput {
@@ -266,6 +335,8 @@ impl TextInput {
             text,
             cursor,
             anchor: None,
+            dragging: false,
+            last_click: None,
         }
     }
 
@@ -273,6 +344,7 @@ impl TextInput {
         self.text = s.into();
         self.cursor = self.text.chars().count();
         self.anchor = None;
+        self.dragging = false;
     }
 
     fn select_all(&mut self) {
@@ -381,7 +453,7 @@ impl TextInput {
         self.cursor = clamped;
     }
 
-    fn click_x(&mut self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) {
+    fn char_index_at_x(&self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) -> usize {
         let len = self.text.chars().count();
         let mut best = 0usize;
         let mut best_dist = rel_x.abs();
@@ -394,8 +466,110 @@ impl TextInput {
                 best = i;
             }
         }
-        self.cursor = best;
-        self.anchor = None;
+        best
+    }
+
+    fn word_bounds_at(&self, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    fn mouse_press_at(&mut self, idx: usize, rel_x: i32, scale: f32, shift: bool, now: Instant) {
+        let len = self.text.chars().count();
+        let idx = idx.min(len);
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !self.text.is_empty() => {
+                let (s, e) = self.word_bounds_at(idx);
+                self.anchor = Some(s);
+                self.cursor = e;
+                self.dragging = false;
+            }
+            3 if !self.text.is_empty() => {
+                self.select_all();
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx;
+                self.anchor = Some(idx);
+                self.dragging = true;
+            }
+        }
+    }
+
+    fn mouse_press_x(
+        &mut self,
+        rel_x: i32,
+        text_eng: &mut TextEngine,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let idx = self.char_index_at_x(rel_x, text_eng, scale);
+        self.mouse_press_at(idx, rel_x, scale, shift, now);
+    }
+
+    fn mouse_drag_x(&mut self, rel_x: i32, text_eng: &mut TextEngine, scale: f32) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let idx = self.char_index_at_x(rel_x, text_eng, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
     }
 }
 
@@ -650,17 +824,22 @@ fn draw_pin_glyph(surf: &mut ShmSurface, x: i32, y: i32, scale: f32, rgb: (u8, u
     surf.fill_rect(x + s(4), y + s(7), t, s(4), rgb);
 }
 
+struct TextInputStyle<'a> {
+    focused: bool,
+    placeholder: Option<&'a str>,
+    right_pad: i32,
+}
+
 fn draw_text_input(
     surf: &mut ShmSurface,
     text_eng: &mut TextEngine,
     rect: &Rect,
     inp: &TextInput,
-    focused: bool,
-    placeholder: Option<&str>,
-    right_pad: i32,
+    style: TextInputStyle<'_>,
     scale: f32,
     pal: &Palette,
 ) {
+    let TextInputStyle { focused, placeholder, right_pad } = style;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pad_l = s(6);
     let tx = rect.x + pad_l;
@@ -801,6 +980,10 @@ struct ChooserState {
     sort_col: SortCol,
     sort_asc: bool,
     view_mode: ViewMode,
+    /// View for folders without a remembered one (the dialog's global `view` setting).
+    default_view: ViewMode,
+    /// Explorer's per-folder memory (`folders.json`): read-only, never written here.
+    explorer_folders: PathBuf,
     nav_visible: bool,
     nav_width_log: i32,
     nav_scroll: usize,
@@ -823,13 +1006,31 @@ struct ChooserState {
     focus: FocusTarget,
     list_has_focus_ring: bool,
     hover: Option<HitId>,
+    pressed: Option<HitId>,
     dragging_splitter: bool,
     dragging_sb: Option<ScrollDrag>,
+    dragging_text: Option<FocusTarget>,
     file_clip: Option<FileClipboard>,
     col_widths_log: [i32; 4], // Name, Date modified, Type, Size
     light: bool,
     accent: (u8, u8, u8),
+    ui_style: UiStyle,
+    palette_id: ModernPaletteId,
+    custom_colors: serde_json::Map<String, serde_json::Value>,
     jobs: JobWaker,
+    mapped_at: Instant,
+}
+
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+
+const SUBMIT_ARM_DELAY: Duration = Duration::from_millis(400);
+
+fn effective_window_title(req: &DialogRequest) -> String {
+    if req.app_id.is_empty() || req.title.contains(&req.app_id) {
+        req.title.clone()
+    } else {
+        format!("{} — {}", req.title, req.app_id)
+    }
 }
 
 impl ChooserState {
@@ -845,11 +1046,12 @@ impl ChooserState {
             req.filter_index.min(req.filters.len() - 1)
         };
         let mut name_input = TextInput::default();
+        // Never pre-fill name_input from untrusted current_name in Open mode.
+        if !req.current_name.is_empty() && req.mode == DialogMode::Save {
+            name_input.set_text(&req.current_name);
+            name_input.select_stem();
+        }
         let focus = if req.mode == DialogMode::Save {
-            if !req.current_name.is_empty() {
-                name_input.set_text(&req.current_name);
-                name_input.select_stem();
-            }
             FocusTarget::FileName
         } else {
             FocusTarget::FileList
@@ -871,6 +1073,10 @@ impl ChooserState {
             sort_col: SortCol::Name,
             sort_asc: true,
             view_mode,
+            default_view: view_mode,
+            explorer_folders: explorer_folders_file(&nfua_common_rs::paths::xdg_base(
+                nfua_common_rs::paths::XdgKind::Config,
+            )),
             nav_visible: true,
             nav_width_log: 200,
             nav_scroll: 0,
@@ -891,19 +1097,69 @@ impl ChooserState {
             focus,
             list_has_focus_ring: false,
             hover: None,
+            pressed: None,
             dragging_splitter: false,
             dragging_sb: None,
+            dragging_text: None,
             file_clip: None,
             col_widths_log: [330, 130, 150, 90],
             light,
             accent,
+            ui_style: UiStyle::Modern,
+            palette_id: ModernPaletteId::TitaniumNeon,
+            custom_colors: serde_json::Map::new(),
             jobs: JobWaker::new(),
+            mapped_at: Instant::now(),
         };
         // Nothing is selected when the dialog opens: the first arrow key selects the first item.
         // (An implicit selection made "Select Folder" return the first subfolder instead of the
         // folder on screen, and Enter in Open dive into it.)
+        st.apply_folder_prefs();
         st.reload();
         st
+    }
+
+    fn sync_theme_from_files(&mut self, theme_override: Option<bool>) {
+        let th = theme::current_theme();
+        self.light = theme_override.unwrap_or(th.apps_mode == ThemeMode::Light);
+        self.accent = theme::hex_to_rgb(&th.accent).unwrap_or((0, 120, 215));
+        self.ui_style = theme::effective_ui_style("filedialog");
+        self.palette_id = modern_ui::current_palette_id();
+        self.custom_colors = modern_ui::current_custom_colors();
+    }
+
+    fn palette(&self) -> Palette {
+        Palette::for_theme(
+            self.light,
+            self.accent,
+            self.ui_style,
+            self.palette_id,
+            &self.custom_colors,
+        )
+    }
+
+    /// Sort / view for the folder on screen: a choice made earlier in this dialog for that
+    /// folder, else Explorer's per-folder setting, else Name A-Z and the default view.
+    fn folder_pref(&self) -> Option<FolderViewPref> {
+        let Location::Dir(dir) = &self.loc else {
+            return None;
+        };
+        let explorer = explorer_folder_pref(&self.explorer_folders, dir);
+        let own = folder_pref_in(&self.settings.folder_entries(), dir);
+        match (explorer, own) {
+            (None, None) => None,
+            (e, o) => Some(e.unwrap_or_default().overlay(o.unwrap_or_default())),
+        }
+    }
+
+    /// Apply [`Self::folder_pref`] on entering a folder (before listing it).
+    fn apply_folder_prefs(&mut self) {
+        if !matches!(self.loc, Location::Dir(_)) {
+            return;
+        }
+        let pref = self.folder_pref().unwrap_or_default();
+        (self.sort_col, self.sort_asc) = pref.sort.unwrap_or((SortCol::Name, true));
+        self.view_mode = pref.view.unwrap_or(self.default_view);
     }
 
     fn current_filter(&self) -> Option<&FileFilter> {
@@ -936,8 +1192,7 @@ impl ChooserState {
                         flt.as_ref(),
                         typed.as_deref(),
                         &q,
-                        self.sort_col,
-                        self.sort_asc,
+                        SortOrder { col: self.sort_col, asc: self.sort_asc },
                     )
                 }
             }
@@ -1004,6 +1259,7 @@ impl ChooserState {
         self.selected.clear();
         self.last_clicked = None;
         self.list_scroll = 0;
+        self.apply_folder_prefs();
 
         // Clear File name box on navigation in Open/Folder unless holding a typed glob pattern
         if self.req.mode != DialogMode::Save {
@@ -1056,18 +1312,14 @@ impl ChooserState {
         let mut out = Vec::new();
         out.push(NavItem {
             kind: NavKind::QuickAccessHeader,
-            label: "Quick access".into(),
+            label: i18n::tr("Fast Access").into(),
             icon_key: "quick_access".into(),
             fallback_icon: "starred",
             indent: 0,
             pinned: false,
         });
         for p in &self.prefs.pins {
-            let label = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Folder")
-                .to_string();
+            let label = localized_pin_label(p);
             out.push(NavItem {
                 kind: NavKind::PinnedDir(p.clone()),
                 label,
@@ -1079,7 +1331,7 @@ impl ChooserState {
         }
         out.push(NavItem {
             kind: NavKind::Recent,
-            label: "Recent files".into(),
+            label: i18n::tr("Recent files").into(),
             icon_key: "qa_recent".into(),
             fallback_icon: "document-open-recent",
             indent: 0,
@@ -1095,7 +1347,7 @@ impl ChooserState {
         });
         out.push(NavItem {
             kind: NavKind::ThisPcHeader,
-            label: "My PC".into(),
+            label: i18n::tr("My PC").into(),
             icon_key: "this_pc".into(),
             fallback_icon: "computer",
             indent: 0,
@@ -1117,7 +1369,7 @@ impl ChooserState {
         }
         out.push(NavItem {
             kind: NavKind::Network,
-            label: "Network".into(),
+            label: i18n::t(MsgKey::Network).into(),
             icon_key: "network".into(),
             fallback_icon: "network-workgroup",
             indent: 0,
@@ -1125,7 +1377,7 @@ impl ChooserState {
         });
         out.push(NavItem {
             kind: NavKind::Trash,
-            label: "Recycle Bin".into(),
+            label: i18n::tr("Recycle Bin").into(),
             icon_key: "trash_empty".into(),
             fallback_icon: "user-trash",
             indent: 0,
@@ -1152,6 +1404,10 @@ impl ChooserState {
                     self.name_input.set_text(&dirs[0].name);
                     self.name_edited = false;
                     self.from_selection = true;
+                } else if self.from_selection {
+                    self.name_input.set_text("");
+                    self.name_edited = false;
+                    self.from_selection = false;
                 }
             }
             DialogMode::Save => {
@@ -1209,15 +1465,30 @@ impl ChooserState {
             self.sort_asc = true;
         }
         sort_entries(&mut self.entries, self.sort_col, self.sort_asc);
+        // Remembered in the dialog's own config (Explorer's folders.json stays untouched)
+        if let Location::Dir(dir) = &self.loc {
+            self.settings
+                .remember_folder(dir, Some((self.sort_col.as_key(), !self.sort_asc)), None);
+        }
     }
 
     fn set_view_mode(&mut self, v: ViewMode) {
         self.view_mode = v;
+        self.default_view = v;
         self.settings.set_value("view", json!(v.as_str()));
+        if let Location::Dir(dir) = &self.loc {
+            self.settings.remember_folder(dir, None, Some(v.as_str()));
+        }
     }
 
     fn bottom_panel_height_log(&self) -> i32 {
-        let rows = if self.req.mode == DialogMode::Save { 3 } else { 2 };
+        let rows = if self.req.mode == DialogMode::Save
+            || (self.req.mode == DialogMode::SaveFiles && !self.req.files.is_empty())
+        {
+            3
+        } else {
+            2
+        };
         9 + 11 + rows * 23 + (rows - 1) * 7
     }
 
@@ -1292,6 +1563,52 @@ struct RenderOut {
     filter_rect: Rect,
 }
 
+fn localized_pin_label(p: &Path) -> String {
+    let home = paths::home_dir();
+    if p == home {
+        return i18n::t(MsgKey::Home).to_string();
+    }
+    if p == home.join("Desktop") {
+        return i18n::t(MsgKey::Desktop).to_string();
+    }
+    if p == home.join("Documents") {
+        return i18n::t(MsgKey::Documents).to_string();
+    }
+    if p == home.join("Downloads") {
+        return i18n::t(MsgKey::Downloads).to_string();
+    }
+    if p == home.join("Pictures") {
+        return i18n::t(MsgKey::Pictures).to_string();
+    }
+    if p == home.join("Music") {
+        return i18n::t(MsgKey::Music).to_string();
+    }
+    if p == home.join("Videos") {
+        return i18n::t(MsgKey::Videos).to_string();
+    }
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| i18n::tr("Folder"))
+        .to_string()
+}
+
+fn localized_type_label(raw: &str) -> std::borrow::Cow<'_, str> {
+    if i18n::current_locale() == "en" {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let exact = i18n::tr_dyn(raw);
+    if exact.as_ref() != raw {
+        return exact;
+    }
+    if let Some(ext) = raw.strip_suffix(" File") {
+        return std::borrow::Cow::Owned(format!("{} {ext}", i18n::tr("File")));
+    }
+    if let Some(ext) = raw.strip_suffix(" Audio") {
+        return std::borrow::Cow::Owned(format!("{} {ext}", i18n::tr("Audio")));
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 fn render_dialog(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1302,8 +1619,15 @@ fn render_dialog(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
-    let pal = Palette::for_mode(st.light, st.accent);
+    let pal = st.palette();
     let mut hits = Vec::with_capacity(96);
+    // Thumbnail priority: drop queued decodes of another folder or of items no longer drawn,
+    // so what this frame shows is decoded first.
+    icons.set_thumb_scope(match &st.loc {
+        Location::Dir(d) => Some(d.as_path()),
+        _ => None,
+    });
+    icons.begin_thumb_frame();
 
     surf.clear(pal.bg);
     let (asc, _, lh) = text.line_metrics(UI_LPX, scale, FontRole::UiRegular);
@@ -1356,13 +1680,13 @@ fn render_dialog(
 
     // Address bar
     let addr_rect = Rect::new(cx, field_y, addr_w, field_h);
-    surf.fill_rect(addr_rect.x, addr_rect.y, addr_rect.w, addr_rect.h, pal.nav);
+    pal.fill_box(surf, addr_rect.x, addr_rect.y, addr_rect.w, addr_rect.h, 6, scale, pal.nav);
     let addr_bdr = if st.focus == FocusTarget::AddressEdit {
         pal.field_focus
     } else {
         pal.border
     };
-    surf.stroke_rect(addr_rect.x, addr_rect.y, addr_rect.w, addr_rect.h, px1, addr_bdr);
+    pal.stroke_box(surf, addr_rect.x, addr_rect.y, addr_rect.w, addr_rect.h, 6, px1, scale, addr_bdr);
 
     // Location icon inside address bar
     let loc_icon = match st.loc {
@@ -1404,12 +1728,14 @@ fn render_dialog(
             text,
             &edit_r,
             &st.addr_input,
-            true,
-            None,
-            s(4),
+            TextInputStyle { focused: true, placeholder: None, right_pad: s(4) },
             scale,
             &pal,
         );
+        hits.push(HitBox {
+            rect: edit_r,
+            id: HitId::AddrEmpty,
+        });
     } else {
         let crumbs = build_breadcrumbs(&st.loc, &st.drives);
         let chev_w = s(15);
@@ -1523,22 +1849,24 @@ fn render_dialog(
 
     // Search box
     let search_rect = Rect::new(addr_rect.x + addr_rect.w + gap, field_y, search_w, field_h);
-    surf.fill_rect(search_rect.x, search_rect.y, search_rect.w, search_rect.h, pal.nav);
+    pal.fill_box(surf, search_rect.x, search_rect.y, search_rect.w, search_rect.h, 6, scale, pal.nav);
     let search_bdr = if st.focus == FocusTarget::SearchBox {
         pal.field_focus
     } else {
         pal.border
     };
-    surf.stroke_rect(search_rect.x, search_rect.y, search_rect.w, search_rect.h, px1, search_bdr);
-    let ph_text = format!("Search {}", st.loc.label());
+    pal.stroke_box(surf, search_rect.x, search_rect.y, search_rect.w, search_rect.h, 6, px1, scale, search_bdr);
+    let ph_text = format!("{} {}", i18n::t(MsgKey::Search), st.loc.label());
     draw_text_input(
         surf,
         text,
         &search_rect,
         &st.search_input,
-        st.focus == FocusTarget::SearchBox,
-        Some(&ph_text),
-        s(24),
+        TextInputStyle {
+            focused: st.focus == FocusTarget::SearchBox,
+            placeholder: Some(&ph_text),
+            right_pad: s(24),
+        },
         scale,
         &pal,
     );
@@ -1592,17 +1920,21 @@ fn render_dialog(
         surf.fill_rect(0, cmd_y + cmd_h - px1, pw, px1, pal.fd_bar_line);
 
         // Organize button
-        let org_tw = text.measure_width("Organize", UI_LPX, scale, FontRole::UiRegular);
+        let org_lbl = i18n::tr("Organize");
+        let org_tw = text.measure_width(org_lbl, UI_LPX, scale, FontRole::UiRegular);
         let org_w = org_tw + s(30);
         let btn_h = s(26);
         let btn_y = cmd_y + (cmd_h - btn_h) / 2;
         organize_rect = Rect::new(s(6), btn_y, org_w, btn_h);
         if st.hover.as_ref() == Some(&HitId::Organize) {
-            surf.fill_rect(
+            pal.fill_box(
+                surf,
                 organize_rect.x,
                 organize_rect.y,
                 organize_rect.w,
                 organize_rect.h,
+                6,
+                scale,
                 pal.fd_bar_hover,
             );
         }
@@ -1612,7 +1944,7 @@ fn render_dialog(
             organize_rect.x + s(8),
             ty,
             organize_rect.x + organize_rect.w - s(16),
-            "Organize",
+            org_lbl,
             UI_LPX,
             scale,
             FontRole::UiRegular,
@@ -1634,17 +1966,18 @@ fn render_dialog(
 
         // New folder button
         let nf_enabled = st.loc.current_dir().is_some();
-        let nf_tw = text.measure_width("New folder", UI_LPX, scale, FontRole::UiRegular);
+        let nf_lbl = i18n::t(MsgKey::NewFolder);
+        let nf_tw = text.measure_width(nf_lbl, UI_LPX, scale, FontRole::UiRegular);
         let nf_rect = Rect::new(organize_rect.x + organize_rect.w + s(4), btn_y, nf_tw + s(18), btn_h);
         if nf_enabled && st.hover.as_ref() == Some(&HitId::NewFolder) {
-            surf.fill_rect(nf_rect.x, nf_rect.y, nf_rect.w, nf_rect.h, pal.fd_bar_hover);
+            pal.fill_box(surf, nf_rect.x, nf_rect.y, nf_rect.w, nf_rect.h, 6, scale, pal.fd_bar_hover);
         }
         surf.draw_text(
             text,
             nf_rect.x + s(9),
             ty,
             nf_rect.x + nf_rect.w - s(4),
-            "New folder",
+            nf_lbl,
             UI_LPX,
             scale,
             FontRole::UiRegular,
@@ -1662,10 +1995,10 @@ fn render_dialog(
         let v_cycle_rect = Rect::new(view_rect.x, view_rect.y, vw - v_drop_w, btn_h);
         let v_drop_rect = Rect::new(view_rect.x + vw - v_drop_w, view_rect.y, v_drop_w, btn_h);
         if st.hover.as_ref() == Some(&HitId::ViewCycle) {
-            surf.fill_rect(v_cycle_rect.x, v_cycle_rect.y, v_cycle_rect.w, v_cycle_rect.h, pal.fd_bar_hover);
+            pal.fill_box(surf, v_cycle_rect.x, v_cycle_rect.y, v_cycle_rect.w, v_cycle_rect.h, 6, scale, pal.fd_bar_hover);
         }
         if st.hover.as_ref() == Some(&HitId::ViewDrop) {
-            surf.fill_rect(v_drop_rect.x, v_drop_rect.y, v_drop_rect.w, v_drop_rect.h, pal.fd_bar_hover);
+            pal.fill_box(surf, v_drop_rect.x, v_drop_rect.y, v_drop_rect.w, v_drop_rect.h, 6, scale, pal.fd_bar_hover);
         }
         // Classic 3-dot + 3-bar details sheet icon
         let gx = view_rect.x + s(8);
@@ -1747,9 +2080,22 @@ fn render_dialog(
                     };
                     let hid = HitId::NavRow(idx);
                     if is_active {
-                        surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.nav_current);
+                        if pal.rounded {
+                            let pill_x = rr.x + s(4);
+                            let pill_w = (rr.w - s(8)).max(1);
+                            pal.fill_box(surf, pill_x, rr.y + px1, pill_w, (rr.h - px1 * 2).max(1), 6, scale, pal.nav_current);
+                            let ind_h = (rr.h - s(8)).max(s(8));
+                            let ind_y = rr.y + (rr.h - ind_h) / 2;
+                            pal.fill_box(surf, pill_x + s(2), ind_y, s(3).max(2), ind_h, 2, scale, pal.accent);
+                        } else {
+                            surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.nav_current);
+                        }
                     } else if st.hover.as_ref() == Some(&hid) {
-                        surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.nav_hover);
+                        if pal.rounded {
+                            pal.fill_box(surf, rr.x + s(4), rr.y + px1, (rr.w - s(8)).max(1), (rr.h - px1 * 2).max(1), 6, scale, pal.nav_hover);
+                        } else {
+                            surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.nav_hover);
+                        }
                     }
                     let ix = s(14) + it.indent * s(12);
                     let iy = ny + (ih - s(16)) / 2;
@@ -1804,9 +2150,7 @@ fn render_dialog(
                 ) {
                     let active = st.hover.as_ref() == Some(&HitId::NavScrollbar)
                         || matches!(st.dragging_sb, Some(ScrollDrag::Nav(_)));
-                    let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-                    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-                    surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+                    draw_vscrollbar(surf, &sb, active, &pal, px1, scale);
                     hits.push(HitBox {
                         rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                         id: HitId::NavScrollbar,
@@ -1856,17 +2200,23 @@ fn render_dialog(
     let pad_t = s(9);
     let row_gap = s(7);
     let field_box_h = s(23);
-    let lab_w = s(86);
     let col_gap = s(8);
 
     // Row 1: File name / Folder box (+ inline filter dropdown in Open mode!)
     let r1_y = bottom_y + pad_t;
     let name_lbl = if matches!(st.req.mode, DialogMode::Folder | DialogMode::SaveFiles) {
-        "Folder:"
+        i18n::tr("Folder:")
     } else {
-        "File name:"
+        i18n::tr("File name:")
     };
     let nlw = text.measure_width(name_lbl, UI_LPX, scale, FontRole::UiRegular);
+    let save_type_lbl = i18n::tr("Save as type:");
+    let tlw = if st.req.mode == DialogMode::Save {
+        text.measure_width(save_type_lbl, UI_LPX, scale, FontRole::UiRegular)
+    } else {
+        0
+    };
+    let lab_w = s(86).max(nlw + s(4)).max(tlw + s(4)).min(s(160));
     let r1_ty = r1_y + (field_box_h - lh) / 2 + asc;
     surf.draw_text(
         text,
@@ -1882,9 +2232,16 @@ fn render_dialog(
 
     let name_x = pad_l + lab_w + col_gap;
     let show_open_filter = st.req.mode == DialogMode::Open && !st.req.filters.is_empty();
-    let open_filter_w = if show_open_filter { s(230) } else { 0 };
-    let name_w = (pw - pad_r - name_x - if show_open_filter { open_filter_w + col_gap } else { 0 })
-        .max(s(80));
+    let row_avail = (pw - pad_r - name_x).max(s(120));
+    let open_filter_w = if show_open_filter {
+        let max_fit = (row_avail - col_gap - s(80)).max(s(64));
+        let prop = (row_avail * 38 / 100).max(s(64));
+        s(230).min(max_fit).min(prop.max(s(120).min(max_fit)))
+    } else {
+        0
+    };
+    let name_w = (row_avail - if show_open_filter { open_filter_w + col_gap } else { 0 })
+        .max(s(64));
     let name_rect = Rect::new(name_x, r1_y, name_w, field_box_h);
     let name_bdr = if st.focus == FocusTarget::FileName {
         pal.accent
@@ -1895,16 +2252,18 @@ fn render_dialog(
     } else {
         pal.fd_field_border
     };
-    surf.fill_rect(name_rect.x, name_rect.y, name_rect.w, name_rect.h, pal.fd_field);
-    surf.stroke_rect(name_rect.x, name_rect.y, name_rect.w, name_rect.h, px1, name_bdr);
+    pal.fill_box(surf, name_rect.x, name_rect.y, name_rect.w, name_rect.h, 6, scale, pal.fd_field);
+    pal.stroke_box(surf, name_rect.x, name_rect.y, name_rect.w, name_rect.h, 6, px1, scale, name_bdr);
     draw_text_input(
         surf,
         text,
         &name_rect,
         &st.name_input,
-        st.focus == FocusTarget::FileName,
-        None,
-        s(20),
+        TextInputStyle {
+            focused: st.focus == FocusTarget::FileName,
+            placeholder: None,
+            right_pad: s(20),
+        },
         scale,
         &pal,
     );
@@ -1947,8 +2306,7 @@ fn render_dialog(
     let mut btn_row_y = r1_y + field_box_h + row_gap;
     if st.req.mode == DialogMode::Save {
         let r2_y = btn_row_y;
-        let t_lbl = "Save as type:";
-        let tlw = text.measure_width(t_lbl, UI_LPX, scale, FontRole::UiRegular);
+        let t_lbl = save_type_lbl;
         let r2_ty = r2_y + (field_box_h - lh) / 2 + asc;
         surf.draw_text(
             text,
@@ -1978,20 +2336,61 @@ fn render_dialog(
             });
         }
         btn_row_y = r2_y + field_box_h + row_gap;
+    } else if st.req.mode == DialogMode::SaveFiles && !st.req.files.is_empty() {
+        let r2_y = btn_row_y;
+        let files_lbl = i18n::tr("Files:");
+        let flw = text.measure_width(files_lbl, UI_LPX, scale, FontRole::UiRegular);
+        let r2_ty = r2_y + (field_box_h - lh) / 2 + asc;
+        surf.draw_text(
+            text,
+            pad_l + lab_w - flw,
+            r2_ty,
+            pad_l + lab_w,
+            files_lbl,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let list_r = Rect::new(name_x, r2_y, (pw - pad_r - name_x).max(s(80)), field_box_h);
+        pal.fill_box(surf, list_r.x, list_r.y, list_r.w, list_r.h, 6, scale, pal.fd_field);
+        pal.stroke_box(surf, list_r.x, list_r.y, list_r.w, list_r.h, 6, px1, scale, pal.fd_field_border);
+        let preview = format!("({}) {}", st.req.files.len(), st.req.files.join(", "));
+        let elided = text.elide_right(
+            &preview,
+            (list_r.w - s(12)).max(s(40)),
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+        );
+        surf.draw_text(
+            text,
+            list_r.x + s(6),
+            r2_ty,
+            list_r.x + list_r.w - s(6),
+            &elided,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        btn_row_y = r2_y + field_box_h + row_gap;
     }
 
     // Action Row: Hide Folders (Save) + Portal Choices + Open/Save + Cancel
     let act_h = s(23);
     let act_ty = btn_row_y + (act_h - lh) / 2 + asc;
+    let mut choices_min_x = pad_l + s(130);
 
     if st.req.mode == DialogMode::Save {
         let hide_lbl = if st.collapsed {
-            "Browse Folders"
+            i18n::tr("Browse Folders")
         } else {
-            "Hide Folders"
+            i18n::tr("Hide Folders")
         };
         let hw = text.measure_width(hide_lbl, UI_LPX, scale, FontRole::UiRegular) + s(24);
         let hr = Rect::new(pad_l, btn_row_y, hw, act_h);
+        choices_min_x = choices_min_x.max(hr.x + hr.w + s(8));
         let h_col = if st.hover.as_ref() == Some(&HitId::HideFolders) {
             pal.link
         } else {
@@ -2023,12 +2422,42 @@ fn render_dialog(
         });
     }
 
+    // Always display requesting app_id visibly in dialog chrome when provided.
+    let app_badge_x = if st.req.mode == DialogMode::Save {
+        choices_min_x
+    } else {
+        pad_l
+    };
+
     // Cancel & Accept buttons at right end
-    let cancel_w = s(88);
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let can_tw = text.measure_width(cancel_lbl, UI_LPX, scale, FontRole::UiRegular);
+    let cancel_w = (can_tw + s(28)).max(s(88));
     let accept_tw = text.measure_width(&st.req.accept_label, UI_LPX, scale, FontRole::UiRegular);
     let accept_w = (accept_tw + s(32)).max(s(88));
     let cancel_rect = Rect::new(pw - pad_r - cancel_w, btn_row_y, cancel_w, act_h);
     let accept_rect = Rect::new(cancel_rect.x - col_gap - accept_w, btn_row_y, accept_w, act_h);
+
+    if !st.req.app_id.is_empty() {
+        let app_max_w = (accept_rect.x - app_badge_x - s(16)).max(0);
+        if app_max_w > s(48) {
+            let badge_txt = format!("{}: {}", i18n::tr("App"), st.req.app_id);
+            let elided = text.elide_right(&badge_txt, app_max_w, UI_LPX, scale, FontRole::UiRegular);
+            let bw = text.measure_width(&elided, UI_LPX, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                app_badge_x,
+                act_ty,
+                app_badge_x + app_max_w,
+                &elided,
+                UI_LPX,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+            choices_min_x = choices_min_x.max(app_badge_x + bw + s(10));
+        }
+    }
 
     // Portal choices (left of Accept button)
     let mut ch_x = accept_rect.x - s(14);
@@ -2036,13 +2465,13 @@ fn render_dialog(
         if ch.is_check() {
             let cw = text.measure_width(&ch.label, UI_LPX, scale, FontRole::UiRegular) + s(22);
             ch_x -= cw;
-            if ch_x > pad_l + s(130) {
+            if ch_x > choices_min_x {
                 let cr = Rect::new(ch_x, btn_row_y, cw, act_h);
                 let box_sz = s(13);
                 let by = cr.y + (cr.h - box_sz) / 2;
                 let checked = ch.value == "true";
                 if checked {
-                    surf.fill_rect(cr.x, by, box_sz, box_sz, pal.accent);
+                    pal.fill_box(surf, cr.x, by, box_sz, box_sz, 3, scale, pal.accent);
                     // Crisp tick in the ink that reads on the accent
                     draw_line(
                         surf,
@@ -2063,8 +2492,8 @@ fn render_dialog(
                         pal.on_accent,
                     );
                 } else {
-                    surf.fill_rect(cr.x, by, box_sz, box_sz, pal.fd_field);
-                    surf.stroke_rect(cr.x, by, box_sz, box_sz, px1, pal.fd_field_border);
+                    pal.fill_box(surf, cr.x, by, box_sz, box_sz, 3, scale, pal.fd_field);
+                    pal.stroke_box(surf, cr.x, by, box_sz, box_sz, 3, px1, scale, pal.fd_field_border);
                 }
                 surf.draw_text(
                     text,
@@ -2100,7 +2529,7 @@ fn render_dialog(
             let lw_txt = text.measure_width(&lbl_txt, UI_LPX, scale, FontRole::UiRegular);
             let total_w = lw_txt + s(6) + combo_w;
             ch_x -= total_w;
-            if ch_x > pad_l + s(130) {
+            if ch_x > choices_min_x {
                 surf.draw_text(
                     text,
                     ch_x,
@@ -2113,8 +2542,8 @@ fn render_dialog(
                     pal.text,
                 );
                 let cb_r = Rect::new(ch_x + lw_txt + s(6), btn_row_y, combo_w, act_h);
-                surf.fill_rect(cb_r.x, cb_r.y, cb_r.w, cb_r.h, pal.fd_field);
-                surf.stroke_rect(cb_r.x, cb_r.y, cb_r.w, cb_r.h, px1, pal.fd_field_border);
+                pal.fill_box(surf, cb_r.x, cb_r.y, cb_r.w, cb_r.h, 6, scale, pal.fd_field);
+                pal.stroke_box(surf, cb_r.x, cb_r.y, cb_r.w, cb_r.h, 6, px1, scale, pal.fd_field_border);
                 surf.draw_text(
                     text,
                     cb_r.x + s(6),
@@ -2144,27 +2573,40 @@ fn render_dialog(
         }
     }
 
-    // Default Accept button (classic button fill + 2px accent border!)
+    // Default Accept button (button fill + 2px accent border, rounded or sharp per UiStyle)
     let acc_hov = st.hover.as_ref() == Some(&HitId::Accept);
-    surf.fill_rect(
+    let acc_prs = st.pressed.as_ref() == Some(&HitId::Accept) && acc_hov;
+    pal.fill_box(
+        surf,
         accept_rect.x,
         accept_rect.y,
         accept_rect.w,
         accept_rect.h,
-        if acc_hov { pal.button_hover } else { pal.button },
+        6,
+        scale,
+        if acc_prs {
+            pal.button_pressed
+        } else if acc_hov {
+            pal.button_hover
+        } else {
+            pal.button
+        },
     );
-    surf.stroke_rect(
+    pal.stroke_box(
+        surf,
         accept_rect.x,
         accept_rect.y,
         accept_rect.w,
         accept_rect.h,
+        6,
         px2,
+        scale,
         pal.accent,
     );
     surf.draw_text(
         text,
         accept_rect.x + (accept_rect.w - accept_tw) / 2,
-        act_ty,
+        act_ty + if acc_prs { px1 } else { 0 },
         accept_rect.x + accept_rect.w - s(4),
         &st.req.accept_label,
         UI_LPX,
@@ -2179,32 +2621,44 @@ fn render_dialog(
 
     // Cancel button
     let can_hov = st.hover.as_ref() == Some(&HitId::Cancel);
-    surf.fill_rect(
+    let can_prs = st.pressed.as_ref() == Some(&HitId::Cancel) && can_hov;
+    pal.fill_box(
+        surf,
         cancel_rect.x,
         cancel_rect.y,
         cancel_rect.w,
         cancel_rect.h,
-        if can_hov { pal.button_hover } else { pal.button },
+        6,
+        scale,
+        if can_prs {
+            pal.button_pressed
+        } else if can_hov {
+            pal.button_hover
+        } else {
+            pal.button
+        },
     );
-    surf.stroke_rect(
+    pal.stroke_box(
+        surf,
         cancel_rect.x,
         cancel_rect.y,
         cancel_rect.w,
         cancel_rect.h,
+        6,
         px1,
-        if can_hov {
+        scale,
+        if can_prs || can_hov {
             pal.button_border_hover
         } else {
             pal.button_border
         },
     );
-    let can_tw = text.measure_width("Cancel", UI_LPX, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         cancel_rect.x + (cancel_rect.w - can_tw) / 2,
-        act_ty,
+        act_ty + if can_prs { px1 } else { 0 },
         cancel_rect.x + cancel_rect.w - s(4),
-        "Cancel",
+        cancel_lbl,
         UI_LPX,
         scale,
         FontRole::UiRegular,
@@ -2246,20 +2700,22 @@ fn draw_filter_combo(
     } else {
         pal.fd_field_border
     };
-    surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.fd_field);
-    surf.stroke_rect(rect.x, rect.y, rect.w, rect.h, px1, bdr);
+    pal.fill_box(surf, rect.x, rect.y, rect.w, rect.h, 6, scale, pal.fd_field);
+    pal.stroke_box(surf, rect.x, rect.y, rect.w, rect.h, 6, px1, scale, bdr);
     let lbl = st
         .current_filter()
         .map(FileFilter::label)
-        .unwrap_or_else(|| "All files (*.*)".to_string());
+        .unwrap_or_else(|| i18n::tr("All files (*.*)").to_string());
     let (asc, _, lh) = text.line_metrics(UI_LPX, scale, FontRole::UiRegular);
     let ty = rect.y + (rect.h - lh) / 2 + asc;
+    let avail = (rect.w - s(26)).max(s(24));
+    let elided = text.elide_right(&lbl, avail, UI_LPX, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         rect.x + s(6),
         ty,
-        rect.x + rect.w - s(20),
-        &lbl,
+        rect.x + s(6) + avail,
+        &elided,
         UI_LPX,
         scale,
         FontRole::UiRegular,
@@ -2302,10 +2758,10 @@ fn render_details_pane(
 
     // Column headers (Name, Date modified, Type, Size)
     let cols = [
-        (SortCol::Name, "Name", s(st.col_widths_log[0])),
-        (SortCol::Date, "Date modified", s(st.col_widths_log[1])),
-        (SortCol::Type, "Type", s(st.col_widths_log[2])),
-        (SortCol::Size, "Size", s(st.col_widths_log[3])),
+        (SortCol::Name, i18n::t(MsgKey::Name), s(st.col_widths_log[0])),
+        (SortCol::Date, i18n::t(MsgKey::DateModified), s(st.col_widths_log[1])),
+        (SortCol::Type, i18n::tr("Type"), s(st.col_widths_log[2])),
+        (SortCol::Size, i18n::tr("Size"), s(st.col_widths_log[3])),
     ];
     let mut cx = area.x;
     let mut col_rects = Vec::with_capacity(4);
@@ -2353,9 +2809,9 @@ fn render_details_pane(
 
     if st.entries.is_empty() {
         let msg = if !st.search_input.text.is_empty() {
-            "No items match your search."
+            i18n::tr("No items match your search.")
         } else {
-            "This folder is empty."
+            i18n::tr("This folder is empty.")
         };
         let mw = text.measure_width(msg, UI_LPX, scale, FontRole::UiRegular);
         surf.draw_text(
@@ -2384,9 +2840,17 @@ fn render_details_pane(
         let hid = HitId::FileRow(idx);
         if is_sel {
             let bg = if list_focused { pal.selfocus } else { pal.sel };
-            surf.fill_rect(area.x, ry, total_cols_w, row_h, bg);
+            if pal.rounded {
+                pal.fill_box(surf, area.x + s(4), ry + px1, (total_cols_w - s(8)).max(1), (row_h - px1 * 2).max(1), 6, scale, bg);
+            } else {
+                surf.fill_rect(area.x, ry, total_cols_w, row_h, bg);
+            }
         } else if st.hover.as_ref() == Some(&hid) {
-            surf.fill_rect(area.x, ry, total_cols_w, row_h, pal.hover);
+            if pal.rounded {
+                pal.fill_box(surf, area.x + s(4), ry + px1, (total_cols_w - s(8)).max(1), (row_h - px1 * 2).max(1), 6, scale, pal.hover);
+            } else {
+                surf.fill_rect(area.x, ry, total_cols_w, row_h, pal.hover);
+            }
         }
 
         // Col 0: Icon + Name (or Inline Rename box)
@@ -2397,9 +2861,17 @@ fn render_details_pane(
         let ty = ry + (row_h - lh) / 2 + asc;
         if st.rename_row == Some(idx) && st.focus == FocusTarget::InlineRename {
             let ren_r = Rect::new(c0.x + s(24), ry + px1, (c0.w - s(28)).max(s(40)), row_h - px1 * 2);
-            surf.fill_rect(ren_r.x, ren_r.y, ren_r.w, ren_r.h, pal.fd_field);
-            surf.stroke_rect(ren_r.x, ren_r.y, ren_r.w, ren_r.h, px1, pal.accent);
-            draw_text_input(surf, text, &ren_r, &st.rename_input, true, None, s(4), scale, pal);
+            pal.fill_box(surf, ren_r.x, ren_r.y, ren_r.w, ren_r.h, 4, scale, pal.fd_field);
+            pal.stroke_box(surf, ren_r.x, ren_r.y, ren_r.w, ren_r.h, 4, px1, scale, pal.accent);
+            draw_text_input(
+                surf,
+                text,
+                &ren_r,
+                &st.rename_input,
+                TextInputStyle { focused: true, placeholder: None, right_pad: s(4) },
+                scale,
+                pal,
+            );
         } else {
             surf.draw_text(
                 text,
@@ -2431,12 +2903,13 @@ fn render_details_pane(
 
         // Col 2: Type
         if col_rects[2].w > s(10) {
+            let disp_type = localized_type_label(&ent.type_label);
             surf.draw_text(
                 text,
                 col_rects[2].x + s(6),
                 ty,
                 col_rects[2].x + col_rects[2].w - s(4),
-                &ent.type_label,
+                disp_type.as_ref(),
                 UI_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -2479,14 +2952,12 @@ fn render_details_pane(
             visible_rows as i32,
             total as i32,
             st.list_scroll as i32,
-            s(24),
+            s(LIST_MIN_THUMB),
             s(14).max(14),
         ) {
             let active = st.hover.as_ref() == Some(&HitId::ListScrollbar)
                 || matches!(st.dragging_sb, Some(ScrollDrag::List(_)));
-            let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+            draw_vscrollbar(surf, &sb, active, pal, px1, scale);
             hits.push(HitBox {
                 rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                 id: HitId::ListScrollbar,
@@ -2495,6 +2966,72 @@ fn render_details_pane(
         }
     }
     None
+}
+
+/// Wrap an icon-grid label onto at most 2 lines that each fit `max_w` (as reported by
+/// `measure`). Breaks after a space, `_`, `-` or `.` when that keeps a reasonable first line,
+/// otherwise mid-word; the ellipsis (`…`) only ever ends line 2.
+fn wrap_label_2(name: &str, max_w: i32, measure: &mut dyn FnMut(&str) -> i32) -> Vec<String> {
+    const ELL: &str = "\u{2026}";
+    if name.is_empty() || measure(name) <= max_w {
+        return vec![name.to_string()];
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let prefix = |n: usize| chars[..n].iter().collect::<String>();
+    // Longest prefix that fits (width grows with length: binary search).
+    let fit = |measure: &mut dyn FnMut(&str) -> i32, src: &[char], suffix: &str| -> usize {
+        let (mut lo, mut hi) = (0usize, src.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand: String = src[..mid].iter().collect::<String>() + suffix;
+            if measure(&cand) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    let k = fit(measure, &chars, "").max(1);
+    let mut brk = k;
+    if let Some(j) = (1..k).rev().find(|&j| matches!(chars[j - 1], ' ' | '_' | '-' | '.')) {
+        if j * 2 >= k {
+            brk = j;
+        }
+    }
+    let line1 = prefix(brk).trim_end().to_string();
+    let rest: Vec<char> = chars[brk..]
+        .iter()
+        .copied()
+        .skip_while(|c| *c == ' ')
+        .collect();
+    if rest.is_empty() {
+        return vec![line1];
+    }
+    let rest_s: String = rest.iter().collect();
+    if measure(&rest_s) <= max_w {
+        return vec![line1, rest_s];
+    }
+    let m = fit(measure, &rest, ELL);
+    let line2: String = rest[..m].iter().collect::<String>().trim_end().to_string() + ELL;
+    vec![line1, line2]
+}
+
+/// Paint a vertical scrollbar: track, inner edge line, thumb.
+fn draw_vscrollbar(surf: &mut ShmSurface, sb: &VScrollbar, active: bool, pal: &Palette, px1: i32, scale: f32) {
+    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+    surf.fill_rect(sb.track_x, sb.track_y, px1, sb.track_h, pal.scroll_edge);
+    let thumb = if active { pal.scroll_handle_hover } else { pal.scroll_handle };
+    pal.fill_box(
+        surf,
+        sb.track_x + px1 * 2,
+        sb.thumb_y,
+        (sb.track_w - px1 * 3).max(px1),
+        sb.thumb_h,
+        4,
+        scale,
+        thumb,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2514,9 +3051,10 @@ fn render_icons_pane(
     let (ico_log, cell_w_log, cell_h_log) = match st.view_mode {
         ViewMode::Small => (16, 170, 24),
         ViewMode::List => (16, 200, 22),
-        ViewMode::Medium => (48, 92, 82),
-        ViewMode::Large => (64, 112, 102),
-        ViewMode::XLarge => (96, 144, 134),
+        // Cell height = 6 top + icon + 4 gap + 2 label lines (16 each) + bottom padding
+        ViewMode::Medium => (48, 92, 96),
+        ViewMode::Large => (64, 112, 112),
+        ViewMode::XLarge => (96, 144, 144),
         ViewMode::Details => (16, 200, 22),
     };
     let ico_px = s(ico_log);
@@ -2547,15 +3085,18 @@ fn render_icons_pane(
         let rr = Rect::new(rx, ry, cell_w - s(4), cell_h - s(4));
         let hid = HitId::FileRow(idx);
         if st.selected.contains(&idx) {
-            surf.fill_rect(
+            pal.fill_box(
+                surf,
                 rr.x,
                 rr.y,
                 rr.w,
                 rr.h,
+                6,
+                scale,
                 if list_focused { pal.selfocus } else { pal.sel },
             );
         } else if st.hover.as_ref() == Some(&hid) {
-            surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.hover);
+            pal.fill_box(surf, rr.x, rr.y, rr.w, rr.h, 6, scale, pal.hover);
         }
         if compact {
             if let Some(ic) = icons.load(&ent.icon_key, ent.fallback_icon, ico_px as u32) {
@@ -2590,19 +3131,27 @@ fn render_icons_pane(
                     surf.blit_icon(rr.x + (rr.w - ico_px) / 2, rr.y + s(6), ic);
                 }
             }
-            let tw = text.measure_width(&ent.name, UI_LPX, scale, FontRole::UiRegular);
-            let tx = (rr.x + (rr.w - tw) / 2).max(rr.x + s(4));
-            surf.draw_text(
-                text,
-                tx,
-                rr.y + ico_px + s(10) + asc,
-                rr.x + rr.w - s(4),
-                &ent.name,
-                UI_LPX,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
+            // Up to 2 centred lines; only line 2 is ellipsized (was a hard cut at ~13 chars).
+            let lbl_max_w = (rr.w - s(8)).max(s(24));
+            let lines = wrap_label_2(&ent.name, lbl_max_w, &mut |t: &str| {
+                text.measure_width(t, UI_LPX, scale, FontRole::UiRegular)
+            });
+            let line_h = s(16);
+            for (li, line) in lines.iter().enumerate() {
+                let tw = text.measure_width(line, UI_LPX, scale, FontRole::UiRegular);
+                let tx = (rr.x + (rr.w - tw) / 2).max(rr.x + s(4));
+                surf.draw_text(
+                    text,
+                    tx,
+                    rr.y + ico_px + s(10) + asc + (li as i32) * line_h,
+                    rr.x + rr.w - s(4),
+                    line,
+                    UI_LPX,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
         }
         hits.push(HitBox { rect: rr, id: hid });
     }
@@ -2617,14 +3166,12 @@ fn render_icons_pane(
             vis_rows as i32,
             st.entries.len().div_ceil(cols) as i32,
             (first / cols) as i32,
-            s(24),
+            s(LIST_MIN_THUMB),
             s(14).max(14),
         ) {
             let active = st.hover.as_ref() == Some(&HitId::ListScrollbar)
                 || matches!(st.dragging_sb, Some(ScrollDrag::List(_)));
-            let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+            draw_vscrollbar(surf, &sb, active, pal, px1, scale);
             hits.push(HitBox {
                 rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                 id: HitId::ListScrollbar,
@@ -2650,7 +3197,7 @@ fn render_this_pc_pane(
     let px1 = (1.0 * scale).round().max(1.0) as i32;
     let (asc, _, lh) = text.line_metrics(UI_LPX, scale, FontRole::UiRegular);
 
-    let hdr = format!("Devices and drives ({})", st.drives.len());
+    let hdr = format!("{} ({})", i18n::tr("Devices and drives"), st.drives.len());
     surf.draw_text(
         text,
         area.x + s(18),
@@ -2688,7 +3235,10 @@ fn render_this_pc_pane(
         let cr = Rect::new(cx, cy, card_w, card_h);
         let hid = HitId::DriveCard(di);
         if st.hover.as_ref() == Some(&hid) {
-            surf.fill_rect(cr.x, cr.y, cr.w, cr.h, pal.hover);
+            pal.fill_box(surf, cr.x, cr.y, cr.w, cr.h, 8, scale, pal.hover);
+        } else if pal.rounded {
+            pal.fill_box(surf, cr.x, cr.y, cr.w, cr.h, 8, scale, pal.card2);
+            pal.stroke_box(surf, cr.x, cr.y, cr.w, cr.h, 8, px1, scale, pal.border);
         }
         let fallback = if drv.is_network {
             "network-server"
@@ -2714,7 +3264,7 @@ fn render_this_pc_pane(
             let bar_w = (cr.w - s(62)).max(s(40));
             let bar_h = s(13);
             let by = cr.y + s(23);
-            surf.fill_rect(tx, by, bar_w, bar_h, pal.progress_track);
+            pal.fill_box(surf, tx, by, bar_w, bar_h, 4, scale, pal.progress_track);
             let frac = drv.used_frac();
             let fill_w = ((bar_w as f32) * frac).round() as i32;
             let bar_col = if frac >= 0.90 {
@@ -2723,14 +3273,23 @@ fn render_this_pc_pane(
                 pal.bar_fill
             };
             if fill_w > 0 {
-                surf.fill_rect(tx, by, fill_w, bar_h, bar_col);
+                pal.fill_box(surf, tx, by, fill_w, bar_h, 4, scale, bar_col);
             }
-            surf.stroke_rect(tx, by, bar_w, bar_h, px1, pal.progress_border);
-            let cap_str = format!(
-                "{} free of {}",
-                format_bytes_compact(drv.avail_bytes),
-                format_bytes_compact(drv.total_bytes)
-            );
+            pal.stroke_box(surf, tx, by, bar_w, bar_h, 4, px1, scale, pal.progress_border);
+            let cap_str = if i18n::current_locale() == "en" {
+                format!(
+                    "{} free of {}",
+                    format_bytes_compact(drv.avail_bytes),
+                    format_bytes_compact(drv.total_bytes)
+                )
+            } else {
+                format!(
+                    "{} {} / {}",
+                    i18n::tr("Free space:"),
+                    format_bytes_compact(drv.avail_bytes),
+                    format_bytes_compact(drv.total_bytes)
+                )
+            };
             surf.draw_text(
                 text,
                 tx,
@@ -2783,6 +3342,7 @@ pub fn run_chooser_ui_with_cache(
     };
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    let _ = i18n::reload_active_locale();
     // XKB-aware connection: core key states then carry the active layout group, so typed text
     // follows the US / Ukrainian switch (AltGr, Caps Lock) via the shared `xkb` decoder.
     let xkb_event = xkb::enable_xkb_text_input(&conn);
@@ -2802,6 +3362,19 @@ pub fn run_chooser_ui_with_cache(
 
     let settings = DialogSettings::open();
     let mut st = ChooserState::new(req, settings.clone(), light, accent);
+    st.sync_theme_from_files(opts.theme_override);
+    let theme_path = theme::theme_file();
+    let fonts_path = theme::fonts_file();
+    let locale_path = i18n::locale_file();
+    let mut theme_sig: Option<FileSig> = config::signature(&theme_path);
+    let mut fonts_sig: Option<FileSig> = config::signature(&fonts_path);
+    let mut locale_sig: Option<FileSig> = config::signature(&locale_path);
+    let mut theme_watch = FileWatcher::new(&[
+        theme_path.clone(),
+        fonts_path.clone(),
+        locale_path.clone(),
+    ])
+    .ok();
 
     // Geometry: WindowGeomStore + saved size fallback + transient centering
     let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
@@ -2811,15 +3384,37 @@ pub fn run_chooser_ui_with_cache(
     let min_w = ((MIN_W as f32) * scale).round() as u32;
     let min_h = ((MIN_H as f32) * scale).round() as u32;
 
-    let (init_x, init_y, init_w, init_h) = if let Some(g) =
-        geom_store.as_ref().and_then(|s| s.load("main", scale))
-    {
-        window_geom::clamp_to_workarea(&conn, screen_num, g.x, g.y, g.w, g.h, min_w, min_h)
-    } else {
+    // Placement: centred over a live caller window, else the saved spot when it is still on a
+    // monitor, else centred on the primary monitor. Never off-screen, never 0x0 (monitor layout
+    // and HiDPI scale may have changed since the size was saved).
+    let root_win = conn.setup().roots[screen_num].root;
+    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
+    let parent_rect =
+        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
+    let saved = geom_store.as_ref().and_then(|s| s.load("main", scale));
+    let (want_w, want_h, saved_pos) = match saved {
+        Some(g) if g.w > 0 && g.h > 0 => (g.w, g.h, Some((g.x, g.y))),
+        _ => (def_w, def_h, None),
+    };
+    let (init_x, init_y, init_w, init_h) = {
         let scr = &conn.setup().roots[screen_num];
-        let cx = ((scr.width_in_pixels as i32) - def_w as i32) / 2;
-        let cy = ((scr.height_in_pixels as i32) - def_h as i32) / 2;
-        window_geom::clamp_to_workarea(&conn, screen_num, cx, cy, def_w, def_h, min_w, min_h)
+        let full = nfua_common_rs::x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(scr.width_in_pixels),
+            height: i32::from(scr.height_in_pixels),
+        };
+        let wa = nfua_common_rs::x11::workarea(&conn, root_win, full);
+        crate::placement::place_dialog(
+            want_w,
+            want_h,
+            min_w,
+            min_h,
+            saved_pos,
+            parent_rect,
+            &crate::placement::monitors(&conn, root_win),
+            crate::placement::ScreenRect::new(wa.x, wa.y, wa.width, wa.height),
+        )
     };
     st.expanded_h_px = init_h;
 
@@ -2864,39 +3459,48 @@ pub fn run_chooser_ui_with_cache(
     let depth = win_obj.depth;
     let root = win_obj.root;
 
-    window_geom::set_window_title(&conn, win, &st.req.title);
+    let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
     window_geom::set_wm_class(&conn, win, APP_NAME, APP_NAME);
     set_dialog_window_type(&conn, win);
 
-    // Optional WM_TRANSIENT_FOR from portal parent_window ("x11:<hex>")
-    if let Some(hex) = st.req.parent_window.strip_prefix("x11:") {
-        if let Ok(parent_xid) = u32::from_str_radix(hex.trim(), 16) {
-            if parent_xid != 0 {
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    win,
-                    AtomEnum::WM_TRANSIENT_FOR,
-                    AtomEnum::WINDOW,
-                    &[parent_xid],
-                );
-            }
+    // WM_TRANSIENT_FOR only for a parent that exists and is mapped: a stale or bogus XID can
+    // make a window manager hide or mis-stack the dialog behind its caller.
+    let transient_parent = parent_xid.filter(|_| parent_rect.is_some());
+    if let Some(parent) = transient_parent {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[parent],
+        );
+    }
+
+    let mut surf = ShmSurface::new_double_buffered(&conn);
+    surf.ensure_size(&conn, init_w, actual_h);
+    let mut layout = render_dialog(&mut surf, text, icons, &st, scale);
+    if opts.shot.is_some() {
+        // Save the rendered slot before swapping so `surf.pixels()` reads the freshly drawn frame.
+        if let Some(ref shot_path) = opts.shot {
+            let _ = surf.save_png(shot_path);
         }
     }
 
-    let mut surf = ShmSurface::new(&conn);
-    surf.ensure_size(&conn, init_w, actual_h);
-    let mut layout = render_dialog(&mut surf, text, icons, &st, scale);
-
-    // Zero-flicker: map after initial frame is rendered into SHM!
+    // Zero-flicker: map after initial frame is rendered into SHM, wait until the WM really
+    // mapped it, then raise + activate so it always shows up above the calling app.
+    let mut pending_events: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
     let _ = conn.map_window(win);
-    let _ = surf.present(&conn, win, gc, depth);
-    window_geom::raise_and_activate(&conn, root, win);
-    let _ = conn.set_input_focus(
-        x11rb::protocol::xproto::InputFocus::PARENT,
-        win,
-        x11rb::CURRENT_TIME,
-    );
     let _ = conn.flush();
+    let mapped = crate::placement::wait_until_mapped(
+        &conn,
+        win,
+        Duration::from_millis(800),
+        &mut pending_events,
+    );
+    let _ = surf.present_and_swap(&conn, win, gc, depth);
+    crate::placement::raise_and_activate(&conn, root, win, transient_parent, mapped);
+    st.mapped_at = Instant::now();
     let open_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
 
     if let Ok(marks_path) = std::env::var("NFUA_FILEDIALOG_MARKS") {
@@ -2917,7 +3521,6 @@ pub fn run_chooser_ui_with_cache(
     }
 
     if let Some(ref shot_path) = opts.shot {
-        let _ = surf.save_png(shot_path);
         println!(
             "{}",
             json!({
@@ -2950,7 +3553,11 @@ pub fn run_chooser_ui_with_cache(
 
     let xfd = conn.stream().as_raw_fd();
     let mut result: Option<DialogResult> = None;
-    let mut held_event: Option<Event> = None;
+    // Action button (Save / Open, Cancel, Hide Folders) pressed with the left button: it fires
+    // on the ButtonRelease over the same button (mouse-up); dragging off cancels the click.
+    let mut pressed_btn: Option<HitId> = None;
+    // Set when the X connection broke: the dialog can never be answered, so end it.
+    let x_lost = Cell::new(false);
     // A flag someone can set without a wake fd (or a missing eventfd) needs a short poll timer.
     let flags_need_timer = (opts.cancel_flag.is_some() || opts.stop_flag.is_some())
         && !opts.cancel_wake.as_ref().is_some_and(Wake::is_live);
@@ -3006,14 +3613,95 @@ pub fn run_chooser_ui_with_cache(
             need_redraw = true;
         }
 
-        while let Some(ev) = held_event
-            .take()
-            .or_else(|| conn.poll_for_event().ok().flatten())
-        {
+        // Live reload shell/theme.json, fonts.json & locale.json updates via inotify (zero polling)
+        if let Some(ref mut w) = theme_watch {
+            let changed = w.drain_changes();
+            if !changed.is_empty() {
+                let nts = config::signature(&theme_path);
+                let nfs = config::signature(&fonts_path);
+                let nls = config::signature(&locale_path);
+                if nts != theme_sig {
+                    theme_sig = nts;
+                    st.sync_theme_from_files(opts.theme_override);
+                    need_redraw = true;
+                }
+                if nfs != fonts_sig {
+                    fonts_sig = nfs;
+                    text.set_mode(match theme::font_smoothing() {
+                        FontSmoothing::Off => TextMode::HardPixel,
+                        FontSmoothing::On => TextMode::Smooth,
+                    });
+                    need_redraw = true;
+                }
+                if nls != locale_sig {
+                    locale_sig = nls;
+                    let prev_loc = i18n::current_locale();
+                    let new_loc = i18n::reload_active_locale();
+                    if prev_loc != new_loc {
+                        let prev_def_title = match st.req.mode {
+                            DialogMode::Open => i18n::t_for(prev_loc, MsgKey::Open),
+                            DialogMode::Save => i18n::tr_locale(prev_loc, "Save As"),
+                            DialogMode::SaveFiles | DialogMode::Folder => {
+                                i18n::tr_locale(prev_loc, "Select Folder")
+                            }
+                        };
+                        if st.req.title == prev_def_title {
+                            st.req.title = st.req.mode.default_title().to_string();
+                            let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
+                        }
+                        let prev_def_accept = match st.req.mode {
+                            DialogMode::Open => i18n::t_for(prev_loc, MsgKey::Open),
+                            DialogMode::Save | DialogMode::SaveFiles => {
+                                i18n::t_for(prev_loc, MsgKey::Save)
+                            }
+                            DialogMode::Folder => i18n::tr_locale(prev_loc, "Select Folder"),
+                        };
+                        if st.req.accept_label == prev_def_accept {
+                            st.req.accept_label = st.req.mode.default_accept_label().to_string();
+                        }
+                        need_redraw = true;
+                    }
+                }
+            }
+        }
+
+        while let Some(ev) = pending_events.pop_front().or_else(|| match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(_) => {
+                x_lost.set(true);
+                None
+            }
+        }) {
             match ev {
                 Event::Expose(ex) => {
-                    if ex.count == 0 {
-                        let _ = surf.present(&conn, win, gc, depth);
+                    if surf.uses_shm() {
+                        if ex.width > 0 && ex.height > 0 {
+                            let _ = surf.present_rect(
+                                &conn,
+                                win,
+                                gc,
+                                depth,
+                                i32::from(ex.x),
+                                i32::from(ex.y),
+                                i32::from(ex.width),
+                                i32::from(ex.height),
+                            );
+                        }
+                        if ex.count == 0 {
+                            let _ = conn.flush();
+                        }
+                    } else if ex.count == 0 {
+                        let _ = surf.present_rect(
+                            &conn,
+                            win,
+                            gc,
+                            depth,
+                            0,
+                            0,
+                            surf.width() as i32,
+                            surf.height() as i32,
+                        );
                         let _ = conn.flush();
                     }
                 }
@@ -3062,8 +3750,80 @@ pub fn run_chooser_ui_with_cache(
                 Event::ButtonRelease(br) => {
                     if br.detail == 1 {
                         st.dragging_splitter = false;
+                        if let Some(target) = st.dragging_text.take() {
+                            match target {
+                                FocusTarget::AddressEdit => st.addr_input.mouse_release(),
+                                FocusTarget::SearchBox => st.search_input.mouse_release(),
+                                FocusTarget::FileName => st.name_input.mouse_release(),
+                                FocusTarget::InlineRename => st.rename_input.mouse_release(),
+                                FocusTarget::FileList => {}
+                            }
+                        }
                         if st.dragging_sb.take().is_some() {
                             need_redraw = true;
+                        }
+                        if let Some(btn) = pressed_btn.take() {
+                            st.pressed = None;
+                            need_redraw = true;
+                            let over = hit_test(&layout.hits, br.event_x as i32, br.event_y as i32);
+                            if !button_click_completes(&btn, over.as_ref()) {
+                                continue;
+                            }
+                            match btn {
+                                HitId::Back => st.go_back(),
+                                HitId::Forward => st.go_forward(),
+                                HitId::Up => st.go_up(),
+                                HitId::Refresh => st.reload(),
+                                HitId::SearchClear => {
+                                    st.search_input.set_text("");
+                                    st.search_recursive = false;
+                                    st.reload();
+                                }
+                                HitId::NewFolder => {
+                                    trigger_new_folder(
+                                        &conn,
+                                        screen_num,
+                                        win,
+                                        gc,
+                                        depth,
+                                        &mut surf,
+                                        text,
+                                        &mut st,
+                                        scale,
+                                    );
+                                }
+                                HitId::ViewCycle => {
+                                    let next = st.view_mode.next_cycle();
+                                    st.set_view_mode(next);
+                                }
+                                HitId::HideFolders => {
+                                    toggle_collapse(&conn, win, &mut surf, &mut st, scale);
+                                }
+                                HitId::Accept => {
+                                    if let Some(res) = try_accept(
+                                        &conn,
+                                        screen_num,
+                                        win,
+                                        gc,
+                                        depth,
+                                        &mut surf,
+                                        text,
+                                        &mut st,
+                                        scale,
+                                    ) {
+                                        result = Some(res);
+                                    }
+                                }
+                                HitId::Cancel => {
+                                    result = Some(DialogResult {
+                                        code: 1,
+                                        paths: Vec::new(),
+                                        filter_index: None,
+                                        choices: Vec::new(),
+                                    });
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -3106,9 +3866,9 @@ pub fn run_chooser_ui_with_cache(
                                 st.selected.insert(idx);
                                 st.last_clicked = Some(idx);
                                 st.sync_selection_to_name();
+                                let _ = surf.sync_before_draw(&conn);
                                 layout = render_dialog(&mut surf, text, icons, &st, scale);
-                                let _ = surf.present(&conn, win, gc, depth);
-                                let _ = conn.flush();
+                                let _ = surf.present_and_swap(&conn, win, gc, depth);
                             }
                         }
                         let has_sel = !st.selected.is_empty();
@@ -3117,7 +3877,16 @@ pub fn run_chooser_ui_with_cache(
                         let items = build_list_context_menu(&st, has_sel, in_dir, has_clip);
                         let (rx, ry) = window_to_root(&conn, win, px, py);
                         let mut repaint = || {
-                            let _ = surf.present(&conn, win, gc, depth);
+                            let _ = surf.present_rect(
+                                &conn,
+                                win,
+                                gc,
+                                depth,
+                                0,
+                                0,
+                                surf.width() as i32,
+                                surf.height() as i32,
+                            );
                             let _ = conn.flush();
                         };
                         if let Some(act) = show_context_menu_with_expose(
@@ -3155,6 +3924,8 @@ pub fn run_chooser_ui_with_cache(
                     if bp.detail != 1 {
                         continue;
                     }
+                    pressed_btn = None;
+                    st.pressed = None;
 
                     let shift = bp.state.contains(KeyButMask::SHIFT);
                     let ctrl = bp.state.contains(KeyButMask::CONTROL);
@@ -3194,16 +3965,19 @@ pub fn run_chooser_ui_with_cache(
 
                     if let Some(hid) = hit_test(&layout.hits, px, py) {
                         match hid {
-                            HitId::Back => {
-                                st.go_back();
-                                need_redraw = true;
-                            }
-                            HitId::Forward => {
-                                st.go_forward();
-                                need_redraw = true;
-                            }
-                            HitId::Up => {
-                                st.go_up();
+                            btn @ (HitId::Back
+                            | HitId::Forward
+                            | HitId::Up
+                            | HitId::Refresh
+                            | HitId::SearchClear
+                            | HitId::NewFolder
+                            | HitId::ViewCycle
+                            | HitId::HideFolders
+                            | HitId::Accept
+                            | HitId::Cancel) => {
+                                // Arm toolbar & action buttons on press; fire strictly on matching release.
+                                pressed_btn = Some(btn.clone());
+                                st.pressed = Some(btn);
                                 need_redraw = true;
                             }
                             HitId::RecentLocs | HitId::AddrDrop => {
@@ -3227,7 +4001,16 @@ pub fn run_chooser_ui_with_cache(
                                         layout.addr_rect.y + layout.addr_rect.h,
                                     );
                                     let mut repaint = || {
-                                        let _ = surf.present(&conn, win, gc, depth);
+                                        let _ = surf.present_rect(
+                                            &conn,
+                                            win,
+                                            gc,
+                                            depth,
+                                            0,
+                                            0,
+                                            surf.width() as i32,
+                                            surf.height() as i32,
+                                        );
                                         let _ = conn.flush();
                                     };
                                     if let Some(pick) = show_context_menu_with_expose(
@@ -3255,10 +4038,6 @@ pub fn run_chooser_ui_with_cache(
                                     }
                                 }
                             }
-                            HitId::Refresh => {
-                                st.reload();
-                                need_redraw = true;
-                            }
                             HitId::Crumb(ci) => {
                                 let crumbs = build_breadcrumbs(&st.loc, &st.drives);
                                 if let Some((_, loc)) = crumbs.get(ci) {
@@ -3267,25 +4046,27 @@ pub fn run_chooser_ui_with_cache(
                                 }
                             }
                             HitId::AddrEmpty => {
-                                let edit_s = match &st.loc {
-                                    Location::Dir(p) => p.display().to_string(),
-                                    other => other.label(),
-                                };
-                                st.addr_input.set_text(edit_s);
-                                st.addr_input.select_all();
-                                st.focus = FocusTarget::AddressEdit;
-                                need_redraw = true;
-                            }
-                            HitId::SearchClear => {
-                                st.search_input.set_text("");
-                                st.search_recursive = false;
-                                st.reload();
+                                if st.focus == FocusTarget::AddressEdit {
+                                    let rel = px - (layout.addr_rect.x + ((22.0 + 6.0) * scale).round() as i32);
+                                    st.addr_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                    st.dragging_text = st.addr_input.dragging.then_some(FocusTarget::AddressEdit);
+                                } else {
+                                    let edit_s = match &st.loc {
+                                        Location::Dir(p) => p.display().to_string(),
+                                        other => other.label(),
+                                    };
+                                    st.addr_input.set_text(edit_s);
+                                    st.addr_input.select_all();
+                                    st.focus = FocusTarget::AddressEdit;
+                                    st.dragging_text = None;
+                                }
                                 need_redraw = true;
                             }
                             HitId::SearchBox => {
                                 st.focus = FocusTarget::SearchBox;
                                 let rel = px - (layout.search_rect.x + ((6.0 * scale).round() as i32));
-                                st.search_input.click_x(rel, text, scale);
+                                st.search_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                st.dragging_text = st.search_input.dragging.then_some(FocusTarget::SearchBox);
                                 need_redraw = true;
                             }
                             HitId::Organize => {
@@ -3297,7 +4078,16 @@ pub fn run_chooser_ui_with_cache(
                                     layout.organize_rect.y + layout.organize_rect.h,
                                 );
                                 let mut repaint = || {
-                                    let _ = surf.present(&conn, win, gc, depth);
+                                    let _ = surf.present_rect(
+                                        &conn,
+                                        win,
+                                        gc,
+                                        depth,
+                                        0,
+                                        0,
+                                        surf.width() as i32,
+                                        surf.height() as i32,
+                                    );
                                     let _ = conn.flush();
                                 };
                                 if let Some(act) = show_context_menu_with_expose(
@@ -3330,25 +4120,6 @@ pub fn run_chooser_ui_with_cache(
                                     need_redraw = true;
                                 }
                             }
-                            HitId::NewFolder => {
-                                trigger_new_folder(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    gc,
-                                    depth,
-                                    &mut surf,
-                                    text,
-                                    &mut st,
-                                    scale,
-                                );
-                                need_redraw = true;
-                            }
-                            HitId::ViewCycle => {
-                                let next = st.view_mode.next_cycle();
-                                st.set_view_mode(next);
-                                need_redraw = true;
-                            }
                             HitId::ViewDrop => {
                                 let items = build_view_menu(st.view_mode);
                                 let (rx, ry) = window_to_root(
@@ -3358,7 +4129,16 @@ pub fn run_chooser_ui_with_cache(
                                     layout.view_rect.y + layout.view_rect.h,
                                 );
                                 let mut repaint = || {
-                                    let _ = surf.present(&conn, win, gc, depth);
+                                    let _ = surf.present_rect(
+                                        &conn,
+                                        win,
+                                        gc,
+                                        depth,
+                                        0,
+                                        0,
+                                        surf.width() as i32,
+                                        surf.height() as i32,
+                                    );
                                     let _ = conn.flush();
                                 };
                                 if let Some(act) = show_context_menu_with_expose(
@@ -3398,7 +4178,11 @@ pub fn run_chooser_ui_with_cache(
                                         NavKind::Trash => st.navigate(Location::Trash, true),
                                         NavKind::Spacer => {}
                                     }
-                                    st.focus = FocusTarget::FileList;
+                                    st.focus = if st.req.mode == DialogMode::Save {
+                                        FocusTarget::FileName
+                                    } else {
+                                        FocusTarget::FileList
+                                    };
                                     need_redraw = true;
                                 }
                             }
@@ -3409,7 +4193,11 @@ pub fn run_chooser_ui_with_cache(
                             HitId::DriveCard(di) => {
                                 if let Some(drv) = st.drives.get(di) {
                                     st.navigate(Location::Dir(drv.mount_point.clone()), true);
-                                    st.focus = FocusTarget::FileList;
+                                    st.focus = if st.req.mode == DialogMode::Save {
+                                        FocusTarget::FileName
+                                    } else {
+                                        FocusTarget::FileList
+                                    };
                                     need_redraw = true;
                                 }
                             }
@@ -3471,7 +4259,8 @@ pub fn run_chooser_ui_with_cache(
                             HitId::NameInput => {
                                 st.focus = FocusTarget::FileName;
                                 let rel = px - (layout.name_rect.x + ((6.0 * scale).round() as i32));
-                                st.name_input.click_x(rel, text, scale);
+                                st.name_input.mouse_press_x(rel, text, scale, shift, Instant::now());
+                                st.dragging_text = st.name_input.dragging.then_some(FocusTarget::FileName);
                                 need_redraw = true;
                             }
                             HitId::NameDrop => {
@@ -3489,7 +4278,16 @@ pub fn run_chooser_ui_with_cache(
                                         layout.name_rect.y + layout.name_rect.h,
                                     );
                                     let mut repaint = || {
-                                        let _ = surf.present(&conn, win, gc, depth);
+                                        let _ = surf.present_rect(
+                                            &conn,
+                                            win,
+                                            gc,
+                                            depth,
+                                            0,
+                                            0,
+                                            surf.width() as i32,
+                                            surf.height() as i32,
+                                        );
                                         let _ = conn.flush();
                                     };
                                     if let Some(pick) = show_context_menu_with_expose(
@@ -3544,7 +4342,16 @@ pub fn run_chooser_ui_with_cache(
                                         layout.filter_rect.y + layout.filter_rect.h,
                                     );
                                     let mut repaint = || {
-                                        let _ = surf.present(&conn, win, gc, depth);
+                                        let _ = surf.present_rect(
+                                            &conn,
+                                            win,
+                                            gc,
+                                            depth,
+                                            0,
+                                            0,
+                                            surf.width() as i32,
+                                            surf.height() as i32,
+                                        );
                                         let _ = conn.flush();
                                     };
                                     if let Some(pick) = show_context_menu_with_expose(
@@ -3596,9 +4403,24 @@ pub fn run_chooser_ui_with_cache(
                                             )
                                         })
                                         .collect();
-                                    let (rx, ry) = window_to_root(&conn, win, px, py);
+                                    let (ax, ay) = layout
+                                        .hits
+                                        .iter()
+                                        .find(|hb| hb.id == HitId::ChoiceCombo(ci))
+                                        .map(|hb| (hb.rect.x, hb.rect.y + hb.rect.h))
+                                        .unwrap_or((px, py));
+                                    let (rx, ry) = window_to_root(&conn, win, ax, ay);
                                     let mut repaint = || {
-                                        let _ = surf.present(&conn, win, gc, depth);
+                                        let _ = surf.present_rect(
+                                            &conn,
+                                            win,
+                                            gc,
+                                            depth,
+                                            0,
+                                            0,
+                                            surf.width() as i32,
+                                            surf.height() as i32,
+                                        );
                                         let _ = conn.flush();
                                     };
                                     if let Some(pick) = show_context_menu_with_expose(
@@ -3627,34 +4449,6 @@ pub fn run_chooser_ui_with_cache(
                                         }
                                     }
                                 }
-                            }
-                            HitId::HideFolders => {
-                                toggle_collapse(&conn, win, &mut surf, &mut st, scale);
-                                need_redraw = true;
-                            }
-                            HitId::Accept => {
-                                if let Some(res) = try_accept(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    gc,
-                                    depth,
-                                    &mut surf,
-                                    text,
-                                    &mut st,
-                                    scale,
-                                ) {
-                                    result = Some(res);
-                                }
-                                need_redraw = true;
-                            }
-                            HitId::Cancel => {
-                                result = Some(DialogResult {
-                                    code: 1,
-                                    paths: Vec::new(),
-                                    filter_index: None,
-                                    choices: Vec::new(),
-                                });
                             }
                             HitId::NavScrollbar | HitId::ListScrollbar => {}
                         }
@@ -3693,9 +4487,7 @@ pub fn run_chooser_ui_with_cache(
                     keymap = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &keymap);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     keymap = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &keymap);
@@ -3729,6 +4521,26 @@ pub fn run_chooser_ui_with_cache(
                     }
                 }
                 cursors.set(&conn, win, CursorKind::Pointer);
+            } else if let Some(target) = st.dragging_text {
+                let changed = match target {
+                    FocusTarget::AddressEdit => {
+                        let rel = mx - (layout.addr_rect.x + ((22.0 + 6.0) * scale).round() as i32);
+                        st.addr_input.mouse_drag_x(rel, text, scale)
+                    }
+                    FocusTarget::SearchBox => {
+                        let rel = mx - (layout.search_rect.x + ((6.0 * scale).round() as i32));
+                        st.search_input.mouse_drag_x(rel, text, scale)
+                    }
+                    FocusTarget::FileName => {
+                        let rel = mx - (layout.name_rect.x + ((6.0 * scale).round() as i32));
+                        st.name_input.mouse_drag_x(rel, text, scale)
+                    }
+                    _ => false,
+                };
+                if changed {
+                    need_redraw = true;
+                }
+                cursors.set(&conn, win, CursorKind::Text);
             } else if st.dragging_splitter {
                 let new_log = ((mx as f32) / scale).round() as i32;
                 let clamped = new_log.clamp(120, ((surf.width() as f32 / scale) as i32 / 2).max(140));
@@ -3766,10 +4578,11 @@ pub fn run_chooser_ui_with_cache(
                     return Some(st.state_json().to_string());
                 }
                 if let Some(path) = line.strip_prefix("SHOT ") {
+                    let _ = surf.sync_before_draw(&conn);
                     layout = render_dialog(&mut surf, text, icons, &st, scale);
-                    let _ = surf.present(&conn, win, gc, depth);
-                    let _ = conn.flush();
-                    return Some(match surf.save_png(Path::new(path.trim())) {
+                    let save_res = surf.save_png(Path::new(path.trim()));
+                    let _ = surf.present_and_swap(&conn, win, gc, depth);
+                    return Some(match save_res {
                         Ok(()) => "OK".to_string(),
                         Err(e) => format!("ERR {e}"),
                     });
@@ -3788,6 +4601,8 @@ pub fn run_chooser_ui_with_cache(
                     st.req.mode = nm;
                     st.req.title = nm.default_title().to_string();
                     st.req.accept_label = nm.default_accept_label().to_string();
+                    let win_title = effective_window_title(&st.req);
+    window_geom::set_window_title(&conn, win, &win_title);
                     if nm == DialogMode::Save && st.name_input.text.is_empty() {
                         st.name_input.set_text("report.txt");
                         st.name_input.select_stem();
@@ -3810,10 +4625,19 @@ pub fn run_chooser_ui_with_cache(
             });
         }
 
+        if x_lost.get() && result.is_none() {
+            result = Some(DialogResult {
+                code: 2,
+                paths: Vec::new(),
+                filter_index: None,
+                choices: Vec::new(),
+            });
+        }
+
         if need_redraw && result.is_none() {
+            let _ = surf.sync_before_draw(&conn);
             layout = render_dialog(&mut surf, text, icons, &st, scale);
-            let _ = surf.present(&conn, win, gc, depth);
-            let _ = conn.flush();
+            let _ = surf.present_and_swap(&conn, win, gc, depth);
         }
 
         if result.is_some() {
@@ -3822,9 +4646,16 @@ pub fn run_chooser_ui_with_cache(
 
         // Replies read while drawing can leave events in x11rb's queue, where poll() on the
         // socket would not see them: take one out first so the loop never stalls on it.
-        if let Ok(Some(ev)) = conn.poll_for_event() {
-            held_event = Some(ev);
-            continue;
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                pending_events.push_back(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                x_lost.set(true);
+                continue;
+            }
         }
 
         // Block until X, the test socket, a finished job / thumbnail, a portal Close or a
@@ -3838,6 +4669,9 @@ pub fn run_chooser_ui_with_cache(
         if let Some(w) = &opts.cancel_wake {
             fds.push(w.fd());
         }
+        if let Some(ref tw) = theme_watch {
+            fds.push(tw.as_raw_fd());
+        }
         if let Some(ref srv) = test_server {
             fds.push(srv.listener_fd());
             fds.extend(srv.client_fds());
@@ -3848,9 +4682,18 @@ pub fn run_chooser_ui_with_cache(
         }
     }
 
-    // Persist outer geometry cleanly before teardown
+    // Query outer geometry while still mapped, then immediately unmap + flush BEFORE disk config save
+    // so the dialog disappears instantaneously on accept/cancel.
+    let saved_outer = if !st.collapsed {
+        window_geom::query_outer_geometry(&conn, root, win)
+    } else {
+        None
+    };
+    let _ = conn.unmap_window(win);
+    let _ = conn.flush();
+
     if !st.collapsed {
-        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, root, win) {
+        if let Some((ox, oy, ow, oh)) = saved_outer {
             if let Some(ref store) = geom_store {
                 let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, false, scale));
             }
@@ -3906,6 +4749,11 @@ fn window_to_root(conn: &RustConnection, win: Window, x: i32, y: i32) -> (i32, i
         }
     }
     (x, y)
+}
+
+/// A pressed action button fires only when the release lands on that same button.
+fn button_click_completes(pressed: &HitId, released_over: Option<&HitId>) -> bool {
+    released_over == Some(pressed)
 }
 
 fn hit_test(hits: &[HitBox], px: i32, py: i32) -> Option<HitId> {
@@ -4008,15 +4856,26 @@ fn handle_key_event(
         return true;
     }
 
-    // Tab cycles focus cleanly: FileList -> FileName -> SearchBox -> FileList
-    if ks0 == XK_TAB && !ctrl && !alt {
-        st.focus = match st.focus {
-            FocusTarget::FileList => FocusTarget::FileName,
-            FocusTarget::FileName => FocusTarget::SearchBox,
-            _ => FocusTarget::FileList,
+    // Tab / Shift+Tab (XK_ISO_LEFT_TAB) cycles focus cleanly: FileList <-> FileName <-> SearchBox
+    if (ks0 == XK_TAB || ks0 == XK_ISO_LEFT_TAB) && !ctrl && !alt {
+        let backward = shift || ks0 == XK_ISO_LEFT_TAB;
+        st.focus = if backward {
+            match st.focus {
+                FocusTarget::FileList => FocusTarget::SearchBox,
+                FocusTarget::SearchBox => FocusTarget::FileName,
+                _ => FocusTarget::FileList,
+            }
+        } else {
+            match st.focus {
+                FocusTarget::FileList => FocusTarget::FileName,
+                FocusTarget::FileName => FocusTarget::SearchBox,
+                _ => FocusTarget::FileList,
+            }
         };
         if st.focus == FocusTarget::FileName {
             st.name_input.select_all();
+        } else if st.focus == FocusTarget::SearchBox {
+            st.search_input.select_all();
         }
         return true;
     }
@@ -4060,11 +4919,21 @@ fn handle_key_event(
                 if !raw.is_empty() {
                     let expanded = fdcore::expand_tilde(&raw);
                     let p = PathBuf::from(&expanded);
+                    let raw_low = raw.to_lowercase();
                     if p.is_dir() {
                         st.navigate(Location::Dir(p), true);
-                    } else if raw.eq_ignore_ascii_case("My PC") || raw.eq_ignore_ascii_case("This PC") {
+                    } else if raw_low == "my pc"
+                        || raw_low == "this pc"
+                        || raw_low == i18n::tr("My PC").to_lowercase()
+                        || raw_low == i18n::tr("This PC").to_lowercase()
+                    {
                         st.navigate(Location::ThisPc, true);
                     } else {
+                        let msg = if i18n::current_locale() == "en" {
+                            format!("{raw}\nPath does not exist.\nCheck the path and try again.")
+                        } else {
+                            format!("{raw}\n{}", i18n::tr("Invalid source paths"))
+                        };
                         show_error_dialog(
                             conn,
                             screen_num,
@@ -4076,7 +4945,7 @@ fn handle_key_event(
                             st.light,
                             scale,
                             &st.req.title,
-                            &format!("{raw}\nPath does not exist.\nCheck the path and try again."),
+                            &msg,
                         );
                     }
                 }
@@ -4387,6 +5256,9 @@ fn try_accept(
     st: &mut ChooserState,
     scale: f32,
 ) -> Option<DialogResult> {
+    if st.mapped_at.elapsed() < SUBMIT_ARM_DELAY {
+        return None;
+    }
     if st.loc == Location::Trash && !st.name_edited {
         return None;
     }
@@ -4455,7 +5327,7 @@ fn try_accept(
                 st.light,
                 scale,
                 &st.req.title,
-                "Choose a folder.",
+                i18n::tr("Choose a folder."),
             );
             return None;
         }
@@ -4492,9 +5364,14 @@ fn try_accept(
             && (Path::new(&expanded).is_absolute() || name_txt.starts_with("file://"));
         if !is_pat && !is_abs {
             let msg = if st.req.mode == DialogMode::Save {
-                "You can't save here. Please choose another location.".to_string()
-            } else {
+                i18n::tr("You can't save here. Please choose another location.").to_string()
+            } else if i18n::current_locale() == "en" {
                 format!("{name_txt}\nFile not found.\nCheck the file name and try again.")
+            } else {
+                format!(
+                    "{name_txt}\n{}",
+                    i18n::tr("One or more items could not be processed:")
+                )
             };
             show_error_dialog(
                 conn,
@@ -4592,8 +5469,22 @@ fn handle_interpret(
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
             let mut repaint = || {
-                let _ = surf.present(conn, win, gc, depth);
+                let _ = surf.present_rect(
+                    conn,
+                    win,
+                    gc,
+                    depth,
+                    0,
+                    0,
+                    surf.width() as i32,
+                    surf.height() as i32,
+                );
                 let _ = conn.flush();
+            };
+            let heading = if i18n::current_locale() == "en" {
+                format!("{fname} already exists.")
+            } else {
+                format!("{fname} — {}", i18n::tr("This name is already in use"))
             };
             let ok = dialogs::show_confirm_dialog(
                 conn,
@@ -4603,11 +5494,11 @@ fn handle_interpret(
                 scale,
                 st.light,
                 &ConfirmOpts {
-                    title: "Confirm Save As",
-                    heading: &format!("{fname} already exists."),
-                    body: "Do you want to replace it?",
-                    confirm_label: "Yes",
-                    cancel_label: "No",
+                    title: i18n::tr("Confirm Save As"),
+                    heading: &heading,
+                    body: i18n::tr("Do you want to replace it?"),
+                    confirm_label: i18n::t(MsgKey::Yes),
+                    cancel_label: i18n::t(MsgKey::No),
                     danger: true,
                 },
                 &mut repaint,
@@ -4642,6 +5533,14 @@ fn finish_folder(
     scale: f32,
 ) -> Option<DialogResult> {
     if !folder.is_dir() {
+        let msg = if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                folder.display()
+            )
+        } else {
+            format!("{}\n{}", folder.display(), i18n::tr("Invalid source paths"))
+        };
         show_error_dialog(
             conn,
             screen_num,
@@ -4653,10 +5552,7 @@ fn finish_folder(
             st.light,
             scale,
             &st.req.title,
-            &format!(
-                "{}\nPath does not exist.\nCheck the path and try again.",
-                folder.display()
-            ),
+            &msg,
         );
         return None;
     }
@@ -4674,8 +5570,9 @@ fn finish_folder(
                 scale,
                 &st.req.title,
                 &format!(
-                    "{}\nYou can't save here. Please choose another location.",
-                    folder.display()
+                    "{}\n{}",
+                    folder.display(),
+                    i18n::tr("You can't save here. Please choose another location.")
                 ),
             );
             return None;
@@ -4687,12 +5584,31 @@ fn finish_folder(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("file");
-                format!("{bn} already exists.")
-            } else {
+                if i18n::current_locale() == "en" {
+                    format!("{bn} already exists.")
+                } else {
+                    format!("{bn} — {}", i18n::tr("This name is already in use"))
+                }
+            } else if i18n::current_locale() == "en" {
                 format!("{} files already exist in {}.", exist.len(), folder.display())
+            } else {
+                format!(
+                    "{} — {}",
+                    i18n::format_items_count(i18n::current_locale(), exist.len()),
+                    i18n::tr("This name is already in use")
+                )
             };
             let mut repaint = || {
-                let _ = surf.present(conn, win, gc, depth);
+                let _ = surf.present_rect(
+                    conn,
+                    win,
+                    gc,
+                    depth,
+                    0,
+                    0,
+                    surf.width() as i32,
+                    surf.height() as i32,
+                );
                 let _ = conn.flush();
             };
             let ok = dialogs::show_confirm_dialog(
@@ -4703,11 +5619,11 @@ fn finish_folder(
                 scale,
                 st.light,
                 &ConfirmOpts {
-                    title: "Confirm Save As",
+                    title: i18n::tr("Confirm Save As"),
                     heading: &heading,
-                    body: "Do you want to replace them?",
-                    confirm_label: "Yes",
-                    cancel_label: "No",
+                    body: i18n::tr("Do you want to replace them?"),
+                    confirm_label: i18n::t(MsgKey::Yes),
+                    cancel_label: i18n::t(MsgKey::No),
                     danger: true,
                 },
                 &mut repaint,
@@ -4731,8 +5647,9 @@ fn finish_folder(
             scale,
             &st.req.title,
             &format!(
-                "{}\nYou can't save here. Please choose another location.",
-                folder.display()
+                "{}\n{}",
+                folder.display(),
+                i18n::tr("You can't save here. Please choose another location.")
             ),
         );
         return None;
@@ -4757,6 +5674,11 @@ fn finish_paths(
         for p in &paths {
             if !p.exists() {
                 let bn = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let msg = if i18n::current_locale() == "en" {
+                    format!("{bn}\nFile not found.\nCheck the file name and try again.")
+                } else {
+                    format!("{bn}\n{}", i18n::tr("One or more items could not be processed:"))
+                };
                 show_error_dialog(
                     conn,
                     screen_num,
@@ -4768,12 +5690,17 @@ fn finish_paths(
                     st.light,
                     scale,
                     &st.req.title,
-                    &format!("{bn}\nFile not found.\nCheck the file name and try again."),
+                    &msg,
                 );
                 return None;
             }
             if st.req.writable && !is_writable_file(p) {
                 let bn = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let msg = if i18n::current_locale() == "en" {
+                    format!("{bn}\nThis file is read-only. Please choose a writable file.")
+                } else {
+                    format!("{bn}\n{}", i18n::tr("Read-only"))
+                };
                 show_error_dialog(
                     conn,
                     screen_num,
@@ -4785,7 +5712,7 @@ fn finish_paths(
                     st.light,
                     scale,
                     &st.req.title,
-                    &format!("{bn}\nThis file is read-only. Please choose a writable file."),
+                    &msg,
                 );
                 return None;
             }
@@ -4809,7 +5736,16 @@ fn show_error_dialog(
     msg: &str,
 ) {
     let mut repaint = || {
-        let _ = surf.present(conn, win, gc, depth);
+        let _ = surf.present_rect(
+            conn,
+            win,
+            gc,
+            depth,
+            0,
+            0,
+            surf.width() as i32,
+            surf.height() as i32,
+        );
         let _ = conn.flush();
     };
     let mut lines = msg.splitn(2, '\n');
@@ -4826,8 +5762,8 @@ fn show_error_dialog(
             title,
             heading,
             body,
-            confirm_label: "OK",
-            cancel_label: "Close",
+            confirm_label: i18n::t(MsgKey::Ok),
+            cancel_label: i18n::t(MsgKey::Close),
             danger: false,
         },
         &mut repaint,
@@ -4858,7 +5794,7 @@ fn trigger_new_folder(
             st.light,
             scale,
             &st.req.title,
-            "You can't create a folder here. Open a folder or a drive first.",
+            i18n::tr("You can't create a folder here. Open a folder or a drive first."),
         );
         return;
     };
@@ -4876,6 +5812,11 @@ fn trigger_new_folder(
             }
         }
         Err(e) => {
+            let msg = if i18n::current_locale() == "en" {
+                format!("Could not create folder.\n{e}")
+            } else {
+                format!("{}\n{e}", i18n::tr("File Operation Error"))
+            };
             show_error_dialog(
                 conn,
                 screen_num,
@@ -4887,7 +5828,7 @@ fn trigger_new_folder(
                 st.light,
                 scale,
                 &st.req.title,
-                &format!("Could not create folder.\n{e}"),
+                &msg,
             );
         }
     }
@@ -4963,12 +5904,31 @@ fn delete_selected(
     }
     let heading = if items.len() == 1 {
         let bn = items[0].file_name().and_then(|s| s.to_str()).unwrap_or("item");
-        format!("Move '{bn}' to Recycle Bin?")
-    } else {
+        if i18n::current_locale() == "en" {
+            format!("Move '{bn}' to Recycle Bin?")
+        } else {
+            format!("{}: {bn}", i18n::tr("Move to Recycle Bin"))
+        }
+    } else if i18n::current_locale() == "en" {
         format!("Move {} items to Recycle Bin?", items.len())
+    } else {
+        format!(
+            "{}: {}",
+            i18n::tr("Move to Recycle Bin"),
+            i18n::format_items_count(i18n::current_locale(), items.len())
+        )
     };
     let mut repaint = || {
-        let _ = surf.present(conn, win, gc, depth);
+        let _ = surf.present_rect(
+            conn,
+            win,
+            gc,
+            depth,
+            0,
+            0,
+            surf.width() as i32,
+            surf.height() as i32,
+        );
         let _ = conn.flush();
     };
     if dialogs::show_confirm_dialog(
@@ -4979,11 +5939,11 @@ fn delete_selected(
         scale,
         st.light,
         &ConfirmOpts {
-            title: "Delete",
+            title: i18n::t(MsgKey::Delete),
             heading: &heading,
-            body: "Deleted items can be restored from the Recycle Bin.",
-            confirm_label: "Delete",
-            cancel_label: "Cancel",
+            body: i18n::tr("Deleted items can be restored from the Recycle Bin."),
+            confirm_label: i18n::t(MsgKey::Delete),
+            cancel_label: i18n::t(MsgKey::Cancel),
             danger: true,
         },
         &mut repaint,
@@ -5076,47 +6036,51 @@ fn build_organize_menu(st: &ChooserState) -> Vec<MenuItem> {
     let has_sel = in_dir && !st.selected.is_empty();
     let has_clip = in_dir && st.file_clip.is_some();
     vec![
-        MenuItem::action("cut", "Cut")
+        MenuItem::action("cut", i18n::t(MsgKey::Cut))
             .with_shortcut("Ctrl+X")
             .with_enabled(has_sel),
-        MenuItem::action("copy", "Copy")
+        MenuItem::action("copy", i18n::t(MsgKey::Copy))
             .with_shortcut("Ctrl+C")
             .with_enabled(has_sel),
-        MenuItem::action("paste", "Paste")
+        MenuItem::action("paste", i18n::t(MsgKey::Paste))
             .with_shortcut("Ctrl+V")
             .with_enabled(has_clip),
-        MenuItem::action("select_all", "Select all")
+        MenuItem::action("select_all", i18n::t(MsgKey::SelectAll))
             .with_shortcut("Ctrl+A")
             .with_enabled(st.req.multiple),
         MenuItem::Separator,
         MenuItem::submenu(
-            "Layout",
-            vec![MenuItem::action("toggle_nav", "Navigation pane").with_mark(if st.nav_visible {
-                MenuMark::Check
-            } else {
-                MenuMark::None
-            })],
+            i18n::tr("Layout"),
+            vec![
+                MenuItem::action("toggle_nav", i18n::tr("Navigation pane")).with_mark(
+                    if st.nav_visible {
+                        MenuMark::Check
+                    } else {
+                        MenuMark::None
+                    },
+                ),
+            ],
         ),
         MenuItem::Separator,
-        MenuItem::action("delete", "Delete")
+        MenuItem::action("delete", i18n::t(MsgKey::Delete))
             .with_enabled(has_sel)
             .with_danger(),
-        MenuItem::action("rename", "Rename")
+        MenuItem::action("rename", i18n::t(MsgKey::Rename))
             .with_shortcut("F2")
             .with_enabled(has_sel),
         MenuItem::Separator,
-        MenuItem::action("close", "Close"),
+        MenuItem::action("close", i18n::t(MsgKey::Close)),
     ]
 }
 
 fn build_view_menu(cur: ViewMode) -> Vec<MenuItem> {
     let opts = [
-        (ViewMode::XLarge, "Extra large icons"),
-        (ViewMode::Large, "Large icons"),
-        (ViewMode::Medium, "Medium icons"),
-        (ViewMode::Small, "Small icons"),
-        (ViewMode::List, "List"),
-        (ViewMode::Details, "Details"),
+        (ViewMode::XLarge, i18n::tr("Extra large icons")),
+        (ViewMode::Large, i18n::tr("Large icons")),
+        (ViewMode::Medium, i18n::tr("Medium icons")),
+        (ViewMode::Small, i18n::tr("Small icons")),
+        (ViewMode::List, i18n::tr("List")),
+        (ViewMode::Details, i18n::tr("Details")),
     ];
     opts.into_iter()
         .map(|(m, lbl)| {
@@ -5137,73 +6101,75 @@ fn build_list_context_menu(
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if has_sel {
-        items.push(MenuItem::action("open_sel", "Open").with_shortcut("Enter"));
+        items.push(MenuItem::action("open_sel", i18n::t(MsgKey::Open)).with_shortcut("Enter"));
         items.push(MenuItem::Separator);
         items.push(
-            MenuItem::action("cut", "Cut")
+            MenuItem::action("cut", i18n::t(MsgKey::Cut))
                 .with_shortcut("Ctrl+X")
                 .with_enabled(in_dir),
         );
         items.push(
-            MenuItem::action("copy", "Copy")
+            MenuItem::action("copy", i18n::t(MsgKey::Copy))
                 .with_shortcut("Ctrl+C")
                 .with_enabled(in_dir),
         );
         items.push(
-            MenuItem::action("paste", "Paste")
+            MenuItem::action("paste", i18n::t(MsgKey::Paste))
                 .with_shortcut("Ctrl+V")
                 .with_enabled(in_dir && has_clip),
         );
         items.push(MenuItem::Separator);
         items.push(
-            MenuItem::action("rename", "Rename")
+            MenuItem::action("rename", i18n::t(MsgKey::Rename))
                 .with_shortcut("F2")
                 .with_enabled(in_dir),
         );
         items.push(
-            MenuItem::action("delete", "Delete")
+            MenuItem::action("delete", i18n::t(MsgKey::Delete))
                 .with_shortcut("Del")
                 .with_enabled(in_dir)
                 .with_danger(),
         );
     } else {
-        items.push(MenuItem::submenu("View", build_view_menu(st.view_mode)));
+        items.push(MenuItem::submenu(i18n::t(MsgKey::View), build_view_menu(st.view_mode)));
         items.push(MenuItem::submenu(
-            "Sort by",
+            i18n::t(MsgKey::SortBy),
             vec![
-                MenuItem::action("sort:name", "Name").with_mark(if st.sort_col == SortCol::Name {
-                    MenuMark::Radio
-                } else {
-                    MenuMark::None
-                }),
-                MenuItem::action("sort:date", "Date modified").with_mark(
+                MenuItem::action("sort:name", i18n::t(MsgKey::Name)).with_mark(
+                    if st.sort_col == SortCol::Name {
+                        MenuMark::Radio
+                    } else {
+                        MenuMark::None
+                    },
+                ),
+                MenuItem::action("sort:date", i18n::t(MsgKey::DateModified)).with_mark(
                     if st.sort_col == SortCol::Date {
                         MenuMark::Radio
                     } else {
                         MenuMark::None
                     },
                 ),
-                MenuItem::action("sort:type", "Type").with_mark(if st.sort_col == SortCol::Type {
+                MenuItem::action("sort:type", i18n::tr("Type")).with_mark(if st.sort_col == SortCol::Type {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 }),
-                MenuItem::action("sort:size", "Size").with_mark(if st.sort_col == SortCol::Size {
+                MenuItem::action("sort:size", i18n::tr("Size")).with_mark(if st.sort_col == SortCol::Size {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 }),
             ],
         ));
-        items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+        items.push(MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"));
         items.push(MenuItem::Separator);
         items.push(
-            MenuItem::action("new_folder", "New folder")
+            MenuItem::action("new_folder", i18n::t(MsgKey::NewFolder))
                 .with_shortcut("Ctrl+Shift+N")
                 .with_enabled(in_dir),
         );
         items.push(
-            MenuItem::action("paste", "Paste")
+            MenuItem::action("paste", i18n::t(MsgKey::Paste))
                 .with_shortcut("Ctrl+V")
                 .with_enabled(in_dir && has_clip),
         );
@@ -5280,6 +6246,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn action_buttons_fire_only_on_release_over_the_pressed_button() {
+        assert!(button_click_completes(&HitId::Accept, Some(&HitId::Accept)));
+        assert!(button_click_completes(&HitId::Cancel, Some(&HitId::Cancel)));
+        assert!(button_click_completes(&HitId::HideFolders, Some(&HitId::HideFolders)));
+        // Dragged off before releasing: no action.
+        assert!(!button_click_completes(&HitId::Accept, None));
+        assert!(!button_click_completes(&HitId::Accept, Some(&HitId::Cancel)));
+        assert!(!button_click_completes(&HitId::Cancel, Some(&HitId::FileListBg)));
+    }
+
+    #[test]
     fn wheel_moves_one_row_per_event_in_the_right_direction() {
         assert_eq!(wheel_scrolled(5, 10, 4), 4);
         assert_eq!(wheel_scrolled(5, 10, 5), 6);
@@ -5290,6 +6267,7 @@ mod tests {
 
     #[test]
     fn nothing_is_preselected_on_open_or_after_navigating() {
+        let _guard = crate::test_locale_guard("en");
         let root =
             std::env::temp_dir().join(format!("nfua-fd-nosel-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5315,6 +6293,7 @@ mod tests {
 
     #[test]
     fn inline_rename_updates_the_file_name_box_taken_from_the_selection() {
+        let _guard = crate::test_locale_guard("en");
         let root =
             std::env::temp_dir().join(format!("nfua-fd-rename-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5435,5 +6414,527 @@ mod tests {
         let empty = xkb::CoreKeymap::default();
         assert_eq!(text_keysym(&empty, 0, &pk, 10, g1, false), 0);
         assert_eq!(text_keysym(&km, 0, &pk, 255, 0, false), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-fd-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn px(surf: &ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y as usize) * (surf.width() as usize) + x as usize) * 4;
+        let p = surf.pixels();
+        (p[i + 2], p[i + 1], p[i])
+    }
+
+    fn diff(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+        (a.0 as i32 - b.0 as i32)
+            .abs()
+            .max((a.1 as i32 - b.1 as i32).abs())
+            .max((a.2 as i32 - b.2 as i32).abs())
+    }
+
+    #[test]
+    fn large_folder_shows_a_visible_scrollbar_in_every_view() {
+        let _guard = crate::test_locale_guard("en");
+        // 2,029 screenshots: 7x4 Medium grid on a 960x560 @ 200% dialog, as seen live.
+        let root = temp_dir("bigsb");
+        for i in 0..2029 {
+            fs::write(root.join(format!("Snip_20261204_{i:06}.png")), b"").unwrap();
+        }
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(root.clone());
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        for light in [false, true] {
+            let mut st = ChooserState::new(req.clone(), DialogSettings::open(), light, (0, 120, 215));
+            assert_eq!(st.entries.len(), 2029);
+            let pal = Palette::for_mode(light, (0, 120, 215));
+            for (w, h, scale) in [(1920u32, 1120u32, 2.0f32), (960, 560, 1.0)] {
+                for vm in [ViewMode::Medium, ViewMode::Large, ViewMode::XLarge, ViewMode::Details] {
+                    for scroll in [0usize, 1000, 2028] {
+                        st.view_mode = vm;
+                        st.list_scroll = scroll;
+                        let mut surf = ShmSurface::new_offscreen(w, h);
+                        let out = render_dialog(&mut surf, &mut text, &mut icons, &st, scale);
+                        let ctx = format!("{vm:?} light={light} {w}x{h}@{scale} scroll={scroll}");
+                        let sb = out.list_scrollbar.unwrap_or_else(|| panic!("no scrollbar: {ctx}"));
+                        let lr = &out.list_rect;
+                        // Flush with the right edge of the list, inside the window
+                        assert_eq!(sb.track_x + sb.track_w, lr.x + lr.w, "{ctx}");
+                        assert!(sb.track_x + sb.track_w <= w as i32, "{ctx}");
+                        assert!(sb.track_w >= (SCROLL_W as f32 * scale) as i32, "{ctx}");
+                        let min_thumb = ((LIST_MIN_THUMB as f32) * scale).round() as i32;
+                        assert!(sb.thumb_h >= min_thumb, "thumb {} < {min_thumb}: {ctx}", sb.thumb_h);
+                        // Really painted, with contrast against the list background
+                        let cx = sb.track_x + sb.track_w / 2;
+                        let thumb_px = px(&surf, cx, sb.thumb_y + sb.thumb_h / 2);
+                        assert!(diff(thumb_px, pal.bg) >= 50, "thumb invisible {thumb_px:?}: {ctx}");
+                        let track_y = if sb.thumb_y - sb.track_y > 4 {
+                            sb.track_y + 2
+                        } else {
+                            sb.thumb_y + sb.thumb_h + 2
+                        };
+                        let track_px = px(&surf, cx, track_y);
+                        assert!(diff(track_px, pal.bg) >= 10, "track invisible {track_px:?}: {ctx}");
+                        let edge_px = px(&surf, sb.track_x, track_y);
+                        assert!(diff(edge_px, pal.bg) >= 20, "track edge invisible: {ctx}");
+                        // Thumb tracks the scroll position
+                        if scroll == 0 {
+                            assert_eq!(sb.thumb_y, sb.track_y, "{ctx}");
+                        } else if scroll == 2028 {
+                            assert_eq!(sb.thumb_y + sb.thumb_h, sb.track_y + sb.track_h, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_folder_sort_and_view_are_honored_read_only_and_dialog_choices_remembered() {
+        let _guard = crate::test_locale_guard("en");
+        let base = temp_dir("folderprefs");
+        let xdg = base.join("xdg"); // fake XDG_CONFIG_HOME
+        let shots = base.join("Screenshots");
+        let plain = base.join("Plain");
+        fs::create_dir_all(&shots).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, age_days) in [("Alpha_old.png", 30u64), ("Beta_mid.png", 10), ("Zulu_new.png", 0)] {
+            let p = shots.join(name);
+            fs::write(&p, b"x").unwrap();
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age_days * 86_400)).unwrap();
+        }
+        fs::write(plain.join("b.txt"), b"x").unwrap();
+        fs::write(plain.join("a.txt"), b"x").unwrap();
+
+        let folders = explorer_folders_file(&xdg);
+        fs::create_dir_all(folders.parent().unwrap()).unwrap();
+        let explorer_json = serde_json::to_string_pretty(&json!({
+            fdcore::normalize_path(&shots).to_string_lossy(): {"sort": "date", "desc": true, "view": "large"}
+        }))
+        .unwrap();
+        fs::write(&folders, &explorer_json).unwrap();
+        let sig_before = nfua_common_rs::config::signature(&folders);
+
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(plain.clone());
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        // Isolate from the real config: own settings + Explorer file in the temp tree
+        st.settings = DialogSettings::at(base.join("filedialog.json"));
+        st.explorer_folders = folders.clone();
+        st.default_view = ViewMode::Details;
+
+        st.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Date, false));
+        assert_eq!(st.view_mode, ViewMode::Large);
+        let names: Vec<&str> = st.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Zulu_new.png", "Beta_mid.png", "Alpha_old.png"], "newest first");
+
+        // A folder Explorer knows nothing about: Name A-Z, default view
+        st.navigate(Location::Dir(plain.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        assert_eq!(st.view_mode, ViewMode::Details);
+        assert_eq!(st.entries[0].name, "a.txt");
+
+        // Symlinked / un-normalized path to the same folder still finds Explorer's entry
+        let link = base.join("shots-link");
+        std::os::unix::fs::symlink(&shots, &link).unwrap();
+        st.navigate(Location::Dir(link.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc, st.view_mode), (SortCol::Date, false, ViewMode::Large));
+        st.navigate(Location::Dir(plain.join("..").join("Screenshots")), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Date, false));
+
+        // A sort picked in the dialog is remembered (in the dialog's own config) and wins
+        st.navigate(Location::Dir(shots.clone()), true);
+        st.toggle_sort(SortCol::Name);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        st.navigate(Location::Dir(plain.clone()), true);
+        st.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        assert_eq!(st.view_mode, ViewMode::Large, "Explorer's view still applies");
+        assert_eq!(st.entries[0].name, "Alpha_old.png");
+        // ... and survives into a new dialog
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(plain.clone());
+        let mut st2 = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st2.settings = DialogSettings::at(base.join("filedialog.json"));
+        st2.explorer_folders = folders.clone();
+        st2.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st2.sort_col, st2.sort_asc), (SortCol::Name, true));
+
+        // Explorer's file was only ever read
+        assert_eq!(fs::read_to_string(&folders).unwrap(), explorer_json);
+        assert_eq!(nfua_common_rs::config::signature(&folders), sig_before);
+        let explorer_dir: Vec<_> = fs::read_dir(folders.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(explorer_dir.len(), 1, "nothing created next to folders.json: {explorer_dir:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grid_labels_wrap_onto_two_lines_with_ellipsis_only_on_line_two() {
+        let mut m = |t: &str| t.chars().count() as i32 * 10;
+        // Fits: one line, untouched
+        assert_eq!(wrap_label_2("a.png", 100, &mut m), vec!["a.png"]);
+        assert_eq!(wrap_label_2("", 100, &mut m), vec![""]);
+        // Breaks after the underscore instead of mid-number
+        let l = wrap_label_2("Snip_20261204_1732.png", 140, &mut m);
+        assert_eq!(l, vec!["Snip_20261204_", "1732.png"]);
+        // Too long for two lines: line 1 full, line 2 ellipsized, both fit
+        let l = wrap_label_2("Snip_20261204_173243_59_converted_copy.png", 140, &mut m);
+        assert_eq!(l.len(), 2);
+        assert!(!l[0].contains('\u{2026}'));
+        assert!(l[1].ends_with('\u{2026}'));
+        assert!(l.iter().all(|x| m(x) <= 140), "{l:?}");
+        assert!(l[0].starts_with("Snip_20261204_"));
+        // No break characters: character wrap
+        let l = wrap_label_2("abcdefghijklmnopqrstuvwxyz", 100, &mut m);
+        assert_eq!(l[0], "abcdefghij");
+        assert_eq!(l[1].chars().count(), 10);
+        assert!(l[1].ends_with('\u{2026}'));
+        // Space break drops the space
+        assert_eq!(
+            wrap_label_2("Holiday photos 2026.jpg", 160, &mut m),
+            vec!["Holiday photos", "2026.jpg"]
+        );
+        // Multibyte names never split inside a char
+        let l = wrap_label_2("Знімок_екрана_2026_12_04.png", 120, &mut m);
+        assert!(l.len() == 2 && l.iter().all(|x| m(x) <= 120), "{l:?}");
+        // Narrow column still makes progress
+        let l = wrap_label_2("abc", 5, &mut m);
+        assert_eq!(l[0], "a");
+    }
+
+    #[test]
+    fn theme_tokens_honor_modern_vs_classic_and_warm_pastel_overrides() {
+        // 1. Modern Rounded vs Classic Sharp radii
+        let p_mod = Palette::for_theme(
+            false,
+            (0, 120, 215),
+            UiStyle::Modern,
+            ModernPaletteId::TitaniumNeon,
+            &serde_json::Map::new(),
+        );
+        assert!(p_mod.rounded);
+        assert!(p_mod.radius(6, 120, 24, 2.0) > 0);
+
+        let p_cls = Palette::for_theme(
+            false,
+            (0, 120, 215),
+            UiStyle::Classic,
+            ModernPaletteId::TitaniumNeon,
+            &serde_json::Map::new(),
+        );
+        assert!(!p_cls.rounded);
+        assert_eq!(p_cls.radius(6, 120, 24, 2.0), 0);
+
+        // 2. Cozy Warm light `modern_colors` overrides (Warm Cream)
+        let warm_preset = nfua_common_rs::themes_gallery::find_theme("warm-cream").unwrap();
+        let warm_map = warm_preset.modern_colors_map();
+        let warm_pal = Palette::for_theme(
+            true,
+            (0xc8, 0x5a, 0x32),
+            UiStyle::Modern,
+            ModernPaletteId::TitaniumNeon,
+            &warm_map,
+        );
+        assert_eq!(warm_pal.fd_bottom, warm_preset.surface_bg);
+        assert_eq!(warm_pal.bg, warm_preset.card_bg);
+        assert!(theme::contrast_ratio_rgb(warm_pal.text, warm_pal.bg) >= 4.5);
+        assert!(theme::contrast_ratio_rgb(warm_pal.accent, warm_pal.fd_bottom) >= 3.5);
+        assert!(channel_diff(warm_pal.scroll_handle, warm_pal.bg) >= 50);
+
+        // 3. Polarity mismatch safety: light Cozy Warm map must NOT paint onto forced dark mode
+        let dark_forced = Palette::for_theme(
+            false,
+            (0xc8, 0x5a, 0x32),
+            UiStyle::Modern,
+            ModernPaletteId::TitaniumNeon,
+            &warm_map,
+        );
+        assert!(relative_luminance(dark_forced.bg) < 0.2);
+        assert!(theme::contrast_ratio_rgb(dark_forced.text, dark_forced.bg) >= 4.5);
+
+        // 4. Pastel soft preset (Sakura Pastel)
+        let sakura = nfua_common_rs::themes_gallery::find_theme("sakura-pastel").unwrap();
+        let sak_pal = Palette::for_theme(
+            true,
+            (0xd9, 0x6b, 0x90),
+            UiStyle::Modern,
+            ModernPaletteId::TitaniumNeon,
+            &sakura.modern_colors_map(),
+        );
+        assert_eq!(sak_pal.fd_bottom, sakura.surface_bg);
+        assert!(theme::contrast_ratio_rgb(sak_pal.accent, sak_pal.bg) >= 3.5);
+    }
+
+    #[test]
+    fn i18n_standard_labels_and_double_buffer_offscreen_swap() {
+        let _guard = crate::test_locale_guard("en");
+        // Default English labels stay 100% compatible with tests
+        assert_eq!(DialogMode::Open.default_title(), "Open");
+        assert_eq!(DialogMode::Open.default_accept_label(), "Open");
+        assert_eq!(DialogMode::Save.default_accept_label(), "Save");
+        let home = paths::home_dir();
+        assert_eq!(localized_pin_label(&home), i18n::t(MsgKey::Home));
+        assert_eq!(localized_pin_label(&home.join("Desktop")), i18n::t(MsgKey::Desktop));
+        assert_eq!(localized_pin_label(&home.join("Documents")), i18n::t(MsgKey::Documents));
+        assert_eq!(localized_pin_label(&home.join("Downloads")), i18n::t(MsgKey::Downloads));
+        assert_eq!(localized_pin_label(&home.join("Pictures")), i18n::t(MsgKey::Pictures));
+        // Double-buffered offscreen SHM surface renders cleanly across ping-pong swaps
+        let mut surf = ShmSurface::new_offscreen(960, 560);
+        surf.enable_double_buffer_offscreen();
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let req = DialogRequest::new(DialogMode::Open);
+        let st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        let _out1 = render_dialog(&mut surf, &mut text, &mut icons, &st, 1.0);
+        surf.swap_buffers();
+        let _out2 = render_dialog(&mut surf, &mut text, &mut icons, &st, 1.0);
+        assert!(surf.is_double_buffered());
+    }
+
+    #[test]
+    fn ukrainian_dialog_buttons_labels_menus_and_widths_resolve_completely() {
+        let _guard = crate::test_locale_guard("uk");
+
+        // 1. Primary buttons, titles & bottom-bar labels resolve 100% to Ukrainian
+        assert_eq!(DialogMode::Open.default_title(), "Відкрити");
+        assert_eq!(DialogMode::Open.default_accept_label(), "Відкрити");
+        assert_eq!(DialogMode::Save.default_title(), "Зберегти як");
+        assert_eq!(DialogMode::Save.default_accept_label(), "Зберегти");
+        assert_eq!(DialogMode::Folder.default_title(), "Виберіть теку");
+        assert_eq!(DialogMode::Folder.default_accept_label(), "Виберіть теку");
+        assert_eq!(i18n::t(MsgKey::Cancel), "Скасувати");
+        assert_eq!(i18n::tr("File name:"), "Ім'я файлу:");
+        assert_eq!(i18n::tr("Folder:"), "Тека:");
+        assert_eq!(i18n::tr("Save as type:"), "Тип файлу:");
+        assert_eq!(i18n::tr("All files"), "Усі файли");
+        assert_eq!(i18n::tr("All files (*.*)"), "Усі файли (*.*)");
+        assert_eq!(
+            FileFilter::new("All Files", vec![(0, "*".into())]).label(),
+            "Усі файли (*)"
+        );
+
+        let dir = temp_dir("uk-dialog");
+        fs::write(dir.join("notes.txt"), b"uk").unwrap();
+        let mut req = DialogRequest::new(DialogMode::Save);
+        req.current_folder = Some(dir.clone());
+        req.current_name = "notes.txt".into();
+        let st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+
+        // 2. Sidebar locations & breadcrumbs resolve cleanly
+        let nav = st.nav_items();
+        let nav_labels: Vec<&str> = nav.iter().map(|n| n.label.as_str()).collect();
+        for expected in ["Швидкий доступ", "Нещодавні файли", "Мій ПК", "Мережа", "Кошик"] {
+            assert!(
+                nav_labels.contains(&expected),
+                "sidebar missing '{expected}': {nav_labels:?}"
+            );
+        }
+        assert_eq!(Location::ThisPc.label(), "Мій ПК");
+        assert_eq!(Location::Recent.label(), "Нещодавні файли");
+        assert_eq!(Location::Network.label(), "Мережа");
+        assert_eq!(Location::Trash.label(), "Кошик");
+        assert_eq!(
+            DriveInfo {
+                label: "Local Disk".into(),
+                letter: Some("C".into()),
+                mount_point: PathBuf::from("/"),
+                is_network: false,
+                is_os: true,
+                total_bytes: 100,
+                avail_bytes: 50,
+            }
+            .display_name(),
+            "Локальний диск (C:)"
+        );
+
+        // 3. Organize, View, and Background context menus resolve without English leaks
+        let collect_menu_labels = |items: &[MenuItem]| -> Vec<String> {
+            fn walk(items: &[MenuItem], out: &mut Vec<String>) {
+                for it in items {
+                    match it {
+                        MenuItem::Action { label, .. } => out.push(label.clone()),
+                        MenuItem::Submenu { label, items, .. } => {
+                            out.push(label.clone());
+                            walk(items, out);
+                        }
+                        MenuItem::Separator => {}
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(items, &mut out);
+            out
+        };
+        let org_labels = collect_menu_labels(&build_organize_menu(&st));
+        for expected in ["Вирізати", "Копіювати", "Вставити", "Макет", "Панель навігації", "Видалити", "Перейменувати", "Закрити"] {
+            assert!(org_labels.iter().any(|l| l == expected), "Organize menu missing '{expected}': {org_labels:?}");
+        }
+        assert!(!org_labels.iter().any(|l| l == "Layout" || l == "Navigation pane"));
+
+        let view_labels = collect_menu_labels(&build_view_menu(ViewMode::Details));
+        for expected in ["Величезні значки", "Великі значки", "Середні значки", "Дрібні значки", "Список", "Деталі"] {
+            assert!(view_labels.iter().any(|l| l == expected), "View menu missing '{expected}': {view_labels:?}");
+        }
+        let bg_labels = collect_menu_labels(&build_list_context_menu(&st, false, true, false));
+        for expected in ["Вигляд", "Сортувати за", "Назва", "Дата змінення", "Тип", "Розмір", "Оновити", "Нова тека"] {
+            assert!(bg_labels.iter().any(|l| l == expected), "Context menu missing '{expected}': {bg_labels:?}");
+        }
+
+        // 4. Offscreen 200% HiDPI render in Save + ThisPc modes succeeds cleanly
+        let mut surf = ShmSurface::new_offscreen(1920, 1120);
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let out_save = render_dialog(&mut surf, &mut text, &mut icons, &st, 2.0);
+        assert!(out_save.name_rect.x > 0 && out_save.organize_rect.w > 0);
+        assert_eq!(localized_type_label("Text Document"), "Текстовий документ");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_prefills_current_name_and_filter_combo_elides_long_labels() {
+        let _guard = crate::test_locale_guard("en");
+        let dir = temp_dir("open-prefill-elide");
+        fs::write(dir.join("target.txt"), b"x").unwrap();
+
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(dir.clone());
+        req.current_name = "target.txt".into();
+        req.filters = vec![FileFilter::new(
+            "Extremely Long Custom Application Document Filter Name",
+            vec![
+                (0, "*.txt".into()),
+                (0, "*.md".into()),
+                (0, "*.csv".into()),
+                (0, "*.json".into()),
+                (0, "*.yaml".into()),
+                (0, "*.toml".into()),
+            ],
+        )];
+        let st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        // Security: Open mode must NOT pre-fill name_input from untrusted current_name.
+        assert_eq!(st.name_input.text, "");
+        assert_eq!(st.focus, FocusTarget::FileList);
+
+        let mut surf = ShmSurface::new_offscreen(720, 480);
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let out = render_dialog(&mut surf, &mut text, &mut icons, &st, 1.0);
+        let full_lbl = st.current_filter().unwrap().label();
+        let avail = (out.filter_rect.w - 26).max(24);
+        let elided = text.elide_right(&full_lbl, avail, UI_LPX, 1.0, FontRole::UiRegular);
+        assert!(elided.ends_with('\u{2026}'), "expected ellipsis on long filter label: {elided}");
+        assert!(text.measure_width(&elided, UI_LPX, 1.0, FontRole::UiRegular) <= avail);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_deselect_clears_stale_subfolder_and_narrow_filter_stays_in_bounds() {
+        let _guard = crate::test_locale_guard("en");
+        let dir = temp_dir("folder-deselect-clear");
+        fs::create_dir_all(dir.join("SubFolderA")).unwrap();
+
+        for mode in [DialogMode::Folder, DialogMode::SaveFiles] {
+            let mut req = DialogRequest::new(mode);
+            req.current_folder = Some(dir.clone());
+            let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+            let sub_idx = st
+                .entries
+                .iter()
+                .position(|e| e.is_dir && e.name == "SubFolderA")
+                .expect("SubFolderA present");
+
+            // Selecting subfolder fills name_input with its name.
+            st.selected.clear();
+            st.selected.insert(sub_idx);
+            st.sync_selection_to_name();
+            assert_eq!(st.name_input.text, "SubFolderA");
+            assert!(st.from_selection);
+
+            // Deselecting (e.g. clicking FileListBg) clears the stale subfolder name!
+            st.selected.clear();
+            st.sync_selection_to_name();
+            assert_eq!(st.name_input.text, "", "deselect must clear stale subfolder in {mode:?}");
+            assert!(!st.from_selection);
+        }
+
+        // Narrow Open window proportionally shrinks filter combo without overflowing right edge,
+        // and active AddressEdit emits a clickable HitId::AddrEmpty box.
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(dir.clone());
+        req.filters = vec![FileFilter::new("All files", vec![(0, "*".into())])];
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st.focus = FocusTarget::AddressEdit;
+        let mut surf = ShmSurface::new_offscreen(380, 320);
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let out = render_dialog(&mut surf, &mut text, &mut icons, &st, 1.0);
+        assert!(
+            out.filter_rect.x + out.filter_rect.w <= 380,
+            "narrow filter combo must stay within window width: {:?}",
+            out.filter_rect
+        );
+        assert!(
+            out.hits.iter().any(|hb| hb.id == HitId::AddrEmpty),
+            "active AddressEdit must emit clickable HitId::AddrEmpty"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_text_input_mouse_drag_shift_click_double_word_and_triple_all() {
+        let mut eng = TextEngine::new(None).expect("UI font");
+        let mut inp = TextInput::new("звіт_2026 report.txt");
+        let scale = 2.0f32;
+        let t0 = Instant::now();
+
+        // Measure pixel x around char 12 ("rep|ort.txt")
+        let x10 = eng.measure_width(&inp.text[..inp.byte_idx(10)], UI_LPX, scale, FontRole::UiRegular);
+        let x16 = eng.measure_width(&inp.text[..inp.byte_idx(16)], UI_LPX, scale, FontRole::UiRegular);
+        let x12 = eng.measure_width(&inp.text[..inp.byte_idx(12)], UI_LPX, scale, FontRole::UiRegular);
+
+        // Click at char 10 and drag to char 16 -> selects "report"
+        inp.mouse_press_x(x10, &mut eng, scale, false, t0);
+        assert_eq!(inp.cursor, 10);
+        assert!(inp.dragging);
+        assert!(inp.mouse_drag_x(x16, &mut eng, scale));
+        assert_eq!(inp.selected_text().as_deref(), Some("report"));
+        inp.mouse_release();
+        assert!(!inp.dragging);
+        assert_eq!(inp.selected_text().as_deref(), Some("report"));
+
+        // Shift+click at char 12 shrinks selection to 10..12 ("re")
+        inp.mouse_press_x(x12, &mut eng, scale, true, t0 + Duration::from_millis(600));
+        assert_eq!(inp.selected_text().as_deref(), Some("re"));
+        inp.mouse_release();
+
+        // Double-click on Ukrainian word "звіт_2026" selects chars 0..9
+        let t1 = t0 + Duration::from_millis(1200);
+        let x2 = eng.measure_width(&inp.text[..inp.byte_idx(2)], UI_LPX, scale, FontRole::UiRegular);
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1);
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1 + Duration::from_millis(100));
+        assert_eq!(inp.selected_text().as_deref(), Some("звіт_2026"));
+
+        // Triple-click selects all
+        inp.mouse_press_x(x2, &mut eng, scale, false, t1 + Duration::from_millis(200));
+        assert_eq!(inp.selected_text().as_deref(), Some("звіт_2026 report.txt"));
     }
 }

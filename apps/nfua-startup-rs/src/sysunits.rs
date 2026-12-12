@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
@@ -53,16 +53,28 @@ pub struct AutomationConfig {
     pub label: String,
 }
 
-/// Load automation marker prefixes & label from `$NFUA_AUTOMATION_FILE`, `/usr/share/nfua/automation.txt`,
-/// or `<projects>/nfua-common/nfua_common/data/automation.txt` (with safe fallback).
+/// Built-in plain automation marker prefixes that can never be removed or replaced. The
+/// agent-session, vendor-credential and tool-family prefixes are built in too, matched by hash
+/// (see [`is_builtin_marker`]).
+const BUILTIN_AUTOMATION_PREFIXES: &[&str] = &["NFUA_AUTOMATION"];
+
+/// Built-in hashed marker prefixes (`agent_gate`), by name alone.
+fn is_builtin_marker(key: &str) -> bool {
+    nfua_common_rs::agent_gate::is_secret_env_key(key.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(key.as_bytes())
+}
+
+/// Load automation marker prefixes & label from built-in defaults, `/usr/share/nfua/automation.txt`,
+/// `<projects>/nfua-common/nfua_common/data/automation.txt`, and optional `$NFUA_AUTOMATION_FILE`
+/// (`$NFUA_AUTOMATION_FILE` may only *extend* markers, never replace built-in/system prefixes).
 pub fn load_automation_config(projects_dir: Option<&Path>) -> AutomationConfig {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
-        if !over.is_empty() {
-            candidates.push(PathBuf::from(over));
-        }
-    }
-    candidates.push(PathBuf::from("/usr/share/nfua/automation.txt"));
+    let mut prefixes: Vec<String> = BUILTIN_AUTOMATION_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut label = String::new();
+
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/usr/share/nfua/automation.txt")];
     if let Some(p) = projects_dir {
         candidates.push(
             p.join("nfua-common")
@@ -71,9 +83,12 @@ pub fn load_automation_config(projects_dir: Option<&Path>) -> AutomationConfig {
                 .join("automation.txt"),
         );
     }
+    if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
+        if !over.is_empty() {
+            candidates.push(PathBuf::from(over));
+        }
+    }
 
-    let mut prefixes = Vec::new();
-    let mut label = String::new();
     for cand in candidates {
         if let Ok(text) = fs::read_to_string(&cand) {
             for line in text.lines() {
@@ -83,23 +98,16 @@ pub fn load_automation_config(projects_dir: Option<&Path>) -> AutomationConfig {
                     if !p.is_empty() && !prefixes.iter().any(|x| x == p) {
                         prefixes.push(p.to_string());
                     }
-                } else if let Some(rest) = body.strip_prefix("label ") {
-                    let l = rest.trim();
-                    if !l.is_empty() {
-                        label = l.to_string();
+                } else if label.is_empty() {
+                    if let Some(rest) = body.strip_prefix("label ") {
+                        let l = rest.trim();
+                        if !l.is_empty() {
+                            label = l.to_string();
+                        }
                     }
                 }
             }
-            if !prefixes.is_empty() {
-                break;
-            }
         }
-    }
-    if prefixes.is_empty() {
-        prefixes = vec!["CLAUDE".into(), "ANTIGRAVITY_".into(), "AGY_".into()];
-    }
-    if !prefixes.iter().any(|x| x == "NFUA_AUTOMATION") {
-        prefixes.push("NFUA_AUTOMATION".into());
     }
     if label.is_empty() {
         label = "automation session".into();
@@ -108,7 +116,7 @@ pub fn load_automation_config(projects_dir: Option<&Path>) -> AutomationConfig {
 }
 
 pub fn is_marker_key(key: &str, cfg: &AutomationConfig) -> bool {
-    if key == "NFUA_AUTOMATION" {
+    if key == "NFUA_AUTOMATION" || key == nfua_common_rs::agent_gate::READONLY_VAR || is_builtin_marker(key) {
         return true;
     }
     cfg.prefixes.iter().any(|p| key.starts_with(p.as_str()))
@@ -116,10 +124,10 @@ pub fn is_marker_key(key: &str, cfg: &AutomationConfig) -> bool {
 
 pub fn in_current_environ(cfg: &AutomationConfig) -> bool {
     env::vars().any(|(k, v)| {
-        if k == "NFUA_AUTOMATION" {
+        if k == "NFUA_AUTOMATION" || k == nfua_common_rs::agent_gate::READONLY_VAR {
             !v.is_empty() && v != "0"
         } else {
-            cfg.prefixes.iter().any(|p| k.starts_with(p.as_str()))
+            is_builtin_marker(&k) || cfg.prefixes.iter().any(|p| k.starts_with(p.as_str()))
         }
     })
 }
@@ -134,11 +142,11 @@ fn raw_environ_has_marker(raw: &[u8], cfg: &AutomationConfig) -> bool {
         };
         let key = String::from_utf8_lossy(&entry[..eq]);
         let val = &entry[eq + 1..];
-        if key == "NFUA_AUTOMATION" {
+        if key == "NFUA_AUTOMATION" || key == nfua_common_rs::agent_gate::READONLY_VAR {
             if !val.is_empty() && val != b"0" {
                 return true;
             }
-        } else if cfg.prefixes.iter().any(|p| key.starts_with(p.as_str())) {
+        } else if is_builtin_marker(&key) || cfg.prefixes.iter().any(|p| key.starts_with(p.as_str())) {
             return true;
         }
     }
@@ -235,10 +243,55 @@ pub fn agent_in_tree(pid_opt: Option<u32>, proc_root: &Path, cfg: &AutomationCon
     false
 }
 
+fn validate_standin_bus_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed.contains([';', '\0', '\n', '\r']) {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("unix:") else {
+        return false;
+    };
+    let Some(sock_str) = rest
+        .split(',')
+        .find_map(|kv| kv.strip_prefix("path="))
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let sock = Path::new(sock_str);
+    if !sock.is_absolute()
+        || sock.starts_with("/run/dbus/")
+        || sock.starts_with("/var/run/dbus/")
+        || (sock.starts_with("/run/user/") && sock.file_name().is_some_and(|n| n == "bus"))
+    {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(sock) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return false;
+    }
+    // SAFETY: `geteuid()` has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(sock) else {
+        return false;
+    };
+    !(canon.starts_with("/run/dbus/")
+        || canon.starts_with("/var/run/dbus/")
+        || (canon.starts_with("/run/user/") && canon.file_name().is_some_and(|n| n == "bus")))
+}
+
 pub fn standin_address() -> Option<String> {
     let sandbox = env::var("NFUA_STARTUP_SANDBOX").ok().filter(|s| !s.is_empty())?;
     let _ = sandbox;
-    env::var(BUS_ENV).ok().filter(|s| !s.is_empty())
+    let addr = env::var(BUS_ENV).ok().filter(|s| !s.is_empty())?;
+    if !validate_standin_bus_addr(&addr) {
+        return None;
+    }
+    Some(addr)
 }
 
 pub fn gate(projects_dir: Option<&Path>) -> Option<String> {
@@ -433,6 +486,34 @@ mod tests {
         assert!(agent_in_tree(Some(200), &tmp, &cfg));
 
         let _ = fs::set_permissions(&sd_env, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nfua_automation_file_extends_without_replacing_builtin_markers() {
+        let tmp = std::env::temp_dir().join(format!("nfua-startup-autofile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("override.txt");
+        fs::write(&f, "prefix CUSTOM_BOT_\n").unwrap();
+        let prev = env::var_os("NFUA_AUTOMATION_FILE");
+        // Test-only process-local check via serialized env check
+        env::set_var("NFUA_AUTOMATION_FILE", &f);
+        let cfg = load_automation_config(None);
+        match prev {
+            Some(v) => env::set_var("NFUA_AUTOMATION_FILE", v),
+            None => env::remove_var("NFUA_AUTOMATION_FILE"),
+        }
+        // The built-in markers stay with an extending list (real prefixes, matched by hash).
+        for key in ["CLAUDECODE", "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "AGY_X", "CODEX_HOME", "ANTHROPIC_API_KEY", "GEMINI_CLI"] {
+            assert!(is_marker_key(key, &cfg), "{key}");
+        }
+        assert!(is_marker_key("NFUA_AUTOMATION_FILE", &cfg));
+        assert!(!is_marker_key("PATH", &cfg));
+        assert!(cfg.prefixes.iter().any(|p| p == "CUSTOM_BOT_"));
+        assert!(is_marker_key("CUSTOM_BOT_X", &cfg));
+        assert!(!validate_standin_bus_addr("unix:path=/run/dbus/system_bus_socket"));
+        assert!(!validate_standin_bus_addr("unix:path=/tmp/nonexistent-bus"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

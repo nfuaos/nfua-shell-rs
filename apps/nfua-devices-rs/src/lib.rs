@@ -6,7 +6,7 @@
 //! - All CLI flags (`--printers`, `--list [--json]`, `--plan`, `--watch [--once]`,
 //!   `--status`, `--get`, `--set`, `--do refresh`, `--keys`, `--quit`, `--standalone`)
 //! - Dark & Light shell themes, 100–200% HiDPI zero-flicker MIT-SHM rendering
-//! - Fail-closed `CLAUDE*` / harness / `$NFUA_DEVICES_READONLY` safety gates
+//! - Fail-closed agent-session / harness / `$NFUA_DEVICES_READONLY` safety gates
 
 mod actions;
 mod cups;
@@ -26,6 +26,7 @@ mod ui;
 use dbus_ops::APP;
 use hw::Page;
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock};
 use nfua_common_rs::paths;
 use nfua_common_rs::theme::{self, ThemeTarget};
@@ -202,6 +203,7 @@ fn run_hardware_command(args: &[String]) -> Option<i32> {
 /// Entry point for the resident `nfua-devicesd`: answers the hardware commands, starts the
 /// display / sound recovery thread for a resident start, then runs `printer_watcher`.
 pub fn devicesd_main(printer_watcher: fn() -> process::ExitCode) -> process::ExitCode {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if let Some(code) = run_hardware_command(&args) {
         process::exit(code);
@@ -215,10 +217,12 @@ pub fn devicesd_main(printer_watcher: fn() -> process::ExitCode) -> process::Exi
 }
 
 pub fn __nfua_applet_main() -> process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{HELP}");
@@ -630,7 +634,7 @@ mod tests {
             assert_eq!(st.current_tile().unwrap().name, "Office Laser");
             let pm = pics.get("devices.printer", 128, true, false, pal.text);
             assert_eq!(pm.w, 128);
-            assert!(pm.rgba.chunks_exact(4).any(|px| px[3] > 200));
+            assert!(pm.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
 
             st.filter = "laser".into();
             let vis = st.visible_tiles();

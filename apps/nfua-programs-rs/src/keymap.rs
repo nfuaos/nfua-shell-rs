@@ -6,13 +6,14 @@
 //! only re-exports it under the names the app uses and keeps the app's regression tests.
 
 pub use nfua_common_rs::xkb::{
-    enable_xkb_text_input, is_xkb_keymap_change, keysym_to_char, level3_mask,
+    enable_xkb_text_input, keysym_to_char, level3_mask,
     CoreKeymap as TextKeymap,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfua_common_rs::xkb::is_xkb_keymap_change;
 
     // Two keycodes (min 10), 4 columns: [us lower, us upper, ua lower, ua upper].
     fn us_ua() -> TextKeymap {

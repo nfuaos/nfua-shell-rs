@@ -4,7 +4,7 @@
 use crate::settings::{INDEX_VERSION, SEASON};
 use crate::sha256::Sha256;
 use crate::{bench_core, graphics, scoring, sysinfo};
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs::{self, File};
@@ -131,36 +131,36 @@ where
 
     let mut raw = Map::new();
 
-    progress_cb(1, 6, "cpu_single", "CPU Single-Core");
+    progress_cb(1, 6, "cpu_single", i18n::tr("CPU Single-Core"));
     let cpu_s = bench_core::run_cpu_single(quick, cancel);
     let s_mops = cpu_s.get("mops").and_then(Value::as_f64).unwrap_or(0.0);
     raw.insert("cpu_single".into(), Value::Object(cpu_s));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
-    progress_cb(2, 6, "cpu_multi", "CPU Multi-Core");
+    progress_cb(2, 6, "cpu_multi", i18n::tr("CPU Multi-Core"));
     let cpu_m = bench_core::run_cpu_multi(quick, s_mops, cancel);
     raw.insert("cpu_multi".into(), Value::Object(cpu_m));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
-    progress_cb(3, 6, "memory", "Memory (RAM)");
+    progress_cb(3, 6, "memory", i18n::tr("Memory (RAM)"));
     let mem = bench_core::run_memory(quick, cancel);
     raw.insert("memory".into(), Value::Object(mem));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
-    progress_cb(4, 6, "storage", "Primary Storage");
+    progress_cb(4, 6, "storage", i18n::tr("Primary Storage"));
     let st = bench_core::run_storage(quick, &mount_dir, cancel)?;
     raw.insert("storage".into(), Value::Object(st));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
-    progress_cb(5, 6, "graphics_3d", "GPU");
+    progress_cb(5, 6, "graphics_3d", i18n::tr("GPU"));
     let g3d = graphics::run_graphics_3d(quick);
     let gl_renderer = g3d
         .get("renderer")
@@ -168,14 +168,14 @@ where
         .map(String::from);
     raw.insert("graphics_3d".into(), Value::Object(g3d));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
-    progress_cb(6, 6, "desktop_media", "Desktop & Media");
+    progress_cb(6, 6, "desktop_media", i18n::tr("Desktop & Media"));
     let dm = graphics::run_desktop_media(quick);
     raw.insert("desktop_media".into(), Value::Object(dm));
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(i18n::tr("Cancelled").into());
     }
 
     let specs = sysinfo::collect(Some(&mount_dir), gl_renderer.as_deref());

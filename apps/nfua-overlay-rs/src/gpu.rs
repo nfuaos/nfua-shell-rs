@@ -9,6 +9,7 @@ use std::env;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -169,7 +170,87 @@ fn read_fake_gpu() -> Option<GpuStats> {
     })
 }
 
+fn read_trimmed(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn is_runtime_suspended(dev: &Path) -> bool {
+    matches!(
+        read_trimmed(&dev.join("power/runtime_status")).as_str(),
+        "suspended" | "suspending"
+    )
+}
+
+pub(crate) fn drm_driver_name(dev: &Path) -> String {
+    if let Ok(target) = fs::read_link(dev.join("driver")) {
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            return name.to_ascii_lowercase();
+        }
+    }
+    for line in fs::read_to_string(dev.join("uevent"))
+        .unwrap_or_default()
+        .lines()
+    {
+        if let Some(drv) = line.strip_prefix("DRIVER=") {
+            return drv.trim().to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn is_software_drm_driver(drv: &str) -> bool {
+    matches!(
+        drv,
+        "simpledrm" | "efidrm" | "simple-framebuffer" | "vesa-framebuffer"
+    )
+}
+
+fn is_valid_card_dir_name(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn nvidia_runtime_status_in(drm_root: &Path) -> (bool, bool, bool) {
+    // Returns (any_nvidia, any_awake, any_boot_vga)
+    let mut any_nv = false;
+    let mut any_awake = false;
+    let mut any_boot = false;
+    let Ok(rd) = fs::read_dir(drm_root) else {
+        return (false, false, false);
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let ns = name.to_string_lossy();
+        if !is_valid_card_dir_name(&ns) {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let drv = drm_driver_name(&dev);
+        if is_software_drm_driver(&drv) {
+            continue;
+        }
+        let vendor = read_trimmed(&dev.join("vendor")).to_ascii_lowercase();
+        if vendor == "0x10de" || drv == "nvidia" {
+            any_nv = true;
+            if !is_runtime_suspended(&dev) {
+                any_awake = true;
+            }
+            if read_trimmed(&dev.join("boot_vga")) == "1" {
+                any_boot = true;
+            }
+        }
+    }
+    (any_nv, any_awake, any_boot)
+}
+
 fn read_nvml_gpu() -> Option<GpuStats> {
+    let (any_nv, any_awake, _) = nvidia_runtime_status_in(Path::new("/sys/class/drm"));
+    if any_nv && !any_awake {
+        return None;
+    }
     let nv = load_nvml()?;
     unsafe {
         let mut h: *mut c_void = std::ptr::null_mut();
@@ -228,18 +309,55 @@ fn read_nvml_gpu() -> Option<GpuStats> {
     }
 }
 
-fn read_sysfs_gpu() -> Option<GpuStats> {
-    let rd = fs::read_dir("/sys/class/drm").ok()?;
+fn read_intel_act_freq(card: &Path, dev: &Path) -> Option<i32> {
+    for candidate in [
+        card.join("gt_act_freq_mhz"),
+        card.join("gt/gt0/rps_act_freq_mhz"),
+        dev.join("tile0/gt0/freq0/act_freq"),
+        card.join("gt_cur_freq_mhz"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&candidate) {
+            if let Ok(mhz) = raw.trim().parse::<i32>() {
+                if mhz > 0 {
+                    return Some(mhz);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn read_sysfs_gpu_in(drm_root: &Path) -> Option<GpuStats> {
+    let rd = fs::read_dir(drm_root).ok()?;
+    struct GpuCandidate {
+        key: (bool, bool, bool, bool, String),
+        stats: GpuStats,
+    }
+    let mut candidates: Vec<GpuCandidate> = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name();
-        let ns = name.to_string_lossy();
-        if !ns.starts_with("card") || ns.contains('-') {
+        let ns = name.to_string_lossy().into_owned();
+        if !is_valid_card_dir_name(&ns) {
             continue;
         }
-        let dev = entry.path().join("device");
+        let card = entry.path();
+        let dev = card.join("device");
+        let drv = drm_driver_name(&dev);
+        if is_software_drm_driver(&drv) {
+            continue;
+        }
+        if is_runtime_suspended(&dev) {
+            continue;
+        }
+        let vendor = read_trimmed(&dev.join("vendor")).to_ascii_lowercase();
+        let boot_vga = read_trimmed(&dev.join("boot_vga")) == "1";
+        let runtime_st = read_trimmed(&dev.join("power/runtime_status"));
+        let is_active = runtime_st.is_empty() || runtime_st == "active";
+
         let load = fs::read_to_string(dev.join("gpu_busy_percent"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok());
+        let clock_mhz = read_intel_act_freq(&card, &dev);
         let mut temp = None;
         let mut power = None;
         if let Ok(hw) = fs::read_dir(dev.join("hwmon")) {
@@ -252,30 +370,57 @@ fn read_sysfs_gpu() -> Option<GpuStats> {
                 }
                 if power.is_none() {
                     power = fs::read_to_string(h.path().join("power1_average"))
+                        .or_else(|_| fs::read_to_string(h.path().join("power1_input")))
                         .ok()
                         .and_then(|s| s.trim().parse::<i64>().ok())
                         .map(|uw| (uw / 1_000_000) as i32);
                 }
             }
         }
-        if load.is_some() || temp.is_some() || power.is_some() {
-            return Some(GpuStats {
-                name: "GPU".into(),
-                temp,
-                load,
-                power,
-                ..Default::default()
+        if load.is_some() || temp.is_some() || power.is_some() || clock_mhz.is_some() {
+            let gpu_name = match vendor.as_str() {
+                "0x8086" => "Intel GPU".into(),
+                "0x1002" => "AMD GPU".into(),
+                _ => "GPU".into(),
+            };
+            let is_busy = load.unwrap_or(0) > 0;
+            let not_offload_nv = vendor != "0x10de" || boot_vga;
+            candidates.push(GpuCandidate {
+                key: (!boot_vga, !is_active, !is_busy, !not_offload_nv, ns),
+                stats: GpuStats {
+                    name: gpu_name,
+                    temp,
+                    load,
+                    power,
+                    clock_mhz,
+                    ..Default::default()
+                },
             });
         }
     }
-    None
+    candidates.sort_by(|a, b| a.key.cmp(&b.key));
+    candidates.into_iter().next().map(|c| c.stats)
+}
+
+fn read_sysfs_gpu() -> Option<GpuStats> {
+    read_sysfs_gpu_in(Path::new("/sys/class/drm"))
 }
 
 pub fn probe_gpu() -> Option<GpuStats> {
     if let Some(fake) = read_fake_gpu() {
         return Some(fake);
     }
+    let drm = Path::new("/sys/class/drm");
+    let (any_nv, any_awake, nv_boot) = nvidia_runtime_status_in(drm);
+    if any_nv && !any_awake {
+        return read_sysfs_gpu();
+    }
     if let Some(nv) = read_nvml_gpu() {
+        if any_nv && !nv_boot && nv.load.unwrap_or(0) == 0 {
+            if let Some(igpu) = read_sysfs_gpu() {
+                return Some(igpu);
+            }
+        }
         return Some(nv);
     }
     read_sysfs_gpu()

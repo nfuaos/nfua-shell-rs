@@ -225,7 +225,7 @@ impl GlyphCache {
                             .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
                             .to_rgba8();
                         let raw = resized.into_raw();
-                        let alpha: Vec<u8> = raw.chunks_exact(4).map(|c| c[3]).collect();
+                        let alpha: Vec<u8> = raw.as_chunks::<4>().0.iter().map(|c| c[3]).collect();
                         return CachedMask {
                             w: px,
                             h: px,
@@ -236,14 +236,15 @@ impl GlyphCache {
                 }
             }
             // 2. Crisp SVG rasterization via resvg + tiny-skia.
-            let opt = resvg::usvg::Options::default();
+            let mut opt = resvg::usvg::Options::default();
+            opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
             if let Ok(tree) = resvg::usvg::Tree::from_data(kind.svg_source().as_bytes(), &opt) {
                 if let Some(mut pm) = tiny_skia::Pixmap::new(px, px) {
                     let sz = tree.size();
                     let sx = px as f32 / sz.width().max(1.0);
                     let sy = px as f32 / sz.height().max(1.0);
                     resvg::render(&tree, tiny_skia::Transform::from_scale(sx, sy), &mut pm.as_mut());
-                    let alpha: Vec<u8> = pm.data().chunks_exact(4).map(|c| c[3]).collect();
+                    let alpha: Vec<u8> = pm.data().as_chunks::<4>().0.iter().map(|c| c[3]).collect();
                     return CachedMask {
                         w: px,
                         h: px,

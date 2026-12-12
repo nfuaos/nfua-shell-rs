@@ -12,23 +12,29 @@
 //!   non-UTF-8 filename, and FIFO (`O_NONBLOCK | O_NOFOLLOW | O_NOATIME`) safety with zero panics.
 
 use crate::config::{
-    classify_kind, detect_mount_info, is_binary_ext, is_secret_name, scrub_content, strip_markup,
-    Excluder, SearchConfig, C_DONE, C_NONE, C_SECRET, C_TOOBIG, F_DIR, F_HIDDEN, F_LINK,
+    classify_kind, is_binary_ext, is_secret_name, scrub_content, strip_markup, Excluder,
+    SearchConfig, C_DONE, C_NONE, C_SECRET, C_TOOBIG, F_DIR, F_HIDDEN, F_LINK,
     F_PRIVATE, F_SECRET, F_SKIPPED, K_ARCHIVE, K_FOLDER, K_MUSIC, K_PICTURE, K_VIDEO,
 };
 use crate::textutil::{fold, name_tokens};
 use crate::tokidx::TokenIndex;
+use nfua_common_rs::paths;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::FromRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static INDEX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAX_WALK_DEPTH: usize = 128;
 const INDEX_SNAP_MAGIC: &[u8; 8] = b"NFUAIDX1";
@@ -36,6 +42,74 @@ const INDEX_SNAP_MAGIC: &[u8; 8] = b"NFUAIDX1";
 const MAX_CONTENT_TOKENS_PER_FILE: usize = 120;
 const MAX_CONTENT_VOCAB: usize = 30_000;
 const MAX_POSTING_IDS_PER_TOKEN: usize = 256;
+/// Skip full-content indexing on any single flat folder with more than 2.5k entries.
+pub const MAX_FLAT_FOLDER_CONTENT_FILES: usize = 2_500;
+/// Hard anti-inode-bomb cap on a single flat folder: any directory exceeding 15k direct
+/// entries (e.g. a 1M-file benchmark dump or file-flood bomb) is auto-skipped (`F_SKIPPED`)
+/// immediately without `lstat()`ing its children or wasting RAM/inotify watches.
+pub const MAX_FLAT_FOLDER_ENTRIES: usize = 15_000;
+/// Global safety cap on total indexed entries across all roots (defeats nested inode bombs).
+pub const MAX_TOTAL_ENTRIES: usize = 1_500_000;
+/// Tighter global entry cap when Low-RAM memory cap mode is active.
+pub const MAX_TOTAL_ENTRIES_LOW_RAM: usize = 750_000;
+/// Smallest possible on-disk entry record: parent u32 + root u16 + 3 flag bytes + size u64 +
+/// mtime i64 + name length u32 (an empty name). Used to reject forged entry counts.
+const MIN_SNAP_ENTRY_BYTES: u64 = 4 + 2 + 3 + 8 + 8 + 4;
+/// Smallest possible on-disk posting record: token length u32 + ID count u32.
+const MIN_SNAP_POSTING_BYTES: u64 = 4 + 4;
+
+/// Hard ceilings for one index: total entries and estimated heap bytes. The byte budget is
+/// shared with anything else alive at the same time (see [`SearchIndex::set_reserved_bytes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexLimits {
+    pub bytes: usize,
+    pub entries: usize,
+}
+
+impl Default for IndexLimits {
+    fn default() -> Self {
+        Self {
+            bytes: usize::MAX,
+            entries: MAX_TOTAL_ENTRIES,
+        }
+    }
+}
+
+impl IndexLimits {
+    pub fn from_config(cfg: &SearchConfig) -> Self {
+        Self {
+            bytes: cfg.index_byte_budget(),
+            entries: SearchIndex::entry_budget(cfg),
+        }
+    }
+}
+
+/// Why a build or live insert stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetStop {
+    Entries,
+    Bytes,
+}
+
+/// Room left under the budget for one prepared (lock-free) live insert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+impl Room {
+    #[cfg(test)]
+    pub const UNBOUNDED: Room = Room {
+        entries: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    pub fn take(&mut self, entries: usize, bytes: usize) {
+        self.entries = self.entries.saturating_sub(entries);
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+}
 
 /// Reject noisy high-cardinality tokens (pure numbers, hex hashes, UUID fragments, >28 byte blobs)
 /// that bloat inverted indexes without helping real human document searches.
@@ -147,20 +221,49 @@ pub fn decode_text_bytes(data: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-/// Run an external read-only extractor command with a strict wall-clock timeout and stdout byte cap.
+/// Run an external read-only extractor command with sanitized environment, resource caps
+/// (`RLIMIT_AS`, `RLIMIT_CORE=0`, `RLIMIT_CPU`), strict wall-clock timeout, and stdout byte cap.
 fn run_tool_bounded(
     program: &str,
     args: &[&std::ffi::OsStr],
     timeout_s: u64,
     byte_cap: usize,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin")),
+        )
+        .env("LC_ALL", "C.UTF-8")
+        .env("LANG", "C.UTF-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let cpu_s = timeout_s.clamp(1, 30).saturating_add(2);
+    // SAFETY: `setrlimit` with stack-local structs is async-signal-safe between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mem_lim = libc::rlimit {
+                rlim_cur: 512 * 1024 * 1024,
+                rlim_max: 512 * 1024 * 1024,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_AS, &mem_lim);
+            let core_lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+            let cpu_lim = libc::rlimit {
+                rlim_cur: cpu_s,
+                rlim_max: cpu_s,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let cap = byte_cap.max(4096);
     let reader = std::thread::spawn(move || {
@@ -194,12 +297,18 @@ fn run_tool_bounded(
 
 /// Extract text from a PDF using `pdftotext -q -nopgbrk FILE -` with timeout & byte cap.
 pub fn extract_pdf(path: &Path, timeout_s: u64, byte_cap: usize) -> Option<String> {
+    drop(open_ro(path).ok()?);
+    let safe_arg = if path.as_os_str().as_bytes().starts_with(b"-") {
+        PathBuf::from(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
     let raw = run_tool_bounded(
         "pdftotext",
         &[
             std::ffi::OsStr::new("-q"),
             std::ffi::OsStr::new("-nopgbrk"),
-            path.as_os_str(),
+            safe_arg.as_os_str(),
             std::ffi::OsStr::new("-"),
         ],
         timeout_s,
@@ -291,9 +400,15 @@ fn extract_zip_stored_fallback(path: &Path, ext: &str, byte_cap: usize) -> Optio
 /// Extract text from ZIP-based Office/ODF/EPUB documents (`.docx`, `.xlsx`, `.pptx`, `.odt`,
 /// `.ods`, `.odp`, `.epub`) by reading XML/HTML entries and stripping markup.
 pub fn extract_zip_doc(path: &Path, ext: &str, timeout_s: u64, byte_cap: usize) -> Option<String> {
+    drop(open_ro(path).ok()?);
+    let safe_arg = if path.as_os_str().as_bytes().starts_with(b"-") {
+        PathBuf::from(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
     let list_raw = run_tool_bounded(
         "unzip",
-        &[std::ffi::OsStr::new("-Z1"), path.as_os_str()],
+        &[std::ffi::OsStr::new("-Z1"), safe_arg.as_os_str()],
         timeout_s,
         256 * 1024,
     );
@@ -314,7 +429,7 @@ pub fn extract_zip_doc(path: &Path, ext: &str, timeout_s: u64, byte_cap: usize) 
 
     let mut args: Vec<&std::ffi::OsStr> = Vec::with_capacity(members.len() + 2);
     args.push(std::ffi::OsStr::new("-p"));
-    args.push(path.as_os_str());
+    args.push(safe_arg.as_os_str());
     for m in &members {
         args.push(std::ffi::OsStr::new(m));
     }
@@ -454,15 +569,25 @@ pub fn extract_rtf(data: &[u8]) -> String {
     out
 }
 
-/// Adaptive CPU load & battery discharging monitor (`sysmon.py` parity) for gentle indexer backoff.
+/// Adaptive CPU load, `/proc/stat` busy-percent, fullscreen/Game Mode & battery discharging
+/// monitor (`sysmon.py` parity) for gentle indexer backoff and automatic yielding.
 #[derive(Debug, Clone)]
 pub struct SysThrottle {
     sysroot: PathBuf,
+    runtime_dir: PathBuf,
     cpus: f64,
     last_check: Option<Instant>,
+    prev_cpu: Option<(u64, u64)>,
     pub on_battery: bool,
     pub load1: f64,
     pub high_load: bool,
+    pub cpu_percent: u8,
+    pub fullscreen_active: bool,
+    pub pause_fullscreen: bool,
+    pub pause_cpu_percent: u8,
+    pub auto_pause_reason: &'static str,
+    /// Shared manual pause switch (set straight from IPC so a running crawl sees it at once).
+    pub manual: Arc<AtomicBool>,
 }
 
 impl SysThrottle {
@@ -476,18 +601,73 @@ impl SysThrottle {
             .map(|n| n.get() as f64)
             .unwrap_or(4.0)
             .max(1.0);
-        Self::with_sysroot(sysroot, cpus)
+        Self::with_sysroot(sysroot, cpus).with_runtime_dir(paths::runtime_dir())
     }
 
     pub fn with_sysroot(sysroot: PathBuf, cpus: f64) -> Self {
+        let runtime_dir = sysroot.join("run");
         Self {
             sysroot,
+            runtime_dir,
             cpus: cpus.max(1.0),
             last_check: None,
+            prev_cpu: None,
             on_battery: false,
             load1: 0.0,
             high_load: false,
+            cpu_percent: 0,
+            fullscreen_active: false,
+            pause_fullscreen: true,
+            pause_cpu_percent: 50,
+            auto_pause_reason: "",
+            manual: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_manual_flag(mut self, manual: Arc<AtomicBool>) -> Self {
+        self.manual = manual;
+        self
+    }
+
+    /// Hard pause: manual pause, or Game Mode while `pause.fullscreen` is on. Work stops
+    /// completely (not just slows down) until it ends. Uses the last sample.
+    pub fn hard_paused(&self) -> bool {
+        self.manual.load(Ordering::Relaxed) || (self.pause_fullscreen && self.fullscreen_active)
+    }
+
+    /// Block a crawl while hard-paused (one cheap check per second; returns at once on stop).
+    pub fn wait_while_paused(&mut self, stop: Option<&AtomicBool>) {
+        while self.hard_paused() && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_secs(1));
+            self.last_check = None;
+            let _ = self.sample_delay();
+        }
+    }
+
+    pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
+        self.runtime_dir = runtime_dir;
+        self
+    }
+
+    pub fn set_pause_policy(&mut self, pause_fullscreen: bool, pause_cpu_percent: u8) {
+        self.pause_fullscreen = pause_fullscreen;
+        self.pause_cpu_percent = pause_cpu_percent.min(100);
+        self.recompute_auto_pause_reason();
+    }
+
+    #[cfg(test)]
+    pub fn reset_poll_timer(&mut self) {
+        self.last_check = None;
+    }
+
+    fn recompute_auto_pause_reason(&mut self) {
+        self.auto_pause_reason = if self.pause_fullscreen && self.fullscreen_active {
+            "fullscreen"
+        } else if self.pause_cpu_percent > 0 && self.cpu_percent >= self.pause_cpu_percent {
+            "cpu"
+        } else {
+            ""
+        };
     }
 
     pub fn read_loadavg(sysroot: &Path) -> f64 {
@@ -496,6 +676,94 @@ impl SysThrottle {
             .ok()
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
             .unwrap_or(0.0)
+    }
+
+    /// Parse the aggregate `cpu ` line from `<sysroot>/proc/stat`, returning `(total, idle_all)`.
+    pub fn parse_proc_stat_totals(text: &str) -> Option<(u64, u64)> {
+        let line = text.lines().find(|l| l.starts_with("cpu "))?;
+        let mut nums = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|t| t.parse::<u64>().ok());
+        let user = nums.next()?;
+        let nice = nums.next()?;
+        let system = nums.next()?;
+        let idle = nums.next()?;
+        let iowait = nums.next().unwrap_or(0);
+        let irq = nums.next().unwrap_or(0);
+        let softirq = nums.next().unwrap_or(0);
+        let steal = nums.next().unwrap_or(0);
+        let total = user
+            .saturating_add(nice)
+            .saturating_add(system)
+            .saturating_add(idle)
+            .saturating_add(iowait)
+            .saturating_add(irq)
+            .saturating_add(softirq)
+            .saturating_add(steal);
+        Some((total, idle.saturating_add(iowait)))
+    }
+
+    pub fn read_proc_stat_totals(sysroot: &Path) -> Option<(u64, u64)> {
+        let text = fs::read_to_string(sysroot.join("proc/stat")).ok()?;
+        Self::parse_proc_stat_totals(&text)
+    }
+
+    pub fn cpu_busy_percent(prev: (u64, u64), cur: (u64, u64)) -> u8 {
+        let dt = cur.0.saturating_sub(prev.0);
+        if dt == 0 {
+            return 0;
+        }
+        let di = cur.1.saturating_sub(prev.1).min(dt);
+        let busy = dt - di;
+        ((busy as f64) * 100.0 / (dt as f64))
+            .round()
+            .clamp(0.0, 100.0) as u8
+    }
+
+    /// Non-blocking, symlink-safe Game Mode / fullscreen gaming check reading
+    /// `<runtime_dir>/nfua/gamemode/sched.json` (<= 4 KiB) with fallback to `state.json` (<= 64 KiB).
+    pub fn read_gamemode_active(runtime_dir: &Path) -> bool {
+        const MAX_SCHED_BYTES: u64 = 4 * 1024;
+        const MAX_STATE_BYTES: u64 = 64 * 1024;
+        let read_checked = |path: &Path, max_bytes: u64| -> Result<Option<bool>, io::ErrorKind> {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(e) => return Err(e.kind()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+                return Ok(None);
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                return Ok(None);
+            };
+            let on = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("on").and_then(Value::as_bool))
+                .unwrap_or(false);
+            Ok(Some(on))
+        };
+
+        let gm_dir = runtime_dir.join("nfua").join("gamemode");
+        match read_checked(&gm_dir.join("sched.json"), MAX_SCHED_BYTES) {
+            Ok(Some(on)) => return on,
+            Ok(None) => return false,
+            Err(io::ErrorKind::NotFound) => {}
+            Err(_) => return false,
+        }
+        match read_checked(&gm_dir.join("state.json"), MAX_STATE_BYTES) {
+            Ok(Some(on)) => return on,
+            Ok(None) => return false,
+            Err(io::ErrorKind::NotFound) => {}
+            Err(_) => return false,
+        }
+        matches!(
+            read_checked(
+                &runtime_dir.join("nfua-gamemode").join("state.json"),
+                MAX_STATE_BYTES
+            ),
+            Ok(Some(true))
+        )
     }
 
     pub fn read_on_battery(sysroot: &Path) -> bool {
@@ -532,8 +800,8 @@ impl SysThrottle {
         any_discharging && !mains_online
     }
 
-    /// Sample `/proc/loadavg` and `/sys/class/power_supply/*/status` (rate-limited to every 500ms)
-    /// and return the gentle backoff delay for the background indexer loop.
+    /// Sample `/proc/loadavg`, `/proc/stat`, Game Mode runtime state, and battery status
+    /// (rate-limited to every 500ms) and return the backoff delay for the background indexer loop.
     pub fn sample_delay(&mut self) -> Duration {
         let should_poll = self
             .last_check
@@ -544,6 +812,23 @@ impl SysThrottle {
             self.load1 = Self::read_loadavg(&self.sysroot);
             self.on_battery = Self::read_on_battery(&self.sysroot);
             self.high_load = self.load1 >= self.cpus * 0.85;
+            if let Some(cur) = Self::read_proc_stat_totals(&self.sysroot) {
+                if let Some(prev) = self.prev_cpu {
+                    self.cpu_percent = Self::cpu_busy_percent(prev, cur);
+                }
+                self.prev_cpu = Some(cur);
+            } else {
+                self.cpu_percent = 0;
+            }
+            self.fullscreen_active = if self.pause_fullscreen {
+                Self::read_gamemode_active(&self.runtime_dir)
+            } else {
+                false
+            };
+            self.recompute_auto_pause_reason();
+        }
+        if !self.auto_pause_reason.is_empty() {
+            return Duration::from_millis(250);
         }
         match (self.high_load, self.on_battery) {
             (true, true) => Duration::from_millis(100),
@@ -623,6 +908,15 @@ pub struct SearchIndex {
     pub content_docs: usize,
     pub secret_files: usize,
     pub reused_content_files: usize,
+    /// Entry and byte ceilings (kept across [`clear`](Self::clear)).
+    pub limits: IndexLimits,
+    /// Bytes held elsewhere while this index is built (old published copy, reuse tables).
+    reserved_bytes: usize,
+    /// The budget stopped a build or refused a live insert: results may be incomplete.
+    pub truncated: bool,
+    pub budget_stop: Option<BudgetStop>,
+    /// Configured locations left out of the last build (path, reason). Not persisted.
+    pub skipped_roots: Vec<(String, &'static str)>,
 }
 
 fn now_epoch_f64() -> f64 {
@@ -632,45 +926,122 @@ fn now_epoch_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn dir_is_marked(names: &HashSet<&str>, cfg: &SearchConfig) -> bool {
-    if cfg.skip_marked
-        && (names.contains("CACHEDIR.TAG")
-            || names.contains(".nosearch")
-            || names.contains(".noindex"))
-    {
-        return true;
-    }
-    if cfg.skip_wine_prefixes
-        && names.contains("drive_c")
-        && (names.contains("system.reg") || names.contains("user.reg"))
-    {
-        return true;
-    }
-    if cfg.skip_browser_profiles {
-        let has_store = names.contains("Cookies")
-            || names.contains("Network")
-            || names.contains("Local Storage")
-            || names.contains("Login Data");
-        let has_prefs = names.contains("Preferences")
-            || names.contains("Local State")
-            || names.contains("Session Storage");
-        if has_store && has_prefs {
-            return true;
+#[derive(Default)]
+struct DirMarkerTracker {
+    marked: bool,
+    drive_c: bool,
+    wine_reg: bool,
+    store: bool,
+    prefs: bool,
+    local_state: bool,
+    chromium_dir: bool,
+    cookies_sqlite: bool,
+    prefs_js: bool,
+    places_sqlite: bool,
+}
+
+impl DirMarkerTracker {
+    fn observe(&mut self, name: &str, cfg: &SearchConfig) {
+        if self.marked {
+            return;
         }
-        if names.contains("Local State")
-            && (names.contains("Default")
-                || names.contains("First Run")
-                || names.contains("Last Version"))
-        {
-            return true;
+        if cfg.skip_marked && matches!(name, "CACHEDIR.TAG" | ".nosearch" | ".noindex") {
+            self.marked = true;
+            return;
         }
-        if names.contains("cookies.sqlite")
-            || (names.contains("prefs.js") && names.contains("places.sqlite"))
-        {
-            return true;
+        if cfg.skip_wine_prefixes {
+            if name == "drive_c" {
+                self.drive_c = true;
+            } else if matches!(name, "system.reg" | "user.reg") {
+                self.wine_reg = true;
+            }
+            if self.drive_c && self.wine_reg {
+                self.marked = true;
+                return;
+            }
+        }
+        if cfg.skip_browser_profiles {
+            if matches!(name, "Cookies" | "Network" | "Local Storage" | "Login Data") {
+                self.store = true;
+            }
+            if matches!(name, "Preferences" | "Local State" | "Session Storage") {
+                self.prefs = true;
+            }
+            if name == "Local State" {
+                self.local_state = true;
+            }
+            if matches!(name, "Default" | "First Run" | "Last Version") {
+                self.chromium_dir = true;
+            }
+            if name == "cookies.sqlite" {
+                self.cookies_sqlite = true;
+            } else if name == "prefs.js" {
+                self.prefs_js = true;
+            } else if name == "places.sqlite" {
+                self.places_sqlite = true;
+            }
+            if (self.store && self.prefs)
+                || (self.local_state && self.chromium_dir)
+                || self.cookies_sqlite
+                || (self.prefs_js && self.places_sqlite)
+            {
+                self.marked = true;
+            }
         }
     }
-    false
+}
+
+struct ReadDirResult {
+    marked: bool,
+    skip_content: bool,
+    entries: Vec<(String, PathBuf)>,
+}
+
+fn read_dir_bounded(
+    dir_path: &Path,
+    cfg: &SearchConfig,
+    content_file_cap: usize,
+    entry_cap: usize,
+) -> Option<ReadDirResult> {
+    let rd = fs::read_dir(dir_path).ok()?;
+    let mut tracker = DirMarkerTracker::default();
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut total_seen: usize = 0;
+
+    for dent in rd.flatten() {
+        let fname_os = dent.file_name();
+        let Some(name) = fname_os.to_str() else {
+            continue;
+        };
+        total_seen = total_seen.saturating_add(1);
+        tracker.observe(name, cfg);
+        if tracker.marked {
+            return Some(ReadDirResult {
+                marked: true,
+                skip_content: true,
+                entries: Vec::new(),
+            });
+        }
+        if entries.len() < entry_cap {
+            entries.push((name.to_string(), dent.path()));
+        } else {
+            // Runaway flat folder / inode bomb (e.g. 100k–2M synthetic dump): stop `readdir`
+            // immediately, discard collected children so we never `lstat()` or bloat RAM with
+            // garbage filenames, and mark the folder skipped (`F_SKIPPED`). The folder itself
+            // remains indexed in its parent directory.
+            return Some(ReadDirResult {
+                marked: true,
+                skip_content: true,
+                entries: Vec::new(),
+            });
+        }
+    }
+
+    Some(ReadDirResult {
+        marked: false,
+        skip_content: total_seen > content_file_cap,
+        entries,
+    })
 }
 
 impl Default for SearchIndex {
@@ -685,6 +1056,11 @@ impl Default for SearchIndex {
             content_docs: 0,
             secret_files: 0,
             reused_content_files: 0,
+            limits: IndexLimits::default(),
+            reserved_bytes: 0,
+            truncated: false,
+            budget_stop: None,
+            skipped_roots: Vec::new(),
         }
     }
 }
@@ -712,8 +1088,67 @@ impl SearchIndex {
         Self::default()
     }
 
+    pub fn with_limits(limits: IndexLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// Drop all content; budget settings (limits, reserved bytes) stay.
     pub fn clear(&mut self) {
+        let limits = self.limits;
+        let reserved = self.reserved_bytes;
         *self = Self::default();
+        self.limits = limits;
+        self.reserved_bytes = reserved;
+    }
+
+    /// Count `bytes` held by other structures against this index's byte budget.
+    pub fn set_reserved_bytes(&mut self, bytes: usize) {
+        self.reserved_bytes = bytes;
+    }
+
+    /// O(1) estimate of the heap held right now (capacities, so growth spikes count).
+    pub fn est_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.names_arena.capacity()
+            + self.name_postings.fast_heap_bytes()
+            + self.content_postings.fast_heap_bytes()
+    }
+
+    /// Check the budget before adding one more entry; records why it stopped.
+    fn over_budget(&mut self) -> bool {
+        let stop = if self.entries.len() >= self.limits.entries {
+            Some(BudgetStop::Entries)
+        } else if self.reserved_bytes.saturating_add(self.est_bytes()) >= self.limits.bytes {
+            Some(BudgetStop::Bytes)
+        } else {
+            None
+        };
+        if let Some(why) = stop {
+            self.truncated = true;
+            self.budget_stop = Some(why);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Room left for a prepared live insert (entries and bytes).
+    pub fn room(&self) -> Room {
+        Room {
+            entries: self.limits.entries.saturating_sub(self.entries.len()),
+            bytes: self
+                .limits
+                .bytes
+                .saturating_sub(self.reserved_bytes.saturating_add(self.est_bytes())),
+        }
+    }
+
+    /// Tombstoned slots (removed files whose IDs are only reclaimed by a full reconcile).
+    pub fn dead_entries(&self) -> usize {
+        self.entries.len().saturating_sub(self.live_entries)
     }
 
     /// Reclaim over-allocated vector capacity after a bulk build.
@@ -899,10 +1334,10 @@ impl SearchIndex {
         let mut best: Option<(usize, &RootRecord)> = None;
         for (idx, r) in self.roots.iter().enumerate() {
             let rp = r.path.trim_end_matches('/');
-            if norm == rp || norm.starts_with(&format!("{rp}/")) {
-                if best.map(|(_, b)| rp.len() > b.path.len()).unwrap_or(true) {
-                    best = Some((idx, r));
-                }
+            if (norm == rp || norm.starts_with(&format!("{rp}/")))
+                && best.map(|(_, b)| rp.len() > b.path.len()).unwrap_or(true)
+            {
+                best = Some((idx, r));
             }
         }
         let (ridx, root) = best?;
@@ -981,7 +1416,681 @@ impl SearchIndex {
             }
         }
     }
+}
 
+#[derive(Debug, Clone)]
+pub enum PreparedContent {
+    None,
+    Secret,
+    TooBig,
+    Words(Vec<String>),
+}
+
+/// Extract & scrub indexable content tokens from a regular file WITHOUT borrowing [`SearchIndex`].
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_file_content(
+    full_path: &Path,
+    name: &str,
+    flags: u8,
+    kind: u8,
+    size: u64,
+    root_content: bool,
+    cfg: &SearchConfig,
+) -> PreparedContent {
+    if !cfg.content_enabled || !root_content {
+        return PreparedContent::None;
+    }
+    if flags & F_SECRET != 0 {
+        return PreparedContent::Secret;
+    }
+    if cfg.content_skip_private && (flags & F_PRIVATE != 0) {
+        return PreparedContent::None;
+    }
+    if size == 0 {
+        return PreparedContent::None;
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_pdf = ext == "pdf";
+    let is_zip_doc = matches!(
+        ext.as_str(),
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "ppsx" | "odt" | "ott"
+            | "ods" | "odp" | "odg" | "epub"
+    );
+    let is_rtf = ext == "rtf";
+    let is_html = matches!(ext.as_str(), "html" | "htm" | "xhtml" | "mht" | "mhtml");
+    let is_known_text = !ext.is_empty() && cfg.text_ext.contains(&ext);
+
+    let raw_text = if is_pdf || is_zip_doc || is_rtf {
+        if size > cfg.content_max_doc_bytes {
+            return PreparedContent::TooBig;
+        }
+        let Ok(file) = open_ro(full_path) else {
+            return PreparedContent::None;
+        };
+        let cap = cfg.content_max_words_bytes;
+        if is_rtf {
+            let mut buf = Vec::with_capacity((size as usize).min(65536));
+            if file
+                .take(cfg.content_max_doc_bytes.min(4 * 1024 * 1024))
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                return PreparedContent::None;
+            }
+            let mut s = extract_rtf(&buf);
+            if s.len() > cap {
+                let b = s.floor_char_boundary(cap);
+                s.truncate(b);
+            }
+            s
+        } else {
+            drop(file);
+            let Some(mut s) = (if is_pdf {
+                extract_pdf(full_path, cfg.content_timeout_s, cap)
+            } else {
+                extract_zip_doc(full_path, &ext, cfg.content_timeout_s, cap)
+            }) else {
+                return PreparedContent::None;
+            };
+            if s.len() > cap {
+                let b = s.floor_char_boundary(cap);
+                s.truncate(b);
+            }
+            s
+        }
+    } else {
+        let is_sniff = if !is_known_text && !is_html {
+            if matches!(kind, K_PICTURE | K_VIDEO | K_MUSIC | K_ARCHIVE) || is_binary_ext(&ext) {
+                return PreparedContent::None;
+            }
+            if size > cfg.content_sniff_unknown_bytes {
+                return PreparedContent::None;
+            }
+            true
+        } else {
+            if size > cfg.content_max_text_bytes {
+                return PreparedContent::TooBig;
+            }
+            false
+        };
+
+        let Ok(file) = open_ro(full_path) else {
+            return PreparedContent::None;
+        };
+        let cap = (size as usize).min(cfg.content_max_words_bytes);
+        let mut buf = Vec::with_capacity(cap.min(65536));
+        if file.take(cap as u64).read_to_end(&mut buf).is_err() {
+            return PreparedContent::None;
+        }
+        let Some(mut text) = decode_text_bytes(&buf) else {
+            return PreparedContent::None;
+        };
+        if is_html || (is_sniff && text.trim_start().starts_with('<') && text.contains("</")) {
+            text = strip_markup(&text);
+        }
+        text
+    };
+
+    let Some(clean) = scrub_content(&raw_text) else {
+        return PreparedContent::Secret;
+    };
+
+    let mut seen = HashSet::new();
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in clean.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            let fword = fold(&cur);
+            if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
+                words.push(fword);
+            }
+            cur.clear();
+            if words.len() >= MAX_CONTENT_TOKENS_PER_FILE {
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() && words.len() < MAX_CONTENT_TOKENS_PER_FILE {
+        let fword = fold(&cur);
+        if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
+            words.push(fword);
+        }
+    }
+    if words.is_empty() {
+        PreparedContent::None
+    } else {
+        PreparedContent::Words(words)
+    }
+}
+
+/// Prepared directory walk entry built without holding any lock on [`SearchIndex`].
+#[derive(Debug, Clone)]
+pub struct PreparedNode {
+    pub parent_rel: Option<usize>,
+    pub name: String,
+    pub flags: u8,
+    pub kind: u8,
+    pub size: u64,
+    pub mtime: i64,
+    pub content: PreparedContent,
+}
+
+impl PreparedNode {
+    /// Transient heap held by this node until it is committed.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.name.len() + self.content.approx_bytes()
+    }
+}
+
+impl PreparedContent {
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            PreparedContent::Words(w) => w.iter().map(|x| x.len() + 24).sum::<usize>(),
+            _ => 0,
+        }
+    }
+}
+
+/// Result of a lock-free subtree walk.
+pub struct PreparedWalk {
+    pub start_marked: bool,
+    pub nodes: Vec<PreparedNode>,
+    pub watched_dirs: Vec<PathBuf>,
+    /// The walk stopped at the room limit (the rest of the subtree is left out).
+    pub truncated: bool,
+}
+
+/// Lock-free walk of `start_path` honoring `MAX_WALK_DEPTH`, `(dev, ino)` cycle guard,
+/// `.nosearch` / `.noindex` / `CACHEDIR.TAG` / wine / browser exclusions, and `Excluder`.
+/// Stops once the prepared nodes would pass `room` (entries or transient bytes), so a huge
+/// new folder (an unpacked archive, a build tree) can never balloon memory before commit.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_prepared_subtree(
+    start_path: &Path,
+    start_depth: usize,
+    start_private: bool,
+    root_str: &str,
+    root_dev: u64,
+    root_content: bool,
+    cfg: &SearchConfig,
+    excluder: &Excluder,
+    room: Room,
+) -> PreparedWalk {
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(m) = fs::symlink_metadata(start_path) {
+        visited_dirs.insert((m.dev(), m.ino()));
+    }
+    let mut start_marked = false;
+    let mut truncated = false;
+    let mut nodes: Vec<PreparedNode> = Vec::new();
+    let mut node_bytes = 0usize;
+    let mut watched_dirs: Vec<PathBuf> = Vec::new();
+    let mut queue: Vec<(Option<usize>, PathBuf, bool, usize)> =
+        vec![(None, start_path.to_path_buf(), start_private, start_depth)];
+
+    'walk: while let Some((parent_rel, dir_path, parent_private, depth)) = queue.pop() {
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+        let Some(dir_res) = read_dir_bounded(
+            &dir_path,
+            cfg,
+            MAX_FLAT_FOLDER_CONTENT_FILES,
+            MAX_FLAT_FOLDER_ENTRIES,
+        ) else {
+            continue;
+        };
+        if dir_res.marked {
+            match parent_rel {
+                None => start_marked = true,
+                Some(idx) => {
+                    if let Some(node) = nodes.get_mut(idx) {
+                        node.flags |= F_SKIPPED;
+                    }
+                }
+            }
+            continue;
+        }
+        let dir_content = root_content && !dir_res.skip_content;
+
+        for (name, full_path) in dir_res.entries {
+            let is_hidden = name.starts_with('.');
+            if is_hidden && !cfg.index_hidden {
+                continue;
+            }
+            if excluder.is_blocked_mount(&full_path) {
+                continue;
+            }
+            if nodes.len() >= room.entries || node_bytes >= room.bytes {
+                truncated = true;
+                break 'walk;
+            }
+            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            let ftype = meta.file_type();
+            let is_link = ftype.is_symlink();
+            let is_dir = !is_link && ftype.is_dir();
+
+            if excluder.skip_name(&name, is_dir) {
+                continue;
+            }
+            let full_str = full_path.to_string_lossy();
+            if excluder.skip_path(&full_str, root_str) {
+                continue;
+            }
+            if is_dir {
+                if meta.dev() != root_dev {
+                    continue;
+                }
+                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+            }
+
+            let mut flags = 0u8;
+            if is_dir {
+                flags |= F_DIR;
+            }
+            if is_hidden {
+                flags |= F_HIDDEN;
+            }
+            if is_link {
+                flags |= F_LINK;
+            }
+            let is_private = parent_private || ((meta.mode() & 0o077) == 0);
+            if is_private {
+                flags |= F_PRIVATE;
+            }
+            if !is_dir && is_secret_name(&name) {
+                flags |= F_SECRET;
+            }
+            let kind = classify_kind(&name, is_dir);
+            let size = if is_dir { 0 } else { meta.len() };
+            let mtime = meta.mtime();
+            let content = if !is_dir && !is_link {
+                prepare_file_content(&full_path, &name, flags, kind, size, dir_content, cfg)
+            } else {
+                PreparedContent::None
+            };
+            if is_dir {
+                watched_dirs.push(full_path.clone());
+            }
+            let node_idx = nodes.len();
+            let node = PreparedNode {
+                parent_rel,
+                name,
+                flags,
+                kind,
+                size,
+                mtime,
+                content,
+            };
+            node_bytes = node_bytes.saturating_add(node.approx_bytes());
+            nodes.push(node);
+            if is_dir {
+                queue.push((Some(node_idx), full_path, is_private, depth + 1));
+            }
+        }
+    }
+
+    PreparedWalk {
+        start_marked,
+        nodes,
+        watched_dirs,
+        truncated,
+    }
+}
+
+pub fn dir_has_skip_marker(dir: &Path, cfg: &SearchConfig) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut tracker = DirMarkerTracker::default();
+    for dent in rd.flatten() {
+        let fname = dent.file_name();
+        if let Some(name) = fname.to_str() {
+            tracker.observe(name, cfg);
+            if tracker.marked {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertParentInfo {
+    pub parent_eid: u32,
+    pub root_idx: usize,
+    pub root_str: String,
+    pub root_dev: u64,
+    pub root_content: bool,
+    pub parent_private: bool,
+    pub parent_depth: usize,
+    pub parent_skipped: bool,
+    pub parent_overflow: bool,
+    pub parent_large_dir: bool,
+    pub parent_path: PathBuf,
+    /// Budget room for this insert (filled from the index; callers may lower it per batch).
+    pub room: Room,
+}
+
+#[derive(Debug, Clone)]
+pub enum PreparedUpsert {
+    Remove(PathBuf),
+    Ignore,
+    /// Refused before any work because the index budget is full.
+    OverBudget,
+    MarkParentSkipped(u32),
+    UpsertFile {
+        name: String,
+        parent_eid: u32,
+        root_idx: u16,
+        flags: u8,
+        kind: u8,
+        size: u64,
+        mtime: i64,
+        content: PreparedContent,
+    },
+    UpsertDir {
+        name: String,
+        parent_eid: u32,
+        root_idx: u16,
+        flags: u8,
+        kind: u8,
+        mtime: i64,
+        start_marked: bool,
+        children: Vec<PreparedNode>,
+        watched_dirs: Vec<PathBuf>,
+        /// The subtree walk stopped at the budget room.
+        truncated: bool,
+    },
+}
+
+impl PreparedUpsert {
+    /// Entries and transient bytes this prepared op holds (for per-batch room accounting).
+    pub fn cost(&self) -> (usize, usize) {
+        match self {
+            PreparedUpsert::UpsertFile { name, content, .. } => {
+                (1, std::mem::size_of::<Self>() + name.len() + content.approx_bytes())
+            }
+            PreparedUpsert::UpsertDir { name, children, .. } => (
+                1 + children.len(),
+                std::mem::size_of::<Self>()
+                    + name.len()
+                    + children.iter().map(PreparedNode::approx_bytes).sum::<usize>(),
+            ),
+            _ => (0, 0),
+        }
+    }
+}
+
+pub fn prepare_single_upsert(
+    full_path: &Path,
+    pinfo: &UpsertParentInfo,
+    cfg: &SearchConfig,
+    excluder: &Excluder,
+) -> PreparedUpsert {
+    let Some(name) = full_path.file_name().and_then(|s| s.to_str()) else {
+        return PreparedUpsert::Ignore;
+    };
+    if excluder.is_blocked_mount(full_path) {
+        return PreparedUpsert::Ignore;
+    }
+    // Removals always go through, also when the budget is full.
+    let Ok(meta) = fs::symlink_metadata(full_path) else {
+        return PreparedUpsert::Remove(full_path.to_path_buf());
+    };
+    if cfg.skip_marked
+        && matches!(name, "CACHEDIR.TAG" | ".nosearch" | ".noindex")
+    {
+        return PreparedUpsert::MarkParentSkipped(pinfo.parent_eid);
+    }
+    if pinfo.parent_overflow {
+        return PreparedUpsert::MarkParentSkipped(pinfo.parent_eid);
+    }
+    if pinfo.parent_skipped
+        || pinfo.parent_depth >= MAX_WALK_DEPTH
+        || dir_has_skip_marker(&pinfo.parent_path, cfg)
+    {
+        if dir_has_skip_marker(&pinfo.parent_path, cfg) && !pinfo.parent_skipped {
+            return PreparedUpsert::MarkParentSkipped(pinfo.parent_eid);
+        }
+        return PreparedUpsert::Ignore;
+    }
+
+    let is_link = meta.file_type().is_symlink();
+    let is_dir = !is_link && meta.is_dir();
+    let is_hidden = name.starts_with('.');
+
+    if (is_hidden && !cfg.index_hidden)
+        || excluder.skip_name(name, is_dir)
+        || excluder.skip_path(&full_path.to_string_lossy(), &pinfo.root_str)
+        || (is_dir && meta.dev() != pinfo.root_dev)
+    {
+        return PreparedUpsert::Ignore;
+    }
+    if pinfo.room.entries == 0 || pinfo.room.bytes == 0 {
+        // Over budget: leave the index as it is (the commit would refuse it anyway) and
+        // skip the subtree walk and content extraction entirely.
+        return PreparedUpsert::OverBudget;
+    }
+
+    let mut flags = 0u8;
+    if is_dir {
+        flags |= F_DIR;
+    }
+    if is_hidden {
+        flags |= F_HIDDEN;
+    }
+    if is_link {
+        flags |= F_LINK;
+    }
+    let is_private = pinfo.parent_private || ((meta.mode() & 0o077) == 0);
+    if is_private {
+        flags |= F_PRIVATE;
+    }
+    if !is_dir && is_secret_name(name) {
+        flags |= F_SECRET;
+    }
+    let kind = classify_kind(name, is_dir);
+    let size = if is_dir { 0 } else { meta.len() };
+    let mtime = meta.mtime();
+
+    if is_dir {
+        let walk = walk_prepared_subtree(
+            full_path,
+            pinfo.parent_depth + 1,
+            is_private,
+            &pinfo.root_str,
+            pinfo.root_dev,
+            pinfo.root_content,
+            cfg,
+            excluder,
+            Room {
+                entries: pinfo.room.entries.saturating_sub(1),
+                bytes: pinfo.room.bytes,
+            },
+        );
+        let start_marked = walk.start_marked;
+        let children = walk.nodes;
+        let mut watched_dirs = walk.watched_dirs;
+        if start_marked {
+            flags |= F_SKIPPED;
+        }
+        if !watched_dirs.iter().any(|p| p == full_path) {
+            watched_dirs.insert(0, full_path.to_path_buf());
+        }
+        PreparedUpsert::UpsertDir {
+            name: name.to_string(),
+            parent_eid: pinfo.parent_eid,
+            root_idx: pinfo.root_idx as u16,
+            flags,
+            kind,
+            mtime,
+            start_marked,
+            children,
+            watched_dirs,
+            truncated: walk.truncated,
+        }
+    } else if !is_link {
+        let content = prepare_file_content(
+            full_path,
+            name,
+            flags,
+            kind,
+            size,
+            pinfo.root_content && !pinfo.parent_large_dir,
+            cfg,
+        );
+        PreparedUpsert::UpsertFile {
+            name: name.to_string(),
+            parent_eid: pinfo.parent_eid,
+            root_idx: pinfo.root_idx as u16,
+            flags,
+            kind,
+            size,
+            mtime,
+            content,
+        }
+    } else {
+        PreparedUpsert::UpsertFile {
+            name: name.to_string(),
+            parent_eid: pinfo.parent_eid,
+            root_idx: pinfo.root_idx as u16,
+            flags,
+            kind,
+            size,
+            mtime,
+            content: PreparedContent::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RescanPlan {
+    pub dir_eid: u32,
+    pub root_idx: usize,
+    pub dir_target: PathBuf,
+    pub root_str: String,
+    pub root_dev: u64,
+    pub root_content: bool,
+    pub is_private: bool,
+    pub start_depth: usize,
+    pub ancestor_skipped: bool,
+    /// Budget room left in the index (the replaced subtree's slots stay tombstoned until
+    /// the next full reconcile, so they do not count as free).
+    pub room: Room,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedRescan {
+    pub dir_eid: u32,
+    pub root_idx: usize,
+    pub start_marked: bool,
+    pub nodes: Vec<PreparedNode>,
+    pub watched_dirs: Vec<PathBuf>,
+    pub truncated: bool,
+}
+
+impl RescanPlan {
+    pub fn execute(self, cfg: &SearchConfig, excluder: &Excluder) -> PreparedRescan {
+        if self.ancestor_skipped || self.start_depth >= MAX_WALK_DEPTH {
+            return PreparedRescan {
+                dir_eid: self.dir_eid,
+                root_idx: self.root_idx,
+                start_marked: self.ancestor_skipped,
+                nodes: Vec::new(),
+                watched_dirs: Vec::new(),
+                truncated: false,
+            };
+        }
+        let walk = walk_prepared_subtree(
+            &self.dir_target,
+            self.start_depth,
+            self.is_private,
+            &self.root_str,
+            self.root_dev,
+            self.root_content,
+            cfg,
+            excluder,
+            self.room,
+        );
+        let mut watched_dirs = walk.watched_dirs;
+        if !watched_dirs.iter().any(|p| p == &self.dir_target) {
+            watched_dirs.insert(0, self.dir_target);
+        }
+        PreparedRescan {
+            dir_eid: self.dir_eid,
+            root_idx: self.root_idx,
+            start_marked: walk.start_marked,
+            nodes: walk.nodes,
+            watched_dirs,
+            truncated: walk.truncated,
+        }
+    }
+}
+
+impl SearchIndex {
+    fn entry_depth(&self, mut eid: u32) -> usize {
+        let mut depth = 0usize;
+        while eid != 0 && depth < MAX_WALK_DEPTH + 4 {
+            let Some(e) = self.get(eid) else {
+                break;
+            };
+            if e.parent == 0 {
+                break;
+            }
+            depth += 1;
+            eid = e.parent;
+        }
+        depth
+    }
+
+    fn has_skipped_ancestor(&self, mut eid: u32) -> bool {
+        let mut hops = 0usize;
+        while eid != 0 && hops < MAX_WALK_DEPTH + 4 {
+            let Some(e) = self.get(eid) else {
+                break;
+            };
+            if e.flags & F_SKIPPED != 0 {
+                return true;
+            }
+            eid = e.parent;
+            hops += 1;
+        }
+        false
+    }
+
+    fn apply_prepared_content(&mut self, eid: u32, prep: PreparedContent) -> u8 {
+        match prep {
+            PreparedContent::None => C_NONE,
+            PreparedContent::TooBig => C_TOOBIG,
+            PreparedContent::Secret => {
+                self.secret_files += 1;
+                C_SECRET
+            }
+            PreparedContent::Words(words) => {
+                if words.is_empty() {
+                    C_NONE
+                } else {
+                    for fword in &words {
+                        self.push_content_posting(fword, eid);
+                    }
+                    self.content_docs += 1;
+                    C_DONE
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn index_file_content(
         &mut self,
         eid: u32,
@@ -993,145 +2102,15 @@ impl SearchIndex {
         root_content: bool,
         cfg: &SearchConfig,
     ) -> u8 {
-        if !cfg.content_enabled || !root_content {
-            return C_NONE;
-        }
-        if flags & F_SECRET != 0 {
-            self.secret_files += 1;
-            return C_SECRET;
-        }
-        if cfg.content_skip_private && (flags & F_PRIVATE != 0) {
-            return C_NONE;
-        }
-        if size == 0 {
-            return C_NONE;
-        }
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_pdf = ext == "pdf";
-        let is_zip_doc = matches!(
-            ext.as_str(),
-            "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "ppsx" | "odt" | "ott"
-                | "ods" | "odp" | "odg" | "epub"
-        );
-        let is_rtf = ext == "rtf";
-        let is_html = matches!(ext.as_str(), "html" | "htm" | "xhtml" | "mht" | "mhtml");
-        let is_known_text = !ext.is_empty() && cfg.text_ext.contains(&ext);
-
-        let raw_text = if is_pdf || is_zip_doc || is_rtf {
-            if size > cfg.content_max_doc_bytes {
-                return C_TOOBIG;
-            }
-            // Verify regular non-symlink file via open_ro before touching path
-            let Ok(file) = open_ro(full_path) else {
-                return C_NONE;
-            };
-            let cap = cfg.content_max_words_bytes;
-            if is_rtf {
-                let mut buf = Vec::with_capacity((size as usize).min(65536));
-                if file
-                    .take(cfg.content_max_doc_bytes.min(4 * 1024 * 1024))
-                    .read_to_end(&mut buf)
-                    .is_err()
-                {
-                    return C_NONE;
-                }
-                let mut s = extract_rtf(&buf);
-                if s.len() > cap {
-                    let b = s.floor_char_boundary(cap);
-                    s.truncate(b);
-                }
-                s
-            } else {
-                drop(file);
-                let Some(mut s) = (if is_pdf {
-                    extract_pdf(full_path, cfg.content_timeout_s, cap)
-                } else {
-                    extract_zip_doc(full_path, &ext, cfg.content_timeout_s, cap)
-                }) else {
-                    return C_NONE;
-                };
-                if s.len() > cap {
-                    let b = s.floor_char_boundary(cap);
-                    s.truncate(b);
-                }
-                s
-            }
-        } else {
-            let is_sniff = if !is_known_text && !is_html {
-                if matches!(kind, K_PICTURE | K_VIDEO | K_MUSIC | K_ARCHIVE) || is_binary_ext(&ext)
-                {
-                    return C_NONE;
-                }
-                if size > cfg.content_sniff_unknown_bytes {
-                    return C_NONE;
-                }
-                true
-            } else {
-                if size > cfg.content_max_text_bytes {
-                    return C_TOOBIG;
-                }
-                false
-            };
-
-            let Ok(file) = open_ro(full_path) else {
-                return C_NONE;
-            };
-            let cap = (size as usize).min(cfg.content_max_words_bytes);
-            let mut buf = Vec::with_capacity(cap.min(65536));
-            if file.take(cap as u64).read_to_end(&mut buf).is_err() {
-                return C_NONE;
-            }
-            let Some(mut text) = decode_text_bytes(&buf) else {
-                return C_NONE;
-            };
-            if is_html || (is_sniff && text.trim_start().starts_with('<') && text.contains("</")) {
-                text = strip_markup(&text);
-            }
-            text
-        };
-
-        let Some(clean) = scrub_content(&raw_text) else {
-            self.secret_files += 1;
-            return C_SECRET;
-        };
-
-        let mut seen = HashSet::new();
-        let mut cur = String::new();
-        for ch in clean.chars() {
-            if ch.is_alphanumeric() {
-                cur.push(ch);
-            } else if !cur.is_empty() {
-                let fword = fold(&cur);
-                if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
-                    self.push_content_posting(&fword, eid);
-                }
-                cur.clear();
-                if seen.len() >= MAX_CONTENT_TOKENS_PER_FILE {
-                    break;
-                }
-            }
-        }
-        if !cur.is_empty() && seen.len() < MAX_CONTENT_TOKENS_PER_FILE {
-            let fword = fold(&cur);
-            if is_indexable_content_token(&fword) && seen.insert(fword.clone()) {
-                self.push_content_posting(&fword, eid);
-            }
-        }
-        if !seen.is_empty() {
-            self.content_docs += 1;
-            C_DONE
-        } else {
-            C_NONE
-        }
+        let prep = prepare_file_content(full_path, name, flags, kind, size, root_content, cfg);
+        self.apply_prepared_content(eid, prep)
     }
 
     fn push_content_posting(&mut self, word: &str, eid: u32) {
         self.content_postings.push(word, eid);
     }
 
+    /// Unused in tests if lock-free path supersedes, keep `walk_subtree` for snapshot reuse builds.
     #[allow(clippy::too_many_arguments)]
     fn walk_subtree(
         &mut self,
@@ -1145,8 +2124,10 @@ impl SearchIndex {
         cfg: &SearchConfig,
         excluder: &Excluder,
         watched_dirs: &mut Vec<PathBuf>,
+        collect_watches: bool,
         reuse: Option<(&ReuseCache<'_>, u32)>,
         mut throttle: Option<&mut SysThrottle>,
+        stop: Option<&AtomicBool>,
     ) {
         let (reuse, start_old) = match reuse {
             Some((rc, old)) => (Some(rc), old),
@@ -1162,32 +2143,33 @@ impl SearchIndex {
         let mut processed_files = 0usize;
 
         while let Some((parent_eid, dir_path, parent_private, depth, old_dir)) = queue.pop() {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return;
+            }
+            if self.over_budget() {
+                return;
+            }
             if depth >= MAX_WALK_DEPTH {
                 continue;
             }
-            let Ok(rd) = fs::read_dir(&dir_path) else {
+            let Some(dir_res) = read_dir_bounded(
+                &dir_path,
+                cfg,
+                MAX_FLAT_FOLDER_CONTENT_FILES,
+                MAX_FLAT_FOLDER_ENTRIES,
+            ) else {
                 continue;
             };
-            let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
-            for dent in rd.flatten() {
-                let fname_os = dent.file_name();
-                // Skip non-UTF-8 filenames cleanly without panicking; siblings continue normally.
-                let Some(name) = fname_os.to_str() else {
-                    continue;
-                };
-                raw_entries.push((name.to_string(), dent.path()));
-            }
-
-            {
-                let name_set: HashSet<&str> =
-                    raw_entries.iter().map(|(n, _)| n.as_str()).collect();
-                if dir_is_marked(&name_set, cfg) {
-                    if let Some(pe) = self.entries.get_mut((parent_eid - 1) as usize) {
-                        pe.flags |= F_SKIPPED;
-                    }
-                    continue;
+            if dir_res.marked {
+                if let Some(pe) = self.entries.get_mut((parent_eid - 1) as usize) {
+                    pe.flags |= F_SKIPPED;
                 }
+                continue;
             }
+            if depth > 0 && collect_watches {
+                watched_dirs.push(dir_path.clone());
+            }
+            let dir_content = root_content && !dir_res.skip_content;
 
             // Previous-snapshot children of this directory by name (transient, per directory).
             let old_kids: HashMap<&str, u32> = match reuse {
@@ -1199,9 +2181,13 @@ impl SearchIndex {
                 _ => HashMap::new(),
             };
 
-            for (name, full_path) in raw_entries {
+            for (name, full_path) in dir_res.entries {
                 let is_hidden = name.starts_with('.');
                 if is_hidden && !cfg.index_hidden {
+                    continue;
+                }
+                // A network or pseudo mount point: even `lstat()` of its name enters it.
+                if excluder.is_blocked_mount(&full_path) {
                     continue;
                 }
                 let Ok(meta) = fs::symlink_metadata(&full_path) else {
@@ -1249,6 +2235,9 @@ impl SearchIndex {
                 let size = if is_dir { 0 } else { meta.len() };
                 let mtime = meta.mtime();
 
+                if self.over_budget() {
+                    return;
+                }
                 let eid = self.add_entry(
                     Entry {
                         parent: parent_eid,
@@ -1270,7 +2259,6 @@ impl SearchIndex {
 
                 let old_eid = old_kids.get(name.as_str()).copied().unwrap_or(0);
                 if is_dir {
-                    watched_dirs.push(full_path.clone());
                     let old_sub = reuse
                         .and_then(|rc| rc.prev.get(old_eid))
                         .filter(|e| e.flags & F_DIR != 0 && e.flags & F_LINK == 0)
@@ -1279,10 +2267,16 @@ impl SearchIndex {
                     queue.push((eid, full_path, is_private, depth + 1, old_sub));
                 } else if !is_link {
                     processed_files += 1;
-                    if processed_files % 64 == 0 {
+                    if processed_files.is_multiple_of(64) {
+                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            return;
+                        }
                         if let Some(ref mut thr) = throttle {
                             let d = thr.sample_delay();
-                            if !d.is_zero() {
+                            if thr.hard_paused() {
+                                // Game Mode / manual pause: stop completely until it ends.
+                                thr.wait_while_paused(stop);
+                            } else if !d.is_zero() {
                                 std::thread::sleep(d);
                             }
                         }
@@ -1325,7 +2319,7 @@ impl SearchIndex {
                             flags,
                             kind,
                             size,
-                            root_content,
+                            dir_content,
                             cfg,
                         )
                     };
@@ -1342,7 +2336,7 @@ impl SearchIndex {
     /// Perform a full crawl of all configured root directories, returning all indexed
     /// directory paths (for `inotify` watch registration).
     pub fn full_build(&mut self, cfg: &SearchConfig, excluder: &Excluder) -> Vec<PathBuf> {
-        self.build_internal(cfg, excluder, None, None)
+        self.build_internal(cfg, excluder, None, None, None, Self::entry_budget(cfg))
     }
 
     /// Perform a throttled full crawl (used by the background daemon).
@@ -1351,8 +2345,16 @@ impl SearchIndex {
         cfg: &SearchConfig,
         excluder: &Excluder,
         throttle: &mut SysThrottle,
+        stop: Option<&AtomicBool>,
     ) -> Vec<PathBuf> {
-        self.build_internal(cfg, excluder, None, Some(throttle))
+        self.build_internal(
+            cfg,
+            excluder,
+            None,
+            Some(throttle),
+            stop,
+            Self::entry_budget(cfg),
+        )
     }
 
     /// Incrementally validate a reloaded on-disk snapshot against live `(mtime, size)` metadata,
@@ -1363,12 +2365,35 @@ impl SearchIndex {
         cfg: &SearchConfig,
         excluder: &Excluder,
         throttle: Option<&mut SysThrottle>,
+        stop: Option<&AtomicBool>,
     ) -> Vec<PathBuf> {
         let reuse = ReuseCache::from_index(prev);
-        let watched = self.build_internal(cfg, excluder, Some(&reuse), throttle);
+        // The previous index and the reuse tables stay alive for the whole walk: they count
+        // against the same byte budget as the new index.
+        let outer = self.reserved_bytes;
+        self.reserved_bytes = outer
+            .saturating_add(prev.heap_bytes())
+            .saturating_add(reuse.heap_bytes());
+        let watched = self.build_internal(
+            cfg,
+            excluder,
+            Some(&reuse),
+            throttle,
+            stop,
+            Self::entry_budget(cfg),
+        );
+        self.reserved_bytes = outer;
         drop(reuse);
         trim_heap();
         watched
+    }
+
+    pub fn entry_budget(cfg: &SearchConfig) -> usize {
+        if cfg.memory_cap_on() {
+            MAX_TOTAL_ENTRIES_LOW_RAM
+        } else {
+            MAX_TOTAL_ENTRIES
+        }
     }
 
     fn build_internal(
@@ -1377,28 +2402,39 @@ impl SearchIndex {
         excluder: &Excluder,
         reuse: Option<&ReuseCache<'_>>,
         mut throttle: Option<&mut SysThrottle>,
+        stop: Option<&AtomicBool>,
+        max_entries: usize,
     ) -> Vec<PathBuf> {
         self.clear();
+        self.limits = IndexLimits {
+            bytes: self.limits.bytes.min(cfg.index_byte_budget()),
+            entries: max_entries,
+        };
         self.begin_bulk();
-        let root_paths = cfg.resolve_roots();
+        // Classified from the mount table before any `stat()`: pseudo filesystems are never
+        // roots, network ones only after the opt-in and an isolated probe.
+        let selection = cfg.resolve_roots();
+        self.skipped_roots = selection.skipped;
         let mut watched_dirs = Vec::new();
 
-        for rp in root_paths {
-            let t0 = Instant::now();
-            let Ok(meta) = fs::symlink_metadata(&rp) else {
-                continue;
-            };
-            if !meta.is_dir() {
-                continue;
+        for spec in selection.roots {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
             }
-            let dev = meta.dev();
+            if self.over_budget() {
+                break;
+            }
+            let t0 = Instant::now();
+            let rp = spec.path;
+            let dev = spec.dev;
+            let network = spec.network;
+            let fstype = spec.fstype;
             let root_str = rp.to_string_lossy().trim_end_matches('/').to_string();
             let root_str = if root_str.is_empty() {
                 "/".to_string()
             } else {
                 root_str
             };
-            let (fstype, network) = detect_mount_info(&rp);
             let root_content = cfg.location_content(&root_str, network);
             let root_idx = self.roots.len() as u16;
             self.roots.push(RootRecord {
@@ -1432,7 +2468,7 @@ impl SearchIndex {
                         first_child: 0,
                         next_sibling: 0,
                     size: 0,
-                    mtime: meta.mtime(),
+                    mtime: spec.mtime,
                 },
                 &base_name,
                 false,
@@ -1441,6 +2477,7 @@ impl SearchIndex {
                 rec.eid = root_eid;
             }
 
+            // Never register inotify watches anywhere on a network filesystem.
             if !network {
                 watched_dirs.push(rp.clone());
             }
@@ -1465,8 +2502,10 @@ impl SearchIndex {
                 cfg,
                 excluder,
                 &mut watched_dirs,
+                !network,
                 reuse_root,
                 throttle.as_deref_mut(),
+                stop,
             );
 
             let elapsed = t0.elapsed().as_secs_f64();
@@ -1487,8 +2526,16 @@ impl SearchIndex {
 
     /// Persist a compacted snapshot of the index atomically (`tmp` + `rename`) to `path`.
     pub fn save_to_disk(&self, path: &Path) -> io::Result<()> {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing symlink index snapshot target",
+            ));
+        }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                paths::create_dir_0700(parent)?;
+            }
         }
         // Compact live entries (re-numbering old eid -> new 1-based eid) so tombstones aren't
         // stored. `old_to_new[old_eid]` (0 = dead) is one flat `u32` per entry, no hash map.
@@ -1502,10 +2549,15 @@ impl SearchIndex {
         }
         let remap = |old: u32| old_to_new.get(old as usize).copied().unwrap_or(0);
 
-        let tmp = path.with_extension(format!("db.tmp.{}", std::process::id()));
-        {
-            let f = File::create(&tmp)?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let seq = INDEX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("db.tmp.{}.{seq}", std::process::id()));
+        let write_res: io::Result<()> = (|| {
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp)?;
             let mut w = BufWriter::new(f);
             w.write_all(INDEX_SNAP_MAGIC)?;
 
@@ -1557,15 +2609,43 @@ impl SearchIndex {
                 }
             }
             w.flush()?;
+            w.into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
+            fs::rename(&tmp, path)?;
+            // Make the rename itself durable: without syncing the directory a crash right
+            // after the save can bring back the previous snapshot (or none at all).
+            sync_parent_dir(path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, path)?;
+        // Clean up any stale legacy SQLite WAL/SHM sidecars beside the binary snapshot.
+        let base = path.as_os_str().to_string_lossy();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{base}{suffix}"));
+            if sidecar.exists() {
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
         Ok(())
     }
 
     /// Load a previously persisted snapshot from `path`, rebuilding in-memory `children` and
     /// `name_postings`. Returns `None` on missing/corrupt files without panicking.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_from_disk(path: &Path) -> Option<Self> {
+        Self::load_from_disk_within(path, IndexLimits::default())
+    }
+
+    /// [`load_from_disk`](Self::load_from_disk) under `limits`: record counts are checked
+    /// against the file size and the budget *before* anything is reserved, and loading stops
+    /// (returns `None`) as soon as the rebuilt index would pass the byte budget.
+    pub fn load_from_disk_within(path: &Path, limits: IndexLimits) -> Option<Self> {
         let f = File::open(path).ok()?;
+        let file_len = f.metadata().ok()?.len();
         let mut r = BufReader::new(f);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).ok()?;
@@ -1573,7 +2653,7 @@ impl SearchIndex {
             return None;
         }
 
-        let mut idx = SearchIndex::new();
+        let mut idx = SearchIndex::with_limits(limits);
         let n_roots = read_u32(&mut r)? as usize;
         if n_roots > 4096 {
             return None;
@@ -1610,13 +2690,21 @@ impl SearchIndex {
         }
 
         let n_entries = read_u32(&mut r)? as usize;
-        if n_entries > 10_000_000 {
+        // A forged or truncated header must not drive the reservation below: every record
+        // takes at least MIN_SNAP_ENTRY_BYTES on disk and 40 bytes in memory.
+        if n_entries > limits.entries
+            || (n_entries as u64).saturating_mul(MIN_SNAP_ENTRY_BYTES) > file_len
+            || n_entries.saturating_mul(std::mem::size_of::<Entry>()) > limits.bytes
+        {
             return None;
         }
         idx.entries.reserve_exact(n_entries);
         idx.begin_bulk();
         let mut name_buf: Vec<u8> = Vec::with_capacity(256);
-        for _ in 0..n_entries {
+        for i in 0..n_entries {
+            if i & 4095 == 4095 && idx.est_bytes() >= limits.bytes {
+                return None;
+            }
             let parent = read_u32(&mut r)?;
             let root_idx = read_u16(&mut r)?;
             let mut b3 = [0u8; 3];
@@ -1658,14 +2746,19 @@ impl SearchIndex {
         }
 
         let n_postings = read_u32(&mut r)? as usize;
-        if n_postings > 5_000_000 {
+        if n_postings > 5_000_000
+            || (n_postings as u64).saturating_mul(MIN_SNAP_POSTING_BYTES) > file_len
+        {
             return None;
         }
         let max_eid = idx.entries.len() as u32;
-        for _ in 0..n_postings {
+        for i in 0..n_postings {
+            if i & 1023 == 1023 && idx.est_bytes() >= limits.bytes {
+                return None;
+            }
             let tok = read_str_into(&mut r, &mut name_buf)?;
             let cnt = read_u32(&mut r)? as usize;
-            if cnt > 2_000_000 {
+            if cnt > 2_000_000 || (cnt as u64).saturating_mul(4) > file_len {
                 return None;
             }
             for _ in 0..cnt {
@@ -1677,116 +2770,251 @@ impl SearchIndex {
         }
         idx.finish_bulk();
         idx.shrink_to_fit();
+        if idx.est_bytes() > limits.bytes {
+            return None;
+        }
         Some(idx)
     }
 
-    /// Incrementally insert or update a single path (e.g. triggered by `inotify`).
-    /// Returns `Some(dir_path)` if a new directory should be added to `inotify`.
+    pub fn lookup_upsert_parent(&self, full_path: &Path) -> Option<UpsertParentInfo> {
+        let parent_path = full_path.parent()?;
+        let parent_str = parent_path.to_string_lossy();
+        let (parent_eid, root_idx) = self.lookup_path(&parent_str)?;
+        let r = self.roots.get(root_idx)?;
+        let parent_private = self
+            .get(parent_eid)
+            .map(|p| p.flags & F_PRIVATE != 0)
+            .unwrap_or(false);
+        let parent_depth = self.entry_depth(parent_eid);
+        let parent_skipped = self.has_skipped_ancestor(parent_eid);
+        let (parent_overflow, parent_large_dir) = if parent_skipped {
+            (false, true)
+        } else {
+            let count = self
+                .child_iter(parent_eid)
+                .take(MAX_FLAT_FOLDER_ENTRIES)
+                .count();
+            (
+                count >= MAX_FLAT_FOLDER_ENTRIES,
+                count > MAX_FLAT_FOLDER_CONTENT_FILES,
+            )
+        };
+        Some(UpsertParentInfo {
+            parent_eid,
+            root_idx,
+            root_str: r.path.clone(),
+            root_dev: r.dev,
+            root_content: r.content,
+            parent_private,
+            parent_depth,
+            parent_skipped,
+            parent_overflow,
+            parent_large_dir,
+            parent_path: parent_path.to_path_buf(),
+            room: self.room(),
+        })
+    }
+
+    fn insert_prepared_nodes(
+        &mut self,
+        root_eid: u32,
+        root_idx: u16,
+        nodes: Vec<PreparedNode>,
+    ) {
+        let mut eids: Vec<u32> = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            // Nodes come parent-first, so stopping here never orphans a committed child.
+            if self.over_budget() {
+                break;
+            }
+            let parent = match node.parent_rel {
+                None => root_eid,
+                Some(idx) => eids.get(idx).copied().unwrap_or(root_eid),
+            };
+            let eid = self.add_entry(
+                Entry {
+                    parent,
+                    name_off: 0,
+                    name_len: 0,
+                    root_idx,
+                    flags: node.flags,
+                    kind: node.kind,
+                    cstate: C_NONE,
+                    alive: true,
+                    first_child: 0,
+                    next_sibling: 0,
+                    size: node.size,
+                    mtime: node.mtime,
+                },
+                &node.name,
+                true,
+            );
+            let cstate = self.apply_prepared_content(eid, node.content);
+            if cstate != C_NONE {
+                if let Some(ent) = self.entries.get_mut((eid - 1) as usize) {
+                    ent.cstate = cstate;
+                }
+            }
+            eids.push(eid);
+        }
+    }
+
+    pub fn commit_prepared_upsert(&mut self, op: PreparedUpsert) -> Vec<PathBuf> {
+        match op {
+            PreparedUpsert::Ignore => Vec::new(),
+            PreparedUpsert::OverBudget => {
+                self.truncated = true;
+                Vec::new()
+            }
+            PreparedUpsert::Remove(p) => {
+                self.remove_path(&p);
+                Vec::new()
+            }
+            PreparedUpsert::MarkParentSkipped(parent_eid) => {
+                let old_kids: Vec<u32> = self.child_iter(parent_eid).collect();
+                for kid in old_kids {
+                    self.kill_subtree(kid);
+                }
+                if let Some(pe) = (parent_eid as usize)
+                    .checked_sub(1)
+                    .and_then(|i| self.entries.get_mut(i))
+                {
+                    pe.first_child = 0;
+                    pe.flags |= F_SKIPPED;
+                }
+                Vec::new()
+            }
+            PreparedUpsert::UpsertFile {
+                name,
+                parent_eid,
+                root_idx,
+                flags,
+                kind,
+                size,
+                mtime,
+                content,
+                ..
+            } => {
+                if self.get(parent_eid).is_none() || self.has_skipped_ancestor(parent_eid) {
+                    return Vec::new();
+                }
+                // Refuse before touching the old entry: a stale entry beats a missing one.
+                if self.over_budget() {
+                    return Vec::new();
+                }
+                if let Some(old_eid) = self.child_iter(parent_eid).find(|&cid| {
+                    self.get(cid)
+                        .map(|e| self.entry_name(e) == name)
+                        .unwrap_or(false)
+                }) {
+                    self.mark_dead(old_eid);
+                    self.unlink_child(parent_eid, old_eid);
+                }
+                self.maybe_compact();
+                let eid = self.add_entry(
+                    Entry {
+                        parent: parent_eid,
+                        name_off: 0,
+                        name_len: 0,
+                        root_idx,
+                        flags,
+                        kind,
+                        cstate: C_NONE,
+                        alive: true,
+                        first_child: 0,
+                        next_sibling: 0,
+                        size,
+                        mtime,
+                    },
+                    &name,
+                    true,
+                );
+                let cstate = self.apply_prepared_content(eid, content);
+                if cstate != C_NONE {
+                    if let Some(ent) = self.entries.get_mut((eid - 1) as usize) {
+                        ent.cstate = cstate;
+                    }
+                }
+                self.maybe_compact();
+                Vec::new()
+            }
+            PreparedUpsert::UpsertDir {
+                name,
+                parent_eid,
+                root_idx,
+                flags,
+                kind,
+                mtime,
+                start_marked,
+                children,
+                watched_dirs,
+                truncated,
+                ..
+            } => {
+                if self.get(parent_eid).is_none() || self.has_skipped_ancestor(parent_eid) {
+                    return Vec::new();
+                }
+                if self.over_budget() {
+                    return Vec::new();
+                }
+                if truncated {
+                    self.truncated = true;
+                    self.budget_stop.get_or_insert(BudgetStop::Bytes);
+                }
+                if let Some(old_eid) = self.child_iter(parent_eid).find(|&cid| {
+                    self.get(cid)
+                        .map(|e| self.entry_name(e) == name)
+                        .unwrap_or(false)
+                }) {
+                    self.kill_subtree(old_eid);
+                    self.unlink_child(parent_eid, old_eid);
+                }
+                self.maybe_compact();
+                let dir_eid = self.add_entry(
+                    Entry {
+                        parent: parent_eid,
+                        name_off: 0,
+                        name_len: 0,
+                        root_idx,
+                        flags,
+                        kind,
+                        cstate: C_NONE,
+                        alive: true,
+                        first_child: 0,
+                        next_sibling: 0,
+                        size: 0,
+                        mtime,
+                    },
+                    &name,
+                    true,
+                );
+                if !start_marked {
+                    self.insert_prepared_nodes(dir_eid, root_idx, children);
+                }
+                self.maybe_compact();
+                if start_marked {
+                    Vec::new()
+                } else {
+                    watched_dirs
+                }
+            }
+        }
+    }
+
+    /// Incrementally insert or update a single path (e.g. triggered by `inotify` or tests).
+    /// Returns `Some(dir_path)` if a new directory was indexed and should be watched.
+    #[allow(dead_code)]
     pub fn upsert_path(
         &mut self,
         full_path: &Path,
         cfg: &SearchConfig,
         excluder: &Excluder,
     ) -> Option<PathBuf> {
-        let parent_path = full_path.parent()?;
-        let name = full_path.file_name()?.to_str()?;
-        let parent_str = parent_path.to_string_lossy();
-        let (parent_eid, root_idx) = self.lookup_path(&parent_str)?;
-        let (root_str, root_dev, root_content) = {
-            let r = self.roots.get(root_idx)?;
-            (r.path.clone(), r.dev, r.content)
-        };
-
-        let Ok(meta) = fs::symlink_metadata(full_path) else {
-            self.remove_path(full_path);
-            return None;
-        };
-        let is_link = meta.file_type().is_symlink();
-        let is_dir = !is_link && meta.is_dir();
-        let is_hidden = name.starts_with('.');
-
-        if (is_hidden && !cfg.index_hidden)
-            || excluder.skip_name(name, is_dir)
-            || excluder.skip_path(&full_path.to_string_lossy(), &root_str)
-            || (is_dir && meta.dev() != root_dev)
-        {
-            return None;
-        }
-
-        // Remove stale previous entry with same name if present.
-        let existing = self.child_iter(parent_eid).find(|&cid| {
-            self.get(cid)
-                .map(|e| self.entry_name(e) == name)
-                .unwrap_or(false)
-        });
-        if let Some(old_eid) = existing {
-            self.mark_dead(old_eid);
-            self.unlink_child(parent_eid, old_eid);
-        }
-
-        let parent_private = self
-            .get(parent_eid)
-            .map(|p| p.flags & F_PRIVATE != 0)
-            .unwrap_or(false);
-        self.maybe_compact();
-        let mut flags = 0u8;
-        if is_dir {
-            flags |= F_DIR;
-        }
-        if is_hidden {
-            flags |= F_HIDDEN;
-        }
-        if is_link {
-            flags |= F_LINK;
-        }
-        if parent_private || ((meta.mode() & 0o077) == 0) {
-            flags |= F_PRIVATE;
-        }
-        if !is_dir && is_secret_name(name) {
-            flags |= F_SECRET;
-        }
-        let kind = classify_kind(name, is_dir);
-        let size = if is_dir { 0 } else { meta.len() };
-        let mtime = meta.mtime();
-
-        let eid = self.add_entry(
-            Entry {
-                parent: parent_eid,
-                name_off: 0,
-                name_len: 0,
-                root_idx: root_idx as u16,
-                flags,
-                kind,
-                cstate: C_NONE,
-                alive: true,
-                        first_child: 0,
-                        next_sibling: 0,
-                size,
-                mtime,
-            },
-            name,
-            true,
-        );
-
-        if !is_dir && !is_link {
-            let cstate = self.index_file_content(
-                eid,
-                full_path,
-                name,
-                flags,
-                kind,
-                size,
-                root_content,
-                cfg,
-            );
-            if cstate != C_NONE {
-                if let Some(ent) = self.entries.get_mut((eid - 1) as usize) {
-                    ent.cstate = cstate;
-                }
-            }
-            self.maybe_compact();
-            None
-        } else if is_dir {
+        let pinfo = self.lookup_upsert_parent(full_path)?;
+        let op = prepare_single_upsert(full_path, &pinfo, cfg, excluder);
+        let is_new_dir = matches!(op, PreparedUpsert::UpsertDir { start_marked: false, .. });
+        let _ = self.commit_prepared_upsert(op);
+        if is_new_dir {
             Some(full_path.to_path_buf())
         } else {
             None
@@ -1806,14 +3034,7 @@ impl SearchIndex {
         self.kill_subtree(eid);
     }
 
-    /// Re-scan a specific directory subtree inside an existing root (for targeted `rescan <path>`).
-    /// Returns `Some(watched_dirs)` if `target` was inside an indexed root, or `None` to fall back to full scan.
-    pub fn rescan_subtree(
-        &mut self,
-        target: &Path,
-        cfg: &SearchConfig,
-        excluder: &Excluder,
-    ) -> Option<Vec<PathBuf>> {
+    pub fn prepare_rescan_plan(&self, target: &Path) -> Option<RescanPlan> {
         // `symlink_metadata`: a symlink to a directory is NOT walked (it would index whatever the
         // link points at, outside the root, under the link's entry); its parent is rescanned.
         let is_real_dir = fs::symlink_metadata(target)
@@ -1834,43 +3055,76 @@ impl SearchIndex {
         if !is_dir_entry {
             return None;
         }
-        let (root_str, root_dev, root_content, is_private) = {
-            let r = self.roots.get(root_idx)?;
-            let priv_flag = self
-                .get(dir_eid)
-                .map(|e| e.flags & F_PRIVATE != 0)
-                .unwrap_or(false);
-            (r.path.clone(), r.dev, r.content, priv_flag)
-        };
-        // Tombstone existing children of `dir_eid`
-        let old_kids: Vec<u32> = self.child_iter(dir_eid).collect();
+        let r = self.roots.get(root_idx)?;
+        let is_private = self
+            .get(dir_eid)
+            .map(|e| e.flags & F_PRIVATE != 0)
+            .unwrap_or(false);
+        let start_depth = self.entry_depth(dir_eid);
+        let ancestor_skipped = self.has_skipped_ancestor(dir_eid);
+        Some(RescanPlan {
+            dir_eid,
+            root_idx,
+            dir_target,
+            root_str: r.path.clone(),
+            root_dev: r.dev,
+            root_content: r.content,
+            is_private,
+            start_depth,
+            ancestor_skipped,
+            room: self.room(),
+        })
+    }
+
+    pub fn commit_rescan(&mut self, done: PreparedRescan) -> Option<Vec<PathBuf>> {
+        let valid = self
+            .get(done.dir_eid)
+            .map(|e| {
+                e.flags & F_DIR != 0
+                    && e.flags & F_LINK == 0
+                    && usize::from(e.root_idx) == done.root_idx
+            })
+            .unwrap_or(false);
+        if !valid {
+            return None;
+        }
+        let old_kids: Vec<u32> = self.child_iter(done.dir_eid).collect();
         for kid in old_kids {
             self.kill_subtree(kid);
         }
-        if let Some(e) = self.entries.get_mut((dir_eid - 1) as usize) {
+        if let Some(e) = self.entries.get_mut((done.dir_eid - 1) as usize) {
             e.first_child = 0;
+            if done.start_marked {
+                e.flags |= F_SKIPPED;
+            }
         }
-        let mut watched_dirs = vec![dir_target.clone()];
-        self.begin_bulk();
-        self.walk_subtree(
-            root_idx as u16,
-            &root_str,
-            root_dev,
-            root_content,
-            dir_eid,
-            dir_target,
-            is_private,
-            cfg,
-            excluder,
-            &mut watched_dirs,
-            None,
-            None,
-        );
-        self.finish_bulk();
-        if let Some(rec) = self.roots.get_mut(root_idx) {
+        if done.truncated {
+            self.truncated = true;
+            self.budget_stop.get_or_insert(BudgetStop::Bytes);
+        }
+        if !done.start_marked {
+            self.begin_bulk();
+            self.insert_prepared_nodes(done.dir_eid, done.root_idx as u16, done.nodes);
+            self.finish_bulk();
+        }
+        if let Some(rec) = self.roots.get_mut(done.root_idx) {
             rec.last_quick = now_epoch_f64();
         }
-        Some(watched_dirs)
+        Some(done.watched_dirs)
+    }
+
+    /// Re-scan a specific directory subtree inside an existing root (for targeted `rescan <path>`).
+    /// Returns `Some(watched_dirs)` if `target` was inside an indexed root, or `None` to fall back to full scan.
+    #[allow(dead_code)]
+    pub fn rescan_subtree(
+        &mut self,
+        target: &Path,
+        cfg: &SearchConfig,
+        excluder: &Excluder,
+    ) -> Option<Vec<PathBuf>> {
+        let plan = self.prepare_rescan_plan(target)?;
+        let done = plan.execute(cfg, excluder);
+        self.commit_rescan(done)
     }
 
     /// Fast O(log V) frequency estimate for a name token prefix (for rarest-word query seeding).
@@ -1994,6 +3248,11 @@ impl<'a> ReuseCache<'a> {
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        self.vocab.capacity() * std::mem::size_of::<&str>()
+            + (self.doc_off.capacity() + self.doc_tok.capacity()) * 4
+    }
+
     fn tokens_of(&self, eid: u32) -> &[u32] {
         let i = eid as usize;
         match (self.doc_off.get(i), self.doc_off.get(i + 1)) {
@@ -2001,6 +3260,15 @@ impl<'a> ReuseCache<'a> {
             _ => &[],
         }
     }
+}
+
+/// `fsync()` the directory holding `path` so a completed `rename()` survives a crash.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
@@ -2069,6 +3337,178 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
+    fn budget_sandbox(tag: &str, files: usize) -> (PathBuf, SearchConfig, Excluder) {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-budget-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..files {
+            fs::write(dir.join(format!("sub/budget_file_{i:04}.txt")), "budgetword plain text").unwrap();
+        }
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
+        let excluder = Excluder::from_config(&cfg, &SearchPaths::resolve());
+        (dir, cfg, excluder)
+    }
+
+    #[test]
+    fn test_snapshot_counts_are_checked_against_file_size_and_budget() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-snapcheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // A forged header claiming 9M entries in a 20-byte file must be refused before any
+        // reservation (it would otherwise reserve ~360 MB up front).
+        let forged = dir.join("forged.db");
+        let mut raw = INDEX_SNAP_MAGIC.to_vec();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&9_000_000u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 4]);
+        fs::write(&forged, &raw).unwrap();
+        assert!(SearchIndex::load_from_disk(&forged).is_none());
+
+        // Same for a forged postings count after a valid (empty) entry table.
+        let mut raw = INDEX_SNAP_MAGIC.to_vec();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&4_000_000u32.to_le_bytes());
+        fs::write(&forged, &raw).unwrap();
+        assert!(SearchIndex::load_from_disk(&forged).is_none());
+
+        // A real snapshot loads, but not past an entry or byte budget smaller than itself.
+        let (src, cfg, excluder) = budget_sandbox("snap", 40);
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+        let snap = dir.join("index.db");
+        idx.save_to_disk(&snap).unwrap();
+        let n = idx.live_entries;
+        assert!(SearchIndex::load_from_disk(&snap).is_some());
+        let tight = IndexLimits { bytes: usize::MAX, entries: n - 1 };
+        assert!(SearchIndex::load_from_disk_within(&snap, tight).is_none());
+        let tiny = IndexLimits { bytes: 1024, entries: MAX_TOTAL_ENTRIES };
+        assert!(SearchIndex::load_from_disk_within(&snap, tiny).is_none());
+        let fits = IndexLimits { bytes: 64 << 20, entries: n };
+        let back = SearchIndex::load_from_disk_within(&snap, fits).expect("fits");
+        assert_eq!(back.live_entries, n);
+        assert_eq!(back.limits, fits);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn test_builds_and_live_inserts_stop_at_the_budget() {
+        let (dir, cfg, excluder) = budget_sandbox("live", 200);
+
+        // Byte budget stops the crawl and marks the index truncated.
+        let mut small = SearchIndex::with_limits(IndexLimits { bytes: 4096, entries: MAX_TOTAL_ENTRIES });
+        small.full_build(&cfg, &excluder);
+        assert!(small.truncated);
+        assert_eq!(small.budget_stop, Some(BudgetStop::Bytes));
+        assert!(small.live_entries < 200, "entries={}", small.live_entries);
+
+        // Bytes held elsewhere (an old copy) count against the same budget.
+        let mut shared = SearchIndex::new();
+        shared.set_reserved_bytes(usize::MAX / 2);
+        shared.limits.bytes = usize::MAX / 2;
+        shared.full_build(&cfg, &excluder);
+        assert_eq!(shared.budget_stop, Some(BudgetStop::Bytes));
+        assert!(shared.live_entries <= 1);
+
+        // Unbounded build sees everything.
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+        assert!(!idx.truncated);
+        assert!(idx.live_entries >= 202);
+
+        // At the entry ceiling a live insert is refused (and reported), the index unchanged.
+        idx.limits.entries = idx.entries.len();
+        let late = dir.join("sub/latebudgetnote.txt");
+        fs::write(&late, "x").unwrap();
+        let before = idx.live_entries;
+        let _ = idx.upsert_path(&late, &cfg, &excluder);
+        assert!(idx.truncated);
+        assert_eq!(idx.live_entries, before);
+        assert!(idx.prefix_name_candidates("latebudgetnote", 5).is_empty());
+        assert_eq!(idx.room().entries, 0);
+        // A whole new folder is refused too, without walking it.
+        let newdir = dir.join("sub/new_folder");
+        fs::create_dir_all(&newdir).unwrap();
+        fs::write(newdir.join("innerbudget.txt"), "y").unwrap();
+        let _ = idx.upsert_path(&newdir, &cfg, &excluder);
+        assert!(idx.prefix_name_candidates("innerbudget", 5).is_empty());
+
+        // With room again the same insert goes through.
+        idx.limits.entries = MAX_TOTAL_ENTRIES;
+        let _ = idx.upsert_path(&late, &cfg, &excluder);
+        assert!(!idx.prefix_name_candidates("latebudgetnote", 5).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepared_walk_is_bounded_by_room_and_skips_blocked_mounts() {
+        let (dir, cfg, excluder) = budget_sandbox("walk", 50);
+        let root = dir.to_string_lossy().into_owned();
+        let dev = fs::symlink_metadata(&dir).unwrap().dev();
+
+        let all = walk_prepared_subtree(&dir, 0, false, &root, dev, true, &cfg, &excluder, Room::UNBOUNDED);
+        assert!(!all.truncated);
+        assert_eq!(all.nodes.len(), 51);
+
+        let capped = walk_prepared_subtree(
+            &dir, 0, false, &root, dev, true, &cfg, &excluder,
+            Room { entries: 10, bytes: usize::MAX },
+        );
+        assert!(capped.truncated);
+        assert_eq!(capped.nodes.len(), 10);
+
+        let by_bytes = walk_prepared_subtree(
+            &dir, 0, false, &root, dev, true, &cfg, &excluder,
+            Room { entries: usize::MAX, bytes: 600 },
+        );
+        assert!(by_bytes.truncated);
+        assert!(by_bytes.nodes.len() < 10);
+
+        // A folder that is the mount point of a network share is never `lstat()`ed or walked,
+        // in the full crawl and in live inserts alike.
+        let share = dir.join("share");
+        fs::create_dir_all(&share).unwrap();
+        fs::write(share.join("ontheshare.txt"), "z").unwrap();
+        let blocked = excluder.clone().with_blocked_mounts([share.clone()].into_iter().collect());
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &blocked);
+        assert!(idx.lookup_path(&share.to_string_lossy()).is_none());
+        assert!(idx.prefix_name_candidates("ontheshare", 5).is_empty());
+        assert!(idx.upsert_path(&share, &cfg, &blocked).is_none());
+        assert!(idx.lookup_path(&share.to_string_lossy()).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_throttle_hard_pause_follows_the_shared_manual_flag() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-hardpause-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut thr = SysThrottle::with_sysroot(dir.clone(), 4.0).with_manual_flag(Arc::clone(&flag));
+        let _ = thr.sample_delay();
+        assert!(!thr.hard_paused());
+        flag.store(true, Ordering::SeqCst);
+        assert!(thr.hard_paused());
+        // A stop request ends the wait at once.
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        thr.wait_while_paused(Some(&stop));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        flag.store(false, Ordering::SeqCst);
+        assert!(!thr.hard_paused());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_full_build_and_incremental_upsert_remove() {
         let dir = std::env::temp_dir().join(format!("nfua-rust-lab-idx-{}", std::process::id()));
@@ -2078,9 +3518,11 @@ mod tests {
         fs::write(dir.join("sub/Привіт_світ.md"), "Український текст").unwrap();
         fs::write(dir.join("ignored.tmp"), "temp").unwrap();
 
-        let mut cfg = SearchConfig::default();
-        cfg.locations = vec![dir.to_string_lossy().into_owned()];
-        cfg.content_skip_private = false;
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
         let spaths = SearchPaths::resolve();
         let excluder = Excluder::from_config(&cfg, &spaths);
 
@@ -2141,9 +3583,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg = SearchConfig::default();
-        cfg.locations = vec![dir.to_string_lossy().into_owned()];
-        cfg.content_skip_private = false;
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
         let spaths = SearchPaths::resolve();
         let excluder = Excluder::from_config(&cfg, &spaths);
 
@@ -2277,9 +3721,11 @@ mod tests {
         )]);
         fs::write(dir.join("budget.xlsx"), xlsx).unwrap();
 
-        let mut cfg = SearchConfig::default();
-        cfg.locations = vec![dir.to_string_lossy().into_owned()];
-        cfg.content_skip_private = false;
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
         let spaths = SearchPaths::resolve();
         let excluder = Excluder::from_config(&cfg, &spaths);
 
@@ -2304,9 +3750,11 @@ mod tests {
         fs::write(dir.join("docs/beta.txt"), "orbital mechanics").unwrap();
 
         let snap_path = dir.join("index.db");
-        let mut cfg = SearchConfig::default();
-        cfg.locations = vec![dir.join("docs").to_string_lossy().into_owned()];
-        cfg.content_skip_private = false;
+        let cfg = SearchConfig {
+            locations: vec![dir.join("docs").to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
         let spaths = SearchPaths::resolve();
         let excluder = Excluder::from_config(&cfg, &spaths);
 
@@ -2325,7 +3773,7 @@ mod tests {
         // Add one new file; alpha.txt and beta.txt keep identical (mtime, size) -> reused without re-extraction!
         fs::write(dir.join("docs/gamma.txt"), "antimatter containment").unwrap();
         let mut idx2 = SearchIndex::new();
-        idx2.sync_from_snapshot(&loaded, &cfg, &excluder, None);
+        idx2.sync_from_snapshot(&loaded, &cfg, &excluder, None, None);
         assert_eq!(idx2.reused_content_files, 2);
         assert_eq!(idx2.content_docs, 3);
         assert!(!idx2.prefix_content_candidates("cryogenic", 10).is_empty());
@@ -2351,8 +3799,10 @@ mod tests {
         fs::write(outside.join("escapedsecretfile.txt"), "x").unwrap();
         symlink(&outside, root.join("link")).unwrap();
 
-        let mut cfg = SearchConfig::default();
-        cfg.locations = vec![root.to_string_lossy().into_owned()];
+        let cfg = SearchConfig {
+            locations: vec![root.to_string_lossy().into_owned()],
+            ..SearchConfig::default()
+        };
         let spaths = SearchPaths::resolve();
         let excluder = Excluder::from_config(&cfg, &spaths);
         let mut idx = SearchIndex::new();
@@ -2438,6 +3888,51 @@ mod tests {
         assert_eq!(t3.sample_delay(), Duration::from_millis(100));
         assert!(t3.on_battery);
         assert!(t3.high_load);
+
+        // Fullscreen / Game Mode sched.json & state.json yielding (with symlink refusal + sched.json precedence)
+        let gm_dir = dir.join("run/nfua/gamemode");
+        fs::create_dir_all(&gm_dir).unwrap();
+        fs::write(dir.join("proc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
+        fs::write(dir.join("sys/class/power_supply/AC/online"), "1\n").unwrap();
+        fs::write(dir.join("sys/class/power_supply/BAT0/status"), "Full\n").unwrap();
+
+        fs::write(gm_dir.join("state.json"), r#"{"on": true}"#).unwrap();
+        let mut t_fs = SysThrottle::with_sysroot(dir.clone(), 4.0);
+        assert_eq!(t_fs.sample_delay(), Duration::from_millis(250));
+        assert_eq!(t_fs.auto_pause_reason, "fullscreen");
+        assert!(t_fs.fullscreen_active);
+
+        // sched.json with on:false wins over stale state.json on:true
+        fs::write(gm_dir.join("sched.json"), r#"{"on": false}"#).unwrap();
+        t_fs.reset_poll_timer();
+        assert_eq!(t_fs.sample_delay(), Duration::ZERO);
+        assert_eq!(t_fs.auto_pause_reason, "");
+
+        // Symlinked sched.json is rejected safely
+        let decoy = dir.join("decoy.json");
+        fs::write(&decoy, r#"{"on": true}"#).unwrap();
+        fs::remove_file(gm_dir.join("sched.json")).unwrap();
+        std::os::unix::fs::symlink(&decoy, gm_dir.join("sched.json")).unwrap();
+        assert!(!SysThrottle::read_gamemode_active(&dir.join("run")));
+        fs::remove_file(gm_dir.join("sched.json")).unwrap();
+        fs::remove_file(gm_dir.join("state.json")).unwrap();
+
+        // /proc/stat CPU busy-percent thresholding
+        fs::write(dir.join("proc/stat"), "cpu  100 0 50 850 0 0 0 0 0 0\n").unwrap();
+        let mut t_cpu = SysThrottle::with_sysroot(dir.clone(), 4.0);
+        t_cpu.set_pause_policy(false, 60);
+        assert_eq!(t_cpu.sample_delay(), Duration::ZERO); // first sample seeds baseline
+        // Next delta: +70 busy, +30 idle => 70% busy >= 60% threshold
+        fs::write(dir.join("proc/stat"), "cpu  150 0 70 880 0 0 0 0 0 0\n").unwrap();
+        t_cpu.reset_poll_timer();
+        assert_eq!(t_cpu.sample_delay(), Duration::from_millis(250));
+        assert_eq!(t_cpu.cpu_percent, 70);
+        assert_eq!(t_cpu.auto_pause_reason, "cpu");
+
+        // Setting cpu_percent = 0 disables CPU threshold auto-pause
+        t_cpu.set_pause_policy(false, 0);
+        assert_eq!(t_cpu.auto_pause_reason, "");
+        assert_eq!(t_cpu.sample_delay(), Duration::ZERO);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2638,4 +4133,158 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_dynamic_upsert_honors_nosearch_cachedir_tag_and_depth_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-searchd-dyn-limits-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
+        let spaths = SearchPaths::resolve();
+        let excluder = Excluder::from_config(&cfg, &spaths);
+
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+
+        // Dynamically added folder containing .nosearch must NOT index its children.
+        let ns_dir = dir.join("dyn_nosearch");
+        fs::create_dir_all(ns_dir.join("nested")).unwrap();
+        fs::write(ns_dir.join(".nosearch"), "").unwrap();
+        fs::write(ns_dir.join("secret_nosearch_token.txt"), "x").unwrap();
+        fs::write(ns_dir.join("nested/deep_nosearch_token.txt"), "x").unwrap();
+        assert!(idx.upsert_path(&ns_dir, &cfg, &excluder).is_none());
+        assert!(idx.prefix_name_candidates("secret_nosearch_token", 5).is_empty());
+        assert!(idx.prefix_name_candidates("deep_nosearch_token", 5).is_empty());
+
+        // Dynamically added folder containing CACHEDIR.TAG must NOT index its children.
+        let cd_dir = dir.join("dyn_cachedir");
+        fs::create_dir_all(&cd_dir).unwrap();
+        fs::write(cd_dir.join("CACHEDIR.TAG"), "Signature").unwrap();
+        fs::write(cd_dir.join("should_skip_cachedir_dyn.txt"), "x").unwrap();
+        assert!(idx.upsert_path(&cd_dir, &cfg, &excluder).is_none());
+        assert!(idx.prefix_name_candidates("should_skip_cachedir_dyn", 5).is_empty());
+
+        // Dynamic subtree walk must stop at MAX_WALK_DEPTH.
+        let deep_base = dir.join("dyn_deep");
+        let mut cur = deep_base.clone();
+        for d in 0..(MAX_WALK_DEPTH + 10) {
+            cur = cur.join(format!("lvl_{d}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("beyond_depth_cap_file.txt"), "x").unwrap();
+        let _ = idx.upsert_path(&deep_base, &cfg, &excluder);
+        assert!(idx.prefix_name_candidates("beyond_depth_cap_file", 5).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_flat_folder_over_50k_skips_content_and_caps_runaway() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-searchd-flat-cap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let small = dir.join("small");
+        let huge = dir.join("huge");
+        fs::create_dir_all(&small).unwrap();
+        fs::create_dir_all(&huge).unwrap();
+
+        fs::write(small.join("normal_doc.txt"), "uniquecontentsmallword").unwrap();
+        for i in 0..=MAX_FLAT_FOLDER_CONTENT_FILES {
+            let p = huge.join(format!("dump_{i:05}.txt"));
+            if i == 0 {
+                fs::write(&p, "uniquecontenthugeword").unwrap();
+            } else {
+                File::create(&p).unwrap();
+            }
+        }
+        File::create(huge.join("uniquehugeflatfile.txt")).unwrap();
+
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
+        let spaths = SearchPaths::resolve();
+        let excluder = Excluder::from_config(&cfg, &spaths);
+
+        let full_bounded = read_dir_bounded(
+            &huge,
+            &cfg,
+            MAX_FLAT_FOLDER_CONTENT_FILES,
+            MAX_FLAT_FOLDER_ENTRIES,
+        )
+        .unwrap();
+        assert!(!full_bounded.marked);
+        assert!(full_bounded.skip_content);
+        assert_eq!(full_bounded.entries.len(), MAX_FLAT_FOLDER_CONTENT_FILES + 2);
+
+        let capped = read_dir_bounded(&huge, &cfg, 50, 100).unwrap();
+        assert!(capped.marked);
+        assert!(capped.skip_content);
+        assert!(capped.entries.is_empty());
+
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+
+        // Normal small folder gets full content indexed; mid-large flat folder (>2.5k, <=15k)
+        // keeps filenames searchable while skipping full-content indexing (and dynamic upserts inherit it).
+        assert!(!idx.prefix_content_candidates("uniquecontentsmallword", 5).is_empty());
+        assert!(idx.prefix_content_candidates("uniquecontenthugeword", 5).is_empty());
+        assert!(!idx.prefix_name_candidates("uniquehugeflatfile", 5).is_empty());
+
+        let late = huge.join("lateupsertflatfile.txt");
+        fs::write(&late, "uniquecontentlatehugeword").unwrap();
+        let _ = idx.upsert_path(&late, &cfg, &excluder);
+        assert!(!idx.prefix_name_candidates("lateupsertflatfile", 5).is_empty());
+        assert!(idx.prefix_content_candidates("uniquecontentlatehugeword", 5).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_runaway_bomb_global_cap_and_stop_flag_abort() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-searchd-bomb-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let bomb = dir.join("nested_bomb");
+        for sub in 0..8 {
+            let sd = bomb.join(format!("s{sub}"));
+            fs::create_dir_all(&sd).unwrap();
+            for f in 0..20 {
+                File::create(sd.join(format!("item_{sub}_{f}.txt"))).unwrap();
+            }
+        }
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_enabled: false,
+            ..SearchConfig::default()
+        };
+        let spaths = SearchPaths::resolve();
+        let excluder = Excluder::from_config(&cfg, &spaths);
+
+        // 1. Global entry cap stops nested directory bombs cleanly.
+        let mut idx = SearchIndex::new();
+        idx.build_internal(&cfg, &excluder, None, None, None, 40);
+        assert!(idx.entries.len() <= 40, "entries={} exceeded cap", idx.entries.len());
+        assert!(idx.entries.len() >= 10);
+
+        // 2. Pre-set STOP_FLAG aborts immediately with zero entries walked.
+        let stop = AtomicBool::new(true);
+        let mut idx_aborted = SearchIndex::new();
+        idx_aborted.build_internal(&cfg, &excluder, None, None, Some(&stop), MAX_TOTAL_ENTRIES);
+        assert_eq!(idx_aborted.entries.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

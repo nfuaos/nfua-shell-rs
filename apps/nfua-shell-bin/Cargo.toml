@@ -17,6 +17,8 @@ nfua-watchers-rs = { path = "../nfua-watchers-rs" }
 nfua-accounts-rs = { path = "../nfua-accounts-rs" }
 nfua-actioncenter-rs = { path = "../nfua-actioncenter-rs" }
 nfua-alttab-rs = { path = "../nfua-alttab-rs" }
+nfua-arcworker-rs = { path = "../nfua-arcworker-rs" }
+nfua-archive-rs = { path = "../nfua-archive-rs" }
 nfua-backup-rs = { path = "../nfua-backup-rs" }
 nfua-bench-rs = { path = "../nfua-bench-rs" }
 nfua-cad-rs = { path = "../nfua-cad-rs" }
@@ -43,6 +45,7 @@ nfua-hwsetup-rs = { path = "../nfua-hwsetup-rs" }
 nfua-import-rs = { path = "../nfua-import-rs" }
 nfua-install-rs = { path = "../nfua-install-rs" }
 nfua-keybinder-rs = { path = "../nfua-keybinder-rs" }
+nfua-latency-probe-rs = { path = "../nfua-latency-probe-rs" }
 nfua-lockscreen-rs = { path = "../nfua-lockscreen-rs" }
 nfua-macros-rs = { path = "../nfua-macros-rs" }
 nfua-msinfo-rs = { path = "../nfua-msinfo-rs" }

@@ -1,25 +1,164 @@
-//! Modern NFUA System Management Hub Dark & Light palettes (preserving all icon & dialog roles).
+//! NFUA 5.0 (C6 — Titanium Neon Dark / Clean Light + Cozy Warm/Pastel `modern_colors` +
+//! `UiStyle` Modern Rounded vs Classic Sharp) palettes for NFUA System Management Hub,
+//! preserving all icon & dialog roles.
 
-use nfua_common_rs::theme::{self, ThemeMode};
+use std::env;
+use std::path::Path;
+
+use nfua_common_rs::config;
+use nfua_common_rs::modern_ui::{self, mix_rgb, ModernPaletteId, ModernTokens};
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use serde_json::{Map, Value};
 
 pub type Rgb = (u8, u8, u8);
 
-#[derive(Debug, Clone, Copy)]
+fn parse_ui_style(s: &str) -> Option<UiStyle> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "classic" | "legacy" | "sharp" | "square" | "0" => Some(UiStyle::Classic),
+        "modern" | "soft_fluent" | "fluent" | "rounded" | "round" | "1" => Some(UiStyle::Modern),
+        _ => None,
+    }
+}
+
+/// Resolve active `UiStyle` (`Modern` rounded vs `Classic` sharp) from env pins or
+/// `theme.json` (`corner_style`, `app_ui_styles.compmgmt`, `ui_style`). Defaults to `Modern`.
+pub fn resolve_ui_style() -> UiStyle {
+    resolve_ui_style_from(&theme::theme_file())
+}
+
+pub fn resolve_ui_style_from(path: &Path) -> UiStyle {
+    for var in [
+        "NFUA_COMPMGMT_CORNERS",
+        "NFUA_SHELL_CORNER_STYLE",
+        "NFUA_SHELL_UI_STYLE",
+    ] {
+        if let Ok(pin) = env::var(var) {
+            if let Some(style) = parse_ui_style(&pin) {
+                return style;
+            }
+        }
+    }
+    let map = config::read(path);
+    if let Some(style) = map
+        .get("corner_style")
+        .and_then(Value::as_str)
+        .and_then(parse_ui_style)
+    {
+        return style;
+    }
+    if let Some(apps) = map.get("app_ui_styles").and_then(Value::as_object) {
+        for key in ["compmgmt", "nfua-compmgmt"] {
+            if let Some(style) = apps
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(parse_ui_style)
+            {
+                return style;
+            }
+        }
+    }
+    if let Some(style) = map
+        .get("ui_style")
+        .and_then(Value::as_str)
+        .and_then(parse_ui_style)
+    {
+        return style;
+    }
+    UiStyle::Modern
+}
+
+fn ensure_accent_on_surfaces(
+    raw_acc: Rgb,
+    card: Rgb,
+    canvas: Rgb,
+    sidebar: Rgb,
+    min_ratio: f64,
+) -> Rgb {
+    let mut acc = theme::ensure_visible_on_bg(raw_acc, card, min_ratio);
+    if theme::contrast_ratio_rgb(acc, canvas) < min_ratio {
+        acc = theme::ensure_visible_on_bg(acc, canvas, min_ratio);
+    }
+    if theme::contrast_ratio_rgb(acc, sidebar) < min_ratio {
+        acc = theme::ensure_visible_on_bg(acc, sidebar, min_ratio);
+    }
+    let min_c = theme::contrast_ratio_rgb(acc, card)
+        .min(theme::contrast_ratio_rgb(acc, canvas))
+        .min(theme::contrast_ratio_rgb(acc, sidebar));
+    if min_c < min_ratio {
+        let w_min = theme::contrast_ratio_rgb((255, 255, 255), card)
+            .min(theme::contrast_ratio_rgb((255, 255, 255), canvas))
+            .min(theme::contrast_ratio_rgb((255, 255, 255), sidebar));
+        let k_min = theme::contrast_ratio_rgb((0, 0, 0), card)
+            .min(theme::contrast_ratio_rgb((0, 0, 0), canvas))
+            .min(theme::contrast_ratio_rgb((0, 0, 0), sidebar));
+        acc = if w_min >= k_min {
+            (255, 255, 255)
+        } else {
+            (0, 0, 0)
+        };
+    }
+    acc
+}
+
+/// Resolve `ModernTokens` supporting Dark, Clean Light, built-in `ModernPaletteId`,
+/// Cozy Warm / Pastel `modern_colors` overrides in BOTH light & dark modes, and `UiStyle`.
+pub fn resolve_tokens_with(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+    ui_style: UiStyle,
+) -> ModernTokens {
+    let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+    if !overrides.is_empty() {
+        tok.apply_overrides(overrides);
+    }
+
+    tok.accent = ensure_accent_on_surfaces(tok.accent, tok.card, tok.canvas, tok.sidebar, 3.5);
+    tok.accent_ink = theme::contrast_ink(tok.accent);
+    tok.accent_soft = mix_rgb(tok.card, tok.accent, if is_light { 0.14 } else { 0.24 });
+    tok.text = theme::ensure_visible_on_bg(tok.text, tok.card, 7.0);
+    if theme::contrast_ratio_rgb(tok.text, tok.canvas) < 7.0 {
+        tok.text = theme::ensure_visible_on_bg(tok.text, tok.canvas, 7.0);
+    }
+    tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    if theme::contrast_ratio_rgb(tok.muted, tok.sidebar) < 4.5 {
+        tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.sidebar, 4.5);
+    }
+
+    if ui_style == UiStyle::Classic {
+        tok.r_window = 0;
+        tok.r_card = 0;
+        tok.r_input = 0;
+        tok.r_tile = 0;
+        tok.r_pill = 0;
+    }
+    tok
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MmcPalette {
     pub light: bool,
+    pub ui_style: UiStyle,
+    pub tok: ModernTokens,
     // Modern 2-pane Hub surfaces
     pub canvas: Rgb,
     pub sidebar: Rgb,
     pub card: Rgb,
     pub card_hover: Rgb,
     pub hairline: Rgb,
+    pub border_strong: Rgb,
     pub divider: Rgb,
     pub text_muted: Rgb,
     pub pill_bg: Rgb,
     pub nav_hover: Rgb,
     pub nav_active: Rgb,
+    pub accent_soft: Rgb,
+    pub accent_border: Rgb,
     pub table_head: Rgb,
     pub table_row_hover: Rgb,
+    pub row_alt: Rgb,
     pub track: Rgb,
     pub badge_ok_bg: Rgb,
     pub badge_ok_fg: Rgb,
@@ -74,142 +213,221 @@ pub struct MmcPalette {
 
 impl MmcPalette {
     pub fn for_mode(mode: ThemeMode, accent_hex: &str) -> Self {
-        let raw = theme::hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
-        // Checked against the pill / sidebar surface, the closest one to the accent in each mode
-        let bg = match mode {
-            ThemeMode::Dark => (0x1b, 0x20, 0x2b),
-            ThemeMode::Light => (0xee, 0xf0, 0xf4),
-        };
-        let accent = theme::ensure_visible_on_bg(raw, bg, 3.5);
-        let on_accent = theme::contrast_ink(accent);
-        match mode {
-            ThemeMode::Dark => Self {
-                light: false,
-                canvas: (0x06, 0x07, 0x09),
-                sidebar: (0x0c, 0x0e, 0x13),
-                card: (0x12, 0x15, 0x1c),
-                card_hover: (0x24, 0x2b, 0x3a),
-                hairline: (0x2c, 0x34, 0x45),
-                divider: (0x2c, 0x34, 0x45),
-                text_muted: (0x8f, 0x9b, 0xb0),
-                pill_bg: (0x1b, 0x20, 0x2b),
-                nav_hover: (0x1b, 0x20, 0x2b),
-                nav_active: (0x24, 0x2b, 0x3a),
-                table_head: (0x0c, 0x0e, 0x13),
-                table_row_hover: (0x24, 0x2b, 0x3a),
-                track: (0x1b, 0x20, 0x2b),
-                badge_ok_bg: (0x0d, 0x26, 0x19),
-                badge_ok_fg: (0x22, 0xc5, 0x5e),
-                badge_warn_bg: (0x2a, 0x1f, 0x0c),
-                badge_warn_fg: (0xf5, 0x9e, 0x0b),
-                badge_info_bg: (0x11, 0x23, 0x38),
-                badge_info_fg: (0x5c, 0xc4, 0xff),
-                badge_muted_bg: (0x1b, 0x20, 0x2b),
-                badge_muted_fg: (0x8f, 0x9b, 0xb0),
-                tree: (0x0c, 0x0e, 0x13),
-                tree_text: (0xff, 0xff, 0xff),
-                text: (0xff, 0xff, 0xff),
-                text_dim: (0x8f, 0x9b, 0xb0),
-                disabled_text: (0x5a, 0x65, 0x7a),
-                border: (0x2c, 0x34, 0x45),
-                button: (0x1b, 0x20, 0x2b),
-                button_hover: (0x24, 0x2b, 0x3a),
-                button_border: (0x4a, 0x57, 0x72),
-                tree_sel: accent,
-                tree_sel_text: on_accent,
-                accent,
-                scroll_handle: (0x4a, 0x57, 0x72),
-                dialog: (0x12, 0x15, 0x1c),
-                dialog_strip: (0x0c, 0x0e, 0x13),
-                dialog_strip_line: (0x2c, 0x34, 0x45),
-                field: (0x0c, 0x0e, 0x13),
-                field_border: (0x2c, 0x34, 0x45),
-                field_text: (0xff, 0xff, 0xff),
-                glyph: (0xe2, 0xe6, 0xee),
-                glyph_dim: (0x8f, 0x9b, 0xb0),
-                paper: (0x1b, 0x20, 0x2b),
-                paper_line: (0x8f, 0x9b, 0xb0),
-                folder: (0xeb, 0xbc, 0x4e),
-                folder_dark: (0xb8, 0x8a, 0x22),
-                blue: (0x4c, 0xc2, 0xff),
-                green: (0x22, 0xc5, 0x5e),
-                red: (0xef, 0x44, 0x44),
-                gear: (0xa8, 0xb4, 0xc4),
-                gear_dark: (0x6c, 0x7a, 0x88),
-                screen: (0x2b, 0x6c, 0xb0),
-                screen_glow: (0x7f, 0xb8, 0xf0),
-                case_col: (0x9a, 0xa6, 0xb2),
-                case_dark: (0x4b, 0x56, 0x62),
-                disk: (0xb8, 0xc0, 0xc8),
-                disk_dark: (0x59, 0x63, 0x6d),
-                person: (0x4c, 0x8f, 0xd6),
-                person_dark: (0x24, 0x58, 0x8f),
-                chart: (0x22, 0xc5, 0x5e),
-            },
-            ThemeMode::Light => Self {
-                light: true,
-                canvas: (0xf5, 0xf6, 0xf8),
-                sidebar: (0xee, 0xf0, 0xf4),
-                card: (0xff, 0xff, 0xff),
-                card_hover: (0xfa, 0xfb, 0xfd),
-                hairline: (0xdd, 0xe1, 0xe7),
-                divider: (0xe6, 0xe9, 0xef),
-                text_muted: (0x6e, 0x76, 0x85),
-                pill_bg: (0xe6, 0xe9, 0xf0),
-                nav_hover: (0xe3, 0xe7, 0xef),
-                nav_active: (0xff, 0xff, 0xff),
-                table_head: (0xf1, 0xf3, 0xf7),
-                table_row_hover: (0xf1, 0xf5, 0xfb),
-                track: (0xe3, 0xe6, 0xed),
-                badge_ok_bg: (0xe4, 0xf6, 0xe9),
-                badge_ok_fg: (0x1a, 0x7a, 0x35),
-                badge_warn_bg: (0xfe, 0xf3, 0xdc),
-                badge_warn_fg: (0x9a, 0x5b, 0x08),
-                badge_info_bg: (0xe5, 0xf1, 0xfd),
-                badge_info_fg: (0x00, 0x5c, 0xb3),
-                badge_muted_bg: (0xeb, 0xee, 0xf3),
-                badge_muted_fg: (0x5c, 0x64, 0x72),
-                tree: (0xee, 0xf0, 0xf4),
-                tree_text: (0x1a, 0x20, 0x2c),
-                text: (0x11, 0x18, 0x27),
-                text_dim: (0x5a, 0x62, 0x70),
-                disabled_text: (0x8c, 0x94, 0xa3),
-                border: (0xcf, 0xd5, 0xde),
-                button: (0xff, 0xff, 0xff),
-                button_hover: (0xf0, 0xf4, 0xfa),
-                button_border: (0xc8, 0xcf, 0xda),
-                tree_sel: accent,
-                tree_sel_text: on_accent,
-                accent,
-                scroll_handle: (0xc4, 0xca, 0xd5),
-                dialog: (0xf8, 0xf9, 0xfb),
-                dialog_strip: (0xee, 0xf0, 0xf4),
-                dialog_strip_line: (0xdd, 0xe1, 0xe7),
-                field: (0xff, 0xff, 0xff),
-                field_border: (0xc8, 0xcf, 0xda),
-                field_text: (0x11, 0x18, 0x27),
-                glyph: (0x38, 0x41, 0x52),
-                glyph_dim: (0x9a, 0xa2, 0xb0),
-                paper: (0xff, 0xff, 0xff),
-                paper_line: (0x7a, 0x82, 0x90),
-                folder: (0xf0, 0xc4, 0x46),
-                folder_dark: (0xc5, 0x94, 0x1c),
-                blue: (0x00, 0x63, 0xb1),
-                green: (0x25, 0x96, 0x40),
-                red: (0xd7, 0x26, 0x2e),
-                gear: (0x85, 0x92, 0xa2),
-                gear_dark: (0x4d, 0x59, 0x66),
-                screen: (0x1f, 0x6f, 0xc5),
-                screen_glow: (0x9f, 0xd0, 0xff),
-                case_col: (0x8f, 0x9a, 0xa6),
-                case_dark: (0x4d, 0x59, 0x66),
-                disk: (0xc9, 0xd0, 0xd7),
-                disk_dark: (0x5f, 0x6a, 0x75),
-                person: (0x2f, 0x7e, 0xd8),
-                person_dark: (0x1b, 0x4f, 0x8a),
-                chart: (0x25, 0x96, 0x40),
-            },
+        Self::for_mode_style(mode, accent_hex, resolve_ui_style())
+    }
+
+    pub fn for_mode_style(mode: ThemeMode, accent_hex: &str, ui_style: UiStyle) -> Self {
+        let is_light = mode == ThemeMode::Light;
+        let palette = modern_ui::current_palette_id();
+        let overrides = modern_ui::current_custom_colors();
+        let tok = resolve_tokens_with(palette, is_light, accent_hex, &overrides, ui_style);
+        Self::for_tokens(tok, ui_style)
+    }
+
+    pub fn for_tokens(mut tok: ModernTokens, ui_style: UiStyle) -> Self {
+        if ui_style == UiStyle::Classic {
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
         }
+        let light = tok.is_light;
+        let card = tok.card;
+        let canvas = tok.canvas;
+        let sidebar = tok.sidebar;
+        let accent = ensure_accent_on_surfaces(tok.accent, card, canvas, sidebar, 3.5);
+        tok.accent = accent;
+        tok.accent_ink = theme::contrast_ink(accent);
+        tok.accent_soft = mix_rgb(card, accent, if light { 0.14 } else { 0.24 });
+
+        let text = theme::ensure_visible_on_bg(tok.text, card, 7.0);
+        let tree_text = theme::ensure_visible_on_bg(tok.text, sidebar, 7.0);
+        let text_dim = theme::ensure_visible_on_bg(tok.muted, card, 4.5);
+        let text_muted = theme::ensure_visible_on_bg(tok.muted, sidebar, 4.5);
+        let disabled_text = mix_rgb(tok.muted, card, if light { 0.36 } else { 0.42 });
+
+        let nav_active = tok.accent_soft;
+        let accent_border = mix_rgb(tok.border, accent, if light { 0.34 } else { 0.48 });
+        let divider = mix_rgb(card, tok.border, 0.55);
+        let row_alt = mix_rgb(card, tok.card2, if light { 0.68 } else { 0.55 });
+        let field = if light { card } else { tok.card2 };
+        let button = if light { card } else { tok.card2 };
+        let field_text = theme::ensure_visible_on_bg(text, field, 7.0);
+
+        let badge_ok_bg = mix_rgb(card, tok.success, if light { 0.13 } else { 0.19 });
+        let badge_ok_fg = theme::ensure_visible_on_bg(
+            if light {
+                mix_rgb(tok.success, (0, 0, 0), 0.34)
+            } else {
+                mix_rgb(tok.success, (255, 255, 255), 0.18)
+            },
+            badge_ok_bg,
+            4.5,
+        );
+
+        let badge_warn_bg = mix_rgb(card, tok.warning, if light { 0.14 } else { 0.20 });
+        let badge_warn_fg = theme::ensure_visible_on_bg(
+            if light {
+                mix_rgb(tok.warning, (0, 0, 0), 0.38)
+            } else {
+                mix_rgb(tok.warning, (255, 255, 255), 0.18)
+            },
+            badge_warn_bg,
+            4.5,
+        );
+
+        let badge_info_bg = mix_rgb(card, accent, if light { 0.14 } else { 0.22 });
+        let badge_info_fg = theme::ensure_visible_on_bg(
+            if light {
+                mix_rgb(accent, text, 0.28)
+            } else {
+                mix_rgb(accent, (255, 255, 255), 0.35)
+            },
+            badge_info_bg,
+            4.5,
+        );
+
+        let badge_muted_bg = tok.card2;
+        let badge_muted_fg = theme::ensure_visible_on_bg(tok.muted, badge_muted_bg, 4.5);
+
+        let glyph = if light {
+            theme::ensure_visible_on_bg(mix_rgb(text, tok.muted, 0.18), sidebar, 7.0)
+        } else {
+            theme::ensure_visible_on_bg(mix_rgb(text, tok.muted, 0.12), sidebar, 7.0)
+        };
+        let glyph_dim = mix_rgb(tok.muted, sidebar, 0.30);
+
+        let blue = theme::ensure_visible_on_bg(
+            if light { (0x00, 0x63, 0xb1) } else { (0x4c, 0xc2, 0xff) },
+            card,
+            3.5,
+        );
+        let green = theme::ensure_visible_on_bg(tok.success, card, 3.5);
+        let red = theme::ensure_visible_on_bg(tok.danger, card, 3.5);
+
+        Self {
+            light,
+            ui_style,
+            tok,
+            canvas,
+            sidebar,
+            card,
+            card_hover: if light {
+                mix_rgb(card, tok.hover, 0.65)
+            } else {
+                tok.hover
+            },
+            hairline: tok.border,
+            border_strong: tok.border_strong,
+            divider,
+            text_muted,
+            pill_bg: tok.card2,
+            nav_hover: tok.hover,
+            nav_active,
+            accent_soft: tok.accent_soft,
+            accent_border,
+            table_head: tok.card2,
+            table_row_hover: tok.hover,
+            row_alt,
+            track: tok.card2,
+            badge_ok_bg,
+            badge_ok_fg,
+            badge_warn_bg,
+            badge_warn_fg,
+            badge_info_bg,
+            badge_info_fg,
+            badge_muted_bg,
+            badge_muted_fg,
+            tree: card,
+            tree_text,
+            text,
+            text_dim,
+            disabled_text,
+            border: tok.border,
+            button,
+            button_hover: tok.hover,
+            button_border: tok.border_strong,
+            tree_sel: accent,
+            tree_sel_text: tok.accent_ink,
+            accent,
+            scroll_handle: tok.border_strong,
+            dialog: canvas,
+            dialog_strip: sidebar,
+            dialog_strip_line: tok.border,
+            field,
+            field_border: tok.border_strong,
+            field_text,
+            glyph,
+            glyph_dim,
+            paper: if light { card } else { tok.card2 },
+            paper_line: text_dim,
+            folder: if light { (0xf0, 0xc4, 0x46) } else { (0xeb, 0xbc, 0x4e) },
+            folder_dark: if light { (0xc5, 0x94, 0x1c) } else { (0xb8, 0x8a, 0x22) },
+            blue,
+            green,
+            red,
+            gear: if light { (0x85, 0x92, 0xa2) } else { (0xa8, 0xb4, 0xc4) },
+            gear_dark: if light { (0x4d, 0x59, 0x66) } else { (0x6c, 0x7a, 0x88) },
+            screen: if light { (0x1f, 0x6f, 0xc5) } else { (0x2b, 0x6c, 0xb0) },
+            screen_glow: if light { (0x9f, 0xd0, 0xff) } else { (0x7f, 0xb8, 0xf0) },
+            case_col: if light { (0x8f, 0x9a, 0xa6) } else { (0x9a, 0xa6, 0xb2) },
+            case_dark: if light { (0x4d, 0x59, 0x66) } else { (0x4b, 0x56, 0x62) },
+            disk: if light { (0xc9, 0xd0, 0xd7) } else { (0xb8, 0xc0, 0xc8) },
+            disk_dark: if light { (0x5f, 0x6a, 0x75) } else { (0x59, 0x63, 0x6d) },
+            person: if light { (0x2f, 0x7e, 0xd8) } else { (0x4c, 0x8f, 0xd6) },
+            person_dark: if light { (0x1b, 0x4f, 0x8a) } else { (0x24, 0x58, 0x8f) },
+            chart: green,
+        }
+    }
+
+    /// Physical pixel corner radius honoring `ui_style` (`0` in `Classic`).
+    pub fn rad(&self, logical_r: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.ui_style == UiStyle::Classic {
+            0
+        } else {
+            ModernTokens::radius_px(logical_r, w, h, scale)
+        }
+    }
+
+    pub fn card_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_card, w, h, scale)
+    }
+
+    pub fn tile_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_tile, w, h, scale)
+    }
+
+    pub fn input_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_input, w, h, scale)
+    }
+
+    pub fn pill_rad(&self, w: i32, h: i32, scale: f32) -> i32 {
+        self.rad(self.tok.r_pill, w, h, scale)
+    }
+
+    /// Draw an elevated card with style-aware corners (`Modern` rounded or `Classic` sharp)
+    /// and a crisp hairline border.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_elevated_card(
+        &self,
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        logical_r: i32,
+        scale: f32,
+        fill: Rgb,
+        border: Rgb,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = self.rad(logical_r, w, h, scale);
+        let bw = (1.0 * scale).round().max(1.0) as i32;
+        modern_ui::fill_rounded_rect(surf, x, y, w, h, r, fill);
+        modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, bw, border);
     }
 
     /// Readable text / glyph colour on `fill` (accent, or its hover shade).
@@ -218,47 +436,93 @@ impl MmcPalette {
     }
 
     pub fn accent_hover(&self) -> Rgb {
-        let (r, g, b) = self.accent;
         if self.light {
-            (
-                (r as f32 * 0.88) as u8,
-                (g as f32 * 0.88) as u8,
-                (b as f32 * 0.88) as u8,
-            )
+            mix_rgb(self.accent, (0, 0, 0), 0.12)
         } else {
-            (
-                (r as i32 + ((255 - r as i32) * 18) / 100).min(255) as u8,
-                (g as i32 + ((255 - g as i32) * 18) / 100).min(255) as u8,
-                (b as i32 + ((255 - b as i32) * 18) / 100).min(255) as u8,
-            )
+            mix_rgb(self.accent, (255, 255, 255), 0.16)
         }
     }
 
     pub fn accent_tint(&self, bg: Rgb, alpha: f32) -> Rgb {
-        let a = alpha.clamp(0.0, 1.0);
-        let inv = 1.0 - a;
-        (
-            (self.accent.0 as f32 * a + bg.0 as f32 * inv).round() as u8,
-            (self.accent.1 as f32 * a + bg.1 as f32 * inv).round() as u8,
-            (self.accent.2 as f32 * a + bg.2 as f32 * inv).round() as u8,
-        )
+        mix_rgb(bg, self.accent, alpha)
     }
 }
 
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+    use nfua_common_rs::themes_gallery;
 
     /// Pitch-black, pure-white and mid-tone accents must never blend into the window.
     #[test]
     fn accent_stays_visible_and_readable() {
         for light in [false, true] {
             for acc in ["#000000", "#ffffff", "#202020", "#f0f0f0", "#ffff00", "#0078d7"] {
-                let p = MmcPalette::for_mode(if light { ThemeMode::Light } else { ThemeMode::Dark }, acc);
-                let r = nfua_common_rs::theme::contrast_ratio_rgb(p.accent, p.sidebar);
+                let p = MmcPalette::for_mode(
+                    if light { ThemeMode::Light } else { ThemeMode::Dark },
+                    acc,
+                );
+                let r = theme::contrast_ratio_rgb(p.accent, p.sidebar);
                 assert!(r >= 3.5, "{acc} light={light}: {r:.2}");
-                assert_eq!(p.tree_sel_text, nfua_common_rs::theme::contrast_ink(p.accent), "{acc} light={light}");
+                assert_eq!(
+                    p.tree_sel_text,
+                    theme::contrast_ink(p.accent),
+                    "{acc} light={light}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn warm_cream_and_pastel_modern_colors_apply_with_high_contrast() {
+        for preset_id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel", "amber-dusk"] {
+            let preset = themes_gallery::find_theme(preset_id).expect("preset exists");
+            let colors = preset.modern_colors_map();
+            let tok = resolve_tokens_with(
+                preset.modern_palette_id(),
+                !preset.dark_mode,
+                preset.accent_hex,
+                &colors,
+                UiStyle::Modern,
+            );
+            let p = MmcPalette::for_tokens(tok, UiStyle::Modern);
+            assert_eq!(p.canvas, preset.surface_bg, "{preset_id} canvas");
+            assert_eq!(p.card, preset.card_bg, "{preset_id} card");
+            assert!(theme::contrast_ratio_rgb(p.text, p.card) >= 7.0, "{preset_id} text/card");
+            assert!(theme::contrast_ratio_rgb(p.text, p.canvas) >= 7.0, "{preset_id} text/canvas");
+            assert!(theme::contrast_ratio_rgb(p.text, p.nav_active) >= 4.5, "{preset_id} text/nav_active");
+            assert!(theme::contrast_ratio_rgb(p.tree_text, p.sidebar) >= 7.0, "{preset_id} tree/sidebar");
+            assert!(theme::contrast_ratio_rgb(p.text_dim, p.card) >= 4.5, "{preset_id} dim/card");
+            assert!(theme::contrast_ratio_rgb(p.badge_ok_fg, p.badge_ok_bg) >= 4.5, "{preset_id} ok badge");
+            assert!(theme::contrast_ratio_rgb(p.badge_warn_fg, p.badge_warn_bg) >= 4.5, "{preset_id} warn badge");
+            assert!(theme::contrast_ratio_rgb(p.badge_info_fg, p.badge_info_bg) >= 4.5, "{preset_id} info badge");
+            assert!(p.card_rad(200, 100, 2.0) > 0);
+            assert!(p.pill_rad(100, 30, 2.0) > 0);
+        }
+    }
+
+    #[test]
+    fn ui_style_classic_forces_zero_corner_radii() {
+        let classic = MmcPalette::for_mode_style(ThemeMode::Dark, "#0078d7", UiStyle::Classic);
+        assert_eq!(classic.ui_style, UiStyle::Classic);
+        assert_eq!(classic.card_rad(300, 200, 2.0), 0);
+        assert_eq!(classic.tile_rad(60, 60, 2.0), 0);
+        assert_eq!(classic.input_rad(200, 36, 2.0), 0);
+        assert_eq!(classic.pill_rad(120, 32, 2.0), 0);
+        assert_eq!(classic.rad(8, 100, 40, 2.0), 0);
+
+        let modern = MmcPalette::for_mode_style(ThemeMode::Dark, "#0078d7", UiStyle::Modern);
+        assert_eq!(modern.ui_style, UiStyle::Modern);
+        assert_eq!(modern.card_rad(300, 200, 2.0), 24);
+        assert_eq!(modern.pill_rad(120, 32, 2.0), 16);
+
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-uistyle-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("theme.json");
+        std::fs::write(&p, r#"{"corner_style":"sharp","app_ui_styles":{"compmgmt":"classic"}}"#).unwrap();
+        assert_eq!(resolve_ui_style_from(&p), UiStyle::Classic);
+        std::fs::write(&p, r#"{"corner_style":"rounded","app_ui_styles":{"compmgmt":"modern"}}"#).unwrap();
+        assert_eq!(resolve_ui_style_from(&p), UiStyle::Modern);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

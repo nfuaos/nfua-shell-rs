@@ -1,0 +1,18 @@
+[package]
+name = "nfua-archive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Archive formats, codecs and a race-free extraction sink for NFUA OS"
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1.4"
+aes = { version = "0.9", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+sha1 = { version = "0.11", features = ["zeroize"] }
+zeroize = "1.8"

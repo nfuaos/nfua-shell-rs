@@ -2585,7 +2585,6 @@ pub fn currency_name(code: &str) -> &str {
         "QAR" => "Qatar - Riyal",
         "RON" => "Romania - Leu",
         "RSD" => "Serbia - Dinar",
-        "RUB" => "Russia - Ruble",
         "SAR" => "Saudi Arabia - Riyal",
         "SEK" => "Sweden - Krona",
         "SGD" => "Singapore - Dollar",
@@ -2660,6 +2659,9 @@ pub fn load_rates_cache(path: &Path) -> Option<RatesRecord> {
     let date = obj.get("date").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mut rates = BTreeMap::new();
     for (k, v) in obj.get("rates")?.as_object()? {
+        if k == "RUB" {
+            continue;
+        }
         if let Some(s) = v.as_str() {
             rates.insert(k.clone(), s.to_string());
         }
@@ -2696,7 +2698,7 @@ pub fn parse_nbu_json(body: &str) -> Option<RatesRecord> {
         if cc.len() != 3 || !cc.bytes().all(|b| b.is_ascii_uppercase()) {
             continue;
         }
-        if matches!(cc, "XAU" | "XAG" | "XPT" | "XPD") {
+        if matches!(cc, "XAU" | "XAG" | "XPT" | "XPD" | "RUB") {
             continue;
         }
         let Some(rate) = obj.get("rate").and_then(|v| v.as_f64()) else { continue };
@@ -2822,9 +2824,7 @@ impl CurrencyState {
         }
         if self.entry == "0" {
             self.entry = d.to_string();
-        } else if self.entry.chars().filter(|c| c.is_ascii_digit()).count() >= MAX_DIGITS {
-            return;
-        } else {
+        } else if self.entry.chars().filter(|c| c.is_ascii_digit()).count() < MAX_DIGITS {
             self.entry.push(d);
         }
     }

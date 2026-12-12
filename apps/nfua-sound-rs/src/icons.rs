@@ -145,6 +145,7 @@ impl Canvas {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, stroke_w: f32, col: Rgb) {
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
@@ -160,6 +161,7 @@ impl Canvas {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Rgb, stroke: Option<(Rgb, f32)>) {
         self.fill_rounded_rect(x, y, w, h, r, fill);
         if let Some((sc, sw)) = stroke {
@@ -189,6 +191,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, stroke_w: f32, col: Rgb, round_cap: bool) {
         let hw = stroke_w * 0.5;
         let min_x = x0.min(x1) - hw;
@@ -536,7 +539,7 @@ pub fn pixmap_to_net_wm_icon(pix: &IconPixmap) -> Vec<u32> {
     let mut out = Vec::with_capacity(2 + (pix.w as usize) * (pix.h as usize));
     out.push(pix.w);
     out.push(pix.h);
-    for px in pix.rgba.chunks_exact(4) {
+    for px in pix.rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
         let r = px[0] as u32;
         let g = px[1] as u32;

@@ -10,6 +10,8 @@ mod glyphs;
 mod keymap;
 mod model;
 mod placement;
+#[path = "../../nfua-searchd-rs/src/power_cmd.rs"]
+mod power_cmd;
 mod protocol;
 mod render;
 
@@ -25,6 +27,8 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config as common_cfg;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -70,6 +74,7 @@ use crate::render::{
 };
 
 const APP: &str = "nfua-search-flyout";
+const GRAB_RETRY_MS: u64 = 15;
 
 const HELP: &str = "\
 nfua-search-ui-rs: drop-in Rust Super+S Search flyout for NFUA OS.
@@ -113,21 +118,37 @@ fn read_taskbar_pill_style() -> (Option<(u8, u8, u8)>, String) {
         .join("taskbar")
         .join("config.json");
     let map = common_cfg::read(&p);
-    let bg_override = map
+    let tb_bg = map
         .get("colors")
         .and_then(Value::as_object)
         .and_then(|c| c.get("background"))
         .and_then(Value::as_str)
         .and_then(theme::hex_to_rgb);
+    let shell_bg = if tb_bg.is_none() {
+        common_cfg::read(&theme::theme_file())
+            .get("taskbar_bg")
+            .and_then(Value::as_str)
+            .and_then(theme::hex_to_rgb)
+    } else {
+        None
+    };
     let placeholder = map
         .get("search")
         .and_then(Value::as_object)
         .and_then(|s| s.get("box_text"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Type here to search")
-        .to_string();
-    (bg_override, placeholder)
+        .map(|s| i18n::tr_dyn(s).into_owned())
+        .unwrap_or_else(|| i18n::tr("Type here to search").to_string());
+    (tb_bg.or(shell_bg), placeholder)
+}
+
+fn read_theme_custom_colors() -> Map<String, Value> {
+    common_cfg::read(&theme::theme_file())
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// A left press on an activatable target (row, home tile, preview action) waiting for its release.
@@ -353,6 +374,8 @@ struct FlyoutApp {
     // Timing & telemetry
     t_key: Option<Instant>,
     last_box_click: Option<Instant>,
+    last_box_click_x: i32,
+    box_click_count: u8,
     /// Left press armed on a row / tile / action: it fires on the release over the same target.
     press: Option<PressArm>,
     lat_ms: Vec<f64>,
@@ -361,6 +384,9 @@ struct FlyoutApp {
 
     // Subsystems
     theme_cache: ThemeCache,
+    theme_file_sig: Option<common_cfg::FileSig>,
+    locale_file_sig: Option<common_cfg::FileSig>,
+    custom_colors: Map<String, Value>,
     link: SearchdLink,
     launcher: Launcher,
     prev_focus: Option<Window>,
@@ -392,7 +418,7 @@ impl FlyoutApp {
             pill_rect: None,
             pill_mapped: false,
             taskbar_bg_override: None,
-            pill_placeholder: "Type here to search".into(),
+            pill_placeholder: i18n::tr("Type here to search").into(),
             visible: false,
             hidden_at: None,
             light_override: None,
@@ -428,11 +454,16 @@ impl FlyoutApp {
             pin_fail: None,
             t_key: None,
             last_box_click: None,
+            last_box_click_x: 0,
+            box_click_count: 0,
             press: None,
             lat_ms: Vec::new(),
             show_ms: 0.0,
             query_ms: 0.0,
             theme_cache: ThemeCache::new(),
+            theme_file_sig: common_cfg::signature(&theme::theme_file()),
+            locale_file_sig: common_cfg::signature(&i18n::locale_file()),
+            custom_colors: read_theme_custom_colors(),
             link: SearchdLink::new(),
             launcher: Launcher::new(dryrun),
             prev_focus: None,
@@ -443,6 +474,31 @@ impl FlyoutApp {
 
     fn ui_style(&self) -> UiStyle {
         self.theme_cache.ui_style()
+    }
+
+    fn refresh_theme_state(&mut self) -> bool {
+        let sig = common_cfg::signature(&theme::theme_file());
+        let loc_sig = common_cfg::signature(&i18n::locale_file());
+        let file_changed = sig != self.theme_file_sig;
+        let loc_changed = loc_sig != self.locale_file_sig;
+        if loc_changed {
+            self.locale_file_sig = loc_sig;
+            let _ = i18n::reload_active_locale();
+        }
+        let cache_changed = self.theme_cache.refresh();
+        if file_changed || cache_changed || loc_changed {
+            self.theme_file_sig = sig;
+            self.custom_colors = read_theme_custom_colors();
+            if self.pill_rect.is_some() {
+                let (bg_ov, ph_txt) = read_taskbar_pill_style();
+                self.taskbar_bg_override = bg_ov;
+                self.pill_placeholder = ph_txt;
+            } else {
+                self.pill_placeholder = i18n::tr("Type here to search").into();
+            }
+            return true;
+        }
+        false
     }
 
     fn is_modern(&self) -> bool {
@@ -537,24 +593,7 @@ impl FlyoutApp {
                 item_type: "search".into(),
                 key: format!("search:{}", r.title),
                 name: r.title.clone(),
-                sub: String::new(),
-                icon: String::new(),
-                path: String::new(),
-                dir: String::new(),
-                kind: String::new(),
-                cat: String::new(),
-                size: 0,
-                mtime: 0,
-                match_how: String::new(),
-                content: false,
-                network: false,
-                url: String::new(),
-                value: String::new(),
-                desktop: String::new(),
-                terminal: false,
-                install: false,
-                argv: Vec::new(),
-                actions: Vec::new(),
+                ..Default::default()
             }),
             _ => r.item.clone(),
         }
@@ -719,9 +758,6 @@ impl FlyoutApp {
                     break;
                 }
             }
-            if trimmed_empty && !self.rows.iter().any(|r| r.kind == RowKind::Tiles) {
-                sel = -1;
-            }
         }
         self.sel = sel;
         self.tile = 0;
@@ -811,7 +847,7 @@ impl FlyoutApp {
                         } else {
                             String::new()
                         };
-                        self.res = Some(resp);
+                        self.res = Some(*resp);
                         self.relayout(keep.as_deref());
                         changed = true;
                     }
@@ -1005,6 +1041,87 @@ impl FlyoutApp {
         }
     }
 
+    /// Word boundary `(start, end)` (char indices) around `idx` for double-click selection.
+    fn word_bounds_at(&self, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = self.query.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let classify = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = classify(chars[pos]);
+        let mut start = pos;
+        while start > 0 && classify(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && classify(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Handle left mouse button press in the search box / taskbar pill:
+    /// - `Shift+click`: extend selection from current anchor/caret to `idx`
+    /// - Single click: place caret at `idx` and begin drag-selection
+    /// - Double click (<=400ms, within 8px): select word around `idx`
+    /// - Triple click: select all
+    fn handle_box_mouse_press(&mut self, idx: usize, click_x: i32, shift: bool, now: Instant) {
+        let len = self.query_char_len();
+        let idx = idx.min(len);
+        let is_multi = !shift
+            && self
+                .last_box_click
+                .map(|t| {
+                    now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (click_x - self.last_box_click_x).abs() <= 8
+                })
+                .unwrap_or(false);
+        self.box_click_count = if is_multi {
+            (self.box_click_count % 3) + 1
+        } else {
+            1
+        };
+        self.last_box_click = Some(now);
+        self.last_box_click_x = click_x;
+
+        if shift {
+            self.set_cur(idx, true);
+            self.dragging_box = true;
+        } else {
+            match self.box_click_count {
+                2 if !self.query.is_empty() => {
+                    let (ws, we) = self.word_bounds_at(idx);
+                    self.anchor = Some(ws);
+                    self.cur = we;
+                    self.dragging_box = false;
+                }
+                3 if !self.query.is_empty() => {
+                    self.anchor = Some(0);
+                    self.cur = len;
+                    self.dragging_box = false;
+                }
+                _ => {
+                    self.cur = idx;
+                    self.anchor = Some(idx);
+                    self.dragging_box = true;
+                }
+            }
+        }
+        self.pane_focus = false;
+        self.blink = true;
+        self.last_blink = now;
+    }
+
     /// Apply layout-independent search box editing keys (Ctrl+A, Ctrl+U, Backspace, Delete,
     /// Ctrl+Backspace/Delete, Left/Right/Home/End, and printable character replacement).
     /// Returns `true` if UI repaint is needed.
@@ -1151,7 +1268,8 @@ impl FlyoutApp {
                 ok = self.launcher.run(&it.argv, None);
             }
             "copy" => {
-                let payload = if it.item_type == "calc" {
+                let is_val_copy = matches!(it.item_type.as_str(), "calc" | "color");
+                let payload = if is_val_copy {
                     it.value.clone()
                 } else if !it.path.is_empty() {
                     it.path.clone()
@@ -1161,10 +1279,50 @@ impl FlyoutApp {
                     it.name.clone()
                 };
                 clip.set_text(conn, win, payload);
-                ok = it.item_type == "calc";
+                ok = is_val_copy;
                 if !close {
                     return false;
                 }
+            }
+            "copy_alt" => {
+                if it.alt_value.is_empty() {
+                    return false;
+                }
+                clip.set_text(conn, win, it.alt_value.clone());
+                ok = true;
+                if !close {
+                    return false;
+                }
+            }
+            "copy_third" => {
+                if it.third_value.is_empty() {
+                    return false;
+                }
+                clip.set_text(conn, win, it.third_value.clone());
+                ok = true;
+                if !close {
+                    return false;
+                }
+            }
+            "apply" => {
+                if it.item_type != "command" {
+                    return false;
+                }
+                ok = self.launcher.execute_power(&it.cmd_kind, &it.cmd_target);
+                if ok && it.cmd_kind == "theme" {
+                    self.refresh_theme_state();
+                }
+            }
+            "open_settings" => {
+                let page = match it.cmd_kind.as_str() {
+                    "theme" | "wallpaper" => "personalization",
+                    "lang" => "date-time",
+                    _ => return false,
+                };
+                ok = self.launcher.run(
+                    &["nfua-settings".into(), "--page".into(), page.into()],
+                    None,
+                );
             }
             "admin" => {
                 if it.item_type != "app" || it.install {
@@ -1211,7 +1369,7 @@ impl FlyoutApp {
             self.link
                 .send_opened(&it.key, &it.name, self.query.trim());
         }
-        if close && aid != "copy" {
+        if close && !matches!(aid, "copy" | "copy_alt" | "copy_third") {
             self.prev_focus = None;
         }
         close
@@ -1227,8 +1385,11 @@ impl FlyoutApp {
         let Some(it) = self.selected_item() else {
             return false;
         };
-        if it.item_type == "calc" {
+        if matches!(it.item_type.as_str(), "calc" | "color") {
             return self.do_action("copy", true, conn, win, clip);
+        }
+        if it.item_type == "command" {
+            return self.do_action("apply", true, conn, win, clip);
         }
         if it.item_type == "search" {
             self.query = it.name;
@@ -1239,6 +1400,28 @@ impl FlyoutApp {
             return false;
         }
         self.do_action("open", true, conn, win, clip)
+    }
+
+    fn reset_on_hide(&mut self) {
+        self.query.clear();
+        self.cur = 0;
+        self.anchor = None;
+        self.res = None;
+        self.note.clear();
+        self.snippets.clear();
+        self.snip_ids.clear();
+        self.rows.clear();
+        self.sel = -1;
+        self.tile = 0;
+        self.pane_focus = false;
+        self.scroll = 0;
+        self.box_state = None;
+        self.pill_rect = None;
+        self.dragging_box = false;
+        self.dragging_scrollbar = None;
+        self.press = None;
+        self.hover = None;
+        self.cat = 0;
     }
 
     fn stats_json(&self, shm_bytes: u64) -> Value {
@@ -1331,6 +1514,7 @@ struct StandaloneOpts {
 }
 
 fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     install_signals();
 
@@ -1380,6 +1564,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let mut keymap = MultiGroupKeymap::from_connection(&conn);
 
     let (win, gc) = match create_popup_window(
@@ -1449,6 +1634,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
     if let Some(ref so) = standalone {
         app.light_override = so.theme_override;
     }
+    let mut live_watcher = FileWatcher::new(&[theme::theme_file(), i18n::locale_file()]).ok();
 
     let keys = key_table();
     let cfg_path = UiConfig::config_path();
@@ -1510,6 +1696,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     light_override: app.light_override,
                     ui_style,
                     theme: app.theme_cache.snapshot(),
+                    custom_colors: Some(&app.custom_colors),
                 };
                 render_flyout(surface, eng, icons, thumbs, &ctx)
             };
@@ -1548,6 +1735,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 theme: app.theme_cache.snapshot(),
                 taskbar_bg_override: app.taskbar_bg_override,
                 placeholder: &app.pill_placeholder,
+                custom_colors: Some(&app.custom_colors),
             };
             render_pill_overlay(pill_surface, eng, icons, &ctx);
         }
@@ -1612,13 +1800,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         if need_flush {
             let _ = conn.flush();
         }
-        app.box_state = None;
-        app.pill_rect = None;
-        app.dragging_box = false;
-        app.dragging_scrollbar = None;
-        app.press = None;
-        app.hover = None;
-        app.cat = 0;
+        app.reset_on_hide();
         surface.release(conn);
         pill_surface.release(conn);
         icons.clear();
@@ -1641,7 +1823,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             return false;
         }
         let t0 = Instant::now();
-        app.theme_cache.refresh();
+        app.refresh_theme_state();
         app.box_state = None;
         app.pill_rect = pill_rect;
         if pill_rect.is_some() {
@@ -1659,7 +1841,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         }
         app.expanded = false;
         let layout_changed = app.choose_layout_and_place();
-        if layout_changed {
+        if layout_changed || app.res.is_none() {
             app.relayout(None);
         }
         app.hover = None;
@@ -1732,37 +1914,38 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         win: Window,
         kbd_grab: &mut Option<KeyboardGrabGuard<'a, RustConnection>>,
         ptr_grab: &mut Option<PointerGrabGuard<'a, RustConnection>>,
+        last_grab_retry: &mut Instant,
     ) {
         let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
         let _ = conn.flush();
+        try_acquire_grabs_once(conn, win, kbd_grab, ptr_grab);
+        *last_grab_retry = Instant::now();
+    }
+
+    fn try_acquire_grabs_once<'a>(
+        conn: &'a RustConnection,
+        win: Window,
+        kbd_grab: &mut Option<KeyboardGrabGuard<'a, RustConnection>>,
+        ptr_grab: &mut Option<PointerGrabGuard<'a, RustConnection>>,
+    ) {
         if kbd_grab.is_none() {
-            for attempt in 0..20 {
-                if let Ok(Some(g)) = KeyboardGrabGuard::acquire(conn, win, true) {
-                    *kbd_grab = Some(g);
-                    break;
-                }
-                if attempt + 1 < 20 {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if let Ok(Some(g)) = KeyboardGrabGuard::acquire(conn, win, true) {
+                *kbd_grab = Some(g);
+                let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+                let _ = conn.flush();
             }
-            let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
-            let _ = conn.flush();
         }
         if ptr_grab.is_none() {
             let mask = EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
                 | EventMask::POINTER_MOTION;
-            for attempt in 0..10 {
-                if let Ok(Some(g)) = PointerGrabGuard::acquire(conn, win, true, mask) {
-                    *ptr_grab = Some(g);
-                    break;
-                }
-                if attempt + 1 < 10 {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if let Ok(Some(g)) = PointerGrabGuard::acquire(conn, win, true, mask) {
+                *ptr_grab = Some(g);
             }
         }
     }
+
+    let mut last_grab_retry = Instant::now() - Duration::from_secs(1);
 
     // Standalone immediate show + optional `--shot` exit
     if let Some(ref so) = standalone {
@@ -1817,7 +2000,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 return 0;
             }
             if app.owns_input() {
-                acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab, &mut last_grab_retry);
             }
         }
     }
@@ -1851,6 +2034,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         keymap = MultiGroupKeymap::from_connection(&conn);
                     }
                 }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    keymap = MultiGroupKeymap::from_connection(&conn);
+                }
                 Event::Expose(e) if app.visible => {
                     if e.window == win {
                         let _ = surface.present(&conn, win, gc, depth);
@@ -1874,7 +2060,12 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 }
                 Event::ButtonRelease(br) if app.visible => {
                     if br.detail == 1 {
-                        app.dragging_box = false;
+                        if app.dragging_box {
+                            app.dragging_box = false;
+                            if app.anchor == Some(app.cur) {
+                                app.anchor = None;
+                            }
+                        }
                         if app.dragging_scrollbar.take().is_some() {
                             need_repaint = true;
                         }
@@ -1932,44 +2123,35 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
 
                     // Click inside seamless taskbar pill overlay -> place/drag text cursor (NEVER dismiss!)
                     if app.pill_mapped && (bp.event == pill_win || app.pill_contains_root(rx, ry)) {
-                        if app.owns_input() && kbd_grab.is_none() {
-                            acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                        if app.owns_input() && (kbd_grab.is_none() || ptr_grab.is_none()) {
+                            acquire_focus_and_grabs(
+                                &conn,
+                                win,
+                                &mut kbd_grab,
+                                &mut ptr_grab,
+                                &mut last_grab_retry,
+                            );
                         }
                         if bp.detail == 1 {
                             if let Some((px, _, plw, _)) = app.pill_rect {
-                                let now = Instant::now();
-                                let is_multi = app
-                                    .last_box_click
-                                    .map(|t| {
-                                        now.saturating_duration_since(t)
-                                            <= Duration::from_millis(400)
-                                    })
-                                    .unwrap_or(false);
-                                app.last_box_click = Some(now);
-                                if is_multi && !app.query.is_empty() {
-                                    app.anchor = Some(0);
-                                    app.cur = app.query_char_len();
-                                    app.dragging_box = false;
-                                    app.pane_focus = false;
-                                    app.blink = true;
-                                    app.last_blink = now;
-                                    need_repaint = true;
-                                } else if let Some(ref mut eng) = text_engine {
+                                let shift = (u16::from(bp.state) & 0x0001) != 0;
+                                if let Some(ref mut eng) = text_engine {
+                                    let rel_x = rx - px;
                                     let idx = pill_char_index_at(
                                         eng,
                                         &app.query,
                                         app.cur,
                                         plw as i32,
                                         app.scale,
-                                        rx - px,
+                                        rel_x,
                                         app.ui_style(),
                                     );
-                                    app.cur = idx;
-                                    app.anchor = Some(idx);
-                                    app.dragging_box = true;
-                                    app.pane_focus = false;
-                                    app.blink = true;
-                                    app.last_blink = now;
+                                    app.handle_box_mouse_press(
+                                        idx,
+                                        (rel_x as f32 / app.scale).round() as i32,
+                                        shift,
+                                        Instant::now(),
+                                    );
                                     need_repaint = true;
                                 }
                             }
@@ -2012,8 +2194,14 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         );
                         continue;
                     }
-                    if app.owns_input() && kbd_grab.is_none() {
-                        acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                    if app.owns_input() && (kbd_grab.is_none() || ptr_grab.is_none()) {
+                        acquire_focus_and_grabs(
+                            &conn,
+                            win,
+                            &mut kbd_grab,
+                            &mut ptr_grab,
+                            &mut last_grab_retry,
+                        );
                     }
 
                     let lx = (ex as f32 / app.scale).round() as i32;
@@ -2052,7 +2240,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                         } else {
                                             MenuMark::None
                                         };
-                                        MenuItem::action(format!("tab:{ti}"), TABS[ti].1)
+                                        MenuItem::action(format!("tab:{ti}"), i18n::tr(TABS[ti].1))
                                             .with_mark(m)
                                     })
                                     .collect();
@@ -2091,7 +2279,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     }
                                 }
                                 if app.visible && app.owns_input() {
-                                    acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                    acquire_focus_and_grabs(
+                                        &conn,
+                                        win,
+                                        &mut kbd_grab,
+                                        &mut ptr_grab,
+                                        &mut last_grab_retry,
+                                    );
                                 }
                                 need_repaint = true;
                             }
@@ -2099,17 +2293,20 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         HitKind::More if left_btn => {
                             let paused = app.status.manual_pause;
                             let menu_items = vec![
-                                MenuItem::action("settings", "Search settings"),
+                                MenuItem::action("settings", i18n::tr("Search settings")),
                                 MenuItem::action(
                                     "pause",
                                     if paused {
-                                        "Resume indexing"
+                                        i18n::tr("Resume indexing")
                                     } else {
-                                        "Pause indexing"
+                                        i18n::tr("Pause indexing")
                                     },
                                 ),
                                 MenuItem::Separator,
-                                MenuItem::action("clear_history", "Clear search history"),
+                                MenuItem::action(
+                                    "clear_history",
+                                    i18n::tr("Clear search history"),
+                                ),
                             ];
                             kbd_grab.take();
                             ptr_grab.take();
@@ -2166,7 +2363,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 _ => {}
                             }
                             if app.visible && app.owns_input() {
-                                acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                acquire_focus_and_grabs(
+                                    &conn,
+                                    win,
+                                    &mut kbd_grab,
+                                    &mut ptr_grab,
+                                    &mut last_grab_retry,
+                                );
                                 need_repaint = true;
                             }
                         }
@@ -2202,8 +2405,60 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                             if right_btn {
                                 if let Some(sel_it) = app.selected_item() {
                                     if sel_it.item_type == "search" {
-                                        app.link.send_forget(&sel_it.name);
-                                        app.home_id = app.link.send_home(&app.cfg);
+                                        paint_and_present(
+                                            &conn,
+                                            &mut surface,
+                                            &mut pill_surface,
+                                            &mut text_engine,
+                                            &mut icons,
+                                            &mut thumbs,
+                                            &mut app,
+                                        );
+                                        let menu_items = vec![MenuItem::action(
+                                            "forget",
+                                            i18n::tr("Remove from history"),
+                                        )];
+                                        kbd_grab.take();
+                                        ptr_grab.take();
+                                        let pill_vis = app.pill_mapped;
+                                        let mut on_expose = || {
+                                            let _ = surface.present(&conn, win, gc, depth);
+                                            if pill_vis {
+                                                let _ = pill_surface
+                                                    .present(&conn, pill_win, pill_gc, depth);
+                                            }
+                                            let _ = conn.flush();
+                                        };
+                                        let picked = if let Some(ref mut eng) = text_engine {
+                                            show_context_menu_with_expose(
+                                                &conn,
+                                                screen_num,
+                                                eng,
+                                                &mut icons,
+                                                &menu_items,
+                                                bp.root_x as i32,
+                                                bp.root_y as i32,
+                                                app.scale,
+                                                None,
+                                                app.light_override,
+                                                Some(&mut on_expose),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        if picked.as_deref() == Some("forget") {
+                                            app.link.send_forget(&sel_it.name);
+                                            app.home_id = app.link.send_home(&app.cfg);
+                                        }
+                                        if app.visible && app.owns_input() {
+                                            acquire_focus_and_grabs(
+                                                &conn,
+                                                win,
+                                                &mut kbd_grab,
+                                                &mut ptr_grab,
+                                                &mut last_grab_retry,
+                                            );
+                                        }
                                     } else if !app.actions.is_empty() {
                                         // Paint selection first, then open native context menu!
                                         paint_and_present(
@@ -2218,7 +2473,12 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                         let menu_items: Vec<MenuItem> = app
                                             .actions
                                             .iter()
-                                            .map(|a| MenuItem::action(&a.id, &a.label))
+                                            .map(|a| {
+                                                MenuItem::action(
+                                                    &a.id,
+                                                    i18n::tr_dyn(&a.label).into_owned(),
+                                                )
+                                            })
                                             .collect();
                                         kbd_grab.take();
                                         ptr_grab.take();
@@ -2266,19 +2526,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                             }
                                         }
                                         if !closed && app.visible && app.owns_input() {
-                                            kbd_grab = KeyboardGrabGuard::acquire(&conn, win, true)
-                                                .ok()
-                                                .flatten();
-                                            ptr_grab = PointerGrabGuard::acquire(
+                                            acquire_focus_and_grabs(
                                                 &conn,
                                                 win,
-                                                true,
-                                                EventMask::BUTTON_PRESS
-                                                    | EventMask::BUTTON_RELEASE
-                                                    | EventMask::POINTER_MOTION,
-                                            )
-                                            .ok()
-                                            .flatten();
+                                                &mut kbd_grab,
+                                                &mut ptr_grab,
+                                                &mut last_grab_retry,
+                                            );
                                         }
                                     }
                                 }
@@ -2306,7 +2560,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 let menu_items: Vec<MenuItem> = app
                                     .actions
                                     .iter()
-                                    .map(|a| MenuItem::action(&a.id, &a.label))
+                                    .map(|a| {
+                                        MenuItem::action(&a.id, i18n::tr_dyn(&a.label).into_owned())
+                                    })
                                     .collect();
                                 kbd_grab.take();
                                 ptr_grab.take();
@@ -2353,7 +2609,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     }
                                 }
                                 if !closed && app.visible && app.owns_input() {
-                                    acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                    acquire_focus_and_grabs(
+                                        &conn,
+                                        win,
+                                        &mut kbd_grab,
+                                        &mut ptr_grab,
+                                        &mut last_grab_retry,
+                                    );
                                 }
                             } else if left_btn {
                                 app.press = Some(PressArm { hit, key: app.selected_key() });
@@ -2371,8 +2633,52 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 .and_then(|h| h.searches.get(ridx).cloned());
                             if let Some(q_str) = s {
                                 if right_btn {
-                                    app.link.send_forget(&q_str);
-                                    app.home_id = app.link.send_home(&app.cfg);
+                                    let menu_items = vec![MenuItem::action(
+                                        "forget",
+                                        i18n::tr("Remove from history"),
+                                    )];
+                                    kbd_grab.take();
+                                    ptr_grab.take();
+                                    let pill_vis = app.pill_mapped;
+                                    let mut on_expose = || {
+                                        let _ = surface.present(&conn, win, gc, depth);
+                                        if pill_vis {
+                                            let _ = pill_surface
+                                                .present(&conn, pill_win, pill_gc, depth);
+                                        }
+                                        let _ = conn.flush();
+                                    };
+                                    let picked = if let Some(ref mut eng) = text_engine {
+                                        show_context_menu_with_expose(
+                                            &conn,
+                                            screen_num,
+                                            eng,
+                                            &mut icons,
+                                            &menu_items,
+                                            bp.root_x as i32,
+                                            bp.root_y as i32,
+                                            app.scale,
+                                            None,
+                                            app.light_override,
+                                            Some(&mut on_expose),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if picked.as_deref() == Some("forget") {
+                                        app.link.send_forget(&q_str);
+                                        app.home_id = app.link.send_home(&app.cfg);
+                                    }
+                                    if app.visible && app.owns_input() {
+                                        acquire_focus_and_grabs(
+                                            &conn,
+                                            win,
+                                            &mut kbd_grab,
+                                            &mut ptr_grab,
+                                            &mut last_grab_retry,
+                                        );
+                                        need_repaint = true;
+                                    }
                                 } else if left_btn {
                                     app.query = q_str;
                                     app.cur = app.query.chars().count();
@@ -2384,21 +2690,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                             }
                         }
                         HitKind::Box if left_btn => {
-                            let now = Instant::now();
-                            let is_multi = app
-                                .last_box_click
-                                .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(400))
-                                .unwrap_or(false);
-                            app.last_box_click = Some(now);
-                            if is_multi && !app.query.is_empty() {
-                                app.anchor = Some(0);
-                                app.cur = app.query_char_len();
-                                app.dragging_box = false;
-                                app.pane_focus = false;
-                                app.blink = true;
-                                app.last_blink = now;
-                                need_repaint = true;
-                            } else if let Some(ref mut eng) = text_engine {
+                            let shift = (u16::from(bp.state) & 0x0001) != 0;
+                            if let Some(ref mut eng) = text_engine {
                                 let idx = box_char_index_at(
                                     eng,
                                     &app.query,
@@ -2409,12 +2702,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     app.mode,
                                     app.ui_style(),
                                 );
-                                app.cur = idx;
-                                app.anchor = Some(idx);
-                                app.dragging_box = true;
-                                app.pane_focus = false;
-                                app.blink = true;
-                                app.last_blink = now;
+                                app.handle_box_mouse_press(idx, lx, shift, Instant::now());
                                 need_repaint = true;
                             }
                         }
@@ -2711,7 +2999,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 match verb.as_str() {
                     "PING" => Some("PONG".into()),
                     "STATS" => {
-                        if app.theme_cache.refresh() && app.visible {
+                        if app.refresh_theme_state() && app.visible {
                             let layout_changed = app.choose_layout_and_place();
                             if layout_changed {
                                 app.relayout(app.selected_key().as_deref());
@@ -2738,7 +3026,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 None,
                                 None,
                             ) {
-                                acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                acquire_focus_and_grabs(
+                                    &conn,
+                                    win,
+                                    &mut kbd_grab,
+                                    &mut ptr_grab,
+                                    &mut last_grab_retry,
+                                );
                             }
                         }
                         Some("OK".into())
@@ -2761,7 +3055,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                             None,
                             Some(rect),
                         ) {
-                            acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                            acquire_focus_and_grabs(
+                                &conn,
+                                win,
+                                &mut kbd_grab,
+                                &mut ptr_grab,
+                                &mut last_grab_retry,
+                            );
                         }
                         Some("OK".into())
                     }
@@ -2793,7 +3093,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 Some(rest),
                                 None,
                             ) {
-                                acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                acquire_focus_and_grabs(
+                                    &conn,
+                                    win,
+                                    &mut kbd_grab,
+                                    &mut ptr_grab,
+                                    &mut last_grab_retry,
+                                );
                             }
                         }
                         Some("OK".into())
@@ -2831,7 +3137,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                     None,
                                     None,
                                 ) {
-                                    acquire_focus_and_grabs(&conn, win, &mut kbd_grab, &mut ptr_grab);
+                                    acquire_focus_and_grabs(
+                                        &conn,
+                                        win,
+                                        &mut kbd_grab,
+                                        &mut ptr_grab,
+                                        &mut last_grab_retry,
+                                    );
                                 }
                             }
                         }
@@ -2870,7 +3182,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         }
                         app.pill_rect = None;
                         pill_surface.release(&conn);
-                        app.theme_cache.refresh();
+                        app.refresh_theme_state();
                         app.box_state = Some(BoxState { rect, edge, monitor: mon });
                         app.query.clear();
                         app.cur = 0;
@@ -3000,7 +3312,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     "SHOT" if app.test_mode && !rest.is_empty() => {
                         // Ensure latest async replies & theme are rendered before saving PNG
                         app.process_search_replies();
-                        if app.theme_cache.refresh() && app.visible {
+                        if app.refresh_theme_state() && app.visible {
                             let layout_changed = app.choose_layout_and_place();
                             if layout_changed {
                                 app.relayout(app.selected_key().as_deref());
@@ -3067,8 +3379,31 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             break;
         }
 
-        // 4. Live reload theme.json / ui_style + blink caret while visible (0 wakeups when hidden!)
-        if app.visible && app.theme_cache.refresh() {
+        // 4. Live reload theme.json / locale.json / ui_style + blink caret while visible (0 wakeups when hidden!)
+        if let Some(ref mut w) = live_watcher {
+            if !app.visible {
+                let _ = w.drain_changes();
+            } else if !w.drain_changes().is_empty() && app.refresh_theme_state() {
+                let old_geom = (app.win_x, app.win_y, app.w, app.h, app.box_top);
+                let layout_changed = app.choose_layout_and_place();
+                if layout_changed {
+                    app.relayout(app.selected_key().as_deref());
+                }
+                if old_geom != (app.win_x, app.win_y, app.w, app.h, app.box_top) {
+                    need_resize_win = true;
+                } else {
+                    apply_window_shape(
+                        &conn,
+                        win,
+                        app.phys_w() as i32,
+                        app.phys_h() as i32,
+                        app.window_shape_radius_px(),
+                    );
+                }
+                need_repaint = true;
+            }
+        }
+        if app.visible && app.refresh_theme_state() {
             let old_geom = (app.win_x, app.win_y, app.w, app.h, app.box_top);
             let layout_changed = app.choose_layout_and_place();
             if layout_changed {
@@ -3087,6 +3422,17 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             }
             need_repaint = true;
         }
+        if needs_grab_retry(
+            app.visible,
+            app.owns_input(),
+            kbd_grab.is_some(),
+            ptr_grab.is_some(),
+        ) && last_grab_retry.elapsed() >= Duration::from_millis(GRAB_RETRY_MS)
+        {
+            last_grab_retry = Instant::now();
+            try_acquire_grabs_once(&conn, win, &mut kbd_grab, &mut ptr_grab);
+        }
+
         if app.visible && app.owns_input() && app.last_blink.elapsed() >= Duration::from_millis(530)
         {
             app.blink = !app.blink;
@@ -3162,16 +3508,29 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 revents: 0,
             });
         }
-        let timeout_ms: libc::c_int = if app.link.has_pending_local() {
-            0
-        } else if app.visible && app.owns_input() {
-            let rem = Duration::from_millis(530).saturating_sub(app.last_blink.elapsed());
-            rem.as_millis().clamp(15, 530) as libc::c_int
-        } else if app.visible {
-            500
-        } else {
-            -1
-        };
+        if app.visible {
+            if let Some(ref w) = live_watcher {
+                pfds.push(libc::pollfd {
+                    fd: w.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        let grabs_missing = needs_grab_retry(
+            app.visible,
+            app.owns_input(),
+            kbd_grab.is_some(),
+            ptr_grab.is_some(),
+        );
+        let timeout_ms = compute_poll_timeout_ms(
+            app.link.has_pending_local(),
+            app.visible,
+            app.owns_input(),
+            grabs_missing,
+            last_grab_retry.elapsed(),
+            app.last_blink.elapsed(),
+        );
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
@@ -3190,6 +3549,38 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
     );
     cursors.release(&conn);
     0
+}
+
+fn needs_grab_retry(
+    visible: bool,
+    owns_input: bool,
+    has_kbd_grab: bool,
+    has_ptr_grab: bool,
+) -> bool {
+    visible && owns_input && (!has_kbd_grab || !has_ptr_grab)
+}
+
+fn compute_poll_timeout_ms(
+    has_pending_local: bool,
+    visible: bool,
+    owns_input: bool,
+    grabs_missing: bool,
+    since_grab_retry: Duration,
+    since_blink: Duration,
+) -> libc::c_int {
+    if has_pending_local {
+        0
+    } else if grabs_missing {
+        let rem = Duration::from_millis(GRAB_RETRY_MS).saturating_sub(since_grab_retry);
+        rem.as_millis().clamp(5, GRAB_RETRY_MS as u128) as libc::c_int
+    } else if visible && owns_input {
+        let rem = Duration::from_millis(530).saturating_sub(since_blink);
+        rem.as_millis().clamp(15, 530) as libc::c_int
+    } else if visible {
+        500
+    } else {
+        -1
+    }
 }
 
 fn run_hooks(args: &[String]) -> i32 {
@@ -3233,10 +3624,12 @@ fn run_hooks(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -3578,5 +3971,144 @@ mod tests {
         assert!(!app.pill_contains_root(107, 2078));
         assert!(!app.pill_contains_root(108 + 592, 2078));
         assert!(!app.pill_contains_root(108, 2078 + 68));
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = nfua_common_rs::i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_search_ui_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(i18n::tr("Type here to search"), "Введіть текст для пошуку");
+        assert_eq!(i18n::tr("Best match"), "Найкращий збіг");
+        assert_eq!(i18n::tr("Search the web"), "Шукати в інтернеті");
+        assert_eq!(i18n::tr("More"), "Більше");
+        assert_eq!(i18n::tr("Clear search history"), "Очистити історію пошуку");
+        let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
+    fn test_grab_retry_and_poll_timeout_keep_zero_wakeups_when_hidden() {
+        assert!(!needs_grab_retry(false, true, false, false));
+        assert!(!needs_grab_retry(true, false, false, false));
+        assert!(!needs_grab_retry(true, true, true, true));
+        assert!(needs_grab_retry(true, true, false, true));
+        assert!(needs_grab_retry(true, true, true, false));
+        assert!(needs_grab_retry(true, true, false, false));
+
+        // Hidden: poll blocks indefinitely (-1).
+        assert_eq!(
+            compute_poll_timeout_ms(false, false, true, false, Duration::ZERO, Duration::ZERO),
+            -1
+        );
+        // Visible + missing grab: short bounded 15 ms retry window (5..=15 ms).
+        let t = compute_poll_timeout_ms(
+            false,
+            true,
+            true,
+            true,
+            Duration::from_millis(5),
+            Duration::ZERO,
+        );
+        assert!((5..=15).contains(&t), "expected 5..=15 ms retry timeout, got {t}");
+        // Visible + both grabs held: normal caret blink cadence (15..=530 ms).
+        assert_eq!(
+            compute_poll_timeout_ms(false, true, true, false, Duration::ZERO, Duration::ZERO),
+            530
+        );
+    }
+
+    #[test]
+    fn test_files_tab_reset_on_hide_and_fresh_install_recent_selection() {
+        // 1. TABS includes ("files", "Files") so clicking "Other files" header switches tab cleanly.
+        assert!(
+            TABS.iter().any(|&(c, l)| c == "files" && l == "Files"),
+            "TABS must include (\"files\", \"Files\")"
+        );
+
+        // 2. Fresh-install Home with empty Top apps + non-empty Recent selects the first Recent item (not -1)!
+        let mut app = FlyoutApp::new(3840, 2160, 2.0, true, true);
+        app.home = Some(HomeResponse {
+            apps: Vec::new(),
+            recent: vec![SearchItem {
+                item_type: "file".into(),
+                key: "file:/tmp/notes.txt".into(),
+                name: "notes.txt".into(),
+                path: "/tmp/notes.txt".into(),
+                ..Default::default()
+            }],
+            searches: vec!["calc".into()],
+        });
+        app.relayout(None);
+        assert!(app.sel >= 0, "fresh install with Recent items must select first Recent item");
+        assert_eq!(
+            app.selected_item().map(|i| i.key),
+            Some("file:/tmp/notes.txt".to_string())
+        );
+
+        // 3. reset_on_hide() clears stale query, cursor, selection, results, and rows!
+        app.query = "stale query".into();
+        app.cur = 11;
+        app.anchor = Some(0);
+        app.cat = 2;
+        app.res = Some(SearchResponse::default());
+        app.reset_on_hide();
+        assert!(app.query.is_empty());
+        assert_eq!(app.cur, 0);
+        assert_eq!(app.anchor, None);
+        assert!(app.res.is_none());
+        assert!(app.rows.is_empty());
+        assert_eq!(app.sel, -1);
+        assert_eq!(app.cat, 0);
+    }
+
+    #[test]
+    fn test_box_mouse_click_double_word_triple_all_and_shift_extend() {
+        let mut app = FlyoutApp::new(3840, 2160, 2.0, true, true);
+        app.query = "привіт world_42 test".into();
+        let t0 = Instant::now();
+
+        // 1x click inside "world_42" (char index 9 -> 'r') places caret and arms drag
+        app.handle_box_mouse_press(9, 100, false, t0);
+        assert_eq!(app.cur, 9);
+        assert_eq!(app.sel_range(), None);
+        assert!(app.dragging_box);
+
+        // 2x click within 400ms selects the word "world_42" (chars 7..15)
+        app.handle_box_mouse_press(9, 101, false, t0 + Duration::from_millis(120));
+        assert_eq!(app.sel_range(), Some((7, 15)));
+        assert!(!app.dragging_box);
+
+        // 3x click within 400ms selects all (chars 0..20)
+        app.handle_box_mouse_press(9, 101, false, t0 + Duration::from_millis(240));
+        assert_eq!(app.sel_range(), Some((0, 20)));
+        assert!(!app.dragging_box);
+
+        // 1x click after timeout inside Ukrainian word "привіт" (char 2)
+        let t1 = t0 + Duration::from_millis(900);
+        app.handle_box_mouse_press(2, 30, false, t1);
+        assert_eq!(app.cur, 2);
+        assert_eq!(app.sel_range(), None);
+
+        // 2x click selects Ukrainian word "привіт" (chars 0..6)
+        app.handle_box_mouse_press(2, 30, false, t1 + Duration::from_millis(100));
+        assert_eq!(app.sel_range(), Some((0, 6)));
+
+        // Single click at char 3, then Shift+click at char 12 extends selection 3..12
+        let t2 = t1 + Duration::from_millis(900);
+        app.handle_box_mouse_press(3, 40, false, t2);
+        app.anchor = None; // simulate release without drag
+        app.handle_box_mouse_press(12, 120, true, t2 + Duration::from_millis(100));
+        assert_eq!(app.sel_range(), Some((3, 12)));
+        assert_eq!(app.cur, 12);
+
+        // Shift+click backward to char 1 keeps anchor at 3 -> selection 1..3
+        app.handle_box_mouse_press(1, 10, true, t2 + Duration::from_millis(200));
+        assert_eq!(app.sel_range(), Some((1, 3)));
+        assert_eq!(app.cur, 1);
     }
 }

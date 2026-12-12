@@ -1,0 +1,18 @@
+# Opt-in: give the logged-in user access to mouse event nodes only, so
+# nfua-latency-probe can read kernel µs timestamps without root.
+#
+# uaccess is an ACL for the active seat session with read AND write access to
+# the matched node. On a pointer node that lets the user read pointer motion
+# and buttons, grab the pointer (EVIOCGRAB) or inject pointer events. It never
+# reaches a keyboard: a node is matched only when
+#   * udev classifies it as a mouse (ID_INPUT_MOUSE=1),
+#   * its input device really reports relative X and Y motion (the low nibble
+#     of capabilities/rel has REL_X and REL_Y set: 3, 7, b or f), and
+#   * it reports no keys at all (ID_INPUT_KEY) and is no keyboard
+#     (ID_INPUT_KEYBOARD). A combined mouse+keyboard node has ID_INPUT_KEY and
+#     is excluded; a receiver's keyboard interface is a node of its own.
+# The ACL is applied before 73-seat-late.rules.
+#
+# Install: /usr/lib/udev/rules.d/71-nfua-pointer-uaccess.rules, then
+#   udevadm control --reload && udevadm trigger --subsystem-match=input
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ENV{ID_INPUT_KEY}!="1", ENV{ID_INPUT_KEYBOARD}!="1", ATTRS{capabilities/rel}=="*[37bf]", TAG+="uaccess"

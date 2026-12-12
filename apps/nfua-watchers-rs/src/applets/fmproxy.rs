@@ -27,13 +27,12 @@ use std::env;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -224,6 +223,75 @@ impl ProxyMetrics {
     }
 }
 
+const MAX_FM1_OPEN_URIS: usize = 8;
+const MAX_FM1_PROPS_URIS: usize = 32;
+
+fn is_single_normal_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
+/// Detect whether a D-Bus sender belongs to a sandboxed application (Flatpak / Snap / AppArmor
+/// confinement) or cannot be resolved to a live host PID (fail-closed).
+fn is_pid_sandboxed(pid: u32, proc_root: &Path) -> bool {
+    let pdir = proc_root.join(pid.to_string());
+    if !pdir.exists() {
+        return true;
+    }
+    // Flatpak mounts `/.flatpak-info` inside the container's mount namespace.
+    if pdir.join("root").join(".flatpak-info").exists() {
+        return true;
+    }
+    if let Ok(cgroup) = std::fs::read_to_string(pdir.join("cgroup")) {
+        if cgroup.contains("app-flatpak-") || cgroup.contains("snap.") {
+            return true;
+        }
+    }
+    if let Ok(attr) = std::fs::read_to_string(pdir.join("attr/current")) {
+        let trimmed = attr.trim();
+        if trimmed.starts_with("snap.") || trimmed.contains("flatpak") {
+            return true;
+        }
+    }
+    false
+}
+
+fn sender_pid(bus: &Connection, hdr: &zbus::message::Header<'_>) -> Option<u32> {
+    let sender = hdr.sender()?.as_str();
+    bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetConnectionUnixProcessID",
+        &(sender,),
+    )
+    .ok()?
+    .body()
+    .deserialize()
+    .ok()
+}
+
+fn require_unsandboxed_caller(
+    bus: &Connection,
+    hdr: &zbus::message::Header<'_>,
+    method: &str,
+) -> zbus::fdo::Result<()> {
+    match sender_pid(bus, hdr) {
+        Some(pid) if !is_pid_sandboxed(pid, Path::new("/proc")) => Ok(()),
+        other => {
+            log_line(&format!(
+                "refused {method} from sandboxed or unresolved caller ({other:?})"
+            ));
+            Err(zbus::fdo::Error::AccessDenied(format!(
+                "{method} is not permitted from sandboxed applications"
+            )))
+        }
+    }
+}
+
 struct FileManager1 {
     metrics: Arc<ProxyMetrics>,
 }
@@ -231,11 +299,16 @@ struct FileManager1 {
 #[interface(name = "org.freedesktop.FileManager1")]
 impl FileManager1 {
     fn show_folders(&self, uris: Vec<String>, _startup_id: String) {
-        for u in uris {
+        for u in uris.into_iter().take(MAX_FM1_OPEN_URIS) {
             if u.starts_with("trash:") {
                 send_to_explorer("OPEN\ttrash:\n");
             } else if let Some(p) = local_path_from_uri(&u) {
-                send_to_explorer(&format!("OPEN\t{}\n", clean_wire_field(&p)));
+                if Path::new(&p).is_dir() {
+                    send_to_explorer(&format!("OPEN\t{}\n", clean_wire_field(&p)));
+                } else {
+                    // Never open non-directory targets (e.g. archives) as folders; select instead.
+                    send_to_explorer(&format!("OPEN\tselect:{}\n", clean_wire_field(&p)));
+                }
             }
         }
         self.metrics.record("ShowFolders", true);
@@ -243,7 +316,7 @@ impl FileManager1 {
 
     fn show_items(&self, uris: Vec<String>, _startup_id: String) {
         let mut seen_dirs: HashSet<String> = HashSet::new();
-        for u in uris {
+        for u in uris.into_iter().take(MAX_FM1_OPEN_URIS) {
             if let Some(p) = local_path_from_uri(&u) {
                 let parent = Path::new(&p)
                     .parent()
@@ -260,6 +333,7 @@ impl FileManager1 {
     fn show_item_properties(&self, uris: Vec<String>, _startup_id: String) {
         let paths: Vec<String> = uris
             .iter()
+            .take(MAX_FM1_PROPS_URIS)
             .filter_map(|u| local_path_from_uri(u))
             .map(|p| clean_wire_field(&p))
             .collect();
@@ -313,7 +387,13 @@ impl XfceFileManager {
         filename: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        if !filename.is_empty() && !is_single_normal_filename(&filename) {
+            log_line("refused DisplayFolderAndSelect with non-normal filename");
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "filename must be a single path component".into(),
+            ));
+        }
         let handled = if let Some(p) = local_path_from_uri(&uri) {
             if Path::new(&p).is_dir() {
                 if filename.is_empty() {
@@ -339,6 +419,7 @@ impl XfceFileManager {
             );
         }
         self.metrics.record("DisplayFolderAndSelect", handled);
+        Ok(())
     }
 
     fn display_file_properties(&self, uri: String, display: String, startup_id: String) {
@@ -358,25 +439,32 @@ impl XfceFileManager {
         self.metrics.record("DisplayFileProperties", handled);
     }
 
-    fn launch(&self, uri: String, display: String, startup_id: String) {
-        forward_thunar(&self.fwd_bus, "Launch", &(uri, display, startup_id));
-        self.metrics.record("Launch", false);
+    fn launch(
+        &self,
+        _uri: String,
+        _display: String,
+        _startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        log_line("refused Launch over org.xfce.FileManager proxy");
+        self.metrics.record("Launch", true);
+        Err(zbus::fdo::Error::AccessDenied(
+            "Launch forwarding is disabled for security".into(),
+        ))
     }
 
     fn execute(
         &self,
-        working_directory: String,
-        filename: String,
-        files: Vec<String>,
-        display: String,
-        startup_id: String,
-    ) {
-        forward_thunar(
-            &self.fwd_bus,
-            "Execute",
-            &(working_directory, filename, files, display, startup_id),
-        );
-        self.metrics.record("Execute", false);
+        _working_directory: String,
+        _filename: String,
+        _files: Vec<String>,
+        _display: String,
+        _startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        log_line("refused Execute over org.xfce.FileManager proxy");
+        self.metrics.record("Execute", true);
+        Err(zbus::fdo::Error::AccessDenied(
+            "Execute forwarding is disabled for security".into(),
+        ))
     }
 
     fn display_preferences_dialog(&self, display: String, startup_id: String) {
@@ -390,12 +478,14 @@ impl XfceFileManager {
 
     fn copy_to(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         working_directory: String,
         source_filenames: Vec<String>,
         target_filenames: Vec<String>,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "CopyTo")?;
         forward_thunar(
             &self.fwd_bus,
             "CopyTo",
@@ -408,16 +498,19 @@ impl XfceFileManager {
             ),
         );
         self.metrics.record("CopyTo", false);
+        Ok(())
     }
 
     fn copy_into(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         working_directory: String,
         source_filenames: Vec<String>,
         target_filename: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "CopyInto")?;
         forward_thunar(
             &self.fwd_bus,
             "CopyInto",
@@ -430,16 +523,19 @@ impl XfceFileManager {
             ),
         );
         self.metrics.record("CopyInto", false);
+        Ok(())
     }
 
     fn move_into(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         working_directory: String,
         source_filenames: Vec<String>,
         target_filename: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "MoveInto")?;
         forward_thunar(
             &self.fwd_bus,
             "MoveInto",
@@ -452,16 +548,19 @@ impl XfceFileManager {
             ),
         );
         self.metrics.record("MoveInto", false);
+        Ok(())
     }
 
     fn link_into(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         working_directory: String,
         source_filenames: Vec<String>,
         target_filename: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "LinkInto")?;
         forward_thunar(
             &self.fwd_bus,
             "LinkInto",
@@ -474,71 +573,84 @@ impl XfceFileManager {
             ),
         );
         self.metrics.record("LinkInto", false);
+        Ok(())
     }
 
     fn unlink_files(
         &self,
-        working_directory: String,
-        filenames: Vec<String>,
-        display: String,
-        startup_id: String,
-    ) {
-        forward_thunar(
-            &self.fwd_bus,
-            "UnlinkFiles",
-            &(working_directory, filenames, display, startup_id),
-        );
-        self.metrics.record("UnlinkFiles", false);
+        _working_directory: String,
+        _filenames: Vec<String>,
+        _display: String,
+        _startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        log_line("refused UnlinkFiles over org.xfce.FileManager proxy");
+        self.metrics.record("UnlinkFiles", true);
+        Err(zbus::fdo::Error::AccessDenied(
+            "UnlinkFiles forwarding is disabled for security".into(),
+        ))
     }
 
     fn launch_files(
         &self,
-        working_directory: String,
-        filenames: Vec<String>,
-        display: String,
-        startup_id: String,
-    ) {
-        forward_thunar(
-            &self.fwd_bus,
-            "LaunchFiles",
-            &(working_directory, filenames, display, startup_id),
-        );
-        self.metrics.record("LaunchFiles", false);
+        _working_directory: String,
+        _filenames: Vec<String>,
+        _display: String,
+        _startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        log_line("refused LaunchFiles over org.xfce.FileManager proxy");
+        self.metrics.record("LaunchFiles", true);
+        Err(zbus::fdo::Error::AccessDenied(
+            "LaunchFiles forwarding is disabled for security".into(),
+        ))
     }
 
-    fn rename_file(&self, filename: String, display: String, startup_id: String) {
+    fn rename_file(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        filename: String,
+        display: String,
+        startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "RenameFile")?;
         forward_thunar(&self.fwd_bus, "RenameFile", &(filename, display, startup_id));
         self.metrics.record("RenameFile", false);
+        Ok(())
     }
 
     fn create_file(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         parent_directory: String,
         content_type: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "CreateFile")?;
         forward_thunar(
             &self.fwd_bus,
             "CreateFile",
             &(parent_directory, content_type, display, startup_id),
         );
         self.metrics.record("CreateFile", false);
+        Ok(())
     }
 
     fn create_file_from_template(
         &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         parent_directory: String,
         template_uri: String,
         display: String,
         startup_id: String,
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "CreateFileFromTemplate")?;
         forward_thunar(
             &self.fwd_bus,
             "CreateFileFromTemplate",
             &(parent_directory, template_uri, display, startup_id),
         );
         self.metrics.record("CreateFileFromTemplate", false);
+        Ok(())
     }
 }
 
@@ -554,7 +666,13 @@ impl XfceTrash {
         self.metrics.record("DisplayTrash", ok);
     }
 
-    fn empty_trash(&self, display: String, startup_id: String) {
+    fn empty_trash(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        display: String,
+        startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "EmptyTrash")?;
         forward_thunar_iface(
             &self.fwd_bus,
             TRASH_IFACE,
@@ -562,9 +680,17 @@ impl XfceTrash {
             &(display, startup_id),
         );
         self.metrics.record("EmptyTrash", false);
+        Ok(())
     }
 
-    fn move_to_trash(&self, filenames: Vec<String>, display: String, startup_id: String) {
+    fn move_to_trash(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        filenames: Vec<String>,
+        display: String,
+        startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        require_unsandboxed_caller(&self.fwd_bus, &hdr, "MoveToTrash")?;
         forward_thunar_iface(
             &self.fwd_bus,
             TRASH_IFACE,
@@ -572,6 +698,7 @@ impl XfceTrash {
             &(filenames, display, startup_id),
         );
         self.metrics.record("MoveToTrash", false);
+        Ok(())
     }
 
     fn query_trash(&self) -> bool {
@@ -663,9 +790,51 @@ fn session_state_is_closing(bus: &Connection, session_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn spawn_session_bus_monitors(conn: Connection, metrics: Arc<ProxyMetrics>) {
-    // 1. Forward org.xfce.Trash.TrashChanged from org.xfce.Thunar + detect NameLost to another fmproxy
-    let sub_conn = conn.clone();
+fn spawn_name_lost_monitor(conn: Connection, watched_name: &'static str) {
+    let rules = vec![signal_rule(
+        Some("org.freedesktop.DBus"),
+        "org.freedesktop.DBus",
+        "NameLost",
+        None,
+        None,
+    )];
+    let Some(signals) = spawn_signal_fanin(&conn, rules, "nfua-fmproxy-fm1") else {
+        log_line("FM1 NameLost signal subscription failed");
+        return;
+    };
+    thread::spawn(move || {
+        for msg in signals {
+            let hdr = msg.header();
+            let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+            let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+            if iface == "org.freedesktop.DBus" && member == "NameLost" {
+                if let Ok(lost_name) = msg.body().deserialize::<String>() {
+                    if lost_name == watched_name {
+                        if let Some(pid) = owner_pid_on(&conn, &lost_name) {
+                            if is_other_fmproxy(pid) {
+                                log_line(&format!(
+                                    "{lost_name} taken by another fmproxy (pid {pid}); exiting"
+                                ));
+                                SignalPipe::trigger_quit();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_session_bus_monitors(
+    fm1_conn: Connection,
+    xfce_conn: Connection,
+    metrics: Arc<ProxyMetrics>,
+) {
+    spawn_name_lost_monitor(fm1_conn, FM1_NAME);
+
+    // Forward org.xfce.Trash.TrashChanged from org.xfce.Thunar + detect NameLost on xfce_conn.
+    let sub_conn = xfce_conn;
     // Only these two signals: a bare `type='signal'` rule would wake the proxy for every
     // broadcast on the session bus (media players, notifications, settings daemons, ...).
     let rules = vec![
@@ -726,7 +895,7 @@ fn spawn_session_bus_monitors(conn: Connection, metrics: Arc<ProxyMetrics>) {
 fn spawn_logind_session_watcher() {
     let login_bus_env = env::var("NFUA_EXPLORER_FMPROXY_LOGIN_BUS").ok();
     let lbus = if login_bus_env.as_deref() == Some("session") {
-        Connection::session().ok()
+        crate::session_bus().ok()
     } else if in_hidden_test() {
         None
     } else {
@@ -827,7 +996,7 @@ fn run_daemon() -> i32 {
         }
     };
 
-    let fwd_bus = match Connection::session() {
+    let fwd_bus = match crate::session_bus() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{APP}: session bus unavailable: {e}");
@@ -840,9 +1009,10 @@ fn run_daemon() -> i32 {
         ..Default::default()
     });
 
-    let conn = match ConnBuilder::session()
+    // Isolate org.freedesktop.FileManager1 on its own dedicated bus connection so Flatpak
+    // sandboxes granted --talk-name=org.freedesktop.FileManager1 cannot reach /org/xfce/FileManager.
+    let fm1_conn = match crate::session_bus_builder()
         .and_then(|b| b.name(FM1_NAME))
-        .and_then(|b| b.name(XFCE_NAME))
         .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
             b.serve_at(
@@ -852,6 +1022,18 @@ fn run_daemon() -> i32 {
                 },
             )
         })
+        .and_then(|b| b.build())
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{APP}: FileManager1 D-Bus registration failed: {e}");
+            return 1;
+        }
+    };
+
+    let xfce_conn = match crate::session_bus_builder()
+        .and_then(|b| b.name(XFCE_NAME))
+        .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
             b.serve_at(
                 XFCE_PATH,
@@ -874,14 +1056,17 @@ fn run_daemon() -> i32 {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{APP}: D-Bus registration failed: {e}");
+            eprintln!("{APP}: Xfce FileManager D-Bus registration failed: {e}");
+            drop(fm1_conn);
             return 1;
         }
     };
 
-    log_line(&format!("owns {FM1_NAME} and {XFCE_NAME}"));
+    log_line(&format!(
+        "owns {FM1_NAME} and {XFCE_NAME} on separate D-Bus connections"
+    ));
 
-    spawn_session_bus_monitors(conn.clone(), Arc::clone(&metrics));
+    spawn_session_bus_monitors(fm1_conn.clone(), xfce_conn.clone(), Arc::clone(&metrics));
     spawn_logind_session_watcher();
 
     let sock_path = control_socket_path();
@@ -942,13 +1127,15 @@ fn run_daemon() -> i32 {
     }
 
     drop(server);
-    drop(conn);
+    drop(xfce_conn);
+    drop(fm1_conn);
     log_line("stopped");
     0
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -1023,5 +1210,45 @@ mod tests {
         assert_eq!(clean_wire_field(&p), "/tmp/a OPEN /etc");
         assert_eq!(local_path_from_uri("trash:///"), None);
         assert_eq!(local_path_from_uri("sftp://host/x"), None);
+    }
+
+    #[test]
+    fn test_single_normal_filename_validation() {
+        assert!(is_single_normal_filename("readme.txt"));
+        assert!(is_single_normal_filename("hello world.zip"));
+        assert!(!is_single_normal_filename(""));
+        assert!(!is_single_normal_filename("."));
+        assert!(!is_single_normal_filename(".."));
+        assert!(!is_single_normal_filename("../etc/passwd"));
+        assert!(!is_single_normal_filename("/etc/passwd"));
+        assert!(!is_single_normal_filename("sub/file.txt"));
+        assert!(!is_single_normal_filename("a\0b"));
+    }
+
+    #[test]
+    fn test_sandbox_detection_flatpak_and_missing_pid() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-fmproxy-sb-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // Non-existent PID fails closed as sandboxed
+        assert!(is_pid_sandboxed(999999, &tmp));
+        // Normal PID dir with clean cgroup is unsandboxed
+        let clean = tmp.join("100");
+        std::fs::create_dir_all(clean.join("root")).unwrap();
+        std::fs::write(clean.join("cgroup"), "0::/user.slice/app.scope\n").unwrap();
+        assert!(!is_pid_sandboxed(100, &tmp));
+        // Flatpak PID dir with /.flatpak-info is sandboxed
+        let fp = tmp.join("200");
+        std::fs::create_dir_all(fp.join("root")).unwrap();
+        std::fs::write(fp.join("root/.flatpak-info"), "[Application]\n").unwrap();
+        assert!(is_pid_sandboxed(200, &tmp));
+        // Snap cgroup is sandboxed
+        let sn = tmp.join("300");
+        std::fs::create_dir_all(sn.join("root")).unwrap();
+        std::fs::write(sn.join("cgroup"), "0::/user.slice/snap.foo.bar.scope\n").unwrap();
+        assert!(is_pid_sandboxed(300, &tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

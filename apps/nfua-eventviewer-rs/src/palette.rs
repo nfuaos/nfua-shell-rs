@@ -2,6 +2,9 @@
 //! color palette for Event Viewer, backed by `nfua_common_rs::modern_ui::ModernTokens`.
 
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
+#[cfg(test)]
+use nfua_common_rs::modern_ui::ModernPaletteId;
+use nfua_common_rs::theme::UiStyle;
 
 pub type Rgb = (u8, u8, u8);
 
@@ -18,10 +21,12 @@ pub const CLOSE_HOVER_RED: Rgb = (0xe8, 0x11, 0x23);
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub tok: ModernTokens,
+    pub rounded: bool,
     pub nav: Rgb,
     pub bg: Rgb,
     pub chrome: Rgb,
     pub panel: Rgb,
+    pub code_bg: Rgb,
     pub sel_inactive: Rgb,
     pub sel: Rgb,
     pub hover: Rgb,
@@ -64,20 +69,52 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn radius(&self, lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.rounded {
+            ModernTokens::radius_px(lpx, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+        Self::for_style(light, UiStyle::Modern, accent_hex)
+    }
+
+    pub fn for_style(light: bool, style: UiStyle, accent_hex: &str) -> Self {
+        Self::from_tokens(ModernTokens::from_mode_accent(light, accent_hex), style)
+    }
+
+    pub fn from_tokens(mut tok: ModernTokens, style: UiStyle) -> Self {
+        let light = tok.is_light;
+        let rounded = style.is_modern();
+        if !rounded {
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
+        }
         let accent = tok.accent;
         let on_accent = tok.accent_ink;
         let disabled = mix_rgb(tok.muted, tok.card, 0.36);
         let sel_inactive = mix_rgb(tok.card, accent, if light { 0.08 } else { 0.14 });
         let handle_hover = mix_rgb(tok.border_strong, tok.text, 0.25);
+        let code_bg = if light {
+            tok.card2
+        } else {
+            mix_rgb(tok.canvas, tok.card, 0.35)
+        };
 
         Self {
             tok,
+            rounded,
             nav: tok.sidebar,
             bg: tok.card,
             chrome: tok.canvas,
             panel: tok.card2,
+            code_bg,
             sel_inactive,
             sel: tok.accent_soft,
             hover: tok.hover,
@@ -212,7 +249,10 @@ mod tests {
 
     #[test]
     fn test_titanium_neon_and_light_tokens() {
-        let dark = Palette::for_mode(false, "#3898ff");
+        let dark = Palette::from_tokens(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#3898ff"),
+            UiStyle::Modern,
+        );
         assert!(!dark.tok.is_light);
         assert_eq!(dark.chrome, (0x06, 0x07, 0x09));
         assert_eq!(dark.nav, (0x0c, 0x0e, 0x13));
@@ -224,7 +264,10 @@ mod tests {
         assert_eq!(dark.text, (0xff, 0xff, 0xff));
         assert_eq!(dark.dim, (0x8f, 0x9b, 0xb0));
 
-        let light = Palette::for_mode(true, "#0078d7");
+        let light = Palette::from_tokens(
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
+            UiStyle::Modern,
+        );
         assert!(light.tok.is_light);
         assert_eq!(light.chrome, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.nav, (0xef, 0xf1, 0xf6));
@@ -277,7 +320,21 @@ mod tests {
                     let c = contrast(badge_fg, badge_bg);
                     assert!(c >= 4.5, "light={light} severity {lvl} badge: {c:.2}");
                 }
+                assert!(contrast(p.text, p.code_bg) >= 7.0, "light={light} code_bg contrast");
             }
         }
+    }
+
+    #[test]
+    fn test_corner_style_rounded_and_sharp() {
+        let rounded = Palette::for_style(false, UiStyle::Modern, "#3898ff");
+        let sharp = Palette::for_style(false, UiStyle::Classic, "#3898ff");
+        assert!(rounded.rounded);
+        assert!(!sharp.rounded);
+        assert!(rounded.radius(12, 400, 200, 2.0) > 0);
+        assert_eq!(sharp.radius(12, 400, 200, 2.0), 0);
+        assert_eq!(sharp.tok.r_card, 0);
+        assert_eq!(sharp.tok.r_pill, 0);
+        assert_eq!(sharp.tok.r_input, 0);
     }
 }

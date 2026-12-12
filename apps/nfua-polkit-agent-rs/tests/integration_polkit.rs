@@ -261,6 +261,8 @@ fn test_live_x11_xtest_preview_interactive_controls() {
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -378,6 +380,10 @@ fn test_live_x11_xtest_preview_interactive_controls() {
     assert_eq!(st_caps_off["caps_on"], false, "Second Caps Lock tap must clear Caps Lock warning");
 
     // 7. Click Approve in preview mode -> clears & zeroizes password, shows preview banner
+    // Wait for SUBMIT_ARM_DELAY (400ms) since window map so the arming guard permits submission.
+    if let Some(rem) = Duration::from_millis(450).checked_sub(t0.elapsed()) {
+        thread::sleep(rem);
+    }
     let (wx, wy) = find_client_window(&conn, root).map(|g| (g.1, g.2)).unwrap();
     let acx = wx + st_caps_off["rects"]["approve_btn"]["cx"].as_i64().unwrap() as i16;
     let acy = wy + st_caps_off["rects"]["approve_btn"]["cy"].as_i64().unwrap() as i16;
@@ -391,6 +397,28 @@ fn test_live_x11_xtest_preview_interactive_controls() {
             .contains("Preview mode"),
         "Preview Approve shows info banner"
     );
+
+    // 7b. HIGH-1: FocusOut drops input_focused and ignores typed keys until focus returns
+    let _ = conn.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+        root,
+        x11rb::CURRENT_TIME,
+    );
+    let _ = conn.flush();
+    thread::sleep(Duration::from_millis(60));
+    let st_unfocused = ask_state(&sock);
+    assert_eq!(st_unfocused["has_x_focus"], false);
+    assert_eq!(st_unfocused["input_focused"], false);
+    xtest_type_ascii(&conn, "abc");
+    assert_eq!(ask_state(&sock)["pass_len"], 0, "Unfocused dialog must ignore typed chars");
+    let _ = conn.set_input_focus(
+        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+        win,
+        x11rb::CURRENT_TIME,
+    );
+    let _ = conn.flush();
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(ask_state(&sock)["has_x_focus"], true);
 
     // 8. Press Escape -> exits cleanly with exit code 0
     xtest_tap_keysym(&conn, 0xff1b);
@@ -554,6 +582,8 @@ sys.exit(1)
             .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .env("NFUA_POLKIT_AGENT_SERVER", &sock)
             .env("NFUA_POLKIT_TEST", "1")
             .env("NFUA_POLKIT_USE_SESSION_BUS", "1")
@@ -641,6 +671,16 @@ sys.exit(1)
     );
     let _ = conn.flush();
     thread::sleep(Duration::from_millis(30));
+
+    // MED-2: Wait out 400 ms arming delay, verify empty Enter when hidden is refused, then test wrong/good password!
+    xtest_tap_keysym(&conn, 0xff0d); // too early (<400ms): ignored!
+    thread::sleep(Duration::from_millis(420));
+    xtest_tap_keysym(&conn, 0xff0d); // empty hidden password: refused locally!
+    let st_empty = ask_state(&sock);
+    assert!(
+        !st_empty["error_text"].as_str().unwrap_or("").is_empty(),
+        "Empty hidden password must be refused locally"
+    );
 
     // Type WRONG password + Enter -> stays open and shows PAM error!
     xtest_type_ascii(&conn, "wrongpw");
@@ -855,6 +895,8 @@ fn test_helper_unix_socket_protocol_end_to_end() {
             .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_LOCALE", "en")
+            .env("LANG", "C.UTF-8")
             .env("NFUA_POLKIT_AGENT_SERVER", &sock)
             .env("NFUA_POLKIT_TEST", "1")
             .env("NFUA_POLKIT_USE_SESSION_BUS", "1")
@@ -931,7 +973,7 @@ fn test_helper_unix_socket_protocol_end_to_end() {
         x11rb::CURRENT_TIME,
     );
     let _ = conn.flush();
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(420));
 
     xtest_type_ascii(&conn, "sockpw99");
     xtest_tap_keysym(&conn, 0xff0d);

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -15,7 +16,8 @@ use serde_json::{json, Value};
 
 use crate::classify::{self, ResolvedIdentity};
 use crate::icons;
-use crate::secret::SecretBuf;
+use crate::local_tr;
+use crate::secret::{wipe_slice, SecretBuf, ZeroizedString};
 
 pub const DIALOG_LOGICAL_W: i32 = 420;
 
@@ -48,23 +50,184 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Keep at most [`MAX_DETAIL_ROWS`] * 2 detail entries (lowest keys first, so the result does
-/// not depend on hash order) with keys and values cut to sane lengths.
-fn bound_details(details: HashMap<String, String>) -> HashMap<String, String> {
-    if details.len() <= MAX_DETAIL_ROWS * 2
-        && details
-            .iter()
-            .all(|(k, v)| k.len() <= 128 && v.len() <= MAX_TEXT_CHARS)
-    {
-        return details;
+/// True for Unicode directional/invisible formatting characters that can spoof text order.
+pub fn is_bidi_or_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Escape control, ANSI, and bidi/RLO characters visibly so hostile text cannot spoof layout or
+/// directionality. Returns `(sanitized, was_escaped)`.
+pub fn sanitize_display(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut escaped = false;
+    for ch in text.chars() {
+        if ch == '\n' {
+            out.push_str("\\n");
+            escaped = true;
+        } else if ch == '\r' {
+            out.push_str("\\r");
+            escaped = true;
+        } else if ch == '\t' {
+            out.push_str("\\t");
+            escaped = true;
+        } else if ch == '\0' {
+            out.push_str("\\0");
+            escaped = true;
+        } else if ch == '\x1b' {
+            out.push_str("\\x1b");
+            escaped = true;
+        } else if ch.is_control() {
+            let code = ch as u32;
+            if code <= 0xff {
+                out.push_str(&format!("\\x{code:02X}"));
+            } else {
+                out.push_str(&format!("\\u{{{:04X}}}", code));
+            }
+            escaped = true;
+        } else if is_bidi_or_format(ch) {
+            out.push_str(&format!("\\u{{{:04X}}}", ch as u32));
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
     }
+    (out, escaped)
+}
+
+/// Truncate `text` to fit `max_chars` using `<head> [N chars hidden] <tail>` so hidden content
+/// is always explicitly accounted for.
+pub fn truncate_with_hidden(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+    let max_marker_len = format!(" [{total} chars hidden] ").chars().count();
+    if max_chars <= max_marker_len + 2 {
+        return (truncate_chars(text, max_chars), true);
+    }
+    let avail = max_chars - max_marker_len;
+    let head_len = (avail * 2) / 3;
+    let tail_len = avail - head_len;
+    let hidden = total.saturating_sub(head_len + tail_len);
+    let head_end = text
+        .char_indices()
+        .nth(head_len)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let tail_start = text
+        .char_indices()
+        .nth(total.saturating_sub(tail_len))
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    (
+        format!("{} [{hidden} chars hidden] {}", &text[..head_end], &text[tail_start..]),
+        true,
+    )
+}
+
+/// Sanitize control/bidi characters and bound length with `<head> [N chars hidden] <tail>`.
+/// Returns `(display_text, was_shortened, was_escaped)`.
+pub fn sanitize_and_bound(text: &str, max_chars: usize) -> (String, bool, bool) {
+    let raw_chars = text.chars().count();
+    let raw_has_ctrl = text.chars().any(|c| c.is_control() || is_bidi_or_format(c));
+    if raw_chars > max_chars.saturating_mul(2).max(256) {
+        let keep_side = max_chars.max(64);
+        let head_end = text
+            .char_indices()
+            .nth(keep_side)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        let tail_start = text
+            .char_indices()
+            .nth(raw_chars.saturating_sub(keep_side))
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        let (head_san, head_esc) = sanitize_display(&text[..head_end]);
+        let (tail_san, tail_esc) = sanitize_display(&text[tail_start..]);
+        let omitted_mid = raw_chars.saturating_sub(keep_side * 2);
+        let head_san_chars = head_san.chars().count();
+        let tail_san_chars = tail_san.chars().count();
+        let max_marker_len = format!(" [{raw_chars} chars hidden] ").chars().count();
+        if max_chars <= max_marker_len + 2 {
+            return (
+                truncate_chars(&head_san, max_chars),
+                true,
+                raw_has_ctrl || head_esc || tail_esc,
+            );
+        }
+        let avail = max_chars - max_marker_len;
+        let keep_h = (avail * 2 / 3).min(head_san_chars);
+        let keep_t = (avail - keep_h).min(tail_san_chars);
+        let dropped_h = head_san_chars.saturating_sub(keep_h);
+        let dropped_t = tail_san_chars.saturating_sub(keep_t);
+        let total_hidden = omitted_mid + dropped_h + dropped_t;
+        let h_end = head_san
+            .char_indices()
+            .nth(keep_h)
+            .map(|(i, _)| i)
+            .unwrap_or(head_san.len());
+        let t_start = tail_san
+            .char_indices()
+            .nth(tail_san_chars.saturating_sub(keep_t))
+            .map(|(i, _)| i)
+            .unwrap_or(tail_san.len());
+        return (
+            format!(
+                "{} [{total_hidden} chars hidden] {}",
+                &head_san[..h_end],
+                &tail_san[t_start..]
+            ),
+            true,
+            raw_has_ctrl || head_esc || tail_esc,
+        );
+    }
+    let (san, esc) = sanitize_display(text);
+    let (bounded, short) = truncate_with_hidden(&san, max_chars);
+    (bounded, short, esc || raw_has_ctrl)
+}
+
+/// Keep at most [`MAX_DETAIL_ROWS`] * 2 detail entries (lowest keys first, so the result does
+/// not depend on hash order) with keys and values sanitized and bounded.
+fn bound_details(details: HashMap<String, String>) -> (HashMap<String, String>, bool) {
+    let mut flagged = details.len() > MAX_DETAIL_ROWS * 2;
     let mut entries: Vec<(String, String)> = details.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    let map = entries
         .into_iter()
         .take(MAX_DETAIL_ROWS * 2)
-        .map(|(k, v)| (truncate_chars(&k, 128), truncate_chars(&v, MAX_TEXT_CHARS)))
-        .collect()
+        .map(|(k, v)| {
+            let (ks, k_short, k_esc) = sanitize_and_bound(&k, 128);
+            let (vs, v_short, v_esc) = sanitize_and_bound(&v, MAX_TEXT_CHARS);
+            if k_short || k_esc || v_short || v_esc {
+                flagged = true;
+            }
+            (ks, vs)
+        })
+        .collect();
+    (map, flagged)
+}
+
+/// Card line for a command a root caller vouched for (see `classify::root_caller_vouches`).
+pub fn verified_command_line_label(cmd: &str) -> String {
+    format!("{} {cmd}", i18n::tr("Command:"))
+}
+
+/// Card line for a command taken from the request details, marked as not verified.
+pub fn command_line_label(cmd: &str) -> String {
+    format!(
+        "{} {cmd} ({})",
+        i18n::tr("Command:"),
+        i18n::tr("could not be verified")
+    )
 }
 
 /// Caret slot (0..=`max_visible`) inside a masked field showing at most `max_visible` dots for a
@@ -417,6 +580,7 @@ impl DialogLayout {
 pub struct DialogState {
     pub action_id: String,
     pub destructive: bool,
+    pub amber_warning: bool,
     pub demo: bool,
     pub app_badge: String,
     pub primary_msg: String,
@@ -435,9 +599,14 @@ pub struct DialogState {
     pub secret: SecretBuf,
     pub cursor_pos: usize,
     pub select_all: bool,
+    pub has_x_focus: bool,
+    pub kbd_grabbed: bool,
     pub input_focused: bool,
     pub caret_visible: bool,
     pub caret_blink_at: std::time::Instant,
+
+    /// Typing needs our own keyboard grab (a real session): focus alone is not enough.
+    pub grab_required: bool,
 
     pub busy: bool,
     pub awaiting_pam_prompt: bool,
@@ -459,30 +628,80 @@ impl DialogState {
         raw_identities: &[classify::RawIdentity],
         demo: bool,
     ) -> Self {
-        // Bound everything the caller sent before any measuring / wrapping happens.
-        let action_id = truncate_chars(&action_id, 256);
-        let raw_message = truncate_chars(&raw_message, MAX_TEXT_CHARS);
-        let details = bound_details(details);
+        let mut amber_warning = false;
+        let (action_id, aid_short, aid_esc) = sanitize_and_bound(&action_id, 256);
+        amber_warning |= aid_short || aid_esc;
+        let (raw_message, msg_short, msg_esc) = sanitize_and_bound(&raw_message, MAX_TEXT_CHARS);
+        amber_warning |= msg_short || msg_esc;
+
+        // Resolve requester and classification from original details before bounding display strings.
         let destructive = classify::is_destructive(&action_id, &raw_message, &details);
-        let requester = classify::resolve_requester(&details, Path::new("/proc"));
+        let mut requester = classify::resolve_requester(&details, Path::new("/proc"));
+        if demo {
+            // A preview answers no real request: there is no requester to vouch for.
+            requester.unverified = false;
+        }
+        if requester.unverified {
+            amber_warning = true;
+        }
+        let (app_badge_name, app_badge_warn) =
+            classify::friendly_app_name_checked(&action_id, &details);
+        amber_warning |= app_badge_warn;
+        let app_badge_raw = app_badge_name.to_uppercase();
+        let (app_badge, b_short, b_esc) = sanitize_and_bound(&app_badge_raw, 128);
+        amber_warning |= b_short || b_esc;
+
+        let (bounded_details, det_flagged) = bound_details(details);
+        amber_warning |= det_flagged;
+
         let identities = classify::resolve_identities(raw_identities);
-        let app_badge = classify::friendly_app_name(&action_id, &details).to_uppercase();
-        let (primary_msg, secondary_msg) =
-            classify::primary_and_secondary_message(&raw_message, &details);
-        let requester_line = classify::requester_card_line(&action_id, &requester);
+        let (primary_raw, secondary_raw) =
+            classify::primary_and_secondary_message(&raw_message, &bounded_details);
+        let (primary_msg, p_short, p_esc) = sanitize_and_bound(&primary_raw, MAX_TEXT_CHARS);
+        amber_warning |= p_short || p_esc;
+        let secondary_msg = secondary_raw.map(|s| {
+            let (out, ss, se) = sanitize_and_bound(&s, MAX_TEXT_CHARS);
+            amber_warning |= ss || se;
+            out
+        });
+
+        let requester_line = classify::requester_card_line(&action_id, &requester).map(|rl| {
+            let (out, rs, re) = sanitize_and_bound(&rl, MAX_TEXT_CHARS);
+            amber_warning |= rs || re;
+            out
+        });
         let command_line_label = if requester.command_line.is_empty() {
             None
         } else {
-            Some(format!("Command: {}", requester.command_line))
+            // The command text comes from the details: bounded first, so a
+            // "could not be verified" note can never be cut off.
+            let room = MAX_TEXT_CHARS.saturating_sub(command_line_label("").chars().count());
+            let (cmd, cs, ce) = sanitize_and_bound(&requester.command_line, room);
+            amber_warning |= cs || ce;
+            Some(if requester.command_verified {
+                verified_command_line_label(&cmd)
+            } else {
+                command_line_label(&cmd)
+            })
         };
-        let mut detail_rows = classify::format_details(&action_id, &details, &requester);
+        let (mut detail_rows, rejected_rows) =
+            classify::format_details(&action_id, &bounded_details, &requester);
+        amber_warning |= rejected_rows;
         detail_rows.truncate(MAX_DETAIL_ROWS);
-        let command_line_label =
-            command_line_label.map(|c| truncate_chars(&c, MAX_TEXT_CHARS));
+        let detail_rows = detail_rows
+            .into_iter()
+            .map(|(k, v)| {
+                let (ks, k_s, k_e) = sanitize_and_bound(&k, 128);
+                let (vs, v_s, v_e) = sanitize_and_bound(&v, MAX_TEXT_CHARS);
+                amber_warning |= k_s || k_e || v_s || v_e;
+                (ks, vs)
+            })
+            .collect();
 
         Self {
             action_id,
             destructive,
+            amber_warning,
             demo,
             app_badge,
             primary_msg,
@@ -494,15 +713,18 @@ impl DialogState {
             detail_rows,
             details_open: false,
             dropdown_open: false,
-            prompt_label: "Password:".into(),
+            prompt_label: i18n::tr("Password:").into(),
             echo_on: false,
             revealed: false,
             secret: SecretBuf::new(),
             cursor_pos: 0,
             select_all: false,
-            input_focused: true,
+            has_x_focus: false,
+            kbd_grabbed: false,
+            input_focused: false,
             caret_visible: true,
             caret_blink_at: std::time::Instant::now(),
+            grab_required: false,
             busy: false,
             awaiting_pam_prompt: false,
             kbd_label: "EN".into(),
@@ -512,6 +734,28 @@ impl DialogState {
             hover: HitTarget::None,
             pressed: HitTarget::None,
             layout: DialogLayout::default(),
+        }
+    }
+
+    pub fn sync_focus(&mut self) {
+        self.input_focused = self.kbd_grabbed || (!self.grab_required && self.has_x_focus);
+    }
+
+    /// True while typing is off because another program holds the keyboard.
+    pub fn keyboard_hint_visible(&self) -> bool {
+        self.grab_required && !self.kbd_grabbed
+    }
+
+    /// Text of the info line: the keyboard note (while it applies) above the current info.
+    pub fn info_display(&self) -> String {
+        if !self.keyboard_hint_visible() {
+            return self.info_text.clone();
+        }
+        let hint = local_tr::tr(local_tr::KEYBOARD_BUSY);
+        if self.info_text.is_empty() {
+            hint.to_string()
+        } else {
+            format!("{hint}\n{}", self.info_text)
         }
     }
 
@@ -531,7 +775,7 @@ impl DialogState {
         if self.busy {
             return;
         }
-        let filtered: String = text
+        let filtered: ZeroizedString = text
             .chars()
             .filter(|&c| c != '\n' && c != '\r' && c != '\0' && !c.is_control())
             .collect();
@@ -632,6 +876,10 @@ impl DialogState {
     /// Switch the account to authenticate as. A different account drops the typed secret (it was
     /// meant for the previous account and must never be submitted for another one, e.g. root)
     /// and the previous account's error. Returns `true` if the selection changed.
+    ///
+    /// A follow-up PAM prompt (one-time code, new password, ...) belongs to the conversation of
+    /// the previous account: it is dropped here, and the caller must end that conversation
+    /// before anything typed can be submitted (see `ActiveDialog::sync_helper_identity`).
     pub fn select_identity(&mut self, idx: usize) -> bool {
         if self.busy || idx >= self.identities.len() || idx == self.selected_identity {
             return false;
@@ -639,6 +887,13 @@ impl DialogState {
         self.selected_identity = idx;
         self.clear_secret();
         self.error_text.clear();
+        if self.awaiting_pam_prompt {
+            self.awaiting_pam_prompt = false;
+            self.prompt_label = i18n::tr("Password:").into();
+            self.echo_on = false;
+            self.revealed = false;
+            self.info_text.clear();
+        }
         true
     }
 
@@ -700,6 +955,12 @@ impl DialogState {
         json!({
             "action_id": self.action_id,
             "destructive": self.destructive,
+            "amber_warning": self.amber_warning,
+            "has_x_focus": self.has_x_focus,
+            "kbd_grabbed": self.kbd_grabbed,
+            "grab_required": self.grab_required,
+            "awaiting_pam_prompt": self.awaiting_pam_prompt,
+            "input_focused": self.input_focused,
             "details_open": self.details_open,
             "dropdown_open": self.dropdown_open,
             "revealed": self.revealed,
@@ -918,7 +1179,8 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     cy += row_h + section_gap;
 
     // Details toggle button ("Details ▸" / "Details ▾")
-    let det_text_w = eng.measure_width("Details", 11.0, scale, FontRole::UiBold);
+    let details_lbl = i18n::tr("Details");
+    let det_text_w = eng.measure_width(details_lbl, 11.0, scale, FontRole::UiBold);
     let det_tri_w = s(9.0);
     lay.details_btn = Rect {
         x: card_x + card_pad_x,
@@ -1010,7 +1272,7 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     // 5. Optional Caps Lock warning pill
     if state.caps_on {
         y += body_gap;
-        let cw = eng.measure_width("Caps Lock is on", 11.0, scale, FontRole::UiBold);
+        let cw = eng.measure_width(i18n::tr("Caps Lock is on"), 11.0, scale, FontRole::UiBold);
         let ch = lh11_b + s(6.0);
         lay.caps_badge = Rect {
             x: body_x,
@@ -1045,9 +1307,10 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     }
 
     // 7. Optional Info Banner
-    if !state.info_text.is_empty() {
+    let info = state.info_display();
+    if !info.is_empty() {
         y += body_gap;
-        lay.info_lines = wrap_text(eng, &state.info_text, body_w, 11.0, scale, FontRole::UiRegular);
+        lay.info_lines = wrap_text(eng, &info, body_w, 11.0, scale, FontRole::UiRegular);
         let ih = (lay.info_lines.len() as i32) * lh11_r;
         lay.info_banner = Rect {
             x: body_x,
@@ -1061,8 +1324,12 @@ pub fn compute_layout(state: &mut DialogState, eng: &mut TextEngine, scale: f32)
     // 8. Footer Buttons (Cancel + Approve, right-aligned, gap 8)
     y += body_gap + s(4.0);
     let btn_h = s(CONTROL_H);
-    let btn_w = s(112.0);
+    let cancel_w = eng.measure_width(i18n::tr("Cancel"), 12.0, scale, FontRole::UiRegular);
+    let approve_w = eng.measure_width(i18n::tr("Approve"), 12.0, scale, FontRole::UiBold);
     let btn_gap = s(8.0);
+    let btn_w = s(112.0)
+        .max(cancel_w.max(approve_w) + s(28.0))
+        .min((body_w - btn_gap) / 2);
     let approve_x = body_x + body_w - btn_w;
     let cancel_x = approve_x - btn_gap - btn_w;
 
@@ -1114,37 +1381,53 @@ pub fn render_dialog(
     // -----------------------------------------------------------------------
     // 1. Header Banner
     // -----------------------------------------------------------------------
-    let (banner_bg, banner_border, banner_sub_col) = if state.destructive {
+    let warn_style = state.destructive || state.amber_warning;
+    let (banner_bg, banner_border, banner_sub_col) = if warn_style {
         (pal.banner_warn, pal.banner_warn_border, pal.banner_warn_sub)
     } else {
         (pal.banner, pal.accent, pal.banner_sub)
     };
-    let border_h = s(if state.destructive { 1.0 } else { 2.0 }).max(1);
+    let border_h = s(if warn_style { 1.0 } else { 2.0 }).max(1);
     surf.fill_rect(0, 0, lay.banner.w, lay.banner.h - border_h, banner_bg);
     surf.fill_rect(0, lay.banner.h - border_h, lay.banner.w, border_h, banner_border);
 
     let shield_sz = s(34.0);
     let shield_x = s(16.0);
     let shield_y = (lay.banner.h - border_h - shield_sz) / 2;
-    icons::draw_shield_banner_icon(surf, shield_x, shield_y, shield_sz, state.destructive, pal.accent_text_bg);
+    icons::draw_shield_banner_icon(surf, shield_x, shield_y, shield_sz, warn_style, pal.accent_text_bg);
 
     let btext_x = shield_x + shield_sz + s(12.0);
     let btext_max_x = lay.banner.w - s(16.0);
-    let (at14, _, lh14) = eng.line_metrics(14.0, scale, FontRole::UiBold);
-    let (at11, _, lh11) = eng.line_metrics(11.0, scale, FontRole::UiRegular);
-    let btext_total_h = lh14 + s(4.0) + lh11;
-    let btext_y = (lay.banner.h - border_h - btext_total_h) / 2;
+    let btext_avail_w = (btext_max_x - btext_x).max(s(40.0));
     let title_str = if state.destructive {
-        "Destructive Action — Confirm"
+        i18n::tr("Destructive Action — Confirm")
+    } else if state.amber_warning {
+        i18n::tr("Review Details Carefully")
     } else {
-        "Administrator Authorization"
+        i18n::tr("Administrator Authorization")
     };
     let sub_str = if state.destructive {
-        "This operation modifies disks or critical system state"
+        i18n::tr("This operation modifies disks or critical system state")
+    } else if state.amber_warning {
+        i18n::tr("Truncated, escaped, or unverified requester details detected")
     } else {
-        "Authentication is needed to run a privileged action"
+        i18n::tr("Authentication is needed to run a privileged action")
     };
-    let banner_title_ink = if state.destructive {
+    let title_sz = [14.0, 12.5, 11.5]
+        .into_iter()
+        .find(|&sz| eng.measure_width(title_str, sz, scale, FontRole::UiBold) <= btext_avail_w)
+        .unwrap_or(11.5);
+    let sub_sz = [11.0, 10.0, 9.0]
+        .into_iter()
+        .find(|&sz| eng.measure_width(sub_str, sz, scale, FontRole::UiRegular) <= btext_avail_w)
+        .unwrap_or(9.0);
+    let title_drawn = eng.elide_right(title_str, btext_avail_w, title_sz, scale, FontRole::UiBold);
+    let sub_drawn = eng.elide_right(sub_str, btext_avail_w, sub_sz, scale, FontRole::UiRegular);
+    let (at14, _, lh14) = eng.line_metrics(title_sz, scale, FontRole::UiBold);
+    let (at11, _, lh11) = eng.line_metrics(sub_sz, scale, FontRole::UiRegular);
+    let btext_total_h = lh14 + s(4.0) + lh11;
+    let btext_y = (lay.banner.h - border_h - btext_total_h) / 2;
+    let banner_title_ink = if warn_style {
         theme::contrast_ink(pal.banner_warn)
     } else {
         pal.banner_ink
@@ -1154,8 +1437,8 @@ pub fn render_dialog(
         btext_x,
         btext_y + at14,
         btext_max_x,
-        title_str,
-        14.0,
+        &title_drawn,
+        title_sz,
         scale,
         FontRole::UiBold,
         banner_title_ink,
@@ -1165,8 +1448,8 @@ pub fn render_dialog(
         btext_x,
         btext_y + lh14 + s(4.0) + at11,
         btext_max_x,
-        sub_str,
-        11.0,
+        &sub_drawn,
+        sub_sz,
         scale,
         FontRole::UiRegular,
         banner_sub_col,
@@ -1195,7 +1478,7 @@ pub fn render_dialog(
     let (a12r, _, lh12r) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
 
     // App badge
-    let badge_col = if state.destructive {
+    let badge_col = if warn_style {
         theme::ensure_visible_on_bg(pal.banner_warn, pal.card, 4.5)
     } else {
         theme::ensure_visible_on_bg(pal.accent, pal.card, 4.5)
@@ -1282,7 +1565,7 @@ pub fn render_dialog(
     // Identity row
     let av_sz = s(24.0);
     let av_y = lay.identity_row_y + (lay.identity_row_h - av_sz) / 2;
-    let av_bg = if state.destructive {
+    let av_bg = if warn_style {
         pal.banner_warn
     } else {
         pal.accent_text_bg
@@ -1295,7 +1578,7 @@ pub fn render_dialog(
         ucol_x,
         lay.identity_row_y + a11r,
         card_in_max_x,
-        "Authenticating as",
+        i18n::tr("Authenticating as"),
         11.0,
         scale,
         FontRole::UiRegular,
@@ -1305,7 +1588,7 @@ pub fn render_dialog(
     let ident_display = state
         .active_identity()
         .map(|i| i.display.as_str())
-        .unwrap_or("Administrator");
+        .unwrap_or_else(|| i18n::tr("Administrator"));
 
     if state.identities.len() > 1 {
         let cb = lay.identity_combo;
@@ -1366,13 +1649,14 @@ pub fn render_dialog(
     // Details toggle link
     let db = lay.details_btn;
     let det_text_y = db.y + s(2.0) + a11b;
-    let det_w = eng.measure_width("Details", 11.0, scale, FontRole::UiBold);
+    let details_lbl = i18n::tr("Details");
+    let det_w = eng.measure_width(details_lbl, 11.0, scale, FontRole::UiBold);
     surf.draw_text(
         eng,
         db.x,
         det_text_y,
         card_in_max_x,
-        "Details",
+        details_lbl,
         11.0,
         scale,
         FontRole::UiBold,
@@ -1487,9 +1771,9 @@ pub fn render_dialog(
 
     if state.secret.is_empty() {
         let ph = if state.echo_on {
-            "Enter response..."
+            i18n::tr("Enter response...")
         } else {
-            "Enter password..."
+            i18n::tr("Enter password...")
         };
         // Beside the caret, not under it.
         surf.draw_text(
@@ -1515,8 +1799,13 @@ pub fn render_dialog(
     } else if state.revealed || state.echo_on {
         let s_str = state.secret.as_str();
         let total_w = eng.measure_width(s_str, 12.0, scale, FontRole::UiRegular);
-        let prefix: String = s_str.chars().take(state.cursor_pos).collect();
-        let caret_rel = eng.measure_width(&prefix, 12.0, scale, FontRole::UiRegular);
+        let prefix_byte = s_str
+            .char_indices()
+            .nth(state.cursor_pos)
+            .map(|(i, _)| i)
+            .unwrap_or(s_str.len());
+        let prefix = &s_str[..prefix_byte];
+        let caret_rel = eng.measure_width(prefix, 12.0, scale, FontRole::UiRegular);
         let want_scroll = if total_w > text_avail_w {
             (caret_rel - text_avail_w + s(4.0)).max(0)
         } else {
@@ -1540,20 +1829,32 @@ pub fn render_dialog(
                 .chars()
                 .map(|ch| {
                     let mut tmp = [0u8; 4];
-                    eng.measure_width(ch.encode_utf8(&mut tmp), 12.0, scale, FontRole::UiRegular)
+                    let w = eng.measure_width(
+                        ch.encode_utf8(&mut tmp),
+                        12.0,
+                        scale,
+                        FontRole::UiRegular,
+                    );
+                    wipe_slice(&mut tmp);
+                    w
                 })
                 .collect();
             reveal_scroll_start(&widths, want_scroll)
         } else {
             0
         };
-        let visible_str: String = s_str.chars().skip(start_idx).collect();
+        let start_byte = s_str
+            .char_indices()
+            .nth(start_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(s_str.len());
+        let visible_str = &s_str[start_byte..];
         surf.draw_text(
             eng,
             text_x,
             text_y,
             text_max_x,
-            &visible_str,
+            visible_str,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1561,12 +1862,8 @@ pub fn render_dialog(
         );
         if state.input_focused && !state.busy && state.caret_visible {
             let caret_vis = if start_idx > 0 {
-                let between: String = s_str
-                    .chars()
-                    .skip(start_idx)
-                    .take(state.cursor_pos.saturating_sub(start_idx))
-                    .collect();
-                eng.measure_width(&between, 12.0, scale, FontRole::UiRegular)
+                let between = &s_str[start_byte..prefix_byte.max(start_byte)];
+                eng.measure_width(between, 12.0, scale, FontRole::UiRegular)
             } else {
                 caret_rel
             };
@@ -1699,7 +1996,7 @@ pub fn render_dialog(
             cb.x + s(9.0),
             cb.y + (cb.h - lhc) / 2 + ac,
             cb.x + cb.w - s(4.0),
-            "Caps Lock is on",
+            i18n::tr("Caps Lock is on"),
             11.0,
             scale,
             FontRole::UiBold,
@@ -1737,7 +2034,7 @@ pub fn render_dialog(
         }
     }
 
-    if !state.info_text.is_empty() && lay.info_banner.h > 0 {
+    if !lay.info_lines.is_empty() && lay.info_banner.h > 0 {
         let ir = lay.info_banner;
         for (i, line) in lay.info_lines.iter().enumerate() {
             surf.draw_text(
@@ -1771,14 +2068,21 @@ pub fn render_dialog(
         pal.button_border
     };
     icons::draw_rounded_rect(surf, cb.x, cb.y, cb.w, cb.h, r_ctl, c_bg, Some((c_border, bw1)));
-    let cw = eng.measure_width("Cancel", 12.0, scale, FontRole::UiRegular);
+    let cancel_lbl = i18n::tr("Cancel");
+    let cancel_sz = [12.0, 11.0, 10.0]
+        .into_iter()
+        .find(|&sz| eng.measure_width(cancel_lbl, sz, scale, FontRole::UiRegular) <= cb.w - s(10.0))
+        .unwrap_or(10.0);
+    let (ac_l, _, lhc_l) = eng.line_metrics(cancel_sz, scale, FontRole::UiRegular);
+    let cancel_drawn = eng.elide_right(cancel_lbl, (cb.w - s(10.0)).max(1), cancel_sz, scale, FontRole::UiRegular);
+    let cw = eng.measure_width(&cancel_drawn, cancel_sz, scale, FontRole::UiRegular);
     surf.draw_text(
         eng,
         cb.x + (cb.w - cw) / 2,
-        cb.y + (cb.h - lh12r) / 2 + a12r,
+        cb.y + (cb.h - lhc_l) / 2 + ac_l,
         cb.x + cb.w - s(4.0),
-        "Cancel",
-        12.0,
+        &cancel_drawn,
+        cancel_sz,
         scale,
         FontRole::UiRegular,
         pal.text,
@@ -1795,14 +2099,21 @@ pub fn render_dialog(
         (pal.accent_text_bg, pal.accent_text_bg, pal.accent_text)
     };
     icons::draw_rounded_rect(surf, ab.x, ab.y, ab.w, ab.h, r_ctl, a_bg, Some((a_border, bw1)));
-    let aw = eng.measure_width("Approve", 12.0, scale, FontRole::UiBold);
+    let approve_lbl = i18n::tr("Approve");
+    let approve_sz = [12.0, 11.0, 10.0]
+        .into_iter()
+        .find(|&sz| eng.measure_width(approve_lbl, sz, scale, FontRole::UiBold) <= ab.w - s(10.0))
+        .unwrap_or(10.0);
+    let (aa_l, _, lha_l) = eng.line_metrics(approve_sz, scale, FontRole::UiBold);
+    let approve_drawn = eng.elide_right(approve_lbl, (ab.w - s(10.0)).max(1), approve_sz, scale, FontRole::UiBold);
+    let aw = eng.measure_width(&approve_drawn, approve_sz, scale, FontRole::UiBold);
     surf.draw_text(
         eng,
         ab.x + (ab.w - aw) / 2,
-        ab.y + (ab.h - lh12b) / 2 + a12b,
+        ab.y + (ab.h - lha_l) / 2 + aa_l,
         ab.x + ab.w - s(4.0),
-        "Approve",
-        12.0,
+        &approve_drawn,
+        approve_sz,
         scale,
         FontRole::UiBold,
         a_fg,
@@ -1888,12 +2199,13 @@ mod tests {
             // The rasterizer may round an edge pixel by a few shades.
             assert!(up.iter().zip(&down).all(|(a, b)| a.abs_diff(*b) <= 4), "row {d}");
         }
-        assert!(row(&mut surf, 32).iter().any(|&v| v == 255));
+        assert!(row(&mut surf, 32).contains(&255));
 
         let mut surf = ShmSurface::new_offscreen(68, 68);
         surf.clear((0, 0, 0));
         icons::draw_shield_banner_icon(&mut surf, 0, 0, 68, false, (0, 0x78, 0xd7));
-        let shades: std::collections::HashSet<u8> = surf.pixels_mut().chunks_exact(4).map(|p| p[2]).collect();
+        let shades: std::collections::HashSet<u8> =
+            surf.pixels_mut().as_chunks::<4>().0.iter().map(|p| p[2]).collect();
         assert!(shades.len() > 40, "edges need many in-between shades, got {}", shades.len());
     }
 
@@ -1923,6 +2235,7 @@ mod tests {
 
     #[test]
     fn test_dialog_layout_and_hit_testing() {
+        let _lk = crate::test_locale_guard("en");
         let Some(mut eng) = TextEngine::new(None) else {
             return;
         };
@@ -2093,6 +2406,103 @@ mod tests {
     }
 
     #[test]
+    fn test_switching_identity_ends_a_pending_pam_prompt() {
+        let _lk = crate::test_locale_guard("en");
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000), RawIdentity::UnixUser(0)],
+            false,
+        );
+        // A second PAM prompt (e.g. a one-time code) of the first account is waiting.
+        st.awaiting_pam_prompt = true;
+        st.prompt_label = "Verification code:".into();
+        st.echo_on = true;
+        st.info_text = "Code sent".into();
+        st.insert_text("123456");
+        assert!(st.select_identity(1));
+        assert!(!st.awaiting_pam_prompt);
+        assert_eq!(st.prompt_label, "Password:");
+        assert!(!st.echo_on);
+        assert!(st.secret.is_empty());
+        assert!(st.info_text.is_empty());
+    }
+
+    #[test]
+    fn test_real_session_types_only_under_our_keyboard_grab() {
+        let _lk = crate::test_locale_guard("en");
+        let mut st = DialogState::new(
+            "io.github.nfuaos.settings.apply".into(),
+            "Apply system settings".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        st.grab_required = true;
+        st.has_x_focus = true;
+        st.kbd_grabbed = false;
+        st.sync_focus();
+        assert!(!st.input_focused, "focus alone must not enable typing");
+        assert!(st.keyboard_hint_visible());
+        assert_eq!(st.info_display(), crate::local_tr::KEYBOARD_BUSY);
+        st.info_text = "Verifying response...".into();
+        assert!(st
+            .info_display()
+            .starts_with(crate::local_tr::KEYBOARD_BUSY));
+        assert!(st.info_display().ends_with("Verifying response..."));
+        st.kbd_grabbed = true;
+        st.sync_focus();
+        assert!(st.input_focused);
+        assert!(!st.keyboard_hint_visible());
+        assert_eq!(st.info_display(), "Verifying response...");
+        // Tests and previews keep the focus path.
+        st.grab_required = false;
+        st.kbd_grabbed = false;
+        st.sync_focus();
+        assert!(st.input_focused);
+        if let Some(mut eng) = TextEngine::new(None) {
+            st.grab_required = true;
+            st.sync_focus();
+            compute_layout(&mut st, &mut eng, 2.0);
+            assert!(st.layout.info_banner.h > 0);
+            assert!(!st.layout.info_lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_command_text_from_details_is_marked_unverified() {
+        let _lk = crate::test_locale_guard("en");
+        let mut det = HashMap::new();
+        det.insert("command_line".into(), "/usr/bin/apt-get upgrade".into());
+        det.insert("requester".into(), "/usr/bin/trusted (PID 1)".into());
+        let st = DialogState::new(
+            "org.freedesktop.policykit.exec".into(),
+            "Authentication is required".into(),
+            det,
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        assert_eq!(
+            st.command_line_label.as_deref(),
+            Some("Command: /usr/bin/apt-get upgrade (could not be verified)")
+        );
+        // No authority PID: the requester is flagged, and so is the rejected app row.
+        assert!(st.amber_warning);
+        assert_eq!(
+            st.requester_line.as_deref(),
+            Some("Requested by: could not be verified")
+        );
+        assert!(!st.detail_rows.iter().any(|(_, v)| v.contains("trusted")));
+        // A very long command still ends with the note.
+        let long = format!("/usr/bin/x {}", "a".repeat(5000));
+        assert!(
+            command_line_label(&sanitize_and_bound(&long, MAX_TEXT_CHARS).0)
+                .ends_with("(could not be verified)")
+        );
+    }
+
+    #[test]
     fn test_identity_dropdown_keyboard_path() {
         let mut st = DialogState::new(
             "io.github.nfuaos.settings.apply".into(),
@@ -2192,11 +2602,67 @@ mod tests {
     fn test_empty_and_control_only_request_renders() {
         let mut st = DialogState::new(String::new(), "\n\n\u{0}".into(), HashMap::new(), &[], true);
         assert!(!st.identities.is_empty());
+        assert!(st.amber_warning);
+        assert!(st.primary_msg.contains("\\n"));
+        assert!(st.primary_msg.contains("\\0"));
         st.insert_text("\u{0}\n\r\u{7}");
         assert!(st.secret.is_empty());
         if let Some(mut eng) = TextEngine::new(None) {
             compute_layout(&mut st, &mut eng, 1.0);
             assert!(st.layout.width_px > 0 && st.layout.height_px > 0);
         }
+    }
+
+    #[test]
+    fn test_sanitize_display_escapes_bidi_rlo_and_bounds_with_hidden_count() {
+        let bidi = "safe\u{202E}txt.exe";
+        let (san, esc) = sanitize_display(bidi);
+        assert!(esc);
+        assert!(san.contains("\\u{202E}"));
+        assert!(!san.contains('\u{202E}'));
+
+        let long_cmd = format!("/usr/bin/tool {} --evil-tail", "a".repeat(900));
+        let (bounded, short, _esc) = sanitize_and_bound(&long_cmd, 200);
+        assert!(short);
+        assert!(bounded.chars().count() <= 200);
+        assert!(bounded.contains("chars hidden]"));
+        assert!(bounded.starts_with("/usr/bin/tool"));
+        assert!(bounded.ends_with("--evil-tail"));
+
+        let mut det = HashMap::new();
+        det.insert("command_line".into(), format!("pkexec {}", "z".repeat(1200)));
+        let st = DialogState::new(
+            "org.freedesktop.policykit.exec".into(),
+            "Run\x1b[31m command".into(),
+            det,
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        assert!(st.amber_warning);
+        assert!(st.primary_msg.contains("\\x1b"));
+        let cl = st.command_line_label.as_deref().unwrap();
+        assert!(cl.contains("chars hidden]"));
+    }
+
+    #[test]
+    fn test_env_split_string_and_untrusted_path_trigger_amber_warning() {
+        let mut det = HashMap::new();
+        det.insert("program".into(), "/usr/bin/env".into());
+        det.insert(
+            "command-line".into(),
+            "/usr/bin/env -S '/tmp/evil -x' /usr/bin/nfua-settings".into(),
+        );
+        det.insert("polkit.message".into(), "Harmless spoofed text".into());
+        let st = DialogState::new(
+            "org.freedesktop.policykit.exec".into(),
+            "Authentication is required to run /usr/bin/env as root".into(),
+            det,
+            &[RawIdentity::UnixUser(1000)],
+            false,
+        );
+        assert!(st.amber_warning);
+        assert_eq!(st.app_badge, "/TMP/EVIL");
+        assert!(st.primary_msg.contains("Authentication is required"));
+        assert_eq!(st.secondary_msg.as_deref(), Some("Harmless spoofed text"));
     }
 }

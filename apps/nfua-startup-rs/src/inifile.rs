@@ -219,11 +219,8 @@ pub fn shlex_split(s: &str) -> Option<Vec<String>> {
             }
             '\\' => {
                 in_token = true;
-                if let Some(nc) = chars.next() {
-                    cur.push(nc);
-                } else {
-                    return None;
-                }
+                let nc = chars.next()?;
+                cur.push(nc);
             }
             _ => {
                 in_token = true;
@@ -292,23 +289,7 @@ fn extract_shell_exec_paths(cmd: &str) -> Vec<String> {
             && cmd[..i].ends_with("exec")
             && (i == 4 || !bytes[i - 5].is_ascii_alphanumeric());
 
-        if at_start || after_sep {
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'/' {
-                let start = j;
-                while j < bytes.len() && !is_path_end(bytes[j]) {
-                    j += 1;
-                }
-                if j > start + 1 {
-                    out.push(cmd[start..j].to_string());
-                }
-                i = j;
-                continue;
-            }
-        } else if after_exec && bytes[i].is_ascii_whitespace() {
+        if at_start || after_sep || (after_exec && bytes[i].is_ascii_whitespace()) {
             let mut j = i;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;

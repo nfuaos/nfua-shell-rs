@@ -111,7 +111,7 @@ pub fn plan(action: &str, tile: Option<&Tile>, extra: &str, page: Option<&Page>)
         "eject" => {
             if tile.map(|t| t.kind.as_str()) != Some("storage") {
                 res.why = "Eject works on USB storage only".to_string();
-            } else if let Some(ref drv) = tile.and_then(|t| t.tile_ref.drive.as_ref()) {
+            } else if let Some(drv) = tile.and_then(|t| t.tile_ref.drive.as_ref()) {
                 for s in dbus_ops::udisks_plan(drv) {
                     res.steps.push(format!("udisks2 {s}"));
                 }
@@ -133,8 +133,9 @@ pub fn plan(action: &str, tile: Option<&Tile>, extra: &str, page: Option<&Page>)
                         ));
                     }
                     res.confirm = Some(format!(
-                        "Are you sure you want to remove this device? To use {} again, add it again with Add a device.",
-                        t.name
+                        "Are you sure you want to remove {} ({})? To use it again, add it again with Add a device.",
+                        t.name,
+                        if let Some(ref d) = t.tile_ref.bt { d.address.as_str() } else { "" }
                     ));
                     res.possible = true;
                     res.gate = gate::check(dbus_ops::is_fake_bus());
@@ -250,17 +251,33 @@ pub fn plan(action: &str, tile: Option<&Tile>, extra: &str, page: Option<&Page>)
                     res.steps.extend(cups::plan_printing(true));
                 }
                 let qn = cups::queue_name(&p.name);
-                if let Some(cmd) = cups::plan_cmd("add-printer", &qn, &p.uri, "", "", &[]) {
-                    res.steps.push(cmd.join(" "));
-                }
-                if page.map(|pg| pg.printing.default.is_none()).unwrap_or(false) {
-                    if let Some(cmd) = cups::plan_cmd("set-default", &qn, "", "", "", &[]) {
+                if page
+                    .map(|pg| {
+                        pg.printing
+                            .printers
+                            .iter()
+                            .any(|q| q.name.eq_ignore_ascii_case(&qn))
+                    })
+                    .unwrap_or(false)
+                {
+                    res.why = format!("A printer queue named {qn} already exists.");
+                } else {
+                    if let Some(cmd) = cups::plan_cmd("add-printer", &qn, &p.uri, "", "", &[]) {
                         res.steps.push(cmd.join(" "));
                     }
-                }
-                res.possible = st == "on" || st == "off";
-                if !res.possible {
-                    res.why = cups::service_text(&st).to_string();
+                    if page.map(|pg| pg.printing.default.is_none()).unwrap_or(false) {
+                        if let Some(cmd) = cups::plan_cmd("set-default", &qn, "", "", "", &[]) {
+                            res.steps.push(cmd.join(" "));
+                        }
+                    }
+                    res.confirm = Some(format!(
+                        "Add discovered printer {} ({}) as queue {}?",
+                        p.name, p.uri, qn
+                    ));
+                    res.possible = st == "on" || st == "off";
+                    if !res.possible {
+                        res.why = cups::service_text(&st).to_string();
+                    }
                 }
             } else {
                 res.why =
@@ -327,10 +344,22 @@ pub fn plan(action: &str, tile: Option<&Tile>, extra: &str, page: Option<&Page>)
                     .next()
                     .unwrap_or("");
                 let name = cups::queue_name(if tail.is_empty() { "Printer" } else { tail });
-                if let Some(cmd) = cups::plan_cmd("add-printer", &name, uri, "", "", &[]) {
-                    res.steps.push(cmd.join(" "));
+                if page
+                    .map(|pg| {
+                        pg.printing
+                            .printers
+                            .iter()
+                            .any(|q| q.name.eq_ignore_ascii_case(&name))
+                    })
+                    .unwrap_or(false)
+                {
+                    res.why = format!("A printer queue named {name} already exists.");
+                } else {
+                    if let Some(cmd) = cups::plan_cmd("add-printer", &name, uri, "", "", &[]) {
+                        res.steps.push(cmd.join(" "));
+                    }
+                    res.possible = true;
                 }
-                res.possible = true;
             }
             res.gate = gate::check(cups::is_fake());
         }

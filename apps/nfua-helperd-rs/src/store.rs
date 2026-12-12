@@ -26,8 +26,9 @@ pub fn unix_now_f64() -> f64 {
 /// `(date, time)` in local time: `("2026-01-31", "23:59:58")`.
 pub fn local_time(secs: u64) -> (String, String) {
     let t = secs as libc::time_t;
+    // SAFETY: an all-zero value is valid for this plain C struct.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // Both pointers are valid for the whole call; a failure leaves the zeroed value.
+    // SAFETY: both pointers are valid for the whole call; a failure leaves the zeroed value.
     unsafe { libc::localtime_r(&t, &mut tm) };
     (
         format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
@@ -56,10 +57,36 @@ pub fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Ensure a real (non-symlink) directory exists with `0o700` permissions (and root ownership when
+/// running as root), tightening permissions on an existing directory if needed.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = f.metadata()?;
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 && (meta.uid() != 0 || meta.gid() != 0) {
+        std::os::unix::fs::fchown(&f, Some(0), Some(0))?;
+    }
+    if meta.permissions().mode() & 0o7777 != 0o700 {
+        f.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Take a lock file, waiting at most `wait`. The lock lives as long as the file; `None` = someone else
 /// has it.
 pub fn lock(path: &Path, wait: Duration) -> io::Result<Option<File>> {
-    let f = OpenOptions::new().append(true).create(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
     let end = Instant::now() + wait;
     loop {
         match f.try_lock() {
@@ -71,6 +98,53 @@ pub fn lock(path: &Path, wait: Duration) -> io::Result<Option<File>> {
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
+}
+
+/// Captured file permissions and ownership for exact rollback/restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl FileMeta {
+    pub fn from_metadata(m: &fs::Metadata) -> Self {
+        Self { mode: m.permissions().mode() & 0o7777, uid: m.uid(), gid: m.gid() }
+    }
+}
+
+/// Replace `path` in one step with explicit mode and ownership applied before atomic rename.
+pub fn write_atomic_with_meta(path: &Path, data: &[u8], meta: FileMeta) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return Err(io::Error::other(format!("{} is not a regular file", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!(
+        ".{name}.nfua-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = (|| {
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        let me = f.metadata()?;
+        if (me.uid(), me.gid()) != (meta.uid, meta.gid) {
+            std::os::unix::fs::fchown(&f, Some(meta.uid), Some(meta.gid))?;
+        }
+        f.set_permissions(fs::Permissions::from_mode(meta.mode & 0o7777))?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        fsync_dir(dir)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Replace `path` in one step. An existing file keeps its mode and owner; links are refused, so a
@@ -123,9 +197,12 @@ impl Change {
     }
 }
 
-fn set_content(path: &Path, content: Option<&[u8]>) -> io::Result<()> {
+fn set_content(path: &Path, content: Option<&[u8]>, meta: Option<FileMeta>) -> io::Result<()> {
     match content {
-        Some(d) => write_atomic(path, d, 0o644),
+        Some(d) => match meta {
+            Some(m) => write_atomic_with_meta(path, d, m),
+            None => write_atomic(path, d, 0o644),
+        },
         None => match fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => path.parent().map(fsync_dir).unwrap_or(Ok(())),
@@ -133,39 +210,60 @@ fn set_content(path: &Path, content: Option<&[u8]>) -> io::Result<()> {
     }
 }
 
-/// The files of one change, with what they held before.
+/// One file of a change and what it held before (`None`: it did not exist).
+type PriorFile = (PathBuf, Option<(Vec<u8>, FileMeta)>);
+
+/// The files of one change, with what they held before (content + mode/uid/gid).
 pub struct Applied {
-    old: Vec<(PathBuf, Option<Vec<u8>>)>,
+    old: Vec<PriorFile>,
 }
 
 impl Applied {
-    /// Put every file back; returns the problems (empty = everything is as before).
+    /// Put every file back with its original mode and ownership; returns the problems.
     pub fn rollback(&self) -> Vec<String> {
         self.old
             .iter()
             .rev()
-            .filter_map(|(p, c)| {
-                set_content(p, c.as_deref()).err().map(|e| format!("{}: {e}", p.display()))
+            .filter_map(|(p, prev)| {
+                let (content, meta) = match prev {
+                    Some((bytes, m)) => (Some(bytes.as_slice()), Some(*m)),
+                    None => (None, None),
+                };
+                set_content(p, content, meta).err().map(|e| format!("{}: {e}", p.display()))
             })
             .collect()
     }
 }
 
-/// Write all files or none.
-pub fn apply(changes: &[Change]) -> Result<Applied> {
+/// Write all files or none, optionally applying explicit file mode/ownership before atomic rename.
+pub fn apply_with_meta(changes: &[(Change, Option<FileMeta>)]) -> Result<Applied> {
     let mut done = Applied { old: Vec::new() };
-    for c in changes {
-        let before = match fs::read(&c.path) {
-            Ok(b) => Some(b),
+    for (c, meta) in changes {
+        let before = match fs::symlink_metadata(&c.path) {
+            Ok(m) if m.file_type().is_file() => {
+                let meta = FileMeta::from_metadata(&m);
+                let b = match fs::read(&c.path) {
+                    Ok(b) => b,
+                    Err(e) => return Err(undo(&done, format!("{}: {e}", c.path.display()))),
+                };
+                Some((b, meta))
+            }
+            Ok(_) => return Err(undo(&done, format!("{} is not a regular file", c.path.display()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(undo(&done, format!("{}: {e}", c.path.display()))),
         };
         done.old.push((c.path.clone(), before));
-        if let Err(e) = set_content(&c.path, c.content.as_deref()) {
+        if let Err(e) = set_content(&c.path, c.content.as_deref(), *meta) {
             return Err(undo(&done, format!("{} was not written: {e}", c.path.display())));
         }
     }
     Ok(done)
+}
+
+/// Write all files or none.
+pub fn apply(changes: &[Change]) -> Result<Applied> {
+    let pairs: Vec<(Change, Option<FileMeta>)> = changes.iter().cloned().map(|c| (c, None)).collect();
+    apply_with_meta(&pairs)
 }
 
 /// Roll back and describe the outcome honestly.
@@ -195,22 +293,56 @@ pub fn backup(state: &Path, kind: &str, files: &[PathBuf]) -> Result<String> {
             Err(e) => return Err(fail(e)),
         }
     };
+    let mut meta_map = serde_json::Map::new();
     for f in files {
         match fs::read(f) {
             Ok(data) => {
                 let name = f.file_name().unwrap_or_default();
-                let mode = fs::metadata(f).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+                let fm = fs::symlink_metadata(f).map(|m| FileMeta::from_metadata(&m)).ok();
+                let mode = fm.map(|m| m.mode & 0o777).unwrap_or(0o600);
                 write_atomic(&dest.join(name), &data, mode).map_err(fail)?;
+                if let (Some(n), Some(fm)) = (name.to_str(), fm) {
+                    meta_map.insert(
+                        n.to_string(),
+                        serde_json::json!({"mode": fm.mode, "uid": fm.uid, "gid": fm.gid}),
+                    );
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(fail(e)),
         }
+    }
+    if !meta_map.is_empty() {
+        let text = serde_json::Value::Object(meta_map).to_string();
+        write_atomic(&dest.join(".meta.json"), text.as_bytes(), 0o600).map_err(fail)?;
     }
     let mut all = list_backups(state, kind);
     while all.len() > KEEP_BACKUPS {
         let _ = fs::remove_dir_all(dir.join(all.remove(0)));
     }
     Ok(stamp)
+}
+
+/// Read captured original mode/uid/gid for a file inside a backup directory, falling back to the
+/// backup copy's own metadata when `.meta.json` is absent.
+pub fn read_backup_meta(backup_dir: &Path, filename: &str) -> Option<FileMeta> {
+    if let Ok(raw) = fs::read_to_string(backup_dir.join(".meta.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(obj) = v.get(filename).and_then(serde_json::Value::as_object) {
+                if let (Some(mode), Some(uid), Some(gid)) = (
+                    obj.get("mode").and_then(|x| x.as_u64()).map(|x| x as u32),
+                    obj.get("uid").and_then(|x| x.as_u64()).map(|x| x as u32),
+                    obj.get("gid").and_then(|x| x.as_u64()).map(|x| x as u32),
+                ) {
+                    return Some(FileMeta { mode: mode & 0o7777, uid, gid });
+                }
+            }
+        }
+    }
+    fs::symlink_metadata(backup_dir.join(filename))
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| FileMeta::from_metadata(&m))
 }
 
 /// Backup stamps of one kind, oldest first.
@@ -230,4 +362,95 @@ pub fn list_backups(state: &Path, kind: &str) -> Vec<String> {
 pub fn write_attr(path: &Path, value: &str) -> io::Result<()> {
     let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
     f.write_all(value.as_bytes())
+}
+
+/// Another open file holds an fcntl lock on `path` (the package manager's lock files). A file that
+/// cannot be opened holds no lock.
+pub fn lock_held(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(f) = fs::OpenOptions::new().read(true).open(path) else { return false };
+    // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: a valid descriptor and lock description for the call.
+    let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) };
+    rc == 0 && fl.l_type != libc::F_UNLCK as libc::c_short
+}
+
+/// The package manager's own locks, in the order apt takes them. Held = no apt, dpkg or package
+/// tool can start until they are dropped (open file description locks conflict with the POSIX
+/// record locks apt and dpkg use).
+pub const PACKAGE_LOCKS: &[&str] =
+    &["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/cache/apt/archives/lock", "/var/lib/apt/lists/lock"];
+
+/// apt's and dpkg's locks, held until dropped.
+pub struct PackageLocks(#[allow(dead_code, reason = "holds the locks until they are closed")] Vec<fs::File>);
+
+impl PackageLocks {
+    /// Take every lock at once, without waiting. `Err` = a package manager is at work, or a lock
+    /// could not be taken at all (fail closed: never "probably idle").
+    pub fn take(cfg: &crate::Config) -> std::result::Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut held = Vec::new();
+        for l in PACKAGE_LOCKS {
+            let path = cfg.path(l);
+            if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
+                ensure_dir(dir, 0o755).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_type = libc::F_WRLCK as libc::c_short;
+            fl.l_whence = libc::SEEK_SET as libc::c_short;
+            // SAFETY: a valid descriptor and lock description for the call.
+            if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_SETLK, &mut fl) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(match e.raw_os_error() {
+                    Some(libc::EAGAIN | libc::EACCES) => "the package manager is at work".to_string(),
+                    _ => format!("{}: {e}", path.display()),
+                });
+            }
+            held.push(f);
+        }
+        Ok(Self(held))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::temp_root;
+
+    #[test]
+    fn rollback_restores_deleted_file_mode() {
+        let r = temp_root("store-meta");
+        let p = r.path("/etc/secret.conf");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        write_atomic(&p, b"original", 0o600).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o7777, 0o600);
+        let done = apply(&[Change { path: p.clone(), content: None }]).unwrap();
+        assert!(!p.exists());
+        assert!(done.rollback().is_empty());
+        assert_eq!(fs::read(&p).unwrap(), b"original");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_existing_dir() {
+        let r = temp_root("store-priv");
+        let d = r.path("/run/nfua-restore");
+        fs::create_dir_all(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&d).unwrap();
+        assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o7777, 0o700);
+    }
 }

@@ -1,0 +1,54 @@
+#!/bin/sh
+# NFUA OS: the lean start-up image could not find the system disk (new hardware). Boot the
+# full-driver image once; the running system then rebuilds the lean image for this hardware.
+# Runs only from a lean image (the exact word nfua.boot=lean on the command line, and never
+# with nfua.boot=full), so the full image can never loop.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+# NFUA_PANIC_ROOT is empty at boot; tests point it at a scratch tree.
+R="${NFUA_PANIC_ROOT:-}"
+rec="$R/etc/nfua-boot/oneshot-full.var"
+vars="$R/sys/firmware/efi/efivars"
+
+# whole words only; no globbing of the command line
+set -f
+lean=0
+for w in $(cat "$R/proc/cmdline" 2>/dev/null); do
+	case "$w" in
+	nfua.boot=lean) lean=1 ;;
+	nfua.boot=*) exit 0 ;;
+	esac
+done
+set +f
+[ "$lean" = 1 ] || exit 0
+[ -s "$rec" ] || exit 0
+# only when the system disk itself is missing (a storage driver the lean image lacks); a panic
+# with the disk present (a failed fsck, for one) is not helped by more drivers
+case "${ROOT:-}" in
+UUID=*) dev="$R/dev/disk/by-uuid/${ROOT#UUID=}" ;;
+PARTUUID=*) dev="$R/dev/disk/by-partuuid/${ROOT#PARTUUID=}" ;;
+LABEL=*) dev="$R/dev/disk/by-label/${ROOT#LABEL=}" ;;
+/dev/*) dev="$R$ROOT" ;;
+*) dev="" ;;
+esac
+if [ -n "$dev" ] && [ -e "$dev" ]; then
+	exit 0
+fi
+if [ -z "$R" ] && ! grep -qs ' /sys/firmware/efi/efivars ' /proc/mounts; then
+	mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+fi
+v="$vars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+if [ -e "$v" ] && command -v chattr >/dev/null 2>&1; then
+	chattr -i "$v" 2>/dev/null
+fi
+cat "$rec" > "$v" || exit 0
+echo "NFUA OS: system disk not found with the lean start-up image; restarting with all drivers"
+sync
+reboot -f

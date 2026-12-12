@@ -22,6 +22,7 @@ use crate::ui::{ClockTab, ClockUi, UiEffect, DEFAULT_H, DEFAULT_W};
 use crate::winstate::SavedGeometry;
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult};
@@ -33,7 +34,9 @@ use serde_json::{json, Value};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -110,19 +113,15 @@ fn automation_gate(standalone: bool) -> Option<String> {
         return None;
     }
     if env::var_os("NFUA_CLOCK_READONLY").is_some_and(|v| !v.is_empty()) {
-        return Some("Read-only mode ($NFUA_CLOCK_READONLY): nothing is changed.".into());
+        return Some(
+            i18n::tr("Read-only mode ($NFUA_CLOCK_READONLY): nothing is changed.").to_owned(),
+        );
     }
-    for (k, v) in env::vars_os() {
-        if !v.is_empty() {
-            if let Some(ks) = k.to_str() {
-                if ks.starts_with("CLAUDE") {
-                    return Some(
-                        "Started from an automation session (agent-session variables): Clock only shows here."
-                            .into(),
-                    );
-                }
-            }
-        }
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
+        return Some(
+            i18n::tr("Started from an automation session (agent-session variables): Clock only shows here.")
+                .to_owned(),
+        );
     }
     None
 }
@@ -234,14 +233,63 @@ fn build_status_json(
     Value::Object(obj)
 }
 
+const MAX_IPC_ACCEPTS_PER_TICK: usize = 32;
+
 fn bind_unix_listener(path: &Path) -> Option<UnixListener> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(path);
-    let listener = UnixListener::bind(path).ok()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            paths::create_dir_0700(parent).ok()?;
+        }
+    }
+    let path_bytes = path.as_os_str().as_bytes();
+    let max_sun =
+        std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path) - 1;
+    if path_bytes.is_empty() || path_bytes.len() > max_sun || path_bytes.contains(&0) {
+        return None;
+    }
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o600) } != 0 {
+        return None;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in path_bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            addr_len,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if unsafe { libc::listen(owned.as_raw_fd(), 32) } != 0 {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let listener = unsafe { UnixListener::from_raw_fd(owned.into_raw_fd()) };
     let _ = listener.set_nonblocking(true);
     Some(listener)
+}
+
+fn ipc_peer_uid_ok(stream: &UnixStream) -> bool {
+    ipc::peer_cred(stream).is_ok_and(|c| c.uid == paths::effective_uid())
 }
 
 struct XAtoms {
@@ -525,6 +573,7 @@ struct RunOpts {
 fn run_app(opts: RunOpts) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -748,12 +797,14 @@ fn run_app(opts: RunOpts) -> i32 {
     let mut geom_dirty_since: Option<Instant> = None;
     let mut theme_sig = config::signature(&theme::theme_file());
     let mut fonts_sig = config::signature(&theme::fonts_file());
+    let mut locale_sig = config::signature(&i18n::locale_file());
     let mut settings_sig = config::signature(&Settings::path());
     let mut engine_sig = config::signature(&Engine::state_path());
-    // inotify replaces the 500 ms stat polling of theme / fonts / settings / state files.
+    // inotify replaces the 500 ms stat polling of theme / fonts / locale / settings / state files.
     let mut watcher = FileWatcher::new(&[
         theme::theme_file(),
         theme::fonts_file(),
+        i18n::locale_file(),
         Settings::path(),
         Engine::state_path(),
     ])
@@ -949,12 +1000,12 @@ fn run_app(opts: RunOpts) -> i32 {
                         UiEffect::StateChanged | UiEffect::SettingChanged => {
                             need_save = true;
                         }
-                        UiEffect::StateChangedSilence(key_opt) => {
-                            if alerts.sound.is_playing() || alerts.has_active_notes() || dirty {
-                                alerts.silence(key_opt.as_ref());
-                                need_save = true;
-                                need_repaint = true;
-                            }
+                        UiEffect::StateChangedSilence(key_opt)
+                            if alerts.sound.is_playing() || alerts.has_active_notes() || dirty =>
+                        {
+                            alerts.silence(key_opt.as_ref());
+                            need_save = true;
+                            need_repaint = true;
                         }
                         _ => {}
                     }
@@ -1003,9 +1054,17 @@ fn run_app(opts: RunOpts) -> i32 {
             }
         }
 
-        // 2. Drain pending Unix socket connections
+        // 2. Drain pending Unix socket connections (SO_PEERCRED UID verified + per-tick cap)
         if let Some(ref l) = listener {
-            while let Ok((stream, _)) = l.accept() {
+            let mut accepted = 0usize;
+            while accepted < MAX_IPC_ACCEPTS_PER_TICK {
+                let Ok((stream, _)) = l.accept() else {
+                    break;
+                };
+                accepted += 1;
+                if !ipc_peer_uid_ok(&stream) {
+                    continue;
+                }
                 handle_socket_client(
                     stream,
                     &mut eng,
@@ -1063,12 +1122,20 @@ fn run_app(opts: RunOpts) -> i32 {
             last_theme_check = Instant::now();
             let ts = config::signature(&theme::theme_file());
             let fsig = config::signature(&theme::fonts_file());
+            let lsig = config::signature(&i18n::locale_file());
             let ssig = config::signature(&Settings::path());
+            if lsig != locale_sig {
+                locale_sig = lsig;
+                i18n::reload_active_locale();
+                ui.gated_reason = automation_gate(opts.standalone);
+                need_repaint = true;
+            }
             if ts != theme_sig || fsig != fonts_sig || ssig != settings_sig {
                 theme_sig = ts;
                 fonts_sig = fsig;
                 settings_sig = ssig;
                 settings = Settings::load();
+                eng.publish(settings.logo_progress, now);
                 dnd.sync(&eng, &settings, now, gated.is_some());
                 let (nl, na, ns) = effective_light_mode(&settings);
                 if nl != light || na != accent_hex || ns != smoothing {
@@ -1281,6 +1348,7 @@ fn handle_socket_client(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
     // One request line, capped: a client streaming bytes without a newline cannot grow memory.
     let mut reader = BufReader::new(&stream).take(MAX_REQUEST_BYTES);
@@ -1651,10 +1719,12 @@ fn send_op_or_apply_offline(op: &Value, sock: &Path, standalone: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version")
         || args.first().map(String::as_str) == Some("-V")
@@ -1813,6 +1883,71 @@ mod tests {
     use super::*;
     use crate::ui::{FocusField, HitId};
     use nfua_common_rs::shm_surface::{XK_ESCAPE, XK_RETURN, XK_TAB};
+    use std::sync::{Mutex, MutexGuard};
+
+    static TEST_LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct TestLocaleGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for TestLocaleGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale("en");
+        }
+    }
+
+    pub(crate) fn test_locale_guard(locale: &str) -> TestLocaleGuard {
+        let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = i18n::set_active_locale(locale);
+        TestLocaleGuard { _guard: g }
+    }
+
+    #[test]
+    fn test_i18n_uk_clock_ui_and_notifications() {
+        let _guard = test_locale_guard("uk");
+        assert_eq!(ClockTab::Timer.title(), "Таймер");
+        assert_eq!(ClockTab::Stopwatch.title(), "Секундомір");
+        assert_eq!(ClockTab::Focus.title(), "Фокус");
+        assert_eq!(ClockTab::Alarm.title(), "Будильник");
+        assert_eq!(engine::days_label(&[]), "Одноразово");
+        assert_eq!(engine::days_label(&[0, 1, 2, 3, 4]), "Будні");
+        assert_eq!(durations::human_display(300.0), "5 хв");
+        assert_eq!(durations::human_display(90.0), "1 хв 30 с");
+
+        let settings = Settings::default();
+        let mut eng = Engine::default();
+        let mut loader = IconLoader::new();
+        let mut ui = ClockUi::new(ClockTab::Alarm, 2.0, &mut loader, false, false, None);
+        let t0 = 1_800_000_000.0;
+        let _ = eng.add_timer(300, Some("Tea"), true, t0);
+        let _ = eng.add_alarm("07:00", None, vec![0, 2], true, t0);
+
+        let mut text = TextEngine::new(None).expect("libfreetype + libfontconfig");
+        let pal = Palette::for_mode(false, "#0078d7");
+        for tab in ClockTab::ALL {
+            ui.tab = tab;
+            let mut surf = ShmSurface::new_offscreen(1280, 1120);
+            ui.render(&mut surf, &mut text, &mut eng, &settings, &pal, t0);
+            ui.popup = crate::ui::Popup::About;
+            ui.render(&mut surf, &mut text, &mut eng, &settings, &pal, t0);
+            ui.popup = crate::ui::Popup::None;
+        }
+        assert!(ui.window_title(&eng, t0).contains("Годинник"));
+
+        let ev = crate::engine::DueEvent::Focus {
+            phase_name: "Focus".into(),
+            next_name: "Short break".into(),
+            at: t0,
+            missed: false,
+            waiting: true,
+        };
+        let (sum, body, acts, _, _) = alerts::build_event_notification(&ev, &settings);
+        assert!(sum.contains("Фокус"));
+        assert!(body.contains("Коротка перерва"));
+        assert_eq!(acts[0].1, "Зупинити");
+        assert_eq!(acts.last().unwrap().1, "Відкрити");
+    }
 
     #[test]
     fn test_cli_op_parsing() {
@@ -1949,7 +2084,7 @@ mod tests {
         // 4. Persistence roundtrip
         let map = eng.to_map();
         let mut eng2 = Engine::default();
-        eng2.from_map(&map);
+        eng2.load_map(&map);
         assert_eq!(eng2.alarms.len(), 2);
         assert_eq!(eng2.alarms[0].id, orig_id);
         assert_eq!(eng2.alarms[0].time, "06:15");
@@ -2116,6 +2251,30 @@ mod tests {
         assert_eq!(loop_poll_ms(false, 1000, 0, true, Some(60.0), false, true, false), 100);
         assert_eq!(loop_poll_ms(true, 200, 50, false, None, false, true, false), 150);
         assert_eq!(loop_poll_ms(true, 33, 10_000, false, None, false, true, false), 5);
+    }
+
+    #[test]
+    fn test_unix_socket_enforces_0600_refuses_symlink_and_checks_peercred() {
+        let dir = env::temp_dir().join(format!("nfua-clock-sock-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("clock.sock");
+        let l = bind_unix_listener(&sock).expect("bind");
+        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let client = UnixStream::connect(&sock).unwrap();
+        let (server_stream, _) = l.accept().unwrap();
+        assert!(ipc_peer_uid_ok(&server_stream));
+        drop(client);
+        drop(server_stream);
+        drop(l);
+        let _ = fs::remove_file(&sock);
+
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "x").unwrap();
+        std::os::unix::fs::symlink(&decoy, &sock).unwrap();
+        assert!(bind_unix_listener(&sock).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

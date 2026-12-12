@@ -208,7 +208,7 @@ pub fn format_num(n: i64) -> String {
     let mut out = String::new();
     let len = digits.len();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push_str(sep);
         }
         out.push(ch);
@@ -580,7 +580,7 @@ fn repeat_step(f: &str, unit_max: u32) -> Option<u32> {
     let (a, b) = f.split_once('/')?;
     let av: u32 = a.parse().ok()?;
     let bv: u32 = b.parse().ok()?;
-    if bv > 0 && av < bv && unit_max % bv == 0 {
+    if bv > 0 && av < bv && unit_max.is_multiple_of(bv) {
         Some(bv)
     } else {
         None
@@ -1005,7 +1005,7 @@ pub enum CronSchedule {
         dow: BTreeSet<u32>,
         dom_r: bool,
         dow_r: bool,
-        fields: [String; 5],
+        fields: Box<[String; 5]>,
     },
 }
 
@@ -1032,13 +1032,13 @@ pub fn parse_cron(spec: &str) -> Result<CronSchedule, String> {
         dow,
         dom_r,
         dow_r,
-        fields: [
+        fields: Box::new([
             f[0].to_string(),
             f[1].to_string(),
             f[2].to_string(),
             f[3].to_string(),
             f[4].to_string(),
-        ],
+        ]),
     })
 }
 
@@ -1208,6 +1208,7 @@ pub fn cron_text(spec: &str) -> String {
 // Calendar building (wizard & Create Task)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_calendar(
     kind: &str,
     hour: u32,

@@ -7,19 +7,24 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::session::Leave;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::ThemeMode;
+use nfua_common_rs::theme::{ThemeMode, UiStyle};
 
 use crate::catalog::{
     app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile,
     Rgb, NFUA_OS_LINKS,
 };
 use crate::gfx::{
-    blend_rgb, draw_app_icon, draw_link_icon, draw_text_centered_v, draw_vertical_gradient,
+    blend_rgb, draw_app_icon, draw_link_icon, draw_rounded_rect, draw_text_centered_v,
+    draw_vertical_gradient,
 };
-use crate::render_classic::{build_classic_palette, HitAction, HitBox, PageMode};
+use crate::render_classic::{
+    build_classic_palette_with_tokens, HitAction, HitBox, PageMode,
+};
 use crate::settings::{MenuLayout, MenuSettings};
 
 /// Power action definition shared by Start Menu main button & Power flyout.
@@ -44,7 +49,7 @@ pub const POWER_DEFS: &[PowerDef] = &[
         key: "switch",
         label: "Switch user",
         first_group: true,
-        run: PowerRun::Command(&["dm-tool", "switch-to-greeter"]),
+        run: PowerRun::Command(&["nfua-lockscreen", "--switch-user"]),
     },
     PowerDef {
         key: "lock",
@@ -54,7 +59,7 @@ pub const POWER_DEFS: &[PowerDef] = &[
     },
     PowerDef {
         key: "logoff",
-        label: "Log off",
+        label: "Sign out",
         first_group: true,
         run: PowerRun::Leave(Leave::Logout),
     },
@@ -77,6 +82,21 @@ pub const POWER_DEFS: &[PowerDef] = &[
         run: PowerRun::Command(&["systemctl", "suspend"]),
     },
 ];
+
+impl PowerDef {
+    /// Localized display label for this power entry honoring the active NFUA OS locale.
+    pub fn localized_label(&self) -> &'static str {
+        match self.key {
+            "switch" => i18n::tr("Switch user"),
+            "lock" => i18n::t(MsgKey::Lock),
+            "logoff" => i18n::t(MsgKey::SignOut),
+            "restart" => i18n::t(MsgKey::Restart),
+            "shutdown" => i18n::t(MsgKey::ShutDown),
+            "sleep" => i18n::t(MsgKey::Sleep),
+            _ => self.label,
+        }
+    }
+}
 
 /// Identifies which Start Menu trigger owns an open flyout popup window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +238,7 @@ pub struct OpenFlyout {
     pub hovered_idx: Option<usize>,
     pub selected_idx: Option<usize>,
     pub pressed_idx: Option<usize>,
+    pub pinned: bool,
     pub left_style: bool,
     pub has_icons: bool,
     pub cols: usize,
@@ -312,6 +333,47 @@ pub struct PendingHover {
     pub delay: Duration,
 }
 
+/// Padding (px) added above and below the open flyout's near edge when building the safe
+/// triangle, so a glide aimed at the flyout's first / last row still counts.
+pub const SAFE_TRIANGLE_PAD_PX: i32 = 6;
+
+/// Exact 2D point-in-triangle test (barycentric sign test in integer-exact `i64` arithmetic;
+/// points on an edge count as inside). Degenerate (zero-area) triangles contain only points on
+/// their segment.
+pub fn point_in_triangle(p: (i32, i32), a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+    let cross = |o: (i32, i32), u: (i32, i32), v: (i32, i32)| -> i64 {
+        (i64::from(u.0) - i64::from(o.0)) * (i64::from(v.1) - i64::from(o.1))
+            - (i64::from(u.1) - i64::from(o.1)) * (i64::from(v.0) - i64::from(o.0))
+    };
+    let d1 = cross(a, b, p);
+    let d2 = cross(b, c, p);
+    let d3 = cross(c, a, p);
+    let has_neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let has_pos = d1 > 0 || d2 > 0 || d3 > 0;
+    if has_neg && has_pos {
+        return false;
+    }
+    if d1 == 0 && d2 == 0 && d3 == 0 {
+        // Degenerate triangle: inside only when on the bounding segment of the three points.
+        let (xs, ys) = ([a.0, b.0, c.0], [a.1, b.1, c.1]);
+        let (x0, x1) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+        let (y0, y1) = (*ys.iter().min().unwrap(), *ys.iter().max().unwrap());
+        return (x0..=x1).contains(&p.0) && (y0..=y1).contains(&p.1);
+    }
+    true
+}
+
+/// The safe triangle from `apex` (where the pointer left the owning trigger row, or its previous
+/// position while gliding) to the two near corners of the flyout `rect` (`[x, y, w, h]` in root
+/// coordinates), padded vertically by [`SAFE_TRIANGLE_PAD_PX`]. The near edge is the flyout's left
+/// edge when it opens to the right of the apex and its right edge when it opens to the left.
+pub fn safe_triangle(apex: (i32, i32), rect: [i32; 4]) -> [(i32, i32); 3] {
+    let near_x = if apex.0 <= rect[0] { rect[0] } else { rect[0] + rect[2] - 1 };
+    let top = rect[1] - SAFE_TRIANGLE_PAD_PX;
+    let bottom = rect[1] + rect[3] - 1 + SAFE_TRIANGLE_PAD_PX;
+    [apex, (near_x, top), (near_x, bottom)]
+}
+
 /// Outcome of processing pointer motion across Start Menu + optional open Flyout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MotionEffect {
@@ -322,12 +384,24 @@ pub struct MotionEffect {
 /// Pure, unit-testable hover state machine controlling `hover_ms` flyovers,
 /// diagonal flyout entry, `All Programs`/`Back` one-switch-per-visit arming,
 /// and Modern layout hover tooltips.
+///
+/// **Safe triangle:** while a hover-opened flyout is open, the pointer may glide diagonally from
+/// its owning trigger row across other rows towards the flyout. Each motion is tested against the
+/// triangle from the previous pointer position (on the owning row, or already gliding) to the
+/// flyout's near corners ([`safe_triangle`]); inside it nothing switches or closes. A move that
+/// leaves the triangle (straight down the menu, away from the flyout) falls back to the normal
+/// `hover_ms` switch / dismiss. Pinned (click-opened) flyouts never auto-close either way.
 #[derive(Debug)]
 pub struct HoverController {
     pub pending: Option<PendingHover>,
     pub all_programs_armed: bool,
     pub tooltip_hover: Option<(usize, Instant)>,
     pub active_tooltip: Option<(usize, String)>,
+    /// Root position of the previous motion event.
+    pub last_root_pos: Option<(i32, i32)>,
+    /// Apex of the safe triangle: the last point on the owning trigger row (or the previous point
+    /// of a glide still inside the triangle) and the flyout kind that row opens.
+    pub safe_anchor: Option<((i32, i32), FlyoutKind)>,
 }
 
 impl Default for HoverController {
@@ -343,6 +417,8 @@ impl HoverController {
             all_programs_armed: true,
             tooltip_hover: None,
             active_tooltip: None,
+            last_root_pos: None,
+            safe_anchor: None,
         }
     }
 
@@ -351,6 +427,22 @@ impl HoverController {
         self.all_programs_armed = true;
         self.tooltip_hover = None;
         self.active_tooltip = None;
+        self.last_root_pos = None;
+        self.safe_anchor = None;
+    }
+
+    /// True while the pointer at `p` glides inside the safe triangle towards the hover-opened
+    /// `fly` from the recorded anchor (only for the flyout the anchor's row owns).
+    pub fn in_safe_triangle(&self, p: (i32, i32), fly: &OpenFlyout) -> bool {
+        if fly.pinned {
+            return false;
+        }
+        let Some((apex, kind)) = self.safe_anchor.as_ref() else { return false };
+        if *kind != fly.kind || *apex == p {
+            return false;
+        }
+        let [a, b, c] = safe_triangle(*apex, fly.rect);
+        point_in_triangle(p, a, b, c)
     }
 
     /// Disarm `All Programs` / `Back` hover switching until the pointer leaves that row.
@@ -444,13 +536,50 @@ impl HoverController {
         open_flyout: &mut Option<OpenFlyout>,
         trigger_for_hb: impl Fn(&HitBox) -> Option<HoverTrigger>,
     ) -> MotionEffect {
+        let eff = self.motion_inner(
+            root_x,
+            root_y,
+            now,
+            layout,
+            hover_ms,
+            win_rect,
+            hit_boxes,
+            hover_idx,
+            open_flyout,
+            trigger_for_hb,
+        );
+        self.last_root_pos = Some((root_x, root_y));
+        eff
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn motion_inner(
+        &mut self,
+        root_x: i32,
+        root_y: i32,
+        now: Instant,
+        layout: MenuLayout,
+        hover_ms: u64,
+        win_rect: [i32; 4],
+        hit_boxes: &[HitBox],
+        hover_idx: &mut Option<usize>,
+        open_flyout: &mut Option<OpenFlyout>,
+        trigger_for_hb: impl Fn(&HitBox) -> Option<HoverTrigger>,
+    ) -> MotionEffect {
         let mut eff = MotionEffect::default();
+        // Safe triangle: is this motion a glide from the anchor towards the hover-opened flyout?
+        let gliding = open_flyout
+            .as_ref()
+            .filter(|f| !f.contains_root(root_x, root_y))
+            .map(|f| self.in_safe_triangle((root_x, root_y), f))
+            .unwrap_or(false);
 
         // 1. Flyout sits ABOVE main window in Z-order: check flyout bounds FIRST!
         if let Some(ref mut fly) = open_flyout {
             if fly.contains_root(root_x, root_y) {
                 // Entering/moving inside flyout cancels any pending close/switch immediately!
                 self.pending = None;
+                self.safe_anchor = None;
                 self.all_programs_armed = true;
                 let new_fly_hov = fly.hit_test_root(root_x, root_y);
                 if fly.hovered_idx != new_fly_hov {
@@ -523,11 +652,31 @@ impl HoverController {
                 self.all_programs_armed = true;
             }
 
+            let fly_pinned = open_flyout.as_ref().map(|f| f.pinned).unwrap_or(false);
+
+            // Remember the apex for the next motion: the point on a row that owns a flyout, or
+            // the current point while the glide is still inside the triangle.
+            let owner_kind = match &trigger {
+                Some(HoverTrigger::Flyout(kind)) => Some(kind.clone()),
+                _ => None,
+            };
+            let owns_open = owner_kind.is_some() && owner_kind.as_ref() == open_flyout.as_ref().map(|f| &f.kind);
+            if gliding && !owns_open {
+                // Gliding diagonally across other rows towards the hover-opened flyout: keep it
+                // alive and never switch away mid-glide.
+                if let Some((apex, _)) = self.safe_anchor.as_mut() {
+                    *apex = (root_x, root_y);
+                }
+                self.pending = None;
+                return eff;
+            }
+            self.safe_anchor = owner_kind.map(|k| ((root_x, root_y), k));
+
             match trigger {
                 Some(HoverTrigger::ToggleAllPrograms) => {
                     if self.all_programs_armed {
                         self.schedule(PendingHoverOp::ToggleAllPrograms, now, hover_ms);
-                    } else if open_flyout.is_some() {
+                    } else if open_flyout.is_some() && !fly_pinned {
                         self.schedule(PendingHoverOp::CloseFlyout, now, hover_ms);
                     } else {
                         self.pending = None;
@@ -537,19 +686,21 @@ impl HoverController {
                     if open_flyout.as_ref().map(|f| &f.kind) == Some(&kind) {
                         // Pointer returned to the owning trigger row: keep flyout alive!
                         self.pending = None;
-                    } else if let Some(hb) = new_hover.and_then(|i| hit_boxes.get(i)) {
-                        let anchor_root = [win_rect[0] + hb.x, win_rect[1] + hb.y, hb.w, hb.h];
-                        self.schedule(
-                            PendingHoverOp::OpenFlyout { kind, anchor_root },
-                            now,
-                            hover_ms,
-                        );
+                    } else if !fly_pinned {
+                        if let Some(hb) = new_hover.and_then(|i| hit_boxes.get(i)) {
+                            let anchor_root = [win_rect[0] + hb.x, win_rect[1] + hb.y, hb.w, hb.h];
+                            self.schedule(
+                                PendingHoverOp::OpenFlyout { kind, anchor_root },
+                                now,
+                                hover_ms,
+                            );
+                        }
                     }
                 }
                 None => {
-                    if open_flyout.is_some() {
-                        // Diagonal grace: wait `hover_ms` before closing so diagonal sweeps
-                        // from a row into its flyout don't prematurely dismiss it!
+                    if open_flyout.is_some() && !fly_pinned {
+                        // Diagonal grace: wait `hover_ms` before closing hover-opened flyouts.
+                        // Click-opened (pinned) flyouts like Modern Power never auto-close on hover!
                         self.schedule(PendingHoverOp::CloseFlyout, now, hover_ms);
                     } else {
                         self.pending = None;
@@ -562,6 +713,17 @@ impl HoverController {
         // 3. Outside BOTH flyout and main window
         self.all_programs_armed = true;
         self.tooltip_hover = None;
+        if gliding {
+            // Still on the way to the flyout (it may reach past the menu's edge): keep it alive.
+            if matches!(self.pending.as_ref().map(|p| &p.op), Some(PendingHoverOp::CloseFlyout)) {
+                self.pending = None;
+            }
+            if let Some((apex, _)) = self.safe_anchor.as_mut() {
+                *apex = (root_x, root_y);
+            }
+        } else {
+            self.safe_anchor = None;
+        }
         // Never open a new flyout or flip All Programs after pointer has already left the menu!
         if !matches!(
             self.pending.as_ref().map(|p| &p.op),
@@ -610,11 +772,11 @@ pub fn build_recent_items_flyout(recent_files: &[RecentFile]) -> Vec<FlyoutItem>
                 label,
                 FlyoutAction::OpenRecentFile(f.path.to_string_lossy().to_string()),
             )
-            .with_icon("text-x-generic")
+            .with_icon(f.kind.icon_name())
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -623,12 +785,13 @@ pub fn build_control_panel_flyout(cp_items: &[ControlPanelEntry]) -> Vec<FlyoutI
     let mut items: Vec<FlyoutItem> = cp_items
         .iter()
         .map(|cp| {
-            FlyoutItem::action(&cp.name, FlyoutAction::RunControlPanel(cp.id.clone()))
+            let label = i18n::tr_dyn(&cp.name);
+            FlyoutItem::action(label.as_ref(), FlyoutAction::RunControlPanel(cp.id.clone()))
                 .with_icon(&cp.icon)
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -641,7 +804,7 @@ pub fn build_power_flyout(exclude_key: Option<&str>) -> Vec<FlyoutItem> {
             continue;
         }
         items.push(FlyoutItem::action(
-            d.label,
+            d.localized_label(),
             FlyoutAction::PowerAction(d.key.to_string()),
         ));
         had_first = true;
@@ -654,7 +817,10 @@ pub fn build_power_flyout(exclude_key: Option<&str>) -> Vec<FlyoutItem> {
         items.push(FlyoutItem::separator());
     }
     for d in second {
-        let mut it = FlyoutItem::action(d.label, FlyoutAction::PowerAction(d.key.to_string()));
+        let mut it = FlyoutItem::action(
+            d.localized_label(),
+            FlyoutAction::PowerAction(d.key.to_string()),
+        );
         if d.key == "shutdown" {
             it = it.with_danger();
         }
@@ -692,7 +858,7 @@ pub fn build_app_jump_list_flyout(app: &DesktopApp, all_apps: &[DesktopApp]) -> 
         );
     }
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -707,7 +873,8 @@ pub fn build_folder_flyout(
             .iter()
             .enumerate()
             .map(|(idx, lk)| {
-                FlyoutItem::action(lk.label, FlyoutAction::OpenLink(lk.url)).with_link_idx(idx)
+                FlyoutItem::action(i18n::tr(lk.label), FlyoutAction::OpenLink(lk.url))
+                    .with_link_idx(idx)
             })
             .collect();
     }
@@ -718,7 +885,7 @@ pub fn build_folder_flyout(
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -727,6 +894,8 @@ pub fn build_folder_flyout(
 // Flyout Layout & Exact Screen Clamping (Single + Multi-Column)
 // ---------------------------------------------------------------------------
 
+/// Classic geometry (sharp classic flyouts; unchanged 1:1 layout).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn layout_flyout(
     kind: FlyoutKind,
@@ -740,20 +909,95 @@ pub fn layout_flyout(
     icon_size: i32,
     text_engine: &mut Option<TextEngine>,
 ) -> OpenFlyout {
+    layout_flyout_styled(
+        kind, items, anchor_root, win_rect, scr_w, scr_h, scale, font_px, icon_size, text_engine,
+        false,
+    )
+}
+
+/// Gap (logical px) between the Modern Power popup's bottom edge and the footer bar top.
+pub const MODERN_POWER_GAP_LPX: i32 = 8;
+/// Corner radius (logical px) of Modern (Titanium Neon) flyout popups.
+pub const MODERN_FLYOUT_RADIUS_LPX: i32 = 10;
+
+/// Modern (Titanium Neon) flyouts are used only for the Modern layout under `UiStyle::Modern`;
+/// the Classic layout and the Classic UI style keep their sharp 1:1 flyouts.
+pub fn flyout_uses_modern(layout: MenuLayout, ui_style: UiStyle) -> bool {
+    layout == MenuLayout::Modern && ui_style.is_modern()
+}
+
+/// X11 SHAPE radius in physical px for a flyout window (`0` = plain rectangle).
+pub fn flyout_shape_radius_px(modern: bool, w: i32, h: i32, scale: f32) -> i32 {
+    if modern {
+        ModernTokens::radius_px(MODERN_FLYOUT_RADIUS_LPX, w, h, scale)
+    } else {
+        0
+    }
+}
+
+/// Flyout colors (surface, hairline, ink, divider, hover pill).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlyoutColors {
+    /// Color behind the rounded shape (anti-aliased edge blend target).
+    pub outside: Rgb,
+    pub bg: Rgb,
+    pub border: Rgb,
+    pub fg: Rgb,
+    pub dis_fg: Rgb,
+    pub sep: Rgb,
+    pub sel_bg: Rgb,
+    pub sel_border: Rgb,
+    pub danger: Rgb,
+}
+
+/// Titanium Neon popup colors from the shared Modern design tokens, matching the
+/// Modern Start Menu panel (and the shell-wide Modern context menus).
+pub fn modern_flyout_colors(tok: &ModernTokens) -> FlyoutColors {
+    FlyoutColors {
+        outside: tok.canvas,
+        bg: tok.card,
+        border: tok.border_strong,
+        fg: tok.text,
+        dis_fg: tok.muted,
+        sep: tok.border,
+        sel_bg: tok.accent_soft,
+        sel_border: nfua_common_rs::modern_ui::mix_rgb(tok.accent_soft, tok.accent, 0.55),
+        danger: tok.danger,
+    }
+}
+
+/// Modern geometry: anchored above the footer cell `anchor_root` (`[x, footer_top, w, h]`)
+/// with a clean `MODERN_POWER_GAP_LPX` gap and zero overlap; roomier rounded rows.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_flyout_styled(
+    kind: FlyoutKind,
+    items: Vec<FlyoutItem>,
+    anchor_root: [i32; 4],
+    win_rect: [i32; 4],
+    scr_w: i32,
+    scr_h: i32,
+    scale: f32,
+    font_px: i32,
+    icon_size: i32,
+    text_engine: &mut Option<TextEngine>,
+    modern: bool,
+) -> OpenFlyout {
     let p = |v: i32| ((v as f32) * scale).round() as i32;
     let left_style = kind.is_left_style();
     let has_icons = items
         .iter()
         .any(|it| it.icon.is_some() || it.link_idx.is_some());
 
-    let pad = p(4);
+    let pad = if modern { p(6) } else { p(4) };
     let col_gap = p(5);
     let row_h = if left_style {
         p(icon_size.max(20) + 6)
+    } else if modern {
+        p(30)
     } else {
         p(26)
     };
-    let sep_h = p(8);
+    let sep_h = if modern { p(9) } else { p(8) };
     let f_lpx = font_px.clamp(11, 16) as f32;
     let ico_pad = if has_icons {
         if left_style {
@@ -770,7 +1014,11 @@ pub fn layout_flyout(
     } else {
         p(205)
     };
-    let max_col_w = p(320);
+    let max_col_w = if matches!(kind, FlyoutKind::ControlPanel) {
+        p(400)
+    } else {
+        p(320)
+    };
 
     let mut col_w = min_col_w;
     for it in &items {
@@ -838,7 +1086,8 @@ pub fn layout_flyout(
         FlyoutKind::Power { exclude_main: false } => {
             // Modern Power button in footer: right-aligned directly above Power button
             let x = (anchor_root[0] + anchor_root[2] - fw).clamp(0, (scr_w - fw).max(0));
-            let y = (anchor_root[1] - fh - p(4)).clamp(0, (work_bottom - fh).max(0));
+            let gap = if modern { p(MODERN_POWER_GAP_LPX) } else { p(4) };
+            let y = (anchor_root[1] - fh - gap).clamp(0, (work_bottom - fh).max(0));
             (x, y)
         }
         FlyoutKind::Power { exclude_main: true } => {
@@ -885,6 +1134,7 @@ pub fn layout_flyout(
         hovered_idx: None,
         selected_idx: None,
         pressed_idx: None,
+        pinned: false,
         left_style,
         has_icons,
         cols,
@@ -898,6 +1148,7 @@ pub fn layout_flyout(
 // 200% HiDPI Flyout Renderer (Exact Dark + Light + Left-Pane Theme Parity)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_flyout(
     surface: &mut ShmSurface,
@@ -906,59 +1157,68 @@ pub fn paint_flyout(
     icons: &mut IconCache,
     cfg: &MenuSettings,
     theme_mode: ThemeMode,
+    ui_style: UiStyle,
     accent: Rgb,
     scale: f32,
 ) {
+    paint_flyout_with_tokens(
+        surface, flyout, engine, icons, cfg, theme_mode, ui_style, accent, None, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_flyout_with_tokens(
+    surface: &mut ShmSurface,
+    flyout: &OpenFlyout,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    ui_style: UiStyle,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+) {
+    if flyout_uses_modern(cfg.layout, ui_style) {
+        if let Some(tok) = tokens {
+            paint_flyout_modern(surface, flyout, engine, icons, cfg, tok, scale);
+        } else {
+            let accent_hex = crate::render_modern::rgb_to_hex(accent);
+            let tok = crate::render_modern::resolve_shell_modern_tokens(
+                theme_mode == ThemeMode::Light,
+                &accent_hex,
+            );
+            paint_flyout_modern(surface, flyout, engine, icons, cfg, &tok, scale);
+        }
+        return;
+    }
     let p = |v: i32| ((v as f32) * scale).round() as i32;
     let w = surface.width() as i32;
     let h = surface.height() as i32;
     let dark = theme_mode == ThemeMode::Dark;
-    let pal = build_classic_palette(theme_mode, &cfg.left_theme, accent);
+    let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
 
-    // Exact Python RIGHT_LOOKS / LEFT_LOOKS menu colors
+    // Exact Python RIGHT_LOOKS / LEFT_LOOKS menu colors (with 1-click theme override support)
     let (bg, border, fg, dis_fg, sep_col, sel_bg, sel_border, light_grad) = if flyout.left_style {
-        let menu_border = if pal.is_light_left {
-            (0x97, 0x97, 0x97)
-        } else if cfg.left_theme == "black" {
-            (0xa0, 0xa0, 0xa0)
-        } else {
-            (0x4a, 0x4a, 0x4a)
-        };
-        let dis = if pal.is_light_left {
-            (0x8a, 0x8a, 0x8a)
-        } else {
-            (0x9a, 0x9a, 0x9a)
-        };
         (
             pal.left_bg,
-            menu_border,
+            pal.flyout_left_border,
             pal.left_text,
-            dis,
+            pal.flyout_left_dis,
             pal.left_line,
             pal.left_sel,
             pal.left_sel_border,
             pal.is_light_left,
         )
-    } else if dark {
-        (
-            (0x23, 0x23, 0x23),
-            (0x5a, 0x5a, 0x5a),
-            (0xff, 0xff, 0xff),
-            (0x8a, 0x8a, 0x8a),
-            (0x3c, 0x3c, 0x3c),
-            (0x38, 0x38, 0x38),
-            (0x7a, 0x7a, 0x7a),
-            false,
-        )
     } else {
         (
-            (0xff, 0xff, 0xff),
-            (0x97, 0x97, 0x97),
-            (0x00, 0x00, 0x00),
-            (0x6d, 0x6d, 0x6d),
-            (0xd0, 0xd0, 0xd0),
-            (0xcc, 0xe8, 0xff),
-            (0x99, 0xd1, 0xff),
+            pal.flyout_right_bg,
+            pal.flyout_right_border,
+            pal.flyout_right_fg,
+            pal.flyout_right_dis,
+            pal.flyout_right_sep,
+            pal.flyout_right_sel,
+            pal.flyout_right_sel_border,
             false,
         )
     };
@@ -1045,7 +1305,9 @@ pub fn paint_flyout(
         let text_col = if !item.enabled {
             dis_fg
         } else if item.danger && is_hot {
-            if dark {
+            if let Some(tok) = tokens {
+                nfua_common_rs::theme::ensure_visible_on_bg(tok.danger, sel_bg, 4.5)
+            } else if dark {
                 (0xff, 0x7b, 0x7b)
             } else {
                 (0xc4, 0x2b, 0x1c)
@@ -1061,6 +1323,97 @@ pub fn paint_flyout(
             ry,
             rh,
             rx + rw - p(8),
+            &item.label,
+            f_lpx,
+            scale,
+            FontRole::UiRegular,
+            text_col,
+        );
+    }
+}
+
+/// Titanium Neon flyout renderer: rounded card + hairline, rounded hover pills, inset dividers.
+/// The window itself gets a matching X11 SHAPE mask (`flyout_shape_radius_px`).
+pub fn paint_flyout_modern(
+    surface: &mut ShmSurface,
+    flyout: &OpenFlyout,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let p = |v: i32| ((v as f32) * scale).round() as i32;
+    let w = surface.width() as i32;
+    let h = surface.height() as i32;
+    let c = modern_flyout_colors(tok);
+    let bw = scale.max(1.0);
+    let r = flyout_shape_radius_px(true, w, h, scale) as f32;
+
+    surface.clear(c.outside);
+    draw_rounded_rect(surface, 0, 0, w, h, r, c.bg, Some((c.border, bw)));
+    if flyout.cols > 1 {
+        for col in 1..flyout.cols {
+            let div_x = flyout.pad
+                + (col as i32) * flyout.col_w
+                + (col as i32 - 1) * flyout.col_gap
+                + flyout.col_gap / 2;
+            surface.fill_rect(div_x, flyout.pad + p(4), 1, (h - flyout.pad * 2 - p(8)).max(1), c.sep);
+        }
+    }
+
+    let f_lpx = cfg.font_px.clamp(11, 16) as f32;
+    let ico_sz = if flyout.left_style {
+        p(cfg.icon_size.clamp(16, 26))
+    } else {
+        p(16)
+    };
+    let active = flyout.active_idx();
+    let pill_r = p(6) as f32;
+
+    for (idx, (item, rect)) in flyout.items.iter().zip(flyout.item_rects.iter()).enumerate() {
+        let [rx, ry, rw, rh] = *rect;
+        if item.is_separator {
+            surface.fill_rect(rx + p(10), ry + rh / 2, (rw - p(20)).max(1), 1, c.sep);
+            continue;
+        }
+        let is_pressed =
+            flyout.pressed_idx == Some(idx) && flyout.hovered_idx == Some(idx) && item.is_selectable();
+        let is_hot = active == Some(idx) && item.is_selectable();
+        if is_pressed {
+            let fill = blend_rgb(c.sel_border, c.sel_bg, 0.30);
+            draw_rounded_rect(surface, rx, ry + p(1), rw, rh - p(2), pill_r, fill, Some((c.sel_border, bw)));
+        } else if is_hot {
+            draw_rounded_rect(surface, rx, ry + p(1), rw, rh - p(2), pill_r, c.sel_bg, Some((c.sel_border, bw)));
+        }
+
+        let mut tx = rx + p(12);
+        if flyout.has_icons {
+            let ix = rx + p(8);
+            let iy = ry + (rh - ico_sz) / 2;
+            if let Some(lidx) = item.link_idx {
+                if let Some(link) = NFUA_OS_LINKS.get(lidx) {
+                    draw_link_icon(surface, icons, engine, link, ix, iy, ico_sz, scale);
+                }
+            } else if let Some(ref ic_name) = item.icon {
+                draw_app_icon(surface, icons, engine, ic_name, &item.label, ix, iy, ico_sz, scale);
+            }
+            tx = ix + ico_sz + p(10);
+        }
+        let text_col = if !item.enabled {
+            c.dis_fg
+        } else if item.danger && is_hot {
+            c.danger
+        } else {
+            c.fg
+        };
+        draw_text_centered_v(
+            surface,
+            engine,
+            tx,
+            ry,
+            rh,
+            rx + rw - p(10),
             &item.label,
             f_lpx,
             scale,
@@ -1401,7 +1754,7 @@ mod tests {
         assert!(fly.step_selection(true));
         assert_eq!(fly.selected_idx, Some(1)); // Lock
         assert!(fly.step_selection(true));
-        assert_eq!(fly.selected_idx, Some(2)); // Log off
+        assert_eq!(fly.selected_idx, Some(2)); // Sign out
         assert!(fly.step_selection(true));
         // Index 3 is Separator -> must skip directly to index 4 (Restart)!
         assert_eq!(fly.selected_idx, Some(4));
@@ -1411,19 +1764,38 @@ mod tests {
 
     #[test]
     fn test_recent_items_and_jump_list_builders() {
-        let rf = vec![RecentFile {
-            path: PathBuf::from("/tmp/report.txt"),
-            title: "report.txt".into(),
-            subtitle: "Documents".into(),
-        }];
+        let rf = vec![RecentFile::new(
+            PathBuf::from("/tmp/report.txt"),
+            "Documents".into(),
+            crate::catalog::FileKind::Document,
+        )];
         let items = build_recent_items_flyout(&rf);
         assert_eq!(items.len(), 1);
         assert!(items[0].is_selectable());
 
+        let mk = |p: &str| {
+            let ext = p.rsplit('.').next().unwrap_or_default();
+            RecentFile::new(PathBuf::from(p), String::new(), crate::catalog::FileKind::from_extension(ext))
+        };
+        let mixed = build_recent_items_flyout(&[
+            mk("/tmp/Snip_20261205_230401_109.png"),
+            mk("/tmp/clip.mp4"),
+            mk("/tmp/report.txt"),
+        ]);
+        assert_eq!(mixed[0].icon.as_deref(), Some("image-x-generic"));
+        assert_eq!(mixed[1].icon.as_deref(), Some("video-x-generic"));
+        assert_eq!(mixed[2].icon.as_deref(), Some("text-x-generic"));
+
+        let _lock = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_locale = i18n::active_locale();
+        let _ = i18n::set_active_locale("en");
         let empty = build_recent_items_flyout(&[]);
         assert_eq!(empty.len(), 1);
         assert!(!empty[0].is_selectable());
         assert_eq!(empty[0].label, "(Empty)");
+        let _ = i18n::set_active_locale(&prev_locale);
     }
 
     #[test]
@@ -1440,6 +1812,8 @@ mod tests {
                 categories: vec!["Game".into()],
                 comment: String::new(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/steam.desktop"),
                 workdir: String::new(),
                 terminal: false,
@@ -1459,6 +1833,8 @@ mod tests {
                 categories: vec!["Game".into()],
                 comment: String::new(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/game1.desktop"),
                 workdir: String::new(),
                 terminal: false,
@@ -1577,5 +1953,238 @@ mod tests {
         );
         assert!(eff.repaint_main);
         assert!(hc.active_tooltip.is_none());
+    }
+
+    #[test]
+    fn test_pinned_modern_power_flyout_never_auto_closes_on_motion() {
+        let mut hc = HoverController::new();
+        let hbs = vec![
+            HitBox::new(500, 620, 44, 44, HitAction::PowerMenu, HitCursor::Arrow),
+        ];
+        let win_rect = [100, 100, 600, 700];
+        let mut hover_idx = None;
+        let mut no_eng = None;
+        let mut open = layout_flyout_styled(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            [600, 700, 44, 64],
+            win_rect,
+            3840,
+            2160,
+            2.0,
+            12,
+            24,
+            &mut no_eng,
+            true,
+        );
+        open.pinned = true;
+        let mut flyout = Some(open);
+        let t0 = Instant::now();
+
+        // Moving pointer across the gap between Power button and Power popup in Modern mode
+        // must NEVER schedule CloseFlyout (previously vanished after 50 ms!).
+        hc.on_pointer_motion(
+            620,
+            715,
+            t0,
+            MenuLayout::Modern,
+            50,
+            win_rect,
+            &hbs,
+            &mut hover_idx,
+            &mut flyout,
+            |_| None,
+        );
+        assert_eq!(hc.take_due_op(t0 + Duration::from_millis(500)), None);
+        assert!(flyout.is_some());
+
+        // Moving pointer into the popup itself highlights the hovered item cleanly
+        let fly_rect = flyout.as_ref().unwrap().rect;
+        let eff = hc.on_pointer_motion(
+            fly_rect[0] + fly_rect[2] / 2,
+            fly_rect[1] + 24,
+            t0 + Duration::from_millis(80),
+            MenuLayout::Modern,
+            50,
+            win_rect,
+            &hbs,
+            &mut hover_idx,
+            &mut flyout,
+            |_| None,
+        );
+        assert!(eff.repaint_flyout);
+        assert!(flyout.as_ref().unwrap().hovered_idx.is_some());
+    }
+
+    #[test]
+    fn test_point_in_triangle_is_exact_on_edges_and_degenerate_cases() {
+        let (a, b, c) = ((0, 0), (100, -50), (100, 150));
+        assert!(point_in_triangle((50, 10), a, b, c));
+        assert!(point_in_triangle((99, 140), a, b, c));
+        assert!(point_in_triangle(a, a, b, c), "vertex");
+        assert!(point_in_triangle((100, 0), a, b, c), "on the near edge");
+        assert!(point_in_triangle((50, -25), a, b, c), "on the upper edge");
+        assert!(!point_in_triangle((0, 10), a, b, c), "straight below the apex");
+        assert!(!point_in_triangle((-1, 0), a, b, c), "behind the apex");
+        assert!(!point_in_triangle((101, 0), a, b, c), "past the near edge");
+        // Winding order does not matter.
+        assert!(point_in_triangle((50, 10), a, c, b));
+        // Degenerate: only the segment itself.
+        assert!(point_in_triangle((5, 5), (0, 0), (10, 10), (20, 20)));
+        assert!(!point_in_triangle((5, 6), (0, 0), (10, 10), (20, 20)));
+        // Large root coordinates stay exact (i64 cross products).
+        assert!(point_in_triangle((30_000, 1), (0, 0), (32_000, -32_000), (32_000, 32_000)));
+        // Safe triangle uses the near edge on either side, padded by 6 px.
+        let t = safe_triangle((600, 1460), [814, 1436, 400, 300]);
+        assert_eq!(t, [(600, 1460), (814, 1430), (814, 1741)]);
+        let t = safe_triangle((900, 500), [400, 450, 300, 200]);
+        assert_eq!(t[1].0, 699, "flyout opening to the left: its right edge is near");
+    }
+
+    fn open_control_panel(win_rect: [i32; 4]) -> OpenFlyout {
+        let mut no_eng = None;
+        layout_flyout(
+            FlyoutKind::ControlPanel,
+            build_control_panel_flyout(&crate::catalog::load_control_panel()),
+            [520, 1436, 290, 64],
+            win_rect,
+            3840,
+            2160,
+            2.0,
+            12,
+            24,
+            &mut no_eng,
+        )
+    }
+
+    #[test]
+    fn test_safe_triangle_keeps_submenu_alive_on_slow_diagonal_glide() {
+        let mut hc = HoverController::new();
+        let hbs = sample_classic_hitboxes();
+        let win_rect = [0, 1000, 814, 980];
+        let mut hover_idx = None;
+        let open = open_control_panel(win_rect);
+        assert_eq!(open.rect[0], 814);
+        let target = (open.rect[0] + 40, open.rect[1] + open.item_rects[3][1] + 10);
+        let mut flyout = Some(open);
+        let t0 = Instant::now();
+        let motion = |hc: &mut HoverController, flyout: &mut Option<OpenFlyout>, hover_idx: &mut Option<usize>, x: i32, y: i32, t: Instant| {
+            hc.on_pointer_motion(x, y, t, MenuLayout::Classic, 50, win_rect, &hbs, hover_idx, flyout, classic_trigger)
+        };
+        // Resting on the owning "Control Panel" row anchors the triangle.
+        motion(&mut hc, &mut flyout, &mut hover_idx, 600, 1460, t0);
+        assert!(hc.pending.is_none());
+        assert_eq!(hc.last_root_pos, Some((600, 1460)));
+        // Slow glide (40 ms per step, almost one hover_ms each) down-right across the
+        // non-flyout "Settings" row towards the flyout: never a close, never a switch.
+        let path = [(640, 1490), (680, 1515), (720, 1538), (760, 1552), (800, 1560)];
+        let mut t = t0;
+        for (i, &(x, y)) in path.iter().enumerate() {
+            t += Duration::from_millis(40);
+            motion(&mut hc, &mut flyout, &mut hover_idx, x, y, t);
+            assert!(hc.pending.is_none(), "step {i} ({x},{y}): glide keeps the flyout alive");
+            assert_eq!(hc.take_due_op(t + Duration::from_millis(500)), None);
+            assert!(flyout.is_some());
+        }
+        assert_eq!(hover_idx, Some(7), "the row under the pointer still highlights");
+        // Arriving in the flyout hovers its row; nothing is ever due.
+        t += Duration::from_millis(40);
+        motion(&mut hc, &mut flyout, &mut hover_idx, target.0, target.1, t);
+        assert!(hc.pending.is_none());
+        assert!(flyout.as_ref().unwrap().hovered_idx.is_some());
+        assert_eq!(hc.take_due_op(t + Duration::from_secs(2)), None);
+        assert!(hc.safe_anchor.is_none(), "inside the flyout the triangle is done");
+    }
+
+    #[test]
+    fn test_vertical_move_outside_safe_triangle_switches_or_dismisses_after_hover_ms() {
+        let hbs = sample_classic_hitboxes();
+        let win_rect = [0, 1000, 814, 980];
+        let t0 = Instant::now();
+
+        // Straight down from the owning row onto "Settings": outside the triangle -> close.
+        let mut hc = HoverController::new();
+        let mut hover_idx = None;
+        let mut flyout = Some(open_control_panel(win_rect));
+        hc.on_pointer_motion(600, 1460, t0, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        let t1 = t0 + Duration::from_millis(30);
+        hc.on_pointer_motion(600, 1530, t1, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        assert!(!hc.in_safe_triangle((600, 1530), flyout.as_ref().unwrap()));
+        assert_eq!(hc.take_due_op(t1 + Duration::from_millis(20)), None, "still within hover_ms");
+        assert_eq!(hc.take_due_op(t1 + Duration::from_millis(55)), Some(PendingHoverOp::CloseFlyout));
+
+        // Straight up onto "Recent Items": outside the triangle -> switch to that flyout.
+        let mut hc = HoverController::new();
+        let mut hover_idx = None;
+        let mut flyout = Some(open_control_panel(win_rect));
+        hc.on_pointer_motion(600, 1460, t0, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        hc.on_pointer_motion(600, 1420, t1, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        let t2 = t1 + Duration::from_millis(30);
+        hc.on_pointer_motion(600, 1330, t2, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        assert_eq!(hc.take_due_op(t2 + Duration::from_millis(20)), None);
+        assert!(matches!(
+            hc.take_due_op(t2 + Duration::from_millis(55)),
+            Some(PendingHoverOp::OpenFlyout { kind: FlyoutKind::RecentItems, .. })
+        ));
+
+        // A diagonal glide that turns away (back left, away from the flyout) leaves the triangle.
+        let mut hc = HoverController::new();
+        let mut hover_idx = None;
+        let mut flyout = Some(open_control_panel(win_rect));
+        hc.on_pointer_motion(600, 1460, t0, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        hc.on_pointer_motion(650, 1510, t1, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        assert!(hc.pending.is_none(), "first glide step is inside");
+        hc.on_pointer_motion(560, 1530, t2, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        assert_eq!(hc.take_due_op(t2 + Duration::from_millis(55)), Some(PendingHoverOp::CloseFlyout));
+    }
+
+    #[test]
+    fn test_safe_triangle_never_applies_to_pinned_flyouts() {
+        let hbs = sample_classic_hitboxes();
+        let win_rect = [0, 1000, 814, 980];
+        let mut hc = HoverController::new();
+        let mut hover_idx = None;
+        let mut open = open_control_panel(win_rect);
+        open.pinned = true;
+        let mut flyout = Some(open);
+        let t0 = Instant::now();
+        hc.on_pointer_motion(600, 1460, t0, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+        assert!(!hc.in_safe_triangle((650, 1505), flyout.as_ref().unwrap()));
+        for (i, &(x, y)) in [(650, 1505), (600, 1530), (600, 1600)].iter().enumerate() {
+            let t = t0 + Duration::from_millis(30 * (i as u64 + 1));
+            hc.on_pointer_motion(x, y, t, MenuLayout::Classic, 50, win_rect, &hbs, &mut hover_idx, &mut flyout, classic_trigger);
+            assert_ne!(hc.take_due_op(t + Duration::from_secs(1)), Some(PendingHoverOp::CloseFlyout));
+        }
+        assert!(flyout.is_some());
+        hc.reset();
+        assert!(hc.safe_anchor.is_none() && hc.last_root_pos.is_none());
+    }
+
+    #[test]
+    fn control_panel_flyout_widens_up_to_400_lpx_for_long_ukrainian_labels() {
+        let long_items = vec![FlyoutItem::action(
+            "Центр мережевих підключень і спільного доступу",
+            FlyoutAction::RunControlPanel("net.desktop".into()),
+        )
+        .with_icon("control-center")];
+        let win_rect = [0, 500, 814, 980];
+        let mut no_eng = None;
+        let fly = layout_flyout(
+            FlyoutKind::ControlPanel,
+            long_items,
+            [400, 700, 320, 64],
+            win_rect,
+            3840,
+            2160,
+            1.0,
+            13,
+            24,
+            &mut no_eng,
+        );
+        assert!(
+            fly.col_w > 320 && fly.col_w <= 400,
+            "Control Panel flyout col_w should widen past 320 up to 400 lpx: {}",
+            fly.col_w
+        );
     }
 }

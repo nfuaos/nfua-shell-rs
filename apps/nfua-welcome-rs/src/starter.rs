@@ -280,28 +280,6 @@ fn default_categories() -> Vec<AppCategory> {
                     flatpak: None,
                     installed: false,
                 },
-                AppItem {
-                    id: "sunshine".into(),
-                    title: "Sunshine".into(),
-                    summary: "Low-latency game streaming host for Moonlight".into(),
-                    source: "Flathub".into(),
-                    kind: "program".into(),
-                    prominent: false,
-                    package: None,
-                    flatpak: Some("dev.lizardbyte.app.Sunshine".into()),
-                    installed: false,
-                },
-                AppItem {
-                    id: "moonlight".into(),
-                    title: "Moonlight".into(),
-                    summary: "Stream games from your gaming PC to this one".into(),
-                    source: "Flathub".into(),
-                    kind: "program".into(),
-                    prominent: false,
-                    package: None,
-                    flatpak: Some("com.moonlight_stream.Moonlight".into()),
-                    installed: false,
-                },
             ],
         },
         AppCategory {
@@ -597,30 +575,83 @@ pub fn now() -> StarterState {
 }
 
 pub fn launch_entry_argv(entry_id: &str) -> Option<Vec<String>> {
-    if !all_known_ids().contains(entry_id) {
+    launch_entries_argv(&[entry_id.to_string()])
+}
+
+/// Build an `nfua-install` command passing one or more validated starter app IDs cleanly.
+pub fn launch_entries_argv(entry_ids: &[String]) -> Option<Vec<String>> {
+    let known = all_known_ids();
+    let mut valid = Vec::new();
+    for raw in entry_ids {
+        let id = raw.trim();
+        if known.contains(id) && !valid.iter().any(|x| x == id) {
+            valid.push(id.to_string());
+        }
+    }
+    if valid.is_empty() {
         return None;
     }
     let cmd = safety::app_command("nfua-install")?;
-    Some(vec![
+    let mut argv = vec![
         cmd.to_string_lossy().into_owned(),
         "--page".to_string(),
         "browse".to_string(),
         "--entry".to_string(),
-        entry_id.to_string(),
-    ])
+    ];
+    argv.extend(valid);
+    Some(argv)
 }
 
 pub fn launch_entry(entry_id: &str) -> Result<Value, Refused> {
+    launch_entries(&[entry_id.to_string()])
+}
+
+/// Open NFUA Store with ALL selected starter apps (never silently dropping apps #2..#N).
+pub fn launch_entries(entry_ids: &[String]) -> Result<Value, Refused> {
     safety::require()?;
-    if !all_known_ids().contains(entry_id) {
-        return Ok(json!({ "ok": false, "argv": Value::Null, "entry": entry_id, "error": format!("unknown catalog entry id: {entry_id:?}") }));
+    let known = all_known_ids();
+    let mut valid = Vec::new();
+    for raw in entry_ids {
+        let id = raw.trim();
+        if !known.contains(id) {
+            return Ok(json!({
+                "ok": false,
+                "argv": Value::Null,
+                "entry": id,
+                "entries": entry_ids,
+                "error": format!("unknown catalog entry id: {id:?}")
+            }));
+        }
+        if !valid.iter().any(|x| x == id) {
+            valid.push(id.to_string());
+        }
     }
-    let Some(argv) = launch_entry_argv(entry_id) else {
-        return Ok(json!({ "ok": false, "argv": Value::Null, "entry": entry_id, "error": "NFUA Store is not installed." }));
+    if valid.is_empty() {
+        return Ok(json!({ "ok": true, "argv": Value::Null, "entries": [] }));
+    }
+    let Some(argv) = launch_entries_argv(&valid) else {
+        return Ok(json!({
+            "ok": false,
+            "argv": Value::Null,
+            "entry": valid.first(),
+            "entries": valid,
+            "error": "NFUA Store is not installed."
+        }));
     };
     match safety::spawn_detached(&argv) {
-        Ok(()) => Ok(json!({ "ok": true, "argv": argv, "entry": entry_id })),
-        Err(e) => Ok(json!({ "ok": false, "argv": argv, "entry": entry_id, "error": e })),
+        Ok(()) => Ok(json!({
+            "ok": true,
+            "argv": argv,
+            "entry": valid.first(),
+            "entries": valid,
+        })),
+        Err(e) => Ok(json!({
+            "ok": false,
+            "argv": argv,
+            "entry": valid.first(),
+            "entries": valid,
+            "error": e,
+        })),
     }
 }
 

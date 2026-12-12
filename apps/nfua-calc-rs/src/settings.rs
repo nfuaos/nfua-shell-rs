@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::monitor_scale::convert_len;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self, ThemeTarget};
 use serde_json::{json, Map, Value};
@@ -14,6 +15,32 @@ use serde_json::{json, Map, Value};
 use crate::engine::{ANGLES, BASE_ORDER, CATEGORIES, PROG_LAYOUTS, SHIFT_MODES, WORD_ORDER};
 
 pub const MODES: [&str; 5] = ["standard", "scientific", "programmer", "converter", "currency"];
+
+/// A window size in device px and the UI scale it was measured at (`None`: an older file).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaledSize {
+    pub w: i32,
+    pub h: i32,
+    pub scale: Option<f32>,
+}
+
+impl ScaledSize {
+    pub fn new(w: i32, h: i32, scale: Option<f32>) -> Self {
+        Self { w, h, scale }
+    }
+
+    /// The size at `scale`, converted from the stored px every time (never from an earlier
+    /// conversion), so going back and forth between monitors never drifts by a pixel. A size of
+    /// unknown scale is taken as it is.
+    pub fn at(self, scale: f32) -> (i32, i32) {
+        match self.scale {
+            Some(s) if (s - scale).abs() > 0.001 => {
+                (convert_len(self.w, s, scale), convert_len(self.h, s, scale))
+            }
+            _ => (self.w, self.h),
+        }
+    }
+}
 pub const THEMES: [&str; 3] = ["auto", "light", "dark"];
 
 pub fn resolve_is_dark(theme_pref: &str) -> bool {
@@ -59,10 +86,13 @@ pub struct CalcSettings {
     pub cur_to: String,
     pub dock_tab: String,
     pub maximized: bool,
+    /// Restore place and size of the normal (not maximized, not compact) window. The place is a
+    /// screen position and never scaled; the size is in px at `geometry_scale`.
     pub geometry: Option<[i32; 4]>,
-    /// UI scale `geometry` and `sizes` (device px) were saved at; `None` in older files.
+    /// UI scale the size in `geometry` was measured at; `None` in older files.
     pub geometry_scale: Option<f32>,
-    pub sizes: BTreeMap<String, (i32, i32)>,
+    /// Window size per mode, each with the scale it was measured at.
+    pub sizes: BTreeMap<String, ScaledSize>,
     pub raw_baseline: Map<String, Value>,
 }
 
@@ -183,11 +213,16 @@ impl CalcSettings {
             for (m, v) in sz {
                 if MODES.contains(&m.as_str()) {
                     if let Some(arr) = v.as_array() {
-                        if arr.len() == 2 {
+                        // `[w, h]` at the file's `geometry_scale`, or `[w, h, scale]`.
+                        let own = match arr.get(2) {
+                            None => Some(st.geometry_scale),
+                            Some(v) => v.as_f64().filter(|v| (0.5..=8.0).contains(v)).map(|v| Some(v as f32)),
+                        };
+                        if let (2..=3, Some(scale)) = (arr.len(), own) {
                             if let (Some(w), Some(h)) = (arr[0].as_i64(), arr[1].as_i64()) {
                                 // Same bound as `geometry`: a huge value must not wrap in `as i32`.
                                 if (1..=100_000).contains(&w) && (1..=100_000).contains(&h) {
-                                    st.sizes.insert(m.clone(), (w as i32, h as i32));
+                                    st.sizes.insert(m.clone(), ScaledSize::new(w as i32, h as i32, scale));
                                 }
                             }
                         }
@@ -199,20 +234,42 @@ impl CalcSettings {
         st
     }
 
-    /// Convert the saved window place and sizes to `scale`, so a window keeps its apparent size
-    /// after a DPI change or on another screen. Files without a saved scale are left as they are.
-    pub fn rescale_geometry(&mut self, scale: f32) {
-        if let Some(old) = self.geometry_scale {
-            if (old - scale).abs() > 0.01 {
-                let k = scale / old;
-                let cv = |v: i32| ((v as f32) * k).round() as i32;
-                self.geometry = self.geometry.map(|g| g.map(cv));
-                for (w, h) in self.sizes.values_mut() {
-                    (*w, *h) = (cv(*w).max(1), cv(*h).max(1));
-                }
+    /// The restore rectangle for a window at `scale`: the saved place as it is (a screen position),
+    /// the saved size converted from the scale it was measured at.
+    pub fn geometry_at(&self, scale: f32) -> Option<[i32; 4]> {
+        let [x, y, w, h] = self.geometry?;
+        let (w, h) = ScaledSize::new(w, h, self.geometry_scale).at(scale);
+        Some([x, y, w, h])
+    }
+
+    /// Remember the normal window `rect`, whose size was measured at `scale` (the scale the window
+    /// had when it was last normal, not necessarily the one it has now). A size that is just the
+    /// stored one converted keeps the stored px and scale, so nothing drifts.
+    pub fn set_geometry(&mut self, rect: [i32; 4], scale: f32) {
+        let [x, y, w, h] = rect;
+        if let Some([_, _, ow, oh]) = self.geometry {
+            let old = ScaledSize::new(ow, oh, self.geometry_scale);
+            if old.at(scale) == (w, h) {
+                self.geometry = Some([x, y, ow, oh]);
+                return;
             }
         }
+        self.geometry = Some(rect);
         self.geometry_scale = Some(scale);
+    }
+
+    /// The size of `mode` at `scale`.
+    pub fn size_at(&self, mode: &str, scale: f32) -> Option<(i32, i32)> {
+        self.sizes.get(mode).map(|s| s.at(scale))
+    }
+
+    /// Remember the size of `mode`, measured at `scale`; a size that is the stored one converted
+    /// keeps the stored px and scale.
+    pub fn remember_size(&mut self, mode: &str, size: (i32, i32), scale: f32) {
+        if self.sizes.get(mode).is_some_and(|s| s.at(scale) == size) {
+            return;
+        }
+        self.sizes.insert(mode.to_string(), ScaledSize::new(size.0, size.1, Some(scale)));
     }
 
     pub fn to_map(&self) -> Map<String, Value> {
@@ -242,8 +299,15 @@ impl CalcSettings {
             json!({ "from": self.cur_from, "to": self.cur_to }),
         );
         let mut sz = Map::new();
-        for (k, (w, h)) in &self.sizes {
-            sz.insert(k.clone(), json!([w, h]));
+        for (k, v) in &self.sizes {
+            let same = match (v.scale, self.geometry_scale) {
+                (Some(a), Some(b)) => (a - b).abs() < 0.001,
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            match v.scale.filter(|_| !same) {
+                Some(sc) => sz.insert(k.clone(), json!([v.w, v.h, sc])),
+                None => sz.insert(k.clone(), json!([v.w, v.h])),
+            };
         }
         m.insert("sizes".into(), Value::Object(sz));
         m.insert(

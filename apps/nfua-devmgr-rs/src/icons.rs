@@ -251,6 +251,7 @@ impl Canvas16 {
         self.hi[off + 3] = out_a.min(255) as u8;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rrect_grad(
         &mut self,
         x: f32,
@@ -297,6 +298,7 @@ impl Canvas16 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rrect(
         &mut self,
         x: f32,
@@ -310,6 +312,7 @@ impl Canvas16 {
         self.rrect_grad(x, y, w, h, r, fill.map(|c| (c, c)), stroke);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rrect_alpha(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, col: Rgb, a: u8) {
         let s = self.scale();
         let rad = r.clamp(0.0, (w * 0.5).min(h * 0.5));
@@ -438,6 +441,7 @@ impl Canvas16 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arc(
         &mut self,
         cx: f32,
@@ -468,6 +472,7 @@ impl Canvas16 {
         self.line_alpha(x0, y0, x1, y1, col, 255, lw);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line_alpha(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, col: Rgb, a: u8, lw: f32) {
         let s = self.scale();
         let half = (lw * 0.5).max(0.2);
@@ -772,6 +777,7 @@ fn draw_display_panel(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pcie_board(
     c: &mut Canvas16,
     x: f32,
@@ -1665,16 +1671,26 @@ fn draw_chevron(c: &mut Canvas16, open: bool, color: Rgb) {
     }
 }
 
+type DeviceIconKey = (String, u32, Badge, bool, bool, Rgb);
+type ToolIconKey = (String, u32, bool, bool, Rgb);
+type ChevronIconKey = (bool, u32, bool, Rgb);
+
 #[derive(Default)]
 pub struct IconCache {
-    devices: HashMap<(String, u32, Badge, bool, bool), IconBuf>,
-    tools: HashMap<(String, u32, bool, bool), IconBuf>,
-    chevrons: HashMap<(bool, u32, bool), IconBuf>,
+    devices: HashMap<DeviceIconKey, IconBuf>,
+    tools: HashMap<ToolIconKey, IconBuf>,
+    chevrons: HashMap<ChevronIconKey, IconBuf>,
 }
 
 impl IconCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.devices.clear();
+        self.tools.clear();
+        self.chevrons.clear();
     }
 
     pub fn device(
@@ -1685,7 +1701,7 @@ impl IconCache {
         ghost: bool,
         pal: &Palette,
     ) -> &IconBuf {
-        let k = (key.to_string(), size, badge, ghost, pal.light);
+        let k = (key.to_string(), size, badge, ghost, pal.light, pal.accent);
         self.devices.entry(k).or_insert_with(|| {
             let mut c = Canvas16::new(size);
             draw_device_key(&mut c, key, pal);
@@ -1695,7 +1711,7 @@ impl IconCache {
     }
 
     pub fn tool(&mut self, key: &str, size: u32, enabled: bool, pal: &Palette) -> &IconBuf {
-        let k = (key.to_string(), size, enabled, pal.light);
+        let k = (key.to_string(), size, enabled, pal.light, pal.accent);
         self.tools.entry(k).or_insert_with(|| {
             let mut c = Canvas16::new(size);
             draw_toolbar_glyph(&mut c, key, enabled, pal);
@@ -1704,7 +1720,7 @@ impl IconCache {
     }
 
     pub fn chevron(&mut self, open: bool, size: u32, pal: &Palette) -> &IconBuf {
-        let k = (open, size, pal.light);
+        let k = (open, size, pal.light, pal.chevron);
         self.chevrons.entry(k).or_insert_with(|| {
             let mut c = Canvas16::new(size);
             draw_chevron(&mut c, open, pal.chevron);

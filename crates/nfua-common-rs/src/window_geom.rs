@@ -18,10 +18,11 @@ use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK as ShapeKind, SO as ShapeOp};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, BackPixmap, ClientMessageEvent, ClipOrdering, ConfigureWindowAux,
-    ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity, InputFocus, PropMode,
-    Rectangle, StackMode, Window, WindowClass,
+    Atom, AtomEnum, BackPixmap, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
+    ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity,
+    InputFocus, MotionNotifyEvent, PropMode, Rectangle, StackMode, Window, WindowClass,
 };
+use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::config;
@@ -814,6 +815,455 @@ pub fn apply_rounded_window_shape<C: Connection>(
     );
 }
 
+/// Enable or disable X11 `save_under` on a short-lived override-redirect popup, menu, or
+/// drag-ghost window so uncomposited Xorg caches underlying pixels whenever supported.
+pub fn set_save_under<C: Connection>(conn: &C, win: Window, enable: bool) {
+    let aux = ChangeWindowAttributesAux::new().save_under(u32::from(enable));
+    let _ = conn.change_window_attributes(win, &aux);
+}
+
+// ---------------------------------------------------------------------------
+// High-Rate (1000–8000 Hz) Motion Coalescer & Bounded Expose-Safe Drain Policy
+// ---------------------------------------------------------------------------
+
+/// Default maximum X11 events drained in a single event-loop pass so 1000–8000 Hz mice
+/// cannot starve `Expose` repaints or frame presentation.
+pub const DEFAULT_HIGH_RATE_DRAIN_BUDGET: usize = 256;
+
+/// Merged axis-aligned bounding box `(x0, y0, x1, y1)` of X11 `Expose` damage regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExposeBounds {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl ExposeBounds {
+    /// Construct from `(x, y, width, height)`, returning `None` for empty rectangles.
+    pub fn from_rect(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(Self {
+            x0: x,
+            y0: y,
+            x1: x.saturating_add(width),
+            y1: y.saturating_add(height),
+        })
+    }
+
+    /// Merge two damage rectangles into their enclosing bounding box.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub fn width(&self) -> i32 {
+        (self.x1 - self.x0).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.y1 - self.y0).max(0)
+    }
+}
+
+/// Pure, zero-dependency `MotionNotify` coalescer retaining only the newest pointer sample.
+#[derive(Debug, Clone)]
+pub struct MotionCoalescer<M = MotionNotifyEvent> {
+    pending: Option<M>,
+    received: u64,
+    coalesced: u64,
+}
+
+impl<M> Default for MotionCoalescer<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M> MotionCoalescer<M> {
+    pub const fn new() -> Self {
+        Self {
+            pending: None,
+            received: 0,
+            coalesced: 0,
+        }
+    }
+
+    /// Record a new motion sample, superseding any buffered sample.
+    pub fn push(&mut self, motion: M) {
+        self.received += 1;
+        if self.pending.is_some() {
+            self.coalesced += 1;
+        }
+        self.pending = Some(motion);
+    }
+
+    /// Take and clear the newest buffered motion sample.
+    pub fn take(&mut self) -> Option<M> {
+        self.pending.take()
+    }
+
+    pub fn peek(&self) -> Option<&M> {
+        self.pending.as_ref()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn received_count(&self) -> u64 {
+        self.received
+    }
+
+    pub fn coalesced_count(&self) -> u64 {
+        self.coalesced
+    }
+
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.received = 0;
+        self.coalesced = 0;
+    }
+}
+
+/// Event category under [`HighRateDrainPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainEventKind {
+    /// `MotionNotify`: coalesced across `Expose`/`NoExposure`/`GraphicsExposure`.
+    Motion,
+    /// `Expose`: damage merged into [`ExposeBounds`] without breaking motion coalescing.
+    Expose,
+    /// `NoExposure` / `GraphicsExposure`: exposure echo absorbed without flushing motion.
+    BenignExposure,
+    /// Order-sensitive event (button/key/crossing/focus/WM message/configure): flushes any
+    /// buffered motion BEFORE the event is processed.
+    OrderSensitive,
+}
+
+/// Step decision returned by [`HighRateDrainPolicy::step_x11`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrainDecision<M, E = Event> {
+    /// Event was coalesced (`MotionNotify`) or absorbed (`Expose`/`NoExposure`/`GraphicsExposure`).
+    Absorbed,
+    /// A `MotionNotify` arrived for a different window than the currently buffered motion and
+    /// replaced it; flush the returned prior window's motion first.
+    CoalescedSwitch(M),
+    /// Dispatch `event` immediately after flushing `flush_motion` (if `Some`).
+    Dispatch {
+        flush_motion: Option<M>,
+        event: E,
+    },
+}
+
+/// Per-pass summary returned by [`HighRateDrainPolicy::finish_pass`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainPassFinish<M> {
+    pub trailing_motion: Option<M>,
+    pub expose_bounds: Option<ExposeBounds>,
+    pub drained_events: usize,
+    pub motion_events: usize,
+    pub coalesced_motion_events: usize,
+    pub expose_events: usize,
+    pub budget_reached: bool,
+}
+
+impl<M> DrainPassFinish<M> {
+    /// Suggested `poll(2)` timeout: `0` when the drain budget stopped early (more X11 events
+    /// may still be queued), otherwise `idle_timeout_ms`.
+    pub fn recommended_poll_timeout_ms(&self, idle_timeout_ms: i32) -> i32 {
+        if self.budget_reached {
+            0
+        } else {
+            idle_timeout_ms
+        }
+    }
+}
+
+/// Bounded, expose-safe X11 event-drain policy hardened for 1000–8000 Hz pointer streams.
+///
+/// Caps each drain pass to `budget` events (default [`DEFAULT_HIGH_RATE_DRAIN_BUDGET`] = `256`)
+/// so continuous high-frequency `MotionNotify` streams cannot starve `Expose` repaints, coalesces
+/// `MotionNotify` across `Expose`/`NoExposure`/`GraphicsExposure` into a single newest sample,
+/// and flushes pending motion immediately before order-sensitive events (button/key/focus/etc.).
+#[derive(Debug, Clone)]
+pub struct HighRateDrainPolicy<M = MotionNotifyEvent> {
+    budget: usize,
+    motion: MotionCoalescer<M>,
+    expose_bounds: Option<ExposeBounds>,
+    drained_in_pass: usize,
+    motion_in_pass: usize,
+    coalesced_in_pass: usize,
+    expose_in_pass: usize,
+}
+
+impl<M> Default for HighRateDrainPolicy<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M> HighRateDrainPolicy<M> {
+    /// Create a policy with [`DEFAULT_HIGH_RATE_DRAIN_BUDGET`] (`256` events per pass).
+    pub fn new() -> Self {
+        Self::with_budget(DEFAULT_HIGH_RATE_DRAIN_BUDGET)
+    }
+
+    /// Create a policy with a custom per-pass drain budget (clamped to at least `1`).
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            budget: budget.max(1),
+            motion: MotionCoalescer::new(),
+            expose_bounds: None,
+            drained_in_pass: 0,
+            motion_in_pass: 0,
+            coalesced_in_pass: 0,
+            expose_in_pass: 0,
+        }
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget.max(1);
+    }
+
+    /// Start a new bounded drain pass (resets per-pass counters and `ExposeBounds`).
+    pub fn begin_pass(&mut self) {
+        self.expose_bounds = None;
+        self.drained_in_pass = 0;
+        self.motion_in_pass = 0;
+        self.coalesced_in_pass = 0;
+        self.expose_in_pass = 0;
+    }
+
+    /// Returns `true` while the current pass remains under its drain budget.
+    pub fn can_continue(&self) -> bool {
+        self.drained_in_pass < self.budget
+    }
+
+    /// Returns `true` once the per-pass drain budget has been reached.
+    pub fn budget_reached(&self) -> bool {
+        self.drained_in_pass >= self.budget
+    }
+
+    pub fn drained_in_pass(&self) -> usize {
+        self.drained_in_pass
+    }
+
+    pub fn motion_events_in_pass(&self) -> usize {
+        self.motion_in_pass
+    }
+
+    pub fn coalesced_motion_in_pass(&self) -> usize {
+        self.coalesced_in_pass
+    }
+
+    pub fn expose_events_in_pass(&self) -> usize {
+        self.expose_in_pass
+    }
+
+    pub fn total_motion_received(&self) -> u64 {
+        self.motion.received_count()
+    }
+
+    pub fn total_motion_coalesced(&self) -> u64 {
+        self.motion.coalesced_count()
+    }
+
+    /// Buffer a `MotionNotify` sample without flushing `Expose` state.
+    pub fn push_motion(&mut self, motion: M) {
+        self.drained_in_pass += 1;
+        self.motion_in_pass += 1;
+        if self.motion.has_pending() {
+            self.coalesced_in_pass += 1;
+        }
+        self.motion.push(motion);
+    }
+
+    /// Merge an `Expose` rectangle into the pass's damage bounding box without breaking motion
+    /// coalescing.
+    pub fn push_expose(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.drained_in_pass += 1;
+        self.expose_in_pass += 1;
+        if let Some(rect) = ExposeBounds::from_rect(x, y, width, height) {
+            self.expose_bounds = Some(match self.expose_bounds {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+        }
+    }
+
+    /// Absorb `NoExposure` / non-target `GraphicsExposure` without flushing pending motion.
+    pub fn push_benign_exposure(&mut self) {
+        self.drained_in_pass += 1;
+    }
+
+    /// Record an order-sensitive event and flush any pending motion to apply before it.
+    pub fn push_order_sensitive(&mut self) -> Option<M> {
+        self.drained_in_pass += 1;
+        self.motion.take()
+    }
+
+    pub fn take_pending_motion(&mut self) -> Option<M> {
+        self.motion.take()
+    }
+
+    pub fn peek_pending_motion(&self) -> Option<&M> {
+        self.motion.peek()
+    }
+
+    pub fn expose_bounds(&self) -> Option<ExposeBounds> {
+        self.expose_bounds
+    }
+
+    /// Finalize the drain pass, returning the latest trailing motion, merged `ExposeBounds`, and
+    /// pass statistics.
+    pub fn finish_pass(&mut self) -> DrainPassFinish<M> {
+        DrainPassFinish {
+            trailing_motion: self.motion.take(),
+            expose_bounds: self.expose_bounds.take(),
+            drained_events: self.drained_in_pass,
+            motion_events: self.motion_in_pass,
+            coalesced_motion_events: self.coalesced_in_pass,
+            expose_events: self.expose_in_pass,
+            budget_reached: self.drained_in_pass >= self.budget,
+        }
+    }
+}
+
+impl HighRateDrainPolicy<MotionNotifyEvent> {
+    /// Classify a raw `x11rb` [`Event`] for bounded coalesced draining.
+    pub fn classify_x11_event(ev: &Event) -> DrainEventKind {
+        match ev {
+            Event::MotionNotify(_) => DrainEventKind::Motion,
+            Event::Expose(_) => DrainEventKind::Expose,
+            Event::NoExposure(_) | Event::GraphicsExposure(_) => DrainEventKind::BenignExposure,
+            _ => DrainEventKind::OrderSensitive,
+        }
+    }
+
+    /// Feed a single `x11rb` [`Event`] into the drain policy.
+    ///
+    /// - `MotionNotify` is coalesced across `Expose`/`NoExposure`/`GraphicsExposure` (flushing
+    ///   earlier motion only if `m.event` switches to a different window).
+    /// - `Expose` targeting `expose_window` (or any window when `None`) is merged into
+    ///   [`ExposeBounds`]; `Expose` for other windows is dispatched immediately without breaking
+    ///   motion coalescing.
+    /// - All order-sensitive events flush pending motion first via [`DrainDecision::Dispatch`].
+    pub fn step_x11(
+        &mut self,
+        ev: Event,
+        expose_window: Option<Window>,
+    ) -> DrainDecision<MotionNotifyEvent, Event> {
+        match ev {
+            Event::MotionNotify(m) => {
+                if self.motion.peek().is_some_and(|prev| prev.event != m.event) {
+                    let prev = self.motion.take();
+                    self.push_motion(m);
+                    match prev {
+                        Some(p) => DrainDecision::CoalescedSwitch(p),
+                        None => DrainDecision::Absorbed,
+                    }
+                } else {
+                    self.push_motion(m);
+                    DrainDecision::Absorbed
+                }
+            }
+            Event::Expose(e) => {
+                if expose_window.is_none_or(|w| e.window == w) {
+                    self.push_expose(
+                        i32::from(e.x),
+                        i32::from(e.y),
+                        i32::from(e.width),
+                        i32::from(e.height),
+                    );
+                    DrainDecision::Absorbed
+                } else {
+                    self.drained_in_pass += 1;
+                    DrainDecision::Dispatch {
+                        flush_motion: None,
+                        event: Event::Expose(e),
+                    }
+                }
+            }
+            Event::NoExposure(_) => {
+                self.push_benign_exposure();
+                DrainDecision::Absorbed
+            }
+            Event::GraphicsExposure(ge) => {
+                if expose_window.is_some_and(|w| ge.drawable == w) {
+                    self.push_expose(
+                        i32::from(ge.x),
+                        i32::from(ge.y),
+                        i32::from(ge.width),
+                        i32::from(ge.height),
+                    );
+                } else {
+                    self.push_benign_exposure();
+                }
+                DrainDecision::Absorbed
+            }
+            other => {
+                let flush_motion = self.push_order_sensitive();
+                DrainDecision::Dispatch {
+                    flush_motion,
+                    event: other,
+                }
+            }
+        }
+    }
+
+    /// Drain up to `self.budget()` pending events from `conn`, dispatching order-sensitive events
+    /// and flushing any trailing coalesced `MotionNotify` to `on_event` before returning the pass
+    /// summary (with `trailing_motion: None`).
+    pub fn drain_connection<C, F>(
+        &mut self,
+        conn: &C,
+        expose_window: Option<Window>,
+        mut on_event: F,
+    ) -> Result<DrainPassFinish<MotionNotifyEvent>, String>
+    where
+        C: Connection,
+        F: FnMut(Event),
+    {
+        self.begin_pass();
+        while self.can_continue() {
+            let Some(ev) = conn
+                .poll_for_event()
+                .map_err(|e| format!("poll_for_event: {e}"))?
+            else {
+                break;
+            };
+            match self.step_x11(ev, expose_window) {
+                DrainDecision::Absorbed => {}
+                DrainDecision::CoalescedSwitch(prev) => on_event(Event::MotionNotify(prev)),
+                DrainDecision::Dispatch {
+                    flush_motion,
+                    event,
+                } => {
+                    if let Some(m) = flush_motion {
+                        on_event(Event::MotionNotify(m));
+                    }
+                    on_event(event);
+                }
+            }
+        }
+        let mut finish = self.finish_pass();
+        if let Some(m) = finish.trailing_motion.take() {
+            on_event(Event::MotionNotify(m));
+        }
+        Ok(finish)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,5 +1411,310 @@ mod tests {
         assert_eq!(h_nomax[0] & P_MAX_SIZE, 0);
         assert_eq!(h_nomax[7], 0);
         assert_eq!(h_nomax[8], 0);
+    }
+
+    fn mk_motion(win: Window, x: i16, y: i16, time: u32) -> MotionNotifyEvent {
+        MotionNotifyEvent {
+            event: win,
+            event_x: x,
+            event_y: y,
+            root_x: x,
+            root_y: y,
+            time,
+            ..Default::default()
+        }
+    }
+
+    fn mk_expose(
+        win: Window,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        count: u16,
+    ) -> x11rb::protocol::xproto::ExposeEvent {
+        x11rb::protocol::xproto::ExposeEvent {
+            window: win,
+            x,
+            y,
+            width,
+            height,
+            count,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_motion_coalescer_retains_newest_and_tracks_counts() {
+        let mut mc = MotionCoalescer::new();
+        assert!(!mc.has_pending());
+        assert!(mc.take().is_none());
+
+        mc.push(mk_motion(1, 10, 20, 100));
+        mc.push(mk_motion(1, 30, 40, 101));
+        mc.push(mk_motion(1, 55, 65, 102));
+
+        assert!(mc.has_pending());
+        assert_eq!(mc.received_count(), 3);
+        assert_eq!(mc.coalesced_count(), 2);
+        let took = mc.take().expect("latest motion");
+        assert_eq!((took.event_x, took.event_y, took.time), (55, 65, 102));
+        assert!(!mc.has_pending());
+
+        mc.reset();
+        assert_eq!(mc.received_count(), 0);
+        assert_eq!(mc.coalesced_count(), 0);
+    }
+
+    #[test]
+    fn test_high_rate_drain_policy_8000hz_flood_never_starves_expose() {
+        let win: Window = 0x1234;
+        // Build a 1000-event simulated 8000 Hz flood (125 us apart):
+        // ~90% MotionNotify interleaved with Expose, NoExposure, and GraphicsExposure.
+        let mut flood: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+        for i in 0..1000u32 {
+            if i % 16 == 5 {
+                let x = ((i * 7) % 1800) as u16;
+                let y = ((i * 3) % 1000) as u16;
+                flood.push_back(Event::Expose(mk_expose(win, x, y, 40, 24, 1)));
+            } else if i % 32 == 11 {
+                flood.push_back(Event::NoExposure(Default::default()));
+            } else if i % 64 == 23 {
+                flood.push_back(Event::GraphicsExposure(
+                    x11rb::protocol::xproto::GraphicsExposureEvent {
+                        drawable: win,
+                        x: 10,
+                        y: 12,
+                        width: 20,
+                        height: 15,
+                        ..Default::default()
+                    },
+                ));
+            } else {
+                flood.push_back(Event::MotionNotify(mk_motion(
+                    win,
+                    (i % 1920) as i16,
+                    (i % 1080) as i16,
+                    1000 + i,
+                )));
+            }
+        }
+
+        let mut policy = HighRateDrainPolicy::new();
+        assert_eq!(policy.budget(), 256);
+
+        let mut pass_count = 0usize;
+        let mut total_drained = 0usize;
+        let mut expose_passes = 0usize;
+        let mut last_motion_time = 0u32;
+
+        while !flood.is_empty() {
+            policy.begin_pass();
+            while policy.can_continue() {
+                let Some(ev) = flood.pop_front() else {
+                    break;
+                };
+                match policy.step_x11(ev, Some(win)) {
+                    DrainDecision::Absorbed => {}
+                    other => panic!("unexpected dispatch during motion/expose flood: {other:?}"),
+                }
+            }
+            let summary = policy.finish_pass();
+            pass_count += 1;
+            total_drained += summary.drained_events;
+
+            // Every bounded pass MUST stay <= 256 events so Expose repaints NEVER wait on all 1000!
+            assert!(summary.drained_events <= 256);
+            if summary.expose_bounds.is_some() {
+                expose_passes += 1;
+            }
+            if let Some(m) = summary.trailing_motion {
+                assert!(m.time > last_motion_time);
+                last_motion_time = m.time;
+            }
+            if pass_count < 4 {
+                assert_eq!(summary.drained_events, 256);
+                assert!(summary.budget_reached);
+                assert_eq!(summary.recommended_poll_timeout_ms(-1), 0);
+            } else {
+                assert_eq!(summary.drained_events, 232);
+                assert!(!summary.budget_reached);
+                assert_eq!(summary.recommended_poll_timeout_ms(-1), -1);
+            }
+        }
+
+        assert_eq!(pass_count, 4);
+        assert_eq!(total_drained, 1000);
+        // Every pass delivered merged Expose damage promptly without starvation.
+        assert_eq!(expose_passes, 4);
+        assert_eq!(last_motion_time, 1000 + 999);
+        assert!(policy.total_motion_coalesced() > 880);
+
+        // Exact-budget pass reports `budget_reached == true` (timeout 0) so the next empty pass
+        // confirms queue exhaustion cleanly.
+        let mut exact = HighRateDrainPolicy::<i32>::with_budget(4);
+        exact.begin_pass();
+        for i in 0..4 {
+            assert!(exact.can_continue());
+            exact.push_motion(i);
+        }
+        assert!(!exact.can_continue());
+        let s1 = exact.finish_pass();
+        assert!(s1.budget_reached);
+        assert_eq!(s1.trailing_motion, Some(3));
+        assert_eq!(s1.recommended_poll_timeout_ms(-1), 0);
+        exact.begin_pass();
+        let s2 = exact.finish_pass();
+        assert!(!s2.budget_reached);
+        assert_eq!(s2.recommended_poll_timeout_ms(-1), -1);
+    }
+
+    #[test]
+    fn test_high_rate_drain_policy_order_sensitive_flush_and_window_isolation() {
+        let win_main: Window = 0x100;
+        let win_ghost: Window = 0x200;
+
+        let mut policy = HighRateDrainPolicy::with_budget(64);
+        policy.begin_pass();
+
+        let btn_press = x11rb::protocol::xproto::ButtonPressEvent {
+            event: win_main,
+            detail: 1,
+            event_x: 150,
+            event_y: 250,
+            time: 505,
+            ..Default::default()
+        };
+        let btn_release = x11rb::protocol::xproto::ButtonReleaseEvent {
+            event: win_main,
+            detail: 1,
+            event_x: 350,
+            event_y: 450,
+            time: 520,
+            ..Default::default()
+        };
+
+        let events = vec![
+            // Burst 1 across Expose/NoExposure/GraphicsExposure -> must coalesce to (150, 250, t=504)
+            Event::MotionNotify(mk_motion(win_main, 10, 20, 500)),
+            Event::Expose(mk_expose(win_main, 10, 20, 30, 40, 1)),
+            Event::NoExposure(Default::default()),
+            Event::MotionNotify(mk_motion(win_main, 80, 90, 502)),
+            // Non-target window Expose must dispatch immediately WITHOUT flushing main motion or altering main bounds!
+            Event::Expose(mk_expose(win_ghost, 0, 0, 64, 64, 0)),
+            Event::GraphicsExposure(Default::default()),
+            Event::MotionNotify(mk_motion(win_main, 150, 250, 504)),
+            // ButtonPress MUST flush (150, 250, t=504) immediately before dispatching ButtonPress!
+            Event::ButtonPress(btn_press),
+            // Switch between windows flushes prior window's latest motion first
+            Event::MotionNotify(mk_motion(win_main, 200, 300, 510)),
+            Event::MotionNotify(mk_motion(win_ghost, 15, 25, 512)),
+            Event::MotionNotify(mk_motion(win_main, 350, 450, 518)),
+            // ButtonRelease flushes (350, 450, t=518) before release!
+            Event::ButtonRelease(btn_release),
+        ];
+
+        let mut trace: Vec<(&'static str, Window, i16, i16)> = Vec::new();
+        for ev in events {
+            match policy.step_x11(ev, Some(win_main)) {
+                DrainDecision::Absorbed => {}
+                DrainDecision::CoalescedSwitch(prev) => {
+                    trace.push(("motion", prev.event, prev.event_x, prev.event_y));
+                }
+                DrainDecision::Dispatch {
+                    flush_motion,
+                    event,
+                } => {
+                    if let Some(m) = flush_motion {
+                        trace.push(("motion", m.event, m.event_x, m.event_y));
+                    }
+                    match event {
+                        Event::Expose(e) => trace.push(("expose", e.window, e.x as i16, e.y as i16)),
+                        Event::ButtonPress(b) => {
+                            trace.push(("press", b.event, b.event_x, b.event_y))
+                        }
+                        Event::ButtonRelease(b) => {
+                            trace.push(("release", b.event, b.event_x, b.event_y))
+                        }
+                        _ => trace.push(("other", 0, 0, 0)),
+                    }
+                }
+            }
+        }
+        let summary = policy.finish_pass();
+        assert!(summary.trailing_motion.is_none());
+        assert_eq!(
+            summary.expose_bounds,
+            Some(ExposeBounds {
+                x0: 10,
+                y0: 20,
+                x1: 40,
+                y1: 60,
+            })
+        );
+        assert_eq!(summary.expose_events, 1);
+        assert_eq!(summary.motion_events, 6);
+        assert_eq!(summary.coalesced_motion_events, 2);
+        assert!(!summary.budget_reached);
+
+        assert_eq!(
+            trace,
+            vec![
+                ("expose", win_ghost, 0, 0),
+                ("motion", win_main, 150, 250),
+                ("press", win_main, 150, 250),
+                ("motion", win_main, 200, 300),
+                ("motion", win_ghost, 15, 25),
+                ("motion", win_main, 350, 450),
+                ("release", win_main, 350, 450),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_classify_x11_event_and_zero_expose_ignored() {
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::MotionNotify(Default::default())),
+            DrainEventKind::Motion
+        );
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::Expose(Default::default())),
+            DrainEventKind::Expose
+        );
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::NoExposure(Default::default())),
+            DrainEventKind::BenignExposure
+        );
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::GraphicsExposure(Default::default())),
+            DrainEventKind::BenignExposure
+        );
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::KeyPress(Default::default())),
+            DrainEventKind::OrderSensitive
+        );
+        assert_eq!(
+            HighRateDrainPolicy::classify_x11_event(&Event::ButtonPress(Default::default())),
+            DrainEventKind::OrderSensitive
+        );
+
+        let mut policy = HighRateDrainPolicy::<(i32, i32)>::new();
+        policy.begin_pass();
+        policy.push_expose(10, 20, 0, 50);
+        policy.push_expose(10, 20, 50, 0);
+        assert_eq!(policy.expose_bounds(), None);
+        policy.push_expose(10, 20, 30, 40);
+        policy.push_expose(25, 10, 25, 45);
+        let bounds = policy.expose_bounds().expect("merged bounds");
+        assert_eq!(
+            bounds,
+            ExposeBounds {
+                x0: 10,
+                y0: 10,
+                x1: 50,
+                y1: 60,
+            }
+        );
+        assert_eq!((bounds.width(), bounds.height()), (40, 50));
     }
 }

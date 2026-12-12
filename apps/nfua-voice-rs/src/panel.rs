@@ -11,16 +11,20 @@
 
 use crate::history::HistoryEntry;
 use crate::{history, hotkeys, parse, settings, wire};
+use nfua_common_rs::config;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_TAB};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
+use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget};
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xkb;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask};
 use x11rb::protocol::Event;
@@ -137,6 +141,28 @@ impl HitBox {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PanelStatus {
+    None,
+    Saved,
+    SayItHint,
+    ActionError(String),
+}
+
+impl PanelStatus {
+    fn display_text(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Saved => crate::i18n::tr("Saved").to_string(),
+            Self::SayItHint => crate::i18n::tr(
+                "Use `nfua-voice --listen-once --for name` to dictate a spoken name",
+            )
+            .to_string(),
+            Self::ActionError(err) => crate::i18n::translate_action_error(err),
+        }
+    }
+}
+
 struct PanelState {
     tab: usize,
     scroll_y: [i32; 3],
@@ -148,19 +174,14 @@ struct PanelState {
     name_input: String,
     target_input: String,
     focused_field: Option<usize>, // 0 = name, 1 = target
-    status_msg: String,
+    status: PanelStatus,
     hovered: Option<HitTarget>,
     hits: Vec<HitBox>,
     intro_keys_line: String,
 }
 
 impl PanelState {
-    fn new(tab_name: &str) -> Self {
-        let tab = match tab_name {
-            "history" => 1,
-            "names" => 2,
-            _ => 0,
-        };
+    fn build_intro_keys_line() -> String {
         let keys_raw = settings::value("keys")
             .as_str()
             .unwrap_or("<Super>c,Menu")
@@ -169,16 +190,22 @@ impl PanelState {
             Ok(parsed) => {
                 let labs = hotkeys::labels(&parsed, 2);
                 if labs.is_empty() {
-                    "the Voice Commands key".to_string()
+                    crate::i18n::tr("the Voice Commands key").to_string()
                 } else {
-                    labs.join(" or ")
+                    crate::i18n::or_join(&labs)
                 }
             }
-            Err(_) => "the Voice Commands key".to_string(),
+            Err(_) => crate::i18n::tr("the Voice Commands key").to_string(),
         };
-        let intro_keys_line = format!(
-            "Press {press}, say one of these, stop talking. Press it again to end at once."
-        );
+        crate::i18n::intro_keys_line(&press)
+    }
+
+    fn new(tab_name: &str) -> Self {
+        let tab = match tab_name {
+            "history" => 1,
+            "names" => 2,
+            _ => 0,
+        };
         Self {
             tab,
             scroll_y: [0; 3],
@@ -190,11 +217,15 @@ impl PanelState {
             name_input: String::new(),
             target_input: String::new(),
             focused_field: None,
-            status_msg: String::new(),
+            status: PanelStatus::None,
             hovered: None,
             hits: Vec::new(),
-            intro_keys_line,
+            intro_keys_line: Self::build_intro_keys_line(),
         }
+    }
+
+    fn refresh_locale(&mut self) {
+        self.intro_keys_line = Self::build_intro_keys_line();
     }
 
     fn reload_aliases(&mut self) {
@@ -214,18 +245,54 @@ fn spx(logical: f32, scale: f32) -> i32 {
     (logical * scale).round() as i32
 }
 
+fn wrap_lines(
+    text_eng: &mut TextEngine,
+    text: &str,
+    max_w: i32,
+    pt: f32,
+    scale: f32,
+    role: FontRole,
+) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if max_w <= spx(24.0, scale)
+        || text_eng.layout_line(text, pt, scale, role).width_phys <= max_w
+    {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur.push_str(word);
+            continue;
+        }
+        let cand = format!("{cur} {word}");
+        if text_eng.layout_line(&cand, pt, scale, role).width_phys <= max_w {
+            cur = cand;
+        } else {
+            out.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn draw_button(
     surf: &mut ShmSurface,
     text_eng: &mut TextEngine,
     pal: Palette,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     label: &str,
     hovered: bool,
     scale: f32,
 ) {
+    let (x, y, w, h) = rect;
     let bg = if hovered { pal.button_hover } else { pal.button };
     let border = if hovered { pal.accent } else { pal.button_border };
     let t = spx(1.0, scale).max(1);
@@ -266,18 +333,41 @@ fn paint_panel(
     surf.fill_rect(0, 0, w, tab_bar_h, pal.bar);
     surf.fill_rect(0, tab_bar_h - b1, w, b1, pal.line);
 
-    let tab_titles = ["What you can say", "Recent commands", "Your names"];
+    let raw_tab_titles = ["What you can say", "Recent commands", "Your names"];
+    let tab_titles: Vec<&str> = raw_tab_titles.iter().map(|&t| crate::i18n::tr(t)).collect();
+    let bold_widths: Vec<i32> = tab_titles
+        .iter()
+        .map(|&t| text_eng.layout_line(t, 13.0, scale, FontRole::UiBold).width_phys)
+        .collect();
+    let tab_gap = spx(4.0, scale);
     let mut tx = spx(10.0, scale);
-    for (idx, &title) in tab_titles.iter().enumerate() {
+    let avail_tabs_w = (w - tx - spx(10.0, scale)).max(spx(120.0, scale));
+    let raw_sum: i32 = bold_widths.iter().sum();
+    let gaps_sum = tab_gap * (tab_titles.len().saturating_sub(1) as i32);
+    let tab_pad = ((avail_tabs_w - raw_sum - gaps_sum) / tab_titles.len() as i32)
+        .clamp(spx(10.0, scale), spx(28.0, scale));
+    let total_needed = raw_sum + tab_pad * tab_titles.len() as i32 + gaps_sum;
+    let th = tab_bar_h - spx(4.0, scale);
+    let ty = spx(4.0, scale);
+    for (idx, &raw_title) in tab_titles.iter().enumerate() {
         let active = state.tab == idx;
         let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-        let bold_w = text_eng
-            .layout_line(title, 13.0, scale, FontRole::UiBold)
-            .width_phys;
-        let lay = text_eng.layout_line(title, 13.0, scale, role);
-        let tw = bold_w + spx(28.0, scale);
-        let th = tab_bar_h - spx(4.0, scale);
-        let ty = spx(4.0, scale);
+        let bold_w = bold_widths[idx];
+        let tw = if total_needed <= avail_tabs_w {
+            bold_w + tab_pad
+        } else {
+            let max_row = (avail_tabs_w - gaps_sum).max(spx(60.0, scale));
+            ((bold_w + tab_pad) as i64 * max_row as i64 / total_needed.max(1) as i64) as i32
+        }
+        .max(spx(40.0, scale));
+        let disp_title = text_eng.elide_right(
+            raw_title,
+            (tw - spx(8.0, scale)).max(spx(20.0, scale)),
+            13.0,
+            scale,
+            role,
+        );
+        let lay = text_eng.layout_line(&disp_title, 13.0, scale, role);
         let hov = state.hovered == Some(HitTarget::Tab(idx));
         if active {
             surf.fill_rect(tx, ty, tw, th + b1, pal.window);
@@ -288,13 +378,13 @@ fn paint_panel(
             surf.fill_rect(tx, ty, tw, th, pal.button_hover);
         }
         let baseline = ty + (th + lay.ascent_phys - lay.descent_phys) / 2;
-        let text_x = tx + (tw - lay.width_phys) / 2;
+        let text_x = tx + (tw - lay.width_phys).max(0) / 2;
         surf.draw_text(
             text_eng,
             text_x,
             baseline,
             tx + tw - spx(4.0, scale),
-            title,
+            &disp_title,
             13.0,
             scale,
             role,
@@ -307,7 +397,7 @@ fn paint_panel(
             h: th,
             target: HitTarget::Tab(idx),
         });
-        tx += tw + spx(4.0, scale);
+        tx += tw + tab_gap;
     }
 
     // Content viewport
@@ -325,29 +415,33 @@ fn paint_panel(
     match state.tab {
         0 => {
             // Tab 0: What you can say
-            let intro_h = spx(22.0, scale);
-            if y + intro_h > body_top && y < h {
-                let elided = text_eng.elide_right(
-                    &state.intro_keys_line,
-                    content_w - pad_x * 2,
-                    12.5,
-                    scale,
-                    FontRole::UiRegular,
-                );
-                let lay = text_eng.layout_line(&elided, 12.5, scale, FontRole::UiRegular);
-                surf.draw_text(
-                    text_eng,
-                    pad_x,
-                    y + lay.ascent_phys,
-                    content_w - pad_x,
-                    &elided,
-                    12.5,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.text_dim,
-                );
+            let intro_lines = wrap_lines(
+                text_eng,
+                &state.intro_keys_line,
+                (content_w - pad_x * 2).max(80),
+                12.5,
+                scale,
+                FontRole::UiRegular,
+            );
+            let intro_line_h = spx(18.0, scale);
+            for line in &intro_lines {
+                if y + intro_line_h > body_top && y < h {
+                    let lay = text_eng.layout_line(line, 12.5, scale, FontRole::UiRegular);
+                    surf.draw_text(
+                        text_eng,
+                        pad_x,
+                        y + lay.ascent_phys,
+                        content_w - pad_x,
+                        line,
+                        12.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_dim,
+                    );
+                }
+                y += intro_line_h;
             }
-            y += intro_h + spx(6.0, scale);
+            y += spx(6.0, scale);
 
             let col_gap = spx(24.0, scale);
             let col_w = ((content_w - pad_x * 2 - col_gap) / 2).max(80);
@@ -355,15 +449,16 @@ fn paint_panel(
             let row_h = spx(20.0, scale);
 
             for &(group, examples) in parse::HELP {
+                let group_lbl = crate::i18n::help_group(group);
                 y += spx(8.0, scale);
                 if y + row_h > body_top && y < h {
-                    let lay = text_eng.layout_line(group, 13.0, scale, FontRole::UiBold);
+                    let lay = text_eng.layout_line(group_lbl, 13.0, scale, FontRole::UiBold);
                     surf.draw_text(
                         text_eng,
                         pad_x,
                         y + lay.ascent_phys,
                         content_w - pad_x,
-                        group,
+                        group_lbl,
                         13.0,
                         scale,
                         FontRole::UiBold,
@@ -375,7 +470,7 @@ fn paint_panel(
                 let rows = examples.len().div_ceil(2);
                 for r in 0..rows {
                     if y + row_h > body_top && y < h {
-                        for c in 0..2 {
+                        for (c, &cx) in col_x.iter().enumerate() {
                             let idx = r * 2 + c;
                             if let Some(&ex) = examples.get(idx) {
                                 let quoted = format!("“{ex}”");
@@ -390,9 +485,9 @@ fn paint_panel(
                                     text_eng.layout_line(&elided, 12.5, scale, FontRole::UiRegular);
                                 surf.draw_text(
                                     text_eng,
-                                    col_x[c],
+                                    cx,
                                     y + lay.ascent_phys,
-                                    col_x[c] + col_w,
+                                    cx + col_w,
                                     &elided,
                                     12.5,
                                     scale,
@@ -410,13 +505,14 @@ fn paint_panel(
             // Tab 1: Recent commands
             let row_h = spx(30.0, scale);
             if state.entries.is_empty() {
-                let lay = text_eng.layout_line("No commands yet.", 13.0, scale, FontRole::UiRegular);
+                let empty_lbl = crate::i18n::tr("No commands yet.");
+                let lay = text_eng.layout_line(empty_lbl, 13.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text_eng,
                     pad_x,
                     y + lay.ascent_phys,
                     content_w - pad_x,
-                    "No commands yet.",
+                    empty_lbl,
                     13.0,
                     scale,
                     FontRole::UiRegular,
@@ -424,7 +520,13 @@ fn paint_panel(
                 );
                 y += row_h;
             } else {
-                let btn_w = spx(82.0, scale);
+                let run_lbl = crate::i18n::tr("Run again");
+                let btn_w = (text_eng
+                    .layout_line(run_lbl, 12.5, scale, FontRole::UiRegular)
+                    .width_phys
+                    + spx(20.0, scale))
+                .max(spx(82.0, scale))
+                .min((content_w / 3).max(spx(82.0, scale)));
                 let btn_h = spx(24.0, scale);
                 let time_w = spx(86.0, scale);
                 let mark_w = spx(22.0, scale);
@@ -463,7 +565,8 @@ fn paint_panel(
                         );
                         let what_x = pad_x + time_w + mark_w;
                         let what_max_w = (content_w - pad_x - btn_w - spx(10.0, scale) - what_x).max(60);
-                        let what_txt = format!("“{}”  →  {}", e.heard.trim_end_matches('.'), e.say);
+                        let say_disp = crate::i18n::translate_osd_label(&e.say);
+                        let what_txt = format!("“{}”  →  {}", e.heard.trim_end_matches('.'), say_disp);
                         let elided = text_eng.elide_right(
                             &what_txt,
                             what_max_w,
@@ -482,18 +585,15 @@ fn paint_panel(
                             FontRole::UiRegular,
                             pal.text,
                         );
-                        if e.ok {
+                        if e.ok && y >= body_top {
                             let bx = content_w - pad_x - btn_w;
                             let by = y + (row_h - btn_h) / 2;
                             draw_button(
                                 surf,
                                 text_eng,
                                 pal,
-                                bx,
-                                by,
-                                btn_w,
-                                btn_h,
-                                "Run again",
+                                (bx, by, btn_w, btn_h),
+                                run_lbl,
                                 state.hovered == Some(HitTarget::RunAgain(i)),
                                 scale,
                             );
@@ -513,24 +613,44 @@ fn paint_panel(
         }
         _ => {
             // Tab 2: Your names
-            let intro = "Say a name of your own for an app, a site (url:https://...) or a folder (folder:~/Path).";
-            let elided_intro = text_eng.elide_right(intro, content_w - pad_x * 2, 12.5, scale, FontRole::UiRegular);
-            let lay_i = text_eng.layout_line(&elided_intro, 12.5, scale, FontRole::UiRegular);
-            surf.draw_text(
+            let intro = crate::i18n::tr(
+                "Say a name of your own for an app, a site (url:https://...) or a folder (folder:~/Path).",
+            );
+            let intro_lines = wrap_lines(
                 text_eng,
-                pad_x,
-                y + lay_i.ascent_phys,
-                content_w - pad_x,
-                &elided_intro,
+                intro,
+                (content_w - pad_x * 2).max(80),
                 12.5,
                 scale,
                 FontRole::UiRegular,
-                pal.text_dim,
             );
-            y += spx(28.0, scale);
+            let intro_line_h = spx(18.0, scale);
+            for line in &intro_lines {
+                if y + intro_line_h > body_top && y < h {
+                    let lay_i = text_eng.layout_line(line, 12.5, scale, FontRole::UiRegular);
+                    surf.draw_text(
+                        text_eng,
+                        pad_x,
+                        y + lay_i.ascent_phys,
+                        content_w - pad_x,
+                        line,
+                        12.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_dim,
+                    );
+                }
+                y += intro_line_h;
+            }
+            y += spx(8.0, scale);
 
             let row_h = spx(30.0, scale);
-            let rm_w = spx(74.0, scale);
+            let rm_lbl = crate::i18n::tr("Remove");
+            let rm_w = (text_eng
+                .layout_line(rm_lbl, 12.5, scale, FontRole::UiRegular)
+                .width_phys
+                + spx(20.0, scale))
+            .max(spx(74.0, scale));
             let btn_h = spx(24.0, scale);
             for (i, (name, target)) in state.aliases.iter().enumerate() {
                 if y + row_h > body_top && y < h {
@@ -550,27 +670,26 @@ fn paint_panel(
                         FontRole::UiRegular,
                         pal.text,
                     );
-                    let bx = content_w - pad_x - rm_w;
-                    let by = y + (row_h - btn_h) / 2;
-                    draw_button(
-                        surf,
-                        text_eng,
-                        pal,
-                        bx,
-                        by,
-                        rm_w,
-                        btn_h,
-                        "Remove",
-                        state.hovered == Some(HitTarget::RemoveAlias(i)),
-                        scale,
-                    );
-                    state.hits.push(HitBox {
-                        x: bx,
-                        y: by,
-                        w: rm_w,
-                        h: btn_h,
-                        target: HitTarget::RemoveAlias(i),
-                    });
+                    if y >= body_top {
+                        let bx = content_w - pad_x - rm_w;
+                        let by = y + (row_h - btn_h) / 2;
+                        draw_button(
+                            surf,
+                            text_eng,
+                            pal,
+                            (bx, by, rm_w, btn_h),
+                            rm_lbl,
+                            state.hovered == Some(HitTarget::RemoveAlias(i)),
+                            scale,
+                        );
+                        state.hits.push(HitBox {
+                            x: bx,
+                            y: by,
+                            w: rm_w,
+                            h: btn_h,
+                            target: HitTarget::RemoveAlias(i),
+                        });
+                    }
                     surf.fill_rect(pad_x, y + row_h - b1, content_w - pad_x * 2, b1, pal.line);
                 }
                 y += row_h + spx(2.0, scale);
@@ -580,10 +699,20 @@ fn paint_panel(
             y += spx(10.0, scale);
             let field_h = spx(28.0, scale);
             let gap = spx(8.0, scale);
-            let say_w = spx(64.0, scale);
-            let add_w = spx(58.0, scale);
-            let avail = (content_w - pad_x * 2 - say_w - add_w - gap * 3).max(120);
-            let name_w = avail / 2;
+            let say_lbl = crate::i18n::tr("Say it");
+            let add_lbl = crate::i18n::tr("Add");
+            let say_w = (text_eng
+                .layout_line(say_lbl, 12.5, scale, FontRole::UiRegular)
+                .width_phys
+                + spx(20.0, scale))
+            .max(spx(64.0, scale));
+            let add_w = (text_eng
+                .layout_line(add_lbl, 12.5, scale, FontRole::UiRegular)
+                .width_phys
+                + spx(20.0, scale))
+            .max(spx(58.0, scale));
+            let avail = (content_w - pad_x * 2 - say_w - add_w - gap * 3).max(spx(120.0, scale));
+            let name_w = avail * 42 / 100;
             let target_w = avail - name_w;
 
             let nx = pad_x;
@@ -591,120 +720,153 @@ fn paint_panel(
             let tx_f = sx + say_w + gap;
             let ax = tx_f + target_w + gap;
 
-            // Name input field
-            let nb = if state.focused_field == Some(0) { pal.accent } else { pal.field_border };
-            surf.fill_rect(nx, y, name_w, field_h, pal.field);
-            surf.stroke_rect(nx, y, name_w, field_h, b1, nb);
-            let n_txt = if state.name_input.is_empty() { "spoken name" } else { &state.name_input };
-            let n_col = if state.name_input.is_empty() { pal.text_dim } else { pal.text };
-            let lay_n = text_eng.layout_line(n_txt, 12.5, scale, FontRole::UiRegular);
-            let f_base = y + (field_h + lay_n.ascent_phys - lay_n.descent_phys) / 2;
-            surf.draw_text(
-                text_eng,
-                nx + spx(8.0, scale),
-                f_base,
-                nx + name_w - spx(6.0, scale),
-                n_txt,
-                12.5,
-                scale,
-                FontRole::UiRegular,
-                n_col,
-            );
-            state.hits.push(HitBox {
-                x: nx,
-                y,
-                w: name_w,
-                h: field_h,
-                target: HitTarget::NameField,
-            });
-
-            // Say it button
-            draw_button(
-                surf,
-                text_eng,
-                pal,
-                sx,
-                y,
-                say_w,
-                field_h,
-                "Say it",
-                state.hovered == Some(HitTarget::SayItBtn),
-                scale,
-            );
-            state.hits.push(HitBox {
-                x: sx,
-                y,
-                w: say_w,
-                h: field_h,
-                target: HitTarget::SayItBtn,
-            });
-
-            // Target input field
-            let tb = if state.focused_field == Some(1) { pal.accent } else { pal.field_border };
-            surf.fill_rect(tx_f, y, target_w, field_h, pal.field);
-            surf.stroke_rect(tx_f, y, target_w, field_h, b1, tb);
-            let t_txt = if state.target_input.is_empty() {
-                "desktop-id | url:... | folder:..."
-            } else {
-                &state.target_input
-            };
-            let t_col = if state.target_input.is_empty() { pal.text_dim } else { pal.text };
-            surf.draw_text(
-                text_eng,
-                tx_f + spx(8.0, scale),
-                f_base,
-                tx_f + target_w - spx(6.0, scale),
-                t_txt,
-                12.5,
-                scale,
-                FontRole::UiRegular,
-                t_col,
-            );
-            state.hits.push(HitBox {
-                x: tx_f,
-                y,
-                w: target_w,
-                h: field_h,
-                target: HitTarget::TargetField,
-            });
-
-            // Add button
-            draw_button(
-                surf,
-                text_eng,
-                pal,
-                ax,
-                y,
-                add_w,
-                field_h,
-                "Add",
-                state.hovered == Some(HitTarget::AddAliasBtn),
-                scale,
-            );
-            state.hits.push(HitBox {
-                x: ax,
-                y,
-                w: add_w,
-                h: field_h,
-                target: HitTarget::AddAliasBtn,
-            });
-
-            y += field_h + spx(10.0, scale);
-            if !state.status_msg.is_empty() {
-                let lay_s = text_eng.layout_line(&state.status_msg, 12.0, scale, FontRole::UiRegular);
+            if y + field_h > body_top && y < h {
+                // Name input field
+                let nb = if state.focused_field == Some(0) { pal.accent } else { pal.field_border };
+                surf.fill_rect(nx, y, name_w, field_h, pal.field);
+                surf.stroke_rect(nx, y, name_w, field_h, b1, nb);
+                let n_raw = if state.name_input.is_empty() {
+                    crate::i18n::tr("spoken name")
+                } else {
+                    &state.name_input
+                };
+                let n_txt = text_eng.elide_right(
+                    n_raw,
+                    (name_w - spx(14.0, scale)).max(spx(20.0, scale)),
+                    12.5,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                let n_col = if state.name_input.is_empty() { pal.text_dim } else { pal.text };
+                let lay_n = text_eng.layout_line(&n_txt, 12.5, scale, FontRole::UiRegular);
+                let f_base = y + (field_h + lay_n.ascent_phys - lay_n.descent_phys) / 2;
                 surf.draw_text(
                     text_eng,
-                    pad_x,
-                    y + lay_s.ascent_phys,
-                    content_w - pad_x,
-                    &state.status_msg,
+                    nx + spx(8.0, scale),
+                    f_base,
+                    nx + name_w - spx(6.0, scale),
+                    &n_txt,
+                    12.5,
+                    scale,
+                    FontRole::UiRegular,
+                    n_col,
+                );
+
+                // Say it button
+                draw_button(
+                    surf,
+                    text_eng,
+                    pal,
+                    (sx, y, say_w, field_h),
+                    say_lbl,
+                    state.hovered == Some(HitTarget::SayItBtn),
+                    scale,
+                );
+
+                // Target input field
+                let tb = if state.focused_field == Some(1) { pal.accent } else { pal.field_border };
+                surf.fill_rect(tx_f, y, target_w, field_h, pal.field);
+                surf.stroke_rect(tx_f, y, target_w, field_h, b1, tb);
+                let t_raw = if state.target_input.is_empty() {
+                    crate::i18n::tr("desktop-id | url:... | folder:...")
+                } else {
+                    &state.target_input
+                };
+                let t_txt = text_eng.elide_right(
+                    t_raw,
+                    (target_w - spx(14.0, scale)).max(spx(20.0, scale)),
+                    12.5,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                let t_col = if state.target_input.is_empty() { pal.text_dim } else { pal.text };
+                surf.draw_text(
+                    text_eng,
+                    tx_f + spx(8.0, scale),
+                    f_base,
+                    tx_f + target_w - spx(6.0, scale),
+                    &t_txt,
+                    12.5,
+                    scale,
+                    FontRole::UiRegular,
+                    t_col,
+                );
+
+                // Add button
+                draw_button(
+                    surf,
+                    text_eng,
+                    pal,
+                    (ax, y, add_w, field_h),
+                    add_lbl,
+                    state.hovered == Some(HitTarget::AddAliasBtn),
+                    scale,
+                );
+
+                if y >= body_top {
+                    state.hits.push(HitBox {
+                        x: nx,
+                        y,
+                        w: name_w,
+                        h: field_h,
+                        target: HitTarget::NameField,
+                    });
+                    state.hits.push(HitBox {
+                        x: sx,
+                        y,
+                        w: say_w,
+                        h: field_h,
+                        target: HitTarget::SayItBtn,
+                    });
+                    state.hits.push(HitBox {
+                        x: tx_f,
+                        y,
+                        w: target_w,
+                        h: field_h,
+                        target: HitTarget::TargetField,
+                    });
+                    state.hits.push(HitBox {
+                        x: ax,
+                        y,
+                        w: add_w,
+                        h: field_h,
+                        target: HitTarget::AddAliasBtn,
+                    });
+                }
+            }
+
+            y += field_h + spx(10.0, scale);
+            let status_txt = state.status.display_text();
+            if !status_txt.is_empty() {
+                let s_lines = wrap_lines(
+                    text_eng,
+                    &status_txt,
+                    (content_w - pad_x * 2).max(80),
                     12.0,
                     scale,
                     FontRole::UiRegular,
-                    pal.text_dim,
                 );
+                let s_line_h = spx(18.0, scale);
+                for line in &s_lines {
+                    if y + s_line_h > body_top && y < h {
+                        let lay_s = text_eng.layout_line(line, 12.0, scale, FontRole::UiRegular);
+                        surf.draw_text(
+                            text_eng,
+                            pad_x,
+                            y + lay_s.ascent_phys,
+                            content_w - pad_x,
+                            line,
+                            12.0,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.text_dim,
+                        );
+                    }
+                    y += s_line_h;
+                }
+            } else {
+                y += spx(24.0, scale);
             }
-            y += spx(24.0, scale);
         }
     }
 
@@ -756,6 +918,42 @@ fn paint_panel(
     let _ = pal.border;
 }
 
+fn submit_alias(state: &mut PanelState) -> bool {
+    let n = state.name_input.trim().to_string();
+    let t = state.target_input.trim().to_string();
+    if n.is_empty() || t.is_empty() {
+        return false;
+    }
+    match settings::do_action("add_alias", &format!("{n}={t}")) {
+        Ok(_) => {
+            state.status = PanelStatus::Saved;
+            state.name_input.clear();
+            state.target_input.clear();
+            state.reload_aliases();
+        }
+        Err(e) => state.status = PanelStatus::ActionError(e),
+    }
+    true
+}
+
+fn wait_readable(xfd: i32, extra: Option<i32>, timeout_ms: i32) -> bool {
+    let mut pfds = [
+        libc::pollfd {
+            fd: xfd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: extra.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `pfds` is a valid array of 2 pollfd structs; a negative fd is ignored by poll(2).
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    rc > 0 && pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
 fn spawn_say_again(text: &str) {
     let mut cmd = paths::self_command(wire::APP);
     cmd.args(["--say", text])
@@ -764,17 +962,21 @@ fn spawn_say_again(text: &str) {
     let _ = paths::spawn_reaped(&mut cmd);
 }
 
+const FALLBACK_WATCH_POLL_MS: u64 = 500;
+
 /// Run the interactive X11 "Voice Commands" panel window.
 pub fn run_panel(tab: &str) -> i32 {
+    crate::i18n::reload();
     shm_surface::configure_glibc_allocator();
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         eprintln!("nfua-voice --panel: cannot connect to X11 display");
         return 1;
     };
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
-    let snap = theme::current_theme();
-    let light = snap.mode(ThemeTarget::Apps) == ThemeMode::Light;
-    let pal = Palette::from_theme(light, &snap.accent);
+    let mut theme_cache = ThemeCache::new();
+    let mut snap = theme_cache.snapshot().clone();
+    let mut light = snap.mode(ThemeTarget::Apps) == ThemeMode::Light;
+    let mut pal = Palette::from_theme(light, &snap.accent);
 
     let mut text_eng = match TextEngine::new(wire::env_var("FONT").as_deref()) {
         Some(e) => e,
@@ -820,7 +1022,7 @@ pub fn run_panel(tab: &str) -> i32 {
         eprintln!("nfua-voice --panel: cannot create window");
         return 1;
     };
-    window_geom::set_window_title(&conn, win.window, TITLE);
+    window_geom::set_window_title(&conn, win.window, crate::i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, win.window, CLASS, CLASS);
 
     let wm_delete = conn
@@ -864,8 +1066,65 @@ pub fn run_panel(tab: &str) -> i32 {
 
     let mut cur_w = ww;
     let mut cur_h = wh;
+    let mut last_watch_poll = Instant::now();
+    let mut locale_sig = config::signature(&nfua_common_rs::i18n::locale_file());
+    let mut watcher = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        nfua_common_rs::i18n::locale_file(),
+    ])
+    .ok();
+    let xfd = conn.stream().as_raw_fd();
 
-    'evloop: while let Ok(ev) = conn.wait_for_event() {
+    'evloop: loop {
+        let watch_due = match watcher.as_mut() {
+            Some(w) => !w.drain_changes().is_empty(),
+            None => last_watch_poll.elapsed() >= Duration::from_millis(FALLBACK_WATCH_POLL_MS),
+        };
+        if watch_due {
+            last_watch_poll = Instant::now();
+            let theme_changed = theme_cache.refresh();
+            let next_locale_sig = config::signature(&nfua_common_rs::i18n::locale_file());
+            let locale_changed = next_locale_sig != locale_sig;
+            locale_sig = next_locale_sig;
+            if locale_changed {
+                crate::i18n::reload();
+                window_geom::set_window_title(&conn, win.window, crate::i18n::tr(TITLE));
+                state.refresh_locale();
+            }
+            if theme_changed || locale_changed {
+                snap = theme_cache.snapshot().clone();
+                let new_light = snap.mode(ThemeTarget::Apps) == ThemeMode::Light;
+                if new_light != light || theme_changed {
+                    light = new_light;
+                    pal = Palette::from_theme(light, &snap.accent);
+                }
+                text_eng.reload_smoothing();
+                paint_panel(&mut surf, &mut text_eng, &mut state, pal, scale);
+                let _ = surf.present(&conn, win.window, win.gc, win.depth);
+            }
+        }
+
+        let ev = match conn.poll_for_event() {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                let _ = conn.flush();
+                let watch_fd = watcher.as_ref().map(FileWatcher::as_raw_fd);
+                let timeout_ms = if watch_fd.is_some() {
+                    -1
+                } else {
+                    FALLBACK_WATCH_POLL_MS
+                        .saturating_sub(last_watch_poll.elapsed().as_millis() as u64)
+                        as i32
+                };
+                if wait_readable(xfd, watch_fd, timeout_ms) {
+                    break 'evloop;
+                }
+                continue;
+            }
+            Err(_) => break 'evloop,
+        };
+
         let mut dirty = false;
         match ev {
             Event::Expose(_) => {
@@ -971,10 +1230,10 @@ pub fn run_panel(tab: &str) -> i32 {
                             if let Some((name, _)) = state.aliases.get(idx).cloned() {
                                 match settings::do_action("remove_alias", &name) {
                                     Ok(_) => {
-                                        state.status_msg = "Saved".into();
+                                        state.status = PanelStatus::Saved;
                                         state.reload_aliases();
                                     }
-                                    Err(e) => state.status_msg = e,
+                                    Err(e) => state.status = PanelStatus::ActionError(e),
                                 }
                                 dirty = true;
                             }
@@ -988,24 +1247,11 @@ pub fn run_panel(tab: &str) -> i32 {
                             dirty = true;
                         }
                         Some(HitTarget::SayItBtn) => {
-                            state.status_msg =
-                                "Use `nfua-voice --listen-once --for name` to dictate a spoken name"
-                                    .into();
+                            state.status = PanelStatus::SayItHint;
                             dirty = true;
                         }
                         Some(HitTarget::AddAliasBtn) => {
-                            let n = state.name_input.trim().to_string();
-                            let t = state.target_input.trim().to_string();
-                            if !n.is_empty() && !t.is_empty() {
-                                match settings::do_action("add_alias", &format!("{n}={t}")) {
-                                    Ok(_) => {
-                                        state.status_msg = "Saved".into();
-                                        state.name_input.clear();
-                                        state.target_input.clear();
-                                        state.reload_aliases();
-                                    }
-                                    Err(e) => state.status_msg = e,
-                                }
+                            if submit_alias(&mut state) {
                                 dirty = true;
                             }
                         }
@@ -1039,18 +1285,7 @@ pub fn run_panel(tab: &str) -> i32 {
                         target.pop();
                         dirty = true;
                     } else if sym == XK_RETURN {
-                        let n = state.name_input.trim().to_string();
-                        let t = state.target_input.trim().to_string();
-                        if !n.is_empty() && !t.is_empty() {
-                            match settings::do_action("add_alias", &format!("{n}={t}")) {
-                                Ok(_) => {
-                                    state.status_msg = "Saved".into();
-                                    state.name_input.clear();
-                                    state.target_input.clear();
-                                    state.reload_aliases();
-                                }
-                                Err(e) => state.status_msg = e,
-                            }
+                        if submit_alias(&mut state) {
                             dirty = true;
                         }
                     } else if !ctrl {
@@ -1071,9 +1306,7 @@ pub fn run_panel(tab: &str) -> i32 {
                 pkeys = PhysicalKeys::from_connection(&conn);
                 tkeys = xkb::CoreKeymap::from_connection(&conn);
             }
-            Event::Unknown(ref raw)
-                if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-            {
+            ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                 pkeys = PhysicalKeys::from_connection(&conn);
                 tkeys = xkb::CoreKeymap::from_connection(&conn);
             }
@@ -1101,6 +1334,7 @@ pub fn run_panel(tab: &str) -> i32 {
 
 /// Render a 200% HiDPI proof PNG of the panel on the requested tab & current theme.
 pub fn render_panel_shot(out_path: &Path, tab: &str) -> Result<(), String> {
+    crate::i18n::reload();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
@@ -1120,4 +1354,162 @@ pub fn render_panel_shot(out_path: &Path, tab: &str) -> Result<(), String> {
     surf.save_png(out_path)?;
     surf.release(&conn);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osd::{measure_pill, paint_pill_at, PillState};
+    use std::env;
+    use std::process::Command;
+
+    #[test]
+    fn ukrainian_panel_and_osd_render_without_overlap() {
+        const CHILD_ENV: &str = "NFUA_VOICE_I18N_CHILD";
+        if env::var_os(CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let cfg_home = env::temp_dir().join(format!("nfua-voice-uk-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cfg_home);
+            std::fs::create_dir_all(cfg_home.join("nfua")).unwrap();
+            env::set_var("XDG_CONFIG_HOME", &cfg_home);
+            env::set_var("HOME", &cfg_home);
+
+            let Some(mut text_eng) = TextEngine::new(None) else {
+                let _ = std::fs::remove_dir_all(&cfg_home);
+                return;
+            };
+
+            let locale_path = nfua_common_rs::i18n::locale_file();
+            let pal = Palette::from_theme(false, "#0078D7");
+
+            // Render EN baseline
+            nfua_common_rs::i18n::save_locale_to(&locale_path, "en").unwrap();
+            crate::i18n::reload();
+            assert_eq!(crate::i18n::locale(), "en");
+
+            let sample_entries = vec![HistoryEntry {
+                time: "2026-11-19 11:30:00".into(),
+                heard: "Open Paint".into(),
+                ok: true,
+                say: "Opening Paint".into(),
+                dry_run: false,
+                kind: "heard".into(),
+            }];
+            let sample_aliases = vec![("my game".into(), "Dota 2".into())];
+
+            let mut en_frames = Vec::new();
+            for tab in 0..3 {
+                let mut surf = ShmSurface::new_offscreen(640, 560);
+                let mut st = PanelState::new("commands");
+                st.tab = tab;
+                st.entries = sample_entries.clone();
+                st.aliases = sample_aliases.clone();
+                st.status = PanelStatus::Saved;
+                paint_panel(&mut surf, &mut text_eng, &mut st, pal, 1.0);
+                en_frames.push(surf.pixels().to_vec());
+            }
+
+            let mut pill_en = ShmSurface::new_offscreen(420, 48);
+            paint_pill_at(
+                &mut pill_en,
+                &mut text_eng,
+                PillState::Listening,
+                "",
+                (0, 0),
+                (420, 48),
+                1.0,
+            );
+
+            // Switch to UK and verify translations, pixel diffs, bounds, and zero overlaps
+            nfua_common_rs::i18n::save_locale_to(&locale_path, "uk").unwrap();
+            crate::i18n::reload();
+            assert_eq!(crate::i18n::locale(), "uk");
+            assert_ne!(crate::i18n::tr(TITLE), TITLE);
+            assert_ne!(
+                crate::i18n::pill_default_text(PillState::Listening),
+                PillState::Listening.default_text()
+            );
+            assert_eq!(
+                crate::i18n::translate_osd_label("\"Open Paint\"  Opening Paint"),
+                "«Відкрити Paint»  Відкриваю Paint"
+            );
+            assert_ne!(crate::i18n::help_group("Web and files"), "Web and files");
+
+            let (pw, ph) = measure_pill(
+                &mut text_eng,
+                crate::i18n::pill_default_text(PillState::Listening),
+                1.0,
+            );
+            assert!(pw <= 500 && ph >= 32, "unexpected uk pill size {pw}x{ph}");
+            let mut pill_uk = ShmSurface::new_offscreen(420, 48);
+            paint_pill_at(
+                &mut pill_uk,
+                &mut text_eng,
+                PillState::Listening,
+                "",
+                (0, 0),
+                (420, 48),
+                1.0,
+            );
+            assert_ne!(pill_en.pixels(), pill_uk.pixels());
+
+            for &(w, h, scale) in &[(640u32, 560u32, 1.0f32), (1280, 1120, 2.0), (420, 360, 1.0)] {
+                for (tab, en_px) in en_frames.iter().enumerate() {
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let mut st = PanelState::new("commands");
+                    st.tab = tab;
+                    st.entries = sample_entries.clone();
+                    st.aliases = sample_aliases.clone();
+                    st.status = if tab == 2 {
+                        PanelStatus::SayItHint
+                    } else {
+                        PanelStatus::None
+                    };
+                    paint_panel(&mut surf, &mut text_eng, &mut st, pal, scale);
+
+                    if w == 640 && h == 560 {
+                        assert_ne!(en_px.as_slice(), surf.pixels(), "tab {tab} unchanged in uk");
+                    }
+
+                    for hb in &st.hits {
+                        assert!(
+                            hb.x >= 0 && hb.y >= 0 && hb.x + hb.w <= w as i32 && hb.y + hb.h <= h as i32,
+                            "hit out of bounds ({w}x{h} tab {tab}): {hb:?}"
+                        );
+                    }
+                    for i in 0..st.hits.len() {
+                        for j in (i + 1)..st.hits.len() {
+                            let a = &st.hits[i];
+                            let b = &st.hits[j];
+                            let ox = a.x.max(b.x) < (a.x + a.w).min(b.x + b.w);
+                            let oy = a.y.max(b.y) < (a.y + a.h).min(b.y + b.h);
+                            assert!(
+                                !(ox && oy),
+                                "overlapping hits ({w}x{h} tab {tab}): {a:?} vs {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&cfg_home);
+            return;
+        }
+
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "panel::tests::ukrainian_panel_and_osd_render_without_overlap",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

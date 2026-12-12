@@ -2,6 +2,7 @@
 
 use crate::theme_pal::{Palette, Rect};
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_END, XK_HOME, XK_LEFT, XK_RIGHT,
 };
@@ -297,7 +298,27 @@ impl TextField {
         scale: f32,
         hovered: bool,
     ) {
+        let r = pal.input_rad(rect.w, rect.h, scale);
+        self.draw_with_radius(surf, text_eng, pal, rect, r, scale, hovered);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_radius(
+        &self,
+        surf: &mut ShmSurface,
+        text_eng: &mut TextEngine,
+        pal: &Palette,
+        rect: Rect,
+        radius: i32,
+        scale: f32,
+        hovered: bool,
+    ) {
         let bdr = scale.round().max(1.0) as i32;
+        let border_w = if self.focused {
+            (1.5 * scale).round().max(1.0) as i32
+        } else {
+            bdr
+        };
         let border_col = if self.focused {
             pal.accent
         } else if hovered {
@@ -305,10 +326,14 @@ impl TextField {
         } else {
             pal.cp_field_border
         };
-        surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.cp_field);
-        surf.stroke_rect(rect.x, rect.y, rect.w, rect.h, bdr, border_col);
+        modern_ui::fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, radius, pal.cp_field);
+        modern_ui::stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, radius, border_w, border_col);
 
-        let pad_x = (6.0 * scale).round() as i32;
+        let pad_x = if radius >= rect.h / 2 && rect.h > 0 {
+            (10.0 * scale).round() as i32
+        } else {
+            (7.0 * scale).round() as i32
+        };
         let clear_r = self.clear_button_rect(rect, scale);
         let right_lim = clear_r
             .map(|cr| cr.x - (2.0 * scale).round() as i32)

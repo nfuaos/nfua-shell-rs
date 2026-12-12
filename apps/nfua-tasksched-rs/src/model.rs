@@ -3,7 +3,7 @@
 //!
 //! Safety guarantees:
 //! - Strictly fail-closed `agent_in_chain()` refuses every mutation when this process
-//!   or any ancestor carries a `CLAUDE*` environment variable (unless stand-in tools via
+//!   or any ancestor carries an agent-session environment variable (unless stand-in tools via
 //!   `NFUA_TASKSCHED_BIN` are active and `NFUA_TASKSCHED_READONLY` is unset).
 //! - When `NFUA_TASKSCHED_BIN` is set, ONLY stand-in tools in that directory are invoked.
 //! - Every change creates a private backup (`0700`/`0600`) and appends an undo hint to
@@ -117,10 +117,52 @@ pub fn data_home() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local").join("share"))
 }
 
+fn dbus_is_real_bus_str(addr: Option<&str>) -> bool {
+    let Some(raw) = addr else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.contains("/run/user/")
+        || trimmed.contains("/run/dbus/")
+        || trimmed.contains("/var/run/dbus/")
+}
+
+fn harness_allowed_with(is_cfg_test: bool, harness_env: bool, automation: bool, dbus_addr: Option<&str>) -> bool {
+    if is_cfg_test {
+        return true;
+    }
+    if !harness_env {
+        return false;
+    }
+    if automation && dbus_is_real_bus_str(dbus_addr) {
+        return false;
+    }
+    true
+}
+
+pub fn test_harness_active() -> bool {
+    let harness_env = nfua_common_rs::paths::in_test()
+        || env::var("NFUA_COMMON_RESTART_TEST")
+            .ok()
+            .is_some_and(|v| !v.is_empty());
+    let automation =
+        nfua_common_rs::paths::in_automation() || agent_in_chain(None, Path::new("/proc")).is_some();
+    let dbus_addr = env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    harness_allowed_with(cfg!(test), harness_env, automation, dbus_addr.as_deref())
+}
+
+pub fn test_env_var(name: &str) -> Option<String> {
+    if !test_harness_active() {
+        return None;
+    }
+    env::var(name).ok().filter(|s| !s.is_empty())
+}
+
 pub fn unit_dir() -> PathBuf {
-    env::var("NFUA_TASKSCHED_UNIT_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
+    test_env_var("NFUA_TASKSCHED_UNIT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| config_home().join("systemd").join("user"))
 }
@@ -148,9 +190,7 @@ pub fn state_path() -> PathBuf {
 }
 
 pub fn etc_root() -> PathBuf {
-    env::var("NFUA_TASKSCHED_ETC")
-        .ok()
-        .filter(|s| !s.is_empty())
+    test_env_var("NFUA_TASKSCHED_ETC")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc"))
 }
@@ -194,13 +234,29 @@ pub fn autostart_dirs() -> (PathBuf, Vec<PathBuf>) {
 // Strict fail-closed agent session gate (1:1 with model.agent_in_chain)
 // ---------------------------------------------------------------------------
 
+fn is_agent_env_pair(key: &[u8], val: &[u8]) -> bool {
+    if val.is_empty() {
+        return false;
+    }
+    if key == b"NFUA_AUTOMATION" && val != b"0" {
+        return true;
+    }
+    // Agent-session, vendor-credential and tool-family prefixes (hashed, see `agent_gate`).
+    nfua_common_rs::agent_gate::is_secret_env_key(key)
+        || nfua_common_rs::agent_gate::is_family_env_key(key)
+        || nfua_common_rs::agent_gate::is_agent_env_pair(key, val)
+}
+
 fn env_has_agent_key(bytes: &[u8]) -> bool {
     for entry in bytes.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
-        let key = entry.split(|&b| b == b'=').next().unwrap_or(entry);
-        if key.starts_with(b"CLAUDE") {
+        let (key, val) = match entry.iter().position(|&b| b == b'=') {
+            Some(eq) => (&entry[..eq], &entry[eq + 1..]),
+            None => (entry, &b""[..]),
+        };
+        if is_agent_env_pair(key, val) {
             return true;
         }
     }
@@ -240,11 +296,19 @@ fn is_user_systemd(base: &Path) -> bool {
         && args[1] == b"--user"
 }
 
-/// Returns `Some("pid (name)")` if this process or any ancestor carries a `CLAUDE*` variable,
+/// Returns `Some("pid (name)")` if this process or any ancestor carries an automation marker,
 /// failing closed on invalid pid/ppid, loops, deep chains (>128), unreadable stat, or unreadable
 /// own-uid environ (stopping cleanly at verified `systemd --user`).
 pub fn agent_in_chain(start_pid: Option<i32>, proc_root: &Path) -> Option<String> {
-    if start_pid.is_none() && env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("CLAUDE")) {
+    if start_pid.is_none()
+        && (nfua_common_rs::paths::in_automation()
+            || env::vars_os().any(|(k, v)| {
+                is_agent_env_pair(
+                    k.to_string_lossy().as_bytes(),
+                    v.to_string_lossy().as_bytes(),
+                )
+            }))
+    {
         return Some(format!("{} (this process)", std::process::id()));
     }
     let mut pid = start_pid.unwrap_or_else(|| unsafe { libc::getppid() });
@@ -323,7 +387,7 @@ impl Default for Tools {
 impl Tools {
     pub fn new() -> Self {
         Self {
-            bin: env::var("NFUA_TASKSCHED_BIN").unwrap_or_default(),
+            bin: test_env_var("NFUA_TASKSCHED_BIN").unwrap_or_default(),
         }
     }
 
@@ -692,7 +756,7 @@ impl Snapshot {
             out.entry(t.folder.clone()).or_default().push(t);
         }
         for list in out.values_mut() {
-            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            list.sort_by_key(|a| a.name.to_lowercase());
         }
         out
     }
@@ -989,9 +1053,9 @@ pub fn read_timers(
                 .collect();
             extra.sort();
             for n in extra {
-                if !states.contains_key(&n) {
-                    names.push(n.clone());
-                    states.insert(n, "not loaded".to_string());
+                if let std::collections::hash_map::Entry::Vacant(e) = states.entry(n.clone()) {
+                    names.push(n);
+                    e.insert("not loaded".to_string());
                 }
             }
         }
@@ -1592,18 +1656,17 @@ pub fn read_cron(tools: &Tools, errors: &mut Vec<String>) -> Vec<Task> {
             let raw_text = lines.get(no.saturating_sub(1)).copied().unwrap_or("").to_string();
 
             let mut ops = BTreeSet::new();
-            let admin;
-            let note;
-            if system && !is_valid_etc_cron_file(&real) {
-                admin = false;
-                note = "This cron file is shown read-only (its name is not one cron reads from /etc/cron.d)."
-                    .to_string();
+            let (admin, note) = if system && !is_valid_etc_cron_file(&real) {
+                (
+                    false,
+                    "This cron file is shown read-only (its name is not one cron reads from /etc/cron.d)."
+                        .to_string(),
+                )
             } else {
                 for op in ["enable", "disable", "delete", "change"] {
                     ops.insert(op.to_string());
                 }
-                admin = system;
-                note = if system {
+                let n = if system {
                     format!(
                         "A line of {real}: changes show a warning and ask for your password (polkit); the whole file is backed up first."
                     )
@@ -1611,7 +1674,8 @@ pub fn read_cron(tools: &Tools, errors: &mut Vec<String>) -> Vec<Task> {
                     "A line of your crontab: changes back up the crontab first (crontab FILE restores it)."
                         .to_string()
                 };
-            }
+                (system, n)
+            };
 
             tasks.push(Task {
                 id: format!("cron:{where_str}:{no}"),
@@ -2346,7 +2410,11 @@ pub fn timer_dropins(new: &TimerEditValue, task: &Task) -> Result<Vec<(String, S
         };
         let k = k_raw.trim();
         let v = v_raw.trim();
-        if !TIMER_KEYS.contains(&k) || v.is_empty() || x.contains('\n') {
+        if !TIMER_KEYS.contains(&k)
+            || v.is_empty()
+            || x.contains(['\n', '\r', '\0'])
+            || v.ends_with('\\')
+        {
             return Err(format!(
                 "Not a schedule line: {x:?} (one of {}=...)",
                 TIMER_KEYS.join(", ")
@@ -2389,7 +2457,7 @@ pub fn timer_dropins(new: &TimerEditValue, task: &Task) -> Result<Vec<(String, S
                 task.exec_count
             ));
         }
-        if cmd.contains('\n') {
+        if cmd.contains(['\n', '\r', '\0']) || cmd.ends_with('\\') {
             return Err("The command must be one line.".to_string());
         }
         out.push((
@@ -2414,8 +2482,11 @@ pub fn cron_line(task: &Task, new: &CronEditValue) -> Result<String, String> {
         .collect::<Vec<_>>()
         .join(" ");
     let cmd = new.command.trim();
-    if cmd.is_empty() || cmd.contains('\n') {
+    if cmd.is_empty() || cmd.contains(['\n', '\r', '\0']) {
         return Err("The command must be one line and not empty.".to_string());
+    }
+    if spec.contains(['\r', '\0']) {
+        return Err("The cron schedule cannot contain control characters.".to_string());
     }
     if spec.starts_with('@') {
         if !CRON_WORDS.contains(&spec.as_str()) {
@@ -2986,13 +3057,12 @@ impl Changes {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        let undo;
-        if c.system {
+        let undo = if c.system {
             self.root("write", &c.etc, Some(&out))?;
-            undo = format!(
+            format!(
                 "a copy of the whole file is {}; put it back as root (or Task Scheduler: Edit the line)",
                 bname.display()
-            );
+            )
         } else {
             let tmp = bdir.join("crontab.new");
             fs::write(&tmp, &out).map_err(|e| e.to_string())?;
@@ -3003,8 +3073,8 @@ impl Changes {
                 let m = if !err.trim().is_empty() { err.trim() } else { o.trim() };
                 return Err(format!("crontab: {}", clip_bytes(m, 300)));
             }
-            undo = format!("crontab {}", bname.display());
-        }
+            format!("crontab {}", bname.display())
+        };
         let target = if c.etc.is_empty() { "crontab" } else { &c.etc };
         self.log(&format!("CRON {what}"), &format!("{target} line {no}"), &undo)
     }
@@ -3229,8 +3299,8 @@ pub fn spawn_bus_watcher(
     stop: Arc<AtomicBool>,
     watched: SharedWatchedUnits,
 ) {
-    if !env::var("NFUA_TASKSCHED_BIN").unwrap_or_default().is_empty()
-        || env::var("NFUA_TASKSCHED_BUS").unwrap_or_default() == "off"
+    if test_env_var("NFUA_TASKSCHED_BIN").is_some()
+        || test_env_var("NFUA_TASKSCHED_BUS").as_deref() == Some("off")
     {
         return;
     }
@@ -3259,7 +3329,7 @@ pub fn spawn_bus_watcher(
                 let Ok(rule) = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
                     .sender("org.freedesktop.systemd1")
-                    .and_then(|b| Ok(b.build()))
+                    .map(|b| b.build())
                 else {
                     return;
                 };
@@ -3481,5 +3551,69 @@ mod tests {
         let pat = concat!(".len().min(", "200)]");
         let pat2 = concat!(".len().min(", "300)]");
         assert!(!src.contains(pat) && !src.contains(pat2), "use clip_bytes()");
+    }
+
+    #[test]
+    fn dropin_rejects_cr_nul_and_line_continuation_and_test_harness_gated() {
+        let t = Task {
+            id: "user:demo".into(),
+            name: "demo".into(),
+            folder: String::new(),
+            kind: "timer".into(),
+            scope: "user".into(),
+            status: "Ready".into(),
+            enabled: true,
+            running: false,
+            triggers: Vec::new(),
+            next_run: None,
+            last_run: None,
+            last_code: None,
+            last_result: String::new(),
+            author: String::new(),
+            created: None,
+            description: String::new(),
+            actions: Vec::new(),
+            settings: TaskSettings::default(),
+            has_settings: false,
+            owned: false,
+            spec: None,
+            unit: "demo.timer".into(),
+            service: "demo.service".into(),
+            paths: Vec::new(),
+            raw: String::new(),
+            ops: BTreeSet::new(),
+            note: String::new(),
+            admin: false,
+            fragment: String::new(),
+            cron: None,
+            exec_count: 1,
+        };
+        for bad in ["OnCalendar=daily\rExecStart=/bin/sh", "OnCalendar=daily\0x", "OnCalendar=daily\\"] {
+            let v = TimerEditValue {
+                schedule: vec![bad.into()],
+                command: String::new(),
+                persistent: true,
+                random_delay: 0,
+            };
+            assert!(timer_dropins(&v, &t).is_err(), "expected dropin rejection for {bad:?}");
+        }
+        for bad_cmd in ["/bin/true\r[Service]", "/bin/true\0", "/bin/true\\"] {
+            let v = TimerEditValue {
+                schedule: vec!["OnCalendar=daily".into()],
+                command: bad_cmd.into(),
+                persistent: true,
+                random_delay: 0,
+            };
+            assert!(timer_dropins(&v, &t).is_err(), "expected cmd rejection for {bad_cmd:?}");
+        }
+
+        // Production (harness_env=false) never honours test env overrides.
+        assert!(!harness_allowed_with(false, false, false, Some("unix:path=/tmp/p")));
+        // Automation spoofing NFUA_HARNESS on real bus is rejected.
+        assert!(!harness_allowed_with(false, true, true, Some("unix:path=/run/user/1000/bus")));
+        assert!(!harness_allowed_with(false, true, true, None));
+        // Real hidden/noscreen harnesses are allowed.
+        assert!(harness_allowed_with(false, true, true, Some("unix:path=/tmp/dbus-priv")));
+        assert!(harness_allowed_with(false, true, true, Some("unix:path=/nonexistent/no-bus")));
     }
 }

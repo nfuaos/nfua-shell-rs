@@ -10,7 +10,7 @@
 //! - Resizable Right-Hand Inspector Drawer with `Details` & `History` tabs, full command
 //!   code block, schedule directives, next/last run cards, editability badge, and action bar.
 //! - Preserves 100% of backend, IPC (`STATUS`/`SELECT`/`CREATE`/`ACTION`/`SET`/`DO`/`PING`/`QUIT`),
-//!   Computer Management `--embed-into`, `--shot` / `--shot-create`, and `CLAUDE*` guards.
+//!   Computer Management `--embed-into`, `--shot` / `--shot-create`, and agent-session guards.
 
 use crate::dialogs::{self, BtnKind, Rect, TaskDialogOutcome, TaskDialogState, TextField};
 use crate::model::{self, Changes, HistoryRow, OverviewRun, OverviewSummary, Snapshot, Task, Tools};
@@ -30,7 +30,7 @@ use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::{ThemeCache, ThemeMode, ThemeTarget};
+use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget, UiStyle};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
@@ -88,8 +88,16 @@ pub fn build_keys() -> KeyTable {
         ),
     );
     keys.insert(
+        "style",
+        KeySpec::word(
+            "follow",
+            &["follow", "classic", "modern"],
+            "Corner style: follow shell, Classic sharp, or Modern rounded",
+        ),
+    );
+    keys.insert(
         "actions_pane",
-        KeySpec::bool(true, "Inspector drawer on the right"),
+        KeySpec::bool(true, "Details card at the bottom"),
     );
     keys.insert(
         "refresh",
@@ -103,6 +111,7 @@ pub fn build_keys() -> KeyTable {
 pub fn default_settings() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("theme".to_string(), json!("follow"));
+    m.insert("style".to_string(), json!("follow"));
     m.insert("actions_pane".to_string(), json!(true));
     m
 }
@@ -184,39 +193,7 @@ pub fn task_is_failed(t: &Task) -> bool {
 }
 
 fn format_relative_next(next_run: Option<f64>) -> Option<String> {
-    let ts = next_run?;
-    if ts <= 0.0 {
-        return None;
-    }
-    let diff = ts - sched::now_epoch();
-    if diff <= -60.0 {
-        return Some(sched::format_datetime(Some(ts)));
-    }
-    if diff < 60.0 {
-        return Some("in <1m".to_string());
-    }
-    let total_mins = (diff / 60.0).floor() as i64;
-    let days = total_mins / (60 * 24);
-    let hours = (total_mins / 60) % 24;
-    let mins = total_mins % 60;
-    if days > 30 {
-        return Some(sched::format_date(ts));
-    }
-    if days > 0 {
-        if hours > 0 {
-            Some(format!("in {days}d {hours}h"))
-        } else {
-            Some(format!("in {days}d"))
-        }
-    } else if hours > 0 {
-        if mins > 0 {
-            Some(format!("in {hours}h {mins}m"))
-        } else {
-            Some(format!("in {hours}h"))
-        }
-    } else {
-        Some(format!("in {mins}m"))
-    }
+    crate::i18n::format_relative_next(next_run)
 }
 
 /// Header line of a History card: `Category · time (Info #102 c133b681)`; the
@@ -224,7 +201,7 @@ fn format_relative_next(next_run: Option<f64>) -> Option<String> {
 fn history_meta(row: &HistoryRow) -> String {
     let mut extra: Vec<String> = Vec::new();
     if !row.op.is_empty() {
-        extra.push(row.op.clone());
+        extra.push(crate::i18n::history_op_tr(&row.op).into_owned());
     }
     if row.event_id > 0 {
         extra.push(format!("#{}", row.event_id));
@@ -232,68 +209,69 @@ fn history_meta(row: &HistoryRow) -> String {
     if !row.correlation.is_empty() {
         extra.push(row.correlation.clone());
     }
+    let cat = crate::i18n::history_category_tr(&row.category);
     let when = sched::format_datetime(Some(row.time));
     if extra.is_empty() {
-        format!("{} · {when}", row.category)
+        format!("{cat} · {when}")
     } else {
-        format!("{} · {when} ({})", row.category, extra.join(" "))
+        format!("{cat} · {when} ({})", extra.join(" "))
     }
 }
 
 fn source_badge(t: &Task, pal: &TsPalette) -> (&'static str, Rgb, Rgb) {
     if t.owned {
-        ("My Task", pal.accent_soft, pal.accent)
+        (crate::i18n::tr("My Task"), pal.accent_soft, pal.accent)
     } else if t.kind == "timer" && t.scope == "user" {
-        ("User Timer", pal.cyan_bg, pal.cyan_fg)
+        (crate::i18n::tr("User Timer"), pal.cyan_bg, pal.cyan_fg)
     } else if t.kind == "timer" {
-        ("Systemd", pal.muted_bg, pal.text_dim)
+        (crate::i18n::tr("Systemd"), pal.muted_bg, pal.text_dim)
     } else if t.kind == "cron" {
-        ("Cron", pal.amber_bg, pal.amber_fg)
+        (crate::i18n::tr("Cron"), pal.amber_bg, pal.amber_fg)
     } else {
-        ("Login", pal.violet_bg, pal.violet_fg)
+        (crate::i18n::tr("Login"), pal.violet_bg, pal.violet_fg)
     }
 }
 
 fn editability_badge(t: &Task, pal: &TsPalette) -> (&'static str, Rgb, Rgb) {
     if t.owned {
-        ("Editable · My Task", pal.emerald_bg, pal.emerald_fg)
+        (crate::i18n::tr("Editable · My Task"), pal.emerald_bg, pal.emerald_fg)
     } else if t.kind == "timer" && t.scope == "system" {
         if t.has_op("change") {
-            ("System Timer · Drop-in (Polkit)", pal.amber_bg, pal.amber_fg)
+            (crate::i18n::tr("System Timer · Drop-in (Polkit)"), pal.amber_bg, pal.amber_fg)
         } else {
-            ("Read-only System Timer", pal.muted_bg, pal.muted_fg)
+            (crate::i18n::tr("Read-only System Timer"), pal.muted_bg, pal.muted_fg)
         }
     } else if t.kind == "timer" {
-        ("User Timer · Drop-in Editable", pal.cyan_bg, pal.cyan_fg)
+        (crate::i18n::tr("User Timer · Drop-in Editable"), pal.cyan_bg, pal.cyan_fg)
     } else if t.kind == "cron" && t.has_op("change") {
         if t.admin {
-            ("System Cron · Editable (Polkit)", pal.amber_bg, pal.amber_fg)
+            (crate::i18n::tr("System Cron · Editable (Polkit)"), pal.amber_bg, pal.amber_fg)
         } else {
-            ("User Cron · Editable", pal.amber_bg, pal.amber_fg)
+            (crate::i18n::tr("User Cron · Editable"), pal.amber_bg, pal.amber_fg)
         }
     } else if t.kind == "cron" {
-        ("Read-only Cron", pal.muted_bg, pal.muted_fg)
+        (crate::i18n::tr("Read-only Cron"), pal.muted_bg, pal.muted_fg)
     } else {
-        ("At Login · Managed by NFUA Startup", pal.violet_bg, pal.violet_fg)
+        (crate::i18n::tr("At Login · Managed by NFUA Startup"), pal.violet_bg, pal.violet_fg)
     }
 }
 
 fn trigger_type_label(t: &Task) -> &'static str {
     if t.kind == "cron" {
-        return "Cron schedule";
+        return crate::i18n::tr("Cron schedule");
     }
     if t.kind == "logon" {
-        return "XDG Autostart (Login)";
+        return crate::i18n::tr("XDG Autostart (Login)");
     }
     let has_cal = t.triggers.iter().any(|(_, r)| r.contains("OnCalendar"));
     let has_boot = t.triggers.iter().any(|(_, r)| r.contains("OnBoot"));
     let has_startup = t.triggers.iter().any(|(_, r)| r.contains("OnStartup"));
     match (has_cal, has_boot, has_startup) {
-        (true, false, false) => "Calendar timer (OnCalendar)",
-        (false, true, false) => "Boot monotonic timer (OnBootSec)",
-        (false, false, true) => "Login monotonic timer (OnStartupSec)",
-        (true, _, _) => "Calendar + Monotonic timer",
-        _ => "Systemd timer",
+        (true, false, false) => crate::i18n::tr("Calendar timer (OnCalendar)"),
+        (false, true, false) => crate::i18n::tr("Boot monotonic timer (OnBootSec)"),
+        (false, false, true) => crate::i18n::tr("Login monotonic timer (OnStartupSec)"),
+        (true, _, _) => crate::i18n::tr("Calendar + Monotonic timer"),
+        _ => crate::i18n::tr("Systemd timer"),
     }
 }
 
@@ -327,7 +305,7 @@ pub struct AppState {
     pub search_focused: bool,
     pub selected_task_id: Option<String>,
     pub inspector_tab: usize, // 0=Details, 1=History
-    pub inspector_w: i32,
+    pub inspector_h: i32,
     /// Height of the card list as last rendered (0 before the first frame).
     pub list_view_h: i32,
     pub list_scroll_y: i32,
@@ -360,10 +338,10 @@ impl AppState {
             .unwrap_or(true);
 
         let st_disk = config::read(&model::state_path());
-        let mut inspector_w = theme_ts::px(350, scale);
-        if let Some(w) = st_disk.get("inspector_w").and_then(Value::as_i64) {
-            if (220..2000).contains(&w) {
-                inspector_w = w as i32;
+        let mut inspector_h = theme_ts::px(248, scale);
+        if let Some(h) = st_disk.get("inspector_h").and_then(Value::as_i64) {
+            if (140..1200).contains(&h) {
+                inspector_h = h as i32;
             }
         }
 
@@ -389,7 +367,7 @@ impl AppState {
             search_focused: false,
             selected_task_id: None,
             inspector_tab: 0,
-            inspector_w,
+            inspector_h,
             list_view_h: 0,
             list_scroll_y: 0,
             inspector_scroll_y: 0,
@@ -431,8 +409,26 @@ impl AppState {
         }
     }
 
+    pub fn effective_ui_style(&self) -> UiStyle {
+        let pin = self
+            .cfg
+            .data
+            .get("style")
+            .and_then(Value::as_str)
+            .unwrap_or("follow");
+        match pin {
+            "classic" => UiStyle::Classic,
+            "modern" => UiStyle::Modern,
+            _ => theme::effective_ui_style(units::APP),
+        }
+    }
+
     pub fn palette(&self) -> TsPalette {
-        TsPalette::for_mode(self.effective_mode(), &self.theme_cache.snapshot().accent)
+        TsPalette::for_style_live(
+            self.effective_mode(),
+            self.effective_ui_style(),
+            &self.theme_cache.snapshot().accent,
+        )
     }
 
     pub fn summary_counts(&self) -> (usize, usize, usize) {
@@ -482,7 +478,7 @@ impl AppState {
     }
 
     pub fn visible_tasks(&self) -> Vec<&Task> {
-        let q = self.search.value.trim().to_ascii_lowercase();
+        let q = self.search.value.trim().to_lowercase();
         let matches_filter = |t: &&Task| -> bool {
             let cat_ok = match self.filter {
                 TaskFilter::All => true,
@@ -505,15 +501,18 @@ impl AppState {
                 }
             }
             if !q.is_empty() {
-                let in_name = t.name.to_ascii_lowercase().contains(&q);
-                let in_unit = t.unit.to_ascii_lowercase().contains(&q);
-                let in_desc = t.description.to_ascii_lowercase().contains(&q);
-                let in_trig = t.trigger_text().to_ascii_lowercase().contains(&q);
-                let in_raw = t.raw.to_ascii_lowercase().contains(&q);
+                let raw_trig = t.trigger_text();
+                let tr_trig = crate::i18n::translate_sched_text(&raw_trig);
+                let in_name = t.name.to_lowercase().contains(&q);
+                let in_unit = t.unit.to_lowercase().contains(&q);
+                let in_desc = t.description.to_lowercase().contains(&q);
+                let in_trig = raw_trig.to_lowercase().contains(&q)
+                    || tr_trig.to_lowercase().contains(&q);
+                let in_raw = t.raw.to_lowercase().contains(&q);
                 let in_act = t
                     .actions
                     .iter()
-                    .any(|a| units::action_text(a).to_ascii_lowercase().contains(&q));
+                    .any(|a| units::action_text(a).to_lowercase().contains(&q));
                 if !(in_name || in_unit || in_desc || in_trig || in_raw || in_act) {
                     return false;
                 }
@@ -543,7 +542,7 @@ impl AppState {
             }
         }
         let sort_alpha = |v: &mut Vec<&Task>| {
-            v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            v.sort_by_key(|a| a.name.to_lowercase());
         };
         sort_alpha(&mut running);
         sort_alpha(&mut failed);
@@ -633,14 +632,14 @@ impl AppState {
         let Some(idx) = list.iter().position(|t| &t.id == sel) else {
             return;
         };
-        // Same geometry as `render_task_cards` (pad 12, card 62, gap 8 lpx).
-        let pad = theme_ts::px(12, self.scale);
-        let card_h = theme_ts::px(62, self.scale);
-        let stride = card_h + theme_ts::px(8, self.scale);
+        // Same geometry as `render_task_cards` (table body below header: row_h 44 lpx, stride 44 lpx).
+        let pad = 0;
+        let card_h = theme_ts::px(44, self.scale);
+        let stride = card_h;
         let view_h = if self.list_view_h > 0 {
             self.list_view_h
         } else {
-            (self.height - theme_ts::px(140, self.scale)).max(stride)
+            (self.height - theme_ts::px(380, self.scale)).max(stride)
         };
         self.list_scroll_y = scroll_to_show(self.list_scroll_y, idx, pad, card_h, stride, view_h);
     }
@@ -706,6 +705,7 @@ impl AppState {
         let eff = self.effective_mode();
         tf.insert("theme".into(), json!(eff.as_str()));
         tf.insert("mode".into(), json!(eff.as_str()));
+        tf.insert("ui_style".into(), json!(self.effective_ui_style().as_str()));
         tf.insert("has_light".into(), json!(true));
         for (k, v) in tf {
             st.insert(k, v);
@@ -717,6 +717,12 @@ impl AppState {
         self.theme_override = None;
         let mut m = Map::new();
         m.insert("theme".into(), json!(which));
+        let _ = self.cfg.change(&m);
+    }
+
+    pub fn set_style(&mut self, which: &str) {
+        let mut m = Map::new();
+        m.insert("style".into(), json!(which));
         let _ = self.cfg.change(&m);
     }
 
@@ -734,7 +740,7 @@ impl AppState {
             return;
         }
         let mut patch = Map::new();
-        patch.insert("inspector_w".into(), json!(self.inspector_w));
+        patch.insert("inspector_h".into(), json!(self.inspector_h));
         let _ = config::merge_write(&model::state_path(), &patch, &[], false);
     }
 }
@@ -810,6 +816,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     let icon_btn_w = theme_ts::px(32, s);
     rx -= icon_btn_w;
     hits.more_btn = Rect::new(rx, btn_y, icon_btn_w, btn_h);
+    let btn_r = pal.radius(999, icon_btn_w, btn_h, s);
     {
         let hov = hover(hits.more_btn);
         theme_ts::fill_rounded_rect(
@@ -818,7 +825,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             hits.more_btn.y,
             hits.more_btn.w,
             hits.more_btn.h,
-            btn_h / 2,
+            btn_r,
             if hov { pal.btn_hover } else { pal.btn_bg },
         );
         theme_ts::stroke_rounded_rect(
@@ -827,7 +834,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             hits.more_btn.y,
             hits.more_btn.w,
             hits.more_btn.h,
-            btn_h / 2,
+            btn_r,
             bdr,
             if hov { pal.hairline_strong } else { pal.hairline },
         );
@@ -868,7 +875,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             hits.inspector_btn.y,
             hits.inspector_btn.w,
             hits.inspector_btn.h,
-            btn_h / 2,
+            btn_r,
             bg,
         );
         theme_ts::stroke_rounded_rect(
@@ -877,7 +884,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             hits.inspector_btn.y,
             hits.inspector_btn.w,
             hits.inspector_btn.h,
-            btn_h / 2,
+            btn_r,
             bdr,
             bc,
         );
@@ -895,8 +902,12 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
 
     // Refresh pill button
     let show_ref_label = wi >= theme_ts::px(820, s);
+    let ref_lbl = crate::i18n::tr("Refresh");
     let ref_w = if show_ref_label {
-        theme_ts::px(88, s)
+        theme_ts::px(88, s).max(
+            theme_ts::measure_text(text, ref_lbl, FontRole::UiRegular, 11.5, s)
+                + theme_ts::px(38, s),
+        )
     } else {
         icon_btn_w
     };
@@ -904,13 +915,14 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     hits.refresh_btn = Rect::new(rx, btn_y, ref_w, btn_h);
     {
         let hov = hover(hits.refresh_btn);
+        let ref_r = pal.radius(999, hits.refresh_btn.w, hits.refresh_btn.h, s);
         theme_ts::fill_rounded_rect(
             surf,
             hits.refresh_btn.x,
             hits.refresh_btn.y,
             hits.refresh_btn.w,
             hits.refresh_btn.h,
-            btn_h / 2,
+            ref_r,
             if hov { pal.btn_hover } else { pal.btn_bg },
         );
         theme_ts::stroke_rounded_rect(
@@ -919,7 +931,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             hits.refresh_btn.y,
             hits.refresh_btn.w,
             hits.refresh_btn.h,
-            btn_h / 2,
+            ref_r,
             bdr,
             if hov { pal.hairline_strong } else { pal.hairline },
         );
@@ -939,7 +951,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             theme_ts::draw_text_top(
                 surf,
                 text,
-                "Refresh",
+                ref_lbl,
                 ix + gsz + theme_ts::px(6, s),
                 hits.refresh_btn.y + (btn_h - lh) / 2,
                 FontRole::UiRegular,
@@ -961,18 +973,23 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     }
 
     // Bright Accent `+ New Task` Primary Pill Button
-    let new_w = theme_ts::px(112, s);
+    let new_lbl = crate::i18n::tr("New Task");
+    let new_w = theme_ts::px(112, s).max(
+        theme_ts::measure_text(text, new_lbl, FontRole::UiBold, 12.0, s)
+            + theme_ts::px(42, s),
+    );
     rx -= gap + new_w;
     hits.new_task_btn = Rect::new(rx, btn_y, new_w, btn_h);
     {
         let hov = hover(hits.new_task_btn);
+        let new_r = pal.radius(999, hits.new_task_btn.w, hits.new_task_btn.h, s);
         theme_ts::fill_rounded_rect(
             surf,
             hits.new_task_btn.x,
             hits.new_task_btn.y,
             hits.new_task_btn.w,
             hits.new_task_btn.h,
-            btn_h / 2,
+            new_r,
             if hov { pal.accent_hover } else { pal.accent },
         );
         let gsz = theme_ts::px(13, s);
@@ -990,7 +1007,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         theme_ts::draw_text_top(
             surf,
             text,
-            "New Task",
+            new_lbl,
             ix + gsz + theme_ts::px(6, s),
             hits.new_task_btn.y + (btn_h - lh) / 2,
             FontRole::UiBold,
@@ -1012,11 +1029,12 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         &pal,
     );
     let title_x = pad_x + logo_sz + theme_ts::px(10, s);
+    let title_lbl = crate::i18n::tr(TITLE);
     let title_lh = theme_ts::text_line_h(text, FontRole::UiBold, 15.5, s);
     theme_ts::draw_text_top(
         surf,
         text,
-        TITLE,
+        title_lbl,
         title_x,
         (row1_h - title_lh) / 2,
         FontRole::UiBold,
@@ -1024,7 +1042,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         s,
         pal.text,
     );
-    let title_w = theme_ts::measure_text(text, TITLE, FontRole::UiBold, 15.5, s);
+    let title_w = theme_ts::measure_text(text, title_lbl, FontRole::UiBold, 15.5, s);
 
     let (cnt_active, cnt_disabled, cnt_failed) = app.summary_counts();
     let pill_h = theme_ts::px(24, s);
@@ -1035,21 +1053,21 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     let pill_specs = [
         (
             StatusFilter::Active,
-            format!("{cnt_active} Active"),
+            crate::i18n::format_summary_pill("active", cnt_active),
             pal.emerald_bg,
             pal.emerald_fg,
             pal.emerald,
         ),
         (
             StatusFilter::Disabled,
-            format!("{cnt_disabled} Disabled"),
+            crate::i18n::format_summary_pill("disabled", cnt_disabled),
             pal.muted_bg,
             pal.muted_fg,
             pal.text_muted,
         ),
         (
             StatusFilter::Failed,
-            format!("{cnt_failed} Failed"),
+            crate::i18n::format_summary_pill("failed", cnt_failed),
             if cnt_failed > 0 { pal.crimson_bg } else { pal.muted_bg },
             if cnt_failed > 0 { pal.crimson_fg } else { pal.text_muted },
             if cnt_failed > 0 { pal.crimson } else { pal.text_muted },
@@ -1076,6 +1094,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             bdr_col,
             11.0,
             s,
+            pal.rounded,
         );
         hits.status_pills.push((sf, Rect::new(px_cur, pill_y, w, pill_h)));
         px_cur += w + theme_ts::px(7, s);
@@ -1086,11 +1105,11 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     let chip_y = row1_h + (row2_h - chip_h) / 2;
     let chip_gap = theme_ts::px(6, s);
     let chips = [
-        (TaskFilter::All, "All", 56),
-        (TaskFilter::MyTasks, "My Tasks", 88),
-        (TaskFilter::SystemTimers, "System Timers", 120),
-        (TaskFilter::Cron, "Cron", 64),
-        (TaskFilter::AtLogin, "At Login", 84),
+        (TaskFilter::All, crate::i18n::tr("All"), 56),
+        (TaskFilter::MyTasks, crate::i18n::tr("My Tasks"), 88),
+        (TaskFilter::SystemTimers, crate::i18n::tr("System Timers"), 120),
+        (TaskFilter::Cron, crate::i18n::tr("Cron"), 64),
+        (TaskFilter::AtLogin, crate::i18n::tr("At Login"), 84),
     ];
     let mut cx = pad_x;
     for (flt, lbl, min_lpx) in chips {
@@ -1106,9 +1125,10 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         } else {
             (pal.card, pal.text_dim, Some(pal.hairline))
         };
-        theme_ts::fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, chip_h / 2, bg);
+        let chip_r = pal.radius(999, cr.w, cr.h, s);
+        theme_ts::fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, chip_r, bg);
         if let Some(bc) = stroke {
-            theme_ts::stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, chip_h / 2, bdr, bc);
+            theme_ts::stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, chip_r, bdr, bc);
         }
         let role = if active {
             FontRole::UiBold
@@ -1133,12 +1153,16 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     }
 
     // Row 2 Right: Rounded Live Search Input
-    let avail_search = (wi - pad_x - cx - theme_ts::px(14, s)).max(theme_ts::px(140, s));
-    let search_w = avail_search.clamp(theme_ts::px(140, s), theme_ts::px(310, s));
+    let max_sr = (wi - pad_x - cx - theme_ts::px(12, s)).max(theme_ts::px(60, s));
+    let search_w = if max_sr >= theme_ts::px(140, s) {
+        max_sr.min(theme_ts::px(310, s))
+    } else {
+        max_sr
+    };
     let sr = Rect::new(wi - pad_x - search_w, chip_y, search_w, chip_h);
     hits.search_rect = sr;
     {
-        let rad = chip_h / 2;
+        let rad = pal.radius(999, sr.w, sr.h, s);
         theme_ts::fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, rad, pal.input_bg);
         let sb = if app.search_focused {
             (bdr * 2).max(2)
@@ -1192,7 +1216,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             dialogs::draw_clipped_text(
                 surf,
                 text,
-                "Search tasks, commands, timers...",
+                crate::i18n::tr("Search tasks, commands, timers..."),
                 tx,
                 ty,
                 tw_avail,
@@ -1229,35 +1253,53 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     }
 
     // -----------------------------------------------------------------------
-    // 2. Body Geometry (Main Task Card List + Optional Right Inspector Drawer)
+    // 2. Body Geometry (Card-Wrapped Task Table + Optional Bottom Details Card)
     // -----------------------------------------------------------------------
     let footer_h = theme_ts::px(26, s);
     let body_y = header_h;
     let body_h = (hi - header_h - footer_h).max(120);
+    let outer_pad = theme_ts::px(12, s);
+    let content_w = (wi - outer_pad * 2).max(theme_ts::px(260, s));
+    let vsplit_h = theme_ts::px(10, s).max(6);
 
-    let insp_w = if app.show_actions {
-        app.inspector_w
-            .clamp(theme_ts::px(270, s), ((wi * 46) / 100).max(theme_ts::px(270, s)))
+    let (table_card_r, insp_r_opt) = if app.show_actions {
+        let min_insp = theme_ts::px(160, s);
+        let max_insp = (body_h - outer_pad * 2 - vsplit_h - theme_ts::px(120, s)).max(min_insp);
+        let insp_h = app.inspector_h.clamp(min_insp, max_insp);
+        let table_h = (body_h - outer_pad * 2 - vsplit_h - insp_h).max(theme_ts::px(110, s));
+        let t_r = Rect::new(outer_pad, body_y + outer_pad, content_w, table_h);
+        let sp_y = t_r.y + t_r.h;
+        let i_r = Rect::new(outer_pad, sp_y + vsplit_h, content_w, insp_h);
+        (t_r, Some((sp_y, i_r)))
     } else {
-        0
+        let table_h = (body_h - outer_pad * 2).max(theme_ts::px(110, s));
+        (Rect::new(outer_pad, body_y + outer_pad, content_w, table_h), None)
     };
-    let list_w = (wi - if app.show_actions { insp_w + bdr } else { 0 }).max(theme_ts::px(300, s));
-    let list_r = Rect::new(0, body_y, list_w, body_h);
-    hits.list_rect = list_r;
 
     let visible = app.visible_tasks();
-    render_task_cards(surf, text, app, &visible, list_r, &pal, &mut hits);
+    render_task_cards(surf, text, app, &visible, table_card_r, &pal, &mut hits);
 
-    if app.show_actions {
-        let insp_x = list_w + bdr;
-        surf.fill_rect(list_w, body_y, bdr, body_h, pal.hairline);
+    if let Some((sp_y, insp_r)) = insp_r_opt {
+        let grip_w = theme_ts::px(44, s).min(content_w / 3);
+        let grip_h = theme_ts::px(3, s).max(2);
+        let grip_x = outer_pad + (content_w - grip_w) / 2;
+        let grip_y = sp_y + (vsplit_h - grip_h) / 2;
         hits.inspector_split = Rect::new(
-            list_w - theme_ts::px(3, s),
-            body_y,
-            theme_ts::px(7, s),
-            body_h,
+            outer_pad,
+            sp_y - theme_ts::px(2, s),
+            content_w,
+            vsplit_h + theme_ts::px(4, s),
         );
-        let insp_r = Rect::new(insp_x, body_y, (wi - insp_x).max(100), body_h);
+        let sp_hov = hover(hits.inspector_split) || app.drag == DragState::InspectorSplit;
+        theme_ts::fill_rounded_rect(
+            surf,
+            grip_x,
+            grip_y,
+            grip_w,
+            grip_h,
+            pal.radius(999, grip_w, grip_h, s),
+            if sp_hov { pal.accent } else { pal.hairline_strong },
+        );
         hits.inspector_rect = insp_r;
         render_inspector(surf, text, app, insp_r, &pal, &mut hits);
     }
@@ -1271,31 +1313,32 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     let flh = theme_ts::text_line_h(text, FontRole::UiRegular, 10.5, s);
     let fty = fy + (footer_h - flh) / 2;
 
-    let mut left_status = format!(
-        "{} of {} tasks",
-        sched::format_num(visible.len() as i64),
-        sched::format_num(app.snap.tasks.len() as i64)
-    );
+    let mut left_status = crate::i18n::format_tasks_count(visible.len(), app.snap.tasks.len());
     if let Some(sf) = app.status_filter {
         let tag = match sf {
-            StatusFilter::Active => "Active only",
-            StatusFilter::Disabled => "Disabled only",
-            StatusFilter::Failed => "Failed only",
+            StatusFilter::Active => crate::i18n::tr("Active only"),
+            StatusFilter::Disabled => crate::i18n::tr("Disabled only"),
+            StatusFilter::Failed => crate::i18n::tr("Failed only"),
         };
-        left_status.push_str(&format!("  ·  Filter: {tag}"));
+        left_status.push_str(&format!(
+            "  ·  {}",
+            crate::i18n::tr("Filter: {0}").replace("{0}", tag)
+        ));
     }
     if !app.snap.errors.is_empty() {
-        left_status.push_str(&format!("  ·  {} read warning(s)", app.snap.errors.len()));
+        left_status.push_str(&format!(
+            "  ·  {}",
+            crate::i18n::format_read_warnings(app.snap.errors.len())
+        ));
     }
     let summ = &app.summary;
-    let right_status = format!(
-        "Last 24h: {} runs ({} ok · {} running · {} stopped · {} failed)  ·  Refreshed {}",
-        sched::format_num(summ.total as i64),
-        sched::format_num(summ.succeeded as i64),
-        sched::format_num(summ.running as i64),
-        sched::format_num(summ.stopped as i64),
-        sched::format_num(summ.failed as i64),
-        sched::format_time(app.snap.at, false),
+    let right_status = crate::i18n::format_overview_status(
+        summ.total,
+        summ.succeeded,
+        summ.running,
+        summ.stopped,
+        summ.failed,
+        &sched::format_time(app.snap.at, false),
     );
     let rw = theme_ts::measure_text(text, &right_status, FontRole::UiRegular, 10.5, s);
     let left_avail = (wi - pad_x * 2 - rw - theme_ts::px(16, s)).max(theme_ts::px(140, s));
@@ -1382,41 +1425,183 @@ fn restore_band(surf: &mut ShmSurface, band: &SavedBand) {
     }
 }
 
+fn status_pill_spec(t: &Task, pal: &TsPalette) -> (&'static str, Rgb, Rgb, Rgb) {
+    if t.running {
+        (crate::i18n::tr("Running"), pal.cyan_bg, pal.cyan_fg, pal.cyan)
+    } else if !t.enabled {
+        (crate::i18n::tr("Disabled"), pal.muted_bg, pal.muted_fg, pal.text_muted)
+    } else {
+        (crate::i18n::tr("Ready"), pal.emerald_bg, pal.emerald_fg, pal.emerald)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColKind {
+    Task,
+    Status,
+    Triggers,
+    NextRun,
+    LastRun,
+    Actions,
+}
+
 fn render_task_cards(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     app: &AppState,
     tasks: &[&Task],
-    r: Rect,
+    card: Rect,
     pal: &TsPalette,
     hits: &mut LayoutHits,
 ) {
     let s = app.scale;
     let bdr = theme_ts::px(1, s).max(1);
-    let pad_x = theme_ts::px(14, s);
-    let pad_y = theme_ts::px(12, s);
-    let sb_w = theme_ts::px(6, s);
-    let card_w = (r.w - pad_x * 2 - sb_w - theme_ts::px(4, s)).max(theme_ts::px(220, s));
-    let card_h = theme_ts::px(62, s);
-    let card_gap = theme_ts::px(8, s);
-    let stride = card_h + card_gap;
-    let rad = theme_ts::px(10, s);
     let hover = |rect: Rect| app.hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
+
+    // Elevated Code C outer card wrapping the task table
+    theme_ts::draw_card(surf, card.x, card.y, card.w, card.h, s, pal);
+
+    let inset_x = theme_ts::px(8, s);
+    let inset_top = theme_ts::px(6, s);
+    let inset_bot = theme_ts::px(6, s);
+    let area = Rect::new(
+        card.x + inset_x,
+        card.y + inset_top,
+        (card.w - inset_x * 2).max(theme_ts::px(140, s)),
+        (card.h - inset_top - inset_bot).max(theme_ts::px(60, s)),
+    );
+
+    let sb_w = theme_ts::px(8, s);
+    let hdr_h = theme_ts::px(28, s);
+    let table_w = (area.w - sb_w - theme_ts::px(4, s)).max(theme_ts::px(140, s));
+
+    // Responsive column widths (measure translated pill/button labels so Ukrainian fits without clipping)
+    let run_bw_req = ["Run", "Stop"]
+        .iter()
+        .map(|&k| {
+            theme_ts::measure_text(text, crate::i18n::tr(k), FontRole::UiBold, 10.5, s)
+                + theme_ts::px(32, s)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(theme_ts::px(64, s));
+    let actions_w = theme_ts::px(126, s)
+        .max(run_bw_req + theme_ts::px(62, s))
+        .min(table_w / 3);
+    let last_w = if table_w >= theme_ts::px(760, s) {
+        theme_ts::px(110, s)
+    } else {
+        0
+    };
+    let next_w = if table_w >= theme_ts::px(600, s) {
+        theme_ts::px(118, s)
+    } else {
+        0
+    };
+    let status_w = if table_w >= theme_ts::px(380, s) {
+        let max_st_pill = ["Running", "Disabled", "Ready"]
+            .iter()
+            .map(|&k| {
+                theme_ts::measure_text(text, crate::i18n::tr(k), FontRole::UiBold, 10.0, s)
+                    + theme_ts::px(40, s)
+            })
+            .max()
+            .unwrap_or(0);
+        theme_ts::px(102, s).max(max_st_pill)
+    } else {
+        0
+    };
+    let rem_w = (table_w - actions_w - last_w - next_w - status_w).max(theme_ts::px(120, s));
+    let (task_w, trig_w) = if rem_w >= theme_ts::px(310, s) {
+        let tw = (rem_w * 46 / 100).clamp(theme_ts::px(180, s), theme_ts::px(360, s));
+        (tw, rem_w - tw)
+    } else {
+        (rem_w, 0)
+    };
+
+    let mut cols: Vec<(ColKind, &str, i32, i32)> = Vec::with_capacity(6);
+    let mut cx = area.x;
+    cols.push((ColKind::Task, crate::i18n::tr("Task"), cx, task_w));
+    cx += task_w;
+    if status_w > 0 {
+        cols.push((ColKind::Status, crate::i18n::tr("Status"), cx, status_w));
+        cx += status_w;
+    }
+    if trig_w > 0 {
+        cols.push((ColKind::Triggers, crate::i18n::tr("Triggers"), cx, trig_w));
+        cx += trig_w;
+    }
+    if next_w > 0 {
+        cols.push((ColKind::NextRun, crate::i18n::tr("Next Run"), cx, next_w));
+        cx += next_w;
+    }
+    if last_w > 0 {
+        cols.push((ColKind::LastRun, crate::i18n::tr("Last Run"), cx, last_w));
+        cx += last_w;
+    }
+    cols.push((ColKind::Actions, crate::i18n::tr("Actions"), cx, actions_w));
+
+    // Rounded/sharp Column Header Strip inside card
+    let hdr_rad = pal.radius(8, area.w, hdr_h, s);
+    theme_ts::fill_rounded_rect(surf, area.x, area.y, area.w, hdr_h, hdr_rad, pal.panel);
+    let lh_hdr = theme_ts::text_line_h(text, FontRole::UiBold, 10.5, s);
+    let hty = area.y + (hdr_h - lh_hdr) / 2;
+    for (ci, &(_kind, label, col_x, col_w)) in cols.iter().enumerate() {
+        dialogs::draw_clipped_text(
+            surf,
+            text,
+            label,
+            col_x + theme_ts::px(10, s),
+            hty,
+            (col_w - theme_ts::px(14, s)).max(16),
+            FontRole::UiBold,
+            10.5,
+            s,
+            pal.text_dim,
+        );
+        if ci + 1 < cols.len() {
+            surf.fill_rect(
+                col_x + col_w - bdr,
+                area.y + theme_ts::px(6, s),
+                bdr,
+                hdr_h - theme_ts::px(12, s),
+                pal.hairline,
+            );
+        }
+    }
+    surf.fill_rect(
+        area.x + theme_ts::px(4, s),
+        area.y + hdr_h + bdr,
+        (area.w - theme_ts::px(8, s)).max(1),
+        bdr,
+        pal.hairline,
+    );
+
+    let body_top = area.y + hdr_h + theme_ts::px(4, s);
+    let r = Rect::new(
+        area.x,
+        body_top,
+        table_w,
+        (area.y + area.h - body_top).max(theme_ts::px(32, s)),
+    );
+    hits.list_rect = r;
 
     if tasks.is_empty() {
         let msg = if !app.search.value.trim().is_empty() || app.status_filter.is_some() {
-            "No scheduled tasks match your current search or filter."
+            crate::i18n::tr("No scheduled tasks match your current search or filter.")
         } else {
-            "No tasks in this category yet."
+            crate::i18n::tr("No tasks in this category yet.")
         };
-        let mw = theme_ts::measure_text(text, msg, FontRole::UiRegular, 13.0, s);
+        let mw = theme_ts::measure_text(text, msg, FontRole::UiRegular, 13.0, s)
+            .min((r.w - theme_ts::px(20, s)).max(40));
         let cy = r.y + r.h / 2 - theme_ts::px(22, s);
-        theme_ts::draw_text_top(
+        dialogs::draw_clipped_text(
             surf,
             text,
             msg,
             r.x + (r.w - mw) / 2,
             cy,
+            (r.w - theme_ts::px(20, s)).max(40),
             FontRole::UiRegular,
             13.0,
             s,
@@ -1426,14 +1611,18 @@ fn render_task_cards(
             || app.status_filter.is_some()
             || app.filter != TaskFilter::All
         {
-            let bw = theme_ts::px(114, s);
+            let show_lbl = crate::i18n::tr("Show All Tasks");
+            let bw = theme_ts::px(118, s).max(
+                theme_ts::measure_text(text, show_lbl, FontRole::UiRegular, 12.0, s)
+                    + theme_ts::px(28, s),
+            );
             let bh = theme_ts::px(30, s);
             let br = Rect::new(r.x + (r.w - bw) / 2, cy + theme_ts::px(28, s), bw, bh);
             dialogs::draw_pill_button(
                 surf,
                 text,
                 br,
-                "Show All Tasks",
+                show_lbl,
                 BtnKind::Secondary,
                 hover(br),
                 true,
@@ -1445,83 +1634,312 @@ fn render_task_cards(
         return;
     }
 
-    let total_h = pad_y * 2 + tasks.len() as i32 * stride - card_gap;
+    let row_h = theme_ts::px(44, s);
+    let stride = row_h;
+    let total_h = tasks.len() as i32 * stride;
     let max_scroll = (total_h - r.h).max(0);
     let sy = app.list_scroll_y.clamp(0, max_scroll);
-    let lh_name = theme_ts::text_line_h(text, FontRole::UiBold, 13.0, s);
-    let lh_sub = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
+    let lh_name = theme_ts::text_line_h(text, FontRole::UiBold, 12.5, s);
+    let lh_sub = theme_ts::text_line_h(text, FontRole::UiRegular, 11.0, s);
+    let row_sep = theme_ts::mix_rgb(pal.card, pal.hairline, 0.38);
 
-    // Cards cut by the top / bottom edge are drawn too (clipped), so scrolling moves the
-    // list smoothly instead of leaving card-sized gaps. The drawing helpers do not clip,
-    // so keep the pixels just outside the list (header, status bar) and put them back.
-    let guard_top = (r.y - card_h).max(0);
-    let guard_bot = (r.y + r.h + card_h).min(surf.height() as i32);
+    // Preserve header strip & card bottom border when partially scrolled rows touch the body edges.
+    let guard_top = (r.y - row_h).max(0);
+    let guard_bot = (r.y + r.h + row_h).min(surf.height() as i32);
     let saved_above = save_band(surf, r.x, r.w, guard_top, r.y);
     let saved_below = save_band(surf, r.x, r.w, r.y + r.h, guard_bot);
     let inside = |rect: Rect| rect.y >= r.y && rect.y + rect.h <= r.y + r.h;
 
+    let task_x = cols[0].2;
+    let mut status_x = None;
+    let mut trig_x = None;
+    let mut next_x = None;
+    let mut last_x = None;
+    let mut act_x = cols.last().map(|c| c.2).unwrap_or(r.x + r.w - actions_w);
+    for &(kind, _, cx_c, _) in &cols {
+        match kind {
+            ColKind::Status => status_x = Some(cx_c),
+            ColKind::Triggers => trig_x = Some(cx_c),
+            ColKind::NextRun => next_x = Some(cx_c),
+            ColKind::LastRun => last_x = Some(cx_c),
+            ColKind::Actions => act_x = cx_c,
+            ColKind::Task => {}
+        }
+    }
+
     for (idx, t) in tasks.iter().enumerate() {
-        let cy = r.y + pad_y + idx as i32 * stride - sy;
-        if cy + card_h <= r.y {
+        let cy = r.y + idx as i32 * stride - sy;
+        if cy + row_h <= r.y {
             continue;
         }
         if cy >= r.y + r.h {
             break;
         }
 
-        let cr = Rect::new(r.x + pad_x, cy, card_w, card_h);
+        let cr = Rect::new(r.x, cy, r.w, row_h);
         let selected = app.selected_task_id.as_deref() == Some(t.id.as_str());
         let hov = hover(cr);
-        let bg = if selected {
-            pal.card_selected
-        } else if hov {
-            pal.card_hover
-        } else {
-            pal.card
-        };
-        theme_ts::fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rad, bg);
+        let hl_rad = pal.radius(6, cr.w, cr.h, s);
+
         if selected {
-            theme_ts::stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, rad, (bdr * 2).max(2), pal.accent);
-        } else {
-            theme_ts::stroke_rounded_rect(
+            theme_ts::fill_rounded_rect(
                 surf,
-                cr.x,
-                cr.y,
-                cr.w,
-                cr.h,
-                rad,
+                cr.x + theme_ts::px(2, s),
+                cr.y + bdr,
+                (cr.w - theme_ts::px(4, s)).max(1),
+                (cr.h - bdr * 2).max(1),
+                hl_rad,
+                pal.card_selected,
+            );
+            // Left 3px accent bar inside selected row
+            let bar_w = theme_ts::px(3, s).max(2);
+            let bar_h = (cr.h - theme_ts::px(12, s)).max(theme_ts::px(10, s));
+            theme_ts::fill_rounded_rect(
+                surf,
+                cr.x + theme_ts::px(4, s),
+                cr.y + (cr.h - bar_h) / 2,
+                bar_w,
+                bar_h,
+                pal.radius(999, bar_w, bar_h, s),
+                pal.accent,
+            );
+        } else if hov {
+            theme_ts::fill_rounded_rect(
+                surf,
+                cr.x + theme_ts::px(2, s),
+                cr.y + bdr,
+                (cr.w - theme_ts::px(4, s)).max(1),
+                (cr.h - bdr * 2).max(1),
+                hl_rad,
+                pal.card_hover,
+            );
+        } else if idx % 2 == 1 {
+            theme_ts::fill_rounded_rect(
+                surf,
+                cr.x + theme_ts::px(2, s),
+                cr.y + bdr,
+                (cr.w - theme_ts::px(4, s)).max(1),
+                (cr.h - bdr * 2).max(1),
+                hl_rad,
+                pal.row_alt,
+            );
+        }
+        if !selected && !hov && cy + row_h < r.y + r.h {
+            surf.fill_rect(
+                cr.x + theme_ts::px(8, s),
+                cy + row_h - bdr,
+                (cr.w - theme_ts::px(16, s)).max(1),
                 bdr,
-                if hov { pal.hairline_strong } else { pal.hairline },
+                row_sep,
             );
         }
 
-        // Left colored status dot
         let failed = task_is_failed(t);
-        let dot_col = if failed {
-            pal.crimson
-        } else if t.running {
-            pal.cyan
-        } else if t.enabled {
-            pal.emerald
-        } else {
-            pal.text_muted
-        };
-        theme_ts::fill_circle(
-            surf,
-            (cr.x + theme_ts::px(18, s)) as f32,
-            cr.y as f32 + cr.h as f32 * 0.5,
-            (4.5 * s).max(3.5),
-            Some(dot_col),
-            None,
-        );
 
-        // Right-side inline controls (right-aligned so left text never collides)
-        let mut right_edge = cr.x + cr.w - theme_ts::px(12, s);
+        // 1. Task column (name + source badge, or stacked trigger subline when narrow)
+        let tx = task_x + theme_ts::px(12, s);
+        let (src_lbl, src_bg, src_fg) = source_badge(t, pal);
+        let badge_h = theme_ts::px(18, s);
+        let src_w = theme_ts::measure_text(text, src_lbl, FontRole::UiBold, 9.5, s)
+            + theme_ts::px(16, s);
+        let name_col = if t.enabled { pal.text } else { pal.text_dim };
+        let task_cell_right = task_x + task_w - theme_ts::px(8, s);
+        if trig_w > 0 {
+            let name_y = cy + (row_h - lh_name) / 2;
+            let name_budget = (task_cell_right - tx - src_w - theme_ts::px(8, s))
+                .max(theme_ts::px(50, s));
+            dialogs::draw_clipped_text(
+                surf,
+                text,
+                &t.name,
+                tx,
+                name_y,
+                name_budget,
+                FontRole::UiBold,
+                12.5,
+                s,
+                name_col,
+            );
+            let actual_nw = theme_ts::measure_text(text, &t.name, FontRole::UiBold, 12.5, s)
+                .min(name_budget);
+            let bx = tx + actual_nw + theme_ts::px(8, s);
+            if bx + src_w <= task_cell_right {
+                theme_ts::draw_pill_badge(
+                    surf,
+                    text,
+                    bx,
+                    cy + (row_h - badge_h) / 2,
+                    badge_h,
+                    src_lbl,
+                    src_bg,
+                    src_fg,
+                    None,
+                    None,
+                    9.5,
+                    s,
+                    pal.rounded,
+                );
+            }
+        } else {
+            let y1 = cy + theme_ts::px(5, s);
+            let y2 = cy + theme_ts::px(24, s);
+            let name_budget = (task_cell_right - tx - src_w - theme_ts::px(8, s))
+                .max(theme_ts::px(50, s));
+            dialogs::draw_clipped_text(
+                surf,
+                text,
+                &t.name,
+                tx,
+                y1,
+                name_budget,
+                FontRole::UiBold,
+                12.0,
+                s,
+                name_col,
+            );
+            let mut sub = crate::i18n::translate_sched_text(&t.trigger_text());
+            if sub.is_empty() {
+                sub = crate::i18n::tr("No trigger configured").to_string();
+            }
+            if failed {
+                sub.push_str(&format!("  ·  {}", crate::i18n::tr("Failed")));
+            }
+            dialogs::draw_clipped_text(
+                surf,
+                text,
+                &sub,
+                tx,
+                y2,
+                (task_cell_right - tx).max(40),
+                FontRole::UiRegular,
+                10.5,
+                s,
+                if failed { pal.crimson_fg } else { pal.text_dim },
+            );
+        }
+
+        // 2. Status column: crisp Ready / Running / Disabled pill
+        if let Some(sx_col) = status_x {
+            let (st_lbl, st_bg, st_fg, st_dot) = status_pill_spec(t, pal);
+            let st_h = theme_ts::px(21, s);
+            let st_bdr = Some(theme_ts::mix_rgb(pal.hairline, st_dot, 0.45));
+            theme_ts::draw_pill_badge(
+                surf,
+                text,
+                sx_col + theme_ts::px(10, s),
+                cy + (row_h - st_h) / 2,
+                st_h,
+                st_lbl,
+                st_bg,
+                st_fg,
+                Some(st_dot),
+                st_bdr,
+                10.0,
+                s,
+                pal.rounded,
+            );
+        }
+
+        // 3. Triggers column
+        if let Some(tx_col) = trig_x {
+            let mut sched_line = crate::i18n::translate_sched_text(&t.trigger_text());
+            if sched_line.is_empty() {
+                sched_line = crate::i18n::tr("No trigger configured").to_string();
+            }
+            dialogs::draw_clipped_text(
+                surf,
+                text,
+                &sched_line,
+                tx_col + theme_ts::px(10, s),
+                cy + (row_h - lh_sub) / 2,
+                (trig_w - theme_ts::px(16, s)).max(24),
+                FontRole::UiRegular,
+                11.0,
+                s,
+                if selected { pal.text } else { pal.text_dim },
+            );
+        }
+
+        // 4. Next Run column
+        if let Some(nx_col) = next_x {
+            let next_str = if !t.enabled {
+                crate::i18n::tr("Paused").to_string()
+            } else if let Some(rel) = format_relative_next(t.next_run) {
+                rel
+            } else {
+                "—".to_string()
+            };
+            let next_col = if !t.enabled { pal.text_muted } else { pal.text_dim };
+            dialogs::draw_clipped_text(
+                surf,
+                text,
+                &next_str,
+                nx_col + theme_ts::px(10, s),
+                cy + (row_h - lh_sub) / 2,
+                (next_w - theme_ts::px(16, s)).max(24),
+                FontRole::Mono,
+                10.5,
+                s,
+                next_col,
+            );
+        }
+
+        // 5. Last Run column
+        if let Some(lx_col) = last_x {
+            let res_tag: Option<(String, Rgb, Rgb)> = if failed {
+                let short = if let Some(c) = t.last_code {
+                    crate::i18n::format_exit_short(c)
+                } else {
+                    crate::i18n::tr("Failed").to_string()
+                };
+                Some((short, pal.crimson_bg, pal.crimson_fg))
+            } else if t.last_result == model::HRESULT_OK {
+                Some((crate::i18n::tr("OK").to_string(), pal.emerald_bg, pal.emerald_fg))
+            } else if t.last_result == model::HRESULT_NEVER && t.kind == "timer" {
+                Some((crate::i18n::tr("Never").to_string(), pal.muted_bg, pal.text_muted))
+            } else {
+                None
+            };
+            if let Some((rlbl, rbg, rfg)) = res_tag {
+                let rh = theme_ts::px(19, s);
+                theme_ts::draw_pill_badge(
+                    surf,
+                    text,
+                    lx_col + theme_ts::px(10, s),
+                    cy + (row_h - rh) / 2,
+                    rh,
+                    &rlbl,
+                    rbg,
+                    rfg,
+                    None,
+                    None,
+                    9.5,
+                    s,
+                    pal.rounded,
+                );
+            } else {
+                dialogs::draw_clipped_text(
+                    surf,
+                    text,
+                    "—",
+                    lx_col + theme_ts::px(10, s),
+                    cy + (row_h - lh_sub) / 2,
+                    (last_w - theme_ts::px(16, s)).max(16),
+                    FontRole::UiRegular,
+                    11.0,
+                    s,
+                    pal.text_muted,
+                );
+            }
+        }
+
+        // 6. Actions column (Run/Stop pill + Enable/Disable toggle switch)
+        let mut right_edge = act_x + actions_w - theme_ts::px(10, s);
         let can_toggle = t.has_op("enable") || t.has_op("disable");
         if can_toggle {
-            let tw = theme_ts::px(38, s);
-            let th = theme_ts::px(20, s);
-            let tr = Rect::new(right_edge - tw, cr.y + (cr.h - th) / 2, tw, th);
+            let tw = theme_ts::px(36, s);
+            let th = theme_ts::px(19, s);
+            let tr = Rect::new(right_edge - tw, cy + (row_h - th) / 2, tw, th);
             theme_ts::draw_toggle_switch(
                 surf,
                 tr.x,
@@ -1536,37 +1954,57 @@ fn render_task_cards(
             if inside(tr) {
                 hits.card_toggle_btns.push((t.id.clone(), t.enabled, tr));
             }
-            right_edge = tr.x - theme_ts::px(10, s);
+            right_edge = tr.x - theme_ts::px(8, s);
         }
 
         let can_run = t.has_op("run") && !t.running;
         let can_end = t.has_op("end") && t.running;
         if can_run || can_end {
-            let bw = theme_ts::px(70, s);
-            let bh = theme_ts::px(26, s);
-            let br = Rect::new(right_edge - bw, cr.y + (cr.h - bh) / 2, bw, bh);
-            let bhov = hover(br);
             let (bbg, bfg, bbc, glyph, lbl) = if can_end {
                 (
-                    if bhov { pal.crimson } else { pal.crimson_bg },
-                    if bhov { (255, 255, 255) } else { pal.crimson_fg },
+                    pal.crimson_bg,
+                    pal.crimson_fg,
                     pal.crimson,
                     GlyphKind::Stop,
-                    "Stop",
+                    crate::i18n::tr("Stop"),
                 )
             } else {
                 (
-                    if bhov { pal.accent } else { pal.btn_bg },
-                    if bhov { pal.on_accent } else { pal.text },
-                    if bhov { pal.accent } else { pal.hairline },
+                    pal.btn_bg,
+                    pal.text,
+                    pal.hairline,
                     GlyphKind::Play,
-                    "Run",
+                    crate::i18n::tr("Run"),
                 )
             };
-            theme_ts::fill_rounded_rect(surf, br.x, br.y, br.w, br.h, bh / 2, bbg);
-            theme_ts::stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, bh / 2, bdr, bbc);
-            let gsz = theme_ts::px(11, s);
-            let gx = br.x + theme_ts::px(10, s);
+            let bw_max = (right_edge - act_x - theme_ts::px(4, s)).max(theme_ts::px(40, s));
+            let bw_want = theme_ts::px(64, s).max(
+                theme_ts::measure_text(text, lbl, FontRole::UiBold, 10.5, s)
+                    + theme_ts::px(32, s),
+            );
+            let bw = bw_want.min(bw_max);
+            let bh = theme_ts::px(24, s);
+            let br = Rect::new(right_edge - bw, cy + (row_h - bh) / 2, bw, bh);
+            let bhov = hover(br);
+            let (bbg, bfg, bbc) = if can_end {
+                let bhov_fg = nfua_common_rs::theme::contrast_ink(pal.crimson);
+                (
+                    if bhov { pal.crimson } else { bbg },
+                    if bhov { bhov_fg } else { bfg },
+                    bbc,
+                )
+            } else {
+                (
+                    if bhov { pal.accent } else { bbg },
+                    if bhov { pal.on_accent } else { bfg },
+                    if bhov { pal.accent } else { bbc },
+                )
+            };
+            let b_rad = pal.radius(999, br.w, br.h, s);
+            theme_ts::fill_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bbg);
+            theme_ts::stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bdr, bbc);
+            let gsz = theme_ts::px(10, s);
+            let gx = br.x + theme_ts::px(9, s);
             theme_ts::draw_glyph(
                 surf,
                 glyph,
@@ -1576,169 +2014,22 @@ fn render_task_cards(
                 if can_end || bhov { bfg } else { pal.emerald },
                 pal,
             );
-            let lbh = theme_ts::text_line_h(text, FontRole::UiBold, 11.0, s);
-            theme_ts::draw_text_top(
+            let lbh = theme_ts::text_line_h(text, FontRole::UiBold, 10.5, s);
+            let tx_lbl = gx + gsz + theme_ts::px(4, s);
+            dialogs::draw_clipped_text(
                 surf,
                 text,
                 lbl,
-                gx + gsz + theme_ts::px(5, s),
+                tx_lbl,
                 br.y + (bh - lbh) / 2,
+                (br.x + br.w - theme_ts::px(6, s) - tx_lbl).max(8),
                 FontRole::UiBold,
-                11.0,
+                10.5,
                 s,
                 bfg,
             );
             if inside(br) {
                 hits.card_run_btns.push((t.id.clone(), t.running, br));
-            }
-            right_edge = br.x - theme_ts::px(10, s);
-        }
-
-        // Left-Center 2-line info stack
-        let tx = cr.x + theme_ts::px(34, s);
-        let text_max_w = (right_edge - tx).max(theme_ts::px(80, s));
-
-        // Line 1: Bold task name + source badge pill + optional Running/Failed pill
-        let y1 = cr.y + theme_ts::px(10, s);
-        let (src_lbl, src_bg, src_fg) = source_badge(t, pal);
-        let badge_h = theme_ts::px(18, s);
-        let src_w = theme_ts::measure_text(text, src_lbl, FontRole::UiBold, 10.0, s)
-            + theme_ts::px(16, s);
-        let extra_pill: Option<(&str, Rgb, Rgb)> = if t.running {
-            Some(("Running", pal.cyan_bg, pal.cyan_fg))
-        } else if failed {
-            Some(("Failed", pal.crimson_bg, pal.crimson_fg))
-        } else {
-            None
-        };
-        let extra_w = extra_pill
-            .map(|(l, _, _)| {
-                theme_ts::measure_text(text, l, FontRole::UiBold, 10.0, s) + theme_ts::px(22, s)
-            })
-            .unwrap_or(0);
-        let name_budget = (text_max_w - src_w - extra_w - theme_ts::px(10, s))
-            .max(theme_ts::px(60, s));
-        let name_col = if t.enabled { pal.text } else { pal.text_dim };
-        dialogs::draw_clipped_text(
-            surf,
-            text,
-            &t.name,
-            tx,
-            y1,
-            name_budget,
-            FontRole::UiBold,
-            13.0,
-            s,
-            name_col,
-        );
-        let actual_name_w = theme_ts::measure_text(text, &t.name, FontRole::UiBold, 13.0, s)
-            .min(name_budget);
-        let mut bx = tx + actual_name_w + theme_ts::px(8, s);
-        if bx + src_w <= right_edge {
-            let bw = theme_ts::draw_pill_badge(
-                surf,
-                text,
-                bx,
-                y1 + (lh_name - badge_h) / 2,
-                badge_h,
-                src_lbl,
-                src_bg,
-                src_fg,
-                None,
-                None,
-                10.0,
-                s,
-            );
-            bx += bw + theme_ts::px(6, s);
-        }
-        if let Some((el, ebg, efg)) = extra_pill {
-            if bx + extra_w <= right_edge {
-                theme_ts::draw_pill_badge(
-                    surf,
-                    text,
-                    bx,
-                    y1 + (lh_name - badge_h) / 2,
-                    badge_h,
-                    el,
-                    ebg,
-                    efg,
-                    None,
-                    None,
-                    10.0,
-                    s,
-                );
-            }
-        }
-
-        // Line 2: Human-readable schedule + Next run countdown + compact last result badge
-        let y2 = cr.y + theme_ts::px(35, s);
-        let mut sched_line = t.trigger_text();
-        if sched_line.is_empty() {
-            sched_line = "No trigger configured".to_string();
-        }
-        if !t.enabled {
-            sched_line.push_str("  ·  Disabled");
-        } else if let Some(rel) = format_relative_next(t.next_run) {
-            sched_line.push_str(&format!("  ·  Next: {rel}"));
-        }
-
-        let res_tag: Option<(String, Rgb, Rgb)> = if failed {
-            let short = if let Some(c) = t.last_code {
-                format!("Exit {c}")
-            } else {
-                "Failed".to_string()
-            };
-            Some((short, pal.crimson_bg, pal.crimson_fg))
-        } else if t.last_result == model::HRESULT_OK {
-            Some(("OK".to_string(), pal.emerald_bg, pal.emerald_fg))
-        } else if t.last_result == model::HRESULT_NEVER && t.kind == "timer" {
-            Some(("Never run".to_string(), pal.muted_bg, pal.text_muted))
-        } else {
-            None
-        };
-
-        let res_w = res_tag
-            .as_ref()
-            .map(|(l, _, _)| {
-                theme_ts::measure_text(text, l, FontRole::UiBold, 9.5, s) + theme_ts::px(18, s)
-            })
-            .unwrap_or(0);
-        let sched_budget = if res_w > 0 && text_max_w > res_w + theme_ts::px(100, s) {
-            text_max_w - res_w - theme_ts::px(8, s)
-        } else {
-            text_max_w
-        };
-        dialogs::draw_clipped_text(
-            surf,
-            text,
-            &sched_line,
-            tx,
-            y2,
-            sched_budget,
-            FontRole::UiRegular,
-            11.5,
-            s,
-            pal.text_dim,
-        );
-        if let Some((rlbl, rbg, rfg)) = res_tag {
-            if text_max_w > res_w + theme_ts::px(100, s) {
-                let rh = theme_ts::px(17, s);
-                let rw_act = theme_ts::measure_text(text, &rlbl, FontRole::UiBold, 9.5, s)
-                    + theme_ts::px(16, s);
-                theme_ts::draw_pill_badge(
-                    surf,
-                    text,
-                    right_edge - rw_act,
-                    y2 + (lh_sub - rh) / 2,
-                    rh,
-                    &rlbl,
-                    rbg,
-                    rfg,
-                    None,
-                    None,
-                    9.5,
-                    s,
-                );
             }
         }
 
@@ -1749,11 +2040,11 @@ fn render_task_cards(
     restore_band(surf, &saved_above);
     restore_band(surf, &saved_below);
 
-    // Slim rounded scrollbar thumb
+    // Slim scrollbar thumb inside table card
     if max_scroll > 0 {
-        let track_x = r.x + r.w - sb_w - theme_ts::px(4, s);
-        let track_y = r.y + theme_ts::px(8, s);
-        let track_h = (r.h - theme_ts::px(16, s)).max(24);
+        let track_x = area.x + area.w - sb_w - theme_ts::px(2, s);
+        let track_y = r.y + theme_ts::px(4, s);
+        let track_h = (r.h - theme_ts::px(8, s)).max(24);
         let min_hit_w = (14.0 * s).round() as i32;
         if let Some(sb) = VScrollbar::compute(
             track_x,
@@ -1767,7 +2058,7 @@ fn render_task_cards(
             min_hit_w,
         ) {
             hits.list_vscroll = Some(sb);
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.card);
             let active = matches!(app.drag, DragState::ListScroll { .. })
                 || app.hover_pt.is_some_and(|(mx, my)| sb.hit_track(mx, my));
             let col = if active {
@@ -1785,7 +2076,7 @@ fn render_task_cards(
                 sb.thumb_y,
                 sb.track_w,
                 sb.thumb_h,
-                sb.track_w / 2,
+                pal.radius(999, sb.track_w, sb.thumb_h, s),
                 col,
             );
         }
@@ -1802,32 +2093,32 @@ fn render_inspector(
 ) {
     let s = app.scale;
     let bdr = theme_ts::px(1, s).max(1);
-    let pad = theme_ts::px(16, s);
-    let iw = (r.w - pad * 2).max(120);
+    let pad = theme_ts::px(14, s);
+    let iw = (r.w - pad * 2).max(140);
     let hover = |rect: Rect| app.hover_pt.map(|(x, y)| rect.contains(x, y)).unwrap_or(false);
 
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.sidebar);
+    // Elevated Code C bottom details card
+    theme_ts::draw_card(surf, r.x, r.y, r.w, r.h, s, pal);
 
     let Some(t) = app.current_task() else {
-        // Empty selection: show Recent 24h Activity (cleanly uses OverviewRun!)
         let mut y = r.y + pad;
         theme_ts::draw_text_top(
             surf,
             text,
-            "Recent Activity (24h)",
+            crate::i18n::tr("Recent Activity (24h)"),
             r.x + pad,
             y,
             FontRole::UiBold,
-            13.5,
+            13.0,
             s,
             pal.text,
         );
-        y += theme_ts::text_line_h(text, FontRole::UiBold, 13.5, s) + theme_ts::px(10, s);
+        y += theme_ts::text_line_h(text, FontRole::UiBold, 13.0, s) + theme_ts::px(10, s);
         if app.runs.is_empty() {
             let lh_e = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
             for l in dialogs::wrap_lines(
                 text,
-                "Select a task on the left to inspect its schedule, command, and run history.",
+                crate::i18n::tr("Select a task above to inspect its schedule, command, and run history."),
                 iw,
                 FontRole::UiRegular,
                 11.5,
@@ -1837,41 +2128,40 @@ fn render_inspector(
                 y += lh_e + theme_ts::px(3, s);
             }
         } else {
-            let row_h = theme_ts::px(48, s);
-            for run in app.runs.iter().take(20) {
-                if y + row_h > r.y + r.h - pad {
+            let cols = if iw >= theme_ts::px(560, s) { 2 } else { 1 };
+            let col_gap = theme_ts::px(10, s);
+            let card_w = (iw - col_gap * (cols - 1)) / cols;
+            let row_h = theme_ts::px(44, s);
+            for (i, run) in app.runs.iter().take(12).enumerate() {
+                let col_i = i as i32 % cols;
+                let row_i = i as i32 / cols;
+                let ry = y + row_i * (row_h + theme_ts::px(6, s));
+                if ry + row_h > r.y + r.h - pad {
                     break;
                 }
-                let rr = Rect::new(r.x + pad, y, iw, row_h);
+                let rr = Rect::new(r.x + pad + col_i * (card_w + col_gap), ry, card_w, row_h);
+                let rr_rad = pal.radius(8, rr.w, rr.h, s);
                 theme_ts::fill_rounded_rect(
                     surf,
                     rr.x,
                     rr.y,
                     rr.w,
                     rr.h,
-                    theme_ts::px(8, s),
-                    if hover(rr) { pal.card_hover } else { pal.card },
+                    rr_rad,
+                    if hover(rr) { pal.card_hover } else { pal.panel },
                 );
-                theme_ts::stroke_rounded_rect(
-                    surf,
-                    rr.x,
-                    rr.y,
-                    rr.w,
-                    rr.h,
-                    theme_ts::px(8, s),
-                    bdr,
-                    pal.hairline,
-                );
-                let head = format!("{}  ({})", run.name, run.location);
+                theme_ts::stroke_rounded_rect(surf, rr.x, rr.y, rr.w, rr.h, rr_rad, bdr, pal.hairline);
+                let loc_lbl = crate::i18n::location_label(&run.location);
+                let head = format!("{}  ({loc_lbl})", run.name);
                 dialogs::draw_clipped_text(
                     surf,
                     text,
                     &head,
                     rr.x + theme_ts::px(10, s),
-                    rr.y + theme_ts::px(7, s),
+                    rr.y + theme_ts::px(6, s),
                     rr.w - theme_ts::px(20, s),
                     FontRole::UiBold,
-                    11.5,
+                    11.0,
                     s,
                     pal.text,
                 );
@@ -1881,100 +2171,44 @@ fn render_inspector(
                     if run.end.is_some() {
                         sched::format_datetime(run.end)
                     } else {
-                        "running".to_string()
+                        crate::i18n::tr("running").to_string()
                     },
-                    run.result
+                    crate::i18n::translate_result(&run.result)
                 );
                 dialogs::draw_clipped_text(
                     surf,
                     text,
                     &when,
                     rr.x + theme_ts::px(10, s),
-                    rr.y + theme_ts::px(25, s),
+                    rr.y + theme_ts::px(23, s),
                     rr.w - theme_ts::px(20, s),
                     FontRole::UiRegular,
-                    10.5,
+                    10.0,
                     s,
                     pal.text_dim,
                 );
                 hits.recent_run_rows.push((run.task_id.clone(), rr));
-                y += row_h + theme_ts::px(6, s);
             }
         }
         return;
     };
 
-    // 1. Pinned Inspector Footer (Action Buttons)
-    let has_extra_row = t.has_op("export") || t.has_op("revert") || t.has_op("autoruns");
-    let footer_h = if has_extra_row {
-        theme_ts::px(124, s)
-    } else {
-        theme_ts::px(88, s)
-    };
-    let footer_y = r.y + r.h - footer_h;
-
-    // 2. Inspector Header (Task Name + Editability Badge + Segmented Details/History tabs)
-    let mut y = r.y + pad;
-    let lh_title = theme_ts::text_line_h(text, FontRole::UiBold, 14.5, s);
-    let name_lines = dialogs::wrap_lines(text, &t.name, iw, FontRole::UiBold, 14.5, s);
-    for l in name_lines.iter().take(2) {
-        theme_ts::draw_text_top(surf, text, l, r.x + pad, y, FontRole::UiBold, 14.5, s, pal.text);
-        y += lh_title + theme_ts::px(2, s);
-    }
-    y += theme_ts::px(5, s);
-
-    // Editability & Status badge pills
-    let (eb_lbl, eb_bg, eb_fg) = editability_badge(t, pal);
-    let bh_pill = theme_ts::px(20, s);
-    let ew = theme_ts::draw_pill_badge(
-        surf,
-        text,
-        r.x + pad,
-        y,
-        bh_pill,
-        eb_lbl,
-        eb_bg,
-        eb_fg,
-        None,
-        None,
-        10.0,
-        s,
-    );
-    let (st_lbl, st_bg, st_fg, st_dot) = if task_is_failed(t) {
-        ("Failed", pal.crimson_bg, pal.crimson_fg, pal.crimson)
-    } else if t.running {
-        ("Running", pal.cyan_bg, pal.cyan_fg, pal.cyan)
-    } else if t.enabled {
-        ("Active", pal.emerald_bg, pal.emerald_fg, pal.emerald)
-    } else {
-        ("Disabled", pal.muted_bg, pal.muted_fg, pal.text_muted)
-    };
-    let st_est = theme_ts::measure_text(text, st_lbl, FontRole::UiBold, 10.0, s) + theme_ts::px(26, s);
-    if pad + ew + theme_ts::px(6, s) + st_est <= r.w - pad {
-        theme_ts::draw_pill_badge(
-            surf,
-            text,
-            r.x + pad + ew + theme_ts::px(6, s),
-            y,
-            bh_pill,
-            st_lbl,
-            st_bg,
-            st_fg,
-            Some(st_dot),
-            None,
-            10.0,
-            s,
-        );
-    }
-    y += bh_pill + theme_ts::px(12, s);
-
-    // Segmented Tabs: Details | History
-    let seg_h = theme_ts::px(28, s);
-    let seg_r = Rect::new(r.x + pad, y, iw, seg_h);
-    theme_ts::fill_rounded_rect(surf, seg_r.x, seg_r.y, seg_r.w, seg_r.h, theme_ts::px(8, s), pal.canvas);
-    theme_ts::stroke_rounded_rect(surf, seg_r.x, seg_r.y, seg_r.w, seg_r.h, theme_ts::px(8, s), bdr, pal.hairline);
+    // 1. Details Card Header Bar: [Task Name + Status/Source/Editability Pills] ... [Details | History]
+    let hdr_h = theme_ts::px(40, s);
+    let hdr_y = r.y + theme_ts::px(2, s);
+    let tab_labels = [crate::i18n::tr("Details"), crate::i18n::tr("History")];
+    let max_tab_w = tab_labels
+        .iter()
+        .map(|lbl| theme_ts::measure_text(text, lbl, FontRole::UiBold, 11.0, s))
+        .max()
+        .unwrap_or(0);
+    let seg_w = theme_ts::px(164, s).max(max_tab_w * 2 + theme_ts::px(40, s));
+    let seg_h = theme_ts::px(26, s);
+    let seg_r = Rect::new(r.x + r.w - pad - seg_w, hdr_y + (hdr_h - seg_h) / 2, seg_w, seg_h);
+    let seg_rad = pal.radius(8, seg_r.w, seg_r.h, s);
+    theme_ts::fill_rounded_rect(surf, seg_r.x, seg_r.y, seg_r.w, seg_r.h, seg_rad, pal.panel);
+    theme_ts::stroke_rounded_rect(surf, seg_r.x, seg_r.y, seg_r.w, seg_r.h, seg_rad, bdr, pal.hairline);
     let half_w = (seg_r.w - theme_ts::px(4, s)) / 2;
-    let tab_labels = ["Details", "History"];
     for (ti, &tlbl) in tab_labels.iter().enumerate() {
         let tr = Rect::new(
             seg_r.x + theme_ts::px(2, s) + ti as i32 * half_w,
@@ -1983,13 +2217,14 @@ fn render_inspector(
             seg_h - theme_ts::px(4, s),
         );
         let active = app.inspector_tab == ti;
+        let tr_rad = pal.radius(6, tr.w, tr.h, s);
         if active {
-            theme_ts::fill_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, theme_ts::px(6, s), pal.card);
-            theme_ts::stroke_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, theme_ts::px(6, s), bdr, pal.hairline);
+            theme_ts::fill_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, pal.accent_soft);
+            theme_ts::stroke_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, bdr, pal.accent);
         }
         let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-        let tw = theme_ts::measure_text(text, tlbl, role, 11.5, s);
-        let tlh = theme_ts::text_line_h(text, role, 11.5, s);
+        let tw = theme_ts::measure_text(text, tlbl, role, 11.0, s);
+        let tlh = theme_ts::text_line_h(text, role, 11.0, s);
         theme_ts::draw_text_top(
             surf,
             text,
@@ -1997,114 +2232,289 @@ fn render_inspector(
             tr.x + (tr.w - tw) / 2,
             tr.y + (tr.h - tlh) / 2,
             role,
-            11.5,
+            11.0,
             s,
             if active { pal.text } else { pal.text_dim },
         );
         hits.inspector_tabs.push((ti, tr));
     }
-    let content_top = seg_r.y + seg_r.h + theme_ts::px(12, s);
-    let content_bot = footer_y - theme_ts::px(8, s);
 
-    // 3. Scrollable Inspector Body
+    let left_limit = seg_r.x - theme_ts::px(10, s);
+    let mut hx = r.x + pad;
+    let lh_title = theme_ts::text_line_h(text, FontRole::UiBold, 13.5, s);
+    let name_max = (left_limit - hx).max(theme_ts::px(90, s));
+    let name_w = theme_ts::measure_text(text, &t.name, FontRole::UiBold, 13.5, s).min(name_max);
+    dialogs::draw_clipped_text(
+        surf,
+        text,
+        &t.name,
+        hx,
+        hdr_y + (hdr_h - lh_title) / 2,
+        name_max,
+        FontRole::UiBold,
+        13.5,
+        s,
+        pal.text,
+    );
+    hx += name_w + theme_ts::px(10, s);
+
+    let bh_pill = theme_ts::px(20, s);
+    let (st_lbl, st_bg, st_fg, st_dot) = status_pill_spec(t, pal);
+    let st_w_est = theme_ts::measure_text(text, st_lbl, FontRole::UiBold, 10.0, s) + theme_ts::px(28, s);
+    if hx + st_w_est <= left_limit {
+        let w = theme_ts::draw_pill_badge(
+            surf,
+            text,
+            hx,
+            hdr_y + (hdr_h - bh_pill) / 2,
+            bh_pill,
+            st_lbl,
+            st_bg,
+            st_fg,
+            Some(st_dot),
+            Some(theme_ts::mix_rgb(pal.hairline, st_dot, 0.45)),
+            10.0,
+            s,
+            pal.rounded,
+        );
+        hx += w + theme_ts::px(6, s);
+    }
+
+    let (eb_lbl, eb_bg, eb_fg) = editability_badge(t, pal);
+    let eb_w_est = theme_ts::measure_text(text, eb_lbl, FontRole::UiBold, 10.0, s) + theme_ts::px(18, s);
+    if hx + eb_w_est <= left_limit {
+        theme_ts::draw_pill_badge(
+            surf,
+            text,
+            hx,
+            hdr_y + (hdr_h - bh_pill) / 2,
+            bh_pill,
+            eb_lbl,
+            eb_bg,
+            eb_fg,
+            None,
+            None,
+            10.0,
+            s,
+            pal.rounded,
+        );
+    }
+
+    let div_y = hdr_y + hdr_h;
+    surf.fill_rect(r.x + theme_ts::px(8, s), div_y, (r.w - theme_ts::px(16, s)).max(1), bdr, pal.hairline);
+
+    // 2. Pinned Bottom Action Strip inside the Details Card
+    let footer_h = theme_ts::px(42, s);
+    let footer_y = r.y + r.h - footer_h;
+    surf.fill_rect(r.x + theme_ts::px(8, s), footer_y, (r.w - theme_ts::px(16, s)).max(1), bdr, pal.hairline);
+
+    let bgap = theme_ts::px(8, s);
+    let bh = theme_ts::px(27, s);
+    let by = footer_y + (footer_h - bh) / 2;
+    let mut act_defs: Vec<(&str, &str, BtnKind, bool)> = Vec::with_capacity(8);
+    if t.running {
+        act_defs.push(("end", crate::i18n::tr("Stop Task"), BtnKind::Danger, app.allowed("end", Some(t))));
+    } else {
+        act_defs.push(("run", crate::i18n::tr("Run Now"), BtnKind::Primary, app.allowed("run", Some(t))));
+    }
+    if t.enabled {
+        act_defs.push(("disable", crate::i18n::tr("Disable"), BtnKind::Secondary, app.allowed("disable", Some(t))));
+    } else {
+        act_defs.push(("enable", crate::i18n::tr("Enable"), BtnKind::Secondary, app.allowed("enable", Some(t))));
+    }
+    let (edit_key, edit_en) = if t.owned && t.has_op("edit") {
+        ("properties", true)
+    } else if t.has_op("change") {
+        ("change", true)
+    } else {
+        ("change", false)
+    };
+    act_defs.push((edit_key, crate::i18n::tr("Edit"), BtnKind::Secondary, edit_en));
+    act_defs.push(("properties", crate::i18n::tr("Properties"), BtnKind::Secondary, true));
+    if t.has_op("export") {
+        act_defs.push(("export", crate::i18n::tr("Export"), BtnKind::Secondary, true));
+    }
+    if t.has_op("revert") {
+        act_defs.push(("revert", crate::i18n::tr("Revert Schedule"), BtnKind::Secondary, true));
+    }
+    if t.has_op("autoruns") {
+        act_defs.push(("autoruns", crate::i18n::tr("Open NFUA Startup"), BtnKind::Secondary, true));
+    }
+    act_defs.push(("delete", crate::i18n::tr("Delete"), BtnKind::Danger, app.allowed("delete", Some(t))));
+
+    let max_span = (r.w - pad * 2).max(120);
+    let full_widths: Vec<i32> = act_defs
+        .iter()
+        .map(|(_, albl, akind, _)| {
+            let tw = theme_ts::measure_text(
+                text,
+                albl,
+                if *akind == BtnKind::Primary { FontRole::UiBold } else { FontRole::UiRegular },
+                11.0,
+                s,
+            );
+            (tw + theme_ts::px(22, s)).max(theme_ts::px(68, s))
+        })
+        .collect();
+    let full_total: i32 = full_widths.iter().sum::<i32>() + bgap * (act_defs.len().saturating_sub(1) as i32);
+    let (eff_widths, eff_gap) = if full_total <= max_span {
+        (full_widths, bgap)
+    } else {
+        let cgap = theme_ts::px(5, s);
+        let cwidths: Vec<i32> = act_defs
+            .iter()
+            .map(|(_, albl, akind, _)| {
+                let tw = theme_ts::measure_text(
+                    text,
+                    albl,
+                    if *akind == BtnKind::Primary { FontRole::UiBold } else { FontRole::UiRegular },
+                    11.0,
+                    s,
+                );
+                (tw + theme_ts::px(14, s)).max(theme_ts::px(48, s))
+            })
+            .collect();
+        (cwidths, cgap)
+    };
+
+    let mut ax = r.x + pad;
+    let max_ax = r.x + r.w - pad;
+    for ((ak, albl, akind, aen), bw) in act_defs.into_iter().zip(eff_widths) {
+        if ax + bw > max_ax {
+            break;
+        }
+        let br = Rect::new(ax, by, bw, bh);
+        dialogs::draw_pill_button(surf, text, br, albl, akind, hover(br), aen, s, pal);
+        hits.inspector_actions.push((ak.to_string(), br, aen));
+        ax += bw + eff_gap;
+    }
+
+    // 3. Scrollable Details Body
+    let content_top = div_y + theme_ts::px(10, s);
+    let content_bot = footer_y - theme_ts::px(8, s);
     let mut cy = content_top - app.inspector_scroll_y;
-    let lh_sec = theme_ts::text_line_h(text, FontRole::UiBold, 10.0, s);
-    let lh_body = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
+    let lh_sec = theme_ts::text_line_h(text, FontRole::UiBold, 9.5, s);
+    let lh_body = theme_ts::text_line_h(text, FontRole::UiRegular, 11.0, s);
     let lh_mono = theme_ts::text_line_h(text, FontRole::Mono, 11.0, s);
     let can_draw = |yy: i32, hh: i32| yy >= content_top && yy + hh <= content_bot;
 
     if app.inspector_tab == 0 {
-        // COMMAND / EXECSTART
-        if can_draw(cy, lh_sec) {
-            theme_ts::draw_text_top(surf, text, "COMMAND", r.x + pad, cy, FontRole::UiBold, 10.0, s, pal.text_muted);
+        let two_col = iw >= theme_ts::px(560, s);
+        let col_gap = theme_ts::px(16, s);
+        let (left_x, left_w, right_x, right_w) = if two_col {
+            let lw = (iw * 50 / 100).max(theme_ts::px(220, s));
+            let rw = (iw - lw - col_gap).max(theme_ts::px(200, s));
+            (r.x + pad, lw, r.x + pad + lw + col_gap, rw)
+        } else {
+            (r.x + pad, iw, r.x + pad, iw)
+        };
+
+        // Left column: Command payload box + Schedule summary & directive
+        let mut ly_col = cy;
+        if can_draw(ly_col, lh_sec) {
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("COMMAND"), left_x, ly_col, FontRole::UiBold, 9.5, s, pal.text_muted);
         }
-        cy += lh_sec + theme_ts::px(5, s);
+        ly_col += lh_sec + theme_ts::px(4, s);
         let cmd_str = if t.actions.is_empty() {
-            "(no command recorded)".to_string()
+            crate::i18n::tr("(no command recorded)").to_string()
         } else {
             t.actions
                 .iter()
                 .map(|a| {
                     let mut s_act = units::action_text(a);
                     if !a.start_in.is_empty() {
-                        s_act.push_str(&format!("  [cwd: {}]", a.start_in));
+                        s_act.push_str(&crate::i18n::format_cwd_tag(&a.start_in));
                     }
                     s_act
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let cmd_lines = dialogs::wrap_lines(text, &cmd_str, iw - theme_ts::px(20, s), FontRole::Mono, 11.0, s);
-        let cmd_box_h = (cmd_lines.len().min(4) as i32) * (lh_mono + theme_ts::px(3, s)) + theme_ts::px(14, s);
-        if can_draw(cy, cmd_box_h) {
-            theme_ts::fill_rounded_rect(surf, r.x + pad, cy, iw, cmd_box_h, theme_ts::px(8, s), pal.code_bg);
-            theme_ts::stroke_rounded_rect(surf, r.x + pad, cy, iw, cmd_box_h, theme_ts::px(8, s), bdr, pal.hairline);
-            let mut ly = cy + theme_ts::px(7, s);
-            for l in cmd_lines.iter().take(4) {
-                dialogs::draw_clipped_text(surf, text, l, r.x + pad + theme_ts::px(10, s), ly, iw - theme_ts::px(20, s), FontRole::Mono, 11.0, s, pal.text);
-                ly += lh_mono + theme_ts::px(3, s);
+        let cmd_lines = dialogs::wrap_lines(text, &cmd_str, left_w - theme_ts::px(20, s), FontRole::Mono, 11.0, s);
+        let max_cmd_lines = if two_col { 3 } else { 4 };
+        let cmd_box_h = (cmd_lines.len().clamp(1, max_cmd_lines) as i32) * (lh_mono + theme_ts::px(2, s)) + theme_ts::px(12, s);
+        if can_draw(ly_col, cmd_box_h) {
+            let cmd_r = pal.radius(8, left_w, cmd_box_h, s);
+            theme_ts::fill_rounded_rect(surf, left_x, ly_col, left_w, cmd_box_h, cmd_r, pal.code_bg);
+            theme_ts::stroke_rounded_rect(surf, left_x, ly_col, left_w, cmd_box_h, cmd_r, bdr, pal.hairline);
+            let mut ty = ly_col + theme_ts::px(6, s);
+            for l in cmd_lines.iter().take(max_cmd_lines) {
+                dialogs::draw_clipped_text(
+                    surf,
+                    text,
+                    l,
+                    left_x + theme_ts::px(10, s),
+                    ty,
+                    left_w - theme_ts::px(20, s),
+                    FontRole::Mono,
+                    11.0,
+                    s,
+                    pal.text,
+                );
+                ty += lh_mono + theme_ts::px(2, s);
             }
         }
-        cy += cmd_box_h + theme_ts::px(14, s);
+        ly_col += cmd_box_h + theme_ts::px(10, s);
 
-        // SCHEDULE & EXPRESSION
-        if can_draw(cy, lh_sec) {
-            theme_ts::draw_text_top(surf, text, "SCHEDULE", r.x + pad, cy, FontRole::UiBold, 10.0, s, pal.text_muted);
+        if can_draw(ly_col, lh_sec) {
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("SCHEDULE"), left_x, ly_col, FontRole::UiBold, 9.5, s, pal.text_muted);
         }
-        cy += lh_sec + theme_ts::px(5, s);
-        let trig_summary = t.trigger_text();
+        ly_col += lh_sec + theme_ts::px(4, s);
+        let trig_summary = crate::i18n::translate_sched_text(&t.trigger_text());
         let trig_lines = dialogs::wrap_lines(
             text,
-            if trig_summary.is_empty() { "No triggers" } else { &trig_summary },
-            iw,
+            if trig_summary.is_empty() { crate::i18n::tr("No triggers") } else { &trig_summary },
+            left_w,
             FontRole::UiRegular,
-            11.5,
+            11.0,
             s,
         );
-        for l in trig_lines.iter().take(3) {
-            if can_draw(cy, lh_body) {
-                theme_ts::draw_text_top(surf, text, l, r.x + pad, cy, FontRole::UiRegular, 11.5, s, pal.text);
+        for l in trig_lines.iter().take(2) {
+            if can_draw(ly_col, lh_body) {
+                theme_ts::draw_text_top(surf, text, l, left_x, ly_col, FontRole::UiRegular, 11.0, s, pal.text);
             }
-            cy += lh_body + theme_ts::px(2, s);
+            ly_col += lh_body + theme_ts::px(2, s);
         }
         let raw_expr: String = t
             .triggers
             .iter()
             .map(|(_, raw)| raw.as_str())
-            .filter(|s| !s.is_empty())
+            .filter(|st_raw| !st_raw.is_empty())
             .collect::<Vec<_>>()
             .join("  ·  ");
         if !raw_expr.is_empty() {
-            cy += theme_ts::px(4, s);
-            let raw_h = lh_mono + theme_ts::px(10, s);
-            if can_draw(cy, raw_h) {
-                theme_ts::fill_rounded_rect(surf, r.x + pad, cy, iw, raw_h, theme_ts::px(6, s), pal.code_bg);
+            ly_col += theme_ts::px(3, s);
+            let raw_h = lh_mono + theme_ts::px(8, s);
+            if can_draw(ly_col, raw_h) {
+                let raw_r = pal.radius(6, left_w, raw_h, s);
+                theme_ts::fill_rounded_rect(surf, left_x, ly_col, left_w, raw_h, raw_r, pal.code_bg);
+                theme_ts::stroke_rounded_rect(surf, left_x, ly_col, left_w, raw_h, raw_r, bdr, pal.hairline);
                 dialogs::draw_clipped_text(
                     surf,
                     text,
                     &raw_expr,
-                    r.x + pad + theme_ts::px(8, s),
-                    cy + theme_ts::px(5, s),
-                    iw - theme_ts::px(16, s),
+                    left_x + theme_ts::px(8, s),
+                    ly_col + theme_ts::px(4, s),
+                    left_w - theme_ts::px(16, s),
                     FontRole::Mono,
                     10.5,
                     s,
                     pal.text_dim,
                 );
             }
-            cy += raw_h;
+            ly_col += raw_h;
         }
-        cy += theme_ts::px(14, s);
 
-        // TIMING CARDS (Next Run | Last Run)
+        // Right column (or stacked below if narrow): Next/Last timing cards + Key-Value Metadata grid
+        let mut ry_col = if two_col { cy } else { ly_col + theme_ts::px(12, s) };
         let card2_gap = theme_ts::px(8, s);
-        let half_cw = (iw - card2_gap) / 2;
-        let tcard_h = theme_ts::px(56, s);
-        if can_draw(cy, tcard_h) {
+        let half_cw = (right_w - card2_gap) / 2;
+        let tcard_h = theme_ts::px(52, s);
+        if can_draw(ry_col, tcard_h) {
             let next_rel = if t.enabled {
-                format_relative_next(t.next_run).unwrap_or_else(|| "None".to_string())
+                format_relative_next(t.next_run).unwrap_or_else(|| crate::i18n::tr("None").to_string())
             } else {
-                "Paused".to_string()
+                crate::i18n::tr("Paused").to_string()
             };
             let next_abs = if t.next_run.is_some() {
                 sched::format_datetime(t.next_run)
@@ -2114,100 +2524,79 @@ fn render_inspector(
             let last_abs = if t.last_run.is_some() {
                 sched::format_datetime(t.last_run)
             } else {
-                "Never".to_string()
+                crate::i18n::tr("Never").to_string()
             };
 
             let cards = [
-                (r.x + pad, "NEXT RUN", next_rel.as_str(), next_abs.as_str()),
+                (right_x, crate::i18n::tr("NEXT RUN"), next_rel.as_str(), next_abs.as_str()),
                 (
-                    r.x + pad + half_cw + card2_gap,
-                    "LAST RUN",
+                    right_x + half_cw + card2_gap,
+                    crate::i18n::tr("LAST RUN"),
                     if t.last_run.is_some() {
-                        "Completed"
+                        if task_is_failed(t) { crate::i18n::tr("Failed") } else { crate::i18n::tr("Completed") }
                     } else {
-                        "Never"
+                        crate::i18n::tr("Never")
                     },
                     last_abs.as_str(),
                 ),
             ];
+            let tc_rad = pal.radius(8, half_cw, tcard_h, s);
             for (cx_i, title, main_v, sub_v) in cards {
-                theme_ts::fill_rounded_rect(surf, cx_i, cy, half_cw, tcard_h, theme_ts::px(8, s), pal.card);
-                theme_ts::stroke_rounded_rect(surf, cx_i, cy, half_cw, tcard_h, theme_ts::px(8, s), bdr, pal.hairline);
-                theme_ts::draw_text_top(surf, text, title, cx_i + theme_ts::px(10, s), cy + theme_ts::px(7, s), FontRole::UiBold, 9.5, s, pal.text_muted);
-                dialogs::draw_clipped_text(surf, text, main_v, cx_i + theme_ts::px(10, s), cy + theme_ts::px(21, s), half_cw - theme_ts::px(20, s), FontRole::UiBold, 11.5, s, pal.text);
-                dialogs::draw_clipped_text(surf, text, sub_v, cx_i + theme_ts::px(10, s), cy + theme_ts::px(38, s), half_cw - theme_ts::px(20, s), FontRole::UiRegular, 10.0, s, pal.text_dim);
+                theme_ts::fill_rounded_rect(surf, cx_i, ry_col, half_cw, tcard_h, tc_rad, pal.panel);
+                theme_ts::stroke_rounded_rect(surf, cx_i, ry_col, half_cw, tcard_h, tc_rad, bdr, pal.hairline);
+                theme_ts::draw_text_top(surf, text, title, cx_i + theme_ts::px(10, s), ry_col + theme_ts::px(6, s), FontRole::UiBold, 9.0, s, pal.text_muted);
+                dialogs::draw_clipped_text(surf, text, main_v, cx_i + theme_ts::px(10, s), ry_col + theme_ts::px(19, s), half_cw - theme_ts::px(20, s), FontRole::UiBold, 11.0, s, pal.text);
+                dialogs::draw_clipped_text(surf, text, sub_v, cx_i + theme_ts::px(10, s), ry_col + theme_ts::px(35, s), half_cw - theme_ts::px(20, s), FontRole::UiRegular, 9.5, s, pal.text_dim);
             }
         }
-        cy += tcard_h + theme_ts::px(14, s);
-
-        // METADATA ROWS
-        if can_draw(cy, lh_sec) {
-            theme_ts::draw_text_top(surf, text, "DETAILS", r.x + pad, cy, FontRole::UiBold, 10.0, s, pal.text_muted);
-        }
-        cy += lh_sec + theme_ts::px(6, s);
+        ry_col += tcard_h + theme_ts::px(10, s);
 
         let mut kv: Vec<(&str, String)> = vec![
-            ("Trigger", trigger_type_label(t).to_string()),
-            ("Scope", format!("{} ({})", t.scope, t.location())),
-            ("Author", t.author.clone()),
+            (crate::i18n::tr("Trigger"), trigger_type_label(t).to_string()),
+            (
+                crate::i18n::tr("Scope"),
+                format!("{} ({})", crate::i18n::scope_label(&t.scope), crate::i18n::location_label(&t.location())),
+            ),
+            (crate::i18n::tr("Author"), t.author.clone()),
         ];
         if !t.last_result.is_empty() {
-            kv.push(("Result", t.last_result.clone()));
+            kv.push((crate::i18n::tr("Result"), crate::i18n::translate_result(&t.last_result)));
         }
         if t.kind == "timer" {
-            kv.push(("Unit", format!("{} → {}", t.unit, t.service)));
-            let mut opts_parts = Vec::new();
-            if t.settings.persistent {
-                opts_parts.push("Persistent".to_string());
-            }
-            if t.settings.ac_power {
-                opts_parts.push("AC power only".to_string());
-            }
-            if t.settings.random_delay > 0.0 {
-                opts_parts.push(format!("Random delay {}", sched::span_words(Some(t.settings.random_delay))));
-            }
-            if t.settings.timeout > 0.0 {
-                opts_parts.push(format!("Timeout {}", sched::span_words(Some(t.settings.timeout))));
-            }
-            if !opts_parts.is_empty() {
-                kv.push(("Options", opts_parts.join(" · ")));
-            }
+            kv.push((crate::i18n::tr("Unit"), format!("{} → {}", t.unit, t.service)));
         } else if t.kind == "cron" && !t.raw.is_empty() {
-            kv.push(("Source", t.raw.clone()));
+            kv.push((crate::i18n::tr("Source"), t.raw.clone()));
         } else if let Some(fp) = t.paths.first() {
-            kv.push(("File", fp.clone()));
+            kv.push((crate::i18n::tr("File"), fp.clone()));
         }
         if !t.description.is_empty() {
-            kv.push(("Notes", t.description.clone()));
+            kv.push((crate::i18n::tr("Notes"), t.description.clone()));
         }
-        if !t.note.is_empty() {
-            kv.push(("Info", t.note.clone()));
-        }
-
-        let kw = theme_ts::px(64, s);
-        let vw = (iw - kw).max(60);
+        let max_kw = kv
+            .iter()
+            .map(|(k, _)| theme_ts::measure_text(text, k, FontRole::UiBold, 10.5, s) + theme_ts::px(10, s))
+            .max()
+            .unwrap_or(0);
+        let kw = theme_ts::px(58, s).max(max_kw);
+        let vw = (right_w - kw).max(60);
         for (k, v) in kv {
-            let lines = dialogs::wrap_lines(text, &v, vw, FontRole::UiRegular, 11.0, s);
-            if can_draw(cy, lh_body) {
-                theme_ts::draw_text_top(surf, text, k, r.x + pad, cy, FontRole::UiBold, 11.0, s, pal.text_dim);
+            if can_draw(ry_col, lh_body) {
+                theme_ts::draw_text_top(surf, text, k, right_x, ry_col, FontRole::UiBold, 10.5, s, pal.text_muted);
+                dialogs::draw_clipped_text(surf, text, &v, right_x + kw, ry_col, vw, FontRole::UiRegular, 10.5, s, pal.text);
             }
-            for l in lines.iter().take(2) {
-                if can_draw(cy, lh_body) {
-                    dialogs::draw_clipped_text(surf, text, l, r.x + pad + kw, cy, vw, FontRole::UiRegular, 11.0, s, pal.text);
-                }
-                cy += lh_body + theme_ts::px(3, s);
-            }
-            cy += theme_ts::px(2, s);
+            ry_col += lh_body + theme_ts::px(3, s);
         }
+        cy = ly_col.max(ry_col);
     } else {
         // HISTORY TAB
         if let Some(ref rows) = app.history_rows {
-            let hdr = format!("{} events", sched::format_num(rows.len() as i64));
+            let hdr = crate::i18n::format_events_count(rows.len());
             if can_draw(cy, lh_sec) {
-                theme_ts::draw_text_top(surf, text, &hdr, r.x + pad, cy, FontRole::UiBold, 11.0, s, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, &hdr, r.x + pad, cy, FontRole::UiBold, 10.5, s, pal.text_dim);
             }
-            cy += lh_sec + theme_ts::px(8, s);
-            let rh = theme_ts::px(54, s);
+            cy += lh_sec + theme_ts::px(6, s);
+            let rh = theme_ts::px(48, s);
+            let hr_rad = pal.radius(8, iw, rh, s);
             for row in rows {
                 if cy + rh < content_top {
                     cy += rh + theme_ts::px(6, s);
@@ -2217,8 +2606,8 @@ fn render_inspector(
                     break;
                 }
                 let hr = Rect::new(r.x + pad, cy, iw, rh);
-                theme_ts::fill_rounded_rect(surf, hr.x, hr.y, hr.w, hr.h, theme_ts::px(8, s), pal.card);
-                theme_ts::stroke_rounded_rect(surf, hr.x, hr.y, hr.w, hr.h, theme_ts::px(8, s), bdr, pal.hairline);
+                theme_ts::fill_rounded_rect(surf, hr.x, hr.y, hr.w, hr.h, hr_rad, pal.panel);
+                theme_ts::stroke_rounded_rect(surf, hr.x, hr.y, hr.w, hr.h, hr_rad, bdr, pal.hairline);
                 let lvl_col = if row.level.eq_ignore_ascii_case("error") {
                     pal.crimson
                 } else if row.level.eq_ignore_ascii_case("warning") {
@@ -2229,7 +2618,7 @@ fn render_inspector(
                 theme_ts::fill_circle(
                     surf,
                     (hr.x + theme_ts::px(12, s)) as f32,
-                    (hr.y + theme_ts::px(14, s)) as f32,
+                    (hr.y + theme_ts::px(13, s)) as f32,
                     (3.5 * s).max(2.5),
                     Some(lvl_col),
                     None,
@@ -2240,19 +2629,20 @@ fn render_inspector(
                     text,
                     &meta,
                     hr.x + theme_ts::px(22, s),
-                    hr.y + theme_ts::px(7, s),
+                    hr.y + theme_ts::px(6, s),
                     hr.w - theme_ts::px(30, s),
                     FontRole::UiBold,
                     10.5,
                     s,
                     pal.text_dim,
                 );
+                let msg_tr = crate::i18n::history_message_tr(&row.message);
                 dialogs::draw_clipped_text(
                     surf,
                     text,
-                    &row.message,
+                    &msg_tr,
                     hr.x + theme_ts::px(10, s),
-                    hr.y + theme_ts::px(28, s),
+                    hr.y + theme_ts::px(24, s),
                     hr.w - theme_ts::px(20, s),
                     FontRole::UiRegular,
                     11.0,
@@ -2265,7 +2655,7 @@ fn render_inspector(
             theme_ts::draw_text_top(
                 surf,
                 text,
-                "Journal history is only available for systemd timers.",
+                crate::i18n::tr("Journal history is only available for systemd timers."),
                 r.x + pad,
                 cy,
                 FontRole::UiRegular,
@@ -2276,7 +2666,7 @@ fn render_inspector(
         }
     }
 
-    // Slim scrollbar for inspector body when content overflows
+    // Slim scrollbar for details body when content overflows
     let insp_view_h = (content_bot - content_top).max(1);
     let insp_content_h = (cy + app.inspector_scroll_y - content_top).max(0);
     if insp_content_h > insp_view_h && insp_view_h >= theme_ts::px(32, s) {
@@ -2297,7 +2687,7 @@ fn render_inspector(
             min_hit_w,
         ) {
             hits.inspector_vscroll = Some(sb);
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.card);
             let active = matches!(app.drag, DragState::InspectorScroll { .. })
                 || app.hover_pt.is_some_and(|(mx, my)| sb.hit_track(mx, my));
             let col = if active {
@@ -2315,84 +2705,9 @@ fn render_inspector(
                 sb.thumb_y,
                 sb.track_w,
                 sb.thumb_h,
-                sb.track_w / 2,
+                pal.radius(999, sb.track_w, sb.thumb_h, s),
                 col,
             );
-        }
-    }
-
-    // 4. Pinned Action Footer
-    surf.fill_rect(r.x, footer_y, r.w, footer_h, pal.sidebar);
-    surf.fill_rect(r.x, footer_y, r.w, bdr, pal.hairline);
-
-    let bgap = theme_ts::px(8, s);
-    let bh = theme_ts::px(30, s);
-    let mut fy = footer_y + theme_ts::px(10, s);
-
-    // Row 1: Run/Stop + Enable/Disable
-    let half_bw = (iw - bgap) / 2;
-    let (r1_key, r1_lbl, r1_kind, r1_en) = if t.running {
-        ("end", "Stop Task", BtnKind::Danger, app.allowed("end", Some(t)))
-    } else {
-        ("run", "Run Now", BtnKind::Primary, app.allowed("run", Some(t)))
-    };
-    let r1 = Rect::new(r.x + pad, fy, half_bw, bh);
-    dialogs::draw_pill_button(surf, text, r1, r1_lbl, r1_kind, hover(r1), r1_en, s, pal);
-    hits.inspector_actions.push((r1_key.to_string(), r1, r1_en));
-
-    let (r2_key, r2_lbl, r2_en) = if t.enabled {
-        ("disable", "Disable", app.allowed("disable", Some(t)))
-    } else {
-        ("enable", "Enable", app.allowed("enable", Some(t)))
-    };
-    let r2 = Rect::new(r.x + pad + half_bw + bgap, fy, half_bw, bh);
-    dialogs::draw_pill_button(surf, text, r2, r2_lbl, BtnKind::Secondary, hover(r2), r2_en, s, pal);
-    hits.inspector_actions.push((r2_key.to_string(), r2, r2_en));
-    fy += bh + theme_ts::px(8, s);
-
-    // Row 2: Edit + Properties + Delete
-    let third_w = (iw - bgap * 2) / 3;
-    let (edit_key, edit_en) = if t.owned && t.has_op("edit") {
-        ("properties", true)
-    } else if t.has_op("change") {
-        ("change", true)
-    } else {
-        ("change", false)
-    };
-    let eb = Rect::new(r.x + pad, fy, third_w, bh);
-    dialogs::draw_pill_button(surf, text, eb, "Edit", BtnKind::Secondary, hover(eb), edit_en, s, pal);
-    hits.inspector_actions.push((edit_key.to_string(), eb, edit_en));
-
-    let pb = Rect::new(r.x + pad + third_w + bgap, fy, third_w, bh);
-    dialogs::draw_pill_button(surf, text, pb, "Properties", BtnKind::Secondary, hover(pb), true, s, pal);
-    hits.inspector_actions.push(("properties".to_string(), pb, true));
-
-    let del_en = app.allowed("delete", Some(t));
-    let db = Rect::new(r.x + pad + (third_w + bgap) * 2, fy, iw - (third_w + bgap) * 2, bh);
-    dialogs::draw_pill_button(surf, text, db, "Delete", BtnKind::Danger, hover(db), del_en, s, pal);
-    hits.inspector_actions.push(("delete".to_string(), db, del_en));
-
-    // Optional Row 3: Export / Revert / NFUA Startup
-    if has_extra_row {
-        fy += bh + theme_ts::px(8, s);
-        let mut extras: Vec<(&str, &str)> = Vec::new();
-        if t.has_op("export") {
-            extras.push(("export", "Export"));
-        }
-        if t.has_op("revert") {
-            extras.push(("revert", "Revert Schedule"));
-        }
-        if t.has_op("autoruns") {
-            extras.push(("autoruns", "Open NFUA Startup"));
-        }
-        let n = extras.len() as i32;
-        if n > 0 {
-            let ew = (iw - bgap * (n - 1)) / n;
-            for (i, (ek, el)) in extras.into_iter().enumerate() {
-                let er = Rect::new(r.x + pad + i as i32 * (ew + bgap), fy, ew, bh);
-                dialogs::draw_pill_button(surf, text, er, el, BtnKind::Secondary, hover(er), true, s, pal);
-                hits.inspector_actions.push((ek.to_string(), er, true));
-            }
         }
     }
 }
@@ -2408,72 +2723,98 @@ fn build_overflow_menu_items(app: &AppState) -> Vec<MenuItem> {
         .get("theme")
         .and_then(Value::as_str)
         .unwrap_or("follow");
+    let cur_style = app
+        .cfg
+        .data
+        .get("style")
+        .and_then(Value::as_str)
+        .unwrap_or("follow");
     vec![
-        MenuItem::action("create", "New Task...").with_shortcut("Ctrl+N"),
-        MenuItem::action("basic", "Guided Basic Task Wizard..."),
+        MenuItem::action("create", crate::i18n::tr("New Task...")).with_shortcut("Ctrl+N"),
+        MenuItem::action("basic", crate::i18n::tr("Guided Basic Task Wizard...")),
         MenuItem::Separator,
-        MenuItem::action("toggle_pane", "Show Inspector Drawer").with_mark(if app.show_actions {
+        MenuItem::action("toggle_pane", crate::i18n::tr("Show Details Card")).with_mark(if app.show_actions {
             MenuMark::Check
         } else {
             MenuMark::None
         }),
         MenuItem::submenu(
-            "Theme",
+            crate::i18n::tr("Theme"),
             vec![
-                MenuItem::action("theme_follow", "Follow Shell").with_mark(if cur_theme == "follow" {
+                MenuItem::action("theme_follow", crate::i18n::tr("Follow Shell")).with_mark(if cur_theme == "follow" {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 }),
-                MenuItem::action("theme_dark", "Dark").with_mark(if cur_theme == "dark" {
+                MenuItem::action("theme_dark", crate::i18n::tr("Dark")).with_mark(if cur_theme == "dark" {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 }),
-                MenuItem::action("theme_light", "Light").with_mark(if cur_theme == "light" {
+                MenuItem::action("theme_light", crate::i18n::tr("Light")).with_mark(if cur_theme == "light" {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 }),
             ],
         ),
-        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+        MenuItem::submenu(
+            crate::i18n::tr("Style"),
+            vec![
+                MenuItem::action("style_follow", crate::i18n::tr("Follow Shell")).with_mark(if cur_style == "follow" {
+                    MenuMark::Radio
+                } else {
+                    MenuMark::None
+                }),
+                MenuItem::action("style_classic", crate::i18n::tr("Classic (Sharp)")).with_mark(if cur_style == "classic" {
+                    MenuMark::Radio
+                } else {
+                    MenuMark::None
+                }),
+                MenuItem::action("style_modern", crate::i18n::tr("Modern (Rounded)")).with_mark(if cur_style == "modern" {
+                    MenuMark::Radio
+                } else {
+                    MenuMark::None
+                }),
+            ],
+        ),
+        MenuItem::action("refresh", crate::i18n::tr("Refresh")).with_shortcut("F5"),
         MenuItem::Separator,
-        MenuItem::action("about", "About Task Scheduler"),
-        MenuItem::action("exit", "Exit").with_shortcut("Alt+F4"),
+        MenuItem::action("about", crate::i18n::tr("About Task Scheduler")),
+        MenuItem::action("exit", crate::i18n::tr("Exit")).with_shortcut("Alt+F4"),
     ]
 }
 
 fn build_task_menu_items(app: &AppState, t: &Task) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("run", "Run Now").with_enabled(app.allowed("run", Some(t))),
-        MenuItem::action("end", "Stop").with_enabled(app.allowed("end", Some(t))),
+        MenuItem::action("run", crate::i18n::tr("Run Now")).with_enabled(app.allowed("run", Some(t))),
+        MenuItem::action("end", crate::i18n::tr("Stop")).with_enabled(app.allowed("end", Some(t))),
     ];
     if t.enabled {
-        items.push(MenuItem::action("disable", "Disable").with_enabled(app.allowed("disable", Some(t))));
+        items.push(MenuItem::action("disable", crate::i18n::tr("Disable")).with_enabled(app.allowed("disable", Some(t))));
     } else {
-        items.push(MenuItem::action("enable", "Enable").with_enabled(app.allowed("enable", Some(t))));
+        items.push(MenuItem::action("enable", crate::i18n::tr("Enable")).with_enabled(app.allowed("enable", Some(t))));
     }
     if t.has_op("change") {
-        items.push(MenuItem::action("change", "Edit Schedule / Command..."));
+        items.push(MenuItem::action("change", crate::i18n::tr("Edit Schedule / Command...")));
     }
     if t.has_op("revert") {
-        items.push(MenuItem::action("revert", "Use unit file's default schedule"));
+        items.push(MenuItem::action("revert", crate::i18n::tr("Use unit file's default schedule")));
     }
     if t.has_op("export") {
-        items.push(MenuItem::action("export", "Export..."));
+        items.push(MenuItem::action("export", crate::i18n::tr("Export...")));
     }
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("properties", "Properties").with_shortcut("Enter"));
+    items.push(MenuItem::action("properties", crate::i18n::tr("Properties")).with_shortcut("Enter"));
     items.push(
-        MenuItem::action("delete", "Delete")
+        MenuItem::action("delete", crate::i18n::tr("Delete"))
             .with_shortcut("Del")
             .with_enabled(app.allowed("delete", Some(t)))
             .with_danger(),
     );
     if t.has_op("autoruns") {
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("autoruns", "Open NFUA Startup"));
+        items.push(MenuItem::action("autoruns", crate::i18n::tr("Open NFUA Startup")));
     }
     items
 }
@@ -2483,27 +2824,7 @@ fn build_task_menu_items(app: &AppState, t: &Task) -> Vec<MenuItem> {
 // ---------------------------------------------------------------------------
 
 fn delete_question(t: &Task) -> String {
-    if t.kind == "cron" {
-        let line = t.cron.as_ref().map(|c| c.line).unwrap_or(0);
-        return format!(
-            "Are you sure you want to delete this task?\n\nLine {line} of your crontab is removed; a copy of the crontab is kept first."
-        );
-    }
-    if t.owned {
-        return "Are you sure you want to delete this task?".to_string();
-    }
-    let ud = model::unit_dir();
-    if std::path::Path::new(&t.fragment).parent() == Some(ud.as_path()) {
-        return format!(
-            "Are you sure you want to delete this task?\n\n{} is moved to {} (its service file stays).",
-            t.unit,
-            model::app_data().join("deleted").display()
-        );
-    }
-    format!(
-        "Are you sure you want to delete this task?\n\n{} comes from a package: it is masked (systemd refuses to start it) until you unmask it.",
-        t.unit
-    )
+    crate::i18n::delete_question(t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2517,7 +2838,7 @@ fn confirm_delete(
     q: &str,
     on_expose: &mut dyn FnMut(),
 ) -> bool {
-    if let Ok(env_c) = env::var("NFUA_TASKSCHED_CONFIRM") {
+    if let Some(env_c) = model::test_env_var("NFUA_TASKSCHED_CONFIRM") {
         if env_c == "yes" {
             return true;
         }
@@ -2533,11 +2854,11 @@ fn confirm_delete(
         scale,
         light,
         &ConfirmOpts {
-            title: TITLE,
-            heading: "Delete Task",
+            title: crate::i18n::tr(TITLE),
+            heading: crate::i18n::tr("Delete Task"),
             body: q,
-            confirm_label: "Yes",
-            cancel_label: "No",
+            confirm_label: crate::i18n::tr("Yes"),
+            cancel_label: crate::i18n::tr("No"),
             danger: true,
         },
         on_expose,
@@ -2561,11 +2882,9 @@ fn spawn_reaped(cmd: &mut Command) -> io::Result<u32> {
 fn open_unit_file_external(t: &Task) -> Result<(), String> {
     let path = t.paths.first().map(String::as_str).unwrap_or("");
     if path.is_empty() || !std::path::Path::new(path).exists() {
-        return Err(format!("The unit file of {} was not found.", t.name));
+        return Err(crate::i18n::format_unit_not_found(&t.name));
     }
-    let opener = env::var("NFUA_TASKSCHED_OPENER")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let opener = model::test_env_var("NFUA_TASKSCHED_OPENER")
         .unwrap_or_else(|| "xdg-open".to_string());
     let mut cmd = Command::new(&opener);
     cmd.arg(path)
@@ -2579,12 +2898,12 @@ fn open_unit_file_external(t: &Task) -> Result<(), String> {
     }
     spawn_reaped(&mut cmd)
         .map(|_| ())
-        .map_err(|e| format!("The unit file could not be opened: {e}"))
+        .map_err(|e| crate::i18n::format_unit_open_err(&e))
 }
 
 fn open_autoruns_external() -> Result<(), String> {
     let cand = units::find_in_path("nfua-startup")
-        .ok_or_else(|| "NFUA Startup is not installed.".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("NFUA Startup is not installed.").to_string())?;
     let mut cmd = Command::new(cand);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2596,7 +2915,7 @@ fn open_autoruns_external() -> Result<(), String> {
     }
     spawn_reaped(&mut cmd)
         .map(|_| ())
-        .map_err(|e| format!("NFUA Startup could not be started: {e}"))
+        .map_err(|e| crate::i18n::format_autoruns_start_err(&e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2634,16 +2953,24 @@ fn execute_action(
             app.set_theme("light");
             return;
         }
+        "style_follow" => {
+            app.set_style("follow");
+            return;
+        }
+        "style_classic" => {
+            app.set_style("classic");
+            return;
+        }
+        "style_modern" => {
+            app.set_style("modern");
+            return;
+        }
         "refresh" => {
             app.rescan();
             return;
         }
         "help" | "about" => {
-            let footer = format!(
-                "Tasks created here are user timers named {}*; changes are logged to {}.",
-                units::PREFIX,
-                model::log_path().display()
-            );
+            let footer = crate::i18n::format_about_footer(units::PREFIX, &model::log_path());
             common_dialogs::show_about_dialog(
                 conn,
                 screen_num,
@@ -2652,21 +2979,21 @@ fn execute_action(
                 scale,
                 pal.light,
                 &AboutInfo {
-                    app_name: "Task Scheduler",
+                    app_name: crate::i18n::tr(TITLE),
                     version: env!("CARGO_PKG_VERSION"),
-                    summary: "Modern schedule & automation manager for systemd user timers, system timers, cron jobs, and login tasks.",
+                    summary: crate::i18n::tr("Modern schedule & automation manager for systemd user timers, system timers, cron jobs, and login tasks."),
                     bullets: &[
-                        "Filter tasks by category, live status, or instant full-text search",
-                        "Toggle tasks on/off or trigger Run Now directly from each task card",
-                        "Inspect commands, raw directives, timestamps, and journal history",
-                        "System timers and cron jobs require confirmation and polkit authentication",
+                        crate::i18n::tr("Filter tasks by category, live status, or instant full-text search"),
+                        crate::i18n::tr("Toggle tasks on/off or trigger Run Now directly from each task card"),
+                        crate::i18n::tr("Inspect commands, raw directives, timestamps, and journal history"),
+                        crate::i18n::tr("System timers and cron jobs require confirmation and polkit authentication"),
                     ],
                     shortcuts: &[
-                        ("Ctrl+F / /", "Focus live search"),
-                        ("Ctrl+N", "Create a new task"),
-                        ("F5", "Refresh task list"),
-                        ("Enter", "Open selected task properties"),
-                        ("Delete", "Delete selected task"),
+                        (crate::i18n::tr("Ctrl+F / /"), crate::i18n::tr("Focus live search")),
+                        (crate::i18n::tr("Ctrl+N"), crate::i18n::tr("Create a new task")),
+                        (crate::i18n::tr("F5"), crate::i18n::tr("Refresh task list")),
+                        (crate::i18n::tr("Enter"), crate::i18n::tr("Open selected task properties")),
+                        ("Delete", crate::i18n::tr("Delete selected task")),
                     ],
                     footer: &footer,
                 },
@@ -2703,6 +3030,7 @@ fn execute_action(
                         }
                     }
                     Err(e) => {
+                        let e_tr = crate::i18n::translate_error(&e);
                         dialogs::show_info_box(
                             conn,
                             screen_num,
@@ -2710,8 +3038,8 @@ fn execute_action(
                             text,
                             scale,
                             &pal,
-                            TITLE,
-                            &e,
+                            crate::i18n::tr(TITLE),
+                            &e_tr,
                             on_expose,
                         );
                     }
@@ -2739,6 +3067,7 @@ fn execute_action(
                         app.select_task_by_id(&format!("user:{tname}"));
                     }
                     Err(e) => {
+                        let e_tr = crate::i18n::translate_error(&e);
                         dialogs::show_info_box(
                             conn,
                             screen_num,
@@ -2746,8 +3075,8 @@ fn execute_action(
                             text,
                             scale,
                             &pal,
-                            TITLE,
-                            &e,
+                            crate::i18n::tr(TITLE),
+                            &e_tr,
                             on_expose,
                         );
                     }
@@ -2771,20 +3100,7 @@ fn execute_action(
             let mut reason = if editable {
                 String::new()
             } else {
-                let mut r = "This task was not created in Task Scheduler: these pages are read-only. ".to_string();
-                if task.kind == "logon" {
-                    r.push_str("Use NFUA Startup to change login programs.");
-                } else if task.has_op("change") && task.kind == "cron" {
-                    r.push_str("Use Edit in the Inspector to modify this cron line.");
-                } else if task.has_op("change") {
-                    r.push_str("Use Edit in the Inspector to override triggers or command via a drop-in.");
-                } else {
-                    r.push_str("This cron file is read-only.");
-                }
-                if task.admin {
-                    r.push_str(" System tasks require confirmation and polkit authentication.");
-                }
-                r
+                crate::i18n::readonly_props_reason(&task)
             };
             let hist = if task.kind == "timer" {
                 model::history(&app.tools, &task, 300)
@@ -2807,8 +3123,9 @@ fn execute_action(
             ) {
                 TaskDialogOutcome::Accepted(spec) if editable => {
                     if let Err(e) = app.changes.update(&task, &spec) {
+                        let e_tr = crate::i18n::translate_error(&e);
                         dialogs::show_info_box(
-                            conn, screen_num, parent, text, scale, &pal, TITLE, &e, on_expose,
+                            conn, screen_num, parent, text, scale, &pal, crate::i18n::tr(TITLE), &e_tr, on_expose,
                         );
                     }
                     app.rescan();
@@ -2816,7 +3133,7 @@ fn execute_action(
                 TaskDialogOutcome::OpenUnitFile => {
                     if let Err(e) = open_unit_file_external(&task) {
                         dialogs::show_info_box(
-                            conn, screen_num, parent, text, scale, &pal, TITLE, &e, on_expose,
+                            conn, screen_num, parent, text, scale, &pal, crate::i18n::tr(TITLE), &e, on_expose,
                         );
                     }
                 }
@@ -2826,7 +3143,7 @@ fn execute_action(
         "autoruns" => {
             if let Err(e) = open_autoruns_external() {
                 dialogs::show_info_box(
-                    conn, screen_num, parent, text, scale, &pal, TITLE, &e, on_expose,
+                    conn, screen_num, parent, text, scale, &pal, crate::i18n::tr(TITLE), &e, on_expose,
                 );
             }
         }
@@ -2848,6 +3165,7 @@ fn execute_action(
                 Ok(files) => {
                     let names: Vec<String> =
                         files.iter().map(|p| p.display().to_string()).collect();
+                    let body = crate::i18n::format_exported_files(&names);
                     dialogs::show_info_box(
                         conn,
                         screen_num,
@@ -2855,14 +3173,15 @@ fn execute_action(
                         text,
                         scale,
                         &pal,
-                        TITLE,
-                        &format!("Exported task files:\n{}", names.join("\n")),
+                        crate::i18n::tr(TITLE),
+                        &body,
                         on_expose,
                     );
                 }
                 Err(e) => {
+                    let e_tr = crate::i18n::translate_error(&e);
                     dialogs::show_info_box(
-                        conn, screen_num, parent, text, scale, &pal, TITLE, &e, on_expose,
+                        conn, screen_num, parent, text, scale, &pal, crate::i18n::tr(TITLE), &e_tr, on_expose,
                     );
                 }
             }
@@ -2874,7 +3193,7 @@ fn execute_action(
                 ) else {
                     return;
                 };
-                let confirmed = if let Some(w) = model::warning(&task, "change", &app.tools) {
+                let confirmed = if let Some(w) = crate::i18n::warning_tr(&task, "change", &app.tools) {
                     if !dialogs::show_warning_box(
                         conn, screen_num, parent, text, scale, &pal, &w.head, &w.text, on_expose,
                     ) {
@@ -2885,6 +3204,7 @@ fn execute_action(
                     false
                 };
                 if let Err(e) = app.changes.change_cron(&task, &val, confirmed) {
+                    let msg = crate::i18n::format_nothing_else_changed(&e);
                     dialogs::show_info_box(
                         conn,
                         screen_num,
@@ -2892,8 +3212,8 @@ fn execute_action(
                         text,
                         scale,
                         &pal,
-                        TITLE,
-                        &format!("{e}\n\nNothing else was changed."),
+                        crate::i18n::tr(TITLE),
+                        &msg,
                         on_expose,
                     );
                 }
@@ -2904,7 +3224,7 @@ fn execute_action(
                 ) else {
                     return;
                 };
-                let confirmed = if let Some(w) = model::warning(&task, "change", &app.tools) {
+                let confirmed = if let Some(w) = crate::i18n::warning_tr(&task, "change", &app.tools) {
                     if !dialogs::show_warning_box(
                         conn, screen_num, parent, text, scale, &pal, &w.head, &w.text, on_expose,
                     ) {
@@ -2915,6 +3235,7 @@ fn execute_action(
                     false
                 };
                 if let Err(e) = app.changes.change_timer(&task, &val, confirmed) {
+                    let msg = crate::i18n::format_nothing_else_changed(&e);
                     dialogs::show_info_box(
                         conn,
                         screen_num,
@@ -2922,8 +3243,8 @@ fn execute_action(
                         text,
                         scale,
                         &pal,
-                        TITLE,
-                        &format!("{e}\n\nNothing else was changed."),
+                        crate::i18n::tr(TITLE),
+                        &msg,
                         on_expose,
                     );
                 }
@@ -2931,7 +3252,7 @@ fn execute_action(
             }
         }
         "run" | "end" | "enable" | "disable" | "delete" | "revert" => {
-            let confirmed = if let Some(w) = model::warning(&task, key, &app.tools) {
+            let confirmed = if let Some(w) = crate::i18n::warning_tr(&task, key, &app.tools) {
                 if !dialogs::show_warning_box(
                     conn, screen_num, parent, text, scale, &pal, &w.head, &w.text, on_expose,
                 ) {
@@ -2959,6 +3280,7 @@ fn execute_action(
                 _ => Ok(String::new()),
             };
             if let Err(e) = res {
+                let msg = crate::i18n::format_nothing_else_changed(&e);
                 dialogs::show_info_box(
                     conn,
                     screen_num,
@@ -2966,8 +3288,8 @@ fn execute_action(
                     text,
                     scale,
                     &pal,
-                    TITLE,
-                    &format!("{e}\n\nNothing else was changed."),
+                    crate::i18n::tr(TITLE),
+                    &msg,
                     on_expose,
                 );
             }
@@ -3042,6 +3364,7 @@ impl EmbedWire {
 // ---------------------------------------------------------------------------
 
 pub fn run_gui(opts: RunOptions) -> i32 {
+    crate::i18n::reload();
     let sock_path = ipc::socket_path(units::APP, false);
     let _lock = if opts.embed.is_none()
         && !opts.standalone
@@ -3170,7 +3493,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                 eprintln!("{}: failed to create X11 window", units::APP);
                 return 1;
             };
-            window_geom::set_window_title(&conn, mwin.window, TITLE);
+            window_geom::set_window_title(&conn, mwin.window, crate::i18n::tr(TITLE));
             window_geom::set_wm_class(&conn, mwin.window, units::APP, "TaskScheduler");
             (
                 mwin.window,
@@ -3278,6 +3601,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
 
     let (user_auto, sys_auto) = model::autostart_dirs();
     let etc = model::etc_root();
+    let locale_path = nfua_common_rs::i18n::locale_file();
     let mut watch_paths = vec![
         model::unit_dir(),
         user_auto,
@@ -3285,9 +3609,11 @@ pub fn run_gui(opts: RunOptions) -> i32 {
         etc.join("crontab"),
         nfua_common_rs::theme::theme_file(),
         nfua_common_rs::theme::fonts_file(),
+        locale_path.clone(),
     ];
     watch_paths.extend(sys_auto);
     let mut fswatch = FileWatcher::new(&watch_paths).ok();
+    let mut cur_locale = crate::i18n::locale();
 
     let dbus_dirty = Arc::new(AtomicBool::new(false));
     let dbus_stop = Arc::new(AtomicBool::new(false));
@@ -3301,8 +3627,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
     );
     let mut watched_scan = app.scans;
 
-    let debounce_ms: u64 = env::var("NFUA_TASKSCHED_DEBOUNCE_MS")
-        .ok()
+    let debounce_ms: u64 = model::test_env_var("NFUA_TASKSCHED_DEBOUNCE_MS")
         .and_then(|s| s.parse().ok())
         .unwrap_or(400);
 
@@ -3332,6 +3657,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     app.select_task_by_id(&format!("user:{tname}"));
                 }
                 Err(e) => {
+                    let e_tr = crate::i18n::translate_error(&e);
                     dialogs::show_info_box(
                         &conn,
                         screen_num,
@@ -3339,8 +3665,8 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                         &mut text,
                         scale,
                         &pal,
-                        TITLE,
-                        &e,
+                        crate::i18n::tr(TITLE),
+                        &e_tr,
                         &mut on_expose,
                     );
                 }
@@ -3407,10 +3733,11 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     app.hover_pt = Some((mx, my));
                     match app.drag {
                         DragState::InspectorSplit => {
-                            app.inspector_w = (app.width - mx).clamp(
-                                theme_ts::px(270, scale),
-                                ((app.width * 46) / 100).max(theme_ts::px(270, scale)),
-                            );
+                            let body_bot = app.height - theme_ts::px(26, scale) - theme_ts::px(12, scale);
+                            let body_h = (app.height - theme_ts::px(98 + 26, scale)).max(120);
+                            let min_insp = theme_ts::px(160, scale);
+                            let max_insp = (body_h - theme_ts::px(150, scale)).max(min_insp);
+                            app.inspector_h = (body_bot - my).clamp(min_insp, max_insp);
                             dirty = true;
                         }
                         DragState::ListScroll { grab_off } => {
@@ -3427,7 +3754,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                         }
                         DragState::None => {
                             let ck = if hits.inspector_split.contains(mx, my) {
-                                CursorKind::ResizeEW
+                                CursorKind::ResizeNS
                             } else if hits.search_rect.contains(mx, my)
                                 && !hits.search_clear_btn.contains(mx, my)
                             {
@@ -4001,7 +4328,11 @@ pub fn run_gui(opts: RunOptions) -> i32 {
             let mut pending_create: Option<TaskSpec> = None;
             let mut pending_action: Option<String> = None;
             let mut pending_sets: Vec<(String, Value)> = Vec::new();
-            srv.poll_once(|line, _pid| {
+            let in_harness = model::test_harness_active();
+            srv.poll_once(|line, pid| {
+                let caller_ok = || {
+                    ipc_caller_allowed(Some(pid), &app.tools, std::path::Path::new("/proc"), in_harness)
+                };
                 if let Some(rest) = line.strip_prefix("DO ") {
                     if rest.trim() == "refresh" {
                         app.rescan();
@@ -4009,6 +4340,9 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                         return Some("OK".to_string());
                     }
                     return Some(format!("ERR unknown action {}", rest.trim()));
+                }
+                if line.starts_with("SET") && !caller_ok() {
+                    return Some("ERR read-only for automated sessions".to_string());
                 }
                 let cfg_snap = std::cell::RefCell::new(app.cfg.data.clone());
                 let st_snap = if line == "STATUS" {
@@ -4035,6 +4369,9 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     return Some("OK".to_string());
                 }
                 if let Some(q) = line.strip_prefix("SELECT\t") {
+                    if !caller_ok() {
+                        return Some("ERR read-only for automated sessions".to_string());
+                    }
                     window_geom::raise_and_activate(&conn, root, win);
                     if let Some(t) = app.snap.find_task(q).cloned() {
                         app.select_task_by_id(&t.id);
@@ -4044,6 +4381,9 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     return Some(format!("ERR no task matches {q}"));
                 }
                 if let Some(raw_json) = line.strip_prefix("CREATE\t") {
+                    if !caller_ok() {
+                        return Some("ERR read-only for automated sessions".to_string());
+                    }
                     window_geom::raise_and_activate(&conn, root, win);
                     match serde_json::from_str::<TaskSpec>(raw_json) {
                         Ok(sp) => {
@@ -4054,6 +4394,9 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     }
                 }
                 if let Some(ak) = line.strip_prefix("ACTION\t") {
+                    if !caller_ok() {
+                        return Some("ERR read-only for automated sessions".to_string());
+                    }
                     if app.allowed(ak, app.current_task()) {
                         pending_action = Some(ak.to_string());
                         return Some("OK".to_string());
@@ -4064,6 +4407,9 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     return Some("OK".to_string());
                 }
                 if line == "QUIT" {
+                    if !caller_ok() {
+                        return Some("ERR read-only for automated sessions".to_string());
+                    }
                     app.quit = true;
                     return Some("OK".to_string());
                 }
@@ -4073,6 +4419,11 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                 if k == "theme" {
                     if let Some(s_val) = v.as_str() {
                         app.set_theme(s_val);
+                        dirty = true;
+                    }
+                } else if k == "style" {
+                    if let Some(s_val) = v.as_str() {
+                        app.set_style(s_val);
                         dirty = true;
                     }
                 } else if k == "actions_pane" {
@@ -4148,11 +4499,11 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                             ew.send_line("TOOLBAR []");
                         } else if trimmed == "@TREE" || trimmed.starts_with("@TREE ") {
                             let tree = json!({
-                                "t": "Task Scheduler (Local)", "p": "0", "x": true, "on": true,
+                                "t": crate::i18n::folder_label("Task Scheduler (Local)"), "p": "0", "x": true, "on": true,
                                 "k": [{
-                                    "t": "Task Scheduler Library", "p": "0/0", "x": true, "on": true,
+                                    "t": crate::i18n::folder_label("Task Scheduler Library"), "p": "0/0", "x": true, "on": true,
                                     "k": model::FOLDERS[1..].iter().enumerate().map(|(i, f)| {
-                                        json!({"t": f, "p": format!("0/0/{i}"), "x": false, "on": true, "k": []})
+                                        json!({"t": crate::i18n::folder_label(f), "p": format!("0/0/{i}"), "x": false, "on": true, "k": []})
                                     }).collect::<Vec<_>>()
                                 }]
                             });
@@ -4210,9 +4561,21 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     text.set_mode(TextMode::from(app.theme_cache.snapshot().font_smoothing));
                     dirty = true;
                 }
+                if changed.iter().any(|p| p == &locale_path) {
+                    crate::i18n::reload();
+                    let next_locale = crate::i18n::locale();
+                    if next_locale != cur_locale {
+                        cur_locale = next_locale;
+                        if opts.embed.is_none() {
+                            window_geom::set_window_title(&conn, win, crate::i18n::tr(TITLE));
+                        }
+                        dirty = true;
+                    }
+                }
                 let non_theme = changed.iter().any(|p| {
                     p != &nfua_common_rs::theme::theme_file()
                         && p != &nfua_common_rs::theme::fonts_file()
+                        && p != &locale_path
                 });
                 if non_theme {
                     app.pending_rescan_at = Some(Instant::now() + Duration::from_millis(debounce_ms));
@@ -4353,9 +4716,25 @@ pub fn _touch_configure_aux() -> ConfigureWindowAux {
     ConfigureWindowAux::new()
 }
 
+fn ipc_caller_allowed(
+    pid: Option<u32>,
+    tools: &model::Tools,
+    proc_root: &std::path::Path,
+    in_harness: bool,
+) -> bool {
+    let Some(p) = pid.filter(|&p| p > 0) else {
+        return false;
+    };
+    if tools.has_standins() && in_harness {
+        return true;
+    }
+    model::agent_in_chain(Some(p as i32), proc_root).is_none()
+}
+
 #[cfg(test)]
 mod qa_tests {
     use super::*;
+    use std::fs;
 
     fn row(op: &str, id: u32, corr: &str) -> HistoryRow {
         HistoryRow {
@@ -4454,5 +4833,248 @@ mod qa_tests {
         assert_eq!(scroll_to_show(50, 0, pad, card, stride, view), 0);
         // Tiny view never goes negative.
         assert!(scroll_to_show(0, 0, pad, card, stride, 1) >= 0);
+    }
+
+    #[test]
+    fn nfua5_card_table_status_pills_and_bottom_details_render_dark_and_light() {
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let opts = RunOptions {
+            select: None,
+            create: None,
+            embed: None,
+            standalone: true,
+            theme_override: None,
+            shot_path: None,
+            shot_create_path: None,
+        };
+        let mut app = AppState::new(&opts, 2.0, 2400, 1500);
+        let mk_task = |id: &str, name: &str, enabled: bool, running: bool| Task {
+            id: id.into(),
+            name: name.into(),
+            folder: String::new(),
+            kind: "timer".into(),
+            scope: "user".into(),
+            status: if running {
+                "Running".into()
+            } else if enabled {
+                "Ready".into()
+            } else {
+                "Disabled".into()
+            },
+            enabled,
+            running,
+            triggers: vec![("Daily at 03:00".into(), "OnCalendar=*-*-* 03:00:00".into())],
+            actions: vec![units::ActionSpec {
+                program: "/usr/bin/true".into(),
+                arguments: "demo".into(),
+                start_in: String::new(),
+            }],
+            next_run: None,
+            last_run: None,
+            last_result: model::HRESULT_OK.into(),
+            last_code: Some(0),
+            author: "tester".into(),
+            created: None,
+            description: "Demo task".into(),
+            unit: format!("{id}.timer"),
+            service: format!("{id}.service"),
+            fragment: String::new(),
+            paths: vec![],
+            ops: ["run", "enable", "disable", "edit", "delete"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            owned: true,
+            spec: None,
+            admin: false,
+            note: String::new(),
+            raw: String::new(),
+            settings: units::TaskSettings::default(),
+            has_settings: true,
+            cron: None,
+            exec_count: 1,
+        };
+        app.snap.tasks = vec![
+            mk_task("nfua-task-ready", "Ready Task", true, false),
+            mk_task("nfua-task-running", "Running Task", true, true),
+            mk_task("nfua-task-disabled", "Disabled Task", false, false),
+        ];
+        app.selected_task_id = Some("nfua-task-ready".into());
+
+        for mode in ["dark", "light"] {
+            app.theme_override = Some(mode.into());
+            for style in ["modern", "classic"] {
+                app.cfg.data.insert("style".into(), json!(style));
+                let pal = app.palette();
+                assert_eq!(pal.rounded, style == "modern");
+                let mut surf = ShmSurface::new_offscreen(2400, 1500);
+                let hits = render_window(&mut surf, &mut text, &app);
+                assert_eq!(hits.task_cards.len(), 3);
+                assert!(hits.inspector_rect.y > hits.list_rect.y + hits.list_rect.h);
+                assert!(hits.inspector_rect.h > 200);
+                assert!(!hits.inspector_actions.is_empty());
+                assert!(hits.filter_chips.len() >= 5);
+            }
+        }
+    }
+
+    #[test]
+    fn ukrainian_render_has_distinct_non_overlapping_layout() {
+        const CHILD_ENV: &str = "NFUA_TASKSCHED_UK_RENDER_CHILD";
+        if env::var_os(CHILD_ENV).is_some() {
+            let mut text = TextEngine::new(None).expect("TextEngine init");
+            let opts = RunOptions {
+                select: None,
+                create: None,
+                embed: None,
+                standalone: true,
+                theme_override: Some("dark".into()),
+                shot_path: None,
+                shot_create_path: None,
+            };
+            let mut app = AppState::new(&opts, 2.0, 2120, 1300);
+            app.snap.tasks = vec![Task {
+                id: "user:demo".into(),
+                name: "Demo Task".into(),
+                folder: String::new(),
+                kind: "timer".into(),
+                scope: "user".into(),
+                status: "Running".into(),
+                enabled: true,
+                running: true,
+                triggers: vec![("At 3:00 AM every day".into(), "OnCalendar=*-*-* 03:00:00".into())],
+                actions: vec![units::ActionSpec {
+                    program: "/usr/bin/true".into(),
+                    arguments: String::new(),
+                    start_in: String::new(),
+                }],
+                next_run: None,
+                last_run: None,
+                last_result: model::HRESULT_OK.into(),
+                last_code: Some(0),
+                author: "tester".into(),
+                created: None,
+                description: "Note".into(),
+                unit: "nfua-task-demo.timer".into(),
+                service: "nfua-task-demo.service".into(),
+                fragment: String::new(),
+                paths: vec![],
+                ops: ["run", "end", "enable", "disable", "edit", "export", "revert", "autoruns", "delete"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                owned: true,
+                spec: None,
+                admin: false,
+                note: String::new(),
+                raw: String::new(),
+                settings: units::TaskSettings::default(),
+                has_settings: true,
+                cron: None,
+                exec_count: 1,
+            }];
+            app.selected_task_id = Some("user:demo".into());
+
+            let _ = nfua_common_rs::i18n::set_active_locale("en");
+            let mut surf_en = ShmSurface::new_offscreen(2120, 1300);
+            let _ = render_window(&mut surf_en, &mut text, &app);
+
+            let _ = nfua_common_rs::i18n::set_active_locale("uk");
+            for &(w, h) in &[(1280u32, 840u32), (2120u32, 1300u32)] {
+                app.width = w as i32;
+                app.height = h as i32;
+                let mut surf_uk = ShmSurface::new_offscreen(w, h);
+                let hits = render_window(&mut surf_uk, &mut text, &app);
+                if (w, h) == (2120, 1300) {
+                    assert_ne!(surf_en.pixels(), surf_uk.pixels());
+                }
+                let row1_rects: Vec<Rect> = hits
+                    .status_pills
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .chain([hits.new_task_btn, hits.refresh_btn, hits.inspector_btn, hits.more_btn])
+                    .collect();
+                for i in 0..row1_rects.len() {
+                    for j in (i + 1)..row1_rects.len() {
+                        let (a, b) = (row1_rects[i], row1_rects[j]);
+                        assert!(
+                            !(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h),
+                            "uk row1 overlap at {w}x{h}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+                let row2_rects: Vec<Rect> = hits
+                    .filter_chips
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .chain([hits.search_rect])
+                    .collect();
+                for i in 0..row2_rects.len() {
+                    for j in (i + 1)..row2_rects.len() {
+                        let (a, b) = (row2_rects[i], row2_rects[j]);
+                        assert!(
+                            !(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h),
+                            "uk row2 overlap at {w}x{h}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+                let insp_rects: Vec<Rect> = hits.inspector_actions.iter().map(|(_, r, _)| *r).collect();
+                for i in 0..insp_rects.len() {
+                    for j in (i + 1)..insp_rects.len() {
+                        let (a, b) = (insp_rects[i], insp_rects[j]);
+                        assert!(
+                            !(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h),
+                            "uk insp action overlap at {w}x{h}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "ui::qa_tests::ukrainian_render_has_distinct_non_overlapping_layout",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "uk child render failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn ipc_caller_gate_blocks_agent_peers_on_real_desktop() {
+        let tmp = std::env::temp_dir().join(format!("nfua-ts-ipc-peer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let p_agent = tmp.join("42");
+        fs::create_dir_all(&p_agent).unwrap();
+        fs::write(p_agent.join("environ"), b"PATH=/usr/bin\0CLAUDECODE=1\0").unwrap();
+        fs::write(p_agent.join("comm"), "agent\n").unwrap();
+        fs::write(p_agent.join("stat"), "42 (agent) S 1 42 42 0 -1\n").unwrap();
+
+        let p_user = tmp.join("43");
+        fs::create_dir_all(&p_user).unwrap();
+        fs::write(p_user.join("environ"), b"PATH=/usr/bin\0HOME=/home/u\0").unwrap();
+        fs::write(p_user.join("comm"), "bash\n").unwrap();
+        fs::write(p_user.join("stat"), "43 (bash) S 1 43 43 0 -1\n").unwrap();
+
+        let real_tools = model::Tools { bin: String::new() };
+        assert!(!ipc_caller_allowed(None, &real_tools, &tmp, false));
+        assert!(!ipc_caller_allowed(Some(0), &real_tools, &tmp, false));
+        assert!(!ipc_caller_allowed(Some(42), &real_tools, &tmp, false));
+        assert!(!ipc_caller_allowed(Some(42), &real_tools, &tmp, true));
+        assert!(ipc_caller_allowed(Some(43), &real_tools, &tmp, false));
+
+        let fake_tools = model::Tools { bin: "/tmp/standin".into() };
+        assert!(ipc_caller_allowed(Some(42), &fake_tools, &tmp, true));
+        assert!(!ipc_caller_allowed(Some(42), &fake_tools, &tmp, false));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

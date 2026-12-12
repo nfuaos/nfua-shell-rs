@@ -45,8 +45,9 @@ impl HiddenXvfb {
         fs::create_dir_all(cfg.join("snip")).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&runtime).unwrap();
-        fs::create_dir_all(&shots).unwrap();
+        // Private, so the app never falls back to the shared runtime dir.
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&shots).unwrap();
         fs::write(
             cfg.join("nfua/shell/theme.json"),
             r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,

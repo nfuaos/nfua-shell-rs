@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect,
     ModernTokens,
@@ -88,7 +89,7 @@ impl UiPalette {
                 field: tok.canvas,
                 term_bg: DARK_TERM_BG,
                 ghost: (108, 118, 134),
-                sb_track: (0x18, 0x1c, 0x24),
+                sb_track: tok.sidebar,
                 sb_thumb: tok.border_strong,
                 sb_thumb_hover: tok.muted,
                 search_hit_bg: (0x5c, 0x4b, 0x12),
@@ -138,6 +139,9 @@ pub enum SplitDir {
     Horizontal, // side-by-side (left | right)
     Vertical,   // stacked (top / bottom)
 }
+
+/// Pane id paired with its `(x, y, w, h)` pixel rectangle.
+pub type PaneRect = (u64, (i32, i32, i32, i32));
 
 pub enum SplitNode {
     Leaf(u64), // pane id
@@ -206,11 +210,12 @@ impl SplitNode {
         }
     }
 
+    /// Pane id and pixel rectangle `(x, y, w, h)`.
     pub fn compute_rects(
         &self,
         rect: (i32, i32, i32, i32),
         div_px: i32,
-        out: &mut Vec<(u64, (i32, i32, i32, i32))>,
+        out: &mut Vec<PaneRect>,
         dividers: &mut Vec<(i32, i32, i32, i32)>,
     ) {
         let (x, y, w, h) = rect;
@@ -535,9 +540,9 @@ pub fn render_terminal(
 
     // Measure right-side pill action cluster from right to left so tabs never collide
     let mode_lbl = if st.easy_mode {
-        "Mode: Easy"
+        i18n::tr("Mode: Easy")
     } else {
-        "Mode: Standard"
+        i18n::tr("Mode: Standard")
     };
     let mode_role = if st.easy_mode {
         FontRole::UiBold
@@ -545,10 +550,15 @@ pub fn render_terminal(
         FontRole::UiRegular
     };
     let mode_w = text.measure_width(mode_lbl, UI_FONT_PX, scale, mode_role) + s(20);
-    let theme_lbl = if pal.dark { "White" } else { "Dark" };
+    let theme_lbl = if pal.dark {
+        i18n::tr("White")
+    } else {
+        i18n::tr("Dark")
+    };
     let theme_w =
         s(24) + text.measure_width(theme_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(12);
-    let find_w = s(22) + text.measure_width("Find", UI_FONT_PX, scale, FontRole::UiRegular) + s(10);
+    let find_lbl = i18n::tr("Find");
+    let find_w = s(22) + text.measure_width(find_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(10);
 
     let cheat_x = pw - s(8) - sq_w;
     let theme_x = cheat_x - gap - theme_w;
@@ -588,10 +598,6 @@ pub fn render_terminal(
             let act_bg = if pal.dark { tok.card2 } else { tok.card };
             fill_rounded_rect(surf, tx, tab_y, tw, tab_h, r_tab, act_bg);
             stroke_rounded_rect(surf, tx, tab_y, tw, tab_h, r_tab, bw, tok.border_strong);
-            if pal.dark && tw > r_tab * 2 + 4 {
-                let spec = mix_rgb(act_bg, (255, 255, 255), 0.10);
-                surf.fill_rect(tx + r_tab, tab_y + bw, tw - r_tab * 2, bw, spec);
-            }
             let bar_inset = r_tab.max(s(8));
             let bar_w = (tw - bar_inset * 2).max(s(12)).min(tw - bw * 2);
             let bar_x = tx + (tw - bar_w) / 2;
@@ -769,7 +775,7 @@ pub fn render_terminal(
         find_x + s(23),
         btn_y + (btn_h - ui_lh) / 2 + ui_asc,
         find_x + find_w - s(4),
-        "Find",
+        find_lbl,
         UI_FONT_PX,
         scale,
         if st.search_open { FontRole::UiBold } else { FontRole::UiRegular },
@@ -788,7 +794,7 @@ pub fn render_terminal(
         };
         fill_rounded_rect(surf, mode_x, btn_y, mode_w, btn_h, r_m, fill);
         stroke_rounded_rect(surf, mode_x, btn_y, mode_w, btn_h, r_m, bw, tok.accent);
-        tok.accent_ink
+        theme::contrast_ink(fill)
     } else {
         draw_pill_btn(surf, mode_x, btn_y, mode_w, btn_h, false, mode_hov, tok, bw, scale);
         tok.text
@@ -856,11 +862,11 @@ pub fn render_terminal(
         surf.fill_rect(0, cur_y, pw, hh, tok.card);
         surf.fill_rect(0, cur_y + hh - line_h, pw, line_h, tok.border);
         let h_btns: [(&str, &str); 5] = [
-            ("new_tab", "New Tab"),
-            ("split_h", "Split"),
-            ("find", "Find"),
-            ("clear", "Clear"),
-            ("cheatsheet", "Cheat Sheet"),
+            ("new_tab", i18n::tr("New Tab")),
+            ("split_h", i18n::tr("Split")),
+            ("find", i18n::tr("Find")),
+            ("clear", i18n::tr("Clear")),
+            ("cheatsheet", i18n::tr("Cheat Sheet")),
         ];
         let mut hx = s(8);
         let hbh = s(24);
@@ -884,7 +890,7 @@ pub fn render_terminal(
             hits.push(HitRect { id: hid.into(), x: hx, y: hby, w: hbw, h: hbh });
             hx += hbw + s(6);
         }
-        let hint = "Easy Mode: Ctrl+C copy/interrupt · Ctrl+V paste · Click prompt to move cursor";
+        let hint = i18n::tr("Easy Mode: Ctrl+C copy/interrupt · Ctrl+V paste · Click prompt to move cursor");
         let hw = text.measure_width(hint, UI_SMALL_PX, scale, FontRole::UiRegular);
         if hx + hw + s(12) < pw {
             surf.draw_text(
@@ -1366,7 +1372,9 @@ fn render_search_overlay(
         + gap
         + btn_sz * 3
         + gap * 3;
-    let fld_w = s(220).min((max_card_w - controls_w).max(s(96)));
+    let ph_txt = i18n::tr("Search scrollback...");
+    let ph_need = text.measure_width(ph_txt, UI_FONT_PX, scale, FontRole::UiRegular) + s(40);
+    let fld_w = ph_need.max(s(220)).min((max_card_w - controls_w).max(s(96)));
     let card_w = (fld_w + controls_w).min(max_card_w);
     let card_x = (pw - sb_w - s(12) - card_w).max(s(8));
     let card_y = top_y + s(8);
@@ -1404,7 +1412,7 @@ fn render_search_overlay(
     );
     let q_x = sx + s(24);
     let q_text = if st.search_query.is_empty() {
-        "Search scrollback..."
+        ph_txt
     } else {
         st.search_query
     };
@@ -1583,19 +1591,39 @@ fn render_cheatsheet_overlay(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let tok = &pal.tok;
     let sb_w = s(SCROLLBAR_W);
-    let cw = s(386).min((pw - sb_w - s(24)).max(s(220)));
     let rows: [(&str, &str, &str); 10] = [
-        ("cls", "clear", "Clear terminal screen"),
-        ("dir", "ls -la", "List files with details"),
-        ("ipconfig", "ip a", "Show network interfaces"),
-        ("copy / move", "cp / mv", "Copy or move files"),
-        ("del", "rm -r", "Delete files or folders"),
-        ("findstr", "grep -rn", "Search inside files"),
-        ("tasklist", "ps aux", "List running processes"),
-        ("Ctrl+C", "Copy / ^C", "Easy: Copy selection or SIGINT"),
-        ("Ctrl+V / ^A", "Paste / All", "Easy: Paste / Select all"),
-        ("Ctrl+Z", "Undo", "Easy: Undo line edit at prompt"),
+        ("cls", "clear", i18n::tr("Clear terminal screen")),
+        ("dir", "ls -la", i18n::tr("List files with details")),
+        ("ipconfig", "ip a", i18n::tr("Show network interfaces")),
+        (i18n::tr("copy / move"), "cp / mv", i18n::tr("Copy or move files")),
+        ("del", "rm -r", i18n::tr("Delete files or folders")),
+        ("findstr", "grep -rn", i18n::tr("Search inside files")),
+        ("tasklist", "ps aux", i18n::tr("List running processes")),
+        ("Ctrl+C", i18n::tr("Copy / ^C"), i18n::tr("Easy: Copy selection or SIGINT")),
+        (i18n::tr("Ctrl+V / ^A"), i18n::tr("Paste / All"), i18n::tr("Easy: Paste / Select all")),
+        ("Ctrl+Z", i18n::tr("Undo"), i18n::tr("Easy: Undo line edit at prompt")),
     ];
+    let title_txt = i18n::tr("Command Cheat Sheet & Easy Mode");
+    let c1_max = rows
+        .iter()
+        .map(|(l, _, _)| text.measure_width(l, UI_SMALL_PX, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0)
+        .max(s(84));
+    let c2_max = rows
+        .iter()
+        .map(|(_, m, _)| text.measure_width(m, UI_SMALL_PX, scale, FontRole::Mono))
+        .max()
+        .unwrap_or(0)
+        .max(s(74));
+    let c3_max = rows
+        .iter()
+        .map(|(_, _, d)| text.measure_width(d, UI_SMALL_PX, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let hdr_w = text.measure_width(title_txt, UI_FONT_PX, scale, FontRole::UiBold) + s(38);
+    let need_cw = (s(14) + c1_max + s(10) + c2_max + s(10) + c3_max + s(16)).max(hdr_w);
+    let cw = need_cw.max(s(386)).min((pw - sb_w - s(24)).max(s(220)));
     let row_h = s(24);
     let hdr_h = s(34);
     let ch = hdr_h + (rows.len() as i32) * row_h + s(18);
@@ -1638,7 +1666,7 @@ fn render_cheatsheet_overlay(
         cx + s(21),
         cy + (hdr_h - ulh) / 2 + ua,
         cx + cw - s(12),
-        "Command Cheat Sheet & Easy Mode",
+        title_txt,
         UI_FONT_PX,
         scale,
         FontRole::UiBold,
@@ -1647,40 +1675,47 @@ fn render_cheatsheet_overlay(
 
     let (sa, _, slh) = text.line_metrics(UI_SMALL_PX, scale, FontRole::UiRegular);
     let r_row = ModernTokens::radius_px(6, cw - s(16), row_h, scale);
+    let c1_x = cx + s(14);
+    let c2_x = (c1_x + c1_max + s(10)).min(cx + cw / 2);
+    let c3_x = (c2_x + c2_max + s(10)).min(cx + (cw * 65) / 100);
+    let c3_avail = (cx + cw - s(12) - c3_x).max(s(40));
     for (i, (left, mid, desc)) in rows.iter().enumerate() {
         let ry = cy + hdr_h + s(8) + (i as i32) * row_h;
         if i % 2 == 1 {
             fill_rounded_rect(surf, cx + s(8), ry, cw - s(16), row_h, r_row, tok.card2);
         }
         let ty = ry + (row_h - slh) / 2 + sa;
+        let l_shown = text.elide_right(left, (c2_x - c1_x - s(6)).max(s(24)), UI_SMALL_PX, scale, FontRole::UiBold);
         surf.draw_text(
             text,
-            cx + s(14),
+            c1_x,
             ty,
-            cx + s(106),
-            left,
+            c2_x - s(4),
+            &l_shown,
             UI_SMALL_PX,
             scale,
             FontRole::UiBold,
             tok.accent,
         );
+        let m_shown = text.elide_right(mid, (c3_x - c2_x - s(6)).max(s(24)), UI_SMALL_PX, scale, FontRole::Mono);
         surf.draw_text(
             text,
-            cx + s(110),
+            c2_x,
             ty,
-            cx + s(192),
-            mid,
+            c3_x - s(4),
+            &m_shown,
             UI_SMALL_PX,
             scale,
             FontRole::Mono,
             tok.text,
         );
+        let d_shown = text.elide_right(desc, c3_avail, UI_SMALL_PX, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
-            cx + s(196),
+            c3_x,
             ty,
             cx + cw - s(12),
-            desc,
+            &d_shown,
             UI_SMALL_PX,
             scale,
             FontRole::UiRegular,
@@ -1957,7 +1992,9 @@ fn render_suggestion_popup(
     if rows == 0 {
         return;
     }
-    let card_w = s(360).min((pw - s(24)).max(s(180)));
+    let foot_txt = i18n::tr("Up/Down select · Tab accept · Esc dismiss");
+    let foot_need = text.measure_width(foot_txt, UI_SMALL_PX, scale, FontRole::UiRegular) + pad * 2 + s(16);
+    let card_w = foot_need.max(s(360)).min((pw - s(24)).max(s(180)));
     let card_h = (rows as i32) * row_h + pad * 2 + s(18);
     let card_x = cur_x.clamp(s(8), (pw - card_w - s(8)).max(s(8)));
     let below_y = cur_y + st.cell_h + s(4);
@@ -2022,7 +2059,7 @@ fn render_suggestion_popup(
         card_x + pad + s(6),
         foot_y + ua,
         card_x + card_w - pad,
-        "Up/Down select · Tab accept · Esc dismiss",
+        foot_txt,
         UI_SMALL_PX,
         scale,
         FontRole::UiRegular,
@@ -2086,7 +2123,33 @@ fn render_term_modal(
     match st.modal {
         TermModal::None => {}
         TermModal::SafePaste(check) => {
-            let mw = s(490).min(pw - s(32));
+            let cancel_lbl = i18n::tr("Cancel");
+            let strip_lbl = i18n::tr("Without Enter");
+            let raw_lbl = i18n::tr("Paste Anyway");
+            let w_cancel = (text.measure_width(cancel_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(24)).max(s(82));
+            let w_strip = (text.measure_width(strip_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(24)).max(s(116));
+            let w_raw = (text.measure_width(raw_lbl, UI_FONT_PX, scale, FontRole::UiBold) + s(24)).max(s(116));
+
+            let title = if check.line_count > 1 {
+                let base = i18n::tr("Confirm Risky Paste");
+                if base == "Confirm Risky Paste" {
+                    format!("Confirm Multi-Line / Risky Paste ({} lines)", check.line_count)
+                } else {
+                    format!("{base} ({})", check.line_count)
+                }
+            } else {
+                i18n::tr("Confirm Risky Paste").to_string()
+            };
+            let title_need = text.measure_width(&title, UI_FONT_PX, scale, FontRole::UiBold) + s(36);
+            let reason_need = check
+                .reasons
+                .iter()
+                .take(3)
+                .map(|r| text.measure_width(&format!("• {r}"), UI_SMALL_PX, scale, FontRole::UiRegular) + s(36))
+                .max()
+                .unwrap_or(0);
+            let btns_need = s(36) + w_cancel + w_strip + w_raw + s(16);
+            let mw = title_need.max(reason_need).max(btns_need).max(s(490)).min(pw - s(24));
             let mh = s(310).min(ph - s(32));
             let mx = (pw - mw) / 2;
             let my = (ph - mh) / 2;
@@ -2094,11 +2157,6 @@ fn render_term_modal(
             draw_card(surf, mx, my, mw, mh, scale, tok);
             stroke_rounded_rect(surf, mx, my, mw, mh, r_card, bw, tok.border_strong);
 
-            let title = if check.line_count > 1 {
-                format!("Confirm Multi-Line / Risky Paste ({} lines)", check.line_count)
-            } else {
-                "Confirm Risky Paste".to_string()
-            };
             surf.draw_text(
                 text,
                 mx + s(18),
@@ -2112,12 +2170,13 @@ fn render_term_modal(
             );
             let mut y = my + s(46);
             for r in check.reasons.iter().take(3) {
+                let line = text.elide_right(&format!("• {r}"), mw - s(36), UI_SMALL_PX, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     mx + s(18),
                     y + sm_asc,
                     mx + mw - s(18),
-                    &format!("• {r}"),
+                    &line,
                     UI_SMALL_PX,
                     scale,
                     FontRole::UiRegular,
@@ -2151,12 +2210,35 @@ fn render_term_modal(
 
             let by = my + mh - s(44);
             let bh = s(28);
-            draw_btn(surf, text, overlay_hits, "modal:cancel", "Cancel", mx + mw - s(18) - s(82), by, s(82), bh, false);
-            draw_btn(surf, text, overlay_hits, "modal:paste_strip", "Without Enter", mx + mw - s(18) - s(82) - s(8) - s(116), by, s(116), bh, false);
-            draw_btn(surf, text, overlay_hits, "modal:paste_raw", "Paste Anyway", mx + mw - s(18) - s(82) - s(8) - s(116) - s(8) - s(116), by, s(116), bh, true);
+            let x_cancel = mx + mw - s(18) - w_cancel;
+            let x_strip = x_cancel - s(8) - w_strip;
+            let x_raw = x_strip - s(8) - w_raw;
+            draw_btn(surf, text, overlay_hits, "modal:cancel", cancel_lbl, x_cancel, by, w_cancel, bh, false);
+            draw_btn(surf, text, overlay_hits, "modal:paste_strip", strip_lbl, x_strip, by, w_strip, bh, false);
+            draw_btn(surf, text, overlay_hits, "modal:paste_raw", raw_lbl, x_raw, by, w_raw, bh, true);
         }
         TermModal::ConfirmClose { target, proc_name } => {
-            let mw = s(430).min(pw - s(32));
+            let title = match target {
+                CloseTarget::Tab(_) => i18n::tr("Close Running Tab?"),
+                CloseTarget::Window => i18n::tr("Close Terminal Window?"),
+            };
+            let msg = if i18n::tr("still running") == "still running" {
+                format!("A process ({proc_name}) is still running in this terminal.")
+            } else {
+                format!("{} ({proc_name}) — {}", i18n::tr("Process"), i18n::tr("still running"))
+            };
+            let sub = i18n::tr("Closing will terminate the running command.");
+            let cancel_lbl = i18n::tr("Cancel");
+            let confirm_lbl = i18n::tr("Close Anyway");
+            let w_cancel = (text.measure_width(cancel_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(24)).max(s(84));
+            let w_confirm = (text.measure_width(confirm_lbl, UI_FONT_PX, scale, FontRole::UiBold) + s(24)).max(s(118));
+
+            let need_mw = s(36)
+                + text.measure_width(title, UI_FONT_PX, scale, FontRole::UiBold)
+                    .max(text.measure_width(&msg, UI_FONT_PX, scale, FontRole::UiRegular))
+                    .max(text.measure_width(sub, UI_SMALL_PX, scale, FontRole::UiRegular))
+                    .max(w_cancel + s(8) + w_confirm);
+            let mw = need_mw.max(s(430)).min(pw - s(24));
             let mh = s(172).min(ph - s(32));
             let mx = (pw - mw) / 2;
             let my = (ph - mh) / 2;
@@ -2164,22 +2246,77 @@ fn render_term_modal(
             draw_card(surf, mx, my, mw, mh, scale, tok);
             stroke_rounded_rect(surf, mx, my, mw, mh, r_card, bw, tok.border_strong);
 
-            let title = match target {
-                CloseTarget::Tab(_) => "Close Running Tab?",
-                CloseTarget::Window => "Close Terminal Window?",
-            };
             surf.draw_text(text, mx + s(18), my + s(18) + ub_asc, mx + mw - s(18), title, UI_FONT_PX, scale, FontRole::UiBold, tok.text);
-            let msg = format!("A process ({proc_name}) is still running in this terminal.");
-            surf.draw_text(text, mx + s(18), my + s(54) + ui_asc, mx + mw - s(18), &msg, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
-            surf.draw_text(text, mx + s(18), my + s(80) + sm_asc, mx + mw - s(18), "Closing will terminate the running command.", UI_SMALL_PX, scale, FontRole::UiRegular, tok.muted);
+            let msg_elided = text.elide_right(&msg, mw - s(36), UI_FONT_PX, scale, FontRole::UiRegular);
+            surf.draw_text(text, mx + s(18), my + s(54) + ui_asc, mx + mw - s(18), &msg_elided, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
+            let sub_elided = text.elide_right(sub, mw - s(36), UI_SMALL_PX, scale, FontRole::UiRegular);
+            surf.draw_text(text, mx + s(18), my + s(80) + sm_asc, mx + mw - s(18), &sub_elided, UI_SMALL_PX, scale, FontRole::UiRegular, tok.muted);
 
             let by = my + mh - s(44);
             let bh = s(28);
-            draw_btn(surf, text, overlay_hits, "modal:cancel", "Cancel", mx + mw - s(18) - s(84), by, s(84), bh, false);
-            draw_btn(surf, text, overlay_hits, "modal:close_confirm", "Close Anyway", mx + mw - s(18) - s(84) - s(8) - s(118), by, s(118), bh, true);
+            let x_cancel = mx + mw - s(18) - w_cancel;
+            let x_confirm = x_cancel - s(8) - w_confirm;
+            draw_btn(surf, text, overlay_hits, "modal:cancel", cancel_lbl, x_cancel, by, w_cancel, bh, false);
+            draw_btn(surf, text, overlay_hits, "modal:close_confirm", confirm_lbl, x_confirm, by, w_confirm, bh, true);
         }
         TermModal::Preferences => {
-            let mw = s(460).min(pw - s(32));
+            let p = st.prefs;
+            let title_lbl = i18n::tr("Terminal Preferences");
+            let font_lbl = if i18n::tr("Font size") == "Font size" {
+                format!("Font size ({:.0} pt):", p.font_size)
+            } else {
+                format!("{} ({:.0} {}):", i18n::tr("Font size"), p.font_size, i18n::tr("pt"))
+            };
+            let sb_lbl = i18n::tr("Scrollback lines:");
+            let cur_lbl = i18n::tr("Cursor shape:");
+            let mode_lbl = i18n::tr("Input mode:");
+            let reset_lbl = i18n::tr("Reset");
+            let close_lbl = i18n::tr("Close");
+            let sb_val = if i18n::tr("Scrollback lines:") == "Scrollback lines:" {
+                format!("{} lines  v", p.scrollback_lines)
+            } else {
+                format!("{}  v", p.scrollback_lines)
+            };
+            let cur_val = format!("{}  v", p.cursor_shape);
+            let mode_val = if p.easy_mode {
+                i18n::tr("Easy / Notepad")
+            } else {
+                i18n::tr("Standard POSIX")
+            };
+            let toggles = [
+                ("pref:bell", i18n::tr("Audible bell on BEL (0x07)"), p.audible_bell),
+                ("pref:safe_paste", i18n::tr("Warn before risky / multi-line paste (Easy mode)"), p.safe_paste_warn),
+                ("pref:confirm_close", i18n::tr("Confirm closing tab/window with running command"), p.confirm_close_running),
+                ("pref:suggestions", i18n::tr("Command suggestions & popup completion"), p.suggestions),
+            ];
+
+            let label_col_w = [&font_lbl, sb_lbl, cur_lbl, mode_lbl]
+                .iter()
+                .map(|l| text.measure_width(l, UI_FONT_PX, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0)
+                .max(s(178));
+            let w_reset = (text.measure_width(reset_lbl, UI_FONT_PX, scale, FontRole::UiRegular) + s(20)).max(s(66));
+            let ctrl_row0_w = s(34) + s(6) + s(34) + s(6) + w_reset;
+            let ctrl_val_w = [&sb_val, &cur_val, &mode_val.to_string()]
+                .iter()
+                .map(|v| text.measure_width(v, UI_FONT_PX, scale, FontRole::UiRegular) + s(24))
+                .max()
+                .unwrap_or(0)
+                .max(ctrl_row0_w)
+                .max(s(156));
+            let toggle_max_w = toggles
+                .iter()
+                .map(|(_, l, _)| text.measure_width(&format!("[x]  {l}"), UI_FONT_PX, scale, FontRole::UiRegular) + s(24))
+                .max()
+                .unwrap_or(0);
+            let w_close = (text.measure_width(close_lbl, UI_FONT_PX, scale, FontRole::UiBold) + s(24)).max(s(84));
+            let need_mw = (s(36) + label_col_w + s(14) + ctrl_val_w)
+                .max(s(36) + toggle_max_w)
+                .max(text.measure_width(title_lbl, UI_FONT_PX, scale, FontRole::UiBold) + s(36))
+                .max(w_close + s(36));
+
+            let mw = need_mw.max(s(460)).min(pw - s(24));
             let mh = s(376).min(ph - s(32));
             let mx = (pw - mw) / 2;
             let my = (ph - mh) / 2;
@@ -2187,56 +2324,68 @@ fn render_term_modal(
             draw_card(surf, mx, my, mw, mh, scale, tok);
             stroke_rounded_rect(surf, mx, my, mw, mh, r_card, bw, tok.border_strong);
 
-            surf.draw_text(text, mx + s(18), my + s(16) + ub_asc, mx + mw - s(18), "Terminal Preferences", UI_FONT_PX, scale, FontRole::UiBold, tok.text);
+            surf.draw_text(text, mx + s(18), my + s(16) + ub_asc, mx + mw - s(18), title_lbl, UI_FONT_PX, scale, FontRole::UiBold, tok.text);
             surf.fill_rect(mx + s(12), my + s(42), mw - s(24), bw, tok.border);
 
-            let p = st.prefs;
             let mut y = my + s(54);
             let rh = s(28);
             let step = s(34);
             let lx = mx + s(18);
-            let rx = mx + s(210);
+            let rx = (lx + label_col_w + s(14)).min(mx + mw - s(18) - ctrl_val_w.min(mw - s(180)));
+            let rbtn_w = (mx + mw - s(18) - rx).min(ctrl_val_w).max(s(120));
 
             // Font size
-            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx, &format!("Font size ({:.0} pt):", p.font_size), UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
+            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx - s(6), &font_lbl, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
             draw_btn(surf, text, overlay_hits, "pref:font_dec", "-", rx, y, s(34), rh, false);
             draw_btn(surf, text, overlay_hits, "pref:font_inc", "+", rx + s(40), y, s(34), rh, false);
-            draw_btn(surf, text, overlay_hits, "pref:font_reset", "Reset", rx + s(80), y, s(66), rh, false);
+            draw_btn(surf, text, overlay_hits, "pref:font_reset", reset_lbl, rx + s(80), y, (rbtn_w - s(80)).max(w_reset), rh, false);
             y += step;
 
             // Scrollback
-            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx, "Scrollback lines:", UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
-            draw_btn(surf, text, overlay_hits, "pref:scrollback", &format!("{} lines  v", p.scrollback_lines), rx, y, s(156), rh, false);
+            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx - s(6), sb_lbl, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
+            draw_btn(surf, text, overlay_hits, "pref:scrollback", &sb_val, rx, y, rbtn_w, rh, false);
             y += step;
 
             // Cursor shape
-            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx, "Cursor shape:", UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
-            draw_btn(surf, text, overlay_hits, "pref:cursor", &format!("{}  v", p.cursor_shape), rx, y, s(156), rh, false);
+            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx - s(6), cur_lbl, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
+            draw_btn(surf, text, overlay_hits, "pref:cursor", &cur_val, rx, y, rbtn_w, rh, false);
             y += step;
 
             // Mode
-            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx, "Input mode:", UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
-            draw_btn(surf, text, overlay_hits, "pref:mode", if p.easy_mode { "Easy / Notepad" } else { "Standard POSIX" }, rx, y, s(156), rh, false);
+            surf.draw_text(text, lx, y + (rh - ui_lh) / 2 + ui_asc, rx - s(6), mode_lbl, UI_FONT_PX, scale, FontRole::UiRegular, tok.text);
+            draw_btn(surf, text, overlay_hits, "pref:mode", mode_val, rx, y, rbtn_w, rh, false);
             y += step + s(4);
 
             // Boolean toggles
-            let toggles = [
-                ("pref:bell", "Audible bell on BEL (0x07)", p.audible_bell),
-                ("pref:safe_paste", "Warn before risky / multi-line paste (Easy mode)", p.safe_paste_warn),
-                ("pref:confirm_close", "Confirm closing tab/window with running command", p.confirm_close_running),
-                ("pref:suggestions", "Command suggestions & popup completion", p.suggestions),
-            ];
             for (id, label, on) in toggles {
-                let txt = format!("{}  {label}", if on { "[x]" } else { "[ ]" });
+                let full_txt = format!("{}  {label}", if on { "[x]" } else { "[ ]" });
+                let txt = text.elide_right(&full_txt, mw - s(48), UI_FONT_PX, scale, FontRole::UiRegular);
                 draw_btn(surf, text, overlay_hits, id, &txt, lx, y, mw - s(36), s(26), false);
                 y += s(30);
             }
 
             let by = my + mh - s(44);
-            draw_btn(surf, text, overlay_hits, "modal:cancel", "Close", mx + mw - s(18) - s(84), by, s(84), s(28), true);
+            draw_btn(surf, text, overlay_hits, "modal:cancel", close_lbl, mx + mw - s(18) - w_close, by, w_close, s(28), true);
         }
         TermModal::About => {
-            let mw = s(420).min(pw - s(32));
+            let title_lbl = i18n::tr("NFUA Terminal");
+            let sub_lbl = i18n::tr("Version 1.0 — Pure-Rust X11 MIT-SHM Terminal");
+            let bullets = [
+                i18n::tr("• TrueColor VT100/xterm emulator with tabs & splits"),
+                i18n::tr("• Easy Mode (Ctrl+C copy/SIGINT, Ctrl+V safe paste)"),
+                i18n::tr("• Local command suggestions & interactive popup (Ctrl+Space)"),
+                i18n::tr("• Drag-and-drop file path insertion & zero-flicker rendering"),
+            ];
+            let ok_lbl = i18n::tr("OK");
+            let w_ok = (text.measure_width(ok_lbl, UI_FONT_PX, scale, FontRole::UiBold) + s(24)).max(s(84));
+            let hdr_need = s(70) + text.measure_width(title_lbl, UI_FONT_PX, scale, FontRole::UiBold)
+                .max(text.measure_width(sub_lbl, UI_SMALL_PX, scale, FontRole::UiRegular)) + s(20);
+            let bul_need = bullets
+                .iter()
+                .map(|b| text.measure_width(b, UI_SMALL_PX, scale, FontRole::UiRegular) + s(40))
+                .max()
+                .unwrap_or(0);
+            let mw = hdr_need.max(bul_need).max(w_ok + s(36)).max(s(420)).min(pw - s(24));
             let mh = s(260).min(ph - s(32));
             let mx = (pw - mw) / 2;
             let my = (ph - mh) / 2;
@@ -2255,23 +2404,18 @@ fn render_term_modal(
                 }
             }
 
-            surf.draw_text(text, mx + s(70), my + s(22) + ub_asc, mx + mw - s(18), "NFUA Terminal", UI_FONT_PX, scale, FontRole::UiBold, tok.text);
-            surf.draw_text(text, mx + s(70), my + s(22) + ub_lh + s(4) + sm_asc, mx + mw - s(18), "Version 1.0 — Pure-Rust X11 MIT-SHM Terminal", UI_SMALL_PX, scale, FontRole::UiRegular, tok.muted);
+            surf.draw_text(text, mx + s(70), my + s(22) + ub_asc, mx + mw - s(18), title_lbl, UI_FONT_PX, scale, FontRole::UiBold, tok.text);
+            surf.draw_text(text, mx + s(70), my + s(22) + ub_lh + s(4) + sm_asc, mx + mw - s(18), sub_lbl, UI_SMALL_PX, scale, FontRole::UiRegular, tok.muted);
 
-            let bullets = [
-                "• TrueColor VT100/xterm emulator with tabs & splits",
-                "• Easy Mode (Ctrl+C copy/SIGINT, Ctrl+V safe paste)",
-                "• Local command suggestions & interactive popup (Ctrl+Space)",
-                "• Drag-and-drop file path insertion & zero-flicker rendering",
-            ];
             let mut y = my + s(78);
             for b in bullets {
-                surf.draw_text(text, mx + s(20), y + sm_asc, mx + mw - s(20), b, UI_SMALL_PX, scale, FontRole::UiRegular, tok.text);
+                let shown = text.elide_right(b, mw - s(40), UI_SMALL_PX, scale, FontRole::UiRegular);
+                surf.draw_text(text, mx + s(20), y + sm_asc, mx + mw - s(20), &shown, UI_SMALL_PX, scale, FontRole::UiRegular, tok.text);
                 y += sm_lh + s(6);
             }
 
             let by = my + mh - s(44);
-            draw_btn(surf, text, overlay_hits, "modal:cancel", "OK", mx + mw - s(18) - s(84), by, s(84), s(28), true);
+            draw_btn(surf, text, overlay_hits, "modal:cancel", ok_lbl, mx + mw - s(18) - w_ok, by, w_ok, s(28), true);
         }
     }
 

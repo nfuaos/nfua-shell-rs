@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use serde_json::{json, Map, Value};
 
 use crate::layout::Layout;
@@ -225,6 +226,7 @@ pub fn take_snapshot(
     take_snapshot_at(cfg_dir, screen_key, cols, rows, pos, reason, name, now_unix_secs())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take_snapshot_at(
     cfg_dir: &Path,
     screen_key: &str,
@@ -398,9 +400,13 @@ pub fn menu_label(snap: &LayoutSnapshot) -> String {
     } else if !snap.reason.is_empty() {
         snap.reason.clone()
     } else {
-        "Saved layout".to_string()
+        i18n::tr("Saved layout").to_string()
     };
-    let word = if snap.count == 1 { "icon" } else { "icons" };
+    let word = if snap.count == 1 {
+        i18n::tr_dyn("icon")
+    } else {
+        i18n::tr_dyn("icons")
+    };
     format!("{base} ({} {word})", snap.count)
 }
 
@@ -414,7 +420,7 @@ pub fn title(snap: &LayoutSnapshot) -> String {
     if !snap.reason.is_empty() {
         return snap.reason.clone();
     }
-    "Saved layout".to_string()
+    i18n::tr("Saved layout").to_string()
 }
 
 /// Format snapshot timestamp as `YYYY-MM-DD HH:MM` in local time.
@@ -502,6 +508,7 @@ mod tests {
 
     #[test]
     fn test_snapshot_take_dedup_list_and_prune() {
+        let _g = crate::LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-snaps-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

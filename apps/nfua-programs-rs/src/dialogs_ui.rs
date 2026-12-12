@@ -9,6 +9,8 @@
 
 use crate::theme::Palette;
 use crate::uninstall::{ExecEvent, LeftoverCheck};
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::{fill_rounded_rect, stroke_rounded_rect};
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_UP,
 };
@@ -164,6 +166,7 @@ fn wrap_lines(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text_top(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -194,34 +197,25 @@ fn draw_button(
     pal: &Palette,
 ) {
     let bdr_px = px(1, scale).max(1);
-    let (bg, fg, bdr) = if !enabled {
-        (pal.bar, pal.disabled_text, pal.line)
+    let rad = pal.radius(pal.tok.r_pill, r.w, r.h, scale);
+    let (bg, fg, bdr_opt) = if !enabled {
+        (pal.tok.card2, pal.disabled_text, Some(pal.line))
     } else if danger && primary {
-        let base = if hovered {
-            (0xd9, 0x3b, 0x3b)
-        } else {
-            (0xc4, 0x2b, 0x2b)
-        };
-        (base, (0xff, 0xff, 0xff), base)
+        let base = if hovered { pal.danger_hover } else { pal.danger };
+        (base, contrast_ink(base), None)
     } else if primary {
-        let base = if hovered {
-            (
-                pal.accent.0.saturating_add(16),
-                pal.accent.1.saturating_add(16),
-                pal.accent.2.saturating_add(16),
-            )
-        } else {
-            pal.accent
-        };
-        (base, contrast_ink(base), base)
+        let base = if hovered { pal.accent_hover } else { pal.accent };
+        (base, contrast_ink(base), None)
     } else {
-        let bg = if hovered { pal.cmd_hover } else { pal.bar };
-        let bdr = if hovered { pal.cmd_border } else { pal.border };
-        (bg, pal.text, bdr)
+        let bg = if hovered { pal.cmd_hover } else { pal.tok.card2 };
+        let bdr = if hovered { pal.border } else { pal.line };
+        (bg, pal.text, Some(bdr))
     };
 
-    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, bdr_px, bdr);
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    if let Some(bdr) = bdr_opt {
+        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bdr_px, bdr);
+    }
     let role = if primary {
         FontRole::UiBold
     } else {
@@ -244,8 +238,9 @@ fn draw_checkbox(
     pal: &Palette,
 ) {
     let bdr = px(1, scale).max(1);
+    let rad = pal.radius(5, sz, sz, scale);
     if checked {
-        surf.fill_rect(x, y, sz, sz, pal.accent);
+        fill_rounded_rect(surf, x, y, sz, sz, rad, pal.accent);
         let ink = contrast_ink(pal.accent);
         // Crisp checkmark
         let t = px(2, scale).max(2);
@@ -268,8 +263,8 @@ fn draw_checkbox(
             surf.fill_rect(px0, py0, t, t, ink);
         }
     } else {
-        surf.fill_rect(x, y, sz, sz, pal.list_bg);
-        surf.stroke_rect(x, y, sz, sz, bdr, pal.border);
+        fill_rounded_rect(surf, x, y, sz, sz, rad, pal.list_bg);
+        stroke_rounded_rect(surf, x, y, sz, sz, rad, bdr, pal.border);
     }
 }
 
@@ -411,14 +406,18 @@ pub fn show_uninstall_confirm_dialog(
         };
 
         let bsy = hi - strip_h;
-        surf.fill_rect(0, bsy, wi, strip_h, pal.bar);
+        surf.fill_rect(0, bsy, wi, strip_h, pal.pane);
         surf.fill_rect(0, bsy, wi, px(1, scale).max(1), pal.line);
 
-        let bw = px(98, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_w = px(98, scale)
+            .max(text.measure_width(confirm_label, 12.0, scale, FontRole::UiBold) + px(28, scale));
+        let cancel_w = px(98, scale)
+            .max(text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + px(28, scale));
         let bh = px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
-        let cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - px(10, scale) - bw, by, bw, bh);
+        let cancel_r = Rect::new(wi - pad - cancel_w, by, cancel_w, bh);
+        let ok_r = Rect::new(cancel_r.x - px(10, scale) - ok_w, by, ok_w, bh);
         draw_button(
             surf,
             text,
@@ -435,7 +434,7 @@ pub fn show_uninstall_confirm_dialog(
             surf,
             text,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             false,
             false,
             hover_cancel,
@@ -562,7 +561,7 @@ pub fn show_progress_dialog(
     let mut cur_h = h_collapsed;
     let Ok(zwin) = spawn_modal(conn, screen_num, parent, w, cur_h, title) else {
         // Fallback: drain worker without UI
-        let mut res = (false, "Could not open progress window.".to_string());
+        let mut res = (false, i18n::tr("Could not open progress window.").to_string());
         for ev in rx {
             if let ExecEvent::Finished(ok, msg) = ev {
                 res = (ok, msg);
@@ -575,7 +574,7 @@ pub fn show_progress_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let mut heading = initial_heading.to_string();
-    let mut status = "Starting...".to_string();
+    let mut status = i18n::tr("Starting...").to_string();
     let mut log_lines: Vec<String> = Vec::new();
     let mut log_scroll: usize = 0;
     let mut auto_follow = true;
@@ -652,15 +651,32 @@ pub fn show_progress_dialog(
         y += stat_lh + px(12, scale);
 
         // Progress bar
-        let bar_h = px(12, scale);
-        surf.fill_rect(pad, y, iw, bar_h, pal.scroll_track);
-        surf.stroke_rect(pad, y, iw, bar_h, bdr, pal.border);
+        let bar_h = px(10, scale);
+        let bar_rad = pal.radius(pal.tok.r_pill, iw, bar_h, scale);
+        fill_rounded_rect(surf, pad, y, iw, bar_h, bar_rad, pal.tok.card2);
+        stroke_rounded_rect(surf, pad, y, iw, bar_h, bar_rad, bdr, pal.line);
         match finished {
             Some((true, _)) => {
-                surf.fill_rect(pad + bdr, y + bdr, (iw - 2 * bdr).max(0), (bar_h - 2 * bdr).max(0), (0x22, 0xa8, 0x55));
+                fill_rounded_rect(
+                    surf,
+                    pad + bdr,
+                    y + bdr,
+                    (iw - 2 * bdr).max(0),
+                    (bar_h - 2 * bdr).max(0),
+                    bar_rad,
+                    pal.tok.success,
+                );
             }
             Some((false, _)) => {
-                surf.fill_rect(pad + bdr, y + bdr, (iw - 2 * bdr).max(0), (bar_h - 2 * bdr).max(0), (0xc4, 0x2b, 0x2b));
+                fill_rounded_rect(
+                    surf,
+                    pad + bdr,
+                    y + bdr,
+                    (iw - 2 * bdr).max(0),
+                    (bar_h - 2 * bdr).max(0),
+                    bar_rad,
+                    pal.danger,
+                );
             }
             None => {
                 // Smooth animated indeterminate indicator
@@ -671,17 +687,25 @@ pub fn show_progress_dialog(
                 let x0 = (pad + bdr + pos).max(pad + bdr);
                 let x1 = (pad + bdr + pos + seg_w).min(pad + iw - bdr);
                 if x1 > x0 {
-                    surf.fill_rect(x0, y + bdr, x1 - x0, (bar_h - 2 * bdr).max(0), pal.accent);
+                    let seg_h = (bar_h - 2 * bdr).max(0);
+                    let seg_rad = pal.radius(pal.tok.r_pill, x1 - x0, seg_h, scale);
+                    fill_rounded_rect(surf, x0, y + bdr, x1 - x0, seg_h, seg_rad, pal.accent);
                 }
             }
         }
         y += bar_h + px(12, scale);
 
         // Toggle details button
-        let toggle_lbl = if expanded {
-            format!("Hide details ({} lines)", log_lines.len())
+        let toggle_lbl = if i18n::current_locale() == "en" {
+            if expanded {
+                format!("Hide details ({} lines)", log_lines.len())
+            } else {
+                format!("Show details ({} lines)", log_lines.len())
+            }
+        } else if expanded {
+            format!("{} ({})", i18n::tr("Hide details"), log_lines.len())
         } else {
-            format!("Show details ({} lines)", log_lines.len())
+            format!("{} ({})", i18n::tr("More details"), log_lines.len())
         };
         let toggle_w = text.measure_width(&toggle_lbl, 11.5, scale, FontRole::UiRegular) + px(18, scale);
         let toggle_h = px(26, scale);
@@ -705,8 +729,9 @@ pub fn show_progress_dialog(
         if expanded {
             let log_h = (hi - strip_h - pad - y).max(px(60, scale));
             let lr = Rect::new(pad, y, iw, log_h);
-            surf.fill_rect(lr.x, lr.y, lr.w, lr.h, pal.list_bg);
-            surf.stroke_rect(lr.x, lr.y, lr.w, lr.h, bdr, pal.border);
+            let lrad = pal.radius(pal.tok.r_input, lr.w, lr.h, scale);
+            fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lrad, pal.list_bg);
+            stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lrad, bdr, pal.line);
             let mono_lh = text.line_metrics(11.0, scale, FontRole::Mono).2 + px(2, scale);
             visible_rows = ((lr.h - px(10, scale)) / mono_lh.max(1)).max(1) as usize;
             let mut ly = lr.y + px(5, scale);
@@ -737,19 +762,20 @@ pub fn show_progress_dialog(
 
         // Bottom strip
         let bsy = hi - strip_h;
-        surf.fill_rect(0, bsy, wi, strip_h, pal.bar);
+        surf.fill_rect(0, bsy, wi, strip_h, pal.pane);
         surf.fill_rect(0, bsy, wi, bdr, pal.line);
-        let bw = px(96, scale);
+        let (btn_lbl, btn_enabled, btn_primary) = if finished.is_some() {
+            (i18n::tr("Close"), true, true)
+        } else if cancel_requested {
+            (i18n::tr("Cancelling..."), false, false)
+        } else {
+            (i18n::tr("Cancel"), true, false)
+        };
+        let role = if btn_primary { FontRole::UiBold } else { FontRole::UiRegular };
+        let bw = px(96, scale).max(text.measure_width(btn_lbl, 12.0, scale, role) + px(28, scale));
         let bh = px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
         let btn_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let (btn_lbl, btn_enabled, btn_primary) = if finished.is_some() {
-            ("Close", true, true)
-        } else if cancel_requested {
-            ("Cancelling...", false, false)
-        } else {
-            ("Cancel", true, false)
-        };
         draw_button(
             surf,
             text,
@@ -803,10 +829,12 @@ pub fn show_progress_dialog(
                 }
                 Ok(ExecEvent::Finished(ok, msg)) => {
                     heading = msg.clone();
-                    status = if ok {
-                        "Finished.".to_string()
+                    status = if i18n::current_locale() == "en" {
+                        if ok { "Finished.".to_string() } else { "Stopped.".to_string() }
+                    } else if ok {
+                        format!("{}.", i18n::tr("Finished"))
                     } else {
-                        "Stopped.".to_string()
+                        format!("{}.", i18n::tr("Stopped"))
                     };
                     if !ok && !expanded && !log_lines.is_empty() {
                         expanded = true;
@@ -819,8 +847,15 @@ pub fn show_progress_dialog(
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if finished.is_none() {
-                        finished = Some((false, "Background operation ended unexpectedly.".to_string()));
-                        status = "Stopped.".to_string();
+                        finished = Some((
+                            false,
+                            i18n::tr("Background operation ended unexpectedly.").to_string(),
+                        ));
+                        status = if i18n::current_locale() == "en" {
+                            "Stopped.".to_string()
+                        } else {
+                            format!("{}.", i18n::tr("Stopped"))
+                        };
                         dirty = true;
                     }
                     break;
@@ -872,7 +907,7 @@ pub fn show_progress_dialog(
                 } else if !cancel_requested {
                     cancel_requested = true;
                     cancel_flag.store(true, Ordering::Relaxed);
-                    status = "Cancelling...".to_string();
+                    status = i18n::tr("Cancelling...").to_string();
                     ev_dirty = true;
                 }
             }
@@ -900,7 +935,7 @@ pub fn show_progress_dialog(
                         } else if !cancel_requested {
                             cancel_requested = true;
                             cancel_flag.store(true, Ordering::Relaxed);
-                            status = "Cancelling...".to_string();
+                            status = i18n::tr("Cancelling...").to_string();
                             ev_dirty = true;
                         }
                     }
@@ -967,7 +1002,7 @@ pub fn show_progress_dialog(
     let _ = conn.free_gc(zwin.gc);
     let _ = conn.flush();
     on_parent_expose();
-    finished.unwrap_or((false, "Operation cancelled.".to_string()))
+    finished.unwrap_or((false, i18n::tr("Operation cancelled.").to_string()))
 }
 
 /// Show a post-uninstall prompt listing newly orphaned leftover packages/runtimes and asking
@@ -986,29 +1021,40 @@ pub fn show_leftovers_dialog(
 ) -> bool {
     let noun = if leftovers.kind == "flatpak" {
         if leftovers.packages.len() == 1 {
-            "unused runtime"
+            i18n::tr("unused runtime")
         } else {
-            "unused runtimes"
+            i18n::tr("unused runtimes")
         }
     } else if leftovers.packages.len() == 1 {
-        "leftover package"
+        i18n::tr("leftover package")
     } else {
-        "leftover packages"
+        i18n::tr("leftover packages")
     };
-    let heading = format!(
-        "{} {noun} no longer needed",
-        leftovers.packages.len()
-    );
-    let mut body = format!(
-        "The following {noun} are no longer required by any installed program:\n\n"
-    );
+    let is_en = i18n::current_locale() == "en";
+    let heading = if is_en {
+        format!("{} {noun} no longer needed", leftovers.packages.len())
+    } else {
+        format!("{}: {}", leftovers.packages.len(), noun)
+    };
+    let mut body = if is_en {
+        format!("The following {noun} are no longer required by any installed program:\n\n")
+    } else {
+        format!("{noun}:\n\n")
+    };
     for p in leftovers.packages.iter().take(24) {
         body.push_str(&format!("  • {p}\n"));
     }
     if leftovers.packages.len() > 24 {
-        body.push_str(&format!("  ... and {} more\n", leftovers.packages.len() - 24));
+        if is_en {
+            body.push_str(&format!("  ... and {} more\n", leftovers.packages.len() - 24));
+        } else {
+            body.push_str(&format!(
+                "  ... +{}\n",
+                i18n::format_items_count(i18n::current_locale(), leftovers.packages.len() - 24)
+            ));
+        }
     }
-    body.push_str("\nDo you want to remove them now?");
+    body.push_str(i18n::tr("\nDo you want to remove them now?"));
 
     show_uninstall_confirm_dialog(
         conn,
@@ -1020,7 +1066,7 @@ pub fn show_leftovers_dialog(
         title,
         &heading,
         &body,
-        "Remove",
+        i18n::tr("Remove"),
         None,
         on_parent_expose,
     )

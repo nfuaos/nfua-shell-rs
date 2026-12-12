@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(names(&arc, "KESH"), vec!["New folder", "plain"]);
 
         // The archive cannot swallow a folder that holds it.
-        assert!(add_to_archive(&arc, "", &named(&[t.0.clone()]), &job()).unwrap_err().contains("itself"));
+        assert!(add_to_archive(&arc, "", &named(std::slice::from_ref(&t.0)), &job()).unwrap_err().contains("itself"));
         // No staging folders are left behind.
         assert!(!PathBuf::from(format!("{}.tmp", arc.display())).exists());
     }

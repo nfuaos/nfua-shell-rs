@@ -75,6 +75,28 @@ impl<'a> ActiveKeyboardGrab<'a> {
         self.guard.is_some()
     }
 
+    /// Point the held grab at `win` (the server updates a grab its own client re-requests).
+    /// `false` when no grab is held or the server refused.
+    pub fn move_to(&mut self, win: Window) -> bool {
+        if self.guard.is_none() {
+            return false;
+        }
+        self.conn
+            .grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.status == x11rb::protocol::xproto::GrabStatus::SUCCESS)
+    }
+
+    /// Give up this guard without ungrabbing: another guard of ours now stands for the same X
+    /// keyboard grab (a client holds at most one).
+    pub fn disarm(mut self) {
+        if let Some(g) = self.guard.take() {
+            std::mem::forget(g);
+        }
+        std::mem::forget(self);
+    }
+
     /// Release immediately (also guaranteed by `Drop`).
     pub fn release(&mut self) {
         if let Some(g) = self.guard.take() {

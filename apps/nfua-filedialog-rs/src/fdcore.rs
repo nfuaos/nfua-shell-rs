@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -55,19 +56,19 @@ impl DialogMode {
 
     pub fn default_title(self) -> &'static str {
         match self {
-            Self::Open => "Open",
-            Self::Save => "Save As",
-            Self::SaveFiles => "Select Folder",
-            Self::Folder => "Select Folder",
+            Self::Open => i18n::t(MsgKey::Open),
+            Self::Save => i18n::tr("Save As"),
+            Self::SaveFiles => i18n::tr("Select Folder"),
+            Self::Folder => i18n::tr("Select Folder"),
         }
     }
 
     pub fn default_accept_label(self) -> &'static str {
         match self {
-            Self::Open => "Open",
-            Self::Save => "Save",
-            Self::SaveFiles => "Save",
-            Self::Folder => "Select Folder",
+            Self::Open => i18n::t(MsgKey::Open),
+            Self::Save => i18n::t(MsgKey::Save),
+            Self::SaveFiles => i18n::t(MsgKey::Save),
+            Self::Folder => i18n::tr("Select Folder"),
         }
     }
 }
@@ -244,6 +245,48 @@ impl DialogSettings {
         m
     }
 
+    /// Settings stored in an explicit file (tests).
+    #[cfg(test)]
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// The dialog's own per-folder memory: `{path: {"sort", "desc", "view"}}`.
+    pub fn folder_entries(&self) -> Map<String, Value> {
+        self.fresh()
+            .get("folders")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remember a sort and/or view picked inside the dialog for `dir` (at most 200 folders kept).
+    pub fn remember_folder(&self, dir: &Path, sort: Option<(&str, bool)>, view: Option<&str>) {
+        let key = normalize_path(dir).to_string_lossy().into_owned();
+        let mut all = self.folder_entries();
+        let mut entry = all
+            .remove(&key)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some((col, desc)) = sort {
+            entry.insert("sort".into(), json!(col));
+            entry.insert("desc".into(), json!(desc));
+        }
+        if let Some(v) = view {
+            entry.insert("view".into(), json!(v));
+        }
+        all.insert(key, Value::Object(entry));
+        while all.len() > 200 {
+            match all.keys().next().cloned() {
+                Some(first) => {
+                    all.remove(&first);
+                }
+                None => break,
+            }
+        }
+        self.set_value("folders", Value::Object(all));
+    }
+
     pub fn idle_minutes(&self) -> u64 {
         self.fresh()
             .get("idle_minutes")
@@ -385,15 +428,101 @@ pub fn strip_unsafe_chars(text: &str) -> String {
         .collect()
 }
 
-/// Sanitize an untrusted portal-supplied filename so it never escapes the chosen folder.
+/// Sanitize an untrusted portal-supplied filename so it never escapes the chosen folder
+/// or injects quoted multi-select lists (`"a" "b"`).
 pub fn sanitize_name(raw: &str) -> String {
+    let base = sanitize_entry_name(raw).replace('"', "");
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.starts_with('~') {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// Sanitize and bound a portal-supplied dialog title.
+pub fn sanitize_portal_title(raw: &str, mode: DialogMode) -> String {
+    let cleaned: String = strip_unsafe_chars(raw.trim()).chars().take(120).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        mode.default_title().to_string()
+    } else {
+        i18n::tr_dyn(trimmed).into_owned()
+    }
+}
+
+/// Sanitize, bound, and reject deceptive portal-supplied accept button labels (e.g. "Cancel").
+pub fn sanitize_accept_label(raw: &str, mode: DialogMode) -> String {
+    let stripped = strip_mnemonic(raw);
+    let cleaned: String = strip_unsafe_chars(stripped.trim()).chars().take(32).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return mode.default_accept_label().to_string();
+    }
+    let lower = trimmed.to_lowercase();
+    const DECEPTIVE: &[&str] = &[
+        "cancel",
+        "close",
+        "dismiss",
+        "no",
+        "abort",
+        "deny",
+        "reject",
+        "exit",
+        "quit",
+        "decline",
+        "back",
+        "скасувати",
+        "закрити",
+        "ні",
+        "відхилити",
+        "вийти",
+        "назад",
+    ];
+    if DECEPTIVE
+        .iter()
+        .any(|d| lower == *d || lower.starts_with(&format!("{d} ")))
+    {
+        return mode.default_accept_label().to_string();
+    }
+    i18n::tr_dyn(trimmed).into_owned()
+}
+
+/// Sanitize a portal-supplied `app_id` for visible display in dialog chrome.
+pub fn sanitize_app_id(raw: &str) -> String {
+    strip_unsafe_chars(raw.trim()).chars().take(128).collect()
+}
+
+/// Return `true` when `path` (after canonicalization if possible) targets a sensitive directory
+/// that an untrusted portal caller must never pre-select as the initial folder.
+pub fn is_sensitive_start_folder(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    for sys in ["/etc", "/proc", "/sys", "/dev"] {
+        if resolved.starts_with(sys) {
+            return true;
+        }
+    }
+    let home = paths::home_dir();
+    let home_canon = fs::canonicalize(&home).unwrap_or(home);
+    for rel in [".ssh", ".gnupg", ".config/autostart", ".local/share/systemd"] {
+        let base = home_canon.join(rel);
+        let base_canon = fs::canonicalize(&base).unwrap_or(base);
+        if resolved.starts_with(&base_canon) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sanitize a single-segment filename while preserving literal leading `~` (e.g. `~notes.txt`,
+/// `~$draft.docx`) when typed or picked inside the active directory.
+pub fn sanitize_entry_name(raw: &str) -> String {
     let cleaned = strip_unsafe_chars(raw.split('\0').next().unwrap_or(""));
     if cleaned.is_empty() {
         return String::new();
     }
     let normalized = cleaned.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or("");
-    if base.is_empty() || base == "." || base == ".." || base.starts_with('~') {
+    if base.is_empty() || base == "." || base == ".." {
         return String::new();
     }
     base.to_string()
@@ -437,15 +566,19 @@ pub fn path_to_uri(path: &Path) -> String {
     out
 }
 
-/// Parse a `file://` URI into a local filesystem path.
+/// Parse a local `file://` URI into a local filesystem path.
+/// Rejects remote authorities (only `file:///` and `file://localhost/` are accepted) and NUL bytes.
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path_part = if rest.starts_with('/') {
         rest
-    } else if let Some(idx) = rest.find('/') {
-        &rest[idx..]
     } else {
-        return None;
+        let idx = rest.find('/')?;
+        let authority = &rest[..idx];
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        &rest[idx..]
     };
     let mut raw = Vec::with_capacity(path_part.len());
     let bytes = path_part.as_bytes();
@@ -460,6 +593,9 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
         }
         raw.push(bytes[i]);
         i += 1;
+    }
+    if raw.contains(&0) {
+        return None;
     }
     let s = String::from_utf8(raw).ok()?;
     Some(PathBuf::from(s))
@@ -697,6 +833,47 @@ fn match_char_class(ch: char, p: &[char], start: usize) -> Option<(bool, usize)>
 // Filters & Choices & Request
 // ---------------------------------------------------------------------------
 
+/// Display form of one glob: every single-letter case-fold class (`[pP]`, `[Pp]`) becomes the
+/// lowercase letter, so `*.[jJ][pP][eE][gG]` reads `*.jpeg`. Other classes (`[ab]`, `[!x]`,
+/// `[0-9]`) and unterminated brackets are kept verbatim. Display only, never for matching.
+pub fn display_glob(glob: &str) -> String {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut out = String::with_capacity(glob.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' && i + 3 < chars.len() && chars[i + 3] == ']' {
+            let (a, b) = (chars[i + 1], chars[i + 2]);
+            let fold = a != b
+                && a.is_alphabetic()
+                && b.is_alphabetic()
+                && a.to_lowercase().eq(b.to_lowercase());
+            if fold {
+                out.extend(a.to_lowercase());
+                i += 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// [`display_glob`] over a list, dropping entries that repeat an earlier one ignoring case.
+pub fn display_globs(globs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(globs.len());
+    let mut seen: Vec<String> = Vec::with_capacity(globs.len());
+    for g in globs {
+        let shown = display_glob(g);
+        let key = shown.to_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(shown);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFilter {
     pub name: String,
@@ -761,13 +938,18 @@ impl FileFilter {
     }
 
     /// Classic display label: `"Text Documents (*.txt;*.md)"`.
+    ///
+    /// Case-insensitive globs (`*.[pP][nN][gG]`) are shown as `*.png` and patterns that only
+    /// differ in case are listed once; [`Self::matches`] still uses the exact raw `globs`.
     pub fn label(&self) -> String {
+        let disp_name = i18n::tr_dyn(&self.name);
         if self.name.contains('(') || self.globs.is_empty() {
-            return self.name.clone();
+            return disp_name.into_owned();
         }
-        let shown: Vec<&str> = self.globs.iter().take(6).map(String::as_str).collect();
-        let more = if self.globs.len() > 6 { ";..." } else { "" };
-        format!("{} ({}{})", self.name, shown.join(";"), more)
+        let shown = display_globs(&self.globs);
+        let more = if shown.len() > 6 { ";..." } else { "" };
+        let shown: Vec<&str> = shown.iter().take(6).map(String::as_str).collect();
+        format!("{} ({}{})", disp_name, shown.join(";"), more)
     }
 
     pub fn matches(&self, filename: &str) -> bool {
@@ -871,28 +1053,39 @@ impl DialogRequest {
     }
 
     pub fn start_folder(&self, settings: &DialogSettings) -> PathBuf {
+        let safe_fallback = || {
+            let home = paths::home_dir();
+            let docs = home.join("Documents");
+            if docs.is_dir() {
+                docs
+            } else {
+                home
+            }
+        };
         if let Some(ref p) = self.current_folder {
             if p.is_dir() {
-                return normalize_path(p);
+                if is_sensitive_start_folder(p) {
+                    return safe_fallback();
+                }
+                return fs::canonicalize(p).unwrap_or_else(|_| normalize_path(p));
             }
         }
         if let Some(ref f) = self.current_file {
             if let Some(par) = f.parent() {
                 if par.is_dir() {
-                    return normalize_path(par);
+                    if is_sensitive_start_folder(par) {
+                        return safe_fallback();
+                    }
+                    return fs::canonicalize(par).unwrap_or_else(|_| normalize_path(par));
                 }
             }
         }
         if let Some(p) = settings.last_folder_for(&self.app_id) {
-            return normalize_path(&p);
+            if !is_sensitive_start_folder(&p) {
+                return normalize_path(&p);
+            }
         }
-        let home = paths::home_dir();
-        let docs = home.join("Documents");
-        if docs.is_dir() {
-            docs
-        } else {
-            home
-        }
+        safe_fallback()
     }
 }
 
@@ -967,7 +1160,7 @@ pub fn is_pattern(text: &str) -> bool {
 pub fn resolve_entry(text: &str, folder: &Path, allow_path: bool) -> PathBuf {
     let t = text.trim();
     if !allow_path {
-        let base = sanitize_name(t);
+        let base = sanitize_entry_name(t);
         return normalize_path(&folder.join(base));
     }
     let decoded = if t.starts_with("file://") {
@@ -1111,13 +1304,15 @@ pub fn interpret(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
-            return InterpretAction::Error(format!(
-                "{bn}\nFile not found.\nCheck the file name and try again."
-            ));
+            return InterpretAction::Error(if i18n::current_locale() == "en" {
+                format!("{bn}\nFile not found.\nCheck the file name and try again.")
+            } else {
+                format!("{bn}\n{}", i18n::tr("One or more items could not be processed:"))
+            });
         }
         return InterpretAction::Accept(resolved);
     }
-    if !allow_path && sanitize_name(&names[0]).is_empty() {
+    if !allow_path && sanitize_entry_name(&names[0]).is_empty() {
         return InterpretAction::None;
     }
     let p = resolve_entry(&names[0], folder, allow_path);
@@ -1125,29 +1320,45 @@ pub fn interpret(
         if p.is_dir() {
             return InterpretAction::Accept(vec![p]);
         }
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            p.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                p.display()
+            )
+        } else {
+            format!("{}\n{}", p.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if p.is_dir() {
         return InterpretAction::Navigate(p);
     }
     let parent = p.parent().unwrap_or_else(|| Path::new("/"));
     if !parent.is_dir() {
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            parent.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                parent.display()
+            )
+        } else {
+            format!("{}\n{}", parent.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if mode == DialogMode::Open {
         if p.exists() {
             return InterpretAction::Accept(vec![p]);
         }
-        return InterpretAction::Error(format!(
-            "{}\nFile not found.\nCheck the file name and try again.",
-            names[0]
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nFile not found.\nCheck the file name and try again.",
+                names[0]
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                names[0],
+                i18n::tr("One or more items could not be processed:")
+            )
+        });
     }
     // Save mode
     let with_e = with_ext(&names[0], flt);
@@ -1157,15 +1368,20 @@ pub fn interpret(
     }
     let sp_parent = sp.parent().unwrap_or_else(|| Path::new("/"));
     if !sp_parent.is_dir() {
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            sp_parent.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                sp_parent.display()
+            )
+        } else {
+            format!("{}\n{}", sp_parent.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if !is_writable_dir(sp_parent) {
         return InterpretAction::Error(format!(
-            "{}\nYou can't save here. Please choose another location.",
-            sp_parent.display()
+            "{}\n{}",
+            sp_parent.display(),
+            i18n::tr("You can't save here. Please choose another location.")
         ));
     }
     if sp.symlink_metadata().is_ok() {
@@ -1286,6 +1502,7 @@ mod tests {
         assert_eq!(sanitize_name("~root"), "");
         assert_eq!(sanitize_name("report\u{202e}txt.exe"), "reporttxt.exe");
         assert_eq!(sanitize_name("notes.txt\x00evil"), "notes.txt");
+        assert_eq!(sanitize_name("\"id_rsa\" \"known_hosts\""), "id_rsa known_hosts");
     }
 
     #[test]
@@ -1294,10 +1511,93 @@ mod tests {
         let u = path_to_uri(&p);
         assert!(u.starts_with("file:///tmp/My%20Folder/"));
         assert_eq!(path_from_uri(&u), Some(p));
+        assert_eq!(
+            path_from_uri("file://localhost/tmp/ok.txt"),
+            Some(PathBuf::from("/tmp/ok.txt"))
+        );
+        // Reject remote hosts and encoded NUL bytes
+        assert_eq!(path_from_uri("file://evil.example/etc/passwd"), None);
+        assert_eq!(path_from_uri("file:///tmp/bad%00.txt"), None);
+    }
+
+    #[test]
+    fn test_portal_sanitizers_and_sensitive_start_folder() {
+        let _guard = crate::test_locale_guard("en");
+        assert_eq!(sanitize_accept_label("_Cancel", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("Close", DialogMode::Save), "Save");
+        assert_eq!(sanitize_accept_label("Dismiss", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("No", DialogMode::Open), "Open");
+        assert_eq!(sanitize_accept_label("_Attach", DialogMode::Open), "Attach");
+
+        assert!(is_sensitive_start_folder(Path::new("/etc")));
+        assert!(is_sensitive_start_folder(Path::new("/proc/self")));
+        assert!(is_sensitive_start_folder(Path::new("/sys/class")));
+        assert!(is_sensitive_start_folder(Path::new("/dev")));
+        let home = paths::home_dir();
+        assert!(is_sensitive_start_folder(&home.join(".ssh")));
+        assert!(is_sensitive_start_folder(&home.join(".gnupg")));
+        assert!(is_sensitive_start_folder(&home.join(".config/autostart")));
+        assert!(is_sensitive_start_folder(&home.join(".local/share/systemd")));
+        assert!(!is_sensitive_start_folder(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn case_fold_globs_get_a_clean_label_but_match_exactly_as_sent() {
+        let _guard = crate::test_locale_guard("en");
+        assert_eq!(display_glob("*.[pP][nN][gG]"), "*.png");
+        assert_eq!(display_glob("*.[Pp][Nn][Gg]"), "*.png");
+        assert_eq!(display_glob("*.[jJ][pP][eE][gG]"), "*.jpeg");
+        assert_eq!(display_glob("*.[wW][eE][bB][pP]"), "*.webp");
+        assert_eq!(display_glob("*.[mM]4[vV]"), "*.m4v");
+        assert_eq!(display_glob("*.[тТ][xX][tT]"), "*.тxt");
+        // Not single-letter case folds: kept as written
+        assert_eq!(display_glob("*.[ab]"), "*.[ab]");
+        assert_eq!(display_glob("*.[!xX]"), "*.[!xX]");
+        assert_eq!(display_glob("*.[0-9]"), "*.[0-9]");
+        assert_eq!(display_glob("*.[pp]"), "*.[pp]");
+        assert_eq!(display_glob("*.[pP"), "*.[pP");
+        assert_eq!(display_glob("*.[]"), "*.[]");
+        assert_eq!(display_glob(""), "");
+        assert_eq!(display_glob("*"), "*");
+
+        // What a browser sends for "Add images or videos"
+        let f = FileFilter::new(
+            "Custom Files",
+            vec![
+                (0, "*.[pP][jJ][pP]".into()),
+                (0, "*.[jJ][pP][eE][gG]".into()),
+                (0, "*.[pP][nN][gG]".into()),
+                (0, "*.png".into()),
+                (0, "*.PNG".into()),
+                (0, "*.[jJ][pP][gG]".into()),
+            ],
+        );
+        assert_eq!(f.label(), "Custom Files (*.pjp;*.jpeg;*.png;*.jpg)");
+        assert!(!f.label().contains('['));
+        // Raw globs are untouched and still match any case
+        assert!(f.globs.contains(&"*.[pP][nN][gG]".to_string()));
+        assert!(f.matches("Snip_20261204_173243_59.PNG"));
+        assert!(f.matches("photo.JpEg"));
+        assert!(!f.matches("clip.mp4"));
+
+        // More than 6 distinct display patterns still gets the "..." tail
+        let many: Vec<(u32, String)> = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|e| (0u32, format!("*.[{}{}]", e, e.to_uppercase())))
+            .collect();
+        let f = FileFilter::new("Many", many);
+        assert_eq!(f.label(), "Many (*.a;*.b;*.c;*.d;*.e;*.f;...)");
+        // Case duplicates collapse before the 6-item cut-off
+        let dup = FileFilter::new(
+            "Dup",
+            vec![(0, "*.[tT][xX][tT]".into()), (0, "*.TXT".into()), (0, "*.Txt".into())],
+        );
+        assert_eq!(dup.label(), "Dup (*.txt)");
     }
 
     #[test]
     fn test_filter_label_matches_and_ext() {
+        let _guard = crate::test_locale_guard("en");
         let f_txt = FileFilter::new(
             "Text Documents",
             vec![(0, "*.txt".into()), (0, "*.md".into())],
@@ -1329,6 +1629,7 @@ mod tests {
 
     #[test]
     fn test_interpret_modes() {
+        let _guard = crate::test_locale_guard("en");
         let tmp = env::temp_dir().join(format!("nfua-rust-lab-fdcore-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sub")).unwrap();
@@ -1358,6 +1659,27 @@ mod tests {
         assert_eq!(
             interpret("sub", &tmp, DialogMode::Folder, None, false, true),
             InterpretAction::Accept(vec![tmp.join("sub")])
+        );
+
+        // Typed and selected filenames beginning with '~' (e.g. backup/temp files) stay preserved
+        // cleanly without breaking portal `sanitize_name("~root") == ""`.
+        let tilde_file = tmp.join("~notes.txt");
+        fs::write(&tilde_file, b"tilde").unwrap();
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Open, None, false, true),
+            InterpretAction::Accept(vec![tilde_file.clone()])
+        );
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Open, None, false, false),
+            InterpretAction::Accept(vec![tilde_file.clone()])
+        );
+        assert_eq!(
+            interpret("~new_draft", &tmp, DialogMode::Save, Some(&flt), false, true),
+            InterpretAction::Accept(vec![tmp.join("~new_draft.txt")])
+        );
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Save, Some(&flt), false, false),
+            InterpretAction::Replace(tilde_file)
         );
 
         let _ = fs::remove_dir_all(&tmp);

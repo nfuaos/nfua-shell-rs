@@ -1,12 +1,13 @@
-//! Reusable classic NFUA/System-Properties X11 widget primitives on `ShmSurface`:
-//! tab bar, group box, buttons (standard/default/shield/link), text input with full
-//! caret/selection/clipboard/context-menu support, checkboxes, radio buttons, combo
-//! boxes, spinboxes, multi-column tables with scrollbars, and word-wrapped text.
+//! NFUA OS 5.0 (Titanium Neon C6) X11 widget primitives on `ShmSurface`:
+//! pill tab track, elevated cards with accent-bar headers, pill buttons,
+//! rounded text inputs/combos/spinboxes, checkboxes, anti-aliased radio buttons,
+//! modern tables with pill scrollbars, and word-wrapped text.
 
 use crate::palette::{self, Palette, Rgb};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::modern_ui::{draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DELETE, XK_END, XK_HOME, XK_LEFT, XK_RIGHT,
@@ -17,8 +18,13 @@ use x11rb::protocol::xproto::{KeyButMask, KeyPressEvent, Window};
 use x11rb::rust_connection::RustConnection;
 
 pub const UI_FONT_LPX: f32 = 12.0;
+pub const CARD_TITLE_LPX: f32 = 12.5;
+pub const SUB_FONT_LPX: f32 = 11.0;
 pub const TITLE_FONT_LPX: f32 = 15.0;
 pub const MONO_FONT_LPX: f32 = 11.5;
+
+const TABLE_HEADER_LPX: i32 = 26;
+const TABLE_ROW_LPX: i32 = 24;
 
 const XK_BACKSPACE: u32 = 0xff08;
 
@@ -156,7 +162,7 @@ pub fn ellipsize(
 }
 
 // ---------------------------------------------------------------------------
-// Classic Tab Bar & Tab Pane (exact match to shot_py_dark.png & tab-name-light.png)
+// NFUA 5.0 Segmented Pill Tab Bar & Card Pane
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -174,130 +180,400 @@ pub fn draw_tab_widget(
     pal: &Palette,
 ) -> (Vec<Rect>, Rect) {
     let b = bdr_px(scale);
-    let tab_h = spx(23, scale);
-    let inactive_drop = spx(2, scale);
-    let pad_x = spx(6, scale);
-    let pane_y = y + tab_h - b;
-    let pane_h = (h - tab_h + b).max(1);
+    let track_h = spx(34, scale);
+    let track_pad = spx(3, scale);
+    let pill_h = (track_h - track_pad * 2).max(spx(20, scale));
+    let pill_y = y + track_pad;
+    let gap = spx(3, scale);
+    let n = titles.len().max(1);
 
-    // Draw tab page pane first
-    surf.fill_rect(x, pane_y, w, pane_h, pal.page);
-    surf.stroke_rect(x, pane_y, w, pane_h, b, pal.border);
+    // Draw outer capsule tab track
+    let track_rad = track_h / 2;
+    fill_rounded_rect(surf, x, y, w, track_h, track_rad, pal.sidebar);
+    stroke_rounded_rect(surf, x, y, w, track_h, track_rad, b, pal.border);
 
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+    // Measure natural bold widths and gracefully tighten padding if track is narrow
+    let text_widths: Vec<i32> = titles
+        .iter()
+        .map(|t| text.measure_width(t, UI_FONT_LPX, scale, FontRole::UiBold))
+        .collect();
+    let avail_w = (w - track_pad * 2 - gap * (n as i32 - 1)).max(40);
+    let sum_txt: i32 = text_widths.iter().sum();
+    let pad_x = if sum_txt + spx(18, scale) * (n as i32) <= avail_w {
+        spx(9, scale)
+    } else {
+        ((avail_w - sum_txt) / (n as i32 * 2)).max(spx(4, scale))
+    };
+
+    let raw_total: i32 = text_widths.iter().map(|&tw| tw + pad_x * 2).sum();
     let mut tab_rects = Vec::with_capacity(titles.len());
-    let mut cx = x;
-
-    // Draw inactive tabs first, active tab last so it sits cleanly on top
-    for (i, title) in titles.iter().enumerate() {
-        let tw = text.measure_width(title, UI_FONT_LPX, scale, FontRole::UiRegular) + pad_x * 2 + b * 2;
-        let ty = if i == active { y } else { y + inactive_drop };
-        let th = if i == active { tab_h } else { tab_h - inactive_drop };
-        let r = Rect::new(cx, ty, tw, th);
-        tab_rects.push(r);
-        cx += tw - b;
-    }
-
-    for (i, title) in titles.iter().enumerate() {
-        if i == active {
-            continue;
+    let mut cx = x + track_pad;
+    for (i, &tw_txt) in text_widths.iter().enumerate() {
+        let mut tw = tw_txt + pad_x * 2;
+        if raw_total > avail_w && raw_total > 0 {
+            tw = ((tw as i64 * avail_w as i64) / raw_total as i64).max(spx(32, scale) as i64) as i32;
         }
+        if cx + tw > x + w - track_pad || i + 1 == titles.len() && raw_total > avail_w {
+            tw = (x + w - track_pad - cx).max(20);
+        }
+        tab_rects.push(Rect::new(cx, pill_y, tw, pill_h));
+        cx += tw + gap;
+    }
+
+    let pill_rad = pill_h / 2;
+    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiBold);
+    for (i, title) in titles.iter().enumerate() {
         let r = tab_rects[i];
-        let bg = if hovered_tab == Some(i) {
-            pal.button_hover
+        let is_act = i == active;
+        let is_hov = !is_act && hovered_tab == Some(i);
+        if is_act {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, pill_rad, pal.accent);
+        } else if is_hov {
+            fill_rounded_rect(surf, r.x, r.y, r.w, r.h, pill_rad, pal.tok.hover);
+        }
+        let role = if is_act { FontRole::UiBold } else { FontRole::UiRegular };
+        let fg = if is_act {
+            pal.on_accent
+        } else if is_hov {
+            pal.text
         } else {
-            pal.dialog
+            pal.text_dim
         };
-        surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-        // top, left, right border
-        surf.fill_rect(r.x, r.y, r.w, b, pal.border);
-        surf.fill_rect(r.x, r.y, b, r.h, pal.border);
-        surf.fill_rect(r.x + r.w - b, r.y, b, r.h, pal.border);
+        let shown = ellipsize(text, title, (r.w - spx(8, scale)).max(12), UI_FONT_LPX, scale, role);
+        let tw = text.measure_width(&shown, UI_FONT_LPX, scale, role);
+        let tx = r.x + ((r.w - tw) / 2).max(spx(4, scale));
         let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
         surf.draw_text(
             text,
-            r.x + pad_x + b,
+            tx,
             baseline,
-            r.x + r.w - pad_x,
-            title,
+            r.x + r.w - spx(4, scale),
+            &shown,
             UI_FONT_LPX,
             scale,
-            FontRole::UiRegular,
-            pal.text,
+            role,
+            fg,
         );
     }
 
-    if let Some(&r) = tab_rects.get(active) {
-        surf.fill_rect(r.x, r.y, r.w, r.h + b, pal.page);
-        surf.fill_rect(r.x, r.y, r.w, b, pal.border);
-        surf.fill_rect(r.x, r.y, b, r.h, pal.border);
-        surf.fill_rect(r.x + r.w - b, r.y, b, r.h, pal.border);
-        // Erase pane top border seamlessly under active tab
-        surf.fill_rect(r.x + b, pane_y, r.w - 2 * b, b, pal.page);
-        let title = titles[active];
-        let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
-        surf.draw_text(
-            text,
-            r.x + pad_x + b,
-            baseline,
-            r.x + r.w - pad_x,
-            title,
-            UI_FONT_LPX,
-            scale,
-            FontRole::UiRegular,
-            pal.text,
-        );
-    }
-
-    let pane_inner = Rect::new(x + b, pane_y + b, w - 2 * b, pane_h - 2 * b);
+    let pane_gap = spx(10, scale);
+    let pane_y = y + track_h + pane_gap;
+    let pane_h = (h - track_h - pane_gap).max(1);
+    let pane_inner = Rect::new(x, pane_y, w, pane_h);
     (tab_rects, pane_inner)
 }
 
 // ---------------------------------------------------------------------------
-// GroupBox (1px outline interrupted on top-left by title text)
+// NFUA 5.0 Elevated Section Cards, Sub-Cards, Banners & Footer Bar
 // ---------------------------------------------------------------------------
 
+/// Draw an elevated NFUA 5.0 section card with a 3px accent bar + bold header
+/// and return the usable interior content rect below the header.
 #[allow(clippy::too_many_arguments)]
+pub fn draw_section_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    scale: f32,
+    pal: &Palette,
+    enabled: bool,
+) -> Rect {
+    draw_card(surf, r.x, r.y, r.w, r.h, scale, &pal.tok);
+    let pad_x = spx(14, scale);
+    let pad_top = spx(11, scale);
+    let pad_bot = spx(12, scale);
+
+    if title.is_empty() && subtitle.is_none() {
+        return Rect::new(
+            r.x + pad_x,
+            r.y + pad_top,
+            (r.w - pad_x * 2).max(1),
+            (r.h - pad_top - pad_bot).max(1),
+        );
+    }
+
+    let bar_w = spx(3, scale).max(2);
+    let bar_gap = spx(9, scale);
+    let (asc, desc, lh_t) = text.line_metrics(CARD_TITLE_LPX, scale, FontRole::UiBold);
+    let sub_h = if let Some(sub) = subtitle {
+        measure_wrapped_height(text, sub, (r.w - pad_x * 2 - bar_w - bar_gap).max(40), SUB_FONT_LPX, scale, FontRole::UiRegular)
+    } else {
+        0
+    };
+    let head_h = lh_t + if sub_h > 0 { spx(2, scale) + sub_h } else { 0 };
+    let bar_x = r.x + pad_x;
+    let bar_y = r.y + pad_top + spx(1, scale);
+    let bar_col = if enabled { pal.accent } else { pal.disabled_text };
+    fill_rounded_rect(surf, bar_x, bar_y, bar_w, (head_h - spx(2, scale)).max(spx(14, scale)), bar_w / 2, bar_col);
+
+    let tx = bar_x + bar_w + bar_gap;
+    let max_r = r.x + r.w - pad_x;
+    let tcol = if enabled { pal.text } else { pal.disabled_text };
+    let t_base = r.y + pad_top + (lh_t - (asc + desc)) / 2 + asc;
+    let shown = ellipsize(text, title, (max_r - tx).max(20), CARD_TITLE_LPX, scale, FontRole::UiBold);
+    surf.draw_text(text, tx, t_base, max_r, &shown, CARD_TITLE_LPX, scale, FontRole::UiBold, tcol);
+
+    if let Some(sub) = subtitle {
+        draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            r.y + pad_top + lh_t + spx(2, scale),
+            (max_r - tx).max(20),
+            sub,
+            SUB_FONT_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+    }
+
+    let content_y = r.y + pad_top + head_h + spx(9, scale);
+    Rect::new(
+        r.x + pad_x,
+        content_y,
+        (r.w - pad_x * 2).max(1),
+        (r.y + r.h - pad_bot - content_y).max(1),
+    )
+}
+
+/// Draw a subtle inset sub-card inside a parent card (`pal.card2`, 8 lpx radius).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sub_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    title: &str,
+    scale: f32,
+    pal: &Palette,
+    enabled: bool,
+) -> Rect {
+    let rad = spx(8, scale).min((r.w.min(r.h) / 2).max(0));
+    let b = bdr_px(scale);
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.card2);
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, b, pal.border);
+
+    let pad_x = spx(10, scale);
+    let pad_top = spx(9, scale);
+    let pad_bot = spx(9, scale);
+    if title.is_empty() {
+        return Rect::new(
+            r.x + pad_x,
+            r.y + pad_top,
+            (r.w - pad_x * 2).max(1),
+            (r.h - pad_top - pad_bot).max(1),
+        );
+    }
+    let bar_w = spx(3, scale).max(2);
+    let bar_gap = spx(7, scale);
+    let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiBold);
+    fill_rounded_rect(
+        surf,
+        r.x + pad_x,
+        r.y + pad_top + spx(1, scale),
+        bar_w,
+        (lh - spx(2, scale)).max(spx(11, scale)),
+        bar_w / 2,
+        if enabled { pal.accent } else { pal.disabled_text },
+    );
+    let tx = r.x + pad_x + bar_w + bar_gap;
+    let max_r = r.x + r.w - pad_x;
+    let shown = ellipsize(text, title, (max_r - tx).max(20), UI_FONT_LPX, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        tx,
+        r.y + pad_top + (lh - (asc + desc)) / 2 + asc,
+        max_r,
+        &shown,
+        UI_FONT_LPX,
+        scale,
+        FontRole::UiBold,
+        if enabled { pal.text } else { pal.disabled_text },
+    );
+    let cy = r.y + pad_top + lh + spx(6, scale);
+    Rect::new(
+        r.x + pad_x,
+        cy,
+        (r.w - pad_x * 2).max(1),
+        (r.y + r.h - pad_bot - cy).max(1),
+    )
+}
+
+/// Legacy signature preserved as an alias onto modern elevated card framing.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_group_box(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     r: Rect,
     title: &str,
-    bg_under: Rgb,
+    _bg_under: Rgb,
     scale: f32,
     pal: &Palette,
     enabled: bool,
 ) {
-    let b = bdr_px(scale);
-    let top_off = spx(7, scale);
-    let box_y = r.y + top_off;
-    let box_h = (r.h - top_off).max(b * 2);
-    surf.stroke_rect(r.x, box_y, r.w, box_h, b, pal.group_line);
+    let _ = draw_section_card(surf, text, r, title, None, scale, pal, enabled);
+}
 
-    if !title.is_empty() {
-        let tw = text.measure_width(title, UI_FONT_LPX, scale, FontRole::UiRegular);
-        let pad = spx(3, scale);
-        let tx = r.x + spx(7, scale);
-        let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-        surf.fill_rect(tx - pad, r.y, tw + pad * 2, asc + desc + spx(2, scale), bg_under);
-        let baseline = r.y + asc;
-        surf.draw_text(
-            text,
-            tx,
-            baseline,
-            r.x + r.w - spx(8, scale),
-            title,
-            UI_FONT_LPX,
-            scale,
-            FontRole::UiRegular,
-            if enabled { pal.text } else { pal.disabled_text },
-        );
-    }
+/// Draw pinned footer bar (`pal.sidebar` + 1px `pal.border` top hairline).
+pub fn draw_footer_bar(surf: &mut ShmSurface, y: i32, w: i32, h: i32, scale: f32, pal: &Palette) {
+    surf.fill_rect(0, y, w, h.max(1), pal.sidebar);
+    surf.fill_rect(0, y, w, bdr_px(scale), pal.border);
+}
+
+/// Draw a rounded soft banner (note or warning) and return its rendered rect.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_banner(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    msg: &str,
+    bg: Rgb,
+    border: Rgb,
+    fg: Rgb,
+    scale: f32,
+) -> Rect {
+    let pad_x = spx(11, scale);
+    let pad_y = spx(8, scale);
+    let th = measure_wrapped_height(text, msg, (w - pad_x * 2).max(24), UI_FONT_LPX, scale, FontRole::UiRegular);
+    let h = th + pad_y * 2;
+    let rad = spx(8, scale).min((w.min(h) / 2).max(0));
+    fill_rounded_rect(surf, x, y, w, h, rad, bg);
+    stroke_rounded_rect(surf, x, y, w, h, rad, bdr_px(scale), border);
+    draw_wrapped_text(surf, text, x + pad_x, y + pad_y, (w - pad_x * 2).max(24), msg, UI_FONT_LPX, scale, FontRole::UiRegular, fg);
+    Rect::new(x, y, w, h)
+}
+
+/// Render a pill-styled vertical scrollbar inside `sb` geometry.
+pub fn draw_pill_scrollbar(
+    surf: &mut ShmSurface,
+    sb: &VScrollbar,
+    dragging: bool,
+    hovered: bool,
+    scale: f32,
+    pal: &Palette,
+) {
+    let rad = (sb.track_w / 2).max(2);
+    fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, rad, pal.scroll_track);
+    let inset = spx(2, scale).max(1);
+    let tw = (sb.track_w - inset * 2).max(3);
+    let thumb_col = if dragging {
+        pal.scroll_handle_active
+    } else if hovered {
+        pal.scroll_handle_hover
+    } else {
+        pal.scroll_handle
+    };
+    fill_rounded_rect(surf, sb.track_x + inset, sb.thumb_y, tw, sb.thumb_h, (tw / 2).max(2), thumb_col);
 }
 
 // ---------------------------------------------------------------------------
-// Buttons (Standard, Default, Shield, Link)
+// NFUA 5.0 Pill Buttons (Primary Accent, Secondary, Danger, Shield, Link)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Secondary,
+    Primary,
+    Danger,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button_styled(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    r: Rect,
+    label: &str,
+    style: ButtonStyle,
+    scale: f32,
+    pal: &Palette,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+    shield: bool,
+) {
+    let b = bdr_px(scale);
+    let rad = r.h / 2;
+    let is_filled_cta = enabled && style != ButtonStyle::Secondary;
+    let (bg, bdr_col, fg, role) = if !enabled {
+        (
+            mix_rgb(pal.page, pal.dialog, 0.45),
+            pal.button_border_disabled,
+            pal.disabled_text,
+            FontRole::UiRegular,
+        )
+    } else {
+        match style {
+            ButtonStyle::Primary => {
+                let fill = if pressed {
+                    mix_rgb(pal.accent, (0, 0, 0), 0.14)
+                } else if hovered {
+                    mix_rgb(pal.accent, if pal.light { (0, 0, 0) } else { (255, 255, 255) }, 0.14)
+                } else {
+                    pal.accent
+                };
+                (fill, fill, pal.on_accent, FontRole::UiBold)
+            }
+            ButtonStyle::Danger => {
+                let base = pal.tok.danger;
+                let fill = if pressed {
+                    mix_rgb(base, (0, 0, 0), 0.16)
+                } else if hovered {
+                    mix_rgb(base, (255, 255, 255), 0.12)
+                } else {
+                    base
+                };
+                (fill, fill, (255, 255, 255), FontRole::UiBold)
+            }
+            ButtonStyle::Secondary => {
+                let fill = if pressed {
+                    pal.button_pressed
+                } else if hovered {
+                    pal.button_hover
+                } else {
+                    pal.button
+                };
+                let bdr = if hovered { pal.button_border_hover } else { pal.button_border };
+                (fill, bdr, pal.text, FontRole::UiRegular)
+            }
+        }
+    };
+
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    if !is_filled_cta {
+        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, b, bdr_col);
+    }
+
+    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, role);
+    let sh_sz = if shield { spx(15, scale) } else { 0 };
+    let sh_gap = if shield { spx(5, scale) } else { 0 };
+    let max_tw = (r.w - spx(14, scale) - sh_sz - sh_gap).max(16);
+    let shown = ellipsize(text, label, max_tw, UI_FONT_LPX, scale, role);
+    let tw = text.measure_width(&shown, UI_FONT_LPX, scale, role);
+    let total_w = sh_sz + sh_gap + tw;
+    let start_x = r.x + ((r.w - total_w) / 2).max(spx(6, scale));
+
+    if shield {
+        let sy = r.y + (r.h - sh_sz) / 2;
+        palette::draw_shield_icon(surf, icons, start_x, sy, sh_sz, !enabled);
+    }
+    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+    surf.draw_text(
+        text,
+        start_x + sh_sz + sh_gap,
+        baseline,
+        r.x + r.w - spx(6, scale),
+        &shown,
+        UI_FONT_LPX,
+        scale,
+        role,
+        fg,
+    );
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_button(
@@ -314,54 +590,8 @@ pub fn draw_button(
     pressed: bool,
     shield: bool,
 ) {
-    let b = bdr_px(scale);
-    let bg = if !enabled {
-        pal.button
-    } else if pressed {
-        pal.button_pressed
-    } else if hovered {
-        pal.button_hover
-    } else {
-        pal.button
-    };
-    let bdr_col = if !enabled {
-        pal.button_border_disabled
-    } else if default {
-        pal.accent
-    } else if hovered {
-        pal.button_border_hover
-    } else {
-        pal.button_border
-    };
-    let fg = if enabled { pal.text } else { pal.disabled_text };
-
-    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-    let thick = if default && enabled { b * 2 } else { b };
-    surf.stroke_rect(r.x, r.y, r.w, r.h, thick, bdr_col);
-
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-    let tw = text.measure_width(label, UI_FONT_LPX, scale, FontRole::UiRegular);
-    let sh_sz = if shield { spx(16, scale) } else { 0 };
-    let sh_gap = if shield { spx(4, scale) } else { 0 };
-    let total_w = sh_sz + sh_gap + tw;
-    let start_x = r.x + (r.w - total_w) / 2;
-
-    if shield {
-        let sy = r.y + (r.h - sh_sz) / 2;
-        palette::draw_shield_icon(surf, icons, start_x, sy, sh_sz, !enabled);
-    }
-    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
-    surf.draw_text(
-        text,
-        start_x + sh_sz + sh_gap,
-        baseline,
-        r.x + r.w - spx(4, scale),
-        label,
-        UI_FONT_LPX,
-        scale,
-        FontRole::UiRegular,
-        fg,
-    );
+    let style = if default { ButtonStyle::Primary } else { ButtonStyle::Secondary };
+    draw_button_styled(surf, text, icons, r, label, style, scale, pal, enabled, hovered, pressed, shield);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -385,9 +615,21 @@ pub fn draw_link_button(
     let tw = text
         .measure_width(label, UI_FONT_LPX, scale, FontRole::UiRegular)
         .min((max_w - sh_sz - sh_gap).max(20));
-    let h = lh.max(sh_sz) + spx(2, scale);
+    let h = lh.max(sh_sz) + spx(4, scale);
     let col = if enabled { pal.link } else { pal.disabled_text };
 
+    if hovered && enabled {
+        let pad_h = spx(5, scale);
+        fill_rounded_rect(
+            surf,
+            (x - pad_h / 2).max(0),
+            y,
+            (sh_sz + sh_gap + tw + pad_h).min(max_w),
+            h,
+            h / 2,
+            pal.accent_soft,
+        );
+    }
     if shield {
         let sy = y + (h - sh_sz) / 2;
         palette::draw_shield_icon(surf, icons, x, sy, sh_sz, !enabled);
@@ -412,7 +654,7 @@ pub fn draw_link_button(
 }
 
 // ---------------------------------------------------------------------------
-// Checkbox & Radio Button
+// Checkbox & Anti-Aliased Radio Button
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -429,8 +671,9 @@ pub fn draw_checkbox(
     scale: f32,
     pal: &Palette,
 ) -> Rect {
-    let sz = spx(13, scale);
-    let gap = spx(6, scale);
+    let sz = spx(15, scale);
+    let rad = spx(4, scale);
+    let gap = spx(7, scale);
     let b = bdr_px(scale);
     let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let row_h = lh.max(sz) + spx(2, scale);
@@ -438,10 +681,9 @@ pub fn draw_checkbox(
 
     if checked {
         let fill = if enabled { pal.accent } else { pal.box_disabled };
-        surf.fill_rect(x, by, sz, sz, fill);
-        // Crisp checkmark
+        fill_rounded_rect(surf, x, by, sz, sz, rad, fill);
         let ck = if enabled { pal.on_accent } else { (0xd0, 0xd0, 0xd0) };
-        let t = (scale * 1.3).round().max(1.0) as i32;
+        let t = (scale * 1.4).round().max(1.0) as i32;
         let x1 = x + (sz * 22) / 100;
         let y1 = by + (sz * 52) / 100;
         let x2 = x + (sz * 42) / 100;
@@ -459,8 +701,8 @@ pub fn draw_checkbox(
         } else {
             pal.box_border
         };
-        surf.fill_rect(x, by, sz, sz, bg);
-        surf.stroke_rect(x, by, sz, sz, b, bdr);
+        fill_rounded_rect(surf, x, by, sz, sz, rad, bg);
+        stroke_rounded_rect(surf, x, by, sz, sz, rad, b, bdr);
     }
 
     let tx = x + sz + gap;
@@ -494,13 +736,12 @@ pub fn draw_radio(
     scale: f32,
     pal: &Palette,
 ) -> Rect {
-    let sz = spx(13, scale);
-    let gap = spx(6, scale);
+    let sz = spx(15, scale);
+    let gap = spx(7, scale);
     let b = bdr_px(scale);
     let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let row_h = lh.max(sz) + spx(2, scale);
-    let cx = x + sz / 2;
-    let cy = y + row_h / 2;
+    let by = y + (row_h - sz) / 2;
     let rad = sz / 2;
 
     let bg = if enabled { pal.box_bg } else { pal.box_disabled_bg };
@@ -513,11 +754,14 @@ pub fn draw_radio(
     } else {
         pal.box_border
     };
-    palette::fill_circle(surf, cx, cy, rad, bg);
-    palette::stroke_circle(surf, cx, cy, rad, if checked { b.max(2) } else { b }, ring);
+    fill_rounded_rect(surf, x, by, sz, sz, rad, bg);
+    stroke_rounded_rect(surf, x, by, sz, sz, rad, if checked { (b * 2).max(2) } else { b }, ring);
     if checked {
+        let dot_sz = (sz / 2).max(spx(6, scale)).min(sz - b * 4);
+        let dx = x + (sz - dot_sz) / 2;
+        let dy = by + (sz - dot_sz) / 2;
         let dot_col = if enabled { pal.accent } else { pal.box_disabled };
-        palette::fill_circle(surf, cx, cy, (rad / 2).max(2), dot_col);
+        fill_rounded_rect(surf, dx, dy, dot_sz, dot_sz, dot_sz / 2, dot_col);
     }
 
     let tx = x + sz + gap;
@@ -548,7 +792,7 @@ pub fn draw_line(surf: &mut ShmSurface, x0: i32, y0: i32, x1: i32, y1: i32, thic
 }
 
 // ---------------------------------------------------------------------------
-// ComboBox & SpinBox
+// Modern Rounded ComboBox & SpinBox
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -564,6 +808,14 @@ pub fn draw_combo_box(
     pal: &Palette,
 ) {
     let b = bdr_px(scale);
+    let rad = spx(8, scale).min((r.h / 2).max(0));
+    let bg = if !enabled {
+        mix_rgb(pal.field, pal.dialog, 0.35)
+    } else if hovered {
+        pal.button_hover
+    } else {
+        pal.field
+    };
     let bdr = if !enabled {
         pal.button_border_disabled
     } else if focused {
@@ -573,11 +825,12 @@ pub fn draw_combo_box(
     } else {
         pal.field_border
     };
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.field);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, b, bdr);
+    let bw = if focused && enabled { b * 2 } else { b };
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bdr);
 
-    let arrow_w = spx(16, scale);
-    let pad = spx(4, scale);
+    let arrow_w = spx(22, scale);
+    let pad = spx(9, scale);
     let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
     let shown = ellipsize(
@@ -600,10 +853,9 @@ pub fn draw_combo_box(
         if enabled { pal.field_text } else { pal.disabled_text },
     );
 
-    // Down triangle
     let acx = r.x + r.w - arrow_w / 2;
     let acy = r.y + r.h / 2;
-    let half = spx(3, scale).max(2);
+    let half = spx(4, scale).max(2);
     let tri_col = if enabled { pal.text_dim } else { pal.disabled_text };
     for row in 0..=half {
         let span = half - row;
@@ -626,6 +878,8 @@ pub fn draw_spinbox(
     pal: &Palette,
 ) -> (Rect, Rect) {
     let b = bdr_px(scale);
+    let rad = spx(8, scale).min((r.h / 2).max(0));
+    let bg = if enabled { pal.field } else { mix_rgb(pal.field, pal.dialog, 0.35) };
     let bdr = if !enabled {
         pal.button_border_disabled
     } else if focused {
@@ -633,29 +887,29 @@ pub fn draw_spinbox(
     } else {
         pal.field_border
     };
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.field);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, b, bdr);
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
 
-    let btn_w = spx(16, scale);
+    let btn_w = spx(18, scale);
     let half_h = (r.h - 2 * b) / 2;
     let up_r = Rect::new(r.x + r.w - btn_w - b, r.y + b, btn_w, half_h);
     let down_r = Rect::new(r.x + r.w - btn_w - b, r.y + b + half_h, btn_w, r.h - 2 * b - half_h);
 
     if enabled && hovered_up {
-        surf.fill_rect(up_r.x, up_r.y, up_r.w, up_r.h, pal.button_hover);
+        fill_rounded_rect(surf, up_r.x + b, up_r.y + b, (up_r.w - b * 2).max(2), (up_r.h - b).max(2), spx(3, scale), pal.button_hover);
     }
     if enabled && hovered_down {
-        surf.fill_rect(down_r.x, down_r.y, down_r.w, down_r.h, pal.button_hover);
+        fill_rounded_rect(surf, down_r.x + b, down_r.y, (down_r.w - b * 2).max(2), (down_r.h - b).max(2), spx(3, scale), pal.button_hover);
     }
+    surf.fill_rect(up_r.x, r.y + spx(4, scale), b, (r.h - spx(8, scale)).max(2), pal.border);
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, b, bdr);
+
     let arrow_col = if enabled { pal.text_dim } else { pal.disabled_text };
     let tri_h = spx(2, scale).max(2);
-    // Up arrow
     let ucx = up_r.x + up_r.w / 2;
     let ucy = up_r.y + up_r.h / 2;
     for row in 0..=tri_h {
         surf.fill_rect(ucx - row, ucy - tri_h / 2 + row, row * 2 + 1, 1, arrow_col);
     }
-    // Down arrow
     let dcx = down_r.x + down_r.w / 2;
     let dcy = down_r.y + down_r.h / 2;
     for row in 0..=tri_h {
@@ -668,9 +922,9 @@ pub fn draw_spinbox(
     let s = value.to_string();
     surf.draw_text(
         text,
-        r.x + spx(5, scale),
+        r.x + spx(8, scale),
         baseline,
-        up_r.x - spx(2, scale),
+        up_r.x - spx(3, scale),
         &s,
         UI_FONT_LPX,
         scale,
@@ -795,7 +1049,7 @@ impl TextInputState {
         scale: f32,
         shift: bool,
     ) {
-        let pad = spx(5, scale);
+        let pad = spx(8, scale);
         let rel = (click_x - (rect.x + pad)).max(0);
         let mut best = self.char_len();
         let mut prev_w = 0;
@@ -970,17 +1224,17 @@ impl TextInputState {
         let has_sel = self.anchor != self.cursor;
         let editable = self.enabled && !self.read_only;
         let items = vec![
-            MenuItem::action("cut", "Cut")
+            MenuItem::action("cut", crate::i18n::tr("Cut"))
                 .with_shortcut("Ctrl+X")
                 .with_enabled(editable && has_sel),
-            MenuItem::action("copy", "Copy")
+            MenuItem::action("copy", crate::i18n::tr("Copy"))
                 .with_shortcut("Ctrl+C")
                 .with_enabled(has_sel || !self.text.is_empty()),
-            MenuItem::action("paste", "Paste")
+            MenuItem::action("paste", crate::i18n::tr("Paste"))
                 .with_shortcut("Ctrl+V")
                 .with_enabled(editable),
             MenuItem::Separator,
-            MenuItem::action("select_all", "Select All")
+            MenuItem::action("select_all", crate::i18n::tr("Select All"))
                 .with_shortcut("Ctrl+A")
                 .with_enabled(!self.text.is_empty()),
         ];
@@ -1043,7 +1297,14 @@ pub fn draw_text_input(
     pal: &Palette,
 ) {
     let b = bdr_px(scale);
-    let bg = if state.read_only { pal.dialog } else { pal.field };
+    let rad = spx(8, scale).min((r.h / 2).max(0));
+    let bg = if state.read_only {
+        pal.card2
+    } else if !state.enabled {
+        mix_rgb(pal.field, pal.dialog, 0.35)
+    } else {
+        pal.field
+    };
     let bdr = if !state.enabled {
         pal.button_border_disabled
     } else if focused {
@@ -1053,10 +1314,15 @@ pub fn draw_text_input(
     } else {
         pal.field_border
     };
-    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, b, bdr);
+    let bw = if focused && state.enabled && !state.read_only {
+        b * 2
+    } else {
+        b
+    };
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bdr);
 
-    let pad = spx(5, scale);
+    let pad = spx(8, scale);
     let inner_x = r.x + pad;
     let inner_max = r.x + r.w - pad;
     let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
@@ -1089,7 +1355,15 @@ pub fn draw_text_input(
         let sx0 = x0.min(inner_max);
         let sx1 = x1.min(inner_max);
         if sx1 > sx0 {
-            surf.fill_rect(sx0, r.y + b + spx(2, scale), sx1 - sx0, r.h - 2 * b - spx(4, scale), pal.accent);
+            fill_rounded_rect(
+                surf,
+                sx0,
+                r.y + bw + spx(2, scale),
+                sx1 - sx0,
+                r.h - 2 * bw - spx(4, scale),
+                spx(3, scale),
+                pal.accent,
+            );
             surf.draw_text(
                 text,
                 x0,
@@ -1109,7 +1383,7 @@ pub fn draw_text_input(
         let cb = state.byte_idx(state.cursor);
         let cx = inner_x + text.measure_width(&state.text[..cb], UI_FONT_LPX, scale, FontRole::UiRegular);
         if cx < inner_max {
-            surf.fill_rect(cx, r.y + b + spx(3, scale), b, r.h - 2 * b - spx(6, scale), pal.field_text);
+            surf.fill_rect(cx, r.y + bw + spx(3, scale), b.max(2), r.h - 2 * bw - spx(6, scale), pal.accent);
         }
     }
 }
@@ -1157,8 +1431,8 @@ impl TableState {
 
     pub fn row_at(&self, r: Rect, py: i32, has_header: bool, scale: f32) -> Option<usize> {
         let b = bdr_px(scale);
-        let header_h = if has_header { spx(21, scale) } else { 0 };
-        let row_h = spx(18, scale);
+        let header_h = if has_header { spx(TABLE_HEADER_LPX, scale) } else { 0 };
+        let row_h = spx(TABLE_ROW_LPX, scale);
         let body_y = r.y + b + header_h;
         if py < body_y || py >= r.y + r.h - b {
             return None;
@@ -1169,23 +1443,23 @@ impl TableState {
 
     pub fn visible_count(&self, r: Rect, has_header: bool, scale: f32) -> usize {
         let b = bdr_px(scale);
-        let header_h = if has_header { spx(21, scale) } else { 0 };
-        let row_h = spx(18, scale).max(1);
+        let header_h = if has_header { spx(TABLE_HEADER_LPX, scale) } else { 0 };
+        let row_h = spx(TABLE_ROW_LPX, scale).max(1);
         let body_h = (r.h - 2 * b - header_h).max(0);
         (body_h / row_h) as usize
     }
 
     pub fn compute_sb(&self, r: Rect, has_header: bool, total: usize, scale: f32) -> Option<VScrollbar> {
         let b = bdr_px(scale);
-        let header_h = if has_header { spx(21, scale) } else { 0 };
+        let header_h = if has_header { spx(TABLE_HEADER_LPX, scale) } else { 0 };
         let visible = self.visible_count(r, has_header, scale);
         if total <= visible || visible == 0 {
             return None;
         }
-        let sb_w = spx(15, scale);
-        let body_y = r.y + b + header_h;
-        let body_bottom = r.y + r.h - b;
-        let sbx = r.x + r.w - b - sb_w;
+        let sb_w = spx(12, scale);
+        let body_y = r.y + b + header_h + spx(2, scale);
+        let body_bottom = r.y + r.h - b - spx(2, scale);
+        let sbx = r.x + r.w - b - sb_w - spx(2, scale);
         let sbh = (body_bottom - body_y).max(1);
         VScrollbar::from_counts(
             sbx,
@@ -1196,7 +1470,7 @@ impl TableState {
             total as i32,
             self.scroll as i32,
             spx(20, scale),
-            (14.0 * scale).round() as i32,
+            sb_w,
         )
     }
 
@@ -1278,15 +1552,15 @@ pub fn draw_table(
     pal: &Palette,
 ) {
     let b = bdr_px(scale);
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.table);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, b, pal.field_border);
+    let rad = spx(8, scale).min((r.w.min(r.h) / 2).max(0));
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.table);
 
     let has_header = !headers.is_empty();
-    let header_h = if has_header { spx(21, scale) } else { 0 };
-    let row_h = spx(18, scale);
-    let visible = state.visible_count(r, has_header, scale);
-    let need_sb = rows.len() > visible && visible > 0;
-    let sb_w = if need_sb { spx(15, scale) } else { 0 };
+    let header_h = if has_header { spx(TABLE_HEADER_LPX, scale) } else { 0 };
+    let row_h = spx(TABLE_ROW_LPX, scale);
+    let _visible = state.visible_count(r, has_header, scale);
+    let sb = state.compute_sb(r, has_header, rows.len(), scale);
+    let sb_w = sb.map(|s| s.track_w + spx(4, scale)).unwrap_or(0);
     let content_w = (r.w - 2 * b - sb_w).max(20);
 
     // Compute physical column widths (last column stretches)
@@ -1304,30 +1578,33 @@ pub fn draw_table(
     }
 
     let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-    let pad = spx(4, scale);
+    let pad = spx(8, scale);
 
     // Header bar
     if has_header {
         let hy = r.y + b;
-        surf.fill_rect(r.x + b, hy, content_w, header_h, pal.table);
+        fill_rounded_rect(surf, r.x + b, hy, (r.w - 2 * b).max(4), header_h, (rad - b).max(0), pal.card2);
+        // Flatten header bottom edge cleanly
+        surf.fill_rect(r.x + b, hy + header_h / 2, (r.w - 2 * b).max(4), header_h - header_h / 2, pal.card2);
         let mut cx = r.x + b;
-        let baseline = hy + (header_h - (asc + desc)) / 2 + asc;
+        let (asc_h, desc_h, _) = text.line_metrics(SUB_FONT_LPX, scale, FontRole::UiBold);
+        let baseline = hy + (header_h - (asc_h + desc_h)) / 2 + asc_h;
         for (i, hdr) in headers.iter().enumerate() {
             let cw = col_w[i];
-            let shown = ellipsize(text, hdr, (cw - pad * 2).max(12), UI_FONT_LPX, scale, FontRole::UiRegular);
+            let shown = ellipsize(text, hdr, (cw - pad * 2).max(12), SUB_FONT_LPX, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 cx + pad,
                 baseline,
                 cx + cw - pad,
                 &shown,
-                UI_FONT_LPX,
+                SUB_FONT_LPX,
                 scale,
-                FontRole::UiRegular,
-                pal.text,
+                FontRole::UiBold,
+                pal.text_dim,
             );
             if i + 1 < headers.len() {
-                surf.fill_rect(cx + cw - b, hy, b, header_h, pal.header_line);
+                surf.fill_rect(cx + cw - b, hy + spx(5, scale), b, (header_h - spx(10, scale)).max(2), pal.header_line);
             }
             cx += cw;
         }
@@ -1337,6 +1614,7 @@ pub fn draw_table(
     // Rows
     let body_y = r.y + b + header_h;
     let body_bottom = r.y + r.h - b;
+    let bar_w = spx(3, scale).max(2);
     for (vis_idx, row) in rows.iter().skip(state.scroll).enumerate() {
         let ry = body_y + (vis_idx as i32) * row_h;
         if ry + row_h > body_bottom {
@@ -1346,9 +1624,10 @@ pub fn draw_table(
         let is_sel = state.selected == Some(abs_idx);
         let is_hov = state.hovered == Some(abs_idx);
         if is_sel {
-            surf.fill_rect(r.x + b, ry, content_w, row_h, pal.table_sel);
+            fill_rounded_rect(surf, r.x + b + spx(3, scale), ry + spx(1, scale), (content_w - spx(5, scale)).max(4), row_h - spx(2, scale), spx(5, scale), pal.table_sel);
+            fill_rounded_rect(surf, r.x + b + spx(3, scale), ry + spx(4, scale), bar_w, (row_h - spx(8, scale)).max(4), bar_w / 2, pal.accent);
         } else if is_hov {
-            surf.fill_rect(r.x + b, ry, content_w, row_h, pal.table_hover);
+            fill_rounded_rect(surf, r.x + b + spx(3, scale), ry + spx(1, scale), (content_w - spx(5, scale)).max(4), row_h - spx(2, scale), spx(5, scale), pal.table_hover);
         }
         let fg = if is_sel {
             pal.table_sel_text
@@ -1362,17 +1641,17 @@ pub fn draw_table(
         let baseline = ry + (row_h - (asc + desc)) / 2 + asc;
         for (ci, cell) in row.cells.iter().enumerate().take(ncols) {
             let cw = col_w[ci];
-            let mut text_x = cx + pad;
+            let mut text_x = cx + pad + if ci == 0 { spx(2, scale) } else { 0 };
             if ci == 0 {
                 if let Some(ic) = row.icon {
-                    let isz = spx(14, scale);
+                    let isz = spx(15, scale);
                     let iy = ry + (row_h - isz) / 2;
                     match ic {
                         "drive" => palette::draw_drive_icon(surf, text_x, iy, isz),
                         "cloud" => palette::draw_cloud_icon(surf, text_x, iy, isz),
                         _ => {}
                     }
-                    text_x += isz + spx(4, scale);
+                    text_x += isz + spx(5, scale);
                 }
             }
             let avail = (cx + cw - pad - text_x).max(8);
@@ -1392,24 +1671,13 @@ pub fn draw_table(
         }
     }
 
-    // Vertical scrollbar
-    if let Some(sb) = state.compute_sb(r, has_header, rows.len(), scale) {
-        surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-        let thumb_col = if state.sb_drag.is_some() {
-            pal.scroll_handle_active
-        } else if state.sb_hover {
-            pal.scroll_handle_hover
-        } else {
-            pal.scroll_handle
-        };
-        surf.fill_rect(
-            sb.track_x + b,
-            sb.thumb_y,
-            (sb.track_w - 2 * b).max(1),
-            sb.thumb_h,
-            thumb_col,
-        );
+    // Pill vertical scrollbar
+    if let Some(sb) = sb {
+        draw_pill_scrollbar(surf, &sb, state.sb_drag.is_some(), state.sb_hover, scale, pal);
     }
+
+    // Stroke outer container last so rounded corners look crisp
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, b, pal.field_border);
 }
 
 #[cfg(test)]

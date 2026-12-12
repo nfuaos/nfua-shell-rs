@@ -914,3 +914,174 @@ fn test_resilience_corrupt_files_and_live_startup_memcap_switch() {
         .iter()
         .any(|x| x["name"] == "steady_file.txt"));
 }
+
+#[test]
+fn test_power_command_palette_daemon_protocol_and_safety_guards() {
+    let sb = Sandbox::new("power-palette");
+    let _daemon = sb.spawn_daemon();
+    let _ = sb.wait_idle();
+
+    // 1. Instant Unit & Data Converters
+    for (q, expected_val) in [
+        ("64 gb to mib", "61035.15625 MiB"),
+        ("2 tb to gib", "1862.645149 GiB"),
+        ("512 mb to kb", "512000 KB"),
+        ("1000 mbps to mb/s", "125 MB/s"),
+        ("100 km to mi", "62.13711922 mi"),
+        ("72 f to c", "22.22222222 °C"),
+        ("32 c to f", "89.6 °F"),
+        ("10 kg to lb", "22.04622622 lb"),
+        ("180 cm to ft", "5.905511811 ft"),
+        ("240 mph to kmh", "386.24256 km/h"),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 60, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "calc", "{q}: {r}");
+        assert_eq!(r["best"]["value"], expected_val, "{q}: {r}");
+        assert!(!r["best"]["badge"].as_str().unwrap_or("").is_empty(), "{q}");
+    }
+
+    // 2. Live #HEX / rgb(...) Color Swatch Inspector
+    for (q, expected_hex, expected_rgb) in [
+        ("#0078D7", "#0078D7", json!([0, 120, 215])),
+        ("#FAF5EB", "#FAF5EB", json!([250, 245, 235])),
+        ("rgb(0, 120, 215)", "#0078D7", json!([0, 120, 215])),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 61, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "color", "{q}: {r}");
+        assert_eq!(r["best"]["name"], expected_hex, "{q}: {r}");
+        assert_eq!(r["best"]["color_rgb"], expected_rgb, "{q}: {r}");
+        let sub = r["best"]["sub"].as_str().unwrap_or("");
+        assert!(sub.contains("rgb(") && sub.contains("hsl("), "{q}: {sub}");
+    }
+
+    // 3. 1-line OS commands: theme / lang / wallpaper (+ zero Russian)
+    for (q, kind, target) in [
+        ("theme warm cream", "theme", "warm-cream"),
+        ("theme obsidian", "theme", "nfua-obsidian"),
+        ("theme midnight neon", "theme", "midnight-neon"),
+        ("theme sakura", "theme", "sakura-pastel"),
+        ("theme esports", "theme", "esports-stealth"),
+        ("theme classic", "theme", "classic-sharp"),
+        ("lang uk", "lang", "uk"),
+        ("lang en", "lang", "en"),
+        ("lang de", "lang", "de"),
+        ("lang ja", "lang", "ja"),
+        ("wallpaper borealis", "wallpaper", "borealis"),
+        ("wallpaper comets", "wallpaper", "comets"),
+        ("wallpaper rain", "wallpaper", "rain"),
+        ("wallpaper sakura", "wallpaper", "sakura"),
+        ("wallpaper embers", "wallpaper", "embers"),
+        ("wallpaper synthwave", "wallpaper", "synthwave"),
+        ("wallpaper chevron", "wallpaper", "chevron"),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 62, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "command", "{q}: {r}");
+        assert_eq!(r["best"]["cmd_kind"], kind, "{q}: {r}");
+        assert_eq!(r["best"]["cmd_target"], target, "{q}: {r}");
+    }
+
+    let r_ru = sb
+        .call(json!({"op": "search", "id": 63, "q": "lang ru"}))
+        .unwrap();
+    assert!(
+        !collect_items(&r_ru).iter().any(|it| it["type"] == "command"),
+        "Russian locale must never appear: {r_ru}"
+    );
+
+    // 4. power_exec writes cleanly into sandboxed /tmp XDG_CONFIG_HOME (never real ~/.config)
+    let r_exec = sb
+        .call(json!({"op": "power_exec", "id": 64, "kind": "theme", "target": "warm-cream"}))
+        .unwrap();
+    assert_eq!(r_exec["ok"], true);
+    assert_eq!(r_exec["applied"], true);
+    let theme_path = sb.root.join("xdg_cfg/nfua/shell/theme.json");
+    let theme_val: Value =
+        serde_json::from_str(&fs::read_to_string(&theme_path).unwrap()).unwrap();
+    assert_eq!(theme_val["active_preset"], "warm-cream");
+}
+
+fn search_has(sb: &Sandbox, q: &str, name: &str) -> bool {
+    sb.call(json!({"op": "search", "id": 70, "q": q}))
+        .map(|r| collect_items(&r).iter().any(|x| x["name"] == name))
+        .unwrap_or(false)
+}
+
+fn wait_for(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn write_gamemode(sb: &Sandbox, on: bool) {
+    let dir = sb.runtime_dir.join("nfua/gamemode");
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = dir.join(".sched.tmp");
+    fs::write(&tmp, format!("{{\"on\": {on}}}")).unwrap();
+    fs::rename(&tmp, dir.join("sched.json")).unwrap();
+}
+
+#[test]
+fn test_game_mode_and_manual_pause_hold_live_changes_until_resume() {
+    let sb = Sandbox::new("gamemode-pause");
+    fs::write(sb.files_dir.join("steady_anchor.txt"), "anchor").unwrap();
+    let _daemon = sb.spawn_daemon();
+    let _ = sb.wait_idle();
+    assert!(search_has(&sb, "steady_anchor", "steady_anchor.txt"));
+
+    // Game Mode on: the indexer stops completely (no live events, no saves).
+    write_gamemode(&sb, true);
+    wait_for("Game Mode pause", 5, || {
+        sb.call(json!({"op": "status", "id": 71}))
+            .is_some_and(|st| st["indexer"]["paused"] == "fullscreen" && st["indexer"]["state"] == "paused")
+    });
+    let snap = sb.cache_dir.join("index.db");
+    let snap_mtime = fs::metadata(&snap).and_then(|m| m.modified()).ok();
+    fs::write(sb.files_dir.join("held_back_mayfly.txt"), "x").unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(
+        !search_has(&sb, "held_back_mayfly", "held_back_mayfly.txt"),
+        "live changes must wait while Game Mode is on"
+    );
+    assert_eq!(fs::metadata(&snap).and_then(|m| m.modified()).ok(), snap_mtime);
+
+    // Game Mode off: the held-back change is applied without any other trigger.
+    write_gamemode(&sb, false);
+    wait_for("held-back change after Game Mode", 5, || {
+        search_has(&sb, "held_back_mayfly", "held_back_mayfly.txt")
+    });
+
+    // Manual pause behaves the same way.
+    let _ = sb.call(json!({"op": "pause", "id": 72, "on": true})).unwrap();
+    wait_for("manual pause", 3, || {
+        sb.call(json!({"op": "status", "id": 73}))
+            .is_some_and(|st| st["indexer"]["paused"] == "manual")
+    });
+    fs::write(sb.files_dir.join("manual_hold_cicada.txt"), "x").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(!search_has(&sb, "manual_hold_cicada", "manual_hold_cicada.txt"));
+    let _ = sb.call(json!({"op": "pause", "id": 74, "on": false})).unwrap();
+    wait_for("held-back change after resume", 5, || {
+        search_has(&sb, "manual_hold_cicada", "manual_hold_cicada.txt")
+    });
+    let st = sb.wait_idle();
+    assert_eq!(st["indexer"]["deferred"], 0);
+    assert_eq!(st["indexer"]["reconcile_pending"], false);
+    assert_eq!(st["indexer"]["save_failures"], 0);
+
+    // `find` clamps a huge caller limit and reports whether a ceiling was hit.
+    let batches = sb.call_stream(json!({
+        "op": "find",
+        "id": 75,
+        "q": "",
+        "base": sb.files_dir.to_string_lossy(),
+        "limit": 1_000_000_000_000u64
+    }));
+    let done = batches.iter().find(|b| b.get("done") == Some(&json!(true))).expect("done line");
+    assert!(done["count"].as_u64().unwrap() >= 3);
+    assert!(done.get("truncated").is_some());
+}

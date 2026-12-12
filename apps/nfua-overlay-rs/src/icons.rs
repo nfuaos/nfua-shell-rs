@@ -26,11 +26,8 @@ impl OverlayIcons {
         let sz = size_px.clamp(12, 128);
         let key = (kind.to_string(), sz, colour);
         if !self.cache.contains_key(&key) {
-            if let Some(pm) = render_icon(kind, sz, colour) {
-                self.cache.insert(key.clone(), pm);
-            } else {
-                return None;
-            }
+            let pm = render_icon(kind, sz, colour)?;
+            self.cache.insert(key.clone(), pm);
         }
         self.cache.get(&key)
     }
@@ -43,7 +40,7 @@ fn slot_for(kind: &str) -> Option<&'static str> {
         "fps_cap" => Some("overlay.nav.fps"),
         "vsync" => Some("symbol.refresh"),
         "hud" => Some("overlay.nav.perf"),
-        "clips" => Some("symbol.folder"),
+        "clips" | "folder" => Some("symbol.folder"),
         "settings" => Some("overlay.settings"),
         "chevron" => Some("symbol.chevron-down"),
         _ => None,
@@ -51,7 +48,7 @@ fn slot_for(kind: &str) -> Option<&'static str> {
 }
 
 fn tint_pixmap(mut pm: IconPixmap, colour: Rgb) -> IconPixmap {
-    for px in pm.rgba.chunks_exact_mut(4) {
+    for px in pm.rgba.as_chunks_mut::<4>().0 {
         if px[3] > 0 {
             px[0] = colour.0;
             px[1] = colour.1;
@@ -78,6 +75,36 @@ fn render_icon(kind: &str, size_px: u32, colour: Rgb) -> Option<IconPixmap> {
     let hex = format!("#{:02x}{:02x}{:02x}", colour.0, colour.1, colour.2);
     let slash_hex = "#ef4444";
     let svg = match kind {
+        // Bold hero Instant Replay glyph: two symmetric clockwise arcs + center disc
+        "hero_replay" => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M 5.59 15.70 A 7.4 7.4 0 0 1 10.8 4.70" stroke="{hex}" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="10.2,2.2 14.5,5.0 10.2,7.2" fill="{hex}"/>
+  <path d="M 18.41 8.30 A 7.4 7.4 0 0 1 13.2 19.30" stroke="{hex}" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="13.8,21.8 9.5,19.0 13.8,16.8" fill="{hex}"/>
+  <circle cx="12" cy="12" r="3.4" fill="{hex}"/>
+</svg>"##
+        ),
+        // Bold hero Record glyph: crisp outer ring + solid record disc
+        "hero_record" => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="8.2" stroke="{hex}" stroke-width="2.3"/>
+  <circle cx="12" cy="12" r="4.5" fill="{hex}"/>
+</svg>"##
+        ),
+        // Bold hero Perf HUD glyph: esports speedometer gauge + needle
+        "hero_hud" => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 4.4 17.5 A 8.6 8.6 0 1 1 19.6 17.5"/>
+  <line x1="12" y1="6.3" x2="12" y2="8.4"/>
+  <line x1="6.8" y1="9.0" x2="8.2" y2="10.4"/>
+  <line x1="17.2" y1="9.0" x2="15.8" y2="10.4"/>
+  <line x1="4.8" y1="14.0" x2="6.7" y2="14.0"/>
+  <line x1="19.2" y1="14.0" x2="17.3" y2="14.0"/>
+  <line x1="12" y1="14.2" x2="16.4" y2="9.4" stroke-width="2.4"/>
+  <circle cx="12" cy="14.2" r="1.9" fill="{hex}" stroke="none"/>
+</svg>"##
+        ),
         // Counterclockwise history arrow + clock hands (matching Fluent history)
         "replay" => format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -126,7 +153,7 @@ fn render_icon(kind: &str, size_px: u32, colour: Rgb) -> Option<IconPixmap> {
 </svg>"##
         ),
         // Folder outline (matching Fluent folder)
-        "clips" => format!(
+        "clips" | "folder" => format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <path d="M3.5 6.8a2 2 0 0 1 2-2h4.2l2 2.4h6.8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
 </svg>"##
@@ -182,6 +209,16 @@ fn render_icon(kind: &str, size_px: u32, colour: Rgb) -> Option<IconPixmap> {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2.2" stroke-linecap="round">
   <line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/>
   <line x1="17.5" y1="6.5" x2="6.5" y2="17.5"/>
+</svg>"##
+        ),
+        // Keyboard / Global Hotkeys icon
+        "hotkeys" => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2.8" y="5.8" width="18.4" height="12.4" rx="2.2"/>
+  <line x1="6.4" y1="9.6" x2="8.0" y2="9.6"/>
+  <line x1="11.2" y1="9.6" x2="12.8" y2="9.6"/>
+  <line x1="16.0" y1="9.6" x2="17.6" y2="9.6"/>
+  <line x1="7.2" y1="14.2" x2="16.8" y2="14.2"/>
 </svg>"##
         ),
         _ => return None,

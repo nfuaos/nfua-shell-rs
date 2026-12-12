@@ -12,8 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::session;
 use serde_json::Value;
 use zbus::blocking::Connection as ZbusConnection;
 use zbus::zvariant::{OwnedValue, Value as ZValue};
@@ -26,7 +26,6 @@ pub const TILE_IDS: &[&str] = &[
     "battery_saver",
     "dnd",
     "snip",
-    "compositor",
     "ventilation",
     "mic",
     "screen_off",
@@ -48,11 +47,11 @@ pub const DEFAULT_TILES: &[&str] = &[
     "dnd",
     "snip",
     "mic",
-    "screen_off",
     "clipboard",
     "bluetooth",
     "connect",
     "nightlight",
+    "screen_off",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +165,8 @@ const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+pub const MPRIS_METHOD_TIMEOUT: Duration = Duration::from_millis(500);
+pub const MAX_MPRIS_PLAYERS: usize = 16;
 
 static MPRIS_SESSION_CONN: Mutex<Option<ZbusConnection>> = Mutex::new(None);
 
@@ -245,10 +246,24 @@ fn run_cmd(prog: &str, args: &[&str]) -> Option<(i32, String)> {
 /// deadlock), and on timeout the child is killed by PID and reaped, so it never outlives us.
 /// Returns `(Some((exit_code, stdout)) | None on spawn failure / timeout, child pid)`.
 fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> (Option<(i32, String)>, u32) {
+    run_cmd_bounded_with_stdin(prog, args, None, timeout)
+}
+
+fn run_cmd_bounded_with_stdin(
+    prog: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> (Option<(i32, String)>, u32) {
     let deadline = Instant::now() + timeout;
+    let stdin_cfg = if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let Ok(mut child) = Command::new(prog)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -265,6 +280,11 @@ fn run_cmd_bounded(prog: &str, args: &[&str], timeout: Duration) -> (Option<(i32
         });
     } else {
         drop(tx);
+    }
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
     }
     // Stdout EOF normally means the process is exiting; sleep on the channel, not a busy loop.
     let output = rx.recv_timeout(timeout).ok();
@@ -306,8 +326,9 @@ pub fn spawn_detached(prog: &str, args: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Strip automation markers before launching user desktop apps
-    for (k, _) in env::vars() {
-        if k.starts_with("CLAUDE") || k.starts_with("NFUA_HARNESS") {
+    nfua_common_rs::agent_gate::scrub_command(&mut cmd);
+    for (k, _) in env::vars_os() {
+        if k.to_string_lossy().starts_with("NFUA_HARNESS") {
             cmd.env_remove(k);
         }
     }
@@ -317,32 +338,29 @@ pub fn spawn_detached(prog: &str, args: &[&str]) {
 pub fn tile_meta(id: &str) -> (&'static str, &'static str, &'static str, bool, bool, bool) {
     // (title, icon, icon_off, toggle, opens, close_first)
     match id {
-        "settings" => ("All settings", "settings", "", false, false, false),
-        "network" => ("Network", "network", "network_off", true, true, true),
-        "wifi" => ("Wi-Fi", "wifi", "wifi_off", true, false, false),
-        "airplane" => ("Airplane mode", "airplane", "", true, false, false),
-        "battery_saver" => ("Battery saver", "battery_saver", "", true, false, false),
-        "dnd" => ("Focus assist", "dnd", "", true, false, false),
-        "snip" => ("Screen snip", "snip", "", false, false, true),
-        "compositor" => ("Compositor", "layers", "", true, false, false),
-        "ventilation" => ("Ventilation", "fan", "", true, false, false),
-        "mic" => ("Microphone", "mic", "mic_off", true, false, false),
-        "screen_off" => ("Screen off", "screen_off", "", false, false, true),
-        "clipboard" => ("Clipboard", "clipboard", "", false, false, true),
-        "bluetooth" => ("Bluetooth", "bluetooth", "bluetooth_off", true, false, false),
-        "connect" => ("Connect", "connect", "", false, false, false),
-        "nightlight" => ("Night light", "night", "", true, false, false),
-        "brightness" => ("Brightness", "sun", "", true, false, false),
-        "taskmgr" => ("Task Manager", "pulse", "", false, false, false),
-        "search" => ("Search", "search", "", false, false, true),
-        _ => ("Tile", "settings", "", false, false, false),
+        "settings" => (i18n::tr("All settings"), "settings", "", false, false, false),
+        "network" => (i18n::tr("Network"), "network", "network_off", true, true, true),
+        "wifi" => (i18n::tr("Wi-Fi"), "wifi", "wifi_off", true, false, false),
+        "airplane" => (i18n::tr("Airplane mode"), "airplane", "", true, false, false),
+        "battery_saver" => (i18n::tr("Battery saver"), "battery_saver", "", true, false, false),
+        "dnd" => (i18n::tr("Focus assist"), "dnd", "", true, false, false),
+        "snip" => (i18n::tr("Screen snip"), "snip", "", false, false, true),
+        "ventilation" => (i18n::tr("Ventilation"), "fan", "", true, false, false),
+        "mic" => (i18n::tr("Microphone"), "mic", "mic_off", true, false, false),
+        "screen_off" => (i18n::tr("Screen off"), "screen_off", "", false, false, true),
+        "clipboard" => (i18n::tr("Clipboard"), "clipboard", "", false, false, true),
+        "bluetooth" => (i18n::tr("Bluetooth"), "bluetooth", "bluetooth_off", true, false, false),
+        "connect" => (i18n::tr("Connect"), "connect", "", false, false, false),
+        "nightlight" => (i18n::tr("Night light"), "night", "", true, false, false),
+        "brightness" => (i18n::tr("Brightness"), "sun", "", true, false, false),
+        "taskmgr" => (i18n::tr("Task Manager"), "pulse", "", false, false, false),
+        "search" => (i18n::tr("Search"), "search", "", false, false, true),
+        _ => (i18n::tr("Tile"), "settings", "", false, false, false),
     }
 }
 
 pub fn tile_settings_cmd(id: &str) -> Option<(&'static str, &'static [&'static str])> {
     match id {
-        "compositor" if session::nfua_wm_active() => None,
-        "compositor" => Some(("xfwm4-tweaks-settings", &[])),
         "mic" => Some(("nfua-sound", &["--tab", "recording"])),
         "dnd" => Some(("nfua-settings", &["--page", "notifications"])),
         "network" | "wifi" | "airplane" => Some(("nfua-settings", &["--page", "network"])),
@@ -416,21 +434,12 @@ fn osd_command() -> Option<String> {
 }
 
 pub fn make_initial_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileState {
-    let (title, icon, icon_off, toggle, opens, close_first) = tile_meta(id);
+    let (title, icon, _icon_off, toggle, opens, close_first) = tile_meta(id);
     let present = tile_present(id);
     let (on, label, sub, ic) = if id == "dnd" {
         (Some(dnd_active), title.to_string(), dnd_sub, icon.to_string())
     } else {
-        (
-            None,
-            title.to_string(),
-            None,
-            if toggle && !icon_off.is_empty() {
-                icon.to_string()
-            } else {
-                icon.to_string()
-            },
-        )
+        (None, title.to_string(), None, icon.to_string())
     };
     TileState {
         id: id.to_string(),
@@ -461,13 +470,17 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
                 let name = stub_read("network", "");
                 let on = !name.is_empty();
                 st.on = Some(on);
-                st.label = if on { name } else { "Not connected".into() };
+                st.label = if on { name } else { i18n::tr("Not connected").into() };
                 st.icon = if on { "network".into() } else { "network_off".into() };
             }
             "mic" => {
                 let on = stub_read("mic", "1") == "1";
                 st.on = Some(on);
-                st.label = if on { "Microphone".into() } else { "Mic muted".into() };
+                st.label = if on {
+                    i18n::tr("Microphone").into()
+                } else {
+                    i18n::tr("Mic muted").into()
+                };
                 st.icon = if on { "mic".into() } else { "mic_off".into() };
             }
             _ => {
@@ -493,19 +506,6 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
     }
 
     match id {
-        // Our own window manager has nothing to switch; asking the other one's settings starts a service.
-        "compositor" if session::nfua_wm_active() => {
-            st.available = false;
-            st.on = Some(false);
-        }
-        "compositor" => {
-            if let Some((rc, out)) =
-                run_cmd("xfconf-query", &["-c", "xfwm4", "-p", "/general/use_compositing"])
-            {
-                st.available = rc == 0;
-                st.on = Some(out.trim() == "true");
-            }
-        }
         "mic" => {
             let mut on = None;
             if which_exe("wpctl").is_some() {
@@ -526,13 +526,17 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
             match on {
                 Some(v) => {
                     st.on = Some(v);
-                    st.label = if v { "Microphone".into() } else { "Mic muted".into() };
+                    st.label = if v {
+                        i18n::tr("Microphone").into()
+                    } else {
+                        i18n::tr("Mic muted").into()
+                    };
                     st.icon = if v { "mic".into() } else { "mic_off".into() };
                 }
                 None => {
                     st.on = None;
                     st.available = false;
-                    st.label = "No microphone".into();
+                    st.label = i18n::tr("No microphone").into();
                     st.icon = "mic_off".into();
                 }
             }
@@ -555,7 +559,11 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
                 }
                 let on = !active_name.is_empty();
                 st.on = Some(on);
-                st.label = if on { active_name } else { "Not connected".into() };
+                st.label = if on {
+                    active_name
+                } else {
+                    i18n::tr("Not connected").into()
+                };
                 st.icon = if on { "network".into() } else { "network_off".into() };
             } else {
                 st.available = false;
@@ -566,26 +574,21 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
                 let on = out.trim() == "enabled";
                 st.on = Some(on);
                 st.icon = if on { "wifi".into() } else { "wifi_off".into() };
-                st.label = "Wi-Fi".into();
+                st.label = i18n::tr("Wi-Fi").into();
             } else {
                 st.available = false;
             }
         }
         "airplane" => {
-            if let Some((0, out)) = run_cmd("nmcli", &["-t", "radio", "all"]) {
-                // nmcli -t radio all -> "WIFI-HW:WIFI:WWAN-HW:WWAN" e.g. "enabled:disabled:enabled:disabled"
-                let parts: Vec<&str> = out.trim().split(':').collect();
-                let wifi_on = parts.get(1).is_some_and(|v| *v == "enabled");
-                let wwan_on = parts.get(3).is_some_and(|v| *v == "enabled");
-                st.on = Some(!wifi_on && !wwan_on);
-            } else if let Some((0, out)) = run_cmd("rfkill", &["-no", "SOFT"]) {
-                let any_unblocked = out.lines().any(|l| l.trim() == "unblocked");
-                let any_present = out.lines().any(|l| !l.trim().is_empty());
-                if any_present {
-                    st.on = Some(!any_unblocked);
-                } else {
-                    st.available = false;
-                }
+            let nmcli_out = run_cmd("nmcli", &["-t", "radio", "all"])
+                .filter(|(rc, _)| *rc == 0)
+                .map(|(_, s)| s);
+            let rfkill_out = run_cmd("rfkill", &["-no", "TYPE,SOFT"])
+                .filter(|(rc, _)| *rc == 0)
+                .map(|(_, s)| s)
+                .or_else(|| read_sysfs_rfkill_summary(&sysfs_root()));
+            if let Some(on) = airplane_state_from(nmcli_out.as_deref(), rfkill_out.as_deref()) {
+                st.on = Some(on);
             } else {
                 st.available = false;
             }
@@ -636,14 +639,14 @@ pub fn read_tile(id: &str, dnd_active: bool, dnd_sub: Option<String>) -> TileSta
                 st.available = true;
             } else {
                 st.on = None;
-                st.label = "Brightness".into();
+                st.label = i18n::tr("Brightness").into();
                 st.available = false;
             }
         }
         "ventilation" => {
             if let Some(cfg) = load_ha_config().filter(|c| !c.switch.is_empty()) {
                 let title = if cfg.title.is_empty() {
-                    "Ventilation".to_string()
+                    i18n::tr("Ventilation").to_string()
                 } else {
                     cfg.title.clone()
                 };
@@ -740,21 +743,6 @@ pub fn activate_tile(id: &str, current: Option<bool>) -> Option<TileState> {
         "search" => {
             spawn_detached("nfua-search", &["--show"]);
             None
-        }
-        "compositor" if session::nfua_wm_active() => Some(read_tile(id, false, None)),
-        "compositor" => {
-            let _ = run_cmd(
-                "xfconf-query",
-                &[
-                    "-c",
-                    "xfwm4",
-                    "-p",
-                    "/general/use_compositing",
-                    "-s",
-                    if cur { "false" } else { "true" },
-                ],
-            );
-            Some(read_tile(id, false, None))
         }
         "mic" => {
             let mute_arg = if cur { "1" } else { "0" };
@@ -1137,23 +1125,128 @@ pub fn set_default_sink(name: &str) {
 // MPRIS Media Players (real zbus session D-Bus + NFUA_AC_STUB parity)
 // ---------------------------------------------------------------------------
 
-fn with_mpris_conn<T, F>(mut f: F) -> Option<T>
+fn open_mpris_session_conn() -> Option<ZbusConnection> {
+    zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(MPRIS_METHOD_TIMEOUT)
+        .build()
+        .ok()
+}
+
+fn with_conn_slot<C: Clone, T, E, F>(
+    slot: &Mutex<Option<C>>,
+    open: impl Fn() -> Option<C>,
+    mut f: F,
+) -> Option<T>
+where
+    F: FnMut(&C) -> Result<T, E>,
+{
+    let conn = {
+        let mut guard = slot.lock().ok()?;
+        if guard.is_none() {
+            *guard = open();
+        }
+        guard.clone()?
+    };
+    match f(&conn) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            let conn2 = open()?;
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(conn2.clone());
+            }
+            f(&conn2).ok()
+        }
+    }
+}
+
+fn with_mpris_conn<T, F>(f: F) -> Option<T>
 where
     F: FnMut(&ZbusConnection) -> zbus::Result<T>,
 {
-    let mut guard = MPRIS_SESSION_CONN.lock().ok()?;
-    if guard.is_none() {
-        *guard = ZbusConnection::session().ok();
-    }
-    let conn = guard.as_ref()?;
-    match f(conn) {
-        Ok(v) => Some(v),
-        Err(_) => {
-            *guard = ZbusConnection::session().ok();
-            let conn2 = guard.as_ref()?;
-            f(conn2).ok()
+    with_conn_slot(&MPRIS_SESSION_CONN, open_mpris_session_conn, f)
+}
+
+pub fn select_mpris_bus_names(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|bus| bus.starts_with(MPRIS_PREFIX))
+        .take(MAX_MPRIS_PLAYERS)
+        .collect()
+}
+
+pub fn rfkill_bluetooth_unblocked(rfkill_type_soft: &str) -> bool {
+    rfkill_type_soft.lines().any(|line| {
+        let mut it = line.split_whitespace();
+        it.next()
+            .is_some_and(|t| t.eq_ignore_ascii_case("bluetooth"))
+            && it.next().is_some_and(|s| s == "unblocked")
+    })
+}
+
+pub fn rfkill_any_unblocked(rfkill_type_soft: &str) -> Option<bool> {
+    let mut any_present = false;
+    let mut any_unblocked = false;
+    for line in rfkill_type_soft.lines() {
+        let mut it = line.split_whitespace();
+        let Some(_kind) = it.next() else {
+            continue;
+        };
+        let Some(soft) = it.next() else {
+            continue;
+        };
+        any_present = true;
+        if soft == "unblocked" {
+            any_unblocked = true;
         }
     }
+    any_present.then_some(any_unblocked)
+}
+
+pub fn read_sysfs_rfkill_summary(sysfs: &Path) -> Option<String> {
+    let base = sysfs.join("class/rfkill");
+    let rd = fs::read_dir(base).ok()?;
+    let mut out = String::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(kind) = fs::read_to_string(p.join("type")) else {
+            continue;
+        };
+        let Ok(soft) = fs::read_to_string(p.join("soft")) else {
+            continue;
+        };
+        let kind = kind.trim();
+        if kind.is_empty() {
+            continue;
+        }
+        let state = if soft.trim() == "0" {
+            "unblocked"
+        } else {
+            "blocked"
+        };
+        out.push_str(kind);
+        out.push(' ');
+        out.push_str(state);
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn airplane_state_from(nmcli_out: Option<&str>, rfkill_out: Option<&str>) -> Option<bool> {
+    if let Some(nm) = nmcli_out {
+        // nmcli -t radio all -> "WIFI-HW:WIFI:WWAN-HW:WWAN" e.g. "enabled:disabled:enabled:disabled"
+        let parts: Vec<&str> = nm.trim().split(':').collect();
+        let wifi_on = parts.get(1).is_some_and(|v| *v == "enabled");
+        let wwan_on = parts.get(3).is_some_and(|v| *v == "enabled");
+        if wifi_on || wwan_on {
+            return Some(false);
+        }
+        let bt_on = rfkill_out.is_some_and(rfkill_bluetooth_unblocked);
+        return Some(!bt_on);
+    }
+    rfkill_out
+        .and_then(rfkill_any_unblocked)
+        .map(|any_unblocked| !any_unblocked)
 }
 
 fn zval_string(v: &ZValue<'_>) -> Option<String> {
@@ -1330,10 +1423,7 @@ pub fn read_media_players() -> Vec<MediaPlayer> {
         )?;
         let names: Vec<String> = reply.body().deserialize()?;
         let mut found = Vec::new();
-        for bus in names {
-            if !bus.starts_with(MPRIS_PREFIX) {
-                continue;
-            }
+        for bus in select_mpris_bus_names(names) {
             let Ok(props_msg) = conn.call_method(
                 Some(bus.as_str()),
                 MPRIS_PATH,
@@ -1583,6 +1673,38 @@ fn http_plain_request(
     serde_json::from_str::<Value>(body_str.trim()).ok()
 }
 
+/// Format a `curl -K -` stdin config line carrying the Bearer token so the
+/// secret never appears in `/proc/<pid>/cmdline`. Strips control characters
+/// (`\r`, `\n`, `\0`, etc.), quotes, and backslashes to prevent config/header injection.
+fn build_curl_auth_config(token: &str) -> String {
+    let clean: String = token
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\')
+        .collect();
+    format!("header = \"Authorization: Bearer {clean}\"\n")
+}
+
+fn build_ha_curl_args<'a>(method: &'a str, full_url: &'a str, body: Option<&'a str>) -> Vec<&'a str> {
+    let mut args: Vec<&str> = vec![
+        "-sS",
+        "-f",
+        "--max-time",
+        "2",
+        "-X",
+        method,
+        "-K",
+        "-",
+        "-H",
+        "Content-Type: application/json",
+    ];
+    if let Some(b) = body {
+        args.push("-d");
+        args.push(b);
+    }
+    args.push(full_url);
+    args
+}
+
 fn ha_request(cfg: &HaConfig, method: &str, path: &str, body: Option<&str>) -> Option<Value> {
     if cfg.urls.is_empty() {
         return None;
@@ -1598,25 +1720,16 @@ fn ha_request(cfg: &HaConfig, method: &str, path: &str, body: Option<&str>) -> O
             }
         } else if base.starts_with("https://") && which_exe("curl").is_some() {
             let full = format!("{base}{path}");
-            let auth = format!("Authorization: Bearer {token}");
-            let mut args: Vec<&str> = vec![
-                "-sS",
-                "-f",
-                "--max-time",
-                "2",
-                "-X",
-                method,
-                "-H",
-                &auth,
-                "-H",
-                "Content-Type: application/json",
-            ];
-            if let Some(b) = body {
-                args.push("-d");
-                args.push(b);
-            }
-            args.push(&full);
-            if let Some((0, out)) = run_cmd("curl", &args) {
+            let args = build_ha_curl_args(method, &full, body);
+            let cfg_stdin = build_curl_auth_config(&token);
+            if let Some((0, out)) = run_cmd_bounded_with_stdin(
+                "curl",
+                &args,
+                Some(cfg_stdin.as_bytes()),
+                RUN_CMD_TIMEOUT,
+            )
+            .0
+            {
                 if let Ok(v) = serde_json::from_str::<Value>(out.trim()) {
                     return Some(v);
                 }
@@ -1882,7 +1995,11 @@ pub fn parse_bluetoothctl_info(addr: &str, fallback_name: &str, info: &str) -> B
 }
 
 pub fn bt_device_line(dev: &BtDevice) -> String {
-    let base = if dev.connected { "Connected" } else { "Paired" };
+    let base = if dev.connected {
+        i18n::tr("Connected")
+    } else {
+        i18n::tr("Paired")
+    };
     match dev.battery {
         Some(pct) => format!("{base} · {pct} %"),
         None => base.to_string(),
@@ -2117,7 +2234,9 @@ impl CaffeineInhibitor {
             stub_log(&format!("caffeine on {}", self.until));
             return;
         }
-        if env::vars().any(|(k, _)| k.starts_with("CLAUDE")) {
+        if nfua_common_rs::agent_gate::current_env_is_agent()
+            || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
+        {
             return;
         }
         if let Some(exe) = which_exe("systemd-inhibit") {
@@ -2256,5 +2375,94 @@ mod tests {
         assert!(http_plain_request(base, "GET", "/api/states/x", "tok\nX: y", None).is_none());
         assert!(http_plain_request("http://h\r\n:80", "GET", "/", "t", None).is_none());
         assert!(http_plain_request("https://example.invalid", "GET", "/", "t", None).is_none());
+    }
+
+    #[test]
+    fn ha_curl_hides_token_from_argv_and_sanitizes_stdin_config() {
+        let dirty = "sec\"ret\r\nheader = \"X-Evil: 1\"\0\\tail";
+        let cfg = build_curl_auth_config(dirty);
+        assert_eq!(
+            cfg,
+            "header = \"Authorization: Bearer secretheader = X-Evil: 1tail\"\n"
+        );
+        assert!(!cfg[..cfg.len() - 1].contains('\n'));
+        assert!(!cfg.contains('\r'));
+        assert!(!cfg.contains('\0'));
+
+        let url = "https://ha.local:8123/api/states/sensor.temp";
+        let args = build_ha_curl_args("GET", url, None);
+        assert!(args.windows(2).any(|w| w == ["-K", "-"]));
+        assert!(args.iter().all(|a| !a.contains("Authorization") && !a.contains("Bearer")));
+        assert_eq!(args.last().copied(), Some(url));
+
+        // Verify piped stdin delivery works cleanly through run_cmd_bounded_with_stdin
+        let (res, _) = run_cmd_bounded_with_stdin("cat", &[], Some(cfg.as_bytes()), Duration::from_secs(2));
+        assert_eq!(res, Some((0, cfg)));
+    }
+
+    #[test]
+    fn airplane_state_includes_bluetooth_rfkill_and_mpris_cap_is_16() {
+        // Wi-Fi & WWAN off in nmcli, but Bluetooth unblocked in rfkill -> NOT in airplane mode!
+        assert_eq!(
+            airplane_state_from(
+                Some("enabled:disabled:enabled:disabled\n"),
+                Some("wlan blocked\nbluetooth unblocked\n")
+            ),
+            Some(false)
+        );
+        // Wi-Fi, WWAN, and Bluetooth all blocked -> airplane mode ON!
+        assert_eq!(
+            airplane_state_from(
+                Some("enabled:disabled:enabled:disabled\n"),
+                Some("wlan blocked\nbluetooth blocked\n")
+            ),
+            Some(true)
+        );
+        // Wi-Fi on -> airplane mode OFF even if rfkill unavailable
+        assert_eq!(
+            airplane_state_from(Some("enabled:enabled:enabled:disabled\n"), None),
+            Some(false)
+        );
+        // No nmcli -> rfkill fallback checks all radios including bluetooth
+        assert_eq!(
+            airplane_state_from(None, Some("wlan blocked\nbluetooth unblocked\n")),
+            Some(false)
+        );
+        assert_eq!(
+            airplane_state_from(None, Some("wlan blocked\nbluetooth blocked\n")),
+            Some(true)
+        );
+
+        // sysfs class/rfkill helper
+        let tmp = env::temp_dir().join(format!("nfua-ac-rfkill-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("class/rfkill/rfkill0")).unwrap();
+        fs::write(tmp.join("class/rfkill/rfkill0/type"), "bluetooth\n").unwrap();
+        fs::write(tmp.join("class/rfkill/rfkill0/soft"), "0\n").unwrap();
+        let sum = read_sysfs_rfkill_summary(&tmp).unwrap();
+        assert_eq!(
+            airplane_state_from(Some("enabled:disabled:enabled:disabled\n"), Some(&sum)),
+            Some(false)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        // MPRIS player bus list capped at 16
+        let mut names = vec!["org.freedesktop.DBus".to_string()];
+        for i in 0..30 {
+            names.push(format!("org.mpris.MediaPlayer2.player{i}"));
+        }
+        let picked = select_mpris_bus_names(names);
+        assert_eq!(picked.len(), MAX_MPRIS_PLAYERS);
+        assert_eq!(picked[0], "org.mpris.MediaPlayer2.player0");
+        assert_eq!(picked[15], "org.mpris.MediaPlayer2.player15");
+
+        // Mutex is released before invoking callback inside with_conn_slot
+        let slot: Mutex<Option<u32>> = Mutex::new(None);
+        let got = with_conn_slot(&slot, || Some(42u32), |c| -> Result<bool, ()> {
+            assert_eq!(*c, 42);
+            assert!(slot.try_lock().is_ok(), "mutex must NOT be held across D-Bus call");
+            Ok(true)
+        });
+        assert_eq!(got, Some(true));
     }
 }

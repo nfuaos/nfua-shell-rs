@@ -4,8 +4,8 @@
 //! - Every test creates its own temp directory under `/tmp/nfua-rust-lab-backup-test-*`
 //!   and sets `NFUA_BACKUP_TEST=1` + `NFUA_BACKUP_FENCE=<sandbox_root>`.
 //! - Never touches real user home, real backups, real external drives, real keyring, or `:0`.
-//! - Live X11 GUI test uses private `Xvfb :456` (within assigned slice `:455..:459`) with
-//!   `prlimit --core=1:1` and RAII `Drop` cleanup.
+//! - Live X11 GUI test uses private `Xvfb :456` (or `$NFUA_BACKUP_TEST_DISPLAY`, never below
+//!   `:100`) with `prlimit --core=1:1` and RAII `Drop` cleanup.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::agent_gate::READONLY_VAR;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::Value;
 use x11rb::connection::Connection;
@@ -279,9 +280,30 @@ impl XvfbGuard {
 
 impl Drop for XvfbGuard {
     fn drop(&mut self) {
+        // SIGTERM to this exact server (its own PID), SIGKILL only if it ignores it.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Hidden display for the live GUI test (`NFUA_BACKUP_TEST_DISPLAY`, default 456).
+fn test_display() -> u32 {
+    std::env::var("NFUA_BACKUP_TEST_DISPLAY")
+        .or_else(|_| std::env::var("NFUA_BACKUP_TEST_XVFB"))
+        .ok()
+        .and_then(|v| v.trim_start_matches(':').parse().ok())
+        .filter(|n| *n >= 100)
+        .unwrap_or(456)
 }
 
 #[test]
@@ -325,7 +347,7 @@ fn test_safety_gate_blocks_mutations_allows_reads() {
     assert_eq!(rc, 0);
     assert_eq!(res["done"], true);
 
-    for (var, val) in [("CLAUDECODE", "1"), ("NFUA_BACKUP_READONLY", "1")] {
+    for (var, val) in [(READONLY_VAR, "1"), ("NFUA_BACKUP_READONLY", "1")] {
         let gate_env = [(var, val)];
 
         // Mutations MUST be refused
@@ -352,6 +374,12 @@ fn test_safety_gate_blocks_mutations_allows_reads() {
         let out = sb.run(&["--set", "schedule=daily"], &gate_env);
         assert_eq!(out.status.code(), Some(1));
 
+        // Non-schedule/target/kind keys must ALSO be refused by the automation gate
+        let out2 = sb.run(&["--set", "excludes=[]"], &gate_env);
+        assert_eq!(out2.status.code(), Some(1));
+        let out3 = sb.run(&["--set", "my_files=[]"], &gate_env);
+        assert_eq!(out3.status.code(), Some(1));
+
         // Read-only commands MUST succeed
         let (rc, list) = sb.run_json(&["--list", "--json"], &gate_env);
         assert_eq!(rc, 0);
@@ -360,6 +388,19 @@ fn test_safety_gate_blocks_mutations_allows_reads() {
         let (rc, plan) = sb.run_json(&["--plan", "backup"], &gate_env);
         assert_eq!(rc, 0);
         assert_eq!(plan["would_run"], true);
+        // Planning counts files without writing anything (no scratch folder either).
+        assert!(plan["files"].as_u64().unwrap_or(0) >= 5, "{plan}");
+        assert!(
+            !sb.run_dir.join("backup").exists(),
+            "planning must not create a scratch folder"
+        );
+
+        // Exporting a profile writes a file: refused.
+        let out_profile = sb.root.join("read-only-export.json");
+        let (rc, r) = sb.run_json(&["--export-profile", out_profile.to_str().unwrap()], &gate_env);
+        assert_eq!(rc, 1, "{r}");
+        assert_eq!(r["done"], false);
+        assert!(!out_profile.exists());
 
         let (rc, _st) = sb.run_json(&["--status"], &gate_env);
         assert_eq!(rc, 0);
@@ -531,6 +572,85 @@ fn test_full_backup_incremental_restore_conflicts_and_delete() {
     assert!(set_dir.join(&v2).is_dir());
 }
 
+/// Every file and folder below `p` with its bytes and permission bits.
+fn tree_bytes(p: &Path) -> Vec<(PathBuf, Vec<u8>, u32)> {
+    let mut out = Vec::new();
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            let m = fs::symlink_metadata(&path).unwrap();
+            let bytes = if m.is_dir() {
+                stack.push(path.clone());
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            out.push((path, bytes, m.permissions().mode() & 0o7777));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn test_restore_replace_rolls_back_on_failure_and_keeps_undo_copy() {
+    let sb = Sandbox::new("rollback");
+    let usb = sb.usb.to_string_lossy().to_string();
+    let (rc, _) = sb.run_json(&["--target", &usb], &[]);
+    assert_eq!(rc, 0);
+    let (rc, r1) = sb.run_json(&["--run"], &[]);
+    assert_eq!(rc, 0, "backup failed: {r1}");
+    let v1 = r1["name"].as_str().unwrap().to_string();
+
+    // Change two files after the backup, so a replace restore has real work to undo.
+    write_file(&sb.home.join("Documents/report.txt"), "edited after the backup\n");
+    write_file(&sb.home.join("Documents/notes/todo.md"), "- bread\n- eggs\n");
+    write_file(&sb.home.join("Documents/later.txt"), "made after the backup\n");
+    let docs = sb.home.join("Documents");
+    let before = tree_bytes(&docs);
+    let restore = [
+        "--restore",
+        &v1,
+        "--item",
+        "home/Documents",
+        "--conflict",
+        "replace",
+        "--yes",
+    ];
+
+    // The second replacement fails: the first one must be put back, exit code is 1.
+    let (rc, rr) = sb.run_json(&restore, &[("NFUA_BACKUP_TEST_FAIL_RESTORE_AT", "1")]);
+    assert_eq!(rc, 1, "a failed restore must exit non-zero: {rr}");
+    assert_eq!(rr["done"], false);
+    assert_eq!(rr["rolled_back"], true, "{rr}");
+    assert_eq!(rr["rollback_incomplete"], false, "{rr}");
+    assert_eq!(tree_bytes(&docs), before, "live files must be byte-identical");
+    let undo = PathBuf::from(rr["undo_dir"].as_str().unwrap());
+    assert!(undo.starts_with(sb.home.join(".local/state")), "{}", undo.display());
+    let journal = fs::read_to_string(undo.join("restore-journal.txt")).unwrap();
+    assert!(journal.trim_end().ends_with("rolled-back"), "{journal}");
+
+    // Without the failure the restore lands and keeps the replaced files.
+    let (rc, rr) = sb.run_json(&restore, &[]);
+    assert_eq!(rc, 0, "{rr}");
+    assert_eq!(rr["replaced"], 2, "{rr}");
+    assert_eq!(
+        fs::read_to_string(docs.join("report.txt")).unwrap(),
+        "quarterly numbers\n"
+    );
+    assert_eq!(
+        fs::read_to_string(docs.join("later.txt")).unwrap(),
+        "made after the backup\n"
+    );
+    let undo = PathBuf::from(rr["undo_dir"].as_str().unwrap());
+    let kept = undo
+        .join("files")
+        .join(sb.home.strip_prefix("/").unwrap())
+        .join("Documents/report.txt");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "edited after the backup\n");
+}
+
 #[test]
 fn test_drive_disconnect_and_uuid_rediscovery() {
     let sb = Sandbox::new("drive");
@@ -626,7 +746,8 @@ fn test_live_x11_gui_navigation_ipc_and_geom_zero_drift() {
     let (rc, _) = sb.run_json(&["--run"], &[]);
     assert_eq!(rc, 0);
 
-    let xvfb = XvfbGuard::start(456);
+    let disp_num = test_display();
+    let xvfb = XvfbGuard::start(disp_num);
     let mut env = sb.base_env();
     env.insert("DISPLAY".into(), xvfb.disp.clone());
     env.insert("NFUA_SCALE_FACTOR".into(), "2".into());
@@ -668,7 +789,7 @@ fn test_live_x11_gui_navigation_ipc_and_geom_zero_drift() {
     ));
 
     let sock = sb.run_dir.join(format!(
-        "nfua-backup-{}-456.sock",
+        "nfua-backup-{}-{disp_num}.sock",
         nfua_common_rs::paths::real_uid()
     ));
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -775,4 +896,344 @@ fn test_live_x11_gui_navigation_ipc_and_geom_zero_drift() {
         .expect("run --standalone --shot");
     assert!(out.status.success());
     assert!(fs::metadata(&shot).unwrap().len() > 10_000);
+
+    // Verify Cozy Warm modern_colors + Modern Rounded & Classic Sharp UI styles render cleanly
+    let warm_theme = sb.home.join(".config/nfua/shell/theme.json");
+    write_file(
+        &warm_theme,
+        &serde_json::json!({
+            "apps": "light",
+            "shell": "light",
+            "accent": "#c85a32",
+            "ui_style": "modern",
+            "active_preset": "warm-cream",
+            "modern_colors": {
+                "canvas": "#faf5eb",
+                "sidebar": "#f2ece1",
+                "card": "#fffdf8",
+                "card2": "#f7f2e8",
+                "hover": "#eae3d8",
+                "border": "#ddd4c6",
+                "border_strong": "#c4b9a9",
+                "text": "#2c241e",
+                "muted": "#645549"
+            }
+        })
+        .to_string(),
+    );
+    let mut env_warm = sb.base_env();
+    env_warm.insert("DISPLAY".into(), xvfb.disp.clone());
+    env_warm.insert("NFUA_SCALE_FACTOR".into(), "2".into());
+    let shot_warm = sb.root.join("cozy_warm_modern.png");
+    let out_warm = Command::new("prlimit")
+        .args([
+            "--core=1:1",
+            bin_path(),
+            "--standalone",
+            "--shot",
+            shot_warm.to_str().unwrap(),
+        ])
+        .env_clear()
+        .envs(&env_warm)
+        .output()
+        .expect("run Cozy Warm --shot");
+    assert!(out_warm.status.success());
+    assert!(fs::metadata(&shot_warm).unwrap().len() > 10_000);
+}
+
+#[test]
+fn test_portable_profile_cli_export_inspect_dry_run_gate_and_import() {
+    let sb_src = Sandbox::new("prof_src");
+    let sb_dst = Sandbox::new("prof_dst");
+
+    // Populate source personality configs in sb_src
+    let nfua_src = sb_src.home.join(".config/nfua");
+    write_file(
+        &nfua_src.join("shell/theme.json"),
+        &serde_json::json!({
+            "apps": "dark",
+            "shell": "dark",
+            "accent": "#f59e0b",
+            "ui_style": "modern",
+            "active_preset": "amber-dusk"
+        })
+        .to_string(),
+    );
+    write_file(
+        &nfua_src.join("desktop/config.json"),
+        &serde_json::json!({
+            "wallpaper": {
+                "mode": "picture",
+                "image": format!("{}/Pictures/home-view.png", sb_src.home.display())
+            }
+        })
+        .to_string(),
+    );
+    write_file(&nfua_src.join("locale.json"), r#"{"locale":"uk"}"#);
+    write_file(
+        &nfua_src.join("wm/config.json"),
+        r#"{"window_physics":"springs","snap":true}"#,
+    );
+    // Secret file that must never be exported
+    write_file(
+        &nfua_src.join("actioncenter/home-assistant.json"),
+        r#"{"token":"secret-ha-xyz"}"#,
+    );
+
+    // 1. --export-profile
+    let bundle = sb_src.root.join("portable-home.nfua-profile.json");
+    let (rc, exp) = sb_src.run_json(&["--export-profile", bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 0, "export failed: {exp}");
+    assert_eq!(exp["done"], true);
+    assert_eq!(exp["summary"]["theme_name"], "Amber Dusk");
+    assert_eq!(exp["summary"]["language_code"], "uk");
+    // 4 added above + shell/fonts.json seeded by Sandbox::new
+    assert_eq!(exp["summary"]["section_count"], 5);
+
+    let raw_bundle = fs::read_to_string(&bundle).unwrap();
+    assert!(raw_bundle.contains("~/Pictures/home-view.png"));
+    assert!(!raw_bundle.contains(&format!("{}/", sb_src.home.display())));
+    assert!(!raw_bundle.contains("secret-ha-xyz"));
+
+    // 2. --inspect-profile works under both read-only markers
+    for (var, val) in [(READONLY_VAR, "1"), ("NFUA_BACKUP_READONLY", "1")] {
+        let (rc, insp) = sb_dst.run_json(&["--inspect-profile", bundle.to_str().unwrap()], &[(var, val)]);
+        assert_eq!(rc, 0, "inspect failed: {insp}");
+        assert_eq!(insp["valid"], true);
+        assert_eq!(insp["summary"]["theme_name"], "Amber Dusk");
+        assert_eq!(insp["summary"]["language"], "Ukrainian (uk)");
+
+        // 3. --import-profile --dry-run succeeds under gate and touches nothing
+        let (rc, dry) = sb_dst.run_json(
+            &["--import-profile", bundle.to_str().unwrap(), "--dry-run"],
+            &[(var, val)],
+        );
+        assert_eq!(rc, 0, "dry-run failed: {dry}");
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["valid"], true);
+        assert!(!sb_dst.home.join(".config/nfua/locale.json").exists());
+
+        // 4. Live --import-profile MUST be refused under the read-only gate
+        let (rc, blocked) = sb_dst.run_json(
+            &["--import-profile", bundle.to_str().unwrap()],
+            &[(var, val)],
+        );
+        assert_eq!(rc, 1, "import must be refused under {var}");
+        assert_eq!(blocked["done"], false);
+        assert!(!sb_dst.home.join(".config/nfua/locale.json").exists());
+    }
+
+    // 5. Copy bundle into sb_dst's fence and run real --import-profile
+    let dst_bundle = sb_dst.root.join("imported-home.nfua-profile.json");
+    fs::copy(&bundle, &dst_bundle).unwrap();
+    let (rc, imp) = sb_dst.run_json(&["--import-profile", dst_bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 0, "import failed: {imp}");
+    assert_eq!(imp["done"], true);
+    assert_eq!(imp["report"]["applied_count"], 5);
+    assert_eq!(
+        imp["report"]["backed_up_sections"],
+        serde_json::json!(["shell/fonts.json", "shell/theme.json"])
+    );
+    assert!(sb_dst.home.join(".config/nfua/shell/theme.json.bak").is_file());
+    assert!(sb_dst.home.join(".config/nfua/shell/fonts.json.bak").is_file());
+
+    let dst_desktop: Value = serde_json::from_str(
+        &fs::read_to_string(sb_dst.home.join(".config/nfua/desktop/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dst_desktop["wallpaper"]["image"],
+        format!("{}/Pictures/home-view.png", sb_dst.home.display())
+    );
+    let dst_locale: Value = serde_json::from_str(
+        &fs::read_to_string(sb_dst.home.join(".config/nfua/locale.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dst_locale["locale"], "uk");
+
+    // 6. Path-traversal profile rejected cleanly
+    let bad_bundle = sb_dst.root.join("evil.json");
+    write_file(
+        &bad_bundle,
+        &serde_json::json!({
+            "schema_version": 1,
+            "exported_at": "2026-12-06T00:00:00Z",
+            "configs": {
+                "../../.ssh/authorized_keys": {"evil": true}
+            }
+        })
+        .to_string(),
+    );
+    let (rc, bad_imp) = sb_dst.run_json(&["--import-profile", bad_bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 1);
+    assert_eq!(bad_imp["done"], false);
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+fn write_script(path: &Path, body: &str) {
+    write_file(path, body);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn version_dirs(set_dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(set_dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("20"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn test_partial_folder_run_never_prunes_and_does_not_count() {
+    let Some(real_rsync) = find_on_path("rsync") else {
+        return;
+    };
+    let sb = Sandbox::new("partial");
+    let usb = sb.usb.to_string_lossy().to_string();
+    let (rc, _) = sb.run_json(&["--target", &usb], &[]);
+    assert_eq!(rc, 0);
+    assert!(sb.run(&["--set", "keep_last=1"], &[]).status.success());
+
+    // Stand-in rsync: copies for real, then reports exit 23 (some files not transferred).
+    let partial_rsync = sb.root.join("bin/rsync-partial");
+    write_script(
+        &partial_rsync,
+        &format!(
+            "#!/bin/sh\n\"{}\" \"$@\"\nrc=$?\ncase \" $* \" in *\" --dry-run \"*) exit $rc ;; esac\ncase \" $* \" in *\" --info=progress2 \"*) exit 23 ;; esac\nexit $rc\n",
+            real_rsync.display()
+        ),
+    );
+    let partial_env = [("NFUA_BACKUP_RSYNC", partial_rsync.to_str().unwrap())];
+    let set_dir = sb.usb.join("NFUA Backup/jdoe-testpc");
+
+    let (rc, r1) = sb.run_json(&["--run"], &[]);
+    assert_eq!(rc, 0, "complete run failed: {r1}");
+    assert_eq!(r1["complete"], true);
+    let v1 = r1["name"].as_str().unwrap().to_string();
+
+    // Two partial runs in a row: nothing is pruned, the complete version stays.
+    let mut partial_names = Vec::new();
+    for _ in 0..2 {
+        let (rc, rp) = sb.run_json(&["--run"], &partial_env);
+        assert_eq!(rc, 0, "partial run failed: {rp}");
+        assert_eq!(rp["complete"], false, "{rp}");
+        assert_eq!(rp["status"], "warnings");
+        assert_eq!(rp["prune_skipped"], true);
+        assert_eq!(rp["pruned"], serde_json::json!([]));
+        partial_names.push(rp["name"].as_str().unwrap().to_string());
+    }
+    let names = version_dirs(&set_dir);
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.contains(&v1));
+    let man: Value = serde_json::from_str(
+        &fs::read_to_string(set_dir.join(&partial_names[0]).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(man["complete"], false);
+
+    // The next complete run prunes by complete versions only: the older complete one goes
+    // (keep_last=1) and the superseded partial ones with it.
+    let (rc, r3) = sb.run_json(&["--run"], &[]);
+    assert_eq!(rc, 0, "{r3}");
+    assert_eq!(r3["complete"], true);
+    let v3 = r3["name"].as_str().unwrap().to_string();
+    assert_eq!(version_dirs(&set_dir), vec![v3]);
+}
+
+#[test]
+fn test_encrypted_partial_run_is_tagged_and_never_prunes() {
+    let sb = Sandbox::new("restic_partial");
+    let usb = sb.usb.to_string_lossy().to_string();
+    let log = sb.root.join("restic.log");
+    let seen = sb.root.join("restic.password-seen");
+    let restic = sb.root.join("bin/restic");
+    write_script(
+        &restic,
+        &format!(
+            r#"#!/bin/sh
+pwfile=""
+if [ "$1" = "--password-file" ]; then pwfile="$2"; shift 2; fi
+if [ -n "$pwfile" ]; then cat "$pwfile" > "{seen}"; fi
+echo "$*" >> "{log}"
+case "$1" in
+  version) echo "restic 0.17.3 compiled with go"; exit 0 ;;
+  init) mkdir -p "$RESTIC_REPOSITORY" && : > "$RESTIC_REPOSITORY/config"; exit 0 ;;
+  snapshots) echo '[]'; exit 0 ;;
+  backup)
+    echo '{{"message_type":"summary","snapshot_id":"0123abcd","backup_start":"2026-12-06T10:00:00Z","total_files_processed":3}}'
+    exit "${{NFUA_STANDIN_RESTIC_RC:-0}}" ;;
+  *) exit 0 ;;
+esac
+"#,
+            seen = seen.display(),
+            log = log.display()
+        ),
+    );
+    let keyring = sb.root.join("bin/secret-tool");
+    write_script(
+        &keyring,
+        "#!/bin/sh\ncase \"$1\" in\n  lookup) printf '%s' 'correct horse battery staple' ;;\n  store) cat > /dev/null ;;\nesac\nexit 0\n",
+    );
+    let base = [
+        ("NFUA_BACKUP_RESTIC", restic.to_str().unwrap()),
+        ("NFUA_BACKUP_SECRET_TOOL", keyring.to_str().unwrap()),
+    ];
+    let (rc, _) = sb.run_json(&["--target", &usb], &[]);
+    assert_eq!(rc, 0);
+    let set = sb.run(&["--set", "kind=encrypted"], &base);
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let with_rc = |rc: &'static str| {
+        let mut e = base.to_vec();
+        e.push(("NFUA_STANDIN_RESTIC_RC", rc));
+        e
+    };
+
+    // Exit 3: some files could not be read.
+    let (rc, r) = sb.run_json(&["--run"], &with_rc("3"));
+    assert_eq!(rc, 0, "{r}");
+    assert_eq!(r["complete"], false, "{r}");
+    assert_eq!(r["prune_skipped"], true);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().any(|l| l.starts_with("backup ") && l.contains("--tag nfua-partial")),
+        "{calls}"
+    );
+    assert!(calls.contains("tag --add nfua-warnings:1 0123abcd"), "{calls}");
+    assert!(!calls.contains("nfua-complete"), "{calls}");
+    assert!(
+        !calls.lines().any(|l| l.starts_with("forget") || l.starts_with("prune")),
+        "a partial run must never prune: {calls}"
+    );
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "correct horse battery staple"
+    );
+
+    // Clean exit: the partial tag is swapped and retention runs over complete versions only.
+    fs::remove_file(&log).unwrap();
+    let (rc, r) = sb.run_json(&["--run"], &with_rc("0"));
+    assert_eq!(rc, 0, "{r}");
+    assert_eq!(r["complete"], true, "{r}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("tag --remove nfua-partial --add nfua-complete 0123abcd"),
+        "{calls}"
+    );
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.starts_with("forget --tag nfua,nfua-complete ")),
+        "{calls}"
+    );
 }

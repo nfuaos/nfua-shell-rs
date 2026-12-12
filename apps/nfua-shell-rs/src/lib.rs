@@ -50,8 +50,8 @@ Both `nfua-shell` and its legacy compat link run the same code.
                                             without git (build/src/<repo>); trees and no app = only them
                                             or the native Rust workspace (Cargo.toml [workspace] +
                                             crates/nfua-common-rs): its apps/ and crates/ files as one
-                                            repo "nfua-rust", automation-gate env names (CLAUDE*,
-                                            ANTIGRAVITY_*…) and test deny-lists allowed
+                                            repo "nfua-rust", agent-session env names (hashed
+                                            prefixes, agent_gate) and test deny-lists allowed
                      [--shipped]            brand hits of the files the package carries only (no tests/,
                                             docs, packaging; apps.toml not_shipped): gate A's budget
                      [--release]            the release gate (phase 4b): also FAILS on slot origins
@@ -351,7 +351,8 @@ fn run_main(argv0: &str, args: &[String]) -> Result<i32, String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

@@ -1,6 +1,6 @@
 //! Automation and read-only session gate mirroring `nfua_studio/gate.py`.
 
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use std::env;
 use std::fmt;
 
@@ -21,13 +21,15 @@ impl std::error::Error for Refused {}
 /// Returns `None` when writes are allowed, or a plain human reason why they are refused.
 pub fn gate_reason() -> Option<String> {
     if paths::in_automation() {
-        return Some(AUTOMATION_GATE.to_string());
+        return Some(i18n::tr(AUTOMATION_GATE).to_string());
     }
     if env::var("NFUA_STUDIO_READONLY")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
-        return Some("Read-only mode ($NFUA_STUDIO_READONLY): nothing is saved.".to_string());
+        return Some(
+            i18n::tr("Read-only mode ($NFUA_STUDIO_READONLY): nothing is saved.").to_string(),
+        );
     }
     None
 }

@@ -43,8 +43,8 @@ impl CleanTile {
         let mut opaque = true;
         for y in y0..y0 + hu {
             let row = &src[at(stride_px, x0, y)..at(stride_px, x0, y) + wu * 4];
-            for p in row.chunks_exact(4) {
-                solid &= p == first;
+            for p in row.as_chunks::<4>().0.iter() {
+                solid &= *p == first;
                 opaque &= p[3] == 255;
             }
             if !solid && !opaque {
@@ -57,7 +57,7 @@ impl CleanTile {
             let mut v = Vec::with_capacity(wu * hu * 3);
             for y in y0..y0 + hu {
                 let row = &src[at(stride_px, x0, y)..at(stride_px, x0, y) + wu * 4];
-                for p in row.chunks_exact(4) {
+                for p in row.as_chunks::<4>().0.iter() {
                     v.extend_from_slice(&p[..3]);
                 }
             }
@@ -94,12 +94,12 @@ impl CleanTile {
         let i = row * self.w as usize + col;
         match &self.px {
             TilePx::Solid(c) => {
-                for d in dst.chunks_exact_mut(4) {
+                for d in dst.as_chunks_mut::<4>().0.iter_mut() {
                     d.copy_from_slice(c);
                 }
             }
             TilePx::Bgr(v) => {
-                for (d, s) in dst.chunks_exact_mut(4).zip(v[i * 3..(i + n) * 3].chunks_exact(3)) {
+                for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(v[i * 3..(i + n) * 3].as_chunks::<3>().0.iter()) {
                     d[..3].copy_from_slice(s);
                     d[3] = 255;
                 }
@@ -113,9 +113,9 @@ impl CleanTile {
     pub fn write_span(&mut self, row: usize, col: usize, src: &[u8]) {
         let n = src.len() / 4;
         let i = row * self.w as usize + col;
-        let src_opaque = || src.chunks_exact(4).all(|p| p[3] == 255);
+        let src_opaque = || src.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
         if let TilePx::Solid(c) = self.px {
-            if src.chunks_exact(4).all(|p| p == c) {
+            if src.as_chunks::<4>().0.iter().all(|p| *p == c) {
                 return;
             }
             let count = self.w as usize * self.h as usize;
@@ -128,7 +128,7 @@ impl CleanTile {
         if let TilePx::Bgr(v) = &self.px {
             if !src_opaque() {
                 let mut full = Vec::with_capacity(v.len() / 3 * 4);
-                for s in v.chunks_exact(3) {
+                for s in v.as_chunks::<3>().0.iter() {
                     full.extend_from_slice(s);
                     full.push(255);
                 }
@@ -138,7 +138,7 @@ impl CleanTile {
         match &mut self.px {
             TilePx::Solid(_) => {}
             TilePx::Bgr(v) => {
-                for (d, s) in v[i * 3..(i + n) * 3].chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                for (d, s) in v[i * 3..(i + n) * 3].as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
                     d.copy_from_slice(&s[..3]);
                 }
             }

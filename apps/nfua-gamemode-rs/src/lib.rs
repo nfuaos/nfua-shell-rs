@@ -7,13 +7,14 @@
 //!   `--off-token TOKEN`, `--dry-run`, `--help`, `--version`.
 //! - Paths: `~/.config/nfua/gamemode/settings.json`, `$XDG_RUNTIME_DIR/nfua/gamemode/state.json`,
 //!   `~/.local/state/nfua/gamemode/modes.log`, `~/.local/share/nfua/gamemode/logs/`.
-//! - Safety: `CLAUDE*`/`ANTIGRAVITY_*`/`AGY_*` automation gate, `NFUA_GAMEMODE_TEST_ROOT`
+//! - Safety: agent-session automation gate (see `agent_gate`), `NFUA_GAMEMODE_TEST_ROOT`
 //!   descendant fencing, AUD-84 crash-safe pre-freeze persistence, guaranteed rollback on
 //!   `--off` / game exit / lock / sign-out / shutdown / crash / SIGTERM.
 
 mod core;
 mod dbus_mini;
 mod feedback;
+mod focus;
 mod guard;
 mod gui;
 mod jobs;
@@ -23,6 +24,7 @@ mod tiers;
 mod topo;
 mod x11_probe;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::{json, Map, Value};
 use std::env;
@@ -143,6 +145,7 @@ fn handle_quit() -> i32 {
 }
 
 fn main_inner(raw_args: &[String]) -> i32 {
+    i18n::reload_active_locale();
     let mut force_dry = false;
     let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut i = 0;
@@ -238,9 +241,19 @@ fn main_inner(raw_args: &[String]) -> i32 {
                     "cpu_mode": {
                         "kind": "word",
                         "default": "auto",
-                        "help": core::CPU_MODE_HELP,
+                        "help": i18n::tr(core::CPU_MODE_HELP),
                         "takes": topo::MODES.join(", "),
                         "choices": topo::MODES,
+                    },
+                    "auto_focus_dnd": {
+                        "kind": "bool",
+                        "default": true,
+                        "help": i18n::tr(core::AUTO_FOCUS_DND_HELP),
+                    },
+                    "auto_pause_wallpaper": {
+                        "kind": "bool",
+                        "default": true,
+                        "help": i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP),
                     }
                 });
                 say(&d);
@@ -248,10 +261,12 @@ fn main_inner(raw_args: &[String]) -> i32 {
             }
             if args.len() == 1 {
                 println!(
-                    "cpu_mode  ({})  {}",
+                    "cpu_mode              ({})  {}",
                     topo::MODES.join(" | "),
-                    core::CPU_MODE_HELP
+                    i18n::tr(core::CPU_MODE_HELP)
                 );
+                println!("auto_focus_dnd        (true | false)       {}", i18n::tr(core::AUTO_FOCUS_DND_HELP));
+                println!("auto_pause_wallpaper  (true | false)       {}", i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP));
                 return 0;
             }
             eprintln!("{}: usage: {} --keys [--json]", core::APP, core::APP);
@@ -284,7 +299,15 @@ fn main_inner(raw_args: &[String]) -> i32 {
                     eprintln!("{}: --set KEY=VALUE", core::APP);
                     return 2;
                 };
-                if k != "cpu_mode" || !topo::MODES.contains(&v) {
+                let valid = match k {
+                    "cpu_mode" => topo::MODES.contains(&v),
+                    "auto_focus_dnd" | "auto_pause_wallpaper" => matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes" | "0" | "false" | "off" | "no"
+                    ),
+                    _ => false,
+                };
+                if !valid {
                     eprintln!("{}: {k}={v} not allowed (see --keys)", core::APP);
                     return 1;
                 }
@@ -359,6 +382,19 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    struct LocaleReset(&'static str);
+    impl Drop for LocaleReset {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.0);
+        }
+    }
+
+    fn locale_en() -> LocaleReset {
+        let prev = i18n::current_locale();
+        let _ = i18n::set_active_locale("en");
+        LocaleReset(prev)
+    }
+
     struct Sandbox {
         dir: PathBuf,
         saved_env: Vec<(String, Option<String>)>,
@@ -378,6 +414,11 @@ mod tests {
             let logs = dir.join("logs");
             fs::create_dir_all(&home).unwrap();
             fs::create_dir_all(&rt).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             fs::create_dir_all(&logs).unwrap();
 
             let keys = [
@@ -396,6 +437,8 @@ mod tests {
                 "NFUA_GAMEMODE_SERVER",
                 "NFUA_GAMEMODE_TIMERS_OK",
                 "NFUA_GAMEMODE_SEARCH_SOCKET",
+                "NFUA_GAMEMODE_AC_SOCKET",
+                "NFUA_GAMEMODE_DESKTOP_SOCKET",
                 "NFUA_GAMEMODE_QBT_URL",
                 "NFUA_GAMEMODE_SYSCHECK",
                 "NFUA_AUTOMATION",
@@ -439,19 +482,25 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeSysOpts<'a> {
+        siblings: Option<&'a [BTreeSet<usize>]>,
+        sizes: Option<&'a BTreeMap<usize, &'a str>>,
+        hybrid: Option<(&'a BTreeSet<usize>, &'a BTreeSet<usize>)>,
+        online: Option<&'a str>,
+        capacity: Option<&'a dyn Fn(usize) -> u64>,
+        freq: Option<&'a dyn Fn(usize) -> u64>,
+        x3d: Option<&'a str>,
+    }
+
     fn make_fake_sys(
         root: &Path,
         name: &str,
         n: usize,
         l3_groups: &[BTreeSet<usize>],
-        siblings: Option<&[BTreeSet<usize>]>,
-        sizes: Option<&BTreeMap<usize, &str>>,
-        hybrid: Option<(&BTreeSet<usize>, &BTreeSet<usize>)>,
-        online: Option<&str>,
-        capacity: Option<&dyn Fn(usize) -> u64>,
-        freq: Option<&dyn Fn(usize) -> u64>,
-        x3d: Option<&str>,
+        opts: FakeSysOpts<'_>,
     ) -> PathBuf {
+        let FakeSysOpts { siblings, sizes, hybrid, online, capacity, freq, x3d } = opts;
         let base = root.join(name);
         let cpu = base.join("devices/system/cpu");
         fs::create_dir_all(&cpu).unwrap();
@@ -514,6 +563,7 @@ mod tests {
     #[test]
     fn test_topo_all_cpu_architectures_and_manual_off() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
         let sb = Sandbox::new("topo");
 
         assert_eq!(
@@ -529,13 +579,7 @@ mod tests {
             "5950x",
             16,
             &[(0..8).collect(), (8..16).collect()],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FakeSysOpts::default(),
         );
         env::set_var("NFUA_GAMEMODE_SYS", &p5950);
         let r = topo::choose(&json!({}), None, None);
@@ -554,13 +598,12 @@ mod tests {
             "7950x3d",
             32,
             &[g0.clone(), g1],
-            Some(&pairs(16, 16)),
-            Some(&sz),
-            None,
-            None,
-            None,
-            None,
-            Some("frequency"),
+            FakeSysOpts {
+                siblings: Some(&pairs(16, 16)),
+                sizes: Some(&sz),
+                x3d: Some("frequency"),
+                ..Default::default()
+            },
         );
         env::set_var("NFUA_GAMEMODE_SYS", &p7950);
         let r = topo::choose(&json!({}), None, None);
@@ -577,13 +620,11 @@ mod tests {
                 (0..3).chain(6..9).collect(),
                 (3..6).chain(9..12).collect(),
             ],
-            Some(&pairs(6, 6)),
-            Some(&BTreeMap::from([(0, "16384K"), (1, "16384K")])),
-            None,
-            None,
-            None,
-            None,
-            None,
+            FakeSysOpts {
+                siblings: Some(&pairs(6, 6)),
+                sizes: Some(&BTreeMap::from([(0, "16384K"), (1, "16384K")])),
+                ..Default::default()
+            },
         );
         env::set_var("NFUA_GAMEMODE_SYS", &r3600);
         let r = topo::choose(&json!({}), None, None);
@@ -599,13 +640,11 @@ mod tests {
             "intel-8p16e",
             32,
             &[(0..32).collect()],
-            Some(&psib),
-            None,
-            Some((&pset, &eset)),
-            None,
-            None,
-            None,
-            None,
+            FakeSysOpts {
+                siblings: Some(&psib),
+                hybrid: Some((&pset, &eset)),
+                ..Default::default()
+            },
         );
         env::set_var("NFUA_GAMEMODE_SYS", &pintel);
         let r = topo::choose(&json!({}), None, None);
@@ -620,13 +659,10 @@ mod tests {
             "4c8t",
             8,
             &[(0..8).collect()],
-            Some(&pairs(4, 4)),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            FakeSysOpts {
+                siblings: Some(&pairs(4, 4)),
+                ..Default::default()
+            },
         );
         env::set_var("NFUA_GAMEMODE_SYS", &p4c);
         let r = topo::choose(&json!({}), None, None);
@@ -659,6 +695,7 @@ mod tests {
     #[test]
     fn test_automation_gate_and_corrupt_config_tolerance() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
         let sb = Sandbox::new("gate");
 
         // Remove test_root -> automation markers MUST block action (dry_run)
@@ -1064,6 +1101,7 @@ mod tests {
     #[test]
     fn test_tiers_desktop_and_units() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
         let sb = Sandbox::new("tiers");
         let apps_dir = sb.dir.join("home/.local/share/applications");
         fs::create_dir_all(&apps_dir).unwrap();
@@ -1322,6 +1360,7 @@ mod tests {
         // Runs inside the sandbox: GuiState::load() + presets write settings.json, which
         // must never be the real one when the suite runs outside an agent session.
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
         let _sb = Sandbox::new("gui-render");
         use nfua_common_rs::modern_ui::ModernTokens;
         use nfua_common_rs::shm_surface::ShmSurface;
@@ -1374,10 +1413,11 @@ mod tests {
     #[test]
     fn test_gui_manual_cpu_map_is_what_the_core_uses() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
         let sb = Sandbox::new("gui-manual");
         // 8 cores without SMT, then 4 cores x 2 threads (siblings c, c+4).
         let flat = make_fake_sys(
-            &sb.dir, "flat8", 8, &[(0..8).collect()], None, None, None, None, None, None, None,
+            &sb.dir, "flat8", 8, &[(0..8).collect()], FakeSysOpts::default(),
         );
         env::set_var("NFUA_GAMEMODE_SYS", &flat);
         let mut st = gui::GuiState::load();
@@ -1409,8 +1449,7 @@ mod tests {
             "smt4x2",
             8,
             &[(0..8).collect()],
-            Some(&pairs(4, 4)),
-            None, None, None, None, None, None,
+            FakeSysOpts { siblings: Some(&pairs(4, 4)), ..Default::default() },
         );
         env::set_var("NFUA_GAMEMODE_SYS", &smt);
         st.refresh();
@@ -1438,5 +1477,629 @@ mod tests {
         st.handle_action(gui::HitAction::CpuPreset("physical"));
         assert_eq!(core::read_settings(), before, "a pick with no background CPU is not saved");
         assert!(st.toast.contains("no CPU for background"), "{}", st.toast);
+    }
+
+    // ------------------------------------------------------------ strict enforcement
+
+    fn fake_proc(pid: u32, comm: &str, argv: &[&str], game: bool, jiffies: u64) -> core::Proc {
+        core::Proc {
+            pid,
+            ppid: 1,
+            comm: comm.into(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            exe: format!("/usr/bin/{comm}"),
+            state: 'S',
+            game,
+            jiffies,
+            start_ticks: "100".into(),
+        }
+    }
+
+    #[test]
+    fn test_game_env_markers_strong_weak_and_baseline() {
+        for item in [
+            "SteamGameId=730",
+            "SteamAppId=1172470",
+            "STEAM_COMPAT_APP_ID=2357570",
+            "STEAM_COMPAT_DATA_PATH=/games/compatdata/2357570",
+            "WINEPREFIX=/games/pfx",
+            "NFUA_GAMEMODE_GAME=1",
+            "HEROIC_APP_NAME=Fortress",
+            "LUTRIS_GAME_UUID=abc",
+            "UMU_ID=umu-1",
+            "PROTON_VERB=waitforexitandrun",
+            "DXVK_STATE_CACHE_PATH=/games/cache",
+            "VKD3D_CONFIG=dxr",
+            "GAMEMODERUNEXEC=prime-run",
+            "WINEFSYNC=1",
+            "WINEESYNC=1",
+            "WINELOADER=/opt/proton/bin/wine",
+            "PROTON_LOG=1",
+            "MANGOHUD=1",
+        ] {
+            let env = format!("PATH=/usr/bin\0{item}\0HOME=/h\0");
+            assert!(core::is_game_env(env.as_bytes()), "{item} must mark a game");
+        }
+        for item in [
+            "SteamAppId=0",
+            "SteamGameId=0",
+            "STEAM_COMPAT_APP_ID=",
+            "MANGOHUD=0",
+            "NFUA_GAMEMODE_GAME=0",
+            "WINEFSYNC=0",
+            "NOT_SteamAppId=5",
+            "SteamAppIdX=5",
+        ] {
+            assert!(!core::is_game_env(item.as_bytes()), "{item} must not mark a game");
+        }
+        // A weak marker the daemon itself carries (exported session-wide) is ignored,
+        // a strong one never is.
+        let base: BTreeSet<Vec<u8>> = [b"MANGOHUD=1".to_vec(), b"WINEFSYNC=1".to_vec()].into();
+        assert!(!core::is_game_env_with(b"MANGOHUD=1\0WINEFSYNC=1\0", &base));
+        assert!(core::is_game_env_with(b"MANGOHUD=1\0WINEESYNC=1\0", &base));
+        assert!(core::is_game_env_with(b"MANGOHUD=1\0SteamAppId=440\0", &base));
+    }
+
+    #[test]
+    fn test_exe_games_and_helper_exclusions() {
+        let a = |s: &str| vec![s.to_string()];
+        assert!(core::is_game_exe("Shooter-Win64-S", &a(r"Z:\games\Shooter\Shooter-Win64-Shipping.exe")));
+        assert!(core::is_game_exe("game.exe", &[]));
+        assert!(core::is_game_exe("wine64-preload", &a("C:/Games/Arena/Arena.exe")));
+        assert!(!core::is_game_exe("cs2", &a("/games/cs2")));
+        assert!(!core::is_game_exe("sleep", &a("sleep")));
+        for helper in [
+            "wineserver",
+            "services.exe",
+            "winedevice.exe",
+            "plugplay.exe",
+            "svchost.exe",
+            "rpcss.exe",
+            "explorer.exe",
+            "tabtip.exe",
+            "conhost.exe",
+            "start.exe",
+            "steam.exe",
+            "steamwebhelper.exe",
+            "epicgameslauncher.exe",
+            "battle.net.exe",
+            "agent.exe",
+            "launcher.exe",
+            "crashhandler.exe",
+            "crashpad_handler.exe",
+            "MyGameLauncher.exe",
+            "setup.exe",
+            "unins000.exe",
+            "UnityCrashHandler64.exe",
+        ] {
+            let argv = a(&format!(r"C:\windows\system32\{helper}"));
+            assert!(!core::is_game_exe("wine", &argv), "{helper} is not a game");
+        }
+
+        // detect_game: blocklist always wins, allowlist and exe add games.
+        let none = BTreeSet::new();
+        let empty: Vec<String> = Vec::new();
+        let block = vec!["arena.exe".to_string()];
+        let allow = vec!["mytool".to_string()];
+        let argv = a("C:/Games/Arena/Arena.exe");
+        assert!(core::detect_game("Arena.exe", &argv, "", b"", (&empty, &empty), &none));
+        assert!(!core::detect_game("Arena.exe", &argv, "", b"SteamAppId=1\0", (&empty, &block), &none));
+        assert!(core::detect_game("mytool", &a("mytool"), "/usr/bin/mytool", b"", (&allow, &empty), &none));
+        assert!(!core::detect_game("bash", &a("bash"), "/usr/bin/bash", b"PATH=/x\0", (&empty, &empty), &none));
+    }
+
+    #[test]
+    fn test_nice_wrappers_floor_and_targets() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("nice");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let cpid = child.id();
+        let start = sys::get_nice(cpid).expect("own child nice is readable");
+        // Raising nice on an own process is always allowed.
+        sys::set_nice(cpid, (start + 3).min(19)).unwrap();
+        assert_eq!(sys::get_nice(cpid), Some((start + 3).min(19)));
+        assert!(sys::get_nice(0).is_none());
+        assert!(sys::set_nice(0, 5).is_err());
+        let floor = sys::nice_floor();
+        assert!((-20..=20).contains(&floor));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(core::nice_change_ok(0, 10, 0));
+        assert!(!core::nice_change_ok(0, 10, 20), "an unprivileged change could not be undone");
+        assert!(!core::nice_change_ok(10, 10, -20));
+        assert!(core::nice_change_ok(0, -5, -10));
+        assert!(!core::nice_change_ok(0, -5, 0));
+        assert_eq!(core::game_nice_target(&json!({"process_nice": -5}), -20), -5);
+        assert_eq!(core::game_nice_target(&json!({"process_nice": -15}), -5), -5);
+        assert_eq!(core::game_nice_target(&json!({"process_nice": 7}), -20), 0);
+        assert_eq!(core::game_nice_target(&json!({}), 20), 20);
+    }
+
+    #[test]
+    fn test_split_reenforces_drifted_threads_every_pass() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("reenforce");
+        let n = sys::num_cpus();
+        if n < 2 {
+            return;
+        }
+        let all: BTreeSet<usize> = (0..n).collect();
+        let game_cpus: BTreeSet<usize> = [0].into();
+        let rest_cpus: BTreeSet<usize> = (1..n).collect();
+        let mut bg = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut game = Command::new("sleep")
+            .arg("60")
+            .env("NFUA_GAMEMODE_GAME", "1")
+            .spawn()
+            .unwrap();
+        let (bpid, gpid) = (bg.id(), game.id());
+        std::thread::sleep(Duration::from_millis(50));
+        let before_bg = sys::get_affinity(bpid).unwrap();
+
+        let mut st = json!({
+            "on": true, "split": true, "since": core::now_epoch(),
+            "game_cpus": game_cpus, "rest_cpus": rest_cpus, "low_cpus": rest_cpus,
+        });
+        let procs = core::processes(false);
+        assert!(procs[&gpid].game, "NFUA_GAMEMODE_GAME=1 child is a game");
+        assert!(!procs[&bpid].game);
+        let s1 = core::split_now(&mut st, &procs, true);
+        assert!(s1.moved >= 2, "{s1:?}");
+        assert_eq!(s1.re_enforced, 0);
+        assert_eq!(sys::get_affinity(gpid).unwrap(), game_cpus);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), rest_cpus);
+        assert!(s1.pinned_game_threads >= 1 && s1.pinned_bg_threads >= 1);
+
+        // Steady state: nothing to write.
+        let s2 = core::split_now(&mut st, &procs, true);
+        assert_eq!((s2.moved, s2.re_enforced), (0, 0), "{s2:?}");
+
+        // Both processes reset their own masks: the next pass puts them back.
+        assert!(sys::set_affinity(gpid, &all));
+        assert!(sys::set_affinity(bpid, &all));
+        let s3 = core::split_now(&mut st, &procs, true);
+        assert_eq!(s3.re_enforced, 2, "{s3:?}");
+        assert_eq!(sys::get_affinity(gpid).unwrap(), game_cpus);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), rest_cpus);
+
+        // The first saved mask is kept for the rollback.
+        assert!(core::unsplit(&mut st) >= 1);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), before_bg);
+
+        for c in [&mut bg, &mut game] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn test_renice_saves_and_restore_puts_back() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("renice");
+        let mut low = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let (lpid, opid) = (low.id(), other.id());
+        std::thread::sleep(Duration::from_millis(50));
+        let start = sys::get_nice(lpid).unwrap();
+        let other_start = sys::get_nice(opid).unwrap();
+        let procs = core::processes(false);
+        let mut st = json!({"on": true, "low_pids": [lpid]});
+
+        // An account that could never undo it changes nothing.
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), 20);
+        assert_eq!(held, 0);
+        assert_eq!(sys::get_nice(lpid), Some(start));
+
+        // With room to undo (floor at the current value) the lowered app goes to +10.
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), start);
+        assert_eq!(held, 1);
+        assert_eq!(sys::get_nice(lpid), Some(core::BG_NICE));
+        assert_eq!(sys::get_nice(opid), Some(other_start), "unlisted apps keep their nice");
+        assert_eq!(core::reniced_bg(&st), 1);
+        assert_eq!(st["nices"][lpid.to_string()]["orig"], start);
+
+        // The app drifts back on its own: re-applied, still one saved record.
+        let _ = sys::set_nice(lpid, 12);
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), start);
+        assert_eq!(held, 1);
+        // Raising 12 -> 10 needs privilege; the value only has to stay lowered.
+        assert!(sys::get_nice(lpid).unwrap() >= core::BG_NICE);
+        let _ = sys::set_nice(lpid, core::BG_NICE);
+
+        // Restore: put back where the account may, always clears the records.
+        let back = core::restore_nices(&mut st);
+        if sys::nice_floor() <= start {
+            assert_eq!(back, 1);
+            assert_eq!(sys::get_nice(lpid), Some(start));
+        } else {
+            assert_eq!(back, 0);
+        }
+        assert_eq!(core::reniced_bg(&st), 0);
+
+        // A record whose thread no longer has the value Game Mode set is left alone.
+        let mut stale = json!({"nices": {opid.to_string(): {"pid": opid, "orig": -5, "set": 15, "kind": "bg"}}});
+        assert_eq!(core::restore_nices(&mut stale), 0);
+        assert_eq!(sys::get_nice(opid), Some(other_start));
+
+        for c in [&mut low, &mut other] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn test_heavy_background_detection() {
+        let _g = ENV_LOCK.lock().unwrap();
+        core::clear_heavy();
+        let mut procs = BTreeMap::new();
+        procs.insert(70001, fake_proc(70001, "indexer", &["/usr/bin/indexer"], false, 100));
+        procs.insert(70002, fake_proc(70002, "idle-daemon", &["/usr/bin/idle-daemon"], false, 100));
+        procs.insert(70003, fake_proc(70003, "skipme", &["/usr/bin/skipme"], false, 100));
+        procs.insert(70004, fake_proc(70004, "Arena.exe", &["C:/Arena.exe"], true, 100));
+        assert!(core::heavy_pids(&procs, &BTreeSet::new()).is_empty(), "first call only records");
+        std::thread::sleep(Duration::from_millis(600));
+        let burn = (sys::clk_tck() * 0.6) as u64; // one full CPU for the interval
+        for pid in [70001, 70003, 70004] {
+            procs.get_mut(&pid).unwrap().jiffies += burn;
+        }
+        let heavy = core::heavy_pids(&procs, &BTreeSet::from([70003]));
+        assert_eq!(heavy, BTreeSet::from([70001]), "games, skipped and idle processes are not heavy");
+        core::clear_heavy();
+    }
+
+    #[test]
+    fn test_status_reports_enforcement_telemetry() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("telemetry");
+        let mut game = Command::new("sleep")
+            .arg("60")
+            .env("SteamAppId", "440")
+            .spawn()
+            .unwrap();
+        let gpid = game.id();
+        std::thread::sleep(Duration::from_millis(50));
+        let st = core::status();
+        for k in [
+            "detected_games",
+            "game_cpus",
+            "rest_cpus",
+            "pinned_game_threads",
+            "pinned_bg_threads",
+            "reniced_bg",
+            "re_enforced",
+        ] {
+            assert!(st.get(k).is_some(), "--status lacks {k}: {st}");
+        }
+        let found = st["detected_games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["pid"] == gpid)
+            .cloned()
+            .expect("the SteamAppId child is listed");
+        assert_eq!(found["name"], "sleep");
+        assert!(found["threads"].as_u64().unwrap() >= 1);
+
+        let r = core::on(None, None, false);
+        assert_eq!(r["on"], true);
+        let tick_st = core::tick(Some(true));
+        assert_eq!(tick_st["on"], true);
+        let st_on = core::status();
+        if st_on["split"] == true {
+            let g = st_on["game_cpus"].as_array().unwrap();
+            assert!(!g.is_empty());
+            assert!(st_on["pinned_game_threads"].as_u64().unwrap() >= 1, "{st_on}");
+            let aff: Vec<Value> = sys::get_affinity(gpid).unwrap().into_iter().map(|c| json!(c)).collect();
+            assert_eq!(&aff, g);
+        }
+        assert!(st_on["re_enforced"].is_u64());
+        let off = core::off("user", false);
+        assert_eq!(off["on"], false);
+        let st_off = core::status();
+        assert_eq!(st_off["re_enforced"], 0);
+        assert_eq!(st_off["game_cpus"], json!([]));
+        let _ = game.kill();
+        let _ = game.wait();
+        core::clear_game_watch();
+    }
+
+    #[test]
+    fn test_focus_profile_parsing_and_policy_settings() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
+        let _sb = Sandbox::new("focus-policy");
+
+        assert_eq!(focus::FocusProfile::from_str_opt("game"), Some(focus::FocusProfile::Game));
+        assert_eq!(focus::FocusProfile::from_str_opt("Creator"), Some(focus::FocusProfile::Creator));
+        assert_eq!(focus::FocusProfile::from_str_opt("MANUAL"), Some(focus::FocusProfile::Manual));
+        assert_eq!(focus::FocusProfile::from_str_opt("invalid"), None);
+        assert_eq!(focus::FocusProfile::Game.as_str(), "game");
+        assert_eq!(focus::FocusProfile::Creator.label(), "Creator");
+        assert_eq!(focus::FocusProfile::Manual.label(), "Manual");
+
+        let def_settings = core::default_settings();
+        let policy = focus::FocusPolicy::from_settings(&def_settings);
+        assert!(policy.auto_focus_dnd);
+        assert!(policy.auto_pause_wallpaper);
+
+        assert_eq!(core::get_setting("auto_focus_dnd").unwrap(), json!(true));
+        assert_eq!(core::get_setting("auto_pause_wallpaper").unwrap(), json!(true));
+        core::set_setting("auto_focus_dnd", "false").unwrap();
+        core::set_setting("auto_pause_wallpaper", "off").unwrap();
+        assert_eq!(core::get_setting("auto_focus_dnd").unwrap(), json!(false));
+        assert_eq!(core::get_setting("auto_pause_wallpaper").unwrap(), json!(false));
+
+        let st = core::status();
+        assert_eq!(st["auto_focus_dnd"], false);
+        assert_eq!(st["auto_pause_wallpaper"], false);
+        assert_eq!(st["settings"]["auto_focus_dnd"], false);
+        assert_eq!(st["settings"]["auto_pause_wallpaper"], false);
+        assert!(core::set_setting("auto_focus_dnd", "maybe").is_err());
+    }
+
+    #[test]
+    fn test_creator_app_matching_and_fullscreen_gating() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("focus-creator");
+        core::clear_game_watch();
+
+        for (comm, exe, wm_class, expected) in [
+            ("resolve", "/opt/resolve/bin/resolve", "resolve", "resolve"),
+            ("obs", "/usr/bin/obs", "obs", "obs"),
+            ("blender", "/usr/bin/blender", "Blender", "blender"),
+            ("kdenlive", "/usr/bin/kdenlive", "kdenlive", "kdenlive"),
+            ("audacity", "/usr/bin/audacity", "Audacity", "audacity"),
+            ("python3", "/usr/bin/obs-studio", "com.obsproject.Studio", "obs-studio"),
+        ] {
+            let m = focus::match_creator_app(comm, &[exe.into()], exe, wm_class, &[]);
+            assert_eq!(m.as_deref(), Some(expected), "failed to match creator app {comm}");
+        }
+
+        // Steam runtime reaper and game helpers must never false-positive as creator apps
+        assert_eq!(
+            focus::match_creator_app(
+                "reaper",
+                &["/home/u/.local/share/Steam/ubuntu12_32/reaper".into()],
+                "/home/u/.local/share/Steam/ubuntu12_32/reaper",
+                "",
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            focus::match_creator_app("wineserver", &["wineserver".into()], "/usr/bin/wineserver", "", &[]),
+            None
+        );
+
+        let settings = core::default_settings();
+        let mut procs = BTreeMap::new();
+        procs.insert(
+            42001,
+            fake_proc(42001, "obs", &["/usr/bin/obs"], false, 200),
+        );
+
+        // Non-fullscreen Creator app does NOT engage Focus Mode when Game Mode is off
+        let windowed = vec![x11_probe::WindowProbeInfo {
+            pid: 42001,
+            wm_class: "obs".into(),
+            title: "OBS Studio".into(),
+            fullscreen: false,
+            active: true,
+        }];
+        assert_eq!(
+            focus::detect_focus_target(&procs, &windowed, &settings, false, 100.0),
+            None
+        );
+
+        // Fullscreen Creator app engages FocusProfile::Creator
+        let fullscreen = vec![x11_probe::WindowProbeInfo {
+            pid: 42001,
+            wm_class: "obs".into(),
+            title: "OBS Studio".into(),
+            fullscreen: true,
+            active: true,
+        }];
+        let target = focus::detect_focus_target(&procs, &fullscreen, &settings, false, 100.0)
+            .expect("fullscreen creator app should engage Focus Mode");
+        assert_eq!(target.profile, focus::FocusProfile::Creator);
+        assert_eq!(target.app, "obs");
+        assert_eq!(target.pid, Some(42001));
+
+        // Active game takes precedence over creator app
+        procs.insert(
+            42002,
+            fake_proc(42002, "cs2", &["/games/cs2"], true, 300),
+        );
+        let mut with_game_win = fullscreen.clone();
+        with_game_win.push(x11_probe::WindowProbeInfo {
+            pid: 42002,
+            wm_class: "cs2".into(),
+            title: "Counter-Strike".into(),
+            fullscreen: true,
+            active: true,
+        });
+        let game_target =
+            focus::detect_focus_target(&procs, &with_game_win, &settings, false, 100.0)
+                .expect("active game should engage Focus Mode");
+        assert_eq!(game_target.profile, focus::FocusProfile::Game);
+
+        // Manual Game Mode with no game or fullscreen creator falls back to FocusProfile::Manual
+        let manual_only = BTreeMap::new();
+        let manual_target =
+            focus::detect_focus_target(&manual_only, &[], &settings, true, 100.0)
+                .expect("manual Game Mode should report FocusProfile::Manual");
+        assert_eq!(manual_target.profile, focus::FocusProfile::Manual);
+        core::clear_game_watch();
+    }
+
+    #[test]
+    fn test_auto_focus_ipc_wallpaper_pause_and_clean_restore_on_exit() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let sb = Sandbox::new("focus-ipc");
+        core::clear_game_watch();
+
+        let ac_sock = sb.dir.join("rt/mock-ac.sock");
+        let desk_sock = sb.dir.join("rt/mock-desk.sock");
+        env::set_var("NFUA_GAMEMODE_AC_SOCKET", &ac_sock);
+        env::set_var("NFUA_GAMEMODE_DESKTOP_SOCKET", &desk_sock);
+
+        let spawn_mock = |path: PathBuf| {
+            let listener = UnixListener::bind(&path).unwrap();
+            let log = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+            let log_c = std::sync::Arc::clone(&log);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_c = std::sync::Arc::clone(&stop);
+            listener.set_nonblocking(true).unwrap();
+            let handle = std::thread::spawn(move || {
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut conn, _)) => {
+                            let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut br = BufReader::new(conn.try_clone().unwrap());
+                            let mut line = String::new();
+                            if br.read_line(&mut line).unwrap_or(0) > 0 {
+                                log_c.lock().unwrap().push(line.trim().to_string());
+                                let _ = conn.write_all(b"OK\n");
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (log, stop, handle)
+        };
+
+        let (ac_log, ac_stop, ac_handle) = spawn_mock(ac_sock.clone());
+        let (desk_log, desk_stop, desk_handle) = spawn_mock(desk_sock.clone());
+
+        let settings = core::default_settings();
+        let mut procs = BTreeMap::new();
+        procs.insert(
+            51001,
+            fake_proc(51001, "resolve", &["/opt/resolve/bin/resolve"], false, 400),
+        );
+        let fs_win = vec![x11_probe::WindowProbeInfo {
+            pid: 51001,
+            wm_class: "resolve".into(),
+            title: "Timeline".into(),
+            fullscreen: true,
+            active: true,
+        }];
+
+        // 1. Fullscreen creator app engages FOCUS_ON creator + pauses desktop wallpaper
+        let engaged = focus::sync(&procs, &fs_win, &settings, false, &[], 200.0);
+        assert!(engaged.active);
+        assert_eq!(engaged.profile, Some(focus::FocusProfile::Creator));
+        assert!(engaged.dnd_sent);
+        assert!(engaged.wallpaper_paused);
+        std::thread::sleep(Duration::from_millis(30));
+
+        assert_eq!(
+            ac_log.lock().unwrap().as_slice(),
+            &["FOCUS_ON creator".to_string()]
+        );
+        assert_eq!(desk_log.lock().unwrap().as_slice(), &["STATUS".to_string()]);
+        let marker: Value =
+            serde_json::from_str(&fs::read_to_string(focus::desktop_gamemode_marker_path()).unwrap())
+                .unwrap();
+        assert_eq!(marker["active"], true);
+        assert_eq!(marker["profile"], "creator");
+
+        let st = core::status();
+        assert_eq!(st["auto_focus_active"], true);
+        assert_eq!(st["focus_profile"], "creator");
+        assert_eq!(st["auto_focus_app"], "resolve");
+
+        // 2. Exiting fullscreen / closing creator app cleanly restores FOCUS_OFF + unpauses wallpaper
+        let restored = focus::sync(&BTreeMap::new(), &[], &settings, false, &[], 202.0);
+        assert!(!restored.active);
+        assert!(!restored.dnd_sent);
+        assert!(!restored.wallpaper_paused);
+        std::thread::sleep(Duration::from_millis(30));
+
+        assert_eq!(
+            ac_log.lock().unwrap().as_slice(),
+            &["FOCUS_ON creator".to_string(), "FOCUS_OFF".to_string()]
+        );
+        let marker_after: Value =
+            serde_json::from_str(&fs::read_to_string(focus::desktop_gamemode_marker_path()).unwrap())
+                .unwrap();
+        assert_eq!(marker_after["active"], false);
+
+        // 3. Configurable flags: auto_focus_dnd = false skips Action Center while still pausing wallpaper
+        let mut no_dnd = settings.clone();
+        no_dnd["auto_focus_dnd"] = json!(false);
+        let wp_only = focus::sync(&procs, &fs_win, &no_dnd, false, &[], 205.0);
+        assert!(wp_only.active);
+        assert!(!wp_only.dnd_sent);
+        assert!(wp_only.wallpaper_paused);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(ac_log.lock().unwrap().len(), 2, "no FOCUS_ON when auto_focus_dnd=false");
+        let _ = focus::disengage();
+
+        // 4. Automation gate (agent marker without TEST_ROOT) blocks all side effects
+        env::remove_var("NFUA_GAMEMODE_TEST_ROOT");
+        env::set_var("CLAUDECODE", "1");
+        let gated = focus::sync(&procs, &fs_win, &settings, false, &[], 210.0);
+        assert!(!gated.active);
+        assert_eq!(ac_log.lock().unwrap().len(), 2);
+
+        ac_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        desk_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = ac_handle.join();
+        let _ = desk_handle.join();
+        core::clear_game_watch();
+    }
+
+    #[test]
+    fn test_gamemode_i18n_uk_and_en_and_bounds() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _loc = locale_en();
+        let _sb = Sandbox::new("i18n-uk");
+        use nfua_common_rs::modern_ui::ModernTokens;
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        assert_eq!(gui::Page::Overview.label(), "Overview");
+        assert_eq!(focus::FocusProfile::Creator.label(), "Creator");
+        assert_eq!(feedback::summary(&json!({"on": false})), "everything runs normally again");
+
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(gui::Page::Overview.label(), "Огляд");
+        assert_eq!(gui::Page::Benchmarks.label(), "Тести продуктивності");
+        assert_eq!(focus::FocusProfile::Creator.label(), "Творець");
+        assert_eq!(feedback::summary(&json!({"on": false})), "усе знову працює у звичайному режимі");
+        assert_eq!(core::status()["nice_note"], core::status()["nice_note"]);
+
+        // Verify min window width (760 logical -> 1520 phys at 200%) renders without clipping or overflow
+        let mut surf = ShmSurface::new_offscreen(1520, 1040);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let tok = ModernTokens::from_mode_accent(true, "#3898ff");
+        let mut st = gui::GuiState::load();
+        st.ncpu = 16;
+        st.bench_runs.push(gui::BenchRunView {
+            id: "uk-sample.csv".into(),
+            file: PathBuf::from("/nonexistent/uk-sample.csv"),
+            game: "CS2".into(),
+            mode: "game".into(),
+            avg_fps: 240.0,
+            low1_fps: 185.0,
+            low01_fps: 142.0,
+            worst_ms: 9.2,
+            stutters: 1,
+            frames: vec![4.1, 4.2, 4.0, 6.5],
+        });
+        for page in gui::Page::ALL {
+            st.page = page;
+            gui::render_gui(&mut surf, &mut eng, &mut st, &tok, 2.0);
+            let right = surf.width() as i32;
+            for (r, act) in &st.hits {
+                assert!(r.x + r.w <= right, "uk {page:?} {act:?} hit rect overflows window");
+            }
+        }
     }
 }

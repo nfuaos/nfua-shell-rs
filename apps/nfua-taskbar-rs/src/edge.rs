@@ -368,6 +368,7 @@ impl HardEdgeGuard {
         let _ = conn.flush();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_moveresize_virtual(
         &self,
         conn: &RustConnection,
@@ -524,6 +525,7 @@ impl HardEdgeGuard {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_moveresize(
         &self,
         conn: &RustConnection,
@@ -573,6 +575,7 @@ impl HardEdgeGuard {
     /// While a mouse button is held on/near a moving or bottom-resizing window, installs an
     /// XFixes pointer barrier at the exact pointer row where the window meets the taskbar
     /// (`y = py - over + 1`) — zero overshoot, zero WM fighting, zero flicker!
+    #[allow(clippy::too_many_arguments)]
     pub fn enforce(
         &mut self,
         conn: &RustConnection,
@@ -616,20 +619,18 @@ impl HardEdgeGuard {
                 self.last_vis.remove(&w);
                 continue;
             }
-            let Ok(geom) = conn.get_geometry(w).and_then(|c| Ok(c.reply())) else {
+            let Ok(Ok(geom)) = conn.get_geometry(w).map(|c| c.reply()) else {
                 continue;
             };
-            let Ok(geom) = geom else { continue };
             if geom.width == 0 || geom.height == 0 {
                 continue;
             }
-            let Ok(tr) = conn
+            let Ok(Ok(tr)) = conn
                 .translate_coordinates(w, root, 0, 0)
-                .and_then(|c| Ok(c.reply()))
+                .map(|c| c.reply())
             else {
                 continue;
             };
-            let Ok(tr) = tr else { continue };
             let fe = self.read_card4(conn, w, self.net_frame_extents);
             let ge = self.read_card4(conn, w, self.gtk_frame_extents);
             let outer = [
@@ -797,19 +798,17 @@ impl HardEdgeGuard {
                         );
                     }
                 }
-            } else if under > 0 && edge == BarEdge::Bottom {
-                if !self.is_stubborn(w) {
-                    self.send_moveresize_virtual(
-                        conn,
-                        root,
-                        f,
-                        w,
-                        vouter,
-                        client_along,
-                        Some((vouter[1] + under).max(0)),
-                        None,
-                    );
-                }
+            } else if under > 0 && edge == BarEdge::Bottom && !self.is_stubborn(w) {
+                self.send_moveresize_virtual(
+                    conn,
+                    root,
+                    f,
+                    w,
+                    vouter,
+                    client_along,
+                    Some((vouter[1] + under).max(0)),
+                    None,
+                );
             }
         }
     }

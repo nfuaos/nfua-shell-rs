@@ -8,13 +8,14 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::archive::ArchiveVfs;
@@ -191,10 +192,9 @@ impl Entry {
         is_link: bool,
         size: u64,
         mtime: i64,
-        hidden: bool,
-        up: bool,
-        executable: bool,
+        flags: (bool, bool, bool),
     ) -> Self {
+        let (hidden, up, executable) = flags;
         let (base, ext) = if is_dir || up {
             (name.clone(), String::new())
         } else if let Some((b, e)) = name.rsplit_once('.') {
@@ -520,9 +520,7 @@ impl RegionFormat {
         }
         if !group_over.is_empty() && group_over.chars().count() == 1 {
             // Normalize narrow/non-breaking space to ASCII space for crisp FreeType rendering
-            group = group_over
-                .replace('\u{202f}', " ")
-                .replace('\u{00a0}', " ");
+            group = group_over.replace(['\u{202f}', '\u{00a0}'], " ");
         }
         if group == decimal {
             group.clear();
@@ -782,7 +780,7 @@ pub fn scan_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             },
         };
         out.push(Entry::new(
-            name, fpath, is_dir, is_link, size, mtime, hidden, false, executable,
+            name, fpath, is_dir, is_link, size, mtime, (hidden, false, executable),
         ));
     }
     Ok(out)
@@ -1218,21 +1216,11 @@ pub fn rename_would_replace(src: &Path, dst: &Path) -> bool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QuickSearchState {
     pub active: bool,
     pub filter_mode: bool,
     pub text: String,
-}
-
-impl Default for QuickSearchState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            filter_mode: false,
-            text: String::new(),
-        }
-    }
 }
 
 pub struct PanelState {
@@ -1596,16 +1584,18 @@ impl PanelState {
             }
         }
         let mut s = format!(
-            "{} k / {} k in {} / {} file(s), {} / {} dir(s)",
+            "{} k / {} k · {}: {} / {} · {}: {} / {}",
             region.fmt_k(sel_bytes),
             region.fmt_k(self.total_bytes),
+            i18n::tr("Files"),
             sel_f,
             self.n_files,
+            i18n::tr("Folders"),
             sel_d,
             self.n_dirs
         );
         if !self.filter.is_empty() {
-            s.push_str(&format!("   ·  filter: {}", self.filter));
+            s.push_str(&format!("   ·  {} {}", i18n::tr("Filter:"), self.filter));
         }
         s
     }
@@ -1616,15 +1606,16 @@ impl PanelState {
             let tk = (self.fs_total.max(0) as u64) / 1024;
             let fb = region.fmt_bytes(self.fs_free.max(0) as u64);
             let tb = region.fmt_bytes(self.fs_total.max(0) as u64);
+            let free_lbl = i18n::tr("Free space:");
             [
                 format!(
-                    "[{}]  {} k of {} k free",
+                    "[{}]  {free_lbl} {} k / {} k",
                     self.volume_label,
                     region.fmt_num(fk),
                     region.fmt_num(tk)
                 ),
-                format!("[{}]  {} of {} free", self.volume_label, fb, tb),
-                format!("{} free", fb),
+                format!("[{}]  {free_lbl} {fb} / {tb}", self.volume_label),
+                format!("{free_lbl} {fb}"),
             ]
         } else {
             let s = format!("[{}]", self.volume_label);
@@ -1638,7 +1629,8 @@ impl PanelState {
 
     pub fn path_header_text(&self) -> String {
         if let Some(ref lp) = self.loading_path {
-            return format!("Reading {} …   (Esc to cancel)", lp.display());
+            let reading = i18n::tr("Reading...").trim_end_matches(['.', '…']);
+            return format!("{reading} {} …   ({})", lp.display(), i18n::tr("Esc: cancel"));
         }
         if let Some(ref title) = self.vlist_title {
             return title.clone();
@@ -1922,9 +1914,7 @@ impl PanelState {
                     false,
                     0,
                     0,
-                    false,
-                    true,
-                    false,
+                    (false, true, false),
                 ))
             } else {
                 None
@@ -1981,9 +1971,7 @@ impl PanelState {
                 false,
                 0,
                 0,
-                false,
-                true,
-                false,
+                (false, true, false),
             ))
         } else {
             None
@@ -2033,9 +2021,7 @@ impl PanelState {
             false,
             0,
             0,
-            false,
-            true,
-            false,
+            (false, true, false),
         ));
         self.rebuild();
         let row = select.and_then(|n| self.row_of(n, false)).unwrap_or(0);
@@ -2266,10 +2252,10 @@ pub enum FileOpKind {
 impl FileOpKind {
     pub fn title(self) -> &'static str {
         match self {
-            FileOpKind::Copy => "Copying",
-            FileOpKind::Move => "Moving",
-            FileOpKind::Trash => "Moving to Trash",
-            FileOpKind::Delete => "Deleting",
+            FileOpKind::Copy => i18n::tr("Copying"),
+            FileOpKind::Move => i18n::tr("Moving"),
+            FileOpKind::Trash => i18n::tr("Moving to Trash"),
+            FileOpKind::Delete => i18n::tr("Deleting"),
         }
     }
 }
@@ -2503,9 +2489,28 @@ pub fn unique_name(path: &Path) -> PathBuf {
 }
 
 fn copy_file_chunked(src: &Path, dst: &Path, prog: &FileOpProgress) -> io::Result<()> {
-    let mut inf = fs::File::open(src)?;
+    let mut inf = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(src)?;
     let md = inf.metadata()?;
-    let mut outf = fs::File::create(dst)?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular file (FIFO, device, or socket)",
+        ));
+    }
+    if let Ok(dmd) = fs::symlink_metadata(dst) {
+        if dmd.file_type().is_symlink() {
+            fs::remove_file(dst)?;
+        }
+    }
+    let mut outf = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if prog.cancelled.load(AtomicOrdering::Relaxed) {
@@ -2520,7 +2525,35 @@ fn copy_file_chunked(src: &Path, dst: &Path, prog: &FileOpProgress) -> io::Resul
         prog.bytes_done
             .fetch_add(n as u64, AtomicOrdering::Relaxed);
     }
-    let _ = fs::set_permissions(dst, md.permissions());
+    let _ = outf.set_permissions(md.permissions());
+    Ok(())
+}
+
+fn set_dir_permissions_no_symlink(dir: &Path, perms: fs::Permissions) -> io::Result<()> {
+    let md = fs::symlink_metadata(dir)?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to set permissions through symlink",
+        ));
+    }
+    let cpath = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid directory path"))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fchmod(fd, (perms.mode() & 0o7777) as libc::mode_t) };
+    let err = io::Error::last_os_error();
+    unsafe { libc::close(fd) };
+    if rc != 0 {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -2556,6 +2589,14 @@ fn copy_recursive(
         return Ok(true);
     }
     if md.is_dir() {
+        if let Ok(dmd) = fs::symlink_metadata(dst) {
+            if dmd.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to copy directory through existing symlink",
+                ));
+            }
+        }
         fs::create_dir_all(dst)?;
         let mut all_copied = true;
         for ent in fs::read_dir(src)? {
@@ -2566,10 +2607,16 @@ fn copy_recursive(
                 all_copied = false;
             }
         }
-        let _ = fs::set_permissions(dst, md.permissions());
+        let _ = set_dir_permissions_no_symlink(dst, md.permissions());
         prog.files_done.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(all_copied)
     } else {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy non-regular file (FIFO, device, or socket)",
+            ));
+        }
         let Some(target_dst) = resolve_file_conflict(src, dst, prog, policy)? else {
             return Ok(false);
         };
@@ -2798,11 +2845,26 @@ fn spawn_file_op_inner(
                                         p.files_done.fetch_add(1, AtomicOrdering::Relaxed);
                                         Ok(())
                                     } else {
-                                        copy_file_chunked(&src, &eff_dst, &p)
-                                            .and_then(|_| fs::remove_file(&src))
-                                            .map(|_| {
-                                                p.files_done.fetch_add(1, AtomicOrdering::Relaxed);
-                                            })
+                                        match fs::symlink_metadata(&src) {
+                                            Ok(smd) if smd.file_type().is_symlink() => {
+                                                fs::read_link(&src).and_then(|target| {
+                                                    if fs::symlink_metadata(&eff_dst).is_ok() {
+                                                        let _ = fs::remove_file(&eff_dst);
+                                                    }
+                                                    std::os::unix::fs::symlink(target, &eff_dst)
+                                                })
+                                                .and_then(|_| fs::remove_file(&src))
+                                                .map(|_| {
+                                                    p.files_done.fetch_add(1, AtomicOrdering::Relaxed);
+                                                })
+                                            }
+                                            Ok(_) => copy_file_chunked(&src, &eff_dst, &p)
+                                                .and_then(|_| fs::remove_file(&src))
+                                                .map(|_| {
+                                                    p.files_done.fetch_add(1, AtomicOrdering::Relaxed);
+                                                }),
+                                            Err(e) => Err(e),
+                                        }
                                     }
                                 }
                             }
@@ -3006,6 +3068,44 @@ mod inline_rename_tests {
         fs::hard_link(&a, d.join("a-link.txt")).unwrap();
         assert!(!rename_would_replace(&a, &d.join("a-link.txt")));
         assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn copy_never_follows_dst_symlinks_and_refuses_fifo() {
+        let d = scratch("copysec");
+        let victim = d.join("victim.txt");
+        fs::write(&victim, "keep-me").unwrap();
+        let src = d.join("src.txt");
+        fs::write(&src, "overwrite").unwrap();
+        let dst_link = d.join("dst_link.txt");
+        std::os::unix::fs::symlink(&victim, &dst_link).unwrap();
+
+        let prog = FileOpProgress::new(FileOpKind::Copy);
+        copy_file_chunked(&src, &dst_link, &prog).unwrap();
+        // Victim target must stay intact; dst_link is now a regular file replacing the symlink.
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+        assert!(!fs::symlink_metadata(&dst_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&dst_link).unwrap(), "overwrite");
+
+        // Directory copy through destination symlink must be refused.
+        let src_dir = d.join("srcdir");
+        let target_dir = d.join("targetdir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&target_dir).unwrap();
+        fs::write(src_dir.join("x"), "1").unwrap();
+        let dst_dir_link = d.join("dstdir_link");
+        std::os::unix::fs::symlink(&target_dir, &dst_dir_link).unwrap();
+        let mut pol = ConflictPolicy::OverwriteAll;
+        assert!(copy_recursive(&src_dir, &dst_dir_link, &prog, &mut pol).is_err());
+        assert!(!target_dir.join("x").exists());
+
+        // Copy of a FIFO must fail immediately without blocking.
+        let fifo = d.join("pipe");
+        let cfifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(copy_file_chunked(&fifo, &d.join("out.txt"), &prog).is_err());
+
         fs::remove_dir_all(&d).unwrap();
     }
 }

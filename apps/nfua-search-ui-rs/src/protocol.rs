@@ -74,7 +74,7 @@ fn runtime_dir() -> PathBuf {
 pub enum SearchReply {
     Search {
         id: u64,
-        resp: SearchResponse,
+        resp: Box<SearchResponse>,
     },
     Home {
         id: u64,
@@ -191,7 +191,7 @@ impl SearchdLink {
             "cat": cat,
         }));
         if !sent {
-            let resp = self.local_search(q, cat, cfg);
+            let resp = Box::new(self.local_search(q, cat, cfg));
             self.pending_local.push(SearchReply::Search { id: rid, resp });
         }
         rid
@@ -377,7 +377,7 @@ impl SearchdLink {
                     terminal: false,
                     install: false,
                     argv,
-                    actions: Vec::new(),
+                    ..Default::default()
                 });
             }
         }
@@ -411,8 +411,14 @@ impl SearchdLink {
 
         let mut scored: Vec<(i32, String, SearchItem)> = Vec::new();
 
-        // 1. Inline calculator evaluation (always instant!)
-        if matches!(cat, "all") {
+        // 1. Power Command Palette + Inline calculator evaluation (always instant!)
+        let palette_hits = crate::power_cmd::evaluate_power_palette(q, cat);
+        let palette_has_calc = palette_hits.iter().any(|p| p.item_type == "calc");
+        let palette_empty = palette_hits.is_empty();
+        for p in palette_hits {
+            scored.push((p.score.round() as i32, p.cat.clone(), SearchItem::from_palette(&p)));
+        }
+        if matches!(cat, "all") && !palette_has_calc && palette_empty {
             if let Some(calc) = eval_calc_item(q) {
                 scored.push((200, "answers".into(), calc));
             }
@@ -465,7 +471,7 @@ impl SearchdLink {
                         terminal: false,
                         install: false,
                         argv: Vec::new(),
-                        actions: Vec::new(),
+                        ..Default::default()
                     },
                 ));
             }
@@ -527,7 +533,7 @@ impl SearchdLink {
                     terminal: false,
                     install: false,
                     argv: cfg.web_command.clone(),
-                    actions: Vec::new(),
+                    ..Default::default()
                 },
             ));
         }
@@ -556,7 +562,7 @@ impl SearchdLink {
                 terminal: false,
                 install: false,
                 argv: cfg.web_command.clone(),
-                actions: Vec::new(),
+                ..Default::default()
             })
         } else {
             None
@@ -639,6 +645,7 @@ fn cat_title(cat: &str) -> &'static str {
         "files" => "Other files",
         "web" => "Search the web",
         "answers" => "Answers",
+        "commands" => "Commands",
         _ => "Results",
     }
 }
@@ -696,7 +703,7 @@ fn parse_wire_reply(v: &Value) -> Option<SearchReply> {
             .unwrap_or_default();
         return Some(SearchReply::Search {
             id: rid,
-            resp: SearchResponse {
+            resp: Box::new(SearchResponse {
                 best,
                 groups,
                 items,
@@ -714,7 +721,7 @@ fn parse_wire_reply(v: &Value) -> Option<SearchReply> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 took_ms: obj.get("took_ms").and_then(Value::as_f64).unwrap_or(0.0),
-            },
+            }),
         });
     }
 
@@ -885,7 +892,7 @@ fn parse_desktop_file(path: &Path) -> Option<SearchItem> {
         terminal,
         install: false,
         argv,
-        actions: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -973,7 +980,7 @@ fn eval_calc_item(q: &str) -> Option<SearchItem> {
         terminal: false,
         install: false,
         argv: vec!["nfua-calc".into(), "--expr".into(), q.to_string()],
-        actions: Vec::new(),
+        ..Default::default()
     })
 }
 

@@ -5,7 +5,7 @@
 //! filtering, searching, counts, and JSON listings.
 
 use crate::userlayer::{self, ChoiceEntry};
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -95,6 +95,10 @@ pub fn area_title(area: &str) -> &'static str {
     "Other apps"
 }
 
+pub fn tr_area_title(area: &str) -> &'static str {
+    i18n::tr(area_title(area))
+}
+
 pub fn area_order(area: &str) -> usize {
     for (i, &(k, _, _)) in AREAS.iter().enumerate() {
         if k == area {
@@ -115,6 +119,10 @@ pub fn state_text(st: &str) -> &'static str {
     }
 }
 
+pub fn tr_state_text(st: &str) -> &'static str {
+    i18n::tr(state_text(st))
+}
+
 pub fn filter_text(flt: &str) -> &'static str {
     match flt {
         "all" => "All icons",
@@ -124,6 +132,10 @@ pub fn filter_text(flt: &str) -> &'static str {
         "thirdparty" => "Old third-party pictures",
         _ => "All icons",
     }
+}
+
+pub fn tr_filter_text(flt: &str) -> &'static str {
+    i18n::tr(filter_text(flt))
 }
 
 pub fn short_name(app: &str) -> String {
@@ -311,17 +323,29 @@ impl Slot {
         }
     }
 
+    pub fn display_friendly_name(&self) -> String {
+        i18n::tr_dyn(&self.friendly_name()).into_owned()
+    }
+
+    pub fn display_app_title(&self) -> String {
+        i18n::tr_dyn(&self.app_title).into_owned()
+    }
+
     pub fn matches(&self, query: &str) -> bool {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return true;
         }
         let hay = format!(
-            "{} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             self.id,
             self.where_text,
             self.app_title,
-            area_title(&self.area)
+            area_title(&self.area),
+            i18n::tr_dyn(&self.where_text),
+            i18n::tr_dyn(&self.app_title),
+            tr_area_title(&self.area),
+            self.display_friendly_name()
         )
         .to_lowercase();
         trimmed
@@ -621,7 +645,7 @@ impl Catalog {
                 .iter()
                 .filter(|s| s.area == key && !s.order.is_empty())
                 .collect();
-            srcs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            srcs.sort_by_key(|a| a.title.to_lowercase());
             if !srcs.is_empty() {
                 out.push((key, title, srcs));
             }

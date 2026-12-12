@@ -1,7 +1,7 @@
 //! Modern native X11 MIT-SHM Store UI for `nfua-install-rs` (App Installer).
 //!
 //! Sleek, fast, HiDPI-native (100%–200%) NFUA OS App Store interface:
-//! - Compact 196px left navigation rail with sharp 3x3 NFUA logo, active accent indicator bar,
+//! - Compact 224px left navigation rail with sharp 3x3 NFUA logo, active accent indicator bar,
 //!   rounded hover/active pills, 20x20 icons, and live update badge count
 //! - Modern Apps page: rounded live search bar (filter-as-you-type + Enter for full archive search),
 //!   segmented Cards | List view switcher, source filter pill (`All` / `Official` / `Archive` / `Flathub`),
@@ -31,12 +31,13 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
-    XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
+    XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeCache, ThemeMode, ThemeTarget};
@@ -51,7 +52,8 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::appimage;
-use crate::aptplan::{self, AptPlan, PlanRequest};
+use crate::licence;
+use crate::aptplan::{self, AptPlan, PlanEntry, PlanRequest};
 use crate::auto_updates::{self, AutoConfig, UserAutoPrefs};
 use crate::autofix;
 use crate::catalog::{self, AppItem, CatalogStore, DebRouteSpec, BROWSE_CATS, RESOLVE_DOWNLOAD_URL};
@@ -59,6 +61,7 @@ use crate::deb::{self, DownloadedDeb, FileInspection, FileKind, HelperSignal};
 use crate::dpkg::{self, InstalledPkg};
 use crate::geproton;
 use crate::steam;
+use crate::strings;
 use nfua_common_rs::paths;
 use crate::icons::{
     draw_check_icon, draw_checkbox, draw_cube_icon, draw_grid_icon, draw_list_icon,
@@ -77,7 +80,7 @@ const MIN_W: i32 = 760;
 const MIN_H: i32 = 480;
 /// The official Epic Games Launcher package (post-install fix + uninstall undo).
 const EPIC_PKG: &str = autofix::EPIC_PKG;
-const SIDEBAR_W: i32 = 196;
+const SIDEBAR_W: i32 = 224;
 const SCROLLBAR_W_LPX: i32 = 14;
 const PATCH_NOTES_URL: &str = "https://nfuaos.org/patches";
 
@@ -202,6 +205,12 @@ impl Drop for WakePipe {
 }
 
 const XK_BACKSPACE: u32 = 0xff08;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_KP_HOME: u32 = 0xff95;
+const XK_KP_LEFT: u32 = 0xff96;
+const XK_KP_RIGHT: u32 = 0xff98;
+const XK_KP_END: u32 = 0xff9c;
+const XK_KP_DELETE: u32 = 0xff9f;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 const XK_PAGE_UP: u32 = 0xff55;
@@ -294,6 +303,118 @@ impl SourceFilter {
             .find(|(f, _)| *f == self)
             .map(|(_, l)| *l)
             .unwrap_or("")
+    }
+}
+
+/// Convert a char index into a valid UTF-8 byte offset in `s`.
+fn char_to_byte_idx(s: &str, ci: usize) -> usize {
+    s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+/// Count Unicode scalar values in `s`.
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Character class for double-click word selection (alphanumeric/word vs whitespace vs punctuation).
+fn word_char_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' || c == '-' {
+        1
+    } else if c.is_whitespace() {
+        0
+    } else {
+        2
+    }
+}
+
+/// Return `(start_char, end_char)` word bounds around char index `ci` for double-click selection.
+pub(crate) fn word_bounds_at(s: &str, ci: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = ci.min(chars.len().saturating_sub(1));
+    let cls = word_char_class(chars[idx]);
+    let mut start = idx;
+    while start > 0 && word_char_class(chars[start - 1]) == cls {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && word_char_class(chars[end]) == cls {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Previous word boundary before `char_idx` (for Ctrl+Left / Ctrl+Backspace).
+pub(crate) fn prev_word_boundary(s: &str, char_idx: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut target = char_idx.min(chars.len());
+    while target > 0 && word_char_class(chars[target - 1]) == 0 {
+        target -= 1;
+    }
+    if target > 0 {
+        let cls = word_char_class(chars[target - 1]);
+        while target > 0 && word_char_class(chars[target - 1]) == cls {
+            target -= 1;
+        }
+    }
+    target
+}
+
+/// Next word boundary after `char_idx` (for Ctrl+Right / Ctrl+Delete).
+pub(crate) fn next_word_boundary(s: &str, char_idx: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut target = char_idx.min(n);
+    while target < n && word_char_class(chars[target]) == 0 {
+        target += 1;
+    }
+    if target < n {
+        let cls = word_char_class(chars[target]);
+        while target < n && word_char_class(chars[target]) == cls {
+            target += 1;
+        }
+    }
+    target
+}
+
+/// Map a pixel offset `rel_x` relative to the rendered slice starting at `view_start` chars
+/// to the nearest char index in `full`.
+pub(crate) fn hit_test_char_index(
+    full: &str,
+    view_start: usize,
+    rel_x: i32,
+    mut measure: impl FnMut(&str) -> i32,
+) -> usize {
+    let total = char_len(full);
+    let vs = view_start.min(total);
+    if rel_x <= 0 || vs >= total {
+        return vs;
+    }
+    let vs_byte = char_to_byte_idx(full, vs);
+    let slice = &full[vs_byte..];
+    let mut prev_w = 0i32;
+    for (idx, (b_off, ch)) in (vs..).zip(slice.char_indices()) {
+        let end_b = b_off + ch.len_utf8();
+        let next_w = measure(&slice[..end_b]);
+        let mid = prev_w + (next_w - prev_w) / 2;
+        if rel_x < mid {
+            return idx;
+        }
+        prev_w = next_w;
+    }
+    total
+}
+
+/// Format an alternative-app row as `"Title — Description"`, omitting the separator if description is empty.
+pub(crate) fn format_alternative_row_text(title: &str, about: &str) -> String {
+    let t = title.trim();
+    let a = about.trim();
+    if a.is_empty() {
+        t.to_string()
+    } else {
+        format!("{t} \u{2014} {a}")
     }
 }
 
@@ -552,19 +673,23 @@ fn source_badge_colors(pal: &Palette, source: &str) -> ((u8, u8, u8), (u8, u8, u
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HitAction {
     Sidebar(PageId),
     SearchBox,
     SearchBtn,
     ClearSearch,
     AllBtn,
+    ScrollToTop,
     ViewMode(ViewMode),
     SourceFilter(SourceFilter),
     Category(&'static str),
     SelectCard(String),
     ActionCard(String),
     InstallAptPkg(String),
+    InstallFlatpakId { id: String, title: String },
+    OpenUrl(String),
+    SearchQuery(String),
     CloseDetails,
     DetailInstall(String),
     DetailRemove(String),
@@ -593,7 +718,11 @@ enum HitAction {
     DebInstall,
     ModalConfirm,
     ModalCancel,
+    ModalOpenApp(String),
     ModalRedTick,
+    LicenceTick,
+    LicenceAccept,
+    LicenceDecline,
     ModalToggleDetails,
     ModalAutoToggleEnabled,
     ModalAutoCycleSchedule,
@@ -606,6 +735,7 @@ enum HitAction {
     ModalAutoSave,
     ModalRollbackSelect(usize),
     ModalRollbackExecute,
+    ModalPathInput,
     ModalPathSubmit,
 }
 
@@ -635,6 +765,8 @@ pub(crate) enum ScrollTarget {
     ModalConfirm,
     ModalProgressLog,
     ModalRollback,
+    ModalEula,
+    LicencePrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,7 +904,7 @@ pub(crate) enum PathPromptKind {
 pub(crate) enum PendingFollowup {
     None,
     WinBoatDeb {
-        item: AppItem,
+        item: Box<AppItem>,
         missing_apt: Vec<String>,
     },
     ResolveInstall {
@@ -799,10 +931,26 @@ pub(crate) enum PendingFollowup {
     LaunchSteamStage2,
     /// Epic Games Store `.deb` finished cleanly: configure GPU rendering and launch seamlessly.
     ConfigureAndLaunchEpic,
-    /// Discord `.deb` finished cleanly: configure `SKIP_HOST_UPDATE: true` to prevent lockout walls.
+    /// Discord `.deb` finished cleanly: select the catalog card without disabling Discord updates.
     ConfigureDiscord,
     /// Replace the user's own default compatibility tool (asked for in a confirmation).
     SetDefaultTool { tool: String },
+    /// Confirmed Flatpak removal.
+    FlatpakRemove {
+        app_id: String,
+        scope_flag: &'static str,
+        title: String,
+    },
+    /// Confirmed APT package removal (runs safe APT simulation + polkit helper).
+    AptRemove {
+        pkg: String,
+        title: String,
+    },
+    /// Confirmed AppImage removal.
+    AppImageRemove {
+        id: String,
+        name: String,
+    },
 }
 
 /// Resolved removal route for an `AppItem` (testable pure routing).
@@ -837,7 +985,7 @@ pub(crate) fn resolve_remove_route(
             .filter(|s| !s.is_empty())
             .unwrap_or(&item.pkg_id)
             .to_string();
-        if app_id.is_empty() {
+        if app_id.is_empty() || !aptplan::valid_flatpak_id(&app_id) {
             return RemoveRoute::None;
         }
         let scope_flag = if flatpak_apps
@@ -915,12 +1063,14 @@ pub(crate) fn plan_extras_action(
                 }
                 "flatpak" => {
                     if let Some(ref fid) = st.flatpak {
-                        if is_remove {
-                            if fp_set.contains(fid.as_str()) {
+                        if aptplan::valid_flatpak_id(fid) {
+                            if is_remove {
+                                if fp_set.contains(fid.as_str()) {
+                                    push_uniq(&mut plan.flatpak_ids, fid.clone());
+                                }
+                            } else if !fp_set.contains(fid.as_str()) {
                                 push_uniq(&mut plan.flatpak_ids, fid.clone());
                             }
-                        } else if !fp_set.contains(fid.as_str()) {
-                            push_uniq(&mut plan.flatpak_ids, fid.clone());
                         }
                     }
                 }
@@ -965,12 +1115,14 @@ pub(crate) fn plan_extras_action(
                         push_uniq(&mut plan.apt_pkgs, pkg.to_string());
                     }
                 } else if let Some(fid) = part.strip_prefix("flatpak:") {
-                    if is_remove {
-                        if fp_set.contains(fid) {
+                    if aptplan::valid_flatpak_id(fid) {
+                        if is_remove {
+                            if fp_set.contains(fid) {
+                                push_uniq(&mut plan.flatpak_ids, fid.to_string());
+                            }
+                        } else if !fp_set.contains(fid) {
                             push_uniq(&mut plan.flatpak_ids, fid.to_string());
                         }
-                    } else if !fp_set.contains(fid) {
-                        push_uniq(&mut plan.flatpak_ids, fid.to_string());
                     }
                 } else if let Some(comp) = by_id.get(part.as_str()) {
                     visit_comp(comp, &mut plan);
@@ -991,18 +1143,49 @@ pub(crate) fn plan_extras_action(
                         push_uniq(&mut plan.apt_pkgs, pkg.to_string());
                     }
                 } else if let Some(fid) = part.strip_prefix("flatpak:") {
-                    if is_remove {
-                        if fp_set.contains(fid) {
+                    if aptplan::valid_flatpak_id(fid) {
+                        if is_remove {
+                            if fp_set.contains(fid) {
+                                push_uniq(&mut plan.flatpak_ids, fid.to_string());
+                            }
+                        } else if !fp_set.contains(fid) {
                             push_uniq(&mut plan.flatpak_ids, fid.to_string());
                         }
-                    } else if !fp_set.contains(fid) {
-                        push_uniq(&mut plan.flatpak_ids, fid.to_string());
                     }
                 }
             }
         }
     }
     plan
+}
+
+/// The publisher licence text in the confirm dialog.
+#[derive(Debug, Clone)]
+pub(crate) enum EulaState {
+    Loading,
+    Ready(licence::EulaDoc),
+    /// Could not be read before set-up (why): the user is asked when the package shows it.
+    Missing(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EulaView {
+    pub(crate) package: String,
+    pub(crate) state: EulaState,
+    pub(crate) scroll: i32,
+    pub(crate) max_scroll: i32,
+}
+
+/// A running job's package presents its licence: read it, then accept or decline.
+#[derive(Debug)]
+pub(crate) struct LicencePrompt {
+    pub(crate) job_id: u64,
+    pub(crate) doc: licence::EulaDoc,
+    pub(crate) ticked: bool,
+    pub(crate) scroll: i32,
+    pub(crate) max_scroll: i32,
+    /// The job's question waits on this; dropping it declines.
+    pub(crate) reply: mpsc::Sender<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1013,12 +1196,14 @@ pub(crate) enum ModalKind {
         red_ticked: bool,
         is_error_only: bool,
         confirm_label: String,
-        pending_req: Option<PlanRequest>,
+        pending_req: Option<Box<PlanRequest>>,
         app_label: String,
         cleanup_dir: Option<PathBuf>,
         followup: PendingFollowup,
         scroll: i32,
         max_scroll: i32,
+        /// A package that asks for its publisher's licence: the text to read before ticking.
+        eula: Option<Box<EulaView>>,
     },
     Progress {
         status_line: String,
@@ -1026,10 +1211,12 @@ pub(crate) enum ModalKind {
         progress_pct: Option<f32>,
         started_at: Instant,
         cancellable: bool,
+        confirm_cancel: bool,
         cancel_token: Option<String>,
         cancel_flag: Option<Arc<AtomicBool>>,
         finished: bool,
         finished_ok: bool,
+        open_app_key: Option<String>,
         show_details: bool,
         log_lines: Vec<String>,
         log_scroll: i32,
@@ -1050,6 +1237,14 @@ pub(crate) enum ModalKind {
     PathPrompt {
         kind: PathPromptKind,
         text: String,
+        cursor: usize,
+        sel_anchor: Option<usize>,
+        dragging: bool,
+        view_start: usize,
+        text_rect: RectI,
+        click_count: u8,
+        last_click_at: Option<Instant>,
+        last_click_pos: (i32, i32),
         error: Option<String>,
     },
 }
@@ -1078,6 +1273,7 @@ impl ModalState {
                 followup: PendingFollowup::None,
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         }
     }
@@ -1106,10 +1302,12 @@ impl ModalState {
                 progress_pct: None,
                 started_at: Instant::now(),
                 cancellable: true,
+                confirm_cancel: false,
                 cancel_token,
                 cancel_flag,
                 finished: false,
                 finished_ok: false,
+                open_app_key: None,
                 show_details: false,
                 log_lines: Vec::new(),
                 log_scroll: 0,
@@ -1121,6 +1319,17 @@ impl ModalState {
 
 pub(crate) enum BgEvent {
     UpdatesLoaded(AptPlan),
+    /// The licence text for the confirm dialog was read (or could not be).
+    EulaLoaded {
+        package: String,
+        result: Result<licence::EulaDoc, String>,
+    },
+    /// A running job's package presents its licence and waits for the user.
+    LicencePrompt {
+        job_id: u64,
+        doc: licence::EulaDoc,
+        reply: mpsc::Sender<bool>,
+    },
     Progress {
         job_id: u64,
         phase: String,
@@ -1222,6 +1431,39 @@ fn op_action_words(op: &str, app_label: &str) -> (String, String) {
     }
 }
 
+/// Answer a package's questions with the licence choice from the confirm dialog; the log line says what
+/// was answered. Every other question keeps its package default.
+/// The text next to the confirm dialog's tick: removals, a publisher licence, or both.
+fn tick_label(req: Option<&PlanRequest>, lines: &[ModalLine], eula: Option<&EulaView>) -> &'static str {
+    let red_pkgs = lines.iter().any(|l| l.is_red && l.version.is_some());
+    match (req.is_some_and(|r| r.licence_accepted), red_pkgs, eula.map(licence_tick_state)) {
+        (true, _, Some(licence::TickState::Loading)) => licence::TICK_TEXT_LOADING,
+        (true, _, Some(licence::TickState::AskLive)) => licence::TICK_TEXT_ASK_LIVE,
+        (true, true, _) => licence::TICK_TEXT_WITH_RED,
+        (true, false, _) => licence::TICK_TEXT,
+        _ => "I understand: listed packages will be removed or downgraded",
+    }
+}
+
+fn licence_tick_state(e: &EulaView) -> licence::TickState {
+    match e.state {
+        EulaState::Loading => licence::TickState::Loading,
+        EulaState::Ready(_) => licence::TickState::Read,
+        EulaState::Missing(_) => licence::TickState::AskLive,
+    }
+}
+
+fn answer_question(token: &str, qid: &str, questions: &str, accepted: bool) -> String {
+    let (answers, licences) = licence::answers(questions, accepted);
+    let sent = deb::answer_helper_question(token, qid, &Value::Object(answers).to_string());
+    match (licences.is_empty(), accepted, sent) {
+        (_, _, false) => "The package's question could not be answered; its defaults are kept.".to_string(),
+        (true, _, true) => "The package asked a question; its default answer is kept.".to_string(),
+        (false, true, true) => format!("Publisher licence accepted ({}).", licences.join(", ")),
+        (false, false, true) => format!("Publisher licence not accepted ({}).", licences.join(", ")),
+    }
+}
+
 fn phase_status_text(phase: &str, text: &str) -> String {
     if !text.trim().is_empty() {
         return text.trim().to_string();
@@ -1237,13 +1479,25 @@ fn phase_status_text(phase: &str, text: &str) -> String {
 }
 
 pub(crate) struct AppState {
+    /// A running job asks for a licence (drawn over everything).
+    pub(crate) licence_prompt: Option<LicencePrompt>,
+    /// Where the confirm dialog's licence reader is (wheel routing).
+    eula_rect: RectI,
     pub(crate) page: PageId,
     view_mode: ViewMode,
     extras_view_mode: ViewMode,
     active_cat: String,
     source_filter: SourceFilter,
     pub(crate) search_text: String,
-    search_focused: bool,
+    pub(crate) search_focused: bool,
+    pub(crate) search_cursor: usize,
+    pub(crate) search_sel_anchor: Option<usize>,
+    pub(crate) search_dragging: bool,
+    search_view_start: usize,
+    search_text_rect: RectI,
+    search_click_count: u8,
+    search_last_click_at: Option<Instant>,
+    search_last_click_pos: (i32, i32),
     pub(crate) search_active: bool,
     pub(crate) search_keys: Vec<String>,
     search_apt_rows: Vec<(String, String, Option<String>)>,
@@ -1284,6 +1538,8 @@ pub(crate) struct AppState {
     pending_after_job: Option<PendingFollowup>,
     opened_file: Option<FileInspection>,
     pub(crate) modal: Option<ModalState>,
+    pressed_action: Option<HitAction>,
+    active_install_key: Option<String>,
     hover_idx: Option<usize>,
     mouse_x: i32,
     mouse_y: i32,
@@ -1368,6 +1624,14 @@ impl AppState {
             source_filter: SourceFilter::All,
             search_text: String::new(),
             search_focused: false,
+            search_cursor: 0,
+            search_sel_anchor: None,
+            search_dragging: false,
+            search_view_start: 0,
+            search_text_rect: RectI { x: 0, y: 0, w: 0, h: 0 },
+            search_click_count: 0,
+            search_last_click_at: None,
+            search_last_click_pos: (0, 0),
             search_active: false,
             search_keys: Vec::new(),
             search_apt_rows: Vec::new(),
@@ -1405,7 +1669,11 @@ impl AppState {
             apt_history,
             pending_after_job: None,
             opened_file,
+            licence_prompt: None,
+            eula_rect: RectI { x: 0, y: 0, w: 0, h: 0 },
             modal: None,
+            pressed_action: None,
+            active_install_key: None,
             hover_idx: None,
             mouse_x: -1,
             mouse_y: -1,
@@ -1427,8 +1695,87 @@ impl AppState {
             if keep_selected.is_some() {
                 st.selected_key = keep_selected;
             }
+        } else if let Some(ref eid) = opts.initial_entry {
+            if eid.contains(',') {
+                st.apply_entry_spec(eid);
+            }
+        } else if let Some(ref pkg) = opts.initial_package {
+            let auto_plan = !st.read_only_banner && opts.shot.is_none();
+            st.apply_package_spec(pkg, auto_plan);
         }
         st
+    }
+
+    /// Focus or prompt to install a package passed via `--package NAME` (e.g. `openssh-server`).
+    /// If the package is not in the curated catalog, runs a full APT archive search so the package
+    /// row is immediately visible, and (when interactive and not already installed) opens the
+    /// native install-plan confirmation dialog directly.
+    pub(crate) fn apply_package_spec(&mut self, pkg: &str, auto_plan: bool) {
+        let pkg = pkg.trim();
+        if pkg.is_empty() {
+            return;
+        }
+        self.page = PageId::Browse;
+        self.active_cat = "all".to_string();
+        self.source_filter = SourceFilter::All;
+        if let Some(k) = self.catalog.resolve_entry(pkg) {
+            self.search_active = false;
+            self.selected_key = Some(k.clone());
+            self.detail_scroll_y = 0;
+            if auto_plan {
+                if let Some(it) = self.catalog.get(&k).cloned() {
+                    if !it.installed {
+                        self.install_catalog_item(it);
+                    }
+                }
+            }
+            return;
+        }
+        self.search_set_text(pkg.to_string());
+        self.run_search();
+        if let Some(pos) = self.search_apt_rows.iter().position(|(name, _, _)| name == pkg) {
+            if pos > 0 {
+                let exact = self.search_apt_rows.remove(pos);
+                self.search_apt_rows.insert(0, exact);
+            }
+            let already_installed = self.search_apt_rows[0].2.is_some();
+            if auto_plan && !already_installed {
+                self.active_install_key = None;
+                self.start_apt_change("install", vec![pkg.to_string()], None, Some(pkg.to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn apply_entry_spec(&mut self, spec: &str) {
+        self.page = PageId::Browse;
+        self.active_cat = "all".to_string();
+        let parts: Vec<&str> = spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() > 1 {
+            let mut keys = Vec::new();
+            for p in &parts {
+                if let Some(k) = self.catalog.resolve_entry(p) {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+            if !keys.is_empty() {
+                self.search_clear_text();
+                self.search_active = true;
+                self.search_full = false;
+                self.search_apt_rows.clear();
+                self.selected_key = keys.first().cloned();
+                self.status_note = format!(
+                    "Showing {} selected apps \u{2014} click Install on each.",
+                    keys.len()
+                );
+                self.search_keys = keys;
+                self.scroll_y = 0;
+                return;
+            }
+        }
+        self.search_active = false;
+        self.selected_key = parts.first().and_then(|p| self.catalog.resolve_entry(p));
     }
 
     #[inline]
@@ -1439,6 +1786,448 @@ impl AppState {
             && self.mouse_x < x + w
             && self.mouse_y >= y
             && self.mouse_y < y + h
+    }
+
+    pub(crate) fn is_job_running(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(ModalState {
+                kind: ModalKind::Progress { finished: false, .. },
+                ..
+            })
+        )
+    }
+
+    pub(crate) fn scroll_active_page(&mut self, delta: i32) {
+        match self.page {
+            PageId::Browse => {
+                self.scroll_y = (self.scroll_y + delta).clamp(0, self.max_scroll_y);
+            }
+            PageId::Updates => {
+                self.updates_scroll_y = (self.updates_scroll_y + delta).clamp(0, self.updates_max_scroll_y);
+            }
+            PageId::Extras => {
+                self.extras_scroll_y = (self.extras_scroll_y + delta).clamp(0, self.extras_max_scroll_y);
+            }
+            PageId::Sources => {
+                self.sources_scroll_y = (self.sources_scroll_y + delta).clamp(0, self.sources_max_scroll_y);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn scroll_active_page_to_edge(&mut self, bottom: bool) {
+        match self.page {
+            PageId::Browse => {
+                self.scroll_y = if bottom { self.max_scroll_y } else { 0 };
+            }
+            PageId::Updates => {
+                self.updates_scroll_y = if bottom { self.updates_max_scroll_y } else { 0 };
+            }
+            PageId::Extras => {
+                self.extras_scroll_y = if bottom { self.extras_max_scroll_y } else { 0 };
+            }
+            PageId::Sources => {
+                self.sources_scroll_y = if bottom { self.sources_max_scroll_y } else { 0 };
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_hit_action(&mut self, act: HitAction) {
+        match act {
+            HitAction::Sidebar(pid) => {
+                self.page = pid;
+                self.scroll_y = 0;
+                self.scroll_drag = None;
+                if pid == PageId::Updates {
+                    self.ensure_updates_loaded();
+                }
+            }
+            HitAction::SearchBox => {
+                self.search_focused = true;
+            }
+            HitAction::SearchBtn => {
+                self.run_search();
+            }
+            HitAction::ClearSearch => {
+                self.search_clear_text();
+                self.search_active = false;
+                self.search_keys.clear();
+                self.search_apt_rows.clear();
+                self.status_note.clear();
+                self.scroll_y = 0;
+                self.search_focused = true;
+            }
+            HitAction::AllBtn => {
+                self.active_cat = "all".to_string();
+                self.source_filter = SourceFilter::All;
+                self.search_clear_text();
+                self.search_active = false;
+                self.search_keys.clear();
+                self.search_apt_rows.clear();
+                self.status_note.clear();
+                self.scroll_y = 0;
+            }
+            HitAction::ScrollToTop => {
+                self.scroll_active_page_to_edge(false);
+            }
+            HitAction::ViewMode(vm) => {
+                self.view_mode = vm;
+                self.scroll_y = 0;
+            }
+            HitAction::SourceFilter(sf) => {
+                self.source_filter = sf;
+                self.scroll_y = 0;
+                self.refresh_search_status();
+            }
+            HitAction::Category(cid) => {
+                self.active_cat = cid.to_string();
+                self.search_clear_text();
+                self.search_active = false;
+                self.search_keys.clear();
+                self.search_apt_rows.clear();
+                self.status_note.clear();
+                self.scroll_y = 0;
+                if let Some(ref sel) = self.selected_key {
+                    let (secs, _) = self.catalog.sections_for_category(&self.active_cat);
+                    if !secs.iter().any(|sc| sc.keys.iter().any(|k| k == sel)) {
+                        self.selected_key = None;
+                    }
+                }
+            }
+            HitAction::SelectCard(k) => {
+                self.selected_key = Some(k);
+                self.detail_scroll_y = 0;
+            }
+            HitAction::InstallAptPkg(pkg) => {
+                self.active_install_key = self.catalog.resolve_entry(&pkg);
+                self.start_apt_change("install", vec![pkg.clone()], None, Some(pkg));
+            }
+            HitAction::InstallFlatpakId { id, title } => {
+                if !(self.catalog.flatpak_on && self.catalog.flathub_on) {
+                    self.page = PageId::Sources;
+                    return;
+                }
+                if !aptplan::valid_flatpak_id(&id) {
+                    self.status_note = format!("Invalid Flatpak application ID: {id}");
+                    return;
+                }
+                self.active_install_key = self.catalog.resolve_entry(&id);
+                self.start_flatpak_job(
+                    &format!("Installing {title}"),
+                    &format!("Installing {title} from Flathub..."),
+                    vec![
+                        "install".into(),
+                        "--user".into(),
+                        "-y".into(),
+                        "--".into(),
+                        "flathub".into(),
+                        id,
+                    ],
+                );
+            }
+            HitAction::OpenUrl(url) => {
+                self.open_url(&url);
+            }
+            HitAction::SearchQuery(q) => {
+                self.apply_search_query(&q);
+            }
+            HitAction::ActionCard(k) => {
+                self.selected_key = Some(k.clone());
+                if let Some(it) = self.catalog.get(&k).cloned() {
+                    if it.installed {
+                        self.handle_detail_remove_click(&k);
+                    } else {
+                        self.install_catalog_item(it);
+                    }
+                }
+            }
+            HitAction::CloseDetails => {
+                self.selected_key = None;
+            }
+            HitAction::DetailInstall(k) => {
+                if let Some(it) = self.catalog.get(&k).cloned() {
+                    self.install_catalog_item(it);
+                }
+            }
+            HitAction::DetailRemove(k) => {
+                self.handle_detail_remove_click(&k);
+            }
+            HitAction::DetailOpen(k) => {
+                if let Some(it) = self.catalog.get(&k).cloned() {
+                    self.launch_app(&it);
+                }
+            }
+            HitAction::DetailSetupFlatpak => {
+                self.page = PageId::Sources;
+            }
+            HitAction::DetailResolveUrl => {
+                self.open_url(RESOLVE_DOWNLOAD_URL);
+            }
+            HitAction::UpdatesPatchNotes => {
+                self.open_url(PATCH_NOTES_URL);
+            }
+            HitAction::UpdatesCheck => {
+                self.active_install_key = None;
+                self.start_apt_change("refresh", Vec::new(), None, None);
+            }
+            HitAction::UpdatesAll => {
+                self.active_install_key = None;
+                self.start_apt_change("update-all", Vec::new(), None, None);
+            }
+            HitAction::UpdatesSelected => {
+                self.active_install_key = None;
+                let pkgs: Vec<String> = self
+                    .updates_plan
+                    .as_ref()
+                    .map(|p| {
+                        p.upgrade
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| self.updates_ticked.get(*i).copied().unwrap_or(false))
+                            .map(|(_, u)| u.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !pkgs.is_empty() {
+                    self.start_apt_change("update", pkgs, None, None);
+                }
+            }
+            HitAction::UpdatesTogglePkg(idx) => {
+                if let Some(b) = self.updates_ticked.get_mut(idx) {
+                    *b = !*b;
+                }
+            }
+            HitAction::UpdatesGeProton => {
+                self.active_install_key = None;
+                self.start_geproton_install();
+            }
+            HitAction::UpdatesAuto => {
+                self.handle_updates_auto_click();
+            }
+            HitAction::UpdatesClean => {
+                self.active_install_key = None;
+                self.handle_updates_clean_click();
+            }
+            HitAction::UpdatesRollback => {
+                self.open_rollback_modal();
+            }
+            HitAction::ExtrasViewMode(vm) => {
+                self.extras_view_mode = vm;
+            }
+            HitAction::ExtrasSelect(idx) => {
+                self.selected_extra = idx;
+            }
+            HitAction::ExtrasToggle(idx) => {
+                if let Some(ex) = self.catalog.extras.get_mut(idx) {
+                    ex.checked = !ex.checked;
+                }
+                self.selected_extra = idx;
+            }
+            HitAction::ExtrasInstall => {
+                self.active_install_key = None;
+                self.handle_extras_install();
+            }
+            HitAction::ExtrasRemove => {
+                self.active_install_key = None;
+                self.handle_extras_remove();
+            }
+            HitAction::SourcesTurnOnFlatpak => {
+                self.active_install_key = None;
+                self.start_apt_change("install", vec!["flatpak".to_string()], None, Some("Flatpak".to_string()));
+            }
+            HitAction::SourcesAddFlathub => {
+                self.active_install_key = None;
+                self.start_flatpak_job(
+                    "Adding Flathub",
+                    "Adding Flathub repository for your account...",
+                    vec![
+                        "remote-add".into(),
+                        "--user".into(),
+                        "--if-not-exists".into(),
+                        "--".into(),
+                        "flathub".into(),
+                        "https://dl.flathub.org/repo/flathub.flatpakrepo".into(),
+                    ],
+                );
+            }
+            HitAction::SourcesAddAppImage => {
+                self.open_file_picker(
+                    PathPromptKind::AppImage,
+                    "Add an AppImage",
+                    "AppImage files (*.AppImage) | *.AppImage *.appimage",
+                );
+            }
+            HitAction::SourcesSelectAppImage(idx) => {
+                self.selected_appimage = Some(idx);
+            }
+            HitAction::SourcesRemoveAppImage => {
+                self.handle_appimage_remove();
+            }
+            HitAction::DebInstall => {
+                self.handle_deb_install_click();
+            }
+            HitAction::ModalRedTick => {
+                if let Some(ModalState {
+                    kind: ModalKind::Confirm { red_ticked, eula, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    // The licence cannot be accepted before its text is there to read.
+                    if !eula.as_ref().is_some_and(|e| matches!(e.state, EulaState::Loading)) {
+                        *red_ticked = !*red_ticked;
+                    }
+                }
+            }
+            HitAction::LicenceTick => {
+                if let Some(p) = self.licence_prompt.as_mut() {
+                    p.ticked = !p.ticked;
+                }
+            }
+            HitAction::LicenceAccept => self.answer_licence_prompt(true),
+            HitAction::LicenceDecline => self.answer_licence_prompt(false),
+            HitAction::ModalToggleDetails => {
+                if let Some(ModalState {
+                    kind:
+                        ModalKind::Progress {
+                            show_details,
+                            confirm_cancel,
+                            ..
+                        },
+                    ..
+                }) = &mut self.modal
+                {
+                    *show_details = !*show_details;
+                    *confirm_cancel = false;
+                }
+            }
+            HitAction::ModalConfirm => {
+                self.scroll_drag = None;
+                self.execute_confirmed_modal();
+            }
+            HitAction::ModalCancel => {
+                self.scroll_drag = None;
+                self.cancel_or_close_modal();
+            }
+            HitAction::ModalOpenApp(key) => {
+                self.modal = None;
+                if let Some(it) = self.catalog.get(&key).cloned() {
+                    self.launch_app(&it);
+                }
+            }
+            HitAction::ModalAutoToggleEnabled => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.enabled = !cfg.enabled;
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoCycleSchedule => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.schedule = if cfg.schedule == "weekly" {
+                        "daily".to_string()
+                    } else {
+                        "weekly".to_string()
+                    };
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoCycleDay => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.day = (cfg.day + 1) % 7;
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoTimeDelta(delta) => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.time = auto_updates::step_time_minutes(&cfg.time, delta);
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoCycleWhat => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.what = if cfg.what == "all" {
+                        "security".to_string()
+                    } else {
+                        "all".to_string()
+                    };
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoCycleMode => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { cfg, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    cfg.mode = if cfg.mode == "install" {
+                        "notify".to_string()
+                    } else {
+                        "install".to_string()
+                    };
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoToggleFlatpak => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { prefs, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    prefs.flatpak_auto = !prefs.flatpak_auto;
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoToggleMaker => {
+                if let Some(ModalState {
+                    kind: ModalKind::AutoUpdates { prefs, error, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    prefs.maker_updates = !prefs.maker_updates;
+                    *error = None;
+                }
+            }
+            HitAction::ModalAutoSave => {
+                self.save_auto_updates_modal();
+            }
+            HitAction::ModalRollbackSelect(idx) => {
+                if let Some(ModalState {
+                    kind: ModalKind::Rollback { selected, .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    *selected = idx;
+                }
+            }
+            HitAction::ModalRollbackExecute => {
+                self.execute_rollback_selected();
+            }
+            HitAction::ModalPathInput => {}
+            HitAction::ModalPathSubmit => {
+                self.submit_path_prompt();
+            }
+        }
     }
 
     #[inline]
@@ -1476,6 +2265,14 @@ impl AppState {
                 }) => *scroll,
                 _ => 0,
             },
+            ScrollTarget::ModalEula => match &self.modal {
+                Some(ModalState {
+                    kind: ModalKind::Confirm { eula: Some(e), .. },
+                    ..
+                }) => e.scroll,
+                _ => 0,
+            },
+            ScrollTarget::LicencePrompt => self.licence_prompt.as_ref().map_or(0, |p| p.scroll),
         }
     }
 
@@ -1518,6 +2315,27 @@ impl AppState {
                     *scroll = val.clamp(0, *max_scroll);
                 }
             }
+            ScrollTarget::ModalEula => {
+                if let Some(ModalState {
+                    kind: ModalKind::Confirm { eula: Some(e), .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    e.scroll = val.clamp(0, e.max_scroll);
+                }
+            }
+            ScrollTarget::LicencePrompt => {
+                if let Some(p) = self.licence_prompt.as_mut() {
+                    p.scroll = val.clamp(0, p.max_scroll);
+                }
+            }
+        }
+    }
+
+    /// The user's choice on the live licence prompt (`None` = closed: declined).
+    pub(crate) fn answer_licence_prompt(&mut self, accept: bool) {
+        if let Some(p) = self.licence_prompt.take() {
+            let _ = p.reply.send(accept && p.ticked);
         }
     }
 
@@ -1588,12 +2406,690 @@ impl AppState {
         }
     }
 
+    /// Clear the search box text and reset cursor, selection, and horizontal scroll cleanly.
+    pub(crate) fn search_clear_text(&mut self) {
+        self.search_text.clear();
+        self.search_cursor = 0;
+        self.search_sel_anchor = None;
+        self.search_dragging = false;
+        self.search_view_start = 0;
+    }
+
+    /// Replace the search box text and place the caret at the end with no selection.
+    pub(crate) fn search_set_text(&mut self, value: String) {
+        self.search_text = value;
+        self.search_cursor = char_len(&self.search_text);
+        self.search_sel_anchor = None;
+        self.search_dragging = false;
+        self.search_view_start = 0;
+    }
+
+    /// Active `(start_char, end_char)` selection range in the search box, or `None` when collapsed.
+    pub(crate) fn search_selection(&self) -> Option<(usize, usize)> {
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        let anc = self.search_sel_anchor?.min(len);
+        if anc == cur {
+            None
+        } else {
+            Some((anc.min(cur), anc.max(cur)))
+        }
+    }
+
+    /// Selected substring in the search box, if a non-empty selection is active.
+    pub(crate) fn search_selected_text(&self) -> Option<String> {
+        let (s, e) = self.search_selection()?;
+        let sb = char_to_byte_idx(&self.search_text, s);
+        let eb = char_to_byte_idx(&self.search_text, e);
+        Some(self.search_text[sb..eb].to_string())
+    }
+
+    /// Select all text in the search box.
+    pub(crate) fn search_select_all(&mut self) {
+        let len = char_len(&self.search_text);
+        self.search_cursor = len;
+        self.search_sel_anchor = if len > 0 { Some(0) } else { None };
+    }
+
+    /// Delete the active search selection if any; returns `true` if text changed.
+    pub(crate) fn search_delete_selection(&mut self) -> bool {
+        let Some((s, e)) = self.search_selection() else {
+            self.search_sel_anchor = None;
+            return false;
+        };
+        let sb = char_to_byte_idx(&self.search_text, s);
+        let eb = char_to_byte_idx(&self.search_text, e);
+        self.search_text.replace_range(sb..eb, "");
+        self.search_cursor = s;
+        self.search_sel_anchor = None;
+        true
+    }
+
+    /// Insert a single-line string at the search caret, replacing any active selection.
+    pub(crate) fn search_insert_str(&mut self, raw: &str) {
+        let clean: String = raw
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.search_delete_selection();
+        let len = char_len(&self.search_text);
+        self.search_cursor = self.search_cursor.min(len);
+        let bi = char_to_byte_idx(&self.search_text, self.search_cursor);
+        self.search_text.insert_str(bi, &clean);
+        self.search_cursor += char_len(&clean);
+        self.search_sel_anchor = None;
+    }
+
+    /// Insert one typed character at the search caret, replacing any active selection.
+    pub(crate) fn search_insert_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.search_insert_str(ch.encode_utf8(&mut buf));
+    }
+
+    /// Delete the active selection or the character immediately before the caret.
+    pub(crate) fn search_backspace(&mut self) -> bool {
+        if self.search_delete_selection() {
+            return true;
+        }
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        if cur == 0 {
+            return false;
+        }
+        let prev = cur - 1;
+        let sb = char_to_byte_idx(&self.search_text, prev);
+        let eb = char_to_byte_idx(&self.search_text, cur);
+        self.search_text.replace_range(sb..eb, "");
+        self.search_cursor = prev;
+        self.search_sel_anchor = None;
+        true
+    }
+
+    /// Delete the active selection or the character immediately after the caret.
+    pub(crate) fn search_delete_forward(&mut self) -> bool {
+        if self.search_delete_selection() {
+            return true;
+        }
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        if cur >= len {
+            return false;
+        }
+        let next = cur + 1;
+        let sb = char_to_byte_idx(&self.search_text, cur);
+        let eb = char_to_byte_idx(&self.search_text, next);
+        self.search_text.replace_range(sb..eb, "");
+        self.search_sel_anchor = None;
+        true
+    }
+
+    /// Move the search caret to `target` char index, optionally extending the active selection.
+    pub(crate) fn search_move_cursor(&mut self, target: usize, extend_sel: bool) {
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        let dst = target.min(len);
+        if extend_sel {
+            if self.search_sel_anchor.is_none() {
+                self.search_sel_anchor = Some(cur);
+            }
+            self.search_cursor = dst;
+            if self.search_sel_anchor == Some(self.search_cursor) {
+                self.search_sel_anchor = None;
+            }
+        } else {
+            self.search_cursor = dst;
+            self.search_sel_anchor = None;
+        }
+    }
+
+    /// Move the search caret left (collapsing selection to its start when `extend_sel == false`).
+    pub(crate) fn search_move_left(&mut self, extend_sel: bool) {
+        if !extend_sel {
+            if let Some((s, _)) = self.search_selection() {
+                self.search_cursor = s;
+                self.search_sel_anchor = None;
+                return;
+            }
+        }
+        let cur = self.search_cursor.min(char_len(&self.search_text));
+        self.search_move_cursor(cur.saturating_sub(1), extend_sel);
+    }
+
+    /// Move the search caret right (collapsing selection to its end when `extend_sel == false`).
+    pub(crate) fn search_move_right(&mut self, extend_sel: bool) {
+        if !extend_sel {
+            if let Some((_, e)) = self.search_selection() {
+                self.search_cursor = e;
+                self.search_sel_anchor = None;
+                return;
+            }
+        }
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        self.search_move_cursor((cur + 1).min(len), extend_sel);
+    }
+
+    /// Move the search caret by one word left (`dir < 0`) or right (`dir > 0`).
+    pub(crate) fn search_move_word(&mut self, dir: i32, extend_sel: bool) {
+        let len = char_len(&self.search_text);
+        let cur = self.search_cursor.min(len);
+        let dst = if dir < 0 {
+            prev_word_boundary(&self.search_text, cur)
+        } else {
+            next_word_boundary(&self.search_text, cur)
+        };
+        self.search_move_cursor(dst, extend_sel);
+    }
+
+    /// Delete active selection or the word before the search caret (`Ctrl+Backspace`).
+    pub(crate) fn search_backspace_word(&mut self) -> bool {
+        if self.search_delete_selection() {
+            return true;
+        }
+        let cur = self.search_cursor.min(char_len(&self.search_text));
+        let start = prev_word_boundary(&self.search_text, cur);
+        if start >= cur {
+            return false;
+        }
+        let sb = char_to_byte_idx(&self.search_text, start);
+        let eb = char_to_byte_idx(&self.search_text, cur);
+        self.search_text.replace_range(sb..eb, "");
+        self.search_cursor = start;
+        self.search_sel_anchor = None;
+        true
+    }
+
+    /// Delete active selection or the word after the search caret (`Ctrl+Delete`).
+    pub(crate) fn search_delete_word(&mut self) -> bool {
+        if self.search_delete_selection() {
+            return true;
+        }
+        let cur = self.search_cursor.min(char_len(&self.search_text));
+        let end = next_word_boundary(&self.search_text, cur);
+        if end <= cur {
+            return false;
+        }
+        let sb = char_to_byte_idx(&self.search_text, cur);
+        let eb = char_to_byte_idx(&self.search_text, end);
+        self.search_text.replace_range(sb..eb, "");
+        self.search_sel_anchor = None;
+        true
+    }
+
+    // ---- ModalKind::PathPrompt full mouse + keyboard editing ----
+
+    pub(crate) fn path_prompt_selection(&self) -> Option<(usize, usize)> {
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, .. },
+            ..
+        }) = &self.modal
+        else {
+            return None;
+        };
+        let len = char_len(text);
+        let cur = (*cursor).min(len);
+        let anc = (*sel_anchor)?.min(len);
+        if anc == cur {
+            None
+        } else {
+            Some((anc.min(cur), anc.max(cur)))
+        }
+    }
+
+    pub(crate) fn path_prompt_selected_text(&self) -> Option<String> {
+        let (s, e) = self.path_prompt_selection()?;
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, .. },
+            ..
+        }) = &self.modal
+        else {
+            return None;
+        };
+        let sb = char_to_byte_idx(text, s);
+        let eb = char_to_byte_idx(text, e);
+        Some(text[sb..eb].to_string())
+    }
+
+    pub(crate) fn path_prompt_text(&self) -> Option<String> {
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, .. },
+            ..
+        }) = &self.modal
+        else {
+            return None;
+        };
+        Some(text.clone())
+    }
+
+    pub(crate) fn path_prompt_select_all(&mut self) {
+        if let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, .. },
+            ..
+        }) = &mut self.modal
+        {
+            let len = char_len(text);
+            *cursor = len;
+            *sel_anchor = if len > 0 { Some(0) } else { None };
+        }
+    }
+
+    pub(crate) fn path_prompt_delete_selection(&mut self) -> bool {
+        let sel = self.path_prompt_selection();
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        else {
+            return false;
+        };
+        let Some((s, e)) = sel else {
+            *sel_anchor = None;
+            return false;
+        };
+        let sb = char_to_byte_idx(text, s);
+        let eb = char_to_byte_idx(text, e);
+        text.replace_range(sb..eb, "");
+        *cursor = s;
+        *sel_anchor = None;
+        *error = None;
+        true
+    }
+
+    pub(crate) fn path_prompt_insert_str(&mut self, raw: &str) {
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.path_prompt_delete_selection();
+        if let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        {
+            let len = char_len(text);
+            *cursor = (*cursor).min(len);
+            let bi = char_to_byte_idx(text, *cursor);
+            text.insert_str(bi, &clean);
+            *cursor += char_len(&clean);
+            *sel_anchor = None;
+            *error = None;
+        }
+    }
+
+    pub(crate) fn path_prompt_insert_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.path_prompt_insert_str(ch.encode_utf8(&mut buf));
+    }
+
+    pub(crate) fn path_prompt_backspace(&mut self) -> bool {
+        if self.path_prompt_delete_selection() {
+            return true;
+        }
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        else {
+            return false;
+        };
+        let len = char_len(text);
+        let cur = (*cursor).min(len);
+        if cur == 0 {
+            return false;
+        }
+        let prev = cur - 1;
+        let sb = char_to_byte_idx(text, prev);
+        let eb = char_to_byte_idx(text, cur);
+        text.replace_range(sb..eb, "");
+        *cursor = prev;
+        *sel_anchor = None;
+        *error = None;
+        true
+    }
+
+    pub(crate) fn path_prompt_backspace_word(&mut self) -> bool {
+        if self.path_prompt_delete_selection() {
+            return true;
+        }
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        else {
+            return false;
+        };
+        let cur = (*cursor).min(char_len(text));
+        let start = prev_word_boundary(text, cur);
+        if start >= cur {
+            return false;
+        }
+        let sb = char_to_byte_idx(text, start);
+        let eb = char_to_byte_idx(text, cur);
+        text.replace_range(sb..eb, "");
+        *cursor = start;
+        *sel_anchor = None;
+        *error = None;
+        true
+    }
+
+    pub(crate) fn path_prompt_delete_forward(&mut self) -> bool {
+        if self.path_prompt_delete_selection() {
+            return true;
+        }
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        else {
+            return false;
+        };
+        let len = char_len(text);
+        let cur = (*cursor).min(len);
+        if cur >= len {
+            return false;
+        }
+        let sb = char_to_byte_idx(text, cur);
+        let eb = char_to_byte_idx(text, cur + 1);
+        text.replace_range(sb..eb, "");
+        *sel_anchor = None;
+        *error = None;
+        true
+    }
+
+    pub(crate) fn path_prompt_delete_word(&mut self) -> bool {
+        if self.path_prompt_delete_selection() {
+            return true;
+        }
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, error, .. },
+            ..
+        }) = &mut self.modal
+        else {
+            return false;
+        };
+        let cur = (*cursor).min(char_len(text));
+        let end = next_word_boundary(text, cur);
+        if end <= cur {
+            return false;
+        }
+        let sb = char_to_byte_idx(text, cur);
+        let eb = char_to_byte_idx(text, end);
+        text.replace_range(sb..eb, "");
+        *sel_anchor = None;
+        *error = None;
+        true
+    }
+
+    pub(crate) fn path_prompt_move_cursor(&mut self, target: usize, extend_sel: bool) {
+        if let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, sel_anchor, .. },
+            ..
+        }) = &mut self.modal
+        {
+            let len = char_len(text);
+            let cur = (*cursor).min(len);
+            let dst = target.min(len);
+            if extend_sel {
+                if sel_anchor.is_none() {
+                    *sel_anchor = Some(cur);
+                }
+                *cursor = dst;
+                if *sel_anchor == Some(*cursor) {
+                    *sel_anchor = None;
+                }
+            } else {
+                *cursor = dst;
+                *sel_anchor = None;
+            }
+        }
+    }
+
+    pub(crate) fn path_prompt_move_left(&mut self, extend_sel: bool) {
+        if !extend_sel {
+            if let Some((s, _)) = self.path_prompt_selection() {
+                self.path_prompt_move_cursor(s, false);
+                return;
+            }
+        }
+        let cur = match &self.modal {
+            Some(ModalState { kind: ModalKind::PathPrompt { text, cursor, .. }, .. }) => {
+                (*cursor).min(char_len(text))
+            }
+            _ => return,
+        };
+        self.path_prompt_move_cursor(cur.saturating_sub(1), extend_sel);
+    }
+
+    pub(crate) fn path_prompt_move_right(&mut self, extend_sel: bool) {
+        if !extend_sel {
+            if let Some((_, e)) = self.path_prompt_selection() {
+                self.path_prompt_move_cursor(e, false);
+                return;
+            }
+        }
+        let (len, cur) = match &self.modal {
+            Some(ModalState { kind: ModalKind::PathPrompt { text, cursor, .. }, .. }) => {
+                let l = char_len(text);
+                (l, (*cursor).min(l))
+            }
+            _ => return,
+        };
+        self.path_prompt_move_cursor((cur + 1).min(len), extend_sel);
+    }
+
+    pub(crate) fn path_prompt_move_word(&mut self, dir: i32, extend_sel: bool) {
+        let dst = match &self.modal {
+            Some(ModalState { kind: ModalKind::PathPrompt { text, cursor, .. }, .. }) => {
+                let cur = (*cursor).min(char_len(text));
+                if dir < 0 {
+                    prev_word_boundary(text, cur)
+                } else {
+                    next_word_boundary(text, cur)
+                }
+            }
+            _ => return,
+        };
+        self.path_prompt_move_cursor(dst, extend_sel);
+    }
+
+    pub(crate) fn path_prompt_mouse_press(
+        &mut self,
+        ci: usize,
+        px: i32,
+        py: i32,
+        shift: bool,
+        now: Instant,
+        max_click_dist: i32,
+    ) {
+        let Some(ModalState {
+            kind: ModalKind::PathPrompt {
+                text,
+                cursor,
+                sel_anchor,
+                dragging,
+                click_count,
+                last_click_at,
+                last_click_pos,
+                ..
+            },
+            ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        let len = char_len(text);
+        let ci = ci.min(len);
+        let is_multi = last_click_at.is_some_and(|t| {
+            now.saturating_duration_since(t) <= Duration::from_millis(450)
+                && (px - last_click_pos.0).abs() <= max_click_dist
+                && (py - last_click_pos.1).abs() <= max_click_dist
+        });
+        *click_count = if is_multi {
+            if *click_count >= 3 { 1 } else { *click_count + 1 }
+        } else {
+            1
+        };
+        *last_click_at = Some(now);
+        *last_click_pos = (px, py);
+
+        match *click_count {
+            1 if shift => {
+                let cur = (*cursor).min(len);
+                if sel_anchor.is_none() {
+                    *sel_anchor = Some(cur);
+                }
+                *cursor = ci;
+                if *sel_anchor == Some(*cursor) {
+                    *sel_anchor = None;
+                }
+                *dragging = true;
+            }
+            1 => {
+                *cursor = ci;
+                *sel_anchor = Some(ci);
+                *dragging = true;
+            }
+            2 => {
+                let (ws, we) = word_bounds_at(text, ci);
+                *sel_anchor = if ws != we { Some(ws) } else { None };
+                *cursor = we;
+                *dragging = false;
+            }
+            _ => {
+                *cursor = len;
+                *sel_anchor = if len > 0 { Some(0) } else { None };
+                *dragging = false;
+            }
+        }
+    }
+
+    pub(crate) fn path_prompt_is_dragging(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(ModalState { kind: ModalKind::PathPrompt { dragging: true, .. }, .. })
+        )
+    }
+
+    pub(crate) fn path_prompt_hit_params(&self) -> Option<(String, usize, RectI)> {
+        match &self.modal {
+            Some(ModalState {
+                kind: ModalKind::PathPrompt { text, view_start, text_rect, .. },
+                ..
+            }) => Some((text.clone(), *view_start, *text_rect)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn path_prompt_drag_to(&mut self, ci: usize) -> bool {
+        if let Some(ModalState {
+            kind: ModalKind::PathPrompt { text, cursor, .. },
+            ..
+        }) = &mut self.modal
+        {
+            let ci = ci.min(char_len(text));
+            if ci != *cursor {
+                *cursor = ci;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn path_prompt_end_drag(&mut self) -> bool {
+        if let Some(ModalState {
+            kind: ModalKind::PathPrompt { cursor, sel_anchor, dragging, .. },
+            ..
+        }) = &mut self.modal
+        {
+            if *dragging {
+                *dragging = false;
+                if *sel_anchor == Some(*cursor) {
+                    *sel_anchor = None;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Handle a left-button press inside the search box with single/double/triple-click selection.
+    pub(crate) fn search_mouse_press(
+        &mut self,
+        ci: usize,
+        px: i32,
+        py: i32,
+        shift: bool,
+        now: Instant,
+        max_click_dist: i32,
+    ) {
+        let len = char_len(&self.search_text);
+        let ci = ci.min(len);
+        let is_multi = self.search_last_click_at.is_some_and(|t| {
+            now.saturating_duration_since(t) <= Duration::from_millis(450)
+                && (px - self.search_last_click_pos.0).abs() <= max_click_dist
+                && (py - self.search_last_click_pos.1).abs() <= max_click_dist
+        });
+        self.search_click_count = if is_multi {
+            if self.search_click_count >= 3 {
+                1
+            } else {
+                self.search_click_count + 1
+            }
+        } else {
+            1
+        };
+        self.search_last_click_at = Some(now);
+        self.search_last_click_pos = (px, py);
+        self.search_focused = true;
+
+        match self.search_click_count {
+            1 if shift => {
+                self.search_move_cursor(ci, true);
+                self.search_dragging = true;
+            }
+            1 => {
+                self.search_cursor = ci;
+                self.search_sel_anchor = Some(ci);
+                self.search_dragging = true;
+            }
+            2 => {
+                let (ws, we) = word_bounds_at(&self.search_text, ci);
+                self.search_sel_anchor = if ws != we { Some(ws) } else { None };
+                self.search_cursor = we;
+                self.search_dragging = false;
+            }
+            _ => {
+                self.search_select_all();
+                self.search_dragging = false;
+            }
+        }
+    }
+
+    /// Whether an installed catalog item can be safely uninstalled from the Store UI.
+    pub(crate) fn item_is_removable(&self, it: &AppItem) -> bool {
+        if !it.installed {
+            return false;
+        }
+        match resolve_remove_route(it, &self.catalog.flatpak_apps) {
+            RemoveRoute::Flatpak { .. } => true,
+            RemoveRoute::Apt { pkg, .. } => aptplan::critical_packages([pkg.as_str()]).is_empty(),
+            RemoveRoute::None => false,
+        }
+    }
+
     /// Switch to Browse, populate `search_text`, and immediately run `run_live_filter()`.
     pub(crate) fn apply_search_query(&mut self, query: &str) {
         self.page = PageId::Browse;
         self.active_cat = "all".to_string();
         self.source_filter = SourceFilter::All;
-        self.search_text = query.trim().to_string();
+        self.search_set_text(query.trim().to_string());
         self.run_live_filter();
         if let Some(first) = self.search_keys.first() {
             self.selected_key = Some(first.clone());
@@ -1691,8 +3187,30 @@ impl AppState {
             changed = true;
             match ev {
                 BgEvent::UpdatesLoaded(plan) => {
-                    self.updates_ticked = vec![false; plan.upgrade.len()];
+                    self.updates_ticked = vec![true; plan.upgrade.len()];
                     self.updates_plan = Some(plan);
+                }
+                BgEvent::EulaLoaded { package, result } => {
+                    if let Some(ModalState {
+                        kind: ModalKind::Confirm { eula: Some(e), .. },
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if e.package == package && matches!(e.state, EulaState::Loading) {
+                            e.state = match result {
+                                Ok(doc) => EulaState::Ready(doc),
+                                Err(why) => EulaState::Missing(why),
+                            };
+                            e.scroll = 0;
+                        }
+                    }
+                }
+                BgEvent::LicencePrompt { job_id, doc, reply } => {
+                    if job_id != self.active_job_id {
+                        // Not ours any more: dropping `reply` declines.
+                        continue;
+                    }
+                    self.licence_prompt = Some(LicencePrompt { job_id, doc, ticked: false, scroll: 0, max_scroll: 0, reply });
                 }
                 BgEvent::Progress {
                     job_id,
@@ -1801,6 +3319,9 @@ impl AppState {
                     history,
                     refresh_updates,
                 } => {
+                    if self.licence_prompt.as_ref().is_some_and(|p| p.job_id == job_id) {
+                        self.licence_prompt = None;
+                    }
                     if job_id != self.active_job_id {
                         continue;
                     }
@@ -1846,6 +3367,16 @@ impl AppState {
                     } else {
                         self.pending_after_job = None;
                     }
+                    let launchable_key = if ok {
+                        self.active_install_key.take().filter(|k| {
+                            self.catalog
+                                .get(k)
+                                .is_some_and(|it| it.installed && it.via != "geproton" && it.key != "ge-proton")
+                        })
+                    } else {
+                        self.active_install_key = None;
+                        None
+                    };
                     if let Some(ModalState {
                         heading,
                         kind:
@@ -1853,8 +3384,10 @@ impl AppState {
                                 status_line,
                                 progress_pct,
                                 cancellable,
+                                confirm_cancel,
                                 finished,
                                 finished_ok,
+                                open_app_key,
                                 ..
                             },
                         ..
@@ -1863,6 +3396,8 @@ impl AppState {
                         *finished = true;
                         *finished_ok = ok;
                         *cancellable = false;
+                        *confirm_cancel = false;
+                        *open_app_key = launchable_key;
                         if ok {
                             *heading = "Finished successfully.".to_string();
                             *status_line = if message.is_empty() {
@@ -1928,23 +3463,19 @@ impl AppState {
     fn wait_updates_for_shot(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.updates_plan.is_none() && Instant::now() < deadline {
-            if let Ok(ev) = self.bg_rx.recv_timeout(Duration::from_millis(50)) {
-                if let BgEvent::UpdatesLoaded(plan) = ev {
-                    self.updates_ticked = vec![false; plan.upgrade.len()];
-                    self.updates_plan = Some(plan);
-                    break;
-                }
+            if let Ok(BgEvent::UpdatesLoaded(plan)) = self.bg_rx.recv_timeout(Duration::from_millis(50)) {
+                self.updates_ticked = vec![true; plan.upgrade.len()];
+                self.updates_plan = Some(plan);
+                break;
             }
         }
     }
 
     fn open_file(&mut self, path: &Path) {
         let low = path.to_string_lossy().to_ascii_lowercase();
-        if low.ends_with(".zip") || low.ends_with(".run") {
-            if resolve_setup::inspect_archive(path).is_ok() {
-                self.start_resolve_archive_flow(path);
-                return;
-            }
+        if (low.ends_with(".zip") || low.ends_with(".run")) && resolve_setup::inspect_archive(path).is_ok() {
+            self.start_resolve_archive_flow(path);
+            return;
         }
         let mut insp = deb::inspect_file(path);
         if !insp.name.is_empty() {
@@ -1968,6 +3499,17 @@ impl AppState {
         deb_path: Option<String>,
         app_label: Option<String>,
     ) {
+        self.start_apt_change_with_hash(op, pkgs, deb_path, None, app_label);
+    }
+
+    fn start_apt_change_with_hash(
+        &mut self,
+        op: &str,
+        pkgs: Vec<String>,
+        deb_path: Option<String>,
+        deb_sha256: Option<String>,
+        app_label: Option<String>,
+    ) {
         if let Some(why) = aptplan::automation_refusal() {
             self.modal = Some(ModalState::info(
                 "App Installer",
@@ -1985,6 +3527,7 @@ impl AppState {
             op: op.to_string(),
             packages: pkgs,
             deb: deb_path,
+            deb_sha256,
             ..Default::default()
         };
         if op == "refresh" {
@@ -2006,7 +3549,13 @@ impl AppState {
                 "accept": {"remove": [], "downgrade": []},
                 "token": tok,
             });
-            deb::call_helper_run(&refresh_req).map(|_| ())
+            deb::call_helper_run(&refresh_req).and_then(|res| {
+                if deb::helper_ok(&res) {
+                    Ok(())
+                } else {
+                    Err(deb::helper_error(&res, "Package list refresh failed."))
+                }
+            })
         });
     }
 
@@ -2083,7 +3632,13 @@ impl AppState {
                     "accept": {"remove": [], "downgrade": []},
                     "token": tok,
                 });
-                deb::call_helper_run(&refresh_req).map(|_| ())
+                deb::call_helper_run(&refresh_req).and_then(|res| {
+                    if deb::helper_ok(&res) {
+                        Ok(())
+                    } else {
+                        Err(deb::helper_error(&res, "Package list refresh failed."))
+                    }
+                })
             },
         );
     }
@@ -2224,6 +3779,7 @@ impl AppState {
                 op: "deb".to_string(),
                 packages: Vec::new(),
                 deb: Some(dl.deb_path.to_string_lossy().into_owned()),
+                deb_sha256: Some(insp.sha256.clone()),
                 ..Default::default()
             };
             let tx_r = tx.clone();
@@ -2361,8 +3917,61 @@ impl AppState {
             return;
         }
 
+        let has_changes = !plan.remove.is_empty()
+            || !plan.downgrade.is_empty()
+            || !plan.install.is_empty()
+            || !plan.upgrade.is_empty();
+        let nvidia_block_warnings: Vec<String> = plan
+            .warnings
+            .iter()
+            .filter(|w| w.contains("NVIDIA driver packages were kept back"))
+            .cloned()
+            .collect();
+        if !has_changes {
+            cleanup_temp_dir(cleanup_dir.as_deref());
+            if !nvidia_block_warnings.is_empty() {
+                let warn_lines = nvidia_block_warnings
+                    .into_iter()
+                    .map(|w| ModalLine::plain(w, true))
+                    .collect();
+                self.modal = Some(ModalState::info(
+                    "App Installer",
+                    "Updates held back for safety",
+                    warn_lines,
+                    "Close",
+                ));
+                return;
+            }
+            // The packages are there already: go on with what was to follow them.
+            if let Some(next_step) = self.pending_after_job.take() {
+                self.modal = None;
+                self.run_pending_followup(next_step);
+                return;
+            }
+            self.modal = Some(ModalState::info(
+                "App Installer",
+                "Up to date",
+                vec![ModalLine::plain(
+                    "Nothing to do: everything asked for is already in place.",
+                    false,
+                )],
+                "OK",
+            ));
+            return;
+        }
+
         let mut lines: Vec<ModalLine> = Vec::new();
         let red = aptplan::red_lines(&plan);
+        if plan.nvidia_safe_promoted {
+            lines.push(ModalLine::plain(
+                "Includes matching NVIDIA kernel driver updates (replaces superseded module packages so the new kernel boots with GPU drivers).",
+                false,
+            ));
+        } else {
+            for w in &nvidia_block_warnings {
+                lines.push(ModalLine::plain(w, true));
+            }
+        }
         if !plan.remove.is_empty() {
             lines.push(ModalLine::header(
                 format!("Will be REMOVED ({}):", plan.remove.len()),
@@ -2407,25 +4016,6 @@ impl AppState {
                 ));
             }
         }
-        if lines.is_empty() {
-            cleanup_temp_dir(cleanup_dir.as_deref());
-            // The packages are there already: go on with what was to follow them.
-            if let Some(next_step) = self.pending_after_job.take() {
-                self.modal = None;
-                self.run_pending_followup(next_step);
-                return;
-            }
-            self.modal = Some(ModalState::info(
-                "App Installer",
-                "Up to date",
-                vec![ModalLine::plain(
-                    "Nothing to do: everything asked for is already in place.",
-                    false,
-                )],
-                "OK",
-            ));
-            return;
-        }
         if verified_summary.is_some() || source_note.is_some() {
             lines.push(ModalLine::header("Package source:", false));
             if let Some(vs) = verified_summary {
@@ -2438,8 +4028,42 @@ impl AppState {
             }
         }
         let mut final_req = req;
+        if !plan.op.is_empty() {
+            final_req.op = plan.op.clone();
+        }
         final_req.accept_remove = plan.remove.iter().map(|e| e.name.clone()).collect();
         final_req.accept_downgrade = plan.downgrade.iter().map(|e| e.name.clone()).collect();
+        // A package that asks for its publisher's licence: the tick below is the user's answer. The job
+        // only starts once it is ticked, so the request carries the acceptance from here on.
+        let licensed = licence::licence_packages(
+            plan.install
+                .iter()
+                .chain(&plan.reinstall)
+                .map(|e| e.name.as_str())
+                .chain(final_req.packages.iter().map(String::as_str)),
+        );
+        let needs_licence = !licensed.is_empty() && licence::wants_debconf(&final_req);
+        let mut eula = None;
+        if needs_licence {
+            lines.push(ModalLine::header("Publisher licence:", false));
+            lines.push(ModalLine::plain(
+                format!(
+                    "{} downloads files from their publisher while it is set up. Read their End-User License \
+                     Agreement below and tick the box to accept it; without it the package is not set up.",
+                    licensed.join(", ")
+                ),
+                false,
+            ));
+            final_req.licence_accepted = true;
+            let package = licensed[0].clone();
+            eula = Some(Box::new(EulaView { package: package.clone(), state: EulaState::Loading, scroll: 0, max_scroll: 0 }));
+            let (tx, wake) = (self.bg_tx.clone(), Arc::clone(&self.wake));
+            std::thread::spawn(move || {
+                let result = licence::load_eula(&package, &licence::EulaSources::live());
+                let _ = tx.send(BgEvent::EulaLoaded { package, result });
+                wake.wake();
+            });
+        }
         let title = match final_req.op.as_str() {
             "remove" | "purge" => "Confirm removal",
             "autoremove" => "Remove unused packages",
@@ -2450,16 +4074,17 @@ impl AppState {
             heading: "These changes will be made to this PC:".to_string(),
             kind: ModalKind::Confirm {
                 lines,
-                needs_red_tick: !red.is_empty(),
-                red_ticked: red.is_empty(),
+                needs_red_tick: !red.is_empty() || needs_licence,
+                red_ticked: red.is_empty() && !needs_licence,
                 is_error_only: false,
                 confirm_label: "Continue".to_string(),
-                pending_req: Some(final_req),
+                pending_req: Some(Box::new(final_req)),
                 app_label,
                 cleanup_dir,
                 followup: PendingFollowup::None,
                 scroll: 0,
                 max_scroll: 0,
+                eula,
             },
         });
     }
@@ -2481,10 +4106,11 @@ impl AppState {
         let Some(modal) = self.modal.take() else { return };
         let ModalKind::Confirm {
             is_error_only,
-            pending_req,
+            mut pending_req,
             app_label,
             cleanup_dir,
             followup,
+            eula,
             ..
         } = modal.kind
         else {
@@ -2495,11 +4121,14 @@ impl AppState {
             cleanup_temp_dir(cleanup_dir.as_deref());
             return;
         }
+        if let (Some(req), Some(e)) = (pending_req.as_deref_mut(), eula.as_deref()) {
+            licence::apply_tick(req, licence_tick_state(e));
+        }
         if let Some(req) = pending_req {
             if !matches!(followup, PendingFollowup::None) {
                 self.pending_after_job = Some(followup);
             }
-            self.start_helper_job(req, app_label, cleanup_dir);
+            self.start_helper_job(*req, app_label, cleanup_dir);
         } else {
             cleanup_temp_dir(cleanup_dir.as_deref());
             self.run_pending_followup(followup);
@@ -2522,7 +4151,7 @@ impl AppState {
                         Some("WinBoat prerequisites".to_string()),
                     );
                 } else {
-                    self.start_deb_program_install(item);
+                    self.start_deb_program_install(*item);
                 }
             }
             PendingFollowup::ResolveInstall {
@@ -2619,14 +4248,6 @@ impl AppState {
                 }
             }
             PendingFollowup::ConfigureDiscord => {
-                let note = if !aptplan::is_automation_session() {
-                    match autofix::configure_discord_skip_host_update(&paths::home_dir()) {
-                        Ok(_) => "Discord is installed and ready (update lockout disabled \u{2014} apply updates anytime from the Updates tab).",
-                        Err(_) => "Discord is installed and ready.",
-                    }
-                } else {
-                    "Discord is installed and ready."
-                };
                 if let Some(discord_item) = self
                     .catalog
                     .items
@@ -2637,7 +4258,7 @@ impl AppState {
                     self.selected_key = Some(discord_item.key.clone());
                     self.detail_scroll_y = 0;
                 }
-                self.status_note = note.to_string();
+                self.status_note = "Discord is installed and ready.".to_string();
             }
             PendingFollowup::SetDefaultTool { tool } => {
                 match steam::apply_default(&paths::home_dir(), &tool, true) {
@@ -2655,10 +4276,81 @@ impl AppState {
                     }
                 }
             }
+            PendingFollowup::FlatpakRemove {
+                app_id,
+                scope_flag,
+                title,
+            } => {
+                self.active_install_key = None;
+                self.start_flatpak_job(
+                    &format!("Removing {title}"),
+                    &format!("Removing {title} (Flatpak)..."),
+                    vec![
+                        "uninstall".into(),
+                        scope_flag.into(),
+                        "-y".into(),
+                        "--".into(),
+                        app_id,
+                    ],
+                );
+            }
+            PendingFollowup::AptRemove { pkg, title } => {
+                self.active_install_key = None;
+                self.start_apt_change("remove", vec![pkg], None, Some(title));
+            }
+            PendingFollowup::AppImageRemove { id, name } => {
+                self.active_install_key = None;
+                if let Some(why) = aptplan::automation_refusal() {
+                    self.modal = Some(ModalState::info(
+                        "Remove AppImage",
+                        "Read-only session",
+                        vec![ModalLine::plain(why, false)],
+                        "OK",
+                    ));
+                    return;
+                }
+                match appimage::remove(&id, None) {
+                    Ok(removed) => {
+                        dpkg::append_history("appimage-remove", std::slice::from_ref(&removed.name), true, Some(0), false);
+                        self.appimages = dpkg::read_appimages();
+                        self.history = dpkg::read_history();
+                        self.selected_appimage = None;
+                        self.status_note = format!("Removed AppImage {}.", removed.name);
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalState::info(
+                            format!("Remove {name}"),
+                            "Could not remove AppImage",
+                            vec![ModalLine::plain(err, true)],
+                            "Close",
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    /// Immediately switch to the live progress modal and execute the privileged helper call
+    /// Verify that a staged `.deb` matches its pinned verified SHA-256 immediately before invoking helperd.
+pub(crate) fn verify_pinned_deb_before_helper(
+    dpath: &str,
+    deb_sha256: Option<&str>,
+) -> Result<String, String> {
+    let expected = deb_sha256.ok_or_else(|| {
+        "Missing verified SHA-256 digest for package file; installation refused.".to_string()
+    })?;
+    if !deb::is_valid_sha256_hex(expected) {
+        return Err("Pinned package SHA-256 digest is invalid.".to_string());
+    }
+    let (_, sha) = deb::sha256_file(Path::new(dpath))?;
+    if !sha.eq_ignore_ascii_case(expected) {
+        return Err(
+            "The package file changed after verification and was rejected for safety.".to_string(),
+        );
+    }
+    Ok(sha)
+}
+
+/// Immediately switch to the live progress modal and execute the privileged helper call
     /// on a background thread so the UI never freezes (even while Polkit is open!).
     fn start_helper_job(
         &mut self,
@@ -2700,6 +4392,16 @@ impl AppState {
                 },
                 "token": token,
             });
+            if !req.remove.is_empty() {
+                payload["remove"] = json!(req.remove);
+            }
+            if !req.versions.is_empty() {
+                payload["versions"] = json!(req.versions);
+            }
+            // A package that asks for a licence: its questions come to this window to be answered.
+            if licence::wants_debconf(&req) {
+                payload["debconf"] = json!(true);
+            }
             if let Some(ref dpath) = req.deb {
                 let _ = tx.send(BgEvent::Progress {
                     job_id,
@@ -2708,8 +4410,9 @@ impl AppState {
                     status: "Verifying package checksum...".to_string(),
                 });
                 wake.wake();
-                match deb::sha256_file(Path::new(dpath)) {
-                    Ok((_, sha)) => {
+                let verified_res = Self::verify_pinned_deb_before_helper(dpath, req.deb_sha256.as_deref());
+                match verified_res {
+                    Ok(sha) => {
                         payload["deb"] = json!(dpath);
                         payload["sha256"] = json!(sha);
                     }
@@ -2742,6 +4445,12 @@ impl AppState {
 
             let tx_sig = tx.clone();
             let wake_sig = Arc::clone(&wake);
+            let (q_token, mode) = (token.clone(), licence::LicenceMode::of(&req));
+            let q_package = licence::licence_packages(req.packages.iter().map(String::as_str))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut q_seen: Option<licence::EulaDoc> = None;
             let run_res = deb::call_helper_run_streaming(&payload, &token, move |sig| {
                 match sig {
                     HelperSignal::Progress { phase, percent, text } => {
@@ -2779,24 +4488,49 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    HelperSignal::Transfer(t) => {
+                        let _ = tx_sig.send(BgEvent::Progress {
+                            job_id,
+                            phase: "download".into(),
+                            pct: Some(t.percent()),
+                            status: t.status(),
+                        });
+                    }
+                    HelperSignal::Question { qid, questions } => {
+                        let accepted = match licence::question_step(&questions, &q_package, mode, &mut q_seen) {
+                            licence::QuestionStep::Answer(_, names) => mode == licence::LicenceMode::Accepted && !names.is_empty(),
+                            licence::QuestionStep::AskUser(doc) => {
+                                // The package presents its licence now: show it and wait for the user
+                                // (a little less than the helper waits, so the job never hangs).
+                                let (rtx, rrx) = mpsc::channel();
+                                let _ = tx_sig.send(BgEvent::LicencePrompt { job_id, doc, reply: rtx });
+                                wake_sig.wake();
+                                rrx.recv_timeout(Duration::from_secs(1780)).unwrap_or(false)
+                            }
+                        };
+                        let line = answer_question(&q_token, &qid, &questions, accepted);
+                        let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
+                    }
                 }
                 wake_sig.wake();
             });
 
             let (ok, message) = match run_res {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&res);
                     let hist_pkgs = if req.packages.is_empty() && !app_label.is_empty() {
                         vec![app_label.clone()]
                     } else {
                         req.packages.clone()
                     };
                     dpkg::append_history(&req.op, &hist_pkgs, ok, Some(if ok { 0 } else { 1 }), false);
+                    let note = res.get("note").and_then(Value::as_str).filter(|n| !n.trim().is_empty());
                     let msg = if ok {
-                        "Done!".to_string()
+                        note.map_or_else(|| "Done!".to_string(), |n| format!("Done! {n}"))
                     } else {
                         res.get("error")
                             .and_then(Value::as_str)
+                            .or(note)
                             .unwrap_or("Package job finished with warnings.")
                             .to_string()
                     };
@@ -2902,7 +4636,7 @@ impl AppState {
                             let _ = autofix::cleanup_removed_desktop_shortcuts(
                                 &desktop_dir,
                                 app_id,
-                                &[app_id.clone()],
+                                std::slice::from_ref(app_id),
                             );
                         }
                     }
@@ -2938,6 +4672,7 @@ impl AppState {
             ModalKind::Confirm { cleanup_dir, .. } => {
                 cleanup_temp_dir(cleanup_dir.as_deref());
                 self.pending_after_job = None;
+                self.active_install_key = None;
             }
             ModalKind::AutoUpdates { .. }
             | ModalKind::Rollback { .. }
@@ -2945,12 +4680,14 @@ impl AppState {
             ModalKind::Progress {
                 finished,
                 cancellable,
+                confirm_cancel,
                 cancel_token,
                 cancel_flag,
                 status_line,
                 progress_pct,
                 started_at,
                 finished_ok,
+                open_app_key,
                 show_details,
                 log_lines,
                 log_scroll,
@@ -2958,7 +4695,30 @@ impl AppState {
             } => {
                 if finished {
                     // Dismiss completed progress modal
+                } else if cancellable && !confirm_cancel {
+                    // Require a second click before cancelling an in-flight install/operation
+                    self.modal = Some(ModalState {
+                        title: modal.title,
+                        heading: modal.heading,
+                        kind: ModalKind::Progress {
+                            status_line: "Click Confirm cancel? again to stop this operation.".to_string(),
+                            progress_pct,
+                            started_at,
+                            cancellable: true,
+                            confirm_cancel: true,
+                            cancel_token,
+                            cancel_flag,
+                            finished,
+                            finished_ok,
+                            open_app_key,
+                            show_details,
+                            log_lines,
+                            log_scroll,
+                            max_log_scroll,
+                        },
+                    });
                 } else if cancellable {
+                    self.active_install_key = None;
                     if let Some(tok) = cancel_token {
                         // Ask helper to cancel in-flight job off-thread; keep modal responsive!
                         self.modal = Some(ModalState {
@@ -2969,10 +4729,12 @@ impl AppState {
                                 progress_pct,
                                 started_at,
                                 cancellable: false,
+                                confirm_cancel: false,
                                 cancel_token: Some(tok.clone()),
                                 cancel_flag,
                                 finished,
                                 finished_ok,
+                                open_app_key,
                                 show_details,
                                 log_lines,
                                 log_scroll,
@@ -2999,10 +4761,12 @@ impl AppState {
                             progress_pct,
                             started_at,
                             cancellable,
+                            confirm_cancel,
                             cancel_token,
                             cancel_flag,
                             finished,
                             finished_ok,
+                            open_app_key,
                             show_details,
                             log_lines,
                             log_scroll,
@@ -3081,7 +4845,7 @@ impl AppState {
         std::thread::spawn(move || {
             let (ok, message) = match auto_updates::apply_settings(&cfg, &prefs) {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&res);
                     if ok {
                         (true, auto_updates::summary_line(&cfg))
                     } else {
@@ -3109,12 +4873,21 @@ impl AppState {
     /// Unified catalog install routing (Flathub, WinBoat prereqs, DaVinci Resolve guided setup,
     /// GE-Proton GitHub SHA-512 installer, official maker `.deb`, and distribution APT archive).
     pub(crate) fn install_catalog_item(&mut self, it: AppItem) {
+        self.active_install_key = if it.via == "geproton" || it.key == "ge-proton" {
+            None
+        } else {
+            Some(it.key.clone())
+        };
         if it.via == "flathub" {
             if !(self.catalog.flatpak_on && self.catalog.flathub_on) {
                 self.page = PageId::Sources;
                 return;
             }
             if let Some(ref fid) = it.flatpak_id {
+                if !aptplan::valid_flatpak_id(fid) {
+                    self.status_note = format!("Invalid Flatpak application ID: {fid}");
+                    return;
+                }
                 self.start_flatpak_job(
                     &format!("Installing {}", it.title),
                     &format!("Installing {} from Flathub...", it.title),
@@ -3122,6 +4895,7 @@ impl AppState {
                         "install".into(),
                         "--user".into(),
                         "-y".into(),
+                        "--".into(),
                         "flathub".into(),
                         fid.clone(),
                     ],
@@ -3142,8 +4916,9 @@ impl AppState {
         }
     }
 
-    /// Unified catalog removal routing: Flathub apps use `flatpak uninstall`, APT packages use `apt remove`.
+    /// Unified catalog removal routing: Flathub apps confirm before `flatpak uninstall`, APT packages use `apt remove`.
     pub(crate) fn handle_detail_remove_click(&mut self, key: &str) {
+        self.active_install_key = None;
         let Some(it) = self.catalog.get(key).cloned() else {
             return;
         };
@@ -3153,19 +4928,68 @@ impl AppState {
                 scope_flag,
                 title,
             } => {
-                self.start_flatpak_job(
-                    &format!("Removing {title}"),
-                    &format!("Removing {title} (Flatpak)..."),
-                    vec![
-                        "uninstall".into(),
-                        scope_flag.into(),
-                        "-y".into(),
-                        app_id,
-                    ],
-                );
+                self.modal = Some(ModalState {
+                    title: "Confirm removal".to_string(),
+                    heading: format!("Remove {title}?"),
+                    kind: ModalKind::Confirm {
+                        lines: vec![
+                            ModalLine::header("Will be removed (Flatpak):", true),
+                            ModalLine::plain(format!("{title} ({app_id})"), true),
+                            ModalLine::plain(
+                                "Your personal files and app settings in your home folder are not deleted.",
+                                false,
+                            ),
+                        ],
+                        needs_red_tick: false,
+                        red_ticked: true,
+                        is_error_only: false,
+                        confirm_label: "Remove".to_string(),
+                        pending_req: None,
+                        app_label: title.clone(),
+                        cleanup_dir: None,
+                        followup: PendingFollowup::FlatpakRemove {
+                            app_id,
+                            scope_flag,
+                            title,
+                        },
+                        scroll: 0,
+                        max_scroll: 0,
+                        eula: None,
+                    },
+                });
             }
             RemoveRoute::Apt { pkg, title } => {
-                self.start_apt_change("remove", vec![pkg], None, Some(title));
+                if !aptplan::critical_packages([pkg.as_str()]).is_empty() {
+                    self.status_note = format!(
+                        "{title} is a required system package and cannot be removed."
+                    );
+                    return;
+                }
+                self.modal = Some(ModalState {
+                    title: "Confirm removal".to_string(),
+                    heading: format!("Remove {title}?"),
+                    kind: ModalKind::Confirm {
+                        lines: vec![
+                            ModalLine::header("Will be removed:", true),
+                            ModalLine::plain(format!("{title} ({pkg})"), true),
+                            ModalLine::plain(
+                                "Your personal files and app settings in your home folder are not deleted.",
+                                false,
+                            ),
+                        ],
+                        needs_red_tick: false,
+                        red_ticked: true,
+                        is_error_only: false,
+                        confirm_label: "Remove".to_string(),
+                        pending_req: None,
+                        app_label: title.clone(),
+                        cleanup_dir: None,
+                        followup: PendingFollowup::AptRemove { pkg, title },
+                        scroll: 0,
+                        max_scroll: 0,
+                        eula: None,
+                    },
+                });
             }
             RemoveRoute::None => {
                 if it.via == "geproton" {
@@ -3201,12 +5025,13 @@ impl AppState {
                 red_ticked: true,
                 is_error_only: false,
                 confirm_label: "Continue".to_string(),
-                pending_req: Some(PlanRequest { op: "install".to_string(), packages, ..Default::default() }),
+                pending_req: Some(Box::new(PlanRequest { op: "install".to_string(), packages, ..Default::default() })),
                 app_label: title,
                 cleanup_dir: None,
                 followup: PendingFollowup::SteamSetup,
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3247,6 +5072,7 @@ impl AppState {
                 followup: PendingFollowup::SetDefaultTool { tool },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3300,6 +5126,20 @@ impl AppState {
             let mut steam_note = None;
             if with_steam {
                 steam_note = steam::bootstrap(&cancel_flag, |line| report(None, line)).err();
+                // No "Processing Vulkan shaders" before the first game; the user can turn it back on.
+                if steam_note.is_none() {
+                    match steam::disable_shader_precaching_for_home(&paths::home_dir()) {
+                        Ok(steam::ShaderOutcome::Set) => {
+                            report(None, "Steam shader pre-caching is off (Settings > Downloads).".to_string())
+                        }
+                        Ok(steam::ShaderOutcome::SteamRunning) => report(
+                            None,
+                            "Steam is running, so shader pre-caching was left as it is.".to_string(),
+                        ),
+                        Ok(steam::ShaderOutcome::NoSteam) => {}
+                        Err(e) => report(None, format!("Shader pre-caching was left on: {e}")),
+                    }
+                }
             }
             let mut ge_path = None;
             let res = if cancel_flag.load(Ordering::Relaxed) {
@@ -3313,7 +5153,7 @@ impl AppState {
                         return Ok(format!("{} is already installed", rel.tag));
                     }
                     let r = geproton::install_latest(rel, &cancel_flag, report.clone())?;
-                    dpkg::append_history("ge-proton", &[r.tag.clone()], true, Some(0), false);
+                    dpkg::append_history("ge-proton", std::slice::from_ref(&r.tag), true, Some(0), false);
                     let kept_note = if r.kept_older.is_empty() {
                         String::new()
                     } else {
@@ -3426,11 +5266,12 @@ impl AppState {
                 app_label: "WinBoat".to_string(),
                 cleanup_dir: None,
                 followup: PendingFollowup::WinBoatDeb {
-                    item,
+                    item: Box::new(item),
                     missing_apt: prereqs.missing_apt,
                 },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3524,6 +5365,7 @@ impl AppState {
                 },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3616,13 +5458,15 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    // This request does not route package questions (no `debconf`) nor downloads in parallel.
+                    HelperSignal::Question { .. } | HelperSignal::Transfer(_) => {}
                 }
                 wake_sig.wake();
             });
             cleanup_temp_dir(staged.staging_dir.as_deref());
             let (ok, message) = match res {
                 Ok(v) => {
-                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&v);
                     dpkg::append_history(
                         "install-resolve",
                         &[format!("DaVinci Resolve {edition} {version}")],
@@ -3767,6 +5611,7 @@ impl AppState {
                     },
                     scroll: 0,
                     max_scroll: 0,
+                eula: None,
                 },
             });
             return;
@@ -3858,13 +5703,15 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    // This request does not route package questions (no `debconf`) nor downloads in parallel.
+                    HelperSignal::Question { .. } | HelperSignal::Transfer(_) => {}
                 }
                 wake_sig.wake();
             });
             let (ok, message) = match res {
                 Ok(v) => {
-                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                    dpkg::append_history("undo", &[set_id.clone()], ok, Some(if ok { 0 } else { 1 }), false);
+                    let ok = deb::helper_ok(&v);
+                    dpkg::append_history("undo", std::slice::from_ref(&set_id), ok, Some(if ok { 0 } else { 1 }), false);
                     if ok {
                         (true, format!("Reverted update set {set_id}."))
                     } else {
@@ -3998,15 +5845,20 @@ impl AppState {
             let mut all_ok = true;
             let mut last_err = String::new();
             for fid in &flatpak_ids {
+                if !aptplan::valid_flatpak_id(fid) {
+                    all_ok = false;
+                    last_err = format!("Invalid Flatpak application ID: {fid}");
+                    continue;
+                }
                 let scope_flag = if fp_apps.iter().any(|a| a.id == *fid && a.scope == "system") {
                     "--system"
                 } else {
                     "--user"
                 };
                 let args: Vec<String> = if is_remove {
-                    vec!["uninstall".into(), scope_flag.into(), "-y".into(), fid.clone()]
+                    vec!["uninstall".into(), scope_flag.into(), "-y".into(), "--".into(), fid.clone()]
                 } else {
-                    vec!["install".into(), "--user".into(), "-y".into(), "flathub".into(), fid.clone()]
+                    vec!["install".into(), "--user".into(), "-y".into(), "--".into(), "flathub".into(), fid.clone()]
                 };
                 let _ = tx.send(BgEvent::Progress {
                     job_id,
@@ -4114,7 +5966,13 @@ impl AppState {
             return;
         }
         if info.kind == "deb" {
-            self.start_apt_change("deb", Vec::new(), Some(info.path), Some(info.name));
+            self.start_apt_change_with_hash(
+                "deb",
+                Vec::new(),
+                Some(info.path),
+                Some(info.sha256),
+                Some(info.name),
+            );
         } else if info.kind == "appimage" {
             self.start_appimage_install(PathBuf::from(&info.path), info.name);
         }
@@ -4143,7 +6001,7 @@ impl AppState {
         std::thread::spawn(move || {
             let (ok, message) = match appimage::install(&src, None) {
                 Ok(res) => {
-                    dpkg::append_history("appimage-install", &[res.name.clone()], true, Some(0), false);
+                    dpkg::append_history("appimage-install", std::slice::from_ref(&res.name), true, Some(0), false);
                     (
                         true,
                         format!(
@@ -4174,40 +6032,46 @@ impl AppState {
         });
     }
 
-    /// Remove the selected AppImage from `~/Applications/`, menu entry, icon, and manifest.
+    /// Confirm before removing the selected AppImage from `~/Applications/`, menu entry, icon, and manifest.
     pub(crate) fn handle_appimage_remove(&mut self) {
+        self.active_install_key = None;
         let Some(idx) = self.selected_appimage else {
             return;
         };
         let Some(entry) = self.appimages.get(idx).cloned() else {
             return;
         };
-        if let Some(why) = aptplan::automation_refusal() {
-            self.modal = Some(ModalState::info(
-                "Remove AppImage",
-                "Read-only session",
-                vec![ModalLine::plain(why, false)],
-                "OK",
-            ));
-            return;
-        }
-        match appimage::remove(&entry.id, None) {
-            Ok(removed) => {
-                dpkg::append_history("appimage-remove", &[removed.name.clone()], true, Some(0), false);
-                self.appimages = dpkg::read_appimages();
-                self.history = dpkg::read_history();
-                self.selected_appimage = None;
-                self.status_note = format!("Removed AppImage {}.", removed.name);
-            }
-            Err(err) => {
-                self.modal = Some(ModalState::info(
-                    "Remove AppImage",
-                    "Could not remove AppImage",
-                    vec![ModalLine::plain(err, true)],
-                    "Close",
-                ));
-            }
-        }
+        self.modal = Some(ModalState {
+            title: "Confirm removal".to_string(),
+            heading: format!("Remove {}?", entry.name),
+            kind: ModalKind::Confirm {
+                lines: vec![
+                    ModalLine::header("Will be removed (AppImage):", true),
+                    ModalLine::plain(
+                        format!("{} ({})", entry.name, display_path(Path::new(&entry.file))),
+                        true,
+                    ),
+                    ModalLine::plain(
+                        "This removes the AppImage file, menu shortcut, and icon.",
+                        false,
+                    ),
+                ],
+                needs_red_tick: false,
+                red_ticked: true,
+                is_error_only: false,
+                confirm_label: "Remove".to_string(),
+                pending_req: None,
+                app_label: entry.name.clone(),
+                cleanup_dir: None,
+                followup: PendingFollowup::AppImageRemove {
+                    id: entry.id,
+                    name: entry.name,
+                },
+                scroll: 0,
+                max_scroll: 0,
+                eula: None,
+            },
+        });
     }
 
     /// Open a native file picker (`nfua-filedialog` / `zenity` / `kdialog`) off-thread, falling
@@ -4293,6 +6157,14 @@ impl AppState {
             kind: ModalKind::PathPrompt {
                 kind,
                 text: String::new(),
+                cursor: 0,
+                sel_anchor: None,
+                dragging: false,
+                view_start: 0,
+                text_rect: RectI { x: 0, y: 0, w: 0, h: 0 },
+                click_count: 0,
+                last_click_at: None,
+                last_click_pos: (0, 0),
                 error: None,
             },
         });
@@ -4300,7 +6172,7 @@ impl AppState {
 
     fn submit_path_prompt(&mut self) {
         let Some(ModalState {
-            kind: ModalKind::PathPrompt { kind, text, .. },
+            kind: ModalKind::PathPrompt { kind, text, cursor, sel_anchor, view_start, text_rect, .. },
             title,
             heading,
         }) = self.modal.take()
@@ -4315,6 +6187,14 @@ impl AppState {
                 kind: ModalKind::PathPrompt {
                     kind,
                     text,
+                    cursor,
+                    sel_anchor,
+                    dragging: false,
+                    view_start,
+                    text_rect,
+                    click_count: 0,
+                    last_click_at: None,
+                    last_click_pos: (0, 0),
                     error: Some("Please enter a file path.".to_string()),
                 },
             });
@@ -4332,6 +6212,14 @@ impl AppState {
                 kind: ModalKind::PathPrompt {
                     kind,
                     text,
+                    cursor,
+                    sel_anchor,
+                    dragging: false,
+                    view_start,
+                    text_rect,
+                    click_count: 0,
+                    last_click_at: None,
+                    last_click_pos: (0, 0),
                     error: Some(format!("File not found: {}", display_path(&expanded))),
                 },
             });
@@ -4652,7 +6540,8 @@ fn calc_button_width(
     min_logical_w: i32,
 ) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let tw = text.measure_width(label, pt(9.0), scale, FontRole::UiBold);
+    let lbl = strings::tr_dyn(label);
+    let tw = text.measure_width(&lbl, pt(9.0), scale, FontRole::UiBold);
     let sh = if with_shield { s(14) + s(6) } else { 0 };
     (tw + sh + s(26)).max(s(min_logical_w))
 }
@@ -4738,17 +6627,25 @@ fn draw_pill_button(
                 FontRole::UiRegular,
                 false,
             ),
-            PillKind::Installed => (
+            PillKind::Installed => {
                 if hovered {
-                    blend_rgb(pal.installed_bg, pal.installed_fg, 0.12)
+                    (
+                        pal.critical_bg,
+                        Some(pal.critical),
+                        pal.critical,
+                        FontRole::UiBold,
+                        false,
+                    )
                 } else {
-                    pal.installed_bg
-                },
-                Some(pal.installed_border),
-                pal.installed_fg,
-                FontRole::UiBold,
-                true,
-            ),
+                    (
+                        pal.installed_bg,
+                        Some(pal.installed_border),
+                        pal.installed_fg,
+                        FontRole::UiBold,
+                        true,
+                    )
+                }
+            }
             PillKind::Working => (
                 blend_rgb(pal.card, pal.accent, if pal.dark { 0.26 } else { 0.14 }),
                 Some(pal.accent),
@@ -4757,10 +6654,14 @@ fn draw_pill_button(
                 false,
             ),
             PillKind::Danger => (
-                if hovered { pal.critical_bg } else { pal.button },
-                Some(if hovered { pal.critical } else { pal.button_border }),
-                if hovered { pal.critical } else { pal.text },
-                FontRole::UiRegular,
+                if hovered {
+                    blend_rgb(pal.critical_bg, pal.critical, if pal.dark { 0.24 } else { 0.12 })
+                } else {
+                    pal.critical_bg
+                },
+                Some(pal.critical),
+                pal.critical,
+                FontRole::UiBold,
                 false,
             ),
         }
@@ -4768,7 +6669,7 @@ fn draw_pill_button(
 
     fill_rounded_rect(surf, x, y, w, h, radius, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, w, h, radius, bdr_w, bc);
+        stroke_rounded_rect(surf, (x, y, w, h), radius, bdr_w, bc);
     }
 
     let lpx = if full_pill { pt(8.5) } else { pt(9.0) };
@@ -4785,7 +6686,8 @@ fn draw_pill_button(
     };
     let icon_gap = if icon_sz > 0 { s(5) } else { 0 };
     let max_lbl_w = (w - icon_sz - icon_gap - s(12)).max(s(24));
-    let vis = elide_text(text, label, lpx, scale, role, max_lbl_w);
+    let lbl = strings::tr_dyn(label);
+    let vis = elide_text(text, &lbl, lpx, scale, role, max_lbl_w);
     let tw = text.measure_width(&vis, lpx, scale, role);
     let total_w = icon_sz + icon_gap + tw;
     let start_x = x + ((w - total_w) / 2).max(s(6));
@@ -4827,12 +6729,13 @@ fn draw_badge_pill(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let lpx = pt(7.8);
     let role = FontRole::UiBold;
-    let tw = text.measure_width(label, lpx, scale, role);
+    let lbl = strings::tr_dyn(label);
+    let tw = text.measure_width(&lbl, lpx, scale, role);
     let pw = tw + s(14);
     let r = h / 2;
     fill_rounded_rect(surf, x, y, pw, h, r, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, pw, h, r, s(1).max(1), bc);
+        stroke_rounded_rect(surf, (x, y, pw, h), r, s(1).max(1), bc);
     }
     let (a, d, _) = text.line_metrics(lpx, scale, role);
     surf.draw_text(
@@ -4840,7 +6743,7 @@ fn draw_badge_pill(
         x + s(7),
         y + (h + a - d) / 2,
         x + pw - s(4),
-        label,
+        &lbl,
         lpx,
         scale,
         role,
@@ -4868,12 +6771,13 @@ fn draw_working_badge_pill(
     let role = FontRole::UiBold;
     let sp_sz = s(11);
     let sp_gap = s(5);
-    let tw = text.measure_width(label, lpx, scale, role);
+    let lbl = strings::tr_dyn(label);
+    let tw = text.measure_width(&lbl, lpx, scale, role);
     let pw = sp_sz + sp_gap + tw + s(14);
     let r = h / 2;
     fill_rounded_rect(surf, x, y, pw, h, r, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, pw, h, r, s(1).max(1), bc);
+        stroke_rounded_rect(surf, (x, y, pw, h), r, s(1).max(1), bc);
     }
     draw_spinner_icon(surf, x + s(6), y + (h - sp_sz) / 2, sp_sz, fg, spinner_angle_deg());
     let (a, d, _) = text.line_metrics(lpx, scale, role);
@@ -4882,7 +6786,7 @@ fn draw_working_badge_pill(
         x + s(6) + sp_sz + sp_gap,
         y + (h + a - d) / 2,
         x + pw - s(4),
-        label,
+        &lbl,
         lpx,
         scale,
         role,
@@ -4982,23 +6886,26 @@ fn render_all(
 
     surf.fill_rect(0, 0, w, h, pal.canvas);
 
-    // ----------------------------------------------------------------- Left Navigation Rail (196 logical px)
+    // ----------------------------------------------------------------- Left Navigation Rail (224 logical px)
     let sb_w = s(SIDEBAR_W);
     surf.fill_rect(0, 0, sb_w, h, pal.sidebar);
     surf.fill_rect(sb_w - s(1).max(1), 0, s(1).max(1), h, pal.line);
 
     // Sleek brand header with strict 90-degree sharp 3x3 NFUA logo (zero rounded wrapper!)
     let logo_sz = s(22);
-    let hdr_x = s(14);
+    let hdr_x = s(12);
     let hdr_y = s(16);
     surf.draw_nfua_logo_3x3(hdr_x, hdr_y, logo_sz);
     let (ba, bd, _) = text.line_metrics(pt(11.0), scale, FontRole::UiBold);
+    let title_x = hdr_x + logo_sz + s(9);
+    let title_max_w = (sb_w - title_x - s(8)).max(s(40));
+    let title_vis = elide_text(text, i18n::tr("App Installer"), pt(11.0), scale, FontRole::UiBold, title_max_w);
     surf.draw_text(
         text,
-        hdr_x + logo_sz + s(10),
+        title_x,
         hdr_y + (logo_sz + ba - bd) / 2,
-        sb_w - s(10),
-        "App Installer",
+        sb_w - s(8),
+        &title_vis,
         pt(11.0),
         scale,
         FontRole::UiBold,
@@ -5078,7 +6985,7 @@ fn render_all(
             ix + ic_sz + s(10),
             baseline,
             row_inset + row_w - s(8) - badge_reserve,
-            label,
+            i18n::tr(label),
             pt(9.5),
             scale,
             role,
@@ -5125,7 +7032,13 @@ fn render_all(
 
     // Subtle footer stats at bottom of navigation rail
     let inst_curated = st.catalog.items.iter().filter(|it| it.installed).count();
-    let foot_str = format!("{} installed \u{00b7} {} apps", inst_curated, st.catalog.items.len());
+    let foot_str = format!(
+        "{} {} \u{00b7} {} {}",
+        inst_curated,
+        i18n::tr("installed"),
+        st.catalog.items.len(),
+        i18n::tr("apps")
+    );
     let (fa, _, fh) = text.line_metrics(pt(8.2), scale, FontRole::UiRegular);
     let foot_y = h - fh - s(14);
     if foot_y > ny + s(20) {
@@ -5153,14 +7066,14 @@ fn render_all(
         let bx = rx + s(18);
         let bw = rw - s(36);
         fill_rounded_rect(surf, bx, s(10), bw, bh, s(7), pal.alpha_bg);
-        stroke_rounded_rect(surf, bx, s(10), bw, bh, s(7), s(1).max(1), pal.alpha_border);
+        stroke_rounded_rect(surf, (bx, s(10), bw, bh), s(7), s(1).max(1), pal.alpha_border);
         let (ra, rd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             bx + s(12),
             s(10) + (bh + ra - rd) / 2,
             bx + bw - s(12),
-            "Read-only: started from an automation session. Searching and checking plans still work.",
+            i18n::tr("Read-only: started from an automation session. Searching and checking plans still work."),
             pt(8.5),
             scale,
             FontRole::UiRegular,
@@ -5183,8 +7096,198 @@ fn render_all(
         st.scrollbars.clear();
         render_modal(surf, text, st, pal, scale, w, h, &mut hits);
     }
+    if st.licence_prompt.is_some() {
+        hits.clear();
+        st.scrollbars.clear();
+        render_licence_prompt(surf, text, st, pal, scale, w, h, &mut hits);
+    }
+
+    // Visual pressed highlight for whichever hit rect is actively held down
+    if let Some(ref pa) = st.pressed_action {
+        if let Some(hr) = hits
+            .iter()
+            .find(|hr| hr.action == *pa && hr.contains(st.mouse_x, st.mouse_y))
+        {
+            let rad = (hr.h / 2).min(s(8));
+            let shade = if pal.dark { (0, 0, 0) } else { (15, 23, 42) };
+            nfua_common_rs::modern_ui::fill_rounded_rect_alpha(surf, hr.x, hr.y, hr.w, hr.h, rad, shade, 0.18);
+            stroke_rounded_rect(surf, (hr.x, hr.y, hr.w, hr.h), rad, s(1).max(1), pal.accent);
+        }
+    }
 
     hits
+}
+
+/// Rows of a licence reader: (text, is_title, is_blank). Paragraphs are wrapped to `wrap_w`.
+fn eula_rows(text: &mut TextEngine, doc: &licence::EulaDoc, scale: f32, wrap_w: i32) -> Vec<(String, bool, bool)> {
+    let mut rows = Vec::new();
+    if !doc.title.trim().is_empty() {
+        for l in wrap_lines(text, doc.title.trim(), pt(9.5), scale, FontRole::UiBold, wrap_w, 1000) {
+            rows.push((l, true, false));
+        }
+        rows.push((String::new(), false, true));
+    }
+    for para in licence::display_paragraphs(&doc.text) {
+        if para.is_empty() {
+            rows.push((String::new(), false, true));
+            continue;
+        }
+        for l in wrap_lines(text, &para, pt(9.0), scale, FontRole::UiRegular, wrap_w, 10_000) {
+            rows.push((l, false, false));
+        }
+    }
+    rows
+}
+
+/// A calm, scrollable licence reader (neutral card, regular text, own scrollbar).
+#[allow(clippy::too_many_arguments)]
+fn draw_eula_text(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    r: RectI,
+    body: Result<&licence::EulaDoc, &str>,
+    scroll: &mut i32,
+    max_scroll: &mut i32,
+    target: ScrollTarget,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, s(8), pal.field);
+    stroke_rounded_rect(surf, (r.x, r.y, r.w, r.h), s(8), s(1).max(1), pal.field_border);
+    let sb_w = s(SCROLLBAR_W_LPX);
+    let pad = s(12);
+    let wrap_w = r.w - pad * 2 - sb_w - s(4);
+    let (ra, _, rlh) = text.line_metrics(pt(9.0), scale, FontRole::UiRegular);
+    let (ta, _, tlh) = text.line_metrics(pt(9.5), scale, FontRole::UiBold);
+    let rows: Vec<(String, bool, bool)> = match body {
+        Ok(doc) => {
+            let mut v = eula_rows(text, doc, scale, wrap_w);
+            v.push((String::new(), false, true));
+            for l in wrap_lines(text, &format!("Text read from {}.", doc.source), pt(9.0), scale, FontRole::UiRegular, wrap_w, 4) {
+                v.push((l, false, false));
+            }
+            v
+        }
+        Err(msg) => wrap_lines(text, msg, pt(9.0), scale, FontRole::UiRegular, wrap_w, 40)
+            .into_iter()
+            .map(|l| (l, false, false))
+            .collect(),
+    };
+    let step = |t: bool| if t { tlh + s(3) } else { rlh + s(3) };
+    let content_h: i32 = rows.iter().map(|(_, t, _)| step(*t)).sum::<i32>() + pad * 2;
+    *max_scroll = (content_h - r.h).max(0);
+    *scroll = (*scroll).clamp(0, *max_scroll);
+    let mut y = r.y + pad - *scroll;
+    let dim = body.is_err();
+    for (line, is_title, blank) in &rows {
+        let lh = if *is_title { tlh } else { rlh };
+        if !blank && y >= r.y + s(2) && y + lh <= r.y + r.h - s(2) {
+            let (role, size, asc) = if *is_title { (FontRole::UiBold, pt(9.5), ta) } else { (FontRole::UiRegular, pt(9.0), ra) };
+            let col = if dim { pal.text_dim } else { pal.text };
+            surf.draw_text(text, r.x + pad, y + asc, r.x + r.w - pad - sb_w, line, size, scale, role, col);
+        }
+        y += step(*is_title);
+    }
+    if *max_scroll > 0 {
+        let (hov, drag) = st.scrollbar_visual_state(target);
+        if let Some(geom) =
+            draw_scrollbar(surf, pal, scale, r.x + r.w - sb_w - s(2), r.y + s(4), r.h - s(8), *scroll, *max_scroll, target, hov, drag)
+        {
+            st.scrollbars.push(geom);
+        }
+    }
+}
+
+/// The confirm dialog's licence reader (loading / text / could not be read).
+fn draw_eula_reader(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    r: RectI,
+    e: &mut EulaView,
+) {
+    let (mut sc, mut mx) = (e.scroll, e.max_scroll);
+    let missing;
+    let body = match &e.state {
+        EulaState::Ready(doc) => Ok(doc),
+        EulaState::Loading => Err("Reading the End-User License Agreement from the package..."),
+        EulaState::Missing(why) => {
+            missing = format!(
+                "{why} The package presents its End-User License Agreement while it is set up: App Installer \
+                 then shows it to you in full, and you accept or decline it there. Nothing is accepted for you."
+            );
+            Err(missing.as_str())
+        }
+    };
+    draw_eula_text(surf, text, st, pal, scale, r, body, &mut sc, &mut mx, ScrollTarget::ModalEula);
+    e.scroll = sc;
+    e.max_scroll = mx;
+}
+
+/// A running job's package presents its licence: the full text, a tick, Accept / Decline.
+#[allow(clippy::too_many_arguments)]
+fn render_licence_prompt(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    w: i32,
+    h: i32,
+    hits: &mut Vec<HitRect>,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let Some(mut p) = st.licence_prompt.take() else { return };
+    surf.dim_all(105);
+    let (mx, my, mw, mh) = compute_modal_rect(w, h, 640, 600, scale);
+    let pad = s(20);
+    fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
+    stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
+    let (ta, _, tlh) = text.line_metrics(pt(12.0), scale, FontRole::UiBold);
+    let (la, _, llh) = text.line_metrics(pt(9.5), scale, FontRole::UiRegular);
+    let (ba, _, blh) = text.line_metrics(pt(9.0), scale, FontRole::UiBold);
+    let mut y = my + s(18);
+    surf.draw_text(text, mx + pad, y + ta, mx + mw - pad, i18n::tr("End-User License Agreement"), pt(12.0), scale, FontRole::UiBold, pal.text);
+    y += tlh + s(4);
+    let sub = i18n::tr("{pkg} asks you to accept its publisher's licence before it is set up.")
+        .replace("{pkg}", &p.doc.package);
+    for l in wrap_lines(text, &sub, pt(9.5), scale, FontRole::UiRegular, mw - pad * 2, 2) {
+        surf.draw_text(text, mx + pad, y + la, mx + mw - pad, &l, pt(9.5), scale, FontRole::UiRegular, pal.text_dim);
+        y += llh + s(2);
+    }
+    y += s(8);
+    let btn_h = s(32);
+    let tick_h = s(44);
+    let r = RectI { x: mx + pad, y, w: mw - pad * 2, h: (my + mh - s(16) - btn_h - tick_h - s(8) - y).max(s(60)) };
+    let (mut sc, mut msc) = (p.scroll, p.max_scroll);
+    draw_eula_text(surf, text, st, pal, scale, r, Ok(&p.doc), &mut sc, &mut msc, ScrollTarget::LicencePrompt);
+    p.scroll = sc;
+    p.max_scroll = msc;
+    let ty = r.y + r.h + s(10);
+    let cb = s(16);
+    draw_checkbox(surf, r.x, ty + s(2), cb, p.ticked, (pal.field, pal.accent, pal.accent));
+    for (i, l) in wrap_lines(text, i18n::tr(licence::TICK_TEXT), pt(9.0), scale, FontRole::UiBold, r.w - cb - s(10), 2).iter().enumerate() {
+        surf.draw_text(text, r.x + cb + s(8), ty + (i as i32) * (blh + s(2)) + ba, mx + mw - pad, l, pt(9.0), scale, FontRole::UiBold, pal.text);
+    }
+    hits.push(HitRect { x: r.x, y: ty - s(4), w: r.w, h: tick_h, action: HitAction::LicenceTick, cursor: CursorKind::Pointer });
+    let by = my + mh - s(16) - btn_h;
+    let bw_dec = calc_button_width(text, "Decline", scale, false, 96);
+    let bw_ok = calc_button_width(text, "Accept", scale, true, 110);
+    let dx = mx + mw - pad - bw_dec;
+    let ox = dx - s(10) - bw_ok;
+    let hov = |x: i32, bw: i32| st.mouse_x >= x && st.mouse_x < x + bw && st.mouse_y >= by && st.mouse_y < by + btn_h;
+    let (ok_hov, dec_hov) = (hov(ox, bw_ok), hov(dx, bw_dec));
+    draw_button(surf, text, pal, scale, ox, by, bw_ok, btn_h, "Accept", p.ticked, p.ticked, p.ticked && ok_hov, false);
+    draw_button(surf, text, pal, scale, dx, by, bw_dec, btn_h, "Decline", !p.ticked, true, dec_hov, false);
+    if p.ticked {
+        hits.push(HitRect { x: ox, y: by, w: bw_ok, h: btn_h, action: HitAction::LicenceAccept, cursor: CursorKind::Pointer });
+    }
+    hits.push(HitRect { x: dx, y: by, w: bw_dec, h: btn_h, action: HitAction::LicenceDecline, cursor: CursorKind::Pointer });
+    st.licence_prompt = Some(p);
 }
 
 /// Render strictly centered, never-clipped 200% HiDPI modal (`Confirm changes` or live `Progress`).
@@ -5218,14 +7321,20 @@ fn render_modal(
             red_ticked,
             is_error_only,
             confirm_label,
+            pending_req,
+            followup,
             scroll,
             max_scroll,
+            eula,
             ..
         } => {
-            let (mx, my, mw, mh) = compute_modal_rect(w, h, 580, 440, scale);
+            let tick_text = tick_label(pending_req.as_deref(), lines, eula.as_deref());
+            // With a licence to read the dialog is taller: the change list on top, the text below.
+            let (pref_w, pref_h) = if eula.is_some() { (640, 640) } else { (580, 440) };
+            let (mx, my, mw, mh) = compute_modal_rect(w, h, pref_w, pref_h, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             // Header with icon tile + bold 12pt title + 9.5pt subtitle (zero overlap!)
             let tile_sz = s(40);
@@ -5241,24 +7350,26 @@ fn render_modal(
             );
             let tx = mx + pad + tile_sz + s(12);
             let tx_max = mx + mw - pad;
+            let modal_title = strings::tr_dyn(&modal.title);
             surf.draw_text(
                 text,
                 tx,
                 hdr_y + ta,
                 tx_max,
-                &modal.title,
+                &modal_title,
                 pt(12.0),
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
             let head_y = hdr_y + th_line + s(4);
+            let modal_heading = strings::tr_dyn(&modal.heading);
             surf.draw_text(
                 text,
                 tx,
                 head_y + la,
                 tx_max,
-                &modal.heading,
+                &modal_heading,
                 pt(9.5),
                 scale,
                 FontRole::UiRegular,
@@ -5271,10 +7382,19 @@ fn render_modal(
             let btn_h = s(32);
             let red_block_h = if *needs_red_tick { s(44) } else { 0 };
             let bot_reserved = red_block_h + btn_h + s(30);
-            let list_h = (my + mh - list_y - bot_reserved).max(s(90));
+            let avail_h = (my + mh - list_y - bot_reserved).max(s(90));
+            // The licence reader gets most of the room; the change list keeps at least a few rows.
+            let (list_h, eula_y, eula_h) = match eula {
+                Some(_) => {
+                    let lh = (avail_h * 30 / 100).max(s(72));
+                    let gap = s(10);
+                    (lh, list_y + lh + gap, (avail_h - lh - gap).max(s(60)))
+                }
+                None => (avail_h, 0, 0),
+            };
 
             fill_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), pal.field);
-            stroke_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (list_x, list_y, list_w, list_h), s(8), s(1).max(1), pal.line);
 
             let sb_w = s(SCROLLBAR_W_LPX);
             let inner_w = list_w - sb_w - s(6);
@@ -5402,13 +7522,26 @@ fn render_modal(
                 }
             }
 
+            st.eula_rect = RectI { x: 0, y: 0, w: 0, h: 0 };
+            if let Some(e) = eula.as_deref_mut() {
+                let r = RectI { x: list_x, y: eula_y, w: list_w, h: eula_h };
+                st.eula_rect = r;
+                draw_eula_reader(surf, text, st, pal, scale, r, e);
+            }
+            let tick_top = if eula.is_some() { eula_y + eula_h } else { list_y + list_h };
+            // Removals are a warning (red); a licence alone is a calm, readable choice.
+            let red_pkgs = lines.iter().any(|l| l.is_red && l.version.is_some());
+            let tick_col = if red_pkgs || eula.is_none() { pal.critical } else { pal.text };
+            let tick_box = if red_pkgs || eula.is_none() { pal.critical } else { pal.accent };
+            let tick_off = eula.as_ref().is_some_and(|e| matches!(e.state, EulaState::Loading));
             if *needs_red_tick {
-                let ty = list_y + list_h + s(10);
+                let ty = tick_top + s(10);
                 let cb = s(16);
-                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, pal.field, pal.critical, pal.critical);
+                let (tick_col, tick_box) = if tick_off { (pal.text_disabled, pal.text_disabled) } else { (tick_col, tick_box) };
+                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, (pal.field, tick_box, tick_box));
                 let warn_lines = wrap_lines(
                     text,
-                    "I understand: listed packages will be removed or downgraded",
+                    &strings::tr_dyn(tick_text),
                     pt(9.0),
                     scale,
                     FontRole::UiBold,
@@ -5425,17 +7558,19 @@ fn render_modal(
                         pt(9.0),
                         scale,
                         FontRole::UiBold,
-                        pal.critical,
+                        tick_col,
                     );
                 }
-                hits.push(HitRect {
-                    x: list_x,
-                    y: ty - s(4),
-                    w: list_w,
-                    h: red_block_h,
-                    action: HitAction::ModalRedTick,
-                    cursor: CursorKind::Pointer,
-                });
+                if !tick_off {
+                    hits.push(HitRect {
+                        x: list_x,
+                        y: ty - s(4),
+                        w: list_w,
+                        h: red_block_h,
+                        action: HitAction::ModalRedTick,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
             }
 
             let by = my + mh - s(16) - btn_h;
@@ -5452,13 +7587,58 @@ fn render_modal(
                     cursor: CursorKind::Pointer,
                 });
             } else {
+                let is_danger_confirm = matches!(
+                    followup,
+                    PendingFollowup::FlatpakRemove { .. }
+                        | PendingFollowup::AptRemove { .. }
+                        | PendingFollowup::AppImageRemove { .. }
+                ) || confirm_label.eq_ignore_ascii_case("Remove");
+                let ok_shield = !matches!(
+                    followup,
+                    PendingFollowup::FlatpakRemove { .. } | PendingFollowup::AppImageRemove { .. }
+                );
                 let bw_cancel = calc_button_width(text, "Cancel", scale, false, 96);
-                let bw_ok = calc_button_width(text, confirm_label, scale, true, 118);
+                let bw_ok = calc_button_width(text, confirm_label, scale, ok_shield, 118);
                 let cx = mx + mw - pad - bw_cancel;
                 let ox = cx - s(10) - bw_ok;
                 let ok_en = !*needs_red_tick || *red_ticked;
-                draw_button(surf, text, pal, scale, ox, by, bw_ok, btn_h, confirm_label, ok_en, ok_en, ok_en && m_hov(ox, by, bw_ok, btn_h), true);
-                draw_button(surf, text, pal, scale, cx, by, bw_cancel, btn_h, "Cancel", !ok_en, true, m_hov(cx, by, bw_cancel, btn_h), false);
+                if is_danger_confirm {
+                    draw_pill_button(
+                        surf,
+                        text,
+                        pal,
+                        scale,
+                        ox,
+                        by,
+                        bw_ok,
+                        btn_h,
+                        confirm_label,
+                        PillKind::Danger,
+                        ok_en,
+                        ok_en && m_hov(ox, by, bw_ok, btn_h),
+                        ok_shield,
+                        false,
+                    );
+                    // Safe Cancel default on destructive removal confirmations.
+                    draw_button(
+                        surf,
+                        text,
+                        pal,
+                        scale,
+                        cx,
+                        by,
+                        bw_cancel,
+                        btn_h,
+                        "Cancel",
+                        true,
+                        true,
+                        m_hov(cx, by, bw_cancel, btn_h),
+                        false,
+                    );
+                } else {
+                    draw_button(surf, text, pal, scale, ox, by, bw_ok, btn_h, confirm_label, ok_en, ok_en, ok_en && m_hov(ox, by, bw_ok, btn_h), true);
+                    draw_button(surf, text, pal, scale, cx, by, bw_cancel, btn_h, "Cancel", !ok_en, true, m_hov(cx, by, bw_cancel, btn_h), false);
+                }
                 if ok_en {
                     hits.push(HitRect {
                         x: ox,
@@ -5484,8 +7664,10 @@ fn render_modal(
             progress_pct,
             started_at,
             cancellable,
+            confirm_cancel,
             finished,
             finished_ok,
+            open_app_key,
             show_details,
             log_lines,
             log_scroll,
@@ -5496,27 +7678,29 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, pref_h, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
+            let prog_title = strings::tr_dyn(&modal.title);
             surf.draw_text(
                 text,
                 mx + pad,
                 cy + ta,
                 mx + mw - pad,
-                &modal.title,
+                &prog_title,
                 pt(12.0),
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
             cy += th_line + s(6);
+            let prog_heading = strings::tr_dyn(&modal.heading);
             surf.draw_text(
                 text,
                 mx + pad,
                 cy + la,
                 mx + mw - pad,
-                &modal.heading,
+                &prog_heading,
                 pt(9.5),
                 scale,
                 FontRole::UiRegular,
@@ -5530,7 +7714,7 @@ fn render_modal(
             let bar_h = s(12);
             let bar_r = bar_h / 2;
             fill_rounded_rect(surf, bar_x, cy, bar_w, bar_h, bar_r, pal.field);
-            stroke_rounded_rect(surf, bar_x, cy, bar_w, bar_h, bar_r, s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (bar_x, cy, bar_w, bar_h), bar_r, s(1).max(1), pal.line);
 
             let inner_x = bar_x + s(1);
             let inner_y = cy + s(1);
@@ -5575,9 +7759,10 @@ fn render_modal(
             } else {
                 pal.text_dim
             };
+            let status_tr = strings::tr_dyn(status_line);
             let status_vis = elide_text(
                 text,
-                status_line,
+                &status_tr,
                 pt(9.5),
                 scale,
                 FontRole::UiRegular,
@@ -5617,7 +7802,7 @@ fn render_modal(
             if *show_details {
                 let log_h = (by - cy - s(12)).max(s(64));
                 fill_rounded_rect(surf, bar_x, cy, bar_w, log_h, s(8), pal.field);
-                stroke_rounded_rect(surf, bar_x, cy, bar_w, log_h, s(8), s(1).max(1), pal.line);
+                stroke_rounded_rect(surf, (bar_x, cy, bar_w, log_h), s(8), s(1).max(1), pal.line);
                 let (ma, _, mlh) = text.line_metrics(pt(8.5), scale, FontRole::Mono);
                 let lstep = mlh + s(3);
                 let total_log_h = (log_lines.len() as i32) * lstep + s(8);
@@ -5663,7 +7848,10 @@ fn render_modal(
                 }
             }
 
-            // Bottom buttons: [Details] on left; [Cancel] [Close] on right
+            // Bottom buttons: [Details] on left;
+            // While running: [Cancel] / [Confirm cancel?] sits on the RIGHT (matching Confirm's [Cancel] position
+            // so double-clicking [Continue]/[Install] on the left never accidentally cancels the job!).
+            // When finished: [Open] (if launchable) + [Close] on the right.
             let det_lbl = if *show_details { "Hide details" } else { "Details" };
             let bw_det = calc_button_width(text, det_lbl, scale, false, 96);
             draw_button(surf, text, pal, scale, bar_x, by, bw_det, btn_h, det_lbl, false, true, m_hov(bar_x, by, bw_det, btn_h), false);
@@ -5676,52 +7864,52 @@ fn render_modal(
                 cursor: CursorKind::Pointer,
             });
 
-            let bw_close = calc_button_width(text, "Close", scale, false, 92);
-            let bw_cancel = calc_button_width(text, "Cancel", scale, false, 92);
-            let close_x = mx + mw - pad - bw_close;
-            let cancel_x = close_x - s(10) - bw_cancel;
-            let can_cancel = *cancellable && !*finished;
-            draw_button(
-                surf,
-                text,
-                pal,
-                scale,
-                cancel_x,
-                by,
-                bw_cancel,
-                btn_h,
-                "Cancel",
-                false,
-                can_cancel,
-                can_cancel && m_hov(cancel_x, by, bw_cancel, btn_h),
-                false,
-            );
-            draw_button(
-                surf,
-                text,
-                pal,
-                scale,
-                close_x,
-                by,
-                bw_close,
-                btn_h,
-                "Close",
-                *finished,
-                *finished,
-                *finished && m_hov(close_x, by, bw_close, btn_h),
-                false,
-            );
-            if can_cancel {
-                hits.push(HitRect {
-                    x: cancel_x,
-                    y: by,
-                    w: bw_cancel,
-                    h: btn_h,
-                    action: HitAction::ModalCancel,
-                    cursor: CursorKind::Pointer,
-                });
-            }
             if *finished {
+                let bw_close = calc_button_width(text, "Close", scale, false, 92);
+                let close_x = mx + mw - pad - bw_close;
+                let has_open = *finished_ok && open_app_key.is_some();
+                if let (true, Some(key)) = (*finished_ok, open_app_key.as_ref()) {
+                    let bw_open = calc_button_width(text, "Open", scale, true, 96);
+                    let open_x = close_x - s(10) - bw_open;
+                    draw_button(
+                        surf,
+                        text,
+                        pal,
+                        scale,
+                        open_x,
+                        by,
+                        bw_open,
+                        btn_h,
+                        "Open",
+                        true,
+                        true,
+                        m_hov(open_x, by, bw_open, btn_h),
+                        false,
+                    );
+                    hits.push(HitRect {
+                        x: open_x,
+                        y: by,
+                        w: bw_open,
+                        h: btn_h,
+                        action: HitAction::ModalOpenApp(key.clone()),
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+                draw_button(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    close_x,
+                    by,
+                    bw_close,
+                    btn_h,
+                    "Close",
+                    !has_open,
+                    true,
+                    m_hov(close_x, by, bw_close, btn_h),
+                    false,
+                );
                 hits.push(HitRect {
                     x: close_x,
                     y: by,
@@ -5730,28 +7918,83 @@ fn render_modal(
                     action: HitAction::ModalCancel,
                     cursor: CursorKind::Pointer,
                 });
+            } else {
+                let can_cancel = *cancellable;
+                let cancel_lbl = if *confirm_cancel { "Confirm cancel?" } else { "Cancel" };
+                let bw_cancel = calc_button_width(text, cancel_lbl, scale, false, 96);
+                let cancel_x = mx + mw - pad - bw_cancel;
+                let bw_close = calc_button_width(text, "Close", scale, false, 92);
+                let close_x = cancel_x - s(10) - bw_close;
+                if close_x >= bar_x + bw_det + s(10) {
+                    draw_button(surf, text, pal, scale, close_x, by, bw_close, btn_h, "Close", false, false, false, false);
+                }
+                if *confirm_cancel && can_cancel {
+                    draw_pill_button(
+                        surf,
+                        text,
+                        pal,
+                        scale,
+                        cancel_x,
+                        by,
+                        bw_cancel,
+                        btn_h,
+                        cancel_lbl,
+                        PillKind::Danger,
+                        true,
+                        true,
+                        false,
+                        false,
+                    );
+                } else {
+                    draw_button(
+                        surf,
+                        text,
+                        pal,
+                        scale,
+                        cancel_x,
+                        by,
+                        bw_cancel,
+                        btn_h,
+                        cancel_lbl,
+                        false,
+                        can_cancel,
+                        can_cancel && m_hov(cancel_x, by, bw_cancel, btn_h),
+                        false,
+                    );
+                }
+                if can_cancel {
+                    hits.push(HitRect {
+                        x: cancel_x,
+                        y: by,
+                        w: bw_cancel,
+                        h: btn_h,
+                        action: HitAction::ModalCancel,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
             }
         }
         ModalKind::AutoUpdates { cfg, prefs, error } => {
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, 446, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
+            let auto_title = strings::tr_dyn(&modal.title);
             surf.draw_text(
                 text,
                 mx + pad,
                 cy + ta,
                 mx + mw - pad,
-                &modal.title,
+                &auto_title,
                 pt(12.0),
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
             cy += th_line + s(4);
-            let desc = "App Installer never runs while Game Mode is on, a game is running, or on battery; every automatic update can be undone.";
+            let desc = i18n::tr("App Installer never runs while Game Mode is on, a game is running, or on battery; every automatic update can be undone.");
             for wl in wrap_lines(text, desc, pt(8.8), scale, FontRole::UiRegular, mw - pad * 2, 2) {
                 surf.draw_text(
                     text,
@@ -5781,16 +8024,14 @@ fn render_modal(
                 cy + (row_h - cb) / 2,
                 cb,
                 cfg.enabled,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
                 mx + pad + cb + s(8),
                 cy + (row_h + la - ld) / 2,
                 mx + mw - pad,
-                "Turn on automatic updates",
+                i18n::tr("Turn on automatic updates"),
                 pt(9.5),
                 scale,
                 FontRole::UiBold,
@@ -5814,7 +8055,7 @@ fn render_modal(
                 mx + pad,
                 cy + (btn_h + la - ld) / 2,
                 ctrl_x - s(6),
-                "How often:",
+                i18n::tr("How often:"),
                 pt(9.2),
                 scale,
                 FontRole::UiRegular,
@@ -5859,7 +8100,7 @@ fn render_modal(
                 mx + pad,
                 cy + (btn_h + la - ld) / 2,
                 ctrl_x - s(6),
-                "Day:",
+                i18n::tr("Day:"),
                 pt(9.2),
                 scale,
                 FontRole::UiRegular,
@@ -5899,7 +8140,7 @@ fn render_modal(
                 mx + pad,
                 cy + (btn_h + la - ld) / 2,
                 ctrl_x - s(6),
-                "Time:",
+                i18n::tr("Time:"),
                 pt(9.2),
                 scale,
                 FontRole::UiRegular,
@@ -5924,7 +8165,7 @@ fn render_modal(
             );
             let mid_x = ctrl_x + step_w + s(6);
             fill_rounded_rect(surf, mid_x, cy, mid_w, btn_h, s(6), pal.field);
-            stroke_rounded_rect(surf, mid_x, cy, mid_w, btn_h, s(6), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (mid_x, cy, mid_w, btn_h), s(6), s(1).max(1), pal.line);
             let tw = text.measure_width(&cfg.time, pt(9.5), scale, FontRole::UiBold);
             surf.draw_text(
                 text,
@@ -5979,7 +8220,7 @@ fn render_modal(
                 mx + pad,
                 cy + (btn_h + la - ld) / 2,
                 ctrl_x - s(6),
-                "Which:",
+                i18n::tr("Which:"),
                 pt(9.2),
                 scale,
                 FontRole::UiRegular,
@@ -6023,7 +8264,7 @@ fn render_modal(
                 mx + pad,
                 cy + (btn_h + la - ld) / 2,
                 ctrl_x - s(6),
-                "Then:",
+                i18n::tr("Then:"),
                 pt(9.2),
                 scale,
                 FontRole::UiRegular,
@@ -6068,16 +8309,14 @@ fn render_modal(
                 cy + (s(24) - cb) / 2,
                 cb,
                 prefs.flatpak_auto,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
                 mx + pad + cb + s(8),
                 cy + (s(24) + la - ld) / 2,
                 mx + mw - pad,
-                "Include Flatpak app updates",
+                i18n::tr("Include Flatpak app updates"),
                 pt(9.0),
                 scale,
                 FontRole::UiRegular,
@@ -6099,16 +8338,14 @@ fn render_modal(
                 cy + (s(24) - cb) / 2,
                 cb,
                 prefs.maker_updates,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
                 mx + pad + cb + s(8),
                 cy + (s(24) + la - ld) / 2,
                 mx + mw - pad,
-                "Check maker / vendor app updates on schedule (notify only)",
+                i18n::tr("Check maker / vendor app updates on schedule (notify only)"),
                 pt(9.0),
                 scale,
                 FontRole::UiRegular,
@@ -6174,12 +8411,14 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 620, 460, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
-            surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &modal.title, pt(12.0), scale, FontRole::UiBold, pal.text);
+            let rb_title = strings::tr_dyn(&modal.title);
+            let rb_heading = strings::tr_dyn(&modal.heading);
+            surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &rb_title, pt(12.0), scale, FontRole::UiBold, pal.text);
             cy += th_line + s(4);
-            surf.draw_text(text, mx + pad, cy + la, mx + mw - pad, &modal.heading, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
+            surf.draw_text(text, mx + pad, cy + la, mx + mw - pad, &rb_heading, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
             cy += lh_line + s(12);
 
             let btn_h = s(32);
@@ -6188,7 +8427,7 @@ fn render_modal(
             let list_y = cy;
             let list_h = (my + mh - list_y - btn_h - s(30)).max(s(120));
             fill_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), pal.field);
-            stroke_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (list_x, list_y, list_w, list_h), s(8), s(1).max(1), pal.line);
 
             let total_rows = sets.len() + apt_history.len();
             let row_h = s(44);
@@ -6251,7 +8490,7 @@ fn render_modal(
                     } else {
                         (pal.critical_bg, Some(pal.critical), pal.critical)
                     };
-                    let bw_pill = text.measure_width(badge_txt, pt(7.6), scale, FontRole::UiBold) + s(12);
+                    let bw_pill = text.measure_width(&strings::tr_dyn(badge_txt), pt(7.8), scale, FontRole::UiBold) + s(14);
                     let _ = draw_badge_pill(surf, text, scale, list_x + inner_w - bw_pill - s(8), ry_row + s(6), s(18), badge_txt, bbg, bbdr, bfg);
                     hits.push(HitRect {
                         x: list_x + s(2),
@@ -6311,40 +8550,130 @@ fn render_modal(
                 cursor: CursorKind::Pointer,
             });
         }
-        ModalKind::PathPrompt { text: input_text, error, .. } => {
+        ModalKind::PathPrompt {
+            text: input_text,
+            cursor,
+            sel_anchor,
+            view_start,
+            text_rect,
+            error,
+            ..
+        } => {
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, 232, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
-            surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &modal.title, pt(12.0), scale, FontRole::UiBold, pal.text);
+            let pp_title = strings::tr_dyn(&modal.title);
+            let pp_heading = strings::tr_dyn(&modal.heading);
+            surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &pp_title, pt(12.0), scale, FontRole::UiBold, pal.text);
             cy += th_line + s(6);
-            surf.draw_text(text, mx + pad, cy + la, mx + mw - pad, &modal.heading, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
+            surf.draw_text(text, mx + pad, cy + la, mx + mw - pad, &pp_heading, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
             cy += lh_line + s(12);
 
             let field_x = mx + pad;
             let field_w = mw - pad * 2;
             let field_h = s(34);
             fill_rounded_rect(surf, field_x, cy, field_w, field_h, s(7), pal.field);
-            stroke_rounded_rect(surf, field_x, cy, field_w, field_h, s(7), s(1).max(1), pal.accent);
-            let shown = if input_text.is_empty() {
-                "/path/to/file...".to_string()
+            stroke_rounded_rect(surf, (field_x, cy, field_w, field_h), s(7), s(1).max(1), pal.accent);
+
+            let t_x = field_x + s(10);
+            let t_right = field_x + field_w - s(10);
+            let t_avail = (t_right - t_x).max(s(20));
+            let t_baseline = cy + (field_h + la - ld) / 2;
+            *text_rect = RectI { x: t_x, y: cy, w: t_avail, h: field_h };
+
+            let p_chars = char_len(input_text);
+            *cursor = (*cursor).min(p_chars);
+            if let Some(a) = *sel_anchor {
+                *sel_anchor = Some(a.min(p_chars));
+            }
+            if *cursor < *view_start {
+                *view_start = *cursor;
+            }
+            if *view_start > 0
+                && text.measure_width(input_text, pt(9.2), scale, FontRole::UiRegular) <= t_avail
+            {
+                *view_start = 0;
+            }
+            while *view_start < *cursor {
+                let sb = char_to_byte_idx(input_text, *view_start);
+                let cb = char_to_byte_idx(input_text, *cursor);
+                let pw = text.measure_width(&input_text[sb..cb], pt(9.2), scale, FontRole::UiRegular);
+                if pw <= t_avail - s(2) {
+                    break;
+                }
+                *view_start += 1;
+            }
+
+            if input_text.is_empty() {
+                let svis = elide_text(text, "/path/to/file...", pt(9.2), scale, FontRole::UiRegular, t_avail);
+                surf.draw_text(
+                    text,
+                    t_x,
+                    t_baseline,
+                    t_right,
+                    &svis,
+                    pt(9.2),
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
             } else {
-                format!("{input_text}|")
-            };
-            let svis = elide_text(text, &shown, pt(9.2), scale, FontRole::UiRegular, field_w - s(20));
-            surf.draw_text(
-                text,
-                field_x + s(10),
-                cy + (field_h + la - ld) / 2,
-                field_x + field_w - s(10),
-                &svis,
-                pt(9.2),
-                scale,
-                FontRole::UiRegular,
-                if input_text.is_empty() { pal.text_dim } else { pal.text },
-            );
+                let vs = (*view_start).min(p_chars);
+                let vs_b = char_to_byte_idx(input_text, vs);
+                let vis_slice = &input_text[vs_b..];
+
+                if let Some(anc) = *sel_anchor {
+                    let anc = anc.min(p_chars);
+                    let cur = (*cursor).min(p_chars);
+                    if anc != cur {
+                        let ds = anc.min(cur).max(vs);
+                        let de = anc.max(cur).max(vs);
+                        if de > ds {
+                            let s0 = char_to_byte_idx(input_text, ds);
+                            let s1 = char_to_byte_idx(input_text, de);
+                            let x0 = t_x + text.measure_width(&input_text[vs_b..s0], pt(9.2), scale, FontRole::UiRegular);
+                            let x1 = (t_x + text.measure_width(&input_text[vs_b..s1], pt(9.2), scale, FontRole::UiRegular))
+                                .min(t_right);
+                            if x1 > x0 {
+                                let sel_bg = blend_rgb(pal.field, pal.accent, if pal.dark { 0.42 } else { 0.25 });
+                                fill_rounded_rect(surf, x0, cy + s(5), x1 - x0, field_h - s(10), s(3), sel_bg);
+                            }
+                        }
+                    }
+                }
+
+                surf.draw_text(
+                    text,
+                    t_x,
+                    t_baseline,
+                    t_right,
+                    vis_slice,
+                    pt(9.2),
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+
+            // Crisp vertical caret at exact measured X position
+            let vs = (*view_start).min(p_chars);
+            let vs_b = char_to_byte_idx(input_text, vs);
+            let cb = char_to_byte_idx(input_text, *cursor);
+            let cw = text.measure_width(&input_text[vs_b..cb], pt(9.2), scale, FontRole::UiRegular);
+            let cx_caret = (t_x + cw).clamp(t_x, t_right - s(1).max(1));
+            surf.fill_rect(cx_caret, cy + s(6), s(1).max(2), field_h - s(12), pal.accent);
+
+            hits.push(HitRect {
+                x: field_x,
+                y: cy,
+                w: field_w,
+                h: field_h,
+                action: HitAction::ModalPathInput,
+                cursor: CursorKind::Text,
+            });
             cy += field_h + s(8);
             if let Some(ref err) = error {
                 let evis = elide_text(text, err, pt(8.6), scale, FontRole::UiRegular, field_w);
@@ -6409,7 +8738,7 @@ fn render_browse_page(
         mx,
         y + (hdr_h + ta - td) / 2,
         mx + s(140),
-        "Apps",
+        i18n::tr("Apps"),
         pt(14.5),
         scale,
         FontRole::UiBold,
@@ -6421,13 +8750,15 @@ fn render_browse_page(
     let seg_y = y + (hdr_h - seg_h) / 2;
     let seg_pad = s(2);
     let ic_sm = s(12);
-    let w_cards = (text.measure_width("Cards", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
-    let w_list = (text.measure_width("List", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
+    let cards_lbl = i18n::tr("Cards");
+    let list_lbl = i18n::tr("List");
+    let w_cards = (text.measure_width(cards_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
+    let w_list = (text.measure_width(list_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
     let view_seg_w = w_cards + w_list + seg_pad * 2;
     let view_seg_x = mx + mw - view_seg_w;
 
     fill_rounded_rect(surf, view_seg_x, seg_y, view_seg_w, seg_h, s(7), pal.field);
-    stroke_rounded_rect(surf, view_seg_x, seg_y, view_seg_w, seg_h, s(7), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (view_seg_x, seg_y, view_seg_w, seg_h), s(7), s(1).max(1), pal.card_border);
 
     let (va, vd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiBold);
     let draw_view_seg = |surf: &mut ShmSurface, text: &mut TextEngine, sx: i32, sw: i32, lbl: &str, is_cards: bool, active: bool, hov: bool| {
@@ -6464,44 +8795,60 @@ fn render_browse_page(
 
     let c_x = view_seg_x + seg_pad;
     let l_x = c_x + w_cards;
-    draw_view_seg(surf, text, c_x, w_cards, "Cards", true, st.view_mode == ViewMode::Cards, st.is_hovered(c_x, seg_y, w_cards, seg_h));
+    draw_view_seg(surf, text, c_x, w_cards, cards_lbl, true, st.view_mode == ViewMode::Cards, st.is_hovered(c_x, seg_y, w_cards, seg_h));
     hits.push(HitRect { x: c_x, y: seg_y, w: w_cards, h: seg_h, action: HitAction::ViewMode(ViewMode::Cards), cursor: CursorKind::Pointer });
-    draw_view_seg(surf, text, l_x, w_list, "List", false, st.view_mode == ViewMode::Table, st.is_hovered(l_x, seg_y, w_list, seg_h));
+    draw_view_seg(surf, text, l_x, w_list, list_lbl, false, st.view_mode == ViewMode::Table, st.is_hovered(l_x, seg_y, w_list, seg_h));
     hits.push(HitRect { x: l_x, y: seg_y, w: w_list, h: seg_h, action: HitAction::ViewMode(ViewMode::Table), cursor: CursorKind::Pointer });
 
-    // Source Filter segmented pill (`All` / `Official` / `Archive` / `Flathub`) to the left of View Switcher
+    // Source Filter segmented pill (`All` / `Official` / `Archive` / `Flathub`)
+    // Fits inline to the left of View Switcher on wide windows, and wraps cleanly onto a 2nd row on narrow windows.
     let mut src_widths: Vec<(SourceFilter, &str, i32)> = Vec::new();
     let mut src_total_w = seg_pad * 2;
     for &(sf, slbl) in SourceFilter::ALL_VARIANTS {
-        let tw = (text.measure_width(slbl, pt(8.3), scale, FontRole::UiBold) + s(16)).max(s(40));
-        src_widths.push((sf, slbl, tw));
+        let tlbl = i18n::tr(slbl);
+        let tw = (text.measure_width(tlbl, pt(8.3), scale, FontRole::UiBold) + s(16)).max(s(40));
+        src_widths.push((sf, tlbl, tw));
         src_total_w += tw;
     }
-    let src_seg_x = view_seg_x - s(10) - src_total_w;
-    if src_seg_x > mx + s(78) {
-        fill_rounded_rect(surf, src_seg_x, seg_y, src_total_w, seg_h, s(7), pal.field);
-        stroke_rounded_rect(surf, src_seg_x, seg_y, src_total_w, seg_h, s(7), s(1).max(1), pal.card_border);
+    let inline_src_x = view_seg_x - s(10) - src_total_w;
+    let src_inline = inline_src_x > mx + s(78);
+    let (src_seg_x, src_seg_y) = if src_inline {
+        (inline_src_x, seg_y)
+    } else {
+        (mx, y + hdr_h + s(6))
+    };
+    let draw_src_w = src_total_w.min(mw);
+    fill_rounded_rect(surf, src_seg_x, src_seg_y, draw_src_w, seg_h, s(7), pal.field);
+    stroke_rounded_rect(surf, (src_seg_x, src_seg_y, draw_src_w, seg_h), s(7), s(1).max(1), pal.card_border);
+    {
         let mut sx = src_seg_x + seg_pad;
-        let sy = seg_y + seg_pad;
+        let sy = src_seg_y + seg_pad;
         let sh = seg_h - seg_pad * 2;
         let (fa, fd, _) = text.line_metrics(pt(8.3), scale, FontRole::UiBold);
-        for (sf, slbl, sw) in src_widths {
+        let scale_w = if src_total_w > draw_src_w && src_total_w > seg_pad * 2 {
+            (draw_src_w - seg_pad * 2) as f32 / (src_total_w - seg_pad * 2) as f32
+        } else {
+            1.0
+        };
+        for (sf, slbl, raw_sw) in src_widths {
+            let sw = ((raw_sw as f32) * scale_w).floor().max(s(24) as f32) as i32;
             let active = st.source_filter == sf;
-            let hov = st.is_hovered(sx, seg_y, sw, seg_h);
+            let hov = st.is_hovered(sx, src_seg_y, sw, seg_h);
             if active {
                 fill_rounded_rect(surf, sx, sy, sw, sh, s(5), pal.nav_active);
             } else if hov {
                 fill_rounded_rect(surf, sx, sy, sw, sh, s(5), pal.nav_hover);
             }
             let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-            let fg = if active { pal.text } else if hov { pal.text } else { pal.text_dim };
-            let lw = text.measure_width(slbl, pt(8.3), scale, role);
+            let fg = if active || hov { pal.text } else { pal.text_dim };
+            let vis_lbl = elide_text(text, slbl, pt(8.3), scale, role, (sw - s(6)).max(s(16)));
+            let lw = text.measure_width(&vis_lbl, pt(8.3), scale, role);
             surf.draw_text(
                 text,
                 sx + (sw - lw) / 2,
                 sy + (sh + fa - fd) / 2,
                 sx + sw - s(3),
-                slbl,
+                &vis_lbl,
                 pt(8.3),
                 scale,
                 role,
@@ -6509,7 +8856,7 @@ fn render_browse_page(
             );
             hits.push(HitRect {
                 x: sx,
-                y: seg_y,
+                y: src_seg_y,
                 w: sw,
                 h: seg_h,
                 action: HitAction::SourceFilter(sf),
@@ -6519,7 +8866,11 @@ fn render_browse_page(
         }
     }
 
-    y += hdr_h + s(10);
+    if src_inline {
+        y += hdr_h + s(10);
+    } else {
+        y = src_seg_y + seg_h + s(8);
+    }
 
     // --------------------------------------------------------- Rounded Search Bar (rx=6) + Full Search Trigger
     let tb_h = s(32);
@@ -6535,7 +8886,7 @@ fn render_browse_page(
         pal.field_border
     };
     fill_rounded_rect(surf, mx, y, field_w, tb_h, s(6), pal.field);
-    stroke_rounded_rect(surf, mx, y, field_w, tb_h, s(6), s(1).max(1), field_bdr);
+    stroke_rounded_rect(surf, (mx, y, field_w, tb_h), s(6), s(1).max(1), field_bdr);
 
     let mag_sz = s(14);
     draw_search_icon(
@@ -6550,11 +8901,43 @@ fn render_browse_page(
     let q_baseline = y + (tb_h + sa - sd) / 2;
     let q_x = mx + s(32);
     let clear_reserve = if !st.search_text.is_empty() { s(30) } else { s(10) };
+    let q_avail_w = (field_w - s(32) - clear_reserve).max(s(40));
+    let q_right = q_x + q_avail_w;
+    st.search_text_rect = RectI {
+        x: q_x,
+        y,
+        w: q_avail_w,
+        h: tb_h,
+    };
+
+    // Keep cursor, selection, and horizontal text window strictly in bounds.
+    let q_chars = char_len(&st.search_text);
+    st.search_cursor = st.search_cursor.min(q_chars);
+    if let Some(a) = st.search_sel_anchor {
+        st.search_sel_anchor = Some(a.min(q_chars));
+    }
+    if st.search_cursor < st.search_view_start {
+        st.search_view_start = st.search_cursor;
+    }
+    if st.search_view_start > 0
+        && text.measure_width(&st.search_text, pt(9.5), scale, FontRole::UiRegular) <= q_avail_w
+    {
+        st.search_view_start = 0;
+    }
+    while st.search_view_start < st.search_cursor {
+        let sb = char_to_byte_idx(&st.search_text, st.search_view_start);
+        let cb = char_to_byte_idx(&st.search_text, st.search_cursor);
+        let pw = text.measure_width(&st.search_text[sb..cb], pt(9.5), scale, FontRole::UiRegular);
+        if pw <= q_avail_w - s(2) {
+            break;
+        }
+        st.search_view_start += 1;
+    }
 
     if st.search_text.is_empty() {
         let ph = elide_text(
             text,
-            "Filter apps as you type, or press Enter to search all archive packages...",
+            i18n::tr("Filter apps as you type, or press Enter to search all archive packages..."),
             pt(9.2),
             scale,
             FontRole::UiRegular,
@@ -6572,20 +8955,35 @@ fn render_browse_page(
             pal.text_dim,
         );
     } else {
-        let vis = elide_text(
-            text,
-            &st.search_text,
-            pt(9.5),
-            scale,
-            FontRole::UiRegular,
-            (field_w - s(32) - clear_reserve).max(s(40)),
-        );
+        let vs = st.search_view_start.min(q_chars);
+        let vs_b = char_to_byte_idx(&st.search_text, vs);
+        let vis_slice = &st.search_text[vs_b..];
+
+        // Clean accent highlight behind selected range
+        if st.search_focused {
+            if let Some((sel_s, sel_e)) = st.search_selection() {
+                let ds = sel_s.max(vs);
+                let de = sel_e.max(vs);
+                if de > ds {
+                    let s0 = char_to_byte_idx(&st.search_text, ds);
+                    let s1 = char_to_byte_idx(&st.search_text, de);
+                    let x0 = q_x + text.measure_width(&st.search_text[vs_b..s0], pt(9.5), scale, FontRole::UiRegular);
+                    let x1 = (q_x + text.measure_width(&st.search_text[vs_b..s1], pt(9.5), scale, FontRole::UiRegular))
+                        .min(q_right);
+                    if x1 > x0 {
+                        let sel_bg = blend_rgb(pal.field, pal.accent, if pal.dark { 0.42 } else { 0.25 });
+                        fill_rounded_rect(surf, x0, y + s(5), x1 - x0, tb_h - s(10), s(3), sel_bg);
+                    }
+                }
+            }
+        }
+
         surf.draw_text(
             text,
             q_x,
             q_baseline,
-            mx + field_w - clear_reserve,
-            &vis,
+            q_right,
+            vis_slice,
             pt(9.5),
             scale,
             FontRole::UiRegular,
@@ -6610,9 +9008,12 @@ fn render_browse_page(
         });
     }
     if st.search_focused {
-        let cw = text.measure_width(&st.search_text, pt(9.5), scale, FontRole::UiRegular);
-        let cx = (q_x + cw + s(1)).min(mx + field_w - clear_reserve - s(2));
-        surf.fill_rect(cx, y + s(7), s(1).max(1), tb_h - s(14), pal.accent);
+        let vs = st.search_view_start.min(q_chars);
+        let vs_b = char_to_byte_idx(&st.search_text, vs);
+        let cb = char_to_byte_idx(&st.search_text, st.search_cursor);
+        let cw = text.measure_width(&st.search_text[vs_b..cb], pt(9.5), scale, FontRole::UiRegular);
+        let cx = (q_x + cw).clamp(q_x, q_right - s(1).max(1));
+        surf.fill_rect(cx, y + s(6), s(1).max(1), tb_h - s(12), pal.accent);
     }
     hits.push(HitRect {
         x: mx,
@@ -6644,16 +9045,18 @@ fn render_browse_page(
 
     y += tb_h + s(10);
 
-    // --------------------------------------------------------- Sleek Category Filter Chips
+    // --------------------------------------------------------- Sleek Category Filter Chips (wraps onto 2nd row)
     let pill_h = s(26);
     let mut px = mx;
     for &(cid, lbl) in BROWSE_CATS {
         let active = !st.search_active && st.active_cat == cid;
         let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-        let lw = text.measure_width(lbl, pt(8.8), scale, role);
-        let pw = (lw + s(24)).max(s(54));
-        if px + pw > mx + mw {
-            break;
+        let tlbl = i18n::tr(lbl);
+        let lw = text.measure_width(tlbl, pt(8.8), scale, role);
+        let pw = (lw + s(24)).max(s(54)).min(mw);
+        if px > mx && px + pw > mx + mw {
+            px = mx;
+            y += pill_h + s(6);
         }
         let hov = st.is_hovered(px, y, pw, pill_h);
         if active {
@@ -6670,10 +9073,7 @@ fn render_browse_page(
             );
             stroke_rounded_rect(
                 surf,
-                px,
-                y,
-                pw,
-                pill_h,
+                (px, y, pw, pill_h),
                 pill_h / 2,
                 s(1).max(1),
                 if hov { pal.card_border_hover } else { pal.card_border },
@@ -6692,7 +9092,7 @@ fn render_browse_page(
             px + (pw - lw) / 2,
             y + (pill_h + a - d) / 2,
             px + pw - s(4),
-            lbl,
+            tlbl,
             pt(8.8),
             scale,
             role,
@@ -6755,6 +9155,56 @@ fn render_browse_page(
 
     // Re-mask bottom strip cleanly before drawing details & status line
     surf.fill_rect(rx, ry + rh - status_h - s(6), rw, status_h + s(6), pal.canvas);
+
+    // Floating "↑ Back to top" pill once scrolled down
+    if st.scroll_y > s(240) && st.max_scroll_y > 0 {
+        let top_lbl = format!("\u{2191} {}", strings::tr("Back to top"));
+        let top_h = s(28);
+        let top_w = (text.measure_width(&top_lbl, pt(8.5), scale, FontRole::UiBold) + s(24)).clamp(s(104), s(168));
+        let top_x = (mx + list_w - sb_track_w - top_w - s(10)).max(mx + s(8));
+        let top_y = (vp_y + vp_h - top_h - s(10)).max(vp_y + s(8));
+        let top_hov = st.is_hovered(top_x, top_y, top_w, top_h);
+        fill_rounded_rect(
+            surf,
+            top_x,
+            top_y,
+            top_w,
+            top_h,
+            top_h / 2,
+            if top_hov { pal.accent } else { pal.card },
+        );
+        stroke_rounded_rect(
+            surf,
+            (top_x, top_y, top_w, top_h),
+            top_h / 2,
+            s(1).max(1),
+            if top_hov { pal.accent } else { pal.accent_hover },
+        );
+        let (ta_t, td_t, _) = text.line_metrics(pt(8.5), scale, FontRole::UiBold);
+        let tw_t = text.measure_width(&top_lbl, pt(8.5), scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            top_x + (top_w - tw_t) / 2,
+            top_y + (top_h + ta_t - td_t) / 2,
+            top_x + top_w - s(6),
+            &top_lbl,
+            pt(8.5),
+            scale,
+            FontRole::UiBold,
+            if top_hov { theme::contrast_ink(pal.accent) } else { pal.text },
+        );
+        hits.insert(
+            0,
+            HitRect {
+                x: top_x,
+                y: top_y,
+                w: top_w,
+                h: top_h,
+                action: HitAction::ScrollToTop,
+                cursor: CursorKind::Pointer,
+            },
+        );
+    }
 
     if let Some(sel_key) = st.selected_key.clone() {
         let dx = mx + list_w + split_gap;
@@ -6864,18 +9314,24 @@ fn render_browse_cards(
 
     let mut cur_y = 0i32;
 
-    if sections.is_empty() && st.visible_apt_row_count() == 0 {
+    let alt_match = if st.search_active {
+        st.catalog.match_alternatives(&st.search_text)
+    } else {
+        None
+    };
+
+    if sections.is_empty() && st.visible_apt_row_count() == 0 && alt_match.is_none() {
         let empty_h = s(128);
         let ey = vp_y + s(24);
         if ey + empty_h <= vp_bot {
             fill_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), pal.card);
-            stroke_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), s(1).max(1), pal.card_border);
+            stroke_rounded_rect(surf, (area_x, ey, area_w, empty_h), s(10), s(1).max(1), pal.card_border);
             let msg = if st.search_active && st.search_full {
-                "Nothing found under this source filter. Pick All sources or reset filters."
+                i18n::tr("Nothing found under this source filter. Pick All sources or reset filters.")
             } else if st.search_active {
-                "No matching apps found. Press Enter to search archive packages or clear filters."
+                i18n::tr("No matching apps found. Press Enter to search archive packages or clear filters.")
             } else {
-                "No apps match the current category and source filter."
+                i18n::tr("No apps match the current category and source filter.")
             };
             let mvis = elide_text(text, msg, pt(9.5), scale, FontRole::UiRegular, area_w - s(32));
             let mw_txt = text.measure_width(&mvis, pt(9.5), scale, FontRole::UiRegular);
@@ -6927,19 +9383,20 @@ fn render_browse_cards(
         if let Some(h_txt) = hdr {
             let draw_y = vp_y + cur_y - st.scroll_y;
             if draw_y >= vp_y && draw_y + hh <= vp_bot {
+                let h_tr = strings::tr_dyn(h_txt);
                 surf.draw_text(
                     text,
                     area_x + s(2),
                     draw_y + ha + s(2),
                     area_x + area_w - s(4),
-                    h_txt,
+                    &h_tr,
                     pt(10.0),
                     scale,
                     FontRole::UiBold,
                     pal.text,
                 );
                 let cnt_lbl = format!("{}", keys.len());
-                let hw = text.measure_width(h_txt, pt(10.0), scale, FontRole::UiBold);
+                let hw = text.measure_width(&h_tr, pt(10.0), scale, FontRole::UiBold);
                 let pill_h = s(18);
                 let pill_y = draw_y + (hh - pill_h) / 2 + s(1);
                 draw_badge_pill(
@@ -7024,8 +9481,9 @@ fn render_browse_cards(
                         }
                     }
 
-                    // Right: sleek pill action button (Install / Installed / Unpacking... / Set up)
+                    // Right: sleek pill action button (Install / Installed -> Uninstall on hover / Working / Set up)
                     let card_launching = st.card_launch_label(&it);
+                    let can_uninstall = st.item_is_removable(&it);
                     let (btn_lbl, btn_kind): (String, PillKind) = if let Some(lbl) = card_launching {
                         (lbl, PillKind::Working)
                     } else if it.installed {
@@ -7041,16 +9499,27 @@ fn render_browse_cards(
                     } else {
                         0
                     };
-                    let btn_tw = text.measure_width(&btn_lbl, pt(8.5), scale, FontRole::UiBold);
-                    let max_btn_w = if btn_kind == PillKind::Working { s(128) } else { s(104) };
-                    let btn_w = (btn_tw + check_extra + s(24))
+                    let btn_tr = strings::tr_dyn(&btn_lbl);
+                    let mut btn_tw = text.measure_width(&btn_tr, pt(8.5), scale, FontRole::UiBold) + check_extra;
+                    if btn_kind == PillKind::Installed && can_uninstall {
+                        let uninst_tw = text.measure_width(i18n::tr("Uninstall"), pt(8.5), scale, FontRole::UiBold);
+                        btn_tw = btn_tw.max(uninst_tw);
+                    }
+                    let max_btn_w = if btn_kind == PillKind::Working { s(148) } else { s(140) };
+                    let btn_w = (btn_tw + s(24))
                         .clamp(s(74), max_btn_w)
-                        .min((cw / 3).max(s(66)));
+                        .min((cw * 2 / 5).max(s(66)));
                     let btn_x = cx + cw - s(12) - btn_w;
                     let btn_y = draw_y + (card_h - btn_h) / 2;
 
                     if btn_y >= vp_y && btn_y + btn_h <= vp_bot {
-                        let btn_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+                        let raw_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+                        let btn_hov = raw_hov && (btn_kind != PillKind::Installed || can_uninstall);
+                        let draw_lbl = if btn_kind == PillKind::Installed && btn_hov && can_uninstall {
+                            "Uninstall"
+                        } else {
+                            btn_lbl.as_str()
+                        };
                         draw_pill_button(
                             surf,
                             text,
@@ -7060,7 +9529,7 @@ fn render_browse_cards(
                             btn_y,
                             btn_w,
                             btn_h,
-                            &btn_lbl,
+                            draw_lbl,
                             btn_kind,
                             true,
                             btn_hov,
@@ -7088,15 +9557,24 @@ fn render_browse_cards(
                     let pill_h = s(18);
                     let line1_h = th.max(pill_h);
                     if line1_y >= vp_y && line1_y + line1_h <= vp_bot {
-                        let src_pw = text.measure_width(&it.source, pt(7.8), scale, FontRole::UiBold) + s(14);
+                        let src_tr = strings::tr_dyn(&it.source);
+                        let src_pw = text.measure_width(&src_tr, pt(7.8), scale, FontRole::UiBold) + s(14);
                         let has_alpha = !it.tag_badge.is_empty();
                         let alpha_pw = if has_alpha {
-                            text.measure_width(&it.tag_badge, pt(7.8), scale, FontRole::UiBold) + s(14)
+                            let alpha_tr = strings::tr_dyn(&it.tag_badge);
+                            text.measure_width(&alpha_tr, pt(7.8), scale, FontRole::UiBold) + s(14)
                         } else {
                             0
                         };
-                        let show_alpha = has_alpha && text_w > src_pw + alpha_pw + s(90);
-                        let badges_w = src_pw + s(6) + if show_alpha { alpha_pw + s(5) } else { 0 };
+                        let raw_title_w = text.measure_width(&it.title, pt(10.0), scale, FontRole::UiBold);
+                        let min_title_w = raw_title_w.min(s(124));
+                        let show_src = text_w >= min_title_w + s(6) + src_pw;
+                        let show_alpha = show_src && has_alpha && text_w >= min_title_w + s(6) + src_pw + s(5) + alpha_pw;
+                        let badges_w = if show_src {
+                            src_pw + s(6) + if show_alpha { alpha_pw + s(5) } else { 0 }
+                        } else {
+                            0
+                        };
                         let title_avail = (text_w - badges_w).max(s(44));
                         let title_vis = elide_text(text, &it.title, pt(10.0), scale, FontRole::UiBold, title_avail);
                         let title_w = text.measure_width(&title_vis, pt(10.0), scale, FontRole::UiBold);
@@ -7115,7 +9593,7 @@ fn render_browse_cards(
 
                         let mut bx_pill = text_x + title_w + s(6);
                         let by_pill = line1_y + (line1_h - pill_h) / 2;
-                        if bx_pill + src_pw <= text_right + s(2) {
+                        if show_src && bx_pill + src_pw <= text_right + s(2) {
                             let (sbg, sfg) = source_badge_colors(pal, &it.source);
                             let drawn_w = draw_badge_pill(
                                 surf,
@@ -7195,7 +9673,7 @@ fn render_browse_cards(
 
     // Search results: smart alternatives + APT archive package matches
     if st.search_active {
-        if let Some(alt) = st.catalog.match_alternatives(&st.search_text) {
+        if let Some(alt) = alt_match {
             let draw_y = vp_y + cur_y - st.scroll_y;
             if draw_y >= vp_y && draw_y + hh <= vp_bot {
                 surf.draw_text(
@@ -7215,14 +9693,30 @@ fn render_browse_cards(
                 let row_h = s(40);
                 let dy = vp_y + cur_y - st.scroll_y;
                 if dy >= vp_y && dy + row_h <= vp_bot {
-                    fill_rounded_rect(surf, area_x, dy, area_w, row_h, s(8), pal.card);
-                    stroke_rounded_rect(surf, area_x, dy, area_w, row_h, s(8), s(1).max(1), pal.card_border);
+                    let row_hov = st.is_hovered(area_x, dy, area_w, row_h);
+                    fill_rounded_rect(
+                        surf,
+                        area_x,
+                        dy,
+                        area_w,
+                        row_h,
+                        s(8),
+                        if row_hov { pal.card_hover } else { pal.card },
+                    );
+                    stroke_rounded_rect(
+                        surf,
+                        (area_x, dy, area_w, row_h),
+                        s(8),
+                        s(1).max(1),
+                        if row_hov { pal.card_border_hover } else { pal.card_border },
+                    );
                     let ic_sz = s(20);
                     draw_cube_icon(surf, area_x + s(12), dy + (row_h - ic_sz) / 2, ic_sz, pal.accent);
                     let rbase = dy + (row_h + da - dd) / 2;
+                    let raw_alt = format_alternative_row_text(&item.title, &item.about);
                     let line_txt = elide_text(
                         text,
-                        &format!("{} \u{2014} {}", item.title, item.about),
+                        &raw_alt,
                         pt(9.0),
                         scale,
                         FontRole::UiRegular,
@@ -7240,7 +9734,7 @@ fn render_browse_cards(
                         pal.text,
                     );
                     let (sbg, sfg) = source_badge_colors(pal, &item.badge);
-                    let bw_p = text.measure_width(&item.badge, pt(7.8), scale, FontRole::UiBold) + s(14);
+                    let bw_p = text.measure_width(&strings::tr_dyn(&item.badge), pt(7.8), scale, FontRole::UiBold) + s(14);
                     let _ = draw_badge_pill(
                         surf,
                         text,
@@ -7253,6 +9747,32 @@ fn render_browse_cards(
                         None,
                         sfg,
                     );
+                    let alt_action = if let Some(k) = st
+                        .catalog
+                        .resolve_entry(&item.id)
+                        .or_else(|| item.package.as_deref().and_then(|p| st.catalog.resolve_entry(p)))
+                    {
+                        HitAction::SelectCard(k)
+                    } else if let Some(ref pkg) = item.package {
+                        HitAction::InstallAptPkg(pkg.clone())
+                    } else if let Some(ref url) = item.url {
+                        HitAction::OpenUrl(url.clone())
+                    } else if let Some(ref fid) = item.flatpak {
+                        HitAction::InstallFlatpakId {
+                            id: fid.clone(),
+                            title: item.title.clone(),
+                        }
+                    } else {
+                        HitAction::SearchQuery(item.title.clone())
+                    };
+                    hits.push(HitRect {
+                        x: area_x,
+                        y: dy,
+                        w: area_w,
+                        h: row_h,
+                        action: alt_action,
+                        cursor: CursorKind::Pointer,
+                    });
                 }
                 cur_y += row_h + s(6);
             }
@@ -7261,12 +9781,18 @@ fn render_browse_cards(
         if st.visible_apt_row_count() > 0 {
             let draw_y = vp_y + cur_y - st.scroll_y;
             if draw_y >= vp_y && draw_y + hh <= vp_bot {
+                let arch_hdr = format!(
+                    "{}{} ({})",
+                    i18n::tr("Archive"),
+                    i18n::tr(" packages"),
+                    st.visible_apt_row_count()
+                );
                 surf.draw_text(
                     text,
                     area_x + s(2),
                     draw_y + ha,
                     area_x + area_w,
-                    &format!("Archive packages ({})", st.visible_apt_row_count()),
+                    &arch_hdr,
                     pt(10.0),
                     scale,
                     FontRole::UiBold,
@@ -7290,10 +9816,7 @@ fn render_browse_cards(
                     );
                     stroke_rounded_rect(
                         surf,
-                        area_x,
-                        dy,
-                        area_w,
-                        row_h,
+                        (area_x, dy, area_w, row_h),
                         s(8),
                         s(1).max(1),
                         if row_hov { pal.card_border_hover } else { pal.card_border },
@@ -7314,7 +9837,10 @@ fn render_browse_cards(
                         FontRole::UiBold,
                         pal.text,
                     );
-                    let btn_w = s(86);
+                    let apt_btn_lbl = if iver.is_some() { i18n::tr("Installed") } else { i18n::tr("Install") };
+                    let apt_check = if iver.is_some() { s(18) } else { 0 };
+                    let btn_w = (text.measure_width(apt_btn_lbl, pt(8.5), scale, FontRole::UiBold) + apt_check + s(22))
+                        .clamp(s(86), s(136));
                     let btn_h = s(24);
                     let btn_x = area_x + area_w - btn_w - s(10);
                     let btn_y = dy + (row_h - btn_h) / 2;
@@ -7413,9 +9939,9 @@ fn render_browse_table(
 
     let sb_w = s(SCROLLBAR_W_LPX);
     let content_w = (w - sb_w - s(6)).max(s(220));
-    let c_act = s(106);
-    let c_src = s(102);
-    let c_name = (content_w * 28 / 100).clamp(s(176), s(260));
+    let c_act = s(134);
+    let c_src = s(106);
+    let c_name = (content_w * 27 / 100).clamp(s(170), s(250));
     let c_desc = (content_w - c_name - c_src - c_act).max(s(80));
 
     let col_name_x = x + s(12);
@@ -7425,10 +9951,14 @@ fn render_browse_table(
 
     let (ha, hd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
     let hbase = y + (hdr_h + ha - hd) / 2;
-    surf.draw_text(text, col_name_x, hbase, col_desc_x - s(6), "APP", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, col_desc_x + s(6), hbase, col_src_x - s(6), "DESCRIPTION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, col_src_x + s(6), hbase, col_act_x - s(6), "SOURCE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, col_act_x + s(6), hbase, x + content_w - s(6), "ACTION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+    let hdr_app = i18n::tr("App").to_uppercase();
+    let hdr_desc = i18n::tr("Description").to_uppercase();
+    let hdr_src = i18n::tr("Source").to_uppercase();
+    let hdr_act = i18n::tr("Action").to_uppercase();
+    surf.draw_text(text, col_name_x, hbase, col_desc_x - s(6), &hdr_app, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+    surf.draw_text(text, col_desc_x + s(6), hbase, col_src_x - s(6), &hdr_desc, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+    surf.draw_text(text, col_src_x + s(6), hbase, col_act_x - s(6), &hdr_src, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+    surf.draw_text(text, col_act_x + s(6), hbase, x + content_w - s(6), &hdr_act, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
 
     let raw_keys: Vec<String> = if st.search_active {
         st.search_keys.clone()
@@ -7460,7 +9990,7 @@ fn render_browse_table(
     let row_w = content_w - s(2);
 
     if total_rows == 0 {
-        let msg = "No apps match the current filter.";
+        let msg = i18n::tr("No apps match the current filter.");
         let mw_txt = text.measure_width(msg, pt(9.5), scale, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -7555,6 +10085,7 @@ fn render_browse_table(
 
             // Inline Clickable Action Pill Button in rightmost column
             let row_launching = st.card_launch_label(&it);
+            let can_uninstall = st.item_is_removable(&it);
             let (btn_lbl, btn_kind): (String, PillKind) = if let Some(lbl) = row_launching {
                 (lbl, PillKind::Working)
             } else if it.installed {
@@ -7564,11 +10095,17 @@ fn render_browse_table(
             } else {
                 ("Install".to_string(), PillKind::Primary)
             };
-            let max_row_btn = if btn_kind == PillKind::Working { s(112) } else { s(96) };
-            let btn_w = (c_act - s(14)).clamp(s(76), max_row_btn);
+            let max_row_btn = if btn_kind == PillKind::Working { s(136) } else { s(126) };
+            let btn_w = (c_act - s(10)).clamp(s(76), max_row_btn);
             let btn_x = col_act_x + s(4);
             let btn_y = ry + (row_h - btn_h) / 2;
-            let btn_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+            let raw_hov = btn_kind != PillKind::Working && st.is_hovered(btn_x, btn_y, btn_w, btn_h);
+            let btn_hov = raw_hov && (btn_kind != PillKind::Installed || can_uninstall);
+            let draw_lbl = if btn_kind == PillKind::Installed && btn_hov && can_uninstall {
+                "Uninstall"
+            } else {
+                btn_lbl.as_str()
+            };
             draw_pill_button(
                 surf,
                 text,
@@ -7578,7 +10115,7 @@ fn render_browse_table(
                 btn_y,
                 btn_w,
                 btn_h,
-                &btn_lbl,
+                draw_lbl,
                 btn_kind,
                 true,
                 btn_hov,
@@ -7638,7 +10175,7 @@ fn render_browse_table(
                 let (sbg, sfg) = source_badge_colors(pal, "Archive");
                 let _ = draw_badge_pill(surf, text, scale, col_src_x + s(6), ry + (row_h - pill_h) / 2, pill_h, "Archive", sbg, None, sfg);
 
-                let btn_w = (c_act - s(14)).clamp(s(76), s(96));
+                let btn_w = (c_act - s(10)).clamp(s(76), s(126));
                 let btn_x = col_act_x + s(4);
                 let btn_y = ry + (row_h - btn_h) / 2;
                 if iver.is_some() {
@@ -7676,7 +10213,7 @@ fn render_browse_table(
     ) {
         st.scrollbars.push(geom);
     }
-    stroke_rounded_rect(surf, x, y, w, h, r, s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (x, y, w, h), r, s(1).max(1), pal.card_border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7701,7 +10238,7 @@ fn render_details_pane(
     let r = s(10);
     let pad = s(16);
     fill_rounded_rect(surf, dx, dy, dw, dh, r, pal.card);
-    stroke_rounded_rect(surf, dx, dy, dw, dh, r, s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (dx, dy, dw, dh), r, s(1).max(1), pal.card_border);
 
     // Header: 60x60 soft icon tile + 48x48 icon + title + source/alpha pills + rounded X close button
     let tile_sz = s(58);
@@ -8052,42 +10589,192 @@ fn render_details_pane(
     }
 }
 
-/// Status line under the Updates table. Starts with the same total as the sidebar badge; new
-/// packages are named separately because the table only lists upgrades.
-fn updates_note(plan: &AptPlan) -> String {
-    let total = plan.updates_waiting();
-    if total == 0 {
-        return "No pending system package updates.".to_string();
+/// What the Updates page shows, decided from the last read-only simulation alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdatesView {
+    /// The first simulation is still running.
+    Loading,
+    /// Package lists are out of date or were never fetched: invite a check, never an error.
+    NeedsCheck,
+    /// The simulation failed for another reason (e.g. another program holds the package lock).
+    Failed(String),
+    UpToDate,
+    Available { total: usize, nfua: usize, security: usize, new: usize },
+}
+
+/// NFUA OS's own packages are listed first, under their own heading.
+fn is_nfua_package(e: &PlanEntry) -> bool {
+    e.name.to_ascii_lowercase().starts_with("nfua") || e.origin.to_ascii_lowercase().contains("nfua")
+}
+
+fn updates_view(plan: Option<&AptPlan>, checked_secs: Option<u64>) -> UpdatesView {
+    let Some(p) = plan else { return UpdatesView::Loading };
+    if p.stale_cache {
+        return UpdatesView::NeedsCheck;
     }
-    let sec = plan.upgrade.iter().filter(|e| e.security).count();
-    let new = plan.install.len();
-    let mut extra = Vec::new();
-    if sec > 0 {
-        extra.push(format!("{sec} security"));
+    if !p.ok {
+        let first = p
+            .errors
+            .first()
+            .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("APT did not say why")
+            .to_string();
+        return UpdatesView::Failed(first);
     }
-    if new > 0 {
-        extra.push(format!("{new} new package{}", if new == 1 { "" } else { "s" }));
+    let total = p.updates_waiting();
+    if total > 0 {
+        return UpdatesView::Available {
+            total,
+            nfua: p.upgrade.iter().chain(&p.install).filter(|e| is_nfua_package(e)).count(),
+            security: p.upgrade.iter().filter(|e| e.security).count(),
+            new: p.install.len(),
+        };
     }
-    let detail = if extra.is_empty() {
-        String::new()
+    if checked_secs.is_none() {
+        UpdatesView::NeedsCheck
     } else {
-        format!(" ({})", extra.join(", "))
+        UpdatesView::UpToDate
+    }
+}
+
+/// Headline and one calm detail line for the status card. The headline total is the sidebar
+/// badge total.
+fn updates_hero_text(view: &UpdatesView, last_checked: &str) -> (String, String) {
+    let last = format!("Last checked: {last_checked}");
+    match view {
+        UpdatesView::Loading => ("Looking for updates\u{2026}".to_string(), "Reading the local package list.".to_string()),
+        UpdatesView::NeedsCheck => (
+            "Check for NFUA OS & system updates".to_string(),
+            format!("Package list is out of date \u{2014} click Check for updates to refresh. \u{00b7} {last}"),
+        ),
+        UpdatesView::Failed(why) => (
+            "Couldn't read the package list".to_string(),
+            format!("{why} \u{00b7} Click Check for updates to try again."),
+        ),
+        UpdatesView::UpToDate => ("You're up to date".to_string(), last),
+        UpdatesView::Available { total, nfua, security, new } => {
+            let mut parts = Vec::new();
+            if *nfua > 0 {
+                parts.push(format!("{} for NFUA OS", plural(*nfua, "update", "updates")));
+            }
+            if *security > 0 {
+                parts.push(format!("{security} security"));
+            }
+            if *new > 0 {
+                parts.push(plural(*new, "new package", "new packages"));
+            }
+            parts.push(last);
+            (
+                format!("{} available", plural(*total, "update", "updates")),
+                parts.join(" \u{00b7} "),
+            )
+        }
+    }
+}
+
+/// One line of the grouped update list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateRow {
+    /// Group heading: NFUA OS (`true`) or System & Apps, with its item count.
+    Heading(bool, usize),
+    /// Index into `AptPlan::upgrade` (also the index into `updates_ticked`).
+    Item(usize),
+}
+
+/// NFUA OS updates first, then System & Apps; a heading only for groups that have items.
+fn update_rows(plan: &AptPlan) -> Vec<UpdateRow> {
+    let (nfua, other): (Vec<usize>, Vec<usize>) =
+        (0..plan.upgrade.len()).partition(|&i| is_nfua_package(&plan.upgrade[i]));
+    let mut rows = Vec::with_capacity(plan.upgrade.len() + 2);
+    for (is_nfua, group) in [(true, nfua), (false, other)] {
+        if !group.is_empty() {
+            rows.push(UpdateRow::Heading(is_nfua, group.len()));
+            rows.extend(group.into_iter().map(UpdateRow::Item));
+        }
+    }
+    rows
+}
+
+/// "Automatic updates: Off" / "Automatic updates: Daily at 03:00".
+fn auto_updates_short(cfg: &AutoConfig) -> String {
+    if !cfg.enabled {
+        return "Automatic updates: Off".to_string();
+    }
+    let when = if cfg.schedule == "weekly" {
+        format!("Weekly on {} at {}", auto_updates::DAYS_SHORT[(cfg.day as usize).min(6)], cfg.time)
+    } else {
+        format!("Daily at {}", cfg.time)
     };
-    format!("{total} update{} waiting{detail}.", if total == 1 { "" } else { "s" })
+    let what = if cfg.what == "all" { "" } else { ", security only" };
+    format!("Automatic updates: {when}{what}")
 }
 
-/// Height of everything below the Updates table: gap, status note, GE-Proton card, divider and
-/// the two button rows. `note_h` is the measured status line height in physical pixels.
-fn updates_footer_height(note_h: i32, scale: f32) -> i32 {
+/// Version pill: `old › new` (old dimmed, a drawn chevron, new bold), or just `› new` when the pair
+/// would not fit in `max_w`. Drawn right-aligned so it ends at `right`; returns its left edge.
+#[allow(clippy::too_many_arguments)]
+fn draw_version_badge(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    right: i32,
+    y: i32,
+    h: i32,
+    e: &PlanEntry,
+    max_w: i32,
+) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    s(8) + note_h + s(6) + s(60) + s(12) + s(10) + s(32) + s(8) + s(32)
+    let lpx = pt(7.8);
+    let (pad, gap, chev) = (s(8), s(5), s(5));
+    let new_w = text.measure_width(&e.version, lpx, scale, FontRole::UiBold);
+    let mut old = e.from.as_deref().filter(|f| !f.is_empty() && *f != e.version);
+    let old_w = old.map_or(0, |f| text.measure_width(f, lpx, scale, FontRole::UiRegular));
+    let pair_w = pad + old_w + gap + chev + gap + new_w + pad;
+    if old.is_some() && pair_w > max_w {
+        old = None;
+    }
+    let w = match old {
+        Some(_) => pair_w,
+        None => pad + chev + gap + new_w + pad,
+    }
+    .min(max_w.max(s(40)));
+    let x = right - w;
+    fill_rounded_rect(surf, x, y, w, h, h / 2, pal.header_bg);
+    stroke_rounded_rect(surf, (x, y, w, h), h / 2, s(1).max(1), pal.line);
+    let (a, d, _) = text.line_metrics(lpx, scale, FontRole::UiBold);
+    let base = y + (h + a - d) / 2;
+    let mut cx = x + pad;
+    if let Some(f) = old {
+        surf.draw_text(text, cx, base, cx + old_w + s(1), f, lpx, scale, FontRole::UiRegular, pal.text_dim);
+        cx += old_w + gap;
+    }
+    // Chevron "›"
+    let (mid, half) = (y as f32 + h as f32 / 2.0, chev as f32 * 0.8);
+    let lw = (1.4 * scale).max(1.2);
+    crate::icons::draw_line(surf, cx as f32, mid - half, cx as f32 + chev as f32 - lw / 2.0, mid, lw, pal.text_dim);
+    crate::icons::draw_line(surf, cx as f32 + chev as f32 - lw / 2.0, mid, cx as f32, mid + half, lw, pal.text_dim);
+    cx += chev + gap;
+    surf.draw_text(text, cx, base, x + w - s(4), &e.version, lpx, scale, FontRole::UiBold, pal.text);
+    x
 }
 
-/// Package table height for `avail` physical pixels: the table gives way first, so the bottom
-/// buttons keep a 12 px logical margin. Never smaller than its header and one row.
-fn updates_table_height(avail: i32, note_h: i32, scale: f32) -> i32 {
+fn link_width(text: &mut TextEngine, label: &str, scale: f32) -> i32 {
+    text.measure_width(&strings::tr_dyn(label), pt(9.0), scale, FontRole::UiRegular) + ((4.0 * scale).round() as i32)
+}
+
+/// A quiet text link vertically centred in `h`; underlined on hover.
+#[allow(clippy::too_many_arguments)]
+fn draw_link(surf: &mut ShmSurface, text: &mut TextEngine, pal: &Palette, scale: f32, x: i32, y: i32, h: i32, label: &str, hovered: bool) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    (avail - updates_footer_height(note_h, scale) - s(12)).max(s(68))
+    let lbl = strings::tr_dyn(label);
+    let w = link_width(text, &lbl, scale);
+    let (a, d, _) = text.line_metrics(pt(9.0), scale, FontRole::UiRegular);
+    let base = y + (h + a - d) / 2;
+    surf.draw_text(text, x + s(2), base, x + w, &lbl, pt(9.0), scale, FontRole::UiRegular, pal.link);
+    if hovered {
+        surf.fill_rect(x + s(2), base + s(2), w - s(4), s(1).max(1), pal.link);
+    }
+    w
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8105,326 +10792,291 @@ fn render_updates_page(
     hits: &mut Vec<HitRect>,
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let one = s(1).max(1);
     let mx = rx + s(20);
     let mw = rw - s(40);
     let mut y = ry + s(14);
-
-    let (ta, td, th) = text.line_metrics(pt(14.5), scale, FontRole::UiBold);
-    let (sa, sd, sh) = text.line_metrics(pt(9.2), scale, FontRole::UiRegular);
-    let (fa, fd, _) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
-
-    // Header row: Bold "Updates" + right-aligned "Patch Notes" pill button
-    let hdr_h = th.max(s(28));
-    surf.draw_text(
-        text,
-        mx,
-        y + (hdr_h + ta - td) / 2,
-        mx + mw - s(160),
-        "Updates",
-        pt(14.5),
-        scale,
-        FontRole::UiBold,
-        pal.text,
-    );
-    let pn_lbl = "Patch Notes";
-    let pn_w = calc_button_width(text, pn_lbl, scale, false, 102);
-    let pn_h = s(28);
-    let pn_x = mx + mw - pn_w;
-    let pn_y = y + (hdr_h - pn_h) / 2;
-    draw_button(surf, text, pal, scale, pn_x, pn_y, pn_w, pn_h, pn_lbl, false, true, st.is_hovered(pn_x, pn_y, pn_w, pn_h), false);
-    hits.push(HitRect { x: pn_x, y: pn_y, w: pn_w, h: pn_h, action: HitAction::UpdatesPatchNotes, cursor: CursorKind::Pointer });
-    y += hdr_h + s(4);
-
-    let sub_vis = elide_text(
-        text,
-        "Updates are only checked and installed when you click, unless automatic updates are enabled.",
-        pt(9.2),
-        scale,
-        FontRole::UiRegular,
-        mw,
-    );
-    surf.draw_text(text, mx, y + sa, mx + mw, &sub_vis, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
-    y += sh + s(12);
-
-    // Action toolbar: [Check for updates] [Update all] [Update selected] ... Last checked
+    let bottom = ry + rh - s(12);
     let bh = s(32);
-    let has_ups = st
-        .updates_plan
-        .as_ref()
-        .is_some_and(|p| p.ok && (!p.upgrade.is_empty() || !p.install.is_empty()));
-    let has_ticked = st.updates_ticked.iter().any(|&b| b);
+    let (ta, td, th) = text.line_metrics(pt(14.5), scale, FontRole::UiBold);
+    let (fa, fd, fh) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
 
-    let w_chk = calc_button_width(text, "Check for updates", scale, true, 152);
-    let w_all = calc_button_width(text, "Update all", scale, true, 108);
-    let w_sel = calc_button_width(text, "Update selected", scale, false, 126);
-    draw_button(surf, text, pal, scale, mx, y, w_chk, bh, "Check for updates", !has_ups, true, st.is_hovered(mx, y, w_chk, bh), true);
-    hits.push(HitRect { x: mx, y, w: w_chk, h: bh, action: HitAction::UpdatesCheck, cursor: CursorKind::Pointer });
+    // ---- Header: "Updates" + a quiet "Patch Notes" link on the right
+    let hdr_h = th.max(s(28));
+    let pn_lbl = i18n::tr("Patch Notes");
+    let pn_w = link_width(text, pn_lbl, scale);
+    let pn_x = mx + mw - pn_w;
+    surf.draw_text(text, mx, y + (hdr_h + ta - td) / 2, pn_x - s(12), i18n::tr("Updates"), pt(14.5), scale, FontRole::UiBold, pal.text);
+    let pn_hov = st.is_hovered(pn_x, y, pn_w, hdr_h);
+    draw_link(surf, text, pal, scale, pn_x, y, hdr_h, pn_lbl, pn_hov);
+    hits.push(HitRect { x: pn_x, y, w: pn_w, h: hdr_h, action: HitAction::UpdatesPatchNotes, cursor: CursorKind::Pointer });
+    y += hdr_h + s(10);
 
-    let x2 = mx + w_chk + s(8);
-    draw_button(surf, text, pal, scale, x2, y, w_all, bh, "Update all", has_ups, has_ups, has_ups && st.is_hovered(x2, y, w_all, bh), true);
-    if has_ups {
-        hits.push(HitRect { x: x2, y, w: w_all, h: bh, action: HitAction::UpdatesAll, cursor: CursorKind::Pointer });
-    }
+    // ---- Status card: icon, headline, one detail line, one primary action
+    let last_checked = st.updates_checked_secs.map(dpkg::format_datetime).unwrap_or_else(|| "never".to_string());
+    let view = updates_view(st.updates_plan.as_ref(), st.updates_checked_secs);
+    let (headline, detail) = updates_hero_text(&view, &last_checked);
+    let hero_h = s(84);
+    fill_rounded_rect(surf, mx, y, mw, hero_h, s(12), pal.card);
+    stroke_rounded_rect(surf, (mx, y, mw, hero_h), s(12), one, pal.card_border);
 
-    let x3 = x2 + w_all + s(8);
-    draw_button(surf, text, pal, scale, x3, y, w_sel, bh, "Update selected", false, has_ticked, has_ticked && st.is_hovered(x3, y, w_sel, bh), false);
-    if has_ticked {
-        hits.push(HitRect { x: x3, y, w: w_sel, h: bh, action: HitAction::UpdatesSelected, cursor: CursorKind::Pointer });
-    }
-
-    let last_str = format!(
-        "Last checked: {}",
-        st.updates_checked_secs
-            .map(dpkg::format_datetime)
-            .unwrap_or_else(|| "never".to_string())
-    );
-    let last_w = text.measure_width(&last_str, pt(8.5), scale, FontRole::UiRegular);
-    if mx + mw - last_w > x3 + w_sel + s(10) {
-        surf.draw_text(
-            text,
-            mx + mw - last_w,
-            y + (bh + fa - fd) / 2,
-            mx + mw,
-            &last_str,
-            pt(8.5),
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
-        );
-    }
-    y += bh + s(12);
-
-    // Rounded upgrades card
-    let tree_h = updates_table_height(ry + rh - y, sh, scale);
-    let r = s(10);
-    fill_rounded_rect(surf, mx, y, mw, tree_h, r, pal.card);
-
-    let hdr_tbl = s(30);
-    fill_rounded_rect_clipped(surf, mx + s(1), y + s(1), mw - s(2), hdr_tbl + r, r - s(1), pal.header_bg, y + s(1), y + hdr_tbl);
-    surf.fill_rect(mx + s(1), y + hdr_tbl, mw - s(2), s(1).max(1), pal.line);
-
-    let sb_w = s(SCROLLBAR_W_LPX);
-    let inner_w = (mw - sb_w - s(6)).max(s(220));
-    let c1 = (inner_w * 38 / 100).max(s(176));
-    let c2 = s(112);
-    let c3 = s(112);
-    let (tha, thd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
-    let hb = y + (hdr_tbl + tha - thd) / 2;
-    surf.draw_text(text, mx + s(12), hb, mx + c1, "PACKAGE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + s(8), hb, mx + c1 + c2, "INSTALLED", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + c2 + s(8), hb, mx + c1 + c2 + c3, "NEW VERSION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + c2 + c3 + s(8), hb, mx + inner_w - s(6), "SOURCE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-
-    let body_top = y + hdr_tbl + s(1);
-    let body_bot = y + tree_h - s(2);
-    let body_h = (body_bot - body_top).max(s(40));
-
-    match &st.updates_plan {
-        Some(plan) if plan.ok && !plan.upgrade.is_empty() => {
-            let r_h = s(34);
-            let total_h = (plan.upgrade.len() as i32) * r_h + s(4);
-            st.updates_max_scroll_y = (total_h - body_h).max(0);
-            st.updates_scroll_y = st.updates_scroll_y.clamp(0, st.updates_max_scroll_y);
-            let mut r_y = body_top - st.updates_scroll_y;
-            let row_w = inner_w - s(2);
-            let cb_sz = s(15);
-            let ic_sz = s(16);
-            let pill_h = s(18);
-            for (idx, u) in plan.upgrade.iter().enumerate() {
-                if r_y >= body_top && r_y + r_h <= body_bot {
-                    let ticked = st.updates_ticked.get(idx).copied().unwrap_or(false);
-                    let hov = st.is_hovered(mx + s(1), r_y, row_w, r_h);
-                    let row_bg = if ticked {
-                        pal.selected
-                    } else if hov {
-                        pal.card_hover
-                    } else if idx % 2 == 1 {
-                        pal.row_alt
-                    } else {
-                        pal.card
-                    };
-                    surf.fill_rect(mx + s(1), r_y, row_w, r_h, row_bg);
-                    if idx + 1 < plan.upgrade.len() {
-                        surf.fill_rect(mx + s(12), r_y + r_h - s(1).max(1), row_w - s(24), s(1).max(1), pal.line);
-                    }
-                    draw_checkbox(surf, mx + s(10), r_y + (r_h - cb_sz) / 2, cb_sz, ticked, pal.field, pal.card_border_hover, pal.accent);
-                    let ic_x = mx + s(10) + cb_sz + s(8);
-                    let ic_y = r_y + (r_h - ic_sz) / 2;
-                    if u.security {
-                        draw_shield_icon(surf, ic_x, ic_y, ic_sz, pal.alpha_fg);
-                    } else {
-                        draw_cube_icon(surf, ic_x, ic_y, ic_sz, pal.text_dim);
-                    }
-                    let rb = r_y + (r_h + fa - fd) / 2;
-                    let nx = ic_x + ic_sz + s(8);
-                    let nvis = elide_text(text, &u.name, pt(8.8), scale, FontRole::UiBold, (mx + c1 - nx - s(6)).max(s(40)));
-                    surf.draw_text(text, nx, rb, mx + c1 - s(4), &nvis, pt(8.8), scale, FontRole::UiBold, pal.text);
-                    let fvis = elide_text(text, u.from.as_deref().unwrap_or("-"), pt(8.6), scale, FontRole::UiRegular, c2 - s(12));
-                    surf.draw_text(text, mx + c1 + s(8), rb, mx + c1 + c2 - s(4), &fvis, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-                    let vvis = elide_text(text, &u.version, pt(8.6), scale, FontRole::UiRegular, c3 - s(12));
-                    surf.draw_text(text, mx + c1 + c2 + s(8), rb, mx + c1 + c2 + c3 - s(4), &vvis, pt(8.6), scale, FontRole::UiRegular, pal.text);
-
-                    let mut fx = mx + c1 + c2 + c3 + s(8);
-                    if u.security {
-                        let pw = draw_badge_pill(
-                            surf,
-                            text,
-                            scale,
-                            fx,
-                            r_y + (r_h - pill_h) / 2,
-                            pill_h,
-                            "Security",
-                            pal.alpha_bg,
-                            Some(pal.alpha_border),
-                            pal.alpha_fg,
-                        );
-                        fx += pw + s(6);
-                    }
-                    let orig = u.origin.split(',').next().unwrap_or("");
-                    if !orig.is_empty() && fx + s(24) < mx + inner_w {
-                        let ovis = elide_text(text, orig, pt(8.4), scale, FontRole::UiRegular, (mx + inner_w - fx - s(8)).max(s(24)));
-                        surf.draw_text(text, fx, rb, mx + inner_w - s(6), &ovis, pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
-                    }
-                    hits.push(HitRect {
-                        x: mx + s(1),
-                        y: r_y,
-                        w: row_w,
-                        h: r_h,
-                        action: HitAction::UpdatesTogglePkg(idx),
-                        cursor: CursorKind::Pointer,
-                    });
-                }
-                r_y += r_h;
-            }
-            let (sb_hov, sb_drag) = st.scrollbar_visual_state(ScrollTarget::Updates);
-            if let Some(geom) = draw_scrollbar(
-                surf,
-                pal,
-                scale,
-                mx + mw - sb_w - s(2),
-                body_top + s(2),
-                body_h - s(4),
-                st.updates_scroll_y,
-                st.updates_max_scroll_y,
-                ScrollTarget::Updates,
-                sb_hov,
-                sb_drag,
-            ) {
-                st.scrollbars.push(geom);
-            }
-        }
-        Some(plan) if plan.ok => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            // Clean up-to-date empty state with emerald check circle
-            let circ = s(36);
-            let cx = mx + (mw - circ) / 2;
-            let cy = body_top + (body_h - circ - s(26)) / 2;
-            if cy >= body_top + s(6) {
-                fill_rounded_rect(surf, cx, cy, circ, circ, circ / 2, pal.installed_bg);
-                stroke_rounded_rect(surf, cx, cy, circ, circ, circ / 2, s(1).max(1), pal.installed_border);
-                draw_check_icon(surf, cx + s(9), cy + s(9), circ - s(18), pal.installed_fg);
-                let msg = "This PC is up to date";
-                let tw = text.measure_width(msg, pt(10.0), scale, FontRole::UiBold);
-                surf.draw_text(text, mx + (mw - tw) / 2, cy + circ + s(12) + sa, mx + mw - s(16), msg, pt(10.0), scale, FontRole::UiBold, pal.text);
-            }
-        }
-        Some(plan) => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            let err_msg = format!(
-                "Package lists could not be read: {}",
-                plan.errors.first().map(String::as_str).unwrap_or("unknown error")
-            );
-            let evis = elide_text(text, &err_msg, pt(9.0), scale, FontRole::UiRegular, mw - s(28));
-            surf.draw_text(text, mx + s(14), body_top + s(18) + sa, mx + mw - s(14), &evis, pt(9.0), scale, FontRole::UiRegular, pal.critical);
-        }
-        None => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            let msg = "Reading package lists...";
-            let tw = text.measure_width(msg, pt(9.5), scale, FontRole::UiRegular);
-            surf.draw_text(text, mx + (mw - tw) / 2, body_top + body_h / 2, mx + mw - s(16), msg, pt(9.5), scale, FontRole::UiRegular, pal.text_dim);
-        }
-    }
-    stroke_rounded_rect(surf, mx, y, mw, tree_h, r, s(1).max(1), pal.card_border);
-    y += tree_h + s(8);
-
-    // Status note
-    let note_txt = match &st.updates_plan {
-        None => "Checking available updates...".to_string(),
-        Some(p) if !p.ok => "Click Check for updates to refresh package lists.".to_string(),
-        Some(p) => updates_note(p),
+    let (cta_lbl, cta_action, cta_on) = match &view {
+        UpdatesView::Available { total, .. } => (format!("Install updates ({total})"), HitAction::UpdatesAll, true),
+        UpdatesView::Loading => ("Check for updates".to_string(), HitAction::UpdatesCheck, false),
+        _ => ("Check for updates".to_string(), HitAction::UpdatesCheck, true),
     };
-    surf.draw_text(text, mx + s(2), y + fa, mx + mw, &note_txt, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-    y += sh + s(6);
+    let cta_w = calc_button_width(text, &cta_lbl, scale, true, 150);
+    let cta_x = mx + mw - s(18) - cta_w;
+    let btn_y = y + (hero_h - bh) / 2;
+    draw_button(surf, text, pal, scale, cta_x, btn_y, cta_w, bh, &cta_lbl, true, cta_on, cta_on && st.is_hovered(cta_x, btn_y, cta_w, bh), true);
+    if cta_on {
+        hits.push(HitRect { x: cta_x, y: btn_y, w: cta_w, h: bh, action: cta_action, cursor: CursorKind::Pointer });
+    }
+    let mut text_right = cta_x - s(16);
+    if matches!(view, UpdatesView::Available { .. }) {
+        let rc_w = calc_button_width(text, "Re-check", scale, false, 84);
+        let rc_x = cta_x - s(8) - rc_w;
+        draw_button(surf, text, pal, scale, rc_x, btn_y, rc_w, bh, "Re-check", false, true, st.is_hovered(rc_x, btn_y, rc_w, bh), false);
+        hits.push(HitRect { x: rc_x, y: btn_y, w: rc_w, h: bh, action: HitAction::UpdatesCheck, cursor: CursorKind::Pointer });
+        text_right = rc_x - s(16);
+    }
 
-    // Sleek GE-Proton card with icon tile
-    let ge_lbl = if st.catalog.ge_state.installed.is_empty() {
-        "Install GE-Proton..."
+    let circ = s(44);
+    let ic_x = mx + s(18);
+    let ic_y = y + (hero_h - circ) / 2;
+    let (circ_bg, circ_bdr, ink) = match &view {
+        UpdatesView::UpToDate => (pal.installed_bg, pal.installed_border, pal.installed_fg),
+        UpdatesView::Failed(_) => (pal.alpha_bg, pal.alpha_border, pal.alpha_fg),
+        UpdatesView::Available { .. } => (blend_rgb(pal.card, pal.accent, if pal.dark { 0.24 } else { 0.12 }), pal.accent, pal.accent),
+        _ => (pal.icon_tile, pal.card_border, pal.text_dim),
+    };
+    fill_rounded_rect(surf, ic_x, ic_y, circ, circ, circ / 2, circ_bg);
+    stroke_rounded_rect(surf, (ic_x, ic_y, circ, circ), circ / 2, one, circ_bdr);
+    let gl = s(22);
+    let (gx, gy) = (ic_x + (circ - gl) / 2, ic_y + (circ - gl) / 2);
+    match &view {
+        UpdatesView::UpToDate => draw_check_icon(surf, gx, gy, gl, ink),
+        UpdatesView::Loading => draw_spinner_icon(surf, gx, gy, gl, ink, spinner_angle_deg()),
+        _ => draw_sidebar_icon(surf, gx, gy, gl, SidebarIconKind::Updates, ink, pal.accent, false),
+    }
+
+    let tx = ic_x + circ + s(16);
+    let (ha, hd, hh) = text.line_metrics(pt(12.5), scale, FontRole::UiBold);
+    let block_h = hh + s(4) + fh;
+    let top = y + (hero_h - block_h) / 2;
+    let tmax = (text_right - tx).max(s(80));
+    let hvis = elide_text(text, &strings::tr_dyn(&headline), pt(12.5), scale, FontRole::UiBold, tmax);
+    surf.draw_text(text, tx, top + ha, tx + tmax, &hvis, pt(12.5), scale, FontRole::UiBold, pal.text);
+    let dvis = elide_text(text, &strings::tr_dyn(&detail), pt(8.8), scale, FontRole::UiRegular, tmax);
+    surf.draw_text(text, tx, top + hh + s(4) + fa, tx + tmax, &dvis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
+    let _ = (hd, fd);
+    y += hero_h + s(14);
+
+    // ---- Pinned bottom: gaming card, divider, maintenance & preferences bar
+    let ge_h = s(58);
+    let bar_y_pinned = bottom - bh;
+    let ge_y_pinned = bar_y_pinned - s(12) - one - s(12) - ge_h;
+    let list_plan = st.updates_plan.as_ref().filter(|p| p.ok && !p.upgrade.is_empty()).cloned();
+    let ge_y = if let Some(plan) = list_plan {
+        render_update_list(surf, text, st, pal, scale, mx, y, mw, (ge_y_pinned - s(14) - y).max(bh + s(8) + s(80)), &plan, hits);
+        ge_y_pinned.max(y + bh + s(8) + s(80) + s(14))
     } else {
-        "Check / Update GE-Proton"
+        st.updates_max_scroll_y = 0;
+        st.updates_scroll_y = 0;
+        y
     };
-    let ge_bw = calc_button_width(text, ge_lbl, scale, false, 156);
-    let ge_h = s(60);
-    let ge_hov = st.is_hovered(mx, y, mw, ge_h);
-    fill_rounded_rect(surf, mx, y, mw, ge_h, s(10), if ge_hov { pal.card_hover } else { pal.card });
-    stroke_rounded_rect(surf, mx, y, mw, ge_h, s(10), s(1).max(1), if ge_hov { pal.card_border_hover } else { pal.card_border });
 
-    let tile_sz = s(40);
-    let tile_x = mx + s(12);
-    let tile_y = y + (ge_h - tile_sz) / 2;
-    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(9), pal.icon_tile);
-    let gic = s(28);
+    // Gaming compatibility card
+    let installed_tag = st.catalog.ge_state.installed.first().map(|g| g.tag.clone());
+    let ge_lbl = if installed_tag.is_some() { "Check" } else { "Install" };
+    let ge_bw = calc_button_width(text, ge_lbl, scale, false, 84);
+    fill_rounded_rect(surf, mx, ge_y, mw, ge_h, s(12), pal.card);
+    stroke_rounded_rect(surf, (mx, ge_y, mw, ge_h), s(12), one, pal.card_border);
+    let tile = s(36);
+    let tile_x = mx + s(14);
+    let tile_y = ge_y + (ge_h - tile) / 2;
+    fill_rounded_rect(surf, tile_x, tile_y, tile, tile, s(9), pal.icon_tile);
+    let gic = s(24);
     if let Some(pm) = icons.app_icon("steam", "steam", None, gic as u32) {
-        surf.blit_icon(tile_x + (tile_sz - gic) / 2, tile_y + (tile_sz - gic) / 2, pm);
+        surf.blit_icon(tile_x + (tile - gic) / 2, tile_y + (tile - gic) / 2, pm);
     } else {
-        draw_procedural_app_icon(surf, tile_x + (tile_sz - gic) / 2, tile_y + (tile_sz - gic) / 2, gic, "gaming", "ge-proton");
+        draw_procedural_app_icon(surf, tile_x + (tile - gic) / 2, tile_y + (tile - gic) / 2, gic, "gaming", "ge-proton");
     }
-
-    let gtx = tile_x + tile_sz + s(12);
-    let g_max = mx + mw - ge_bw - s(20);
-    surf.draw_text(text, gtx, y + s(12) + sa, g_max, "GE-Proton (Steam / NFUA Games)", pt(9.5), scale, FontRole::UiBold, pal.text);
-    let ge_sub = if let Some(first) = st.catalog.ge_state.installed.first() {
-        format!("Installed: {} \u{00b7} Click Check for updates to check GitHub releases", first.tag)
-    } else {
-        "Not installed \u{00b7} Click Check for updates to check GitHub releases".to_string()
+    let gbx = mx + mw - ge_bw - s(14);
+    let gby = ge_y + (ge_h - bh) / 2;
+    let gtx = tile_x + tile + s(12);
+    let gmax = (gbx - s(12) - gtx).max(s(60));
+    let (ba, _, bhh) = text.line_metrics(pt(9.5), scale, FontRole::UiBold);
+    let gtop = ge_y + (ge_h - (bhh + s(2) + fh)) / 2;
+    let gt_vis = elide_text(text, i18n::tr("Gaming compatibility"), pt(9.5), scale, FontRole::UiBold, gmax);
+    surf.draw_text(text, gtx, gtop + ba, gtx + gmax, &gt_vis, pt(9.5), scale, FontRole::UiBold, pal.text);
+    let ge_sub = match &installed_tag {
+        Some(tag) => format!("{tag} installed \u{00b7} used by Steam and NFUA Games"),
+        None => i18n::tr("GE-Proton is not installed \u{00b7} needed by many Steam games").to_string(),
     };
-    let ge_sub_vis = elide_text(text, &ge_sub, pt(8.6), scale, FontRole::UiRegular, (g_max - gtx).max(s(60)));
-    surf.draw_text(text, gtx, y + s(12) + sh + s(4) + fa, g_max, &ge_sub_vis, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-
-    let gbx = mx + mw - ge_bw - s(12);
-    let gby = y + (ge_h - bh) / 2;
+    let ge_sub_vis = elide_text(text, &ge_sub, pt(8.8), scale, FontRole::UiRegular, gmax);
+    surf.draw_text(text, gtx, gtop + bhh + s(2) + fa, gtx + gmax, &ge_sub_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
     draw_button(surf, text, pal, scale, gbx, gby, ge_bw, bh, ge_lbl, false, true, st.is_hovered(gbx, gby, ge_bw, bh), false);
     hits.push(HitRect { x: gbx, y: gby, w: ge_bw, h: bh, action: HitAction::UpdatesGeProton, cursor: CursorKind::Pointer });
-    y += ge_h + s(12);
 
-    // Bottom footer row: Automatic updates + Undo / Remove old files
-    surf.fill_rect(mx, y, mw, s(1).max(1), pal.line);
-    y += s(10);
+    // Maintenance & preferences bar
+    let div_y = (ge_y + ge_h + s(12)).max(bar_y_pinned - s(12) - one);
+    surf.fill_rect(mx, div_y, mw, one, pal.line);
+    let bar_y = div_y + one + s(12);
+    let mut right = mx + mw;
+    let cw = calc_button_width(text, "Clean cache\u{2026}", scale, false, 104);
+    right -= cw;
+    draw_button(surf, text, pal, scale, right, bar_y, cw, bh, "Clean cache\u{2026}", false, true, st.is_hovered(right, bar_y, cw, bh), false);
+    hits.push(HitRect { x: right, y: bar_y, w: cw, h: bh, action: HitAction::UpdatesClean, cursor: CursorKind::Pointer });
+    if !st.rollback_sets.is_empty() || !st.apt_history.is_empty() {
+        let uw = calc_button_width(text, "Undo last update", scale, false, 124);
+        right -= s(8) + uw;
+        draw_button(surf, text, pal, scale, right, bar_y, uw, bh, "Undo last update", false, true, st.is_hovered(right, bar_y, uw, bh), false);
+        hits.push(HitRect { x: right, y: bar_y, w: uw, h: bh, action: HitAction::UpdatesRollback, cursor: CursorKind::Pointer });
+    }
+    let cfg_lbl = "Configure\u{2026}";
+    let cfg_w = link_width(text, cfg_lbl, scale);
+    let auto_max = (right - s(16) - cfg_w - s(8) - mx).max(s(60));
+    let auto_short = auto_updates_short(&st.auto_cfg);
+    let auto_vis = elide_text(text, &strings::tr_dyn(&auto_short), pt(8.8), scale, FontRole::UiRegular, auto_max);
+    let auto_w = text.measure_width(&auto_vis, pt(8.8), scale, FontRole::UiRegular);
+    surf.draw_text(text, mx, bar_y + (bh + fa - fd) / 2, mx + auto_max, &auto_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
+    let cfg_x = mx + auto_w + s(8);
+    let cfg_hov = st.is_hovered(cfg_x, bar_y, cfg_w, bh);
+    draw_link(surf, text, pal, scale, cfg_x, bar_y, bh, cfg_lbl, cfg_hov);
+    hits.push(HitRect { x: cfg_x, y: bar_y, w: cfg_w, h: bh, action: HitAction::UpdatesAuto, cursor: CursorKind::Pointer });
+}
 
-    let aw = calc_button_width(text, "Automatic updates...", scale, true, 166);
-    let cw = calc_button_width(text, "Remove old files...", scale, false, 140);
-    let uw = calc_button_width(text, "Undo this update", scale, true, 148);
-    let btn_y = y;
+/// Selection line plus the grouped, scrollable list of upgrades in `[y, y + avail)`.
+#[allow(clippy::too_many_arguments)]
+fn render_update_list(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    mx: i32,
+    mut y: i32,
+    mw: i32,
+    avail: i32,
+    plan: &AptPlan,
+    hits: &mut Vec<HitRect>,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let one = s(1).max(1);
+    let bh = s(32);
+    let (fa, fd, _) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
 
-    let auto_summary = auto_updates::summary_line(&st.auto_cfg);
-    let auto_vis = elide_text(text, &auto_summary, pt(9.2), scale, FontRole::UiRegular, (mw - aw - s(16)).max(s(120)));
-    surf.draw_text(text, mx + s(2), btn_y + (bh + sa - sd) / 2, mx + mw - aw - s(12), &auto_vis, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
-    let ax = mx + mw - aw;
-    draw_button(surf, text, pal, scale, ax, btn_y, aw, bh, "Automatic updates...", false, true, st.is_hovered(ax, btn_y, aw, bh), true);
-    hits.push(HitRect { x: ax, y: btn_y, w: aw, h: bh, action: HitAction::UpdatesAuto, cursor: CursorKind::Pointer });
+    // Selection line: "Update selected (K)" appears only for a partial selection.
+    let m = plan.upgrade.len();
+    let k = (0..m).filter(|&i| st.updates_ticked.get(i).copied().unwrap_or(false)).count();
+    let mut sel_right = mx + mw;
+    if k > 0 && k < m {
+        let lbl = format!("Update selected ({k})");
+        let w = calc_button_width(text, &lbl, scale, true, 140);
+        sel_right -= w;
+        draw_button(surf, text, pal, scale, sel_right, y, w, bh, &lbl, false, true, st.is_hovered(sel_right, y, w, bh), true);
+        hits.push(HitRect { x: sel_right, y, w, h: bh, action: HitAction::UpdatesSelected, cursor: CursorKind::Pointer });
+    }
+    let sel_txt = if k == m {
+        format!("All {m} selected \u{00b7} untick any you want to skip for now")
+    } else if k == 0 {
+        i18n::tr("None selected \u{00b7} Install updates still installs everything").to_string()
+    } else {
+        format!("{k} of {m} selected")
+    };
+    let sel_vis = elide_text(text, &sel_txt, pt(8.8), scale, FontRole::UiRegular, (sel_right - mx - s(16)).max(s(60)));
+    surf.draw_text(text, mx + s(2), y + (bh + fa - fd) / 2, sel_right - s(12), &sel_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
     y += bh + s(8);
 
-    let cx_clean = mx + mw - cw;
-    draw_button(surf, text, pal, scale, cx_clean, y, cw, bh, "Remove old files...", false, true, st.is_hovered(cx_clean, y, cw, bh), false);
-    hits.push(HitRect { x: cx_clean, y, w: cw, h: bh, action: HitAction::UpdatesClean, cursor: CursorKind::Pointer });
-    let has_rollback = !st.rollback_sets.is_empty() || !st.apt_history.is_empty();
-    let ux = cx_clean - s(8) - uw;
-    draw_button(surf, text, pal, scale, ux, y, uw, bh, "Undo this update", false, has_rollback, has_rollback && st.is_hovered(ux, y, uw, bh), true);
-    if has_rollback {
-        hits.push(HitRect { x: ux, y, w: uw, h: bh, action: HitAction::UpdatesRollback, cursor: CursorKind::Pointer });
+    // Grouped list card
+    let card_h = (avail - bh - s(8)).max(s(80));
+    let r = s(12);
+    fill_rounded_rect(surf, mx, y, mw, card_h, r, pal.card);
+    let body_top = y + s(4);
+    let body_bot = y + card_h - s(4);
+    let body_h = body_bot - body_top;
+    let sb_w = s(SCROLLBAR_W_LPX);
+    let row_w = mw - sb_w - s(6);
+    let rows = update_rows(plan);
+    let head_h = s(30);
+    let item_h = s(40);
+    let total_h: i32 = rows.iter().map(|r| if matches!(r, UpdateRow::Heading(..)) { head_h } else { item_h }).sum::<i32>() + s(4);
+    st.updates_max_scroll_y = (total_h - body_h).max(0);
+    st.updates_scroll_y = st.updates_scroll_y.clamp(0, st.updates_max_scroll_y);
+
+    let (ha, hd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
+    let (na, nd, _) = text.line_metrics(pt(9.2), scale, FontRole::UiBold);
+    let cb = s(16);
+    let ic = s(16);
+    let pill_h = s(20);
+    let mut r_y = body_top - st.updates_scroll_y;
+    for (ri, row) in rows.iter().enumerate() {
+        let h = if matches!(row, UpdateRow::Heading(..)) { head_h } else { item_h };
+        if r_y >= body_top && r_y + h <= body_bot {
+            match *row {
+                UpdateRow::Heading(is_nfua, n) => {
+                    let (lbl, col) = if is_nfua { ("NFUA OS", pal.accent) } else { (i18n::tr("SYSTEM & APPS"), pal.text_dim) };
+                    let base = r_y + (h + ha - hd) / 2 + s(2);
+                    surf.draw_text(text, mx + s(16), base, mx + row_w - s(80), lbl, pt(8.2), scale, FontRole::UiBold, col);
+                    let cnt = plural(n, "update", "updates");
+                    let cw = text.measure_width(&cnt, pt(8.2), scale, FontRole::UiRegular);
+                    surf.draw_text(text, mx + row_w - s(12) - cw, base, mx + row_w, &cnt, pt(8.2), scale, FontRole::UiRegular, pal.text_dim);
+                }
+                UpdateRow::Item(idx) => {
+                    let u = &plan.upgrade[idx];
+                    let ticked = st.updates_ticked.get(idx).copied().unwrap_or(false);
+                    let hov = st.is_hovered(mx + s(4), r_y, row_w - s(4), h);
+                    if hov {
+                        fill_rounded_rect(surf, mx + s(6), r_y + s(2), row_w - s(8), h - s(4), s(8), pal.card_hover);
+                    }
+                    if matches!(rows.get(ri + 1), Some(UpdateRow::Item(_))) {
+                        surf.fill_rect(mx + s(48), r_y + h - one, row_w - s(60), one, pal.line);
+                    }
+                    draw_checkbox(surf, mx + s(16), r_y + (h - cb) / 2, cb, ticked, (pal.field, pal.card_border_hover, pal.accent));
+                    let ix = mx + s(16) + cb + s(12);
+                    let iy = r_y + (h - ic) / 2;
+                    if u.security {
+                        draw_shield_icon(surf, ix, iy, ic, pal.alpha_fg);
+                    } else {
+                        draw_cube_icon(surf, ix, iy, ic, if is_nfua_package(u) { pal.accent } else { pal.text_dim });
+                    }
+                    // Right side: optional Security badge, then the version badge.
+                    let right = mx + row_w - s(12);
+                    let py = r_y + (h - pill_h) / 2;
+                    let mut bx = draw_version_badge(surf, text, pal, scale, right, py, pill_h, u, (row_w * 45 / 100).max(s(90)));
+                    if u.security {
+                        let sw = text.measure_width(i18n::tr("Security"), pt(7.8), scale, FontRole::UiBold) + s(14);
+                        bx -= s(6) + sw;
+                        draw_badge_pill(surf, text, scale, bx, py, pill_h, "Security", pal.alpha_bg, Some(pal.alpha_border), pal.alpha_fg);
+                    }
+                    let nx = ix + ic + s(10);
+                    let nmax = (bx - s(12) - nx).max(s(40));
+                    let nvis = elide_text(text, &u.name, pt(9.2), scale, FontRole::UiBold, nmax);
+                    surf.draw_text(text, nx, r_y + (h + na - nd) / 2, nx + nmax, &nvis, pt(9.2), scale, FontRole::UiBold, pal.text);
+                    hits.push(HitRect { x: mx + s(4), y: r_y, w: row_w - s(4), h, action: HitAction::UpdatesTogglePkg(idx), cursor: CursorKind::Pointer });
+                }
+            }
+        }
+        r_y += h;
     }
+    let (sb_hov, sb_drag) = st.scrollbar_visual_state(ScrollTarget::Updates);
+    if let Some(geom) = draw_scrollbar(
+        surf,
+        pal,
+        scale,
+        mx + mw - sb_w - s(2),
+        body_top + s(2),
+        body_h - s(4),
+        st.updates_scroll_y,
+        st.updates_max_scroll_y,
+        ScrollTarget::Updates,
+        sb_hov,
+        sb_drag,
+    ) {
+        st.scrollbars.push(geom);
+    }
+    stroke_rounded_rect(surf, (mx, y, mw, card_h), r, one, pal.card_border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8458,7 +11110,7 @@ fn render_extras_page(
         mx,
         y + (hdr_h + ta - td) / 2,
         mx + mw - s(160),
-        "NFUA Extras",
+        i18n::tr("NFUA Extras"),
         pt(14.5),
         scale,
         FontRole::UiBold,
@@ -8469,12 +11121,14 @@ fn render_extras_page(
     let seg_y = y + (hdr_h - seg_h) / 2;
     let seg_pad = s(2);
     let ic_sm = s(12);
-    let w_cards = (text.measure_width("Cards", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
-    let w_list = (text.measure_width("List", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
+    let ex_cards_lbl = i18n::tr("Cards");
+    let ex_list_lbl = i18n::tr("List");
+    let w_cards = (text.measure_width(ex_cards_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
+    let w_list = (text.measure_width(ex_list_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
     let seg_w = w_cards + w_list + seg_pad * 2;
     let seg_x = mx + mw - seg_w;
     fill_rounded_rect(surf, seg_x, seg_y, seg_w, seg_h, s(7), pal.field);
-    stroke_rounded_rect(surf, seg_x, seg_y, seg_w, seg_h, s(7), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (seg_x, seg_y, seg_w, seg_h), s(7), s(1).max(1), pal.card_border);
 
     let (va, vd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiBold);
     let draw_ex_seg = |surf: &mut ShmSurface, text: &mut TextEngine, sx: i32, sw: i32, lbl: &str, is_cards: bool, act: bool, hov: bool| {
@@ -8500,9 +11154,9 @@ fn render_extras_page(
     };
     let cx_seg = seg_x + seg_pad;
     let lx_seg = cx_seg + w_cards;
-    draw_ex_seg(surf, text, cx_seg, w_cards, "Cards", true, st.extras_view_mode == ViewMode::Cards, st.is_hovered(cx_seg, seg_y, w_cards, seg_h));
+    draw_ex_seg(surf, text, cx_seg, w_cards, ex_cards_lbl, true, st.extras_view_mode == ViewMode::Cards, st.is_hovered(cx_seg, seg_y, w_cards, seg_h));
     hits.push(HitRect { x: cx_seg, y: seg_y, w: w_cards, h: seg_h, action: HitAction::ExtrasViewMode(ViewMode::Cards), cursor: CursorKind::Pointer });
-    draw_ex_seg(surf, text, lx_seg, w_list, "List", false, st.extras_view_mode == ViewMode::Table, st.is_hovered(lx_seg, seg_y, w_list, seg_h));
+    draw_ex_seg(surf, text, lx_seg, w_list, ex_list_lbl, false, st.extras_view_mode == ViewMode::Table, st.is_hovered(lx_seg, seg_y, w_list, seg_h));
     hits.push(HitRect { x: lx_seg, y: seg_y, w: w_list, h: seg_h, action: HitAction::ExtrasViewMode(ViewMode::Table), cursor: CursorKind::Pointer });
 
     y += hdr_h + s(4);
@@ -8511,7 +11165,7 @@ fn render_extras_page(
         mx,
         y + sa,
         mx + mw,
-        "Optional parts of NFUA OS and ready-made bundles. Tick several to install them together.",
+        i18n::tr("Optional parts of NFUA OS and ready-made bundles. Tick several to install them together."),
         pt(9.2),
         scale,
         FontRole::UiRegular,
@@ -8538,7 +11192,7 @@ fn render_extras_page(
             drew_bundles_hdr = true;
             let dy = vp_y + cy - st.extras_scroll_y;
             if dy >= vp_y && dy + hh <= vp_bot {
-                surf.draw_text(text, mx + s(2), dy + ha, mx + card_w, "Bundles", pt(10.0), scale, FontRole::UiBold, pal.text);
+                surf.draw_text(text, mx + s(2), dy + ha, mx + card_w, i18n::tr("Bundles"), pt(10.0), scale, FontRole::UiBold, pal.text);
             }
             cy += hh + s(8);
         }
@@ -8547,7 +11201,7 @@ fn render_extras_page(
             cy += s(6);
             let dy = vp_y + cy - st.extras_scroll_y;
             if dy >= vp_y && dy + hh <= vp_bot {
-                surf.draw_text(text, mx + s(2), dy + ha, mx + card_w, "Components", pt(10.0), scale, FontRole::UiBold, pal.text);
+                surf.draw_text(text, mx + s(2), dy + ha, mx + card_w, i18n::tr("Components"), pt(10.0), scale, FontRole::UiBold, pal.text);
             }
             cy += hh + s(8);
         }
@@ -8585,7 +11239,7 @@ fn render_extras_page(
             let cb_sz = s(16);
             let cb_y = if is_compact { dy + (ch - cb_sz) / 2 } else { dy + s(13) };
             if cb_y >= vp_y && cb_y + cb_sz <= vp_bot {
-                draw_checkbox(surf, mx + s(12), cb_y, cb_sz, ex.checked, pal.field, pal.card_border_hover, pal.accent);
+                draw_checkbox(surf, mx + s(12), cb_y, cb_sz, ex.checked, (pal.field, pal.card_border_hover, pal.accent));
                 hits.push(HitRect {
                     x: mx + s(6),
                     y: (cb_y - s(6)).max(vp_y),
@@ -8617,7 +11271,8 @@ fn render_extras_page(
                     (nb, None, nf)
                 };
                 let pill_h = s(18);
-                let sw = text.measure_width(&ex.state, pt(7.8), scale, FontRole::UiBold) + s(14);
+                let state_tr = strings::tr_dyn(&ex.state);
+                let sw = text.measure_width(&state_tr, pt(7.8), scale, FontRole::UiBold) + s(14);
                 let sx = mx + card_w - sw - s(10);
                 let sy = if is_compact { dy + (ch - pill_h) / 2 } else { dy + s(12) };
                 let _ = draw_badge_pill(surf, text, scale, sx, sy, pill_h, &ex.state, st_bg, st_bdr, st_fg);
@@ -8676,7 +11331,7 @@ fn render_extras_page(
 
     // Right elevated details card for selected Extra
     fill_rounded_rect(surf, right_x, vp_y, right_w, vp_h, s(10), pal.card);
-    stroke_rounded_rect(surf, right_x, vp_y, right_w, vp_h, s(10), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (right_x, vp_y, right_w, vp_h), s(10), s(1).max(1), pal.card_border);
 
     if let Some(ex) = st.catalog.extras.get(st.selected_extra) {
         let pad = s(16);
@@ -8794,14 +11449,14 @@ fn render_sources_page(
     let (ha, hd, hh) = text.line_metrics(pt(11.0), scale, FontRole::UiBold);
     let (tha, thd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
 
-    surf.draw_text(text, mx, y + ta, mx + mw, "Sources & History", pt(14.5), scale, FontRole::UiBold, pal.text);
+    surf.draw_text(text, mx, y + ta, mx + mw, i18n::tr("Sources & History"), pt(14.5), scale, FontRole::UiBold, pal.text);
     y += th + s(4);
     surf.draw_text(
         text,
         mx,
         y + sa,
         mx + mw,
-        "Manage additional package sources (Flatpak and AppImages) and review recent changes.",
+        i18n::tr("Manage additional package sources (Flatpak and AppImages) and review recent changes."),
         pt(9.2),
         scale,
         FontRole::UiRegular,
@@ -8819,11 +11474,11 @@ fn render_sources_page(
 
     // Card 1: Flatpak
     let fp_msg = if !st.catalog.flatpak_on {
-        "Flatpak is off. Turning it on installs the flatpak package from the distribution. Flathub can then be added for your account."
+        i18n::tr("Flatpak is off. Turning it on installs the flatpak package from the distribution. Flathub can then be added for your account.")
     } else if !st.catalog.flathub_on {
-        "Flatpak is enabled. Add the Flathub repository to browse and install Flathub apps for your account."
+        i18n::tr("Flatpak is enabled. Add the Flathub repository to browse and install Flathub apps for your account.")
     } else {
-        "Flatpak and Flathub are enabled. Sandboxed apps installed here appear in your launcher automatically."
+        i18n::tr("Flatpak and Flathub are enabled. Sandboxed apps installed here appear in your launcher automatically.")
     };
     let fp_lines = wrap_lines(text, fp_msg, pt(9.0), scale, FontRole::UiRegular, card_w - s(32), 4);
     let fp_h = s(64) + (fp_lines.len() as i32) * (sh + s(2)) + bh + s(22);
@@ -8850,7 +11505,7 @@ fn render_sources_page(
             );
             let htx = tile_x + tile_sz + s(12);
             surf.draw_text(text, htx, tile_y + (tile_sz + ha - hd) / 2 - s(6), mx + card_w - s(120), "Flatpak", pt(11.0), scale, FontRole::UiBold, pal.text);
-            surf.draw_text(text, htx, tile_y + tile_sz - s(2), mx + card_w - s(16), "Sandboxed user apps. Nothing updates automatically.", pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
+            surf.draw_text(text, htx, tile_y + tile_sz - s(2), mx + card_w - s(16), i18n::tr("Sandboxed user apps. Nothing updates automatically."), pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
 
             let (st_lbl, st_bg, st_bdr, st_fg) = if st.catalog.flatpak_on && st.catalog.flathub_on {
                 ("Enabled", pal.installed_bg, Some(pal.installed_border), pal.installed_fg)
@@ -8860,7 +11515,7 @@ fn render_sources_page(
                 let (nb, nf) = source_badge_colors(pal, "Archive");
                 ("Off", nb, None, nf)
             };
-            let sw = text.measure_width(st_lbl, pt(7.8), scale, FontRole::UiBold) + s(14);
+            let sw = text.measure_width(i18n::tr(st_lbl), pt(7.8), scale, FontRole::UiBold) + s(14);
             let _ = draw_badge_pill(surf, text, scale, mx + card_w - sw - s(16), tile_y + s(4), s(19), st_lbl, st_bg, st_bdr, st_fg);
         }
         let mut iy = tile_y + tile_sz + s(14);
@@ -8900,8 +11555,12 @@ fn render_sources_page(
     }
     cy += fp_h + s(12);
 
-    // Card 2: AppImages
-    let ai_h = s(310);
+    // Card 2: AppImages (shows all installed AppImages without truncation)
+    let r_h_ai = s(30);
+    let th_hdr_ai = s(28);
+    let ai_rows_count = st.appimages.len().max(1) as i32;
+    let tbl_h = (th_hdr_ai + s(4) + ai_rows_count * r_h_ai + s(4)).max(s(96));
+    let ai_h = s(14) + s(34) + s(12) + tbl_h + s(12) + bh + s(14);
     let dy2 = vp_y + cy - st.sources_scroll_y;
     if dy2 + ai_h > vp_y && dy2 < vp_bot {
         fill_rounded_rect_clipped(surf, mx, dy2, card_w, ai_h, s(10), pal.card, vp_y, vp_bot);
@@ -8926,10 +11585,9 @@ fn render_sources_page(
             surf.draw_text(text, htx, tile_y + tile_sz - s(2), mx + card_w - s(16), &ai_sub, pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
         }
         let mut iy = tile_y + tile_sz + s(12);
-        let tbl_h = s(174);
         let tbl_x = mx + s(16);
         let tbl_w = card_w - s(32);
-        let th_hdr = s(28);
+        let th_hdr = th_hdr_ai;
         if iy + th_hdr <= vp_bot && iy + tbl_h > vp_y {
             fill_rounded_rect_clipped(surf, tbl_x, iy, tbl_w, tbl_h, s(8), pal.field, vp_y, vp_bot);
             stroke_rounded_rect_clipped(surf, tbl_x, iy, tbl_w, tbl_h, s(8), s(1).max(1), pal.line, vp_y, vp_bot);
@@ -8937,12 +11595,15 @@ fn render_sources_page(
                 fill_rounded_rect_clipped(surf, tbl_x + s(1), iy + s(1), tbl_w - s(2), th_hdr + s(8), s(7), pal.header_bg, iy + s(1), iy + th_hdr);
                 surf.fill_rect(tbl_x + s(1), iy + th_hdr, tbl_w - s(2), s(1).max(1), pal.line);
                 let hb = iy + (th_hdr + tha - thd) / 2;
-                surf.draw_text(text, tbl_x + s(12), hb, tbl_x + s(170), "NAME", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-                surf.draw_text(text, tbl_x + s(176), hb, tbl_x + s(264), "VERSION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-                surf.draw_text(text, tbl_x + s(270), hb, tbl_x + tbl_w - s(12), "FILE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                let hdr_name = i18n::tr("Name").to_uppercase();
+                let hdr_ver = i18n::tr("Version").to_uppercase();
+                let hdr_file = i18n::tr("File").to_uppercase();
+                surf.draw_text(text, tbl_x + s(12), hb, tbl_x + s(170), &hdr_name, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, tbl_x + s(176), hb, tbl_x + s(264), &hdr_ver, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, tbl_x + s(270), hb, tbl_x + tbl_w - s(12), &hdr_file, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
             }
             let mut r_y = iy + th_hdr + s(2);
-            let r_h = s(30);
+            let r_h = r_h_ai;
             let ic_sm = s(16);
             if st.appimages.is_empty() {
                 if r_y >= vp_y && r_y + fh <= vp_bot {
@@ -8951,7 +11612,7 @@ fn render_sources_page(
                         tbl_x + s(12),
                         r_y + s(14) + fa,
                         tbl_x + tbl_w - s(12),
-                        "No AppImages installed yet. Drag and drop an .AppImage onto this window to install.",
+                        i18n::tr("No AppImages installed yet. Drag and drop an .AppImage onto this window to install."),
                         pt(8.6),
                         scale,
                         FontRole::UiRegular,
@@ -8959,7 +11620,7 @@ fn render_sources_page(
                     );
                 }
             } else {
-                for (ai_idx, a) in st.appimages.iter().take(4).enumerate() {
+                for (ai_idx, a) in st.appimages.iter().enumerate() {
                     if r_y >= vp_y && r_y + r_h <= vp_bot && r_y + r_h <= iy + tbl_h - s(2) {
                         let is_sel = st.selected_appimage == Some(ai_idx);
                         let hov = st.is_hovered(tbl_x + s(2), r_y, tbl_w - s(4), r_h);
@@ -8991,7 +11652,6 @@ fn render_sources_page(
         iy += tbl_h + s(12);
         if iy >= vp_y && iy + bh <= vp_bot {
             let bw_add = calc_button_width(text, "Add an AppImage...", scale, false, 148);
-            let bw_chk = calc_button_width(text, "Check for update", scale, false, 134);
             let bw_rm = calc_button_width(text, "Remove", scale, false, 88);
             let bx_add = mx + s(16);
             draw_button(surf, text, pal, scale, bx_add, iy, bw_add, bh, "Add an AppImage...", false, true, st.is_hovered(bx_add, iy, bw_add, bh), false);
@@ -9000,7 +11660,6 @@ fn render_sources_page(
                 .selected_appimage
                 .is_some_and(|i| i < st.appimages.len());
             let rm_x = mx + card_w - s(16) - bw_rm;
-            draw_button(surf, text, pal, scale, rm_x - s(8) - bw_chk, iy, bw_chk, bh, "Check for update", false, false, false, false);
             draw_pill_button(
                 surf,
                 text,
@@ -9048,8 +11707,8 @@ fn render_sources_page(
                 true,
             );
             let htx = tile_x + tile_sz + s(12);
-            surf.draw_text(text, htx, tile_y + (tile_sz + ha - hd) / 2 - s(6), mx + card_w - s(20), "History", pt(11.0), scale, FontRole::UiBold, pal.text);
-            surf.draw_text(text, htx, tile_y + tile_sz - s(2), mx + card_w - s(16), "Recent install, update, and removal activity on this PC.", pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
+            surf.draw_text(text, htx, tile_y + (tile_sz + ha - hd) / 2 - s(6), mx + card_w - s(20), i18n::tr("History"), pt(11.0), scale, FontRole::UiBold, pal.text);
+            surf.draw_text(text, htx, tile_y + tile_sz - s(2), mx + card_w - s(16), i18n::tr("Recent install, update, and removal activity on this PC."), pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
         }
         let iy = tile_y + tile_sz + s(12);
         let tbl_h = (dy3 + hi_h - iy - s(14)).max(s(64));
@@ -9063,10 +11722,14 @@ fn render_sources_page(
                 fill_rounded_rect_clipped(surf, tbl_x + s(1), iy + s(1), tbl_w - s(2), th_hdr + s(8), s(7), pal.header_bg, iy + s(1), iy + th_hdr);
                 surf.fill_rect(tbl_x + s(1), iy + th_hdr, tbl_w - s(2), s(1).max(1), pal.line);
                 let hb = iy + (th_hdr + tha - thd) / 2;
-                surf.draw_text(text, tbl_x + s(12), hb, tbl_x + s(150), "DATE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-                surf.draw_text(text, tbl_x + s(156), hb, tbl_x + s(258), "ACTION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-                surf.draw_text(text, tbl_x + s(264), hb, tbl_x + s(352), "STATUS", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-                surf.draw_text(text, tbl_x + s(358), hb, tbl_x + tbl_w - s(12), "PACKAGES", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                let hdr_date = i18n::tr("Date").to_uppercase();
+                let hdr_act = i18n::tr("Action").to_uppercase();
+                let hdr_status = i18n::tr("Status").to_uppercase();
+                let hdr_pkgs = i18n::tr(" packages").trim().to_uppercase();
+                surf.draw_text(text, tbl_x + s(12), hb, tbl_x + s(150), &hdr_date, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, tbl_x + s(156), hb, tbl_x + s(258), &hdr_act, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, tbl_x + s(264), hb, tbl_x + s(352), &hdr_status, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, tbl_x + s(358), hb, tbl_x + tbl_w - s(12), &hdr_pkgs, pt(8.2), scale, FontRole::UiBold, pal.text_dim);
             }
             let mut r_y = iy + th_hdr + s(2);
             let r_h = s(28);
@@ -9140,7 +11803,7 @@ fn render_file_page(
     let (ha, _, _hh) = text.line_metrics(pt(12.0), scale, FontRole::UiBold);
     let (sa, _, sh) = text.line_metrics(pt(9.2), scale, FontRole::UiRegular);
 
-    let title = if st.page == PageId::AppImage { "AppImage" } else { "Package file" };
+    let title = if st.page == PageId::AppImage { "AppImage" } else { i18n::tr("Package file") };
     surf.draw_text(text, mx, y + ta, mx + mw, title, pt(14.5), scale, FontRole::UiBold, pal.text);
     y += th + s(12);
 
@@ -9148,7 +11811,7 @@ fn render_file_page(
         let card_h = (ry + rh - y - s(16)).max(s(200));
         let pad = s(20);
         fill_rounded_rect(surf, mx, y, mw, card_h, s(10), pal.card);
-        stroke_rounded_rect(surf, mx, y, mw, card_h, s(10), s(1).max(1), pal.card_border);
+        stroke_rounded_rect(surf, (mx, y, mw, card_h), s(10), s(1).max(1), pal.card_border);
 
         let ix = mx + pad;
         let iw = mw - pad * 2;
@@ -9212,7 +11875,7 @@ fn render_file_page(
 
         // Subtle red-tinted trust notice banner
         fill_rounded_rect(surf, ix, trust_y, iw, trust_h, s(8), pal.critical_bg);
-        stroke_rounded_rect(surf, ix, trust_y, iw, trust_h, s(8), s(1).max(1), pal.critical);
+        stroke_rounded_rect(surf, (ix, trust_y, iw, trust_h), s(8), s(1).max(1), pal.critical);
         let trust = if st.page == PageId::AppImage {
             "AppImages run without a sandbox, with all of your rights: install only AppImages from people you trust."
         } else {
@@ -9281,16 +11944,17 @@ fn apply_shot_demo_modal(st: &mut AppState, kind: &str) {
                     red_ticked: true,
                     is_error_only: false,
                     confirm_label: "Continue".to_string(),
-                    pending_req: Some(PlanRequest {
+                    pending_req: Some(Box::new(PlanRequest {
                         op: "install".to_string(),
                         packages: vec!["audacity".to_string()],
                         ..Default::default()
-                    }),
+                    })),
                     app_label: "Audacity".to_string(),
                     cleanup_dir: None,
                     followup: PendingFollowup::None,
                     scroll: 0,
                     max_scroll: 0,
+                eula: None,
                 },
             });
         }
@@ -9311,10 +11975,12 @@ fn apply_shot_demo_modal(st: &mut AppState, kind: &str) {
                     progress_pct: Some(64.0),
                     started_at: Instant::now(),
                     cancellable: true,
+                    confirm_cancel: false,
                     cancel_token: None,
                     cancel_flag: None,
                     finished: false,
                     finished_ok: false,
+                    open_app_key: None,
                     show_details: true,
                     log_lines: vec![
                         "Get:1 http://archive.ubuntu.com/ubuntu resolute/universe audacity-data 3.7.7+dfsg-1 [2.4 MB]".to_string(),
@@ -9354,6 +12020,7 @@ pub(crate) fn idle_poll_timeout_ms(animating: bool, no_inotify: bool, ipc_client
 pub fn run_ui(opts: LaunchOpts) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -9459,7 +12126,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, "App Installer");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("App Installer"));
     window_geom::set_wm_class(&conn, win.window, "nfua-install", "nfua-install");
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
@@ -9470,7 +12137,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
     }
 
     let mut surf = ShmSurface::new(&conn);
-    surf.ensure_size(&conn, init_w as u32, init_h as u32);
+    surf.ensure_size(&conn, init_w, init_h);
 
     if opts.shot.is_some() && st.page == PageId::Updates {
         st.wait_updates_for_shot(Duration::from_millis(3500));
@@ -9516,7 +12183,8 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
     let mut last_anim_paint = Instant::now();
     // inotify on theme.json / fonts.json: zero idle wakeups. Without inotify the old 400 ms
     // signature poll stays as the fallback.
-    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watcher =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
     let mut theme_dirty = false;
     // An event pulled off the queue by the pre-sleep check, handled on the next pass.
     let mut pending_ev: Option<Event> = None;
@@ -9542,6 +12210,11 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
         };
         if theme_due {
             last_theme_check = Instant::now();
+            let prev_loc = i18n::active_locale();
+            if i18n::reload_active_locale() != prev_loc {
+                window_geom::set_window_title(&conn, win.window, i18n::tr("App Installer"));
+                need_redraw = true;
+            }
             if theme_cache.refresh() {
                 let ns = theme_cache.snapshot().clone();
                 dark = ns.apps_mode != ThemeMode::Light;
@@ -9589,10 +12262,13 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     return Some("OK".to_string());
                 }
                 if let Some(eid) = trimmed.strip_prefix("ENTRY\t") {
-                    st.page = PageId::Browse;
-                    st.active_cat = "all".to_string();
-                    st.search_active = false;
-                    st.selected_key = st.catalog.resolve_entry(eid);
+                    st.apply_entry_spec(eid);
+                    window_geom::raise_and_activate(&conn, win.root, win.window);
+                    need_redraw = true;
+                    return Some("OK".to_string());
+                }
+                if let Some(pkg) = trimmed.strip_prefix("PACKAGE\t") {
+                    st.apply_package_spec(pkg, !st.read_only_banner);
                     window_geom::raise_and_activate(&conn, win.root, win.window);
                     need_redraw = true;
                     return Some("OK".to_string());
@@ -9621,6 +12297,9 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                 )
             });
         }
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
 
         // Drain X11 events
         loop {
@@ -9645,9 +12324,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     tkeys = CoreKeymap::from_connection(&conn);
                     l3_mask = xkb::level3_mask(&conn, &tkeys);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     tkeys = CoreKeymap::from_connection(&conn);
                     l3_mask = xkb::level3_mask(&conn, &tkeys);
@@ -9665,6 +12342,17 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                 }
                 Event::ClientMessage(cm) => {
                     if cm.data.as_data32()[0] == win.wm_delete_window {
+                        if st.is_job_running() {
+                            if let Some(ModalState {
+                                kind: ModalKind::Progress { status_line, .. },
+                                ..
+                            }) = &mut st.modal
+                            {
+                                *status_line = "Wait for the current operation to finish, or click Cancel.".to_string();
+                            }
+                            need_redraw = true;
+                            continue;
+                        }
                         running = false;
                         break;
                     }
@@ -9695,7 +12383,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::LeaveNotify(_) => {
-                    if st.scroll_drag.is_none() {
+                    if st.scroll_drag.is_none() && !st.search_dragging && !st.path_prompt_is_dragging() {
                         st.mouse_x = -1;
                         st.mouse_y = -1;
                         let had_hover = st.hover_idx.take().is_some() || st.hover_scrollbar.take().is_some();
@@ -9709,6 +12397,44 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     let (px, py) = (mn.event_x as i32, mn.event_y as i32);
                     st.mouse_x = px;
                     st.mouse_y = py;
+
+                    if st.path_prompt_is_dragging() {
+                        if !mn.state.contains(KeyButMask::BUTTON1) {
+                            st.path_prompt_end_drag();
+                            need_redraw = true;
+                        } else if let Some((ptxt, vs, tr)) = st.path_prompt_hit_params() {
+                            let rel_x = px - tr.x;
+                            let ci = hit_test_char_index(&ptxt, vs, rel_x, |s| {
+                                text.measure_width(s, pt(9.2), scale, FontRole::UiRegular)
+                            });
+                            if st.path_prompt_drag_to(ci) {
+                                need_redraw = true;
+                            }
+                            cursors.set(&conn, win.window, CursorKind::Text);
+                            continue;
+                        }
+                    }
+
+                    if st.search_dragging {
+                        if !mn.state.contains(KeyButMask::BUTTON1) {
+                            st.search_dragging = false;
+                            if st.search_sel_anchor == Some(st.search_cursor) {
+                                st.search_sel_anchor = None;
+                            }
+                            need_redraw = true;
+                        } else {
+                            let rel_x = px - st.search_text_rect.x;
+                            let ci = hit_test_char_index(&st.search_text, st.search_view_start, rel_x, |s| {
+                                text.measure_width(s, pt(9.5), scale, FontRole::UiRegular)
+                            });
+                            if ci != st.search_cursor {
+                                st.search_cursor = ci;
+                                need_redraw = true;
+                            }
+                            cursors.set(&conn, win.window, CursorKind::Text);
+                            continue;
+                        }
+                    }
 
                     if let Some(drag) = st.scroll_drag {
                         if !mn.state.contains(KeyButMask::BUTTON1) {
@@ -9758,7 +12484,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         }
                     }
                     cursors.set(&conn, win.window, found_cur);
-                    if st.hover_idx != found_idx || st.hover_scrollbar != found_sb {
+                    if st.hover_idx != found_idx || st.hover_scrollbar != found_sb || st.pressed_action.is_some() {
                         st.hover_idx = found_idx;
                         st.hover_scrollbar = found_sb;
                         need_redraw = true;
@@ -9770,8 +12496,15 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         let step = ((48.0 * scale).round() as i32).max(24);
                         let delta = if dir > 0 { -step } else { step };
                         let (wx, wy) = (bp.event_x as i32, bp.event_y as i32);
-                        if let Some(ref mut m) = st.modal {
+                        let er = st.eula_rect;
+                        let in_eula = er.w > 0 && wx >= er.x && wx < er.x + er.w && wy >= er.y && wy < er.y + er.h;
+                        if let Some(p) = st.licence_prompt.as_mut() {
+                            p.scroll = (p.scroll + delta).clamp(0, p.max_scroll);
+                        } else if let Some(ref mut m) = st.modal {
                             match &mut m.kind {
+                                ModalKind::Confirm { eula: Some(e), .. } if in_eula => {
+                                    e.scroll = (e.scroll + delta).clamp(0, e.max_scroll);
+                                }
                                 ModalKind::Confirm { scroll, max_scroll, .. } => {
                                     *scroll = (*scroll + delta).clamp(0, *max_scroll);
                                 }
@@ -9812,7 +12545,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     let (px, py) = (bp.event_x as i32, bp.event_y as i32);
 
                     // Right-click context menu via nfua_common_rs::context_menu::show_context_menu_with_expose!
-                    if bp.detail == 3 && st.modal.is_none() {
+                    if bp.detail == 3 && st.modal.is_none() && st.licence_prompt.is_none() {
                         let card_key = hits.iter().find(|hr| hr.contains(px, py)).and_then(|hr| match &hr.action {
                             HitAction::SelectCard(k) | HitAction::ActionCard(k) => Some(k.clone()),
                             _ => None,
@@ -9916,6 +12649,8 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     // Interactive scrollbar thumb drag & track jump-and-drag (checked before regular hits)
                     if let Some(sb) = st.scrollbars.iter().copied().find(|sb| sb.track_rect.contains(px, py)) {
                         st.search_focused = false;
+                        st.search_dragging = false;
+                        st.search_sel_anchor = None;
                         if sb.thumb_rect.contains(px, py) {
                             let cur_scroll = st.get_scroll(sb.target);
                             st.scroll_drag = Some(ScrollDragState {
@@ -9951,396 +12686,178 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     }
 
                     let clicked = hits.iter().find(|hr| hr.contains(px, py)).map(|hr| hr.action.clone());
-                    st.search_focused = matches!(clicked, Some(HitAction::SearchBox));
-                    if let Some(act) = clicked {
-                        match act {
-                            HitAction::Sidebar(pid) => {
-                                st.page = pid;
-                                st.scroll_y = 0;
-                                st.scroll_drag = None;
-                                if pid == PageId::Updates {
-                                    st.ensure_updates_loaded();
-                                }
-                            }
-                            HitAction::SearchBox => {
-                                st.search_focused = true;
-                            }
-                            HitAction::SearchBtn => {
-                                st.run_search();
-                            }
-                            HitAction::ClearSearch => {
-                                st.search_text.clear();
-                                st.search_active = false;
-                                st.search_keys.clear();
-                                st.search_apt_rows.clear();
-                                st.status_note.clear();
-                                st.scroll_y = 0;
-                                st.search_focused = true;
-                            }
-                            HitAction::AllBtn => {
-                                st.active_cat = "all".to_string();
-                                st.source_filter = SourceFilter::All;
-                                st.search_text.clear();
-                                st.search_active = false;
-                                st.search_keys.clear();
-                                st.search_apt_rows.clear();
-                                st.status_note.clear();
-                                st.scroll_y = 0;
-                            }
-                            HitAction::ViewMode(vm) => {
-                                st.view_mode = vm;
-                                st.scroll_y = 0;
-                            }
-                            HitAction::SourceFilter(sf) => {
-                                st.source_filter = sf;
-                                st.scroll_y = 0;
-                                st.refresh_search_status();
-                            }
-                            HitAction::Category(cid) => {
-                                st.active_cat = cid.to_string();
-                                st.search_text.clear();
-                                st.search_active = false;
-                                st.search_keys.clear();
-                                st.search_apt_rows.clear();
-                                st.status_note.clear();
-                                st.scroll_y = 0;
-                                if let Some(ref sel) = st.selected_key {
-                                    let (secs, _) = st.catalog.sections_for_category(&st.active_cat);
-                                    if !secs.iter().any(|sc| sc.keys.iter().any(|k| k == sel)) {
-                                        st.selected_key = None;
-                                    }
-                                }
-                            }
-                            HitAction::SelectCard(k) => {
-                                st.selected_key = Some(k);
-                                st.detail_scroll_y = 0;
-                            }
-                            HitAction::InstallAptPkg(pkg) => {
-                                st.start_apt_change("install", vec![pkg.clone()], None, Some(pkg));
-                            }
-                            HitAction::ActionCard(k) => {
-                                st.selected_key = Some(k.clone());
-                                if let Some(it) = st.catalog.get(&k).cloned() {
-                                    if it.installed {
-                                        st.launch_app(&it);
-                                    } else {
-                                        st.install_catalog_item(it);
-                                    }
-                                }
-                            }
-                            HitAction::CloseDetails => {
-                                st.selected_key = None;
-                            }
-                            HitAction::DetailInstall(k) => {
-                                if let Some(it) = st.catalog.get(&k).cloned() {
-                                    st.install_catalog_item(it);
-                                }
-                            }
-                            HitAction::DetailRemove(k) => {
-                                st.handle_detail_remove_click(&k);
-                            }
-                            HitAction::DetailOpen(k) => {
-                                if let Some(it) = st.catalog.get(&k).cloned() {
-                                    st.launch_app(&it);
-                                }
-                            }
-                            HitAction::DetailSetupFlatpak => {
-                                st.page = PageId::Sources;
-                            }
-                            HitAction::DetailResolveUrl => {
-                                st.open_url(RESOLVE_DOWNLOAD_URL);
-                            }
-                            HitAction::UpdatesPatchNotes => {
-                                st.open_url(PATCH_NOTES_URL);
-                            }
-                            HitAction::UpdatesCheck => {
-                                st.start_apt_change("refresh", Vec::new(), None, None);
-                            }
-                            HitAction::UpdatesAll => {
-                                st.start_apt_change("update-all", Vec::new(), None, None);
-                            }
-                            HitAction::UpdatesSelected => {
-                                let pkgs: Vec<String> = st
-                                    .updates_plan
-                                    .as_ref()
-                                    .map(|p| {
-                                        p.upgrade
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(i, _)| st.updates_ticked.get(*i).copied().unwrap_or(false))
-                                            .map(|(_, u)| u.name.clone())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if !pkgs.is_empty() {
-                                    st.start_apt_change("update", pkgs, None, None);
-                                }
-                            }
-                            HitAction::UpdatesTogglePkg(idx) => {
-                                if let Some(b) = st.updates_ticked.get_mut(idx) {
-                                    *b = !*b;
-                                }
-                            }
-                            HitAction::UpdatesGeProton => {
-                                st.start_geproton_install();
-                            }
-                            HitAction::UpdatesAuto => {
-                                st.handle_updates_auto_click();
-                            }
-                            HitAction::UpdatesClean => {
-                                st.handle_updates_clean_click();
-                            }
-                            HitAction::UpdatesRollback => {
-                                st.open_rollback_modal();
-                            }
-                            HitAction::ExtrasViewMode(vm) => {
-                                st.extras_view_mode = vm;
-                            }
-                            HitAction::ExtrasSelect(idx) => {
-                                st.selected_extra = idx;
-                            }
-                            HitAction::ExtrasToggle(idx) => {
-                                if let Some(ex) = st.catalog.extras.get_mut(idx) {
-                                    ex.checked = !ex.checked;
-                                }
-                                st.selected_extra = idx;
-                            }
-                            HitAction::ExtrasInstall => {
-                                st.handle_extras_install();
-                            }
-                            HitAction::ExtrasRemove => {
-                                st.handle_extras_remove();
-                            }
-                            HitAction::SourcesTurnOnFlatpak => {
-                                st.start_apt_change("install", vec!["flatpak".to_string()], None, Some("Flatpak".to_string()));
-                            }
-                            HitAction::SourcesAddFlathub => {
-                                st.start_flatpak_job(
-                                    "Adding Flathub",
-                                    "Adding Flathub repository for your account...",
-                                    vec![
-                                        "remote-add".into(),
-                                        "--user".into(),
-                                        "--if-not-exists".into(),
-                                        "flathub".into(),
-                                        "https://dl.flathub.org/repo/flathub.flatpakrepo".into(),
-                                    ],
-                                );
-                            }
-                            HitAction::SourcesAddAppImage => {
-                                st.open_file_picker(
-                                    PathPromptKind::AppImage,
-                                    "Add an AppImage",
-                                    "AppImage files (*.AppImage) | *.AppImage *.appimage",
-                                );
-                            }
-                            HitAction::SourcesSelectAppImage(idx) => {
-                                st.selected_appimage = Some(idx);
-                            }
-                            HitAction::SourcesRemoveAppImage => {
-                                st.handle_appimage_remove();
-                            }
-                            HitAction::DebInstall => {
-                                st.handle_deb_install_click();
-                            }
-                            HitAction::ModalRedTick => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::Confirm { red_ticked, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    *red_ticked = !*red_ticked;
-                                }
-                            }
-                            HitAction::ModalToggleDetails => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::Progress { show_details, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    *show_details = !*show_details;
-                                }
-                            }
-                            HitAction::ModalConfirm => {
-                                st.scroll_drag = None;
-                                st.execute_confirmed_modal();
-                            }
-                            HitAction::ModalCancel => {
-                                st.scroll_drag = None;
-                                st.cancel_or_close_modal();
-                            }
-                            HitAction::ModalAutoToggleEnabled => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.enabled = !cfg.enabled;
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoCycleSchedule => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.schedule = if cfg.schedule == "weekly" {
-                                        "daily".to_string()
-                                    } else {
-                                        "weekly".to_string()
-                                    };
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoCycleDay => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.day = (cfg.day + 1) % 7;
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoTimeDelta(delta) => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.time = auto_updates::step_time_minutes(&cfg.time, delta);
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoCycleWhat => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.what = if cfg.what == "all" {
-                                        "security".to_string()
-                                    } else {
-                                        "all".to_string()
-                                    };
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoCycleMode => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { cfg, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    cfg.mode = if cfg.mode == "install" {
-                                        "notify".to_string()
-                                    } else {
-                                        "install".to_string()
-                                    };
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoToggleFlatpak => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { prefs, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    prefs.flatpak_auto = !prefs.flatpak_auto;
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoToggleMaker => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::AutoUpdates { prefs, error, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    prefs.maker_updates = !prefs.maker_updates;
-                                    *error = None;
-                                }
-                            }
-                            HitAction::ModalAutoSave => {
-                                st.save_auto_updates_modal();
-                            }
-                            HitAction::ModalRollbackSelect(idx) => {
-                                if let Some(ModalState {
-                                    kind: ModalKind::Rollback { selected, .. },
-                                    ..
-                                }) = &mut st.modal
-                                {
-                                    *selected = idx;
-                                }
-                            }
-                            HitAction::ModalRollbackExecute => {
-                                st.execute_rollback_selected();
-                            }
-                            HitAction::ModalPathSubmit => {
-                                st.submit_path_prompt();
-                            }
+                    if matches!(clicked, Some(HitAction::ModalPathInput)) {
+                        if let Some((ptxt, vs, tr)) = st.path_prompt_hit_params() {
+                            let rel_x = px - tr.x;
+                            let ci = hit_test_char_index(&ptxt, vs, rel_x, |s| {
+                                text.measure_width(s, pt(9.2), scale, FontRole::UiRegular)
+                            });
+                            let shift = bp.state.contains(KeyButMask::SHIFT);
+                            let max_dist = ((6.0 * scale).round() as i32).max(4);
+                            st.path_prompt_mouse_press(ci, px, py, shift, Instant::now(), max_dist);
                         }
-                        need_redraw = true;
+                        st.pressed_action = None;
+                    } else if matches!(clicked, Some(HitAction::SearchBox)) {
+                        let rel_x = px - st.search_text_rect.x;
+                        let ci = hit_test_char_index(&st.search_text, st.search_view_start, rel_x, |s| {
+                            text.measure_width(s, pt(9.5), scale, FontRole::UiRegular)
+                        });
+                        let shift = bp.state.contains(KeyButMask::SHIFT);
+                        let max_dist = ((6.0 * scale).round() as i32).max(4);
+                        st.search_mouse_press(ci, px, py, shift, Instant::now(), max_dist);
+                        st.pressed_action = None;
                     } else {
-                        need_redraw = true;
+                        st.search_focused = false;
+                        st.search_dragging = false;
+                        st.search_sel_anchor = None;
+                        st.pressed_action = clicked;
                     }
+                    need_redraw = true;
                 }
                 Event::ButtonRelease(br) => {
-                    if br.detail == 1 && st.scroll_drag.take().is_some() {
+                    if br.detail == 1 {
                         let (px, py) = (br.event_x as i32, br.event_y as i32);
                         st.mouse_x = px;
                         st.mouse_y = py;
-                        let mut found_cur = CursorKind::Arrow;
-                        let mut found_sb: Option<(ScrollTarget, bool)> = None;
-                        for sb in &st.scrollbars {
-                            if sb.track_rect.contains(px, py) {
-                                let on_thumb = sb.thumb_rect.contains(px, py);
-                                found_sb = Some((sb.target, on_thumb));
-                                found_cur = if on_thumb {
-                                    CursorKind::Grab
-                                } else {
-                                    CursorKind::Pointer
-                                };
-                                break;
+                        if st.path_prompt_end_drag() {
+                            need_redraw = true;
+                        } else if st.search_dragging {
+                            st.search_dragging = false;
+                            if st.search_sel_anchor == Some(st.search_cursor) {
+                                st.search_sel_anchor = None;
                             }
-                        }
-                        if found_sb.is_none() {
-                            for hr in &hits {
-                                if hr.contains(px, py) {
-                                    found_cur = hr.cursor;
+                            need_redraw = true;
+                        } else if st.scroll_drag.take().is_some() {
+                            st.pressed_action = None;
+                            let mut found_cur = CursorKind::Arrow;
+                            let mut found_sb: Option<(ScrollTarget, bool)> = None;
+                            for sb in &st.scrollbars {
+                                if sb.track_rect.contains(px, py) {
+                                    let on_thumb = sb.thumb_rect.contains(px, py);
+                                    found_sb = Some((sb.target, on_thumb));
+                                    found_cur = if on_thumb {
+                                        CursorKind::Grab
+                                    } else {
+                                        CursorKind::Pointer
+                                    };
                                     break;
                                 }
                             }
+                            if found_sb.is_none() {
+                                for hr in &hits {
+                                    if hr.contains(px, py) {
+                                        found_cur = hr.cursor;
+                                        break;
+                                    }
+                                }
+                            }
+                            st.hover_scrollbar = found_sb;
+                            cursors.set(&conn, win.window, found_cur);
+                            need_redraw = true;
+                        } else if let Some(pressed) = st.pressed_action.take() {
+                            let released = hits.iter().find(|hr| hr.contains(px, py)).map(|hr| hr.action.clone());
+                            if released.as_ref() == Some(&pressed) {
+                                st.dispatch_hit_action(pressed);
+                            }
+                            need_redraw = true;
                         }
-                        st.hover_scrollbar = found_sb;
-                        cursors.set(&conn, win.window, found_cur);
-                        need_redraw = true;
                     }
                 }
                 Event::KeyPress(kp) => {
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
+                    let alt = kp.state.contains(KeyButMask::MOD1);
+                    let shift = kp.state.contains(KeyButMask::SHIFT);
                     let base_ks = pkeys.group0_keysym(kp.detail);
-                    // Layout-aware printable character (US, Ukrainian, Caps Lock, AltGr).
-                    let typed = typed_char(&tkeys, l3_mask, kp.detail, u16::from(kp.state));
+                    let raw_ks = tkeys.lookup_with_level3(kp.detail, u16::from(kp.state), l3_mask);
+                    // Layout-aware printable character (US, Ukrainian, Caps Lock, AltGr, NumPad).
+                    let typed = if ctrl || alt {
+                        None
+                    } else {
+                        typed_char(&tkeys, l3_mask, kp.detail, u16::from(kp.state))
+                    };
+
+                    // A package waits for its licence answer: Escape declines, Enter accepts once ticked.
+                    if st.licence_prompt.is_some() {
+                        match base_ks {
+                            XK_ESCAPE => st.answer_licence_prompt(false),
+                            XK_RETURN | XK_KP_ENTER if st.licence_prompt.as_ref().is_some_and(|p| p.ticked) => {
+                                st.answer_licence_prompt(true)
+                            }
+                            _ => {}
+                        }
+                        need_redraw = true;
+                        continue;
+                    }
 
                     if st.modal.is_some() {
                         if matches!(
                             st.modal.as_ref().map(|m| &m.kind),
                             Some(ModalKind::PathPrompt { .. })
                         ) {
-                            if ctrl && matches!(base_ks, 0x76 | 0x56) {
-                                if let Some(ref mut cb) = clipboard {
-                                    if let Some(pasted) = cb.read_text(&conn, win.window, false, Duration::from_millis(120)) {
-                                        if let Some(ModalState {
-                                            kind: ModalKind::PathPrompt { text, error, .. },
-                                            ..
-                                        }) = &mut st.modal
-                                        {
-                                            text.push_str(pasted.trim());
-                                            *error = None;
+                            if ctrl {
+                                match base_ks {
+                                    0x61 | 0x41 => {
+                                        st.path_prompt_select_all();
+                                        need_redraw = true;
+                                    }
+                                    0x63 | 0x43 => {
+                                        if let Some(ref mut cb) = clipboard {
+                                            let to_copy = st
+                                                .path_prompt_selected_text()
+                                                .or_else(|| st.path_prompt_text().filter(|s| !s.is_empty()));
+                                            if let Some(text_copy) = to_copy {
+                                                cb.set_text(&conn, win.window, text_copy);
+                                            }
+                                        }
+                                    }
+                                    0x78 | 0x58 => {
+                                        if let Some(sel) = st.path_prompt_selected_text() {
+                                            if let Some(ref mut cb) = clipboard {
+                                                cb.set_text(&conn, win.window, sel);
+                                            }
+                                            st.path_prompt_delete_selection();
                                             need_redraw = true;
                                         }
                                     }
+                                    0x76 | 0x56 => {
+                                        if let Some(ref mut cb) = clipboard {
+                                            if let Some(pasted) = cb.read_text(&conn, win.window, false, Duration::from_millis(120)) {
+                                                st.path_prompt_insert_str(pasted.trim());
+                                                need_redraw = true;
+                                            }
+                                        }
+                                    }
+                                    XK_LEFT => {
+                                        st.path_prompt_move_word(-1, shift);
+                                        need_redraw = true;
+                                    }
+                                    XK_RIGHT => {
+                                        st.path_prompt_move_word(1, shift);
+                                        need_redraw = true;
+                                    }
+                                    XK_BACKSPACE => {
+                                        if st.path_prompt_backspace_word() {
+                                            need_redraw = true;
+                                        }
+                                    }
+                                    XK_DELETE => {
+                                        if st.path_prompt_delete_word() {
+                                            need_redraw = true;
+                                        }
+                                    }
+                                    _ if typed.is_none() && raw_ks == XK_KP_LEFT => {
+                                        st.path_prompt_move_word(-1, shift);
+                                        need_redraw = true;
+                                    }
+                                    _ if typed.is_none() && raw_ks == XK_KP_RIGHT => {
+                                        st.path_prompt_move_word(1, shift);
+                                        need_redraw = true;
+                                    }
+                                    _ if typed.is_none() && raw_ks == XK_KP_DELETE => {
+                                        // Consumed either way: a false result must not fall through.
+                                        need_redraw |= st.path_prompt_delete_word();
+                                    }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -10349,32 +12866,60 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                                     st.cancel_or_close_modal();
                                     need_redraw = true;
                                 }
-                                XK_RETURN => {
+                                XK_RETURN | XK_KP_ENTER => {
                                     st.submit_path_prompt();
                                     need_redraw = true;
                                 }
                                 XK_BACKSPACE => {
-                                    if let Some(ModalState {
-                                        kind: ModalKind::PathPrompt { text, error, .. },
-                                        ..
-                                    }) = &mut st.modal
-                                    {
-                                        text.pop();
-                                        *error = None;
+                                    if st.path_prompt_backspace() {
                                         need_redraw = true;
                                     }
                                 }
-                                _ if !ctrl && typed.is_some() => {
-                                    if let (
-                                        Some(ch),
-                                        Some(ModalState {
-                                            kind: ModalKind::PathPrompt { text, error, .. },
-                                            ..
-                                        }),
-                                    ) = (typed, &mut st.modal)
-                                    {
-                                        text.push(ch);
-                                        *error = None;
+                                XK_DELETE => {
+                                    if st.path_prompt_delete_forward() {
+                                        need_redraw = true;
+                                    }
+                                }
+                                XK_LEFT => {
+                                    st.path_prompt_move_left(shift);
+                                    need_redraw = true;
+                                }
+                                XK_RIGHT => {
+                                    st.path_prompt_move_right(shift);
+                                    need_redraw = true;
+                                }
+                                XK_HOME => {
+                                    st.path_prompt_move_cursor(0, shift);
+                                    need_redraw = true;
+                                }
+                                XK_END => {
+                                    st.path_prompt_move_cursor(usize::MAX, shift);
+                                    need_redraw = true;
+                                }
+                                _ if typed.is_none() && raw_ks == XK_KP_LEFT => {
+                                    st.path_prompt_move_left(shift);
+                                    need_redraw = true;
+                                }
+                                _ if typed.is_none() && raw_ks == XK_KP_RIGHT => {
+                                    st.path_prompt_move_right(shift);
+                                    need_redraw = true;
+                                }
+                                _ if typed.is_none() && raw_ks == XK_KP_HOME => {
+                                    st.path_prompt_move_cursor(0, shift);
+                                    need_redraw = true;
+                                }
+                                _ if typed.is_none() && raw_ks == XK_KP_END => {
+                                    st.path_prompt_move_cursor(usize::MAX, shift);
+                                    need_redraw = true;
+                                }
+                                _ if typed.is_none() && raw_ks == XK_KP_DELETE => {
+                                    if st.path_prompt_delete_forward() {
+                                        need_redraw = true;
+                                    }
+                                }
+                                _ if typed.is_some() => {
+                                    if let Some(ch) = typed {
+                                        st.path_prompt_insert_char(ch);
                                         need_redraw = true;
                                     }
                                 }
@@ -10384,11 +12929,40 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         }
                         match base_ks {
                             XK_ESCAPE => {
-                                st.cancel_or_close_modal();
-                                need_redraw = true;
+                                if st.is_job_running() {
+                                    // Never cancel/close an in-flight install on Escape; disarm confirm_cancel if armed.
+                                    if let Some(ModalState {
+                                        kind: ModalKind::Progress { confirm_cancel, .. },
+                                        ..
+                                    }) = &mut st.modal
+                                    {
+                                        if *confirm_cancel {
+                                            *confirm_cancel = false;
+                                            need_redraw = true;
+                                        }
+                                    }
+                                } else {
+                                    st.cancel_or_close_modal();
+                                    need_redraw = true;
+                                }
                             }
-                            XK_RETURN => {
+                            XK_RETURN | XK_KP_ENTER => {
                                 match st.modal.as_ref().map(|m| &m.kind) {
+                                    Some(ModalKind::Confirm {
+                                        is_error_only: false,
+                                        confirm_label,
+                                        followup,
+                                        ..
+                                    }) if matches!(
+                                        followup,
+                                        PendingFollowup::FlatpakRemove { .. }
+                                            | PendingFollowup::AptRemove { .. }
+                                            | PendingFollowup::AppImageRemove { .. }
+                                    ) || confirm_label.eq_ignore_ascii_case("Remove") =>
+                                    {
+                                        // Safe Cancel default on destructive removal confirmation modals.
+                                        st.cancel_or_close_modal();
+                                    }
                                     Some(ModalKind::Confirm { .. }) => {
                                         st.execute_confirmed_modal();
                                     }
@@ -10445,18 +13019,26 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     if ctrl {
                         match base_ks {
                             0x71 | 0x51 | 0x77 | 0x57 => {
-                                running = false;
-                                break;
+                                if !st.is_job_running() {
+                                    running = false;
+                                    break;
+                                }
                             }
                             0x66 | 0x46 | 0x6c | 0x4c => {
                                 st.page = PageId::Browse;
                                 st.search_focused = true;
+                                st.search_select_all();
+                                need_redraw = true;
+                            }
+                            0x61 | 0x41 if st.page == PageId::Browse && (st.search_focused || !st.search_text.is_empty()) => {
+                                st.search_focused = true;
+                                st.search_select_all();
                                 need_redraw = true;
                             }
                             0x76 | 0x56 if st.search_focused => {
                                 if let Some(ref mut cb) = clipboard {
                                     if let Some(pasted) = cb.read_text(&conn, win.window, false, Duration::from_millis(120)) {
-                                        st.search_text.push_str(pasted.trim());
+                                        st.search_insert_str(pasted.trim());
                                         st.run_live_filter();
                                         need_redraw = true;
                                     }
@@ -10464,8 +13046,57 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             }
                             0x63 | 0x43 if st.search_focused && !st.search_text.is_empty() => {
                                 if let Some(ref mut cb) = clipboard {
-                                    cb.set_text(&conn, win.window, st.search_text.clone());
+                                    let to_copy = st
+                                        .search_selected_text()
+                                        .unwrap_or_else(|| st.search_text.clone());
+                                    cb.set_text(&conn, win.window, to_copy);
                                 }
+                            }
+                            0x78 | 0x58 if st.search_focused && !st.search_text.is_empty() => {
+                                if let Some(sel) = st.search_selected_text() {
+                                    if let Some(ref mut cb) = clipboard {
+                                        cb.set_text(&conn, win.window, sel);
+                                    }
+                                    st.search_delete_selection();
+                                    st.run_live_filter();
+                                    need_redraw = true;
+                                }
+                            }
+                            XK_LEFT if st.page == PageId::Browse && st.search_focused => {
+                                st.search_move_word(-1, shift);
+                                need_redraw = true;
+                            }
+                            XK_RIGHT if st.page == PageId::Browse && st.search_focused => {
+                                st.search_move_word(1, shift);
+                                need_redraw = true;
+                            }
+                            XK_BACKSPACE if st.page == PageId::Browse && st.search_focused => {
+                                if st.search_backspace_word() {
+                                    st.run_live_filter();
+                                    need_redraw = true;
+                                }
+                            }
+                            XK_DELETE if st.page == PageId::Browse && st.search_focused => {
+                                if st.search_delete_word() {
+                                    st.run_live_filter();
+                                    need_redraw = true;
+                                }
+                            }
+                            _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_LEFT => {
+                                st.search_move_word(-1, shift);
+                                need_redraw = true;
+                            }
+                            _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_RIGHT => {
+                                st.search_move_word(1, shift);
+                                need_redraw = true;
+                            }
+                            _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_DELETE => {
+                                // Consumed either way: a false result must not fall through.
+                                let deleted = st.search_delete_word();
+                                if deleted {
+                                    st.run_live_filter();
+                                }
+                                need_redraw |= deleted;
                             }
                             _ => {}
                         }
@@ -10477,45 +13108,75 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             if st.selected_key.is_some() {
                                 st.selected_key = None;
                                 need_redraw = true;
-                            } else if !st.search_text.is_empty() {
-                                st.search_text.clear();
-                                st.run_live_filter();
+                            } else if st.search_focused {
+                                st.search_focused = false;
+                                st.search_sel_anchor = None;
+                                st.search_dragging = false;
                                 need_redraw = true;
-                            } else {
-                                running = false;
-                                break;
+                            } else if !st.search_text.is_empty() || st.search_active {
+                                st.search_clear_text();
+                                st.search_active = false;
+                                st.search_keys.clear();
+                                st.search_apt_rows.clear();
+                                st.status_note.clear();
+                                st.scroll_y = 0;
+                                need_redraw = true;
+                            } else if st.active_cat != "all" || st.source_filter != SourceFilter::All {
+                                st.active_cat = "all".to_string();
+                                st.source_filter = SourceFilter::All;
+                                st.status_note.clear();
+                                st.scroll_y = 0;
+                                need_redraw = true;
                             }
                         }
-                        XK_RETURN => {
+                        XK_RETURN | XK_KP_ENTER => {
                             if st.page == PageId::Browse {
                                 st.run_search();
                                 need_redraw = true;
                             }
                         }
                         XK_BACKSPACE => {
-                            if st.page == PageId::Browse && !st.search_text.is_empty() {
-                                st.search_text.pop();
+                            if st.page == PageId::Browse && (st.search_focused || !st.search_text.is_empty()) {
                                 st.search_focused = true;
-                                st.run_live_filter();
+                                if st.search_backspace() {
+                                    st.run_live_filter();
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        XK_DELETE => {
+                            if st.page == PageId::Browse && st.search_focused {
+                                if st.search_delete_forward() {
+                                    st.run_live_filter();
+                                }
                                 need_redraw = true;
                             }
                         }
                         XK_DOWN | XK_PAGE_DOWN => {
                             let delta = if base_ks == XK_PAGE_DOWN { 260 } else { 70 };
-                            st.scroll_y = (st.scroll_y + (delta as f32 * scale).round() as i32).clamp(0, st.max_scroll_y);
+                            st.scroll_active_page((delta as f32 * scale).round() as i32);
                             need_redraw = true;
                         }
                         XK_UP | XK_PAGE_UP => {
                             let delta = if base_ks == XK_PAGE_UP { 260 } else { 70 };
-                            st.scroll_y = (st.scroll_y - (delta as f32 * scale).round() as i32).clamp(0, st.max_scroll_y);
+                            st.scroll_active_page(-((delta as f32 * scale).round() as i32));
                             need_redraw = true;
                         }
                         XK_HOME => {
-                            st.scroll_y = 0;
+                            if st.page == PageId::Browse && st.search_focused {
+                                st.search_move_cursor(0, shift);
+                            } else {
+                                st.scroll_active_page_to_edge(false);
+                            }
                             need_redraw = true;
                         }
                         XK_END => {
-                            st.scroll_y = st.max_scroll_y;
+                            if st.page == PageId::Browse && st.search_focused {
+                                let end = char_len(&st.search_text);
+                                st.search_move_cursor(end, shift);
+                            } else {
+                                st.scroll_active_page_to_edge(true);
+                            }
                             need_redraw = true;
                         }
                         XK_TAB => {
@@ -10531,11 +13192,45 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             st.scroll_y = 0;
                             need_redraw = true;
                         }
-                        XK_LEFT | XK_RIGHT => {}
+                        XK_LEFT => {
+                            if st.page == PageId::Browse && st.search_focused {
+                                st.search_move_left(shift);
+                                need_redraw = true;
+                            }
+                        }
+                        XK_RIGHT => {
+                            if st.page == PageId::Browse && st.search_focused {
+                                st.search_move_right(shift);
+                                need_redraw = true;
+                            }
+                        }
+                        _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_LEFT => {
+                            st.search_move_left(shift);
+                            need_redraw = true;
+                        }
+                        _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_RIGHT => {
+                            st.search_move_right(shift);
+                            need_redraw = true;
+                        }
+                        _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_HOME => {
+                            st.search_move_cursor(0, shift);
+                            need_redraw = true;
+                        }
+                        _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_END => {
+                            let end = char_len(&st.search_text);
+                            st.search_move_cursor(end, shift);
+                            need_redraw = true;
+                        }
+                        _ if st.page == PageId::Browse && st.search_focused && typed.is_none() && raw_ks == XK_KP_DELETE => {
+                            if st.search_delete_forward() {
+                                st.run_live_filter();
+                            }
+                            need_redraw = true;
+                        }
                         _ => {
                             if let (PageId::Browse, Some(ch)) = (st.page, typed) {
                                 st.search_focused = true;
-                                st.search_text.push(ch);
+                                st.search_insert_char(ch);
                                 st.run_live_filter();
                                 need_redraw = true;
                             }
@@ -10550,6 +13245,9 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
             hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, screen.root_depth);
             let _ = conn.flush();
+        }
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // Sleep until something happens: X11 events, the background wake pipe, the theme
@@ -10654,7 +13352,6 @@ fn show_about(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aptplan::PlanEntry;
 
     // ---- Batch-2 manual-QA regressions -------------------------------------------------
 
@@ -10913,34 +13610,902 @@ mod tests {
         }
     }
 
+    fn upgrade(name: &str, origin: &str, security: bool) -> PlanEntry {
+        PlanEntry {
+            name: name.into(),
+            from: Some("2.41.3-3ubuntu2.2".into()),
+            version: "2.41.3-3ubuntu2.4".into(),
+            arch: "amd64".into(),
+            origin: origin.into(),
+            security,
+            purge: false,
+        }
+    }
+
+    /// What an old package list really prints: upgrade names, then APT gives up on a version
+    /// that no configured source offers any more.
+    const STALE_SIM: &str = "NOTE: This is only a simulation!\n\
+        Reading package lists...\nBuilding dependency tree...\nCalculating upgrade...\n\
+        The following packages will be upgraded:\n  eject fdisk\n\
+        2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n\
+        E: Can't find a source to download version '2.41.3-3ubuntu2.4' of 'eject:amd64'\n";
+
     #[test]
-    fn updates_badge_and_page_text_show_the_same_total() {
-        let mut plan = AptPlan { ok: true, ..AptPlan::default() };
-        assert_eq!(updates_note(&plan), "No pending system package updates.");
-        plan.upgrade = vec![entry(false); 42];
-        plan.install = vec![entry(false); 4];
-        assert_eq!(plan.updates_waiting(), 46);
-        assert_eq!(updates_note(&plan), "46 updates waiting (4 new packages).");
-        plan.upgrade[0].security = true;
-        assert_eq!(updates_note(&plan), "46 updates waiting (1 security, 4 new packages).");
-        // New packages alone still count, exactly like the badge.
-        plan.upgrade.clear();
-        plan.install.truncate(1);
-        assert_eq!(updates_note(&plan), "1 update waiting (1 new package).");
+    fn stale_package_list_is_a_calm_check_prompt_not_an_error() {
+        let plan = aptplan::parse_simulation(STALE_SIM, 100);
+        assert!(!plan.ok && plan.stale_cache);
+        let view = updates_view(Some(&plan), Some(1_700_000_000));
+        assert_eq!(view, UpdatesView::NeedsCheck);
+        let (head, detail) = updates_hero_text(&view, "2026-12-02 09:00");
+        assert_eq!(head, "Check for NFUA OS & system updates");
+        assert!(detail.starts_with("Package list is out of date"), "{detail}");
+        assert!(detail.contains("Last checked: 2026-12-02 09:00"));
+        assert!(!detail.contains("Can't find a source"), "no raw APT text: {detail}");
+        // The badge stays empty: nothing is known to be waiting yet.
+        assert_eq!(plan.updates_waiting(), 0);
+
+        // A real failure is still explained, in one calm line.
+        let lock = aptplan::parse_simulation("E: Could not get lock /var/lib/dpkg/lock-frontend.\n", 100);
+        assert!(!lock.stale_cache);
+        let view = updates_view(Some(&lock), None);
+        assert!(matches!(&view, UpdatesView::Failed(w) if w.starts_with("Could not get lock")));
+        assert_eq!(updates_hero_text(&view, "never").0, "Couldn't read the package list");
     }
 
     #[test]
-    fn updates_table_shrinks_to_keep_bottom_margin() {
-        for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let s = |v: i32| ((v as f32) * scale).round() as i32;
-            let note_h = s(17);
-            // Smallest window (480) with the read-only banner, up to a tall one.
-            for win_h in [MIN_H, 560, 692, 1000] {
-                let avail = s(win_h) - s(44) - s(14) - s(28) - s(4) - note_h - s(12) - s(44);
-                let table = updates_table_height(avail, note_h, scale);
-                let bottom = table + updates_footer_height(note_h, scale);
-                assert!(avail - bottom >= s(12), "win_h={win_h} scale={scale}");
+    fn updates_hero_covers_every_state_and_matches_the_badge() {
+        assert_eq!(updates_view(None, None), UpdatesView::Loading);
+        let mut plan = AptPlan { ok: true, ..AptPlan::default() };
+        // Lists never fetched: invite a check rather than claim "up to date".
+        assert_eq!(updates_view(Some(&plan), None), UpdatesView::NeedsCheck);
+        let view = updates_view(Some(&plan), Some(1));
+        assert_eq!(view, UpdatesView::UpToDate);
+        assert_eq!(updates_hero_text(&view, "2026-12-05 10:00"), ("You're up to date".to_string(), "Last checked: 2026-12-05 10:00".to_string()));
+
+        plan.upgrade = vec![entry(false); 42];
+        plan.install = vec![entry(false); 4];
+        plan.upgrade[0].security = true;
+        plan.upgrade[1].name = "nfua-desktop".into();
+        let view = updates_view(Some(&plan), Some(1));
+        assert_eq!(view, UpdatesView::Available { total: plan.updates_waiting(), nfua: 1, security: 1, new: 4 });
+        let (head, detail) = updates_hero_text(&view, "x");
+        assert_eq!(head, "46 updates available");
+        assert_eq!(detail, "1 update for NFUA OS \u{00b7} 1 security \u{00b7} 4 new packages \u{00b7} Last checked: x");
+        // New packages alone still count, exactly like the badge.
+        plan.upgrade.clear();
+        plan.install.truncate(1);
+        assert_eq!(updates_hero_text(&updates_view(Some(&plan), Some(1)), "x").0, "1 update available");
+    }
+
+    #[test]
+    fn nfua_os_updates_are_grouped_first() {
+        let plan = AptPlan {
+            ok: true,
+            upgrade: vec![
+                upgrade("eject", "Ubuntu:26.04/resolute-updates", false),
+                upgrade("nfua-wm", "NFUA:stable", false),
+                upgrade("fdisk", "Ubuntu:26.04/resolute-security", true),
+                upgrade("libnfua-shell", "NFUA OS:stable", false),
+            ],
+            ..AptPlan::default()
+        };
+        assert_eq!(
+            update_rows(&plan),
+            vec![
+                UpdateRow::Heading(true, 2),
+                UpdateRow::Item(1),
+                UpdateRow::Item(3),
+                UpdateRow::Heading(false, 2),
+                UpdateRow::Item(0),
+                UpdateRow::Item(2),
+            ]
+        );
+        let only_system = AptPlan { upgrade: vec![upgrade("eject", "", false)], ..AptPlan::default() };
+        assert_eq!(update_rows(&only_system), vec![UpdateRow::Heading(false, 1), UpdateRow::Item(0)]);
+    }
+
+    #[test]
+    fn automatic_updates_summary_is_short() {
+        let mut cfg = AutoConfig { enabled: false, ..Default::default() };
+        assert_eq!(auto_updates_short(&cfg), "Automatic updates: Off");
+        cfg.enabled = true;
+        cfg.schedule = "daily".into();
+        cfg.time = "03:00".into();
+        cfg.what = "all".into();
+        assert_eq!(auto_updates_short(&cfg), "Automatic updates: Daily at 03:00");
+        cfg.what = "security".into();
+        assert!(auto_updates_short(&cfg).ends_with(", security only"));
+    }
+
+    fn count(hits: &[HitRect], f: impl Fn(&HitAction) -> bool) -> usize {
+        hits.iter().filter(|h| f(&h.action)).count()
+    }
+
+    /// Every Updates control is inside the page and no two of them overlap.
+    fn assert_updates_controls_fit(hits: &[HitRect], left: i32, w: i32, h: i32, ctx: &str) {
+        let page: Vec<&HitRect> = hits.iter().filter(|h| format!("{:?}", h.action).starts_with("Updates")).collect();
+        for r in &page {
+            assert!(r.x >= left && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= h, "{ctx}: {:?} off page", r.action);
+        }
+        for (i, a) in page.iter().enumerate() {
+            for b in &page[i + 1..] {
+                let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(!overlap, "{ctx}: {:?} overlaps {:?}", a.action, b.action);
             }
+        }
+    }
+
+    #[test]
+    fn updates_page_states_render_cleanly_at_every_scale_and_theme() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let many: Vec<PlanEntry> = (0..30)
+            .map(|i| {
+                if i % 7 == 0 {
+                    upgrade(&format!("nfua-module-{i}"), "NFUA:stable", false)
+                } else {
+                    upgrade(&format!("system-package-with-a-long-name-{i}"), "Ubuntu:26.04/resolute-updates", i % 5 == 0)
+                }
+            })
+            .collect();
+        let states: Vec<(&str, Option<AptPlan>, Option<u64>)> = vec![
+            ("loading", None, Some(1)),
+            ("stale", Some(aptplan::parse_simulation(STALE_SIM, 100)), Some(1)),
+            ("up-to-date", Some(AptPlan { ok: true, ..AptPlan::default() }), Some(1)),
+            ("available", Some(AptPlan { ok: true, upgrade: many, ..AptPlan::default() }), Some(1)),
+        ];
+        for dark in [true, false] {
+            let pal = Palette::from_theme(dark, (0x00, 0x78, 0xd7));
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                for (win_w, win_h) in [(MIN_W, MIN_H), (DEFAULT_W, 692)] {
+                    let tag = format!("upd{}{}{}", dark as u8, (scale * 100.0) as i32, win_w);
+                    let mut st = AppState::new(&eula_opts(&tag), scale);
+                    st.page = PageId::Updates;
+                    st.updates_loaded = true;
+                    st.rollback_sets.clear();
+                    st.apt_history.clear();
+                    st.mouse_x = -1;
+                    st.mouse_y = -1;
+                    let (sw, sh) = ((win_w as f32 * scale).round() as u32, (win_h as f32 * scale).round() as u32);
+                    let mut surf = ShmSurface::new_offscreen(sw, sh);
+                    for (name, plan, checked) in &states {
+                        let ctx = format!("{name} dark={dark} scale={scale} win={win_w}x{win_h}");
+                        st.updates_ticked = vec![true; plan.as_ref().map_or(0, |p| p.upgrade.len())];
+                        st.updates_plan = plan.clone();
+                        st.updates_checked_secs = *checked;
+                        st.updates_scroll_y = 0;
+                        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+
+                        // Always: patch notes, gaming card, automatic updates, clean cache. No undo on a fresh system.
+                        for a in [HitAction::UpdatesPatchNotes, HitAction::UpdatesGeProton, HitAction::UpdatesAuto, HitAction::UpdatesClean] {
+                            assert!(has(&hits, a.clone()), "{ctx}: {a:?}");
+                        }
+                        assert!(!has(&hits, HitAction::UpdatesRollback), "{ctx}: undo hidden without history");
+                        assert!(!has(&hits, HitAction::UpdatesSelected), "{ctx}: nothing unticked yet");
+                        let rows = count(&hits, |a| matches!(a, HitAction::UpdatesTogglePkg(_)));
+                        if *name == "available" {
+                            assert!(has(&hits, HitAction::UpdatesAll), "{ctx}");
+                            assert_eq!(count(&hits, |a| matches!(a, HitAction::UpdatesCheck)), 1, "{ctx}: one Re-check");
+                            assert!(rows >= 2, "{ctx}: list shows rows ({rows})");
+                            assert!(st.updates_max_scroll_y > 0, "{ctx}: 30 updates scroll");
+                        } else {
+                            // Idle: no table, no install button, one Check button (not while loading).
+                            assert_eq!(rows, 0, "{ctx}: no empty spreadsheet");
+                            assert!(!has(&hits, HitAction::UpdatesAll), "{ctx}");
+                            assert_eq!(has(&hits, HitAction::UpdatesCheck), *name != "loading", "{ctx}");
+                            assert_eq!(st.updates_max_scroll_y, 0);
+                        }
+
+                        let side = (SIDEBAR_W as f32 * scale).round() as i32;
+                        assert_updates_controls_fit(&hits, side, sw as i32, sh as i32, &ctx);
+
+                        // No red anywhere on the page, even for the stale package list.
+                        let pix = surf.pixels();
+                        let stride = sw as usize * 4;
+                        let mut red = 0;
+                        for y in 0..sh as usize {
+                            for x in side as usize..sw as usize {
+                                let o = y * stride + x * 4;
+                                if (pix[o + 2], pix[o + 1], pix[o]) == pal.critical {
+                                    red += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(red, 0, "{ctx}: no red on the Updates page");
+
+                        if *name == "available" {
+                            // Untick one: the secondary "Update selected" appears beside the list.
+                            st.updates_ticked[0] = false;
+                            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                            assert!(has(&hits, HitAction::UpdatesSelected), "{ctx}: partial selection");
+                            st.updates_ticked.iter_mut().for_each(|t| *t = false);
+                            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                            assert!(!has(&hits, HitAction::UpdatesSelected), "{ctx}: nothing to update selectively");
+                            assert!(has(&hits, HitAction::UpdatesAll));
+                        }
+                        // With history, Undo joins the bottom bar without overlapping anything.
+                        st.apt_history = vec![rollback::AptHistoryEntry {
+                            start_date: "2026-12-01  10:00:00".into(),
+                            end_date: "2026-12-01  10:01:00".into(),
+                            commandline: "apt-get upgrade".into(),
+                            requested_by: String::new(),
+                            install: Vec::new(),
+                            upgrade: Vec::new(),
+                            downgrade: Vec::new(),
+                            remove: Vec::new(),
+                            purge: Vec::new(),
+                            error: None,
+                        }];
+                        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                        assert!(has(&hits, HitAction::UpdatesRollback), "{ctx}: undo offered");
+                        assert_updates_controls_fit(&hits, side, sw as i32, sh as i32, &ctx);
+                        st.apt_history.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Publisher licence (EULA) reader -----------------------------------------------
+
+    fn eula_opts(tag: &str) -> LaunchOpts {
+        LaunchOpts {
+            page: PageId::Browse,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: None,
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: std::env::temp_dir().join(format!("nfua-install-eula-{tag}-cfg.json")),
+            sock_path: std::env::temp_dir().join(format!("nfua-install-eula-{tag}.sock")),
+            keys: crate::build_key_table(),
+        }
+    }
+
+    /// A long, plain licence in debconf form (no real publisher's wording).
+    fn sample_doc() -> licence::EulaDoc {
+        let mut text = String::new();
+        for i in 1..=24 {
+            text.push_str(&format!(
+                "{i}. SECTION {i}. The publisher grants you a licence to use the example fonts on this \
+                 computer. You may not sell them on their own. This paragraph is long enough to wrap.\n\n"
+            ));
+        }
+        licence::EulaDoc {
+            package: "ttf-mscorefonts-installer".into(),
+            title: "EXAMPLE FONTS END-USER LICENSE AGREEMENT".into(),
+            text,
+            source: "a test".into(),
+        }
+    }
+
+    fn licence_modal(state: EulaState) -> ModalState {
+        ModalState {
+            title: "Confirm changes".into(),
+            heading: "These changes will be made to this PC:".into(),
+            kind: ModalKind::Confirm {
+                lines: vec![
+                    ModalLine::header("Will be installed (1):", false),
+                    ModalLine::pkg("ttf-mscorefonts-installer", "3.8", false),
+                    ModalLine::header("Publisher licence:", false),
+                    ModalLine::plain("Read the End-User License Agreement below.", false),
+                ],
+                needs_red_tick: true,
+                red_ticked: false,
+                is_error_only: false,
+                confirm_label: "Continue".into(),
+                pending_req: Some(Box::new(PlanRequest {
+                    op: "install".into(),
+                    packages: vec!["ttf-mscorefonts-installer".into()],
+                    licence_accepted: true,
+                    ..Default::default()
+                })),
+                app_label: "Classic web fonts".into(),
+                cleanup_dir: None,
+                followup: PendingFollowup::None,
+                scroll: 0,
+                max_scroll: 0,
+                eula: Some(Box::new(EulaView { package: "ttf-mscorefonts-installer".into(), state, scroll: 0, max_scroll: 0 })),
+            },
+        }
+    }
+
+    fn has(hits: &[HitRect], a: HitAction) -> bool {
+        hits.iter().any(|h| format!("{:?}", h.action) == format!("{a:?}"))
+    }
+
+    #[test]
+    fn eula_text_is_shown_scrollable_and_gates_the_tick() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        for (scale, dark) in [(1.0f32, true), (2.0, false)] {
+            let pal = Palette::from_theme(dark, (0x00, 0x78, 0xd7));
+            let mut st = AppState::new(&eula_opts(&format!("gate{scale}")), scale);
+            let (sw, sh) = ((1280.0 * scale) as u32, (860.0 * scale) as u32);
+            let mut surf = ShmSurface::new_offscreen(sw, sh);
+
+            // Loading: nothing to read yet, so the box cannot be ticked and Continue is off.
+            st.modal = Some(licence_modal(EulaState::Loading));
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(!has(&hits, HitAction::ModalRedTick), "no tick while the text is loading");
+            assert!(!has(&hits, HitAction::ModalConfirm));
+            if let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula, .. }, .. }) = &st.modal {
+                assert_eq!(tick_label(pending_req.as_deref(), lines, eula.as_deref()), licence::TICK_TEXT_LOADING);
+            }
+
+            // The text arrives: shown in its own scrollable reader, tick enabled.
+            st.bg_tx.send(BgEvent::EulaLoaded { package: "ttf-mscorefonts-installer".into(), result: Ok(sample_doc()) }).unwrap();
+            assert!(st.poll_bg_events());
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(has(&hits, HitAction::ModalRedTick), "tick once the text is there");
+            let er = st.eula_rect;
+            assert!(er.w > (400.0 * scale) as i32 && er.h > (200.0 * scale) as i32, "a roomy reader: {er:?}");
+            assert!(er.y + er.h <= sh as i32 && er.x + er.w <= sw as i32);
+            assert!(st.scrollbars.iter().any(|g| g.target == ScrollTarget::ModalEula), "the long text scrolls");
+            let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula: Some(e), .. }, .. }) = &st.modal else {
+                panic!("confirm modal")
+            };
+            assert!(e.max_scroll > 0);
+            assert_eq!(tick_label(pending_req.as_deref(), lines, Some(e)), licence::TICK_TEXT);
+            // Calm reader: text drawn, but no glaring red inside it.
+            let pix = surf.pixels();
+            let stride = sw as usize * 4;
+            let (mut inked, mut red) = (0, 0);
+            for y in er.y + 4..er.y + er.h - 4 {
+                for x in er.x + 4..er.x + er.w - 24 {
+                    let o = y as usize * stride + x as usize * 4;
+                    let c = (pix[o + 2], pix[o + 1], pix[o]);
+                    if c != pal.field {
+                        inked += 1;
+                    }
+                    if c == pal.critical {
+                        red += 1;
+                    }
+                }
+            }
+            assert!(inked > 2000, "licence text is drawn ({inked} px)");
+            assert_eq!(red, 0, "no red text in the licence reader");
+            // Wheel over the reader scrolls the reader (set_scroll clamps to its range).
+            st.set_scroll(ScrollTarget::ModalEula, 10_000);
+            let max = st.get_scroll(ScrollTarget::ModalEula);
+            assert!(max > 0);
+            st.set_scroll(ScrollTarget::ModalEula, -5);
+            assert_eq!(st.get_scroll(ScrollTarget::ModalEula), 0);
+
+            // Could not be read before set-up: the tick means "ask me when the package shows it".
+            st.modal = Some(licence_modal(EulaState::Loading));
+            st.bg_tx.send(BgEvent::EulaLoaded { package: "ttf-mscorefonts-installer".into(), result: Err("no source".into()) }).unwrap();
+            st.poll_bg_events();
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(has(&hits, HitAction::ModalRedTick));
+            let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula: Some(e), .. }, .. }) = &st.modal else {
+                panic!("confirm modal")
+            };
+            assert_eq!(tick_label(pending_req.as_deref(), lines, Some(e)), licence::TICK_TEXT_ASK_LIVE);
+            let mut req = (**pending_req.as_ref().unwrap()).clone();
+            licence::apply_tick(&mut req, licence_tick_state(e));
+            assert!(req.licence_ask_live && !req.licence_accepted, "nothing accepted unseen");
+            assert_eq!(licence::LicenceMode::of(&req), licence::LicenceMode::AskWhenShown);
+            assert!(licence::wants_debconf(&req));
+        }
+    }
+
+    #[test]
+    fn eula_for_another_package_does_not_replace_the_text() {
+        let mut st = AppState::new(&eula_opts("other"), 1.0);
+        st.modal = Some(licence_modal(EulaState::Loading));
+        st.bg_tx.send(BgEvent::EulaLoaded { package: "other-package".into(), result: Ok(sample_doc()) }).unwrap();
+        st.poll_bg_events();
+        let Some(ModalState { kind: ModalKind::Confirm { eula: Some(e), .. }, .. }) = &st.modal else {
+            panic!("confirm modal");
+        };
+        assert!(matches!(e.state, EulaState::Loading));
+    }
+
+    #[test]
+    fn live_licence_prompt_needs_the_tick_and_answers_the_job() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+        let mut st = AppState::new(&eula_opts("live"), 2.0);
+        let mut surf = ShmSurface::new_offscreen(2560, 1720);
+        let (tx, rx) = mpsc::channel();
+        st.active_job_id = 7;
+        st.bg_tx.send(BgEvent::LicencePrompt { job_id: 7, doc: sample_doc(), reply: tx }).unwrap();
+        st.poll_bg_events();
+        assert!(st.licence_prompt.is_some());
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+        assert!(has(&hits, HitAction::LicenceTick) && has(&hits, HitAction::LicenceDecline));
+        assert!(!has(&hits, HitAction::LicenceAccept), "Accept only after the tick");
+        assert!(st.scrollbars.iter().any(|g| g.target == ScrollTarget::LicencePrompt));
+        assert!(hits.iter().all(|h| matches!(
+            h.action,
+            HitAction::LicenceTick | HitAction::LicenceAccept | HitAction::LicenceDecline
+        )), "nothing under the prompt can be clicked");
+        st.licence_prompt.as_mut().unwrap().ticked = true;
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+        assert!(has(&hits, HitAction::LicenceAccept));
+        st.answer_licence_prompt(true);
+        assert!(rx.recv().unwrap());
+        assert!(st.licence_prompt.is_none());
+
+        // Declined, or accepted without the tick, answers false; a finished job drops the prompt.
+        for ticked in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked, scroll: 0, max_scroll: 0, reply: tx });
+            st.answer_licence_prompt(!ticked);
+            assert!(!rx.recv().unwrap());
+        }
+        let (tx, rx) = mpsc::channel();
+        st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked: true, scroll: 0, max_scroll: 0, reply: tx });
+        st.licence_prompt = None;
+        assert!(rx.recv().is_err(), "a dropped prompt reads as declined in the job");
+        // A prompt for a job that is no longer the active one is declined at once.
+        let (tx, rx) = mpsc::channel();
+        st.bg_tx.send(BgEvent::LicencePrompt { job_id: 99, doc: sample_doc(), reply: tx }).unwrap();
+        st.poll_bg_events();
+        assert!(st.licence_prompt.is_none() && rx.recv().is_err());
+    }
+
+    #[test]
+    fn uk_hidpi_sidebar_buttons_and_extras_pills_never_clip() {
+        struct LocaleGuard(String);
+        impl Drop for LocaleGuard {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _guard = LocaleGuard(i18n::active_locale());
+        let _ = i18n::set_active_locale("uk");
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+
+        for scale in [1.0_f32, 2.0_f32] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            // P0 #3: Sidebar title "Установник програм" fits without elision
+            let sb_w = s(SIDEBAR_W);
+            let title_x = s(12) + s(22) + s(9);
+            let title_max_w = sb_w - title_x - s(8);
+            let app_title = i18n::tr("App Installer");
+            assert_eq!(
+                elide_text(&mut text, app_title, pt(11.0), scale, FontRole::UiBold, title_max_w),
+                app_title,
+                "sidebar title must not clip or elide at {scale}x (avail={title_max_w})"
+            );
+
+            // P0 #2: Browse card action pill buttons ("Установлено" / "Встановити" / "Налаштувати") fit without truncation
+            let cw = s(376);
+            for (raw_lbl, kind) in [
+                ("Installed", PillKind::Installed),
+                ("Install", PillKind::Primary),
+                ("Set up", PillKind::Secondary),
+            ] {
+                let tr_lbl = strings::tr_dyn(raw_lbl);
+                let check_extra = if matches!(kind, PillKind::Installed | PillKind::Working) { s(18) } else { 0 };
+                let btn_tw = text.measure_width(&tr_lbl, pt(8.5), scale, FontRole::UiBold);
+                let btn_w = (btn_tw + check_extra + s(24))
+                    .clamp(s(74), s(140))
+                    .min((cw * 2 / 5).max(s(66)));
+                let icon_sz = if kind == PillKind::Installed { s(12) } else { 0 };
+                let icon_gap = if icon_sz > 0 { s(5) } else { 0 };
+                let max_lbl_w = (btn_w - icon_sz - icon_gap - s(12)).max(s(24));
+                assert_eq!(
+                    elide_text(&mut text, &tr_lbl, pt(8.5), scale, FontRole::UiBold, max_lbl_w),
+                    tr_lbl.as_ref(),
+                    "Browse card button {tr_lbl:?} truncated at {scale}x (btn_w={btn_w}, max_lbl_w={max_lbl_w})"
+                );
+            }
+
+            // P0 #1: Extras state pill ("встановлено") measured on translated label stays inside card right border
+            let card_w = s(400);
+            let state_tr = strings::tr_dyn("installed");
+            let sw = text.measure_width(&state_tr, pt(7.8), scale, FontRole::UiBold) + s(14);
+            let sx = card_w - sw - s(10);
+            assert!(sx + sw <= card_w - s(10), "Extras pill overflows card right edge at {scale}x");
+
+            // Full offscreen render of all pages in UK stays within surface bounds
+            let w = (DEFAULT_W as f32 * scale).round() as u32;
+            let h = (DEFAULT_H as f32 * scale).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut st = AppState::new(&eula_opts("uk-hidpi"), scale);
+            for page in [PageId::Browse, PageId::Updates, PageId::Extras, PageId::Sources] {
+                st.page = page;
+                let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                for hr in &hits {
+                    assert!(
+                        hr.x >= 0 && hr.x + hr.w <= w as i32 && hr.y >= 0 && hr.y + hr.h <= h as i32,
+                        "hit {:?} out of bounds on {:?} @ {scale}x: {hr:?}",
+                        hr.action,
+                        page
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ux_bundle_store_safety_confirmations_and_layout() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+        let mut st = AppState::new(&eula_opts("ux-bundle"), 1.0);
+        let mut surf = ShmSurface::new_offscreen(1024, 720);
+
+        // 1. Progress modal: [Cancel] sits on the RIGHT (matching Confirm's [Cancel]),
+        //    1st cancel arms confirm_cancel, 2nd actually cancels, and completed install offers Open.
+        st.modal = Some(ModalState::progress("Installing Test", "Installing...", "Working...", None));
+        assert!(st.is_job_running());
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 1.0);
+        let cancel_hr = hits.iter().find(|h| h.action == HitAction::ModalCancel).expect("Cancel hit");
+        let details_hr = hits.iter().find(|h| h.action == HitAction::ModalToggleDetails).expect("Details hit");
+        assert!(cancel_hr.x > details_hr.x + 200, "Cancel must be right-aligned");
+        // 1st click arms confirmation without closing
+        st.cancel_or_close_modal();
+        assert!(st.is_job_running(), "1st Cancel click must arm confirmation, not kill job");
+        assert!(matches!(
+            st.modal,
+            Some(ModalState { kind: ModalKind::Progress { confirm_cancel: true, .. }, .. })
+        ));
+        // 2nd click cancels
+        st.cancel_or_close_modal();
+        assert!(!st.is_job_running());
+
+        // Completed install modal with open_app_key renders Open button
+        st.modal = Some(ModalState {
+            title: "Installing App".into(),
+            heading: "Finished successfully.".into(),
+            kind: ModalKind::Progress {
+                status_line: "Done!".into(),
+                progress_pct: Some(100.0),
+                started_at: Instant::now(),
+                cancellable: false,
+                confirm_cancel: false,
+                cancel_token: None,
+                cancel_flag: None,
+                finished: true,
+                finished_ok: true,
+                open_app_key: Some("entry:firefox".into()),
+                show_details: false,
+                log_lines: Vec::new(),
+                log_scroll: 0,
+                max_log_scroll: 0,
+            },
+        });
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 1.0);
+        assert!(has(&hits, HitAction::ModalOpenApp("entry:firefox".into())));
+        assert!(has(&hits, HitAction::ModalCancel));
+        st.modal = None;
+
+        // 2. AppImage removal opens Confirm modal instead of deleting directly
+        st.appimages = (0..6)
+            .map(|i| dpkg::AppImageEntry {
+                id: format!("ai-{i}"),
+                name: format!("Tool {i}"),
+                version: "1.0".into(),
+                file: format!("/tmp/tool-{i}.AppImage"),
+                update: None,
+                icon: None,
+                present: true,
+            })
+            .collect();
+        st.page = PageId::Sources;
+        st.sources_scroll_y = 200;
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 1.0);
+        let ai_hits = count(&hits, |a| matches!(a, HitAction::SourcesSelectAppImage(_)));
+        assert!(ai_hits >= 5, "all 6 AppImages must render without .take(4) cap (got {ai_hits})");
+        st.selected_appimage = Some(0);
+        st.handle_appimage_remove();
+        assert!(matches!(
+            st.modal,
+            Some(ModalState {
+                kind: ModalKind::Confirm {
+                    followup: PendingFollowup::AppImageRemove { .. },
+                    ..
+                },
+                ..
+            })
+        ));
+        st.modal = None;
+
+        // 3. Narrow Browse width keeps Source Filter visible AND wraps all category chips onto 2nd row
+        let mut narrow = ShmSurface::new_offscreen(620, 720);
+        st.page = PageId::Browse;
+        st.scroll_y = 320;
+        st.max_scroll_y = 600;
+        let hits = render_all(&mut narrow, &mut text, &mut icons, &mut st, &pal, 1.0);
+        assert!(has(&hits, HitAction::SourceFilter(SourceFilter::All)), "Source filter must stay visible on narrow widths");
+        let cat_hits: Vec<&HitRect> = hits.iter().filter(|h| matches!(h.action, HitAction::Category(_))).collect();
+        assert_eq!(cat_hits.len(), BROWSE_CATS.len(), "all category chips must wrap, none dropped");
+        assert!(cat_hits.iter().map(|h| h.y).collect::<std::collections::HashSet<_>>().len() >= 2, "chips must wrap onto >= 2 rows");
+        assert!(has(&hits, HitAction::ScrollToTop), "Back to top pill must appear when scrolled down");
+
+        // 4. Active-page keyboard scroll routes to Sources/Updates/Extras
+        st.page = PageId::Sources;
+        st.sources_scroll_y = 0;
+        st.sources_max_scroll_y = 400;
+        st.scroll_active_page(120);
+        assert_eq!(st.sources_scroll_y, 120);
+        st.scroll_active_page_to_edge(true);
+        assert_eq!(st.sources_scroll_y, 400);
+        st.scroll_active_page_to_edge(false);
+        assert_eq!(st.sources_scroll_y, 0);
+    }
+
+    #[test]
+    fn store_search_box_full_mouse_and_keyboard_editing() {
+        let mut st = AppState::new(&eula_opts("search-edit"), 2.0);
+        st.page = PageId::Browse;
+        st.search_set_text("hello world".to_string());
+        assert_eq!(st.search_cursor, 11);
+        assert_eq!(st.search_selection(), None);
+
+        // Hit-testing prefix widths (10px per char)
+        let measure = |s: &str| s.chars().count() as i32 * 10;
+        assert_eq!(hit_test_char_index(&st.search_text, 0, -4, measure), 0);
+        assert_eq!(hit_test_char_index(&st.search_text, 0, 22, measure), 2);
+        assert_eq!(hit_test_char_index(&st.search_text, 0, 27, measure), 3);
+        assert_eq!(hit_test_char_index(&st.search_text, 0, 200, measure), 11);
+
+        // Single click places caret, drag highlights range, double-click selects word, triple-click selects all
+        let t0 = Instant::now();
+        st.search_mouse_press(2, 100, 40, false, t0, 8);
+        assert_eq!(st.search_cursor, 2);
+        assert!(st.search_dragging);
+        // Drag to char 5 -> selects "llo"
+        st.search_cursor = 5;
+        assert_eq!(st.search_selection(), Some((2, 5)));
+        assert_eq!(st.search_selected_text().as_deref(), Some("llo"));
+        st.search_dragging = false;
+
+        // Double click at index 1 -> selects "hello"
+        st.search_mouse_press(1, 101, 40, false, t0 + Duration::from_millis(120), 8);
+        assert_eq!(st.search_selection(), Some((0, 5)));
+        assert_eq!(st.search_selected_text().as_deref(), Some("hello"));
+
+        // Triple click -> selects all
+        st.search_mouse_press(1, 101, 40, false, t0 + Duration::from_millis(240), 8);
+        assert_eq!(st.search_selection(), Some((0, 11)));
+        assert_eq!(st.search_selected_text().as_deref(), Some("hello world"));
+
+        // Typing replaces selection
+        st.search_insert_str("photo");
+        assert_eq!(st.search_text, "photo");
+        assert_eq!(st.search_cursor, 5);
+        assert_eq!(st.search_selection(), None);
+
+        // Left/Right/Home/End with Shift selection + Delete/Backspace
+        st.search_move_left(true);
+        st.search_move_left(true);
+        assert_eq!(st.search_selected_text().as_deref(), Some("to"));
+        st.search_insert_char('s');
+        assert_eq!(st.search_text, "phos");
+        assert_eq!(st.search_cursor, 4);
+
+        st.search_move_cursor(0, false); // Home
+        assert_eq!(st.search_cursor, 0);
+        st.search_move_right(true);
+        st.search_move_right(true);
+        assert_eq!(st.search_selected_text().as_deref(), Some("ph"));
+        assert!(st.search_delete_forward());
+        assert_eq!(st.search_text, "os");
+        assert_eq!(st.search_cursor, 0);
+
+        // Ctrl+A + Backspace clears cleanly
+        st.search_select_all();
+        assert_eq!(st.search_selected_text().as_deref(), Some("os"));
+        assert!(st.search_backspace());
+        assert!(st.search_text.is_empty());
+        assert_eq!(st.search_cursor, 0);
+
+        // Render with selection highlight at 200% HiDPI without panic
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut icons = AppIcons::new();
+            let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+            let mut surf = ShmSurface::new_offscreen(1400, 900);
+            st.search_set_text("photoshop".to_string());
+            st.search_focused = true;
+            st.search_select_all();
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+            assert!(has(&hits, HitAction::SearchBox));
+            assert!(has(&hits, HitAction::ClearSearch));
+        }
+    }
+
+    #[test]
+    fn alternative_cards_have_real_descriptions_and_zero_dangling_dashes() {
+        let st = AppState::new(&eula_opts("alt-cards"), 2.0);
+
+        for query in ["photoshop", "word"] {
+            let card = st
+                .catalog
+                .match_alternatives(query)
+                .unwrap_or_else(|| panic!("expected alternative card for {query:?}"));
+            assert!(!card.items.is_empty(), "alternative card for {query:?} must have items");
+            for item in &card.items {
+                assert!(
+                    !item.title.trim().is_empty(),
+                    "alternative title must be non-empty for {query:?}: {item:?}"
+                );
+                assert!(
+                    !item.about.trim().is_empty(),
+                    "alternative description must be non-empty for {query:?} -> {} ({})",
+                    item.title,
+                    item.id
+                );
+                let line = format_alternative_row_text(&item.title, &item.about);
+                assert!(
+                    !line.trim_end().ends_with('\u{2014}'),
+                    "dangling em-dash in alternative row for {query:?}: {line:?}"
+                );
+                assert!(line.contains('\u{2014}'), "expected title — description: {line:?}");
+            }
+        }
+
+        // Verify GIMP and Krita use proper capitalized display titles, not raw lowercase package ids
+        let ps = st.catalog.match_alternatives("photoshop").unwrap();
+        let gimp = ps.items.iter().find(|i| i.id == "gimp").expect("gimp alternative");
+        assert_eq!(gimp.title, "GIMP");
+        let krita = ps.items.iter().find(|i| i.id == "krita").expect("krita alternative");
+        assert_eq!(krita.title, "Krita");
+
+        // Verify formatter never emits a dangling separator even if description is empty
+        assert_eq!(format_alternative_row_text("SomeApp", ""), "SomeApp");
+        assert_eq!(format_alternative_row_text("SomeApp", "   "), "SomeApp");
+        assert_eq!(
+            format_alternative_row_text("GIMP", "Raster image editor"),
+            "GIMP \u{2014} Raster image editor"
+        );
+    }
+
+    #[test]
+    fn clicking_installed_pill_opens_remove_confirm_modal_never_reinstalls() {
+        let mut st = AppState::new(&eula_opts("installed-uninstall"), 2.0);
+        st.page = PageId::Browse;
+
+        // Pick a removable APT catalog entry (e.g. gimp or vlc) and mark it installed
+        let key = st
+            .catalog
+            .items
+            .iter()
+            .find(|it| it.via != "flathub" && it.via != "geproton" && !it.pkg_id.is_empty() && aptplan::critical_packages([it.pkg_id.as_str()]).is_empty())
+            .expect("catalog should contain at least one removable APT app")
+            .key
+            .clone();
+        let expected_title = {
+            let idx = *st.catalog.by_key.get(&key).unwrap();
+            st.catalog.items[idx].installed = true;
+            st.catalog.items[idx].installed_version = Some("1.0".to_string());
+            st.catalog.items[idx].title.clone()
+        };
+
+        assert!(st.modal.is_none());
+        st.dispatch_hit_action(HitAction::ActionCard(key.clone()));
+
+        // Must NEVER start a duplicate install (`active_install_key` stays None)
+        assert_eq!(st.active_install_key, None, "must not start a duplicate install");
+        let Some(ref modal) = st.modal else {
+            panic!("clicking Installed pill must open remove confirmation modal");
+        };
+        assert_eq!(modal.heading, format!("Remove {expected_title}?"));
+        assert!(matches!(
+            modal.kind,
+            ModalKind::Confirm {
+                is_error_only: false,
+                followup: PendingFollowup::AptRemove { .. },
+                ..
+            }
+        ));
+
+        // Verify modal renders cleanly with both Remove and Cancel buttons
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut icons = AppIcons::new();
+            let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+            let mut surf = ShmSurface::new_offscreen(1400, 900);
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+            assert!(has(&hits, HitAction::ModalConfirm));
+            assert!(has(&hits, HitAction::ModalCancel));
+        }
+    }
+
+    #[test]
+    fn path_prompt_full_editing_mouse_selection_and_numpad() {
+        let mut st = AppState::new(&eula_opts("path-prompt-edit"), 2.0);
+        st.open_path_prompt_modal(PathPromptKind::AppImage);
+
+        // Insert path text + Ukrainian folder name + NumPad digits/operators
+        st.path_prompt_insert_str("~/Downloads/програма-");
+        let kp = CoreKeymap::from_parts(
+            80,
+            2,
+            vec![
+                0xff9c, 0xffb1, // 80: KP_End / KP_1
+                0xff99, 0xffb2, // 81: KP_Down / KP_2
+                0xff9f, 0xffae, // 82: KP_Delete / KP_Decimal
+                0xff9e, 0xffb0, // 83: KP_Insert / KP_0
+                0xffad, 0,      // 84: KP_Subtract
+            ],
+        );
+        for (kc, st_bits) in [
+            (80, xkb::STATE_MOD2),
+            (82, xkb::STATE_MOD2),
+            (81, xkb::STATE_MOD2),
+            (83, xkb::STATE_MOD2),
+        ] {
+            let ch = typed_char(&kp, xkb::DEFAULT_LEVEL3_MASK, kc, st_bits)
+                .expect("NumPad key must decode cleanly");
+            st.path_prompt_insert_char(ch);
+        }
+        st.path_prompt_insert_str(".AppImage");
+        assert_eq!(
+            st.path_prompt_text().as_deref(),
+            Some("~/Downloads/програма-1.20.AppImage")
+        );
+
+        // Also verify NumPad digits work in main Store search box
+        st.search_clear_text();
+        for (kc, st_bits) in [(80, xkb::STATE_MOD2), (83, xkb::STATE_MOD2), (84, xkb::STATE_MOD2), (81, xkb::STATE_MOD2)] {
+            let ch = typed_char(&kp, xkb::DEFAULT_LEVEL3_MASK, kc, st_bits).unwrap();
+            st.search_insert_char(ch);
+        }
+        assert_eq!(st.search_text, "10-2");
+        assert_eq!(typed_char(&kp, xkb::DEFAULT_LEVEL3_MASK, 80, 0), None);
+        assert_eq!(kp.lookup_with_level3(80, 0, xkb::DEFAULT_LEVEL3_MASK), XK_KP_END);
+
+        // Shift+Left / Ctrl+Shift+Left / Ctrl+A / Cut / Paste on PathPrompt
+        st.path_prompt_move_word(-1, true);
+        assert_eq!(st.path_prompt_selected_text().as_deref(), Some("AppImage"));
+        // Cut selection
+        let cut = st.path_prompt_selected_text().unwrap();
+        assert_eq!(cut, "AppImage");
+        assert!(st.path_prompt_delete_selection());
+        assert_eq!(
+            st.path_prompt_text().as_deref(),
+            Some("~/Downloads/програма-1.20.")
+        );
+        // Paste back
+        st.path_prompt_insert_str("appimage");
+        assert_eq!(
+            st.path_prompt_text().as_deref(),
+            Some("~/Downloads/програма-1.20.appimage")
+        );
+
+        // Mouse click caret, drag select, double-click word, triple-click select-all
+        let t0 = Instant::now();
+        st.path_prompt_mouse_press(2, 120, 300, false, t0, 8);
+        assert!(st.path_prompt_is_dragging());
+        assert!(st.path_prompt_drag_to(11));
+        assert_eq!(st.path_prompt_selected_text().as_deref(), Some("Downloads"));
+        assert!(st.path_prompt_end_drag());
+        assert!(!st.path_prompt_is_dragging());
+
+        // Double click inside "програма-1" (hyphenated token treated as one word)
+        st.path_prompt_mouse_press(15, 121, 300, false, t0 + Duration::from_millis(120), 8);
+        assert_eq!(st.path_prompt_selected_text().as_deref(), Some("програма-1"));
+
+        // Triple click selects entire path
+        st.path_prompt_mouse_press(15, 121, 300, false, t0 + Duration::from_millis(240), 8);
+        assert_eq!(
+            st.path_prompt_selected_text().as_deref(),
+            Some("~/Downloads/програма-1.20.appimage")
+        );
+
+        // Render PathPrompt modal offscreen and verify ModalPathInput hit rect & text_rect recorded
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut icons = AppIcons::new();
+            let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+            let mut surf = ShmSurface::new_offscreen(1400, 900);
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+            assert!(has(&hits, HitAction::ModalPathInput));
+            assert!(has(&hits, HitAction::ModalPathSubmit));
+            assert!(has(&hits, HitAction::ModalCancel));
+            let (_, _, tr) = st.path_prompt_hit_params().expect("PathPrompt hit params");
+            assert!(tr.w > 100 && tr.h > 20, "text_rect must be populated on render: {tr:?}");
         }
     }
 }

@@ -487,7 +487,10 @@ fn parse_trash_deletion_time(info_path: &str) -> Option<f64> {
     None
 }
 
-fn entry_size(entry_path: &str, trash_dev: u64) -> Option<u64> {
+fn entry_size(entry_path: &str, trash_dev: u64, mountpoints: &std::collections::HashSet<String>) -> Option<u64> {
+    if mountpoints.contains(entry_path) {
+        return None;
+    }
     let md = fs::symlink_metadata(entry_path).ok()?;
     if md.dev() != trash_dev {
         return None;
@@ -496,8 +499,8 @@ fn entry_size(entry_path: &str, trash_dev: u64) -> Option<u64> {
     if !md.is_dir() {
         return Some(total);
     }
-    for (top, dirs, files) in guard::walk(entry_path, Some(trash_dev)) {
-        for name in dirs.into_iter().chain(files.into_iter()) {
+    for (top, dirs, files) in guard::walk_guarded(entry_path, Some(trash_dev), mountpoints) {
+        for name in dirs.into_iter().chain(files) {
             let p = format!("{top}/{name}");
             if let Ok(cmd) = fs::symlink_metadata(&p) {
                 if cmd.dev() == trash_dev && !cmd.is_dir() {
@@ -519,6 +522,10 @@ pub struct OldTrashItem {
 }
 
 pub fn scan_old_trash(ctx: &Ctx, days: i64) -> Vec<OldTrashItem> {
+    if ctx.home.is_none() {
+        return Vec::new();
+    }
+    let mountpoints = guard::mountpoints_from_proc(&ctx.proc, &ctx.root);
     let root = trash_root(ctx);
     let files_dir = format!("{root}/files");
     let info_dir = format!("{root}/info");
@@ -565,7 +572,7 @@ pub fn scan_old_trash(ctx: &Ctx, days: i64) -> Vec<OldTrashItem> {
             continue;
         }
         let entry_path = entry.path().to_string_lossy().into_owned();
-        let Some(size) = entry_size(&entry_path, trash_dev) else {
+        let Some(size) = entry_size(&entry_path, trash_dev, &mountpoints) else {
             continue;
         };
         out.push(OldTrashItem {

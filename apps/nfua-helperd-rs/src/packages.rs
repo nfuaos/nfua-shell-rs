@@ -37,12 +37,15 @@ pub const MAX_DEB: u64 = 4 << 30;
 const MAX_PACKAGES: usize = 500;
 const COMPONENTS: &[&str] = &["universe", "multiverse", "restricted"];
 
-/// Removing one of these would end the running session, or the way to put it back.
+/// Removing one of these would end the running session, break booting, or break the way to put it back.
 const CRITICAL: &[&str] = &[
     "xserver-xorg-core", "xserver-xorg", "xorg", "lightdm", "xfwm4", "xfconf", "xfce4-session", "python3",
     "python3-minimal", "python3-pyqt6", "python3-gi", "libqt6core6", "libqt6gui6", "libqt6widgets6", "dbus",
     "dbus-daemon", "dbus-system-bus-common", "systemd", "systemd-sysv", "libpam-systemd", "polkitd", "pkexec",
     "sudo", "apt", "dpkg", "libc6", "bash", "coreutils", "login",
+    "nfua-shell-rs", "nfua-release", "nfua-keyring", "btrfs-progs", "cryptsetup", "cryptsetup-initramfs",
+    "initramfs-tools", "shim-signed", "grub-efi-amd64-signed", "grub-efi-amd64-bin", "grub-pc", "grub-pc-bin",
+    "grub2-common",
 ];
 
 const DISTRIBUTION: &str = include_str!("../data/distribution.txt");
@@ -104,11 +107,16 @@ pub struct Expect {
 pub struct Change {
     pub op: String,
     pub packages: Vec<String>,
+    /// Optional structured version pins (`package -> version`) for install/reinstall/update/change.
+    pub versions: BTreeMap<String, String>,
     /// Removed in the same run (`change`, `undo`).
     pub drop: Vec<String>,
     /// Package files (`deb`, `undo`): the helper's own copies.
     pub files: Vec<String>,
     pub accept: Accept,
+    /// Every package file is in the download cache already (verified by the parallel download): the
+    /// real run gets `--no-download`, so a missing or wrong file is an error, never a quiet fetch.
+    pub no_download: bool,
 }
 
 impl Change {
@@ -132,6 +140,10 @@ pub struct Request {
     pub note: String,
     pub restore_type: Option<String>,
     pub restore_skip: bool,
+    /// Full Control: the user typed this kernel's version to remove it although it is protected.
+    pub kernel_override: Option<String>,
+    /// Per-request download settings (`{"parallel": bool, "workers": 1..8}`).
+    pub download: Option<Value>,
 }
 
 /// A JSON object with only the known keys, and its token.
@@ -207,7 +219,8 @@ fn is_sha(s: &str) -> bool {
 /// A `Run` request with every key known and every value checked.
 pub fn check_request(text: &str) -> Result<Request> {
     let (m, token) = object(text, &[
-        "op", "packages", "deb", "sha256", "accept", "debconf", "components", "expect", "remove", "note", "restore",
+        "op", "packages", "versions", "deb", "sha256", "accept", "debconf", "components", "expect", "remove", "note",
+        "restore", "kernel_override", "download",
     ])?;
     let op = m.get("op").and_then(Value::as_str).unwrap_or("");
     if !OPS.contains(&op) {
@@ -222,6 +235,24 @@ pub fn check_request(text: &str) -> Result<Request> {
     }
     let mut r = Request { token, ..Request::default() };
     r.change = Change::new(op, packages, check_accept(m.get("accept"))?);
+    if let Some(v) = m.get("versions") {
+        let Some(obj) = v.as_object().filter(|o| o.len() <= MAX_PACKAGES) else {
+            return invalid("versions must be an object mapping package names to versions");
+        };
+        if !obj.is_empty() && !matches!(op, "install" | "reinstall" | "update" | "change") {
+            return invalid("versions may only be given with install, reinstall, update or change");
+        }
+        for (pkg, ver_v) in obj {
+            check_name(pkg)?;
+            if !r.change.packages.contains(pkg) {
+                return invalid(format!("versions names {pkg:?}, which is not in packages"));
+            }
+            let Some(ver) = ver_v.as_str().filter(|s| check_version(s)) else {
+                return invalid(format!("not a valid package version for {pkg:?}"));
+            };
+            r.change.versions.insert(pkg.clone(), ver.to_string());
+        }
+    }
     if m.contains_key("remove") && op != "change" {
         return invalid("only the change operation takes a remove list");
     }
@@ -251,6 +282,26 @@ pub fn check_request(text: &str) -> Result<Request> {
         r.note = t.ok_or_else(|| HelperError::invalid("note: one line of at most 300 characters"))?.to_string();
     }
     r.debconf = flag(m.get("debconf"), "debconf")?;
+    if let Some(v) = m.get("kernel_override") {
+        let ok = v.as_str().filter(|a| (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)));
+        if !matches!(op, "remove" | "purge") || ok.is_none() {
+            return invalid("kernel_override names one kernel version, with remove or purge");
+        }
+        r.kernel_override = ok.map(str::to_string);
+    }
+    if let Some(v) = m.get("download") {
+        let ok = v.as_object().is_some_and(|o| {
+            o.iter().all(|(k, x)| match k.as_str() {
+                "parallel" => x.is_boolean(),
+                "workers" => x.as_u64().is_some_and(|n| (1..=8).contains(&n)),
+                _ => false,
+            })
+        });
+        if !ok {
+            return invalid("download: parallel (true or false) and workers (1 to 8)");
+        }
+        r.download = Some(v.clone());
+    }
     if m.contains_key("components") {
         r.components = texts(m.get("components"), "components", COMPONENTS.len())?;
         if op != "install" || r.components.is_empty() || r.components.iter().any(|c| !COMPONENTS.contains(&c.as_str())) {
@@ -361,6 +412,9 @@ pub fn command(c: &Change, simulate: bool, status_fd: Option<i32>) -> Result<Vec
     if op != "refresh" && !c.accept.downgrade.is_empty() {
         a.push("--allow-downgrades".into());
     }
+    if !simulate && c.no_download && op != "refresh" {
+        a.push("--no-download".into());
+    }
     let words: &[&str] = match op {
         "refresh" => &["update"],
         "install" | "change" | "deb" | "undo" => &["install"],
@@ -378,8 +432,34 @@ pub fn command(c: &Change, simulate: bool, status_fd: Option<i32>) -> Result<Vec
         return invalid("a package file must be given by its full path");
     }
     a.extend(c.files.iter().cloned());
-    a.extend(c.packages.iter().cloned());
+    for p in &c.packages {
+        if let Some(ver) = c.versions.get(p) {
+            check_name(p)?;
+            if !check_version(ver) {
+                return invalid(format!("not a valid package version for {p:?}"));
+            }
+            a.push(format!("{p}={ver}"));
+        } else {
+            a.push(p.clone());
+        }
+    }
     a.extend(c.drop.iter().map(|n| format!("{n}-")));
+    Ok(a)
+}
+
+/// The words of `apt-get --print-uris` for the same change as the real run (same operation words and
+/// packages, `--no-remove` by the same rule, no dpkg options). The hashes printed are SHA-256 from the
+/// signed index, never MD5.
+pub fn print_uris_command(c: &Change) -> Result<Vec<String>> {
+    let mut words = command(c, true, None)?;
+    if words.first().map(String::as_str) == Some("-s") {
+        words.remove(0);
+    }
+    let mut a: Vec<String> = ["--print-uris", "-qq", "-o", "Acquire::ForceHash=SHA256"].map(String::from).to_vec();
+    if c.accept.remove.is_empty() && !["refresh", "remove", "purge", "autoremove"].contains(&c.op.as_str()) {
+        a.push("--no-remove".into());
+    }
+    a.extend(words);
     Ok(a)
 }
 
@@ -426,7 +506,7 @@ fn inst_line(l: &str) -> Option<Item> {
         Some(r) => r.split_once("] ").map(|(v, r)| (Some(v.to_string()), r))?,
         None => (None, rest),
     };
-    let inner = &rest.strip_prefix('(')?[..];
+    let inner = rest.strip_prefix('(')?;
     let inner = &inner[..inner.find("])")?];
     let (head, arch) = inner.rsplit_once('[')?;
     let (version, origin) = head.split_once(' ').unwrap_or((head, ""));
@@ -558,18 +638,31 @@ impl Plan {
                 return invalid(format!("held or essential packages would change: {}", self.list(key).join(", ")));
             }
         }
-        let bases = |l: &[String]| -> BTreeSet<String> { l.iter().map(|n| base(n).to_string()).collect() };
-        let mut may = bases(&c.accept.remove);
+        let matches_item = |accepted: &BTreeSet<String>, item: &Item| -> bool {
+            if accepted.contains(&item.name) {
+                return true;
+            }
+            if !item.name.contains(':') && !item.arch.is_empty() {
+                return accepted.contains(&format!("{}:{}", item.name, item.arch));
+            }
+            false
+        };
+        let mut may: BTreeSet<String> = c.accept.remove.iter().cloned().collect();
         if c.op == "remove" || c.op == "purge" {
-            may.extend(bases(&c.packages));
+            may.extend(c.packages.iter().cloned());
         }
-        let down = bases(&c.accept.downgrade);
+        let down: BTreeSet<String> = c.accept.downgrade.iter().cloned().collect();
         let out = |l: &[Item], ok: &BTreeSet<String>| -> Vec<String> {
-            l.iter().map(|i| base(&i.name).to_string()).filter(|n| !ok.contains(n)).collect()
+            l.iter().filter(|i| !matches_item(ok, i)).map(|i| i.name.clone()).collect()
         };
         let (remove, downgrade) = (out(&self.remove, &may), out(&self.downgrade, &down));
-        let going: BTreeSet<String> = self.remove.iter().map(|i| base(&i.name).to_string()).collect();
-        let differs = c.op == "autoremove" && going != bases(&c.accept.remove);
+        let differs = c.op == "autoremove"
+            && (self.remove.len() != c.accept.remove.len()
+                || !c.accept.remove.iter().all(|a| {
+                    self.remove.iter().any(|i| {
+                        i.name == *a || (!i.name.contains(':') && !i.arch.is_empty() && format!("{}:{}", i.name, i.arch) == *a)
+                    })
+                }));
         if remove.is_empty() && downgrade.is_empty() && !differs {
             return Ok(());
         }
@@ -901,15 +994,58 @@ impl Apt {
     }
 
     fn download(&self, name: &str, version: &str, dir: &Path) -> Option<PathBuf> {
-        let debs = || -> BTreeSet<PathBuf> {
-            safety::list(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == "deb")).collect()
-        };
-        let before = debs();
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // Download inside an isolated staging subdirectory accessible to `_apt` when running as
+        // root so `apt-get download` keeps its `_apt` sandbox instead of running as root.
+        let stage_name = format!(".dl-{}-{}", std::process::id(), store::unix_now_f64().to_bits());
+        let stage = dir.join(&stage_name);
+        fs::DirBuilder::new().mode(0o700).create(&stage).ok()?;
+        struct StageCleanup<'a> {
+            parent: &'a Path,
+            name: String,
+        }
+        impl Drop for StageCleanup<'_> {
+            fn drop(&mut self) {
+                if let Ok(d) = Dir::open(self.parent) {
+                    let _ = d.remove_tree(OsStr::new(&self.name));
+                }
+            }
+        }
+        let _cleanup = StageCleanup { parent: dir, name: stage_name };
+        // SAFETY: `geteuid` has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if is_root {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            // The thread-safe lookup (this runs inside the multi-threaded daemon).
+            if let Some(apt_uid) = crate::fetch::apt_user() {
+                let _ = std::os::unix::fs::chown(&stage, Some(apt_uid), Some(0));
+            }
+        }
         let what = format!("{name}={version}");
-        let a = ["-o", "APT::Sandbox::User=root", "download", &what];
-        self.runner.run_io(Tool::AptGet, &a, Io { env: APT_ENV, dir: Some(dir), ..Io::default() }).ok().filter(|o| o.ok)?;
-        let new: Vec<PathBuf> = debs().difference(&before).cloned().collect();
-        new.into_iter().next().filter(|_| debs().len() == before.len() + 1)
+        let a = ["download", &what];
+        self.runner
+            .run_io(Tool::AptGet, &a, Io { env: APT_ENV, dir: Some(&stage), ..Io::default() })
+            .ok()
+            .filter(|o| o.ok)?;
+        let found: Vec<PathBuf> = safety::list(&stage)
+            .into_iter()
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "deb")
+                    && fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+            })
+            .collect();
+        if found.len() != 1 {
+            return None;
+        }
+        let downloaded = &found[0];
+        let fname = downloaded.file_name()?;
+        let staged_out = dir.join(format!(".got-{}", fname.to_string_lossy()));
+        fs::rename(downloaded, &staged_out).ok()?;
+        if is_root {
+            let _ = std::os::unix::fs::chown(&staged_out, Some(0), Some(0));
+            let _ = fs::set_permissions(&staged_out, fs::Permissions::from_mode(0o644));
+        }
+        Some(staged_out)
     }
 
     /// Keep the old version of everything the plan replaces or removes, so it can be undone.
@@ -1039,51 +1175,7 @@ impl Apt {
         Ok((debs, drop))
     }
 
-    // --- what "remove old" may delete
-
-    /// Packages of kernels that may go: never the running kernel, never the newest other one.
-    pub fn old_kernels(&self, inst: &BTreeMap<String, Installed>) -> Result<BTreeSet<String>> {
-        let running = fs::read_to_string(self.cfg.path("/proc/sys/kernel/osrelease")).unwrap_or_default();
-        let running = running.trim();
-        if running.is_empty() {
-            return Err(HelperError::failed("the running kernel could not be told, so no kernel is removed"));
-        }
-        // `7.0.0-42-generic` and its number `7.0.0-42`.
-        let abis: Vec<(String, String)> = inst
-            .keys()
-            .filter_map(|n| {
-                let a = n.strip_prefix("linux-image-")?;
-                let a = a.strip_prefix("unsigned-").unwrap_or(a);
-                let (number, flavour) = a.rsplit_once('-')?;
-                let ok = number.matches('.').count() == 2
-                    && number.matches('-').count() == 1
-                    && number.split(['.', '-']).all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                    && !flavour.is_empty()
-                    && flavour.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-                ok.then(|| (a.to_string(), number.to_string()))
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut order = abis;
-        order.sort_by_key(|a| a.1.split(['.', '-']).filter_map(|p| p.parse::<u64>().ok()).collect::<Vec<_>>());
-        let here = order.iter().any(|a| a.0 == running);
-        let spare = if here { 1 } else { 2 };
-        let mut keep: Vec<(String, String)> = order.iter().rev().filter(|a| a.0 != running).take(spare).cloned().collect();
-        keep.extend(order.iter().find(|a| a.0 == running).cloned());
-        let mut out = BTreeSet::new();
-        for (abi, number) in order.iter().filter(|a| !keep.contains(a)) {
-            let shared = keep.iter().any(|k| k.1 == *number);
-            out.extend(inst.keys().filter(|n| {
-                n.starts_with("linux-")
-                    && !n.contains(':')
-                    && !n.contains(running)
-                    && !keep.iter().any(|k| n.contains(&k.0))
-                    && (n.ends_with(&format!("-{abi}")) || (!shared && n.ends_with(&format!("-{number}"))))
-            }).cloned());
-        }
-        Ok(out)
-    }
+    // --- what "remove old" may delete (kernels: `crate::kernels`)
 
     /// Cached package files that are not the installed version (those are needed for the next undo).
     pub fn old_cache(&self, inst: &BTreeMap<String, Installed>) -> BTreeMap<String, u64> {
@@ -1107,7 +1199,6 @@ impl Apt {
 mod tests {
     use super::*;
     use crate::error::Kind;
-    use crate::testing::{ok, temp_root, MockRunner};
 
     const T: &str = "0123456789abcdef";
 
@@ -1256,34 +1347,64 @@ W: careful
     }
 
     #[test]
-    fn the_running_kernel_and_its_fallback_stay() {
-        let r = temp_root("pk-kern");
-        r.write("/proc/sys/kernel/osrelease", "7.0.0-9-generic\n");
-        let a = Apt { cfg: r.config(), runner: MockRunner::new(|_, _| ok("")), state: r.path("/state") };
-        let one = Installed { version: "1".into(), arch: "amd64".into(), status: "installed".into(), bytes: 1 };
-        let mut inst = BTreeMap::new();
-        for n in ["7.0.0-8", "7.0.0-9", "7.0.0-10", "6.8.0-99"] {
-            for k in ["image", "headers"] {
-                inst.insert(format!("linux-{k}-{n}-generic"), one.clone());
-            }
-            inst.insert(format!("linux-headers-{n}"), one.clone());
-        }
-        inst.insert("linux-image-generic".into(), one);
-        let old: Vec<String> = a.old_kernels(&inst).unwrap().into_iter().collect();
-        assert_eq!(old, [
-            "linux-headers-6.8.0-99", "linux-headers-6.8.0-99-generic", "linux-headers-7.0.0-8",
-            "linux-headers-7.0.0-8-generic", "linux-image-6.8.0-99-generic", "linux-image-7.0.0-8-generic",
-        ]);
-        r.write("/proc/sys/kernel/osrelease", "");
-        assert!(a.old_kernels(&inst).is_err());
-    }
-
-    #[test]
     fn patterns_are_simple() {
         assert!(glob_match(b"*.ttf", b"a.ttf") && glob_match(b"a?c", b"abc") && !glob_match(b"*.ttf", b"a.txt"));
         assert!(cache_name("a1_1%3a2-3_amd64.deb").is_some_and(|x| x.1 == "1:2-3"));
         for no in ["a1.deb", "../a_1_all.deb", "a1_1_all.deb/x", "a1_1_all_x.deb", "A1_1_all.deb"] {
             assert!(cache_name(no).is_none(), "{no}");
         }
+    }
+
+    #[test]
+    fn critical_and_structured_versions_are_enforced() {
+        for pkg in [
+            "nfua-shell-rs", "nfua-release", "nfua-keyring", "btrfs-progs", "cryptsetup",
+            "cryptsetup-initramfs", "initramfs-tools", "shim-signed", "grub-efi-amd64-signed",
+            "grub-efi-amd64-bin", "grub-pc", "grub-pc-bin", "grub2-common",
+        ] {
+            assert_eq!(check(json!({"op": "remove", "packages": [pkg]})).unwrap_err().kind, Kind::Invalid, "{pkg}");
+            assert_eq!(
+                check(json!({"op": "install", "packages": ["curl"], "accept": {"remove": [pkg]}})).unwrap_err().kind,
+                Kind::Invalid,
+                "{pkg}"
+            );
+        }
+        let ok_req = check(json!({
+            "op": "install",
+            "packages": ["curl:amd64", "old-helper:amd64"],
+            "versions": {"curl:amd64": "8.10.0-1", "old-helper:amd64": "1.2-1"},
+            "accept": {"downgrade": ["curl"]}
+        }))
+        .unwrap();
+        let argv = command(&ok_req.change, true, None).unwrap();
+        assert!(argv.contains(&"curl:amd64=8.10.0-1".to_string()), "{argv:?}");
+        assert!(argv.contains(&"old-helper:amd64=1.2-1".to_string()), "{argv:?}");
+        for bad in [
+            json!({"op": "install", "packages": ["curl"], "versions": {"other": "1.0"}}),
+            json!({"op": "install", "packages": ["curl"], "versions": {"curl": "-bad"}}),
+            json!({"op": "install", "packages": ["curl"], "versions": {"curl": "1.0;id"}}),
+            json!({"op": "remove", "packages": ["curl"], "versions": {"curl": "1.0"}}),
+        ] {
+            assert_eq!(check(bad.clone()).unwrap_err().kind, Kind::Invalid, "{bad}");
+        }
+    }
+
+    #[test]
+    fn plan_check_preserves_package_architecture() {
+        let p = Plan::parse("Remv libfoo [1.0]\n", Some(0));
+        let c_i386 = Change::new(
+            "install",
+            vec!["bar".into()],
+            Accept { remove: vec!["libfoo:i386".into()], downgrade: vec![] },
+        );
+        assert_eq!(p.check(&c_i386).unwrap_err().kind, Kind::PlanChanged);
+        let p_i386 = Plan::parse("Remv libfoo:i386 [1.0]\n", Some(0));
+        let c_native = Change::new(
+            "install",
+            vec!["bar".into()],
+            Accept { remove: vec!["libfoo".into()], downgrade: vec![] },
+        );
+        assert_eq!(p_i386.check(&c_native).unwrap_err().kind, Kind::PlanChanged);
+        assert!(p_i386.check(&c_i386).is_ok());
     }
 }

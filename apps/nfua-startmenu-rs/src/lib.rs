@@ -12,8 +12,11 @@
 //!   US + Ukrainian Cyrillic typing, R17 live inotify reload, and fail-closed `LockWatch`.
 
 mod catalog;
+mod category_icons;
 mod flyout;
 mod gfx;
+mod instance;
+mod mounts;
 mod render_classic;
 mod render_modern;
 mod settings;
@@ -22,17 +25,21 @@ mod x11_input;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
@@ -58,7 +65,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::catalog::{
     app_has_sub, load_control_panel, load_pins, load_usage, local_search, make_pin,
-    merge_searchd_and_local, notify_searchd_opened, ordered_all_categories, ordered_home_apps_from,
+    localize_app_hits, merge_searchd_and_local, notify_searchd_opened, ordered_all_categories, ordered_home_apps_from,
     pin_id_for, query_searchd, read_recent_files, record_usage, scan_desktop_apps,
     spawn_desktop_exec, spawn_desktop_exec_as_admin, suggest_folder_name, xdg_application_dirs,
     xdg_icon_dirs, ControlPanelEntry, DesktopAction, DesktopApp, IconCache, InotifyDirSet,
@@ -66,31 +73,228 @@ use crate::catalog::{
 };
 use crate::flyout::{
     build_app_jump_list_flyout, build_control_panel_flyout, build_folder_flyout,
-    build_power_flyout, build_recent_items_flyout, layout_flyout, paint_flyout, FlyoutAction,
+    build_power_flyout, build_recent_items_flyout, flyout_shape_radius_px, flyout_uses_modern,
+    layout_flyout_styled, paint_flyout_with_tokens, FlyoutAction,
     FlyoutKind, HoverController, HoverTrigger, OpenFlyout, PendingHoverOp, PowerRun, POWER_DEFS,
 };
 use crate::gfx::{apply_rounded_shape_mask, search_char_index_at_x, SearchTextMetrics};
 use crate::render_classic::{
-    paint_classic, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind, PageMode,
+    paint_classic_with_tokens, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind,
+    PageMode,
 };
-use crate::render_modern::{paint_modern, ModernDragVisual};
+use crate::render_modern::{
+    modern_footer_top, paint_modern_with_tokens, resolve_shell_theme_tokens, ModernDragVisual,
+};
 use crate::settings::{
-    add_to_folder, classic_preset_spec, compute_window_rect, config_path, display_user_raw,
+    add_to_folder, classic_preset_spec, compute_window_rect, config_path,
     group_into_folder, home_dir, is_dryrun, key_table, move_tile_to_front, pinned_folders_to_json,
     pins_dir, power_refused, read_corner_radius, remove_from_folder, rename_folder, reorder_tile,
     resolve_modern_tiles, sanitize_pinned_folders, socket_path, taskbar_geometry_path,
     ungroup_folder, write_state_file, MenuLayout, MenuSettings, ModernTileEntry, PinnedFolder,
-    SizePreset, APP,
+    SizePreset, APP, xdg_user_dir,
 };
 use crate::x11_input::{ActiveInputGrab, KeyboardLayoutMap, XK_BACKSPACE, XK_KP_ENTER};
 
 const GRAB_RETRY_MS: u64 = 30;
 const LAUNCH_GRACE_MS: u64 = 200;
 
+struct AsyncSearchWorker {
+    req_tx: mpsc::Sender<(u64, String)>,
+    resp_rx: mpsc::Receiver<(u64, Vec<SearchHit>)>,
+    wake_rx: UnixStream,
+}
+
+impl AsyncSearchWorker {
+    fn new() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<(u64, String)>();
+        let (resp_tx, resp_rx) = mpsc::channel::<(u64, Vec<SearchHit>)>();
+        let (wake_rx, mut wake_tx) = UnixStream::pair().expect("search wake pipe");
+        let _ = wake_rx.set_nonblocking(true);
+        let _ = wake_tx.set_nonblocking(true);
+        std::thread::Builder::new()
+            .name("nfua-sm-search".into())
+            .spawn(move || {
+                while let Ok(mut latest) = req_rx.recv() {
+                    while let Ok(newer) = req_rx.try_recv() {
+                        latest = newer;
+                    }
+                    let (gen_id, q) = latest;
+                    if let Some(hits) = query_searchd(&q, 24) {
+                        if resp_tx.send((gen_id, hits)).is_ok() {
+                            let _ = wake_tx.write_all(&[1u8]);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            req_tx,
+            resp_rx,
+            wake_rx,
+        }
+    }
+}
+
+/// Everything a live catalog reload reads from disk.
+struct CatalogSnapshot {
+    apps: Vec<DesktopApp>,
+    pins: HashMap<String, DesktopApp>,
+    control_panel_items: Vec<ControlPanelEntry>,
+    recent_files: Vec<RecentFile>,
+    usage: HashMap<String, u64>,
+}
+
+impl CatalogSnapshot {
+    fn build() -> Self {
+        Self {
+            apps: scan_desktop_apps(),
+            pins: load_pins(),
+            control_panel_items: load_control_panel(),
+            recent_files: read_recent_files(12),
+            usage: load_usage(),
+        }
+    }
+}
+
+/// A catalog rebuild running on its own short-lived thread. The finished snapshot is handed
+/// back through a channel and the UI loop is woken through `wake_rx`, which is only in the
+/// poll set while a rebuild is in flight, so a hidden menu still has no idle wakeups.
+struct CatalogRefresh {
+    rx: mpsc::Receiver<CatalogSnapshot>,
+    wake_rx: UnixStream,
+    /// Another change arrived while this rebuild ran: start a fresh one when it lands.
+    rerun: bool,
+}
+
+impl CatalogRefresh {
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<CatalogSnapshot>();
+        let (wake_rx, mut wake_tx) = UnixStream::pair().ok()?;
+        wake_rx.set_nonblocking(true).ok()?;
+        std::thread::Builder::new()
+            .name("nfua-sm-catalog".into())
+            .spawn(move || {
+                if tx.send(CatalogSnapshot::build()).is_ok() {
+                    let _ = wake_tx.write_all(&[1u8]);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            rx,
+            wake_rx,
+            rerun: false,
+        })
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.wake_rx.as_raw_fd()
+    }
+}
+
+fn is_shot_allowed_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+fn is_test_display_mode() -> bool {
+    paths::in_test()
+        || ipc::display_id(None)
+            .parse::<u32>()
+            .is_ok_and(|n| n >= 100)
+}
+
+fn create_shot_file_exclusive(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !is_shot_allowed_path(path) {
+        return Err("shot path must end with .png".into());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("create png: {e}"))
+}
+
+struct SleepLockWatcher {
+    wake_rx: Option<UnixStream>,
+    dismiss_flag: Arc<AtomicBool>,
+    listener: Option<lockwatch::LockWatchListener>,
+}
+
+impl SleepLockWatcher {
+    fn new(start_monitors: bool) -> Self {
+        let dismiss_flag = Arc::new(AtomicBool::new(false));
+        let (wake_rx, mut wake_tx) = match UnixStream::pair() {
+            Ok((rx, tx)) => {
+                let _ = rx.set_nonblocking(true);
+                let _ = tx.set_nonblocking(true);
+                (Some(rx), Some(tx))
+            }
+            Err(_) => (None, None),
+        };
+        let listener = if start_monitors {
+            let flag = Arc::clone(&dismiss_flag);
+            Some(lockwatch::LockWatchListener::spawn(
+                lockwatch::LockWatchConfig::default(),
+                move |_ev| {
+                    flag.store(true, Ordering::SeqCst);
+                    if let Some(ref mut w) = wake_tx {
+                        let _ = w.write_all(&[1u8]);
+                    }
+                },
+            ))
+        } else {
+            None
+        };
+        Self {
+            wake_rx,
+            dismiss_flag,
+            listener,
+        }
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.wake_rx.as_ref().map_or(-1, |s| s.as_raw_fd())
+    }
+
+    fn drain_and_take_dismiss(&mut self) -> bool {
+        if self.wake_rx.as_ref().is_some_and(|rx| !drain_wake_socket(rx)) {
+            // The monitor thread ended (e.g. the session bus went away with the session) and
+            // dropped its end: stop polling a socket that is now readable forever.
+            self.wake_rx = None;
+        }
+        self.dismiss_flag.swap(false, Ordering::SeqCst)
+    }
+
+    fn is_locked_hint(&self) -> bool {
+        self.listener
+            .as_ref()
+            .is_some_and(lockwatch::LockWatchListener::is_locked_hint)
+    }
+}
+
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Drain a non-blocking wake socket. Returns false once the writer is gone (EOF or a hard
+/// error): such a socket polls readable forever, so the caller must drop it or it busy-loops.
+fn drain_wake_socket(rx: &UnixStream) -> bool {
+    let mut r = rx;
+    let mut buf = [0u8; 64];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Shorter of two `poll` timeouts where a negative value means "no timeout".
@@ -153,7 +357,7 @@ fn build_power_menu_items(exclude_key: Option<&str>) -> Vec<MenuItem> {
         if Some(d.key) == exclude_key || !d.first_group {
             continue;
         }
-        items.push(MenuItem::action(format!("pwr:{}", d.key), d.label));
+        items.push(MenuItem::action(format!("pwr:{}", d.key), d.localized_label()));
         had_first = true;
     }
     let second: Vec<_> = POWER_DEFS
@@ -164,7 +368,7 @@ fn build_power_menu_items(exclude_key: Option<&str>) -> Vec<MenuItem> {
         items.push(MenuItem::Separator);
     }
     for d in second {
-        let it = MenuItem::action(format!("pwr:{}", d.key), d.label);
+        let it = MenuItem::action(format!("pwr:{}", d.key), d.localized_label());
         items.push(if d.key == "shutdown" { it.with_danger() } else { it });
     }
     items
@@ -655,14 +859,146 @@ fn classic_list_row_count(hit_boxes: &[HitBox]) -> usize {
 }
 
 /// Classic layout keyboard navigation never lands on boxes that draw no selection
-/// (the scrollbar track and the search box itself).
+/// (the scrollbar track and the search box itself) and excludes `PowerMain` so pressing
+/// `Up` twice + `Enter` can never accidentally shut down the PC.
 fn classic_nav_candidates(hit_boxes: &[HitBox]) -> Vec<usize> {
     hit_boxes
         .iter()
         .enumerate()
-        .filter(|(_, b)| !matches!(b.action, HitAction::Scrollbar | HitAction::FocusSearch))
+        .filter(|(_, b)| {
+            !matches!(
+                b.action,
+                HitAction::Scrollbar | HitAction::FocusSearch | HitAction::PowerMain
+            )
+        })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// Modern layout keyboard navigation candidates: skips non-content chrome (`FocusSearch`,
+/// `Scrollbar`, header `Back` / `All apps` / `Full grid` buttons, folder scrims, and footer bar).
+fn modern_nav_candidates(hit_boxes: &[HitBox], page: PageMode, open_folder: bool) -> Vec<usize> {
+    hit_boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            if matches!(
+                b.action,
+                HitAction::Scrollbar
+                    | HitAction::FocusSearch
+                    | HitAction::ToggleAllPrograms
+                    | HitAction::ToggleFullGrid
+            ) {
+                return false;
+            }
+            if open_folder
+                && matches!(
+                    b.action,
+                    HitAction::CloseFolder | HitAction::FocusFolderRename | HitAction::UngroupFolder(_)
+                )
+            {
+                return false;
+            }
+            if !open_folder
+                && matches!(
+                    page,
+                    PageMode::Home | PageMode::AllPrograms | PageMode::Search
+                )
+                && matches!(
+                    b.action,
+                    HitAction::AccountButton | HitAction::RightItem(_) | HitAction::PowerMenu
+                )
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Whether right-clicking `action` in the main Start Menu opens a context menu.
+fn has_context_menu(action: &HitAction) -> bool {
+    match action {
+        HitAction::LaunchApp(_)
+        | HitAction::LaunchSearch(_)
+        | HitAction::OpenRecentFile(_)
+        | HitAction::OpenFolder(_)
+        | HitAction::AccountButton
+        | HitAction::FocusSearch => true,
+        HitAction::RightItem(lbl) => lbl == "This PC" || lbl == "My PC",
+        _ => false,
+    }
+}
+
+/// Window within which a 2nd click confirms a destructive power action (`shutdown`/`restart`/`logoff`).
+const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn is_destructive_power_key(key: &str) -> bool {
+    matches!(key, "shutdown" | "restart" | "logoff")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerConfirmOutcome {
+    /// First click on a destructive power key: armed, awaiting 2nd click to confirm.
+    Armed,
+    /// Non-destructive key (`lock`/`sleep`/`switch`) OR 2nd click on same key within timeout.
+    Confirmed,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PowerConfirmGuard {
+    armed: Option<(String, Instant)>,
+}
+
+impl PowerConfirmGuard {
+    fn check_and_advance(&mut self, key: &str, now: Instant) -> PowerConfirmOutcome {
+        if !is_destructive_power_key(key) {
+            self.armed = None;
+            return PowerConfirmOutcome::Confirmed;
+        }
+        if let Some((ref armed_key, at)) = self.armed {
+            if armed_key == key && now.saturating_duration_since(at) <= POWER_CONFIRM_TIMEOUT {
+                self.armed = None;
+                return PowerConfirmOutcome::Confirmed;
+            }
+        }
+        self.armed = Some((key.to_string(), now));
+        PowerConfirmOutcome::Armed
+    }
+
+    fn armed_key(&self, now: Instant) -> Option<&str> {
+        let (ref k, at) = self.armed.as_ref()?;
+        if now.saturating_duration_since(*at) <= POWER_CONFIRM_TIMEOUT {
+            Some(k.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn remaining_ms(&self, now: Instant) -> Option<u64> {
+        let (_, at) = self.armed.as_ref()?;
+        let elapsed = now.saturating_duration_since(*at);
+        if elapsed >= POWER_CONFIRM_TIMEOUT {
+            Some(0)
+        } else {
+            Some((POWER_CONFIRM_TIMEOUT - elapsed).as_millis().max(1) as u64)
+        }
+    }
+
+    fn expire_if_due(&mut self, now: Instant) -> bool {
+        if let Some((_, at)) = self.armed {
+            if now.saturating_duration_since(at) > POWER_CONFIRM_TIMEOUT {
+                self.armed = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) -> bool {
+        self.armed.take().is_some()
+    }
 }
 
 /// Next keyboard target among `candidates` (sorted ascending) from `cur`, clamped at the ends.
@@ -1219,6 +1555,7 @@ struct StartMenuDaemon {
     ui_style: UiStyle,
     ui_style_override: Option<UiStyle>,
     accent: Rgb,
+    theme_tokens: Option<ModernTokens>,
     smoothing: FontSmoothing,
     text_engine: Option<TextEngine>,
     phys_keys: PhysicalKeys,
@@ -1236,7 +1573,10 @@ struct StartMenuDaemon {
     usage: HashMap<String, u64>,
     icons: IconCache,
     watcher: Option<InotifyDirSet>,
+    locale_watcher: Option<FileWatcher>,
     catalog_reloads: u64,
+    /// The X server connection failed (EOF, I/O error, POLLHUP/POLLERR): the daemon must exit.
+    x_conn_lost: bool,
     visible: bool,
     standalone: bool,
     layout_override: Option<MenuLayout>,
@@ -1269,6 +1609,7 @@ struct StartMenuDaemon {
     flyout_surface: ShmSurface,
     hit_boxes: Vec<HitBox>,
     modern_tiles: Vec<ModernTileEntry>,
+    modern_apps: Vec<DesktopApp>,
     grid_drag: Option<GridDragState>,
     pointer: PointerInteraction,
     win: Option<Window>,
@@ -1278,8 +1619,11 @@ struct StartMenuDaemon {
     surface: ShmSurface,
     last_open_ms: f64,
     last_action: String,
-    last_lock_check: Option<Instant>,
-    last_lock_locked: bool,
+    power_confirm: PowerConfirmGuard,
+    search_gen: u64,
+    search_worker: Option<AsyncSearchWorker>,
+    catalog_refresh: Option<CatalogRefresh>,
+    sleep_lock: Option<SleepLockWatcher>,
 }
 
 impl StartMenuDaemon {
@@ -1292,10 +1636,13 @@ impl StartMenuDaemon {
 
         let raw_cfg = config::read(&config_path());
         let cfg = MenuSettings::from_raw(&raw_cfg, &table);
+        i18n::reload_active_locale();
         let snap = theme::current_theme();
         let theme_mode = snap.shell_mode;
         let ui_style = theme::effective_ui_style(settings::ID);
         let accent = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
+        let theme_tokens =
+            resolve_shell_theme_tokens(theme_mode == ThemeMode::Light, &snap.accent);
         let smoothing = theme::font_smoothing();
         // Lazy TextEngine & CursorManager: keep hidden --daemon idle RSS < 8 MB!
         let text_engine: Option<TextEngine> = None;
@@ -1312,8 +1659,15 @@ impl StartMenuDaemon {
         let control_panel_items = load_control_panel();
         let recent_files = Vec::new();
         let usage = load_usage();
-        let surface = ShmSurface::new(&conn);
+        let mut surface = ShmSurface::new(&conn);
+        surface.enable_double_buffer(&conn);
         let flyout_surface = ShmSurface::new(&conn);
+        let locale_watcher = FileWatcher::new(&[
+            i18n::locale_file(),
+            theme::theme_file(),
+            theme::fonts_file(),
+        ])
+        .ok();
 
         let mut watcher = InotifyDirSet::new();
         if let Some(ref mut w) = watcher {
@@ -1367,6 +1721,7 @@ impl StartMenuDaemon {
             ui_style,
             ui_style_override: None,
             accent,
+            theme_tokens,
             smoothing,
             text_engine,
             phys_keys,
@@ -1383,7 +1738,9 @@ impl StartMenuDaemon {
             usage,
             icons: IconCache::new(),
             watcher,
+            locale_watcher,
             catalog_reloads: 0,
+            x_conn_lost: false,
             visible: false,
             standalone,
             layout_override: None,
@@ -1413,6 +1770,7 @@ impl StartMenuDaemon {
             flyout_surface,
             hit_boxes: Vec::new(),
             modern_tiles: Vec::new(),
+            modern_apps: Vec::new(),
             grid_drag: None,
             pointer: PointerInteraction::default(),
             win: None,
@@ -1422,8 +1780,11 @@ impl StartMenuDaemon {
             surface,
             last_open_ms: 0.0,
             last_action: String::new(),
-            last_lock_check: None,
-            last_lock_locked: false,
+            power_confirm: PowerConfirmGuard::default(),
+            search_gen: 0,
+            search_worker: None,
+            catalog_refresh: None,
+            sleep_lock: None,
         };
         daemon.rebuild_modern_tiles();
         Ok(daemon)
@@ -1436,6 +1797,14 @@ impl StartMenuDaemon {
         }
         self.modern_tiles =
             resolve_modern_tiles(&self.cfg.pinned, &self.cfg.pinned_folders, &avail);
+        let mut seen: HashSet<&str> = self.apps.iter().map(|a| a.id.as_str()).collect();
+        let mut combined = self.apps.clone();
+        for p in self.pins.values() {
+            if seen.insert(p.id.as_str()) {
+                combined.push(p.clone());
+            }
+        }
+        self.modern_apps = combined;
     }
 
     fn persist_pins_and_folders(&mut self) {
@@ -1485,6 +1854,7 @@ impl StartMenuDaemon {
 
     fn reload_all_live(&mut self) {
         self.cancel_pointer_interaction();
+        i18n::reload_active_locale();
         self.raw_cfg = config::read(&config_path());
         self.cfg = MenuSettings::from_raw(&self.raw_cfg, &self.table);
         if let Some(ov) = self.layout_override {
@@ -1496,6 +1866,9 @@ impl StartMenuDaemon {
             .ui_style_override
             .unwrap_or_else(|| theme::effective_ui_style(settings::ID));
         self.accent = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
+        self.theme_tokens =
+            resolve_shell_theme_tokens(self.theme_mode == ThemeMode::Light, &snap.accent);
+        self.cfg.corner_radius = read_corner_radius();
         let new_smooth = theme::font_smoothing();
         if new_smooth != self.smoothing {
             self.smoothing = new_smooth;
@@ -1506,11 +1879,58 @@ impl StartMenuDaemon {
                 });
             }
         }
-        self.apps = scan_desktop_apps();
-        self.pins = load_pins();
-        self.control_panel_items = load_control_panel();
-        self.recent_files = read_recent_files(12);
-        self.usage = load_usage();
+        // Theme, locale and settings apply now; the app catalog is rebuilt off the UI thread
+        // and swapped in by `poll_catalog_refresh` when it is ready.
+        self.icons.clear();
+        self.rebuild_modern_tiles();
+        if !self.search_box.is_empty() {
+            self.refresh_search();
+        }
+        if self.visible {
+            self.reposition_and_paint();
+        }
+        self.request_catalog_refresh();
+    }
+
+    fn request_catalog_refresh(&mut self) {
+        if let Some(ref mut r) = self.catalog_refresh {
+            r.rerun = true;
+            return;
+        }
+        self.catalog_refresh = CatalogRefresh::spawn();
+        if self.catalog_refresh.is_none() {
+            // No thread available: build here, still bounded by the safe file reader.
+            self.apply_catalog_snapshot(CatalogSnapshot::build());
+        }
+    }
+
+    /// Swap in a finished background rebuild. True when one was applied.
+    fn poll_catalog_refresh(&mut self) -> bool {
+        let Some(ref r) = self.catalog_refresh else {
+            return false;
+        };
+        let mut wr = &r.wake_rx;
+        let mut buf = [0u8; 16];
+        while wr.read(&mut buf).unwrap_or(0) > 0 {}
+        let got = match r.rx.try_recv() {
+            Ok(snap) => Some(snap),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let rerun = self.catalog_refresh.take().is_some_and(|r| r.rerun);
+        let applied = got.map(|snap| self.apply_catalog_snapshot(snap)).is_some();
+        if rerun {
+            self.request_catalog_refresh();
+        }
+        applied
+    }
+
+    fn apply_catalog_snapshot(&mut self, snap: CatalogSnapshot) {
+        self.apps = snap.apps;
+        self.pins = snap.pins;
+        self.control_panel_items = snap.control_panel_items;
+        self.recent_files = snap.recent_files;
+        self.usage = snap.usage;
         self.icons.clear();
         self.rebuild_modern_tiles();
         self.catalog_reloads += 1;
@@ -1524,6 +1944,7 @@ impl StartMenuDaemon {
 
     fn refresh_search(&mut self) {
         let q = self.search_box.text.trim().to_string();
+        self.search_gen = self.search_gen.wrapping_add(1);
         self.scroll_offset = 0;
         self.offscreen_selection = None;
         if q.is_empty() {
@@ -1537,21 +1958,60 @@ impl StartMenuDaemon {
         self.open_folder_id = None;
         self.renaming_folder = false;
         self.page = PageMode::Search;
-        let local_hits = local_search(&self.apps, &self.control_panel_items, &q, 24);
-        self.search_hits = if let Some(sd_hits) = query_searchd(&q, 24) {
-            if !sd_hits.is_empty() {
-                merge_searchd_and_local(sd_hits, local_hits, 24)
-            } else {
-                local_hits
-            }
-        } else {
-            local_hits
-        };
+        // Immediately show local apps + Control Panel hits (zero 250 ms grab freeze!), and
+        // query `searchd` asynchronously off the UI / X11-grab thread.
+        self.search_hits = local_search(&self.apps, &self.control_panel_items, &q, 24);
+        let worker = self.search_worker.get_or_insert_with(AsyncSearchWorker::new);
+        let _ = worker.req_tx.send((self.search_gen, q));
         self.selected_idx = if self.search_hits.is_empty() {
             None
         } else {
             Some(if self.cfg.layout == MenuLayout::Modern { 2 } else { 0 })
         };
+    }
+
+    fn apply_async_search_hits(&mut self, gen_id: u64, sd_hits: Vec<SearchHit>) -> bool {
+        let Some(merged) = try_merge_async_search_hits(
+            gen_id,
+            self.search_gen,
+            self.page,
+            &self.search_box.text,
+            sd_hits,
+            &self.apps,
+            &self.control_panel_items,
+        ) else {
+            return false;
+        };
+        self.search_hits = merged;
+        if self.search_hits.is_empty() {
+            self.selected_idx = None;
+        } else if self.selected_idx.is_none() {
+            self.selected_idx = Some(if self.cfg.layout == MenuLayout::Modern { 2 } else { 0 });
+        }
+        true
+    }
+
+    fn poll_async_search(&mut self) -> bool {
+        let mut pending = Vec::new();
+        let mut worker_gone = false;
+        if let Some(ref worker) = self.search_worker {
+            worker_gone = !drain_wake_socket(&worker.wake_rx);
+            while let Ok(item) = worker.resp_rx.try_recv() {
+                pending.push(item);
+            }
+        }
+        if worker_gone {
+            // The search thread died: drop it (the next query starts a fresh one) instead of
+            // polling its closed wake socket in a tight loop.
+            self.search_worker = None;
+        }
+        let mut changed = false;
+        for (gen_id, hits) in pending {
+            if self.apply_async_search_hits(gen_id, hits) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn ordered_home_apps(&self) -> (Vec<DesktopApp>, Vec<DesktopApp>) {
@@ -1583,34 +2043,21 @@ impl StartMenuDaemon {
     }
 
     fn check_session_locked(&mut self) -> bool {
-        // Fast path (< 0.01 ms): always check live lockscreen marker file & test override immediately
-        let fast = lockwatch::session_lock_state(&lockwatch::LockCheckOptions {
-            fail_closed: false,
-            query_logind: false,
-            ..Default::default()
-        });
-        if fast == lockwatch::LockState::Locked {
-            self.last_lock_locked = true;
-            self.last_lock_check = Some(Instant::now());
-            return true;
-        }
-        // Fail-closed logind check refreshed every 500 ms (avoids spawning gdbus on rapid toggles)
-        let stale = self
-            .last_lock_check
-            .map(|t| t.elapsed() >= Duration::from_millis(500))
-            .unwrap_or(true);
-        if stale {
-            self.last_lock_locked = lockwatch::is_session_locked();
-            self.last_lock_check = Some(Instant::now());
-        }
-        self.last_lock_locked
+        self.sleep_lock
+            .as_ref()
+            .is_some_and(SleepLockWatcher::is_locked_hint)
+            || lockwatch::is_session_locked()
     }
 
     fn show(&mut self, initial_page: PageMode, initial_query: Option<String>, no_grab: bool) {
         if self.check_session_locked() {
             return;
         }
+        if !no_grab && !cfg!(test) && !paths::in_test() && self.sleep_lock.is_none() {
+            self.sleep_lock = Some(SleepLockWatcher::new(true));
+        }
         let t0 = Instant::now();
+        i18n::reload_active_locale();
         self.raw_cfg = config::read(&config_path());
         self.cfg = MenuSettings::from_raw(&self.raw_cfg, &self.table);
         if let Some(ov) = self.layout_override {
@@ -1622,6 +2069,8 @@ impl StartMenuDaemon {
             .ui_style_override
             .unwrap_or_else(|| theme::effective_ui_style(settings::ID));
         self.accent = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
+        self.theme_tokens =
+            resolve_shell_theme_tokens(self.theme_mode == ThemeMode::Light, &snap.accent);
         self.cfg.corner_radius = read_corner_radius();
         let sm = theme::font_smoothing();
         self.smoothing = sm;
@@ -1659,6 +2108,7 @@ impl StartMenuDaemon {
         self.pointer.cancel();
         self.dragging_scrollbar = None;
         self.search_mouse.reset();
+        self.power_confirm.clear();
 
         if let Some(q) = initial_query {
             self.search_box.set_text(q);
@@ -1737,7 +2187,7 @@ impl StartMenuDaemon {
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         );
         if let Some(gc) = self.gc {
-            let _ = self.surface.present(&self.conn, win, gc, self.depth);
+            let _ = self.surface.present_and_swap(&self.conn, win, gc, self.depth);
         }
         if !no_grab {
             self.prev_focus = self
@@ -1781,6 +2231,7 @@ impl StartMenuDaemon {
         self.pointer.cancel();
         self.dragging_scrollbar = None;
         self.search_mouse.reset();
+        self.power_confirm.clear();
         self.hover.reset();
         self.open_flyout = None;
         if let Some(fw) = self.flyout_win {
@@ -1801,7 +2252,9 @@ impl StartMenuDaemon {
             }
             let _ = self.conn.flush();
         }
-        // Release SHM buffer & trim glibc heap immediately (keep warm icon/glyph cache for < 5 ms reopen!)
+        // Release SHM buffer & idle sleep/search workers immediately to keep hidden RSS low!
+        self.sleep_lock = None;
+        self.search_worker = None;
         self.surface.release(&self.conn);
         self.hit_boxes.clear();
         if !self.standalone {
@@ -1810,7 +2263,18 @@ impl StartMenuDaemon {
         shm_surface::trim_heap();
     }
 
+    /// Record that the X server is gone. The event loop exits on its next check; without this
+    /// a dead X fd stays readable (POLLHUP) forever and the loop spins a CPU core.
+    fn mark_x_conn_lost(&mut self, why: &str) {
+        if !self.x_conn_lost {
+            eprintln!("{APP}: X display connection lost ({why}); exiting");
+        }
+        self.x_conn_lost = true;
+    }
+
     fn cleanup_x11(&mut self) {
+        // Also on a lost connection: requests then fail at once (no round trips here), and
+        // hide() still clears the shared "open" state file the taskbar reads.
         self.hide();
         if let Some(ref mut cm) = self.cursors {
             cm.release(&self.conn);
@@ -1863,6 +2327,7 @@ impl StartMenuDaemon {
         let pw = self.win_rect[2].max(1) as u32;
         let ph = self.win_rect[3].max(1) as u32;
         self.surface.ensure_size(&self.conn, pw, ph);
+        let _ = self.surface.sync_before_draw(&self.conn);
         self.hit_boxes.clear();
 
         match self.cfg.layout {
@@ -1871,14 +2336,17 @@ impl StartMenuDaemon {
                 let active_fly = self.open_flyout.as_ref().map(|f| &f.kind);
                 let pressed_idx = self.pointer.pressed_idx();
                 let drag_vis = self.pointer.classic_drag_visual();
+                let power_confirm_armed = self.power_confirm.armed_key(Instant::now())
+                    == Some(self.cfg.power_button.as_str());
                 self.scrollbar = None;
-                paint_classic(
+                paint_classic_with_tokens(
                     &mut self.surface,
                     &mut self.text_engine,
                     &mut self.icons,
                     &self.cfg,
                     self.theme_mode,
                     self.accent,
+                    self.theme_tokens.as_ref(),
                     self.scale,
                     self.page,
                     &self.search_box.text,
@@ -1896,6 +2364,7 @@ impl StartMenuDaemon {
                     &drag_vis,
                     active_fly,
                     self.dragging_scrollbar.is_some(),
+                    power_confirm_armed,
                     &mut self.hit_boxes,
                     &mut self.search_metrics,
                     &mut self.scrollbar,
@@ -1903,12 +2372,6 @@ impl StartMenuDaemon {
             }
             MenuLayout::Modern => {
                 let recent_apps = self.local_recent_apps(6);
-                let mut modern_apps = self.apps.clone();
-                for p in self.pins.values() {
-                    if !modern_apps.iter().any(|a| a.id == p.id) {
-                        modern_apps.push(p.clone());
-                    }
-                }
                 let pressed_idx = self.pointer.pressed_idx().or_else(|| {
                     self.grid_drag
                         .as_ref()
@@ -1942,7 +2405,7 @@ impl StartMenuDaemon {
                     .as_ref()
                     .map(|(idx, txt)| (*idx, txt.as_str()));
                 self.scrollbar = None;
-                paint_modern(
+                paint_modern_with_tokens(
                     &mut self.surface,
                     &mut self.text_engine,
                     &mut self.icons,
@@ -1950,6 +2413,7 @@ impl StartMenuDaemon {
                     self.theme_mode,
                     self.ui_style,
                     self.accent,
+                    self.theme_tokens.as_ref(),
                     self.scale,
                     self.page,
                     &self.search_box.text,
@@ -1959,7 +2423,7 @@ impl StartMenuDaemon {
                     &self.modern_tiles,
                     &self.recent_files,
                     &recent_apps,
-                    &modern_apps,
+                    &self.modern_apps,
                     self.expanded_category.as_deref(),
                     self.open_folder_id.as_deref(),
                     self.renaming_folder,
@@ -2049,7 +2513,7 @@ impl StartMenuDaemon {
         if self.reconcile_after_layout() {
             self.render_frame_only();
         }
-        let _ = self.surface.present(&self.conn, win, gc, self.depth);
+        let _ = self.surface.present_and_swap(&self.conn, win, gc, self.depth);
         // Keep open flyout stacked cleanly above main Start Menu window
         if let (Some(fw), true) = (self.flyout_win, self.open_flyout.is_some()) {
             let _ = self.conn.configure_window(
@@ -2077,14 +2541,23 @@ impl StartMenuDaemon {
         self.flyout_surface.release(&self.conn);
         if self.visible {
             if let (Some(win), Some(gc)) = (self.win, self.gc) {
-                let _ = self.surface.present(&self.conn, win, gc, self.depth);
+                let _ = self.surface.present_rect(
+                    &self.conn,
+                    win,
+                    gc,
+                    self.depth,
+                    0,
+                    0,
+                    self.surface.width() as i32,
+                    self.surface.height() as i32,
+                );
             }
         }
         let _ = self.conn.flush();
     }
 
     fn paint_flyout_window(&mut self) {
-        let (Some(fw), Some(fgc), Some(ref fly)) =
+        let (Some(fw), Some(fgc), Some(fly)) =
             (self.flyout_win, self.flyout_gc, self.open_flyout.as_ref())
         else {
             return;
@@ -2092,21 +2565,29 @@ impl StartMenuDaemon {
         let pw = fly.rect[2].max(1) as u32;
         let ph = fly.rect[3].max(1) as u32;
         self.flyout_surface.ensure_size(&self.conn, pw, ph);
-        paint_flyout(
+        paint_flyout_with_tokens(
             &mut self.flyout_surface,
             fly,
             &mut self.text_engine,
             &mut self.icons,
             &self.cfg,
             self.theme_mode,
+            self.ui_style,
             self.accent,
+            self.theme_tokens.as_ref(),
             self.scale,
         );
         let _ = self.flyout_surface.present(&self.conn, fw, fgc, self.depth);
         let _ = self.conn.flush();
     }
 
-    fn open_flyout_for(&mut self, kind: FlyoutKind, anchor_root: [i32; 4], select_first: bool) {
+    fn open_flyout_for(
+        &mut self,
+        kind: FlyoutKind,
+        anchor_root: [i32; 4],
+        select_first: bool,
+        pinned: bool,
+    ) {
         if !self.visible {
             return;
         }
@@ -2145,7 +2626,20 @@ impl StartMenuDaemon {
         let scr_w = screen.width_in_pixels as i32;
         let scr_h = screen.height_in_pixels as i32;
 
-        let mut fly = layout_flyout(
+        let modern = flyout_uses_modern(self.cfg.layout, self.ui_style);
+        // Modern footer Power popup: anchor on the footer cell (footer top .. button bottom)
+        // so the popup sits a clean gap ABOVE the footer bar, never over a footer button.
+        let anchor_root = if self.cfg.layout == MenuLayout::Modern
+            && matches!(kind, FlyoutKind::Power { exclude_main: false })
+        {
+            modern_power_anchor(anchor_root, self.win_rect, &self.cfg, self.scale)
+        } else {
+            anchor_root
+        };
+        // A hover tooltip must never sit under (and peek out of) an open popup.
+        self.hover.active_tooltip = None;
+        self.hover.tooltip_hover = None;
+        let mut fly = layout_flyout_styled(
             kind,
             items,
             anchor_root,
@@ -2156,7 +2650,9 @@ impl StartMenuDaemon {
             self.cfg.font_px,
             self.cfg.icon_size,
             &mut self.text_engine,
+            modern,
         );
+        fly.pinned = pinned;
         if select_first {
             fly.select_first();
         }
@@ -2200,17 +2696,24 @@ impl StartMenuDaemon {
             }
         };
 
+        // Crisp X11 SHAPE rounded corners in Modern (reset to a plain rectangle in Classic,
+        // so a live Classic <-> Modern switch never leaves a stale mask behind).
+        let shape_r = flyout_shape_radius_px(modern, rect[2], rect[3], self.scale);
+        apply_rounded_shape_mask(&self.conn, fw, rect[2], rect[3], shape_r);
+
         // Paint into MIT-SHM BEFORE mapping for zero uncomposited flash!
         self.flyout_surface
             .ensure_size(&self.conn, rect[2].max(1) as u32, rect[3].max(1) as u32);
-        paint_flyout(
+        paint_flyout_with_tokens(
             &mut self.flyout_surface,
             &fly,
             &mut self.text_engine,
             &mut self.icons,
             &self.cfg,
             self.theme_mode,
+            self.ui_style,
             self.accent,
+            self.theme_tokens.as_ref(),
             self.scale,
         );
         self.open_flyout = Some(fly);
@@ -2338,7 +2841,7 @@ impl StartMenuDaemon {
                     }
                 }
                 PendingHoverOp::OpenFlyout { kind, anchor_root } => {
-                    self.open_flyout_for(kind, anchor_root, false);
+                    self.open_flyout_for(kind, anchor_root, false, false);
                 }
                 PendingHoverOp::CloseFlyout => {
                     self.close_flyout();
@@ -2347,6 +2850,7 @@ impl StartMenuDaemon {
             }
         }
         if self.cfg.layout == MenuLayout::Modern
+            && self.open_flyout.is_none()
             && self.hover.check_tooltip_due(now, &self.hit_boxes)
         {
             self.paint();
@@ -2390,13 +2894,31 @@ impl StartMenuDaemon {
             }
         };
         let anchor = self.anchor_for_action(|a| kind.matches_hit_action(a, self.page));
-        self.open_flyout_for(kind, anchor, false);
+        self.open_flyout_for(kind, anchor, false, true);
         self.open_flyout.is_some()
     }
 
-    fn save_composite_png(&self, out_path: &PathBuf) -> Result<(), String> {
+    fn save_composite_png(&mut self, out_path: &Path) -> Result<(), String> {
+        self.render_frame_only();
+        let file = create_shot_file_exclusive(out_path)?;
         let Some(ref fly) = self.open_flyout else {
-            return self.surface.save_png(out_path);
+            let w = self.surface.width();
+            let h = self.surface.height();
+            let src = self.surface.pixels();
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xff;
+            }
+            let mut enc = png::Encoder::new(file, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| format!("png hdr: {e}"))?;
+            return writer
+                .write_image_data(&rgba)
+                .map_err(|e| format!("png write: {e}"));
         };
         let mr = self.win_rect;
         let fr = fly.rect;
@@ -2408,7 +2930,7 @@ impl StartMenuDaemon {
         let ch = (max_y - min_y).max(1) as u32;
         let mut rgba = vec![0u8; (cw * ch * 4) as usize];
         // Neutral dark backdrop where main + flyout bounding box has empty corner space
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 0x16;
             px[1] = 0x16;
             px[2] = 0x18;
@@ -2444,7 +2966,6 @@ impl StartMenuDaemon {
         blit(&mut rgba, &self.surface, mr[0] - min_x, mr[1] - min_y);
         blit(&mut rgba, &self.flyout_surface, fr[0] - min_x, fr[1] - min_y);
 
-        let file = fs::File::create(out_path).map_err(|e| format!("create png: {e}"))?;
         let mut enc = png::Encoder::new(file, cw, ch);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
@@ -2488,8 +3009,35 @@ impl StartMenuDaemon {
         let depth = self.depth;
         let conn = &self.conn;
         let surf = &self.surface;
+        let fw_opt = if self.open_flyout.is_some() {
+            self.flyout_win.zip(self.flyout_gc)
+        } else {
+            None
+        };
+        let fsurf = &self.flyout_surface;
         let mut on_expose = || {
-            let _ = surf.present(conn, win, gc, depth);
+            let _ = surf.present_rect(
+                conn,
+                win,
+                gc,
+                depth,
+                0,
+                0,
+                surf.width() as i32,
+                surf.height() as i32,
+            );
+            if let Some((fw, fgc)) = fw_opt {
+                let _ = fsurf.present_rect(
+                    conn,
+                    fw,
+                    fgc,
+                    depth,
+                    0,
+                    0,
+                    fsurf.width() as i32,
+                    fsurf.height() as i32,
+                );
+            }
             let _ = conn.flush();
         };
         let chosen = if let Some(ref mut eng) = self.text_engine {
@@ -2509,8 +3057,29 @@ impl StartMenuDaemon {
         } else {
             None
         };
-        // Immediately re-present host surface after menu closes (zero uncomposited ghosts)
-        let _ = self.surface.present(&self.conn, win, gc, self.depth);
+        // Immediately re-present host surface & open flyout after menu closes (zero uncomposited ghosts)
+        let _ = self.surface.present_rect(
+            &self.conn,
+            win,
+            gc,
+            self.depth,
+            0,
+            0,
+            self.surface.width() as i32,
+            self.surface.height() as i32,
+        );
+        if let Some((fw, fgc)) = fw_opt {
+            let _ = self.flyout_surface.present_rect(
+                &self.conn,
+                fw,
+                fgc,
+                self.depth,
+                0,
+                0,
+                self.flyout_surface.width() as i32,
+                self.flyout_surface.height() as i32,
+            );
+        }
         let _ = self.conn.flush();
         chosen
     }
@@ -2558,12 +3127,12 @@ impl StartMenuDaemon {
                 {
                     items.insert(
                         unpin_idx,
-                        MenuItem::action("move_down", "Move down")
+                        MenuItem::action("move_down", i18n::tr("Move down"))
                             .with_enabled(pos + 1 < vis_pin_ids.len()),
                     );
                     items.insert(
                         unpin_idx,
-                        MenuItem::action("move_up", "Move up").with_enabled(pos > 0),
+                        MenuItem::action("move_up", i18n::tr("Move up")).with_enabled(pos > 0),
                     );
                 }
             }
@@ -2768,11 +3337,11 @@ impl StartMenuDaemon {
 
     fn open_folder_context_menu(&mut self, folder_id: &str, root_x: i32, root_y: i32) {
         let items = vec![
-            MenuItem::action("open", "Open folder"),
-            MenuItem::action("rename", "Rename folder"),
-            MenuItem::action("move_front", "Move to front"),
+            MenuItem::action("open", i18n::tr("Open folder")),
+            MenuItem::action("rename", i18n::tr("Rename folder")),
+            MenuItem::action("move_front", i18n::tr("Move to front")),
             MenuItem::Separator,
-            MenuItem::action("ungroup", "Ungroup folder"),
+            MenuItem::action("ungroup", i18n::tr("Ungroup folder")),
         ];
         let light = Some(self.menu_light_flag());
         let Some(chosen) = self.popup_menu_at(&items, root_x, root_y, light) else {
@@ -2824,17 +3393,17 @@ impl StartMenuDaemon {
             _ => false,
         };
         let items = vec![
-            MenuItem::action("cut", "Cut")
+            MenuItem::action("cut", i18n::t(MsgKey::Cut))
                 .with_shortcut("Ctrl+X")
                 .with_enabled(has_sel),
-            MenuItem::action("copy", "Copy")
+            MenuItem::action("copy", i18n::t(MsgKey::Copy))
                 .with_shortcut("Ctrl+C")
                 .with_enabled(has_sel),
-            MenuItem::action("paste", "Paste")
+            MenuItem::action("paste", i18n::t(MsgKey::Paste))
                 .with_shortcut("Ctrl+V")
                 .with_enabled(can_paste),
             MenuItem::Separator,
-            MenuItem::action("select_all", "Select All")
+            MenuItem::action("select_all", i18n::t(MsgKey::SelectAll))
                 .with_shortcut("Ctrl+A")
                 .with_enabled(has_text),
         ];
@@ -2874,10 +3443,8 @@ impl StartMenuDaemon {
                     }
                 }
             }
-            "select_all" => {
-                if self.search_box.select_all() {
-                    self.paint();
-                }
+            "select_all" if self.search_box.select_all() => {
+                self.paint();
             }
             _ => {}
         }
@@ -2913,7 +3480,7 @@ impl StartMenuDaemon {
                     self.open_app_context_menu(&app_id, None, root_x, root_y);
                     return;
                 }
-                let items = vec![MenuItem::action("open", "Open")];
+                let items = vec![MenuItem::action("open", i18n::t(MsgKey::Open))];
                 let light = Some(self.menu_light_flag());
                 if self.popup_menu_at(&items, root_x, root_y, light).as_deref() == Some("open") {
                     self.execute_action(HitAction::LaunchSearch(hit.clone()), None);
@@ -2923,19 +3490,19 @@ impl StartMenuDaemon {
                 self.open_file_context_menu(&hit.path_or_id, root_x, root_y);
             }
             "calc" => {
-                let items = vec![MenuItem::action("copy", "Copy result")];
+                let items = vec![MenuItem::action("copy", i18n::tr("Copy result"))];
                 let light = Some(self.menu_light_flag());
                 if self.popup_menu_at(&items, root_x, root_y, light).as_deref() == Some("copy") {
                     if let (Some(win), Some(ref mut clip)) = (self.win, self.clipboard.as_mut()) {
-                        clip.set_text(&self.conn, win, hit.title.clone());
+                        clip.set_text(&self.conn, win, hit.path_or_id.clone());
                     }
                 }
             }
             _ => {
-                let mut items = vec![MenuItem::action("open", "Open")];
+                let mut items = vec![MenuItem::action("open", i18n::t(MsgKey::Open))];
                 if !hit.path_or_id.is_empty() {
                     items.push(MenuItem::Separator);
-                    items.push(MenuItem::action("copy", "Copy"));
+                    items.push(MenuItem::action("copy", i18n::t(MsgKey::Copy)));
                 }
                 let light = Some(self.menu_light_flag());
                 match self.popup_menu_at(&items, root_x, root_y, light).as_deref() {
@@ -2956,13 +3523,20 @@ impl StartMenuDaemon {
 
     fn open_file_context_menu(&mut self, path_str: &str, root_x: i32, root_y: i32) {
         let p = PathBuf::from(path_str);
-        let is_dir = p.is_dir();
-        let mut items = vec![MenuItem::action("open", "Open")];
+        // Known recent entries already carry their kind; anything else is probed without
+        // touching a share.
+        let is_dir = self
+            .recent_files
+            .iter()
+            .find(|f| f.path == p)
+            .map(|f| f.kind == catalog::FileKind::Folder)
+            .unwrap_or_else(|| mounts::probe(&p).is_dir());
+        let mut items = vec![MenuItem::action("open", i18n::t(MsgKey::Open))];
         if !is_dir {
-            items.push(MenuItem::action("open_loc", "Open file location"));
+            items.push(MenuItem::action("open_loc", i18n::tr("Open file location")));
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("copy_path", "Copy path"));
+        items.push(MenuItem::action("copy_path", i18n::tr("Copy path")));
         let light = Some(self.menu_light_flag());
         match self.popup_menu_at(&items, root_x, root_y, light).as_deref() {
             Some("open") => {
@@ -2972,11 +3546,11 @@ impl StartMenuDaemon {
                 self.last_action = format!("open_loc:{path_str}");
                 self.hide();
                 if !is_dryrun() {
-                    if p.exists() {
+                    if !matches!(mounts::probe(&p), mounts::Probe::Missing) {
                         let _ = paths::spawn_reaped(
                             Command::new("nfua-explorer").arg("--select").arg(&p),
                         );
-                    } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                    } else if let Some(parent) = p.parent().filter(|d| mounts::probe(d).is_dir()) {
                         let _ = paths::spawn_reaped(Command::new("nfua-explorer").arg(parent));
                     }
                 }
@@ -3134,7 +3708,46 @@ impl StartMenuDaemon {
         }
     }
 
+    fn sync_power_flyout_confirm_labels(&mut self) {
+        let armed = self
+            .power_confirm
+            .armed_key(Instant::now())
+            .map(str::to_string);
+        if let Some(ref mut fly) = self.open_flyout {
+            if matches!(fly.kind, FlyoutKind::Power { .. }) {
+                for item in &mut fly.items {
+                    if let Some(FlyoutAction::PowerAction(ref k)) = item.action {
+                        if let Some(def) = POWER_DEFS.iter().find(|d| d.key == k.as_str()) {
+                            let base = def.localized_label();
+                            if armed.as_deref() == Some(k.as_str()) {
+                                item.label = format!("{base}?");
+                                item.danger = true;
+                            } else {
+                                item.label = base.to_string();
+                                item.danger = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn execute_power(&mut self, key: &str) {
+        if self.power_confirm.check_and_advance(key, Instant::now()) == PowerConfirmOutcome::Armed {
+            self.last_action = format!("power_confirm:{key}");
+            self.sync_power_flyout_confirm_labels();
+            self.paint();
+            if self.open_flyout.is_some() {
+                self.paint_flyout_window();
+            }
+            return;
+        }
+        self.execute_power_confirmed(key);
+    }
+
+    fn execute_power_confirmed(&mut self, key: &str) {
+        self.power_confirm.clear();
         self.last_action = format!("power:{key}");
         self.hide();
         if power_refused() {
@@ -3166,6 +3779,10 @@ impl StartMenuDaemon {
     }
 
     fn execute_action(&mut self, action: HitAction, _click_root: Option<(i32, i32)>) {
+        if !matches!(action, HitAction::PowerMain)
+            && self.power_confirm.clear() {
+                self.sync_power_flyout_confirm_labels();
+            }
         match action {
             HitAction::ToggleAllPrograms => {
                 self.hover.disarm_all_programs();
@@ -3274,10 +3891,7 @@ impl StartMenuDaemon {
                                 if let Some((cmd, args)) = hit.argv.split_first() {
                                     if hit.terminal {
                                         let _ = paths::spawn_reaped(
-                                            Command::new("xfce4-terminal")
-                                                .arg("-x")
-                                                .arg(cmd)
-                                                .args(args),
+                                            &mut catalog::terminal_command(cmd, args),
                                         );
                                     } else {
                                         let _ = paths::spawn_reaped(Command::new(cmd).args(args));
@@ -3294,10 +3908,7 @@ impl StartMenuDaemon {
                             if let Some((cmd, args)) = hit.argv.split_first() {
                                 if hit.terminal {
                                     let _ = paths::spawn_reaped(
-                                        Command::new("xfce4-terminal")
-                                            .arg("-x")
-                                            .arg(cmd)
-                                            .args(args),
+                                        &mut catalog::terminal_command(cmd, args),
                                     );
                                 } else {
                                     let _ = paths::spawn_reaped(Command::new(cmd).args(args));
@@ -3361,9 +3972,10 @@ impl StartMenuDaemon {
                 let h = home_dir();
                 match label.as_str() {
                     "user" => self.open_dir_external(h),
-                    "Documents" => self.open_dir_external(h.join("Documents")),
-                    "Pictures" => self.open_dir_external(h.join("Pictures")),
-                    "Downloads" => self.open_dir_external(h.join("Downloads")),
+                    "Documents" => self.open_dir_external(xdg_user_dir("DOCUMENTS", "Documents")),
+                    "Pictures" => self.open_dir_external(xdg_user_dir("PICTURES", "Pictures")),
+                    "Videos" => self.open_dir_external(xdg_user_dir("VIDEOS", "Videos")),
+                    "Downloads" => self.open_dir_external(xdg_user_dir("DOWNLOAD", "Downloads")),
                     "This PC" | "My PC" => {
                         self.last_action = "this_pc".into();
                         self.hide();
@@ -3410,7 +4022,7 @@ impl StartMenuDaemon {
             HitAction::RecentItemsMenu => {
                 self.hover.pending = None;
                 let anchor = self.anchor_for_action(|a| matches!(a, HitAction::RecentItemsMenu));
-                self.open_flyout_for(FlyoutKind::RecentItems, anchor, false);
+                self.open_flyout_for(FlyoutKind::RecentItems, anchor, false, true);
             }
             HitAction::ControlPanelMenu => {
                 // Clicking Control Panel itself launches Control Panel (matching Python 1:1);
@@ -3436,7 +4048,7 @@ impl StartMenuDaemon {
                     self.paint();
                 } else {
                     let anchor = self.anchor_for_action(|a| matches!(a, HitAction::PowerMenu));
-                    self.open_flyout_for(kind, anchor, false);
+                    self.open_flyout_for(kind, anchor, false, true);
                 }
             }
             HitAction::Scrollbar => {}
@@ -3453,13 +4065,20 @@ impl StartMenuDaemon {
         let alt = (state & 0x08) != 0;
         let g0 = self.phys_keys.group0_keysym(kc);
 
-        // 0. Escape cancels any active drag or held mouse press first (never launches, keeps menu open!)
-        if self.phys_keys.is_keycode(kc, XK_ESCAPE) && self.cancel_pointer_interaction() {
-            self.paint();
-            if self.open_flyout.is_some() {
-                self.paint_flyout_window();
+        // 0. Escape cancels any active drag, held mouse press, or armed power confirm first!
+        if self.phys_keys.is_keycode(kc, XK_ESCAPE) {
+            let mut cancelled = self.cancel_pointer_interaction();
+            if self.power_confirm.clear() {
+                self.sync_power_flyout_confirm_labels();
+                cancelled = true;
             }
-            return false;
+            if cancelled {
+                self.paint();
+                if self.open_flyout.is_some() {
+                    self.paint_flyout_window();
+                }
+                return false;
+            }
         }
 
         // 1. Folder Rename Input Mode
@@ -3594,45 +4213,13 @@ impl StartMenuDaemon {
             self.classic_keyboard_step(down);
             return false;
         }
-        if self.phys_keys.is_keycode(kc, XK_DOWN) || self.phys_keys.is_keycode(kc, XK_TAB) {
-            if !self.hit_boxes.is_empty() {
-                let step = if self.cfg.layout == MenuLayout::Modern
-                    && self.page == PageMode::Home
-                    && self.open_folder_id.is_none()
-                    && !self.phys_keys.is_keycode(kc, XK_TAB)
-                {
-                    self.cfg.modern_spec().cols
-                } else {
-                    1
-                };
-                let next = match self.selected_idx {
-                    None => 0,
-                    Some(i) => (i + step).min(self.hit_boxes.len() - 1),
-                };
-                self.selected_idx = Some(next);
-                self.offscreen_selection = None;
-                self.paint();
-            }
-            return false;
-        }
-        if self.phys_keys.is_keycode(kc, XK_UP) {
-            if !self.hit_boxes.is_empty() {
-                let step = if self.cfg.layout == MenuLayout::Modern
-                    && self.page == PageMode::Home
-                    && self.open_folder_id.is_none()
-                {
-                    self.cfg.modern_spec().cols
-                } else {
-                    1
-                };
-                let next = match self.selected_idx {
-                    None => self.hit_boxes.len() - 1,
-                    Some(i) => i.saturating_sub(step),
-                };
-                self.selected_idx = Some(next);
-                self.offscreen_selection = None;
-                self.paint();
-            }
+        if self.phys_keys.is_keycode(kc, XK_DOWN)
+            || self.phys_keys.is_keycode(kc, XK_TAB)
+            || self.phys_keys.is_keycode(kc, XK_UP)
+        {
+            let down = !self.phys_keys.is_keycode(kc, XK_UP);
+            let is_tab = self.phys_keys.is_keycode(kc, XK_TAB);
+            self.modern_keyboard_step(down, is_tab);
             return false;
         }
 
@@ -3678,19 +4265,13 @@ impl StartMenuDaemon {
                                 hb.h,
                             ];
                             self.hover.pending = None;
-                            self.open_flyout_for(kind, anchor, true);
+                            self.open_flyout_for(kind, anchor, true, true);
                             return false;
                         }
                     }
                 }
             } else if self.cfg.layout == MenuLayout::Modern && !self.hit_boxes.is_empty() {
-                let next = match self.selected_idx {
-                    None => 0,
-                    Some(i) => (i + 1).min(self.hit_boxes.len() - 1),
-                };
-                self.selected_idx = Some(next);
-                self.offscreen_selection = None;
-                self.paint();
+                self.modern_keyboard_horiz(true);
             }
             return false;
         }
@@ -3704,10 +4285,7 @@ impl StartMenuDaemon {
                 return false;
             }
             if self.cfg.layout == MenuLayout::Modern && !self.hit_boxes.is_empty() {
-                if let Some(i) = self.selected_idx {
-                    self.selected_idx = Some(i.saturating_sub(1));
-                    self.paint();
-                }
+                self.modern_keyboard_horiz(false);
             }
             return false;
         }
@@ -3857,6 +4435,209 @@ impl StartMenuDaemon {
         }
     }
 
+    /// Modern Up / Down / Tab: skip non-content chrome (`FocusSearch`, `Scrollbar`, header `Back`
+    /// buttons, folder scrims, footer) and auto-scroll `scroll_offset` to keep the highlighted item
+    /// inside the viewport!
+    fn modern_keyboard_step(&mut self, down: bool, is_tab: bool) {
+        self.offscreen_selection = None;
+        let open_folder = self.open_folder_id.is_some();
+        let candidates = modern_nav_candidates(&self.hit_boxes, self.page, open_folder);
+        if candidates.is_empty() {
+            return;
+        }
+        let cur = self.selected_idx.filter(|i| candidates.contains(i));
+        let can_scroll_down = self
+            .scrollbar
+            .map(|sb| (self.scroll_offset as i32) < sb.max_scroll)
+            .unwrap_or(false);
+
+        // Modern Home (no open folder): Pinned Grid + optional Recent list below it
+        if self.page == PageMode::Home && !open_folder {
+            let cols = self.cfg.modern_spec().cols.max(1);
+            let r_cols = self.cfg.modern_spec().recent_cols.max(1);
+            let grid_cands: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| self.hit_boxes.get(i).and_then(|b| b.tile_idx).is_some())
+                .collect();
+            let recent_cands: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&i| self.hit_boxes.get(i).and_then(|b| b.tile_idx).is_none())
+                .collect();
+
+            if is_tab {
+                if down && cur == grid_cands.last().copied() && can_scroll_down {
+                    self.scroll_offset += 1;
+                    self.render_frame_only();
+                    let next_grid: Vec<usize> =
+                        modern_nav_candidates(&self.hit_boxes, self.page, false)
+                            .into_iter()
+                            .filter(|&i| self.hit_boxes.get(i).and_then(|b| b.tile_idx).is_some())
+                            .collect();
+                    if let Some(&last_row_first) = next_grid
+                        .get(next_grid.len().saturating_sub(cols))
+                        .or_else(|| next_grid.last())
+                    {
+                        self.selected_idx = Some(last_row_first);
+                    }
+                    self.paint();
+                    return;
+                }
+                let next = classic_nav_step(&candidates, cur, down);
+                if next != self.selected_idx {
+                    self.selected_idx = next;
+                    self.paint();
+                }
+                return;
+            }
+
+            let Some(c_idx) = cur else {
+                self.selected_idx = Some(if down {
+                    candidates[0]
+                } else {
+                    *candidates.last().unwrap()
+                });
+                self.paint();
+                return;
+            };
+
+            if let Some(gpos) = grid_cands.iter().position(|&i| i == c_idx) {
+                let col = gpos % cols;
+                if down {
+                    if gpos + cols < grid_cands.len() {
+                        self.selected_idx = Some(grid_cands[gpos + cols]);
+                        self.paint();
+                    } else if can_scroll_down {
+                        self.scroll_offset += 1;
+                        self.render_frame_only();
+                        let next_grid: Vec<usize> =
+                            modern_nav_candidates(&self.hit_boxes, self.page, false)
+                                .into_iter()
+                                .filter(|&i| {
+                                    self.hit_boxes.get(i).and_then(|b| b.tile_idx).is_some()
+                                })
+                                .collect();
+                        if !next_grid.is_empty() {
+                            let last_row_start = ((next_grid.len() - 1) / cols) * cols;
+                            let target = (last_row_start + col).min(next_grid.len() - 1);
+                            self.selected_idx = Some(next_grid[target]);
+                        }
+                        self.paint();
+                    } else if !recent_cands.is_empty() {
+                        self.selected_idx = Some(recent_cands[0]);
+                        self.paint();
+                    } else if gpos + 1 < grid_cands.len() {
+                        self.selected_idx = Some(*grid_cands.last().unwrap());
+                        self.paint();
+                    }
+                } else if gpos >= cols {
+                    self.selected_idx = Some(grid_cands[gpos - cols]);
+                    self.paint();
+                } else if self.scroll_offset > 0 {
+                    self.scroll_offset -= 1;
+                    self.render_frame_only();
+                    let next_grid: Vec<usize> =
+                        modern_nav_candidates(&self.hit_boxes, self.page, false)
+                            .into_iter()
+                            .filter(|&i| self.hit_boxes.get(i).and_then(|b| b.tile_idx).is_some())
+                            .collect();
+                    if !next_grid.is_empty() {
+                        self.selected_idx = Some(next_grid[col.min(next_grid.len() - 1)]);
+                    }
+                    self.paint();
+                }
+                return;
+            }
+
+            if let Some(rpos) = recent_cands.iter().position(|&i| i == c_idx) {
+                if down {
+                    let target = (rpos + r_cols).min(recent_cands.len() - 1);
+                    if self.selected_idx != Some(recent_cands[target]) {
+                        self.selected_idx = Some(recent_cands[target]);
+                        self.paint();
+                    }
+                } else if rpos >= r_cols {
+                    self.selected_idx = Some(recent_cands[rpos - r_cols]);
+                    self.paint();
+                } else if let Some(&last_tile) = grid_cands.last() {
+                    self.selected_idx = Some(last_tile);
+                    self.paint();
+                }
+                return;
+            }
+        }
+
+        // Scrollable vertical lists (`AllPrograms`, `Search`) and Folder Overlay
+        let at_last = cur == candidates.last().copied();
+        let at_first = cur == candidates.first().copied();
+        if !open_folder
+            && ((down && at_last && can_scroll_down) || (!down && at_first && self.scroll_offset > 0))
+        {
+            let cur_action = cur
+                .and_then(|i| self.hit_boxes.get(i))
+                .map(|b| b.action.clone());
+            loop {
+                let max = self
+                    .scrollbar
+                    .map(|sb| sb.max_scroll.max(0) as usize)
+                    .unwrap_or(0);
+                if down {
+                    if self.scroll_offset >= max {
+                        break;
+                    }
+                    self.scroll_offset += 1;
+                } else {
+                    if self.scroll_offset == 0 {
+                        break;
+                    }
+                    self.scroll_offset -= 1;
+                }
+                self.render_frame_only();
+                let cands_now = modern_nav_candidates(&self.hit_boxes, self.page, false);
+                if cands_now.is_empty() {
+                    break;
+                }
+                let edge = if down {
+                    *cands_now.last().unwrap()
+                } else {
+                    cands_now[0]
+                };
+                let differs = match (&cur_action, self.hit_boxes.get(edge)) {
+                    (Some(a), Some(b)) => !same_hit_action(a, &b.action),
+                    _ => true,
+                };
+                if differs {
+                    self.selected_idx = Some(edge);
+                    break;
+                }
+            }
+            self.paint();
+            return;
+        }
+
+        let next = classic_nav_step(&candidates, cur, down);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.paint();
+        }
+    }
+
+    fn modern_keyboard_horiz(&mut self, right: bool) {
+        let open_folder = self.open_folder_id.is_some();
+        let candidates = modern_nav_candidates(&self.hit_boxes, self.page, open_folder);
+        if candidates.is_empty() {
+            return;
+        }
+        let cur = self.selected_idx.filter(|i| candidates.contains(i));
+        let next = classic_nav_step(&candidates, cur, right);
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.offscreen_selection = None;
+            self.paint();
+        }
+    }
+
     fn evaluate_grid_drag(&mut self, mx: i32, my: i32) {
         let Some(ref mut drag) = self.grid_drag else {
             return;
@@ -3991,10 +4772,9 @@ impl StartMenuDaemon {
             json!((self.last_open_ms * 100.0).round() / 100.0),
         );
         m.insert("last_action".into(), json!(self.last_action));
-        m.insert("user".into(), json!(display_user_raw()));
+        // No user name or absolute paths in status output; it gets pasted into bug reports.
         m.insert("display".into(), json!(env::var("DISPLAY").unwrap_or_default()));
-        m.insert("socket".into(), json!(socket_path().to_string_lossy()));
-        m.insert("config".into(), json!(config_path().to_string_lossy()));
+        m.insert("config_present".into(), json!(config_path().is_file()));
         m.insert("theme".into(), json!(self.theme_mode.as_str()));
         m.insert("ui_style".into(), json!(self.ui_style.as_str()));
         m.insert("smoothing".into(), json!(self.smoothing.as_str()));
@@ -4210,18 +4990,23 @@ impl StartMenuDaemon {
         // across BOTH the main Start Menu window and any open flyout popup window!
         let mut pending_motion_root: Option<(i32, i32)> = None;
 
-        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+        loop {
+            let ev = match self.conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => break,
+                Err(e) => {
+                    // x11rb reports EOF / I/O errors on every later call too: never retry.
+                    self.mark_x_conn_lost(&e.to_string());
+                    break;
+                }
+            };
             match ev {
                 Event::MappingNotify(_) => {
                     self.phys_keys = PhysicalKeys::from_connection(&self.conn);
                     self.kb_map.reload(&self.conn);
                 }
                 // An XKB-aware client gets XKB NewKeyboard/Map notifies instead of MappingNotify.
-                Event::Unknown(ref raw)
-                    if self
-                        .xkb_event
-                        .is_some_and(|code| nfua_common_rs::xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, self.xkb_event) => {
                     self.phys_keys = PhysicalKeys::from_connection(&self.conn);
                     self.kb_map.reload(&self.conn);
                 }
@@ -4551,9 +5336,30 @@ impl StartMenuDaemon {
                                 }
                                 self.paint_flyout_window();
                             }
-                        } else if bp.detail == 3 && self.cancel_pointer_interaction() {
-                            self.paint();
-                            self.paint_flyout_window();
+                        } else if bp.detail == 3 {
+                            if self.cancel_pointer_interaction() {
+                                self.paint();
+                                self.paint_flyout_window();
+                            }
+                            let fly_action = self.open_flyout.as_ref().and_then(|f| {
+                                let idx = f.hit_test_root(rx, ry)?;
+                                f.items.get(idx).and_then(|it| it.action.clone())
+                            });
+                            match fly_action {
+                                Some(FlyoutAction::LaunchApp(app_id)) => {
+                                    self.hover.pending = None;
+                                    active_grab.release_all();
+                                    *last_grab_attempt = None;
+                                    self.open_app_context_menu(&app_id, None, rx, ry);
+                                }
+                                Some(FlyoutAction::OpenRecentFile(path)) => {
+                                    self.hover.pending = None;
+                                    active_grab.release_all();
+                                    *last_grab_attempt = None;
+                                    self.open_file_context_menu(&path, rx, ry);
+                                }
+                                _ => {}
+                            }
                         }
                         continue;
                     }
@@ -4578,7 +5384,7 @@ impl StartMenuDaemon {
                             self.paint();
                             continue;
                         }
-                        // Right-click context menu! Close any hover flyout & release Start Menu grab first.
+                        // Right-click context menu! Close any hover flyout, and only release grab when opening a menu.
                         self.close_flyout();
                         self.hover.pending = None;
                         if let Some(hb) = self
@@ -4588,8 +5394,10 @@ impl StartMenuDaemon {
                             .find(|b| b.contains(mx, my))
                             .cloned()
                         {
-                            active_grab.release_all();
-                            *last_grab_attempt = None;
+                            if has_context_menu(&hb.action) {
+                                active_grab.release_all();
+                                *last_grab_attempt = None;
+                            }
                             match hb.action {
                                 HitAction::LaunchApp(app_id) => {
                                     self.open_app_context_menu(
@@ -4610,22 +5418,48 @@ impl StartMenuDaemon {
                                 }
                                 HitAction::AccountButton => {
                                     let items = vec![
-                                        MenuItem::action("open_home", "Open user folder"),
+                                        MenuItem::action("open_home", i18n::tr("Open user folder")),
                                         MenuItem::Separator,
-                                        MenuItem::action("pwr:lock", "Lock"),
-                                        MenuItem::action("pwr:logoff", "Sign out"),
+                                        MenuItem::action("pwr:lock", i18n::t(MsgKey::Lock)),
+                                        MenuItem::action("pwr:logoff", i18n::t(MsgKey::SignOut)),
                                     ];
                                     let light = Some(self.menu_light_flag());
                                     if let Some(id) = self.popup_menu_at(&items, rx, ry, light) {
                                         if id == "open_home" {
                                             self.open_dir_external(home_dir());
                                         } else if let Some(k) = id.strip_prefix("pwr:") {
-                                            self.execute_power(k);
+                                            if is_destructive_power_key(k) {
+                                                let confirm_lbl = format!(
+                                                    "{}?",
+                                                    POWER_DEFS
+                                                        .iter()
+                                                        .find(|d| d.key == k)
+                                                        .map(|d| d.localized_label())
+                                                        .unwrap_or(k)
+                                                );
+                                                let c_items = vec![
+                                                    MenuItem::action("confirm", confirm_lbl),
+                                                    MenuItem::action(
+                                                        "cancel",
+                                                        i18n::t(MsgKey::Cancel),
+                                                    ),
+                                                ];
+                                                if self
+                                                    .popup_menu_at(&c_items, rx, ry, light)
+                                                    .as_deref()
+                                                    == Some("confirm")
+                                                {
+                                                    self.execute_power_confirmed(k);
+                                                }
+                                            } else {
+                                                self.execute_power(k);
+                                            }
                                         }
                                     }
                                 }
                                 HitAction::RightItem(ref lbl) if lbl == "This PC" || lbl == "My PC" => {
-                                    let items = vec![MenuItem::action("props", "Properties")];
+                                    let items =
+                                        vec![MenuItem::action("props", i18n::t(MsgKey::Properties))];
                                     let light = Some(self.menu_light_flag());
                                     if let Some(id) = self.popup_menu_at(&items, rx, ry, light) {
                                         if id == "props" {
@@ -4774,12 +5608,33 @@ impl StartMenuDaemon {
     fn run_loop(&mut self, mut server: Option<&mut LineServer>, exit_on_hide: bool) {
         let xfd = self.conn.stream().as_raw_fd();
         let wfd = self.watcher.as_ref().map(|w| w.raw_fd()).unwrap_or(-1);
+        let lwfd = self
+            .locale_watcher
+            .as_ref()
+            .map(|w| w.as_raw_fd())
+            .unwrap_or(-1);
 
         let mut active_grab = ActiveInputGrab::default();
         let mut last_grab_attempt: Option<Instant> = None;
         let conn_ptr: *const RustConnection = &self.conn;
 
-        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+        while !STOP_REQUESTED.load(Ordering::SeqCst) && !self.x_conn_lost {
+            if self
+                .sleep_lock
+                .as_mut()
+                .is_some_and(SleepLockWatcher::drain_and_take_dismiss)
+                || (self.visible && lockwatch::has_live_lock_marker())
+            {
+                if self.visible {
+                    self.hide();
+                }
+                active_grab.release_all();
+                last_grab_attempt = None;
+            }
+            if self.poll_async_search() && self.visible {
+                self.paint();
+            }
+            self.poll_catalog_refresh();
             if exit_on_hide && !self.visible {
                 break;
             }
@@ -4804,6 +5659,9 @@ impl StartMenuDaemon {
 
             // Drain any X11 events already queued in x11rb's buffer (e.g. during grab replies)
             self.drain_x11_events(&mut active_grab, &mut last_grab_attempt);
+            if self.x_conn_lost {
+                break;
+            }
             self.process_due_hover_timers();
 
             if exit_on_hide && !self.visible {
@@ -4848,6 +5706,43 @@ impl StartMenuDaemon {
             } else {
                 None
             };
+            let lwfd_idx = if lwfd >= 0 {
+                let idx = fds.len();
+                fds.push(libc::pollfd {
+                    fd: lwfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+            let swfd = self
+                .search_worker
+                .as_ref()
+                .map_or(-1, |w| w.wake_rx.as_raw_fd());
+            let slfd = self.sleep_lock.as_ref().map_or(-1, SleepLockWatcher::wake_fd);
+            if let Some(ref r) = self.catalog_refresh {
+                fds.push(libc::pollfd {
+                    fd: r.wake_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if swfd >= 0 {
+                fds.push(libc::pollfd {
+                    fd: swfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if slfd >= 0 {
+                fds.push(libc::pollfd {
+                    fd: slfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             if let Some(ref srv) = server {
                 for cfd in srv.client_fds() {
                     fds.push(libc::pollfd {
@@ -4869,30 +5764,87 @@ impl StartMenuDaemon {
                     -1
                 };
             if self.visible {
-                if let Some(ht) = self.hover.poll_timeout_ms(Instant::now()) {
+                let now = Instant::now();
+                if let Some(ht) = self.hover.poll_timeout_ms(now) {
                     poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, ht as libc::c_int);
+                }
+                if let Some(pt) = self.power_confirm.remaining_ms(now) {
+                    poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, pt as libc::c_int);
                 }
             }
             let rc = poll_until_signal(&mut fds, poll_timeout_ms);
             if rc < 0 {
                 continue;
             }
+            // fds[0] is the X connection. Hang-up / error means the server is gone; drain what
+            // it sent before closing, then leave (checked below, before any IPC is answered).
+            let x_revents = fds[0].revents;
+            if (x_revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.drain_x11_events(&mut active_grab, &mut last_grab_attempt);
+                self.mark_x_conn_lost("hang-up on the X socket");
+                break;
+            }
+
+            if self.power_confirm.expire_if_due(Instant::now()) {
+                self.sync_power_flyout_confirm_labels();
+                if self.visible {
+                    self.paint();
+                    if self.open_flyout.is_some() {
+                        self.paint_flyout_window();
+                    }
+                }
+            }
+
+            if self
+                .sleep_lock
+                .as_mut()
+                .is_some_and(SleepLockWatcher::drain_and_take_dismiss)
+                || (self.visible && lockwatch::has_live_lock_marker())
+            {
+                if self.visible {
+                    self.hide();
+                }
+                active_grab.release_all();
+                last_grab_attempt = None;
+            }
+            if self.poll_async_search() && self.visible {
+                self.paint();
+            }
+            self.poll_catalog_refresh();
 
             self.drain_x11_events(&mut active_grab, &mut last_grab_attempt);
+            if self.x_conn_lost {
+                // Don't answer IPC from a dead display: a new session's client must see this
+                // instance as gone, not get an "OK" for a menu nobody can see.
+                break;
+            }
             self.process_due_hover_timers();
 
             if exit_on_hide && !self.visible {
                 break;
             }
 
+            let mut watched_changed = false;
             if let Some(wi) = wfd_idx {
                 if (fds[wi].revents & libc::POLLIN) != 0 {
                     if let Some(ref mut w) = self.watcher {
                         if !w.drain_changed_dirs().is_empty() {
-                            self.reload_all_live();
+                            watched_changed = true;
                         }
                     }
                 }
+            }
+            if let Some(lwi) = lwfd_idx {
+                if (fds[lwi].revents & libc::POLLIN) != 0 {
+                    if let Some(ref mut lw) = self.locale_watcher {
+                        if !lw.drain_changes().is_empty() {
+                            watched_changed = true;
+                        }
+                    }
+                }
+            }
+            if watched_changed {
+                self.reload_all_live();
             }
 
             let mut quit_now = false;
@@ -4975,8 +5927,14 @@ impl StartMenuDaemon {
                         });
                     }
                     if let Some(path) = msg.strip_prefix("SHOT ") {
+                        if !is_test_display_mode() {
+                            return Some("ERR SHOT disabled outside test mode".into());
+                        }
                         if self.visible {
-                            let _ = self.save_composite_png(&PathBuf::from(path.trim()));
+                            match self.save_composite_png(&PathBuf::from(path.trim())) {
+                                Ok(()) => return Some("OK".into()),
+                                Err(e) => return Some(format!("ERR {e}")),
+                            }
                         }
                         return Some("OK".into());
                     }
@@ -5047,6 +6005,21 @@ impl StartMenuDaemon {
 // Entrypoint & Front-End CLI Hooks
 // ---------------------------------------------------------------------------
 
+/// Root-space anchor for the Modern footer Power popup: the Power button's column, from the
+/// footer bar top down to the button's bottom edge (`layout_flyout_styled` places the popup
+/// `MODERN_POWER_GAP_LPX` above `anchor[1]`).
+pub(crate) fn modern_power_anchor(
+    btn_root: [i32; 4],
+    win_rect: [i32; 4],
+    cfg: &MenuSettings,
+    scale: f32,
+) -> [i32; 4] {
+    let footer_top = win_rect[1] + modern_footer_top(win_rect[3], cfg, scale);
+    let top = footer_top.min(btn_root[1]);
+    let bottom = btn_root[1] + btn_root[3];
+    [btn_root[0], top, btn_root[2], (bottom - top).max(1)]
+}
+
 fn build_app_context_menu_items(
     is_pinned: bool,
     is_modern: bool,
@@ -5055,8 +6028,8 @@ fn build_app_context_menu_items(
     pinned_folders: &[PinnedFolder],
 ) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("open", "Open"),
-        MenuItem::action("run_admin", "Run as administrator"),
+        MenuItem::action("open", i18n::t(MsgKey::Open)),
+        MenuItem::action("run_admin", i18n::tr("Run as administrator")),
     ];
     if !app_actions.is_empty() {
         items.push(MenuItem::Separator);
@@ -5070,37 +6043,37 @@ fn build_app_context_menu_items(
     }
     items.push(MenuItem::Separator);
     if is_modern && is_pinned && folder_id.is_none() {
-        items.push(MenuItem::action("move_front", "Move to front"));
-        items.push(MenuItem::action("new_folder", "New folder with this app"));
+        items.push(MenuItem::action("move_front", i18n::tr("Move to front")));
+        items.push(MenuItem::action("new_folder", i18n::tr("New folder with this app")));
         if !pinned_folders.is_empty() {
             let subs: Vec<MenuItem> = pinned_folders
                 .iter()
                 .map(|f| MenuItem::action(format!("add_folder:{}", f.id), &f.name))
                 .collect();
-            items.push(MenuItem::submenu("Add to folder", subs));
+            items.push(MenuItem::submenu(i18n::tr("Add to folder"), subs));
         }
         items.push(MenuItem::Separator);
     }
     if let Some(fid) = folder_id {
         items.push(MenuItem::action(
             format!("rm_folder:{fid}"),
-            "Remove from folder",
+            i18n::tr("Remove from folder"),
         ));
         items.push(MenuItem::Separator);
     }
     items.push(MenuItem::action(
         if is_pinned { "unpin_start" } else { "pin_start" },
         if is_pinned {
-            "Unpin from Start Menu"
+            i18n::tr("Unpin from Start Menu")
         } else {
-            "Pin to Start Menu"
+            i18n::tr("Pin to Start Menu")
         },
     ));
-    items.push(MenuItem::action("pin_taskbar", "Pin to taskbar"));
-    items.push(MenuItem::action("desktop_shortcut", "Create Desktop Shortcut"));
+    items.push(MenuItem::action("pin_taskbar", i18n::tr("Pin to taskbar")));
+    items.push(MenuItem::action("desktop_shortcut", i18n::tr("Create Desktop Shortcut")));
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("open_loc", "Open File Location").with_icon("nfua-explorer"));
-    items.push(MenuItem::action("uninstall", "Uninstall"));
+    items.push(MenuItem::action("open_loc", i18n::tr("Open File Location")).with_icon("nfua-explorer"));
+    items.push(MenuItem::action("uninstall", i18n::tr("Uninstall")));
     items
 }
 
@@ -5287,7 +6260,8 @@ fn cmd_restart(sock: &std::path::Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -5493,8 +6467,7 @@ fn __nfua_orig_main() {
             m.insert("layout".into(), json!(eff.layout.as_str()));
             m.insert("modern_show_recent".into(), json!(eff.modern_show_recent));
             m.insert("size_preset".into(), json!(eff.size.as_str()));
-            m.insert("config".into(), json!(cfg_path.to_string_lossy()));
-            m.insert("socket".into(), json!(sock.to_string_lossy()));
+            m.insert("config_present".into(), json!(cfg_path.is_file()));
             m
         },
         || None,
@@ -5503,6 +6476,21 @@ fn __nfua_orig_main() {
     ) {
         std::process::exit(code);
     }
+
+    let lock_path = PathBuf::from(format!("{}.lock", sock.to_string_lossy()));
+    let opens_ui = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--daemon" | "--toggle" | "--show" | "--all-programs" | "--search" | "--open-for-drag"
+        )
+    }) || !args.iter().any(|a| a.starts_with("--"));
+    if opens_ui {
+        // A daemon left over from an earlier X server (the session ended abnormally) still
+        // holds the lock and socket; retire it before talking to it.
+        instance::retire_stale_owner(&sock, &lock_path, instance::Probe::Skipped);
+    }
+    // How the running daemon failed a UI request, if it did; judged again before taking over.
+    let mut failed_probe = instance::Probe::Skipped;
 
     if args.iter().any(|a| a == "--quit") {
         let _ = ipc::ask(&sock, "q", Duration::from_secs(2));
@@ -5519,44 +6507,23 @@ fn __nfua_orig_main() {
         );
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if args.iter().any(|a| a == "--toggle") {
-        if matches!(
-            ipc::ask(&sock, "t", Duration::from_secs(2)),
-            AskResult::Reply(_)
-        ) {
-            return;
-        }
+    if args.iter().any(|a| a == "--toggle") && ask_ui(&sock, "t", &mut failed_probe) {
+        return;
     }
-    if args.iter().any(|a| a == "--show") {
-        if matches!(
-            ipc::ask(&sock, "SHOW", Duration::from_secs(2)),
-            AskResult::Reply(_)
-        ) {
-            return;
-        }
+    if args.iter().any(|a| a == "--show") && ask_ui(&sock, "SHOW", &mut failed_probe) {
+        return;
     }
-    if args.iter().any(|a| a == "--all-programs") {
-        if matches!(
-            ipc::ask(&sock, "ALL", Duration::from_secs(2)),
-            AskResult::Reply(_)
-        ) {
-            return;
-        }
+    if args.iter().any(|a| a == "--all-programs") && ask_ui(&sock, "ALL", &mut failed_probe) {
+        return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {
         let q = args.get(pos + 1).cloned().unwrap_or_default();
-        if matches!(
-            ipc::ask(&sock, &format!("SEARCH {q}"), Duration::from_secs(2)),
-            AskResult::Reply(_)
-        ) {
+        if ask_ui(&sock, &format!("SEARCH {q}"), &mut failed_probe) {
             return;
         }
     }
     if args.iter().any(|a| a == "--open-for-drag") {
-        let ok = matches!(
-            ipc::ask(&sock, "D", Duration::from_secs(2)),
-            AskResult::Reply(_)
-        );
+        let ok = ask_ui(&sock, "D", &mut failed_probe);
         std::process::exit(if ok { 0 } else { 1 });
     }
     if let Some(pos) = args.iter().position(|a| a == "--pin") {
@@ -5624,20 +6591,37 @@ fn __nfua_orig_main() {
     }
 
     let daemon_mode = args.iter().any(|a| a == "--daemon");
-    if !daemon_mode {
-        if matches!(
-            ipc::ask(&sock, "t", Duration::from_secs(2)),
-            AskResult::Reply(_)
-        ) {
-            return;
-        }
+    if !daemon_mode && failed_probe == instance::Probe::Skipped && ask_ui(&sock, "t", &mut failed_probe) {
+        return;
     }
 
-    let lock_path = PathBuf::from(format!("{}.lock", sock.to_string_lossy()));
-    let _lock = match InstanceLock::acquire_at(&lock_path, Duration::from_secs(1)) {
+    let mut lock = InstanceLock::acquire_at(&lock_path, Duration::from_secs(1));
+    if matches!(lock, Ok(None)) {
+        // Someone holds the lock. If it already failed a UI request (or this is the
+        // session's daemon start), find out whether it is alive at all before deferring.
+        let probe = if failed_probe == instance::Probe::Skipped {
+            instance::Probe::from_ask(
+                &ipc::ask(&sock, "PING", Duration::from_secs(1)),
+                "PONG",
+            )
+        } else {
+            failed_probe
+        };
+        if instance::retire_stale_owner(&sock, &lock_path, probe) {
+            lock = InstanceLock::acquire_at(&lock_path, Duration::from_secs(2));
+        }
+    }
+    let _lock = match lock {
         Ok(Some(l)) => l,
         Ok(None) => {
-            if !daemon_mode {
+            // A live owner (or one still starting up): hand the toggle over, unless it has
+            // already failed one.
+            if !daemon_mode
+                && matches!(
+                    failed_probe,
+                    instance::Probe::Skipped | instance::Probe::NoListener
+                )
+            {
                 let _ = ipc::ask(&sock, "t", Duration::from_secs(2));
             }
             return;
@@ -5668,10 +6652,54 @@ fn __nfua_orig_main() {
         }
     };
 
+    let bound = instance::SocketIdentity::of(&sock);
+
     if !daemon_mode {
         daemon.show(PageMode::Home, None, false);
     }
     daemon.run_loop(Some(&mut server), false);
+    drop(daemon);
+    if bound.is_some_and(|b| b.still_owns(&sock)) {
+        // Unlinks the socket path on drop.
+        drop(server);
+    } else {
+        // The path now names someone else's socket (or is gone): dropping the server would
+        // unlink it unconditionally, so leave it to process exit, which closes the fds.
+        std::mem::forget(server);
+    }
+}
+
+/// Send a UI request to the running daemon. True when it answered `OK`; otherwise records how
+/// it failed in `failed` (a real failure wins over "nobody listening").
+fn ask_ui(sock: &Path, msg: &str, failed: &mut instance::Probe) -> bool {
+    let r = ipc::ask(sock, msg, Duration::from_secs(2));
+    let probe = instance::Probe::from_ask(&r, "OK");
+    if probe == instance::Probe::Answered {
+        return true;
+    }
+    if probe != instance::Probe::NoListener || *failed == instance::Probe::Skipped {
+        *failed = probe;
+    }
+    false
+}
+
+fn try_merge_async_search_hits(
+    gen_id: u64,
+    current_gen: u64,
+    page: PageMode,
+    query: &str,
+    sd_hits: Vec<SearchHit>,
+    apps: &[DesktopApp],
+    control_panel_items: &[ControlPanelEntry],
+) -> Option<Vec<SearchHit>> {
+    let q = query.trim();
+    if gen_id != current_gen || page != PageMode::Search || q.is_empty() || sd_hits.is_empty() {
+        return None;
+    }
+    let mut sd_hits = sd_hits;
+    localize_app_hits(&mut sd_hits, apps);
+    let local_hits = local_search(apps, control_panel_items, q, 24);
+    Some(merge_searchd_and_local(sd_hits, local_hits, 24))
 }
 
 #[cfg(test)]
@@ -5682,11 +6710,52 @@ mod tests {
     use nfua_common_rs::xkb::keysym_to_char;
 
     #[test]
+    fn test_recent_items_file_type_icons_are_distinct() {
+        use crate::catalog::{recent_file_icon, FileKind};
+        use std::path::Path;
+
+        let dir = std::env::temp_dir();
+        let cases = [
+            ("/nonexistent/Snip_20261205_230401_109.png", FileKind::Image, "image-x-generic"),
+            ("/nonexistent/clip.MP4", FileKind::Video, "video-x-generic"),
+            ("/nonexistent/track.mp3", FileKind::Audio, "audio-x-generic"),
+            ("/nonexistent/bundle.zip", FileKind::Archive, "package-x-generic"),
+            ("/nonexistent/manual.pdf", FileKind::Pdf, "application-pdf"),
+            ("/nonexistent/main.rs", FileKind::Code, "text-x-script"),
+            ("/nonexistent/notes.txt", FileKind::Document, "text-x-generic"),
+            ("/nonexistent/blob.qqq", FileKind::Other, "application-octet-stream"),
+        ];
+        for (p, kind, icon) in cases {
+            assert_eq!(FileKind::from_path(Path::new(p)), kind, "{p}");
+            assert_eq!(recent_file_icon(Path::new(p)), icon, "{p}");
+        }
+        assert_eq!(FileKind::from_path(&dir), FileKind::Folder);
+        assert_eq!(recent_file_icon(&dir), "folder");
+
+        // Every category maps to its own icon name and round-trips through the painter lookup.
+        let mut names = std::collections::HashSet::new();
+        for k in FileKind::ALL {
+            assert!(names.insert(k.icon_name()), "duplicate icon for {k:?}");
+            assert_eq!(FileKind::from_icon_name(k.icon_name()), Some(k));
+            assert!(
+                nfua_common_rs::icon_loader::decode_svg_bytes(k.fallback_svg().as_bytes(), 24)
+                    .is_some(),
+                "vector fallback for {k:?} must decode"
+            );
+        }
+        // Images must never fall back to the plain text sheet.
+        for ext in ["png", "jpg", "jpeg", "webp", "bmp", "gif", "svg", "avif", "tiff", "ico"] {
+            assert_eq!(FileKind::from_extension(ext), FileKind::Image, "{ext}");
+        }
+    }
+
+    #[test]
     fn test_startmenu_size_presets_and_r35_links() {
         let table = key_table();
         let mut raw = Map::new();
         raw.insert("size_preset".into(), json!("compact"));
         let compact = MenuSettings::from_raw(&raw, &table);
+        assert_eq!(compact.right_width, 163);
         assert_eq!(compact.height, 443);
         assert_eq!(compact.row_height, 28);
         assert_eq!(compact.icon_size, 22);
@@ -5694,6 +6763,7 @@ mod tests {
         raw.insert("size_preset".into(), json!("normal"));
         let normal = MenuSettings::from_raw(&raw, &table);
         assert_eq!(normal.width, 407);
+        assert_eq!(normal.right_width, 163);
         assert_eq!(normal.height, 490);
         assert_eq!(normal.row_height, 32);
         assert_eq!(normal.icon_size, 24);
@@ -5701,6 +6771,7 @@ mod tests {
         raw.insert("size_preset".into(), json!("large"));
         let large = MenuSettings::from_raw(&raw, &table);
         assert_eq!(large.width, 470);
+        assert_eq!(large.right_width, 182);
         assert_eq!(large.height, 560);
         assert_eq!(large.icon_size, 30);
 
@@ -5786,6 +6857,8 @@ mod tests {
                 categories: vec!["Utility".into()],
                 comment: "Українські нотатки є і ї ґ".into(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/notes.desktop"),
                 workdir: String::new(),
                 terminal: false,
@@ -5801,6 +6874,8 @@ mod tests {
                 categories: vec!["Utility".into()],
                 comment: "Math".into(),
                 keywords: String::new(),
+                name_en: String::new(),
+                search_alt: String::new(),
                 path: PathBuf::from("/tmp/calc.desktop"),
                 workdir: String::new(),
                 terminal: false,
@@ -5828,6 +6903,20 @@ mod tests {
         for ks in [0x06a3u32, 0x06d9, 0x06dc, 0x06df, 0x06b3, 0x06f9, 0x06fc, 0x06ff] {
             assert_eq!(keysym_to_char(ks), None, "keysym {ks:#x}");
         }
+    }
+
+    #[test]
+    fn wake_socket_drain_reports_a_closed_writer() {
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        assert!(drain_wake_socket(&rx), "idle wake socket is alive");
+        tx.write_all(&[1, 1, 1]).unwrap();
+        assert!(drain_wake_socket(&rx), "pending wake bytes are drained");
+        drop(tx);
+        // A closed writer leaves the fd readable forever; the caller must drop it.
+        let mut fds = [libc::pollfd { fd: rx.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        assert_eq!(poll_until_signal(&mut fds, 0), 1);
+        assert!(!drain_wake_socket(&rx), "EOF means the worker is gone");
     }
 
     #[test]
@@ -5897,6 +6986,256 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_right_column_lists_videos_between_pictures_and_downloads() {
+        use crate::render_classic::paint_classic;
+        let scale = 1.0;
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("classic"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let mut icons = crate::catalog::IconCache::new();
+        let mut eng: Option<TextEngine> = None;
+        let mut hbs = Vec::new();
+        let mut metrics = SearchTextMetrics::default();
+        let mut sb = None;
+        paint_classic(
+            &mut surf, &mut eng, &mut icons, &cfg, ThemeMode::Light, (0x00, 0x78, 0xd7), scale,
+            PageMode::Home, "", 0, None, &[], &[], &[], &[], None, 0, None, None, None,
+            &ClassicDragVisual::default(), None, false, &mut hbs, &mut metrics, &mut sb,
+        );
+        let places: Vec<(&str, i32, i32)> = hbs
+            .iter()
+            .filter_map(|b| match &b.action {
+                HitAction::RightItem(l) => Some((l.as_str(), b.y, b.h)),
+                _ => None,
+            })
+            .collect();
+        let labels: Vec<&str> = places.iter().map(|p| p.0).take(5).collect();
+        assert_eq!(labels, ["user", "Documents", "Pictures", "Videos", "Downloads"]);
+        // Every right-column row (incl. "Run...") still fits inside the window.
+        let last = hbs
+            .iter()
+            .rfind(|b| matches!(&b.action, HitAction::RightItem(l) if l == "Run..."))
+            .expect("Run... row present");
+        assert!(last.y + last.h <= h, "right column overflows: {:?} vs h={h}", (last.y, last.h));
+    }
+
+    #[test]
+    fn test_parse_user_dir_resolves_videos_and_falls_back() {
+        let home = Path::new("/home/u");
+        let raw = "# comment\nXDG_VIDEOS_DIR=\"$HOME/Clips\"\nXDG_MUSIC_DIR=\"/mnt/music\"\nXDG_PUBLICSHARE_DIR=\"$HOME/\"\n";
+        assert_eq!(
+            crate::settings::parse_user_dir(raw, "VIDEOS", home),
+            Some(PathBuf::from("/home/u/Clips"))
+        );
+        assert_eq!(
+            crate::settings::parse_user_dir(raw, "MUSIC", home),
+            Some(PathBuf::from("/mnt/music"))
+        );
+        // Pointing at $HOME means "disabled": caller uses the ~/<Name> fallback.
+        assert_eq!(crate::settings::parse_user_dir(raw, "PUBLICSHARE", home), None);
+        assert_eq!(crate::settings::parse_user_dir(raw, "PICTURES", home), None);
+    }
+
+    /// Paint a real Modern Start Menu offscreen and return its hit boxes + settings.
+    fn modern_menu_hitboxes(scale: f32) -> (MenuSettings, i32, i32, Vec<HitBox>) {
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("modern"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let mut icons = crate::catalog::IconCache::new();
+        let mut eng: Option<TextEngine> = None;
+        let mut hbs = Vec::new();
+        let mut metrics = SearchTextMetrics::default();
+        let mut sb = None;
+        crate::render_modern::paint_modern(
+            &mut surf, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+            (0x00, 0x78, 0xd7), scale, PageMode::Home, "", 0, None, &[], &[], &[], &[], &[],
+            None, None, false, "", 0, None, None, None, true, Some((0, "Power")),
+            &crate::render_modern::ModernDragVisual::default(), false, &mut hbs, &mut metrics,
+            &mut sb,
+        );
+        (cfg, w, h, hbs)
+    }
+
+    #[test]
+    fn test_modern_power_popup_sits_above_footer_with_zero_overlap() {
+        let scale = 2.0;
+        let (cfg, w, h, hbs) = modern_menu_hitboxes(scale);
+        let win_rect = [1500, 2160 - 96 - h, w, h];
+        let pwr = hbs
+            .iter()
+            .find(|b| matches!(b.action, HitAction::PowerMenu))
+            .expect("modern footer has a Power button");
+        let btn_root = [win_rect[0] + pwr.x, win_rect[1] + pwr.y, pwr.w, pwr.h];
+        let anchor = modern_power_anchor(btn_root, win_rect, &cfg, scale);
+        let footer_top = win_rect[1] + crate::render_modern::modern_footer_top(h, &cfg, scale);
+        assert_eq!(anchor[1], footer_top);
+        let mut no_eng = None;
+        let fly = crate::flyout::layout_flyout_styled(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            anchor,
+            win_rect,
+            3840,
+            2160,
+            scale,
+            cfg.font_px,
+            cfg.icon_size,
+            &mut no_eng,
+            true,
+        );
+        let [fx, fy, fw, fh] = fly.rect;
+        let gap = (crate::flyout::MODERN_POWER_GAP_LPX as f32 * scale).round() as i32;
+        // Clean gap above the footer bar, right-aligned with the Power button.
+        assert_eq!(fy + fh + gap, footer_top);
+        assert_eq!(fx + fw, btn_root[0] + btn_root[2]);
+        // Zero overlap with ANY footer element (Power + 4 shortcut buttons + account pill).
+        for b in hbs.iter().filter(|b| win_rect[1] + b.y >= footer_top) {
+            let (bx, by) = (win_rect[0] + b.x, win_rect[1] + b.y);
+            let overlap = fx < bx + b.w && bx < fx + fw && fy < by + b.h && by < fy + fh;
+            assert!(!overlap, "popup {:?} overlaps footer box {:?}", fly.rect, (bx, by, b.w, b.h));
+        }
+        // Popup stays inside the Start Menu's work area.
+        assert!(fy >= win_rect[1]);
+    }
+
+    #[test]
+    fn test_modern_tooltip_never_drawn_under_open_power_popup() {
+        // With the Power popup open, a pending "Power" tooltip must not be painted: compare
+        // against the same frame painted with no tooltip at all.
+        let scale = 2.0;
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("modern"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let paint = |tip: Option<(usize, &str)>| {
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let mut icons = crate::catalog::IconCache::new();
+            let mut eng: Option<TextEngine> = None;
+            let mut hbs = Vec::new();
+            let mut metrics = SearchTextMetrics::default();
+            let mut sb = None;
+            crate::render_modern::paint_modern(
+                &mut surf, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+                (0x00, 0x78, 0xd7), scale, PageMode::Home, "", 0, None, &[], &[], &[], &[], &[],
+                None, None, false, "", 0, None, None, None, true, tip,
+                &crate::render_modern::ModernDragVisual::default(), false, &mut hbs,
+                &mut metrics, &mut sb,
+            );
+            let idx = hbs.iter().position(|b| matches!(b.action, HitAction::PowerMenu));
+            (surf.pixels().to_vec(), idx)
+        };
+        let (_, pwr_idx) = paint(None);
+        let pwr_idx = pwr_idx.expect("power button");
+        let (with_tip, _) = paint(Some((pwr_idx, "Power")));
+        let (no_tip, _) = paint(None);
+        assert!(with_tip == no_tip, "tooltip pill leaked under the open Power popup");
+    }
+
+    #[test]
+    fn test_modern_flyout_style_gate_keeps_classic_untouched() {
+        use crate::flyout::{flyout_shape_radius_px, flyout_uses_modern};
+        assert!(flyout_uses_modern(MenuLayout::Modern, UiStyle::Modern));
+        assert!(!flyout_uses_modern(MenuLayout::Modern, UiStyle::Classic));
+        assert!(!flyout_uses_modern(MenuLayout::Classic, UiStyle::Modern));
+        assert!(!flyout_uses_modern(MenuLayout::Classic, UiStyle::Classic));
+        assert_eq!(flyout_shape_radius_px(false, 300, 200, 2.0), 0);
+        assert_eq!(flyout_shape_radius_px(true, 300, 200, 2.0), 20);
+        // Clamped to half the short side on tiny popups.
+        assert_eq!(flyout_shape_radius_px(true, 300, 16, 2.0), 8);
+        // Classic geometry is unchanged (4 px gap, 26 px rows).
+        let mut no_eng = None;
+        let classic = crate::flyout::layout_flyout(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            [1000, 1800, 72, 72],
+            [0, 1000, 1200, 976],
+            3840,
+            2160,
+            2.0,
+            12,
+            24,
+            &mut no_eng,
+        );
+        assert_eq!(classic.item_rects[0][3], 52);
+        assert_eq!(classic.rect[1] + classic.rect[3] + 8, 1800);
+    }
+
+    #[test]
+    fn test_modern_flyout_palette_and_rounded_corners_vs_classic() {
+        use crate::flyout::{modern_flyout_colors, paint_flyout, paint_flyout_modern};
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        let scale = 2.0;
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7");
+        let c = modern_flyout_colors(&tok);
+        // Titanium Neon: deep slate surface, cooler hairline, bright ink — never Classic #232323.
+        assert_eq!(c.bg, tok.card);
+        assert_ne!(c.bg, (0x23, 0x23, 0x23));
+        assert!(c.bg.2 > c.bg.0, "surface is blue-tinted slate");
+        assert!(c.border.2 > c.border.0, "hairline is blue-tinted");
+        assert!(nfua_common_rs::theme::contrast_ratio_rgb(c.fg, c.bg) >= 7.0);
+        assert_ne!(c.sel_bg, c.bg);
+
+        let mut no_eng = None;
+        let fly = crate::flyout::layout_flyout_styled(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            [3000, 1800, 72, 72],
+            [2400, 1000, 900, 976],
+            3840,
+            2160,
+            scale,
+            12,
+            24,
+            &mut no_eng,
+            true,
+        );
+        let (fw, fh) = (fly.rect[2], fly.rect[3]);
+        let mut cfg = MenuSettings::from_raw(&Map::new(), &key_table());
+        cfg.layout = MenuLayout::Modern;
+        let mut icons = crate::catalog::IconCache::new();
+        let mut eng: Option<TextEngine> = None;
+        let mut surf = ShmSurface::new_offscreen(fw as u32, fh as u32);
+        paint_flyout_modern(&mut surf, &fly, &mut eng, &mut icons, &cfg, &tok, scale);
+        let px = |s: &ShmSurface, x: i32, y: i32| {
+            let o = ((y * fw + x) * 4) as usize;
+            let d = s.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+        // Rounded: the very corner pixel is outside the card (masked away by X11 SHAPE too).
+        assert_eq!(px(&surf, 0, 0), c.outside);
+        assert_eq!(px(&surf, fw - 1, fh - 1), c.outside);
+        // Inside the padding band: the slate card surface.
+        assert_eq!(px(&surf, fw / 2, 6), c.bg);
+        // Straight edge midpoint carries the hairline.
+        assert_eq!(px(&surf, fw / 2, 0), c.border);
+
+        // Classic style through the public entry point stays the sharp #232323 box.
+        cfg.layout = MenuLayout::Classic;
+        let mut classic = ShmSurface::new_offscreen(fw as u32, fh as u32);
+        paint_flyout(
+            &mut classic, &fly, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+            (0, 0x78, 0xd7), scale,
+        );
+        let cpx = |x: i32, y: i32| {
+            let o = ((y * fw + x) * 4) as usize;
+            let d = classic.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+        assert_eq!(cpx(0, 0), (0x5a, 0x5a, 0x5a));
+        assert_eq!(cpx(fw / 2, fh - 3), (0x23, 0x23, 0x23));
+    }
+
+    #[test]
     fn test_power_menu_items_exclude_main() {
         let items = build_power_menu_items(Some("shutdown"));
         assert!(!items.iter().any(|it| matches!(it, MenuItem::Action { id, .. } if id == "pwr:shutdown")));
@@ -5918,6 +7257,8 @@ mod tests {
             categories,
             comment: String::new(),
             keywords: String::new(),
+            name_en: String::new(),
+            search_alt: String::new(),
             path: PathBuf::from(format!("/tmp/{id}")),
             workdir: String::new(),
             terminal: false,
@@ -6020,6 +7361,132 @@ mod tests {
         assert_eq!(cats[0], "NFUA System");
         assert_eq!(cats[1], "NFUA Administrative Tools");
         assert_eq!(cats[2], "Lost & Found");
+    }
+
+    #[test]
+    fn test_bundled_nfua5_category_icons_distinct_sharp_and_contact_sheet() {
+        use crate::catalog::{category_icon_slug, IconCache};
+        use crate::category_icons::{bundled_category_icon_svg, CANONICAL_CATEGORIES};
+        use crate::gfx::{draw_category_icon, draw_text_centered_v};
+        use nfua_common_rs::text::FontRole;
+        use std::collections::HashSet;
+
+        // 1. Slug differentiation: Settings != System != NFUA Administrative Tools != NFUA System
+        assert_eq!(category_icon_slug("Settings"), "settings");
+        assert_eq!(category_icon_slug("System"), "system");
+        assert_eq!(
+            category_icon_slug("NFUA Administrative Tools"),
+            "nfua-administrative-tools"
+        );
+        assert_eq!(category_icon_slug("NFUA System"), "nfua-system");
+
+        // 2. Strict 90-degree sharp corners (no rx/ry) on NFUA System 3x3 grid squares
+        for cw in ["multi", "nfua"] {
+            let sys_svg = bundled_category_icon_svg("nfua-system", cw).expect("nfua-system svg");
+            let grid_part = sys_svg.split("STRICT 90-degree").nth(1).expect("grid comment");
+            assert!(
+                !grid_part.contains("rx=") && !grid_part.contains("ry="),
+                "NFUA System 3x3 logo squares must have strict 90-degree sharp corners ({cw})"
+            );
+            assert!(sys_svg.contains("#38bdf8") && sys_svg.contains("#facc15"));
+        }
+
+        // 3. All 12 canonical category icons decode cleanly at 1x (20px) and 2x (40px) and are distinct
+        let mut icons = IconCache::new();
+        for cw in ["multi", "nfua", "classic"] {
+            for sz in [20u32, 40u32] {
+                let mut seen_rgba: HashSet<Vec<u8>> = HashSet::new();
+                for cat in CANONICAL_CATEGORIES {
+                    let pix = icons
+                        .load_category(cat, cw, sz)
+                        .unwrap_or_else(|| panic!("missing category icon for {cat} ({cw}, {sz})"))
+                        .clone();
+                    assert_eq!((pix.w, pix.h), (sz, sz));
+                    assert!(!pix.is_blank(), "{cat} ({cw}, {sz}) must not be blank");
+                    assert!(
+                        seen_rgba.insert(pix.rgba),
+                        "duplicate rendered icon pixels for {cat} ({cw}, {sz})"
+                    );
+                }
+            }
+        }
+
+        // 4. Optional 200% HiDPI contact sheet PNG generator guarded by NFUA_STARTMENU_CAT_ICONS_PNG
+        if let Ok(out_path) = env::var("NFUA_STARTMENU_CAT_ICONS_PNG") {
+            let out_path = PathBuf::from(out_path);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            // Three full side-by-side panels: Obsidian Dark (#0b1018), Crisp Light (#ffffff), Warm Cream (#faf5eb)
+            // Each row shows: [40px multi (2x)] [20px multi (1x)] [40px nfua (2x)] [20px nfua (1x)] + Category Label
+            let panels: [(&str, Rgb, Rgb, Rgb); 3] = [
+                ("DARK (#0b1018)", (0x0b, 0x10, 0x18), (0xee, 0xf4, 0xff), (0x1e, 0x29, 0x3b)),
+                ("LIGHT (#ffffff)", (0xff, 0xff, 0xff), (0x14, 0x14, 0x14), (0xd1, 0xd5, 0xdb)),
+                ("COZY WARM (#faf5eb)", (0xfa, 0xf5, 0xeb), (0x2c, 0x24, 0x1e), (0xdd, 0xd0, 0xbe)),
+            ];
+            let panel_w = 500i32;
+            let header_h = 48i32;
+            let row_h = 54i32;
+            let pad_y = 16i32;
+            let total_w = panel_w * 3;
+            let total_h = header_h + (CANONICAL_CATEGORIES.len() as i32) * row_h + pad_y;
+            let mut surf = ShmSurface::new_offscreen(total_w as u32, total_h as u32);
+            let mut eng = TextEngine::new(None);
+
+            for (p_idx, (title, bg, fg, sep)) in panels.iter().enumerate() {
+                let px0 = p_idx as i32 * panel_w;
+                surf.fill_rect(px0, 0, panel_w, total_h, *bg);
+                if p_idx > 0 {
+                    surf.fill_rect(px0, 0, 2, total_h, *sep);
+                }
+                draw_text_centered_v(
+                    &mut surf,
+                    &mut eng,
+                    px0 + 20,
+                    8,
+                    32,
+                    px0 + panel_w - 16,
+                    title,
+                    12.0,
+                    2.0,
+                    FontRole::UiBold,
+                    *fg,
+                );
+                surf.fill_rect(px0 + 16, header_h - 4, panel_w - 32, 1, *sep);
+
+                for (r_idx, cat) in CANONICAL_CATEGORIES.iter().enumerate() {
+                    let ry = header_h + (r_idx as i32) * row_h;
+                    let x40 = px0 + 20;
+                    let y40 = ry + (row_h - 40) / 2;
+                    draw_category_icon(&mut surf, &mut icons, cat, "multi", x40, y40, 40);
+
+                    let x20 = x40 + 52;
+                    let y20 = ry + (row_h - 20) / 2;
+                    draw_category_icon(&mut surf, &mut icons, cat, "multi", x20, y20, 20);
+
+                    let x_nfua = x20 + 34;
+                    draw_category_icon(&mut surf, &mut icons, cat, "nfua", x_nfua, y40, 40);
+
+                    let x20_nfua = x_nfua + 50;
+                    draw_category_icon(&mut surf, &mut icons, cat, "nfua", x20_nfua, y20, 20);
+
+                    draw_text_centered_v(
+                        &mut surf,
+                        &mut eng,
+                        x20_nfua + 32,
+                        ry,
+                        row_h,
+                        px0 + panel_w - 12,
+                        cat,
+                        12.0,
+                        2.0,
+                        FontRole::UiRegular,
+                        *fg,
+                    );
+                }
+            }
+            surf.save_png(&out_path).expect("save contact sheet png");
+        }
     }
 
     #[test]
@@ -6323,6 +7790,7 @@ mod tests {
 
     #[test]
     fn test_enriched_local_search_keywords_exec_settings_and_cpanel() {
+        let _guard = StartMenuLocaleGuard::acquire("en");
         let mut app = mk_app("nfua-greeter.desktop", "Login Screen", &["Settings"]);
         app.generic = "Display Manager Greeter".into();
         app.keywords = "signin;autologin;greeter;lock".into();
@@ -6461,6 +7929,7 @@ mod tests {
 
     #[test]
     fn test_startmenu_restart_cli_run_as_admin_and_xdnd_drop_to_pin() {
+        let _guard = StartMenuLocaleGuard::acquire("en");
         // 1. --restart & --version CLI parsing
         assert_eq!(
             detect_startmenu_cli_flag(&["--restart".into()]),
@@ -6539,6 +8008,7 @@ mod tests {
 
     #[test]
     fn test_uniform_app_context_menu_and_desktop_shortcut_helper() {
+        let _guard = StartMenuLocaleGuard::acquire("en");
         let menu = build_app_context_menu_items(false, false, None, &[], &[]);
         let has_item = |want_id: &str, want_label: &str| {
             menu.iter().any(|it| {
@@ -6576,6 +8046,8 @@ mod tests {
             categories: vec!["Office".into()],
             comment: "Edit text".into(),
             keywords: String::new(),
+            name_en: String::new(),
+            search_alt: String::new(),
             path: src_desktop.clone(),
             workdir: String::new(),
             terminal: false,
@@ -6602,6 +8074,8 @@ mod tests {
             categories: vec!["System".into()],
             comment: "Run CLI tool".into(),
             keywords: String::new(),
+            name_en: String::new(),
+            search_alt: String::new(),
             path: base.join("does-not-exist.desktop"),
             workdir: String::new(),
             terminal: true,
@@ -7136,5 +8610,833 @@ mod tests {
         assert!(pts[2].1 > pts[0].1);
         assert!((pts[2].0 - 103.5).abs() < 0.01);
         assert!(((pts[0].0 + pts[1].0) / 2.0 - pts[2].0).abs() < 0.01);
+    }
+
+    struct StartMenuLocaleGuard {
+        prev_locale: String,
+        prev_env: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl StartMenuLocaleGuard {
+        fn acquire(locale: &str) -> Self {
+            let lock = crate::settings::I18N_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_locale = i18n::active_locale();
+            let prev_env = env::var_os("NFUA_LOCALE_FILE");
+            i18n::set_active_locale(locale).expect("valid test locale");
+            Self {
+                prev_locale,
+                prev_env,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for StartMenuLocaleGuard {
+        fn drop(&mut self) {
+            match self.prev_env.as_ref() {
+                Some(v) => unsafe { env::set_var("NFUA_LOCALE_FILE", v) },
+                None => unsafe { env::remove_var("NFUA_LOCALE_FILE") },
+            }
+            let _ = i18n::set_active_locale(&self.prev_locale);
+        }
+    }
+
+    #[test]
+    fn app_names_follow_a_live_language_switch() {
+        let file = "[Desktop Entry]\nType=Application\nName=File Explorer\nExec=nfua-explorer\n";
+        let parse = || {
+            crate::catalog::parse_desktop_entry(
+                file,
+                Path::new("/nonexistent/nfua-explorer.desktop"),
+                "nfua-explorer.desktop".into(),
+                true,
+            )
+            .unwrap()
+        };
+        let _guard = StartMenuLocaleGuard::acquire("en");
+        assert_eq!(parse().name, "File Explorer");
+        // A switch reloads the locale and re-parses the catalog (`reload_all_live`).
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(parse().name, "Провідник");
+        i18n::set_active_locale("en").unwrap();
+        assert_eq!(parse().name, "File Explorer");
+    }
+
+    #[test]
+    fn test_startmenu_i18n_headers_power_uk_de_and_live_reload() {
+        let _guard = StartMenuLocaleGuard::acquire("en");
+
+        // Verify English defaults stay exact
+        let en_power: Vec<String> = build_power_flyout(None)
+            .into_iter()
+            .filter(|it| !it.is_separator)
+            .map(|it| it.label)
+            .collect();
+        for want in ["Sleep", "Restart", "Shut down", "Sign out", "Lock"] {
+            assert!(en_power.iter().any(|l| l == want), "missing EN power label: {want}");
+        }
+        assert_eq!(i18n::t(MsgKey::AllApps), "All apps");
+        assert_eq!(i18n::t(MsgKey::Pinned), "Pinned");
+        assert_eq!(i18n::t(MsgKey::Recent), "Recent");
+        assert_eq!(i18n::t(MsgKey::Settings), "Settings");
+        assert_eq!(i18n::t(MsgKey::Files), "Files");
+        assert_eq!(i18n::t(MsgKey::Power), "Power");
+        assert_eq!(i18n::t(MsgKey::Search), "Search");
+
+        // Verify Ukrainian and German translations resolve cleanly across Start Menu power items & headers
+        for lang in ["uk", "de"] {
+            i18n::set_active_locale(lang).unwrap();
+            let fly_labels: Vec<String> = build_power_flyout(None)
+                .into_iter()
+                .filter(|it| !it.is_separator)
+                .map(|it| it.label)
+                .collect();
+            let menu_labels: Vec<String> = build_power_menu_items(None)
+                .into_iter()
+                .filter_map(|it| match it {
+                    MenuItem::Action { label, .. } => Some(label),
+                    _ => None,
+                })
+                .collect();
+            for key in [
+                MsgKey::Sleep,
+                MsgKey::Restart,
+                MsgKey::ShutDown,
+                MsgKey::SignOut,
+                MsgKey::Lock,
+            ] {
+                let want = i18n::t_for(lang, key);
+                assert!(fly_labels.iter().any(|l| l == want), "{lang}: power flyout missing {key:?} = {want}");
+                assert!(menu_labels.iter().any(|l| l == want), "{lang}: power menu missing {key:?} = {want}");
+            }
+            for hdr_key in [
+                MsgKey::AllApps,
+                MsgKey::Pinned,
+                MsgKey::Recent,
+                MsgKey::Settings,
+                MsgKey::Files,
+                MsgKey::Power,
+                MsgKey::Search,
+            ] {
+                assert_eq!(i18n::t(hdr_key), i18n::t_for(lang, hdr_key));
+                assert_ne!(i18n::t(hdr_key), i18n::t_for("en", hdr_key));
+            }
+        }
+
+        // Verify reload_active_locale() updates live from persisted locale.json
+        let tmp = env::temp_dir().join(format!("nfua-sm-i18n-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let loc_file = tmp.join("locale.json");
+        unsafe { env::set_var("NFUA_LOCALE_FILE", &loc_file) };
+        i18n::save_locale_to(&loc_file, "uk").unwrap();
+        assert_eq!(i18n::reload_active_locale(), "uk");
+        assert_eq!(i18n::t(MsgKey::Pinned), "Закріплені");
+        assert_eq!(i18n::t(MsgKey::ShutDown), "Вимкнути");
+
+        i18n::save_locale_to(&loc_file, "de").unwrap();
+        assert_eq!(i18n::reload_active_locale(), "de");
+        assert_eq!(i18n::t(MsgKey::AllApps), "Alle Apps");
+        assert_eq!(i18n::t(MsgKey::SignOut), "Abmelden");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_startmenu_ukrainian_full_coverage_right_col_cpanel_categories_and_restart_fit() {
+        use crate::catalog::{category_icon_slug, ControlPanelEntry};
+        use crate::category_icons::{bundled_category_icon_svg, CANONICAL_CATEGORIES};
+        use crate::flyout::{build_control_panel_flyout, FlyoutAction};
+        use crate::render_classic::{paint_classic, right_item_display_label};
+        use nfua_common_rs::text::FontRole;
+
+        let _guard = StartMenuLocaleGuard::acquire("uk");
+
+        // 1. Right-column items resolve to native Ukrainian
+        let expected_right = [
+            ("Documents", "Документи"),
+            ("Pictures", "Зображення"),
+            ("Videos", "Відео"),
+            ("Downloads", "Завантаження"),
+            ("Recent Items", "Нещодавні елементи"),
+            ("My PC", "Мій ПК"),
+            ("Control Panel", "Панель керування"),
+            ("Settings", "Параметри"),
+            ("Uninstall a program", "Видалити програму"),
+            ("Run...", "Виконати..."),
+        ];
+        for (en, uk) in expected_right {
+            assert_eq!(
+                right_item_display_label(en),
+                uk,
+                "right-column item {en:?} must resolve to native Ukrainian"
+            );
+        }
+
+        // 2. Control Panel items resolve via i18n::tr_dyn & build_control_panel_flyout while keeping IDs/icons/cmds
+        let expected_cpanel = [
+            ("Accessibility", "Спеціальні можливості"),
+            ("Administrative Tools", "Адміністрування"),
+            ("Advanced sharing settings", "Додаткові параметри спільного доступу"),
+            ("Backup and Restore", "Резервне копіювання та відновлення"),
+            ("Computer Management", "Керування комп'ютером"),
+            ("Date and Time", "Дата й час"),
+            ("Default Programs", "Програми за замовчуванням"),
+            ("Device Manager", "Диспетчер пристроїв"),
+            ("Devices and Printers", "Пристрої та принтери"),
+            ("Disk Cleanup", "Очищення диска"),
+            ("Disk Management", "Керування дисками"),
+            ("Ease of Access Center", "Центр спеціальних можливостей"),
+            ("Event Viewer", "Перегляд подій"),
+            ("Explorer Options", "Параметри Провідника"),
+            ("Fonts", "Шрифти"),
+            ("Indexing Options", "Параметри індексування"),
+            ("Key Binder", "Призначення клавіш"),
+            ("Keyboard", "Клавіатура"),
+            ("Mouse", "Миша"),
+            ("Network and Sharing Center", "Центр мережевих підключень і спільного доступу"),
+            ("NFUA Firewall", "Брандмауер NFUA"),
+            ("NFUA Security", "Безпека NFUA"),
+            ("NFUA Studio", "Студія NFUA"),
+            ("Notification Area Icons", "Значки області сповіщень"),
+            ("Power Options", "Електроживлення"),
+            ("Region", "Регіон"),
+            ("Registry Editor", "Редактор реєстру"),
+            ("Resource Monitor", "Монітор ресурсів"),
+            ("Services", "Служби"),
+            ("Sound", "Звук"),
+            ("System Information", "Відомості про систему"),
+            ("System Properties", "Властивості системи"),
+            ("System Restore", "Відновлення системи"),
+            ("Task Manager", "Диспетчер завдань"),
+            ("Taskbar and Navigation", "Панель завдань і навігація"),
+            ("Uninstall a program", "Видалити програму"),
+            ("User Accounts", "Облікові записи користувачів"),
+        ];
+        let cp_entries: Vec<ControlPanelEntry> = expected_cpanel
+            .iter()
+            .enumerate()
+            .map(|(i, (en, _))| ControlPanelEntry {
+                id: format!("cp-{i}.desktop"),
+                name: (*en).into(),
+                icon: format!("icon-{i}"),
+                cmd: vec![format!("cmd-{i}")],
+                keywords: String::new(),
+            })
+            .collect();
+        let fly_items = build_control_panel_flyout(&cp_entries);
+        assert_eq!(fly_items.len(), expected_cpanel.len());
+        for (i, ((en, uk), fi)) in expected_cpanel.iter().zip(fly_items.iter()).enumerate() {
+            assert_eq!(i18n::tr_dyn(en).as_ref(), *uk, "Control Panel {en:?}");
+            assert_eq!(fi.label, *uk, "flyout Control Panel label for {en:?}");
+            assert_eq!(
+                fi.action,
+                Some(FlyoutAction::RunControlPanel(format!("cp-{i}.desktop"))),
+                "Control Panel id must stay canonical for {en:?}"
+            );
+            assert_eq!(fi.icon.as_deref(), Some(format!("icon-{i}").as_str()));
+        }
+
+        // 3. All 12 All-Programs categories resolve to Ukrainian AND category_icon_slug stays intact!
+        let expected_cats = [
+            ("Development", "Розробка", "development"),
+            ("Games", "Ігри", "games"),
+            ("Graphics", "Графіка", "graphics"),
+            ("Internet", "Інтернет", "internet"),
+            ("Multimedia", "Мультимедіа", "multimedia"),
+            ("NFUA Administrative Tools", "Адміністрування NFUA", "nfua-administrative-tools"),
+            ("NFUA System", "Система NFUA", "nfua-system"),
+            ("Office", "Офіс", "office"),
+            ("Settings", "Параметри", "settings"),
+            ("System", "Система", "system"),
+            ("Utilities", "Утиліти", "utilities"),
+            ("Lost & Found", "Інше", "lost-and-found"),
+        ];
+        assert_eq!(CANONICAL_CATEGORIES.len(), expected_cats.len());
+        for (en, uk, slug) in expected_cats {
+            assert_eq!(
+                i18n::tr_dyn(en).as_ref(),
+                uk,
+                "All-Programs category {en:?} must resolve to Ukrainian"
+            );
+            assert_eq!(category_icon_slug(en), slug);
+            assert!(
+                bundled_category_icon_svg(slug, "multi").is_some(),
+                "bundled SVG missing for {en} ({slug})"
+            );
+        }
+
+        // 4. Power split button "Restart" -> "Перезапуск" fits cleanly inside Classic Start Menu with zero "..." ellipsis!
+        assert_eq!(i18n::t(MsgKey::Restart), "Перезапуск");
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("classic"));
+        raw.insert("power_button".into(), json!("restart"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let scale = 2.0;
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let mut icons = IconCache::new();
+        let mut eng = TextEngine::new(None);
+        let mut hbs = Vec::new();
+        let mut metrics = SearchTextMetrics::default();
+        let mut sb = None;
+        paint_classic(
+            &mut surf,
+            &mut eng,
+            &mut icons,
+            &cfg,
+            ThemeMode::Dark,
+            (0x00, 0x78, 0xd7),
+            scale,
+            PageMode::Home,
+            "",
+            0,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            None,
+            None,
+            None,
+            &ClassicDragVisual::default(),
+            None,
+            false,
+            &mut hbs,
+            &mut metrics,
+            &mut sb,
+        );
+        let pwr_main = hbs
+            .iter()
+            .find(|b| matches!(b.action, HitAction::PowerMain))
+            .expect("PowerMain hitbox present");
+        if let Some(ref mut te) = eng {
+            let text_avail = (pwr_main.w - (15.0 * scale).round() as i32).max(16);
+            let elided = te.elide_right(
+                "Перезапуск",
+                text_avail,
+                cfg.font_px as f32,
+                scale,
+                FontRole::UiRegular,
+            );
+            assert_eq!(
+                elided, "Перезапуск",
+                "PowerMain width {} must fit 'Перезапуск' without ellipsis (got {:?})",
+                pwr_main.w, elided
+            );
+        }
+
+        // 5. Context menus & Modern labels resolve to Ukrainian
+        let ctx = build_app_context_menu_items(false, true, None, &[], &[]);
+        assert!(ctx.iter().any(|it| matches!(
+            it,
+            MenuItem::Action { id, label, .. } if id == "run_admin" && label == "Запуск від імені адміністратора"
+        )));
+        assert!(ctx.iter().any(|it| matches!(
+            it,
+            MenuItem::Action { id, label, .. } if id == "pin_start" && label == "Закріпити в меню «Пуск»"
+        )));
+        assert_eq!(i18n::tr("Full grid"), "Повна сітка");
+        assert_eq!(i18n::tr("Show recent"), "Показати останні");
+        assert_eq!(i18n::tr("Ungroup"), "Розгрупувати");
+    }
+
+    #[test]
+    fn test_warm_cream_and_pastel_modern_colors_propagate_to_startmenu() {
+        use crate::flyout::modern_flyout_colors;
+        use crate::render_modern::{
+            build_modern_palette_c6, resolve_modern_tokens_with, resolve_shell_modern_tokens_from,
+        };
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        use nfua_common_rs::themes_gallery::{apply_theme_to_config_dir, find_theme};
+
+        let tmp = env::temp_dir().join(format!("nfua-sm-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        for id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = find_theme(id).unwrap();
+            let dir = tmp.join(id);
+            apply_theme_to_config_dir(preset, &dir).unwrap();
+            let tok = resolve_shell_modern_tokens_from(
+                &dir.join("shell/theme.json"),
+                true,
+                preset.accent_hex,
+            );
+            assert!(tok.is_light, "{id} must stay light");
+            assert_eq!(tok.canvas, preset.surface_bg, "{id} canvas");
+            assert_eq!(tok.card, preset.card_bg, "{id} card");
+            assert_eq!(tok.text, preset.text_fg, "{id} ink");
+            assert_ne!(tok.canvas, (0xf5, 0xf6, 0xf9), "{id} must use warm/pastel canvas");
+
+            let pal = build_modern_palette_c6(&tok);
+            assert_eq!(pal.bg, preset.surface_bg);
+            assert_eq!(pal.search_bg, preset.card_bg);
+            assert_eq!(pal.text, preset.text_fg);
+
+            let fcol = modern_flyout_colors(&tok);
+            assert_eq!(fcol.outside, preset.surface_bg);
+            assert_eq!(fcol.bg, preset.card_bg);
+            assert_eq!(fcol.fg, preset.text_fg);
+        }
+
+        // Default Obsidian and default empty Dark/Light tokens stay pixel-faithful
+        let obs = find_theme("nfua-obsidian").unwrap();
+        let obs_dir = tmp.join("obsidian");
+        apply_theme_to_config_dir(obs, &obs_dir).unwrap();
+        let obs_tok = resolve_shell_modern_tokens_from(
+            &obs_dir.join("shell/theme.json"),
+            false,
+            obs.accent_hex,
+        );
+        assert!(!obs_tok.is_light);
+        assert_eq!(obs_tok.canvas, (0x0b, 0x10, 0x18));
+        assert_eq!(obs_tok.card, (0x10, 0x18, 0x26));
+
+        let empty = Map::new();
+        assert_eq!(
+            resolve_modern_tokens_with(ModernPaletteId::TitaniumNeon, false, "#0078d7", &empty),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7")
+        );
+        assert_eq!(
+            resolve_modern_tokens_with(ModernPaletteId::TitaniumNeon, true, "#0078d7", &empty),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_startmenu_double_buffer_ping_pong_invariants() {
+        let mut s = ShmSurface::new_double_buffered_offscreen(16, 16);
+        assert!(s.is_double_buffered());
+        assert_eq!(s.active_buffer_index(), 0);
+        s.clear((12, 34, 56));
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (12, 34, 56));
+        s.swap_buffers();
+        assert_eq!(s.active_buffer_index(), 1);
+        s.clear((78, 90, 12));
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (78, 90, 12));
+        s.swap_buffers();
+        assert_eq!(s.active_buffer_index(), 0);
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (12, 34, 56));
+    }
+
+    #[test]
+    fn test_all_1click_themes_transform_classic_and_modern_startmenu_with_wcag_contrast() {
+        use crate::flyout::{layout_flyout_styled, paint_flyout_with_tokens};
+        use crate::render_classic::{build_classic_palette_with_tokens, paint_classic_with_tokens};
+        use crate::render_modern::{
+            build_modern_palette_c6, paint_modern_with_tokens, resolve_shell_theme_tokens_from,
+        };
+        use nfua_common_rs::themes_gallery::{apply_theme_to_config_dir, find_theme};
+
+        let tmp = env::temp_dir().join(format!("nfua-sm-all-themes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let px = |s: &ShmSurface, x: i32, y: i32| -> Rgb {
+            let o = ((y * s.width() as i32 + x) * 4) as usize;
+            let d = s.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+
+        let required = [
+            "warm-cream",
+            "sakura-pastel",
+            "midnight-neon",
+            "esports-stealth",
+            "latte-linen",
+            "sky-pastel",
+            "nordic-slate",
+            "amber-dusk",
+            "nfua-obsidian",
+            "classic-sharp",
+        ];
+
+        for id in required {
+            let preset = find_theme(id).expect("preset exists");
+            let dir = tmp.join(id);
+            apply_theme_to_config_dir(preset, &dir).unwrap();
+            let theme_json = dir.join("shell/theme.json");
+            let (_, shell_mode, accent_hex) = theme::read_theme_from(&theme_json);
+            let ui_style = theme::read_ui_style_from(&theme_json);
+            let accent = theme::hex_to_rgb(&accent_hex).unwrap();
+            let is_light = shell_mode == ThemeMode::Light;
+
+            let tok = resolve_shell_theme_tokens_from(&theme_json, is_light, &accent_hex)
+                .unwrap_or_else(|| panic!("{id} must resolve active theme tokens"));
+
+            // 1. Classic 2-pane palette adopts theme surfaces + >= 4.5:1 WCAG contrast everywhere
+            let cpal = build_classic_palette_with_tokens(shell_mode, "follow", accent, Some(&tok));
+            assert!(cpal.btn_rgb_stops.is_some(), "{id} classic power button must be themed");
+            assert!(cpal.btn_hot_rgb_stops.is_some());
+            if is_light {
+                assert_eq!(cpal.left_bg, preset.surface_bg, "{id} classic light left_bg");
+                assert_ne!(cpal.left_bg, (0xff, 0xff, 0xff), "{id} must not stay plain white");
+                assert_eq!(cpal.field_bg, preset.card_bg, "{id} classic light search_bg");
+                assert_ne!(cpal.right_bg, (0xe6, 0xe6, 0xe6), "{id} must not stay classic grey");
+            } else {
+                assert_eq!(cpal.left_bg, preset.card_bg, "{id} classic dark left_bg");
+                assert_eq!(cpal.right_bg, preset.surface_bg, "{id} classic dark right_bg");
+                assert_ne!(cpal.left_bg, (0x2b, 0x2b, 0x2b), "{id} must not stay classic #2b2b2b");
+                assert_ne!(cpal.right_bg, (0x22, 0x22, 0x22), "{id} must not stay classic #222222");
+                assert_ne!(cpal.field_bg, (0x1f, 0x1f, 0x1f), "{id} must not stay classic #1f1f1f");
+            }
+
+            for (label, fg, bg) in [
+                ("classic left_text/left_bg", cpal.left_text, cpal.left_bg),
+                ("classic left_text/left_sel", cpal.left_text, cpal.left_sel),
+                ("classic left_text/hl_top", cpal.left_text, cpal.hl_top),
+                ("classic left_text/hl_bottom", cpal.left_text, cpal.hl_bottom),
+                ("classic left_dim/left_bg", cpal.left_dim, cpal.left_bg),
+                ("classic field_text/field_bg", cpal.field_text, cpal.field_bg),
+                ("classic field_ph/field_bg", cpal.field_placeholder, cpal.field_bg),
+                ("classic right_text/right_bg", cpal.right_text, cpal.right_bg),
+                ("classic right_text/right_hot", cpal.right_text, cpal.right_hot),
+                ("classic flyout_fg/flyout_bg", cpal.flyout_right_fg, cpal.flyout_right_bg),
+                ("classic flyout_dis/flyout_bg", cpal.flyout_right_dis, cpal.flyout_right_bg),
+                ("classic flyout_fg/flyout_sel", cpal.flyout_right_fg, cpal.flyout_right_sel),
+            ] {
+                let ratio = theme::contrast_ratio_rgb(fg, bg);
+                assert!(ratio >= 4.5, "{id} {label} WCAG contrast {ratio:.2} < 4.5");
+            }
+            for (_, bcol) in cpal.btn_rgb_stops.unwrap() {
+                let ratio = theme::contrast_ratio_rgb(cpal.right_text, bcol);
+                assert!(ratio >= 4.5, "{id} classic power button WCAG contrast {ratio:.2} < 4.5");
+            }
+
+            // 2. Modern palette adopts theme surfaces + >= 4.5:1 WCAG contrast everywhere
+            let mpal = build_modern_palette_c6(&tok);
+            assert_eq!(mpal.bg, preset.surface_bg, "{id} modern canvas");
+            assert_eq!(mpal.search_bg, preset.card_bg, "{id} modern card");
+            assert_eq!(mpal.text, preset.text_fg, "{id} modern text");
+            for (label, fg, bg) in [
+                ("modern text/bg", mpal.text, mpal.bg),
+                ("modern text/footer_bg", mpal.text, mpal.footer_bg),
+                ("modern text/search_bg", mpal.text, mpal.search_bg),
+                ("modern text/tile_hover", mpal.text, mpal.tile_hover),
+                ("modern text/tile_sel", mpal.text, mpal.tile_sel),
+                ("modern text/btn_bg", mpal.text, mpal.btn_bg),
+                ("modern text/overlay_bg", mpal.text, mpal.overlay_bg),
+                ("modern dim/bg", mpal.dim, mpal.bg),
+                ("modern dim/search_bg", mpal.dim, mpal.search_bg),
+                ("modern dim/footer_bg", mpal.dim, mpal.footer_bg),
+            ] {
+                let ratio = theme::contrast_ratio_rgb(fg, bg);
+                assert!(ratio >= 4.5, "{id} {label} WCAG contrast {ratio:.2} < 4.5");
+            }
+
+            // 3. Offscreen pixel render check: Classic 2-pane + Modern + Flyout
+            let table = key_table();
+            let mut raw_classic = Map::new();
+            raw_classic.insert("layout".into(), json!("classic"));
+            let cfg_classic = MenuSettings::from_raw(&raw_classic, &table);
+            let cw = cfg_classic.width;
+            let ch = cfg_classic.height;
+            let mut csurf = ShmSurface::new_offscreen(cw as u32, ch as u32);
+            let mut icons = crate::catalog::IconCache::new();
+            let mut eng: Option<TextEngine> = None;
+            let mut hbs = Vec::new();
+            let mut metrics = SearchTextMetrics::default();
+            let mut sb = None;
+            paint_classic_with_tokens(
+                &mut csurf, &mut eng, &mut icons, &cfg_classic, shell_mode, accent, Some(&tok),
+                1.0, PageMode::Home, "", 0, None, &[], &[], &[], &[], None, 0, None, None, None,
+                &ClassicDragVisual::default(), None, false, false, &mut hbs, &mut metrics, &mut sb,
+            );
+            assert_eq!(px(&csurf, cw - 20, 20), cpal.right_bg, "{id} rendered classic right_bg");
+            assert_eq!(px(&csurf, 20, 20), cpal.left_bg, "{id} rendered classic left_bg");
+            assert_eq!(px(&csurf, 30, ch - 25), cpal.field_bg, "{id} rendered classic search_bg");
+
+            let mut raw_modern = Map::new();
+            raw_modern.insert("layout".into(), json!("modern"));
+            let mut cfg_modern = MenuSettings::from_raw(&raw_modern, &table);
+            cfg_modern.corner_radius = if preset.rounded_corners { 12 } else { 0 };
+            let mspec = cfg_modern.modern_spec();
+            let mut msurf = ShmSurface::new_offscreen(mspec.width as u32, mspec.height as u32);
+            hbs.clear();
+            paint_modern_with_tokens(
+                &mut msurf, &mut eng, &mut icons, &cfg_modern, shell_mode, ui_style, accent,
+                Some(&tok), 1.0, PageMode::Home, "", 0, None, &[], &[], &[], &[], &[], None, None,
+                false, "", 0, None, None, None, false, None, &ModernDragVisual::default(), false,
+                &mut hbs, &mut metrics, &mut sb,
+            );
+            assert_eq!(px(&msurf, 8, mspec.pad + 10), mpal.bg, "{id} rendered modern bg");
+            assert_eq!(px(&msurf, mspec.pad + 30, mspec.pad + 4), mpal.search_bg, "{id} rendered modern search_bg");
+            assert_eq!(px(&msurf, mspec.width / 2, mspec.height - 6), mpal.footer_bg, "{id} rendered modern footer_bg");
+            if !preset.rounded_corners {
+                // Sharp presets (e.g. esports-stealth) stay razor-sharp in Modern layout too
+                assert_eq!(px(&msurf, 0, 0), mpal.border, "{id} sharp corner pixel");
+            }
+
+            let mut no_eng = None;
+            let fly = layout_flyout_styled(
+                FlyoutKind::Power { exclude_main: false },
+                build_power_flyout(None),
+                [1000, 1800, 72, 72],
+                [0, 1000, 1200, 976],
+                3840,
+                2160,
+                1.0,
+                13,
+                24,
+                &mut no_eng,
+                crate::flyout::flyout_uses_modern(MenuLayout::Classic, ui_style),
+            );
+            let mut fsurf = ShmSurface::new_offscreen(fly.rect[2] as u32, fly.rect[3] as u32);
+            paint_flyout_with_tokens(
+                &mut fsurf, &fly, &mut eng, &mut icons, &cfg_classic, shell_mode, ui_style, accent,
+                Some(&tok), 1.0,
+            );
+            assert_eq!(px(&fsurf, fly.rect[2] / 2, 2), tok.card, "{id} classic flyout bg");
+        }
+
+        // Empty modern_colors + mismatched polarity return None, keeping Classic #ffffff/#1f1f1f untouched
+        let empty_dir = tmp.join("empty");
+        fs::create_dir_all(empty_dir.join("shell")).unwrap();
+        let empty_theme = empty_dir.join("shell/theme.json");
+        fs::write(&empty_theme, r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##).unwrap();
+        assert!(resolve_shell_theme_tokens_from(&empty_theme, false, "#0078d7").is_none());
+
+        let c_dark = crate::render_classic::build_classic_palette(ThemeMode::Dark, "follow", (0, 0x78, 0xd7));
+        assert_eq!(c_dark.left_bg, (0x2b, 0x2b, 0x2b));
+        assert_eq!(c_dark.field_bg, (0x1f, 0x1f, 0x1f));
+        assert_eq!(c_dark.right_bg, (0x22, 0x22, 0x22));
+        let c_light = crate::render_classic::build_classic_palette(ThemeMode::Light, "follow", (0, 0x78, 0xd7));
+        assert_eq!(c_light.left_bg, (0xff, 0xff, 0xff));
+        assert_eq!(c_light.field_bg, (0xff, 0xff, 0xff));
+        assert_eq!(c_light.right_bg, (0xe6, 0xe6, 0xe6));
+
+        // Warm Cream light modern_colors must NOT bleed when shell mode is Dark
+        let warm_theme = tmp.join("warm-cream/shell/theme.json");
+        assert!(resolve_shell_theme_tokens_from(&warm_theme, false, "#c85a32").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dark_overrides_never_bleed_onto_light_modern_menu_and_sleep_lock_signals_parse_cleanly() {
+        use crate::render_modern::resolve_modern_tokens_with;
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        use nfua_common_rs::themes_gallery::find_theme;
+
+        // 1. Dark overrides (e.g. obsidian) must NOT darken a Light Start Menu token set.
+        let obs = find_theme("nfua-obsidian").unwrap();
+        let obs_map = obs.modern_colors_map();
+        let tok_light =
+            resolve_modern_tokens_with(ModernPaletteId::TitaniumNeon, true, "#0078d7", &obs_map);
+        assert!(tok_light.is_light);
+        assert_eq!(
+            tok_light.canvas,
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7").canvas,
+            "dark overrides must never bleed onto Light Modern Start Menu"
+        );
+
+        // 2. Exclusive PNG shot creation refuses non-png, existing files, and symlinks
+        {
+            use std::os::unix::fs::symlink;
+            let sdir = env::temp_dir().join(format!("nfua-sm-shot-sec-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&sdir);
+            fs::create_dir_all(&sdir).unwrap();
+            assert!(create_shot_file_exclusive(&sdir.join("bad.txt")).is_err());
+            let good = sdir.join("ok.png");
+            assert!(create_shot_file_exclusive(&good).is_ok());
+            assert!(create_shot_file_exclusive(&good).is_err());
+            let sym = sdir.join("link.png");
+            symlink(&good, &sym).unwrap();
+            assert!(create_shot_file_exclusive(&sym).is_err());
+            let _ = fs::remove_dir_all(&sdir);
+        }
+
+        // 3. Async search generation staleness & non-blocking worker check
+        let fake_sd = vec![SearchHit {
+            kind: "file".into(),
+            group: "Files".into(),
+            title: "async_result.txt".into(),
+            subtitle: "Docs".into(),
+            path_or_id: "/tmp/async_result.txt".into(),
+            icon: String::new(),
+            argv: Vec::new(),
+            terminal: false,
+            searchd_key: "/tmp/async_result.txt".into(),
+            from_searchd: true,
+        }];
+        assert!(
+            try_merge_async_search_hits(1, 2, PageMode::Search, "calc", fake_sd.clone(), &[], &[])
+                .is_none(),
+            "stale search generation must be dropped"
+        );
+        assert!(
+            try_merge_async_search_hits(2, 2, PageMode::Home, "calc", fake_sd.clone(), &[], &[])
+                .is_none(),
+            "async hits must not apply outside Search page"
+        );
+        let merged = try_merge_async_search_hits(2, 2, PageMode::Search, "calc", fake_sd, &[], &[])
+            .expect("matching generation on Search page should merge");
+        assert!(merged.iter().any(|h| h.title == "async_result.txt"));
+        // Verify AsyncSearchWorker dispatch never blocks even when searchd socket does not exist
+        let t0 = Instant::now();
+        let worker = AsyncSearchWorker::new();
+        assert!(worker.req_tx.send((1, "nonexistent_query".into())).is_ok());
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "AsyncSearchWorker queue must stay completely non-blocking"
+        );
+    }
+
+    #[test]
+    fn test_classic_shutdown_confirm_guard_powermain_exclusion_and_modern_nav_clamping() {
+        // 1. Destructive power keys require 2 clicks within timeout; non-destructive execute immediately.
+        let mut guard = PowerConfirmGuard::default();
+        let t0 = Instant::now();
+        assert!(is_destructive_power_key("shutdown"));
+        assert!(is_destructive_power_key("restart"));
+        assert!(is_destructive_power_key("logoff"));
+        assert!(!is_destructive_power_key("lock"));
+        assert!(!is_destructive_power_key("sleep"));
+
+        // First click on "shutdown" arms without executing!
+        assert_eq!(guard.check_and_advance("shutdown", t0), PowerConfirmOutcome::Armed);
+        assert_eq!(guard.armed_key(t0), Some("shutdown"));
+        // Clicking a different destructive key re-arms instead of confirming shutdown!
+        assert_eq!(
+            guard.check_and_advance("restart", t0 + Duration::from_millis(500)),
+            PowerConfirmOutcome::Armed
+        );
+        assert_eq!(guard.armed_key(t0 + Duration::from_millis(500)), Some("restart"));
+        // Second click on same key within timeout confirms!
+        assert_eq!(
+            guard.check_and_advance("restart", t0 + Duration::from_millis(1200)),
+            PowerConfirmOutcome::Confirmed
+        );
+        assert_eq!(guard.armed_key(t0 + Duration::from_millis(1200)), None);
+        // Expired arming requires a fresh 2-click confirmation!
+        assert_eq!(guard.check_and_advance("shutdown", t0), PowerConfirmOutcome::Armed);
+        let after_exp = t0 + POWER_CONFIRM_TIMEOUT + Duration::from_millis(50);
+        assert_eq!(guard.armed_key(after_exp), None);
+        assert_eq!(guard.check_and_advance("shutdown", after_exp), PowerConfirmOutcome::Armed);
+        assert_eq!(
+            guard.check_and_advance("shutdown", after_exp + Duration::from_millis(200)),
+            PowerConfirmOutcome::Confirmed
+        );
+        // Safe actions ("lock", "sleep") execute on first click!
+        assert_eq!(guard.check_and_advance("lock", t0), PowerConfirmOutcome::Confirmed);
+        assert_eq!(guard.check_and_advance("sleep", t0), PowerConfirmOutcome::Confirmed);
+
+        // 2. Classic arrow navigation excludes PowerMain so Up + Up + Enter can NEVER hit Shut down!
+        let classic_hbs = vec![
+            hb_at(0, HitAction::LaunchApp("a.desktop".into())),
+            hb_at(56, HitAction::ToggleAllPrograms),
+            hb_at(900, HitAction::FocusSearch),
+            hb_at(400, HitAction::RightItem("Run...".into())),
+            hb_at(900, HitAction::PowerMain),
+            hb_at(900, HitAction::PowerMenu),
+        ];
+        let classic_cands = classic_nav_candidates(&classic_hbs);
+        assert!(
+            !classic_cands
+                .iter()
+                .any(|&i| matches!(classic_hbs[i].action, HitAction::PowerMain)),
+            "PowerMain must be excluded from Classic default arrow navigation"
+        );
+        // Up from None -> lands on PowerMenu (5), Up again -> lands on Run... (3), NEVER PowerMain (4)!
+        let u1 = classic_nav_step(&classic_cands, None, false);
+        assert_eq!(u1, Some(5));
+        let u2 = classic_nav_step(&classic_cands, u1, false);
+        assert_eq!(u2, Some(3));
+
+        // 3. Modern arrow navigation skips FocusSearch, Scrollbar, header Back, and footer buttons!
+        let modern_search_hbs = vec![
+            hb_at(0, HitAction::FocusSearch),
+            hb_at(60, HitAction::ToggleAllPrograms), // Back button
+            hb_at(120, HitAction::LaunchSearch(search_hit("Calculator"))),
+            hb_at(180, HitAction::LaunchSearch(search_hit("Calendar"))),
+            hb_at(120, HitAction::Scrollbar),
+            hb_at(880, HitAction::AccountButton),
+            hb_at(880, HitAction::PowerMenu),
+        ];
+        let mod_cands = modern_nav_candidates(&modern_search_hbs, PageMode::Search, false);
+        assert_eq!(mod_cands, vec![2, 3]);
+
+        // 4. Right-click grab guard: only items with context menus return true!
+        assert!(has_context_menu(&HitAction::LaunchApp("a".into())));
+        assert!(has_context_menu(&HitAction::FocusSearch));
+        assert!(has_context_menu(&HitAction::AccountButton));
+        assert!(has_context_menu(&HitAction::RightItem("My PC".into())));
+        assert!(!has_context_menu(&HitAction::RightItem("Documents".into())));
+        assert!(!has_context_menu(&HitAction::PowerMain));
+        assert!(!has_context_menu(&HitAction::ToggleAllPrograms));
+        assert!(!has_context_menu(&HitAction::Scrollbar));
+
+        // 5. Modern footer username pill `acc_w` stays clamped before right-aligned footer buttons!
+        let table = key_table();
+        let mut raw_modern = Map::new();
+        raw_modern.insert("layout".into(), json!("modern"));
+        let cfg_modern = MenuSettings::from_raw(&raw_modern, &table);
+        let mspec = cfg_modern.modern_spec();
+        let mut msurf = ShmSurface::new_offscreen(mspec.width as u32, mspec.height as u32);
+        let mut icons = IconCache::new();
+        let mut eng = TextEngine::new(None);
+        let mut hbs = Vec::new();
+        let mut metrics = SearchTextMetrics::default();
+        let mut sb = None;
+        crate::render_modern::paint_modern_with_tokens(
+            &mut msurf,
+            &mut eng,
+            &mut icons,
+            &cfg_modern,
+            ThemeMode::Dark,
+            UiStyle::Modern,
+            (0x00, 0x78, 0xd7),
+            None,
+            1.0,
+            PageMode::Home,
+            "",
+            0,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            "",
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+            &ModernDragVisual::default(),
+            false,
+            &mut hbs,
+            &mut metrics,
+            &mut sb,
+        );
+        let acc_hb = hbs
+            .iter()
+            .find(|b| matches!(b.action, HitAction::AccountButton))
+            .expect("AccountButton hitbox");
+        let min_footer_btn_x = hbs
+            .iter()
+            .filter(|b| matches!(b.action, HitAction::RightItem(_) | HitAction::PowerMenu))
+            .map(|b| b.x)
+            .min()
+            .expect("footer buttons present");
+        assert!(
+            acc_hb.x + acc_hb.w <= min_footer_btn_x,
+            "AccountButton right edge ({}) must not overlap footer buttons (start x={})",
+            acc_hb.x + acc_hb.w,
+            min_footer_btn_x
+        );
     }
 }

@@ -673,11 +673,12 @@ fn render_column(
     let col = state.px(COL_W);
     let off = state.kind == OsdKind::Volume && state.muted;
 
-    // Top level number
-    let num_str = state.level.to_string();
+    // Top level number (stack-formatted, zero heap allocation per frame)
+    let mut num_buf = [0u8; 16];
+    let num_str = format_i32_stack(state.level, &mut num_buf);
     text_renderer.draw_text(
         pixmap,
-        &num_str,
+        num_str,
         (0, state.px(12), col, state.px(26)),
         true,
         state.px(16) as f32,
@@ -959,7 +960,7 @@ fn load_png_pixmap(path: &std::path::Path) -> Option<Pixmap> {
     let dst = pm.data_mut();
     match info.color_type {
         png::ColorType::Rgba => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(4)) {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
                 let a = u16::from(s[3]);
                 d[0] = ((u16::from(s[0]) * a + 127) / 255) as u8;
                 d[1] = ((u16::from(s[1]) * a + 127) / 255) as u8;
@@ -968,7 +969,7 @@ fn load_png_pixmap(path: &std::path::Path) -> Option<Pixmap> {
             }
         }
         png::ColorType::Rgb => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(3)) {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(bytes.as_chunks::<3>().0.iter()) {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -977,7 +978,7 @@ fn load_png_pixmap(path: &std::path::Path) -> Option<Pixmap> {
         }
         // Monochrome icon sets often ship grey / grey+alpha PNGs.
         png::ColorType::GrayscaleAlpha => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(bytes.chunks_exact(2)) {
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
                 let v = ((u16::from(s[0]) * u16::from(s[1]) + 127) / 255) as u8;
                 d[0] = v;
                 d[1] = v;
@@ -986,7 +987,7 @@ fn load_png_pixmap(path: &std::path::Path) -> Option<Pixmap> {
             }
         }
         png::ColorType::Grayscale => {
-            for (d, &v) in dst.chunks_exact_mut(4).zip(bytes.iter()) {
+            for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(bytes.iter()) {
                 d[0] = v;
                 d[1] = v;
                 d[2] = v;
@@ -1087,17 +1088,36 @@ fn blit_scaled_square(dst: &mut Pixmap, src: &Pixmap, dx0: i32, dy0: i32, size: 
     }
 }
 
-/// Convert `tiny_skia::Pixmap` (RGBA) to X11 little-endian BGRX (32 bpp) buffer.
-pub fn pixmap_to_bgrx(pixmap: &Pixmap) -> Vec<u8> {
+/// Format an `i32` into a caller-provided stack buffer with zero heap allocation.
+fn format_i32_stack(n: i32, buf: &mut [u8; 16]) -> &str {
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Convert `tiny_skia::Pixmap` (RGBA) into a caller-provided X11 BGRX (32 bpp) buffer.
+pub fn pixmap_to_bgrx_into(pixmap: &Pixmap, out: &mut Vec<u8>) {
     let src = pixmap.data();
-    let mut out = vec![0u8; src.len()];
-    for (d, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    out.resize(src.len(), 0);
+    for (d, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
         d[0] = s[2]; // B
         d[1] = s[1]; // G
         d[2] = s[0]; // R
         d[3] = 0xff; // X
     }
-    out
 }
 
 #[cfg(test)]
@@ -1135,7 +1155,7 @@ mod tests {
 
                 // Verify we have background, border, accent fill, and text/glyph pixels.
                 let mut distinct = std::collections::HashSet::new();
-                for px in pm.data().chunks_exact(4) {
+                for px in pm.data().as_chunks::<4>().0 {
                     distinct.insert((px[0], px[1], px[2]));
                 }
                 assert!(

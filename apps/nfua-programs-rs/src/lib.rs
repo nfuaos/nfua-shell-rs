@@ -14,13 +14,14 @@ mod icons;
 mod inventory;
 mod keymap;
 mod region;
+mod strings;
 mod theme;
 mod ui;
 mod uninstall;
 
 use crate::icons::ProgramIcons;
 use crate::inventory::{fmt_date, fmt_size, EnvCtx, Inventory, Protection};
-use crate::theme::Palette;
+use crate::theme::{CornerStyle, Palette};
 use crate::ui::{
     AppUi, FocusArea, HitTarget, SourceFilter, ViewKind, DEFAULT_H_LOGICAL, DEFAULT_W_LOGICAL,
     MIN_H_LOGICAL, MIN_W_LOGICAL, PROG_COLUMNS,
@@ -30,6 +31,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
@@ -96,7 +98,7 @@ fn build_keys() -> KeyTable {
     )
     .insert(
         "show_source",
-        KeySpec::bool(false, "show the Source column (APT / Flatpak / Snap / AppImage / Steam)"),
+        KeySpec::bool(true, "show the Source column (APT / Flatpak / Snap / AppImage / Steam)"),
     )
     .insert(
         "refresh",
@@ -177,7 +179,7 @@ fn cmd_list(ctx: &EnvCtx, as_json: bool, tools_too: bool, everything: bool) -> i
         .iter()
         .filter(|p| everything || !(p.system || (p.tool && !tools_too)))
         .collect();
-    rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rows.sort_by_key(|a| a.name.to_lowercase());
 
     if as_json {
         let items: Vec<Value> = rows
@@ -548,7 +550,8 @@ fn run_gui(
     };
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let mut theme_watcher = ThemeCache::new();
-    let mut pal = Palette::current();
+    let mut corner_style = CornerStyle::current("programs");
+    let mut pal = Palette::current_with_corners(corner_style);
     let Some(mut text) = TextEngine::new(None) else {
         eprintln!("{APP}: failed to initialize FreeType text engine");
         return 1;
@@ -565,7 +568,7 @@ fn run_gui(
     let eff = keys.effective(&config::read(&cfg_path));
     let show_tools = eff.get("show_tools").and_then(Value::as_bool).unwrap_or(false);
     let show_system = eff.get("show_system").and_then(Value::as_bool).unwrap_or(false);
-    let show_source = eff.get("show_source").and_then(Value::as_bool).unwrap_or(false);
+    let show_source = eff.get("show_source").and_then(Value::as_bool).unwrap_or(true);
     let max_also = eff
         .get("max_also_removed")
         .and_then(Value::as_u64)
@@ -612,7 +615,7 @@ fn run_gui(
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, zwin.window, TITLE);
+    window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -651,11 +654,12 @@ fn run_gui(
         SIG_WAKE_FD.store(w.as_raw_fd(), Ordering::SeqCst);
     }
     install_stop_handlers();
-    // inotify replaces the 350 ms stat polling of the theme, fonts and region files.
+    // inotify replaces the 350 ms stat polling of the theme, fonts, region, and locale files.
     let mut file_watcher = FileWatcher::new(&[
         shell_theme::theme_file(),
         shell_theme::fonts_file(),
         region::region_file(),
+        i18n::locale_file(),
     ])
     .ok();
     // An event x11rb already read off the socket while the loop was about to sleep.
@@ -725,9 +729,18 @@ fn run_gui(
         };
         if files_changed {
             last_theme_check = Instant::now();
-            if theme_watcher.refresh() {
+            let prev_locale = i18n::active_locale();
+            let next_locale = i18n::reload_active_locale();
+            if next_locale != prev_locale {
+                window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
+                ui_state.dirty = true;
+            }
+            let next_corners = CornerStyle::current("programs");
+            let theme_changed = theme_watcher.refresh();
+            if theme_changed || next_corners != corner_style {
+                corner_style = next_corners;
                 let snap = theme_watcher.snapshot();
-                pal = Palette::for_mode(snap.mode(ThemeTarget::Apps), &snap.accent);
+                pal = Palette::for_mode_corners(snap.mode(ThemeTarget::Apps), &snap.accent, corner_style);
                 text.set_mode(TextMode::from(snap.font_smoothing));
                 ui_state.dirty = true;
             }
@@ -889,9 +902,7 @@ fn run_gui(
                     tkeys = TextKeymap::from_connection(&conn);
                     l3mask = keymap::level3_mask(&conn, &tkeys);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| keymap::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     tkeys = TextKeymap::from_connection(&conn);
                     l3mask = keymap::level3_mask(&conn, &tkeys);
@@ -985,16 +996,28 @@ fn run_gui(
                                     .selected_program(&inv)
                                     .map(|p| uninstall::can_repair(&ctx, p, &inv))
                                     .unwrap_or(false);
-                                let mut items = vec![MenuItem::action("uninstall", "Uninstall")];
+                                let mut items = vec![MenuItem::action("uninstall", i18n::tr("Uninstall"))];
                                 if repair_ok {
-                                    items.push(MenuItem::action("repair", "Repair"));
+                                    items.push(MenuItem::action("repair", i18n::tr("Repair")));
                                 }
-                                items.push(MenuItem::action("simulate", "Simulate Uninstall (Dry-Run)"));
+                                items.push(MenuItem::action(
+                                    "simulate",
+                                    i18n::tr("Simulate Uninstall (Dry-Run)"),
+                                ));
                                 items.push(MenuItem::Separator);
-                                items.push(MenuItem::action("copy_name", "Copy Name").with_shortcut("Ctrl+C"));
-                                items.push(MenuItem::action("copy_details", "Copy Details"));
+                                items.push(
+                                    MenuItem::action("copy_name", i18n::tr("Copy Name"))
+                                        .with_shortcut("Ctrl+C"),
+                                );
+                                items.push(MenuItem::action(
+                                    "copy_details",
+                                    i18n::tr("Copy Details"),
+                                ));
                                 items.push(MenuItem::Separator);
-                                items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                                items.push(
+                                    MenuItem::action("refresh", i18n::tr("Refresh"))
+                                        .with_shortcut("F5"),
+                                );
 
                                 let mut repaint = || {
                                     let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
@@ -1080,8 +1103,8 @@ fn run_gui(
                                     .take(9)
                                     .map(|(i, v)| {
                                         let lbl = match v {
-                                            ViewKind::Programs => "Uninstall a program",
-                                            ViewKind::Updates => "Installed Updates",
+                                            ViewKind::Programs => i18n::tr("Uninstall a program"),
+                                            ViewKind::Updates => i18n::tr("Installed Updates"),
                                         };
                                         MenuItem::action(format!("hist:{i}"), lbl).with_mark(
                                             if i == ui_state.history.idx {
@@ -1158,31 +1181,32 @@ fn run_gui(
                         HitTarget::AddressChevron(place) => {
                             let items: Vec<MenuItem> = match place.as_str() {
                                 "cp:home" => vec![
-                                    MenuItem::action("cp:all", "All Control Panel Items"),
-                                    MenuItem::action("cp:system", "System and Security"),
-                                    MenuItem::action("cp:network", "Network and Internet"),
-                                    MenuItem::action("cp:hardware", "Hardware and Sound"),
-                                    MenuItem::action("cp:programs", "Programs"),
-                                    MenuItem::action("cp:users", "User Accounts"),
-                                    MenuItem::action("cp:appearance", "Appearance and Personalization"),
+                                    MenuItem::action("cp:all", i18n::tr("All Control Panel Items")),
+                                    MenuItem::action("cp:system", i18n::tr("System and Security")),
+                                    MenuItem::action("cp:network", i18n::tr("Network and Internet")),
+                                    MenuItem::action("cp:hardware", i18n::tr("Hardware and Sound")),
+                                    MenuItem::action("cp:programs", i18n::tr("Programs")),
+                                    MenuItem::action("cp:users", i18n::tr("User Accounts")),
+                                    MenuItem::action(
+                                        "cp:appearance",
+                                        i18n::tr("Appearance and Personalization"),
+                                    ),
                                 ],
                                 "cp:programs" => vec![
-                                    MenuItem::action("programs", "Uninstall a program").with_mark(
-                                        if ui_state.view == ViewKind::Programs {
+                                    MenuItem::action("programs", i18n::tr("Uninstall a program"))
+                                        .with_mark(if ui_state.view == ViewKind::Programs {
                                             MenuMark::Check
                                         } else {
                                             MenuMark::None
-                                        },
-                                    ),
-                                    MenuItem::action("cp:item:defaults", "Default Programs"),
+                                        }),
+                                    MenuItem::action("cp:item:defaults", i18n::tr("Default Programs")),
                                 ],
-                                _ => vec![MenuItem::action("updates", "Installed Updates").with_mark(
-                                    if ui_state.view == ViewKind::Updates {
+                                _ => vec![MenuItem::action("updates", i18n::tr("Installed Updates"))
+                                    .with_mark(if ui_state.view == ViewKind::Updates {
                                         MenuMark::Check
                                     } else {
                                         MenuMark::None
-                                    },
-                                )],
+                                    })],
                             };
                             let mut repaint = || {
                                 let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
@@ -1225,12 +1249,11 @@ fn run_gui(
                         HitTarget::LeftLinkHome => {
                             launch_control_panel(&ctx, "home");
                         }
+                        HitTarget::LeftLinkPrograms => {
+                            ui_state.set_view(ViewKind::Programs, true, &inv);
+                        }
                         HitTarget::LeftLinkUpdates => {
-                            let next = match ui_state.view {
-                                ViewKind::Programs => ViewKind::Updates,
-                                ViewKind::Updates => ViewKind::Programs,
-                            };
-                            ui_state.set_view(next, true, &inv);
+                            ui_state.set_view(ViewKind::Updates, true, &inv);
                         }
                         HitTarget::CmdOrganize => {
                             let anchor_x = root_x - x + ui_state.layout.cmd_organize.x;
@@ -1290,26 +1313,37 @@ fn run_gui(
                                     }),
                             ];
                             let items = vec![
-                                MenuItem::action("toggle_tools", "Show tools you installed")
-                                    .with_mark(if ui_state.show_tools {
-                                        MenuMark::Check
-                                    } else {
-                                        MenuMark::None
-                                    }),
-                                MenuItem::action("toggle_system", "Show system components")
-                                    .with_mark(if ui_state.show_system {
-                                        MenuMark::Check
-                                    } else {
-                                        MenuMark::None
-                                    }),
-                                MenuItem::submenu("Filter by source", src_items),
-                                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                                MenuItem::action(
+                                    "toggle_tools",
+                                    i18n::tr("Show tools you installed"),
+                                )
+                                .with_mark(if ui_state.show_tools {
+                                    MenuMark::Check
+                                } else {
+                                    MenuMark::None
+                                }),
+                                MenuItem::action(
+                                    "toggle_system",
+                                    i18n::tr("Show system components"),
+                                )
+                                .with_mark(if ui_state.show_system {
+                                    MenuMark::Check
+                                } else {
+                                    MenuMark::None
+                                }),
+                                MenuItem::submenu(i18n::tr("Filter by source"), src_items),
+                                MenuItem::action("refresh", i18n::tr("Refresh"))
+                                    .with_shortcut("F5"),
                                 MenuItem::Separator,
-                                MenuItem::action("open_logs", "Open the uninstall log folder"),
-                                MenuItem::action("about", "About Uninstall a program")
+                                MenuItem::action(
+                                    "open_logs",
+                                    i18n::tr("Open the uninstall log folder"),
+                                ),
+                                MenuItem::action("about", i18n::tr("About Uninstall a program"))
                                     .with_shortcut("F1"),
                                 MenuItem::Separator,
-                                MenuItem::action("close", "Close").with_shortcut("Alt+F4"),
+                                MenuItem::action("close", i18n::tr("Close"))
+                                    .with_shortcut("Alt+F4"),
                             ];
                             let mut repaint = || {
                                 let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
@@ -1637,8 +1671,12 @@ fn run_gui(
                                         launch_control_panel(&ctx, &cp[3..])
                                     }
                                     _ => {
-                                        ui_state.warn_override =
-                                            Some(format!("Cannot find \"{txt}\"."));
+                                        let msg = if i18n::current_locale() == "en" {
+                                            format!("Cannot find \"{txt}\".")
+                                        } else {
+                                            format!("{}: \"{txt}\"", i18n::tr("Error"))
+                                        };
+                                        ui_state.warn_override = Some(msg);
                                     }
                                 }
                             } else if sym0 == XK_BACKSPACE {
@@ -1755,9 +1793,15 @@ fn run_gui(
                     HitTarget::SearchBox => CursorKind::Text,
                     HitTarget::AddressBar if ui_state.focus == FocusArea::Address => CursorKind::Text,
                     HitTarget::LeftLinkHome
+                    | HitTarget::LeftLinkPrograms
                     | HitTarget::LeftLinkUpdates
                     | HitTarget::DetailsLink
                     | HitTarget::SearchClear
+                    | HitTarget::CmdOrganize
+                    | HitTarget::CmdUninstall
+                    | HitTarget::CmdRepair
+                    | HitTarget::CmdSourceClear
+                    | HitTarget::CmdView
                     | HitTarget::AddressCrumb(_) => CursorKind::Pointer,
                     _ => CursorKind::Arrow,
                 };
@@ -1767,6 +1811,10 @@ fn run_gui(
                     ui_state.dirty = true;
                 }
             }
+        }
+
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // Repaint / re-present atomically
@@ -1780,12 +1828,12 @@ fn run_gui(
         // 5. Block in `poll(2)` on the X11 fd, the wake pipe, inotify and the IPC fds. Before
         // sleeping, make sure x11rb holds no already-read event (it would wait for the next one).
         let _ = conn.flush();
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
+        }
         if let Ok(Some(ev)) = conn.poll_for_event() {
             stashed_event = Some(ev);
             continue;
-        }
-        if STOP.load(Ordering::SeqCst) {
-            break;
         }
         let mut pfds = Vec::with_capacity(10);
         pfds.push(libc::pollfd {
@@ -1896,6 +1944,23 @@ fn show_about(
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
     };
+    let bullets = [
+        i18n::tr("Direct /var/lib/dpkg/status + Flatpak + Snap + .desktop inventory"),
+        i18n::tr("Simulation-first uninstall checks & 4-layer protection shield"),
+        i18n::tr("Zero-flicker MIT-SHM 200% HiDPI native rendering (Dark & Light)"),
+    ];
+    let shortcuts = [
+        ("Ctrl+F / F3", i18n::tr("Focus search box")),
+        ("F5", i18n::tr("Refresh installed programs")),
+        (
+            "Delete / Enter",
+            i18n::tr("Simulate & uninstall selected program"),
+        ),
+        ("Alt+Left / Right", i18n::tr("Back / Forward")),
+        ("Alt+D / Ctrl+L", i18n::tr("Edit address bar")),
+        ("Ctrl+C", i18n::tr("Copy selected program name")),
+        ("F1", i18n::tr("About Uninstall a program")),
+    ];
     dialogs::show_about_dialog(
         conn,
         screen_num,
@@ -1904,24 +1969,14 @@ fn show_about(
         scale,
         light,
         &AboutInfo {
-            app_name: "Uninstall a program",
+            app_name: i18n::tr(TITLE),
             version: env!("CARGO_PKG_VERSION"),
-            summary: "Installed APT, Flatpak, Snap, AppImage, Steam, and NFUA OS program manager.",
-            bullets: &[
-                "Direct /var/lib/dpkg/status + Flatpak + Snap + .desktop inventory",
-                "Simulation-first uninstall checks & 4-layer protection shield",
-                "Zero-flicker MIT-SHM 200% HiDPI native rendering (Dark & Light)",
-            ],
-            shortcuts: &[
-                ("Ctrl+F / F3", "Focus search box"),
-                ("F5", "Refresh installed programs"),
-                ("Delete / Enter", "Simulate & uninstall selected program"),
-                ("Alt+Left / Right", "Back / Forward"),
-                ("Alt+D / Ctrl+L", "Edit address bar"),
-                ("Ctrl+C", "Copy selected program name"),
-                ("F1", "About Uninstall a program"),
-            ],
-            footer: "NFUA OS — Programs and Features",
+            summary: i18n::tr(
+                "Installed APT, Flatpak, Snap, AppImage, Steam, and NFUA OS program manager.",
+            ),
+            bullets: &bullets,
+            shortcuts: &shortcuts,
+            footer: i18n::tr("NFUA OS — Programs and Features"),
         },
         &mut repaint,
     );
@@ -1946,13 +2001,13 @@ fn open_view_menu(
     depth: u8,
 ) {
     let mut items = vec![
-        MenuItem::action("details", "Details").with_mark(MenuMark::Check),
+        MenuItem::action("details", i18n::tr("Details")).with_mark(MenuMark::Check),
         MenuItem::Separator,
     ];
     for (i, &col_name) in PROG_COLUMNS.iter().enumerate().skip(1) {
         let shown = !ui_state.hidden_cols.contains(&i);
         items.push(
-            MenuItem::action(format!("col:{i}"), col_name).with_mark(if shown {
+            MenuItem::action(format!("col:{i}"), i18n::tr(col_name)).with_mark(if shown {
                 MenuMark::Check
             } else {
                 MenuMark::None
@@ -1991,7 +2046,13 @@ fn open_view_menu(
 fn with_read_only_note(body: &str, gate: &(bool, String)) -> String {
     match gate {
         (true, _) => body.to_string(),
-        (false, why) => format!("Read-only: nothing will be changed ({why}).\n\n{body}"),
+        (false, why) => {
+            if i18n::current_locale() == "en" {
+                format!("Read-only: nothing will be changed ({why}).\n\n{body}")
+            } else {
+                format!("{}: {why}.\n\n{body}", i18n::tr("Read-only"))
+            }
+        }
     }
 }
 
@@ -2038,6 +2099,11 @@ fn handle_row_menu_action(
                 let mut repaint = || {
                     let _ = surf.present(conn, win, gc, depth);
                 };
+                let heading = if i18n::current_locale() == "en" {
+                    format!("Simulation: {}", p.name)
+                } else {
+                    format!("{}: {}", i18n::tr("Simulation (Dry-Run)"), p.name)
+                };
                 let _ = dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -2046,11 +2112,11 @@ fn handle_row_menu_action(
                     scale,
                     pal.light,
                     &ConfirmOpts {
-                        title: "Simulation (Dry-Run)",
-                        heading: &format!("Simulation: {}", p.name),
+                        title: i18n::tr("Simulation (Dry-Run)"),
+                        heading: &heading,
                         body: &body,
-                        confirm_label: "OK",
-                        cancel_label: "Close",
+                        confirm_label: i18n::tr("OK"),
+                        cancel_label: i18n::tr("Close"),
                         danger: false,
                     },
                     &mut repaint,
@@ -2128,11 +2194,23 @@ fn trigger_uninstall_flow(
     };
 
     if !pl.ok() {
-        let heading = format!(
-            "{} cannot be {} from here.",
-            pl.title,
-            if repair { "repaired" } else { "uninstalled" }
-        );
+        let heading = if i18n::current_locale() == "en" {
+            format!(
+                "{} cannot be {} from here.",
+                pl.title,
+                if repair { "repaired" } else { "uninstalled" }
+            )
+        } else {
+            format!(
+                "{}: {}",
+                pl.title,
+                if repair {
+                    i18n::tr("Repair")
+                } else {
+                    i18n::tr("Uninstall")
+                }
+            )
+        };
         let _ = dialogs::show_confirm_dialog(
             conn,
             screen_num,
@@ -2141,11 +2219,11 @@ fn trigger_uninstall_flow(
             scale,
             pal.light,
             &ConfirmOpts {
-                title: TITLE,
+                title: i18n::tr(TITLE),
                 heading: &heading,
                 body: &body,
-                confirm_label: "Close",
-                cancel_label: "Cancel",
+                confirm_label: i18n::tr("Close"),
+                cancel_label: i18n::tr("Cancel"),
                 danger: false,
             },
             &mut repaint,
@@ -2154,16 +2232,22 @@ fn trigger_uninstall_flow(
         return;
     }
 
-    let heading = if repair {
-        format!("Repair {}?", pl.title)
+    let heading = if i18n::current_locale() == "en" {
+        if repair {
+            format!("Repair {}?", pl.title)
+        } else {
+            format!("Are you sure you want to uninstall {}?", pl.title)
+        }
+    } else if repair {
+        format!("{} {}?", i18n::tr("Repair"), pl.title)
     } else {
-        format!("Are you sure you want to uninstall {}?", pl.title)
+        format!("{} {}?", i18n::tr("Uninstall"), pl.title)
     };
     // Say up front when this run cannot change anything (the refusal used to show only after
     // the user had confirmed).
     let body = with_read_only_note(&body, &uninstall::may_change(ctx));
     let purge_label = if !repair && pl.can_purge {
-        Some(pl.purge_text.as_str())
+        Some(i18n::tr_dyn(pl.purge_text.as_str()).into_owned())
     } else {
         None
     };
@@ -2174,11 +2258,15 @@ fn trigger_uninstall_flow(
         text,
         pal,
         scale,
-        TITLE,
+        i18n::tr(TITLE),
         &heading,
         &body,
-        if repair { "Repair" } else { "Uninstall" },
-        purge_label,
+        if repair {
+            i18n::tr("Repair")
+        } else {
+            i18n::tr("Uninstall")
+        },
+        purge_label.as_deref(),
         &mut repaint,
     ) else {
         let _ = surf.present(conn, win, gc, depth);
@@ -2195,11 +2283,23 @@ fn trigger_uninstall_flow(
     std::thread::spawn(move || {
         uninstall::execute_plan_streaming(&ctx_bg, &pl_bg, repair, purge, cancel_bg, exec_tx);
     });
-    let prog_heading = format!(
-        "{} {}...",
-        if repair { "Repairing" } else { "Uninstalling" },
-        pl.title
-    );
+    let prog_heading = if i18n::current_locale() == "en" {
+        format!(
+            "{} {}...",
+            if repair { "Repairing" } else { "Uninstalling" },
+            pl.title
+        )
+    } else {
+        format!(
+            "{}: {}...",
+            if repair {
+                i18n::tr("Repair")
+            } else {
+                i18n::tr("Uninstall")
+            },
+            pl.title
+        )
+    };
     let (ok, msg) = dialogs_ui::show_progress_dialog(
         conn,
         screen_num,
@@ -2207,7 +2307,7 @@ fn trigger_uninstall_flow(
         text,
         pal,
         scale,
-        TITLE,
+        i18n::tr(TITLE),
         &prog_heading,
         exec_rx,
         cancel_flag,
@@ -2229,7 +2329,9 @@ fn trigger_uninstall_flow(
 
         // Post-uninstall leftover packages / unused runtimes check
         if !repair && (pl.kind == "deb" || pl.kind == "flatpak") {
-            if let Some(leftovers) = uninstall::check_leftovers(ctx, &pl.kind, &pl.flatpak_inst) {
+            if let Some(leftovers) =
+                uninstall::check_leftovers(ctx, &pl.kind, &pl.flatpak_inst, inv, prot)
+            {
                 let mut repaint_after = || {
                     let _ = surf.present(conn, win, gc, depth);
                 };
@@ -2240,7 +2342,7 @@ fn trigger_uninstall_flow(
                     text,
                     pal,
                     scale,
-                    TITLE,
+                    i18n::tr(TITLE),
                     &leftovers,
                     &mut repaint_after,
                 ) {
@@ -2252,7 +2354,7 @@ fn trigger_uninstall_flow(
                     std::thread::spawn(move || {
                         uninstall::execute_argv_streaming(
                             &ctx_l,
-                            "Removing leftover packages",
+                            i18n::tr("Removing leftover packages"),
                             argv_l,
                             lcancel_bg,
                             ltx,
@@ -2265,8 +2367,8 @@ fn trigger_uninstall_flow(
                         text,
                         pal,
                         scale,
-                        TITLE,
-                        "Removing leftover packages...",
+                        i18n::tr(TITLE),
+                        i18n::tr("Removing leftover packages..."),
                         lrx,
                         lcancel,
                         &mut repaint_after,
@@ -2302,10 +2404,12 @@ fn trigger_uninstall_flow(
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()).is_some_and(|a| a == "--help" || a == "-h") {
         print_help();
@@ -2405,6 +2509,28 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> TestLocaleGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = i18n::active_locale();
+    let _ = i18n::set_active_locale(code);
+    TestLocaleGuard { _lock: lock, prev }
+}
+
+#[cfg(test)]
+pub(crate) struct TestLocaleGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: String,
+}
+
+#[cfg(test)]
+impl Drop for TestLocaleGuard {
+    fn drop(&mut self) {
+        let _ = i18n::set_active_locale(&self.prev);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::inventory::{glob_match, maintainer_name, parse_dpkg_status_text};
@@ -2412,6 +2538,7 @@ mod tests {
 
     #[test]
     fn confirm_body_names_the_read_only_gate() {
+        let _guard = test_locale_guard("en");
         assert_eq!(with_read_only_note("Plan", &(true, String::new())), "Plan");
         let b = with_read_only_note("Plan", &(false, "test run".into()));
         assert!(b.starts_with("Read-only: nothing will be changed (test run)."));
@@ -2648,7 +2775,7 @@ Remv media-player [0.41.0-2ubuntu4]
             assert_eq!(pix.h, 32);
             let mut opaque = 0usize;
             let mut partial = 0usize;
-            for px in pix.rgba.chunks_exact(4) {
+            for px in pix.rgba.as_chunks::<4>().0 {
                 if px[3] == 255 {
                     opaque += 1;
                 } else if px[3] > 0 {
@@ -2687,7 +2814,9 @@ Remv media-player [0.41.0-2ubuntu4]
         assert_eq!(app96.h, 96);
         let partial_96 = app96
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[3] > 0 && px[3] < 255)
             .count();
         assert!(partial_96 > 50, "96px app icon must be anti-aliased");
@@ -2786,5 +2915,35 @@ Description: simple note taking
         assert_eq!(ui_state.resolve_address("appwiz.cpl"), Some("programs"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_layout_and_render() {
+        let _guard = test_locale_guard("uk");
+        assert_eq!(i18n::tr(TITLE), "Видалити програму");
+        assert_eq!(SourceFilter::All.label(), "Усі джерела");
+        let inv = Inventory::new();
+        let mut ui_state = AppUi::new(false, false, 10, true);
+        ui_state.rebuild_filtered(&inv);
+        assert_eq!(
+            ui_state.empty_list_message(&inv),
+            Some("Програми не встановлено.")
+        );
+        if let Some(mut text) = TextEngine::new(None) {
+            let ctx = EnvCtx {
+                root: String::new(),
+                bin: String::new(),
+                home: "/tmp/nonexistent".into(),
+                shell_dir: "/tmp/nonexistent/shell".into(),
+                xdg_config_home: "/tmp/nonexistent/.config".into(),
+                xdg_data_home: "/tmp/nonexistent/.local/share".into(),
+            };
+            let mut icons_mgr = ProgramIcons::new();
+            let pal = Palette::current_with_corners(CornerStyle::Rounded);
+            let mut surf = ShmSurface::new_offscreen(1060, 660);
+            ui_state.render(&mut surf, &mut text, &mut icons_mgr, &pal, 1.0, &ctx, &inv);
+            assert!(ui_state.layout.cmd_uninstall.w > 60);
+            assert!(ui_state.layout.cmd_organize.w > 60);
+        }
     }
 }

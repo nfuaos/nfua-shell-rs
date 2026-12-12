@@ -4,8 +4,16 @@
 use std::fs;
 use std::path::PathBuf;
 
+use std::sync::Mutex;
+
+use nfua_common_rs::modern_ui::{
+    current_custom_colors, current_palette_id, mix_rgb, ModernPaletteId, ModernTokens,
+};
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use nfua_ui::palette as neon;
+use nfua_ui::widgets;
 use serde_json::{json, Map, Value};
 
 pub type Rgb = (u8, u8, u8);
@@ -45,6 +53,80 @@ pub struct TmPalette {
     pub disk: Rgb,
     pub net: Rgb,
     pub gpu: Rgb,
+    /// Outermost window canvas (Modern: deep navy base; Classic: same as `bg`).
+    pub canvas: Rgb,
+    /// `true` = Modern (Titanium Neon) look; `false` = Classic (untouched).
+    pub modern: bool,
+    /// Modern design tokens (only read when `modern`).
+    pub tok: ModernTokens,
+}
+
+/// `app_ui_styles` key for Task Manager in `theme.json`.
+pub const APP_STYLE_KEY: &str = "taskmgr";
+
+/// Effective style + pre-built Modern tokens `(dark, light)`; `None` = Classic.
+static STYLE_STATE: Mutex<Option<(ModernTokens, ModernTokens)>> = Mutex::new(None);
+
+fn classic_tokens(light: bool) -> ModernTokens {
+    // Never painted in Classic; a fixed value keeps Classic free of theme.json reads.
+    neon::tokens_for(ModernPaletteId::TitaniumNeon, light, "#0078d7")
+}
+
+/// Resolve Modern design tokens for `palette`, `is_light`, `accent_hex`, and optional
+/// `modern_colors` overrides from `shell/theme.json` (honouring both light and dark overrides
+/// without cross-contaminating mismatched light/dark pins).
+pub fn resolve_modern_tokens(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = neon::tokens_for(palette, is_light, accent_hex);
+    tok.apply_overrides(overrides);
+    let raw_acc = theme::hex_to_rgb(accent_hex).unwrap_or(tok.accent);
+    tok.accent = neon::legible_accent(raw_acc, tok.card, tok.canvas);
+    tok.accent_ink = theme::contrast_ink(tok.accent);
+    tok.accent_soft = mix_rgb(tok.card, tok.accent, if is_light { 0.14 } else { 0.24 });
+    if theme::contrast_ratio_rgb(tok.muted, tok.card) < 4.5 {
+        tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    }
+    tok
+}
+
+/// Set the UI style used by [`TmPalette::current`] (re-reads accent, palette, & `modern_colors`).
+pub fn set_ui_style(style: UiStyle) {
+    let state = if style.is_modern() {
+        let accent = theme::current_theme().accent;
+        let palette = current_palette_id();
+        let overrides = current_custom_colors();
+        Some((
+            resolve_modern_tokens(palette, false, &accent, &overrides),
+            resolve_modern_tokens(palette, true, &accent, &overrides),
+        ))
+    } else {
+        None
+    };
+    *STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
+}
+
+/// Apply Task Manager's per-app UI style mode (`"follow"` | `"classic"` | `"modern"`).
+pub fn refresh_ui_style_for(mode: &str) -> UiStyle {
+    let style = match mode {
+        "classic" => UiStyle::Classic,
+        "modern" => UiStyle::Modern,
+        _ => theme::effective_ui_style(APP_STYLE_KEY),
+    };
+    set_ui_style(style);
+    style
+}
+
+/// Style currently in effect for Task Manager windows.
+pub fn ui_style() -> UiStyle {
+    if STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        UiStyle::Modern
+    } else {
+        UiStyle::Classic
+    }
 }
 
 impl TmPalette {
@@ -83,6 +165,9 @@ impl TmPalette {
                 disk: (0x4d, 0xa6, 0x0c),
                 net: (0xa7, 0x4f, 0x01),
                 gpu: (0x5b, 0x8f, 0x00),
+                canvas: (0xff, 0xff, 0xff),
+                modern: false,
+                tok: classic_tokens(true),
             }
         } else {
             Self {
@@ -118,8 +203,118 @@ impl TmPalette {
                 disk: (0x6c, 0xc2, 0x2e),
                 net: (0xe0, 0x8a, 0x3c),
                 gpu: (0x76, 0xb9, 0x00),
+                canvas: (0x20, 0x20, 0x20),
+                modern: false,
+                tok: classic_tokens(false),
             }
         }
+    }
+
+    /// Palette for the style currently in effect (see [`set_ui_style`]).
+    pub fn current(light: bool) -> Self {
+        let state = *STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match state {
+            Some((dark, white)) => Self::modern(if light { white } else { dark }),
+            None => Self::for_mode(light),
+        }
+    }
+
+    /// Palette for an explicit style (tests, previews).
+    #[cfg(test)]
+    pub fn for_style(light: bool, style: UiStyle, accent_hex: &str) -> Self {
+        if style.is_modern() {
+            Self::modern(neon::tokens_for(ModernPaletteId::TitaniumNeon, light, accent_hex))
+        } else {
+            Self::for_mode(light)
+        }
+    }
+
+    /// Palette for an explicit style with custom `modern_colors` overrides (tests).
+    #[cfg(test)]
+    pub fn for_style_with_overrides(
+        light: bool,
+        style: UiStyle,
+        accent_hex: &str,
+        overrides: &Map<String, Value>,
+    ) -> Self {
+        if style.is_modern() {
+            Self::modern(resolve_modern_tokens(
+                ModernPaletteId::TitaniumNeon,
+                light,
+                accent_hex,
+                overrides,
+            ))
+        } else {
+            Self::for_mode(light)
+        }
+    }
+
+    /// Modern (Titanium Neon) palette built from design tokens.
+    pub fn modern(tok: ModernTokens) -> Self {
+        let light = tok.is_light;
+        let n = neon::surfaces_for_tokens(&tok);
+        let classic = Self::for_mode(light);
+        Self {
+            light,
+            // Pages (tables, Performance) sit on the elevated surface; the header strip
+            // (menu + tabs) uses `nav`, the footer and graph wells the deeper `canvas`.
+            bg: n.surface,
+            canvas: n.base,
+            nav: n.header,
+            panel: n.surface,
+            tab_sel: tok.accent_soft,
+            sel_active: mix_rgb(n.surface, tok.accent, if light { 0.20 } else { 0.30 }),
+            hover: n.row_hover,
+            hover_soft: n.hover,
+            border: n.border,
+            line: n.border,
+            text: n.text,
+            dim: mix_rgb(n.text, n.muted, 0.35),
+            grey: n.muted,
+            blue: tok.accent,
+            link: tok.accent,
+            disabled: mix_rgb(n.muted, n.surface, 0.45),
+            btn_bg: n.header,
+            btn_border: n.border,
+            btn_hover: n.hover,
+            field_bg: if light { n.surface } else { n.sidebar },
+            scroll_bg: n.surface,
+            scroll_handle: n.border_strong,
+            scroll_hover: n.muted,
+            graph_bg: n.base,
+            side_sel: tok.accent_soft,
+            side_hover: n.hover,
+            modern: true,
+            tok,
+            ..classic
+        }
+    }
+
+    /// Rounded-corner radius (physical px) for boxes in Modern; 0 in Classic.
+    pub fn box_radius(&self, w: i32, h: i32, scale: f32) -> i32 {
+        if self.modern {
+            ModernTokens::radius_px(8, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    /// Outline a box. Classic: the exact 1:1 sharp `stroke_rect`. Modern: rounds the
+    /// already painted box off against its background and strokes a rounded hairline
+    /// tinted with `col`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_box(&self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, thick: i32, col: Rgb, scale: f32) {
+        if !self.modern {
+            surf.stroke_rect(x, y, w, h, thick, col);
+            return;
+        }
+        let r = self.box_radius(w, h, scale);
+        if let Some(outer) = widgets::outer_color(surf, x, y, w, h) {
+            widgets::cut_corners(surf, x, y, w, h, r, outer);
+        }
+        let stroke = if thick > 1 { col } else { mix_rgb(self.border, col, 0.55) };
+        let t = if thick > 1 { thick } else { widgets::hairline(scale) };
+        nfua_common_rs::modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, t, stroke);
     }
 
     /// Exact 7-step yellow->orange heat-map from `nfua-taskmgr/src/theme.cpp` lines 802–818!
@@ -142,24 +337,17 @@ impl TmPalette {
             (0xff, 0xa0, 0x23),
             (0xfc, 0x6b, 0x21),
         ];
-        let steps = if self.light { &WHITE_STEPS } else { &DARK_STEPS };
         let t = f.clamp(0.0, 1.0);
-        let idx = if t <= 0.005 {
-            0
-        } else if t < 0.05 {
-            1
-        } else if t < 0.15 {
-            2
-        } else if t < 0.30 {
-            3
-        } else if t < 0.50 {
-            4
-        } else if t < 0.75 {
-            5
-        } else {
-            6
-        };
-        steps[idx]
+        if self.modern && !self.light {
+            // Titanium Neon: the cool panel surface warming through amber to orange-red,
+            // instead of the Classic brown-grey ladder.
+            const MIX: [f32; 7] = [0.0, 0.10, 0.18, 0.28, 0.40, 0.54, 0.68];
+            let idx = heat_index(t);
+            let hot = mix_rgb((0xf5, 0x9e, 0x0b), (0xef, 0x44, 0x44), idx as f32 / 6.0 * 0.7);
+            return mix_rgb(self.panel, hot, MIX[idx]);
+        }
+        let steps = if self.light { &WHITE_STEPS } else { &DARK_STEPS };
+        steps[heat_index(t)]
     }
 
     pub fn heat_mod(&self, base: Rgb, selected: bool, hovered: bool) -> Rgb {
@@ -178,6 +366,25 @@ impl TmPalette {
         } else {
             base
         }
+    }
+}
+
+/// Heat-map step (0..=6) for a clamped utilisation fraction.
+fn heat_index(t: f64) -> usize {
+    if t <= 0.005 {
+        0
+    } else if t < 0.05 {
+        1
+    } else if t < 0.15 {
+        2
+    } else if t < 0.30 {
+        3
+    } else if t < 0.50 {
+        4
+    } else if t < 0.75 {
+        5
+    } else {
+        6
     }
 }
 
@@ -208,6 +415,7 @@ pub fn normalize_span(n: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct TaskMgrConfig {
     pub theme_mode: String,        // "follow" | "dark" | "light"
+    pub ui_style_mode: String,     // "follow" | "classic" | "modern"
     pub always_on_top: bool,
     pub minimize_on_use: bool,
     pub hide_when_minimized: bool,
@@ -219,7 +427,9 @@ pub struct TaskMgrConfig {
     pub cpu_per_core: bool,
     pub show_kernel_times: bool,
     pub show_side_graphs: bool,
+    pub perf_side_w_log: Option<i32>,
     pub speed: usize,              // 0=High(0.5s), 1=Normal(1s), 2=Low(2s), 3=Paused, 4=Ultra High(0.1s)
+    pub last_active_speed: usize,  // last non-paused speed (for freezing visible chart window on Pause)
     pub span: usize,               // 60, 120, 300, 900, 1800
     pub net_unit: usize,           // 0..=5 matching C++ util.cpp netUnit()
     pub font_family: String,       // "" = shell font (Arial), or explicit family (e.g. "Liberation Sans")
@@ -231,6 +441,9 @@ pub struct TaskMgrConfig {
     pub win_y: Option<i32>,
     pub win_w: Option<u32>,
     pub win_h: Option<u32>,
+    /// Scale the window geometry above was saved at (physical pixels). Missing in files written
+    /// before it was stored: then the geometry is taken as it is and only clamped.
+    pub win_scale: Option<f32>,
     pub fewer_w: Option<u32>,
     pub fewer_h: Option<u32>,
     pub perf_order: Vec<String>,
@@ -242,7 +455,8 @@ impl Default for TaskMgrConfig {
     fn default() -> Self {
         Self {
             theme_mode: "follow".into(),
-            always_on_top: true,
+            ui_style_mode: "follow".into(),
+            always_on_top: false,
             minimize_on_use: false,
             hide_when_minimized: false,
             tray_icon: true,
@@ -253,7 +467,9 @@ impl Default for TaskMgrConfig {
             cpu_per_core: false,
             show_kernel_times: false,
             show_side_graphs: true,
+            perf_side_w_log: None,
             speed: 1,
+            last_active_speed: 1,
             span: 60,
             net_unit: 0,
             font_family: String::new(),
@@ -265,6 +481,7 @@ impl Default for TaskMgrConfig {
             win_y: None,
             win_w: None,
             win_h: None,
+            win_scale: None,
             fewer_w: None,
             fewer_h: None,
             perf_order: Vec::new(),
@@ -385,10 +602,8 @@ impl TaskMgrConfig {
                     if key == "tab" && !val.is_empty() {
                         cfg.last_tab = val.to_string();
                     }
-                } else if section == "perf/diskname" || section == "perf\\diskname" {
-                    if !val.is_empty() {
-                        cfg.disk_names.insert(key.to_ascii_lowercase(), val.to_string());
-                    }
+                } else if (section == "perf/diskname" || section == "perf\\diskname") && !val.is_empty() {
+                    cfg.disk_names.insert(key.to_ascii_lowercase(), val.to_string());
                 }
             }
         }
@@ -398,6 +613,11 @@ impl TaskMgrConfig {
                 if let Some(s) = m.get("themeMode").and_then(|v| v.as_str()) {
                     if matches!(s, "follow" | "dark" | "light" | "white") {
                         cfg.theme_mode = s.to_string();
+                    }
+                }
+                if let Some(s) = m.get("uiStyleMode").and_then(|v| v.as_str()) {
+                    if matches!(s, "follow" | "classic" | "modern") {
+                        cfg.ui_style_mode = s.to_string();
                     }
                 }
                 if let Some(b) = m.get("alwaysOnTop").and_then(|v| v.as_bool()) {
@@ -437,8 +657,11 @@ impl TaskMgrConfig {
                 if let Some(b) = m.get("sideGraphs").and_then(|v| v.as_bool()) {
                     cfg.show_side_graphs = b;
                 }
+                if let Some(n) = m.get("perfSideW").and_then(|v| v.as_i64()) {
+                    cfg.perf_side_w_log = Some((n as i32).clamp(140, 520));
+                }
                 if let Some(n) = m.get("speed").and_then(|v| v.as_u64()) {
-                    cfg.speed = (n as usize).min(4);
+                    cfg.set_speed(n as usize);
                 }
                 if let Some(n) = m.get("span").and_then(|v| v.as_u64()) {
                     cfg.span = normalize_span(n as usize);
@@ -477,6 +700,11 @@ impl TaskMgrConfig {
                 if let Some(h) = m.get("winH").and_then(|v| v.as_u64()) {
                     if h >= 200 {
                         cfg.win_h = Some(h as u32);
+                    }
+                }
+                if let Some(s) = m.get("winScale").and_then(|v| v.as_f64()) {
+                    if s.is_finite() && (0.5..=8.0).contains(&s) {
+                        cfg.win_scale = Some(s as f32);
                     }
                 }
                 if let Some(w) = m.get("fewerW").and_then(|v| v.as_u64()) {
@@ -559,15 +787,27 @@ impl TaskMgrConfig {
         self.gpu_slots = DEFAULT_GPU_SLOTS.iter().map(|s| (*s).to_string()).collect();
     }
 
-    pub fn saved_normal_geom(&self) -> Option<(i32, i32, u32, u32)> {
-        Some((self.win_x?, self.win_y?, self.win_w?, self.win_h?))
+    /// The saved normal-window geometry for a display at `scale`, physical pixels. Saved at
+    /// another scale it is scaled along (a 1200×800 window saved at 100 % opens 2400×1600 at
+    /// 200 %, before it is clamped to the work area), so it never reopens at its old physical
+    /// size with the tabs and search box run off the edge.
+    pub fn saved_normal_geom(&self, scale: f32) -> Option<(i32, i32, u32, u32)> {
+        let g = (self.win_x?, self.win_y?, self.win_w?, self.win_h?);
+        let Some(saved) = self.win_scale.filter(|s| (s - scale).abs() > 0.01 && scale.is_finite() && scale > 0.0) else {
+            return Some(g);
+        };
+        let k = scale / saved;
+        let p = |v: i32| (v as f32 * k).round() as i32;
+        Some((p(g.0), p(g.1), (p(g.2 as i32).max(1)) as u32, (p(g.3 as i32).max(1)) as u32))
     }
 
-    pub fn set_normal_geom(&mut self, x: i32, y: i32, w: u32, h: u32) {
+    /// Remember the normal-window geometry (physical pixels at `scale`).
+    pub fn set_normal_geom(&mut self, x: i32, y: i32, w: u32, h: u32, scale: f32) {
         self.win_x = Some(x);
         self.win_y = Some(y);
         self.win_w = Some(w.max(240));
         self.win_h = Some(h.max(200));
+        self.win_scale = (scale.is_finite() && scale > 0.0).then_some(scale);
     }
 
     pub fn save_perf_order(&self) {
@@ -627,6 +867,7 @@ impl TaskMgrConfig {
             }
         }
         m.insert("themeMode".into(), json!(self.theme_mode));
+        m.insert("uiStyleMode".into(), json!(self.ui_style_mode));
         m.insert("alwaysOnTop".into(), json!(self.always_on_top));
         m.insert("minimizeOnUse".into(), json!(self.minimize_on_use));
         m.insert("hideWhenMinimized".into(), json!(self.hide_when_minimized));
@@ -638,6 +879,9 @@ impl TaskMgrConfig {
         m.insert("cpuPerCore".into(), json!(self.cpu_per_core));
         m.insert("kernelTimes".into(), json!(self.show_kernel_times));
         m.insert("sideGraphs".into(), json!(self.show_side_graphs));
+        if let Some(w) = self.perf_side_w_log {
+            m.insert("perfSideW".into(), json!(w.clamp(140, 520)));
+        }
         m.insert("speed".into(), json!(self.speed));
         m.insert("span".into(), json!(normalize_span(self.span)));
         m.insert("netUnit".into(), json!(self.net_unit));
@@ -650,6 +894,7 @@ impl TaskMgrConfig {
         if let Some(y) = self.win_y { m.insert("winY".into(), json!(y)); }
         if let Some(w) = self.win_w { m.insert("winW".into(), json!(w)); }
         if let Some(h) = self.win_h { m.insert("winH".into(), json!(h)); }
+        if let Some(s) = self.win_scale { m.insert("winScale".into(), json!((f64::from(s) * 100.0).round() / 100.0)); }
         if let Some(w) = self.fewer_w { m.insert("fewerW".into(), json!(w)); }
         if let Some(h) = self.fewer_h { m.insert("fewerH".into(), json!(h)); }
         m.insert("gpuSlots".into(), json!(self.normalized_gpu_slots()));
@@ -667,6 +912,14 @@ impl TaskMgrConfig {
         }
     }
 
+    pub fn set_speed(&mut self, spd: usize) {
+        let s = spd.min(4);
+        if s != 3 {
+            self.last_active_speed = s;
+        }
+        self.speed = s;
+    }
+
     pub fn interval_ms(&self) -> u64 {
         match self.speed {
             4 => 100,
@@ -675,6 +928,31 @@ impl TaskMgrConfig {
             2 => 2000,
             _ => 60_000,
         }
+    }
+
+    /// Sample interval used to convert wall-clock `span` seconds into chart sample count.
+    /// When Paused (`speed == 3`), preserves the previous active speed (default 1000 ms)
+    /// so the visible chart freezes in place instead of collapsing to 2 points.
+    pub fn chart_interval_ms(&self) -> u64 {
+        let eff = if self.speed == 3 {
+            if self.last_active_speed == 3 { 1 } else { self.last_active_speed }
+        } else {
+            self.speed
+        };
+        match eff {
+            4 => 100,
+            0 => 500,
+            1 => 1000,
+            2 => 2000,
+            _ => 1000,
+        }
+    }
+
+    /// Wall-clock `cfg.span` converted to ring sample count using `chart_interval_ms()`.
+    pub fn chart_span_samples(&self) -> usize {
+        let iv = self.chart_interval_ms().max(100);
+        ((self.span as u64).saturating_mul(1000) / iv)
+            .clamp(2, crate::telemetry::RING_CAP as u64) as usize
     }
 }
 
@@ -733,9 +1011,9 @@ impl TableKind {
         match self {
             Self::Processes => {
                 // Status(76) + CPU(64) + Memory(92) + Disk(76) + Network(78) + GPU(56)
-                // + GPU engine(124) + Power usage(92) + Power usage trend(112) = 770
-                let name = (tw - 770).max(170);
-                vec![name, 76, 64, 92, 76, 78, 56, 124, 92, 112]
+                // + GPU engine(124) + Power usage(114) + Power usage trend(144) = 824
+                let name = (tw - 824).max(170);
+                vec![name, 76, 64, 92, 76, 78, 56, 124, 114, 144]
             }
             Self::AppHistory => {
                 let name = 300.min((tw - 460).max(180));
@@ -904,5 +1182,41 @@ impl ColumnWidths {
                 let _ = fs::rename(&tmp, path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod geom_tests {
+    use super::*;
+
+    #[test]
+    fn saved_geometry_follows_a_scale_change() {
+        let mut cfg = TaskMgrConfig::default();
+        cfg.set_normal_geom(300, 120, 1200, 800, 1.0);
+        assert_eq!(cfg.saved_normal_geom(1.0), Some((300, 120, 1200, 800)));
+        // Reopened at 200 % and 150 %: same logical size and spot, not the old physical one.
+        assert_eq!(cfg.saved_normal_geom(2.0), Some((600, 240, 2400, 1600)));
+        assert_eq!(cfg.saved_normal_geom(1.5), Some((450, 180, 1800, 1200)));
+        // Saved at 200 %, back at 125 %.
+        cfg.set_normal_geom(100, 60, 2000, 1400, 2.0);
+        assert_eq!(cfg.saved_normal_geom(1.25), Some((63, 38, 1250, 875)));
+        // Old files without a scale: taken as they are.
+        cfg.win_scale = None;
+        assert_eq!(cfg.saved_normal_geom(2.0), Some((100, 60, 2000, 1400)));
+    }
+
+    #[test]
+    fn the_scale_is_stored_with_the_geometry() {
+        let dir = std::env::temp_dir().join(format!("nfua-tm-geom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("taskmgr.json");
+        fs::write(&json, r#"{"winX": 10, "winY": 20, "winW": 1440, "winH": 960, "winScale": 1.5}"#).unwrap();
+        let cfg = TaskMgrConfig::load_from_paths(&dir.join("none.ini"), &json);
+        assert_eq!(cfg.win_scale, Some(1.5));
+        assert_eq!(cfg.saved_normal_geom(1.0), Some((7, 13, 960, 640)));
+        fs::write(&json, r#"{"winX": 10, "winY": 20, "winW": 1440, "winH": 960, "winScale": 99}"#).unwrap();
+        assert_eq!(TaskMgrConfig::load_from_paths(&dir.join("none.ini"), &json).win_scale, None, "nonsense ignored");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

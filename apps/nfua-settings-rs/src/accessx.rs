@@ -79,8 +79,35 @@ mod tests {
     struct Xvfb(Child);
     impl Drop for Xvfb {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            stop_child(&mut self.0);
+        }
+    }
+
+    /// Stop our own child by its PID: SIGTERM first so an Xvfb removes its own lock file and
+    /// socket; SIGKILL only if it hangs, and then remove the lock (and socket) that still names its
+    /// PID. A SIGKILLed server cannot clean up, and stale locks use up the hidden display range of
+    /// every later test run.
+    fn stop_child(c: &mut Child) {
+        let pid = c.id();
+        // SAFETY: plain kill(2) on the PID of our own child, which is not reaped yet.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if c.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+        let Ok(rd) = std::fs::read_dir("/tmp") else { return };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(n) = name.to_str().and_then(|s| s.strip_prefix(".X")?.strip_suffix("-lock")) else { continue };
+            if std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u32>().ok()) == Some(pid) {
+                let _ = std::fs::remove_file(e.path());
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{n}"));
+            }
         }
     }
 

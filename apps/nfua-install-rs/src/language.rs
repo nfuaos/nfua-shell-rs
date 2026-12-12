@@ -537,7 +537,7 @@ pub fn run_language_cli(argv: &[String]) -> i32 {
     });
     match deb::call_helper_method("Language", &req) {
         Ok(res) => {
-            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let ok = deb::helper_ok(&res);
             if want_json {
                 println!("{}", json!({"phase": "done", "ok": ok, "locale": p["locale"], "result": res}));
             } else {

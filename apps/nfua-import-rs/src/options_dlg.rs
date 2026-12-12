@@ -6,6 +6,7 @@ use crate::settings::{self, Settings, PATTERNS};
 use crate::widgets::{self, Palette, Rect, TextInput};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -130,30 +131,73 @@ pub fn pick_folder_external(title: &str, start_dir: &str) -> Result<Option<Strin
 
 fn format_gap_spin(val: f64) -> String {
     if val <= 0.0 {
-        "one group per day".to_string()
-    } else {
-        format!("{val:.1} hours")
+        return i18n::tr("one group per day").to_string();
     }
+    plan::tr_tpl("{0} hours", "{0} години").replace("{0}", &format!("{val:.1}"))
 }
 
 fn parse_gap_spin(raw: &str) -> Result<f64, String> {
-    let t = raw.trim().to_ascii_lowercase();
-    if t == "one group per day" || t == "0" || t == "0.0" {
+    let t = raw.trim().to_lowercase();
+    let per_day = i18n::tr("one group per day").to_lowercase();
+    if t == "one group per day"
+        || t == per_day
+        || t == "одна група на день"
+        || t == "0"
+        || t == "0.0"
+        || t == "0,0"
+    {
         return Ok(0.0);
     }
-    let stripped = t
-        .strip_suffix("hours")
-        .or_else(|| t.strip_suffix("hour"))
-        .or_else(|| t.strip_suffix('h'))
-        .unwrap_or(&t)
-        .trim();
-    let v: f64 = stripped
-        .parse()
-        .map_err(|_| "gap_hours: needs a number 0..720".to_string())?;
+    let mut stripped = t.as_str();
+    let loc_hours_suf = plan::tr_tpl("{0} hours", "{0} години")
+        .split("{0}")
+        .nth(1)
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    if !loc_hours_suf.is_empty() {
+        if let Some(rest) = stripped.strip_suffix(loc_hours_suf.as_str()) {
+            stripped = rest;
+        }
+    }
+    for suf in [
+        "hours", "hour", "h", "години", "година", "годин", "год.", "год", "г",
+    ] {
+        if let Some(rest) = stripped.strip_suffix(suf) {
+            stripped = rest;
+            break;
+        }
+    }
+    let norm = stripped.trim().replace(',', ".");
+    let v: f64 = norm.parse().map_err(|_| {
+        plan::tr_tpl(
+            "gap_hours: needs a number 0..720",
+            "Інтервал: потрібне число від 0 до 720",
+        )
+        .to_string()
+    })?;
     if !v.is_finite() || !(0.0..=720.0).contains(&v) {
-        return Err("gap_hours: must be 0..720".to_string());
+        return Err(plan::tr_tpl(
+            "gap_hours: must be 0..720",
+            "Інтервал: має бути від 0 до 720",
+        )
+        .to_string());
     }
     Ok(v)
+}
+
+fn tr_opt_err(e: String) -> String {
+    let tr = i18n::tr_dyn(&e);
+    if tr != e {
+        return tr.into_owned();
+    }
+    if let Some(ex) = e.strip_prefix("needs a folder pattern, e.g. ") {
+        return plan::tr_tpl(
+            "needs a folder pattern, e.g. {0}",
+            "потрібен шаблон теки, напр. {0}",
+        )
+        .replace("{0}", ex);
+    }
+    e
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -183,10 +227,19 @@ fn render_options(
     let pad = s(16);
     let cpad = s(14);
     let inner_w = (w - pad * 2).max(s(280));
-    let label_col_w = s(112);
+    let lbl_pic = i18n::tr("Import photos to:");
+    let lbl_vid = i18n::tr("Import videos to:");
+    let lbl_pat = i18n::tr("Folder name:");
+    let lbl_gap = i18n::tr("New group after:");
+    let browse_lbl = i18n::tr("Browse...");
+    let label_col_w = [lbl_pic, lbl_vid, lbl_pat, lbl_gap]
+        .iter()
+        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + s(4))
+        .fold(s(112), i32::max);
     let row_h = s(28);
     let row_gap = s(10);
-    let browse_w = s(92);
+    let browse_w =
+        (text.measure_width(browse_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(92));
     let btn_gap = s(8);
     let (asc, desc, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let (asc11, _desc11, lh11) = text.line_metrics(11.5, scale, FontRole::UiRegular);
@@ -202,7 +255,7 @@ fn render_options(
         pad,
         y + asc_t,
         w - pad,
-        "Import options",
+        i18n::tr("Import options"),
         16.0,
         scale,
         FontRole::UiBold,
@@ -225,7 +278,7 @@ fn render_options(
 
     // Row 1: Import photos to:
     let ty1 = cy + (row_h - (asc + desc)) / 2 + asc;
-    surf.draw_text(text, cx, ty1, cx + label_col_w, "Import photos to:", 12.0, scale, FontRole::UiRegular, pal.text_dim);
+    surf.draw_text(text, cx, ty1, cx + label_col_w, lbl_pic, 12.0, scale, FontRole::UiRegular, pal.text_dim);
     lay.pic_field = Rect::new(fx, cy, fw, row_h);
     lay.pic_browse = Rect::new(browse_x, cy, browse_w, row_h);
     pic.draw(surf, text, lay.pic_field, focus == FocusField::Pic, pal, scale, 0);
@@ -233,7 +286,7 @@ fn render_options(
         surf,
         text,
         lay.pic_browse,
-        "Browse...",
+        browse_lbl,
         scale,
         pal,
         false,
@@ -244,7 +297,7 @@ fn render_options(
 
     // Row 2: Import videos to:
     let ty2 = cy + (row_h - (asc + desc)) / 2 + asc;
-    surf.draw_text(text, cx, ty2, cx + label_col_w, "Import videos to:", 12.0, scale, FontRole::UiRegular, pal.text_dim);
+    surf.draw_text(text, cx, ty2, cx + label_col_w, lbl_vid, 12.0, scale, FontRole::UiRegular, pal.text_dim);
     lay.vid_field = Rect::new(fx, cy, fw, row_h);
     lay.vid_browse = Rect::new(browse_x, cy, browse_w, row_h);
     vid.draw(surf, text, lay.vid_field, focus == FocusField::Vid, pal, scale, 0);
@@ -252,7 +305,7 @@ fn render_options(
         surf,
         text,
         lay.vid_browse,
-        "Browse...",
+        browse_lbl,
         scale,
         pal,
         false,
@@ -263,7 +316,7 @@ fn render_options(
 
     // Row 3: Folder name: (editable combo)
     let ty3 = cy + (row_h - (asc + desc)) / 2 + asc;
-    surf.draw_text(text, cx, ty3, cx + label_col_w, "Folder name:", 12.0, scale, FontRole::UiRegular, pal.text_dim);
+    surf.draw_text(text, cx, ty3, cx + label_col_w, lbl_pat, 12.0, scale, FontRole::UiRegular, pal.text_dim);
     let arrow_w = s(24);
     lay.pat_field = Rect::new(fx, cy, full_fw, row_h);
     lay.pat_arrow = Rect::new(fx + full_fw - arrow_w, cy, arrow_w, row_h);
@@ -295,14 +348,14 @@ fn render_options(
 
     // Row 4: New group after:
     let ty4 = cy + (row_h - (asc + desc)) / 2 + asc;
-    surf.draw_text(text, cx, ty4, cx + label_col_w, "New group after:", 12.0, scale, FontRole::UiRegular, pal.text_dim);
+    surf.draw_text(text, cx, ty4, cx + label_col_w, lbl_gap, 12.0, scale, FontRole::UiRegular, pal.text_dim);
     lay.gap_field = Rect::new(fx, cy, full_fw, row_h);
     gap.draw(surf, text, lay.gap_field, focus == FocusField::Gap, pal, scale, 0);
 
     y += card1_h + s(12);
 
     // Card 2: Delete from device after importing (with Code C draw_toggle_switch)
-    let warn_msg = "Only items whose copy on this PC was read back and checked are deleted. Deleted items cannot be brought back on the device.";
+    let warn_msg = i18n::tr("Only items whose copy on this PC was read back and checked are deleted. Deleted items cannot be brought back on the device.");
     let warn_pad_x = s(10);
     let warn_pad_y = s(7);
     let warn_inner_w = (inner_w - cpad * 2 - warn_pad_x * 2).max(s(120));
@@ -335,7 +388,7 @@ fn render_options(
         cx,
         del_ty,
         sw_x - s(10),
-        "Delete from device after importing",
+        i18n::tr("Delete from device after importing"),
         12.5,
         scale,
         FontRole::UiBold,
@@ -387,7 +440,11 @@ fn render_options(
     surf.fill_rect(0, foot_y, w, foot_h, pal.sidebar);
     surf.fill_rect(0, foot_y, w, b1, pal.border);
 
-    let bw = s(92);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_w = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold) + s(28);
+    let cancel_w = text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
+    let bw = ok_w.max(cancel_w).max(s(92));
     let bh = s(30);
     let by = foot_y + (foot_h - bh) / 2;
     lay.cancel_btn = Rect::new(w - pad - bw, by, bw, bh);
@@ -396,7 +453,7 @@ fn render_options(
         surf,
         text,
         lay.ok_btn,
-        "OK",
+        ok_lbl,
         scale,
         pal,
         true,
@@ -407,7 +464,7 @@ fn render_options(
         surf,
         text,
         lay.cancel_btn,
-        "Cancel",
+        cancel_lbl,
         scale,
         pal,
         false,
@@ -474,8 +531,9 @@ pub fn show_options_dialog(
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<OptionsResult> {
     let eff_scale = scale.max(0.5);
-    let log_w = 588;
-    let log_h = 428;
+    let is_en = i18n::current_locale() == "en";
+    let log_w = if is_en { 588 } else { 640 };
+    let log_h = if is_en { 428 } else { 460 };
     let want_w = ((log_w as f32) * eff_scale).round() as u32;
     let want_h = ((log_h as f32) * eff_scale).round() as u32;
 
@@ -518,7 +576,7 @@ pub fn show_options_dialog(
     ) else {
         return None;
     };
-    window_geom::set_window_title(conn, zfw.window, "Import options");
+    window_geom::set_window_title(conn, zfw.window, i18n::tr("Import options"));
     if parent != 0 && parent != root {
         let _ = conn.change_property32(
             PropMode::REPLACE,
@@ -552,7 +610,7 @@ pub fn show_options_dialog(
     );
     let mut pat = TextInput::new(&current.pattern, settings::DEFAULT_PATTERN);
     let mut gap_val = current.gap_hours;
-    let mut gap = TextInput::new(format_gap_spin(gap_val), "4.0 hours");
+    let mut gap = TextInput::new(format_gap_spin(gap_val), i18n::tr("4.0 hours"));
     let mut delete_after = current.delete_after;
     let mut err_text = String::new();
     let mut focus = FocusField::Pic;
@@ -566,8 +624,12 @@ pub fn show_options_dialog(
         .unwrap_or(0.0);
     let compute_example = |p: &str| -> String {
         match settings::validate_pattern(p) {
-            Ok(valid) => format!("Example: {}", plan::folder_name(&valid, now_ts, "Holiday")),
-            Err(e) => e,
+            Ok(valid) => {
+                let pfx = plan::tr_tpl("Example:", "Приклад:");
+                let sample = plan::folder_name(&valid, now_ts, i18n::tr("Holiday"));
+                format!("{pfx} {sample}")
+            }
+            Err(e) => tr_opt_err(e),
         }
     };
     let mut example_text = compute_example(&pat.text);
@@ -729,13 +791,20 @@ pub fn show_options_dialog(
                         } else {
                             settings::expand_user(&pic.text)
                         };
-                        match pick_folder_external("Choose where to import photos", &start) {
+                        match pick_folder_external(i18n::tr("Choose where to import photos"), &start) {
                             Ok(Some(chosen)) => {
                                 pic.set_text(chosen);
                                 err_text.clear();
                             }
                             Ok(None) => {}
-                            Err(e) => err_text = format!("The folder picker could not open: {e}"),
+                            Err(e) => {
+                                let msg = i18n::tr_dyn(&e);
+                                err_text = plan::tr_tpl(
+                                    "The folder picker could not open: {0}",
+                                    "Не вдалося відкрити вибір теки: {0}",
+                                )
+                                .replace("{0}", &msg);
+                            }
                         }
                         dirty = true;
                     } else if lay.vid_browse.contains(mx, my) {
@@ -744,13 +813,20 @@ pub fn show_options_dialog(
                         } else {
                             settings::expand_user(&vid.text)
                         };
-                        match pick_folder_external("Choose where to import videos", &start) {
+                        match pick_folder_external(i18n::tr("Choose where to import videos"), &start) {
                             Ok(Some(chosen)) => {
                                 vid.set_text(chosen);
                                 err_text.clear();
                             }
                             Ok(None) => {}
-                            Err(e) => err_text = format!("The folder picker could not open: {e}"),
+                            Err(e) => {
+                                let msg = i18n::tr_dyn(&e);
+                                err_text = plan::tr_tpl(
+                                    "The folder picker could not open: {0}",
+                                    "Не вдалося відкрити вибір теки: {0}",
+                                )
+                                .replace("{0}", &msg);
+                            }
                         }
                         dirty = true;
                     } else if lay.cancel_btn.contains(mx, my) {
@@ -1047,28 +1123,28 @@ fn try_validate_and_confirm(
     let pictures = match settings::validate_folder(pic_raw) {
         Ok(v) => v,
         Err(e) => {
-            *err_text = e;
+            *err_text = tr_opt_err(e);
             return None;
         }
     };
     let videos = match settings::validate_folder(vid_raw) {
         Ok(v) => v,
         Err(e) => {
-            *err_text = e;
+            *err_text = tr_opt_err(e);
             return None;
         }
     };
     let pattern = match settings::validate_pattern(pat_raw) {
         Ok(v) => v,
         Err(e) => {
-            *err_text = e;
+            *err_text = tr_opt_err(e);
             return None;
         }
     };
     let gap_hours = match parse_gap_spin(gap_raw) {
         Ok(v) => v,
         Err(e) => {
-            *err_text = e;
+            *err_text = tr_opt_err(e);
             return None;
         }
     };
@@ -1083,11 +1159,11 @@ fn try_validate_and_confirm(
             scale,
             light,
             &ConfirmOpts {
-                title: "Delete from device",
-                heading: "Delete the imported items from the device?",
-                body: "Each item is read again from the device and compared with its copy on this PC first; only matching items are deleted. Deleted items cannot be brought back on the device.",
-                confirm_label: "Yes",
-                cancel_label: "No",
+                title: i18n::tr("Delete from device"),
+                heading: i18n::tr("Delete the imported items from the device?"),
+                body: i18n::tr("Each item is read again from the device and compared with its copy on this PC first; only matching items are deleted. Deleted items cannot be brought back on the device."),
+                confirm_label: i18n::tr("Yes"),
+                cancel_label: i18n::tr("No"),
                 danger: true,
             },
             on_expose,
@@ -1104,4 +1180,21 @@ fn try_validate_and_confirm(
         gap_hours,
         delete_after,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gap_spin_accepts_english_and_ukrainian_inputs() {
+        assert_eq!(parse_gap_spin("one group per day").unwrap(), 0.0);
+        assert_eq!(parse_gap_spin("одна група на день").unwrap(), 0.0);
+        assert_eq!(parse_gap_spin("4.0 hours").unwrap(), 4.0);
+        assert_eq!(parse_gap_spin("4.0 години").unwrap(), 4.0);
+        assert_eq!(parse_gap_spin("4,5 год").unwrap(), 4.5);
+        assert_eq!(parse_gap_spin("12 h").unwrap(), 12.0);
+        assert!(parse_gap_spin("721 години").is_err());
+        assert!(parse_gap_spin("-1 hours").is_err());
+    }
 }

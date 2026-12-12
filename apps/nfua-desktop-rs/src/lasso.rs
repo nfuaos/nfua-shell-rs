@@ -301,7 +301,7 @@ mod tests {
             st.layout = st.store.layout("lasso-test", cols, rows);
             st.rescan();
             let mut surf = ShmSurface::new_offscreen(w, h);
-            for (i, p) in surf.pixels_mut().chunks_exact_mut(4).enumerate() {
+            for (i, p) in surf.pixels_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 p.copy_from_slice(&[(i % 251) as u8, (i / 977 % 241) as u8, 90, 255]);
             }
             let mut d = Self {
@@ -365,7 +365,7 @@ mod tests {
             assert!(d.fast());
             let fast = d.surf.pixels().to_vec();
             // Nothing outside the reported rectangles changed: presenting them is enough.
-            for (i, (a, b)) in prev.chunks_exact(4).zip(fast.chunks_exact(4)).enumerate() {
+            for (i, (a, b)) in prev.as_chunks::<4>().0.iter().zip(fast.as_chunks::<4>().0.iter()).enumerate() {
                 let (px, py) = ((i % 1200) as i32, (i / 1200) as i32);
                 let told = |r: &PxRect| px >= r.x0 && px < r.x1 && py >= r.y0 && py < r.y1;
                 assert!(a == b || d.layer.dirty().iter().any(told), "{px},{py} at {x},{y}");
@@ -384,9 +384,86 @@ mod tests {
     }
 
     #[test]
+    fn mark_overlay_regions_marks_lasso_even_when_icons_hidden() {
+        let mut d = Desk::new("hidden-icons", 4, 400, 300);
+        // Pure-black desktop surface with icons hidden.
+        d.st.cfg.show_icons = false;
+        d.wallpaper.clear();
+        for p in d.surf.pixels_mut().as_chunks_mut::<4>().0.iter_mut() {
+            p.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        // Start a tiny 4x1 px rubber band at 200% scale (2.0 x 0.5 logical).
+        d.st.lasso = Some((100.0, 100.0, 102.0, 100.5));
+        d.full();
+
+        // Confirm the blue BAND_EDGE pixels were actually drawn.
+        let has_blue = |surf: &ShmSurface| {
+            surf.pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+        };
+        assert!(has_blue(&d.surf), "expected tiny 4x1 band to draw blue pixels");
+
+        // Now cancel / release the lasso and do a full redraw: clean_tiles must restore pure black.
+        d.st.lasso = None;
+        d.full();
+        assert!(
+            !has_blue(&d.surf),
+            "releasing tiny 4x1 band with icons hidden must leave zero blue pixels on #000000"
+        );
+    }
+
+    #[test]
+    fn tiny_4x1_band_fast_release_leaves_zero_blue_pixels_on_black() {
+        let mut d = Desk::new("tiny-4x1", 0, 400, 300);
+        d.st.cfg.show_icons = false;
+        d.wallpaper.clear();
+        for p in d.surf.pixels_mut().as_chunks_mut::<4>().0.iter_mut() {
+            p.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        d.full();
+
+        // Draw a 4x1 device-pixel horizontal rubber-band dash (scale=2.0 -> 2.0 x 0.5 logical).
+        d.st.lasso = Some((80.0, 60.0, 82.0, 60.5));
+        d.full();
+        let band_px = d.st.lasso_px().expect("4x1 band must be non-empty");
+        assert_eq!(band_px.x1 - band_px.x0, 4);
+        assert_eq!(band_px.y1 - band_px.y0, 1);
+
+        let blue_count = |surf: &ShmSurface| {
+            surf.pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+                .count()
+        };
+        assert_eq!(blue_count(&d.surf), 4, "4x1 dash should paint 4 blue pixels");
+
+        // Fast-path release (like MotionNotify !left_down or ButtonRelease).
+        d.st.lasso = None;
+        assert!(d.fast(), "fast path must erase the 4x1 band");
+        assert_eq!(
+            blue_count(&d.surf),
+            0,
+            "fast release of tiny 4x1 band must leave zero blue pixels"
+        );
+
+        // Subsequent full redraw must also remain pure black (no stale tile!).
+        d.full();
+        assert_eq!(
+            blue_count(&d.surf),
+            0,
+            "full redraw after tiny 4x1 release must leave zero blue pixels"
+        );
+    }
+
+    #[test]
     fn fast_fill_equals_the_shared_one() {
         let mut a = ShmSurface::new_offscreen(61, 40);
-        for (i, p) in a.pixels_mut().chunks_exact_mut(4).enumerate() {
+        for (i, p) in a.pixels_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p.copy_from_slice(&[(i * 7) as u8, (i * 13) as u8, (i * 31) as u8, 255]);
         }
         let mut b = ShmSurface::new_offscreen(61, 40);

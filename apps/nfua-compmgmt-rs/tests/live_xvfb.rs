@@ -148,13 +148,15 @@ fn test_cli_contracts_and_exit_codes() {
     assert_eq!(lt.status.code(), Some(0));
     let lout = String::from_utf8_lossy(&lt.stdout);
     assert!(lout.contains("Computer Management (Local)"));
-    assert!(lout.contains("WMI Control"));
+    assert!(lout.contains("System Information"));
+    assert!(!lout.contains("WMI Control") && !lout.contains("not available on this PC"));
 
     let lj = run(&["--list", "--json"]);
     assert_eq!(lj.status.code(), Some(0));
     let parsed: Value = serde_json::from_slice(&lj.stdout).unwrap();
     let nodes = parsed["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 18);
+    assert!(nodes.iter().all(|n| n["kind"] != "absent" && n["state"] != "absent"));
 
     let kj = run(&["--keys", "--json"]);
     assert_eq!(kj.status.code(), Some(0));
@@ -361,7 +363,7 @@ for raw in sys.stdin:
         );
     }
 
-    // Navigate to hosted Services snap-in & verify full embed protocol + merged menus + CLAUDE* safety gate
+    // Navigate to hosted Services snap-in & verify full embed protocol + merged menus + agent-session safety gate
     assert_eq!(
         ipc::ask(&sock, "NODE\tservices", Duration::from_secs(2)),
         AskResult::Reply("OK".to_string())

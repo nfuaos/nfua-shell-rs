@@ -186,8 +186,8 @@ fn decode_octal_escapes(s: &str) -> String {
             && i + 3 < bytes.len()
             && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
         {
-            let val = ((bytes[i + 1] - b'0') as u8) * 64
-                + ((bytes[i + 2] - b'0') as u8) * 8
+            let val = (bytes[i + 1] - b'0') * 64
+                + (bytes[i + 2] - b'0') * 8
                 + (bytes[i + 3] - b'0');
             out.push(val);
             i += 4;
@@ -276,6 +276,14 @@ fn home_apart(ctx: &Ctx) -> (bool, String) {
 /// Detect active restore engine (`"rsync"` or `"btrfs"`) and human reason.
 pub fn detect_engine(ctx: &Ctx) -> (&'static str, String) {
     let (fs_type, sub, _dev) = ctx.mountinfo_root();
+    if fs_type == "overlay" {
+        if let Some(id) = trial_id(ctx) {
+            return (
+                "btrfs",
+                format!("running snapshot {id} as a trial (read-only, changes are lost at restart)"),
+            );
+        }
+    }
     if fs_type == "btrfs" {
         if sub == "/@" {
             let (ok, why) = home_apart(ctx);
@@ -301,6 +309,12 @@ pub fn detect_engine(ctx: &Ctx) -> (&'static str, String) {
         "rsync",
         format!("{label} root: copies with hard links (rsync)"),
     )
+}
+
+/// The snapshot running as a trial (`/run/nfua-snap/active.json`), if any.
+pub fn trial_id(ctx: &Ctx) -> Option<String> {
+    let m = read_json_object(&ctx.p(names::TRIAL_FILE))?;
+    m.get("id").and_then(Value::as_str).filter(|i| names::is_valid_id(i)).map(ToString::to_string)
 }
 
 pub fn floor_bytes(cfg: &RestoreConfig, total: u64) -> u64 {
@@ -423,6 +437,21 @@ impl PointMeta {
             m.insert("nested_subvolumes".into(), json!(self.nested_subvolumes));
         }
         Value::Object(m)
+    }
+
+    /// `@broken-<id>` for the system a btrfs restore archived.
+    pub fn label(&self) -> Option<&str> {
+        self.extra.get("label").and_then(Value::as_str)
+    }
+
+    /// The snapshot was taken in a start that passed the good-boot check.
+    pub fn known_good(&self) -> Option<bool> {
+        self.extra.get("boot").and_then(|b| b.get("known_good")).and_then(Value::as_bool)
+    }
+
+    /// What the package run after this snapshot changed (`{added, removed, changed}`).
+    pub fn apt_changed(&self) -> Option<&Value> {
+        self.extra.get("apt").and_then(|a| a.get("changed")).filter(|c| c.is_object())
     }
 
     pub fn when_ui(&self) -> String {
@@ -737,6 +766,8 @@ pub struct ScanReport {
     pub kernel_running: String,
     pub boot_loader: String,
     pub notes: Vec<String>,
+    /// The exact pre -> post change of the package run this snapshot was taken before.
+    pub apt_changed: Option<Value>,
 }
 
 impl ScanReport {
@@ -767,6 +798,7 @@ impl ScanReport {
             "boot_loader": self.boot_loader,
             "never_changed": excludes_describe(),
             "notes": self.notes,
+            "apt_changed": self.apt_changed,
         })
     }
 }
@@ -820,6 +852,7 @@ pub fn scan(ctx: &Ctx, pid: &str) -> Result<ScanReport, Failure> {
         ));
     }
 
+    let apt_changed = m.apt_changed().cloned();
     Ok(ScanReport {
         id: clean_id,
         point: m,
@@ -829,6 +862,7 @@ pub fn scan(ctx: &Ctx, pid: &str) -> Result<ScanReport, Failure> {
         kernel_running: running,
         boot_loader: "The boot loader and the EFI system partition stay as they are now.".into(),
         notes,
+        apt_changed,
     })
 }
 
@@ -1097,6 +1131,7 @@ pub fn standalone_demo_scan(point: &PointMeta) -> ScanReport {
             "The computer restarts, restores the system files at the start, then restarts once more.".into(),
             "A restore point of the current system is made first, so you can undo the restore.".into(),
         ],
+        apt_changed: None,
     }
 }
 
@@ -1119,6 +1154,51 @@ mod tests {
         assert_eq!(d.changed[0].name, "tool-a");
         assert_eq!(d.changed[0].now, "2.0");
         assert_eq!(d.changed[0].then, "1.0");
+    }
+
+    fn fake(tag: &str, mountinfo: &str) -> (Ctx, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nfua-restore-data-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/self")).unwrap();
+        fs::write(dir.join("proc/self/mountinfo"), mountinfo).unwrap();
+        let ctx = Ctx {
+            root: dir.to_string_lossy().into_owned(),
+            proc_dir: dir.join("proc").to_string_lossy().into_owned(),
+            uname_override: Some("7.3.8-nfua2".into()),
+            disk_override: Some((100 * GB, 50 * GB)),
+        };
+        (ctx, dir)
+    }
+
+    #[test]
+    fn a_trial_start_is_the_btrfs_engine_with_its_snapshot_named() {
+        let (ctx, dir) = fake("trial", "1 0 0:30 / / rw - overlay overlay rw\n");
+        fs::create_dir_all(dir.join("run/nfua-snap")).unwrap();
+        fs::write(dir.join("run/nfua-snap/active.json"), r#"{"id": "20261209-211400", "mode": "trial"}"#).unwrap();
+        let (kind, why) = detect_engine(&ctx);
+        assert_eq!(kind, "btrfs");
+        assert!(why.contains("20261209-211400") && why.contains("trial"));
+        assert_eq!(trial_id(&ctx).as_deref(), Some("20261209-211400"));
+        fs::write(dir.join("run/nfua-snap/active.json"), r#"{"id": "../x"}"#).unwrap();
+        assert!(trial_id(&ctx).is_none());
+        assert_eq!(detect_engine(&ctx).0, "rsync");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_helpers_new_record_fields_are_read() {
+        let v = json!({
+            "id": "20261209-211400", "time": 1.0, "created": "2026-12-09T21:14:00", "description": "x",
+            "type": "Undo", "pinned": false, "complete": true, "label": "@broken-20261209-211400",
+            "boot": {"known_good": true},
+            "apt": {"changed": {"added": [], "removed": [], "changed": [["a:amd64", "1", "2"]]}},
+        });
+        let m = PointMeta::from_map(v.as_object().unwrap().clone()).unwrap();
+        assert_eq!(m.label(), Some("@broken-20261209-211400"));
+        assert_eq!(m.known_good(), Some(true));
+        assert_eq!(m.apt_changed().unwrap()["changed"][0][2], "2");
+        // Round trip keeps them for the window.
+        assert_eq!(m.to_value()["label"], "@broken-20261209-211400");
     }
 
     #[test]

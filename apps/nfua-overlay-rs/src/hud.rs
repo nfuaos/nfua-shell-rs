@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use nfua_common_rs::theme;
+use nfua_common_rs::{i18n, theme};
 use serde_json::{json, Value};
 
 use crate::settings::{self, OverlaySettings, HOTKEY_ACTIONS};
@@ -101,6 +101,7 @@ pub struct HudModel {
     pub hud_offset_y: i64,
     pub hud_scale: i64,
     pub hud_opacity: i64,
+    pub hud_backdrop: String,
     pub hud_layout: String,
     pub hud_outline: bool,
     pub hud_labels: String,
@@ -155,6 +156,7 @@ impl HudModel {
             hud_offset_y: s.hud_offset_y,
             hud_scale: scale,
             hud_opacity: opacity,
+            hud_backdrop: s.hud_backdrop.clone(),
             hud_layout: layout,
             hud_outline: outline,
             hud_labels: labels,
@@ -176,11 +178,14 @@ pub fn probe_caps() -> BTreeMap<String, String> {
         })
         .unwrap_or(false);
     if !has_bat {
-        out.insert("battery".into(), "no battery (a desktop computer)".into());
+        out.insert(
+            "battery".into(),
+            i18n::tr("no battery (a desktop computer)").to_string(),
+        );
     }
     if let Ok(swaps) = fs::read_to_string("/proc/swaps") {
         if swaps.lines().count() < 2 {
-            out.insert("swap".into(), "no swap is set up".into());
+            out.insert("swap".into(), i18n::tr("no swap is set up").to_string());
         }
     }
     let mut hwmon_names = HashSet::new();
@@ -195,8 +200,9 @@ pub fn probe_caps() -> BTreeMap<String, String> {
         .iter()
         .any(|k| hwmon_names.contains(*k));
     if !has_cpu_temp {
-        out.insert("cpu_temp".into(), "no processor temperature sensor found".into());
-        out.insert("g_cpu_temp".into(), "no processor temperature sensor found".into());
+        let msg = i18n::tr("no processor temperature sensor found").to_string();
+        out.insert("cpu_temp".into(), msg.clone());
+        out.insert("g_cpu_temp".into(), msg);
     }
     let has_cpu_power = ["zenpower", "amd_energy", "zenergy"]
         .iter()
@@ -205,18 +211,13 @@ pub fn probe_caps() -> BTreeMap<String, String> {
     if !has_cpu_power {
         out.insert(
             "cpu_power".into(),
-            "the processor's energy counter can be read only as root".into(),
+            i18n::tr("the processor's energy counter can be read only as root").to_string(),
         );
     }
     if Path::new("/proc/driver/nvidia/version").exists() {
-        out.insert(
-            "gpu_hotspot".into(),
-            "this card's driver does not report it".into(),
-        );
-        out.insert(
-            "gpu_mem_temp".into(),
-            "this card's driver does not report it".into(),
-        );
+        let msg = i18n::tr("this card's driver does not report it").to_string();
+        out.insert("gpu_hotspot".into(), msg.clone());
+        out.insert("gpu_mem_temp".into(), msg);
     }
     out
 }
@@ -305,10 +306,12 @@ pub fn mango_lines(s: &OverlaySettings, caps: &BTreeMap<String, String>, factor:
         (24.0 * factor.max(1.0)).round().max(12.0) as i32
     ));
     out.push(format!("font_scale={:.2}", (m.hud_scale as f32) / 100.0));
-    out.push(format!(
-        "background_alpha={:.2}",
+    let bg_alpha = if settings::is_transparent_backdrop(&m.hud_backdrop) {
+        0.0
+    } else {
         (m.hud_opacity as f32) / 100.0
-    ));
+    };
+    out.push(format!("background_alpha={bg_alpha:.2}"));
     out.push(if m.hud_outline {
         "text_outline".into()
     } else {
@@ -347,16 +350,22 @@ pub fn mango_lines(s: &OverlaySettings, caps: &BTreeMap<String, String>, factor:
     out.push("round_corners=4".into());
     if m.hud_start == "hidden" {
         out.push("no_display".into());
+    } else {
+        out.push("no_display=0".into());
     }
     out
 }
 
-pub fn block_lines(s: &OverlaySettings) -> Vec<String> {
+pub fn block_lines_with_helper(s: &OverlaySettings, key_helper: bool) -> Vec<String> {
     let caps = probe_caps();
     let mut out = mango_lines(s, &caps, 2.0);
-    let kf = settings::mango_key(&s.key_for("fps"));
-    if !kf.is_empty() {
-        out.push(format!("toggle_hud={kf}"));
+    // When our global hotkey listener or `--key-helper` handles Alt+R (off -> minimal -> full -> off),
+    // omit toggle_hud so MangoHud does not double-toggle `no_display` before inotify reloads.
+    if !s.hotkeys_enabled && !key_helper {
+        let kf = settings::mango_key(&s.key_for("fps"));
+        if !kf.is_empty() {
+            out.push(format!("toggle_hud={kf}"));
+        }
     }
     let kr = settings::mango_key(&s.key_for("hud_reset"));
     if !kr.is_empty() {
@@ -371,6 +380,10 @@ pub fn block_lines(s: &OverlaySettings) -> Vec<String> {
         settings::bench_root().join("logs").display()
     ));
     out
+}
+
+pub fn block_lines(s: &OverlaySettings) -> Vec<String> {
+    block_lines_with_helper(s, settings::key_helper_active())
 }
 
 pub fn env_line(s: &OverlaySettings, preset: &str) -> Result<String, String> {
@@ -404,7 +417,7 @@ pub fn env_line(s: &OverlaySettings, preset: &str) -> Result<String, String> {
         "text_outline",
         "fps_color_change",
     ];
-    let mut out = Vec::new();
+    let mut out = vec!["read_cfg".to_string()];
     let mut seen = HashSet::new();
     for ln in mango_lines(&s2, &caps, 2.0) {
         let (k, rest) = match ln.split_once('=') {
@@ -439,6 +452,7 @@ pub fn hud_json(s: &OverlaySettings) -> Value {
         "look": {
             "hud_scale": m.hud_scale,
             "hud_opacity": m.hud_opacity,
+            "hud_backdrop": m.hud_backdrop,
             "hud_layout": m.hud_layout,
             "hud_outline": m.hud_outline,
             "hud_labels": m.hud_labels,
@@ -462,12 +476,12 @@ pub fn hud_items_json(s: &OverlaySettings) -> Value {
             json!({
                 "item": d.id,
                 "group": d.group,
-                "label": d.label,
+                "label": i18n::tr(d.label),
                 "chosen": m.items.contains(d.id),
                 "shown": on.contains(d.id),
                 "unavailable": caps.get(d.id),
                 "needs": d.needs,
-                "help": d.help,
+                "help": i18n::tr(d.help),
             })
         })
         .collect();
@@ -480,15 +494,15 @@ pub fn hotkeys_json(s: &OverlaySettings) -> Value {
         .map(|&a| {
             let key = s.key_for(a);
             let where_txt = if matches!(a, "fps" | "hud_reset") {
-                "in the game (MangoHud)"
+                i18n::tr("in the game (MangoHud)")
             } else {
-                "raw key watcher (also over full-screen games)"
+                i18n::tr("raw key watcher (also over full-screen games)")
             };
             json!({
                 "action": a,
                 "key": key,
                 "enabled": s.hotkeys_enabled,
-                "label": format!("NFUA Overlay: {}", settings::hotkey_help(a)),
+                "label": format!("{}: {}", i18n::tr("NFUA Overlay"), settings::hotkey_help(a)),
                 "where": where_txt,
             })
         })
@@ -497,5 +511,5 @@ pub fn hotkeys_json(s: &OverlaySettings) -> Value {
 }
 
 pub fn launch_option() -> &'static str {
-    "MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,no_display %command%"
+    "MANGOHUD=1 MANGOHUD_CONFIG=read_cfg %command%"
 }

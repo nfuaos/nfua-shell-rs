@@ -6,6 +6,7 @@ use crate::apply;
 use crate::gate;
 use crate::theme::{rgb_to_hex, Rgb};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self as shell_theme, UiStyle};
@@ -20,6 +21,17 @@ pub struct ColorSlotSpec {
     pub key: &'static str,
     pub label: &'static str,
     pub is_accent: bool,
+}
+
+impl ColorSlotSpec {
+    /// Localized display label for UI rendering.
+    /// Avoids catalog homonyms where "Elevated" -> "Admin privileges" and "Muted" -> "Audio muted".
+    pub fn display_label(&self) -> &'static str {
+        match self.key {
+            "card2" | "muted" => self.label,
+            _ => i18n::tr(self.label),
+        }
+    }
 }
 
 /// Complete list of Modern Design color slots editable in Studio.
@@ -53,14 +65,14 @@ pub fn palette_code(id: ModernPaletteId) -> &'static str {
 
 /// Short human-friendly descriptor shown on each Modern Palette card.
 pub fn palette_tagline(id: ModernPaletteId) -> &'static str {
-    match id {
+    i18n::tr(match id {
         ModernPaletteId::TitaniumNeon => "Official default",
         ModernPaletteId::OledObsidian => "Deep OLED contrast",
         ModernPaletteId::MidnightCobalt => "Cool cobalt slate",
         ModernPaletteId::CarbonPitch => "Pure pitch carbon",
         ModernPaletteId::VelvetAbyss => "Rich velvet indigo",
         ModernPaletteId::HighSepGraphite => "High-sep graphite",
-    }
+    })
 }
 
 /// 5 live surface-ladder preview swatches (`canvas`, `sidebar`, `card`, `card2`, `border_strong`).
@@ -163,7 +175,7 @@ pub fn write_palette_to(
 /// Atomically update either top-level `"accent"` or `"modern_colors.<slot>"` in `path`.
 pub fn write_slot_color_to(path: &Path, slot_key: &str, hex_val: &str) -> Result<String, String> {
     let norm = shell_theme::parse_hex(hex_val)
-        .ok_or_else(|| "needs a colour like #3898ff".to_string())?;
+        .ok_or_else(|| i18n::tr("needs a colour like #3898ff").to_string())?;
     if slot_key == "accent" {
         let mut ch = Map::new();
         ch.insert("accent".into(), json!(norm));

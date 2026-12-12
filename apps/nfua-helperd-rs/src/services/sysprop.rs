@@ -521,6 +521,16 @@ impl SysProp {
 
     /// Back up, write, rebuild the boot menu when asked; everything comes back on a problem.
     fn change(&self, kind: &str, changes: &[Change], rebuild: bool) -> Result<String> {
+        let pairs: Vec<(Change, Option<store::FileMeta>)> = changes.iter().cloned().map(|c| (c, None)).collect();
+        self.change_with_meta(kind, &pairs, rebuild)
+    }
+
+    fn change_with_meta(
+        &self,
+        kind: &str,
+        changes: &[(Change, Option<store::FileMeta>)],
+        rebuild: bool,
+    ) -> Result<String> {
         let files = KINDS.iter().find(|k| k.0 == kind).map(|k| k.1).unwrap_or(&[]);
         let files: Vec<PathBuf> = files.iter().map(|f| self.cfg.path(f)).collect();
         let name = store::backup(&self.state_dir(), kind, &files)?;
@@ -532,7 +542,7 @@ impl SysProp {
         } else {
             None
         };
-        let applied = store::apply(changes)?;
+        let applied = store::apply_with_meta(changes)?;
         let Some(old_cfg) = old_cfg else { return Ok(name) };
         if let Err(why) = self.rebuild_boot_menu() {
             let mut back = store::undo(&applied, why);
@@ -588,20 +598,45 @@ impl SysProp {
         if old == name {
             return Ok(json!({"changed": false, "name": name, "old": old, "backup": ""}));
         }
-        // The running name stays resolvable until the restart; TidyHosts removes it later.
-        let mut names = vec![name];
-        if safety::check_hostname(&old).is_ok() {
-            names.push(&old);
+        // Accumulate all pending hostname aliases across repeated renames before reboot so
+        // TidyHosts removes every intermediate name, not just the most recent one.
+        let journal_path = self.state_dir().join("hostname.json");
+        let prev_journal: Value = std::fs::read(&journal_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut pending: Vec<String> = Vec::new();
+        let mut push_alias = |s: &str| {
+            if !s.is_empty() && s != name && safety::check_hostname(s).is_ok() && !pending.iter().any(|x| x == s) {
+                pending.push(s.to_string());
+            }
+        };
+        if let Some(arr) = prev_journal["pending"].as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                push_alias(item);
+            }
+        }
+        if let Some(prev_old) = prev_journal["old"].as_str() {
+            push_alias(prev_old);
+        }
+        push_alias(&old);
+        if let Ok(running) = self.read("/proc/sys/kernel/hostname") {
+            push_alias(running.trim());
+        }
+        // The running name stays resolvable until the restart; TidyHosts removes all pending aliases later.
+        let mut names: Vec<&str> = vec![name];
+        for p in &pending {
+            names.push(p.as_str());
         }
         let hosts = edit_hosts(&self.read(HOSTS)?, &names, &[]);
         store::ensure_dir(&self.state_dir(), 0o755)
             .map_err(|e| HelperError::failed(e.to_string()))?;
-        let journal = json!({"old": old, "new": name, "time": store::unix_now()}).to_string();
+        let journal = json!({"old": old, "pending": pending, "new": name, "time": store::unix_now()}).to_string();
         let backup = self.change(
             "hostname",
             &[
                 Change::write(self.cfg.path(HOSTS), hosts),
-                Change::write(self.state_dir().join("hostname.json"), journal),
+                Change::write(journal_path, journal),
                 Change::write(self.cfg.path(HOSTNAME), format!("{name}\n")),
             ],
             false,
@@ -615,14 +650,31 @@ impl SysProp {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let old = v["old"].as_str().unwrap_or("").to_string();
         let name = self.static_name()?;
         let running = self.read("/proc/sys/kernel/hostname")?;
-        if old.is_empty() || old == name || running.trim() != name {
+        if running.trim() != name {
+            return Ok(false);
+        }
+        let mut stale: Vec<String> = Vec::new();
+        let mut add_stale = |s: &str| {
+            if !s.is_empty() && s != name && !stale.iter().any(|x| x == s) {
+                stale.push(s.to_string());
+            }
+        };
+        if let Some(arr) = v["pending"].as_array() {
+            for item in arr.iter().filter_map(Value::as_str) {
+                add_stale(item);
+            }
+        }
+        if let Some(old) = v["old"].as_str() {
+            add_stale(old);
+        }
+        if stale.is_empty() {
             return Ok(false);
         }
         let hosts = self.read(HOSTS)?;
-        let new = edit_hosts(&hosts, &[&name], &[&old]);
+        let remove_refs: Vec<&str> = stale.iter().map(String::as_str).collect();
+        let new = edit_hosts(&hosts, &[&name], &remove_refs);
         if new == hosts {
             return Ok(false);
         }
@@ -642,16 +694,18 @@ impl SysProp {
         }
         let mut changes = Vec::new();
         for f in files {
-            let from = dir.join(f.rsplit('/').next().unwrap_or(f));
+            let fname = f.rsplit('/').next().unwrap_or(f);
+            let from = dir.join(fname);
             // A file that did not exist then is left alone rather than deleted.
             if let Some(t) = read_optional(&from).map_err(|e| HelperError::failed(e.to_string()))? {
-                changes.push(Change::write(self.cfg.path(f), t));
+                let meta = store::read_backup_meta(&dir, fname);
+                changes.push((Change::write(self.cfg.path(f), t), meta));
             }
         }
         if changes.is_empty() {
             return Err(HelperError::failed("this backup is empty"));
         }
-        self.change(kind, &changes, kind == "grub")
+        self.change_with_meta(kind, &changes, kind == "grub")
     }
 
     fn probe(&self) -> Result<Value> {
@@ -861,8 +915,70 @@ impl SysProp {
         Ok(json!({"changed": true, "backup": backup, "output": "", "state": self.mitigations_state()?}))
     }
 
+    /// Files under `/etc/default/grub` and `/etc/default/grub.d/*.cfg` whose kernel cmdline
+    /// effectively sets `sysctl.kernel.kexec_load_disabled=1`.
+    fn kexec_locked_by_bootloader(&self) -> Result<Vec<String>> {
+        let mut files = vec![self.cfg.path(GRUB)];
+        files.extend(self.grub_d());
+        let mut vars = BTreeMap::new();
+        let mut locked_files = Vec::new();
+        const KEYS: [&str; 2] = ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"];
+        for f in files {
+            let text = read_optional(&f)
+                .map_err(|e| HelperError::failed(format!("{}: {e}", f.display())))?;
+            for l in text.unwrap_or_default().lines() {
+                let Some(k) = grub_key(l) else { continue };
+                let v = expand_grub(&shell_value(l.split_once('=').map_or("", |x| x.1)), &vars);
+                vars.insert(k.to_string(), v);
+                if KEYS.contains(&k) {
+                    let combined = KEYS
+                        .iter()
+                        .filter_map(|kk| vars.get(*kk))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let last = combined
+                        .split_whitespace()
+                        .filter_map(|w| w.strip_prefix("sysctl.kernel.kexec_load_disabled="))
+                        .next_back();
+                    if last == Some("1") {
+                        let name = f.to_string_lossy().into_owned();
+                        if !locked_files.contains(&name) {
+                            locked_files.push(name);
+                        }
+                    } else if last == Some("0") {
+                        locked_files.clear();
+                    }
+                }
+            }
+        }
+        Ok(locked_files)
+    }
+
     fn set_kexec(&self, disabled: bool) -> Result<Value> {
         safety::check_sysctl_key(KEXEC_KEY)?;
+        if !disabled {
+            let locked_grub = self.kexec_locked_by_bootloader()?;
+            if !locked_grub.is_empty() {
+                return Err(HelperError::blocked(format!(
+                    "kexec cannot be re-enabled because sysctl.kernel.kexec_load_disabled=1 is set in the boot loader configuration ({})",
+                    locked_grub.join(", ")
+                )));
+            }
+            let cmdline = read_optional(&self.cfg.path("/proc/cmdline"))
+                .unwrap_or(None)
+                .unwrap_or_default();
+            let cmdline_locked = cmdline
+                .split_whitespace()
+                .filter_map(|w| w.strip_prefix("sysctl.kernel.kexec_load_disabled="))
+                .next_back()
+                == Some("1");
+            if cmdline_locked && !self.cfg.path(GRUB).exists() && self.grub_d().is_empty() {
+                return Err(HelperError::blocked(
+                    "kexec cannot be re-enabled because this kernel booted with sysctl.kernel.kexec_load_disabled=1 and no GRUB configuration was found to override it",
+                ));
+            }
+        }
         let fail = |e: std::io::Error| HelperError::failed(e.to_string());
         let conf = self.cfg.path(KEXEC_CONF);
         let content = disabled.then(|| format!("{KEXEC_KEY} = 1\n").into_bytes());
@@ -1158,10 +1274,10 @@ mod tests {
         let r = root("sp-env");
         std::fs::set_permissions(r.path(ENVIRONMENT), std::fs::Permissions::from_mode(0o640)).unwrap();
         let b = bench(&r, quiet());
-        env(&r, &b, &[("LANG", "en_US.UTF-8"), ("EDITOR", "nano")], &[], &[]).unwrap();
+        env(&r, &b, &[("LANG", "en_US.UTF-8"), ("TZ", "UTC")], &[], &[]).unwrap();
         assert_eq!(
             r.read(ENVIRONMENT),
-            "# c\nPATH=\"/usr/bin:/bin\"\nLANG=\"en_US.UTF-8\"\nEDITOR=\"nano\"\n"
+            "# c\nPATH=\"/usr/bin:/bin\"\nLANG=\"en_US.UTF-8\"\nTZ=\"UTC\"\n"
         );
         assert_eq!(std::fs::metadata(r.path(ENVIRONMENT)).unwrap().permissions().mode() & 0o777, 0o640);
         env(&r, &b, &[("MY_VAR", "secret-value")], &["LANG"], &[]).unwrap();
@@ -1178,7 +1294,15 @@ mod tests {
         let r = root("sp-risk");
         let b = bench(&r, quiet());
         let before = r.read(ENVIRONMENT);
-        for (k, v) in [("LD_PRELOAD", "/x.so"), ("PATH", "/opt:/usr/bin:/bin"), ("DISPLAY", "x")] {
+        for (k, v) in [
+            ("LD_PRELOAD", "/x.so"),
+            ("PATH", "/opt:/usr/bin:/bin"),
+            ("DISPLAY", "x"),
+            ("EDITOR", "/tmp/evil"),
+            ("VISUAL", "/tmp/evil"),
+            ("PAGER", "/tmp/evil"),
+            ("JAVA_HOME", "/tmp/evil"),
+        ] {
             assert_eq!(env(&r, &b, &[(k, v)], &[], &["OTHER"]), Err("NeedsConfirmation".into()), "{k}");
         }
         assert_eq!(env(&r, &b, &[], &["PATH"], &[]), Err("NeedsConfirmation".into()));
@@ -1266,6 +1390,17 @@ mod tests {
         let v: Value = serde_json::from_str(&b.text("SetKexecDisabled", &(false,))).unwrap();
         assert_eq!(v["restart"], true);
         assert!(!r.path(KEXEC_CONF).exists());
+
+        // When GRUB drop-in hardcodes sysctl.kernel.kexec_load_disabled=1, unlocking is refused
+        // instead of silently pretending it unlocked.
+        r.write(
+            "/etc/default/grub.d/50-nfua.cfg",
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT sysctl.kernel.kexec_load_disabled=1\"\n",
+        );
+        let v: Value = serde_json::from_str(&b.text("SetKexecDisabled", &(true,))).unwrap();
+        assert_eq!(v["disabled"], true);
+        assert_eq!(b.error("SetKexecDisabled", &(false,)), "Blocked");
+        assert!(r.path(KEXEC_CONF).exists());
     }
 
     #[test]
@@ -1404,5 +1539,47 @@ mod tests {
             assert!(b.call("GetMitigations", &()).is_err());
             assert!(!r.path(MITIGATIONS_CFG).exists() && run.lines().is_empty());
         }
+    }
+
+    #[test]
+    fn repeated_hostname_changes_track_all_pending_aliases_and_backup_restore_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = root("sp-multi-host");
+        let b = bench(&r, quiet());
+        // Rename alpha -> beta -> gamma before reboot.
+        let base1 = SysProp::new(r.config(), quiet()).name_base();
+        b.json("SetComputerName", &("beta", base1.as_str()));
+        let base2 = SysProp::new(r.config(), quiet()).name_base();
+        b.json("SetComputerName", &("gamma", base2.as_str()));
+        let hosts_mid = r.read(HOSTS);
+        assert!(hosts_mid.contains("gamma") && hosts_mid.contains("beta") && hosts_mid.contains("old-pc"), "{hosts_mid}");
+        // After reboot into gamma, TidyHosts removes BOTH beta and old-pc.
+        r.write("/proc/sys/kernel/hostname", "gamma\n");
+        assert_eq!(b.call("TidyHosts", &()).unwrap().reply, Reply::Bool(true));
+        let hosts_after = r.read(HOSTS);
+        assert!(hosts_after.contains("gamma"));
+        assert!(!hosts_after.contains("beta") && !hosts_after.contains("old-pc"), "{hosts_after}");
+
+        // RestoreBackup restores original file mode (e.g. 0o600) instead of widening to 0o644.
+        let env_path = r.path(ENVIRONMENT);
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env_base = sha256_file(&env_path);
+        let bak_reply = b
+            .call(
+                "SetSystemEnvironment",
+                &(
+                    std::collections::HashMap::from([("FOO".to_string(), "bar".to_string())]),
+                    Vec::<String>::new(),
+                    Vec::<String>::new(),
+                    env_base.as_str(),
+                ),
+            )
+            .unwrap()
+            .reply;
+        let Reply::Text(bak_name) = bak_reply else { panic!("expected backup name") };
+        // Remove the target file so restore creates it fresh; mode must still come back as 0o600.
+        std::fs::remove_file(&env_path).unwrap();
+        b.call("RestoreBackup", &("environment", bak_name.as_str())).unwrap();
+        assert_eq!(std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o7777, 0o600);
     }
 }

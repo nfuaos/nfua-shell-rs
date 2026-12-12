@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,16 @@ static RUN_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_run_signal(_: libc::c_int) {
     RUN_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(sig, &sa, std::ptr::null_mut());
+    }
 }
 
 pub fn state_path() -> PathBuf {
@@ -80,8 +90,16 @@ pub fn take_lock() -> Option<RunLock> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&p)
         .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.uid() != paths::effective_uid() {
+        return None;
+    }
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         return None;
@@ -96,7 +114,15 @@ pub fn take_lock() -> Option<RunLock> {
 /// PID of an active backup run holding `run.lock`, or `None`.
 pub fn running_pid() -> Option<u32> {
     let p = lock_path();
-    let mut f = File::open(&p).ok()?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&p)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.uid() != paths::effective_uid() {
+        return None;
+    }
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
     if rc == 0 {
         unsafe {
@@ -241,11 +267,13 @@ fn try_mount(rem: &Map<String, Value>) {
         .output();
 }
 
+type ProgressCb<'a> = &'a mut dyn FnMut(&Map<String, Value>);
+
 /// Execute one backup run. Returns `(exit_code, result_map)`.
 pub fn run(
     scheduled: bool,
     anyway: bool,
-    mut progress_out: Option<&mut dyn FnMut(&Map<String, Value>)>,
+    mut progress_out: Option<ProgressCb<'_>>,
 ) -> (i32, Map<String, Value>) {
     if let Some(why) = safety::gate() {
         let mut r = Map::new();
@@ -254,6 +282,7 @@ pub fn run(
         return (1, r);
     }
     let _ = schedule::migrate_legacy(&settings::load());
+    repo::prune_stale_staging();
 
     let Some(_lock) = take_lock() else {
         let mut r = Map::new();
@@ -263,10 +292,8 @@ pub fn run(
     };
 
     RUN_STOP.store(false, Ordering::SeqCst);
-    unsafe {
-        libc::signal(libc::SIGTERM, on_run_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_run_signal as *const () as libc::sighandler_t);
-    }
+    install_signal_handler(libc::SIGTERM, on_run_signal);
+    install_signal_handler(libc::SIGINT, on_run_signal);
 
     let s = settings::load();
     let started = now_unix();
@@ -333,7 +360,7 @@ fn run_inner(
     started: f64,
     pid: u32,
     result: &mut Map<String, Value>,
-    progress_out: &mut Option<&mut dyn FnMut(&Map<String, Value>)>,
+    progress_out: &mut Option<ProgressCb<'_>>,
 ) -> i32 {
     let deadline = now_unix() + 60.0 * if scheduled { s.wait_minutes as f64 } else { 0.0 };
     let mut tried_mount = false;

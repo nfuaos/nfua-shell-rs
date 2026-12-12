@@ -940,11 +940,14 @@ pub fn plan_undo(e: &mut Engine) -> Result<(Value, Vec<(String, bool)>), String>
     Ok((last, ch))
 }
 
+pub type ProfileApplyResult = (Vec<(String, String)>, Vec<(String, bool)>);
+pub type ProfileUndoResult = (Vec<(String, String)>, Vec<(String, bool)>, Value);
+
 pub fn apply(
     e: &mut Engine,
     name: &str,
     live: bool,
-) -> Result<(Vec<(String, String)>, Vec<(String, bool)>), String> {
+) -> Result<ProfileApplyResult, String> {
     if let Some(why) = e.agent_readonly_guard() {
         return Err(why);
     }
@@ -1025,7 +1028,7 @@ pub fn apply(
 pub fn undo(
     e: &mut Engine,
     live: bool,
-) -> Result<(Vec<(String, String)>, Vec<(String, bool)>, Value), String> {
+) -> Result<ProfileUndoResult, String> {
     if let Some(why) = e.agent_readonly_guard() {
         return Err(why);
     }

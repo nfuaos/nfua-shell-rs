@@ -1,0 +1,12 @@
+#!/bin/sh
+# NFUA OS: a start-up image was rebuilt; refresh that kernel's boot files. A failure never fails
+# update-initramfs: the previous boot files stay and keep working.
+version="$1"
+initrd="$2"
+[ -n "$version" ] && [ -n "$initrd" ] || exit 0
+[ -x /usr/libexec/nfua/nfua-bootctl ] || exit 0
+[ -e /etc/nfua/boot.toml ] || exit 0
+if ! /usr/libexec/nfua/nfua-bootctl initrd-updated "$version" "$initrd"; then
+	echo "nfua-bootctl: could not refresh the boot files of $version; run: sudo nfua-bootctl initrd-updated $version $initrd" >&2
+fi
+exit 0

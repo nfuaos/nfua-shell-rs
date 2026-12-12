@@ -106,16 +106,13 @@ fn search_socket_path() -> Option<PathBuf> {
     }
     let rt = nfua_common_rs::paths::runtime_dir();
     let uid = nfua_common_rs::paths::real_uid();
-    for cand in [
+    [
         rt.join("nfua").join("search").join("searchd.sock"),
         rt.join(format!("nfua-searchd-{uid}.sock")),
         rt.join("nfua-search.sock"),
-    ] {
-        if cand.exists() {
-            return Some(cand);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|cand| cand.exists())
 }
 
 fn search_call(req: &Value) -> Option<Value> {

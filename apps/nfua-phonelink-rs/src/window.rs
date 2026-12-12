@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT,
@@ -58,18 +60,13 @@ extern "C" fn on_ui_sig(_: libc::c_int) {
 
 fn install_ui_signals() {
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGHUP,
-            on_ui_sig as *const () as usize as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_ui_sig as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 }
 
@@ -179,22 +176,22 @@ fn show_about(
     repaint_parent: &mut dyn FnMut(),
 ) {
     let info = AboutInfo {
-        app_name: DISPLAY_NAME,
+        app_name: i18n::tr(DISPLAY_NAME),
         version: VERSION,
-        summary: "Native NFUA OS companion for paired phones: notifications, file transfers, shared clipboard, and Find My Phone.",
+        summary: i18n::tr("Native NFUA OS companion for paired phones: notifications, file transfers, shared clipboard, and Find My Phone."),
         bullets: &[
-            "200% HiDPI crisp Arial rendering & zero-flicker MIT-SHM",
-            "Native zbus D-Bus & local LAN pairing with verification key",
-            "XDND v5 drag-and-drop file sending & shared clipboard",
-            "Strict automation safety gate & read-only inspection mode",
+            i18n::tr("200% HiDPI crisp Arial rendering & zero-flicker MIT-SHM"),
+            i18n::tr("Native zbus D-Bus & local LAN pairing with verification key"),
+            i18n::tr("XDND v5 drag-and-drop file sending & shared clipboard"),
+            i18n::tr("Strict automation safety gate & read-only inspection mode"),
         ],
         shortcuts: &[
-            ("F1", "About Phone Link"),
-            ("F5 / Alt+L", "Look for phones"),
-            ("Alt+H", "How to connect"),
-            ("Alt+S", "Settings"),
-            ("Up / Down", "Select device"),
-            ("Ctrl+C / V / X / A", "Edit text fields"),
+            ("F1", i18n::tr("About Phone Link")),
+            ("F5 / Alt+L", i18n::tr("Look for phones")),
+            ("Alt+H", i18n::tr("How to connect")),
+            ("Alt+S", i18n::tr("Settings")),
+            (i18n::tr("Up / Down"), i18n::tr("Select device")),
+            ("Ctrl+C / V / X / A", i18n::tr("Edit text fields")),
         ],
         footer: "NFUA OS",
     };
@@ -202,17 +199,17 @@ fn show_about(
 }
 
 fn open_file_picker(folder_mode: bool) -> Vec<String> {
-    let args: &[&str] = if folder_mode {
-        &["--file-selection", "--directory", "--title=Folder for received files"]
+    let title_arg = if folder_mode {
+        format!("--title={}", i18n::tr("Received files go to:"))
     } else {
-        &[
-            "--file-selection",
-            "--multiple",
-            "--separator=\n",
-            "--title=Send files to the phone",
-        ]
+        format!("--title={}", i18n::tr("Send files..."))
     };
-    if let Ok(out) = Command::new("zenity").args(args).output() {
+    let args: Vec<&str> = if folder_mode {
+        vec!["--file-selection", "--directory", &title_arg]
+    } else {
+        vec!["--file-selection", "--multiple", "--separator=\n", &title_arg]
+    };
+    if let Ok(out) = Command::new("zenity").args(&args).output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             return txt
@@ -246,7 +243,7 @@ fn launch_firewall_helper() -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("The firewall program was not found.".into())
+    Err(i18n::tr("The firewall program was not found.").into())
 }
 
 /// Command line + environment for the quick-reply window. The message itself (app, sender,
@@ -273,6 +270,7 @@ pub fn reply_launch_parts(
 
 pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     install_ui_signals();
     UI_STOP.store(false, Ordering::SeqCst);
 
@@ -355,7 +353,7 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
         return 1;
     };
 
-    window_geom::set_window_title(&conn, win.window, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, win.window, i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, win.window, COMMAND, COMMAND);
     set_net_wm_icon(&conn, win.window);
 
@@ -380,16 +378,15 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
         && opts.start_on_open
         && model::safety_gate().is_none()
         && env::var("NFUA_PHONELINK_NO_AUTOSTART").as_deref() != Ok("1")
+        && client.start_local_daemon().is_ok()
     {
-        if client.start_local_daemon().is_ok() {
-            let dl = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < dl {
-                if let Some(st) = client.fetch_status() {
-                    status = st;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(30));
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            if let Some(st) = client.fetch_status() {
+                status = st;
+                break;
             }
+            std::thread::sleep(Duration::from_millis(30));
         }
     }
 
@@ -517,9 +514,12 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
 
     let xfd = conn.stream().as_raw_fd();
     let ufd = ui_server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let lfd = locale_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
 
     let set_err = |err_slot: &mut Option<(String, Instant)>, msg: String| {
-        *err_slot = Some((msg, Instant::now() + Duration::from_secs(8)));
+        let disp = i18n::tr_dyn(&msg).into_owned();
+        *err_slot = Some((disp, Instant::now() + Duration::from_secs(8)));
     };
 
     let refresh_from_daemon =
@@ -576,6 +576,13 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
         };
 
     while !UI_STOP.load(Ordering::SeqCst) {
+        if let Some(ref mut lw) = locale_watcher {
+            if !lw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+                window_geom::set_window_title(&conn, win.window, i18n::tr(DISPLAY_NAME));
+                dirty = true;
+            }
+        }
         // Expire transient error text
         if let Some((_, dl)) = &error_msg {
             if Instant::now() >= *dl {
@@ -800,7 +807,11 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         }
                                     }
                                 } else {
-                                    set_err(&mut error_msg, "No connected paired phone to receive dropped files.".into());
+                                    set_err(
+                                        &mut error_msg,
+                                        i18n::tr("No connected paired phone to receive dropped files.")
+                                            .into(),
+                                    );
                                 }
                             }
                         }
@@ -853,26 +864,26 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         let mut items = Vec::new();
                                         if dev.paired {
                                             items.push(
-                                                MenuItem::action("ring", "Ring phone")
+                                                MenuItem::action("ring", i18n::tr("Ring phone"))
                                                     .with_enabled(!ro && dev.reachable && dev.can_ring()),
                                             );
                                             items.push(
-                                                MenuItem::action("clip", "Send clipboard")
+                                                MenuItem::action("clip", i18n::tr("Send clipboard"))
                                                     .with_enabled(!ro && dev.reachable && dev.can_share()),
                                             );
                                             items.push(MenuItem::Separator);
                                             items.push(
-                                                MenuItem::action("unpair", "Unpair this phone")
+                                                MenuItem::action("unpair", i18n::tr("Unpair this phone"))
                                                     .with_enabled(!ro),
                                             );
                                         } else {
                                             items.push(
-                                                MenuItem::action("pair", "Pair")
+                                                MenuItem::action("pair", i18n::tr("Pair"))
                                                     .with_enabled(!ro && dev.reachable),
                                             );
                                         }
                                         items.push(MenuItem::Separator);
-                                        items.push(MenuItem::action("copy_id", "Copy device ID"));
+                                        items.push(MenuItem::action("copy_id", i18n::tr("Copy device ID")));
 
                                         let mut repaint_cb = || {
                                             let _ = surf.present(&conn, win.window, win.gc, depth);
@@ -962,11 +973,11 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         name_field.text.is_empty()
                                     };
                                     let items = vec![
-                                        MenuItem::action("cut", "Cut").with_shortcut("Ctrl+X").with_enabled(!ro && !field_empty),
-                                        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(!field_empty),
-                                        MenuItem::action("paste", "Paste").with_shortcut("Ctrl+V").with_enabled(!ro),
+                                        MenuItem::action("cut", i18n::tr("Cut")).with_shortcut("Ctrl+X").with_enabled(!ro && !field_empty),
+                                        MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(!field_empty),
+                                        MenuItem::action("paste", i18n::tr("Paste")).with_shortcut("Ctrl+V").with_enabled(!ro),
                                         MenuItem::Separator,
-                                        MenuItem::action("select_all", "Select All").with_shortcut("Ctrl+A").with_enabled(!field_empty),
+                                        MenuItem::action("select_all", i18n::tr("Select All")).with_shortcut("Ctrl+A").with_enabled(!field_empty),
                                     ];
                                     let mut repaint_cb = || {
                                         let _ = surf.present(&conn, win.window, win.gc, depth);
@@ -1238,7 +1249,10 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         })
                                         .is_some_and(|b| b == b"secret");
                                     if is_secret {
-                                        set_err(&mut error_msg, "the clipboard holds a secret".into());
+                                        set_err(
+                                            &mut error_msg,
+                                            i18n::tr("the clipboard holds a secret").into(),
+                                        );
                                     } else {
                                         let txt = clip
                                             .as_mut()
@@ -1282,11 +1296,20 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                     .and_then(|id| status.device(id))
                                     .cloned()
                                 {
-                                    let heading = format!("Unpair {}?", dev.name);
-                                    let body = format!(
-                                        "Unpair {}? It can no longer reach this PC until you pair it again.",
-                                        dev.name
-                                    );
+                                    let (heading, body) = if i18n::current_locale() == "en" {
+                                        (
+                                            format!("Unpair {}?", dev.name),
+                                            format!(
+                                                "Unpair {}? It can no longer reach this PC until you pair it again.",
+                                                dev.name
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            format!("{} — {}?", i18n::tr("Unpair this phone"), dev.name),
+                                            format!("{} ({})", i18n::tr("Unpair this phone"), dev.name),
+                                        )
+                                    };
                                     let mut repaint_cb = || {
                                         let _ = surf.present(&conn, win.window, win.gc, depth);
                                     };
@@ -1298,11 +1321,11 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         scale,
                                         pal.light,
                                         &ConfirmOpts {
-                                            title: DISPLAY_NAME,
+                                            title: i18n::tr(DISPLAY_NAME),
                                             heading: &heading,
                                             body: &body,
-                                            confirm_label: "Yes",
-                                            cancel_label: "No",
+                                            confirm_label: i18n::tr("Yes"),
+                                            cancel_label: i18n::tr("No"),
                                             danger: true,
                                         },
                                         &mut repaint_cb,
@@ -1395,18 +1418,16 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                 );
                             }
                         }
-                        WidgetId::NotifReply(nid) => {
-                            if !ro {
-                                if let Some(note) =
-                                    status.notifications.iter().find(|n| n.id == nid).cloned()
-                                {
-                                    if let Some(rid) = note.reply_id.clone() {
-                                        let mut cmd =
-                                            nfua_common_rs::paths::self_command("nfua-phonelink");
-                                        let (args, envs) = reply_launch_parts(&note, &rid);
-                                        cmd.args(args).envs(envs);
-                                        let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
-                                    }
+                        WidgetId::NotifReply(nid) if !ro => {
+                            if let Some(note) =
+                                status.notifications.iter().find(|n| n.id == nid).cloned()
+                            {
+                                if let Some(rid) = note.reply_id.clone() {
+                                    let mut cmd =
+                                        nfua_common_rs::paths::self_command("nfua-phonelink");
+                                    let (args, envs) = reply_launch_parts(&note, &rid);
+                                    cmd.args(args).envs(envs);
+                                    let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
                                 }
                             }
                         }
@@ -1532,18 +1553,16 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                                         fld.cursor = 0;
                                     }
                                 }
-                                k if k == b'v' as u32 || k == b'V' as u32 => {
-                                    if !ro {
-                                        if let Some(txt) = clip.as_mut().and_then(|c| {
-                                            c.read_text(
-                                                &conn,
-                                                win.window,
-                                                false,
-                                                Duration::from_millis(200),
-                                            )
-                                        }) {
-                                            fld.insert_str(txt.trim());
-                                        }
+                                k if (k == b'v' as u32 || k == b'V' as u32) && !ro => {
+                                    if let Some(txt) = clip.as_mut().and_then(|c| {
+                                        c.read_text(
+                                            &conn,
+                                            win.window,
+                                            false,
+                                            Duration::from_millis(200),
+                                        )
+                                    }) {
+                                        fld.insert_str(txt.trim());
                                     }
                                 }
                                 _ => {}
@@ -1682,6 +1701,10 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
             }
         }
 
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
         let mut pfds = [
             libc::pollfd {
                 fd: xfd,
@@ -1693,8 +1716,19 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
                 events: if ufd >= 0 { libc::POLLIN } else { 0 },
                 revents: 0,
             },
+            libc::pollfd {
+                fd: lfd,
+                events: if lfd >= 0 { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
         ];
-        let nfds = if ufd >= 0 { 2 } else { 1 };
+        let nfds = if lfd >= 0 {
+            3
+        } else if ufd >= 0 {
+            2
+        } else {
+            1
+        };
         let status_period = if status.running { STATUS_POLL } else { STATUS_POLL_OFFLINE };
         let timeout = idle_wait_ms(
             just_painted,
@@ -1732,6 +1766,7 @@ pub fn run_main_window(opts: MainLaunchOpts) -> i32 {
 
 pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     install_ui_signals();
     UI_STOP.store(false, Ordering::SeqCst);
 
@@ -1776,7 +1811,8 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
     ) else {
         return 1;
     };
-    let title = format!("Reply — {DISPLAY_NAME}");
+    let reply_title = || format!("{} — {}", i18n::tr("Reply"), i18n::tr(DISPLAY_NAME));
+    let title = reply_title();
     window_geom::set_window_title(&conn, win.window, &title);
     window_geom::set_wm_class(&conn, win.window, "nfua-phonelink-reply", COMMAND);
     set_net_wm_icon(&conn, win.window);
@@ -1861,7 +1897,17 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
     }
 
     let xfd = conn.stream().as_raw_fd();
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let lfd = locale_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
     while !UI_STOP.load(Ordering::SeqCst) {
+        if let Some(ref mut lw) = locale_watcher {
+            if !lw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+                let t = reply_title();
+                window_geom::set_window_title(&conn, win.window, &t);
+                dirty = true;
+            }
+        }
         if last_caret.elapsed() >= CARET_BLINK {
             caret_visible = !caret_visible;
             last_caret = Instant::now();
@@ -1936,7 +1982,12 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                                             break;
                                         }
                                         Err(e) => {
-                                            note = Some(format!("Not sent: {e}"));
+                                            let prefix = if i18n::current_locale() == "en" {
+                                                "Not sent"
+                                            } else {
+                                                i18n::tr("Failed")
+                                            };
+                                            note = Some(format!("{prefix}: {}", i18n::tr_dyn(&e)));
                                             dirty = true;
                                         }
                                     }
@@ -1966,7 +2017,12 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                                     break;
                                 }
                                 Err(e) => {
-                                    note = Some(format!("Not sent: {e}"));
+                                    let prefix = if i18n::current_locale() == "en" {
+                                        "Not sent"
+                                    } else {
+                                        i18n::tr("Failed")
+                                    };
+                                    note = Some(format!("{prefix}: {}", i18n::tr_dyn(&e)));
                                     dirty = true;
                                 }
                             }
@@ -2016,6 +2072,9 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
                 _ => {}
             }
         }
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let just_painted = dirty;
         if dirty {
             hits = paint_reply(
@@ -2032,15 +2091,26 @@ pub fn run_reply_window(opts: ReplyLaunchOpts) -> i32 {
             );
             dirty = false;
         }
-        let mut pfd = libc::pollfd {
-            fd: xfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        if UI_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: lfd,
+                events: if lfd >= 0 { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        let nfds = if lfd >= 0 { 2 } else { 1 };
         let timeout = idle_wait_ms(just_painted, &[Some(CARET_BLINK.saturating_sub(last_caret.elapsed()))]);
         let _ = conn.flush();
         unsafe {
-            libc::poll(&mut pfd, 1, timeout);
+            libc::poll(pfds.as_mut_ptr(), nfds, timeout);
         }
     }
 

@@ -22,6 +22,24 @@ pub struct TextEdit {
     click_streak: u8,
 }
 
+/// Strip newlines, control characters, and Unicode Bidi overrides (`RLO`/`LRO`/isolates)
+/// so IPC framing (`SHOW\t=`) and UI display remain strictly single-line and unspoofed.
+pub fn single_line(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
+        .collect()
+}
+
 impl TextEdit {
     pub fn new() -> Self {
         Self {
@@ -64,16 +82,18 @@ impl TextEdit {
     }
 
     pub fn set_text_selected(&mut self, value: &str) {
-        self.text = value.to_string();
-        self.typed = value.to_string();
+        let clean = single_line(value);
+        self.text = clean.clone();
+        self.typed = clean;
         self.anchor = 0;
         self.cursor = self.char_len();
         self.scroll_x = 0;
     }
 
     pub fn set_text_at_end(&mut self, value: &str) {
-        self.text = value.to_string();
-        self.typed = value.to_string();
+        let clean = single_line(value);
+        self.text = clean.clone();
+        self.typed = clean;
         let len = self.char_len();
         self.anchor = len;
         self.cursor = len;
@@ -96,9 +116,9 @@ impl TextEdit {
         true
     }
 
-    /// Insert single-line text (newlines stripped) at cursor, replacing any active selection.
+    /// Insert single-line text (controls and bidi overrides stripped) at cursor, replacing selection.
     pub fn insert_str(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|&c| c != '\n' && c != '\r').collect();
+        let clean = single_line(s);
         if clean.is_empty() {
             return;
         }
@@ -428,5 +448,10 @@ mod tests {
         ed.insert_str("e");
         assert_eq!(ed.text, "note");
         assert_eq!(ed.cursor, 4);
+
+        // Controls, newlines, and Unicode Bidi RLO are stripped consistently
+        assert_eq!(single_line("calc\r\nSHOT /tmp/a\u{202E}exe\x1b"), "calcSHOT /tmp/aexe");
+        ed.set_text_selected("ls\nQUIT\u{202E}");
+        assert_eq!(ed.text, "lsQUIT");
     }
 }

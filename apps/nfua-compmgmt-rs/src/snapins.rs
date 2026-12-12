@@ -25,7 +25,6 @@ pub enum NodeKind {
     Users,
     Shares,
     Perf,
-    Absent,
 }
 
 impl NodeKind {
@@ -36,7 +35,6 @@ impl NodeKind {
             Self::Users => "users",
             Self::Shares => "shares",
             Self::Perf => "perf",
-            Self::Absent => "absent",
         }
     }
 }
@@ -157,6 +155,14 @@ pub const NODES: &[NodeSpec] = &[
         desc: "Shows the hardware of this computer and its drivers",
     },
     NodeSpec {
+        id: "msinfo",
+        name: "System Information",
+        parent: Some("systemtools"),
+        kind: NodeKind::Hosted,
+        icon: "msinfo",
+        desc: "A live summary of this computer's hardware, firmware, kernel and software environment",
+    },
+    NodeSpec {
         id: "storage",
         name: "Storage",
         parent: Some("compmgmt"),
@@ -188,14 +194,6 @@ pub const NODES: &[NodeSpec] = &[
         icon: "services",
         desc: "Starts, stops and configures the system's and this session's services",
     },
-    NodeSpec {
-        id: "wmimgmt",
-        name: "WMI Control",
-        parent: Some("servicesapps"),
-        kind: NodeKind::Absent,
-        icon: "wmimgmt",
-        desc: "A management service this computer does not have: not available on this PC",
-    },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +203,8 @@ pub struct HostedAppSpec {
     pub run_file: &'static str,
     pub args: &'static [&'static str],
     pub title: &'static str,
+    /// The native app supports `--embed-into` hosting; otherwise it opens in its own window.
+    pub embeddable: bool,
 }
 
 pub const HOSTED_APPS: &[HostedAppSpec] = &[
@@ -214,6 +214,7 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "run.py",
         args: &[],
         title: "Task Scheduler",
+        embeddable: true,
     },
     HostedAppSpec {
         node_id: "eventvwr",
@@ -221,6 +222,7 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "eventviewer.py",
         args: &[],
         title: "Event Viewer",
+        embeddable: true,
     },
     HostedAppSpec {
         node_id: "lusrmgr",
@@ -228,6 +230,7 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "run.py",
         args: &["--lusrmgr"],
         title: "Local Users and Groups",
+        embeddable: true,
     },
     HostedAppSpec {
         node_id: "devmgmt",
@@ -235,6 +238,7 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "run.py",
         args: &[],
         title: "Device Manager",
+        embeddable: true,
     },
     HostedAppSpec {
         node_id: "diskmgmt",
@@ -242,6 +246,7 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "run.py",
         args: &[],
         title: "Disk Management",
+        embeddable: true,
     },
     HostedAppSpec {
         node_id: "services",
@@ -249,6 +254,15 @@ pub const HOSTED_APPS: &[HostedAppSpec] = &[
         run_file: "run.py",
         args: &[],
         title: "Services",
+        embeddable: true,
+    },
+    HostedAppSpec {
+        node_id: "msinfo",
+        app: "nfua-msinfo",
+        run_file: "run.py",
+        args: &[],
+        title: "System Information",
+        embeddable: false,
     },
 ];
 
@@ -275,7 +289,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("diskmgmt", "diskmgmt"),
     ("disks", "diskmgmt"),
     ("services", "services"),
-    ("wmimgmt", "wmimgmt"),
+    ("msinfo", "msinfo"),
+    ("msinfo32", "msinfo"),
+    ("sysinfo", "msinfo"),
+    // Legacy `wmimgmt.msc` now opens the live System Information snap-in.
+    ("wmimgmt", "msinfo"),
 ];
 
 pub fn env_var(suffix: &str) -> Option<String> {
@@ -453,13 +471,17 @@ pub fn app_info(node_id: &str) -> Option<AppInfo> {
     let launcher = find_command(spec.app);
     // Prefer native Rust `nfua-*` binary on PATH over legacy Python `run.py`!
     // Only use `run.py` when `$NFUA_COMPMGMT_APPS` is explicitly set (test fixtures) or no native launcher exists.
-    // All 6 native Rust snap-ins support `--embed-into`.
+    // Native snap-ins flagged `embeddable` support `--embed-into`; the rest open their own window.
     let prefer_native = launcher.is_some() && env_var("APPS").is_none();
     let state = if prefer_native {
-        "embed"
+        if spec.embeddable {
+            "embed"
+        } else {
+            "window"
+        }
     } else if !run_path.is_file() {
         "missing"
-    } else if has_hook(&folder) {
+    } else if spec.embeddable && has_hook(&folder) {
         "embed"
     } else {
         "window"
@@ -467,12 +489,6 @@ pub fn app_info(node_id: &str) -> Option<AppInfo> {
 
     let mut command = if prefer_native {
         let mut c = vec![launcher.as_ref().unwrap().to_string_lossy().into_owned()];
-        for &a in spec.args {
-            c.push(a.to_string());
-        }
-        c
-    } else if run_path.is_file() {
-        let mut c = vec![python_bin(), run_path.to_string_lossy().into_owned()];
         for &a in spec.args {
             c.push(a.to_string());
         }
@@ -520,7 +536,6 @@ pub fn node_state(node_id: &str) -> &'static str {
     };
     match n.kind {
         NodeKind::Hosted => app_info(node_id).map(|i| i.state).unwrap_or("missing"),
-        NodeKind::Absent => "absent",
         NodeKind::Shares => {
             if sharing_installed() {
                 "builtin"
@@ -541,7 +556,7 @@ pub fn node_state(node_id: &str) -> &'static str {
 }
 
 pub fn is_node_greyed(node_id: &str) -> bool {
-    matches!(node_state(node_id), "absent" | "not_installed" | "missing")
+    matches!(node_state(node_id), "not_installed" | "missing")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -603,7 +618,6 @@ pub fn format_listing_text() -> String {
                 "missing" => "greyed: not found",
                 other => other,
             },
-            "absent" => "greyed: not available on this PC",
             "users" if r.state == "embed" => "shown inside (User Accounts)",
             "shares" => {
                 if r.state == "builtin" {
@@ -624,7 +638,7 @@ pub fn format_listing_text() -> String {
 }
 
 /// Environment for a hosted child snap-in: preserves ALL automation/agent safety gate
-/// variables (`CLAUDE*`, `ANTIGRAVITY_*`, `NFUA_AUTOMATION*`), strips activation/systemd noise,
+/// variables (agent-session env, `NFUA_AUTOMATION*`), strips activation/systemd noise,
 /// and marks `NFUA_COMPMGMT_HOSTED=1`.
 pub fn hosted_env() -> HashMap<String, String> {
     let mut env_map: HashMap<String, String> = env::vars().collect();

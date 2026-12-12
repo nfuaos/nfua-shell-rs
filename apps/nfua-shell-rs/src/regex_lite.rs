@@ -213,7 +213,7 @@ fn char_eq(a: char, b: char, ignore_case: bool) -> bool {
     if a == b {
         true
     } else if ignore_case {
-        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        a.eq_ignore_ascii_case(&b)
     } else {
         false
     }

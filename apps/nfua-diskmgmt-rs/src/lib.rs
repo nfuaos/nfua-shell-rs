@@ -9,7 +9,7 @@
 //! - Fast native block-device inspection (`/sys/block` + `/run/udev/data` + `/proc/self/mountinfo`
 //!   + `statvfs` with `lsblk -J` fallback and stand-in env overrides)
 //! - Exact 3-tier safety rules (Tier A refused, Tier B red warning + typed confirmation,
-//!   Tier C normal warning) + strict `CLAUDE*`/`ANTIGRAVITY*` read-only gate
+//!   Tier C normal warning) + strict agent-session read-only gate (see `agent_gate`)
 //! - Exact CLI & Unix socket IPC contract + `--embed-into XID` Computer Management embedding.
 
 mod actions;
@@ -26,7 +26,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -39,6 +39,7 @@ use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
 use nfua_common_rs::paths;
@@ -912,11 +913,13 @@ enum DragMode {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     let argv0 = env::args().next().unwrap_or_default();
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -1072,7 +1075,8 @@ fn __nfua_orig_main() {
     std::process::exit(run_gui(opts, &sock, &keys));
 }
 
-fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
+fn run_gui(opts: LaunchOpts, sock: &Path, keys: &KeyTable) -> i32 {
+    i18n::reload_active_locale();
     let (conn, screen_num) = match x11rb::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -1207,7 +1211,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
         }
     };
 
-    window_geom::set_window_title(&conn, zwin.window, TITLE);
+    window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
 
     if let Some(slot_xid) = opts.embed_into {
@@ -1487,10 +1491,10 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                     println!("R {}", serde_json::to_string(&Value::Object(st)).unwrap_or_else(|_| "{}".into()));
                 } else if cmd.starts_with("@MENUS") {
                     let menus = json!([
-                        {"title": "&File"},
-                        {"title": "&Action"},
-                        {"title": "&View"},
-                        {"title": "&Help"}
+                        {"title": i18n::tr("&File")},
+                        {"title": i18n::tr("&Action")},
+                        {"title": i18n::tr("&View")},
+                        {"title": i18n::tr("&Help")}
                     ]);
                     println!("MENUS {menus}");
                 } else if cmd == "QUIT" {
@@ -1512,7 +1516,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                 if let Some(rep) = cli::serve_hook(
                     line,
                     keys,
-                    || Map::new(),
+                    Map::new,
                     |_key, _val| Ok(()),
                     || build_running_status(&lay, &ui, scans, painted, &theme_snap, &last_action_json),
                 ) {
@@ -1548,7 +1552,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
             if let Ok(new_lay) = Layout::scan(&src, true) {
                 lay = new_lay;
                 scans += 1;
-                ui.status_msg = "Refreshed.".into();
+                ui.status_msg = i18n::tr("Refreshed").into();
                 status_clear_at = Some(Instant::now() + Duration::from_millis(600));
                 need_repaint = true;
             }
@@ -1705,49 +1709,8 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                                         need_repaint = true;
                                     }
                                 } else {
-                                    let cmd = match tid {
-                                        ToolId::Open => "open",
-                                        ToolId::Resize => "act:resize",
-                                        ToolId::ChangeLetter => "act:paths",
-                                        ToolId::MountToggle => {
-                                            let is_mounted = ui
-                                                .selected
-                                                .as_deref()
-                                                .and_then(|id| lay.volume(id))
-                                                .map(|v| v.mounted())
-                                                .unwrap_or(false);
-                                            if is_mounted {
-                                                "act:unmount"
-                                            } else {
-                                                "act:mount"
-                                            }
-                                        }
-                                        ToolId::AutoMount => "act:automount",
-                                        ToolId::Format => "act:format",
-                                        ToolId::NewVolume => "act:new",
-                                        ToolId::Properties => "properties",
-                                        ToolId::WriteIso => "write_image_menu",
-                                        ToolId::Refresh => "refresh",
-                                    };
-                                    dispatch_menu_command(
-                                        &conn,
-                                        screen_num,
-                                        zwin.window,
-                                        depth,
-                                        &mut surf,
-                                        &mut text,
-                                        &mut lay,
-                                        &mut ui,
-                                        cmd,
-                                        scale,
-                                        &pal,
-                                        &mut hits,
-                                        &mut scans,
-                                        &src,
-                                        &mut status_clear_at,
-                                        &mut last_action_json,
-                                        &mut quit_requested,
-                                    );
+                                    // Arm on press; dispatch toolbar command only on matching ButtonRelease.
+                                    ui.pressed_tool = Some(tid);
                                     need_repaint = true;
                                 }
                             }
@@ -1967,6 +1930,58 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                     }
                 }
                 Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    if let Some(armed) = ui.pressed_tool.take() {
+                        let rx = b.event_x as i32;
+                        let ry = b.event_y as i32;
+                        if hits.hit_test(rx, ry) == HitTarget::ToolButton(armed)
+                            && hits.tool_hit(armed).is_some_and(|t| t.enabled)
+                        {
+                            let cmd = match armed {
+                                ToolId::Open => "open",
+                                ToolId::Resize => "act:resize",
+                                ToolId::ChangeLetter => "act:paths",
+                                ToolId::MountToggle => {
+                                    let is_mounted = ui
+                                        .selected
+                                        .as_deref()
+                                        .and_then(|id| lay.volume(id))
+                                        .map(|v| v.mounted())
+                                        .unwrap_or(false);
+                                    if is_mounted {
+                                        "act:unmount"
+                                    } else {
+                                        "act:mount"
+                                    }
+                                }
+                                ToolId::AutoMount => "act:automount",
+                                ToolId::Format => "act:format",
+                                ToolId::NewVolume => "act:new",
+                                ToolId::Properties => "properties",
+                                ToolId::WriteIso => "write_image_menu",
+                                ToolId::Refresh => "refresh",
+                            };
+                            dispatch_menu_command(
+                                &conn,
+                                screen_num,
+                                zwin.window,
+                                depth,
+                                &mut surf,
+                                &mut text,
+                                &mut lay,
+                                &mut ui,
+                                cmd,
+                                scale,
+                                &pal,
+                                &mut hits,
+                                &mut scans,
+                                &src,
+                                &mut status_clear_at,
+                                &mut last_action_json,
+                                &mut quit_requested,
+                            );
+                        }
+                        need_repaint = true;
+                    }
                     if drag != DragMode::None {
                         drag = DragMode::None;
                         if ui.dragging_splitter {
@@ -1988,7 +2003,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                         if let Ok(new_lay) = Layout::scan(&src, true) {
                             lay = new_lay;
                             scans += 1;
-                            ui.status_msg = "Refreshed.".into();
+                            ui.status_msg = i18n::tr("Refreshed").into();
                             status_clear_at = Some(Instant::now() + Duration::from_millis(450));
                             need_repaint = true;
                         }
@@ -2057,7 +2072,7 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                             if let Some(summary) = item_clipboard_summary(&lay, sel) {
                                 if let Some(ref mut cl) = clip {
                                     cl.set_text(&conn, zwin.window, summary);
-                                    ui.status_msg = "Copied selection summary to clipboard.".into();
+                                    ui.status_msg = i18n::tr("Copied selection summary to clipboard.").into();
                                     status_clear_at = Some(Instant::now() + Duration::from_secs(2));
                                     need_repaint = true;
                                 }
@@ -2065,11 +2080,11 @@ fn run_gui(opts: LaunchOpts, sock: &PathBuf, keys: &KeyTable) -> i32 {
                         }
                     } else if ctrl && (ks == b'q' as u32 || ks == b'Q' as u32) {
                         quit_requested = true;
-                    } else if matches!(ks, XK_UP | XK_DOWN | XK_LEFT | XK_RIGHT | XK_HOME | XK_END) {
-                        if handle_arrow_nav(&lay, &mut ui, &hits, ks) {
-                            ui.last_revealed = None;
-                            need_repaint = true;
-                        }
+                    } else if matches!(ks, XK_UP | XK_DOWN | XK_LEFT | XK_RIGHT | XK_HOME | XK_END)
+                        && handle_arrow_nav(&lay, &mut ui, &hits, ks)
+                    {
+                        ui.last_revealed = None;
+                        need_repaint = true;
                     }
                 }
                 _ => {}
@@ -2464,8 +2479,8 @@ fn item_clipboard_summary(lay: &Layout, id: &str) -> Option<String> {
 fn build_context_menu_items(lay: &Layout, sel: Option<&str>) -> Vec<MenuItem> {
     let Some(item) = sel.and_then(|id| lay.item(id)) else {
         return vec![
-            MenuItem::action("refresh", "Refresh"),
-            MenuItem::action("rescan", "Rescan Disks"),
+            MenuItem::action("refresh", i18n::tr("Refresh")),
+            MenuItem::action("rescan", i18n::tr("Rescan Disks")),
         ];
     };
 
@@ -2483,18 +2498,18 @@ fn build_context_menu_items(lay: &Layout, sel: Option<&str>) -> Vec<MenuItem> {
     match item {
         ItemRef::Volume(v) => {
             let mut items = vec![
-                MenuItem::action("open", "Open").with_enabled(v.mounted()),
-                MenuItem::action("explore", "Explore").with_enabled(v.mounted()),
+                MenuItem::action("open", i18n::tr("Open")).with_enabled(v.mounted()),
+                MenuItem::action("explore", i18n::tr("Explore")).with_enabled(v.mounted()),
                 MenuItem::Separator,
-                act_item("act:mount", "Mount", "mount"),
-                act_item("act:unmount", "Unmount", "unmount"),
+                act_item("act:mount", i18n::tr("Mount"), "mount"),
+                act_item("act:unmount", i18n::tr("Unmount"), "unmount"),
             ];
             let auto_st = ntfs_fstab::automount_status(v, false);
             let fstab_entries = ntfs_fstab::read_fstab_mounts();
             let auto_checked = auto_st.enabled
                 || ntfs_fstab::find_volume_fstab_entry(v, &fstab_entries).is_some();
             items.push(
-                MenuItem::action("act:automount", "Auto-mount at boot (for games & apps)")
+                MenuItem::action("act:automount", i18n::tr("Auto-mount at boot (for games & apps)"))
                     .with_mark(if auto_checked {
                         MenuMark::Check
                     } else {
@@ -2503,76 +2518,76 @@ fn build_context_menu_items(lay: &Layout, sel: Option<&str>) -> Vec<MenuItem> {
                     .with_enabled(auto_st.eligible),
             );
             if matches!(v.fstype.as_str(), "ntfs" | "ntfs3") {
-                items.push(act_item("act:repair", "Check and Repair...", "repair"));
+                items.push(act_item("act:repair", i18n::tr("Check and Repair..."), "repair"));
             }
             let can_resize = available(lay, &item, "shrink").is_none()
                 || available(lay, &item, "extend").is_none();
             items.extend([
                 MenuItem::Separator,
-                act_item("act:active", "Mark Partition as Active", "active"),
-                act_item("act:paths", "Change Drive Letter and Paths...", "paths"),
-                act_item("act:format", "Format...", "format"),
+                act_item("act:active", i18n::tr("Mark Partition as Active"), "active"),
+                act_item("act:paths", i18n::tr("Change Drive Letter and Paths..."), "paths"),
+                act_item("act:format", i18n::tr("Format..."), "format"),
                 MenuItem::Separator,
-                MenuItem::action("act:resize", "Resize Volume...").with_enabled(can_resize),
-                act_item("act:extend", "Extend Volume...", "extend"),
-                act_item("act:shrink", "Shrink Volume...", "shrink"),
-                MenuItem::action("na:mirror", "Add Mirror...").with_enabled(false),
-                act_item("act:delete", "Delete Volume...", "delete"),
+                MenuItem::action("act:resize", i18n::tr("Resize Volume...")).with_enabled(can_resize),
+                act_item("act:extend", i18n::tr("Extend Volume..."), "extend"),
+                act_item("act:shrink", i18n::tr("Shrink Volume..."), "shrink"),
+                MenuItem::action("na:mirror", i18n::tr("Add Mirror...")).with_enabled(false),
+                act_item("act:delete", i18n::tr("Delete Volume..."), "delete"),
                 MenuItem::Separator,
-                MenuItem::action("properties", "Properties"),
+                MenuItem::action("properties", i18n::tr("Properties")),
                 MenuItem::Separator,
-                MenuItem::action("help", "Help"),
+                MenuItem::action("help", i18n::tr("Help")),
             ]);
             items
         }
         ItemRef::Gap(_, _) => vec![
-            act_item("act:new", "New Simple Volume...", "new"),
-            MenuItem::action("na:spanned", "New Spanned Volume...").with_enabled(false),
-            MenuItem::action("na:striped", "New Striped Volume...").with_enabled(false),
-            MenuItem::action("na:mirrored", "New Mirrored Volume...").with_enabled(false),
-            MenuItem::action("na:raid5", "New RAID-5 Volume...").with_enabled(false),
+            act_item("act:new", i18n::tr("New Simple Volume..."), "new"),
+            MenuItem::action("na:spanned", i18n::tr("New Spanned Volume...")).with_enabled(false),
+            MenuItem::action("na:striped", i18n::tr("New Striped Volume...")).with_enabled(false),
+            MenuItem::action("na:mirrored", i18n::tr("New Mirrored Volume...")).with_enabled(false),
+            MenuItem::action("na:raid5", i18n::tr("New RAID-5 Volume...")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("properties", "Properties").with_enabled(false),
+            MenuItem::action("properties", i18n::tr("Properties")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("help", "Help"),
+            MenuItem::action("help", i18n::tr("Help")),
         ],
         ItemRef::Disk(d) => {
             let mut items = Vec::new();
             if !d.is_rom {
                 if d.pttype.is_empty() && d.volume_ids.is_empty() {
-                    items.push(act_item("act:initialize", "Initialize Disk", "initialize"));
+                    items.push(act_item("act:initialize", i18n::tr("Initialize Disk"), "initialize"));
                 }
                 items.extend([
-                    MenuItem::action("na:spanned", "New Spanned Volume...").with_enabled(false),
-                    MenuItem::action("na:striped", "New Striped Volume...").with_enabled(false),
-                    MenuItem::action("na:mirrored", "New Mirrored Volume...").with_enabled(false),
-                    MenuItem::action("na:raid5", "New RAID-5 Volume...").with_enabled(false),
+                    MenuItem::action("na:spanned", i18n::tr("New Spanned Volume...")).with_enabled(false),
+                    MenuItem::action("na:striped", i18n::tr("New Striped Volume...")).with_enabled(false),
+                    MenuItem::action("na:mirrored", i18n::tr("New Mirrored Volume...")).with_enabled(false),
+                    MenuItem::action("na:raid5", i18n::tr("New RAID-5 Volume...")).with_enabled(false),
                     MenuItem::Separator,
-                    MenuItem::action("na:dynamic", "Convert to Dynamic Disk...").with_enabled(false),
+                    MenuItem::action("na:dynamic", i18n::tr("Convert to Dynamic Disk...")).with_enabled(false),
                     act_item(
                         "act:convert",
                         if d.style() == "GPT" {
-                            "Convert to MBR Disk"
+                            i18n::tr("Convert to MBR Disk")
                         } else {
-                            "Convert to GPT Disk"
+                            i18n::tr("Convert to GPT Disk")
                         },
                         "convert",
                     ),
                     MenuItem::Separator,
-                    act_item("act:wipe", "Clean and Format...", "wipe"),
-                    act_item("act:offline", "Offline", "offline"),
+                    act_item("act:wipe", i18n::tr("Clean and Format..."), "wipe"),
+                    act_item("act:offline", i18n::tr("Offline"), "offline"),
                     MenuItem::Separator,
-                    MenuItem::action("write_image", "Write Image to Drive...")
+                    MenuItem::action("write_image", i18n::tr("Write Image to Drive..."))
                         .with_enabled(usbwriter::target_why(lay, d).is_none()),
                 ]);
             } else {
-                items.push(MenuItem::action("na:eject", "Eject").with_enabled(false));
+                items.push(MenuItem::action("na:eject", i18n::tr("Eject")).with_enabled(false));
             }
             items.extend([
                 MenuItem::Separator,
-                MenuItem::action("properties", "Properties"),
+                MenuItem::action("properties", i18n::tr("Properties")),
                 MenuItem::Separator,
-                MenuItem::action("help", "Help"),
+                MenuItem::action("help", i18n::tr("Help")),
             ]);
             items
         }
@@ -2582,23 +2597,23 @@ fn build_context_menu_items(lay: &Layout, sel: Option<&str>) -> Vec<MenuItem> {
 fn build_menubar_items(lay: &Layout, ui: &UiState, menu_idx: usize) -> Vec<MenuItem> {
     match menu_idx {
         0 => vec![
-            MenuItem::action("na:options", "Options...").with_enabled(false),
+            MenuItem::action("na:options", i18n::tr("Options...")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("quit", "Exit").with_shortcut("Alt+F4"),
+            MenuItem::action("quit", i18n::tr("Exit")).with_shortcut("Alt+F4"),
         ],
         1 => vec![
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
-            MenuItem::action("rescan", "Rescan Disks"),
+            MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
+            MenuItem::action("rescan", i18n::tr("Rescan Disks")),
             MenuItem::Separator,
-            MenuItem::action("ntfs_driver", "NTFS Driver..."),
-            MenuItem::action("write_image_menu", "Write Image to USB..."),
+            MenuItem::action("ntfs_driver", i18n::tr("NTFS Driver...")),
+            MenuItem::action("write_image_menu", i18n::tr("Write Image to USB...")),
             MenuItem::Separator,
-            MenuItem::action("na:vhd_create", "Create VHD").with_enabled(false),
-            MenuItem::action("na:vhd_attach", "Attach VHD").with_enabled(false),
+            MenuItem::action("na:vhd_create", i18n::tr("Create VHD")).with_enabled(false),
+            MenuItem::action("na:vhd_attach", i18n::tr("Attach VHD")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::submenu("All Tasks", build_context_menu_items(lay, ui.selected.as_deref())),
+            MenuItem::submenu(i18n::tr("All Tasks"), build_context_menu_items(lay, ui.selected.as_deref())),
             MenuItem::Separator,
-            MenuItem::action("help", "Help").with_shortcut("F1"),
+            MenuItem::action("help", i18n::tr("Help")).with_shortcut("F1"),
         ],
         2 => {
             let radio = |cur: PaneView, target: PaneView| {
@@ -2610,39 +2625,39 @@ fn build_menubar_items(lay: &Layout, ui: &UiState, menu_idx: usize) -> Vec<MenuI
             };
             vec![
                 MenuItem::submenu(
-                    "Top",
+                    i18n::tr("Top"),
                     vec![
-                        MenuItem::action("view:top:disks", "Disk List")
+                        MenuItem::action("view:top:disks", i18n::tr("Disk List"))
                             .with_mark(radio(ui.top_view, PaneView::Disks)),
-                        MenuItem::action("view:top:volumes", "Volume List")
+                        MenuItem::action("view:top:volumes", i18n::tr("Volume List"))
                             .with_mark(radio(ui.top_view, PaneView::Volumes)),
-                        MenuItem::action("view:top:graph", "Graphical View")
+                        MenuItem::action("view:top:graph", i18n::tr("Graphical View"))
                             .with_mark(radio(ui.top_view, PaneView::Graph)),
                     ],
                 ),
                 MenuItem::submenu(
-                    "Bottom",
+                    i18n::tr("Bottom"),
                     vec![
-                        MenuItem::action("view:bottom:disks", "Disk List")
+                        MenuItem::action("view:bottom:disks", i18n::tr("Disk List"))
                             .with_mark(radio(ui.bottom_view, PaneView::Disks)),
-                        MenuItem::action("view:bottom:volumes", "Volume List")
+                        MenuItem::action("view:bottom:volumes", i18n::tr("Volume List"))
                             .with_mark(radio(ui.bottom_view, PaneView::Volumes)),
-                        MenuItem::action("view:bottom:graph", "Graphical View")
+                        MenuItem::action("view:bottom:graph", i18n::tr("Graphical View"))
                             .with_mark(radio(ui.bottom_view, PaneView::Graph)),
-                        MenuItem::action("view:bottom:hidden", "Hidden")
+                        MenuItem::action("view:bottom:hidden", i18n::tr("Hidden"))
                             .with_mark(radio(ui.bottom_view, PaneView::Hidden)),
                     ],
                 ),
                 MenuItem::Separator,
-                MenuItem::action("na:settings", "Settings...").with_enabled(false),
+                MenuItem::action("na:settings", i18n::tr("Settings...")).with_enabled(false),
                 MenuItem::Separator,
-                MenuItem::action("na:customize", "Customize...").with_enabled(false),
+                MenuItem::action("na:customize", i18n::tr("Customize...")).with_enabled(false),
             ]
         }
         _ => vec![
-            MenuItem::action("na:topics", "Help Topics").with_enabled(false),
+            MenuItem::action("na:topics", i18n::tr("Help Topics")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("help", "About Disk Management").with_shortcut("F1"),
+            MenuItem::action("help", i18n::tr("About Disk Management")).with_shortcut("F1"),
         ],
     }
 }
@@ -2840,9 +2855,9 @@ fn dispatch_menu_command(
                 *lay = new_lay;
                 *scans += 1;
                 ui.status_msg = if cmd == "rescan" {
-                    "Rescanned disks.".into()
+                    i18n::tr("Rescanned disks.").into()
                 } else {
-                    "Refreshed.".into()
+                    i18n::tr("Refreshed").into()
                 };
                 *status_clear_at = Some(Instant::now() + Duration::from_millis(600));
             }
@@ -2892,7 +2907,7 @@ fn dispatch_menu_command(
                             "ok": true,
                             "message": msg,
                         });
-                        ui.status_msg = msg.clone();
+                        ui.status_msg = i18n::tr_dyn(&msg).into_owned();
                         *status_clear_at = Some(Instant::now() + Duration::from_secs(5));
                         show_message_modal(
                             conn,
@@ -2956,7 +2971,7 @@ fn dispatch_menu_command(
                                 "ok": true,
                                 "message": msg,
                             });
-                            ui.status_msg = msg;
+                            ui.status_msg = i18n::tr_dyn(&msg).into_owned();
                             *status_clear_at = Some(Instant::now() + Duration::from_secs(5));
                             if let Ok(new_lay) = Layout::scan(src, true) {
                                 *lay = new_lay;
@@ -2965,10 +2980,11 @@ fn dispatch_menu_command(
                         }
                         Err(err) => {
                             let preview = ntfs_fstab::automount_dry_run_preview(&vol, target_enabled);
+                            let err_disp = i18n::tr_dyn(&err);
                             let detail = if ntfs_fstab::helper_mutation_gate().is_some() {
-                                format!("{err}\n\n{preview}")
+                                format!("{err_disp}\n\n{preview}")
                             } else {
-                                err.clone()
+                                err_disp.into_owned()
                             };
                             log_change("refused", "automount", &vol.path, vol.tier().as_str(), &err);
                             *last_action = json!({
@@ -3056,7 +3072,7 @@ fn dispatch_menu_command(
                 if let Some((ok, msg)) = res {
                     *last_action = json!({ "action": action, "volume": sel, "ok": ok, "message": msg });
                     if ok {
-                        ui.status_msg = msg;
+                        ui.status_msg = i18n::tr_dyn(&msg).into_owned();
                         *status_clear_at = Some(Instant::now() + Duration::from_secs(4));
                         if let Ok(new_lay) = Layout::scan(src, true) {
                             *lay = new_lay;
@@ -3524,12 +3540,17 @@ fn execute_planned_action_ui(
     match execute_plan(&plan) {
         Ok(msg) => Some((true, msg)),
         Err(err) => {
+            let err_title = if i18n::current_locale() == "en" {
+                format!("{} failed", plan.title)
+            } else {
+                format!("{} — {}", i18n::tr_dyn(&plan.title), i18n::tr("Failed"))
+            };
             show_message_modal(
                 conn,
                 screen_num,
                 win,
                 text,
-                &format!("{} failed", plan.title),
+                &err_title,
                 &err,
                 None,
                 true,
@@ -3567,10 +3588,16 @@ fn launch_usbwriter_process(device: Option<&str>) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let ro_val = env::var("NFUA_DISKMGMT_READONLY")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0");
     for (k, _) in env::vars() {
         if k.starts_with("NFUA_DISKMGMT_") {
             cmd.env_remove(&k);
         }
+    }
+    if let Some(ro) = ro_val {
+        cmd.env("NFUA_DISKMGMT_READONLY", ro);
     }
     let _ = paths::spawn_reaped(&mut cmd);
 }
@@ -3611,6 +3638,8 @@ mod tests {
             root_prefix: String::new(),
             restart_script: PathBuf::new(),
             proc_dir: PathBuf::from("/proc"),
+            efivars_dir: PathBuf::from("/nonexistent"),
+            fstab_path: PathBuf::from("/nonexistent"),
             user: "testuser".into(),
         }
     }
@@ -3654,7 +3683,7 @@ mod tests {
                 "children": [
                     {
                         "name": "sda1", "kname": "sda1", "path": "/dev/sda1", "type": "part",
-                        "size": 1 * GIB, "fstype": "vfat", "label": "EFI_CLONE", "uuid": "EFI-2",
+                        "size": GIB, "fstype": "vfat", "label": "EFI_CLONE", "uuid": "EFI-2",
                         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "parttypename": "EFI System",
                         "mountpoints": [], "start": 2048, "log-sec": 512
                     },
@@ -4188,7 +4217,7 @@ mod tests {
         let nodes = vec![
             json!({
                 "name": "sdm", "kname": "sdm", "path": "/dev/sdm", "type": "disk",
-                "size": 1 * MIB, "pttype": "dos", "ptuuid": "pt-tiny",
+                "size": MIB, "pttype": "dos", "ptuuid": "pt-tiny",
                 "model": "Tiny Card", "serial": "SER-TINY",
                 "tran": "mmc", "rota": false, "rm": true, "ro": false, "log-sec": 512,
                 "children": []
@@ -4567,5 +4596,170 @@ mod tests {
         // The write end outlives the WakePipe while a thread still holds a Waker.
         drop(wp);
         w.wake();
+    }
+
+    #[test]
+    fn test_luks2_root_btrfs_uuid_lvm_and_4k_gap_protection() {
+        let mut src = mock_source();
+        let tmp = std::env::temp_dir().join(format!("nfua-dm-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Fake efivars LoaderDevicePartUUID matching nvme1n1p1
+        let efi_dir = tmp.join("efivars");
+        fs::create_dir_all(&efi_dir).unwrap();
+        let guid = "deadbeef-1111-2222-3333-444455556666";
+        let mut efi_bytes = vec![7, 0, 0, 0];
+        for cu in guid.encode_utf16() {
+            efi_bytes.extend_from_slice(&cu.to_le_bytes());
+        }
+        efi_bytes.extend_from_slice(&[0, 0]);
+        fs::write(
+            efi_dir.join("LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"),
+            efi_bytes,
+        )
+        .unwrap();
+        src.efivars_dir = efi_dir;
+
+        let nodes = vec![
+            // Disk 0: LUKS2 holding root "/" + LUKS2 swap + unmounted booted ESP
+            json!({
+                "name": "nvme1n1", "kname": "nvme1n1", "path": "/dev/nvme1n1", "type": "disk",
+                "size": 1000 * GIB, "pttype": "gpt", "ptuuid": "pt-luks", "serial": "SER-LUKS",
+                "tran": "nvme", "log-sec": 512, "diskseq": 7,
+                "children": [
+                    {
+                        "name": "nvme1n1p1", "kname": "nvme1n1p1", "path": "/dev/nvme1n1p1", "type": "part",
+                        "size": 512 * MIB, "fstype": "vfat", "parttype": crate::model::EFI_TYPE,
+                        "partuuid": guid, "mountpoints": [], "start": 2048, "log-sec": 512
+                    },
+                    {
+                        "name": "nvme1n1p2", "kname": "nvme1n1p2", "path": "/dev/nvme1n1p2", "type": "part",
+                        "size": 900 * GIB, "fstype": "crypto_LUKS", "uuid": "LUKS-1",
+                        "mountpoints": [], "start": 1050624, "log-sec": 512,
+                        "children": [{
+                            "name": "cryptroot", "kname": "dm-0", "path": "/dev/mapper/cryptroot", "type": "crypt",
+                            "fstype": "ext4", "mountpoints": ["/"]
+                        }]
+                    }
+                ]
+            }),
+            // Disk 1 & Disk 2: multi-device Btrfs root (mounted only on sdy1, sdz1 shares UUID)
+            json!({
+                "name": "sdy", "kname": "sdy", "path": "/dev/sdy", "type": "disk",
+                "size": 200 * GIB, "pttype": "gpt", "ptuuid": "pt-b1", "serial": "SER-B1",
+                "tran": "sata", "log-sec": 512,
+                "children": [{
+                    "name": "sdy1", "kname": "sdy1", "path": "/dev/sdy1", "type": "part",
+                    "size": 100 * GIB, "fstype": "btrfs", "uuid": "BTRFS-SHARED-1",
+                    "mountpoints": ["/home"], "start": 2048, "log-sec": 512
+                }]
+            }),
+            json!({
+                "name": "sdz", "kname": "sdz", "path": "/dev/sdz", "type": "disk",
+                "size": 200 * GIB, "pttype": "gpt", "ptuuid": "pt-b2", "serial": "SER-B2",
+                "tran": "sata", "log-sec": 512,
+                "children": [{
+                    "name": "sdz1", "kname": "sdz1", "path": "/dev/sdz1", "type": "part",
+                    "size": 100 * GIB, "fstype": "btrfs", "uuid": "BTRFS-SHARED-1",
+                    "mountpoints": [], "start": 2048, "log-sec": 512
+                }]
+            }),
+            // Disk 3: LVM2_member must make disk refuse Convert & Offline
+            json!({
+                "name": "sdx", "kname": "sdx", "path": "/dev/sdx", "type": "disk",
+                "size": 200 * GIB, "pttype": "gpt", "ptuuid": "pt-lvm", "serial": "SER-LVM",
+                "tran": "usb", "rm": true, "log-sec": 512,
+                "children": [{
+                    "name": "sdx1", "kname": "sdx1", "path": "/dev/sdx1", "type": "part",
+                    "size": 100 * GIB, "fstype": "LVM2_member", "mountpoints": [], "start": 2048, "log-sec": 512
+                }]
+            }),
+            // Disk 4: 4K logical sector disk (start=2048 in 512B units = 1 MiB, NOT 8 MiB!)
+            json!({
+                "name": "sdw", "kname": "sdw", "path": "/dev/sdw", "type": "disk",
+                "size": 20 * GIB, "pttype": "gpt", "ptuuid": "pt-4k", "serial": "SER-4K",
+                "tran": "sata", "log-sec": 4096,
+                "children": [{
+                    "name": "sdw1", "kname": "sdw1", "path": "/dev/sdw1", "type": "part",
+                    "size": 10 * GIB, "fstype": "ext4", "label": "4KDATA", "uuid": "U-4K",
+                    "mountpoints": [], "start": 2048, "log-sec": 4096
+                }]
+            }),
+        ];
+
+        let lay = Layout::from_nodes(
+            nodes,
+            Vec::new(),
+            HashMap::new(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            String::new(),
+            HashMap::new(),
+            false,
+            &src,
+        )
+        .unwrap();
+
+        // 1. LUKS2 root partition AND disk AND booted ESP are ALL Tier A refused!
+        let luks_p = lay.volume("nvme1n1p2").unwrap();
+        assert_eq!(luks_p.tier(), SafetyTier::A);
+        for act in ["format", "delete"] {
+            assert!(make_plan(&lay, act, "nvme1n1p2", &HashMap::new()).is_err());
+        }
+        assert_eq!(lay.disk("nvme1n1").unwrap().tier(), SafetyTier::A);
+        for act in ["convert", "wipe", "offline"] {
+            assert!(make_plan(&lay, act, "nvme1n1", &HashMap::new()).is_err());
+        }
+        assert_eq!(lay.volume("nvme1n1p1").unwrap().tier(), SafetyTier::A);
+        assert!(make_plan(&lay, "delete", "nvme1n1p1", &HashMap::new()).is_err());
+
+        // 2. Multi-device Btrfs sibling inherits /home mount -> Tier A
+        assert_eq!(lay.volume("sdz1").unwrap().tier(), SafetyTier::A);
+        assert!(make_plan(&lay, "format", "sdz1", &HashMap::new()).is_err());
+
+        // 3. LVM member propagates d.refuse -> Convert & Offline refused
+        assert_eq!(lay.disk("sdx").unwrap().tier(), SafetyTier::A);
+        assert!(make_plan(&lay, "convert", "sdx", &HashMap::new()).is_err());
+        assert!(make_plan(&lay, "offline", "sdx", &HashMap::new()).is_err());
+
+        // 4. 4Kn gap math in bytes: start=2048*512 = 1 MiB -> NO bogus 7 MiB leading gap, trailing gap starts at 1 MiB + 10 GiB!
+        let sdw = lay.disk("sdw").unwrap();
+        let gaps: Vec<_> = sdw
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                crate::model::Segment::Gap(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].start, MIB + 10 * GIB);
+        let plan_new = make_plan(&lay, "new", &gaps[0].id, &HashMap::new()).unwrap();
+        if let crate::actions::PlanStepKind::UdisksCreateAndFormat { offset, .. } = plan_new.steps[0].kind {
+            assert_eq!(offset, MIB + 10 * GIB);
+        } else {
+            panic!("expected CreatePartitionAndFormat");
+        }
+
+        // 5. Revalidation rejects target if disk serial changed (device swap)
+        let mut lay_swapped = lay.clone();
+        if let Some(d) = lay_swapped.disks.iter_mut().find(|d| d.id == "sdw") {
+            d.serial = "DIFFERENT-SERIAL".into();
+        }
+        assert!(actions::revalidate_plan(&plan_new, &lay_swapped).is_err());
+        assert!(actions::revalidate_plan(&plan_new, &lay).is_ok());
+
+        // 6. Stand-in bus check rejects symlink to real system bus socket (if present)
+        if Path::new("/run/dbus/system_bus_socket").exists() {
+            let evil_sock = tmp.join("evil_bus.sock");
+            std::os::unix::fs::symlink("/run/dbus/system_bus_socket", &evil_sock).unwrap();
+            let addr = format!("unix:path={}", evil_sock.display());
+            assert!(actions::verify_standin_bus_socket(&addr, "test").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -208,8 +208,13 @@ pub fn elf_info(path: &Path) -> Result<ElfInfo, String> {
     };
     let offset = shoff.saturating_add(shentsize.saturating_mul(shnum));
     let mut update_info = String::new();
-    if offset > 0 && offset < size && matches!(shentsize, 40 | 64) && shnum > 0 && shnum <= 4096 {
-        if f.seek(SeekFrom::Start(shoff)).is_ok() {
+    if offset > 0
+        && offset < size
+        && matches!(shentsize, 40 | 64)
+        && shnum > 0
+        && shnum <= 4096
+        && f.seek(SeekFrom::Start(shoff)).is_ok()
+    {
             let tbl_len = (shentsize * shnum) as usize;
             let mut table = vec![0u8; tbl_len];
             if f.read_exact(&mut table).is_ok() {
@@ -254,7 +259,6 @@ pub fn elf_info(path: &Path) -> Result<ElfInfo, String> {
                                 }
                             }
                         }
-                    }
                 }
             }
         }
@@ -581,12 +585,7 @@ pub fn inspect(path: &Path) -> AppImageInspect {
         }
     }
     if e.ai_type == Some(2) && e.offset > 0 && e.offset < out.size {
-        let work = std::env::temp_dir().join(format!(
-            "nfua-install-appimage-{}-{}",
-            std::process::id(),
-            deb::new_token()
-        ));
-        if fs::create_dir_all(&work).is_ok() {
+        if let Ok(work) = create_appimage_work_dir(&std::env::temp_dir()) {
             out.temp_work = Some(work.clone());
             if let Some((keys, icon)) = extract_desktop_and_icon(&abs, e.offset, &work) {
                 out.desktop_keys = keys;
@@ -611,6 +610,17 @@ pub fn inspect(path: &Path) -> AppImageInspect {
         .cloned()
         .unwrap_or_default();
     out
+}
+
+fn create_appimage_work_dir(base: &Path) -> std::io::Result<PathBuf> {
+    let work = base.join(format!(
+        "nfua-install-appimage-{}-{}",
+        std::process::id(),
+        deb::new_token()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&work)?;
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
+    Ok(work)
 }
 
 fn load_manifest_map(home_override: Option<&Path>) -> serde_json::Map<String, Value> {
@@ -982,4 +992,20 @@ pub fn remove(app_id: &str, home_override: Option<&Path>) -> Result<InstalledApp
             .unwrap_or("")
             .to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_appimage_work_dir_is_private_0700() {
+        let work = create_appimage_work_dir(&std::env::temp_dir()).expect("create work dir");
+        let meta = fs::symlink_metadata(&work).expect("work dir metadata");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        // Existing path must not be reused
+        assert!(fs::DirBuilder::new().mode(0o700).create(&work).is_err());
+        let _ = fs::remove_dir_all(&work);
+    }
 }

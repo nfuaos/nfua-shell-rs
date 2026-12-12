@@ -255,13 +255,15 @@ pub fn dispatch(
             },
         };
         return distro_mode::main_distro(
-            opt_str(&opts, "--target"),
-            ram,
-            opt_str(&opts, "--locale"),
-            opt_str(&opts, "--timezone"),
-            dry,
-            js,
-            und,
+            distro_mode::DistroOpts {
+                target: opt_str(&opts, "--target"),
+                ram,
+                locale: opt_str(&opts, "--locale"),
+                timezone: opt_str(&opts, "--timezone"),
+                dry,
+                js,
+                do_undo: und,
+            },
             env,
             out,
         );
@@ -347,7 +349,8 @@ pub fn dispatch(
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

@@ -14,9 +14,12 @@
 mod dialogs;
 mod doc;
 mod fonts;
+mod linelayout;
+mod markdown;
 mod menus;
 mod session;
 mod settings;
+mod syntax;
 mod ui;
 mod x11_util;
 
@@ -32,8 +35,10 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuOutcome,
 };
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
@@ -57,16 +62,16 @@ use crate::dialogs::{
     show_about_dialog, show_font_dialog, show_help_dialog, show_page_setup_dialog,
     show_print_dialog, show_unsaved_dialog, DialogCtx, UnsavedChoice,
 };
-use crate::doc::{current_time_date, Document, Encoding, Eol, Pos, TypingKind};
+use crate::doc::{current_time_date, Document, Encoding, Eol, Pos, TypingKind, MAX_DOC_BYTES};
 use crate::fonts::EditorFont;
 use crate::menus::{
     build_editor_context_menu, build_encoding_menu, build_status_cell_menu, build_top_menu,
     TOP_MENUS,
 };
-use crate::settings::{register_pid, try_cli, unregister_pid, NotepadSettings};
+use crate::settings::{register_pid, try_cli, unregister_pid, CodeModePref, NotepadSettings};
 use crate::ui::{
-    ensure_caret_visible, hit_test_editor, pos_to_xy, render_frame, visual_row_of, BarBtn,
-    BarMode, FrameLayout, HoverTarget, InputFocus, UiState,
+    ensure_caret_visible, hit_test_editor, pos_to_xy, refresh_layout, render_frame, visual_row_of,
+    BarBtn, BarMode, FrameLayout, HoverTarget, InputFocus, UiState,
 };
 use crate::x11_util::{
     build_google_search_url, claim_clipboard, clamp_window_rect, clipboard_has_owner,
@@ -230,6 +235,51 @@ enum DragMode {
     LineSelect(usize),
     VScroll { grab_offset: i32 },
     HScroll { grab_offset: i32 },
+    PreviewScroll { grab_offset: i32 },
+}
+
+fn sync_doc_mode_on_load(
+    doc: &Document,
+    st: &NotepadSettings,
+    ui: &mut UiState,
+    preserve_existing_notice: bool,
+) {
+    ui.md_preview = false;
+    ui.preview_scroll_px = 0;
+    ui.code_mode = st.initial_code_mode(doc.is_explicit_code_file());
+    if !ui.code_mode && doc.is_explicit_code_file() {
+        if !preserve_existing_notice || ui.status_notice.is_none() {
+            ui.status_notice = Some(format!(
+                "{} detected — click Code or Ctrl+Shift+M for syntax highlighting",
+                doc.detected_lang_name()
+            ));
+        }
+    } else if !preserve_existing_notice {
+        ui.status_notice = None;
+    }
+}
+
+fn set_code_mode(enabled: bool, st: &mut NotepadSettings, ui: &mut UiState, standalone: bool) {
+    ui.code_mode = enabled;
+    st.super_mode = enabled;
+    st.code_mode = if enabled {
+        CodeModePref::Code
+    } else {
+        CodeModePref::Plain
+    };
+    if !enabled {
+        ui.md_preview = false;
+        ui.preview_scroll_px = 0;
+    }
+    if !standalone {
+        let mut m = Map::new();
+        m.insert(
+            "code_mode".into(),
+            Value::String(st.code_mode.as_str().to_string()),
+        );
+        m.insert("super".into(), Value::Bool(enabled));
+        st.save_changes(m);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,9 +457,9 @@ fn try_external_file_dialog(
     cmd.arg("--file-selection");
     if save {
         cmd.arg("--save").arg("--confirm-overwrite");
-        cmd.arg("--title=Save As");
+        cmd.arg(format!("--title={}", i18n::tr("Save As")));
     } else {
-        cmd.arg("--title=Open");
+        cmd.arg(format!("--title={}", i18n::tr("Open")));
     }
     if !start_dir.is_empty() {
         let mut p = PathBuf::from(start_dir);
@@ -454,6 +504,7 @@ fn begin_open_flow(
                 ui.scroll_row = 0;
                 ui.scroll_x = 0;
                 ui.focus = InputFocus::Editor;
+                sync_doc_mode_on_load(doc, st, ui, false);
             }
             Err(e) => ui.status_notice = Some(e),
         },
@@ -489,6 +540,7 @@ fn finish_destructive(
             ui.scroll_x = 0;
             ui.bar_mode = BarMode::None;
             ui.focus = InputFocus::Editor;
+            sync_doc_mode_on_load(doc, st, ui, false);
         }
         PendingDestructive::Open => {
             begin_open_flow(doc, st, ui, pump);
@@ -519,6 +571,7 @@ pub(crate) fn apply_live_theme(
 fn run_notepad(opts: LaunchOpts) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -563,7 +616,16 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         height: i32::from(screen.height_in_pixels),
     };
     let wa = workarea(&conn, root, full_screen);
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    // Positions are saved in session-scale logical px (one mapping for the whole desktop); sizes
+    // follow the scale of the monitor the window is on.
+    let pos_scale = detect_scale_strict(Some(&conn), screen_num);
+    let saved_centre = st.x.zip(st.y).map(|(x, y)| {
+        let l = |v: i32| ((v as f32) * pos_scale).round() as i32;
+        (l(x + st.width / 2), l(y + st.height / 2))
+    });
+    let scale = WindowScale::guess(&conn, screen_num, saved_centre);
+    // Changes when the WM moves the window to a monitor of another scale; the closures below read it.
+    let scale_cell = std::cell::Cell::new(scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
     // XKB-aware client: the server then reports the active layout group (US / UA) in key
     // states, which `decode_keypress_char` needs. Without it every key typed Latin letters.
@@ -593,7 +655,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     // non-blocking and only drained after the loop woke for some other reason or for it.
     let theme_path = theme::theme_file();
     let fonts_path = theme::fonts_file();
-    let mut theme_watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
+    let locale_path = i18n::locale_file();
+    let mut theme_watcher =
+        FileWatcher::new(&[theme_path.clone(), fonts_path.clone(), locale_path.clone()]).ok();
     let mut icons = IconLoader::new();
 
     // Spawn additional windows when multiple file paths are passed on the CLI
@@ -612,7 +676,12 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let mut doc = if let Some(first) = opts.files.first() {
         if first == "-" {
             let mut raw = Vec::new();
-            let _ = std::io::stdin().read_to_end(&mut raw);
+            let _ = std::io::stdin()
+                .take(MAX_DOC_BYTES + 1)
+                .read_to_end(&mut raw);
+            if raw.len() as u64 > MAX_DOC_BYTES {
+                raw.truncate(MAX_DOC_BYTES as usize);
+            }
             let mut d = Document::from_bytes(&raw, None, st.new_eol);
             d.mark_unsaved();
             d
@@ -641,11 +710,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         if let Ok(_guard) = session::ClaimGuard::acquire(&sess_dir) {
             let mut orphans = session::find_orphans(&sess_dir);
             if let Some(first_orphan) = orphans.first_mut() {
-                if let Ok(d) = first_orphan.into_document() {
+                if let Ok(d) = first_orphan.to_document() {
                     let _ = session::claim_entry(first_orphan);
                     session_id = first_orphan.sid.clone();
                     session_has_entry = true;
-                    restored_notice = Some("Restored unsaved text".to_string());
+                    restored_notice = Some(i18n::tr("Restored unsaved text").to_string());
                     restored = Some(d);
                 }
             }
@@ -663,6 +732,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         status_notice: restored_notice,
         ..UiState::default()
     };
+    sync_doc_mode_on_load(&doc, &st, &mut ui, true);
 
     if let Some(ref fq) = opts.shot_find {
         ui.bar_mode = BarMode::Find;
@@ -681,11 +751,11 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let raw_h = ((st.height as f32) * scale).round().max(240.0) as u32;
     let raw_x = st
         .x
-        .map(|v| ((v as f32) * scale).round() as i32)
+        .map(|v| ((v as f32) * pos_scale).round() as i32)
         .unwrap_or(wa.x + (wa.width - raw_w as i32) / 2);
     let raw_y = st
         .y
-        .map(|v| ((v as f32) * scale).round() as i32)
+        .map(|v| ((v as f32) * pos_scale).round() as i32)
         .unwrap_or(wa.y + (wa.height - raw_h as i32) / 2);
     let (init_x, init_y, mut win_w, mut win_h) = clamp_window_rect(raw_x, raw_y, raw_w, raw_h, wa);
     let min_w = (320.0 * scale).round() as u32;
@@ -721,6 +791,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         &aux,
     );
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    // Before the first map: the WM then pushes the scale of the monitor the window is on.
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
     let _ = conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -779,7 +851,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     .path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Untitled".to_string());
+                    .unwrap_or_else(|| i18n::tr("Untitled").to_string());
                 let _ = show_unsaved_dialog(&mut dctx, &lbl, Some(sp));
             }
             "font" => {
@@ -875,6 +947,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         .is_some_and(|r| r.focus == win);
     let mut pending_destructive = PendingDestructive::None;
     let mut last_normal_geom: (i32, i32, u32, u32) = (init_x, init_y, win_w, win_h);
+    // The scale `last_normal_geom`'s size was measured at.
+    let mut last_normal_scale = scale;
     let mut geom_dirty_since: Option<Instant> = None;
     // An event x11rb had already queued when the loop was about to sleep (see step 6).
     let mut carry_ev: Option<Event> = None;
@@ -887,12 +961,15 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         }
     };
 
+    // `geom`'s size is in px at `scale`: the scale the window had when that normal rect was taken,
+    // which is not the current one when it was maximized on a monitor of another scale since.
     let save_window_geometry = |st: &mut NotepadSettings,
                                 geom: (i32, i32, u32, u32),
+                                scale: f32,
                                 maximized: bool| {
         let (ox, oy, pw, ph) = geom;
-        let lx = ((ox as f32) / scale).round() as i32;
-        let ly = ((oy as f32) / scale).round() as i32;
+        let lx = ((ox as f32) / pos_scale).round() as i32;
+        let ly = ((oy as f32) / pos_scale).round() as i32;
         let lw = ((pw as f32) / scale).round().clamp(320.0, 3840.0) as i32;
         let lh = ((ph as f32) / scale).round().clamp(240.0, 2160.0) as i32;
         st.x = Some(lx);
@@ -923,6 +1000,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                pending_destructive: &mut PendingDestructive,
                                text: &mut TextEngine,
                                surf: &ShmSurface| {
+        // The scale of now, not of when the window opened.
+        let scale = scale_cell.get();
         let mut pump = || pump_parent_expose(&conn, win, gc, depth, surf, &atoms, own_clip);
         if !doc.is_modified() {
             finish_destructive(action, doc, st, ui, running, &mut pump);
@@ -937,7 +1016,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             .path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".to_string());
+            .unwrap_or_else(|| i18n::tr("Untitled").to_string());
         let mut dctx = DialogCtx {
             conn: &conn,
             screen_num,
@@ -1023,7 +1102,27 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                           text: &mut TextEngine,
                           ed_font: &mut EditorFont,
                           surf: &ShmSurface,
-                          layout: &FrameLayout| {
+                          layout: &mut FrameLayout| {
+        // The scale of now, not of when the window opened.
+        let scale = scale_cell.get();
+        let sync_lay = |layout: &mut FrameLayout,
+                        text: &mut TextEngine,
+                        ed_font: &mut EditorFont,
+                        doc: &Document,
+                        st: &NotepadSettings,
+                        ui: &UiState| {
+            refresh_layout(
+                layout,
+                text,
+                ed_font,
+                doc,
+                st,
+                ui,
+                surf.width() as i32,
+                surf.height() as i32,
+                scale,
+            );
+        };
         ui.status_notice = None;
         match act {
             "file_new" => {
@@ -1039,6 +1138,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     surf,
                 );
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "file_new_window" => {
                 let _ = paths::spawn_reaped(
@@ -1058,11 +1158,12 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     text,
                     surf,
                 );
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "file_save" => {
                 if let Some(p) = doc.path.clone() {
                     match doc.save_to(&p) {
-                        Ok(()) => ui.status_notice = Some("Saved".to_string()),
+                        Ok(()) => ui.status_notice = Some(i18n::tr("Saved").to_string()),
                         Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
                     }
                 } else {
@@ -1075,7 +1176,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 if let Some(par) = chosen.parent() {
                                     st.last_dir = par.to_string_lossy().into_owned();
                                 }
-                                ui.status_notice = Some("Saved".to_string());
+                                ui.status_notice = Some(i18n::tr("Saved").to_string());
+                                sync_doc_mode_on_load(doc, st, ui, true);
                             }
                             Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
                         },
@@ -1108,7 +1210,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             if let Some(par) = chosen.parent() {
                                 st.last_dir = par.to_string_lossy().into_owned();
                             }
-                            ui.status_notice = Some("Saved".to_string());
+                            ui.status_notice = Some(i18n::tr("Saved").to_string());
+                            sync_doc_mode_on_load(doc, st, ui, true);
                         }
                         Err(e) => ui.status_notice = Some(format!("Save error: {e}")),
                     },
@@ -1147,7 +1250,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         m.insert("page".into(), st.page.to_json());
                         st.save_changes(m);
                     }
-                    ui.status_notice = Some("Page Setup updated".to_string());
+                    ui.status_notice = Some(i18n::tr("Page Setup updated").to_string());
                 }
             }
             "file_print" => {
@@ -1186,10 +1289,12 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             }
             "edit_undo" => {
                 doc.undo();
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
             }
             "edit_redo" => {
                 doc.redo();
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
             }
             "edit_cut" => {
@@ -1197,6 +1302,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     *own_clip = doc.selected_text_for_clipboard();
                     claim_clipboard(&conn, win, &atoms);
                     doc.delete_selection();
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                     ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
                 }
             }
@@ -1211,11 +1317,13 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     doc.break_typing();
                     doc.insert_text(&clip, TypingKind::Other);
                     doc.break_typing();
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                     ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
                 }
             }
             "edit_delete" => {
                 doc.delete_selection();
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
             }
             "edit_search_google" => {
@@ -1232,6 +1340,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 }
                 ui.bar_mode = BarMode::Find;
                 ui.focus = InputFocus::BarPrimary;
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "edit_replace" => {
                 if doc.has_selection() {
@@ -1242,12 +1351,14 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 }
                 ui.bar_mode = BarMode::Replace;
                 ui.focus = InputFocus::BarPrimary;
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "edit_find_next" | "edit_find_prev" => {
                 let fwd = act == "edit_find_next";
                 if ui.find_query.is_empty() {
                     ui.bar_mode = BarMode::Find;
                     ui.focus = InputFocus::BarPrimary;
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                 } else if let Some((a, b)) =
                     doc.find(&ui.find_query, ui.match_case, fwd, ui.wrap_around, None)
                 {
@@ -1256,6 +1367,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     } else {
                         doc.select(b, a);
                     }
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                     ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
                 } else {
                     ui.status_notice = Some(format!("Cannot find \"{}\"", ui.find_query));
@@ -1266,6 +1378,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 ui.goto_input = (doc.cur.line + 1).to_string();
                 ui.goto_prefilled = true;
                 ui.focus = InputFocus::BarPrimary;
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "edit_select_all" => {
                 doc.select_all();
@@ -1274,13 +1387,28 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 doc.break_typing();
                 doc.insert_text(&current_time_date(), TypingKind::Other);
                 doc.break_typing();
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
             }
+            "edit_format_json" => match doc.format_json_in_place() {
+                Ok(true) => {
+                    sync_lay(layout, text, ed_font, doc, st, ui);
+                    ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+                    ui.status_notice = Some(i18n::tr("Formatted JSON (2-space indent)").to_string());
+                }
+                Ok(false) => {
+                    ui.status_notice = Some(i18n::tr("JSON is already formatted").to_string());
+                }
+                Err(msg) => {
+                    ui.status_notice = Some(msg);
+                }
+            },
             "fmt_wrap" => {
                 st.wrap = !st.wrap;
                 if st.wrap {
                     ui.scroll_x = 0;
                 }
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 if !opts.standalone {
                     let mut m = Map::new();
                     m.insert("wrap".into(), Value::Bool(st.wrap));
@@ -1316,6 +1444,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     st.font_style = sel.style.clone();
                     st.font_pt = sel.size_pt;
                     ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                     if !opts.standalone {
                         let mut m = Map::new();
                         m.insert("font_family".into(), Value::String(sel.family));
@@ -1327,20 +1456,25 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             }
             "zoom_in" => {
                 st.zoom = (st.zoom + 10).clamp(10, 500);
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "zoom_out" => {
                 st.zoom = (st.zoom - 10).clamp(10, 500);
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             "zoom_reset" => {
                 st.zoom = 100;
+                sync_lay(layout, text, ed_font, doc, st, ui);
             }
             s if s.starts_with("zoom_set_") => {
                 if let Ok(z) = s["zoom_set_".len()..].parse::<i32>() {
                     st.zoom = z.clamp(10, 500);
+                    sync_lay(layout, text, ed_font, doc, st, ui);
                 }
             }
             "view_statusbar" => {
                 st.statusbar = !st.statusbar;
+                sync_lay(layout, text, ed_font, doc, st, ui);
                 if !opts.standalone {
                     let mut m = Map::new();
                     m.insert("statusbar".into(), Value::Bool(st.statusbar));
@@ -1357,12 +1491,28 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     st.save_changes(m);
                 }
             }
-            "view_super" => {
-                st.super_mode = !st.super_mode;
-                if !opts.standalone {
-                    let mut m = Map::new();
-                    m.insert("super".into(), Value::Bool(st.super_mode));
-                    st.save_changes(m);
+            "view_code_mode" | "view_super" => {
+                let next = !(ui.code_mode || st.super_mode);
+                set_code_mode(next, st, ui, opts.standalone);
+                if next && doc.detected_lang().is_markdown() {
+                    ui.status_notice = Some(
+                        i18n::tr("Markdown Preview ready — click Preview in top bar").to_string(),
+                    );
+                }
+                sync_lay(layout, text, ed_font, doc, st, ui);
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "view_plain_mode" => {
+                set_code_mode(false, st, ui, opts.standalone);
+                sync_lay(layout, text, ed_font, doc, st, ui);
+                ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
+            }
+            "view_md_preview" => {
+                if (ui.code_mode || st.super_mode) && doc.detected_lang().is_markdown() {
+                    ui.md_preview = !ui.md_preview;
+                    ui.preview_scroll_px = 0;
+                    sync_lay(layout, text, ed_font, doc, st, ui);
+                    ensure_caret_visible(ed_font, doc, st, ui, layout, scale);
                 }
             }
             "view_restore_unsaved" => {
@@ -1387,7 +1537,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
             "view_discard_sessions" => {
                 let removed = session::discard_orphans(&sess_dir);
                 ui.status_notice = Some(if removed == 0 {
-                    "No kept unsaved sessions to discard".to_string()
+                    i18n::tr("No kept unsaved sessions to discard").to_string()
                 } else {
                     format!("Discarded {removed} kept unsaved session(s)")
                 });
@@ -1463,6 +1613,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     let tfd = test_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
     let wfd = theme_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
     let mut running = true;
+    let mut layout_dirty = false;
     let mut saver = session::SessionSaver::new(
         !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none(),
         sess_dir.clone(),
@@ -1470,25 +1621,35 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
         session_has_entry,
     );
 
+    // A repaint owed by an iteration that restarted at a new scale.
+    let mut repaint_carry = false;
     while running && !STOP.load(Ordering::SeqCst) {
-        let mut need_repaint = false;
+        let mut need_repaint = std::mem::take(&mut repaint_carry);
+        let scale = scale_cell.get();
 
         // Live SIGUSR1 settings reload (`nfua-notepad-rs --set ...`)
         if RELOAD_SETTINGS.swap(false, Ordering::SeqCst) {
+            i18n::reload_active_locale();
             st = NotepadSettings::load();
             dark = st.effective_dark();
+            ui.code_mode = st.initial_code_mode(doc.is_explicit_code_file());
+            if !ui.code_mode {
+                ui.md_preview = false;
+                ui.preview_scroll_px = 0;
+            }
             text.reload_smoothing();
             ed_font.set_mode(text.mode());
             ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+            sync_title(&conn, &doc, &mut last_title);
+            layout_dirty = true;
             need_repaint = true;
         }
 
-        // Live theme.json / fonts.json changes (Settings > Colors / Fonts)
+        // Live theme.json / fonts.json / locale changes (Settings > Colors / Fonts / Language)
         if let Some(w) = theme_watcher.as_mut() {
             let changed = w.drain_changes();
-            if changed.iter().any(|p| p == &theme_path)
-                && apply_live_theme(&st, &theme::current_theme(), &mut dark, &accent_cell)
-            {
+            if changed.iter().any(|p| p == &theme_path) {
+                let _ = apply_live_theme(&st, &theme::current_theme(), &mut dark, &accent_cell);
                 need_repaint = true;
             }
             if changed.iter().any(|p| p == &fonts_path) {
@@ -1496,12 +1657,38 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 text.flush_cache();
                 ed_font.set_mode(text.mode());
                 ed_font.set_font(st.font_family.as_deref(), &st.font_style);
+                layout_dirty = true;
+                need_repaint = true;
+            }
+            if changed.iter().any(|p| p == &locale_path) {
+                i18n::reload_active_locale();
+                sync_title(&conn, &doc, &mut last_title);
+                layout_dirty = true;
                 need_repaint = true;
             }
         }
 
         // 1. Drain ALL pending X11 events before repainting (prevents MotionNotify flood & flicker!)
         while let Some(ev) = carry_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            // Moved to a monitor of another scale: new cursors and size hints now; the WM's
+            // ConfigureNotify with the new size follows in this same drain.
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale_cell.set(ch.new);
+                cursors.release(&conn);
+                cursors = CursorSet::new(&conn, screen_num, ch.new);
+                let (mw, mh) = ((320.0 * ch.new).round() as u32, (240.0 * ch.new).round() as u32);
+                let (ox, oy, _, _) = last_normal_geom;
+                set_wm_normal_hints(&conn, win, ox, oy, win_w, win_h, mw, mh, None, false);
+                layout_dirty = true;
+                need_repaint = true;
+                // Everything after this event is handled at the new scale (next iteration),
+                // including this event itself when it is the ConfigureNotify that brought the new
+                // scale (a WM that sends no per-window scale): its size must not be lost.
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    carry_ev = Some(ev);
+                }
+                break;
+            }
             match ev {
                 Event::Expose(e) if e.count == 0 => {
                     need_repaint = true;
@@ -1513,13 +1700,15 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         win_w = nw;
                         win_h = nh;
                         surf.ensure_size(&conn, win_w, win_h);
+                        layout_dirty = true;
                         need_repaint = true;
                     }
                     if !is_maximized(&conn, win, &atoms) {
                         let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
                         let new_geom = (ox, oy, win_w, win_h);
-                        if new_geom != last_normal_geom {
+                        if new_geom != last_normal_geom || last_normal_scale != scale_cell.get() {
                             last_normal_geom = new_geom;
+                            last_normal_scale = scale_cell.get();
                             geom_dirty_since = Some(Instant::now());
                         }
                     }
@@ -1540,7 +1729,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         sync_title(&conn, &doc, &mut last_title);
                         need_repaint = true;
@@ -1559,7 +1748,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         .path
                                         .as_ref()
                                         .map(|p| p.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "Untitled".to_string());
+                                        .unwrap_or_else(|| i18n::tr("Untitled").to_string());
                                     let mut dctx = DialogCtx {
                                         conn: &conn,
                                         screen_num,
@@ -1596,7 +1785,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                             ui.scroll_row = 0;
                                             ui.scroll_x = 0;
                                             ui.focus = InputFocus::Editor;
+                                            sync_doc_mode_on_load(&doc, &st, &mut ui, false);
                                             sync_title(&conn, &doc, &mut last_title);
+                                            layout_dirty = true;
                                             need_repaint = true;
                                         }
                                         Err(e) => {
@@ -1637,6 +1828,20 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::MotionNotify(m) => {
+                    if layout_dirty && drag != DragMode::None {
+                        refresh_layout(
+                            &mut layout,
+                            &mut text,
+                            &mut ed_font,
+                            &doc,
+                            &st,
+                            &ui,
+                            win_w as i32,
+                            win_h as i32,
+                            scale,
+                        );
+                        layout_dirty = false;
+                    }
                     let (px, py) = (m.event_x as i32, m.event_y as i32);
 
                     // Update themed HiDPI I-beam vs desktop-inherited Arrow cursor only when crossing regions
@@ -1648,7 +1853,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     match drag {
                         DragMode::CharSelect => {
                             let new_pos = hit_test_editor(
-                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, (px, py),
                             );
                             let mut changed = false;
                             if py < layout.editor_rect.y && ui.scroll_row > 0 {
@@ -1673,7 +1878,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         }
                         DragMode::WordSelect(orig_a, orig_b) => {
                             let pos = hit_test_editor(
-                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, (px, py),
                             );
                             let (wa, wb) = doc.word_at(pos);
                             let (new_anc, new_cur) = if pos < orig_a {
@@ -1688,7 +1893,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         }
                         DragMode::LineSelect(orig_line) => {
                             let pos = hit_test_editor(
-                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, (px, py),
                             );
                             let (a, b) = if pos.line < orig_line {
                                 (
@@ -1727,12 +1932,30 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             {
                                 let avail = (track.w - thumb.w).max(1);
                                 let rel = (px - track.x - grab_offset).clamp(0, avail);
-                                let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                                let view_w = (layout.editor_rect.w
+                                    - (layout.text_x0 - layout.editor_rect.x))
+                                    .max(1);
                                 let max_s = (layout.max_line_w - view_w).max(0);
                                 let ns =
                                     ((rel as f32 / avail as f32) * max_s as f32).round() as i32;
                                 if ns != ui.scroll_x {
                                     ui.scroll_x = ns;
+                                    need_repaint = true;
+                                }
+                            }
+                        }
+                        DragMode::PreviewScroll { grab_offset } => {
+                            if let (Some(track), Some(thumb)) =
+                                (layout.preview_scroll_track, layout.preview_scroll_thumb)
+                            {
+                                let avail = (track.h - thumb.h).max(1);
+                                let rel = (py - track.y - grab_offset).clamp(0, avail);
+                                let ns = ((rel as f32 / avail as f32)
+                                    * (layout.preview_max_scroll as f32))
+                                    .round() as i32;
+                                let ns = ns.clamp(0, layout.preview_max_scroll);
+                                if ns != ui.preview_scroll_px {
+                                    ui.preview_scroll_px = ns;
                                     need_repaint = true;
                                 }
                             }
@@ -1744,6 +1967,27 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     new_hover = HoverTarget::MenuItem(i);
                                     break;
                                 }
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.preview_pill_rect.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::PreviewToggle;
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.plain_pill_rect.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::ModePlain;
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.code_pill_rect.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::ModeCode;
+                            }
+                            if new_hover == HoverTarget::None
+                                && layout.plain_pill_rect.is_none()
+                                && layout.mode_toggle_rect.is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::ModeCompactToggle;
                             }
                             if new_hover == HoverTarget::None {
                                 for &(r, btn) in &layout.bar_buttons {
@@ -1763,6 +2007,13 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             {
                                 new_hover = HoverTarget::HScrollThumb;
                             }
+                            if new_hover == HoverTarget::None
+                                && layout
+                                    .preview_scroll_thumb
+                                    .is_some_and(|r| r.contains(px, py))
+                            {
+                                new_hover = HoverTarget::PreviewScrollThumb;
+                            }
                             if new_hover != ui.hover {
                                 ui.hover = new_hover;
                                 need_repaint = true;
@@ -1776,6 +2027,20 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::ButtonPress(bp) => {
+                    if layout_dirty {
+                        refresh_layout(
+                            &mut layout,
+                            &mut text,
+                            &mut ed_font,
+                            &doc,
+                            &st,
+                            &ui,
+                            win_w as i32,
+                            win_h as i32,
+                            scale,
+                        );
+                        layout_dirty = false;
+                    }
                     let (px, py) = (bp.event_x as i32, bp.event_y as i32);
                     let shift = bp.state.contains(KeyButMask::SHIFT);
                     let ctrl = bp.state.contains(KeyButMask::CONTROL);
@@ -1785,10 +2050,21 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         let dir = if bp.detail == 4 { -1i32 } else { 1i32 };
                         if ctrl {
                             st.zoom = (st.zoom - dir * 10).clamp(10, 500);
+                            layout_dirty = true;
                             need_repaint = true;
+                        } else if layout.preview_rect.is_some_and(|r| r.contains(px, py)) {
+                            let step = (48.0 * scale).round() as i32;
+                            let ns = (ui.preview_scroll_px + dir * step)
+                                .clamp(0, layout.preview_max_scroll);
+                            if ns != ui.preview_scroll_px {
+                                ui.preview_scroll_px = ns;
+                                need_repaint = true;
+                            }
                         } else if shift && !st.wrap {
                             let step = (48.0 * scale).round() as i32;
-                            let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                            let view_w = (layout.editor_rect.w
+                                - (layout.text_x0 - layout.editor_rect.x))
+                                .max(1);
                             let max_s = (layout.max_line_w - view_w).max(0);
                             let ns = (ui.scroll_x + dir * step).clamp(0, max_s);
                             if ns != ui.scroll_x {
@@ -1812,7 +2088,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     if (bp.detail == 6 || bp.detail == 7) && !st.wrap {
                         let dir = if bp.detail == 6 { -1 } else { 1 };
                         let step = (48.0 * scale).round() as i32;
-                        let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                        let view_w = (layout.editor_rect.w
+                            - (layout.text_x0 - layout.editor_rect.x))
+                            .max(1);
                         let max_s = (layout.max_line_w - view_w).max(0);
                         let ns = (ui.scroll_x + dir * step).clamp(0, max_s);
                         if ns != ui.scroll_x {
@@ -1858,7 +2136,14 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 let _ = surf.present(&conn, win, gc, depth);
                                 let _ = conn.flush();
 
-                                let items = build_top_menu(midx, &doc, &st, has_clip);
+                                let items = build_top_menu(
+                                    midx,
+                                    &doc,
+                                    &st,
+                                    ui.code_mode || st.super_mode,
+                                    ui.md_preview,
+                                    has_clip,
+                                );
                                 let mx_anchor = layout
                                     .menu_rects
                                     .get(midx)
@@ -1910,10 +2195,74 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 sync_title(&conn, &doc, &mut last_title);
                             }
+                            need_repaint = true;
+                            continue;
+                        }
+
+                        // 1b. Right-aligned 1-click Plain / Code & Markdown Preview pills
+                        if layout.preview_pill_rect.is_some_and(|r| r.contains(px, py)) {
+                            execute_action(
+                                "view_md_preview",
+                                &mut doc,
+                                &mut st,
+                                &mut ui,
+                                &mut dark,
+                                &mut own_clip,
+                                &mut running,
+                                &mut pending_destructive,
+                                &mut text,
+                                &mut ed_font,
+                                &surf,
+                                &mut layout,
+                            );
+                            need_repaint = true;
+                            continue;
+                        }
+                        if layout.code_pill_rect.is_some_and(|r| r.contains(px, py)) {
+                            set_code_mode(true, &mut st, &mut ui, opts.standalone);
+                            if doc.detected_lang().is_markdown() {
+                                ui.status_notice = Some(
+                                    i18n::tr("Markdown Preview ready — click Preview in top bar")
+                                        .to_string(),
+                                );
+                            } else {
+                                ui.status_notice = None;
+                            }
+                            sync_title(&conn, &doc, &mut last_title);
+                            layout_dirty = true;
+                            need_repaint = true;
+                            continue;
+                        }
+                        if layout.plain_pill_rect.is_some_and(|r| r.contains(px, py)) {
+                            set_code_mode(false, &mut st, &mut ui, opts.standalone);
+                            ui.status_notice = None;
+                            sync_title(&conn, &doc, &mut last_title);
+                            layout_dirty = true;
+                            need_repaint = true;
+                            continue;
+                        }
+                        if layout.plain_pill_rect.is_none()
+                            && layout.mode_toggle_rect.is_some_and(|r| r.contains(px, py))
+                        {
+                            execute_action(
+                                "view_code_mode",
+                                &mut doc,
+                                &mut st,
+                                &mut ui,
+                                &mut dark,
+                                &mut own_clip,
+                                &mut running,
+                                &mut pending_destructive,
+                                &mut text,
+                                &mut ed_font,
+                                &surf,
+                                &mut layout,
+                            );
+                            sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
                             continue;
                         }
@@ -1954,7 +2303,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 ),
                                 BarBtn::FindPrev => execute_action(
                                     "edit_find_prev",
@@ -1968,7 +2317,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 ),
                                 BarBtn::ReplaceOne => {
                                     if !doc.replace_current(
@@ -2042,7 +2391,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                             &mut text,
                                             &mut ed_font,
                                             &surf,
-                                            &layout,
+                                            &mut layout,
                                         );
                                     }
                                 }
@@ -2063,7 +2412,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                                 ui.focus = InputFocus::Editor;
                                             } else {
                                                 ui.status_notice = Some(
-                                                    "Line number beyond total lines".to_string(),
+                                                    i18n::tr("Line number beyond total lines")
+                                                        .to_string(),
                                                 );
                                             }
                                         }
@@ -2077,6 +2427,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                                 ui.scroll_x = 0;
                                                 ui.bar_mode = BarMode::None;
                                                 ui.focus = InputFocus::Editor;
+                                                sync_doc_mode_on_load(&doc, &st, &mut ui, false);
                                                 sync_title(&conn, &doc, &mut last_title);
                                             }
                                             Err(e) => ui.status_notice = Some(e),
@@ -2088,7 +2439,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                             Ok(()) => {
                                                 ui.bar_mode = BarMode::None;
                                                 ui.focus = InputFocus::Editor;
-                                                ui.status_notice = Some("Saved".to_string());
+                                                ui.status_notice =
+                                                    Some(i18n::tr("Saved").to_string());
+                                                sync_doc_mode_on_load(&doc, &st, &mut ui, true);
                                                 sync_title(&conn, &doc, &mut last_title);
                                                 let pend = pending_destructive;
                                                 pending_destructive = PendingDestructive::None;
@@ -2118,6 +2471,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     pending_destructive = PendingDestructive::None;
                                 }
                             }
+                            layout_dirty = true;
                             need_repaint = true;
                             continue;
                         }
@@ -2154,12 +2508,38 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         };
                                     } else {
                                         let step = (layout.editor_rect.w / 2).max(40);
-                                        let view_w = (layout.editor_rect.w - layout.gutter_w).max(1);
+                                        let view_w = (layout.editor_rect.w
+                                            - (layout.text_x0 - layout.editor_rect.x))
+                                            .max(1);
                                         let max_s = (layout.max_line_w - view_w).max(0);
                                         if px < thumb.x {
                                             ui.scroll_x = (ui.scroll_x - step).max(0);
                                         } else {
                                             ui.scroll_x = (ui.scroll_x + step).min(max_s);
+                                        }
+                                        need_repaint = true;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(track) = layout.preview_scroll_track {
+                            if track.contains(px, py) {
+                                if let Some(thumb) = layout.preview_scroll_thumb {
+                                    if thumb.contains(px, py) {
+                                        drag = DragMode::PreviewScroll {
+                                            grab_offset: py - thumb.y,
+                                        };
+                                    } else {
+                                        let page =
+                                            (layout.preview_rect.map(|r| r.h).unwrap_or(200) - 24)
+                                                .max(40);
+                                        if py < thumb.y {
+                                            ui.preview_scroll_px =
+                                                (ui.preview_scroll_px - page).max(0);
+                                        } else {
+                                            ui.preview_scroll_px = (ui.preview_scroll_px + page)
+                                                .min(layout.preview_max_scroll);
                                         }
                                         need_repaint = true;
                                     }
@@ -2216,7 +2596,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         &mut text,
                                         &mut ed_font,
                                         &surf,
-                                        &layout,
+                                        &mut layout,
                                     );
                                     sync_title(&conn, &doc, &mut last_title);
                                     need_repaint = true;
@@ -2247,7 +2627,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             last_click_xy = (px, py);
 
                             let pos = hit_test_editor(
-                                &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                                &mut ed_font, &doc, &st, &ui, &layout, scale, (px, py),
                             );
                             match click_streak {
                                 2 => {
@@ -2270,7 +2650,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     } else if bp.detail == 3 && layout.editor_rect.contains(px, py) {
                         // Right-click in editor -> classic Notepad context menu (with Search the web...)
                         let pos = hit_test_editor(
-                            &mut ed_font, &doc, &st, &ui, &layout, scale, px, py,
+                            &mut ed_font, &doc, &st, &ui, &layout, scale, (px, py),
                         );
                         let (sa, sb) = doc.sel_range();
                         if sa == sb || pos < sa || pos > sb {
@@ -2325,7 +2705,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 &mut text,
                                 &mut ed_font,
                                 &surf,
-                                &layout,
+                                &mut layout,
                             );
                             sync_title(&conn, &doc, &mut last_title);
                         }
@@ -2333,6 +2713,20 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::KeyPress(kp) => {
+                    if layout_dirty {
+                        refresh_layout(
+                            &mut layout,
+                            &mut text,
+                            &mut ed_font,
+                            &doc,
+                            &st,
+                            &ui,
+                            win_w as i32,
+                            win_h as i32,
+                            scale,
+                        );
+                        layout_dirty = false;
+                    }
                     let ctrl = kp.state.contains(KeyButMask::CONTROL);
                     let shift = kp.state.contains(KeyButMask::SHIFT);
                     let alt = kp.state.contains(KeyButMask::MOD1);
@@ -2354,7 +2748,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         sync_title(&conn, &doc, &mut last_title);
                         need_repaint = true;
@@ -2374,9 +2768,10 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             ('p', false, _) => Some("file_print"),
                             ('e', false, _) => Some("edit_search_google"),
                             ('f', false, _) => Some("edit_find"),
+                            ('f', true, _) => Some("edit_format_json"),
                             ('h', false, _) => Some("edit_replace"),
                             ('g', false, _) => Some("edit_goto"),
-                            ('u', true, _) => Some("view_super"),
+                            ('m', true, _) | ('u', true, _) => Some("view_code_mode"),
                             ('=', _, _) | ('+', _, _) | (_, _, XK_KP_ADD) => Some("zoom_in"),
                             ('-', _, _) | (_, _, XK_KP_SUBTRACT) => Some("zoom_out"),
                             ('0', false, _) => Some("zoom_reset"),
@@ -2395,7 +2790,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 &mut text,
                                 &mut ed_font,
                                 &surf,
-                                &layout,
+                                &mut layout,
                             );
                             sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
@@ -2416,7 +2811,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         need_repaint = true;
                         continue;
@@ -2435,7 +2830,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         need_repaint = true;
                         continue;
@@ -2453,7 +2848,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         sync_title(&conn, &doc, &mut last_title);
                         need_repaint = true;
@@ -2480,6 +2875,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             ui.bar_mode = BarMode::None;
                             ui.focus = InputFocus::Editor;
                             pending_destructive = PendingDestructive::None;
+                            layout_dirty = true;
                             need_repaint = true;
                         } else if ks == XK_TAB && ui.bar_mode == BarMode::Replace {
                             ui.focus = if ui.focus == InputFocus::BarPrimary {
@@ -2508,7 +2904,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         &mut text,
                                         &mut ed_font,
                                         &surf,
-                                        &layout,
+                                        &mut layout,
                                     );
                                 }
                                 BarMode::GoTo => {
@@ -2536,6 +2932,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         ui.scroll_x = 0;
                                         ui.bar_mode = BarMode::None;
                                         ui.focus = InputFocus::Editor;
+                                        sync_doc_mode_on_load(&doc, &st, &mut ui, false);
                                         sync_title(&conn, &doc, &mut last_title);
                                     }
                                 }
@@ -2545,7 +2942,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         Ok(()) => {
                                             ui.bar_mode = BarMode::None;
                                             ui.focus = InputFocus::Editor;
-                                            ui.status_notice = Some("Saved".to_string());
+                                            ui.status_notice = Some(i18n::tr("Saved").to_string());
+                                            sync_doc_mode_on_load(&doc, &st, &mut ui, true);
                                             sync_title(&conn, &doc, &mut last_title);
                                             let pend = pending_destructive;
                                             pending_destructive = PendingDestructive::None;
@@ -2569,6 +2967,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                 }
                                 BarMode::None => {}
                             }
+                            layout_dirty = true;
                             need_repaint = true;
                         } else if ks == XK_BACKSPACE {
                             if replace_prefill {
@@ -2634,7 +3033,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 continue;
                             }
@@ -2651,7 +3050,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 sync_title(&conn, &doc, &mut last_title);
                                 need_repaint = true;
@@ -2670,7 +3069,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 sync_title(&conn, &doc, &mut last_title);
                                 need_repaint = true;
@@ -2689,7 +3088,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 sync_title(&conn, &doc, &mut last_title);
                                 need_repaint = true;
@@ -2708,7 +3107,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                                 sync_title(&conn, &doc, &mut last_title);
                                 need_repaint = true;
@@ -2731,7 +3130,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             &mut text,
                             &mut ed_font,
                             &surf,
-                            &layout,
+                            &mut layout,
                         );
                         sync_title(&conn, &doc, &mut last_title);
                         need_repaint = true;
@@ -2743,6 +3142,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                             if ui.bar_mode != BarMode::None {
                                 ui.bar_mode = BarMode::None;
                                 pending_destructive = PendingDestructive::None;
+                                layout_dirty = true;
                                 need_repaint = true;
                             }
                         }
@@ -2804,26 +3204,10 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                         doc.doc_end()
                                     };
                                     doc.set_cursor(edge, shift);
-                                } else {
-                                    let vr = layout.visual_rows[next_r];
-                                    let xs = ui::line_char_xs(
-                                        &mut ed_font,
-                                        &doc.lines[vr.line],
-                                        ui::editor_logical_px(&st),
-                                        scale,
-                                    );
-                                    let rel_x = (want_x - layout.text_x0 + ui.scroll_x).max(0)
-                                        + xs[vr.col_start];
-                                    let mut best_c = vr.col_end;
-                                    for c in vr.col_start..vr.col_end {
-                                        if rel_x < (xs[c] + xs[c + 1]) / 2 {
-                                            best_c = c;
-                                            break;
-                                        }
-                                    }
-                                    best_c = best_c
-                                        .min(ui::row_caret_end(&layout.visual_rows, next_r));
-                                    doc.set_cursor(Pos::new(vr.line, best_c), shift);
+                                } else if let Some(p) = ui::row_col_at_window_x(
+                                    &mut ed_font, &doc, &st, &ui, &layout, scale, next_r, want_x,
+                                ) {
+                                    doc.set_cursor(p, shift);
                                     doc.want_x = Some(want_x);
                                 }
                                 doc.break_typing();
@@ -2835,50 +3219,75 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                         }
                         XK_HOME => {
                             let target = if ctrl {
-                                Pos::new(0, 0)
+                                Some(Pos::new(0, 0))
                             } else {
                                 let ridx = visual_row_of(&layout.visual_rows, doc.cur);
-                                let vr = layout.visual_rows[ridx];
-                                Pos::new(vr.line, vr.col_start)
+                                layout
+                                    .visual_rows
+                                    .get(ridx)
+                                    .map(|vr| Pos::new(vr.line, vr.col_start))
                             };
-                            doc.set_cursor(target, shift);
+                            if let Some(target) = target {
+                                doc.set_cursor(target, shift);
+                            }
                             doc.break_typing();
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             need_repaint = true;
                         }
                         XK_END => {
                             let target = if ctrl {
-                                doc.doc_end()
+                                Some(doc.doc_end())
                             } else {
                                 let ridx = visual_row_of(&layout.visual_rows, doc.cur);
-                                let vr = layout.visual_rows[ridx];
-                                Pos::new(vr.line, ui::row_caret_end(&layout.visual_rows, ridx))
+                                layout.visual_rows.get(ridx).map(|vr| {
+                                    Pos::new(vr.line, ui::row_caret_end(&layout.visual_rows, ridx))
+                                })
                             };
-                            doc.set_cursor(target, shift);
+                            if let Some(target) = target {
+                                doc.set_cursor(target, shift);
+                            }
                             doc.break_typing();
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             need_repaint = true;
                         }
                         XK_PAGE_UP | XK_PAGE_DOWN => {
-                            let step = layout.visible_rows.saturating_sub(1).max(1);
-                            let ridx = visual_row_of(&layout.visual_rows, doc.cur);
-                            let next_r = if ks == XK_PAGE_UP {
-                                ridx.saturating_sub(step)
-                            } else {
-                                (ridx + step).min(layout.visual_rows.len().saturating_sub(1))
-                            };
-                            let vr = layout.visual_rows[next_r];
-                            let col = doc.cur.col.clamp(
-                                vr.col_start,
-                                ui::row_caret_end(&layout.visual_rows, next_r).max(vr.col_start),
-                            );
-                            doc.set_cursor(Pos::new(vr.line, col), shift);
-                            doc.break_typing();
-                            ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
-                            need_repaint = true;
+                            if !layout.visual_rows.is_empty() {
+                                let step = layout.visible_rows.saturating_sub(1).max(1);
+                                let ridx = visual_row_of(&layout.visual_rows, doc.cur);
+                                let next_r = if ks == XK_PAGE_UP {
+                                    ridx.saturating_sub(step)
+                                } else {
+                                    (ridx + step).min(layout.visual_rows.len().saturating_sub(1))
+                                };
+                                if let Some(&vr) = layout.visual_rows.get(next_r) {
+                                    let col = doc.cur.col.clamp(
+                                        vr.col_start,
+                                        ui::row_caret_end(&layout.visual_rows, next_r)
+                                            .max(vr.col_start),
+                                    );
+                                    doc.set_cursor(Pos::new(vr.line, col), shift);
+                                }
+                                doc.break_typing();
+                                ensure_caret_visible(
+                                    &mut ed_font, &doc, &st, &mut ui, &layout, scale,
+                                );
+                                need_repaint = true;
+                            }
                         }
                         XK_BACKSPACE => {
                             doc.backspace(ctrl);
+                            refresh_layout(
+                                &mut layout,
+                                &mut text,
+                                &mut ed_font,
+                                &doc,
+                                &st,
+                                &ui,
+                                win_w as i32,
+                                win_h as i32,
+                                scale,
+                            );
+                            layout_dirty = false;
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
@@ -2897,23 +3306,48 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     &mut text,
                                     &mut ed_font,
                                     &surf,
-                                    &layout,
+                                    &mut layout,
                                 );
                             } else {
                                 doc.delete_forward(ctrl);
                             }
+                            refresh_layout(
+                                &mut layout,
+                                &mut text,
+                                &mut ed_font,
+                                &doc,
+                                &st,
+                                &ui,
+                                win_w as i32,
+                                win_h as i32,
+                                scale,
+                            );
+                            layout_dirty = false;
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
                         }
                         XK_RETURN | XK_KP_ENTER => {
                             doc.insert_text("\n", TypingKind::Other);
+                            refresh_layout(
+                                &mut layout,
+                                &mut text,
+                                &mut ed_font,
+                                &doc,
+                                &st,
+                                &ui,
+                                win_w as i32,
+                                win_h as i32,
+                                scale,
+                            );
+                            layout_dirty = false;
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
                         }
                         XK_TAB if !ctrl && !alt => {
                             doc.insert_text("\t", TypingKind::Type);
+                            layout_dirty = true;
                             ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui, &layout, scale);
                             sync_title(&conn, &doc, &mut last_title);
                             need_repaint = true;
@@ -2924,6 +3358,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                                     let mut buf = [0u8; 4];
                                     let s = ch.encode_utf8(&mut buf);
                                     doc.insert_text(s, TypingKind::Type);
+                                    layout_dirty = true;
                                     ensure_caret_visible(
                                         &mut ed_font,
                                         &doc,
@@ -2943,13 +3378,17 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 _ => {}
             }
         }
+        if scale_cell.get() != scale {
+            repaint_carry = need_repaint;
+            continue;
+        }
 
         // 2. Debounced geometry persistence on move/resize
         if let Some(since) = geom_dirty_since {
             if since.elapsed() >= Duration::from_millis(500) {
                 geom_dirty_since = None;
                 let max_now = is_maximized(&conn, win, &atoms);
-                save_window_geometry(&mut st, last_normal_geom, max_now);
+                save_window_geometry(&mut st, last_normal_geom, last_normal_scale, max_now);
             }
         }
 
@@ -3004,7 +3443,7 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 &mut text,
                 &mut ed_font,
                 &surf,
-                &layout,
+                &mut layout,
             );
             sync_title(&conn, &doc, &mut last_title);
             need_repaint = true;
@@ -3031,12 +3470,16 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
                 dark,
                 accent_cell.get(),
             );
+            layout_dirty = false;
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
             continue;
         }
         if did_x11_reply && running {
             continue;
+        }
+        if !running || STOP.load(Ordering::SeqCst) {
+            break;
         }
 
         // 6. Sleep until X11 / test socket activity, a signal, or the next real deadline
@@ -3064,10 +3507,8 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     if !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none() {
         if STOP.load(Ordering::SeqCst) && st.restore_unsaved && doc.is_modified() {
             let _ = session::save_snapshot(&sess_dir, &session_id, &doc, true);
-        } else if !(st.restore_unsaved && st.keep_on_close && doc.is_modified()) {
-            if saver.has_entry {
-                session::remove_entry(&sess_dir, &session_id);
-            }
+        } else if !(st.restore_unsaved && st.keep_on_close && doc.is_modified()) && saver.has_entry {
+            session::remove_entry(&sess_dir, &session_id);
         }
     }
 
@@ -3076,8 +3517,9 @@ fn run_notepad(opts: LaunchOpts) -> i32 {
     if !max_final {
         let (ox, oy) = outer_window_origin(&conn, win, root, &atoms);
         last_normal_geom = (ox, oy, win_w, win_h);
+        last_normal_scale = scale_cell.get();
     }
-    save_window_geometry(&mut st, last_normal_geom, max_final);
+    save_window_geometry(&mut st, last_normal_geom, last_normal_scale, max_final);
 
     if let Some(ref sp) = opts.test_sock {
         let _ = std::fs::remove_file(sp);
@@ -3133,6 +3575,17 @@ fn handle_test_client(
     } else if cmd == "STATE" {
         let (rx, ry) = window_root_origin(conn, win, root);
         let (ox, oy) = outer_window_origin(conn, win, root, atoms);
+        let rect_json = |r: crate::ui::Rect| {
+            json!({
+                "x": r.x,
+                "y": r.y,
+                "w": r.w,
+                "h": r.h,
+                "root_cx": rx + r.x + r.w / 2,
+                "root_cy": ry + r.y + r.h / 2,
+            })
+        };
+        let code_on = ui.code_mode || st.super_mode;
         let menu_json: Vec<Value> = layout
             .menu_rects
             .iter()
@@ -3146,7 +3599,7 @@ fn handle_test_client(
                 })
             })
             .collect();
-        json!({
+        let mut state_map = match json!({
             "cur_line": doc.cur.line + 1,
             "cur_col": doc.cur.col + 1,
             "anc_line": doc.anc.line + 1,
@@ -3163,7 +3616,6 @@ fn handle_test_client(
             "dark": *dark,
             "zoom": st.zoom,
             "word_wrap": st.wrap,
-            "super_mode": st.super_mode,
             "statusbar": st.statusbar,
             "font_family": ed_font.current_family(),
             "font_style": ed_font.current_style(),
@@ -3171,6 +3623,25 @@ fn handle_test_client(
             "font_file": ed_font.current_file().map(|p| p.to_string_lossy().into_owned()),
             "has_themed_ibeam": cursors.has_themed_ibeam(),
             "cursor_size_px": cursors.loaded_size_px(),
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let extra = json!({
+            "super_mode": code_on,
+            "code_mode": code_on,
+            "md_preview": ui.md_preview,
+            "lang": doc.detected_lang_name(),
+            "status_notice": ui.status_notice,
+            "gutter_w": layout.gutter_w,
+            "text_x0": layout.text_x0,
+            "preview_scroll_px": ui.preview_scroll_px,
+            "preview_max_scroll": layout.preview_max_scroll,
+            "plain_pill_rect": layout.plain_pill_rect.map(rect_json),
+            "code_pill_rect": layout.code_pill_rect.map(rect_json),
+            "mode_toggle_rect": layout.mode_toggle_rect.map(rect_json),
+            "preview_pill_rect": layout.preview_pill_rect.map(rect_json),
+            "preview_rect": layout.preview_rect.map(rect_json),
             "win_root_x": rx,
             "win_root_y": ry,
             "outer_x": ox,
@@ -3180,8 +3651,11 @@ fn handle_test_client(
             "editor_rect": {"x": layout.editor_rect.x, "y": layout.editor_rect.y, "w": layout.editor_rect.w, "h": layout.editor_rect.h},
             "row_h": layout.row_h,
             "menu_rects": menu_json,
-        })
-        .to_string()
+        });
+        if let Value::Object(em) = extra {
+            state_map.extend(em);
+        }
+        Value::Object(state_map).to_string()
     } else if let Some(rest) = cmd.strip_prefix("POS_XY ") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.len() == 2 {
@@ -3236,7 +3710,8 @@ fn handle_test_client(
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -3262,7 +3737,137 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scale change handler never drops the event that brought the new scale: a ConfigureNotify
+    /// (a WM that pushes no per-window scale) is handled again at the new scale, with its size.
+    #[test]
+    fn a_scale_change_keeps_the_configure_notify_that_brought_it() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let block = code.split("if let Some(ch) = win_scale.on_event(&conn, &ev) {").nth(1).unwrap();
+        let block = &block[..block.find("break;").unwrap()];
+        assert!(block.contains("if matches!(ev, Event::ConfigureNotify(_)) {\n                    carry_ev = Some(ev);"), "{block}");
+    }
+
+    /// What is saved is the normal rect with the scale it was measured at, not the current scale
+    /// (maximized on a 200 % monitor, moved to a 100 % one: the saved size must not double).
+    #[test]
+    fn the_normal_rect_is_saved_with_its_own_scale() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("save_window_geometry(&mut st, last_normal_geom, last_normal_scale,").count(), 2);
+        let f = code.split("let save_window_geometry = |").nth(1).unwrap();
+        let f = &f[..f.find("};").unwrap()];
+        assert!(!f.contains("scale_cell"), "the current scale is never used for the saved size: {f}");
+        assert_eq!(code.matches("last_normal_scale = scale_cell.get();").count(), 2);
+    }
     use crate::doc::{Document, Eol, Pos, TypingKind};
+    use std::sync::Mutex;
+
+    pub(crate) static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct LocaleTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: String,
+    }
+
+    impl LocaleTestGuard {
+        pub(crate) fn set(locale: &str) -> Self {
+            let lock = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = i18n::active_locale();
+            i18n::set_active_locale(locale).expect("valid test locale");
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for LocaleTestGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(&self.prev);
+        }
+    }
+
+    #[test]
+    fn status_position_stays_ln_col_in_english() {
+        let _guard = LocaleTestGuard::set("en");
+        assert_eq!(ui::status_position_text(Pos::new(0, 0)), "Ln 1, Col 1");
+    }
+
+    #[test]
+    fn test_uk_i18n_menus_doc_and_bars() {
+        let _guard = LocaleTestGuard::set("uk");
+        let doc = Document::new_empty(Eol::Lf);
+        assert_ne!(doc.title_name(), "Untitled");
+        assert_eq!(ui::status_position_text(Pos::new(2, 6)), "Рядок 3, стовпець 7");
+        assert!(doc.window_title().ends_with(i18n::tr("Notepad")));
+
+        let st = NotepadSettings::default();
+        for idx in 0..5 {
+            let items = build_top_menu(idx, &doc, &st, true, false, true);
+            assert!(!items.is_empty(), "menu {idx} should not be empty");
+        }
+        let file_items = build_top_menu(0, &doc, &st, false, false, false);
+        let labels: Vec<&str> = file_items
+            .iter()
+            .filter_map(|m| match m {
+                nfua_common_rs::context_menu::MenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_ne!(labels[0], "New");
+        assert_ne!(labels[2], "Open...");
+        assert_ne!(labels[3], "Save");
+        assert_ne!(labels[4], "Save As...");
+        assert_ne!(labels[7], "Exit");
+
+        let edit_items = build_top_menu(1, &doc, &st, false, false, false);
+        let fmt_json = edit_items
+            .iter()
+            .find_map(|m| match m {
+                nfua_common_rs::context_menu::MenuItem::Action { id, label, .. }
+                    if id == "edit_format_json" =>
+                {
+                    Some(label.as_str())
+                }
+                _ => None,
+            })
+            .expect("Format JSON menu item");
+        assert_ne!(fmt_json, "Format JSON");
+
+        let view_items = build_top_menu(
+            3,
+            &Document::from_str("# Md", Some(PathBuf::from("a.md"))),
+            &st,
+            true,
+            false,
+            false,
+        );
+        let md_prev = view_items
+            .iter()
+            .find_map(|m| match m {
+                nfua_common_rs::context_menu::MenuItem::Action { id, label, .. }
+                    if id == "view_md_preview" =>
+                {
+                    Some(label.as_str())
+                }
+                _ => None,
+            })
+            .expect("Markdown Preview menu item");
+        assert_ne!(md_prev, "Markdown Preview");
+
+        for phrase in [
+            "File", "Edit", "Format", "View", "Help",
+            "Find what:", "Find Next", "Previous", "Match case", "Wrap around",
+            "Replace:", "Replace All", "Line number:", "Go To",
+            "Plain", "Code", "Format JSON", "Markdown Preview",
+            "About Notepad", "Page Setup", "Font", "Don't Save",
+        ] {
+            assert_ne!(
+                i18n::tr(phrase),
+                phrase,
+                "expected Ukrainian translation for {phrase:?}"
+            );
+        }
+    }
 
     #[test]
     fn shortcut_char_ignores_function_keysyms() {
@@ -3370,8 +3975,10 @@ mod tests {
             accent: accent.into(),
             font_smoothing: FontSmoothing::Off,
         };
-        let mut st = NotepadSettings::default();
-        st.theme = "follow".into();
+        let mut st = NotepadSettings {
+            theme: "follow".into(),
+            ..Default::default()
+        };
         let mut dark = true;
         let accent = std::cell::Cell::new((0, 120, 215));
         // Dark -> Light + new accent: both follow and a repaint is requested.
@@ -3547,7 +4154,7 @@ mod tests {
 
         let mut orphans = session::find_orphans(&dir);
         assert_eq!(orphans.len(), 1);
-        let restored = orphans[0].into_document().unwrap();
+        let restored = orphans[0].to_document().unwrap();
         assert_eq!(restored.lines, doc.lines);
         assert_eq!(restored.cur, Pos::new(1, 5));
         assert!(restored.is_modified());
@@ -3576,8 +4183,10 @@ mod tests {
             text.push_str(&format!("Line {i}: sample printable text for pagination check.\n"));
         }
         let doc = Document::from_str(&text, Some(PathBuf::from("report.txt")));
-        let mut page = crate::settings::PageSetup::default();
-        page.landscape = true;
+        let page = crate::settings::PageSetup {
+            landscape: true,
+            ..Default::default()
+        };
         let (pdf, pages) = crate::dialogs::generate_document_pdf(&doc, &page, 11.0);
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
         assert!(pdf.ends_with(b"%%EOF\n"));
@@ -3585,5 +4194,226 @@ mod tests {
         let body = String::from_utf8_lossy(&pdf);
         assert!(body.contains("/Count "));
         assert!(body.contains("Page 1"));
+    }
+
+    #[test]
+    fn test_json_pretty_print_undo_and_invalid_safety_in_document() {
+        let mut doc = Document::from_str(
+            r#"{"z":2,"a":[1,true,"Привіт"]}"#,
+            Some(PathBuf::from("data.json")),
+        );
+        assert_eq!(doc.detected_lang_name(), "JSON");
+        assert!(doc.is_explicit_code_file());
+        assert_eq!(doc.format_json_in_place(), Ok(true));
+        assert!(doc.lines.len() >= 6);
+        assert!(doc.lines.iter().any(|l| l == "  \"a\": ["));
+        assert!(doc.is_modified());
+        assert_eq!(doc.format_json_in_place(), Ok(false));
+
+        assert!(doc.undo());
+        assert_eq!(doc.lines, vec![r#"{"z":2,"a":[1,true,"Привіт"]}"#]);
+
+        let mut bad = Document::from_str("{\"broken\": [1, }", Some(PathBuf::from("bad.json")));
+        let orig = bad.lines.clone();
+        let err = bad.format_json_in_place().expect_err("invalid json fails");
+        assert!(err.starts_with("Invalid JSON (Ln "), "{err}");
+        assert_eq!(bad.lines, orig, "invalid JSON must never modify document");
+    }
+
+    #[test]
+    fn test_code_mode_settings_and_doc_load_behavior() {
+        let mut st = NotepadSettings::default();
+        assert_eq!(st.code_mode, CodeModePref::Plain);
+        assert!(!st.initial_code_mode(false));
+        assert!(!st.initial_code_mode(true));
+
+        let mut ui = UiState::default();
+        let txt_doc = Document::from_str("hello world", Some(PathBuf::from("notes.txt")));
+        sync_doc_mode_on_load(&txt_doc, &st, &mut ui, false);
+        assert!(!ui.code_mode);
+        assert!(ui.status_notice.is_none());
+
+        let rs_doc = Document::from_str("fn main() {}", Some(PathBuf::from("main.rs")));
+        sync_doc_mode_on_load(&rs_doc, &st, &mut ui, false);
+        assert!(!ui.code_mode, "Plain preference does not force Code mode on launch");
+        assert!(
+            ui.status_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("Rust detected")),
+            "{:?}",
+            ui.status_notice
+        );
+
+        st.code_mode = CodeModePref::Auto;
+        sync_doc_mode_on_load(&txt_doc, &st, &mut ui, false);
+        assert!(!ui.code_mode, "Auto keeps .txt clutter-free");
+        sync_doc_mode_on_load(&rs_doc, &st, &mut ui, false);
+        assert!(ui.code_mode, "Auto enables Code mode for .rs");
+
+        ui.md_preview = true;
+        set_code_mode(false, &mut st, &mut ui, true);
+        assert!(!ui.code_mode);
+        assert!(!st.super_mode);
+        assert_eq!(st.code_mode, CodeModePref::Plain);
+        assert!(!ui.md_preview, "returning to Plain closes Markdown preview");
+
+        set_code_mode(true, &mut st, &mut ui, true);
+        assert!(ui.code_mode);
+        assert!(st.super_mode);
+        assert_eq!(st.code_mode, CodeModePref::Code);
+    }
+
+    #[test]
+    fn test_atomic_write_preserves_0600_mode_and_load_rejects_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("nfua-np-sec-doc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Existing file with 0600 (like ~/.ssh/id_ed25519) preserves 0600 on save, leaves no .nptmp
+        let key_path = dir.join("id_ed25519");
+        std::fs::write(&key_path, b"SECRET_KEY_V1\n").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut doc = Document::load_file(&key_path, Eol::Lf).unwrap();
+        doc.insert_text("# comment\n", TypingKind::Other);
+        doc.save_to(&key_path).unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "saving 0600 file must preserve 0600 permissions");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(left, vec!["id_ed25519".to_string()]);
+
+        // 2. Non-regular FIFO file is rejected immediately without blocking
+        let fifo = dir.join("fifo.txt");
+        let cfifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        let t0 = Instant::now();
+        let err = Document::load_file(&fifo, Eol::Lf).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(err.contains("not a regular file"), "got {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_print_pdf_never_overwrites_open_pdf_and_blocks_symlinks() {
+        let dir = env::temp_dir().join(format!("nfua-np-sec-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let open_pdf = dir.join("contract.pdf");
+        std::fs::write(&open_pdf, b"%PDF-ORIGINAL-DO-NOT-CLOBBER").unwrap();
+
+        // Default print path for an opened .pdf appends -print.pdf instead of matching open_pdf
+        let suggested = crate::dialogs::default_print_pdf_path(Some(&open_pdf));
+        assert_ne!(suggested, open_pdf);
+        assert_eq!(suggested, dir.join("contract-print.pdf"));
+
+        // Exporting directly to the currently open .pdf must fail and leave original intact
+        let err = crate::dialogs::write_exported_pdf(&open_pdf, Some(&open_pdf), b"%PDF-NEW")
+            .unwrap_err();
+        assert!(err.contains("currently open"), "got {err}");
+        assert_eq!(
+            std::fs::read(&open_pdf).unwrap(),
+            b"%PDF-ORIGINAL-DO-NOT-CLOBBER"
+        );
+
+        // Symlink destination is also rejected
+        let link_pdf = dir.join("link.pdf");
+        std::os::unix::fs::symlink(&open_pdf, &link_pdf).unwrap();
+        let lerr =
+            crate::dialogs::write_exported_pdf(&link_pdf, Some(&open_pdf), b"%PDF-NEW").unwrap_err();
+        assert!(lerr.contains("symlink"), "got {lerr}");
+
+        // Exporting to the separate suggested path succeeds atomically with 0600 mode
+        crate::dialogs::write_exported_pdf(&suggested, Some(&open_pdf), b"%PDF-1.4\n%%EOF\n")
+            .unwrap();
+        assert!(suggested.exists());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&suggested).unwrap().permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_notepad_pid_and_rundir_never_uses_shared_tmp() {
+        let rundir = crate::settings::rundir();
+        let uid = unsafe { libc::geteuid() };
+        assert_ne!(
+            rundir,
+            PathBuf::from(format!("/tmp/nfua-notepad-{uid}")),
+            "rundir must never fall back to predictable shared /tmp path"
+        );
+
+        // Self PID is valid; spawning an unrelated binary like `sleep` is rejected by /proc/<pid>/exe check
+        assert!(crate::settings::is_notepad_pid(std::process::id() as i32));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn sleep");
+        let sleep_pid = child.id() as i32;
+        assert!(
+            !crate::settings::is_notepad_pid(sleep_pid),
+            "sleep process must not verify as nfua-notepad"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn test_stale_layout_hit_test_and_pos_to_xy_never_panic_after_shrink() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let mut doc = Document::from_str("first line\nsecond long line\nthird line\nfourth line", None);
+        let st = NotepadSettings::default();
+        let ui = UiState::default();
+        let mut surf = nfua_common_rs::shm_surface::ShmSurface::new_offscreen(800, 600);
+        let mut layout = render_frame(
+            &mut surf,
+            &mut text,
+            &mut ed_font,
+            &doc,
+            &st,
+            &ui,
+            1.0,
+            true,
+            (0, 120, 215),
+        );
+
+        // Shrink doc drastically without updating stale layout yet:
+        // stale visual_rows now reference line 2/3 & columns past new line length.
+        doc.lines = vec!["a".to_string()];
+        doc.set_cursor(Pos::new(0, 1), false);
+
+        // Neither hit_test_editor nor pos_to_xy nor ensure_caret_visible may panic on stale layout
+        let _ = hit_test_editor(&mut ed_font, &doc, &st, &ui, &layout, 1.0, (200, 200));
+        let _ = pos_to_xy(&mut ed_font, &doc, &st, &ui, &layout, 1.0, Pos::new(3, 12));
+        let mut ui2 = ui.clone();
+        ensure_caret_visible(&mut ed_font, &doc, &st, &mut ui2, &layout, 1.0);
+
+        // Refreshing layout resynchronizes visual_rows to the new single-line doc
+        refresh_layout(
+            &mut layout,
+            &mut text,
+            &mut ed_font,
+            &doc,
+            &st,
+            &ui,
+            800,
+            600,
+            1.0,
+        );
+        assert_eq!(layout.visual_rows.len(), 1);
+        assert_eq!(layout.visual_rows[0].line, 0);
+        assert_eq!(layout.visual_rows[0].col_end, 1);
     }
 }

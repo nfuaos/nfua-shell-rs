@@ -80,14 +80,15 @@ fn read_ntfs_ro() -> Vec<NtfsRoMount> {
     let mut out = Vec::new();
     for line in raw.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4 && matches!(cols[2], "ntfs" | "ntfs3" | "fuseblk") {
-            if cols[3].split(',').any(|o| o == "ro") {
-                out.push(NtfsRoMount {
-                    device: cols[0].to_string(),
-                    mount: cols[1].to_string(),
-                    fs: cols[2].to_string(),
-                });
-            }
+        if cols.len() >= 4
+            && matches!(cols[2], "ntfs" | "ntfs3" | "fuseblk")
+            && cols[3].split(',').any(|o| o == "ro")
+        {
+            out.push(NtfsRoMount {
+                device: cols[0].to_string(),
+                mount: cols[1].to_string(),
+                fs: cols[2].to_string(),
+            });
         }
     }
     out

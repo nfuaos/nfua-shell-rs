@@ -15,6 +15,8 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::draw_card;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB,
     XK_UP,
@@ -45,7 +47,8 @@ use crate::ntfs_fstab;
 use crate::palette::{Palette, Rgb};
 use crate::ui::{
     blend_rgb, compute_segment_widths, draw_hatch, elide_dots, fill_rounded_rect,
-    fill_rounded_top_bar, fs_badge_colors, px, stroke_rounded_rect, Rect,
+    fill_rounded_top_bar, fs_badge_colors, mask_rounded_outer_corners, px, stroke_rounded_rect,
+    Rect,
 };
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -228,6 +231,7 @@ pub(crate) fn wrap_lines(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_button(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -241,8 +245,9 @@ pub(crate) fn draw_button(
     pal: &Palette,
 ) {
     let one = px(1, scale).max(1);
-    let rad = px(5, scale);
+    let rad = r.h / 2;
     let lpx = 12.0f32;
+    let is_filled = enabled && (danger || is_default);
     let (bg, border, fg, role) = if !enabled {
         (pal.pill_disabled_bg, pal.line, pal.disabled_text, FontRole::UiRegular)
     } else if danger {
@@ -251,10 +256,10 @@ pub(crate) fn draw_button(
         } else {
             pal.danger_button
         };
-        (b, pal.danger_band, (255, 255, 255), FontRole::UiBold)
+        (b, b, (255, 255, 255), FontRole::UiBold)
     } else if is_default {
         let b = if hovered {
-            blend_rgb(pal.accent, (255, 255, 255), 0.14)
+            blend_rgb(pal.accent, if pal.light { (0, 0, 0) } else { (255, 255, 255) }, 0.14)
         } else {
             pal.accent
         };
@@ -265,22 +270,99 @@ pub(crate) fn draw_button(
         (pal.button_bg, pal.border, pal.text, FontRole::UiRegular)
     };
     fill_rounded_rect(surf, r, rad, bg);
-    stroke_rounded_rect(surf, r, rad, one, border);
+    if !is_filled {
+        stroke_rounded_rect(surf, r, rad, one, border);
+    }
 
-    let lm = text.layout_line(label, lpx, scale, role);
-    let tx = r.x + (r.w - lm.width_phys) / 2;
+    let max_tw = (r.w - px(12, scale)).max(12);
+    let shown = elide_dots(text, label, max_tw, lpx, scale, role);
+    let lm = text.layout_line(&shown, lpx, scale, role);
+    let tx = r.x + ((r.w - lm.width_phys) / 2).max(px(6, scale));
     let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
     surf.draw_text(
         text,
-        tx.max(r.x + px(4, scale)),
+        tx,
         ty,
         r.right() - px(4, scale),
-        label,
+        &shown,
         lpx,
         scale,
         role,
         fg,
     );
+}
+
+fn draw_pill_tab_strip(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    track: Rect,
+    tabs: &[&str],
+    active: usize,
+    scale: f32,
+    pal: &Palette,
+) -> Vec<Rect> {
+    let one = px(1, scale).max(1);
+    let track_rad = track.h / 2;
+    fill_rounded_rect(surf, track, track_rad, pal.toolbar_bg);
+    stroke_rounded_rect(surf, track, track_rad, one, pal.border);
+
+    let pad_in = px(3, scale);
+    let pill_h = (track.h - pad_in * 2).max(px(16, scale));
+    let pill_y = track.y + pad_in;
+    let pill_rad = pill_h / 2;
+    let gap = px(3, scale);
+    let n = tabs.len().max(1);
+    let avail = (track.w - pad_in * 2 - gap * (n as i32 - 1)).max(40);
+    let desired: Vec<i32> = tabs
+        .iter()
+        .map(|t| text.layout_line(t, 11.5, scale, FontRole::UiBold).width_phys + px(14, scale))
+        .collect();
+    let sum_d: i32 = desired.iter().sum::<i32>().max(1);
+    let mut rx = track.x + pad_in;
+    let mut rects = Vec::with_capacity(n);
+    for (i, &t) in tabs.iter().enumerate() {
+        let rem = track.right() - pad_in - rx;
+        let rw = if i + 1 == n {
+            rem
+        } else {
+            let reserve = (n - 1 - i) as i32 * (px(36, scale) + gap);
+            (((desired[i] as i64 * avail as i64) / sum_d as i64) as i32)
+                .max(px(36, scale))
+                .min((rem - reserve).max(20))
+        };
+        let r = Rect::new(rx, pill_y, rw.max(20), pill_h);
+        rx += rw.max(20) + gap;
+        let sel = i == active;
+        if sel {
+            fill_rounded_rect(surf, r, pill_rad, pal.accent);
+        }
+        let role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
+        let fg = if sel { pal.on_accent } else { pal.text_dim };
+        let shown = elide_dots(text, t, (r.w - px(10, scale)).max(12), 11.5, scale, role);
+        let lm = text.layout_line(&shown, 11.5, scale, role);
+        let tx = r.x + ((r.w - lm.width_phys) / 2).max(px(4, scale));
+        let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+        surf.draw_text(text, tx, ty, r.right() - px(4, scale), &shown, 11.5, scale, role, fg);
+        rects.push(r);
+    }
+    rects
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_modal_section_header(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    max_x: i32,
+    title: &str,
+    scale: f32,
+    pal: &Palette,
+) {
+    let bw = px(3, scale).max(2);
+    fill_rounded_rect(surf, Rect::new(x, y + px(1, scale), bw, px(15, scale)), bw / 2, pal.accent);
+    let lm = text.layout_line(title, 12.0, scale, FontRole::UiBold);
+    surf.draw_text(text, x + bw + px(7, scale), y + lm.ascent_phys, max_x, title, 12.0, scale, FontRole::UiBold, pal.text);
 }
 
 fn draw_minimap(
@@ -293,17 +375,18 @@ fn draw_minimap(
 ) {
     let one = px(1, scale).max(1);
     let two = px(2, scale).max(2);
-    let rad = px(4, scale);
+    let rad = px(6, scale);
     let band_h = px(4, scale);
-    let sep = px(4, scale);
-    let pad = px(6, scale);
+    let sep = px(5, scale);
+    let pad = px(7, scale);
     let lpx = 11.0f32;
     let hatch_step = px(7, scale).max(5);
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.map_bg);
+    fill_rounded_rect(surf, r, px(8, scale), pal.map_bg);
+    stroke_rounded_rect(surf, r, px(8, scale), one, pal.line);
 
     let fallback = vec![MiniSeg {
         kind: "none".into(),
-        title: "(the disk is gone: powered off)".into(),
+        title: i18n::tr("(the disk is gone: powered off)").into(),
         fs: String::new(),
         size: 1,
         id: "none".into(),
@@ -311,13 +394,15 @@ fn draw_minimap(
     }];
     let list = if segs.is_empty() { &fallback } else { segs };
     let sizes: Vec<u64> = list.iter().map(|s| s.size.max(1)).collect();
-    let min_w = px(70, scale).min(r.w / (list.len() as i32).max(1));
-    let widths = compute_segment_widths(&sizes, r.w, min_w, sep);
+    let inset = px(4, scale);
+    let ir = Rect::new(r.x + inset, r.y + inset, (r.w - inset * 2).max(20), (r.h - inset * 2).max(20));
+    let min_w = px(72, scale).min(ir.w / (list.len() as i32).max(1));
+    let widths = compute_segment_widths(&sizes, ir.w, min_w, sep);
 
     let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-    let mut x = r.x;
+    let mut x = ir.x;
     for (s, sw) in list.iter().zip(widths.iter().copied()) {
-        let sr = Rect::new(x, r.y, sw, r.h);
+        let sr = Rect::new(x, ir.y, sw, ir.h);
         let is_gap = s.kind != "volume";
         let base_bg = if is_gap { pal.part_unalloc_bg } else { pal.part_bg };
         let tile_bg = if s.hl {
@@ -335,14 +420,18 @@ fn draw_minimap(
             );
             draw_hatch(surf, body, hatch_step, one, pal.hatch);
         }
-        fill_rounded_top_bar(
-            surf,
-            sr,
-            band_h,
-            rad,
-            if is_gap { pal.band_free } else { pal.band_primary },
-        );
-        let line1 = elide_dots(text, &s.title, (sr.w - 2 * pad).max(0), lpx, scale, FontRole::UiBold);
+        let stripe = if is_gap {
+            pal.band_free
+        } else if s.fs.eq_ignore_ascii_case("vfat") || s.fs.eq_ignore_ascii_case("fat32") {
+            pal.band_efi
+        } else if s.fs.eq_ignore_ascii_case("swap") {
+            pal.band_swap
+        } else {
+            pal.band_primary
+        };
+        fill_rounded_top_bar(surf, sr, band_h, rad, stripe);
+        let disp_title = i18n::tr_dyn(&s.title);
+        let line1 = elide_dots(text, &disp_title, (sr.w - 2 * pad).max(0), lpx, scale, FontRole::UiBold);
         let y1 = sr.y + band_h + px(4, scale) + lm.ascent_phys;
         surf.draw_text(
             text,
@@ -356,8 +445,12 @@ fn draw_minimap(
             pal.part_text,
         );
         if s.kind != "none" {
-            let sub = format!("{} {}", format_gb(s.size), s.fs).trim().to_string();
-            let line2 = elide_dots(text, &sub, (sr.w - 2 * pad).max(0), lpx, scale, FontRole::UiRegular);
+            let sub = if s.fs.is_empty() {
+                format_gb(s.size)
+            } else {
+                format!("{} \u{00b7} {}", format_gb(s.size), s.fs)
+            };
+            let line2 = elide_dots(text, &sub, (sr.w - 2 * pad).max(0), 10.5, scale, FontRole::UiRegular);
             let y2 = y1 + lm.line_height_phys + px(1, scale);
             surf.draw_text(
                 text,
@@ -365,7 +458,7 @@ fn draw_minimap(
                 y2,
                 sr.right() - pad,
                 &line2,
-                lpx,
+                10.5,
                 scale,
                 FontRole::UiRegular,
                 pal.part_dim,
@@ -384,6 +477,7 @@ fn draw_minimap(
 // About Dialog (F1 / Help -> About Disk Management)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_about_diskmgmt(
     conn: &RustConnection,
     screen_num: usize,
@@ -394,31 +488,42 @@ pub fn show_about_diskmgmt(
     light: bool,
     on_host_expose: &mut dyn FnMut(),
 ) {
-    let summary = format!(
-        "Manages disks, partitions, and volumes ({} disks, {} volumes) using native block-device inspection and UDisks2.",
-        format_commas(lay.disks.len() as u64),
-        format_commas(lay.volumes.len() as u64)
-    );
+    let summary = if i18n::current_locale() == "en" {
+        format!(
+            "Manages disks, partitions, and volumes ({} disks, {} volumes) using native block-device inspection and UDisks2.",
+            format_commas(lay.disks.len() as u64),
+            format_commas(lay.volumes.len() as u64)
+        )
+    } else {
+        format!(
+            "{} — {}: {}, {}: {}",
+            i18n::tr("Disk Management"),
+            i18n::tr("Disks"),
+            format_commas(lay.disks.len() as u64),
+            i18n::tr("Volumes"),
+            format_commas(lay.volumes.len() as u64),
+        )
+    };
     let info = AboutInfo {
-        app_name: "Disk Management",
+        app_name: i18n::tr("Disk Management"),
         version: "1.0.0",
         summary: &summary,
         bullets: &[
-            "Top and bottom panes switchable between Volume List, Disk List, and Graphical View",
-            "Format, create, delete, shrink, or extend partitions, labels, drive letters, mount, and repair",
-            "3-tier safety confirmations with dry-run plans via UDisks2 and polkit; running system disks stay protected",
-            "Live block-device and mount-table monitoring with zero-flicker 200% HiDPI rendering",
+            i18n::tr("Top and bottom panes switchable between Volume List, Disk List, and Graphical View"),
+            i18n::tr("Format, create, delete, shrink, or extend partitions, labels, drive letters, mount, and repair"),
+            i18n::tr("3-tier safety confirmations with dry-run plans via UDisks2 and polkit; running system disks stay protected"),
+            i18n::tr("Live block-device and mount-table monitoring with zero-flicker 200% HiDPI rendering"),
         ],
         shortcuts: &[
-            ("F5", "Refresh disks and volumes"),
-            ("F1", "About Disk Management"),
-            ("Alt+Enter / Enter", "Open properties for selection"),
-            ("Arrow keys", "Navigate items in Graphical View"),
-            ("Home / End", "Jump to first or last item in disk row"),
-            ("Shift+F10 / Menu", "Open context menu"),
-            ("Ctrl+C", "Copy selected disk or volume summary"),
+            ("F5", i18n::tr("Refresh disks and volumes")),
+            ("F1", i18n::tr("About Disk Management")),
+            ("Alt+Enter / Enter", i18n::tr("Open properties for selection")),
+            (i18n::tr("Arrow keys"), i18n::tr("Navigate items in Graphical View")),
+            (i18n::tr("Home / End"), i18n::tr("Jump to first or last item in disk row")),
+            ("Shift+F10 / Menu", i18n::tr("Open context menu")),
+            ("Ctrl+C", i18n::tr("Copy selected disk or volume summary")),
         ],
-        footer: "Changes are logged in ~/.config/nfua/diskmgmt/changes.log.",
+        footer: i18n::tr("Changes are logged in ~/.config/nfua/diskmgmt/changes.log."),
     };
     dialogs::show_about_dialog(conn, screen_num, parent, text, scale, light, &info, on_host_expose);
 }
@@ -427,6 +532,7 @@ pub fn show_about_diskmgmt(
 // Tier A Refusal / Info / Agent-Gate Modal
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_message_modal(
     conn: &RustConnection,
     screen_num: usize,
@@ -440,12 +546,14 @@ pub fn show_message_modal(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) {
-    let w = px(480, scale) as u32;
+    let disp_title = i18n::tr_dyn(title);
+    let disp_msg = i18n::tr_dyn(message);
+    let w = px(500, scale) as u32;
     let pad = px(14, scale);
     let lpx = 12.0f32;
     let msg_lines = wrap_lines(
         text,
-        message,
+        &disp_msg,
         w as i32 - pad * 2 - px(44, scale),
         lpx,
         scale,
@@ -463,35 +571,40 @@ pub fn show_message_modal(
     let h = (pad * 3 + (msg_lines.len().max(2) as i32 * lh) + det_h + px(48, scale))
         .clamp(px(140, scale), px(520, scale)) as u32;
 
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, title, w, h) else {
+    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &disp_title, w, h) else {
         return;
     };
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let one = px(1, scale).max(1);
 
-    let ok_w = px(84, scale);
+    let ok_lbl = i18n::tr("OK");
+    let ok_w = (text.layout_line(ok_lbl, 12.0, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(84, scale));
     let ok_h = px(26, scale);
     let ok_r = Rect::new(w as i32 - pad - ok_w, h as i32 - pad - ok_h, ok_w, ok_h);
 
     let mut hover_ok = false;
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hover_ok: bool| {
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
+        let card_r = Rect::new(pad, pad, w as i32 - pad * 2, (ok_r.y - pad * 2).max(px(60, scale)));
+        draw_card(surf, card_r.x, card_r.y, card_r.w, card_r.h, scale, &pal.tok);
+        let ip = px(14, scale);
         let ic_sz = px(32, scale);
         if is_warn {
-            draw_warning_triangle(surf, pad, pad, ic_sz);
+            draw_warning_triangle(surf, card_r.x + ip, card_r.y + ip, ic_sz);
         } else {
-            draw_drive_icon(surf, pad, pad, ic_sz, DriveIconKind::Disk, false);
+            draw_drive_icon(surf, card_r.x + ip, card_r.y + ip, ic_sz, DriveIconKind::Disk, false);
         }
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-        let tx = pad + ic_sz + px(12, scale);
-        let mut ty = pad;
+        let tx = card_r.x + ip + ic_sz + px(12, scale);
+        let mut ty = card_r.y + ip;
         for ln in &msg_lines {
             surf.draw_text(
                 text,
                 tx,
                 ty + lm.ascent_phys,
-                w as i32 - pad,
+                card_r.right() - ip,
                 ln,
                 lpx,
                 scale,
@@ -501,21 +614,22 @@ pub fn show_message_modal(
             ty += lh;
         }
         if !det_lines.is_empty() {
-            let box_y = (ty + px(8, scale)).max(pad + ic_sz + px(10, scale));
-            let box_r = Rect::new(pad, box_y, w as i32 - pad * 2, (ok_r.y - box_y - px(10, scale)).max(px(40, scale)));
-            surf.fill_rect(box_r.x, box_r.y, box_r.w, box_r.h, pal.field_bg);
-            surf.stroke_rect(box_r.x, box_r.y, box_r.w, box_r.h, one, pal.border);
+            let box_y = (ty + px(10, scale)).max(card_r.y + ip + ic_sz + px(10, scale));
+            let box_r = Rect::new(card_r.x + ip, box_y, card_r.w - ip * 2, (card_r.bottom() - box_y - ip).max(px(40, scale)));
+            let brad = px(8, scale).min((box_r.w.min(box_r.h) / 2).max(0));
+            fill_rounded_rect(surf, box_r, brad, pal.field_bg);
+            stroke_rounded_rect(surf, box_r, brad, one, pal.border);
             let dlm = text.layout_line("A", 11.0, scale, FontRole::UiRegular);
-            let mut dy = box_r.y + px(6, scale);
+            let mut dy = box_r.y + px(8, scale);
             for ln in det_lines.iter().take(10) {
-                if dy + px(14, scale) > box_r.bottom() {
+                if dy + px(14, scale) > box_r.bottom() - px(4, scale) {
                     break;
                 }
                 surf.draw_text(
                     text,
-                    box_r.x + px(6, scale),
+                    box_r.x + px(8, scale),
                     dy + dlm.ascent_phys,
-                    box_r.right() - px(6, scale),
+                    box_r.right() - px(8, scale),
                     ln,
                     11.0,
                     scale,
@@ -525,7 +639,7 @@ pub fn show_message_modal(
                 dy += px(15, scale);
             }
         }
-        draw_button(surf, text, ok_r, "OK", true, hover_ok, true, false, scale, pal);
+        draw_button(surf, text, ok_r, ok_lbl, true, hover_ok, true, false, scale, pal);
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
     };
@@ -585,6 +699,7 @@ pub fn show_message_modal(
 /// exact typed `confirm_word` field, countdown timer, Cancel default).
 /// Returns `true` ONLY when the user typed the exact `confirm_word`, waited for
 /// the countdown, and clicked the red danger action button.
+#[allow(clippy::too_many_arguments)]
 pub fn show_confirm_tier_b(
     conn: &RustConnection,
     screen_num: usize,
@@ -595,22 +710,23 @@ pub fn show_confirm_tier_b(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
-    let w = px(620, scale) as u32;
+    let w = px(660, scale) as u32;
     let pad = px(14, scale);
     let lpx = 12.0f32;
     let inner_w = w as i32 - pad * 2;
     let one = px(1, scale).max(1);
+    let plan_title = i18n::tr_dyn(&plan.title);
 
     let q_lines = if plan.question.is_empty() {
         Vec::new()
     } else {
-        wrap_lines(text, &plan.question, inner_w, lpx, scale, FontRole::UiRegular)
+        wrap_lines(text, &i18n::tr_dyn(&plan.question), inner_w, lpx, scale, FontRole::UiRegular)
     };
     let mut warn_wrapped: Vec<Vec<String>> = Vec::new();
     for witem in &plan.warnings {
         warn_wrapped.push(wrap_lines(
             text,
-            witem,
+            &i18n::tr_dyn(witem),
             inner_w - px(16, scale),
             lpx,
             scale,
@@ -638,9 +754,9 @@ pub fn show_confirm_tier_b(
     let type_h = px(20, scale) + px(28, scale) + px(10, scale);
     let btn_h_area = px(38, scale);
     let total_h = (band_h + pad * 2 + q_h + w_h + maps_h + dry_h + type_h + btn_h_area)
-        .clamp(px(360, scale), px(680, scale)) as u32;
+        .clamp(px(360, scale), px(700, scale)) as u32;
 
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &plan.title, w, total_h) else {
+    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &plan_title, w, total_h) else {
         return false;
     };
     let depth = conn.setup().roots[screen_num].root_depth;
@@ -651,10 +767,15 @@ pub fn show_confirm_tier_b(
     let mut typed = String::new();
     let mut hover_btn: Option<u8> = None; // 1 = ok, 2 = cancel
 
+    let verb_disp = i18n::tr_dyn(action_verb(&plan.action));
+    let cancel_lbl = i18n::tr("Cancel");
+    let sample_ok = format!("{verb_disp} (5)");
+    let ok_w = (text.layout_line(&sample_ok, 12.0, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(116, scale));
+    let cancel_w = (text.layout_line(cancel_lbl, 12.0, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(88, scale));
     let btn_h = px(26, scale);
     let btn_y = total_h as i32 - pad - btn_h;
-    let cancel_w = px(84, scale);
-    let ok_w = px(112, scale);
     let cancel_r = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
@@ -673,7 +794,7 @@ pub fn show_confirm_tier_b(
         let lm_b = text.layout_line("A", lpx, scale, FontRole::UiBold);
         let lm_r = text.layout_line("A", lpx, scale, FontRole::UiRegular);
         let h_tx = pad + ic_sz + px(12, scale);
-        let head_line = format!("{}: {}", plan.title, plan.item_name);
+        let head_line = format!("{plan_title}: {}", plan.item_name);
         surf.draw_text(
             text,
             h_tx,
@@ -686,9 +807,24 @@ pub fn show_confirm_tier_b(
             pal.danger_text,
         );
         let sub_line = if plan.is_volume {
-            format!("on {} ({}). This cannot be undone.", plan.disk_name, plan.disk_model)
-        } else {
+            if i18n::current_locale() == "en" {
+                format!("on {} ({}). This cannot be undone.", plan.disk_name, plan.disk_model)
+            } else {
+                format!(
+                    "{} ({}). {}",
+                    plan.disk_name,
+                    plan.disk_model,
+                    i18n::tr("This action cannot be undone.")
+                )
+            }
+        } else if i18n::current_locale() == "en" {
             format!("{}. This cannot be undone.", plan.disk_model)
+        } else {
+            format!(
+                "{}. {}",
+                plan.disk_model,
+                i18n::tr("This action cannot be undone.")
+            )
         };
         surf.draw_text(
             text,
@@ -730,7 +866,7 @@ pub fn show_confirm_tier_b(
                 pad,
                 y + lm_b.ascent_phys,
                 w as i32 - pad,
-                "What is on it:",
+                i18n::tr("What is on it:"),
                 lpx,
                 scale,
                 FontRole::UiBold,
@@ -770,7 +906,14 @@ pub fn show_confirm_tier_b(
         }
 
         // Before / After MiniMaps
-        let lbl_w = px(52, scale);
+        let before_lbl = i18n::tr("Before:");
+        let after_lbl = i18n::tr("After:");
+        let lbl_w = text
+            .layout_line(before_lbl, lpx, scale, FontRole::UiRegular)
+            .width_phys
+            .max(text.layout_line(after_lbl, lpx, scale, FontRole::UiRegular).width_phys)
+            + px(10, scale);
+        let lbl_w = lbl_w.clamp(px(52, scale), px(120, scale));
         let map_h = px(48, scale);
         let map_w = inner_w - lbl_w;
         surf.draw_text(
@@ -778,7 +921,7 @@ pub fn show_confirm_tier_b(
             pad,
             y + (map_h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys,
             pad + lbl_w,
-            "Before:",
+            before_lbl,
             lpx,
             scale,
             FontRole::UiRegular,
@@ -798,7 +941,7 @@ pub fn show_confirm_tier_b(
             pad,
             y + (map_h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys,
             pad + lbl_w,
-            "After:",
+            after_lbl,
             lpx,
             scale,
             FontRole::UiRegular,
@@ -820,25 +963,25 @@ pub fn show_confirm_tier_b(
             pad,
             y + lm_r.ascent_phys,
             w as i32 - pad,
-            "Dry run: the exact udisks calls (the administrator password is asked for each):",
+            i18n::tr("Dry run: the exact udisks calls (the administrator password is asked for each):"),
             lpx,
             scale,
             FontRole::UiRegular,
             pal.text,
         );
         y += lh + px(4, scale);
-        let dry_box_h = (dry_lines.len().clamp(2, 5) as i32 * px(16, scale)) + px(8, scale);
+        let dry_box_h = (dry_lines.len().clamp(2, 5) as i32 * px(16, scale)) + px(10, scale);
         let dry_r = Rect::new(pad, y, inner_w, dry_box_h);
-        surf.fill_rect(dry_r.x, dry_r.y, dry_r.w, dry_r.h, pal.field_bg);
-        surf.stroke_rect(dry_r.x, dry_r.y, dry_r.w, dry_r.h, one, pal.border);
-        let mut dy = dry_r.y + px(4, scale);
+        fill_rounded_rect(surf, dry_r, px(8, scale), pal.field_bg);
+        stroke_rounded_rect(surf, dry_r, px(8, scale), one, pal.border);
+        let mut dy = dry_r.y + px(5, scale);
         for ln in dry_lines.iter().take(5) {
-            let shown = elide_dots(text, ln, dry_r.w - px(10, scale), 11.0, scale, FontRole::UiRegular);
+            let shown = elide_dots(text, ln, dry_r.w - px(16, scale), 11.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
-                dry_r.x + px(5, scale),
+                dry_r.x + px(8, scale),
                 dy + lm_r.ascent_phys,
-                dry_r.right() - px(5, scale),
+                dry_r.right() - px(8, scale),
                 &shown,
                 11.0,
                 scale,
@@ -850,25 +993,26 @@ pub fn show_confirm_tier_b(
         y = dry_r.bottom() + px(10, scale);
 
         // Typed confirmation prompt + input box
-        let prompt_pre = "To continue, type ";
+        let prompt_pre = i18n::tr("To continue, type ");
+        let prompt_post = i18n::tr(" below:");
         let pre_w = text.layout_line(prompt_pre, lpx, scale, FontRole::UiRegular).width_phys;
         let word_w = text.layout_line(&plan.confirm_word, lpx, scale, FontRole::UiBold).width_phys;
         surf.draw_text(text, pad, y + lm_r.ascent_phys, w as i32 - pad, prompt_pre, lpx, scale, FontRole::UiRegular, pal.text);
         surf.draw_text(text, pad + pre_w, y + lm_b.ascent_phys, w as i32 - pad, &plan.confirm_word, lpx, scale, FontRole::UiBold, pal.text);
-        surf.draw_text(text, pad + pre_w + word_w, y + lm_r.ascent_phys, w as i32 - pad, " below:", lpx, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad + pre_w + word_w, y + lm_r.ascent_phys, w as i32 - pad, prompt_post, lpx, scale, FontRole::UiRegular, pal.text);
         y += lh + px(4, scale);
 
-        let inp_h = px(26, scale);
+        let inp_h = px(28, scale);
         let inp_r = Rect::new(pad, y, inner_w, inp_h);
-        surf.fill_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, pal.field_bg);
-        surf.stroke_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, one, pal.field_border);
+        fill_rounded_rect(surf, inp_r, px(8, scale), pal.field_bg);
+        stroke_rounded_rect(surf, inp_r, px(8, scale), one, pal.accent);
         let inp_ty = inp_r.y + (inp_r.h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys;
         if typed.is_empty() {
             surf.draw_text(
                 text,
-                inp_r.x + px(6, scale),
+                inp_r.x + px(9, scale),
                 inp_ty,
-                inp_r.right() - px(6, scale),
+                inp_r.right() - px(9, scale),
                 &plan.confirm_word,
                 lpx,
                 scale,
@@ -878,30 +1022,29 @@ pub fn show_confirm_tier_b(
         } else {
             let tw = surf.draw_text(
                 text,
-                inp_r.x + px(6, scale),
+                inp_r.x + px(9, scale),
                 inp_ty,
-                inp_r.right() - px(8, scale),
+                inp_r.right() - px(9, scale),
                 typed,
                 lpx,
                 scale,
                 FontRole::UiRegular,
                 pal.field_text,
             );
-            // Caret
             surf.fill_rect(
-                (inp_r.x + px(6, scale) + tw + one).min(inp_r.right() - px(4, scale)),
-                inp_r.y + px(4, scale),
-                one,
-                inp_r.h - px(8, scale),
-                pal.field_text,
+                (inp_r.x + px(9, scale) + tw + one).min(inp_r.right() - px(6, scale)),
+                inp_r.y + px(5, scale),
+                one.max(2),
+                inp_r.h - px(10, scale),
+                pal.accent,
             );
         }
 
         // Buttons (Cancel is default; red OK enabled only when exact match + countdown done)
         let ok_lbl = if secs_left > 0 {
-            format!("{} ({secs_left})", action_verb(&plan.action))
+            format!("{verb_disp} ({secs_left})")
         } else {
-            action_verb(&plan.action).to_string()
+            verb_disp.to_string()
         };
         draw_button(
             surf,
@@ -919,7 +1062,7 @@ pub fn show_confirm_tier_b(
             surf,
             text,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             true,
             hover_btn == Some(2),
             true,
@@ -941,6 +1084,9 @@ pub fn show_confirm_tier_b(
     };
 
     let (mut last_secs, mut last_can) = compute_state(&typed);
+    let mut pressed_btn: Option<u8> = None;
+    let mut lkeys = LabelKeys::from_connection(conn);
+    let clip = nfua_common_rs::clipboard::ClipboardManager::new(conn).ok();
     render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
     let _ = conn.map_window(zwin.window);
     let _ = conn.set_input_focus(InputFocus::PARENT, zwin.window, x11rb::CURRENT_TIME);
@@ -961,6 +1107,9 @@ pub fn show_confirm_tier_b(
                     render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
                 }
                 Event::Expose(e) if e.window == parent => on_host_expose(),
+                Event::MappingNotify(_) => {
+                    lkeys = LabelKeys::from_connection(conn);
+                }
                 Event::ClientMessage(cm) if cm.window == zwin.window => {
                     if cm.data.as_data32()[0] == zwin.wm_delete_window {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
@@ -980,13 +1129,33 @@ pub fn show_confirm_tier_b(
                         render(&mut surf, text, &typed, last_secs, last_can, hover_btn);
                     }
                 }
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let (_, can) = compute_state(&typed);
+                    pressed_btn = if ok_r.contains(bx, by) && can {
+                        Some(1)
+                    } else if cancel_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                }
                 Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    let was = pressed_btn.take();
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let now = if ok_r.contains(bx, by) {
+                        Some(1)
+                    } else if cancel_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
                     let (s, c) = compute_state(&typed);
-                    if ok_r.contains(b.event_x as i32, b.event_y as i32) && c {
+                    if was == Some(1) && now == Some(1) && c {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return true;
                     }
-                    if cancel_r.contains(b.event_x as i32, b.event_y as i32) {
+                    if was == Some(2) && now == Some(2) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
                     }
@@ -994,8 +1163,10 @@ pub fn show_confirm_tier_b(
                     last_can = c;
                 }
                 Event::KeyPress(k) if k.event == zwin.window => {
+                    let ctrl = k.state.contains(KeyButMask::CONTROL);
                     let shift = k.state.contains(KeyButMask::SHIFT);
                     let ks = pkeys.shifted_keysym(k.detail, shift);
+                    let g0 = pkeys.group0_keysym(k.detail);
                     if ks == XK_ESCAPE {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
@@ -1004,10 +1175,26 @@ pub fn show_confirm_tier_b(
                     if ks == XK_RETURN || ks == XK_KP_ENTER {
                         continue;
                     }
-                    if ks == XK_BACKSPACE {
+                    if ctrl && (g0 == b'v' as u32 || g0 == b'V' as u32) {
+                        if let Some(pasted) = clip
+                            .as_ref()
+                            .and_then(|c| c.read_text(conn, zwin.window, false, Duration::from_millis(200)))
+                        {
+                            for ch in pasted.chars() {
+                                if ch.is_control() {
+                                    continue;
+                                }
+                                if typed.chars().count() < 128 {
+                                    typed.push(ch);
+                                }
+                            }
+                        }
+                    } else if ctrl && (g0 == b'u' as u32 || g0 == b'U' as u32 || g0 == b'a' as u32 || g0 == b'A' as u32) {
+                        typed.clear();
+                    } else if ks == XK_BACKSPACE {
                         typed.pop();
-                    } else if let Some(ch) = keysym_to_ascii_char(ks) {
-                        if typed.len() < 128 {
+                    } else if let Some(ch) = lkeys.text_char(k.detail, u16::from(k.state), ks) {
+                        if typed.chars().count() < 128 {
                             typed.push(ch);
                         }
                     }
@@ -1026,6 +1213,7 @@ pub fn show_confirm_tier_b(
 // Tier C Normal Confirmation Dialog (`question_c`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_confirm_tier_c(
     conn: &RustConnection,
     screen_num: usize,
@@ -1036,14 +1224,19 @@ pub fn show_confirm_tier_c(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
-    let w = px(500, scale) as u32;
+    let w = px(520, scale) as u32;
     let pad = px(14, scale);
     let lpx = 12.0f32;
     let ic_sz = px(32, scale);
     let tx = pad + ic_sz + px(12, scale);
     let msg_w = w as i32 - tx - pad;
-    let q_lines = wrap_lines(text, &plan.question, msg_w, lpx, scale, FontRole::UiRegular);
-    let warn_text = plan.warnings.join("\n");
+    let q_lines = wrap_lines(text, &i18n::tr_dyn(&plan.question), msg_w, lpx, scale, FontRole::UiRegular);
+    let warn_text: String = plan
+        .warnings
+        .iter()
+        .map(|s| i18n::tr_dyn(s).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
     let w_lines = if warn_text.is_empty() {
         Vec::new()
     } else {
@@ -1058,21 +1251,30 @@ pub fn show_confirm_tier_c(
     let lh = px(16, scale);
     let body_h = ((q_lines.len() + w_lines.len()).max(2) as i32 * lh) + px(16, scale);
     let dry_h = (dry_lines.len().clamp(1, 4) as i32 * px(15, scale)) + px(28, scale);
-    let h = (pad * 3 + body_h + dry_h + px(38, scale)).clamp(px(190, scale), px(440, scale)) as u32;
+    let h = (pad * 3 + body_h + dry_h + px(38, scale)).clamp(px(190, scale), px(460, scale)) as u32;
 
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &plan.title, w, h) else {
+    let plan_title = i18n::tr_dyn(&plan.title);
+    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &plan_title, w, h) else {
         return false;
     };
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let one = px(1, scale).max(1);
 
-    let btn_w = px(82, scale);
+    let yes_lbl = i18n::tr("Yes");
+    let no_lbl = i18n::tr("No");
+    let btn_w = text
+        .layout_line(yes_lbl, 12.0, scale, FontRole::UiBold)
+        .width_phys
+        .max(text.layout_line(no_lbl, 12.0, scale, FontRole::UiBold).width_phys)
+        + px(28, scale);
+    let btn_w = btn_w.max(px(82, scale));
     let btn_h = px(26, scale);
     let btn_y = h as i32 - pad - btn_h;
     let no_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
     let yes_r = Rect::new(no_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
     let mut hover: Option<u8> = None;
+    let mut pressed_btn: Option<u8> = None;
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hover: Option<u8>| {
         surf.clear(pal.dialog_strip);
@@ -1091,20 +1293,20 @@ pub fn show_confirm_tier_c(
             }
         }
         y = y.max(pad + ic_sz + px(8, scale)) + px(6, scale);
-        surf.draw_text(text, pad, y + lm.ascent_phys, w as i32 - pad, "Dry run (udisks calls):", 11.0, scale, FontRole::UiRegular, pal.text_dim);
+        surf.draw_text(text, pad, y + lm.ascent_phys, w as i32 - pad, i18n::tr("Dry run (udisks calls):"), 11.0, scale, FontRole::UiRegular, pal.text_dim);
         y += px(15, scale);
         let box_h = (btn_y - y - px(10, scale)).max(px(28, scale));
         let dr = Rect::new(pad, y, w as i32 - pad * 2, box_h);
-        surf.fill_rect(dr.x, dr.y, dr.w, dr.h, pal.field_bg);
-        surf.stroke_rect(dr.x, dr.y, dr.w, dr.h, one, pal.border);
-        let mut dy = dr.y + px(4, scale);
+        fill_rounded_rect(surf, dr, px(8, scale), pal.field_bg);
+        stroke_rounded_rect(surf, dr, px(8, scale), one, pal.border);
+        let mut dy = dr.y + px(6, scale);
         for ln in dry_lines.iter().take(4) {
-            let shown = elide_dots(text, ln, dr.w - px(8, scale), 11.0, scale, FontRole::UiRegular);
-            surf.draw_text(text, dr.x + px(4, scale), dy + lm.ascent_phys, dr.right() - px(4, scale), &shown, 11.0, scale, FontRole::UiRegular, pal.field_text);
+            let shown = elide_dots(text, ln, dr.w - px(14, scale), 11.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, dr.x + px(8, scale), dy + lm.ascent_phys, dr.right() - px(8, scale), &shown, 11.0, scale, FontRole::UiRegular, pal.field_text);
             dy += px(15, scale);
         }
-        draw_button(surf, text, yes_r, "Yes", true, hover == Some(1), false, false, scale, pal);
-        draw_button(surf, text, no_r, "No", true, hover == Some(2), true, false, scale, pal);
+        draw_button(surf, text, yes_r, yes_lbl, true, hover == Some(1), false, false, scale, pal);
+        draw_button(surf, text, no_r, no_lbl, true, hover == Some(2), true, false, scale, pal);
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
     };
@@ -1142,12 +1344,31 @@ pub fn show_confirm_tier_c(
                         render(&mut surf, text, hover);
                     }
                 }
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    pressed_btn = if yes_r.contains(bx, by) {
+                        Some(1)
+                    } else if no_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                }
                 Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
-                    if yes_r.contains(b.event_x as i32, b.event_y as i32) {
+                    let was = pressed_btn.take();
+                    let (bx, by) = (b.event_x as i32, b.event_y as i32);
+                    let now = if yes_r.contains(bx, by) {
+                        Some(1)
+                    } else if no_r.contains(bx, by) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    if was == Some(1) && now == Some(1) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return true;
                     }
-                    if no_r.contains(b.event_x as i32, b.event_y as i32) {
+                    if was == Some(2) && now == Some(2) {
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return false;
                     }
@@ -1185,6 +1406,7 @@ pub struct FormatParams {
     pub quick: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_format_dialog(
     conn: &RustConnection,
     screen_num: usize,
@@ -1196,15 +1418,13 @@ pub fn show_format_dialog(
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<FormatParams> {
     let title = if !v.letter.is_empty() {
-        format!("Format {}:", v.letter)
+        format!("{} {}:", i18n::tr("Format"), v.letter)
     } else {
-        format!("Format {}", v.name())
+        format!("{} {}", i18n::tr("Format"), v.name())
     };
-    let w = px(390, scale) as u32;
-    let h = px(235, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
-        return None;
-    };
+    let w = px(460, scale) as u32;
+    let h = px(250, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, &title, w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let lkeys = LabelKeys::from_connection(conn);
@@ -1220,15 +1440,33 @@ pub fn show_format_dialog(
     let mut label = v.label.clone();
     let mut quick = true;
     let mut hover: Option<u8> = None;
+    let mut pressed_btn: Option<u8> = None;
 
-    let col_x = pad + px(130, scale);
-    let field_w = w as i32 - col_x - pad;
+    let cap_lbl = i18n::tr("Capacity:");
+    let vlbl_lbl = i18n::tr("Volume label:");
+    let fs_lbl = i18n::tr("File system:");
+    let alloc_lbl = i18n::tr("Allocation unit size:");
+    let max_lw = [cap_lbl, vlbl_lbl, fs_lbl, alloc_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, lpx, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0)
+        + px(16, scale);
+    let col_x = pad + max_lw.clamp(px(130, scale), px(220, scale));
+    let field_w = (w as i32 - col_x - pad).max(px(140, scale));
     let row_h = px(26, scale);
     let label_r = Rect::new(col_x, pad + px(24, scale), field_w, row_h);
     let fs_r = Rect::new(col_x, label_r.bottom() + px(8, scale), field_w, row_h);
     let alloc_r = Rect::new(col_x, fs_r.bottom() + px(8, scale), field_w, row_h);
-    let quick_r = Rect::new(pad, alloc_r.bottom() + px(12, scale), px(220, scale), px(20, scale));
-    let btn_w = px(82, scale);
+    let quick_r = Rect::new(pad, alloc_r.bottom() + px(12, scale), (w as i32 - pad * 2).max(px(220, scale)), px(20, scale));
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let btn_w = text
+        .layout_line(ok_lbl, lpx, scale, FontRole::UiBold)
+        .width_phys
+        .max(text.layout_line(cancel_lbl, lpx, scale, FontRole::UiBold).width_phys)
+        + px(28, scale);
+    let btn_w = btn_w.max(px(82, scale));
     let btn_h = px(26, scale);
     let btn_y = h as i32 - pad - btn_h;
     let cancel_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
@@ -1253,48 +1491,50 @@ pub fn show_format_dialog(
         surf.clear(pal.dialog_strip);
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
         let cap_str = format_gb(v.size);
-        surf.draw_text(text, pad, pad + lm.ascent_phys, col_x, "Capacity:", lpx, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad, pad + lm.ascent_phys, col_x, cap_lbl, lpx, scale, FontRole::UiRegular, pal.text);
         surf.draw_text(text, col_x, pad + lm.ascent_phys, w as i32 - pad, &cap_str, lpx, scale, FontRole::UiRegular, pal.text);
 
         // Volume label
-        surf.draw_text(text, pad, label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, "Volume label:", lpx, scale, FontRole::UiRegular, pal.text);
-        surf.fill_rect(label_r.x, label_r.y, label_r.w, label_r.h, pal.field_bg);
-        surf.stroke_rect(label_r.x, label_r.y, label_r.w, label_r.h, one, pal.field_border);
-        let tw = surf.draw_text(text, label_r.x + px(5, scale), label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, label_r.right() - px(6, scale), label, lpx, scale, FontRole::UiRegular, pal.field_text);
-        surf.fill_rect((label_r.x + px(5, scale) + tw + one).min(label_r.right() - px(4, scale)), label_r.y + px(4, scale), one, row_h - px(8, scale), pal.field_text);
+        let fld_rad = px(8, scale);
+        surf.draw_text(text, pad, label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, vlbl_lbl, lpx, scale, FontRole::UiRegular, pal.text);
+        fill_rounded_rect(surf, label_r, fld_rad, pal.field_bg);
+        stroke_rounded_rect(surf, label_r, fld_rad, one, pal.accent);
+        let tw = surf.draw_text(text, label_r.x + px(8, scale), label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, label_r.right() - px(8, scale), label, lpx, scale, FontRole::UiRegular, pal.field_text);
+        surf.fill_rect((label_r.x + px(8, scale) + tw + one).min(label_r.right() - px(6, scale)), label_r.y + px(5, scale), one.max(2), row_h - px(10, scale), pal.accent);
 
         // File system selector (click to cycle)
-        surf.draw_text(text, pad, fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, "File system:", lpx, scale, FontRole::UiRegular, pal.text);
-        surf.fill_rect(fs_r.x, fs_r.y, fs_r.w, fs_r.h, if hover == Some(3) { pal.button_hover } else { pal.button_bg });
-        surf.stroke_rect(fs_r.x, fs_r.y, fs_r.w, fs_r.h, one, pal.border);
+        surf.draw_text(text, pad, fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, fs_lbl, lpx, scale, FontRole::UiRegular, pal.text);
+        fill_rounded_rect(surf, fs_r, fld_rad, if hover == Some(3) { pal.button_hover } else { pal.button_bg });
+        stroke_rounded_rect(surf, fs_r, fld_rad, one, pal.border);
         let f_name = fs_disp(choices[fs_idx]);
-        surf.draw_text(text, fs_r.x + px(6, scale), fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_r.right() - px(20, scale), f_name, lpx, scale, FontRole::UiRegular, pal.text);
-        surf.draw_text(text, fs_r.right() - px(14, scale), fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_r.right(), "\u{25be}", lpx, scale, FontRole::UiRegular, pal.text_dim);
+        surf.draw_text(text, fs_r.x + px(8, scale), fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_r.right() - px(22, scale), f_name, lpx, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, fs_r.right() - px(16, scale), fs_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_r.right(), "\u{25be}", lpx, scale, FontRole::UiRegular, pal.text_dim);
 
         // Allocation unit size (disabled)
-        surf.draw_text(text, pad, alloc_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, "Allocation unit size:", lpx, scale, FontRole::UiRegular, pal.text);
-        surf.fill_rect(alloc_r.x, alloc_r.y, alloc_r.w, alloc_r.h, pal.dialog_bg);
-        surf.stroke_rect(alloc_r.x, alloc_r.y, alloc_r.w, alloc_r.h, one, pal.border);
-        surf.draw_text(text, alloc_r.x + px(6, scale), alloc_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, alloc_r.right() - px(6, scale), "Default", lpx, scale, FontRole::UiRegular, pal.disabled_text);
+        surf.draw_text(text, pad, alloc_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, col_x, alloc_lbl, lpx, scale, FontRole::UiRegular, pal.text);
+        fill_rounded_rect(surf, alloc_r, fld_rad, pal.pill_disabled_bg);
+        stroke_rounded_rect(surf, alloc_r, fld_rad, one, pal.line);
+        surf.draw_text(text, alloc_r.x + px(8, scale), alloc_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, alloc_r.right() - px(8, scale), i18n::tr("Default"), lpx, scale, FontRole::UiRegular, pal.disabled_text);
 
         // Quick format checkbox
-        let cb = px(14, scale);
-        let cby = quick_r.y + (quick_r.h - cb) / 2;
-        surf.fill_rect(quick_r.x, cby, cb, cb, if quick { pal.accent } else { pal.field_bg });
-        surf.stroke_rect(quick_r.x, cby, cb, cb, one, if quick { pal.accent } else { pal.border });
+        let cb = px(15, scale);
+        let cb_r = Rect::new(quick_r.x, quick_r.y + (quick_r.h - cb) / 2, cb, cb);
+        fill_rounded_rect(surf, cb_r, px(4, scale), if quick { pal.accent } else { pal.field_bg });
+        stroke_rounded_rect(surf, cb_r, px(4, scale), one, if quick { pal.accent } else { pal.border });
         if quick {
-            surf.draw_text(text, quick_r.x + px(2, scale), cby + lm.ascent_phys - px(2, scale), quick_r.x + cb, "\u{2713}", 11.0, scale, FontRole::UiBold, pal.on_accent);
+            surf.draw_text(text, quick_r.x + px(3, scale), cb_r.y + lm.ascent_phys - px(2, scale), quick_r.x + cb, "\u{2713}", 11.0, scale, FontRole::UiBold, pal.on_accent);
         }
-        surf.draw_text(text, quick_r.x + cb + px(6, scale), quick_r.y + (quick_r.h - lm.line_height_phys) / 2 + lm.ascent_phys, w as i32 - pad, "Perform a quick format", lpx, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, quick_r.x + cb + px(8, scale), quick_r.y + (quick_r.h - lm.line_height_phys) / 2 + lm.ascent_phys, w as i32 - pad, i18n::tr("Perform a quick format"), lpx, scale, FontRole::UiRegular, pal.text);
 
         // Compression disabled checkbox
         let comp_y = quick_r.bottom() + px(6, scale);
-        surf.fill_rect(pad, comp_y + px(2, scale), cb, cb, pal.dialog_bg);
-        surf.stroke_rect(pad, comp_y + px(2, scale), cb, cb, one, pal.border);
-        surf.draw_text(text, pad + cb + px(6, scale), comp_y + lm.ascent_phys, w as i32 - pad, "Enable file and folder compression", lpx, scale, FontRole::UiRegular, pal.disabled_text);
+        let comp_r = Rect::new(pad, comp_y + px(2, scale), cb, cb);
+        fill_rounded_rect(surf, comp_r, px(4, scale), pal.pill_disabled_bg);
+        stroke_rounded_rect(surf, comp_r, px(4, scale), one, pal.line);
+        surf.draw_text(text, pad + cb + px(8, scale), comp_y + lm.ascent_phys, w as i32 - pad, i18n::tr("Enable file and folder compression"), lpx, scale, FontRole::UiRegular, pal.disabled_text);
 
-        draw_button(surf, text, ok_r, "OK", true, hover == Some(1), true, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover == Some(2), false, false, scale, pal);
+        draw_button(surf, text, ok_r, ok_lbl, true, hover == Some(1), true, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover == Some(2), false, false, scale, pal);
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
     };
@@ -1336,28 +1576,61 @@ pub fn show_format_dialog(
                         render(&mut surf, text, &label, fs_idx, quick, hover);
                     }
                 }
-                Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                Event::ButtonPress(b) if b.event == zwin.window && b.detail == 1 => {
                     let x = b.event_x as i32;
                     let y = b.event_y as i32;
-                    if ok_r.contains(x, y) {
-                        let res = FormatParams {
-                            label,
-                            fs: choices[fs_idx].to_string(),
-                            quick,
-                        };
-                        destroy_modal(conn, &zwin, &mut surf, on_host_expose);
-                        return Some(res);
-                    }
-                    if cancel_r.contains(x, y) {
-                        destroy_modal(conn, &zwin, &mut surf, on_host_expose);
-                        return None;
-                    }
-                    if fs_r.contains(x, y) {
-                        fs_idx = (fs_idx + 1) % choices.len();
-                        render(&mut surf, text, &label, fs_idx, quick, hover);
+                    pressed_btn = if ok_r.contains(x, y) {
+                        Some(1)
+                    } else if cancel_r.contains(x, y) {
+                        Some(2)
+                    } else if fs_r.contains(x, y) {
+                        Some(3)
                     } else if quick_r.contains(x, y) {
-                        quick = !quick;
-                        render(&mut surf, text, &label, fs_idx, quick, hover);
+                        Some(4)
+                    } else {
+                        None
+                    };
+                }
+                Event::ButtonRelease(b) if b.event == zwin.window && b.detail == 1 => {
+                    let was = pressed_btn.take();
+                    let x = b.event_x as i32;
+                    let y = b.event_y as i32;
+                    let now = if ok_r.contains(x, y) {
+                        Some(1)
+                    } else if cancel_r.contains(x, y) {
+                        Some(2)
+                    } else if fs_r.contains(x, y) {
+                        Some(3)
+                    } else if quick_r.contains(x, y) {
+                        Some(4)
+                    } else {
+                        None
+                    };
+                    if was.is_some() && was == now {
+                        match now {
+                            Some(1) => {
+                                let res = FormatParams {
+                                    label,
+                                    fs: choices[fs_idx].to_string(),
+                                    quick,
+                                };
+                                destroy_modal(conn, &zwin, &mut surf, on_host_expose);
+                                return Some(res);
+                            }
+                            Some(2) => {
+                                destroy_modal(conn, &zwin, &mut surf, on_host_expose);
+                                return None;
+                            }
+                            Some(3) => {
+                                fs_idx = (fs_idx + 1) % choices.len();
+                                render(&mut surf, text, &label, fs_idx, quick, hover);
+                            }
+                            Some(4) => {
+                                quick = !quick;
+                                render(&mut surf, text, &label, fs_idx, quick, hover);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::KeyPress(k) if k.event == zwin.window => {
@@ -1394,6 +1667,7 @@ pub fn show_format_dialog(
 // ---------------------------------------------------------------------------
 
 /// Returns `Some(letter_or_none)` if user picked a new drive letter or "none" to remove.
+#[allow(clippy::too_many_arguments)]
 pub fn show_paths_dialog(
     conn: &RustConnection,
     screen_num: usize,
@@ -1405,12 +1679,14 @@ pub fn show_paths_dialog(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<String> {
-    let title = format!("Change Drive Letter and Paths for {}", v.name());
-    let w = px(470, scale) as u32;
-    let h = px(270, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
-        return None;
+    let title = if i18n::current_locale() == "en" {
+        format!("Change Drive Letter and Paths for {}", v.name())
+    } else {
+        format!("{} — {}", i18n::tr("Change Drive Letter and Paths"), v.name())
     };
+    let w = px(520, scale) as u32;
+    let h = px(290, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, &title, w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let pad = px(12, scale);
@@ -1427,7 +1703,14 @@ pub fn show_paths_dialog(
     }
     for m in &v.mounts {
         if !fstab_list.contains(m) {
-            entries.push(("mount".into(), format!("{m}  (mounted now, by udisks)")));
+            entries.push((
+                "mount".into(),
+                if i18n::current_locale() == "en" {
+                    format!("{m}  (mounted now, by udisks)")
+                } else {
+                    format!("{m}  (udisks)")
+                },
+            ));
         }
     }
     let free_letters: Vec<String> = info
@@ -1441,55 +1724,89 @@ pub fn show_paths_dialog(
     let mut pick_idx = 0usize;
     let mut hover: Option<u8> = None;
 
-    let list_r = Rect::new(pad, pad + px(24, scale), w as i32 - pad * 2, px(92, scale));
+    let assign_lbl = if v.letter.is_empty() {
+        i18n::tr("Assign Letter")
+    } else {
+        i18n::tr("Change Letter")
+    };
+    let remove_lbl = i18n::tr("Remove");
+    let close_lbl = i18n::tr("Close");
+    let none_lbl = i18n::tr("None");
+    let pick_w = (text.layout_line(none_lbl, lpx, scale, FontRole::UiRegular).width_phys + px(26, scale))
+        .max(px(90, scale));
+    let assign_w = (text.layout_line(assign_lbl, lpx, scale, FontRole::UiRegular).width_phys + px(24, scale))
+        .max(px(120, scale));
+    let remove_w = (text.layout_line(remove_lbl, lpx, scale, FontRole::UiRegular).width_phys + px(24, scale))
+        .max(px(90, scale));
+    let close_w = (text.layout_line(close_lbl, lpx, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(84, scale));
+
+    let hdr_lines = wrap_lines(
+        text,
+        i18n::tr("Allow access to this volume by using the following drive letter and paths:"),
+        w as i32 - pad * 2,
+        lpx,
+        scale,
+        FontRole::UiRegular,
+    );
+    let list_y = pad + (hdr_lines.len().max(1) as i32 * px(16, scale)) + px(8, scale);
+    let list_r = Rect::new(pad, list_y, w as i32 - pad * 2, px(86, scale));
     let btn_y1 = list_r.bottom() + px(10, scale);
     let b_h = px(26, scale);
-    let pick_r = Rect::new(pad, btn_y1, px(90, scale), b_h);
-    let assign_r = Rect::new(pick_r.right() + px(8, scale), btn_y1, px(120, scale), b_h);
-    let remove_r = Rect::new(assign_r.right() + px(8, scale), btn_y1, px(90, scale), b_h);
-    let close_r = Rect::new(w as i32 - pad - px(84, scale), h as i32 - pad - b_h, px(84, scale), b_h);
+    let pick_r = Rect::new(pad, btn_y1, pick_w, b_h);
+    let assign_r = Rect::new(pick_r.right() + px(8, scale), btn_y1, assign_w, b_h);
+    let remove_r = Rect::new(assign_r.right() + px(8, scale), btn_y1, remove_w, b_h);
+    let close_r = Rect::new(w as i32 - pad - close_w, h as i32 - pad - b_h, close_w, b_h);
 
     let can_letter = info.is_some() && !v.is_efi() && !v.protected();
     let note = if info.is_some() {
-        if !v.uuid.is_empty() {
-            format!("The letter follows the volume's UUID ({}), not its label or partition.", v.uuid)
+        if i18n::current_locale() == "en" {
+            if !v.uuid.is_empty() {
+                format!("The letter follows the volume's UUID ({}), not its label or partition.", v.uuid)
+            } else {
+                format!("The letter follows the volume's label ({}), not the partition.", v.label)
+            }
+        } else if !v.uuid.is_empty() {
+            format!("UUID: {}", v.uuid)
         } else {
-            format!("The letter follows the volume's label ({}), not the partition.", v.label)
+            format!("{}: {}", i18n::tr("Label"), v.label)
         }
     } else {
-        "Drive letters belong to the Explorer (explorer --letters): shown read-only when Explorer does not answer.".into()
+        i18n::tr("Drive letters belong to the Explorer (explorer --letters): shown read-only when Explorer does not answer.").into()
     };
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, pick_idx: usize, hover: Option<u8>| {
         surf.clear(pal.dialog_strip);
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-        surf.draw_text(
-            text,
-            pad,
-            pad + lm.ascent_phys,
-            w as i32 - pad,
-            "Allow access to this volume by using the following drive letter and paths:",
-            lpx,
-            scale,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        surf.fill_rect(list_r.x, list_r.y, list_r.w, list_r.h, pal.field_bg);
-        surf.stroke_rect(list_r.x, list_r.y, list_r.w, list_r.h, one, pal.border);
-        let rh = px(20, scale);
+        for (li, ln) in hdr_lines.iter().enumerate() {
+            surf.draw_text(
+                text,
+                pad,
+                pad + li as i32 * px(16, scale) + lm.ascent_phys,
+                w as i32 - pad,
+                ln,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+        }
+        fill_rounded_rect(surf, list_r, px(8, scale), pal.field_bg);
+        let rh = px(22, scale);
         for (i, (_, disp)) in entries.iter().enumerate() {
             let ry = list_r.y + one + i as i32 * rh;
-            if ry + rh > list_r.bottom() {
+            if ry + rh > list_r.bottom() - one {
                 break;
             }
             if i == 0 {
-                surf.fill_rect(list_r.x + one, ry, list_r.w - 2 * one, rh, pal.list_sel);
+                fill_rounded_rect(surf, Rect::new(list_r.x + px(3, scale), ry, list_r.w - px(6, scale), rh), px(5, scale), pal.list_sel);
+                fill_rounded_rect(surf, Rect::new(list_r.x + px(3, scale), ry + px(3, scale), px(3, scale).max(2), (rh - px(6, scale)).max(4)), px(2, scale), pal.accent);
             }
             surf.draw_text(
                 text,
-                list_r.x + px(6, scale),
+                list_r.x + px(10, scale),
                 ry + (rh - lm.line_height_phys) / 2 + lm.ascent_phys,
-                list_r.right() - px(6, scale),
+                list_r.right() - px(8, scale),
                 disp,
                 lpx,
                 scale,
@@ -1497,23 +1814,27 @@ pub fn show_paths_dialog(
                 if i == 0 { pal.list_sel_text } else { pal.field_text },
             );
         }
+        stroke_rounded_rect(surf, list_r, px(8, scale), one, pal.border);
 
         let cur_pick = free_letters
             .get(pick_idx)
             .map(|s| format!("{s}: \u{25be}"))
-            .unwrap_or_else(|| "None".into());
+            .unwrap_or_else(|| none_lbl.to_string());
         draw_button(surf, text, pick_r, &cur_pick, can_letter && !free_letters.is_empty(), hover == Some(1), false, false, scale, pal);
-        draw_button(surf, text, assign_r, if v.letter.is_empty() { "Assign Letter" } else { "Change Letter" }, can_letter && !free_letters.is_empty(), hover == Some(2), false, false, scale, pal);
-        draw_button(surf, text, remove_r, "Remove", can_letter && !v.letter.is_empty(), hover == Some(3), false, false, scale, pal);
+        draw_button(surf, text, assign_r, assign_lbl, can_letter && !free_letters.is_empty(), hover == Some(2), false, false, scale, pal);
+        draw_button(surf, text, remove_r, remove_lbl, can_letter && !v.letter.is_empty(), hover == Some(3), false, false, scale, pal);
 
-        let note_lines = wrap_lines(text, &note, w as i32 - pad * 2, 11.0, scale, FontRole::UiRegular);
-        let mut ny = btn_y1 + b_h + px(12, scale);
+        let note_lines = wrap_lines(text, &note, close_r.x - pad - px(8, scale), 11.0, scale, FontRole::UiRegular);
+        let mut ny = btn_y1 + b_h + px(10, scale);
         for ln in &note_lines {
-            surf.draw_text(text, pad, ny + lm.ascent_phys, w as i32 - pad, ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+            if ny + px(14, scale) > h as i32 - pad {
+                break;
+            }
+            surf.draw_text(text, pad, ny + lm.ascent_phys, close_r.x - px(8, scale), ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
             ny += px(15, scale);
         }
 
-        draw_button(surf, text, close_r, "Close", true, hover == Some(4), true, false, scale, pal);
+        draw_button(surf, text, close_r, close_lbl, true, hover == Some(4), true, false, scale, pal);
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
     };
@@ -1593,6 +1914,7 @@ pub fn show_paths_dialog(
 // ---------------------------------------------------------------------------
 
 /// Returns `Some(new_label)` if the user edited the label and clicked OK / Apply.
+#[allow(clippy::too_many_arguments)]
 pub fn show_volume_properties(
     conn: &RustConnection,
     screen_num: usize,
@@ -1604,12 +1926,14 @@ pub fn show_volume_properties(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<String> {
-    let title = format!("{} Properties", v.name());
-    let w = px(440, scale) as u32;
-    let h = px(600, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
-        return None;
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Properties", v.name())
+    } else {
+        format!("{} — {}", v.name(), i18n::tr("Properties"))
     };
+    let w = px(480, scale) as u32;
+    let h = px(620, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, &title, w, h)?;
     let fstab_entries = ntfs_fstab::read_fstab_mounts();
     let automount_line = ntfs_fstab::automount_status_line(v, &fstab_entries);
     let automount_enabled = ntfs_fstab::find_volume_fstab_entry(v, &fstab_entries).is_some();
@@ -1625,59 +1949,45 @@ pub fn show_volume_properties(
     let mut tab: usize = 0; // 0=General, 1=Tools, 2=Hardware, 3=Details
     let mut label = v.label.clone();
     let mut hover_btn: Option<u8> = None;
-    let tabs = ["General", "Tools", "Hardware", "Details"];
+    let tabs = [
+        i18n::tr("General"),
+        i18n::tr("Tools"),
+        i18n::tr("Hardware"),
+        i18n::tr("Details"),
+    ];
 
     let tab_y = pad;
-    let tab_h = px(24, scale);
-    let mut tab_rects = Vec::new();
-    let mut tx = pad;
-    for t in &tabs {
-        let tw = text.layout_line(t, lpx, scale, FontRole::UiRegular).width_phys + px(18, scale);
-        tab_rects.push(Rect::new(tx, tab_y, tw, tab_h));
-        tx += tw - one;
-    }
+    let tab_h = px(32, scale);
+    let track_r = Rect::new(pad, tab_y, w as i32 - pad * 2, tab_h);
+    let tab_rects = draw_pill_tab_strip(&mut surf, text, track_r, &tabs, 0, scale, pal);
 
-    let btn_w = px(78, scale);
-    let btn_h = px(26, scale);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let apply_lbl = i18n::tr("Apply");
+    let btn_w = [ok_lbl, cancel_lbl, apply_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, lpx, scale, FontRole::UiBold).width_phys)
+        .max()
+        .unwrap_or(0)
+        + px(26, scale);
+    let btn_w = btn_w.max(px(82, scale));
+    let btn_h = px(28, scale);
     let btn_y = h as i32 - pad - btn_h;
     let apply_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
-    let cancel_r = Rect::new(apply_r.x - px(6, scale) - btn_w, btn_y, btn_w, btn_h);
-    let ok_r = Rect::new(cancel_r.x - px(6, scale) - btn_w, btn_y, btn_w, btn_h);
-    let pane_r = Rect::new(pad, tab_y + tab_h - one, w as i32 - pad * 2, btn_y - (tab_y + tab_h) - px(8, scale));
+    let cancel_r = Rect::new(apply_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
+    let ok_r = Rect::new(cancel_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
+    let pane_r = Rect::new(pad, track_r.bottom() + px(10, scale), w as i32 - pad * 2, btn_y - track_r.bottom() - px(20, scale));
 
     let render = |surf: &mut ShmSurface,
                   text: &mut TextEngine,
                   tab: usize,
                   label: &str,
                   hover_btn: Option<u8>| {
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
 
-        // Pane frame
-        surf.fill_rect(pane_r.x, pane_r.y, pane_r.w, pane_r.h, pal.dialog_bg);
-        surf.stroke_rect(pane_r.x, pane_r.y, pane_r.w, pane_r.h, one, pal.border);
-
-        // Tab strip
-        for (i, (&t, &r)) in tabs.iter().zip(tab_rects.iter()).enumerate() {
-            let sel = i == tab;
-            let bg = if sel { pal.dialog_bg } else { pal.dialog_strip };
-            surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-            surf.stroke_rect(r.x, r.y, r.w, r.h, one, pal.border);
-            if sel {
-                surf.fill_rect(r.x + one, r.bottom() - one, r.w - 2 * one, one * 2, pal.dialog_bg);
-            }
-            surf.draw_text(
-                text,
-                r.x + px(9, scale),
-                r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys,
-                r.right() - px(4, scale),
-                t,
-                lpx,
-                scale,
-                FontRole::UiRegular,
-                if sel { pal.text } else { pal.text_dim },
-            );
-        }
+        let _ = draw_pill_tab_strip(surf, text, track_r, &tabs, tab, scale, pal);
+        draw_card(surf, pane_r.x, pane_r.y, pane_r.w, pane_r.h, scale, &pal.tok);
 
         let ip = px(14, scale);
         let ix = pane_r.x + ip;
@@ -1689,14 +1999,15 @@ pub fn show_volume_properties(
                 // Header: icon + editable label
                 let ic = px(32, scale);
                 draw_drive_icon(surf, ix, y, ic, DriveIconKind::Volume, v.protected());
-                let field_r = Rect::new(ix + ic + px(12, scale), y + px(3, scale), iw - ic - px(12, scale), px(26, scale));
-                surf.fill_rect(field_r.x, field_r.y, field_r.w, field_r.h, if label_editable { pal.field_bg } else { pal.dialog_bg });
-                surf.stroke_rect(field_r.x, field_r.y, field_r.w, field_r.h, one, pal.field_border);
+                let field_r = Rect::new(ix + ic + px(12, scale), y + px(2, scale), iw - ic - px(12, scale), px(28, scale));
+                let fld_rad = px(8, scale);
+                fill_rounded_rect(surf, field_r, fld_rad, if label_editable { pal.field_bg } else { pal.card2_bg });
+                stroke_rounded_rect(surf, field_r, fld_rad, one, if label_editable { pal.field_border } else { pal.line });
                 surf.draw_text(
                     text,
-                    field_r.x + px(6, scale),
+                    field_r.x + px(8, scale),
                     field_r.y + (field_r.h - lm.line_height_phys) / 2 + lm.ascent_phys,
-                    field_r.right() - px(6, scale),
+                    field_r.right() - px(8, scale),
                     label,
                     lpx,
                     scale,
@@ -1707,15 +2018,22 @@ pub fn show_volume_properties(
                 surf.fill_rect(ix, y, iw, one, pal.line);
                 y += px(10, scale);
 
-                let kv_x = ix + px(110, scale);
-                let pairs = [
-                    ("Type:", if v.disk_removable { "Removable Disk" } else { "Local Disk" }),
-                    ("File system:", &v.fs_name()),
-                    ("Location:", if v.mount_point().is_empty() { "Not mounted" } else { v.mount_point() }),
-                    ("Device:", &v.path),
+                let fs_disp = v.fs_name();
+                let pairs: [(&str, String); 4] = [
+                    (i18n::tr("Type:"), if v.disk_removable { i18n::tr("Removable Disk").into() } else { i18n::tr("Local Disk").into() }),
+                    (i18n::tr("File system:"), i18n::tr_dyn(&fs_disp).into_owned()),
+                    (i18n::tr("Location:"), if v.mount_point().is_empty() { i18n::tr("Not mounted").into() } else { v.mount_point().to_string() }),
+                    (i18n::tr("Device:"), v.path.clone()),
                 ];
-                for (k, val) in pairs {
-                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x, k, lpx, scale, FontRole::UiRegular, pal.text);
+                let max_kw = pairs
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(12, scale);
+                let kv_x = ix + max_kw.clamp(px(110, scale), (iw * 46 / 100).max(px(110, scale)));
+                for (k, val) in &pairs {
+                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x - px(4, scale), k, lpx, scale, FontRole::UiRegular, pal.text);
                     let el = elide_dots(text, val, ix + iw - kv_x, lpx, scale, FontRole::UiRegular);
                     surf.draw_text(text, kv_x, y + lm.ascent_phys, ix + iw, &el, lpx, scale, FontRole::UiRegular, pal.text);
                     y += px(20, scale);
@@ -1727,28 +2045,38 @@ pub fn show_volume_properties(
                 // Used / Free / Capacity rows
                 let sw = px(14, scale);
                 let size_rows: &[(Option<Rgb>, &str, Option<u64>)] = &[
-                    (Some(pal.pie_used), "Used space:", v.used()),
-                    (Some(pal.pie_free), "Free space:", v.free()),
-                    (None, "Capacity:", Some(v.capacity())),
+                    (Some(pal.pie_used), i18n::tr("Used space:"), v.used()),
+                    (Some(pal.pie_free), i18n::tr("Free space:"), v.free()),
+                    (None, i18n::tr("Capacity:"), Some(v.capacity())),
                 ];
+                let sl_end = ix
+                    + sw
+                    + px(14, scale)
+                    + size_rows
+                        .iter()
+                        .map(|(_, k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                        .max()
+                        .unwrap_or(0);
+                let unk_mount_lbl = i18n::tr("Unknown (not mounted)");
                 for (idx, &(swatch, k, bytes)) in size_rows.iter().enumerate() {
                     if idx == 2 {
                         surf.fill_rect(ix, y, iw, one, pal.line);
                         y += px(8, scale);
                     }
                     if let Some(col) = swatch {
-                        surf.fill_rect(ix, y + px(1, scale), sw, sw, col);
-                        surf.stroke_rect(ix, y + px(1, scale), sw, sw, one, pal.pie_line);
+                        let sw_r = Rect::new(ix, y + px(1, scale), sw, sw);
+                        fill_rounded_rect(surf, sw_r, px(4, scale), col);
+                        stroke_rounded_rect(surf, sw_r, px(4, scale), one, pal.pie_line);
                     }
-                    surf.draw_text(text, ix + sw + px(10, scale), y + lm.ascent_phys, ix + px(130, scale), k, lpx, scale, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, ix + sw + px(10, scale), y + lm.ascent_phys, sl_end, k, lpx, scale, FontRole::UiRegular, pal.text);
                     let b_str = bytes
-                        .map(format_byte_count)
-                        .unwrap_or_else(|| "Unknown (not mounted)".into());
+                        .map(|b| i18n::tr_dyn(&format_byte_count(b)).into_owned())
+                        .unwrap_or_else(|| unk_mount_lbl.into());
                     let h_str = bytes.map(format_human_size).unwrap_or_default();
                     let h_w = text.layout_line(&h_str, lpx, scale, FontRole::UiRegular).width_phys;
                     let b_w = text.layout_line(&b_str, lpx, scale, FontRole::UiRegular).width_phys;
                     let hr_x = ix + iw - h_w;
-                    let br_x = (ix + iw - px(74, scale) - b_w).max(ix + px(120, scale));
+                    let br_x = (ix + iw - px(74, scale) - b_w).max(sl_end);
                     surf.draw_text(text, br_x, y + lm.ascent_phys, hr_x - px(6, scale), &b_str, lpx, scale, FontRole::UiRegular, pal.text);
                     surf.draw_text(text, hr_x, y + lm.ascent_phys, ix + iw, &h_str, lpx, scale, FontRole::UiRegular, pal.text);
                     y += px(22, scale);
@@ -1761,7 +2089,7 @@ pub fn show_volume_properties(
                     let pie_x = ix + (iw - pie_w) / 2 - px(24, scale);
                     draw_usage_pie(surf, pie_x, y + px(8, scale), pie_w, pie_h, px(12, scale), used, free, pal);
                     let dlbl = if !v.letter.is_empty() {
-                        format!("Drive {}:", v.letter)
+                        format!("{} {}:", i18n::tr("Drive"), v.letter)
                     } else if !v.label.is_empty() {
                         v.label.clone()
                     } else {
@@ -1785,7 +2113,8 @@ pub fn show_volume_properties(
                 }
 
                 // Tier summary line
-                let tl = tier_line_for_volume(v);
+                let tl_raw = tier_line_for_volume(v);
+                let tl = i18n::tr_dyn(&tl_raw);
                 for ln in wrap_lines(text, &tl, iw, 11.0, scale, FontRole::UiRegular) {
                     surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
                     y += px(15, scale);
@@ -1793,7 +2122,7 @@ pub fn show_volume_properties(
 
                 // Auto-mount at boot status
                 y += px(4, scale);
-                let auto_text = format!("Auto-mount at boot: {automount_line}");
+                let auto_text = format!("{}: {}", i18n::tr("Auto-mount at boot"), i18n::tr_dyn(&automount_line));
                 let auto_col = if automount_enabled { pal.good } else { pal.text_dim };
                 for ln in wrap_lines(text, &auto_text, iw, 11.0, scale, FontRole::UiRegular) {
                     if y + px(15, scale) > pane_r.bottom() - px(4, scale) {
@@ -1806,7 +2135,8 @@ pub fn show_volume_properties(
                 // Root-owned mount warning tip for game libraries
                 if let Some(tip) = root_owned_tip {
                     y += px(4, scale);
-                    let tip_lines = wrap_lines(text, tip, iw - px(14, scale), 10.5, scale, FontRole::UiRegular);
+                    let tip_disp = i18n::tr_dyn(tip);
+                    let tip_lines = wrap_lines(text, &tip_disp, iw - px(14, scale), 10.5, scale, FontRole::UiRegular);
                     let box_h = (tip_lines.len() as i32) * px(14, scale) + px(10, scale);
                     if y + box_h <= pane_r.bottom() - px(4, scale) {
                         let br = Rect::new(ix, y, iw, box_h);
@@ -1824,28 +2154,32 @@ pub fn show_volume_properties(
                 // Tools tab
                 let groups = [
                     (
-                        "Error checking",
-                        "This option will check the drive for file system errors.",
-                        "Not available in this version: checking a file system needs it unmounted and administrator rights.",
+                        i18n::tr("Error checking"),
+                        i18n::tr("This option will check the drive for file system errors."),
+                        i18n::tr("Not available in this version: checking a file system needs it unmounted and administrator rights."),
                     ),
                     (
-                        "Optimize and defragment drive",
-                        "Optimizing your computer's drives can help it run more efficiently.",
-                        "Not needed here: the system trims SSDs on a schedule (fstrim.timer).",
+                        i18n::tr("Optimize and defragment drive"),
+                        i18n::tr("Optimizing your computer's drives can help it run more efficiently."),
+                        i18n::tr("Not needed here: the system trims SSDs on a schedule (fstrim.timer)."),
                     ),
                 ];
                 for (gtitle, desc, note) in groups {
-                    let gh = px(110, scale);
-                    surf.stroke_rect(ix, y, iw, gh, one, pal.border);
-                    surf.draw_text(text, ix + px(10, scale), y + px(10, scale) + lm.ascent_phys, ix + iw - px(10, scale), gtitle, lpx, scale, FontRole::UiBold, pal.text);
-                    let mut gy = y + px(32, scale);
-                    for ln in wrap_lines(text, desc, iw - px(20, scale), lpx, scale, FontRole::UiRegular) {
-                        surf.draw_text(text, ix + px(10, scale), gy + lm.ascent_phys, ix + iw - px(10, scale), &ln, lpx, scale, FontRole::UiRegular, pal.text);
+                    let d_lines = wrap_lines(text, desc, iw - px(20, scale), lpx, scale, FontRole::UiRegular);
+                    let n_lines = wrap_lines(text, note, iw - px(20, scale), 11.0, scale, FontRole::UiRegular);
+                    let gh = (px(44, scale) + d_lines.len() as i32 * px(16, scale) + n_lines.len() as i32 * px(15, scale) + px(12, scale)).max(px(114, scale));
+                    let gr = Rect::new(ix, y, iw, gh);
+                    fill_rounded_rect(surf, gr, px(8, scale), pal.card2_bg);
+                    stroke_rounded_rect(surf, gr, px(8, scale), one, pal.border);
+                    draw_modal_section_header(surf, text, ix + px(12, scale), y + px(10, scale), ix + iw - px(10, scale), gtitle, scale, pal);
+                    let mut gy = y + px(34, scale);
+                    for ln in &d_lines {
+                        surf.draw_text(text, ix + px(10, scale), gy + lm.ascent_phys, ix + iw - px(10, scale), ln, lpx, scale, FontRole::UiRegular, pal.text);
                         gy += px(16, scale);
                     }
                     gy += px(4, scale);
-                    for ln in wrap_lines(text, note, iw - px(20, scale), 11.0, scale, FontRole::UiRegular) {
-                        surf.draw_text(text, ix + px(10, scale), gy + lm.ascent_phys, ix + iw - px(10, scale), &ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+                    for ln in &n_lines {
+                        surf.draw_text(text, ix + px(10, scale), gy + lm.ascent_phys, ix + iw - px(10, scale), ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
                         gy += px(15, scale);
                     }
                     y += gh + px(12, scale);
@@ -1853,17 +2187,17 @@ pub fn show_volume_properties(
             }
             2 => {
                 // Hardware tab
-                surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, "All disk drives:", lpx, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, i18n::tr("All disk drives:"), lpx, scale, FontRole::UiRegular, pal.text);
                 y += px(20, scale);
                 let tr = Rect::new(ix, y, iw, px(210, scale));
-                surf.fill_rect(tr.x, tr.y, tr.w, tr.h, pal.field_bg);
-                surf.stroke_rect(tr.x, tr.y, tr.w, tr.h, one, pal.border);
-                let rh = px(20, scale);
-                let split_x = tr.x + (tr.w * 2) / 3;
-                surf.fill_rect(tr.x + one, tr.y + one, tr.w - 2 * one, rh, pal.list_bg);
+                let trad = px(8, scale);
+                fill_rounded_rect(surf, tr, trad, pal.field_bg);
+                let rh = px(22, scale);
+                let split_x = tr.x + (tr.w * 60) / 100;
+                fill_rounded_top_bar(surf, Rect::new(tr.x, tr.y, tr.w, rh + trad), rh, trad, pal.table_header_bg);
                 surf.fill_rect(tr.x + one, tr.y + rh, tr.w - 2 * one, one, pal.line);
-                surf.draw_text(text, tr.x + px(6, scale), tr.y + px(3, scale) + lm.ascent_phys, split_x, "Name", lpx, scale, FontRole::UiRegular, pal.text_dim);
-                surf.draw_text(text, split_x + px(6, scale), tr.y + px(3, scale) + lm.ascent_phys, tr.right(), "Type", lpx, scale, FontRole::UiRegular, pal.text_dim);
+                surf.draw_text(text, tr.x + px(8, scale), tr.y + (rh - lm.line_height_phys) / 2 + lm.ascent_phys, split_x, i18n::tr("Name"), 11.5, scale, FontRole::UiBold, pal.text_dim);
+                surf.draw_text(text, split_x + px(8, scale), tr.y + (rh - lm.line_height_phys) / 2 + lm.ascent_phys, tr.right(), i18n::tr("Type"), 11.5, scale, FontRole::UiBold, pal.text_dim);
                 let mut ry = tr.y + rh + one;
                 for d in lay.all_disks() {
                     if ry + rh > tr.bottom() {
@@ -1872,21 +2206,29 @@ pub fn show_volume_properties(
                     let is_this = d.id == v.disk_id;
                     if is_this {
                         surf.fill_rect(tr.x + one, ry, tr.w - 2 * one, rh, pal.list_sel);
+                        surf.fill_rect(tr.x + one, ry, px(3, scale).max(2), rh, pal.accent);
                     }
                     let fg = if is_this { pal.list_sel_text } else { pal.field_text };
-                    let nm = elide_dots(text, &d.display_model(), split_x - tr.x - px(10, scale), lpx, scale, FontRole::UiRegular);
-                    surf.draw_text(text, tr.x + px(6, scale), ry + px(2, scale) + lm.ascent_phys, split_x - px(4, scale), &nm, lpx, scale, FontRole::UiRegular, fg);
-                    surf.draw_text(text, split_x + px(6, scale), ry + px(2, scale) + lm.ascent_phys, tr.right() - px(4, scale), if d.is_rom { "DVD/CD-ROM drives" } else { "Disk drives" }, lpx, scale, FontRole::UiRegular, fg);
+                    let nm = elide_dots(text, &d.display_model(), split_x - tr.x - px(14, scale), lpx, scale, FontRole::UiRegular);
+                    surf.draw_text(text, tr.x + px(8, scale), ry + (rh - lm.line_height_phys) / 2 + lm.ascent_phys, split_x - px(4, scale), &nm, lpx, scale, FontRole::UiRegular, fg);
+                    let dtype_lbl = if d.is_rom { i18n::tr("DVD/CD-ROM drives") } else { i18n::tr("Disk drives") };
+                    let dt_el = elide_dots(text, dtype_lbl, tr.right() - split_x - px(12, scale), lpx, scale, FontRole::UiRegular);
+                    surf.draw_text(text, split_x + px(8, scale), ry + (rh - lm.line_height_phys) / 2 + lm.ascent_phys, tr.right() - px(4, scale), &dt_el, lpx, scale, FontRole::UiRegular, fg);
                     ry += rh;
                 }
+                mask_rounded_outer_corners(surf, tr, trad, pal.card_bg);
+                stroke_rounded_rect(surf, tr, trad, one, pal.border);
                 y = tr.bottom() + px(14, scale);
                 if let Some(d) = lay.disk(&v.disk_id) {
                     let info_text = format!(
-                        "Manufacturer: {}\nLocation: {} ({})\nDevice status: {}",
-                        if d.vendor.is_empty() { "(Standard disk drives)" } else { &d.vendor },
-                        d.device_type(),
+                        "{} {}\n{} {} ({})\n{} {}",
+                        i18n::tr("Manufacturer:"),
+                        if d.vendor.is_empty() { i18n::tr("(Standard disk drives)") } else { &d.vendor },
+                        i18n::tr("Location:"),
+                        i18n::tr_dyn(&d.device_type()),
                         d.path,
-                        device_status_line(d)
+                        i18n::tr("Device status:"),
+                        i18n::tr_dyn(&device_status_line(d)),
                     );
                     for ln in wrap_lines(text, &info_text, iw, lpx, scale, FontRole::UiRegular) {
                         surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, lpx, scale, FontRole::UiRegular, pal.text);
@@ -1896,35 +2238,44 @@ pub fn show_volume_properties(
             }
             _ => {
                 // Details tab
+                let fs_val = if v.fstype.is_empty() { i18n::tr("none") } else { &v.fstype };
+                let none_p = i18n::tr("(none)");
                 let mut rows = vec![
-                    ("Device", v.path.clone()),
-                    ("Disk", format!("Disk {} ({})", v.disk_number, v.disk_model)),
-                    ("Partition", if v.number > 0 { v.number.to_string() } else { "whole disk".into() }),
-                    ("Label", if v.label.is_empty() { "(none)".into() } else { v.label.clone() }),
-                    ("File system", format!("{} {}", if v.fstype.is_empty() { "none" } else { &v.fstype }, v.fsver).trim().to_string()),
-                    ("UUID", if v.uuid.is_empty() { "(none)".into() } else { v.uuid.clone() }),
-                    ("Partition UUID", if v.partuuid.is_empty() { "(none)".into() } else { v.partuuid.clone() }),
-                    ("Partition type", if !v.parttypename.is_empty() { v.parttypename.clone() } else if !v.parttype.is_empty() { v.parttype.clone() } else { "(none)".into() }),
-                    ("Start sector", v.start.map(format_commas).unwrap_or_default()),
-                    ("Size", format_byte_count(v.size)),
-                    ("Mount points", if v.mounts.is_empty() { "(not mounted)".into() } else { v.mounts.join(", ") }),
-                    ("Auto-mount at boot", automount_line.clone()),
-                    ("Status", v.status()),
-                    ("Tier", tier_line_for_volume(v)),
-                    ("Mount", if v.mount_why.is_empty() { "Allowed".into() } else { v.mount_why.clone() }),
-                    ("Unmount", if v.unmount_why.is_empty() { "Allowed".into() } else { v.unmount_why.clone() }),
+                    (i18n::tr("Device"), v.path.clone()),
+                    (i18n::tr("Disk"), format!("{} {} ({})", i18n::tr("Disk"), v.disk_number, v.disk_model)),
+                    (i18n::tr("Partition"), if v.number > 0 { v.number.to_string() } else { i18n::tr("whole disk").into() }),
+                    (i18n::tr("Label"), if v.label.is_empty() { none_p.into() } else { v.label.clone() }),
+                    (i18n::tr("File system"), format!("{fs_val} {}", v.fsver).trim().to_string()),
+                    (i18n::tr("UUID"), if v.uuid.is_empty() { none_p.into() } else { v.uuid.clone() }),
+                    (i18n::tr("Partition UUID"), if v.partuuid.is_empty() { none_p.into() } else { v.partuuid.clone() }),
+                    (i18n::tr("Partition type"), if !v.parttypename.is_empty() { i18n::tr_dyn(&v.parttypename).into_owned() } else if !v.parttype.is_empty() { v.parttype.clone() } else { none_p.into() }),
+                    (i18n::tr("Start sector"), v.start.map(format_commas).unwrap_or_default()),
+                    (i18n::tr("Size"), format_byte_count(v.size)),
+                    (i18n::tr("Mount points"), if v.mounts.is_empty() { i18n::tr("(not mounted)").into() } else { v.mounts.join(", ") }),
+                    (i18n::tr("Auto-mount at boot"), i18n::tr_dyn(&automount_line).into_owned()),
+                    (i18n::tr("Status"), i18n::tr_dyn(&v.status()).into_owned()),
+                    (i18n::tr("Tier"), i18n::tr_dyn(&tier_line_for_volume(v)).into_owned()),
+                    (i18n::tr("Mount"), if v.mount_why.is_empty() { i18n::tr("Allowed").into() } else { i18n::tr_dyn(&v.mount_why).into_owned() }),
+                    (i18n::tr("Unmount"), if v.unmount_why.is_empty() { i18n::tr("Allowed").into() } else { i18n::tr_dyn(&v.unmount_why).into_owned() }),
                 ];
                 if let Some(tip) = root_owned_tip {
-                    rows.push(("Mount root tip", tip.to_string()));
+                    rows.push((i18n::tr("Mount root tip"), i18n::tr_dyn(tip).into_owned()));
                 }
-                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, px(124, scale), scale, pal);
+                let kw = rows
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(16, scale);
+                let col0_w = kw.clamp(px(124, scale), (iw * 48 / 100).max(px(124, scale)));
+                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, col0_w, scale, pal);
             }
         }
 
         let dirty = label_editable && label != v.label;
-        draw_button(surf, text, ok_r, "OK", true, hover_btn == Some(1), true, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover_btn == Some(2), false, false, scale, pal);
-        draw_button(surf, text, apply_r, "Apply", dirty, hover_btn == Some(3), false, false, scale, pal);
+        draw_button(surf, text, ok_r, ok_lbl, true, hover_btn == Some(1), true, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover_btn == Some(2), false, false, scale, pal);
+        draw_button(surf, text, apply_r, apply_lbl, dirty, hover_btn == Some(3), false, false, scale, pal);
 
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
@@ -2029,6 +2380,7 @@ pub fn show_volume_properties(
 // Disk Properties Modal (General, Volumes, Health SMART, Details)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_disk_properties(
     conn: &RustConnection,
     screen_num: usize,
@@ -2040,9 +2392,13 @@ pub fn show_disk_properties(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) {
-    let title = format!("{} Properties", d.display_model());
-    let w = px(430, scale) as u32;
-    let h = px(490, scale) as u32;
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Properties", d.display_model())
+    } else {
+        format!("{} — {}", d.display_model(), i18n::tr("Properties"))
+    };
+    let w = px(470, scale) as u32;
+    let h = px(510, scale) as u32;
     let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
         return;
     };
@@ -2052,54 +2408,43 @@ pub fn show_disk_properties(
     let one = px(1, scale).max(1);
     let lpx = 12.0f32;
 
-    let tabs = ["General", "Volumes", "Health", "Details"];
+    let tabs = [
+        i18n::tr("General"),
+        i18n::tr("Volumes"),
+        i18n::tr("Health"),
+        i18n::tr("Details"),
+    ];
     let mut tab: usize = 0;
     let mut hover_btn: Option<u8> = None;
 
     let tab_y = pad;
-    let tab_h = px(24, scale);
-    let mut tab_rects = Vec::new();
-    let mut tx = pad;
-    for t in &tabs {
-        let tw = text.layout_line(t, lpx, scale, FontRole::UiRegular).width_phys + px(18, scale);
-        tab_rects.push(Rect::new(tx, tab_y, tw, tab_h));
-        tx += tw - one;
-    }
+    let tab_h = px(32, scale);
+    let track_r = Rect::new(pad, tab_y, w as i32 - pad * 2, tab_h);
+    let tab_rects = draw_pill_tab_strip(&mut surf, text, track_r, &tabs, 0, scale, pal);
 
-    let btn_w = px(78, scale);
-    let btn_h = px(26, scale);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let apply_lbl = i18n::tr("Apply");
+    let btn_w = [ok_lbl, cancel_lbl, apply_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, lpx, scale, FontRole::UiBold).width_phys)
+        .max()
+        .unwrap_or(0)
+        + px(26, scale);
+    let btn_w = btn_w.max(px(82, scale));
+    let btn_h = px(28, scale);
     let btn_y = h as i32 - pad - btn_h;
     let apply_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
-    let cancel_r = Rect::new(apply_r.x - px(6, scale) - btn_w, btn_y, btn_w, btn_h);
-    let ok_r = Rect::new(cancel_r.x - px(6, scale) - btn_w, btn_y, btn_w, btn_h);
-    let pane_r = Rect::new(pad, tab_y + tab_h - one, w as i32 - pad * 2, btn_y - (tab_y + tab_h) - px(8, scale));
+    let cancel_r = Rect::new(apply_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
+    let ok_r = Rect::new(cancel_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
+    let pane_r = Rect::new(pad, track_r.bottom() + px(10, scale), w as i32 - pad * 2, btn_y - track_r.bottom() - px(20, scale));
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, tab: usize, hover_btn: Option<u8>| {
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
 
-        surf.fill_rect(pane_r.x, pane_r.y, pane_r.w, pane_r.h, pal.dialog_bg);
-        surf.stroke_rect(pane_r.x, pane_r.y, pane_r.w, pane_r.h, one, pal.border);
-
-        for (i, (&t, &r)) in tabs.iter().zip(tab_rects.iter()).enumerate() {
-            let sel = i == tab;
-            surf.fill_rect(r.x, r.y, r.w, r.h, if sel { pal.dialog_bg } else { pal.dialog_strip });
-            surf.stroke_rect(r.x, r.y, r.w, r.h, one, pal.border);
-            if sel {
-                surf.fill_rect(r.x + one, r.bottom() - one, r.w - 2 * one, one * 2, pal.dialog_bg);
-            }
-            surf.draw_text(
-                text,
-                r.x + px(9, scale),
-                r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys,
-                r.right() - px(4, scale),
-                t,
-                lpx,
-                scale,
-                FontRole::UiRegular,
-                if sel { pal.text } else { pal.text_dim },
-            );
-        }
+        let _ = draw_pill_tab_strip(surf, text, track_r, &tabs, tab, scale, pal);
+        draw_card(surf, pane_r.x, pane_r.y, pane_r.w, pane_r.h, scale, &pal.tok);
 
         let ip = px(14, scale);
         let ix = pane_r.x + ip;
@@ -2132,82 +2477,117 @@ pub fn show_disk_properties(
                 surf.fill_rect(ix, y, iw, one, pal.line);
                 y += px(10, scale);
 
-                let kv_x = ix + px(110, scale);
-                let loc = format!("{} ({})", d.device_type(), d.path);
-                let mfr = if d.vendor.is_empty() { "(Standard disk drives)" } else { &d.vendor };
+                let loc = format!("{} ({})", i18n::tr_dyn(&d.device_type()), d.path);
+                let mfr = if d.vendor.is_empty() { i18n::tr("(Standard disk drives)") } else { &d.vendor };
                 let pairs = [
-                    ("Device type:", if d.is_rom { "DVD/CD-ROM drives" } else { "Disk drives" }),
-                    ("Manufacturer:", mfr),
-                    ("Location:", &loc),
+                    (i18n::tr("Device type:"), if d.is_rom { i18n::tr("DVD/CD-ROM drives") } else { i18n::tr("Disk drives") }),
+                    (i18n::tr("Manufacturer:"), mfr),
+                    (i18n::tr("Location:"), &loc),
                 ];
+                let max_kw = pairs
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(12, scale);
+                let kv_x = ix + max_kw.clamp(px(110, scale), (iw * 46 / 100).max(px(110, scale)));
                 for (k, val) in pairs {
-                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x, k, lpx, scale, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, kv_x, y + lm.ascent_phys, ix + iw, val, lpx, scale, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x - px(4, scale), k, lpx, scale, FontRole::UiRegular, pal.text);
+                    let el = elide_dots(text, val, ix + iw - kv_x, lpx, scale, FontRole::UiRegular);
+                    surf.draw_text(text, kv_x, y + lm.ascent_phys, ix + iw, &el, lpx, scale, FontRole::UiRegular, pal.text);
                     y += px(22, scale);
                 }
                 y += px(10, scale);
-                let box_h = px(82, scale);
-                surf.stroke_rect(ix, y, iw, box_h, one, pal.border);
-                surf.draw_text(text, ix + px(10, scale), y + px(10, scale) + lm.ascent_phys, ix + iw - px(10, scale), "Device status", lpx, scale, FontRole::UiBold, pal.text);
-                let st = device_status_line(d);
-                let mut sy = y + px(30, scale);
-                for ln in wrap_lines(text, &st, iw - px(20, scale), lpx, scale, FontRole::UiRegular) {
-                    surf.draw_text(text, ix + px(10, scale), sy + lm.ascent_phys, ix + iw - px(10, scale), &ln, lpx, scale, FontRole::UiRegular, pal.text);
+                let box_h = px(86, scale);
+                let st_r = Rect::new(ix, y, iw, box_h);
+                fill_rounded_rect(surf, st_r, px(8, scale), pal.card2_bg);
+                stroke_rounded_rect(surf, st_r, px(8, scale), one, pal.border);
+                draw_modal_section_header(surf, text, ix + px(12, scale), y + px(10, scale), ix + iw - px(10, scale), i18n::tr("Device status"), scale, pal);
+                let st_raw = device_status_line(d);
+                let st = i18n::tr_dyn(&st_raw);
+                let mut sy = y + px(34, scale);
+                for ln in wrap_lines(text, &st, iw - px(24, scale), lpx, scale, FontRole::UiRegular) {
+                    surf.draw_text(text, ix + px(12, scale), sy + lm.ascent_phys, ix + iw - px(12, scale), &ln, lpx, scale, FontRole::UiRegular, pal.text);
                     sy += px(16, scale);
                 }
                 y += box_h + px(14, scale);
-                let tl = tier_line_for_disk(d);
+                let tl_raw = tier_line_for_disk(d);
+                let tl = i18n::tr_dyn(&tl_raw);
                 for ln in wrap_lines(text, &tl, iw, 11.0, scale, FontRole::UiRegular) {
                     surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, 11.0, scale, FontRole::UiRegular, pal.text_dim);
                     y += px(16, scale);
                 }
             }
             1 => {
-                surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, "The volumes contained on this disk are listed below.", lpx, scale, FontRole::UiRegular, pal.text);
-                y += px(22, scale);
-                let kv_x = ix + px(130, scale);
+                for ln in wrap_lines(text, i18n::tr("The volumes contained on this disk are listed below."), iw, lpx, scale, FontRole::UiRegular) {
+                    surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, lpx, scale, FontRole::UiRegular, pal.text);
+                    y += px(18, scale);
+                }
+                y += px(4, scale);
                 let style_full = match d.style() {
-                    "GPT" => "GUID Partition Table (GPT)",
-                    "MBR" => "Master Boot Record (MBR)",
-                    other => other,
+                    "GPT" => i18n::tr("GUID Partition Table (GPT)"),
+                    "MBR" => i18n::tr("Master Boot Record (MBR)"),
+                    other => i18n::tr(other),
                 };
                 let reserved: u64 = d.hidden_parts.iter().map(|(_, _, sz)| *sz).sum();
+                let mb_lbl = i18n::tr("MB");
                 let pairs = [
-                    ("Disk:", d.name()),
-                    ("Type:", d.dtype().into()),
-                    ("Status:", d.status().into()),
-                    ("Partition style:", style_full.into()),
-                    ("Capacity:", format!("{} MB", format_commas(d.size / MIB))),
-                    ("Unallocated space:", format!("{} MB", format_commas(d.unallocated() / MIB))),
-                    ("Reserved space:", format!("{} MB", format_commas(reserved / MIB))),
+                    (i18n::tr("Disk:"), d.name()),
+                    (i18n::tr("Type:"), i18n::tr_dyn(d.dtype()).into_owned()),
+                    (i18n::tr("Status:"), i18n::tr_dyn(d.status()).into_owned()),
+                    (i18n::tr("Partition style:"), style_full.into()),
+                    (i18n::tr("Capacity:"), format!("{} {mb_lbl}", format_commas(d.size / MIB))),
+                    (i18n::tr("Unallocated space:"), format!("{} {mb_lbl}", format_commas(d.unallocated() / MIB))),
+                    (i18n::tr("Reserved space:"), format!("{} {mb_lbl}", format_commas(reserved / MIB))),
                 ];
+                let max_kw = pairs
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(12, scale);
+                let kv_x = ix + max_kw.clamp(px(130, scale), (iw * 52 / 100).max(px(130, scale)));
                 for (k, val) in pairs {
-                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x, k, lpx, scale, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, ix, y + lm.ascent_phys, kv_x - px(4, scale), k, lpx, scale, FontRole::UiRegular, pal.text);
                     surf.draw_text(text, kv_x, y + lm.ascent_phys, ix + iw, &val, lpx, scale, FontRole::UiRegular, pal.text);
                     y += px(18, scale);
                 }
                 y += px(8, scale);
-                let vrows: Vec<(&str, String)> = Vec::new();
-                let _ = vrows;
                 let rows: Vec<(String, String)> = d
                     .volume_ids
                     .iter()
                     .filter_map(|id| lay.volume(id))
-                    .map(|v| (v.name(), format!("{} MB", format_commas(v.size / MIB))))
+                    .map(|v| (v.name(), format!("{} {mb_lbl}", format_commas(v.size / MIB))))
                     .collect();
                 let owned: Vec<(&str, String)> = rows.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
-                draw_kv_table_titled(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), "Volume", "Capacity", &owned, px(220, scale), scale, pal);
+                let vol_h = if i18n::current_locale() == "en" { "Volume" } else { i18n::tr("Volumes") };
+                draw_kv_table_titled(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), vol_h, i18n::tr("Capacity"), &owned, (iw * 62 / 100).max(px(160, scale)), scale, pal);
             }
             2 => {
-                surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, "SMART, as udisks last read it (read-only, no administrator needed):", lpx, scale, FontRole::UiRegular, pal.text);
-                y += px(22, scale);
-                let rows = smart_detail_rows(d);
+                for ln in wrap_lines(text, i18n::tr("SMART, as udisks last read it (read-only, no administrator needed):"), iw, lpx, scale, FontRole::UiRegular) {
+                    surf.draw_text(text, ix, y + lm.ascent_phys, ix + iw, &ln, lpx, scale, FontRole::UiRegular, pal.text);
+                    y += px(18, scale);
+                }
+                y += px(4, scale);
+                let raw_rows = smart_detail_rows(d);
+                let rows: Vec<(String, String)> = raw_rows
+                    .iter()
+                    .map(|(k, v)| (i18n::tr_dyn(k).into_owned(), i18n::tr_dyn(v).into_owned()))
+                    .collect();
                 let borrowed: Vec<(&str, String)> = rows.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
-                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &borrowed, px(165, scale), scale, pal);
+                let kw = borrowed
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(16, scale);
+                let col0_w = kw.clamp(px(165, scale), (iw * 54 / 100).max(px(165, scale)));
+                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &borrowed, col0_w, scale, pal);
             }
             _ => {
+                let unk = i18n::tr("(unknown)");
                 let hidden_str = if d.hidden_parts.is_empty() {
-                    "None".into()
+                    i18n::tr("None").into()
                 } else {
                     d.hidden_parts
                         .iter()
@@ -2216,26 +2596,33 @@ pub fn show_disk_properties(
                         .join(", ")
                 };
                 let rows = vec![
-                    ("Device", d.path.clone()),
-                    ("Model", if d.model.is_empty() { "(unknown)".into() } else { d.model.clone() }),
-                    ("Serial number", if d.serial.is_empty() { "(unknown)".into() } else { d.serial.clone() }),
-                    ("WWN", if d.wwn.is_empty() { "(none)".into() } else { d.wwn.clone() }),
-                    ("Firmware", if d.rev.is_empty() { "(unknown)".into() } else { d.rev.clone() }),
-                    ("Bus", d.device_type()),
-                    ("Size", format_byte_count(d.size)),
-                    ("Sector size", format!("{} bytes", d.sector)),
-                    ("Rotational", if d.rota { "Yes".into() } else { "No (SSD)".into() }),
-                    ("Partition table", format!("{} {}", d.style(), d.ptuuid).trim().to_string()),
-                    ("Hidden partitions", hidden_str),
-                    ("Tier", tier_line_for_disk(d)),
+                    (i18n::tr("Device"), d.path.clone()),
+                    (i18n::tr("Model"), if d.model.is_empty() { unk.into() } else { d.model.clone() }),
+                    (i18n::tr("Serial number"), if d.serial.is_empty() { unk.into() } else { d.serial.clone() }),
+                    (i18n::tr("WWN"), if d.wwn.is_empty() { i18n::tr("(none)").into() } else { d.wwn.clone() }),
+                    (i18n::tr("Firmware"), if d.rev.is_empty() { unk.into() } else { d.rev.clone() }),
+                    (i18n::tr("Bus"), i18n::tr_dyn(&d.device_type()).into_owned()),
+                    (i18n::tr("Size"), format_byte_count(d.size)),
+                    (i18n::tr("Sector size"), format!("{} B", d.sector)),
+                    (i18n::tr("Rotational"), if d.rota { i18n::tr("Yes").into() } else { i18n::tr("No (SSD)").into() }),
+                    (i18n::tr("Partition table"), format!("{} {}", d.style(), d.ptuuid).trim().to_string()),
+                    (i18n::tr("Hidden partitions"), hidden_str),
+                    (i18n::tr("Tier"), i18n::tr_dyn(&tier_line_for_disk(d)).into_owned()),
                 ];
-                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, px(130, scale), scale, pal);
+                let kw = rows
+                    .iter()
+                    .map(|(k, _)| text.layout_line(k, lpx, scale, FontRole::UiRegular).width_phys)
+                    .max()
+                    .unwrap_or(0)
+                    + px(16, scale);
+                let col0_w = kw.clamp(px(130, scale), (iw * 48 / 100).max(px(130, scale)));
+                draw_kv_table(surf, text, Rect::new(ix, y, iw, pane_r.bottom() - y - ip), &rows, col0_w, scale, pal);
             }
         }
 
-        draw_button(surf, text, ok_r, "OK", true, hover_btn == Some(1), true, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover_btn == Some(2), false, false, scale, pal);
-        draw_button(surf, text, apply_r, "Apply", false, false, false, false, scale, pal);
+        draw_button(surf, text, ok_r, ok_lbl, true, hover_btn == Some(1), true, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover_btn == Some(2), false, false, scale, pal);
+        draw_button(surf, text, apply_r, apply_lbl, false, false, false, false, scale, pal);
 
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
@@ -2319,7 +2706,7 @@ fn draw_kv_table(
     scale: f32,
     pal: &Palette,
 ) {
-    draw_kv_table_titled(surf, text, r, "Property", "Value", rows, col0_w, scale, pal);
+    draw_kv_table_titled(surf, text, r, i18n::tr("Property"), i18n::tr("Value"), rows, col0_w, scale, pal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2338,39 +2725,45 @@ fn draw_kv_table_titled(
         return;
     }
     let one = px(1, scale).max(1);
+    let rad = px(8, scale).min((r.w.min(r.h) / 2).max(0));
     let lpx = 12.0f32;
-    let rh = px(19, scale);
+    let rh = px(20, scale);
     let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-    surf.fill_rect(r.x, r.y, r.w, r.h, pal.field_bg);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, one, pal.border);
+    fill_rounded_rect(surf, r, rad, pal.field_bg);
 
     let split_x = (r.x + col0_w).min(r.right() - px(40, scale));
-    surf.fill_rect(r.x + one, r.y + one, r.w - 2 * one, rh, pal.list_bg);
+    fill_rounded_top_bar(surf, Rect::new(r.x, r.y, r.w, rh + rad), rh, rad, pal.table_header_bg);
     surf.fill_rect(r.x + one, r.y + rh, r.w - 2 * one, one, pal.line);
-    surf.fill_rect(split_x, r.y + one, one, rh - one, pal.header_line);
+    surf.fill_rect(split_x, r.y + px(4, scale), one, (rh - px(8, scale)).max(2), pal.header_line);
 
     let hy = r.y + (rh - lm.line_height_phys) / 2 + lm.ascent_phys;
-    surf.draw_text(text, r.x + px(6, scale), hy, split_x - px(4, scale), h0, lpx, scale, FontRole::UiRegular, pal.text_dim);
-    surf.draw_text(text, split_x + px(6, scale), hy, r.right() - px(4, scale), h1, lpx, scale, FontRole::UiRegular, pal.text_dim);
+    surf.draw_text(text, r.x + px(8, scale), hy, split_x - px(4, scale), h0, 11.5, scale, FontRole::UiBold, pal.text_dim);
+    surf.draw_text(text, split_x + px(8, scale), hy, r.right() - px(4, scale), h1, 11.5, scale, FontRole::UiBold, pal.text_dim);
 
     let mut ry = r.y + rh + one;
-    for (k, val) in rows {
+    for (ri, (k, val)) in rows.iter().enumerate() {
         if ry + rh > r.bottom() {
             break;
         }
+        if ri % 2 == 1 {
+            surf.fill_rect(r.x + one, ry, r.w - 2 * one, rh, pal.row_alt_bg);
+        }
         let ty = ry + (rh - lm.line_height_phys) / 2 + lm.ascent_phys;
-        let k_el = elide_dots(text, k, split_x - r.x - px(10, scale), lpx, scale, FontRole::UiRegular);
-        let v_el = elide_dots(text, val, r.right() - split_x - px(10, scale), lpx, scale, FontRole::UiRegular);
-        surf.draw_text(text, r.x + px(6, scale), ty, split_x - px(4, scale), &k_el, lpx, scale, FontRole::UiRegular, pal.field_text);
-        surf.draw_text(text, split_x + px(6, scale), ty, r.right() - px(4, scale), &v_el, lpx, scale, FontRole::UiRegular, pal.field_text);
+        let k_el = elide_dots(text, k, split_x - r.x - px(12, scale), lpx, scale, FontRole::UiRegular);
+        let v_el = elide_dots(text, val, r.right() - split_x - px(12, scale), lpx, scale, FontRole::UiRegular);
+        surf.draw_text(text, r.x + px(8, scale), ty, split_x - px(4, scale), &k_el, lpx, scale, FontRole::UiRegular, pal.text_dim);
+        surf.draw_text(text, split_x + px(8, scale), ty, r.right() - px(6, scale), &v_el, lpx, scale, FontRole::UiRegular, pal.field_text);
         ry += rh;
     }
+    mask_rounded_outer_corners(surf, r, rad, pal.card_bg);
+    stroke_rounded_rect(surf, r, rad, one, pal.border);
 }
 
 // ---------------------------------------------------------------------------
 // Initialize Disk Dialog
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_initialize_dialog(
     conn: &RustConnection,
     screen_num: usize,
@@ -2381,11 +2774,9 @@ pub fn show_initialize_dialog(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<String> {
-    let w = px(390, scale) as u32;
-    let h = px(215, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, "Initialize Disk", w, h) else {
-        return None;
-    };
+    let w = px(430, scale) as u32;
+    let h = px(225, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, i18n::tr("Initialize Disk"), w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let pad = px(12, scale);
@@ -2396,37 +2787,48 @@ pub fn show_initialize_dialog(
 
     let mbr_r = Rect::new(pad, pad + px(78, scale), w as i32 - pad * 2, px(22, scale));
     let gpt_r = Rect::new(pad, mbr_r.bottom() + px(6, scale), w as i32 - pad * 2, px(22, scale));
-    let btn_w = px(82, scale);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let btn_w = text
+        .layout_line(ok_lbl, lpx, scale, FontRole::UiBold)
+        .width_phys
+        .max(text.layout_line(cancel_lbl, lpx, scale, FontRole::UiBold).width_phys)
+        + px(28, scale);
+    let btn_w = btn_w.max(px(82, scale));
     let btn_h = px(26, scale);
     let btn_y = h as i32 - pad - btn_h;
     let cancel_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - btn_w, btn_y, btn_w, btn_h);
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, gpt: bool, hover: Option<u8>| {
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
+        let card_r = Rect::new(pad, pad, w as i32 - pad * 2, btn_y - pad * 2);
+        draw_card(surf, card_r.x, card_r.y, card_r.w, card_r.h, scale, &pal.tok);
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-        let intro = format!("Initialize {} ({}):", d.name(), d.display_model());
-        surf.draw_text(text, pad, pad + lm.ascent_phys, w as i32 - pad, &intro, lpx, scale, FontRole::UiBold, pal.text);
-        surf.draw_text(text, pad, pad + px(30, scale) + lm.ascent_phys, w as i32 - pad, "Use the following partition style for the selected disk:", lpx, scale, FontRole::UiRegular, pal.text);
+        let intro = format!("{} {} ({}):", i18n::tr("Initialize Disk"), d.name(), d.display_model());
+        draw_modal_section_header(surf, text, card_r.x + px(12, scale), card_r.y + px(12, scale), card_r.right() - px(12, scale), &intro, scale, pal);
+        surf.draw_text(text, card_r.x + px(12, scale), pad + px(34, scale) + lm.ascent_phys, card_r.right() - px(12, scale), i18n::tr("Use the following partition style:"), lpx, scale, FontRole::UiRegular, pal.text_dim);
 
         for (is_gpt, r, lbl) in [
-            (false, mbr_r, "MBR (Master Boot Record)"),
-            (true, gpt_r, "GPT (GUID Partition Table)"),
+            (false, mbr_r, i18n::tr("MBR (Master Boot Record)")),
+            (true, gpt_r, i18n::tr("GPT (GUID Partition Table)")),
         ] {
             let sel = gpt == is_gpt;
-            let rad = px(14, scale);
+            let rad = px(15, scale);
             let ry = r.y + (r.h - rad) / 2;
-            surf.fill_rect(r.x, ry, rad, rad, pal.field_bg);
-            surf.stroke_rect(r.x, ry, rad, rad, one, if sel { pal.accent } else { pal.border });
+            let rr = Rect::new(r.x + px(10, scale), ry, rad, rad);
+            fill_rounded_rect(surf, rr, rad / 2, pal.field_bg);
+            stroke_rounded_rect(surf, rr, rad / 2, if sel { (one * 2).max(2) } else { one }, if sel { pal.accent } else { pal.border });
             if sel {
-                let ins = px(3, scale);
-                surf.fill_rect(r.x + ins, ry + ins, rad - 2 * ins, rad - 2 * ins, pal.accent);
+                let ins = px(4, scale);
+                let ir = Rect::new(rr.x + ins, rr.y + ins, (rad - 2 * ins).max(4), (rad - 2 * ins).max(4));
+                fill_rounded_rect(surf, ir, ir.w / 2, pal.accent);
             }
-            surf.draw_text(text, r.x + rad + px(8, scale), r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys, r.right(), lbl, lpx, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, rr.right() + px(8, scale), r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys, r.right(), lbl, lpx, scale, FontRole::UiRegular, pal.text);
         }
 
-        draw_button(surf, text, ok_r, "OK", true, hover == Some(1), true, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover == Some(2), false, false, scale, pal);
+        draw_button(surf, text, ok_r, ok_lbl, true, hover == Some(1), true, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover == Some(2), false, false, scale, pal);
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
     };
@@ -2672,12 +3074,10 @@ pub fn show_resize_dialog(
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<ResizeOutcome> {
     let bounds = compute_resize_bounds(lay, v);
-    let title = format!("Resize Volume — {}", v.name());
-    let w = px(540, scale) as u32;
-    let h = px(440, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
-        return None;
-    };
+    let title = format!("{} \u{2014} {}", i18n::tr("Resize Volume"), v.name());
+    let w = px(580, scale) as u32;
+    let h = px(455, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, &title, w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
@@ -2702,11 +3102,11 @@ pub fn show_resize_dialog(
     let mut hover_btn: Option<u8> = None; // 1=apply, 2=cancel, 3=unit
 
     let presets: [(ResizePreset, &str, bool); 5] = [
-        (ResizePreset::Minimum, "Minimum", bounds.can_shrink),
+        (ResizePreset::Minimum, i18n::tr("Minimum"), bounds.can_shrink),
         (ResizePreset::Drop10, "-10%", bounds.can_shrink),
         (ResizePreset::Drop25, "-25%", bounds.can_shrink),
         (ResizePreset::Drop50, "-50%", bounds.can_shrink),
-        (ResizePreset::Max, "Max", bounds.can_extend || bounds.can_shrink),
+        (ResizePreset::Max, i18n::tr("Max"), bounds.can_extend || bounds.can_shrink),
     ];
 
     // Layout geometry
@@ -2719,27 +3119,47 @@ pub fn show_resize_dialog(
     let preset_gap = px(8, scale);
     let preset_w = (inner_w - preset_gap * 4) / 5;
     let preset_rects: Vec<Rect> = (0..5)
-        .map(|i| Rect::new(pad + i as i32 * (preset_w + preset_gap), preset_y, preset_w, preset_h))
+        .map(|i| Rect::new(pad + i * (preset_w + preset_gap), preset_y, preset_w, preset_h))
         .collect();
 
     let inp_y = preset_y + preset_h + px(16, scale);
     let inp_h = px(28, scale);
-    let inp_lbl_w = px(82, scale);
+    let new_sz_lbl = i18n::tr("New size:");
+    let inp_lbl_w = (text.layout_line(new_sz_lbl, 12.0, scale, FontRole::UiRegular).width_phys + px(12, scale))
+        .clamp(px(82, scale), px(150, scale));
     let inp_r = Rect::new(pad + inp_lbl_w, inp_y, px(136, scale), inp_h);
-    let unit_r = Rect::new(inp_r.right() + px(8, scale), inp_y, px(64, scale), inp_h);
+    let gb_u = i18n::tr("GB");
+    let mb_u = i18n::tr("MB");
+    let unit_w = text
+        .layout_line(&format!("{gb_u} \u{21c5}"), 12.0, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(&format!("{mb_u} \u{21c5}"), 12.0, scale, FontRole::UiRegular).width_phys)
+        + px(22, scale);
+    let unit_r = Rect::new(inp_r.right() + px(8, scale), inp_y, unit_w.max(px(64, scale)), inp_h);
 
     let sum_y = inp_r.bottom() + px(18, scale);
     let sum_h = px(58, scale);
     let sum_r = Rect::new(pad, sum_y, inner_w, sum_h);
 
     let banner_y = sum_r.bottom() + px(12, scale);
-    let banner_h = px(52, scale);
+    let banner_h = px(56, scale);
     let banner_r = Rect::new(pad, banner_y, inner_w, banner_h);
 
+    let shrink_lbl = i18n::tr("Shrink Volume");
+    let extend_lbl = i18n::tr("Extend Volume");
+    let resize_lbl = i18n::tr("Resize");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_w = [shrink_lbl, extend_lbl, resize_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, 12.0, scale, FontRole::UiBold).width_phys)
+        .max()
+        .unwrap_or(0)
+        + px(28, scale);
+    let ok_w = ok_w.max(px(124, scale));
+    let cancel_w = (text.layout_line(cancel_lbl, 12.0, scale, FontRole::UiRegular).width_phys + px(28, scale))
+        .max(px(88, scale));
     let btn_h = px(28, scale);
     let btn_y = h as i32 - pad - btn_h;
-    let cancel_w = px(88, scale);
-    let ok_w = px(124, scale);
     let cancel_r = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
@@ -2773,7 +3193,7 @@ pub fn show_resize_dialog(
         let ic = px(32, scale);
         draw_drive_icon(surf, pad, pad, ic, DriveIconKind::Volume, v.protected());
         let htx = pad + ic + px(10, scale);
-        let hdr_title = format!("Resize {}", v.name());
+        let hdr_title = format!("{} {}", resize_lbl, v.name());
         surf.draw_text(
             text,
             htx,
@@ -2787,9 +3207,11 @@ pub fn show_resize_dialog(
         );
         let fs_name = v.fs_name();
         let sub = format!(
-            "Disk {} \u{00b7} {} \u{00b7} Current: {}",
+            "{} {} \u{00b7} {} \u{00b7} {}: {}",
+            i18n::tr("Disk"),
             v.disk_number,
-            if fs_name.is_empty() { "RAW" } else { &fs_name },
+            if fs_name.is_empty() { i18n::tr("RAW") } else { &fs_name },
+            i18n::tr("Current"),
             format_gb(bounds.current_bytes)
         );
         surf.draw_text(
@@ -2862,15 +3284,18 @@ pub fn show_resize_dialog(
 
         // Inline labels inside bar segments
         let seg_ty = bar_r.y + (bar_r.h - lm_s.line_height_phys) / 2 + lm_s.ascent_phys;
+        let used_lbl = i18n::tr("Used");
+        let free_lbl = i18n::tr("Free");
+        let unalloc_lbl = i18n::tr("Unallocated");
         if used_x - bar_r.x >= px(46, scale) {
-            let ulbl = "Used";
-            let uw = text.layout_line(ulbl, 11.0, scale, FontRole::UiBold).width_phys;
+            let ulbl = elide_dots(text, used_lbl, used_x - bar_r.x - px(8, scale), 11.0, scale, FontRole::UiBold);
+            let uw = text.layout_line(&ulbl, 11.0, scale, FontRole::UiBold).width_phys;
             surf.draw_text(
                 text,
                 bar_r.x + ((used_x - bar_r.x) - uw) / 2,
                 seg_ty,
                 used_x - px(4, scale),
-                ulbl,
+                &ulbl,
                 11.0,
                 scale,
                 FontRole::UiBold,
@@ -2878,14 +3303,19 @@ pub fn show_resize_dialog(
             );
         }
         if handle_x - used_x >= px(46, scale) {
-            let flbl = if target > bounds.current_bytes { "Free +" } else { "Free" };
-            let fw = text.layout_line(flbl, 11.0, scale, FontRole::UiBold).width_phys;
+            let flbl = if target > bounds.current_bytes {
+                format!("{free_lbl} +")
+            } else {
+                free_lbl.to_string()
+            };
+            let fl_el = elide_dots(text, &flbl, handle_x - used_x - px(8, scale), 11.0, scale, FontRole::UiBold);
+            let fw = text.layout_line(&fl_el, 11.0, scale, FontRole::UiBold).width_phys;
             surf.draw_text(
                 text,
                 used_x + ((handle_x - used_x) - fw) / 2,
                 seg_ty,
                 handle_x - px(4, scale),
-                flbl,
+                &fl_el,
                 11.0,
                 scale,
                 FontRole::UiBold,
@@ -2893,14 +3323,15 @@ pub fn show_resize_dialog(
             );
         }
         if bar_r.right() - handle_x >= px(76, scale) {
-            let rlbl = if target < bounds.current_bytes { "Reclaimed" } else { "Unallocated" };
-            let rw = text.layout_line(rlbl, 10.5, scale, FontRole::UiRegular).width_phys;
+            let rlbl = if target < bounds.current_bytes { i18n::tr("Reclaimed") } else { unalloc_lbl };
+            let rl_el = elide_dots(text, rlbl, bar_r.right() - handle_x - px(8, scale), 10.5, scale, FontRole::UiRegular);
+            let rw = text.layout_line(&rl_el, 10.5, scale, FontRole::UiRegular).width_phys;
             surf.draw_text(
                 text,
                 handle_x + ((bar_r.right() - handle_x) - rw) / 2,
                 seg_ty,
                 bar_r.right() - px(4, scale),
-                rlbl,
+                &rl_el,
                 10.5,
                 scale,
                 FontRole::UiRegular,
@@ -2936,12 +3367,12 @@ pub fn show_resize_dialog(
         let new_free = target.saturating_sub(bounds.used_bytes);
         let unalloc_after = bounds.total_span_bytes.saturating_sub(target);
         let leg_items = [
-            (pal.band_primary, format!("Used {}", format_gb(bounds.used_bytes))),
+            (pal.band_primary, format!("{used_lbl}: {}", format_gb(bounds.used_bytes))),
             (
                 if target > bounds.current_bytes { pal.band_data } else { blend_rgb(pal.part_bg, pal.band_primary, 0.45) },
-                format!("Free {}", format_gb(new_free)),
+                format!("{free_lbl}: {}", format_gb(new_free)),
             ),
-            (pal.band_free, format!("Unallocated {}", format_gb(unalloc_after))),
+            (pal.band_free, format!("{unalloc_lbl}: {}", format_gb(unalloc_after))),
         ];
         let mut lx = pad;
         let sw = px(10, scale);
@@ -2979,13 +3410,14 @@ pub fn show_resize_dialog(
             fill_rounded_rect(surf, pr, px(5, scale), pbg);
             stroke_rounded_rect(surf, pr, px(5, scale), one, pbrd);
             let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-            let plm = text.layout_line(lbl, 11.5, scale, role);
+            let shown_lbl = elide_dots(text, lbl, (pr.w - px(8, scale)).max(8), 11.5, scale, role);
+            let plm = text.layout_line(&shown_lbl, 11.5, scale, role);
             surf.draw_text(
                 text,
                 pr.x + (pr.w - plm.width_phys) / 2,
                 pr.y + (pr.h - plm.line_height_phys) / 2 + plm.ascent_phys,
                 pr.right() - px(4, scale),
-                lbl,
+                &shown_lbl,
                 11.5,
                 scale,
                 role,
@@ -2999,7 +3431,7 @@ pub fn show_resize_dialog(
             pad,
             inp_r.y + (inp_r.h - lm.line_height_phys) / 2 + lm.ascent_phys,
             inp_r.x - px(4, scale),
-            "New size:",
+            new_sz_lbl,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3034,12 +3466,16 @@ pub fn show_resize_dialog(
         );
 
         // Unit toggle pill (GB / MB)
-        let unit_lbl = if unit_gb { "GB \u{21c5}" } else { "MB \u{21c5}" };
+        let unit_lbl = if unit_gb {
+            format!("{gb_u} \u{21c5}")
+        } else {
+            format!("{mb_u} \u{21c5}")
+        };
         draw_button(
             surf,
             text,
             unit_r,
-            unit_lbl,
+            &unit_lbl,
             true,
             hover_btn == Some(3),
             false,
@@ -3079,12 +3515,13 @@ pub fn show_resize_dialog(
         } else if target < bounds.current_bytes {
             (format!("-{}", format_gb(bounds.current_bytes - target)), pal.warn)
         } else {
-            ("No change".into(), pal.text_dim)
+            (i18n::tr("No change").into(), pal.text_dim)
         };
         let sum_line1 = format!(
-            "{}  \u{2192}  {}  (Change: {})",
+            "{}  \u{2192}  {}  ({}: {})",
             format_gb(bounds.current_bytes),
             format_gb(target),
+            i18n::tr("Change"),
             delta_str
         );
         let s1_el = elide_dots(text, &sum_line1, sum_r.w - px(20, scale), 12.5, scale, FontRole::UiBold);
@@ -3100,7 +3537,7 @@ pub fn show_resize_dialog(
             if target == bounds.current_bytes { pal.text } else { delta_col },
         );
         let sum_line2 = format!(
-            "Used: {}  \u{00b7}  New Free: {}  \u{00b7}  Unallocated After: {}",
+            "{used_lbl}: {}  \u{00b7}  {free_lbl}: {}  \u{00b7}  {unalloc_lbl}: {}",
             format_gb(bounds.used_bytes),
             format_gb(new_free),
             format_gb(unalloc_after)
@@ -3127,16 +3564,24 @@ pub fn show_resize_dialog(
                 || (target < bounds.current_bytes && shrink_mode(&v.fstype) == Some("online")));
 
         let (b_bg, b_brd, b_fg, b_warn, b_msg) = if need_unmount {
-            let verb = if target < bounds.current_bytes { "shrinking" } else { "extending" };
             (
                 pal.warn_bg,
                 pal.warn_border,
                 pal.text,
                 true,
-                format!(
-                    "{} must be unmounted before {verb}. Disk Management will unmount it first and mount it again afterwards.",
-                    v.fs_name()
-                ),
+                if i18n::current_locale() == "en" {
+                    let verb = if target < bounds.current_bytes { "shrinking" } else { "extending" };
+                    format!(
+                        "{} must be unmounted before {verb}. Disk Management will unmount it first and mount it again afterwards.",
+                        v.fs_name()
+                    )
+                } else {
+                    format!(
+                        "{}: {}",
+                        v.fs_name(),
+                        i18n::tr(" It is unmounted while it runs and mounted again afterwards.").trim()
+                    )
+                },
             )
         } else if !bounds.used_known {
             (
@@ -3144,7 +3589,7 @@ pub fn show_resize_dialog(
                 pal.line,
                 pal.text_dim,
                 false,
-                "Volume is not mounted: free space is estimated. Mount it first for exact minimum size.".into(),
+                i18n::tr("Volume is not mounted: free space is estimated. Mount it first for exact minimum size.").into(),
             )
         } else if online_ok {
             (
@@ -3152,7 +3597,7 @@ pub fn show_resize_dialog(
                 pal.line,
                 pal.good,
                 false,
-                format!("{} supports live online resizing while mounted (no unmount needed).", v.fs_name()),
+                format!("{} — {}", v.fs_name(), i18n::tr("supports live online resizing while mounted (no unmount needed).")),
             )
         } else {
             (
@@ -3160,7 +3605,7 @@ pub fn show_resize_dialog(
                 pal.line,
                 pal.text_dim,
                 false,
-                "Drag the right-edge handle, click a preset pill, or type an exact size in GB or MB.".into(),
+                i18n::tr("Drag the right-edge handle, click a preset pill, or type an exact size in GB or MB.").into(),
             )
         };
         fill_rounded_rect(surf, banner_r, px(6, scale), b_bg);
@@ -3193,14 +3638,14 @@ pub fn show_resize_dialog(
         // Bottom Buttons
         let can_apply = target != bounds.current_bytes && input_err.is_none();
         let ok_lbl = if target < bounds.current_bytes {
-            "Shrink Volume"
+            shrink_lbl
         } else if target > bounds.current_bytes {
-            "Extend Volume"
+            extend_lbl
         } else {
-            "Resize"
+            resize_lbl
         };
         draw_button(surf, text, ok_r, ok_lbl, can_apply, hover_btn == Some(1), can_apply, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover_btn == Some(2), false, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover_btn == Some(2), false, false, scale, pal);
 
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
@@ -3358,20 +3803,20 @@ pub fn show_resize_dialog(
                     if edited {
                         match parse_size_input(&size_text, unit_gb) {
                             Some(raw) => {
-                                if raw < bounds.min_bytes {
-                                    target_bytes = bounds.min_bytes;
-                                    input_err = Some(format!("Min {}", format_gb(bounds.min_bytes)));
-                                } else if raw > bounds.max_bytes {
-                                    target_bytes = bounds.max_bytes;
-                                    input_err = Some(format!("Max {}", format_gb(bounds.max_bytes)));
-                                } else {
-                                    target_bytes = snap_resize_target(&bounds, raw);
-                                    input_err = None;
+                                    if raw < bounds.min_bytes {
+                                        target_bytes = bounds.min_bytes;
+                                        input_err = Some(format!("{} {}", i18n::tr("Minimum"), format_gb(bounds.min_bytes)));
+                                    } else if raw > bounds.max_bytes {
+                                        target_bytes = bounds.max_bytes;
+                                        input_err = Some(format!("{} {}", i18n::tr("Max"), format_gb(bounds.max_bytes)));
+                                    } else {
+                                        target_bytes = snap_resize_target(&bounds, raw);
+                                        input_err = None;
+                                    }
                                 }
-                            }
-                            None => {
-                                input_err = Some("Enter a valid number".into());
-                            }
+                                None => {
+                                    input_err = Some(i18n::tr("Enter a valid number").into());
+                                }
                         }
                         dirty = true;
                     }
@@ -3463,12 +3908,10 @@ pub fn show_new_volume_dialog(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<NewVolumeParams> {
-    let title = format!("New Simple Volume — {}", d.name());
-    let w = px(510, scale) as u32;
-    let h = px(400, scale) as u32;
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &title, w, h) else {
-        return None;
-    };
+    let title = format!("{} \u{2014} {}", i18n::tr("New Simple Volume"), d.name());
+    let w = px(560, scale) as u32;
+    let h = px(415, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, &title, w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
@@ -3499,15 +3942,32 @@ pub fn show_new_volume_dialog(
     let preset_gap = px(8, scale);
     let preset_w = (inner_w - preset_gap * 3) / 4;
     let preset_rects: Vec<Rect> = (0..4)
-        .map(|i| Rect::new(pad + i as i32 * (preset_w + preset_gap), preset_y, preset_w, preset_h))
+        .map(|i| Rect::new(pad + i * (preset_w + preset_gap), preset_y, preset_w, preset_h))
         .collect();
-    let preset_fracs: [(&str, f64); 4] = [("25%", 0.25), ("50%", 0.50), ("75%", 0.75), ("Max", 1.0)];
+    let max_lbl = i18n::tr("Max");
+    let preset_fracs: [(&str, f64); 4] = [("25%", 0.25), ("50%", 0.50), ("75%", 0.75), (max_lbl, 1.0)];
 
-    let lbl_w = px(108, scale);
+    let vsz_lbl = i18n::tr("Volume size:");
+    let vlbl_lbl = i18n::tr("Volume label:");
+    let fs_lbl = i18n::tr("File system:");
+    let lbl_w = [vsz_lbl, vlbl_lbl, fs_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0)
+        + px(16, scale);
+    let lbl_w = lbl_w.clamp(px(108, scale), px(180, scale));
     let row_h = px(28, scale);
     let size_y = preset_y + preset_h + px(16, scale);
     let size_r = Rect::new(pad + lbl_w, size_y, px(134, scale), row_h);
-    let unit_r = Rect::new(size_r.right() + px(8, scale), size_y, px(64, scale), row_h);
+    let gb_u = i18n::tr("GB");
+    let mb_u = i18n::tr("MB");
+    let unit_w = text
+        .layout_line(&format!("{gb_u} \u{21c5}"), 12.0, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(&format!("{mb_u} \u{21c5}"), 12.0, scale, FontRole::UiRegular).width_phys)
+        + px(22, scale);
+    let unit_r = Rect::new(size_r.right() + px(8, scale), size_y, unit_w.max(px(64, scale)), row_h);
 
     let label_y = size_r.bottom() + px(12, scale);
     let label_r = Rect::new(pad + lbl_w, label_y, inner_w - lbl_w, row_h);
@@ -3516,12 +3976,16 @@ pub fn show_new_volume_dialog(
     let fs_row_r = Rect::new(pad + lbl_w, fs_y, inner_w - lbl_w, row_h);
 
     let quick_y = fs_row_r.bottom() + px(14, scale);
-    let quick_r = Rect::new(pad, quick_y, px(220, scale), px(22, scale));
+    let quick_r = Rect::new(pad, quick_y, inner_w, px(22, scale));
 
+    let create_lbl = i18n::tr("Create Volume");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_w = (text.layout_line(create_lbl, 12.0, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(120, scale));
+    let cancel_w = (text.layout_line(cancel_lbl, 12.0, scale, FontRole::UiRegular).width_phys + px(28, scale))
+        .max(px(86, scale));
     let btn_h = px(28, scale);
     let btn_y = h as i32 - pad - btn_h;
-    let cancel_w = px(86, scale);
-    let ok_w = px(120, scale);
     let cancel_r = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
@@ -3575,13 +4039,13 @@ pub fn show_new_volume_dialog(
             htx,
             pad + lm_b.ascent_phys,
             w as i32 - pad,
-            "New Simple Volume",
+            i18n::tr("New Simple Volume"),
             13.0,
             scale,
             FontRole::UiBold,
             pal.text,
         );
-        let sub = format!("{} ({}) \u{00b7} Available: {}", d.name(), d.display_model(), format_gb(g.size));
+        let sub = format!("{} ({}) \u{00b7} {}: {}", d.name(), d.display_model(), i18n::tr("Available"), format_gb(g.size));
         let sub_el = elide_dots(text, &sub, w as i32 - htx - pad, 11.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -3661,17 +4125,18 @@ pub fn show_new_volume_dialog(
         }
 
         // Size input
-        surf.draw_text(text, pad, size_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, size_r.x, "Volume size:", 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad, size_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, size_r.x, vsz_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
         fill_rounded_rect(surf, size_r, px(5, scale), pal.field_bg);
         stroke_rounded_rect(surf, size_r, px(5, scale), one, if focus_field == 0 { pal.accent } else { pal.field_border });
         let stw = surf.draw_text(text, size_r.x + px(8, scale), size_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, size_r.right() - px(8, scale), size_text, 12.0, scale, FontRole::UiRegular, pal.field_text);
         if focus_field == 0 {
             surf.fill_rect((size_r.x + px(8, scale) + stw + one).min(size_r.right() - px(4, scale)), size_r.y + px(5, scale), one, row_h - px(10, scale), pal.field_text);
         }
-        draw_button(surf, text, unit_r, if unit_gb { "GB \u{21c5}" } else { "MB \u{21c5}" }, true, hover_btn == Some(3), false, false, scale, pal);
+        let unit_lbl = if unit_gb { format!("{gb_u} \u{21c5}") } else { format!("{mb_u} \u{21c5}") };
+        draw_button(surf, text, unit_r, &unit_lbl, true, hover_btn == Some(3), false, false, scale, pal);
 
         // Label input
-        surf.draw_text(text, pad, label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, label_r.x, "Volume label:", 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad, label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, label_r.x, vlbl_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
         fill_rounded_rect(surf, label_r, px(5, scale), pal.field_bg);
         stroke_rounded_rect(surf, label_r, px(5, scale), one, if focus_field == 1 { pal.accent } else { pal.field_border });
         let ltw = surf.draw_text(text, label_r.x + px(8, scale), label_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, label_r.right() - px(8, scale), label, 12.0, scale, FontRole::UiRegular, pal.field_text);
@@ -3680,7 +4145,7 @@ pub fn show_new_volume_dialog(
         }
 
         // File system selector pills
-        surf.draw_text(text, pad, fs_row_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_row_r.x, "File system:", 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad, fs_row_r.y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys, fs_row_r.x, fs_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
         let choices = fs_choices_for_size(target);
         let mut fs_rects = Vec::new();
         let fgap = px(6, scale);
@@ -3714,10 +4179,10 @@ pub fn show_new_volume_dialog(
         if quick {
             surf.draw_text(text, quick_r.x + px(3, scale), cby + lm_s.ascent_phys, quick_r.x + cb, "\u{2713}", 11.0, scale, FontRole::UiBold, pal.on_accent);
         }
-        surf.draw_text(text, quick_r.x + cb + px(8, scale), quick_r.y + (quick_r.h - lm.line_height_phys) / 2 + lm.ascent_phys, w as i32 - pad, "Perform a quick format", 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, quick_r.x + cb + px(8, scale), quick_r.y + (quick_r.h - lm.line_height_phys) / 2 + lm.ascent_phys, w as i32 - pad, i18n::tr("Perform a quick format"), 12.0, scale, FontRole::UiRegular, pal.text);
 
-        draw_button(surf, text, ok_r, "Create Volume", true, hover_btn == Some(1), true, false, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", true, hover_btn == Some(2), false, false, scale, pal);
+        draw_button(surf, text, ok_r, create_lbl, true, hover_btn == Some(1), true, false, scale, pal);
+        draw_button(surf, text, cancel_r, cancel_lbl, true, hover_btn == Some(2), false, false, scale, pal);
 
         let _ = surf.present(conn, zwin.window, zwin.gc, depth);
         let _ = conn.flush();
@@ -3985,13 +4450,9 @@ pub fn show_ntfs_driver_dialog(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> Option<String> {
-    let w = px(440, scale) as u32;
-    let h = px(285, scale) as u32;
-    let Some((zwin, mut surf)) =
-        create_modal_window(conn, screen_num, parent, "NTFS Driver", w, h)
-    else {
-        return None;
-    };
+    let w = px(510, scale) as u32;
+    let h = px(325, scale) as u32;
+    let (zwin, mut surf) = create_modal_window(conn, screen_num, parent, i18n::tr("NTFS Driver"), w, h)?;
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let pad = px(14, scale);
@@ -4001,14 +4462,21 @@ pub fn show_ntfs_driver_dialog(
     let mut use_ntfs3g = info.driver == "ntfs-3g";
     let mut hover: Option<u8> = None;
 
-    let ntfs3_r = Rect::new(pad, pad + px(54, scale), w as i32 - pad * 2, px(54, scale));
+    let ntfs3_r = Rect::new(pad, pad + px(58, scale), w as i32 - pad * 2, px(64, scale));
     let ntfs3g_r = Rect::new(
         pad,
         ntfs3_r.bottom() + px(10, scale),
         w as i32 - pad * 2,
-        px(62, scale),
+        px(72, scale),
     );
-    let btn_w = px(86, scale);
+    let apply_lbl = i18n::tr("Apply");
+    let cancel_lbl = i18n::tr("Cancel");
+    let btn_w = text
+        .layout_line(apply_lbl, lpx, scale, FontRole::UiBold)
+        .width_phys
+        .max(text.layout_line(cancel_lbl, lpx, scale, FontRole::UiRegular).width_phys)
+        + px(28, scale);
+    let btn_w = btn_w.max(px(86, scale));
     let btn_h = px(28, scale);
     let btn_y = h as i32 - pad - btn_h;
     let cancel_r = Rect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
@@ -4019,22 +4487,32 @@ pub fn show_ntfs_driver_dialog(
             surf.clear(pal.dialog_strip);
             let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
             let sm = text.layout_line("A", small_px, scale, FontRole::UiRegular);
-            surf.draw_text(
+            let hdr_lines = wrap_lines(
                 text,
-                pad,
-                pad + lm.ascent_phys,
-                w as i32 - pad,
-                "Choose which NTFS driver udisks uses when mounting NTFS volumes:",
+                i18n::tr("Choose which NTFS driver udisks uses when mounting NTFS volumes:"),
+                w as i32 - pad * 2,
                 lpx,
                 scale,
                 FontRole::UiBold,
-                pal.text,
             );
-            let cur_line = format!("Current setting: {} ({})", info.driver, info.file);
+            for (li, ln) in hdr_lines.iter().take(2).enumerate() {
+                surf.draw_text(
+                    text,
+                    pad,
+                    pad + li as i32 * px(16, scale) + lm.ascent_phys,
+                    w as i32 - pad,
+                    ln,
+                    lpx,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+            }
+            let cur_line = format!("{}: {} ({})", i18n::tr("Current"), info.driver, info.file);
             surf.draw_text(
                 text,
                 pad,
-                pad + px(24, scale) + sm.ascent_phys,
+                pad + px(34, scale) + sm.ascent_phys,
                 w as i32 - pad,
                 &cur_line,
                 small_px,
@@ -4047,98 +4525,104 @@ pub fn show_ntfs_driver_dialog(
                 (
                     false,
                     ntfs3_r,
-                    "ntfs3 (Linux kernel driver — recommended default)",
-                    "Faster I/O; built into the kernel. Stricter on unclean volumes.",
+                    i18n::tr("ntfs3 (Linux kernel driver — recommended default)"),
+                    i18n::tr("Faster I/O; built into the kernel. Stricter on unclean volumes."),
                     true,
                 ),
                 (
                     true,
                     ntfs3g_r,
                     if info.ntfs3g {
-                        "ntfs-3g (FUSE user-space driver)"
+                        i18n::tr("ntfs-3g (FUSE user-space driver)")
                     } else {
-                        "ntfs-3g (not installed — install package ntfs-3g)"
+                        i18n::tr("ntfs-3g (not installed — install package ntfs-3g)")
                     },
-                    "More forgiving on hibernated/dirty volumes; mounts read-only reliably.",
+                    i18n::tr("More forgiving on hibernated/dirty volumes; mounts read-only reliably."),
                     info.ntfs3g,
                 ),
             ];
             for (is_3g, r, title, desc, enabled) in choices {
                 let sel = use_3g == is_3g;
-                surf.fill_rect(r.x, r.y, r.w, r.h, pal.field_bg);
-                surf.stroke_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    one,
+                let cr = px(8, scale);
+                fill_rounded_rect(surf, r, cr, if sel { blend_rgb(pal.card_bg, pal.accent, if pal.light { 0.08 } else { 0.14 }) } else { pal.card_bg });
+                stroke_rounded_rect(
+                    surf,
+                    r,
+                    cr,
+                    if sel { (one * 2).max(2) } else { one },
                     if sel { pal.accent } else { pal.border },
                 );
-                let rad = px(14, scale);
-                let rx = r.x + px(10, scale);
-                let ry = r.y + px(10, scale);
-                surf.fill_rect(rx, ry, rad, rad, pal.field_bg);
-                surf.stroke_rect(
-                    rx,
-                    ry,
-                    rad,
-                    rad,
-                    one,
-                    if sel { pal.accent } else { pal.border },
-                );
+                let rad = px(15, scale);
+                let rx = r.x + px(12, scale);
+                let ry = r.y + px(11, scale);
+                let rr = Rect::new(rx, ry, rad, rad);
+                fill_rounded_rect(surf, rr, rad / 2, pal.field_bg);
+                stroke_rounded_rect(surf, rr, rad / 2, if sel { (one * 2).max(2) } else { one }, if sel { pal.accent } else { pal.border });
                 if sel {
-                    let ins = px(3, scale);
-                    surf.fill_rect(
-                        rx + ins,
-                        ry + ins,
-                        rad - 2 * ins,
-                        rad - 2 * ins,
-                        pal.accent,
-                    );
+                    let ins = px(4, scale);
+                    let ir = Rect::new(rx + ins, ry + ins, (rad - 2 * ins).max(4), (rad - 2 * ins).max(4));
+                    fill_rounded_rect(surf, ir, ir.w / 2, pal.accent);
                 }
-                let tx = rx + rad + px(8, scale);
+                let tx = rx + rad + px(9, scale);
+                let t_el = elide_dots(text, title, r.right() - tx - px(8, scale), lpx, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     tx,
                     r.y + px(9, scale) + lm.ascent_phys,
                     r.right() - px(8, scale),
-                    title,
+                    &t_el,
                     lpx,
                     scale,
                     FontRole::UiBold,
                     if enabled { pal.text } else { pal.text_dim },
                 );
+                let mut dy = r.y + px(29, scale);
+                for ln in wrap_lines(text, desc, r.right() - tx - px(8, scale), small_px, scale, FontRole::UiRegular).iter().take(2) {
+                    surf.draw_text(
+                        text,
+                        tx,
+                        dy + sm.ascent_phys,
+                        r.right() - px(8, scale),
+                        ln,
+                        small_px,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.text_dim,
+                    );
+                    dy += px(14, scale);
+                }
+            }
+
+            let foot_lines = wrap_lines(
+                text,
+                i18n::tr("Changes apply to future mounts via io.github.nfuaos.DiskMgmt1 (administrator auth)."),
+                w as i32 - pad * 2,
+                small_px,
+                scale,
+                FontRole::UiRegular,
+            );
+            let mut fy = ntfs3g_r.bottom() + px(10, scale);
+            for ln in foot_lines.iter().take(2) {
                 surf.draw_text(
                     text,
-                    tx,
-                    r.y + px(30, scale) + sm.ascent_phys,
-                    r.right() - px(8, scale),
-                    desc,
+                    pad,
+                    fy + sm.ascent_phys,
+                    w as i32 - pad,
+                    ln,
                     small_px,
                     scale,
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
+                fy += px(14, scale);
             }
-
-            surf.draw_text(
-                text,
-                pad,
-                ntfs3g_r.bottom() + px(12, scale) + sm.ascent_phys,
-                w as i32 - pad,
-                "Changes apply to future mounts via io.github.nfuaos.DiskMgmt1 (administrator auth).",
-                small_px,
-                scale,
-                FontRole::UiRegular,
-                pal.text_dim,
-            );
 
             let can_apply = !use_3g || info.ntfs3g;
             draw_button(
                 surf,
                 text,
                 apply_r,
-                "Apply",
+                apply_lbl,
                 can_apply,
                 hover == Some(1),
                 true,
@@ -4150,7 +4634,7 @@ pub fn show_ntfs_driver_dialog(
                 surf,
                 text,
                 cancel_r,
-                "Cancel",
+                cancel_lbl,
                 true,
                 hover == Some(2),
                 false,
@@ -4224,15 +4708,13 @@ pub fn show_ntfs_driver_dialog(
                         destroy_modal(conn, &zwin, &mut surf, on_host_expose);
                         return None;
                     }
-                    if ks == XK_RETURN || ks == XK_KP_ENTER {
-                        if !use_ntfs3g || info.ntfs3g {
-                            destroy_modal(conn, &zwin, &mut surf, on_host_expose);
-                            return Some(if use_ntfs3g {
-                                "ntfs-3g".into()
-                            } else {
-                                "ntfs3".into()
-                            });
-                        }
+                    if (ks == XK_RETURN || ks == XK_KP_ENTER) && (!use_ntfs3g || info.ntfs3g) {
+                        destroy_modal(conn, &zwin, &mut surf, on_host_expose);
+                        return Some(if use_ntfs3g {
+                            "ntfs-3g".into()
+                        } else {
+                            "ntfs3".into()
+                        });
                     }
                     if (ks == XK_UP || ks == XK_DOWN) && info.ntfs3g {
                         use_ntfs3g = !use_ntfs3g;
@@ -4261,16 +4743,20 @@ pub fn show_ntfs_mount_warning_dialog(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
-    let w = px(520, scale) as u32;
+    let disp_title = i18n::tr_dyn(title);
+    let disp_msg = i18n::tr_dyn(message);
+    let disp_how = i18n::tr_dyn(how_to);
+    let disp_proc = i18n::tr_dyn(proceed_label);
+    let w = px(540, scale) as u32;
     let pad = px(16, scale);
     let max_text_w = w as i32 - pad * 2 - px(42, scale);
     let lpx = 12.0f32;
     let small_px = 11.0f32;
-    let msg_lines = wrap_lines(text, message, max_text_w, lpx, scale, FontRole::UiBold);
-    let how_lines = if how_to.is_empty() {
+    let msg_lines = wrap_lines(text, &disp_msg, max_text_w, lpx, scale, FontRole::UiBold);
+    let how_lines = if disp_how.is_empty() {
         Vec::new()
     } else {
-        wrap_lines(text, how_to, w as i32 - pad * 2, small_px, scale, FontRole::UiRegular)
+        wrap_lines(text, &disp_how, w as i32 - pad * 2, small_px, scale, FontRole::UiRegular)
     };
     let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
     let sm = text.layout_line("A", small_px, scale, FontRole::UiRegular);
@@ -4280,33 +4766,47 @@ pub fn show_ntfs_mount_warning_dialog(
         } else {
             px(14, scale) + how_lines.len() as i32 * (sm.line_height_phys + px(2, scale))
         };
-    let h = (pad * 2 + body_h + px(54, scale)).clamp(px(170, scale), px(440, scale)) as u32;
+    let strip_h = px(48, scale);
+    let h = (pad * 2 + body_h + px(24, scale) + strip_h).clamp(px(184, scale), px(460, scale)) as u32;
 
-    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, title, w, h) else {
+    let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, &disp_title, w, h) else {
         return false;
     };
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut hover: Option<u8> = None;
 
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_h = px(28, scale);
-    let btn_y = h as i32 - pad - btn_h;
-    let cancel_w = px(86, scale);
-    let ok_w = px(136, scale);
+    let btn_y = h as i32 - strip_h + (strip_h - btn_h) / 2;
+    let cancel_w = (text.layout_line(cancel_lbl, lpx, scale, FontRole::UiRegular).width_phys + px(28, scale))
+        .max(px(86, scale));
+    let ok_w = (text.layout_line(&disp_proc, lpx, scale, FontRole::UiBold).width_phys + px(28, scale))
+        .max(px(136, scale));
     let cancel_r = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - ok_w, btn_y, ok_w, btn_h);
+    let one = px(1, scale).max(1);
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hover: Option<u8>| {
-        surf.clear(pal.dialog_strip);
-        draw_warning_triangle(surf, pad, pad + px(2, scale), px(30, scale));
-        let mut y = pad;
-        let tx = pad + px(40, scale);
+        surf.clear(pal.window);
+        let card_r = Rect::new(
+            px(12, scale),
+            px(12, scale),
+            w as i32 - px(24, scale),
+            h as i32 - strip_h - px(24, scale),
+        );
+        draw_card(surf, card_r.x, card_r.y, card_r.w, card_r.h, scale, &pal.tok);
+        let cx = card_r.x + px(14, scale);
+        let cy = card_r.y + px(14, scale);
+        draw_warning_triangle(surf, cx, cy + px(2, scale), px(30, scale));
+        let mut y = cy;
+        let tx = cx + px(40, scale);
         for ln in &msg_lines {
             surf.draw_text(
                 text,
                 tx,
                 y + lm.ascent_phys,
-                w as i32 - pad,
+                card_r.right() - px(14, scale),
                 ln,
                 lpx,
                 scale,
@@ -4316,13 +4816,13 @@ pub fn show_ntfs_mount_warning_dialog(
             y += lm.line_height_phys + px(3, scale);
         }
         if !how_lines.is_empty() {
-            y = y.max(pad + px(38, scale)) + px(10, scale);
+            y = y.max(cy + px(38, scale)) + px(10, scale);
             for ln in &how_lines {
                 surf.draw_text(
                     text,
-                    pad,
+                    cx,
                     y + sm.ascent_phys,
-                    w as i32 - pad,
+                    card_r.right() - px(14, scale),
                     ln,
                     small_px,
                     scale,
@@ -4332,11 +4832,13 @@ pub fn show_ntfs_mount_warning_dialog(
                 y += sm.line_height_phys + px(2, scale);
             }
         }
+        surf.fill_rect(0, h as i32 - strip_h, w as i32, strip_h, pal.toolbar_bg);
+        surf.fill_rect(0, h as i32 - strip_h, w as i32, one, pal.border);
         draw_button(
             surf,
             text,
             ok_r,
-            proceed_label,
+            &disp_proc,
             true,
             hover == Some(1),
             true,
@@ -4348,7 +4850,7 @@ pub fn show_ntfs_mount_warning_dialog(
             surf,
             text,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             true,
             hover == Some(2),
             false,

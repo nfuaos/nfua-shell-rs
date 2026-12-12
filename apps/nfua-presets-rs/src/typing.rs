@@ -41,14 +41,10 @@ pub fn decode_row(keycode: u8, row: &[u32], state: KeyButMask) -> Option<char> {
     keysym_to_char(map.lookup(keycode, u16::from(state)))
 }
 
-/// Printable character of a keysym: the shared decoder plus keypad digits / decimal point.
+/// Printable character of a keysym: Latin-1, Unicode, Ukrainian Cyrillic, and NumPad via
+/// `nfua_common_rs::xkb::keysym_to_char`.
 pub fn keysym_to_char(ks: u32) -> Option<char> {
-    match ks {
-        // Keypad 0..9 and the keypad decimal point (NumLock on)
-        0xffb0..=0xffb9 => char::from_u32(u32::from(b'0') + (ks - 0xffb0)),
-        0xffae => Some('.'),
-        _ => xkb::keysym_to_char(ks),
-    }
+    xkb::keysym_to_char(ks)
 }
 
 #[cfg(test)]

@@ -180,7 +180,8 @@ pub fn measure_wrapped_height(
 // Modern Card, Status Pill, Button, BannerBar, Link & ScrollBar rendering
 // ---------------------------------------------------------------------------
 
-/// Draw a modern surface card (`rx=8`, `#22252a` dark / `#ffffff` light, 1px hairline border).
+/// Draw a modern surface card (`rx=10`, `#12151c` dark / `#ffffff` light, 1px hairline border)
+/// respecting `pal.corner_style` (rounded vs sharp).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card_clipped(
     surf: &mut ShmSurface,
@@ -190,13 +191,37 @@ pub fn draw_card_clipped(
     clip_top: i32,
     clip_bot: i32,
 ) {
+    draw_card_tinted_clipped(
+        surf,
+        rect,
+        pal.card_bg,
+        pal.card_border,
+        scale,
+        pal,
+        clip_top,
+        clip_bot,
+    );
+}
+
+/// Draw a modern surface card with custom fill and border colors, respecting `pal.corner_style`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_card_tinted_clipped(
+    surf: &mut ShmSurface,
+    rect: Rect,
+    bg: Rgb,
+    border: Rgb,
+    scale: f32,
+    pal: &Palette,
+    clip_top: i32,
+    clip_bot: i32,
+) {
     if rect.bottom() <= clip_top || rect.y >= clip_bot {
         return;
     }
-    let r = (8.0 * scale).max(4.0);
+    let r = pal.radius(10.0, scale);
     let st = px(1, scale).max(1);
-    icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, pal.card_bg, clip_top, clip_bot);
-    icons::stroke_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, st, pal.card_border, clip_top, clip_bot);
+    icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, bg, clip_top, clip_bot);
+    icons::stroke_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, st, border, clip_top, clip_bot);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +266,7 @@ pub fn draw_pill_clipped(
         PillTone::Danger => (pal.danger_bg, pal.danger_fg, pal.danger_border),
         PillTone::Badge => (pal.badge_bg, pal.badge_fg, pal.badge_border),
     };
-    let r = rect.h as f32 * 0.5;
+    let r = pal.pill_radius(rect.h);
     let st = px(1, scale).max(1);
     icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, bg, clip_top, clip_bot);
     icons::stroke_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, st, bdr, clip_top, clip_bot);
@@ -344,9 +369,9 @@ pub fn draw_button_clipped(
 
     let bdr_w = px(1, scale).max(1);
     let r = if style.pill {
-        rect.h as f32 * 0.5
+        pal.pill_radius(rect.h)
     } else {
-        (6.0 * scale).max(3.0)
+        pal.radius(6.0, scale)
     };
     icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, bg, clip_top, clip_bot);
     if !is_primary || !style.enabled {
@@ -456,7 +481,7 @@ pub fn draw_banner(
         BannerKind::Warn => (pal.warn_bg, pal.warn_line, pal.warn_text),
         BannerKind::Info => (pal.info_bg, pal.info_line, pal.text),
     };
-    let r = (8.0 * scale).max(4.0);
+    let r = pal.radius(8.0, scale);
     let st = px(1, scale).max(1);
     icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, bg, clip_top, clip_bot);
     icons::stroke_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, st, bdr, clip_top, clip_bot);
@@ -567,6 +592,7 @@ pub fn thumb_geometry(
 }
 
 /// Draw a sleek vertical scrollbar track & rounded pill thumb, returning the thumb `Rect`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_scrollbar(
     surf: &mut ShmSurface,
     track: Rect,
@@ -601,7 +627,11 @@ pub fn draw_scrollbar(
         thumb.y,
         thumb.w,
         thumb.h,
-        thumb.w as f32 * 0.5,
+        if pal.corner_style.is_rounded() {
+            thumb.w as f32 * 0.5
+        } else {
+            0.0
+        },
         col,
         track.y,
         track.bottom(),
@@ -874,7 +904,7 @@ impl TextInput {
             pal.field_border
         };
         let st = px(1, scale).max(1);
-        let r = (5.0 * scale).max(3.0);
+        let r = pal.radius(5.0, scale);
         let bh = surf.height() as i32;
         icons::fill_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, bg, 0, bh);
         icons::stroke_rounded_rect_clipped(surf, rect.x, rect.y, rect.w, rect.h, r, st, bdr, 0, bh);

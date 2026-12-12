@@ -7,7 +7,7 @@
 //! - Tier B (other bootable OS disks, ESPs, installed OS, kept backups, `protected.json`,
 //!   converting a disk with volumes) requires red warning + typed `confirm_word` + countdown.
 //! - Tier C (data volumes) requires normal confirmation dialog.
-//! - Any process with `CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`, `NFUA_DISKMGMT_READONLY`, or
+//! - Any process with agent-session env markers (see `agent_gate`), `NFUA_DISKMGMT_READONLY`, or
 //!   running in a test harness without a stand-in bus is strictly gated read-only.
 //! - Never executes `sudo`, `pkexec`, `parted`, `mkfs*`, `wipefs`, or `dd`.
 
@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +26,7 @@ use zbus::zvariant::{OwnedObjectPath, Value as ZValue};
 
 use crate::model::{
     format_gb, format_short_size, split_shell_words, Disk, Gap, ItemRef, Layout, SafetyTier,
-    Segment, Volume, BASIC_DATA, GIB, LINUX_FS, MIB,
+    Segment, Source, Volume, BASIC_DATA, GIB, LINUX_FS, MIB,
 };
 
 pub const FAT32_MAX: u64 = 32 * GIB;
@@ -45,7 +46,11 @@ const SOFT_DANGER: &[&str] = &[
     "holds an installed OS",
 ];
 
-const AGENT_ENV_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY", "CODEX", "MCP_"];
+/// Agent-session or tool-family env key (hashed prefixes, see `agent_gate`) or `MCP_*`.
+fn is_agent_env_name(up: &str) -> bool {
+    use nfua_common_rs::agent_gate::{is_agent_env_key, is_family_env_key};
+    is_agent_env_key(up.as_bytes()) || is_family_env_key(up.as_bytes()) || up.starts_with("MCP_")
+}
 
 const SYSTEM_BUS_SOCKETS: &[&str] = &[
     "/run/dbus/system_bus_socket",
@@ -186,12 +191,23 @@ pub fn standin_bus_address() -> Option<String> {
 }
 
 pub fn in_harness() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    let home = env::var("HOME").unwrap_or_default();
+    if home.starts_with("/tmp") || home.starts_with("/var/tmp") || home.starts_with("/dev/shm") {
+        return true;
+    }
     let vars = [
         "NFUA_COMMON_RESTART_TEST",
         "NFUA_NO_BUS",
         "NFUA_HIDDEN_DISPLAY",
         "NFUA_DISKMGMT_FAKE",
         "NFUA_HARNESS",
+        "PYTEST_CURRENT_TEST",
+        "NFUA_TEST",
+        "NFUA_DISKMGMT_TEST",
+        "RUST_TEST_THREADS",
     ];
     vars.iter()
         .any(|k| env::var(k).ok().filter(|v| !v.is_empty()).is_some())
@@ -199,8 +215,7 @@ pub fn in_harness() -> bool {
 
 fn has_agent_env_pairs<'a>(iter: impl Iterator<Item = &'a str>) -> bool {
     for k in iter {
-        let up = k.to_ascii_uppercase();
-        if AGENT_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+        if is_agent_env_name(&k.to_ascii_uppercase()) {
             return true;
         }
     }
@@ -208,10 +223,13 @@ fn has_agent_env_pairs<'a>(iter: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// Returns true if this process or any ancestor up to 128 levels carries an
-/// agent session marker variable (`CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`, `MCP_*`).
+/// agent session marker variable (hashed agent-session / tool-family prefixes, `MCP_*`,
+/// `NFUA_AGENT_READONLY`).
 pub fn agent_ancestry() -> bool {
     let keys: Vec<String> = env::vars().map(|(k, _)| k).collect();
-    if has_agent_env_pairs(keys.iter().map(|s| s.as_str())) {
+    if has_agent_env_pairs(keys.iter().map(|s| s.as_str()))
+        || nfua_common_rs::agent_gate::current_env_is_agent()
+    {
         return true;
     }
     let mut pid = unsafe { libc::getppid() };
@@ -223,9 +241,10 @@ pub fn agent_ancestry() -> bool {
         if let Ok(bytes) = fs::read(&env_path) {
             for entry in bytes.split(|&b| b == 0) {
                 if let Ok(s) = std::str::from_utf8(entry) {
-                    if let Some((k, _)) = s.split_once('=') {
-                        let up = k.to_ascii_uppercase();
-                        if AGENT_ENV_PREFIXES.iter().any(|p| up.starts_with(p)) {
+                    if let Some((k, v)) = s.split_once('=') {
+                        if is_agent_env_name(&k.to_ascii_uppercase())
+                            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+                        {
                             return true;
                         }
                     }
@@ -256,15 +275,15 @@ fn parent_pid_of(pid: i32) -> Option<i32> {
 /// Stand-in test bus (`NFUA_DISKMGMT_UDISKS_BUS`) is allowed for isolated mock tests;
 /// real system bus is strictly blocked from agent sessions, read-only mode, or test harnesses.
 pub fn mutation_gate() -> Option<String> {
-    if standin_bus_address().is_some() {
-        return None;
-    }
     if env::var("NFUA_DISKMGMT_READONLY")
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
         .is_some()
     {
         return Some("Read-only mode ($NFUA_DISKMGMT_READONLY): nothing is changed.".into());
+    }
+    if standin_bus_address().is_some() {
+        return None;
     }
     if in_harness() {
         return Some("Inside a test harness only the stand-in udisks may be changed.".into());
@@ -499,7 +518,7 @@ pub fn available(lay: &Layout, item: &ItemRef<'_>, action: &str) -> Option<Strin
                 return Some(tier_a_refusal(action, Some(v), &v.refuse));
             }
             if !v.disk_refuse.is_empty()
-                && matches!(action, "delete" | "extend" | "shrink" | "active")
+                && matches!(action, "format" | "delete" | "extend" | "shrink" | "active")
             {
                 return Some(tier_a_refusal(action, None, &v.disk_refuse));
             }
@@ -649,6 +668,14 @@ pub fn available(lay: &Layout, item: &ItemRef<'_>, action: &str) -> Option<Strin
                     }
                 }
                 "convert" => {
+                    if let Some(pv) = d
+                        .volume_ids
+                        .iter()
+                        .filter_map(|vid| lay.volume(vid))
+                        .find(|v| v.protected())
+                    {
+                        return Some(tier_a_refusal(action, None, &pv.refuse));
+                    }
                     if d.pttype.is_empty() {
                         Some("The disk is not initialized: use Initialize Disk.".into())
                     } else {
@@ -657,6 +684,14 @@ pub fn available(lay: &Layout, item: &ItemRef<'_>, action: &str) -> Option<Strin
                 }
                 "wipe" => wipe_why(lay, d),
                 "offline" => {
+                    if let Some(pv) = d
+                        .volume_ids
+                        .iter()
+                        .filter_map(|vid| lay.volume(vid))
+                        .find(|v| v.protected())
+                    {
+                        return Some(tier_a_refusal(action, None, &pv.refuse));
+                    }
                     if !d.removable {
                         Some(
                             "Only removable disks (USB) can be taken offline here: an internal disk cannot be powered off safely while the computer runs.".into(),
@@ -735,6 +770,79 @@ pub struct PlanStep {
     pub kind: PlanStepKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanIdentity {
+    pub disk_kname: String,
+    pub disk_path: String,
+    pub disk_serial: String,
+    pub disk_wwn: String,
+    pub disk_ptuuid: String,
+    pub disk_size: u64,
+    pub disk_diskseq: Option<u64>,
+    pub vol_path: String,
+    pub vol_uuid: String,
+    pub vol_partuuid: String,
+    pub vol_size: u64,
+    pub vol_start: Option<u64>,
+    pub gap_start: Option<u64>,
+    pub gap_size: Option<u64>,
+}
+
+impl PlanIdentity {
+    fn from_item(disk: &Disk, item: &ItemRef<'_>) -> Self {
+        match item {
+            ItemRef::Volume(v) => Self {
+                disk_kname: disk.kname.clone(),
+                disk_path: disk.path.clone(),
+                disk_serial: disk.serial.clone(),
+                disk_wwn: disk.wwn.clone(),
+                disk_ptuuid: disk.ptuuid.clone(),
+                disk_size: disk.size,
+                disk_diskseq: disk.diskseq,
+                vol_path: v.path.clone(),
+                vol_uuid: v.uuid.clone(),
+                vol_partuuid: v.partuuid.clone(),
+                vol_size: v.size,
+                vol_start: v.start,
+                gap_start: None,
+                gap_size: None,
+            },
+            ItemRef::Gap(g, _) => Self {
+                disk_kname: disk.kname.clone(),
+                disk_path: disk.path.clone(),
+                disk_serial: disk.serial.clone(),
+                disk_wwn: disk.wwn.clone(),
+                disk_ptuuid: disk.ptuuid.clone(),
+                disk_size: disk.size,
+                disk_diskseq: disk.diskseq,
+                vol_path: String::new(),
+                vol_uuid: String::new(),
+                vol_partuuid: String::new(),
+                vol_size: 0,
+                vol_start: None,
+                gap_start: Some(g.start),
+                gap_size: Some(g.size),
+            },
+            ItemRef::Disk(_) => Self {
+                disk_kname: disk.kname.clone(),
+                disk_path: disk.path.clone(),
+                disk_serial: disk.serial.clone(),
+                disk_wwn: disk.wwn.clone(),
+                disk_ptuuid: disk.ptuuid.clone(),
+                disk_size: disk.size,
+                disk_diskseq: disk.diskseq,
+                vol_path: String::new(),
+                vol_uuid: String::new(),
+                vol_partuuid: String::new(),
+                vol_size: 0,
+                vol_start: None,
+                gap_start: None,
+                gap_size: None,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub action: String,
@@ -749,6 +857,8 @@ pub struct Plan {
     pub is_volume: bool,
     pub subject: String,
     pub tier: SafetyTier,
+    pub identity: PlanIdentity,
+    pub snapshot_key: String,
     pub question: String,
     pub warnings: Vec<String>,
     pub confirm_word: String,
@@ -785,6 +895,7 @@ impl Plan {
             "before": self.before.iter().map(MiniSeg::as_json).collect::<Vec<_>>(),
             "after": self.after.iter().map(MiniSeg::as_json).collect::<Vec<_>>(),
             "result": self.result_text,
+            "snapshot_key": self.snapshot_key,
             "scope": if self.action == "wipe" { "whole disk" } else if self.is_volume { "volume" } else { "disk" },
             "whole_disk": self.action == "wipe",
             "drive": {
@@ -875,6 +986,9 @@ fn merge_gaps(segs: Vec<MiniSeg>) -> Vec<MiniSeg> {
 }
 
 fn check_label(label: &str, fs: &str) -> Result<String, String> {
+    if label.starts_with('-') {
+        return Err("A volume label cannot start with '-'.".into());
+    }
     if matches!(fs, "vfat" | "ntfs" | "exfat")
         && label
             .chars()
@@ -1091,6 +1205,8 @@ pub fn make_plan(
         ItemRef::Disk(d) => format!("{} ({})", d.name(), d.display_model()),
     };
 
+    let identity = PlanIdentity::from_item(disk, &item);
+    let snapshot_key = lay.snapshot_key();
     let mut plan = Plan {
         action: action.to_string(),
         title: action_title(action).to_string(),
@@ -1104,6 +1220,8 @@ pub fn make_plan(
         is_volume,
         subject,
         tier,
+        identity,
+        snapshot_key,
         question: default_question(action).to_string(),
         warnings: Vec::new(),
         confirm_word: if tier == SafetyTier::B {
@@ -1568,7 +1686,8 @@ pub fn make_plan(
                 .get("quick")
                 .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
                 .unwrap_or(true);
-            let offset = g.start.saturating_mul(d.sector);
+            // `g.start` is already in bytes (computed from `start * 512`).
+            let offset = g.start;
             let ptype = part_type_for_fs(&fs, &d.pttype).to_string();
             plan.question.clear();
             plan.steps.push(PlanStep {
@@ -1992,20 +2111,71 @@ pub(crate) fn friendly_udisks_error(err: &zbus::Error) -> (String, String) {
     (short_name, text)
 }
 
+pub(crate) fn verify_standin_bus_socket(addr: &str, label: &str) -> Result<(), String> {
+    if !addr.starts_with("unix:path=") || addr.contains(';') {
+        return Err(format!(
+            "refusing {label} bus {addr:?}: only a single unix:path= socket is allowed"
+        ));
+    }
+    let sock_path = addr
+        .strip_prefix("unix:path=")
+        .unwrap_or("")
+        .split(',')
+        .next()
+        .unwrap_or("");
+    if sock_path.is_empty()
+        || SYSTEM_BUS_SOCKETS.contains(&sock_path)
+        || env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().as_deref() == Some(addr)
+    {
+        return Err(format!(
+            "refusing {label} bus {addr:?}: it looks like the real system bus"
+        ));
+    }
+    let md = fs::metadata(sock_path).map_err(|e| {
+        format!("refusing {label} bus {addr:?}: cannot stat socket {sock_path:?}: {e}")
+    })?;
+    if !md.file_type().is_socket() {
+        return Err(format!(
+            "refusing {label} bus {addr:?}: {sock_path:?} is not a Unix socket"
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if md.uid() != euid {
+        return Err(format!(
+            "refusing {label} bus {addr:?}: socket owned by uid {}, expected {euid}",
+            md.uid()
+        ));
+    }
+    let sock_dev_ino = (md.dev(), md.ino());
+    for sys_sock in SYSTEM_BUS_SOCKETS {
+        if let Ok(smd) = fs::metadata(sys_sock) {
+            if (smd.dev(), smd.ino()) == sock_dev_ino {
+                return Err(format!(
+                    "refusing {label} bus {addr:?}: resolves to system bus socket {sys_sock}"
+                ));
+            }
+        }
+    }
+    if let Ok(sys_addr) = env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        if let Some(rest) = sys_addr.strip_prefix("unix:path=") {
+            let sys_p = rest.split(',').next().unwrap_or("");
+            if !sys_p.is_empty() {
+                if let Ok(smd) = fs::metadata(sys_p) {
+                    if (smd.dev(), smd.ino()) == sock_dev_ino {
+                        return Err(format!(
+                            "refusing {label} bus {addr:?}: resolves to DBUS_SYSTEM_BUS_ADDRESS"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn open_udisks_connection() -> Result<zbus::blocking::Connection, String> {
     if let Some(addr) = standin_bus_address() {
-        let path_part = addr
-            .split_once("unix:path=")
-            .map(|(_, r)| r.split(',').next().unwrap_or(""))
-            .unwrap_or("");
-        if !addr.starts_with("unix:path=")
-            || SYSTEM_BUS_SOCKETS.contains(&path_part)
-            || env::var("DBUS_SYSTEM_BUS_ADDRESS").ok().as_deref() == Some(addr.as_str())
-        {
-            return Err(format!(
-                "refusing stand-in bus {addr:?}: it looks like the real system bus"
-            ));
-        }
+        verify_standin_bus_socket(&addr, "stand-in")?;
         let conn = zbus::blocking::connection::Builder::address(addr.as_str())
             .map_err(|e| format!("bad stand-in bus address: {e}"))?
             .build()
@@ -2130,7 +2300,45 @@ pub(crate) fn base_udisks_opts() -> HashMap<&'static str, ZValue<'static>> {
     m
 }
 
+/// Re-verify a planned action against a freshly scanned `Layout` right before execution:
+/// blocks TOCTOU device swaps, disappearing targets, or safety-tier escalations.
+pub fn revalidate_plan(plan: &Plan, fresh: &Layout) -> Result<(), String> {
+    let item = fresh
+        .item(&plan.target)
+        .ok_or_else(|| format!("{} is gone or changed: nothing was changed.", plan.subject))?;
+    if let Some(why) = available(fresh, &item, &plan.action) {
+        return Err(why);
+    }
+    let fresh_tier = tier_of(fresh, &item, &plan.action);
+    if fresh_tier == SafetyTier::A {
+        return Err("Refused (Tier A): running system volume or disk cannot be changed.".into());
+    }
+    if fresh_tier == SafetyTier::B && plan.tier == SafetyTier::C {
+        return Err(
+            "Target safety tier changed from C to B since planning: re-confirm the action.".into(),
+        );
+    }
+    let fresh_disk = match &item {
+        ItemRef::Volume(v) => fresh
+            .disk(&v.disk_id)
+            .ok_or_else(|| "parent disk missing in fresh scan".to_string())?,
+        ItemRef::Gap(_, d) | ItemRef::Disk(d) => *d,
+    };
+    let fresh_id = PlanIdentity::from_item(fresh_disk, &item);
+    if fresh_id != plan.identity {
+        return Err(
+            "The disk or volume changed since this action was planned: nothing was changed."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn execute_plan(plan: &Plan) -> Result<String, String> {
+    execute_plan_with_source(plan, &Source::from_env())
+}
+
+pub fn execute_plan_with_source(plan: &Plan, src: &Source) -> Result<String, String> {
     if plan.tier == SafetyTier::A {
         log_change("refused", &plan.action, &plan.subject, "A", "Tier A refused");
         return Err("Refused (Tier A): running system volume or disk cannot be changed.".into());
@@ -2139,6 +2347,12 @@ pub fn execute_plan(plan: &Plan) -> Result<String, String> {
     // Handle Explorer-only letter changes separately
     if plan.action == "letter" {
         if let Some(why) = letter_gate() {
+            log_change("refused", &plan.action, &plan.subject, plan.tier.as_str(), &why);
+            return Err(why);
+        }
+        let fresh = Layout::scan(src, false)
+            .map_err(|e| format!("Could not re-verify disks before executing: {e}"))?;
+        if let Err(why) = revalidate_plan(plan, &fresh) {
             log_change("refused", &plan.action, &plan.subject, plan.tier.as_str(), &why);
             return Err(why);
         }
@@ -2152,6 +2366,13 @@ pub fn execute_plan(plan: &Plan) -> Result<String, String> {
     }
 
     if let Some(why) = mutation_gate() {
+        log_change("refused", &plan.action, &plan.subject, plan.tier.as_str(), &why);
+        return Err(why);
+    }
+
+    let fresh = Layout::scan(src, false)
+        .map_err(|e| format!("Could not re-verify disks before executing: {e}"))?;
+    if let Err(why) = revalidate_plan(plan, &fresh) {
         log_change("refused", &plan.action, &plan.subject, plan.tier.as_str(), &why);
         return Err(why);
     }
@@ -2447,8 +2668,12 @@ pub fn fstab_paths_for(v: &Volume) -> Vec<String> {
             continue;
         }
         let m = parts[0] == v.path
-            || uuid_key.as_deref() == Some(parts[0])
-            || part_key.as_deref() == Some(parts[0])
+            || uuid_key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(parts[0]))
+            || part_key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(parts[0]))
             || label_key.as_deref() == Some(parts[0]);
         if m {
             out.push(parts[1].replace("\\040", " "));
@@ -2473,6 +2698,8 @@ mod label_tests {
         assert!(err.contains("bytes"), "{err}");
         assert!(check_label(&"a".repeat(17), "ext4").unwrap_err().contains("characters"));
         assert!(check_label("bad\u{7}bell", "ext4").is_err());
+        assert!(check_label("-rf", "ext4").is_err());
+        assert!(check_label("--help", "vfat").is_err());
         assert!(check_label("a/b", "ntfs").is_err());
         assert_eq!(check_label("", "ext4").unwrap(), "");
     }

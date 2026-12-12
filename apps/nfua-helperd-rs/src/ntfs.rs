@@ -39,7 +39,7 @@ fn u64_at(b: &[u8], at: usize) -> Res<u64> {
     bytes(b, at).map(u64::from_le_bytes)
 }
 fn text16(b: &[u8]) -> String {
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&units)
 }
 /// The file reference without its sequence number.
@@ -67,8 +67,8 @@ fn fixup(mut b: Vec<u8>, what: &str) -> Res<Vec<u8>> {
 /// First cluster in the stream, first cluster on the volume (`None` = sparse), length.
 type Run = (u64, Option<u64>, u64);
 
-fn decode_runs(b: &[u8]) -> Res<Vec<Run>> {
-    let (mut runs, mut vcn, mut lcn, mut at) = (Vec::new(), 0u64, 0i64, 0);
+fn decode_runs(b: &[u8], start_vcn: u64) -> Res<Vec<Run>> {
+    let (mut runs, mut vcn, mut lcn, mut at) = (Vec::new(), start_vcn, 0i64, 0);
     while let Some(head) = b.get(at).copied().filter(|h| *h != 0) {
         let (len_n, off_n) = (usize::from(head & 15), usize::from(head >> 4));
         let Some(body) = b.get(at + 1..at + 1 + len_n + off_n).filter(|_| (1..=8).contains(&len_n) && off_n <= 8) else {
@@ -78,6 +78,9 @@ fn decode_runs(b: &[u8]) -> Res<Vec<Run>> {
             return bad("run list too large");
         }
         let len = body[..len_n].iter().rev().fold(0u64, |n, x| (n << 8) | u64::from(*x));
+        if len == 0 {
+            return bad("bad run list");
+        }
         let place = if off_n == 0 {
             None
         } else {
@@ -94,6 +97,25 @@ fn decode_runs(b: &[u8]) -> Res<Vec<Run>> {
     Ok(runs)
 }
 
+/// Sort combined runs from multiple attribute extents and reject any overlapping or overflowing VCN ranges.
+fn normalize_runs(runs: &mut [Run]) -> Res<()> {
+    runs.sort_by_key(|r| r.0);
+    let mut prev_end: Option<u64> = None;
+    for &(start, _, len) in runs.iter() {
+        if len == 0 {
+            return bad("bad run list");
+        }
+        let end = start.checked_add(len).ok_or("bad run list")?;
+        if let Some(pe) = prev_end {
+            if start < pe {
+                return bad("overlapping runs");
+            }
+        }
+        prev_end = Some(end);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct Attr {
     kind: usize,
@@ -101,6 +123,7 @@ struct Attr {
     /// `None` = the value is not in the record but in `runs`.
     value: Option<Vec<u8>>,
     size: u64,
+    lowest_vcn: u64,
     runs: Vec<Run>,
 }
 
@@ -114,15 +137,21 @@ fn attribute(rec: &[u8], at: usize) -> Res<(Attr, usize)> {
         0 => String::new(),
         n => text16(a.get(name_at..name_at + n).ok_or("bad attribute name")?),
     };
-    let (value, size, runs) = if a[8] != 0 {
-        let runs = a.get(u16_at(a, 0x20)?..).ok_or("bad attribute mapping")?;
-        (None, u64_at(a, 0x30)?, decode_runs(runs)?)
+    let (value, size, lowest_vcn, runs) = if a[8] != 0 {
+        let lowest_vcn = u64_at(a, 0x10)?;
+        let highest_vcn = u64_at(a, 0x18)?;
+        let runs_slice = a.get(u16_at(a, 0x20)?..).ok_or("bad attribute mapping")?;
+        let decoded = decode_runs(runs_slice, lowest_vcn)?;
+        if !decoded.is_empty() && highest_vcn != u64::MAX && lowest_vcn > highest_vcn {
+            return bad("bad attribute VCN range");
+        }
+        (None, u64_at(a, 0x30)?, lowest_vcn, decoded)
     } else {
         let (n, from) = (u32_at(a, 0x10)?, u16_at(a, 0x14)?);
         let v = from.checked_add(n).and_then(|e| a.get(from..e)).ok_or("bad resident value")?;
-        (Some(v.to_vec()), n as u64, Vec::new())
+        (Some(v.to_vec()), n as u64, 0, Vec::new())
     };
-    Ok((Attr { kind: u32_at(a, 0)?, name, value, size, runs }, len))
+    Ok((Attr { kind: u32_at(a, 0)?, name, value, size, lowest_vcn, runs }, len))
 }
 
 fn attributes(rec: &[u8]) -> Res<Vec<Attr>> {
@@ -218,10 +247,10 @@ impl<'a> Volume<'a> {
         v.mft_runs = data.ok_or("the file table has no data")?.runs.clone();
         if all.iter().any(|a| a.kind == 0x20) {
             // A fragmented file table: more runs elsewhere.
-            let more = v.more_runs(&first, 0, 0x80, "")?;
+            let more = v.more_runs(&first, 0, 0, 0x80, "")?;
             v.mft_runs.extend(more);
-            v.mft_runs.sort();
         }
+        normalize_runs(&mut v.mft_runs)?;
         Ok(v)
     }
 
@@ -307,17 +336,18 @@ impl<'a> Volume<'a> {
     }
 
     /// Runs of an attribute that are kept in other records.
-    fn more_runs(&self, base: &[u8], number: u64, kind: usize, name: &str) -> Res<Vec<Run>> {
+    fn more_runs(&self, base: &[u8], number: u64, base_rec: u64, kind: usize, name: &str) -> Res<Vec<Run>> {
         let (mut runs, mut seen) = (Vec::new(), BTreeSet::new());
-        for (t, n, _, rec) in self.listed(base)? {
-            if t != kind || n != name || rec == number || !seen.insert(rec) {
+        seen.insert(number);
+        for (t, n, lowest_vcn, rec) in self.listed(base)? {
+            if t != kind || n != name || (rec == base_rec && lowest_vcn == 0) || !seen.insert(rec) {
                 continue;
             }
             if seen.len() > MAX_EXTENSIONS {
                 return bad("too many extension records");
             }
             for a in attributes(&self.record(rec)?)? {
-                if a.kind == kind && a.name == name && a.value.is_none() {
+                if a.kind == kind && a.name == name && a.value.is_none() && !(rec == base_rec && a.lowest_vcn == 0) {
                     runs.extend(a.runs);
                 }
             }
@@ -330,18 +360,19 @@ impl<'a> Volume<'a> {
 
     fn attr(&self, number: u64, kind: usize, name: &str) -> Res<Option<Attr>> {
         let rec = self.record(number)?;
-        let pick = |all: Vec<Attr>| all.into_iter().find(|a| a.kind == kind && a.name == name);
+        let pick = |all: Vec<Attr>| all.into_iter().find(|a| a.kind == kind && a.name == name && a.lowest_vcn == 0);
         let mut found = pick(attributes(&rec)?);
+        let mut base_rec = number;
         if found.is_none() {
             let place = self.listed(&rec)?.into_iter().find(|e| e.0 == kind && e.1 == name && e.2 == 0 && e.3 != number);
             if let Some(e) = place {
+                base_rec = e.3;
                 found = pick(attributes(&self.record(e.3)?)?);
             }
         }
         if let Some(a) = found.as_mut().filter(|a| a.value.is_none()) {
-            a.runs.extend(self.more_runs(&rec, number, kind, name)?);
-            a.runs.sort();
-            a.runs.dedup();
+            a.runs.extend(self.more_runs(&rec, number, base_rec, kind, name)?);
+            normalize_runs(&mut a.runs)?;
         }
         Ok(found)
     }
@@ -540,16 +571,24 @@ pub mod tests {
         a
     }
 
-    fn outside(kind: u32, size: u64, runs: &[u8]) -> Vec<u8> {
+    fn outside_vcn(kind: u32, lowest_vcn: u64, highest_vcn: u64, size: u64, runs: &[u8]) -> Vec<u8> {
         let mut a = vec![0; (64 + runs.len() + 1).next_multiple_of(8)];
         let len = a.len() as u32;
         put(&mut a, 0, &kind.to_le_bytes());
         put(&mut a, 4, &len.to_le_bytes());
         a[8] = 1;
+        put(&mut a, 0x10, &lowest_vcn.to_le_bytes());
+        put(&mut a, 0x18, &highest_vcn.to_le_bytes());
         a[0x20] = 64;
         put(&mut a, 0x30, &size.to_le_bytes());
         put(&mut a, 64, runs);
         a
+    }
+
+    fn outside(kind: u32, size: u64, runs: &[u8]) -> Vec<u8> {
+        let clusters = size.div_ceil(4096);
+        let highest = clusters.saturating_sub(1);
+        outside_vcn(kind, 0, highest, size, runs)
     }
 
     fn record(attrs: &[Vec<u8>]) -> Vec<u8> {
@@ -674,7 +713,74 @@ pub mod tests {
         let v = Volume::open(&f).unwrap();
         let huge = [(0, None, u64::MAX)];
         assert!(v.stream(&huge, 0, READ_CAP as usize + 1).unwrap_err().contains("limit"));
-        assert!(decode_runs(&[0x11, 1, 0xFF]).is_err(), "a place before the start of the volume");
-        assert_eq!(decode_runs(&[0x11, 2, 4, 0x01, 3, 0x11, 1, 0xFE, 0]).unwrap(), [(0, Some(4), 2), (2, None, 3), (5, Some(2), 1)]);
+        assert!(decode_runs(&[0x11, 1, 0xFF], 0).is_err(), "a place before the start of the volume");
+        assert_eq!(
+            decode_runs(&[0x11, 2, 4, 0x01, 3, 0x11, 1, 0xFE, 0], 0).unwrap(),
+            [(0, Some(4), 2), (2, None, 3), (5, Some(2), 1)]
+        );
+        assert_eq!(
+            decode_runs(&[0x11, 2, 12, 0], 5).unwrap(),
+            [(5, Some(12), 2)]
+        );
+        // Overlapping runs across extents must be rejected.
+        let mut overlap = vec![(0, Some(4), 2), (1, Some(8), 2)];
+        assert!(normalize_runs(&mut overlap).is_err());
+    }
+
+    #[test]
+    fn fragmented_attribute_extents_use_lowest_vcn_and_reject_overlap() {
+        let r = temp_root("ntfs-frag");
+        let mut img = image(0, 0xFFFF, None);
+        // Split `$LogFile` (MFT record 2, size 8192 = 2 clusters) across two extents:
+        //   extent 1 in record 2: VCN 0 -> LCN 8 (clean page, lsn=5)
+        //   extent 2 in extension record 7: VCN 1 -> LCN 12 (unclean page, lsn=9, in_use=0)
+        // Copy page 1 from cluster 9 to cluster 12 with in_use=0 (unclean) so we prove VCN 1 reads LCN 12!
+        let mut page1 = img[9 * 4096..10 * 4096].to_vec();
+        // Rebuild page 1 with in_use=0 so the second restart page marks the journal unclean.
+        put(&mut page1, 0, b"RSTR");
+        put(&mut page1, 16, &4096u32.to_le_bytes());
+        page1[24] = 64;
+        page1[26] = 1;
+        page1[28] = 1;
+        put(&mut page1, 64, &9u64.to_le_bytes());
+        put(&mut page1, 76, &0u16.to_le_bytes());
+        seal(&mut page1, 30);
+        put(&mut img, 12 * 4096, &page1);
+        // Wipe cluster 9 so reading VCN 1 at the wrong LCN would fail.
+        put(&mut img, 9 * 4096, &[0u8; 4096]);
+
+        // Build $ATTRIBUTE_LIST (0x20) pointing to extent 1 (VCN 0, rec 2) and extent 2 (VCN 1, rec 7).
+        let attr_list_entry = |kind: u32, lowest_vcn: u64, rec: u64| -> Vec<u8> {
+            let mut e = vec![0u8; 32];
+            put(&mut e, 0, &kind.to_le_bytes());
+            put(&mut e, 4, &32u16.to_le_bytes());
+            put(&mut e, 8, &lowest_vcn.to_le_bytes());
+            put(&mut e, 16, &rec.to_le_bytes());
+            e
+        };
+        let mut alist = attr_list_entry(0x80, 0, 2);
+        alist.extend(attr_list_entry(0x80, 1, 7));
+
+        let rec2 = record(&[
+            resident(0x20, "", &alist),
+            outside_vcn(0x80, 0, 0, 8192, &[0x11, 1, 8]),
+        ]);
+        let rec7 = record(&[
+            outside_vcn(0x80, 1, 1, 0, &[0x11, 1, 12]),
+        ]);
+        put(&mut img, 4 * 4096 + 2 * 1024, &rec2);
+        put(&mut img, 4 * 4096 + 7 * 1024, &rec7);
+
+        let v = look(&r, &img);
+        assert_eq!(v["error"], "", "{v}");
+        assert_eq!(v["state"], "unclean");
+        assert_eq!(v["log_clean"], false);
+
+        // Now corrupt extension record 7 to have overlapping lowest_vcn = 0 -> must fail cleanly as unknown.
+        let bad_rec7 = record(&[outside_vcn(0x80, 0, 0, 0, &[0x11, 1, 12])]);
+        put(&mut img, 4 * 4096 + 7 * 1024, &bad_rec7);
+        let v_bad = look(&r, &img);
+        assert_eq!(v_bad["state"], "unknown");
+        assert!(v_bad["error"].as_str().unwrap_or("").contains("overlapping"), "{v_bad}");
     }
 }

@@ -13,6 +13,7 @@ use crate::traycore::{
 };
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END,
@@ -610,7 +611,7 @@ impl TrayApp {
             return self.error_write.clone();
         }
         if !self.demo && self.asked && !self.state.as_ref().map(|s| s.live).unwrap_or(false) {
-            return "The panel isn't running: showing the saved settings, changes are off until it is back."
+            return i18n::tr("The panel isn't running: showing the saved settings, changes are off until it is back.")
                 .to_string();
         }
         String::new()
@@ -730,15 +731,15 @@ impl TrayApp {
         }
     }
 
-    fn label_for<'a>(choices: &[(Choice, &'a str)], ch: Choice) -> &'a str {
+    fn label_for(choices: &[(Choice, &str)], ch: Choice) -> String {
         if ch == Choice::Auto {
-            return "Not set";
+            return i18n::tr("Not set").to_string();
         }
         choices
             .iter()
             .find(|(k, _)| *k == ch)
-            .map(|(_, t)| *t)
-            .unwrap_or("Not set")
+            .map(|(_, t)| i18n::tr_dyn(t).into_owned())
+            .unwrap_or_else(|| i18n::tr("Not set").to_string())
     }
 
     fn is_live(&self) -> bool {
@@ -1036,7 +1037,7 @@ impl TrayApp {
             lay.title_y,
             lay.content_w,
             TITLE_H,
-            "Select which icons appear on the taskbar",
+            i18n::tr("Select which icons appear on the taskbar"),
             F_TITLE,
             FontRole::UiRegular,
             p.text,
@@ -1069,7 +1070,7 @@ impl TrayApp {
             lay.toggle_y,
             lay.content_w,
             26,
-            "Put new icons in the overflow ^",
+            i18n::tr("Put new icons in the overflow ^"),
             F_TEXT,
             FontRole::UiRegular,
             p.text,
@@ -1126,7 +1127,7 @@ impl TrayApp {
                 lay.toggle_y + 30,
                 80,
                 24,
-                if hide_new { "On" } else { "Off" },
+                if hide_new { i18n::tr("On") } else { i18n::tr("Off") },
                 F_TEXT,
                 FontRole::UiRegular,
                 p.text,
@@ -1141,7 +1142,7 @@ impl TrayApp {
             lay.drag_head_y,
             lay.content_w,
             HEAD_H,
-            "Drag icons between the taskbar and the overflow (and along the taskbar to reorder them)",
+            i18n::tr("Drag icons between the taskbar and the overflow (and along the taskbar to reorder them)"),
             F_HEAD,
             FontRole::UiBold,
             p.text,
@@ -1155,7 +1156,7 @@ impl TrayApp {
             lay.strips_y,
             lay.tb_box.w,
             20,
-            "Taskbar",
+            i18n::tr("Taskbar"),
             F_SMALL,
             FontRole::UiRegular,
             p.dim,
@@ -1167,7 +1168,7 @@ impl TrayApp {
             lay.strips_y,
             lay.ov_box.w,
             20,
-            "Overflow ^",
+            i18n::tr("Overflow ^"),
             F_SMALL,
             FontRole::UiRegular,
             p.dim,
@@ -1243,7 +1244,7 @@ impl TrayApp {
             lay.app_head_y,
             lay.content_w,
             HEAD_H,
-            "App icons",
+            i18n::tr("App icons"),
             F_HEAD,
             FontRole::UiBold,
             p.text,
@@ -1255,7 +1256,7 @@ impl TrayApp {
             lay.app_sub_y,
             lay.content_w,
             SUB_H,
-            "New apps go to the overflow ^.  Right-click an app that isn't running to forget it.",
+            i18n::tr("New apps go to the overflow ^.  Right-click an app that isn't running to forget it."),
             F_SMALL,
             FontRole::UiRegular,
             p.dim,
@@ -1281,7 +1282,7 @@ impl TrayApp {
             lay.sys_head_y,
             lay.content_w,
             HEAD_H,
-            "System icons",
+            i18n::tr("System icons"),
             F_HEAD,
             FontRole::UiBold,
             p.text,
@@ -1382,7 +1383,7 @@ impl TrayApp {
                     s(PAD_L),
                     baseline,
                     s(PAD_L + lay.content_w),
-                    "Nothing here yet.",
+                    i18n::tr("Nothing here yet."),
                     F_TEXT,
                     sc,
                     FontRole::UiRegular,
@@ -1439,12 +1440,12 @@ impl TrayApp {
 
             // Subtitle at (PAD_L + 48, row_ly + 29, tw, 18)
             let sub = if it.locked {
-                "Managed by another setting".to_string()
+                i18n::tr("Managed by another setting").to_string()
             } else if !it.system && !it.running {
                 if it.sub.is_empty() {
-                    "not running".to_string()
+                    i18n::tr("not running").to_string()
                 } else {
-                    format!("{} — not running", it.sub)
+                    format!("{} — {}", it.sub, i18n::tr("not running"))
                 }
             } else {
                 it.sub.clone()
@@ -1497,7 +1498,7 @@ impl TrayApp {
                 cx + s(10),
                 baseline,
                 cx + cw - s(28),
-                lbl,
+                &lbl,
                 F_TEXT,
                 sc,
                 FontRole::UiRegular,
@@ -1751,7 +1752,7 @@ fn show_choice_popup(
                 b + s(16),
                 baseline,
                 pop_w - s(8),
-                label,
+                &i18n::tr_dyn(label),
                 F_TEXT,
                 sc,
                 FontRole::UiRegular,
@@ -1789,6 +1790,7 @@ fn show_choice_popup(
     };
 
     let mut result: Option<Choice> = None;
+    let mut pressed_row: Option<usize> = None;
     let mut open = true;
     while open {
         let mut dirty = false;
@@ -1831,19 +1833,24 @@ fn show_choice_popup(
                     if rx < 0 || rx >= pop_w || ry < 0 || ry >= pop_h {
                         open = false;
                     } else if bp.detail == 1 {
-                        if let Some(idx) = row_at(ry) {
-                            result = Some(choices[idx].0);
-                            open = false;
+                        // Arm on press; commit only on matching ButtonRelease over the same row.
+                        pressed_row = row_at(ry);
+                        if pressed_row != hover {
+                            hover = pressed_row;
+                            dirty = true;
                         }
                     }
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
+                    let pr = pressed_row.take();
                     let rx = i32::from(br.root_x) - px;
                     let ry = i32::from(br.root_y) - py;
                     if rx >= 0 && rx < pop_w && ry >= 0 && ry < pop_h {
                         if let Some(idx) = row_at(ry) {
-                            result = Some(choices[idx].0);
-                            open = false;
+                            if pr == Some(idx) {
+                                result = Some(choices[idx].0);
+                                open = false;
+                            }
                         }
                     }
                 }
@@ -1903,13 +1910,14 @@ fn show_choice_popup(
 
 pub fn run_window(opts: RunOpts) -> Result<(), String> {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let mut text = TextEngine::new(None).ok_or_else(|| "TextEngine init failed".to_string())?;
     let mut theme_cache = ThemeCache::new();
     let mut watcher =
-        FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
 
     let mut app = TrayApp::new(scale, opts.demo, opts.force_mode);
 
@@ -1966,7 +1974,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
         None,
         ev_mask,
     )?;
-    window_geom::set_window_title(&conn, zwin.window, "Select which icons appear on the taskbar");
+    window_geom::set_window_title(&conn, zwin.window, i18n::tr("Select which icons appear on the taskbar"));
     window_geom::set_wm_class(&conn, zwin.window, "nfua-tray", "nfua-tray");
     icons::set_window_icon(&conn, zwin.window);
     let _ = conn.configure_window(
@@ -2009,6 +2017,8 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
     let mut last_refresh = Instant::now();
+    let mut pressed_target: Option<HoverTarget> = None;
+    let mut right_press_app: Option<usize> = None;
     let mut running = true;
     let mut x_lost: Option<String> = None;
 
@@ -2098,6 +2108,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                         }
                         let ly = ly_view + app.scroll_y;
                         let strips = app.strip_items();
+                        let mut hit_strip = false;
                         for (idx, rc, _) in app.strip_cells(&lay) {
                             if rc.contains(lx, ly) {
                                 app.drag = Some(DragState {
@@ -2108,9 +2119,33 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                                     cur_ly: ly,
                                     active: false,
                                 });
+                                hit_strip = true;
                                 break;
                             }
                         }
+                        if !hit_strip {
+                            let target = app.hit_test(lx, ly_view);
+                            pressed_target = match target {
+                                HoverTarget::Toggle
+                                | HoverTarget::AppCombo(_)
+                                | HoverTarget::SysCombo(_) => Some(target),
+                                _ => None,
+                            };
+                        } else {
+                            pressed_target = None;
+                        }
+                    } else if bp.detail == 3 {
+                        let lay = app.layout();
+                        let ly = ly_view + app.scroll_y;
+                        right_press_app = if ly >= lay.app_list_y
+                            && ly < lay.app_list_y + lay.app_list_h
+                            && lx >= PAD_L
+                            && lx < PAD_L + lay.content_w
+                        {
+                            Some(((ly - lay.app_list_y) / ITEM_ROW_H) as usize)
+                        } else {
+                            None
+                        };
                     }
                 }
                 Event::ButtonRelease(br) if br.event == zwin.window => {
@@ -2119,6 +2154,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                     let ly = ly_view + app.scroll_y;
 
                     if br.detail == 1 {
+                        let armed_target = pressed_target.take();
                         if app.scroll_drag.take().is_some() {
                             dirty = true;
                             continue;
@@ -2161,32 +2197,35 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                         }
 
                         let lay = app.layout();
-                        // Toggle click
-                        if LRect::new(PAD_L, lay.toggle_y, lay.content_w, TOGGLE_H).contains(lx, ly)
+                        let release_target = app.hit_test(lx, ly_view);
+                        if armed_target != Some(release_target) {
+                            continue;
+                        }
+                        // Toggle click (only when press+release matched Toggle)
+                        if release_target == HoverTarget::Toggle
+                            && LRect::new(PAD_L, lay.toggle_y, lay.content_w, TOGGLE_H)
+                                .contains(lx, ly)
                         {
                             app.on_toggle_hide_new();
                             dirty = true;
                             continue;
                         }
 
-                        // Combo click (app or system list)
-                        let mut picked_combo: Option<(String, Choice, bool, LRect)> = None;
-                        for (i, it) in app.apps.iter().enumerate() {
-                            let cr = lay.combo_rect(lay.app_list_y, i);
-                            if !it.locked && cr.contains(lx, ly) {
-                                picked_combo = Some((it.id.clone(), it.choice, false, cr));
-                                break;
-                            }
-                        }
-                        if picked_combo.is_none() {
-                            for (i, it) in app.sysi.iter().enumerate() {
-                                let cr = lay.combo_rect(lay.sys_list_y, i);
-                                if !it.locked && cr.contains(lx, ly) {
-                                    picked_combo = Some((it.id.clone(), it.choice, true, cr));
-                                    break;
-                                }
-                            }
-                        }
+                        // Combo click (only when press+release matched the same combo)
+                        let picked_combo: Option<(String, Choice, bool, LRect)> =
+                            match release_target {
+                                HoverTarget::AppCombo(i) => app.apps.get(i).and_then(|it| {
+                                    let cr = lay.combo_rect(lay.app_list_y, i);
+                                    (!it.locked && cr.contains(lx, ly))
+                                        .then(|| (it.id.clone(), it.choice, false, cr))
+                                }),
+                                HoverTarget::SysCombo(i) => app.sysi.get(i).and_then(|it| {
+                                    let cr = lay.combo_rect(lay.sys_list_y, i);
+                                    (!it.locked && cr.contains(lx, ly))
+                                        .then(|| (it.id.clone(), it.choice, true, cr))
+                                }),
+                                _ => None,
+                            };
                         if let Some((iid, cur_ch, is_sys, cr)) = picked_combo {
                             let (win_rx, win_ry) = conn
                                 .translate_coordinates(zwin.window, zwin.root, 0, 0)
@@ -2226,6 +2265,7 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                             dirty = true;
                         }
                     } else if br.detail == 3 {
+                        let armed_row = right_press_app.take();
                         // Right-click on a non-running app row -> Forget confirmation (No default)
                         let lay = app.layout();
                         if ly >= lay.app_list_y
@@ -2234,13 +2274,14 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                             && lx < PAD_L + lay.content_w
                         {
                             let idx = ((ly - lay.app_list_y) / ITEM_ROW_H) as usize;
+                            if armed_row != Some(idx) {
+                                continue;
+                            }
                             if let Some(it) = app.apps.get(idx) {
                                 if !it.system && !it.running {
                                     let iid = it.id.clone();
-                                    let body = format!(
-                                        "\"{}\" is not running. Forget its icon? It leaves this list until the app shows an icon in the tray again.",
-                                        it.title
-                                    );
+                                    let body = i18n::tr("\"{name}\" is not running. Forget its icon? It leaves this list until the app shows an icon in the tray again.")
+                                        .replace("{name}", &it.title);
                                     let light = app.mode == ThemeMode::Light;
                                     let mut repaint_parent = || {
                                         let _ = surf.present(&conn, zwin.window, zwin.gc, zwin.depth);
@@ -2253,11 +2294,11 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
                                         scale,
                                         light,
                                         &ConfirmOpts {
-                                            title: "Forget this icon?",
-                                            heading: "Forget this icon?",
+                                            title: i18n::tr("Forget this icon?"),
+                                            heading: i18n::tr("Forget this icon?"),
                                             body: &body,
-                                            confirm_label: "Yes",
-                                            cancel_label: "No",
+                                            confirm_label: i18n::tr("Yes"),
+                                            cancel_label: i18n::tr("No"),
                                             danger: true, // Focuses "No" by default
                                         },
                                         &mut repaint_parent,
@@ -2360,18 +2401,29 @@ pub fn run_window(opts: RunOpts) -> Result<(), String> {
             dirty = true;
         }
 
-        // 3. Watch shell theme.json & fonts.json live changes
+        // 3. Watch shell theme.json, fonts.json & locale.json live changes
         let mut check_theme = false;
         if let Some(ref mut fw) = watcher {
             if !fw.drain_changes().is_empty() {
                 check_theme = true;
             }
         }
-        if check_theme && theme_cache.refresh() {
-            let snap = theme_cache.snapshot().clone();
-            text.reload_smoothing();
-            let _ = app.set_mode(snap.mode(THEME_TARGET));
-            dirty = true;
+        if check_theme {
+            let prev_loc = i18n::active_locale();
+            if i18n::reload_active_locale() != prev_loc {
+                window_geom::set_window_title(
+                    &conn,
+                    zwin.window,
+                    i18n::tr("Select which icons appear on the taskbar"),
+                );
+                dirty = true;
+            }
+            if theme_cache.refresh() {
+                let snap = theme_cache.snapshot().clone();
+                text.reload_smoothing();
+                let _ = app.set_mode(snap.mode(THEME_TARGET));
+                dirty = true;
+            }
         }
 
         // 4. Periodic 2.5 s D-Bus refresh (mirrors app.py QTimer 2500 ms)

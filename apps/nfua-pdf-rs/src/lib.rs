@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, ShmSurface};
 use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::xdnd::parse_uri_list;
@@ -82,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 
 /// Entry point for the multi-call binary. `args` does not contain the program name.
 pub fn run_entry(args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         return 0;
@@ -329,36 +331,126 @@ mod tests {
     fn test_lru_page_cache_eviction_and_generation_invalidation() {
         let mut cache = PageCache::new(3, 1 << 20);
         let generation = cache.generation();
-        for page in [1, 2, 3] {
-            assert!(cache.insert(generation, 0, page, pixmap(4), 10));
+        for page in [8, 12, 10] {
+            assert!(cache.insert(generation, 0, page, pixmap(4), (10, 10)));
         }
-        // Page 1 was used again, so page 2 is the oldest one.
-        assert!(cache.lookup(1, 0).is_some_and(|(_, exact)| exact));
-        assert!(cache.insert(generation, 0, 10, pixmap(4), 10));
-        assert!(cache.has_current(1) && cache.has_current(3) && cache.has_current(10));
-        assert!(!cache.has_current(2));
+        // Pages 8 and 12 are equally far from the viewport; 8 was used again, so 12 goes.
+        assert!(cache.lookup(8, 0).is_some_and(|(_, exact)| exact));
+        assert!(cache.insert(generation, 0, 9, pixmap(4), (10, 10)));
+        assert!(cache.has_current(8) && cache.has_current(9) && cache.has_current(10));
+        assert!(!cache.has_current(12));
 
         // Old generations stay as previews only, and late results for them are refused.
         let newer = cache.bump_generation();
         assert!(!cache.has_current(10));
         assert!(cache.lookup(10, 0).is_some_and(|(_, exact)| !exact));
         assert!(cache.lookup(10, 1).is_none(), "a preview never has the wrong rotation");
-        assert!(!cache.insert(generation, 0, 10, pixmap(4), 10));
-        assert!(cache.insert(newer, 0, 10, pixmap(4), 10));
+        assert!(!cache.insert(generation, 0, 10, pixmap(4), (10, 10)));
+        assert!(cache.insert(newer, 0, 10, pixmap(4), (10, 10)));
         assert!(cache.has_current(10));
 
         cache.clear();
         assert!(cache.lookup(10, 0).is_none());
-        assert!(!cache.insert(newer, 0, 10, pixmap(4), 10), "late page of the closed document");
+        assert!(!cache.insert(newer, 0, 10, pixmap(4), (10, 10)), "late page of the closed document");
 
-        // Over the byte budget the viewed page and its neighbours survive, others go.
+        // Over the byte budget the off-screen page goes first; the ceiling holds even when the
+        // visible pages alone do not fit.
         let mut small = PageCache::new(12, 100);
         let generation = small.generation();
         for page in [20, 4, 6, 5] {
-            assert!(small.insert(generation, 0, page, pixmap(40), 5));
+            assert!(small.insert(generation, 0, page, pixmap(40), (4, 6)));
+            assert!(small.bytes_used() <= 100);
         }
-        assert!(small.has_current(4) && small.has_current(5) && small.has_current(6));
         assert!(!small.has_current(20));
+        assert!(small.has_current(5), "the newest raster stays");
+        assert_eq!([4, 5, 6].iter().filter(|&&p| small.has_current(p)).count(), 2);
+    }
+
+    #[test]
+    fn test_page_cache_evicts_farthest_from_viewport_not_the_next_page() {
+        // Room for 5 rasters: visible 10-11, prefetch 12, 13, 9 and a far page 2.
+        let mut cache = PageCache::new(24, 5 * 40);
+        let generation = cache.generation();
+        for page in [2, 10, 11, 12, 13] {
+            assert!(cache.insert(generation, 0, page, pixmap(40), (10, 11)));
+        }
+        assert!(cache.insert(generation, 0, 9, pixmap(40), (10, 11)));
+        // The far page goes first, never the next page in reading order.
+        assert!(!cache.has_current(2));
+        for page in [9, 10, 11, 12, 13] {
+            assert!(cache.has_current(page), "page {page}");
+        }
+        // One more prefetch: 13 (distance 2) goes before 12 or 9 (distance 1).
+        assert!(cache.insert(generation, 0, 8, pixmap(40), (10, 11)));
+        assert!(!cache.has_current(13), "equal distance: the least recently used goes");
+        assert!(cache.has_current(8) && cache.has_current(9) && cache.has_current(12));
+    }
+
+    #[test]
+    fn test_page_cache_never_evicts_visible_pages_and_settles_with_many_tiny_pages() {
+        // 30 tiny pages on screen at once, more than the 24-page limit.
+        let mut cache = PageCache::new(24, 1 << 20);
+        let generation = cache.generation();
+        for page in 1..=30 {
+            assert!(cache.insert(generation, 0, page, pixmap(2), (1, 30)));
+        }
+        assert!((1..=30).all(|p| cache.has_current(p)), "visible pages were evicted");
+        // A byte ceiling that cannot hold every visible page is still never exceeded: the
+        // newest raster stays, an older on-screen one goes and is reported for a new plan.
+        let mut tight = PageCache::new(4, 100);
+        let generation = tight.generation();
+        for page in 5..=6 {
+            assert!(tight.insert(generation, 0, page, pixmap(40), (5, 8)));
+        }
+        assert!(!tight.take_dropped_visible());
+        for page in 7..=8 {
+            assert!(tight.insert(generation, 0, page, pixmap(40), (5, 8)));
+            assert!(tight.bytes_used() <= 100, "{}", tight.bytes_used());
+            assert!(tight.has_current(page));
+        }
+        assert!(tight.take_dropped_visible());
+        assert!(!tight.take_dropped_visible(), "reported once");
+        assert_eq!((5..=8).filter(|&p| tight.has_current(p)).count(), 2);
+    }
+
+    #[test]
+    fn test_page_cache_byte_ceiling_is_strict_for_a_giant_visible_page() {
+        let mut cache = PageCache::new(24, 1000);
+        let g1 = cache.generation();
+        // A stale preview of on-screen page 5 and a current on-screen page 4.
+        assert!(cache.insert(g1, 0, 5, pixmap(300), (3, 5)));
+        let g2 = cache.bump_generation();
+        assert!(cache.insert(g2, 0, 4, pixmap(300), (3, 5)));
+        assert_eq!(cache.current_target(4), Some((75, 1)));
+        assert_eq!(cache.current_target(5), None, "only a stale preview");
+        // A giant raster of on-screen page 3: the stale preview goes before current page 4.
+        assert!(cache.insert_target(g2, 0, 3, (10, 60), pixmap(600), (3, 5)));
+        assert_eq!(cache.bytes_used(), 900);
+        assert_eq!(cache.current_target(3), Some((10, 60)));
+        assert!(cache.lookup(5, 0).is_none());
+        assert!(!cache.take_dropped_visible(), "no current raster was dropped");
+        // Larger than the ceiling on its own: refused, nothing else is lost.
+        assert!(!cache.insert_target(g2, 0, 5, (100, 100), pixmap(1001), (3, 5)));
+        assert_eq!(cache.bytes_used(), 900);
+        // Page 5 does not fit next to pages 3 and 4: the largest other one (3) goes.
+        assert!(cache.insert_target(g2, 0, 5, (10, 50), pixmap(500), (3, 5)));
+        assert!(cache.bytes_used() <= 1000, "{}", cache.bytes_used());
+        assert!(cache.has_current(5) && cache.has_current(4) && !cache.has_current(3));
+        assert!(cache.take_dropped_visible());
+    }
+
+    #[test]
+    fn test_page_cache_older_generation_goes_before_near_current_pages() {
+        let mut cache = PageCache::new(24, 3 * 40);
+        let g1 = cache.generation();
+        assert!(cache.insert(g1, 0, 3, pixmap(40), (3, 3)));
+        let g2 = cache.bump_generation();
+        assert!(cache.insert(g2, 0, 1, pixmap(40), (1, 1)));
+        assert!(cache.insert(g2, 0, 2, pixmap(40), (1, 1)));
+        assert!(cache.insert(g2, 0, 9, pixmap(40), (1, 1)));
+        // The stale-generation preview (page 3) goes first, although page 9 is farther away.
+        assert!(cache.lookup(3, 0).is_none());
+        assert!(cache.has_current(9));
     }
 
     #[test]
@@ -507,8 +599,23 @@ mod tests {
             assert_eq!((icon.w, icon.h), (size, size));
             assert_eq!(icon.rgba.len(), (size * size * 4) as usize);
             assert_eq!(icon.rgba[3], 0, "corner is transparent");
-            let red = icon.rgba.chunks_exact(4).filter(|p| *p == [0xd9, 0x2d, 0x20, 255]).count();
+            let red = icon.rgba.as_chunks::<4>().0.iter().filter(|p| **p == [0xd9, 0x2d, 0x20, 255]).count();
             assert!(red > 0, "red band at {size}px");
         }
+    }
+
+    #[test]
+    fn test_i18n_uk_pdf_viewer_labels() {
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale("uk");
+        let title = i18n::tr("PDF Viewer");
+        let open = i18n::tr("Open");
+        let fit_w = i18n::tr("Fit Width");
+        let find_ph = i18n::tr("Find in document");
+        let _ = i18n::set_active_locale(&prev);
+        assert_eq!(title, "Переглядач PDF");
+        assert_eq!(open, "Відкрити");
+        assert_eq!(fit_w, "За шириною");
+        assert_eq!(find_ph, "Знайти в документі");
     }
 }

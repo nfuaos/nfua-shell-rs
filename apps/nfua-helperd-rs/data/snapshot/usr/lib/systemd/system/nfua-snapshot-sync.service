@@ -1,0 +1,14 @@
+[Unit]
+Description=Snapshot boot entries and records (NFUA OS)
+After=local-fs.target
+ConditionPathIsDirectory=|/.snapshots
+ConditionPathIsDirectory=|/var/lib/nfua-restore/snapshots
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-snapshot boot-sync
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

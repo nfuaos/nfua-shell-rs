@@ -52,7 +52,7 @@ fn fill_polygon(surf: &mut ShmSurface, pts: &[(f32, f32)], rgb: (u8, u8, u8)) {
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let x0 = pair[0].floor() as i32;
             let x1 = pair[1].ceil() as i32;
             for x in x0..x1 {

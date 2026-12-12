@@ -26,6 +26,7 @@ struct SelectionPayload {
     png: Option<Vec<u8>>,
     uri_list: Option<String>,
     cut: bool,
+    secret: bool,
 }
 
 impl SelectionPayload {
@@ -43,6 +44,7 @@ impl SelectionPayload {
         self.png = None;
         self.uri_list = None;
         self.cut = false;
+        self.secret = false;
     }
 }
 
@@ -94,6 +96,7 @@ pub struct ClipboardManager {
     pub image_png: Atom,
     pub text_uri_list: Atom,
     pub gnome_copied_files: Atom,
+    pub password_manager_hint: Atom,
     pub xfer_prop: Atom,
     clip_data: SelectionPayload,
     primary_data: SelectionPayload,
@@ -122,6 +125,7 @@ impl ClipboardManager {
             image_png: intern(b"image/png")?,
             text_uri_list: intern(b"text/uri-list")?,
             gnome_copied_files: intern(b"x-special/gnome-copied-files")?,
+            password_manager_hint: intern(b"x-kde-passwordManagerHint")?,
             xfer_prop: intern(b"NFUA_CLIP_XFER")?,
             clip_data: SelectionPayload::default(),
             primary_data: SelectionPayload::default(),
@@ -147,6 +151,23 @@ impl ClipboardManager {
             png: None,
             uri_list: None,
             cut: false,
+            secret: false,
+        };
+        let _ = conn.set_selection_owner(win, self.clipboard, x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+
+    /// Claim `CLIPBOARD` with sensitive UTF-8 text (such as passwords or keys),
+    /// advertising `x-kde-passwordManagerHint=secret` so clipboard history ignores it.
+    pub fn set_secret_text<C: Connection>(&mut self, conn: &C, win: Window, text: String) {
+        self.clip_data = SelectionPayload {
+            owned: true,
+            text: Some(text),
+            html: None,
+            png: None,
+            uri_list: None,
+            cut: false,
+            secret: true,
         };
         let _ = conn.set_selection_owner(win, self.clipboard, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -167,6 +188,7 @@ impl ClipboardManager {
             png: None,
             uri_list: None,
             cut: false,
+            secret: false,
         };
         let _ = conn.set_selection_owner(win, self.clipboard, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -181,6 +203,7 @@ impl ClipboardManager {
             png: Some(png_bytes),
             uri_list: None,
             cut: false,
+            secret: false,
         };
         let _ = conn.set_selection_owner(win, self.clipboard, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -212,6 +235,7 @@ impl ClipboardManager {
             png: None,
             uri_list: Some(uri_list),
             cut: is_cut,
+            secret: false,
         };
         let _ = conn.set_selection_owner(win, self.clipboard, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -231,6 +255,7 @@ impl ClipboardManager {
             png: None,
             uri_list: None,
             cut: false,
+            secret: false,
         };
         let _ = conn.set_selection_owner(win, self.primary, x11rb::CURRENT_TIME);
         let _ = conn.flush();
@@ -255,6 +280,9 @@ impl ClipboardManager {
         if data.uri_list.is_some() {
             out.push(self.text_uri_list);
             out.push(self.gnome_copied_files);
+        }
+        if data.secret {
+            out.push(self.password_manager_hint);
         }
         out
     }
@@ -375,6 +403,19 @@ impl ClipboardManager {
                         reply_prop = prop;
                     }
                 }
+            } else if req.target == self.password_manager_hint
+                && data.secret
+                && conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        prop,
+                        self.utf8_string,
+                        b"secret",
+                    )
+                    .is_ok()
+            {
+                reply_prop = prop;
             }
         }
 
@@ -448,6 +489,8 @@ impl ClipboardManager {
                         .uri_list
                         .as_ref()
                         .map(|s| format_gnome_copied_files(s, own.cut).into_bytes());
+                } else if target == self.password_manager_hint && own.secret {
+                    return Some(b"secret".to_vec());
                 }
                 return None;
             }
@@ -632,7 +675,7 @@ impl ClipboardManager {
         else {
             return false;
         };
-        for chunk in raw.chunks_exact(4) {
+        for chunk in raw.as_chunks::<4>().0 {
             let atom = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if atom == self.gnome_copied_files
                 || atom == self.text_uri_list
@@ -706,5 +749,19 @@ mod tests {
 
         assert!(parse_gnome_copied_files("invalid\nfile:///tmp/a").is_none());
         assert!(parse_gnome_copied_files("cut\n").is_none());
+    }
+
+    #[test]
+    fn test_selection_payload_secret_flag_and_targets_clear() {
+        let mut p = SelectionPayload {
+            owned: true,
+            text: Some("s3cr3t".into()),
+            secret: true,
+            ..SelectionPayload::default()
+        };
+        assert!(!p.is_empty());
+        p.clear();
+        assert!(!p.secret);
+        assert!(!p.owned);
     }
 }

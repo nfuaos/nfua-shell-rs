@@ -5,6 +5,7 @@ use crate::actions;
 use crate::consts as K;
 use crate::diagnose;
 use crate::draw::{self, sc, Rect};
+use crate::gate;
 use crate::icons::{self, NetIconCache};
 use crate::ipconf;
 use crate::linkinfo;
@@ -13,11 +14,1202 @@ use crate::regdomain;
 use crate::state::{FieldId, HitAction, HitZone, UiState, ViewMode};
 use crate::theme::{NetPalette, Rgb};
 use crate::wifi;
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::ensure_visible_on_bg;
 use nfua_common_rs::xcursor::CursorKind;
+use std::borrow::Cow;
+
+#[inline]
+pub(crate) fn is_en() -> bool {
+    i18n::current_locale() == "en"
+}
+
+#[inline]
+pub(crate) fn is_uk() -> bool {
+    i18n::current_locale() == "uk"
+}
+
+#[inline]
+fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let cat = i18n::tr(en);
+    if cat != en {
+        return cat;
+    }
+    if is_uk() {
+        uk_fallback
+    } else {
+        en
+    }
+}
+
+pub(crate) fn uk_plural(n: u32, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let m100 = n % 100;
+    let m10 = n % 10;
+    if (11..=14).contains(&m100) {
+        many
+    } else if m10 == 1 {
+        one
+    } else if (2..=4).contains(&m10) {
+        few
+    } else {
+        many
+    }
+}
+
+pub(crate) fn tr_speed(s: &str) -> String {
+    if is_en() || s.is_empty() {
+        return s.to_string();
+    }
+    let gbps = format!(" {}", tr_tpl("Gbps", "Гбіт/с"));
+    let mbps = format!(" {}", tr_tpl("Mbps", "Мбіт/с"));
+    s.replace(" Gbps", &gbps).replace(" Mbps", &mbps)
+}
+
+pub(crate) fn tr_bytes(s: &str) -> String {
+    if is_en() || s.is_empty() {
+        return s.to_string();
+    }
+    if let Some(n) = s.strip_suffix(" TB") {
+        format!("{n} {}", tr_tpl("TB", "ТБ"))
+    } else if let Some(n) = s.strip_suffix(" GB") {
+        format!("{n} {}", tr_tpl("GB", "ГБ"))
+    } else if let Some(n) = s.strip_suffix(" MB") {
+        format!("{n} {}", tr_tpl("MB", "МБ"))
+    } else if let Some(n) = s.strip_suffix(" KB") {
+        format!("{n} {}", tr_tpl("KB", "КБ"))
+    } else if let Some(n) = s.strip_suffix(" B") {
+        format!("{n} {}", tr_tpl("B", "Б"))
+    } else {
+        s.to_string()
+    }
+}
+
+pub(crate) fn tr_duration(s: &str) -> String {
+    if is_en() || s.is_empty() {
+        return s.to_string();
+    }
+    if let Some((d_str, rest)) = s.split_once(" days ") {
+        if let Ok(d) = d_str.trim().parse::<u32>() {
+            if is_uk() {
+                return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            }
+            return tr_tpl("{0} days {1}", "{0} днів {1}")
+                .replace("{0}", &d.to_string())
+                .replace("{1}", rest);
+        }
+    } else if let Some((d_str, rest)) = s.split_once(" day ") {
+        if let Ok(d) = d_str.trim().parse::<u32>() {
+            if is_uk() {
+                return format!("{d} {} {rest}", uk_plural(d, "день", "дні", "днів"));
+            }
+            return tr_tpl("{0} day {1}", "{0} день {1}")
+                .replace("{0}", &d.to_string())
+                .replace("{1}", rest);
+        }
+    }
+    s.to_string()
+}
+
+pub(crate) fn tr_country_name<'a>(code: &str, english_name: &'a str) -> Cow<'a, str> {
+    let d = i18n::tr_dyn(english_name);
+    if d.as_ref() != english_name {
+        return d;
+    }
+    if is_uk() {
+        let uk = match code {
+            "00" => "Світ",
+            "US" => "Сполучені Штати",
+            "GB" => "Велика Британія",
+            "DE" => "Німеччина",
+            "FR" => "Франція",
+            "UA" => "Україна",
+            "PL" => "Польща",
+            "CA" => "Канада",
+            "JP" => "Японія",
+            "AU" => "Австралія",
+            "NL" => "Нідерланди",
+            "SE" => "Швеція",
+            "NO" => "Норвегія",
+            "FI" => "Фінляндія",
+            "ES" => "Іспанія",
+            "IT" => "Італія",
+            "CH" => "Швейцарія",
+            "AT" => "Австрія",
+            "CZ" => "Чехія",
+            "RO" => "Румунія",
+            "BR" => "Бразилія",
+            "KR" => "Південна Корея",
+            "TW" => "Тайвань",
+            "SG" => "Сінгапур",
+            _ => "",
+        };
+        if !uk.is_empty() {
+            return Cow::Borrowed(uk);
+        }
+    }
+    let _ = code;
+    Cow::Owned(english_name.to_string())
+}
+
+pub(crate) fn tr_regdomain_summary(info: &regdomain::RegDomainInfo) -> String {
+    if is_en() {
+        return regdomain::summary(info);
+    }
+    if !info.available {
+        let why = if info.error.is_empty() {
+            i18n::tr("not read")
+        } else {
+            &info.error
+        };
+        return tr_tpl("Unknown ({0})", "Невідомо ({0})").replace("{0}", why);
+    }
+    let mut codes: Vec<&str> = info.phys.iter().filter_map(|p| p.country.as_deref()).collect();
+    if codes.is_empty() {
+        if let Some(ref c) = info.country {
+            codes.push(c.as_str());
+        }
+    }
+    let mut uniq = Vec::new();
+    for c in codes {
+        if !uniq.contains(&c) {
+            uniq.push(c);
+        }
+    }
+    let mut text = uniq
+        .into_iter()
+        .map(|c| {
+            let en = regdomain::country_name(Some(c));
+            format!("{} ({c})", tr_country_name(c, &en))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if info.world {
+        text.push_str(": ");
+        text.push_str(tr_tpl(
+            "the world rules limit channels and signal strength",
+            "глобальні правила обмежують канали та потужність сигналу",
+        ));
+    }
+    text
+}
+
+pub(crate) fn tr_powersave_item(val: u32, cur: u32, raw: &str) -> String {
+    if is_en() {
+        return raw.to_string();
+    }
+    let cur_sfx = if cur == wifi::PS_ENABLE {
+        tr_tpl("On", "Увімк.")
+    } else if cur == wifi::PS_DISABLE {
+        tr_tpl("Off", "Вимк.")
+    } else {
+        tr_tpl("unchanged", "без змін")
+    };
+    let base = match val {
+        wifi::PS_DEFAULT => {
+            tr_tpl("Use the system default", "Використовувати типове значення системи").to_string()
+        }
+        wifi::PS_ENABLE => {
+            tr_tpl("Turn power saving on", "Увімкнути енергозбереження").to_string()
+        }
+        wifi::PS_DISABLE => {
+            tr_tpl("Turn power saving off", "Вимкнути енергозбереження").to_string()
+        }
+        wifi::PS_IGNORE => tr_tpl(
+            "Don't change power saving (leave what the driver sets)",
+            "Не змінювати енергозбереження (залишити значення драйвера)",
+        )
+        .to_string(),
+        other => tr_tpl(
+            "Value {0} (set elsewhere)",
+            "Значення {0} (задано в іншому місці)",
+        )
+        .replace("{0}", &other.to_string()),
+    };
+    if raw.contains(" (here: ") {
+        tr_tpl("{0} (here: {1})", "{0} (тут: {1})")
+            .replace("{0}", &base)
+            .replace("{1}", cur_sfx)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn tr_window_title(st: &UiState) -> String {
+    match &st.view {
+        ViewMode::Main { .. } => i18n::tr(K::NAME).to_string(),
+        ViewMode::Adapters => i18n::tr(K::ADAPTERS_NAME).to_string(),
+        ViewMode::StatusDialog { iface } => {
+            let name = model::find_device(&st.snap, iface)
+                .map(|d| tr_text(&model::tile_name(&st.snap, d)).into_owned())
+                .unwrap_or_else(|| iface.clone());
+            format!("{name} — {}", i18n::tr("Status"))
+        }
+        ViewMode::DetailsDialog { .. } => i18n::tr("Network Connection Details").to_string(),
+        ViewMode::PropertiesDialog { profile_path } => {
+            let name = model::find_profile(&st.snap, profile_path)
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| i18n::tr("Connection").to_string());
+            format!("{name}: {}", i18n::tr("Properties"))
+        }
+        ViewMode::IpDialog { fam, .. } => {
+            if *fam == 4 {
+                i18n::tr("Internet Protocol Version 4 (TCP/IPv4) Properties").to_string()
+            } else {
+                i18n::tr("Internet Protocol Version 6 (TCP/IPv6) Properties").to_string()
+            }
+        }
+        ViewMode::AdvancedIpDialog { fam, .. } => {
+            tr_tpl(
+                "Advanced TCP/IPv{0} Settings",
+                "Додаткові параметри TCP/IPv{0}",
+            )
+            .replace("{0}", &fam.to_string())
+        }
+        ViewMode::KnownNetworksDialog => i18n::tr("Manage known networks").to_string(),
+        ViewMode::RegDomainDialog => {
+            tr_tpl("Wi-Fi country or region", "Країна або регіон Wi-Fi").to_string()
+        }
+        ViewMode::ConfigureDialog { profile_path } => {
+            let name = model::find_profile(&st.snap, profile_path)
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| i18n::tr("Adapter").to_string());
+            tr_tpl("{0} link settings", "{0} — параметри каналу").replace("{0}", &name)
+        }
+        ViewMode::DiagnoseDialog { .. } => i18n::tr("Network troubleshooter").to_string(),
+        ViewMode::ResetDialog => i18n::tr("Network reset").to_string(),
+        ViewMode::OverviewDialog => i18n::tr("Hardware and connection properties").to_string(),
+        ViewMode::KeepDialog => i18n::tr("Keep these network settings?").to_string(),
+    }
+}
+
+pub(crate) fn tr_text<'a>(s: &'a str) -> Cow<'a, str> {
+    if is_en() {
+        return Cow::Borrowed(s);
+    }
+    let cat = i18n::tr_dyn(s);
+    if cat.as_ref() != s {
+        return cat;
+    }
+
+    // Exact UI strings & helper constants not yet present in shared catalog (UK fallback)
+    if is_uk() {
+        let exact: Option<&'static str> = match s {
+        "Half" => Some("Напівдуплекс"),
+        "half" => Some("напівдуплекс"),
+        "full" => Some("повний"),
+        "enabled" => Some("увімкнено"),
+        "disabled" => Some("вимкнено"),
+        "allowed" => Some("дозволено"),
+        "blocked" => Some("заблоковано"),
+        "the system default" => Some("типове значення системи"),
+        "VPN configurations" => Some("Конфігурації VPN"),
+        "Add a VPN connection" => Some("Додати VPN-підключення"),
+        "Show loopback and helper devices" => Some("Показувати петльові та службові пристрої"),
+        "Copy all" => Some("Копіювати все"),
+        "Network overview" => Some("Огляд мережі"),
+        "Open security (no password)" => Some("Відкрита мережа (без пароля)"),
+        "WEP" => Some("WEP"),
+        "Security key" => Some("Ключ безпеки"),
+        "No adapters match." => Some("Немає відповідних адаптерів."),
+        "No matching adapters" => Some("Немає відповідних адаптерів"),
+        "Connecting…" => Some("Підключення…"),
+        "Disconnecting…" => Some("Відключення…"),
+        "Identifying…" => Some("Ідентифікація…"),
+        "Wi-Fi is turned off" => Some("Wi-Fi вимкнено"),
+        "Driver firmware missing" => Some("Немає мікропрограми драйвера"),
+        "Not available" => Some("Недоступно"),
+        "Not managed" => Some("Не керується"),
+        "Connection failed" => Some("Помилка підключення"),
+        "Sign-in page (portal)" => Some("Сторінка входу (портал)"),
+        "Local network" => Some("Локальна мережа"),
+        "Secured" => Some("Захищено"),
+        "Secured (WEP, outdated)" => Some("Захищено (WEP, застарілий)"),
+        "Secured (WPA3)" => Some("Захищено (WPA3)"),
+        "Open (encrypted)" => Some("Відкрита (із шифруванням)"),
+        "Secured (enterprise)" => Some("Захищено (корпоративна)"),
+        "WEP (outdated)" => Some("WEP (застарілий)"),
+        "Turn power saving on" => Some("Увімкнути енергозбереження"),
+        "Turn power saving off" => Some("Вимкнути енергозбереження"),
+        "Don't change power saving (leave what the driver sets)" => Some("Не змінювати енергозбереження (залишити значення драйвера)"),
+        "‹ Back to Network Settings" => Some("‹ Назад до Параметрів мережі"),
+        "Hardware properties" => Some("Властивості обладнання"),
+        "Manage known networks" => Some("Керування відомими мережами"),
+        "Hidden network…" => Some("Прихована мережа…"),
+        "Country or region for Wi-Fi" => Some("Країна або регіон для Wi-Fi"),
+        "WireGuard" => Some("WireGuard"),
+        "OpenVPN" => Some("OpenVPN"),
+        "Show hidden adapters" => Some("Показувати приховані адаптери"),
+        "   Show hidden adapters" => Some("   Показувати приховані адаптери"),
+        "✓ Show hidden adapters" => Some("✓ Показувати приховані адаптери"),
+        "● Tiles" => Some("● Плитка"),
+        "   Tiles" => Some("   Плитка"),
+        "● Details" => Some("● Деталі"),
+        "   Details" => Some("   Деталі"),
+        "Keyboard Shortcuts" => Some("Сполучення клавіш"),
+        "Network Settings — Keyboard Shortcuts" => Some("Параметри мережі — Сполучення клавіш"),
+        "General" => Some("Загальні"),
+        "Refresh NetworkManager state" => Some("Оновити стан NetworkManager"),
+        "Rename selected connection" => Some("Перейменувати вибране підключення"),
+        "Close dialog / Cancel rename" => Some("Закрити вікно / Скасувати перейменування"),
+        "Paste into active field" => Some("Вставити в активне поле"),
+        "Refresh" => Some("Оновити"),
+        "Rename adapter" => Some("Перейменувати адаптер"),
+        "Back / Close" => Some("Назад / Закрити"),
+        "Native NFUA OS network manager for Ethernet, Wi-Fi, VPN, proxy, mobile hotspot, and diagnostics." => Some("Власний мережевий менеджер NFUA OS для Ethernet, Wi-Fi, VPN, проксі, мобільного хот-спота та діагностики."),
+        "Native zbus NetworkManager D-Bus client with checkpoint keep-or-revert" => Some("Нативний D-Bus-клієнт NetworkManager на zbus із точками відновлення (зберегти або повернути)"),
+        "Zero-flicker 200% HiDPI MIT-SHM rendering" => Some("Відтворення MIT-SHM без мерехтіння у 200% HiDPI"),
+        "Interface-bound read-only network troubleshooter" => Some("Засіб діагностики мережі лише для читання з прив'язкою до інтерфейсу"),
+        "Import VPN configuration" => Some("Імпортувати конфігурацію VPN"),
+        "No network connection is in use to check." => Some("Немає активного мережевого підключення для перевірки."),
+        "Properties copied to clipboard." => Some("Властивості скопійовано до буфера обміну."),
+        "Details copied." => Some("Відомості скопійовано."),
+        "Hardware properties copied." => Some("Властивості обладнання скопійовано."),
+        "Turn Wi-Fi off?" => Some("Вимкнути Wi-Fi?"),
+        "No Wi-Fi adapter found." => Some("Адаптер Wi-Fi не знайдено."),
+        "This deletes the saved Wi-Fi profile and its password from this computer." => Some("Це видалить збережений профіль Wi-Fi та його пароль із цього комп'ютера."),
+        "Turn on airplane mode?" => Some("Увімкнути режим «У літаку»?"),
+        "Turn off Wi-Fi?" => Some("Вимкнути Wi-Fi?"),
+        "Turn off mobile broadband?" => Some("Вимкнути мобільний широкосмуговий зв'язок?"),
+        "Turn on mobile hotspot?" => Some("Увімкнути мобільний хот-спот?"),
+        "Remove VPN connection?" => Some("Вилучити VPN-підключення?"),
+        "This deletes the saved VPN connection profile." => Some("Це видалить збережений профіль VPN-підключення."),
+        "Turn on VPN Kill Switch?" => Some("Увімкнути VPN Kill Switch?"),
+        "While the Kill Switch is active, all outgoing Internet traffic outside the VPN tunnel is blocked by NFUA Firewall." => Some("Поки Kill Switch активний, увесь вихідний інтернет-трафік поза тунелем VPN блокується брандмауером NFUA Firewall."),
+        "VPN Kill Switch enabled." => Some("VPN Kill Switch увімкнено."),
+        "VPN Kill Switch disabled." => Some("VPN Kill Switch вимкнено."),
+        "Use this proxy?" => Some("Використовувати цей проксі?"),
+        "A wrong proxy stops web pages and downloads from working until it is fixed here. The previous settings are saved and can be restored." => Some("Неправильний проксі заблокує вебсторінки та завантаження, доки ви не виправите це тут. Попередні параметри збережено та можна відновити."),
+        "Saved. Sign out and in again so every program uses it." => Some("Збережено. Вийдіть і знову ввійдіть у систему, щоб усі програми використовували нові параметри."),
+        "The previous proxy settings are back." => Some("Попередні параметри проксі відновлено."),
+        "The interface metric must be 0 to 4294967295 (or blank for automatic)." => Some("Метрика інтерфейсу має бути від 0 до 4294967295 (або порожньою для автовибору)."),
+        "The MTU is 68 to 65535 bytes (blank = automatic)." => Some("MTU має бути від 68 до 65535 байтів (порожньо = автоматично)."),
+        "This can cut the network connection" => Some("Це може розірвати мережеве підключення"),
+        "Change the connection in use?" => Some("Змінити активне підключення?"),
+        "Failed to read profile from NetworkManager." => Some("Не вдалося прочитати профіль із NetworkManager."),
+        // regdomain constants
+        regdomain::WORLD_WHY => Some("Правила Wi-Fi (дозволені канали та максимальна потужність сигналу) різняться залежно від країни. Доки країну не визначено, Linux застосовує глобальні правила «00»: лише те, що дозволено всюди, тому частина каналів недоступна, мережі 5 ГГц знаходяться повільніше, а сигнал слабший. Багато адаптерів отримують код країни від роутера після підключення."),
+        regdomain::CHANGE_NEEDS_HELPER => Some("Для зміни країни потрібен помічник налаштування обладнання (установник NFUA OS встановлює його на комп'ютери з Wi-Fi). NFUA OS задає країну за вашим регіоном і часовим поясом під час встановлення."),
+        regdomain::CHANGE_HOW => Some("Виберіть країну, правила Wi-Fi якої слід застосовувати. Потрібен пароль адміністратора."),
+        "Country code must be two uppercase ISO letters (e.g. US, DE, UA)." => Some("Код країни має складатися з двох великих літер ISO (наприклад, UA, US, DE)."),
+        // wifi.rs constants
+        wifi::POWERSAVE_WHY => Some("Енергозбереження дозволяє адаптеру Wi-Fi переходити в режим сну між пакетами, подовжуючи час роботи від батареї. Це може сповільнювати відгук (в іграх, дзвінках, віддаленому робочому столі), а на деяких адаптерах і роутерах — спричиняти обриви з'єднання. Вимкніть, якщо Wi-Fi підвисає або обривається; залиште ввімкненим для максимальної автономності."),
+        wifi::POWERSAVE_WHEN => Some("Набуде чинності під час наступного підключення цього комп'ютера до мережі."),
+        "Enter the network name (SSID)." => Some("Введіть ім'я мережі (SSID)."),
+        "A network name (SSID) is at most 32 bytes long." => Some("Ім'я мережі (SSID) не може перевищувати 32 байти."),
+        "The network security key is 8 to 63 characters long (or 64 hexadecimal digits)." => Some("Ключ безпеки мережі має містити від 8 до 63 символів (або 64 шістнадцяткові цифри)."),
+        "The network security key can only use plain letters, digits, spaces and punctuation." => Some("Ключ безпеки мережі може містити лише звичайні літери, цифри, пробіли та розділові знаки."),
+        "Enter the network security key." => Some("Введіть ключ безпеки мережі."),
+        "The network security key is too long." => Some("Ключ безпеки мережі занадто довгий."),
+        "A WEP key is 5 or 13 characters, or 10 or 26 hexadecimal digits." => Some("Ключ WEP має містити 5 або 13 символів чи 10 або 26 шістнадцяткових цифр."),
+        "Enterprise Wi-Fi (802.1X sign-in) is not supported here yet." => Some("Корпоративний Wi-Fi (вхід 802.1X) тут поки не підтримується."),
+        "Enter a 2.4 GHz or 5 GHz hotspot band." => Some("Виберіть діапазон хот-спота 2.4 ГГц або 5 ГГц."),
+        // gate.rs constants
+        gate::AUTOMATION_GATE => Some("Запущено з сеансу автоматизації: Параметри мережі працюють лише у режимі перегляду. Щоб внести зміни, відкрийте Параметри мережі з меню «Пуск», панелі завдань або вікна «Виконати»."),
+        gate::HARNESS_GATE => Some("у тестовому середовищі можна змінювати лише імітацію NetworkManager"),
+        gate::READONLY_GATE => Some("режим лише для читання ($NFUA_NETWORK_READONLY): зміни не вносяться"),
+        // hotspot_state why strings
+        "NetworkManager is not running." => Some("NetworkManager не запущено."),
+        "This computer has no Wi-Fi adapter." => Some("На цьому комп'ютері немає адаптера Wi-Fi."),
+        "This Wi-Fi adapter does not support access point (hotspot) mode." => Some("Цей адаптер Wi-Fi не підтримує режим точки доступу (хот-спота)."),
+        "The Wi-Fi radio is turned off by a switch or key." => Some("Радіомодуль Wi-Fi вимкнено апаратним перемикачем або клавішею."),
+        "Turn Wi-Fi on to use the mobile hotspot." => Some("Увімкніть Wi-Fi, щоб скористатися мобільним хот-спотом."),
+        // actions / rollback strings
+        "no permission for an automatic rollback (password not given)" => Some("немає дозволу на автоматичний відкат (пароль не введено)"),
+        "this NetworkManager has no rollback points" => Some("у цьому NetworkManager немає точок відновлення"),
+        "None of the deleted connections store a password or key." => Some("Жодне з видалених підключень не зберігає пароль або ключ."),
+        "Wi-Fi and mobile broadband are turned on (airplane mode off)" => Some("Wi-Fi та мобільний широкосмуговий зв'язок буде ввімкнено (режим «У літаку» вимкнено)"),
+        "every soft kernel radio block (rfkill) is cleared; the shell's airplane snapshot is dropped" => Some("усі програмні блокування радіомодулів ядра (rfkill) буде знято; збережений стан оболонки видалено"),
+        "every adapter connects automatically again (Disable is undone)" => Some("усі адаптери знову підключатимуться автоматично (вимкнення скасовано)"),
+        "the proxy is turned off" => Some("проксі буде вимкнено"),
+        // proxy errors
+        "Enter the proxy server's address." => Some("Введіть адресу проксі-сервера."),
+        "The port is a number from 1 to 65535." => Some("Порт має бути числом від 1 до 65535."),
+        "Enter the script address." => Some("Введіть адресу скрипта."),
+        // ipconf / adapter_properties / overview strings
+        "No network adapters." => Some("Немає мережевих адаптерів."),
+        "Another program or a configuration file controls it." => Some("Цим керує інша програма або файл конфігурації."),
+        "Turn Wi-Fi on (and airplane mode off)." => Some("Увімкніть Wi-Fi (і вимкніть режим «У літаку»)."),
+        "A switch or key on the computer turned the radio off." => Some("Апаратний перемикач або клавіша на комп'ютері вимкнули радіомодуль."),
+        "The network's address service (DHCP) did not answer: restart the router, or set a fixed address." => Some("Служба адрес мережі (DHCP) не відповідає: перезавантажте роутер або задайте фіксовану адресу."),
+        "Connect it from Network Connections." => Some("Підключіть його через «Мережеві підключення»."),
+        // reset dialog note & Advanced IP label
+        "The connection drops for a moment. Every connection is saved first, without its password. For 60 seconds you can keep the result or go back: then everything comes back as it was, passwords included (held in memory for that minute only, never written to disk). Later the saved copy can be restored from here, without passwords." => Some("З'єднання ненадовго перерветься. Усі підключення спершу зберігаються без паролів. Протягом 60 секунд ви можете залишити зміни або скасувати їх — тоді все повернеться, включно з паролями (вони зберігаються лише в пам'яті на цю хвилину й не записуються на диск). Згодом збережену копію можна відновити звідси без паролів."),
+        "DNS search domains & interface metric" => Some("Пошукові домени DNS та метрика інтерфейсу"),
+        "The interface route metric must be 0 to 4294967295 (or blank for automatic)." => Some("Метрика маршруту інтерфейсу має бути від 0 до 4294967295 (або порожньою для автовибору)."),
+        // USB Tethering (iPhone & Android)
+        "iPhone USB Tethering" => Some("iPhone USB-модем"),
+        "Android USB Tethering" => Some("Android USB-модем"),
+        "Cellular · Metered" => Some("Мобільна мережа · Лімітоване"),
+        "USB Tethering (iPhone & Android)" => Some("USB-модем (iPhone та Android)"),
+        "USB Tethering" => Some("USB-модем"),
+        "USB Detected" => Some("Виявлено USB"),
+        "iPhone USB Tethering — Connected" => Some("iPhone USB-модем — Підключено"),
+        "Android USB Tethering — Connected" => Some("Android USB-модем — Підключено"),
+        "iPhone USB Tethering — Disconnected" => Some("iPhone USB-модем — Відключено"),
+        "Android USB Tethering — Disconnected" => Some("Android USB-модем — Відключено"),
+        "iPhone USB Tethering — Connecting…" => Some("iPhone USB-модем — Підключення…"),
+        "Android USB Tethering — Connecting…" => Some("Android USB-модем — Підключення…"),
+        "Using phone cellular data (takes priority over Wi-Fi)" => Some("Використовується мобільний інтернет телефона (має пріоритет над Wi-Fi)"),
+        "Ready to share your phone's cellular connection over USB." => Some("Готово до використання мобільного інтернету телефона через USB."),
+        "Turn on Personal Hotspot on your iPhone to connect." => Some("Увімкніть «Власний хот-спот» на iPhone для підключення."),
+        "iPhone plugged in via USB — tap Trust on your iPhone and turn on Personal Hotspot." => Some("iPhone підключено через USB — натисніть «Довіряти» на iPhone та увімкніть «Власний хот-спот»."),
+        "Trust iPhone" => Some("Довіряти iPhone"),
+        "libimobiledevice-utils (idevicepair) is not installed. Install it to pair an iPhone over USB." => Some("Пакет libimobiledevice-utils (idevicepair) не встановлено. Встановіть його для сполучення з iPhone через USB."),
+        "iPhone paired. Turn on Personal Hotspot to connect." => Some("iPhone сполучено. Увімкніть «Власний хот-спот» для підключення."),
+        "iPhone pairing failed. Unlock your iPhone, tap Trust, and try again." => Some("Не вдалося сполучити iPhone. Розблокуйте iPhone, натисніть «Довіряти» та спробуйте ще раз."),
+            _ => None,
+        };
+        if let Some(t) = exact {
+            return Cow::Borrowed(t);
+        }
+    }
+
+    // Dynamic prefix/suffix template translations (work in ALL 13+ NFUA OS languages)
+    if let Some(rest) = s.strip_prefix("Problem found: ") {
+        return Cow::Owned(
+            tr_tpl("Problem found: {0}", "Виявлено проблему: {0}")
+                .replace("{0}", &tr_text(rest)),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Something to look at: ") {
+        return Cow::Owned(
+            tr_tpl("Something to look at: {0}", "Варто перевірити: {0}")
+                .replace("{0}", &tr_text(rest)),
+        );
+    }
+    if let Some(ip) = s.strip_prefix("Copied ") {
+        if let Some(name) = ip.strip_prefix("password for \"") {
+            let clean = name.strip_suffix("\".").unwrap_or(name);
+            return Cow::Owned(
+                tr_tpl("Copied password for \"{0}\".", "Скопійовано пароль для «{0}».")
+                    .replace("{0}", clean),
+            );
+        }
+        return Cow::Owned(tr_tpl("Copied {0}", "Скопійовано {0}").replace("{0}", ip));
+    }
+    if let Some(rest) = s.strip_prefix("Connecting to hidden network ") {
+        let name = rest.strip_suffix('…').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("Connecting to hidden network {0}…", "Підключення до прихованої мережі {0}…")
+                .replace("{0}", name),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Connecting to ") {
+        let name = rest.strip_suffix('…').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("Connecting to {0}…", "Підключення до {0}…").replace("{0}", name),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Disable ") {
+        let name = rest.strip_suffix('?').unwrap_or(rest);
+        return Cow::Owned(tr_tpl("Disable {0}?", "Вимкнути {0}?").replace("{0}", name));
+    }
+    if let Some(rest) = s.strip_prefix("Forget \"") {
+        let name = rest.strip_suffix("\"?").unwrap_or(rest);
+        return Cow::Owned(tr_tpl("Forget \"{0}\"?", "Забути «{0}»?").replace("{0}", name));
+    }
+    if let Some(rest) = s.strip_prefix("Hotspot \"") {
+        if let Some(name) = rest.strip_suffix("\" saved.") {
+            return Cow::Owned(
+                tr_tpl("Hotspot \"{0}\" saved.", "Хот-спот «{0}» збережено.")
+                    .replace("{0}", name),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("DNS leak protection ") {
+        let st = rest.strip_suffix('.').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("DNS leak protection {0}.", "Захист від витоку DNS {0}.")
+                .replace("{0}", &tr_text(st)),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Local network access ") {
+        let st = rest.strip_suffix('.').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("Local network access {0}.", "Доступ до локальної мережі {0}.")
+                .replace("{0}", &tr_text(st)),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Imported VPN profile from ") {
+        let p = rest.strip_suffix('.').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("Imported VPN profile from {0}.", "Імпортовано VPN-профіль із {0}.")
+                .replace("{0}", p),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Wi-Fi country set to ") {
+        let inner = rest.strip_suffix('.').unwrap_or(rest);
+        return Cow::Owned(
+            tr_tpl("Wi-Fi country set to {0}.", "Країну Wi-Fi встановлено: {0}.")
+                .replace("{0}", inner),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("The file ") {
+        if let Some(f) = rest.strip_suffix(" was not found.") {
+            return Cow::Owned(
+                tr_tpl("The file {0} was not found.", "Файл {0} не знайдено.").replace("{0}", f),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Could not run nmcli: ") {
+        return Cow::Owned(
+            tr_tpl("Could not run nmcli: {0}", "Не вдалося запустити nmcli: {0}")
+                .replace("{0}", rest),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Could not run idevicepair: ") {
+        return Cow::Owned(
+            tr_tpl(
+                "Could not run idevicepair: {0}",
+                "Не вдалося запустити idevicepair: {0}",
+            )
+            .replace("{0}", rest),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Disconnected ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Disconnected {0}.", "Відключено {0}.").replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Failed to disconnect ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Failed to disconnect {0}.", "Не вдалося відключити {0}.")
+                    .replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Failed to connect ") {
+        if let Some(iface) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("Failed to connect {0}.", "Не вдалося підключити {0}.")
+                    .replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("every saved connection is deleted (") {
+        if let Some(n) = rest.strip_suffix("), Wi-Fi keys included") {
+            return Cow::Owned(
+                tr_tpl(
+                    "every saved connection is deleted ({0}), Wi-Fi keys included",
+                    "усі збережені підключення ({0}) буде видалено разом із ключами Wi-Fi",
+                )
+                .replace("{0}", n),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("each Ethernet adapter gets a fresh automatic (DHCP) connection (") {
+        if let Some(n) = rest.strip_suffix(')') {
+            return Cow::Owned(
+                tr_tpl(
+                    "each Ethernet adapter gets a fresh automatic (DHCP) connection ({0})",
+                    "кожен адаптер Ethernet отримає нове автоматичне підключення (DHCP) ({0})",
+                )
+                .replace("{0}", n),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Passwords will be asked again for: ") {
+        if let Some(shown) = rest.strip_suffix(". Passwords and keys are never kept in the saved copy, so a later restore brings these connections back without them as well.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "Passwords will be asked again for: {0}. Passwords and keys are never kept in the saved copy, so a later restore brings these connections back without them as well.",
+                    "Паролі буде запитано повторно для: {0}. Паролі та ключі ніколи не зберігаються в резервній копії, тож після відновлення ці підключення також будуть без них.",
+                )
+                .replace("{0}", shown),
+            );
+        }
+    }
+    // actions::confirm_tier templates
+    if let Some(rest) = s.strip_prefix("Airplane mode turns off ") {
+        if let Some((kind, tail)) = rest.split_once(", which carries this computer's connection \"") {
+            if let Some(conn) = tail.strip_suffix("\": it goes offline until airplane mode is turned off.") {
+                return Cow::Owned(
+                    tr_tpl(
+                        "Airplane mode turns off {0}, which carries this computer's connection \"{1}\": it goes offline until airplane mode is turned off.",
+                        "Режим «У літаку» вимкне {0}, через який працює підключення «{1}»: комп'ютер буде поза мережею, доки режим «У літаку» увімкнено.",
+                    )
+                    .replace("{0}", &tr_text(kind))
+                    .replace("{1}", conn),
+                );
+            }
+        }
+    }
+    if let Some((kind, tail)) = s.split_once(" carries this computer's connection \"") {
+        if let Some(conn) = tail.strip_suffix("\": it goes offline until it is turned on again.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "{0} carries this computer's connection \"{1}\": it goes offline until it is turned on again.",
+                    "{0} забезпечує підключення «{1}»: зв'язок зникне, доки пристрій не ввімкнуть знову.",
+                )
+                .replace("{0}", &tr_text(kind))
+                .replace("{1}", conn),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(name) = rest.strip_suffix("\" carries this computer's network connection. Disabling it cuts this computer off the network until it is enabled again. You get 30 seconds to keep this change.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "\"{0}\" carries this computer's network connection. Disabling it cuts this computer off the network until it is enabled again. You get 30 seconds to keep this change.",
+                    "«{0}» забезпечує мережеве підключення цього комп'ютера. Вимкнення від'єднає комп'ютер від мережі, доки адаптер не ввімкнуть знову. У вас буде 30 секунд на підтвердження.",
+                )
+                .replace("{0}", name),
+            );
+        }
+        if let Some(name) = rest.strip_suffix("\" is connected. Disabling it drops that connection.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "\"{0}\" is connected. Disabling it drops that connection.",
+                    "«{0}» зараз підключено. Вимкнення розірве це з'єднання.",
+                )
+                .replace("{0}", name),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("This Wi-Fi adapter carries the connection \"") {
+        if let Some(name) = rest.strip_suffix("\". Starting a hotspot disconnects it. You get 30 seconds to keep the hotspot.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "This Wi-Fi adapter carries the connection \"{0}\". Starting a hotspot disconnects it. You get 30 seconds to keep the hotspot.",
+                    "Цей адаптер Wi-Fi забезпечує підключення «{0}». Запуск хот-спота розірве його. У вас буде 30 секунд на підтвердження.",
+                )
+                .replace("{0}", name),
+            );
+        }
+    }
+    // ipconf warnings/confirmations
+    if let Some(rest) = s.strip_prefix("The connection \"") {
+        if let Some((name, tail)) = rest.split_once("\" is in use") {
+            if tail.contains("Wrong settings cut this computer off") {
+                if tail.contains("Internet traffic") {
+                    return Cow::Owned(
+                        tr_tpl(
+                            "The connection \"{0}\" is in use and carries this computer's Internet traffic. Wrong settings cut this computer off the network: other computers, shared folders, and the Internet stop answering until the settings come back. You get 30 seconds to keep the change; otherwise the previous settings come back.",
+                            "Підключення «{0}» зараз використовується і передає інтернет-трафік цього комп'ютера. Помилкові параметри відріжуть комп'ютер від мережі: інші комп'ютери, спільні папки та інтернет перестануть відповідати до повернення параметрів. У вас буде 30 секунд, щоб підтвердити зміни; інакше повернуться попередні.",
+                        )
+                        .replace("{0}", name),
+                    );
+                }
+                return Cow::Owned(
+                    tr_tpl(
+                        "The connection \"{0}\" is in use. Wrong settings cut this computer off the network: other computers, shared folders, and the Internet stop answering until the settings come back. You get 30 seconds to keep the change; otherwise the previous settings come back.",
+                        "Підключення «{0}» зараз використовується. Помилкові параметри відріжуть комп'ютер від мережі: інші комп'ютери, спільні папки та інтернет перестануть відповідати до повернення параметрів. У вас буде 30 секунд, щоб підтвердити зміни; інакше повернуться попередні.",
+                    )
+                    .replace("{0}", name),
+                );
+            }
+            if tail.contains("Wrong DNS servers stop names") {
+                return Cow::Owned(
+                    tr_tpl(
+                        "The connection \"{0}\" is in use. Wrong DNS servers stop names (web pages, devices by name) from resolving, though IP addresses still work. You get 30 seconds to keep the new settings.",
+                        "Підключення «{0}» зараз використовується. Помилкові DNS-сервери зупинять розв'язання імен (вебсторінки, пристрої за назвою), хоча IP-адреси працюватимуть. У вас буде 30 секунд на підтвердження нових параметрів.",
+                    )
+                    .replace("{0}", name),
+                );
+            }
+        }
+    }
+    // ipconf validation messages
+    if let Some(what) = s.strip_prefix("Enter the ") {
+        let clean = what.strip_suffix('.').unwrap_or(what);
+        return match clean {
+            "IP address" => Cow::Borrowed(tr_tpl("Enter the IP address.", "Введіть IP-адресу.")),
+            "IPv6 address" => Cow::Borrowed(tr_tpl("Enter the IPv6 address.", "Введіть IPv6-адресу.")),
+            "subnet mask" => Cow::Borrowed(tr_tpl("Enter the subnet mask.", "Введіть маску підмережі.")),
+            "prefix length" => Cow::Borrowed(tr_tpl("Enter the prefix length.", "Введіть довжину префікса.")),
+            "default gateway" => Cow::Borrowed(tr_tpl("Enter the default gateway.", "Введіть типовий шлюз.")),
+            "DNS server" => Cow::Borrowed(tr_tpl("Enter the DNS server.", "Введіть DNS-сервер.")),
+            _ => Cow::Owned(tr_tpl("Enter the {0}.", "Введіть {0}.").replace("{0}", &tr_text(clean))),
+        };
+    }
+    if let Some(addr) = s.strip_suffix(" is not a subnet mask.") {
+        return Cow::Owned(
+            tr_tpl("{0} is not a subnet mask.", "{0} не є маскою підмережі.").replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is not a valid subnet mask: its ones must come first.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid subnet mask: its ones must come first.",
+                "{0} не є коректною маскою підмережі: одиниці мають іти на початку.",
+            )
+            .replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is not a valid IPv4 address.") {
+        return Cow::Owned(
+            tr_tpl("{0} is not a valid IPv4 address.", "{0} не є коректною IPv4-адресою.")
+                .replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is not a valid IPv6 address.") {
+        return Cow::Owned(
+            tr_tpl("{0} is not a valid IPv6 address.", "{0} не є коректною IPv6-адресою.")
+                .replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is the computer's own loopback address.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is the computer's own loopback address.",
+                "{0} — власна петльова адреса (loopback) цього комп'ютера.",
+            )
+            .replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is a reserved address.") {
+        return Cow::Owned(
+            tr_tpl("{0} is a reserved address.", "{0} є зарезервованою адресою.")
+                .replace("{0}", addr),
+        );
+    }
+    if let Some(addr) = s.strip_suffix(" is in the list twice.") {
+        return Cow::Owned(
+            tr_tpl("{0} is in the list twice.", "{0} вказано у списку двічі.").replace("{0}", addr),
+        );
+    }
+    if let Some((addr, what)) = s.split_once(" cannot be used as an ") {
+        let w = what.strip_suffix('.').unwrap_or(what);
+        return Cow::Owned(
+            tr_tpl(
+                "{0} cannot be used as an {1}.",
+                "{0} не можна використовувати як {1}.",
+            )
+            .replace("{0}", addr)
+            .replace("{1}", &tr_text(w)),
+        );
+    }
+    if let Some((addr, what)) = s.split_once(" is a multicast address and cannot be used as an ") {
+        let w = what.strip_suffix('.').unwrap_or(what);
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is a multicast address and cannot be used as an {1}.",
+                "{0} є адресою групової розсилки (multicast) і не може використовуватися як {1}.",
+            )
+            .replace("{0}", addr)
+            .replace("{1}", &tr_text(w)),
+        );
+    }
+    if let Some(v4) = s.strip_suffix(" is an automatic private address (169.254.x.x); a fixed address should come from your network's range.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is an automatic private address (169.254.x.x); a fixed address should come from your network's range.",
+                "{0} є автоматичною приватною адресою (169.254.x.x); фіксована адреса має бути з діапазону вашої мережі.",
+            )
+            .replace("{0}", v4),
+        );
+    }
+    if let Some((v4, tail)) = s.split_once(" is ") {
+        if tail.ends_with(" for this subnet mask; choose another address.") {
+            let which = tail.strip_suffix(" for this subnet mask; choose another address.").unwrap_or(tail);
+            return match which {
+                "the network address" => Cow::Owned(
+                    tr_tpl(
+                        "{0} is the network address for this subnet mask; choose another address.",
+                        "{0} є адресою мережі для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4),
+                ),
+                "the broadcast address" => Cow::Owned(
+                    tr_tpl(
+                        "{0} is the broadcast address for this subnet mask; choose another address.",
+                        "{0} є широкомовною адресою для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4),
+                ),
+                _ => Cow::Owned(
+                    tr_tpl(
+                        "{0} is {1} for this subnet mask; choose another address.",
+                        "{0} є {1} для цієї маски підмережі; виберіть іншу адресу.",
+                    )
+                    .replace("{0}", v4)
+                    .replace("{1}", &tr_text(which)),
+                ),
+            };
+        }
+    }
+    if let Some(rest) = s.strip_prefix("The default gateway ") {
+        if let Some(g) = rest.strip_suffix(" is not in the same network as the address. The connection may not reach other networks.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "The default gateway {0} is not in the same network as the address. The connection may not reach other networks.",
+                    "Типовий шлюз {0} не в тій самій мережі, що й адреса. Підключення може не мати доступу до інших мереж.",
+                )
+                .replace("{0}", g),
+            );
+        }
+        if let Some(gw) = rest.strip_suffix(" answers.") {
+            return Cow::Owned(
+                tr_tpl("The default gateway {0} answers.", "Типовий шлюз {0} відповідає.")
+                    .replace("{0}", gw),
+            );
+        }
+        if let Some(gw) = rest.strip_suffix(" does not answer.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "The default gateway {0} does not answer.",
+                    "Типовий шлюз {0} не відповідає.",
+                )
+                .replace("{0}", gw),
+            );
+        }
+    }
+    if let Some(d) = s.strip_suffix(" is not a valid DNS suffix (letters, digits, hyphens and dots).") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid DNS suffix (letters, digits, hyphens and dots).",
+                "{0} не є коректним DNS-суфіксом (дозволені літери, цифри, дефіси та крапки).",
+            )
+            .replace("{0}", d),
+        );
+    }
+    if let Some(d) = s.strip_suffix(" is not a valid IPv4 route destination.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid IPv4 route destination.",
+                "{0} не є коректним IPv4-призначенням маршруту.",
+            )
+            .replace("{0}", d),
+        );
+    }
+    if let Some(d) = s.strip_suffix(" is not a valid IPv6 route destination.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid IPv6 route destination.",
+                "{0} не є коректним IPv6-призначенням маршруту.",
+            )
+            .replace("{0}", d),
+        );
+    }
+    if let Some(max_p) = s.strip_prefix("Route prefix must be 0 to ") {
+        return Cow::Owned(
+            tr_tpl(
+                "Route prefix must be 0 to {0}",
+                "Префікс маршруту має бути від 0 до {0}",
+            )
+            .replace("{0}", max_p),
+        );
+    }
+    if let Some(tok) = s.strip_prefix("Unexpected route token ") {
+        return Cow::Owned(
+            tr_tpl("Unexpected route token {0}", "Неочікуваний маркер маршруту {0}")
+                .replace("{0}", tok),
+        );
+    }
+    if let Some(h) = s.strip_suffix(" is not a valid server name or IP address (no http:// in front).") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not a valid server name or IP address (no http:// in front).",
+                "{0} не є коректною назвою сервера або IP-адресою (без http:// спереду).",
+            )
+            .replace("{0}", h),
+        );
+    }
+    if let Some(b) = s.strip_suffix(" is not an address, a name or a pattern like *.example.com.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not an address, a name or a pattern like *.example.com.",
+                "{0} не є адресою, ім'ям або шаблоном на кшталт *.example.com.",
+            )
+            .replace("{0}", b),
+        );
+    }
+    // diagnose.rs dynamic messages
+    if let Some(iface) = s.strip_suffix(" is not managed by NetworkManager.") {
+        return Cow::Owned(
+            tr_tpl(
+                "{0} is not managed by NetworkManager.",
+                "{0} не керується NetworkManager.",
+            )
+            .replace("{0}", iface),
+        );
+    }
+    if let Some(iface) = s.strip_suffix(" is disabled.") {
+        return Cow::Owned(
+            tr_tpl("{0} is disabled.", "{0} вимкнено.").replace("{0}", iface),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("The driver's firmware for ") {
+        if let Some(iface) = rest.strip_suffix(" is missing.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "The driver's firmware for {0} is missing.",
+                    "Мікропрограма драйвера для {0} відсутня.",
+                )
+                .replace("{0}", iface),
+            );
+        }
+    }
+    if let Some(desc) = s.strip_suffix(" is present and enabled.") {
+        return Cow::Owned(
+            tr_tpl("{0} is present and enabled.", "{0} присутній та увімкнений.")
+                .replace("{0}", desc),
+        );
+    }
+    if let Some(iface) = s.strip_prefix("No network cable is connected to ") {
+        let c = iface.strip_suffix('.').unwrap_or(iface);
+        return Cow::Owned(
+            tr_tpl(
+                "No network cable is connected to {0}.",
+                "Мережевий кабель не підключено до {0}.",
+            )
+            .replace("{0}", c),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("The cable is connected") {
+        let inner = rest.strip_suffix('.').unwrap_or(rest);
+        if inner.is_empty() {
+            return Cow::Borrowed(tr_tpl("The cable is connected.", "Кабель підключено."));
+        }
+        return Cow::Owned(
+            tr_tpl("The cable is connected{0}.", "Кабель підключено{0}.")
+                .replace("{0}", &tr_speed(inner)),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Not connected to a Wi-Fi network") {
+        let inner = rest.strip_suffix('.').unwrap_or(rest);
+        if let Some(r) = inner.strip_prefix(": ") {
+            return Cow::Owned(
+                tr_tpl(
+                    "Not connected to a Wi-Fi network: {0}.",
+                    "Не підключено до мережі Wi-Fi: {0}.",
+                )
+                .replace("{0}", &tr_reason(r)),
+            );
+        }
+        return Cow::Borrowed(tr_tpl(
+            "Not connected to a Wi-Fi network.",
+            "Не підключено до мережі Wi-Fi.",
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Connected to \"") {
+        if let Some(name) = rest.strip_suffix("\".") {
+            return Cow::Owned(
+                tr_tpl("Connected to \"{0}\".", "Підключено до «{0}».").replace("{0}", name),
+            );
+        }
+    }
+    if let Some(name) = s.strip_suffix(" is still connecting.") {
+        return Cow::Owned(
+            tr_tpl("{0} is still connecting.", "{0} досі підключається.").replace("{0}", name),
+        );
+    }
+    if let Some((iface, tail)) = s.split_once(" is not connected") {
+        let inner = tail.strip_suffix('.').unwrap_or(tail);
+        if let Some(r) = inner.strip_prefix(": ") {
+            return Cow::Owned(
+                tr_tpl("{0} is not connected: {1}.", "{0} не підключено: {1}.")
+                    .replace("{0}", iface)
+                    .replace("{1}", &tr_reason(r)),
+            );
+        }
+        return Cow::Owned(
+            tr_tpl("{0} is not connected.", "{0} не підключено.").replace("{0}", iface),
+        );
+    }
+    if let Some(iface) = s.strip_suffix(" has no IP address.") {
+        return Cow::Owned(
+            tr_tpl("{0} has no IP address.", "{0} не має IP-адреси.").replace("{0}", iface),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Only an automatic private address (") {
+        if let Some(ip) = rest.strip_suffix("): no answer from the network's address service.") {
+            return Cow::Owned(
+                tr_tpl(
+                    "Only an automatic private address ({0}): no answer from the network's address service.",
+                    "Лише автоматична приватна адреса ({0}): немає відповіді від служби адрес мережі.",
+                )
+                .replace("{0}", ip),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("IP address ") {
+        if let Some(ips) = rest.strip_suffix('.') {
+            return Cow::Owned(
+                tr_tpl("IP address {0}.", "IP-адреса: {0}.").replace("{0}", ips),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("DNS server ") {
+        if let Some(sv) = rest.strip_suffix(" answers.") {
+            return Cow::Owned(
+                tr_tpl("DNS server {0} answers.", "DNS-сервер {0} відповідає.").replace("{0}", sv),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("No DNS server answers (") {
+        if let Some(sv) = rest.strip_suffix(").") {
+            return Cow::Owned(
+                tr_tpl(
+                    "No DNS server answers ({0}).",
+                    "Жоден DNS-сервер не відповідає ({0}).",
+                )
+                .replace("{0}", sv),
+            );
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Data too long for QR code (") {
+        if let Some(n) = rest.strip_suffix(" bytes)") {
+            return Cow::Owned(
+                tr_tpl(
+                    "Data too long for QR code ({0} bytes)",
+                    "Дані занадто великі для QR-коду ({0} Б)",
+                )
+                .replace("{0}", n),
+            );
+        }
+    }
+    // Check Link Choice variants or other fallback
+    Cow::Borrowed(s)
+}
+
+fn tr_reason(r: &str) -> Cow<'_, str> {
+    let cat = i18n::tr_dyn(r);
+    if cat.as_ref() != r {
+        return cat;
+    }
+    if is_uk() {
+        let exact = match r {
+            "the settings could not be applied" => "не вдалося застосувати параметри",
+            "no IP address was offered" => "IP-адресу не надано",
+            "the IP address expired" => "термін дії IP-адреси минув",
+            "the network asked for a key that was not given or not accepted" => "мережа запитала ключ, який не вказано або не прийнято",
+            "the Wi-Fi network ended the connection" => "мережа Wi-Fi завершила підключення",
+            "the Wi-Fi settings were not accepted" => "параметри Wi-Fi не прийнято",
+            "the Wi-Fi connection failed" => "не вдалося підключитися до Wi-Fi",
+            "the Wi-Fi network did not answer in time" => "мережа Wi-Fi не відповіла вчасно",
+            "the address service could not start" => "не вдалося запустити службу адрес",
+            "the address service failed" => "збій служби адрес",
+            "the adapter's firmware is missing" => "відсутня мікропрограма адаптера",
+            "the adapter was removed" => "адаптер вилучено",
+            "the connection profile was removed" => "профіль підключення видалено",
+            "you disconnected it" => "ви відключили його",
+            "the cable was unplugged" => "кабель від'єднано",
+            "the network was not found" => "мережу не знайдено",
+            _ => "",
+        };
+        if !exact.is_empty() {
+            return Cow::Borrowed(exact);
+        }
+    }
+    tr_text(r)
+}
+
+fn tr_adapter_properties(raw: &str) -> String {
+    if is_en() {
+        return raw.to_string();
+    }
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(":  ") {
+            let tk = tr_text(k);
+            let tv = match k {
+                "Link speed (Receive/Transmit)" => {
+                    if v == "Not connected" {
+                        tr_text(v).into_owned()
+                    } else if let Some((a, b)) = v.split_once('/') {
+                        format!("{}/{}", tr_speed(a), tr_speed(b))
+                    } else {
+                        tr_speed(v)
+                    }
+                }
+                "Link speed" => tr_speed(v),
+                "Duplex" => tr_text(v).into_owned(),
+                _ => v.to_string(),
+            };
+            out.push(format!("{tk}:  {tv}"));
+        } else {
+            out.push(tr_text(line).into_owned());
+        }
+    }
+    out.join("\n")
+}
+
+fn tr_overview_text(raw: &str) -> String {
+    if is_en() {
+        return raw.to_string();
+    }
+    if raw == "No network adapters." {
+        return tr_text(raw).into_owned();
+    }
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(":  ") {
+            let tk = match k {
+                "Name" => Cow::Borrowed(i18n::tr("Name")),
+                "Kind" => Cow::Borrowed(i18n::tr("Kind")),
+                "State" => Cow::Borrowed(i18n::tr("Status")),
+                "Duration" => Cow::Borrowed(tr_tpl("Duration", "Тривалість")),
+                _ => tr_text(k),
+            };
+            let tv = match k {
+                "Kind" | "State" => tr_text(v).into_owned(),
+                "Duration" => tr_duration(v),
+                "Link speed (Receive/Transmit)" => {
+                    if v == "Not connected" {
+                        tr_text(v).into_owned()
+                    } else if let Some((a, b)) = v.split_once('/') {
+                        format!("{}/{}", tr_speed(a), tr_speed(b))
+                    } else {
+                        tr_speed(v)
+                    }
+                }
+                "Link speed" => tr_speed(v),
+                "Duplex" => tr_text(v).into_owned(),
+                _ => v.to_string(),
+            };
+            out.push(format!("{tk}:  {tv}"));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn tr_nav_label(key: &str, fallback: &'static str) -> &'static str {
+    match key {
+        "status" => i18n::tr("Status"),
+        "ethernet" => i18n::tr("Ethernet"),
+        "wifi" => i18n::tr("Wi-Fi"),
+        "airplane" => i18n::tr("Airplane mode"),
+        "hotspot" => i18n::tr("Mobile hotspot"),
+        "vpn" => i18n::tr("VPN"),
+        "proxy" => i18n::tr("Proxy"),
+        _ => i18n::tr(fallback),
+    }
+}
+
+fn tr_detail_key<'a>(k: &'a str) -> Cow<'a, str> {
+    if k.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let cat = i18n::tr_dyn(k);
+    if cat.as_ref() != k {
+        return cat;
+    }
+    Cow::Owned(tr_text(k).into_owned())
+}
+
+fn tr_detail_val<'a>(k: &str, v: &'a str) -> Cow<'a, str> {
+    match k {
+        "Description" | "DHCP enabled" => tr_text(v),
+        _ => Cow::Borrowed(v),
+    }
+}
+
+fn tr_prop_item(key: &str, en_label: &'static str, en_desc: &'static str) -> (&'static str, &'static str) {
+    let _ = key;
+    (i18n::tr(en_label), i18n::tr(en_desc))
+}
+
+#[allow(dead_code)]
+fn _keep_unused_warnings_away() {}
 
 pub fn render(
     surf: &mut ShmSurface,
@@ -112,13 +1304,12 @@ fn is_hovered_clipped(st: &UiState, rect: Rect, clip_top: i32, clip_bot: i32) ->
 fn draw_banner(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    x: i32,
-    y: i32,
-    w: i32,
+    rect: (i32, i32, i32),
     msg: &str,
     pal: &NetPalette,
     scale: f32,
 ) -> i32 {
+    let (x, y, w) = rect;
     if msg.is_empty() {
         return 0;
     }
@@ -149,12 +1340,14 @@ fn draw_banner(
 
 fn banner_message(st: &UiState) -> String {
     if !st.snap.running {
-        format!(
-            "NetworkManager is not running: nothing can be shown or changed. ({})",
-            st.snap.error.as_deref().unwrap_or("")
+        let err = st.snap.error.as_deref().unwrap_or("");
+        tr_tpl(
+            "NetworkManager is not running: nothing can be shown or changed. ({0})",
+            "NetworkManager не запущено: неможливо показати або змінити параметри. ({0})",
         )
+        .replace("{0}", err)
     } else if let Some(ref g) = st.gate {
-        g.clone()
+        tr_text(g).into_owned()
     } else {
         String::new()
     }
@@ -421,10 +1614,12 @@ fn draw_settings_row(
         let sep_pad = sc(16.0, scale);
         draw::fill_rect_clipped(
             surf,
-            card_x + sep_pad,
-            row_y + row_h - sc(1.0, scale).max(1),
-            card_w - 2 * sep_pad,
-            sc(1.0, scale).max(1),
+            Rect::new(
+                card_x + sep_pad,
+                row_y + row_h - sc(1.0, scale).max(1),
+                card_w - 2 * sep_pad,
+                sc(1.0, scale).max(1),
+            ),
             clip_top,
             clip_bot,
             pal.border,
@@ -450,7 +1645,20 @@ fn render_main(
     surf.clear(pal.page);
 
     // 1. Sleek Left Navigation Sidebar (#0c0e13 dark / #eff1f6 light)
-    let nav_w = sc(228.0, scale).min(w / 3);
+    // Expand dynamically if translated sidebar items need more width, capped cleanly
+    let header_txt = i18n::tr("Network & Internet");
+    let sub_txt = i18n::tr("Connections & adapters");
+    let head_lay = text.layout_line(header_txt, 15.2, scale, FontRole::UiBold);
+    let sub_lay = text.layout_line(sub_txt, 11.0, scale, FontRole::UiRegular);
+    let mut need_nav_w = sc(228.0, scale)
+        .max(head_lay.width_phys + sc(28.0, scale))
+        .max(sub_lay.width_phys + sc(28.0, scale));
+    for &(key, label, _) in K::NAV_PAGES {
+        let lbl = tr_nav_label(key, label);
+        let nw = text.layout_line(lbl, 12.4, scale, FontRole::UiBold).width_phys;
+        need_nav_w = need_nav_w.max(sc(49.0, scale) + nw + sc(18.0, scale));
+    }
+    let nav_w = need_nav_w.min((w * 2 / 5).max(sc(228.0, scale))).min(w / 2);
     let line_t = sc(1.0, scale).max(1);
     surf.fill_rect(0, 0, nav_w, h, pal.nav);
     surf.fill_rect(nav_w - line_t, 0, line_t, h, pal.border);
@@ -459,26 +1667,24 @@ fn render_main(
     let pad_x = sc(8.0, scale);
     let header_x = sc(16.0, scale);
     let head_y = sc(18.0, scale);
-    let head_lay = text.layout_line("Network & Internet", 15.2, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         header_x,
         head_y + head_lay.ascent_phys,
         nav_w - sc(12.0, scale),
-        "Network & Internet",
+        header_txt,
         15.2,
         scale,
         FontRole::UiBold,
         pal.text,
     );
     let sub_y = head_y + head_lay.line_height_phys + sc(1.0, scale);
-    let sub_lay = text.layout_line("Connections & adapters", 11.0, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         header_x,
         sub_y + sub_lay.ascent_phys,
         nav_w - sc(12.0, scale),
-        "Connections & adapters",
+        sub_txt,
         11.0,
         scale,
         FontRole::UiRegular,
@@ -495,6 +1701,7 @@ fn render_main(
     let mut ny = sub_y + sub_lay.line_height_phys + sc(16.0, scale);
 
     for &(key, label, slot) in K::NAV_PAGES {
+        let label = tr_nav_label(key, label);
         let r = Rect::new(pad_x, ny, row_w, row_h);
         let selected = key == page;
         let hovered = is_hovered(st, r);
@@ -578,7 +1785,7 @@ fn render_main(
         let ap_on = st.snap.running && actions::airplane_on(&st.snap);
         let (lbl, bg, bdr, fg, dot) = if !st.snap.running {
             (
-                "Service stopped",
+                i18n::tr("Service stopped"),
                 pal.red_bg,
                 pal.red_line,
                 ensure_visible_on_bg(pal.red, pal.red_bg, 4.5),
@@ -586,7 +1793,7 @@ fn render_main(
             )
         } else if primary.is_some() && st.snap.connectivity == K::CONN_FULL {
             (
-                "Internet",
+                i18n::tr("Internet"),
                 pal.green_bg,
                 pal.green_line,
                 ensure_visible_on_bg(pal.green, pal.green_bg, 4.5),
@@ -594,7 +1801,7 @@ fn render_main(
             )
         } else if primary.is_some() {
             (
-                "Limited",
+                i18n::tr("Limited"),
                 pal.yellow_bg,
                 pal.yellow_line,
                 ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
@@ -602,29 +1809,23 @@ fn render_main(
             )
         } else if ap_on {
             (
-                "Airplane mode",
+                i18n::tr("Airplane mode"),
                 pal.yellow_bg,
                 pal.yellow_line,
                 ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
                 pal.yellow,
             )
         } else {
-            ("Offline", pal.card2, pal.border, pal.text_dim, pal.text_dim)
+            (i18n::tr("Offline"), pal.card2, pal.border, pal.text_dim, pal.text_dim)
         };
         let pw = draw::measure_status_pill_w(text, lbl, true, scale).min(row_w - sc(8.0, scale));
         let ph = sc(24.0, scale);
         let pr = Rect::new(pad_x + sc(6.0, scale), foot_y + sc(11.0, scale), pw, ph);
         draw::draw_status_pill(surf, text, pr, lbl, bg, bdr, fg, Some(dot), scale, 0, h);
         let foot_sub = primary
-            .map(|d| {
-                if d.connection_id.is_empty() {
-                    d.iface.as_str()
-                } else {
-                    d.connection_id.as_str()
-                }
-            })
-            .unwrap_or("No active adapter");
-        let f_elided = text.elide_right(foot_sub, row_w - sc(16.0, scale), 10.8, scale, FontRole::UiRegular);
+            .map(|d| tr_text(&model::display_conn_name(d)).into_owned())
+            .unwrap_or_else(|| i18n::tr("No active adapter").to_string());
+        let f_elided = text.elide_right(&foot_sub, row_w - sc(16.0, scale), 10.8, scale, FontRole::UiRegular);
         let f_lay = text.layout_line(&f_elided, 10.8, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -643,7 +1844,7 @@ fn render_main(
     let page_x = nav_w;
     let page_w = (w - nav_w).max(1);
     let bmsg = banner_message(st);
-    let top_y = draw_banner(surf, text, page_x, 0, page_w, &bmsg, pal, scale);
+    let top_y = draw_banner(surf, text, (page_x, 0, page_w), &bmsg, pal, scale);
 
     let sb_w = sc(12.0, scale);
     let pad_content_x = sc(26.0, scale);
@@ -668,7 +1869,8 @@ fn render_main(
             clip_bot,
         ),
         "airplane" => render_page_airplane(
-            surf, text, st, pal, scale, content_x, y_start, content_w, clip_top, clip_bot,
+            surf, text, icons_cache, st, pal, scale, content_x, y_start, content_w, clip_top,
+            clip_bot,
         ),
         "hotspot" => render_page_hotspot(
             surf, text, st, pal, scale, content_x, y_start, content_w, clip_top, clip_bot,
@@ -712,7 +1914,8 @@ fn render_main(
 
     // Optional floating toast pill at bottom-right
     if !st.toast_msg.is_empty() {
-        let lay = text.layout_line(&st.toast_msg, 11.5, scale, FontRole::UiBold);
+        let toast_tr = tr_text(&st.toast_msg);
+        let lay = text.layout_line(&toast_tr, 11.5, scale, FontRole::UiBold);
         let tw = (lay.width_phys + sc(26.0, scale)).min(page_w - sc(32.0, scale));
         let th = sc(30.0, scale);
         let tx = w - tw - sc(18.0, scale);
@@ -731,18 +1934,408 @@ fn render_main(
             h,
             pal.accent,
         );
+        let t_elided = text.elide_right(&toast_tr, tw - sc(23.0, scale), 11.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             tx + sc(13.0, scale),
             ty + (th + lay.ascent_phys - lay.descent_phys) / 2,
             tx + tw - sc(10.0, scale),
-            &st.toast_msg,
+            &t_elided,
             11.5,
             scale,
             FontRole::UiBold,
             pal.text,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_usb_tethering_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons_cache: &mut NetIconCache,
+    st: &mut UiState,
+    pal: &NetPalette,
+    scale: f32,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    clip_top: i32,
+    clip_bot: i32,
+) -> i32 {
+    let tether_devs: Vec<model::Device> = model::usb_tether_devices(&st.snap)
+        .into_iter()
+        .cloned()
+        .collect();
+    let has_ipheth = tether_devs.iter().any(|d| {
+        d.usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == linkinfo::UsbTetherKind::IPhone)
+    });
+    let show_unpaired_iphone = st.snap.usb_iphone_present && !has_ipheth;
+    if tether_devs.is_empty() && !show_unpaired_iphone {
+        return y;
+    }
+
+    let sec_title = tr_text("USB Tethering (iPhone & Android)").into_owned();
+    y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &sec_title, scale, pal);
+
+    let pad = sc(16.0, scale);
+    let well_sz = sc(40.0, scale);
+    let well_gap = sc(14.0, scale);
+    let btn_h = sc(30.0, scale);
+    let pill_h = sc(22.0, scale);
+    let ro = st.gate.is_some();
+    let tx = x + pad + well_sz + well_gap;
+    let text_col_w = (x + w - pad - tx).max(120);
+
+    for d in &tether_devs {
+        let Some(ref ut) = d.usb_tether else {
+            continue;
+        };
+        let is_iphone = ut.kind == linkinfo::UsbTetherKind::IPhone;
+        let connected = d.state == K::ACTIVATED;
+        let connecting = K::is_activating(d.state);
+
+        let headline_en = match (is_iphone, connected, connecting) {
+            (true, true, _) => "iPhone USB Tethering — Connected",
+            (false, true, _) => "Android USB Tethering — Connected",
+            (true, false, true) => "iPhone USB Tethering — Connecting…",
+            (false, false, true) => "Android USB Tethering — Connecting…",
+            (true, false, false) => "iPhone USB Tethering — Disconnected",
+            (false, false, false) => "Android USB Tethering — Disconnected",
+        };
+        let headline = tr_text(headline_en).into_owned();
+
+        let pill_lbl = tr_text("Cellular · Metered").into_owned();
+        let pill_w = draw::measure_status_pill_w(text, &pill_lbl, false, scale)
+            .min((text_col_w / 2).max(sc(96.0, scale)));
+        let head_max_w = (text_col_w - pill_w - sc(10.0, scale)).max(80);
+        let head_h = draw::measure_wrapped_height(
+            text,
+            &headline,
+            head_max_w,
+            13.4,
+            scale,
+            FontRole::UiBold,
+        );
+
+        let mut meta_parts = vec![d.iface.clone()];
+        let ip = model::device_ip(d);
+        if !ip.is_empty() {
+            meta_parts.push(ip);
+        }
+        if !ut.product.is_empty() {
+            meta_parts.push(ut.product.clone());
+        }
+        let meta_txt = meta_parts.join("  ·  ");
+        let meta_h = draw::measure_wrapped_height(
+            text,
+            &meta_txt,
+            text_col_w,
+            11.4,
+            scale,
+            FontRole::UiRegular,
+        );
+
+        let desc_en = if connected {
+            "Using phone cellular data (takes priority over Wi-Fi)"
+        } else if is_iphone {
+            "Turn on Personal Hotspot on your iPhone to connect."
+        } else {
+            "Ready to share your phone's cellular connection over USB."
+        };
+        let desc = tr_text(desc_en).into_owned();
+        let desc_h = draw::measure_wrapped_height(
+            text,
+            &desc,
+            text_col_w,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+        );
+
+        let card_h = (pad
+            + head_h.max(pill_h)
+            + sc(4.0, scale)
+            + meta_h
+            + sc(5.0, scale)
+            + desc_h
+            + sc(10.0, scale)
+            + btn_h
+            + pad)
+            .max(pad * 2 + well_sz);
+
+        let card_r = Rect::new(x, y, w, card_h);
+        draw::draw_card_clipped(surf, card_r, clip_top, clip_bot, scale, &pal.tok);
+
+        // Icon well
+        let well_x = x + pad;
+        let well_y = y + pad;
+        let well_r = ModernTokens::radius_px(10, well_sz, well_sz, scale);
+        let well_bg = if connected { pal.green_bg } else { pal.card2 };
+        draw::fill_rounded_rect_clipped(
+            surf, well_x, well_y, well_sz, well_sz, well_r, clip_top, clip_bot, well_bg,
+        );
+        let ic_col = if connected {
+            ensure_visible_on_bg(pal.green, well_bg, 3.5)
+        } else {
+            pal.text_dim
+        };
+        let slot = icons::adapter_slot(d, None);
+        if let Some(pix) = icons_cache.get(slot, sc(22.0, scale) as u32, ic_col) {
+            draw::blit_icon_clipped(
+                surf,
+                well_x + (well_sz - pix.w as i32) / 2,
+                well_y + (well_sz - pix.h as i32) / 2,
+                clip_top,
+                clip_bot,
+                pix,
+            );
+        }
+
+        // Top-right "Cellular · Metered" pill
+        let pr = Rect::new(x + w - pad - pill_w, y + pad, pill_w, pill_h);
+        draw::draw_status_pill(
+            surf,
+            text,
+            pr,
+            &pill_lbl,
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            None,
+            scale,
+            clip_top,
+            clip_bot,
+        );
+
+        let mut cy = y + pad;
+        let after_head = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            head_max_w,
+            clip_top,
+            clip_bot,
+            &headline,
+            13.4,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        cy = after_head.max(y + pad + pill_h) + sc(4.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &meta_txt,
+            11.4,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(5.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &desc,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(10.0, scale);
+
+        let (btn_lbl, is_primary_btn, action) = if connected {
+            (
+                i18n::tr("Disconnect"),
+                false,
+                HitAction::UsbTetherDisconnect(d.iface.clone()),
+            )
+        } else {
+            (
+                i18n::tr("Connect"),
+                true,
+                HitAction::UsbTetherConnect(d.iface.clone()),
+            )
+        };
+        let btn_w = pill_btn_width(text, btn_lbl, 112.0, scale);
+        let btn_r = Rect::new(tx, cy, btn_w, btn_h);
+        draw::draw_button(
+            surf,
+            text,
+            btn_r,
+            btn_lbl,
+            !ro,
+            is_hovered_clipped(st, btn_r, clip_top, clip_bot),
+            is_primary_btn,
+            scale,
+            clip_top,
+            clip_bot,
+            pal,
+        );
+        if !ro {
+            push_hit_clipped(st, btn_r, clip_top, clip_bot, action, CursorKind::Pointer);
+        }
+
+        y += card_h + sc(12.0, scale);
+    }
+
+    if show_unpaired_iphone {
+        let headline = tr_text("iPhone USB Tethering").into_owned();
+        let pill_lbl = tr_text("USB Detected").into_owned();
+        let pill_w = draw::measure_status_pill_w(text, &pill_lbl, true, scale)
+            .min((text_col_w / 2).max(sc(96.0, scale)));
+        let head_max_w = (text_col_w - pill_w - sc(10.0, scale)).max(80);
+        let head_h = draw::measure_wrapped_height(
+            text,
+            &headline,
+            head_max_w,
+            13.4,
+            scale,
+            FontRole::UiBold,
+        );
+        let desc = tr_text(
+            "iPhone plugged in via USB — tap Trust on your iPhone and turn on Personal Hotspot.",
+        )
+        .into_owned();
+        let desc_h = draw::measure_wrapped_height(
+            text,
+            &desc,
+            text_col_w,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+        );
+        let card_h = (pad
+            + head_h.max(pill_h)
+            + sc(6.0, scale)
+            + desc_h
+            + sc(10.0, scale)
+            + btn_h
+            + pad)
+            .max(pad * 2 + well_sz);
+
+        let card_r = Rect::new(x, y, w, card_h);
+        draw::draw_card_clipped(surf, card_r, clip_top, clip_bot, scale, &pal.tok);
+
+        let well_x = x + pad;
+        let well_y = y + pad;
+        let well_r = ModernTokens::radius_px(10, well_sz, well_sz, scale);
+        draw::fill_rounded_rect_clipped(
+            surf,
+            well_x,
+            well_y,
+            well_sz,
+            well_sz,
+            well_r,
+            clip_top,
+            clip_bot,
+            pal.yellow_bg,
+        );
+        let ic_col = ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 3.5);
+        if let Some(pix) =
+            icons_cache.get("network.adapter-usb-tether", sc(22.0, scale) as u32, ic_col)
+        {
+            draw::blit_icon_clipped(
+                surf,
+                well_x + (well_sz - pix.w as i32) / 2,
+                well_y + (well_sz - pix.h as i32) / 2,
+                clip_top,
+                clip_bot,
+                pix,
+            );
+        }
+
+        let pr = Rect::new(x + w - pad - pill_w, y + pad, pill_w, pill_h);
+        draw::draw_status_pill(
+            surf,
+            text,
+            pr,
+            &pill_lbl,
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            Some(pal.yellow),
+            scale,
+            clip_top,
+            clip_bot,
+        );
+
+        let mut cy = y + pad;
+        let after_head = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            head_max_w,
+            clip_top,
+            clip_bot,
+            &headline,
+            13.4,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        cy = after_head.max(y + pad + pill_h) + sc(6.0, scale);
+        cy = draw::draw_wrapped_text(
+            surf,
+            text,
+            tx,
+            cy,
+            text_col_w,
+            clip_top,
+            clip_bot,
+            &desc,
+            11.8,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += sc(10.0, scale);
+
+        let trust_lbl = tr_text("Trust iPhone").into_owned();
+        let trust_w = pill_btn_width(text, &trust_lbl, 124.0, scale);
+        let trust_r = Rect::new(tx, cy, trust_w, btn_h);
+        draw::draw_button(
+            surf,
+            text,
+            trust_r,
+            &trust_lbl,
+            !ro,
+            is_hovered_clipped(st, trust_r, clip_top, clip_bot),
+            true,
+            scale,
+            clip_top,
+            clip_bot,
+            pal,
+        );
+        if !ro {
+            push_hit_clipped(
+                st,
+                trust_r,
+                clip_top,
+                clip_bot,
+                HitAction::UsbTrustIPhone,
+                CursorKind::Pointer,
+            );
+        }
+
+        y += card_h + sc(12.0, scale);
+    }
+
+    y + sc(4.0, scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,8 +2360,8 @@ fn render_page_status(
         w,
         clip_top,
         clip_bot,
-        "Status",
-        "Overview of your active connection and network tools",
+        i18n::tr("Status"),
+        i18n::tr("Overview of your active connection and network tools"),
         scale,
         pal,
     );
@@ -779,9 +2372,9 @@ fn render_page_status(
 
     let (state_txt, sub_txt, pill_lbl, pill_bg, pill_bdr, pill_fg, pill_dot) = if !st.snap.running {
         (
-            "NetworkManager is not running",
-            "The network service of this computer is stopped, so nothing can be shown or changed.",
-            "Service Stopped",
+            i18n::tr("NetworkManager is not running"),
+            i18n::tr("The network service of this computer is stopped, so nothing can be shown or changed."),
+            i18n::tr("Service Stopped"),
             pal.red_bg,
             pal.red_line,
             ensure_visible_on_bg(pal.red, pal.red_bg, 4.5),
@@ -789,9 +2382,9 @@ fn render_page_status(
         )
     } else if primary.is_none() && ap_on {
         (
-            "Airplane mode is on",
-            "All wireless radios are turned off. Turn off airplane mode or plug in an Ethernet cable.",
-            "Airplane Mode",
+            i18n::tr("Airplane mode is on"),
+            i18n::tr("All wireless radios are turned off. Turn off airplane mode or plug in an Ethernet cable."),
+            i18n::tr("Airplane Mode"),
             pal.yellow_bg,
             pal.yellow_line,
             ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
@@ -799,9 +2392,9 @@ fn render_page_status(
         )
     } else if primary.is_none() {
         (
-            "You're not connected",
-            "No network connection is in use. Plug in a cable or pick a Wi-Fi network.",
-            "Offline",
+            i18n::tr("You're not connected"),
+            i18n::tr("No network connection is in use. Plug in a cable or pick a Wi-Fi network."),
+            i18n::tr("Offline"),
             pal.card2,
             pal.border_strong,
             pal.text_dim,
@@ -809,9 +2402,9 @@ fn render_page_status(
         )
     } else if st.snap.connectivity == K::CONN_FULL {
         (
-            "You're connected to the Internet",
-            "If you have a limited data plan, you can make this network a metered connection or change other properties.",
-            "Connected",
+            i18n::tr("You're connected to the Internet"),
+            i18n::tr("If you have a limited data plan, you can make this network a metered connection or change other properties."),
+            i18n::tr("Connected"),
             pal.green_bg,
             pal.green_line,
             ensure_visible_on_bg(pal.green, pal.green_bg, 4.5),
@@ -819,9 +2412,9 @@ fn render_page_status(
         )
     } else if st.snap.connectivity == K::CONN_UNKNOWN {
         (
-            "You're connected",
-            "If you have a limited data plan, you can make this network a metered connection or change other properties.",
-            "Connected",
+            i18n::tr("You're connected"),
+            i18n::tr("If you have a limited data plan, you can make this network a metered connection or change other properties."),
+            i18n::tr("Connected"),
             pal.green_bg,
             pal.green_line,
             ensure_visible_on_bg(pal.green, pal.green_bg, 4.5),
@@ -829,9 +2422,9 @@ fn render_page_status(
         )
     } else if st.snap.connectivity == K::CONN_PORTAL {
         (
-            "Sign in to this network",
-            "A sign-in page stands between this network and the Internet: open a web browser.",
-            "Sign-in Required",
+            i18n::tr("Sign in to this network"),
+            i18n::tr("A sign-in page stands between this network and the Internet: open a web browser."),
+            i18n::tr("Sign-in Required"),
             pal.yellow_bg,
             pal.yellow_line,
             ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
@@ -839,9 +2432,9 @@ fn render_page_status(
         )
     } else {
         (
-            "No Internet access",
-            "This computer is on a network, but the Internet does not answer through it.",
-            "No Internet",
+            i18n::tr("No Internet access"),
+            i18n::tr("This computer is on a network, but the Internet does not answer through it."),
+            i18n::tr("No Internet"),
             pal.yellow_bg,
             pal.yellow_line,
             ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
@@ -946,18 +2539,19 @@ fn render_page_status(
     let lbl_asc = text
         .layout_line("Ag", 10.5, scale, FontRole::UiRegular)
         .ascent_phys;
+    let pc_lbl = i18n::tr("This PC");
     let pc_lbl_w = text
-        .layout_line("This PC", 10.5, scale, FontRole::UiRegular)
+        .layout_line(pc_lbl, 10.5, scale, FontRole::UiRegular)
         .width_phys;
     draw::draw_text_clipped(
         surf,
         text,
         pc_x + (node_sz - pc_lbl_w) / 2,
         lbl_y + lbl_asc,
-        pc_x + node_sz + sc(16.0, scale),
+        pc_x + node_sz + sc(26.0, scale),
         clip_top,
         clip_bot,
-        "This PC",
+        pc_lbl,
         10.5,
         scale,
         FontRole::UiRegular,
@@ -979,16 +2573,21 @@ fn render_page_status(
         clip_bot,
     );
 
-    // Node 2: Adapter
+    // Node 2: Adapter (or Airplane mode indicator when offline in Airplane mode)
+    let show_ap_node = primary.is_none() && ap_on;
     let mid_x = l1_x + line_w + line_gap;
     let mid_y = hy + (node_sz - mid_node_sz) / 2;
     let mid_bg = if line1_active {
         mix_rgb(pal.card2, line1_col, if pal.light { 0.10 } else { 0.16 })
+    } else if show_ap_node {
+        pal.yellow_bg
     } else {
         pal.card2
     };
     let mid_bdr = if line1_active {
         mix_rgb(pal.border, line1_col, 0.55)
+    } else if show_ap_node {
+        pal.yellow_line
     } else {
         pal.border
     };
@@ -999,16 +2598,22 @@ fn render_page_status(
     draw::stroke_rounded_rect_clipped(
         surf, mid_x, mid_y, mid_node_sz, mid_node_sz, mid_r, bw, clip_top, clip_bot, mid_bdr,
     );
-    let mid_slot = icons::link_slot(
-        if st.snap.running {
-            primary.as_ref()
-        } else {
-            None
-        },
-        Some(st.snap.connectivity),
-    );
+    let mid_slot = if show_ap_node {
+        "network.nav-airplane".to_string()
+    } else {
+        icons::link_slot(
+            if st.snap.running {
+                primary.as_ref()
+            } else {
+                None
+            },
+            Some(st.snap.connectivity),
+        )
+    };
     let mid_ic_col = if line1_active {
         ensure_visible_on_bg(line1_col, mid_bg, 3.5)
+    } else if show_ap_node {
+        ensure_visible_on_bg(pal.yellow, mid_bg, 3.5)
     } else {
         pal.text_dim
     };
@@ -1022,10 +2627,20 @@ fn render_page_status(
             pix,
         );
     }
-    let mid_lbl = primary
-        .as_ref()
-        .map(|d| K::kind_word(&d.kind))
-        .unwrap_or_else(|| "Adapter".to_string());
+    let mid_lbl = if show_ap_node {
+        i18n::tr("Airplane mode").to_string()
+    } else {
+        primary
+            .as_ref()
+            .map(|d| {
+                if let Some(ref ut) = d.usb_tether {
+                    tr_text(ut.short_label()).into_owned()
+                } else {
+                    tr_text(&K::kind_word(&d.kind)).into_owned()
+                }
+            })
+            .unwrap_or_else(|| i18n::tr("Adapter").to_string())
+    };
     let mid_lbl_w = text
         .layout_line(&mid_lbl, 10.5, scale, FontRole::UiRegular)
         .width_phys;
@@ -1034,7 +2649,7 @@ fn render_page_status(
         text,
         mid_x + (mid_node_sz - mid_lbl_w) / 2,
         lbl_y + lbl_asc,
-        mid_x + mid_node_sz + sc(26.0, scale),
+        mid_x + mid_node_sz + sc(32.0, scale),
         clip_top,
         clip_bot,
         &mid_lbl,
@@ -1103,18 +2718,19 @@ fn render_page_status(
             pix,
         );
     }
+    let net_lbl = i18n::tr("Internet");
     let net_lbl_w = text
-        .layout_line("Internet", 10.5, scale, FontRole::UiRegular)
+        .layout_line(net_lbl, 10.5, scale, FontRole::UiRegular)
         .width_phys;
     draw::draw_text_clipped(
         surf,
         text,
         net_x + (node_sz - net_lbl_w) / 2,
         lbl_y + lbl_asc,
-        net_x + node_sz + sc(18.0, scale),
+        net_x + node_sz + sc(26.0, scale),
         clip_top,
         clip_bot,
-        "Internet",
+        net_lbl,
         10.5,
         scale,
         FontRole::UiRegular,
@@ -1191,31 +2807,32 @@ fn render_page_status(
         }
 
         let tx = strip_r.x + sc(48.0, scale);
-        let conn_name = if d.connection_id.is_empty() {
-            d.iface.as_str()
+        let conn_name = tr_text(&model::display_conn_name(d)).into_owned();
+        let is_tether = d.usb_tether.is_some();
+        let kind_w = if is_tether {
+            tr_text("Cellular · Metered").into_owned()
         } else {
-            d.connection_id.as_str()
+            tr_text(&K::kind_word(&d.kind)).into_owned()
         };
-        let kind_w = K::kind_word(&d.kind);
-        let name_lay = text.layout_line(conn_name, 13.0, scale, FontRole::UiBold);
+        let kw = draw::measure_status_pill_w(text, &kind_w, false, scale);
+        let name_lay = text.layout_line(&conn_name, 13.0, scale, FontRole::UiBold);
         let ty0 = strip_r.y + sc(9.0, scale);
         draw::draw_text_clipped(
             surf,
             text,
             tx,
             ty0 + name_lay.ascent_phys,
-            strip_r.x + strip_r.w - sc(90.0, scale),
+            strip_r.x + strip_r.w - kw - sc(20.0, scale),
             clip_top,
             clip_bot,
-            conn_name,
+            &conn_name,
             13.0,
             scale,
             FontRole::UiBold,
             pal.text,
         );
 
-        // Kind badge vertically centered with connection name
-        let kw = draw::measure_status_pill_w(text, &kind_w, false, scale);
+        // Kind / Cellular · Metered badge vertically centered with connection name
         let kh = sc(20.0, scale);
         let kr = Rect::new(
             (tx + name_lay.width_phys + sc(10.0, scale)).min(strip_r.x + strip_r.w - kw - sc(12.0, scale)),
@@ -1223,14 +2840,27 @@ fn render_page_status(
             kw,
             kh,
         );
+        let (k_bg, k_bdr, k_fg) = if is_tether {
+            (
+                pal.yellow_bg,
+                pal.yellow_line,
+                ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+            )
+        } else {
+            (
+                pal.tok.accent_soft,
+                mix_rgb(pal.border, pal.accent, 0.40),
+                ensure_visible_on_bg(pal.accent, pal.tok.accent_soft, 3.5),
+            )
+        };
         draw::draw_status_pill(
             surf,
             text,
             kr,
             &kind_w,
-            pal.tok.accent_soft,
-            mix_rgb(pal.border, pal.accent, 0.40),
-            ensure_visible_on_bg(pal.accent, pal.tok.accent_soft, 3.5),
+            k_bg,
+            k_bdr,
+            k_fg,
             None,
             scale,
             clip_top,
@@ -1239,7 +2869,7 @@ fn render_page_status(
 
         // Metadata line: Speed · IP · Data used
         let mut meta = Vec::new();
-        let sp = model::speed_text(d.speed);
+        let sp = tr_speed(&model::speed_text(d.speed));
         if !sp.is_empty() {
             meta.push(sp);
         }
@@ -1248,7 +2878,8 @@ fn render_page_status(
             meta.push(ip.clone());
         }
         let used = d.stats.rx_bytes.unwrap_or(0) + d.stats.tx_bytes.unwrap_or(0);
-        meta.push(format!("{} used", model::format_bytes(used)));
+        let used_fmt = tr_bytes(&model::format_bytes(used));
+        meta.push(tr_tpl("{0} used", "використано {0}").replace("{0}", &used_fmt));
         let meta_txt = meta.join("  ·  ");
         let meta_elided = text.elide_right(
             &meta_txt,
@@ -1286,13 +2917,14 @@ fn render_page_status(
         hy += strip_h + sc(12.0, scale);
 
         // Action Buttons (Full-pill 999 lpx): Properties (primary) + Copy local IP (secondary)
-        let p_w = pill_btn_width(text, "Properties", 104.0, scale);
+        let prop_lbl = i18n::tr("Properties");
+        let p_w = pill_btn_width(text, prop_lbl, 104.0, scale);
         let p_rect = Rect::new(x + pad, hy, p_w, btn_h);
         draw::draw_button(
             surf,
             text,
             p_rect,
-            "Properties",
+            prop_lbl,
             d.connection.is_some(),
             is_hovered_clipped(st, p_rect, clip_top, clip_bot),
             true,
@@ -1313,13 +2945,14 @@ fn render_page_status(
         }
 
         if !ip.is_empty() {
-            let c_w = pill_btn_width(text, "Copy local IP", 122.0, scale);
+            let copy_ip_lbl = i18n::tr("Copy local IP");
+            let c_w = pill_btn_width(text, copy_ip_lbl, 122.0, scale);
             let c_rect = Rect::new(p_rect.x + p_rect.w + sc(10.0, scale), hy, c_w, btn_h);
             draw::draw_button(
                 surf,
                 text,
                 c_rect,
-                "Copy local IP",
+                copy_ip_lbl,
                 true,
                 is_hovered_clipped(st, c_rect, clip_top, clip_bot),
                 false,
@@ -1338,7 +2971,8 @@ fn render_page_status(
             );
 
             if !st.ip_copied_note.is_empty() {
-                let lay = text.layout_line(&st.ip_copied_note, 11.5, scale, FontRole::UiBold);
+                let copied_tr = tr_text(&st.ip_copied_note);
+                let lay = text.layout_line(&copied_tr, 11.5, scale, FontRole::UiBold);
                 draw::draw_text_clipped(
                     surf,
                     text,
@@ -1347,7 +2981,7 @@ fn render_page_status(
                     x + w - pad,
                     clip_top,
                     clip_bot,
-                    &st.ip_copied_note,
+                    &copied_tr,
                     11.5,
                     scale,
                     FontRole::UiBold,
@@ -1359,6 +2993,21 @@ fn render_page_status(
 
     y += hero_h + sc(16.0, scale);
 
+    // First-class USB Tethering (iPhone & Android) card when phone tether or USB iPhone detected
+    y = draw_usb_tethering_card(
+        surf,
+        text,
+        icons_cache,
+        st,
+        pal,
+        scale,
+        x,
+        y,
+        w,
+        clip_top,
+        clip_bot,
+    );
+
     // Elevated "Change your network settings" Card with 4 interactive chevron rows
     y = draw_section_title(
         surf,
@@ -1368,7 +3017,7 @@ fn render_page_status(
         w,
         clip_top,
         clip_bot,
-        "Change your network settings",
+        i18n::tr("Change your network settings"),
         scale,
         pal,
     );
@@ -1393,8 +3042,8 @@ fn render_page_status(
         clip_bot,
         "network.nav-ethernet",
         None,
-        "Change adapter options",
-        "View network adapters and change connection settings.",
+        i18n::tr("Change adapter options"),
+        i18n::tr("View network adapters and change connection settings."),
         true,
         true,
         HitAction::OpenAdapters,
@@ -1414,8 +3063,8 @@ fn render_page_status(
         clip_bot,
         "network.tool-status",
         None,
-        "View hardware and connection properties",
-        "Inspect IP addresses, MAC addresses, DNS servers, and driver info.",
+        i18n::tr("View hardware and connection properties"),
+        i18n::tr("Inspect IP addresses, MAC addresses, DNS servers, and driver info."),
         true,
         true,
         HitAction::OpenOverview,
@@ -1435,8 +3084,8 @@ fn render_page_status(
         clip_bot,
         "network.tool-diagnose",
         None,
-        "Network troubleshooter",
-        "Find and explain network problems (checks only, nothing is changed).",
+        i18n::tr("Network troubleshooter"),
+        i18n::tr("Find and explain network problems (checks only, nothing is changed)."),
         nm_on,
         true,
         HitAction::OpenDiagnosePrimary,
@@ -1456,8 +3105,8 @@ fn render_page_status(
         clip_bot,
         "network.warning",
         Some(pal.red),
-        "Network reset",
-        "Delete every saved connection and start fresh (with a saved copy and a way back).",
+        i18n::tr("Network reset"),
+        i18n::tr("Delete every saved connection and start fresh (with a saved copy and a way back)."),
         nm_on,
         false,
         HitAction::OpenReset,
@@ -1488,8 +3137,8 @@ fn render_page_ethernet(
         w,
         clip_top,
         clip_bot,
-        "Ethernet",
-        "Wired adapters, metered status, and IP settings",
+        i18n::tr("Ethernet"),
+        i18n::tr("Wired adapters, metered status, and IP settings"),
         scale,
         pal,
     );
@@ -1505,13 +3154,14 @@ fn render_page_ethernet(
     let inner_w = (w - 2 * pad).max(120);
 
     if let Some(d) = detail_dev {
-        let back_w = pill_btn_width(text, "‹ All Ethernet adapters", 168.0, scale);
+        let back_lbl = i18n::tr("‹ All Ethernet adapters");
+        let back_w = pill_btn_width(text, back_lbl, 168.0, scale);
         let back_r = Rect::new(x, y, back_w, sc(28.0, scale));
         draw::draw_button(
             surf,
             text,
             back_r,
-            "‹ All Ethernet adapters",
+            back_lbl,
             true,
             is_hovered_clipped(st, back_r, clip_top, clip_bot),
             false,
@@ -1528,17 +3178,43 @@ fn render_page_ethernet(
             .as_deref()
             .and_then(|p| model::find_profile(&st.snap, p))
             .cloned();
-        let title = if !d.connection_id.is_empty() {
+        let title = if let Some(ref ut) = d.usb_tether {
+            tr_text(ut.display_title()).into_owned()
+        } else if !d.connection_id.is_empty() {
             d.connection_id.clone()
         } else if let Some(ref p) = prof {
             p.id.clone()
         } else {
             d.iface.clone()
         };
-        y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &title, scale, pal);
+        if d.usb_tether.is_some() {
+            let pill_lbl = tr_text("Cellular · Metered").into_owned();
+            let pill_w = draw::measure_status_pill_w(text, &pill_lbl, false, scale);
+            let pill_h = sc(22.0, scale);
+            let title_max_w = (w - pill_w - sc(12.0, scale)).max(120);
+            let next_y =
+                draw_section_title(surf, text, x, y, title_max_w, clip_top, clip_bot, &title, scale, pal);
+            let pr = Rect::new(x + w - pill_w, y, pill_w, pill_h);
+            draw::draw_status_pill(
+                surf,
+                text,
+                pr,
+                &pill_lbl,
+                pal.yellow_bg,
+                pal.yellow_line,
+                ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                None,
+                scale,
+                clip_top,
+                clip_bot,
+            );
+            y = next_y;
+        } else {
+            y = draw_section_title(surf, text, x, y, w, clip_top, clip_bot, &title, scale, pal);
+        }
 
         // Card 1: Metered connection
-        let met_desc = "If you have a limited data plan and want more control over data usage, make this connection a metered network.";
+        let met_desc = i18n::tr("If you have a limited data plan and want more control over data usage, make this connection a metered network.");
         let met_desc_h =
             draw::measure_wrapped_height(text, met_desc, inner_w, 12.0, scale, FontRole::UiRegular);
         let met_card_h = pad + sc(24.0, scale) + met_desc_h + sc(10.0, scale) + sc(26.0, scale) + pad;
@@ -1558,7 +3234,7 @@ fn render_page_ethernet(
             inner_w,
             clip_top,
             clip_bot,
-            "Metered connection",
+            i18n::tr("Metered connection"),
             scale,
             pal,
         );
@@ -1610,11 +3286,18 @@ fn render_page_ethernet(
         let ip_summary = if let Some(ref p) = prof {
             let (a4, d4) = ipconf::summary(&p.ipv4, 4);
             let (a6, _) = ipconf::summary(&p.ipv6, 6);
-            format!(
-                "IPv4 assignment: {a4}\nIPv4 DNS server assignment: {d4}\nIPv6 assignment: {a6}"
+            let a4_t = tr_text(&a4);
+            let d4_t = tr_text(&d4);
+            let a6_t = tr_text(&a6);
+            tr_tpl(
+                "IPv4 assignment: {0}\nIPv4 DNS server assignment: {1}\nIPv6 assignment: {2}",
+                "Призначення IPv4: {0}\nПризначення DNS-сервера IPv4: {1}\nПризначення IPv6: {2}",
             )
+            .replace("{0}", &a4_t)
+            .replace("{1}", &d4_t)
+            .replace("{2}", &a6_t)
         } else {
-            "No connection profile for this adapter.".to_string()
+            i18n::tr("No connection profile for this adapter.").to_string()
         };
         let ip_sum_h = draw::measure_wrapped_height(
             text,
@@ -1641,7 +3324,7 @@ fn render_page_ethernet(
             inner_w,
             clip_top,
             clip_bot,
-            "IP settings",
+            i18n::tr("IP settings"),
             scale,
             pal,
         );
@@ -1660,15 +3343,17 @@ fn render_page_ethernet(
             pal.text,
         );
         iy += sc(12.0, scale);
-        let e4_w = pill_btn_width(text, "Edit IPv4…", 104.0, scale);
-        let e6_w = pill_btn_width(text, "Edit IPv6…", 104.0, scale);
+        let e4_lbl = i18n::tr("Edit IPv4…");
+        let e6_lbl = i18n::tr("Edit IPv6…");
+        let e4_w = pill_btn_width(text, e4_lbl, 104.0, scale);
+        let e6_w = pill_btn_width(text, e6_lbl, 104.0, scale);
         let e4_r = Rect::new(x + pad, iy, e4_w, btn_h);
         let e6_r = Rect::new(e4_r.x + e4_r.w + sc(10.0, scale), iy, e6_w, btn_h);
         draw::draw_button(
             surf,
             text,
             e4_r,
-            "Edit IPv4…",
+            e4_lbl,
             prof.is_some(),
             is_hovered_clipped(st, e4_r, clip_top, clip_bot),
             true,
@@ -1681,7 +3366,7 @@ fn render_page_ethernet(
             surf,
             text,
             e6_r,
-            "Edit IPv6…",
+            e6_lbl,
             prof.is_some(),
             is_hovered_clipped(st, e6_r, clip_top, clip_bot),
             false,
@@ -1711,7 +3396,7 @@ fn render_page_ethernet(
         y += ip_card_h + sc(14.0, scale);
 
         // Card 3: Adapter Properties
-        let props_txt = model::adapter_properties(&d);
+        let props_txt = tr_adapter_properties(&model::adapter_properties(&d));
         let props_h = draw::measure_wrapped_height(
             text,
             &props_txt,
@@ -1720,7 +3405,25 @@ fn render_page_ethernet(
             scale,
             FontRole::UiRegular,
         );
-        let p_card_h = pad + sc(24.0, scale) + props_h + sc(14.0, scale) + btn_h + pad;
+        let copy_lbl = i18n::tr("Copy");
+        let copy_w = pill_btn_width(text, copy_lbl, 84.0, scale);
+        let ip = model::device_ip(&d);
+        let copy_ip_lbl = if ip.is_empty() {
+            i18n::tr("Copy local IP").to_string()
+        } else {
+            format!("{} ({ip})", i18n::tr("Copy local IP"))
+        };
+        let cip_w = pill_btn_width(text, &copy_ip_lbl, 118.0, scale);
+        let adv_lbl = i18n::tr("Advanced properties…");
+        let adv_w = pill_btn_width(text, adv_lbl, 156.0, scale);
+        let btn_gap = sc(8.0, scale);
+        let wrap_adv = copy_w + btn_gap + cip_w + btn_gap + adv_w > inner_w;
+        let p_btns_h = if wrap_adv {
+            btn_h * 2 + sc(8.0, scale)
+        } else {
+            btn_h
+        };
+        let p_card_h = pad + sc(24.0, scale) + props_h + sc(14.0, scale) + p_btns_h + pad;
         draw::draw_card_clipped(
             surf,
             Rect::new(x, y, w, p_card_h),
@@ -1737,7 +3440,7 @@ fn render_page_ethernet(
             inner_w,
             clip_top,
             clip_bot,
-            "Properties",
+            i18n::tr("Properties"),
             scale,
             pal,
         );
@@ -1757,12 +3460,12 @@ fn render_page_ethernet(
         );
         py += sc(14.0, scale);
 
-        let copy_r = Rect::new(x + pad, py, pill_btn_width(text, "Copy", 84.0, scale), btn_h);
+        let copy_r = Rect::new(x + pad, py, copy_w, btn_h);
         draw::draw_button(
             surf,
             text,
             copy_r,
-            "Copy",
+            copy_lbl,
             true,
             is_hovered_clipped(st, copy_r, clip_top, clip_bot),
             false,
@@ -1780,14 +3483,7 @@ fn render_page_ethernet(
             CursorKind::Pointer,
         );
 
-        let ip = model::device_ip(&d);
-        let copy_ip_lbl = if ip.is_empty() {
-            "Copy local IP".to_string()
-        } else {
-            format!("Copy local IP ({ip})")
-        };
-        let cip_w = pill_btn_width(text, &copy_ip_lbl, 118.0, scale);
-        let cip_r = Rect::new(copy_r.x + copy_r.w + sc(8.0, scale), py, cip_w, btn_h);
+        let cip_r = Rect::new(copy_r.x + copy_r.w + btn_gap, py, cip_w, btn_h);
         draw::draw_button(
             surf,
             text,
@@ -1812,13 +3508,16 @@ fn render_page_ethernet(
             );
         }
 
-        let adv_w = pill_btn_width(text, "Advanced properties…", 156.0, scale);
-        let adv_r = Rect::new(cip_r.x + cip_r.w + sc(8.0, scale), py, adv_w, btn_h);
+        let adv_r = if wrap_adv {
+            Rect::new(x + pad, py + btn_h + sc(8.0, scale), adv_w, btn_h)
+        } else {
+            Rect::new(cip_r.x + cip_r.w + btn_gap, py, adv_w, btn_h)
+        };
         draw::draw_button(
             surf,
             text,
             adv_r,
-            "Advanced properties…",
+            adv_lbl,
             prof.is_some(),
             is_hovered_clipped(st, adv_r, clip_top, clip_bot),
             false,
@@ -1839,6 +3538,21 @@ fn render_page_ethernet(
         }
         return y + p_card_h;
     }
+
+    // First-class USB Tethering (iPhone & Android) card when phone tether or USB iPhone detected
+    y = draw_usb_tethering_card(
+        surf,
+        text,
+        icons_cache,
+        st,
+        pal,
+        scale,
+        x,
+        y,
+        w,
+        clip_top,
+        clip_bot,
+    );
 
     // List of Ethernet adapters as elevated 12 lpx cards
     let eths: Vec<_> = st
@@ -1866,7 +3580,7 @@ fn render_page_ethernet(
             inner_w,
             clip_top,
             clip_bot,
-            "No Ethernet adapter was found on this computer.",
+            i18n::tr("No Ethernet adapter was found on this computer."),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1924,12 +3638,14 @@ fn render_page_ethernet(
                 );
             }
 
-            let name = model::tile_name(&st.snap, d);
+            let name = tr_text(&model::tile_name(&st.snap, d)).into_owned();
             let sub = if connected {
-                let sp = model::speed_text(d.speed);
+                let sp = tr_speed(&model::speed_text(d.speed));
                 let ip = model::device_ip(d);
-                let mut parts = vec!["Connected".to_string()];
-                if !sp.is_empty() {
+                let mut parts = vec![i18n::tr("Connected").to_string()];
+                if d.usb_tether.is_some() {
+                    parts.push(d.iface.clone());
+                } else if !sp.is_empty() {
                     parts.push(sp);
                 }
                 if !ip.is_empty() {
@@ -1937,12 +3653,16 @@ fn render_page_ethernet(
                 }
                 parts.join("  ·  ")
             } else {
-                format!("{}  ·  {}", model::device_state_text(d), d.iface)
+                format!("{}  ·  {}", tr_text(&model::device_state_text(d)), d.iface)
             };
 
             let tx = well_x + well_sz + sc(14.0, scale);
             let chev_x = r.x + r.w - sc(20.0, scale);
-            let badge_lbl = if connected { "Connected" } else { "Disconnected" };
+            let badge_lbl = if connected {
+                i18n::tr("Connected")
+            } else {
+                i18n::tr("Disconnected")
+            };
             let bw = draw::measure_status_pill_w(text, badge_lbl, true, scale);
             let bh = sc(24.0, scale);
             let br = Rect::new(chev_x - sc(18.0, scale) - bw, r.y + (card_h - bh) / 2, bw, bh);
@@ -1976,7 +3696,29 @@ fn render_page_ethernet(
                 );
             }
 
-            let max_tx = br.x - sc(12.0, scale);
+            let mut max_tx = br.x - sc(12.0, scale);
+            if d.usb_tether.is_some() {
+                let cell_lbl = tr_text("Cellular · Metered").into_owned();
+                let cw = draw::measure_status_pill_w(text, &cell_lbl, false, scale);
+                let cr_x = br.x - sc(8.0, scale) - cw;
+                if cr_x > tx + sc(120.0, scale) {
+                    let cr = Rect::new(cr_x, r.y + (card_h - bh) / 2, cw, bh);
+                    draw::draw_status_pill(
+                        surf,
+                        text,
+                        cr,
+                        &cell_lbl,
+                        pal.yellow_bg,
+                        pal.yellow_line,
+                        ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                        None,
+                        scale,
+                        clip_top,
+                        clip_bot,
+                    );
+                    max_tx = cr.x - sc(12.0, scale);
+                }
+            }
             let avail_w = (max_tx - tx).max(40);
             let n_elided = text.elide_right(&name, avail_w, 13.0, scale, FontRole::UiBold);
             let s_elided = text.elide_right(&sub, avail_w, 11.5, scale, FontRole::UiRegular);
@@ -2043,7 +3785,7 @@ fn render_page_ethernet(
         w,
         clip_top,
         clip_bot,
-        "Related settings",
+        i18n::tr("Related settings"),
         scale,
         pal,
     );
@@ -2071,8 +3813,8 @@ fn render_page_ethernet(
         clip_bot,
         "network.nav-ethernet",
         None,
-        "Change adapter options",
-        "Open Network Connections to enable, disable, rename, or inspect adapters.",
+        i18n::tr("Change adapter options"),
+        i18n::tr("Open Network Connections to enable, disable, rename, or inspect adapters."),
         true,
         false,
         HitAction::OpenAdapters,
@@ -2102,8 +3844,8 @@ fn render_page_wifi(
         w,
         clip_top,
         clip_bot,
-        "Wi-Fi",
-        "Wireless networks, power saving, and regulatory region",
+        i18n::tr("Wi-Fi"),
+        i18n::tr("Wireless networks, power saving, and regulatory region"),
         scale,
         pal,
     );
@@ -2130,7 +3872,7 @@ fn render_page_wifi(
             inner_w,
             clip_top,
             clip_bot,
-            "No Wi-Fi adapter was found on this computer.",
+            i18n::tr("No Wi-Fi adapter was found on this computer."),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2138,17 +3880,18 @@ fn render_page_wifi(
         );
         y += card_h + sc(12.0, scale);
         if st.snap.profiles.iter().any(|p| p.kind == "wifi") {
+            let kn_lbl = tr_text("Manage known networks");
             let kr = Rect::new(
                 x,
                 y,
-                pill_btn_width(text, "Manage known networks", 172.0, scale),
+                pill_btn_width(text, &kn_lbl, 172.0, scale),
                 btn_h,
             );
             draw::draw_button(
                 surf,
                 text,
                 kr,
-                "Manage known networks",
+                &kn_lbl,
                 true,
                 is_hovered_clipped(st, kr, clip_top, clip_bot),
                 false,
@@ -2165,12 +3908,14 @@ fn render_page_wifi(
 
     // Master Wi-Fi radio card
     let hw_note = if !st.snap.wireless.hardware {
-        "The Wi-Fi radio is turned off by a switch or key on the computer."
+        i18n::tr("The Wi-Fi radio is turned off by a switch or key on the computer.")
     } else {
-        "Connect to nearby wireless networks and manage saved credentials."
+        i18n::tr("Connect to nearby wireless networks and manage saved credentials.")
     };
+    let sw_w = draw::switch_width(text, scale);
+    let note_max_w = (inner_w - sw_w - sc(20.0, scale)).max(100);
     let note_h =
-        draw::measure_wrapped_height(text, hw_note, inner_w - sc(110.0, scale), 11.5, scale, FontRole::UiRegular);
+        draw::measure_wrapped_height(text, hw_note, note_max_w, 11.5, scale, FontRole::UiRegular);
     let radio_h = (pad * 2 + sc(22.0, scale) + note_h).max(sc(68.0, scale));
     draw::draw_card_clipped(
         surf,
@@ -2180,16 +3925,18 @@ fn render_page_wifi(
         scale,
         &pal.tok,
     );
-    let t_lay = text.layout_line("Wi-Fi radio", 13.5, scale, FontRole::UiBold);
+    let wifi_radio_lbl = i18n::tr("Wi-Fi radio");
+    let t_lay = text.layout_line(wifi_radio_lbl, 13.5, scale, FontRole::UiBold);
+    let sw_x = x + w - pad - sw_w;
     draw::draw_text_clipped(
         surf,
         text,
         x + pad,
         y + pad + t_lay.ascent_phys,
-        x + w - sc(120.0, scale),
+        sw_x - sc(12.0, scale),
         clip_top,
         clip_bot,
-        "Wi-Fi radio",
+        wifi_radio_lbl,
         13.5,
         scale,
         FontRole::UiBold,
@@ -2200,7 +3947,7 @@ fn render_page_wifi(
         text,
         x + pad,
         y + pad + t_lay.line_height_phys + sc(3.0, scale),
-        inner_w - sc(110.0, scale),
+        note_max_w,
         clip_top,
         clip_bot,
         hw_note,
@@ -2210,7 +3957,6 @@ fn render_page_wifi(
         pal.text_dim,
     );
     let sw_enabled = st.gate.is_none() && st.snap.wireless.hardware;
-    let sw_x = x + w - pad - sc(82.0, scale);
     let sw_y = y + (radio_h - sc(26.0, scale)) / 2;
     let sw_r = draw::draw_switch(
         surf,
@@ -2244,7 +3990,7 @@ fn render_page_wifi(
         w,
         clip_top,
         clip_bot,
-        "Available networks",
+        i18n::tr("Available networks"),
         scale,
         pal,
     );
@@ -2308,11 +4054,11 @@ fn render_page_wifi(
         }
         let mut parts = Vec::new();
         if net.connected {
-            parts.push("Connected".to_string());
+            parts.push(i18n::tr("Connected").to_string());
         }
-        parts.push(K::security_word(&net.security).to_string());
+        parts.push(tr_text(K::security_word(&net.security)).into_owned());
         if !net.band.is_empty() {
-            parts.push(net.band.clone());
+            parts.push(tr_text(&net.band).into_owned());
         }
         let sub = parts.join(" · ");
         let tx = r.x + sc(44.0, scale);
@@ -2364,17 +4110,18 @@ fn render_page_wifi(
         if expanded {
             let ex_x = x + sc(48.0, scale);
             if net.connected {
+                let disc_lbl = i18n::tr("Disconnect");
                 let disc_r = Rect::new(
                     ex_x,
                     inner_y + sc(10.0, scale),
-                    pill_btn_width(text, "Disconnect", 110.0, scale),
+                    pill_btn_width(text, disc_lbl, 110.0, scale),
                     btn_h,
                 );
                 draw::draw_button(
                     surf,
                     text,
                     disc_r,
-                    "Disconnect",
+                    disc_lbl,
                     st.gate.is_none(),
                     is_hovered_clipped(st, disc_r, clip_top, clip_bot),
                     false,
@@ -2399,7 +4146,7 @@ fn render_page_wifi(
                     text,
                     ex_x,
                     inner_y + sc(6.0, scale),
-                    "Connect automatically",
+                    i18n::tr("Connect automatically"),
                     st.wifi_auto_connect,
                     true,
                     scale,
@@ -2426,7 +4173,7 @@ fn render_page_wifi(
                         text,
                         kf_r,
                         &st.wifi_key_input,
-                        "Network security key",
+                        i18n::tr("Network security key"),
                         st.focused_field == Some(FieldId::WifiKey),
                         st.gate.is_none(),
                         !st.wifi_error.is_empty(),
@@ -2480,13 +4227,14 @@ fn render_page_wifi(
                     );
                     bx = eye_r.x + eye_r.w + sc(8.0, scale);
                 }
+                let conn_lbl = i18n::tr("Connect");
                 let conn_r =
-                    Rect::new(bx, by, pill_btn_width(text, "Connect", 98.0, scale), btn_h);
+                    Rect::new(bx, by, pill_btn_width(text, conn_lbl, 98.0, scale), btn_h);
                 draw::draw_button(
                     surf,
                     text,
                     conn_r,
-                    "Connect",
+                    conn_lbl,
                     st.gate.is_none(),
                     is_hovered_clipped(st, conn_r, clip_top, clip_bot),
                     true,
@@ -2533,8 +4281,10 @@ fn render_page_wifi(
             pix,
         );
     }
-    let hn_lay = text.layout_line("Hidden network", 12.6, scale, FontRole::UiBold);
-    let hs_lay = text.layout_line("A network that does not show its name", 11.4, scale, FontRole::UiRegular);
+    let hid_title = i18n::tr("Hidden network");
+    let hid_sub = i18n::tr("A network that does not show its name");
+    let hn_lay = text.layout_line(hid_title, 12.6, scale, FontRole::UiBold);
+    let hs_lay = text.layout_line(hid_sub, 11.4, scale, FontRole::UiRegular);
     let h_top = hr.y + (row_h - (hn_lay.line_height_phys + sc(2.0, scale) + hs_lay.line_height_phys)) / 2;
     draw::draw_text_clipped(
         surf,
@@ -2544,7 +4294,7 @@ fn render_page_wifi(
         hr.x + hr.w - sc(12.0, scale),
         clip_top,
         clip_bot,
-        "Hidden network",
+        hid_title,
         12.6,
         scale,
         FontRole::UiBold,
@@ -2558,7 +4308,7 @@ fn render_page_wifi(
         hr.x + hr.w - sc(12.0, scale),
         clip_top,
         clip_bot,
-        "A network that does not show its name",
+        hid_sub,
         11.4,
         scale,
         FontRole::UiRegular,
@@ -2582,7 +4332,7 @@ fn render_page_wifi(
             text,
             sf,
             &st.wifi_hidden_ssid,
-            "Network name (SSID)",
+            i18n::tr("Network name (SSID)"),
             st.focused_field == Some(FieldId::WifiHiddenSsid),
             st.gate.is_none(),
             false,
@@ -2600,21 +4350,27 @@ fn render_page_wifi(
             HitAction::FocusField(FieldId::WifiHiddenSsid),
             CursorKind::Text,
         );
-        let hsec_lbl = wifi::HIDDEN_SECURITY
+        let hsec_raw = wifi::HIDDEN_SECURITY
             .get(st.wifi_hidden_sec_idx)
             .map(|(_, l)| *l)
             .unwrap_or("WPA2-Personal");
+        let hsec_lbl = tr_text(hsec_raw);
+        let hsec_avail = (x + w - sc(16.0, scale) - (ex_x + sc(238.0, scale))).max(sc(148.0, scale));
+        let hsec_w = (text.layout_line(&hsec_lbl, 12.0, scale, FontRole::UiRegular).width_phys
+            + sc(40.0, scale))
+            .max(sc(148.0, scale))
+            .min(hsec_avail);
         let hsec_r = Rect::new(
             ex_x + sc(238.0, scale),
             inner_y + sc(8.0, scale),
-            sc(148.0, scale),
+            hsec_w,
             btn_h,
         );
         draw::draw_dropdown(
             surf,
             text,
             hsec_r,
-            hsec_lbl,
+            &hsec_lbl,
             st.gate.is_none(),
             is_hovered_clipped(st, hsec_r, clip_top, clip_bot),
             scale,
@@ -2638,7 +4394,7 @@ fn render_page_wifi(
             text,
             kf,
             &st.wifi_key_input,
-            "Security key (optional)",
+            i18n::tr("Security key (optional)"),
             st.focused_field == Some(FieldId::WifiKey),
             st.gate.is_none(),
             false,
@@ -2656,17 +4412,18 @@ fn render_page_wifi(
             HitAction::FocusField(FieldId::WifiKey),
             CursorKind::Text,
         );
+        let hconn_lbl = i18n::tr("Connect");
         let cb = Rect::new(
             ex_x + sc(238.0, scale),
             inner_y + sc(46.0, scale),
-            pill_btn_width(text, "Connect", 98.0, scale),
+            pill_btn_width(text, hconn_lbl, 98.0, scale),
             btn_h,
         );
         draw::draw_button(
             surf,
             text,
             cb,
-            "Connect",
+            hconn_lbl,
             st.gate.is_none(),
             is_hovered_clipped(st, cb, clip_top, clip_bot),
             true,
@@ -2689,30 +4446,39 @@ fn render_page_wifi(
 
     y = box_y + total_list_h + sc(12.0, scale);
 
-    // Quick action pills
-    let b1 = Rect::new(x, y, pill_btn_width(text, "Manage known networks", 168.0, scale), btn_h);
-    let b2 = Rect::new(
-        b1.x + b1.w + sc(8.0, scale),
-        y,
-        pill_btn_width(text, "Hidden network…", 132.0, scale),
-        btn_h,
-    );
-    let b3 = Rect::new(
-        b2.x + b2.w + sc(8.0, scale),
-        y,
-        pill_btn_width(text, "Hardware properties", 148.0, scale),
-        btn_h,
-    );
+    // Quick action pills (wrap cleanly onto row 2 if longer translated text exceeds w)
+    let b1_lbl = tr_text("Manage known networks");
+    let b2_lbl = tr_text("Hidden network…");
+    let b3_lbl = tr_text("Hardware properties");
+    let b1_w = pill_btn_width(text, &b1_lbl, 168.0, scale);
+    let b2_w = pill_btn_width(text, &b2_lbl, 132.0, scale);
+    let b3_w = pill_btn_width(text, &b3_lbl, 148.0, scale);
+    let gap = sc(8.0, scale);
+    let mut bx = x;
+    let mut by = y;
+    let b1 = Rect::new(bx, by, b1_w, btn_h);
+    bx += b1_w + gap;
+    if bx + b2_w > x + w {
+        bx = x;
+        by += btn_h + sc(8.0, scale);
+    }
+    let b2 = Rect::new(bx, by, b2_w, btn_h);
+    bx += b2_w + gap;
+    if bx + b3_w > x + w {
+        bx = x;
+        by += btn_h + sc(8.0, scale);
+    }
+    let b3 = Rect::new(bx, by, b3_w, btn_h);
     draw::draw_button(
-        surf, text, b1, "Manage known networks", true, is_hovered_clipped(st, b1, clip_top, clip_bot),
+        surf, text, b1, &b1_lbl, true, is_hovered_clipped(st, b1, clip_top, clip_bot),
         false, scale, clip_top, clip_bot, pal,
     );
     draw::draw_button(
-        surf, text, b2, "Hidden network…", true, is_hovered_clipped(st, b2, clip_top, clip_bot),
+        surf, text, b2, &b2_lbl, true, is_hovered_clipped(st, b2, clip_top, clip_bot),
         false, scale, clip_top, clip_bot, pal,
     );
     draw::draw_button(
-        surf, text, b3, "Hardware properties", true, is_hovered_clipped(st, b3, clip_top, clip_bot),
+        surf, text, b3, &b3_lbl, true, is_hovered_clipped(st, b3, clip_top, clip_bot),
         false, scale, clip_top, clip_bot, pal,
     );
     push_hit_clipped(st, b1, clip_top, clip_bot, HitAction::WifiOpenKnown, CursorKind::Pointer);
@@ -2725,7 +4491,7 @@ fn render_page_wifi(
         CursorKind::Pointer,
     );
     push_hit_clipped(st, b3, clip_top, clip_bot, HitAction::WifiOpenHardware, CursorKind::Pointer);
-    y += btn_h + sc(16.0, scale);
+    y = by + btn_h + sc(16.0, scale);
 
     // Power saving elevated card
     let ps_prof = d
@@ -2734,21 +4500,24 @@ fn render_page_wifi(
         .and_then(|cp| model::find_profile(&st.snap, cp))
         .filter(|p| p.kind == "wifi" && !p.hotspot)
         .cloned();
+    let ps_why = tr_text(wifi::POWERSAVE_WHY);
+    let ps_when = tr_text(wifi::POWERSAVE_WHEN);
     let ps_why_h = draw::measure_wrapped_height(
         text,
-        wifi::POWERSAVE_WHY,
+        &ps_why,
         inner_w,
         12.0,
         scale,
         FontRole::UiRegular,
     );
+    let ps_no_conn = i18n::tr("Connect to a network to set its power saving (or open Manage known networks).");
     let ps_extra_h = if ps_prof.is_some() {
         sc(24.0, scale)
             + btn_h
             + sc(8.0, scale)
             + draw::measure_wrapped_height(
                 text,
-                wifi::POWERSAVE_WHEN,
+                &ps_when,
                 inner_w,
                 11.5,
                 scale,
@@ -2757,7 +4526,7 @@ fn render_page_wifi(
     } else {
         draw::measure_wrapped_height(
             text,
-            "Connect to a network to set its power saving (or open Manage known networks).",
+            ps_no_conn,
             inner_w,
             12.0,
             scale,
@@ -2781,7 +4550,7 @@ fn render_page_wifi(
         inner_w,
         clip_top,
         clip_bot,
-        "Power saving",
+        i18n::tr("Power saving"),
         scale,
         pal,
     );
@@ -2793,7 +4562,7 @@ fn render_page_wifi(
         inner_w,
         clip_top,
         clip_bot,
-        wifi::POWERSAVE_WHY,
+        &ps_why,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -2801,6 +4570,11 @@ fn render_page_wifi(
     );
     py += sc(8.0, scale);
     if let Some(p) = ps_prof {
+        let for_net = tr_tpl(
+            "For the network in use, \"{0}\":",
+            "Для активної мережі «{0}»:",
+        )
+        .replace("{0}", &p.id);
         py = draw::draw_wrapped_text(
             surf,
             text,
@@ -2809,7 +4583,7 @@ fn render_page_wifi(
             inner_w,
             clip_top,
             clip_bot,
-            &format!("For the network in use, \"{}\":", p.id),
+            &for_net,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2817,17 +4591,22 @@ fn render_page_wifi(
         );
         py += sc(6.0, scale);
         let items = wifi::powersave_items(p.powersave);
-        let cur_lbl = items
+        let cur_raw = items
             .iter()
             .find(|(v, _)| *v == p.powersave)
             .map(|(_, t)| t.as_str())
             .unwrap_or("Use the system default");
-        let ps_r = Rect::new(x + pad, py, sc(340.0, scale).min(inner_w), btn_h);
+        let cur_lbl = tr_powersave_item(p.powersave, p.powersave, cur_raw);
+        let ps_lbl_w = text
+            .layout_line(&cur_lbl, 12.0, scale, FontRole::UiRegular)
+            .width_phys
+            + sc(42.0, scale);
+        let ps_r = Rect::new(x + pad, py, ps_lbl_w.max(sc(340.0, scale)).min(inner_w), btn_h);
         draw::draw_dropdown(
             surf,
             text,
             ps_r,
-            cur_lbl,
+            &cur_lbl,
             st.gate.is_none(),
             is_hovered_clipped(st, ps_r, clip_top, clip_bot),
             scale,
@@ -2854,7 +4633,7 @@ fn render_page_wifi(
             inner_w,
             clip_top,
             clip_bot,
-            wifi::POWERSAVE_WHEN,
+            &ps_when,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -2869,7 +4648,7 @@ fn render_page_wifi(
             inner_w,
             clip_top,
             clip_bot,
-            "Connect to a network to set its power saving (or open Manage known networks).",
+            ps_no_conn,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2882,16 +4661,17 @@ fn render_page_wifi(
     let reg_sum = st
         .wifi_reg
         .as_ref()
-        .map(regdomain::summary)
-        .unwrap_or_else(|| "Unknown".to_string());
-    let cur_str = format!("Current: {reg_sum}");
-    let why_str = format!("Why it matters: {}", regdomain::WORLD_WHY);
+        .map(tr_regdomain_summary)
+        .unwrap_or_else(|| i18n::tr("Unknown").to_string());
+    let cur_str = tr_tpl("Current: {0}", "Поточна: {0}").replace("{0}", &reg_sum);
+    let why_reg = tr_text(regdomain::WORLD_WHY);
+    let why_str = tr_tpl("Why it matters: {0}", "Чому це важливо: {0}").replace("{0}", &why_reg);
     let note = if !st.wifi_reg_helper {
-        regdomain::CHANGE_NEEDS_HELPER.to_string()
+        tr_text(regdomain::CHANGE_NEEDS_HELPER).into_owned()
     } else if let Some(ref g) = st.gate {
-        g.clone()
+        tr_text(g).into_owned()
     } else {
-        regdomain::CHANGE_HOW.to_string()
+        tr_text(regdomain::CHANGE_HOW).into_owned()
     };
     let h1 = draw::measure_wrapped_height(text, &cur_str, inner_w, 12.0, scale, FontRole::UiBold);
     let h2 = draw::measure_wrapped_height(text, &why_str, inner_w, 12.0, scale, FontRole::UiRegular);
@@ -2913,7 +4693,7 @@ fn render_page_wifi(
         inner_w,
         clip_top,
         clip_bot,
-        "Country or region for Wi-Fi",
+        &tr_text("Country or region for Wi-Fi"),
         scale,
         pal,
     );
@@ -2927,13 +4707,14 @@ fn render_page_wifi(
         FontRole::UiRegular, pal.text_dim,
     );
     ry += sc(10.0, scale);
-    let ch_r = Rect::new(x + pad, ry, pill_btn_width(text, "Change…", 98.0, scale), btn_h);
+    let ch_lbl = i18n::tr("Change…");
+    let ch_r = Rect::new(x + pad, ry, pill_btn_width(text, ch_lbl, 98.0, scale), btn_h);
     let can_ch = st.wifi_reg_helper && st.gate.is_none();
     draw::draw_button(
         surf,
         text,
         ch_r,
-        "Change…",
+        ch_lbl,
         can_ch,
         is_hovered_clipped(st, ch_r, clip_top, clip_bot),
         false,
@@ -2964,6 +4745,7 @@ fn render_page_wifi(
 fn render_page_airplane(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
+    icons_cache: &mut NetIconCache,
     st: &mut UiState,
     pal: &NetPalette,
     scale: f32,
@@ -2981,8 +4763,8 @@ fn render_page_airplane(
         w,
         clip_top,
         clip_bot,
-        "Airplane mode",
-        "Stop all wireless communication such as Wi-Fi and mobile broadband",
+        i18n::tr("Airplane mode"),
+        i18n::tr("Stop all wireless communication such as Wi-Fi and mobile broadband"),
         scale,
         pal,
     );
@@ -2991,17 +4773,22 @@ fn render_page_airplane(
     let ro = st.gate.is_some() || !st.snap.running;
     let ap_on = st.snap.running && actions::airplane_on(&st.snap);
 
-    // Master Airplane mode card
-    let desc = "Turn this on to stop all wireless communication, such as Wi-Fi and mobile broadband.";
+    // Master Airplane mode card with visual airplane icon badge
+    let sw_w = draw::switch_width(text, scale);
+    let badge_sz = sc(40.0, scale);
+    let badge_gap = sc(14.0, scale);
+    let text_x = x + pad + badge_sz + badge_gap;
+    let desc_max_w = (inner_w - badge_sz - badge_gap - sw_w - sc(20.0, scale)).max(100);
+    let desc = i18n::tr("Turn this on to stop all wireless communication, such as Wi-Fi and mobile broadband.");
     let dh = draw::measure_wrapped_height(
         text,
         desc,
-        inner_w - sc(106.0, scale),
+        desc_max_w,
         11.8,
         scale,
         FontRole::UiRegular,
     );
-    let card1_h = (pad * 2 + sc(22.0, scale) + dh).max(sc(72.0, scale));
+    let card1_h = (pad * 2 + sc(22.0, scale) + dh).max(sc(76.0, scale));
     draw::draw_card_clipped(
         surf,
         Rect::new(x, y, w, card1_h),
@@ -3010,16 +4797,48 @@ fn render_page_airplane(
         scale,
         &pal.tok,
     );
-    let h_lay = text.layout_line("Airplane mode", 13.5, scale, FontRole::UiBold);
+    // Visual airplane icon badge
+    let bx = x + pad;
+    let by = y + (card1_h - badge_sz) / 2;
+    let br = ModernTokens::radius_px(10, badge_sz, badge_sz, scale);
+    let bw = sc(1.0, scale).max(1);
+    let (badge_bg, badge_bdr, badge_fg) = if ap_on {
+        (
+            pal.yellow_bg,
+            pal.yellow_line,
+            ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 3.5),
+        )
+    } else {
+        (pal.card2, pal.border, pal.text_dim)
+    };
+    draw::fill_rounded_rect_clipped(
+        surf, bx, by, badge_sz, badge_sz, br, clip_top, clip_bot, badge_bg,
+    );
+    draw::stroke_rounded_rect_clipped(
+        surf, bx, by, badge_sz, badge_sz, br, bw, clip_top, clip_bot, badge_bdr,
+    );
+    if let Some(pix) = icons_cache.get("network.nav-airplane", sc(22.0, scale) as u32, badge_fg) {
+        draw::blit_icon_clipped(
+            surf,
+            bx + (badge_sz - pix.w as i32) / 2,
+            by + (badge_sz - pix.h as i32) / 2,
+            clip_top,
+            clip_bot,
+            pix,
+        );
+    }
+    let ap_lbl = i18n::tr("Airplane mode");
+    let h_lay = text.layout_line(ap_lbl, 13.5, scale, FontRole::UiBold);
+    let sw_x = x + w - pad - sw_w;
     draw::draw_text_clipped(
         surf,
         text,
-        x + pad,
+        text_x,
         y + pad + h_lay.ascent_phys,
-        x + w - sc(114.0, scale),
+        sw_x - sc(12.0, scale),
         clip_top,
         clip_bot,
-        "Airplane mode",
+        ap_lbl,
         13.5,
         scale,
         FontRole::UiBold,
@@ -3028,9 +4847,9 @@ fn render_page_airplane(
     draw::draw_wrapped_text(
         surf,
         text,
-        x + pad,
+        text_x,
         y + pad + h_lay.line_height_phys + sc(3.0, scale),
-        inner_w - sc(106.0, scale),
+        desc_max_w,
         clip_top,
         clip_bot,
         desc,
@@ -3042,7 +4861,7 @@ fn render_page_airplane(
     let main_sw = draw::draw_switch(
         surf,
         text,
-        x + w - pad - sc(82.0, scale),
+        sw_x,
         y + (card1_h - sc(26.0, scale)) / 2,
         ap_on,
         !ro,
@@ -3071,7 +4890,7 @@ fn render_page_airplane(
         w,
         clip_top,
         clip_bot,
-        "Wireless devices",
+        i18n::tr("Wireless devices"),
         scale,
         pal,
     );
@@ -3080,10 +4899,10 @@ fn render_page_airplane(
     let has_wwan = st.snap.devices.iter().any(|d| d.kind == "modem") || st.snap.wwan.hardware;
     let mut notes = Vec::new();
     if !has_wifi && !has_wwan {
-        notes.push("This computer has no wireless adapter that NetworkManager switches; airplane mode changes nothing it uses.");
+        notes.push(i18n::tr("This computer has no wireless adapter that NetworkManager switches; airplane mode changes nothing it uses."));
     }
     if has_wifi && !st.snap.wireless.hardware {
-        notes.push("The Wi-Fi radio is off by a hardware switch or key.");
+        notes.push(i18n::tr("The Wi-Fi radio is off by a hardware switch or key."));
     }
     let notes_str = notes.join(" ");
 
@@ -3119,16 +4938,17 @@ fn render_page_airplane(
 
     let mut cy = y;
     if has_wifi {
-        let lay = text.layout_line("Wi-Fi", 13.0, scale, FontRole::UiBold);
+        let wifi_lbl = i18n::tr("Wi-Fi");
+        let lay = text.layout_line(wifi_lbl, 13.0, scale, FontRole::UiBold);
         draw::draw_text_clipped(
             surf,
             text,
             x + pad,
             cy + (row_h + lay.ascent_phys - lay.descent_phys) / 2,
-            x + w - sc(110.0, scale),
+            sw_x - sc(12.0, scale),
             clip_top,
             clip_bot,
-            "Wi-Fi",
+            wifi_lbl,
             13.0,
             scale,
             FontRole::UiBold,
@@ -3137,7 +4957,7 @@ fn render_page_airplane(
         let sw = draw::draw_switch(
             surf,
             text,
-            x + w - pad - sc(82.0, scale),
+            sw_x,
             cy + (row_h - sc(26.0, scale)) / 2,
             st.snap.wireless.enabled,
             !ro,
@@ -3160,10 +4980,12 @@ fn render_page_airplane(
         if has_wwan || !notes_str.is_empty() {
             draw::fill_rect_clipped(
                 surf,
-                x + pad,
-                cy - sc(1.0, scale).max(1),
-                inner_w,
-                sc(1.0, scale).max(1),
+                Rect::new(
+                    x + pad,
+                    cy - sc(1.0, scale).max(1),
+                    inner_w,
+                    sc(1.0, scale).max(1),
+                ),
                 clip_top,
                 clip_bot,
                 pal.border,
@@ -3171,16 +4993,17 @@ fn render_page_airplane(
         }
     }
     if has_wwan {
-        let lay = text.layout_line("Mobile broadband", 13.0, scale, FontRole::UiBold);
+        let mb_lbl = i18n::tr("Mobile broadband");
+        let lay = text.layout_line(mb_lbl, 13.0, scale, FontRole::UiBold);
         draw::draw_text_clipped(
             surf,
             text,
             x + pad,
             cy + (row_h + lay.ascent_phys - lay.descent_phys) / 2,
-            x + w - sc(110.0, scale),
+            sw_x - sc(12.0, scale),
             clip_top,
             clip_bot,
-            "Mobile broadband",
+            mb_lbl,
             13.0,
             scale,
             FontRole::UiBold,
@@ -3189,7 +5012,7 @@ fn render_page_airplane(
         let sw = draw::draw_switch(
             surf,
             text,
-            x + w - pad - sc(82.0, scale),
+            sw_x,
             cy + (row_h - sc(26.0, scale)) / 2,
             st.snap.wwan.enabled,
             !ro,
@@ -3212,10 +5035,12 @@ fn render_page_airplane(
         if !notes_str.is_empty() {
             draw::fill_rect_clipped(
                 surf,
-                x + pad,
-                cy - sc(1.0, scale).max(1),
-                inner_w,
-                sc(1.0, scale).max(1),
+                Rect::new(
+                    x + pad,
+                    cy - sc(1.0, scale).max(1),
+                    inner_w,
+                    sc(1.0, scale).max(1),
+                ),
                 clip_top,
                 clip_bot,
                 pal.border,
@@ -3263,8 +5088,8 @@ fn render_page_hotspot(
         w,
         clip_top,
         clip_bot,
-        "Mobile hotspot",
-        "Share your Internet connection with other devices over Wi-Fi",
+        i18n::tr("Mobile hotspot"),
+        i18n::tr("Share your Internet connection with other devices over Wi-Fi"),
         scale,
         pal,
     );
@@ -3277,20 +5102,26 @@ fn render_page_hotspot(
     let can_sw = !ro && hs.capable && hs.why.is_empty();
 
     // Card 1: Hotspot master switch
+    let sw_w = draw::switch_width(text, scale);
+    let share_max_w = (inner_w - sw_w - sc(20.0, scale)).max(100);
+    let share_lbl = i18n::tr("Share my Internet connection with other devices");
+    let share_h =
+        draw::measure_wrapped_height(text, share_lbl, share_max_w, 13.2, scale, FontRole::UiBold);
+    let why_tr = tr_text(&hs.why);
     let why_h = if hs.why.is_empty() {
         0
     } else {
         sc(6.0, scale)
             + draw::measure_wrapped_height(
                 text,
-                &hs.why,
-                inner_w - sc(106.0, scale),
+                &why_tr,
+                share_max_w,
                 11.5,
                 scale,
                 FontRole::UiRegular,
             )
     };
-    let c1_h = (pad * 2 + sc(22.0, scale) + why_h).max(sc(68.0, scale));
+    let c1_h = (pad * 2 + share_h + why_h).max(sc(68.0, scale));
     draw::draw_card_clipped(
         surf,
         Rect::new(x, y, w, c1_h),
@@ -3299,21 +5130,15 @@ fn render_page_hotspot(
         scale,
         &pal.tok,
     );
-    let h_lay = text.layout_line(
-        "Share my Internet connection with other devices",
-        13.2,
-        scale,
-        FontRole::UiBold,
-    );
-    draw::draw_text_clipped(
+    let next_cy = draw::draw_wrapped_text(
         surf,
         text,
         x + pad,
-        y + pad + h_lay.ascent_phys,
-        x + w - sc(110.0, scale),
+        y + pad,
+        share_max_w,
         clip_top,
         clip_bot,
-        "Share my Internet connection with other devices",
+        share_lbl,
         13.2,
         scale,
         FontRole::UiBold,
@@ -3324,11 +5149,11 @@ fn render_page_hotspot(
             surf,
             text,
             x + pad,
-            y + pad + h_lay.line_height_phys + sc(4.0, scale),
-            inner_w - sc(106.0, scale),
+            next_cy + sc(4.0, scale),
+            share_max_w,
             clip_top,
             clip_bot,
-            &hs.why,
+            &why_tr,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -3338,7 +5163,7 @@ fn render_page_hotspot(
     let sw = draw::draw_switch(
         surf,
         text,
-        x + w - pad - sc(82.0, scale),
+        x + w - pad - sw_w,
         y + (c1_h - sc(26.0, scale)) / 2,
         hs.on,
         can_sw,
@@ -3361,33 +5186,41 @@ fn render_page_hotspot(
             } else {
                 src.connection_id.as_str()
             },
-            K::kind_word(&src.kind)
+            tr_text(&K::kind_word(&src.kind))
         )
     } else {
-        "No Internet connection to share right now.".to_string()
+        i18n::tr("No Internet connection to share right now.").to_string()
     };
     let info_txt = if let Some(ref prof) = hs.profile {
-        let band_lbl = wifi::BANDS
+        let band_raw = wifi::BANDS
             .iter()
             .find(|(k, _)| *k == prof.band.as_str())
             .map(|(_, l)| *l)
             .unwrap_or("Any available");
+        let band_lbl = tr_text(band_raw);
+        let pw_saved = i18n::tr("(saved in NetworkManager)");
         let pw = if st.hotspot_show_pw {
             if st.hotspot_pw_cached.is_empty() {
-                "(saved in NetworkManager)"
+                pw_saved
             } else {
                 st.hotspot_pw_cached.as_str()
             }
         } else {
             "••••••••••••"
         };
-        format!(
-            "Network name: {}\nNetwork password: {pw}\nNetwork band: {band_lbl}",
-            prof.ssid.as_deref().unwrap_or(K::HOTSPOT_NAME)
+        let ssid_val = prof.ssid.as_deref().unwrap_or(K::HOTSPOT_NAME);
+        tr_tpl(
+            "Network name: {0}\nNetwork password: {1}\nNetwork band: {2}",
+            "Назва мережі: {0}\nПароль мережі: {1}\nДіапазон мережі: {2}",
         )
+        .replace("{0}", ssid_val)
+        .replace("{1}", pw)
+        .replace("{2}", &band_lbl)
     } else {
-        "No hotspot is set up yet: click Edit to set its name, password, and band.".to_string()
+        i18n::tr("No hotspot is set up yet: click Edit to set its name, password, and band.")
+            .to_string()
     };
+    let hs_err_tr = tr_text(&st.hotspot_err).into_owned();
     let s_h = draw::measure_wrapped_height(text, &src_txt, inner_w, 12.0, scale, FontRole::UiRegular);
     let i_h = draw::measure_wrapped_height(text, &info_txt, inner_w, 12.0, scale, FontRole::UiRegular);
     let edit_h = if st.hotspot_editing {
@@ -3395,7 +5228,15 @@ fn render_page_hotspot(
             + if st.hotspot_err.is_empty() {
                 0
             } else {
-                sc(22.0, scale)
+                sc(6.0, scale)
+                    + draw::measure_wrapped_height(
+                        text,
+                        &hs_err_tr,
+                        inner_w,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                    )
             }
     } else {
         i_h + sc(12.0, scale) + btn_h
@@ -3417,7 +5258,7 @@ fn render_page_hotspot(
         inner_w,
         clip_top,
         clip_bot,
-        "Share my Internet connection from",
+        i18n::tr("Share my Internet connection from"),
         scale,
         pal,
     );
@@ -3428,27 +5269,33 @@ fn render_page_hotspot(
     cy += sc(12.0, scale);
     draw::fill_rect_clipped(
         surf,
-        x + pad,
-        cy - sc(6.0, scale),
-        inner_w,
-        sc(1.0, scale).max(1),
+        Rect::new(x + pad, cy - sc(6.0, scale), inner_w, sc(1.0, scale).max(1)),
         clip_top,
         clip_bot,
         pal.border,
     );
     if st.hotspot_editing {
-        let lbl_w = sc(124.0, scale);
+        let lbl_name = i18n::tr("Network name:");
+        let lbl_pw = i18n::tr("Password:");
+        let lbl_band = i18n::tr("Network band:");
+        let lbl_w = [lbl_name, lbl_pw, lbl_band]
+            .iter()
+            .map(|l| text.layout_line(l, 12.0, scale, FontRole::UiRegular).width_phys)
+            .max()
+            .unwrap_or(0)
+            .max(sc(110.0, scale))
+            + sc(14.0, scale);
         let fx = x + pad + lbl_w;
         let fw = (inner_w - lbl_w).max(120);
         let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular).ascent_phys;
 
         draw::draw_text_clipped(
             surf, text, x + pad, cy + sc(6.0, scale) + asc, fx - sc(6.0, scale),
-            clip_top, clip_bot, "Network name:", 12.0, scale, FontRole::UiRegular, pal.text,
+            clip_top, clip_bot, lbl_name, 12.0, scale, FontRole::UiRegular, pal.text,
         );
         let sr = Rect::new(fx, cy, fw, btn_h);
         draw::draw_text_field(
-            surf, text, sr, &st.hotspot_ssid_input, "Hotspot SSID",
+            surf, text, sr, &st.hotspot_ssid_input, i18n::tr("Hotspot SSID"),
             st.focused_field == Some(FieldId::HotspotSsid), !ro, false, false, scale, clip_top, clip_bot, pal,
         );
         if !ro {
@@ -3456,21 +5303,26 @@ fn render_page_hotspot(
         }
         cy += btn_h + sc(8.0, scale);
 
-        let gen_w = pill_btn_width(text, "Generate", 86.0, scale);
+        let gen_lbl = i18n::tr("Generate");
+        let gen_w = pill_btn_width(text, gen_lbl, 86.0, scale);
         let pw_w = (fw - gen_w - sc(8.0, scale)).max(80);
         draw::draw_text_clipped(
             surf, text, x + pad, cy + sc(6.0, scale) + asc, fx - sc(6.0, scale),
-            clip_top, clip_bot, "Password:", 12.0, scale, FontRole::UiRegular, pal.text,
+            clip_top, clip_bot, lbl_pw, 12.0, scale, FontRole::UiRegular, pal.text,
         );
         let pr = Rect::new(fx, cy, pw_w, btn_h);
-        let pw_ph = if hs.profile.is_some() { "Leave blank to keep current" } else { "8 to 63 characters" };
+        let pw_ph = if hs.profile.is_some() {
+            i18n::tr("Leave blank to keep current")
+        } else {
+            i18n::tr("8 to 63 characters")
+        };
         draw::draw_text_field(
             surf, text, pr, &st.hotspot_pw_input, pw_ph,
             st.focused_field == Some(FieldId::HotspotPw), !ro, false, false, scale, clip_top, clip_bot, pal,
         );
         let gr = Rect::new(fx + pw_w + sc(8.0, scale), cy, gen_w, btn_h);
         draw::draw_button(
-            surf, text, gr, "Generate", !ro, is_hovered_clipped(st, gr, clip_top, clip_bot),
+            surf, text, gr, gen_lbl, !ro, is_hovered_clipped(st, gr, clip_top, clip_bot),
             false, scale, clip_top, clip_bot, pal,
         );
         if !ro {
@@ -3481,15 +5333,16 @@ fn render_page_hotspot(
 
         draw::draw_text_clipped(
             surf, text, x + pad, cy + sc(6.0, scale) + asc, fx - sc(6.0, scale),
-            clip_top, clip_bot, "Network band:", 12.0, scale, FontRole::UiRegular, pal.text,
+            clip_top, clip_bot, lbl_band, 12.0, scale, FontRole::UiRegular, pal.text,
         );
-        let band_lbl = wifi::BANDS
+        let band_raw = wifi::BANDS
             .get(st.hotspot_band_idx)
             .map(|(_, l)| *l)
             .unwrap_or("Any available");
+        let band_lbl = tr_text(band_raw);
         let br = Rect::new(fx, cy, fw.min(sc(220.0, scale)), btn_h);
         draw::draw_dropdown(
-            surf, text, br, band_lbl, !ro, is_hovered_clipped(st, br, clip_top, clip_bot),
+            surf, text, br, &band_lbl, !ro, is_hovered_clipped(st, br, clip_top, clip_bot),
             scale, clip_top, clip_bot, pal,
         );
         if !ro {
@@ -3497,14 +5350,16 @@ fn render_page_hotspot(
         }
         cy += btn_h + sc(12.0, scale);
 
-        let save_r = Rect::new(x + pad, cy, pill_btn_width(text, "Save", 90.0, scale), btn_h);
-        let canc_r = Rect::new(save_r.x + save_r.w + sc(8.0, scale), cy, pill_btn_width(text, "Cancel", 90.0, scale), btn_h);
+        let save_lbl = i18n::tr("Save");
+        let canc_lbl = i18n::tr("Cancel");
+        let save_r = Rect::new(x + pad, cy, pill_btn_width(text, save_lbl, 90.0, scale), btn_h);
+        let canc_r = Rect::new(save_r.x + save_r.w + sc(8.0, scale), cy, pill_btn_width(text, canc_lbl, 90.0, scale), btn_h);
         draw::draw_button(
-            surf, text, save_r, "Save", !ro, is_hovered_clipped(st, save_r, clip_top, clip_bot),
+            surf, text, save_r, save_lbl, !ro, is_hovered_clipped(st, save_r, clip_top, clip_bot),
             true, scale, clip_top, clip_bot, pal,
         );
         draw::draw_button(
-            surf, text, canc_r, "Cancel", true, is_hovered_clipped(st, canc_r, clip_top, clip_bot),
+            surf, text, canc_r, canc_lbl, true, is_hovered_clipped(st, canc_r, clip_top, clip_bot),
             false, scale, clip_top, clip_bot, pal,
         );
         if !ro {
@@ -3514,7 +5369,7 @@ fn render_page_hotspot(
         if !st.hotspot_err.is_empty() {
             cy += btn_h + sc(6.0, scale);
             draw::draw_wrapped_text(
-                surf, text, x + pad, cy, inner_w, clip_top, clip_bot, &st.hotspot_err,
+                surf, text, x + pad, cy, inner_w, clip_top, clip_bot, &hs_err_tr,
                 11.5, scale, FontRole::UiRegular, pal.error_text,
             );
         }
@@ -3524,9 +5379,10 @@ fn render_page_hotspot(
             FontRole::UiRegular, pal.text,
         );
         cy += sc(12.0, scale);
-        let edit_r = Rect::new(x + pad, cy, pill_btn_width(text, "Edit", 88.0, scale), btn_h);
+        let edit_lbl = i18n::tr("Edit");
+        let edit_r = Rect::new(x + pad, cy, pill_btn_width(text, edit_lbl, 88.0, scale), btn_h);
         draw::draw_button(
-            surf, text, edit_r, "Edit", !ro, is_hovered_clipped(st, edit_r, clip_top, clip_bot),
+            surf, text, edit_r, edit_lbl, !ro, is_hovered_clipped(st, edit_r, clip_top, clip_bot),
             hs.profile.is_none(), scale, clip_top, clip_bot, pal,
         );
         if !ro {
@@ -3534,9 +5390,9 @@ fn render_page_hotspot(
         }
         if hs.profile.is_some() {
             let lbl = if st.hotspot_show_pw {
-                "Hide password"
+                i18n::tr("Hide password")
             } else {
-                "Show password"
+                i18n::tr("Show password")
             };
             let btn_r = Rect::new(
                 edit_r.x + edit_r.w + sc(8.0, scale),
@@ -3570,11 +5426,12 @@ fn render_page_hotspot(
     y += c2_h + sc(14.0, scale);
 
     if hs.on {
-        let head = format!(
-            "Devices connected: {} of {}",
-            hs.clients.len(),
-            K::HOTSPOT_MAX
-        );
+        let head = tr_tpl(
+            "Devices connected: {0} of {1}",
+            "Підключені пристрої: {0} із {1}",
+        )
+        .replace("{0}", &hs.clients.len().to_string())
+        .replace("{1}", &K::HOTSPOT_MAX.to_string());
         let rows_h = (hs.clients.len().max(1) as i32) * sc(22.0, scale);
         let c3_h = pad + sc(26.0, scale) + rows_h + pad;
         draw::draw_card_clipped(
@@ -3597,17 +5454,18 @@ fn render_page_hotspot(
                 inner_w,
                 clip_top,
                 clip_bot,
-                "No devices connected yet.",
+                i18n::tr("No devices connected yet."),
                 12.0,
                 scale,
                 FontRole::UiRegular,
                 pal.text_dim,
             );
         } else {
+            let no_name = i18n::tr("(no name)");
             for (mac, ip, name) in &hs.clients {
                 let line = format!(
                     "{}   {}   {}",
-                    if name.is_empty() { "(no name)" } else { name },
+                    if name.is_empty() { no_name } else { name.as_str() },
                     ip,
                     mac
                 );
@@ -3644,8 +5502,8 @@ fn render_page_vpn(
         w,
         clip_top,
         clip_bot,
-        "VPN",
-        "Manage WireGuard and OpenVPN tunnels, DNS leak protection, and kill switch",
+        i18n::tr("VPN"),
+        i18n::tr("Manage WireGuard and OpenVPN tunnels, DNS leak protection, and kill switch"),
         scale,
         pal,
     );
@@ -3653,14 +5511,15 @@ fn render_page_vpn(
     let inner_w = (w - 2 * pad).max(120);
     let btn_h = sc(30.0, scale);
 
-    let add_w = pill_btn_width(text, "Add a VPN connection…", 184.0, scale);
+    let add_lbl = i18n::tr("Add a VPN connection…");
+    let add_w = pill_btn_width(text, add_lbl, 184.0, scale);
     let add_r = Rect::new(x, y, add_w, btn_h);
     let can_add = st.gate.is_none() && st.snap.running;
     draw::draw_button(
         surf,
         text,
         add_r,
-        "Add a VPN connection…",
+        add_lbl,
         can_add,
         is_hovered_clipped(st, add_r, clip_top, clip_bot),
         true,
@@ -3681,10 +5540,10 @@ fn render_page_vpn(
         .filter(|p| p.kind == "vpn" || p.kind == "wireguard")
         .cloned()
         .collect();
-    vpns.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    vpns.sort_by_key(|a| a.id.to_lowercase());
 
     if vpns.is_empty() {
-        let empty_msg = "No VPN connection yet. Click \"Add a VPN connection…\" to import a WireGuard (.conf) or OpenVPN (.ovpn) file.";
+        let empty_msg = i18n::tr("No VPN connection yet. Click \"Add a VPN connection…\" to import a WireGuard (.conf) or OpenVPN (.ovpn) file.");
         let eh = draw::measure_wrapped_height(
             text,
             empty_msg,
@@ -3782,7 +5641,7 @@ fn render_page_vpn(
                 Some("wireguard") => "WireGuard",
                 Some("openvpn") => "OpenVPN",
                 Some(other) => other,
-                None => "VPN",
+                None => i18n::tr("VPN"),
             };
             let srv = if p.server.is_empty() {
                 String::new()
@@ -3792,9 +5651,9 @@ fn render_page_vpn(
             let sub = format!("{kind_w}{srv}");
 
             let status_pill = match p.active_state {
-                Some(K::AC_ACTIVATED) => Some(("Connected", true)),
-                Some(K::AC_ACTIVATING) => Some(("Connecting…", false)),
-                Some(K::AC_DEACTIVATING) => Some(("Disconnecting…", false)),
+                Some(K::AC_ACTIVATED) => Some((i18n::tr("Connected"), true)),
+                Some(K::AC_ACTIVATING) => Some((i18n::tr("Connecting…"), false)),
+                Some(K::AC_DEACTIVATING) => Some((i18n::tr("Disconnecting…"), false)),
                 _ => None,
             };
             let mut max_tx = r.x + r.w - sc(12.0, scale);
@@ -3880,30 +5739,42 @@ fn render_page_vpn(
         if let Some(sel) = vpns.iter().find(|p| p.uuid == sel_uuid) {
             let ro = st.gate.is_some();
             let on = sel.active.is_some();
-            let c_lbl = if on { "Disconnect" } else { "Connect" };
-            let b1 = Rect::new(x, y, pill_btn_width(text, c_lbl, 106.0, scale), btn_h);
-            let b2 = Rect::new(
-                b1.x + b1.w + sc(8.0, scale),
-                y,
-                pill_btn_width(text, "Advanced options", 140.0, scale),
-                btn_h,
-            );
-            let b3 = Rect::new(
-                b2.x + b2.w + sc(8.0, scale),
-                y,
-                pill_btn_width(text, "Remove", 92.0, scale),
-                btn_h,
-            );
+            let c_lbl = if on {
+                i18n::tr("Disconnect")
+            } else {
+                i18n::tr("Connect")
+            };
+            let adv_lbl = i18n::tr("Advanced options");
+            let rem_lbl = i18n::tr("Remove");
+            let b1_w = pill_btn_width(text, c_lbl, 106.0, scale);
+            let b2_w = pill_btn_width(text, adv_lbl, 140.0, scale);
+            let b3_w = pill_btn_width(text, rem_lbl, 92.0, scale);
+            let gap = sc(8.0, scale);
+            let mut bx = x;
+            let mut by = y;
+            let b1 = Rect::new(bx, by, b1_w, btn_h);
+            bx += b1_w + gap;
+            if bx + b2_w > x + w {
+                bx = x;
+                by += btn_h + gap;
+            }
+            let b2 = Rect::new(bx, by, b2_w, btn_h);
+            bx += b2_w + gap;
+            if bx + b3_w > x + w {
+                bx = x;
+                by += btn_h + gap;
+            }
+            let b3 = Rect::new(bx, by, b3_w, btn_h);
             draw::draw_button(
                 surf, text, b1, c_lbl, !ro, is_hovered_clipped(st, b1, clip_top, clip_bot),
                 !on, scale, clip_top, clip_bot, pal,
             );
             draw::draw_button(
-                surf, text, b2, "Advanced options", true,
+                surf, text, b2, adv_lbl, true,
                 is_hovered_clipped(st, b2, clip_top, clip_bot), false, scale, clip_top, clip_bot, pal,
             );
             draw::draw_button(
-                surf, text, b3, "Remove", !ro, is_hovered_clipped(st, b3, clip_top, clip_bot),
+                surf, text, b3, rem_lbl, !ro, is_hovered_clipped(st, b3, clip_top, clip_bot),
                 false, scale, clip_top, clip_bot, pal,
             );
             if !ro {
@@ -3932,7 +5803,7 @@ fn render_page_vpn(
                 HitAction::VpnOpenProps(sel.path.clone()),
                 CursorKind::Pointer,
             );
-            y += btn_h + sc(14.0, scale);
+            y = by + btn_h + sc(14.0, scale);
 
             // Selected VPN details elevated card
             let card_h = sc(162.0, scale);
@@ -3950,13 +5821,16 @@ fn render_page_vpn(
             let rx = sel.stats.rx_bytes.unwrap_or(0);
             let tx = sel.stats.tx_bytes.unwrap_or(0);
             let tr = if sel.active_state == Some(K::AC_ACTIVATED) {
-                format!(
-                    "Live traffic: Received {} · Sent {}",
-                    model::format_bytes(rx),
-                    model::format_bytes(tx)
+                let rx_s = tr_bytes(&model::format_bytes(rx));
+                let tx_s = tr_bytes(&model::format_bytes(tx));
+                tr_tpl(
+                    "Live traffic: Received {0} · Sent {1}",
+                    "Трафік наживо: отримано {0} · надіслано {1}",
                 )
+                .replace("{0}", &rx_s)
+                .replace("{1}", &tx_s)
             } else {
-                "Traffic: not connected".to_string()
+                i18n::tr("Traffic: not connected").to_string()
             };
             cy = draw::draw_wrapped_text(
                 surf, text, cx, cy, inner_w, clip_top, clip_bot, &tr, 11.5, scale,
@@ -3968,7 +5842,7 @@ fn render_page_vpn(
                 text,
                 cx,
                 cy,
-                "Block DNS leaks (route all DNS queries through this VPN)",
+                i18n::tr("Block DNS leaks (route all DNS queries through this VPN)"),
                 sel.dns_leak,
                 !ro,
                 scale,
@@ -3992,7 +5866,7 @@ fn render_page_vpn(
                 text,
                 cx,
                 cy,
-                "Allow local network (LAN, shared folders, printers)",
+                i18n::tr("Allow local network (LAN, shared folders, printers)"),
                 sel.allow_lan,
                 !ro,
                 scale,
@@ -4016,7 +5890,7 @@ fn render_page_vpn(
                 text,
                 cx,
                 cy,
-                "Connect automatically",
+                i18n::tr("Connect automatically"),
                 sel.autoconnect,
                 !ro,
                 scale,
@@ -4039,8 +5913,9 @@ fn render_page_vpn(
     }
 
     if !st.vpn_status_msg.is_empty() {
+        let msg = tr_text(&st.vpn_status_msg);
         y = draw::draw_wrapped_text(
-            surf, text, x, y, w, clip_top, clip_bot, &st.vpn_status_msg, 12.0, scale,
+            surf, text, x, y, w, clip_top, clip_bot, &msg, 12.0, scale,
             FontRole::UiRegular, pal.text_dim,
         );
         y += sc(10.0, scale);
@@ -4049,25 +5924,31 @@ fn render_page_vpn(
     // VPN Kill Switch elevated card
     let ks_txt = if st.kill_switch.active {
         let lan = if st.kill_switch.allow_lan {
-            "local network allowed"
+            i18n::tr("local network allowed")
         } else {
-            "local network blocked"
+            i18n::tr("local network blocked")
         };
-        format!(
-            "Active ({}; {lan}): all other outgoing traffic is blocked.",
-            if st.kill_switch.vpn_name.is_empty() {
-                "VPN"
-            } else {
-                &st.kill_switch.vpn_name
-            }
+        let vname = if st.kill_switch.vpn_name.is_empty() {
+            i18n::tr("VPN")
+        } else {
+            &st.kill_switch.vpn_name
+        };
+        tr_tpl(
+            "Active ({0}; {1}): all other outgoing traffic is blocked.",
+            "Активний ({0}; {1}): увесь інший вихідний трафік заблоковано.",
         )
+        .replace("{0}", vname)
+        .replace("{1}", lan)
     } else if !st.kill_switch.available {
-        "Requires the NFUA Firewall system helper, which is not installed.".to_string()
+        i18n::tr("Requires the NFUA Firewall system helper, which is not installed.").to_string()
     } else {
-        "Off: blocks all outgoing traffic outside the VPN tunnel if it disconnects.".to_string()
+        i18n::tr("Off: blocks all outgoing traffic outside the VPN tunnel if it disconnects.")
+            .to_string()
     };
+    let sw_w = draw::switch_width(text, scale);
+    let ks_max_w = (inner_w - sw_w - sc(20.0, scale)).max(100);
     let ks_th =
-        draw::measure_wrapped_height(text, &ks_txt, inner_w, 11.8, scale, FontRole::UiRegular);
+        draw::measure_wrapped_height(text, &ks_txt, ks_max_w, 11.8, scale, FontRole::UiRegular);
     let ks_h = pad + sc(26.0, scale) + ks_th + pad;
     draw::draw_card_clipped(
         surf,
@@ -4083,10 +5964,10 @@ fn render_page_vpn(
         text,
         ks_x,
         y + pad,
-        inner_w - sc(90.0, scale),
+        ks_max_w,
         clip_top,
         clip_bot,
-        "VPN Kill Switch",
+        i18n::tr("VPN Kill Switch"),
         scale,
         pal,
     );
@@ -4094,7 +5975,7 @@ fn render_page_vpn(
     let ks_sw = draw::draw_switch(
         surf,
         text,
-        x + w - pad - sc(82.0, scale),
+        x + w - pad - sw_w,
         y + pad - sc(2.0, scale),
         st.kill_switch.active,
         ks_can_toggle,
@@ -4114,7 +5995,7 @@ fn render_page_vpn(
         );
     }
     draw::draw_wrapped_text(
-        surf, text, ks_x, ks_y, inner_w - sc(96.0, scale), clip_top, clip_bot, &ks_txt, 11.8, scale,
+        surf, text, ks_x, ks_y, ks_max_w, clip_top, clip_bot, &ks_txt, 11.8, scale,
         FontRole::UiRegular, pal.text_dim,
     );
     y + ks_h
@@ -4141,8 +6022,8 @@ fn render_page_proxy(
         w,
         clip_top,
         clip_bot,
-        "Proxy",
-        "Configure automatic PAC scripts or a manual HTTP/HTTPS proxy server",
+        i18n::tr("Proxy"),
+        i18n::tr("Configure automatic PAC scripts or a manual HTTP/HTTPS proxy server"),
         scale,
         pal,
     );
@@ -4153,16 +6034,17 @@ fn render_page_proxy(
     let btn_h = sc(30.0, scale);
 
     // Card 1: Automatic proxy setup
-    let auto_desc = "A setup script (PAC file) from the network tells programs which proxy to use.";
+    let auto_desc = i18n::tr("A setup script (PAC file) from the network tells programs which proxy to use.");
     let ad_h =
         draw::measure_wrapped_height(text, auto_desc, inner_w, 11.8, scale, FontRole::UiRegular);
+    let script_err_tr = tr_text(&st.proxy_ui.script_err).into_owned();
     let err1_h = if st.proxy_ui.script_err.is_empty() {
         0
     } else {
         sc(4.0, scale)
             + draw::measure_wrapped_height(
                 text,
-                &st.proxy_ui.script_err,
+                &script_err_tr,
                 inner_w,
                 11.5,
                 scale,
@@ -4186,7 +6068,7 @@ fn render_page_proxy(
         inner_w,
         clip_top,
         clip_bot,
-        "Automatic proxy setup",
+        i18n::tr("Automatic proxy setup"),
         scale,
         pal,
     );
@@ -4210,7 +6092,7 @@ fn render_page_proxy(
     }
     cy += auto_sw.h + sc(12.0, scale);
     cy = draw::draw_wrapped_text(
-        surf, text, x + pad, cy, inner_w, clip_top, clip_bot, "Script address", 12.0, scale,
+        surf, text, x + pad, cy, inner_w, clip_top, clip_bot, i18n::tr("Script address"), 12.0, scale,
         FontRole::UiBold, pal.text,
     );
     cy += sc(4.0, scale);
@@ -4244,42 +6126,44 @@ fn render_page_proxy(
     cy += sf_r.h + sc(4.0, scale);
     if !st.proxy_ui.script_err.is_empty() {
         draw::draw_wrapped_text(
-            surf, text, x + pad, cy, inner_w, clip_top, clip_bot, &st.proxy_ui.script_err, 11.5,
+            surf, text, x + pad, cy, inner_w, clip_top, clip_bot, &script_err_tr, 11.5,
             scale, FontRole::UiRegular, pal.error_text,
         );
     }
     y += c1_h + sc(14.0, scale);
 
     // Card 2: Manual proxy setup
-    let man_desc = "Send web and file transfers through a proxy server.";
+    let man_desc = i18n::tr("Send web and file transfers through a proxy server.");
     let md_h =
         draw::measure_wrapped_height(text, man_desc, inner_w, 11.8, scale, FontRole::UiRegular);
-    let bypass_lbl = "Go straight, without the proxy, to these addresses (separate them with semicolons):";
+    let bypass_lbl = i18n::tr("Go straight, without the proxy, to these addresses (separate them with semicolons):");
     let bl_h =
         draw::measure_wrapped_height(text, bypass_lbl, inner_w, 12.0, scale, FontRole::UiRegular);
+    let host_err_tr = tr_text(&st.proxy_ui.host_err).into_owned();
     let err2_h = if st.proxy_ui.host_err.is_empty() {
         0
     } else {
         sc(4.0, scale)
             + draw::measure_wrapped_height(
                 text,
-                &st.proxy_ui.host_err,
+                &host_err_tr,
                 inner_w,
                 11.5,
                 scale,
                 FontRole::UiRegular,
             )
     };
-    let foot_note = "Web browsers and command-line programs read the proxy when you sign in: sign out and in again after a change. A setup script reaches only programs that ask the desktop.";
+    let foot_note = i18n::tr("Web browsers and command-line programs read the proxy when you sign in: sign out and in again after a change. A setup script reaches only programs that ask the desktop.");
     let fn_h =
         draw::measure_wrapped_height(text, foot_note, inner_w, 11.4, scale, FontRole::UiRegular);
+    let status_tr = tr_text(&st.proxy_ui.status_msg).into_owned();
     let st_h = if st.proxy_ui.status_msg.is_empty() {
         0
     } else {
         sc(6.0, scale)
             + draw::measure_wrapped_height(
                 text,
-                &st.proxy_ui.status_msg,
+                &status_tr,
                 inner_w,
                 11.8,
                 scale,
@@ -4325,7 +6209,7 @@ fn render_page_proxy(
         inner_w,
         clip_top,
         clip_bot,
-        "Manual proxy setup",
+        i18n::tr("Manual proxy setup"),
         scale,
         pal,
     );
@@ -4354,11 +6238,11 @@ fn render_page_proxy(
     let host_w = (inner_w - port_w - gap).max(sc(120.0, scale));
     let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiBold).ascent_phys;
     draw::draw_text_clipped(
-        surf, text, x + pad, my + asc, x + pad + host_w, clip_top, clip_bot, "Address", 12.0,
+        surf, text, x + pad, my + asc, x + pad + host_w, clip_top, clip_bot, i18n::tr("Address"), 12.0,
         scale, FontRole::UiBold, pal.text,
     );
     draw::draw_text_clipped(
-        surf, text, x + pad + host_w + gap, my + asc, x + pad + inner_w, clip_top, clip_bot, "Port",
+        surf, text, x + pad + host_w + gap, my + asc, x + pad + inner_w, clip_top, clip_bot, i18n::tr("Port"),
         12.0, scale, FontRole::UiBold, pal.text,
     );
     my += sc(20.0, scale);
@@ -4417,7 +6301,7 @@ fn render_page_proxy(
     my += hf_r.h + sc(4.0, scale);
     if !st.proxy_ui.host_err.is_empty() {
         my = draw::draw_wrapped_text(
-            surf, text, x + pad, my, inner_w, clip_top, clip_bot, &st.proxy_ui.host_err, 11.5,
+            surf, text, x + pad, my, inner_w, clip_top, clip_bot, &host_err_tr, 11.5,
             scale, FontRole::UiRegular, pal.error_text,
         );
     }
@@ -4434,7 +6318,7 @@ fn render_page_proxy(
         text,
         bf_r,
         &st.proxy_ui.bypass,
-        "*.intra.example; 192.0.2.0/24",
+        i18n::tr("*.intra.example; 192.0.2.0/24"),
         st.focused_field == Some(FieldId::ProxyBypass),
         man_en,
         !st.proxy_ui.bypass_err.is_empty(),
@@ -4461,7 +6345,7 @@ fn render_page_proxy(
         text,
         x + pad,
         my,
-        "Don't use the proxy server for local (intranet) addresses",
+        i18n::tr("Don't use the proxy server for local (intranet) addresses"),
         st.proxy_ui.bypass_local,
         man_en,
         scale,
@@ -4481,12 +6365,13 @@ fn render_page_proxy(
     }
     my += local_r.h + sc(14.0, scale);
 
-    let save_r = Rect::new(x + pad, my, pill_btn_width(text, "Save", 92.0, scale), btn_h);
+    let save_lbl = i18n::tr("Save");
+    let save_r = Rect::new(x + pad, my, pill_btn_width(text, save_lbl, 92.0, scale), btn_h);
     draw::draw_button(
         surf,
         text,
         save_r,
-        "Save",
+        save_lbl,
         !ro,
         is_hovered_clipped(st, save_r, clip_top, clip_bot),
         true,
@@ -4499,13 +6384,14 @@ fn render_page_proxy(
         push_hit_clipped(st, save_r, clip_top, clip_bot, HitAction::ProxySave, CursorKind::Pointer);
     }
     if st.proxy_ui.has_backup && !ro {
-        let u_w = pill_btn_width(text, "Restore previous", 138.0, scale);
+        let restore_lbl = i18n::tr("Restore previous");
+        let u_w = pill_btn_width(text, restore_lbl, 138.0, scale);
         let u_r = Rect::new(save_r.x + save_r.w + sc(10.0, scale), my, u_w, btn_h);
         draw::draw_button(
             surf,
             text,
             u_r,
-            "Restore previous",
+            restore_lbl,
             true,
             is_hovered_clipped(st, u_r, clip_top, clip_bot),
             false,
@@ -4525,7 +6411,7 @@ fn render_page_proxy(
     if !st.proxy_ui.status_msg.is_empty() {
         my += sc(6.0, scale);
         draw::draw_wrapped_text(
-            surf, text, x + pad, my, inner_w, clip_top, clip_bot, &st.proxy_ui.status_msg, 11.8,
+            surf, text, x + pad, my, inner_w, clip_top, clip_bot, &status_tr, 11.8,
             scale, FontRole::UiRegular, pal.text_dim,
         );
     }
@@ -4574,10 +6460,11 @@ fn render_adapters(
         push_hit(st, r, act, CursorKind::Pointer);
         mx += mw + sc(2.0, scale);
     };
-    add_menu("View", HitAction::MenuView);
-    add_menu("Help", HitAction::MenuHelp);
+    add_menu(i18n::tr("View"), HitAction::MenuView);
+    add_menu(i18n::tr("Help"), HitAction::MenuHelp);
     if !st.view_stack.is_empty() {
-        let lay = text.layout_line("‹ Back to Network Settings", 11.8, scale, FontRole::UiBold);
+        let back_lbl = tr_text("‹ Back to Network Settings");
+        let lay = text.layout_line(&back_lbl, 11.8, scale, FontRole::UiBold);
         let bw = lay.width_phys + sc(18.0, scale);
         let br = Rect::new(w - bw - sc(8.0, scale), sc(3.0, scale), bw, mb_h - sc(6.0, scale));
         if is_hovered(st, br) {
@@ -4591,7 +6478,7 @@ fn render_adapters(
             br.x + sc(9.0, scale),
             br.y + (br.h + lay.ascent_phys - lay.descent_phys) / 2,
             w,
-            "‹ Back to Network Settings",
+            &back_lbl,
             11.8,
             scale,
             FontRole::UiBold,
@@ -4600,12 +6487,7 @@ fn render_adapters(
         push_hit(st, br, HitAction::ReturnView, CursorKind::Pointer);
     }
 
-    // Toolbar
-    let tb_y = mb_h;
-    let tb_h = sc(40.0, scale);
-    surf.fill_rect(0, tb_y, w, tb_h, pal.nav);
-    surf.fill_rect(0, tb_y + tb_h - line_t, w, line_t, pal.border);
-
+    // Toolbar (auto-wraps onto a second row on narrow windows or longer translations)
     let sel_dev = st
         .adapter_selected_iface
         .as_deref()
@@ -4618,9 +6500,9 @@ fn render_adapters(
         .and_then(|d| model::profile_for_device(&st.snap, d))
         .is_some();
     let dis_label = if sel_dev.as_ref().map(|d| d.disabled).unwrap_or(false) {
-        "Enable device"
+        i18n::tr("Enable device")
     } else {
-        "Disable device"
+        i18n::tr("Disable device")
     };
 
     let tools: &[(&str, &str, bool, HitAction)] = &[
@@ -4632,39 +6514,55 @@ fn render_adapters(
         ),
         (
             "network.tool-diagnose",
-            "Diagnose",
+            i18n::tr("Diagnose"),
             has_sel,
             HitAction::AdapterToolDiagnose,
         ),
         (
             "network.tool-rename",
-            "Rename",
+            i18n::tr("Rename"),
             has_sel && !ro && has_prof,
             HitAction::AdapterToolRename,
         ),
         (
             "network.tool-status",
-            "View status",
+            i18n::tr("View status"),
             has_sel,
             HitAction::AdapterToolStatus,
         ),
         (
             "network.tool-properties",
-            "Properties",
+            i18n::tr("Properties"),
             has_sel && has_prof,
             HitAction::AdapterToolProps,
         ),
     ];
 
+    let tool_btn_h = sc(30.0, scale);
+    let row_step = sc(34.0, scale);
+    let mut tool_rects = Vec::with_capacity(tools.len());
     let mut tx = sc(10.0, scale);
-    let tic = sc(15.0, scale) as u32;
-    for (slot, label, enabled, act) in tools {
+    let mut row_idx = 0;
+    for (_, label, _, _) in tools {
         let lay = text.layout_line(label, 11.8, scale, FontRole::UiRegular);
         let tw = sc(28.0, scale) + lay.width_phys + sc(12.0, scale);
-        if tx + tw > w - sc(6.0, scale) {
-            break;
+        if tx > sc(10.0, scale) && tx + tw > w - sc(6.0, scale) {
+            tx = sc(10.0, scale);
+            row_idx += 1;
         }
-        let r = Rect::new(tx, tb_y + sc(5.0, scale), tw, tb_h - sc(10.0, scale));
+        tool_rects.push((tx, row_idx, tw, lay));
+        tx += tw + sc(6.0, scale);
+    }
+
+    let tb_y = mb_h;
+    let tb_h = sc(10.0, scale) + (row_idx + 1) * row_step;
+    surf.fill_rect(0, tb_y, w, tb_h, pal.nav);
+    surf.fill_rect(0, tb_y + tb_h - line_t, w, line_t, pal.border);
+
+    let tic = sc(15.0, scale) as u32;
+    for ((slot, label, enabled, act), (rx, ridx, tw, lay)) in tools.iter().zip(tool_rects) {
+        let ry = tb_y + sc(5.0, scale) + ridx * row_step;
+        let r = Rect::new(rx, ry, tw, tool_btn_h);
         let rr = ModernTokens::radius_px(pal.tok.r_tile, r.w, r.h, scale);
         let hov = *enabled && is_hovered(st, r);
         if hov {
@@ -4696,12 +6594,11 @@ fn render_adapters(
         if *enabled {
             push_hit(st, r, act.clone(), CursorKind::Pointer);
         }
-        tx += tw + sc(6.0, scale);
     }
 
     let mut body_y = tb_y + tb_h;
     let bmsg = banner_message(st);
-    body_y += draw_banner(surf, text, 0, body_y, w, &bmsg, pal, scale);
+    body_y += draw_banner(surf, text, (0, body_y, w), &bmsg, pal, scale);
 
     let devs: Vec<_> = model::visible_devices(&st.snap, st.show_hidden_adapters)
         .into_iter()
@@ -4744,11 +6641,11 @@ fn render_adapters(
 
         let cw = details_column_widths(card_w - sc(24.0, scale), scale);
         let cols = [
-            ("Name", cw[0]),
-            ("Status", cw[1]),
-            ("Device name", cw[2]),
-            ("Connectivity", cw[3]),
-            ("Kind", cw[4]),
+            (i18n::tr("Name"), cw[0]),
+            (i18n::tr("Status"), cw[1]),
+            (i18n::tr("Device name"), cw[2]),
+            (i18n::tr("Connectivity"), cw[3]),
+            (i18n::tr("Kind"), cw[4]),
         ];
         let asc = text.layout_line("Ag", 11.8, scale, FontRole::UiBold).ascent_phys;
         let mut cx = card_x + sc(12.0, scale);
@@ -4797,19 +6694,23 @@ fn render_adapters(
                 );
             }
             let vals = [
-                model::tile_name(&st.snap, d),
-                model::adapter_status_line(d),
+                tr_text(&model::tile_name(&st.snap, d)).into_owned(),
+                tr_text(&model::adapter_status_line(d)).into_owned(),
                 if d.description.is_empty() {
                     d.iface.clone()
                 } else {
                     d.description.clone()
                 },
                 if d.state == K::ACTIVATED {
-                    model::ip_connectivity_text(d, 4).to_string()
+                    tr_text(model::ip_connectivity_text(d, 4)).into_owned()
                 } else {
                     String::new()
                 },
-                K::kind_word(&d.kind),
+                if d.usb_tether.is_some() {
+                    tr_text("Cellular · Metered").into_owned()
+                } else {
+                    tr_text(&K::kind_word(&d.kind)).into_owned()
+                },
             ];
             let mut rx = card_x + sc(12.0, scale);
             for (i, (_, cw)) in cols.iter().enumerate() {
@@ -4940,51 +6841,97 @@ fn render_adapters(
             }
             let text_x = well_x + well_sz + sc(12.0, scale);
             let max_tw = (r.x + r.w - text_x - sc(10.0, scale)).max(40);
-            let line1 = model::tile_name(&st.snap, d);
-            let line2 = model::adapter_status_line(d);
+            let line1 = tr_text(&model::tile_name(&st.snap, d)).into_owned();
+            let line2 = tr_text(&model::adapter_status_line(d)).into_owned();
             let line3 = if d.description.is_empty() {
                 d.iface.clone()
             } else {
                 d.description.clone()
             };
-            let y0 = r.y + sc(10.0, scale);
-            if st.adapter_renaming_iface.as_deref() == Some(d.iface.as_str()) {
-                let edit_r = Rect::new(text_x, y0 - sc(2.0, scale), max_tw, sc(24.0, scale));
-                draw::draw_text_field(
-                    surf, text, edit_r, &st.adapter_rename_buf, "", true, true, false, false,
-                    scale, clip_top, clip_bot, pal,
-                );
-            } else {
+            if d.usb_tether.is_some() && st.adapter_renaming_iface.as_deref() != Some(d.iface.as_str()) {
+                let y0 = r.y + sc(7.0, scale);
                 let e1 = text.elide_right(&line1, max_tw, 12.2, scale, FontRole::UiBold);
                 draw::draw_text_clipped(
                     surf, text, text_x, y0 + asc, text_x + max_tw, clip_top, clip_bot, &e1, 12.2,
                     scale, FontRole::UiBold, pal.text,
                 );
-            }
-            let e2 = text.elide_right(&line2, max_tw, 11.4, scale, FontRole::UiRegular);
-            let e3 = text.elide_right(&line3, max_tw, 11.2, scale, FontRole::UiRegular);
-            draw::draw_text_clipped(
-                surf,
-                text,
-                text_x,
-                y0 + lh + asc,
-                text_x + max_tw,
-                clip_top,
-                clip_bot,
-                &e2,
-                11.4,
-                scale,
-                FontRole::UiRegular,
-                if d.state == K::ACTIVATED {
-                    ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                let cell_lbl = tr_text("Cellular · Metered").into_owned();
+                let cell_w = draw::measure_status_pill_w(text, &cell_lbl, false, scale).min(max_tw);
+                let cell_h = sc(18.0, scale);
+                let cell_r = Rect::new(text_x, y0 + sc(17.0, scale), cell_w, cell_h);
+                draw::draw_status_pill(
+                    surf,
+                    text,
+                    cell_r,
+                    &cell_lbl,
+                    pal.yellow_bg,
+                    pal.yellow_line,
+                    ensure_visible_on_bg(pal.yellow, pal.yellow_bg, 4.5),
+                    None,
+                    scale,
+                    clip_top,
+                    clip_bot,
+                );
+                let foot_line = format!("{line2} · {}", d.iface);
+                let e3 = text.elide_right(&foot_line, max_tw, 11.2, scale, FontRole::UiRegular);
+                draw::draw_text_clipped(
+                    surf,
+                    text,
+                    text_x,
+                    y0 + sc(39.0, scale) + asc,
+                    text_x + max_tw,
+                    clip_top,
+                    clip_bot,
+                    &e3,
+                    11.2,
+                    scale,
+                    FontRole::UiRegular,
+                    if d.state == K::ACTIVATED {
+                        ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                    } else {
+                        pal.text_dim
+                    },
+                );
+            } else {
+                let y0 = r.y + sc(10.0, scale);
+                if st.adapter_renaming_iface.as_deref() == Some(d.iface.as_str()) {
+                    let edit_r = Rect::new(text_x, y0 - sc(2.0, scale), max_tw, sc(24.0, scale));
+                    draw::draw_text_field(
+                        surf, text, edit_r, &st.adapter_rename_buf, "", true, true, false, false,
+                        scale, clip_top, clip_bot, pal,
+                    );
                 } else {
-                    pal.text_dim
-                },
-            );
-            draw::draw_text_clipped(
-                surf, text, text_x, y0 + lh * 2 + asc, text_x + max_tw, clip_top, clip_bot, &e3,
-                11.2, scale, FontRole::UiRegular, pal.text_dim,
-            );
+                    let e1 = text.elide_right(&line1, max_tw, 12.2, scale, FontRole::UiBold);
+                    draw::draw_text_clipped(
+                        surf, text, text_x, y0 + asc, text_x + max_tw, clip_top, clip_bot, &e1, 12.2,
+                        scale, FontRole::UiBold, pal.text,
+                    );
+                }
+                let e2 = text.elide_right(&line2, max_tw, 11.4, scale, FontRole::UiRegular);
+                let e3 = text.elide_right(&line3, max_tw, 11.2, scale, FontRole::UiRegular);
+                draw::draw_text_clipped(
+                    surf,
+                    text,
+                    text_x,
+                    y0 + lh + asc,
+                    text_x + max_tw,
+                    clip_top,
+                    clip_bot,
+                    &e2,
+                    11.4,
+                    scale,
+                    FontRole::UiRegular,
+                    if d.state == K::ACTIVATED {
+                        ensure_visible_on_bg(pal.green, pal.card, 4.5)
+                    } else {
+                        pal.text_dim
+                    },
+                );
+                draw::draw_text_clipped(
+                    surf, text, text_x, y0 + lh * 2 + asc, text_x + max_tw, clip_top, clip_bot, &e3,
+                    11.2, scale, FontRole::UiRegular, pal.text_dim,
+                );
+            }
             push_hit_clipped(
                 st,
                 r,
@@ -5037,67 +6984,74 @@ fn render_status_dialog(
     let is_wifi = dev.as_ref().map(|d| d.kind == "wifi").unwrap_or(false);
     let conn_h = sc(if is_wifi { 220.0 } else { 184.0 }, scale);
     let conn_r = Rect::new(pad, pad, iw, conn_h);
-    draw::draw_groupbox(surf, text, conn_r, "Connection", pal.page, scale, 0, h, pal);
+    draw::draw_groupbox(surf, text, conn_r, i18n::tr("Connection"), pal.page, scale, 0, h, pal);
 
     let mut rows: Vec<(&str, String)> = Vec::new();
     if let Some(ref d) = dev {
         let on = d.state == K::ACTIVATED;
         rows.push((
-            "IPv4 Connectivity:",
+            i18n::tr("IPv4 Connectivity:"),
             if on {
-                model::ip_connectivity_text(d, 4).into()
+                tr_text(model::ip_connectivity_text(d, 4)).into_owned()
             } else {
-                "No network access".into()
+                i18n::tr("No network access").to_string()
             },
         ));
         rows.push((
-            "IPv6 Connectivity:",
+            i18n::tr("IPv6 Connectivity:"),
             if on {
-                model::ip_connectivity_text(d, 6).into()
+                tr_text(model::ip_connectivity_text(d, 6)).into_owned()
             } else {
-                "No network access".into()
+                i18n::tr("No network access").to_string()
             },
         ));
         let media = if on {
-            "Enabled".to_string()
+            i18n::tr("Enabled").to_string()
         } else if d.disabled {
-            "Disabled".to_string()
+            i18n::tr("Disabled").to_string()
         } else {
-            model::device_state_text(d)
+            tr_text(&model::device_state_text(d)).into_owned()
         };
-        rows.push(("Media State:", media));
+        rows.push((i18n::tr("Media State:"), media));
         if is_wifi {
             let ap = d.networks.iter().find(|n| n.connected);
-            rows.push(("SSID:", ap.map(|a| a.ssid.clone()).unwrap_or_default()));
+            rows.push((i18n::tr("SSID:"), ap.map(|a| a.ssid.clone()).unwrap_or_default()));
             rows.push((
-                "Signal Quality:",
+                i18n::tr("Signal Quality:"),
                 ap.map(|a| format!("{}%", a.strength)).unwrap_or_default(),
             ));
         }
         let elapsed = st.status_started.elapsed().as_secs_f64();
         let dur = if on {
             d.age
-                .map(|a| linkinfo::duration_text(Some(a + elapsed)))
+                .map(|a| tr_duration(&linkinfo::duration_text(Some(a + elapsed))))
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        rows.push(("Duration:", dur));
+        rows.push((i18n::tr("Duration:"), dur));
         rows.push((
-            "Speed:",
+            i18n::tr("Speed:"),
             if on {
-                model::speed_text(d.speed)
+                tr_speed(&model::speed_text(d.speed))
             } else {
                 String::new()
             },
         ));
     } else {
-        rows.push(("Media State:", "The adapter is gone".to_string()));
+        rows.push((i18n::tr("Media State:"), i18n::tr("The adapter is gone").to_string()));
     }
 
     let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular).ascent_phys;
     let mut ry = conn_r.y + sc(34.0, scale);
-    let col2_x = conn_r.x + sc(166.0, scale);
+    let max_key_w = rows
+        .iter()
+        .map(|(k, _)| text.layout_line(k, 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let col2_x = (conn_r.x + sc(28.0, scale) + max_key_w)
+        .max(conn_r.x + sc(166.0, scale))
+        .min(conn_r.x + conn_r.w / 2 + sc(30.0, scale));
     for (k, v) in &rows {
         surf.draw_text(
             text,
@@ -5123,15 +7077,16 @@ fn render_status_dialog(
         );
         ry += sc(21.0, scale);
     }
+    let det_lbl = i18n::tr("Details…");
     let det_r = Rect::new(
         conn_r.x + sc(14.0, scale),
         conn_r.y + conn_h - sc(40.0, scale),
-        pill_btn_width(text, "Details…", 118.0, scale),
+        pill_btn_width(text, det_lbl, 118.0, scale),
         sc(28.0, scale),
     );
     let det_en = dev.as_ref().map(|d| d.state == K::ACTIVATED).unwrap_or(false);
     draw::draw_button(
-        surf, text, det_r, "Details…", det_en, is_hovered(st, det_r), false, scale, 0, h, pal,
+        surf, text, det_r, det_lbl, det_en, is_hovered(st, det_r), false, scale, 0, h, pal,
     );
     if det_en {
         push_hit(
@@ -5146,7 +7101,7 @@ fn render_status_dialog(
     let act_y = conn_r.y + conn_h + sc(12.0, scale);
     let act_h = sc(108.0, scale);
     let act_r = Rect::new(pad, act_y, iw, act_h);
-    draw::draw_groupbox(surf, text, act_r, "Activity", pal.page, scale, 0, h, pal);
+    draw::draw_groupbox(surf, text, act_r, i18n::tr("Activity"), pal.page, scale, 0, h, pal);
 
     let live_stats = dev
         .as_ref()
@@ -5164,15 +7119,21 @@ fn render_status_dialog(
         })
         .unwrap_or_default();
 
-    let sent_col = act_r.x + iw - sc(144.0, scale);
+    let sent_lbl = i18n::tr("Sent");
+    let recv_lbl = i18n::tr("Received");
+    let recv_w = text
+        .layout_line(recv_lbl, 12.0, scale, FontRole::UiRegular)
+        .width_phys;
     let recv_col = act_r.x + iw - sc(16.0, scale);
+    let sent_col = (recv_col - recv_w.max(sc(96.0, scale)) - sc(26.0, scale))
+        .min(act_r.x + iw - sc(144.0, scale));
     let ay0 = act_r.y + sc(34.0, scale);
     surf.draw_text(
         text,
         act_r.x + sc(14.0, scale),
         ay0 + sc(22.0, scale) + asc,
         sent_col,
-        "Bytes:",
+        i18n::tr("Bytes:"),
         12.0,
         scale,
         FontRole::UiRegular,
@@ -5183,7 +7144,7 @@ fn render_status_dialog(
         act_r.x + sc(14.0, scale),
         ay0 + sc(44.0, scale) + asc,
         sent_col,
-        "Packets:",
+        i18n::tr("Packets:"),
         12.0,
         scale,
         FontRole::UiRegular,
@@ -5203,8 +7164,8 @@ fn render_status_dialog(
             col,
         );
     };
-    draw_right(sent_col, ay0, "Sent", pal.text_dim);
-    draw_right(recv_col, ay0, "Received", pal.text_dim);
+    draw_right(sent_col, ay0, sent_lbl, pal.text_dim);
+    draw_right(recv_col, ay0, recv_lbl, pal.text_dim);
     draw_right(
         sent_col,
         ay0 + sc(22.0, scale),
@@ -5232,10 +7193,16 @@ fn render_status_dialog(
 
     // Action buttons: Properties | Disable | Diagnose
     let brow_y = act_r.y + act_h + sc(14.0, scale);
-    let b_w = sc(102.0, scale);
-    let p_r = Rect::new(pad, brow_y, b_w, btn_h);
-    let d_r = Rect::new(p_r.x + b_w + sc(8.0, scale), brow_y, b_w, btn_h);
-    let g_r = Rect::new(d_r.x + b_w + sc(8.0, scale), brow_y, b_w, btn_h);
+    let prop_lbl = i18n::tr("Properties");
+    let dis_lbl = i18n::tr("Disable");
+    let diag_lbl = i18n::tr("Diagnose");
+    let pw = pill_btn_width(text, prop_lbl, 96.0, scale);
+    let dw = pill_btn_width(text, dis_lbl, 92.0, scale);
+    let gw = pill_btn_width(text, diag_lbl, 96.0, scale);
+    let bgap = sc(8.0, scale);
+    let p_r = Rect::new(pad, brow_y, pw, btn_h);
+    let d_r = Rect::new(p_r.x + pw + bgap, brow_y, dw, btn_h);
+    let g_r = Rect::new(d_r.x + dw + bgap, brow_y, gw, btn_h);
     let has_prof = dev
         .as_ref()
         .and_then(|d| model::profile_for_device(&st.snap, d))
@@ -5246,13 +7213,13 @@ fn render_status_dialog(
             .map(|d| d.managed && !d.disabled)
             .unwrap_or(false);
     draw::draw_button(
-        surf, text, p_r, "Properties", has_prof, is_hovered(st, p_r), false, scale, 0, h, pal,
+        surf, text, p_r, prop_lbl, has_prof, is_hovered(st, p_r), false, scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, d_r, "Disable", can_dis, is_hovered(st, d_r), false, scale, 0, h, pal,
+        surf, text, d_r, dis_lbl, can_dis, is_hovered(st, d_r), false, scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, g_r, "Diagnose", dev.is_some(), is_hovered(st, g_r), false, scale, 0, h, pal,
+        surf, text, g_r, diag_lbl, dev.is_some(), is_hovered(st, g_r), false, scale, 0, h, pal,
     );
     if has_prof {
         push_hit(st, p_r, HitAction::StatusOpenProps(iface.to_string()), CursorKind::Pointer);
@@ -5265,9 +7232,11 @@ fn render_status_dialog(
     }
 
     // Close primary pill
-    let close_r = Rect::new(w - pad - sc(96.0, scale), h - sc(44.0, scale), sc(96.0, scale), btn_h);
+    let close_lbl = i18n::tr("Close");
+    let close_w = pill_btn_width(text, close_lbl, 96.0, scale);
+    let close_r = Rect::new(w - pad - close_w, h - sc(44.0, scale), close_w, btn_h);
     draw::draw_button(
-        surf, text, close_r, "Close", true, is_hovered(st, close_r), true, scale, 0, h, pal,
+        surf, text, close_r, close_lbl, true, is_hovered(st, close_r), true, scale, 0, h, pal,
     );
     push_hit(
         st,
@@ -5302,7 +7271,7 @@ fn render_details_dialog(
         w - 2 * pad,
         0,
         h,
-        "Network Connection Details",
+        i18n::tr("Network Connection Details"),
         scale,
         pal,
     );
@@ -5334,14 +7303,32 @@ fn render_details_dialog(
     );
     surf.fill_rect(pad + line_t, list_y + hdr_h, list_w - 2 * line_t, line_t, pal.border);
 
-    let col0_w = sc(224.0, scale);
+    let raw_rows = model::find_device(&st.snap, iface)
+        .map(model::detail_rows)
+        .unwrap_or_else(|| vec![("The adapter is gone".into(), String::new())]);
+    let rows: Vec<(String, String)> = raw_rows
+        .into_iter()
+        .map(|(k, v)| {
+            let tv = tr_detail_val(&k, &v).into_owned();
+            let tk = tr_detail_key(&k).into_owned();
+            (tk, tv)
+        })
+        .collect();
+    let max_k_w = rows
+        .iter()
+        .map(|(k, _)| text.layout_line(k, 11.8, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let col0_w = (max_k_w + sc(24.0, scale))
+        .max(sc(224.0, scale))
+        .min((list_w * 52) / 100);
     let asc = text.layout_line("Ag", 11.8, scale, FontRole::UiBold).ascent_phys;
     surf.draw_text(
         text,
         pad + sc(12.0, scale),
         list_y + sc(7.0, scale) + asc,
         pad + col0_w,
-        "Property",
+        i18n::tr("Property"),
         11.8,
         scale,
         FontRole::UiBold,
@@ -5352,16 +7339,12 @@ fn render_details_dialog(
         pad + col0_w + sc(8.0, scale),
         list_y + sc(7.0, scale) + asc,
         pad + list_w - sc(12.0, scale),
-        "Value",
+        i18n::tr("Value"),
         11.8,
         scale,
         FontRole::UiBold,
         pal.text_dim,
     );
-
-    let rows = model::find_device(&st.snap, iface)
-        .map(model::detail_rows)
-        .unwrap_or_else(|| vec![("The adapter is gone".into(), String::new())]);
     let row_h = sc(24.0, scale);
     let clip_top = list_y + hdr_h + line_t;
     let clip_bot = list_y + list_h - line_t;
@@ -5422,10 +7405,13 @@ fn render_details_dialog(
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let copy_r = Rect::new(pad, by, pill_btn_width(text, "Copy", 88.0, scale), btn_h);
-    let close_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), btn_h);
-    draw::draw_button(surf, text, copy_r, "Copy", true, is_hovered(st, copy_r), false, scale, 0, h, pal);
-    draw::draw_button(surf, text, close_r, "Close", true, is_hovered(st, close_r), true, scale, 0, h, pal);
+    let copy_lbl = i18n::tr("Copy");
+    let close_lbl = i18n::tr("Close");
+    let copy_r = Rect::new(pad, by, pill_btn_width(text, copy_lbl, 88.0, scale), btn_h);
+    let close_w = pill_btn_width(text, close_lbl, 92.0, scale);
+    let close_r = Rect::new(w - pad - close_w, by, close_w, btn_h);
+    draw::draw_button(surf, text, copy_r, copy_lbl, true, is_hovered(st, copy_r), false, scale, 0, h, pal);
+    draw::draw_button(surf, text, close_r, close_lbl, true, is_hovered(st, close_r), true, scale, 0, h, pal);
     push_hit(st, copy_r, HitAction::DetailsCopy, CursorKind::Pointer);
     push_hit(
         st,
@@ -5474,7 +7460,7 @@ fn render_properties_dialog(
         ix,
         y + asc,
         ix + iw,
-        "Connect using:",
+        i18n::tr("Connect using:"),
         12.0,
         scale,
         FontRole::UiBold,
@@ -5505,7 +7491,7 @@ fn render_properties_dialog(
         prof.as_ref()
             .filter(|p| !p.interface.is_empty())
             .map(|p| p.interface.clone())
-            .unwrap_or_else(|| "any matching adapter".to_string())
+            .unwrap_or_else(|| i18n::tr("any matching adapter").to_string())
     };
     let u_elided = text.elide_right(&using_txt, iw - sc(38.0, scale), 12.0, scale, FontRole::UiRegular);
     surf.draw_text(
@@ -5527,10 +7513,11 @@ fn render_properties_dialog(
         .and_then(|p| K::link_section(&p.prof_type))
         .is_some();
     if has_link {
-        let cw = pill_btn_width(text, "Configure…", 112.0, scale);
+        let cfg_lbl = i18n::tr("Configure…");
+        let cw = pill_btn_width(text, cfg_lbl, 112.0, scale);
         let cfg_r = Rect::new(ix + iw - cw, y, cw, btn_h);
         draw::draw_button(
-            surf, text, cfg_r, "Configure…", true, is_hovered(st, cfg_r), false, scale, 0, h, pal,
+            surf, text, cfg_r, cfg_lbl, true, is_hovered(st, cfg_r), false, scale, 0, h, pal,
         );
         push_hit(st, cfg_r, HitAction::PropsOpenConfigure, CursorKind::Pointer);
         y += btn_h + sc(10.0, scale);
@@ -5541,7 +7528,7 @@ fn render_properties_dialog(
         ix,
         y + asc,
         ix + iw,
-        "This connection uses the following items:",
+        i18n::tr("This connection uses the following items:"),
         12.0,
         scale,
         FontRole::UiBold,
@@ -5572,10 +7559,11 @@ fn render_properties_dialog(
         .unwrap_or(true);
     let sel_idx = pe.as_ref().map(|e| e.selected_item).unwrap_or(0);
     let mut iy = y + sc(6.0, scale);
-    for (idx, &(key, label, _desc)) in K::PROP_ITEMS.iter().enumerate() {
+    for (idx, &(key, raw_label, _desc)) in K::PROP_ITEMS.iter().enumerate() {
         if key == "lldp" && !is_eth {
             continue;
         }
+        let (label, _) = tr_prop_item(key, raw_label, _desc);
         let r = Rect::new(ix + sc(4.0, scale), iy, iw - sc(8.0, scale), sc(30.0, scale));
         let rr = ModernTokens::radius_px(8, r.w, r.h, scale);
         if idx == sel_idx {
@@ -5621,14 +7609,15 @@ fn render_properties_dialog(
     }
     y += list_h + sc(10.0, scale);
 
-    let pw = pill_btn_width(text, "Properties", 104.0, scale);
+    let prop_btn_lbl = i18n::tr("Properties");
+    let pw = pill_btn_width(text, prop_btn_lbl, 104.0, scale);
     let prop_btn = Rect::new(ix + iw - pw, y, pw, btn_h);
     let can_item_props = sel_idx < 2;
     draw::draw_button(
         surf,
         text,
         prop_btn,
-        "Properties",
+        prop_btn_lbl,
         can_item_props,
         is_hovered(st, prop_btn),
         false,
@@ -5643,7 +7632,14 @@ fn render_properties_dialog(
     y += btn_h + sc(10.0, scale);
 
     // Description sub-card
-    let desc_h = sc(68.0, scale);
+    let desc_txt = K::PROP_ITEMS
+        .get(sel_idx)
+        .map(|&(k, lbl, d)| tr_prop_item(k, lbl, d).1)
+        .unwrap_or("");
+    let desc_need_h =
+        draw::measure_wrapped_height(text, desc_txt, iw - sc(24.0, scale), 11.6, scale, FontRole::UiRegular)
+            + sc(20.0, scale);
+    let desc_h = desc_need_h.max(sc(68.0, scale));
     let desc_r = Rect::new(ix, y, iw, desc_h);
     let dr = ModernTokens::radius_px(pal.tok.r_input, desc_r.w, desc_r.h, scale);
     draw::fill_rounded_rect_clipped(surf, desc_r.x, desc_r.y, desc_r.w, desc_r.h, dr, 0, h, pal.card2);
@@ -5659,7 +7655,6 @@ fn render_properties_dialog(
         h,
         pal.border,
     );
-    let desc_txt = K::PROP_ITEMS.get(sel_idx).map(|x| x.2).unwrap_or("");
     draw::draw_wrapped_text(
         surf,
         text,
@@ -5679,12 +7674,12 @@ fn render_properties_dialog(
     let auto_on = pe.as_ref().map(|e| e.autoconnect).unwrap_or(true);
     let met_on = pe.as_ref().map(|e| e.metered).unwrap_or(false);
     let ac_r = draw::draw_checkbox(
-        surf, text, ix, y, "Connect automatically", auto_on, true, scale, 0, h, pal,
+        surf, text, ix, y, i18n::tr("Connect automatically"), auto_on, true, scale, 0, h, pal,
     );
     push_hit(st, ac_r, HitAction::PropsToggleAutoConnect, CursorKind::Pointer);
     y += ac_r.h + sc(4.0, scale);
     let mt_r = draw::draw_checkbox(
-        surf, text, ix, y, "Set as metered connection", met_on, true, scale, 0, h, pal,
+        surf, text, ix, y, i18n::tr("Set as metered connection"), met_on, true, scale, 0, h, pal,
     );
     push_hit(st, mt_r, HitAction::PropsToggleMetered, CursorKind::Pointer);
 
@@ -5692,11 +7687,15 @@ fn render_properties_dialog(
     let fbtn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
     let can_ok = st.gate.is_none();
-    let cancel_r = Rect::new(w - pad - sc(94.0, scale), by, sc(94.0, scale), fbtn_h);
-    let ok_r = Rect::new(cancel_r.x - sc(102.0, scale), by, sc(94.0, scale), fbtn_h);
-    draw::draw_button(surf, text, ok_r, "OK", can_ok, is_hovered(st, ok_r), true, scale, 0, h, pal);
+    let ok_lbl = i18n::tr("OK");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 94.0, scale);
+    let ow = pill_btn_width(text, ok_lbl, 94.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, fbtn_h);
+    let ok_r = Rect::new(cancel_r.x - ow - sc(8.0, scale), by, ow, fbtn_h);
+    draw::draw_button(surf, text, ok_r, ok_lbl, can_ok, is_hovered(st, ok_r), true, scale, 0, h, pal);
     draw::draw_button(
-        surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
+        surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
     );
     if can_ok {
         push_hit(st, ok_r, HitAction::PropsOk, CursorKind::Pointer);
@@ -5738,7 +7737,7 @@ fn render_ip_dialog(
         iw,
         0,
         h,
-        "Settings can come from the network automatically. Otherwise enter the values your network uses (ask whoever runs the network).",
+        i18n::tr("Settings can come from the network automatically. Otherwise enter the values your network uses (ask whoever runs the network)."),
         11.8,
         scale,
         FontRole::UiRegular,
@@ -5755,14 +7754,14 @@ fn render_ip_dialog(
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, box_h), 0, h, scale, &pal.tok);
     let mut iy = y + sc(12.0, scale);
     let auto_lbl = if fam == 4 {
-        "Obtain an IP address automatically"
+        i18n::tr("Obtain an IP address automatically")
     } else {
-        "Obtain an IPv6 address automatically"
+        i18n::tr("Obtain an IPv6 address automatically")
     };
     let man_lbl = if fam == 4 {
-        "Use the following IP address:"
+        i18n::tr("Use the following IP address:")
     } else {
-        "Use the following IPv6 address:"
+        i18n::tr("Use the following IPv6 address:")
     };
     let r1 = draw::draw_radio(
         surf, text, pad + sc(14.0, scale), iy, auto_lbl, ie.form.auto, true, scale, 0, h, pal,
@@ -5775,33 +7774,36 @@ fn render_ip_dialog(
     push_hit(st, r2, HitAction::IpSetAuto(false), CursorKind::Pointer);
     iy += r2.h + sc(10.0, scale);
 
-    let fx = pad + sc(172.0, scale);
-    let fw = iw - sc(188.0, scale);
+    let lbl_ip_addr = if fam == 4 {
+        i18n::tr("IP address:")
+    } else {
+        i18n::tr("IPv6 address:")
+    };
+    let lbl_ip_mask = if fam == 4 {
+        i18n::tr("Subnet mask:")
+    } else {
+        i18n::tr("Subnet prefix length:")
+    };
+    let lbl_ip_gw = i18n::tr("Default gateway:");
+    let lbl_dns1 = i18n::tr("Preferred DNS server:");
+    let lbl_dns2 = i18n::tr("Alternate DNS server:");
+    let max_lbl_w = [lbl_ip_addr, lbl_ip_mask, lbl_ip_gw, lbl_dns1, lbl_dns2]
+        .iter()
+        .map(|l| text.layout_line(l, 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let col_off = (sc(24.0, scale) + max_lbl_w)
+        .max(sc(172.0, scale))
+        .min(iw / 2);
+    let fx = pad + col_off;
+    let fw = (iw - col_off - sc(16.0, scale)).max(sc(110.0, scale));
     let fh = sc(28.0, scale);
     let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular).ascent_phys;
     let man = !ie.form.auto;
     let ip_fields = [
-        (
-            if fam == 4 {
-                "IP address:"
-            } else {
-                "IPv6 address:"
-            },
-            &ie.addr_text,
-            FieldId::IpAddr,
-            "address0",
-        ),
-        (
-            if fam == 4 {
-                "Subnet mask:"
-            } else {
-                "Subnet prefix length:"
-            },
-            &ie.mask_text,
-            FieldId::IpMask,
-            "prefix0",
-        ),
-        ("Default gateway:", &ie.gw_text, FieldId::IpGateway, "gateway"),
+        (lbl_ip_addr, &ie.addr_text, FieldId::IpAddr, "address0"),
+        (lbl_ip_mask, &ie.mask_text, FieldId::IpMask, "prefix0"),
+        (lbl_ip_gw, &ie.gw_text, FieldId::IpGateway, "gateway"),
     ];
     for (lbl, val, fid, err_key) in ip_fields {
         surf.draw_text(
@@ -5851,7 +7853,7 @@ fn render_ip_dialog(
         text,
         pad + sc(14.0, scale),
         dy,
-        "Obtain DNS server address automatically",
+        i18n::tr("Obtain DNS server address automatically"),
         ie.form.dns_auto,
         !man,
         scale,
@@ -5868,7 +7870,7 @@ fn render_ip_dialog(
         text,
         pad + sc(14.0, scale),
         dy,
-        "Use the following DNS server addresses:",
+        i18n::tr("Use the following DNS server addresses:"),
         !ie.form.dns_auto,
         true,
         scale,
@@ -5881,8 +7883,8 @@ fn render_ip_dialog(
 
     let dman = !ie.form.dns_auto;
     let dns_fields = [
-        ("Preferred DNS server:", &ie.dns1_text, FieldId::IpDns1, "dns0"),
-        ("Alternate DNS server:", &ie.dns2_text, FieldId::IpDns2, "dns1"),
+        (lbl_dns1, &ie.dns1_text, FieldId::IpDns1, "dns0"),
+        (lbl_dns2, &ie.dns2_text, FieldId::IpDns2, "dns1"),
     ];
     for (lbl, val, fid, err_key) in dns_fields {
         surf.draw_text(
@@ -5928,7 +7930,7 @@ fn render_ip_dialog(
         text,
         pad,
         y,
-        "Validate settings upon exit",
+        i18n::tr("Validate settings upon exit"),
         ie.validate_after,
         true,
         scale,
@@ -5945,6 +7947,7 @@ fn render_ip_dialog(
         } else {
             pal.warn_text
         };
+        let p_txt = tr_text(&p.text);
         y = draw::draw_wrapped_text(
             surf,
             text,
@@ -5953,7 +7956,7 @@ fn render_ip_dialog(
             iw,
             0,
             h - sc(50.0, scale),
-            &p.text,
+            &p_txt,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -5963,18 +7966,23 @@ fn render_ip_dialog(
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let adv_w = pill_btn_width(text, "Advanced…", 104.0, scale);
+    let adv_lbl = i18n::tr("Advanced…");
+    let adv_w = pill_btn_width(text, adv_lbl, 104.0, scale);
     let adv_r = Rect::new(pad, by, adv_w, btn_h);
     draw::draw_button(
-        surf, text, adv_r, "Advanced…", true, is_hovered(st, adv_r), false, scale, 0, h, pal,
+        surf, text, adv_r, adv_lbl, true, is_hovered(st, adv_r), false, scale, 0, h, pal,
     );
     push_hit(st, adv_r, HitAction::IpOpenAdvanced, CursorKind::Pointer);
-    let cancel_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), btn_h);
-    let ok_r = Rect::new(cancel_r.x - sc(100.0, scale), by, sc(92.0, scale), btn_h);
+    let ok_lbl = i18n::tr("OK");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 92.0, scale);
+    let ow = pill_btn_width(text, ok_lbl, 92.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, btn_h);
+    let ok_r = Rect::new(cancel_r.x - ow - sc(8.0, scale), by, ow, btn_h);
     let can_ok = st.gate.is_none();
-    draw::draw_button(surf, text, ok_r, "OK", can_ok, is_hovered(st, ok_r), true, scale, 0, h, pal);
+    draw::draw_button(surf, text, ok_r, ok_lbl, can_ok, is_hovered(st, ok_r), true, scale, 0, h, pal);
     draw::draw_button(
-        surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
+        surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
     );
     if can_ok {
         push_hit(st, ok_r, HitAction::IpOk, CursorKind::Pointer);
@@ -6006,34 +8014,44 @@ fn render_configure_dialog(
     let ciw = iw - sc(32.0, scale);
     let mut y = pad + sc(16.0, scale);
     let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular).ascent_phys;
-    let fx = ix + sc(136.0, scale);
-    let fw = ciw - sc(136.0, scale);
+    let lbl_sp = i18n::tr("Speed & Duplex:");
+    let lbl_mtu = i18n::tr("MTU (bytes):");
+    let lbl_mac = i18n::tr("Network address:");
+    let max_lw = [lbl_sp, lbl_mtu, lbl_mac]
+        .iter()
+        .map(|l| text.layout_line(l, 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let lbl_col = (max_lw + sc(12.0, scale)).max(sc(136.0, scale)).min(ciw / 2);
+    let fx = ix + lbl_col;
+    let fw = (ciw - lbl_col).max(sc(120.0, scale));
     let fh = sc(30.0, scale);
 
     surf.draw_text(
         text,
         ix,
         y + sc(7.0, scale) + asc,
-        fx,
-        "Speed & Duplex:",
+        fx - sc(6.0, scale),
+        lbl_sp,
         12.0,
         scale,
         FontRole::UiRegular,
         pal.text,
     );
-    let sp_lbl = K::LINK_CHOICES
+    let sp_raw = K::LINK_CHOICES
         .get(pe.speed_idx)
         .map(|(_, l)| *l)
         .unwrap_or("Leave as the driver sets it");
+    let sp_lbl = tr_text(sp_raw);
     let sp_r = Rect::new(fx, y, fw, fh);
     draw::draw_dropdown(
-        surf, text, sp_r, sp_lbl, true, is_hovered(st, sp_r), scale, 0, h, pal,
+        surf, text, sp_r, &sp_lbl, true, is_hovered(st, sp_r), scale, 0, h, pal,
     );
     push_hit(st, sp_r, HitAction::ConfigCycleSpeed, CursorKind::Pointer);
     y += sc(38.0, scale);
 
     let wol_r = draw::draw_checkbox(
-        surf, text, ix, y, "Wake on magic packet", pe.wol_magic, true, scale, 0, h, pal,
+        surf, text, ix, y, i18n::tr("Wake on magic packet"), pe.wol_magic, true, scale, 0, h, pal,
     );
     push_hit(st, wol_r, HitAction::ConfigToggleWol, CursorKind::Pointer);
     y += sc(34.0, scale);
@@ -6042,8 +8060,8 @@ fn render_configure_dialog(
         text,
         ix,
         y + sc(7.0, scale) + asc,
-        fx,
-        "MTU (bytes):",
+        fx - sc(6.0, scale),
+        lbl_mtu,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -6055,7 +8073,7 @@ fn render_configure_dialog(
         text,
         mtu_r,
         &pe.mtu_text,
-        "Automatic",
+        i18n::tr("Automatic"),
         st.focused_field == Some(FieldId::ConfigMtu),
         true,
         false,
@@ -6072,8 +8090,8 @@ fn render_configure_dialog(
         text,
         ix,
         y + sc(7.0, scale) + asc,
-        fx,
-        "Network address:",
+        fx - sc(6.0, scale),
+        lbl_mac,
         12.0,
         scale,
         FontRole::UiRegular,
@@ -6085,7 +8103,7 @@ fn render_configure_dialog(
         text,
         mac_r,
         &pe.mac_text,
-        "Not present (use the adapter's own)",
+        i18n::tr("Not present (use the adapter's own)"),
         st.focused_field == Some(FieldId::ConfigMac),
         true,
         false,
@@ -6106,7 +8124,7 @@ fn render_configure_dialog(
         ciw,
         0,
         h,
-        "A wrong speed or duplex setting can stop the link from working: the countdown after OK puts the old settings back if nothing answers.",
+        i18n::tr("A wrong speed or duplex setting can stop the link from working: the countdown after OK puts the old settings back if nothing answers."),
         11.5,
         scale,
         FontRole::UiRegular,
@@ -6114,19 +8132,24 @@ fn render_configure_dialog(
     );
     if !pe.config_err.is_empty() {
         y += sc(6.0, scale);
+        let err_tr = tr_text(&pe.config_err);
         draw::draw_wrapped_text(
-            surf, text, ix, y, ciw, 0, h, &pe.config_err, 11.6, scale, FontRole::UiRegular,
+            surf, text, ix, y, ciw, 0, h, &err_tr, 11.6, scale, FontRole::UiRegular,
             pal.error_text,
         );
     }
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let cancel_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), btn_h);
-    let ok_r = Rect::new(cancel_r.x - sc(100.0, scale), by, sc(92.0, scale), btn_h);
-    draw::draw_button(surf, text, ok_r, "OK", true, is_hovered(st, ok_r), true, scale, 0, h, pal);
+    let ok_lbl = i18n::tr("OK");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 92.0, scale);
+    let ow = pill_btn_width(text, ok_lbl, 92.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, btn_h);
+    let ok_r = Rect::new(cancel_r.x - ow - sc(8.0, scale), by, ow, btn_h);
+    draw::draw_button(surf, text, ok_r, ok_lbl, true, is_hovered(st, ok_r), true, scale, 0, h, pal);
     draw::draw_button(
-        surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
+        surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
     );
     push_hit(st, ok_r, HitAction::ConfigOk, CursorKind::Pointer);
     push_hit(st, cancel_r, HitAction::ReturnView, CursorKind::Pointer);
@@ -6149,7 +8172,8 @@ fn render_diagnose_dialog(
     let line_t = sc(1.0, scale).max(1);
 
     let (v_status, v_text) = diagnose::verdict(&st.diag_rows);
-    let y_after = draw_section_title(surf, text, pad, pad, iw, 0, h, &v_text, scale, pal);
+    let v_tr = tr_text(&v_text);
+    let y_after = draw_section_title(surf, text, pad, pad, iw, 0, h, &v_tr, scale, pal);
 
     let list_y = y_after + sc(4.0, scale);
     let list_h = (h - list_y - sc(58.0, scale)).max(80);
@@ -6177,14 +8201,22 @@ fn render_diagnose_dialog(
     );
     surf.fill_rect(pad + line_t, list_y + hdr_h, iw - 2 * line_t, line_t, pal.border);
 
-    let col0_w = sc(150.0, scale);
+    let max_chk_w = st
+        .diag_rows
+        .iter()
+        .map(|r| text.layout_line(&tr_text(&r.check), 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let col0_w = (sc(42.0, scale) + max_chk_w)
+        .max(sc(150.0, scale))
+        .min((iw * 38) / 100);
     let asc = text.layout_line("Ag", 11.8, scale, FontRole::UiBold).ascent_phys;
     surf.draw_text(
         text,
         pad + sc(12.0, scale),
         list_y + sc(7.0, scale) + asc,
         pad + col0_w,
-        "Check",
+        i18n::tr("Check"),
         11.8,
         scale,
         FontRole::UiBold,
@@ -6195,7 +8227,7 @@ fn render_diagnose_dialog(
         pad + col0_w + sc(8.0, scale),
         list_y + sc(7.0, scale) + asc,
         pad + iw,
-        "Result",
+        i18n::tr("Result"),
         11.8,
         scale,
         FontRole::UiBold,
@@ -6215,21 +8247,24 @@ fn render_diagnose_dialog(
         if let Some(pix) = icons_cache.get(slot, ic_sz, col) {
             surf.blit_icon(pad + sc(12.0, scale), ry + sc(2.0, scale), pix);
         }
+        let chk_tr = tr_text(&r.check);
         surf.draw_text(
             text,
             pad + sc(34.0, scale),
             ry + sc(3.0, scale) + r_asc,
             pad + col0_w - sc(4.0, scale),
-            &r.check,
+            &chk_tr,
             12.0,
             scale,
             FontRole::UiRegular,
             pal.text,
         );
+        let t_tr = tr_text(&r.text);
         let msg = if !r.advice.is_empty() && r.status != "ok" {
-            format!("{}\n{}", r.text, r.advice)
+            let a_tr = tr_text(&r.advice);
+            format!("{t_tr}\n{a_tr}")
         } else {
-            r.text.clone()
+            t_tr.into_owned()
         };
         let end_y = draw::draw_wrapped_text(
             surf,
@@ -6250,24 +8285,28 @@ fn render_diagnose_dialog(
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let again_r = Rect::new(pad, by, pill_btn_width(text, "Check again", 112.0, scale), btn_h);
+    let again_lbl = i18n::tr("Check again");
+    let rec_lbl = i18n::tr("Try reconnecting");
+    let close_lbl = i18n::tr("Close");
+    let again_r = Rect::new(pad, by, pill_btn_width(text, again_lbl, 112.0, scale), btn_h);
     let rec_r = Rect::new(
         again_r.x + again_r.w + sc(8.0, scale),
         by,
-        pill_btn_width(text, "Try reconnecting", 136.0, scale),
+        pill_btn_width(text, rec_lbl, 136.0, scale),
         btn_h,
     );
-    let close_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), btn_h);
+    let cw = pill_btn_width(text, close_lbl, 92.0, scale);
+    let close_r = Rect::new(w - pad - cw, by, cw, btn_h);
     let can_rec = st.gate.is_none() && v_status != "ok";
     draw::draw_button(
-        surf, text, again_r, "Check again", true, is_hovered(st, again_r), true, scale, 0, h, pal,
+        surf, text, again_r, again_lbl, true, is_hovered(st, again_r), true, scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, rec_r, "Try reconnecting", can_rec, is_hovered(st, rec_r), false, scale, 0, h,
+        surf, text, rec_r, rec_lbl, can_rec, is_hovered(st, rec_r), false, scale, 0, h,
         pal,
     );
     draw::draw_button(
-        surf, text, close_r, "Close", true, is_hovered(st, close_r), false, scale, 0, h, pal,
+        surf, text, close_r, close_lbl, true, is_hovered(st, close_r), false, scale, 0, h, pal,
     );
     push_hit(st, again_r, HitAction::DiagnoseAgain(iface.to_string()), CursorKind::Pointer);
     if can_rec {
@@ -6306,8 +8345,8 @@ fn render_reset_dialog(
         iw,
         0,
         h,
-        "Network reset",
-        "Remove saved network profiles and return to clean defaults",
+        i18n::tr("Network reset"),
+        i18n::tr("Remove saved network profiles and return to clean defaults"),
         scale,
         pal,
     );
@@ -6322,7 +8361,7 @@ fn render_reset_dialog(
     let steps_txt = pl
         .steps
         .iter()
-        .map(|s| format!("• {s}"))
+        .map(|s| format!("• {}", tr_text(s)))
         .collect::<Vec<_>>()
         .join("\n");
     inner_h +=
@@ -6338,22 +8377,23 @@ fn render_reset_dialog(
     let del_line = if del_names.is_empty() {
         String::new()
     } else {
-        format!(
-            "Deleted: {del_names}{}",
-            if pl.delete.len() > 8 { " …" } else { "" }
-        )
+        let more = if pl.delete.len() > 8 { " …" } else { "" };
+        tr_tpl("Deleted: {0}{1}", "Буде видалено: {0}{1}")
+            .replace("{0}", &del_names)
+            .replace("{1}", more)
     };
     if !del_line.is_empty() {
         inner_h +=
             draw::measure_wrapped_height(text, &del_line, text_w, 12.0, scale, FontRole::UiRegular)
                 + sc(8.0, scale);
     }
-    let pw_txt = actions::passwords_text(&pl.passwords);
+    let pw_raw = actions::passwords_text(&pl.passwords);
+    let pw_txt = tr_text(&pw_raw);
     inner_h += draw::measure_wrapped_height(text, &pw_txt, text_w, 12.0, scale, FontRole::UiBold)
         + sc(8.0, scale);
-    let note_txt = "The connection drops for a moment. Every connection is saved first, without its password. For 60 seconds you can keep the result or go back: then everything comes back as it was, passwords included (held in memory for that minute only, never written to disk). Later the saved copy can be restored from here, without passwords.";
+    let note_txt = tr_text("The connection drops for a moment. Every connection is saved first, without its password. For 60 seconds you can keep the result or go back: then everything comes back as it was, passwords included (held in memory for that minute only, never written to disk). Later the saved copy can be restored from here, without passwords.");
     inner_h +=
-        draw::measure_wrapped_height(text, note_txt, text_w, 11.6, scale, FontRole::UiRegular)
+        draw::measure_wrapped_height(text, &note_txt, text_w, 11.6, scale, FontRole::UiRegular)
             + box_pad * 2;
 
     draw::draw_card_tinted_clipped(
@@ -6379,8 +8419,9 @@ fn render_reset_dialog(
     }
 
     let mut cy = box_y + box_pad;
+    let warn_head = i18n::tr("This starts the network settings from scratch");
     let hlay = text.layout_line(
-        "This starts the network settings from scratch",
+        warn_head,
         14.2,
         scale,
         FontRole::UiBold,
@@ -6390,7 +8431,7 @@ fn render_reset_dialog(
         text_x,
         cy + hlay.ascent_phys,
         text_x + text_w,
-        "This starts the network settings from scratch",
+        warn_head,
         14.2,
         scale,
         FontRole::UiBold,
@@ -6410,11 +8451,13 @@ fn render_reset_dialog(
         surf, text, text_x, cy, text_w, 0, h, &pw_txt, 12.0, scale, FontRole::UiBold, pal.text,
     ) + sc(8.0, scale);
     draw::draw_wrapped_text(
-        surf, text, text_x, cy, text_w, 0, h, note_txt, 11.6, scale, FontRole::UiRegular,
+        surf, text, text_x, cy, text_w, 0, h, &note_txt, 11.6, scale, FontRole::UiRegular,
         pal.text_dim,
     );
 
     y = box_y + inner_h + sc(14.0, scale);
+    let confirm_prompt = tr_tpl("Type {0} to confirm:", "Введіть {0}, щоб підтвердити:")
+        .replace("{0}", actions::RESET_WORD);
     y = draw::draw_wrapped_text(
         surf,
         text,
@@ -6423,7 +8466,7 @@ fn render_reset_dialog(
         iw,
         0,
         h,
-        &format!("Type {} to confirm:", actions::RESET_WORD),
+        &confirm_prompt,
         12.0,
         scale,
         FontRole::UiBold,
@@ -6451,23 +8494,28 @@ fn render_reset_dialog(
     }
     y += wf_r.h + sc(8.0, scale);
     if let Some(ref g) = st.gate {
+        let g_tr = tr_text(g);
         draw::draw_wrapped_text(
-            surf, text, pad, y, iw, 0, h, g, 11.5, scale, FontRole::UiRegular, pal.text_dim,
+            surf, text, pad, y, iw, 0, h, &g_tr, 11.5, scale, FontRole::UiRegular, pal.text_dim,
         );
     }
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let cancel_r = Rect::new(w - pad - sc(98.0, scale), by, sc(98.0, scale), btn_h);
-    let go_r = Rect::new(cancel_r.x - sc(114.0, scale), by, sc(106.0, scale), btn_h);
+    let reset_lbl = i18n::tr("Reset now");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 98.0, scale);
+    let gw = pill_btn_width(text, reset_lbl, 106.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, btn_h);
+    let go_r = Rect::new(cancel_r.x - gw - sc(8.0, scale), by, gw, btn_h);
     let can_go = st.gate.is_none()
         && st.snap.running
         && st.reset_word.trim() == actions::RESET_WORD;
     draw::draw_danger_button(
-        surf, text, go_r, "Reset now", can_go, is_hovered(st, go_r), scale, 0, h, pal,
+        surf, text, go_r, reset_lbl, can_go, is_hovered(st, go_r), scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
+        surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
     );
     if can_go {
         push_hit(st, go_r, HitAction::ResetConfirm, CursorKind::Pointer);
@@ -6506,7 +8554,7 @@ fn render_overview_dialog(
         &pal.tok,
     );
 
-    let txt = model::overview_text(&st.snap);
+    let txt = tr_overview_text(&model::overview_text(&st.snap));
     let sb_w = sc(12.0, scale);
     let clip_top = pad + sc(4.0, scale);
     let clip_bot = pad + box_h - sc(4.0, scale);
@@ -6545,10 +8593,13 @@ fn render_overview_dialog(
 
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let copy_r = Rect::new(pad, by, pill_btn_width(text, "Copy", 88.0, scale), btn_h);
-    let close_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), btn_h);
-    draw::draw_button(surf, text, copy_r, "Copy", true, is_hovered(st, copy_r), false, scale, 0, h, pal);
-    draw::draw_button(surf, text, close_r, "Close", true, is_hovered(st, close_r), true, scale, 0, h, pal);
+    let copy_lbl = i18n::tr("Copy");
+    let close_lbl = i18n::tr("Close");
+    let copy_r = Rect::new(pad, by, pill_btn_width(text, copy_lbl, 88.0, scale), btn_h);
+    let close_w = pill_btn_width(text, close_lbl, 92.0, scale);
+    let close_r = Rect::new(w - pad - close_w, by, close_w, btn_h);
+    draw::draw_button(surf, text, copy_r, copy_lbl, true, is_hovered(st, copy_r), false, scale, 0, h, pal);
+    draw::draw_button(surf, text, close_r, close_lbl, true, is_hovered(st, close_r), true, scale, 0, h, pal);
     push_hit(st, copy_r, HitAction::OverviewCopy, CursorKind::Pointer);
     push_hit(
         st,
@@ -6581,31 +8632,40 @@ fn render_keep_dialog(
     let ciw = iw - sc(32.0, scale);
     let is_reset = st.pending.as_ref().map(|p| p.is_reset).unwrap_or(false);
     let title = if is_reset {
-        "Keep the reset network settings?"
+        i18n::tr("Keep the reset network settings?")
     } else {
-        "Keep these network settings?"
+        i18n::tr("Keep these network settings?")
     };
     let mut y = draw_section_title(surf, text, ix, pad + sc(14.0, scale), ciw, 0, h, title, scale, pal);
     let name = st
         .pending
         .as_ref()
         .map(|p| p.profile_id.as_str())
-        .unwrap_or("the connection");
+        .unwrap_or_else(|| i18n::tr("the connection"));
     let body = if is_reset {
-        "The network settings were reset. If this computer can reach the network, choose Keep changes. Without an answer every saved connection comes back as it was.".to_string()
+        i18n::tr("The network settings were reset. If this computer can reach the network, choose Keep changes. Without an answer every saved connection comes back as it was.").to_string()
     } else {
-        format!(
-            "The new settings of \"{name}\" are in use. If this computer can still reach the network, choose Keep changes. Without an answer the previous settings come back."
+        tr_tpl(
+            "The new settings of \"{0}\" are in use. If this computer can still reach the network, choose Keep changes. Without an answer the previous settings come back.",
+            "Нові параметри підключення «{0}» застосовано. Якщо комп'ютер досі має доступ до мережі, натисніть «Зберегти зміни». Без відповіді повернуться попередні параметри.",
         )
+        .replace("{0}", name)
     };
     y = draw::draw_wrapped_text(
         surf, text, ix, y, ciw, 0, h, &body, 12.0, scale, FontRole::UiRegular, pal.text,
     ) + sc(10.0, scale);
-    let cnt = format!(
-        "Reverting in {} second{}",
-        st.keep_left_secs,
-        if st.keep_left_secs == 1 { "" } else { "s" }
-    );
+    let cnt = if is_uk() {
+        format!(
+            "Повернення через {} {}",
+            st.keep_left_secs,
+            uk_plural(st.keep_left_secs, "секунду", "секунди", "секунд")
+        )
+    } else if st.keep_left_secs == 1 {
+        tr_tpl("Reverting in 1 second", "Повернення через 1 секунду").to_string()
+    } else {
+        tr_tpl("Reverting in {0} seconds", "Повернення через {0} секунд")
+            .replace("{0}", &st.keep_left_secs.to_string())
+    };
     let cnt_w = draw::measure_status_pill_w(text, &cnt, true, scale);
     draw::draw_status_pill(
         surf,
@@ -6623,10 +8683,16 @@ fn render_keep_dialog(
     y += sc(30.0, scale);
     if let Some(ref p) = st.pending {
         if p.checkpoint.is_none() {
-            let note = format!(
-                "Without a NetworkManager rollback point ({}) the previous settings are put back by this window.",
-                if p.note.is_empty() { "none was made" } else { &p.note }
-            );
+            let reason = if p.note.is_empty() {
+                Cow::Borrowed(i18n::tr("none was made"))
+            } else {
+                tr_text(&p.note)
+            };
+            let note = tr_tpl(
+                "Without a NetworkManager rollback point ({0}) the previous settings are put back by this window.",
+                "Без точки відновлення NetworkManager ({0}) попередні параметри поверне це вікно.",
+            )
+            .replace("{0}", &reason);
             draw::draw_wrapped_text(
                 surf, text, ix, y, ciw, 0, h, &note, 11.4, scale, FontRole::UiRegular, pal.text_dim,
             );
@@ -6634,18 +8700,22 @@ fn render_keep_dialog(
     }
     let btn_h = sc(30.0, scale);
     let by = h - sc(44.0, scale);
-    let rev_r = Rect::new(w - pad - sc(98.0, scale), by, sc(98.0, scale), btn_h);
+    let keep_lbl = i18n::tr("Keep changes");
+    let rev_lbl = i18n::tr("Revert");
+    let rw = pill_btn_width(text, rev_lbl, 98.0, scale);
+    let kw = pill_btn_width(text, keep_lbl, 126.0, scale);
+    let rev_r = Rect::new(w - pad - rw, by, rw, btn_h);
     let keep_r = Rect::new(
-        rev_r.x - sc(134.0, scale),
+        rev_r.x - kw - sc(8.0, scale),
         by,
-        sc(126.0, scale),
+        kw,
         btn_h,
     );
     draw::draw_button(
-        surf, text, keep_r, "Keep changes", true, is_hovered(st, keep_r), true, scale, 0, h, pal,
+        surf, text, keep_r, keep_lbl, true, is_hovered(st, keep_r), true, scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, rev_r, "Revert", true, is_hovered(st, rev_r), false, scale, 0, h, pal,
+        surf, text, rev_r, rev_lbl, true, is_hovered(st, rev_r), false, scale, 0, h, pal,
     );
     push_hit(st, keep_r, HitAction::KeepChanges, CursorKind::Pointer);
     push_hit(st, rev_r, HitAction::RevertChanges, CursorKind::Pointer);
@@ -6688,6 +8758,8 @@ fn render_advanced_ip_dialog(
     let c1_rows_h = (extra_addrs.len().max(1) as i32) * sc(26.0, scale);
     let c1_h = sc(40.0, scale) + c1_rows_h + sc(42.0, scale);
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, c1_h), clip_top, clip_bot, scale, &pal.tok);
+    let c1_title = tr_tpl("Additional IPv{0} addresses", "Додаткові IPv{0}-адреси")
+        .replace("{0}", &fam.to_string());
     let mut cy = draw_section_title(
         surf,
         text,
@@ -6696,23 +8768,25 @@ fn render_advanced_ip_dialog(
         iw - 2 * pad,
         clip_top,
         clip_bot,
-        &format!("Additional IPv{fam} addresses"),
+        &c1_title,
         scale,
         pal,
     );
+    let rm_lbl = i18n::tr("Remove");
+    let add_lbl = i18n::tr("Add");
     if extra_addrs.is_empty() {
         draw::draw_wrapped_text(
             surf, text, pad + pad, cy, iw - 2 * pad, clip_top, clip_bot,
             if ie.form.auto {
-                "Additional addresses apply when Manual IP mode is selected."
+                i18n::tr("Additional addresses apply when Manual IP mode is selected.")
             } else {
-                "No additional IP addresses yet."
+                i18n::tr("No additional IP addresses yet.")
             },
             11.5, scale, FontRole::UiRegular, pal.text_dim,
         );
         cy += sc(26.0, scale);
     } else {
-        let rm_w = pill_btn_width(text, "Remove", 74.0, scale);
+        let rm_w = pill_btn_width(text, rm_lbl, 74.0, scale);
         for (idx, addr, pfx) in &extra_addrs {
             let line = format!("{addr}/{pfx}");
             let asc = text.layout_line("Ag", 11.8, scale, FontRole::UiRegular).ascent_phys;
@@ -6723,7 +8797,7 @@ fn render_advanced_ip_dialog(
             );
             let rm_r = Rect::new(pad + iw - pad - rm_w, cy, rm_w, sc(22.0, scale));
             draw::draw_button(
-                surf, text, rm_r, "Remove", true, is_hovered_clipped(st, rm_r, clip_top, clip_bot),
+                surf, text, rm_r, rm_lbl, true, is_hovered_clipped(st, rm_r, clip_top, clip_bot),
                 false, scale, clip_top, clip_bot, pal,
             );
             push_hit_clipped(st, rm_r, clip_top, clip_bot, HitAction::AdvIpRemoveAddr(*idx), CursorKind::Pointer);
@@ -6731,7 +8805,7 @@ fn render_advanced_ip_dialog(
         }
     }
     cy += sc(6.0, scale);
-    let add_w = pill_btn_width(text, "Add", 66.0, scale);
+    let add_w = pill_btn_width(text, add_lbl, 66.0, scale);
     let mask_w = sc(124.0, scale);
     let addr_w = (iw - 2 * pad - add_w - mask_w - sc(16.0, scale)).max(90);
     let ar = Rect::new(pad + pad, cy, addr_w, btn_h);
@@ -6740,7 +8814,7 @@ fn render_advanced_ip_dialog(
     let man = !ie.form.auto;
     draw::draw_text_field(
         surf, text, ar, &st.adv_ip_extra_addr,
-        if fam == 4 { "e.g. 192.0.2.50" } else { "e.g. fd00::50" },
+        if fam == 4 { i18n::tr("e.g. 192.0.2.50") } else { i18n::tr("e.g. fd00::50") },
         st.focused_field == Some(FieldId::AdvIpExtraAddr), man, false, false,
         scale, clip_top, clip_bot, pal,
     );
@@ -6751,7 +8825,7 @@ fn render_advanced_ip_dialog(
         scale, clip_top, clip_bot, pal,
     );
     draw::draw_button(
-        surf, text, ab, "Add", man, is_hovered_clipped(st, ab, clip_top, clip_bot),
+        surf, text, ab, add_lbl, man, is_hovered_clipped(st, ab, clip_top, clip_bot),
         false, scale, clip_top, clip_bot, pal,
     );
     if man {
@@ -6767,24 +8841,30 @@ fn render_advanced_ip_dialog(
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, c2_h), clip_top, clip_bot, scale, &pal.tok);
     let mut ry = draw_section_title(
         surf, text, pad + pad, y + sc(12.0, scale), iw - 2 * pad, clip_top, clip_bot,
-        "Static routes", scale, pal,
+        i18n::tr("Static routes"), scale, pal,
     );
     if ie.form.routes.is_empty() {
         draw::draw_wrapped_text(
             surf, text, pad + pad, ry, iw - 2 * pad, clip_top, clip_bot,
-            "No static routes configured.", 11.5, scale, FontRole::UiRegular, pal.text_dim,
+            i18n::tr("No static routes configured."), 11.5, scale, FontRole::UiRegular, pal.text_dim,
         );
         ry += sc(26.0, scale);
     } else {
-        let rm_w = pill_btn_width(text, "Remove", 74.0, scale);
+        let rm_w = pill_btn_width(text, rm_lbl, 74.0, scale);
         for (idx, rt) in ie.form.routes.iter().enumerate() {
             let via = if rt.next_hop.is_empty() {
                 String::new()
             } else {
-                format!(" via {}", rt.next_hop)
+                format!(
+                    " {}",
+                    tr_tpl("via {0}", "через {0}").replace("{0}", &rt.next_hop)
+                )
             };
             let met = if rt.metric >= 0 {
-                format!(" metric {}", rt.metric)
+                format!(
+                    " {}",
+                    tr_tpl("metric {0}", "метрика {0}").replace("{0}", &rt.metric.to_string())
+                )
             } else {
                 String::new()
             };
@@ -6797,7 +8877,7 @@ fn render_advanced_ip_dialog(
             );
             let rm_r = Rect::new(pad + iw - pad - rm_w, ry, rm_w, sc(22.0, scale));
             draw::draw_button(
-                surf, text, rm_r, "Remove", true, is_hovered_clipped(st, rm_r, clip_top, clip_bot),
+                surf, text, rm_r, rm_lbl, true, is_hovered_clipped(st, rm_r, clip_top, clip_bot),
                 false, scale, clip_top, clip_bot, pal,
             );
             push_hit_clipped(st, rm_r, clip_top, clip_bot, HitAction::AdvIpRemoveRoute(idx), CursorKind::Pointer);
@@ -6810,12 +8890,12 @@ fn render_advanced_ip_dialog(
     let rbtn = Rect::new(rfield.x + rfield.w + sc(8.0, scale), ry, add_w, btn_h);
     draw::draw_text_field(
         surf, text, rfield, &st.adv_ip_route_input,
-        if fam == 4 { "10.0.0.0/8 via 192.0.2.1 metric 100" } else { "fd00::/8 via fe80::1" },
+        if fam == 4 { i18n::tr("10.0.0.0/8 via 192.0.2.1 metric 100") } else { i18n::tr("fd00::/8 via fe80::1") },
         st.focused_field == Some(FieldId::AdvIpRoute), true, false, false,
         scale, clip_top, clip_bot, pal,
     );
     draw::draw_button(
-        surf, text, rbtn, "Add", true, is_hovered_clipped(st, rbtn, clip_top, clip_bot),
+        surf, text, rbtn, add_lbl, true, is_hovered_clipped(st, rbtn, clip_top, clip_bot),
         false, scale, clip_top, clip_bot, pal,
     );
     push_hit_clipped(st, rfield, clip_top, clip_bot, HitAction::FocusField(FieldId::AdvIpRoute), CursorKind::Text);
@@ -6827,19 +8907,26 @@ fn render_advanced_ip_dialog(
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, c3_h), clip_top, clip_bot, scale, &pal.tok);
     let mut dy = draw_section_title(
         surf, text, pad + pad, y + sc(12.0, scale), iw - 2 * pad, clip_top, clip_bot,
-        "DNS search domains & interface metric", scale, pal,
+        &tr_text("DNS search domains & interface metric"), scale, pal,
     );
-    let lbl_w = sc(152.0, scale);
+    let lbl_dom = i18n::tr("DNS search domains:");
+    let lbl_met = i18n::tr("Interface route metric:");
+    let max_lw = [lbl_dom, lbl_met]
+        .iter()
+        .map(|l| text.layout_line(l, 12.0, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let lbl_w = (max_lw + sc(12.0, scale)).max(sc(152.0, scale)).min((iw - 2 * pad) / 2);
     let fx = pad + pad + lbl_w;
     let fw = (iw - 2 * pad - lbl_w).max(100);
     let asc = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular).ascent_phys;
     draw::draw_text_clipped(
         surf, text, pad + pad, dy + sc(6.0, scale) + asc, fx - sc(6.0, scale),
-        clip_top, clip_bot, "DNS search domains:", 12.0, scale, FontRole::UiRegular, pal.text,
+        clip_top, clip_bot, lbl_dom, 12.0, scale, FontRole::UiRegular, pal.text,
     );
     let sr = Rect::new(fx, dy, fw, btn_h);
     draw::draw_text_field(
-        surf, text, sr, &st.adv_ip_search_text, "corp.local, example.org",
+        surf, text, sr, &st.adv_ip_search_text, i18n::tr("corp.local, example.org"),
         st.focused_field == Some(FieldId::AdvIpSearch), true, false, false,
         scale, clip_top, clip_bot, pal,
     );
@@ -6848,11 +8935,11 @@ fn render_advanced_ip_dialog(
 
     draw::draw_text_clipped(
         surf, text, pad + pad, dy + sc(6.0, scale) + asc, fx - sc(6.0, scale),
-        clip_top, clip_bot, "Interface route metric:", 12.0, scale, FontRole::UiRegular, pal.text,
+        clip_top, clip_bot, lbl_met, 12.0, scale, FontRole::UiRegular, pal.text,
     );
     let mr2 = Rect::new(fx, dy, fw.min(sc(160.0, scale)), btn_h);
     draw::draw_text_field(
-        surf, text, mr2, &st.adv_ip_metric_text, "Automatic (-1)",
+        surf, text, mr2, &st.adv_ip_metric_text, i18n::tr("Automatic (-1)"),
         st.focused_field == Some(FieldId::AdvIpMetric), true, false, false,
         scale, clip_top, clip_bot, pal,
     );
@@ -6860,8 +8947,9 @@ fn render_advanced_ip_dialog(
     y += c3_h + sc(8.0, scale);
 
     if !st.adv_ip_err.is_empty() {
+        let err_tr = tr_text(&st.adv_ip_err);
         y = draw::draw_wrapped_text(
-            surf, text, pad, y, iw, clip_top, clip_bot, &st.adv_ip_err,
+            surf, text, pad, y, iw, clip_top, clip_bot, &err_tr,
             11.5, scale, FontRole::UiRegular, pal.error_text,
         );
     }
@@ -6873,10 +8961,14 @@ fn render_advanced_ip_dialog(
     surf.fill_rect(0, h - footer_h, w, sc(1.0, scale).max(1), pal.border);
     let fbh = sc(30.0, scale);
     let by = h - footer_h + (footer_h - fbh) / 2;
-    let cancel_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), fbh);
-    let ok_r = Rect::new(cancel_r.x - sc(100.0, scale), by, sc(92.0, scale), fbh);
-    draw::draw_button(surf, text, ok_r, "OK", true, is_hovered(st, ok_r), true, scale, 0, h, pal);
-    draw::draw_button(surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal);
+    let ok_lbl = i18n::tr("OK");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 92.0, scale);
+    let ow = pill_btn_width(text, ok_lbl, 92.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, fbh);
+    let ok_r = Rect::new(cancel_r.x - ow - sc(8.0, scale), by, ow, fbh);
+    draw::draw_button(surf, text, ok_r, ok_lbl, true, is_hovered(st, ok_r), true, scale, 0, h, pal);
+    draw::draw_button(surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal);
     push_hit(st, ok_r, HitAction::AdvIpOk, CursorKind::Pointer);
     push_hit(st, cancel_r, HitAction::ReturnView, CursorKind::Pointer);
 }
@@ -6907,28 +8999,41 @@ fn render_known_networks_dialog(
         .filter(|p| p.kind == "wifi" && !p.hotspot)
         .cloned()
         .collect();
-    saved.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    saved.sort_by_key(|a| a.id.to_lowercase());
 
     let row_h = sc(48.0, scale);
     let list_h = sc(42.0, scale) + (saved.len().max(1) as i32) * row_h + sc(8.0, scale);
     draw::draw_card_clipped(surf, Rect::new(pad, y, iw, list_h), clip_top, clip_bot, scale, &pal.tok);
+    let list_hdr = tr_tpl("Known Wi-Fi networks ({0})", "Відомі мережі Wi-Fi ({0})")
+        .replace("{0}", &saved.len().to_string());
     let mut ry = draw_section_title(
         surf, text, pad + pad, y + sc(12.0, scale), iw - 2 * pad, clip_top, clip_bot,
-        &format!("Known Wi-Fi networks ({})", saved.len()), scale, pal,
+        &list_hdr, scale, pal,
     );
     if saved.is_empty() {
         draw::draw_wrapped_text(
             surf, text, pad + pad, ry, iw - 2 * pad, clip_top, clip_bot,
-            "No saved Wi-Fi networks yet.", 12.0, scale, FontRole::UiRegular, pal.text_dim,
+            i18n::tr("No saved Wi-Fi networks yet."), 12.0, scale, FontRole::UiRegular, pal.text_dim,
         );
     } else {
         let btn_h = sc(26.0, scale);
-        let qr_w = pill_btn_width(text, "Show QR", 84.0, scale);
-        let fgt_w = pill_btn_width(text, "Forget", 74.0, scale);
-        let ac_w = sc(116.0, scale);
+        let qr_lbl = i18n::tr("Show QR");
+        let fgt_lbl = i18n::tr("Forget");
+        let auto_lbl = i18n::tr("Auto-connect");
+        let qr_w = pill_btn_width(text, qr_lbl, 84.0, scale);
+        let fgt_w = pill_btn_width(text, fgt_lbl, 74.0, scale);
+        let auto_txt_w = text
+            .layout_line(auto_lbl, 12.0, scale, FontRole::UiRegular)
+            .width_phys;
+        let ac_w = (sc(28.0, scale) + auto_txt_w).max(sc(116.0, scale));
         for p in &saved {
             let ssid = p.ssid.as_deref().unwrap_or(&p.id);
-            let sec = p.security.as_deref().unwrap_or("saved");
+            let sec_raw = p.security.as_deref().unwrap_or("saved");
+            let sec = if sec_raw == "saved" {
+                Cow::Borrowed(tr_tpl("saved", "збережено"))
+            } else {
+                tr_text(sec_raw)
+            };
             let r = Rect::new(pad + sc(8.0, scale), ry, iw - sc(16.0, scale), row_h - sc(4.0, scale));
             let is_sel = st.known_selected_path.as_deref() == Some(p.path.as_str());
             if is_sel {
@@ -6940,7 +9045,7 @@ fn render_known_networks_dialog(
             let ac_x = qr_r.x - ac_w - sc(6.0, scale);
 
             let n_lay = text.layout_line(ssid, 12.4, scale, FontRole::UiBold);
-            let s_lay = text.layout_line(sec, 11.0, scale, FontRole::UiRegular);
+            let s_lay = text.layout_line(&sec, 11.0, scale, FontRole::UiRegular);
             let ty = r.y + (r.h - (n_lay.line_height_phys + s_lay.line_height_phys + sc(2.0, scale))) / 2;
             draw::draw_text_clipped(
                 surf, text, r.x + sc(10.0, scale), ty + n_lay.ascent_phys, ac_x - sc(6.0, scale),
@@ -6949,19 +9054,19 @@ fn render_known_networks_dialog(
             draw::draw_text_clipped(
                 surf, text, r.x + sc(10.0, scale),
                 ty + n_lay.line_height_phys + sc(2.0, scale) + s_lay.ascent_phys,
-                ac_x - sc(6.0, scale), clip_top, clip_bot, sec, 11.0, scale, FontRole::UiRegular, pal.text_dim,
+                ac_x - sc(6.0, scale), clip_top, clip_bot, &sec, 11.0, scale, FontRole::UiRegular, pal.text_dim,
             );
 
             let ac_r = draw::draw_checkbox(
                 surf, text, ac_x, r.y + (r.h - sc(22.0, scale)) / 2,
-                "Auto-connect", p.autoconnect, !ro, scale, clip_top, clip_bot, pal,
+                auto_lbl, p.autoconnect, !ro, scale, clip_top, clip_bot, pal,
             );
             draw::draw_button(
-                surf, text, qr_r, "Show QR", !ro, is_hovered_clipped(st, qr_r, clip_top, clip_bot),
+                surf, text, qr_r, qr_lbl, !ro, is_hovered_clipped(st, qr_r, clip_top, clip_bot),
                 is_sel, scale, clip_top, clip_bot, pal,
             );
             draw::draw_button(
-                surf, text, fgt_r, "Forget", !ro, is_hovered_clipped(st, fgt_r, clip_top, clip_bot),
+                surf, text, fgt_r, fgt_lbl, !ro, is_hovered_clipped(st, fgt_r, clip_top, clip_bot),
                 false, scale, clip_top, clip_bot, pal,
             );
             if !ro {
@@ -6975,8 +9080,9 @@ fn render_known_networks_dialog(
     y += list_h + sc(12.0, scale);
 
     if !st.known_qr_err.is_empty() {
+        let qr_err_tr = tr_text(&st.known_qr_err);
         y = draw::draw_wrapped_text(
-            surf, text, pad, y, iw, clip_top, clip_bot, &st.known_qr_err,
+            surf, text, pad, y, iw, clip_top, clip_bot, &qr_err_tr,
             11.8, scale, FontRole::UiRegular, pal.error_text,
         );
         y += sc(10.0, scale);
@@ -6995,16 +9101,24 @@ fn render_known_networks_dialog(
         // Crisp black-on-white QR code matrix with quiet zone
         let qx = pad + pad;
         let qy = y + (card_h - qr_side) / 2;
-        draw::fill_rect_clipped(surf, qx, qy, qr_side, qr_side, clip_top, clip_bot, (255, 255, 255));
+        draw::fill_rect_clipped(
+            surf,
+            Rect::new(qx, qy, qr_side, qr_side),
+            clip_top,
+            clip_bot,
+            (255, 255, 255),
+        );
         for (r_idx, row) in mat.iter().enumerate() {
             for (c_idx, &dark) in row.iter().enumerate() {
                 if dark {
                     draw::fill_rect_clipped(
                         surf,
-                        qx + (c_idx as i32 + quiet) * mod_px,
-                        qy + (r_idx as i32 + quiet) * mod_px,
-                        mod_px,
-                        mod_px,
+                        Rect::new(
+                            qx + (c_idx as i32 + quiet) * mod_px,
+                            qy + (r_idx as i32 + quiet) * mod_px,
+                            mod_px,
+                            mod_px,
+                        ),
                         clip_top,
                         clip_bot,
                         (0, 0, 0),
@@ -7015,19 +9129,28 @@ fn render_known_networks_dialog(
 
         let tx = qx + qr_side + sc(18.0, scale);
         let tw = (pad + iw - pad - tx).max(100);
+        let join_hdr = tr_tpl("Scan to join \"{0}\"", "Скануйте для підключення до «{0}»")
+            .replace("{0}", &info.ssid);
         let mut ty = draw_section_title(
             surf, text, tx, y + pad, tw, clip_top, clip_bot,
-            &format!("Scan to join \"{}\"", info.ssid), scale, pal,
+            &join_hdr, scale, pal,
         );
+        let sec_tr = tr_text(&info.security);
         let sec_line = if info.hidden {
-            format!("Security: {} · Hidden network", info.security)
+            tr_tpl(
+                "Security: {0} · Hidden network",
+                "Захист: {0} · Прихована мережа",
+            )
+            .replace("{0}", &sec_tr)
         } else {
-            format!("Security: {}", info.security)
+            tr_tpl("Security: {0}", "Захист: {0}").replace("{0}", &sec_tr)
         };
         let pw_line = if info.password.is_empty() {
-            format!("Open network (no password)\n{sec_line}")
+            let open_lbl = tr_tpl("Open network (no password)", "Відкрита мережа (без пароля)");
+            format!("{open_lbl}\n{sec_line}")
         } else {
-            format!("Password: {}\n{sec_line}", info.password)
+            let pw_lbl = tr_tpl("Password: {0}", "Пароль: {0}").replace("{0}", &info.password);
+            format!("{pw_lbl}\n{sec_line}")
         };
         ty = draw::draw_wrapped_text(
             surf, text, tx, ty, tw, clip_top, clip_bot, &pw_line,
@@ -7036,14 +9159,15 @@ fn render_known_networks_dialog(
         ty += sc(6.0, scale);
         ty = draw::draw_wrapped_text(
             surf, text, tx, ty, tw, clip_top, clip_bot,
-            "Point your phone camera at this QR code to connect automatically.",
+            i18n::tr("Point your phone camera at this QR code to connect automatically."),
             11.5, scale, FontRole::UiRegular, pal.text_dim,
         );
         if !info.password.is_empty() {
             ty += sc(12.0, scale);
-            let cp_r = Rect::new(tx, ty, pill_btn_width(text, "Copy password", 124.0, scale), sc(28.0, scale));
+            let cp_lbl = i18n::tr("Copy password");
+            let cp_r = Rect::new(tx, ty, pill_btn_width(text, cp_lbl, 124.0, scale), sc(28.0, scale));
             draw::draw_button(
-                surf, text, cp_r, "Copy password", true, is_hovered_clipped(st, cp_r, clip_top, clip_bot),
+                surf, text, cp_r, cp_lbl, true, is_hovered_clipped(st, cp_r, clip_top, clip_bot),
                 true, scale, clip_top, clip_bot, pal,
             );
             push_hit_clipped(st, cp_r, clip_top, clip_bot, HitAction::KnownCopyPw, CursorKind::Pointer);
@@ -7058,8 +9182,10 @@ fn render_known_networks_dialog(
     surf.fill_rect(0, h - footer_h, w, sc(1.0, scale).max(1), pal.border);
     let fbh = sc(30.0, scale);
     let by = h - footer_h + (footer_h - fbh) / 2;
-    let close_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), fbh);
-    draw::draw_button(surf, text, close_r, "Close", true, is_hovered(st, close_r), true, scale, 0, h, pal);
+    let close_lbl = i18n::tr("Close");
+    let cw = pill_btn_width(text, close_lbl, 92.0, scale);
+    let close_r = Rect::new(w - pad - cw, by, cw, fbh);
+    draw::draw_button(surf, text, close_r, close_lbl, true, is_hovered(st, close_r), true, scale, 0, h, pal);
     push_hit(st, close_r, HitAction::ReturnView, CursorKind::Pointer);
 }
 
@@ -7084,9 +9210,15 @@ fn render_regdomain_dialog(
     let cur_sum = st
         .wifi_reg
         .as_ref()
-        .map(regdomain::summary)
-        .unwrap_or_else(|| "Unknown".to_string());
-    let intro = format!("Current regulatory domain: {cur_sum}\n{}", regdomain::CHANGE_HOW);
+        .map(tr_regdomain_summary)
+        .unwrap_or_else(|| i18n::tr("Unknown").to_string());
+    let how_tr = tr_text(regdomain::CHANGE_HOW);
+    let cur_dom = tr_tpl(
+        "Current regulatory domain: {0}",
+        "Поточний регуляторний домен: {0}",
+    )
+    .replace("{0}", &cur_sum);
+    let intro = format!("{cur_dom}\n{how_tr}");
     y = draw::draw_wrapped_text(
         surf, text, pad, y, iw, clip_top, clip_bot, &intro,
         11.8, scale, FontRole::UiRegular, pal.text_dim,
@@ -7107,7 +9239,8 @@ fn render_regdomain_dialog(
         let ry = y + pad + r_i * (item_h + gap);
         let rect = Rect::new(rx, ry, cell_w, item_h);
         let selected = st.wifi_reg_selected == code;
-        let lbl = format!("{code} · {name}");
+        let cname = tr_country_name(code, name);
+        let lbl = format!("{code} · {cname}");
         draw::draw_button(
             surf, text, rect, &lbl, true, is_hovered_clipped(st, rect, clip_top, clip_bot),
             selected, scale, clip_top, clip_bot, pal,
@@ -7121,14 +9254,18 @@ fn render_regdomain_dialog(
     surf.fill_rect(0, h - footer_h, w, sc(1.0, scale).max(1), pal.border);
     let fbh = sc(30.0, scale);
     let by = h - footer_h + (footer_h - fbh) / 2;
-    let cancel_r = Rect::new(w - pad - sc(92.0, scale), by, sc(92.0, scale), fbh);
-    let apply_r = Rect::new(cancel_r.x - sc(106.0, scale), by, sc(98.0, scale), fbh);
+    let apply_lbl = i18n::tr("Apply");
+    let canc_lbl = i18n::tr("Cancel");
+    let cw = pill_btn_width(text, canc_lbl, 92.0, scale);
+    let aw = pill_btn_width(text, apply_lbl, 98.0, scale);
+    let cancel_r = Rect::new(w - pad - cw, by, cw, fbh);
+    let apply_r = Rect::new(cancel_r.x - aw - sc(8.0, scale), by, aw, fbh);
     let can_apply = st.wifi_reg_helper && st.gate.is_none();
     draw::draw_button(
-        surf, text, apply_r, "Apply", can_apply, is_hovered(st, apply_r), true, scale, 0, h, pal,
+        surf, text, apply_r, apply_lbl, can_apply, is_hovered(st, apply_r), true, scale, 0, h, pal,
     );
     draw::draw_button(
-        surf, text, cancel_r, "Cancel", true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
+        surf, text, cancel_r, canc_lbl, true, is_hovered(st, cancel_r), false, scale, 0, h, pal,
     );
     if can_apply {
         push_hit(st, apply_r, HitAction::RegDomainApply, CursorKind::Pointer);

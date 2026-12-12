@@ -2,15 +2,19 @@
 //! hardware latency audit, and opt-in background watchdog.
 
 mod audio_net;
+mod checkup;
 mod eac;
+mod esports_grade;
 mod gpu_display;
 mod hw_audit;
+mod i18n;
 mod privacy;
 mod processes;
 mod safety;
 mod settings;
 mod shell_report;
 mod storage_mem;
+mod stress;
 mod sysroot;
 mod ui;
 mod watchdog;
@@ -32,10 +36,22 @@ System Check (`nfua-syscheck`, M-55): on-demand OS health diagnostics, hardware 
     nfua-syscheck                          open the GUI window
     nfua-syscheck --tab N                  open directly to tab 0..4
     nfua-syscheck --tab eac|anticheat      open directly to Anti-Cheat Readiness
+    nfua-syscheck --tab stress|stability|burn   open directly to Stress & Stability
+    nfua-syscheck --tab checkup|full|full-checkup   open directly to Full PC Checkup
+    nfua-syscheck --full-checkup [--quick] [--json]
+                                           run all 7 checks in one go (display link, USB polling,
+                                           mouse flatness, CPU / RAM / GPU burns, storage, network,
+                                           anti-cheat); exit 0 clear, 3 warnings, 2 issues;
+                                           Ctrl+C stops it cleanly
+    nfua-syscheck --stress-test cpu|ram|gpu|power [--seconds N] [--cores all|half|single]
+                  [--ram-pct 25|50|75] [--cpu-cutoff C] [--gpu-cutoff C] [--json]
+                                           headless stress run (exit 0 stable, 2 errors found,
+                                           1 refused); Ctrl+C stops it cleanly
     nfua-syscheck --preflight --json       fast (<=0.25s) critical health check for Game Mode
     nfua-syscheck --display-link-json      live display link, DSC & HDMI/DP cable telemetry JSON
     nfua-syscheck --eac [--json]           8-point Anti-Cheat Readiness (Kernel & Boot Security) checklist
     nfua-syscheck --eac-json               same as --eac --json
+    nfua-syscheck --esports-grade [--json] Esports Latency Grade (S+..C) 6-point low-latency audit
     nfua-syscheck --scan [--json]          run read-only diagnostics across tabs
     nfua-syscheck --watchdog [--dry-run]   run periodic background check (skips fullscreen games)
     nfua-syscheck --status | --get KEY | --set KEY=VALUE | --keys [--json]
@@ -111,11 +127,30 @@ fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if args.iter().any(|a| a == "--esports-grade") {
+        let res = esports_grade::audit_live();
+        if args.iter().any(|a| a == "--json") {
+            dump_json(&res);
+        } else {
+            println!("{}", esports_grade::text_lines(&res).join("\n"));
+        }
+        return 0;
+    }
+
+    if args.iter().any(|a| a == "--full-checkup") {
+        return run_checkup_cli(args);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--stress-test") {
+        return run_stress_cli(args, pos);
+    }
+
     if args.iter().any(|a| a == "--scan") {
         let out = json!({
             "processes": processes::scan(),
             "hw_audit": hw_audit::scan(),
             "eac": eac::scan(),
+            "esports_grade": esports_grade::audit_live(),
             "gpu_display": gpu_display::scan(true),
             "audio_net": audio_net::scan(false),
             "storage_mem": storage_mem::scan(false),
@@ -188,14 +223,145 @@ fn run_cli(args: &[String]) -> i32 {
 
 /// Tab whose first card is the Anti-Cheat Readiness checklist.
 pub const EAC_TAB: usize = 0;
+/// Stress & Stability Lab tab.
+pub const STRESS_TAB: usize = 5;
+/// 1-Click Full PC Checkup tab.
+pub const CHECKUP_TAB: usize = 6;
 
-/// `--tab` value: a tab number, or a section name support links can use (`eac`, `anticheat`).
+/// `--tab` value: a tab number, or a section name support links can use (`eac`, `anticheat`,
+/// `stress`, `stability`, `burn`).
 pub fn parse_tab_arg(value: &str) -> Option<usize> {
     let v = value.trim().to_ascii_lowercase();
     match v.as_str() {
         "eac" | "anticheat" | "anti-cheat" => Some(EAC_TAB),
+        "stress" | "stability" | "burn" => Some(STRESS_TAB),
+        "checkup" | "full" | "full-checkup" => Some(CHECKUP_TAB),
         _ => v.parse::<usize>().ok(),
     }
+}
+
+static CLI_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_cli_stop(_sig: libc::c_int) {
+    CLI_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// Build a stress config from CLI flags. `Err` = usage problem.
+fn stress_config_from_args(args: &[String], pos: usize) -> Result<stress::StressConfig, String> {
+    let kind_s = args.get(pos + 1).map(String::as_str).unwrap_or("");
+    let kind = stress::StressKind::parse(kind_s)
+        .ok_or_else(|| format!("--stress-test needs cpu|ram|gpu|power (got {kind_s:?})"))?;
+    let mut cfg = stress::StressConfig::new(kind);
+    if let Some(v) = flag_value(args, "--seconds") {
+        let n: u64 = v.parse().map_err(|_| format!("bad --seconds {v:?}"))?;
+        if n == 0 || n > 24 * 3600 {
+            return Err("--seconds must be 1..86400 (the GUI offers Manual mode)".into());
+        }
+        cfg.duration = Some(Duration::from_secs(n));
+    }
+    if let Some(v) = flag_value(args, "--cores") {
+        cfg.cores = stress::CoreSel::parse(v).ok_or_else(|| format!("bad --cores {v:?}"))?;
+    }
+    if let Some(v) = flag_value(args, "--ram-pct") {
+        cfg.ram_pct = v
+            .trim_end_matches('%')
+            .parse()
+            .map_err(|_| format!("bad --ram-pct {v:?}"))?;
+    }
+    if let Some(v) = flag_value(args, "--cpu-cutoff") {
+        cfg.cpu_cutoff_c = v.parse().map_err(|_| format!("bad --cpu-cutoff {v:?}"))?;
+    }
+    if let Some(v) = flag_value(args, "--gpu-cutoff") {
+        cfg.gpu_cutoff_c = v.parse().map_err(|_| format!("bad --gpu-cutoff {v:?}"))?;
+    }
+    Ok(cfg.normalized())
+}
+
+fn install_cli_stop() {
+    CLI_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the handler only stores to an atomic (async-signal-safe).
+    unsafe {
+        let h = on_cli_stop as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, h);
+        libc::signal(libc::SIGTERM, h);
+    }
+}
+
+/// `--full-checkup [--quick] [--json]`: exit 0 all clear, 3 warnings only, 2 issues found.
+fn run_checkup_cli(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let opts = checkup::CheckupOptions::new(args.iter().any(|a| a == "--quick"));
+    install_cli_stop();
+    let emit = |e: checkup::Event| {
+        if !json_out {
+            if let checkup::Event::Step { index } = e {
+                eprintln!("{}", checkup::step_label(index));
+            }
+        }
+    };
+    let report = checkup::run(&opts, &CLI_STOP, &emit);
+    if json_out {
+        dump_json(&report);
+    } else {
+        println!("{}", checkup::text_lines(&report).join("\n"));
+    }
+    match report.overall {
+        checkup::Overall::Critical => 2,
+        checkup::Overall::Attention => 3,
+        _ => 0,
+    }
+}
+
+fn run_stress_cli(args: &[String], pos: usize) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let cfg = match stress_config_from_args(args, pos) {
+        Ok(c) => c,
+        Err(e) => {
+            if json_out {
+                dump_json(&json!({ "done": false, "why": e }));
+            } else {
+                eprintln!("{APP}: {e}");
+            }
+            return cli::REFUSED;
+        }
+    };
+    install_cli_stop();
+    let handle = match stress::StressHandle::start(cfg, None) {
+        Ok(h) => h,
+        Err(e) => {
+            if json_out {
+                dump_json(&json!({ "done": false, "why": e }));
+            } else {
+                eprintln!("{APP}: {e}");
+            }
+            return cli::REFUSED;
+        }
+    };
+    let snap = handle.wait(&CLI_STOP);
+    if json_out {
+        dump_json(&snap);
+    } else {
+        println!("{}", stress::text_lines(&snap).join("\n"));
+    }
+    if snap.verdict == "UNSTABLE" {
+        2
+    } else {
+        0
+    }
+}
+
+/// One lock for every test that changes the process environment (`$NFUA_SYSROOT` …).
+#[cfg(test)]
+pub(crate) fn tests_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
@@ -203,6 +369,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    crate::i18n::reload();
     let args: Vec<String> = env::args().skip(1).collect();
     let rc = run_cli(&args);
     ExitCode::from((rc & 0xff) as u8)
@@ -215,14 +382,11 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Serialise env-mutating tests. A failed test must not poison the lock and turn
     /// every later test into a misleading `PoisonError` failure.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::tests_env_lock()
     }
 
     struct TempDir {
@@ -305,6 +469,41 @@ mod tests {
         assert_eq!(parse_tab_arg("3"), Some(3));
         assert_eq!(parse_tab_arg("bogus"), None);
         assert!(HELP_TEXT.contains("--tab eac|anticheat"));
+        for name in ["stress", "Stability", "BURN"] {
+            assert_eq!(parse_tab_arg(name), Some(STRESS_TAB));
+        }
+        assert!(HELP_TEXT.contains("--stress-test cpu|ram|gpu|power"));
+    }
+
+    #[test]
+    fn tab_arg_accepts_full_checkup_names() {
+        for name in ["checkup", "FULL", "full-checkup"] {
+            assert_eq!(parse_tab_arg(name), Some(CHECKUP_TAB));
+        }
+        assert_eq!(parse_tab_arg("6"), Some(CHECKUP_TAB));
+        assert!(HELP_TEXT.contains("--full-checkup [--quick] [--json]"));
+        assert!(HELP_TEXT.contains("--tab checkup|full|full-checkup"));
+    }
+
+    #[test]
+    fn stress_cli_parses_flags_and_refuses_bad_input() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let args = a(&[
+            "--stress-test", "ram", "--seconds", "30", "--ram-pct", "50%", "--cores", "half",
+            "--cpu-cutoff", "90", "--gpu-cutoff", "88",
+        ]);
+        let mut cfg = stress_config_from_args(&args, 0).unwrap();
+        assert_eq!(cfg.kind, stress::StressKind::Ram);
+        assert_eq!(cfg.ram_pct, 50);
+        assert_eq!(cfg.cores, stress::CoreSel::Half);
+        assert_eq!((cfg.cpu_cutoff_c, cfg.gpu_cutoff_c), (90.0, 88.0));
+        // This suite runs in a gated session: the sandbox caps the duration.
+        cfg.sandbox = false;
+        assert!(cfg.duration.unwrap() <= Duration::from_secs(30));
+        assert!(stress_config_from_args(&a(&["--stress-test", "burn"]), 0).is_err());
+        assert!(stress_config_from_args(&a(&["--stress-test", "cpu", "--seconds", "0"]), 0).is_err());
+        assert!(stress_config_from_args(&a(&["--stress-test", "cpu", "--cores", "x"]), 0).is_err());
+        assert_eq!(run_cli(&a(&["--stress-test", "nope", "--json"])), cli::REFUSED);
     }
 
     #[test]
@@ -840,6 +1039,8 @@ mod tests {
         assert_eq!(run_cli(&["--status".into()]), 0);
         assert_eq!(run_cli(&["--get".into(), "theme".into()]), 0);
         assert_eq!(run_cli(&["--preflight".into(), "--json".into()]), 0);
+        assert_eq!(run_cli(&["--esports-grade".into()]), 0);
+        assert_eq!(run_cli(&["--esports-grade".into(), "--json".into()]), 0);
         assert_eq!(run_cli(&["--display-link-json".into()]), 0);
         assert_eq!(run_cli(&["--quit".into()]), 0);
 

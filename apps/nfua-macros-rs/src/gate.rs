@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn automation_prefixes(env_map: Option<&HashMap<String, String>>) -> Vec<String> {
-    let mut prefixes = vec!["ANTIGRAVITY_".to_string()];
+    // Built-in agent-session prefixes are hashed (see `agent_gate`); the list adds extras.
+    let mut prefixes: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     let over = match env_map {
         Some(m) => m.get("NFUA_AUTOMATION_FILE").cloned(),
@@ -54,7 +55,9 @@ pub fn agent_vars(env_map: Option<&HashMap<String, String>>) -> Vec<String> {
             out.push(k.to_string());
             return;
         }
-        if prefixes.iter().any(|p| k.starts_with(p.as_str())) {
+        if prefixes.iter().any(|p| k.starts_with(p.as_str()))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             out.push(k.to_string());
         }
     };

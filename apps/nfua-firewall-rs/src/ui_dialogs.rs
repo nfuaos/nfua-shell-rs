@@ -10,8 +10,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
-    draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+    draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -222,7 +223,7 @@ pub fn show_message_dialog(
 
         surf.fill_rect(0, h - strip_h, w, strip_h, pal.dialog_strip);
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
-        let bw = button_width(text, "OK", false, scale);
+        let bw = button_width(text, i18n::tr("OK"), false, scale);
         let bh = px(30, scale);
         *ok_rect = UiRect::new(w - pad - bw, h - strip_h + (strip_h - bh) / 2, bw, bh);
         draw_button(
@@ -230,7 +231,7 @@ pub fn show_message_dialog(
             text,
             icons,
             *ok_rect,
-            "OK",
+            i18n::tr("OK"),
             None,
             true,
             ok_rect.contains(hover.0, hover.1),
@@ -244,9 +245,9 @@ pub fn show_message_dialog(
     draw(&mut surf, w, h, hover, &mut ok_rect);
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_ok = false;
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -273,8 +274,12 @@ pub fn show_message_dialog(
                 );
                 draw(&mut surf, w, h, hover, &mut ok_rect);
             }
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
+                pressed_ok = ok_rect.contains(b.event_x as i32, b.event_y as i32);
+            }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
-                if ok_rect.contains(b.event_x as i32, b.event_y as i32) {
+                let was = std::mem::take(&mut pressed_ok);
+                if was && ok_rect.contains(b.event_x as i32, b.event_y as i32) {
                     break;
                 }
             }
@@ -324,6 +329,7 @@ pub fn show_text_view_dialog(
     let mut copy_rect = UiRect::default();
     let mut close_rect = UiRect::default();
     let mut copied = false;
+    let mut pressed_btn: Option<u8> = None;
 
     let mut draw = |surf: &mut ShmSurface,
                     w: i32,
@@ -402,8 +408,13 @@ pub fn show_text_view_dialog(
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let close_w = button_width(text, "Close", false, scale);
-        let copy_lbl = if copied { "Copied" } else { "Copy All" };
+        let close_lbl = i18n::tr("Close");
+        let close_w = button_width(text, close_lbl, false, scale);
+        let copy_lbl = if copied {
+            i18n::tr("Copied")
+        } else {
+            i18n::tr("Copy All")
+        };
         let copy_w = button_width(text, copy_lbl, false, scale);
         *close_r = UiRect::new(w - pad - close_w, by, close_w, bh);
         *copy_r = UiRect::new(close_r.x - px(8, scale) - copy_w, by, copy_w, bh);
@@ -425,7 +436,7 @@ pub fn show_text_view_dialog(
             text,
             icons,
             *close_r,
-            "Close",
+            close_lbl,
             None,
             true,
             close_r.contains(hover.0, hover.1),
@@ -449,8 +460,7 @@ pub fn show_text_view_dialog(
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -524,14 +534,31 @@ pub fn show_text_view_dialog(
                         &mut close_rect,
                         copied,
                     );
+                } else if b.detail == 1 {
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    pressed_btn = if close_rect.contains(mx, my) {
+                        Some(1)
+                    } else if copy_rect.contains(mx, my) {
+                        Some(2)
+                    } else {
+                        None
+                    };
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_btn.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if close_rect.contains(mx, my) {
+                let now = if close_rect.contains(mx, my) {
+                    Some(1)
+                } else if copy_rect.contains(mx, my) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if was == Some(1) && now == Some(1) {
                     break;
                 }
-                if copy_rect.contains(mx, my) {
+                if was == Some(2) && now == Some(2) {
                     clipboard.set_text(conn, parent, content.to_string());
                     copied = true;
                     draw(
@@ -575,39 +602,46 @@ pub fn show_app_details_dialog(
     pal: &Palette,
     repaint_parent: &mut dyn FnMut(),
 ) {
+    let app_disp = i18n::tr_dyn(&app_row.name);
     let mut lines = vec![
-        format!("Name: {}", app_row.name),
+        format!("{} {app_disp}", i18n::tr("Name:")),
         format!(
-            "Ports: {}",
+            "{}: {}",
+            i18n::tr("Ports"),
             if app_row.ports.is_empty() {
-                "Any".into()
+                i18n::tr("Any").into()
             } else {
                 app_row.ports.replace('|', ", ")
             }
         ),
     ];
     if !app_row.description.is_empty() {
-        lines.push(format!("Description: {}", app_row.description));
+        lines.push(format!("{} {}", i18n::tr("Description:"), i18n::tr_dyn(&app_row.description)));
     }
     if !app_row.file.is_empty() {
-        lines.push(format!("Profile file: /etc/ufw/applications.d/{}", app_row.file));
+        lines.push(format!("{}: /etc/ufw/applications.d/{}", i18n::tr("Profile"), app_row.file));
     }
     if app_row.lan_only {
-        lines.push("Scope: Local network only (subnet of connected interfaces)".into());
+        lines.push(i18n::tr("Scope: Local network only (subnet of connected interfaces)").into());
     }
     if let Some(ref prog) = app_row.program {
         if !prog.is_empty() {
-            lines.push(format!("Program: {prog}"));
+            lines.push(format!("{} {prog}", i18n::tr("Program:")));
         }
     }
     let body = lines.join("\n\n");
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Details", app_row.name)
+    } else {
+        format!("{app_disp} — {}", i18n::tr("Details"))
+    };
     show_message_dialog(
         conn,
         screen_num,
         parent,
         text,
         icons,
-        &format!("{} Details", app_row.name),
+        &title,
         &body,
         "info",
         scale,
@@ -631,13 +665,18 @@ pub fn show_network_category_dialog(
     pal: &Palette,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
+    let title = if i18n::current_locale() == "en" {
+        format!("Network Profile \u{2014} {iface}")
+    } else {
+        format!("{} \u{2014} {iface}", i18n::tr("Network Profiles"))
+    };
     let Ok((win, cw, ch, wm_proto, wm_del)) = create_modal(
         conn,
         screen_num,
         parent,
-        &format!("Network Profile \u{2014} {iface}"),
-        460,
-        276,
+        &title,
+        490,
+        296,
         scale,
     ) else {
         return None;
@@ -671,7 +710,11 @@ pub fn show_network_category_dialog(
         let line_t = px(1, scale).max(1);
         let body_clip = UiRect::new(0, 0, w, (h - strip_h).max(0));
         let mut cy = pad;
-        let head = format!("Network profile for {iface}");
+        let head = if i18n::current_locale() == "en" {
+            format!("Network profile for {iface}")
+        } else {
+            format!("{}: {iface}", i18n::tr("Network Profiles"))
+        };
         cy += draw_wrapped_clipped(
             surf,
             text,
@@ -690,19 +733,19 @@ pub fn show_network_category_dialog(
         let ctl = px(16, scale);
         let card_pad = px(12, scale);
         let card_w = (w - pad * 2).max(80);
-        let card_h = px(66, scale);
+        let card_h = px(74, scale);
         let rad = ModernTokens::radius_px(pal.tok.r_card, card_w, card_h, scale);
 
         for (is_priv, title_s, desc_s) in [
             (
                 true,
-                "Private Network",
-                "Home or work network where you trust other devices",
+                i18n::tr("Private Network"),
+                i18n::tr("Home or work network where you trust other devices"),
             ),
             (
                 false,
-                "Public Network",
-                "Stricter profile — LAN-only apps and discovery stay closed",
+                i18n::tr("Public Network"),
+                i18n::tr("Stricter profile — LAN-only apps and discovery stay closed"),
             ),
         ] {
             let selected = chosen_private == is_priv;
@@ -762,8 +805,10 @@ pub fn show_network_category_dialog(
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let cw = button_width(text, "Cancel", false, scale);
-        let ow = button_width(text, "Save", true, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let save_lbl = i18n::tr("Save");
+        let cw = button_width(text, cancel_lbl, false, scale);
+        let ow = button_width(text, save_lbl, true, scale);
         *cancel_r = UiRect::new(w - pad - cw, by, cw, bh);
         *ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
         draw_button(
@@ -771,7 +816,7 @@ pub fn show_network_category_dialog(
             text,
             icons,
             *ok_r,
-            "Save",
+            save_lbl,
             Some("shield_uac"),
             can_edit,
             can_edit && ok_r.contains(hover.0, hover.1),
@@ -784,7 +829,7 @@ pub fn show_network_category_dialog(
             text,
             icons,
             *cancel_r,
-            "Cancel",
+            cancel_lbl,
             None,
             true,
             cancel_r.contains(hover.0, hover.1),
@@ -808,9 +853,9 @@ pub fn show_network_category_dialog(
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_cat: Option<u8> = None;
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -872,40 +917,71 @@ pub fn show_network_category_dialog(
                     &mut cancel_r,
                 );
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if cancel_r.contains(mx, my) {
-                    break;
-                }
-                if can_edit && priv_r.contains(mx, my) {
-                    chosen_private = true;
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        chosen_private,
-                        hover,
-                        &mut priv_r,
-                        &mut pub_r,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
+                pressed_cat = if cancel_r.contains(mx, my) {
+                    Some(1)
+                } else if can_edit && priv_r.contains(mx, my) {
+                    Some(2)
                 } else if can_edit && pub_r.contains(mx, my) {
-                    chosen_private = false;
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        chosen_private,
-                        hover,
-                        &mut priv_r,
-                        &mut pub_r,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
+                    Some(3)
                 } else if can_edit && ok_r.contains(mx, my) {
-                    accepted = true;
-                    break;
+                    Some(4)
+                } else {
+                    None
+                };
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_cat.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = if cancel_r.contains(mx, my) {
+                    Some(1)
+                } else if can_edit && priv_r.contains(mx, my) {
+                    Some(2)
+                } else if can_edit && pub_r.contains(mx, my) {
+                    Some(3)
+                } else if can_edit && ok_r.contains(mx, my) {
+                    Some(4)
+                } else {
+                    None
+                };
+                if was.is_some() && was == now {
+                    match now {
+                        Some(1) => break,
+                        Some(2) => {
+                            chosen_private = true;
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                chosen_private,
+                                hover,
+                                &mut priv_r,
+                                &mut pub_r,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        Some(3) => {
+                            chosen_private = false;
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                chosen_private,
+                                hover,
+                                &mut priv_r,
+                                &mut pub_r,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        Some(4) => {
+                            accepted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::KeyPress(k) if k.event == win.window => {
@@ -952,7 +1028,7 @@ pub fn show_turn_on_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<Vec<Value>> {
     let Ok((win, cw, ch, wm_proto, wm_del)) =
-        create_modal(conn, screen_num, parent, "Turn on NFUA Firewall", 680, 500, scale)
+        create_modal(conn, screen_num, parent, i18n::tr("Turn on NFUA Firewall"), 680, 500, scale)
     else {
         return None;
     };
@@ -1002,7 +1078,7 @@ pub fn show_turn_on_dialog(
             cy,
             inner_w,
             body_clip,
-            "Proposed Allow Rules Before Enabling",
+            i18n::tr("Proposed Allow Rules Before Enabling"),
             15.5,
             scale,
             FontRole::UiBold,
@@ -1016,7 +1092,10 @@ pub fn show_turn_on_dialog(
             cy,
             inner_w,
             body_clip,
-            "Selected rules are added first, then ufw is enabled (one administrator prompt). Loopback, outgoing connections, and replies are always allowed.",
+            crate::tr_tpl(
+                "Selected rules are added first, then the firewall is turned on (one administrator prompt). Loopback, outgoing connections, and replies are always allowed.",
+                "Спочатку додаються вибрані правила, а потім вмикається брандмауер (один запит адміністратора). Локальна петля (loopback), вихідні з’єднання та відповіді дозволені завжди.",
+            ),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1036,7 +1115,7 @@ pub fn show_turn_on_dialog(
                 cy + cpad,
                 (inner_w - cpad * 2).max(40),
                 body_clip,
-                "No additional allow rules proposed. Turning on will block new unsolicited incoming connections.",
+                i18n::tr("No additional allow rules proposed. Turning on will block new unsolicited incoming connections."),
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -1049,8 +1128,10 @@ pub fn show_turn_on_dialog(
                 let checked = chosen.contains(&p.key) || p.exists;
                 let tx = pad + cpad + cb_sz + px(10, scale);
                 let tw = (inner_w - cpad * 2 - cb_sz - px(10, scale)).max(80);
-                let th = measure_wrapped_height(text, &p.title, tw, 12.5, scale, FontRole::UiBold);
-                let wh = measure_wrapped_height(text, &p.why, tw, 11.5, scale, FontRole::UiRegular);
+                let p_title = i18n::tr_dyn(&p.title);
+                let p_why = i18n::tr_dyn(&p.why);
+                let th = measure_wrapped_height(text, &p_title, tw, 12.5, scale, FontRole::UiBold);
+                let wh = measure_wrapped_height(text, &p_why, tw, 11.5, scale, FontRole::UiRegular);
                 let cmd_s = p.commands.join("\n");
                 let ch_h = measure_wrapped_height(text, &cmd_s, tw - px(14, scale), 11.0, scale, FontRole::Mono);
                 let cmd_box_h = ch_h + px(10, scale);
@@ -1071,11 +1152,11 @@ pub fn show_turn_on_dialog(
                     );
                     let mut iy = cy + cpad;
                     iy += draw_wrapped_clipped(
-                        surf, text, tx, iy, tw, body_clip, &p.title, 12.5, scale, FontRole::UiBold,
+                        surf, text, tx, iy, tw, body_clip, &p_title, 12.5, scale, FontRole::UiBold,
                         pal.tok.text, false,
                     ) + px(4, scale);
                     iy += draw_wrapped_clipped(
-                        surf, text, tx, iy, tw, body_clip, &p.why, 11.5, scale, FontRole::UiRegular,
+                        surf, text, tx, iy, tw, body_clip, &p_why, 11.5, scale, FontRole::UiRegular,
                         pal.tok.muted, false,
                     ) + px(6, scale);
                     let cmd_r = UiRect::new(tx, iy, tw, cmd_box_h);
@@ -1125,8 +1206,10 @@ pub fn show_turn_on_dialog(
         surf.fill_rect(0, body_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = body_h + (strip_h - bh) / 2;
-        let cw = button_width(text, "Cancel", false, scale);
-        let ow = button_width(text, "Turn On Firewall", true, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let turn_lbl = i18n::tr("Turn On Firewall");
+        let cw = button_width(text, cancel_lbl, false, scale);
+        let ow = button_width(text, turn_lbl, true, scale);
         *cancel_r = UiRect::new(w - pad - cw, by, cw, bh);
         *ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
         draw_button(
@@ -1134,7 +1217,7 @@ pub fn show_turn_on_dialog(
             text,
             icons,
             *ok_r,
-            "Turn On Firewall",
+            turn_lbl,
             Some("shield_uac"),
             can_edit,
             can_edit && ok_r.contains(hover.0, hover.1),
@@ -1147,7 +1230,7 @@ pub fn show_turn_on_dialog(
             text,
             icons,
             *cancel_r,
-            "Cancel",
+            cancel_lbl,
             None,
             true,
             cancel_r.contains(hover.0, hover.1),
@@ -1171,9 +1254,9 @@ pub fn show_turn_on_dialog(
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_turnon: Option<String> = None;
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -1247,34 +1330,60 @@ pub fn show_turn_on_dialog(
                         &mut ok_r,
                         &mut cancel_r,
                     );
+                } else if b.detail == 1 {
+                    let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    pressed_turnon = if cancel_r.contains(mx, my) {
+                        Some("__cancel__".to_string())
+                    } else if can_edit && ok_r.contains(mx, my) {
+                        Some("__ok__".to_string())
+                    } else {
+                        item_rects
+                            .iter()
+                            .find(|(r, _)| r.contains(mx, my))
+                            .map(|(_, k)| k.clone())
+                    };
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_turnon.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if cancel_r.contains(mx, my) {
-                    break;
-                }
-                if can_edit && ok_r.contains(mx, my) {
-                    accepted = true;
-                    break;
-                }
-                if let Some((_, key)) = item_rects.iter().find(|(r, _)| r.contains(mx, my)).cloned() {
-                    if chosen.contains(&key) {
-                        chosen.remove(&key);
-                    } else {
-                        chosen.insert(key);
+                let now = if cancel_r.contains(mx, my) {
+                    Some("__cancel__".to_string())
+                } else if can_edit && ok_r.contains(mx, my) {
+                    Some("__ok__".to_string())
+                } else {
+                    item_rects
+                        .iter()
+                        .find(|(r, _)| r.contains(mx, my))
+                        .map(|(_, k)| k.clone())
+                };
+                if was.is_some() && was == now {
+                    match now.as_deref() {
+                        Some("__cancel__") => break,
+                        Some("__ok__") => {
+                            accepted = true;
+                            break;
+                        }
+                        Some(key) => {
+                            if chosen.contains(key) {
+                                chosen.remove(key);
+                            } else {
+                                chosen.insert(key.to_string());
+                            }
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                &mut scroll_y,
+                                &chosen,
+                                hover,
+                                &mut item_rects,
+                                &mut ok_r,
+                                &mut cancel_r,
+                            );
+                        }
+                        None => {}
                     }
-                    draw(
-                        &mut surf,
-                        w,
-                        h,
-                        &mut scroll_y,
-                        &chosen,
-                        hover,
-                        &mut item_rects,
-                        &mut ok_r,
-                        &mut cancel_r,
-                    );
                 }
             }
             Event::KeyPress(k) if k.event == win.window => {
@@ -1334,9 +1443,9 @@ pub fn show_fw_properties_dialog(
         conn,
         screen_num,
         parent,
-        "NFUA Firewall Properties",
-        520,
-        396,
+        i18n::tr("NFUA Firewall Properties"),
+        540,
+        400,
         scale,
     ) else {
         return None;
@@ -1385,16 +1494,16 @@ pub fn show_fw_properties_dialog(
             c1_r.x + cpad,
             c1_r.y + px(14, scale),
             body_clip,
-            "Firewall Protection",
+            i18n::tr("Firewall Protection"),
             13.5,
             scale,
             FontRole::UiBold,
             pal.tok.text,
         );
         let sub_state = if res.enabled {
-            "Active across Private & Public profiles"
+            i18n::tr("Active across Private & Public profiles")
         } else {
-            "Off (manual mode — incoming traffic unfiltered)"
+            i18n::tr("Off (manual mode — incoming traffic unfiltered)")
         };
         draw_text_top_clipped(
             surf,
@@ -1414,20 +1523,16 @@ pub fn show_fw_properties_dialog(
             sw_w,
             sw_h,
         );
-        if can_edit && !sw_r.contains(hover.0, hover.1) && sw_r.intersect(body_clip) == sw_r {
-            draw_toggle_switch(surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, res.enabled, &pal.tok);
-        } else {
-            draw_toggle_modern_clipped(
-                surf,
-                sw_r,
-                body_clip,
-                res.enabled,
-                can_edit,
-                can_edit && sw_r.contains(hover.0, hover.1),
-                false,
-                &pal.tok,
-            );
-        }
+        draw_toggle_modern_clipped(
+            surf,
+            sw_r,
+            body_clip,
+            res.enabled,
+            can_edit,
+            can_edit && sw_r.contains(hover.0, hover.1),
+            false,
+            &pal.tok,
+        );
         if can_edit {
             rects.push((sw_r.intersect(body_clip), "fw_toggle"));
         }
@@ -1443,7 +1548,7 @@ pub fn show_fw_properties_dialog(
             c2_r.x + cpad,
             c2_r.y + px(12, scale),
             body_clip,
-            "Block All Incoming Connections",
+            i18n::tr("Block All Incoming Connections"),
             13.0,
             scale,
             FontRole::UiBold,
@@ -1451,8 +1556,16 @@ pub fn show_fw_properties_dialog(
         );
         let row_h = px(34, scale);
         for (idx, (lbl, val, tag)) in [
-            ("Private profile: block all incoming (ignore allowed apps)", res.block_private, "block_priv"),
-            ("Public profile: block all incoming (ignore allowed apps)", res.block_public, "block_pub"),
+            (
+                i18n::tr("Private profile: block all incoming (ignore allowed apps)"),
+                res.block_private,
+                "block_priv",
+            ),
+            (
+                i18n::tr("Public profile: block all incoming (ignore allowed apps)"),
+                res.block_public,
+                "block_pub",
+            ),
         ]
         .iter()
         .enumerate()
@@ -1501,7 +1614,7 @@ pub fn show_fw_properties_dialog(
             c3_r.x + cpad,
             c3_r.y + px(12, scale),
             body_clip,
-            "Logging Level (ufw logging)",
+            crate::tr_tpl("Logging Level", "Рівень журналювання"),
             13.0,
             scale,
             FontRole::UiBold,
@@ -1524,7 +1637,20 @@ pub fn show_fw_properties_dialog(
             } else {
                 (pal.tok.card2, Some(pal.tok.border), pal.tok.muted)
             };
-            draw_badge_pill_clipped(surf, text, r, body_clip, lvl, bg, bcol, fg, 12.0, active, scale);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                r,
+                body_clip,
+                lvl,
+                bg,
+                bcol,
+                fg,
+                12.0,
+                active,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
             if can_edit && !r_clip.is_empty() {
                 let tag = match i {
                     0 => "log_off",
@@ -1541,8 +1667,10 @@ pub fn show_fw_properties_dialog(
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let cw = button_width(text, "Cancel", false, scale);
-        let ow = button_width(text, "Save Changes", true, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let save_lbl = i18n::tr("Save Changes");
+        let cw = button_width(text, cancel_lbl, false, scale);
+        let ow = button_width(text, save_lbl, true, scale);
         let cancel_r = UiRect::new(w - pad - cw, by, cw, bh);
         let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
         draw_button(
@@ -1550,7 +1678,7 @@ pub fn show_fw_properties_dialog(
             text,
             icons,
             ok_r,
-            "Save Changes",
+            save_lbl,
             Some("shield_uac"),
             can_edit,
             can_edit && ok_r.contains(hover.0, hover.1),
@@ -1563,7 +1691,7 @@ pub fn show_fw_properties_dialog(
             text,
             icons,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             None,
             true,
             cancel_r.contains(hover.0, hover.1),
@@ -1581,9 +1709,9 @@ pub fn show_fw_properties_dialog(
     draw(&mut surf, w, h, &res, hover, &mut rects);
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
+    let mut pressed_prop: Option<&'static str> = None;
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -1611,10 +1739,24 @@ pub fn show_fw_properties_dialog(
                 );
                 draw(&mut surf, w, h, &res, hover, &mut rects);
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if let Some((_, tag)) = rects.iter().rev().find(|(r, _)| r.contains(mx, my)) {
-                    match *tag {
+                pressed_prop = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_prop.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+                if let Some(tag) = now.filter(|t| was == Some(*t)) {
+                    match tag {
                         "cancel" => break,
                         "ok" => {
                             accepted = true;
@@ -1654,6 +1796,126 @@ pub fn show_fw_properties_dialog(
     }
 }
 
+/// State snapshot used to apply presets and assemble `AddRule` / `UpdateRule` payloads cleanly.
+struct RuleEditorPayloadInput<'a> {
+    existing: Option<&'a FwRule>,
+    default_dir: &'a str,
+    allow_prefill: Option<&'a AllowPortSpec>,
+    ports_locked: bool,
+    name: &'a str,
+    ports: &'a str,
+    remote_addrs: &'a str,
+    group: &'a str,
+    action: &'a str,
+    proto: &'a str,
+    prof_priv: bool,
+    prof_pub: bool,
+    enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rule_preset(
+    tag: &str,
+    is_new_rule: bool,
+    user_touched_profiles: bool,
+    name: &mut String,
+    ports: &mut String,
+    proto: &mut String,
+    prof_priv: &mut bool,
+    prof_pub: &mut bool,
+) {
+    let (p_name, p_port, private_only) = match tag {
+        "pre_ssh" => ("SSH", "22", true),
+        "pre_http" => ("HTTP", "80", false),
+        "pre_https" => ("HTTPS", "443", false),
+        "pre_samba" => ("Samba", "445", true),
+        _ => return,
+    };
+    *ports = p_port.into();
+    *proto = "tcp".into();
+    let cur = name.trim();
+    if cur.is_empty() || matches!(cur, "SSH" | "HTTP" | "HTTPS" | "Samba") {
+        *name = p_name.into();
+    }
+    if is_new_rule && private_only && !user_touched_profiles {
+        *prof_priv = true;
+        *prof_pub = false;
+    }
+}
+
+fn build_rule_editor_payload(inp: &RuleEditorPayloadInput<'_>) -> Value {
+    let mut profs = Vec::new();
+    if inp.prof_priv {
+        profs.push("private");
+    }
+    if inp.prof_pub {
+        profs.push("public");
+    }
+    let clean_ports = if inp.ports_locked {
+        String::new()
+    } else {
+        check_ports(inp.ports).unwrap_or_default()
+    };
+    let effective_dir = inp
+        .existing
+        .map(|r| r.direction.as_str())
+        .unwrap_or(inp.default_dir);
+    let is_outbound = effective_dir == "out";
+    let (local_ports, remote_ports) = if inp.ports_locked {
+        (String::new(), String::new())
+    } else if is_outbound {
+        (
+            inp.existing.map(|r| r.local_ports.clone()).unwrap_or_default(),
+            clean_ports,
+        )
+    } else {
+        (
+            clean_ports,
+            inp.existing.map(|r| r.remote_ports.clone()).unwrap_or_default(),
+        )
+    };
+    let local_addrs = inp
+        .existing
+        .map(|r| r.local_addresses.clone())
+        .unwrap_or_default();
+    let iface = inp
+        .existing
+        .map(|r| r.interface.as_str())
+        .unwrap_or("");
+    let desc = inp
+        .existing
+        .map(|r| r.description.as_str())
+        .unwrap_or("");
+    let mut obj = json!({
+        "name": inp.name.trim(),
+        "group": inp.group.trim(),
+        "description": desc,
+        "direction": effective_dir,
+        "action": inp.action,
+        "protocol": if inp.ports_locked { "any" } else { inp.proto },
+        "local_ports": local_ports,
+        "remote_ports": remote_ports,
+        "local_addresses": local_addrs,
+        "remote_addresses": inp.remote_addrs.trim(),
+        "interface": iface,
+        "profiles": profs,
+        "enabled": inp.enabled,
+    });
+    if let Some(r) = inp.existing {
+        if !r.app.is_empty() {
+            obj["app"] = json!(r.app);
+        }
+        if !r.program.is_empty() {
+            obj["program"] = json!(r.program);
+        }
+    } else if let Some(sp) = inp.allow_prefill {
+        if !sp.program.is_empty() {
+            obj["program"] = json!(sp.program);
+        }
+    }
+    obj
+}
+
 /// Interactive Rule Properties / New Rule dialog (and Add an App when `allow_prefill` is passed).
 /// Single-page C6 — Titanium Neon dialog with `12 lpx` cards, quick common-port presets
 /// (`SSH 22`, `HTTP 80`, `HTTPS 443`, `Samba 445`, `Custom`), segmented `Allow | Deny | Reject | Limit`
@@ -1686,17 +1948,21 @@ pub fn show_rule_editor_dialog(
         || gate.is_some();
 
     let title = if allow_prefill.is_some() {
-        "Allow an App or Port".to_string()
+        i18n::tr("Allow an App or Port").to_string()
     } else if let Some(r) = existing {
-        format!("{} — Rule Properties", r.name)
+        if i18n::current_locale() == "en" {
+            format!("{} — Rule Properties", r.name)
+        } else {
+            format!("{} — {}", r.name, i18n::tr("Properties"))
+        }
     } else if default_dir == "out" {
-        "New Outbound Rule".to_string()
+        i18n::tr("New Outbound Rule").to_string()
     } else {
-        "New Inbound Rule".to_string()
+        i18n::tr("New Inbound Rule").to_string()
     };
 
     let Ok((win, cw, ch, wm_proto, wm_del)) =
-        create_modal(conn, screen_num, parent, &title, 580, 540, scale)
+        create_modal(conn, screen_num, parent, &title, 620, 550, scale)
     else {
         return None;
     };
@@ -1721,12 +1987,18 @@ pub fn show_rule_editor_dialog(
     } else {
         String::new()
     };
+    let effective_dir = existing.map(|r| r.direction.as_str()).unwrap_or(default_dir);
+    let is_outbound = effective_dir == "out";
     let mut ports = if let Some(p) = lan_hit {
         p.ports.replace('|', ", ")
     } else if let Some(sp) = allow_prefill {
         sp.port.replace(':', "-")
     } else if let Some(r) = existing {
-        r.local_ports.replace(':', "-")
+        if is_outbound {
+            r.remote_ports.replace(':', "-")
+        } else {
+            r.local_ports.replace(':', "-")
+        }
     } else {
         String::new()
     };
@@ -1763,6 +2035,7 @@ pub fn show_rule_editor_dialog(
             .unwrap_or(true)
     };
     let mut enabled = existing.map(|r| r.enabled).unwrap_or(true);
+    let mut user_touched_profiles = false;
     let mut focus_field: usize = 0; // 0=name, 1=ports, 2=remote_addrs, 3=group
     let mut err_msg = String::new();
     let mut w = cw as i32;
@@ -1799,7 +2072,26 @@ pub fn show_rule_editor_dialog(
         let body_clip = UiRect::new(0, 0, w, (h - strip_h).max(0));
         let card_w = (w - pad * 2).max(160);
         let cpad = px(14, scale);
-        let lbl_w = px(120, scale);
+        let port_label = if is_outbound {
+            i18n::tr("Remote Port")
+        } else {
+            i18n::tr("Local Ports")
+        };
+        let lbl_keys = [
+            i18n::tr("Rule Name"),
+            port_label,
+            i18n::tr("Remote Addr"),
+            i18n::tr("Group"),
+            i18n::tr("Action"),
+            i18n::tr("Protocol"),
+            i18n::tr("Profiles"),
+        ];
+        let max_lbl_w = lbl_keys
+            .iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0);
+        let lbl_w = px(120, scale).max(max_lbl_w + px(14, scale)).min(px(190, scale));
         let fld_x = pad + cpad + lbl_w;
         let fld_w = (pad + card_w - cpad - fld_x).max(120);
         let fld_h = px(30, scale);
@@ -1807,11 +2099,20 @@ pub fn show_rule_editor_dialog(
 
         // Optional info/read-only notice banner
         if let Some(lp) = lan_hit {
-            let note = format!(
-                "Local network only profile ({}): ports are fixed to {}.",
-                lp.name,
-                lp.ports.replace('|', ", ")
-            );
+            let note = if i18n::current_locale() == "en" {
+                format!(
+                    "Local network only profile ({}): ports are fixed to {}.",
+                    lp.name,
+                    lp.ports.replace('|', ", ")
+                )
+            } else {
+                format!(
+                    "{} ({}): {}",
+                    i18n::tr("Scope: Local network only (subnet of connected interfaces)"),
+                    i18n::tr_dyn(&lp.name),
+                    lp.ports.replace('|', ", ")
+                )
+            };
             let nh = measure_wrapped_height(text, &note, card_w - cpad * 2, 11.5, scale, FontRole::UiRegular) + px(16, scale);
             let nr = UiRect::new(pad, cy, card_w, nh);
             let nrad = ModernTokens::radius_px(pal.tok.r_input, nr.w, nr.h, scale);
@@ -1824,9 +2125,9 @@ pub fn show_rule_editor_dialog(
             cy += nh + px(10, scale);
         } else if is_readonly {
             let note = if gate.is_some() {
-                "Read-only automation session: changes are disabled."
+                i18n::tr("Read-only automation session: changes are disabled.")
             } else {
-                "Built-in or system-managed rule (read-only)."
+                i18n::tr("Built-in or system-managed rule (read-only).")
             };
             let nh = px(32, scale);
             let nr = UiRect::new(pad, cy, card_w, nh);
@@ -1849,10 +2150,10 @@ pub fn show_rule_editor_dialog(
         let mut iy = cy + cpad;
 
         let fields: [(&str, &str, usize, bool, &'static str); 4] = [
-            ("Rule Name", name, 0, !is_readonly && lan_hit.is_none(), "f_name"),
-            ("Local Ports", ports, 1, !is_readonly && !ports_locked, "f_ports"),
-            ("Remote Addr", remote_addrs, 2, !is_readonly && lan_hit.is_none(), "f_remote"),
-            ("Group", group, 3, !is_readonly && lan_hit.is_none(), "f_group"),
+            (i18n::tr("Rule Name"), name, 0, !is_readonly && lan_hit.is_none(), "f_name"),
+            (port_label, ports, 1, !is_readonly && !ports_locked, "f_ports"),
+            (i18n::tr("Remote Addr"), remote_addrs, 2, !is_readonly && lan_hit.is_none(), "f_remote"),
+            (i18n::tr("Group"), group, 3, !is_readonly && lan_hit.is_none(), "f_group"),
         ];
         for (lbl, val, idx, editable, tag) in fields {
             draw_text_centered_y_clipped(
@@ -1886,9 +2187,9 @@ pub fn show_rule_editor_dialog(
             let display = if is_foc {
                 format!("{val}|")
             } else if val.is_empty() && (idx == 1 || idx == 2) {
-                "Any".to_string()
+                i18n::tr("Any").to_string()
             } else if val.is_empty() && idx == 0 {
-                "e.g. Web Server, SSH...".to_string()
+                i18n::tr("e.g. Web Server, SSH...").to_string()
             } else {
                 val.to_string()
             };
@@ -1928,7 +2229,7 @@ pub fn show_rule_editor_dialog(
                     iy,
                     ph,
                     UiRect::new(pad + cpad, iy, (lbl_w - px(8, scale)).max(0), ph).intersect(body_clip),
-                    "Presets",
+                    i18n::tr("Presets"),
                     11.0,
                     scale,
                     FontRole::UiRegular,
@@ -1940,7 +2241,7 @@ pub fn show_rule_editor_dialog(
                     ("HTTP 80", "80", "pre_http"),
                     ("HTTPS 443", "443", "pre_https"),
                     ("Samba 445", "445", "pre_samba"),
-                    ("Custom", "", "pre_custom"),
+                    (i18n::tr("Custom"), "", "pre_custom"),
                 ] {
                     let pw = text.measure_width(plbl, 11.0, scale, FontRole::UiBold) + px(16, scale);
                     if px_cur + pw > fld_x + fld_w + px(4, scale) {
@@ -1956,7 +2257,20 @@ pub fn show_rule_editor_dialog(
                     } else {
                         (pal.tok.card2, Some(pal.tok.border), pal.tok.muted)
                     };
-                    draw_badge_pill_clipped(surf, text, pr, body_clip, plbl, bg, bcol, fg, 11.0, active, scale);
+                    draw_badge_pill_clipped(
+                        surf,
+                        text,
+                        pr,
+                        body_clip,
+                        plbl,
+                        bg,
+                        bcol,
+                        fg,
+                        11.0,
+                        active,
+                        scale,
+                        pal.corner_style.is_rounded(),
+                    );
                     rects.push((pr.intersect(body_clip), ptag));
                     px_cur += pw + px(6, scale);
                 }
@@ -1977,14 +2291,15 @@ pub fn show_rule_editor_dialog(
         draw_text_centered_y_clipped(
             surf, text, pad + cpad, py, pill_h,
             UiRect::new(pad + cpad, py, (lbl_w - px(8, scale)).max(0), pill_h).intersect(body_clip),
-            "Action", 12.0, scale, FontRole::UiBold, pal.tok.muted,
+            i18n::tr("Action"), 12.0, scale, FontRole::UiBold, pal.tok.muted,
         );
         let act_en = !is_readonly && allow_prefill.is_none();
-        let act_items: &[(&str, &str, &'static str, (u8, u8, u8))] = &[
-            ("allow", "Allow", "a_allow", pal.tok.success),
-            ("deny", "Deny", "a_deny", pal.tok.danger),
-            ("reject", "Reject", "a_reject", pal.tok.danger),
-            ("limit", "Limit", "a_limit", pal.tok.warning),
+        type ActionSegItem<'a> = (&'a str, &'a str, &'static str, (u8, u8, u8));
+        let act_items: &[ActionSegItem<'_>] = &[
+            ("allow", i18n::tr("Allow"), "a_allow", pal.tok.success),
+            ("deny", i18n::tr("Deny"), "a_deny", pal.tok.danger),
+            ("reject", i18n::tr("Reject"), "a_reject", pal.tok.danger),
+            ("limit", i18n::tr("Limit"), "a_limit", pal.tok.warning),
         ];
         let act_gap = px(6, scale);
         let act_w = ((fld_w - act_gap * 3) / 4).max(px(62, scale));
@@ -2008,7 +2323,20 @@ pub fn show_rule_editor_dialog(
                     if act_en { pal.tok.muted } else { pal.disabled_text },
                 )
             };
-            draw_badge_pill_clipped(surf, text, r, body_clip, a_lbl, bg, bcol, fg, 12.0, active, scale);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                r,
+                body_clip,
+                a_lbl,
+                bg,
+                bcol,
+                fg,
+                12.0,
+                active,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
             if act_en && !r_clip.is_empty() {
                 rects.push((r_clip, tag));
             }
@@ -2019,14 +2347,14 @@ pub fn show_rule_editor_dialog(
         draw_text_centered_y_clipped(
             surf, text, pad + cpad, py, pill_h,
             UiRect::new(pad + cpad, py, (lbl_w - px(8, scale)).max(0), pill_h).intersect(body_clip),
-            "Protocol", 12.0, scale, FontRole::UiBold, pal.tok.muted,
+            i18n::tr("Protocol"), 12.0, scale, FontRole::UiBold, pal.tok.muted,
         );
         let proto_en = !is_readonly && !ports_locked;
         let proto_w = ((fld_w - act_gap * 2) / 3).min(px(108, scale)).max(px(66, scale));
         for (i, &(p_val, p_lbl, tag)) in [
             ("tcp", "TCP", "p_tcp"),
             ("udp", "UDP", "p_udp"),
-            ("any", "Both", "p_any"),
+            ("any", i18n::tr("Both"), "p_any"),
         ]
         .iter()
         .enumerate()
@@ -2046,7 +2374,20 @@ pub fn show_rule_editor_dialog(
                     if proto_en { pal.tok.muted } else { pal.disabled_text },
                 )
             };
-            draw_badge_pill_clipped(surf, text, r, body_clip, p_lbl, bg, bcol, fg, 12.0, active, scale);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                r,
+                body_clip,
+                p_lbl,
+                bg,
+                bcol,
+                fg,
+                12.0,
+                active,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
             if proto_en && !r_clip.is_empty() {
                 rects.push((r_clip, tag));
             }
@@ -2057,25 +2398,34 @@ pub fn show_rule_editor_dialog(
         draw_text_centered_y_clipped(
             surf, text, pad + cpad, py, pill_h,
             UiRect::new(pad + cpad, py, (lbl_w - px(8, scale)).max(0), pill_h).intersect(body_clip),
-            "Profiles", 12.0, scale, FontRole::UiBold, pal.tok.muted,
+            i18n::tr("Profiles"), 12.0, scale, FontRole::UiBold, pal.tok.muted,
         );
         let ctl = px(15, scale);
-        let pr1 = UiRect::new(fld_x, py, px(92, scale), pill_h);
+        let priv_lbl = i18n::tr("Private");
+        let pub_lbl = if i18n::current_locale() == "en" {
+            "Public"
+        } else {
+            i18n::tr("Public Network")
+        };
+        let en_lbl = i18n::tr("Enabled");
+        let pr1_w = (ctl + px(12, scale) + text.measure_width(priv_lbl, 12.0, scale, FontRole::UiRegular)).max(px(88, scale));
+        let pr2_w = (ctl + px(12, scale) + text.measure_width(pub_lbl, 12.0, scale, FontRole::UiRegular)).max(px(84, scale));
+        let pr1 = UiRect::new(fld_x, py, pr1_w, pill_h);
         draw_checkbox_clipped(surf, pr1.x, py + (pill_h - ctl) / 2, ctl, body_clip, prof_priv, !is_readonly, pal);
         draw_text_centered_y_clipped(
             surf, text, pr1.x + ctl + px(7, scale), py, pill_h, pr1.intersect(body_clip),
-            "Private", 12.0, scale, FontRole::UiRegular, pal.tok.text,
+            priv_lbl, 12.0, scale, FontRole::UiRegular, pal.tok.text,
         );
-        let pr2 = UiRect::new(fld_x + px(100, scale), py, px(88, scale), pill_h);
+        let pr2 = UiRect::new(pr1.right() + px(8, scale), py, pr2_w, pill_h);
         draw_checkbox_clipped(surf, pr2.x, py + (pill_h - ctl) / 2, ctl, body_clip, prof_pub, !is_readonly, pal);
         draw_text_centered_y_clipped(
             surf, text, pr2.x + ctl + px(7, scale), py, pill_h, pr2.intersect(body_clip),
-            "Public", 12.0, scale, FontRole::UiRegular, pal.tok.text,
+            pub_lbl, 12.0, scale, FontRole::UiRegular, pal.tok.text,
         );
 
         let sw_w = px(42, scale);
         let sw_h = px(22, scale);
-        let en_lbl_w = text.measure_width("Enabled", 12.0, scale, FontRole::UiBold);
+        let en_lbl_w = text.measure_width(en_lbl, 12.0, scale, FontRole::UiBold);
         let sw_x = fld_x + fld_w - sw_w;
         let sw_r = UiRect::new(sw_x, py + (pill_h - sw_h) / 2, sw_w, sw_h);
         draw_text_centered_y_clipped(
@@ -2085,26 +2435,22 @@ pub fn show_rule_editor_dialog(
             py,
             pill_h,
             body_clip,
-            "Enabled",
+            en_lbl,
             12.0,
             scale,
             FontRole::UiBold,
             pal.tok.muted,
         );
-        if !is_readonly && !sw_r.contains(hover.0, hover.1) && sw_r.intersect(body_clip) == sw_r {
-            draw_toggle_switch(surf, sw_r.x, sw_r.y, sw_r.w, sw_r.h, enabled, &pal.tok);
-        } else {
-            draw_toggle_modern_clipped(
-                surf,
-                sw_r,
-                body_clip,
-                enabled,
-                !is_readonly,
-                !is_readonly && sw_r.contains(hover.0, hover.1),
-                false,
-                &pal.tok,
-            );
-        }
+        draw_toggle_modern_clipped(
+            surf,
+            sw_r,
+            body_clip,
+            enabled,
+            !is_readonly,
+            !is_readonly && sw_r.contains(hover.0, hover.1),
+            false,
+            &pal.tok,
+        );
         if !is_readonly {
             rects.push((pr1.intersect(body_clip), "prof_priv"));
             rects.push((pr2.intersect(body_clip), "prof_pub"));
@@ -2142,16 +2488,20 @@ pub fn show_rule_editor_dialog(
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let cancel_lbl = if is_readonly { "Close" } else { "Cancel" };
+        let cancel_lbl = if is_readonly {
+            i18n::tr("Close")
+        } else {
+            i18n::tr("Cancel")
+        };
         let cw = button_width(text, cancel_lbl, false, scale);
         let cancel_r = UiRect::new(w - pad - cw, by, cw, bh);
         if !is_readonly {
             let ok_lbl = if allow_prefill.is_some() {
-                "Add Rule"
+                i18n::tr("Add Rule")
             } else if existing.is_some() {
-                "Save Rule"
+                i18n::tr("Save Rule")
             } else {
-                "Create Rule"
+                i18n::tr("Create Rule")
             };
             let ow = button_width(text, ok_lbl, true, scale);
             let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
@@ -2217,30 +2567,30 @@ pub fn show_rule_editor_dialog(
      -> bool {
         if lan_hit.is_none() {
             if let Err(e) = check_name(name) {
-                *err_msg = e;
+                *err_msg = i18n::tr_dyn(&e).into_owned();
                 return false;
             }
             if !ports_locked {
                 if let Err(e) = check_ports(ports) {
-                    *err_msg = e;
+                    *err_msg = i18n::tr_dyn(&e).into_owned();
                     return false;
                 }
             }
             if let Err(e) = check_addresses(remote_addrs) {
-                *err_msg = e;
+                *err_msg = i18n::tr_dyn(&e).into_owned();
                 return false;
             }
         }
         if !prof_priv && !prof_pub {
-            *err_msg = "Select at least one network profile (Private or Public).".into();
+            *err_msg = i18n::tr("Select at least one network profile (Private or Public).").into();
             return false;
         }
         err_msg.clear();
         true
     };
+    let mut pressed_rule: Option<&'static str> = None;
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -2320,22 +2670,24 @@ pub fn show_rule_editor_dialog(
                     &mut rects,
                 );
             }
-            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
-                if let Some((_, tag)) = rects.iter().rev().find(|(r, _)| r.contains(mx, my)) {
-                    let apply_preset = |name: &mut String,
-                                        ports: &mut String,
-                                        proto: &mut String,
-                                        p_name: &str,
-                                        p_port: &str| {
-                        *ports = p_port.into();
-                        *proto = "tcp".into();
-                        let cur = name.trim();
-                        if cur.is_empty() || matches!(cur, "SSH" | "HTTP" | "HTTPS" | "Samba") {
-                            *name = p_name.into();
-                        }
-                    };
-                    match *tag {
+                pressed_rule = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed_rule.take();
+                let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                let now = rects
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, tag)| *tag);
+                if let Some(tag) = now.filter(|t| was == Some(*t)) {
+                    match tag {
                         "cancel" => break,
                         "ok" => {
                             if try_accept(&name, &ports, &remote_addrs, prof_priv, prof_pub, &mut err_msg) {
@@ -2347,10 +2699,18 @@ pub fn show_rule_editor_dialog(
                         "f_ports" => focus_field = 1,
                         "f_remote" => focus_field = 2,
                         "f_group" => focus_field = 3,
-                        "pre_ssh" => apply_preset(&mut name, &mut ports, &mut proto, "SSH", "22"),
-                        "pre_http" => apply_preset(&mut name, &mut ports, &mut proto, "HTTP", "80"),
-                        "pre_https" => apply_preset(&mut name, &mut ports, &mut proto, "HTTPS", "443"),
-                        "pre_samba" => apply_preset(&mut name, &mut ports, &mut proto, "Samba", "445"),
+                        "pre_ssh" | "pre_http" | "pre_https" | "pre_samba" => {
+                            apply_rule_preset(
+                                tag,
+                                existing.is_none(),
+                                user_touched_profiles,
+                                &mut name,
+                                &mut ports,
+                                &mut proto,
+                                &mut prof_priv,
+                                &mut prof_pub,
+                            );
+                        }
                         "pre_custom" => {
                             focus_field = 1;
                         }
@@ -2361,8 +2721,14 @@ pub fn show_rule_editor_dialog(
                         "a_deny" => action = "deny".into(),
                         "a_reject" => action = "reject".into(),
                         "a_limit" => action = "limit".into(),
-                        "prof_priv" => prof_priv = !prof_priv,
-                        "prof_pub" => prof_pub = !prof_pub,
+                        "prof_priv" => {
+                            prof_priv = !prof_priv;
+                            user_touched_profiles = true;
+                        }
+                        "prof_pub" => {
+                            prof_pub = !prof_pub;
+                            user_touched_profiles = true;
+                        }
                         "enabled" => enabled = !enabled,
                         _ => {}
                     }
@@ -2455,54 +2821,35 @@ pub fn show_rule_editor_dialog(
             "public": prof_pub,
         }));
     }
-    let mut profs = Vec::new();
-    if prof_priv {
-        profs.push("private");
-    }
-    if prof_pub {
-        profs.push("public");
-    }
-    let clean_ports = if ports_locked {
-        String::new()
-    } else {
-        check_ports(&ports).unwrap_or_default()
-    };
-    let mut obj = json!({
-        "name": name.trim(),
-        "group": group.trim(),
-        "direction": existing.map(|r| r.direction.as_str()).unwrap_or(default_dir),
-        "action": action,
-        "protocol": if ports_locked { "any" } else { proto.as_str() },
-        "local_ports": clean_ports,
-        "remote_addresses": remote_addrs.trim(),
-        "profiles": profs,
-        "enabled": enabled,
-    });
-    if let Some(r) = existing {
-        if !r.app.is_empty() {
-            obj["app"] = json!(r.app);
-        }
-        if !r.program.is_empty() {
-            obj["program"] = json!(r.program);
-        }
-    } else if let Some(sp) = allow_prefill {
-        if !sp.program.is_empty() {
-            obj["program"] = json!(sp.program);
-        }
-    }
-    Some(obj)
+    Some(build_rule_editor_payload(&RuleEditorPayloadInput {
+        existing,
+        default_dir,
+        allow_prefill,
+        ports_locked,
+        name: &name,
+        ports: &ports,
+        remote_addrs: &remote_addrs,
+        group: &group,
+        action: &action,
+        proto: &proto,
+        prof_priv,
+        prof_pub,
+        enabled,
+    }))
 }
 
-fn browse_for_program() -> Option<String> {
+pub(crate) fn browse_for_program() -> Option<String> {
+    let title = i18n::tr("Browse for an app");
+    let all_filter = format!("{}|*", i18n::tr("All files"));
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Browse for an app",
+            title,
             "--dir",
             "/usr/bin",
             "--filter",
-            "All files|*",
+            &all_filter,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -2519,7 +2866,7 @@ fn browse_for_program() -> Option<String> {
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Browse for an app",
+            &format!("--title={title}"),
             "--filename=/usr/bin/",
         ])
         .stdin(Stdio::null())
@@ -2572,7 +2919,7 @@ pub fn show_add_app_dialog(
     let is_locked = lan_hit.is_some();
 
     let Ok((win, cw, ch, wm_proto, wm_del)) =
-        create_modal(conn, screen_num, parent, "Add an app", 560, 520, scale)
+        create_modal(conn, screen_num, parent, i18n::tr("Add an app"), 590, 540, scale)
     else {
         return None;
     };
@@ -2613,10 +2960,18 @@ pub fn show_add_app_dialog(
         let mut cy = pad;
 
         if let Some(lp) = lan_hit.as_ref() {
-            let note = format!(
-                "Local network only: \u{201c}{}\u{201d} is allowed only from local subnets of the chosen network types.",
-                lp.title
-            );
+            let note = if i18n::current_locale() == "en" {
+                format!(
+                    "Local network only: \u{201c}{}\u{201d} is allowed only from local subnets of the chosen network types.",
+                    lp.title
+                )
+            } else {
+                format!(
+                    "{}: \u{201c}{}\u{201d}",
+                    i18n::tr("Scope: Local network only (subnet of connected interfaces)"),
+                    i18n::tr_dyn(&lp.title)
+                )
+            };
             let nh = measure_wrapped_height(text, &note, (card_w - cpad * 2).max(80), 11.5, scale, FontRole::UiRegular)
                 + px(16, scale);
             let nr = UiRect::new(pad, cy, card_w, nh);
@@ -2636,7 +2991,7 @@ pub fn show_add_app_dialog(
         draw_card_clipped(surf, c1, body_clip, scale, &pal.tok);
         draw_text_top_clipped(
             surf, text, c1.x + cpad, c1.y + px(10, scale), body_clip,
-            "Apps listening on the network now", 12.0, scale, FontRole::UiBold, pal.tok.text,
+            i18n::tr("Apps listening on the network now"), 12.0, scale, FontRole::UiBold, pal.tok.text,
         );
         let lb = UiRect::new(c1.x + cpad, c1.y + px(32, scale), (card_w - cpad * 2).max(80), list_h);
         *list_box = lb;
@@ -2647,7 +3002,7 @@ pub fn show_add_app_dialog(
         if apps.is_empty() {
             draw_text_centered_y_clipped(
                 surf, text, lb.x + px(10, scale), lb.y, lb.h, lb.intersect(body_clip),
-                "(none of your programs is listening on the network right now)",
+                i18n::tr("(none of your programs is listening on the network right now)"),
                 11.5, scale, FontRole::UiRegular, pal.tok.muted,
             );
         } else {
@@ -2658,10 +3013,11 @@ pub fn show_add_app_dialog(
                 if rr.bottom() > clip_l.y && rr.y < clip_l.bottom() {
                     let is_sel = selected_app == Some(idx);
                     let is_hov = !is_locked && rr.intersect(clip_l).contains(hover.0, hover.1);
+                    let row_rad = pal.radius(4, rr.w, rr.h, scale);
                     if is_sel {
-                        fill_rounded_rect_clipped(surf, rr, px(4, scale), clip_l, pal.tok.accent_soft);
+                        fill_rounded_rect_clipped(surf, rr, row_rad, clip_l, pal.tok.accent_soft);
                     } else if is_hov {
-                        fill_rounded_rect_clipped(surf, rr, px(4, scale), clip_l, pal.tok.card);
+                        fill_rounded_rect_clipped(surf, rr, row_rad, clip_l, pal.tok.card);
                     }
                     let line = format!("{}  ({})", app.name, app.summary);
                     draw_text_elided_cy_clipped(
@@ -2685,7 +3041,19 @@ pub fn show_add_app_dialog(
         cy += c1_h + px(10, scale);
 
         // Card 2: App path, Name, Protocol, Ports, Network types
-        let lbl_w = px(92, scale);
+        let lbls = [
+            i18n::tr("Path"),
+            i18n::tr("Name"),
+            i18n::tr("Protocol"),
+            i18n::tr("Ports"),
+            i18n::tr("Networks"),
+        ];
+        let max_lbl_w = lbls
+            .iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0);
+        let lbl_w = px(92, scale).max(max_lbl_w + px(14, scale)).min(px(160, scale));
         let fld_x = pad + cpad + lbl_w;
         let fld_w = (card_w - cpad * 2 - lbl_w).max(120);
         let inp_h = px(28, scale);
@@ -2695,7 +3063,8 @@ pub fn show_add_app_dialog(
         draw_card_clipped(surf, c2, body_clip, scale, &pal.tok);
 
         let mut py = c2.y + cpad;
-        let browse_w = button_width(text, "Browse...", false, scale);
+        let browse_lbl = i18n::tr("Browse...");
+        let browse_w = button_width(text, browse_lbl, false, scale);
         let path_w = (fld_w - browse_w - px(8, scale)).max(80);
         let draw_input = |surf: &mut ShmSurface,
                           text: &mut TextEngine,
@@ -2731,10 +3100,15 @@ pub fn show_add_app_dialog(
             }
         };
 
-        draw_input(surf, text, "Path", path_str, "/usr/bin/app (optional)", py, path_w, focus_field == 0, "field:0", rects);
+        let path_ph = if i18n::current_locale() == "en" {
+            "/usr/bin/app (optional)"
+        } else {
+            "/usr/bin/app"
+        };
+        draw_input(surf, text, i18n::tr("Path"), path_str, path_ph, py, path_w, focus_field == 0, "field:0", rects);
         let br_r = UiRect::new(fld_x + path_w + px(8, scale), py, browse_w, inp_h);
         draw_button(
-            surf, text, icons, br_r, "Browse...", None, !is_locked,
+            surf, text, icons, br_r, browse_lbl, None, !is_locked,
             !is_locked && br_r.contains(hover.0, hover.1), false, scale, pal,
         );
         if !is_locked {
@@ -2742,16 +3116,16 @@ pub fn show_add_app_dialog(
         }
         py += row_sp;
 
-        draw_input(surf, text, "Name", name_str, "Rule display name", py, fld_w, focus_field == 1, "field:1", rects);
+        draw_input(surf, text, i18n::tr("Name"), name_str, i18n::tr("Rule display name"), py, fld_w, focus_field == 1, "field:1", rects);
         py += row_sp;
 
         // Protocol pills
         draw_text_centered_y_clipped(
             surf, text, pad + cpad, py, inp_h,
             UiRect::new(pad + cpad, py, (lbl_w - px(8, scale)).max(0), inp_h).intersect(body_clip),
-            "Protocol", 12.0, scale, FontRole::UiBold, pal.tok.muted,
+            i18n::tr("Protocol"), 12.0, scale, FontRole::UiBold, pal.tok.muted,
         );
-        let p_opts = [("any", "TCP and UDP"), ("tcp", "TCP"), ("udp", "UDP")];
+        let p_opts = [("any", i18n::tr("TCP and UDP")), ("tcp", "TCP"), ("udp", "UDP")];
         let mut px_cur = fld_x;
         for (pk, plbl) in p_opts {
             let pw = text.measure_width(plbl, 11.5, scale, FontRole::UiBold) + px(22, scale);
@@ -2781,27 +3155,35 @@ pub fn show_add_app_dialog(
         }
         py += row_sp;
 
-        draw_input(surf, text, "Ports", ports_str, "e.g. 51413 or 27031-27036", py, fld_w, focus_field == 2, "field:2", rects);
+        draw_input(surf, text, i18n::tr("Ports"), ports_str, i18n::tr("e.g. 51413 or 27031-27036"), py, fld_w, focus_field == 2, "field:2", rects);
         py += row_sp;
 
         // Network types checkboxes
         draw_text_centered_y_clipped(
             surf, text, pad + cpad, py, inp_h,
             UiRect::new(pad + cpad, py, (lbl_w - px(8, scale)).max(0), inp_h).intersect(body_clip),
-            "Networks", 12.0, scale, FontRole::UiBold, pal.tok.muted,
+            i18n::tr("Networks"), 12.0, scale, FontRole::UiBold, pal.tok.muted,
         );
         let ctl = px(15, scale);
-        let pr1 = UiRect::new(fld_x, py, px(108, scale), inp_h);
+        let priv_lbl = i18n::tr("Private");
+        let pub_lbl = if i18n::current_locale() == "en" {
+            "Public"
+        } else {
+            i18n::tr("Public Network")
+        };
+        let pr1_w = (ctl + px(14, scale) + text.measure_width(priv_lbl, 12.0, scale, FontRole::UiRegular)).max(px(108, scale));
+        let pr2_w = (ctl + px(14, scale) + text.measure_width(pub_lbl, 12.0, scale, FontRole::UiRegular)).max(px(108, scale));
+        let pr1 = UiRect::new(fld_x, py, pr1_w, inp_h);
         draw_checkbox_clipped(surf, pr1.x, py + (inp_h - ctl) / 2, ctl, body_clip, prof_priv, true, pal);
         draw_text_centered_y_clipped(
             surf, text, pr1.x + ctl + px(7, scale), py, inp_h, pr1.intersect(body_clip),
-            "Private", 12.0, scale, FontRole::UiRegular, pal.tok.text,
+            priv_lbl, 12.0, scale, FontRole::UiRegular, pal.tok.text,
         );
-        let pr2 = UiRect::new(fld_x + px(116, scale), py, px(108, scale), inp_h);
+        let pr2 = UiRect::new(pr1.right() + px(10, scale), py, pr2_w, inp_h);
         draw_checkbox_clipped(surf, pr2.x, py + (inp_h - ctl) / 2, ctl, body_clip, prof_pub, true, pal);
         draw_text_centered_y_clipped(
             surf, text, pr2.x + ctl + px(7, scale), py, inp_h, pr2.intersect(body_clip),
-            "Public", 12.0, scale, FontRole::UiRegular, pal.tok.text,
+            pub_lbl, 12.0, scale, FontRole::UiRegular, pal.tok.text,
         );
         rects.push((pr1.intersect(body_clip), "prof_priv".into()));
         rects.push((pr2.intersect(body_clip), "prof_pub".into()));
@@ -2809,7 +3191,10 @@ pub fn show_add_app_dialog(
 
         draw_text_elided_cy_clipped(
             surf, text, pad + cpad, py, px(20, scale), (card_w - cpad * 2).max(80),
-            body_clip, "ufw filters by port: running apps have their listening ports filled in automatically.",
+            body_clip, crate::tr_tpl(
+                "The firewall filters by port: running apps have their listening ports filled in automatically.",
+                "Брандмауер фільтрує за портом: для запущених програм порти прослуховування підставляються автоматично.",
+            ),
             11.0, scale, FontRole::UiRegular, pal.tok.muted,
         );
         cy += c2_h + px(8, scale);
@@ -2834,17 +3219,19 @@ pub fn show_add_app_dialog(
         surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
         let bh = px(30, scale);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let cw_b = button_width(text, "Cancel", false, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let add_lbl = i18n::tr("Add");
+        let cw_b = button_width(text, cancel_lbl, false, scale);
         let cancel_r = UiRect::new(w - pad - cw_b, by, cw_b, bh);
         let ok_enabled = gate.is_none();
-        let ow = button_width(text, "Add", true, scale);
+        let ow = button_width(text, add_lbl, true, scale);
         let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
         draw_button(
-            surf, text, icons, ok_r, "Add", Some("shield_uac"), ok_enabled,
+            surf, text, icons, ok_r, add_lbl, Some("shield_uac"), ok_enabled,
             ok_enabled && ok_r.contains(hover.0, hover.1), true, scale, pal,
         );
         draw_button(
-            surf, text, icons, cancel_r, "Cancel", None, true,
+            surf, text, icons, cancel_r, cancel_lbl, None, true,
             cancel_r.contains(hover.0, hover.1), false, scale, pal,
         );
         if ok_enabled {
@@ -2870,7 +3257,7 @@ pub fn show_add_app_dialog(
                       err_msg: &mut String|
      -> bool {
         if !prof_priv && !prof_pub {
-            *err_msg = "Choose at least one network type (Private or Public).".into();
+            *err_msg = i18n::tr("Choose at least one network type (Private or Public).").into();
             return false;
         }
         if lan_hit.is_some() {
@@ -2885,22 +3272,25 @@ pub fn show_add_app_dialog(
             name_str.trim()
         };
         if let Err(e) = check_name(eff_name) {
-            *err_msg = e;
+            *err_msg = i18n::tr_dyn(&e).into_owned();
             return false;
         }
         if ports_str.trim().is_empty() {
-            *err_msg = "Which ports does it use? ufw allows ports, not programs.".into();
+            *err_msg = crate::tr_tpl(
+                "Which ports does it use? The firewall allows ports, not programs.",
+                "Які порти вона використовує? Брандмауер дозволяє порти, а не програми.",
+            )
+            .into();
             return false;
         }
         if let Err(e) = check_ports(ports_str) {
-            *err_msg = e;
+            *err_msg = i18n::tr_dyn(&e).into_owned();
             return false;
         }
         true
     };
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         if is_close_event(&ev, win.window, wm_proto, wm_del) {
             break;
         }
@@ -3102,4 +3492,362 @@ pub fn show_add_app_dialog(
         obj["program"] = json!(path_str.trim());
     }
     Some(obj)
+}
+
+/// Width of an option's text left of its switch: never below 40 logical px, scaled.
+fn option_text_width(switch_x: i32, text_x: i32, scale: f32) -> i32 {
+    (switch_x - text_x - px(10, scale)).max(px(40, scale))
+}
+
+/// One App Guard option: (key, en, uk, en detail, uk detail, value, risky).
+type GuardOptRow = (&'static str, &'static str, &'static str, &'static str, &'static str, bool, bool);
+
+fn appguard_option_rows(status: &crate::live::AppGuardStatus) -> Vec<GuardOptRow> {
+    vec![
+        ("enabled", "App rules (App Guard)", "Правила програм (App Guard)",
+         "Per-app rules in the kernel. Off removes every app rule from the kernel.",
+         "Правила для програм у ядрі. Вимкнення прибирає всі правила програм з ядра.", status.enabled, true),
+        ("mode", "Deny by default", "Типово заборонено",
+         "Only apps with an Allow rule reach the internet.",
+         "До інтернету виходять лише програми з правилом «Дозволити».", status.mode == "deny", true),
+        ("hardened", "Hardened identity", "Посилена ідентифікація",
+         "A program is recognised by the file it started from; renaming its process does not help it.",
+         "Програму розпізнає файл, з якого її запущено; перейменування процесу не допоможе.", status.hardened, false),
+        ("fail", "Only warn if the rules cannot load", "Лише попередити, якщо правила не завантажаться",
+         "Off (safe): the network stays closed except basics until the rules load.",
+         "Вимкнено (безпечно): мережа закрита, окрім основного, доки правила не завантажаться.", status.fail == "alert", true),
+        ("udp_bytes", "Count UDP bytes", "Рахувати байти UDP",
+         "Adds a small cost to every packet. Keep off for gaming.",
+         "Трохи сповільнює обробку кожного пакета. Для ігор залиште вимкненим.", status.udp_bytes, false),
+        ("reverse_dns", "Look up host names", "Шукати імена вузлів",
+         "Asks DNS for the names of remote addresses in Live Connections.",
+         "Запитує в DNS імена віддалених адрес у «Активних з'єднаннях».", status.reverse_dns, false),
+        ("alerts", "Notify on blocked attempts", "Сповіщати про заблоковані спроби",
+         "At most one notification per app per second.",
+         "Не частіше одного сповіщення на програму за секунду.", status.alerts, false),
+    ]
+}
+
+/// Logical size of the App Guard options dialog: at least 600 px wide, wide enough that every
+/// option title (12.5 pt bold) and detail (11 pt) fits on one line beside its switch, and tall
+/// enough for every row above the button strip.
+/// `measure` gives physical px; the chrome around the text mirrors the drawing code.
+fn appguard_dialog_size(
+    opts: &[GuardOptRow],
+    uk: bool,
+    scale: f32,
+    measure: &mut dyn FnMut(&str, f32, FontRole) -> i32,
+) -> (i32, i32) {
+    let widest = opts
+        .iter()
+        .map(|o| {
+            let (title, detail) = if uk { (o.2, o.4) } else { (o.1, o.3) };
+            measure(title, 12.5, FontRole::UiBold).max(measure(detail, 11.0, FontRole::UiRegular))
+        })
+        .max()
+        .unwrap_or(0);
+    // Dialog padding, row padding on both sides, the switch and the gap before it.
+    let chrome = px(16, scale) * 2 + px(14, scale) * 2 + px(44, scale) + px(10, scale);
+    // 2 px headroom so rounding at fractional scales never costs the last pixel.
+    let need = ((widest + chrome) as f32 / scale).ceil() as i32 + 2;
+    // Rows are laid out in physical px (`px(58) + px(6)` each), which rounds up at 125 %.
+    let rows = opts.len() as i32;
+    let h_phys = px(16, scale) + rows * (px(58, scale) + px(6, scale)) + px(54, scale);
+    (need.max(600), (h_phys as f32 / scale).ceil() as i32 + 2)
+}
+
+/// App Guard options: on/off, allow- or deny-by-default, hardened identity, what boot does when
+/// the rules cannot load, UDP byte counters, reverse DNS, notifications. Returns only the
+/// options that changed (`SetAppGuardOptions` keys).
+#[allow(clippy::too_many_arguments)]
+pub fn show_appguard_options_dialog(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    icons: &mut FirewallIcons,
+    status: &crate::live::AppGuardStatus,
+    gate: Option<&str>,
+    scale: f32,
+    pal: &Palette,
+    repaint_parent: &mut dyn FnMut(),
+) -> Option<Value> {
+    use crate::tr_tpl;
+    let mut opts = appguard_option_rows(status);
+    let uk = i18n::current_locale() == "uk";
+    let (dlg_w, dlg_h) = appguard_dialog_size(&opts, uk, scale, &mut |t, pt, role| text.measure_width(t, pt, scale, role));
+    let Ok((win, cw, ch, wm_proto, wm_del)) =
+        create_modal(conn, screen_num, parent, tr_tpl("App Guard options", "Параметри App Guard"), dlg_w, dlg_h, scale)
+    else {
+        return None;
+    };
+    let mut surf = ShmSurface::new(conn);
+    let mut cursors = CursorManager::new(conn, screen_num, scale);
+    let initial: Vec<bool> = opts.iter().map(|o| o.5).collect();
+    let can_edit = gate.is_none();
+    let mut w = cw as i32;
+    let mut h = ch as i32;
+    let mut hover = (-1, -1);
+    let mut accepted = false;
+    let mut rects: Vec<(UiRect, usize)> = Vec::new();
+    const OK: usize = 1000;
+    const CANCEL: usize = 1001;
+
+    let mut draw = |surf: &mut ShmSurface, w: i32, h: i32, opts: &[(&str, &str, &str, &str, &str, bool, bool)], hover: (i32, i32), rects: &mut Vec<(UiRect, usize)>| {
+        surf.ensure_size(conn, w as u32, h as u32);
+        surf.clear(pal.dialog);
+        rects.clear();
+        let pad = px(16, scale);
+        let strip_h = px(54, scale);
+        let line_t = px(1, scale).max(1);
+        let body_clip = UiRect::new(0, 0, w, (h - strip_h).max(0));
+        let row_h = px(58, scale);
+        let sw_w = px(44, scale);
+        let sw_h = px(22, scale);
+        let mut cy = pad;
+        for (i, o) in opts.iter().enumerate() {
+            let r = UiRect::new(pad, cy, (w - pad * 2).max(0), row_h);
+            crate::ui_draw::fill_rect_clipped(surf, r, body_clip, pal.tok.card);
+            crate::ui_draw::fill_rect_clipped(surf, UiRect::new(r.x, r.bottom() - line_t, r.w, line_t), body_clip, pal.tok.border);
+            if o.6 {
+                // Risky switches carry a red edge.
+                crate::ui_draw::fill_rect_clipped(surf, UiRect::new(r.x, r.y, px(3, scale).max(2), r.h), body_clip, pal.tok.danger);
+            }
+            let tx = r.x + px(14, scale);
+            let sw_r = UiRect::new(r.right() - px(14, scale) - sw_w, r.y + (row_h - sw_h) / 2, sw_w, sw_h);
+            let tw = option_text_width(sw_r.x, tx, scale);
+            draw_text_elided_cy_clipped(surf, text, tx, r.y + px(6, scale), px(22, scale), tw, body_clip, if uk { o.2 } else { o.1 }, 12.5, scale, FontRole::UiBold, pal.tok.text);
+            draw_text_elided_cy_clipped(surf, text, tx, r.y + px(28, scale), px(22, scale), tw, body_clip, if uk { o.4 } else { o.3 }, 11.0, scale, FontRole::UiRegular, pal.tok.muted);
+            let en = can_edit && (i == 0 || opts[0].5);
+            draw_toggle_modern_clipped(surf, sw_r, body_clip, o.5, en, en && sw_r.contains(hover.0, hover.1), false, &pal.tok);
+            if en {
+                rects.push((sw_r.intersect(body_clip), i));
+            }
+            cy += row_h + px(6, scale);
+        }
+        surf.fill_rect(0, h - strip_h, w, strip_h, pal.dialog_strip);
+        surf.fill_rect(0, h - strip_h, w, line_t, pal.dialog_strip_line);
+        let bh = px(30, scale);
+        let by = h - strip_h + (strip_h - bh) / 2;
+        let cancel_lbl = i18n::tr("Cancel");
+        let save_lbl = i18n::tr("Save Changes");
+        let cwid = button_width(text, cancel_lbl, false, scale);
+        let ow = button_width(text, save_lbl, true, scale);
+        let cancel_r = UiRect::new(w - pad - cwid, by, cwid, bh);
+        let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ow, by, ow, bh);
+        draw_button(surf, text, icons, ok_r, save_lbl, Some("shield_uac"), can_edit, can_edit && ok_r.contains(hover.0, hover.1), true, scale, pal);
+        draw_button(surf, text, icons, cancel_r, cancel_lbl, None, true, cancel_r.contains(hover.0, hover.1), false, scale, pal);
+        if can_edit {
+            rects.push((ok_r, OK));
+        }
+        rects.push((cancel_r, CANCEL));
+        let _ = surf.present(conn, win.window, win.gc, win.depth);
+    };
+
+    draw(&mut surf, w, h, &opts, hover, &mut rects);
+    let _ = conn.map_window(win.window);
+    let _ = conn.flush();
+    let mut pressed: Option<usize> = None;
+    while let Ok(ev) = conn.wait_for_event() {
+        if is_close_event(&ev, win.window, wm_proto, wm_del) {
+            break;
+        }
+        match ev {
+            Event::Expose(e) if e.window == parent => repaint_parent(),
+            Event::Expose(e) if e.window == win.window && e.count == 0 => draw(&mut surf, w, h, &opts, hover, &mut rects),
+            Event::ConfigureNotify(c) if c.window == win.window => {
+                w = c.width as i32;
+                h = c.height as i32;
+                draw(&mut surf, w, h, &opts, hover, &mut rects);
+            }
+            Event::MotionNotify(m) if m.event == win.window => {
+                hover = (m.event_x as i32, m.event_y as i32);
+                let ptr = rects.iter().any(|(r, _)| r.contains(hover.0, hover.1));
+                cursors.set(conn, win.window, if ptr { CursorKind::Pointer } else { CursorKind::Arrow });
+                draw(&mut surf, w, h, &opts, hover, &mut rects);
+            }
+            Event::ButtonPress(b) if b.event == win.window && b.detail == 1 => {
+                pressed = rects.iter().rev().find(|(r, _)| r.contains(b.event_x as i32, b.event_y as i32)).map(|(_, t)| *t);
+            }
+            Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                let was = pressed.take();
+                let now = rects.iter().rev().find(|(r, _)| r.contains(b.event_x as i32, b.event_y as i32)).map(|(_, t)| *t);
+                match now.filter(|t| was == Some(*t)) {
+                    Some(CANCEL) => break,
+                    Some(OK) => {
+                        accepted = true;
+                        break;
+                    }
+                    Some(i) if i < opts.len() => {
+                        opts[i].5 = !opts[i].5;
+                        draw(&mut surf, w, h, &opts, hover, &mut rects);
+                    }
+                    _ => {}
+                }
+            }
+            Event::KeyPress(k) if k.event == win.window && keycode_keysym(conn, k.detail) == 0xff1b => break,
+            _ => {}
+        }
+    }
+    cursors.release(conn);
+    surf.release(conn);
+    let _ = conn.destroy_window(win.window);
+    let _ = conn.flush();
+    repaint_parent();
+    if !accepted {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (i, o) in opts.iter().enumerate() {
+        if o.5 == initial[i] {
+            continue;
+        }
+        let v = match o.0 {
+            "mode" => json!(if o.5 { "deny" } else { "allow" }),
+            "fail" => json!(if o.5 { "alert" } else { "lockdown" }),
+            _ => json!(o.5),
+        };
+        out.insert(o.0.into(), v);
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appguard_options_fit_on_one_line_in_both_languages_at_every_scale() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = appguard_option_rows(&crate::live::AppGuardStatus::default());
+        for uk in [false, true] {
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let mut m = |t: &str, pt: f32, role: FontRole| text.measure_width(t, pt, scale, role);
+                let (lw, lh) = appguard_dialog_size(&opts, uk, scale, &mut m);
+                assert!(lw >= 600, "{uk} {scale}");
+                // The row geometry of the drawing code, in physical px.
+                let (w, h) = (px(lw, scale), px(lh, scale));
+                let pad = px(16, scale);
+                let row_w = w - pad * 2;
+                let tx = pad + px(14, scale);
+                let sw_x = pad + row_w - px(14, scale) - px(44, scale);
+                let tw = option_text_width(sw_x, tx, scale);
+                for o in &opts {
+                    let (title, detail) = if uk { (o.2, o.4) } else { (o.1, o.3) };
+                    let t = m(title, 12.5, FontRole::UiBold);
+                    let d = m(detail, 11.0, FontRole::UiRegular);
+                    assert!(t <= tw && d <= tw, "{uk} {scale}: {title} {t} / {detail} {d} > {tw}");
+                    // The text ends before the switch.
+                    assert!(tx + t.max(d) < sw_x, "{uk} {scale}: {title}");
+                }
+                // Every row and the button strip fit in the height.
+                let rows_end = pad + opts.len() as i32 * (px(58, scale) + px(6, scale));
+                assert!(rows_end <= h - px(54, scale), "{uk} {scale}: {rows_end} > {}", h - px(54, scale));
+            }
+        }
+    }
+
+    #[test]
+    fn option_text_minimum_scales_with_the_ui() {
+        // Plenty of room: the room itself.
+        assert_eq!(option_text_width(500, 100, 2.0), 500 - 100 - 20);
+        // No room: 40 logical px at every scale, rounded (never truncated).
+        for (scale, want) in [(1.0f32, 40), (1.25, 50), (1.5, 60), (1.75, 70), (2.0, 80)] {
+            assert_eq!(option_text_width(0, 100, scale), want, "{scale}");
+        }
+    }
+
+    #[test]
+    fn test_rule_editor_preserves_remote_ports_local_addresses_interface_and_desc() {
+        let existing = FwRule {
+            id: "r1".into(),
+            name: "Custom Rule".into(),
+            group: "Services".into(),
+            description: "Keep this description".into(),
+            direction: "in".into(),
+            action: "allow".into(),
+            protocol: "tcp".into(),
+            local_ports: "8080".into(),
+            remote_ports: "50000:50100".into(),
+            local_addresses: vec!["10.1.2.50".into()],
+            remote_addresses: vec!["10.1.2.0/24".into()],
+            profiles: vec!["private".into()],
+            app: String::new(),
+            program: String::new(),
+            interface: "enp1s0".into(),
+            origin: "nfua-firewall".into(),
+            enabled: true,
+            status: "active".into(),
+            route: false,
+        };
+        let payload = build_rule_editor_payload(&RuleEditorPayloadInput {
+            existing: Some(&existing),
+            default_dir: "in",
+            allow_prefill: None,
+            ports_locked: false,
+            name: "Custom Rule",
+            ports: "8443",
+            remote_addrs: "10.1.2.0/24",
+            group: "Services",
+            action: "allow",
+            proto: "tcp",
+            prof_priv: true,
+            prof_pub: false,
+            enabled: true,
+        });
+        assert_eq!(payload["local_ports"], "8443");
+        assert_eq!(payload["remote_ports"], "50000:50100");
+        assert_eq!(payload["local_addresses"], json!(["10.1.2.50"]));
+        assert_eq!(payload["interface"], "enp1s0");
+        assert_eq!(payload["description"], "Keep this description");
+    }
+
+    #[test]
+    fn test_outbound_presets_set_remote_ports_and_sensitive_presets_default_private() {
+        for (tag, port) in [
+            ("pre_ssh", "22"),
+            ("pre_http", "80"),
+            ("pre_https", "443"),
+            ("pre_samba", "445"),
+        ] {
+            let mut name = String::new();
+            let mut ports = String::new();
+            let mut proto = "tcp".to_string();
+            let mut prof_priv = true;
+            let mut prof_pub = true;
+            apply_rule_preset(
+                tag,
+                true,
+                false,
+                &mut name,
+                &mut ports,
+                &mut proto,
+                &mut prof_priv,
+                &mut prof_pub,
+            );
+            if matches!(tag, "pre_ssh" | "pre_samba") {
+                assert!(prof_priv && !prof_pub, "{tag} should default to private only");
+            }
+            let payload = build_rule_editor_payload(&RuleEditorPayloadInput {
+                existing: None,
+                default_dir: "out",
+                allow_prefill: None,
+                ports_locked: false,
+                name: &name,
+                ports: &ports,
+                remote_addrs: "",
+                group: "",
+                action: "allow",
+                proto: &proto,
+                prof_priv,
+                prof_pub,
+                enabled: true,
+            });
+            assert_eq!(payload["direction"], "out");
+            assert_eq!(payload["remote_ports"], port);
+            assert_eq!(payload["local_ports"], "");
+        }
+    }
 }

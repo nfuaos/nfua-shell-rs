@@ -34,6 +34,7 @@ fn blend_px(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, rgb: (u8, u8, u8),
 }
 
 /// Draw an anti-aliased line segment with round caps and width `w` (in physical px).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_aa_line(
     surf: &mut ShmSurface,
     x0: f32,
@@ -1038,7 +1039,7 @@ mod tests {
                 // Count pixels that differ from background
                 let changed = surf
                     .pixels()
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .filter(|px| (px[2], px[1], px[0]) != pal.title)
                     .count();
                 assert!(
@@ -1054,8 +1055,8 @@ mod tests {
                 for j in (i + 1)..snapshots.len() {
                     let diff = snapshots[i]
                         .1
-                        .chunks_exact(4)
-                        .zip(snapshots[j].1.chunks_exact(4))
+                        .as_chunks::<4>().0.iter()
+                        .zip(snapshots[j].1.as_chunks::<4>().0.iter())
                         .filter(|(a, b)| a != b)
                         .count();
                     assert!(

@@ -6,11 +6,28 @@ use crate::{names, store, xkb};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub const PROGRAM: &str = "nfua-keybinder";
 
-fn run_cmd(prog: &str, args: &[String], stdin_text: Option<&str>) -> Result<std::process::Output, String> {
+/// How long one `setxkbmap` / `xkbcomp` run may take. Both finish in well under a second; a
+/// wedged X server must not hang the window, the sign-in step or a keyboard plug-in.
+pub const CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `prog` with piped output and [`CMD_TIMEOUT`]; killed when it overruns.
+pub fn run_cmd(prog: &str, args: &[String], stdin_text: Option<&str>) -> Result<std::process::Output, String> {
+    run_cmd_within(prog, args, stdin_text, CMD_TIMEOUT)
+}
+
+pub(crate) fn run_cmd_within(
+    prog: &str,
+    args: &[String],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .stdout(Stdio::piped())
@@ -23,6 +40,14 @@ fn run_cmd(prog: &str, args: &[String], stdin_text: Option<&str>) -> Result<std:
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{prog} failed: {e}"))?;
+    // A pidfd names this very process even after it is reaped, so the kill on timeout can never
+    // reach a recycled pid.
+    // SAFETY: plain syscall with a pid we own and no flags.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) } as i32;
+    let pidfd = (pidfd >= 0).then(|| {
+        // SAFETY: `pidfd_open` returned a fresh descriptor that nothing else owns.
+        unsafe { OwnedFd::from_raw_fd(pidfd) }
+    });
     // Feed stdin from a helper thread: a keymap is larger than a pipe buffer, and a child
     // that fills its stdout/stderr pipe before reading all of stdin would deadlock us.
     let feeder = match (stdin_text, child.stdin.take()) {
@@ -34,11 +59,37 @@ fn run_cmd(prog: &str, args: &[String], stdin_text: Option<&str>) -> Result<std:
         }
         _ => None,
     };
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{prog} failed: {e}"));
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(timeout) {
+        Ok(r) => r.map_err(|e| format!("{prog} failed: {e}")),
+        Err(_) => {
+            if let Some(fd) = &pidfd {
+                // SAFETY: `fd` is a valid pidfd; SIGKILL needs no siginfo.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0u32,
+                    );
+                }
+            }
+            // The killed child closes its pipes, so the waiter returns and reaps it.
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            Err(format!("{prog} did not finish within {} s", timeout.as_secs()))
+        }
+    };
+    if out.is_ok() {
+        let _ = waiter.join();
+    }
     if let Some(t) = feeder {
-        let _ = t.join();
+        if out.is_ok() {
+            let _ = t.join();
+        }
     }
     out
 }

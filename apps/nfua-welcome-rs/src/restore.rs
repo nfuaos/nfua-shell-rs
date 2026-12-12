@@ -46,7 +46,7 @@ pub fn now() -> RestoreState {
         };
         d.error = Some(format!(
             "Restore points gave no status: {}",
-            &msg[..msg.len().min(200)]
+            safety::clip_str(&msg, 200)
         ));
         return d;
     }

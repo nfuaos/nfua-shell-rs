@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Six drop-in Rust headless background watchers for NFUA OS"
+description = "Seven drop-in Rust headless background watchers for NFUA OS"
 
 [lib]
 name = "nfua_watchers_rs"
@@ -34,9 +34,15 @@ path = "src/bin/nfua-steamwatch-rs.rs"
 name = "nfua-evtwatch-rs"
 path = "src/bin/nfua-evtwatch-rs.rs"
 
+[[bin]]
+name = "nfua-input-guard-rs"
+path = "src/bin/nfua-input-guard-rs.rs"
+
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+x11rb = { workspace = true, features = ["xkb"] }
 zbus.workspace = true
+futures-lite = { version = "2", default-features = false, features = ["std"] }

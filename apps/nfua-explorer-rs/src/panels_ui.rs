@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN};
@@ -267,7 +268,16 @@ pub fn show_batch_rename_dialog(
     if paths.len() < 2 {
         return None;
     }
-    let title = format!("Batch Rename ({} items)", paths.len());
+    let is_en = i18n::active_locale() == "en";
+    let title = if is_en {
+        format!("Batch Rename ({} items)", paths.len())
+    } else {
+        format!(
+            "{} ({})",
+            i18n::tr("Batch Rename"),
+            crate::status_info::format_count_for(&i18n::active_locale(), paths.len())
+        )
+    };
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 620, 560, scale) else {
         return None;
     };
@@ -305,7 +315,24 @@ pub fn show_batch_rename_dialog(
         let pad = sp(16, scale);
         let t1 = sp(1, scale).max(1);
         let content_w = w - pad * 2;
-        let lbl_w = sp(84, scale);
+        let lbl_tpl = i18n::tr("Template:");
+        let lbl_start = i18n::tr("Start at:");
+        let lbl_digits = i18n::tr("Digits:");
+        let lbl_keep_ext = i18n::tr("Keep extension");
+        let lbl_find_rep = i18n::tr("Find & Replace");
+        let lbl_find = i18n::tr("Find:");
+        let lbl_replace = i18n::tr("Replace:");
+        let lbl_case = i18n::tr("Case-sensitive");
+        let lbl_inc_ext = i18n::tr("Replace in extension");
+        let lbl_cur_name = i18n::tr("Current name");
+        let lbl_new_name = i18n::tr("New name");
+        let lbl_rename = i18n::tr("Rename");
+        let lbl_cancel = i18n::tr("Cancel");
+        let mut lbl_w = sp(84, scale);
+        for l in [lbl_tpl, lbl_start, lbl_find, lbl_replace] {
+            lbl_w = lbl_w.max(text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(14, scale));
+        }
+        lbl_w = lbl_w.min(sp(140, scale));
         let inp_h = sp(26, scale);
 
         let r_num_y = sp(14, scale);
@@ -315,9 +342,12 @@ pub fn show_batch_rename_dialog(
         let step_y = tpl_y + sp(32, scale);
         let start_minus = (pad + lbl_w, step_y, sp(26, scale), sp(24, scale));
         let start_plus = (pad + lbl_w + sp(76, scale), step_y, sp(26, scale), sp(24, scale));
-        let pad_minus = (pad + lbl_w + sp(184, scale), step_y, sp(26, scale), sp(24, scale));
-        let pad_plus = (pad + lbl_w + sp(248, scale), step_y, sp(26, scale), sp(24, scale));
-        let keep_ext_rect = (pad + lbl_w + sp(290, scale), step_y, sp(160, scale), sp(24, scale));
+        let digits_lbl_x = start_plus.0 + start_plus.2 + sp(14, scale);
+        let digits_lbl_w = text.measure_width(lbl_digits.as_ref(), 12.0, scale, FontRole::UiRegular);
+        let pad_minus = (digits_lbl_x + digits_lbl_w + sp(8, scale), step_y, sp(26, scale), sp(24, scale));
+        let pad_plus = (pad_minus.0 + sp(64, scale), step_y, sp(26, scale), sp(24, scale));
+        let keep_ext_x = pad_plus.0 + pad_plus.2 + sp(14, scale);
+        let keep_ext_rect = (keep_ext_x, step_y, (w - pad - keep_ext_x).max(sp(90, scale)), sp(24, scale));
 
         let r_rep_y = step_y + sp(34, scale);
         let r_rep_rect = (pad, r_rep_y, sp(220, scale), sp(22, scale));
@@ -326,19 +356,25 @@ pub fn show_batch_rename_dialog(
         let repl_y = find_y + sp(32, scale);
         let repl_rect = (pad + lbl_w, repl_y, content_w - lbl_w, inp_h);
         let opt_y = repl_y + sp(30, scale);
-        let case_rect = (pad + lbl_w, opt_y, sp(150, scale), sp(22, scale));
-        let ext_rect = (pad + lbl_w + sp(164, scale), opt_y, sp(190, scale), sp(22, scale));
+        let case_w = sp(150, scale)
+            .max(text.measure_width(lbl_case.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(28, scale));
+        let case_rect = (pad + lbl_w, opt_y, case_w.min(content_w - lbl_w - sp(120, scale)), sp(22, scale));
+        let ext_x = case_rect.0 + case_rect.2 + sp(12, scale);
+        let ext_rect = (ext_x, opt_y, (w - pad - ext_x).max(sp(100, scale)), sp(22, scale));
 
         let tbl_y = opt_y + sp(30, scale);
         let btn_h = sp(28, scale);
-        let btn_w = sp(92, scale);
+        let cancel_w = sp(92, scale)
+            .max(text.measure_width(lbl_cancel.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(22, scale));
+        let ok_w = sp(92, scale)
+            .max(text.measure_width(lbl_rename.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(22, scale));
         let btn_y = h - sp(42, scale);
         let warn_y = btn_y - sp(24, scale);
         let tbl_h = (warn_y - sp(8, scale) - tbl_y).max(sp(120, scale));
         let tbl_rect = (pad, tbl_y, content_w, tbl_h);
 
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         let head_h = sp(24, scale);
         let row_h = sp(22, scale);
@@ -364,19 +400,24 @@ pub fn show_batch_rename_dialog(
 
             // Numbered Template Section
             draw_radio(&mut dlg.surf, pal, r_num_rect.0, r_num_rect.1 + sp(4, scale), mode == BatchRenameMode::Numbered, scale);
-            draw_text_top(&mut dlg.surf, text, "Numbered template  ({name}, {n}, {ext})", r_num_rect.0 + sp(20, scale), r_num_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
+            let num_hdr = if is_en {
+                "Numbered template  ({name}, {n}, {ext})".to_string()
+            } else {
+                format!("{} ({{name}}, {{n}}, {{ext}})", lbl_tpl.trim_end_matches(':'))
+            };
+            draw_text_top(&mut dlg.surf, text, &num_hdr, r_num_rect.0 + sp(20, scale), r_num_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
 
-            draw_text_top(&mut dlg.surf, text, "Template:", pad + sp(6, scale), tpl_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_tpl, pad + sp(6, scale), tpl_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_flat_input(&mut dlg.surf, text, pal, tpl_rect, &num.template, "{name}_{n}", focus_field == 0, false, 0, scale);
 
-            draw_text_top(&mut dlg.surf, text, "Start at:", pad + sp(6, scale), step_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_start, pad + sp(6, scale), step_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_button(&mut dlg.surf, text, pal, start_minus.0, start_minus.1, start_minus.2, start_minus.3, "-", hover_id == 10, false, num.start > 0, scale);
             let s_val = num.start.to_string();
             let sw = text.measure_width(&s_val, 12.0, scale, FontRole::UiRegular);
             draw_text_top(&mut dlg.surf, text, &s_val, start_minus.0 + start_minus.2 + (sp(50, scale) - sw) / 2, step_y + sp(4, scale), start_plus.0, 12.0, scale, FontRole::UiRegular, pal.text);
             draw_button(&mut dlg.surf, text, pal, start_plus.0, start_plus.1, start_plus.2, start_plus.3, "+", hover_id == 11, false, true, scale);
 
-            draw_text_top(&mut dlg.surf, text, "Digits:", pad + lbl_w + sp(120, scale), step_y + sp(4, scale), pad_minus.0, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_digits, digits_lbl_x, step_y + sp(4, scale), pad_minus.0, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_button(&mut dlg.surf, text, pal, pad_minus.0, pad_minus.1, pad_minus.2, pad_minus.3, "-", hover_id == 12, false, num.padding > 0, scale);
             let p_val = num.padding.to_string();
             let pw_m = text.measure_width(&p_val, 12.0, scale, FontRole::UiRegular);
@@ -384,22 +425,24 @@ pub fn show_batch_rename_dialog(
             draw_button(&mut dlg.surf, text, pal, pad_plus.0, pad_plus.1, pad_plus.2, pad_plus.3, "+", hover_id == 13, false, num.padding < 8, scale);
 
             draw_checkbox(&mut dlg.surf, pal, keep_ext_rect.0, keep_ext_rect.1 + sp(5, scale), num.keep_ext, scale);
-            draw_text_top(&mut dlg.surf, text, "Keep extension", keep_ext_rect.0 + sp(20, scale), keep_ext_rect.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, lbl_keep_ext, keep_ext_rect.0 + sp(20, scale), keep_ext_rect.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             // Find & Replace Section
             draw_radio(&mut dlg.surf, pal, r_rep_rect.0, r_rep_rect.1 + sp(4, scale), mode == BatchRenameMode::FindReplace, scale);
-            draw_text_top(&mut dlg.surf, text, "Find & Replace", r_rep_rect.0 + sp(20, scale), r_rep_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(&mut dlg.surf, text, lbl_find_rep, r_rep_rect.0 + sp(20, scale), r_rep_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
 
-            draw_text_top(&mut dlg.surf, text, "Find:", pad + sp(6, scale), find_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
-            draw_flat_input(&mut dlg.surf, text, pal, find_rect, &rep.find, "Text to find", focus_field == 1, false, 0, scale);
+            draw_text_top(&mut dlg.surf, text, lbl_find, pad + sp(6, scale), find_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            let ph_find = i18n::tr("Text to find");
+            draw_flat_input(&mut dlg.surf, text, pal, find_rect, &rep.find, ph_find, focus_field == 1, false, 0, scale);
 
-            draw_text_top(&mut dlg.surf, text, "Replace:", pad + sp(6, scale), repl_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
-            draw_flat_input(&mut dlg.surf, text, pal, repl_rect, &rep.replace, "Replacement text", focus_field == 2, false, 0, scale);
+            draw_text_top(&mut dlg.surf, text, lbl_replace, pad + sp(6, scale), repl_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            let ph_rep = i18n::tr("Replacement text");
+            draw_flat_input(&mut dlg.surf, text, pal, repl_rect, &rep.replace, ph_rep, focus_field == 2, false, 0, scale);
 
             draw_checkbox(&mut dlg.surf, pal, case_rect.0, case_rect.1 + sp(4, scale), rep.case_sensitive, scale);
-            draw_text_top(&mut dlg.surf, text, "Case-sensitive", case_rect.0 + sp(20, scale), case_rect.1 + sp(3, scale), ext_rect.0, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, lbl_case, case_rect.0 + sp(20, scale), case_rect.1 + sp(3, scale), ext_rect.0, 12.0, scale, FontRole::UiRegular, pal.text);
             draw_checkbox(&mut dlg.surf, pal, ext_rect.0, ext_rect.1 + sp(4, scale), rep.include_ext, scale);
-            draw_text_top(&mut dlg.surf, text, "Replace in extension", ext_rect.0 + sp(20, scale), ext_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, lbl_inc_ext, ext_rect.0 + sp(20, scale), ext_rect.1 + sp(3, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             // Preview Table
             dlg.surf.fill_rect(tbl_rect.0, tbl_rect.1, tbl_rect.2, tbl_rect.3, pal.bg);
@@ -408,8 +451,8 @@ pub fn show_batch_rename_dialog(
             dlg.surf.fill_rect(tbl_rect.0 + t1, tbl_rect.1 + t1, tbl_rect.2 - t1 * 2, head_h, pal.chrome);
             dlg.surf.fill_rect(tbl_rect.0 + t1, tbl_rect.1 + head_h, tbl_rect.2 - t1 * 2, t1, pal.rule);
             dlg.surf.fill_rect(mid_x, tbl_rect.1 + t1, t1, tbl_rect.3 - t1 * 2, pal.rule);
-            draw_text_top(&mut dlg.surf, text, "Current name", tbl_rect.0 + sp(8, scale), tbl_rect.1 + sp(5, scale), mid_x - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "New name", mid_x + sp(8, scale), tbl_rect.1 + sp(5, scale), tbl_rect.0 + tbl_rect.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, lbl_cur_name, tbl_rect.0 + sp(8, scale), tbl_rect.1 + sp(5, scale), mid_x - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, lbl_new_name, mid_x + sp(8, scale), tbl_rect.1 + sp(5, scale), tbl_rect.0 + tbl_rect.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
 
             let half_w = (tbl_rect.2 / 2 - sp(16, scale)).max(sp(40, scale));
             let mut ry = tbl_rect.1 + head_h + t1;
@@ -446,25 +489,41 @@ pub fn show_batch_rename_dialog(
                 );
             }
 
-            let warn_txt = if !err_msg.is_empty() {
+            let warn_txt: &str = if !err_msg.is_empty() {
                 err_msg.as_str()
             } else if rows.iter().any(|r| r.invalid) {
-                "Invalid file name (cannot be empty or contain '/')."
+                if is_en {
+                    "Invalid file name (cannot be empty or contain '/')."
+                } else {
+                    i18n::tr("Error")
+                }
             } else if rows.iter().any(|r| r.collision) {
-                "Name collision detected — adjust template or pattern before renaming."
+                if is_en {
+                    "Name collision detected — adjust template or pattern before renaming."
+                } else {
+                    i18n::tr("Warning")
+                }
             } else {
                 ""
             };
             if !warn_txt.is_empty() {
                 draw_text_top(&mut dlg.surf, text, warn_txt, pad, warn_y, w - pad, 11.5, scale, FontRole::UiBold, pal.warn);
             } else {
-                let info = format!("{changed_count} of {} items will be renamed.", rows.len());
+                let info = if is_en {
+                    format!("{changed_count} of {} items will be renamed.", rows.len())
+                } else {
+                    format!(
+                        "{}: {changed_count} / {}",
+                        lbl_rename,
+                        crate::status_info::format_count_for(&i18n::active_locale(), rows.len())
+                    )
+                };
                 draw_text_top(&mut dlg.surf, text, &info, pad, warn_y, w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
             }
 
             let can_ok = !has_conflict && changed_count > 0;
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "Rename", hover_id == 1, true, can_ok, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, lbl_rename, hover_id == 1, true, can_ok, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, lbl_cancel, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -804,6 +863,9 @@ pub fn probe_media_metadata(path: &Path) -> Vec<(String, String)> {
     out
 }
 
+type FolderStatsRx = mpsc::Receiver<(u64, u64, usize, usize, bool)>;
+type MediaInfoRx = mpsc::Receiver<(u64, Vec<(String, String)>, Option<IconPixmap>)>;
+
 pub struct DetailsPaneState {
     pub visible: bool,
     pub width_log: i32,
@@ -822,9 +884,9 @@ pub struct DetailsPaneState {
     pub tags: Vec<String>,
     pub tags_editing: bool,
     pub tags_edit: LineEditState,
-    folder_rx: Option<mpsc::Receiver<(u64, u64, usize, usize, bool)>>,
+    folder_rx: Option<FolderStatsRx>,
     folder_cancel: Option<Arc<AtomicBool>>,
-    media_rx: Option<mpsc::Receiver<(u64, Vec<(String, String)>, Option<IconPixmap>)>>,
+    media_rx: Option<MediaInfoRx>,
 }
 
 impl Default for DetailsPaneState {
@@ -1070,11 +1132,26 @@ pub fn render_details_pane(
     y += prev_box_h + sp(8, scale);
 
     // 2. Title & Type
-    let title_el = text.elide_right(&pane.title, iw, 13.5, scale, FontRole::UiBold);
+    let is_en = i18n::active_locale() == "en";
+    let disp_title = if pane.target_paths.len() > 1 && !is_en {
+        format!(
+            "{} {}",
+            i18n::tr("Items:"),
+            crate::status_info::format_count_for(&i18n::active_locale(), pane.target_paths.len())
+        )
+    } else {
+        pane.title.clone()
+    };
+    let title_el = text.elide_right(&disp_title, iw, 13.5, scale, FontRole::UiBold);
     draw_text_top(surf, text, &title_el, ix, y, ix + iw, 13.5, scale, FontRole::UiBold, pal.text);
     y += sp(22, scale);
     if !pane.kind.is_empty() {
-        let k_el = text.elide_right(&pane.kind, iw, 11.5, scale, FontRole::UiRegular);
+        let disp_kind = if pane.target_paths.len() > 1 && !is_en {
+            std::borrow::Cow::Borrowed(i18n::tr("Multiple Types"))
+        } else {
+            i18n::tr_dyn(&pane.kind)
+        };
+        let k_el = text.elide_right(disp_kind.as_ref(), iw, 11.5, scale, FontRole::UiRegular);
         draw_text_top(surf, text, &k_el, ix, y, ix + iw, 11.5, scale, FontRole::UiRegular, pal.dim);
         y += sp(20, scale);
     }
@@ -1082,7 +1159,29 @@ pub fn render_details_pane(
     y += sp(10, scale);
 
     // 3. Key-value metadata rows
-    let lbl_w = sp(76, scale);
+    let lbl_size = i18n::tr("Size");
+    let lbl_mod = i18n::tr("Modified");
+    let lbl_rat = i18n::tr("Rating");
+    let lbl_tags = i18n::tr("Tags");
+    fn tr_media_key(k: &str, is_en: bool) -> std::borrow::Cow<'_, str> {
+        if is_en {
+            return std::borrow::Cow::Borrowed(k);
+        }
+        match k {
+            "Dimensions" | "Resolution" => std::borrow::Cow::Borrowed(i18n::tr("Display resolution")),
+            "Frame rate" => std::borrow::Cow::Borrowed(i18n::tr("Refresh rate")),
+            other => i18n::tr_dyn(other),
+        }
+    }
+    let mut lbl_w = sp(76, scale);
+    for l in [lbl_size, lbl_mod, lbl_rat, lbl_tags] {
+        lbl_w = lbl_w.max(text.measure_width(l, 11.5, scale, FontRole::UiRegular) + sp(10, scale));
+    }
+    for (k, _) in &pane.media_rows {
+        let tk = tr_media_key(k, is_en);
+        lbl_w = lbl_w.max(text.measure_width(tk.as_ref(), 11.5, scale, FontRole::UiRegular) + sp(10, scale));
+    }
+    lbl_w = lbl_w.min((iw * 45) / 100);
     let val_x = ix + lbl_w;
     let val_w = (iw - lbl_w).max(sp(40, scale));
     let row_step = sp(20, scale);
@@ -1091,31 +1190,41 @@ pub fn render_details_pane(
         if *yy + row_step > ry + rh - sp(90, scale) {
             return;
         }
-        draw_text_top(surf, te, k, ix, *yy, val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
+        let ke = te.elide_right(k, (val_x - ix - sp(4, scale)).max(sp(24, scale)), 11.5, scale, FontRole::UiRegular);
+        draw_text_top(surf, te, &ke, ix, *yy, val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
         let ve = te.elide_right(v, val_w, 11.5, scale, FontRole::UiRegular);
         draw_text_top(surf, te, &ve, val_x, *yy, ix + iw, 11.5, scale, FontRole::UiRegular, pal.text);
         *yy += row_step;
     };
 
     if let Some(sz) = pane.file_size {
-        draw_kv(surf, text, "Size", &fs_ops::fmt_size(sz), &mut y);
+        draw_kv(surf, text, lbl_size, &fs_ops::fmt_size(sz), &mut y);
     } else if pane.is_dir && pane.target_paths.len() == 1 {
         let s = match pane.folder_stats {
             Some((bytes, files, _, true)) => {
-                format!("{} ({} files)", fs_ops::fmt_size(bytes), fs_ops::fmt_num_commas(files as u64))
+                if is_en {
+                    format!("{} ({} files)", fs_ops::fmt_size(bytes), fs_ops::fmt_num_commas(files as u64))
+                } else {
+                    format!(
+                        "{} ({})",
+                        fs_ops::fmt_size(bytes),
+                        crate::status_info::format_count_for(&i18n::active_locale(), files)
+                    )
+                }
             }
             Some((bytes, files, _, false)) => {
                 format!("{} ({}...) ", fs_ops::fmt_size(bytes), fs_ops::fmt_num_commas(files as u64))
             }
-            None => "Calculating...".to_string(),
+            None => i18n::tr("Calculating...").to_owned(),
         };
-        draw_kv(surf, text, "Size", &s, &mut y);
+        draw_kv(surf, text, lbl_size, &s, &mut y);
     }
     if let Some(mt) = pane.mtime {
-        draw_kv(surf, text, "Modified", &fs_ops::fmt_mtime(mt), &mut y);
+        draw_kv(surf, text, lbl_mod, &fs_ops::fmt_mtime(mt), &mut y);
     }
     for (k, v) in &pane.media_rows {
-        draw_kv(surf, text, k, v, &mut y);
+        let tk = tr_media_key(k, is_en);
+        draw_kv(surf, text, tk.as_ref(), v, &mut y);
     }
 
     // 4. Interactive Star Rating (1..5) & Tags editor (when >= 1 item selected)
@@ -1124,7 +1233,7 @@ pub fn render_details_pane(
         surf.fill_rect(ix, y, iw, t1, pal.rule);
         y += sp(10, scale);
 
-        draw_text_top(surf, text, "Rating", ix, y + sp(2, scale), val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
+        draw_text_top(surf, text, lbl_rat, ix, y + sp(2, scale), val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
         let star_w = sp(20, scale);
         let star_h = sp(20, scale);
         let hov_star: Option<u8> = hover_id
@@ -1147,12 +1256,17 @@ pub fn render_details_pane(
         }
         y += sp(28, scale);
 
-        draw_text_top(surf, text, "Tags", ix, y + sp(5, scale), val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
+        draw_text_top(surf, text, lbl_tags, ix, y + sp(5, scale), val_x - sp(4, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
         let tags_r = (val_x, y, val_w, sp(26, scale));
         let disp_tags = if pane.tags_editing {
             pane.tags_edit.text.clone()
         } else {
             pane.tags.join(", ")
+        };
+        let tags_ph = if is_en {
+            "Add tags (comma-separated)"
+        } else {
+            lbl_tags
         };
         draw_flat_input(
             surf,
@@ -1160,7 +1274,7 @@ pub fn render_details_pane(
             pal,
             tags_r,
             &disp_tags,
-            "Add tags (comma-separated)",
+            tags_ph,
             pane.tags_editing,
             false,
             0,
@@ -1313,7 +1427,9 @@ pub fn show_image_convert_dialog(
     src_path: &Path,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<PathBuf> {
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Convert / Resize Image", 470, 360, scale) else {
+    let is_en = i18n::active_locale() == "en";
+    let dlg_title = i18n::tr("Convert / Resize Image");
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, dlg_title, 470, 360, scale) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1340,12 +1456,12 @@ pub fn show_image_convert_dialog(
 
     let half_edge = dims.map(|(w, h)| (w.max(h) / 2).max(1)).unwrap_or(1024);
     let resize_labels = [
-        "Original".to_string(),
+        i18n::tr("Original").to_owned(),
         format!("50% ({half_edge}px)"),
         "1920px".to_string(),
         "1280px".to_string(),
         "800px".to_string(),
-        "Custom".to_string(),
+        i18n::tr("Custom").to_owned(),
     ];
 
     loop {
@@ -1353,7 +1469,17 @@ pub fn show_image_convert_dialog(
         let pad = sp(16, scale);
         let t1 = sp(1, scale).max(1);
         let cw = w - pad * 2;
-        let lbl_w = sp(78, scale);
+        let lbl_fmt = i18n::tr("Format:");
+        let lbl_edge = i18n::tr("Max edge:");
+        let lbl_qual = i18n::tr("Quality:");
+        let lbl_out = i18n::tr("Output:");
+        let lbl_conv = i18n::tr("Convert");
+        let lbl_cancel = i18n::tr("Cancel");
+        let mut lbl_w = sp(78, scale);
+        for l in [lbl_fmt, lbl_edge, lbl_qual, lbl_out] {
+            lbl_w = lbl_w.max(text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(12, scale));
+        }
+        lbl_w = lbl_w.min(sp(130, scale));
 
         let src_y = sp(16, scale);
         let fmt_y = sp(48, scale);
@@ -1362,11 +1488,14 @@ pub fn show_image_convert_dialog(
         let qual_y = sp(166, scale);
         let out_y = sp(206, scale);
         let err_y = sp(248, scale);
-        let btn_w = sp(90, scale);
         let btn_h = sp(28, scale);
+        let cancel_w = sp(90, scale)
+            .max(text.measure_width(lbl_cancel.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
+        let ok_w = sp(90, scale)
+            .max(text.measure_width(lbl_conv.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
         let btn_y = h - sp(42, scale);
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         let fmt_rects: [(ImageFormatChoice, (i32, i32, i32, i32)); 3] = [
             (ImageFormatChoice::Png, (pad + lbl_w, fmt_y, sp(82, scale), sp(26, scale))),
@@ -1376,31 +1505,37 @@ pub fn show_image_convert_dialog(
 
         let mut res_rects = Vec::with_capacity(6);
         let mut rx_cur = pad + lbl_w;
-        for i in 0..6 {
-            let rw_btn = if i == 1 { sp(86, scale) } else { sp(62, scale) };
-            let ry_btn = if i < 4 { res_y } else { cust_y };
+        for (i, rl) in resize_labels.iter().enumerate() {
+            let min_rw = if i == 1 { sp(86, scale) } else { sp(62, scale) };
+            let rw_btn = min_rw.max(text.measure_width(rl, 12.0, scale, FontRole::UiRegular) + sp(16, scale));
             if i == 4 {
                 rx_cur = pad + lbl_w;
             }
+            let ry_btn = if i < 4 { res_y } else { cust_y };
             res_rects.push((i, (rx_cur, ry_btn, rw_btn, sp(24, scale))));
             rx_cur += rw_btn + sp(6, scale);
         }
-        let custom_inp_r = (pad + lbl_w + sp(142, scale), cust_y, sp(110, scale), sp(24, scale));
-        let slider_r = (pad + lbl_w, qual_y + sp(4, scale), cw - lbl_w - sp(44, scale), sp(18, scale));
+        let cust_inp_x = res_rects.get(5).map_or(pad + lbl_w + sp(142, scale), |(_, r)| r.0 + r.2 + sp(8, scale));
+        let custom_inp_r = (cust_inp_x, cust_y, sp(110, scale).min((w - pad - cust_inp_x).max(sp(60, scale))), sp(24, scale));
+        let lossless_lbl = i18n::tr("Lossless");
+        let qual_right_w = sp(44, scale)
+            .max(text.measure_width(lossless_lbl.as_ref(), 11.5, scale, FontRole::UiRegular) + sp(10, scale));
+        let slider_r = (pad + lbl_w, qual_y + sp(4, scale), (cw - lbl_w - qual_right_w).max(sp(80, scale)), sp(18, scale));
         let out_inp_r = (pad + lbl_w, out_y, cw - lbl_w, sp(26, scale));
 
         if need_draw {
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
 
+            let src_lbl = i18n::tr("Source");
             let src_info = match dims {
-                Some((dw, dh)) => format!("Source: {src_name}  ({dw} \u{00d7} {dh})"),
-                None => format!("Source: {src_name}"),
+                Some((dw, dh)) => format!("{src_lbl}: {src_name}  ({dw} \u{00d7} {dh})"),
+                None => format!("{src_lbl}: {src_name}"),
             };
             let si_el = text.elide_right(&src_info, cw, 12.0, scale, FontRole::UiBold);
             draw_text_top(&mut dlg.surf, text, &si_el, pad, src_y, w - pad, 12.0, scale, FontRole::UiBold, pal.text);
 
-            draw_text_top(&mut dlg.surf, text, "Format:", pad, fmt_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_fmt, pad, fmt_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
             for (idx, (choice, r)) in fmt_rects.iter().enumerate() {
                 draw_button(
                     &mut dlg.surf,
@@ -1418,7 +1553,7 @@ pub fn show_image_convert_dialog(
                 );
             }
 
-            draw_text_top(&mut dlg.surf, text, "Max edge:", pad, res_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_edge, pad, res_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
             for (idx, r) in &res_rects {
                 draw_button(
                     &mut dlg.surf,
@@ -1440,29 +1575,33 @@ pub fn show_image_convert_dialog(
             }
 
             let qual_en = fmt != ImageFormatChoice::Png;
-            draw_text_top(&mut dlg.surf, text, "Quality:", pad, qual_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, if qual_en { pal.dim } else { pal.disabled });
+            draw_text_top(&mut dlg.surf, text, lbl_qual, pad, qual_y + sp(4, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, if qual_en { pal.dim } else { pal.disabled });
             let gy = slider_r.1 + slider_r.3 / 2;
             dlg.surf.fill_rect(slider_r.0, gy, slider_r.2, sp(2, scale).max(2), pal.slider_groove);
             let frac = (quality.saturating_sub(10) as f32 / 90.0).clamp(0.0, 1.0);
             let kw = sp(10, scale);
             let kx = slider_r.0 + ((slider_r.2 - kw) as f32 * frac).round() as i32;
             dlg.surf.fill_rect(kx, slider_r.1 + sp(1, scale), kw, slider_r.3 - sp(2, scale), if qual_en { pal.accent } else { pal.disabled });
-            let q_txt = if qual_en { format!("{quality}%") } else { "Lossless".into() };
+            let q_txt = if qual_en { format!("{quality}%") } else { lossless_lbl.to_owned() };
             draw_text_top(&mut dlg.surf, text, &q_txt, slider_r.0 + slider_r.2 + sp(8, scale), qual_y + sp(4, scale), w - pad, 11.5, scale, FontRole::UiRegular, pal.text);
 
-            draw_text_top(&mut dlg.surf, text, "Output:", pad, out_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_out, pad, out_y + sp(5, scale), pad + lbl_w, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_flat_input(&mut dlg.surf, text, pal, out_inp_r, &out_name, "output_name.jpg", focus_field == 0, false, 0, scale);
 
             if !err_msg.is_empty() {
                 let el = text.elide_right(&err_msg, cw, 11.5, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &el, pad, err_y, w - pad, 11.5, scale, FontRole::UiRegular, pal.warn);
+            } else if is_en {
+                let note = i18n::tr("Saves cleanly alongside the original file (metadata stripped).");
+                draw_text_top(&mut dlg.surf, text, note, pad, err_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             } else {
-                draw_text_top(&mut dlg.surf, text, "Saves cleanly alongside the original file (metadata stripped).", pad, err_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
+                let note = i18n::tr("Original video files are never overwritten.");
+                draw_text_top(&mut dlg.surf, text, note, pad, err_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             }
 
             dlg.surf.fill_rect(pad, btn_y - sp(10, scale), cw, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "Convert", hover_id == 1, true, !out_name.trim().is_empty(), scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, lbl_conv, hover_id == 1, true, !out_name.trim().is_empty(), scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, lbl_cancel, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -1798,7 +1937,9 @@ pub fn show_busy_unlocker_dialog(
     error_msg: &str,
     repaint_parent: &mut dyn FnMut(),
 ) -> bool {
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Item in Use", 520, 380, scale) else {
+    let is_en = i18n::active_locale() == "en";
+    let dlg_title = i18n::tr("Item in Use");
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, dlg_title, 520, 380, scale) else {
         return false;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1821,13 +1962,22 @@ pub fn show_busy_unlocker_dialog(
         let tbl_h = (act_y - sp(10, scale) - tbl_y).max(sp(100, scale));
         let tbl_r = (pad, tbl_y, cw, tbl_h);
 
-        let ref_r = (pad, act_y, sp(82, scale), btn_h);
-        let end_r = (ref_r.0 + ref_r.2 + sp(8, scale), act_y, sp(106, scale), btn_h);
-        let force_r = (end_r.0 + end_r.2 + sp(8, scale), act_y, sp(106, scale), btn_h);
+        let lbl_ref = i18n::tr("Refresh");
+        let lbl_end = i18n::tr("End process");
+        let lbl_force = i18n::tr("Force kill");
+        let lbl_retry = i18n::tr("Retry");
+        let lbl_cancel = i18n::tr("Cancel");
+        let mut btn_measure = |min_log: i32, lbl: &str| {
+            sp(min_log, scale).max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sp(18, scale))
+        };
+        let ref_r = (pad, act_y, btn_measure(82, lbl_ref), btn_h);
+        let end_r = (ref_r.0 + ref_r.2 + sp(8, scale), act_y, btn_measure(106, lbl_end), btn_h);
+        let force_r = (end_r.0 + end_r.2 + sp(8, scale), act_y, btn_measure(106, lbl_force), btn_h);
 
-        let bw = sp(88, scale);
-        let cancel_r = (w - pad - bw, btn_y, bw, btn_h);
-        let retry_r = (cancel_r.0 - sp(8, scale) - bw, btn_y, bw, btn_h);
+        let cancel_w = btn_measure(88, lbl_cancel);
+        let retry_w = btn_measure(88, lbl_retry);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let retry_r = (cancel_r.0 - sp(8, scale) - retry_w, btn_y, retry_w, btn_h);
         let head_h = sp(24, scale);
         let row_h = sp(22, scale);
 
@@ -1836,13 +1986,17 @@ pub fn show_busy_unlocker_dialog(
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
 
             let line1 = if error_msg.is_empty() {
-                "Target is busy and cannot be completed right now.".to_string()
+                i18n::tr("Target is busy and cannot be completed right now.").to_owned()
             } else {
                 error_msg.to_string()
             };
             let l1e = text.elide_right(&line1, cw, 12.0, scale, FontRole::UiBold);
             draw_text_top(&mut dlg.surf, text, &l1e, pad, sp(14, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.warn);
-            let line2 = format!("Processes holding '{}':", target.display());
+            let line2 = if is_en {
+                format!("Processes holding '{}':", target.display())
+            } else {
+                format!("{}: {}", i18n::tr("Process"), target.display())
+            };
             let l2e = text.elide_right(&line2, cw, 11.5, scale, FontRole::UiRegular);
             draw_text_top(&mut dlg.surf, text, &l2e, pad, sp(38, scale), w - pad, 11.5, scale, FontRole::UiRegular, pal.text);
 
@@ -1853,15 +2007,19 @@ pub fn show_busy_unlocker_dialog(
             let c_pid = sp(72, scale);
             let c_user = sp(110, scale);
             let c_proc = (tbl_r.2 - c_pid - c_user).max(sp(80, scale));
-            draw_text_top(&mut dlg.surf, text, "PID", tbl_r.0 + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c_pid, 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "Process", tbl_r.0 + c_pid + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c_pid + c_proc, 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "User", tbl_r.0 + c_pid + c_proc + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + tbl_r.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
+            let col_pid = i18n::tr("PID");
+            let col_proc = i18n::tr("Process");
+            let col_user = i18n::tr("User");
+            draw_text_top(&mut dlg.surf, text, col_pid, tbl_r.0 + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c_pid, 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, col_proc, tbl_r.0 + c_pid + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c_pid + c_proc, 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, col_user, tbl_r.0 + c_pid + c_proc + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + tbl_r.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
 
             if procs.is_empty() {
+                let empty_p = i18n::tr("No open user file handles found (a kernel mount or another user may hold it).");
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "No open user file handles found (a kernel mount or another user may hold it).",
+                    empty_p,
                     tbl_r.0 + sp(10, scale),
                     tbl_r.1 + head_h + sp(14, scale),
                     tbl_r.0 + tbl_r.2 - sp(10, scale),
@@ -1887,16 +2045,16 @@ pub fn show_busy_unlocker_dialog(
             }
 
             let has_sel = sel_idx.is_some_and(|i| i < procs.len());
-            draw_button(&mut dlg.surf, text, pal, ref_r.0, ref_r.1, ref_r.2, ref_r.3, "Refresh", hover_id == 10, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, end_r.0, end_r.1, end_r.2, end_r.3, "End process", hover_id == 11, false, has_sel, scale);
-            draw_button(&mut dlg.surf, text, pal, force_r.0, force_r.1, force_r.2, force_r.3, "Force kill", hover_id == 12, false, has_sel, scale);
+            draw_button(&mut dlg.surf, text, pal, ref_r.0, ref_r.1, ref_r.2, ref_r.3, lbl_ref, hover_id == 10, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, end_r.0, end_r.1, end_r.2, end_r.3, lbl_end, hover_id == 11, false, has_sel, scale);
+            draw_button(&mut dlg.surf, text, pal, force_r.0, force_r.1, force_r.2, force_r.3, lbl_force, hover_id == 12, false, has_sel, scale);
 
             if !status_msg.is_empty() {
                 draw_text_top(&mut dlg.surf, text, &status_msg, pad, btn_y + sp(5, scale), retry_r.0 - sp(8, scale), 11.5, scale, FontRole::UiRegular, pal.dim);
             }
 
-            draw_button(&mut dlg.surf, text, pal, retry_r.0, retry_r.1, retry_r.2, retry_r.3, "Retry", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, retry_r.0, retry_r.1, retry_r.2, retry_r.3, lbl_retry, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, lbl_cancel, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2007,7 +2165,9 @@ pub fn show_recycle_bin_properties_dialog(
     on_empty: &mut dyn FnMut() -> Arc<FileJobHandle>,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<RecycleBinPropsOutcome> {
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Recycle Bin Properties", 520, 440, scale) else {
+    let is_en = i18n::active_locale() == "en";
+    let dlg_title = i18n::tr("Recycle Bin Properties");
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, dlg_title, 520, 440, scale) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -2073,22 +2233,38 @@ pub fn show_recycle_bin_properties_dialog(
         }
 
         let set_y = tbl_y + tbl_h + sp(14, scale);
-        let r_cust = (pad, set_y + sp(24, scale), sp(130, scale), sp(24, scale));
-        let mb_inp = (pad + sp(236, scale), set_y + sp(22, scale), sp(100, scale), sp(26, scale));
+        let cust_lbl = i18n::tr("Custom max size (MB):");
+        let cust_w = sp(130, scale)
+            .max(text.measure_width(cust_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(26, scale));
+        let r_cust = (pad, set_y + sp(24, scale), cust_w.min(cw - sp(114, scale)), sp(24, scale));
+        let mb_inp = (pad + r_cust.2 + sp(10, scale), set_y + sp(22, scale), sp(100, scale), sp(26, scale));
         let r_imm = (pad, set_y + sp(54, scale), cw, sp(24, scale));
         let conf_r = (pad, set_y + sp(92, scale), cw, sp(24, scale));
-        let empty_r = (pad, set_y + sp(124, scale), sp(146, scale), sp(28, scale));
+        let empty_lbl = if emptying.is_some() {
+            i18n::tr("Emptying...")
+        } else {
+            i18n::tr("Empty Recycle Bin")
+        };
+        let empty_w = sp(146, scale)
+            .max(text.measure_width(empty_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
+        let empty_r = (pad, set_y + sp(124, scale), empty_w, sp(28, scale));
 
-        let bw = sp(86, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let cancel_w = sp(86, scale)
+            .max(text.measure_width(cancel_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
+        let ok_w = sp(86, scale)
+            .max(text.measure_width(ok_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
         let bh = sp(26, scale);
         let by = h - sp(40, scale);
-        let cancel_r = (w - pad - bw, by, bw, bh);
-        let ok_r = (cancel_r.0 - sp(8, scale) - bw, by, bw, bh);
+        let cancel_r = (w - pad - cancel_w, by, cancel_w, bh);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, by, ok_w, bh);
 
         if need_draw {
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            draw_text_top(&mut dlg.surf, text, "Recycle Bin Location:", pad, sp(14, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
+            let rb_loc_lbl = i18n::tr("Recycle Bin Location:");
+            draw_text_top(&mut dlg.surf, text, rb_loc_lbl, pad, sp(14, scale), w - pad, 12.0, scale, FontRole::UiBold, pal.text);
 
             dlg.surf.fill_rect(tbl_r.0, tbl_r.1, tbl_r.2, tbl_r.3, pal.bg);
             dlg.surf.stroke_rect(tbl_r.0, tbl_r.1, tbl_r.2, tbl_r.3, t1, pal.border);
@@ -2098,10 +2274,18 @@ pub fn show_recycle_bin_properties_dialog(
             let c0 = sp(190, scale);
             let c1 = sp(86, scale);
             let c2 = sp(86, scale);
-            draw_text_top(&mut dlg.surf, text, "Location", tbl_r.0 + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0, 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "Used", tbl_r.0 + c0 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0 + c1, 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "Free", tbl_r.0 + c0 + c1 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0 + c1 + c2, 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, "Policy", tbl_r.0 + c0 + c1 + c2 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + tbl_r.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
+            let col_loc = i18n::tr("Location");
+            let col_used = i18n::tr("Used");
+            let col_free = if is_en {
+                std::borrow::Cow::Borrowed("Free")
+            } else {
+                std::borrow::Cow::Owned(i18n::tr("Free space:").trim_end_matches(':').to_string())
+            };
+            let col_pol = i18n::tr("Policy");
+            draw_text_top(&mut dlg.surf, text, col_loc, tbl_r.0 + sp(8, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0, 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, col_used, tbl_r.0 + c0 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0 + c1, 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, col_free.as_ref(), tbl_r.0 + c0 + c1 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + c0 + c1 + c2, 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, col_pol, tbl_r.0 + c0 + c1 + c2 + sp(6, scale), tbl_r.1 + sp(5, scale), tbl_r.0 + tbl_r.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
 
             let mut ry = tbl_r.1 + head_h + t1;
             for (i, loc) in locs.iter().enumerate() {
@@ -2113,11 +2297,11 @@ pub fn show_recycle_bin_properties_dialog(
                 }
                 let pol = policies.get(&loc.key).unwrap_or(&loc.limit);
                 let ptxt = if pol.immediate {
-                    "Immediate".to_string()
+                    i18n::tr("Immediate").to_owned()
                 } else if let Some(mb) = pol.max_mb {
                     format!("{mb} MB")
                 } else {
-                    "Unlimited".to_string()
+                    i18n::tr("Unlimited").to_owned()
                 };
                 let le = text.elide_right(&loc.label, c0 - sp(12, scale), 11.5, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &le, tbl_r.0 + sp(8, scale), ry + sp(4, scale), tbl_r.0 + c0, 11.5, scale, FontRole::UiRegular, pal.text);
@@ -2128,22 +2312,25 @@ pub fn show_recycle_bin_properties_dialog(
                 ry += row_h;
             }
 
-            draw_text_top(&mut dlg.surf, text, "Settings for selected location", pad, set_y, w - pad, 12.0, scale, FontRole::UiBold, pal.text);
+            let set_lbl = i18n::tr("Settings for selected location");
+            draw_text_top(&mut dlg.surf, text, set_lbl, pad, set_y, w - pad, 12.0, scale, FontRole::UiBold, pal.text);
             draw_radio(&mut dlg.surf, pal, r_cust.0 + sp(2, scale), r_cust.1 + sp(5, scale), !cur_pol.immediate, scale);
-            draw_text_top(&mut dlg.surf, text, "Custom max size (MB):", r_cust.0 + sp(20, scale), r_cust.1 + sp(4, scale), mb_inp.0 - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, cust_lbl, r_cust.0 + sp(20, scale), r_cust.1 + sp(4, scale), mb_inp.0 - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
             draw_flat_input(&mut dlg.surf, text, pal, mb_inp, &max_mb_buf, "4096", mb_focused && !cur_pol.immediate, false, 0, scale);
 
             draw_radio(&mut dlg.surf, pal, r_imm.0 + sp(2, scale), r_imm.1 + sp(5, scale), cur_pol.immediate, scale);
-            draw_text_top(&mut dlg.surf, text, "Don't move files to Recycle Bin (delete immediately)", r_imm.0 + sp(20, scale), r_imm.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            let imm_lbl = i18n::tr("Don't move files to Recycle Bin (delete immediately)");
+            draw_text_top(&mut dlg.surf, text, imm_lbl, r_imm.0 + sp(20, scale), r_imm.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             draw_checkbox(&mut dlg.surf, pal, conf_r.0 + sp(2, scale), conf_r.1 + sp(5, scale), confirm, scale);
-            draw_text_top(&mut dlg.surf, text, "Display delete confirmation dialog", conf_r.0 + sp(20, scale), conf_r.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            let conf_lbl = i18n::tr("Display delete confirmation dialog");
+            draw_text_top(&mut dlg.surf, text, conf_lbl, conf_r.0 + sp(20, scale), conf_r.1 + sp(4, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
-            draw_button(&mut dlg.surf, text, pal, empty_r.0, empty_r.1, empty_r.2, empty_r.3, if emptying.is_some() { "Emptying..." } else { "Empty Recycle Bin" }, hover_id == 10, false, emptying.is_none(), scale);
+            draw_button(&mut dlg.surf, text, pal, empty_r.0, empty_r.1, empty_r.2, empty_r.3, empty_lbl, hover_id == 10, false, emptying.is_none(), scale);
 
             dlg.surf.fill_rect(pad, by - sp(10, scale), cw, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2252,12 +2439,13 @@ pub fn show_recycle_bin_properties_dialog(
                             confirm_trash: confirm,
                             emptied,
                         });
-                    } else if mb_focused && !cur_pol.immediate {
-                        if edit_text_key(&mut max_mb_buf, crate::typed_char(conn, kp.detail, u16::from(kp.state)), ks, ctrl, alt) {
-                            max_mb_buf.retain(|c| c.is_ascii_digit());
-                            sync_mb_to_policy(&cur_key, &max_mb_buf, &mut policies);
-                            need_draw = true;
-                        }
+                    } else if mb_focused
+                        && !cur_pol.immediate
+                        && edit_text_key(&mut max_mb_buf, crate::typed_char(conn, kp.detail, u16::from(kp.state)), ks, ctrl, alt)
+                    {
+                        max_mb_buf.retain(|c| c.is_ascii_digit());
+                        sync_mb_to_policy(&cur_key, &max_mb_buf, &mut policies);
+                        need_draw = true;
                     }
                 }
                 _ => {}
@@ -2300,6 +2488,11 @@ pub fn parse_ntfs_state_json(mount_point: &Path, raw: &str) -> Option<NtfsBanner
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
+            if i18n::active_locale() != "en" {
+                let ro = i18n::tr("Read-only");
+                let loc = i18n::tr("Location:");
+                return format!("NTFS ({ro}) — {loc} {}", mount_point.display());
+            }
             if hibernated {
                 "This NTFS drive is hibernated (Fast Startup) and mounted read-only.".into()
             } else if dirty {

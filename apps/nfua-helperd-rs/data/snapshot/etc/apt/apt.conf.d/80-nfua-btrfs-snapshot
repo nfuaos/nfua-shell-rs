@@ -1,0 +1,7 @@
+// NFUA OS: an instant read-only Btrfs snapshot of the system (@) before dpkg changes anything, and a record
+// of what changed after. On ext4 the same file makes the classic restore point. It never stops apt unless
+// "Stop updates when no snapshot can be made" is on, or you are running a trial snapshot (changes would be lost).
+DPkg::Pre-Invoke { "/usr/libexec/nfua/nfua-snapshot apt-pre"; };
+DPkg::Pre-Install-Pkgs { "/usr/libexec/nfua/nfua-snapshot apt-plan"; };
+DPkg::Tools::Options::/usr/libexec/nfua/nfua-snapshot::Version "3";
+DPkg::Post-Invoke { "/usr/libexec/nfua/nfua-snapshot apt-post || true"; };

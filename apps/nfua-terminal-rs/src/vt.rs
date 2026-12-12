@@ -9,6 +9,7 @@
 //! - Word/line boundary selection helpers and scrollback substring search.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 pub const DEFAULT_MAX_SCROLLBACK: usize = 10_000;
 
@@ -1258,7 +1259,7 @@ impl TerminalGrid {
             }
         } else if let Some(rest) = s.strip_prefix("7;") {
             let uri = rest.trim();
-            if !uri.is_empty() {
+            if !uri.is_empty() && parse_local_file_uri(uri).is_some() {
                 self.cwd_uri = Some(uri.to_string());
             }
         } else if let Some(rest) = s.strip_prefix("8;") {
@@ -1286,7 +1287,13 @@ impl TerminalGrid {
                         if let Some(decoded) = decode_base64_capped(p.as_bytes(), MAX_OSC52_DECODED)
                         {
                             if let Ok(text) = String::from_utf8(decoded) {
-                                self.pending_clipboard = Some(text);
+                                let clean: String = text
+                                    .chars()
+                                    .filter(|&c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                                    .collect();
+                                if !clean.is_empty() {
+                                    self.pending_clipboard = Some(clean);
+                                }
                             }
                         }
                     }
@@ -1792,7 +1799,6 @@ fn is_url_char(ch: char) -> bool {
 fn is_safe_open_uri(uri: &str) -> bool {
     uri.starts_with("http://")
         || uri.starts_with("https://")
-        || uri.starts_with("file://")
         || uri.starts_with("mailto:")
 }
 
@@ -1878,6 +1884,66 @@ fn char_class(ch: char) -> u8 {
     } else {
         2
     }
+}
+
+pub(crate) fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn parse_local_file_uri(uri: &str) -> Option<PathBuf> {
+    let prefix = uri.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    let local = local_hostname();
+    let host_ok = host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || (!local.is_empty() && host.eq_ignore_ascii_case(&local));
+    if !host_ok {
+        return None;
+    }
+    let encoded = &rest[slash..];
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let raw = encoded.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(v) = u8::from_str_radix(
+                std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or(""),
+                16,
+            ) {
+                bytes.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    if bytes.contains(&0) {
+        return None;
+    }
+    let path_str = String::from_utf8(bytes).ok()?;
+    if path_str.chars().any(char::is_control) {
+        return None;
+    }
+    Some(PathBuf::from(path_str))
 }
 
 #[cfg(test)]
@@ -2249,5 +2315,38 @@ mod tests {
         assert_eq!(row_text(&vt2, 3), "$ vim");
         assert_eq!(row_text(&vt2, 0), "m5");
         assert_eq!(vt2.scrollback.len(), 4);
+    }
+
+    #[test]
+    fn test_osc52_strips_controls_and_osc7_rejects_remote_hosts() {
+        let mut vt = TerminalGrid::new(80, 6, true);
+        // "hi\x1b[201~\x07\nok" -> base64 "aGkbWzIwMX4HCm9r"
+        vt.feed(b"\x1b]52;c;aGkbWzIwMX4HCm9r\x07");
+        assert_eq!(vt.pending_clipboard.take().as_deref(), Some("hi[201~\nok"));
+
+        // Remote host OSC 7 MUST be ignored
+        vt.feed(b"\x1b]7;file://attacker.example/etc\x07");
+        assert!(vt.cwd_uri.is_none());
+
+        // Localhost / empty host OSC 7 is accepted
+        vt.feed(b"\x1b]7;file://localhost/tmp\x07");
+        assert_eq!(vt.cwd_uri.as_deref(), Some("file://localhost/tmp"));
+        vt.feed(b"\x1b]7;file:///var/tmp\x07");
+        assert_eq!(vt.cwd_uri.as_deref(), Some("file:///var/tmp"));
+
+        // Local machine hostname is accepted
+        let host = local_hostname();
+        if !host.is_empty() {
+            let seq = format!("\x1b]7;file://{host}/tmp\x07");
+            vt.feed(seq.as_bytes());
+            assert_eq!(vt.cwd_uri.as_deref(), Some(format!("file://{host}/tmp").as_str()));
+        }
+
+        // Security: OSC 8 must reject file:// URIs (preventing xdg-open execution of local files)
+        assert!(is_safe_open_uri("https://example.com"));
+        assert!(is_safe_open_uri("http://example.com"));
+        assert!(is_safe_open_uri("mailto:user@example.com"));
+        assert!(!is_safe_open_uri("file:///tmp/evil.desktop"));
+        assert!(!is_safe_open_uri("file:///tmp/evil.AppImage"));
     }
 }

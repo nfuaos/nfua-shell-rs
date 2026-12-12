@@ -405,8 +405,8 @@ fn test_live_inotify_theme_and_taskbar_geometry_while_visible() {
     let mut updated = false;
     while Instant::now() < deadline {
         let st = env.status();
-        if st["theme"] == Value::from("light")
-            && st["taskbar_edge"] == Value::from("top")
+        if st["theme"] == "light"
+            && st["taskbar_edge"] == "top"
             && st["geometry"] == serde_json::json!([112, 200, 130, 280])
         {
             updated = true;
@@ -463,7 +463,7 @@ fn test_live_pactl_subscribe_watch_and_zero_subprocesses_on_hide() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut saw_72 = false;
     while Instant::now() < deadline {
-        if env.status()["level"] == Value::from(72) {
+        if env.status()["level"] == 72 {
             saw_72 = true;
             break;
         }

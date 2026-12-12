@@ -12,6 +12,7 @@ mod safety;
 mod settings;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::{json, Map, Value};
 use std::env;
@@ -174,10 +175,25 @@ fn handle_set(args: &[String], sock: &std::path::Path) -> i32 {
         Err(msg) => return fail(&msg, cli::USAGE),
     };
 
-    // Validate before touching socket or disk (all-or-nothing)
+    // Validate before touching socket or disk (all-or-nothing), resolving bare area names
+    // to exact warning fingerprints so wildcards never hide future warnings.
+    let probe = probes::Probe::new();
     let mut validated = Map::new();
     for (k, v) in &pairs {
-        match settings::parse_key(k, v) {
+        let parsed_res = if k == "dismissed" {
+            settings::resolve_dismissed_value(v, |area| {
+                let t = checks::run_one(area, &probe);
+                matches!(
+                    t.state.as_str(),
+                    checks::WARN | checks::OFF | checks::UNKNOWN
+                )
+                .then(|| checks::fingerprint(&t))
+            })
+            .map_err(|e| format!("dismissed: {e}"))
+        } else {
+            settings::parse_key(k, v)
+        };
+        match parsed_res {
             Ok(parsed) => {
                 validated.insert(k.clone(), parsed);
             }
@@ -234,6 +250,7 @@ fn handle_set(args: &[String], sock: &std::path::Path) -> i32 {
 }
 
 fn run(args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     if let Some(first) = args.first().map(String::as_str) {
         if first == "--help" || first == "-h" {
             println!("{HELP_TEXT}");
@@ -395,7 +412,8 @@ fn run(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

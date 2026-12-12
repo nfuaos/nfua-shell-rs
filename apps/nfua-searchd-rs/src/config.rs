@@ -2,13 +2,16 @@
 //! secret detection/scrubbing, and glob exclusion engine mirroring `nfua-search/config.py`
 //! and `nfua-search/extract.py`.
 
+use crate::mounts::{is_pseudo_path, run_with_timeout, safe_resolve, MountClass, MountTable};
 use crate::textutil::split_words;
 use nfua_common_rs::{config, paths};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const NAME: &str = "nfua-search";
 pub const APP: &str = "search";
@@ -77,14 +80,6 @@ pub fn fence_dirs() -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-pub fn inside_fence(path: &Path, fence: &[PathBuf]) -> bool {
-    if fence.is_empty() {
-        return true;
-    }
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    fence.iter().any(|f| real == *f || real.starts_with(f))
 }
 
 /// Path to NFUA Startup's `config.json` (read-only) for `memory_cap = "auto"`.
@@ -255,6 +250,13 @@ pub struct SearchConfig {
     pub location_options: HashMap<String, LocationOption>,
     pub content_enabled: bool,
     pub content_network: bool,
+    /// `network.index`: crawl locations on network filesystems at all (off unless set; an
+    /// older config that only turned on `content.network` counts as opting in).
+    pub index_network: Option<bool>,
+    /// `network.probe_timeout_ms`: how long root selection waits for an opted-in share.
+    pub network_probe_timeout_ms: u64,
+    /// `memory_budget_mb`: override for the index byte budget (default derives from RAM).
+    pub memory_budget_mb: Option<u64>,
     pub content_max_text_bytes: u64,
     pub content_max_doc_bytes: u64,
     pub content_max_words_bytes: usize,
@@ -272,6 +274,8 @@ pub struct SearchConfig {
     pub watch_enabled: bool,
     pub watch_max_watches: usize,
     pub watch_debounce_ms: u64,
+    pub pause_fullscreen: bool,
+    pub pause_cpu_percent: u8,
     pub per_group: usize,
     pub history: bool,
     pub short_query: usize,
@@ -312,7 +316,7 @@ const DEFAULT_EXCLUDE_NAMES: &[&str] = &[
     "$Recycle.Bin", "System Volume Information", "lost+found", ".Trash", ".Trash-*", ".Trashes",
     ".thumbnails", ".fseventsd", ".Spotlight-V100", ".TemporaryItems", ".ssh", ".gnupg", ".pki",
     ".password-store", ".aws", ".azure", ".kube", ".docker", "keyrings", ".mozilla",
-    ".thunderbird",
+    ".thunderbird", "NFUA Backup",
 ];
 
 const DEFAULT_EXCLUDE_FILES: &[&str] = &[
@@ -327,6 +331,7 @@ const DEFAULT_EXCLUDE_PATHS: &[&str] = &[
     "~/.local/share/icons", "~/.local/share/fonts", "~/.local/share/flatpak", "~/.local/lib",
     "~/.local/share/gvfs-metadata", "~/.local/share/recently-used.xbel*", "~/.local/state",
     "~/.local/share/nfua/clipboard", "~/.local/share/nfua/actioncenter",
+    "~/.local/share/nfua/eventviewer", "~/.config/nfua/actioncenter",
     "~/.local/share/nfua/search", "~/.local/share/nfua/overlay", "~/.cache/nfua/overlay",
     "~/.config/nfua/search", "~/.cache/nfua/search", "~/.config/nfua/taskbar/calendars.json",
     "~/.config/nfua/startup/backups", "~/.local/share/xorg",
@@ -344,12 +349,6 @@ const DEFAULT_EXCLUDE_PATHS: &[&str] = &[
     "{root}/lib", "{root}/lib32", "{root}/lib64", "{root}/libx32", "{root}/media", "{root}/mnt",
     "{root}/opt", "{root}/proc", "{root}/root", "{root}/run", "{root}/sbin", "{root}/snap",
     "{root}/srv", "{root}/sys", "{root}/tmp", "{root}/usr", "{root}/var",
-];
-
-const NETWORK_FS: &[&str] = &[
-    "cifs", "smb3", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "davfs",
-    "fuse.davfs2", "ncpfs", "afs", "9p", "ceph", "glusterfs", "fuse.gvfsd-fuse", "curlftpfs",
-    "fuse.curlftpfs",
 ];
 
 fn merge_unique_strings(base: &[String], extra: &[String]) -> Vec<String> {
@@ -375,6 +374,9 @@ impl Default for SearchConfig {
             location_options: HashMap::new(),
             content_enabled: true,
             content_network: false,
+            index_network: None,
+            network_probe_timeout_ms: 1500,
+            memory_budget_mb: None,
             content_max_text_bytes: 1024 * 1024,
             content_max_doc_bytes: 25 * 1024 * 1024,
             content_max_words_bytes: 512 * 1024,
@@ -401,6 +403,8 @@ impl Default for SearchConfig {
             watch_enabled: true,
             watch_max_watches: 300_000,
             watch_debounce_ms: 250,
+            pause_fullscreen: true,
+            pause_cpu_percent: 50,
             per_group: 5,
             history: true,
             short_query: 3,
@@ -480,6 +484,17 @@ impl SearchConfig {
                     .map(|s| s.to_ascii_lowercase())
                     .collect();
             }
+        }
+        if let Some(n) = data.get("network").and_then(Value::as_object) {
+            if let Some(v) = n.get("index").and_then(Value::as_bool) {
+                self.index_network = Some(v);
+            }
+            if let Some(v) = n.get("probe_timeout_ms").and_then(Value::as_u64) {
+                self.network_probe_timeout_ms = v.clamp(100, 10_000);
+            }
+        }
+        if let Some(v) = data.get("memory_budget_mb").and_then(Value::as_u64) {
+            self.memory_budget_mb = Some(v);
         }
         if let Some(arr) = data.get("exclude_names").and_then(Value::as_array) {
             let user_list: Vec<String> = arr
@@ -571,6 +586,17 @@ impl SearchConfig {
                 self.recent = v as usize;
             }
         }
+        if let Some(p) = data.get("pause").and_then(Value::as_object) {
+            if let Some(v) = p.get("fullscreen").and_then(Value::as_bool) {
+                self.pause_fullscreen = v;
+            }
+            if let Some(v) = p.get("cpu_percent").and_then(|val| {
+                val.as_u64()
+                    .or_else(|| val.as_f64().map(|f| f.round().clamp(0.0, 100.0) as u64))
+            }) {
+                self.pause_cpu_percent = v.min(100) as u8;
+            }
+        }
         if let Some(m) = data.get("memory_cap").and_then(Value::as_str) {
             if matches!(m, "auto" | "on" | "off") {
                 self.memory_cap = m.to_string();
@@ -604,11 +630,13 @@ impl SearchConfig {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
                 Ok(v) if v.is_object() => {
                     cfg.apply_json(&v);
-                    // Preserve good copy for crash/typo resilience
+                    // Preserve good copy for crash/typo resilience (0600, refuse symlinks)
                     let lg = Self::lastgood_path(path);
-                    let same = fs::read_to_string(&lg).ok().as_deref() == Some(raw.as_str());
+                    let same = fs::symlink_metadata(&lg)
+                        .is_ok_and(|m| m.file_type().is_file())
+                        && fs::read_to_string(&lg).ok().as_deref() == Some(raw.as_str());
                     if !same {
-                        let _ = config::atomic_write_text(&lg, &raw);
+                        let _ = config::atomic_write_private(&lg, &raw);
                     }
                     return cfg;
                 }
@@ -629,12 +657,14 @@ impl SearchConfig {
 
         // Fall back to config.json.lastgood so exclusions and settings never vanish on a typo
         let lg = Self::lastgood_path(path);
-        if let Ok(raw) = fs::read_to_string(&lg) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if v.is_object() {
-                    let err = cfg.last_error.take();
-                    cfg.apply_json(&v);
-                    cfg.last_error = err;
+        if fs::symlink_metadata(&lg).is_ok_and(|m| m.file_type().is_file()) {
+            if let Ok(raw) = fs::read_to_string(&lg) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.is_object() {
+                        let err = cfg.last_error.take();
+                        cfg.apply_json(&v);
+                        cfg.last_error = err;
+                    }
                 }
             }
         }
@@ -662,12 +692,70 @@ impl SearchConfig {
         }
     }
 
-    /// Resolve configured `locations` globs into concrete existing enabled root directories.
-    pub fn resolve_roots(&self) -> Vec<PathBuf> {
+    /// Network locations are crawled only after an explicit opt-in (`network.index`), or when
+    /// an older config already asked for network content (`content.network`).
+    pub fn network_roots_enabled(&self) -> bool {
+        self.index_network.unwrap_or(self.content_network)
+    }
+
+    pub fn network_probe_timeout(&self) -> Duration {
+        Duration::from_millis(self.network_probe_timeout_ms.clamp(100, 10_000))
+    }
+
+    /// Resolve configured `locations` into concrete enabled root directories using the live
+    /// mount table. See [`SearchConfig::resolve_roots_with`].
+    pub fn resolve_roots(&self) -> RootSelection {
+        self.resolve_roots_with(&MountTable::load())
+    }
+
+    /// Resolve `locations` (with `~`, `{user}` and one trailing glob component) into roots.
+    /// Every candidate is classified from the mount table before anything touches it:
+    /// pseudo filesystems are rejected outright, network ones need the opt-in and are then
+    /// probed on a detached helper thread with a deadline, so an offline share can never
+    /// wedge the caller.
+    pub fn resolve_roots_with(&self, table: &MountTable) -> RootSelection {
         let home = paths::home_dir();
         let user = env::var("USER").unwrap_or_default();
         let fence = fence_dirs();
-        let mut out = Vec::new();
+        let net_ok = self.network_roots_enabled();
+        let timeout = self.network_probe_timeout();
+        let mut sel = RootSelection::default();
+        let consider = |p: PathBuf, sel: &mut RootSelection| {
+            let p_str = p.to_string_lossy().into_owned();
+            if !self.location_enabled(&p_str)
+                || sel.roots.iter().any(|r| r.path == p)
+                || sel.skipped.iter().any(|(s, _)| *s == p_str)
+            {
+                return;
+            }
+            let (verdict, res) = root_verdict(&p, table, net_ok);
+            // `res.path` is already symlink-resolved through local components only, so the
+            // sandbox fence never needs a `canonicalize()` that could enter a share.
+            if !fence.is_empty() && !fence.iter().any(|f| res.path.starts_with(f)) {
+                return;
+            }
+            let why = match verdict {
+                RootVerdict::Pseudo => Some("system filesystem"),
+                RootVerdict::NetworkNotEnabled => Some("network location (network.index is off)"),
+                RootVerdict::Local | RootVerdict::Network => None,
+            };
+            if let Some(why) = why {
+                sel.skipped.push((p_str, why));
+                return;
+            }
+            let network = verdict == RootVerdict::Network;
+            match stat_root(&p, network, timeout) {
+                Some((dev, mtime)) => sel.roots.push(RootSpec {
+                    path: p,
+                    fstype: res.fstype,
+                    network,
+                    dev,
+                    mtime,
+                }),
+                None if network => sel.skipped.push((p_str, "network location did not answer")),
+                None => {}
+            }
+        };
         for raw in &self.locations {
             let expanded = raw.replace("{user}", &user);
             let p = if expanded == "~" {
@@ -677,44 +765,22 @@ impl SearchConfig {
             } else {
                 PathBuf::from(&expanded)
             };
-            let s = p.to_string_lossy();
-            if s.contains('*') || s.contains('?') || s.contains('[') {
-                if let (Some(parent), Some(pat)) =
-                    (p.parent(), p.file_name().and_then(|n| n.to_str()))
-                {
-                    if let Ok(entries) = fs::read_dir(parent) {
-                        let mut matches: Vec<PathBuf> = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|ep| {
-                                ep.is_dir()
-                                    && ep
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .map(|nm| glob_match(pat, nm))
-                                        .unwrap_or(false)
-                            })
-                            .collect();
-                        matches.sort();
-                        for ep in matches {
-                            let ep_str = ep.to_string_lossy();
-                            if inside_fence(&ep, &fence)
-                                && self.location_enabled(&ep_str)
-                                && !out.contains(&ep)
-                            {
-                                out.push(ep);
-                            }
-                        }
-                    }
-                }
-            } else if p.is_dir() && inside_fence(&p, &fence) {
-                let p_str = p.to_string_lossy();
-                if self.location_enabled(&p_str) && !out.contains(&p) {
-                    out.push(p);
+            if !p.is_absolute() {
+                continue;
+            }
+            let pat = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !has_glob_meta(pat) {
+                consider(p, &mut sel);
+                continue;
+            }
+            let Some(parent) = p.parent() else { continue };
+            for name in list_dir_names(parent, table, net_ok, timeout) {
+                if glob_match(pat, &name) {
+                    consider(parent.join(name), &mut sel);
                 }
             }
         }
-        out
+        sel
     }
 
     pub fn effective_watch_budget(&self) -> usize {
@@ -722,7 +788,13 @@ impl SearchConfig {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(524_288);
-        self.watch_max_watches.min((kernel_max * 4) / 5)
+        watch_budget_for(self.watch_max_watches, kernel_max, read_mem_total_kb())
+    }
+
+    /// One byte budget for everything the index holds at once: the published index, a rebuild
+    /// in progress, snapshot reuse tables, and prepared live inserts.
+    pub fn index_byte_budget(&self) -> usize {
+        index_budget_for(self.cap_state.on, self.memory_budget_mb, read_mem_total_kb())
     }
 
     pub fn memory_cap_on(&self) -> bool {
@@ -738,37 +810,139 @@ impl SearchConfig {
     }
 }
 
-/// Detect `(fstype, is_network)` for `path` from `/proc/self/mountinfo` (best-effort).
-pub fn detect_mount_info(path: &Path) -> (String, bool) {
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let target = real.to_string_lossy();
-    let Ok(raw) = fs::read_to_string("/proc/self/mountinfo") else {
-        return (String::new(), false);
+/// A search location that passed mount classification and the existence probe.
+#[derive(Debug, Clone)]
+pub struct RootSpec {
+    pub path: PathBuf,
+    pub fstype: String,
+    pub network: bool,
+    pub dev: u64,
+    pub mtime: i64,
+}
+
+/// Roots to crawl plus configured locations that were left out (and why).
+#[derive(Debug, Clone, Default)]
+pub struct RootSelection {
+    pub roots: Vec<RootSpec>,
+    pub skipped: Vec<(String, &'static str)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootVerdict {
+    Local,
+    Network,
+    NetworkNotEnabled,
+    Pseudo,
+}
+
+/// Classify a candidate root without touching any network or pseudo filesystem.
+pub fn root_verdict(
+    path: &Path,
+    table: &MountTable,
+    network_enabled: bool,
+) -> (RootVerdict, crate::mounts::Resolved) {
+    let res = safe_resolve(path, table);
+    let pseudo_root = is_pseudo_path(&path.to_string_lossy())
+        || is_pseudo_path(&res.path.to_string_lossy());
+    let verdict = match res.class {
+        _ if pseudo_root => RootVerdict::Pseudo,
+        MountClass::Pseudo => RootVerdict::Pseudo,
+        MountClass::Network if network_enabled => RootVerdict::Network,
+        MountClass::Network => RootVerdict::NetworkNotEnabled,
+        MountClass::Local => RootVerdict::Local,
     };
-    let mut best_len = 0usize;
-    let mut best_fs = String::new();
-    for line in raw.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
-            continue;
-        };
-        let lfields: Vec<&str> = left.split_whitespace().collect();
-        let rfields: Vec<&str> = right.split_whitespace().collect();
-        if lfields.len() < 5 || rfields.is_empty() {
-            continue;
-        }
-        let mp = lfields[4].replace("\\040", " ");
-        let matches = if mp == "/" {
-            target.starts_with('/')
-        } else {
-            target == mp || target.starts_with(&format!("{mp}/"))
-        };
-        if matches && mp.len() >= best_len {
-            best_len = mp.len();
-            best_fs = rfields[0].to_string();
-        }
+    (verdict, res)
+}
+
+/// `(dev, mtime)` of a root directory. The root itself must not be a symlink. Network roots
+/// are stat'ed on a detached helper thread so an offline share only costs `timeout`.
+fn stat_root(path: &Path, network: bool, timeout: Duration) -> Option<(u64, i64)> {
+    let probe = |p: &Path| {
+        fs::symlink_metadata(p)
+            .ok()
+            .filter(|m| m.file_type().is_dir())
+            .map(|m| (m.dev(), m.mtime()))
+    };
+    if network {
+        let owned = path.to_path_buf();
+        run_with_timeout(timeout, move || probe(&owned)).flatten()
+    } else {
+        probe(path)
     }
-    let is_net = NETWORK_FS.contains(&best_fs.as_str());
-    (best_fs, is_net)
+}
+
+/// Most names read from one location's parent folder while expanding a glob.
+const MAX_GLOB_NAMES: usize = 4096;
+
+/// Names in `dir` for glob expansion, with the same mount rules as roots.
+fn list_dir_names(dir: &Path, table: &MountTable, net_ok: bool, timeout: Duration) -> Vec<String> {
+    let read = |d: &Path| -> Vec<String> {
+        let Ok(rd) = fs::read_dir(d) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .take(MAX_GLOB_NAMES)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    };
+    match root_verdict(dir, table, net_ok).0 {
+        RootVerdict::Local => read(dir),
+        RootVerdict::Network => {
+            let owned = dir.to_path_buf();
+            run_with_timeout(timeout, move || read(&owned)).unwrap_or_default()
+        }
+        RootVerdict::NetworkNotEnabled | RootVerdict::Pseudo => Vec::new(),
+    }
+}
+
+/// `MemTotal` from `/proc/meminfo` in KiB.
+pub fn read_mem_total_kb() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_total_kb(&text)
+}
+
+fn parse_mem_total_kb(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|&kb| kb > 0)
+}
+
+/// Kernel memory one inotify watch costs (watch + fsnotify mark + the inode it pins).
+const WATCH_KERNEL_BYTES: u64 = 2048;
+
+/// How many inotify watches the indexer may hold: the configured maximum, at most half of the
+/// per-user kernel limit (editors, file managers and browsers share it), and at most ~1 % of
+/// RAM in kernel memory (4 GB -> ~20k watches, 16 GB -> ~80k, 64 GB -> ~320k).
+pub fn watch_budget_for(cfg_max: usize, kernel_max: usize, mem_total_kb: Option<u64>) -> usize {
+    let share = kernel_max / 2;
+    let ram_cap = mem_total_kb
+        .map(|kb| (kb.saturating_mul(1024) / 100 / WATCH_KERNEL_BYTES) as usize)
+        .unwrap_or(usize::MAX);
+    cfg_max.min(share).min(ram_cap)
+}
+
+const MIB: usize = 1 << 20;
+
+/// Index byte budget: an explicit `memory_budget_mb`, else 1/32 of RAM (48-192 MiB) with the
+/// memory cap on, or 1/8 of RAM (128 MiB - 1 GiB) without it.
+pub fn index_budget_for(cap_on: bool, override_mb: Option<u64>, mem_total_kb: Option<u64>) -> usize {
+    if let Some(mb) = override_mb {
+        return (mb.clamp(16, 1 << 20) as usize).saturating_mul(MIB);
+    }
+    let (div, lo, hi, unknown) = if cap_on {
+        (32, 48 * MIB, 192 * MIB, 96 * MIB)
+    } else {
+        (8, 128 * MIB, 1024 * MIB, 512 * MIB)
+    };
+    match mem_total_kb {
+        Some(kb) => ((kb as usize).saturating_mul(1024) / div).clamp(lo, hi),
+        None => unknown,
+    }
 }
 
 /// Shell-style glob matcher supporting `*`, `?`, and `[...]` character classes (e.g. `[0-9]`).
@@ -864,9 +1038,13 @@ pub struct Excluder {
     exact_files: HashSet<String>,
     file_globs: Vec<String>,
     abs_paths: Vec<String>,
+    home_rel_paths: Vec<String>,
     root_rel_paths: Vec<String>,
     own_dirs: Vec<String>,
     index_hidden: bool,
+    /// Network and pseudo mount points: resolving their name already enters the foreign
+    /// filesystem, so crawls skip them before any `lstat()`.
+    blocked_mounts: HashSet<PathBuf>,
 }
 
 fn has_glob_meta(s: &str) -> bool {
@@ -896,12 +1074,17 @@ impl Excluder {
             }
         }
         let mut abs_paths = Vec::new();
+        let mut home_rel_paths = Vec::new();
         let mut root_rel_paths = Vec::new();
         for p in &cfg.exclude_paths {
             if let Some(rel) = p.strip_prefix("{root}/") {
                 root_rel_paths.push(rel.trim_end_matches('/').to_string());
             } else if let Some(rest) = p.strip_prefix("~/") {
-                abs_paths.push(format!("{home_str}/{}", rest.trim_end_matches('/')));
+                let rel = rest.trim_end_matches('/');
+                abs_paths.push(format!("{home_str}/{rel}"));
+                if !rel.is_empty() {
+                    home_rel_paths.push(rel.to_string());
+                }
             } else if p == "~" {
                 abs_paths.push(home_str.trim_end_matches('/').to_string());
             } else {
@@ -925,10 +1108,24 @@ impl Excluder {
             exact_files,
             file_globs,
             abs_paths,
+            home_rel_paths,
             root_rel_paths,
             own_dirs,
             index_hidden: cfg.index_hidden,
+            blocked_mounts: MountTable::load().blocked_mountpoints(),
         }
+    }
+
+    /// `true` when `path` is the mount point of a network or pseudo filesystem.
+    #[inline]
+    pub fn is_blocked_mount(&self, path: &Path) -> bool {
+        !self.blocked_mounts.is_empty() && self.blocked_mounts.contains(path)
+    }
+
+    #[cfg(test)]
+    pub fn with_blocked_mounts(mut self, mounts: HashSet<PathBuf>) -> Self {
+        self.blocked_mounts = mounts;
+        self
     }
 
     pub fn skip_name(&self, name: &str, is_dir: bool) -> bool {
@@ -984,6 +1181,22 @@ impl Excluder {
                         return true;
                     }
                 }
+            }
+            // Match `$HOME`-relative secret subpaths inside any `/home/` backup subtree
+            // (e.g. removable drive snapshot `<mount>/.../home/.config/nfua/actioncenter/...`).
+            let mut search = norm;
+            while let Some(idx) = search.find("/home/") {
+                let after = &search[idx + "/home/".len()..];
+                for hp in &self.home_rel_paths {
+                    if has_glob_meta(hp) {
+                        if path_glob_match(hp, after) {
+                            return true;
+                        }
+                    } else if after == hp || after.starts_with(&format!("{hp}/")) {
+                        return true;
+                    }
+                }
+                search = after;
             }
         }
         false
@@ -1081,6 +1294,7 @@ pub fn is_secret_name(name: &str) -> bool {
             | "known_hosts"
             | "wallet.dat"
             | ".env"
+            | ".envrc"
             | ".netrc"
             | ".pgpass"
             | ".git-credentials"
@@ -1124,6 +1338,8 @@ pub fn is_secret_name(name: &str) -> bool {
             | "shadow"
             | "gshadow"
     ) || low.starts_with(".env.")
+        || low.starts_with(".envrc.")
+        || low.ends_with(".env")
         || low.starts_with("client_secret")
         || low.starts_with("service_account")
         || low.starts_with("service-account")
@@ -1231,6 +1447,10 @@ pub fn scrub_content(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         let low = line.to_lowercase();
+        let assign_words = line
+            .find(['=', ':'])
+            .map(|pos| split_words(&line[..pos]))
+            .unwrap_or_default();
         let has_secret_assign = (low.contains("password")
             || low.contains("passwd")
             || low.contains("passphrase")
@@ -1240,11 +1460,20 @@ pub fn scrub_content(text: &str) -> Option<String> {
             || low.contains("client_secret")
             || low.contains("private_key")
             || low.contains("access_key")
+            || low.contains("db_pass")
+            || low.contains("mysql_pwd")
             || low.contains("secret")
             || low.contains("token")
             || low.contains("authorization")
             || low.contains("bearer")
-            || low.contains("пароль"))
+            || low.contains("пароль")
+            || assign_words.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "pass" | "pwd" | "passwd" | "password" | "passphrase" | "secret" | "token"
+                        | "apikey" | "credential" | "credentials" | "creds"
+                )
+            }))
             && (line.contains('=') || line.contains(':'));
 
         if has_secret_assign {
@@ -1331,6 +1560,9 @@ mod tests {
         assert!(is_secret_name("server.pem"));
         assert!(is_secret_name("мої_паролі.txt"));
         assert!(is_secret_name("recovery_codes.txt"));
+        assert!(is_secret_name(".envrc"));
+        assert!(is_secret_name("prod.env"));
+        assert!(is_secret_name(".env.production"));
         assert!(!is_secret_name("notes.txt"));
     }
 
@@ -1338,11 +1570,13 @@ mod tests {
     fn test_secret_scrubbing_and_lastgood() {
         assert!(scrub_content("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n").is_none());
         let scrubbed = scrub_content(
-            "Normal text\npassword = supersecret123\nghp_1234567890abcdef1234567890abcdef1234\n",
+            "Normal text\npassword = supersecret123\nDB_PASS=dbsecret99\nMYSQL_PWD=mysqlsecret88\nghp_1234567890abcdef1234567890abcdef1234\n",
         )
         .expect("normal doc");
         assert!(scrubbed.contains("Normal text"));
         assert!(!scrubbed.contains("supersecret123"));
+        assert!(!scrubbed.contains("dbsecret99"));
+        assert!(!scrubbed.contains("mysqlsecret88"));
         assert!(!scrubbed.contains("ghp_1234567890"));
 
         // Corrupt config.json falls back to .lastgood
@@ -1367,5 +1601,153 @@ mod tests {
         assert_eq!(c2.per_group, 9);
         assert!(c2.exclude_names.iter().any(|n| n == "custom_skip"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_backup_dir_and_home_subtree_secret_exclusions() {
+        let cfg = SearchConfig::default();
+        let spaths = SearchPaths::resolve();
+        let ex = Excluder::from_config(&cfg, &spaths);
+        assert!(ex.skip_name("NFUA Backup", true));
+        let home = paths::home_dir().to_string_lossy().into_owned();
+        assert!(ex.skip_path(&format!("{home}/.config/nfua/actioncenter/home-assistant.json"), &home));
+        assert!(ex.skip_path(&format!("{home}/.local/share/nfua/eventviewer/events.db"), &home));
+        // Inside an external drive backup snapshot under `/home/...`
+        let usb = "/run/media/user/USB";
+        assert!(ex.skip_path(
+            "/run/media/user/USB/snap-2026/home/.config/nfua/actioncenter/home-assistant.json",
+            usb
+        ));
+        assert!(ex.skip_path(
+            "/run/media/user/USB/snap-2026/home/.config/nfua/taskbar/calendars.json",
+            usb
+        ));
+        assert!(ex.skip_path(
+            "/run/media/user/USB/snap-2026/home/.local/share/nfua/eventviewer/cache.db",
+            usb
+        ));
+        assert!(!ex.skip_path("/run/media/user/USB/snap-2026/home/Documents/report.txt", usb));
+    }
+
+    #[test]
+    fn test_root_selection_rejects_pseudo_and_gates_network_roots() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-roots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["local", "share", "fakeproc", "media/USB", "media/NAS"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("share"), dir.join("link_to_share")).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        // Synthetic mount table: `share` and `media/NAS` are network, `fakeproc` is procfs.
+        let table = MountTable::parse(&format!(
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n\
+             2 1 0:40 / {d}/share rw - cifs //h/s rw\n\
+             3 1 0:41 / {d}/fakeproc rw - proc proc rw\n\
+             4 1 0:42 / {d}/media/NAS rw - nfs4 h:/x rw\n"
+        ));
+        let mut cfg = SearchConfig {
+            locations: vec![
+                format!("{d}/local"),
+                format!("{d}/share"),
+                format!("{d}/link_to_share"),
+                format!("{d}/fakeproc"),
+                "/proc".into(),
+                "/sys/kernel".into(),
+                "/run".into(),
+                format!("{d}/media/*"),
+                format!("{d}/missing"),
+            ],
+            ..SearchConfig::default()
+        };
+        assert!(!cfg.network_roots_enabled());
+        let sel = cfg.resolve_roots_with(&table);
+        let roots: Vec<String> = sel.roots.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+        assert_eq!(roots, vec![format!("{d}/local"), format!("{d}/media/USB")]);
+        assert!(sel.roots.iter().all(|r| !r.network));
+        let skipped = |p: &str| sel.skipped.iter().find(|(s, _)| s == p).map(|(_, why)| *why);
+        assert_eq!(skipped(&format!("{d}/share")), Some("network location (network.index is off)"));
+        assert_eq!(skipped(&format!("{d}/link_to_share")), Some("network location (network.index is off)"));
+        assert_eq!(skipped(&format!("{d}/media/NAS")), Some("network location (network.index is off)"));
+        assert_eq!(skipped(&format!("{d}/fakeproc")), Some("system filesystem"));
+        assert_eq!(skipped("/proc"), Some("system filesystem"));
+        assert_eq!(skipped("/sys/kernel"), Some("system filesystem"));
+        assert_eq!(skipped("/run"), Some("system filesystem"));
+        assert_eq!(skipped(&format!("{d}/missing")), None);
+
+        // Opt in: the share becomes a network root (probed on a helper thread); the symlink
+        // to it stays out because a root itself must not be a symlink.
+        cfg.apply_json(&json!({"network": {"index": true, "probe_timeout_ms": 2000}}));
+        assert!(cfg.network_roots_enabled());
+        let sel = cfg.resolve_roots_with(&table);
+        let share = sel.roots.iter().find(|r| r.path == dir.join("share")).expect("share root");
+        assert!(share.network);
+        assert_eq!(share.fstype, "cifs");
+        assert!(sel.roots.iter().any(|r| r.path == dir.join("media/NAS") && r.network));
+        assert!(!sel.roots.iter().any(|r| r.path == dir.join("link_to_share")));
+        assert!(!sel.roots.iter().any(|r| r.path == dir.join("fakeproc")));
+
+        // An older config that asked for network content counts as the opt-in.
+        let legacy = SearchConfig {
+            content_network: true,
+            ..SearchConfig::default()
+        };
+        assert!(legacy.network_roots_enabled());
+        let mut explicit_off = legacy.clone();
+        explicit_off.apply_json(&json!({"network": {"index": false}}));
+        assert!(!explicit_off.network_roots_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_watch_and_index_budgets_scale_with_ram() {
+        assert_eq!(parse_mem_total_kb("MemTotal:        3906250 kB\nMemFree: 1 kB\n"), Some(3_906_250));
+        assert_eq!(parse_mem_total_kb("nothing here"), None);
+
+        // 4 GB laptop: ~19.5k watches, far below the old min(300k, 80 % of the kernel limit).
+        let small = watch_budget_for(300_000, 524_288, Some(3_906_250));
+        assert!((15_000..=20_000).contains(&small), "small={small}");
+        // 64 GB desktop: the per-user share (half of the kernel limit) is the cap.
+        assert_eq!(watch_budget_for(300_000, 560_121, Some(65_764_128)), 280_060);
+        // Low kernel limit always leaves half for other programs.
+        assert_eq!(watch_budget_for(300_000, 8192, Some(65_764_128)), 4096);
+        // Explicit smaller setting wins; unknown RAM falls back to the other caps.
+        assert_eq!(watch_budget_for(1000, 524_288, None), 1000);
+
+        assert_eq!(index_budget_for(true, None, Some(3_906_250)), 3_906_250 * 1024 / 32);
+        assert_eq!(index_budget_for(true, None, Some(65_764_128)), 192 * MIB);
+        assert_eq!(index_budget_for(true, None, Some(512_000)), 48 * MIB);
+        assert_eq!(index_budget_for(false, None, Some(65_764_128)), 1024 * MIB);
+        assert_eq!(index_budget_for(false, None, Some(3_906_250)), 3_906_250 * 1024 / 8);
+        assert_eq!(index_budget_for(false, None, None), 512 * MIB);
+        assert_eq!(index_budget_for(false, Some(64), Some(65_764_128)), 64 * MIB);
+        assert_eq!(index_budget_for(true, Some(1), None), 16 * MIB);
+
+        let mut cfg = SearchConfig::default();
+        cfg.apply_json(&json!({"memory_budget_mb": 80}));
+        assert_eq!(cfg.index_byte_budget(), 80 * MIB);
+    }
+
+    #[test]
+    fn test_pause_policy_defaults_and_json_parsing() {
+        let def = SearchConfig::default();
+        assert!(def.pause_fullscreen);
+        assert_eq!(def.pause_cpu_percent, 50);
+
+        let mut cfg = SearchConfig::default();
+        cfg.apply_json(&serde_json::json!({
+            "pause": {
+                "fullscreen": false,
+                "cpu_percent": 75
+            }
+        }));
+        assert!(!cfg.pause_fullscreen);
+        assert_eq!(cfg.pause_cpu_percent, 75);
+
+        // Values above 100 clamp cleanly to 100; 0 disables CPU threshold pause.
+        cfg.apply_json(&serde_json::json!({"pause": {"cpu_percent": 250}}));
+        assert_eq!(cfg.pause_cpu_percent, 100);
+        cfg.apply_json(&serde_json::json!({"pause": {"cpu_percent": 0}}));
+        assert_eq!(cfg.pause_cpu_percent, 0);
     }
 }

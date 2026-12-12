@@ -161,10 +161,10 @@ fn read_back(conn: &RustConnection, pm: Pixmap, w: u32, h: u32, dst: &mut [u8]) 
 /// Copy one `GetImage` band (32 bits per pixel, unpadded 4K rows) into `dst`. The X server does not
 /// keep the alpha byte of a depth-24 drawable: every desktop pixel is opaque, so it becomes 255.
 fn copy_band(src: &[u8], dst: &mut [u8], row_bytes: usize) -> bool {
-    if src.len() != dst.len() || row_bytes == 0 || dst.len() % row_bytes != 0 {
+    if src.len() != dst.len() || row_bytes == 0 || !dst.len().is_multiple_of(row_bytes) {
         return false;
     }
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
         d[..3].copy_from_slice(&s[..3]);
         d[3] = 255;
     }

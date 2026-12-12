@@ -1,6 +1,6 @@
 //! Safety gates and test-harness write fence mirroring `nfua_backup.safety`.
 //!
-//! - Agent sessions (`CLAUDE*`, `ANTIGRAVITY_*`, `AGY_*`, `NFUA_AUTOMATION`, or
+//! - Agent sessions (agent-session env prefixes, see `agent_gate`; `NFUA_AUTOMATION`, or
 //!   `$NFUA_BACKUP_READONLY`) are strictly read-only: backup, restore, delete,
 //!   schedule, target, and cancel are refused; listing, `--plan`, and `--status` work.
 //! - Inside a test harness (`NFUA_HIDDEN_DISPLAY`, `NFUA_HARNESS`,
@@ -14,8 +14,6 @@ use std::path::{Component, Path, PathBuf};
 use nfua_common_rs::paths;
 
 pub const GATE_TEXT: &str = "Started from an automation session (agent-session variables): Backup and Restore only shows and plans here. To back up, restore or change the schedule, open it yourself.";
-
-const DEFAULT_AGENT_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY_", "AGY_"];
 
 /// True when running inside a test harness environment.
 pub fn in_harness() -> bool {
@@ -34,9 +32,7 @@ pub fn in_agent_session() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| {
-        !v.is_empty() && DEFAULT_AGENT_PREFIXES.iter().any(|p| k.starts_with(p))
-    })
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 /// Returns `None` when mutations are allowed, or `Some(reason)` when refused.

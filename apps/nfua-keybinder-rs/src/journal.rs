@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 pub fn path() -> PathBuf {
@@ -30,8 +32,21 @@ pub fn entries() -> Vec<Value> {
 }
 
 pub fn add(mut entry: Map<String, Value>) -> Result<Value, String> {
-    let es = entries();
-    let max_id = es
+    fs::create_dir_all(store::folder()).map_err(|e| e.to_string())?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(path())
+        .map_err(|e| e.to_string())?;
+    // One writer at a time: the next id is read and the line appended under the same lock, so
+    // two programs writing at once never hand out the same id. The lock goes with the file.
+    // SAFETY: `f` is an open file descriptor for the whole call.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let max_id = entries()
         .iter()
         .filter_map(|e| e.get("id").and_then(Value::as_u64))
         .max()
@@ -41,15 +56,10 @@ pub fn add(mut entry: Map<String, Value>) -> Result<Value, String> {
         entry.insert("time".into(), Value::from(store::now_iso()));
     }
     let val = Value::Object(entry);
-    fs::create_dir_all(store::folder()).map_err(|e| e.to_string())?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path())
-        .map_err(|e| e.to_string())?;
-    let line = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-    writeln!(f, "{line}").map_err(|e| e.to_string())?;
-    f.flush().map_err(|e| e.to_string())?;
+    let mut line = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+    line.push('\n');
+    // A single write with O_APPEND: the line lands whole at the end, never interleaved.
+    f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     Ok(val)
 }
@@ -77,8 +87,7 @@ pub fn last_undoable() -> Option<Value> {
     let es = entries();
     effective(&es)
         .into_iter()
-        .filter(|e| e.get("partial_undo_of").is_none())
-        .last()
+        .rfind(|e| e.get("partial_undo_of").is_none())
 }
 
 pub fn changed_keys() -> Vec<String> {

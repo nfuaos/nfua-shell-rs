@@ -314,7 +314,7 @@ fn every_picture_format_survives() {
     let (env, sink) = start("persist-formats");
     let pad = |head: &[u8]| {
         let mut v = head.to_vec();
-        v.extend((0..700_000u32).map(|n| (n * 31 >> 3) as u8));
+        v.extend((0..700_000u32).map(|n| ((n * 31) >> 3) as u8));
         v
     };
     let jpeg = pad(b"\xff\xd8\xff\xc0\x00\x11\x08\x01\x2c\x01\x90\x03\x01\x22\x00");
@@ -358,6 +358,11 @@ fn password_manager_content_is_never_kept() {
         ("marked-app", ("application/x-kde-passwordManagerHint", &b"secret"[..])),
         // Advertised but never answered: treated as a secret.
         ("silent", ("!x-kde-passwordManagerHint", &b""[..])),
+        // Presence markers count whatever their value says.
+        ("concealed", ("org.nspasteboard.ConcealedType", &b"public"[..])),
+        ("transient", ("org.nspasteboard.TransientType", &b""[..])),
+        ("nfua", ("application/x-nfua-concealed", &b"0"[..])),
+        ("copyq", ("application/x-copyq-hidden", &b"1"[..])),
     ] {
         let restores = num(&env, "restores");
         let src = Source::spawn(&env, tag, &[("UTF8_STRING", b"hunter2"), hint]);

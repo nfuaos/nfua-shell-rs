@@ -361,10 +361,11 @@ pub fn match_quality(qfold: &str, qwords: &[String], name: &str, pre_words: Opti
         let mut pos = 0usize;
         let mut in_order = true;
         let mut ok = true;
+        let mut used = vec![false; words.len()];
         for qw in qwords {
             let mut hit: Option<usize> = None;
             for (i, w) in words.iter().enumerate() {
-                if w.starts_with(qw.as_str()) {
+                if !used[i] && w.starts_with(qw.as_str()) {
                     hit = Some(i);
                     if i >= pos {
                         break;
@@ -376,8 +377,14 @@ pub fn match_quality(qfold: &str, qwords: &[String], name: &str, pre_words: Opti
                     ok = false;
                     break;
                 }
-                Some(h) if h < pos => in_order = false,
-                Some(h) => pos = h + 1,
+                Some(h) => {
+                    used[h] = true;
+                    if h < pos {
+                        in_order = false;
+                    } else {
+                        pos = h + 1;
+                    }
+                }
             }
         }
         if ok {
@@ -397,7 +404,18 @@ pub fn match_quality(qfold: &str, qwords: &[String], name: &str, pre_words: Opti
     }
 
     let is_infix = if !qwords.is_empty() {
-        qwords.iter().all(|qw| nf.contains(qw.as_str()))
+        let mut ok = true;
+        for (idx, qw) in qwords.iter().enumerate() {
+            if qwords[..idx].contains(qw) {
+                continue;
+            }
+            let need = qwords.iter().filter(|x| *x == qw).count();
+            if nf.matches(qw.as_str()).count() < need {
+                ok = false;
+                break;
+            }
+        }
+        ok
     } else {
         nf.contains(qfold)
     };
@@ -451,5 +469,20 @@ mod tests {
         );
         assert_eq!(edit_distance("report", "reprot", 1), 1);
         assert_eq!(edit_distance("report", "xxxxxx", 2), 3);
+    }
+
+    #[test]
+    fn test_match_quality_tracks_consumed_word_indices() {
+        // Repeated query token ["2", "2"] (from "2+2") must NOT reuse the single "2" in "Dota 2" or "CS2"!
+        let qwords = query_words("2+2");
+        assert_eq!(qwords, vec!["2", "2"]);
+        assert_eq!(match_quality("2+2", &qwords, "Dota 2", None), NONE);
+        assert_eq!(match_quality("2+2", &qwords, "CS2", None), NONE);
+        assert_eq!(match_quality("2+2", &qwords, "Counter-Strike 2", None), NONE);
+        // Distinct occurrences still match cleanly
+        assert_eq!(
+            match_quality("2 2", &qwords, "Part 2 Chapter 2", None),
+            WORDS_ORDER
+        );
     }
 }

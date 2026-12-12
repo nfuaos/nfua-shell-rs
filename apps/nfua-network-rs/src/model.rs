@@ -1,7 +1,7 @@
 //! NetworkManager state snapshot model (`model.py` 1:1 parity).
 
 use crate::consts as K;
-use crate::linkinfo::{self, LinkStats};
+use crate::linkinfo::{self, LinkStats, UsbTetherInfo, UsbTetherKind};
 use crate::nm::{
     self, val_bool, val_bytes_vec, val_dict_str, val_dict_vec, val_i32, val_i64, val_path,
     val_path_vec, val_str, val_str_vec, val_u32, val_u32_vec, val_u8_vec, NmClient, RawProfile,
@@ -135,6 +135,8 @@ pub struct Device {
     pub dhcp6: HashMap<String, String>,
     pub stats: LinkStats,
     pub age: Option<f64>,
+    #[serde(default)]
+    pub usb_tether: Option<UsbTetherInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -190,6 +192,8 @@ pub struct NetworkSnapshot {
     pub actives: Vec<ActiveConn>,
     pub checkpoints: Vec<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub usb_iphone_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,7 +273,7 @@ pub fn speed_text(mbps: u32) -> String {
     if mbps == 0 {
         return String::new();
     }
-    if mbps >= 1000 && mbps % 1000 == 0 {
+    if mbps >= 1000 && mbps.is_multiple_of(1000) {
         return format!("{} Gbps", mbps / 1000);
     }
     if mbps >= 1000 {
@@ -310,7 +314,7 @@ pub fn format_num(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &c) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c as char);
@@ -557,7 +561,7 @@ fn summarize_profile(path: &str, raw: &RawProfile) -> ProfileSummary {
     let mut server = String::new();
     let mut full_tunnel = false;
     let mut dns_leak = false;
-    let mut allow_lan = true;
+    let mut allow_lan = false;
 
     if prof_type == "wireguard" {
         vpn_kind = Some("wireguard".to_string());
@@ -610,18 +614,32 @@ fn summarize_profile(path: &str, raw: &RawProfile) -> ProfileSummary {
     }
 
     if prof_type == "vpn" || prof_type == "wireguard" {
-        let prio = raw
-            .get("ipv4")
-            .and_then(|m| m.get("dns-priority"))
-            .and_then(val_i32)
-            .unwrap_or(0);
-        dns_leak = prio < 0;
-        allow_lan = !raw
-            .get("ipv4")
-            .and_then(|m| m.get("never-default"))
-            .and_then(val_bool)
-            .unwrap_or(false)
-            || true;
+        let has_dns_leak = |fam: &str| -> bool {
+            let Some(sec) = raw.get(fam) else {
+                return false;
+            };
+            let prio = sec.get("dns-priority").and_then(val_i32).unwrap_or(0);
+            let searches = sec.get("dns-search").map(val_str_vec).unwrap_or_default();
+            prio < 0 && searches.iter().any(|s| s == "~.")
+        };
+        let ipv6_method = raw
+            .get("ipv6")
+            .and_then(|m| m.get("method"))
+            .and_then(val_str)
+            .unwrap_or_else(|| "auto".to_string());
+        let ipv6_active = !matches!(ipv6_method.as_str(), "disabled" | "ignore");
+        dns_leak = has_dns_leak("ipv4") && (!ipv6_active || has_dns_leak("ipv6"));
+
+        let user_allow_lan = raw
+            .get("user")
+            .and_then(|u| u.get("data"))
+            .map(val_dict_str)
+            .and_then(|d| d.get("nfua.allow-lan").cloned());
+        allow_lan = match user_allow_lan.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => false,
+        };
     }
 
     let needs_secret = raw.contains_key("802-1x")
@@ -739,6 +757,59 @@ fn group_wifi_networks(
 }
 
 /// Read a full `NetworkSnapshot` (honoring `$NFUA_NETWORK_FIXTURE` JSON for hermetic GUI/CLI tests).
+/// True if `iface` is a real VPN tunnel interface (`tun+`, `wg+`, `tap+`, `ppp+`, etc.)
+/// rather than a physical Ethernet / Wi-Fi / loopback adapter (`enp5s0`, `wlan0`, `eth0`, ...).
+pub fn is_valid_tunnel_iface(iface: &str) -> bool {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() || trimmed.len() > 15 {
+        return false;
+    }
+    let base = trimmed.strip_suffix('+').unwrap_or(trimmed);
+    if base.is_empty() {
+        return false;
+    }
+    let bytes = base.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    const TUNNEL_PREFIXES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "ppp",
+        "ipsec",
+        "xfrm",
+        "utun",
+        "tailscale",
+        "nordlynx",
+        "mullvad",
+        "proton",
+    ];
+    let low = base.to_ascii_lowercase();
+    TUNNEL_PREFIXES.iter().any(|&pfx| {
+        if let Some(rest) = low.strip_prefix(pfx) {
+            rest.is_empty()
+                || matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'_')
+        } else {
+            false
+        }
+    })
+}
+
+fn is_tunnel_device(dev: &Device) -> bool {
+    let iface = if dev.ip_iface.is_empty() {
+        dev.iface.as_str()
+    } else {
+        dev.ip_iface.as_str()
+    };
+    !matches!(dev.kind.as_str(), "ethernet" | "wifi" | "loopback" | "bridge")
+        && is_valid_tunnel_iface(iface)
+}
+
 pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
     if let Ok(fixture) = env::var("NFUA_NETWORK_FIXTURE") {
         if !fixture.is_empty() {
@@ -966,13 +1037,21 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 && ac_path.is_none();
             let primary = snap.primary.is_some() && snap.primary == ac_path;
 
+            let driver = d.get("Driver").and_then(val_str).unwrap_or_default();
+            let usb_tether = if kind == "ethernet" {
+                linkinfo::detect_usb_tether(&iface)
+                    .or_else(|| linkinfo::detect_usb_tether_from_driver(&driver))
+            } else {
+                None
+            };
+
             snap.devices.push(Device {
                 path: dpath,
                 iface: iface.clone(),
                 ip_iface,
                 kind,
                 dev_type,
-                driver: d.get("Driver").and_then(val_str).unwrap_or_default(),
+                driver,
                 hw: d.get("HwAddress").and_then(val_str).unwrap_or_default(),
                 perm_hw,
                 state,
@@ -1013,6 +1092,7 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 dhcp6,
                 stats,
                 age,
+                usb_tether,
             });
         }
     }
@@ -1039,11 +1119,11 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 if let Some(dev) = snap
                     .devices
                     .iter()
-                    .find(|d| d.active.as_deref() == Some(a.path.as_str()))
+                    .find(|d| d.active.as_deref() == Some(a.path.as_str()) && is_tunnel_device(d))
                     .or_else(|| {
                         snap.devices
                             .iter()
-                            .find(|d| a.devices.iter().any(|dp| dp == &d.path))
+                            .find(|d| a.devices.iter().any(|dp| dp == &d.path) && is_tunnel_device(d))
                     })
                 {
                     p.device_iface = if dev.ip_iface.is_empty() {
@@ -1085,10 +1165,12 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
             .then_with(|| a.iface.cmp(&b.iface))
     });
 
+    snap.usb_iphone_present = linkinfo::detect_unpaired_usb_iphone();
+
     snap
 }
 
-pub fn visible_devices<'a>(snap: &'a NetworkSnapshot, show_hidden: bool) -> Vec<&'a Device> {
+pub fn visible_devices(snap: &NetworkSnapshot, show_hidden: bool) -> Vec<&Device> {
     snap.devices
         .iter()
         .filter(|d| show_hidden || (!K::is_hidden_kind(&d.kind) && d.real))
@@ -1318,7 +1400,44 @@ pub fn ip_connectivity_text(dev: &Device, fam: u8) -> &'static str {
     }
 }
 
+pub fn usb_tether_devices(snap: &NetworkSnapshot) -> Vec<&Device> {
+    let mut devs: Vec<&Device> = snap
+        .devices
+        .iter()
+        .filter(|d| d.usb_tether.is_some())
+        .collect();
+    devs.sort_by(|a, b| {
+        let a_on = a.state == K::ACTIVATED;
+        let b_on = b.state == K::ACTIVATED;
+        let a_ip = a
+            .usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == UsbTetherKind::IPhone);
+        let b_ip = b
+            .usb_tether
+            .as_ref()
+            .is_some_and(|u| u.kind == UsbTetherKind::IPhone);
+        b_on.cmp(&a_on)
+            .then_with(|| b_ip.cmp(&a_ip))
+            .then_with(|| a.iface.cmp(&b.iface))
+    });
+    devs
+}
+
+pub fn display_conn_name(d: &Device) -> String {
+    if let Some(ref ut) = d.usb_tether {
+        return ut.display_title().to_string();
+    }
+    if !d.connection_id.is_empty() {
+        return d.connection_id.clone();
+    }
+    d.iface.clone()
+}
+
 pub fn tile_name(snap: &NetworkSnapshot, d: &Device) -> String {
+    if let Some(ref ut) = d.usb_tether {
+        return ut.display_title().to_string();
+    }
     if !d.connection_id.is_empty() {
         return d.connection_id.clone();
     }
@@ -1663,5 +1782,72 @@ mod tests {
         assert_eq!(security_of(0, K::SEC_KEY_MGMT_PSK, 0), "wpa-psk");
         assert_eq!(security_of(0, 0, K::SEC_KEY_MGMT_SAE), "sae");
         assert_eq!(security_of(0, 0, K::SEC_KEY_MGMT_8021X), "wpa-eap");
+    }
+
+    #[test]
+    fn test_tunnel_iface_allowlist_rejects_physical_adapters() {
+        assert!(is_valid_tunnel_iface("tun+"));
+        assert!(is_valid_tunnel_iface("tun0"));
+        assert!(is_valid_tunnel_iface("wg+"));
+        assert!(is_valid_tunnel_iface("wg-office"));
+        assert!(is_valid_tunnel_iface("tap0"));
+        assert!(is_valid_tunnel_iface("ppp0"));
+        assert!(!is_valid_tunnel_iface("enp5s0"));
+        assert!(!is_valid_tunnel_iface("wlan0"));
+        assert!(!is_valid_tunnel_iface("eth0"));
+        assert!(!is_valid_tunnel_iface("lo"));
+        assert!(!is_valid_tunnel_iface("+"));
+        assert!(!is_valid_tunnel_iface("tun0;id"));
+        assert!(!is_valid_tunnel_iface("tunnel_eth0"));
+
+        assert!(!is_tunnel_device(&eth("enp5s0", K::ACTIVATED, "Wired")));
+        let wg_dev = Device {
+            iface: "wg0".into(),
+            ip_iface: "wg0".into(),
+            kind: "wireguard".into(),
+            ..Default::default()
+        };
+        assert!(is_tunnel_device(&wg_dev));
+    }
+
+    #[test]
+    fn test_vpn_allow_lan_safe_by_default_and_dns_leak_checks_v4_v6_and_search() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value};
+
+        let mut raw: RawProfile = HashMap::new();
+        let mut conn = HashMap::new();
+        conn.insert("id".into(), OwnedValue::try_from(Value::from("Work VPN")).unwrap());
+        conn.insert("uuid".into(), OwnedValue::try_from(Value::from("vpn-uuid-1")).unwrap());
+        conn.insert("type".into(), OwnedValue::try_from(Value::from("wireguard")).unwrap());
+        raw.insert("connection".into(), conn);
+
+        // Safe-by-default: no user.data["nfua.allow-lan"] => allow_lan == false, dns_leak == false.
+        let s0 = summarize_profile("/p/vpn", &raw);
+        assert!(!s0.allow_lan, "allow_lan must default to false");
+        assert!(!s0.dns_leak, "dns_leak must default to false");
+
+        // Explicit user.data["nfua.allow-lan"] = "1" => true, "0" => false.
+        crate::actions::apply_vpn_allow_lan_raw(&mut raw, true);
+        assert!(summarize_profile("/p/vpn", &raw).allow_lan);
+        crate::actions::apply_vpn_allow_lan_raw(&mut raw, false);
+        assert!(!summarize_profile("/p/vpn", &raw).allow_lan);
+
+        // IPv4 dns-priority < 0 alone WITHOUT "~." search or IPv6 must NOT claim dns_leak == true.
+        let mut v4 = HashMap::new();
+        v4.insert("dns-priority".into(), OwnedValue::try_from(Value::from(-50i32)).unwrap());
+        raw.insert("ipv4".into(), v4);
+        assert!(!summarize_profile("/p/vpn", &raw).dns_leak);
+
+        // Full DNS leak protection via apply_vpn_dns_leak_raw sets both ipv4 & ipv6 + "~.".
+        crate::actions::apply_vpn_dns_leak_raw(&mut raw, true);
+        assert!(summarize_profile("/p/vpn", &raw).dns_leak);
+
+        // Disabling IPv6 still counts as protected when IPv4 has prio < 0 and "~.".
+        raw.remove("ipv6");
+        let mut v6_off = HashMap::new();
+        v6_off.insert("method".into(), OwnedValue::try_from(Value::from("disabled")).unwrap());
+        raw.insert("ipv6".into(), v6_off);
+        assert!(summarize_profile("/p/vpn", &raw).dns_leak);
     }
 }

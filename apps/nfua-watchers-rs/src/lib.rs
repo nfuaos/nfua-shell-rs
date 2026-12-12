@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
@@ -161,9 +162,104 @@ pub fn in_hidden_test() -> bool {
     env::var("NFUA_COMMON_HIDDEN").ok().as_deref() == Some("1")
 }
 
+// ---------------------------------------------------------------------------
+// Pool-free bus connections (zero idle wakeups from zbus' blocking pool)
+// ---------------------------------------------------------------------------
+//
+// zbus (async-io backend) connects `unix:` addresses through `blocking::unblock`. The first such
+// call starts a `blocking-N` pool thread, and with blocking 1.7 the last pool thread never exits:
+// it re-arms a 500 ms condvar `wait_timeout` forever, i.e. 2 wakeups/s in every idle daemon
+// for the whole session. Connecting the Unix socket ourselves (on the calling thread, once)
+// and handing the stream to `Builder::unix_stream` never touches that pool.
+
+/// The Unix socket a single D-Bus address points at (`unix:path=` / `unix:abstract=`), or
+/// `None` for any other transport (tcp, unixexec, dir, multi-address lists, garbage).
+pub fn unix_socket_of_address(addr: &str) -> Option<zbus::address::transport::UnixSocket> {
+    use zbus::address::transport::{Transport, UnixSocket};
+    let addr = addr.trim();
+    if addr.contains(';') {
+        return None;
+    }
+    let parsed: zbus::Address = addr.parse().ok()?;
+    match parsed.transport() {
+        Transport::Unix(u) => match u.path() {
+            p @ UnixSocket::File(_) => Some(p.clone()),
+            p @ UnixSocket::Abstract(_) => Some(p.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Connect a Unix stream to `addr` on the calling thread, or `None` if `addr` is not a plain
+/// `unix:path=` / `unix:abstract=` address (the caller then lets zbus resolve it).
+fn connect_unix_stream(addr: &str) -> Option<std::io::Result<std::os::unix::net::UnixStream>> {
+    use std::os::unix::net::UnixStream;
+    use zbus::address::transport::UnixSocket;
+    Some(match unix_socket_of_address(addr)? {
+        UnixSocket::File(p) => UnixStream::connect(p),
+        UnixSocket::Abstract(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .and_then(|a| UnixStream::connect_addr(&a))
+        }
+        _ => return None,
+    })
+}
+
+/// A bus connection builder for `addr` that never starts zbus' blocking pool for plain Unix
+/// addresses; other transports fall back to `Builder::address`.
+pub fn bus_builder_for_address(addr: &str) -> zbus::Result<ConnBuilder<'static>> {
+    match connect_unix_stream(addr) {
+        Some(Ok(stream)) => Ok(ConnBuilder::async_io_unix_stream(stream)),
+        Some(Err(e)) => Err(zbus::Error::InputOutput(std::sync::Arc::new(e))),
+        None => ConnBuilder::address(addr),
+    }
+}
+
+/// The session bus address the same way zbus resolves it (`DBUS_SESSION_BUS_ADDRESS`, else
+/// `$XDG_RUNTIME_DIR/bus`, else `/run/user/<uid>/bus`).
+pub fn session_bus_address() -> String {
+    if let Ok(a) = env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !a.trim().is_empty() {
+            return a;
+        }
+    }
+    let runtime = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        // SAFETY: `geteuid` has no preconditions.
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::geteuid() }));
+    format!("unix:path={runtime}/bus")
+}
+
+/// The system bus address (`DBUS_SYSTEM_BUS_ADDRESS`, else the well-known socket).
+pub fn system_bus_address() -> String {
+    env::var("DBUS_SYSTEM_BUS_ADDRESS")
+        .ok()
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| "unix:path=/var/run/dbus/system_bus_socket".into())
+}
+
+/// Pool-free replacement for `zbus::blocking::connection::Builder::session()`.
+pub fn session_bus_builder() -> zbus::Result<ConnBuilder<'static>> {
+    bus_builder_for_address(&session_bus_address())
+}
+
+/// Pool-free replacement for `zbus::blocking::Connection::session()`.
+pub fn session_bus() -> zbus::Result<Connection> {
+    session_bus_builder()?.build()
+}
+
+/// Pool-free replacement for `zbus::blocking::Connection::system()`.
+pub fn system_bus() -> zbus::Result<Connection> {
+    bus_builder_for_address(&system_bus_address())?.build()
+}
+
 /// Connect to an explicit D-Bus address (e.g. a private test bus).
 pub fn connect_address(addr: &str) -> Result<Connection, String> {
-    zbus::blocking::connection::Builder::address(addr)
+    bus_builder_for_address(addr)
         .map_err(|e| format!("invalid bus address: {e}"))?
         .build()
         .map_err(|e| format!("bus connect failed: {e}"))
@@ -171,7 +267,7 @@ pub fn connect_address(addr: &str) -> Result<Connection, String> {
 
 /// Connect to the session bus (honors `DBUS_SESSION_BUS_ADDRESS`).
 pub fn connect_session() -> Result<Connection, String> {
-    Connection::session().map_err(|e| format!("session bus unavailable: {e}"))
+    session_bus().map_err(|e| format!("session bus unavailable: {e}"))
 }
 
 /// Connect safely to the system bus (or a test stand-in address).
@@ -205,7 +301,7 @@ pub fn connect_system_safe(override_env: Option<&str>) -> Result<Connection, Str
                 .into(),
         );
     }
-    Connection::system().map_err(|e| format!("system bus unavailable: {e}"))
+    system_bus().map_err(|e| format!("system bus unavailable: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,42 +344,110 @@ pub fn name_owner_rule(name: &str) -> Option<zbus::MatchRule<'static>> {
 }
 
 /// Subscribe to every rule (synchronously, so no signal is missed after this returns) and
-/// merge the matching messages into one channel. Each rule gets a thread that blocks on the
-/// bus socket; the channel closes once every subscription ends (bus gone).
-/// Returns `None` if not a single rule could be subscribed.
+/// merge the matching messages into one channel. Every narrow `AddMatch` stays registered on
+/// the bus exactly as before (no unrelated signal ever wakes the daemon), but all of them are
+/// drained by ONE thread named `{label}-signals` that sleeps on the connection until any rule
+/// matches. A subscription that errors or ends is dropped; the channel closes once every
+/// subscription has ended (bus gone). Returns `None` if not a single rule could be subscribed.
 pub fn spawn_signal_fanin(
     conn: &Connection,
     rules: Vec<Option<zbus::MatchRule<'static>>>,
     label: &str,
 ) -> Option<mpsc::Receiver<zbus::Message>> {
+    let streams: Vec<zbus::MessageStream> = rules
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| zbus::blocking::MessageIterator::for_match_rule(rule, conn, None).ok())
+        .map(zbus::blocking::MessageIterator::into_inner)
+        .collect();
+    if streams.is_empty() {
+        return None;
+    }
     let (tx, rx) = mpsc::channel();
-    let mut any = false;
-    for rule in rules.into_iter().flatten() {
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None) else {
-            continue;
-        };
-        let tx = tx.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("{label}-signals"))
-            .spawn(move || {
-                for item in iter {
-                    let Ok(msg) = item else { break };
+    let spawned = thread::Builder::new()
+        .name(format!("{label}-signals"))
+        .spawn(move || {
+            zbus::block_on(async move {
+                let mut merged = MergedStreams::new(streams);
+                while let Some(msg) = merged.next_ok().await {
                     if tx.send(msg).is_err() {
                         break;
                     }
                 }
+                // Deregister the remaining match rules before the thread ends.
+                for s in merged.into_streams() {
+                    zbus::AsyncDrop::async_drop(s).await;
+                }
             });
-        any |= spawned.is_ok();
+        });
+    spawned.ok().map(|_| rx)
+}
+
+/// Round-robin merge of several streams of `Result<T, E>`, polled from one task. A stream that
+/// yields an error or ends is removed (like the old per-rule thread that broke out of its loop);
+/// the merged stream ends when no stream is left. The start index rotates so one busy rule can
+/// never starve the others.
+struct MergedStreams<S> {
+    streams: Vec<S>,
+    next_start: usize,
+}
+
+impl<S, T, E> MergedStreams<S>
+where
+    S: futures_lite::Stream<Item = Result<T, E>> + Unpin,
+{
+    fn new(streams: Vec<S>) -> Self {
+        Self { streams, next_start: 0 }
     }
-    any.then_some(rx)
+
+    fn poll_next_ok(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<T>> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        loop {
+            if self.streams.is_empty() {
+                return Poll::Ready(None);
+            }
+            let n = self.streams.len();
+            let start = self.next_start % n;
+            let mut removed = false;
+            for k in 0..n {
+                let i = (start + k) % n;
+                match Pin::new(&mut self.streams[i]).poll_next(cx) {
+                    Poll::Ready(Some(Ok(item))) => {
+                        self.next_start = i + 1;
+                        return Poll::Ready(Some(item));
+                    }
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+                        self.streams.remove(i);
+                        removed = true;
+                        break;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if !removed {
+                // Every remaining stream registered the waker; sleep until one is ready.
+                return Poll::Pending;
+            }
+        }
+    }
+
+    async fn next_ok(&mut self) -> Option<T> {
+        std::future::poll_fn(|cx| self.poll_next_ok(cx)).await
+    }
+
+    fn into_streams(self) -> Vec<S> {
+        self.streams
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Automation (CLAUDE* / NFUA_AUTOMATION) write gate for IPC peers
+// Automation (agent-session env / NFUA_AUTOMATION) write gate for IPC peers
 // ---------------------------------------------------------------------------
 
 /// True if a `NUL`-separated environment block marks an automation session
-/// (`CLAUDE*` or `NFUA_AUTOMATION` set non-empty) without `NFUA_ALLOW_AUTOMATION_WRITE=1`.
+/// (agent-session prefixes, see `agent_gate`, or `NFUA_AUTOMATION` set non-empty) without
+/// `NFUA_ALLOW_AUTOMATION_WRITE=1`.
 pub fn environ_is_automation(environ: &[u8]) -> bool {
     let mut marked = false;
     for entry in environ.split(|&b| b == 0) {
@@ -294,7 +458,7 @@ pub fn environ_is_automation(environ: &[u8]) -> bool {
         if k == b"NFUA_ALLOW_AUTOMATION_WRITE" && v == b"1" {
             return false;
         }
-        if !v.is_empty() && (k.starts_with(b"CLAUDE") || k == b"NFUA_AUTOMATION") {
+        if (!v.is_empty() && k == b"NFUA_AUTOMATION") || nfua_common_rs::agent_gate::is_agent_env_pair(k, v) {
             marked = true;
         }
     }
@@ -390,10 +554,9 @@ pub fn local_path_from_uri(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let raw_path = if rest.starts_with('/') {
         rest
-    } else if let Some(after_host) = rest.strip_prefix("localhost/") {
-        return Some(format!("/{}", percent_decode(after_host)));
     } else {
-        return None;
+        let after_host = rest.strip_prefix("localhost/")?;
+        return Some(format!("/{}", percent_decode(after_host)));
     };
     Some(percent_decode(raw_path))
 }
@@ -512,7 +675,17 @@ pub fn proc_argv_basename_is(pid: u32, expected: &str, max_args: usize) -> bool 
 }
 
 /// Find an executable program on `PATH` (or `~/.local/bin` outside hidden tests).
+/// Empty `PATH` entries are skipped so `""` / leading / trailing / double `:` never resolve `"."`.
 pub fn which_exe(name: &str) -> Option<PathBuf> {
+    let path_var = env::var("PATH").ok();
+    which_exe_in_path(name, path_var.as_deref(), !in_hidden_test())
+}
+
+pub(crate) fn which_exe_in_path(
+    name: &str,
+    path_var: Option<&str>,
+    check_local_bin: bool,
+) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
@@ -523,15 +696,18 @@ pub fn which_exe(name: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in path_var.split(':') {
-            let p = Path::new(if dir.is_empty() { "." } else { dir }).join(name);
+    if let Some(pv) = path_var {
+        for dir in pv.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = Path::new(dir).join(name);
             if is_executable_file(&p) {
                 return Some(p);
             }
         }
     }
-    if !in_hidden_test() {
+    if check_local_bin {
         let local = nfua_common_rs::paths::home_dir()
             .join(".local")
             .join("bin")
@@ -703,9 +879,7 @@ struct XssInfo {
 
 impl XssIdleProbe {
     pub fn open() -> Option<Self> {
-        if env::var("DISPLAY").ok().filter(|s| !s.is_empty()).is_none() {
-            return None;
-        }
+        env::var("DISPLAY").ok().filter(|s| !s.is_empty())?;
         unsafe {
             let x11_name = CString::new("libX11.so.6").ok()?;
             let xss_name = CString::new("libXss.so.1").ok()?;
@@ -861,9 +1035,7 @@ impl Drop for ProbeReleaseGuard<'_> {
 
 impl XGrabProbe {
     pub fn open() -> Option<Self> {
-        if env::var("DISPLAY").ok().filter(|s| !s.is_empty()).is_none() {
-            return None;
-        }
+        env::var("DISPLAY").ok().filter(|s| !s.is_empty())?;
         unsafe {
             let x11_name = CString::new("libX11.so.6").ok()?;
             let h = libc::dlopen(x11_name.as_ptr(), libc::RTLD_LAZY);
@@ -903,12 +1075,40 @@ impl XGrabProbe {
             Some(Self {
                 dpy,
                 root,
-                grab_kbd: std::mem::transmute(gk_sym),
-                ungrab_kbd: std::mem::transmute(uk_sym),
-                grab_ptr: std::mem::transmute(gp_sym),
-                ungrab_ptr: std::mem::transmute(up_sym),
-                sync_fn: std::mem::transmute(sync_sym),
-                close_fn: std::mem::transmute(close_sym),
+                grab_kbd: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64, i32, i32, i32, u64) -> i32,
+                >(gk_sym),
+                ungrab_kbd: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64) -> i32,
+                >(uk_sym),
+                grab_ptr: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        u64,
+                        i32,
+                        u32,
+                        i32,
+                        i32,
+                        u64,
+                        u64,
+                        u64,
+                    ) -> i32,
+                >(gp_sym),
+                ungrab_ptr: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64) -> i32,
+                >(up_sym),
+                sync_fn: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, i32) -> i32,
+                >(sync_sym),
+                close_fn: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> i32,
+                >(close_sym),
                 _x11_handle: h,
             })
         }
@@ -1095,6 +1295,158 @@ mod tests {
     }
 
     #[test]
+    fn test_merged_streams_round_robin_and_drop_on_error() {
+        use futures_lite::stream;
+        let a = stream::iter(vec![Ok::<i32, ()>(1), Ok(2), Ok(3)]);
+        let b = stream::iter(vec![Ok::<i32, ()>(10), Err(()), Ok(99)]);
+        let c = stream::iter(Vec::<Result<i32, ()>>::new());
+        let got = zbus::block_on(async move {
+            let mut m = MergedStreams::new(vec![
+                Box::pin(a) as std::pin::Pin<Box<dyn futures_lite::Stream<Item = _>>>,
+                Box::pin(b),
+                Box::pin(c),
+            ]);
+            let mut out = Vec::new();
+            while let Some(v) = m.next_ok().await {
+                out.push(v);
+            }
+            assert!(m.into_streams().is_empty());
+            out
+        });
+        // Fair interleave; `b` is dropped at its error (99 never arrives), `c` ends at once.
+        assert_eq!(got, vec![1, 10, 2, 3]);
+    }
+
+    #[test]
+    fn test_unix_socket_of_address() {
+        use zbus::address::transport::UnixSocket;
+        assert_eq!(
+            unix_socket_of_address("unix:path=/run/user/1000/bus"),
+            Some(UnixSocket::File(PathBuf::from("/run/user/1000/bus")))
+        );
+        assert_eq!(
+            unix_socket_of_address(" unix:path=/tmp/sock,guid=0123456789abcdef0123456789abcdef "),
+            Some(UnixSocket::File(PathBuf::from("/tmp/sock")))
+        );
+        assert_eq!(
+            unix_socket_of_address("unix:abstract=/tmp/dbus-x"),
+            Some(UnixSocket::Abstract("/tmp/dbus-x".into()))
+        );
+        // Everything else falls back to zbus' own resolution.
+        assert_eq!(unix_socket_of_address("tcp:host=127.0.0.1,port=1"), None);
+        assert_eq!(unix_socket_of_address("unix:tmpdir=/tmp"), None);
+        assert_eq!(unix_socket_of_address("unix:path=/a;unix:path=/b"), None);
+        assert_eq!(unix_socket_of_address("garbage"), None);
+        assert_eq!(unix_socket_of_address(""), None);
+        assert!(system_bus_address().starts_with("unix:") || env::var("DBUS_SYSTEM_BUS_ADDRESS").is_ok());
+    }
+
+    /// Count this process's threads whose name is exactly `name`.
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        fs::read_to_string(e.path().join("comm"))
+                            .map(|c| c.trim_end() == name)
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_signal_fanin_uses_one_thread_for_many_rules() {
+        // Private throw-away bus on its own socket (never the real session/system bus).
+        let Some(daemon) = which_exe("dbus-daemon") else {
+            eprintln!("dbus-daemon missing; NOT TESTED");
+            return;
+        };
+        let dir = env::temp_dir().join(format!("nfua-fanin-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("bus");
+        let addr = format!("unix:path={}", sock.display());
+        let conf = dir.join("bus.conf");
+        let _ = fs::write(
+            &conf,
+            format!(
+                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+                 \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+                 <busconfig><type>session</type><listen>{addr}</listen>\
+                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n"
+            ),
+        );
+        let mut child = std::process::Command::new(daemon)
+            .arg(format!("--config-file={}", conf.display()))
+            .arg("--nofork")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon");
+        let mut conn = None;
+        for _ in 0..100 {
+            if sock.exists() {
+                if let Ok(c) = connect_address(&addr) {
+                    conn = Some(c);
+                    break;
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let conn = conn.expect("connect to private bus");
+        let rules: Vec<_> = (0..9)
+            .map(|i| {
+                signal_rule(
+                    None,
+                    "io.github.nfuaos.FaninTest",
+                    &format!("Ping{i}"),
+                    Some("/io/github/nfuaos/FaninTest"),
+                    None,
+                )
+            })
+            .collect();
+        let rx = spawn_signal_fanin(&conn, rules, "fanin9t").expect("subscribed");
+        assert_eq!(threads_named("fanin9t-signals"), 1, "one thread for all 9 rules");
+        // The pool-free connect never started zbus' immortal 500 ms `blocking-N` pool thread.
+        assert_eq!(threads_named("blocking-1"), 0, "no blocking pool thread");
+        // Unrelated signal (no rule matches) must not arrive; matching ones from any rule do.
+        for member in ["Unrelated", "Ping0", "Ping8", "Ping4"] {
+            conn.emit_signal(
+                None::<&str>,
+                "/io/github/nfuaos/FaninTest",
+                "io.github.nfuaos.FaninTest",
+                member,
+                &(),
+            )
+            .expect("emit");
+        }
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let m = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("signal");
+            got.push(m.header().member().map(|m| m.to_string()).unwrap_or_default());
+        }
+        got.sort();
+        assert_eq!(got, vec!["Ping0", "Ping4", "Ping8"]);
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        // Bus gone -> the single thread ends and the channel closes.
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: plain kill(2) of our own child by pid.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let _ = child.wait();
+        drop(conn);
+        assert!(matches!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_clean_wire_field() {
         assert_eq!(clean_wire_field("a\tb\nc\rd"), "a b c d");
     }
@@ -1120,6 +1472,40 @@ mod tests {
         assert!(iso.contains(".123456"));
         let stem = format_local_stem_ts(1_700_000_000_000_042);
         assert!(stem.ends_with("-000042"));
+    }
+
+    #[test]
+    fn test_which_exe_skips_empty_path_segments() {
+        let tmp = env::temp_dir().join(format!("nfua-which-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bin_name = format!("nfua-which-probe-{}", std::process::id());
+        let good_dir = tmp.join("good");
+        fs::create_dir_all(&good_dir).unwrap();
+        let good_exe = good_dir.join(&bin_name);
+        fs::write(&good_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&good_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Empty PATH or empty segments must never resolve "." (even if a file exists in cwd)
+        let cwd_probe = env::current_dir().ok().map(|d| d.join(&bin_name));
+        let empty_only = which_exe_in_path(&bin_name, Some(":::"), false);
+        assert!(
+            empty_only.is_none(),
+            "empty PATH segments must not resolve '.' (cwd={cwd_probe:?})"
+        );
+        assert_eq!(
+            which_exe_in_path(&bin_name, Some(""), false),
+            None
+        );
+
+        // Leading/double/trailing empty segments are skipped while valid directory still resolves
+        let mixed = format!("::{}::", good_dir.display());
+        assert_eq!(
+            which_exe_in_path(&bin_name, Some(&mixed), false),
+            Some(good_exe.clone())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

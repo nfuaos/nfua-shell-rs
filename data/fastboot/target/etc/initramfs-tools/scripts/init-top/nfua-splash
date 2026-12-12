@@ -1,0 +1,15 @@
+#!/bin/sh
+# NFUA OS boot logo on the firmware framebuffer, the first thing the start-up image does.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+if [ -e /dev/fb0 ] && [ -x /usr/bin/nfua-splash ]; then
+	/usr/bin/nfua-splash --once --quiet /dev/fb0 || true
+fi
+exit 0

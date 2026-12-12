@@ -5,7 +5,9 @@
 //! - Help / About dialog with strict 90° sharp NFUA 3×3 logo & rounded shortcuts card
 
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -96,10 +98,6 @@ pub fn show_colour_popup(
         surf.clear(tok.canvas);
         fill_rounded_rect(surf, 0, 0, w, h, r_pill, tok.card);
         stroke_rounded_rect(surf, 0, 0, w, h, r_pill, bdr, tok.border_strong);
-        if !light && w > r_pill * 2 + 4 {
-            let spec = mix_rgb(tok.card, (255, 255, 255), 0.14);
-            surf.fill_rect(r_pill, bdr, w - r_pill * 2, bdr, spec);
-        }
 
         let dot_r = (9.0 * scale).max(5.0);
         let hov_r = (13.5 * scale).max(8.0);
@@ -172,10 +170,12 @@ pub fn show_colour_popup(
     let xfd = conn.stream().as_raw_fd();
     let mut picked: Option<String> = None;
     let mut done = false;
+    const COLOUR_POPUP_TIMEOUT: Duration = Duration::from_secs(20);
+    let deadline = Instant::now() + COLOUR_POPUP_TIMEOUT;
 
     // An event x11rb already read while drawing (reply requests) is handed back by the wait.
     let mut pending: Option<Event> = None;
-    while !done {
+    while !done && Instant::now() < deadline {
         let mut need = false;
         while let Some(ev) = pending.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {
@@ -236,12 +236,12 @@ pub fn show_colour_popup(
             let _ = surf.present(conn, win, gc, depth);
             let _ = conn.flush();
         }
-        if !done {
-            match crate::wait_x_or_signal(conn, xfd) {
+        if !done && Instant::now() < deadline {
+            match crate::wait_x_or_signal_until(conn, xfd, Some(deadline)) {
                 Ok(ev) => pending = ev,
                 Err(()) => done = true,
             }
-            if crate::stop_requested() {
+            if crate::stop_requested() || Instant::now() >= deadline {
                 done = true;
             }
         }
@@ -281,7 +281,15 @@ pub fn show_confirm_dialog(
     let pal = list_palette(light, accent);
     let tok = pal.tok;
 
-    let w = s(432);
+    let pad = s(16);
+    let max_msg_w = message
+        .lines()
+        .map(|line| text.measure_width(line, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let w = s(432)
+        .max(max_msg_w + pad * 2 + s(36))
+        .min((scr.width_in_pixels as i32 - s(24)).max(s(320)));
     let h = s(180);
     let x = ((scr.width_in_pixels as i32) - w) / 2;
     let y = ((scr.height_in_pixels as i32) - h) / 2;
@@ -328,8 +336,11 @@ pub fn show_confirm_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
 
+    let cancel_lbl = i18n::tr("Cancel");
     let strip_h = s(58);
-    let btn_w = s(112);
+    let ok_tw = text.measure_width(confirm_label, 12.0, scale, FontRole::UiBold);
+    let cancel_tw = text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular);
+    let btn_w = s(112).max(ok_tw.max(cancel_tw) + s(28));
     let btn_h = s(32);
     let cancel_rect = (
         w - s(18) - btn_w,
@@ -346,7 +357,6 @@ pub fn show_confirm_dialog(
         surf.fill_rect(0, 0, w, h, tok.canvas);
 
         // Rounded message card
-        let pad = s(16);
         let card_h = (h - strip_h - pad * 2).max(40);
         draw_card(surf, pad, pad, w - pad * 2, card_h, scale, &tok);
 
@@ -430,13 +440,13 @@ pub fn show_confirm_dialog(
             bdr,
             pal.button_border,
         );
-        let c_tw = text.measure_width("Cancel", 12.0, scale, FontRole::UiRegular);
+        let c_tw = text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cancel_rect.0 + (cancel_rect.2 - c_tw) / 2,
             cancel_rect.1 + (cancel_rect.3 + asc - desc) / 2,
             cancel_rect.0 + cancel_rect.2,
-            "Cancel",
+            cancel_lbl,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -550,7 +560,39 @@ pub fn show_about_dialog(
     let pal = list_palette(light, accent);
     let tok = pal.tok;
 
-    let w = s(492);
+    let shortcuts: &[(&str, &str)] = &[
+        ("Ctrl+N", i18n::tr("New note")),
+        ("Ctrl+H", i18n::tr("Open Notes list")),
+        ("Ctrl+B / I / U / T", i18n::tr("Bold / Italic / Underline / Strikethrough")),
+        ("Ctrl+Shift+L", i18n::tr("Toggle bullet list")),
+        ("Ctrl+Z / Ctrl+Y", i18n::tr("Undo / Redo")),
+        ("Ctrl+Shift+C", i18n::tr("Copy entire note (plain text)")),
+        ("Ctrl+Shift+V", i18n::tr("Paste as plain text")),
+        ("Ctrl+D", i18n::tr("Delete note (kept 7 days)")),
+        ("Ctrl+W", i18n::tr("Close note (stays in Notes list)")),
+        ("F1", i18n::tr("About & Keyboard Shortcuts")),
+    ];
+    let title_disp = i18n::tr(DISPLAY_NAME);
+    let sub_disp = if i18n::current_locale() == "en" {
+        format!("Version {VERSION} · Atomic JSON auto-save · 6 colours · Dark & Light")
+    } else {
+        format!(
+            "{} {VERSION} · {} & {}",
+            i18n::tr("Version"),
+            i18n::tr("Dark"),
+            i18n::tr("Light")
+        )
+    };
+    let max_desc_w = shortcuts
+        .iter()
+        .map(|(_, d)| text.measure_width(d, 11.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let max_sub_w = text.measure_width(&sub_disp, 11.0, scale, FontRole::UiRegular);
+    let w = s(492)
+        .max(s(180 + 36 + 14) + max_desc_w)
+        .max(s(96) + max_sub_w)
+        .min((scr.width_in_pixels as i32 - s(24)).max(s(360)));
     let h = s(440);
     let x = ((scr.width_in_pixels as i32) - w) / 2;
     let y = ((scr.height_in_pixels as i32) - h) / 2;
@@ -589,7 +631,7 @@ pub fn show_about_dialog(
         return;
     }
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
-    set_window_title(conn, win, atoms, &format!("About {DISPLAY_NAME}"));
+    set_window_title(conn, win, atoms, i18n::tr("About Sticky Notes"));
     set_wm_class(conn, win, "nfua-sticky", "nfua-sticky");
     set_wm_protocols(conn, win, atoms);
     set_fixed_dialog_hints(conn, win, x, y, w, h);
@@ -597,8 +639,10 @@ pub fn show_about_dialog(
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w as u32, h as u32);
 
+    let ok_lbl = i18n::tr("OK");
+    let ok_tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
     let strip_h = s(56);
-    let btn_w = s(98);
+    let btn_w = s(98).max(ok_tw + s(32));
     let btn_h = s(32);
     let ok_rect = (
         w - s(18) - btn_w,
@@ -608,19 +652,6 @@ pub fn show_about_dialog(
     );
     let bdr = s(1).max(1);
     let mut hov_ok = false;
-
-    let shortcuts: &[(&str, &str)] = &[
-        ("Ctrl+N", "New note"),
-        ("Ctrl+H", "Open Notes list"),
-        ("Ctrl+B / I / U / T", "Bold / Italic / Underline / Strikethrough"),
-        ("Ctrl+Shift+L", "Toggle bullet list"),
-        ("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
-        ("Ctrl+Shift+C", "Copy entire note (plain text)"),
-        ("Ctrl+Shift+V", "Paste as plain text"),
-        ("Ctrl+D", "Delete note (kept 7 days)"),
-        ("Ctrl+W", "Close note (stays in Notes list)"),
-        ("F1", "About & Keyboard Shortcuts"),
-    ];
 
     let draw_about = |surf: &mut ShmSurface, text: &mut TextEngine, hov: bool| {
         surf.fill_rect(0, 0, w, h, tok.canvas);
@@ -635,7 +666,7 @@ pub fn show_about_dialog(
             s(76),
             s(22) + ta,
             w - s(20),
-            &format!("{DISPLAY_NAME} — NFUA OS"),
+            &format!("{title_disp} — NFUA OS"),
             15.0,
             scale,
             FontRole::UiBold,
@@ -646,7 +677,7 @@ pub fn show_about_dialog(
             s(76),
             s(46) + sa,
             w - s(20),
-            &format!("Version {VERSION} · Atomic JSON auto-save · 6 colours · Dark & Light"),
+            &sub_disp,
             11.0,
             scale,
             FontRole::UiRegular,
@@ -666,7 +697,7 @@ pub fn show_about_dialog(
             card_x + s(16),
             card_y + s(14) + ha,
             card_x + card_w - s(16),
-            "Keyboard Shortcuts",
+            i18n::tr("Keyboard Shortcuts"),
             12.0,
             scale,
             FontRole::UiBold,
@@ -718,13 +749,13 @@ pub fn show_about_dialog(
             pal.accent_text_bg
         };
         fill_rounded_rect(surf, ok_rect.0, ok_rect.1, ok_rect.2, ok_rect.3, r_ok, bg);
-        let tw = text.measure_width("OK", 12.0, scale, FontRole::UiBold);
+        let tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_rect.0 + (ok_rect.2 - tw) / 2,
             ok_rect.1 + (ok_rect.3 + sa - sd) / 2,
             ok_rect.0 + ok_rect.2,
-            "OK",
+            ok_lbl,
             12.0,
             scale,
             FontRole::UiBold,

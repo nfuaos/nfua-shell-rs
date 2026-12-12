@@ -4,22 +4,25 @@
 //!   search bar (`10 lpx`), full-pill category filter chips, `12 lpx` Top Apps & inspector cards,
 //!   `8 lpx` rounded list hover rows, and full-pill primary/secondary action buttons.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{blit_rgba_to_bgra, IconLoader};
 use nfua_common_rs::modern_ui::{
-    draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+    self, draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
 use nfua_common_rs::scrollbar::{clamp_len, VScrollbar};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, UiStyle};
+use serde_json::{Map, Value};
 
 use crate::glyphs::{self, ThumbCache};
 use crate::model::{
-    fmt_date, fmt_size, index_status_text, row_extra, short_path, subtitle, type_name, ActionItem,
-    DaemonStatus, GlyphKind, HitKind, HitZone, HomeResponse, LayoutMetrics, RectI, Row, RowKind,
-    SearchItem, CHEV_W, TABS, TILE_W,
+    fmt_date, fmt_size, index_status_text, short_path, type_name, ActionItem, DaemonStatus,
+    GlyphKind, HitKind, HitZone, HomeResponse, LayoutMetrics, RectI, Row, RowKind, SearchItem,
+    CHEV_W, TABS, TILE_W,
 };
 use crate::placement::LayoutMode;
 
@@ -145,6 +148,7 @@ pub struct RenderCtx<'a> {
     pub light_override: Option<bool>,
     pub ui_style: UiStyle,
     pub theme: &'a ThemeSnapshot,
+    pub custom_colors: Option<&'a Map<String, Value>>,
 }
 
 /// Logical geometry regions shared by both the renderer and event/hit-test controller.
@@ -249,6 +253,148 @@ pub struct TabLayout {
     pub overflow: Option<(i32, i32, Vec<usize>)>,
 }
 
+fn tr_header_title(s: &str) -> Cow<'_, str> {
+    if let Some(idx) = s.rfind(" (") {
+        let rest = &s[idx + 2..];
+        if rest.ends_with("+)") {
+            let prefix = &s[..idx];
+            return Cow::Owned(format!("{} ({rest}", i18n::tr_dyn(prefix)));
+        }
+    }
+    i18n::tr_dyn(s)
+}
+
+fn tr_note_text(s: &str) -> Cow<'_, str> {
+    let direct = i18n::tr_dyn(s);
+    if direct.as_ref() != s {
+        return direct;
+    }
+    if let Some(rest) = s.strip_prefix("No results for ") {
+        if i18n::tr("No matches") != "No matches" {
+            return Cow::Owned(format!("{} — {rest}", i18n::tr("No matches")));
+        }
+    }
+    if let Some(after) = s.strip_prefix("Still reading file contents (") {
+        if i18n::tr("Still indexing: results may be incomplete") != "Still indexing: results may be incomplete" {
+            return Cow::Owned(format!("{} ({after}", i18n::tr("Still indexing: results may be incomplete")));
+        }
+    }
+    Cow::Borrowed(s)
+}
+
+fn tr_index_status(st: &DaemonStatus, cfg_cap_on: bool) -> String {
+    if st.state.is_empty() {
+        return String::new();
+    }
+    if i18n::tr("Search service is not running") == "Search service is not running" {
+        return index_status_text(st, cfg_cap_on);
+    }
+    let mut text = match st.state.as_str() {
+        "offline" => i18n::tr("Search service is not running").to_string(),
+        "idle" | "updating" => format!(
+            "{} {}",
+            i18n::tr("Items:"),
+            crate::model::fmt_thousands(st.entries)
+        ),
+        "paused" => i18n::tr("Indexing is paused: results may be incomplete").to_string(),
+        "indexing" | "reading contents" => format!(
+            "{} • {} {}",
+            i18n::tr("Still indexing: results may be incomplete"),
+            i18n::tr("Items:"),
+            crate::model::fmt_thousands(st.entries)
+        ),
+        other => format!("{}: {other}", i18n::tr("Indexing Options")),
+    };
+    if !text.is_empty() && (st.memory_cap_on || cfg_cap_on) {
+        text.push_str(i18n::tr(" • memory cap on"));
+    }
+    text
+}
+
+fn tr_type_name(it: &SearchItem) -> String {
+    let raw = type_name(it);
+    if it.item_type == "calc" && !it.badge.is_empty() && !it.unit.is_empty() {
+        return format!("{} ({})", i18n::tr("Unit Converter"), it.unit);
+    }
+    if raw == "C/C++ Source File" {
+        let translated = i18n::tr("C++ Source File");
+        if translated != "C++ Source File" {
+            return translated.to_string();
+        }
+    }
+    i18n::tr_dyn(&raw).into_owned()
+}
+
+fn tr_item_display_name(it: &SearchItem) -> Cow<'_, str> {
+    match it.item_type.as_str() {
+        "app" | "setting" | "command" => i18n::tr_dyn(&it.name),
+        _ => Cow::Borrowed(&it.name),
+    }
+}
+
+fn tr_subtitle(it: &SearchItem) -> String {
+    if it.install {
+        return if it.sub.is_empty() {
+            i18n::tr("Install with App Installer").into()
+        } else {
+            i18n::tr_dyn(&it.sub).into_owned()
+        };
+    }
+    match it.item_type.as_str() {
+        "file" | "folder" => format!("{}  •  {}", tr_type_name(it), short_path(&it.dir)),
+        "app" | "setting" => tr_type_name(it),
+        _ => {
+            if !it.sub.is_empty() {
+                i18n::tr_dyn(&it.sub).into_owned()
+            } else {
+                tr_type_name(it)
+            }
+        }
+    }
+}
+
+fn tr_row_extra(it: &SearchItem) -> String {
+    if it.install {
+        return i18n::tr("App Installer").into();
+    }
+    match it.item_type.as_str() {
+        "file" | "folder" => {
+            if it.match_how == "content" {
+                if i18n::tr("Search") != "Search" {
+                    short_path(&it.dir)
+                } else {
+                    format!("text inside • {}", short_path(&it.dir))
+                }
+            } else {
+                short_path(&it.dir)
+            }
+        }
+        "web" => i18n::tr("- See web results").into(),
+        "url" | "calc" | "color" | "command" => i18n::tr_dyn(&it.sub).into_owned(),
+        _ => String::new(),
+    }
+}
+
+fn tr_action_label(raw: &str) -> String {
+    let direct = i18n::tr_dyn(raw);
+    if direct.as_ref() != raw {
+        return direct.into_owned();
+    }
+    if i18n::tr("Copy") != "Copy" {
+        for prefix in ["Copy number ", "Copy HEX ", "Copy RGB ", "Copy HSL "] {
+            if let Some(rest) = raw.strip_prefix(prefix) {
+                let tag = prefix.strip_prefix("Copy ").unwrap_or("").trim();
+                return if tag == "number" {
+                    format!("{} {rest}", i18n::tr("Copy"))
+                } else {
+                    format!("{} {tag} {rest}", i18n::tr("Copy"))
+                };
+            }
+        }
+    }
+    raw.to_string()
+}
+
 pub fn compute_tab_slots(
     text: &mut TextEngine,
     w: i32,
@@ -259,12 +405,13 @@ pub fn compute_tab_slots(
 ) -> TabLayout {
     let mut widths = Vec::with_capacity(TABS.len());
     for (i, (_, label)) in TABS.iter().enumerate() {
+        let disp = i18n::tr(label);
         let role = if i == active_cat {
             FontRole::UiBold
         } else {
             FontRole::UiRegular
         };
-        let lw = (text.measure_width(label, 14.0, scale, role) as f32 / scale) as i32;
+        let lw = (text.measure_width(disp, 14.0, scale, role) as f32 / scale) as i32;
         widths.push(lw + metrics.tab_pad);
     }
 
@@ -285,7 +432,11 @@ pub fn compute_tab_slots(
 
     let more_w = |rest: &[usize], te: &mut TextEngine| -> i32 {
         let act = rest.contains(&active_cat);
-        let label = if act { TABS[active_cat].1 } else { "More" };
+        let label = if act {
+            i18n::tr(TABS[active_cat].1)
+        } else {
+            i18n::tr("More")
+        };
         let role = if act {
             FontRole::UiBold
         } else {
@@ -333,12 +484,13 @@ fn compute_tab_slots_modern(
 ) -> TabLayout {
     let mut widths = Vec::with_capacity(TABS.len());
     for (i, (_, label)) in TABS.iter().enumerate() {
+        let disp = i18n::tr(label);
         let role = if i == active_cat {
             FontRole::UiBold
         } else {
             FontRole::UiRegular
         };
-        let lw = (text.measure_width(label, font_sz, scale, role) as f32 / scale).ceil() as i32;
+        let lw = (text.measure_width(disp, font_sz, scale, role) as f32 / scale).ceil() as i32;
         widths.push(lw + chip_pad);
     }
 
@@ -359,7 +511,11 @@ fn compute_tab_slots_modern(
 
     let more_w = |rest: &[usize], te: &mut TextEngine| -> i32 {
         let act = rest.contains(&active_cat);
-        let label = if act { TABS[active_cat].1 } else { "More" };
+        let label = if act {
+            i18n::tr(TABS[active_cat].1)
+        } else {
+            i18n::tr("More")
+        };
         let role = if act {
             FontRole::UiBold
         } else {
@@ -393,19 +549,44 @@ fn compute_tab_slots_modern(
     }
 }
 
-/// Render the entire flyout frame into `surf` and return logical hit zones + overflow tab indices.
-pub fn render_flyout(
+fn rgb_is_light(c: (u8, u8, u8)) -> bool {
+    theme::contrast_ink(c) != (255, 255, 255)
+}
+
+/// Resolve `ModernTokens` honoring BOTH dark and light `modern_colors` overrides
+/// (Warm Cream, Latte Linen, Sakura Pastel, Sky Pastel, Nordic Slate, Amber Dusk, etc.)
+/// whenever their brightness polarity matches `light`, preserving strict WCAG contrast.
+pub fn resolve_modern_tokens(
+    light: bool,
+    accent_hex: &str,
+    custom_colors: Option<&Map<String, Value>>,
+) -> ModernTokens {
+    let owned_map;
+    let overrides: &Map<String, Value> = match custom_colors {
+        Some(m) => m,
+        None => {
+            owned_map = modern_ui::current_custom_colors();
+            &owned_map
+        }
+    };
+    let mut tok = nfua_ui::palette::tokens_for(modern_ui::current_palette_id(), light, accent_hex);
+    tok.apply_overrides(overrides);
+    if theme::contrast_ratio_rgb(tok.muted, tok.card) < 4.5 {
+        tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    }
+    tok
+}
+
+/// Render the entire flyout frame into `surf` using explicit `ModernTokens` and return hit zones.
+pub fn render_flyout_with_tokens(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     icons: &mut IconLoader,
     thumbs: &mut ThumbCache,
     ctx: &RenderCtx<'_>,
+    pal: &Palette,
+    tok: &ModernTokens,
 ) -> (Vec<HitZone>, Vec<usize>) {
-    let light = ctx
-        .light_override
-        .unwrap_or(ctx.theme.shell_mode == ThemeMode::Light);
-    let pal = Palette::from_snapshot(ctx.theme, ctx.light_override);
-    let tok = ModernTokens::from_mode_accent(light, &ctx.theme.accent);
     let regions = ctx.regions();
     let sc = ctx.scale;
     let pw = surf.width() as i32;
@@ -424,17 +605,17 @@ pub fn render_flyout(
 
         // 1. Top Modern Search Bar (`10 lpx` rounded input card)
         if ctx.has_box {
-            paint_box(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+            paint_box(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
         }
 
         // 2. Full-Pill Category Filter Chips
-        let overflow_tabs = paint_tabs(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+        let overflow_tabs = paint_tabs(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
 
         // 3. Left Results List (`12 lpx` Top Apps cards + `8 lpx` rounded hover rows)
-        paint_list(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+        paint_list(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
 
         // 4. Right Preview / Inspector Card (`12 lpx` card + full-pill action buttons)
-        paint_pane(surf, text, icons, thumbs, ctx, &regions, &pal, &tok, &mut hits);
+        paint_pane(surf, text, icons, thumbs, ctx, &regions, pal, tok, &mut hits);
 
         // 5. Crisp 1px `tok.border_strong` rounded outer border
         let bw = (1.0 * sc).round().max(1.0) as i32;
@@ -447,17 +628,17 @@ pub fn render_flyout(
     surf.clear(pal.bg);
 
     // 1. Top Category Tabs Bar
-    let overflow_tabs = paint_tabs(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+    let overflow_tabs = paint_tabs(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
 
     // 2. Left Results List
-    paint_list(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+    paint_list(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
 
     // 3. Right Preview / Home Pane
-    paint_pane(surf, text, icons, thumbs, ctx, &regions, &pal, &tok, &mut hits);
+    paint_pane(surf, text, icons, thumbs, ctx, &regions, pal, tok, &mut hits);
 
     // 4. Bottom (or Top) Search Input Box
     if ctx.has_box {
-        paint_box(surf, text, icons, ctx, &regions, &pal, &tok, &mut hits);
+        paint_box(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
     }
 
     // 5. Crisp 1 physical px cosmetic outer edges on the sides away from the taskbar
@@ -466,6 +647,22 @@ pub fn render_flyout(
     surf.fill_rect(pw - 1, 0, 1, ph, pal.edge);
 
     (hits, overflow_tabs)
+}
+
+/// Render the entire flyout frame into `surf` and return logical hit zones + overflow tab indices.
+pub fn render_flyout(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    thumbs: &mut ThumbCache,
+    ctx: &RenderCtx<'_>,
+) -> (Vec<HitZone>, Vec<usize>) {
+    let light = ctx
+        .light_override
+        .unwrap_or(ctx.theme.shell_mode == ThemeMode::Light);
+    let pal = Palette::from_snapshot(ctx.theme, ctx.light_override);
+    let tok = resolve_modern_tokens(light, &ctx.theme.accent, ctx.custom_colors);
+    render_flyout_with_tokens(surf, text, icons, thumbs, ctx, &pal, &tok)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,7 +704,7 @@ fn paint_tabs(
         );
 
         for &(i, x, w) in &layout.slots {
-            let label = TABS[i].1;
+            let label = i18n::tr(TABS[i].1);
             let active = i == ctx.cat;
             let hov = ctx.hover == Some(HitKind::Tab(i));
             let rx = px(x);
@@ -536,7 +733,11 @@ fn paint_tabs(
         let mut overflow_out = Vec::new();
         if let Some((x, w, rest)) = layout.overflow {
             let active = rest.contains(&ctx.cat);
-            let label = if active { TABS[ctx.cat].1 } else { "More" };
+            let label = if active {
+                i18n::tr(TABS[ctx.cat].1)
+            } else {
+                i18n::tr("More")
+            };
             let hov = ctx.hover == Some(HitKind::TabMore);
             let rx = px(x);
             let ry = px(cy);
@@ -630,7 +831,7 @@ fn paint_tabs(
     let layout = compute_tab_slots(text, ctx.w, ctx.mode, ctx.metrics, ctx.cat, sc);
 
     for &(i, x, w) in &layout.slots {
-        let label = TABS[i].1;
+        let label = i18n::tr(TABS[i].1);
         let active = i == ctx.cat;
         let hov = ctx.hover == Some(HitKind::Tab(i));
         let role = if active {
@@ -652,7 +853,11 @@ fn paint_tabs(
     let mut overflow_out = Vec::new();
     if let Some((x, w, rest)) = layout.overflow {
         let active = rest.contains(&ctx.cat);
-        let label = if active { TABS[ctx.cat].1 } else { "More" };
+        let label = if active {
+            i18n::tr(TABS[ctx.cat].1)
+        } else {
+            i18n::tr("More")
+        };
         let hov = ctx.hover == Some(HitKind::TabMore);
         let role = if active {
             FontRole::UiBold
@@ -749,7 +954,8 @@ fn paint_list(
             RowKind::Header => {
                 let hov = ctx.hover == Some(HitKind::Head(i)) && !r.cat.is_empty();
                 let col = if hov { text_col } else { dim_col };
-                let el = text.elide_right(&r.title, px(ctx.lw - 32), 12.0, sc, FontRole::UiBold);
+                let disp = tr_header_title(&r.title);
+                let el = text.elide_right(&disp, px(ctx.lw - 32), 12.0, sc, FontRole::UiBold);
                 draw_text_vcenter_clipped(
                     surf,
                     text,
@@ -773,7 +979,8 @@ fn paint_list(
                 }
             }
             RowKind::Note => {
-                let el = text.elide_right(&r.title, px(ctx.lw - 32), 12.0, sc, FontRole::UiRegular);
+                let disp = tr_note_text(&r.title);
+                let el = text.elide_right(&disp, px(ctx.lw - 32), 12.0, sc, FontRole::UiRegular);
                 draw_text_vcenter_clipped(
                     surf,
                     text,
@@ -938,10 +1145,6 @@ fn paint_list(
                                 if sel { fbw } else { bw },
                                 border,
                             );
-                            if !tok.is_light && !sel && tw_px > r_card * 2 + 4 {
-                                let spec = mix_rgb(fill, (255, 255, 255), 0.06);
-                                surf.fill_rect(px(tx) + r_card, y_px + bw, tw_px - r_card * 2, bw, spec);
-                            }
                         } else {
                             fill_rect_clipped(surf, px(tx), y_px, tw_px, th_px, lr_top_px, lr_bot_px, fill);
                         }
@@ -959,7 +1162,8 @@ fn paint_list(
                         let ix = px(tx + (TILE_W - 32) / 2);
                         let iy = px(y + 12);
                         glyphs::draw_item_icon(surf, text, icons, it, ix, iy, px(32), sc, text_col);
-                        let name = text.elide_right(&it.name, px(TILE_W - 10), 12.0, sc, FontRole::UiRegular);
+                        let disp_name = tr_item_display_name(it);
+                        let name = text.elide_right(&disp_name, px(TILE_W - 10), 12.0, sc, FontRole::UiRegular);
                         draw_text_centered(
                             surf,
                             text,
@@ -1062,14 +1266,32 @@ fn paint_list(
                     let tw = (chev_x - txt_x).max(40);
                     let ny = (r.h - 40) / 2;
                     let name_role = if modern { FontRole::UiBold } else { FontRole::UiRegular };
-                    let name_el = text.elide_right(&it.name, px(tw), 15.0, sc, name_role);
+                    let mut badge_draw: Option<(i32, i32, i32, i32, String)> = None;
+                    let mut name_max_tw = tw;
+                    if !it.badge.is_empty() && tw >= 120 {
+                        let b_txt = it.badge.as_str();
+                        let b_tw = text.measure_width(b_txt, 10.0, sc, FontRole::UiBold);
+                        let b_lw = ((b_tw as f32 / sc).ceil() as i32) + 12;
+                        if tw - b_lw - 8 >= 64 {
+                            name_max_tw = tw - b_lw - 8;
+                            badge_draw = Some((
+                                chev_x - b_lw - 4,
+                                y + ny + 1,
+                                b_lw,
+                                18,
+                                b_txt.to_string(),
+                            ));
+                        }
+                    }
+                    let disp_name = tr_item_display_name(it);
+                    let name_el = text.elide_right(&disp_name, px(name_max_tw), 15.0, sc, name_role);
                     draw_text_vcenter_clipped(
                         surf,
                         text,
                         px(txt_x),
                         px(y + ny),
                         px(20),
-                        px(txt_x + tw),
+                        px(txt_x + name_max_tw),
                         lr_top_px,
                         lr_bot_px,
                         &name_el,
@@ -1078,7 +1300,41 @@ fn paint_list(
                         name_role,
                         text_col,
                     );
-                    let sub_s = subtitle(it);
+                    if let Some((bx, by, bw_l, bh_l, ref b_lbl)) = badge_draw {
+                        if span_inside(by, bh_l, lr.y, lr.h) {
+                            let (bg, bd, fg) = if modern {
+                                (tok.accent_soft, mix_rgb(tok.border, tok.accent, 0.55), tok.text)
+                            } else {
+                                (pal.pane, pal.edge, pal.text)
+                            };
+                            let brx = px(bx);
+                            let bry = px(by);
+                            let brw = px(bw_l);
+                            let brh = px(bh_l);
+                            let rad = ModernTokens::radius_px(tok.r_pill, brw, brh, sc);
+                            if modern {
+                                fill_rounded_rect(surf, brx, bry, brw, brh, rad, bg);
+                                stroke_rounded_rect(surf, brx, bry, brw, brh, rad, bw, bd);
+                            } else {
+                                surf.fill_rect(brx, bry, brw, brh, bg);
+                                surf.stroke_rect(brx, bry, brw, brh, bw, bd);
+                            }
+                            draw_text_centered(
+                                surf,
+                                text,
+                                brx,
+                                bry,
+                                brw,
+                                brh,
+                                b_lbl,
+                                10.0,
+                                sc,
+                                FontRole::UiBold,
+                                fg,
+                            );
+                        }
+                    }
+                    let sub_s = tr_subtitle(it);
                     let sub_el = text.elide_right(&sub_s, px(tw), 12.0, sc, FontRole::UiRegular);
                     draw_text_vcenter_clipped(
                         surf,
@@ -1103,8 +1359,9 @@ fn paint_list(
                         glyphs::draw_item_icon(surf, text, icons, it, px(ico_x), iy, px(20), sc, text_col);
                     }
                     let tw = (chev_x - txt_x).max(40);
-                    let extra = row_extra(it);
-                    let nw = text.measure_width(&it.name, 13.0, sc, FontRole::UiRegular);
+                    let disp_name = tr_item_display_name(it);
+                    let extra = tr_row_extra(it);
+                    let nw = text.measure_width(&disp_name, 13.0, sc, FontRole::UiRegular);
                     if !extra.is_empty() && nw < px(tw - 60) {
                         draw_text_vcenter_clipped(
                             surf,
@@ -1115,7 +1372,7 @@ fn paint_list(
                             px(txt_x + tw),
                             lr_top_px,
                             lr_bot_px,
-                            &it.name,
+                            &disp_name,
                             13.0,
                             sc,
                             FontRole::UiRegular,
@@ -1139,7 +1396,7 @@ fn paint_list(
                             faint_col,
                         );
                     } else {
-                        let nm_el = text.elide_right(&it.name, px(tw), 13.0, sc, FontRole::UiRegular);
+                        let nm_el = text.elide_right(&disp_name, px(tw), 13.0, sc, FontRole::UiRegular);
                         draw_text_vcenter_clipped(
                             surf,
                             text,
@@ -1273,7 +1530,7 @@ fn paint_pane(
     if !ctx.pane_shown() {
         // Compact with pane hidden: index status line at bottom of list when room allows
         if ctx.query.trim().is_empty() {
-            let st = index_status_text(ctx.status, ctx.cfg_cap_on);
+            let st = tr_index_status(ctx.status, ctx.cfg_cap_on);
             let lr = regions.list_rect;
             if !st.is_empty() && ctx.content_h + 30 <= lr.h {
                 let el = text.elide_right(&st, px(ctx.lw - 32), 12.0, sc, FontRole::UiRegular);
@@ -1346,7 +1603,7 @@ fn paint_pane(
 
     // 1. Thumbnail for local image file
     if t == "file" && it.kind == "picture" && !it.network && !it.path.is_empty() {
-        let bw_img = (w - 80).min(300).max(40);
+        let bw_img = (w - 80).clamp(40, 300);
         let bh_img = 170;
         if let Some(th) = thumbs.get_or_load(&it.path, px(bw_img) as u32, px(bh_img) as u32) {
             let sw = surf.width();
@@ -1362,8 +1619,128 @@ fn paint_pane(
         }
     }
 
-    // 2. Big calculator result readout
+    // 1.5. Large Visual Color Preview Square (`#HEX` / `rgb(...)` Color Swatch Inspector)
+    if t == "color" {
+        if let Some([r, g, b]) = it.color_rgb {
+            let swatch_lpx = 76;
+            let sw_px = px(swatch_lpx);
+            let sx = px(x0 + (w - swatch_lpx) / 2);
+            let sy = px(y);
+            let col = (r, g, b);
+            let rad = if modern {
+                ModernTokens::radius_px(12, sw_px, sw_px, sc)
+            } else {
+                2
+            };
+            let sw_bd = if rgb_is_light(col) {
+                mix_rgb(line_col, (0, 0, 0), 0.35)
+            } else {
+                mix_rgb(line_col, (255, 255, 255), 0.35)
+            };
+            if modern {
+                fill_rounded_rect(surf, sx, sy, sw_px, sw_px, rad, col);
+                stroke_rounded_rect(surf, sx, sy, sw_px, sw_px, rad, fbw, sw_bd);
+            } else {
+                surf.fill_rect(sx, sy, sw_px, sw_px, col);
+                surf.stroke_rect(sx, sy, sw_px, sw_px, bw, sw_bd);
+            }
+            let sample_ink = theme::contrast_ink(col);
+            draw_text_centered(
+                surf,
+                text,
+                sx,
+                sy,
+                sw_px,
+                sw_px,
+                "Aa",
+                22.0,
+                sc,
+                FontRole::UiBold,
+                sample_ink,
+            );
+            y += swatch_lpx + 12;
+            drew = true;
+        }
+    }
+
+    // 1.8. Hero 4-Swatch Palette Strip for `theme` and `wallpaper` 1-line commands
+    if t == "command" && it.swatch_colors.len() >= 4 {
+        let cell_lpx = 42;
+        let gap_lpx = 8;
+        let total_lpx = cell_lpx * 4 + gap_lpx * 3;
+        let card_pad = 8;
+        let strip_x = x0 + (w - total_lpx - card_pad * 2) / 2;
+        if modern {
+            let rx = px(strip_x);
+            let ry = px(y);
+            let rw = px(total_lpx + card_pad * 2);
+            let rh = px(cell_lpx + card_pad * 2);
+            let r_c = ModernTokens::radius_px(tok.r_card, rw, rh, sc);
+            fill_rounded_rect(surf, rx, ry, rw, rh, r_c, tok.card2);
+            stroke_rounded_rect(surf, rx, ry, rw, rh, r_c, bw, tok.border);
+        }
+        let mut cx = strip_x + card_pad;
+        let cy = y + card_pad;
+        let c_px = px(cell_lpx);
+        for &[sr, sg, sb] in &it.swatch_colors[..4] {
+            let col = (sr, sg, sb);
+            let rad = if modern {
+                ModernTokens::radius_px(8, c_px, c_px, sc)
+            } else {
+                0
+            };
+            let bd = if rgb_is_light(col) {
+                (68, 72, 82)
+            } else {
+                (190, 198, 212)
+            };
+            if modern {
+                fill_rounded_rect(surf, px(cx), px(cy), c_px, c_px, rad, col);
+                stroke_rounded_rect(surf, px(cx), px(cy), c_px, c_px, rad, bw, bd);
+            } else {
+                surf.fill_rect(px(cx), px(cy), c_px, c_px, col);
+                surf.stroke_rect(px(cx), px(cy), c_px, c_px, bw, bd);
+            }
+            cx += cell_lpx + gap_lpx;
+        }
+        y += cell_lpx + card_pad * 2 + 12;
+        drew = true;
+    }
+
+    // 2. Big calculator / unit-conversion result readout
     if t == "calc" {
+        if !it.badge.is_empty() {
+            let b_tw = text.measure_width(&it.badge, 10.5, sc, FontRole::UiBold);
+            let b_w = ((b_tw as f32 / sc).ceil() as i32 + 20).min(w - 40);
+            let b_h = 22;
+            let bx = x0 + (w - b_w) / 2;
+            let rx = px(bx);
+            let ry = px(y);
+            let rw = px(b_w);
+            let rh = px(b_h);
+            let r_p = ModernTokens::radius_px(tok.r_pill, rw, rh, sc);
+            if modern {
+                fill_rounded_rect(surf, rx, ry, rw, rh, r_p, tok.accent_soft);
+                stroke_rounded_rect(surf, rx, ry, rw, rh, r_p, bw, mix_rgb(tok.border, tok.accent, 0.6));
+            } else {
+                surf.fill_rect(rx, ry, rw, rh, pal.tile);
+                surf.stroke_rect(rx, ry, rw, rh, bw, pal.line);
+            }
+            draw_text_centered(
+                surf,
+                text,
+                rx,
+                ry,
+                rw,
+                rh,
+                &it.badge,
+                10.5,
+                sc,
+                FontRole::UiBold,
+                if modern { tok.text } else { pal.text },
+            );
+            y += b_h + 10;
+        }
         let calc_role = if modern { FontRole::UiBold } else { FontRole::UiRegular };
         let el = text.elide_right(&it.name, px(w - 40), 34.0, sc, calc_role);
         draw_text_centered(
@@ -1394,7 +1771,8 @@ fn paint_pane(
     // 4. Centered wrapped title (up to 2 lines, 19px)
     if t != "calc" {
         let title_role = if modern { FontRole::UiBold } else { FontRole::UiRegular };
-        let lines = wrap_lines(text, &it.name, px(w - 60), 19.0, sc, title_role, 2);
+        let disp_name = tr_item_display_name(it);
+        let lines = wrap_lines(text, &disp_name, px(w - 60), 19.0, sc, title_role, 2);
         for ln in &lines {
             draw_text_centered(
                 surf,
@@ -1416,9 +1794,9 @@ fn paint_pane(
 
     // 5. Type / Subtitle (13px, dim)
     let sub_s = if t != "calc" {
-        type_name(it)
+        tr_type_name(it)
     } else {
-        it.sub.clone()
+        i18n::tr_dyn(&it.sub).into_owned()
     };
     let sub_el = text.elide_right(&sub_s, px(w - 60), 13.0, sc, FontRole::UiRegular);
     draw_text_centered(
@@ -1443,17 +1821,26 @@ fn paint_pane(
 
     // 7. File / Folder metadata table + optional content snippet
     if matches!(t, "file" | "folder") {
-        let mut meta_rows: Vec<(&str, String)> = vec![("Location", short_path(&it.dir))];
+        let mut meta_rows: Vec<(&str, String)> = vec![(i18n::tr("Location"), short_path(&it.dir))];
         if it.mtime > 0 {
             let d = fmt_date(it.mtime);
             if !d.is_empty() {
-                meta_rows.push(("Last modified", d));
+                meta_rows.push((i18n::tr("Last modified"), d));
             }
         }
         if t == "file" {
-            meta_rows.push(("Size", fmt_size(it.size)));
+            meta_rows.push((i18n::tr("Size"), fmt_size(it.size)));
         }
-        let vw = (w - 28 - 110 - 24).max(40);
+        let max_lbl_px = meta_rows
+            .iter()
+            .map(|(l, _)| text.measure_width(l, 12.0, sc, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0)
+            .max(px(90))
+            .min(px((w - 110).max(60)));
+        let lbl_end_px = px(x0 + 28) + max_lbl_px;
+        let val_x_px = lbl_end_px + px(10);
+        let vw_px = (px(x0 + w - 24) - val_x_px).max(px(40));
         for (lbl, val) in &meta_rows {
             draw_text_vcenter(
                 surf,
@@ -1461,21 +1848,21 @@ fn paint_pane(
                 px(x0 + 28),
                 px(y),
                 px(22),
-                px(x0 + 128),
+                lbl_end_px,
                 lbl,
                 12.0,
                 sc,
                 FontRole::UiRegular,
                 dim_col,
             );
-            let el = elide_middle(text, val, px(vw), 12.0, sc, FontRole::UiRegular);
+            let el = elide_middle(text, val, vw_px, 12.0, sc, FontRole::UiRegular);
             draw_text_vcenter(
                 surf,
                 text,
-                px(x0 + 138),
+                val_x_px,
                 px(y),
                 px(22),
-                px(x0 + 138 + vw),
+                val_x_px + vw_px,
                 &el,
                 12.0,
                 sc,
@@ -1514,6 +1901,83 @@ fn paint_pane(
         y += 6;
         surf.fill_rect(px(x0 + sep_in), px(y), px(w - sep_in * 2), 1, line_col);
         y += 10;
+    } else if !it.meta_rows.is_empty() {
+        // 7.5. Power Command Palette metadata card (`HEX`/`RGB`/`HSL`/WCAG or Unit/Theme/Lang specs)
+        let row_h = 21;
+        let avail_h = (pr.y + pr.h - y - 54).max(row_h);
+        let fit_rows = (avail_h / row_h).max(1) as usize;
+        let max_rows = it.meta_rows.len().min(6).min(fit_rows);
+        if modern {
+            let card_x = x0 + 18;
+            let card_w = (w - 36).max(60);
+            let card_h = (max_rows as i32) * row_h + 12;
+            let rx = px(card_x);
+            let ry = px(y);
+            let rw = px(card_w);
+            let rh = px(card_h);
+            let r_c = ModernTokens::radius_px(tok.r_card, rw, rh, sc);
+            fill_rounded_rect(surf, rx, ry, rw, rh, r_c, tok.card2);
+            stroke_rounded_rect(surf, rx, ry, rw, rh, r_c, bw, tok.border);
+            y += 6;
+        }
+        let shown_meta: Vec<(Cow<'_, str>, Cow<'_, str>)> = it
+            .meta_rows
+            .iter()
+            .take(max_rows)
+            .map(|(l, v)| {
+                let tl = i18n::tr_dyn(l);
+                let tv = match v.as_str() {
+                    "Volume" => Cow::Borrowed(i18n::tr("Volume (measurement)")),
+                    "Power" => Cow::Borrowed(i18n::tr("Power (physics)")),
+                    _ => i18n::tr_dyn(v),
+                };
+                (tl, tv)
+            })
+            .collect();
+        let max_lbl_px = shown_meta
+            .iter()
+            .map(|(l, _)| text.measure_width(l, 12.0, sc, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0)
+            .max(px(76))
+            .min(px((w - 110).max(52)));
+        let lbl_end_px = px(x0 + 28) + max_lbl_px;
+        let val_x_px = lbl_end_px + px(10);
+        let vw_px = (px(x0 + w - 24) - val_x_px).max(px(40));
+        for (lbl, val) in &shown_meta {
+            draw_text_vcenter(
+                surf,
+                text,
+                px(x0 + 28),
+                px(y),
+                px(row_h),
+                lbl_end_px,
+                lbl,
+                12.0,
+                sc,
+                FontRole::UiRegular,
+                dim_col,
+            );
+            let el = text.elide_right(val, vw_px, 12.0, sc, FontRole::UiBold);
+            draw_text_vcenter(
+                surf,
+                text,
+                val_x_px,
+                px(y),
+                px(row_h),
+                val_x_px + vw_px,
+                &el,
+                12.0,
+                sc,
+                FontRole::UiBold,
+                text_col,
+            );
+            y += row_h;
+        }
+        if modern {
+            y += 6;
+        }
+        y += 10;
     }
 
     // 8. Action buttons (`Open`, `Run as administrator`, `Open file location`, `Copy path`, `Pin to Start`, ...)
@@ -1549,7 +2013,8 @@ fn paint_pane(
                 if sel {
                     stroke_rounded_rect(surf, rx, ry, rw, rh, r_pill, fbw, tok.accent_ink);
                 }
-                let el = text.elide_right(&act.label, px(btn_w - 56), 13.0, sc, FontRole::UiBold);
+                let disp_act = tr_action_label(&act.label);
+                let el = text.elide_right(&disp_act, px(btn_w - 56), 13.0, sc, FontRole::UiBold);
                 let tw = text.measure_width(&el, 13.0, sc, FontRole::UiBold);
                 let icon_px = px(15);
                 let gap_px = px(8);
@@ -1596,7 +2061,8 @@ fn paint_pane(
                     14.5 * sc,
                     tok.text,
                 );
-                let el = text.elide_right(&act.label, px(btn_w - 58), 13.0, sc, FontRole::UiRegular);
+                let disp_act = tr_action_label(&act.label);
+                let el = text.elide_right(&disp_act, px(btn_w - 58), 13.0, sc, FontRole::UiRegular);
                 draw_text_vcenter(
                     surf,
                     text,
@@ -1642,7 +2108,8 @@ fn paint_pane(
             15.0 * sc,
             pal.text,
         );
-        let el = text.elide_right(&act.label, px(w - 84), 13.0, sc, FontRole::UiRegular);
+        let disp_act = tr_action_label(&act.label);
+        let el = text.elide_right(&disp_act, px(w - 84), 13.0, sc, FontRole::UiRegular);
         draw_text_vcenter(
             surf,
             text,
@@ -1698,7 +2165,7 @@ fn paint_home_pane(
             px(y + 6),
             px(ctx.metrics.head_h - 6),
             px(x0 + w - 20),
-            "Recent searches",
+            i18n::tr("Recent searches"),
             12.0,
             sc,
             FontRole::UiBold,
@@ -1747,7 +2214,7 @@ fn paint_home_pane(
         }
     }
 
-    let st = index_status_text(ctx.status, ctx.cfg_cap_on);
+    let st = tr_index_status(ctx.status, ctx.cfg_cap_on);
     if !st.is_empty() {
         let el = text.elide_right(&st, px(w - 40), 12.0, sc, FontRole::UiRegular);
         draw_text_vcenter(
@@ -1860,7 +2327,7 @@ fn paint_box(
             by_px,
             bh_px,
             tx_px + tw_px,
-            "Type here to search",
+            i18n::tr("Type here to search"),
             15.0,
             sc,
             FontRole::UiRegular,
@@ -2036,6 +2503,7 @@ pub struct PillRenderCtx<'a> {
     pub theme: &'a ThemeSnapshot,
     pub taskbar_bg_override: Option<(u8, u8, u8)>,
     pub placeholder: &'a str,
+    pub custom_colors: Option<&'a Map<String, Value>>,
 }
 
 const PILL_FONT_LPX: f32 = 12.0;
@@ -2077,7 +2545,26 @@ pub fn render_pill_overlay(
     let bar_bg = ctx.taskbar_bg_override.unwrap_or(default_bar_bg);
     surf.clear(bar_bg);
 
-    let (pill_bg, pill_text, pill_hint, inactive_border) = if light {
+    let (pill_bg, pill_text, pill_hint, inactive_border) = if let Some(overrides) = ctx.custom_colors {
+        if modern && !overrides.is_empty() {
+            let mtok = resolve_modern_tokens(light, &ctx.theme.accent, Some(overrides));
+            (mtok.card, mtok.text, mtok.muted, mtok.border_strong)
+        } else if light {
+            (
+                (0xff, 0xff, 0xff),
+                (0x10, 0x14, 0x1e),
+                (0x66, 0x6e, 0x7c),
+                (0xc3, 0xca, 0xd8),
+            )
+        } else {
+            (
+                (0x23, 0x27, 0x33),
+                (0xff, 0xff, 0xff),
+                (0x9b, 0xa3, 0xb4),
+                (0x4a, 0x57, 0x72),
+            )
+        }
+    } else if light {
         (
             (0xff, 0xff, 0xff),
             (0x10, 0x14, 0x1e),
@@ -2144,10 +2631,10 @@ pub fn render_pill_overlay(
     );
 
     let (tx_px, tw_px) = pill_text_span_px(pw, sc, modern);
-    let placeholder = if ctx.placeholder.is_empty() {
-        "Type here to search"
+    let placeholder: Cow<'_, str> = if ctx.placeholder.is_empty() {
+        Cow::Borrowed(i18n::tr("Type here to search"))
     } else {
-        ctx.placeholder
+        i18n::tr_dyn(ctx.placeholder)
     };
 
     let caret_x_px = if ctx.query.is_empty() {
@@ -2158,7 +2645,7 @@ pub fn render_pill_overlay(
             0,
             ph,
             tx_px + tw_px,
-            placeholder,
+            &placeholder,
             PILL_FONT_LPX,
             sc,
             FontRole::UiRegular,
@@ -2346,6 +2833,7 @@ fn fill_rounded_rect_clipped_y(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect_clipped(
     surf: &mut ShmSurface,
     x: i32,
@@ -2679,6 +3167,108 @@ mod tests {
         assert!(theme::contrast_ratio_rgb(pal_light.box_text, pal_light.box_bg) >= 15.0);
     }
 
+    fn flyout_pixels(style: UiStyle, light: bool) -> Option<(ShmSurface, Palette, ModernTokens)> {
+        let mut text = TextEngine::new(None)?;
+        let mut icons = IconLoader::new();
+        let mut thumbs = crate::glyphs::ThumbCache::new(4);
+        let th = ThemeSnapshot {
+            apps_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+            shell_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+            accent: "#0078d7".into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        let status = crate::model::DaemonStatus::default();
+        let snippets = HashMap::new();
+        let (w, h, lw) = (760, 560, 380);
+        let ctx = RenderCtx {
+            w,
+            h,
+            lw,
+            scale: 1.0,
+            mode: LayoutMode::Full,
+            expanded: true,
+            box_top: true,
+            has_box: true,
+            metrics: FULL_METRICS,
+            query: "",
+            cur: 0,
+            anchor: None,
+            blink: false,
+            cat: 0,
+            rows: &[],
+            sel: -1,
+            tile: 0,
+            scroll: 0,
+            content_h: 0,
+            dragging_scrollbar: false,
+            selected_item: None,
+            actions: &[],
+            pane_focus: false,
+            act_sel: 0,
+            hover: None,
+            home: None,
+            status: &status,
+            cfg_cap_on: false,
+            snippets: &snippets,
+            light_override: Some(light),
+            ui_style: style,
+            theme: &th,
+            custom_colors: None,
+        };
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let pal = Palette::from_snapshot(&th, Some(light));
+        let tok = nfua_ui::palette::tokens_for(
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            light,
+            "#0078d7",
+        );
+        render_flyout_with_tokens(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx, &pal, &tok);
+        Some((surf, pal, tok))
+    }
+
+    fn count_px(surf: &ShmSurface, col: (u8, u8, u8)) -> usize {
+        surf.pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| (p[2], p[1], p[0]) == col)
+            .count()
+    }
+
+    #[test]
+    fn test_modern_flyout_has_no_classic_grey_and_titanium_neon_surfaces() {
+        for light in [false, true] {
+            let Some((surf, pal, tok)) = flyout_pixels(UiStyle::Modern, light) else {
+                return;
+            };
+            // Classic flat surfaces never leak into Modern.
+            for c in [pal.bg, pal.pane, pal.hover, pal.sel, pal.tile, pal.edge, pal.line] {
+                if c == tok.card || c == tok.canvas {
+                    continue; // Light white card can coincide with a Classic white.
+                }
+                assert!(count_px(&surf, c) < 40, "Classic grey {c:?} in Modern flyout (light={light})");
+            }
+            // Titanium Neon canvas fills the body; rounded corner is not the canvas.
+            assert!(count_px(&surf, tok.canvas) > 10_000, "canvas missing (light={light})");
+            let p = surf.pixels();
+            assert_ne!((p[2], p[1], p[0]), tok.canvas, "flyout corner must be rounded off");
+        }
+    }
+
+    #[test]
+    fn test_classic_flyout_unchanged_surfaces() {
+        let Some((surf, pal, tok)) = flyout_pixels(UiStyle::Classic, false) else {
+            return;
+        };
+        assert!(count_px(&surf, pal.bg) > 1_000, "Classic background must stay flat {:?}", pal.bg);
+        assert_eq!(count_px(&surf, tok.canvas), 0, "no Titanium Neon in Classic");
+        // Square bottom-right corner carries the 1 px Classic edge (no rounding, no mask).
+        let (w, h) = (surf.width() as usize, surf.height() as usize);
+        let i = ((h - 1) * w + (w - 1)) * 4;
+        let p = surf.pixels();
+        assert_eq!((p[i + 2], p[i + 1], p[i]), pal.edge, "Classic corner stays square");
+    }
+
     #[test]
     fn test_render_pill_overlay_offscreen_dark_and_light() {
         let mut surf = ShmSurface::new_offscreen(592, 68);
@@ -2704,6 +3294,7 @@ mod tests {
             theme: &th_dark,
             taskbar_bg_override: None,
             placeholder: "Type here to search",
+            custom_colors: None,
         };
         render_pill_overlay(&mut surf, &mut text, &mut icons, &ctx_dark);
         // Corner pixel (0, 0) matches Modern Dark taskbar bar_bg (0x1c, 0x1c, 0x1c) in BGRA
@@ -2774,8 +3365,248 @@ mod tests {
                     theme: &th,
                     taskbar_bg_override: None,
                     placeholder: "",
+                    custom_colors: None,
                 };
                 render_pill_overlay(&mut surf, &mut text, &mut icons, &ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn test_warm_cream_and_pastel_modern_colors_harmony_flyout_and_pill() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let mut thumbs = crate::glyphs::ThumbCache::new(4);
+
+        for preset_id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = nfua_common_rs::themes_gallery::find_theme(preset_id).unwrap();
+            let overrides = preset.modern_colors_map();
+            let tok = resolve_modern_tokens(true, preset.accent_hex, Some(&overrides));
+            assert_eq!(tok.canvas, preset.surface_bg, "{preset_id} canvas");
+            assert_eq!(tok.card, preset.card_bg, "{preset_id} card");
+            assert_eq!(tok.text, preset.text_fg, "{preset_id} text");
+            assert!(
+                theme::contrast_ratio_rgb(tok.text, tok.card) >= 4.5,
+                "{preset_id} text contrast"
+            );
+            assert!(
+                theme::contrast_ratio_rgb(tok.accent, tok.card) >= 3.5,
+                "{preset_id} accent contrast"
+            );
+
+            // Full flyout renders with Warm Cream / Pastel canvas & card pixels!
+            let th = ThemeSnapshot {
+                apps_mode: ThemeMode::Light,
+                shell_mode: ThemeMode::Light,
+                accent: preset.accent_hex.into(),
+                font_smoothing: theme::FontSmoothing::Off,
+            };
+            let status = DaemonStatus::default();
+            let snippets = HashMap::new();
+            let (w, h, lw) = (760, 560, 380);
+            let ctx = RenderCtx {
+                w,
+                h,
+                lw,
+                scale: 1.0,
+                mode: LayoutMode::Full,
+                expanded: true,
+                box_top: true,
+                has_box: true,
+                metrics: FULL_METRICS,
+                query: "",
+                cur: 0,
+                anchor: None,
+                blink: false,
+                cat: 0,
+                rows: &[],
+                sel: -1,
+                tile: 0,
+                scroll: 0,
+                content_h: 0,
+                dragging_scrollbar: false,
+                selected_item: None,
+                actions: &[],
+                pane_focus: false,
+                act_sel: 0,
+                hover: None,
+                home: None,
+                status: &status,
+                cfg_cap_on: false,
+                snippets: &snippets,
+                light_override: Some(true),
+                ui_style: UiStyle::Modern,
+                theme: &th,
+                custom_colors: Some(&overrides),
+            };
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            render_flyout(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx);
+            assert!(
+                count_px(&surf, preset.surface_bg) > 10_000,
+                "{preset_id}: canvas pixels missing"
+            );
+            assert!(
+                count_px(&surf, preset.card_bg) > 10_000,
+                "{preset_id}: card pixels missing"
+            );
+
+            // Pill overlay renders using harmonized Warm Cream / Pastel surfaces
+            let tb_bg = preset.taskbar_tint_hex.and_then(theme::hex_to_rgb);
+            let mut pill_surf = ShmSurface::new_offscreen(592, 68);
+            let pctx = PillRenderCtx {
+                scale: 2.0,
+                query: preset.name,
+                cur: 0,
+                anchor: None,
+                blink: false,
+                pane_focus: false,
+                light_override: Some(true),
+                ui_style: UiStyle::Modern,
+                theme: &th,
+                taskbar_bg_override: tb_bg,
+                placeholder: "Type here to search",
+                custom_colors: Some(&overrides),
+            };
+            render_pill_overlay(&mut pill_surf, &mut text, &mut icons, &pctx);
+            if let Some(bg) = tb_bg {
+                let px = pill_surf.pixels();
+                assert_eq!((px[2], px[1], px[0]), bg, "{preset_id} pill corner bar bg");
+            }
+            let idx = ((34usize * 592usize) + 520usize) * 4;
+            let px = pill_surf.pixels();
+            assert_eq!(
+                (px[idx + 2], px[idx + 1], px[idx]),
+                preset.card_bg,
+                "{preset_id} pill surface"
+            );
+        }
+    }
+
+    #[test]
+    fn test_color_swatch_unit_card_and_command_swatch_rendering() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let mut thumbs = crate::glyphs::ThumbCache::new(4);
+        let preset = nfua_common_rs::themes_gallery::find_theme("warm-cream").unwrap();
+        let overrides = preset.modern_colors_map();
+        let th = ThemeSnapshot {
+            apps_mode: ThemeMode::Light,
+            shell_mode: ThemeMode::Light,
+            accent: preset.accent_hex.into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        let status = DaemonStatus::default();
+        let snippets = HashMap::new();
+        let (w, h, lw) = (790, 646, 371);
+
+        // 1. Color swatch renders prominent #0078D7 square + metadata table cleanly
+        let col_item = crate::model::SearchItem::from_palette(
+            &crate::power_cmd::evaluate_color_inspector("#0078D7").unwrap(),
+        );
+        let acts = crate::model::build_actions(Some(&col_item), None);
+        let resp = crate::model::SearchResponse {
+            best: Some(col_item.clone()),
+            ..Default::default()
+        };
+        let (rows, content_h) = crate::model::build_rows(
+            "#0078D7",
+            0,
+            LayoutMode::Full,
+            FULL_METRICS,
+            lw,
+            None,
+            Some(&resp),
+            "",
+        );
+        let mut surf = ShmSurface::new_offscreen((w * 2) as u32, (h * 2) as u32);
+        let ctx = RenderCtx {
+            w,
+            h,
+            lw,
+            scale: 2.0,
+            mode: LayoutMode::Full,
+            expanded: true,
+            box_top: true,
+            has_box: true,
+            metrics: FULL_METRICS,
+            query: "#0078D7",
+            cur: 7,
+            anchor: None,
+            blink: false,
+            cat: 0,
+            rows: &rows,
+            sel: 1,
+            tile: 0,
+            scroll: 0,
+            content_h,
+            dragging_scrollbar: false,
+            selected_item: Some(&col_item),
+            actions: &acts,
+            pane_focus: false,
+            act_sel: 0,
+            hover: None,
+            home: None,
+            status: &status,
+            cfg_cap_on: false,
+            snippets: &snippets,
+            light_override: Some(true),
+            ui_style: UiStyle::Modern,
+            theme: &th,
+            custom_colors: Some(&overrides),
+        };
+        let (hits, _) = render_flyout(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx);
+        assert!(
+            count_px(&surf, (0, 120, 215)) > 15_000,
+            "color preview square must draw crisp #0078D7 pixels in both list & inspector"
+        );
+        assert!(hits.iter().any(|hz| hz.kind == HitKind::Act(0)));
+        assert!(hits.iter().any(|hz| hz.kind == HitKind::Act(2)));
+
+        // 2. Unit conversion card + 3. Theme command 4-swatch strip render without panics and show swatches
+        for item in [
+            crate::model::SearchItem::from_palette(
+                &crate::power_cmd::evaluate_unit_conversion("1000 mbps to mb/s").unwrap(),
+            ),
+            crate::model::SearchItem::from_palette(
+                &crate::power_cmd::evaluate_os_commands("theme sakura")[0],
+            ),
+        ] {
+            let acts = crate::model::build_actions(Some(&item), None);
+            let resp = crate::model::SearchResponse {
+                best: Some(item.clone()),
+                ..Default::default()
+            };
+            let (rows, content_h) = crate::model::build_rows(
+                &item.name,
+                0,
+                LayoutMode::Full,
+                FULL_METRICS,
+                lw,
+                None,
+                Some(&resp),
+                "",
+            );
+            let ctx2 = RenderCtx {
+                query: &item.name,
+                rows: &rows,
+                sel: 1,
+                content_h,
+                selected_item: Some(&item),
+                actions: &acts,
+                ..ctx
+            };
+            render_flyout(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx2);
+            for &[r, g, b] in &item.swatch_colors {
+                assert!(
+                    count_px(&surf, (r, g, b)) > 500,
+                    "swatch color {:?} missing for {}",
+                    (r, g, b),
+                    item.name
+                );
             }
         }
     }

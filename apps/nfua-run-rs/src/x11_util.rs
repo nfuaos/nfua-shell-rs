@@ -360,7 +360,7 @@ pub fn set_net_wm_icon(conn: &RustConnection, win: Window, atoms: &X11Atoms, ico
     for ic in icons {
         data.push(ic.w);
         data.push(ic.h);
-        for px in ic.rgba.chunks_exact(4) {
+        for px in ic.rgba.as_chunks::<4>().0 {
             let argb = ((px[3] as u32) << 24)
                 | ((px[0] as u32) << 16)
                 | ((px[1] as u32) << 8)
@@ -550,11 +550,10 @@ pub fn handle_selection_request(
             {
                 reply_prop = prop;
             }
-        } else if req.target == atoms.utf8_string
+        } else if (req.target == atoms.utf8_string
             || req.target == atoms.text_plain_utf8
-            || req.target == Atom::from(AtomEnum::STRING)
-        {
-            if conn
+            || req.target == Atom::from(AtomEnum::STRING))
+            && conn
                 .change_property8(
                     PropMode::REPLACE,
                     req.requestor,
@@ -563,9 +562,8 @@ pub fn handle_selection_request(
                     clip_text.as_bytes(),
                 )
                 .is_ok()
-            {
-                reply_prop = prop;
-            }
+        {
+            reply_prop = prop;
         }
     }
     let notify = SelectionNotifyEvent {

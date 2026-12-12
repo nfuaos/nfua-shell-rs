@@ -3,6 +3,7 @@
 //! detection, taskbar workarea resolution, and virtual desktop actions — matching
 //! `nfua-alttab/{windows.py, thumbs.py, x.py, bar.py, desktops.py}` 1:1.
 
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::paths;
 use nfua_common_rs::x11::{self, Rect};
@@ -71,6 +72,8 @@ pub struct Atoms {
     pub net_frame_extents: Atom,
     pub net_moveresize_window: Atom,
     pub net_supporting_wm_check: Atom,
+    pub net_supported: Atom,
+    pub nfua_wm_snap_rect: Atom,
     pub utf8_string: Atom,
     pub kde_desktop_file: Atom,
     pub gtk_application_id: Atom,
@@ -119,6 +122,8 @@ impl Atoms {
             net_frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
             net_moveresize_window: atom(b"_NET_MOVERESIZE_WINDOW")?,
             net_supporting_wm_check: atom(b"_NET_SUPPORTING_WM_CHECK")?,
+            net_supported: atom(b"_NET_SUPPORTED")?,
+            nfua_wm_snap_rect: atom(b"_NFUA_WM_SNAP_RECT")?,
             utf8_string: atom(b"UTF8_STRING")?,
             kde_desktop_file: atom(b"_KDE_NET_WM_DESKTOP_FILE")?,
             gtk_application_id: atom(b"_GTK_APPLICATION_ID")?,
@@ -215,7 +220,7 @@ pub fn is_valid_capture(data: &[u8], w: usize, h: usize) -> bool {
         }
     }
     if !has_rgb {
-        for chunk in data[..w * h * 4].chunks_exact(4) {
+        for chunk in data[..w * h * 4].as_chunks::<4>().0 {
             if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
                 has_rgb = true;
                 break;
@@ -274,10 +279,7 @@ pub fn is_valid_capture(data: &[u8], w: usize, h: usize) -> bool {
         y += sy;
     }
 
-    if pairs > 0 && nonzero >= (sampled / 10).max(2) && sharp * 20 > pairs * 19 {
-        return false;
-    }
-    true
+    !(pairs > 0 && nonzero >= (sampled / 10).max(2) && sharp * 20 > pairs * 19)
 }
 
 impl WindowTracker {
@@ -696,7 +698,7 @@ impl WindowTracker {
 
         let mut stacking = self.client_list(conn, true);
         stacking.reverse();
-        for w in stacking.into_iter().chain(clients.into_iter()) {
+        for w in stacking.into_iter().chain(clients) {
             if have.contains(&w) && seen.insert(w) {
                 ordered.push(w);
             }
@@ -1402,8 +1404,21 @@ impl WindowTracker {
         conn: &RustConnection,
         win: &WinInfo,
         free: (i32, i32, i32, i32),
+        tile: Option<(u32, u32, u32, u32, u32)>,
         timestamp: u32,
     ) {
+        if let Some((x0, y0, x1, y1, packed)) = tile {
+            let supported = self.get_u32_prop(conn, self.root, self.atoms.net_supported, 256);
+            if supported.contains(&self.atoms.nfua_wm_snap_rect) {
+                self.send_root_client_message(
+                    conn,
+                    win.xid,
+                    self.atoms.nfua_wm_snap_rect,
+                    [x0, y0, x1, y1, packed | (1 << 16)],
+                );
+                return;
+            }
+        }
         let ext = self.get_u32_prop(conn, win.xid, self.atoms.net_frame_extents, 4);
         let left = ext.first().copied().unwrap_or(0) as i32;
         let right = ext.get(1).copied().unwrap_or(0) as i32;
@@ -1460,7 +1475,7 @@ impl WindowTracker {
                 if !n.is_empty() && !is_default_desktop_name(n) {
                     n.to_string()
                 } else {
-                    format!("Desktop {}", i + 1)
+                    format!("{} {}", i18n::t(MsgKey::Desktop), i + 1)
                 }
             })
             .collect()
@@ -1656,7 +1671,7 @@ fn is_default_desktop_name(s: &str) -> bool {
 
 fn rgba_to_bgra_image(rgba: &[u8], w: u32, h: u32) -> RgbaImage {
     let mut bgra = vec![0u8; rgba.len()];
-    for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (src, dst) in rgba.as_chunks::<4>().0.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -1712,7 +1727,7 @@ mod tests {
         assert!(!is_valid_capture(&black, 32, 32));
 
         let mut solid = vec![0u8; 32 * 32 * 4];
-        for px in solid.chunks_exact_mut(4) {
+        for px in solid.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0x5f, 0x3a, 0x1e, 0xff]);
         }
         assert!(is_valid_capture(&solid, 32, 32));

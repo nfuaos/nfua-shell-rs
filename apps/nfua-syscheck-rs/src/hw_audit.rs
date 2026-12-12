@@ -408,8 +408,7 @@ fn usb_root_and_hubs(usb_name: &str, usb_all: &BTreeMap<String, UsbInfo>) -> (St
     let real = sysroot::realpath_under_sysroot(&format!("/sys/bus/usb/devices/{usb_name}"));
     let ctrl_bdf = real
         .split('/')
-        .filter(|p| is_pci_addr(p))
-        .next_back()
+        .rfind(|p| is_pci_addr(p))
         .unwrap_or("")
         .to_string();
 

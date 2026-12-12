@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::fs;
 
+use nfua_common_rs::i18n::{self, MsgKey};
 use serde_json::{json, Value};
 
 use crate::snapins;
@@ -118,6 +119,29 @@ impl Account {
         format!("System account for {what}")
     }
 
+    pub fn display_description(&self) -> String {
+        if let Some(txt) = user_builtin_text(&self.name) {
+            return i18n::tr_dyn(txt).into_owned();
+        }
+        if self.kind == "user" {
+            return if self.admin {
+                i18n::tr("Administrator").to_owned()
+            } else {
+                i18n::tr("Standard user").to_owned()
+            };
+        }
+        let what = if !self.full.is_empty() {
+            self.full.as_str()
+        } else {
+            self.name.as_str()
+        };
+        if i18n::current_locale() == "en" {
+            format!("System account for {what}")
+        } else {
+            format!("{}: {what}", i18n::t(MsgKey::System))
+        }
+    }
+
     #[allow(dead_code)]
     pub fn as_json(&self) -> Value {
         let mut sorted_groups = self.groups.clone();
@@ -150,6 +174,15 @@ pub struct Group {
 impl Group {
     pub fn description(&self) -> &'static str {
         group_description(&self.name)
+    }
+
+    pub fn display_description(&self) -> String {
+        let raw = group_description(&self.name);
+        if raw.is_empty() {
+            String::new()
+        } else {
+            i18n::tr_dyn(raw).into_owned()
+        }
     }
 
     pub fn all_members(&self) -> Vec<String> {
@@ -425,7 +458,7 @@ impl UsersSnapshot {
             ka.cmp(&kb)
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
-        groups.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        groups.sort_by_key(|a| a.name.to_ascii_lowercase());
 
         Self { accounts, groups }
     }

@@ -69,21 +69,15 @@ pub fn parse_line(line: &str) -> Option<HistoryEntry> {
         return None;
     }
     let rest = &line[22..];
-    let (kind, after_kind) = if let Some(r) = rest.strip_prefix("heard ") {
-        ("heard", r)
-    } else if let Some(r) = rest.strip_prefix("confirmed ") {
-        ("confirmed", r)
-    } else {
-        return None;
-    };
+    let (kind, after_kind) = rest
+        .strip_prefix("heard ")
+        .map(|r| ("heard", r))
+        .or_else(|| rest.strip_prefix("confirmed ").map(|r| ("confirmed", r)))?;
     let (left, right) = after_kind.rsplit_once(" -> ")?;
-    let (ok, say_raw) = if let Some(s) = right.strip_prefix("OK: ") {
-        (true, s)
-    } else if let Some(s) = right.strip_prefix("NO: ") {
-        (false, s)
-    } else {
-        return None;
-    };
+    let (ok, say_raw) = right
+        .strip_prefix("OK: ")
+        .map(|s| (true, s))
+        .or_else(|| right.strip_prefix("NO: ").map(|s| (false, s)))?;
 
     // Strip optional trailing ` [lang]` and ` in N ms` from `left`
     let mut heard_lit = left.trim_end();

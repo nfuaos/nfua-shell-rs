@@ -4,6 +4,7 @@
 //! heap capacity before release and never logged or formatted via `Debug`/`Display`.
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{compiler_fence, Ordering};
 
 const PR_SET_DUMPABLE: libc::c_int = 4;
@@ -115,6 +116,66 @@ impl Drop for SecretBuf {
     }
 }
 
+/// Owned UTF-8 string whose full heap allocation is volatile-zeroed on drop (panic-safe).
+#[derive(Default)]
+pub struct ZeroizedString(String);
+
+impl ZeroizedString {
+    #[cfg(test)]
+    pub fn from_string(s: String) -> Self {
+        Self(s)
+    }
+}
+
+/// Pasted bytes as a wiped-on-drop string, reusing the buffer when it is valid UTF-8 and wiping
+/// it right away when it has to be converted, so no plain copy is left behind.
+pub fn zeroized_from_bytes(bytes: Vec<u8>) -> ZeroizedString {
+    match String::from_utf8(bytes) {
+        Ok(s) => ZeroizedString(s),
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            let s = String::from_utf8_lossy(&raw).into_owned();
+            wipe_vec_full(&mut raw);
+            ZeroizedString(s)
+        }
+    }
+}
+
+impl Deref for ZeroizedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<String> for ZeroizedString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl FromIterator<char> for ZeroizedString {
+    fn from_iter<T: IntoIterator<Item = char>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl fmt::Debug for ZeroizedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizedString([REDACTED])")
+    }
+}
+
+impl Drop for ZeroizedString {
+    fn drop(&mut self) {
+        // SAFETY: Zeroing the entire allocated backing buffer of `String` before freeing.
+        unsafe {
+            wipe_vec_full(self.0.as_mut_vec());
+        }
+    }
+}
+
 /// Volatile-zero every byte in a slice so the compiler cannot elide the wipe.
 pub fn wipe_slice(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
@@ -199,27 +260,83 @@ pub fn is_test_mode() -> bool {
     std::env::var("NFUA_POLKIT_USE_SESSION_BUS").as_deref() == Ok("1")
 }
 
-/// Disable core dumps (`RLIMIT_CORE = 0`) and ptrace/dumpability (`PR_SET_DUMPABLE = 0`)
-/// when handling secrets outside a test harness.
-pub fn harden_memory(force: bool) -> bool {
-    if !force && is_test_mode() {
-        return false;
-    }
-    let mut ok = true;
-    let lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `setrlimit` with a valid `rlimit` struct pointer.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } != 0 {
-        ok = false;
-    }
-    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall.
-    if unsafe { libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        ok = false;
-    }
-    ok
+const PR_GET_DUMPABLE: libc::c_int = 3;
+
+/// The process-level switches that keep a typed password out of core files and away from
+/// ptrace. A trait so the fail-closed logic can be tested without changing the test process.
+pub trait HardeningOps {
+    /// `setrlimit(RLIMIT_CORE, 0/0)`; `true` on success.
+    fn set_core_limit_zero(&self) -> bool;
+    /// Current `(soft, hard)` core limit, `None` when it cannot be read.
+    fn core_limit(&self) -> Option<(u64, u64)>;
+    /// `prctl(PR_SET_DUMPABLE, 0)`; `true` on success.
+    fn set_not_dumpable(&self) -> bool;
+    /// `prctl(PR_GET_DUMPABLE)`, `None` when it cannot be read.
+    fn dumpable(&self) -> Option<i32>;
 }
+
+/// The real switches of this process.
+pub struct ProcessHardening;
+
+impl HardeningOps for ProcessHardening {
+    fn set_core_limit_zero(&self) -> bool {
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `setrlimit` with a valid `rlimit` struct pointer.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) == 0 }
+    }
+
+    fn core_limit(&self) -> Option<(u64, u64)> {
+        let mut lim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `getrlimit` writes into our valid `rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) } != 0 {
+            return None;
+        }
+        Some((lim.rlim_cur, lim.rlim_max))
+    }
+
+    fn set_not_dumpable(&self) -> bool {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` is a standard Linux syscall.
+        unsafe { libc::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 }
+    }
+
+    fn dumpable(&self) -> Option<i32> {
+        // SAFETY: `prctl(PR_GET_DUMPABLE)` takes no pointers and returns the flag.
+        let v = unsafe { libc::prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        (v >= 0).then_some(v)
+    }
+}
+
+/// Apply both switches, then read them back: `true` only when core files are off (0/0) and the
+/// process is not dumpable. A call that reports success but leaves the old value counts as failed.
+pub fn apply_hardening(ops: &dyn HardeningOps) -> bool {
+    let core_set = ops.set_core_limit_zero();
+    let dump_set = ops.set_not_dumpable();
+    let core_ok = core_set && ops.core_limit() == Some((0, 0));
+    let dump_ok = dump_set && ops.dumpable() == Some(0);
+    core_ok && dump_ok
+}
+
+/// Whether this process may ask for a password at all: test harnesses skip the hardening, a real
+/// session needs core dumps (`RLIMIT_CORE = 0`) and ptrace/dumpability (`PR_SET_DUMPABLE = 0`)
+/// both verified off. Fails closed.
+pub fn secrets_allowed_with(test_mode: bool, ops: &dyn HardeningOps) -> bool {
+    test_mode || apply_hardening(ops)
+}
+
+/// [`secrets_allowed_with`] for this process.
+pub fn secrets_allowed() -> bool {
+    secrets_allowed_with(is_test_mode(), &ProcessHardening)
+}
+
+/// Text when password prompts are refused because the memory hardening failed.
+pub const HARDENING_FAILED_LOG: &str = "memory hardening failed (RLIMIT_CORE=0 or \
+     PR_SET_DUMPABLE=0 could not be set and verified); refusing password prompts";
 
 #[cfg(test)]
 mod tests {
@@ -257,5 +374,93 @@ mod tests {
         let mut arr = *b"super-secret-token";
         wipe_slice(&mut arr);
         assert!(arr.iter().all(|&b| b == 0));
+    }
+
+    struct FakeOps {
+        core_set: bool,
+        core_after: Option<(u64, u64)>,
+        dump_set: bool,
+        dump_after: Option<i32>,
+    }
+
+    impl HardeningOps for FakeOps {
+        fn set_core_limit_zero(&self) -> bool {
+            self.core_set
+        }
+        fn core_limit(&self) -> Option<(u64, u64)> {
+            self.core_after
+        }
+        fn set_not_dumpable(&self) -> bool {
+            self.dump_set
+        }
+        fn dumpable(&self) -> Option<i32> {
+            self.dump_after
+        }
+    }
+
+    const GOOD: FakeOps = FakeOps {
+        core_set: true,
+        core_after: Some((0, 0)),
+        dump_set: true,
+        dump_after: Some(0),
+    };
+
+    #[test]
+    fn test_hardening_is_verified_and_fails_closed() {
+        assert!(apply_hardening(&GOOD));
+        // Each failed or unverified switch refuses secrets outside tests.
+        let bad = [
+            FakeOps {
+                core_set: false,
+                ..GOOD
+            },
+            FakeOps {
+                core_after: Some((0, 4096)),
+                ..GOOD
+            },
+            FakeOps {
+                core_after: None,
+                ..GOOD
+            },
+            FakeOps {
+                dump_set: false,
+                ..GOOD
+            },
+            FakeOps {
+                dump_after: Some(1),
+                ..GOOD
+            },
+            FakeOps {
+                dump_after: None,
+                ..GOOD
+            },
+        ];
+        for ops in &bad {
+            assert!(!apply_hardening(ops));
+            assert!(!secrets_allowed_with(false, ops));
+            // Test harnesses still work (they never hold a real password).
+            assert!(secrets_allowed_with(true, ops));
+        }
+        assert!(secrets_allowed_with(false, &GOOD));
+    }
+
+    #[test]
+    fn test_zeroized_string_wipes_capacity_on_drop() {
+        let mut raw = String::with_capacity(64);
+        raw.push_str("secret-copy-123");
+        let cap = raw.capacity();
+        let zs = ZeroizedString::from_string(raw);
+        assert_eq!(&*zs, "secret-copy-123");
+        assert_eq!(format!("{zs:?}"), "ZeroizedString([REDACTED])");
+        assert!(cap >= 64);
+        drop(zs);
+    }
+
+    #[test]
+    fn test_zeroized_from_bytes_keeps_text_and_replaces_bad_utf8() {
+        let ok = zeroized_from_bytes(b"pa\xd1\x97ss".to_vec());
+        assert_eq!(&*ok, "paїss");
+        let bad = zeroized_from_bytes(b"ab\xffcd".to_vec());
+        assert_eq!(&*bad, "ab\u{FFFD}cd");
     }
 }

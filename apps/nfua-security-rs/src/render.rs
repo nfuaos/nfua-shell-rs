@@ -9,6 +9,7 @@ use crate::checks::{self, Tile, BAD, GOOD, OFF, ORDER, UNKNOWN, WARN};
 use crate::icons::{IconKind, SecurityIcons};
 use crate::launch;
 use crate::probes::Probe;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::blit_rgba_to_bgra;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -16,6 +17,8 @@ use nfua_common_rs::modern_ui::{
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const WIN_DEFAULT_W: i32 = 1160;
@@ -149,7 +152,11 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+        Self::from_tokens(ModernTokens::from_mode_accent(light, accent_hex))
+    }
+
+    pub fn from_tokens(tok: ModernTokens) -> Self {
+        let light = tok.is_light;
         let accent = tok.accent;
         let accent_ink = tok.accent_ink;
         let accent_hover = if light {
@@ -158,8 +165,16 @@ impl Palette {
             mix_rgb(accent, (255, 255, 255), 0.14)
         };
 
+        let ensure_dual = |seed: Rgb, a: Rgb, b: Rgb| -> Rgb {
+            let mut c = theme::ensure_visible_on_bg(seed, a, 4.5);
+            if theme::contrast_ratio_rgb(c, b) < 4.5 {
+                c = theme::ensure_visible_on_bg(c, b, 4.5);
+            }
+            c
+        };
+
         // Semantic text/status colors meeting WCAG AA >= 4.5 on both card and canvas
-        let (good, warn, bad) = if light {
+        let (good_seed, warn_seed, bad_seed) = if light {
             (
                 mix_rgb(tok.success, (0, 0, 0), 0.30),
                 mix_rgb(tok.warning, (0, 0, 0), 0.36),
@@ -168,14 +183,19 @@ impl Palette {
         } else {
             (tok.success, tok.warning, tok.danger)
         };
-        let off = tok.muted;
+        let good = ensure_dual(good_seed, tok.card, tok.canvas);
+        let warn = ensure_dual(warn_seed, tok.card, tok.canvas);
+        let bad = ensure_dual(bad_seed, tok.card, tok.canvas);
+        let mut off = ensure_dual(tok.muted, tok.card, tok.canvas);
+        if theme::contrast_ratio_rgb(off, tok.card2) < 4.5 {
+            off = theme::ensure_visible_on_bg(off, tok.card2, 4.5);
+        }
 
-        let (pill_good_bg, pill_warn_bg, pill_bad_bg, pill_bad_fg, gate_bg) = if light {
+        let (pill_good_bg, pill_warn_bg, pill_bad_bg, gate_bg) = if light {
             (
                 mix_rgb(tok.card, tok.success, 0.13),
                 mix_rgb(tok.card, tok.warning, 0.15),
                 mix_rgb(tok.card, tok.danger, 0.12),
-                bad,
                 mix_rgb(tok.card, tok.warning, 0.18),
             )
         } else {
@@ -183,16 +203,26 @@ impl Palette {
                 mix_rgb(tok.card, tok.success, 0.18),
                 mix_rgb(tok.card, tok.warning, 0.18),
                 mix_rgb(tok.card, tok.danger, 0.20),
-                mix_rgb(tok.danger, (255, 255, 255), 0.18),
                 mix_rgb(tok.card, tok.warning, 0.22),
             )
         };
+        let pill_good_fg = ensure_dual(good, pill_good_bg, tok.card);
+        let pill_warn_fg = ensure_dual(warn, pill_warn_bg, tok.card);
+        let pill_bad_fg = ensure_dual(
+            if light { bad } else { mix_rgb(tok.danger, (255, 255, 255), 0.22) },
+            pill_bad_bg,
+            tok.card,
+        );
 
-        let link = if light {
-            mix_rgb(accent, (0, 0, 0), 0.14)
-        } else {
-            accent
-        };
+        let link = theme::ensure_visible_on_bg(
+            if light {
+                mix_rgb(accent, (0, 0, 0), 0.14)
+            } else {
+                accent
+            },
+            tok.card,
+            4.5,
+        );
 
         Self {
             tok,
@@ -203,7 +233,7 @@ impl Palette {
             nav_sel_border: mix_rgb(tok.border, accent, if light { 0.28 } else { 0.42 }),
             nav_sel_text: tok.text,
             text: tok.text,
-            text_dim: tok.muted,
+            text_dim: off,
             text_disabled: mix_rgb(tok.muted, tok.card, 0.40),
             heading: tok.text,
             tile: tok.card,
@@ -215,15 +245,15 @@ impl Palette {
             bad,
             off,
             pill_good_bg,
-            pill_good_fg: good,
+            pill_good_fg,
             pill_warn_bg,
-            pill_warn_fg: warn,
+            pill_warn_fg,
             pill_bad_bg,
             pill_bad_fg,
             pill_off_bg: tok.card2,
-            pill_off_fg: tok.muted,
+            pill_off_fg: off,
             pill_dis_bg: tok.card2,
-            pill_dis_fg: tok.muted,
+            pill_dis_fg: off,
             gate_bg,
             gate_border: mix_rgb(tok.border, tok.warning, 0.50),
             gate_text: tok.text,
@@ -263,7 +293,7 @@ impl Palette {
     pub fn pill_spec(&self, t: Option<&Tile>) -> (&'static str, Rgb, Rgb, Rgb) {
         let Some(tile) = t else {
             return (
-                "Checking\u{2026}",
+                i18n::tr("Checking\u{2026}"),
                 self.pill_off_bg,
                 self.pill_off_fg,
                 self.tok.muted,
@@ -271,7 +301,7 @@ impl Palette {
         };
         if tile.dismissed {
             return (
-                "Dismissed",
+                i18n::tr("Dismissed"),
                 self.pill_dis_bg,
                 self.pill_dis_fg,
                 self.tok.muted,
@@ -279,36 +309,283 @@ impl Palette {
         }
         match tile.state.as_str() {
             GOOD => (
-                "Protected",
+                i18n::tr("Protected"),
                 self.pill_good_bg,
                 self.pill_good_fg,
                 self.tok.success,
             ),
             WARN => (
-                "Review",
+                i18n::tr("Review"),
                 self.pill_warn_bg,
                 self.pill_warn_fg,
                 self.tok.warning,
             ),
             BAD => (
-                "Action needed",
+                i18n::tr("Action needed"),
                 self.pill_bad_bg,
                 self.pill_bad_fg,
                 self.tok.danger,
             ),
             OFF => (
-                "Optional",
+                i18n::tr("Optional"),
                 self.pill_off_bg,
                 self.pill_off_fg,
                 self.tok.muted,
             ),
             _ => (
-                "Unknown",
+                i18n::tr("Unknown"),
                 self.pill_off_bg,
                 self.pill_off_fg,
                 self.tok.muted,
             ),
         }
+    }
+}
+
+/// Translate any display string produced by read-only checks or status helpers
+/// without altering underlying JSON schemas or CLI outputs.
+pub fn tr_display(s: &str) -> Cow<'_, str> {
+    if i18n::current_locale() == "en" || s.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    let direct = i18n::tr_dyn(s);
+    if direct.as_ref() != s {
+        return direct;
+    }
+    match s {
+        "Public network" => return Cow::Borrowed(i18n::tr("Public Network")),
+        "today" => return Cow::Borrowed(i18n::tr("Today")),
+        "yesterday" => return Cow::Borrowed(i18n::tr("Yesterday")),
+        "never" => return Cow::Borrowed(i18n::tr("Never")),
+        "Set" => return Cow::Borrowed(i18n::tr("On")),
+        _ => {}
+    }
+    if let Some(rest) = s.strip_prefix("Not checked: ") {
+        if let Some(app_lbl) = rest.strip_suffix(" is not installed") {
+            return Cow::Owned(format!(
+                "{}: {} \u{2014} {}",
+                i18n::tr("Unknown"),
+                tr_display(app_lbl),
+                i18n::tr("Not installed")
+            ));
+        }
+    }
+    if let Some(app_lbl) = s.strip_suffix(" is not installed.") {
+        return Cow::Owned(format!("{app_lbl}: {}", i18n::tr("Not installed")));
+    }
+    if let Some(rest) = s.strip_prefix("Block everything (") {
+        if let Some(k) = rest.strip_suffix(')') {
+            let kt = match k {
+                "private" => i18n::tr("Private"),
+                "public" => i18n::tr("Public Network"),
+                _ => k,
+            };
+            return Cow::Owned(format!("{} ({kt})", i18n::tr("Block")));
+        }
+    }
+    if s == "Off \u{2014} recommended to turn on" {
+        return Cow::Owned(format!(
+            "{} \u{2014} {}",
+            i18n::tr("Off"),
+            i18n::tr("Turn on Firewall")
+        ));
+    }
+    if let Some((num_part, _)) = s.split_once(" security update") {
+        if s.ends_with(" waiting") {
+            return Cow::Owned(format!(
+                "{num_part} {} \u{2014} {}",
+                i18n::tr("security updates"),
+                i18n::tr("Available")
+            ));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("No security updates waiting (") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            let count_txt = inner
+                .split_whitespace()
+                .next()
+                .unwrap_or(inner);
+            return Cow::Owned(format!(
+                "{} ({count_txt} {})",
+                i18n::tr("Up to date"),
+                i18n::tr("other update")
+            ));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Not checked for updates for ") {
+        if let Some(n) = rest.strip_suffix(" days") {
+            return Cow::Owned(format!(
+                "{} ({n} {})",
+                i18n::tr("Not checked for updates yet"),
+                i18n::tr("Days")
+            ));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Newest restore point is ") {
+        if let Some(n) = rest.strip_suffix(" days old") {
+            return Cow::Owned(format!(
+                "{} ({n} {})",
+                i18n::tr("Restore points"),
+                i18n::tr("Days")
+            ));
+        }
+    }
+    if let Some(ago) = s.strip_prefix("Newest point ") {
+        return Cow::Owned(format!("{}: {}", i18n::tr("Newest"), tr_display(ago)));
+    }
+    if let Some(rest) = s.strip_prefix("Last backup was ") {
+        if let Some(n) = rest.strip_suffix(" days ago") {
+            return Cow::Owned(format!(
+                "{}: {n} {}",
+                i18n::tr("Backup"),
+                i18n::tr("Days")
+            ));
+        }
+    }
+    if let Some(ago) = s.strip_prefix("Last backup ") {
+        return Cow::Owned(format!("{}: {}", i18n::tr("Backup"), tr_display(ago)));
+    }
+    if let Some(n) = s.strip_suffix(" days ago") {
+        return Cow::Owned(format!("{n} {}", i18n::tr("Days")));
+    }
+    if let Some(n) = s.strip_suffix(" days old") {
+        return Cow::Owned(format!("{n} {}", i18n::tr("Days")));
+    }
+    if let Some(rest) = s.strip_prefix("Part of the system is not encrypted (") {
+        if let Some(list) = rest.strip_suffix(')') {
+            return Cow::Owned(format!("{}: {list}", i18n::tr("Not encrypted")));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Found (version ") {
+        if let Some(v) = rest.strip_suffix(')') {
+            return Cow::Owned(format!(
+                "{} ({} {v})",
+                i18n::tr("Installed"),
+                i18n::tr("Version")
+            ));
+        }
+    }
+    if s.starts_with("Secure Boot is switched on in the PC's firmware settings") {
+        return Cow::Owned(format!(
+            "{}: {}",
+            i18n::tr("Secure Boot"),
+            i18n::tr("Installed")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("On (") {
+        if let Some(u) = rest.strip_suffix(')') {
+            return Cow::Owned(format!("{} ({u})", i18n::tr("On")));
+        }
+    }
+    if s.starts_with("Automatic sign-in is enabled by your choice:") {
+        return Cow::Borrowed(i18n::tr(
+            "Choose the account that signs in automatically when this PC starts. Your keyring stays unlocked for apps; the lock screen still protects your session.",
+        ));
+    }
+    if s.contains(" without a password") {
+        if let Some((num_part, _)) = s.split_once(' ') {
+            return Cow::Owned(format!(
+                "{num_part} \u{2014} {}",
+                i18n::tr("Accounts without a password")
+            ));
+        }
+    }
+    if let Some((num_part, _)) = s.split_once(" firmware update") {
+        if s.ends_with(" available") {
+            return Cow::Owned(format!(
+                "{num_part} {} \u{2014} {}",
+                i18n::tr("firmware update"),
+                i18n::tr("Available")
+            ));
+        }
+    }
+    if let Some(age) = s.strip_prefix("No updates found, but the list is ") {
+        return Cow::Owned(format!(
+            "{} ({})",
+            i18n::tr("Updates"),
+            tr_display(age)
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("ClamAV ") {
+        if let Some((ver, _)) = rest.split_once(" (package clamav)") {
+            return Cow::Owned(format!("ClamAV {ver} ({} clamav)", i18n::tr("Package")));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("Virus definitions are ") {
+        if let Some(n) = rest.strip_suffix(" days old") {
+            return Cow::Owned(format!(
+                "{}: {n} {}",
+                i18n::tr("Virus scanner"),
+                i18n::tr("Days")
+            ));
+        }
+    }
+    if s.starts_with("CPU hardware mitigations guard against ") {
+        return Cow::Borrowed(i18n::tr(
+            "Disabling mitigations removes speculative-execution protections to maximize CPU speed. Never run untrusted code in this mode.",
+        ));
+    }
+    let parts: Vec<&str> = s.split(", ").collect();
+    if parts.len() == 3 {
+        if let (Some(mn), Some(vn), Some(na)) = (
+            parts[0].strip_suffix(" mitigated"),
+            parts[1].strip_suffix(" vulnerable"),
+            parts[2].strip_suffix(" not affected"),
+        ) {
+            return Cow::Owned(format!(
+                "{mn} {}, {vn} {}, {na} {}",
+                i18n::tr("Protected"),
+                i18n::tr("Warning"),
+                i18n::tr("not affected")
+            ));
+        }
+    }
+    if let Some((when_part, rest)) = s.split_once(" (") {
+        if let Some(ago_part) = rest.strip_suffix(')') {
+            let wt = tr_display(when_part);
+            let at = tr_display(ago_part);
+            if wt.as_ref() != when_part || at.as_ref() != ago_part {
+                return Cow::Owned(format!("{wt} ({at})"));
+            }
+        }
+    }
+    Cow::Borrowed(s)
+}
+
+fn tr_summary_subtitle(ordered: &[Tile], sum: &checks::Summary) -> String {
+    if i18n::current_locale() == "en" {
+        return sum.text.clone();
+    }
+    if !sum.bad.is_empty() {
+        let who = if sum.bad.len() == 1 {
+            ordered
+                .iter()
+                .find(|t| t.id == sum.bad[0])
+                .map(|t| i18n::tr(checks::title_of(&t.id)).to_string())
+                .unwrap_or_else(|| sum.bad[0].clone())
+        } else {
+            i18n::format_items_count(i18n::current_locale(), sum.bad.len())
+        };
+        format!("{}: {who}", i18n::tr("Needs attention"))
+    } else if !sum.warn.is_empty() {
+        let who = if sum.warn.len() == 1 {
+            ordered
+                .iter()
+                .find(|t| t.id == sum.warn[0])
+                .map(|t| i18n::tr(checks::title_of(&t.id)).to_string())
+                .unwrap_or_else(|| sum.warn[0].clone())
+        } else {
+            i18n::format_items_count(i18n::current_locale(), sum.warn.len())
+        };
+        format!("{}: {who}", i18n::tr("Attention recommended"))
+    } else if !sum.unknown.is_empty() {
+        format!(
+            "{} ({})",
+            i18n::tr("Mostly protected"),
+            i18n::format_items_count(i18n::current_locale(), sum.unknown.len())
+        )
+    } else {
+        tr_display(&sum.text).into_owned()
     }
 }
 
@@ -385,10 +662,6 @@ fn draw_surface_card(
     let bw = (1.0 * scale).round().max(1.0) as i32;
     fill_rounded_rect(surf, x, y, w, h, r, pal.tile_hover);
     stroke_rounded_rect(surf, x, y, w, h, r, bw, pal.tile_line_hover);
-    if !pal.tok.is_light && w > r * 2 + 4 {
-        let spec = mix_rgb(pal.tile_hover, (255, 255, 255), 0.14);
-        surf.fill_rect(x + r, y + bw, w - r * 2, bw, spec);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -873,9 +1146,10 @@ pub fn render_frame(
         let gpad_x = s(18);
         let gpad_y = s(8);
         let max_gw = (right_w - gpad_x * 2 - s(24)).max(s(80));
+        let gate_disp = tr_display(state.gate_text);
         gate_lines = wrap_lines(
             text,
-            state.gate_text,
+            &gate_disp,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1089,9 +1363,9 @@ pub fn render_frame(
         );
 
         let title = if pid == "home" {
-            "Home"
+            i18n::tr("Home")
         } else {
-            checks::title_of(pid)
+            i18n::tr(checks::title_of(pid))
         };
 
         let has_dot = pid != "home" && state.tiles.contains_key(pid);
@@ -1155,6 +1429,21 @@ pub fn render_frame(
         let (c_asc, _, c_lh) = text.line_metrics(10.0, scale, FontRole::UiRegular);
         let btx = lx + logo_sz + s(10);
         let bty = fy + (footer_h - (b_lh + c_lh + s(1))) / 2;
+        let footer_max_w = (nav_w - s(10) - btx).max(s(24));
+        let brand_lbl = text.elide_right(
+            i18n::tr("NFUA Security"),
+            footer_max_w,
+            11.5,
+            scale,
+            FontRole::UiBold,
+        );
+        let sub_lbl = text.elide_right(
+            i18n::tr("Read-only posture monitor"),
+            footer_max_w,
+            10.0,
+            scale,
+            FontRole::UiRegular,
+        );
         draw_text_clipped(
             surf,
             text,
@@ -1163,7 +1452,7 @@ pub fn render_frame(
             nav_w - s(10),
             0,
             win_h,
-            "NFUA Security",
+            &brand_lbl,
             11.5,
             scale,
             FontRole::UiBold,
@@ -1177,7 +1466,7 @@ pub fn render_frame(
             nav_w - s(10),
             0,
             win_h,
-            "Read-only posture monitor",
+            &sub_lbl,
             10.0,
             scale,
             FontRole::UiRegular,
@@ -1219,8 +1508,10 @@ fn render_home_page(
     let mut cy = viewport_y + pad_y - state.scroll_y;
 
     // ------------------------------------------------------------------ Top Utility Header Row
-    let (about_w, btn_h) = measure_button(text, "About", scale, false, 74, false);
-    let (theme_w, _) = measure_button(text, "Theme \u{25be}", scale, false, 84, false);
+    let about_lbl = i18n::tr("About");
+    let theme_lbl = i18n::tr("Theme \u{25be}");
+    let (about_w, btn_h) = measure_button(text, about_lbl, scale, false, 74, false);
+    let (theme_w, _) = measure_button(text, theme_lbl, scale, false, 84, false);
     let btn_gap = s(8);
 
     let about_r = Rect::new(content_x + content_w - about_w, cy, about_w, btn_h);
@@ -1229,6 +1520,13 @@ fn render_home_page(
     let (pg_asc, pg_desc, _) = text.line_metrics(17.0, scale, FontRole::UiBold);
     let pg_y = cy + (btn_h - (pg_asc + pg_desc)) / 2 + pg_asc;
     let title_max_x = (theme_r.x - s(12)).max(content_x + s(60));
+    let overview_lbl = text.elide_right(
+        i18n::tr("Security Overview"),
+        (title_max_x - content_x).max(s(40)),
+        17.0,
+        scale,
+        FontRole::UiBold,
+    );
     let pg_w = draw_text_clipped(
         surf,
         text,
@@ -1237,7 +1535,7 @@ fn render_home_page(
         title_max_x,
         clip_y0,
         clip_y1,
-        "Security Overview",
+        &overview_lbl,
         17.0,
         scale,
         FontRole::UiBold,
@@ -1245,11 +1543,18 @@ fn render_home_page(
     );
 
     let when_str = if state.checking {
-        "Scanning\u{2026}".to_string()
+        i18n::tr("Scanning\u{2026}").to_string()
     } else {
         state
             .checked_at
-            .map(|t| format!("Checked {}", checks::fmt_time_hm(t)))
+            .map(|t| {
+                let hm = checks::fmt_time_hm(t);
+                if i18n::current_locale() == "en" {
+                    format!("Checked {hm}")
+                } else {
+                    format!("{}: {hm}", i18n::tr("Last checked"))
+                }
+            })
             .unwrap_or_default()
     };
     if !when_str.is_empty() && content_x + pg_w + s(80) < title_max_x {
@@ -1276,7 +1581,7 @@ fn render_home_page(
         text,
         icons,
         theme_r,
-        "Theme \u{25be}",
+        theme_lbl,
         None,
         ButtonStyle::Header,
         state.hovered == Some(&HitTarget::ThemeBtn),
@@ -1291,7 +1596,7 @@ fn render_home_page(
         text,
         icons,
         about_r,
-        "About",
+        about_lbl,
         None,
         ButtonStyle::Header,
         state.hovered == Some(&HitTarget::AboutBtn),
@@ -1335,44 +1640,47 @@ fn render_home_page(
     let (hero_icon_kind, hero_vivid, hero_title, hero_sub) = match &summary_opt {
         Some(sum) => {
             let headline = match sum.state.as_str() {
-                GOOD => "Protected".to_string(),
-                WARN => "Attention recommended".to_string(),
-                BAD => "Action needed".to_string(),
-                _ => sum.title.clone(),
+                GOOD => i18n::tr("Protected").to_string(),
+                WARN => i18n::tr("Attention recommended").to_string(),
+                BAD => i18n::tr("Action needed").to_string(),
+                _ => tr_display(&sum.title).into_owned(),
             };
             (
                 IconKind::for_state(&sum.state),
                 pal.state_vivid(&sum.state),
                 headline,
-                sum.text.clone(),
+                tr_summary_subtitle(&ordered, sum),
             )
         }
         None => (
             IconKind::AppShield,
             pal.accent,
-            "Scanning security posture\u{2026}".to_string(),
-            "Running read-only checks across firewall, updates, backups, and system integrity."
-                .to_string(),
+            i18n::tr("Scanning security posture\u{2026}").to_string(),
+            i18n::tr(
+                "Running read-only checks across firewall, updates, backups, and system integrity.",
+            )
+            .to_string(),
         ),
     };
 
     let cta_label = if state.checking {
-        "Scanning\u{2026}"
+        i18n::tr("Scanning\u{2026}")
     } else {
-        "Refresh scan"
+        i18n::tr("Refresh scan")
     };
     let (cta_w, cta_h) = measure_button(text, cta_label, scale, true, 128, true);
-    let stack_cta = content_w < s(640);
 
     let hero_pad_x = s(22);
     let hero_pad_y = s(20);
     let med_sz = s(64);
     let hero_ico_sz = s(38).max(24) as u32;
     let hero_tx = content_x + hero_pad_x + med_sz + s(18);
+    let unstacked_right = content_x + content_w - hero_pad_x - cta_w - s(16);
+    let stack_cta = content_w < s(640) || (unstacked_right - hero_tx) < s(260);
     let hero_right_limit = if stack_cta {
         content_x + content_w - hero_pad_x
     } else {
-        content_x + content_w - hero_pad_x - cta_w - s(16)
+        unstacked_right
     };
     let hero_tw = (hero_right_limit - hero_tx).max(s(140));
 
@@ -1392,16 +1700,16 @@ fn render_home_page(
         let n_dis = sum.dismissed.len();
 
         if n_good > 0 {
-            chips.push((
-                format!("{n_good} Passed"),
-                pal.pill_good_bg,
-                pal.pill_good_fg,
-                pal.tok.success,
-            ));
+            let lbl = if i18n::current_locale() == "en" {
+                format!("{n_good} Passed")
+            } else {
+                format!("{n_good} {}", i18n::tr("Protected"))
+            };
+            chips.push((lbl, pal.pill_good_bg, pal.pill_good_fg, pal.tok.success));
         }
         if n_bad > 0 {
             chips.push((
-                format!("{n_bad} Critical"),
+                format!("{n_bad} {}", i18n::tr("Critical")),
                 pal.pill_bad_bg,
                 pal.pill_bad_fg,
                 pal.tok.danger,
@@ -1409,15 +1717,15 @@ fn render_home_page(
         }
         if n_warn > 0 {
             let lbl = if n_warn == 1 {
-                "1 Warning".to_string()
+                i18n::tr("1 Warning").to_string()
             } else {
-                format!("{n_warn} Warnings")
+                format!("{n_warn} {}", i18n::tr("Warnings"))
             };
             chips.push((lbl, pal.pill_warn_bg, pal.pill_warn_fg, pal.tok.warning));
         }
         if n_opt > 0 {
             chips.push((
-                format!("{n_opt} Optional"),
+                format!("{n_opt} {}", i18n::tr("Optional")),
                 pal.pill_off_bg,
                 pal.pill_off_fg,
                 pal.tok.muted,
@@ -1425,7 +1733,7 @@ fn render_home_page(
         }
         if n_dis > 0 {
             chips.push((
-                format!("{n_dis} Dismissed"),
+                format!("{n_dis} {}", i18n::tr("Dismissed")),
                 pal.pill_dis_bg,
                 pal.pill_dis_fg,
                 pal.tok.muted,
@@ -1436,7 +1744,8 @@ fn render_home_page(
     // Wrap summary chips cleanly across rows if needed
     let chip_gap_x = s(8);
     let chip_gap_y = s(6);
-    let mut chip_rows: Vec<Vec<(String, Rgb, Rgb, Rgb, i32, i32)>> = Vec::new();
+    type ChipItem = (String, Rgb, Rgb, Rgb, i32, i32);
+    let mut chip_rows: Vec<Vec<ChipItem>> = Vec::new();
     if !chips.is_empty() {
         let mut cur_row = Vec::new();
         let mut cur_w = 0i32;
@@ -1604,7 +1913,7 @@ fn render_home_page(
         content_x + content_w,
         clip_y0,
         clip_y1,
-        "Security & system checks",
+        i18n::tr("Security & system checks"),
         15.0,
         scale,
         FontRole::UiBold,
@@ -1654,7 +1963,7 @@ fn render_home_page(
         } else {
             "\u{25b8}"
         };
-        let toggle_lbl = format!("Dismissed ({}) {arrow}", dismissed_areas.len());
+        let toggle_lbl = format!("{} ({}) {arrow}", i18n::tr("Dismissed"), dismissed_areas.len());
         let tw = text.measure_width(&toggle_lbl, 15.0, scale, FontRole::UiBold);
         let toggle_r = Rect::new(content_x, cy, tw + s(10), h2_lh + s(6));
         let toggle_hov = state.hovered == Some(&HitTarget::DismissedToggle);
@@ -1838,7 +2147,7 @@ fn render_tile_grid(
             let title_x = badge_x + badge_sz + s(12);
             let title_max_w = (pill_x - s(8) - title_x).max(s(40));
             let title_elided = text.elide_right(
-                checks::title_of(area),
+                i18n::tr(checks::title_of(area)),
                 title_max_w,
                 14.5,
                 scale,
@@ -1864,9 +2173,16 @@ fn render_tile_grid(
             let inner_w = (r.w - pad_x * 2).max(40);
             let mut iy = badge_y + badge_sz + s(10);
             let status_txt = match tile_opt {
-                None => "Checking\u{2026}".to_string(),
-                Some(t) if t.dismissed => format!("{} (dismissed)", t.status),
-                Some(t) => t.status.clone(),
+                None => i18n::tr("Checking\u{2026}").to_string(),
+                Some(t) if t.dismissed => {
+                    let st = tr_display(&t.status);
+                    if i18n::current_locale() == "en" {
+                        format!("{st} (dismissed)")
+                    } else {
+                        format!("{st} ({})", i18n::tr("Dismissed"))
+                    }
+                }
+                Some(t) => tr_display(&t.status).into_owned(),
             };
             let st_lines = wrap_lines(text, &status_txt, 12.0, scale, FontRole::UiRegular, inner_w);
             for line in st_lines.iter().take(2) {
@@ -1903,12 +2219,30 @@ fn render_tile_grid(
                 let by = r.y + r.h - pad_bot - btn_h;
                 let mut drew_action = false;
 
+                let has_dismiss_btn = matches!(t.state.as_str(), WARN | OFF | UNKNOWN);
+                let dlbl = if t.dismissed {
+                    i18n::tr("Restore")
+                } else {
+                    i18n::tr("Dismiss")
+                };
+                let (dw, dh) = if has_dismiss_btn {
+                    measure_button(text, dlbl, scale, false, 68, false)
+                } else {
+                    (0, btn_h)
+                };
+
                 if let Some(ref fix) = t.fix {
                     if matches!(t.state.as_str(), WARN | BAD | OFF) && !t.dismissed {
                         let primary = matches!(t.state.as_str(), WARN | BAD);
+                        let fix_lbl = tr_display(&fix.label);
                         let (btn_w, bh) =
-                            measure_button(text, &fix.label, scale, true, 72, false);
-                        let br = Rect::new(bx, by, btn_w.min(inner_w), bh);
+                            measure_button(text, &fix_lbl, scale, true, 72, false);
+                        let max_fix_w = if has_dismiss_btn {
+                            (inner_w - dw - s(8)).max(s(90))
+                        } else {
+                            inner_w
+                        };
+                        let br = Rect::new(bx, by, btn_w.min(max_fix_w), bh);
                         let b_hov =
                             state.hovered == Some(&HitTarget::TileFixBtn(area_str.clone()));
                         draw_button(
@@ -1916,7 +2250,7 @@ fn render_tile_grid(
                             text,
                             icons,
                             br,
-                            &fix.label,
+                            &fix_lbl,
                             None,
                             if primary {
                                 ButtonStyle::Primary
@@ -1942,9 +2276,7 @@ fn render_tile_grid(
                     }
                 }
 
-                if matches!(t.state.as_str(), WARN | OFF | UNKNOWN) {
-                    let dlbl = if t.dismissed { "Restore" } else { "Dismiss" };
-                    let (dw, dh) = measure_button(text, dlbl, scale, false, 68, false);
+                if has_dismiss_btn {
                     let dr = Rect::new(bx, by, dw, dh);
                     if dr.x + dr.w <= r.x + r.w - pad_x + s(4) {
                         let d_hov =
@@ -1985,7 +2317,7 @@ fn render_tile_grid(
                         r.x + r.w - pad_x,
                         clip_y0,
                         clip_y1,
-                        "View details \u{2192}",
+                        i18n::tr("View details \u{2192}"),
                         11.5,
                         scale,
                         FontRole::UiRegular,
@@ -2036,12 +2368,14 @@ fn render_area_page(
     let mut cy = viewport_y + pad_y - state.scroll_y;
 
     // ------------------------------------------------------------------ Top Utility Row
-    let (about_w, btn_h) = measure_button(text, "About", scale, false, 74, false);
-    let (theme_w, _) = measure_button(text, "Theme \u{25be}", scale, false, 84, false);
+    let about_lbl = i18n::tr("About");
+    let theme_lbl = i18n::tr("Theme \u{25be}");
+    let (about_w, btn_h) = measure_button(text, about_lbl, scale, false, 74, false);
+    let (theme_w, _) = measure_button(text, theme_lbl, scale, false, 84, false);
     let ref_lbl = if state.checking {
-        "Scanning\u{2026}"
+        i18n::tr("Scanning\u{2026}")
     } else {
-        "Refresh"
+        i18n::tr("Refresh")
     };
     let (ref_w, _) = measure_button(text, ref_lbl, scale, false, 88, true);
     let btn_gap = s(8);
@@ -2052,7 +2386,11 @@ fn render_area_page(
 
     let (crumb_asc, crumb_desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let crumb_y = cy + (btn_h - (crumb_asc + crumb_desc)) / 2 + crumb_asc;
-    let crumb_full = format!("Security Overview  /  {}", checks::title_of(area));
+    let crumb_full = format!(
+        "{}  /  {}",
+        i18n::tr("Security Overview"),
+        i18n::tr(checks::title_of(area))
+    );
     let crumb_max_x = (ref_r.x - s(10)).max(content_x + s(60));
     let crumb_txt = text.elide_right(
         &crumb_full,
@@ -2096,7 +2434,7 @@ fn render_area_page(
         text,
         icons,
         theme_r,
-        "Theme \u{25be}",
+        theme_lbl,
         None,
         ButtonStyle::Header,
         state.hovered == Some(&HitTarget::ThemeBtn),
@@ -2111,7 +2449,7 @@ fn render_area_page(
         text,
         icons,
         about_r,
-        "About",
+        about_lbl,
         None,
         ButtonStyle::Header,
         state.hovered == Some(&HitTarget::AboutBtn),
@@ -2164,12 +2502,17 @@ fn render_area_page(
     let (pill_w, pill_h) = measure_pill(text, ptxt, scale);
 
     let status_lines = match tile_opt {
-        None => vec!["Checking\u{2026}".to_string()],
+        None => vec![i18n::tr("Checking\u{2026}").to_string()],
         Some(t) => {
+            let st_tr = tr_display(&t.status);
             let st_txt = if t.dismissed {
-                format!("{}  (dismissed)", t.status)
+                if i18n::current_locale() == "en" {
+                    format!("{st_tr}  (dismissed)")
+                } else {
+                    format!("{st_tr}  ({})", i18n::tr("Dismissed"))
+                }
             } else {
-                t.status.clone()
+                st_tr.into_owned()
             };
             wrap_lines(text, &st_txt, 13.5, scale, FontRole::UiRegular, tw_avail)
         }
@@ -2177,7 +2520,8 @@ fn render_area_page(
 
     let note_lines = match tile_opt {
         Some(t) if !t.note.is_empty() => {
-            wrap_lines(text, &t.note, 12.0, scale, FontRole::UiRegular, inner_full_w)
+            let note_tr = tr_display(&t.note);
+            wrap_lines(text, &note_tr, 12.0, scale, FontRole::UiRegular, inner_full_w)
         }
         _ => Vec::new(),
     };
@@ -2188,16 +2532,17 @@ fn render_area_page(
         if let Some(ref fix) = t.fix {
             let primary = matches!(t.state.as_str(), WARN | BAD) && !t.dismissed;
             let installed = launch::argv_of(fix, state.probe).is_some();
+            let fix_lbl = tr_display(&fix.label).into_owned();
             let (w, h) = measure_button(
                 text,
-                &fix.label,
+                &fix_lbl,
                 scale,
                 button_is_bold(if primary { ButtonStyle::Primary } else { ButtonStyle::Secondary }, installed),
                 92,
                 false,
             );
             action_btns.push((
-                fix.label.clone(),
+                fix_lbl,
                 primary,
                 installed,
                 HitTarget::AreaFixBtn(area_str.clone()),
@@ -2207,16 +2552,17 @@ fn render_area_page(
         }
         for (idx, m) in t.more.iter().enumerate() {
             let installed = launch::argv_of(m, state.probe).is_some();
+            let m_lbl = tr_display(&m.label).into_owned();
             let (w, h) = measure_button(
                 text,
-                &m.label,
+                &m_lbl,
                 scale,
                 button_is_bold(ButtonStyle::Secondary, installed),
                 92,
                 false,
             );
             action_btns.push((
-                m.label.clone(),
+                m_lbl,
                 false,
                 installed,
                 HitTarget::AreaMoreLink(area_str.clone(), idx),
@@ -2228,7 +2574,8 @@ fn render_area_page(
 
     let act_gap_x = s(10);
     let act_gap_y = s(8);
-    let mut act_rows: Vec<Vec<(String, bool, bool, HitTarget, i32, i32)>> = Vec::new();
+    type ActionBtnItem = (String, bool, bool, HitTarget, i32, i32);
+    let mut act_rows: Vec<Vec<ActionBtnItem>> = Vec::new();
     if !action_btns.is_empty() {
         let mut cur = Vec::new();
         let mut cur_w = 0i32;
@@ -2317,7 +2664,7 @@ fn render_area_page(
             clip_y1,
         );
 
-        let title_str = checks::title_of(area);
+        let title_str = i18n::tr(checks::title_of(area));
         let title_max_w = if tile_opt.is_some() {
             (tw_avail - pill_w - s(12)).max(s(80))
         } else {
@@ -2460,9 +2807,10 @@ fn render_area_page(
         cy += s(12);
         let mpad_x = s(16);
         let mpad_y = s(10);
+        let msg_tr = tr_display(state.last_message);
         let mlines = wrap_lines(
             text,
-            state.last_message,
+            &msg_tr,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2502,13 +2850,19 @@ fn render_area_page(
         let tpad_y = s(14);
         let sw_w = s(44);
         let sw_h = s(24);
-        let state_lbl = if t.dismissed { "On" } else { "Off" };
-        let state_lbl_w = text.measure_width("Off", 12.0, scale, FontRole::UiBold);
+        let on_lbl = i18n::tr("On");
+        let off_lbl = i18n::tr("Off");
+        let state_lbl = if t.dismissed { on_lbl } else { off_lbl };
+        let state_lbl_w = text
+            .measure_width(on_lbl, 12.0, scale, FontRole::UiBold)
+            .max(text.measure_width(off_lbl, 12.0, scale, FontRole::UiBold));
         let right_block_w = state_lbl_w + s(10) + sw_w;
         let text_max_w = (content_w - tpad_x * 2 - right_block_w - s(16)).max(s(120));
 
         let (ttl_asc, _, ttl_lh) = text.line_metrics(13.0, scale, FontRole::UiBold);
-        let desc = "Hide this recommendation from the Security Overview summary until its status changes.";
+        let desc = i18n::tr(
+            "Hide this recommendation from the Security Overview summary until its status changes.",
+        );
         let desc_lines = wrap_lines(text, desc, 11.5, scale, FontRole::UiRegular, text_max_w);
         let (d_asc, _, d_lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
         let text_h = ttl_lh + s(4) + (desc_lines.len().max(1) as i32) * (d_lh + s(2)) - s(2);
@@ -2521,6 +2875,13 @@ fn render_area_page(
             draw_surface_card(surf, card_r.x, card_r.y, card_r.w, card_r.h, hov, scale, pal);
 
             let mut ty = card_r.y + tpad_y;
+            let ttl_txt = text.elide_right(
+                i18n::tr("Dismiss this recommendation"),
+                text_max_w,
+                13.0,
+                scale,
+                FontRole::UiBold,
+            );
             draw_text_clipped(
                 surf,
                 text,
@@ -2529,7 +2890,7 @@ fn render_area_page(
                 card_r.x + tpad_x + text_max_w,
                 clip_y0,
                 clip_y1,
-                "Dismiss this recommendation",
+                &ttl_txt,
                 13.0,
                 scale,
                 FontRole::UiBold,
@@ -2600,7 +2961,7 @@ fn render_area_page(
             content_x + content_w,
             clip_y0,
             clip_y1,
-            "System details",
+            i18n::tr("System details"),
             15.0,
             scale,
             FontRole::UiBold,
@@ -2613,25 +2974,30 @@ fn render_area_page(
         let col_gap = s(24);
         let row_pad_y = s(9);
 
+        let mut tr_details: Vec<(String, String)> = Vec::with_capacity(t.details.len());
         let mut max_key_w = 0i32;
-        for [k, _] in &t.details {
-            max_key_w = max_key_w.max(text.measure_width(k, 12.0, scale, FontRole::UiRegular));
+        for [k, v] in &t.details {
+            let kt = tr_display(k).into_owned();
+            let vt = tr_display(v).into_owned();
+            max_key_w = max_key_w.max(text.measure_width(&kt, 12.0, scale, FontRole::UiRegular));
+            tr_details.push((kt, vt));
         }
         max_key_w = max_key_w.min((content_w - dpad_x * 2 - col_gap) / 2);
         let val_x = content_x + dpad_x + max_key_w + col_gap;
         let val_w = (content_x + content_w - dpad_x - val_x).max(s(80));
 
-        let mut wrapped_rows: Vec<(&str, Vec<String>, i32)> = Vec::with_capacity(t.details.len());
+        let mut wrapped_rows: Vec<(String, Vec<String>, i32)> = Vec::with_capacity(tr_details.len());
         let mut inner_h = 0i32;
-        for (idx, [k, v]) in t.details.iter().enumerate() {
-            let vlines = wrap_lines(text, v, 12.0, scale, FontRole::UiRegular, val_w);
+        let total_rows = tr_details.len();
+        for (idx, (kt, vt)) in tr_details.into_iter().enumerate() {
+            let vlines = wrap_lines(text, &vt, 12.0, scale, FontRole::UiRegular, val_w);
             let n = vlines.len().max(1) as i32;
             let rh = n * (body_lh + s(2)) - s(2);
             inner_h += rh;
-            if idx + 1 < t.details.len() {
+            if idx + 1 < total_rows {
                 inner_h += row_pad_y * 2 + bw;
             }
-            wrapped_rows.push((k.as_str(), vlines, rh));
+            wrapped_rows.push((kt, vlines, rh));
         }
         inner_h = inner_h.max(body_lh);
         let card_h = inner_h + dpad_y * 2;
@@ -2640,11 +3006,10 @@ fn render_area_page(
             draw_card(surf, content_x, cy, content_w, card_h, scale, &pal.tok);
 
             let divider_col = mix_rgb(pal.tok.card, pal.tok.border, 0.75);
-            let total_rows = wrapped_rows.len();
             let mut ry = cy + dpad_y;
             for (idx, (k, vlines, rh)) in wrapped_rows.into_iter().enumerate() {
                 // Narrow windows cap the key column at half the card: elide, never cut a glyph.
-                let key_txt = text.elide_right(k, max_key_w, 12.0, scale, FontRole::UiRegular);
+                let key_txt = text.elide_right(&k, max_key_w, 12.0, scale, FontRole::UiRegular);
                 draw_text_clipped(
                     surf,
                     text,
@@ -2700,7 +3065,7 @@ fn render_area_page(
     if !t.source.is_empty() {
         cy += s(12);
         let (sm_asc, _, sm_lh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        let src_line = format!("Read from: {}", t.source);
+        let src_line = format!("{} {}", i18n::tr("Read from:"), t.source);
         let slines = wrap_lines(text, &src_line, 11.0, scale, FontRole::UiRegular, content_w);
         for line in &slines {
             draw_text_clipped(
@@ -2759,7 +3124,12 @@ mod tests {
 
     #[test]
     fn test_modern_tokens_c6_titanium_neon() {
-        let dark = Palette::for_mode(false, "#3898ff");
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        let dark = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
         assert_eq!(dark.window, (0x06, 0x07, 0x09));
         assert_eq!(dark.nav, (0x0c, 0x0e, 0x13));
         assert_eq!(dark.tile, (0x12, 0x15, 0x1c));
@@ -2773,7 +3143,11 @@ mod tests {
         assert_eq!(dark.tok.r_pill, 999);
         assert_eq!(dark.tok.accent_bar_w, 4);
 
-        let light = Palette::for_mode(true, "#0078d7");
+        let light = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+        ));
         assert_eq!(light.window, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.nav, (0xef, 0xf1, 0xf6));
         assert_eq!(light.tile, (0xff, 0xff, 0xff));
@@ -2840,5 +3214,82 @@ mod tests {
             layout.hover_at(Some((20, 20))),
             Some(HitTarget::TileFixBtn("account".into()))
         );
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_and_widths() {
+        struct LocaleReset(String);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _guard = LocaleReset(i18n::active_locale());
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(tr_display("Firewall").as_ref(), "Брандмауер");
+        assert_eq!(tr_display("Turn on Firewall").as_ref(), "Увімкнути брандмауер");
+        assert_eq!(tr_display("System details").as_ref(), "Деталі системи");
+        assert_eq!(tr_display("Public network").as_ref(), "Публічна мережа");
+        assert!(tr_display("3 security updates waiting").contains("оновлення безпеки"));
+        assert!(tr_display("2 mitigated, 1 vulnerable, 5 not affected").contains("не зачеплено"));
+
+        let pal = Palette::for_mode(false, "#3898ff");
+        assert_eq!(pal.pill_spec(None).0, "Перевірка…");
+
+        if let Some(mut text) = TextEngine::new(None) {
+            let scale = 2.0f32;
+            let label = i18n::tr("Allow an app through the firewall");
+            let (w, _) = measure_button(&mut text, label, scale, true, 92, false);
+            let tw = text.measure_width(label, 12.0, scale, FontRole::UiBold);
+            assert!(w >= tw + 56, "Ukrainian button width must fit full label");
+
+            let mut icons = SecurityIcons::new();
+            let mut surf = ShmSurface::new_offscreen(2320, 1520);
+            let mut tiles = HashMap::new();
+            for &area in ORDER {
+                tiles.insert(
+                    area.to_string(),
+                    Tile {
+                        id: area.to_string(),
+                        title: checks::title_of(area).to_string(),
+                        state: WARN.to_string(),
+                        tier: "recommended".into(),
+                        status: "Off — recommended to turn on".into(),
+                        details: vec![
+                            ["Firewall".into(), "Off".into()],
+                            ["Starts with the PC".into(), "No".into()],
+                        ],
+                        note: "Turning on the firewall helps block unexpected incoming connections from the network.".into(),
+                        fix: Some(checks::Action::new("Turn on Firewall", "nfua-firewall", &["--page", "onoff"])),
+                        more: vec![checks::Action::new("Allow an app through the firewall", "nfua-firewall", &["--page", "apps"])],
+                        source: "nfua-firewall --list --json".into(),
+                        took: 0.01,
+                        dismissed: area == "mitigations",
+                    },
+                );
+            }
+            let probe = Probe::from_env(HashMap::new());
+            for page in ["home", "firewall"] {
+                let st = ViewState {
+                    page,
+                    tiles: &tiles,
+                    checking: false,
+                    checked_at: Some(1_700_000_000.0),
+                    gate_text: crate::safety::READONLY_GATE,
+                    last_message: "",
+                    last_message_area: None,
+                    dismissed_expanded: true,
+                    scroll_y: 0,
+                    dragging_scroll: false,
+                    hovered: None,
+                    light: false,
+                    accent_hex: "#3898ff",
+                    scale,
+                    probe: &probe,
+                };
+                let layout = render_frame(&mut surf, &mut text, &mut icons, &st);
+                assert!(!layout.hits.is_empty());
+            }
+        }
     }
 }

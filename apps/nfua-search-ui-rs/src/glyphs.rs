@@ -8,8 +8,10 @@ use std::path::Path;
 
 use nfua_common_rs::assets;
 use nfua_common_rs::icon_loader::{blit_rgba_to_bgra, IconLoader, IconPixmap};
+use nfua_common_rs::modern_ui::{fill_rounded_rect, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme;
 use tiny_skia::{
     Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
@@ -458,6 +460,23 @@ pub fn draw_item_icon(
     let cy = y as f32 + size_px as f32 / 2.0;
 
     match item.item_type.as_str() {
+        "color" => {
+            if let Some([r, g, b]) = item.color_rgb {
+                draw_color_swatch_icon(surf, x, y, size_px, (r, g, b), scale);
+                return;
+            }
+        }
+        "command" => {
+            if item.swatch_colors.len() >= 4 {
+                draw_palette_quad_icon(surf, x, y, size_px, &item.swatch_colors[..4], scale);
+                return;
+            }
+            if item.cmd_kind == "lang" && !item.badge.is_empty() {
+                let bg = item.color_rgb.map(|[r, g, b]| (r, g, b)).unwrap_or((0, 120, 215));
+                draw_lang_badge_icon(surf, text, (x, y, size_px), &item.badge, bg, scale);
+                return;
+            }
+        }
         "web" => {
             draw_glyph(surf, icons, GlyphKind::Search, cx, cy, size_px as f32 * 0.82, fg_rgb);
             return;
@@ -593,7 +612,8 @@ fn draw_doc_badge_icon(
     // Centered crisp extension letters (at >= 36px physical, e.g. 20px+ @ 200%)
     if size_px >= 32 {
         let logical_font = ((size_px as f32 / scale) * 0.28).clamp(5.5, 15.0);
-        let lbl = if ext.len() > 4 { &ext[..4] } else { ext };
+        let end = ext.char_indices().nth(4).map_or(ext.len(), |(i, _)| i);
+        let lbl = &ext[..end];
         let lw = text.measure_width(lbl, logical_font, scale, FontRole::UiBold);
         let (asc, _, lh) = text.line_metrics(logical_font, scale, FontRole::UiBold);
         let tx = px + (pw - lw) / 2;
@@ -669,12 +689,12 @@ fn load_png_thumb(path: &Path, max_w: u32, max_h: u32) -> Option<IconPixmap> {
     match out.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(raw),
         png::ColorType::Rgb => {
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
@@ -709,4 +729,113 @@ fn load_png_thumb(path: &Path, max_w: u32, max_h: u32) -> Option<IconPixmap> {
         h: dh,
         rgba: scaled,
     })
+}
+
+/// Draw a crisp visual color preview square for Color Swatch results.
+pub fn draw_color_swatch_icon(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    size_px: i32,
+    rgb: (u8, u8, u8),
+    scale: f32,
+) {
+    let rad = ModernTokens::radius_px(6, size_px, size_px, scale).max(3);
+    let bw = scale.round().clamp(1.0, 2.0) as i32;
+    let border = if theme::contrast_ink(rgb) != (255, 255, 255) {
+        (48, 52, 60)
+    } else {
+        (215, 222, 232)
+    };
+    fill_rounded_rect(surf, x, y, size_px, size_px, rad, rgb);
+    stroke_rounded_rect(surf, x, y, size_px, size_px, rad, bw, border);
+}
+
+/// Draw a crisp 2x2 palette quad swatch badge for `theme` and `wallpaper` commands.
+fn draw_palette_quad_icon(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    size_px: i32,
+    swatches: &[[u8; 3]],
+    scale: f32,
+) {
+    if swatches.len() < 4 {
+        return;
+    }
+    let gap = (scale.round() as i32).max(1);
+    let half = ((size_px - gap) / 2).max(4);
+    let coords = [
+        (x, y, swatches[0]),
+        (x + half + gap, y, swatches[1]),
+        (x, y + half + gap, swatches[2]),
+        (x + half + gap, y + half + gap, swatches[3]),
+    ];
+    let sub_r = ModernTokens::radius_px(3, half, half, scale).max(1);
+    for (sx, sy, [r, g, b]) in coords {
+        let col = (r, g, b);
+        fill_rounded_rect(surf, sx, sy, half, half, sub_r, col);
+        let bd = if theme::contrast_ink(col) != (255, 255, 255) {
+            (72, 76, 86)
+        } else {
+            (180, 188, 200)
+        };
+        stroke_rounded_rect(surf, sx, sy, half, half, sub_r, 1, bd);
+    }
+}
+
+/// Draw a crisp language code badge square (e.g. `UK`, `EN`, `DE`, `JA`).
+fn draw_lang_badge_icon(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    rect: (i32, i32, i32),
+    code: &str,
+    bg: (u8, u8, u8),
+    scale: f32,
+) {
+    let (x, y, size_px) = rect;
+    let rad = ModernTokens::radius_px(6, size_px, size_px, scale).max(3);
+    let bw = scale.round().clamp(1.0, 2.0) as i32;
+    let ink = theme::contrast_ink(bg);
+    let border = if ink != (255, 255, 255) {
+        (56, 62, 72)
+    } else {
+        (208, 218, 232)
+    };
+    fill_rounded_rect(surf, x, y, size_px, size_px, rad, bg);
+    stroke_rounded_rect(surf, x, y, size_px, size_px, rad, bw, border);
+    let short: String = code.chars().take(4).collect();
+    let font_lpx = ((size_px as f32 / scale) * (if short.len() <= 2 { 0.42 } else { 0.30 })).clamp(7.0, 20.0);
+    let tw = text.measure_width(&short, font_lpx, scale, FontRole::UiBold);
+    let (asc, _, lh) = text.line_metrics(font_lpx, scale, FontRole::UiBold);
+    let tx = x + (size_px - tw) / 2;
+    let ty = y + (size_px - lh) / 2 + asc;
+    surf.draw_text(
+        text,
+        tx.max(x + 1),
+        ty,
+        x + size_px - 1,
+        &short,
+        font_lpx,
+        scale,
+        FontRole::UiBold,
+        ink,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_doc_badge_icon_ukrainian_utf8_extension_never_panics() {
+        let mut surf = ShmSurface::new_offscreen(128, 128);
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        // Cyrillic extensions > 4 bytes ("УКР" = 6 bytes, "ТЕКСТ" = 10 bytes) must not panic.
+        for ext in ["УКР", "ТЕКСТ", "ЇЖАК", "ІЄЇҐ", "DOCX", "HTML5"] {
+            draw_doc_badge_icon(&mut surf, &mut text, 8, 8, 64, ext, 2.0);
+        }
+    }
 }

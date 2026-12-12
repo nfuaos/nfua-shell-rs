@@ -32,10 +32,10 @@ Computer Management (compmgmt.msc) for NFUA OS.
 
     nfua-compmgmt [SNAP-IN]          open Computer Management (or bring it to the front) on a
                                      snap-in: taskschd, eventvwr, fsmgmt, lusrmgr, users, groups,
-                                     perfmon, devmgmt, diskmgmt, services, wmimgmt, compmgmt
+                                     perfmon, devmgmt, msinfo, diskmgmt, services, compmgmt
                                      (with or without .msc)
     nfua-compmgmt --list [--json]    the console tree: every node, where it comes from and its
-                                     state (embed / window / not_installed / builtin / absent);
+                                     state (embed / window / not_installed / missing / builtin);
                                      read-only, no window
     nfua-compmgmt --status           JSON: running, pid, the node shown, the hosted apps and their
                                      processes, theme fields (also when not running)
@@ -95,7 +95,7 @@ fn state_path() -> PathBuf {
         .join("state.json")
 }
 
-fn stopped_state(cfg_path: &PathBuf) -> Map<String, Value> {
+fn stopped_state(cfg_path: &std::path::Path) -> Map<String, Value> {
     let mut st = Map::new();
     st.insert("visible".into(), json!(false));
     let setting = config::read(cfg_path)
@@ -112,6 +112,7 @@ fn stopped_state(cfg_path: &PathBuf) -> Map<String, Value> {
     st.insert("theme".into(), json!(eff));
     st.insert("theme_which".into(), json!("apps"));
     st.insert("theme_setting".into(), json!(setting));
+    st.insert("ui_style".into(), json!(theme_mmc::resolve_ui_style().as_str()));
     st.insert("has_light".into(), json!(true));
     st
 }
@@ -192,13 +193,7 @@ fn run_cli(args: &[String]) -> i32 {
             };
             shot_path = Some(PathBuf::from(p));
             standalone = true;
-        } else if a.starts_with('-') {
-            eprintln!(
-                "{}: unknown argument {a} (see --help)",
-                snapins::APP_NAME
-            );
-            return cli::USAGE;
-        } else if select_word.is_some() {
+        } else if a.starts_with('-') || select_word.is_some() {
             eprintln!(
                 "{}: unknown argument {a} (see --help)",
                 snapins::APP_NAME
@@ -292,6 +287,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let code = run_cli(&args);
     ExitCode::from((code & 0xff) as u8)
@@ -325,6 +321,7 @@ mod tests {
                 "Local Users and Groups",
                 "Performance",
                 "Device Manager",
+                "System Information",
             ]
         );
         assert_eq!(
@@ -339,7 +336,7 @@ mod tests {
                 .into_iter()
                 .map(|n| n.name)
                 .collect::<Vec<_>>(),
-            vec!["Services", "WMI Control"]
+            vec!["Services"]
         );
 
         let cases = [
@@ -356,7 +353,10 @@ mod tests {
             ("perfmon", Some("perfmon")),
             ("Device Manager", Some("devmgmt")),
             ("compmgmt.msc", Some("compmgmt")),
-            ("wmimgmt.msc", Some("wmimgmt")),
+            ("msinfo", Some("msinfo")),
+            ("msinfo32", Some("msinfo")),
+            ("System Information", Some("msinfo")),
+            ("wmimgmt.msc", Some("msinfo")),
             ("nonsense", None),
             ("", None),
         ];
@@ -400,7 +400,19 @@ mod tests {
         assert_eq!(snapins::node_state("devmgmt"), "window");
         assert_eq!(snapins::node_state("taskschd"), "missing");
         assert_eq!(snapins::node_state("fsmgmt"), "not_installed");
-        assert_eq!(snapins::node_state("wmimgmt"), "absent");
+        assert_eq!(snapins::node_state("wmimgmt"), "missing");
+        assert_eq!(snapins::node_state("msinfo"), "missing");
+
+        // System Information never claims `--embed-into`: even with a hooked run.py it opens
+        // in its own window.
+        fs::create_dir_all(apps.join("nfua-msinfo")).unwrap();
+        fs::write(
+            apps.join("nfua-msinfo/run.py"),
+            "embed.parse(sys.argv)\nembed.attach(win, spec)\n",
+        )
+        .unwrap();
+        assert_eq!(snapins::node_state("msinfo"), "window");
+        assert!(!snapins::is_node_greyed("msinfo"));
         assert_eq!(snapins::node_state("lusrmgr"), "builtin");
 
         let sh_bin = bin.join("nfua-sharing");
@@ -625,7 +637,9 @@ mod tests {
         // mode an enabled arrow (154,162,176) was nearly the same as a disabled one (176,177,179).
         fn darkest(p: &nfua_common_rs::icon_loader::IconPixmap) -> u32 {
             p.rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] > 200)
                 .map(|px| px[0] as u32 + px[1] as u32 + px[2] as u32)
                 .min()
@@ -633,7 +647,9 @@ mod tests {
         }
         fn brightest(p: &nfua_common_rs::icon_loader::IconPixmap) -> u32 {
             p.rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] > 200)
                 .map(|px| px[0] as u32 + px[1] as u32 + px[2] as u32)
                 .max()
@@ -747,7 +763,7 @@ mod tests {
             "diskmgmt",
             "servicesapps",
             "services",
-            "wmimgmt",
+            "msinfo",
             "back",
             "forward",
             "up",
@@ -759,10 +775,59 @@ mod tests {
         ] {
             let p1 = ic.get(name, 32, &pal_d, false);
             assert_eq!((p1.w, p1.h), (32, 32));
-            assert!(p1.rgba.chunks_exact(4).any(|px| px[3] > 0), "icon {name} empty");
+            assert!(p1.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "icon {name} empty");
             let p2 = ic.get(name, 32, &pal_l, true);
             assert_eq!((p2.w, p2.h), (32, 32));
         }
         assert_eq!(icons::decode_base64("SGVsbG8=").as_deref(), Some(b"Hello".as_slice()));
+    }
+
+    #[test]
+    fn test_compmgmt_renders_modern_classic_and_warm_themes_offscreen() {
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+        use nfua_common_rs::theme::UiStyle;
+        use nfua_common_rs::themes_gallery;
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-render-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut app = ui::CompMgmtApp::new(dir.join("settings.json"), build_keys(), 2.0);
+        let mut ic = icons::MmcIcons::new();
+
+        let warm = themes_gallery::find_theme("warm-cream").unwrap();
+        let warm_tok = theme_mmc::resolve_tokens_with(
+            warm.modern_palette_id(),
+            !warm.dark_mode,
+            warm.accent_hex,
+            &warm.modern_colors_map(),
+            UiStyle::Modern,
+        );
+        let palettes = [
+            theme_mmc::MmcPalette::for_mode_style(theme::ThemeMode::Dark, "#0078d7", UiStyle::Modern),
+            theme_mmc::MmcPalette::for_mode_style(theme::ThemeMode::Light, "#0078d7", UiStyle::Modern),
+            theme_mmc::MmcPalette::for_tokens(warm_tok, UiStyle::Modern),
+            theme_mmc::MmcPalette::for_mode_style(theme::ThemeMode::Dark, "#e53935", UiStyle::Classic),
+        ];
+
+        for pal in palettes {
+            app.pal = pal;
+            ic.clear();
+            for node in ["compmgmt", "lusrmgr/users", "perfmon", "msinfo", "services"] {
+                app.select(node, None, 0, 0);
+                let mut surf = ShmSurface::new_offscreen(1920, 1200);
+                app.render(&mut surf, &mut text, &mut ic);
+                // Ensure surface was painted with non-uniform content
+                let px = surf.pixels();
+                assert!(px.as_chunks::<4>().0.iter().any(|c| [c[2], c[1], c[0]] != [pal.canvas.0, pal.canvas.1, pal.canvas.2]));
+            }
+        }
+        // Dark tokens resolve Titanium Neon cleanly
+        let dark_tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7");
+        let _ = dark_tok;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

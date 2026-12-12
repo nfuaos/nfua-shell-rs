@@ -8,12 +8,14 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::library::{self, Game};
 use crate::pe;
+use crate::recipes;
 use crate::store::{self, APP};
 
 pub const INSTALL_RECORD: &str = ".nfua-install.json";
@@ -551,6 +553,8 @@ pub struct SetupPlan {
     pub menu: bool,
     pub quiet_args: Vec<String>,
     pub problems: Vec<String>,
+    /// Overwatch: the prebake steps run right after the prefix is made (GE-Proton + DirectX 12).
+    pub prebake: Vec<String>,
 }
 
 impl SetupPlan {
@@ -570,6 +574,7 @@ impl SetupPlan {
             "menu": self.menu,
             "quiet_args": self.quiet_args,
             "problems": self.problems,
+            "prebake": self.prebake,
         })
     }
 }
@@ -632,9 +637,12 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         problems.push("the sandbox needs bwrap, which is not installed".into());
     }
 
+    let overwatch = !is_linux_native && recipes::is_overwatch(None, &[name.as_str(), &facts.path, &facts.file]);
     let tool = if is_linux_native {
         None
     } else {
+        // Overwatch runs on GE-Proton: the newest one is picked unless a tool was asked for
+        // (discover_tools already ranks GE-Proton first, newest first).
         let t = pick_tool(req.tool.as_deref());
         if t.is_none() {
             if let Some(ref w) = req.tool {
@@ -693,6 +701,22 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         Vec::new()
     };
 
+    let mut prebake = Vec::new();
+    if overwatch {
+        match tool.as_ref() {
+            Some(t) if recipes::is_ge_name(&t.name) => prebake.push(format!("Compatibility tool: {} (GE-Proton)", t.name)),
+            Some(t) if discover_tools().iter().any(|g| recipes::is_ge_name(&g.name)) => prebake.push(format!(
+                "{} was chosen: Overwatch is most stable on GE-Proton (leave the tool empty to pick it)",
+                t.name
+            )),
+            _ => prebake.push(recipes::GE_MISSING.to_string()),
+        }
+        prebake.push(format!(
+            "Create {} with [Render.13] GraphicsAPI = \"Dx12\"",
+            recipes::settings_ini_path(&prefix, None).display()
+        ));
+    }
+
     SetupPlan {
         facts,
         mode,
@@ -708,21 +732,53 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         menu: req.menu,
         quiet_args,
         problems,
+        prebake,
     }
 }
 
-pub fn launcher_text(
-    name: &str,
-    exe: &Path,
-    folder: &Path,
-    tool_path: Option<&Path>,
-    steam_root: Option<&Path>,
-    is_linux_native: bool,
-    sandbox_on: bool,
-    network: bool,
-    writable: &[PathBuf],
-    dlls: &[String],
-) -> Result<String, String> {
+/// True when a setup plan is for Overwatch (it has prebake steps).
+fn plan_is_overwatch(plan: &SetupPlan) -> bool {
+    !plan.prebake.is_empty()
+}
+
+/// Writes `[Render.13] GraphicsAPI = "Dx12"` into a freshly made prefix. Never fatal.
+fn prebake_prefix_ini(prefix: &Path) -> Result<String, String> {
+    let ini = recipes::settings_ini_path(prefix, env::var("USER").ok().as_deref());
+    recipes::ensure_dx12_settings_ini(&ini).map(|changed| {
+        format!(
+            "DirectX 12 {} in {}",
+            if changed { "set" } else { "already set" },
+            ini.display()
+        )
+    })
+}
+
+pub struct LauncherSpec<'a> {
+    pub name: &'a str,
+    pub exe: &'a Path,
+    pub folder: &'a Path,
+    pub tool_path: Option<&'a Path>,
+    pub steam_root: Option<&'a Path>,
+    pub is_linux_native: bool,
+    pub sandbox_on: bool,
+    pub network: bool,
+    pub writable: &'a [PathBuf],
+    pub dlls: &'a [String],
+}
+
+pub fn launcher_text(spec: &LauncherSpec<'_>) -> Result<String, String> {
+    let LauncherSpec {
+        name,
+        exe,
+        folder,
+        tool_path,
+        steam_root,
+        is_linux_native,
+        sandbox_on,
+        network,
+        writable,
+        dlls,
+    } = *spec;
     let clean_name = name.replace(['\n', '\r'], " ");
     for d in dlls {
         if d.is_empty()
@@ -880,6 +936,274 @@ pub fn find_exe_candidates(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Strip all ASCII/Unicode control characters (`\r`, `\n`, `\0`, `< 0x20`, `\x7f`) from desktop entry values.
+pub fn sanitize_desktop_value(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Validate a widescreen-fix release tag against `^[A-Za-z0-9._-]{1,64}$` (rejecting leading `.` or `..`).
+pub fn valid_fix_tag(tag: &str) -> bool {
+    (1..=64).contains(&tag.len())
+        && !tag.starts_with('.')
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Pure-Rust in-process SHA-256 (FIPS 180-4) so checksum verification never fails open if `sha256sum` is absent.
+pub fn sha256_bytes(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut buf = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in buf.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(sha256_bytes(&bytes))
+}
+
+/// Inspect a ZIP archive's Central Directory in-process and reject path traversal (`..`),
+/// absolute paths, NUL/backslash tricks, and Unix symlink/special entries BEFORE extraction.
+pub fn validate_zip_entries(zip_path: &Path) -> Result<Vec<String>, String> {
+    let data = fs::read(zip_path).map_err(|e| format!("read zip: {e}"))?;
+    if data.len() < 22 {
+        return Err("invalid zip archive (too short)".into());
+    }
+    // Locate End of Central Directory (PK\x05\x06) searching backwards from end (up to 64 KiB comment).
+    let search_start = data.len().saturating_sub(22 + 65535);
+    let mut eocd_pos = None;
+    for i in (search_start..=data.len() - 22).rev() {
+        if data[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
+            if i + 22 + comment_len == data.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "invalid zip archive (missing EOCD)".to_string())?;
+    let cd_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        data[eocd + 12],
+        data[eocd + 13],
+        data[eocd + 14],
+        data[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd + 16],
+        data[eocd + 17],
+        data[eocd + 18],
+        data[eocd + 19],
+    ]) as usize;
+    if cd_offset.saturating_add(cd_size) > data.len() {
+        return Err("invalid zip archive (corrupt central directory)".into());
+    }
+    let mut pos = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    let mut names = Vec::with_capacity(cd_entries);
+    for _ in 0..cd_entries {
+        if pos + 46 > cd_end || data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err("invalid zip archive (bad central directory entry)".into());
+        }
+        let ver_made_by = u16::from_le_bytes([data[pos + 4], data[pos + 5]]);
+        let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            data[pos + 38],
+            data[pos + 39],
+            data[pos + 40],
+            data[pos + 41],
+        ]);
+        if pos + 46 + name_len + extra_len + comment_len > cd_end {
+            return Err("invalid zip archive (truncated entry)".into());
+        }
+        let raw_name = &data[pos + 46..pos + 46 + name_len];
+        if raw_name.is_empty() || raw_name.contains(&0) {
+            return Err("refused zip entry with empty or NUL name".into());
+        }
+        let name = std::str::from_utf8(raw_name)
+            .map_err(|_| "refused zip entry with non-UTF-8 name".to_string())?;
+        if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
+            return Err(format!("refused unsafe zip path: {name:?}"));
+        }
+        for comp in Path::new(name).components() {
+            match comp {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(format!("refused zip-slip path: {name:?}"));
+                }
+                _ => {}
+            }
+        }
+        // Reject Unix symlinks and special device/FIFO/socket entries.
+        if (ver_made_by >> 8) == 3 {
+            let mode = (ext_attr >> 16) & 0o170000;
+            if mode == 0o120000 {
+                return Err(format!("refused symlink entry in zip: {name:?}"));
+            }
+            if mode != 0 && mode != 0o100000 && mode != 0o040000 {
+                return Err(format!("refused special file entry in zip: {name:?}"));
+            }
+        }
+        names.push(name.to_string());
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(names)
+}
+
+/// Verify that `target` is a real absolute directory path (never a URI scheme or option flag) before `xdg-open`.
+pub fn validate_open_dir(target: &str) -> Result<PathBuf, String> {
+    let t = target.trim();
+    if t.is_empty()
+        || t.starts_with('-')
+        || t.contains("://")
+        || t.starts_with("file:")
+        || t.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("refusing to open invalid directory path {t:?}"));
+    }
+    let p = Path::new(t);
+    if !p.is_absolute() || !p.is_dir() {
+        return Err(format!("directory does not exist: {}", p.display()));
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Verify that a shortcut path belongs strictly to canonical `~/Desktop/nfua-game-*.desktop`
+/// or `~/.local/share/applications/nfua-game-*.desktop` (never a symlink or arbitrary file).
+pub fn is_fenced_game_shortcut(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !fname.starts_with("nfua-game-") || !fname.ends_with(".desktop") {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(p) else {
+        return false;
+    };
+    let Some(parent) = canon.parent() else {
+        return false;
+    };
+    let desktop = fs::canonicalize(paths::home_dir().join("Desktop"))
+        .unwrap_or_else(|_| paths::home_dir().join("Desktop"));
+    let apps = fs::canonicalize(paths::xdg_base(paths::XdgKind::Data).join("applications"))
+        .unwrap_or_else(|_| paths::xdg_base(paths::XdgKind::Data).join("applications"));
+    parent == desktop || parent == apps
+}
+
+/// Wire `ask_password` setting to `pkcheck --action-id io.github.nfuaos.games.install --allow-user-interaction`.
+pub fn verify_install_auth(ask_password: bool) -> Result<(), String> {
+    if !ask_password {
+        return Ok(());
+    }
+    if cfg!(test) || paths::in_test() {
+        return Ok(());
+    }
+    let pkcheck = find_exe("pkcheck");
+    verify_install_auth_with(ask_password, pkcheck.as_deref())
+}
+
+pub fn verify_install_auth_with(ask_password: bool, pkcheck_bin: Option<&Path>) -> Result<(), String> {
+    if !ask_password {
+        return Ok(());
+    }
+    let Some(bin) = pkcheck_bin else {
+        return Err("pkcheck is not installed; cannot verify install password".into());
+    };
+    let pid = std::process::id().to_string();
+    let status = Command::new(bin)
+        .args([
+            "--action-id",
+            "io.github.nfuaos.games.install",
+            "--process",
+            &pid,
+            "--allow-user-interaction",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("pkcheck failed to launch: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Authentication cancelled or denied (polkit io.github.nfuaos.games.install)".into())
+    }
+}
+
 fn write_shortcuts(
     name: &str,
     folder: &Path,
@@ -888,20 +1212,22 @@ fn write_shortcuts(
     menu: bool,
 ) -> Vec<String> {
     let mut created = Vec::new();
-    let gid = format!("local:{}", slug(name));
+    let safe_name = sanitize_desktop_value(name);
+    let gid = format!("local:{}", slug(&safe_name));
     let icon_s = if icon_png.is_file() {
-        icon_png.to_string_lossy().into_owned()
+        sanitize_desktop_value(&icon_png.to_string_lossy())
     } else {
         "applications-games".into()
     };
+    let safe_folder = sanitize_desktop_value(&folder.to_string_lossy());
     let content = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec=nfua-games --play {}\nIcon={}\nCategories=Game;\nTerminal=false\nX-NFUA-Game-Folder={}\n",
-        name.replace('\n', " "),
+        safe_name,
         shell_quote(&gid),
         icon_s,
-        folder.to_string_lossy()
+        safe_folder
     );
-    let fname = format!("nfua-game-{}.desktop", slug(name));
+    let fname = format!("nfua-game-{}.desktop", slug(&safe_name));
 
     if menu {
         let apps_dir = paths::xdg_base(paths::XdgKind::Data).join("applications");
@@ -942,6 +1268,7 @@ pub fn run_setup(req: &SetupRequest) -> Result<Value, String> {
     if let Some(why) = library::automation_gate() {
         return Err(why);
     }
+    verify_install_auth(store::Settings::load().ask_password)?;
     let plan = make_plan(req);
     if !plan.problems.is_empty() {
         return Err(plan.problems.join("; "));
@@ -955,6 +1282,16 @@ pub fn run_setup(req: &SetupRequest) -> Result<Value, String> {
     fs::create_dir_all(&plan.folder).map_err(|e| format!("mkdir {}: {e}", plan.folder.display()))?;
     if !plan.is_linux_native {
         fs::create_dir_all(&plan.prefix).map_err(|e| e.to_string())?;
+        // Overwatch: DirectX 12 is baked into the new prefix before anything runs in it.
+        if plan_is_overwatch(&plan) && plan.mode != "run-once" {
+            match prebake_prefix_ini(&plan.prefix) {
+                Ok(msg) => emit("step", &msg),
+                Err(e) => emit("warning", &format!("DirectX 12 could not be set: {e}")),
+            }
+            if let Some(note) = plan.prebake.first().filter(|_| plan.tool.as_ref().is_none_or(|t| !recipes::is_ge_name(&t.name))) {
+                emit("warning", note);
+            }
+        }
     }
     if plan.mode == "install" {
         fs::create_dir_all(&plan.game_dir).map_err(|e| e.to_string())?;
@@ -1129,18 +1466,34 @@ pub fn finish_setup(
         .unwrap_or_else(|| vec![folder.join("prefix"), game_dir.clone()]);
     let dlls = fix_dlls(&rec);
 
-    let script = launcher_text(
-        &name,
-        &exe,
+    // Overwatch (named so, or its program chosen here after a launcher's setup): DirectX 12 is
+    // baked into the prefix before the first start.
+    let mut prebake: Vec<String> = Vec::new();
+    if !is_linux && recipes::is_overwatch(None, &[name.as_str(), &exe.to_string_lossy()]) {
+        match prebake_prefix_ini(&folder.join("prefix")) {
+            Ok(msg) => prebake.push(msg),
+            Err(e) => prebake.push(format!("DirectX 12 could not be set: {e}")),
+        }
+        let tool_name = rec.get("tool").and_then(|t| t.get("name")).and_then(Value::as_str).unwrap_or("");
+        if tool_name.is_empty() {
+            prebake.push(recipes::GE_MISSING.to_string());
+        } else if !recipes::is_ge_name(tool_name) {
+            prebake.push(format!("{tool_name} is used: Overwatch is most stable on GE-Proton"));
+        }
+    }
+
+    let script = launcher_text(&LauncherSpec {
+        name: &name,
+        exe: &exe,
         folder,
-        tool_path.as_deref(),
-        steam_root.as_deref(),
-        is_linux,
-        sb_on,
-        sb_net,
-        &writable,
-        &dlls,
-    )?;
+        tool_path: tool_path.as_deref(),
+        steam_root: steam_root.as_deref(),
+        is_linux_native: is_linux,
+        sandbox_on: sb_on,
+        network: sb_net,
+        writable: &writable,
+        dlls: &dlls,
+    })?;
     let launch_sh = folder.join("launch.sh");
     fs::write(&launch_sh, &script).map_err(|e| format!("write launch.sh: {e}"))?;
     fs::set_permissions(&launch_sh, fs::Permissions::from_mode(0o755))
@@ -1164,6 +1517,7 @@ pub fn finish_setup(
         "exe": exe.to_string_lossy(),
         "launch_sh": launch_sh.to_string_lossy(),
         "shortcuts": shortcuts,
+        "prebake": prebake,
     }))
 }
 
@@ -1171,6 +1525,9 @@ fn fix_dlls(rec: &Value) -> Vec<String> {
     let mut set = HashSet::new();
     if let Some(arr) = rec.get("fixes").and_then(Value::as_array) {
         for fx in arr {
+            if fx.get("dll_overrides_enabled").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
             if let Some(ds) = fx.get("dlls").and_then(Value::as_array) {
                 for d in ds {
                     if let Some(s) = d.as_str() {
@@ -1235,7 +1592,7 @@ pub fn uninstall_plan(game: &Game) -> Result<UninstallPlan, String> {
             for s in arr {
                 if let Some(sp) = s.as_str() {
                     let p = PathBuf::from(sp);
-                    if p.is_file() && !trash.contains(&p) {
+                    if is_fenced_game_shortcut(&p) && !trash.contains(&p) {
                         trash.push(p);
                     }
                 }
@@ -1244,7 +1601,7 @@ pub fn uninstall_plan(game: &Game) -> Result<UninstallPlan, String> {
     }
     if !game.desktop.is_empty() {
         let p = PathBuf::from(&game.desktop);
-        if p.is_file() && !trash.contains(&p) {
+        if is_fenced_game_shortcut(&p) && !trash.contains(&p) {
             trash.push(p);
         }
     }
@@ -1418,10 +1775,52 @@ pub fn fix_look(game: &Game) -> Result<Value, String> {
     Ok(json!({"game": game.id, "matches": matches}))
 }
 
+#[allow(dead_code)]
 pub fn fix_add(game: &Game, tag: &str) -> Result<Value, String> {
+    fix_add_with_opt_in(game, tag, false)
+}
+
+fn copy_staging_to_target(stage: &Path, target: &Path) -> Result<(), String> {
+    let mut stack = vec![(stage.to_path_buf(), target.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        fs::create_dir_all(&dst_dir).map_err(|e| format!("create {}: {e}", dst_dir.display()))?;
+        let rd = fs::read_dir(&src_dir).map_err(|e| format!("read staging dir: {e}"))?;
+        for ent in rd.flatten() {
+            let src_p = ent.path();
+            let dst_p = dst_dir.join(ent.file_name());
+            let meta = fs::symlink_metadata(&src_p)
+                .map_err(|e| format!("stat {}: {e}", src_p.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("refused symlink produced during extraction: {}", src_p.display()));
+            }
+            if meta.is_dir() {
+                stack.push((src_p, dst_p));
+            } else if meta.is_file() {
+                if fs::symlink_metadata(&dst_p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("refused overwriting symlink at {}", dst_p.display()));
+                }
+                fs::copy(&src_p, &dst_p)
+                    .map_err(|e| format!("install {}: {e}", dst_p.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn fix_add_with_opt_in(
+    game: &Game,
+    tag: &str,
+    allow_dll_overrides: bool,
+) -> Result<Value, String> {
     if let Some(why) = library::automation_gate() {
         return Err(why);
     }
+    if !valid_fix_tag(tag) {
+        return Err(format!(
+            "invalid release tag {tag:?}: must match ^[A-Za-z0-9._-]{{1,64}}$ without '..'"
+        ));
+    }
+    verify_install_auth(store::Settings::load().ask_password)?;
     let folder = PathBuf::from(&game.folder);
     let mut rec = read_install_record(&folder)
         .ok_or_else(|| "only games added by the Game Library get fixes here".to_string())?;
@@ -1448,7 +1847,7 @@ pub fn fix_add(game: &Game, tag: &str) -> Result<Value, String> {
     }
     let curl = find_exe("curl").ok_or_else(|| "curl is not installed".to_string())?;
     let unzip = find_exe("unzip").ok_or_else(|| "unzip is not installed".to_string())?;
-    let tmp_zip = folder.join(format!(".fix-{tag}.zip"));
+    let tmp_zip = folder.join(format!(".fix-{}-{tag}.zip", std::process::id()));
     let st = Command::new(curl)
         .args(["-sSfL", "--max-time", "30", "-o"])
         .arg(&tmp_zip)
@@ -1461,56 +1860,80 @@ pub fn fix_add(game: &Game, tag: &str) -> Result<Value, String> {
         return Err("failed to download fix archive".into());
     }
 
-    // Verify SHA-256 via sha256sum
-    if let Some(s256) = find_exe("sha256sum") {
-        let out = Command::new(s256)
-            .arg(&tmp_zip)
-            .output()
-            .map_err(|e| e.to_string())?;
-        let got = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if got != expected_sha.to_ascii_lowercase() {
+    // Always verify SHA-256 in-process in Rust (never fail open if `sha256sum` is absent).
+    let got = match sha256_file(&tmp_zip) {
+        Ok(h) => h,
+        Err(e) => {
             let _ = fs::remove_file(&tmp_zip);
-            return Err(format!("checksum mismatch: expected {expected_sha}, got {got}"));
+            return Err(e);
         }
+    };
+    if got != expected_sha.to_ascii_lowercase() {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(format!("checksum mismatch: expected {expected_sha}, got {got}"));
     }
 
+    // Validate all zip central-directory entries before extracting (no .., no absolute paths, no symlinks).
+    if let Err(e) = validate_zip_entries(&tmp_zip) {
+        let _ = fs::remove_file(&tmp_zip);
+        return Err(e);
+    }
+
+    // Extract into a private 0700 staging directory first, verify no symlinks, then install.
+    let stage_dir = folder.join(format!(".fix-stage-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_zip);
+            format!("create staging dir: {e}")
+        })?;
     let ok = Command::new(unzip)
         .args(["-o", "-q"])
         .arg(&tmp_zip)
         .arg("-d")
-        .arg(&target_dir)
+        .arg(&stage_dir)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     let _ = fs::remove_file(&tmp_zip);
     if !ok {
+        let _ = fs::remove_dir_all(&stage_dir);
         return Err("unzip failed".into());
     }
+    let copy_res = copy_staging_to_target(&stage_dir, &target_dir);
+    let _ = fs::remove_dir_all(&stage_dir);
+    copy_res?;
 
-    // Detect loader DLLs in target_dir
-    let mut dlls = Vec::new();
+    // Detect loader DLLs in target_dir, but require explicit opt-in before enabling WINEDLLOVERRIDES.
+    let mut detected_dlls = Vec::new();
     if let Ok(rd) = fs::read_dir(&target_dir) {
         for ent in rd.flatten() {
             let n = ent.file_name().to_string_lossy().to_ascii_lowercase();
             if let Some(stem) = n.strip_suffix(".dll") {
                 if LOADER_DLLS.contains(&stem) {
-                    dlls.push(stem.to_string());
+                    detected_dlls.push(stem.to_string());
                 }
             }
         }
     }
-    dlls.sort();
-    dlls.dedup();
+    detected_dlls.sort();
+    detected_dlls.dedup();
+    let enabled_dlls = if allow_dll_overrides {
+        detected_dlls.clone()
+    } else {
+        Vec::new()
+    };
 
     let entry = json!({
         "name": chosen["release"],
         "tag": tag,
         "target": target_dir.to_string_lossy(),
-        "dlls": dlls,
+        "dlls": enabled_dlls,
+        "detected_dlls": detected_dlls,
+        "dll_overrides_enabled": allow_dll_overrides,
         "time": store::now_unix(),
     });
     if let Some(obj) = rec.as_object_mut() {
@@ -1586,7 +2009,20 @@ pub fn recover_sessions() -> Value {
     }
     if recovered > 0 && library::automation_gate().is_none() {
         if let Ok(body) = serde_json::to_string_pretty(&Value::Object(kept.clone())) {
-            let _ = fs::write(&p, body);
+            let tmp = p.with_extension("json.tmp");
+            if fs::write(&tmp, &body).is_ok() {
+                let _ = fs::rename(&tmp, &p);
+            } else {
+                let _ = fs::write(&p, body);
+            }
+        }
+        if let Some(pre) = find_exe("nfua-presets") {
+            let _ = Command::new(pre)
+                .arg("--recover")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
     json!({"recovered": recovered, "active": kept.len()})
@@ -1598,9 +2034,11 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
             if game.folder.is_empty() {
                 return Err("this game has no folder".into());
             }
+            let dir = validate_open_dir(&game.folder)?;
+            let dir_s = dir.to_string_lossy().into_owned();
             (
-                vec!["xdg-open".into(), game.folder.clone()],
-                format!("Open game folder {}", game.folder),
+                vec!["xdg-open".into(), dir_s.clone()],
+                format!("Open game folder {dir_s}"),
             )
         }
         "prefix" => {
@@ -1608,11 +2046,13 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
                 return Err("this game has no compatibility prefix".into());
             }
             let c_drive = Path::new(&game.prefix).join("pfx/drive_c");
-            let target = if c_drive.is_dir() {
+            let raw_target = if c_drive.is_dir() {
                 c_drive.to_string_lossy().into_owned()
             } else {
                 game.prefix.clone()
             };
+            let dir = validate_open_dir(&raw_target)?;
+            let target = dir.to_string_lossy().into_owned();
             (
                 vec!["xdg-open".into(), target.clone()],
                 format!("Open prefix {target}"),
@@ -1633,11 +2073,14 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
             (cmd, format!("Open winecfg for {}", game.name))
         }
         "logs" => {
-            let log_p = Path::new(&game.folder).join("install.log");
-            let target = if log_p.is_file() {
+            let dir = validate_open_dir(&game.folder)?;
+            let log_p = dir.join("install.log");
+            let target = if log_p.is_file()
+                && !fs::symlink_metadata(&log_p).is_ok_and(|m| m.file_type().is_symlink())
+            {
                 log_p.to_string_lossy().into_owned()
             } else {
-                game.folder.clone()
+                dir.to_string_lossy().into_owned()
             };
             (
                 vec!["xdg-open".into(), target.clone()],
@@ -1672,6 +2115,20 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
     Ok(json!({"ok": true, "game": game.id, "tool": tool_kind}))
 }
 
+/// The command PLAY runs. Steam's own games get their settings from Steam's launch option
+/// (`nfua-games --run %command%`); every other game (other launchers, local, compatibility
+/// layer, custom) is started through `nfua-games --run --game <id> -- ...` so its profile is applied
+/// strictly before it starts and put back when it quits.
+pub fn play_argv(game: &Game, self_argv: &[String]) -> Vec<String> {
+    if game.source == "steam" || game.launch.is_empty() {
+        return game.launch.clone();
+    }
+    let mut wrapped = self_argv.to_vec();
+    wrapped.extend(["--run".into(), "--game".into(), game.id.clone(), "--".into()]);
+    wrapped.extend(game.launch.iter().cloned());
+    wrapped
+}
+
 pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
     if let Some(why) = library::automation_gate() {
         return Err(why);
@@ -1679,20 +2136,7 @@ pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
     if game.launch.is_empty() {
         return Err(format!("{} has no launch command", game.name));
     }
-    let mut argv = game.launch.clone();
-    if game.source != "steam" {
-        // Wrap local game through `nfua-games --run --game <id> -- ...` so per-game profiles apply!
-        let mut wrapped = paths::self_exec_argv(APP);
-        wrapped.extend([
-            "--run".into(),
-            "--game".into(),
-            game.id.clone(),
-            "--".into(),
-        ]);
-        wrapped.extend(argv);
-        argv = wrapped;
-    }
-
+    let argv = play_argv(game, &paths::self_exec_argv(APP));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     if wait {
@@ -1710,6 +2154,28 @@ pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_play_argv_wraps_every_non_steam_source() {
+        let me = vec!["/opt/nfua/nfua-shell".to_string(), "nfua-games".to_string()];
+        for (source, launch) in [
+            ("local", vec!["/games/x/start.sh".to_string()]),
+            ("epic", vec!["epic-launcher".to_string(), "com.epicgames.launcher://apps/x?action=launch".to_string()]),
+            ("heroic", vec!["heroic".to_string(), "heroic://launch/legendary/x".to_string()]),
+            ("lutris", vec!["lutris".to_string(), "lutris:rungame/x".to_string()]),
+            ("shortcut", vec!["steam".to_string(), "steam://rungameid/1".to_string()]),
+        ] {
+            let mut g = crate::library::Game::for_tests(source, launch.clone());
+            g.id = format!("{source}:x");
+            let argv = play_argv(&g, &me);
+            assert_eq!(&argv[..2], &me[..], "{source}");
+            assert_eq!(argv[2..6], ["--run", "--game", &g.id, "--"], "{source}");
+            assert_eq!(&argv[6..], &launch[..], "{source}");
+        }
+        let steam = crate::library::Game::for_tests("steam", vec!["steam".into(), "steam://rungameid/10".into()]);
+        assert_eq!(play_argv(&steam, &me), steam.launch);
+        assert!(play_argv(&crate::library::Game::for_tests("local", vec![]), &me).is_empty());
+    }
 
     #[test]
     fn test_sandbox_argv_and_installer_binds_isolation() {
@@ -1746,13 +2212,60 @@ mod tests {
 
         // bwrap command includes --unshare-net when network=false and omits it when network=true
         if find_exe("bwrap").is_some() {
-            let no_net = sandbox_base_argv(&[prefix.clone()], false, None, None, Some(&setup_exe)).unwrap();
+            let no_net = sandbox_base_argv(std::slice::from_ref(&prefix), false, None, None, Some(&setup_exe)).unwrap();
             assert!(no_net.iter().any(|w| w == "--unshare-net"));
             assert!(no_net.iter().any(|w| w == "--unshare-pid"));
             let with_net = sandbox_base_argv(&[prefix], true, None, None, Some(&setup_exe)).unwrap();
             assert!(!with_net.iter().any(|w| w == "--unshare-net"));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_overwatch_setup_plan_prebakes_dx12_into_the_new_prefix() {
+        let dir = std::env::temp_dir().join(format!("nfua-games-setup-ow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Overwatch.exe");
+        fs::write(&exe, b"MZ\0\0").unwrap();
+        let req = SetupRequest {
+            path: exe.clone(),
+            mode: Some("add".into()),
+            name: Some("Overwatch 2".into()),
+            folder: Some(dir.join("lib/Overwatch 2")),
+            sandbox: Some(false),
+            ..Default::default()
+        };
+        let plan = make_plan(&req);
+        assert!(plan_is_overwatch(&plan));
+        assert_eq!(plan.prebake.len(), 2, "{:?}", plan.prebake);
+        let want = dir.join("lib/Overwatch 2/prefix/pfx/drive_c/users/steamuser/Documents/Overwatch/Settings/Settings_v0.ini");
+        assert!(plan.prebake[1].contains(&want.to_string_lossy().into_owned()), "{}", plan.prebake[1]);
+        assert!(plan.to_json()["prebake"].is_array());
+        // Planning writes nothing.
+        assert!(!dir.join("lib").exists());
+        // The prefix step itself (what run_setup does right after making the prefix).
+        let msg = prebake_prefix_ini(&plan.prefix).unwrap();
+        assert!(msg.starts_with("DirectX 12 set"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(&want).unwrap(),
+            "[Render.13]\nGraphicsAPI = \"Dx12\"\nFullscreenWindow = \"1\"\nFullscreenWindowEnabled = \"0\"\nWindowedFullscreen = \"1\"\n"
+        );
+        assert!(prebake_prefix_ini(&plan.prefix).unwrap().starts_with("DirectX 12 already set"));
+
+        // Another game gets no prebake.
+        let other = dir.join("Other.exe");
+        fs::write(&other, b"MZ\0\0").unwrap();
+        let plan = make_plan(&SetupRequest {
+            path: other,
+            mode: Some("add".into()),
+            name: Some("Other Game".into()),
+            folder: Some(dir.join("lib/Other")),
+            sandbox: Some(false),
+            ..Default::default()
+        });
+        assert!(plan.prebake.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1765,36 +2278,143 @@ mod tests {
         let exe = gdir.join("game/alpha.exe");
         fs::write(&exe, b"MZ").unwrap();
 
-        let txt = launcher_text(
-            "Alpha Game",
-            &exe,
-            &gdir,
-            Some(Path::new("/opt/GE-Proton")),
-            Some(Path::new("/opt/steam")),
-            false,
-            false,
-            false,
-            &[gdir.join("prefix")],
-            &["dinput8".into()],
-        )
+        let txt = launcher_text(&LauncherSpec {
+            name: "Alpha Game",
+            exe: &exe,
+            folder: &gdir,
+            tool_path: Some(Path::new("/opt/GE-Proton")),
+            steam_root: Some(Path::new("/opt/steam")),
+            is_linux_native: false,
+            sandbox_on: false,
+            network: false,
+            writable: &[gdir.join("prefix")],
+            dlls: &["dinput8".into()],
+        })
         .unwrap();
         assert!(txt.contains("WINEDLLOVERRIDES=\"${WINEDLLOVERRIDES:-dinput8=n,b}\""));
         assert!(txt.contains("GAME_EXE=\"$DIR\"/game/alpha.exe"));
 
         // Unsafe DLL name refused
-        assert!(launcher_text(
-            "Alpha",
-            &exe,
-            &gdir,
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-            &["bad;rm -rf /".into()],
-        )
+        assert!(launcher_text(&LauncherSpec {
+            name: "Alpha",
+            exe: &exe,
+            folder: &gdir,
+            tool_path: None,
+            steam_root: None,
+            is_linux_native: false,
+            sandbox_on: false,
+            network: false,
+            writable: &[],
+            dlls: &["bad;rm -rf /".into()],
+        })
         .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fix_security_tag_sha256_zip_slip_symlinks_and_dll_opt_in() {
+        // 1. Tag validation
+        assert!(valid_fix_tag("v1.2.3-rc_1"));
+        assert!(!valid_fix_tag(""));
+        assert!(!valid_fix_tag("../evil"));
+        assert!(!valid_fix_tag(".hidden"));
+        assert!(!valid_fix_tag("a/b"));
+        assert!(!valid_fix_tag("a;rm -rf /"));
+        assert!(!valid_fix_tag(&"a".repeat(65)));
+
+        // 2. Pure-Rust SHA-256 NIST test vectors
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 3. Minimal ZIP builder to verify zip-slip, absolute path, and symlink rejection
+        let build_zip = |name: &str, ver_made_by: u16, ext_attr: u32| -> Vec<u8> {
+            let nb = name.as_bytes();
+            let mut z = Vec::new();
+            // Local file header
+            z.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            z.extend_from_slice(&[0; 12]);
+            z.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(nb);
+            let cd_off = z.len() as u32;
+            // Central directory header
+            z.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            z.extend_from_slice(&ver_made_by.to_le_bytes());
+            z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            z.extend_from_slice(&[0; 12]);
+            z.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&ext_attr.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(nb);
+            let cd_sz = (z.len() as u32) - cd_off;
+            // EOCD
+            z.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&1u16.to_le_bytes());
+            z.extend_from_slice(&cd_sz.to_le_bytes());
+            z.extend_from_slice(&cd_off.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z
+        };
+        let dir = env::temp_dir().join(format!("nfua-games-zip-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let safe_z = dir.join("safe.zip");
+        fs::write(&safe_z, build_zip("scripts/fix.ini", (3 << 8) | 20, 0o100644 << 16)).unwrap();
+        assert!(validate_zip_entries(&safe_z).is_ok());
+
+        for (tag, name, ver, attr) in [
+            ("slip", "../evil.dll", (3 << 8) | 20, 0o100644 << 16),
+            ("abs", "/etc/evil", (3 << 8) | 20, 0o100644 << 16),
+            ("sym", "link.dll", (3 << 8) | 20, 0o120777 << 16),
+        ] {
+            let p = dir.join(format!("{tag}.zip"));
+            fs::write(&p, build_zip(name, ver, attr)).unwrap();
+            assert!(validate_zip_entries(&p).is_err(), "must reject {tag}");
+        }
+
+        // 4. WINEDLLOVERRIDES requires explicit dll_overrides_enabled == true opt-in
+        let rec_no_opt = json!({"fixes": [{"dlls": ["dinput8"], "dll_overrides_enabled": false}]});
+        assert!(fix_dlls(&rec_no_opt).is_empty());
+        let rec_opt = json!({"fixes": [{"dlls": ["dinput8"], "dll_overrides_enabled": true}]});
+        assert_eq!(fix_dlls(&rec_opt), vec!["dinput8".to_string()]);
+
+        // 5. Desktop value sanitization strips \r, \n, \0, C0 controls
+        assert_eq!(
+            sanitize_desktop_value("Game\r\nExec=evil\0\x1bName"),
+            "GameExec=evilName"
+        );
+
+        // 6. validate_open_dir rejects URI schemes and non-directories
+        assert!(validate_open_dir("https://example.com").is_err());
+        assert!(validate_open_dir("file:///etc/passwd").is_err());
+        assert!(validate_open_dir("-flag").is_err());
+        assert!(validate_open_dir(&dir.to_string_lossy()).is_ok());
+
+        // 7. is_fenced_game_shortcut refuses arbitrary paths
+        let fake_secret = dir.join("nfua-game-evil.desktop");
+        fs::write(&fake_secret, "[Desktop Entry]\n").unwrap();
+        assert!(!is_fenced_game_shortcut(&fake_secret));
+
+        // 8. verify_install_auth_with wires pkcheck when ask_password=true
+        assert!(verify_install_auth_with(false, None).is_ok());
+        assert!(verify_install_auth_with(true, None).is_err());
+        assert!(verify_install_auth_with(true, Some(Path::new("/bin/true"))).is_ok());
+        assert!(verify_install_auth_with(true, Some(Path::new("/bin/false"))).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

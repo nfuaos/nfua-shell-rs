@@ -4,11 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme::{self, UiStyle};
 
 use crate::icons::{self, Glyph};
 use crate::journal::{
@@ -21,6 +23,128 @@ use crate::palette::{Palette, Rgb, CLOSE_HOVER_RED};
 pub const STATUS_MSG_TTL: Duration = Duration::from_secs(8);
 pub const UI_LPX: f32 = 12.0; // 9pt @ 96 DPI = exact Qt/Arial 9pt
 pub const MONO_LPX: f32 = 12.0;
+
+pub fn event_column_headers() -> [&'static str; 7] {
+    [
+        i18n::tr("Level"),
+        i18n::tr("Date and Time"),
+        i18n::tr("Source"),
+        i18n::tr("Event ID"),
+        i18n::tr("Task Category"),
+        i18n::tr("User"),
+        i18n::tr("Message"),
+    ]
+}
+
+pub fn time_range_label_ui(tr: TimeRange) -> String {
+    match tr {
+        TimeRange::AnyTime => i18n::tr("Any time").into(),
+        TimeRange::LastHour => i18n::tr("Last hour").into(),
+        TimeRange::Last12Hours => i18n::tr("Last 12 hours").into(),
+        TimeRange::Last24Hours => i18n::tr("Last 24 hours").into(),
+        TimeRange::Last7Days => i18n::tr("Last 7 days").into(),
+        TimeRange::Last30Days => i18n::tr("Last 30 days").into(),
+        TimeRange::CustomSince(usec) => {
+            if i18n::current_locale() == "en" {
+                format!("From {}", journal::format_time(usec))
+            } else {
+                journal::format_time(usec)
+            }
+        }
+    }
+}
+
+pub fn boot_short_label_ui(b: &BootInfo) -> String {
+    if i18n::current_locale() == "en" {
+        return b.short_label();
+    }
+    match b.index {
+        0 => i18n::tr("Current boot").into(),
+        -1 => i18n::tr("Previous boot").into(),
+        n => format!("{} {n}", i18n::tr("Boot")),
+    }
+}
+
+pub fn boot_label_ui(b: &BootInfo) -> String {
+    if i18n::current_locale() == "en" {
+        return b.label();
+    }
+    let prefix = boot_short_label_ui(b);
+    format!(
+        "{prefix}   ({} - {})",
+        journal::format_time(b.first_usec),
+        journal::format_time_short(b.last_usec)
+    )
+}
+
+pub fn level_full_ui(store: &EventStore, idx: usize) -> String {
+    let ev = &store.events[idx];
+    let lvl_lbl = i18n::tr(journal::level_name(ev.level));
+    if (ev.prio as usize) < journal::PRIO_NAMES.len() {
+        format!("{lvl_lbl} ({})", journal::PRIO_NAMES[ev.prio as usize])
+    } else {
+        lvl_lbl.to_string()
+    }
+}
+
+pub fn keywords_ui(store: &EventStore, idx: usize, kind: LogKind) -> String {
+    let tr = store.transport(idx);
+    if !tr.is_empty() {
+        i18n::tr_dyn(journal::transport_label(tr)).into_owned()
+    } else {
+        match kind {
+            LogKind::Setup => i18n::tr("Setup").into(),
+            LogKind::Crashes => i18n::tr("Coredump").into(),
+            _ => String::new(),
+        }
+    }
+}
+
+pub fn describe_filter_ui(f: &FilterState) -> String {
+    if i18n::current_locale() == "en" {
+        return f.describe();
+    }
+    let mut parts = Vec::new();
+    if f.levels != [true, true, true, true] {
+        let names: Vec<&str> = (1u8..=4)
+            .filter(|&l| f.level_enabled(l))
+            .map(|l| i18n::tr(journal::level_name(l)))
+            .collect();
+        parts.push(format!(
+            "{} {}",
+            i18n::tr("Level:"),
+            if names.is_empty() {
+                i18n::tr("None").to_string()
+            } else {
+                names.join(", ")
+            }
+        ));
+    }
+    if f.time_range != TimeRange::AnyTime {
+        parts.push(format!("{} {}", i18n::tr("Logged:"), time_range_label_ui(f.time_range)));
+    }
+    if !f.sources.is_empty() {
+        let mut s: Vec<&str> = f.sources.iter().map(String::as_str).collect();
+        s.sort_unstable();
+        parts.push(format!("{} {}", i18n::tr("Source:"), s.join(", ")));
+    }
+    if !f.ids_text.trim().is_empty() {
+        parts.push(format!("{} {}", i18n::tr("Event ID:"), f.ids_text.trim()));
+    }
+    if !f.categories.is_empty() {
+        let mut c: Vec<String> = f
+            .categories
+            .iter()
+            .map(|s| i18n::tr_dyn(s).into_owned())
+            .collect();
+        c.sort_unstable();
+        parts.push(format!("{} {}", i18n::tr("Task Category:"), c.join(", ")));
+    }
+    if !f.search.trim().is_empty() {
+        parts.push(format!("{}: {}", i18n::tr("Find...").trim_end_matches("..."), f.search.trim()));
+    }
+    parts.join("; ")
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -160,6 +284,9 @@ pub enum DragKind {
     ColResize { col: usize, start_x: i32, orig_w: i32 },
 }
 
+pub type ActionItemSpec = (&'static str, &'static str, Glyph, Rgb, bool, bool);
+pub type ActionSectionSpec = (String, Vec<ActionItemSpec>);
+
 #[derive(Debug, Clone)]
 pub struct SummaryEntry {
     pub cols: Vec<String>,
@@ -177,6 +304,7 @@ pub struct AppState {
     pub light: bool,
     pub system_light: bool,
     pub theme_pref: ThemePref,
+    pub ui_style: UiStyle,
     pub accent_hex: String,
 
     // Pane visibility & sizes (logical px)
@@ -281,14 +409,15 @@ impl AppState {
             light,
             system_light: light,
             theme_pref: ThemePref::Auto,
+            ui_style: theme::effective_ui_style(crate::cli_hooks::APP_NAME),
             accent_hex,
             show_tree: !embedded,
             show_actions: true,
             show_preview: true,
-            left_w: 268,
-            right_w: 244,
+            left_w: 278,
+            right_w: 292,
             preview_h: 320,
-            col_widths: [96, 152, 152, 84, 124, 100, 320],
+            col_widths: [104, 152, 152, 92, 162, 120, 320],
             show_user_col: false,
             show_msg_col: true,
             specs,
@@ -360,7 +489,7 @@ impl AppState {
         let mut nodes = Vec::new();
         nodes.push(TreeNode {
             key: "root".into(),
-            label: "Event Viewer (Local)".into(),
+            label: i18n::tr("Event Viewer (Local)").into(),
             kind: TreeNodeKind::Root,
             depth: 0,
             parent: None,
@@ -369,7 +498,7 @@ impl AppState {
         });
         nodes.push(TreeNode {
             key: "folder:custom".into(),
-            label: "Custom Views".into(),
+            label: i18n::tr("Custom Views").into(),
             kind: TreeNodeKind::Folder,
             depth: 1,
             parent: Some("root".into()),
@@ -378,7 +507,7 @@ impl AppState {
         });
         nodes.push(TreeNode {
             key: "admin".into(),
-            label: "Administrative Events".into(),
+            label: i18n::tr("Administrative Events").into(),
             kind: TreeNodeKind::Log,
             depth: 2,
             parent: Some("folder:custom".into()),
@@ -398,7 +527,7 @@ impl AppState {
         }
         nodes.push(TreeNode {
             key: "folder:main".into(),
-            label: "System Logs".into(),
+            label: i18n::tr("System Logs").into(),
             kind: TreeNodeKind::Folder,
             depth: 1,
             parent: Some("root".into()),
@@ -409,7 +538,7 @@ impl AppState {
             if let Some(sp) = self.specs.get(k) {
                 nodes.push(TreeNode {
                     key: sp.key.clone(),
-                    label: sp.name.clone(),
+                    label: i18n::tr_dyn(&sp.name).into_owned(),
                     kind: TreeNodeKind::Log,
                     depth: 2,
                     parent: Some("folder:main".into()),
@@ -420,7 +549,7 @@ impl AppState {
         }
         nodes.push(TreeNode {
             key: "folder:apps".into(),
-            label: "Applications and Services Logs".into(),
+            label: i18n::tr("Applications and Services Logs").into(),
             kind: TreeNodeKind::Folder,
             depth: 1,
             parent: Some("root".into()),
@@ -429,7 +558,7 @@ impl AppState {
         });
         nodes.push(TreeNode {
             key: "kernel".into(),
-            label: "Kernel".into(),
+            label: i18n::tr("Kernel").into(),
             kind: TreeNodeKind::Log,
             depth: 2,
             parent: Some("folder:apps".into()),
@@ -444,7 +573,7 @@ impl AppState {
                 let fkey = format!("folder:apps/{folder}");
                 nodes.push(TreeNode {
                     key: fkey.clone(),
-                    label: folder.into(),
+                    label: i18n::tr(folder).into(),
                     kind: TreeNodeKind::Folder,
                     depth: 2,
                     parent: Some("folder:apps".into()),
@@ -490,7 +619,7 @@ impl AppState {
         if !saved_keys.is_empty() {
             nodes.push(TreeNode {
                 key: "folder:saved".into(),
-                label: "Saved Logs".into(),
+                label: i18n::tr("Saved Logs").into(),
                 kind: TreeNodeKind::Folder,
                 depth: 1,
                 parent: Some("root".into()),
@@ -596,13 +725,13 @@ impl AppState {
 
         if self.selected_tree_key == "root" {
             self.summary_headers = vec![
-                "Event Type".into(),
-                "Event ID".into(),
-                "Source".into(),
-                "Log".into(),
-                "Last hour".into(),
-                "24 hours".into(),
-                "7 days".into(),
+                i18n::tr("Event Type").into(),
+                i18n::tr("Event ID").into(),
+                i18n::tr("Source").into(),
+                i18n::tr("Log").into(),
+                i18n::tr("Last hour").into(),
+                i18n::tr("24 hours").into(),
+                i18n::tr("7 days").into(),
             ];
             let now = journal::now_usec();
             let hour = now - 3_600_000_000;
@@ -626,7 +755,7 @@ impl AppState {
                 let c = counts[(lvl - 1) as usize];
                 self.summary_rows.push(SummaryEntry {
                     cols: vec![
-                        journal::level_name(lvl).into(),
+                        i18n::tr(journal::level_name(lvl)).into(),
                         "-".into(),
                         "-".into(),
                         "-".into(),
@@ -641,7 +770,7 @@ impl AppState {
                 });
             }
             self.summary_rows.push(SummaryEntry {
-                cols: vec!["Log Summary".into()],
+                cols: vec![i18n::tr("Log Summary").into()],
                 level_icon: None,
                 log_icon: false,
                 bold: true,
@@ -656,11 +785,21 @@ impl AppState {
                     } else {
                         "-".into()
                     };
+                    let sp_disp = i18n::tr_dyn(&sp.name);
+                    let line = if i18n::current_locale() == "en" {
+                        format!(
+                            "{sp_disp}:   {mb:.1} MB on disk ({} files), modified {mod_str}",
+                            ds.files
+                        )
+                    } else {
+                        format!(
+                            "{sp_disp}:   {mb:.1} {} ({}) \u{00b7} {mod_str}",
+                            i18n::tr("MB"),
+                            ds.files
+                        )
+                    };
                     self.summary_rows.push(SummaryEntry {
-                        cols: vec![format!(
-                            "{}:   {mb:.1} MB on disk ({} files), modified {mod_str}",
-                            sp.name, ds.files
-                        )],
+                        cols: vec![line],
                         level_icon: None,
                         log_icon: true,
                         bold: false,
@@ -669,7 +808,11 @@ impl AppState {
                 }
             }
         } else {
-            self.summary_headers = vec!["Name".into(), "Type".into(), "Size".into()];
+            self.summary_headers = vec![
+                i18n::tr("Name").into(),
+                i18n::tr("Type").into(),
+                i18n::tr("Size").into(),
+            ];
             let children: Vec<(String, String, TreeNodeKind)> = self
                 .tree_nodes
                 .iter()
@@ -681,7 +824,7 @@ impl AppState {
                     if let Some(sp) = self.specs.get(&ck) {
                         let ds = journal::journal_disk_stats(sp);
                         if ds.bytes > 0 {
-                            format!("{:.1} MB", ds.bytes as f64 / (1024.0 * 1024.0))
+                            format!("{:.1} {}", ds.bytes as f64 / (1024.0 * 1024.0), i18n::tr("MB"))
                         } else {
                             String::new()
                         }
@@ -695,9 +838,9 @@ impl AppState {
                     cols: vec![
                         label,
                         if kind == TreeNodeKind::Folder {
-                            "Folder".into()
+                            i18n::tr("Folder").into()
                         } else {
-                            "Administrative".into()
+                            i18n::tr("Administrative").into()
                         },
                         size_str,
                     ],
@@ -789,7 +932,7 @@ impl AppState {
     }
 
     pub fn find_next_match(&mut self, query: &str, down: bool) -> bool {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() || self.view_rows.is_empty() {
             return false;
         }
@@ -804,9 +947,10 @@ impl AppState {
             };
             let idx = self.view_rows[pos];
             let ev = &self.store.events[idx];
-            if ev.message.to_ascii_lowercase().contains(&q)
-                || self.store.source(idx).to_ascii_lowercase().contains(&q)
-                || journal::category_name(ev.cat).to_ascii_lowercase().contains(&q)
+            if ev.message.to_lowercase().contains(&q)
+                || self.store.source(idx).to_lowercase().contains(&q)
+                || journal::category_name(ev.cat).to_lowercase().contains(&q)
+                || i18n::tr(journal::category_name(ev.cat)).to_lowercase().contains(&q)
                 || ev.eid.to_string() == q
             {
                 self.selected_view_row = Some(pos);
@@ -816,7 +960,12 @@ impl AppState {
                 return true;
             }
         }
-        self.set_status(format!("\"{}\" was not found in the current view.", query.trim()));
+        let msg = if i18n::current_locale() == "en" {
+            format!("\"{}\" was not found in the current view.", query.trim())
+        } else {
+            format!("{}: \"{}\"", i18n::tr("Not found"), query.trim())
+        };
+        self.set_status(msg);
         false
     }
 
@@ -829,38 +978,38 @@ impl AppState {
         None
     }
 
-    pub fn action_sections(&self) -> Vec<(String, Vec<(&'static str, &'static str, Glyph, Rgb, bool, bool)>)> {
-        let pal = Palette::for_mode(self.light, &self.accent_hex);
+    pub fn action_sections(&self) -> Vec<ActionSectionSpec> {
+        let pal = Palette::for_style(self.light, self.ui_style, &self.accent_hex);
         if let Some(sp) = self.current_spec() {
             let has_flt = self.filter.is_active();
             let save_lbl = if has_flt {
-                "Save Filtered Log File As..."
+                i18n::tr("Save Filtered Log File As...")
             } else {
-                "Save All Events As..."
+                i18n::tr("Save All Events As...")
             };
             let sec1 = vec![
-                ("open", "Open Saved Log...", Glyph::Open, pal.g_yellow, true, false),
-                ("custom", "Create Custom View...", Glyph::Filter, pal.g_blue, true, false),
-                ("filter", "Filter Current Log...", Glyph::Filter, pal.g_blue, true, false),
-                ("clear", "Clear Filter", Glyph::Filter, pal.g_grey, has_flt, false),
-                ("props", "Properties", Glyph::Gear, pal.glyph, true, false),
-                ("find", "Find...", Glyph::Find, pal.glyph, true, false),
+                ("open", i18n::tr("Open Saved Log..."), Glyph::Open, pal.g_yellow, true, false),
+                ("custom", i18n::tr("Create Custom View..."), Glyph::Filter, pal.g_blue, true, false),
+                ("filter", i18n::tr("Filter Current Log..."), Glyph::Filter, pal.g_blue, true, false),
+                ("clear", i18n::tr("Clear Filter"), Glyph::Filter, pal.g_grey, has_flt, false),
+                ("props", i18n::tr("Properties"), Glyph::Gear, pal.glyph, true, false),
+                ("find", i18n::tr("Find..."), Glyph::Find, pal.glyph, true, false),
                 ("saveall", save_lbl, Glyph::Save, pal.glyph, true, false),
-                ("boot", "Boot", Glyph::Power, pal.g_blue, true, true),
-                ("view", "View", Glyph::Eye, pal.glyph, true, true),
-                ("refresh", "Refresh", Glyph::Refresh, pal.g_green, true, false),
-                ("help", "Help", Glyph::Help, pal.g_blue, true, true),
+                ("boot", i18n::tr("Boot"), Glyph::Power, pal.g_blue, true, true),
+                ("view", i18n::tr("View"), Glyph::Eye, pal.glyph, true, true),
+                ("refresh", i18n::tr("Refresh"), Glyph::Refresh, pal.g_green, true, false),
+                ("help", i18n::tr("Help"), Glyph::Help, pal.g_blue, true, true),
             ];
-            let mut out = vec![(sp.name.clone(), sec1)];
+            let mut out = vec![(i18n::tr_dyn(&sp.name).into_owned(), sec1)];
             if let Some(idx) = self.current_event_idx() {
                 let ev = &self.store.events[idx];
-                let title = format!("Event {}, {}", ev.eid, self.store.source(idx));
+                let title = format!("{} {}, {}", i18n::tr("Event"), ev.eid, self.store.source(idx));
                 let sec2 = vec![
-                    ("evprops", "Event Properties", Glyph::Page, pal.glyph, true, false),
-                    ("copy", "Copy", Glyph::Copy, pal.glyph, true, true),
-                    ("savesel", "Save Selected Events...", Glyph::Save, pal.glyph, true, false),
-                    ("refresh", "Refresh", Glyph::Refresh, pal.g_green, true, false),
-                    ("help", "Help", Glyph::Help, pal.g_blue, true, true),
+                    ("evprops", i18n::tr("Event Properties"), Glyph::Page, pal.glyph, true, false),
+                    ("copy", i18n::tr("Copy"), Glyph::Copy, pal.glyph, true, true),
+                    ("savesel", i18n::tr("Save Selected Events..."), Glyph::Save, pal.glyph, true, false),
+                    ("refresh", i18n::tr("Refresh"), Glyph::Refresh, pal.g_green, true, false),
+                    ("help", i18n::tr("Help"), Glyph::Help, pal.g_blue, true, true),
                 ];
                 out.push((title, sec2));
             }
@@ -871,14 +1020,14 @@ impl AppState {
                 .iter()
                 .find(|n| n.key == self.selected_tree_key)
                 .map(|n| n.label.clone())
-                .unwrap_or_else(|| "Event Viewer".into());
+                .unwrap_or_else(|| i18n::tr("Event Viewer").into());
             vec![(
                 title,
                 vec![
-                    ("open", "Open Saved Log...", Glyph::Open, pal.g_yellow, true, false),
-                    ("view", "View", Glyph::Eye, pal.glyph, true, true),
-                    ("refresh", "Refresh", Glyph::Refresh, pal.g_green, true, false),
-                    ("help", "Help", Glyph::Help, pal.g_blue, true, true),
+                    ("open", i18n::tr("Open Saved Log..."), Glyph::Open, pal.g_yellow, true, false),
+                    ("view", i18n::tr("View"), Glyph::Eye, pal.glyph, true, true),
+                    ("refresh", i18n::tr("Refresh"), Glyph::Refresh, pal.g_green, true, false),
+                    ("help", i18n::tr("Help"), Glyph::Help, pal.g_blue, true, true),
                 ],
             )]
         }
@@ -941,12 +1090,21 @@ fn format_compact_count(n: u64) -> String {
     }
 }
 
+fn severity_full_label(level: u8) -> &'static str {
+    match level {
+        CRITICAL => i18n::tr("Critical"),
+        ERROR => i18n::tr("Error"),
+        WARNING => i18n::tr("Warning"),
+        _ => i18n::tr("Info"),
+    }
+}
+
 fn severity_short_label(level: u8) -> &'static str {
     match level {
-        CRITICAL => "CRIT",
-        ERROR => "ERR",
-        WARNING => "WARN",
-        _ => "INFO",
+        CRITICAL => i18n::tr("Crit"),
+        ERROR => i18n::tr("ERR"),
+        WARNING => i18n::tr("WARN"),
+        _ => i18n::tr("Info"),
     }
 }
 
@@ -1013,7 +1171,8 @@ fn draw_pill_btn(
     );
 }
 
-/// Draw a crisp semantic severity pill badge (`CRIT`/`ERR` crimson, `WARN` amber, `INFO` sky).
+/// Draw a crisp semantic severity pill badge (`Critical`/`Error` crimson, `Warning` amber,
+/// `Info` sky). Falls back to compact `CRIT`/`ERR`/`WARN`/`INFO` when column space is tight.
 /// Returns the pixel width consumed by the badge.
 #[allow(clippy::too_many_arguments)]
 fn draw_severity_badge(
@@ -1026,6 +1185,7 @@ fn draw_severity_badge(
     max_x: i32,
     scale: f32,
     pal: &Palette,
+    allow_full: bool,
 ) -> i32 {
     let avail = max_x - x;
     if avail < spx(28, scale) {
@@ -1033,18 +1193,26 @@ fn draw_severity_badge(
     }
     let px1 = spx(1, scale).max(1);
     let (dot_col, bg_col, bdr_col, fg_col) = pal.severity_colors(level);
-    let lbl = severity_short_label(level);
     let lpx = UI_LPX * 0.80;
-    let tw = text.measure_width(lbl, lpx, scale, FontRole::UiBold);
     let pad_l = spx(7, scale);
     let dot_r = 2.6 * scale;
     let dot_d = (dot_r * 2.0).round() as i32;
     let gap = spx(5, scale);
     let pad_r = spx(8, scale);
-    let bw = (pad_l + dot_d + gap + tw + pad_r).min(avail);
+
+    let full_lbl = severity_full_label(level);
+    let full_tw = text.measure_width(full_lbl, lpx, scale, FontRole::UiBold);
+    let full_w = pad_l + dot_d + gap + full_tw + pad_r;
+    let (lbl, bw) = if allow_full && full_w <= avail {
+        (full_lbl, full_w)
+    } else {
+        let short_lbl = severity_short_label(level);
+        let tw = text.measure_width(short_lbl, lpx, scale, FontRole::UiBold);
+        (short_lbl, (pad_l + dot_d + gap + tw + pad_r).min(avail))
+    };
     let bh = spx(20, scale).min(row_h - spx(4, scale)).max(spx(14, scale));
     let by = row_y + (row_h - bh) / 2;
-    let rad = ModernTokens::radius_px(pal.tok.r_pill, bw, bh, scale);
+    let rad = pal.radius(pal.tok.r_pill, bw, bh, scale);
 
     fill_rounded_rect(surf, x, by, bw, bh, rad, bg_col);
     stroke_rounded_rect(surf, x, by, bw, bh, rad, px1, bdr_col);
@@ -1077,7 +1245,7 @@ pub fn render_app(state: &mut AppState, surf: &mut ShmSurface, text: &mut TextEn
     if w < 16 || h < 16 {
         return;
     }
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
 
     state.hits.clear();
     state.menubar_rects.clear();
@@ -1179,14 +1347,19 @@ fn render_menubar(
     surf.fill_rect(0, y, w, h, pal.nav);
     let mut x = spx(8, sc);
     let pad_x = spx(10, sc);
-    let labels = ["File", "Action", "View", "Help"];
+    let labels = [
+        i18n::tr("File"),
+        i18n::tr("Action"),
+        i18n::tr("View"),
+        i18n::tr("Help"),
+    ];
     for (idx, lbl) in labels.iter().enumerate() {
         let tw = text.measure_width(lbl, UI_LPX, sc, FontRole::UiRegular);
         let rw = tw + pad_x * 2;
         let r = Rect::new(x, y + spx(2, sc), rw, h - spx(4, sc));
         let active = state.active_menu_idx == Some(idx);
         let hovered = state.hover == Some(HitTarget::Menubar(idx));
-        let rad = ModernTokens::radius_px(6, r.w, r.h, sc);
+        let rad = pal.radius(6, r.w, r.h, sc);
         if active {
             fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.sel);
             stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, px1, pal.border);
@@ -1239,8 +1412,9 @@ fn render_toolbar(
     let theme_glyph = if state.light { Glyph::Moon } else { Glyph::Sun };
     let theme_col = if state.light { pal.glyph } else { pal.g_yellow };
 
-    // Left compact icon controls (rounded 8 lpx tiles)
-    let icon_items: &[Option<(&'static str, Glyph, Rgb, bool, bool)>] = &[
+    // Left compact icon controls (8 lpx tiles in Modern, sharp in Classic)
+    type ToolbarIconItem = Option<(&'static str, Glyph, Rgb, bool, bool)>;
+    let icon_items: [ToolbarIconItem; 11] = [
         Some(("back", Glyph::Back, pal.glyph, can_back, false)),
         Some(("fwd", Glyph::Forward, pal.glyph, can_fwd, false)),
         None,
@@ -1254,8 +1428,8 @@ fn render_toolbar(
         Some(("theme_toggle", theme_glyph, theme_col, true, false)),
     ];
 
-    let tile_rad = ModernTokens::radius_px(8, btn_s, btn_s, sc);
-    for item in icon_items {
+    let tile_rad = pal.radius(8, btn_s, btn_s, sc);
+    for item in &icon_items {
         match item {
             None => {
                 x += spx(4, sc);
@@ -1299,7 +1473,7 @@ fn render_toolbar(
     let right_pad = spx(12, sc);
 
     let search_w = spx(210, sc).min((w / 4).max(spx(140, sc)));
-    let time_lbl = state.filter.time_range.label();
+    let time_lbl = time_range_label_ui(state.filter.time_range);
     let time_text_w = text.measure_width(&time_lbl, UI_LPX * 0.92, sc, FontRole::UiRegular);
     let time_w = spx(118, sc).max(time_text_w + spx(28, sc)).min(spx(220, sc));
 
@@ -1309,9 +1483,9 @@ fn render_toolbar(
     // Pill action buttons: Refresh | Export | Copy (rendered after icon strip if space allows)
     x += spx(6, sc);
     let pill_defs: [(&'static str, &'static str, Glyph, Rgb, bool); 3] = [
-        ("refresh", "Refresh", Glyph::Refresh, pal.g_green, true),
-        ("save_all", "Export", Glyph::Save, pal.g_blue, is_log),
-        ("copy_details", "Copy", Glyph::Copy, pal.glyph, has_ev),
+        ("refresh", i18n::tr("Refresh"), Glyph::Refresh, pal.g_green, true),
+        ("save_all", i18n::tr("Export"), Glyph::Save, pal.g_blue, is_log),
+        ("copy_details", i18n::tr("Copy"), Glyph::Copy, pal.glyph, has_ev),
     ];
     for (id, lbl, glyph, gcol, enabled) in pill_defs {
         let tw = text.measure_width(lbl, UI_LPX * 0.92, sc, FontRole::UiRegular);
@@ -1464,7 +1638,7 @@ fn render_toolbar(
             draw_text_vcenter(
                 surf,
                 text,
-                "Search events...",
+                i18n::tr("Search events..."),
                 text_x,
                 sr.y,
                 sr.h,
@@ -1526,7 +1700,7 @@ fn render_tree(
                 (area.w - spx(12, sc)).max(1),
                 row_h - spx(2, sc),
             );
-            let pill_rad = ModernTokens::radius_px(8, pill_r.w, pill_r.h, sc);
+            let pill_rad = pal.radius(8, pill_r.w, pill_r.h, sc);
             let selected = state.selected_tree_key == key;
             let hovered = state.hover == Some(HitTarget::TreeRow(key.clone()));
 
@@ -1551,7 +1725,7 @@ fn render_tree(
                 let bar_w = spx(pal.tok.accent_bar_w, sc).max(2);
                 let bar_h = (pill_r.h - spx(10, sc)).max(spx(10, sc));
                 let bar_y = pill_r.y + (pill_r.h - bar_h) / 2;
-                let bar_r = bar_w / 2;
+                let bar_r = pal.radius(999, bar_w, bar_h, sc);
                 fill_rounded_rect(
                     surf,
                     pill_r.x + spx(2, sc),
@@ -1605,9 +1779,7 @@ fn render_tree(
             } else {
                 FontRole::UiRegular
             };
-            let fg = if selected {
-                pal.text
-            } else if has_children && depth <= 1 {
+            let fg = if selected || (has_children && depth <= 1) {
                 pal.text
             } else {
                 pal.dim
@@ -1641,23 +1813,23 @@ fn render_middle(
     let px1 = spx(1, sc).max(1);
     surf.fill_rect(area.x, area.y, area.w, area.h, pal.chrome);
 
-    let pad = spx(10, sc);
+    let pad = spx(12, sc);
     let inner_x = area.x + pad;
     let inner_w = (area.w - pad * 2).max(spx(160, sc));
-    let mut y = area.y + spx(8, sc);
+    let mut y = area.y + spx(10, sc);
 
     // 1. Channel Title & Count Pill Row
     let top_h = spx(30, sc);
     let is_log = state.is_log_selected();
     let title = if let Some(sp) = state.current_spec() {
-        sp.name.clone()
+        i18n::tr_dyn(&sp.name).into_owned()
     } else {
         state
             .tree_nodes
             .iter()
             .find(|n| n.key == state.selected_tree_key)
             .map(|n| n.label.clone())
-            .unwrap_or_else(|| "Event Viewer (Local)".into())
+            .unwrap_or_else(|| i18n::tr("Event Viewer (Local)").into())
     };
 
     // Reserve right space for embedded quick pills if embedded
@@ -1666,8 +1838,8 @@ fn render_middle(
         let btn_h = spx(24, sc);
         let by = y + (top_h - btn_h) / 2;
         let defs: [(&'static str, &'static str, Glyph, Rgb, bool); 2] = [
-            ("save_all", "Export", Glyph::Save, pal.g_blue, is_log),
-            ("refresh", "Refresh", Glyph::Refresh, pal.g_green, true),
+            ("save_all", i18n::tr("Export"), Glyph::Save, pal.g_blue, is_log),
+            ("refresh", i18n::tr("Refresh"), Glyph::Refresh, pal.g_green, true),
         ];
         for (id, lbl, glyph, gcol, enabled) in defs {
             let tw = text.measure_width(lbl, UI_LPX * 0.90, sc, FontRole::UiRegular);
@@ -1713,17 +1885,28 @@ fn render_middle(
     if is_log {
         let total = state.store.events.len() as u64;
         let visible = state.view_rows.len() as u64;
-        let mut count_str = if state.filter.is_active() {
+        let mut count_str = if i18n::current_locale() == "en" {
+            if state.filter.is_active() {
+                format!(
+                    "{} / {} events",
+                    journal::format_number(visible),
+                    journal::format_number(total)
+                )
+            } else {
+                format!("{} events", journal::format_number(total))
+            }
+        } else if state.filter.is_active() {
             format!(
-                "{} / {} events",
+                "{}: {} / {}",
+                i18n::tr("Events"),
                 journal::format_number(visible),
                 journal::format_number(total)
             )
         } else {
-            format!("{} events", journal::format_number(total))
+            format!("{}: {}", i18n::tr("Events"), journal::format_number(total))
         };
         if !state.store.history_done && state.store.error.is_none() {
-            count_str.push_str(" (loading...)");
+            count_str.push_str(i18n::tr(" (still loading)"));
         }
         let chip_x = inner_x + tw + spx(12, sc);
         let chip_h = spx(22, sc);
@@ -1777,10 +1960,10 @@ fn render_middle(
 
     y += top_h + spx(4, sc);
 
-    // 2. Full-Pill (999 lpx) Severity Filter Chips Bar (`All | Critical | Error | Warning | Info`)
+    // 2. Filter Pill Bar (`All | Critical | Error | Warning | Info`)
     if is_log {
-        let chip_bar_h = spx(28, sc);
-        let chip_h = spx(24, sc);
+        let chip_bar_h = spx(30, sc);
+        let chip_h = spx(25, sc);
         let cy = y + (chip_bar_h - chip_h) / 2;
         let total = state.store.events.len() as u64;
         let all_on = state.filter.levels == [true, true, true, true];
@@ -1789,7 +1972,7 @@ fn render_middle(
         // Reserve optional Clear Filter pill on right when any filter is active
         let mut chip_right = inner_x + inner_w;
         if state.filter.is_active() {
-            let clr_lbl = "Clear filter";
+            let clr_lbl = i18n::tr("Clear filter");
             let clr_tw = text.measure_width(clr_lbl, lpx_chip, sc, FontRole::UiRegular);
             let clr_w = clr_tw + spx(20, sc);
             if chip_right - clr_w > inner_x + spx(220, sc) {
@@ -1813,21 +1996,21 @@ fn render_middle(
         }
 
         let full_specs = [
-            (CRITICAL, "Critical", "Crit"),
-            (ERROR, "Error", "Err"),
-            (WARNING, "Warning", "Warn"),
-            (INFORMATION, "Info", "Info"),
+            (CRITICAL, i18n::tr("Critical"), i18n::tr("Crit")),
+            (ERROR, i18n::tr("Error"), i18n::tr("ERR")),
+            (WARNING, i18n::tr("Warning"), i18n::tr("WARN")),
+            (INFORMATION, i18n::tr("Info"), i18n::tr("Info")),
         ];
-        let all_txt = format!("All  {}", format_compact_count(total));
-        let all_w = text.measure_width(&all_txt, lpx_chip, sc, FontRole::UiBold) + spx(20, sc);
+        let all_txt = format!("{}  {}", i18n::tr("All"), format_compact_count(total));
+        let all_w = text.measure_width(&all_txt, lpx_chip, sc, FontRole::UiBold) + spx(22, sc);
 
         // Measure whether full labels fit; if tight, switch smoothly to compact labels
-        let mut full_sum = all_w + spx(6, sc);
+        let mut full_sum = all_w + spx(7, sc);
         for &(lvl, full_lbl, _) in &full_specs {
             let cnt = state.level_counts[(lvl - 1) as usize];
             let txt = format!("{full_lbl}  {}", format_compact_count(cnt));
             let tw = text.measure_width(&txt, lpx_chip, sc, FontRole::UiRegular);
-            full_sum += spx(10, sc) + spx(6, sc) + spx(5, sc) + tw + spx(10, sc) + spx(6, sc);
+            full_sum += spx(10, sc) + spx(6, sc) + spx(5, sc) + tw + spx(10, sc) + spx(7, sc);
         }
         let use_compact = inner_x + full_sum > chip_right;
 
@@ -1836,7 +2019,7 @@ fn render_middle(
         if cx + all_w <= chip_right {
             let r = Rect::new(cx, cy, all_w, chip_h);
             let hov = state.hover == Some(HitTarget::SevAll);
-            let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, sc);
+            let rad = pal.radius(pal.tok.r_pill, r.w, r.h, sc);
             let (bg, bdr, fg, role) = if all_on {
                 (pal.sel, pal.accent, pal.text, FontRole::UiBold)
             } else if hov {
@@ -1861,7 +2044,7 @@ fn render_middle(
                 fg,
             );
             state.hits.push((r, HitTarget::SevAll));
-            cx += r.w + spx(6, sc);
+            cx += r.w + spx(7, sc);
         }
 
         // Critical | Error | Warning | Info pill chips with colored dots & counts
@@ -1886,7 +2069,7 @@ fn render_middle(
                 break;
             }
             let r = Rect::new(cx, cy, pw, chip_h);
-            let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, sc);
+            let rad = pal.radius(pal.tok.r_pill, r.w, r.h, sc);
             let (bg, bdr, fg, count_col, draw_dot) = if enabled && !all_on {
                 (sev_bg, dot_col, sev_fg, sev_fg, dot_col)
             } else if hovered {
@@ -1935,10 +2118,10 @@ fn render_middle(
                 count_col,
             );
             state.hits.push((r, HitTarget::SevToggle(lvl)));
-            cx += pw + spx(6, sc);
+            cx += pw + spx(7, sc);
         }
 
-        y += chip_bar_h + spx(6, sc);
+        y += chip_bar_h + spx(8, sc);
     } else {
         y += spx(4, sc);
     }
@@ -1960,7 +2143,11 @@ fn render_middle(
         if state.store.events.is_empty() {
             let err_card = Rect::new(inner_x, y, inner_w, rem_h);
             draw_card(surf, err_card.x, err_card.y, err_card.w, err_card.h, sc, &pal.tok);
-            let msg = format!("The log could not be read: {err}");
+            let msg = if i18n::current_locale() == "en" {
+                format!("The log could not be read: {err}")
+            } else {
+                format!("{}: {err}", i18n::tr("Error"))
+            };
             draw_text_vcenter(
                 surf,
                 text,
@@ -2013,7 +2200,7 @@ fn render_middle(
             grip_y,
             grip_w,
             grip_h,
-            grip_h / 2,
+            pal.radius(999, grip_w, grip_h, sc),
             if grip_hov { pal.accent } else { pal.grey },
         );
         state.hits.push((
@@ -2040,7 +2227,7 @@ fn render_event_table(
     let sc = state.scale;
     let px1 = spx(1, sc).max(1);
 
-    // Elevated Code C Card (12 lpx radius + 12% top specular rim in Dark mode)
+    // Elevated Code C Card (12 lpx radius)
     draw_card(surf, card.x, card.y, card.w, card.h, sc, &pal.tok);
 
     let inset_x = spx(6, sc);
@@ -2058,15 +2245,7 @@ fn render_event_table(
     let row_h = state.row_h_px();
 
     let cols = state.visible_columns();
-    let head_labels = [
-        "Level",
-        "Date and Time",
-        "Source",
-        "Event ID",
-        "Task Category",
-        "User",
-        "Message",
-    ];
+    let head_labels = event_column_headers();
 
     let content_w = (area.w - sb_w - spx(2, sc)).max(spx(80, sc));
 
@@ -2084,8 +2263,8 @@ fn render_event_table(
         cx += w;
     }
 
-    // Rounded Column Header Strip inside card
-    let hdr_rad = ModernTokens::radius_px(8, area.w, hdr_h, sc);
+    // Rounded/sharp Column Header Strip inside card
+    let hdr_rad = pal.radius(8, area.w, hdr_h, sc);
     fill_rounded_rect(surf, area.x, area.y, area.w, hdr_h, hdr_rad, pal.panel);
     for (ci, &(col_idx, x, w)) in col_rects.iter().enumerate() {
         let r = Rect::new(x, area.y, w.min(area.x + content_w - x).max(0), hdr_h);
@@ -2094,7 +2273,8 @@ fn render_event_table(
         }
         let hovered = state.hover == Some(HitTarget::ColHeader(col_idx));
         if hovered {
-            fill_rounded_rect(surf, r.x + px1, r.y + px1, (r.w - px1 * 2).max(1), r.h - px1 * 2, spx(6, sc), pal.head_hover);
+            let hr = pal.radius(6, (r.w - px1 * 2).max(1), r.h - px1 * 2, sc);
+            fill_rounded_rect(surf, r.x + px1, r.y + px1, (r.w - px1 * 2).max(1), r.h - px1 * 2, hr, pal.head_hover);
         }
         let is_sort = state.sort_col as usize == col_idx;
         let text_max = if is_sort {
@@ -2182,7 +2362,7 @@ fn render_event_table(
 
         let selected = state.selected_view_row == Some(view_i);
         let hovered = state.hover == Some(HitTarget::TableRow(view_i));
-        let hl_rad = ModernTokens::radius_px(6, row_r.w, row_r.h, sc);
+        let hl_rad = pal.radius(6, row_r.w, row_r.h, sc);
         if selected {
             let bg = if state.focus == FocusTarget::Table {
                 pal.sel
@@ -2208,7 +2388,7 @@ fn render_event_table(
                     row_r.y + (row_r.h - bar_h) / 2,
                     bar_w,
                     bar_h,
-                    bar_w / 2,
+                    pal.radius(999, bar_w, bar_h, sc),
                     pal.accent,
                 );
             }
@@ -2254,6 +2434,7 @@ fn render_event_table(
                             max_x,
                             sc,
                             pal,
+                            true,
                         );
                     }
                     1 => {
@@ -2311,7 +2492,7 @@ fn render_event_table(
                         draw_text_vcenter(
                             surf,
                             text,
-                            journal::category_name(ev.cat),
+                            i18n::tr(journal::category_name(ev.cat)),
                             cx_col + spx(8, sc),
                             ry,
                             row_h,
@@ -2363,12 +2544,12 @@ fn render_event_table(
     restore_band(surf, saved_top);
     restore_band(surf, saved_bot);
 
-    // Slim Rounded Pill Vertical Scrollbar inside card
+    // Slim Pill Vertical Scrollbar inside card
     let sb_r = Rect::new(area.x + content_w + spx(2, sc), body_r.y, sb_w, body_r.h);
     state.table_track_rect = sb_r;
     let total_h = (state.view_rows.len() as i32).saturating_mul(row_h);
     if total_h > body_r.h && body_r.h > spx(24, sc) {
-        let track_rad = sb_r.w / 2;
+        let track_rad = pal.radius(999, (sb_r.w - spx(4, sc)).max(2), sb_r.h, sc);
         fill_rounded_rect(surf, sb_r.x + spx(2, sc), sb_r.y, (sb_r.w - spx(4, sc)).max(2), sb_r.h, track_rad, pal.track);
         let min_thumb = spx(26, sc);
         // `clamp_len`: a short body (e.g. 25 px at 100%, 49-51 px at 200%) is below the
@@ -2458,7 +2639,7 @@ fn render_summary_table(
     }
 
     // Header
-    let hdr_rad = ModernTokens::radius_px(8, area.w, hdr_h, sc);
+    let hdr_rad = pal.radius(8, area.w, hdr_h, sc);
     fill_rounded_rect(surf, area.x, area.y, area.w, hdr_h, hdr_rad, pal.panel);
     let mut cx = area.x;
     for (i, lbl) in state.summary_headers.iter().enumerate() {
@@ -2490,7 +2671,7 @@ fn render_summary_table(
             break;
         }
         let rr = Rect::new(area.x, ry, area.w, row_h);
-        let rad = ModernTokens::radius_px(6, rr.w, rr.h, sc);
+        let rad = pal.radius(6, rr.w, rr.h, sc);
         if state.summary_selected == Some(idx) {
             fill_rounded_rect(surf, rr.x, rr.y + px1, rr.w, rr.h - px1 * 2, rad, pal.sel);
         } else if state.hover == Some(HitTarget::SummaryRow(idx)) {
@@ -2540,6 +2721,7 @@ fn render_summary_table(
                             rx + cw - spx(4, sc),
                             sc,
                             pal,
+                            false,
                         );
                         tx += bw + spx(8, sc);
                     } else if row.log_icon {
@@ -2579,7 +2761,7 @@ fn render_preview_pane(
     let sc = state.scale;
     let px1 = spx(1, sc).max(1);
 
-    // Elevated Code C Inspector Detail Card (12 lpx radius + 12% top specular rim)
+    // Elevated Code C Inspector Detail Card (12 lpx radius)
     draw_card(surf, card.x, card.y, card.w, card.h, sc, &pal.tok);
 
     // 1. Inspector Header Bar: [Severity Badge] [Event ID, Source] ... [General|Details] [Copy] [×]
@@ -2612,7 +2794,7 @@ fn render_preview_pane(
 
     // 1-Click Pill "Copy" button
     if ev_idx.is_some() {
-        let copy_lbl = "Copy";
+        let copy_lbl = i18n::tr("Copy");
         let ctw = text.measure_width(copy_lbl, UI_LPX * 0.90, sc, FontRole::UiRegular);
         let copy_w = spx(13, sc) + spx(5, sc) + ctw + spx(18, sc);
         let copy_h = spx(24, sc);
@@ -2636,8 +2818,10 @@ fn render_preview_pane(
 
     // Segmented Pill Tabs (General | Details)
     let tab_h = spx(24, sc);
-    let gen_w = text.measure_width("General", UI_LPX * 0.90, sc, FontRole::UiBold) + spx(20, sc);
-    let det_w = text.measure_width("Details", UI_LPX * 0.90, sc, FontRole::UiBold) + spx(20, sc);
+    let gen_lbl = i18n::tr("General");
+    let det_lbl = i18n::tr("Details");
+    let gen_w = text.measure_width(gen_lbl, UI_LPX * 0.90, sc, FontRole::UiBold) + spx(20, sc);
+    let det_w = text.measure_width(det_lbl, UI_LPX * 0.90, sc, FontRole::UiBold) + spx(20, sc);
     let seg_w = gen_w + det_w + spx(6, sc);
     let seg_x = (rx - seg_w).max(card.x + spx(10, sc));
     let seg_y = hdr_y + (hdr_h - tab_h) / 2;
@@ -2647,8 +2831,8 @@ fn render_preview_pane(
 
     let mut tx = seg_x + spx(2, sc);
     for (tab, lbl, tw_box) in [
-        (DetailsTab::General, "General", gen_w),
-        (DetailsTab::Details, "Details", det_w),
+        (DetailsTab::General, gen_lbl, gen_w),
+        (DetailsTab::Details, det_lbl, det_w),
     ] {
         let tr = Rect::new(tx, seg_y + spx(2, sc), tw_box, tab_h - spx(4, sc));
         let selected = state.details_tab == tab;
@@ -2688,12 +2872,13 @@ fn render_preview_pane(
     let mut lx = card.x + spx(12, sc);
     if let Some(idx) = ev_idx {
         let ev_lvl = state.store.events[idx].level;
-        let bw = draw_severity_badge(surf, text, ev_lvl, lx, hdr_y, hdr_h, title_max, sc, pal);
+        let bw = draw_severity_badge(surf, text, ev_lvl, lx, hdr_y, hdr_h, title_max, sc, pal, true);
         if bw > 0 {
             lx += bw + spx(8, sc);
         }
         let ev_title = format!(
-            "Event {}, {}",
+            "{} {}, {}",
+            i18n::tr("Event"),
             state.store.events[idx].eid,
             state.store.source(idx)
         );
@@ -2714,7 +2899,7 @@ fn render_preview_pane(
         draw_text_vcenter(
             surf,
             text,
-            "Select an event to inspect details",
+            i18n::tr("Select an event to inspect details"),
             lx,
             hdr_y,
             hdr_h,
@@ -2875,34 +3060,36 @@ fn render_preview_general(
 ) {
     let sc = state.scale;
     let px1 = spx(1, sc).max(1);
-    let grid_row_h = spx(18, sc);
+    let grid_row_h = spx(19, sc);
     let grid_h = grid_row_h * 7 + spx(8, sc);
-    let msg_h = (inner.h - grid_h - spx(8, sc)).max(spx(54, sc));
+    let msg_h = (inner.h - grid_h - spx(10, sc)).max(spx(56, sc));
 
-    // Clean Monospace Message Card (10 lpx rounded inner surface)
+    // Clean Monospace Payload Card (10 lpx rounded in Modern, sharp in Classic)
     let msg_r = Rect::new(inner.x, inner.y, inner.w, msg_h);
     state.preview_msg_rect = msg_r;
-    let msg_rad = ModernTokens::radius_px(pal.tok.r_input, msg_r.w, msg_r.h, sc);
-    fill_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, msg_rad, pal.panel);
+    let msg_rad = pal.radius(pal.tok.r_input, msg_r.w, msg_r.h, sc);
+    fill_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, msg_rad, pal.code_bg);
     stroke_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, msg_rad, px1, pal.border);
     state.hits.push((msg_r, HitTarget::PreviewMsgBox));
 
-    let msg_pad = spx(10, sc);
+    let msg_pad = spx(11, sc);
     let msg_str = state.store.events[idx].message.clone();
     let lines = wrap_text_lines(
         text,
         &msg_str,
-        msg_r.w - msg_pad * 2,
+        msg_r.w - msg_pad * 2 - spx(8, sc),
         MONO_LPX * 0.96,
         sc,
         FontRole::Mono,
     );
-    let line_h = spx(17, sc);
-    let max_scroll = ((lines.len() as i32 * line_h) - (msg_r.h - msg_pad * 2)).max(0);
+    let line_h = spx(18, sc);
+    let content_h = lines.len() as i32 * line_h;
+    let view_h = (msg_r.h - msg_pad * 2).max(line_h);
+    let max_scroll = (content_h - view_h).max(0);
     state.msg_scroll = state.msg_scroll.clamp(0, max_scroll);
-    let mut ly = msg_r.y + spx(7, sc) - state.msg_scroll;
+    let mut ly = msg_r.y + spx(8, sc) - state.msg_scroll;
     for ln in &lines {
-        if ly >= msg_r.y + spx(3, sc) && ly + line_h <= msg_r.y + msg_r.h - spx(3, sc) {
+        if ly >= msg_r.y + spx(4, sc) && ly + line_h <= msg_r.y + msg_r.h - spx(4, sc) {
             draw_text_vcenter(
                 surf,
                 text,
@@ -2910,7 +3097,7 @@ fn render_preview_general(
                 msg_r.x + msg_pad,
                 ly,
                 line_h,
-                msg_r.x + msg_r.w - msg_pad,
+                msg_r.x + msg_r.w - msg_pad - spx(6, sc),
                 MONO_LPX * 0.96,
                 sc,
                 FontRole::Mono,
@@ -2919,17 +3106,44 @@ fn render_preview_general(
         }
         ly += line_h;
     }
+    // Subtle scroll indicator inside payload block when overflowing
+    if max_scroll > 0 && msg_r.h > spx(28, sc) {
+        let sb_w = spx(4, sc).max(2);
+        let track_y = msg_r.y + spx(6, sc);
+        let track_h = (msg_r.h - spx(12, sc)).max(12);
+        let thumb_h = ((track_h as i64 * view_h as i64) / content_h.max(1) as i64)
+            .clamp(spx(14, sc) as i64, track_h as i64) as i32;
+        let thumb_y = track_y
+            + ((state.msg_scroll as i64 * (track_h - thumb_h) as i64) / max_scroll.max(1) as i64) as i32;
+        fill_rounded_rect(
+            surf,
+            msg_r.x + msg_r.w - sb_w - spx(4, sc),
+            thumb_y,
+            sb_w,
+            thumb_h,
+            pal.radius(999, sb_w, thumb_h, sc),
+            pal.handle,
+        );
+    }
 
-    // 2-Column Metadata Grid
-    let gy = msg_r.y + msg_r.h + spx(8, sc);
+    // 2-Column Metadata Grid with clean center divider
+    let gy = msg_r.y + msg_r.h + spx(10, sc);
     let half_w = inner.w / 2;
-    let lbl_w_left = spx(82, sc);
-    let lbl_w_right = spx(104, sc);
+    let grid_vis_h = (inner.y + inner.h - gy).max(0);
+    if grid_vis_h > spx(12, sc) {
+        surf.fill_rect(
+            inner.x + half_w - spx(8, sc),
+            gy + spx(2, sc),
+            px1,
+            (grid_vis_h - spx(4, sc)).min(grid_row_h * 7),
+            pal.line,
+        );
+    }
 
     let log_name = state
         .current_spec()
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| "System".into());
+        .map(|s| i18n::tr_dyn(&s.name).into_owned())
+        .unwrap_or_else(|| i18n::tr("System").into());
     let log_kind = state
         .current_spec()
         .map(|s| s.kind)
@@ -2939,22 +3153,36 @@ fn render_preview_general(
     let boot_short: String = state.store.boot(idx).chars().take(12).collect();
 
     let left_rows: [(&str, String, bool); 7] = [
-        ("Log Name:", log_name, false),
-        ("Source:", state.store.source(idx).to_string(), false),
-        ("Event ID:", ev.eid.to_string(), true),
-        ("Level:", state.store.level_full_str(idx), false),
-        ("User:", journal::user_name(ev.uid), false),
-        ("Process:", state.store.process_str(idx), true),
-        ("Unit:", state.store.unit(idx).to_string(), true),
+        (i18n::tr("Log Name:"), log_name, false),
+        (i18n::tr("Source:"), state.store.source(idx).to_string(), false),
+        (i18n::tr("Event ID:"), ev.eid.to_string(), true),
+        (i18n::tr("Level:"), level_full_ui(&state.store, idx), false),
+        (i18n::tr("User:"), journal::user_name(ev.uid), false),
+        (i18n::tr("Process:"), state.store.process_str(idx), true),
+        (i18n::tr("Unit:"), state.store.unit(idx).to_string(), true),
     ];
     let right_rows: [(&str, String, bool); 6] = [
-        ("Logged:", journal::format_time(ev.rt_usec), true),
-        ("Task Category:", journal::category_name(ev.cat).to_string(), false),
-        ("Keywords:", state.store.keywords_str(idx, log_kind), false),
-        ("Computer:", host_disp, false),
-        ("Boot:", boot_short, true),
-        ("Message ID:", ev.message_id.clone(), true),
+        (i18n::tr("Logged:"), journal::format_time(ev.rt_usec), true),
+        (i18n::tr("Task Category:"), i18n::tr(journal::category_name(ev.cat)).to_string(), false),
+        (i18n::tr("Keywords:"), keywords_ui(&state.store, idx, log_kind), false),
+        (i18n::tr("Computer:"), host_disp, false),
+        (i18n::tr("Boot:"), boot_short, true),
+        (i18n::tr("Message ID:"), ev.message_id.clone(), true),
     ];
+    let lbl_w_left = left_rows
+        .iter()
+        .map(|(k, _, _)| text.measure_width(k, UI_LPX * 0.94, sc, FontRole::UiRegular))
+        .max()
+        .unwrap_or(spx(82, sc))
+        .saturating_add(spx(8, sc))
+        .clamp(spx(82, sc), (half_w / 2).max(spx(82, sc)));
+    let lbl_w_right = right_rows
+        .iter()
+        .map(|(k, _, _)| text.measure_width(k, UI_LPX * 0.94, sc, FontRole::UiRegular))
+        .max()
+        .unwrap_or(spx(104, sc))
+        .saturating_add(spx(8, sc))
+        .clamp(spx(104, sc), (half_w / 2).max(spx(104, sc)));
 
     for (r, (k, v, is_mono)) in left_rows.iter().enumerate() {
         let ry = gy + (r as i32) * grid_row_h;
@@ -2994,7 +3222,7 @@ fn render_preview_general(
         );
     }
 
-    let rx = inner.x + half_w;
+    let rx = inner.x + half_w + spx(4, sc);
     for (r, (k, v, is_mono)) in right_rows.iter().enumerate() {
         let ry = gy + (r as i32) * grid_row_h;
         if ry + grid_row_h > inner.y + inner.h + spx(2, sc) {
@@ -3049,8 +3277,8 @@ fn render_preview_details(
     // Pill toggle buttons: Friendly View | Text View
     let mut rx = inner.x;
     for (view_mode, lbl) in [
-        (DetailsView::Friendly, "Friendly View"),
-        (DetailsView::Text, "Text View"),
+        (DetailsView::Friendly, i18n::tr("Friendly View")),
+        (DetailsView::Text, i18n::tr("Text View")),
     ] {
         let active = state.details_view == view_mode;
         let hov = state.hover == Some(HitTarget::DetailsRadio(view_mode));
@@ -3099,8 +3327,8 @@ fn render_preview_details(
         (inner.y + inner.h - box_y).max(spx(30, sc)),
     );
     state.details_area_rect = box_r;
-    let box_rad = ModernTokens::radius_px(pal.tok.r_input, box_r.w, box_r.h, sc);
-    fill_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, box_rad, pal.panel);
+    let box_rad = pal.radius(pal.tok.r_input, box_r.w, box_r.h, sc);
+    fill_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, box_rad, pal.code_bg);
     stroke_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, box_rad, px1, pal.border);
     state.hits.push((box_r, HitTarget::DetailsScrollArea));
 
@@ -3154,7 +3382,7 @@ fn render_preview_details(
 
             let sections = [
                 ("EventData", true, state.details_expand_data, &data_fields),
-                ("System", false, state.details_expand_sys, &sys_fields),
+                (i18n::tr("System"), false, state.details_expand_sys, &sys_fields),
             ];
             for (sec_name, is_data, is_exp, items) in sections {
                 if ly >= box_r.y + spx(3, sc) && ly + line_h <= box_r.y + box_r.h - spx(3, sc) {
@@ -3249,7 +3477,7 @@ fn render_actions_pane(
     draw_text_vcenter(
         surf,
         text,
-        "Actions",
+        i18n::tr("Actions"),
         card.x + spx(12, sc),
         hy,
         head_h,
@@ -3276,7 +3504,7 @@ fn render_actions_pane(
         let collapsed = state.collapsed_actions.contains(&title);
         let hr = Rect::new(card.x + spx(6, sc), y, (card.w - spx(12, sc)).max(1), row_h);
         let sec_hov = state.hover == Some(HitTarget::ActionSection(title.clone()));
-        let sec_rad = ModernTokens::radius_px(8, hr.w, hr.h, sc);
+        let sec_rad = pal.radius(8, hr.w, hr.h, sc);
         fill_rounded_rect(
             surf,
             hr.x,
@@ -3317,7 +3545,7 @@ fn render_actions_pane(
                 let r = Rect::new(card.x + spx(6, sc), y, (card.w - spx(12, sc)).max(1), row_h);
                 let hov = enabled && state.hover == Some(HitTarget::ActionItem(key.to_string()));
                 if hov {
-                    let hrad = ModernTokens::radius_px(8, r.w, r.h, sc);
+                    let hrad = pal.radius(8, r.w, r.h, sc);
                     fill_rounded_rect(surf, r.x, r.y, r.w, r.h, hrad, pal.hover);
                 }
                 let ic_col = if enabled { col } else { pal.disabled };
@@ -3379,24 +3607,39 @@ fn render_status_bar(
     let status_txt = if let Some(msg) = state.active_status_msg() {
         msg
     } else if let Some(sp) = state.current_spec() {
-        fallback_msg = if state.filter.is_active() {
+        let sp_disp = i18n::tr_dyn(&sp.name);
+        fallback_msg = if i18n::current_locale() == "en" {
+            if state.filter.is_active() {
+                format!(
+                    "{sp_disp}  •  Showing {} of {} events  •  {}",
+                    journal::format_number(state.view_rows.len() as u64),
+                    journal::format_number(state.store.events.len() as u64),
+                    state.filter.describe()
+                )
+            } else {
+                format!(
+                    "{sp_disp}  •  {} events",
+                    journal::format_number(state.store.events.len() as u64)
+                )
+            }
+        } else if state.filter.is_active() {
             format!(
-                "{}  •  Showing {} of {} events  •  {}",
-                sp.name,
+                "{sp_disp}  •  {}: {} / {}  •  {}",
+                i18n::tr("Events"),
                 journal::format_number(state.view_rows.len() as u64),
                 journal::format_number(state.store.events.len() as u64),
-                state.filter.describe()
+                describe_filter_ui(&state.filter)
             )
         } else {
             format!(
-                "{}  •  {} events",
-                sp.name,
+                "{sp_disp}  •  {}: {}",
+                i18n::tr("Events"),
                 journal::format_number(state.store.events.len() as u64)
             )
         };
         fallback_msg.as_str()
     } else {
-        "Ready"
+        i18n::tr("Ready")
     };
 
     draw_text_vcenter(

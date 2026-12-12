@@ -14,11 +14,17 @@
 //! - Fail-closed `LockWatch` guard with < 0.05 ms hot-path check + zero idle CPU wakeups.
 
 mod grab;
+mod keydrain;
 mod layout;
 mod rawkeys;
 mod render;
 mod windows;
 mod xtext;
+
+type SnapRect = (i32, i32, i32, i32);
+type SnapTile = (u32, u32, u32, u32, u32);
+type SnapTarget = (SnapRect, Option<SnapTile>);
+type ActivateTarget = (WinInfo, Option<SnapTarget>);
 
 use crate::grab::{any_key_down, ActiveKeyboardGrab, PassiveGrabs, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use crate::layout::{
@@ -27,12 +33,14 @@ use crate::layout::{
     TaskViewLayout, TilePalette, TvDragTarget, ALT_TAB_DARK, SNAP_AREAS, TASKVIEW_DARK,
     TASKVIEW_LIGHT,
 };
+use crate::keydrain::KeyDrain;
 use crate::rawkeys::RawKeys;
 use crate::render::{render_alttab_panel, render_taskview, TvDragVisual, TvFocus, TvHover};
 use crate::windows::{WinInfo, WindowTracker, ALL_DESKTOPS};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -410,9 +418,12 @@ impl Cfg {
 // Active Session states (owning RAII ActiveKeyboardGrab!)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct SnapInfo {
     snapped_xid: Window,
     free: (i32, i32, i32, i32),
+    /// Optional native `nfua-wm` fractional tile spec `(x0, y0, x1, y1, packed_layout_slot)`.
+    tile: Option<(u32, u32, u32, u32, u32)>,
 }
 
 struct AltTabState {
@@ -474,8 +485,8 @@ struct TaskViewState {
 /// `Snap left`, `Snap right`, `Move to > Desktop 1..N / New desktop`, `Show on all desktops`, `Close`.
 pub fn build_tv_window_menu(win: &WinInfo, desk_labels: &[String]) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("snap:left", "Snap left"),
-        MenuItem::action("snap:right", "Snap right"),
+        MenuItem::action("snap:left", i18n::tr("Snap left")),
+        MenuItem::action("snap:right", i18n::tr("Snap right")),
     ];
     let mut move_items: Vec<MenuItem> = desk_labels
         .iter()
@@ -488,10 +499,10 @@ pub fn build_tv_window_menu(win: &WinInfo, desk_labels: &[String]) -> Vec<MenuIt
     if !move_items.is_empty() {
         move_items.push(MenuItem::Separator);
     }
-    move_items.push(MenuItem::action("move:new", "New desktop"));
-    items.push(MenuItem::submenu("Move to", move_items));
+    move_items.push(MenuItem::action("move:new", i18n::tr("New desktop")));
+    items.push(MenuItem::submenu(i18n::tr("Move to"), move_items));
     items.push(
-        MenuItem::action("all_desktops", "Show on all desktops").with_mark(
+        MenuItem::action("all_desktops", i18n::tr("Show on all desktops")).with_mark(
             if win.desktop == ALL_DESKTOPS {
                 MenuMark::Check
             } else {
@@ -500,15 +511,15 @@ pub fn build_tv_window_menu(win: &WinInfo, desk_labels: &[String]) -> Vec<MenuIt
         ),
     );
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("close", "Close"));
+    items.push(MenuItem::action("close", i18n::t(MsgKey::Close)));
     items
 }
 
 pub fn build_tv_desktop_menu(desk_count: usize) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem::action("rename", "Rename")];
+    let mut items = vec![MenuItem::action("rename", i18n::t(MsgKey::Rename))];
     if desk_count > 1 {
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("close_desk", "Close"));
+        items.push(MenuItem::action("close_desk", i18n::t(MsgKey::Close)));
     }
     items
 }
@@ -686,7 +697,7 @@ fn rebuild_tv_layout(
     let new_w_l = text
         .as_mut()
         .map(|eng| {
-            let m = eng.layout_line("New desktop", font_px, scale, FontRole::UiRegular);
+            let m = eng.layout_line(i18n::tr("New desktop"), font_px, scale, FontRole::UiRegular);
             ((m.width_phys as f32) / scale).round() as i32
         })
         .unwrap_or(72);
@@ -746,6 +757,7 @@ fn present_alttab(
         s.sel,
         s.hover,
         s.hover_close,
+        s.pressed,
         sc,
         fpx,
     );
@@ -1091,8 +1103,10 @@ fn should_restore_focus(prev: Window, now: Window, pwin: Window, root: Window) -
     now == pwin && prev > 1 && prev != root && prev != pwin
 }
 
-fn close_session(
-    sess_opt: &mut Option<ActiveSession<'_>>,
+#[allow(clippy::too_many_arguments)]
+fn close_session<'a>(
+    sess_opt: &mut Option<ActiveSession<'a>>,
+    drain: &mut KeyDrain<'a>,
     surf: &mut ShmSurface,
     trk: &mut WindowTracker,
     cursors: &mut CursorManager,
@@ -1106,7 +1120,7 @@ fn close_session(
     let mut write_tv_state = false;
     let mut keep_minimized = std::collections::HashSet::new();
     let mut prev_focus: Window = 0;
-    if let Some(mut s) = sess_opt.take() {
+    if let Some(s) = sess_opt.take() {
         was_tv = s.is_taskview();
         write_tv_state = s.write_tv_state;
         if s.is_shown() {
@@ -1128,8 +1142,10 @@ fn close_session(
                 }
             }
         }
-        s.grab.release();
         prev_focus = s.prev_focus;
+        // Keys whose press the session took and that are still down keep the keyboard with us
+        // until they come up: their repeats and releases must not reach the next window.
+        drain.session_closed(c, root, s.grab);
     }
     // Hand the input focus back before unmapping: the popup took it with revert-to PointerRoot,
     // so without this a cancelled Task View / sticky Alt+Tab left no window focused.
@@ -1189,6 +1205,7 @@ enum RunMode {
 }
 
 fn run_daemon(mode: RunMode) -> i32 {
+    let _ = i18n::reload_active_locale();
     let is_oneshot = matches!(mode, RunMode::StandaloneOneShot(_));
     let _lock = if mode == RunMode::Daemon {
         let lp = lock_path();
@@ -1317,13 +1334,20 @@ fn run_daemon(mode: RunMode) -> i32 {
         }
     };
 
-    // Watch config.json + shell/fonts.json + shell/theme.json live via inotify!
+    // Watch config.json + shell/fonts.json + shell/theme.json + locale.json live via inotify!
     let fonts_file = theme::fonts_file();
     let theme_file = theme::theme_file();
-    let mut file_watcher =
-        FileWatcher::new(&[cfg_path.clone(), fonts_file.clone(), theme_file.clone()]).ok();
+    let locale_file = i18n::locale_file();
+    let mut file_watcher = FileWatcher::new(&[
+        cfg_path.clone(),
+        fonts_file.clone(),
+        theme_file.clone(),
+        locale_file.clone(),
+    ])
+    .ok();
 
     let mut session: Option<ActiveSession<'_>> = None;
+    let mut drain = KeyDrain::new();
     let mut metrics = Metrics { raw_input: !is_oneshot && RawKeys::watch(&conn, root), ..Metrics::default() };
     let mut snapshot_due: Option<Instant> = None;
     let mut last_snap_placed: Option<(Window, Instant)> = None;
@@ -1383,6 +1407,8 @@ fn run_daemon(mode: RunMode) -> i32 {
         }
     }
 
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
+
     while !quit && !STOP_FLAG.load(Ordering::SeqCst) {
         // Compute tightest poll timeout: -1 when fully idle (0 wakeups!)
         let now = Instant::now();
@@ -1397,6 +1423,9 @@ fn run_daemon(mode: RunMode) -> i32 {
         if first_oneshot_tick {
             first_oneshot_tick = false;
             push_deadline(now);
+        }
+        if let Some(d) = drain.deadline() {
+            push_deadline(d);
         }
 
         if let Some(ref s) = session {
@@ -1449,18 +1478,17 @@ fn run_daemon(mode: RunMode) -> i32 {
             timeout_ms = 0;
         }
 
-        let mut pfds = vec![
-            libc::pollfd {
-                fd: sig_r.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: x_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        pfds.clear();
+        pfds.push(libc::pollfd {
+            fd: sig_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: x_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
         if let Some(ref srv) = server {
             pfds.push(libc::pollfd {
                 fd: srv.listener_fd(),
@@ -1509,6 +1537,7 @@ fn run_daemon(mode: RunMode) -> i32 {
         if session.is_some() && lock_mon.is_locked() {
             close_session(
                 &mut session,
+                &mut drain,
                 &mut surface,
                 &mut tracker,
                 &mut cursors,
@@ -1747,6 +1776,7 @@ fn run_daemon(mode: RunMode) -> i32 {
             });
             close_session(
                 &mut session,
+                &mut drain,
                 &mut surface,
                 &mut tracker,
                 &mut cursors,
@@ -1768,6 +1798,22 @@ fn run_daemon(mode: RunMode) -> i32 {
                 if let Some(ref mut w) = file_watcher {
                     let changed = w.drain_changes();
                     let mut need_repaint = false;
+                    if changed.iter().any(|p| p == &locale_file) {
+                        let _ = i18n::reload_active_locale();
+                        if let Some(ref mut s) = session {
+                            if let SessionKind::TaskView(ref mut tv) = s.kind {
+                                tv.desk_labels = tracker.desktop_labels(&conn);
+                                rebuild_tv_layout(
+                                    tv,
+                                    &mut text_engine,
+                                    &tracker,
+                                    scale,
+                                    cfg.font_px,
+                                );
+                                need_repaint = true;
+                            }
+                        }
+                    }
                     if changed.iter().any(|p| p == &fonts_file) {
                         if let Some(ref mut eng) = text_engine {
                             eng.reload_smoothing();
@@ -1844,16 +1890,18 @@ fn run_daemon(mode: RunMode) -> i32 {
             match raw_keys.next_event(&conn) {
                 Ok(Some(ev)) => match ev {
                     Event::KeyPress(kp) => {
-                        if raw_keys.from_raw() {
+                        if raw_keys.is_from_raw() {
                             // Only over a fullscreen window: a windowed program may have a reason to
                             // hold the keyboard.
                             if session.is_none()
                                 && (!tracker.active_is_fullscreen(&conn, popup_win)
-                                    || lockwatch::is_session_locked())
+                                    || lock_mon.is_locked())
                             {
                                 continue;
                             }
                             metrics.raw_presses += 1;
+                        } else {
+                            drain.held.press(kp.detail);
                         }
                         let code = kp.detail;
                         let st: u16 = kp.state.into();
@@ -1907,7 +1955,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         } else {
                             let sym = pkeys.group0_keysym(code);
                             let mut action_close = false;
-                            let mut action_activate: Option<(WinInfo, Option<(i32, i32, i32, i32)>)> = None;
+                            let mut action_activate: Option<ActivateTarget> = None;
                             let mut action_switch_desk: Option<u32> = None;
                             let mut action_new_desk = false;
                             let mut action_new_desk_switch = false;
@@ -1924,11 +1972,13 @@ fn run_daemon(mode: RunMode) -> i32 {
                                             || sym == XK_SPACE
                                         {
                                             if let Some(w) = at.wins.get(at.sel).cloned() {
-                                                let free = at.snap.as_ref().map(|sn| sn.free);
-                                                action_activate = Some((w, free));
+                                                let snap_dest = at.snap.map(|sn| (sn.free, sn.tile));
+                                                action_activate = Some((w, snap_dest));
                                             }
                                             action_close = true;
-                                        } else if sym == XK_DELETE || sym == XK_KP_DELETE {
+                                        } else if (sym == XK_DELETE || sym == XK_KP_DELETE)
+                                            && at.shown
+                                        {
                                             if let Some(w) = at.wins.get(at.sel).cloned() {
                                                 tracker.close_window(&conn, &w, kp.time);
                                                 tracker.forget_window(&conn, w.xid);
@@ -2268,6 +2318,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if action_close {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -2277,10 +2328,10 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     scale,
                                 );
                             }
-                            if let Some((w, free_opt)) = action_activate {
-                                if let Some(free) = free_opt {
+                            if let Some((w, dest_opt)) = action_activate {
+                                if let Some((free, tile)) = dest_opt {
                                     last_snap_placed = Some((w.xid, Instant::now()));
-                                    tracker.snap_place(&conn, &w, free, kp.time);
+                                    tracker.snap_place(&conn, &w, free, tile, kp.time);
                                     metrics.snap_assist_placed += 1;
                                 } else {
                                     tracker.activate(&conn, &w, kp.time);
@@ -2301,6 +2352,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     Event::KeyRelease(kr) => {
+                        drain.held.release(kr.detail);
                         let non_sticky_alttab = session.as_ref().is_some_and(|s| match &s.kind {
                             SessionKind::AltTab(at) => !at.sticky,
                             _ => false,
@@ -2320,6 +2372,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             });
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -2411,6 +2464,24 @@ fn run_daemon(mode: RunMode) -> i32 {
                                         scale,
                                     );
                                     at.pressed = Some((bp.detail, hit, hc));
+                                    if hit.is_some() {
+                                        at.hover = hit;
+                                        at.hover_close = hc;
+                                        present_alttab(
+                                            at,
+                                            &mut surface,
+                                            &mut text_engine,
+                                            &mut tracker,
+                                            &conn,
+                                            popup_win,
+                                            popup_gc,
+                                            depth,
+                                            scale,
+                                            cfg.font_px,
+                                            false,
+                                            false,
+                                        );
+                                    }
                                 }
                                 SessionKind::TaskView(tv) => {
                                     let ex = bp.event_x as i32;
@@ -2479,7 +2550,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             continue;
                         }
                         let mut do_close = false;
-                        let mut do_activate: Option<(WinInfo, Option<(i32, i32, i32, i32)>)> = None;
+                        let mut do_activate: Option<ActivateTarget> = None;
                         let mut do_switch_desk: Option<u32> = None;
                         let mut do_new_desk = false;
                         let mut do_remove_desk: Option<u32> = None;
@@ -2496,7 +2567,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     let pressed = at.pressed.take();
                                     if hit.is_none()
                                         && pressed.is_some_and(|p| p.1.is_none())
-                                        && (at.snap.is_some() || is_oneshot)
+                                        && (at.snap.is_some() || at.sticky || is_oneshot)
                                     {
                                         do_close = true;
                                     } else if pressed == Some((br.detail, hit, hc)) {
@@ -2581,12 +2652,27 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                 }
                                             } else if br.detail == 1 {
                                                 if let Some(w) = at.wins.get(idx).cloned() {
-                                                    let free = at.snap.as_ref().map(|sn| sn.free);
-                                                    do_activate = Some((w, free));
+                                                    let snap_dest = at.snap.map(|sn| (sn.free, sn.tile));
+                                                    do_activate = Some((w, snap_dest));
                                                 }
                                                 do_close = true;
                                             }
                                         }
+                                    } else if pressed.is_some_and(|p| p.1.is_some()) {
+                                        present_alttab(
+                                            at,
+                                            &mut surface,
+                                            &mut text_engine,
+                                            &mut tracker,
+                                            &conn,
+                                            popup_win,
+                                            popup_gc,
+                                            depth,
+                                            scale,
+                                            cfg.font_px,
+                                            false,
+                                            false,
+                                        );
                                     }
                                 }
                                 SessionKind::TaskView(tv) => {
@@ -2753,14 +2839,14 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                         Some("snap:left") => {
                                                             let wa = tracker.workarea_rect(&conn);
                                                             let half = (wa.0, wa.1, wa.2 / 2, wa.3);
-                                                            do_activate = Some((w, Some(half)));
+                                                            do_activate = Some((w, Some((half, Some((0, 0, 5000, 10000, 1 << 8))))));
                                                             do_close = true;
                                                         }
                                                         Some("snap:right") => {
                                                             let wa = tracker.workarea_rect(&conn);
                                                             let lw = wa.2 / 2;
                                                             let half = (wa.0 + lw, wa.1, wa.2 - lw, wa.3);
-                                                            do_activate = Some((w, Some(half)));
+                                                            do_activate = Some((w, Some((half, Some((5000, 0, 10000, 10000, (1 << 8) | 1))))));
                                                             do_close = true;
                                                         }
                                                         Some("all_desktops") => {
@@ -2903,7 +2989,13 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                             .desk_labels
                                                             .get(r_idx)
                                                             .cloned()
-                                                            .unwrap_or_else(|| format!("Desktop {}", r_idx + 1));
+                                                            .unwrap_or_else(|| {
+                                                                format!(
+                                                                    "{} {}",
+                                                                    i18n::t(MsgKey::Desktop),
+                                                                    r_idx + 1
+                                                                )
+                                                            });
                                                         tv.rename = Some((r_idx, cur_lbl));
                                                         present_taskview(
                                                             tv,
@@ -2954,7 +3046,13 @@ fn run_daemon(mode: RunMode) -> i32 {
                                                         .desk_labels
                                                         .get(idx)
                                                         .cloned()
-                                                        .unwrap_or_else(|| format!("Desktop {}", idx + 1));
+                                                        .unwrap_or_else(|| {
+                                                            format!(
+                                                                "{} {}",
+                                                                i18n::t(MsgKey::Desktop),
+                                                                idx + 1
+                                                            )
+                                                        });
                                                     tv.rename = Some((idx, cur_lbl));
                                                     present_taskview(
                                                         tv,
@@ -3027,6 +3125,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         if do_close {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3036,10 +3135,10 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 scale,
                             );
                         }
-                        if let Some((w, free_opt)) = do_activate {
-                            if let Some(free) = free_opt {
+                        if let Some((w, dest_opt)) = do_activate {
+                            if let Some((free, tile)) = dest_opt {
                                 last_snap_placed = Some((w.xid, Instant::now()));
-                                tracker.snap_place(&conn, &w, free, br.time);
+                                tracker.snap_place(&conn, &w, free, tile, br.time);
                                 metrics.snap_assist_placed += 1;
                             } else {
                                 tracker.activate(&conn, &w, br.time);
@@ -3075,6 +3174,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3101,9 +3201,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         }
                     }
                     Event::MappingNotify(m) => keymap_changed |= m.request != Mapping::POINTER,
-                    Event::Unknown(ref raw)
-                        if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                    {
+                    ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                         keymap_changed = true;
                     }
                     Event::PropertyNotify(pn) => {
@@ -3133,6 +3231,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 }) {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3165,6 +3264,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                             if fresh.is_empty() {
                                                 close_session(
                                                     &mut session,
+                                                    &mut drain,
                                                     &mut surface,
                                                     &mut tracker,
                                                     &mut cursors,
@@ -3346,6 +3446,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 if at.wins.is_empty() {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3366,6 +3467,17 @@ fn run_daemon(mode: RunMode) -> i32 {
                     break;
                 }
             }
+        }
+
+        // Keys the switcher consumed keep the keyboard grabbed until they are up; a session that
+        // opened meanwhile owns that same grab now.
+        // A screen locker needs the keyboard at once: never hold it for keys then.
+        if session.is_some() {
+            drain.hand_over();
+        } else if drain.is_active() && lock_mon.is_locked() {
+            drain.end();
+        } else {
+            drain.tick(&conn, Instant::now());
         }
 
         if keymap_changed {
@@ -3535,8 +3647,10 @@ fn run_daemon(mode: RunMode) -> i32 {
                     Some(json!({"ok": true}).to_string())
                 }
                 "reload" => {
+                    let _ = i18n::reload_active_locale();
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3563,6 +3677,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.is_some() {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3598,6 +3713,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.is_some() {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3699,6 +3815,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     });
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3715,6 +3832,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 "close" | "hide" | "cancel" => {
                     close_session(
                         &mut session,
+                        &mut drain,
                         &mut surface,
                         &mut tracker,
                         &mut cursors,
@@ -3730,6 +3848,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                         close_session(
                             &mut session,
+                            &mut drain,
                             &mut surface,
                             &mut tracker,
                             &mut cursors,
@@ -3743,6 +3862,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         if session.is_some() {
                             close_session(
                                 &mut session,
+                                &mut drain,
                                 &mut surface,
                                 &mut tracker,
                                 &mut cursors,
@@ -3779,6 +3899,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -3796,6 +3917,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                 close_session(
                                     &mut session,
+                                    &mut drain,
                                     &mut surface,
                                     &mut tracker,
                                     &mut cursors,
@@ -3818,6 +3940,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                 if session.as_ref().is_some_and(ActiveSession::is_taskview) {
                                     close_session(
                                         &mut session,
+                                        &mut drain,
                                         &mut surface,
                                         &mut tracker,
                                         &mut cursors,
@@ -3839,7 +3962,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 }
                 "snap" => {
                     let words: Vec<&str> = arg.split_whitespace().collect();
-                    let parsed = (|| -> Option<(Window, &str, (i32, i32, i32, i32))> {
+                    let parsed = (|| -> Option<(Window, &str, SnapRect)> {
                         if words.len() < 6 {
                             return None;
                         }
@@ -3901,6 +4024,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                         Some(SnapInfo {
                                             snapped_xid: xid,
                                             free,
+                                            tile: None,
                                         }),
                                         &mut metrics,
                                     );
@@ -3918,6 +4042,92 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     }
                                 } else {
                                     json!({"shown": false, "why": "taken"})
+                                }
+                            }
+                        }
+                    };
+                    Some(reply.to_string())
+                }
+                "snap_rect" => {
+                    let parsed: Option<(Window, SnapRect, Option<SnapTile>)> = (|| {
+                        let words: Vec<&str> = arg.split_whitespace().collect();
+                        if words.len() < 5 {
+                            return None;
+                        }
+                        let xid: Window = words[0].parse().ok()?;
+                        let free = (
+                            words[1].parse().ok()?,
+                            words[2].parse().ok()?,
+                            words[3].parse().ok()?,
+                            words[4].parse().ok()?,
+                        );
+                        if free.2 <= 0 || free.3 <= 0 {
+                            return None;
+                        }
+                        let tile = if words.len() >= 11 {
+                            let x0: u32 = words[5].parse().ok()?;
+                            let y0: u32 = words[6].parse().ok()?;
+                            let x1: u32 = words[7].parse().ok()?;
+                            let y1: u32 = words[8].parse().ok()?;
+                            let lcode: u32 = words[9].parse().ok()?;
+                            let scode: u32 = words[10].parse().ok()?;
+                            let packed = ((lcode & 0xff) << 8) | (scode & 0xff);
+                            Some((x0, y0, x1, y1, packed))
+                        } else {
+                            None
+                        };
+                        Some((xid, free, tile))
+                    })();
+                    let reply = match parsed {
+                        None => json!({"error": "usage: snap_rect WINDOW X Y W H [X0 Y0 X1 Y1 LAYOUT SLOT]"}),
+                        Some((xid, free, tile)) => {
+                            if !cfg.snap_assist {
+                                json!({"shown": false, "why": "off"})
+                            } else if lock_mon.is_locked() {
+                                json!({"shown": false, "why": "locked"})
+                            } else if session.is_some() {
+                                json!({"shown": false, "why": "busy"})
+                            } else if last_snap_placed.is_some_and(|(id, t)| {
+                                id == xid && tile.is_none() && t.elapsed() < Duration::from_secs(2)
+                            }) {
+                                json!({"shown": false, "why": "ours"})
+                            } else {
+                                metrics.snap_assist += 1;
+                                let ok = start_alttab(
+                                    &mut session,
+                                    &mut surface,
+                                    &mut text_engine,
+                                    &mut tracker,
+                                    &lock_mon,
+                                    &conn,
+                                    root,
+                                    popup_win,
+                                    popup_gc,
+                                    depth,
+                                    &cfg,
+                                    scale,
+                                    false,
+                                    true,
+                                    true,
+                                    false,
+                                    Some(SnapInfo {
+                                        snapped_xid: xid,
+                                        free,
+                                        tile,
+                                    }),
+                                    &mut metrics,
+                                );
+                                if ok {
+                                    let count = session
+                                        .as_ref()
+                                        .and_then(|s| match &s.kind {
+                                            SessionKind::AltTab(at) => Some(at.wins.len()),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(0);
+                                    json!({"shown": true, "free": [free.0, free.1, free.2, free.3], "windows": count})
+                                } else {
+                                    json!({"shown": false, "why": "alone"})
                                 }
                             }
                         }
@@ -4023,6 +4233,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                     let mut st = json!({
                         "open": session.as_ref().is_some_and(|s| !s.is_taskview()),
                         "shown": session.as_ref().is_some_and(|s| !s.is_taskview() && s.is_shown()),
+                        "key_drain": drain.is_active(),
                         "active": tracker.active,
                         "mru": tracker.mru,
                         "shm_allocated": surface.is_allocated(),
@@ -4179,6 +4390,7 @@ fn run_daemon(mode: RunMode) -> i32 {
     // Clean teardown: drop active session (releases RAII grab!), release SHM & Xcursors, ungrab passive keys
     close_session(
         &mut session,
+        &mut drain,
         &mut surface,
         &mut tracker,
         &mut cursors,
@@ -4380,7 +4592,8 @@ fn cmd_start(sp: &Path) -> i32 {
         println!("{APP}: already running");
         return 0;
     }
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_ALTTAB_SOCK")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -4408,7 +4621,8 @@ fn cmd_start(sp: &Path) -> i32 {
 }
 
 fn cmd_restart(sp: &Path) -> i32 {
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_ALTTAB_SOCK")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -4447,10 +4661,12 @@ fn cmd_restart(sp: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let table = key_table();
     let cfg_p = config_path();
@@ -4700,6 +4916,11 @@ mod tests {
 
     #[test]
     fn test_taskview_window_context_menu_builder() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_loc = i18n::active_locale();
+        i18n::set_active_locale("en").unwrap();
+
         let win = WinInfo {
             xid: 100,
             frame: 101,
@@ -4759,6 +4980,40 @@ mod tests {
             })
             .expect("all_desktops item");
         assert_eq!(all_mark, MenuMark::Check);
+
+        // Verify Ukrainian translations for menu labels while preserving IDs
+        i18n::set_active_locale("uk").unwrap();
+        let uk_menu = build_tv_window_menu(&win, &labels);
+        let uk_labels: Vec<&str> = uk_menu
+            .iter()
+            .filter_map(|m| match m {
+                MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => {
+                    Some(label.as_str())
+                }
+                MenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            uk_labels,
+            vec![
+                "Прикріпити ліворуч",
+                "Прикріпити праворуч",
+                "Перемістити в",
+                "Показувати на всіх стільницях",
+                "Закрити",
+            ]
+        );
+        let uk_desk_menu = build_tv_desktop_menu(2);
+        let uk_desk_labels: Vec<&str> = uk_desk_menu
+            .iter()
+            .filter_map(|m| match m {
+                MenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uk_desk_labels, vec!["Перейменувати", "Закрити"]);
+
+        let _ = i18n::set_active_locale(&prev_loc);
     }
 
     #[test]

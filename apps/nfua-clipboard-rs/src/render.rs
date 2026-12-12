@@ -9,9 +9,34 @@
 //!   with left accent bar, type & pinned pills, relative timestamps, and inline rounded
 //!   `Pin` / `Delete (×)` / `More (⋯)` action pills.
 
+use std::borrow::Cow;
+
+fn slot_label(n: usize) -> Cow<'static, str> {
+    const SLOTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if (1..=9).contains(&n) {
+        Cow::Borrowed(SLOTS[n - 1])
+    } else {
+        Cow::Owned(n.to_string())
+    }
+}
+
+fn file_card_note(extra: usize, cut: bool) -> Option<Cow<'static, str>> {
+    let more_word = i18n::tr("More").to_lowercase();
+    let cut_word = i18n::tr("Cut").to_lowercase();
+    match (extra > 0, cut) {
+        (true, true) => Some(Cow::Owned(format!("+ {extra} {more_word}  ·  {cut_word}"))),
+        (true, false) => Some(Cow::Owned(format!("+ {extra} {more_word}"))),
+        (false, true) => Some(Cow::Owned(cut_word)),
+        (false, false) => None,
+    }
+}
+
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+#[cfg(test)]
 use std::fs;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -160,10 +185,10 @@ pub enum FilterTab {
 impl FilterTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Pinned => "Pinned",
-            Self::Images => "Images",
-            Self::Files => "Files",
+            Self::All => i18n::tr("All"),
+            Self::Pinned => i18n::tr("Pinned"),
+            Self::Images => i18n::tr("Images"),
+            Self::Files => i18n::tr("Files"),
         }
     }
 }
@@ -171,6 +196,7 @@ impl FilterTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
     Clear,
+    SearchBox,
     SearchClear,
     Tab(FilterTab),
     Scrollbar,
@@ -178,6 +204,462 @@ pub enum HitTarget {
     Pin(usize),
     Delete(usize),
     More(usize),
+}
+
+/// Full native single-line text editing & mouse selection state for filter boxes.
+#[derive(Debug, Clone, Default)]
+pub struct FilterEditState {
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+    pub dragging: bool,
+    last_click: Option<(Instant, i32, u8)>,
+}
+
+impl FilterEditState {
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.anchor = None;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    pub fn byte_idx(text: &str, char_idx: usize) -> usize {
+        text.char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len())
+    }
+
+    pub fn sel_range(&self, text: &str) -> Option<(usize, usize)> {
+        let len = text.chars().count();
+        let a = self.anchor?.min(len);
+        let c = self.cursor.min(len);
+        if a == c {
+            None
+        } else {
+            Some((a.min(c), a.max(c)))
+        }
+    }
+
+    pub fn selected_text(&self, text: &str) -> Option<String> {
+        let (s, e) = self.sel_range(text)?;
+        Some(text[Self::byte_idx(text, s)..Self::byte_idx(text, e)].to_string())
+    }
+
+    pub fn select_all(&mut self, text: &str) {
+        let len = text.chars().count();
+        self.anchor = if len > 0 { Some(0) } else { None };
+        self.cursor = len;
+    }
+
+    pub fn delete_selection(&mut self, text: &mut String) -> bool {
+        if let Some((s, e)) = self.sel_range(text) {
+            let bs = Self::byte_idx(text, s);
+            let be = Self::byte_idx(text, e);
+            text.replace_range(bs..be, "");
+            self.cursor = s;
+            self.anchor = None;
+            true
+        } else {
+            self.anchor = None;
+            false
+        }
+    }
+
+    pub fn insert_str(&mut self, text: &mut String, s: &str) -> bool {
+        let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+        let had_sel = self.delete_selection(text);
+        if clean.is_empty() {
+            return had_sel;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        let b = Self::byte_idx(text, pos);
+        text.insert_str(b, &clean);
+        self.cursor = pos + clean.chars().count();
+        self.anchor = None;
+        true
+    }
+
+    pub fn backspace(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos > 0 {
+            let bs = Self::byte_idx(text, pos - 1);
+            let be = Self::byte_idx(text, pos);
+            text.replace_range(bs..be, "");
+            self.cursor = pos - 1;
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_forward(&mut self, text: &mut String) -> bool {
+        if self.delete_selection(text) {
+            return true;
+        }
+        let len = text.chars().count();
+        let pos = self.cursor.min(len);
+        if pos < len {
+            let bs = Self::byte_idx(text, pos);
+            let be = Self::byte_idx(text, pos + 1);
+            text.replace_range(bs..be, "");
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_cursor(&mut self, text: &str, next: usize, shift: bool) {
+        let len = text.chars().count();
+        let cur = self.cursor.min(len);
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = Some(cur);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = next.min(len);
+    }
+
+    pub fn move_left(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((s, _)) = self.sel_range(text) {
+                self.cursor = s;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur.saturating_sub(1), shift);
+    }
+
+    pub fn move_right(&mut self, text: &str, shift: bool) {
+        if !shift {
+            if let Some((_, e)) = self.sel_range(text) {
+                self.cursor = e;
+                self.anchor = None;
+                return;
+            }
+        }
+        let cur = self.cursor.min(text.chars().count());
+        self.move_cursor(text, cur + 1, shift);
+    }
+
+    pub fn move_home(&mut self, text: &str, shift: bool) {
+        self.move_cursor(text, 0, shift);
+    }
+
+    pub fn move_end(&mut self, text: &str, shift: bool) {
+        let len = text.chars().count();
+        self.move_cursor(text, len, shift);
+    }
+
+    pub fn word_bounds_at(text: &str, idx: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return (0, 0);
+        }
+        let pos = idx.min(n - 1);
+        let cls_of = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                0
+            } else if c.is_whitespace() {
+                1
+            } else {
+                2
+            }
+        };
+        let cls = cls_of(chars[pos]);
+        let mut start = pos;
+        while start > 0 && cls_of(chars[start - 1]) == cls {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < n && cls_of(chars[end]) == cls {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    /// Horizontal pixel scroll offset so `cursor` stays inside `max_w`.
+    pub fn scroll_x(
+        text: &str,
+        cursor: usize,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> i32 {
+        let len = text.chars().count();
+        let cur = cursor.min(len);
+        let cw = eng.measure_width(&text[..Self::byte_idx(text, cur)], lpx, scale, FontRole::UiRegular);
+        let avail = (max_w - sc(4, scale)).max(8);
+        if cw > avail {
+            cw - avail
+        } else {
+            0
+        }
+    }
+
+    pub fn char_index_at_x(
+        text: &str,
+        rel_x: i32,
+        scroll_x: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> usize {
+        let target_x = rel_x + scroll_x;
+        let len = text.chars().count();
+        let mut best = 0usize;
+        let mut best_dist = target_x.abs();
+        for i in 1..=len {
+            let prefix = &text[..Self::byte_idx(text, i)];
+            let w = eng.measure_width(prefix, lpx, scale, FontRole::UiRegular);
+            let d = (target_x - w).abs();
+            if d <= best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    pub fn mouse_press_at(
+        &mut self,
+        text: &str,
+        idx: usize,
+        rel_x: i32,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let len = text.chars().count();
+        let idx = idx.min(len);
+        let slop = (8.0 * scale).round().max(4.0) as i32;
+        let count = if !shift {
+            match self.last_click {
+                Some((t, prev_x, prev_count))
+                    if now.saturating_duration_since(t) <= Duration::from_millis(400)
+                        && (rel_x - prev_x).abs() <= slop =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, rel_x, count));
+
+        if shift {
+            self.move_cursor(text, idx, true);
+            self.dragging = true;
+            return;
+        }
+        match count {
+            2 if !text.is_empty() => {
+                let (s, e) = Self::word_bounds_at(text, idx);
+                self.anchor = Some(s);
+                self.cursor = e;
+                self.dragging = false;
+            }
+            3 if !text.is_empty() => {
+                self.select_all(text);
+                self.dragging = false;
+            }
+            _ => {
+                self.cursor = idx;
+                self.anchor = Some(idx);
+                self.dragging = true;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_press_x(
+        &mut self,
+        text: &str,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+        shift: bool,
+        now: Instant,
+    ) {
+        let sx = Self::scroll_x(text, self.cursor, max_w, eng, lpx, scale);
+        let idx = Self::char_index_at_x(text, rel_x, sx, eng, lpx, scale);
+        self.mouse_press_at(text, idx, rel_x, scale, shift, now);
+    }
+
+    pub fn mouse_drag_x(
+        &mut self,
+        text: &str,
+        rel_x: i32,
+        max_w: i32,
+        eng: &mut TextEngine,
+        lpx: f32,
+        scale: f32,
+    ) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let sx = Self::scroll_x(text, self.cursor, max_w, eng, lpx, scale);
+        let idx = Self::char_index_at_x(text, rel_x, sx, eng, lpx, scale);
+        if idx != self.cursor {
+            self.cursor = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mouse_release(&mut self) {
+        self.dragging = false;
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+    }
+}
+
+/// Draw single-line filter text with selection highlight fill, contrasting selected ink, and caret.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_filter_text_with_sel(
+    surface: &mut ShmSurface,
+    eng: &mut TextEngine,
+    tx: i32,
+    box_y: i32,
+    box_h: i32,
+    right_x: i32,
+    text: &str,
+    cursor: usize,
+    sel: Option<(usize, usize)>,
+    lpx: f32,
+    scale: f32,
+    text_col: (u8, u8, u8),
+    accent_col: (u8, u8, u8),
+    on_accent_col: (u8, u8, u8),
+    caret_col: (u8, u8, u8),
+) {
+    let max_w = (right_x - tx).max(sc(12, scale));
+    let clip = IRect::new(tx, box_y, max_w, box_h);
+    let sx = FilterEditState::scroll_x(text, cursor, max_w, eng, lpx, scale);
+    let draw_x = tx - sx;
+    let (asc, _, lh) = eng.line_metrics(lpx, scale, FontRole::UiRegular);
+    let base_y = box_y + (box_h - lh) / 2 + asc;
+
+    if let Some((sel_s, sel_e)) = sel {
+        let len = text.chars().count();
+        let ss = sel_s.min(len);
+        let se = sel_e.min(len);
+        let bs = FilterEditState::byte_idx(text, ss);
+        let be = FilterEditState::byte_idx(text, se);
+        let pre = &text[..bs];
+        let mid = &text[bs..be];
+        let post = &text[be..];
+        let w_pre = eng.measure_width(pre, lpx, scale, FontRole::UiRegular);
+        let w_mid = eng.measure_width(mid, lpx, scale, FontRole::UiRegular);
+        let sel_x0 = (draw_x + w_pre).max(tx);
+        let sel_x1 = (draw_x + w_pre + w_mid).min(right_x);
+        let sel_h = (lh + sc(4, scale)).min(box_h - sc(4, scale)).max(sc(12, scale));
+        if sel_x1 > sel_x0 {
+            surface.fill_rect(
+                sel_x0,
+                box_y + (box_h - sel_h) / 2,
+                sel_x1 - sel_x0,
+                sel_h,
+                accent_col,
+            );
+        }
+        if !pre.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x,
+                base_y,
+                right_x,
+                pre,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                text_col,
+                clip,
+            );
+        }
+        if !mid.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x + w_pre,
+                base_y,
+                right_x,
+                mid,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                on_accent_col,
+                clip,
+            );
+        }
+        if !post.is_empty() {
+            draw_text_clipped(
+                surface,
+                eng,
+                draw_x + w_pre + w_mid,
+                base_y,
+                right_x,
+                post,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                text_col,
+                clip,
+            );
+        }
+    } else if !text.is_empty() {
+        draw_text_clipped(
+            surface,
+            eng,
+            draw_x,
+            base_y,
+            right_x,
+            text,
+            lpx,
+            scale,
+            FontRole::UiRegular,
+            text_col,
+            clip,
+        );
+    }
+
+    let len = text.chars().count();
+    let cur = cursor.min(len);
+    let cw = eng.measure_width(
+        &text[..FilterEditState::byte_idx(text, cur)],
+        lpx,
+        scale,
+        FontRole::UiRegular,
+    );
+    let caret_w = sc(1, scale).max(1);
+    let caret_x = (draw_x + cw).clamp(tx, (right_x - caret_w).max(tx));
+    let caret_h = (lh + sc(2, scale)).min(box_h - sc(6, scale)).max(sc(12, scale));
+    surface.fill_rect(
+        caret_x,
+        box_y + (box_h - caret_h) / 2,
+        caret_w,
+        caret_h,
+        caret_col,
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +684,7 @@ pub struct PopupLayout {
     pub modern: bool,
     pub cards: Vec<LayoutCard>,
     pub header_label: &'static str,
+    pub header_is_restore: bool,
     pub header_enabled: bool,
     pub clear_rect: IRect,
     pub search_rect: IRect,
@@ -239,16 +722,10 @@ impl ThumbCache {
             if self.entries.len() >= 32 {
                 self.entries.clear();
             }
+            // The small thumbnail first; a stored picture only when it fits the decode budget.
             let decoded = store
-                .thumb_path(item)
-                .and_then(|p| fs::read(p).ok())
-                .or_else(|| {
-                    store
-                        .read_formats(item)
-                        .into_iter()
-                        .find(|(m, _)| m.starts_with("image/"))
-                        .map(|(_, b)| b)
-                })
+                .thumb_bytes(item)
+                .or_else(|| store.preview_source(item))
                 .and_then(|bytes| decode_png_thumb(&bytes));
             self.entries.insert(item.id.clone(), decoded);
         }
@@ -279,6 +756,7 @@ pub fn thumb_phys_size(item_w: u32, item_h: u32, max_w_phys: i32, scale: f32) ->
 }
 
 /// Elide `text` from the left (`…tail`) so its width fits `max_w_phys`.
+#[allow(dead_code)]
 pub fn elide_left(
     eng: &mut TextEngine,
     text: &str,
@@ -328,7 +806,7 @@ pub fn elide_middle(
     let mut hi = chars.len() - 1;
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let left_n = (mid + 1) / 2;
+        let left_n = mid.div_ceil(2);
         let right_n = mid - left_n;
         let mut cand = String::with_capacity(mid + 3);
         cand.extend(&chars[..left_n]);
@@ -450,13 +928,70 @@ impl PopupLayout {
         workarea_h_phys: i32,
         modern: bool,
     ) -> Self {
-        let width = sc(if modern { MOD_POPUP_W } else { POPUP_W }, scale);
+        let base_width = sc(if modern { MOD_POPUP_W } else { POPUP_W }, scale);
         let pad = sc(PAD, scale);
         let head_h = sc(if modern { MOD_HEAD_H } else { HEAD_H }, scale);
         let gap = sc(if modern { MOD_GAP } else { GAP }, scale);
         let cp_x = sc(CP_X, scale);
         let cp_y = sc(CP_Y, scale);
         let more_sz = sc(MORE, scale);
+
+        let (header_label, header_is_restore, header_enabled) = if store.has_unpinned() {
+            (i18n::tr("Clear all"), false, true)
+        } else if store.is_restorable() {
+            (i18n::tr("Restore"), true, true)
+        } else {
+            (i18n::tr("Clear all"), false, false)
+        };
+
+        let (width, clear_w, tab_items, clear_h) = if modern {
+            let clear_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(header_label, 12.0, scale, FontRole::UiBold))
+                .unwrap_or_else(|| sc(52, scale));
+            let clear_w = clear_text_w + sc(22, scale);
+            let clear_h = sc(26, scale);
+            let title_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(i18n::tr("Clipboard"), 15.5, scale, FontRole::UiBold))
+                .unwrap_or_else(|| sc(76, scale));
+            let head_need_w = pad + sc(2, scale) + title_text_w + sc(48, scale) + clear_w + pad;
+            let has_files =
+                tab == FilterTab::Files || store.items.iter().any(|i| i.kind == ItemKind::Files);
+            let mut tabs = vec![FilterTab::All, FilterTab::Pinned, FilterTab::Images];
+            if has_files {
+                tabs.push(FilterTab::Files);
+            }
+            let mut tab_items = Vec::with_capacity(tabs.len());
+            let mut tabs_total_w = pad * 2;
+            for (ti, t) in tabs.into_iter().enumerate() {
+                let lw = text
+                    .as_mut()
+                    .map(|e| e.measure_width(t.label(), 11.5, scale, FontRole::UiBold))
+                    .unwrap_or_else(|| sc(36, scale));
+                let tw_tab = lw + sc(22, scale);
+                if ti > 0 {
+                    tabs_total_w += sc(6, scale);
+                }
+                tabs_total_w += tw_tab;
+                tab_items.push((t, tw_tab));
+            }
+            let w = base_width.max(head_need_w).max(tabs_total_w);
+            (w, clear_w, tab_items, clear_h)
+        } else {
+            let clear_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(header_label, 13.0, scale, FontRole::UiRegular))
+                .unwrap_or_else(|| sc(56, scale));
+            let clear_w = clear_text_w + sc(20, scale);
+            let title_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(i18n::tr("Clipboard"), 15.0, scale, FontRole::UiRegular))
+                .unwrap_or_else(|| sc(74, scale));
+            let head_need_w = pad + sc(2, scale) + title_text_w + sc(16, scale) + clear_w + pad;
+            (base_width.max(head_need_w), clear_w, Vec::new(), head_h - sc(18, scale))
+        };
+
         let cw = width - 2 * pad;
         let tw = if modern {
             (cw - sc(MOD_CP_L + MOD_CP_R, scale)).max(sc(60, scale))
@@ -464,22 +999,8 @@ impl PopupLayout {
             (cw - cp_x - more_sz - sc(4, scale)).max(sc(40, scale))
         };
 
-        let (header_label, header_enabled) = if store.has_unpinned() {
-            ("Clear all", true)
-        } else if store.is_restorable() {
-            ("Restore", true)
-        } else {
-            ("Clear all", false)
-        };
-
         let (clear_rect, search_rect, search_clear_rect, tab_rects) = if modern {
             let title_h = sc(MOD_TITLE_H, scale);
-            let clear_text_w = text
-                .as_mut()
-                .map(|e| e.measure_width(header_label, 12.0, scale, FontRole::UiBold))
-                .unwrap_or_else(|| sc(52, scale));
-            let clear_w = clear_text_w + sc(22, scale);
-            let clear_h = sc(26, scale);
             let cr = IRect::new(
                 width - pad - clear_w,
                 (title_h - clear_h) / 2,
@@ -498,39 +1019,28 @@ impl PopupLayout {
             } else {
                 None
             };
-            let has_files =
-                tab == FilterTab::Files || store.items.iter().any(|i| i.kind == ItemKind::Files);
-            let mut tabs = vec![FilterTab::All, FilterTab::Pinned, FilterTab::Images];
-            if has_files {
-                tabs.push(FilterTab::Files);
-            }
             let ty = title_h + sc(MOD_SEARCH_H + 8, scale);
             let th = sc(MOD_TAB_H, scale);
             let mut tx = pad;
-            let mut trects = Vec::with_capacity(tabs.len());
-            for t in tabs {
-                let lw = text
-                    .as_mut()
-                    .map(|e| e.measure_width(t.label(), 11.5, scale, FontRole::UiBold))
-                    .unwrap_or_else(|| sc(36, scale));
-                let tw_tab = lw + sc(22, scale);
+            let mut trects = Vec::with_capacity(tab_items.len());
+            for (t, tw_tab) in tab_items {
                 trects.push((t, IRect::new(tx, ty, tw_tab, th)));
                 tx += tw_tab + sc(6, scale);
             }
             (cr, sr, scr, trects)
         } else {
-            let clear_text_w = text
-                .as_mut()
-                .map(|e| e.measure_width(header_label, 13.0, scale, FontRole::UiRegular))
-                .unwrap_or_else(|| sc(56, scale));
-            let clear_w = clear_text_w + sc(20, scale);
             let cr = IRect::new(
                 width - pad - clear_w + sc(6, scale),
                 sc(9, scale),
                 clear_w,
-                head_h - sc(18, scale),
+                clear_h,
             );
-            (cr, IRect::new(0, 0, 0, 0), None, Vec::new())
+            let sr = if !filter.is_empty() {
+                IRect::new(pad, 0, (cr.x - pad - sc(4, scale)).max(0), head_h)
+            } else {
+                IRect::new(0, 0, 0, 0)
+            };
+            (cr, sr, None, Vec::new())
         };
 
         let body_fpx = if modern { 13.5 } else { 14.0 };
@@ -635,6 +1145,7 @@ impl PopupLayout {
             modern,
             cards,
             header_label,
+            header_is_restore,
             header_enabled,
             clear_rect,
             search_rect,
@@ -749,11 +1260,16 @@ impl PopupLayout {
                 if self.search_clear_rect.is_some_and(|r| r.contains(px, py)) {
                     return Some(HitTarget::SearchClear);
                 }
+                if self.search_rect.contains(px, py) {
+                    return Some(HitTarget::SearchBox);
+                }
                 for &(tab, tr) in &self.tab_rects {
                     if tr.contains(px, py) {
                         return Some(HitTarget::Tab(tab));
                     }
                 }
+            } else if self.search_rect.w > 0 && self.search_rect.contains(px, py) {
+                return Some(HitTarget::SearchBox);
             }
             return None;
         }
@@ -815,6 +1331,7 @@ impl PopupLayout {
 // ---------------------------------------------------------------------------
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn blend_px(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb: (u8, u8, u8), alpha: u8) {
     if alpha == 0 || x < 0 || y < 0 || x >= bw || y >= bh {
         return;
@@ -1024,6 +1541,7 @@ fn draw_aa_ring(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_aa_segment(
     surface: &mut ShmSurface,
     ax: f32,
@@ -1236,7 +1754,7 @@ pub fn format_relative_time(item_time: f64, now_secs: f64) -> String {
     }
     let diff = (now_secs - item_time).max(0.0);
     if diff < 45.0 {
-        "Just now".into()
+        i18n::tr("Just now").into()
     } else if diff < 3600.0 {
         let mins = ((diff / 60.0).round() as u64).max(1);
         format!("{mins}m ago")
@@ -1300,6 +1818,8 @@ pub struct RenderState<'a> {
     pub store: &'a ClipStore,
     pub layout: &'a PopupLayout,
     pub filter: &'a str,
+    pub filter_cursor: usize,
+    pub filter_sel: Option<(usize, usize)>,
     pub tab: FilterTab,
     pub selected: usize,
     pub kb_focus: bool,
@@ -1344,9 +1864,9 @@ pub fn render_popup(
     if st.layout.cards.is_empty() {
         if let Some(eng) = text.as_mut() {
             let msg = if st.filter.is_empty() {
-                "Nothing here yet"
+                i18n::tr("Nothing here yet")
             } else {
-                "No matches"
+                i18n::tr("No matches")
             };
             let mw = eng.measure_width(msg, 15.0, scale, FontRole::UiRegular);
             let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
@@ -1366,7 +1886,7 @@ pub fn render_popup(
                 vp,
             );
             if st.filter.is_empty() {
-                let sub = "Copy text, pictures or files and they show up here.";
+                let sub = i18n::tr("Copy text, pictures or files and they show up here.");
                 let sub_lines = wrap_card_lines(eng, sub, pw - 2 * pad, 12.0, scale, 2);
                 let (s_asc, _, s_lh) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                 for (li, ln) in sub_lines.iter().enumerate() {
@@ -1541,16 +2061,8 @@ pub fn render_popup(
                         }
                     }
                     let extra = it.files.len().saturating_sub(FILE_ROWS);
-                    let mut notes = Vec::new();
-                    if extra > 0 {
-                        notes.push(format!("+ {extra} more"));
-                    }
-                    if it.cut {
-                        notes.push("cut".into());
-                    }
-                    if !notes.is_empty() {
+                    if let Some(joined) = file_card_note(extra, it.cut) {
                         if let Some(eng) = text.as_mut() {
-                            let joined = notes.join("  ·  ");
                             let (asc, _, _) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                             let ny = y0
                                 + (it.files.len().min(FILE_ROWS) as i32) * row_h
@@ -1601,7 +2113,7 @@ pub fn render_popup(
             // Quick-paste number hint (1..9) in bottom-right corner
             if let Some(&slot_num) = vis_hint.get(&i) {
                 if let Some(eng) = text.as_mut() {
-                    let s_num = slot_num.to_string();
+                    let s_num = slot_label(slot_num);
                     let nw = eng.measure_width(&s_num, 12.0, scale, FontRole::UiRegular);
                     let (asc, _, lh) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                     let nx_box = if it.pinned && rc.h < sc(64, scale) {
@@ -1642,7 +2154,7 @@ pub fn render_popup(
                 pad + sc(2, scale),
                 (head_h - lh) / 2 + asc,
                 cr.x - sc(4, scale),
-                "Clipboard",
+                i18n::tr("Clipboard"),
                 15.0,
                 scale,
                 FontRole::UiRegular,
@@ -1660,24 +2172,24 @@ pub fn render_popup(
         );
         if let Some(eng) = text.as_mut() {
             let tx = pad + sc(22, scale);
-            let max_w = (cr.x - pad - sc(34, scale)).max(sc(20, scale));
-            let elided = elide_left(eng, st.filter, max_w, 15.0, scale, FontRole::UiRegular);
-            let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
-            let tw = surface.draw_text(
+            let right_x = cr.x - sc(6, scale);
+            draw_filter_text_with_sel(
+                surface,
                 eng,
                 tx,
-                (head_h - lh) / 2 + asc,
-                cr.x - sc(6, scale),
-                &elided,
+                0,
+                head_h,
+                right_x,
+                st.filter,
+                st.filter_cursor,
+                st.filter_sel,
                 15.0,
                 scale,
-                FontRole::UiRegular,
+                pal.text,
+                pal.focus,
+                (255, 255, 255),
                 pal.text,
             );
-            let caret_x = tx + tw + sc(2, scale);
-            let caret_h = sc(18, scale);
-            let caret_w = sc(1, scale).max(1);
-            surface.fill_rect(caret_x, (head_h - caret_h) / 2, caret_w, caret_h, pal.text);
         }
     }
 
@@ -1775,26 +2287,26 @@ fn render_popup_modern(
         if let Some(eng) = text.as_mut() {
             let (headline, subtitle) = if !st.filter.is_empty() {
                 (
-                    "No matching clips",
-                    "Try a different search term or clear the filter.",
+                    i18n::tr("No matching clips"),
+                    i18n::tr("Try a different search term or clear the filter."),
                 )
             } else {
                 match st.tab {
                     FilterTab::Pinned => (
-                        "No pinned items",
-                        "Click the pin pill on any clip to keep it here.",
+                        i18n::tr("No pinned items"),
+                        i18n::tr("Click the pin pill on any clip to keep it here."),
                     ),
                     FilterTab::Images => (
-                        "No images yet",
-                        "Screenshots and copied pictures appear here.",
+                        i18n::tr("No images yet"),
+                        i18n::tr("Screenshots and copied pictures appear here."),
                     ),
                     FilterTab::Files => (
-                        "No copied files",
-                        "Files copied from your file manager appear here.",
+                        i18n::tr("No copied files"),
+                        i18n::tr("Files copied from your file manager appear here."),
                     ),
                     FilterTab::All => (
-                        "Nothing here yet",
-                        "Copy text, pictures or files and they show up here.",
+                        i18n::tr("Nothing here yet"),
+                        i18n::tr("Copy text, pictures or files and they show up here."),
                     ),
                 }
             };
@@ -1911,13 +2423,6 @@ fn render_popup_modern(
                 let bd_r = (card_r - half_bw).max(0) as f32;
                 fill_rounded_rect_clipped(surface, rc, card_r as f32, card_bg, vp);
                 stroke_rounded_rect_clipped(surface, bd_rc, bd_r, bw as f32, border_col, vp);
-                if !tok.is_light && rc.w > card_r * 2 + 4 {
-                    let sy = rc.y + bw;
-                    if sy >= vp.y && sy + bw <= vp.bottom() {
-                        let spec = mix_rgb(card_bg, (255, 255, 255), 0.12);
-                        surface.fill_rect(rc.x + card_r, sy, rc.w - card_r * 2, bw, spec);
-                    }
-                }
             }
 
             // Crisp left accent bar on selected or hovered card
@@ -1943,7 +2448,7 @@ fn render_popup_modern(
 
             // Quick-paste 1..9 keycap badge
             if let Some(&slot_num) = vis_hint.get(&i) {
-                let badge_s = slot_num.to_string();
+                let badge_s = slot_label(slot_num);
                 let bsz = sc(18, scale);
                 let brc = IRect::new(mx, meta_y + (meta_h - bsz) / 2, bsz, bsz);
                 if brc.right() <= meta_max_x {
@@ -1977,7 +2482,7 @@ fn render_popup_modern(
             // Type pill ("Text" | "Image" | "Files")
             let (type_lbl, type_bg, type_fg) = match it.kind {
                 ItemKind::Text => (
-                    "Text",
+                    i18n::tr("Text"),
                     if tok.is_light {
                         tok.card2
                     } else {
@@ -1985,8 +2490,8 @@ fn render_popup_modern(
                     },
                     tok.muted,
                 ),
-                ItemKind::Image => ("Image", mix_rgb(card_bg, tok.accent, 0.18), tok.accent),
-                ItemKind::Files => ("Files", mix_rgb(card_bg, tok.warning, 0.18), tok.warning),
+                ItemKind::Image => (i18n::tr("Image"), mix_rgb(card_bg, tok.accent, 0.18), tok.accent),
+                ItemKind::Files => (i18n::tr("Files"), mix_rgb(card_bg, tok.warning, 0.18), tok.warning),
             };
             if let Some(eng) = text.as_mut() {
                 let lw = eng.measure_width(type_lbl, 10.5, scale, FontRole::UiBold);
@@ -2016,7 +2521,7 @@ fn render_popup_modern(
             // "Pinned" pill when pinned
             if it.pinned {
                 if let Some(eng) = text.as_mut() {
-                    let plbl = "Pinned";
+                    let plbl = i18n::tr("Pinned");
                     let lw = eng.measure_width(plbl, 10.5, scale, FontRole::UiBold);
                     let pw_pill = lw + sc(12, scale);
                     let ph_pill = sc(18, scale);
@@ -2323,16 +2828,8 @@ fn render_popup_modern(
                         }
                     }
                     let extra = it.files.len().saturating_sub(FILE_ROWS);
-                    let mut notes = Vec::new();
-                    if extra > 0 {
-                        notes.push(format!("+ {extra} more"));
-                    }
-                    if it.cut {
-                        notes.push("cut".into());
-                    }
-                    if !notes.is_empty() {
+                    if let Some(joined) = file_card_note(extra, it.cut) {
                         if let Some(eng) = text.as_mut() {
-                            let joined = notes.join("  ·  ");
                             let (asc, _, _) = eng.line_metrics(11.5, scale, FontRole::UiRegular);
                             let ny = y0
                                 + (it.files.len().min(FILE_ROWS) as i32) * row_h
@@ -2371,7 +2868,7 @@ fn render_popup_modern(
             title_x,
             (title_h - lh) / 2 + asc,
             cr.x - sc(8, scale),
-            "Clipboard",
+            i18n::tr("Clipboard"),
             15.5,
             scale,
             FontRole::UiBold,
@@ -2412,7 +2909,7 @@ fn render_popup_modern(
     let cr_r = ModernTokens::radius_px(tok.r_pill, cr.w, cr.h, scale);
     let (cr_bg, cr_bd, cr_fg) = if !st.layout.header_enabled {
         (tok.card, tok.border, mix_rgb(tok.canvas, tok.muted, 0.55))
-    } else if st.layout.header_label == "Restore" {
+    } else if st.layout.header_is_restore {
         if clear_down {
             (tok.accent, tok.accent, tok.accent_ink)
         } else if clear_hov {
@@ -2483,34 +2980,28 @@ fn render_popup_modern(
                 search_tx,
                 base_y,
                 search_right,
-                "Type to filter clipboard…",
+                i18n::tr("Type to filter clipboard…"),
                 12.5,
                 scale,
                 FontRole::UiRegular,
                 tok.muted,
             );
         } else {
-            let max_w = (search_right - search_tx - sc(6, scale)).max(sc(20, scale));
-            let elided = elide_left(eng, st.filter, max_w, 12.5, scale, FontRole::UiRegular);
-            let tw = surface.draw_text(
+            draw_filter_text_with_sel(
+                surface,
                 eng,
                 search_tx,
-                base_y,
+                sr.y,
+                sr.h,
                 search_right,
-                &elided,
+                st.filter,
+                st.filter_cursor,
+                st.filter_sel,
                 12.5,
                 scale,
-                FontRole::UiRegular,
                 tok.text,
-            );
-            let caret_x = search_tx + tw + sc(2, scale);
-            let caret_h = sc(16, scale);
-            let caret_w = sc(2, scale).max(1);
-            surface.fill_rect(
-                caret_x,
-                sr.y + (sr.h - caret_h) / 2,
-                caret_w,
-                caret_h,
+                tok.accent,
+                tok.accent_ink,
                 tok.accent,
             );
         }
@@ -2596,12 +3087,8 @@ fn render_popup_modern(
         }
     }
 
-    // 4. Outer 14 lpx rounded Titanium Neon floating frame + dark specular top rim
+    // 4. Outer 14 lpx rounded Titanium Neon floating frame
     stroke_rounded_rect(surface, 0, 0, pw, ph, win_r, bw, tok.border_strong);
-    if !tok.is_light && pw > win_r * 2 + 4 {
-        let rim = mix_rgb(tok.canvas, (255, 255, 255), 0.12);
-        surface.fill_rect(win_r, bw, pw - win_r * 2, bw, rim);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2668,6 +3155,7 @@ mod tests {
 
     #[test]
     fn test_layout_dynamic_height_and_hit_test() {
+        let _lg = crate::test_locale_guard("en");
         let dir = env::temp_dir().join(format!("nfua-rust-lab-layout-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
@@ -2754,6 +3242,7 @@ mod tests {
 
     #[test]
     fn test_modern_layout_tabs_and_inline_pills() {
+        let _lg = crate::test_locale_guard("en");
         let dir =
             env::temp_dir().join(format!("nfua-rust-lab-modern-layout-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2811,6 +3300,7 @@ mod tests {
 
     #[test]
     fn test_relative_time_formatting() {
+        let _lg = crate::test_locale_guard("en");
         let now = 1_700_000_000.0;
         assert_eq!(format_relative_time(now - 10.0, now), "Just now");
         assert_eq!(format_relative_time(now - 180.0, now), "3m ago");

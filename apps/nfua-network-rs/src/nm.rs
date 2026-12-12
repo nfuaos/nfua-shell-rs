@@ -154,10 +154,8 @@ pub fn val_dict_str(v: &OwnedValue) -> HashMap<String, String> {
                 Some((k, s))
             } else if let Some(n) = val_i64(&val) {
                 Some((k, n.to_string()))
-            } else if let Some(b) = val_bool(&val) {
-                Some((k, b.to_string()))
             } else {
-                None
+                val_bool(&val).map(|b| (k, b.to_string()))
             }
         })
         .collect()

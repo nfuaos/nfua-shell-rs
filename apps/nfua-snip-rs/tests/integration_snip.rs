@@ -401,8 +401,8 @@ fn test_snip_standalone_window_mode_and_lock_fail_closed() {
     }
     if !exited {
         let _ = child.kill();
-        let _ = child.wait();
     }
+    let _ = child.wait();
     assert!(exited, "standalone snip must exit cleanly when clipboard ownership is lost");
 
     let _ = conn.destroy_window(red_win);

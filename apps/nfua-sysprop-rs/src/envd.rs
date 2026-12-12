@@ -593,15 +593,17 @@ pub fn files(user: Option<&Path>, system: &[&str]) -> Vec<EnvdFile> {
         .collect()
 }
 
+pub type MergeResult = (
+    HashMap<String, String>,
+    HashMap<String, (PathBuf, FileScope)>,
+    HashMap<String, String>,
+);
+
 pub fn merge(
     file_list: &[EnvdFile],
     base: &HashMap<String, String>,
     fallback: Option<&HashMap<String, String>>,
-) -> (
-    HashMap<String, String>,
-    HashMap<String, (PathBuf, FileScope)>,
-    HashMap<String, String>,
-) {
+) -> MergeResult {
     let mut env_map = base.clone();
     let mut who = HashMap::new();
     let mut raw = HashMap::new();
@@ -808,7 +810,7 @@ pub fn user_rows(
         }
     }
 
-    rows.sort_by(|a, b| a.name.to_uppercase().cmp(&b.name.to_uppercase()));
+    rows.sort_by_key(|a| a.name.to_uppercase());
     rows
 }
 
@@ -893,7 +895,7 @@ pub fn system_rows(
         });
     }
 
-    rows.sort_by(|a, b| a.name.to_uppercase().cmp(&b.name.to_uppercase()));
+    rows.sort_by_key(|a| a.name.to_uppercase());
     rows
 }
 
@@ -965,10 +967,8 @@ pub fn sources(session_env: &HashMap<String, String>) -> BTreeMap<String, Vec<St
             }
             for (name, list) in out.iter_mut() {
                 let assign_pat = format!("{name}=");
-                if trimmed.contains(&assign_pat) {
-                    if !list.contains(&shown) {
-                        list.push(shown.clone());
-                    }
+                if trimmed.contains(&assign_pat) && !list.contains(&shown) {
+                    list.push(shown.clone());
                 }
             }
         }

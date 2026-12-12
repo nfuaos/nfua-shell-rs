@@ -243,49 +243,103 @@ impl GlProcs {
         F: FnMut(&CStr) -> *const libc::c_void,
     {
         macro_rules! proc_fn {
-            ($name:literal) => {{
+            ($name:literal, $ty:ty) => {{
                 let p = get_proc($name);
                 if p.is_null() {
                     return None;
                 }
-                std::mem::transmute(p)
+                std::mem::transmute::<*const libc::c_void, $ty>(p)
             }};
         }
         Some(Self {
-            get_string: proc_fn!(c"glGetString"),
-            viewport: proc_fn!(c"glViewport"),
-            finish: proc_fn!(c"glFinish"),
-            draw_arrays: proc_fn!(c"glDrawArrays"),
-            create_shader: proc_fn!(c"glCreateShader"),
-            shader_source: proc_fn!(c"glShaderSource"),
-            compile_shader: proc_fn!(c"glCompileShader"),
-            get_shaderiv: proc_fn!(c"glGetShaderiv"),
-            delete_shader: proc_fn!(c"glDeleteShader"),
-            create_program: proc_fn!(c"glCreateProgram"),
-            attach_shader: proc_fn!(c"glAttachShader"),
-            link_program: proc_fn!(c"glLinkProgram"),
-            get_programiv: proc_fn!(c"glGetProgramiv"),
-            use_program: proc_fn!(c"glUseProgram"),
-            delete_program: proc_fn!(c"glDeleteProgram"),
-            get_attrib_location: proc_fn!(c"glGetAttribLocation"),
-            get_uniform_location: proc_fn!(c"glGetUniformLocation"),
-            uniform1f: proc_fn!(c"glUniform1f"),
-            enable_vertex_attrib_array: proc_fn!(c"glEnableVertexAttribArray"),
-            disable_vertex_attrib_array: proc_fn!(c"glDisableVertexAttribArray"),
-            vertex_attrib_pointer: proc_fn!(c"glVertexAttribPointer"),
-            gen_buffers: proc_fn!(c"glGenBuffers"),
-            bind_buffer: proc_fn!(c"glBindBuffer"),
-            buffer_data: proc_fn!(c"glBufferData"),
-            delete_buffers: proc_fn!(c"glDeleteBuffers"),
-            gen_framebuffers: proc_fn!(c"glGenFramebuffers"),
-            bind_framebuffer: proc_fn!(c"glBindFramebuffer"),
-            delete_framebuffers: proc_fn!(c"glDeleteFramebuffers"),
-            gen_renderbuffers: proc_fn!(c"glGenRenderbuffers"),
-            bind_renderbuffer: proc_fn!(c"glBindRenderbuffer"),
-            renderbuffer_storage: proc_fn!(c"glRenderbufferStorage"),
-            framebuffer_renderbuffer: proc_fn!(c"glFramebufferRenderbuffer"),
-            check_framebuffer_status: proc_fn!(c"glCheckFramebufferStatus"),
-            delete_renderbuffers: proc_fn!(c"glDeleteRenderbuffers"),
+            get_string: proc_fn!(c"glGetString", unsafe extern "C" fn(GlEnum) -> *const u8),
+            viewport: proc_fn!(c"glViewport", unsafe extern "C" fn(GlInt, GlInt, GlSizei, GlSizei)),
+            finish: proc_fn!(c"glFinish", unsafe extern "C" fn()),
+            draw_arrays: proc_fn!(c"glDrawArrays", unsafe extern "C" fn(GlEnum, GlInt, GlSizei)),
+            create_shader: proc_fn!(c"glCreateShader", unsafe extern "C" fn(GlEnum) -> GlUint),
+            shader_source: proc_fn!(
+                c"glShaderSource",
+                unsafe extern "C" fn(GlUint, GlSizei, *const *const GlChar, *const GlInt)
+            ),
+            compile_shader: proc_fn!(c"glCompileShader", unsafe extern "C" fn(GlUint)),
+            get_shaderiv: proc_fn!(
+                c"glGetShaderiv",
+                unsafe extern "C" fn(GlUint, GlEnum, *mut GlInt)
+            ),
+            delete_shader: proc_fn!(c"glDeleteShader", unsafe extern "C" fn(GlUint)),
+            create_program: proc_fn!(c"glCreateProgram", unsafe extern "C" fn() -> GlUint),
+            attach_shader: proc_fn!(c"glAttachShader", unsafe extern "C" fn(GlUint, GlUint)),
+            link_program: proc_fn!(c"glLinkProgram", unsafe extern "C" fn(GlUint)),
+            get_programiv: proc_fn!(
+                c"glGetProgramiv",
+                unsafe extern "C" fn(GlUint, GlEnum, *mut GlInt)
+            ),
+            use_program: proc_fn!(c"glUseProgram", unsafe extern "C" fn(GlUint)),
+            delete_program: proc_fn!(c"glDeleteProgram", unsafe extern "C" fn(GlUint)),
+            get_attrib_location: proc_fn!(
+                c"glGetAttribLocation",
+                unsafe extern "C" fn(GlUint, *const GlChar) -> GlInt
+            ),
+            get_uniform_location: proc_fn!(
+                c"glGetUniformLocation",
+                unsafe extern "C" fn(GlUint, *const GlChar) -> GlInt
+            ),
+            uniform1f: proc_fn!(c"glUniform1f", unsafe extern "C" fn(GlInt, GlFloat)),
+            enable_vertex_attrib_array: proc_fn!(
+                c"glEnableVertexAttribArray",
+                unsafe extern "C" fn(GlUint)
+            ),
+            disable_vertex_attrib_array: proc_fn!(
+                c"glDisableVertexAttribArray",
+                unsafe extern "C" fn(GlUint)
+            ),
+            vertex_attrib_pointer: proc_fn!(
+                c"glVertexAttribPointer",
+                unsafe extern "C" fn(GlUint, GlInt, GlEnum, u8, GlSizei, *const libc::c_void)
+            ),
+            gen_buffers: proc_fn!(c"glGenBuffers", unsafe extern "C" fn(GlSizei, *mut GlUint)),
+            bind_buffer: proc_fn!(c"glBindBuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            buffer_data: proc_fn!(
+                c"glBufferData",
+                unsafe extern "C" fn(GlEnum, isize, *const libc::c_void, GlEnum)
+            ),
+            delete_buffers: proc_fn!(
+                c"glDeleteBuffers",
+                unsafe extern "C" fn(GlSizei, *const GlUint)
+            ),
+            gen_framebuffers: proc_fn!(
+                c"glGenFramebuffers",
+                unsafe extern "C" fn(GlSizei, *mut GlUint)
+            ),
+            bind_framebuffer: proc_fn!(c"glBindFramebuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            delete_framebuffers: proc_fn!(
+                c"glDeleteFramebuffers",
+                unsafe extern "C" fn(GlSizei, *const GlUint)
+            ),
+            gen_renderbuffers: proc_fn!(
+                c"glGenRenderbuffers",
+                unsafe extern "C" fn(GlSizei, *mut GlUint)
+            ),
+            bind_renderbuffer: proc_fn!(
+                c"glBindRenderbuffer",
+                unsafe extern "C" fn(GlEnum, GlUint)
+            ),
+            renderbuffer_storage: proc_fn!(
+                c"glRenderbufferStorage",
+                unsafe extern "C" fn(GlEnum, GlEnum, GlSizei, GlSizei)
+            ),
+            framebuffer_renderbuffer: proc_fn!(
+                c"glFramebufferRenderbuffer",
+                unsafe extern "C" fn(GlEnum, GlEnum, GlEnum, GlUint)
+            ),
+            check_framebuffer_status: proc_fn!(
+                c"glCheckFramebufferStatus",
+                unsafe extern "C" fn(GlEnum) -> GlEnum
+            ),
+            delete_renderbuffers: proc_fn!(
+                c"glDeleteRenderbuffers",
+                unsafe extern "C" fn(GlSizei, *const GlUint)
+            ),
         })
     }
 }

@@ -7,9 +7,11 @@ use nfua_common_rs::icon_loader::{self, IconPixmap};
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
-use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::shm_surface::{ShmSurface, NFUA_LOGO_BLUE, NFUA_LOGO_YELLOW};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme;
+use nfua_common_rs::themes_gallery::{ThemePreset, WallpaperPresetHint};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -91,16 +93,20 @@ pub fn hex_rgb(hex: &str) -> Rgb {
     theme::hex_to_rgb(hex).unwrap_or((56, 152, 255))
 }
 
+/// Apply `modern_colors` overrides for BOTH dark and light presets with polarity checks,
+/// secondary-slot auto-derivation, and WCAG contrast enforcement.
+pub fn apply_modern_color_overrides(tok: &mut ModernTokens, overrides: &Map<String, Value>) {
+    tok.apply_overrides(overrides);
+}
+
 impl Palette {
-    pub fn for_mode(light: bool, accent_override: Option<&str>) -> Self {
-        let th = theme::current_theme();
-        let accent_hex = accent_override
-            .and_then(theme::parse_hex)
-            .unwrap_or_else(|| th.accent.clone());
-        let tok = ModernTokens::from_mode_accent(light, &accent_hex);
+    pub fn from_tokens(tok: ModernTokens) -> Self {
         let accent = tok.accent;
         let accent_fg = tok.accent_ink;
-        if light {
+        if tok.is_light {
+            let banner = mix_rgb(tok.card, tok.warning, 0.16);
+            let banner_text = theme::ensure_visible_on_bg((110, 62, 4), banner, 4.5);
+            let link = theme::ensure_visible_on_bg(accent, tok.card, 4.5);
             Self {
                 tok,
                 stage: tok.canvas,
@@ -114,8 +120,8 @@ impl Palette {
                 text_disabled: mix_rgb(tok.muted, tok.card, 0.45),
                 warn: tok.danger,
                 good: tok.success,
-                banner: mix_rgb(tok.card, tok.warning, 0.16),
-                banner_text: (110, 62, 4),
+                banner,
+                banner_text,
                 step_off: tok.muted,
                 pill_bg: tok.card2,
                 pill_border: tok.border,
@@ -127,14 +133,18 @@ impl Palette {
                 button_hover: tok.hover,
                 button_border: tok.border_strong,
                 hover_list: tok.hover,
-                link: accent,
+                link,
                 accent,
                 accent_hover: mix_rgb(accent, (0, 0, 0), 0.10),
                 accent_fg,
-                scrim: (245, 246, 249, 198),
+                scrim: (tok.canvas.0, tok.canvas.1, tok.canvas.2, 198),
             }
         } else {
             // Official C6 — Titanium Neon (Code C plush shapes + high-contrast jet-black armor)
+            let banner = mix_rgb(tok.card, tok.warning, 0.24);
+            let banner_text =
+                theme::ensure_visible_on_bg(mix_rgb(tok.warning, (255, 255, 255), 0.55), banner, 4.5);
+            let link = theme::ensure_visible_on_bg(mix_rgb(accent, (255, 255, 255), 0.22), tok.card, 4.5);
             Self {
                 tok,
                 stage: tok.canvas,
@@ -148,8 +158,8 @@ impl Palette {
                 text_disabled: mix_rgb(tok.muted, tok.card, 0.48),
                 warn: tok.danger,
                 good: tok.success,
-                banner: mix_rgb(tok.card, tok.warning, 0.24),
-                banner_text: mix_rgb(tok.warning, (255, 255, 255), 0.55),
+                banner,
+                banner_text,
                 step_off: tok.muted,
                 pill_bg: tok.card2,
                 pill_border: tok.border,
@@ -161,13 +171,48 @@ impl Palette {
                 button_hover: tok.hover,
                 button_border: tok.border_strong,
                 hover_list: tok.hover,
-                link: mix_rgb(accent, (255, 255, 255), 0.22),
+                link,
                 accent,
                 accent_hover: mix_rgb(accent, (255, 255, 255), 0.14),
                 accent_fg,
-                scrim: (6, 7, 9, 188),
+                scrim: (tok.canvas.0, tok.canvas.1, tok.canvas.2, 188),
             }
         }
+    }
+
+    pub fn for_mode(light: bool, accent_override: Option<&str>) -> Self {
+        let th = theme::current_theme();
+        let accent_hex = accent_override
+            .and_then(theme::parse_hex)
+            .unwrap_or_else(|| th.accent.clone());
+        let pal_id = nfua_common_rs::modern_ui::current_palette_id();
+        let mut tok = ModernTokens::for_palette(pal_id, light, &accent_hex);
+        let overrides = nfua_common_rs::modern_ui::current_custom_colors();
+        apply_modern_color_overrides(&mut tok, &overrides);
+        Self::from_tokens(tok)
+    }
+
+    /// Build a full Welcome palette for a curated [`ThemePreset`], applying all Cozy Warm /
+    /// Pastel / Dark `modern_colors` surface overrides immediately (including light surfaces!).
+    pub fn for_preset(preset: &ThemePreset, accent_override: Option<&str>) -> Self {
+        let accent_hex = accent_override
+            .and_then(theme::parse_hex)
+            .unwrap_or_else(|| preset.accent_hex.to_string());
+        let mut tok = ModernTokens::for_palette(
+            preset.modern_palette_id(),
+            !preset.dark_mode,
+            &accent_hex,
+        );
+        let overrides = preset.modern_colors_map();
+        apply_modern_color_overrides(&mut tok, &overrides);
+        if !preset.rounded_corners {
+            tok.r_window = 0;
+            tok.r_card = 2;
+            tok.r_input = 2;
+            tok.r_tile = 2;
+            tok.r_pill = 2;
+        }
+        Self::from_tokens(tok)
     }
 }
 
@@ -181,7 +226,7 @@ pub fn is_fully_inside(r: Rect, clip: Option<Rect>) -> bool {
     }
 }
 
-/// Draw a Code C (`12 lpx`) elevated card with crisp 12% top specular rim in dark C6 mode.
+/// Draw a Code C (`12 lpx`) elevated card.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_modern_card(
     surf: &mut ShmSurface,
@@ -207,21 +252,8 @@ pub fn draw_modern_card(
         }
         fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
         stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bcol);
-        if !pal.tok.is_light && r.w > rad * 2 + 4 {
-            let spec = mix_rgb(bg, (255, 255, 255), 0.12);
-            surf.fill_rect(r.x + rad, r.y + bw, r.w - rad * 2, default_bw, spec);
-        }
     } else {
         fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
-        if !pal.tok.is_light && r.w > rad * 2 + 4 {
-            let spec = mix_rgb(bg, (255, 255, 255), 0.12);
-            fill_rect_clipped(
-                surf,
-                Rect::new(r.x + rad, r.y + bw, r.w - rad * 2, default_bw),
-                spec,
-                clip,
-            );
-        }
     }
 }
 
@@ -322,8 +354,7 @@ pub fn blend_pixel(buf: &mut [u8], sw: i32, sh: i32, x: i32, y: i32, rgb: Rgb, a
 fn sd_round_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let qx = px.abs() - bx + r;
     let qy = py.abs() - by + r;
-    let outside = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
-    outside
+    (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
 }
 
 pub fn fill_rect_clipped(surf: &mut ShmSurface, r: Rect, rgb: Rgb, clip: Option<Rect>) {
@@ -501,14 +532,14 @@ pub fn stroke_circle(
 
 pub fn draw_line(
     surf: &mut ShmSurface,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
     thickness: f32,
     color: Rgb,
     clip: Option<Rect>,
 ) {
+    let (x0, y0) = p0;
+    let (x1, y1) = p1;
     let sw = surf.width() as i32;
     let sh = surf.height() as i32;
     let half = (thickness * 0.5).max(0.5);
@@ -627,7 +658,7 @@ pub fn stroke_polygon(
     for i in 0..pts.len() {
         let (x0, y0) = pts[i];
         let (x1, y1) = pts[(i + 1) % pts.len()];
-        draw_line(surf, x0, y0, x1, y1, thickness, color, clip);
+        draw_line(surf, (x0, y0), (x1, y1), thickness, color, clip);
     }
 }
 
@@ -778,9 +809,45 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    /// Decode a wallpaper / preview image and shrink it to fit `max_side × max_side`.
+    ///
+    /// Raster formats (JPEG, PNG, WebP, BMP, GIF) go through the `image` crate, sniffing the
+    /// content first so a mislabelled extension still decodes; SVG goes through the shared icon
+    /// loader. Returns `None` for unreadable or fully transparent files.
     pub fn decode_file(path: &str, max_side: u32) -> Option<Self> {
-        let pm = icon_loader::decode_icon_file(Path::new(path), max_side)?;
-        Self::from_icon_pixmap(pm)
+        let p = Path::new(path);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "svg" || ext == "svgz" {
+            let pm = icon_loader::decode_icon_file(p, max_side)?;
+            return Self::from_icon_pixmap(pm);
+        }
+        let bytes = std::fs::read(p).ok()?;
+        Self::decode_bytes(&bytes, max_side)
+    }
+
+    /// Decode raster image bytes (format sniffed from the content).
+    pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Option<Self> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let img = reader.decode().ok()?;
+        let side = max_side.max(1);
+        let img = if img.width() > side || img.height() > side {
+            img.thumbnail(side, side)
+        } else {
+            img
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Self::from_icon_pixmap(IconPixmap {
+            w,
+            h,
+            rgba: rgba.into_raw(),
+        })
     }
 
     fn from_icon_pixmap(pm: IconPixmap) -> Option<Self> {
@@ -822,7 +889,10 @@ impl DecodedImage {
     }
 }
 
-/// Cache of decoded PNG wallpapers for backdrop and thumbnail previews.
+/// Longest side of a decoded wallpaper thumbnail.
+pub const THUMB_SIDE: u32 = 260;
+
+/// Cache of decoded wallpapers (JPEG / PNG / WebP / SVG) for backdrop and thumbnail previews.
 #[derive(Default)]
 pub struct WallpaperCache {
     decoded: HashMap<(String, u32), DecodedImage>,
@@ -933,10 +1003,8 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
                     let t1 = a0 + (a1 - a0) * ((i + 1) as f32 / steps as f32);
                     draw_line(
                         surf,
-                        cx + rad * t0.cos(),
-                        cy + rad * t0.sin(),
-                        cx + rad * t1.cos(),
-                        cy + rad * t1.sin(),
+                        (cx + rad * t0.cos(), cy + rad * t0.sin()),
+                        (cx + rad * t1.cos(), cy + rad * t1.sin()),
                         lw,
                         color,
                         None,
@@ -944,52 +1012,22 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
                 }
             }
         }
-        "keyboard" => {
-            // Crisp keyboard outline with key caps (matching shot_py_dark.png)
-            let kr = Rect::new(
-                r.x + px(2.0) as i32,
-                r.y + px(8.0) as i32,
-                r.w - px(4.0) as i32,
-                r.h - px(16.0) as i32,
-            );
-            let sw = surf.width() as i32;
-            let sh = surf.height() as i32;
-            // Stroke rounded box
-            let cx = kr.x as f32 + kr.w as f32 * 0.5;
-            let cy = kr.y as f32 + kr.h as f32 * 0.5;
-            let bx = kr.w as f32 * 0.5;
-            let by = kr.h as f32 * 0.5;
-            let rad = px(4.5);
-            let buf = surf.pixels_mut();
-            for py in kr.y.max(0)..kr.bottom().min(sh) {
-                let dy = py as f32 + 0.5 - cy;
-                for px_i in kr.x.max(0)..kr.right().min(sw) {
-                    let dx = px_i as f32 + 0.5 - cx;
-                    let d = sd_round_box(dx, dy, bx, by, rad);
-                    if d <= 0.5 && d >= -(lw + 0.5) {
-                        let cov = (0.5 - d).min(d + lw + 0.5).clamp(0.0, 1.0);
-                        blend_pixel(buf, sw, sh, px_i, py, color, (cov * 255.0).round() as u8);
-                    }
-                }
-            }
-            // Keycap dots: 2 rows of 5 keys + spacebar
-            let kw = px(3.2).round() as i32;
-            let kh = px(3.0).round() as i32;
-            let gap_x = px(2.5).round() as i32;
-            let row_w = 5 * kw + 4 * gap_x;
-            let kx0 = kr.x + (kr.w - row_w) / 2;
-            let ky0 = kr.y + px(5.0).round() as i32;
-            let ky1 = ky0 + kh + px(3.0).round() as i32;
-            for col in 0..5 {
-                let x = kx0 + col * (kw + gap_x);
-                surf.fill_rect(x, ky0, kw, kh, color);
-                surf.fill_rect(x, ky1, kw, kh, color);
-            }
-            // Spacebar
-            let sp_w = px(15.0).round() as i32;
-            let sp_x = kr.x + (kr.w - sp_w) / 2;
-            let sp_y = ky1 + kh + px(3.0).round() as i32;
-            surf.fill_rect(sp_x, sp_y, sp_w, px(2.8).round() as i32, color);
+        "system" => {
+            // Monitor outline + stand, with a small power symbol on the screen
+            let x0 = r.x as f32 + px(4.0);
+            let y0 = r.y as f32 + px(6.0);
+            let x1 = r.x as f32 + px(36.0);
+            let y1 = r.y as f32 + px(28.0);
+            draw_line(surf, (x0, y0), (x1, y0), lw, color, None);
+            draw_line(surf, (x0, y1), (x1, y1), lw, color, None);
+            draw_line(surf, (x0, y0), (x0, y1), lw, color, None);
+            draw_line(surf, (x1, y0), (x1, y1), lw, color, None);
+            let cx = r.x as f32 + px(20.0);
+            draw_line(surf, (cx, y1), (cx, r.y as f32 + px(34.0)), lw, color, None);
+            draw_line(surf, (cx - px(7.0), r.y as f32 + px(34.0)), (cx + px(7.0), r.y as f32 + px(34.0)), lw, color, None);
+            let pcy = (y0 + y1) * 0.5 + px(1.0);
+            stroke_circle(surf, cx, pcy, px(5.5), lw * 0.85, color, None);
+            draw_line(surf, (cx, pcy - px(8.0)), (cx, pcy - px(1.5)), lw * 0.85, color, None);
         }
         "look" => {
             // Paint brush silhouette (matching shot_py_look_dark.png)
@@ -998,23 +1036,23 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
             let bw = px(24.0);
             let bh = px(18.0);
             // Brush head box
-            draw_line(surf, bx, by, bx + bw, by, lw, color, None);
-            draw_line(surf, bx, by, bx, by + bh, lw, color, None);
-            draw_line(surf, bx + bw, by, bx + bw, by + bh, lw, color, None);
-            draw_line(surf, bx, by + bh * 0.62, bx + bw, by + bh * 0.62, lw, color, None);
+            draw_line(surf, (bx, by), (bx + bw, by), lw, color, None);
+            draw_line(surf, (bx, by), (bx, by + bh), lw, color, None);
+            draw_line(surf, (bx + bw, by), (bx + bw, by + bh), lw, color, None);
+            draw_line(surf, (bx, by + bh * 0.62), (bx + bw, by + bh * 0.62), lw, color, None);
             // Bristle notches
-            draw_line(surf, bx + bw * 0.35, by, bx + bw * 0.35, by + px(5.0), lw * 0.85, color, None);
-            draw_line(surf, bx + bw * 0.65, by, bx + bw * 0.65, by + px(4.0), lw * 0.85, color, None);
+            draw_line(surf, (bx + bw * 0.35, by), (bx + bw * 0.35, by + px(5.0)), lw * 0.85, color, None);
+            draw_line(surf, (bx + bw * 0.65, by), (bx + bw * 0.65, by + px(4.0)), lw * 0.85, color, None);
             // Taper to handle
             let hx = bx + bw * 0.5;
             let hy0 = by + bh;
             let hy1 = r.y as f32 + px(35.0);
             let hw = px(4.0);
-            draw_line(surf, bx, hy0, hx - hw, hy0 + px(4.0), lw, color, None);
-            draw_line(surf, bx + bw, hy0, hx + hw, hy0 + px(4.0), lw, color, None);
-            draw_line(surf, hx - hw, hy0 + px(4.0), hx - hw, hy1, lw, color, None);
-            draw_line(surf, hx + hw, hy0 + px(4.0), hx + hw, hy1, lw, color, None);
-            draw_line(surf, hx - hw, hy1, hx + hw, hy1, lw, color, None);
+            draw_line(surf, (bx, hy0), (hx - hw, hy0 + px(4.0)), lw, color, None);
+            draw_line(surf, (bx + bw, hy0), (hx + hw, hy0 + px(4.0)), lw, color, None);
+            draw_line(surf, (hx - hw, hy0 + px(4.0)), (hx - hw, hy1), lw, color, None);
+            draw_line(surf, (hx + hw, hy0 + px(4.0)), (hx + hw, hy1), lw, color, None);
+            draw_line(surf, (hx - hw, hy1), (hx + hw, hy1), lw, color, None);
         }
         "extras" => {
             // 2×2 tiles + top-right plus (matching shot_py_extras_dark.png)
@@ -1049,8 +1087,8 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
             let pcx = (x0 + sz + gap) as f32 + sz as f32 * 0.5;
             let pcy = y0 as f32 + sz as f32 * 0.5;
             let arm = px(5.5);
-            draw_line(surf, pcx - arm, pcy, pcx + arm, pcy, lw, color, None);
-            draw_line(surf, pcx, pcy - arm, pcx, pcy + arm, lw, color, None);
+            draw_line(surf, (pcx - arm, pcy), (pcx + arm, pcy), lw, color, None);
+            draw_line(surf, (pcx, pcy - arm), (pcx, pcy + arm), lw, color, None);
         }
         "done" => {
             let cx = r.x as f32 + r.w as f32 * 0.5;
@@ -1058,20 +1096,16 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
             stroke_circle(surf, cx, cy, px(16.0), lw, color, None);
             draw_line(
                 surf,
-                cx - px(7.0),
-                cy + px(0.5),
-                cx - px(2.0),
-                cy + px(5.5),
+                (cx - px(7.0), cy + px(0.5)),
+                (cx - px(2.0), cy + px(5.5)),
                 lw * 1.1,
                 color,
                 None,
             );
             draw_line(
                 surf,
-                cx - px(2.0),
-                cy + px(5.5),
-                cx + px(8.0),
-                cy - px(5.5),
+                (cx - px(2.0), cy + px(5.5)),
+                (cx + px(8.0), cy - px(5.5)),
                 lw * 1.1,
                 color,
                 None,
@@ -1079,530 +1113,6 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
         }
         _ => {}
     }
-}
-
-/// Draw prominent 1-click Shell UI Design card (`Classic` vs `Modern (Titanium Neon)`).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_ui_style_card(
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    r: Rect,
-    ui_style_id: &str,
-    title: &str,
-    desc: &str,
-    checked: bool,
-    hovered: bool,
-    pal: &Palette,
-    s: f32,
-    clip: Option<Rect>,
-) {
-    let px = |v: f32| (v * s).round() as i32;
-    let pxf = |v: f32| v * s;
-    let bg = if checked {
-        pal.tok.accent_soft
-    } else if hovered {
-        pal.tok.hover
-    } else {
-        pal.panel
-    };
-    let bcol = if checked {
-        pal.accent
-    } else if hovered {
-        pal.tok.border_strong
-    } else {
-        pal.panel_line
-    };
-    let bw = if checked { px(2.0).max(2) } else { px(1.0).max(1) };
-    draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, clip);
-
-    // Visual desktop/flyout preview strip (spacious ~16:9-style desktop proportion)
-    let scr = Rect::new(r.x + px(12.0), r.y + px(10.0), r.w - px(24.0), px(108.0));
-    let is_modern = ui_style_id == "modern";
-    let scr_r = if is_modern { pxf(8.0) } else { pxf(4.0) };
-    let scr_bg = if is_modern && !pal.tok.is_light {
-        (0x06, 0x07, 0x09)
-    } else {
-        pal.stage
-    };
-    fill_round_rect(
-        surf,
-        scr,
-        scr_r,
-        scr_bg,
-        Some((if checked { pal.accent } else { pal.panel_line }, pxf(1.0).max(1.0))),
-        clip,
-    );
-
-    if is_modern {
-        // Modern (Titanium Neon): floating plush rounded Search / Action Center cards + specular rims
-        let bar = Rect::new(scr.x + px(8.0), scr.bottom() - px(16.0), scr.w - px(16.0), px(12.0));
-        fill_round_rect(surf, bar, pxf(5.0), pal.card, Some((pal.panel_line, pxf(1.0).max(1.0))), clip);
-        // Rule #1: Sharp 90° Start emblem inside taskbar preview
-        let st_sz = px(6.0).max(3);
-        fill_rect_clipped(
-            surf,
-            Rect::new(bar.x + px(7.0), bar.y + (bar.h - st_sz) / 2, st_sz, st_sz),
-            pal.accent,
-            clip,
-        );
-        // Rounded pill taskbar icons
-        for k in 1..=3 {
-            let ix = bar.x + px(7.0) + k * (st_sz + px(5.0));
-            fill_round_rect(
-                surf,
-                Rect::new(ix, bar.y + (bar.h - st_sz) / 2, st_sz, st_sz),
-                pxf(2.0),
-                pal.text_dim,
-                None,
-                clip,
-            );
-        }
-        // Floating rounded Search flyout card (left-center)
-        let fl_w = ((scr.w as f32) * 0.44).round() as i32;
-        let fl_h = px(74.0);
-        let fl = Rect::new(scr.x + px(12.0), scr.y + px(9.0), fl_w, fl_h);
-        fill_round_rect(
-            surf,
-            fl,
-            pxf(8.0),
-            pal.card,
-            Some((if checked { pal.accent } else { pal.tok.border_strong }, pxf(1.0).max(1.0))),
-            clip,
-        );
-        if !pal.tok.is_light && fl.w > px(14.0) {
-            let spec = mix_rgb(pal.card, (255, 255, 255), 0.14);
-            fill_rect_clipped(surf, Rect::new(fl.x + px(6.0), fl.y + 1, fl.w - px(12.0), 1), spec, clip);
-        }
-        // Search pill inside flyout
-        fill_round_rect(
-            surf,
-            Rect::new(fl.x + px(8.0), fl.y + px(8.0), fl.w - px(16.0), px(12.0)),
-            pxf(6.0),
-            pal.field,
-            Some((pal.accent, pxf(1.0).max(1.0))),
-            clip,
-        );
-        // Result pill rows
-        for row_i in 0..4 {
-            let ry = fl.y + px(27.0) + row_i * px(11.0);
-            fill_round_rect(
-                surf,
-                Rect::new(fl.x + px(8.0), ry, fl.w - px(22.0), px(6.0).max(2)),
-                pxf(3.0),
-                if row_i == 0 { pal.accent } else { pal.tok.border_strong },
-                None,
-                clip,
-            );
-        }
-        // Floating Action Center / Quick Tiles card (right)
-        let ac_w = ((scr.w as f32) * 0.36).round() as i32;
-        let ac = Rect::new(scr.right() - ac_w - px(12.0), scr.y + px(9.0), ac_w, fl_h);
-        fill_round_rect(
-            surf,
-            ac,
-            pxf(8.0),
-            pal.card,
-            Some((pal.tok.border_strong, pxf(1.0).max(1.0))),
-            clip,
-        );
-        if !pal.tok.is_light && ac.w > px(14.0) {
-            let spec = mix_rgb(pal.card, (255, 255, 255), 0.14);
-            fill_rect_clipped(surf, Rect::new(ac.x + px(6.0), ac.y + 1, ac.w - px(12.0), 1), spec, clip);
-        }
-        let tile_w = (ac.w - px(18.0)) / 2;
-        let tile_h = px(16.0);
-        for rr in 0..3 {
-            for cc in 0..2 {
-                let tc = if rr == 0 && cc == 0 { pal.accent } else { pal.panel };
-                fill_round_rect(
-                    surf,
-                    Rect::new(
-                        ac.x + px(6.0) + cc * (tile_w + px(6.0)),
-                        ac.y + px(9.0) + rr * (tile_h + px(6.0)),
-                        tile_w.max(4),
-                        tile_h,
-                    ),
-                    pxf(4.0),
-                    tc,
-                    None,
-                    clip,
-                );
-            }
-        }
-    } else {
-        // Classic: sharp flush taskbar + sharp docked Search & flyout panels (0px corners)
-        let bar = Rect::new(scr.x + 1, scr.bottom() - px(14.0), (scr.w - 2).max(1), px(13.0));
-        fill_rect_clipped(surf, bar, pal.card_footer, clip);
-        let st_sz = px(6.0).max(3);
-        fill_rect_clipped(
-            surf,
-            Rect::new(bar.x + px(6.0), bar.y + (bar.h - st_sz) / 2, st_sz, st_sz),
-            pal.accent,
-            clip,
-        );
-        for k in 1..=3 {
-            fill_rect_clipped(
-                surf,
-                Rect::new(bar.x + px(6.0) + k * (st_sz + px(4.0)), bar.y + (bar.h - st_sz) / 2, st_sz, st_sz),
-                pal.text_dim,
-                clip,
-            );
-        }
-        // Sharp docked Search/Start panel on left
-        let fl_w = ((scr.w as f32) * 0.42).round() as i32;
-        let fl_h = px(78.0);
-        let fl = Rect::new(scr.x + px(5.0), bar.y - fl_h, fl_w, fl_h);
-        fill_rect_clipped(surf, fl, pal.card, clip);
-        let t = px(1.0).max(1);
-        let fbc = if checked { pal.accent } else { pal.panel_line };
-        fill_rect_clipped(surf, Rect::new(fl.x, fl.y, fl.w, t), fbc, clip);
-        fill_rect_clipped(surf, Rect::new(fl.x, fl.y, t, fl.h), fbc, clip);
-        fill_rect_clipped(surf, Rect::new(fl.right() - t, fl.y, t, fl.h), fbc, clip);
-        for row_i in 0..5 {
-            let ry = fl.y + px(10.0) + row_i * px(13.0);
-            fill_rect_clipped(
-                surf,
-                Rect::new(fl.x + px(8.0), ry, fl.w - px(20.0), px(5.0).max(2)),
-                if row_i == 0 { pal.accent } else { pal.tok.border_strong },
-                clip,
-            );
-        }
-        // Sharp docked flyout on right
-        let ac_w = ((scr.w as f32) * 0.34).round() as i32;
-        let ac = Rect::new(scr.right() - ac_w - px(5.0), scr.y + px(6.0), ac_w, bar.y - scr.y - px(6.0));
-        fill_rect_clipped(surf, ac, pal.card, clip);
-        fill_rect_clipped(surf, Rect::new(ac.x, ac.y, ac.w, t), pal.panel_line, clip);
-        fill_rect_clipped(surf, Rect::new(ac.x, ac.y, t, ac.h), pal.panel_line, clip);
-        fill_rect_clipped(surf, Rect::new(ac.right() - t, ac.y, t, ac.h), pal.panel_line, clip);
-        let tile_w = (ac.w - px(16.0)) / 2;
-        let tile_h = px(16.0);
-        for rr in 0..3 {
-            for cc in 0..2 {
-                let tc = if rr == 0 && cc == 0 { pal.accent } else { pal.panel };
-                fill_rect_clipped(
-                    surf,
-                    Rect::new(
-                        ac.x + px(6.0) + cc * (tile_w + px(4.0)),
-                        ac.bottom() - px(64.0) + rr * (tile_h + px(5.0)),
-                        tile_w.max(4),
-                        tile_h,
-                    ),
-                    tc,
-                    clip,
-                );
-            }
-        }
-    }
-
-    // Active full-pill badge in top-right of text header
-    let title_y = scr.bottom() + px(8.0);
-    let badge_w = if checked {
-        let lbl = "Active";
-        let tw = text.measure_width(lbl, 9.5, s, FontRole::UiBold);
-        let (_, _, blh) = text.line_metrics(9.5, s, FontRole::UiBold);
-        let bw_p = tw + px(14.0);
-        let bh_p = blh + px(4.0);
-        let br = Rect::new(r.right() - px(12.0) - bw_p, title_y, bw_p, bh_p);
-        fill_round_rect(surf, br, (bh_p / 2) as f32, pal.accent, None, clip);
-        draw_text_clipped(
-            surf,
-            text,
-            lbl,
-            br.x + px(7.0),
-            br.y + (br.h - blh) / 2,
-            9.5,
-            s,
-            FontRole::UiBold,
-            pal.accent_fg,
-            clip,
-        );
-        bw_p + px(8.0)
-    } else {
-        0
-    };
-
-    let title_el = text.elide_right(title, (r.w - px(24.0) - badge_w).max(px(60.0)), 12.0, s, FontRole::UiBold);
-    let (_, _, tlh) = text.line_metrics(12.0, s, FontRole::UiBold);
-    draw_text_clipped(
-        surf,
-        text,
-        &title_el,
-        r.x + px(12.0),
-        title_y,
-        12.0,
-        s,
-        FontRole::UiBold,
-        if checked { pal.heading } else { pal.text },
-        clip,
-    );
-
-    let desc_lines = wrap_lines(text, desc, 9.5, s, FontRole::UiRegular, r.w - px(24.0));
-    let (_, _, dlh) = text.line_metrics(9.5, s, FontRole::UiRegular);
-    let mut dy = title_y + tlh + px(3.0);
-    for line in desc_lines.iter().take(2) {
-        draw_text_clipped(
-            surf,
-            text,
-            line,
-            r.x + px(12.0),
-            dy,
-            9.5,
-            s,
-            FontRole::UiRegular,
-            pal.text_dim,
-            clip,
-        );
-        dy += dlh + px(1.0);
-    }
-}
-
-/// Draw `StyleCard` (Classic Desktop / Modern Centered) with live `corner_radius` preview.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_style_card(
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    r: Rect,
-    style_id: &str,
-    title: &str,
-    subtitle: &str,
-    checked: bool,
-    hovered: bool,
-    corner_radius: i32,
-    pal: &Palette,
-    s: f32,
-    clip: Option<Rect>,
-) {
-    let px = |v: f32| (v * s).round() as i32;
-    let pxf = |v: f32| v * s;
-    let bg = if checked {
-        pal.tok.accent_soft
-    } else if hovered {
-        pal.tok.hover
-    } else {
-        pal.panel
-    };
-    let bcol = if checked {
-        pal.accent
-    } else if hovered {
-        pal.tok.border_strong
-    } else {
-        pal.panel_line
-    };
-    let bw = if checked { px(2.0).max(2) } else { px(1.0).max(1) };
-    draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, clip);
-
-    // Mini screen area (spacious desktop proportion)
-    let scr = Rect::new(r.x + px(12.0), r.y + px(10.0), r.w - px(24.0), px(104.0));
-    fill_round_rect(
-        surf,
-        scr,
-        pxf(5.0),
-        pal.stage,
-        Some((pal.panel_line, pxf(1.0).max(1.0))),
-        clip,
-    );
-
-    // Window inside mini screen
-    let win = if style_id == "classic" {
-        Rect::new(
-            scr.x + px(92.0),
-            scr.y + px(10.0),
-            (scr.w - px(108.0)).max(px(60.0)),
-            px(66.0),
-        )
-    } else {
-        Rect::new(
-            scr.x + px(28.0),
-            scr.y + px(10.0),
-            (scr.w - px(56.0)).max(px(60.0)),
-            px(66.0),
-        )
-    };
-    let win_r = match corner_radius {
-        0 => 0.0,
-        4 => pxf(3.0),
-        8 => pxf(6.0),
-        12 => pxf(9.0),
-        other => pxf((other as f32 * 0.75).max(0.0)),
-    };
-    fill_round_rect(
-        surf,
-        win,
-        win_r,
-        pal.card,
-        Some((pal.panel_line, pxf(1.0).max(1.0))),
-        clip,
-    );
-    // Titlebar of mini window
-    let tb_col = if checked { pal.accent } else { pal.pill_border };
-    let tb = Rect::new(win.x + 1, win.y + 1, (win.w - 2).max(1), px(12.0));
-    fill_round_rect(surf, tb, (win_r - 1.0).max(0.0), tb_col, None, clip);
-    // Window control dots on right
-    let d_sz = pxf(2.2);
-    let d_gap = pxf(7.0);
-    let x0 = win.right() as f32 - pxf(8.0) - 2.0 * d_gap;
-    let dy = win.y as f32 + pxf(6.5);
-    for k in 0..3 {
-        fill_circle(surf, x0 + k as f32 * d_gap, dy, d_sz, (255, 255, 255), clip);
-    }
-
-    // Taskbar strip at bottom of mini screen
-    let bar = Rect::new(scr.x + 1, scr.bottom() - px(14.0), (scr.w - 2).max(1), px(14.0));
-    fill_rect_clipped(surf, bar, pal.card_footer, clip);
-    let ic_sz = px(7.0).max(3);
-    let ic_gap = px(4.0).max(2);
-    let count = 4;
-    let bx = if style_id == "classic" {
-        bar.x + px(7.0)
-    } else {
-        let total = count * ic_sz + (count - 1) * ic_gap;
-        bar.x + (bar.w - total) / 2
-    };
-    for k in 0..count {
-        let col = if k == 0 { pal.accent } else { pal.text_dim };
-        let ir = Rect::new(bx + k * (ic_sz + ic_gap), bar.y + (bar.h - ic_sz) / 2, ic_sz, ic_sz);
-        if k == 0 {
-            fill_rect_clipped(surf, ir, col, clip);
-        } else {
-            fill_round_rect(surf, ir, pxf(1.5), col, None, clip);
-        }
-    }
-
-    // Mini Start menu above Start button
-    let sm_border = if checked { pal.accent } else { pal.panel_line };
-    if style_id == "classic" {
-        let sm = Rect::new(scr.x + px(7.0), bar.y - px(74.0), px(74.0), px(72.0));
-        let lw = px(44.0);
-        fill_rect_clipped(surf, Rect::new(sm.x, sm.y, lw, sm.h), pal.card, clip);
-        fill_rect_clipped(surf, Rect::new(sm.x + lw, sm.y, sm.w - lw, sm.h), pal.panel, clip);
-        for row_i in 0..5 {
-            let ry = sm.y + px(8.0) + row_i * px(12.0);
-            fill_rect_clipped(
-                surf,
-                Rect::new(sm.x + px(5.0), ry, px(6.0), px(6.0)),
-                if row_i == 0 { pal.accent } else { pal.text_dim },
-                clip,
-            );
-            fill_rect_clipped(
-                surf,
-                Rect::new(sm.x + px(14.0), ry + px(1.5), px(24.0), px(3.0).max(2)),
-                pal.pill_border,
-                clip,
-            );
-        }
-        for row_i in 0..4 {
-            let ry = sm.y + px(8.0) + row_i * px(11.0);
-            fill_rect_clipped(
-                surf,
-                Rect::new(sm.x + lw + px(5.0), ry, px(18.0), px(3.0).max(2)),
-                pal.text_dim,
-                clip,
-            );
-        }
-        fill_rect_clipped(
-            surf,
-            Rect::new(sm.x + lw + px(6.0), sm.bottom() - px(12.0), px(16.0), px(6.0)),
-            if checked { pal.accent } else { pal.pill_border },
-            clip,
-        );
-        // Divider & border
-        fill_rect_clipped(surf, Rect::new(sm.x + lw, sm.y, px(1.0).max(1), sm.h), pal.panel_line, clip);
-        let t = px(1.0).max(1);
-        fill_rect_clipped(surf, Rect::new(sm.x, sm.y, sm.w, t), sm_border, clip);
-        fill_rect_clipped(surf, Rect::new(sm.x, sm.bottom() - t, sm.w, t), sm_border, clip);
-        fill_rect_clipped(surf, Rect::new(sm.x, sm.y, t, sm.h), sm_border, clip);
-        fill_rect_clipped(surf, Rect::new(sm.right() - t, sm.y, t, sm.h), sm_border, clip);
-    } else {
-        let sm_w = px(116.0);
-        let sm_h = px(68.0);
-        let sm = Rect::new(
-            scr.x + (scr.w - sm_w) / 2,
-            bar.y - sm_h - px(3.0),
-            sm_w,
-            sm_h,
-        );
-        fill_round_rect(
-            surf,
-            sm,
-            pxf(7.0),
-            pal.card,
-            Some((sm_border, pxf(1.0).max(1.0))),
-            clip,
-        );
-        // Search pill
-        fill_round_rect(
-            surf,
-            Rect::new(sm.x + px(10.0), sm.y + px(8.0), sm.w - px(20.0), px(8.0).max(3)),
-            pxf(4.0),
-            pal.pill_bg,
-            None,
-            clip,
-        );
-        // 4x2 grid of pinned tiles
-        let tile_sz = px(15.0).max(4);
-        let gx_gap = px(8.0).max(2);
-        let gy_gap = px(7.0).max(2);
-        let grid_w = 4 * tile_sz + 3 * gx_gap;
-        let gx0 = sm.x + (sm.w - grid_w) / 2;
-        let gy0 = sm.y + px(22.0);
-        for rr in 0..2 {
-            for cc in 0..4 {
-                let col = if rr == 0 && cc == 0 {
-                    pal.accent
-                } else if rr == 0 {
-                    pal.text_dim
-                } else {
-                    pal.pill_border
-                };
-                fill_round_rect(
-                    surf,
-                    Rect::new(
-                        gx0 + cc * (tile_sz + gx_gap),
-                        gy0 + rr * (tile_sz + gy_gap),
-                        tile_sz,
-                        tile_sz,
-                    ),
-                    pxf(3.0),
-                    col,
-                    None,
-                    clip,
-                );
-            }
-        }
-    }
-
-    // Title & subtitle (positioned cleanly below the 104 lpx preview box, zero overlap)
-    let title_col = if checked { pal.heading } else { pal.text };
-    let max_tw = (r.w - px(24.0)).max(px(40.0));
-    let title_y = scr.bottom() + px(10.0);
-    let (_, _, tlh) = text.line_metrics(11.5, s, FontRole::UiBold);
-    let sub_y = title_y + tlh + px(3.0);
-    let t_el = text.elide_right(title, max_tw, 11.5, s, FontRole::UiBold);
-    let sub_el = text.elide_right(subtitle, max_tw, 9.5, s, FontRole::UiRegular);
-    draw_text_clipped(
-        surf,
-        text,
-        &t_el,
-        r.x + px(12.0),
-        title_y,
-        11.5,
-        s,
-        FontRole::UiBold,
-        title_col,
-        clip,
-    );
-    draw_text_clipped(
-        surf,
-        text,
-        &sub_el,
-        r.x + px(12.0),
-        sub_y,
-        9.5,
-        s,
-        FontRole::UiRegular,
-        pal.text_dim,
-        clip,
-    );
 }
 
 /// Draw `ModeTile` (Dark / Light preview tile).
@@ -1734,10 +1244,8 @@ pub fn draw_folder_style_tile(
         stroke_polygon(surf, &body, pxf(1.0).max(1.0), hex_rgb("#4c566a"), clip);
         draw_line(
             surf,
-            fx + pxf(3.0),
-            fy + pxf(9.0),
-            fx + fw - pxf(3.0),
-            fy + pxf(9.0),
+            (fx + pxf(3.0), fy + pxf(9.0)),
+            (fx + fw - pxf(3.0), fy + pxf(9.0)),
             pxf(1.5).max(1.0),
             pal.accent,
             clip,
@@ -1816,7 +1324,7 @@ pub fn draw_wallpaper_card(
     draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, clip);
 
     let tr = Rect::new(r.x + px(5.0), r.y + px(5.0), r.w - px(10.0), px(48.0));
-    if let Some(img) = wp_cache.get_cached(wp_path, 260) {
+    if let Some(img) = wp_cache.get_cached(wp_path, THUMB_SIDE) {
         blit_image_cover(surf, img, tr, pxf(5.0), None, clip);
     } else {
         fill_round_rect(surf, tr, pxf(5.0), pal.stage, None, clip);
@@ -1863,20 +1371,16 @@ pub fn draw_swatch(
         let lw = pxf(2.0).max(1.5);
         draw_line(
             surf,
-            cx - pxf(4.5),
-            cy + pxf(0.2),
-            cx - pxf(1.5),
-            cy + pxf(3.2),
+            (cx - pxf(4.5), cy + pxf(0.2)),
+            (cx - pxf(1.5), cy + pxf(3.2)),
             lw,
             (255, 255, 255),
             clip,
         );
         draw_line(
             surf,
-            cx - pxf(1.5),
-            cy + pxf(3.2),
-            cx + pxf(4.8),
-            cy - pxf(3.5),
+            (cx - pxf(1.5), cy + pxf(3.2)),
+            (cx + pxf(4.8), cy - pxf(3.5)),
             lw,
             (255, 255, 255),
             clip,
@@ -1912,9 +1416,7 @@ pub fn draw_checkbox(
     };
     let bcol = if !enabled {
         pal.panel_line
-    } else if checked {
-        pal.accent
-    } else if hovered {
+    } else if checked || hovered {
         pal.accent
     } else {
         pal.field_border
@@ -1927,20 +1429,16 @@ pub fn draw_checkbox(
         let cy = br.y as f32 + box_sz as f32 * 0.5;
         draw_line(
             surf,
-            cx - pxf(4.0),
-            cy + pxf(0.3),
-            cx - pxf(1.2),
-            cy + pxf(3.2),
+            (cx - pxf(4.0), cy + pxf(0.3)),
+            (cx - pxf(1.2), cy + pxf(3.2)),
             lw,
             chk,
             clip,
         );
         draw_line(
             surf,
-            cx - pxf(1.2),
-            cy + pxf(3.2),
-            cx + pxf(4.2),
-            cy - pxf(3.0),
+            (cx - pxf(1.2), cy + pxf(3.2)),
+            (cx + pxf(4.2), cy - pxf(3.0)),
             lw,
             chk,
             clip,
@@ -1963,4 +1461,409 @@ pub fn draw_checkbox(
         col,
         clip,
     );
+}
+
+/// Draw a curated [`ThemePreset`] gallery card with miniature desktop preview (including a strict
+/// 90-degree 3x3 NFUA logo), active highlight, category/active state, and 4 palette swatches.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_theme_preset_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    preset: &ThemePreset,
+    active: bool,
+    hovered: bool,
+    pal: &Palette,
+    s: f32,
+    clip: Option<Rect>,
+) {
+    if r.w <= 8 || r.h <= 8 {
+        return;
+    }
+    let px = |v: f32| (v * s).round() as i32;
+    let pxf = |v: f32| v * s;
+    let bg = if active {
+        pal.tok.accent_soft
+    } else if hovered {
+        pal.tok.hover
+    } else {
+        pal.tile
+    };
+    let bcol = if active {
+        pal.accent
+    } else if hovered {
+        pal.tok.border_strong
+    } else {
+        pal.tile_line
+    };
+    let bw = if active { px(2.0).max(2) } else { px(1.0).max(1) };
+    if !preset.rounded_corners {
+        fill_round_rect(surf, r, 0.0, bg, Some((bcol, bw as f32)), clip);
+    } else {
+        draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, clip);
+    }
+
+    let pad = px(4.0);
+    let prev_h = (r.h - px(24.0)).max(px(22.0));
+    let pr = Rect::new(r.x + pad, r.y + pad, r.w - pad * 2, prev_h);
+    let prev_rad = if preset.rounded_corners { pxf(4.0) } else { 0.0 };
+    let sw_bg = preset.preview_swatches[0];
+    let sw_surface = preset.preview_swatches[1];
+    let sw_card = preset.preview_swatches[2];
+    let sw_accent = preset.preview_swatches[3];
+    let frame_bg = preset
+        .frame_tint_hex
+        .and_then(theme::hex_to_rgb)
+        .unwrap_or(sw_surface);
+    let tb_bg = preset
+        .taskbar_tint_hex
+        .and_then(theme::hex_to_rgb)
+        .unwrap_or_else(|| mix_rgb(sw_surface, (0, 0, 0), if preset.dark_mode { 0.22 } else { 0.06 }));
+
+    // Backdrop inside preview
+    fill_round_rect(surf, pr, prev_rad, sw_bg, None, clip);
+    match preset.wallpaper_hint {
+        WallpaperPresetHint::LiveScene { .. } => {
+            let gw = (pr.w - px(8.0)).max(6);
+            let gh = (pr.h * 45 / 100).max(5);
+            fill_round_rect(
+                surf,
+                Rect::new(pr.x + px(4.0), pr.y + px(3.0), gw, gh),
+                prev_rad * 0.6,
+                mix_rgb(sw_bg, sw_accent, 0.42),
+                None,
+                clip,
+            );
+        }
+        WallpaperPresetHint::StaticAsset(_) => {
+            let gw = (pr.w * 60 / 100).max(6);
+            let gh = (pr.h * 48 / 100).max(5);
+            fill_round_rect(
+                surf,
+                Rect::new(pr.x + px(3.0), pr.y + px(3.0), gw, gh),
+                prev_rad * 0.5,
+                mix_rgb(sw_bg, sw_accent, 0.28),
+                None,
+                clip,
+            );
+        }
+        WallpaperPresetHint::SolidColor(_) => {}
+    }
+
+    // Mini window inside preview
+    let tb_h = px(10.0).max(8).min(pr.h / 3);
+    let tb_y = pr.bottom() - tb_h;
+    let win_w = (pr.w * 54 / 100).max(px(26.0));
+    let win_h = (pr.h - tb_h - px(6.0)).max(px(9.0));
+    let win_r = Rect::new(pr.x + (pr.w - win_w) / 2, pr.y + px(3.0), win_w, win_h);
+    let win_rad = if preset.rounded_corners { pxf(2.5) } else { 0.0 };
+    fill_round_rect(surf, win_r, win_rad, sw_card, None, clip);
+    let tb_bar_h = px(4.0).max(2).min(win_h / 2);
+    fill_rect_clipped(
+        surf,
+        Rect::new(win_r.x, win_r.y, win_r.w, tb_bar_h),
+        if preset.accent_on_bars { sw_accent } else { frame_bg },
+        clip,
+    );
+    fill_rect_clipped(
+        surf,
+        Rect::new(win_r.x + px(4.0), win_r.y + tb_bar_h + px(2.0), (win_r.w - px(10.0)).max(4), px(2.0).max(1)),
+        sw_accent,
+        clip,
+    );
+
+    // Mini bottom taskbar + strict 90-degree sharp 3x3 NFUA Start logo (rx=0 always!)
+    fill_rect_clipped(surf, Rect::new(pr.x, tb_y, pr.w, tb_h), tb_bg, clip);
+    let sq = px(2.0).max(1);
+    let sq_gap = px(1.0).max(1);
+    let logo_sz = sq * 3 + sq_gap * 2;
+    let lx = pr.x + px(4.0);
+    let ly = tb_y + (tb_h - logo_sz) / 2;
+    if theme::contrast_ratio_rgb(NFUA_LOGO_BLUE, tb_bg) < 2.1 {
+        fill_rect_clipped(
+            surf,
+            Rect::new(lx - 1, ly - 1, logo_sz + 2, logo_sz + 2),
+            (0x0c, 0x10, 0x18),
+            clip,
+        );
+    }
+    for row in 0..3 {
+        for col_i in 0..3 {
+            let c = if row == 1 && col_i == 1 {
+                NFUA_LOGO_YELLOW
+            } else {
+                NFUA_LOGO_BLUE
+            };
+            fill_rect_clipped(
+                surf,
+                Rect::new(lx + col_i * (sq + sq_gap), ly + row * (sq + sq_gap), sq, sq),
+                c,
+                clip,
+            );
+        }
+    }
+
+    // Mini taskbar accent underline indicator
+    let ind_x = lx + logo_sz + px(4.0);
+    let ind_w = px(8.0).max(4);
+    fill_rect_clipped(
+        surf,
+        Rect::new(ind_x, tb_y + px(2.0), ind_w, (tb_h - px(4.0)).max(2)),
+        mix_rgb(tb_bg, preset.text_fg, 0.22),
+        clip,
+    );
+    fill_rect_clipped(
+        surf,
+        Rect::new(ind_x, tb_y + tb_h - px(2.0).max(1), ind_w, px(1.5).max(1)),
+        sw_accent,
+        clip,
+    );
+
+    // Bottom label row: theme name + 4 tiny color swatches
+    let sw_sz = px(5.0).max(4);
+    let sw_gap = px(2.0).max(1);
+    let swatches_w = 4 * sw_sz + 3 * sw_gap;
+    let footer_y = pr.bottom() + px(2.0);
+    let footer_h = (r.bottom() - footer_y - px(2.0)).max(10);
+    let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+    let (_, _, lh) = text.line_metrics(9.5, s, role);
+    let max_tw = (r.w - pad * 2 - swatches_w - px(4.0)).max(24);
+    let elided = text.elide_right(preset.name, max_tw, 9.5, s, role);
+    let ty = footer_y + (footer_h - lh) / 2;
+    let fg = if active { pal.heading } else { pal.text };
+    draw_text_clipped(surf, text, &elided, r.x + pad, ty, 9.5, s, role, fg, clip);
+
+    let sx0 = r.right() - pad - swatches_w;
+    let sy = footer_y + (footer_h - sw_sz) / 2;
+    for (idx, &col) in preset.preview_swatches.iter().enumerate() {
+        let sr = Rect::new(sx0 + (idx as i32) * (sw_sz + sw_gap), sy, sw_sz, sw_sz);
+        fill_rect_clipped(surf, sr, col, clip);
+    }
+}
+
+/// Draw a compact 1-click flagship theme chip with 3 swatch dots + label (used on Step 1 Quick Setup).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_theme_chip(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    preset: &ThemePreset,
+    active: bool,
+    hovered: bool,
+    pal: &Palette,
+    s: f32,
+    clip: Option<Rect>,
+) {
+    let px = |v: f32| (v * s).round() as i32;
+    let bw = if active { px(1.8).max(2) } else { px(1.0).max(1) };
+    let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s);
+    let (bg, fg, bcol, role) = if active {
+        (pal.tok.accent_soft, pal.heading, pal.accent, FontRole::UiBold)
+    } else if hovered {
+        (pal.tok.hover, pal.heading, pal.accent, FontRole::UiRegular)
+    } else {
+        (pal.pill_bg, pal.text, pal.tok.border_strong, FontRole::UiRegular)
+    };
+    if is_fully_inside(r, clip) {
+        fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bcol);
+    } else {
+        fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
+    }
+
+    // 3 miniature crisp swatch squares (surface, card, accent)
+    let sw = px(6.0).max(4);
+    let sg = px(2.0).max(1);
+    let sx0 = r.x + px(9.0);
+    let sy = r.y + (r.h - sw) / 2;
+    for (idx, col) in [preset.surface_bg, preset.card_bg, preset.preview_swatches[3]]
+        .iter()
+        .enumerate()
+    {
+        fill_rect_clipped(surf, Rect::new(sx0 + (idx as i32) * (sw + sg), sy, sw, sw), *col, clip);
+    }
+    let text_x = sx0 + 3 * sw + 2 * sg + px(6.0);
+    let max_tw = (r.right() - text_x - px(8.0)).max(12);
+    let elided = text.elide_right(preset.name, max_tw, 11.0, s, role);
+    let (_, _, lh) = text.line_metrics(11.0, s, role);
+    draw_text_clipped(
+        surf,
+        text,
+        &elided,
+        text_x,
+        r.y + (r.h - lh) / 2,
+        11.0,
+        s,
+        role,
+        fg,
+        clip,
+    );
+}
+
+/// Measure width needed for a compact 1-click flagship theme chip.
+pub fn measure_theme_chip_width(text: &mut TextEngine, name: &str, s: f32) -> i32 {
+    let px = |v: f32| (v * s).round() as i32;
+    let sw = px(6.0).max(4);
+    let sg = px(2.0).max(1);
+    let tw = text.measure_width(name, 11.0, s, FontRole::UiBold);
+    px(9.0) + 3 * sw + 2 * sg + px(6.0) + tw + px(10.0)
+}
+
+#[inline]
+fn fill_scanline(row: &mut [u8], rgb: Rgb) {
+    let px = [rgb.2, rgb.1, rgb.0, 255];
+    for chunk in row.as_chunks_mut::<4>().0 {
+        *chunk = px;
+    }
+}
+
+/// Fast atmospheric backdrop renderer for live 4K scene previews and solid Cozy Warm presets.
+pub fn draw_showcase_backdrop(
+    surf: &mut ShmSurface,
+    scene_and_color: Option<(&str, &str)>,
+    solid_rgb: Option<Rgb>,
+    accent: Rgb,
+    scrim: (u8, u8, u8, u8),
+) {
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+
+    let (top, bottom, glow_a, glow_b) = match scene_and_color {
+        Some(("aurora-silk", color)) => {
+            let glow = if color == "borealis" {
+                (0x14, 0xf1, 0x95)
+            } else {
+                accent
+            };
+            ((0x05, 0x10, 0x1c), (0x08, 0x0b, 0x16), glow, (0x00, 0xb8, 0xd4))
+        }
+        Some(("twilight-comets", _)) => {
+            ((0x08, 0x0d, 0x22), (0x17, 0x12, 0x2b), (0x38, 0xb6, 0xff), (0xf5, 0x9e, 0x0b))
+        }
+        Some(("midnight-rain", _)) => {
+            ((0x06, 0x09, 0x14), (0x0c, 0x10, 0x22), (0x00, 0xd4, 0xff), (0xe1, 0x1d, 0x84))
+        }
+        Some(("sakura-night", _)) => {
+            ((0x13, 0x0c, 0x1d), (0x24, 0x13, 0x29), (0xf4, 0x72, 0xb6), (0xfb, 0xcf, 0xe8))
+        }
+        Some((_, _)) => ((0x09, 0x0e, 0x18), (0x0e, 0x14, 0x24), accent, (0x38, 0xb6, 0xff)),
+        None => {
+            let base = solid_rgb.unwrap_or((scrim.0, scrim.1, scrim.2));
+            let top = mix_rgb(base, (255, 255, 255), 0.04);
+            let bot = mix_rgb(base, (0, 0, 0), 0.05);
+            surf.clear(base);
+            let buf = surf.pixels_mut();
+            for y in 0..sh {
+                let t = y as f32 / (sh.max(1) as f32);
+                let row_rgb = mix_rgb(top, bot, t);
+                let row_off = (y as usize) * (sw as usize) * 4;
+                fill_scanline(&mut buf[row_off..row_off + (sw as usize) * 4], row_rgb);
+            }
+            return;
+        }
+    };
+
+    // Vertical dusk/night sky gradient with gentle scrim tint
+    let buf = surf.pixels_mut();
+    let scrim_a = (scrim.3 as f32 / 255.0) * 0.45;
+    let scrim_rgb = (scrim.0, scrim.1, scrim.2);
+    for y in 0..sh {
+        let t = y as f32 / (sh.max(1) as f32);
+        let sky = mix_rgb(top, bottom, t);
+        // Add horizontal auroral/ambient wave sheen in upper half
+        let band = ((1.0 - (t * 2.2 - 0.55).abs()).max(0.0)).powf(2.0) * 0.24;
+        let lit = mix_rgb(sky, glow_a, band);
+        let final_rgb = mix_rgb(lit, scrim_rgb, scrim_a);
+        let row_off = (y as usize) * (sw as usize) * 4;
+        fill_scanline(&mut buf[row_off..row_off + (sw as usize) * 4], final_rgb);
+    }
+
+    // Soft glowing highlights behind card edges
+    let c1 = (sw as f32 * 0.16, sh as f32 * 0.24);
+    let c2 = (sw as f32 * 0.84, sh as f32 * 0.72);
+    let r1 = (sw.min(sh) as f32 * 0.28).max(40.0);
+    for (center, col) in [(c1, glow_a), (c2, glow_b)] {
+        let x0 = ((center.0 - r1) as i32).max(0);
+        let x1 = ((center.0 + r1) as i32).min(sw);
+        let y0 = ((center.1 - r1) as i32).max(0);
+        let y1 = ((center.1 + r1) as i32).min(sh);
+        for py in y0..y1 {
+            let dy = py as f32 - center.1;
+            for px_i in x0..x1 {
+                let dx = px_i as f32 - center.0;
+                let d = (dx * dx + dy * dy).sqrt() / r1;
+                if d < 1.0 {
+                    let a = ((1.0 - d) * (1.0 - d) * 42.0).round() as u8;
+                    blend_pixel(buf, sw, sh, px_i, py, col, a);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfua_common_rs::themes_gallery::find_theme;
+
+    #[test]
+    fn cozy_warm_and_pastel_presets_override_light_surfaces() {
+        let warm = find_theme("warm-cream").unwrap();
+        let pal_warm = Palette::for_preset(warm, None);
+        assert!(pal_warm.tok.is_light);
+        assert_eq!(pal_warm.stage, (0xfa, 0xf5, 0xeb), "Warm Cream canvas");
+        assert_eq!(pal_warm.card, (0xff, 0xfd, 0xf8), "Warm Cream card");
+        assert_eq!(pal_warm.text, (0x2c, 0x24, 0x1e), "Warm Cream ink");
+        assert_ne!(pal_warm.stage, (0xf5, 0xf6, 0xf9), "must not stay generic light");
+
+        let sakura = find_theme("sakura-pastel").unwrap();
+        let pal_sakura = Palette::for_preset(sakura, None);
+        assert!(pal_sakura.tok.is_light);
+        assert_eq!(pal_sakura.stage, (0xfd, 0xf5, 0xf7), "Sakura Pastel canvas");
+        assert_eq!(pal_sakura.card, (0xff, 0xff, 0xff), "Sakura Pastel card");
+
+        let midnight = find_theme("midnight-neon").unwrap();
+        let pal_mid = Palette::for_preset(midnight, None);
+        assert!(!pal_mid.tok.is_light);
+        assert_eq!(pal_mid.stage, (0x0a, 0x0b, 0x16));
+        assert_eq!(pal_mid.card, (0x13, 0x15, 0x28));
+
+        let stealth = find_theme("esports-stealth").unwrap();
+        let pal_st = Palette::for_preset(stealth, None);
+        assert_eq!(pal_st.tok.r_window, 0);
+        assert_eq!(pal_st.accent, (0xe5, 0x39, 0x35));
+    }
+
+    #[test]
+    fn preset_card_draws_strict_90deg_3x3_logo() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let preset = find_theme("warm-cream").unwrap();
+        let pal = Palette::for_preset(preset, None);
+        let mut surf = ShmSurface::new_offscreen(200, 100);
+        surf.clear(pal.card);
+        let r = Rect::new(10, 10, 160, 62);
+        draw_theme_preset_card(&mut surf, &mut text, r, preset, true, false, &pal, 1.0, None);
+        // Active card border must paint warm terracotta accent on the top edge
+        let pix = surf.pixels();
+        let o = (10usize * 200 + 80) * 4;
+        let (b, g, red) = (pix[o], pix[o + 1], pix[o + 2]);
+        assert!(red > 150 && g < 120 && b < 90, "expected terracotta border, got ({red},{g},{b})");
+
+        // Verify the strict 90° sharp 3x3 NFUA emblem inside the mini taskbar:
+        // pad=4, prev_h=38 -> pr=(14,14,152,38), tb_h=10, tb_y=42, sq=2, gap=1 -> lx=18, ly=43.
+        let rgb_at = |x: usize, y: usize| -> Rgb {
+            let idx = (y * 200 + x) * 4;
+            (pix[idx + 2], pix[idx + 1], pix[idx])
+        };
+        assert_eq!(rgb_at(18, 43), NFUA_LOGO_BLUE, "top-left corner pixel of 3x3 emblem must be strict 90deg blue");
+        assert_eq!(rgb_at(25, 43), NFUA_LOGO_BLUE, "top-right corner pixel of 3x3 emblem must be strict 90deg blue");
+        assert_eq!(rgb_at(18, 50), NFUA_LOGO_BLUE, "bottom-left corner pixel of 3x3 emblem must be strict 90deg blue");
+        assert_eq!(rgb_at(25, 50), NFUA_LOGO_BLUE, "bottom-right corner pixel of 3x3 emblem must be strict 90deg blue");
+        assert_eq!(rgb_at(21, 46), NFUA_LOGO_YELLOW, "center cell of 3x3 emblem must be NFUA yellow");
+    }
 }

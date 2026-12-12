@@ -1,6 +1,7 @@
 //! Window arrangement engine: Cascade, Show windows stacked, Show windows side by side,
 //! and Undo (`arrange.py` parity).
 
+use nfua_common_rs::i18n;
 use x11rb::protocol::xproto::Window;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,9 +14,9 @@ pub enum ArrangeKind {
 impl ArrangeKind {
     pub fn undo_label(self) -> &'static str {
         match self {
-            Self::Cascade => "Undo Cascade all windows",
-            Self::Stacked => "Undo Show all windows stacked",
-            Self::SideBySide => "Undo Show all windows side by side",
+            Self::Cascade => i18n::tr("Undo Cascade all windows"),
+            Self::Stacked => i18n::tr("Undo Show all windows stacked"),
+            Self::SideBySide => i18n::tr("Undo Show all windows side by side"),
         }
     }
 }

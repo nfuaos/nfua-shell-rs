@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Sharing1
+Exec=/usr/libexec/nfua/nfua-helperd --service sharing
+User=root
+SystemdService=nfua-helperd@sharing.service

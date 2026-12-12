@@ -14,6 +14,7 @@ mod packs;
 mod picture;
 mod presets;
 mod scene;
+mod start_logo;
 mod store;
 mod theme;
 mod ui;
@@ -37,10 +38,10 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
-use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
@@ -58,8 +59,12 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::canvas::{CanvasState, DragKind};
 use crate::catalog::Catalog;
-use crate::scene::{PropKind, Scene};
-use crate::theme::{hex_to_hsl, hsl_to_hex, resolve_light, Palette};
+use crate::scene::{tr_choice_value, PropKind, Scene};
+use crate::start_logo::{
+    PreviewOverlay, StartBrush, StartLogoAnim, StartLogoState, StartRuleWhen, RULE_EXAMPLES,
+    QUICK_SWATCHES, START_LOGO_PRESETS,
+};
+use crate::theme::{hex, hex_to_hsl, hsl_to_hex, resolve_light, rgb_to_hex, Palette};
 use crate::ui::{
     theme_card_preset, ActiveField, HitTarget, PageId, Rect, StudioView, DEFAULT_H_LOG,
     DEFAULT_W_LOG, MIN_H_LOG, MIN_W_LOG, VISUAL_THEMES,
@@ -228,7 +233,7 @@ fn help_text() -> &'static str {
 (change, reset, icon packs), presets of the whole look (apply, roll back, export / import with their
 icons), and the live desktop editor.
 
-    nfua-studio [--slot ID] [--page icons|presets|desktop] [--dev] [--standalone]
+    nfua-studio [--slot ID] [--page start-logo|presets|desktop|icons] [--dev] [--standalone]
     nfua-studio --list --json [--filter all|unassigned|fallback|user|thirdparty] [--app APP]
     nfua-studio --check FILE --slot ID [--tint yes|no]
     nfua-studio --guide FILE
@@ -1023,8 +1028,8 @@ fn run_gui(
         Ok(w) => w,
         Err(e) => return fail(&format!("window create failed: {e}"), 1),
     };
-    let _ = window_geom::set_window_title(&conn, win.window, DISPLAY_NAME);
-    let _ = window_geom::set_wm_class(&conn, win.window, APP, "NfuaStudio");
+    window_geom::set_window_title(&conn, win.window, i18n::tr(DISPLAY_NAME));
+    window_geom::set_wm_class(&conn, win.window, APP, "NfuaStudio");
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -1056,7 +1061,7 @@ fn run_gui(
 
     let _ = conn.map_window(win.window);
     let _ = surf.present(&conn, win.window, win.gc, win.depth);
-    let _ = window_geom::raise_and_activate(&conn, win.root, win.window);
+    window_geom::raise_and_activate(&conn, win.root, win.window);
     let _ = conn.flush();
 
     // IPC Unix socket server
@@ -1088,7 +1093,7 @@ fn run_gui(
     );
     if view.page == PageId::Desktop {
         view.live_loading = true;
-        view.live_status = "Reading the desktop ...".into();
+        view.live_status = i18n::tr("Reading the desktop ...").into();
         spawn_job(
             &tx,
             wake.as_ref().map(WakePipe::waker),
@@ -1102,12 +1107,17 @@ fn run_gui(
     let mut running = true;
     let mut live_sync_due: Option<Instant> = None;
     let mut last_theme_poll = Instant::now();
-    // inotify on theme.json / fonts.json: zero idle wakeups; the 600 ms stat poll is only the
-    // fallback when inotify is unavailable.
-    let mut theme_watch =
-        FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok();
+    // inotify on theme.json / fonts.json / locale.json: zero idle wakeups; the 600 ms stat poll
+    // is only the fallback when inotify is unavailable.
+    let mut theme_watch = FileWatcher::new(&[
+        shell_theme::theme_file(),
+        shell_theme::fonts_file(),
+        i18n::locale_file(),
+    ])
+    .ok();
     let mut theme_check_now = false;
     let mut last_theme_sig: Option<FileSig> = config::signature(&shell_theme::theme_file());
+    let mut last_locale_sig: Option<FileSig> = config::signature(&i18n::locale_file());
     let mut last_tile_click: Option<(String, Instant)> = None;
 
     let xfd = conn.stream().as_raw_fd();
@@ -1125,7 +1135,7 @@ fn run_gui(
                     dirty = true;
                 }
                 WorkerReply::IconLookRead(Err(e)) => {
-                    view.presets_status = format!("Could not read the icon look: {e}");
+                    view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                     dirty = true;
                 }
                 WorkerReply::PresetCompared(snap) => {
@@ -1141,10 +1151,14 @@ fn run_gui(
                         .map(|o| {
                             let mut ks: Vec<&str> = o.keys().map(String::as_str).collect();
                             ks.sort();
-                            format!(" Not readable: {}.", ks.join(", "))
+                            format!(" ({})", ks.join(", "))
                         })
                         .unwrap_or_default();
-                    view.presets_status = format!("Compared with the look now.{bad_s}");
+                    view.presets_status = if i18n::current_locale() == "en" {
+                        format!("Compared with the look now.{bad_s}")
+                    } else {
+                        format!("{} — {}{bad_s}", i18n::tr("Compare"), i18n::tr("Done"))
+                    };
                     dirty = true;
                 }
                 WorkerReply::PresetApplied(res) => {
@@ -1152,20 +1166,25 @@ fn run_gui(
                     match res {
                         Ok(r) => {
                             let mut lines = Vec::new();
+                            let done_word = i18n::tr("Done");
                             for (pid, outcome) in &r.parts {
-                                let t = presets::part_title(pid);
+                                let t = presets::tr_part_title(pid);
                                 if let Some(err) = &outcome.error {
                                     lines.push(format!("{t}: {err}"));
                                 } else if !outcome.refused.is_empty() {
-                                    lines.push(format!("{t}: {} set, some refused", outcome.done.len()));
+                                    lines.push(format!("{t}: {} {}", outcome.done.len(), done_word));
                                 } else {
-                                    lines.push(format!("{t}: done"));
+                                    lines.push(format!("{t}: {done_word}"));
                                 }
                             }
                             if let Some(ln) = apply::summary(r.launchers.as_ref()) {
                                 lines.push(ln);
                             }
-                            let head = if r.ok() { "Applied." } else { "Applied, with notes:" };
+                            let head = if r.ok() {
+                                i18n::tr("Done")
+                            } else {
+                                i18n::tr("Applied, with notes:")
+                            };
                             view.presets_status = format!("{head} {}", lines.join("  "));
                             view.choices = userlayer::user_choices();
                             reload_studio_theme(
@@ -1185,7 +1204,7 @@ fn run_gui(
                             );
                         }
                         Err(e) => {
-                            view.presets_status = format!("Not applied: {e}");
+                            view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                         }
                     }
                     dirty = true;
@@ -1195,9 +1214,9 @@ fn run_gui(
                     match res {
                         Ok(Some(r)) => {
                             view.presets_status = if r.ok() {
-                                "Rolled back: the look before the last apply is in place again.".into()
+                                i18n::tr("Rolled back: the look before the last apply is in place again.").into()
                             } else {
-                                "Rolled back, with notes.".into()
+                                i18n::tr("Rolled back, with notes.").into()
                             };
                             view.active_theme_card = None;
                             reload_studio_theme(
@@ -1218,10 +1237,10 @@ fn run_gui(
                             );
                         }
                         Ok(None) => {
-                            view.presets_status = "Nothing to roll back.".into();
+                            view.presets_status = i18n::tr("Nothing to roll back.").into();
                         }
                         Err(e) => {
-                            view.presets_status = format!("Not rolled back: {e}");
+                            view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                         }
                     }
                     dirty = true;
@@ -1230,11 +1249,11 @@ fn run_gui(
                     view.presets_busy = false;
                     match res {
                         Ok(name) => {
-                            view.presets_status = format!("Saved \"{name}\".");
+                            view.presets_status = format!("{}: \"{name}\".", i18n::tr("Saved"));
                             view.reload_presets(Some(&name));
                         }
                         Err(e) => {
-                            view.presets_status = format!("Not saved: {e}");
+                            view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                         }
                     }
                     dirty = true;
@@ -1248,14 +1267,14 @@ fn run_gui(
                         .filter_map(|(p, r)| {
                             r.as_ref()
                                 .err()
-                                .map(|why| format!("{} ({why})", presets::part_title(p)))
+                                .map(|why| format!("{} ({why})", presets::tr_part_title(p)))
                         })
                         .collect();
                     view.scene = sc;
                     view.live_status = if missing.is_empty() {
-                        "Read.".into()
+                        i18n::tr("Ready").into()
                     } else {
-                        format!("Read. Shown with defaults, not changeable: {}.", missing.join(", "))
+                        format!("{}: {}", i18n::tr("Ready"), missing.join(", "))
                     };
                     dirty = true;
                 }
@@ -1266,14 +1285,14 @@ fn run_gui(
                             view.scene = sc;
                             if let Some(r) = opt_r {
                                 view.live_status = if r.ok() {
-                                    "On the desktop.".into()
+                                    i18n::tr("On the desktop.").into()
                                 } else {
-                                    "On the desktop (some settings not taken).".into()
+                                    i18n::tr("On the desktop (some settings not taken).").into()
                                 };
                             }
                         }
                         Err(e) => {
-                            view.live_status = format!("Not written: {e}");
+                            view.live_status = format!("{}: {e}", i18n::tr("Failed"));
                         }
                     }
                     dirty = true;
@@ -1285,13 +1304,13 @@ fn run_gui(
                             view.scene = sc;
                             view.live_loaded = true;
                             view.live_status = if opt_r.as_ref().map(|r| r.ok()).unwrap_or(true) {
-                                "Rolled back: the desktop is as it was before editing.".into()
+                                i18n::tr("Rolled back: the desktop is as it was before editing.").into()
                             } else {
-                                "Roll back completed with notes.".into()
+                                i18n::tr("Roll back completed with notes.").into()
                             };
                         }
                         Err(e) => {
-                            view.live_status = format!("Not rolled back: {e}");
+                            view.live_status = format!("{}: {e}", i18n::tr("Failed"));
                         }
                     }
                     dirty = true;
@@ -1310,7 +1329,7 @@ fn run_gui(
                     && view.scene.pending_count() > 0
                 {
                     view.live_syncing = true;
-                    view.live_status = "Writing to the desktop ...".into();
+                    view.live_status = i18n::tr("Writing to the desktop ...").into();
                     let mut sc_clone = view.scene.clone();
                     spawn_job(
                         &tx,
@@ -1328,12 +1347,29 @@ fn run_gui(
             }
         }
 
-        // 3. Shell theme/font smoothing check (inotify-driven; 600 ms poll only as fallback)
+        // 3. Shell theme/font/locale check (inotify-driven; 600 ms poll only as fallback)
         let theme_poll_due = theme_watch.is_none()
             && last_theme_poll.elapsed() >= Duration::from_millis(THEME_FALLBACK_POLL_MS);
         if theme_check_now || theme_poll_due {
             theme_check_now = false;
             last_theme_poll = Instant::now();
+            let cur_loc_sig = config::signature(&i18n::locale_file());
+            if cur_loc_sig != last_locale_sig {
+                last_locale_sig = cur_loc_sig;
+                i18n::reload_active_locale();
+                window_geom::set_window_title(&conn, win.window, i18n::tr(DISPLAY_NAME));
+                reload_studio_theme(
+                    &mut view,
+                    &mut theme_cache,
+                    &mut last_theme_sig,
+                    &mut light,
+                    &mut accent_hex,
+                    &mut pal,
+                    &mut text,
+                );
+                icons.clear();
+                dirty = true;
+            }
             let cur_sig = config::signature(&shell_theme::theme_file());
             if theme_cache.refresh() || cur_sig != last_theme_sig {
                 reload_studio_theme(
@@ -1397,7 +1433,7 @@ fn run_gui(
                     if !sid.is_empty() && view.select_slot(sid) {
                         view.page = PageId::Icons;
                     }
-                    let _ = window_geom::raise_and_activate(&conn, win.root, win.window);
+                    window_geom::raise_and_activate(&conn, win.root, win.window);
                     dirty = true;
                     Some("OK".to_string())
                 } else if let Some(pg_s) = trimmed.strip_prefix("PAGE\t") {
@@ -1405,14 +1441,14 @@ fn run_gui(
                         view.page = pg;
                         if pg == PageId::Desktop && !view.live_loaded && !view.live_loading {
                             view.live_loading = true;
-                            view.live_status = "Reading the desktop ...".into();
+                            view.live_status = i18n::tr("Reading the desktop ...").into();
                             spawn_job(
                                 &tx,
                                 wake.as_ref().map(WakePipe::waker),
                                 Box::new(|| WorkerReply::LiveLoaded(Scene::load())),
                             );
                         }
-                        let _ = window_geom::raise_and_activate(&conn, win.root, win.window);
+                        window_geom::raise_and_activate(&conn, win.root, win.window);
                         dirty = true;
                         Some("OK".to_string())
                     } else {
@@ -1492,6 +1528,33 @@ fn run_gui(
                                     if view.scroll_by(name, delta) {
                                         dirty = true;
                                     }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if b.detail == 3 {
+                        if let Some(hb) = view.hit_test(mx, my).cloned() {
+                            if hb.enabled {
+                                if let HitTarget::StartLogoCellPaint(idx) = hb.target {
+                                    view.start_logo.dim_or_off_cell(idx);
+                                    view.start_logo.status = if i18n::current_locale() == "en" {
+                                        if view.start_logo.squares[idx]
+                                            == crate::start_logo::StartSquareSpec::Off
+                                        {
+                                            format!("Erased square {}.", idx + 1)
+                                        } else {
+                                            format!("Restored square {}.", idx + 1)
+                                        }
+                                    } else if view.start_logo.squares[idx]
+                                        == crate::start_logo::StartSquareSpec::Off
+                                    {
+                                        format!("{} #{}", i18n::tr("Off"), idx + 1)
+                                    } else {
+                                        format!("{} #{}", i18n::tr("Restore"), idx + 1)
+                                    };
+                                    dirty = true;
                                 }
                             }
                         }
@@ -1589,7 +1652,7 @@ fn run_gui(
                             view.page = pid;
                             if pid == PageId::Desktop && !view.live_loaded && !view.live_loading {
                                 view.live_loading = true;
-                                view.live_status = "Reading the desktop ...".into();
+                                view.live_status = i18n::tr("Reading the desktop ...").into();
                                 spawn_job(
                                     &tx,
                                     wake.as_ref().map(WakePipe::waker),
@@ -1601,6 +1664,7 @@ fn run_gui(
                         HitTarget::DismissToast => {
                             view.presets_status.clear();
                             view.live_status.clear();
+                            view.start_logo.status.clear();
                             view.status_msg.clear();
                             dirty = true;
                         }
@@ -1616,12 +1680,17 @@ fn run_gui(
                                         &mut pal,
                                         &mut text,
                                     );
+                                    let st_lbl = if style.is_modern() {
+                                        i18n::tr("Modern")
+                                    } else {
+                                        i18n::tr("Classic")
+                                    };
                                     view.presets_status = format!(
-                                        "Shell style switched to {}.",
-                                        if style.is_modern() { "Modern" } else { "Classic" }
+                                        "{} {st_lbl}",
+                                        i18n::tr("Shell Style:")
                                     );
                                 }
-                                Err(e) => view.presets_status = format!("Not saved: {e}"),
+                                Err(e) => view.presets_status = format!("{}: {e}", i18n::tr("Failed")),
                             }
                             dirty = true;
                         }
@@ -1638,12 +1707,13 @@ fn run_gui(
                                         &mut text,
                                     );
                                     view.presets_status = format!(
-                                        "Applied {} ({}) Modern palette.",
-                                        pid.display_name(),
+                                        "{}: {} ({})",
+                                        i18n::tr("Apply"),
+                                        i18n::tr_dyn(pid.display_name()),
                                         modern_palette::palette_code(pid)
                                     );
                                 }
-                                Err(e) => view.presets_status = format!("Not saved: {e}"),
+                                Err(e) => view.presets_status = format!("{}: {e}", i18n::tr("Failed")),
                             }
                             dirty = true;
                         }
@@ -1668,11 +1738,12 @@ fn run_gui(
                                         &mut text,
                                     );
                                     view.presets_status = format!(
-                                        "Reset custom colors to {} defaults.",
-                                        view.live_modern_palette.display_name()
+                                        "{}: {}",
+                                        i18n::tr("Reset Palette Colors"),
+                                        i18n::tr_dyn(view.live_modern_palette.display_name())
                                     );
                                 }
-                                Err(e) => view.presets_status = format!("Not reset: {e}"),
+                                Err(e) => view.presets_status = format!("{}: {e}", i18n::tr("Failed")),
                             }
                             dirty = true;
                         }
@@ -1701,11 +1772,11 @@ fn run_gui(
                                         &mut text,
                                     );
                                     let lbl = modern_palette::slot_spec(&slot_key)
-                                        .map(|s| s.label)
+                                        .map(|s| s.display_label())
                                         .unwrap_or(&slot_key);
-                                    view.presets_status = format!("Reset {lbl} to palette default.");
+                                    view.presets_status = format!("{}: {lbl}", i18n::tr("Reset slot"));
                                 }
-                                Err(e) => view.presets_status = format!("Not reset: {e}"),
+                                Err(e) => view.presets_status = format!("{}: {e}", i18n::tr("Failed")),
                             }
                             dirty = true;
                         }
@@ -1734,6 +1805,12 @@ fn run_gui(
                                 view.selected_theme_card = Some(idx);
                                 let card = &VISUAL_THEMES[idx];
                                 let pre = theme_card_preset(card);
+                                let card_name = i18n::tr_dyn(card.title);
+                                let heading = if i18n::current_locale() == "en" {
+                                    format!("Apply \"{}\"?", card.title)
+                                } else {
+                                    format!("{} \"{card_name}\"?", i18n::tr("Apply"))
+                                };
                                 let mut repaint = || {
                                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
                                 };
@@ -1745,11 +1822,11 @@ fn run_gui(
                                     scale,
                                     light,
                                     &ConfirmOpts {
-                                        title: "Apply theme",
-                                        heading: &format!("Apply \"{}\"?", card.title),
-                                        body: "A backup is saved first so Roll back can restore your previous look.",
-                                        confirm_label: "Apply",
-                                        cancel_label: "Cancel",
+                                        title: i18n::tr("Apply theme"),
+                                        heading: &heading,
+                                        body: i18n::tr("A backup is saved first so Roll back can restore your previous look."),
+                                        confirm_label: i18n::tr("Apply"),
+                                        cancel_label: i18n::tr("Cancel"),
                                         danger: false,
                                     },
                                     &mut repaint,
@@ -1757,7 +1834,7 @@ fn run_gui(
                                 if ok {
                                     view.active_theme_card = Some(idx);
                                     view.presets_busy = true;
-                                    view.presets_status = format!("Applying \"{}\" ...", card.title);
+                                    view.presets_status = format!("{} \"{card_name}\" ...", i18n::tr("Apply"));
                                     spawn_job(
                                         &tx,
                                         wake.as_ref().map(WakePipe::waker),
@@ -1806,7 +1883,7 @@ fn run_gui(
                                     .unwrap_or_default();
                                 view.presets_busy = true;
                                 view.show_preset_details = true;
-                                view.presets_status = "Reading the look now ...".into();
+                                view.presets_status = i18n::tr("Reading the look now ...").into();
                                 spawn_job(
                                     &tx,
                                     wake.as_ref().map(WakePipe::waker),
@@ -1825,10 +1902,27 @@ fn run_gui(
                                 let pnames: Vec<String> = data
                                     .get("parts")
                                     .and_then(Value::as_object)
-                                    .map(|o| o.keys().map(|k| presets::part_title(k)).collect())
+                                    .map(|o| o.keys().map(|k| presets::tr_part_title(k).to_string()).collect())
                                     .unwrap_or_default();
                                 let mut repaint = || {
                                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
+                                };
+                                let heading = if i18n::current_locale() == "en" {
+                                    format!("Apply \"{pname}\"?")
+                                } else {
+                                    format!("{} \"{pname}\"?", i18n::tr("Apply"))
+                                };
+                                let body = if i18n::current_locale() == "en" {
+                                    format!(
+                                        "It sets: {}. A backup is kept first so Roll back puts everything back.",
+                                        pnames.join(", ")
+                                    )
+                                } else {
+                                    format!(
+                                        "{}\n\n{}",
+                                        pnames.join(", "),
+                                        i18n::tr("A backup is saved first so Roll back can restore your previous look.")
+                                    )
                                 };
                                 let ok = dialogs::show_confirm_dialog(
                                     &conn,
@@ -1838,14 +1932,11 @@ fn run_gui(
                                     scale,
                                     light,
                                     &ConfirmOpts {
-                                        title: "Apply preset",
-                                        heading: &format!("Apply \"{pname}\"?"),
-                                        body: &format!(
-                                            "It sets: {}. A backup is kept first so Roll back puts everything back.",
-                                            pnames.join(", ")
-                                        ),
-                                        confirm_label: "Apply",
-                                        cancel_label: "Cancel",
+                                        title: i18n::tr("Apply preset"),
+                                        heading: &heading,
+                                        body: &body,
+                                        confirm_label: i18n::tr("Apply"),
+                                        cancel_label: i18n::tr("Cancel"),
                                         danger: false,
                                     },
                                     &mut repaint,
@@ -1855,7 +1946,7 @@ fn run_gui(
                                         view.active_theme_card = Some(cidx);
                                     }
                                     view.presets_busy = true;
-                                    view.presets_status = format!("Applying \"{pname}\" ...");
+                                    view.presets_status = format!("{} \"{pname}\" ...", i18n::tr("Apply"));
                                     spawn_job(
                                         &tx,
                                         wake.as_ref().map(WakePipe::waker),
@@ -1872,7 +1963,7 @@ fn run_gui(
                         }
                         HitTarget::PresetRollback => {
                             view.presets_busy = true;
-                            view.presets_status = "Rolling back ...".into();
+                            view.presets_status = i18n::tr("Rolling back ...").into();
                             spawn_job(
                                 &tx,
                                 wake.as_ref().map(WakePipe::waker),
@@ -1896,13 +1987,13 @@ fn run_gui(
                                 &mut clip,
                                 &pal,
                                 scale,
-                                "New preset",
-                                "Name of the new preset (the look now):",
-                                "My look",
+                                i18n::tr("New preset"),
+                                i18n::tr("Name of the new preset (the look now):"),
+                                i18n::tr("My look"),
                                 &mut repaint,
                             ) {
                                 view.presets_busy = true;
-                                view.presets_status = "Reading the look now ...".into();
+                                view.presets_status = i18n::tr("Reading the look now ...").into();
                                 spawn_job(
                                     &tx,
                                     wake.as_ref().map(WakePipe::waker),
@@ -1930,7 +2021,8 @@ fn run_gui(
                                     o.insert("name".into(), json!(new_n));
                                     match presets::store_preset(&d, None) {
                                         Ok(_) => {
-                                            view.presets_status = format!("Duplicated as \"{new_n}\".");
+                                            view.presets_status =
+                                                format!("{}: \"{new_n}\".", i18n::tr("Duplicate"));
                                             view.reload_presets(Some(&new_n));
                                         }
                                         Err(e) => view.presets_status = e.to_string(),
@@ -1954,8 +2046,8 @@ fn run_gui(
                                         &mut clip,
                                         &pal,
                                         scale,
-                                        "Rename preset",
-                                        "New name:",
+                                        i18n::tr("Rename preset"),
+                                        i18n::tr("New name:"),
                                         old_n,
                                         &mut repaint,
                                     ) {
@@ -1966,10 +2058,11 @@ fn run_gui(
                                         match presets::store_preset(&d, Some(&path)) {
                                             Ok(_) => {
                                                 view.reload_presets(Some(&new_n));
-                                                view.presets_status = format!("Renamed to \"{new_n}\".");
+                                                view.presets_status =
+                                                    format!("{}: \"{new_n}\".", i18n::tr("Rename"));
                                             }
                                             Err(e) => {
-                                                view.presets_status = format!("Not renamed: {e}");
+                                                view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                                                 view.reload_presets(None);
                                             }
                                         }
@@ -1985,6 +2078,11 @@ fn run_gui(
                                     let mut repaint = || {
                                         let _ = surf.present(&conn, win.window, win.gc, win.depth);
                                     };
+                                    let heading = if i18n::current_locale() == "en" {
+                                        format!("Delete \"{pname}\"?")
+                                    } else {
+                                        format!("{} \"{pname}\"?", i18n::tr("Delete"))
+                                    };
                                     let ok = dialogs::show_confirm_dialog(
                                         &conn,
                                         screen_num,
@@ -1993,11 +2091,11 @@ fn run_gui(
                                         scale,
                                         light,
                                         &ConfirmOpts {
-                                            title: "Delete preset",
-                                            heading: &format!("Delete \"{pname}\"?"),
-                                            body: "This removes the preset from your saved presets list.",
-                                            confirm_label: "Delete",
-                                            cancel_label: "Cancel",
+                                            title: i18n::tr("Delete preset"),
+                                            heading: &heading,
+                                            body: i18n::tr("This removes the preset from your saved presets list."),
+                                            confirm_label: i18n::tr("Delete"),
+                                            cancel_label: i18n::tr("Cancel"),
                                             danger: true,
                                         },
                                         &mut repaint,
@@ -2006,10 +2104,11 @@ fn run_gui(
                                         match presets::delete_preset(&path) {
                                             Ok(()) => {
                                                 view.reload_presets(None);
-                                                view.presets_status = format!("Deleted \"{pname}\".");
+                                                view.presets_status =
+                                                    format!("{}: \"{pname}\".", i18n::tr("Delete"));
                                             }
                                             Err(e) => {
-                                                view.presets_status = format!("Not deleted: {e}");
+                                                view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                                                 view.reload_presets(None);
                                             }
                                         }
@@ -2025,7 +2124,8 @@ fn run_gui(
                                 let mut repaint = || {
                                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
                                 };
-                                let dest = modal::system_file_picker("save", "Export preset", Some(&def))
+                                let exp_title = i18n::tr("Export preset");
+                                let dest = modal::system_file_picker("save", exp_title, Some(&def))
                                     .or_else(|| {
                                         modal::ask_text(
                                             &conn,
@@ -2035,16 +2135,22 @@ fn run_gui(
                                             &mut clip,
                                             &pal,
                                             scale,
-                                            "Export preset",
-                                            "Save .nfua-theme path:",
+                                            exp_title,
+                                            i18n::tr("Save .nfua-theme path:"),
                                             &paths::home_dir().join(&def).to_string_lossy(),
                                             &mut repaint,
                                         )
                                     });
                                 if let Some(dp) = dest {
                                     match presets::save_file(&cur.data, Path::new(&dp)) {
-                                        Ok(_) => view.presets_status = format!("Exported to {dp}"),
-                                        Err(e) => view.presets_status = format!("Not exported: {e}"),
+                                        Ok(_) => {
+                                            view.presets_status =
+                                                format!("{}: {dp}", i18n::tr("Export"))
+                                        }
+                                        Err(e) => {
+                                            view.presets_status =
+                                                format!("{}: {e}", i18n::tr("Failed"))
+                                        }
                                     }
                                 }
                                 dirty = true;
@@ -2054,7 +2160,8 @@ fn run_gui(
                             let mut repaint = || {
                                 let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             };
-                            let src = modal::system_file_picker("open", "Import preset", None)
+                            let imp_title = i18n::tr("Import preset");
+                            let src = modal::system_file_picker("open", imp_title, None)
                                 .or_else(|| {
                                     modal::ask_text(
                                         &conn,
@@ -2064,8 +2171,8 @@ fn run_gui(
                                         &mut clip,
                                         &pal,
                                         scale,
-                                        "Import preset",
-                                        "Path to .nfua-theme or .json preset:",
+                                        imp_title,
+                                        i18n::tr("Path to .nfua-theme or .json preset:"),
                                         "",
                                         &mut repaint,
                                     )
@@ -2085,9 +2192,10 @@ fn run_gui(
                                         } else {
                                             format!(" ({})", notes.join("; "))
                                         };
-                                        view.presets_status = format!("Imported \"{nm}\".{extra}");
+                                        view.presets_status =
+                                            format!("{}: \"{nm}\".{extra}", i18n::tr("Saved"));
                                     }
-                                    Err(e) => view.presets_status = format!("Not imported: {e}"),
+                                    Err(e) => view.presets_status = format!("{}: {e}", i18n::tr("Failed")),
                                 }
                             }
                             dirty = true;
@@ -2107,8 +2215,8 @@ fn run_gui(
                                         &mut clip,
                                         &pal,
                                         scale,
-                                        "Edit preset parts (JSON)",
-                                        "Parts JSON object:",
+                                        i18n::tr("Edit preset parts (JSON)"),
+                                        i18n::tr("Parts JSON object:"),
                                         &parts_s,
                                         &mut repaint,
                                     ) {
@@ -2124,13 +2232,18 @@ fn run_gui(
                                                 match presets::store_preset(&d, Some(&path)) {
                                                     Ok(_) => {
                                                         view.reload_presets(None);
-                                                        view.presets_status = "Saved preset edits.".into();
+                                                        view.presets_status =
+                                                            i18n::tr("Saved preset edits.").into();
                                                     }
-                                                    Err(e) => view.presets_status = format!("Not saved: {e}"),
+                                                    Err(e) => {
+                                                        view.presets_status =
+                                                            format!("{}: {e}", i18n::tr("Failed"))
+                                                    }
                                                 }
                                             }
                                         } else {
-                                            view.presets_status = "Edit preset: invalid JSON.".into();
+                                            view.presets_status =
+                                                i18n::tr("Edit preset: invalid JSON.").into();
                                         }
                                     }
                                     dirty = true;
@@ -2147,7 +2260,8 @@ fn run_gui(
                                         let avail = fam.kind != "slots"
                                             || v.folder.is_none()
                                             || iconlook::variant_folder(&view.icon_families, &fam, &v.id).is_some();
-                                        let mut it = MenuItem::action(&v.id, &v.title).with_enabled(avail);
+                                        let mut it = MenuItem::action(&v.id, i18n::tr_dyn(&v.title))
+                                            .with_enabled(avail);
                                         if cur_v == Some(v.id.as_str()) {
                                             it = it.with_mark(MenuMark::Radio);
                                         }
@@ -2186,7 +2300,7 @@ fn run_gui(
                                 }
                             }
                             if vals.is_empty() {
-                                view.presets_status = "The icon look is already like this.".into();
+                                view.presets_status = i18n::tr("The icon look is already like this.").into();
                             } else {
                                 let pre = json!({
                                     "format": presets::FORMAT,
@@ -2195,7 +2309,7 @@ fn run_gui(
                                     "parts": {"iconlook": vals},
                                 });
                                 view.presets_busy = true;
-                                view.presets_status = "Applying the icon look ...".into();
+                                view.presets_status = i18n::tr("Applying the icon look ...").into();
                                 spawn_job(
                                     &tx,
                                     wake.as_ref().map(WakePipe::waker),
@@ -2221,9 +2335,9 @@ fn run_gui(
                                 &mut clip,
                                 &pal,
                                 scale,
-                                "Save icon look",
-                                "Name of the preset (this icon look):",
-                                "My icons",
+                                i18n::tr("Save icon look"),
+                                i18n::tr("Name of the preset (this icon look):"),
+                                i18n::tr("My icons"),
                                 &mut repaint,
                             ) {
                                 let mut look = Map::new();
@@ -2242,7 +2356,8 @@ fn run_gui(
                                 match presets::store_preset(&pre, None) {
                                     Ok(_) => {
                                         view.reload_presets(Some(&name));
-                                        view.presets_status = format!("Saved \"{name}\".");
+                                        view.presets_status =
+                                            format!("{}: \"{name}\".", i18n::tr("Saved"));
                                     }
                                     Err(e) => view.presets_status = e.to_string(),
                                 }
@@ -2353,7 +2468,7 @@ fn run_gui(
                         }
                         HitTarget::LiveApply => {
                             view.live_syncing = true;
-                            view.live_status = "Writing to the desktop ...".into();
+                            view.live_status = i18n::tr("Writing to the desktop ...").into();
                             let mut sc_clone = view.scene.clone();
                             spawn_job(
                                 &tx,
@@ -2370,7 +2485,7 @@ fn run_gui(
                         }
                         HitTarget::LiveRollback => {
                             view.live_syncing = true;
-                            view.live_status = "Rolling back ...".into();
+                            view.live_status = i18n::tr("Rolling back ...").into();
                             spawn_job(
                                 &tx,
                                 wake.as_ref().map(WakePipe::waker),
@@ -2395,26 +2510,26 @@ fn run_gui(
                                 &mut clip,
                                 &pal,
                                 scale,
-                                "Save as preset",
-                                "Name of the preset:",
-                                "My desktop",
+                                i18n::tr("Save as preset"),
+                                i18n::tr("Name of the preset:"),
+                                i18n::tr("My desktop"),
                                 &mut repaint,
                             ) {
                                 let pre = view.scene.to_preset(&name);
                                 match presets::store_preset(&pre, None) {
                                     Ok(_) => {
                                         view.live_status =
-                                            format!("Saved as the preset \"{name}\" (Presets page).");
+                                            format!("{}: \"{name}\".", i18n::tr("Saved"));
                                         view.reload_presets(Some(&name));
                                     }
-                                    Err(e) => view.live_status = format!("Not saved: {e}"),
+                                    Err(e) => view.live_status = format!("{}: {e}", i18n::tr("Failed")),
                                 }
                             }
                             dirty = true;
                         }
                         HitTarget::LiveReload => {
                             view.live_loading = true;
-                            view.live_status = "Reading the desktop ...".into();
+                            view.live_status = i18n::tr("Reading the desktop ...").into();
                             spawn_job(
                                 &tx,
                                 wake.as_ref().map(WakePipe::waker),
@@ -2430,7 +2545,7 @@ fn run_gui(
                                     let items: Vec<MenuItem> = choices
                                         .iter()
                                         .map(|&c| {
-                                            let mut it = MenuItem::action(c, c);
+                                            let mut it = MenuItem::action(c, tr_choice_value(c));
                                             if cur_v == c {
                                                 it = it.with_mark(MenuMark::Radio);
                                             }
@@ -2540,7 +2655,7 @@ fn run_gui(
                             view.canvas.eyedropper = true;
                             cursors.set(&conn, win.window, CursorKind::Crosshair);
                             view.live_status =
-                                "Click anywhere in the picture of the desktop to take its colour."
+                                i18n::tr("Click anywhere in the picture of the desktop to take its colour.")
                                     .into();
                             dirty = true;
                         }
@@ -2557,7 +2672,8 @@ fn run_gui(
                             let mut repaint = || {
                                 let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             };
-                            let picked = modal::system_file_picker("open", "Background picture", None)
+                            let bp_title = i18n::tr("Background picture");
+                            let picked = modal::system_file_picker("open", bp_title, None)
                                 .or_else(|| {
                                     modal::ask_text(
                                         &conn,
@@ -2567,8 +2683,8 @@ fn run_gui(
                                         &mut clip,
                                         &pal,
                                         scale,
-                                        "Background picture",
-                                        "Path to image file:",
+                                        bp_title,
+                                        i18n::tr("Path to image file:"),
                                         &view.scene.get_str(&part, &key, ""),
                                         &mut repaint,
                                     )
@@ -2619,10 +2735,13 @@ fn run_gui(
                             let choices: Vec<(&str, &str)> = if view.dev {
                                 catalog::FILTERS
                                     .iter()
-                                    .map(|&k| (k, catalog::filter_text(k)))
+                                    .map(|&k| (k, catalog::tr_filter_text(k)))
                                     .collect()
                             } else {
-                                vec![("all", "All icons"), ("user", "Custom icons")]
+                                vec![
+                                    ("all", i18n::tr("All icons")),
+                                    ("user", i18n::tr("Custom icons")),
+                                ]
                             };
                             let items: Vec<MenuItem> = choices
                                 .iter()
@@ -2715,7 +2834,8 @@ fn run_gui(
                             let mut repaint = || {
                                 let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             };
-                            let folder = modal::system_file_picker("folder", "Pick a folder of icons", None)
+                            let fld_title = i18n::tr("Pick a folder of icons");
+                            let folder = modal::system_file_picker("folder", fld_title, None)
                                 .or_else(|| {
                                     modal::ask_text(
                                         &conn,
@@ -2725,8 +2845,8 @@ fn run_gui(
                                         &mut clip,
                                         &pal,
                                         scale,
-                                        "Pick a folder of icons",
-                                        "Folder path:",
+                                        fld_title,
+                                        i18n::tr("Folder path:"),
                                         "",
                                         &mut repaint,
                                     )
@@ -2738,7 +2858,7 @@ fn run_gui(
                                         assign_icon_to_slot(&mut view, &mut icons, &sid, first);
                                     }
                                 } else {
-                                    view.status_msg = format!("No SVG or PNG icons found in {fld}.");
+                                    view.status_msg = format!("{}: {fld}", i18n::tr("No items match your filter."));
                                 }
                             }
                             dirty = true;
@@ -2754,23 +2874,218 @@ fn run_gui(
                                         icons.clear();
                                         let r = apply::after_change(&before, &view.choices, false);
                                         view.status_msg = apply::summary(r.as_ref())
-                                            .unwrap_or_else(|| format!("Reset {sid}."));
+                                            .unwrap_or_else(|| format!("{}: {sid}.", i18n::tr("Reset")));
                                     }
-                                    Err(e) => view.status_msg = format!("Not reset: {e}"),
+                                    Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
                                 }
                                 dirty = true;
                             }
                         }
                         HitTarget::IconRestart(aid) => {
                             match apply::restart_app(&aid) {
-                                Ok(_) => view.status_msg = format!("Restarting {aid} ..."),
-                                Err(e) => view.status_msg = format!("Restart failed: {e}"),
+                                Ok(_) => view.status_msg = format!("{} {aid} ...", i18n::tr("Restart")),
+                                Err(e) => view.status_msg = format!("{} {e}", i18n::tr("Restart failed.")),
                             }
+                            dirty = true;
+                        }
+                        // --- Start Button Designer page ---
+                        HitTarget::StartLogoCellPaint(idx) => {
+                            view.start_logo.status.clear();
+                            view.start_logo.paint_cell(idx);
+                            view.start_paint_drag = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoSwatch(sw_idx) => {
+                            if let Some(&(name, rgb)) = QUICK_SWATCHES.get(sw_idx) {
+                                view.start_logo.brush = StartBrush::Color(rgb);
+                                view.start_logo.custom_hex = rgb_to_hex(rgb);
+                                view.start_logo.status = format!("{}: {}", i18n::tr("Color"), i18n::tr_dyn(name));
+                                dirty = true;
+                            }
+                        }
+                        HitTarget::StartLogoBrushKind(kind) => {
+                            view.start_logo.brush = match kind {
+                                1 => StartBrush::Accent,
+                                2 => StartBrush::Ink,
+                                3 => StartBrush::Base,
+                                4 => StartBrush::Off,
+                                _ => StartBrush::Color(hex(&view.start_logo.custom_hex)),
+                            };
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoHexField => {
+                            view.field_buf = view.start_logo.custom_hex.clone();
+                            view.active_field = ActiveField::StartLogoHex;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoFillAll => {
+                            view.start_logo.fill_all();
+                            view.start_logo.status =
+                                format!("{} — {}", i18n::tr("Fill All"), view.start_logo.brush.describe());
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoMirror => {
+                            view.start_logo.mirror_horizontal();
+                            view.start_logo.status = i18n::tr("Mirrored logo horizontally.").into();
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoResetDefault => {
+                            view.start_logo.reset_to_default();
+                            view.start_logo.status = i18n::tr("Reset to NFUA Sky & Gold.").into();
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoCycleHoverColor => {
+                            let next = view.start_logo.cycle_hover_color();
+                            view.start_logo.status = format!("{}: {}.", i18n::tr("Glow Color"), next.label());
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoPreset(idx) => {
+                            if let Some(p) = START_LOGO_PRESETS.get(idx) {
+                                view.start_logo.apply_preset_index(idx);
+                                view.start_logo.status = format!(
+                                    "\"{}\" — {}",
+                                    i18n::tr_dyn(p.name),
+                                    i18n::tr("Apply to Taskbar")
+                                );
+                                dirty = true;
+                            }
+                        }
+                        HitTarget::StartLogoToggleHoverGlow => {
+                            view.start_logo.hover_glow = !view.start_logo.hover_glow;
+                            view.start_logo.pattern_glow_on = view.start_logo.hover_glow;
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoToggleEffects => {
+                            view.start_logo.logo_effects = !view.start_logo.logo_effects;
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoGlowStrengthSlider => {
+                            let frac = ((mx - hb.rect.x) as f32 / hb.rect.w.max(1) as f32).clamp(0.0, 1.0);
+                            view.start_logo.hover_glow_strength = (frac * 100.0).round() as u8;
+                            view.start_logo.dirty = true;
+                            view.start_glow_drag = Some(hb.rect);
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoAnimMode(mode) => {
+                            let same = view.start_logo.anim == mode;
+                            view.start_logo.anim = mode;
+                            view.start_logo.hover_glow_pulse = mode != StartLogoAnim::None;
+                            view.start_logo.preview_phase = match mode {
+                                StartLogoAnim::None => 0.65,
+                                StartLogoAnim::Pulse => {
+                                    if same && (view.start_logo.preview_phase - 0.25).abs() < 0.08 {
+                                        0.72
+                                    } else {
+                                        0.25
+                                    }
+                                }
+                                StartLogoAnim::Breathe => {
+                                    if same && (view.start_logo.preview_phase - 0.45).abs() < 0.08 {
+                                        0.92
+                                    } else {
+                                        0.45
+                                    }
+                                }
+                            };
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoPreviewMode(ov) => {
+                            let same = view.start_logo.preview_overlay == ov;
+                            view.start_logo.preview_overlay = ov;
+                            if ov == PreviewOverlay::Clock {
+                                view.start_logo.preview_phase = if same {
+                                    let next = view.start_logo.preview_phase + 0.125;
+                                    if next > 0.99 { 0.15 } else { next }
+                                } else {
+                                    0.65
+                                };
+                            }
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoPreviewStripStart => {
+                            view.start_logo.preview_overlay =
+                                if view.start_logo.preview_overlay == PreviewOverlay::Hover {
+                                    PreviewOverlay::Idle
+                                } else {
+                                    PreviewOverlay::Hover
+                                };
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoPreviewBarTheme(mode) => {
+                            view.start_logo.preview_bar_dark = match mode {
+                                1 => Some(true),
+                                0 => Some(false),
+                                _ => None,
+                            };
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoToggleAdvanced => {
+                            view.start_logo_advanced_open = !view.start_logo_advanced_open;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoToggleBindRule => {
+                            view.start_logo.bind_rule_enabled = !view.start_logo.bind_rule_enabled;
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoRuleMatchBy(by) => {
+                            view.start_logo.rule_by = by;
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoRuleWhenToggle => {
+                            view.start_logo.rule_when = match view.start_logo.rule_when {
+                                StartRuleWhen::Running => StartRuleWhen::Front,
+                                StartRuleWhen::Front => StartRuleWhen::Running,
+                            };
+                            view.start_logo.dirty = true;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoRuleValueField => {
+                            view.field_buf = view.start_logo.rule_value.clone();
+                            view.active_field = ActiveField::StartLogoRuleValue;
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoQuickRule(idx) => {
+                            if let Some(ex) = RULE_EXAMPLES.get(idx) {
+                                view.start_logo.apply_preset_index(ex.preset_idx);
+                                view.start_logo.rule_by = ex.by;
+                                view.start_logo.rule_value = ex.value.into();
+                                view.start_logo.rule_when = StartRuleWhen::Running;
+                                view.start_logo.bind_rule_enabled = true;
+                                view.start_logo.dirty = true;
+                                let pname = START_LOGO_PRESETS
+                                    .get(ex.preset_idx)
+                                    .map(|p| i18n::tr_dyn(p.name))
+                                    .unwrap_or_else(|| i18n::tr("Custom").into());
+                                view.start_logo.status = format!(
+                                    "{}: {pname} ({})",
+                                    i18n::tr("Example"),
+                                    ex.value
+                                );
+                                dirty = true;
+                            }
+                        }
+                        HitTarget::StartLogoApply => {
+                            match view.start_logo.apply_to_taskbar() {
+                                Ok(_) => view.start_logo.status = i18n::tr("Start button applied to taskbar.").into(),
+                                Err(e) => view.start_logo.status = format!("{}: {e}", i18n::tr("Failed")),
+                            }
+                            dirty = true;
+                        }
+                        HitTarget::StartLogoReload => {
+                            view.start_logo = StartLogoState::load();
+                            view.start_logo.status = i18n::tr("Reverted to saved taskbar logo.").into();
                             dirty = true;
                         }
                     }
                 }
                 Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                    view.start_glow_drag = None;
+                    view.start_paint_drag = false;
                     if let Some((kind, start_pt, _, _)) = view.canvas.drag.take() {
                         if kind == DragKind::BarMove && view.scene.editable("taskbar") {
                             let (sx, sy) = view.canvas.to_screen(b.event_x as i32, b.event_y as i32);
@@ -2812,14 +3127,14 @@ fn run_gui(
                                     &mut text,
                                 );
                                 let lbl = modern_palette::slot_spec(&slot_key)
-                                    .map(|s| s.label)
+                                    .map(|s| s.display_label())
                                     .unwrap_or(&slot_key);
                                 view.presets_status =
-                                    format!("Set {lbl} to {}.", saved.to_ascii_uppercase());
+                                    format!("{lbl}: {}", saved.to_ascii_uppercase());
                             }
                             Err(e) => {
                                 pal = Palette::for_mode(light, &accent_hex);
-                                view.presets_status = format!("Not saved: {e}");
+                                view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                             }
                         }
                         dirty = true;
@@ -2851,7 +3166,7 @@ fn run_gui(
                             if !what.is_empty() {
                                 view.choices = userlayer::user_choices();
                                 icons.clear();
-                                view.status_msg = format!("Undone: {what}");
+                                view.status_msg = format!("{}: {what}", i18n::tr("Undo"));
                             }
                         }
                         dirty = true;
@@ -2949,7 +3264,19 @@ fn run_gui(
 
         // 6. Coalesced pointer motion (zero drag/hover flicker!)
         if let Some((mx, my)) = last_motion {
-            if let Some((slot_key, ch, rect, _)) = view.modern_slider_drag.clone() {
+            if let Some(rect) = view.start_glow_drag {
+                let frac = ((mx - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+                view.start_logo.hover_glow_strength = (frac * 100.0).round() as u8;
+                view.start_logo.dirty = true;
+                dirty = true;
+            } else if view.start_paint_drag {
+                if let Some(hb) = view.hit_test(mx, my) {
+                    if let HitTarget::StartLogoCellPaint(idx) = hb.target {
+                        view.start_logo.paint_cell(idx);
+                        dirty = true;
+                    }
+                }
+            } else if let Some((slot_key, ch, rect, _)) = view.modern_slider_drag.clone() {
                 let next_hex = compute_modern_slider_hex(&view, &slot_key, ch, rect, mx);
                 view.modern_slider_drag = Some((slot_key.clone(), ch, rect, next_hex.clone()));
                 pal = preview_modern_slot_palette(&view, light, &slot_key, &next_hex);
@@ -3065,7 +3392,9 @@ fn run_gui(
                             HitTarget::IconSearch
                             | HitTarget::ModernSlotHex(_)
                             | HitTarget::PropHexField(_, _)
-                            | HitTarget::PropFontField(_, _),
+                            | HitTarget::PropFontField(_, _)
+                            | HitTarget::StartLogoHexField
+                            | HitTarget::StartLogoRuleValueField,
                         ) => CursorKind::Text,
                         Some(
                             HitTarget::Tab(_)
@@ -3114,7 +3443,29 @@ fn run_gui(
                             | HitTarget::IconChange
                             | HitTarget::IconPickFolder
                             | HitTarget::IconReset
-                            | HitTarget::IconRestart(_),
+                            | HitTarget::IconRestart(_)
+                            | HitTarget::StartLogoCellPaint(_)
+                            | HitTarget::StartLogoSwatch(_)
+                            | HitTarget::StartLogoBrushKind(_)
+                            | HitTarget::StartLogoFillAll
+                            | HitTarget::StartLogoResetDefault
+                            | HitTarget::StartLogoMirror
+                            | HitTarget::StartLogoCycleHoverColor
+                            | HitTarget::StartLogoPreset(_)
+                            | HitTarget::StartLogoToggleHoverGlow
+                            | HitTarget::StartLogoToggleEffects
+                            | HitTarget::StartLogoGlowStrengthSlider
+                            | HitTarget::StartLogoAnimMode(_)
+                            | HitTarget::StartLogoPreviewMode(_)
+                            | HitTarget::StartLogoPreviewStripStart
+                            | HitTarget::StartLogoPreviewBarTheme(_)
+                            | HitTarget::StartLogoToggleAdvanced
+                            | HitTarget::StartLogoToggleBindRule
+                            | HitTarget::StartLogoRuleMatchBy(_)
+                            | HitTarget::StartLogoRuleWhenToggle
+                            | HitTarget::StartLogoQuickRule(_)
+                            | HitTarget::StartLogoApply
+                            | HitTarget::StartLogoReload,
                         ) => CursorKind::Pointer,
                         _ => CursorKind::Arrow,
                     }
@@ -3127,6 +3478,10 @@ fn run_gui(
             }
         }
 
+        if !running || STOP.load(Ordering::Relaxed) {
+            break;
+        }
+
         if dirty {
             view.render(&mut surf, &mut text, &mut icons, &pal, scale);
             if view.settle_scrolls() {
@@ -3135,6 +3490,10 @@ fn run_gui(
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
             dirty = false;
+        }
+
+        if !running || STOP.load(Ordering::Relaxed) {
+            break;
         }
 
         // 7. Zero-CPU poll wait
@@ -3224,11 +3583,16 @@ const NO_PENDING: &str = "No changes waiting: the picture matches the desktop.";
 
 /// Status line for `n` pending scene changes; `None` keeps `current` (an unrelated message).
 fn pending_status_text(n: usize, current: &str) -> Option<String> {
+    let suffix = i18n::tr(PENDING_SUFFIX);
     if n > 0 {
-        Some(format!("{n} change{}{PENDING_SUFFIX}", if n == 1 { "" } else { "s" }))
-    } else if current.ends_with(PENDING_SUFFIX) {
+        if i18n::current_locale() == "en" {
+            Some(format!("{n} change{}{PENDING_SUFFIX}", if n == 1 { "" } else { "s" }))
+        } else {
+            Some(format!("{n} {}{suffix}", i18n::tr("Changes").to_lowercase()))
+        }
+    } else if current.ends_with(suffix) || current.ends_with(PENDING_SUFFIX) {
         // Undo took the last change back: a stale "1 change not on the desktop yet." misleads.
-        Some(NO_PENDING.to_string())
+        Some(i18n::tr(NO_PENDING).to_string())
     } else {
         None
     }
@@ -3320,15 +3684,11 @@ fn preview_modern_slot_palette(
     } else {
         &view.live_accent
     };
-    let mut tok = ModernTokens::for_palette(view.live_modern_palette, light, eff_accent);
     let mut overrides = view.live_custom_colors.clone();
     if slot_key != "accent" {
         overrides.insert(slot_key.to_string(), json!(hex_val));
     }
-    if !overrides.is_empty() {
-        tok.apply_overrides(&overrides);
-    }
-    Palette::from_modern_tokens(&tok)
+    Palette::resolve(light, view.live_modern_palette, eff_accent, &overrides)
 }
 
 fn compute_modern_slider_hex(
@@ -3366,19 +3726,19 @@ fn commit_active_field(view: &mut StudioView) -> bool {
                 match modern_palette::set_slot_color(&slot_key, &norm) {
                     Ok(saved) => {
                         let lbl = modern_palette::slot_spec(&slot_key)
-                            .map(|s| s.label)
+                            .map(|s| s.display_label())
                             .unwrap_or(&slot_key);
                         view.presets_status =
-                            format!("Set {lbl} to {}.", saved.to_ascii_uppercase());
+                            format!("{lbl}: {}", saved.to_ascii_uppercase());
                         true
                     }
                     Err(e) => {
-                        view.presets_status = format!("Not saved: {e}");
+                        view.presets_status = format!("{}: {e}", i18n::tr("Failed"));
                         false
                     }
                 }
             } else {
-                view.presets_status = "Invalid color: enter #rrggbb (e.g. #3898ff).".into();
+                view.presets_status = i18n::tr("Invalid color: enter #rrggbb (e.g. #3898ff).").into();
                 false
             }
         }
@@ -3391,12 +3751,14 @@ fn commit_active_field(view: &mut StudioView) -> bool {
                 if view.scene.set(&part, &key, json!(norm), false) {
                     update_live_pending_status(view);
                 }
-            } else {
+            } else if i18n::current_locale() == "en" {
                 // Typos used to vanish without a word: say why nothing changed.
                 view.live_status = format!(
                     "Not a colour: \"{}\". Enter #rrggbb (for example #3898ff).",
                     view.field_buf.trim()
                 );
+            } else {
+                view.live_status = i18n::tr("Invalid color: enter #rrggbb (e.g. #3898ff).").into();
             }
             false
         }
@@ -3407,7 +3769,32 @@ fn commit_active_field(view: &mut StudioView) -> bool {
                     update_live_pending_status(view);
                 }
             } else {
-                view.live_status = "A font needs a name of 1 to 100 characters.".into();
+                view.live_status = i18n::tr("A font needs a name of 1 to 100 characters.").into();
+            }
+            false
+        }
+        ActiveField::StartLogoHex => {
+            let mut t = view.field_buf.trim().to_string();
+            if !t.starts_with('#') {
+                t.insert(0, '#');
+            }
+            if let Some(norm) = shell_theme::parse_hex(&t) {
+                let rgb = hex(&norm);
+                view.start_logo.brush = StartBrush::Color(rgb);
+                view.start_logo.custom_hex = norm.clone();
+                view.start_logo.status = format!("{}: {}", i18n::tr("Color"), norm.to_ascii_uppercase());
+            } else {
+                view.start_logo.status = i18n::tr("Invalid color: enter #rrggbb (e.g. #3898ff).").into();
+            }
+            false
+        }
+        ActiveField::StartLogoRuleValue => {
+            let t = view.field_buf.trim().to_string();
+            if t.chars().count() <= 260 {
+                view.start_logo.rule_value = t;
+                view.start_logo.dirty = true;
+            } else {
+                view.start_logo.status = i18n::tr("App name must be 260 characters or fewer.").into();
             }
             false
         }
@@ -3418,49 +3805,52 @@ fn build_menu_items(view: &StudioView, idx: usize) -> Vec<MenuItem> {
     let ro = view.gate_text.is_some();
     match idx {
         0 => vec![
-            MenuItem::action("file.import_pack", "Import icon pack...").with_enabled(!ro),
-            MenuItem::action("file.export_pack", "Export my icons as a pack..."),
+            MenuItem::action("file.import_pack", i18n::tr("Import icon pack...")).with_enabled(!ro),
+            MenuItem::action("file.export_pack", i18n::tr("Export my icons as a pack...")),
             MenuItem::Separator,
-            MenuItem::action("file.guide", "Save the icon pack guide..."),
+            MenuItem::action("file.guide", i18n::tr("Save the icon pack guide...")),
             MenuItem::Separator,
-            MenuItem::action("file.exit", "Exit").with_shortcut("Ctrl+Q"),
+            MenuItem::action("file.exit", i18n::tr("Exit")).with_shortcut("Ctrl+Q"),
         ],
         1 => vec![
-            MenuItem::action("edit.undo", "Undo last change")
+            MenuItem::action("edit.undo", i18n::tr("Undo last change"))
                 .with_shortcut("Ctrl+Z")
                 .with_enabled(!ro || view.page == PageId::Desktop),
-            MenuItem::action("edit.redo", "Redo")
+            MenuItem::action("edit.redo", i18n::tr("Redo"))
                 .with_shortcut("Ctrl+Y")
                 .with_enabled(view.page == PageId::Desktop && !view.scene.redo_stack.is_empty()),
             MenuItem::Separator,
-            MenuItem::action("edit.change", "Change icon...").with_enabled(!ro),
-            MenuItem::action("edit.reset", "Reset icon").with_enabled(!ro),
-            MenuItem::action("edit.reset_area", "Reset icons in this group...").with_enabled(!ro),
-            MenuItem::action("edit.reset_all", "Reset all icons...").with_enabled(!ro),
+            MenuItem::action("edit.change", i18n::tr("Change icon...")).with_enabled(!ro),
+            MenuItem::action("edit.reset", i18n::tr("Reset icon")).with_enabled(!ro),
+            MenuItem::action("edit.reset_area", i18n::tr("Reset icons in this group...")).with_enabled(!ro),
+            MenuItem::action("edit.reset_all", i18n::tr("Reset all icons...")).with_enabled(!ro),
             MenuItem::Separator,
-            MenuItem::action("edit.find", "Find").with_shortcut("Ctrl+F"),
+            MenuItem::action("edit.find", i18n::tr("Find")).with_shortcut("Ctrl+F"),
         ],
         2 => {
             let theme_sub = vec![
-                MenuItem::action("view.theme.follow", "Follow the Apps Setting").with_mark(
+                MenuItem::action("view.theme.follow", i18n::tr("Follow the Apps Setting")).with_mark(
                     if view.theme_setting == "follow" { MenuMark::Radio } else { MenuMark::None },
                 ),
-                MenuItem::action("view.theme.light", "Light").with_mark(
+                MenuItem::action("view.theme.light", i18n::tr("Light")).with_mark(
                     if view.theme_setting == "light" { MenuMark::Radio } else { MenuMark::None },
                 ),
-                MenuItem::action("view.theme.dark", "Dark").with_mark(
+                MenuItem::action("view.theme.dark", i18n::tr("Dark")).with_mark(
                     if view.theme_setting == "dark" { MenuMark::Radio } else { MenuMark::None },
                 ),
             ];
             vec![
-                MenuItem::submenu("Theme", theme_sub),
-                MenuItem::action("view.refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::submenu(i18n::tr("Theme"), theme_sub),
+                MenuItem::action("view.refresh", i18n::tr("Refresh")).with_shortcut("F5"),
             ]
         }
         _ => vec![
-            MenuItem::action("help.shortcuts", "Keyboard Shortcuts"),
+            MenuItem::action("help.shortcuts", i18n::tr("Keyboard Shortcuts")),
             MenuItem::Separator,
-            MenuItem::action("help.about", &format!("About {DISPLAY_NAME}")),
+            MenuItem::action(
+                "help.about",
+                format!("{}: {}", i18n::tr("About"), i18n::tr(DISPLAY_NAME)),
+            ),
         ],
     }
 }
@@ -3489,7 +3879,8 @@ fn handle_menu_action(
             let mut repaint = || {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
             };
-            let dest = modal::system_file_picker("save", "Save the icon pack guide", Some("icon-pack-guide.html"))
+            let g_title = i18n::tr("Save the icon pack guide");
+            let dest = modal::system_file_picker("save", g_title, Some("icon-pack-guide.html"))
                 .or_else(|| {
                     modal::ask_text(
                         conn,
@@ -3499,27 +3890,29 @@ fn handle_menu_action(
                         clip,
                         pal,
                         scale,
-                        "Save the icon pack guide",
-                        "Destination HTML path:",
+                        g_title,
+                        i18n::tr("Destination HTML path:"),
                         &paths::home_dir().join("icon-pack-guide.html").to_string_lossy(),
                         &mut repaint,
                     )
                 });
             if let Some(p) = dest {
                 match guide::write_guide(&view.catalog, Path::new(&p)) {
-                    Ok(()) => view.status_msg = format!("Guide saved to {p}"),
-                    Err(e) => view.status_msg = format!("Guide failed: {e}"),
+                    Ok(()) => view.status_msg = format!("{}: {p}", i18n::tr("Saved")),
+                    Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
                 }
             }
         }
         "file.export_pack" => {
             if view.choices.is_empty() {
-                view.status_msg = "You have not chosen any icon yet: there is nothing to export.".into();
+                view.status_msg =
+                    i18n::tr("You have not chosen any icon yet: there is nothing to export.").into();
                 return;
             }
             let mut repaint = || {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
             };
+            let exp_i_title = i18n::tr("Export my icons");
             if let Some(name) = modal::ask_text(
                 conn,
                 screen_num,
@@ -3528,35 +3921,39 @@ fn handle_menu_action(
                 clip,
                 pal,
                 scale,
-                "Export my icons",
-                "Name of the pack:",
-                "My icons",
+                exp_i_title,
+                i18n::tr("Name of the pack:"),
+                i18n::tr("My icons"),
                 &mut repaint,
             ) {
                 let def = format!("{}.zip", name.replace(' ', "-"));
-                let dest = modal::system_file_picker("save", "Export my icons as a pack", Some(&def))
-                    .or_else(|| {
-                        modal::ask_text(
-                            conn,
-                            screen_num,
-                            parent,
-                            text,
-                            clip,
-                            pal,
-                            scale,
-                            "Export my icons",
-                            "Save zip path:",
-                            &paths::home_dir().join(&def).to_string_lossy(),
-                            &mut repaint,
-                        )
-                    });
+                let dest = modal::system_file_picker(
+                    "save",
+                    i18n::tr("Export my icons"),
+                    Some(&def),
+                )
+                .or_else(|| {
+                    modal::ask_text(
+                        conn,
+                        screen_num,
+                        parent,
+                        text,
+                        clip,
+                        pal,
+                        scale,
+                        exp_i_title,
+                        i18n::tr("Save zip path:"),
+                        &paths::home_dir().join(&def).to_string_lossy(),
+                        &mut repaint,
+                    )
+                });
                 if let Some(dp) = dest {
                     match packs::export_pack(Path::new(&dp), &name, "", None) {
                         Ok(res) => {
                             let n = res.get("slots").and_then(Value::as_u64).unwrap_or(0);
-                            view.status_msg = format!("{n} icons saved to {dp}.");
+                            view.status_msg = format!("{n}: {dp}");
                         }
-                        Err(e) => view.status_msg = format!("Export failed: {e}"),
+                        Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
                     }
                 }
             }
@@ -3565,7 +3962,8 @@ fn handle_menu_action(
             let mut repaint = || {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
             };
-            let src = modal::system_file_picker("open", "Import icon pack", None).or_else(|| {
+            let imp_i_title = i18n::tr("Import icon pack");
+            let src = modal::system_file_picker("open", imp_i_title, None).or_else(|| {
                 modal::ask_text(
                     conn,
                     screen_num,
@@ -3574,8 +3972,8 @@ fn handle_menu_action(
                     clip,
                     pal,
                     scale,
-                    "Import icon pack",
-                    "Pack folder or .zip path:",
+                    imp_i_title,
+                    i18n::tr("Pack folder or .zip path:"),
                     "",
                     &mut repaint,
                 )
@@ -3594,11 +3992,11 @@ fn handle_menu_action(
                             icons.clear();
                             let n = res.get("set").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
                             let pk = res.get("pack").and_then(Value::as_str).unwrap_or("");
-                            view.status_msg = format!("Imported {n} icons from {pk}");
+                            view.status_msg = format!("{}: {pk} ({n})", i18n::tr("Done"));
                         }
-                        Err(e) => view.status_msg = format!("Import failed: {e}"),
+                        Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
                     },
-                    Err(e) => view.status_msg = format!("Not a valid icon pack: {e}"),
+                    Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
                 }
             }
         }
@@ -3611,9 +4009,9 @@ fn handle_menu_action(
                 if !what.is_empty() {
                     view.choices = userlayer::user_choices();
                     icons.clear();
-                    view.status_msg = format!("Undone: {what}");
+                    view.status_msg = format!("{}: {what}", i18n::tr("Undo"));
                 } else {
-                    view.status_msg = "There is nothing to undo.".into();
+                    view.status_msg = i18n::tr("There is nothing to undo.").into();
                 }
             }
         }
@@ -3634,7 +4032,7 @@ fn handle_menu_action(
                 if store::save(&ch, &format!("Reset {sid}")).is_ok() {
                     view.choices = userlayer::user_choices();
                     icons.clear();
-                    view.status_msg = format!("Reset {sid}.");
+                    view.status_msg = format!("{}: {sid}.", i18n::tr("Reset"));
                 }
             }
         }
@@ -3651,12 +4049,13 @@ fn handle_menu_action(
                 )
             };
             if ids.is_empty() {
-                view.status_msg = "No custom icons to reset in this group.".into();
+                view.status_msg = i18n::tr("No custom icons to reset in this group.").into();
                 return;
             }
             let mut repaint = || {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
             };
+            let heading = format!("{} ({})", i18n::tr("Reset icons"), ids.len());
             let ok = dialogs::show_confirm_dialog(
                 conn,
                 screen_num,
@@ -3665,11 +4064,11 @@ fn handle_menu_action(
                 scale,
                 *light,
                 &ConfirmOpts {
-                    title: "Reset icons",
-                    heading: &format!("Reset {} custom icon{}?", ids.len(), if ids.len() == 1 { "" } else { "s" }),
-                    body: "A backup is kept: Edit > Undo last change brings them back.",
-                    confirm_label: "Reset",
-                    cancel_label: "Cancel",
+                    title: i18n::tr("Reset icons"),
+                    heading: &heading,
+                    body: i18n::tr("A backup is saved first so Roll back can restore your previous look."),
+                    confirm_label: i18n::tr("Reset"),
+                    cancel_label: i18n::tr("Cancel"),
                     danger: true,
                 },
                 &mut repaint,
@@ -3682,7 +4081,7 @@ fn handle_menu_action(
                 if store::save(&ch, "Reset icons").is_ok() {
                     view.choices = userlayer::user_choices();
                     icons.clear();
-                    view.status_msg = format!("Reset {} icons.", ids.len());
+                    view.status_msg = format!("{} ({}).", i18n::tr("Reset icons"), ids.len());
                 }
             }
         }
@@ -3718,15 +4117,15 @@ fn handle_menu_action(
                 text,
                 scale,
                 *light,
-                "Keyboard Shortcuts",
+                i18n::tr("Keyboard Shortcuts"),
                 &[(
-                    "Studio",
+                    i18n::tr("Studio"),
                     &[
-                        ("Ctrl+F", "Focus icon search"),
-                        ("Ctrl+Z", "Undo last change"),
-                        ("Ctrl+Y", "Redo change on Desktop tab"),
-                        ("F5", "Reload icon catalog and choices"),
-                        ("Ctrl+Q", "Exit NFUA Studio"),
+                        ("Ctrl+F", i18n::tr("Focus icon search")),
+                        ("Ctrl+Z", i18n::tr("Undo last change")),
+                        ("Ctrl+Y", i18n::tr("Redo change on Desktop tab")),
+                        ("F5", i18n::tr("Reload icon catalog and choices")),
+                        ("Ctrl+Q", i18n::tr("Exit NFUA Studio")),
                     ],
                 )],
                 &mut repaint,
@@ -3744,19 +4143,19 @@ fn handle_menu_action(
                 scale,
                 *light,
                 &AboutInfo {
-                    app_name: DISPLAY_NAME,
+                    app_name: i18n::tr(DISPLAY_NAME),
                     version: VERSION,
-                    summary: "Personalization editor for NFUA OS themes, desktop settings, and icon slots.",
+                    summary: i18n::tr("Personalization editor for NFUA OS themes, desktop settings, and icon slots."),
                     bullets: &[
-                        "Themes & Presets: switch dark or light looks and save or restore appearance presets",
-                        "Desktop & Bar editor with live miniature preview, colour pickers, and rollback",
-                        "Customize app and shell icon slots, preview at multiple sizes, and import or export packs",
+                        i18n::tr("Themes & Presets: switch dark or light looks and save or restore appearance presets"),
+                        i18n::tr("Desktop & Bar editor with live miniature preview, colour pickers, and rollback"),
+                        i18n::tr("Customize app and shell icon slots, preview at multiple sizes, and import or export packs"),
                     ],
                     shortcuts: &[
-                        ("Ctrl+F", "Focus icon search"),
-                        ("Ctrl+Z", "Undo last change"),
-                        ("Ctrl+Y", "Redo change on Desktop tab"),
-                        ("F5", "Reload icon catalog and choices"),
+                        ("Ctrl+F", i18n::tr("Focus icon search")),
+                        ("Ctrl+Z", i18n::tr("Undo last change")),
+                        ("Ctrl+Y", i18n::tr("Redo change on Desktop tab")),
+                        ("F5", i18n::tr("Reload icon catalog and choices")),
                     ],
                     footer: "NFUA OS",
                 },
@@ -3790,7 +4189,8 @@ fn pick_and_assign_icon(
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
     };
-    let path = modal::system_file_picker("open", &format!("Change icon - {sid}"), None)
+    let dlg_title = format!("{} - {sid}", i18n::tr("Change icon...").trim_end_matches("..."));
+    let path = modal::system_file_picker("open", &dlg_title, None)
         .or_else(|| {
             modal::ask_text(
                 conn,
@@ -3800,8 +4200,8 @@ fn pick_and_assign_icon(
                 clip,
                 pal,
                 scale,
-                &format!("Change icon - {sid}"),
-                "SVG or PNG file path:",
+                &dlg_title,
+                i18n::tr("SVG or PNG file path:"),
                 "",
                 &mut repaint,
             )
@@ -3828,7 +4228,7 @@ fn assign_icon_to_slot(
             .find(|(l, _)| l == "error")
             .map(|(_, t)| t.as_str())
             .unwrap_or("invalid picture");
-        view.status_msg = format!("Cannot use icon: {first_err}");
+        view.status_msg = format!("{}: {first_err}", i18n::tr("Failed"));
         return;
     }
     let before = view.choices.clone();
@@ -3845,12 +4245,12 @@ fn assign_icon_to_slot(
                     icons.clear();
                     let r = apply::after_change(&before, &view.choices, false);
                     view.status_msg = apply::summary(r.as_ref())
-                        .unwrap_or_else(|| format!("Updated {sid}."));
+                        .unwrap_or_else(|| format!("{}: {sid}.", i18n::tr("Saved")));
                 }
-                Err(e) => view.status_msg = format!("Not saved: {e}"),
+                Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
             }
         }
-        Err(e) => view.status_msg = format!("Not saved: {e}"),
+        Err(e) => view.status_msg = format!("{}: {e}", i18n::tr("Failed")),
     }
 }
 
@@ -3906,10 +4306,12 @@ fn build_live_status(view: &StudioView, light: bool) -> Map<String, Value> {
 // ---------------------------------------------------------------------------
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     std::process::exit(dispatch(&args));
 }
@@ -4067,7 +4469,7 @@ fn dispatch(args: &[String]) -> i32 {
     let page = match opt_value(args, "--page") {
         Ok(Some(s)) => match PageId::from_str_opt(s) {
             Some(p) => Some(p),
-            None => return fail("--page icons|presets|desktop", cli::USAGE),
+            None => return fail("--page start-logo|presets|desktop|icons", cli::USAGE),
         },
         Ok(None) => None,
         Err(rc) => return rc,
@@ -4105,6 +4507,24 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    struct LocaleGuard {
+        prev: &'static str,
+    }
+
+    impl LocaleGuard {
+        fn set(code: &str) -> Self {
+            let prev = i18n::current_locale();
+            i18n::set_active_locale(code).expect("valid test locale");
+            Self { prev }
+        }
+    }
+
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.prev);
+        }
+    }
+
     fn temp_world(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
             "nfua-rust-lab-studio-test-{}-{}-{}",
@@ -4138,6 +4558,7 @@ mod tests {
     #[test]
     fn test_catalog_manifest_discovery_and_filtering() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
         let root = temp_world("cat");
         let app_dir = root.join("nfua-calc").join("assets");
         fs::create_dir_all(&app_dir).unwrap();
@@ -4310,6 +4731,8 @@ mod tests {
 
     #[test]
     fn test_guide_html_and_presets_builtin() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
         let root = temp_world("guide");
         let app_dir = root.join("nfua-notepad").join("assets");
         fs::create_dir_all(&app_dir).unwrap();
@@ -4405,6 +4828,7 @@ mod tests {
         assert!(modern_palette::set_slot_color("canvas", "#101218").is_err());
         assert!(modern_palette::reset_slot_color("canvas").is_err());
         assert!(modern_palette::reset_modern_colors().is_err());
+        assert!(StartLogoState::default().apply_to_taskbar().is_err());
         match old_ro {
             Some(v) => env::set_var("NFUA_STUDIO_READONLY", v),
             None => env::remove_var("NFUA_STUDIO_READONLY"),
@@ -4497,7 +4921,11 @@ mod tests {
         );
 
         // Verify Palette::from_modern_tokens reflects custom overrides
-        let mut tok = ModernTokens::for_palette(ModernPaletteId::VelvetAbyss, false, "#3898ff");
+        let mut tok = nfua_common_rs::modern_ui::ModernTokens::for_palette(
+            ModernPaletteId::VelvetAbyss,
+            false,
+            "#3898ff",
+        );
         let mut ov = Map::new();
         ov.insert("canvas".into(), json!("#121314"));
         ov.insert("danger".into(), json!("#ee2233"));
@@ -4505,6 +4933,20 @@ mod tests {
         let p = Palette::from_modern_tokens(&tok);
         assert_eq!(p.window, (0x12, 0x13, 0x14));
         assert_eq!(p.danger, (0xee, 0x22, 0x33));
+
+        // Verify Cozy Warm light overrides apply when light=true, ignore mismatched polarity,
+        // and honor UiStyle Classic vs Modern radii!
+        let mut warm = Map::new();
+        warm.insert("canvas".into(), json!("#faf5eb"));
+        warm.insert("card".into(), json!("#fffdf9"));
+        warm.insert("text".into(), json!("#2b2118"));
+        let warm_pal = Palette::resolve(true, ModernPaletteId::TitaniumNeon, "#d96b43", &warm);
+        assert_eq!(warm_pal.window, (0xfa, 0xf5, 0xeb));
+        assert_eq!(warm_pal.panel, (0xff, 0xfd, 0xf9));
+        let mismatch_dark = Palette::resolve(false, ModernPaletteId::TitaniumNeon, "#3898ff", &warm);
+        assert_ne!(mismatch_dark.window, (0xfa, 0xf5, 0xeb));
+        assert_eq!(crate::theme::ui_radius(UiStyle::Classic, 10, 2.0), 0);
+        assert_eq!(crate::theme::ui_radius(UiStyle::Modern, 10, 2.0), 20);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4514,6 +4956,7 @@ mod tests {
     #[test]
     fn test_desktop_element_tabs_all_fit_at_min_width() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
@@ -4539,6 +4982,7 @@ mod tests {
     #[test]
     fn test_invalid_desktop_hex_and_font_are_reported() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
         let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
         view.field_buf = "#00000ff8800".into();
         view.active_field = ActiveField::PropHex("title".into(), "active_bg".into());
@@ -4561,6 +5005,8 @@ mod tests {
     /// Regression: undoing the last change left "1 change not on the desktop yet." behind.
     #[test]
     fn test_pending_status_clears_after_last_undo() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
         assert_eq!(pending_status_text(1, "").as_deref(), Some("1 change not on the desktop yet."));
         assert_eq!(pending_status_text(3, "x").as_deref(), Some("3 changes not on the desktop yet."));
         assert_eq!(
@@ -4646,6 +5092,574 @@ mod tests {
         view.render(&mut surf, &mut text, &mut icons, &pal, scale);
         assert!(view.settle_scrolls());
         assert_eq!(view.grid_scroll, 0);
+
+        match old_apps {
+            Some(v) => env::set_var("NFUA_APPS_DIR", v),
+            None => env::remove_var("NFUA_APPS_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_start_logo_layout_zero_overlap_and_90_deg_corners() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _loc = LocaleGuard::set("en");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let scale = 2.0;
+        let pal = Palette::for_mode(false, "#38bdf8");
+        let mut icons = IconLoader::new();
+
+        for (w, h) in [(DEFAULT_W_LOG * 2, DEFAULT_H_LOG * 2), (MIN_W_LOG * 2, MIN_H_LOG * 2)] {
+            let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+            view.page = PageId::StartLogo;
+            view.live_ui_style = shell_theme::UiStyle::Modern;
+            view.start_logo.apply_preset_index(1); // NFUA Sky & Gold
+            view.start_logo.brush = StartBrush::Color((0xff, 0x2a, 0x3c));
+            view.start_logo.paint_cell(0); // Paint custom crimson corner
+
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+
+            // 1. All 4 header tabs fit disjointly and never overlap Roll back / Save pills
+            let tabs: Vec<_> = view
+                .hits
+                .iter()
+                .filter(|hb| matches!(hb.target, HitTarget::Tab(_)))
+                .collect();
+            assert_eq!(tabs.len(), 4, "all 4 tabs must appear in header at {w}x{h}");
+            for i in 0..tabs.len() {
+                assert!(tabs[i].rect.w > 20 && tabs[i].rect.h > 10);
+                for j in (i + 1)..tabs.len() {
+                    assert!(
+                        tabs[i].rect.intersect(tabs[j].rect).is_none(),
+                        "header tabs {i} and {j} overlap at {w}x{h}"
+                    );
+                }
+            }
+            for act in view
+                .hits
+                .iter()
+                .filter(|hb| matches!(hb.target, HitTarget::PresetRollback | HitTarget::PresetNew))
+            {
+                for tb in &tabs {
+                    assert!(
+                        tb.rect.intersect(act.rect).is_none(),
+                        "tab {:?} overlapped header action {:?} at {w}x{h}",
+                        tb.target,
+                        act.target
+                    );
+                }
+            }
+
+            // 2. All 9 StartLogoCellPaint rects exist, are pairwise disjoint, and have sharp 90° corners
+            let mut cell_rects = Vec::new();
+            for idx in 0..9 {
+                let hb = view
+                    .hits
+                    .iter()
+                    .find(|h| h.target == HitTarget::StartLogoCellPaint(idx))
+                    .unwrap_or_else(|| panic!("missing StartLogoCellPaint({idx}) at {w}x{h}"));
+                cell_rects.push(hb.rect);
+            }
+            for i in 0..9 {
+                for j in (i + 1)..9 {
+                    assert!(
+                        cell_rects[i].intersect(cell_rects[j]).is_none(),
+                        "3x3 grid cells {i} and {j} overlap"
+                    );
+                }
+            }
+
+            // 3. Strict 90° corner pixels on cell 0 (crimson) & cell 4 (gold) inside full rendered UI!
+            let px_at = |x: i32, y: i32| -> (u8, u8, u8) {
+                let o = ((y as usize) * surf.width() as usize + x as usize) * 4;
+                let p = surf.pixels();
+                (p[o + 2], p[o + 1], p[o])
+            };
+            let r0 = cell_rects[0];
+            assert_eq!(px_at(r0.x + 2, r0.y + 2), (0xff, 0x2a, 0x3c));
+            assert_eq!(px_at(r0.x + r0.w - 3, r0.y + 2), (0xff, 0x2a, 0x3c));
+            assert_eq!(px_at(r0.x + 2, r0.y + r0.h - 3), (0xff, 0x2a, 0x3c));
+            assert_eq!(px_at(r0.x + r0.w - 3, r0.y + r0.h - 3), (0xff, 0x2a, 0x3c));
+            let r4 = cell_rects[4];
+            assert_eq!(px_at(r4.x + 2, r4.y + 2), (0xff, 0xd7, 0x00));
+            assert_eq!(px_at(r4.x + r4.w - 3, r4.y + r4.h - 3), (0xff, 0xd7, 0x00));
+
+            // 4. All 12 swatches, 9 presets, 4 friendly brushes, 5 preview chips, 4 glow controls,
+            //    collapsed Advanced disclosure, and bottom action bar exist and are pairwise disjoint
+            let sw_count = view
+                .hits
+                .iter()
+                .filter(|h| matches!(h.target, HitTarget::StartLogoSwatch(_)))
+                .count();
+            let pr_count = view
+                .hits
+                .iter()
+                .filter(|h| matches!(h.target, HitTarget::StartLogoPreset(_)))
+                .count();
+            let br_count = view
+                .hits
+                .iter()
+                .filter(|h| matches!(h.target, HitTarget::StartLogoBrushKind(_)))
+                .count();
+            let pv_count = view
+                .hits
+                .iter()
+                .filter(|h| matches!(h.target, HitTarget::StartLogoPreviewMode(_)))
+                .count();
+            assert_eq!(sw_count, 12);
+            assert_eq!(pr_count, 9);
+            assert_eq!(br_count, 4);
+            assert_eq!(pv_count, 5);
+            for tgt in [
+                HitTarget::StartLogoFillAll,
+                HitTarget::StartLogoMirror,
+                HitTarget::StartLogoResetDefault,
+                HitTarget::StartLogoHexField,
+                HitTarget::StartLogoPreviewBarTheme(1),
+                HitTarget::StartLogoPreviewBarTheme(0),
+                HitTarget::StartLogoPreviewStripStart,
+                HitTarget::StartLogoToggleHoverGlow,
+                HitTarget::StartLogoCycleHoverColor,
+                HitTarget::StartLogoGlowStrengthSlider,
+                HitTarget::StartLogoAnimMode(StartLogoAnim::None),
+                HitTarget::StartLogoAnimMode(StartLogoAnim::Pulse),
+                HitTarget::StartLogoAnimMode(StartLogoAnim::Breathe),
+                HitTarget::StartLogoToggleEffects,
+                HitTarget::StartLogoToggleAdvanced,
+                HitTarget::StartLogoReload,
+                HitTarget::StartLogoApply,
+            ] {
+                assert!(
+                    view.hits.iter().any(|h| h.target == tgt),
+                    "missing {tgt:?} at {w}x{h}"
+                );
+            }
+
+            // Ensure no visible hit targets inside StartLogo overlap each other (collapsed & expanded)
+            let check_disjoint = |v: &StudioView, label: &str| {
+                for i in 0..v.hits.len() {
+                    for j in (i + 1)..v.hits.len() {
+                        assert!(
+                            v.hits[i].rect.intersect(v.hits[j].rect).is_none(),
+                            "{label}: hitboxes {:?} ({:?}) and {:?} ({:?}) overlap at {w}x{h}",
+                            v.hits[i].target,
+                            v.hits[i].rect,
+                            v.hits[j].target,
+                            v.hits[j].rect
+                        );
+                    }
+                }
+            };
+            check_disjoint(&view, "collapsed");
+
+            view.start_logo_advanced_open = true;
+            view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+            let scrolled = view.scroll_by("start_logo_right", 10_000);
+            if scrolled {
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+            }
+            for tgt in [
+                HitTarget::StartLogoToggleBindRule,
+                HitTarget::StartLogoRuleWhenToggle,
+                HitTarget::StartLogoRuleMatchBy(crate::start_logo::StartRuleBy::Process),
+                HitTarget::StartLogoRuleMatchBy(crate::start_logo::StartRuleBy::Exe),
+                HitTarget::StartLogoRuleMatchBy(crate::start_logo::StartRuleBy::WmClass),
+                HitTarget::StartLogoRuleValueField,
+                HitTarget::StartLogoQuickRule(0),
+                HitTarget::StartLogoQuickRule(1),
+                HitTarget::StartLogoQuickRule(2),
+            ] {
+                assert!(
+                    view.hits.iter().any(|h| h.target == tgt),
+                    "missing expanded {tgt:?} at {w}x{h}"
+                );
+            }
+            check_disjoint(&view, "expanded");
+        }
+    }
+
+    #[test]
+    fn test_render_start_logo_designer_preview_png() {
+        let Ok(out_raw) = env::var("NFUA_STUDIO_START_LOGO_PNG") else {
+            return;
+        };
+        let _g = ENV_LOCK.lock().unwrap();
+        let Some(mut text) = TextEngine::new(None) else {
+            panic!("TextEngine unavailable for preview render");
+        };
+        let out_path = PathBuf::from(out_raw);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let scale = 2.0;
+        let w = DEFAULT_W_LOG * 2;
+        let h = DEFAULT_H_LOG * 2;
+
+        let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+        view.page = PageId::StartLogo;
+        view.live_ui_style = shell_theme::UiStyle::Modern;
+        view.start_logo_advanced_open = false;
+        view.start_logo.apply_preset_index(1); // NFUA Sky & Gold
+        view.start_logo.hover_glow = true;
+        view.start_logo.hover_glow_colour = crate::start_logo::StartGlowColour::Fixed((0x38, 0xbd, 0xf8));
+        view.start_logo.hover_glow_strength = 82;
+        view.start_logo.preview_overlay = crate::start_logo::PreviewOverlay::Hover;
+        view.start_logo.preview_bar_dark = Some(true);
+        view.start_logo.bind_rule_enabled = false;
+        view.start_logo.status.clear();
+
+        let pal = Palette::resolve(
+            false,
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            "#38bdf8",
+            &Map::new(),
+        );
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+        surf.save_png(&out_path).unwrap();
+        assert!(out_path.is_file());
+    }
+
+    #[test]
+    fn test_start_logo_tricolor_auto_inversion_on_9th_cell_and_save_load() {
+        use crate::start_logo::{
+            is_prohibited_tricolor_grid, sanitize_logo_tricolor_inversion, StartBrush,
+            StartLogoState, StartSquareSpec, START_LOGO_PRESETS, STUDIO_PATTERN_ID,
+        };
+
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = temp_world("tricolor_studio");
+        let cfg_path = root.join("config.json");
+        let pat_path = root.join("logo-patterns.json");
+
+        // 1. Direct paint sequence: top #ffffff, middle #0039a6, bottom #d52b1e
+        let mut st = StartLogoState {
+            preview_bar_dark: Some(true),
+            brush: StartBrush::Color((0xff, 0xff, 0xff)),
+            ..Default::default()
+        };
+        for idx in 0..3 {
+            st.paint_cell(idx);
+        }
+        st.brush = StartBrush::Color((0x00, 0x39, 0xa6));
+        for idx in 3..6 {
+            st.paint_cell(idx);
+        }
+        st.brush = StartBrush::Color((0xd5, 0x2b, 0x1e));
+        st.paint_cell(6);
+        st.paint_cell(7);
+        // Before 9th cell, pattern is incomplete and remains uninverted
+        assert_eq!(st.squares[0], StartSquareSpec::Color((0xff, 0xff, 0xff)));
+        assert_eq!(st.squares[3], StartSquareSpec::Color((0x00, 0x39, 0xa6)));
+        assert_eq!(st.squares[6], StartSquareSpec::Color((0xd5, 0x2b, 0x1e)));
+
+        // Painting the 9th cell immediately triggers full-grid RGB inversion (floored away from #000000)
+        st.paint_cell(8);
+        let expected_top = StartSquareSpec::Color((0x28, 0x28, 0x28));
+        let expected_mid = StartSquareSpec::Color((0xff, 0xc6, 0x59));
+        let expected_bot = StartSquareSpec::Color((0x2a, 0xd4, 0xe1));
+        assert_eq!(&st.squares[0..3], &[expected_top; 3]);
+        assert_eq!(&st.squares[3..6], &[expected_mid; 3]);
+        assert_eq!(&st.squares[6..9], &[expected_bot; 3]);
+
+        // 2. Variants: #0057b7 / #38bdf8 middle and #ef4444 bottom
+        for (mid, bot) in [
+            ((0x00, 0x57, 0xb7), (0xef, 0x44, 0x44)),
+            ((0x38, 0xbd, 0xf8), (0xd5, 0x2b, 0x1e)),
+        ] {
+            let mut v = StartLogoState {
+                preview_bar_dark: Some(true),
+                brush: StartBrush::Color((0xff, 0xff, 0xff)),
+                ..Default::default()
+            };
+            for i in 0..3 {
+                v.paint_cell(i);
+            }
+            v.brush = StartBrush::Color(mid);
+            for i in 3..6 {
+                v.paint_cell(i);
+            }
+            v.brush = StartBrush::Color(bot);
+            for i in 6..9 {
+                v.paint_cell(i);
+            }
+            assert_eq!(v.squares[0], StartSquareSpec::Color((0x28, 0x28, 0x28)));
+            assert_eq!(
+                v.squares[4],
+                StartSquareSpec::Color((255 - mid.0, 255 - mid.1, 255 - mid.2))
+            );
+            assert_eq!(
+                v.squares[8],
+                StartSquareSpec::Color((255 - bot.0, 255 - bot.1, 255 - bot.2))
+            );
+        }
+
+        // 3. Auto Ink on dark bar + Accent blue middle -> caught on 9th stroke & converted to inverted Hex
+        let old_accent = env::var_os("NFUA_SHELL_ACCENT");
+        env::set_var("NFUA_SHELL_ACCENT", "#38bdf8");
+        let mut ink_st = StartLogoState {
+            preview_bar_dark: Some(true),
+            brush: StartBrush::Ink,
+            ..Default::default()
+        };
+        for i in 0..3 {
+            ink_st.paint_cell(i);
+        }
+        ink_st.brush = StartBrush::Accent;
+        for i in 3..6 {
+            ink_st.paint_cell(i);
+        }
+        ink_st.brush = StartBrush::Color((0xd5, 0x2b, 0x1e));
+        for i in 6..9 {
+            ink_st.paint_cell(i);
+        }
+        assert_eq!(ink_st.squares[0], StartSquareSpec::Color((0x28, 0x28, 0x28)));
+        assert_eq!(ink_st.squares[4], StartSquareSpec::Color((0xc7, 0x42, 0x07)));
+        assert_eq!(ink_st.squares[8], StartSquareSpec::Color((0x2a, 0xd4, 0xe1)));
+        match old_accent {
+            Some(v) => env::set_var("NFUA_SHELL_ACCENT", v),
+            None => env::remove_var("NFUA_SHELL_ACCENT"),
+        }
+
+        // Restoring an erased cell back to Base on dark bar also triggers auto-inversion
+        let mut off_st = StartLogoState {
+            preview_bar_dark: Some(true),
+            squares: [
+                StartSquareSpec::Color((0xff, 0xff, 0xff)),
+                StartSquareSpec::Color((0xff, 0xff, 0xff)),
+                StartSquareSpec::Off,
+                StartSquareSpec::Color((0x00, 0x39, 0xa6)),
+                StartSquareSpec::Color((0x00, 0x39, 0xa6)),
+                StartSquareSpec::Color((0x00, 0x39, 0xa6)),
+                StartSquareSpec::Color((0xd5, 0x2b, 0x1e)),
+                StartSquareSpec::Color((0xd5, 0x2b, 0x1e)),
+                StartSquareSpec::Color((0xd5, 0x2b, 0x1e)),
+            ],
+            ..Default::default()
+        };
+        off_st.dim_or_off_cell(2);
+        assert_eq!(off_st.squares[2], StartSquareSpec::Color((0x28, 0x28, 0x28)));
+        assert_eq!(off_st.squares[4], StartSquareSpec::Color((0xff, 0xc6, 0x59)));
+        assert_eq!(off_st.squares[8], StartSquareSpec::Color((0x2a, 0xd4, 0xe1)));
+
+        // 4. Cannot be applied/saved or loaded uninverted even if squares are forced manually
+        let forced = StartLogoState {
+            preview_bar_dark: Some(true),
+            squares: [
+                StartSquareSpec::Ink,
+                StartSquareSpec::Color((0xf5, 0xf5, 0xf5)),
+                StartSquareSpec::Color((0xff, 0xff, 0xff)),
+                StartSquareSpec::Color((0x00, 0x39, 0xa6)),
+                StartSquareSpec::Color((0x00, 0x57, 0xb7)),
+                StartSquareSpec::Color((0x38, 0xbd, 0xf8)),
+                StartSquareSpec::Color((0xd5, 0x2b, 0x1e)),
+                StartSquareSpec::Color((0xef, 0x44, 0x44)),
+                StartSquareSpec::Color((0xd5, 0x2b, 0x1e)),
+            ],
+            ..Default::default()
+        };
+        forced.apply_to_paths(&cfg_path, &pat_path).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(&pat_path).unwrap()).unwrap();
+        let sq = written["patterns"][STUDIO_PATTERN_ID]["squares"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sq[0], "#282828");
+        assert_eq!(sq[1], "#282828");
+        assert_eq!(sq[2], "#282828");
+        assert_eq!(sq[3], "#ffc659");
+        assert_eq!(sq[6], "#2ad4e1");
+
+        // Writing an uninverted pattern directly to disk is also inverted on load
+        fs::write(
+            &pat_path,
+            r##"{
+  "version": 1,
+  "patterns": {
+    "studio-custom": {
+      "name": "Custom",
+      "squares": ["#ffffff","#ffffff","#ffffff","#0039a6","#0039a6","#0039a6","#d52b1e","#d52b1e","#d52b1e"],
+      "off": "hidden",
+      "glow": null,
+      "anim": "none",
+      "period_ms": 2400
+    }
+  },
+  "rules": []
+}"##,
+        )
+        .unwrap();
+        let reloaded = StartLogoState::load_from_paths(&cfg_path, &pat_path);
+        assert_eq!(reloaded.squares[0], StartSquareSpec::Color((0x28, 0x28, 0x28)));
+        assert_eq!(reloaded.squares[4], StartSquareSpec::Color((0xff, 0xc6, 0x59)));
+        assert_eq!(reloaded.squares[8], StartSquareSpec::Color((0x2a, 0xd4, 0xe1)));
+
+        // 5. All curated presets (Ukrainian Flag, NFUA Sky & Gold, Crimson Esports, Classic Crisp White, etc.) are 100% unaffected
+        for (idx, preset) in START_LOGO_PRESETS.iter().enumerate() {
+            let mut p_st = StartLogoState {
+                preview_bar_dark: Some(true),
+                ..Default::default()
+            };
+            p_st.apply_preset_index(idx);
+            let before = p_st.squares;
+            assert!(
+                !sanitize_logo_tricolor_inversion(&mut p_st.squares, p_st.off_dark, true, (0x38, 0xbd, 0xf8)),
+                "preset {} must never trigger tricolor inversion",
+                preset.id
+            );
+            assert_eq!(p_st.squares, before);
+        }
+        // Empty/erased cells never falsely trigger
+        let mut partial = [Some((0xff, 0xff, 0xff)); 9];
+        partial[2] = None;
+        partial[3] = Some((0x00, 0x39, 0xa6));
+        partial[4] = Some((0x00, 0x39, 0xa6));
+        partial[5] = Some((0x00, 0x39, 0xa6));
+        partial[6] = Some((0xd5, 0x2b, 0x1e));
+        partial[7] = Some((0xd5, 0x2b, 0x1e));
+        partial[8] = Some((0xd5, 0x2b, 0x1e));
+        assert!(!is_prohibited_tricolor_grid(&partial));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_i18n_all_pages_render_without_overlap_in_en_uk_de() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = temp_world("i18n_studio");
+        let assets = root.join("nfua-calc").join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(
+            assets.join("slots.json"),
+            r#"{"format":1,"app":"calc","slots":[{"id":"calc.app","where":"Calculator taskbar icon","sizes":[16,32],"tint":false,"origin":"ours","fallback":"fluent:calculator"}]}"#,
+        )
+        .unwrap();
+        let old_apps = env::var_os("NFUA_APPS_DIR");
+        env::set_var("NFUA_APPS_DIR", &root);
+
+        let scale = 2.0;
+        let pal = Palette::for_mode(false, "#38bdf8");
+        let mut icons = IconLoader::new();
+
+        let assert_disjoint_hits = |hits: &[ui::HitBox], label: &str| {
+            // Skip LiveCanvas container vs explicit handles (LiveCanvas is below explicit buttons).
+            for i in 0..hits.len() {
+                for j in (i + 1)..hits.len() {
+                    if matches!(hits[i].target, HitTarget::LiveCanvas)
+                        || matches!(hits[j].target, HitTarget::LiveCanvas)
+                    {
+                        continue;
+                    }
+                    assert!(
+                        hits[i].rect.intersect(hits[j].rect).is_none(),
+                        "{label}: hitboxes {:?} ({:?}) and {:?} ({:?}) overlap",
+                        hits[i].target,
+                        hits[i].rect,
+                        hits[j].target,
+                        hits[j].rect
+                    );
+                }
+            }
+        };
+
+        for locale in ["en", "uk", "de"] {
+            let _loc = LocaleGuard::set(locale);
+            for (w, h) in [
+                (DEFAULT_W_LOG * 2, DEFAULT_H_LOG * 2),
+                (MIN_W_LOG * 2, MIN_H_LOG * 2),
+            ] {
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let mut view = StudioView::new(false, "dark".into(), "all".into(), None);
+
+                // 1. StartLogo (collapsed + expanded) with sharp 90° cell check
+                view.page = PageId::StartLogo;
+                view.live_ui_style = shell_theme::UiStyle::Modern;
+                view.start_logo.apply_preset_index(1);
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                assert_eq!(
+                    view.hits.iter().filter(|hb| matches!(hb.target, HitTarget::Tab(_))).count(),
+                    4,
+                    "{locale} {w}x{h}: missing header tab"
+                );
+                assert_disjoint_hits(&view.hits, &format!("{locale}/{w}x{h}/StartLogo-collapsed"));
+
+                view.start_logo_advanced_open = true;
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                let _ = view.scroll_by("start_logo_right", 10_000);
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                assert_disjoint_hits(&view.hits, &format!("{locale}/{w}x{h}/StartLogo-expanded"));
+                let qrules = view
+                    .hits
+                    .iter()
+                    .filter(|hb| matches!(hb.target, HitTarget::StartLogoQuickRule(_)))
+                    .count();
+                assert_eq!(qrules, 3, "{locale}/{w}x{h}: all 3 rule example pills must wrap cleanly and stay visible");
+
+                // 2. Presets page with slot editor & details diff open
+                view.page = PageId::Presets;
+                view.selected_color_slot = Some("accent".into());
+                view.show_preset_details = true;
+                view.compare_now = Some(Map::new());
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                assert_disjoint_hits(&view.hits, &format!("{locale}/{w}x{h}/Presets"));
+
+                // 3. Desktop page: all 8 quick elements must exist even at MIN_W_LOG
+                view.page = PageId::Desktop;
+                view.scene = Scene::blank();
+                view.scene.readable.insert("taskbar".into(), Ok(()));
+                view.scene.readable.insert("frames".into(), Ok(()));
+                view.scene.readable.insert("wallpaper".into(), Ok(()));
+                view.scene.set("frames", "title_height", json!(72), false);
+                view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                for eid in [
+                    "title",
+                    "taskbar",
+                    "taskbuttons",
+                    "border",
+                    "startmenu",
+                    "notes",
+                    "desktopicons",
+                    "wallpaper",
+                ] {
+                    assert!(
+                        view.hits
+                            .iter()
+                            .any(|hb| hb.target == HitTarget::LiveSelectElement(eid.to_string())),
+                        "{locale} {w}x{h}: missing Desktop element tab {eid}"
+                    );
+                }
+                assert_disjoint_hits(&view.hits, &format!("{locale}/{w}x{h}/Desktop"));
+
+                // 4. Icons page (normal & --dev with Guidelines)
+                for is_dev in [false, true] {
+                    view.dev = is_dev;
+                    view.page = PageId::Icons;
+                    view.selected_slot = Some("calc.app".into());
+                    view.render(&mut surf, &mut text, &mut icons, &pal, scale);
+                    assert_disjoint_hits(
+                        &view.hits,
+                        &format!("{locale}/{w}x{h}/Icons-dev={is_dev}"),
+                    );
+                }
+            }
+        }
+
+        // Verify homonym guards keep clean labels in Ukrainian
+        {
+            let _loc = LocaleGuard::set("uk");
+            let spec_muted = modern_palette::slot_spec("muted").unwrap();
+            assert_eq!(spec_muted.display_label(), "Muted");
+            let spec_card2 = modern_palette::slot_spec("card2").unwrap();
+            assert_eq!(spec_card2.display_label(), "Elevated");
+            assert_eq!(StartLogoAnim::None.label(), i18n::tr("Off"));
+        }
 
         match old_apps {
             Some(v) => env::set_var("NFUA_APPS_DIR", v),

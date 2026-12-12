@@ -18,6 +18,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -202,11 +203,9 @@ pub fn draw_text_line(
     y: i32,
     max_w: i32,
     s: &str,
-    lpx: f32,
-    scale: f32,
-    role: FontRole,
-    rgb: (u8, u8, u8),
+    style: (f32, f32, FontRole, (u8, u8, u8)),
 ) {
+    let (lpx, scale, role, rgb) = style;
     if max_w <= 2 || s.is_empty() {
         return;
     }
@@ -303,7 +302,7 @@ pub fn draw_button(
     let pad = (8.0 * scale).round() as i32;
     let tx = r.x + ((r.w - tw) / 2).max(pad);
     let ty = r.y + ((r.h - lh) / 2).max(0);
-    draw_text_line(surf, text, tx, ty, (r.w - pad * 2).max(8), label, lpx, scale, role, fg);
+    draw_text_line(surf, text, tx, ty, (r.w - pad * 2).max(8), label, (lpx, scale, role, fg));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,10 +344,7 @@ pub fn draw_pill_badge(
         y + (h - lh) / 2,
         tw + (4.0 * scale).round() as i32,
         label,
-        lpx,
-        scale,
-        FontRole::UiBold,
-        fg,
+        (lpx, scale, FontRole::UiBold, fg),
     );
     (w, h)
 }
@@ -435,10 +431,7 @@ pub fn draw_toggle_pill(
         r.y + (r.h - lh) / 2,
         max_lbl_w,
         label,
-        11.5,
-        scale,
-        FontRole::UiBold,
-        fg,
+        (11.5, scale, FontRole::UiBold, fg),
     );
 }
 
@@ -478,10 +471,7 @@ pub fn draw_text_input(
             ty,
             inner_w,
             placeholder,
-            12.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
+            (12.0, scale, FontRole::UiRegular, pal.text_dim),
         );
     } else if !value.is_empty() {
         draw_text_line(
@@ -491,10 +481,7 @@ pub fn draw_text_input(
             ty,
             inner_w,
             value,
-            12.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text,
+            (12.0, scale, FontRole::UiRegular, pal.text),
         );
     }
     if focused {
@@ -588,8 +575,46 @@ fn try_recv_or_lost<T>(rx: &mpsc::Receiver<Result<T, String>>) -> Option<Result<
     match rx.try_recv() {
         Ok(res) => Some(res),
         Err(mpsc::TryRecvError::Empty) => None,
-        Err(mpsc::TryRecvError::Disconnected) => Some(Err("The background read stopped unexpectedly.".to_string())),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(i18n::tr("The background read stopped unexpectedly.").to_string()))
+        }
     }
+}
+
+pub(crate) fn localize_status(raw: &str) -> String {
+    if i18n::current_locale() == "en" {
+        return raw.to_string();
+    }
+    let tr = i18n::tr_dyn(raw);
+    if tr != raw {
+        return tr.into_owned();
+    }
+    if let Some((head, tail)) = raw.split_once(", ") {
+        if tail.ends_with(" in queue") {
+            if let Some(num) = tail.split_whitespace().next() {
+                return format!(
+                    "{}, {} · {num}",
+                    localize_status(head),
+                    i18n::tr("Documents")
+                );
+            }
+        }
+    }
+    if let Some(mounts) = raw.strip_prefix("Opened at ") {
+        return format!("{} {mounts}", i18n::tr("Opened at"));
+    }
+    if let Some(rest) = raw.strip_prefix("Low battery (") {
+        return format!("{} ({rest}", i18n::tr("Battery"));
+    }
+    if let Some((num, _)) = raw.split_once(" paused document") {
+        return format!("{}: {num}", i18n::tr("Paused documents"));
+    }
+    if let Some((pct, _)) = raw.split_once('%') {
+        if let Ok(n) = pct.trim().parse::<u8>() {
+            return format!("{}: {n}%", i18n::tr("Battery"));
+        }
+    }
+    tr.into_owned()
 }
 
 /// Remaining wait until the next periodic Bluetooth poll (never 0, never negative).
@@ -652,7 +677,7 @@ pub enum DialogOutcome {
     Closed,
     RefreshNeeded(Option<String>),
     OpenDevmgr(Option<String>),
-    OpenPrefs(Tile),
+    OpenPrefs(Box<Tile>),
 }
 
 // =========================================================================
@@ -672,14 +697,18 @@ pub fn show_properties_modal(
     repaint_parent: &mut dyn FnMut(),
 ) -> DialogOutcome {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let title = format!("{} Properties", tile.name);
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Properties", tile.name)
+    } else {
+        format!("{} — {}", tile.name, i18n::tr("Properties"))
+    };
     let has_hw = !tile.functions.is_empty() || tile.devpath.is_some() || tile.kind == "computer";
-    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, s(420) as u32, s(450) as u32) else {
+    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, s(460) as u32, s(460) as u32) else {
         return DialogOutcome::Closed;
     };
     let mut surf = ShmSurface::new(conn);
-    let mut w = s(420) as u32;
-    let mut h = s(450) as u32;
+    let mut w = s(460) as u32;
+    let mut h = s(460) as u32;
     let mut tab = 0usize;
     let mut hx = -1i32;
     let mut hy = -1i32;
@@ -687,15 +716,18 @@ pub fn show_properties_modal(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut outcome = DialogOutcome::Closed;
 
-    let mut rows: Vec<(String, String)> = vec![("Category".into(), tile.category().into())];
+    let mut rows: Vec<(String, String)> = vec![(
+        i18n::tr("Category").into(),
+        i18n::tr_dyn(tile.category()).into_owned(),
+    )];
     let mut seen: std::collections::HashSet<String> = ["Category".into()].into_iter().collect();
     for (k, v) in &tile.details {
         if !v.is_empty() && seen.insert(k.clone()) {
-            rows.push((k.clone(), v.clone()));
+            rows.push((i18n::tr_dyn(k).into_owned(), localize_status(v)));
         }
     }
     if !tile.status.is_empty() && seen.insert("Status".into()) {
-        rows.push(("Status".into(), tile.status.clone()));
+        rows.push((i18n::tr("Status").into(), localize_status(&tile.status)));
     }
 
     let paint = |surf: &mut ShmSurface,
@@ -714,19 +746,27 @@ pub fn show_properties_modal(
 
         // Code C segmented pill tab strip
         let tab_h = s(30);
-        let tab0 = Rect::new(pad, pad, s(96), tab_h);
+        let tab0_lbl = i18n::tr("General");
+        let tab1_lbl = i18n::tr("Hardware");
+        let tab0_w = text.measure_width(tab0_lbl, 12.0, scale, FontRole::UiBold).max(s(64)) + s(28);
+        let tab1_w = text.measure_width(tab1_lbl, 12.0, scale, FontRole::UiBold).max(s(72)) + s(28);
+        let tab0 = Rect::new(pad, pad, tab0_w, tab_h);
         let tab1 = if has_hw {
-            Some(Rect::new(pad + s(102), pad, s(104), tab_h))
+            Some(Rect::new(pad + tab0.w + s(6), pad, tab1_w, tab_h))
         } else {
             None
         };
-        let seg_w = if has_hw { s(210) } else { s(100) };
+        let seg_w = if let Some(t1) = tab1 {
+            t1.x + t1.w - pad + s(4)
+        } else {
+            tab0.w + s(4)
+        };
         let seg = Rect::new(pad - s(2), pad - s(2), seg_w, tab_h + s(4));
         let seg_rad = ModernTokens::radius_px(pal.tok.r_pill, seg.w, seg.h, scale);
         fill_rounded_rect(surf, seg.x, seg.y, seg.w, seg.h, seg_rad, pal.bar_bg);
         stroke_rounded_rect(surf, seg.x, seg.y, seg.w, seg.h, seg_rad, bdr, pal.bar_line);
 
-        for (idx, tr_opt, lbl) in [(0, Some(tab0), "General"), (1, tab1, "Hardware")] {
+        for (idx, tr_opt, lbl) in [(0, Some(tab0), tab0_lbl), (1, tab1, tab1_lbl)] {
             if let Some(tr) = tr_opt {
                 let active = tab == idx;
                 let tr_rad = ModernTokens::radius_px(pal.tok.r_pill, tr.w, tr.h, scale);
@@ -743,7 +783,7 @@ pub fn show_properties_modal(
                 let (_, _, lh) = text.line_metrics(12.0, scale, role);
                 draw_text_line(
                     surf, text, tr.x + (tr.w - tw) / 2, tr.y + (tr.h - lh) / 2,
-                    tr.w - 4, lbl, 12.0, scale, role, fg,
+                    tr.w - 4, lbl, (12.0, scale, role, fg),
                 );
             }
         }
@@ -773,25 +813,25 @@ pub fn show_properties_modal(
             let title_w = (body.w - well_sz - 3 * pad).max(s(60));
             draw_text_line(
                 surf, text, title_x, body.y + pad + s(4),
-                title_w, &tile.name, 15.0, scale, FontRole::UiBold, pal.text,
+                title_w, &tile.name, (15.0, scale, FontRole::UiBold, pal.text),
             );
             let badge_y = body.y + pad + s(28);
             let mut bx = title_x;
             if tile.default {
                 let (bw, _) = draw_pill_badge(
-                    surf, text, bx, badge_y, "Default printer",
+                    surf, text, bx, badge_y, i18n::tr("Default printer"),
                     pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success), scale, pal,
                 );
                 bx += bw + s(6);
             }
             if !tile.problem.is_empty() {
                 draw_pill_badge(
-                    surf, text, bx, badge_y, "Attention",
+                    surf, text, bx, badge_y, i18n::tr("Attention"),
                     pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning), scale, pal,
                 );
             } else if !tile.default {
                 draw_pill_badge(
-                    surf, text, bx, badge_y, tile.category(),
+                    surf, text, bx, badge_y, i18n::tr_dyn(tile.category()).as_ref(),
                     pal.pill_muted_bg, pal.pill_muted_fg, None, scale, pal,
                 );
             }
@@ -800,7 +840,13 @@ pub fn show_properties_modal(
             surf.fill_rect(body.x + pad, sep_y, body.w - 2 * pad, bdr, pal.bar_line);
 
             let mut y = sep_y + s(12);
-            let key_w = s(120);
+            let max_key_w = rows
+                .iter()
+                .map(|(k, _)| text.measure_width(&format!("{k}:"), 12.0, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0)
+                + s(6);
+            let key_w = max_key_w.clamp(s(100), (body.w * 42) / 100);
             let val_x = body.x + pad + key_w + s(8);
             let val_w = body.w - 2 * pad - key_w - s(8);
             let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
@@ -808,21 +854,25 @@ pub fn show_properties_modal(
                 if y + lh > body.y + body.h - s(48) {
                     break;
                 }
-                draw_text_line(surf, text, body.x + pad, y, key_w, &format!("{k}:"), 12.0, scale, FontRole::UiRegular, pal.label_dim);
+                draw_text_line(surf, text, body.x + pad, y, key_w, &format!("{k}:"), (12.0, scale, FontRole::UiRegular, pal.label_dim));
                 let wrapped = wrap_lines(text, v, val_w, 12.0, scale, FontRole::UiRegular, 2);
                 for (li, line) in wrapped.iter().enumerate() {
-                    draw_text_line(surf, text, val_x, y + li as i32 * (lh + s(2)), val_w, line, 12.0, scale, FontRole::UiRegular, pal.text);
+                    draw_text_line(surf, text, val_x, y + li as i32 * (lh + s(2)), val_w, line, (12.0, scale, FontRole::UiRegular, pal.text));
                 }
                 y += (wrapped.len().max(1) as i32) * (lh + s(2)) + s(6);
             }
             if tile.actions.iter().any(|a| a == "prefs") {
-                let pb = Rect::new(body.x + pad, (y + s(8)).min(body.y + body.h - s(40)), s(180), s(30));
-                draw_button(surf, text, pb, "Printing preferences...", scale, pal, pb.contains(hx, hy), true, ButtonStyle::Secondary);
+                let plbl = i18n::tr("Printing preferences...");
+                let pw = (text.measure_width(plbl, 12.0, scale, FontRole::UiRegular) + s(28))
+                    .max(s(180))
+                    .min(body.w - 2 * pad);
+                let pb = Rect::new(body.x + pad, (y + s(8)).min(body.y + body.h - s(40)), pw, s(30));
+                draw_button(surf, text, pb, plbl, scale, pal, pb.contains(hx, hy), true, ButtonStyle::Secondary);
                 prefs_btn = Some(pb);
             }
         } else {
             let mut y = body.y + pad;
-            draw_text_line(surf, text, body.x + pad, y, body.w - 2 * pad, "Device functions", 12.5, scale, FontRole::UiBold, pal.text);
+            draw_text_line(surf, text, body.x + pad, y, body.w - 2 * pad, i18n::tr("Device functions"), (12.5, scale, FontRole::UiBold, pal.text));
             y += s(24);
             let tbl = Rect::new(body.x + pad, y, body.w - 2 * pad, s(166));
             let tbl_r = ModernTokens::radius_px(pal.tok.r_input, tbl.w, tbl.h, scale);
@@ -831,10 +881,10 @@ pub fn show_properties_modal(
             fill_rounded_rect(surf, tbl.x + bdr, tbl.y + bdr, tbl.w - 2 * bdr, hdr_h, (tbl_r - 1).max(0), pal.bar_bg);
             surf.fill_rect(tbl.x + bdr, tbl.y + hdr_h, tbl.w - 2 * bdr, bdr, pal.bar_line);
             stroke_rounded_rect(surf, tbl.x, tbl.y, tbl.w, tbl.h, tbl_r, bdr, pal.bar_line);
-            let col2 = tbl.x + (tbl.w * 58) / 100;
+            let col2 = tbl.x + (tbl.w * 56) / 100;
             let (_, _, hlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            draw_text_line(surf, text, tbl.x + s(10), tbl.y + (hdr_h - hlh) / 2, col2 - tbl.x - s(14), "Name", 11.5, scale, FontRole::UiBold, pal.text_dim);
-            draw_text_line(surf, text, col2 + s(8), tbl.y + (hdr_h - hlh) / 2, tbl.x + tbl.w - col2 - s(14), "Type", 11.5, scale, FontRole::UiBold, pal.text_dim);
+            draw_text_line(surf, text, tbl.x + s(10), tbl.y + (hdr_h - hlh) / 2, col2 - tbl.x - s(14), i18n::tr("Name"), (11.5, scale, FontRole::UiBold, pal.text_dim));
+            draw_text_line(surf, text, col2 + s(8), tbl.y + (hdr_h - hlh) / 2, tbl.x + tbl.w - col2 - s(14), i18n::tr("Type"), (11.5, scale, FontRole::UiBold, pal.text_dim));
             let mut ry = tbl.y + hdr_h + s(5);
             let row_h = s(24);
             let funcs: Vec<(String, String)> = if tile.functions.is_empty() {
@@ -846,26 +896,44 @@ pub fn show_properties_modal(
                 if ry + row_h > tbl.y + tbl.h - s(2) {
                     break;
                 }
-                draw_text_line(surf, text, tbl.x + s(10), ry + s(3), col2 - tbl.x - s(14), fname, 11.5, scale, FontRole::UiRegular, pal.text);
-                draw_text_line(surf, text, col2 + s(8), ry + s(3), tbl.x + tbl.w - col2 - s(14), cat, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+                draw_text_line(surf, text, tbl.x + s(10), ry + s(3), col2 - tbl.x - s(14), fname, (11.5, scale, FontRole::UiRegular, pal.text));
+                draw_text_line(surf, text, col2 + s(8), ry + s(3), tbl.x + tbl.w - col2 - s(14), i18n::tr_dyn(cat).as_ref(), (11.5, scale, FontRole::UiRegular, pal.text_dim));
                 ry += row_h;
             }
             y = tbl.y + tbl.h + s(14);
-            draw_text_line(surf, text, body.x + pad, y, s(74), "Status:", 12.0, scale, FontRole::UiRegular, pal.label_dim);
-            draw_text_line(surf, text, body.x + pad + s(78), y, body.w - 2 * pad - s(78), &tile.status, 12.0, scale, FontRole::UiRegular, pal.text);
+            let st_lbl = i18n::tr("Status:");
+            let loc_lbl = i18n::tr("Location:");
+            let hw_kw = text
+                .measure_width(st_lbl, 12.0, scale, FontRole::UiRegular)
+                .max(text.measure_width(loc_lbl, 12.0, scale, FontRole::UiRegular))
+                + s(6);
+            let hw_kw = hw_kw.clamp(s(74), (body.w * 35) / 100);
+            let hw_vx = body.x + pad + hw_kw + s(6);
+            let hw_vw = (body.w - 2 * pad - hw_kw - s(6)).max(s(80));
+            draw_text_line(surf, text, body.x + pad, y, hw_kw, st_lbl, (12.0, scale, FontRole::UiRegular, pal.label_dim));
+            draw_text_line(surf, text, hw_vx, y, hw_vw, &localize_status(&tile.status), (12.0, scale, FontRole::UiRegular, pal.text));
             y += s(22);
             if let Some(ref dp) = tile.devpath {
-                draw_text_line(surf, text, body.x + pad, y, s(74), "Location:", 12.0, scale, FontRole::UiRegular, pal.label_dim);
-                draw_text_line(surf, text, body.x + pad + s(78), y, body.w - 2 * pad - s(78), dp, 11.0, scale, FontRole::UiRegular, pal.text);
+                draw_text_line(surf, text, body.x + pad, y, hw_kw, loc_lbl, (12.0, scale, FontRole::UiRegular, pal.label_dim));
+                draw_text_line(surf, text, hw_vx, y, hw_vw, dp, (11.0, scale, FontRole::UiRegular, pal.text));
             }
-            let dlabel = if tile.devpath.is_some() { "Device Manager properties" } else { "Open Device Manager" };
-            let db = Rect::new(body.x + body.w - pad - s(196), body.y + body.h - pad - s(30), s(196), s(30));
+            let dlabel = i18n::tr(if tile.devpath.is_some() {
+                "Device Manager properties"
+            } else {
+                "Open Device Manager"
+            });
+            let dw = (text.measure_width(dlabel, 12.0, scale, FontRole::UiRegular) + s(28))
+                .max(s(196))
+                .min(body.w - 2 * pad);
+            let db = Rect::new(body.x + body.w - pad - dw, body.y + body.h - pad - s(30), dw, s(30));
             draw_button(surf, text, db, dlabel, scale, pal, db.contains(hx, hy), true, ButtonStyle::Secondary);
             devmgr_btn = Some(db);
         }
 
-        let ok_btn = Rect::new(w as i32 - pad - s(88), h as i32 - pad - s(30), s(88), s(30));
-        draw_button(surf, text, ok_btn, "OK", scale, pal, ok_btn.contains(hx, hy), true, ButtonStyle::Primary);
+        let ok_lbl = i18n::tr("OK");
+        let ok_w = (text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold) + s(32)).max(s(88));
+        let ok_btn = Rect::new(w as i32 - pad - ok_w, h as i32 - pad - s(30), ok_w, s(30));
+        draw_button(surf, text, ok_btn, ok_lbl, scale, pal, ok_btn.contains(hx, hy), true, ButtonStyle::Primary);
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         (tab0, tab1, prefs_btn, devmgr_btn, ok_btn)
     };
@@ -914,7 +982,7 @@ pub fn show_properties_modal(
                         tab = 1;
                         rects = paint(&mut surf, text, pics, w, h, tab, hx, hy);
                     } else if rects.2.map(|r| r.contains(px, py)).unwrap_or(false) {
-                        outcome = DialogOutcome::OpenPrefs(tile.clone());
+                        outcome = DialogOutcome::OpenPrefs(Box::new(tile.clone()));
                         done = true;
                     } else if rects.3.map(|r| r.contains(px, py)).unwrap_or(false) {
                         outcome = DialogOutcome::OpenDevmgr(tile.devpath.clone());
@@ -971,27 +1039,34 @@ pub fn show_troubleshoot(
     repaint_parent: &mut dyn FnMut(),
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let title = format!("Troubleshoot {}", tile.name);
-    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, s(500) as u32, s(360) as u32) else {
+    let title = format!("{}: {}", i18n::tr("Troubleshoot"), tile.name);
+    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, s(560) as u32, s(380) as u32) else {
         return;
     };
     let results = troubleshoot::checks(tile, page);
     let bad: Vec<_> = results.iter().filter(|r| !r.ok).collect();
     let summary = if bad.is_empty() {
-        "No problems were found.".to_string()
-    } else {
+        i18n::tr("No problems were found.").to_string()
+    } else if i18n::current_locale() == "en" {
         format!(
             "Found {} problem{}. {}",
             bad.len(),
             if bad.len() == 1 { "" } else { "s" },
             bad[0].answer
         )
+    } else {
+        format!(
+            "{}: {} — {}",
+            i18n::tr("Problems"),
+            bad.len(),
+            localize_status(&bad[0].answer)
+        )
     };
 
     let has_problems = !bad.is_empty();
     let mut surf = ShmSurface::new(conn);
-    let mut w = s(500) as u32;
-    let mut h = s(360) as u32;
+    let mut w = s(560) as u32;
+    let mut h = s(380) as u32;
     let mut hx = -1i32;
     let mut hy = -1i32;
     let mut cursors = CursorManager::new(conn, screen_num, scale);
@@ -1004,8 +1079,8 @@ pub fn show_troubleshoot(
         let bdr = s(1).max(1);
         draw_text_line(
             surf, text, pad, pad, w as i32 - 2 * pad,
-            "These checks only look; they change nothing.",
-            12.0, scale, FontRole::UiRegular, pal.text_dim,
+            i18n::tr("These checks only look; they change nothing."),
+            (12.0, scale, FontRole::UiRegular, pal.text_dim),
         );
         let tbl = Rect::new(pad, pad + s(24), w as i32 - 2 * pad, h as i32 - pad - s(134));
         draw_card(surf, tbl.x, tbl.y, tbl.w, tbl.h, scale, &pal.tok);
@@ -1013,10 +1088,23 @@ pub fn show_troubleshoot(
         let tbl_r = ModernTokens::radius_px(pal.tok.r_card, tbl.w, tbl.h, scale);
         fill_rounded_rect(surf, tbl.x + bdr, tbl.y + bdr, tbl.w - 2 * bdr, hdr_h, (tbl_r - 1).max(0), pal.bar_bg);
         surf.fill_rect(tbl.x + bdr, tbl.y + hdr_h, tbl.w - 2 * bdr, bdr, pal.bar_line);
-        let col2 = tbl.x + s(190);
+
+        let ok_lbl = i18n::tr("OK");
+        let issue_lbl = i18n::tr("Issue");
+        let max_badge_w = text
+            .measure_width(ok_lbl, 10.5, scale, FontRole::UiBold)
+            .max(text.measure_width(issue_lbl, 10.5, scale, FontRole::UiBold))
+            + s(30);
+        let max_chk_w = results
+            .iter()
+            .map(|r| text.measure_width(i18n::tr_dyn(&r.check).as_ref(), 11.5, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0);
+        let col1_w = (s(10) + max_badge_w + s(8) + max_chk_w + s(12)).clamp(s(190), (tbl.w * 46) / 100);
+        let col2 = tbl.x + col1_w;
         let (_, _, hlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-        draw_text_line(surf, text, tbl.x + s(12), tbl.y + (hdr_h - hlh) / 2, col2 - tbl.x - s(16), "Check", 11.5, scale, FontRole::UiBold, pal.text_dim);
-        draw_text_line(surf, text, col2 + s(8), tbl.y + (hdr_h - hlh) / 2, tbl.x + tbl.w - col2 - s(16), "Answer", 11.5, scale, FontRole::UiBold, pal.text_dim);
+        draw_text_line(surf, text, tbl.x + s(12), tbl.y + (hdr_h - hlh) / 2, col2 - tbl.x - s(16), i18n::tr("Check"), (11.5, scale, FontRole::UiBold, pal.text_dim));
+        draw_text_line(surf, text, col2 + s(8), tbl.y + (hdr_h - hlh) / 2, tbl.x + tbl.w - col2 - s(16), i18n::tr("Answer"), (11.5, scale, FontRole::UiBold, pal.text_dim));
 
         let mut ry = tbl.y + hdr_h + s(8);
         let (_, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
@@ -1025,9 +1113,9 @@ pub fn show_troubleshoot(
                 break;
             }
             let (lbl, pbg, pfg, pdot) = if r.ok {
-                ("OK", pal.pill_ok_bg, pal.pill_ok_fg, pal.tok.success)
+                (ok_lbl, pal.pill_ok_bg, pal.pill_ok_fg, pal.tok.success)
             } else {
-                ("Issue", pal.pill_danger_bg, pal.pill_danger_fg, pal.tok.danger)
+                (issue_lbl, pal.pill_danger_bg, pal.pill_danger_fg, pal.tok.danger)
             };
             let (pw, ph) = draw_pill_badge(
                 surf, text, tbl.x + s(10), ry - s(2), lbl, pbg, pfg, Some(pdot), scale, pal,
@@ -1035,13 +1123,14 @@ pub fn show_troubleshoot(
             let chk_x = tbl.x + s(10) + pw + s(8);
             draw_text_line(
                 surf, text, chk_x, ry + (ph - lh) / 2 - s(2),
-                (col2 - chk_x - s(8)).max(s(24)), &r.check, 11.5, scale, FontRole::UiRegular, pal.text,
+                (col2 - chk_x - s(8)).max(s(24)), i18n::tr_dyn(&r.check).as_ref(), (11.5, scale, FontRole::UiRegular, pal.text),
             );
-            let lines = wrap_lines(text, &r.answer, tbl.x + tbl.w - col2 - s(16), 11.5, scale, FontRole::UiRegular, 2);
+            let ans_tr = localize_status(&r.answer);
+            let lines = wrap_lines(text, &ans_tr, tbl.x + tbl.w - col2 - s(16), 11.5, scale, FontRole::UiRegular, 2);
             for (li, l) in lines.iter().enumerate() {
                 draw_text_line(
                     surf, text, col2 + s(8), ry + li as i32 * (lh + s(2)),
-                    tbl.x + tbl.w - col2 - s(16), l, 11.5, scale, FontRole::UiRegular, pal.text,
+                    tbl.x + tbl.w - col2 - s(16), l, (11.5, scale, FontRole::UiRegular, pal.text),
                 );
             }
             let row_step = ((lines.len().max(1) as i32) * (lh + s(2))).max(ph);
@@ -1064,12 +1153,14 @@ pub fn show_troubleshoot(
         for (li, l) in slines.iter().enumerate() {
             draw_text_line(
                 surf, text, sum_r.x + s(18), sy0 + li as i32 * (lh + s(2)),
-                sum_r.w - s(28), l, 11.5, scale, FontRole::UiRegular, pal.text,
+                sum_r.w - s(28), l, (11.5, scale, FontRole::UiRegular, pal.text),
             );
         }
 
-        let close_btn = Rect::new(w as i32 - pad - s(92), h as i32 - pad - s(30), s(92), s(30));
-        draw_button(surf, text, close_btn, "Close", scale, pal, close_btn.contains(hx, hy), true, ButtonStyle::Primary);
+        let close_lbl = i18n::tr("Close");
+        let close_w = (text.measure_width(close_lbl, 12.0, scale, FontRole::UiBold) + s(32)).max(s(92));
+        let close_btn = Rect::new(w as i32 - pad - close_w, h as i32 - pad - s(30), close_w, s(30));
+        draw_button(surf, text, close_btn, close_lbl, scale, pal, close_btn.contains(hx, hy), true, ButtonStyle::Primary);
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         close_btn
     };
@@ -1159,9 +1250,10 @@ pub fn show_queue(
         return DialogOutcome::Closed;
     };
     let qname = q0.name.clone();
-    let mut w = s(640) as u32;
-    let mut h = s(280) as u32;
-    let title = format!("{}{}", tile.name, if q0.state == 5 { " - Paused" } else { "" });
+    let mut w = s(720) as u32;
+    let mut h = s(300) as u32;
+    let paused_suf = format!(" — {}", i18n::tr("Paused"));
+    let title = format!("{}{}", tile.name, if q0.state == 5 { paused_suf.as_str() } else { "" });
     let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, w, h) else {
         return DialogOutcome::Closed;
     };
@@ -1193,9 +1285,13 @@ pub fn show_queue(
         surf.fill_rect(0, 0, w as i32, mb_h, pal.bar_bg);
         surf.fill_rect(0, mb_h - bdr, w as i32, bdr, pal.bar_line);
 
-        let m_printer = Rect::new(s(8), s(4), s(68), mb_h - s(8));
-        let m_doc = Rect::new(s(80), s(4), s(86), mb_h - s(8));
-        for (mr, lbl) in [(m_printer, "Printer"), (m_doc, "Document")] {
+        let p_lbl = i18n::tr("Printer");
+        let d_lbl = i18n::tr("Document");
+        let pw_btn = (text.measure_width(p_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(68));
+        let dw_btn = (text.measure_width(d_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(86));
+        let m_printer = Rect::new(s(8), s(4), pw_btn, mb_h - s(8));
+        let m_doc = Rect::new(m_printer.x + m_printer.w + s(4), s(4), dw_btn, mb_h - s(8));
+        for (mr, lbl) in [(m_printer, p_lbl), (m_doc, d_lbl)] {
             if mr.contains(hx, hy) {
                 let rad = ModernTokens::radius_px(pal.tok.r_pill, mr.w, mr.h, scale);
                 fill_rounded_rect(surf, mr.x, mr.y, mr.w, mr.h, rad, pal.hover);
@@ -1203,22 +1299,22 @@ pub fn show_queue(
             }
             let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular);
             let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            draw_text_line(surf, text, mr.x + (mr.w - tw) / 2, mr.y + (mr.h - lh) / 2, mr.w - 4, lbl, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_line(surf, text, mr.x + (mr.w - tw) / 2, mr.y + (mr.h - lh) / 2, mr.w - 4, lbl, (12.0, scale, FontRole::UiRegular, pal.text));
         }
 
         let paused_q = tile.tile_ref.queue.as_ref().map(|q| q.state == 5).unwrap_or(false);
         let jobs = tile.tile_ref.queue.as_ref().map(|q| q.jobs.as_slice()).unwrap_or(&[]);
         let (qlbl, qbg, qfg, qdot) = if paused_q {
-            ("Paused", pal.pill_warn_bg, pal.pill_warn_fg, pal.tok.warning)
+            (i18n::tr("Paused"), pal.pill_warn_bg, pal.pill_warn_fg, pal.tok.warning)
         } else if jobs.iter().any(|j| j.printing) {
-            ("Printing", pal.pill_accent_bg, pal.pill_accent_fg, pal.accent)
+            (i18n::tr("Printing"), pal.pill_accent_bg, pal.pill_accent_fg, pal.accent)
         } else {
-            ("Ready", pal.pill_ok_bg, pal.pill_ok_fg, pal.tok.success)
+            (i18n::tr("Ready"), pal.pill_ok_bg, pal.pill_ok_fg, pal.tok.success)
         };
         let qw_est = text.measure_width(qlbl, 10.5, scale, FontRole::UiBold) + s(28);
         let qph = s(20);
         draw_pill_badge(
-            surf, text, (w as i32 - s(10) - qw_est).max(s(176)), (mb_h - qph) / 2,
+            surf, text, (w as i32 - s(10) - qw_est).max(m_doc.x + m_doc.w + s(8)), (mb_h - qph) / 2,
             qlbl, qbg, qfg, Some(qdot), scale, pal,
         );
 
@@ -1233,26 +1329,26 @@ pub fn show_queue(
         let inner_w = tbl.w - 2 * bdr;
         let x0 = tbl.x + bdr;
         let cols = [
-            (x0, (inner_w * 34) / 100, "Document Name"),
-            (x0 + (inner_w * 34) / 100, (inner_w * 15) / 100, "Status"),
-            (x0 + (inner_w * 49) / 100, (inner_w * 14) / 100, "Owner"),
-            (x0 + (inner_w * 63) / 100, (inner_w * 13) / 100, "Size"),
-            (x0 + (inner_w * 76) / 100, inner_w - (inner_w * 76) / 100, "Submitted"),
+            (x0, (inner_w * 32) / 100, i18n::tr("Document Name")),
+            (x0 + (inner_w * 32) / 100, (inner_w * 17) / 100, i18n::tr("Status")),
+            (x0 + (inner_w * 49) / 100, (inner_w * 14) / 100, i18n::tr("Owner")),
+            (x0 + (inner_w * 63) / 100, (inner_w * 13) / 100, i18n::tr("Size")),
+            (x0 + (inner_w * 76) / 100, inner_w - (inner_w * 76) / 100, i18n::tr("Submitted")),
         ];
         let (_, _, hlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
         for (cx, cw, lbl) in cols {
-            draw_text_line(surf, text, cx + s(10), tbl.y + (hdr_h - hlh) / 2, cw - s(14), lbl, 11.5, scale, FontRole::UiBold, pal.text_dim);
+            draw_text_line(surf, text, cx + s(10), tbl.y + (hdr_h - hlh) / 2, cw - s(14), lbl, (11.5, scale, FontRole::UiBold, pal.text_dim));
         }
 
         let mut row_rects = Vec::new();
         let row_h = s(28);
         let (_, _, rlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
         if jobs.is_empty() {
-            let empty_msg = "No documents in the print queue.";
+            let empty_msg = i18n::tr("No documents in the print queue.");
             let ew = text.measure_width(empty_msg, 12.0, scale, FontRole::UiRegular);
             draw_text_line(
                 surf, text, tbl.x + (tbl.w - ew) / 2, tbl.y + hdr_h + (tbl.h - hdr_h - rlh) / 2,
-                tbl.w - s(24), empty_msg, 12.0, scale, FontRole::UiRegular, pal.text_dim,
+                tbl.w - s(24), empty_msg, (12.0, scale, FontRole::UiRegular, pal.text_dim),
             );
         } else {
             for (idx, j) in jobs.iter().enumerate() {
@@ -1273,15 +1369,15 @@ pub fn show_queue(
                 }
                 let title_txt = if j.title.is_empty() { &j.id } else { &j.title };
                 let ty = rr.y + (rr.h - rlh) / 2;
-                draw_text_line(surf, text, cols[0].0 + s(10), ty, cols[0].1 - s(14), title_txt, 11.5, scale, FontRole::UiRegular, pal.text);
+                draw_text_line(surf, text, cols[0].0 + s(10), ty, cols[0].1 - s(14), title_txt, (11.5, scale, FontRole::UiRegular, pal.text));
                 if j.held {
-                    draw_pill_badge(surf, text, cols[1].0 + s(6), rr.y + (rr.h - s(20)) / 2, "Paused", pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning), scale, pal);
+                    draw_pill_badge(surf, text, cols[1].0 + s(6), rr.y + (rr.h - s(20)) / 2, i18n::tr("Paused"), pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning), scale, pal);
                 } else if j.printing {
-                    draw_pill_badge(surf, text, cols[1].0 + s(6), rr.y + (rr.h - s(20)) / 2, "Printing", pal.pill_accent_bg, pal.pill_accent_fg, Some(pal.accent), scale, pal);
+                    draw_pill_badge(surf, text, cols[1].0 + s(6), rr.y + (rr.h - s(20)) / 2, i18n::tr("Printing"), pal.pill_accent_bg, pal.pill_accent_fg, Some(pal.accent), scale, pal);
                 }
-                draw_text_line(surf, text, cols[2].0 + s(10), ty, cols[2].1 - s(14), &j.user, 11.5, scale, FontRole::UiRegular, pal.text);
-                draw_text_line(surf, text, cols[3].0 + s(10), ty, cols[3].1 - s(14), &format_size(j.size), 11.5, scale, FontRole::UiRegular, pal.text_dim);
-                draw_text_line(surf, text, cols[4].0 + s(10), ty, cols[4].1 - s(14), &j.date, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+                draw_text_line(surf, text, cols[2].0 + s(10), ty, cols[2].1 - s(14), &j.user, (11.5, scale, FontRole::UiRegular, pal.text));
+                draw_text_line(surf, text, cols[3].0 + s(10), ty, cols[3].1 - s(14), &format_size(j.size), (11.5, scale, FontRole::UiRegular, pal.text_dim));
+                draw_text_line(surf, text, cols[4].0 + s(10), ty, cols[4].1 - s(14), &j.date, (11.5, scale, FontRole::UiRegular, pal.text_dim));
                 row_rects.push(rr);
             }
         }
@@ -1291,11 +1387,17 @@ pub fn show_queue(
         surf.fill_rect(0, sb_y, w as i32, sb_h, pal.bar_bg);
         surf.fill_rect(0, sb_y, w as i32, bdr, pal.bar_line);
         let msg = if status_msg.is_empty() {
-            format!("{} document(s) in queue", jobs.len())
+            if jobs.is_empty() {
+                i18n::tr("No documents in the print queue.").to_string()
+            } else if i18n::current_locale() == "en" {
+                format!("{} document(s) in queue", jobs.len())
+            } else {
+                format!("{}: {}", i18n::tr("Documents"), jobs.len())
+            }
         } else {
-            status_msg.to_string()
+            localize_status(status_msg)
         };
-        draw_text_line(surf, text, s(12), sb_y + (sb_h - rlh) / 2, w as i32 - s(24), &msg, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+        draw_text_line(surf, text, s(12), sb_y + (sb_h - rlh) / 2, w as i32 - s(24), &msg, (11.5, scale, FontRole::UiRegular, pal.text_dim));
 
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         (m_printer, m_doc, tbl, row_rects)
@@ -1306,7 +1408,8 @@ pub fn show_queue(
         if let Some(updated) = p.by_id(&format!("printer:{qname}")) {
             *tile = updated.clone();
             let paused = tile.tile_ref.queue.as_ref().map(|q| q.state == 5).unwrap_or(false);
-            let tstr = format!("{}{}", tile.name, if paused { " - Paused" } else { "" });
+            let suf = format!(" — {}", i18n::tr("Paused"));
+            let tstr = format!("{}{}", tile.name, if paused { suf.as_str() } else { "" });
             window_geom::set_window_title(conn, win_id, &tstr);
             true
         } else {
@@ -1367,30 +1470,30 @@ pub fn show_queue(
                             let sel_job = selected.and_then(|i| jobs.get(i));
                             let items = if active_menu == 0 {
                                 vec![
-                                    MenuItem::action("set_default", "Set As Default Printer")
+                                    MenuItem::action("set_default", i18n::tr("Set As Default Printer"))
                                         .with_enabled(!tile.default)
                                         .with_mark(if tile.default { MenuMark::Check } else { MenuMark::None }),
-                                    MenuItem::action("prefs", "Printing Preferences..."),
+                                    MenuItem::action("prefs", i18n::tr("Printing Preferences...")),
                                     MenuItem::Separator,
-                                    MenuItem::action("pause_printer", "Pause Printing")
+                                    MenuItem::action("pause_printer", i18n::tr("Pause Printing"))
                                         .with_mark(if paused { MenuMark::Check } else { MenuMark::None }),
-                                    MenuItem::action("cancel_all", "Cancel All Documents")
+                                    MenuItem::action("cancel_all", i18n::tr("Cancel All Documents"))
                                         .with_enabled(!jobs.is_empty()),
                                     MenuItem::Separator,
-                                    MenuItem::action("properties", "Properties"),
+                                    MenuItem::action("properties", i18n::tr("Properties")),
                                     MenuItem::Separator,
-                                    MenuItem::action("close", "Close"),
+                                    MenuItem::action("close", i18n::tr("Close")),
                                 ]
                             } else {
                                 vec![
-                                    MenuItem::action("hold", "Pause")
+                                    MenuItem::action("hold", i18n::tr("Pause"))
                                         .with_enabled(sel_job.map(|j| !j.held).unwrap_or(false)),
-                                    MenuItem::action("release", "Resume")
+                                    MenuItem::action("release", i18n::tr("Resume"))
                                         .with_enabled(sel_job.map(|j| j.held).unwrap_or(false)),
-                                    MenuItem::action("restart", "Restart")
+                                    MenuItem::action("restart", i18n::tr("Restart"))
                                         .with_enabled(sel_job.is_some()),
                                     MenuItem::Separator,
-                                    MenuItem::action("cancel", "Cancel")
+                                    MenuItem::action("cancel", i18n::tr("Cancel"))
                                         .with_enabled(sel_job.is_some()),
                                 ]
                             };
@@ -1440,10 +1543,14 @@ pub fn show_queue(
                                         }
                                         "cancel_all" => {
                                             let mut re = || { let _ = surf.present(conn, win.window, win.gc, win.depth); };
-                                            let body = format!("Are you sure you want to cancel all documents of {}?", tile.name);
+                                            let body = if i18n::current_locale() == "en" {
+                                                format!("Are you sure you want to cancel all documents of {}?", tile.name)
+                                            } else {
+                                                format!("{} ({})", i18n::tr("Cancel all documents?"), tile.name)
+                                            };
                                             if dialogs::show_confirm_dialog(conn, screen_num, win.window, text, scale, light, &ConfirmOpts {
-                                                title: "Printers", heading: "Cancel all documents?", body: &body,
-                                                confirm_label: "Yes", cancel_label: "No", danger: true,
+                                                title: i18n::tr("Printers"), heading: i18n::tr("Cancel all documents?"), body: &body,
+                                                confirm_label: i18n::tr("Yes"), cancel_label: i18n::tr("No"), danger: true,
                                             }, &mut re) {
                                                 match actions::perform(PerformAction::CancelAll { name: qname.clone() }) {
                                                     Ok(_) => { selected = None; status_msg.clear(); changed = true; let _ = reload_tile(&mut tile, &qname, win.window); }
@@ -1456,10 +1563,14 @@ pub fn show_queue(
                                                 let ok_go = if cmd == "cancel" {
                                                     let mut re = || { let _ = surf.present(conn, win.window, win.gc, win.depth); };
                                                     let jn = if j.title.is_empty() { &j.id } else { &j.title };
-                                                    let body = format!("Are you sure you want to cancel the document {jn}?");
+                                                    let body = if i18n::current_locale() == "en" {
+                                                        format!("Are you sure you want to cancel the document {jn}?")
+                                                    } else {
+                                                        format!("{} ({jn})", i18n::tr("Cancel document?"))
+                                                    };
                                                     dialogs::show_confirm_dialog(conn, screen_num, win.window, text, scale, light, &ConfirmOpts {
-                                                        title: "Printers", heading: "Cancel document?", body: &body,
-                                                        confirm_label: "Yes", cancel_label: "No", danger: true,
+                                                        title: i18n::tr("Printers"), heading: i18n::tr("Cancel document?"), body: &body,
+                                                        confirm_label: i18n::tr("Yes"), cancel_label: i18n::tr("No"), danger: true,
                                                     }, &mut re)
                                                 } else {
                                                     true
@@ -1496,11 +1607,11 @@ pub fn show_queue(
                             let job = tile.tile_ref.queue.as_ref().and_then(|q| q.jobs.get(idx)).cloned();
                             if let Some(j) = job {
                                 let items = vec![
-                                    MenuItem::action("hold", "Pause").with_enabled(!j.held),
-                                    MenuItem::action("release", "Resume").with_enabled(j.held),
-                                    MenuItem::action("restart", "Restart"),
+                                    MenuItem::action("hold", i18n::tr("Pause")).with_enabled(!j.held),
+                                    MenuItem::action("release", i18n::tr("Resume")).with_enabled(j.held),
+                                    MenuItem::action("restart", i18n::tr("Restart")),
                                     MenuItem::Separator,
-                                    MenuItem::action("cancel", "Cancel"),
+                                    MenuItem::action("cancel", i18n::tr("Cancel")),
                                 ];
                                 let mut re = || { let _ = surf.present(conn, win.window, win.gc, win.depth); };
                                 if let Some(cmd) = show_context_menu_with_expose(
@@ -1577,9 +1688,9 @@ pub fn show_prefs(
     };
     let qname = q.name.clone();
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let title = format!("{} Printing Preferences", tile.name);
-    let mut w = s(440) as u32;
-    let mut h = s(360) as u32;
+    let title = format!("{} — {}", tile.name, i18n::tr("Printing preferences"));
+    let mut w = s(460) as u32;
+    let mut h = s(380) as u32;
     let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, &title, w, h) else {
         return DialogOutcome::Closed;
     };
@@ -1597,7 +1708,7 @@ pub fn show_prefs(
 
     let mut opts: Vec<DriverOption> = Vec::new();
     let mut chosen: Vec<usize> = Vec::new();
-    let mut note = "Reading the printer's options...".to_string();
+    let mut note = i18n::tr("Reading the printer's options...").to_string();
     let mut loaded = false;
     let mut scroll = 0usize;
     let mut outcome = DialogOutcome::Closed;
@@ -1625,7 +1736,13 @@ pub fn show_prefs(
         let mut combo_rects = Vec::new();
         let row_h = s(36);
         let max_y = card.y + card.h - s(8);
-        let lbl_w = s(166);
+        let max_lbl_w = opts
+            .iter()
+            .map(|o| text.measure_width(&format!("{}:", i18n::tr_dyn(&o.label)), 12.0, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0)
+            + s(6);
+        let lbl_w = max_lbl_w.clamp(s(140), (card.w * 45) / 100);
         let box_x = card.x + s(14) + lbl_w + s(8);
         let box_w = (card.x + card.w - box_x - s(14)).max(s(80));
         let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
@@ -1636,8 +1753,8 @@ pub fn show_prefs(
                 break;
             }
             draw_text_line(
-                surf, text, card.x + s(14), y + (s(28) - lh) / 2, lbl_w, &format!("{}:", o.label),
-                12.0, scale, FontRole::UiRegular, pal.text,
+                surf, text, card.x + s(14), y + (s(28) - lh) / 2, lbl_w, &format!("{}:", i18n::tr_dyn(&o.label)),
+                (12.0, scale, FontRole::UiRegular, pal.text),
             );
             let cr = Rect::new(box_x, y, box_w, s(28));
             let crad = ModernTokens::radius_px(pal.tok.r_input, cr.w, cr.h, scale);
@@ -1648,7 +1765,7 @@ pub fn show_prefs(
                 if hov { pal.button_border_hover } else { pal.field_border },
             );
             let cur_txt = o.choices.get(chosen[i]).map(String::as_str).unwrap_or("");
-            draw_text_line(surf, text, cr.x + s(10), cr.y + (cr.h - clh) / 2, cr.w - s(28), cur_txt, 11.5, scale, FontRole::UiRegular, pal.text);
+            draw_text_line(surf, text, cr.x + s(10), cr.y + (cr.h - clh) / 2, cr.w - s(28), i18n::tr_dyn(cur_txt).as_ref(), (11.5, scale, FontRole::UiRegular, pal.text));
             draw_chevron(surf, cr.x + cr.w - s(12), cr.y + cr.h / 2, s(7), true, pal.text_dim);
             combo_rects.push((i, cr));
             y += row_h;
@@ -1656,12 +1773,16 @@ pub fn show_prefs(
 
         draw_text_line(
             surf, text, pad, card.y + card.h + s(10), w as i32 - 2 * pad, note,
-            11.5, scale, FontRole::UiRegular, pal.text_dim,
+            (11.5, scale, FontRole::UiRegular, pal.text_dim),
         );
-        let cancel_btn = Rect::new(w as i32 - pad - s(88), h as i32 - pad - s(30), s(88), s(30));
-        let ok_btn = Rect::new(cancel_btn.x - s(8) - s(88), cancel_btn.y, s(88), s(30));
-        draw_button(surf, text, ok_btn, "OK", scale, pal, ok_btn.contains(hx, hy), loaded && !opts.is_empty(), ButtonStyle::Primary);
-        draw_button(surf, text, cancel_btn, "Cancel", scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_lbl = i18n::tr("OK");
+        let cancel_w = (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(88));
+        let ok_w = (text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold) + s(28)).max(s(88));
+        let cancel_btn = Rect::new(w as i32 - pad - cancel_w, h as i32 - pad - s(30), cancel_w, s(30));
+        let ok_btn = Rect::new(cancel_btn.x - s(8) - ok_w, cancel_btn.y, ok_w, s(30));
+        draw_button(surf, text, ok_btn, ok_lbl, scale, pal, ok_btn.contains(hx, hy), loaded && !opts.is_empty(), ButtonStyle::Primary);
+        draw_button(surf, text, cancel_btn, cancel_lbl, scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         (combo_rects, ok_btn, cancel_btn)
     };
@@ -1688,9 +1809,9 @@ pub fn show_prefs(
                             })
                             .collect();
                         opts = v;
-                        note = "These choices are yours alone (other users keep theirs).".to_string();
+                        note = i18n::tr("These choices are yours alone (other users keep theirs).").to_string();
                     }
-                    Ok(_) => note = "This printer has no options to choose.".to_string(),
+                    Ok(_) => note = i18n::tr("This printer has no options to choose.").to_string(),
                     Err(e) => note = e,
                 }
                 rects = paint(&mut surf, text, &opts, &chosen, &note, loaded, scroll, w, h, hx, hy);
@@ -1722,15 +1843,13 @@ pub fn show_prefs(
                     rects = paint(&mut surf, text, &opts, &chosen, &note, loaded, scroll, w, h, hx, hy);
                 }
                 Event::ButtonPress(e) if e.event == win.window => {
-                    if WheelCoalescer::dir_from_button(e.detail).is_some() {
-                        if !opts.is_empty() {
-                            if e.detail == 4 {
-                                scroll = scroll.saturating_sub(1);
-                            } else if e.detail == 5 && scroll + 1 < opts.len() {
-                                scroll += 1;
-                            }
-                            rects = paint(&mut surf, text, &opts, &chosen, &note, loaded, scroll, w, h, hx, hy);
+                    if WheelCoalescer::dir_from_button(e.detail).is_some() && !opts.is_empty() {
+                        if e.detail == 4 {
+                            scroll = scroll.saturating_sub(1);
+                        } else if e.detail == 5 && scroll + 1 < opts.len() {
+                            scroll += 1;
                         }
+                        rects = paint(&mut surf, text, &opts, &chosen, &note, loaded, scroll, w, h, hx, hy);
                     }
                 }
                 Event::ButtonRelease(e) if e.event == win.window && e.detail == 1 => {
@@ -1817,9 +1936,9 @@ pub fn show_add_device(
     repaint_parent: &mut dyn FnMut(),
 ) -> DialogOutcome {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let mut w = s(520) as u32;
+    let mut w = s(560) as u32;
     let mut h = s(380) as u32;
-    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, "Add a device", w, h) else {
+    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, i18n::tr("Add a device"), w, h) else {
         return DialogOutcome::Closed;
     };
     let mut surf = ShmSurface::new(conn);
@@ -1830,7 +1949,7 @@ pub fn show_add_device(
     let mut outcome = DialogOutcome::Closed;
 
     let mut bt_state_code = String::new();
-    let mut state_text = "Reading Bluetooth...".to_string();
+    let mut state_text = i18n::tr("Reading Bluetooth...").to_string();
     let mut adapter: Option<String> = None;
     let mut searching = false;
     let mut working = false;
@@ -1861,13 +1980,13 @@ pub fn show_add_device(
                     });
                 }
             }
-            *state_text = "Searching for Bluetooth devices. Make sure your device is turned on and can be found (often a button on it starts pairing).".to_string();
+            *state_text = i18n::tr("Searching for Bluetooth devices. Make sure your device is turned on and can be found (often a button on it starts pairing).").to_string();
         } else {
             *state_text = match s_code.as_str() {
-                "off" => "Bluetooth is off. Turn it on to look for devices.".to_string(),
-                "no-adapter" => "This PC has no Bluetooth adapter, so no wireless device can be added. Plug in a Bluetooth adapter and try again.".to_string(),
-                "no-service" => "The Bluetooth service (BlueZ) is not running on this PC.".to_string(),
-                _ => format!("Bluetooth cannot be read: {}", st.why),
+                "off" => i18n::tr("Bluetooth is off. Turn it on to look for devices.").to_string(),
+                "no-adapter" => i18n::tr("This PC has no Bluetooth adapter, so no wireless device can be added. Plug in a Bluetooth adapter and try again.").to_string(),
+                "no-service" => i18n::tr("The Bluetooth service (BlueZ) is not running on this PC.").to_string(),
+                _ => format!("{}: {}", i18n::tr("Bluetooth cannot be read"), st.why),
             };
         }
         let keep_path = selected.and_then(|i| devices.get(i)).map(|d| d.path.clone());
@@ -1903,17 +2022,17 @@ pub fn show_add_device(
         let pad = s(14);
         let bdr = s(1).max(1);
 
-        let heading = "Choose a device to add to this PC";
-        draw_text_line(
-            surf, text, pad, pad, w as i32 - 2 * pad - s(110),
-            heading, 15.0, scale, FontRole::UiBold, pal.text,
-        );
         let (blbl, bbg, bfg, bdot) = match bt_code {
-            "on" => ("Bluetooth On", pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success)),
-            "off" => ("Bluetooth Off", pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning)),
-            _ => ("Unavailable", pal.pill_muted_bg, pal.pill_muted_fg, None),
+            "on" => (i18n::tr("Bluetooth On"), pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success)),
+            "off" => (i18n::tr("Bluetooth Off"), pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning)),
+            _ => (i18n::tr("Unavailable"), pal.pill_muted_bg, pal.pill_muted_fg, None),
         };
-        let bpw = text.measure_width(blbl, 10.5, scale, FontRole::UiBold) + s(28);
+        let bpw = text.measure_width(blbl, 10.5, scale, FontRole::UiBold) + s(30);
+        let heading = i18n::tr("Choose a device to add to this PC");
+        draw_text_line(
+            surf, text, pad, pad, (w as i32 - 2 * pad - bpw - s(10)).max(s(80)),
+            heading, (15.0, scale, FontRole::UiBold, pal.text),
+        );
         draw_pill_badge(
             surf, text, w as i32 - pad - bpw, pad + s(1), blbl, bbg, bfg, bdot, scale, pal,
         );
@@ -1922,7 +2041,7 @@ pub fn show_add_device(
         let slines = wrap_lines(text, st_txt, w as i32 - 2 * pad, 11.5, scale, FontRole::UiRegular, 3);
         let mut y = pad + s(30);
         for l in &slines {
-            draw_text_line(surf, text, pad, y, w as i32 - 2 * pad, l, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            draw_text_line(surf, text, pad, y, w as i32 - 2 * pad, l, (11.5, scale, FontRole::UiRegular, pal.text_dim));
             y += lh + s(2);
         }
 
@@ -1932,11 +2051,11 @@ pub fn show_add_device(
         let mut row_rects = Vec::new();
         let row_h = s(52);
         if devices.is_empty() && bt_code == "on" {
-            let scan_txt = "Scanning for nearby Bluetooth devices...";
+            let scan_txt = i18n::tr("Scanning for nearby Bluetooth devices...");
             let sw = text.measure_width(scan_txt, 12.0, scale, FontRole::UiRegular);
             draw_text_line(
                 surf, text, lst.x + (lst.w - sw) / 2, lst.y + (lst.h - lh) / 2,
-                lst.w - s(24), scan_txt, 12.0, scale, FontRole::UiRegular, pal.text_dim,
+                lst.w - s(24), scan_txt, (12.0, scale, FontRole::UiRegular, pal.text_dim),
             );
         }
         for (i, d) in devices.iter().enumerate() {
@@ -1963,23 +2082,34 @@ pub fn show_add_device(
             fill_rounded_rect(surf, wx, wy, well_sz, well_sz, well_r, pal.tok.card2);
             let pm = pics.get(slot, s(24) as u32, false, false, pal.text);
             surf.blit_icon(wx + (well_sz - s(24)) / 2, wy + (well_sz - s(24)) / 2, &pm);
-            draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(7), rr.w - well_sz - s(30), &d.name, 12.0, scale, FontRole::UiBold, pal.text);
-            draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(25), rr.w - well_sz - s(30), cat, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+            draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(7), rr.w - well_sz - s(30), &d.name, (12.0, scale, FontRole::UiBold, pal.text));
+            let sub_bt = if d.address.is_empty() {
+                i18n::tr(cat).to_string()
+            } else {
+                format!("{}  ·  {}", i18n::tr(cat), d.address)
+            };
+            draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(25), rr.w - well_sz - s(30), &sub_bt, (11.0, scale, FontRole::UiRegular, pal.text_dim));
             row_rects.push(rr);
         }
 
         let btn_y = h as i32 - pad - s(30);
+        let p_lbl = i18n::tr("Turn on Bluetooth");
+        let p_w = (text.measure_width(p_lbl, 11.5, scale, FontRole::UiBold) + s(58)).max(s(178));
         let power_btn = if bt_code == "off" {
-            let pb = Rect::new(pad, btn_y, s(178), s(30));
-            draw_toggle_pill(surf, text, pb, "Turn on Bluetooth", false, pb.contains(hx, hy), !working, scale, pal);
+            let pb = Rect::new(pad, btn_y, p_w, s(30));
+            draw_toggle_pill(surf, text, pb, p_lbl, false, pb.contains(hx, hy), !working, scale, pal);
             Some(pb)
         } else {
             None
         };
-        let cancel_btn = Rect::new(w as i32 - pad - s(88), btn_y, s(88), s(30));
-        let next_btn = Rect::new(cancel_btn.x - s(8) - s(88), btn_y, s(88), s(30));
-        draw_button(surf, text, next_btn, "Next", scale, pal, next_btn.contains(hx, hy), selected.is_some() && !working, ButtonStyle::Primary);
-        draw_button(surf, text, cancel_btn, "Cancel", scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
+        let cancel_lbl = i18n::tr("Cancel");
+        let next_lbl = i18n::tr("Next");
+        let cancel_w = (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(88));
+        let next_w = (text.measure_width(next_lbl, 12.0, scale, FontRole::UiBold) + s(28)).max(s(88));
+        let cancel_btn = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, s(30));
+        let next_btn = Rect::new(cancel_btn.x - s(8) - next_w, btn_y, next_w, s(30));
+        draw_button(surf, text, next_btn, next_lbl, scale, pal, next_btn.contains(hx, hy), selected.is_some() && !working, ButtonStyle::Primary);
+        draw_button(surf, text, cancel_btn, cancel_lbl, scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         (row_rects, power_btn, next_btn, cancel_btn)
     };
@@ -2047,8 +2177,48 @@ pub fn show_add_device(
                         }
                     } else if rects.2.contains(px, py) && !working {
                         if let Some(d) = selected.and_then(|i| devices.get(i)).cloned() {
+                            let heading = if i18n::current_locale() == "en" {
+                                format!("Pair {}?", d.name)
+                            } else {
+                                format!("{}: {}?", i18n::tr("Add a device"), d.name)
+                            };
+                            let body = if i18n::current_locale() == "en" {
+                                format!(
+                                    "Connect and pair Bluetooth device {} ({})?",
+                                    d.name,
+                                    if d.address.is_empty() { "unknown MAC" } else { d.address.as_str() }
+                                )
+                            } else {
+                                format!("{} ({})", d.name, d.address)
+                            };
+                            let mut rep_pair = || {
+                                let _ = surf.present(conn, win.window, win.gc, win.depth);
+                            };
+                            if !dialogs::show_confirm_dialog(
+                                conn,
+                                screen_num,
+                                win.window,
+                                text,
+                                scale,
+                                pal.light,
+                                &ConfirmOpts {
+                                    title: i18n::tr("Add a device"),
+                                    heading: &heading,
+                                    body: &body,
+                                    confirm_label: i18n::tr("Yes"),
+                                    cancel_label: i18n::tr("No"),
+                                    danger: false,
+                                },
+                                &mut rep_pair,
+                            ) {
+                                continue;
+                            }
                             working = true;
-                            state_text = format!("Connecting to {}...", d.name);
+                            state_text = if i18n::current_locale() == "en" {
+                                format!("Connecting to {}...", d.name)
+                            } else {
+                                format!("{}: {}...", i18n::tr("Connecting"), d.name)
+                            };
                             rects = paint(&mut surf, text, pics, &bt_state_code, &state_text, &devices, selected, working, w, h, hx, hy);
                             match actions::perform(PerformAction::Pair { device: d.path }) {
                                 Ok(msg) => {
@@ -2057,7 +2227,7 @@ pub fn show_add_device(
                                 }
                                 Err(err) => {
                                     working = false;
-                                    state_text = format!("{} could not be added: {err}", d.name);
+                                    state_text = format!("{}: {err}", d.name);
                                     rects = paint(&mut surf, text, pics, &bt_state_code, &state_text, &devices, selected, working, w, h, hx, hy);
                                 }
                             }
@@ -2124,9 +2294,9 @@ pub fn show_add_printer(
     repaint_parent: &mut dyn FnMut(),
 ) -> DialogOutcome {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let mut w = s(540) as u32;
-    let mut h = s(400) as u32;
-    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, "Add a printer", w, h) else {
+    let mut w = s(580) as u32;
+    let mut h = s(420) as u32;
+    let Ok(win) = spawn_transient_dialog(conn, screen_num, parent, i18n::tr("Add a printer"), w, h) else {
         return DialogOutcome::Closed;
     };
     let mut surf = ShmSurface::new(conn);
@@ -2157,7 +2327,7 @@ pub fn show_add_printer(
 
     let (tx, rx) = mpsc::channel::<Result<Vec<DiscoveredPrinter>, String>>();
     let mut devs: Vec<DiscoveredPrinter> = Vec::new();
-    let mut state_txt = "Searching for printers...".to_string();
+    let mut state_txt = i18n::tr("Searching for printers...").to_string();
     let mut loaded = false;
 
     if svc == "on" {
@@ -2177,17 +2347,30 @@ pub fn show_add_printer(
     } else if svc == "off" {
         loaded = true;
         devs = std::mem::take(&mut zc);
-        state_txt = format!(
-            "{} Printing is off: adding a printer turns it on.",
-            if devs.is_empty() {
-                "No printers were found.".to_string()
-            } else {
-                format!("Found {} printer{}.", devs.len(), if devs.len() == 1 { "" } else { "s" })
-            }
-        );
+        state_txt = if devs.is_empty() {
+            format!(
+                "{} {}",
+                i18n::tr("No printers were found."),
+                i18n::tr("Printing is off")
+            )
+        } else if i18n::current_locale() == "en" {
+            format!(
+                "Found {} printer{}. Printing is off: adding a printer turns it on.",
+                devs.len(),
+                if devs.len() == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{}: {} ({}) — {}",
+                i18n::tr("Found"),
+                devs.len(),
+                i18n::tr("Printers"),
+                i18n::tr("Printing is off")
+            )
+        };
     } else {
         loaded = true;
-        state_txt = cups::service_text(&svc).to_string();
+        state_txt = i18n::tr(cups::service_text(&svc)).to_string();
     }
 
     let mut wizard_page = 0usize; // 0 = list, 1 = manual uri, 2 = name
@@ -2223,11 +2406,11 @@ pub fn show_add_printer(
         let mut manual_btn = None;
 
         // Top wizard step indicator pill
-        let step_lbl = match wp {
+        let step_lbl = i18n::tr(match wp {
             0 => "Step 1 of 3",
             1 => "Step 2 of 3",
             _ => "Step 3 of 3",
-        };
+        });
         let spw = text.measure_width(step_lbl, 10.5, scale, FontRole::UiBold) + s(20);
         draw_pill_badge(
             surf, text, w as i32 - pad - spw, pad + s(1), step_lbl,
@@ -2235,9 +2418,16 @@ pub fn show_add_printer(
         );
 
         if wp == 0 {
-            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), "Select a printer to add to this PC", 15.0, scale, FontRole::UiBold, pal.text);
-            draw_text_line(surf, text, pad, pad + s(28), w as i32 - 2 * pad, st_txt, 11.5, scale, FontRole::UiRegular, pal.text_dim);
-            let lst = Rect::new(pad, pad + s(54), w as i32 - 2 * pad, (h as i32 - pad - s(144)).max(s(80)));
+            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), i18n::tr("Select a printer to add to this PC"), (15.0, scale, FontRole::UiBold, pal.text));
+            let st_lines = wrap_lines(text, st_txt, w as i32 - 2 * pad, 11.5, scale, FontRole::UiRegular, 2);
+            let (_, _, slh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+            let mut sy = pad + s(28);
+            for l in &st_lines {
+                draw_text_line(surf, text, pad, sy, w as i32 - 2 * pad, l, (11.5, scale, FontRole::UiRegular, pal.text_dim));
+                sy += slh + s(2);
+            }
+            let lst_y = (sy + s(6)).max(pad + s(54));
+            let lst = Rect::new(pad, lst_y, w as i32 - 2 * pad, (h as i32 - lst_y - s(88)).max(s(80)));
             draw_card(surf, lst.x, lst.y, lst.w, lst.h, scale, &pal.tok);
             let row_h = s(50);
             for (i, d) in devs.iter().enumerate() {
@@ -2264,11 +2454,15 @@ pub fn show_add_printer(
                 let pm = pics.get("devices.printer", s(24) as u32, false, false, pal.text);
                 surf.blit_icon(wx + (well_sz - s(24)) / 2, wy + (well_sz - s(24)) / 2, &pm);
                 let title_l = if !d.info.is_empty() { &d.info } else if !d.make.is_empty() { &d.make } else { &d.uri };
-                draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(6), rr.w - well_sz - s(30), title_l, 12.0, scale, FontRole::UiBold, pal.text);
-                draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(24), rr.w - well_sz - s(30), &d.uri, 10.5, scale, FontRole::UiRegular, pal.text_dim);
+                draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(6), rr.w - well_sz - s(30), title_l, (12.0, scale, FontRole::UiBold, pal.text));
+                draw_text_line(surf, text, wx + well_sz + s(10), rr.y + s(24), rr.w - well_sz - s(30), &d.uri, (10.5, scale, FontRole::UiRegular, pal.text_dim));
                 row_rects.push(rr);
             }
-            let mb = Rect::new(pad, lst.y + lst.h + s(8), s(258), s(26));
+            let mb_lbl = i18n::tr("The printer that I want isn't listed");
+            let mb_w = (text.measure_width(mb_lbl, 11.5, scale, FontRole::UiBold) + s(20))
+                .max(s(258))
+                .min(w as i32 - 2 * pad);
+            let mb = Rect::new(pad, lst.y + lst.h + s(8), mb_w, s(26));
             let can_manual = svc == "on" || svc == "off";
             if can_manual && mb.contains(hx, hy) {
                 let mrad = ModernTokens::radius_px(pal.tok.r_pill, mb.w, mb.h, scale);
@@ -2276,37 +2470,45 @@ pub fn show_add_printer(
             }
             let mcol = if can_manual { pal.link } else { pal.text_dim };
             let (_, _, mlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-            draw_text_line(surf, text, mb.x + s(8), mb.y + (mb.h - mlh) / 2, mb.w - s(16), "The printer that I want isn't listed", 11.5, scale, FontRole::UiBold, mcol);
+            draw_text_line(surf, text, mb.x + s(8), mb.y + (mb.h - mlh) / 2, mb.w - s(16), mb_lbl, (11.5, scale, FontRole::UiBold, mcol));
             manual_btn = Some(mb);
         } else if wp == 1 {
-            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), "Enter a printer address", 15.0, scale, FontRole::UiBold, pal.text);
+            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), i18n::tr("Enter a printer address"), (15.0, scale, FontRole::UiBold, pal.text));
             let card = Rect::new(pad, pad + s(34), w as i32 - 2 * pad, (h as i32 - pad - s(92)).max(s(120)));
             draw_card(surf, card.x, card.y, card.w, card.h, scale, &pal.tok);
             let lines = wrap_lines(
                 text,
-                "Type the printer's address (it must understand driverless printing, as almost every network printer made since 2012 does):",
-                card.w - s(28), 12.0, scale, FontRole::UiRegular, 3,
+                i18n::tr("Type the printer's address (it must understand driverless printing, as almost every network printer made since 2012 does):"),
+                card.w - s(28), 12.0, scale, FontRole::UiRegular, 4,
             );
             let mut y = card.y + s(16);
             let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
             for l in &lines {
-                draw_text_line(surf, text, card.x + s(14), y, card.w - s(28), l, 12.0, scale, FontRole::UiRegular, pal.text_dim);
+                draw_text_line(surf, text, card.x + s(14), y, card.w - s(28), l, (12.0, scale, FontRole::UiRegular, pal.text_dim));
                 y += lh + s(3);
             }
             y += s(16);
-            draw_text_line(surf, text, card.x + s(14), y + (s(32) - lh) / 2, s(74), "Address:", 12.0, scale, FontRole::UiBold, pal.text);
-            let inp = Rect::new(card.x + s(94), y, card.w - s(108), s(32));
+            let addr_lbl = i18n::tr("Address:");
+            let alw = (text.measure_width(addr_lbl, 12.0, scale, FontRole::UiBold) + s(4))
+                .clamp(s(74), (card.w * 35) / 100);
+            draw_text_line(surf, text, card.x + s(14), y + (s(32) - lh) / 2, alw, addr_lbl, (12.0, scale, FontRole::UiBold, pal.text));
+            let inp_x = card.x + s(14) + alw + s(8);
+            let inp = Rect::new(inp_x, y, (card.x + card.w - inp_x - s(14)).max(s(120)), s(32));
             draw_text_input(
                 surf, text, inp, uri_in, "ipp://192.0.2.10/ipp/print", true, inp.contains(hx, hy), scale, pal,
             );
         } else {
-            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), "Type a printer name", 15.0, scale, FontRole::UiBold, pal.text);
+            draw_text_line(surf, text, pad, pad, w as i32 - 2 * pad - spw - s(8), i18n::tr("Type a printer name"), (15.0, scale, FontRole::UiBold, pal.text));
             let card = Rect::new(pad, pad + s(34), w as i32 - 2 * pad, (h as i32 - pad - s(92)).max(s(120)));
             draw_card(surf, card.x, card.y, card.w, card.h, scale, &pal.tok);
             let y = card.y + s(24);
             let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            draw_text_line(surf, text, card.x + s(14), y + (s(32) - lh) / 2, s(96), "Printer name:", 12.0, scale, FontRole::UiBold, pal.text);
-            let inp = Rect::new(card.x + s(116), y, card.w - s(130), s(32));
+            let p_lbl = i18n::tr("Printer name:");
+            let plw = (text.measure_width(p_lbl, 12.0, scale, FontRole::UiBold) + s(4))
+                .clamp(s(96), (card.w * 40) / 100);
+            draw_text_line(surf, text, card.x + s(14), y + (s(32) - lh) / 2, plw, p_lbl, (12.0, scale, FontRole::UiBold, pal.text));
+            let inp_x = card.x + s(14) + plw + s(8);
+            let inp = Rect::new(inp_x, y, (card.x + card.w - inp_x - s(14)).max(s(120)), s(32));
             draw_text_input(
                 surf, text, inp, name_in, "Office_Printer", true, inp.contains(hx, hy), scale, pal,
             );
@@ -2318,17 +2520,23 @@ pub fn show_add_printer(
                 let (_, _, elh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
                 let ey0 = err_r.y + (err_r.h - elines.len() as i32 * (elh + s(2))) / 2;
                 for (li, l) in elines.iter().enumerate() {
-                    draw_text_line(surf, text, err_r.x + s(18), ey0 + li as i32 * (elh + s(2)), err_r.w - s(28), l, 11.5, scale, FontRole::UiRegular, pal.pill_danger_fg);
+                    draw_text_line(surf, text, err_r.x + s(18), ey0 + li as i32 * (elh + s(2)), err_r.w - s(28), l, (11.5, scale, FontRole::UiRegular, pal.pill_danger_fg));
                 }
             }
         }
 
         let btn_y = h as i32 - pad - s(30);
-        let cancel_btn = Rect::new(w as i32 - pad - s(88), btn_y, s(88), s(30));
-        let next_btn = Rect::new(cancel_btn.x - s(8) - s(88), btn_y, s(88), s(30));
+        let cancel_lbl = i18n::tr("Cancel");
+        let next_lbl = i18n::tr(if wp == 2 { "Add" } else { "Next" });
+        let back_lbl = i18n::tr("Back");
+        let cancel_w = (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(88));
+        let next_w = (text.measure_width(next_lbl, 12.0, scale, FontRole::UiBold) + s(28)).max(s(88));
+        let back_w = (text.measure_width(back_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(88));
+        let cancel_btn = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, s(30));
+        let next_btn = Rect::new(cancel_btn.x - s(8) - next_w, btn_y, next_w, s(30));
         let back_btn = if wp > 0 {
-            let bb = Rect::new(next_btn.x - s(8) - s(88), btn_y, s(88), s(30));
-            draw_button(surf, text, bb, "Back", scale, pal, bb.contains(hx, hy), true, ButtonStyle::Secondary);
+            let bb = Rect::new(next_btn.x - s(8) - back_w, btn_y, back_w, s(30));
+            draw_button(surf, text, bb, back_lbl, scale, pal, bb.contains(hx, hy), true, ButtonStyle::Secondary);
             Some(bb)
         } else {
             None
@@ -2338,8 +2546,8 @@ pub fn show_add_printer(
             1 => uri_in.contains("://"),
             _ => !name_in.trim().is_empty(),
         };
-        draw_button(surf, text, next_btn, if wp == 2 { "Add" } else { "Next" }, scale, pal, next_btn.contains(hx, hy), next_ok, ButtonStyle::Primary);
-        draw_button(surf, text, cancel_btn, "Cancel", scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
+        draw_button(surf, text, next_btn, next_lbl, scale, pal, next_btn.contains(hx, hy), next_ok, ButtonStyle::Primary);
+        draw_button(surf, text, cancel_btn, cancel_lbl, scale, pal, cancel_btn.contains(hx, hy), true, ButtonStyle::Secondary);
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         (row_rects, manual_btn, back_btn, next_btn, cancel_btn)
     };
@@ -2376,12 +2584,14 @@ pub fn show_add_printer(
                             selected = devs.iter().position(|d| &d.uri == want_uri);
                         }
                         state_txt = if devs.is_empty() {
-                            "No printers were found.".to_string()
-                        } else {
+                            i18n::tr("No printers were found.").to_string()
+                        } else if i18n::current_locale() == "en" {
                             format!("Found {} printer{}.", devs.len(), if devs.len() == 1 { "" } else { "s" })
+                        } else {
+                            format!("{}: {} ({})", i18n::tr("Found"), devs.len(), i18n::tr("Printers"))
                         };
                     }
-                    Err(e) => state_txt = format!("Searching failed: {e}"),
+                    Err(e) => state_txt = format!("{}: {e}", i18n::tr("Failure")),
                 }
                 rects = paint(&mut surf, text, pics, wizard_page, &state_txt, &devs, selected, &uri_input, &name_input, &error_note, w, h, hx, hy);
             }

@@ -3,6 +3,7 @@
 use crate::draw;
 use crate::theme::Palette;
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
@@ -153,7 +154,7 @@ pub fn ask_text<F: FnMut()>(
             | EventMask::POINTER_MOTION,
     )
     .ok()?;
-    let _ = window_geom::set_window_title(conn, win.window, title);
+    window_geom::set_window_title(conn, win.window, title);
     let _ = conn.change_property(
         x11rb::protocol::xproto::PropMode::REPLACE,
         win.window,
@@ -172,7 +173,14 @@ pub fn ask_text<F: FnMut()>(
 
     let pad = sc(20);
     let btn_h = sc(32);
-    let btn_w = sc(92);
+    let ok_lbl = i18n::tr("Confirm");
+    let cancel_lbl = i18n::tr("Cancel");
+    let max_btn_w = ((ww as i32 - pad * 2 - sc(10)) / 2).max(sc(92));
+    let btn_w = (text
+        .measure_width(ok_lbl, 11.5, scale, FontRole::UiBold)
+        .max(text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiRegular))
+        + sc(28))
+    .clamp(sc(92), max_btn_w);
     let cancel_r = (ww as i32 - pad - btn_w * 2 - sc(10), wh as i32 - pad - btn_h, btn_w, btn_h);
     let ok_r = (ww as i32 - pad - btn_w, wh as i32 - pad - btn_h, btn_w, btn_h);
 
@@ -238,8 +246,8 @@ pub fn ask_text<F: FnMut()>(
 
         // Secondary Cancel pill & Primary Accent OK pill
         let buttons = [
-            (0usize, ok_r, "Confirm", true),
-            (1usize, cancel_r, "Cancel", false),
+            (0usize, ok_r, ok_lbl, true),
+            (1usize, cancel_r, cancel_lbl, false),
         ];
         for (idx, (rx, ry, rw, rh), lbl, primary) in buttons {
             let hovered = hov == Some(idx);
@@ -274,7 +282,7 @@ pub fn ask_text<F: FnMut()>(
 
     paint(&mut surf, text, &buf, hover_btn);
     let _ = conn.map_window(win.window);
-    let _ = window_geom::raise_and_activate(conn, screen.root, win.window);
+    window_geom::raise_and_activate(conn, screen.root, win.window);
     let _ = conn.flush();
 
     let xfd = conn.stream().as_raw_fd();

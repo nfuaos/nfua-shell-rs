@@ -1,0 +1,11 @@
+#!/bin/sh
+# NFUA OS: start a snapshot as a read-only trial (an overlay over the snapshot; nothing on disk changes).
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+case " $(cat /proc/cmdline) " in *" nfua.snapshot="*) ;; *) exit 0 ;; esac
+. /scripts/functions
+if ! /usr/libexec/nfua/nfua-snapshot initrd-overlay --rootmnt "${rootmnt}"; then
+    log_failure_msg "NFUA OS: the snapshot could not be started; starting the current system instead"
+    /usr/libexec/nfua/nfua-snapshot initrd-fallback --rootmnt "${rootmnt}" || panic "NFUA OS: no system to start"
+fi

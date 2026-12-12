@@ -6,7 +6,7 @@
 //! - Drift-free `WindowGeomStore`, HiDPI `CursorManager`, `WheelCoalescer`, `ClipboardManager`
 //! - Full Device Properties modal (`General`, `Driver`, `Details`, `Events`, `Resources`) + Driver File Details
 //! - Full-Control safety engine: hard blocks display GPU & system disk/swap, red warnings + typed `"disable"`
-//!   for mounted disks, 15s keep-or-revert for keyboards/mice, strict `CLAUDE*`/`ANTIGRAVITY*` read-only gate,
+//!   for mounted disks, 15s keep-or-revert for keyboards/mice, strict agent-session read-only gate,
 //!   polkit-gated D-Bus helper `io.github.nfuaos.DevMgr1`
 
 mod confirm_dialog;
@@ -42,6 +42,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark, MenuOutcome};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -177,6 +178,7 @@ fn save_state(view: ViewMode, show_hidden: bool) {
     let _ = config::atomic_write_json(&path, &map);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_status_map(
     visible: bool,
     view: ViewMode,
@@ -587,10 +589,12 @@ fn attach_xembed(conn: &RustConnection, win: Window, slot: Window) -> Result<(u3
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let args: Vec<String> = env::args().skip(1).collect();
     let sock = ipc::socket_path(APP, false);
@@ -699,6 +703,7 @@ fn __nfua_orig_main() {
 }
 
 fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), String> {
+    i18n::reload_active_locale();
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(1.0);
@@ -736,10 +741,10 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
 
     // Geometry restore (zero drift, zero flash!)
     let geom_store = WindowGeomStore::for_app(APP).ok();
-    let def_w = (640.0 * scale).round() as u32;
-    let def_h = (480.0 * scale).round() as u32;
-    let min_w = (420.0 * scale).round() as u32;
-    let min_h = (300.0 * scale).round() as u32;
+    let def_w = (920.0 * scale).round() as u32;
+    let def_h = (580.0 * scale).round() as u32;
+    let min_w = (460.0 * scale).round() as u32;
+    let min_h = (320.0 * scale).round() as u32;
 
     let (wx, wy, mut ww, mut wh) = if cli.embed_into.is_some() {
         (0, 0, def_w, def_h)
@@ -763,7 +768,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     let zw = window_geom::create_zero_flicker_window(
         &conn, screen_num, wx, wy, ww, wh, min_w, min_h, None, ev_mask,
     )?;
-    window_geom::set_window_title(&conn, zw.window, TITLE);
+    window_geom::set_window_title(&conn, zw.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zw.window, APP, APP);
 
     if let Some(slot) = cli.embed_into {
@@ -922,17 +927,10 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                     }
                 }
                 Event::LeaveNotify(_) => {
-                    if ui.hover_menu.is_some()
-                        || ui.hover_tool.is_some()
-                        || ui.hover_row.is_some()
-                        || ui.hover_scroll
-                    {
-                        ui.hover_menu = None;
-                        ui.hover_tool = None;
-                        ui.hover_row = None;
-                        ui.hover_scroll = false;
+                    if ui.update_hover(None) {
                         dirty = true;
                     }
+                    cursors.set(&conn, zw.window, CursorKind::Arrow);
                 }
                 Event::ClientMessage(cm) => {
                     if cm.window == zw.window
@@ -958,12 +956,23 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                         }
                         continue;
                     }
-                    let over_filter = ui.filter_open && ui.hits.filter_box.contains(x, y);
+                    let over_filter = ui.hits.filter_box.contains(x, y)
+                        && !(ui.hits.filter_clear.w > 0 && ui.hits.filter_clear.contains(x, y));
+                    let over_btn = ui.hits.view_pills.iter().any(|(_, r)| r.contains(x, y))
+                        || (ui.hits.hidden_pill.w > 0 && ui.hits.hidden_pill.contains(x, y))
+                        || (ui.hits.inspector_pill.w > 0 && ui.hits.inspector_pill.contains(x, y))
+                        || (ui.hits.filter_clear.w > 0 && ui.hits.filter_clear.contains(x, y))
+                        || (ui.hits.inspector_props_enabled && ui.hits.inspector_props_btn.contains(x, y))
+                        || (ui.hits.inspector_toggle_enabled
+                            && ui.hits.inspector_toggle_btn.contains(x, y))
+                        || ui.hits.tool_buttons.iter().any(|b| b.enabled && b.rect.contains(x, y));
                     cursors.set(
                         &conn,
                         zw.window,
                         if over_filter {
                             CursorKind::Text
+                        } else if over_btn {
+                            CursorKind::Pointer
                         } else {
                             CursorKind::Arrow
                         },
@@ -1084,11 +1093,145 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                             dirty = true;
                             continue;
                         }
-                        // Filter clear button
-                        if ui.filter_open && ui.hits.filter_clear.contains(x, y) {
+                        // Filter clear button (before filter box!)
+                        if ui.hits.filter_clear.w > 0 && ui.hits.filter_clear.contains(x, y) {
                             ui.filter_text.clear();
                             ui.filter_open = false;
                             ui.rebuild_rows(&scan, true);
+                            dirty = true;
+                            continue;
+                        }
+                        // Search / Filter box click
+                        if ui.hits.filter_box.w > 0 && ui.hits.filter_box.contains(x, y) {
+                            if !ui.filter_open {
+                                ui.filter_open = true;
+                                dirty = true;
+                            }
+                            continue;
+                        }
+                        // Clicking outside empty search box removes filter focus ring cleanly
+                        if ui.filter_open && ui.filter_text.is_empty() {
+                            ui.filter_open = false;
+                            dirty = true;
+                        }
+                        // View selector pills
+                        if let Some(vm) = ui
+                            .hits
+                            .view_pills
+                            .iter()
+                            .find(|(_, r)| r.contains(x, y))
+                            .map(|(v, _)| *v)
+                        {
+                            let act_id = match vm {
+                                ViewMode::Type => "view_type",
+                                ViewMode::Connection => "view_connection",
+                                ViewMode::Resources => "view_resources",
+                                ViewMode::Drivers => "view_drivers",
+                            };
+                            dispatch_action(
+                                act_id,
+                                &conn,
+                                screen_num,
+                                zw.window,
+                                &mut surf,
+                                zw.gc,
+                                zw.depth,
+                                &mut ui,
+                                &mut text,
+                                &mut icons,
+                                &mut sys_icons,
+                                &mut clip,
+                                &pal,
+                                scale,
+                                &mut scan,
+                                &mut scan_count,
+                                helper_installed,
+                                &mut running,
+                                &mut status_clear_at,
+                            );
+                            dirty = true;
+                            continue;
+                        }
+                        // Hidden devices pill
+                        if ui.hits.hidden_pill.w > 0 && ui.hits.hidden_pill.contains(x, y) {
+                            dispatch_action(
+                                "hidden",
+                                &conn,
+                                screen_num,
+                                zw.window,
+                                &mut surf,
+                                zw.gc,
+                                zw.depth,
+                                &mut ui,
+                                &mut text,
+                                &mut icons,
+                                &mut sys_icons,
+                                &mut clip,
+                                &pal,
+                                scale,
+                                &mut scan,
+                                &mut scan_count,
+                                helper_installed,
+                                &mut running,
+                                &mut status_clear_at,
+                            );
+                            dirty = true;
+                            continue;
+                        }
+                        // Details (Inspector) toggle pill
+                        if ui.hits.inspector_pill.w > 0 && ui.hits.inspector_pill.contains(x, y) {
+                            ui.show_inspector = !ui.show_inspector;
+                            dirty = true;
+                            continue;
+                        }
+                        // Inspector card primary action pills (`Properties` & `Enable`/`Disable`)
+                        if ui.hits.inspector_props_enabled && ui.hits.inspector_props_btn.contains(x, y) {
+                            dispatch_action(
+                                "properties",
+                                &conn,
+                                screen_num,
+                                zw.window,
+                                &mut surf,
+                                zw.gc,
+                                zw.depth,
+                                &mut ui,
+                                &mut text,
+                                &mut icons,
+                                &mut sys_icons,
+                                &mut clip,
+                                &pal,
+                                scale,
+                                &mut scan,
+                                &mut scan_count,
+                                helper_installed,
+                                &mut running,
+                                &mut status_clear_at,
+                            );
+                            dirty = true;
+                            continue;
+                        }
+                        if ui.hits.inspector_toggle_enabled && ui.hits.inspector_toggle_btn.contains(x, y) {
+                            dispatch_action(
+                                "disable",
+                                &conn,
+                                screen_num,
+                                zw.window,
+                                &mut surf,
+                                zw.gc,
+                                zw.depth,
+                                &mut ui,
+                                &mut text,
+                                &mut icons,
+                                &mut sys_icons,
+                                &mut clip,
+                                &pal,
+                                scale,
+                                &mut scan,
+                                &mut scan_count,
+                                helper_installed,
+                                &mut running,
+                                &mut status_clear_at,
+                            );
                             dirty = true;
                             continue;
                         }
@@ -1481,9 +1624,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     keymap = CoreKeymap::from_connection(&conn);
                 }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keymap = CoreKeymap::from_connection(&conn);
                 }
                 _ => {}
@@ -1683,11 +1824,21 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                 theme_due = true;
             }
         }
-        if theme_due && theme_cache.refresh() {
+        if theme_due {
+            let refreshed = theme_cache.refresh();
             let s = theme_cache.snapshot();
-            pal = Palette::for_mode(s.mode(ThemeTarget::Apps), &s.accent);
-            text.set_mode(TextMode::from(s.font_smoothing));
-            dirty = true;
+            let next_pal = Palette::for_mode(s.mode(ThemeTarget::Apps), &s.accent);
+            if refreshed
+                || next_pal.window != pal.window
+                || next_pal.card != pal.card
+                || next_pal.accent != pal.accent
+                || next_pal.sharp != pal.sharp
+            {
+                pal = next_pal;
+                icons.clear();
+                text.set_mode(TextMode::from(s.font_smoothing));
+                dirty = true;
+            }
         }
 
         if dirty {
@@ -1812,26 +1963,29 @@ fn build_action_menu(
     if let Some(dev) = sel_dev {
         let (dis_on, dis_word, _, _) =
             devctl::action_info(&scan.src, dev.devpath.as_deref(), helper_installed, None);
-        items.push(MenuItem::action("update", "Update driver").with_enabled(false));
-        items.push(
-            MenuItem::action("disable", format!("{dis_word} device")).with_enabled(dis_on),
-        );
-        items.push(MenuItem::action("uninstall", "Uninstall device").with_enabled(false));
+        items.push(MenuItem::action("update", i18n::tr("Update driver")).with_enabled(false));
+        let dis_lbl = i18n::tr(if dis_word == "Enable" {
+            "Enable device"
+        } else {
+            "Disable device"
+        });
+        items.push(MenuItem::action("disable", dis_lbl).with_enabled(dis_on));
+        items.push(MenuItem::action("uninstall", i18n::tr("Uninstall device")).with_enabled(false));
         items.push(MenuItem::Separator);
     }
-    items.push(MenuItem::action("scan", "Scan for hardware changes").with_shortcut("F5"));
+    items.push(MenuItem::action("scan", i18n::tr("Scan for hardware changes")).with_shortcut("F5"));
     if menu_bar || is_root {
-        items.push(MenuItem::action("legacy", "Add legacy hardware").with_enabled(false));
+        items.push(MenuItem::action("legacy", i18n::tr("Add legacy hardware")).with_enabled(false));
     }
     items.push(MenuItem::Separator);
     items.push(
-        MenuItem::action("properties", "Properties")
+        MenuItem::action("properties", i18n::tr("Properties"))
             .with_shortcut("Alt+Enter")
             .with_enabled(sel_dev.is_some()),
     );
     if menu_bar {
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("about", "Help").with_shortcut("F1"));
+        items.push(MenuItem::action("about", i18n::tr("Help")).with_shortcut("F1"));
     }
     items
 }
@@ -1843,24 +1997,24 @@ fn build_menubar_items(
     helper_installed: Option<bool>,
 ) -> Vec<MenuItem> {
     match menu_idx {
-        0 => vec![MenuItem::action("exit", "Exit").with_shortcut("Alt+F4")],
+        0 => vec![MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Alt+F4")],
         1 => build_action_menu(ui, scan, helper_installed, true),
         2 => vec![
-            MenuItem::action("view_type", "Devices by type").with_mark(
+            MenuItem::action("view_type", i18n::tr("Devices by type")).with_mark(
                 if ui.view == ViewMode::Type {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 },
             ),
-            MenuItem::action("view_connection", "Devices by connection").with_mark(
+            MenuItem::action("view_connection", i18n::tr("Devices by connection")).with_mark(
                 if ui.view == ViewMode::Connection {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 },
             ),
-            MenuItem::action("view_resources", "Resources by type").with_mark(
+            MenuItem::action("view_resources", i18n::tr("Resources by type")).with_mark(
                 if ui.view == ViewMode::Resources {
                     MenuMark::Radio
                 } else {
@@ -1868,7 +2022,7 @@ fn build_menubar_items(
                 },
             ),
             MenuItem::Separator,
-            MenuItem::action("view_drivers", "Drivers").with_mark(
+            MenuItem::action("view_drivers", i18n::tr("Drivers")).with_mark(
                 if ui.view == ViewMode::Drivers {
                     MenuMark::Radio
                 } else {
@@ -1876,17 +2030,17 @@ fn build_menubar_items(
                 },
             ),
             MenuItem::Separator,
-            MenuItem::action("hidden", "Show hidden devices").with_mark(if ui.show_hidden {
+            MenuItem::action("hidden", i18n::tr("Show hidden devices")).with_mark(if ui.show_hidden {
                 MenuMark::Check
             } else {
                 MenuMark::None
             }),
-            MenuItem::action("filter", "Filter devices...").with_shortcut("Ctrl+F"),
+            MenuItem::action("filter", i18n::tr("Filter devices...")).with_shortcut("Ctrl+F"),
         ],
         _ => vec![
-            MenuItem::action("helptopics", "Help Topics").with_enabled(false),
+            MenuItem::action("helptopics", i18n::tr("Help Topics")).with_enabled(false),
             MenuItem::Separator,
-            MenuItem::action("about", "About Device Manager").with_shortcut("F1"),
+            MenuItem::action("about", i18n::tr("About Device Manager")).with_shortcut("F1"),
         ],
     }
 }
@@ -2018,7 +2172,7 @@ fn dispatch_action(
             *running = false;
         }
         "scan" => {
-            ui.status_msg = "Scanning for hardware changes...".into();
+            ui.status_msg = i18n::tr("Scanning for hardware changes...").into();
             ui.render(surf, text, icons, pal, scale, scan, helper_installed, None);
             let _ = surf.present(conn, win, gc, depth);
             *scan = Scan::run(Source::from_env());
@@ -2104,10 +2258,18 @@ fn dispatch_action(
         }
         "help" | "about" => {
             let n = scan.visible(false).len();
-            let summary = format!(
-                "Inspects hardware devices ({} shown), drivers, and resources from sysfs, udev, and hardware databases.",
-                hw::format_num_i64(n as i64)
-            );
+            let summary = if i18n::current_locale() == "en" {
+                format!(
+                    "Inspects hardware devices ({} shown), drivers, and resources from sysfs, udev, and hardware databases.",
+                    hw::format_num_i64(n as i64)
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    i18n::tr("Devices"),
+                    hw::format_num_i64(n as i64)
+                )
+            };
             let mut rep = || {
                 let _ = surf.present(conn, win, gc, depth);
             };
@@ -2119,22 +2281,22 @@ fn dispatch_action(
                 scale,
                 pal.light,
                 &AboutInfo {
-                    app_name: TITLE,
+                    app_name: i18n::tr(TITLE),
                     version: env!("CARGO_PKG_VERSION"),
                     summary: &summary,
                     bullets: &[
-                        "Views by device type, connection, resources (IRQ, I/O, Memory, DMA), and drivers",
-                        "Hot-plug monitoring via udev and hidden-device filtering",
-                        "Enable and Disable device via the system helper and your password (changes ask first, with warnings)",
-                        "Fast pure-Rust sysfs scanner with 200% HiDPI crisp rendering",
+                        i18n::tr("Views by device type, connection, resources (IRQ, I/O, Memory, DMA), and drivers"),
+                        i18n::tr("Hot-plug monitoring via udev and hidden-device filtering"),
+                        i18n::tr("Enable and Disable device via the system helper and your password (changes ask first, with warnings)"),
+                        i18n::tr("Fast pure-Rust sysfs scanner with 200% HiDPI crisp rendering"),
                     ],
                     shortcuts: &[
-                        ("F5", "Scan for hardware changes"),
-                        ("Alt+Enter / Enter", "Open selected device properties"),
-                        ("Ctrl+F", "Filter devices by name, driver, or hardware ID"),
-                        ("+ / - / *", "Expand / collapse / expand all child items"),
-                        ("Shift+F10 / Menu", "Open context menu"),
-                        ("Ctrl+C", "Copy selected values in Properties > Details"),
+                        ("F5", i18n::tr("Scan for hardware changes")),
+                        ("Alt+Enter / Enter", i18n::tr("Open selected device properties")),
+                        ("Ctrl+F", i18n::tr("Filter devices by name, driver, or hardware ID")),
+                        ("+ / - / *", i18n::tr("Expand / collapse / expand all child items")),
+                        ("Shift+F10 / Menu", i18n::tr("Open context menu")),
+                        ("Ctrl+C", i18n::tr("Copy selected values in Properties > Details")),
                     ],
                     footer: "NFUA OS",
                 },
@@ -2276,7 +2438,7 @@ fn handle_drivers_view_click(
     match act {
         DriversHitAction::RefreshAll => {
             ui.refresh_drivers();
-            ui.status_msg = "Refreshed drivers and firmware.".into();
+            ui.status_msg = i18n::tr("Refreshed drivers and firmware.").into();
             *status_clear_at = Some(Instant::now() + Duration::from_secs(3));
         }
         DriversHitAction::SelectChoice(dev_id, pkg) => {
@@ -2286,7 +2448,7 @@ fn handle_drivers_view_click(
             match drivers::refresh_firmware_metadata() {
                 Ok(msg) => {
                     ui.firmware_state = Some(drivers::collect_firmware());
-                    ui.status_msg = msg;
+                    ui.status_msg = i18n::tr_dyn(&msg).into_owned();
                     *status_clear_at = Some(Instant::now() + Duration::from_secs(4));
                 }
                 Err(err) => {
@@ -2297,11 +2459,11 @@ fn handle_drivers_view_click(
                         text,
                         pal,
                         scale,
-                        "Firmware Refresh",
-                        "Could not refresh firmware metadata",
-                        &[err],
+                        i18n::tr("Firmware Refresh"),
+                        i18n::tr("Could not refresh firmware metadata"),
+                        &[i18n::tr_dyn(&err).into_owned()],
                         &[],
-                        "OK",
+                        i18n::tr("OK"),
                         false,
                         || {
                             let _ = surf.present(conn, win, gc, depth);
@@ -2328,8 +2490,8 @@ fn handle_drivers_view_click(
                 pal,
                 scale,
                 &plan,
-                "Switch Driver",
-                "Apply Driver",
+                i18n::tr("Switch Driver"),
+                i18n::tr("Apply Driver"),
                 status_clear_at,
             );
         }
@@ -2358,8 +2520,8 @@ fn handle_drivers_view_click(
                 pal,
                 scale,
                 &plan,
-                "Roll Back Driver",
-                "Roll Back",
+                i18n::tr("Roll Back Driver"),
+                i18n::tr("Roll Back"),
                 status_clear_at,
             );
         }
@@ -2370,22 +2532,27 @@ fn handle_drivers_view_click(
             };
             let plan = drivers::plan_firmware(&fw, &fw_id);
             let gate = drivers::change_gate();
-            let mut red = plan.red.clone();
+            let mut red: Vec<String> = plan
+                .red
+                .iter()
+                .map(|r| i18n::tr_dyn(r).into_owned())
+                .collect();
             if let Some(ref r) = plan.refused {
-                red.insert(0, format!("Refused: {r}"));
+                red.insert(0, format!("{} {}", i18n::tr("Refused"), i18n::tr_dyn(r)));
             }
             if let Some(ref g) = gate {
-                red.insert(0, g.clone());
+                red.insert(0, i18n::tr_dyn(g).into_owned());
             }
             let mut details = vec![
-                format!("Device: {}", plan.device),
-                format!("Current version: {}", plan.from),
-                format!("Target version: {}", plan.to),
+                format!("{} {}", i18n::tr("Device:"), plan.device),
+                format!("{} {}", i18n::tr("Current"), plan.from),
+                format!("{} {}", i18n::tr("Version"), plan.to),
             ];
             if !plan.summary.is_empty() {
-                details.push(format!("Summary: {}", plan.summary));
+                details.push(format!("{}: {}", i18n::tr("Summary"), plan.summary));
             }
             let allow = plan.refused.is_none() && gate.is_none();
+            let uf_lbl = i18n::tr("Update Firmware");
             let confirmed = confirm_dialog::show_plan_confirm_dialog(
                 conn,
                 screen_num,
@@ -2393,11 +2560,11 @@ fn handle_drivers_view_click(
                 text,
                 pal,
                 scale,
-                "Update Firmware",
+                uf_lbl,
                 &format!("{} ({} -> {})", plan.device, plan.from, plan.to),
                 &red,
                 &details,
-                "Update Firmware",
+                uf_lbl,
                 allow,
                 || {
                     let _ = surf.present(conn, win, gc, depth);
@@ -2407,7 +2574,8 @@ fn handle_drivers_view_click(
                 match drivers::execute_firmware_plan(&plan) {
                     Ok(msg) => {
                         ui.firmware_state = Some(drivers::collect_firmware());
-                        ui.status_msg = msg.clone();
+                        let msg_tr = i18n::tr_dyn(&msg).into_owned();
+                        ui.status_msg = msg_tr.clone();
                         *status_clear_at = Some(Instant::now() + Duration::from_secs(6));
                         confirm_dialog::show_plan_confirm_dialog(
                             conn,
@@ -2416,11 +2584,11 @@ fn handle_drivers_view_click(
                             text,
                             pal,
                             scale,
-                            "Firmware Update",
-                            "Firmware update finished",
+                            i18n::tr("Firmware Update"),
+                            i18n::tr("Firmware update finished"),
                             &[],
-                            &[msg],
-                            "OK",
+                            &[msg_tr],
+                            i18n::tr("OK"),
                             false,
                             || {
                                 let _ = surf.present(conn, win, gc, depth);
@@ -2435,11 +2603,11 @@ fn handle_drivers_view_click(
                             text,
                             pal,
                             scale,
-                            "Firmware Update",
-                            "Firmware update failed",
-                            &[err],
+                            i18n::tr("Firmware Update"),
+                            i18n::tr("Firmware update failed"),
+                            &[i18n::tr_dyn(&err).into_owned()],
                             &[],
-                            "OK",
+                            i18n::tr("OK"),
                             false,
                             || {
                                 let _ = surf.present(conn, win, gc, depth);
@@ -2470,21 +2638,26 @@ fn run_driver_plan_modal(
     status_clear_at: &mut Option<Instant>,
 ) {
     let chk = drivers::check_readiness();
-    let mut red = plan.red.clone();
+    let mut red: Vec<String> = plan
+        .red
+        .iter()
+        .map(|r| i18n::tr_dyn(r).into_owned())
+        .collect();
     if let Some(ref r) = plan.refused {
-        red.insert(0, format!("Refused: {r}"));
+        red.insert(0, format!("{} {}", i18n::tr("Refused"), i18n::tr_dyn(r)));
     }
     if let Some(ref g) = chk.gate {
-        red.insert(0, g.clone());
+        red.insert(0, i18n::tr_dyn(g).into_owned());
     } else if let Some(ref h) = chk.hold {
-        red.insert(0, h.clone());
+        red.insert(0, i18n::tr_dyn(h).into_owned());
     }
     let mut details = vec![
-        format!("Device: {}", plan.device),
-        format!("From: {}", plan.from_label),
-        format!("To: {}", plan.to_label),
+        format!("{} {}", i18n::tr("Device:"), plan.device),
+        format!("{}: {}", i18n::tr("Previous driver"), plan.from_label),
+        format!("{}: {}", i18n::tr("Driver"), plan.to_label),
         format!(
-            "Install: {}",
+            "{}: {}",
+            i18n::tr("Install"),
             if plan.install.is_empty() {
                 "-".into()
             } else {
@@ -2492,7 +2665,8 @@ fn run_driver_plan_modal(
             }
         ),
         format!(
-            "Remove: {}",
+            "{}: {}",
+            i18n::tr("Remove"),
             if plan.remove.is_empty() {
                 "-".into()
             } else {
@@ -2502,9 +2676,9 @@ fn run_driver_plan_modal(
     ];
     if !plan.recovery.is_empty() {
         details.push(String::new());
-        details.push("Recovery note (saved before changing):".into());
+        details.push(i18n::tr("Recovery note (saved before changing):").into());
         for ln in plan.recovery.lines() {
-            details.push(ln.to_string());
+            details.push(i18n::tr_dyn(ln).into_owned());
         }
     }
     let allow = plan.refused.is_none() && chk.gate.is_none() && chk.hold.is_none();
@@ -2529,7 +2703,8 @@ fn run_driver_plan_modal(
         match drivers::execute_driver_plan(plan) {
             Ok(msg) => {
                 ui.refresh_drivers();
-                ui.status_msg = msg.clone();
+                let msg_tr = i18n::tr_dyn(&msg).into_owned();
+                ui.status_msg = msg_tr.clone();
                 *status_clear_at = Some(Instant::now() + Duration::from_secs(6));
                 confirm_dialog::show_plan_confirm_dialog(
                     conn,
@@ -2539,10 +2714,10 @@ fn run_driver_plan_modal(
                     pal,
                     scale,
                     title,
-                    "Driver change completed",
+                    i18n::tr("Driver change completed"),
                     &[],
-                    &[msg],
-                    "OK",
+                    &[msg_tr],
+                    i18n::tr("OK"),
                     false,
                     || {
                         let _ = surf.present(conn, win, gc, depth);
@@ -2558,10 +2733,10 @@ fn run_driver_plan_modal(
                     pal,
                     scale,
                     title,
-                    "Driver change failed",
-                    &[err],
+                    i18n::tr("Driver change failed"),
+                    &[i18n::tr_dyn(&err).into_owned()],
                     &[],
-                    "OK",
+                    i18n::tr("OK"),
                     false,
                     || {
                         let _ = surf.present(conn, win, gc, depth);
@@ -2570,6 +2745,15 @@ fn run_driver_plan_modal(
             }
         }
     }
+}
+
+fn remaining_revert_seconds(revert_after: u32, elapsed: Duration) -> u32 {
+    let target = if revert_after > 0 {
+        revert_after
+    } else {
+        devctl::REVERT_SECONDS
+    };
+    target.saturating_sub(elapsed.as_secs() as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2596,11 +2780,11 @@ fn run_toggle_device_flow(
     let (ok, word, tip, assess_opt) =
         devctl::action_info(&scan.src, dev.devpath.as_deref(), helper_installed, None);
     let Some(assess) = assess_opt else {
-        ui.status_msg = tip;
+        ui.status_msg = i18n::tr_dyn(&tip).into_owned();
         return;
     };
     if !ok {
-        ui.status_msg = tip;
+        ui.status_msg = i18n::tr_dyn(&tip).into_owned();
         return;
     }
     let Some(ref dp) = dev.devpath else { return };
@@ -2638,7 +2822,15 @@ fn run_toggle_device_flow(
         0
     };
     let title = format!("{} {}", if turning_on { "Enable" } else { "Disable" }, dev.name);
-    ui.status_msg = format!("{title}: waiting for permission...");
+    let disp_title = format!(
+        "{} {}",
+        i18n::tr(if turning_on { "Enable" } else { "Disable" }),
+        dev.name
+    );
+    ui.status_msg = format!(
+        "{disp_title}: {}",
+        i18n::tr("Waiting for the password prompt...")
+    );
     ui.render(surf, text, icons, pal, scale, scan, helper_installed, Some(&title));
     let _ = surf.present(conn, win, gc, depth);
 
@@ -2650,28 +2842,36 @@ fn run_toggle_device_flow(
         unmount_network,
     ) {
         Ok(token) => {
+            // Helper countdown begins on reply before rescan runs; measure elapsed across rescan.
+            let revert_started = Instant::now();
             devctl::log_change(&format!("{title} ({dp})"), "ok", "");
             *scan = Scan::run(Source::from_env());
             *scan_count += 1;
             ui.rebuild_rows(scan, true);
             ui.status_msg.clear();
-            if revert_after > 0 && !token.is_empty() {
+            if !token.is_empty() {
+                let remaining = remaining_revert_seconds(revert_after, revert_started.elapsed());
                 ui.render(surf, text, icons, pal, scale, scan, helper_installed, None);
                 let _ = surf.present(conn, win, gc, depth);
-                match confirm_dialog::show_keep_change_dialog(
-                    conn,
-                    screen_num,
-                    win,
-                    text,
-                    icons,
-                    pal,
-                    scale,
-                    &dev.name,
-                    revert_after,
-                    || {
-                        let _ = surf.present(conn, win, gc, depth);
-                    },
-                ) {
+                let keep_res = if remaining == 0 {
+                    KeepResult::TimedOut
+                } else {
+                    confirm_dialog::show_keep_change_dialog(
+                        conn,
+                        screen_num,
+                        win,
+                        text,
+                        icons,
+                        pal,
+                        scale,
+                        &dev.name,
+                        remaining,
+                        || {
+                            let _ = surf.present(conn, win, gc, depth);
+                        },
+                    )
+                };
+                match keep_res {
                     KeepResult::Keep => {
                         let _ = devctl::HelperClient::keep_change(&token);
                         devctl::log_change(&format!("Keep disabled {} ({dp})", dev.name), "ok", "");
@@ -2681,7 +2881,7 @@ fn run_toggle_device_flow(
                         devctl::log_change(&format!("Revert {} ({dp})", dev.name), "ok", "");
                     }
                     KeepResult::TimedOut => {
-                        ui.status_msg = "No answer: the device was enabled again.".into();
+                        ui.status_msg = i18n::tr("No answer: the device was enabled again.").into();
                         devctl::log_change(&format!("Disable {} ({dp})", dev.name), "reverted", "");
                     }
                 }
@@ -2692,7 +2892,7 @@ fn run_toggle_device_flow(
         }
         Err(e) => {
             devctl::log_change(&format!("{title} ({dp})"), "error", &e);
-            ui.status_msg = e;
+            ui.status_msg = i18n::tr_dyn(&e).into_owned();
         }
     }
 }
@@ -2721,7 +2921,7 @@ mod tests {
         dir
     }
 
-    fn write_f(root: &PathBuf, rel: &str, content: &str) {
+    fn write_f(root: &std::path::Path, rel: &str, content: &str) {
         let p = root.join(rel.trim_start_matches('/'));
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -3455,5 +3655,99 @@ driver   : nvidia-driver-595-server-open - distro non-free
         // Hostile uevent values with multi-byte chars must not split a UTF-8 sequence.
         assert_eq!(hw::suffix_n("ab\u{fffd}ї\u{1F600}x", 4), "\u{fffd}ї\u{1F600}x");
         assert_eq!(hw::suffix_n("їїїїї", 4), "їїїї");
+    }
+
+    #[test]
+    fn test_ble_keyboard_usb_sanitization_countdown_and_bus_gate() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        // 1. BLE keyboard over uhid (ID_BUS=bluetooth) must trigger revert risk on Bluetooth USB dongle
+        let root = make_mock_machine("ble-kbd");
+        let bt_usb = "/devices/pci0000:00/0000:00:14.0/usb1/1-2";
+        let bt_hci = format!("{bt_usb}/1-2:1.0/bluetooth/hci0");
+        fs::create_dir_all(root.join(format!("sys{bt_hci}"))).unwrap();
+        let _ = symlink(root.join("sys/bus/usb"), root.join(format!("sys{bt_usb}/subsystem")));
+        write_f(&root, &format!("/sys{bt_usb}/authorized"), "1\n");
+        write_f(&root, &format!("/sys{bt_hci}/address"), "aa:bb:cc:dd:ee:ff\n");
+        fs::create_dir_all(root.join("sys/class/bluetooth")).unwrap();
+        let _ = symlink(
+            root.join(format!("sys{bt_hci}")),
+            root.join("sys/class/bluetooth/hci0"),
+        );
+
+        let ble_in = "/devices/virtual/misc/uhid/0005:046D:B35B.0002/input/input19";
+        fs::create_dir_all(root.join(format!("sys{ble_in}"))).unwrap();
+        write_f(&root, &format!("/sys{ble_in}/name"), "Logi\x1b[31m BLE\u{202E} Keyboard\n");
+        let _ = symlink(root.join(format!("sys{ble_in}")), root.join("sys/class/input/input19"));
+        write_f(
+            &root,
+            "/run/udev/data/+input:input19",
+            "E:ID_INPUT_KEYBOARD=1\nE:ID_BUS=bluetooth\nE:PHYS=aa:bb:cc:dd:ee:ff\n",
+        );
+
+        let m = devctl::Machine::from_root(root.clone());
+        let a_bt = m.assess(bt_usb);
+        assert!(a_bt.can);
+        assert!(a_bt.revert, "Bluetooth dongle with BLE keyboard MUST require 15s revert");
+        assert!(a_bt.risks.iter().any(|r| r.kind == "input" && r.text.contains("Logi BLE Keyboard")));
+
+        // 2. USB product/manufacturer sanitization strips ANSI escapes, control chars, and bidi overrides
+        let evil_usb = "/devices/pci0000:00/0000:00:14.0/usb1/1-9";
+        let evil_if = format!("{evil_usb}/1-9:1.0");
+        fs::create_dir_all(root.join(format!("sys{evil_if}"))).unwrap();
+        write_f(&root, &format!("/sys{evil_usb}/product"), "Evil\x1b[31m\n\tProd\u{202E}uct\r\n");
+        write_f(&root, &format!("/sys{evil_usb}/manufacturer"), "Corp\x07\u{2066}Inc");
+        let cur_udev = fs::read_to_string(root.join("udev-db.txt")).unwrap();
+        write_f(
+            &root,
+            "/udev-db.txt",
+            &format!(
+                "{cur_udev}P: {evil_usb}\nE: SUBSYSTEM=usb\nE: DEVTYPE=usb_device\n\n\
+                 P: {evil_if}\nE: SUBSYSTEM=usb\nE: DEVTYPE=usb_interface\nE: DRIVER=usbhid\n\n"
+            ),
+        );
+        let scan = Scan::run(Source::new(root.clone()));
+        let found = scan
+            .devices
+            .values()
+            .find(|d| d.id == evil_if)
+            .expect("usb device");
+        assert!(!found.name.contains('\x1b'));
+        assert!(!found.name.contains('\u{202E}'));
+        assert!(!found.name.contains('\n'));
+        assert_eq!(found.name, "CorpInc Evil Product");
+
+        // 3. Countdown helper accounts for rescan elapsed and uses default if helper returns token with revert_after=0
+        assert_eq!(remaining_revert_seconds(15, Duration::from_secs(3)), 12);
+        assert_eq!(remaining_revert_seconds(0, Duration::from_secs(2)), devctl::REVERT_SECONDS - 2);
+        assert_eq!(remaining_revert_seconds(15, Duration::from_secs(20)), 0);
+
+        // 4. Hardened NFUA_DEVMGR_BUS_ADDRESS checks
+        assert!(devctl::is_real_system_bus_address("unix:path=/run/dbus/system_bus_socket"));
+        assert!(devctl::is_real_system_bus_address("unix:guid=abc,path=/var/run/dbus/system_bus_socket"));
+        assert!(!devctl::is_real_system_bus_address("unix:path=/tmp/devmgr-standin"));
+        let prev_bus = env::var_os("NFUA_DEVMGR_BUS_ADDRESS");
+        let prev_h = env::var_os("NFUA_HARNESS");
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_DEVMGR_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket");
+        assert!(devctl::stand_in_bus().is_none());
+        assert!(devctl::gate().is_some());
+        env::remove_var("NFUA_HARNESS");
+        env::set_var("NFUA_DEVMGR_BUS_ADDRESS", "unix:path=/tmp/devmgr-standin");
+        assert!(devctl::stand_in_bus().is_none(), "must require harness marker");
+        assert!(devctl::gate().is_some());
+        if let Some(v) = prev_bus {
+            env::set_var("NFUA_DEVMGR_BUS_ADDRESS", v);
+        } else {
+            env::remove_var("NFUA_DEVMGR_BUS_ADDRESS");
+        }
+        if let Some(v) = prev_h {
+            env::set_var("NFUA_HARNESS", v);
+        } else {
+            env::remove_var("NFUA_HARNESS");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

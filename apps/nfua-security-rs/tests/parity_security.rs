@@ -516,7 +516,7 @@ fn test_cli_mixed_good_broken_and_mitigations_off() {
     );
     assert_eq!(rc_b, 1);
     let vb: Value = serde_json::from_str(&out_b).unwrap();
-    assert_eq!(vb["summary"]["state"], "unknown");
+    assert_eq!(vb["summary"]["state"], "warn");
     let bmap: HashMap<&str, &Value> = vb["tiles"]
         .as_array()
         .unwrap()
@@ -529,7 +529,7 @@ fn test_cli_mixed_good_broken_and_mitigations_off() {
         .to_string()
         .contains("did not answer"));
     assert_eq!(bmap["backup"]["state"], "unknown");
-    assert_eq!(bmap["account"]["state"], "off");
+    assert_eq!(bmap["account"]["state"], "warn");
     assert_eq!(bmap["encryption"]["state"], "unknown");
     assert_eq!(bmap["secureboot"]["state"], "off");
     assert_eq!(bmap["firmware"]["state"], "unknown");

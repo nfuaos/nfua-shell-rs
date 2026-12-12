@@ -1,7 +1,7 @@
 //! App settings (`~/.config/nfua/bench/settings.json`) through `nfua_common_rs::cli`.
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
-use nfua_common_rs::{config, paths};
+use nfua_common_rs::{config, i18n, paths};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
@@ -20,7 +20,7 @@ pub fn keys() -> KeyTable {
         KeySpec::word(
             "follow",
             &["follow", "light", "dark"],
-            "look: follow the apps setting, or light / dark",
+            i18n::tr("look: follow the apps setting, or light / dark"),
         ),
     );
     kt.insert(

@@ -4,10 +4,13 @@
 mod cooling;
 mod countdown;
 mod daemon;
+mod gpu_tune;
 mod guard;
 mod icons;
 mod idle_inhibit;
 mod power;
+#[cfg(test)]
+mod test_fence;
 mod theme;
 mod ui;
 mod xinput;
@@ -37,7 +40,7 @@ nfua-power: Power Options for NFUA OS, and the resident power-button handler.
     nfua-power --guard               schedule the post-stop power-key guard
     nfua-power --guard-check         verify power-key holder and recover if needed
     nfua-power --countdown           built-in 5-second shut-down notice, then logind PowerOff
-    nfua-power --shot FILE [--page P] [--theme dark|light] [--show-extra] [--laptop-demo]
+    nfua-power --shot FILE [--page P] [--theme dark|light] [--style classic|modern] [--show-extra] [--laptop-demo]
                                      render one frame to PNG and exit (testing/benchmarks)
 
 Exit codes: 0 done, 1 refused / not possible, 2 usage, 3 automation read-only gate.";
@@ -94,7 +97,7 @@ fn cmd_plan(rest: &[String]) -> i32 {
         eprintln!("nfua-power --plan: refused from an automation session");
         return 3;
     }
-    let (ok, text) = power::set_plan(&rest[0]);
+    let (ok, text) = power::set_plan_ex(&rest[0], Some(gpu_tune::TIMEOUT), true);
     if ok {
         println!("nfua-power: plan {text}");
         0
@@ -165,7 +168,7 @@ fn cmd_set(rest: &[String]) -> i32 {
     let mut results = Map::new();
     for (k, v) in pairs {
         if k == "plan" {
-            let (ok, text) = power::set_plan(&v);
+            let (ok, text) = power::set_plan_ex(&v, Some(gpu_tune::TIMEOUT), true);
             if !ok {
                 eprintln!("nfua-power: {text}");
                 return 1;
@@ -311,6 +314,15 @@ fn parse_ui_args(args: &[String]) -> Result<UiOpts, String> {
                 };
                 i += 2;
             }
+            "--style" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--style takes classic or modern".into());
+                };
+                let style = nfua_common_rs::theme::UiStyle::from_str_opt(val)
+                    .ok_or_else(|| "--style takes classic or modern".to_string())?;
+                opts.style_override = Some(style);
+                i += 2;
+            }
             "--shot" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("--shot takes an output PNG path".into());
@@ -363,7 +375,15 @@ fn run_main(args: &[String]) -> i32 {
         "--get" => cmd_get(rest),
         "--set" => cmd_set(rest),
         "--do" => cmd_do(rest),
-        "--daemon" => daemon::run_daemon(),
+        "--daemon" => {
+            // The resident handler takes logind inhibitors and drives X blanking: an automation
+            // session may only start it inside a hidden test run (which insists on a private bus).
+            if cooling::in_automation() && !power::in_test() {
+                eprintln!("nfua-power --daemon: refused from an automation session (read-only)");
+                return 3;
+            }
+            daemon::run_daemon()
+        }
         "--start" => guard::start_or_restart(false),
         "--restart" => guard::start_or_restart(true),
         "--quit" => guard::quit_handler(),
@@ -393,7 +413,7 @@ fn run_main(args: &[String]) -> i32 {
             countdown::run_countdown(shot.as_deref(), theme_ov)
         }
         "powercfg.cpl" | "control" | "--page" | "--standalone" | "--shot" | "--theme"
-        | "--show-extra" | "--laptop-demo" => match parse_ui_args(args) {
+        | "--style" | "--show-extra" | "--laptop-demo" => match parse_ui_args(args) {
             Ok(opts) => ui::run_ui(opts),
             Err(e) => usage(Some(&e)),
         },
@@ -402,21 +422,54 @@ fn run_main(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
+}
+
+pub(crate) fn is_uk() -> bool {
+    nfua_common_rs::i18n::current_locale() == "uk"
+}
+
+#[inline]
+pub(crate) fn tr_tpl(en: &'static str, uk_fallback: &'static str) -> &'static str {
+    let translated = nfua_common_rs::i18n::tr(en);
+    if translated == en && is_uk() {
+        uk_fallback
+    } else {
+        translated
+    }
+}
+
+pub(crate) fn uk_plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let abs = n.abs() % 100;
+    let ones = abs % 10;
+    if (11..=19).contains(&abs) {
+        many
+    } else if ones == 1 {
+        one
+    } else if (2..=4).contains(&ones) {
+        few
+    } else {
+        many
+    }
 }
 
 fn __nfua_orig_main() {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     std::process::exit(run_main(&args));
 }
+
+/// Every test in this crate that changes the process environment holds this lock.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_ENV_LOCK as ENV_LOCK;
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
@@ -863,5 +916,103 @@ mod tests {
             None => env::remove_var("XDG_CONFIG_HOME"),
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_beta4_legacy_timeout_migration_preserves_balanced_and_power_saver() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = make_temp_dir("migrate-b4");
+        let prev_cfg = env::var_os("XDG_CONFIG_HOME");
+        env::set_var("XDG_CONFIG_HOME", &root);
+
+        // Beta 4 config while active plan was performance with display_off=0, sleep_after=0
+        let cfg = power::config_file();
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg,
+            r#"{"plan":"performance","display_off":0,"sleep_after":0,"display_off_battery":0,"sleep_after_battery":0}"#,
+        )
+        .unwrap();
+
+        // Even before on-disk migration, reading balanced / power-saver must not return 0!
+        let raw = nfua_common_rs::config::read(&cfg);
+        let bal = power::timeouts_for_plan(Some("balanced"), Some(&raw));
+        assert_eq!(bal["display_off"], json!(10));
+        assert_eq!(bal["sleep_after"], json!(30));
+        let ps = power::timeouts_for_plan(Some("power-saver"), Some(&raw));
+        assert_eq!(ps["display_off"], json!(5));
+        assert_eq!(ps["sleep_after"], json!(15));
+        let perf = power::timeouts_for_plan(Some("performance"), Some(&raw));
+        assert_eq!(perf["display_off"], json!(0));
+        assert_eq!(perf["sleep_after"], json!(0));
+
+        // On-disk migration moves legacy top-level timeouts into plan_timeouts["performance"] and strips top-level keys
+        power::migrate_legacy_timeouts().unwrap();
+        let migrated = nfua_common_rs::config::read(&cfg);
+        assert!(migrated.get("display_off").is_none());
+        assert!(migrated.get("sleep_after").is_none());
+        assert_eq!(migrated["plan_timeouts"]["performance"]["display_off"], json!(0));
+        assert_eq!(migrated["plan_timeouts"]["performance"]["sleep_after"], json!(0));
+        assert_eq!(power::timeouts_for_plan(Some("balanced"), Some(&migrated))["display_off"], json!(10));
+        assert_eq!(power::timeouts_for_plan(Some("power-saver"), Some(&migrated))["sleep_after"], json!(15));
+
+        let _ = fs::remove_dir_all(&root);
+        match prev_cfg {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
+    fn test_auto_plan_switch_preserves_lock_on_idle() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = make_temp_dir("auto-lock-idle");
+        let prev_cfg = env::var_os("XDG_CONFIG_HOME");
+        let prev_ppctl = env::var_os("NFUA_POWER_PPCTL");
+        env::set_var("XDG_CONFIG_HOME", &root);
+        env::set_var("NFUA_POWER_PPCTL", "/nonexistent-ppctl-for-test");
+
+        let cfg = power::config_file();
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(&cfg, r#"{"plan":"balanced","lock_on_idle":false,"hdd_spindown":0}"#).unwrap();
+
+        // Automatic switch (apply_plan_defaults = false) must preserve user's lock_on_idle=false
+        let (ok, _) = power::set_plan_ex("power-saver", None, false);
+        assert!(ok);
+        let st = power::settings(None, None);
+        assert_eq!(power::saved_plan(None).as_deref(), Some("power-saver"));
+        assert_eq!(st["lock_on_idle"], json!(false));
+
+        // Manual switch (apply_plan_defaults = true) applies plan default (power-saver -> true)
+        let (ok2, _) = power::set_plan_ex("power-saver", None, true);
+        assert!(ok2);
+        assert_eq!(power::settings(None, None)["lock_on_idle"], json!(true));
+
+        let _ = fs::remove_dir_all(&root);
+        match prev_cfg {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_ppctl {
+            Some(v) => env::set_var("NFUA_POWER_PPCTL", v),
+            None => env::remove_var("NFUA_POWER_PPCTL"),
+        }
+    }
+
+    #[test]
+    fn test_lid_switch_is_in_the_key_lock_only_for_a_pc_with_a_lid() {
+        assert_eq!(power::keys_what(false), power::KEYS_WHAT_BASE);
+        assert_eq!(power::keys_what(true), power::KEYS_WHAT);
+        assert!(power::KEYS_WHAT.contains("handle-lid-switch"));
+        assert!(!power::KEYS_WHAT_BASE.contains("handle-lid-switch"));
+    }
+
+    #[test]
+    fn test_vendor_fan_helper_profile_mapping() {
+        assert_eq!(cooling::lg_fan_profile_name(0), Some("normal"));
+        assert_eq!(cooling::lg_fan_profile_name(1), Some("silent"));
+        assert_eq!(cooling::lg_fan_profile_name(2), Some("performance"));
+        assert_eq!(cooling::lg_fan_profile_name(3), Some("no-noise"));
+        assert_eq!(cooling::lg_fan_profile_name(4), None);
     }
 }

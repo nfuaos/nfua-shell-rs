@@ -5,7 +5,11 @@
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use nfua_common_rs::themes_gallery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -56,7 +60,7 @@ impl Default for LockConfig {
             clock_24h: true,
             show_date: true,
             user_picture: "~/.face".to_string(),
-            smooth_text: true,
+            smooth_text: false,
             show_network: true,
             show_power: true,
             show_switch_user: true,
@@ -115,7 +119,7 @@ pub fn key_table() -> KeyTable {
     );
     t.insert(
         "smooth_text",
-        KeySpec::bool(true, "smooth text on the lock screen (off = hard pixels)"),
+        KeySpec::bool(false, "smooth text on the lock screen (off = hard pixels)"),
     );
     t.insert(
         "show_network",
@@ -156,27 +160,166 @@ pub fn key_table() -> KeyTable {
     t
 }
 
-/// Read `NFUA_LOCKSCREEN_<name>` environment variable.
+/// Returns whether `NFUA_LOCKSCREEN_<name>` is permitted for the given packaging mode.
+/// Production packaged builds (`/usr/*`) strictly refuse test-only overrides.
+pub fn lock_env_var_allowed(name: &str, packaged: bool) -> bool {
+    !(packaged && matches!(
+            name,
+            "NO_LOGIND"
+                | "TEST_LOCK"
+                | "LOCKER_CMD"
+                | "LOGIND_BUS"
+                | "PROBE_GRABS"
+                | "IDLE_SECONDS"
+        ))
+}
+
+/// Read `NFUA_LOCKSCREEN_<name>` environment variable (refusing test-only overrides
+/// in packaged `/usr/*` builds).
 pub fn lock_env_var(name: &str) -> Option<String> {
+    if !lock_env_var_allowed(name, is_packaged_path(None)) {
+        return None;
+    }
     env::var(format!("NFUA_LOCKSCREEN_{name}"))
         .ok()
         .filter(|v| !v.is_empty())
 }
 
-/// True when running on a live USB session (`boot=casper` in `/proc/cmdline`).
-pub fn is_live_session() -> bool {
-    if let Ok(v) = env::var("NFUA_TEST_LIVE_SESSION") {
-        let low = v.trim().to_ascii_lowercase();
-        return matches!(low.as_str(), "1" | "true" | "yes" | "on");
+/// Pure testable live-session predicate: ignores `NFUA_TEST_LIVE_SESSION` in packaged builds.
+pub fn is_live_session_with(packaged: bool, test_env: Option<&str>, cmdline: &str) -> bool {
+    if !packaged {
+        if let Some(v) = test_env {
+            let low = v.trim().to_ascii_lowercase();
+            return matches!(low.as_str(), "1" | "true" | "yes" | "on");
+        }
     }
-    fs::read_to_string("/proc/cmdline")
-        .map(|raw| raw.split_whitespace().any(|tok| tok == "boot=casper"))
-        .unwrap_or(false)
+    cmdline.split_whitespace().any(|tok| tok == "boot=casper")
 }
 
-/// True when running inside a hidden test display / harness.
+/// True when running on a live USB session (`boot=casper` in `/proc/cmdline`).
+pub fn is_live_session() -> bool {
+    let test_env = env::var("NFUA_TEST_LIVE_SESSION").ok();
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    is_live_session_with(is_packaged_path(None), test_env.as_deref(), &cmdline)
+}
+
+/// True when running inside a hidden test display / harness. Unit tests of this crate always
+/// count as hidden, whatever environment `cargo test` inherited.
 pub fn in_hidden_test() -> bool {
-    paths::in_test() || lock_env_var("TEST_LOCK").as_deref() == Some("1")
+    cfg!(test) || paths::in_test() || lock_env_var("TEST_LOCK").as_deref() == Some("1")
+}
+
+/// Unit-test fence: tests never reach the user's session. The runtime directory is a private
+/// per-process directory under `/tmp` (inherited `XDG_RUNTIME_DIR` and overrides are ignored),
+/// X11 connections need a hidden test display, and no real daemon or locker is ever found.
+#[cfg(test)]
+pub(crate) mod test_fence {
+    use super::*;
+    use std::sync::OnceLock;
+
+    const PREFIX: &str = "nfua-lockscreen-unit-";
+
+    /// True for a local hidden test display (`:100` and up, optional `.screen`). The real screen
+    /// (`:0`), the display manager range and remote displays never qualify.
+    pub fn is_hidden_test_display(raw: &str) -> bool {
+        let Some(rest) = raw.trim().strip_prefix(':') else {
+            return false;
+        };
+        let num = rest.split('.').next().unwrap_or("");
+        !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && num.parse::<u32>().is_ok_and(|n| n >= 100)
+    }
+
+    /// Private per-process root for everything a unit test may write.
+    pub fn base_dir() -> PathBuf {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            sweep_stale();
+            let base = PathBuf::from("/tmp").join(format!("{PREFIX}{}", std::process::id()));
+            for sub in ["run", "state"] {
+                let _ = fs::create_dir_all(base.join(sub));
+                let _ = fs::set_permissions(base.join(sub), fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+            base
+        })
+        .clone()
+    }
+
+    pub fn runtime_dir() -> PathBuf {
+        base_dir().join("run")
+    }
+
+    pub fn state_dir() -> PathBuf {
+        base_dir().join("state")
+    }
+
+    /// Variables that point a process at the live session or at test-only overrides.
+    pub const SCRUBBED_ENV: &[&str] = &[
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "NFUA_LOCK_UI_SOCK",
+        "NFUA_LOCKSCREEN_RUNTIME_DIR",
+        "NFUA_LOCKSCREEN_SOCKET",
+        "NFUA_LOCKSCREEN_LOCKER_CMD",
+    ];
+
+    /// Runs before `main`, while the test process is still single-threaded: it never carries
+    /// the live session's display, X authority, session bus or runtime directory, and GIO keeps
+    /// its local VFS (the gvfs module would dial the session bus just to read a wallpaper).
+    #[used]
+    #[link_section = ".init_array"]
+    static SCRUB_LIVE_SESSION_ENV: extern "C" fn() = scrub_live_session_env;
+
+    extern "C" fn scrub_live_session_env() {
+        use std::ffi::CString;
+        let set = |k: &str, v: &str| {
+            if let (Ok(k), Ok(v)) = (CString::new(k), CString::new(v)) {
+                // SAFETY: called from `.init_array` before any thread exists; both strings are
+                // NUL-terminated and live across the call.
+                unsafe { libc::setenv(k.as_ptr(), v.as_ptr(), 1) };
+            }
+        };
+        for k in SCRUBBED_ENV {
+            if let Ok(k) = CString::new(*k) {
+                // SAFETY: as above, single-threaded and NUL-terminated.
+                unsafe { libc::unsetenv(k.as_ptr()) };
+            }
+        }
+        set("XDG_RUNTIME_DIR", &runtime_dir().to_string_lossy());
+        set("GIO_USE_VFS", "local");
+        // SAFETY: registering a plain `extern "C"` function; it runs once at process exit.
+        unsafe { libc::atexit(remove_base_dir) };
+    }
+
+    /// The test process leaves nothing behind in `/tmp`.
+    extern "C" fn remove_base_dir() {
+        let _ = fs::remove_dir_all(base_dir());
+    }
+
+    /// The display a test would connect to (`display`, else inherited `DISPLAY`) is hidden.
+    pub fn hidden_display(display: Option<&str>) -> bool {
+        let raw = display.map(str::to_string).or_else(|| env::var("DISPLAY").ok()).unwrap_or_default();
+        is_hidden_test_display(&raw)
+    }
+
+    /// Remove fence directories left by earlier test processes that are gone.
+    fn sweep_stale() {
+        let Ok(rd) = fs::read_dir("/tmp") else { return };
+        let uid = paths::effective_uid();
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(PREFIX)).and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+            use std::os::unix::fs::MetadataExt;
+            if md.is_dir() && md.uid() == uid && !Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }
 
 /// Expand leading `~/` against `$HOME`.
@@ -220,6 +363,9 @@ pub fn desktop_config_path() -> PathBuf {
 }
 
 pub fn state_dir(create: bool) -> PathBuf {
+    #[cfg(test)]
+    let d = test_fence::state_dir();
+    #[cfg(not(test))]
     let d = paths::app_dir(XdgKind::State, FILES)
         .unwrap_or_else(|_| paths::xdg_base(XdgKind::State).join("nfua").join(FILES));
     if create {
@@ -233,6 +379,14 @@ pub fn state_path() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
+    #[cfg(test)]
+    return test_fence::runtime_dir();
+    #[cfg(not(test))]
+    runtime_dir_from_env()
+}
+
+#[cfg(not(test))]
+fn runtime_dir_from_env() -> PathBuf {
     if let Some(over) = lock_env_var("RUNTIME_DIR") {
         let d = PathBuf::from(over);
         let _ = fs::create_dir_all(&d);
@@ -255,9 +409,11 @@ pub fn runtime_dir() -> PathBuf {
 
 /// UI socket path matching `settings.py:ui_socket(display)`.
 pub fn ui_socket_path(display: Option<&str>) -> PathBuf {
-    if let Ok(over) = env::var("NFUA_LOCK_UI_SOCK") {
-        if !over.is_empty() {
-            return PathBuf::from(over);
+    if !cfg!(test) {
+        if let Ok(over) = env::var("NFUA_LOCK_UI_SOCK") {
+            if !over.is_empty() {
+                return PathBuf::from(over);
+            }
         }
     }
     let raw = display
@@ -274,6 +430,9 @@ pub fn ui_state_path() -> PathBuf {
 }
 
 pub fn daemon_socket_path() -> PathBuf {
+    if cfg!(test) {
+        return runtime_dir().join("daemon.sock");
+    }
     if let Some(p) = lock_env_var("SOCKET") {
         return PathBuf::from(p);
     }
@@ -310,6 +469,15 @@ pub fn distro_defaults(exe_path: Option<&Path>, picture: Option<&Path>) -> Map<S
 /// Normalize a power-profiles-daemon / Power Options plan name.
 pub fn normalize_power_plan(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "max"
+        | "max-performance"
+        | "max_performance"
+        | "maximum"
+        | "maximum-performance"
+        | "maximum_performance"
+        | "ultimate"
+        | "ultimate-performance"
+        | "ultimate_performance" => Some("max-performance"),
         "performance" | "high-performance" | "high_performance" => Some("performance"),
         "power-saver" | "power_saver" | "saver" | "powersaver" => Some("power-saver"),
         "balanced" => Some("balanced"),
@@ -321,6 +489,7 @@ pub fn normalize_power_plan(raw: &str) -> Option<&'static str> {
 /// `(display_off, sleep_after, display_off_battery, sleep_after_battery)` in minutes (`0` = Never).
 fn plan_timeout_defaults(plan: &str) -> (i64, i64, i64, i64) {
     match plan {
+        "max-performance" => (0, 0, 0, 0),
         "performance" => (0, 0, 30, 60),
         "power-saver" => (5, 15, 3, 10),
         _ => (10, 30, 5, 15),
@@ -391,13 +560,12 @@ pub fn is_on_battery_in(sys_power_supply: &Path) -> bool {
                     any_external_online = true;
                 }
             }
-            "usb" => {
+            "usb"
                 if fs::read_to_string(p.join("online"))
                     .map(|s| s.trim() == "1")
-                    .unwrap_or(false)
-                {
-                    any_external_online = true;
-                }
+                    .unwrap_or(false) =>
+            {
+                any_external_online = true;
             }
             _ => {}
         }
@@ -926,7 +1094,7 @@ pub fn current_user_name() -> String {
             }
         }
     }
-    env::var("USER").unwrap_or_else(|_| "User".to_string())
+    env::var("USER").unwrap_or_else(|_| i18n::tr("User").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1172,15 @@ pub fn layout_label(code: &str, evdev_short: Option<&HashMap<String, String>>) -
 
 /// Query active XKB layouts via `setxkbmap -query`, defaulting to `["us"]`.
 pub fn query_xkb_layouts(display: Option<&str>) -> Vec<String> {
+    query_xkb_names(display).0
+}
+
+/// Active XKB layouts (default `["us"]`) and options via one `setxkbmap -query`.
+pub fn query_xkb_names(display: Option<&str>) -> (Vec<String>, Vec<String>) {
+    #[cfg(test)]
+    if !test_fence::hidden_display(display) {
+        return (vec!["us".to_string()], Vec::new());
+    }
     let mut cmd = Command::new("setxkbmap");
     cmd.arg("-query")
         .stdin(Stdio::null())
@@ -1011,22 +1188,36 @@ pub fn query_xkb_layouts(display: Option<&str>) -> Vec<String> {
     if let Some(d) = display {
         cmd.env("DISPLAY", d);
     }
-    if let Ok(out) = cmd.output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("layout:") {
-                let list: Vec<String> = rest
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !list.is_empty() {
-                    return list;
-                }
+    let text = cmd
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    parse_xkb_query(&text)
+}
+
+/// Parse `setxkbmap -query` output into `(layouts, options)`; no layouts gives `["us"]`.
+pub fn parse_xkb_query(text: &str) -> (Vec<String>, Vec<String>) {
+    let list = |rest: &str| -> Vec<String> {
+        rest.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let mut layouts = Vec::new();
+    let mut options = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("layout:") {
+            if layouts.is_empty() {
+                layouts = list(rest);
             }
+        } else if let Some(rest) = line.strip_prefix("options:") {
+            options = list(rest);
         }
     }
-    vec!["us".to_string()]
+    if layouts.is_empty() {
+        layouts.push("us".to_string());
+    }
+    (layouts, options)
 }
 
 /// File signature `(mtime_ns, size)` for quick config reload checks.
@@ -1034,4 +1225,176 @@ pub fn file_signature(path: &Path) -> Option<(i64, i64, u64)> {
     let md = fs::metadata(path).ok()?;
     use std::os::unix::fs::MetadataExt;
     Some((md.mtime(), md.mtime_nsec(), md.len()))
+}
+
+pub type Rgb = (u8, u8, u8);
+
+/// Check whether `lockscreen/config.json` explicitly configures `"background"`.
+pub fn user_config_sets_background(cfg_path: &Path) -> bool {
+    config::read(cfg_path).contains_key("background")
+}
+
+/// Resolve the distro crimson-chevron static wallpaper if the asset file exists on disk.
+#[cfg(test)]
+pub fn resolve_fallback_picture_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let cand = themes_gallery::resolve_static_wallpaper_path_in("nfua-crimson-chevron-4k", dirs);
+    let p = PathBuf::from(cand);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Resolve the bundled `nfua-crimson-chevron-4k` wallpaper across standard & env-configured dirs.
+pub fn resolve_fallback_picture() -> Option<PathBuf> {
+    let resolved = themes_gallery::resolve_static_wallpaper_path("nfua-crimson-chevron-4k");
+    let p = PathBuf::from(resolved);
+    if p.is_file() {
+        return Some(p);
+    }
+    let distro = PathBuf::from(DISTRO_PICTURE);
+    if distro.is_file() {
+        return Some(distro);
+    }
+    None
+}
+
+/// Resolved NFUA 5.0 shell theme tokens for the Lock Screen UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockTheme {
+    pub is_light: bool,
+    pub rounded: bool,
+    pub accent: Rgb,
+    pub accent_ink: Rgb,
+    pub canvas: Rgb,
+    pub card: Rgb,
+    pub card2: Rgb,
+    pub hover: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub active_preset: Option<String>,
+}
+
+impl Default for LockTheme {
+    fn default() -> Self {
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, theme::DEFAULT_ACCENT);
+        Self {
+            is_light: false,
+            rounded: false,
+            accent: tok.accent,
+            accent_ink: tok.accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: tok.text,
+            muted: tok.muted,
+            active_preset: None,
+        }
+    }
+}
+
+impl LockTheme {
+    /// Load active `shell/theme.json` honoring environment overrides (`NFUA_SHELL_*`).
+    pub fn load() -> Self {
+        let mode_pin = env::var("NFUA_SHELL_THEME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|pin| {
+                let (_, s) = match pin.split_once(':') {
+                    Some((a, s)) => (a, s),
+                    None => (pin.as_str(), pin.as_str()),
+                };
+                ThemeMode::from_str_opt(s).unwrap_or(ThemeMode::Dark)
+            });
+        let accent_pin = env::var("NFUA_SHELL_ACCENT")
+            .ok()
+            .and_then(|v| theme::parse_hex(&v));
+        let style_pin = env::var("NFUA_SHELL_UI_STYLE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| UiStyle::from_str_opt(&v).unwrap_or(UiStyle::Classic));
+        Self::from_theme_path(
+            &theme::theme_file(),
+            style_pin,
+            accent_pin.as_deref(),
+            mode_pin,
+        )
+    }
+
+    /// Resolve `LockTheme` purely from an explicit `theme.json` path and optional pins.
+    pub fn from_theme_path(
+        path: &Path,
+        style_pin: Option<UiStyle>,
+        accent_pin: Option<&str>,
+        mode_pin: Option<ThemeMode>,
+    ) -> Self {
+        let map = config::read(path);
+        let (_, shell_mode, accent_file) = theme::read_theme_from(path);
+        let is_light = mode_pin.unwrap_or(shell_mode) == ThemeMode::Light;
+        let accent_hex = accent_pin
+            .and_then(theme::parse_hex)
+            .unwrap_or(accent_file);
+
+        let ui_style = style_pin.unwrap_or_else(|| {
+            map.get("app_ui_styles")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("lockscreen"))
+                .and_then(Value::as_str)
+                .and_then(UiStyle::from_str_opt)
+                .or_else(|| {
+                    map.get("ui_style")
+                        .and_then(Value::as_str)
+                        .and_then(UiStyle::from_str_opt)
+                })
+                .unwrap_or(UiStyle::Classic)
+        });
+
+        let palette_id = map
+            .get("modern_palette")
+            .and_then(Value::as_str)
+            .and_then(ModernPaletteId::from_str_opt)
+            .unwrap_or(ModernPaletteId::TitaniumNeon);
+
+        let overrides = map
+            .get("modern_colors")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tok = ModernTokens::for_palette(palette_id, is_light, &accent_hex);
+        tok.apply_overrides(&overrides);
+
+        let eff_accent = tok.accent;
+        let eff_text = tok.text;
+        let eff_muted = tok.muted;
+        let accent_ink = tok.accent_ink;
+        let active_preset = map
+            .get("active_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        Self {
+            is_light,
+            rounded: ui_style.is_modern(),
+            accent: eff_accent,
+            accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: eff_text,
+            muted: eff_muted,
+            active_preset,
+        }
+    }
 }

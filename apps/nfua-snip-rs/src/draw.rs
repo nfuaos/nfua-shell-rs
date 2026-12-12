@@ -1,6 +1,7 @@
 //! Pixel-perfect 200% HiDPI rendering for the Snip overlay, zoomed color picker loupe,
 //! countdown pill, toast notification, and shared AA drawing primitives.
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -736,28 +737,43 @@ fn paint_top_hints(
 
     match st.mode {
         OverlayMode::Window => {
-            let txt = "Window: click to snip it, right-click to draw on it     W: back     Esc: cancel";
+            let txt = i18n::tr(
+                "Window: click to snip it, right-click to draw on it     W: back     Esc: cancel",
+            );
             let w = measure(text, txt) + 4 * pad;
             let x0 = (sw - w) / 2;
             draw_pill(surface, text, PxRect::new(x0, y0, w, ph), txt, st.scale);
         }
         OverlayMode::TextOcr => {
-            let txt = "Text: drag over the text to copy it     T: back     Esc: cancel";
+            let txt = i18n::tr("Text: drag over the text to copy it     T: back     Esc: cancel");
             let w = measure(text, txt) + 4 * pad;
             let x0 = (sw - w) / 2;
             draw_pill(surface, text, PxRect::new(x0, y0, w, ph), txt, st.scale);
         }
         OverlayMode::Region if !st.started => {
-            let bar_tag = if st.bar_on { " [Bar: ON]" } else { "" };
+            let bar_on_tag = i18n::tr(" [Bar: ON]");
+            let bar_tag = if st.bar_on { bar_on_tag } else { "" };
+            let bar_item = if i18n::current_locale() == "en" {
+                format!("B: bar{bar_tag}")
+            } else {
+                let bar_word = bar_on_tag
+                    .trim()
+                    .trim_start_matches('[')
+                    .split(':')
+                    .next()
+                    .unwrap_or("bar")
+                    .trim();
+                format!("B: {bar_word}{bar_tag}")
+            };
             let segs: Vec<(String, Option<HintAction>)> = vec![
-                ("Drag: snip".into(), None),
-                ("Middle-click: full screen".into(), Some(HintAction::Fullscreen)),
-                ("Right-drag: draw on it".into(), None),
-                ("W: window".into(), Some(HintAction::WindowMode)),
-                ("T: text".into(), Some(HintAction::TextMode)),
-                (format!("B: bar{bar_tag}"), Some(HintAction::ToggleBar)),
-                ("3 / 5 / 9: delay".into(), Some(HintAction::Delay3)),
-                ("Esc: cancel".into(), Some(HintAction::Cancel)),
+                (i18n::tr("Drag: snip").into(), None),
+                (i18n::tr("Middle-click: full screen").into(), Some(HintAction::Fullscreen)),
+                (i18n::tr("Right-drag: draw on it").into(), None),
+                (i18n::tr("W: window").into(), Some(HintAction::WindowMode)),
+                (i18n::tr("T: text").into(), Some(HintAction::TextMode)),
+                (bar_item, Some(HintAction::ToggleBar)),
+                (i18n::tr("3 / 5 / 9: delay").into(), Some(HintAction::Delay3)),
+                (i18n::tr("Esc: cancel").into(), Some(HintAction::Cancel)),
             ];
             let sep = "     ";
             let full_txt: String = segs
@@ -765,7 +781,7 @@ fn paint_top_hints(
                 .map(|(s, _)| s.as_str())
                 .collect::<Vec<_>>()
                 .join(sep);
-            let btn_txt = "Pick color (C)";
+            let btn_txt = i18n::tr("Pick color (C)");
             let w = measure(text, &full_txt) + 4 * pad;
             let bw = measure(text, btn_txt) + 3 * pad;
             let gap = pad;
@@ -826,7 +842,19 @@ fn paint_color_picker(
         .map(|e| e.line_metrics(UI_FONT_PX, sc, FontRole::UiRegular).2)
         .unwrap_or_else(|| (16.0 * sc).round() as i32);
     let pad = (lh / 2).max(6);
-    let hint = format!("Color picker: click to copy   Right-click: format ({txt})   C: back   Esc: cancel");
+    let hint = if i18n::current_locale() == "en" {
+        format!("Color picker: click to copy   Right-click: format ({txt})   C: back   Esc: cancel")
+    } else {
+        format!(
+            "{}: {}   {}: {} ({txt})   C: {}   {}",
+            i18n::tr("Color"),
+            i18n::tr("Click to copy"),
+            i18n::tr("Right-click"),
+            i18n::tr("Format"),
+            i18n::tr("Back"),
+            i18n::tr("Esc: cancel"),
+        )
+    };
     let hw = text
         .as_mut()
         .map(|e| e.measure_width(&hint, UI_FONT_PX, sc, FontRole::UiRegular))
@@ -932,14 +960,29 @@ fn paint_color_picker(
     hint_rc.expand(4).union(card_rc).clamp(sw, sh)
 }
 
-/// Compute exact countdown box dimensions matching Python `05_countdown.png` (`5*lh × 2*lh`).
+fn countdown_label(secs: u64) -> String {
+    if i18n::current_locale() == "en" {
+        format!("Snip in {secs} s")
+    } else {
+        format!("{}: {secs} s", i18n::tr("Snip"))
+    }
+}
+
+/// Compute exact countdown box dimensions matching Python `05_countdown.png` (`5*lh × 2*lh`),
+/// expanding cleanly when a translated countdown label is wider.
 pub fn countdown_dims(text: &mut Option<TextEngine>, scale: f32) -> (u32, u32, i32) {
     let lh = text
         .as_mut()
         .map(|e| e.line_metrics(UI_FONT_PX, scale, FontRole::UiRegular).2)
         .unwrap_or_else(|| (16.0 * scale).round() as i32)
         .max(16);
-    ((lh * 5) as u32, (lh * 2) as u32, lh)
+    let sample = countdown_label(9);
+    let tw = text
+        .as_mut()
+        .map(|e| e.measure_width(&sample, UI_FONT_PX, scale, FontRole::UiRegular))
+        .unwrap_or(0);
+    let pad = (lh / 2).max(6);
+    (((lh * 5).max(tw + 2 * pad)) as u32, (lh * 2) as u32, lh)
 }
 
 /// Render the top-right countdown pill matching Python `05_countdown.png` 1:1.
@@ -955,7 +998,7 @@ pub fn render_countdown(
     surface.clear((32, 32, 32));
     surface.stroke_rect(0, 0, w, h, b1, COL_QUICK);
     if let Some(eng) = text.as_mut() {
-        let label = format!("Snip in {secs} s");
+        let label = countdown_label(secs);
         let tw = eng.measure_width(&label, UI_FONT_PX, scale, FontRole::UiRegular);
         let (asc, _d, lh) = eng.line_metrics(UI_FONT_PX, scale, FontRole::UiRegular);
         surface.draw_text(

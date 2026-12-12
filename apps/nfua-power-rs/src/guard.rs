@@ -115,7 +115,9 @@ fn notify(icon: &str, text: &str, urgent: bool) {
         if urgent {
             cmd.args(["-u", "critical"]);
         }
-        cmd.args(["-i", icon, "Power Options", text])
+        let _ = nfua_common_rs::i18n::reload_active_locale();
+        let title = crate::ui::tr_power("Power Options");
+        cmd.args(["-i", icon, title.as_ref(), text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -214,7 +216,10 @@ pub fn guard_check() -> i32 {
         ));
         notify(
             "dialog-warning",
-            "The power button handler stopped and could not be restarted: the power button now powers off at once. Run: nfua-power --start",
+            crate::tr_tpl(
+                "The power button handler stopped and could not be restarted: the power button now powers off at once. Run: nfua-power --start",
+                "Обробник кнопки живлення зупинився, і його не вдалося перезапустити: тепер кнопка живлення одразу вимикає ПК. Виконайте: nfua-power --start",
+            ),
             true,
         );
         return 1;
@@ -233,7 +238,10 @@ pub fn guard_check() -> i32 {
             guard_log("handler not holding the power key: started xfce4-power-manager");
             notify(
                 "system-shutdown",
+                crate::tr_tpl(
                 "The power button handler stopped. Xfce Power Manager handles the power button again.",
+                "Обробник кнопки живлення зупинився. Кнопку живлення знову обробляє Xfce Power Manager.",
+            ),
                 false,
             );
             0
@@ -251,7 +259,10 @@ pub fn guard_check() -> i32 {
             ));
             notify(
                 "dialog-warning",
+                crate::tr_tpl(
                 "The power button handler stopped and Xfce Power Manager could not be started: the power button now powers off at once. Run: nfua-power --start",
+                "Обробник кнопки живлення зупинився, а Xfce Power Manager не вдалося запустити: тепер кнопка живлення одразу вимикає ПК. Виконайте: nfua-power --start",
+            ),
                 true,
             );
             1
@@ -319,6 +330,12 @@ fn restart_own_unit() -> (bool, String) {
     }
 }
 
+fn handler_runs_without_lock() -> bool {
+    power::daemon_status(Duration::from_millis(800)).is_some_and(|d| {
+        !d.get("inhibitor_held_by_me").and_then(|v| v.as_bool()).unwrap_or(false)
+    })
+}
+
 pub fn start_or_restart(restart: bool) -> i32 {
     if crate::cooling::in_automation() {
         eprintln!(
@@ -327,6 +344,9 @@ pub fn start_or_restart(restart: bool) -> i32 {
         );
         return 3;
     }
+    // A handler that runs but holds no key lock (e.g. it lost its X display and handed the
+    // keys back to logind) is replaced, not left alone: `start` alone would be a no-op.
+    let restart = restart || handler_runs_without_lock();
     let verb = if restart { "restart" } else { "start" };
     let (ok, detail) = if power::packaged() {
         match Command::new("systemctl")
@@ -352,7 +372,7 @@ pub fn start_or_restart(restart: bool) -> i32 {
         return 1;
     }
     for _ in 0..60 {
-        if let Some(d) = power::daemon_status(Duration::from_millis(500)) {
+        if let Some(d) = power::daemon_status(Duration::from_millis(1500)) {
             if d.get("inhibitor_held_by_me")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)

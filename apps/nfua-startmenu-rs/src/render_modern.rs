@@ -1,13 +1,18 @@
 //! Exact 1:1 Beta 1.3 R36 Modern Grid Start Menu renderer (Dark + Light, 2x2 Pinned Folders,
 //! inline Folder Popover, Full-grid toggle, collapsible Recent row, All apps, and 5-button Footer).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
 
-use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
+use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget, UiStyle};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use serde_json::{Map, Value};
 
 use crate::catalog::{
     ordered_all_categories, ordered_folder_apps, DesktopApp, IconCache, NfuaOsLink, RecentFile,
@@ -53,6 +58,93 @@ pub struct ModernPalette {
     pub top_specular: Option<Rgb>,
     pub tip_bg: Rgb,
     pub tip_border: Rgb,
+}
+
+#[inline]
+pub(crate) fn rgb_to_hex(c: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+}
+
+fn color_is_light(rgb: Rgb) -> bool {
+    (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
+}
+
+/// Resolve Code C `ModernTokens` honoring BOTH dark and Cozy Warm / Pastel light
+/// `modern_colors` overrides while preventing dark/light cross-bleed and preserving
+/// default Light / Dark / NFUA Obsidian palettes identically.
+pub fn resolve_modern_tokens_with(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+    if !overrides.is_empty() {
+        tok.apply_overrides(overrides);
+    }
+    tok
+}
+
+/// Resolve shell `ModernTokens` from an explicit `shell/theme.json` path.
+pub fn resolve_shell_modern_tokens_from(
+    theme_path: &Path,
+    is_light: bool,
+    accent_hex: &str,
+) -> ModernTokens {
+    let map = config::read(theme_path);
+    let palette = map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    let overrides = map
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    resolve_modern_tokens_with(palette, is_light, accent_hex, &overrides)
+}
+
+/// Resolve live shell `ModernTokens` from the active `shell/theme.json`.
+pub fn resolve_shell_modern_tokens(is_light: bool, accent_hex: &str) -> ModernTokens {
+    resolve_shell_modern_tokens_from(&theme::theme_file(), is_light, accent_hex)
+}
+
+/// Resolve optional 1-click theme / custom `modern_colors` overrides from `theme_path`.
+///
+/// Returns `None` when `modern_colors` is absent or empty, or when its brightness (`canvas`/`card`)
+/// disagrees with `is_light`, so default Classic 2-pane (`#ffffff`/`#1f1f1f`) and Classic-style
+/// Modern (`#202020`/`#f3f3f3`) stay pixel-faithful when no 1-click theme overrides are active.
+pub fn resolve_shell_theme_tokens_from(
+    theme_path: &Path,
+    is_light: bool,
+    accent_hex: &str,
+) -> Option<ModernTokens> {
+    let map = config::read(theme_path);
+    let overrides = map
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .filter(|o| !o.is_empty())?;
+    let override_light = overrides
+        .get("canvas")
+        .or_else(|| overrides.get("card"))
+        .and_then(Value::as_str)
+        .and_then(theme::hex_to_rgb)
+        .map(color_is_light);
+    if override_light.is_some() && override_light != Some(is_light) {
+        return None;
+    }
+    let palette = map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    Some(resolve_modern_tokens_with(palette, is_light, accent_hex, overrides))
+}
+
+/// Resolve optional 1-click theme / custom `modern_colors` overrides from active `shell/theme.json`.
+pub fn resolve_shell_theme_tokens(is_light: bool, accent_hex: &str) -> Option<ModernTokens> {
+    resolve_shell_theme_tokens_from(&theme::theme_file(), is_light, accent_hex)
 }
 
 /// Build palette from Code C (`C6 — Titanium Neon` / `C1–C6` + Light) `ModernTokens`.
@@ -166,12 +258,20 @@ pub fn build_modern_palette(mode: ThemeMode, accent: Rgb) -> ModernPalette {
     }
 }
 
+#[derive(Default)]
 pub struct ModernDragVisual {
     pub dragging_tile: Option<usize>,
     pub group_target_tile: Option<usize>,
     pub insert_before_tile: Option<usize>,
 }
 
+/// Y of the footer separator line (top of the footer bar) inside a Modern menu of height `h`.
+pub fn modern_footer_top(h: i32, cfg: &MenuSettings, scale: f32) -> i32 {
+    let footer_h = (cfg.modern_spec().footer_h as f32 * scale).round() as i32;
+    h - footer_h - 1
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_modern(
     surface: &mut ShmSurface,
@@ -207,14 +307,101 @@ pub fn paint_modern(
     search_metrics: &mut SearchTextMetrics,
     out_scrollbar: &mut Option<VScrollbar>,
 ) {
+    paint_modern_with_tokens(
+        surface,
+        engine,
+        icons,
+        cfg,
+        theme_mode,
+        ui_style,
+        accent,
+        None,
+        scale,
+        page,
+        search_query,
+        search_cursor,
+        search_sel,
+        search_hits,
+        tiles,
+        recent_files,
+        recent_apps,
+        all_apps,
+        expanded_category,
+        open_folder_id,
+        renaming_folder,
+        folder_rename_buf,
+        scroll_offset,
+        selected_idx,
+        hover_idx,
+        pressed_idx,
+        power_flyout_open,
+        active_tooltip,
+        drag_vis,
+        dragging_scrollbar,
+        hit_boxes,
+        search_metrics,
+        out_scrollbar,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_modern_with_tokens(
+    surface: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    ui_style: UiStyle,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+    page: PageMode,
+    search_query: &str,
+    search_cursor: usize,
+    search_sel: Option<(usize, usize)>,
+    search_hits: &[SearchHit],
+    tiles: &[ModernTileEntry],
+    recent_files: &[RecentFile],
+    recent_apps: &[DesktopApp],
+    all_apps: &[DesktopApp],
+    expanded_category: Option<&str>,
+    open_folder_id: Option<&str>,
+    renaming_folder: bool,
+    folder_rename_buf: &str,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    power_flyout_open: bool,
+    active_tooltip: Option<(usize, &str)>,
+    drag_vis: &ModernDragVisual,
+    dragging_scrollbar: bool,
+    hit_boxes: &mut Vec<HitBox>,
+    search_metrics: &mut SearchTextMetrics,
+    out_scrollbar: &mut Option<VScrollbar>,
+) {
     let is_c6 = ui_style.is_modern();
-    let tok = if is_c6 {
-        Some(ModernTokens::current(ThemeTarget::Shell))
+    let owned_tok;
+    let tok: Option<&ModernTokens> = if let Some(t) = tokens {
+        Some(t)
+    } else if is_c6 {
+        owned_tok = resolve_shell_modern_tokens(
+            theme_mode == ThemeMode::Light,
+            &rgb_to_hex(accent),
+        );
+        Some(&owned_tok)
     } else {
         None
     };
-    let pal = match tok.as_ref() {
-        Some(t) => build_modern_palette_c6(t),
+    let c6_tok = if is_c6 { tok } else { None };
+    let pal = match tok {
+        Some(t) => {
+            let mut p = build_modern_palette_c6(t);
+            if !is_c6 {
+                p.top_specular = None;
+            }
+            p
+        }
         None => build_modern_palette(theme_mode, accent),
     };
     let eff_accent = pal.accent;
@@ -222,12 +409,12 @@ pub fn paint_modern(
     let w = surface.width() as i32;
     let h = surface.height() as i32;
     let p = |v: i32| (v as f32 * scale).round() as i32;
-    let cr = if let Some(t) = tok.as_ref() {
+    let cr = if let Some(t) = c6_tok {
         t.r_window
     } else {
         cfg.corner_radius
     };
-    let cr_px = if let Some(t) = tok.as_ref() {
+    let cr_px = if let Some(t) = c6_tok {
         ModernTokens::radius_px(t.r_window, w, h, scale) as f32
     } else {
         cr as f32 * scale
@@ -242,17 +429,19 @@ pub fn paint_modern(
 
     let pad = p(spec.pad);
     let footer_h = p(spec.footer_h);
-    let body_bottom = h - footer_h - 1;
+    let body_bottom = modern_footer_top(h, cfg, scale);
 
     // 2. Top Rounded Search Bar (`10 lpx` rounded card in C6 Modern; classic pill fallback otherwise)
     let sb_x = pad;
     let sb_y = p(spec.pad - 4);
     let sb_w = w - pad * 2;
     let sb_h = p(spec.search_h);
-    let search_r_px = if let Some(t) = tok.as_ref() {
+    let search_r_px = if let Some(t) = c6_tok {
         ModernTokens::radius_px(t.r_input, sb_w, sb_h, scale) as f32
-    } else {
+    } else if cr > 0 {
         ((cr + 6).min(spec.search_h / 2).max(6)) as f32 * scale
+    } else {
+        0.0
     };
     let sb_border = if !search_query.is_empty() {
         pal.search_focus
@@ -280,6 +469,7 @@ pub fn paint_modern(
     );
     let stx = sb_x + p(12) + s_ico + p(8);
     let st_max_x = sb_x + sb_w - p(12);
+    let search_ph = i18n::tr("Search apps, settings, and files\u{2026}");
     let scroll_x = draw_search_input_text(
         surface,
         engine,
@@ -288,7 +478,7 @@ pub fn paint_modern(
         sb_h,
         st_max_x,
         search_query,
-        "Search apps, settings, and files\u{2026}",
+        search_ph,
         search_cursor,
         search_sel,
         spec.font_px as f32,
@@ -318,14 +508,14 @@ pub fn paint_modern(
     let mid_bottom = body_bottom - p(10);
     let hdr_h = p(26);
     // In C6 Modern: full-pill (`999 lpx`) header buttons & `10 lpx` rounded tiles/rows/footer hovers!
-    let pill_r_px = if let Some(t) = tok.as_ref() {
+    let pill_r_px = if let Some(t) = c6_tok {
         ModernTokens::radius_px(t.r_pill, hdr_h * 3, hdr_h, scale) as f32
     } else if cr > 0 {
         cr.min(6) as f32 * scale
     } else {
         0.0
     };
-    let btn_r_px = if let Some(t) = tok.as_ref() {
+    let btn_r_px = if let Some(t) = c6_tok {
         ModernTokens::radius_px(t.r_tile, p(36), p(36), scale) as f32
     } else if cr > 0 {
         cr.min(6) as f32 * scale
@@ -335,6 +525,27 @@ pub fn paint_modern(
 
     match page {
         PageMode::Home => {
+            let all_lbl = i18n::t(MsgKey::AllApps);
+            let all_tw = engine
+                .as_mut()
+                .map(|e| e.measure_width(all_lbl, spec.font_px as f32, scale, FontRole::UiRegular))
+                .unwrap_or(p(52));
+            let all_w = all_tw + p(28);
+            let all_x = w - pad - all_w;
+
+            let fg_lbl = if cfg.modern_show_recent {
+                i18n::tr("Full grid")
+            } else {
+                i18n::tr("Show recent")
+            };
+            let fg_tw = engine
+                .as_mut()
+                .map(|e| e.measure_width(fg_lbl, spec.font_px as f32, scale, FontRole::UiRegular))
+                .unwrap_or(p(60));
+            let g_ico = p(14);
+            let fg_w = fg_tw + g_ico + p(24);
+            let fg_x = all_x - p(8) - fg_w;
+
             // Section header: `Pinned` + [⊞ Full grid / Show recent] + [All apps ▸]
             draw_text_centered_v(
                 surface,
@@ -342,8 +553,8 @@ pub fn paint_modern(
                 pad + p(2),
                 mid_top,
                 hdr_h,
-                w - pad - p(190),
-                "Pinned",
+                (fg_x - p(8)).max(pad + p(40)),
+                i18n::t(MsgKey::Pinned),
                 spec.header_px as f32,
                 scale,
                 FontRole::UiBold,
@@ -351,13 +562,6 @@ pub fn paint_modern(
             );
 
             // `All apps ▸` button (right-aligned, crisp vector triangle)
-            let all_lbl = "All apps";
-            let all_tw = engine
-                .as_mut()
-                .map(|e| e.measure_width(all_lbl, spec.font_px as f32, scale, FontRole::UiRegular))
-                .unwrap_or(p(52));
-            let all_w = all_tw + p(28);
-            let all_x = w - pad - all_w;
             let all_idx = hit_boxes.len();
             let all_bg = if pressed_idx == Some(all_idx) && hover_idx == Some(all_idx) {
                 pal.tile_sel
@@ -407,18 +611,6 @@ pub fn paint_modern(
             ));
 
             // `⊞ Full grid` / `⊞ Show recent` button left of `All apps ▸`
-            let fg_lbl = if cfg.modern_show_recent {
-                "Full grid"
-            } else {
-                "Show recent"
-            };
-            let fg_tw = engine
-                .as_mut()
-                .map(|e| e.measure_width(fg_lbl, spec.font_px as f32, scale, FontRole::UiRegular))
-                .unwrap_or(p(60));
-            let g_ico = p(14);
-            let fg_w = fg_tw + g_ico + p(24);
-            let fg_x = all_x - p(8) - fg_w;
             let fg_idx = hit_boxes.len();
             let fg_bg = if pressed_idx == Some(fg_idx) && hover_idx == Some(fg_idx) {
                 pal.tile_sel
@@ -492,10 +684,12 @@ pub fn paint_modern(
             let total_rows = tiles.len().div_ceil(cols);
             let clamped_row_off = scroll_offset.min(total_rows.saturating_sub(vis_rows));
 
-            let tile_rad = if let Some(t) = tok.as_ref() {
+            let tile_rad = if let Some(t) = c6_tok {
                 ModernTokens::radius_px(t.r_tile, tile_w, tile_h, scale) as f32
-            } else {
+            } else if cr > 0 {
                 cr.min(6) as f32 * scale
+            } else {
+                0.0
             };
             let start_idx = clamped_row_off * cols;
             let end_idx = ((clamped_row_off + vis_rows) * cols).min(tiles.len());
@@ -544,18 +738,7 @@ pub fn paint_modern(
                         pal.tile_hover,
                         Some((pal.dragline, bw)),
                     );
-                } else if is_pressed {
-                    draw_rounded_rect(
-                        surface,
-                        tx + 2,
-                        ty + 2,
-                        tile_w - 4,
-                        tile_h - 4,
-                        tile_rad,
-                        pal.tile_sel,
-                        Some((pal.tile_sel_border, bw)),
-                    );
-                } else if is_sel {
+                } else if is_pressed || is_sel {
                     draw_rounded_rect(
                         surface,
                         tx + 2,
@@ -617,12 +800,16 @@ pub fn paint_modern(
                             cr,
                         );
                         let cnt = app_ids.len();
-                        let tip = format!(
-                            "{} ({} {})",
-                            name,
-                            cnt,
-                            if cnt == 1 { "app" } else { "apps" }
-                        );
+                        let tip = if i18n::active_locale() == "en" {
+                            format!(
+                                "{} ({} {})",
+                                name,
+                                cnt,
+                                if cnt == 1 { "app" } else { "apps" }
+                            )
+                        } else {
+                            format!("{name} ({}: {cnt})", i18n::tr("Apps"))
+                        };
                         (name.clone(), HitAction::OpenFolder(id.clone()), tip)
                     }
                 };
@@ -708,7 +895,7 @@ pub fn paint_modern(
                     rec_hdr_y,
                     p(22),
                     w - pad,
-                    "Recent",
+                    i18n::t(MsgKey::Recent),
                     spec.header_px as f32,
                     scale,
                     FontRole::UiBold,
@@ -747,7 +934,7 @@ pub fn paint_modern(
                         rec_grid_y,
                         p(28),
                         w - pad,
-                        "No recent local items yet",
+                        i18n::tr("No recent local items yet"),
                         spec.font_px as f32,
                         scale,
                         FontRole::UiRegular,
@@ -767,8 +954,8 @@ pub fn paint_modern(
                             break;
                         }
                         let hb_idx = hit_boxes.len();
-                        if pressed_idx == Some(hb_idx)
-                            && hover_idx == Some(hb_idx)
+                        let is_rec_sel = selected_idx == Some(hb_idx) && open_folder_id.is_none();
+                        if ((pressed_idx == Some(hb_idx) && hover_idx == Some(hb_idx)) || is_rec_sel)
                             && open_folder_id.is_none()
                         {
                             draw_rounded_rect(
@@ -797,7 +984,7 @@ pub fn paint_modern(
                             RecEntry::File(f) => {
                                 let p_str = f.path.to_string_lossy().to_string();
                                 (
-                                    "text-x-generic",
+                                    f.kind.icon_name(),
                                     f.title.as_str(),
                                     f.subtitle.as_str(),
                                     p_str.clone(),
@@ -808,7 +995,7 @@ pub fn paint_modern(
                                 a.icon.as_str(),
                                 a.name.as_str(),
                                 if a.generic.is_empty() {
-                                    "Recently used"
+                                    i18n::tr("Recently used")
                                 } else {
                                     a.generic.as_str()
                                 },
@@ -882,7 +1069,7 @@ pub fn paint_modern(
                 mid_top,
                 hdr_h,
                 w - pad - p(100),
-                "All apps",
+                i18n::t(MsgKey::AllApps),
                 spec.header_px as f32,
                 scale,
                 FontRole::UiBold,
@@ -970,6 +1157,7 @@ pub fn paint_modern(
                             cy + (row_h - ico_px) / 2,
                             ico_px,
                         );
+                        let cat_label = i18n::tr_dyn(cat);
                         draw_text_centered_v(
                             surface,
                             engine,
@@ -977,7 +1165,7 @@ pub fn paint_modern(
                             cy,
                             row_h,
                             pad + row_w - p(8),
-                            cat,
+                            cat_label.as_ref(),
                             spec.font_px as f32,
                             scale,
                             FontRole::UiBold,
@@ -1040,7 +1228,7 @@ pub fn paint_modern(
                             cy,
                             row_h,
                             pad + row_w - p(8),
-                            "NFUA OS Links",
+                            i18n::tr("NFUA OS Links"),
                             spec.font_px as f32,
                             scale,
                             FontRole::UiBold,
@@ -1074,7 +1262,7 @@ pub fn paint_modern(
                             cy,
                             row_h,
                             pad + row_w - p(8),
-                            link.label,
+                            i18n::tr(link.label),
                             spec.font_px as f32,
                             scale,
                             FontRole::UiRegular,
@@ -1131,10 +1319,11 @@ pub fn paint_modern(
             }
         }
         PageMode::Search => {
+            let hdr_base = i18n::tr("Search results");
             let hdr_title = if search_hits.is_empty() {
-                "Search results".to_string()
+                hdr_base.to_string()
             } else {
-                format!("Search results ({})", search_hits.len())
+                format!("{hdr_base} ({})", search_hits.len())
             };
             draw_text_centered_v(
                 surface,
@@ -1171,6 +1360,11 @@ pub fn paint_modern(
             let mut cy = list_top;
 
             if search_hits.is_empty() {
+                let no_matches = if i18n::active_locale() == "en" {
+                    format!("No matches for \"{search_query}\"")
+                } else {
+                    format!("{}: \"{search_query}\"", i18n::tr("No matches"))
+                };
                 draw_text_centered_v(
                     surface,
                     engine,
@@ -1178,7 +1372,7 @@ pub fn paint_modern(
                     cy,
                     p(28),
                     w - pad,
-                    &format!("No matches for \"{search_query}\""),
+                    &no_matches,
                     spec.font_px as f32,
                     scale,
                     FontRole::UiRegular,
@@ -1197,7 +1391,12 @@ pub fn paint_modern(
                     while end < search_hits.len() && search_hits[end].group.as_str() == g {
                         end += 1;
                     }
-                    let g_label = if g.is_empty() { "Results" } else { g };
+                    let g_label: Cow<'_, str> = match g {
+                        "" => Cow::Borrowed(i18n::tr("Results")),
+                        "Settings" => Cow::Borrowed(i18n::t(MsgKey::Settings)),
+                        "Files" => Cow::Borrowed(i18n::t(MsgKey::Files)),
+                        other => i18n::tr_dyn(other),
+                    };
                     rows.push(SearchRow::Header(format!("{g_label} ({})", end - i)));
                     for hit in &search_hits[i..end] {
                         rows.push(SearchRow::Hit(hit));
@@ -1392,6 +1591,21 @@ pub fn paint_modern(
     surface.fill_rect(0, body_bottom, w, 1, pal.sep);
     surface.fill_rect(0, body_bottom + 1, w, footer_h, pal.footer_bg);
 
+    // Precompute right-aligned footer buttons start X so long usernames NEVER overlap them!
+    let btn_sz = p((spec.footer_h - 10).min(36));
+    let btn_y = body_bottom + 1 + (footer_h - btn_sz) / 2;
+    let btn_gap = p(6);
+    let glyph_px = p(18);
+    let footer_btns = [
+        (ModernGlyph::Pc, i18n::tr("My PC"), HitAction::RightItem("My PC".into())),
+        (ModernGlyph::Downloads, i18n::t(MsgKey::Downloads), HitAction::RightItem("Downloads".into())),
+        (ModernGlyph::Documents, i18n::t(MsgKey::Documents), HitAction::RightItem("Documents".into())),
+        (ModernGlyph::Settings, i18n::t(MsgKey::Settings), HitAction::RightItem("Settings".into())),
+        (ModernGlyph::Power, i18n::t(MsgKey::Power), HitAction::PowerMenu),
+    ];
+    let total_btns_w = (footer_btns.len() as i32) * btn_sz + ((footer_btns.len() as i32 - 1) * btn_gap);
+    let mut bx = w - pad - total_btns_w;
+
     let user_raw = display_user_raw();
     let av = p(28);
     let user_tw = engine
@@ -1399,8 +1613,9 @@ pub fn paint_modern(
         .map(|e| e.measure_width(&user_raw, spec.font_px as f32, scale, FontRole::UiRegular))
         .unwrap_or(p(60));
     let acc_h = p(36).min(footer_h - p(8));
-    let acc_w = p(6) + av + p(8) + user_tw + p(10);
     let acc_x = pad;
+    let max_acc_w = (bx - p(8) - acc_x).max(p(6) + av + p(6));
+    let acc_w = (p(6) + av + p(8) + user_tw + p(10)).min(max_acc_w);
     let acc_y = body_bottom + 1 + (footer_h - acc_h) / 2;
     let acc_idx = hit_boxes.len();
     if pressed_idx == Some(acc_idx) && hover_idx == Some(acc_idx) && open_folder_id.is_none() {
@@ -1441,23 +1656,10 @@ pub fn paint_modern(
             HitAction::AccountButton,
             HitCursor::Pointer,
         )
-        .with_tooltip(format!("Open user folder ({})", user_raw)),
+        .with_tooltip(format!("{} ({})", i18n::tr("Open user folder"), user_raw)),
     );
 
     // Five footer shortcut buttons (right-aligned, transparent bg, tile_hover on hover)
-    let btn_sz = p((spec.footer_h - 10).min(36));
-    let btn_y = body_bottom + 1 + (footer_h - btn_sz) / 2;
-    let btn_gap = p(6);
-    let glyph_px = p(18);
-    let footer_btns = [
-        (ModernGlyph::Pc, "My PC", HitAction::RightItem("My PC".into())),
-        (ModernGlyph::Downloads, "Downloads", HitAction::RightItem("Downloads".into())),
-        (ModernGlyph::Documents, "Documents", HitAction::RightItem("Documents".into())),
-        (ModernGlyph::Settings, "Settings", HitAction::RightItem("Settings".into())),
-        (ModernGlyph::Power, "Power", HitAction::PowerMenu),
-    ];
-    let total_btns_w = (footer_btns.len() as i32) * btn_sz + ((footer_btns.len() as i32 - 1) * btn_gap);
-    let mut bx = w - pad - total_btns_w;
     for (glyph, tip_label, act) in footer_btns {
         let hb_idx = hit_boxes.len();
         let is_power_hot = matches!(act, HitAction::PowerMenu) && power_flyout_open;
@@ -1511,7 +1713,7 @@ pub fn paint_modern(
             let ch = want_h.max(p(180)).min((mid_bottom - mid_top - p(16)).max(p(180)));
             let cx = (w - cw) / 2;
             let cy = mid_top + ((mid_bottom - mid_top - ch) / 2).max(0);
-            let card_r = if let Some(t) = tok.as_ref() {
+            let card_r = if let Some(t) = c6_tok {
                 ModernTokens::radius_px(t.r_card, cw, ch, scale) as f32
             } else if cr > 0 {
                 cr.min(10) as f32 * scale
@@ -1543,7 +1745,12 @@ pub fn paint_modern(
             let hh = p(28);
             let close_w = p(28);
             let close_x = cx + cw - p(16) - close_w;
-            let ung_w = p(76);
+            let ung_lbl = i18n::tr("Ungroup");
+            let ung_tw = engine
+                .as_mut()
+                .map(|e| e.measure_width(ung_lbl, spec.font_px as f32, scale, FontRole::UiRegular))
+                .unwrap_or(p(56));
+            let ung_w = (ung_tw + p(20)).max(p(76)).min((cw - p(96)).max(p(76)));
             let ung_x = close_x - p(8) - ung_w;
             let name_w = (ung_x - p(8) - hx).max(p(80));
 
@@ -1593,7 +1800,7 @@ pub fn paint_modern(
                 hy,
                 ung_w,
                 hh,
-                "Ungroup",
+                ung_lbl,
                 spec.font_px as f32,
                 scale,
                 FontRole::UiRegular,
@@ -1642,10 +1849,12 @@ pub fn paint_modern(
             // Folder app grid
             let fg_y = hy + hh + p(10);
             let icon_px = p(spec.icon_px);
-            let tile_rad = if let Some(t) = tok.as_ref() {
+            let tile_rad = if let Some(t) = c6_tok {
                 ModernTokens::radius_px(t.r_tile, f_tile_w, f_tile_h, scale) as f32
-            } else {
+            } else if cr > 0 {
                 cr.min(6) as f32 * scale
+            } else {
+                0.0
             };
             for (idx, aid) in app_ids.iter().enumerate() {
                 let r = idx / cols;
@@ -1715,6 +1924,8 @@ pub fn paint_modern(
     }
 
     // 6b. Crisp Hover Tooltip Pill for Modern tiles / footer buttons / recent items
+    // Never draw a tooltip pill under an open Power popup (it peeked out past the popup edge).
+    let active_tooltip = if power_flyout_open { None } else { active_tooltip };
     if let Some((tip_idx, tip_text)) = active_tooltip {
         if let Some(hb) = hit_boxes.get(tip_idx) {
             let tip_f = (spec.font_px as f32 - 1.0).max(10.0);
@@ -1826,7 +2037,7 @@ fn draw_back_button(
     hit_boxes: &mut Vec<HitBox>,
 ) {
     let p = |v: i32| (v as f32 * scale).round() as i32;
-    let lbl = "Back";
+    let lbl = i18n::t(MsgKey::Back);
     let tw = engine
         .as_mut()
         .map(|e| e.measure_width(lbl, font_px, scale, FontRole::UiRegular))

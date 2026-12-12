@@ -6,7 +6,8 @@ use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,9 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
+
+use crate::fs_robust;
 
 /// Fire-and-forget launches (other apps, terminals, `xdg-open`): the explorer is resident, so a
 /// dropped `Child` would stay a zombie until it exits. This goes through
@@ -516,7 +520,11 @@ pub fn list_directory(
             let path = ent.path();
             let lmeta = fs::symlink_metadata(&path).ok();
             let is_symlink = lmeta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-            let meta = fs::metadata(&path).ok().or(lmeta);
+            let meta = if is_symlink {
+                fs::metadata(&path).ok().or(lmeta)
+            } else {
+                lmeta
+            };
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
             let (size, mtime) = match meta {
                 Some(m) => (if is_dir { 0 } else { m.len() }, m.mtime()),
@@ -559,7 +567,11 @@ pub fn entry_from_path(path: &Path) -> Option<DirEntryItem> {
     let name = path.file_name()?.to_str()?;
     let lmeta = fs::symlink_metadata(path).ok()?;
     let is_symlink = lmeta.file_type().is_symlink();
-    let meta = fs::metadata(path).ok().unwrap_or(lmeta);
+    let meta = if is_symlink {
+        fs::metadata(path).ok().unwrap_or(lmeta)
+    } else {
+        lmeta
+    };
     let is_dir = meta.is_dir();
     let size = if is_dir { 0 } else { meta.len() };
     let mtime = meta.mtime();
@@ -1052,7 +1064,7 @@ pub fn fmt_mtime(ts: i64) -> String {
 pub struct DriveInfo {
     pub key: String,
     pub label: String,
-    pub name: String, // e.g. "kubuntu_nvme (C:)" or "CAMERA (\\192) (X:)"
+    pub name: String, // e.g. "system_nvme (C:)" or "Photos (\\nas) (X:)"
     pub letter: Option<String>,
     pub mount_point: Option<PathBuf>,
     pub dev: String,
@@ -1071,6 +1083,26 @@ pub struct DriveInfo {
 }
 
 impl DriveInfo {
+    /// Localized display name for UI surfaces while preserving canonical `name` / `label` for CLI/config.
+    pub fn display_name(&self) -> String {
+        if i18n::active_locale() == "en" {
+            return self.name.clone();
+        }
+        let tr_prefix = |prefix: &str, replacement: &str, name: &str| -> Option<String> {
+            if name == prefix {
+                Some(replacement.to_string())
+            } else {
+                name.strip_prefix(prefix)
+                    .filter(|rest| rest.starts_with(" ("))
+                    .map(|rest| format!("{replacement}{rest}"))
+            }
+        };
+        tr_prefix("Local Disk", i18n::tr("Local Disk"), &self.name)
+            .or_else(|| tr_prefix("USB Drive", i18n::tr("USB Drive"), &self.name))
+            .or_else(|| tr_prefix("DVD Drive", i18n::tr("CD / DVD Drive"), &self.name))
+            .unwrap_or_else(|| self.name.clone())
+    }
+
     pub fn icon_name(&self) -> &'static str {
         if self.locked {
             if self.kind == "usb" {
@@ -1374,7 +1406,7 @@ pub fn list_drives_with_mapped(
                 let parse_arr = |arr: Option<&Vec<Value>>, is_net: bool| -> Vec<DriveInfo> {
                     arr.map(|v| {
                         v.iter()
-                            .filter_map(|o| {
+                            .map(|o| {
                                 let label = o.get("label").and_then(Value::as_str).unwrap_or("Local Disk").to_string();
                                 let key = o.get("key").and_then(Value::as_str).unwrap_or(&label).to_string();
                                 let mp = o.get("mount").and_then(Value::as_str).map(PathBuf::from);
@@ -1390,7 +1422,7 @@ pub fn list_drives_with_mapped(
                                 let free = o.get("free").and_then(Value::as_u64);
                                 let host = o.get("host").and_then(Value::as_str).unwrap_or("").to_string();
                                 let mapped_target = o.get("mapped").and_then(Value::as_str).map(str::to_string);
-                                Some(DriveInfo {
+                                DriveInfo {
                                     key,
                                     label: label.clone(),
                                     name: label,
@@ -1409,7 +1441,7 @@ pub fn list_drives_with_mapped(
                                     clear_key,
                                     host,
                                     mapped_target,
-                                })
+                                }
                             })
                             .collect()
                     })
@@ -1844,7 +1876,10 @@ pub fn fenced_out(path: &Path) -> bool {
 pub fn is_automated_session() -> bool {
     for (k, v) in env::vars() {
         let ku = k.to_ascii_uppercase();
-        if !v.is_empty() && (ku.starts_with("CLAUDE") || ku == "NFUA_AUTOMATION") {
+        if (!v.is_empty()
+            && (nfua_common_rs::agent_gate::is_agent_env_key(ku.as_bytes()) || ku == "NFUA_AUTOMATION"))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             return true;
         }
     }
@@ -1877,64 +1912,61 @@ pub fn trash_root() -> PathBuf {
     paths::xdg_base(XdgKind::Data).join("Trash")
 }
 
+/// Move `src` to its Recycle Bin: the home trash on the home file system, the drive's own
+/// `.Trash-$uid` on another local drive. Network shares and drives without a usable trash give
+/// `ErrorKind::Unsupported` (callers offer a permanent delete): a trash never copies the item.
 pub fn move_to_trash(src: &Path) -> io::Result<(PathBuf, PathBuf)> {
     if fenced_out(src) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "outside test fence"));
     }
-    let root = trash_root();
-    let files_dir = root.join("files");
-    let info_dir = root.join("info");
-    fs::create_dir_all(&files_dir)?;
-    fs::create_dir_all(&info_dir)?;
+    if is_network_path_strict(src) {
+        return Err(fs_robust::unsupported("items on a network share cannot go to the Recycle Bin"));
+    }
+    let bin = fs_robust::trash_bin_for(src, &trash_root(), &fs_robust::read_mounts(), true)?;
+    fs_robust::trash_into(src, &bin)
+}
 
-    let base = src.file_name().and_then(|s| s.to_str()).unwrap_or("item");
-    let mut dest_name = base.to_string();
-    let mut n = 1u32;
-    while files_dir.join(&dest_name).exists() || info_dir.join(format!("{dest_name}.trashinfo")).exists() {
-        dest_name = format!("{base}.{n}");
-        n += 1;
-    }
-    let dest = files_dir.join(&dest_name);
-    let info_path = info_dir.join(format!("{dest_name}.trashinfo"));
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&now, &mut tm);
-    }
-    let stamp = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    );
-    let encoded = percent_encode_path(&src.to_string_lossy());
-    let info_txt = format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n");
-    fs::write(&info_path, info_txt)?;
-    if fs::rename(src, &dest).is_err() {
-        if src.is_dir() {
-            copy_dir_all_plain(src, &dest)?;
-            fs::remove_dir_all(src)?;
-        } else {
-            fs::copy(src, &dest)?;
-            fs::remove_file(src)?;
+/// Can `src` go to a Recycle Bin at all? (Probe only: creates nothing.)
+pub fn trash_supported(src: &Path) -> bool {
+    !is_network_path_strict(src)
+        && fs_robust::trash_bin_for(src, &trash_root(), &fs_robust::read_mounts(), false).is_ok()
+}
+
+/// The home trash plus the per-drive trash folders that exist on mounted local drives.
+pub fn trash_bins() -> Vec<fs_robust::TrashBin> {
+    let home = trash_root();
+    let mut bins = vec![fs_robust::TrashBin { root: home.clone(), topdir: None }];
+    bins.extend(fs_robust::topdir_bins(&home, &fs_robust::read_mounts()));
+    bins
+}
+
+/// [`trash_bins`] for the paint path (sidebar / icon state): re-read at most every 2 s.
+fn trash_bins_cached() -> Vec<fs_robust::TrashBin> {
+    static CACHE: Mutex<Option<(Instant, Vec<fs_robust::TrashBin>)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bins)) = g.as_ref() {
+        if at.elapsed() < Duration::from_secs(2) {
+            return bins.clone();
         }
     }
-    Ok((dest, info_path))
+    let bins = trash_bins();
+    *g = Some((Instant::now(), bins.clone()));
+    bins
 }
 
 pub fn list_trash() -> Vec<DirEntryItem> {
-    let root = trash_root();
-    let files_dir = root.join("files");
-    let info_dir = root.join("info");
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(&files_dir) else {
-        return out;
+    for bin in trash_bins() {
+        list_trash_bin(&bin, &mut out);
+    }
+    sort_entries(&mut out, SortBy::Date, true, true);
+    out
+}
+
+fn list_trash_bin(bin: &fs_robust::TrashBin, out: &mut Vec<DirEntryItem>) {
+    let info_dir = bin.info();
+    let Ok(rd) = fs::read_dir(bin.files()) else {
+        return;
     };
     for ent in rd.flatten() {
         let Some(name) = ent.file_name().to_str().map(str::to_string) else {
@@ -1946,7 +1978,7 @@ pub fn list_trash() -> Vec<DirEntryItem> {
         if let Ok(txt) = fs::read_to_string(&info_path) {
             for line in txt.lines() {
                 if let Some(rest) = line.strip_prefix("Path=") {
-                    orig = Some(PathBuf::from(percent_decode_path(rest.trim())));
+                    orig = Some(bin.resolve_orig(Path::new(&percent_decode_path(rest.trim()))));
                 }
             }
         }
@@ -1981,15 +2013,12 @@ pub fn list_trash() -> Vec<DirEntryItem> {
             archive_member: None,
         });
     }
-    sort_entries(&mut out, SortBy::Date, true, true);
-    out
 }
 
 pub fn trash_is_nonempty() -> bool {
-    let files_dir = trash_root().join("files");
-    fs::read_dir(files_dir)
-        .map(|mut rd| rd.next().is_some())
-        .unwrap_or(false)
+    trash_bins_cached()
+        .iter()
+        .any(|b| fs::read_dir(b.files()).map(|mut rd| rd.next().is_some()).unwrap_or(false))
 }
 
 pub fn restore_from_trash(entry: &DirEntryItem) -> io::Result<PathBuf> {
@@ -2002,7 +2031,7 @@ pub fn restore_from_trash(entry: &DirEntryItem) -> io::Result<PathBuf> {
     if let Some(parent) = orig.parent() {
         fs::create_dir_all(parent)?;
     }
-    let target = if orig.exists() {
+    let target = if fs::symlink_metadata(orig).is_ok() {
         unique_path(
             orig.parent().unwrap_or(Path::new("/")),
             orig.file_name().and_then(|s| s.to_str()).unwrap_or("restored"),
@@ -2010,12 +2039,22 @@ pub fn restore_from_trash(entry: &DirEntryItem) -> io::Result<PathBuf> {
     } else {
         orig.clone()
     };
-    if fs::rename(&entry.path, &target).is_err() {
-        if entry.is_dir {
+    if let Err(e) = fs_robust::rename(&entry.path, &target) {
+        // Only an item an older version copied into the home trash from another drive needs a
+        // copy back; any other error is reported as it is.
+        if !fs_robust::is_cross_device(&e) {
+            return Err(e);
+        }
+        let sm = fs::symlink_metadata(&entry.path)?;
+        if sm.file_type().is_symlink() {
+            let lnk = fs::read_link(&entry.path)?;
+            std::os::unix::fs::symlink(lnk, &target)?;
+            fs::remove_file(&entry.path)?;
+        } else if sm.file_type().is_dir() {
             copy_dir_all_plain(&entry.path, &target)?;
-            fs::remove_dir_all(&entry.path)?;
+            fs_robust::remove_tree(&entry.path)?;
         } else {
-            fs::copy(&entry.path, &target)?;
+            copy_regular_file_safe(&entry.path, &target)?;
             fs::remove_file(&entry.path)?;
         }
     }
@@ -2025,22 +2064,36 @@ pub fn restore_from_trash(entry: &DirEntryItem) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// Empty every Recycle Bin (home and per drive). Keeps going past an entry that cannot be
+/// deleted and reports how many were left.
 pub fn empty_trash() -> io::Result<()> {
-    let root = trash_root();
-    for sub in ["files", "info"] {
-        let d = root.join(sub);
-        if let Ok(rd) = fs::read_dir(&d) {
+    let mut failed = 0usize;
+    let mut first: Option<io::Error> = None;
+    for bin in trash_bins() {
+        // Items first, their info files after, so a failed item keeps its restore data.
+        for sub in [bin.files(), bin.info()] {
+            let Ok(rd) = fs::read_dir(&sub) else {
+                continue;
+            };
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
+                if sub == bin.info() {
+                    let stem = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".trashinfo"));
+                    if stem.is_some_and(|n| fs::symlink_metadata(bin.files().join(n)).is_ok()) {
+                        continue;
+                    }
+                }
+                if let Err(e) = fs_robust::remove_tree(&p) {
+                    failed += 1;
+                    first.get_or_insert(e);
                 }
             }
         }
     }
-    Ok(())
+    match first {
+        None => Ok(()),
+        Some(e) => Err(io::Error::new(e.kind(), format!("{failed} item(s) could not be deleted: {e}"))),
+    }
 }
 
 pub fn percent_encode_path(s: &str) -> String {
@@ -2101,19 +2154,94 @@ pub fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn copy_dir_all_plain(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let sp = ent.path();
-        let dp = dst.join(ent.file_name());
-        if sp.is_dir() {
-            copy_dir_all_plain(&sp, &dp)?;
-        } else {
-            fs::copy(&sp, &dp)?;
+fn is_removable_or_fat_ntfs_src(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if s.starts_with("/run/media/") || s.starts_with("/media/") || s.starts_with("/mnt/") {
+        return true;
+    }
+    if let Ok(c_path) = std::ffi::CString::new(resolved.as_os_str().as_bytes()) {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } == 0 {
+            let ftype = st.f_type as u64;
+            if matches!(
+                ftype,
+                0x4d44 | 0x5346_544e | 0x7366_746e | 0x2011_bab0 | 0x6573_5546 | 0xff53_4d42 | 0xfe53_4d42
+            ) {
+                return true;
+            }
         }
     }
+    false
+}
+
+fn is_desktop_or_appimage(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage"))
+}
+
+fn copy_regular_file_safe(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)?;
+    let rmeta = reader.metadata()?;
+    if !rmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
+    }
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    let mut mode = rmeta.permissions().mode() & 0o777;
+    if is_desktop_or_appimage(dst) && is_removable_or_fat_ntfs_src(src) {
+        mode &= !0o111;
+    }
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     Ok(())
+}
+
+fn copy_dir_all_plain(src: &Path, dst: &Path) -> io::Result<()> {
+    let sm = fs::symlink_metadata(src)?;
+    let ft = sm.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(src)?;
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
+        }
+        return std::os::unix::fs::symlink(target, dst);
+    }
+    if ft.is_dir() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination directory is a symlink or non-directory",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dst)?;
+        }
+        for ent in fs::read_dir(src)? {
+            let ent = ent?;
+            copy_dir_all_plain(&ent.path(), &dst.join(ent.file_name()))?;
+        }
+        return Ok(());
+    }
+    if !ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
+    }
+    copy_regular_file_safe(src, dst)
 }
 
 /// Compute recursive folder stats `(total_bytes, file_count, folder_count)` with a cap for responsiveness.
@@ -2173,11 +2301,12 @@ pub fn safe_batch_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(Path
     }
     let src_set: HashSet<&PathBuf> = active.iter().map(|(s, _)| s).collect();
     let mut dst_seen: HashSet<&PathBuf> = HashSet::new();
-    for (_, dst) in &active {
+    for (src, dst) in &active {
         if !dst_seen.insert(dst) {
             return Err(format!("Duplicate destination: {}", dst.display()));
         }
-        if !src_set.contains(dst) && (dst.exists() || fs::symlink_metadata(dst).is_ok()) {
+        // A case-only change on a case-insensitive share "exists" as the item itself.
+        if !src_set.contains(dst) && fs::symlink_metadata(dst).is_ok() && !fs_robust::is_case_alias(src, dst) {
             return Err(format!("Destination already exists: {}", dst.display()));
         }
     }
@@ -2205,7 +2334,15 @@ pub fn safe_batch_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(Path
     // Phase 2: move each temporary path to its final destination
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for (i, (src, tmp, dst)) in staged.iter().enumerate() {
-        if let Err(e) = fs::rename(tmp, dst) {
+        let res = fs::rename(tmp, dst).and_then(|()| {
+            // A stale case-insensitive alias makes rename(2) a silent no-op.
+            if fs::symlink_metadata(tmp).is_ok() {
+                Err(io::Error::other("the file system did not apply the case-only rename"))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = res {
             // Rollback completed final moves and remaining temps
             for (orig_s, final_d) in done.into_iter().rev() {
                 let _ = fs::rename(&final_d, &orig_s);
@@ -2267,7 +2404,7 @@ impl UndoStack {
                 if fenced_out(&to) || fenced_out(&from) {
                     return Err("outside test fence".into());
                 }
-                fs::rename(&to, &from).map_err(|e| e.to_string())?;
+                fs_robust::rename_no_clobber(&to, &from).map_err(|e| e.to_string())?;
                 self.undone.push(UndoAction::Rename { from, to });
                 Ok("Undid Rename".into())
             }
@@ -2293,15 +2430,17 @@ impl UndoStack {
                     if fenced_out(&dst) || fenced_out(&src) {
                         return Err("outside test fence".into());
                     }
-                    if dst.exists() && !src.exists() {
-                        if fs::rename(&dst, &src).is_err() {
-                            if dst.is_dir() {
-                                copy_dir_all_plain(&dst, &src).map_err(|e| e.to_string())?;
-                                fs::remove_dir_all(&dst).map_err(|e| e.to_string())?;
-                            } else {
-                                fs::copy(&dst, &src).map_err(|e| e.to_string())?;
-                                fs::remove_file(&dst).map_err(|e| e.to_string())?;
+                    if fs::symlink_metadata(&dst).is_ok() && fs::symlink_metadata(&src).is_err() {
+                        if let Err(e) = fs_robust::rename(&dst, &src) {
+                            if !fs_robust::is_cross_device(&e) {
+                                return Err(format!("{}: {e}", dst.display()));
                             }
+                            if dst.is_dir() && !dst.is_symlink() {
+                                copy_dir_all_plain(&dst, &src).map_err(|e| e.to_string())?;
+                            } else {
+                                copy_regular_file_safe(&dst, &src).map_err(|e| e.to_string())?;
+                            }
+                            fs_robust::remove_tree(&dst).map_err(|e| e.to_string())?;
                         }
                         rev.push((src, dst));
                     }
@@ -2311,15 +2450,22 @@ impl UndoStack {
             }
             UndoAction::Copy { created } => {
                 let mut trashed = Vec::new();
+                let mut kept: Vec<String> = Vec::new();
                 for p in created {
-                    if p.exists() {
-                        if let Ok((tf, ti)) = move_to_trash(&p) {
-                            trashed.push((p, tf, ti));
+                    if fs::symlink_metadata(&p).is_ok() {
+                        match move_to_trash(&p) {
+                            Ok((tf, ti)) => trashed.push((p, tf, ti)),
+                            Err(e) => kept.push(format!("{}: {e}", p.display())),
                         }
                     }
                 }
                 self.undone.push(UndoAction::Trash { items: trashed });
-                Ok("Undid Copy".into())
+                if kept.is_empty() {
+                    Ok("Undid Copy".into())
+                } else {
+                    // Never a silent permanent delete: the user removes these with Shift+Del.
+                    Ok(format!("Undid Copy; {} item(s) were left in place ({})", kept.len(), kept[0]))
+                }
             }
             UndoAction::Trash { items } => {
                 let mut restored = Vec::new();
@@ -2351,7 +2497,7 @@ impl UndoStack {
                 if fenced_out(&from) || fenced_out(&to) {
                     return Err("outside test fence".into());
                 }
-                fs::rename(&from, &to).map_err(|e| e.to_string())?;
+                fs_robust::rename_no_clobber(&from, &to).map_err(|e| e.to_string())?;
                 self.done.push(UndoAction::Rename { from, to });
                 Ok("Redid Rename".into())
             }
@@ -2423,6 +2569,9 @@ pub enum JobKind {
     CompressZip,
     CompressTarGz,
     Compress7z,
+    CompressTarZst,
+    /// Format, level, threads and password from the Compress dialog (`archive_opts`).
+    CompressCustom,
     Extract,
     /// Copy each source next to itself as `name (copy)`.
     Duplicate,
@@ -2430,13 +2579,36 @@ pub enum JobKind {
 }
 
 impl JobKind {
+    pub fn is_compress(&self) -> bool {
+        matches!(
+            self,
+            Self::CompressZip | Self::CompressTarGz | Self::Compress7z | Self::CompressTarZst | Self::CompressCustom
+        )
+    }
+
+    /// Archive format of the one-click compress kinds.
+    pub fn archive_format(&self) -> Option<nfua_archive_core::ArchiveFormat> {
+        use nfua_archive_core::ArchiveFormat as F;
+        Some(match self {
+            Self::CompressZip => F::Zip,
+            Self::CompressTarGz => F::TarGz,
+            Self::Compress7z => F::SevenZ,
+            Self::CompressTarZst => F::TarZst,
+            _ => return None,
+        })
+    }
+
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Copy => "Copying",
             Self::Move => "Moving",
             Self::Trash => "Recycling",
             Self::Delete => "Deleting",
-            Self::CompressZip | Self::CompressTarGz | Self::Compress7z => "Compressing",
+            Self::CompressZip
+            | Self::CompressTarGz
+            | Self::Compress7z
+            | Self::CompressTarZst
+            | Self::CompressCustom => "Compressing",
             Self::Extract => "Extracting",
             Self::Duplicate => "Duplicating",
             Self::EmptyTrash => "Emptying",
@@ -2452,6 +2624,8 @@ impl JobKind {
             Self::CompressZip => "zip",
             Self::CompressTarGz => "tar.gz",
             Self::Compress7z => "7z",
+            Self::CompressTarZst => "tar.zst",
+            Self::CompressCustom => "archive",
             Self::Extract => "extract",
             Self::Duplicate => "duplicate",
             Self::EmptyTrash => "empty-trash",
@@ -2480,6 +2654,18 @@ pub struct FileJobHandle {
     pub trashed_items: Mutex<Vec<(PathBuf, PathBuf, PathBuf)>>,
     pub errors: Mutex<Vec<String>>,
     pub started: Instant,
+    /// Compress dialog choices (format, level, threads, password) for `CompressCustom`.
+    pub archive_opts: Mutex<Option<crate::archive_job::ArchiveOpts>>,
+    /// A zip-bomb question from the archive worker, waiting for the user (extract jobs).
+    pub archive_question: Mutex<Option<ArchiveQuestion>>,
+}
+
+/// The red zip-bomb warning an archive job is waiting on.
+#[derive(Debug, Clone)]
+pub struct ArchiveQuestion {
+    pub text: String,
+    /// `Some` once the user answered (`true` = extract anyway).
+    pub answer: Option<bool>,
 }
 
 impl FileJobHandle {
@@ -2497,13 +2683,29 @@ impl FileJobHandle {
             total_bytes: AtomicU64::new(0),
             done_bytes: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
-            current_file: Mutex::new("Calculating...".to_string()),
+            current_file: Mutex::new(i18n::tr("Calculating...").to_owned()),
             speed_samples: Mutex::new(VecDeque::with_capacity(80)),
             created: Mutex::new(Vec::new()),
             moved_pairs: Mutex::new(Vec::new()),
             trashed_items: Mutex::new(Vec::new()),
             errors: Mutex::new(Vec::new()),
             started: Instant::now(),
+            archive_opts: Mutex::new(None),
+            archive_question: Mutex::new(None),
+        }
+    }
+
+    /// The text of an unanswered archive question, if one waits.
+    pub fn pending_question(&self) -> Option<String> {
+        self.archive_question.lock().ok().and_then(|q| q.as_ref().filter(|q| q.answer.is_none()).map(|q| q.text.clone()))
+    }
+
+    /// Answer the waiting archive question.
+    pub fn answer_question(&self, yes: bool) {
+        if let Ok(mut q) = self.archive_question.lock() {
+            if let Some(q) = q.as_mut() {
+                q.answer = Some(yes);
+            }
         }
     }
 
@@ -2520,7 +2722,17 @@ impl FileJobHandle {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        if paused {
+            self.speed_bps.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub fn eta_seconds(&self) -> Option<u64> {
+        if self.paused.load(Ordering::Relaxed) {
+            return None;
+        }
         let tb = self.total_bytes.load(Ordering::Relaxed);
         let db = self.done_bytes.load(Ordering::Relaxed);
         let spd = self.speed_bps.load(Ordering::Relaxed);
@@ -2538,6 +2750,26 @@ impl FileJobHandle {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("destination");
+        let loc = i18n::active_locale();
+        if loc != "en" {
+            let count_s = i18n::format_items_count(&loc, n);
+            return match self.kind {
+                JobKind::EmptyTrash => i18n::tr("Emptying the Recycle Bin").to_owned(),
+                JobKind::Extract => format!("{} -> {dest_name}", i18n::tr("Extracting")),
+                JobKind::Copy
+                | JobKind::Move
+                | JobKind::CompressZip
+                | JobKind::CompressTarGz
+                | JobKind::Compress7z
+                | JobKind::CompressTarZst
+                | JobKind::CompressCustom => {
+                    format!("{}: {count_s} -> {dest_name}", i18n::tr(self.kind.verb()))
+                }
+                JobKind::Trash | JobKind::Delete | JobKind::Duplicate => {
+                    format!("{}: {count_s}", i18n::tr(self.kind.verb()))
+                }
+            };
+        }
         match self.kind {
             JobKind::Copy | JobKind::Move => {
                 format!(
@@ -2558,7 +2790,11 @@ impl FileJobHandle {
                 n,
                 if n == 1 { "item" } else { "items" }
             ),
-            JobKind::CompressZip | JobKind::CompressTarGz | JobKind::Compress7z => {
+            JobKind::CompressZip
+            | JobKind::CompressTarGz
+            | JobKind::Compress7z
+            | JobKind::CompressTarZst
+            | JobKind::CompressCustom => {
                 format!("Compressing {} {} into {}", n, if n == 1 { "item" } else { "items" }, dest_name)
             }
             JobKind::Extract => format!("Extracting to {dest_name}"),
@@ -2573,6 +2809,30 @@ impl FileJobHandle {
 }
 
 pub fn fmt_eta(secs: u64) -> String {
+    if i18n::active_locale() != "en" {
+        if secs < 5 {
+            return i18n::tr("About 5 seconds").to_owned();
+        }
+        if secs < 60 {
+            return format!("~ {secs} {}", i18n::tr("Seconds"));
+        }
+        if secs < 3600 {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            return if rem == 0 {
+                format!("~ {mins} {}", i18n::tr("Minutes"))
+            } else {
+                format!("~ {mins} {} {rem} {}", i18n::tr("Minutes"), i18n::tr("Seconds"))
+            };
+        }
+        let hrs = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        return if mins == 0 {
+            format!("~ {hrs} {}", i18n::tr("Hours"))
+        } else {
+            format!("~ {hrs} {} {mins} {}", i18n::tr("Hours"), i18n::tr("Minutes"))
+        };
+    }
     if secs < 5 {
         "About 5 seconds".to_string()
     } else if secs < 60 {
@@ -2636,11 +2896,21 @@ pub fn should_show_progress_immediately(sources: &[PathBuf], dest: &Path) -> boo
     false
 }
 
+/// Exponential moving average for smooth live transfer speed and ETA display.
+pub fn smooth_speed_ema(prev_bps: u64, instant_bps: u64) -> u64 {
+    if prev_bps == 0 {
+        instant_bps
+    } else {
+        (0.25 * instant_bps as f64 + 0.75 * prev_bps as f64).round() as u64
+    }
+}
+
 /// Returns `(keep_going, was_paused)`.
 pub(crate) fn wait_if_paused(job: &FileJobHandle) -> (bool, bool) {
     let mut was_paused = false;
     while job.paused.load(Ordering::Relaxed) {
         was_paused = true;
+        job.speed_bps.store(0, Ordering::Relaxed);
         if job.cancelled.load(Ordering::Relaxed) {
             return (false, true);
         }
@@ -2716,12 +2986,28 @@ fn scan_job_stats(kind: JobKind, sources: &[PathBuf], dest: &Path, cap: usize, j
 }
 
 fn copy_file_chunked(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<()> {
-    let mut reader = fs::File::open(src)?;
-    let mut writer = fs::File::create(dst)?;
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)?;
+    let rmeta = reader.metadata()?;
+    if !rmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
+    }
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dst)?;
     let mut buf = vec![0u8; 512 * 1024];
     let mut last_tick = Instant::now();
     let mut last_sample = Instant::now();
     let mut chunk_bytes = 0u64;
+    let mut ema_bps = 0u64;
     loop {
         let (keep_going, was_paused) = wait_if_paused(job);
         if !keep_going {
@@ -2733,6 +3019,7 @@ fn copy_file_chunked(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<
             last_tick = Instant::now();
             last_sample = Instant::now();
             chunk_bytes = 0;
+            ema_bps = 0;
         }
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -2753,11 +3040,12 @@ fn copy_file_chunked(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<
         let dt = last_tick.elapsed().as_secs_f64();
         let need_speed = dt >= 0.05 || (job.speed_bps.load(Ordering::Relaxed) == 0 && dt >= 0.005);
         if need_speed && dt > 0.0 {
-            let bps = (chunk_bytes as f64 / dt) as u64;
-            job.speed_bps.store(bps, Ordering::Relaxed);
+            let instant_bps = (chunk_bytes as f64 / dt) as u64;
+            ema_bps = smooth_speed_ema(ema_bps, instant_bps);
+            job.speed_bps.store(ema_bps, Ordering::Relaxed);
             if last_sample.elapsed() >= Duration::from_millis(100) {
                 if let Ok(mut hist) = job.speed_samples.lock() {
-                    hist.push_back(bps as f64);
+                    hist.push_back(ema_bps as f64);
                     if hist.len() > 80 {
                         hist.pop_front();
                     }
@@ -2768,9 +3056,11 @@ fn copy_file_chunked(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<
             last_tick = Instant::now();
         }
     }
-    if let Ok(meta) = fs::metadata(src) {
-        let _ = fs::set_permissions(dst, meta.permissions());
+    let mut mode = rmeta.permissions().mode() & 0o777;
+    if is_desktop_or_appimage(dst) && is_removable_or_fat_ntfs_src(src) {
+        mode &= !0o111;
     }
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
     Ok(())
 }
 
@@ -2779,12 +3069,25 @@ fn copy_tree_job(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<()> 
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
     }
     let lmeta = fs::symlink_metadata(src)?;
-    if lmeta.file_type().is_symlink() {
+    let ft = lmeta.file_type();
+    if ft.is_symlink() {
         let target = fs::read_link(src)?;
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
+        }
         std::os::unix::fs::symlink(target, dst)?;
         job.done_files.fetch_add(1, Ordering::Relaxed);
-    } else if lmeta.is_dir() {
-        fs::create_dir_all(dst)?;
+    } else if ft.is_dir() {
+        if let Ok(dm) = fs::symlink_metadata(dst) {
+            if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination directory is a symlink or non-directory",
+                ));
+            }
+        } else {
+            fs::create_dir_all(dst)?;
+        }
         for ent in fs::read_dir(src)? {
             if !wait_if_paused(job).0 {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
@@ -2792,6 +3095,11 @@ fn copy_tree_job(src: &Path, dst: &Path, job: &FileJobHandle) -> io::Result<()> 
             let ent = ent?;
             copy_tree_job(&ent.path(), &dst.join(ent.file_name()), job)?;
         }
+    } else if !ft.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular special file",
+        ));
     } else {
         if let Ok(mut cur) = job.current_file.lock() {
             *cur = src.file_name().and_then(|s| s.to_str()).unwrap_or("").into();
@@ -2819,7 +3127,28 @@ pub fn start_file_job_with_conflicts(
     dest: PathBuf,
     conflicts: HashMap<PathBuf, ConflictAction>,
 ) -> Arc<FileJobHandle> {
+    start_file_job_with_setup(kind, sources, dest, conflicts, |_| {})
+}
+
+/// Archive jobs: compress options are set on the handle before its thread starts. Zip-bomb
+/// questions come from the worker while the job runs ([`FileJobHandle::pending_question`]).
+pub fn start_archive_job(kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf, opts: Option<crate::archive_job::ArchiveOpts>) -> Arc<FileJobHandle> {
+    start_file_job_with_setup(kind, sources, dest, HashMap::new(), move |h| {
+        if let Ok(mut o) = h.archive_opts.lock() {
+            *o = opts;
+        }
+    })
+}
+
+fn start_file_job_with_setup(
+    kind: JobKind,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    conflicts: HashMap<PathBuf, ConflictAction>,
+    setup: impl FnOnce(&FileJobHandle),
+) -> Arc<FileJobHandle> {
     let handle = Arc::new(FileJobHandle::new(kind, &sources, &dest));
+    setup(&handle);
 
     let j = Arc::clone(&handle);
     std::thread::spawn(move || {
@@ -2877,12 +3206,7 @@ pub fn start_file_job_with_conflicts(
                                 continue;
                             }
                             ConflictAction::Replace => {
-                                let rm_res = if direct.is_dir() && !direct.is_symlink() {
-                                    fs::remove_dir_all(&direct)
-                                } else {
-                                    fs::remove_file(&direct)
-                                };
-                                if let Err(e) = rm_res {
+                                if let Err(e) = fs_robust::remove_tree(&direct) {
                                     if let Ok(mut errs) = j.errors.lock() {
                                         errs.push(format!("Replace {}: {e}", direct.display()));
                                     }
@@ -2896,8 +3220,8 @@ pub fn start_file_job_with_conflicts(
                         direct
                     };
                     if kind == JobKind::Move {
-                        let sz = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-                        match fs::rename(src, &target) {
+                        let sz = fs::symlink_metadata(src).map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0);
+                        match fs_robust::rename(src, &target) {
                             Ok(()) => {
                                 j.done_bytes.fetch_add(sz, Ordering::Relaxed);
                                 j.done_files.fetch_add(1, Ordering::Relaxed);
@@ -2908,14 +3232,17 @@ pub fn start_file_job_with_conflicts(
                                     mp.push((src.clone(), target));
                                 }
                             }
+                            // Same drive but refused (busy on the server, no permission, ...): report
+                                // it. Copying would duplicate the data and then fail the same way.
+                                Err(e) if !fs_robust::is_cross_device(&e) => {
+                                    if let Ok(mut errs) = j.errors.lock() {
+                                        errs.push(format!("{}: {e}", src.display()));
+                                    }
+                                }
+                            // Another drive or share: copy, then delete the original.
                             Err(_) => match copy_tree_job(src, &target, &j) {
                                 Ok(()) => {
-                                    let rm = if src.is_dir() && !src.is_symlink() {
-                                        fs::remove_dir_all(src)
-                                    } else {
-                                        fs::remove_file(src)
-                                    };
-                                    if let Err(e) = rm {
+                                    if let Err(e) = fs_robust::remove_tree(src) {
                                         if let Ok(mut errs) = j.errors.lock() {
                                             errs.push(format!("{}: {e}", src.display()));
                                         }
@@ -2994,15 +3321,14 @@ pub fn start_file_job_with_conflicts(
                     if let Ok(mut c) = j.current_file.lock() {
                         *c = nm.to_string();
                     }
-                    let res = if src.is_dir() && !src.is_symlink() {
-                        fs::remove_dir_all(src)
-                    } else {
-                        fs::remove_file(src)
-                    };
+                    // Counts every removed file, the same unit the scan counted.
+                    let res = fs_robust::remove_tree_with(src, Some(&j.cancelled), &mut |bytes| {
+                        j.done_files.fetch_add(1, Ordering::Relaxed);
+                        j.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    });
                     match res {
-                        Ok(()) => {
-                            j.done_files.fetch_add(1, Ordering::Relaxed);
-                        }
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
                         Err(e) => {
                             if let Ok(mut errs) = j.errors.lock() {
                                 errs.push(format!("{nm}: {e}"));
@@ -3010,22 +3336,40 @@ pub fn start_file_job_with_conflicts(
                         }
                     }
                 }
+                // Empty folders count no files: finish the bar once everything went.
+                let clean = j.errors.lock().map(|e| e.is_empty()).unwrap_or(false);
+                if clean && !j.cancelled.load(Ordering::Relaxed) {
+                    j.done_files.fetch_max(j.total_files.load(Ordering::Relaxed), Ordering::Relaxed);
+                    j.done_bytes.fetch_max(j.total_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
             }
-            JobKind::CompressZip | JobKind::CompressTarGz | JobKind::Compress7z => {
+            JobKind::CompressZip
+            | JobKind::CompressTarGz
+            | JobKind::Compress7z
+            | JobKind::CompressTarZst
+            | JobKind::CompressCustom => {
                 if fenced_out(&dest) || sources.iter().any(|s| fenced_out(s)) {
                     if let Ok(mut errs) = j.errors.lock() {
                         errs.push("Archive path outside test fence".into());
                     }
-                } else if let Err(e) = run_compress_sync(kind, &sources, &dest) {
-                    if let Ok(mut errs) = j.errors.lock() {
-                        errs.push(e);
-                    }
                 } else {
-                    if let Ok(mut c) = j.created.lock() {
-                        c.push(dest.clone());
+                    let opts = j
+                        .archive_opts
+                        .lock()
+                        .ok()
+                        .and_then(|o| o.clone())
+                        .or_else(|| kind.archive_format().map(crate::archive_job::ArchiveOpts::quick));
+                    match opts.map(|o| crate::archive_job::compress(&j, &sources, &dest, &o)) {
+                        Some(Ok(out)) => {
+                            if let Ok(mut c) = j.created.lock() {
+                                c.push(out);
+                            }
+                            j.done_files.store(j.total_files.load(Ordering::Relaxed), Ordering::Relaxed);
+                            j.done_bytes.store(j.total_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                        }
+                        Some(Err(e)) => crate::archive_job::fail(&j, e),
+                        None => crate::archive_job::fail(&j, "no archive format chosen".into()),
                     }
-                    j.done_files.store(j.total_files.load(Ordering::Relaxed), Ordering::Relaxed);
-                    j.done_bytes.store(j.total_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
             }
             JobKind::Extract => {
@@ -3041,12 +3385,19 @@ pub fn start_file_job_with_conflicts(
                         if let Ok(mut c) = j.current_file.lock() {
                             *c = src.file_name().and_then(|s| s.to_str()).unwrap_or("").into();
                         }
-                        if let Err(e) = run_extract_sync(src, &dest) {
-                            if let Ok(mut errs) = j.errors.lock() {
-                                errs.push(e);
+                        let policy = conflicts.values().next().copied();
+                        match crate::archive_job::extract(&j, src, &dest, None, policy) {
+                            Ok(done) => {
+                                // Undo removes what this job made: the new folder, or the items.
+                                if let Ok(mut c) = j.created.lock() {
+                                    match done.made {
+                                        Some(top) => c.push(top),
+                                        None => c.extend(done.names.into_iter().map(|n| dest.join(n))),
+                                    }
+                                }
+                                j.done_files.fetch_add(1, Ordering::Relaxed);
                             }
-                        } else {
-                            j.done_files.fetch_add(1, Ordering::Relaxed);
+                            Err(e) => crate::archive_job::fail(&j, e),
                         }
                     }
                     j.done_bytes.store(j.total_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3092,128 +3443,63 @@ pub fn start_file_job_with_conflicts(
     handle
 }
 
+pub(crate) fn safe_path_cli_arg(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let s = p.to_string_lossy();
+        if s.starts_with("./") || s.starts_with("../") {
+            p.to_path_buf()
+        } else {
+            PathBuf::from(format!("./{s}"))
+        }
+    }
+}
+
+/// Compress on the calling thread (tests): same code as the worker, no tools.
+#[cfg(test)]
 pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path) -> Result<(), String> {
     if sources.is_empty() {
         return Err("No files selected".into());
     }
-    let cwd = sources[0].parent().unwrap_or(Path::new("/"));
-    let rels: Vec<String> = sources
-        .iter()
-        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
-        .collect();
-    let status = match kind {
-        JobKind::CompressZip => {
-            if Command::new("zip").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-                Command::new("zip")
-                    .arg("-r")
-                    .arg("-q")
-                    .arg(out_archive)
-                    .args(&rels)
-                    .current_dir(cwd)
-                    .status()
-            } else {
-                // Python zipfile stdlib fallback if `zip` CLI is missing
-                Command::new("python3")
-                    .arg("-c")
-                    .arg(
-                        "import os, sys, zipfile\nout, root = sys.argv[1], sys.argv[2]\n\
-                         with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:\n\
-                          for n in sys.argv[3:]:\n\
-                           p = os.path.join(root, n)\n\
-                           if os.path.isdir(p):\n\
-                            for dp, _, fns in os.walk(p):\n\
-                             for fn in fns:\n\
-                              fp = os.path.join(dp, fn)\n\
-                              zf.write(fp, os.path.relpath(fp, root))\n\
-                           else:\n\
-                            zf.write(p, n)\n",
-                    )
-                    .arg(out_archive)
-                    .arg(cwd)
-                    .args(&rels)
-                    .status()
-            }
-        }
-        JobKind::CompressTarGz => Command::new("tar")
-            .arg("-czf")
-            .arg(out_archive)
-            .args(&rels)
-            .current_dir(cwd)
-            .status(),
-        JobKind::Compress7z => Command::new("7z")
-            .arg("a")
-            .arg("-y")
-            .arg(out_archive)
-            .args(&rels)
-            .current_dir(cwd)
-            .status(),
-        _ => return Err("Unsupported compress kind".into()),
-    };
-    match status {
-        Ok(st) if st.success() => Ok(()),
-        Ok(st) => Err(format!("Archive tool exited with code {}", st.code().unwrap_or(-1))),
-        Err(e) => Err(format!("Failed to run archive tool: {e}")),
-    }
+    let fmt = kind.archive_format().ok_or("Unsupported compress kind")?;
+    let h = FileJobHandle::new(kind, sources, out_archive);
+    crate::archive_job::compress(&h, sources, out_archive, &crate::archive_job::ArchiveOpts::quick(fmt)).map(|_| ())
 }
 
+
+
+/// Extract on the calling thread (tests) into `dest`, through the race-free sink:
+/// a private stage, then a move into place that never replaces existing files.
+#[cfg(test)]
 pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let low = archive
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let status = if low.ends_with(".zip") {
-        if Command::new("unzip").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-            Command::new("unzip")
-                .args(["-o", "-q", "-d"])
-                .arg(dest)
-                .arg("--")
-                .arg(archive)
-                .stdin(Stdio::null())
-                .status()
-        } else {
-            Command::new("python3")
-                .arg("-c")
-                .arg(
-                    "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf: zf.extractall(sys.argv[2])\n",
-                )
-                .arg(archive)
-                .arg(dest)
-                .status()
+    if let Ok(sm) = fs::symlink_metadata(dest) {
+        if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+            return Err(format!("Refused: destination '{}' is not a real directory", dest.display()));
         }
-    } else if low.ends_with(".tar.gz")
-        || low.ends_with(".tgz")
-        || low.ends_with(".tar")
-        || low.ends_with(".tar.xz")
-        || low.ends_with(".txz")
-        || low.ends_with(".tar.bz2")
-        || low.ends_with(".tbz2")
-        || low.ends_with(".tar.zst")
-        || low.ends_with(".tzst")
-    {
-        Command::new("tar")
-            .args(["--force-local", "-xf"])
-            .arg(archive)
-            .arg("-C")
-            .arg(dest)
-            .status()
-    } else {
-        Command::new("7z")
-            .arg("x")
-            .arg("-y")
-            .arg(format!("-o{}", dest.display()))
-            .arg("--")
-            .arg(archive)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status()
-    };
-    match status {
-        Ok(st) if st.success() => Ok(()),
-        Ok(st) => Err(format!("Extract exited with code {}", st.code().unwrap_or(-1))),
-        Err(e) => Err(format!("Failed to run extract tool: {e}")),
     }
+    let h = FileJobHandle::new(JobKind::Extract, &[archive.to_path_buf()], dest);
+    // Nobody to ask here: a zip-bomb question is answered "no".
+    let refused: Mutex<Option<String>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    let r = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                if let Some(q) = h.pending_question() {
+                    *refused.lock().unwrap() = Some(q);
+                    h.answer_question(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let r = crate::archive_job::extract(&h, archive, dest, None, Some(ConflictAction::Skip));
+        stop.store(true, Ordering::SeqCst);
+        r
+    });
+    if let Some(q) = refused.into_inner().unwrap() {
+        return Err(format!("Refused: {q}"));
+    }
+    r.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -3316,6 +3602,8 @@ pub fn probe_duration_us(src: &Path) -> u64 {
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-show_entries",
             "format=duration",
             "-of",
@@ -3511,6 +3799,18 @@ pub fn encrypted_subtitle_lines(d: &DriveInfo) -> (String, String) {
     } else {
         "LUKS"
     };
+    if i18n::active_locale() != "en" {
+        let line1 = match d.total_bytes {
+            Some(t) if t > 0 => format!("{} · {} ({enc_label})", fmt_size(t), i18n::tr("Device encryption")),
+            _ => format!("{} ({enc_label})", i18n::tr("Device encryption")),
+        };
+        let line2 = if d.enc_type == "bitlocker" && d.clear_key {
+            format!("{} · {}", i18n::tr("Locked (Clear key detected)"), i18n::tr("Unlock"))
+        } else {
+            format!("{} · {}", i18n::tr("Locked"), i18n::tr("Unlock"))
+        };
+        return (line1, line2);
+    }
     let line1 = match d.total_bytes {
         Some(t) if t > 0 => format!("{} · Encrypted ({enc_label})", fmt_size(t)),
         _ => format!("Encrypted ({enc_label})"),
@@ -3952,6 +4252,19 @@ pub fn launch_settings() -> bool {
 }
 
 fn parse_picked_folder_output(raw: &str) -> Option<PathBuf> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        if let Some(first) = v
+            .get("paths")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        {
+            if !first.is_empty() {
+                return Some(PathBuf::from(first));
+            }
+        }
+        return None;
+    }
     let line = raw
         .lines()
         .map(str::trim)
@@ -3977,7 +4290,14 @@ pub fn pick_folder_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
 
     if let Some(bin) = find_nfua_binary(&["nfua-filedialog-rs"]) {
         if let Ok(out) = Command::new(&bin)
-            .args(["--folder", "--dir", &start_str, "--title", "Browse For Folder"])
+            .args([
+                "--folder",
+                "--json",
+                "--dir",
+                &start_str,
+                "--title",
+                "Browse For Folder",
+            ])
             .stdin(Stdio::null())
             .output()
         {
@@ -3992,8 +4312,8 @@ pub fn pick_folder_dialog(start_dir: Option<&Path>) -> Option<PathBuf> {
 
     if let Some(bin) = find_nfua_binary(&["nfua-filedialog"]) {
         for args in [
-            vec!["--open", "--directory", "--dir", &start_str],
-            vec!["--folder", "--dir", &start_str],
+            vec!["--open", "--directory", "--json", "--dir", &start_str],
+            vec!["--folder", "--json", "--dir", &start_str],
         ] {
             if let Ok(out) = Command::new(&bin).args(&args).stdin(Stdio::null()).output() {
                 if out.status.success() {
@@ -4089,7 +4409,7 @@ pub fn launch_editor_for(path: &Path) -> bool {
         }
     }
     Command::new("xdg-open")
-        .arg(path)
+        .arg(safe_path_cli_arg(path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -4098,12 +4418,20 @@ pub fn launch_editor_for(path: &Path) -> bool {
 }
 
 pub fn eject_drive(dev: &str, mount: Option<&Path>) -> Result<String, String> {
+    let dev_uuid = if !dev.is_empty() {
+        block_device_uuid(dev)
+    } else {
+        None
+    };
     if !dev.is_empty() {
         if let Ok(out) = Command::new("udisksctl")
             .args(["unmount", "-b", dev])
             .output()
         {
             if out.status.success() {
+                if let Some(ref u) = dev_uuid {
+                    forget_automount_uuid(u);
+                }
                 let _ = Command::new("udisksctl")
                     .args(["power-off", "-b", dev])
                     .output();
@@ -4116,8 +4444,11 @@ pub fn eject_drive(dev: &str, mount: Option<&Path>) -> Result<String, String> {
         }
     }
     if let Some(mp) = mount {
-        if let Ok(out) = Command::new("umount").arg(mp).output() {
+        if let Ok(out) = Command::new("umount").arg("--").arg(mp).output() {
             if out.status.success() {
+                if let Some(ref u) = dev_uuid {
+                    forget_automount_uuid(u);
+                }
                 return Ok("Drive unmounted".into());
             }
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -4386,7 +4717,7 @@ pub fn folder_stats_with_disk_stream<F>(
             total = total.saturating_add(m.len());
             disk = disk.saturating_add(file_size_on_disk(&m));
         }
-        if seen % 128 == 0 && last_tick.elapsed() >= Duration::from_millis(50) {
+        if seen.is_multiple_of(128) && last_tick.elapsed() >= Duration::from_millis(50) {
             on_tick(total, disk, files, dirs, false);
             last_tick = Instant::now();
         }
@@ -4469,31 +4800,14 @@ fn run_checksum(path: &Path, bin: &str, cancel: &AtomicBool) -> Result<String, S
 }
 
 pub fn is_network_mount(path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string("/proc/self/mounts") else {
-        return false;
-    };
-    let norm = normalize_path(path);
-    let mut best_len = 0usize;
-    let mut best_fs = String::new();
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        let _src = parts.next();
-        let Some(mp_raw) = parts.next() else {
-            continue;
-        };
-        let Some(fstype) = parts.next() else {
-            continue;
-        };
-        let mp = PathBuf::from(unescape_mount(mp_raw));
-        if norm.starts_with(&mp) && mp.as_os_str().len() >= best_len {
-            best_len = mp.as_os_str().len();
-            best_fs = fstype.to_string();
-        }
-    }
-    matches!(
-        best_fs.as_str(),
-        "cifs" | "smb3" | "nfs" | "nfs4" | "fuse.sshfs" | "autofs"
-    )
+    let mounts = fs_robust::read_mounts();
+    fs_robust::mount_of(&normalize_path(path), &mounts).is_some_and(|m| fs_robust::is_network_fstype(&m.fstype))
+}
+
+/// On a network share by what is really mounted there (GVFS / FUSE share folders included),
+/// unlike the quick [`is_network_path`] name test used for progress-dialog timing.
+pub fn is_network_path_strict(path: &Path) -> bool {
+    path.to_string_lossy().contains("/gvfs/") || is_network_mount(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -5224,88 +5538,917 @@ pub fn list_network_entries(mapped: &[crate::netmap::MappedEntry]) -> Vec<DirEnt
         }
     }
 
-    // 4. Optional quick Avahi mDNS SMB host discovery (skipped in automated tests)
-    if !is_automated_session() {
-        if let Ok(output) = Command::new("avahi-browse")
-            .args(["-t", "-p", "_smb._tcp"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                let txt = String::from_utf8_lossy(&output.stdout);
-                for line in txt.lines() {
-                    if !line.starts_with('+') {
-                        continue;
+    // 4. LAN computers sharing files over SMB (Avahi + gio, discovered on a background
+    //    thread; this only reads the cache and starts a scan when it is stale).
+    crate::netdisc::request_hosts();
+    let (hosts, _scanning) = crate::netdisc::cached_hosts();
+    append_discovered_hosts(&mut out, &mut seen, &hosts);
+
+    out
+}
+
+fn network_item(name: String, path: PathBuf, kind_label: &str, icon_name: &str) -> DirEntryItem {
+    DirEntryItem {
+        name_lower: name.to_lowercase(),
+        name,
+        path,
+        is_dir: true,
+        is_symlink: false,
+        is_appimage: false,
+        is_archive: false,
+        is_video: false,
+        is_image: false,
+        size: 0,
+        mtime: 0,
+        kind_label: kind_label.into(),
+        icon_name: icon_name.into(),
+        trash_orig: None,
+        trash_info: None,
+        archive_member: None,
+    }
+}
+
+/// Add discovered SMB computers (`smb://<host>/`) that are not listed yet. Duplicates are
+/// matched by host key (case, `.local`, brackets) and by resolved address.
+pub fn append_discovered_hosts(
+    out: &mut Vec<DirEntryItem>,
+    seen: &mut HashSet<String>,
+    hosts: &[crate::netdisc::SmbHost],
+) {
+    for h in crate::netdisc::dedup_hosts(hosts.to_vec()) {
+        let key = format!("smb-host:{}", crate::netdisc::host_key(&h.host));
+        let addr_key = h.address.as_ref().map(|a| format!("smb-host:{}", crate::netdisc::host_key(a)));
+        if seen.contains(&key) || addr_key.as_ref().is_some_and(|k| seen.contains(k)) {
+            continue;
+        }
+        seen.insert(key);
+        if let Some(k) = addr_key {
+            seen.insert(k);
+        }
+        out.push(network_item(h.name.clone(), PathBuf::from(h.uri()), "Network computer (SMB)", "this_pc"));
+    }
+}
+
+/// Shares of one network computer: a share that is already mounted (GVFS / CIFS / mapped)
+/// points at its local folder, the others at `smb://<host>/<share>/` (mounted on open).
+pub fn host_share_entries(
+    shares: &[crate::netdisc::SmbShare],
+    mounted: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<DirEntryItem> {
+    shares
+        .iter()
+        .map(|s| match mounted(&s.name) {
+            Some(mp) => network_item(s.name.clone(), mp, "Shared folder (connected)", "drive_net"),
+            None => network_item(s.name.clone(), PathBuf::from(&s.uri), "Shared folder", "folder"),
+        })
+        .collect()
+}
+
+/// List a network computer's shares from the discovery cache (starts a scan if needed).
+pub fn list_host_shares(host: &str) -> (Vec<DirEntryItem>, crate::netdisc::ShareView) {
+    crate::netdisc::request_shares(host);
+    let view = crate::netdisc::cached_shares(host);
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let items = host_share_entries(&view.shares, |share| {
+        let t = crate::netmap::MapTarget::Smb { server: host.to_string(), share: share.to_string(), rest: Vec::new() };
+        crate::netmap::fuse_path(&t).or_else(|| cifs_mount_for(&mounts, host, share))
+    });
+    (items, view)
+}
+
+/// Mount point of a kernel CIFS mount of `//host/share` in `/proc/mounts` text.
+pub fn cifs_mount_for(mounts: &str, host: &str, share: &str) -> Option<PathBuf> {
+    let hk = crate::netdisc::host_key(host);
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 || !matches!(cols[2], "cifs" | "smb3") {
+            continue;
+        }
+        let src = unescape_mount(cols[0]);
+        let Some(rest) = src.strip_prefix("//") else { continue };
+        let mut parts = rest.splitn(3, '/');
+        let (srv, shr) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if crate::netdisc::host_key(srv) == hk && shr.eq_ignore_ascii_case(share) {
+            return Some(PathBuf::from(unescape_mount(cols[1])));
+        }
+    }
+    None
+}
+
+/// Returns `true` when `dev_or_uri` refers to a network share or remote URI
+/// (`//host/share`, `\\host\share`, `smb://...`, `cifs://...`, `sftp://...`,
+/// `nfs://...`, or NFS/SSHFS `host:/export`), rather than a local `/dev/...` block device.
+pub fn is_network_share_source(dev_or_uri: &str) -> bool {
+    let t = dev_or_uri.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with("//") || t.starts_with("\\\\") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    for scheme in ["smb://", "cifs://", "sftp://", "ftp://", "nfs://", "sshfs://"] {
+        if lower.starts_with(scheme) {
+            return true;
+        }
+    }
+    if !t.starts_with('/') {
+        if let Some((host, path)) = t.split_once(":/") {
+            if !host.is_empty() && !host.contains('/') && !path.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Convert an SMB/CIFS share source (`//host/share`, `\\host\share`, `smb://host/share`,
+/// `cifs://host/share`) into a canonical GVFS `smb://host/share/` URI.
+pub fn network_share_to_smb_uri(dev_or_uri: &str) -> Option<String> {
+    let t = dev_or_uri.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return None;
+    }
+    let normalized = if t.len() >= 7 && t[..7].eq_ignore_ascii_case("cifs://") {
+        format!("smb://{}", &t[7..])
+    } else {
+        t.to_string()
+    };
+    match crate::netmap::parse_target(&normalized) {
+        Some(crate::netmap::MapTarget::Smb { server, share, .. }) => {
+            let auth = if server.contains(':') {
+                format!("[{}]", server.trim_matches(|c| c == '[' || c == ']'))
+            } else {
+                crate::netmap::percent_encode_segment(&server)
+            };
+            Some(format!(
+                "smb://{}/{}/",
+                auth,
+                crate::netmap::percent_encode_segment(&share)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Extract `local path: <path>` from `gio info <uri>` stdout.
+pub fn parse_gio_info_local_path(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("local path:") {
+            let p = rest.trim();
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+fn last_clean_line(stderr: &str, stdout: &str) -> String {
+    let pick = |s: &str| -> Option<String> {
+        s.lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
+            .map(|l| l.strip_prefix("gio: ").unwrap_or(l).to_string())
+    };
+    pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
+}
+
+/// Format a human-friendly error when connecting a network share fails.
+pub fn friendly_network_mount_error(source: &str, raw_err: &str) -> String {
+    let clean = raw_err
+        .trim()
+        .strip_prefix("gio: ")
+        .unwrap_or(raw_err.trim())
+        .trim();
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty() {
+        return format!(
+            "Could not connect to {source}: the remote server is offline or unreachable."
+        );
+    }
+    let unreachable = [
+        "host is down",
+        "no route to host",
+        "connection refused",
+        "timed out",
+        "did not answer in time",
+        "network is unreachable",
+        "name or service not known",
+        "could not resolve",
+        "failed to retrieve share list",
+        "no such device",
+        "host unreachable",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok));
+    if unreachable {
+        format!("Could not connect to {source}: server is offline or unreachable ({clean})")
+    } else {
+        format!("Could not connect to {source}: {clean}")
+    }
+}
+
+fn mount_ops_blocked() -> bool {
+    cfg!(test) || is_automated_session() || paths::in_test() || paths::in_automation()
+}
+
+fn run_cmd_bounded(cmd: &mut Command, budget: Duration) -> Result<(bool, String, String), String> {
+    let mut child = cmd
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("LANGUAGE")
+        .env_remove("LC_MESSAGES")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut r) = so {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut r) = se {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let start = Instant::now();
+    let mut timed_out = false;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if start.elapsed() < budget => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out = t_out.join().unwrap_or_default();
+    let mut err = t_err.join().unwrap_or_default();
+    if timed_out && err.trim().is_empty() {
+        err = "The operation timed out.".into();
+    }
+    Ok((ok, out, err))
+}
+
+fn is_mountpoint_active_net(mounts_text: &str, mp: &Path) -> bool {
+    const NET_FS: &[&str] = &["cifs", "smb3", "nfs", "nfs4", "fuse.sshfs"];
+    let want = mp.to_string_lossy();
+    let want_norm = want.trim_end_matches('/');
+    for line in mounts_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && NET_FS.contains(&cols[2]) {
+            let m = unescape_mount(cols[1]);
+            if m.trim_end_matches('/') == want_norm {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_mountpoint_autofs(mounts_text: &str, mp: &Path) -> bool {
+    let want = mp.to_string_lossy();
+    let want_norm = want.trim_end_matches('/');
+    for line in mounts_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[2] == "autofs" {
+            let m = unescape_mount(cols[1]);
+            if m.trim_end_matches('/') == want_norm {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_mounted_path_for_dev(dev: &str) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    let canon = fs::canonicalize(dev).ok();
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let src = unescape_mount(cols[0]);
+        let matched = src == dev
+            || canon
+                .as_ref()
+                .is_some_and(|c| Path::new(&src) == c.as_path() || fs::canonicalize(&src).ok().as_ref() == Some(c));
+        if matched {
+            let mp = PathBuf::from(unescape_mount(cols[1]));
+            if mp.is_dir() {
+                return Some(mp);
+            }
+        }
+    }
+    None
+}
+
+fn gio_resolve_local_path(uri: &str) -> Option<PathBuf> {
+    let (ok, out, _) = run_cmd_bounded(
+        Command::new("gio").args(["info", "--", uri]),
+        Duration::from_secs(4),
+    )
+    .ok()?;
+    if !ok {
+        return None;
+    }
+    parse_gio_info_local_path(&out).filter(|p| p.is_dir())
+}
+
+/// Mount a disconnected network share (CIFS/SMB/NFS/SFTP) cleanly without ever
+/// invoking `udisksctl` on a network source.
+///
+/// - If an `/etc/fstab` mountpoint is provided, triggers systemd autofs or tries
+///   user-mountable `mount <mountpoint>` first.
+/// - Otherwise (or when `mount <mountpoint>` requires root), normalizes
+///   `//host/share` or `\\host\share` to `smb://host/share/` and mounts via GVFS
+///   (`gio mount`), resolving the local path from GVFS FUSE or `gio info`.
+pub fn mount_network_share(dev_or_uri: &str, mountpoint: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = dev_or_uri.trim();
+    if mount_ops_blocked() {
+        return Err(format!(
+            "Network share mount blocked in automated session ({trimmed})"
+        ));
+    }
+
+    let mut fstab_err = String::new();
+
+    // 1. If backed by a configured /etc/fstab mountpoint, try autofs / user mount first.
+    if let Some(mp) = mountpoint {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        if is_mountpoint_active_net(&mounts, mp) && statvfs_path(mp).is_some() {
+            return Ok(mp.to_path_buf());
+        }
+        if is_mountpoint_autofs(&mounts, mp) {
+            // Accessing an x-systemd.automount path triggers systemd's mount unit without root.
+            let _ = fs::read_dir(mp);
+            let fresh_mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+            if is_mountpoint_active_net(&fresh_mounts, mp) && statvfs_path(mp).is_some() {
+                return Ok(mp.to_path_buf());
+            }
+        } else if let Ok((ok, out, err)) = run_cmd_bounded(
+            Command::new("mount").arg("--").arg(mp),
+            Duration::from_secs(10),
+        ) {
+            if ok && mp.is_dir() && statvfs_path(mp).is_some() {
+                return Ok(mp.to_path_buf());
+            }
+            let msg = last_clean_line(&err, &out);
+            let lower = msg.to_ascii_lowercase();
+            let root_only = lower.contains("must be superuser")
+                || lower.contains("only root")
+                || lower.contains("not permitted");
+            if !msg.is_empty() && !root_only {
+                fstab_err = msg;
+            }
+        }
+    }
+
+    // 2. SMB/CIFS share -> normalize to smb://host/share/ and mount via GVFS.
+    if let Some(smb_uri) = network_share_to_smb_uri(trimmed) {
+        let normalized = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cifs://") {
+            format!("smb://{}", &trimmed[7..])
+        } else {
+            trimmed.to_string()
+        };
+        let target = crate::netmap::parse_target(&normalized);
+        let join_rest = |base: PathBuf| -> PathBuf {
+            if let Some(crate::netmap::MapTarget::Smb { ref rest, .. }) = target {
+                let mut p = base;
+                for seg in rest {
+                    p.push(seg);
+                }
+                p
+            } else {
+                base
+            }
+        };
+
+        if let Some(ref t) = target {
+            if let Some(existing) = crate::netmap::fuse_path(t) {
+                return Ok(join_rest(existing));
+            }
+            if let crate::netmap::MapTarget::Smb { server, share, .. } = t {
+                let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+                if let Some(cifs_mp) = cifs_mount_for(&mounts, server, share) {
+                    if statvfs_path(&cifs_mp).is_some() {
+                        return Ok(join_rest(cifs_mp));
                     }
-                    let cols: Vec<&str> = line.split(';').collect();
-                    if cols.len() >= 4 {
-                        let host = cols[3].trim();
-                        if !host.is_empty() {
-                            let uri = format!("smb://{host}/");
-                            if seen.insert(uri.clone()) {
-                                out.push(DirEntryItem {
-                                    name_lower: host.to_lowercase(),
-                                    name: host.to_string(),
-                                    path: PathBuf::from(uri),
-                                    is_dir: true,
-                                    is_symlink: false,
-                                    is_appimage: false,
-                                    is_archive: false,
-                                    is_video: false,
-                                    is_image: false,
-                                    size: 0,
-                                    mtime: 0,
-                                    kind_label: "Network computer (SMB)".into(),
-                                    icon_name: "network".into(),
-                                    trash_orig: None,
-                                    trash_info: None,
-                                    archive_member: None,
-                                });
-                            }
-                        }
+                }
+            }
+        }
+
+        let mut best_err = String::new();
+        let mut mounted = false;
+
+        // First try default GVFS mount (uses saved keyring credentials if present).
+        match run_cmd_bounded(
+            Command::new("gio").args(["mount", "--", &smb_uri]),
+            Duration::from_secs(15),
+        ) {
+            Ok((true, _, _)) => mounted = true,
+            Ok((false, out, err)) => {
+                let whole = format!("{out}\n{err}");
+                if whole.to_ascii_lowercase().contains("already mounted") {
+                    mounted = true;
+                } else {
+                    best_err = last_clean_line(&err, &out);
+                }
+            }
+            Err(e) => best_err = format!("gio mount failed: {e}"),
+        }
+
+        // If default mount failed (e.g. guest/anonymous share prompted on null stdin), try `-a`.
+        if !mounted {
+            if let Ok((ok, out, err)) = run_cmd_bounded(
+                Command::new("gio").args(["mount", "-a", "--", &smb_uri]),
+                Duration::from_secs(15),
+            ) {
+                let whole = format!("{out}\n{err}");
+                if ok || whole.to_ascii_lowercase().contains("already mounted") {
+                    mounted = true;
+                } else if best_err.is_empty() {
+                    best_err = last_clean_line(&err, &out);
+                }
+            }
+        }
+
+        if mounted {
+            for _ in 0..20 {
+                if let Some(ref t) = target {
+                    if let Some(fp) = crate::netmap::fuse_path(t) {
+                        return Ok(join_rest(fp));
+                    }
+                }
+                if let Some(lp) = gio_resolve_local_path(&smb_uri) {
+                    return Ok(join_rest(lp));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return Err(format!(
+                "Mounted {smb_uri}, but its local GVFS folder did not appear."
+            ));
+        }
+
+        let err_detail = if !best_err.is_empty() {
+            best_err
+        } else {
+            fstab_err
+        };
+        return Err(friendly_network_mount_error(trimmed, &err_detail));
+    }
+
+    // 3. Other GVFS URIs (sftp://, ftp://, nfs://, ...)
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://") {
+        let mut best_err = String::new();
+        let mut mounted = false;
+        match run_cmd_bounded(
+            Command::new("gio").args(["mount", "--", trimmed]),
+            Duration::from_secs(15),
+        ) {
+            Ok((true, _, _)) => mounted = true,
+            Ok((false, out, err)) => {
+                let whole = format!("{out}\n{err}");
+                if whole.to_ascii_lowercase().contains("already mounted") {
+                    mounted = true;
+                } else {
+                    best_err = last_clean_line(&err, &out);
+                }
+            }
+            Err(e) => best_err = format!("gio mount failed: {e}"),
+        }
+        if mounted {
+            for _ in 0..15 {
+                if let Some(lp) = gio_resolve_local_path(trimmed) {
+                    return Ok(lp);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return Err(format!(
+                "Mounted {trimmed}, but its local GVFS folder did not appear."
+            ));
+        }
+        let err_detail = if !best_err.is_empty() { best_err } else { fstab_err };
+        return Err(friendly_network_mount_error(trimmed, &err_detail));
+    }
+
+    Err(friendly_network_mount_error(trimmed, &fstab_err))
+}
+
+/// Convert a local block device path (e.g. `/dev/sdb1`, `/dev/nvme0n1p2`, `/dev/dm-0`)
+/// into its UDisks2 D-Bus object path (`/org/freedesktop/UDisks2/block_devices/sdb1`).
+/// Rejects non-`/dev/` paths, traversal components, and network share sources.
+pub fn udisks_block_object_path(dev: &str) -> Option<String> {
+    let trimmed = dev.trim();
+    if trimmed.is_empty() || is_network_share_source(trimmed) || !trimmed.starts_with("/dev/") {
+        return None;
+    }
+    if trimmed.contains("..") || trimmed.contains("//") {
+        return None;
+    }
+    let resolved = fs::canonicalize(trimmed)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| trimmed.to_string());
+    let name = resolved.strip_prefix("/dev/")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let mut encoded = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("_{b:02x}"));
+        }
+    }
+    Some(format!("/org/freedesktop/UDisks2/block_devices/{encoded}"))
+}
+
+/// Returns `true` when `udisksctl` error output indicates that polkit / interactive
+/// authentication is needed (or that a textual `/dev/tty` auth agent failed in a GUI session).
+pub fn udisks_needs_interactive_auth(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    [
+        "notauthorized",
+        "not authorized",
+        "authentication is required",
+        "authentication required",
+        "textual authentication agent",
+        "/dev/tty",
+        "polkit",
+        "authorization",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok))
+}
+
+/// Parse the GVariant `(s,)` mount path returned by `gdbus call ... UDisks2.Filesystem.Mount`,
+/// e.g. `('/run/media/user/Torrent',)` or `("/run/media/user/My Drive",)`.
+pub fn parse_gdbus_mount_path(stdout: &str) -> Option<PathBuf> {
+    let t = stdout.trim();
+    let inner = t.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let inner = inner.strip_suffix(',').unwrap_or(inner).trim();
+    let quote = inner.as_bytes().first().copied()?;
+    if (quote != b'\'' && quote != b'"') || inner.len() < 2 || inner.as_bytes().last() != Some(&quote) {
+        return None;
+    }
+    let body = &inner[1..inner.len() - 1];
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                match esc {
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(out))
+    }
+}
+
+/// Format a UDisks2 D-Bus error into a clean, user-friendly message
+/// (mirroring `nfua-diskmgmt-rs`'s `friendly_udisks_error`).
+pub fn friendly_udisks_dbus_error(dev: &str, stderr: &str) -> String {
+    let clean = stderr.trim();
+    if clean.contains("NotAuthorizedDismissed") {
+        return "Cancelled: the administrator password prompt was closed.".into();
+    }
+    if clean.contains("NotAuthorizedCanObtain") || clean.contains("NotAuthorized") {
+        return "Not allowed: the administrator password was not given.".into();
+    }
+    if clean.contains("DeviceBusy") {
+        return "The drive is in use and could not be mounted.".into();
+    }
+    if clean.contains("Cancelled") {
+        return "Mount cancelled.".into();
+    }
+    if let Some(idx) = clean.find("org.freedesktop.UDisks2.Error.") {
+        let tail = &clean[idx..];
+        if let Some((_, msg)) = tail.split_once(": ") {
+            let m = msg.trim();
+            if !m.is_empty() {
+                return m.to_string();
+            }
+        }
+    }
+    if clean.is_empty() {
+        format!("Failed to mount {dev}")
+    } else {
+        clean.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Auto-Mount Registry (~/.config/nfua/explorer/automount.json)
+// ---------------------------------------------------------------------------
+
+static AUTOMOUNT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Path to the persisted automount registry (`~/.config/nfua/explorer/automount.json`,
+/// overridable via `NFUA_EXPLORER_AUTOMOUNT_FILE` for tests).
+pub fn automount_config_path() -> PathBuf {
+    if let Ok(p) = env::var("NFUA_EXPLORER_AUTOMOUNT_FILE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p.trim());
+        }
+    }
+    paths::config_dir("explorer")
+        .map(|d| d.join("automount.json"))
+        .unwrap_or_else(|_| paths::home_dir().join(".config/nfua/explorer/automount.json"))
+}
+
+/// Read the deduplicated list of filesystem UUIDs stored in `path`.
+pub fn load_automount_uuids_from(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("uuids").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn save_automount_uuids_to(path: &Path, uuids: &[String]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = AUTOMOUNT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("automount.json");
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut body = serde_json::to_string_pretty(&json!({ "uuids": uuids }))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    body.push('\n');
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    let _ = f.sync_all();
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+/// Add `uuid` to the automount JSON file at `path` (deduplicated, atomic write).
+/// Returns `Ok(true)` if the file was updated, `Ok(false)` if already present or empty.
+pub fn remember_automount_uuid_at(path: &Path, uuid: &str) -> io::Result<bool> {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let mut list = load_automount_uuids_from(path);
+    if list.iter().any(|u| u.eq_ignore_ascii_case(trimmed)) {
+        return Ok(false);
+    }
+    list.push(trimmed.to_string());
+    save_automount_uuids_to(path, &list)?;
+    Ok(true)
+}
+
+/// Remove `uuid` from the automount JSON file at `path` (atomic write).
+/// Returns `Ok(true)` if the UUID was removed, `Ok(false)` if not present or empty.
+pub fn forget_automount_uuid_at(path: &Path, uuid: &str) -> io::Result<bool> {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let mut list = load_automount_uuids_from(path);
+    let before = list.len();
+    list.retain(|u| !u.eq_ignore_ascii_case(trimmed));
+    if list.len() == before {
+        return Ok(false);
+    }
+    save_automount_uuids_to(path, &list)?;
+    Ok(true)
+}
+
+/// Persist `uuid` into `~/.config/nfua/explorer/automount.json` so the volume
+/// auto-mounts on future logins. Skipped in automated/test sessions unless
+/// `NFUA_EXPLORER_AUTOMOUNT_FILE` is explicitly set.
+pub fn remember_automount_uuid(uuid: &str) {
+    if mount_ops_blocked() && env::var_os("NFUA_EXPLORER_AUTOMOUNT_FILE").is_none() {
+        return;
+    }
+    let _ = remember_automount_uuid_at(&automount_config_path(), uuid);
+}
+
+/// Remove `uuid` from `~/.config/nfua/explorer/automount.json` so an explicitly
+/// unmounted or ejected volume stays unmounted on future logins.
+pub fn forget_automount_uuid(uuid: &str) {
+    if mount_ops_blocked() && env::var_os("NFUA_EXPLORER_AUTOMOUNT_FILE").is_none() {
+        return;
+    }
+    let _ = forget_automount_uuid_at(&automount_config_path(), uuid);
+}
+
+/// Resolve the filesystem UUID of a local block device via `/dev/disk/by-uuid`
+/// symlinks first, falling back to `blkid -s UUID -o value <dev>`.
+pub fn block_device_uuid(dev: &str) -> Option<String> {
+    let trimmed = dev.trim();
+    if !trimmed.starts_with("/dev/") || is_network_share_source(trimmed) {
+        return None;
+    }
+    let target = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    if let Ok(rd) = fs::read_dir("/dev/disk/by-uuid") {
+        for entry in rd.flatten() {
+            if let Ok(canon) = fs::canonicalize(entry.path()) {
+                if canon == target {
+                    let name = entry.file_name().to_string_lossy().trim().to_string();
+                    if !name.is_empty() {
+                        return Some(name);
                     }
                 }
             }
         }
     }
-
-    out
+    if mount_ops_blocked() {
+        return None;
+    }
+    if let Ok((true, out, _)) = run_cmd_bounded(
+        Command::new("blkid").args(["-s", "UUID", "-o", "value", "--", trimmed]),
+        Duration::from_secs(3),
+    ) {
+        let u = out.lines().next().unwrap_or("").trim();
+        if !u.is_empty() {
+            return Some(u.to_string());
+        }
+    }
+    None
 }
 
-/// Mount an unmounted local block device via `udisksctl mount -b <dev>`.
+/// Mount an unmounted local block device via UDisks2.
+///
+/// - Network share sources (`//host/share`, `\\host\share`, `smb://...`) are routed
+///   directly to [`mount_network_share`] and never passed to `udisksctl`.
+/// - Tries non-interactive `udisksctl mount -b <dev> --no-user-interaction` first
+///   (fast path for removable drives).
+/// - When polkit authorization is required (e.g. internal fixed drives) or `udisksctl`
+///   fails on `/dev/tty`, calls UDisks2 D-Bus `org.freedesktop.UDisks2.Filesystem.Mount`
+///   with `auth.no_user_interaction = false` and `--interactive` via `gdbus`, cleanly
+///   triggering the graphical polkit agent without needing a controlling terminal.
+/// - On success, records the volume's filesystem UUID in `automount.json` so it
+///   auto-mounts on subsequent logins until explicitly unmounted/ejected.
 pub fn mount_local_drive(dev: &str) -> Result<PathBuf, String> {
-    if is_automated_session() {
+    if is_network_share_source(dev) {
+        return mount_network_share(dev, None);
+    }
+    let obj_path = udisks_block_object_path(dev)
+        .ok_or_else(|| format!("Invalid block device: {dev}"))?;
+    if mount_ops_blocked() {
         return Err("Drive mount blocked in automated session".into());
     }
-    if dev.is_empty() || !dev.starts_with("/dev/") {
-        return Err(format!("Invalid block device: {dev}"));
-    }
-    let out = Command::new("udisksctl")
+
+    let finish_mounted = |mp: PathBuf| -> Result<PathBuf, String> {
+        if let Some(uuid) = block_device_uuid(dev) {
+            remember_automount_uuid(&uuid);
+        }
+        Ok(mp)
+    };
+
+    // 1. Fast non-interactive path for removable drives that need no polkit prompt.
+    match Command::new("udisksctl")
         .args(["mount", "-b", dev, "--no-user-interaction"])
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("LANGUAGE")
+        .env_remove("LC_MESSAGES")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("udisksctl failed: {e}"))?;
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                // Typical output: "Mounted /dev/sdb1 at /run/media/user/Label."
+                if let Some(idx) = stdout.find(" at ") {
+                    let raw_mp = stdout[idx + 4..].trim().trim_end_matches('.');
+                    let mp = PathBuf::from(raw_mp);
+                    if mp.is_dir() {
+                        return finish_mounted(mp);
+                    }
+                }
+                if let Some(mp) = find_mounted_path_for_dev(dev) {
+                    return finish_mounted(mp);
+                }
+                return Err(format!("Mounted {dev}, but mount point could not be parsed"));
+            }
+            let combined = format!("{stdout}\n{stderr}");
+            if combined.to_ascii_lowercase().contains("already mounted")
+                || combined.contains("AlreadyMounted")
+            {
+                if let Some(mp) = find_mounted_path_for_dev(dev) {
+                    return finish_mounted(mp);
+                }
+            }
+            if !udisks_needs_interactive_auth(&combined) {
+                let msg = stderr.trim();
+                return Err(if msg.is_empty() {
+                    format!("Failed to mount {dev}")
+                } else {
+                    friendly_udisks_dbus_error(dev, msg)
+                });
+            }
+        }
+        Err(_) => {
+            // Fall back to direct UDisks2 D-Bus call if udisksctl is unavailable.
+        }
+    }
+
+    // 2. Direct UDisks2 D-Bus Filesystem.Mount with interactive polkit authorization
+    //    (mirrors nfua-diskmgmt-rs: auth.no_user_interaction = false, no /dev/tty needed).
+    let out = Command::new("gdbus")
+        .args([
+            "call",
+            "--system",
+            "--dest",
+            "org.freedesktop.UDisks2",
+            "--object-path",
+            &obj_path,
+            "--method",
+            "org.freedesktop.UDisks2.Filesystem.Mount",
+            "--interactive",
+            "--timeout",
+            "120",
+            "{'auth.no_user_interaction': <false>}",
+        ])
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("LANGUAGE")
+        .env_remove("LC_MESSAGES")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("UDisks2 D-Bus mount failed: {e}"))?;
+
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            format!("Failed to mount {dev}")
-        } else {
-            msg.to_string()
-        });
-    }
-    // Typical output: "Mounted /dev/sdb1 at /run/media/user/Label."
-    if let Some(idx) = stdout.find(" at ") {
-        let raw_mp = stdout[idx + 4..].trim().trim_end_matches('.');
-        let mp = PathBuf::from(raw_mp);
-        if mp.is_dir() {
-            return Ok(mp);
+        if stderr.contains("AlreadyMounted") || stderr.to_ascii_lowercase().contains("already mounted") {
+            if let Some(mp) = find_mounted_path_for_dev(dev) {
+                return finish_mounted(mp);
+            }
         }
+        return Err(friendly_udisks_dbus_error(dev, &stderr));
+    }
+    if let Some(mp) = parse_gdbus_mount_path(&stdout) {
+        if mp.is_dir() {
+            return finish_mounted(mp);
+        }
+    }
+    if let Some(mp) = find_mounted_path_for_dev(dev) {
+        return finish_mounted(mp);
     }
     Err(format!("Mounted {dev}, but mount point could not be parsed"))
 }
@@ -5313,42 +6456,6 @@ pub fn mount_local_drive(dev: &str) -> Result<PathBuf, String> {
 // ---------------------------------------------------------------------------
 // Smart Archive Extraction, Zip-Bomb Ratio Guard & Untrusted .desktop Check
 // ---------------------------------------------------------------------------
-
-/// Verify archive doesn't exhibit zip-bomb expansion ratio before extracting.
-pub fn check_archive_zip_bomb(archive: &Path) -> Result<(), String> {
-    if !crate::archive_fs::is_browsable_archive(archive) {
-        return Ok(());
-    }
-    let comp_size = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
-    let Ok(index) = crate::archive_fs::open_index(archive) else {
-        return Ok(());
-    };
-    let total_uncomp: u64 = index.members.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
-    const ABS_LIMIT: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
-    const RATIO_MIN_UNCOMP: u64 = 100 * 1024 * 1024; // 100 MiB
-    const MAX_RATIO: u64 = 100;
-    if total_uncomp > ABS_LIMIT {
-        return Err(format!(
-            "Refused: archive expands to {} (exceeds safety limit)",
-            fmt_size(total_uncomp)
-        ));
-    }
-    if comp_size > 0 && total_uncomp > RATIO_MIN_UNCOMP && (total_uncomp / comp_size) > MAX_RATIO {
-        return Err(format!(
-            "Refused: suspicious compression ratio ({}:1, {} compressed -> {} extracted)",
-            total_uncomp / comp_size,
-            fmt_size(comp_size),
-            fmt_size(total_uncomp)
-        ));
-    }
-    Ok(())
-}
-
-/// Count distinct top-level entries in an archive (0 if unreadable/empty).
-#[allow(dead_code)]
-pub fn archive_top_level_count(archive: &Path) -> usize {
-    crate::archive_fs::open_index(archive).map_or(0, |index| index.root_count())
-}
 
 /// Allocate a unique folder path inside `dir` by appending ` (2)`, ` (3)`, ... at the end
 /// (never splitting folder names that contain dots like `release-1.2`).
@@ -5467,13 +6574,61 @@ pub enum AppImageOpenPlan {
     PromptRunOnce(PathBuf),
 }
 
+/// True when `path` carries the browser download origin extended attribute (`user.xdg.origin.url`).
+pub fn has_download_origin_xattr(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    const ORIGIN_XATTR: &[u8] = b"user.xdg.origin.url\0";
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            ORIGIN_XATTR.as_ptr().cast(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    n > 0
+}
+
+fn is_untrusted_location(resolved: &Path) -> bool {
+    let s = resolved.to_string_lossy();
+    if ["/run/media/", "/media/", "/mnt/", "/tmp/"]
+        .iter()
+        .any(|p| s.starts_with(p) || s == p.trim_end_matches('/'))
+    {
+        return true;
+    }
+    let downloads = paths::home_dir().join("Downloads");
+    let dl_canon = fs::canonicalize(&downloads).unwrap_or(downloads);
+    resolved.starts_with(&dl_canon)
+}
+
+/// True when `path` lives inside `~/.local/bin` or `~/Applications`, is NOT inside untrusted or
+/// removable locations (`/media`, `/run/media`, `/mnt`, `/tmp`, `~/Downloads`), and does NOT carry
+/// `user.xdg.origin.url` xattr.
+pub fn is_trusted_appimage_dir(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_untrusted_location(&resolved) || has_download_origin_xattr(&resolved) {
+        return false;
+    }
+    let home = paths::home_dir();
+    let trusted = [home.join(".local/bin"), home.join("Applications")];
+    trusted.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    })
+}
+
 /// Determine how to handle opening an `.AppImage` file without side effects.
+/// Outside `~/.local/bin` and `~/Applications`, even `+x` AppImages require `nfua-install`
+/// handoff or explicit user confirmation (`PromptRunOnce`).
 pub fn plan_appimage_open(
     path: &Path,
     is_exec: bool,
     nfua_install_bin: Option<&Path>,
 ) -> AppImageOpenPlan {
-    if is_exec {
+    if is_exec && is_trusted_appimage_dir(path) {
         AppImageOpenPlan::RunDirectly(path.to_path_buf())
     } else if let Some(bin) = nfua_install_bin {
         AppImageOpenPlan::OpenInInstaller {
@@ -5592,7 +6747,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
     };
 
     let kept: Vec<&str> = spaced
-        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .split(['-', '_', '.', ' ', '\t', '(', ')', '[', ']'])
         .filter(|tok| !is_noise(tok))
         .collect();
 
@@ -5673,8 +6828,71 @@ pub fn launch_executable_direct(path: &Path) -> bool {
     .is_ok()
 }
 
-/// True if `path` is a `.desktop` launcher located outside trusted system/user application dirs
-/// or lacking the executable bit.
+/// Extract `(is_link, target)` from a `.desktop` file's `[Desktop Entry]` section so untrusted
+/// launcher confirmation dialogs can display the exact sanitized `Exec=` or `URL=` command.
+pub fn extract_desktop_target_preview(path: &Path) -> (bool, String) {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return (false, String::new());
+    };
+    let mut in_entry = false;
+    let mut kind = String::new();
+    let mut exec = String::new();
+    let mut url = String::new();
+    for ln in txt.lines() {
+        let l = ln.trim();
+        if l.starts_with('[') {
+            if in_entry {
+                break;
+            }
+            in_entry = l == "[Desktop Entry]";
+            continue;
+        }
+        if in_entry && !l.starts_with('#') {
+            if let Some((k, v)) = l.split_once('=') {
+                match k.trim() {
+                    "Type" if kind.is_empty() => kind = v.trim().to_string(),
+                    "Exec" if exec.is_empty() => exec = v.trim().to_string(),
+                    "URL" if url.is_empty() => url = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if kind == "Link" || (!url.is_empty() && exec.is_empty()) {
+        (true, url)
+    } else {
+        (false, exec)
+    }
+}
+
+/// Format the confirmation dialog body for an untrusted `.desktop` launcher, showing the
+/// sanitized/truncated `Exec=` or `URL=` target in every locale.
+pub fn format_untrusted_desktop_body(target: &str, is_link: bool, locale: &str) -> String {
+    let clean_target: String = target
+        .trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(160)
+        .collect();
+    let label = if is_link { "URL" } else { "Exec" };
+    let base = match locale {
+        "en" => "This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust.",
+        "uk" => "Цей ярлик .desktop знаходиться поза довіреними папками програм або не позначений як виконуваний. Запускайте ярлики лише з надійних джерел.",
+        _ => i18n::tr("This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust."),
+    };
+    if clean_target.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}\n{label}: {clean_target}")
+    }
+}
+
+/// True if `path` is a `.desktop` launcher located outside trusted system/user application dirs,
+/// lacking the executable bit, in a removable/download folder, or carrying `user.xdg.origin.url`.
+/// Canonicalizes `path` so `..` / symlinks cannot bypass the check.
 pub fn is_untrusted_desktop_file(path: &Path) -> bool {
     let is_desktop = path
         .extension()
@@ -5683,14 +6901,21 @@ pub fn is_untrusted_desktop_file(path: &Path) -> bool {
     if !is_desktop {
         return false;
     }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_untrusted_location(&resolved) || has_download_origin_xattr(&resolved) {
+        return true;
+    }
     let home = paths::home_dir();
     let trusted_dirs = [
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
         home.join(".local/share/applications"),
     ];
-    let in_trusted = trusted_dirs.iter().any(|d| path.starts_with(d));
-    !in_trusted || !is_executable(path)
+    let in_trusted = trusted_dirs.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    !in_trusted || !is_executable(&resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -6164,6 +7389,12 @@ pub fn trash_locations_info(
 }
 
 pub fn should_immediate_delete(path: &Path, limits: &HashMap<String, TrashLimit>) -> bool {
+    // Network / SMB / GVFS shares, tmpfs and drives without a usable trash have no Recycle
+    // Bin: delete directly there (with the permanent-delete confirmation dialog) instead of a
+    // trash that fails, or one that copies the whole tree over the LAN into the home trash.
+    if is_network_path_strict(path) || !trash_supported(path) {
+        return true;
+    }
     if limits.is_empty() {
         return false;
     }
@@ -6427,10 +7658,10 @@ mod tests {
     fn test_uuid_drive_letter_persistence_and_drive_names() {
         let mut letters = HashMap::new();
         letters.insert("/".into(), "C".into());
-        letters.insert("97fa1131-18df-4921-bbac-50875a25d2eb".into(), "D".into());
-        letters.insert("01DD6EA39D51C7D0".into(), "E".into());
-        letters.insert("09bb05e6-976c-4f9c-ada8-ce119da19ba7".into(), "F".into());
-        letters.insert("9e4e833b-6524-427a-8b6a-780b91cc16b3".into(), "G".into());
+        letters.insert("11111111-2222-4333-8444-555555555552".into(), "D".into());
+        letters.insert("0123456789ABCDEF".into(), "E".into());
+        letters.insert("11111111-2222-4333-8444-555555555551".into(), "F".into());
+        letters.insert("11111111-2222-4333-8444-555555555553".into(), "G".into());
         letters.insert("F482-B136".into(), "M".into());
         letters.insert("//10.0.0.50/CAMERA".into(), "X".into());
         letters.insert("//10.0.0.50/Torrent".into(), "Y".into());
@@ -6478,12 +7709,12 @@ mod tests {
         };
 
         let mut local = vec![
-            mk_local("9e4e833b-6524-427a-8b6a-780b91cc16b3", "Torrent", "fixed", "/run/media/u/Torrent"),
-            mk_local("97fa1131-18df-4921-bbac-50875a25d2eb", "Dawn7", "fixed", "/run/media/u/Dawn7"),
-            mk_local("01dd6ea39d51c7d0", "OPTANE", "fixed", "/run/media/u/OPTANE"), // lowercase UUID test!
-            mk_local("09bb05e6-976c-4f9c-ada8-ce119da19ba7", "kubuntu_qvo", "fixed", "/run/media/u/kubuntu_qvo"),
+            mk_local("11111111-2222-4333-8444-555555555553", "Torrent", "fixed", "/run/media/u/Torrent"),
+            mk_local("11111111-2222-4333-8444-555555555552", "Storage2", "fixed", "/run/media/u/Storage2"),
+            mk_local("0123456789abcdef", "OPTANE", "fixed", "/run/media/u/OPTANE"), // lowercase UUID test!
+            mk_local("11111111-2222-4333-8444-555555555551", "backup_ssd", "fixed", "/run/media/u/backup_ssd"),
             mk_local("F482-B136", "Ventoy", "usb", "/run/media/u/Ventoy"),
-            mk_local("/", "kubuntu_nvme", "os", "/"),
+            mk_local("/", "system_nvme", "os", "/"),
         ];
         let mut net = vec![
             mk_net("//10.0.0.50/16TB Share", "16TB Share", "FILESERVER"),
@@ -6495,7 +7726,7 @@ mod tests {
 
         let mut names = HashMap::new();
         names.insert("/".into(), "Disk".into());
-        names.insert("01DD6EA39D51C7D0".into(), "Archive Drive".into());
+        names.insert("0123456789ABCDEF".into(), "Archive Drive".into());
         apply_drive_names(&mut local, &mut net, &names);
 
         let local_summary: Vec<String> = local.iter().map(|d| d.name.clone()).collect();
@@ -6503,9 +7734,9 @@ mod tests {
             local_summary,
             vec![
                 "Disk (C:)",
-                "Dawn7 (D:)",
+                "Storage2 (D:)",
                 "Archive Drive (E:)",
-                "kubuntu_qvo (F:)",
+                "backup_ssd (F:)",
                 "Torrent (G:)",
                 "Ventoy (M:)",
             ]
@@ -6607,7 +7838,7 @@ mod tests {
         let doc = dir.join("hello.txt");
         fs::write(&doc, b"hello nfua world").unwrap();
         let zip_out = dir.join("bundle.zip");
-        run_compress_sync(JobKind::CompressZip, &[doc.clone()], &zip_out).unwrap();
+        run_compress_sync(JobKind::CompressZip, std::slice::from_ref(&doc), &zip_out).unwrap();
         assert!(zip_out.is_file());
         let ext_dir = dir.join("extracted");
         run_extract_sync(&zip_out, &ext_dir).unwrap();
@@ -6737,9 +7968,22 @@ mod tests {
 
         let app = Path::new("/tmp/MyTool.AppImage");
         let inst = Path::new("/usr/local/bin/nfua-install");
+        // Untrusted dir (/tmp): even +x AppImage requires installer handoff or confirmation.
         assert_eq!(
             plan_appimage_open(app, true, Some(inst)),
-            AppImageOpenPlan::RunDirectly(app.to_path_buf())
+            AppImageOpenPlan::OpenInInstaller {
+                bin: inst.to_path_buf(),
+                file: app.to_path_buf(),
+            }
+        );
+        assert_eq!(
+            plan_appimage_open(app, true, None),
+            AppImageOpenPlan::PromptRunOnce(app.to_path_buf())
+        );
+        let trusted_app = paths::home_dir().join(".local/bin/MyTool.AppImage");
+        assert_eq!(
+            plan_appimage_open(&trusted_app, true, Some(inst)),
+            AppImageOpenPlan::RunDirectly(trusted_app)
         );
         assert_eq!(
             plan_appimage_open(app, false, Some(inst)),
@@ -6751,6 +7995,11 @@ mod tests {
         assert_eq!(
             plan_appimage_open(app, false, None),
             AppImageOpenPlan::PromptRunOnce(app.to_path_buf())
+        );
+        // parse_picked_folder_output handles --json payloads with newlines
+        assert_eq!(
+            parse_picked_folder_output(r#"{"code":0,"paths":["/tmp/dir\nwith\nnl"]}"#),
+            Some(PathBuf::from("/tmp/dir\nwith\nnl"))
         );
     }
 
@@ -6909,5 +8158,467 @@ mod tests {
         assert_eq!(share_host_display("nas"), "nas");
         assert_eq!(share_host_display(".hidden"), ".hidden");
         assert_eq!(share_host_display(""), "");
+    }
+
+    #[test]
+    fn compress_blocks_option_injection_and_extract_never_clobbers_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-explorer-sec-arc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let dash_name = "--checkpoint-action=exec=touch pwned";
+        let f_dash = src.join(dash_name);
+        let f_normal = src.join("note.txt");
+        fs::write(&f_dash, b"dash-bytes").unwrap();
+        fs::write(&f_normal, b"new-bytes").unwrap();
+
+        let tgz = dir.join("bundle.tar.gz");
+        run_compress_sync(JobKind::CompressTarGz, &[f_dash.clone(), f_normal.clone()], &tgz).unwrap();
+        assert!(!src.join("pwned").exists() && !dir.join("pwned").exists());
+
+        let zip_p = dir.join("bundle.zip");
+        run_compress_sync(JobKind::CompressZip, &[f_dash, f_normal], &zip_p).unwrap();
+
+        // Extract must never clobber existing user files
+        let existing = dst.join("note.txt");
+        fs::write(&existing, b"keep-my-data").unwrap();
+        run_extract_sync(&zip_p, &dst).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-my-data");
+        assert_eq!(fs::read(dst.join(dash_name)).unwrap(), b"dash-bytes");
+
+        let dst_tar = dir.join("dst_tar");
+        fs::create_dir_all(&dst_tar).unwrap();
+        fs::write(dst_tar.join("note.txt"), b"keep-tar-data").unwrap();
+        run_extract_sync(&tgz, &dst_tar).unwrap();
+        assert_eq!(fs::read(dst_tar.join("note.txt")).unwrap(), b"keep-tar-data");
+        assert_eq!(fs::read(dst_tar.join(dash_name)).unwrap(), b"dash-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_smb_cifs_sources_route_to_network_mount_never_invalid_block_device() {
+        for src in [
+            "//192.0.2.10/Torrent",
+            r"\\FILESERVER\Torrent",
+            "smb://server/share",
+            "cifs://10.0.0.50/Media",
+            "sftp://fileserver/srv/data",
+            "nas:/export/backup",
+        ] {
+            assert!(is_network_share_source(src), "expected network source for {src}");
+            let err = mount_local_drive(src).unwrap_err();
+            assert!(
+                !err.contains("Invalid block device"),
+                "network source {src} must never hit Invalid block device (got: {err})"
+            );
+            assert!(
+                err.contains("Network share mount blocked"),
+                "expected network share mount path for {src} (got: {err})"
+            );
+        }
+
+        assert_eq!(
+            network_share_to_smb_uri("//192.0.2.10/Torrent"),
+            Some("smb://192.0.2.10/Torrent/".into())
+        );
+        assert_eq!(
+            network_share_to_smb_uri(r"\\FILESERVER\Torrent"),
+            Some("smb://FILESERVER/Torrent/".into())
+        );
+        assert_eq!(
+            network_share_to_smb_uri("smb://server/share"),
+            Some("smb://server/share/".into())
+        );
+        assert_eq!(
+            network_share_to_smb_uri("//10.0.0.50/16TB Share"),
+            Some("smb://10.0.0.50/16TB%20Share/".into())
+        );
+        assert_eq!(
+            network_share_to_smb_uri("cifs://nas.local/Media"),
+            Some("smb://nas.local/Media/".into())
+        );
+        assert!(!is_network_share_source("/dev/sdb1"));
+        assert!(!is_network_share_source("/mnt/data"));
+
+        let info_out = "display name: Torrent\nuri: smb://192.0.2.10/Torrent/\nlocal path: /run/user/1000/gvfs/smb-share:server=192.0.2.10,share=torrent\n";
+        assert_eq!(
+            parse_gio_info_local_path(info_out),
+            Some(PathBuf::from("/run/user/1000/gvfs/smb-share:server=192.0.2.10,share=torrent"))
+        );
+
+        let offline_err = friendly_network_mount_error("//192.0.2.10/Torrent", "gio: smb://192.0.2.10/Torrent/: Host is down");
+        assert!(offline_err.contains("offline or unreachable"), "got: {offline_err}");
+        assert!(!offline_err.contains("Invalid block device"));
+    }
+
+    #[test]
+    fn test_udisks_block_object_path_and_auth_retry_detection() {
+        assert_eq!(
+            udisks_block_object_path("/dev/sdb1"),
+            Some("/org/freedesktop/UDisks2/block_devices/sdb1".into())
+        );
+        assert_eq!(
+            udisks_block_object_path("/dev/nvme0n1p2"),
+            Some("/org/freedesktop/UDisks2/block_devices/nvme0n1p2".into())
+        );
+        assert_eq!(
+            udisks_block_object_path("/dev/dm-0"),
+            Some("/org/freedesktop/UDisks2/block_devices/dm_2d0".into())
+        );
+        assert_eq!(udisks_block_object_path("//192.0.2.10/Torrent"), None);
+        assert_eq!(udisks_block_object_path("smb://server/share"), None);
+        assert_eq!(udisks_block_object_path("/dev/"), None);
+        assert_eq!(udisks_block_object_path("/dev/../etc/passwd"), None);
+        assert_eq!(udisks_block_object_path(""), None);
+
+        // Local invalid non-network path still reports invalid block device.
+        let bad_err = mount_local_drive("not-a-device").unwrap_err();
+        assert!(bad_err.contains("Invalid block device"), "got: {bad_err}");
+
+        // Auth-retry detection catches polkit errors and /dev/tty textual agent failures.
+        assert!(udisks_needs_interactive_auth(
+            "Error creating textual authentication agent: Error opening current controlling terminal ('/dev/tty')"
+        ));
+        assert!(udisks_needs_interactive_auth(
+            "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain: Not authorized to perform operation"
+        ));
+        assert!(udisks_needs_interactive_auth("Authentication is required to mount /dev/sda1"));
+        assert!(!udisks_needs_interactive_auth(
+            "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.DeviceBusy: Device is busy"
+        ));
+
+        // GVariant mount path parsing from gdbus call output.
+        assert_eq!(
+            parse_gdbus_mount_path("('/run/media/user/Torrent',)\n"),
+            Some(PathBuf::from("/run/media/user/Torrent"))
+        );
+        assert_eq!(
+            parse_gdbus_mount_path("(\"/run/media/user/Bob's Drive\",)"),
+            Some(PathBuf::from("/run/media/user/Bob's Drive"))
+        );
+        assert_eq!(
+            parse_gdbus_mount_path("('/run/media/user/A\\'s\\\\Dir',)"),
+            Some(PathBuf::from("/run/media/user/A's\\Dir"))
+        );
+        assert_eq!(parse_gdbus_mount_path("()"), None);
+
+        assert!(friendly_udisks_dbus_error(
+            "/dev/sdb1",
+            "Error: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedDismissed: dismissed"
+        )
+        .contains("Cancelled"));
+        assert!(friendly_udisks_dbus_error(
+            "/dev/sdb1",
+            "Error: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain: not auth"
+        )
+        .contains("Not allowed"));
+    }
+
+    #[test]
+    fn test_automount_uuid_remember_forget_roundtrip_and_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-explorer-automount-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("nested/automount.json");
+
+        // Initially empty.
+        assert!(load_automount_uuids_from(&cfg_path).is_empty());
+
+        // Remember first UUID.
+        assert!(remember_automount_uuid_at(&cfg_path, "1111-2222").unwrap());
+        assert_eq!(load_automount_uuids_from(&cfg_path), vec!["1111-2222"]);
+
+        // Duplicate (including different case / whitespace) is ignored.
+        assert!(!remember_automount_uuid_at(&cfg_path, "1111-2222").unwrap());
+        assert!(!remember_automount_uuid_at(&cfg_path, "  1111-2222  ").unwrap());
+        assert!(!remember_automount_uuid_at(&cfg_path, "").unwrap());
+        assert_eq!(load_automount_uuids_from(&cfg_path), vec!["1111-2222"]);
+
+        // Remember second UUID (case-insensitive dedup check).
+        assert!(remember_automount_uuid_at(&cfg_path, "abcd-ef01-2345").unwrap());
+        assert!(!remember_automount_uuid_at(&cfg_path, "ABCD-EF01-2345").unwrap());
+        assert_eq!(
+            load_automount_uuids_from(&cfg_path),
+            vec!["1111-2222", "abcd-ef01-2345"]
+        );
+
+        // Verify JSON schema: {"uuids": [...]}
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed,
+            json!({ "uuids": ["1111-2222", "abcd-ef01-2345"] })
+        );
+
+        // Forget first UUID (case-insensitive) and verify remaining entry.
+        assert!(forget_automount_uuid_at(&cfg_path, "1111-2222").unwrap());
+        assert!(!forget_automount_uuid_at(&cfg_path, "1111-2222").unwrap());
+        assert_eq!(load_automount_uuids_from(&cfg_path), vec!["abcd-ef01-2345"]);
+
+        // Forget second UUID with uppercase.
+        assert!(forget_automount_uuid_at(&cfg_path, "ABCD-EF01-2345").unwrap());
+        assert!(load_automount_uuids_from(&cfg_path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sec3_vm4_preexisting_symlink_extract_bomb_fail_closed_and_appimage_guards() {
+        let dir = env::temp_dir().join(format!("nfua-exp-sec3-vm4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        // VM #4 live proof: pre-existing symlink dest/sub -> outside, plus unrelated dest/user_link -> outside
+        let sub_link = dest.join("sub");
+        let keep_link = dest.join("user_link");
+        std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &keep_link).unwrap();
+
+        // Archives are made with the archive core itself (no external tools).
+        let zip_with = |path: &Path, name: &str, data: &[u8]| {
+            use nfua_archive_core::zip::{prepare, EntryMeta, ZipWriter};
+            let mut w = ZipWriter::new(fs::File::create(path).unwrap());
+            let e = prepare(&mut &data[..], 6, None).unwrap();
+            w.add_prepared(name, EntryMeta { mode: 0o644, mtime: 0 }, e).unwrap();
+            w.finish().unwrap();
+        };
+        let evil_zip = dir.join("vm4-proof.zip");
+        zip_with(&evil_zip, "sub/pre-zip-escaped.txt", b"ESCAPED");
+
+        // Never writes through the pre-existing symlink: `sub` already exists, so the extracted
+        // `sub/` is skipped; outside stays untouched and both symlinks stay as they are.
+        let _ = run_extract_sync(&evil_zip, &dest);
+        assert!(
+            !outside.join("pre-zip-escaped.txt").exists(),
+            "VM #4 escape file must NEVER be created!"
+        );
+        assert!(fs::symlink_metadata(&sub_link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&keep_link).unwrap().file_type().is_symlink());
+
+        // Benign zip into dest with unrelated pre-existing symlink succeeds and keeps user_link
+        let ok_zip = dir.join("ok.zip");
+        zip_with(&ok_zip, "hello.txt", b"safe");
+        run_extract_sync(&ok_zip, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("hello.txt")).unwrap(), "safe");
+        assert!(
+            fs::symlink_metadata(&keep_link).unwrap().file_type().is_symlink(),
+            "unrelated pre-existing symlink in dest must NEVER be deleted"
+        );
+
+        // Corrupt zip and corrupt tar.gz must FAIL CLOSED in the extraction preflight
+        let bad_zip = dir.join("corrupt.zip");
+        let bad_tgz = dir.join("corrupt.tar.gz");
+        fs::write(&bad_zip, b"PK\x03\x04corrupt zip bytes").unwrap();
+        fs::write(&bad_tgz, b"\x1f\x8b\x08corrupt tar gz bytes").unwrap();
+        let before: Vec<_> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(run_extract_sync(&bad_zip, &dest).is_err(), "corrupt zip must fail closed");
+        assert!(run_extract_sync(&bad_tgz, &dest).is_err(), "corrupt tar.gz must fail closed");
+        let after: Vec<_> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(before, after, "nothing left behind");
+
+        // A 7z archive with a symlink to /etc/passwd: the link is never created
+        if let Ok(bin7z) = crate::archive_fs::find_7z() {
+            let sym_src = dir.join("sym7z_src");
+            fs::create_dir_all(&sym_src).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", sym_src.join("leak")).unwrap();
+            let sym_7z = dir.join("sym.7z");
+            let s7 = Command::new(bin7z)
+                .args(["a", "-bd", "-snl", "-spd", "--"])
+                .arg(&sym_7z)
+                .arg("leak")
+                .current_dir(&sym_src)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            if s7.success() {
+                let d7 = dir.join("d7");
+                fs::create_dir_all(&d7).unwrap();
+                let _ = run_extract_sync(&sym_7z, &d7);
+                assert!(fs::symlink_metadata(d7.join("leak")).is_err(), "7z symlink must never be created");
+            }
+        }
+
+        // AppImage in removable/untrusted locations must NEVER RunDirectly even with +x
+        let downloads_app = paths::home_dir().join("Downloads/Tool.AppImage");
+        for untrusted in [
+            Path::new("/media/usb/Tool.AppImage"),
+            Path::new("/run/media/user/USB/Tool.AppImage"),
+            Path::new("/mnt/ntfs/Tool.AppImage"),
+            Path::new("/tmp/Tool.AppImage"),
+            downloads_app.as_path(),
+        ] {
+            assert!(
+                !matches!(plan_appimage_open(untrusted, true, None), AppImageOpenPlan::RunDirectly(_)),
+                "untrusted +x AppImage must require confirmation: {}",
+                untrusted.display()
+            );
+        }
+
+        // Untrusted .desktop target preview and non-English body text
+        let dfile = dir.join("Evil.desktop");
+        fs::write(
+            &dfile,
+            "[Desktop Entry]\nType=Application\nName=Invoice.pdf\nExec=/bin/sh -c 'id'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_desktop_target_preview(&dfile),
+            (false, "/bin/sh -c 'id'".to_string())
+        );
+        let uk_body = format_untrusted_desktop_body("/bin/sh -c 'id'", false, "uk");
+        assert!(uk_body.contains("Exec: /bin/sh -c 'id'"));
+        assert!(!uk_body.contains("AppImage"), "uk body must not reuse AppImage text: {uk_body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wait_job(job: &FileJobHandle) {
+        let t0 = Instant::now();
+        while job.active.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!job.active.load(Ordering::SeqCst), "job did not finish");
+    }
+
+    #[test]
+    fn move_job_copies_only_across_devices_and_never_on_other_errors() {
+        use crate::fs_robust::faults::{self, Fault};
+        // Real cross-device move: /dev/shm and /tmp are separate tmpfs mounts (EXDEV).
+        let src_root = PathBuf::from(format!("/dev/shm/nfua-explorer-exdev-{}", std::process::id()));
+        let dst_root = PathBuf::from(format!("/tmp/nfua-explorer-exdev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&dst_root);
+        fs::create_dir_all(src_root.join("Album/disc 2")).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+        fs::write(src_root.join("Album/01.flac"), vec![1u8; 4096]).unwrap();
+        fs::write(src_root.join("Album/disc 2/02.flac"), vec![2u8; 4096]).unwrap();
+        assert_ne!(
+            fs::metadata(&src_root).unwrap().dev(),
+            fs::metadata(&dst_root).unwrap().dev(),
+            "test needs two file systems"
+        );
+        let job = start_file_job(JobKind::Move, vec![src_root.join("Album")], dst_root.clone());
+        wait_job(&job);
+        assert!(job.errors.lock().unwrap().is_empty(), "{:?}", job.errors.lock().unwrap());
+        assert_eq!(fs::read(dst_root.join("Album/disc 2/02.flac")).unwrap(), vec![2u8; 4096]);
+        assert!(fs::symlink_metadata(src_root.join("Album")).is_err(), "original removed after the copy");
+        assert_eq!(job.moved_pairs.lock().unwrap().len(), 1);
+
+        // Same drive, but the server refuses the rename (busy / permission): report it, and do
+        // NOT copy the whole folder next to itself.
+        fs::create_dir_all(dst_root.join("dest")).unwrap();
+        let busy = dst_root.join("nfua_busy_move_src");
+        fs::create_dir_all(&busy).unwrap();
+        fs::write(busy.join("f.bin"), b"x").unwrap();
+        faults::add(Fault {
+            op: crate::fs_robust::Op::Rename,
+            name: "nfua_busy_move_src".into(),
+            errno: Some(libc::EBUSY),
+            times: 1,
+            before: None,
+        });
+        let job = start_file_job(JobKind::Move, vec![busy.clone()], dst_root.join("dest"));
+        wait_job(&job);
+        faults::clear("nfua_busy_move_src");
+        let errs = job.errors.lock().unwrap().clone();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(crate::panels_ui::is_busy_error(&errs[0]), "Busy Unlocker can offer a retry: {errs:?}");
+        assert!(busy.join("f.bin").is_file());
+        assert!(!dst_root.join("dest/nfua_busy_move_src").exists(), "no copy was made");
+
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&dst_root);
+    }
+
+    #[test]
+    fn delete_job_counts_every_file_and_reports_busy_entries() {
+        use crate::fs_robust::faults::{self, Fault};
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-deljob-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in 0..4 {
+            fs::create_dir_all(dir.join(format!("tree/d{d}/inner"))).unwrap();
+            for f in 0..5 {
+                fs::write(dir.join(format!("tree/d{d}/inner/f{f}.txt")), b"abc").unwrap();
+            }
+        }
+        fs::create_dir_all(dir.join("empty_dir")).unwrap();
+        let job = start_file_job(JobKind::Delete, vec![dir.join("tree"), dir.join("empty_dir")], PathBuf::new());
+        wait_job(&job);
+        assert!(job.errors.lock().unwrap().is_empty());
+        assert_eq!(job.done_files.load(Ordering::Relaxed), 20);
+        assert!((job.progress_frac() - 1.0).abs() < f64::EPSILON);
+        assert!(!dir.join("tree").exists() && !dir.join("empty_dir").exists());
+
+        // A file the share keeps open: the error says "busy" (Busy Unlocker) and names it.
+        fs::create_dir_all(dir.join("held")).unwrap();
+        fs::write(dir.join("held/nfua_held_open.mkv"), b"x").unwrap();
+        faults::add(Fault {
+            op: crate::fs_robust::Op::Unlink,
+            name: "nfua_held_open.mkv".into(),
+            errno: Some(libc::EBUSY),
+            times: u32::MAX,
+            before: None,
+        });
+        let job = start_file_job(JobKind::Delete, vec![dir.join("held")], PathBuf::new());
+        wait_job(&job);
+        faults::clear("nfua_held_open.mkv");
+        let errs = job.errors.lock().unwrap().clone();
+        assert!(errs.len() == 1 && crate::panels_ui::is_busy_error(&errs[0]), "{errs:?}");
+        assert!(errs[0].contains("nfua_held_open.mkv"), "{errs:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_policy_skips_the_trash_where_there_is_none() {
+        // tmpfs (/dev/shm) has no Recycle Bin: permanent delete with the confirmation dialog,
+        // never a copy into the home trash.
+        let p = PathBuf::from(format!("/dev/shm/nfua-explorer-policy-{}", std::process::id()));
+        fs::write(&p, b"x").unwrap();
+        assert!(!trash_supported(&p));
+        assert!(should_immediate_delete(&p, &HashMap::new()));
+        let err = move_to_trash(&p).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(p.is_file(), "nothing moved or copied");
+        let _ = fs::remove_file(&p);
+        // GVFS share folders are network shares whatever the mount table says.
+        assert!(is_network_path_strict(Path::new("/run/user/1000/gvfs/smb-share:server=s,share=x/a.txt")));
+    }
+
+    #[test]
+    fn batch_rename_accepts_case_only_changes() {
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-caseb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("IMG_1.JPG");
+        fs::write(&a, b"1").unwrap();
+        let low = dir.join("img_1.jpg");
+        // Stand-in for a case-insensitive lookup of "img_1.jpg".
+        fs::hard_link(&a, &low).unwrap();
+        // Pre-check must not refuse the alias; the staged rename then sees a stale alias here
+        // (both links stay) and rolls back instead of leaving a temp name behind.
+        let res = safe_batch_rename_pairs(&[(a.clone(), low.clone())]);
+        assert!(res.is_err());
+        assert!(a.is_file());
+        let left: Vec<String> =
+            fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!left.iter().any(|n| n.starts_with(".nfua-brename-")), "{left:?}");
+        // Real (non-alias) conflicts are still refused up front.
+        let other = dir.join("other.jpg");
+        fs::write(&other, b"o").unwrap();
+        let err = safe_batch_rename_pairs(&[(a.clone(), other.clone())]).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

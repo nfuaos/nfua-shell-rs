@@ -11,6 +11,7 @@
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
@@ -209,7 +210,7 @@ impl NoteWindow {
             .map_err(|e| format!("{e}"))?;
 
         x11_util::set_frameless(conn, win, atoms);
-        x11_util::set_window_title(conn, win, atoms, DISPLAY_NAME);
+        x11_util::set_window_title(conn, win, atoms, i18n::tr(DISPLAY_NAME));
         x11_util::set_wm_class(conn, win, store::APP, store::APP);
         nfua_common_rs::window_icon::set_window_icon(conn, win, store::APP);
         x11_util::set_wm_protocols(conn, win, atoms);
@@ -413,12 +414,8 @@ impl NoteWindow {
         // Full writing canvas background
         self.surf.fill_rect(0, 0, w, h, pal.body);
 
-        // Crisp 4 lpx vivid note-colour top accent stripe (with subtle top sheen in dark mode)
+        // Crisp 4 lpx vivid note-colour top accent stripe
         self.surf.fill_rect(0, 0, w, ah, pal.strip);
-        if !light && ah >= 2 {
-            let sheen = mix_rgb(pal.strip, (255, 255, 255), 0.22);
-            self.surf.fill_rect(0, 0, w, bdr, sheen);
-        }
 
         // Minimal elevated header strip + bottom hairline divider
         let (sx, sy, sw, sh) = self.strip_rect();
@@ -556,7 +553,7 @@ impl NoteWindow {
                     tx,
                     py,
                     tx + tw,
-                    "Take a note…",
+                    i18n::tr("Take a note…"),
                     font_px,
                     self.scale,
                     FontRole::UiRegular,
@@ -731,7 +728,7 @@ impl NoteWindow {
             };
             let ix = rx + (rw - fmt_icon_sz) / 2;
             let iy = ry + (rh - fmt_icon_sz) / 2;
-            draw_format_icon(&mut self.surf, text, key, ix, iy, fmt_icon_sz, self.scale, fg);
+            draw_format_icon(&mut self.surf, text, key, (ix, iy), fmt_icon_sz, self.scale, fg);
         }
 
         // Subtle 3-dot resize corner grip in bottom-right
@@ -809,7 +806,7 @@ impl NoteWindow {
         if d.text != self.note.text || d.html != self.note.html {
             d.modified = store::now_unix();
         }
-        match store::save_note(&d, bypass_gate) {
+        match store::save_note(&mut d, bypass_gate) {
             Ok(()) => {
                 self.note = d;
                 self.dirty = false;
@@ -887,12 +884,12 @@ impl NoteWindow {
         clip.html = if rich { Some(self.doc.to_html()) } else { None };
         x11_util::claim_clipboard(conn, self.win, atoms);
         self.hint_text = Some(
-            if rich {
+            i18n::tr(if rich {
                 "Copied with formatting"
             } else {
                 "Copied"
-            }
-            .to_string(),
+            })
+            .to_owned(),
         );
         self.hint_until = Some(Instant::now() + Duration::from_millis(HINT_MS));
         true
@@ -1220,8 +1217,9 @@ impl NoteWindow {
                         return (true, act);
                     }
                     StripBtn::Close => {
-                        self.pressed_strip = None;
-                        return (true, NoteAction::CloseSelf);
+                        // Arm on mousedown; close only fires on mouseup inside the Close button.
+                        self.pressed_strip = Some(StripBtn::Close);
+                        return (true, NoteAction::None);
                     }
                 }
             }
@@ -1364,13 +1362,22 @@ impl NoteWindow {
         }
         self.drag = DragMode::None;
         // The press point keeps the grab offset exact: the WM catches up the threshold travel.
-        x11_util::start_wm_moveresize(conn, root, self.win, atoms, start_rx, start_ry, dir, 1);
+        x11_util::start_wm_moveresize(conn, root, self.win, atoms, (start_rx, start_ry), dir, 1);
         true
     }
 
-    pub fn on_button_release(&mut self) {
+    pub fn clear_pressed_strip(&mut self) -> bool {
+        self.pressed_strip.take().is_some()
+    }
+
+    pub fn on_button_release(&mut self, px: i32, py: i32, button: u8) -> (bool, NoteAction) {
+        let had_drag = !matches!(self.drag, DragMode::None);
         self.drag = DragMode::None;
-        self.pressed_strip = None;
+        let armed = self.pressed_strip.take();
+        if finish_strip_close_release(armed, button, self.strip_btn_rect(StripBtn::Close), px, py) {
+            return (true, NoteAction::CloseSelf);
+        }
+        (had_drag || armed.is_some(), NoteAction::None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1450,8 +1457,7 @@ impl NoteWindow {
                 }
                 0x63 => {
                     // Ctrl+C: Copy selection
-                    if self.copy_selection(conn, atoms, clip) {
-                    }
+                    let _ = self.copy_selection(conn, atoms, clip);
                     return (false, NoteAction::None);
                 }
                 0x78 => {
@@ -1661,49 +1667,49 @@ impl NoteWindow {
         let can_paste = x11_util::clipboard_has_owner(conn, self.win, atoms, clip);
 
         let mut items = vec![
-            MenuItem::action("copy_note", "Copy note")
+            MenuItem::action("copy_note", i18n::tr("Copy note"))
                 .with_shortcut("Ctrl+Shift+C")
                 .with_enabled(has_text),
-            MenuItem::action("copy_note_rich", "Copy note with formatting")
+            MenuItem::action("copy_note_rich", i18n::tr("Copy note with formatting"))
                 .with_enabled(has_text),
-            MenuItem::action("duplicate_note", "Duplicate note"),
+            MenuItem::action("duplicate_note", i18n::tr("Duplicate note")),
         ];
 
         if include_text_items {
             items.push(MenuItem::Separator);
             items.push(
-                MenuItem::action("cut", "Cut")
+                MenuItem::action("cut", i18n::tr("Cut"))
                     .with_shortcut("Ctrl+X")
                     .with_enabled(has_sel),
             );
             items.push(
-                MenuItem::action("copy", "Copy")
+                MenuItem::action("copy", i18n::tr("Copy"))
                     .with_shortcut("Ctrl+C")
                     .with_enabled(has_sel),
             );
             items.push(
-                MenuItem::action("paste", "Paste")
+                MenuItem::action("paste", i18n::tr("Paste"))
                     .with_shortcut("Ctrl+V")
                     .with_enabled(can_paste),
             );
             items.push(
-                MenuItem::action("paste_plain", "Paste as plain text")
+                MenuItem::action("paste_plain", i18n::tr("Paste as plain text"))
                     .with_shortcut("Ctrl+Shift+V")
                     .with_enabled(can_paste),
             );
             items.push(
-                MenuItem::action("select_all", "Select all")
+                MenuItem::action("select_all", i18n::tr("Select all"))
                     .with_shortcut("Ctrl+A")
                     .with_enabled(has_text),
             );
             items.push(MenuItem::Separator);
             items.push(
-                MenuItem::action("undo", "Undo")
+                MenuItem::action("undo", i18n::tr("Undo"))
                     .with_shortcut("Ctrl+Z")
                     .with_enabled(self.doc.can_undo()),
             );
             items.push(
-                MenuItem::action("redo", "Redo")
+                MenuItem::action("redo", i18n::tr("Redo"))
                     .with_shortcut("Ctrl+Y")
                     .with_enabled(self.doc.can_redo()),
             );
@@ -1722,19 +1728,19 @@ impl NoteWindow {
                 )
             })
             .collect();
-        items.push(MenuItem::submenu("Colour", col_sub));
-        items.push(MenuItem::action("on_top", "Keep on top").with_mark(if self.note.on_top {
+        items.push(MenuItem::submenu(i18n::tr("Colour"), col_sub));
+        items.push(MenuItem::action("on_top", i18n::tr("Keep on top")).with_mark(if self.note.on_top {
             MenuMark::Check
         } else {
             MenuMark::None
         }));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("new_note", "New note").with_shortcut("Ctrl+N"));
-        items.push(MenuItem::action("notes_list", "Notes list").with_shortcut("Ctrl+H"));
-        items.push(MenuItem::action("about", "About Sticky Notes").with_shortcut("F1"));
+        items.push(MenuItem::action("new_note", i18n::tr("New note")).with_shortcut("Ctrl+N"));
+        items.push(MenuItem::action("notes_list", i18n::tr("Notes list")).with_shortcut("Ctrl+H"));
+        items.push(MenuItem::action("about", i18n::tr("About Sticky Notes")).with_shortcut("F1"));
         items.push(MenuItem::Separator);
         items.push(
-            MenuItem::action("delete", "Delete note")
+            MenuItem::action("delete", i18n::tr("Delete note"))
                 .with_shortcut("Ctrl+D")
                 .with_danger(),
         );
@@ -1777,8 +1783,7 @@ impl NoteWindow {
                 NoteAction::None
             }
             "copy" => {
-                if self.copy_selection(conn, atoms, clip) {
-                }
+                let _ = self.copy_selection(conn, atoms, clip);
                 NoteAction::None
             }
             "paste" => {
@@ -1903,4 +1908,38 @@ impl NoteWindow {
 
 fn scale_clamp(s: f32) -> f32 {
     s.clamp(0.5, 4.0)
+}
+
+fn finish_strip_close_release(
+    armed: Option<StripBtn>,
+    button: u8,
+    close_rect: (i32, i32, i32, i32),
+    px: i32,
+    py: i32,
+) -> bool {
+    button == 1
+        && armed == Some(StripBtn::Close)
+        && px >= close_rect.0
+        && px < close_rect.0 + close_rect.2
+        && py >= close_rect.1
+        && py < close_rect.1 + close_rect.3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_close_fires_only_on_matching_mouseup() {
+        let r = (240, 8, 28, 28);
+        assert!(finish_strip_close_release(Some(StripBtn::Close), 1, r, 250, 18));
+        // Released outside Close rect -> cancelled
+        assert!(!finish_strip_close_release(Some(StripBtn::Close), 1, r, 100, 18));
+        // Released on Close without arming -> ignored
+        assert!(!finish_strip_close_release(None, 1, r, 250, 18));
+        // Different strip button armed -> ignored
+        assert!(!finish_strip_close_release(Some(StripBtn::Pin), 1, r, 250, 18));
+        // Non-left button release -> ignored
+        assert!(!finish_strip_close_release(Some(StripBtn::Close), 3, r, 250, 18));
+    }
 }

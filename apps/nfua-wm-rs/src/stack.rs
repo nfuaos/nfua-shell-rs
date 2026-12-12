@@ -13,6 +13,9 @@ pub enum Layer {
     Dock,
     Fullscreen,
     Popup,
+    /// Trusted authentication and security surfaces (the polkit password prompt): over
+    /// everything the WM stacks, a fullscreen window included, so a prompt is never hidden.
+    Secure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,17 @@ pub struct Item {
     pub win: Window,
     pub layer: Layer,
     pub parent: Option<Window>,
+}
+
+/// Layer of a managed popup (notification, tooltip, splash): above everything, except that a
+/// foreign one (not of the game, not of the window in use) never covers a fullscreen game; it
+/// gives way to `Above`, below `Fullscreen`, so the game keeps direct scan-out.
+pub fn popup_layer(layer: Layer, yields_to_fullscreen: bool) -> Layer {
+    if layer == Layer::Popup && yields_to_fullscreen {
+        Layer::Above
+    } else {
+        layer
+    }
 }
 
 /// Final bottom-to-top order for `items` (given in raise order, oldest first).
@@ -104,6 +118,38 @@ mod tests {
             it(7, Layer::Below, None),
         ]);
         assert_eq!(o, [4, 7, 3, 6, 5, 1, 2]);
+    }
+
+    #[test]
+    fn secure_surfaces_cover_fullscreen_docks_and_popups_whatever_the_raise_order() {
+        // The fullscreen window and the dock were raised after the prompt (focus and restack
+        // events after it mapped): the prompt stays on top all the same.
+        let o = order(&[
+            it(9, Layer::Secure, None),
+            it(1, Layer::Normal, None),
+            it(2, Layer::Fullscreen, None),
+            it(3, Layer::Dock, None),
+            it(4, Layer::Popup, None),
+            it(5, Layer::Above, None),
+        ]);
+        assert_eq!(o, [1, 5, 3, 2, 4, 9]);
+        assert_eq!(o.last(), Some(&9));
+        // A dialog of the fullscreen window never climbs over the prompt either.
+        let o = order(&[it(9, Layer::Secure, None), it(2, Layer::Fullscreen, None), it(7, Layer::Normal, Some(2))]);
+        assert_eq!(o, [2, 7, 9]);
+        // Nor does one the prompt itself would be transient for.
+        let o = order(&[it(2, Layer::Fullscreen, None), it(9, Layer::Secure, Some(2))]);
+        assert_eq!(o, [2, 9]);
+        assert!(Layer::Secure > Layer::Popup && Layer::Popup > Layer::Fullscreen && Layer::Fullscreen > Layer::Dock);
+    }
+
+    #[test]
+    fn restacking_the_fullscreen_window_moves_nothing_over_the_prompt() {
+        let before = order(&[it(2, Layer::Fullscreen, None), it(3, Layer::Dock, None), it(9, Layer::Secure, None)]);
+        // The fullscreen window is raised again (focus came back to it, a click, a restack).
+        let after = order(&[it(3, Layer::Dock, None), it(9, Layer::Secure, None), it(2, Layer::Fullscreen, None)]);
+        assert_eq!(before, after);
+        assert!(changed_span(&before, &after).is_empty(), "no restack at all");
     }
 
     #[test]

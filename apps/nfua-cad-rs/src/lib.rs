@@ -3,11 +3,12 @@
 //! `R25` hidden-game detection, and 200% HiDPI pixel-perfect parity with `nfua-cad`.
 
 mod actions;
-mod hang;
+pub mod hang;
 mod model;
 mod procs;
 mod render;
-mod x11_cad;
+mod switch_probe;
+pub mod x11_cad;
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -24,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
-use nfua_common_rs::lockwatch::{self, LockCheckOptions};
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::protected::Protection;
 use nfua_common_rs::shm_surface::{
@@ -41,19 +43,21 @@ use x11rb::connection::Connection;
 use x11rb::protocol::res;
 use x11rb::protocol::xinput;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, StackMode, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::hang::{Candidate, PingTracker, Row, RowKey};
-use crate::model::{ConfirmState, Model, POWER_ROWS, XK_ESCAPE};
+use crate::model::{ConfirmKind, ConfirmState, Model, POWER_ROWS, XK_ESCAPE};
 use crate::render::{look, render_banner, render_page, CadLook, TileBlitter};
-use crate::x11_cad::{Atoms, CadGrabGuard};
+use crate::x11_cad::{Atoms, CadGrabGuard, CoverOwner, XSettingsWatch};
 
 const APP: &str = "nfua-cad";
 const ID: &str = "cad";
+/// Longest time the keyboard stays with CAD after the page closed, waiting for held keys.
+const RELEASE_DRAIN_MAX: Duration = Duration::from_secs(1);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Write end of the event loop's wake pipe (-1 = none). The handler pokes it so a SIGTERM that
@@ -64,7 +68,7 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
     if fd >= 0 {
-        let b = [b's'];
+        let b = *b"s";
         // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking.
         unsafe {
             let _ = libc::write(fd, b.as_ptr().cast(), 1);
@@ -177,29 +181,32 @@ fn read_command_overrides() -> Option<Map<String, Value>> {
 
 fn in_test_mode() -> bool {
     env::var("NFUA_CAD_TEST").as_deref() == Ok("1")
-        || env::var("NFUA_COMMON_RESTART_TEST")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
+}
+
+fn in_restart_test() -> bool {
+    env::var("NFUA_COMMON_RESTART_TEST")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+}
+
+fn is_session_locked_with(cad_test: bool, cad_locked_env: Option<&str>) -> bool {
+    if cad_test || paths::in_test() {
+        if let Some(ov) = cad_locked_env {
+            let low = ov.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "1" | "true") {
+                return true;
+            }
+            if matches!(low.as_str(), "0" | "false") {
+                return false;
+            }
+        }
+    }
+    lockwatch::is_session_locked_fast()
 }
 
 fn is_session_locked() -> bool {
-    if let Ok(ov) = env::var("NFUA_CAD_LOCKED") {
-        let low = ov.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "1" | "true") {
-            return true;
-        }
-        if matches!(low.as_str(), "0" | "false") {
-            return false;
-        }
-    }
-    let opts = LockCheckOptions {
-        fail_closed: false, // emergency Ctrl+Alt+Del stays reachable unless lock marker / logind confirms locked
-        override_var: "NFUA_LOCK_STATE",
-        allow_test_override: None,
-        marker_dir_override: None,
-        query_logind: !in_test_mode() && !paths::in_test(),
-    };
-    lockwatch::session_lock_state(&opts).is_locked()
+    let ov = env::var("NFUA_CAD_LOCKED").ok();
+    is_session_locked_with(in_test_mode(), ov.as_deref())
 }
 
 fn monotonic_ms() -> f64 {
@@ -248,7 +255,7 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
     let bgra = surface.pixels();
     let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -264,33 +271,43 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 enum WorkerMsg {
-    EndTaskDone {
+    EndTask {
         gen: u64,
         key: RowKey,
         result: &'static str, // "closed" | "ended" | "still running" | "refused"
     },
-    ForceKillDone {
+    ForceKill {
         gen: u64,
         key: RowKey,
         refused: bool,
     },
-    KillGameDone {
+    KillGame {
         gen: u64,
         key: RowKey,
         refused: bool,
     },
-    SignoutDone {
+    Signout {
         gen: u64,
         code: Option<i32>,
     },
-    PowerDialogDone {
+    PowerDialog {
         code: Option<i32>,
     },
-    TroubleshootDone {
+    Troubleshoot {
         gen: u64,
         act: String,
         code: Option<i32>,
         detail: String,
+    },
+    /// A command that left the page (Lock, Switch user, Change a password, Task Manager,
+    /// Shut down, Restart) ended: `None` = still running at its deadline (fine).
+    Launch {
+        act: String,
+        code: Option<i32>,
+    },
+    /// Answer of the "Switch user" capability probe.
+    SwitchProbe {
+        available: bool,
     },
 }
 
@@ -342,14 +359,106 @@ impl Drop for WakePipe {
 /// row actions' "Dry-run mode: …" text instead of reading like a failure.
 fn not_started_text(prefix: &str, detail: &str) -> String {
     if detail == "dry-run" {
-        "Dry-run mode: nothing was started.".to_string()
+        i18n::tr("Dry-run mode: nothing was started.").to_string()
     } else {
-        format!("{prefix}: {detail}")
+        format!("{}: {detail}", i18n::tr_dyn(prefix))
+    }
+}
+
+/// Page label of an action that leaves the page.
+fn action_label(act: &str) -> &'static str {
+    match act {
+        "lock" => "Lock",
+        "switch" => "Switch user",
+        "password" => "Change a password",
+        "taskmgr" => "Task Manager",
+        "signout" => "Sign out",
+        "power:shutdown" => "Shut down",
+        "power:restart" => "Restart",
+        _ => "",
+    }
+}
+
+/// Status line for a leaving action that did not start (missing command, refusal, spawn error).
+fn launch_not_started_text(act: &str, detail: &str) -> String {
+    if detail == "dry-run" {
+        return i18n::tr("Dry-run mode: nothing was started.").to_string();
+    }
+    let what = action_label(act);
+    if what.is_empty() {
+        return not_started_text("Could not start", detail);
+    }
+    format!("{}: {} ({detail})", i18n::tr(what), i18n::tr("Could not start"))
+}
+
+/// Status line for a leaving action whose command ended with a failure code.
+fn launch_failed_text(act: &str, code: i32) -> String {
+    let what = action_label(act);
+    let what = if what.is_empty() { act } else { i18n::tr(what) };
+    format!("{what}: {} (exit {code})", i18n::tr("Failed"))
+}
+
+/// How long a leaving action is watched for a failing exit before the page lets it go.
+/// `nfua-lockscreen --switch-user` may wait for the lock (5 s) and the greeter (5 s).
+fn launch_watch_secs(act: &str) -> f64 {
+    if act == "switch" {
+        12.0
+    } else {
+        4.0
+    }
+}
+
+/// UI scale: `NFUA_CAD_SCALE` (tests / manual pin), else the shared resolver.
+fn resolve_scale(conn: &RustConnection, screen_num: usize) -> f32 {
+    env::var("NFUA_CAD_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|&v| v > 0.0 && v <= 4.0)
+        .unwrap_or_else(|| detect_scale_strict(Some(conn), screen_num))
+}
+
+/// Everything the page is sized from: scale, screen size and the monitor it is centred on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayGeom {
+    scale: f32,
+    w: i32,
+    h: i32,
+    mon: (i32, i32, i32, i32),
+}
+
+impl DisplayGeom {
+    /// A real change (scale compared with a little tolerance, sizes exactly).
+    fn differs(&self, other: &DisplayGeom) -> bool {
+        (self.scale - other.scale).abs() > 0.001
+            || (self.w, self.h, self.mon) != (other.w, other.h, other.mon)
+    }
+
+    /// Size `m` for this display (layout and pixel sizes follow on the next paint).
+    fn apply(&self, m: &mut Model) {
+        m.s = self.scale;
+        m.w = self.w;
+        m.h = self.h;
+        m.mon = self.mon;
+    }
+}
+
+fn format_automation_refused() -> String {
+    if i18n::current_locale() == "en" {
+        format!(
+            "Refused in {}: no process was signalled.",
+            procs::automation_label()
+        )
+    } else {
+        format!(
+            "{}: {}",
+            i18n::tr("an automation session"),
+            i18n::tr("Dry-run mode: no process was signalled.")
+        )
     }
 }
 
 fn notify_wake(wfd: libc::c_int) {
-    let b = [b'w'];
+    let b = *b"w";
     unsafe {
         let _ = libc::write(wfd, b.as_ptr().cast(), 1);
     }
@@ -451,6 +560,9 @@ struct DaemonCtx<'a> {
     last_lock_check: Instant,
     pointer: Option<(i32, i32)>,
     grab_guard: Option<CadGrabGuard<'a>>,
+    /// After the page closed with keys still down: CAD's core keyboard grab, kept on the root
+    /// window until they come up (or the deadline passes), so no release reaches another window.
+    release_drain: Option<(CadGrabGuard<'a>, Instant)>,
     keylog: Vec<Value>,
     stats: Stats,
     tx: mpsc::Sender<WorkerMsg>,
@@ -461,8 +573,22 @@ struct DaemonCtx<'a> {
     theme_override: Option<String>,
     dry_run: bool,
     last_grab_retry: Instant,
+    last_grab_upgrade: Instant,
     ignore_release_until: Option<Instant>,
     pending_power_dialog: Option<Instant>,
+    lock_watch: Option<&'a lockwatch::LockWatchListener>,
+    prev_focus: Option<(Window, InputFocus)>,
+    /// Scale the cached cursors were made for.
+    cursor_scale: f32,
+    /// RandR / root resize seen: re-read screen size and monitor before the next paint.
+    display_dirty: bool,
+    /// XSETTINGS / `RESOURCE_MANAGER` / `scale.json` changed: re-resolve the scale.
+    scale_dirty: bool,
+    xsettings: Option<XSettingsWatch>,
+    /// A "Switch user" probe is running.
+    switch_probe_busy: bool,
+    /// Leaving actions still watched for a failing exit (a standalone page waits for them).
+    launches_pending: u32,
 }
 
 impl<'a> DaemonCtx<'a> {
@@ -516,18 +642,145 @@ impl<'a> DaemonCtx<'a> {
         [self.win, self.banner_win]
     }
 
+    /// Verified lock state only (see [`x11_cad::screen_locked`]). A fullscreen game, overlay or
+    /// frozen screensaver never counts; only the real locker's own covering window does, and the
+    /// X scan for it runs only when the lock watch has not already answered.
+    fn is_locked(&self) -> bool {
+        let session_locked = is_session_locked();
+        let hint = self
+            .lock_watch
+            .is_some_and(lockwatch::LockWatchListener::is_locked_hint);
+        let covers: Vec<CoverOwner> = if session_locked || hint || !self.xres_ok {
+            Vec::new()
+        } else {
+            x11_cad::covering_overrides(
+                self.conn,
+                self.root,
+                &self.atoms,
+                &self.own_windows(),
+                self.model.mon,
+                (0, 0, self.scr_w, self.scr_h),
+            )
+            .into_iter()
+            .map(|w| x11_cad::cover_owner(self.conn, self.xres_ok, w))
+            .collect()
+        };
+        x11_cad::screen_locked(session_locked, hint, &covers)
+    }
+
+    fn display_now(&self, geometry_too: bool) -> DisplayGeom {
+        let scale = resolve_scale(self.conn, self.screen_num);
+        if !geometry_too {
+            return DisplayGeom {
+                scale,
+                w: self.scr_w,
+                h: self.scr_h,
+                mon: self.model.mon,
+            };
+        }
+        let (w, h) = x11_cad::root_size(self.conn, self.root).unwrap_or((self.scr_w, self.scr_h));
+        let mon = x11_cad::primary_monitor(self.conn, self.screen_num);
+        DisplayGeom { scale, w, h, mon }
+    }
+
+    /// Re-resolve the scale (and, after a display change, the screen size and monitor) and
+    /// resize everything sized from them. Returns true when something changed.
+    fn refresh_display(&mut self, geometry_too: bool) -> bool {
+        if let Some(ref mut xs) = self.xsettings {
+            xs.track(self.conn);
+        }
+        let old = DisplayGeom {
+            scale: self.scale,
+            w: self.scr_w,
+            h: self.scr_h,
+            mon: self.model.mon,
+        };
+        let new = self.display_now(geometry_too);
+        self.display_dirty &= !geometry_too;
+        self.scale_dirty = false;
+        if !new.differs(&old) {
+            return false;
+        }
+        self.scale = new.scale;
+        self.scr_w = new.w;
+        self.scr_h = new.h;
+        new.apply(&mut self.model);
+        if self.shown {
+            let _ = self.conn.configure_window(
+                self.win,
+                &ConfigureWindowAux::new()
+                    .x(0)
+                    .y(0)
+                    .width(self.scr_w.max(1) as u32)
+                    .height(self.scr_h.max(1) as u32),
+            );
+            if !self.model.checking {
+                self.rebuild_rows();
+            }
+            let fv = self.model.focus_visible;
+            if self.model.find(&self.model.focus).is_none() {
+                self.model.focus_to("lock", fv);
+            }
+        }
+        true
+    }
+
+    /// Apply pending scale / display changes now when the page is up (else at the next show).
+    fn refresh_display_if_due(&mut self) {
+        if !(self.shown || self.picking) || !(self.scale_dirty || self.display_dirty) {
+            return;
+        }
+        if self.refresh_display(self.display_dirty) {
+            if self.picking {
+                self.repaint_banner();
+            } else {
+                self.repaint_page_opts(false, true);
+            }
+        }
+    }
+
+    /// Ask (off this thread) whether "Switch user" can work; the tile follows the answer.
+    fn start_switch_probe(&mut self) {
+        if self.switch_probe_busy {
+            return;
+        }
+        let argv = || {
+            actions::table(read_command_overrides().as_ref())
+                .remove("switch")
+                .unwrap_or_default()
+        };
+        let tx = self.tx.clone();
+        let wfd = self.wfd;
+        self.switch_probe_busy = switch_probe::spawn(argv, move |available| {
+            let _ = tx.send(WorkerMsg::SwitchProbe { available });
+            notify_wake(wfd);
+        });
+    }
+
     fn active_history_vec(&self) -> Vec<Window> {
         self.active_history.iter().copied().collect()
     }
 
     fn banner_rect(&self) -> (i32, i32, i32, i32) {
         let (mx, my, mw, _mh) = self.model.mon;
-        let w = self.model.px(900).min(mw);
+        let w = if i18n::current_locale() == "en" {
+            self.model.px(900).min(mw)
+        } else {
+            self.model.px(1080).min(mw)
+        };
         let h = self.model.px(64);
         (mx + (mw - w) / 2, my + self.model.px(24), w, h)
     }
 
     fn crosshair_cursor(&mut self) -> u32 {
+        // Cursors are drawn for one scale; after a scale change make new ones (the server keeps
+        // a freed cursor alive while a grab still uses it).
+        if (self.cursor_scale - self.scale).abs() > 0.001 {
+            if let Some(mut cm) = self.cursors.take() {
+                cm.release(self.conn);
+            }
+            self.cursor_scale = self.scale;
+        }
         let mgr = self
             .cursors
             .get_or_insert_with(|| CursorManager::new(self.conn, self.screen_num, self.scale));
@@ -572,8 +825,7 @@ impl<'a> DaemonCtx<'a> {
                 .height(bh as u32)
                 .stack_mode(StackMode::ABOVE),
         );
-        let _ = self
-            .banner_surface
+        self.banner_surface
             .ensure_size(self.conn, bw as u32, bh as u32);
         let (lk, _, _) = self.current_look();
         render_banner(
@@ -587,6 +839,57 @@ impl<'a> DaemonCtx<'a> {
             .banner_surface
             .present(self.conn, self.banner_win, self.banner_gc, self.depth);
         let _ = self.conn.flush();
+    }
+
+    /// Point the grabs at `win` (page <-> pick banner), taking them first if there are none.
+    fn retarget_grabs(&mut self, win: Window, cursor: u32) {
+        match self.grab_guard.as_mut() {
+            Some(g) => g.retarget(win, cursor),
+            None => {
+                self.grab_guard =
+                    Some(CadGrabGuard::try_acquire(self.conn, self.root, self.xi2_ok, win, cursor));
+            }
+        }
+    }
+
+    /// Every 100 ms while devices are held through their slaves: take the core grabs instead
+    /// as soon as the other client let go of the master.
+    fn upgrade_grabs_if_due(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_grab_upgrade) < Duration::from_millis(100)
+            || !self.grab_guard.as_ref().is_some_and(CadGrabGuard::uses_slaves)
+        {
+            return;
+        }
+        self.last_grab_upgrade = now;
+        let (target, cursor) = if self.picking {
+            (self.banner_win, self.crosshair_cursor())
+        } else {
+            (self.win, x11rb::NONE)
+        };
+        if let Some(g) = self.grab_guard.as_mut() {
+            g.upgrade_to_core(target, cursor);
+        }
+    }
+
+    fn owns_slave(&self, deviceid: u16) -> bool {
+        self.grab_guard.as_ref().is_some_and(|g| g.owns_slave(deviceid))
+    }
+
+    fn follow_pointer(&self, x: i32, y: i32) {
+        if let Some(g) = self.grab_guard.as_ref() {
+            g.follow_pointer(clamp_i16(x), clamp_i16(y));
+        }
+    }
+
+    /// End the release drain once every key is up or its deadline passed.
+    fn tick_release_drain(&mut self) {
+        let done = self.release_drain.as_ref().is_some_and(|(_, deadline)| {
+            Instant::now() >= *deadline || x11_cad::keys_down(self.conn).is_empty()
+        });
+        if done {
+            self.release_drain = None;
+        }
     }
 
     fn focus_window(&self, win: Window) {
@@ -683,7 +986,8 @@ impl<'a> DaemonCtx<'a> {
         initial_page: &str,
     ) -> String {
         *self.stats.sources.entry(source.to_string()).or_insert(0) += 1;
-        if is_session_locked() {
+        let _ = i18n::reload_active_locale();
+        if self.is_locked() {
             self.stats.blocked_locked = self.stats.blocked_locked.saturating_add(1);
             return "REFUSED locked".to_string();
         }
@@ -691,6 +995,10 @@ impl<'a> DaemonCtx<'a> {
             self.stats.already = self.stats.already.saturating_add(1);
             return format!("OK already {}", self.mode_word());
         }
+        // Scale is re-resolved on every show; screen size and monitor after a display change.
+        let geometry_too = self.display_dirty;
+        self.refresh_display(geometry_too);
+        self.start_switch_probe();
         let t_recv = Instant::now();
         let recv_mono = monotonic_ms();
         let deadline_ms = match (mono, wait) {
@@ -729,6 +1037,26 @@ impl<'a> DaemonCtx<'a> {
         self.last_top_check = Instant::now();
         self.last_lock_check = Instant::now();
 
+        // Save previous X11 input focus before mapping/focusing CAD so `hide()` restores it
+        // (e.g., so a fullscreen game that received FocusOut is focused again after Esc).
+        self.prev_focus = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .and_then(|rep| {
+                let f = rep.focus;
+                if f != x11rb::NONE
+                    && f != Window::from(InputFocus::POINTER_ROOT)
+                    && f != self.win
+                    && f != self.banner_win
+                {
+                    Some((f, rep.revert_to))
+                } else {
+                    None
+                }
+            });
+
         // Select root XI2 raw + pong events
         x11_cad::select_root_events(self.conn, self.root, self.xi2_ok, true);
 
@@ -748,12 +1076,13 @@ impl<'a> DaemonCtx<'a> {
         self.focus_window(self.win);
 
         // Acquire RAII grab AFTER mapping (window must be viewable for XGrabKeyboard/Pointer)
-        self.grab_guard = Some(CadGrabGuard::try_acquire(self.conn, self.win, x11rb::NONE));
+        self.release_drain = None;
+        self.grab_guard = Some(CadGrabGuard::try_acquire(self.conn, self.root, self.xi2_ok, self.win, x11rb::NONE));
         self.last_grab_retry = Instant::now();
         self.update_grab_mode();
 
         // Re-check lock & deadline right after paint
-        if is_session_locked() {
+        if self.is_locked() {
             self.stats.blocked_locked = self.stats.blocked_locked.saturating_add(1);
             self.hide();
             return "REFUSED locked".to_string();
@@ -780,9 +1109,29 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn hide(&mut self) {
+        self.hide_page(false);
+    }
+
+    /// The user closed the page (Esc, Cancel): keys still down under CAD's own core keyboard
+    /// grab (the Esc itself) keep only that grab until they come up, so their releases are CAD's
+    /// and never reach the window that gets the focus back. Every other close (lock, a leaving
+    /// action, quit) lets go at once: the program started next may need the keyboard right away.
+    fn close_page(&mut self) {
+        self.hide_page(true);
+    }
+
+    fn hide_page(&mut self, keep_releases: bool) {
         self.generation = self.generation.saturating_add(1);
-        // Drop RAII grab guard FIRST — unconditionally releases keyboard + pointer grabs!
-        self.grab_guard.take();
+        // Release the grabs FIRST (see `close_page` for the one exception).
+        if let Some(mut g) = self.grab_guard.take() {
+            if keep_releases
+                && g.holds_core_keyboard()
+                && !x11_cad::keys_down(self.conn).is_empty()
+                && g.keep_keyboard_only()
+            {
+                self.release_drain = Some((g, Instant::now() + RELEASE_DRAIN_MAX));
+            }
+        }
         x11_cad::select_root_events(self.conn, self.root, self.xi2_ok, false);
         if self.shown {
             let _ = self.conn.unmap_window(self.win);
@@ -792,10 +1141,23 @@ impl<'a> DaemonCtx<'a> {
             let _ = self.conn.unmap_window(self.banner_win);
             self.picking = false;
         }
+        if let Some((prev_win, revert_to)) = self.prev_focus.take() {
+            let revert = match revert_to {
+                InputFocus::NONE | InputFocus::POINTER_ROOT | InputFocus::PARENT => revert_to,
+                _ => InputFocus::POINTER_ROOT,
+            };
+            if let Ok(ck) = self
+                .conn
+                .set_input_focus(revert, prev_win, x11rb::CURRENT_TIME)
+            {
+                ck.ignore_error();
+            }
+        }
         let _ = self.conn.flush();
         self.ping.reset();
         self.model.reset();
         self.cands.clear();
+        self.keylog.clear();
         self.shown_at = None;
         self.keys_up_at = None;
         self.pointer = None;
@@ -855,33 +1217,30 @@ impl<'a> DaemonCtx<'a> {
         self.update_grab_mode();
     }
 
+    /// Start the table command `name`. Nothing is hidden here: callers hide the page only after
+    /// the command really started, so a missing or refused command is always reported.
     fn run_action_cmd<F>(
         &mut self,
         name: &str,
-        hide_first: bool,
         timeout_s: Option<f64>,
         on_exit: Option<F>,
     ) -> (bool, String)
     where
         F: FnOnce(Option<i32>, String) + Send + 'static,
     {
+        self.stats.actions = self.stats.actions.saturating_add(1);
+        self.stats.last_action = name.to_string();
         if self.dry_run {
-            self.stats.actions = self.stats.actions.saturating_add(1);
-            self.stats.last_action = name.to_string();
-            self.pending_power_dialog = None;
-            if hide_first {
-                self.hide();
-            }
             return (false, "dry-run".to_string());
         }
         let overrides = read_command_overrides();
-        let tbl = actions::table(overrides.as_ref());
-        let argv = tbl.get(name).cloned().unwrap_or_default();
-        self.stats.actions = self.stats.actions.saturating_add(1);
-        self.stats.last_action = name.to_string();
-        if hide_first {
-            self.hide();
+        let (tbl, notes) = actions::table_with_notes(overrides.as_ref());
+        if name.starts_with("power:") {
+            if let Some(n) = notes.first() {
+                self.stats.last_error = n.clone();
+            }
         }
+        let argv = tbl.get(name).cloned().unwrap_or_default();
         let (ok, detail) = actions::start(name, &argv, timeout_s, on_exit);
         if !ok {
             self.stats.last_error = format!("{name}: {detail}");
@@ -889,48 +1248,70 @@ impl<'a> DaemonCtx<'a> {
         (ok, detail)
     }
 
+    /// Run an action that leaves the page (Lock, Switch user, Change a password, Task Manager,
+    /// Shut down, Restart). The page hides once the command runs; when it is missing or refused
+    /// the page stays and says so, and a quick failing exit brings the page back with the reason.
+    fn launch_leaving(&mut self, act: &str) {
+        let tx = self.tx.clone();
+        let wfd = self.wfd;
+        let act_s = act.to_string();
+        let (ok, detail) = self.run_action_cmd(
+            act,
+            Some(launch_watch_secs(act)),
+            Some(move |code, _detail| {
+                let _ = tx.send(WorkerMsg::Launch { act: act_s, code });
+                notify_wake(wfd);
+            }),
+        );
+        if ok {
+            self.launches_pending = self.launches_pending.saturating_add(1);
+            self.hide();
+        } else {
+            self.say(launch_not_started_text(act, &detail));
+            self.repaint_page();
+        }
+    }
+
     fn do_action(&mut self, act: &str) {
         match act {
             "cancel" | "pick:cancel" => {
-                self.hide();
+                self.close_page();
                 return;
             }
-            "lock" | "switch" | "password" | "taskmgr" | "power:shutdown" | "power:restart" => {
-                let _ = self.run_action_cmd::<fn(Option<i32>, String)>(act, true, None, None);
+            "switch" if !self.model.switch_ok => {
+                self.say(format!("{}: {}", i18n::tr("Switch user"), i18n::tr("Not available")));
+            }
+            "lock" | "switch" | "password" | "taskmgr" => {
+                self.launch_leaving(act);
                 return;
+            }
+            "signout" | "power:shutdown" | "power:restart" => {
+                self.ask_action_confirm(act);
             }
             "power:dialog" => {
                 let tx = self.tx.clone();
                 let wfd = self.wfd;
-                self.pending_power_dialog = Some(Instant::now() + Duration::from_millis(2500));
-                let _ = self.run_action_cmd(
+                let (ok, detail) = self.run_action_cmd(
                     "power:dialog",
-                    true,
                     Some(2.0),
                     Some(move |code, _detail| {
-                        let _ = tx.send(WorkerMsg::PowerDialogDone { code });
+                        let _ = tx.send(WorkerMsg::PowerDialog { code });
                         notify_wake(wfd);
                     }),
                 );
-                return;
-            }
-            "signout" => {
-                let gen = self.generation;
-                self.say("Signing out\u{2026}");
-                let tx = self.tx.clone();
-                let wfd = self.wfd;
-                let (ok, detail) = self.run_action_cmd(
-                    "signout",
-                    false,
-                    Some(3.0),
-                    Some(move |code, _detail| {
-                        let _ = tx.send(WorkerMsg::SignoutDone { gen, code });
-                        notify_wake(wfd);
-                    }),
-                );
-                if !ok {
-                    self.say(not_started_text("Sign out could not start", &detail));
+                if ok {
+                    self.pending_power_dialog = Some(Instant::now() + Duration::from_millis(2500));
+                    self.hide();
+                    return;
                 }
+                // No taskbar dialog: Shut down and Restart are right here.
+                self.model.power_open = true;
+                self.model.focus_to(POWER_ROWS[0].0, true);
+                self.say(if detail == "dry-run" {
+                    i18n::tr("Dry-run mode: nothing was started.")
+                } else {
+                    i18n::tr("The taskbar didn't answer. Use Shut down or Restart here.")
+                });
             }
             "troubleshoot" => {
                 self.model.page = "troubleshoot";
@@ -962,10 +1343,9 @@ impl<'a> DaemonCtx<'a> {
                 let wfd = self.wfd;
                 let (ok, detail) = self.run_action_cmd(
                     a,
-                    false,
                     Some(15.0),
                     Some(move |code, detail| {
-                        let _ = tx.send(WorkerMsg::TroubleshootDone {
+                        let _ = tx.send(WorkerMsg::Troubleshoot {
                             gen,
                             act: act_s,
                             code,
@@ -999,10 +1379,18 @@ impl<'a> DaemonCtx<'a> {
 
     fn row_action(&mut self, verb: &str, row: Row, confirmed: bool) {
         if row.protection == Protection::Critical {
-            self.say(format!(
-                "{} is part of the system and can't be ended here.",
-                row.app
-            ));
+            if i18n::current_locale() == "en" {
+                self.say(format!(
+                    "{} is part of the system and can't be ended here.",
+                    row.app
+                ));
+            } else {
+                self.say(format!(
+                    "{}: {}",
+                    row.app,
+                    i18n::tr("part of the system: can't be ended here")
+                ));
+            }
             return;
         }
         if verb == "game" && !confirmed {
@@ -1014,14 +1402,11 @@ impl<'a> DaemonCtx<'a> {
             return;
         }
         if self.dry_run {
-            self.say("Dry-run mode: no process was signalled.");
+            self.say(i18n::tr("Dry-run mode: no process was signalled."));
             return;
         }
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         match verb {
@@ -1032,10 +1417,58 @@ impl<'a> DaemonCtx<'a> {
         }
     }
 
+    fn ask_action_confirm(&mut self, act: &str) {
+        let is_en = i18n::current_locale() == "en";
+        let (button_id, button_label, title, line) = match act {
+            "signout" => (
+                "confirm:signout",
+                "Sign out",
+                format!("{}?", i18n::tr("Sign out")),
+                if is_en {
+                    "Unsaved work in open apps will be lost.".to_string()
+                } else {
+                    "Незбережені дані у відкритих програмах будуть втрачені.".to_string()
+                },
+            ),
+            "power:shutdown" => (
+                "confirm:shutdown",
+                "Shut down",
+                format!("{}?", i18n::tr("Shut down")),
+                if is_en {
+                    "All open apps will be closed and the computer will power off.".to_string()
+                } else {
+                    "Усі відкриті програми будуть закриті, а комп'ютер вимкнеться.".to_string()
+                },
+            ),
+            "power:restart" => (
+                "confirm:restart",
+                "Restart",
+                format!("{}?", i18n::tr("Restart")),
+                if is_en {
+                    "All open apps will be closed and the computer will restart.".to_string()
+                } else {
+                    "Усі відкриті програми будуть закриті, а комп'ютер перезавантажиться.".to_string()
+                },
+            ),
+            _ => return,
+        };
+        self.model.open_confirm(
+            ConfirmState {
+                kind: ConfirmKind::Action {
+                    button_id,
+                    button_label,
+                },
+                title,
+                lines: vec![line],
+            },
+            "confirm:cancel",
+        );
+    }
+
     fn ask_confirm(&mut self, row: Row, why: &'static str) {
+        let is_en = i18n::current_locale() == "en";
         let mut lines = Vec::new();
-        let primary;
-        match why {
+        let primary = match why {
             "game" => {
                 let mut names = Vec::new();
                 let mut kept = Vec::new();
@@ -1057,59 +1490,95 @@ impl<'a> DaemonCtx<'a> {
                 } else {
                     names.join(", ")
                 };
-                lines.push(format!(
-                    "Kill game ends {} {}: {}",
-                    names.len(),
-                    if names.len() == 1 {
-                        "process"
-                    } else {
-                        "processes"
-                    },
-                    shown_names
-                ));
-                if !kept.is_empty() {
+                if is_en {
                     lines.push(format!(
-                        "Not ended (protected): {}",
-                        kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        "Kill game ends {} {}: {}",
+                        names.len(),
+                        if names.len() == 1 {
+                            "process"
+                        } else {
+                            "processes"
+                        },
+                        shown_names
                     ));
+                    if !kept.is_empty() {
+                        lines.push(format!(
+                            "Not ended (protected): {}",
+                            kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                } else {
+                    lines.push(format!(
+                        "{} ({} {}): {}",
+                        i18n::tr("Kill game"),
+                        names.len(),
+                        if names.len() == 1 {
+                            i18n::tr("Process")
+                        } else {
+                            i18n::tr("Processes")
+                        },
+                        shown_names
+                    ));
+                    if !kept.is_empty() {
+                        lines.push(format!(
+                            "{}: {}",
+                            i18n::tr("Protected"),
+                            kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
                 }
                 if row.window_hidden {
-                    lines.push("Window hidden: the game is still running in the background.".into());
+                    lines.push(i18n::tr("Window hidden: the game is still running in the background.").into());
                 }
-                lines.push("The game launcher itself keeps running.".into());
-                primary = "confirm:game";
+                lines.push(i18n::tr("The game launcher itself keeps running.").into());
+                "confirm:game"
             }
             "session" => {
-                lines.push(format!(
-                    "{} is part of the session. Ending it may make the session unstable.",
-                    row.app
-                ));
-                lines.push("It is usually started again by the session.".into());
-                primary = "confirm:end";
+                if is_en {
+                    lines.push(format!(
+                        "{} is part of the session. Ending it may make the session unstable.",
+                        row.app
+                    ));
+                    lines.push("It is usually started again by the session.".into());
+                } else {
+                    lines.push(format!(
+                        "{} \u{2014} {}",
+                        row.app,
+                        i18n::tr("Part of the session: ending it may make the session unstable.")
+                    ));
+                }
+                "confirm:end"
             }
             _ => {
                 lines.push(hang::row_detail(&row));
                 if row.protection == Protection::Session {
                     lines.push(
-                        "Part of the session: ending it may make the session unstable.".into(),
+                        i18n::tr("Part of the session: ending it may make the session unstable.").into(),
                     );
                 }
-                primary = "confirm:force";
+                "confirm:force"
             }
-        }
+        };
         let title_name = if !row.title.is_empty() {
             row.title.clone()
         } else {
             row.app.clone()
         };
         let has_group = !row.group.is_empty();
+        let confirm_title = if is_en {
+            format!("End {title_name}?")
+        } else {
+            format!("{} {title_name}?", i18n::tr("End task"))
+        };
         self.model.open_confirm(
             ConfirmState {
-                row,
-                title: format!("End {title_name}?"),
+                kind: ConfirmKind::Process {
+                    row,
+                    has_group,
+                    no_end: false,
+                },
+                title: confirm_title,
                 lines,
-                has_group,
-                no_end: false,
             },
             primary,
         );
@@ -1125,20 +1594,48 @@ impl<'a> DaemonCtx<'a> {
         if what == "cancel" {
             return;
         }
-        let mut row = cf.row;
+        match what {
+            "signout" => {
+                let gen = self.generation;
+                self.say(i18n::tr("Signing out\u{2026}"));
+                let tx = self.tx.clone();
+                let wfd = self.wfd;
+                let (ok, detail) = self.run_action_cmd(
+                    "signout",
+                    Some(3.0),
+                    Some(move |code, _detail| {
+                        let _ = tx.send(WorkerMsg::Signout { gen, code });
+                        notify_wake(wfd);
+                    }),
+                );
+                if !ok {
+                    self.say(not_started_text("Sign out could not start", &detail));
+                }
+                return;
+            }
+            "shutdown" => {
+                self.launch_leaving("power:shutdown");
+                return;
+            }
+            "restart" => {
+                self.launch_leaving("power:restart");
+                return;
+            }
+            _ => {}
+        }
+        let ConfirmKind::Process { mut row, .. } = cf.kind else {
+            return;
+        };
         if row.protection == Protection::Critical {
-            self.say("That window belongs to a part of the system and can't be ended here.");
+            self.say(i18n::tr("That window belongs to a part of the system and can't be ended here."));
             return;
         }
         if self.dry_run {
-            self.say("Dry-run mode: no process was signalled.");
+            self.say(i18n::tr("Dry-run mode: no process was signalled."));
             return;
         }
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         if !self.model.rows.iter().any(|r| r.key() == row.key()) {
@@ -1159,19 +1656,17 @@ impl<'a> DaemonCtx<'a> {
 
     fn end_task(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Closing\u{2026}");
+        self.set_row_state(key, i18n::tr("Closing\u{2026}"));
         let wait_s = (self.setting_u64("end_wait_ms", 2000) as f64) / 1000.0;
         let gen = self.generation;
         let win = row.win;
         let pid = row.pid;
         let owner = row.owner;
+        let sure = row.sure;
         let pid_start = row.pid_start;
         let owner_start = row.owner_start;
         let hung = matches!(row.kind, "hung" | "slow");
@@ -1182,14 +1677,16 @@ impl<'a> DaemonCtx<'a> {
         thread::spawn(move || {
             let result = if procs::automation_blocked() {
                 "refused"
-            } else if hung && pid != 0 {
-                let mut starts = HashMap::new();
-                if let Some(ps) = pid_start {
-                    starts.insert(pid, ps);
+            } else if hung && ((sure && pid != 0) || win != 0) {
+                if sure && pid != 0 {
+                    let mut starts = HashMap::new();
+                    if let Some(ps) = pid_start {
+                        starts.insert(pid, ps);
+                    }
+                    procs::send_signal(pid, libc::SIGTERM, pid_start);
+                    procs::wait_gone(&[pid], wait_s.min(1.5), if starts.is_empty() { None } else { Some(&starts) });
                 }
-                procs::send_signal(pid, libc::SIGTERM, pid_start);
-                procs::wait_gone(&[pid], wait_s.min(1.5), if starts.is_empty() { None } else { Some(&starts) });
-                if kill_hard_worker(&act_lock, win, pid, owner, pid_start, owner_start) {
+                if kill_hard_worker(&act_lock, win, pid, owner, sure, pid_start, owner_start) {
                     "ended"
                 } else {
                     "still running"
@@ -1223,7 +1720,7 @@ impl<'a> DaemonCtx<'a> {
                 }
                 if closed_win {
                     "closed"
-                } else if pid != 0 && procs::send_signal(pid, libc::SIGTERM, pid_start) {
+                } else if sure && pid != 0 && procs::send_signal(pid, libc::SIGTERM, pid_start) {
                     let mut starts = HashMap::new();
                     if let Some(ps) = pid_start {
                         starts.insert(pid, ps);
@@ -1237,25 +1734,23 @@ impl<'a> DaemonCtx<'a> {
                     "still running"
                 }
             };
-            let _ = tx.send(WorkerMsg::EndTaskDone { gen, key, result });
+            let _ = tx.send(WorkerMsg::EndTask { gen, key, result });
             notify_wake(wfd);
         });
     }
 
     fn force_kill(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Ending\u{2026}");
+        self.set_row_state(key, i18n::tr("Ending\u{2026}"));
         let gen = self.generation;
         let win = row.win;
         let pid = row.pid;
         let owner = row.owner;
+        let sure = row.sure;
         let pid_start = row.pid_start;
         let owner_start = row.owner_start;
         let tx = self.tx.clone();
@@ -1265,8 +1760,8 @@ impl<'a> DaemonCtx<'a> {
         thread::spawn(move || {
             let refused = procs::automation_blocked();
             if !refused {
-                if pid != 0 {
-                    let _ = kill_hard_worker(&act_lock, win, pid, owner, pid_start, owner_start);
+                if sure && pid != 0 {
+                    let _ = kill_hard_worker(&act_lock, win, pid, owner, true, pid_start, owner_start);
                 } else if win != 0 {
                     if let Ok((wconn, _)) = RustConnection::connect(None) {
                         let _g = act_lock.lock();
@@ -1274,31 +1769,38 @@ impl<'a> DaemonCtx<'a> {
                     }
                 }
             }
-            let _ = tx.send(WorkerMsg::ForceKillDone { gen, key, refused });
+            let _ = tx.send(WorkerMsg::ForceKill { gen, key, refused });
             notify_wake(wfd);
         });
     }
 
     fn kill_game(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Ending the game\u{2026}");
+        self.set_row_state(key, i18n::tr("Ending the game\u{2026}"));
         let gen = self.generation;
         let win = row.win;
-        let members: Vec<u32> = row
-            .group
-            .iter()
-            .copied()
-            .filter(|&p| procs::protection(p) != Protection::Critical)
-            .collect();
-        let starts = row.group_starts.clone();
-        let root_pid = row.group_root;
+        let members: Vec<u32> = if row.sure {
+            row.group
+                .iter()
+                .copied()
+                .filter(|&p| {
+                    procs::signal_pid(p).is_some()
+                        && procs::protection(p) != Protection::Critical
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let starts = if row.sure {
+            row.group_starts.clone()
+        } else {
+            HashMap::new()
+        };
+        let root_pid = if row.sure { row.group_root } else { None };
         let root_start = root_pid.and_then(|r| starts.get(&r).copied());
         let tx = self.tx.clone();
         let wfd = self.wfd;
@@ -1312,7 +1814,7 @@ impl<'a> DaemonCtx<'a> {
                     x11_cad::kill_client(&wconn, win);
                 }
             }
-            let _ = tx.send(WorkerMsg::KillGameDone {
+            let _ = tx.send(WorkerMsg::KillGame {
                 gen,
                 key,
                 refused: res.refused,
@@ -1322,11 +1824,14 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn start_pick(&mut self) {
+        if self.is_locked() {
+            self.hide();
+            return;
+        }
         self.picking = true;
         self.model.page = "pick";
-        // Release page grab & unmap page, map slim banner & grab pointer with HiDPI crosshair!
-        self.grab_guard.take();
-        let _ = self.conn.unmap_window(self.win);
+        // Map the slim banner and move the grabs onto it (HiDPI crosshair) before the page goes:
+        // the keyboard and the pointer never leave CAD on the way.
         let (bx, by, bw, bh) = self.banner_rect();
         let _ = self.conn.configure_window(
             self.banner_win,
@@ -1341,7 +1846,8 @@ impl<'a> DaemonCtx<'a> {
         self.repaint_banner();
         self.focus_window(self.banner_win);
         let cross = self.crosshair_cursor();
-        self.grab_guard = Some(CadGrabGuard::try_acquire(self.conn, self.banner_win, cross));
+        self.retarget_grabs(self.banner_win, cross);
+        let _ = self.conn.unmap_window(self.win);
         self.last_grab_retry = Instant::now();
         // No settling delay on pick mode (chord was already released)
         self.shown_at = Instant::now().checked_sub(Duration::from_secs(2));
@@ -1355,48 +1861,47 @@ impl<'a> DaemonCtx<'a> {
             .map(|(x, y)| x11_cad::window_at(self.conn, self.root, &self.atoms, x, y, &own))
             .unwrap_or(0);
         self.picking = false;
-        self.grab_guard.take();
-        let _ = self.conn.unmap_window(self.banner_win);
-        self.banner_surface.release(self.conn);
-
         self.model.page = "main";
         let _ = self.conn.map_window(self.win);
         x11_cad::raise_window(self.conn, self.win);
         self.focus_window(self.win);
-        self.grab_guard = Some(CadGrabGuard::try_acquire(self.conn, self.win, x11rb::NONE));
+        self.retarget_grabs(self.win, x11rb::NONE);
+        let _ = self.conn.unmap_window(self.banner_win);
+        self.banner_surface.release(self.conn);
         self.last_grab_retry = Instant::now();
         self.update_grab_mode();
 
         if hit_win == 0 {
             self.model.default_focus();
             if at.is_some() {
-                self.say("No window there.");
+                self.say(i18n::tr("No window there."));
             }
             self.repaint_page_opts(false, true);
             return;
         }
 
-        let (mut pid, sure) = x11_cad::window_pid(self.conn, &self.atoms, self.xres_ok, hit_win);
+        let (mut pid, mut sure) = x11_cad::window_pid(self.conn, &self.atoms, self.xres_ok, hit_win);
         let mut owner = pid;
         let claimed = x11_cad::claimed_pid(self.conn, &self.atoms, hit_win);
         if claimed != 0 && claimed != pid {
             let (rp, ro) = procs::resolve(if sure { pid } else { 0 }, claimed);
             pid = rp;
             owner = ro;
+            sure = sure && owner != 0;
         }
         let (title, name, mut klass) = x11_cad::window_text(self.conn, &self.atoms, hit_win);
-        if pid != 0 {
+        if sure && pid != 0 {
             let exe = procs::exe_name(pid);
             if !exe.is_empty() {
                 klass = exe;
             }
         }
-        let (root_g, members) = if pid != 0 {
+        let (root_g, members) = if sure && pid != 0 {
             procs::game_group(pid)
         } else {
             (None, Vec::new())
         };
-        let prot = if pid != 0 {
+        let prot = if sure && pid != 0 {
             procs::protection(pid)
         } else {
             Protection::None
@@ -1409,8 +1914,12 @@ impl<'a> DaemonCtx<'a> {
             format!("window 0x{hit_win:x}")
         };
         let row_app = if !klass.is_empty() { klass } else { name };
-        let group_starts = procs::snapshot_identities(&members);
-        let row_group = if members.len() > 1 || root_g.is_some() {
+        let group_starts = if sure {
+            procs::snapshot_identities(&members)
+        } else {
+            HashMap::new()
+        };
+        let row_group = if sure && (members.len() > 1 || root_g.is_some()) {
             members
         } else {
             Vec::new()
@@ -1419,15 +1928,19 @@ impl<'a> DaemonCtx<'a> {
             win: hit_win,
             title: row_title,
             app: row_app.clone(),
-            appid: if pid != 0 {
+            appid: if sure && pid != 0 {
                 procs::appid_of(pid)
             } else {
                 String::new()
             },
             pid,
-            pid_start: if pid != 0 { procs::pid_start(pid) } else { None },
+            pid_start: if sure && pid != 0 {
+                procs::pid_start(pid)
+            } else {
+                None
+            },
             owner,
-            owner_start: if owner != 0 {
+            owner_start: if sure && owner != 0 {
                 procs::pid_start(owner)
             } else {
                 None
@@ -1455,11 +1968,18 @@ impl<'a> DaemonCtx<'a> {
             } else if !row_app.is_empty() {
                 row_app
             } else {
-                "That window".to_string()
+                i18n::tr("That window").to_string()
             };
-            self.say(format!(
-                "{who} is part of the system and can't be ended here."
-            ));
+            if i18n::current_locale() == "en" {
+                self.say(format!(
+                    "{who} is part of the system and can't be ended here."
+                ));
+            } else {
+                self.say(format!(
+                    "{who}: {}",
+                    i18n::tr("part of the system: can't be ended here")
+                ));
+            }
             self.repaint_page_opts(false, true);
             return;
         }
@@ -1468,7 +1988,7 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn handle_key(&mut self, keycode: u8, down: bool) {
-        if is_session_locked() {
+        if self.is_locked() {
             self.hide();
             return;
         }
@@ -1481,7 +2001,7 @@ impl<'a> DaemonCtx<'a> {
         }
         let before = self.model.focus.clone();
         let act = self.model.key(ks, down);
-        if down {
+        if down && self.test_mode {
             self.keylog
                 .push(json!([format!("0x{ks:x}"), before, self.model.focus, act]));
             if self.keylog.len() > 12 {
@@ -1495,7 +2015,7 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn handle_button(&mut self, detail: u8, _time: u32, down: bool, x: i32, y: i32) {
-        if is_session_locked() {
+        if self.is_locked() {
             self.hide();
             return;
         }
@@ -1562,24 +2082,21 @@ impl<'a> DaemonCtx<'a> {
 
     fn handle_worker_msg(&mut self, msg: WorkerMsg) {
         match msg {
-            WorkerMsg::EndTaskDone { gen, key, result } => {
+            WorkerMsg::EndTask { gen, key, result } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 match result {
                     "refused" => {
                         self.set_row_state(key, "");
-                        self.say(format!(
-                            "Refused in {}: no process was signalled.",
-                            procs::automation_label()
-                        ));
+                        self.say(format_automation_refused());
                     }
                     "closed" | "ended" => {
                         self.stats.kills = self.stats.kills.saturating_add(1);
                         self.row_gone(key);
                     }
                     _ => {
-                        self.set_row_state(key, "didn't close: press F to force kill");
+                        self.set_row_state(key, i18n::tr("didn't close: press F to force kill"));
                         if let Some(pos) = self.model.rows.iter().position(|r| r.key() == key) {
                             self.model.focus_to(&format!("force:{pos}"), true);
                         }
@@ -1587,62 +2104,89 @@ impl<'a> DaemonCtx<'a> {
                 }
                 self.repaint_page();
             }
-            WorkerMsg::ForceKillDone { gen, key, refused } => {
+            WorkerMsg::ForceKill { gen, key, refused } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if refused {
                     self.set_row_state(key, "");
-                    self.say(format!(
-                        "Refused in {}: no process was signalled.",
-                        procs::automation_label()
-                    ));
+                    self.say(format_automation_refused());
                 } else {
                     self.stats.kills = self.stats.kills.saturating_add(1);
                     self.row_gone(key);
                 }
                 self.repaint_page();
             }
-            WorkerMsg::KillGameDone { gen, key, refused } => {
+            WorkerMsg::KillGame { gen, key, refused } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if refused {
                     self.set_row_state(key, "");
-                    self.say(format!(
-                        "Refused in {}: no process was signalled.",
-                        procs::automation_label()
-                    ));
+                    self.say(format_automation_refused());
                 } else {
                     self.stats.kills = self.stats.kills.saturating_add(1);
                     self.row_gone(key);
                 }
                 self.repaint_page();
             }
-            WorkerMsg::SignoutDone { gen, code } => {
+            WorkerMsg::Signout { gen, code } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if code == Some(0) {
                     self.hide();
                 } else {
-                    self.say("The session didn't answer the sign-out request. Nothing was forced.");
+                    self.say(i18n::tr("The session didn't answer the sign-out request. Nothing was forced."));
                     self.repaint_page();
                 }
             }
-            WorkerMsg::PowerDialogDone { code } => {
+            WorkerMsg::PowerDialog { code } => {
                 self.pending_power_dialog = None;
-                if code != Some(0) && !is_session_locked() {
+                if code != Some(0) && !self.is_locked() {
                     let r = self.show("fallback", None, None);
                     if r.starts_with("OK") {
                         self.model.power_open = true;
                         self.model.focus_to(POWER_ROWS[0].0, true);
-                        self.say("The taskbar didn't answer. Use Shut down or Restart here.");
+                        self.say(i18n::tr("The taskbar didn't answer. Use Shut down or Restart here."));
                         self.repaint_page();
                     }
                 }
             }
-            WorkerMsg::TroubleshootDone {
+            WorkerMsg::Launch { act, code } => {
+                self.launches_pending = self.launches_pending.saturating_sub(1);
+                // Still running at the deadline (`None`) or exit 0: it did its job.
+                let Some(c) = code.filter(|&c| c != 0) else {
+                    return;
+                };
+                let msg = launch_failed_text(&act, c);
+                self.stats.last_error = format!("{act}: exit {c}");
+                if self.picking {
+                    return;
+                }
+                if !self.shown {
+                    // Bring the page back so the failure is seen (never over a real lock).
+                    let page = if act.starts_with("power:") { "power" } else { "main" };
+                    if !self.show_with_page("fallback", None, None, page).starts_with("OK") {
+                        return;
+                    }
+                }
+                self.say(msg);
+                self.repaint_page();
+            }
+            WorkerMsg::SwitchProbe { available } => {
+                self.switch_probe_busy = false;
+                if self.model.switch_ok == available {
+                    return;
+                }
+                self.model.switch_ok = available;
+                if !available && self.model.focus == "switch" {
+                    let fv = self.model.focus_visible;
+                    self.model.focus_to("lock", fv);
+                }
+                self.repaint_page();
+            }
+            WorkerMsg::Troubleshoot {
                 gen,
                 act,
                 code,
@@ -1657,16 +2201,33 @@ impl<'a> DaemonCtx<'a> {
                 } else {
                     raw.trim_end_matches('\u{2026}')
                 };
+                let is_en = i18n::current_locale() == "en";
                 let msg = match code {
-                    Some(0) => format!("{what}: done."),
-                    None => format!("{what}: no answer yet (still running)."),
+                    Some(0) => {
+                        if is_en {
+                            format!("{what}: done.")
+                        } else {
+                            format!("{what}: {}", i18n::tr("Done"))
+                        }
+                    }
+                    None => {
+                        if is_en {
+                            format!("{what}: no answer yet (still running).")
+                        } else {
+                            format!("{what}: {}", i18n::tr("still running"))
+                        }
+                    }
                     Some(c) => {
                         let d = if !detail.is_empty() {
                             detail
                         } else {
                             format!("exit {c}")
                         };
-                        format!("{what}: failed ({d}).")
+                        if is_en {
+                            format!("{what}: failed ({d}).")
+                        } else {
+                            format!("{what}: {} ({d})", i18n::tr("Failed"))
+                        }
                     }
                 };
                 self.say(msg);
@@ -1750,12 +2311,19 @@ impl<'a> DaemonCtx<'a> {
             "grab_mouse".into(),
             json!(self.grab_guard.as_ref().is_some_and(|g| g.ptr)),
         );
+        st.insert(
+            "grab_slaves".into(),
+            json!(self.grab_guard.as_ref().map_or(0, |g| g.kbd_slaves.len() + g.ptr_slaves.len())),
+        );
+        st.insert("release_drain".into(), json!(self.release_drain.is_some()));
         st.insert("raised".into(), json!(self.stats.raised));
         st.insert("core_keys".into(), json!(self.stats.core_keys));
         st.insert("active_history".into(), json!(self.active_history_vec()));
         st.insert("xi2".into(), json!(self.xi2_ok));
         st.insert("xres".into(), json!(self.xres_ok));
         st.insert("scale".into(), json!(self.scale));
+        st.insert("screen".into(), json!([self.scr_w, self.scr_h]));
+        st.insert("switch_available".into(), json!(self.model.switch_ok));
         st.insert(
             "monitor".into(),
             json!([
@@ -1793,6 +2361,7 @@ fn kill_hard_worker(
     win: Window,
     pid: u32,
     owner: u32,
+    sure: bool,
     pid_start: Option<u64>,
     owner_start: Option<u64>,
 ) -> bool {
@@ -1800,39 +2369,51 @@ fn kill_hard_worker(
         return false;
     }
     let mut targets = Vec::new();
-    for p in [pid, owner] {
-        if p > 1 && !targets.contains(&p) && procs::protection(p) == Protection::None {
-            targets.push(p);
-        }
-    }
-    if targets.is_empty() && pid > 1 && procs::protection(pid) != Protection::Critical {
-        targets.push(pid);
-    }
     let mut starts = HashMap::new();
-    if pid != 0 {
-        if let Some(s) = pid_start {
-            starts.insert(pid, s);
+    let mut helpers = Vec::new();
+    let mut helper_starts = HashMap::new();
+    if sure {
+        for p in [pid, owner] {
+            if procs::signal_pid(p).is_some()
+                && !targets.contains(&p)
+                && procs::protection(p) == Protection::None
+            {
+                targets.push(p);
+            }
         }
-    }
-    if owner != 0 {
-        if let Some(s) = owner_start {
-            starts.insert(owner, s);
+        if targets.is_empty()
+            && procs::signal_pid(pid).is_some()
+            && procs::protection(pid) != Protection::Critical
+        {
+            targets.push(pid);
         }
-    }
-    for &p in &targets {
-        starts
-            .entry(p)
-            .or_insert_with(|| procs::pid_start(p).unwrap_or(0));
-    }
-    let helpers = if pid != 0 && procs::same_process(pid, starts.get(&pid).copied()) {
-        procs::wine_helpers(pid, &targets)
-    } else {
-        Vec::new()
-    };
-    let helper_starts = procs::snapshot_identities(&helpers);
+        if procs::signal_pid(pid).is_some() {
+            if let Some(s) = pid_start.filter(|&v| v > 0) {
+                starts.insert(pid, s);
+            }
+        }
+        if procs::signal_pid(owner).is_some() {
+            if let Some(s) = owner_start.filter(|&v| v > 0) {
+                starts.insert(owner, s);
+            }
+        }
+        for &p in &targets {
+            if let std::collections::hash_map::Entry::Vacant(e) = starts.entry(p) {
+                if let Some(s) = procs::pid_start(p).filter(|&v| v > 0) {
+                    e.insert(s);
+                }
+            }
+        }
+        if pid != 0 && procs::same_process(pid, starts.get(&pid).copied()) {
+            helpers = procs::wine_helpers(pid, &targets);
+        }
+        helper_starts = procs::snapshot_identities(&helpers);
 
-    for &p in &targets {
-        procs::send_signal(p, libc::SIGKILL, starts.get(&p).copied());
+        for &p in &targets {
+            if let Some(&s) = starts.get(&p) {
+                procs::send_signal(p, libc::SIGKILL, Some(s));
+            }
+        }
     }
     if win != 0 {
         if let Ok((wconn, _)) = RustConnection::connect(None) {
@@ -1840,11 +2421,10 @@ fn kill_hard_worker(
             x11_cad::kill_client(&wconn, win);
         }
     }
-    let gone = if targets.is_empty() {
-        true
-    } else {
-        procs::wait_gone(&targets, 2.0, Some(&starts))
-    };
+    if !sure || targets.is_empty() {
+        return true;
+    }
+    let gone = procs::wait_gone(&targets, 2.0, Some(&starts));
     if gone && pid != 0 && !helpers.is_empty() {
         let current_helpers = procs::wine_helpers(pid, &targets);
         let pid_dead = !procs::same_process(pid, starts.get(&pid).copied());
@@ -1853,7 +2433,9 @@ fn kill_hard_worker(
             .filter(|h| pid_dead || current_helpers.contains(h))
             .collect();
         for &h in &to_kill {
-            procs::send_signal(h, libc::SIGKILL, helper_starts.get(&h).copied());
+            if let Some(&s) = helper_starts.get(&h) {
+                procs::send_signal(h, libc::SIGKILL, Some(s));
+            }
         }
         procs::wait_gone(&to_kill, 1.0, Some(&helper_starts));
     }
@@ -1877,6 +2459,15 @@ fn env_f64(name: &str, default: f64) -> f64 {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|&v| v.is_finite() && v >= 0.0)
         .unwrap_or(default)
+}
+
+/// Whole pixels of an XInput2 16.16 fixed-point coordinate.
+fn fp1616_px(v: i32) -> i32 {
+    v >> 16
+}
+
+fn clamp_i16(v: i32) -> i16 {
+    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
 fn run_daemon_with_retry(initial_show: bool) -> i32 {
@@ -1925,6 +2516,7 @@ fn run_daemon_once(initial_show: bool) -> i32 {
 }
 
 fn run_interactive(mode: RunMode) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     install_signals();
@@ -1977,11 +2569,11 @@ fn run_interactive(mode: RunMode) -> i32 {
         .and_then(|c| c.reply().ok())
         .is_some();
 
-    let scale = env::var("NFUA_CAD_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|&v| v > 0.0 && v <= 4.0)
-        .unwrap_or_else(|| detect_scale_strict(Some(&conn), screen_num));
+    // Starting values only: scale is re-resolved on every show and on XSETTINGS /
+    // RESOURCE_MANAGER / scale.json changes, screen size and monitor on RandR changes.
+    let scale = resolve_scale(&conn, screen_num);
+    x11_cad::select_randr_events(&conn, root);
+    let xsettings = XSettingsWatch::new(&conn, screen_num);
 
     let keys = key_table();
     let settings = read_effective_settings(&keys);
@@ -2058,10 +2650,13 @@ fn run_interactive(mode: RunMode) -> i32 {
         None
     };
 
+    let scale_file = paths::shell_file("scale.json");
     let mut watcher = FileWatcher::new(&[
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
+        i18n::locale_file(),
         config_path(),
+        scale_file.clone(),
     ])
     .ok();
 
@@ -2077,6 +2672,21 @@ fn run_interactive(mode: RunMode) -> i32 {
     let Some(wake_pipe) = WakePipe::new() else {
         eprintln!("nfua-cad: pipe2 failed");
         return 1;
+    };
+    let lock_pipe = WakePipe::new();
+    let lock_rfd = lock_pipe.as_ref().map_or(-1, |p| p.rfd);
+    let lock_watch = if !in_test_mode() && !in_restart_test() && !paths::in_test() {
+        lock_pipe.as_ref().map(|p| {
+            let wfd = p.wfd;
+            lockwatch::LockWatchListener::spawn(lockwatch::LockWatchConfig::default(), move |_ev| {
+                let b = [1u8];
+                unsafe {
+                    let _ = libc::write(wfd, b.as_ptr().cast(), 1);
+                }
+            })
+        })
+    } else {
+        None
     };
     SIGNAL_WAKE_FD.store(wake_pipe.wfd, Ordering::SeqCst);
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -2132,6 +2742,7 @@ fn run_interactive(mode: RunMode) -> i32 {
         last_lock_check: Instant::now(),
         pointer: None,
         grab_guard: None,
+        release_drain: None,
         keylog: Vec::new(),
         stats: Stats::new(),
         tx,
@@ -2142,9 +2753,20 @@ fn run_interactive(mode: RunMode) -> i32 {
         theme_override,
         dry_run,
         last_grab_retry: Instant::now(),
+        last_grab_upgrade: Instant::now(),
         ignore_release_until: None,
         pending_power_dialog: None,
+        lock_watch: lock_watch.as_ref(),
+        prev_focus: None,
+        cursor_scale: scale,
+        display_dirty: false,
+        scale_dirty: false,
+        xsettings,
+        switch_probe_busy: false,
+        launches_pending: 0,
     };
+    // Know early whether "Switch user" can work, so the first page already shows it right.
+    ctx.start_switch_probe();
 
     match &mode {
         RunMode::Daemon { initial_show: true } => {
@@ -2199,13 +2821,36 @@ fn run_interactive(mode: RunMode) -> i32 {
                                     ctx.active_history.pop_back();
                                 }
                             }
+                        } else if (e.window == root && e.atom == u32::from(AtomEnum::RESOURCE_MANAGER))
+                            || ctx.xsettings.as_ref().is_some_and(|xs| xs.is_settings_change(e.window, e.atom))
+                        {
+                            ctx.scale_dirty = true;
                         }
                     }
                     Event::ClientMessage(cm) => {
                         let d32 = cm.data.as_data32();
                         if cm.type_ == ctx.atoms.wm_protocols && d32[0] == ctx.atoms.net_wm_ping {
                             ctx.ping.on_pong(d32[2], d32[1]);
+                        } else if cm.window == root
+                            && ctx.xsettings.as_ref().is_some_and(|xs| xs.is_new_manager(cm.type_, (d32[0], d32[1])))
+                        {
+                            if let Some(ref mut xs) = ctx.xsettings {
+                                xs.track(&conn);
+                            }
+                            ctx.scale_dirty = true;
                         }
+                    }
+                    Event::DestroyNotify(e) if ctx.xsettings.as_ref().is_some_and(|xs| xs.is_owner(e.window)) => {
+                        if let Some(ref mut xs) = ctx.xsettings {
+                            xs.forget_owner();
+                        }
+                        ctx.scale_dirty = true;
+                    }
+                    Event::ConfigureNotify(e) if e.window == root => {
+                        ctx.display_dirty = true;
+                    }
+                    Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                        ctx.display_dirty = true;
                     }
                     Event::Expose(e) if e.count == 0 => {
                         if e.window == win {
@@ -2251,6 +2896,29 @@ fn run_interactive(mode: RunMode) -> i32 {
                     Event::XinputRawMotion(_) if ctx.shown || ctx.picking => {
                         pending_raw_motion = true;
                     }
+                    // Devices CAD took from a master another client holds: their input is ours
+                    // alone and never shows up as raw events of that master.
+                    Event::XinputKeyPress(e) if (ctx.shown || ctx.picking) && ctx.owns_slave(e.deviceid) => {
+                        ctx.handle_key(e.detail as u8, true);
+                    }
+                    Event::XinputKeyRelease(e) if (ctx.shown || ctx.picking) && ctx.owns_slave(e.deviceid) => {
+                        ctx.handle_key(e.detail as u8, false);
+                    }
+                    Event::XinputButtonPress(e) if (ctx.shown || ctx.picking) && ctx.owns_slave(e.deviceid) => {
+                        let (x, y) = (fp1616_px(e.root_x), fp1616_px(e.root_y));
+                        ctx.follow_pointer(x, y);
+                        ctx.handle_button(e.detail as u8, e.time, true, x, y);
+                    }
+                    Event::XinputButtonRelease(e) if (ctx.shown || ctx.picking) && ctx.owns_slave(e.deviceid) => {
+                        let (x, y) = (fp1616_px(e.root_x), fp1616_px(e.root_y));
+                        ctx.follow_pointer(x, y);
+                        ctx.handle_button(e.detail as u8, e.time, false, x, y);
+                    }
+                    Event::XinputMotion(e) if (ctx.shown || ctx.picking) && ctx.owns_slave(e.deviceid) => {
+                        let (x, y) = (fp1616_px(e.root_x), fp1616_px(e.root_y));
+                        ctx.follow_pointer(x, y);
+                        pending_core_motion = Some((x, y));
+                    }
                     _ => {}
                 },
                 Ok(None) => break,
@@ -2264,6 +2932,8 @@ fn run_interactive(mode: RunMode) -> i32 {
         if x11_lost {
             break;
         }
+        ctx.tick_release_drain();
+        ctx.refresh_display_if_due();
         if pending_raw_motion && (ctx.shown || ctx.picking) {
             let (px, py) = x11_cad::query_pointer(&conn, root);
             ctx.handle_motion(px, py);
@@ -2290,12 +2960,13 @@ fn run_interactive(mode: RunMode) -> i32 {
             let now = Instant::now();
             if now.saturating_duration_since(ctx.last_lock_check) >= Duration::from_millis(150) {
                 ctx.last_lock_check = now;
-                if is_session_locked() {
+                if ctx.is_locked() {
                     ctx.hide();
                 }
             }
         }
         if ctx.shown || ctx.picking {
+            ctx.upgrade_grabs_if_due();
             let grab_missing = ctx.grab_guard.as_ref().is_none_or(|g| !g.both_held());
             if grab_missing && ctx.update_grab_mode() {
                 if ctx.picking {
@@ -2384,7 +3055,7 @@ fn run_interactive(mode: RunMode) -> i32 {
                             }
                         } else {
                             let mut tmp_surf = ShmSurface::new(&conn);
-                            let _ = tmp_surf.ensure_size(&conn, ctx.scr_w as u32, ctx.scr_h as u32);
+                            tmp_surf.ensure_size(&conn, ctx.scr_w as u32, ctx.scr_h as u32);
                             let (lk, _, _) = ctx.current_look();
                             render_page(
                                 &mut tmp_surf,
@@ -2430,9 +3101,15 @@ fn run_interactive(mode: RunMode) -> i32 {
             }
         }
 
-        // 5. Live inotify on shell theme/fonts + cad config
+        // 5. Live inotify on shell theme/fonts/locale + cad config
         if let Some(ref mut w) = watcher {
-            if !w.drain_changes().is_empty() {
+            let changed = w.drain_changes();
+            if changed.contains(&scale_file) {
+                ctx.scale_dirty = true;
+                ctx.refresh_display_if_due();
+            }
+            if !changed.is_empty() {
+                let _ = i18n::reload_active_locale();
                 ctx.settings = read_effective_settings(&keys);
                 ctx.model.footer = ctx.setting_bool("show_footer_limits", true);
                 let new_mode = match theme::font_smoothing() {
@@ -2459,13 +3136,21 @@ fn run_interactive(mode: RunMode) -> i32 {
         {
             ctx.pending_power_dialog = None;
         }
-        if !is_daemon && !ctx.shown && !ctx.picking && ctx.pending_power_dialog.is_none() {
+        if !is_daemon
+            && !ctx.shown
+            && !ctx.picking
+            && ctx.pending_power_dialog.is_none()
+            && ctx.launches_pending == 0
+            && ctx.release_drain.is_none()
+        {
             break;
         }
 
         // 6. Sleep cleanly in poll(2) — 0 idle wakeups when hidden!
         let timeout_ms: libc::c_int = if !ctx.shown && !ctx.picking {
-            if ctx.pending_power_dialog.is_some() {
+            if ctx.release_drain.is_some() {
+                20
+            } else if ctx.pending_power_dialog.is_some() {
                 50
             } else {
                 -1
@@ -2482,30 +3167,44 @@ fn run_interactive(mode: RunMode) -> i32 {
             next_ms as libc::c_int
         };
 
-        let mut pfds = [libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        }; 4];
-        let mut nfds = 0usize;
+        let mut pfds = Vec::with_capacity(8);
         let mut push_fd = |fd: libc::c_int| {
-            if fd >= 0 && nfds < pfds.len() {
-                pfds[nfds] = libc::pollfd {
+            if fd >= 0 {
+                pfds.push(libc::pollfd {
                     fd,
                     events: libc::POLLIN,
                     revents: 0,
-                };
-                nfds += 1;
+                });
             }
         };
         push_fd(xfd);
         if let Some(fd) = sfd {
             push_fd(fd);
         }
+        if let Some(ref srv) = server {
+            for cfd in srv.client_fds() {
+                push_fd(cfd);
+            }
+        }
         push_fd(w_rfd);
         push_fd(ifd);
+        push_fd(lock_rfd);
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if lock_rfd >= 0 {
+            if let Some(ref lp) = lock_pipe {
+                let mut drain = [0u8; 32];
+                while unsafe { libc::read(lp.rfd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            }
+        }
+        if (ctx.shown || ctx.picking)
+            && (ctx
+                .lock_watch
+                .is_some_and(lockwatch::LockWatchListener::is_locked_hint)
+                || lockwatch::has_live_lock_marker())
+        {
+            ctx.hide();
         }
     }
 
@@ -2818,7 +3517,33 @@ fn cmd_list(as_json: bool) -> i32 {
     0
 }
 
+/// Sample row for the `--page raw` shot preset.
+fn shot_row(win: u32, title: &str, pid: u32, kind: &'static str, culprit: bool, group: Vec<u32>) -> Row {
+    Row {
+        win,
+        title: title.to_string(),
+        app: title.to_string(),
+        appid: String::new(),
+        pid,
+        pid_start: None,
+        owner: pid,
+        owner_start: None,
+        sure: true,
+        hint: String::new(),
+        kind,
+        window_hidden: false,
+        protection: Protection::None,
+        group_root: group.first().copied(),
+        group,
+        group_starts: HashMap::new(),
+        culprit,
+        state: String::new(),
+        age: if culprit { 6.0 } else { 0.0 },
+    }
+}
+
 fn cmd_standalone(args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let t0 = Instant::now();
     let mut theme_arg: Option<String> = None;
@@ -2869,11 +3594,7 @@ fn cmd_standalone(args: &[String]) -> i32 {
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
     let depth = screen.root_depth;
-    let scale = env::var("NFUA_CAD_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|&v| v > 0.0 && v <= 4.0)
-        .unwrap_or_else(|| detect_scale_strict(Some(&conn), screen_num));
+    let scale = resolve_scale(&conn, screen_num);
     let mon = x11_cad::primary_monitor(&conn, screen_num);
     let (win, gc) = match create_popup_window(
         &conn,
@@ -2916,11 +3637,21 @@ fn cmd_standalone(args: &[String]) -> i32 {
             model.power_open = true;
             model.focus_to(POWER_ROWS[0].0, true);
         }
+        "raw" => {
+            // Shot preset: a frozen full-screen game holds keyboard and mouse.
+            model.raw_kbd = true;
+            model.raw_ptr = true;
+            model.settling = false;
+            model.set_rows(vec![
+                shot_row(1, "Arena Shooter", 4242, "hung", true, vec![4242, 4243]),
+                shot_row(2, "Music Player", 5150, "window", false, Vec::new()),
+            ]);
+        }
         _ => {}
     }
 
     let mut surface = ShmSurface::new(&conn);
-    let _ = surface.ensure_size(&conn, scr_w as u32, scr_h as u32);
+    surface.ensure_size(&conn, scr_w as u32, scr_h as u32);
     render_page(&mut surface, &mut text_engine, &model, &lk, None);
     let _ = conn.map_window(win);
     let _ = surface.present(&conn, win, gc, depth);
@@ -2945,10 +3676,12 @@ fn cmd_standalone(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
@@ -3030,14 +3763,89 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_not_started_text_dry_run_wording() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _lk = crate::TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _restore = Restore(prev);
+
+        let _ = i18n::set_active_locale("en");
         assert_eq!(not_started_text("Could not start", "dry-run"), "Dry-run mode: nothing was started.");
         assert_eq!(not_started_text("Sign out could not start", "dry-run"), "Dry-run mode: nothing was started.");
         assert_eq!(not_started_text("Could not start", "display-fix is not installed"), "Could not start: display-fix is not installed");
+
+        let _ = i18n::set_active_locale("uk");
+        assert_ne!(not_started_text("Could not start", "dry-run"), "Dry-run mode: nothing was started.");
+        let lock_uk = i18n::tr("Lock");
+        assert_ne!(lock_uk, "Lock");
+        let m = Model::new(1920, 1080, 1.0, None);
+        let items = m.layout();
+        assert_eq!(items.iter().find(|it| it.id == "lock").map(|it| it.label.as_str()), Some(lock_uk));
+        assert_eq!(items.iter().find(|it| it.id == "cancel").map(|it| it.label.as_str()), Some(i18n::tr("Cancel")));
+        assert_eq!(actions::done_text("ts:taskbar"), i18n::tr("Restarting the taskbar\u{2026}"));
+        assert_eq!(hang::kind_text("hung"), i18n::tr("Not responding"));
+    }
+
+    #[test]
+    fn test_display_geom_change_resizes_the_page() {
+        let g4k = DisplayGeom {
+            scale: 2.0,
+            w: 3840,
+            h: 2160,
+            mon: (0, 0, 3840, 2160),
+        };
+        assert!(!g4k.differs(&g4k));
+        assert!(!g4k.differs(&DisplayGeom { scale: 2.0004, ..g4k }), "float noise is no change");
+        assert!(g4k.differs(&DisplayGeom { scale: 1.5, ..g4k }));
+        assert!(g4k.differs(&DisplayGeom { w: 1920, ..g4k }));
+        assert!(g4k.differs(&DisplayGeom { mon: (1920, 0, 1920, 1080), ..g4k }));
+
+        let mut m = Model::new(1920, 1080, 1.0, None);
+        let small = m.find("lock").expect("lock tile").rect;
+        g4k.apply(&mut m);
+        assert_eq!((m.s, m.w, m.h, m.mon), (2.0, 3840, 2160, (0, 0, 3840, 2160)));
+        let big = m.find("lock").expect("lock tile").rect;
+        assert_eq!((big.2, big.3), (small.2 * 2, small.3 * 2), "tiles follow the new scale");
+        // 150%: edges snapped with round(), never truncated.
+        DisplayGeom { scale: 1.5, ..g4k }.apply(&mut m);
+        assert_eq!(m.px(model::TILE_W), (model::TILE_W as f32 * 1.5).round() as i32);
+    }
+
+    #[test]
+    fn test_leaving_action_failures_are_worded() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _lk = crate::TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore(i18n::active_locale());
+        let _ = i18n::set_active_locale("en");
+        assert_eq!(
+            launch_not_started_text("taskmgr", "nfua-taskmgr is not installed"),
+            "Task Manager: Could not start (nfua-taskmgr is not installed)"
+        );
+        assert_eq!(launch_not_started_text("lock", "dry-run"), "Dry-run mode: nothing was started.");
+        assert_eq!(launch_failed_text("power:restart", 1), "Restart: Failed (exit 1)");
+        assert_eq!(launch_failed_text("switch", 2), "Switch user: Failed (exit 2)");
+        assert!(launch_watch_secs("switch") > launch_watch_secs("lock"));
+        let _ = i18n::set_active_locale("uk");
+        let uk = launch_failed_text("taskmgr", 3);
+        assert!(uk.contains(i18n::tr("Task Manager")) && uk.contains("exit 3"), "{uk}");
+        assert_ne!(uk, "Task Manager: Failed (exit 3)");
     }
 
     #[test]
@@ -3069,5 +3877,25 @@ mod tests {
         assert_eq!(eff.get("grab_settle_ms"), Some(&json!(150)));
         assert_eq!(eff.get("show_footer_limits"), Some(&json!(true)));
         assert_eq!(eff.get("end_wait_ms"), Some(&json!(2000)));
+    }
+
+    #[test]
+    fn test_lock_check_ignores_env_outside_test_and_test_mode_is_strict() {
+        // Outside test mode, NFUA_CAD_LOCKED=0 must never unlock (test override is only honoured in test mode),
+        // and lockwatch with fail_closed=true & query_logind=false fails closed when state is unknown.
+        let opts = lockwatch::LockCheckOptions {
+            fail_closed: true,
+            override_var: "NFUA_LOCK_STATE",
+            allow_test_override: Some(false),
+            marker_dir_override: Some(Path::new("/nonexistent-cad-lock-dir")),
+            query_logind: false,
+        };
+        assert_eq!(
+            lockwatch::session_lock_state(&opts),
+            lockwatch::LockState::UnknownFailClosed
+        );
+        assert!(lockwatch::session_lock_state(&opts).is_locked());
+        assert!(!is_session_locked_with(true, Some("0")));
+        assert!(is_session_locked_with(true, Some("1")));
     }
 }

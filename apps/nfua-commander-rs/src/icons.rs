@@ -110,13 +110,11 @@ impl CommanderIcons {
             return draw_yellow_folder_fallback(sz, e.hidden, e.is_link, false);
         }
 
-        if yellow_folders && browse_archives && is_archive(&e.name) {
-            if folder_set != "quick-access" {
-                if let Some(ic) =
-                    self.load_folder_set_icon(folder_set, "folder-archive", sz, e.hidden, e.is_link)
-                {
-                    return ic;
-                }
+        if yellow_folders && browse_archives && is_archive(&e.name) && folder_set != "quick-access" {
+            if let Some(ic) =
+                self.load_folder_set_icon(folder_set, "folder-archive", sz, e.hidden, e.is_link)
+            {
+                return ic;
             }
         }
 
@@ -449,7 +447,7 @@ pub fn mime_icon_candidates(e: &Entry) -> &'static [&'static str] {
 }
 
 fn apply_half_opacity(ic: &mut IconPixmap) {
-    for px in ic.rgba.chunks_exact_mut(4) {
+    for px in ic.rgba.as_chunks_mut::<4>().0 {
         px[3] /= 2;
     }
 }

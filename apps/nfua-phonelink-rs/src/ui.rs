@@ -2,6 +2,7 @@
 //! layout and renderer for NFUA Phone Link (Main Window + Quick-Reply Dialog)
 //! across 100%–200%+ HiDPI displays (`1366×768@100%`, `1920×1080@150%`, `3840×2160@200%`).
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -243,6 +244,53 @@ pub enum FocusField {
     NameInput,
 }
 
+pub fn tr_device_state_text(dev: &DeviceInfo) -> String {
+    match dev.state.as_str() {
+        "requested" => return i18n::tr("Pairing...").into(),
+        "requested-by-peer" => return i18n::tr("Wants to pair").into(),
+        _ => {}
+    }
+    if !dev.paired {
+        return i18n::tr("Not paired").into();
+    }
+    if !dev.reachable {
+        return i18n::tr("Not connected").into();
+    }
+    let mut text = i18n::tr("Connected").to_string();
+    if let Some(ref b) = dev.battery {
+        if b.charge >= 0 {
+            text.push_str(&format!(" · {}%", b.charge));
+            if b.charging {
+                text.push_str(i18n::tr(" (charging)"));
+            }
+        }
+    }
+    text
+}
+
+pub fn tr_transfer_label_text(tr: &TransferInfo) -> String {
+    let arrow = if tr.direction == "out" { "→" } else { "←" };
+    match tr.ok {
+        Some(true) => {
+            let verb = if tr.direction == "out" {
+                i18n::tr("Sent")
+            } else {
+                i18n::tr("Received")
+            };
+            format!("{arrow} {} — {verb}", tr.name)
+        }
+        Some(false) => {
+            let why = if tr.why.is_empty() {
+                std::borrow::Cow::Borrowed(i18n::tr("Failed"))
+            } else {
+                i18n::tr_dyn(&tr.why)
+            };
+            format!("{arrow} {} — {why}", tr.name)
+        }
+        None => format!("{arrow} {} — {}", tr.name, model::fmt_size(tr.total)),
+    }
+}
+
 /// Complete immutable snapshot of UI state passed to `render_main`.
 pub struct MainUiState<'a> {
     pub status: &'a StatusSnapshot,
@@ -443,6 +491,7 @@ fn draw_text_fit(
     }
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn draw_wrapped(
     surf: &mut ShmSurface,
@@ -554,9 +603,6 @@ fn draw_pill_button(
     fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, r, bg);
     if let Some(bcol) = border_opt {
         stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, r, bw, bcol);
-    } else if !tok.is_light && enabled && rect.w > r * 2 + 4 {
-        let spec = mix_rgb(bg, (255, 255, 255), 0.16);
-        surf.fill_rect(rect.x + r, rect.y + bw, rect.w - r * 2, bw, spec);
     }
 
     let metrics = text_engine.layout_line(label, 12.0, scale, role);
@@ -671,7 +717,7 @@ fn draw_battery_pill(
 ) -> i32 {
     let pct = bat.charge.clamp(0, 100);
     let label = if bat.charging {
-        format!("{pct}% · Charging")
+        format!("{pct}% · {}", i18n::tr("Charging"))
     } else {
         format!("{pct}%")
     };
@@ -811,7 +857,8 @@ fn draw_sidebar_nav_pill(
 
     let m = text_engine.layout_line(label, 12.0, scale, role);
     let baseline = rect.y + (rect.h + m.ascent_phys - m.descent_phys) / 2;
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         cx,
         baseline,
@@ -936,6 +983,22 @@ fn draw_line_edit(
     }
 }
 
+fn toggle_row_metrics(
+    text_engine: &mut TextEngine,
+    scale: f32,
+    w: i32,
+    label: &str,
+) -> (Vec<String>, i32, i32) {
+    let sw = px(36.0, scale);
+    let tx = px(6.0, scale);
+    let max_w = (w - tx - sw - px(16.0, scale)).max(px(80.0, scale));
+    let lines = wrap_lines(text_engine, label, 12.0, scale, FontRole::UiRegular, max_w);
+    let sm = text_engine.layout_line("Ag", 12.0, scale, FontRole::UiRegular);
+    let lh = sm.line_height_phys.max(px(16.0, scale));
+    let row_h = (lines.len() as i32 * lh + px(8.0, scale)).max(px(26.0, scale));
+    (lines, row_h, lh)
+}
+
 /// Code C settings preference row with `draw_toggle_switch` pill toggle on the right.
 #[allow(clippy::too_many_arguments)]
 fn draw_toggle_row(
@@ -947,7 +1010,8 @@ fn draw_toggle_row(
     y: i32,
     w: i32,
     row_h: i32,
-    label: &str,
+    lines: &[String],
+    lh: i32,
     checked: bool,
     enabled: bool,
     hovered: bool,
@@ -982,20 +1046,27 @@ fn draw_toggle_row(
     }
 
     let tx = x + px(6.0, scale);
+    let max_tx = sx - px(10.0, scale);
     let fg = if enabled { tok.text } else { pal.text_disabled };
-    let m = text_engine.layout_line(label, 12.0, scale, FontRole::UiRegular);
-    let baseline = y + (row_h + m.ascent_phys - m.descent_phys) / 2;
-    surf.draw_text(
-        text_engine,
-        tx,
-        baseline,
-        sx - px(10.0, scale),
-        label,
-        12.0,
-        scale,
-        FontRole::UiRegular,
-        fg,
-    );
+    let sm = text_engine.layout_line("Ag", 12.0, scale, FontRole::UiRegular);
+    let total_h = (lines.len() as i32 * lh).max(lh);
+    let mut ty = y + (row_h - total_h) / 2;
+    for ln in lines {
+        if !ln.is_empty() {
+            surf.draw_text(
+                text_engine,
+                tx,
+                ty + sm.ascent_phys,
+                max_tx,
+                ln,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                fg,
+            );
+        }
+        ty += lh;
+    }
     rect
 }
 
@@ -1037,24 +1108,18 @@ pub fn render_main(
     let online_count = devs.iter().filter(|d| d.paired && d.reachable).count();
 
     // "Devices" heading + right-aligned online status pill
-    let h2_m = text_engine.layout_line("Devices", 15.0, scale, FontRole::UiBold);
-    surf.draw_text(
-        text_engine,
-        pad_l + px(4.0, scale),
-        pad_t + h2_m.ascent_phys,
-        side_w - pad_r - px(74.0, scale),
-        "Devices",
-        15.0,
-        scale,
-        FontRole::UiBold,
-        tok.text,
-    );
-
+    let dev_heading = i18n::tr("Devices");
+    let h2_m = text_engine.layout_line(dev_heading, 15.0, scale, FontRole::UiBold);
     let count_badge_h = px(20.0, scale);
     let count_badge_y = pad_t + (h2_m.line_height_phys - count_badge_h) / 2;
     let (badge_txt, badge_bg, badge_bdr, badge_fg, badge_dot) = if online_count > 0 {
+        let online_lbl = if i18n::current_locale() == "en" {
+            "online".to_string()
+        } else {
+            i18n::tr("Online").to_lowercase()
+        };
         (
-            format!("{online_count} online"),
+            format!("{online_count} {online_lbl}"),
             pal.success_bg,
             pal.success_border,
             pal.success_text,
@@ -1077,7 +1142,20 @@ pub fn render_main(
         } else {
             0
         };
-    let count_x = (side_w - pad_r - est_bw).max(pad_l + px(90.0, scale));
+    let min_heading_space = (h2_m.width_phys + px(12.0, scale)).min(inner_side_w / 2);
+    let count_x = (side_w - pad_r - est_bw).max(pad_l + min_heading_space);
+    draw_text_fit(
+        surf,
+        text_engine,
+        pad_l + px(4.0, scale),
+        pad_t + h2_m.ascent_phys,
+        count_x - px(8.0, scale),
+        dev_heading,
+        15.0,
+        scale,
+        FontRole::UiBold,
+        tok.text,
+    );
     let _ = draw_badge_pill(
         surf,
         text_engine,
@@ -1115,33 +1193,51 @@ pub fn render_main(
     });
 
     if devs.is_empty() {
-        let empty_h = px(72.0, scale);
+        let empty_title = i18n::tr("No phones yet");
+        let empty_hint = i18n::tr("Click Look for phones below to scan your network.");
+        let m1 = text_engine.layout_line(empty_title, 12.5, scale, FontRole::UiBold);
+        let hm = text_engine.layout_line("Ag", 11.0, scale, FontRole::UiRegular);
+        let hlh = hm.line_height_phys.max(px(15.0, scale));
+        let hlines = wrap_lines(
+            text_engine,
+            empty_hint,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            (inner_side_w - px(24.0, scale)).max(40),
+        );
+        let empty_h =
+            (px(16.0, scale) + m1.line_height_phys + hlines.len() as i32 * hlh + px(14.0, scale))
+                .max(px(72.0, scale));
         if list_top + empty_h <= list_bottom {
             draw_card(surf, pad_l, list_top, inner_side_w, empty_h, scale, tok);
-            let m1 = text_engine.layout_line("No phones yet", 12.5, scale, FontRole::UiBold);
-            surf.draw_text(
+            draw_text_fit(
+                surf,
                 text_engine,
                 pad_l + px(12.0, scale),
                 list_top + px(14.0, scale) + m1.ascent_phys,
                 pad_l + inner_side_w - px(12.0, scale),
-                "No phones yet",
+                empty_title,
                 12.5,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
-            let _ = draw_wrapped(
-                surf,
-                text_engine,
-                pad_l + px(12.0, scale),
-                list_top + px(16.0, scale) + m1.line_height_phys,
-                inner_side_w - px(24.0, scale),
-                "Click Look for phones below to scan your network.",
-                11.0,
-                scale,
-                FontRole::UiRegular,
-                tok.muted,
-            );
+            let mut hy = list_top + px(16.0, scale) + m1.line_height_phys;
+            for ln in &hlines {
+                surf.draw_text(
+                    text_engine,
+                    pad_l + px(12.0, scale),
+                    hy + hm.ascent_phys,
+                    pad_l + inner_side_w - px(12.0, scale),
+                    ln,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    tok.muted,
+                );
+                hy += hlh;
+            }
         }
     } else {
         let row_h = px(56.0, scale);
@@ -1339,7 +1435,7 @@ pub fn render_main(
                     FontRole::UiBold,
                     tok.text,
                 );
-                let st_txt = dev.state_text();
+                let st_txt = tr_device_state_text(dev);
                 let st_col = if dev.paired && dev.reachable {
                     tok.success
                 } else if matches!(dev.state.as_str(), "requested" | "requested-by-peer") {
@@ -1402,7 +1498,7 @@ pub fn render_main(
         pal,
         scale,
         r_look,
-        "Look for phones",
+        i18n::tr("Look for phones"),
         Some(IconKind::Refresh),
         false,
         true,
@@ -1431,7 +1527,7 @@ pub fn render_main(
         pal,
         scale,
         r_how,
-        "How to connect",
+        i18n::tr("How to connect"),
         None,
         st.page == Page::Help,
         false,
@@ -1460,7 +1556,7 @@ pub fn render_main(
         pal,
         scale,
         r_set,
-        "Settings",
+        i18n::tr("Settings"),
         Some(IconKind::Settings),
         st.page == Page::Settings,
         false,
@@ -1603,7 +1699,8 @@ pub fn render_main(
     // Optional transient error toast pill at bottom-right
     if let Some(err) = st.error_text {
         if !err.is_empty() {
-            let em = text_engine.layout_line(err, 11.5, scale, FontRole::UiBold);
+            let err_disp = i18n::tr_dyn(err);
+            let em = text_engine.layout_line(&err_disp, 11.5, scale, FontRole::UiBold);
             let pad_x = px(14.0, scale);
             let eh = px(28.0, scale);
             let ew = (em.width_phys + pad_x * 2).min(rw);
@@ -1612,12 +1709,13 @@ pub fn render_main(
             let er = ModernTokens::radius_px(tok.r_pill, ew, eh, scale);
             fill_rounded_rect(surf, ex, ey, ew, eh, er, pal.danger_bg);
             stroke_rounded_rect(surf, ex, ey, ew, eh, er, px1(scale), pal.danger_border);
-            surf.draw_text(
+            draw_text_fit(
+                surf,
                 text_engine,
                 ex + pad_x,
                 ey + (eh + em.ascent_phys - em.descent_phys) / 2,
                 ex + ew - pad_x,
-                err,
+                &err_disp,
                 11.5,
                 scale,
                 FontRole::UiBold,
@@ -1636,18 +1734,24 @@ pub fn render_main(
         let r_drop = ModernTokens::radius_px(tok.r_card, ow, oh, scale);
         stroke_rounded_rect(surf, ox, oy, ow, oh, r_drop, b, tok.accent);
         let msg = if let Some(dev) = st.selected_device.and_then(|id| st.status.device(id)) {
-            format!("Drop files to send to {}", dev.name)
+            if i18n::current_locale() == "en" {
+                format!("Drop files to send to {}", dev.name)
+            } else {
+                format!("{} ({})", i18n::tr("Drop files to send to connected phone"), dev.name)
+            }
         } else {
-            "Drop files to send to connected phone".to_string()
+            i18n::tr("Drop files to send to connected phone").to_string()
         };
         let mm = text_engine.layout_line(&msg, 12.5, scale, FontRole::UiBold);
-        let bw = mm.width_phys + px(32.0, scale);
+        let max_bw = (w - side_w - px(24.0, scale)).max(px(120.0, scale));
+        let bw = (mm.width_phys + px(32.0, scale)).min(max_bw);
         let bh = px(38.0, scale);
         let bx = side_w + (w - side_w - bw) / 2;
         let by = h - bh - px(24.0, scale);
         let r_toast = ModernTokens::radius_px(tok.r_pill, bw, bh, scale);
         fill_rounded_rect(surf, bx, by, bw, bh, r_toast, tok.accent);
-        surf.draw_text(
+        draw_text_fit(
+            surf,
             text_engine,
             bx + px(16.0, scale),
             by + (bh + mm.ascent_phys - mm.descent_phys) / 2,
@@ -1678,13 +1782,15 @@ fn render_help_page(
 ) {
     let tok = &pal.tok;
     let ro = st.read_only_reason.is_some();
-    let h1_m = text_engine.layout_line("Connect your phone", 20.0, scale, FontRole::UiBold);
-    surf.draw_text(
+    let help_title = i18n::tr("Connect your phone");
+    let h1_m = text_engine.layout_line(help_title, 20.0, scale, FontRole::UiBold);
+    draw_text_fit(
+        surf,
         text_engine,
         rx,
         ry + h1_m.ascent_phys,
         rx + rw,
-        "Connect your phone",
+        help_title,
         20.0,
         scale,
         FontRole::UiBold,
@@ -1705,11 +1811,22 @@ fn render_help_page(
     } else {
         st.status.pc_name.as_str()
     };
+    let step1 = if i18n::current_locale() == "en" {
+        format!("On the phone, install the free app {PHONE_APP_NAME} ({stores}).")
+    } else {
+        format!("{}: {PHONE_APP_NAME} ({stores})", i18n::tr("Phone"))
+    };
+    let step3 = if i18n::current_locale() == "en" {
+        format!("Open the app: this PC shows up as “{pc_name}”. Pick it there and tap Pair, or pick the phone in the list here.")
+    } else {
+        format!("{}: “{pc_name}” — {}", i18n::tr("This PC"), i18n::tr("Pair"))
+    };
     let steps = [
-        format!("On the phone, install the free app {PHONE_APP_NAME} ({stores})."),
-        "Connect the phone to the same network as this PC.".to_string(),
-        format!("Open the app: this PC shows up as “{pc_name}”. Pick it there and tap Pair, or pick the phone in the list here."),
-        "Check that both screens show the same key, then accept on the other side.".to_string(),
+        step1,
+        i18n::tr("Connect the phone to the same network as this PC.").to_string(),
+        step3,
+        i18n::tr("Check that both screens show the same key, then accept on the other side.")
+            .to_string(),
     ];
     let badge_sz = px(22.0, scale);
     let step_text_x_off = badge_sz + px(10.0, scale);
@@ -1724,7 +1841,7 @@ fn render_help_page(
         steps_total_h += bh + px(8.0, scale);
         step_blocks.push(lines);
     }
-    let note_txt = "Some phones let the app send files, links and text to this PC only while it is open, and their system lets no app share the phone's notifications or messages.";
+    let note_txt = i18n::tr("Some phones let the app send files, links and text to this PC only while it is open, and their system lets no app share the phone's notifications or messages.");
     let note_lines = wrap_lines(text_engine, note_txt, 11.5, scale, FontRole::UiRegular, inner_w);
     let note_m = text_engine.layout_line("Ag", 11.5, scale, FontRole::UiRegular);
     let note_lh = note_m.line_height_phys.max(px(15.0, scale));
@@ -1792,12 +1909,13 @@ fn render_help_page(
     // ------------------------------------------------------------------
     // Card 2: Direct IP connection
     // ------------------------------------------------------------------
-    let lbl = "Phone's address on this network";
+    let lbl = i18n::tr("Phone's address on this network");
     let lbl_m = text_engine.layout_line(lbl, 12.5, scale, FontRole::UiBold);
     let row_h = px(30.0, scale);
     let gap = px(10.0, scale);
-    let btn_w = measure_button_width(text_engine, scale, "Connect", false, 92.0, true);
-    let hint_txt = "If the phone and this PC do not see each other, type the address the phone app shows for the phone (or the one the router lists for it).";
+    let conn_lbl = i18n::tr("Connect");
+    let btn_w = measure_button_width(text_engine, scale, conn_lbl, false, 92.0, true).min(inner_w / 2);
+    let hint_txt = i18n::tr("If the phone and this PC do not see each other, type the address the phone app shows for the phone (or the one the router lists for it).");
     let hint_lines = wrap_lines(text_engine, hint_txt, 11.5, scale, FontRole::UiRegular, inner_w);
     let hint_h = hint_lines.len() as i32 * note_lh;
     let addr_card_h =
@@ -1805,7 +1923,8 @@ fn render_help_page(
     draw_card(surf, rx, ry, rw, addr_card_h, scale, tok);
 
     let mut ay = ry + card_pad_y;
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         rx + card_pad_x,
         ay + lbl_m.ascent_phys,
@@ -1832,7 +1951,7 @@ fn render_help_page(
         scale,
         input_rect,
         st.addr_field,
-        "the IP address the phone app shows",
+        i18n::tr("the IP address the phone app shows"),
         !ro,
         st.focus == FocusField::AddrInput,
         st.hover == Some(&WidgetId::AddrInput),
@@ -1859,7 +1978,7 @@ fn render_help_page(
         pal,
         scale,
         btn_rect,
-        "Connect",
+        conn_lbl,
         None,
         !ro,
         st.hover == Some(&WidgetId::AddrConnect),
@@ -1894,9 +2013,9 @@ fn render_help_page(
     // ------------------------------------------------------------------
     // Card 3: Firewall helper (responsive stack on narrow panes)
     // ------------------------------------------------------------------
-    let fw_label = "Allow through the firewall...";
-    let fw_w = measure_button_width(text_engine, scale, fw_label, true, 168.0, false);
-    let q_txt = "Does the phone not find this PC?";
+    let fw_label = i18n::tr("Allow through the firewall...");
+    let fw_w = measure_button_width(text_engine, scale, fw_label, true, 168.0, false).min(inner_w);
+    let q_txt = i18n::tr("Does the phone not find this PC?");
     let qm = text_engine.layout_line(q_txt, 12.0, scale, FontRole::UiRegular);
     let stack_fw = qm.width_phys + fw_w + px(16.0, scale) > inner_w;
     let fw_card_h = if stack_fw {
@@ -2043,20 +2162,20 @@ fn render_device_page(
         );
         let (st_lbl, st_bg, st_bdr, st_fg, st_dot) = match dev.state.as_str() {
             "requested" => (
-                "Pairing...",
+                i18n::tr("Pairing..."),
                 pal.warning_bg,
                 pal.warning_border,
                 pal.warning_text,
                 Some(tok.warning),
             ),
             "requested-by-peer" => (
-                "Wants to pair",
+                i18n::tr("Wants to pair"),
                 tok.accent_soft,
                 tok.accent,
                 tok.accent,
                 Some(tok.accent),
             ),
-            _ => ("Not paired", tok.card2, tok.border, tok.muted, Some(tok.muted)),
+            _ => (i18n::tr("Not paired"), tok.card2, tok.border, tok.muted, Some(tok.muted)),
         };
         let _ = draw_badge_pill(
             surf,
@@ -2078,13 +2197,25 @@ fn render_device_page(
         // Pairing Card (verification key + full-pill Pair / Refuse / Cancel)
         // ------------------------------------------------------------------
         let pair_msg = match dev.state.as_str() {
-            "requested" => "Check that the phone shows this key, then accept there:".to_string(),
-            "requested-by-peer" => format!(
-                "{} wants to pair with this PC. Pair only if the phone shows this key:",
-                dev.name
-            ),
-            _ if !up => "The phone is not connected.".to_string(),
-            _ => "This phone is not paired with this PC. Pairing lets it share notifications, files, links and the clipboard with this PC.".to_string(),
+            "requested" => i18n::tr("Check that the phone shows this key, then accept there:")
+                .to_string(),
+            "requested-by-peer" => {
+                if i18n::current_locale() == "en" {
+                    format!(
+                        "{} wants to pair with this PC. Pair only if the phone shows this key:",
+                        dev.name
+                    )
+                } else {
+                    format!(
+                        "{}: {} — {}",
+                        dev.name,
+                        i18n::tr("Wants to pair"),
+                        i18n::tr("Check that the phone shows this key, then accept there:")
+                    )
+                }
+            }
+            _ if !up => i18n::tr("The phone is not connected.").to_string(),
+            _ => i18n::tr("This phone is not paired with this PC. Pairing lets it share notifications, files, links and the clipboard with this PC.").to_string(),
         };
         let show_key = dev.key.as_ref().is_some_and(|k| !k.is_empty())
             && matches!(dev.state.as_str(), "requested" | "requested-by-peer");
@@ -2127,8 +2258,9 @@ fn render_device_page(
 
         if show_key {
             if let Some(ref key) = dev.key {
+                let copy_hint = i18n::tr("Click to copy");
                 let km = text_engine.layout_line(key, 26.0, scale, FontRole::UiBold);
-                let hint_m = text_engine.layout_line("Click to copy", 11.0, scale, FontRole::UiRegular);
+                let hint_m = text_engine.layout_line(copy_hint, 11.0, scale, FontRole::UiRegular);
                 let kw = (km.width_phys + hint_m.width_phys + px(54.0, scale))
                     .max(px(220.0, scale))
                     .min(inner_w);
@@ -2180,7 +2312,7 @@ fn render_device_page(
                     krect.x + krect.w - hint_m.width_phys - px(14.0, scale),
                     krect.y + (krect.h + hint_m.ascent_phys - hint_m.descent_phys) / 2,
                     krect.x + krect.w - px(8.0, scale),
-                    "Click to copy",
+                    copy_hint,
                     11.0,
                     scale,
                     FontRole::UiRegular,
@@ -2198,8 +2330,11 @@ fn render_device_page(
         }
 
         let mut bx = rx + card_pad_x;
+        let pair_lbl = i18n::tr("Pair");
+        let refuse_lbl = i18n::tr("Refuse");
+        let cancel_lbl = i18n::tr("Cancel");
         if matches!(dev.state.as_str(), "unpaired" | "requested-by-peer") {
-            let bw = measure_button_width(text_engine, scale, "Pair", false, 92.0, true);
+            let bw = measure_button_width(text_engine, scale, pair_lbl, false, 92.0, true).min(inner_w);
             let brect = Rect { x: bx, y: cy, w: bw, h: btn_h };
             let en = !ro && up;
             draw_pill_button(
@@ -2209,7 +2344,7 @@ fn render_device_page(
                 pal,
                 scale,
                 brect,
-                "Pair",
+                pair_lbl,
                 None,
                 en,
                 st.hover == Some(&WidgetId::PairBtn),
@@ -2226,7 +2361,7 @@ fn render_device_page(
             bx += bw + btn_gap;
         }
         if dev.state == "requested-by-peer" {
-            let bw = measure_button_width(text_engine, scale, "Refuse", false, 92.0, false);
+            let bw = measure_button_width(text_engine, scale, refuse_lbl, false, 92.0, false).min(inner_w);
             let brect = Rect { x: bx, y: cy, w: bw, h: btn_h };
             let en = !ro && up;
             draw_pill_button(
@@ -2236,7 +2371,7 @@ fn render_device_page(
                 pal,
                 scale,
                 brect,
-                "Refuse",
+                refuse_lbl,
                 None,
                 en,
                 st.hover == Some(&WidgetId::RefuseBtn),
@@ -2252,7 +2387,7 @@ fn render_device_page(
             });
         }
         if dev.state == "requested" {
-            let bw = measure_button_width(text_engine, scale, "Cancel", false, 92.0, false);
+            let bw = measure_button_width(text_engine, scale, cancel_lbl, false, 92.0, false).min(inner_w);
             let brect = Rect { x: bx, y: cy, w: bw, h: btn_h };
             let en = !ro && up;
             draw_pill_button(
@@ -2262,7 +2397,7 @@ fn render_device_page(
                 pal,
                 scale,
                 brect,
-                "Cancel",
+                cancel_lbl,
                 None,
                 en,
                 st.hover == Some(&WidgetId::CancelPairBtn),
@@ -2284,9 +2419,12 @@ fn render_device_page(
     // Paired Device Hero Card + Quick-Action Pill Bar
     // (Preserves exact 200% HiDPI XTest hit coordinates for RingBtn!)
     // ------------------------------------------------------------------
-    let w_send = measure_button_width(text_engine, scale, "Send files...", true, 114.0, false);
-    let w_clip = measure_button_width(text_engine, scale, "Send clipboard", true, 130.0, false);
-    let w_ring = measure_button_width(text_engine, scale, "Ring phone", true, 112.0, false);
+    let lbl_send = i18n::tr("Send files...");
+    let lbl_clip = i18n::tr("Send clipboard");
+    let lbl_ring = i18n::tr("Ring phone");
+    let w_send = measure_button_width(text_engine, scale, lbl_send, true, 114.0, false);
+    let w_clip = measure_button_width(text_engine, scale, lbl_clip, true, 130.0, false);
+    let w_ring = measure_button_width(text_engine, scale, lbl_ring, true, 112.0, false);
 
     let hy = ry + card_pad_y;
     let div_y = hy + header_h + px(6.0, scale);
@@ -2311,7 +2449,7 @@ fn render_device_page(
     let r_ring = Rect { x: bx, y: by, w: w_ring.min(inner_w), h: btn_h };
     let btns_bottom = by + btn_h;
 
-    let away_msg = "The phone is not connected. Open the phone app with the phone on the same network as this PC.";
+    let away_msg = i18n::tr("The phone is not connected. Open the phone app with the phone on the same network as this PC.");
     let away_lines = if !up {
         wrap_lines(
             text_engine,
@@ -2393,7 +2531,7 @@ fn render_device_page(
             badge_y,
             badge_h,
             (max_x - pill_x).max(badge_h),
-            "Connected",
+            i18n::tr("Connected"),
             pal.success_bg,
             pal.success_border,
             pal.success_text,
@@ -2408,7 +2546,7 @@ fn render_device_page(
             badge_y,
             badge_h,
             (max_x - pill_x).max(badge_h),
-            "Not connected",
+            i18n::tr("Not connected"),
             tok.card2,
             tok.border,
             tok.muted,
@@ -2466,7 +2604,7 @@ fn render_device_page(
         pal,
         scale,
         r_send,
-        "Send files...",
+        lbl_send,
         Some(IconKind::Send),
         send_en,
         st.hover == Some(&WidgetId::SendFilesBtn),
@@ -2488,7 +2626,7 @@ fn render_device_page(
         pal,
         scale,
         r_clip,
-        "Send clipboard",
+        lbl_clip,
         Some(IconKind::Clipboard),
         send_en,
         st.hover == Some(&WidgetId::SendClipboardBtn),
@@ -2511,7 +2649,7 @@ fn render_device_page(
         pal,
         scale,
         r_ring,
-        "Ring phone",
+        lbl_ring,
         Some(IconKind::Ring),
         ring_en,
         st.hover == Some(&WidgetId::RingBtn),
@@ -2571,13 +2709,14 @@ fn render_device_page(
         .take(6)
         .collect();
     if !dev_transfers.is_empty() && ry + px(64.0, scale) < bottom_limit - footer_reserve {
-        let th_m = text_engine.layout_line("Transfers", 14.0, scale, FontRole::UiBold);
+        let tr_heading = i18n::tr("Transfers");
+        let th_m = text_engine.layout_line(tr_heading, 14.0, scale, FontRole::UiBold);
         surf.draw_text(
             text_engine,
             rx,
             ry + th_m.ascent_phys,
-            rx + rw,
-            "Transfers",
+            rx + rw - px(52.0, scale),
+            tr_heading,
             14.0,
             scale,
             FontRole::UiBold,
@@ -2615,13 +2754,14 @@ fn render_device_page(
             if idx > 0 {
                 surf.fill_rect(rx + card_pad_x, ty, inner_w, px1(scale), tok.border);
             }
-            let lbl = tr.label_text();
+            let lbl = tr_transfer_label_text(tr);
             let fg = if tr.ok == Some(false) {
                 tok.danger
             } else {
                 tok.text
             };
-            surf.draw_text(
+            draw_text_fit(
+                surf,
                 text_engine,
                 rx + card_pad_x,
                 ty + (row_h + sm.ascent_phys - sm.descent_phys) / 2,
@@ -2669,13 +2809,14 @@ fn render_device_page(
         .filter(|n| n.device_id.is_empty() || n.device_id == dev.id)
         .collect();
     if !dev_notes.is_empty() && ry + px(78.0, scale) < bottom_limit - footer_reserve {
-        let nh_m = text_engine.layout_line("Notifications", 14.0, scale, FontRole::UiBold);
+        let notifs_heading = i18n::tr("Notifications");
+        let nh_m = text_engine.layout_line(notifs_heading, 14.0, scale, FontRole::UiBold);
         surf.draw_text(
             text_engine,
             rx,
             ry + nh_m.ascent_phys,
-            rx + rw,
-            "Notifications",
+            rx + rw - px(52.0, scale),
+            notifs_heading,
             14.0,
             scale,
             FontRole::UiBold,
@@ -2767,8 +2908,10 @@ fn render_device_page(
                 },
             );
 
-            let dis_w = measure_button_width(text_engine, scale, "Dismiss", false, 72.0, false);
-            let rep_w = measure_button_width(text_engine, scale, "Reply", false, 64.0, true);
+            let dis_lbl = i18n::tr("Dismiss");
+            let rep_lbl = i18n::tr("Reply");
+            let dis_w = measure_button_width(text_engine, scale, dis_lbl, false, 72.0, false);
+            let rep_w = measure_button_width(text_engine, scale, rep_lbl, false, 64.0, true);
             let btn_area_w = if note.reply_id.is_some() {
                 dis_w + rep_w + px(22.0, scale)
             } else {
@@ -2856,7 +2999,7 @@ fn render_device_page(
                 pal,
                 scale,
                 dis_rect,
-                "Dismiss",
+                dis_lbl,
                 None,
                 !ro,
                 st.hover == Some(&dis_id),
@@ -2889,7 +3032,7 @@ fn render_device_page(
                     pal,
                     scale,
                     rep_rect,
-                    "Reply",
+                    rep_lbl,
                     None,
                     !ro && up,
                     st.hover == Some(&rep_id),
@@ -2929,8 +3072,9 @@ fn render_device_page(
     }
 
     // Bottom-left danger-tinted "Unpair this phone" pill button
+    let unpair_lbl = i18n::tr("Unpair this phone");
     let unpair_h = px(28.0, scale);
-    let unpair_w = measure_button_width(text_engine, scale, "Unpair this phone", false, 130.0, false);
+    let unpair_w = measure_button_width(text_engine, scale, unpair_lbl, false, 130.0, false).min(rw);
     let r_unpair = Rect {
         x: rx,
         y: bottom_limit - unpair_h,
@@ -2944,7 +3088,7 @@ fn render_device_page(
         pal,
         scale,
         r_unpair,
-        "Unpair this phone",
+        unpair_lbl,
         None,
         !ro,
         st.hover == Some(&WidgetId::UnpairLink),
@@ -2976,13 +3120,15 @@ fn render_settings_page(
 ) {
     let tok = &pal.tok;
     let ro = st.read_only_reason.is_some();
-    let h1_m = text_engine.layout_line("Settings", 20.0, scale, FontRole::UiBold);
-    surf.draw_text(
+    let set_title = i18n::tr("Settings");
+    let h1_m = text_engine.layout_line(set_title, 20.0, scale, FontRole::UiBold);
+    draw_text_fit(
+        surf,
         text_engine,
         rx,
         ry + h1_m.ascent_phys,
         rx + rw,
-        "Settings",
+        set_title,
         20.0,
         scale,
         FontRole::UiBold,
@@ -2993,7 +3139,8 @@ fn render_settings_page(
     let card_pad_x = px(14.0, scale);
     let card_pad_y = px(10.0, scale);
     let inner_w = (rw - card_pad_x * 2).max(120);
-    let h2_m = text_engine.layout_line("This PC's name on the phone", 13.0, scale, FontRole::UiBold);
+    let pc_name_heading = i18n::tr("This PC's name on the phone");
+    let h2_m = text_engine.layout_line(pc_name_heading, 13.0, scale, FontRole::UiBold);
 
     // ------------------------------------------------------------------
     // Card 1: PC Identity / Rename
@@ -3004,12 +3151,13 @@ fn render_settings_page(
     draw_card(surf, rx, ry, rw, name_card_h, scale, tok);
 
     let mut cy = ry + card_pad_y;
-    surf.draw_text(
+    draw_text_fit(
+        surf,
         text_engine,
         rx + card_pad_x,
         cy + h2_m.ascent_phys,
         rx + rw - card_pad_x,
-        "This PC's name on the phone",
+        pc_name_heading,
         13.0,
         scale,
         FontRole::UiBold,
@@ -3017,7 +3165,8 @@ fn render_settings_page(
     );
     cy += h2_m.line_height_phys + px(6.0, scale);
 
-    let rename_w = measure_button_width(text_engine, scale, "Rename", false, 88.0, true);
+    let rename_lbl = i18n::tr("Rename");
+    let rename_w = measure_button_width(text_engine, scale, rename_lbl, false, 88.0, true).min(inner_w / 2);
     let name_w = (inner_w - rename_w - gap).max(px(120.0, scale));
     let name_rect = Rect {
         x: rx + card_pad_x,
@@ -3032,7 +3181,7 @@ fn render_settings_page(
         scale,
         name_rect,
         st.name_field,
-        "PC name",
+        i18n::tr("PC name"),
         !ro,
         st.focus == FocusField::NameInput,
         st.hover == Some(&WidgetId::NameInput),
@@ -3059,7 +3208,7 @@ fn render_settings_page(
         pal,
         scale,
         ren_rect,
-        "Rename",
+        rename_lbl,
         None,
         !ro,
         st.hover == Some(&WidgetId::RenameBtn),
@@ -3078,18 +3227,26 @@ fn render_settings_page(
     // ------------------------------------------------------------------
     // Card 2: Preferences (Code C `draw_toggle_switch` toggle rows)
     // ------------------------------------------------------------------
-    let toggle_h = px(26.0, scale);
-    let prefs_card_h =
-        card_pad_y * 2 + h2_m.line_height_phys + px(6.0, scale) + OPTION_ITEMS.len() as i32 * toggle_h;
+    let option_rows: Vec<(&'static str, Vec<String>, i32, i32)> = OPTION_ITEMS
+        .iter()
+        .map(|&(key, label)| {
+            let (lines, rh, lh) = toggle_row_metrics(text_engine, scale, inner_w, i18n::tr(label));
+            (key, lines, rh, lh)
+        })
+        .collect();
+    let opts_total_h: i32 = option_rows.iter().map(|r| r.2).sum();
+    let prefs_card_h = card_pad_y * 2 + h2_m.line_height_phys + px(6.0, scale) + opts_total_h;
     draw_card(surf, rx, ry, rw, prefs_card_h, scale, tok);
 
     cy = ry + card_pad_y;
-    surf.draw_text(
+    let what_heading = i18n::tr("What Phone Link does");
+    draw_text_fit(
+        surf,
         text_engine,
         rx + card_pad_x,
         cy + h2_m.ascent_phys,
         rx + rw - card_pad_x,
-        "What Phone Link does",
+        what_heading,
         13.0,
         scale,
         FontRole::UiBold,
@@ -3097,7 +3254,7 @@ fn render_settings_page(
     );
     cy += h2_m.line_height_phys + px(6.0, scale);
 
-    for (idx, &(key, label)) in OPTION_ITEMS.iter().enumerate() {
+    for (idx, (key, lines, th, lh)) in option_rows.iter().enumerate() {
         if idx > 0 {
             surf.fill_rect(
                 rx + card_pad_x + px(4.0, scale),
@@ -3107,7 +3264,7 @@ fn render_settings_page(
                 tok.border,
             );
         }
-        let wid = WidgetId::OptionCheck(key.to_string());
+        let wid = WidgetId::OptionCheck((*key).to_string());
         let checked = st.status.settings.get_bool(key).unwrap_or(true);
         let crect = draw_toggle_row(
             surf,
@@ -3117,8 +3274,9 @@ fn render_settings_page(
             rx + card_pad_x,
             cy,
             inner_w,
-            toggle_h,
-            label,
+            *th,
+            lines,
+            *lh,
             checked,
             !ro,
             st.hover == Some(&wid),
@@ -3130,55 +3288,119 @@ fn render_settings_page(
             is_link: true,
             is_input: false,
         });
-        cy += toggle_h;
+        cy += *th;
     }
     ry += prefs_card_h + px(10.0, scale);
 
     // ------------------------------------------------------------------
-    // Card 3: Received Files Folder + Firewall Helper
+    // Card 3: Received Files Folder + Firewall Helper (responsive rows)
     // ------------------------------------------------------------------
-    let div_pad = px(9.0, scale);
-    let net_card_h = card_pad_y * 2 + row_h * 2 + div_pad;
-    draw_card(surf, rx, ry, rw, net_card_h, scale, tok);
-
-    cy = ry + card_pad_y;
-    let chg_w = measure_button_width(text_engine, scale, "Change...", false, 88.0, false);
-    let chg_rect = Rect {
-        x: rx + rw - card_pad_x - chg_w,
-        y: cy,
-        w: chg_w,
-        h: row_h,
-    };
-    let rx_lbl = "Received files go to:";
-    let rm = text_engine.layout_line(rx_lbl, 12.0, scale, FontRole::UiRegular);
-    let base_y = cy + (row_h + rm.ascent_phys - rm.descent_phys) / 2;
-    surf.draw_text(
-        text_engine,
-        rx + card_pad_x,
-        base_y,
-        rx + card_pad_x + rm.width_phys + px(6.0, scale),
-        rx_lbl,
-        12.0,
-        scale,
-        FontRole::UiRegular,
-        tok.text,
-    );
+    let chg_lbl = i18n::tr("Change...");
+    let chg_w = measure_button_width(text_engine, scale, chg_lbl, false, 88.0, false).min(inner_w);
+    let rx_lbl = i18n::tr("Received files go to:");
     let folder_txt = if st.status.settings.downloads.is_empty() {
-        "the Downloads folder"
+        i18n::tr("the Downloads folder")
     } else {
         st.status.settings.downloads.as_str()
     };
-    surf.draw_text(
-        text_engine,
-        rx + card_pad_x + rm.width_phys + px(8.0, scale),
-        base_y,
-        chg_rect.x - px(8.0, scale),
-        folder_txt,
-        12.0,
-        scale,
-        FontRole::UiRegular,
-        tok.muted,
-    );
+    let rm = text_engine.layout_line(rx_lbl, 12.0, scale, FontRole::UiRegular);
+    let fm = text_engine.layout_line(folder_txt, 12.0, scale, FontRole::UiRegular);
+    let min_folder_w = fm.width_phys.min(px(120.0, scale));
+    let stack_rx = rm.width_phys + px(18.0, scale) + min_folder_w + chg_w > inner_w;
+    let rx_row_h = if stack_rx {
+        rm.line_height_phys + px(6.0, scale) + row_h
+    } else {
+        row_h
+    };
+
+    let fw_txt = i18n::tr("The firewall must let phones on this network reach Phone Link.");
+    let fw_label = i18n::tr("Allow through the firewall...");
+    let fw_w = measure_button_width(text_engine, scale, fw_label, true, 164.0, false).min(inner_w);
+    let fw_m = text_engine.layout_line(fw_txt, 12.0, scale, FontRole::UiRegular);
+    let fw_lh = fw_m.line_height_phys.max(px(16.0, scale));
+    let stack_fw = fw_m.width_phys + fw_w + px(16.0, scale) > inner_w;
+    let fw_lines = if stack_fw {
+        wrap_lines(text_engine, fw_txt, 12.0, scale, FontRole::UiRegular, inner_w)
+    } else {
+        Vec::new()
+    };
+    let fw_row_h = if stack_fw {
+        fw_lines.len() as i32 * fw_lh + px(8.0, scale) + row_h
+    } else {
+        row_h
+    };
+
+    let div_pad = px(10.0, scale);
+    let net_card_h = card_pad_y * 2 + rx_row_h + div_pad + fw_row_h;
+    draw_card(surf, rx, ry, rw, net_card_h, scale, tok);
+
+    cy = ry + card_pad_y;
+    let chg_rect = if stack_rx {
+        draw_text_fit(
+            surf,
+            text_engine,
+            rx + card_pad_x,
+            cy + rm.ascent_phys,
+            rx + rw - card_pad_x,
+            rx_lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.text,
+        );
+        let btn_y = cy + rm.line_height_phys + px(6.0, scale);
+        let r = Rect {
+            x: rx + rw - card_pad_x - chg_w,
+            y: btn_y,
+            w: chg_w,
+            h: row_h,
+        };
+        draw_text_fit(
+            surf,
+            text_engine,
+            rx + card_pad_x,
+            btn_y + (row_h + fm.ascent_phys - fm.descent_phys) / 2,
+            r.x - px(8.0, scale),
+            folder_txt,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.muted,
+        );
+        r
+    } else {
+        let r = Rect {
+            x: rx + rw - card_pad_x - chg_w,
+            y: cy,
+            w: chg_w,
+            h: row_h,
+        };
+        let base_y = cy + (row_h + rm.ascent_phys - rm.descent_phys) / 2;
+        surf.draw_text(
+            text_engine,
+            rx + card_pad_x,
+            base_y,
+            rx + card_pad_x + rm.width_phys + px(6.0, scale),
+            rx_lbl,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.text,
+        );
+        draw_text_fit(
+            surf,
+            text_engine,
+            rx + card_pad_x + rm.width_phys + px(8.0, scale),
+            base_y,
+            r.x - px(8.0, scale),
+            folder_txt,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.muted,
+        );
+        r
+    };
     draw_pill_button(
         surf,
         text_engine,
@@ -3186,7 +3408,7 @@ fn render_settings_page(
         pal,
         scale,
         chg_rect,
-        "Change...",
+        chg_lbl,
         None,
         !ro,
         st.hover == Some(&WidgetId::FolderBtn),
@@ -3201,29 +3423,52 @@ fn render_settings_page(
         is_input: false,
     });
 
-    cy += row_h + px(4.0, scale);
+    cy += rx_row_h + px(4.0, scale);
     surf.fill_rect(rx + card_pad_x, cy, inner_w, px1(scale), tok.border);
-    cy += px(5.0, scale);
+    cy += px(6.0, scale);
 
-    let fw_label = "Allow through the firewall...";
-    let fw_w = measure_button_width(text_engine, scale, fw_label, true, 164.0, false);
-    let fw_rect = Rect {
-        x: rx + rw - card_pad_x - fw_w,
-        y: cy,
-        w: fw_w,
-        h: row_h,
+    let fw_rect = if stack_fw {
+        let mut fy = cy;
+        for ln in &fw_lines {
+            surf.draw_text(
+                text_engine,
+                rx + card_pad_x,
+                fy + fw_m.ascent_phys,
+                rx + rw - card_pad_x,
+                ln,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                tok.text,
+            );
+            fy += fw_lh;
+        }
+        Rect {
+            x: rx + card_pad_x,
+            y: fy + px(6.0, scale),
+            w: fw_w,
+            h: row_h,
+        }
+    } else {
+        let r = Rect {
+            x: rx + rw - card_pad_x - fw_w,
+            y: cy,
+            w: fw_w,
+            h: row_h,
+        };
+        surf.draw_text(
+            text_engine,
+            rx + card_pad_x,
+            cy + (row_h + fw_m.ascent_phys - fw_m.descent_phys) / 2,
+            r.x - px(10.0, scale),
+            fw_txt,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            tok.text,
+        );
+        r
     };
-    surf.draw_text(
-        text_engine,
-        rx + card_pad_x,
-        cy + (row_h + rm.ascent_phys - rm.descent_phys) / 2,
-        fw_rect.x - px(10.0, scale),
-        "The firewall must let phones on this network reach Phone Link.",
-        12.0,
-        scale,
-        FontRole::UiRegular,
-        tok.text,
-    );
     draw_pill_button(
         surf,
         text_engine,
@@ -3251,7 +3496,11 @@ fn render_settings_page(
     // Fingerprint strip (when space permits)
     // ------------------------------------------------------------------
     if !st.status.fingerprint.is_empty() && ry + px(34.0, scale) <= bottom_limit {
-        let fp_text = format!("This PC's key: {}", st.status.fingerprint);
+        let fp_text = if i18n::current_locale() == "en" {
+            format!("This PC's key: {}", st.status.fingerprint)
+        } else {
+            format!("{}: {}", i18n::tr("Key"), st.status.fingerprint)
+        };
         let fp_lines = wrap_lines(
             text_engine,
             &fp_text,
@@ -3305,8 +3554,12 @@ fn render_offline_page(
     let card_pad_y = px(16.0, scale);
     let inner_w = (rw - card_pad_x * 2).max(120);
     let badge_h = px(22.0, scale);
-    let h1_m = text_engine.layout_line("Phone Link is not running", 20.0, scale, FontRole::UiBold);
-    let body_txt = "The part of Phone Link that talks to your phones runs in the background. It starts when you open Phone Link, and by itself when you sign in once a phone is paired.";
+    let offline_title = i18n::tr("Phone Link is not running");
+    let h1_lines = wrap_lines(text_engine, offline_title, 20.0, scale, FontRole::UiBold, inner_w);
+    let h1_m = text_engine.layout_line("Ag", 20.0, scale, FontRole::UiBold);
+    let h1_lh = h1_m.line_height_phys.max(px(26.0, scale));
+    let h1_h = h1_lines.len() as i32 * h1_lh;
+    let body_txt = i18n::tr("The part of Phone Link that talks to your phones runs in the background. It starts when you open Phone Link, and by itself when you sign in once a phone is paired.");
     let body_lines = wrap_lines(text_engine, body_txt, 12.0, scale, FontRole::UiRegular, inner_w);
     let bm = text_engine.layout_line("Ag", 12.0, scale, FontRole::UiRegular);
     let blh = bm.line_height_phys.max(px(16.0, scale));
@@ -3316,7 +3569,7 @@ fn render_offline_page(
     let card_h = card_pad_y * 2
         + badge_h
         + px(10.0, scale)
-        + h1_m.line_height_phys
+        + h1_h
         + px(10.0, scale)
         + body_h
         + px(16.0, scale)
@@ -3332,7 +3585,7 @@ fn render_offline_page(
         cy,
         badge_h,
         inner_w,
-        "Background service stopped",
+        i18n::tr("Background service stopped"),
         pal.warning_bg,
         pal.warning_border,
         pal.warning_text,
@@ -3340,18 +3593,21 @@ fn render_offline_page(
     );
     cy += badge_h + px(10.0, scale);
 
-    surf.draw_text(
-        text_engine,
-        rx + card_pad_x,
-        cy + h1_m.ascent_phys,
-        rx + rw - card_pad_x,
-        "Phone Link is not running",
-        20.0,
-        scale,
-        FontRole::UiBold,
-        tok.text,
-    );
-    cy += h1_m.line_height_phys + px(10.0, scale);
+    for ln in &h1_lines {
+        surf.draw_text(
+            text_engine,
+            rx + card_pad_x,
+            cy + h1_m.ascent_phys,
+            rx + rw - card_pad_x,
+            ln,
+            20.0,
+            scale,
+            FontRole::UiBold,
+            tok.text,
+        );
+        cy += h1_lh;
+    }
+    cy += px(10.0, scale);
 
     for ln in &body_lines {
         surf.draw_text(
@@ -3369,7 +3625,8 @@ fn render_offline_page(
     }
     cy += px(16.0, scale);
 
-    let bw = measure_button_width(text_engine, scale, "Start Phone Link", false, 140.0, true);
+    let start_lbl = i18n::tr("Start Phone Link");
+    let bw = measure_button_width(text_engine, scale, start_lbl, false, 140.0, true).min(inner_w);
     let brect = Rect {
         x: rx + card_pad_x,
         y: cy,
@@ -3383,7 +3640,7 @@ fn render_offline_page(
         pal,
         scale,
         brect,
-        "Start Phone Link",
+        start_lbl,
         None,
         !ro,
         st.hover == Some(&WidgetId::StartDaemonBtn),
@@ -3440,7 +3697,7 @@ pub fn render_reply(
     } else if !st.app.is_empty() {
         st.app
     } else {
-        "Message"
+        i18n::tr("Message")
     };
 
     // Incoming message header card
@@ -3553,12 +3810,13 @@ pub fn render_reply(
     let ty = edit_rect.y + px(10.0, scale);
     let tw = (edit_rect.w - px(20.0, scale)).max(40);
     if st.field.text.is_empty() {
-        surf.draw_text(
+        draw_text_fit(
+            surf,
             text_engine,
             tx,
             ty + sm.ascent_phys,
             tx + tw,
-            "Your reply",
+            i18n::tr("Your reply"),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3620,13 +3878,15 @@ pub fn render_reply(
     });
 
     if let Some(note) = st.note {
-        let nm = text_engine.layout_line(note, 11.5, scale, FontRole::UiRegular);
-        surf.draw_text(
+        let note_disp = i18n::tr_dyn(note);
+        let nm = text_engine.layout_line(&note_disp, 11.5, scale, FontRole::UiRegular);
+        draw_text_fit(
+            surf,
             text_engine,
             pad_x,
             btn_y - px(8.0, scale) - nm.descent_phys,
             pad_x + inner_w,
-            note,
+            &note_disp,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -3634,9 +3894,12 @@ pub fn render_reply(
         );
     }
 
-    let cancel_w = measure_button_width(text_engine, scale, "Cancel", false, 88.0, false);
-    let send_w = measure_button_width(text_engine, scale, "Send", false, 88.0, true);
+    let cancel_lbl = i18n::tr("Cancel");
+    let send_lbl = i18n::tr("Send");
     let gap = px(8.0, scale);
+    let max_each = ((inner_w - gap) / 2).max(px(64.0, scale));
+    let cancel_w = measure_button_width(text_engine, scale, cancel_lbl, false, 88.0, false).min(max_each);
+    let send_w = measure_button_width(text_engine, scale, send_lbl, false, 88.0, true).min(max_each);
     let cancel_rect = Rect {
         x: pad_x + inner_w - cancel_w,
         y: btn_y,
@@ -3657,7 +3920,7 @@ pub fn render_reply(
         pal,
         scale,
         send_rect,
-        "Send",
+        send_lbl,
         None,
         st.send_enabled,
         st.hover == Some(&WidgetId::ReplySendBtn),
@@ -3679,7 +3942,7 @@ pub fn render_reply(
         pal,
         scale,
         cancel_rect,
-        "Cancel",
+        cancel_lbl,
         None,
         true,
         st.hover == Some(&WidgetId::ReplyCancelBtn),
@@ -3844,5 +4107,156 @@ mod tests {
                 assert!(t.rect.y >= list.y && t.rect.y + t.rect.h <= list.y + list.h, "{t:?}");
             }
         }
+    }
+
+    static TEST_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn i18n_pages_render_without_overlap_or_clipping() {
+        let _guard = TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut te) = engine() else { return };
+        let mut icons = IconLoader::new();
+        let pal = Palette::from_mode(false, "#3898ff");
+        let prev_loc = i18n::current_locale();
+
+        let status = StatusSnapshot::from_json(&json!({
+            "running": true,
+            "id": "pc-001",
+            "name": "nfua-test",
+            "fingerprint": "6c:7b:5e:69:06:a5:60:42:d2:00:41:24:fa:0e:8e:cb",
+            "devices": [
+                {
+                    "id": "pixel-001",
+                    "name": "Pixel 9 Pro",
+                    "paired": true,
+                    "reachable": true,
+                    "state": "paired",
+                    "type": "phone",
+                    "address": "192.168.1.44",
+                    "battery": {"charge": 82, "charging": true},
+                    "incoming": ["kdeconnect.ping", "kdeconnect.share.request", "kdeconnect.findmyphone.request", "kdeconnect.notification", "kdeconnect.notification.reply"]
+                },
+                {
+                    "id": "tab-002",
+                    "name": "Galaxy Tab",
+                    "paired": false,
+                    "reachable": true,
+                    "state": "requested-by-peer",
+                    "key": "A1B2C3D4",
+                    "type": "tablet"
+                }
+            ],
+            "transfers": [
+                {"tag": "t1", "device": "pixel-001", "direction": "out", "name": "photo.png", "total": 4096, "done": 4096, "ok": true, "why": ""},
+                {"tag": "t2", "device": "pixel-001", "direction": "in", "name": "notes.txt", "total": 1024, "done": 512, "ok": false, "why": ""}
+            ],
+            "notifications": [
+                {"id": "n-1", "device": "pixel-001", "app": "Chat", "title": "Olena", "text": "Hello!", "reply_id": "r-1", "timestamp": 1}
+            ]
+        }));
+        let empty = TextFieldState::new(64);
+
+        let rects_overlap = |a: Rect, b: Rect| -> bool {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+
+        for loc in ["en", "uk", "de"] {
+            let _ = i18n::set_active_locale(loc);
+            let paired_txt = tr_device_state_text(&status.devices[0]);
+            let req_txt = tr_device_state_text(&status.devices[1]);
+            assert!(!paired_txt.is_empty());
+            assert!(!req_txt.is_empty());
+            if loc == "uk" {
+                assert!(paired_txt.contains("Підключено"), "got {paired_txt}");
+                assert!(paired_txt.contains("заряджається"), "got {paired_txt}");
+                assert_eq!(req_txt, "Хоче утворити пару");
+            }
+
+            for (w, h, scale, check_v_bounds) in [
+                (1800u32, 1200u32, 2.0f32, true),
+                (900u32, 600u32, 1.0f32, true),
+                (680u32, 440u32, 1.0f32, false),
+            ] {
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                for (page, sel) in [
+                    (Page::Help, None),
+                    (Page::Device, Some("pixel-001")),
+                    (Page::Device, Some("tab-002")),
+                    (Page::Settings, None),
+                    (Page::Offline, None),
+                ] {
+                    let st = MainUiState {
+                        status: &status,
+                        page,
+                        selected_device: sel,
+                        hover: None,
+                        pressed: None,
+                        focus: FocusField::None,
+                        addr_field: &empty,
+                        name_field: &empty,
+                        read_only_reason: if check_v_bounds {
+                            Some(i18n::tr(model::AGENT_GATE_MSG))
+                        } else {
+                            None
+                        },
+                        error_text: None,
+                        device_scroll: 0,
+                        notif_scroll: 0,
+                        sb_hover: None,
+                        sb_drag: None,
+                        xdnd_hover: false,
+                        caret_visible: false,
+                    };
+                    let hm = render_main(&mut surf, &mut te, &mut icons, &pal, scale, &st);
+                    for (i, a) in hm.targets.iter().enumerate() {
+                        assert!(a.rect.x >= 0 && a.rect.y >= 0, "{loc} {page:?} negative rect {:?}", a);
+                        assert!(
+                            a.rect.x + a.rect.w <= w as i32,
+                            "{loc} {page:?} horizontal overflow {:?} in {w}x{h}",
+                            a
+                        );
+                        if check_v_bounds {
+                            assert!(
+                                a.rect.y + a.rect.h <= h as i32,
+                                "{loc} {page:?} vertical overflow {:?} in {w}x{h}",
+                                a
+                            );
+                        }
+                        for b in hm.targets.iter().skip(i + 1) {
+                            assert!(
+                                !rects_overlap(a.rect, b.rect),
+                                "{loc} {page:?} overlapping targets: {:?} vs {:?}",
+                                a.id,
+                                b.id
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut rsurf = ShmSurface::new_offscreen(840, 600);
+            let rst = ReplyUiState {
+                app: "Chat",
+                title: "Olena",
+                msg_text: "See you soon!",
+                field: &empty,
+                note: Some("Phone Link is not running"),
+                send_enabled: true,
+                hover: None,
+                pressed: None,
+                caret_visible: false,
+            };
+            let rhm = render_reply(&mut rsurf, &mut te, &mut icons, &pal, 2.0, &rst);
+            for (i, a) in rhm.targets.iter().enumerate() {
+                assert!(
+                    a.rect.x >= 0 && a.rect.y >= 0 && a.rect.x + a.rect.w <= 840 && a.rect.y + a.rect.h <= 600,
+                    "{loc} reply out of bounds: {a:?}"
+                );
+                for b in rhm.targets.iter().skip(i + 1) {
+                    assert!(!rects_overlap(a.rect, b.rect), "{loc} reply overlap: {:?} vs {:?}", a.id, b.id);
+                }
+            }
+        }
+        let _ = i18n::set_active_locale(prev_loc);
     }
 }

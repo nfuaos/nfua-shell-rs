@@ -166,25 +166,45 @@ impl FcLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
             Some(Self {
                 handle: h,
-                init_load: sym!(c"FcInitLoadConfigAndFonts"),
-                name_parse: sym!(c"FcNameParse"),
-                config_sub: sym!(c"FcConfigSubstitute"),
-                default_sub: sym!(c"FcDefaultSubstitute"),
-                font_match: sym!(c"FcFontMatch"),
-                pattern_get_str: sym!(c"FcPatternGetString"),
-                pattern_destroy: sym!(c"FcPatternDestroy"),
-                config_destroy: sym!(c"FcConfigDestroy"),
+                init_load: sym!(
+                    c"FcInitLoadConfigAndFonts",
+                    unsafe extern "C" fn() -> *mut libc::c_void
+                ),
+                name_parse: sym!(
+                    c"FcNameParse",
+                    unsafe extern "C" fn(*const u8) -> *mut libc::c_void
+                ),
+                config_sub: sym!(
+                    c"FcConfigSubstitute",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_int) -> libc::c_int
+                ),
+                default_sub: sym!(c"FcDefaultSubstitute", unsafe extern "C" fn(*mut libc::c_void)),
+                font_match: sym!(
+                    c"FcFontMatch",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut libc::c_int) -> *mut libc::c_void
+                ),
+                pattern_get_str: sym!(
+                    c"FcPatternGetString",
+                    unsafe extern "C" fn(
+                        *const libc::c_void,
+                        *const libc::c_char,
+                        libc::c_int,
+                        *mut *const libc::c_char,
+                    ) -> libc::c_int
+                ),
+                pattern_destroy: sym!(c"FcPatternDestroy", unsafe extern "C" fn(*mut libc::c_void)),
+                config_destroy: sym!(c"FcConfigDestroy", unsafe extern "C" fn(*mut libc::c_void)),
             })
         }
     }
@@ -303,17 +323,19 @@ impl FtLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let init_ft: unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int =
-                sym!(c"FT_Init_FreeType");
+            let init_ft = sym!(
+                c"FT_Init_FreeType",
+                unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int
+            );
             let mut library: *mut libc::c_void = std::ptr::null_mut();
             if init_ft(&mut library) != 0 || library.is_null() {
                 libc::dlclose(h);
@@ -322,13 +344,33 @@ impl FtLib {
             Some(Self {
                 handle: h,
                 library,
-                new_face: sym!(c"FT_New_Face"),
-                done_face: sym!(c"FT_Done_Face"),
-                done_ft: sym!(c"FT_Done_FreeType"),
-                set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
-                get_char_index: sym!(c"FT_Get_Char_Index"),
-                load_glyph: sym!(c"FT_Load_Glyph"),
-                render_glyph: sym!(c"FT_Render_Glyph"),
+                new_face: sym!(
+                    c"FT_New_Face",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const libc::c_char,
+                        libc::c_long,
+                        *mut *mut libc::c_void,
+                    ) -> libc::c_int
+                ),
+                done_face: sym!(c"FT_Done_Face", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                done_ft: sym!(c"FT_Done_FreeType", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                set_pixel_sizes: sym!(
+                    c"FT_Set_Pixel_Sizes",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int
+                ),
+                get_char_index: sym!(
+                    c"FT_Get_Char_Index",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32
+                ),
+                load_glyph: sym!(
+                    c"FT_Load_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int
+                ),
+                render_glyph: sym!(
+                    c"FT_Render_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int
+                ),
             })
         }
     }
@@ -363,7 +405,25 @@ pub struct EditorFont {
     style: String,
     cache: HashMap<CacheKey, RasterGlyph>,
     lru: VecDeque<CacheKey>,
+    /// Advance widths for the current [`MetricsKey`]: ASCII in a flat table, the rest in a map.
+    /// Line layout walks millions of characters; this keeps it to a lookup per character
+    /// instead of a FreeType call plus a cloned glyph bitmap.
+    adv_key: Option<MetricsKey>,
+    adv_ascii: [i32; 128],
+    adv_other: HashMap<char, i32>,
+    /// Per-line column/pixel index kept for the editor's very long lines.
+    pub(crate) line_cache: crate::linelayout::LineCache,
 }
+
+/// Everything a character's advance width depends on: primary face, raster mode, pixel size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsKey {
+    primary_idx: usize,
+    mode: TextMode,
+    phys_px: u32,
+}
+
+const ADV_UNKNOWN: i32 = i32::MIN;
 
 impl EditorFont {
     pub fn new(family: Option<&str>, style: &str, mode: TextMode) -> Option<Self> {
@@ -386,6 +446,10 @@ impl EditorFont {
             style: String::new(),
             cache: HashMap::with_capacity(GLYPH_CACHE_CAP),
             lru: VecDeque::with_capacity(GLYPH_CACHE_CAP),
+            adv_key: None,
+            adv_ascii: [ADV_UNKNOWN; 128],
+            adv_other: HashMap::new(),
+            line_cache: crate::linelayout::LineCache::default(),
         };
 
         // Load compact fallback chain once (Ukrainian Cyrillic + symbols)
@@ -561,17 +625,17 @@ impl EditorFont {
         (primary, 0)
     }
 
-    fn rasterize_cached(&mut self, face_idx: usize, glyph_id: u32, phys_px: u32) -> RasterGlyph {
+    /// Rasterize the glyph into the cache if it is not there yet and return its key.
+    fn cache_glyph(&mut self, face_idx: usize, glyph_id: u32, phys_px: u32) -> CacheKey {
         let key = CacheKey {
             face_idx,
             glyph_id,
             phys_px,
             mode: self.mode,
         };
-        if let Some(hit) = self.cache.get(&key) {
-            return hit.clone();
+        if self.cache.contains_key(&key) {
+            return key;
         }
-
         self.ensure_face_size(face_idx, phys_px);
         let (load_flags, render_mode) = match self.mode {
             TextMode::HardPixel => (
@@ -651,17 +715,60 @@ impl EditorFont {
             }
         }
         self.lru.push_back(key);
-        self.cache.insert(key, glyph.clone());
-        glyph
+        self.cache.insert(key, glyph);
+        key
+    }
+
+    fn glyph_advance(&mut self, ch: char, phys_px: u32) -> i32 {
+        let (face_idx, glyph_id) = self.resolve_glyph(ch);
+        let key = self.cache_glyph(face_idx, glyph_id, phys_px);
+        self.cache.get(&key).map_or(0, |g| g.advance_phys)
+    }
+
+    pub fn phys_px(logical_px: f32, scale: f32) -> u32 {
+        (logical_px * scale.max(0.5)).round().max(1.0) as u32
+    }
+
+    /// Key that changes whenever advance widths at `phys_px` could change.
+    pub fn metrics_key(&self, phys_px: u32) -> MetricsKey {
+        MetricsKey {
+            primary_idx: self.primary_idx,
+            mode: self.mode,
+            phys_px,
+        }
+    }
+
+    /// Advance width of `ch` in physical pixels at `phys_px`, from the advance cache.
+    pub fn advance(&mut self, ch: char, phys_px: u32) -> i32 {
+        let key = self.metrics_key(phys_px);
+        if self.adv_key != Some(key) {
+            self.adv_key = Some(key);
+            self.adv_ascii = [ADV_UNKNOWN; 128];
+            self.adv_other.clear();
+        }
+        if ch.is_ascii() {
+            let slot = ch as usize;
+            if self.adv_ascii[slot] == ADV_UNKNOWN {
+                self.adv_ascii[slot] = self.glyph_advance(ch, phys_px);
+            }
+            return self.adv_ascii[slot];
+        }
+        if let Some(&w) = self.adv_other.get(&ch) {
+            return w;
+        }
+        let w = self.glyph_advance(ch, phys_px);
+        self.adv_other.insert(ch, w);
+        w
     }
 
     pub fn measure_width(&mut self, text: &str, logical_px: f32, scale: f32) -> i32 {
-        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
+        let phys_px = Self::phys_px(logical_px, scale);
         let mut pen_x = 0i32;
         let mut max_right = 0i32;
         for ch in text.chars() {
             let (face_idx, glyph_id) = self.resolve_glyph(ch);
-            let rg = self.rasterize_cached(face_idx, glyph_id, phys_px);
+            let key = self.cache_glyph(face_idx, glyph_id, phys_px);
+            let Some(rg) = self.cache.get(&key) else { continue };
             let ink_right = pen_x + rg.left + rg.width as i32;
             let adv_right = pen_x + rg.advance_phys;
             max_right = max_right.max(ink_right).max(adv_right);
@@ -670,17 +777,10 @@ impl EditorFont {
         max_right.max(pen_x).max(0)
     }
 
-    pub fn char_advances(&mut self, text: &str, logical_px: f32, scale: f32) -> Vec<i32> {
-        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
-        let mut out = Vec::with_capacity(text.chars().count());
-        for ch in text.chars() {
-            let (face_idx, glyph_id) = self.resolve_glyph(ch);
-            let rg = self.rasterize_cached(face_idx, glyph_id, phys_px);
-            out.push(rg.advance_phys);
-        }
-        out
-    }
-
+    /// Draw `text` starting at `origin_x`, clipped to `clip_min_x..clip_max_x`. Glyphs left of the
+    /// clip are only advanced over and drawing stops at the right edge, so the cost follows the
+    /// visible width, not the length of `text`. Returns the advance of the drawn prefix (the full
+    /// width when nothing is cut off on the right).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_line(
         &mut self,
@@ -694,8 +794,7 @@ impl EditorFont {
         scale: f32,
         color_rgb: (u8, u8, u8),
     ) -> i32 {
-        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
-        let (cr, cg, cb) = color_rgb;
+        let phys_px = Self::phys_px(logical_px, scale);
         let buf_w = surf.width();
         let buf_h = surf.height();
         let min_x = clip_min_x.max(0);
@@ -703,61 +802,80 @@ impl EditorFont {
         if max_x <= min_x {
             return 0;
         }
+        // Ink may overhang its advance box by up to about one em on either side.
+        let slack = phys_px as i32;
 
         let mut pen_x = 0i32;
-        let mut glyphs_to_draw = Vec::with_capacity(text.chars().count());
         for ch in text.chars() {
-            let (face_idx, glyph_id) = self.resolve_glyph(ch);
-            let rg = self.rasterize_cached(face_idx, glyph_id, phys_px);
-            let x_phys = pen_x;
-            pen_x += rg.advance_phys;
-            glyphs_to_draw.push((x_phys, rg));
-        }
-
-        let buf = surf.pixels_mut();
-        for (x_phys, rg) in glyphs_to_draw {
-            if rg.width == 0 || rg.height == 0 {
+            let gx = origin_x.saturating_add(pen_x);
+            if gx.saturating_sub(slack) >= max_x {
+                break;
+            }
+            let adv = self.advance(ch, phys_px);
+            if gx.saturating_add(adv).saturating_add(slack) <= min_x {
+                pen_x = pen_x.saturating_add(adv);
                 continue;
             }
-            let gx0 = origin_x + x_phys + rg.left;
-            let gy0 = baseline_y - rg.top;
-
-            for row in 0..rg.height as i32 {
-                let dy = gy0 + row;
-                if dy < 0 || dy >= buf_h as i32 {
-                    continue;
-                }
-                let src_row = (row as usize) * (rg.width as usize);
-                let dst_row = (dy as usize) * (buf_w as usize);
-                for col in 0..rg.width as i32 {
-                    let dx = gx0 + col;
-                    if dx < min_x || dx >= max_x {
-                        continue;
-                    }
-                    let a = rg.alpha[src_row + col as usize];
-                    if a == 0 {
-                        continue;
-                    }
-                    let off = (dst_row + dx as usize) * 4;
-                    if a == 255 {
-                        buf[off] = cb;
-                        buf[off + 1] = cg;
-                        buf[off + 2] = cr;
-                        buf[off + 3] = 255;
-                    } else {
-                        let inv = 255u32 - a as u32;
-                        let au = a as u32;
-                        buf[off] = ((cb as u32 * au + buf[off] as u32 * inv + 127) / 255) as u8;
-                        buf[off + 1] =
-                            ((cg as u32 * au + buf[off + 1] as u32 * inv + 127) / 255) as u8;
-                        buf[off + 2] =
-                            ((cr as u32 * au + buf[off + 2] as u32 * inv + 127) / 255) as u8;
-                        buf[off + 3] = 255;
-                    }
-                }
+            let (face_idx, glyph_id) = self.resolve_glyph(ch);
+            let key = self.cache_glyph(face_idx, glyph_id, phys_px);
+            if let Some(rg) = self.cache.get(&key) {
+                blit_glyph(surf, rg, gx, baseline_y, min_x, max_x, buf_w, buf_h, color_rgb);
             }
+            pen_x = pen_x.saturating_add(adv);
         }
         pen_x
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_glyph(
+    surf: &mut ShmSurface,
+    rg: &RasterGlyph,
+    pen_x: i32,
+    baseline_y: i32,
+    min_x: i32,
+    max_x: i32,
+    buf_w: u32,
+    buf_h: u32,
+    (cr, cg, cb): (u8, u8, u8),
+) {
+    if rg.width == 0 || rg.height == 0 {
+        return;
+    }
+    let buf = surf.pixels_mut();
+    let gx0 = pen_x + rg.left;
+    let gy0 = baseline_y - rg.top;
+    for row in 0..rg.height as i32 {
+        let dy = gy0 + row;
+        if dy < 0 || dy >= buf_h as i32 {
+            continue;
+        }
+        let src_row = (row as usize) * (rg.width as usize);
+        let dst_row = (dy as usize) * (buf_w as usize);
+        for col in 0..rg.width as i32 {
+            let dx = gx0 + col;
+            if dx < min_x || dx >= max_x {
+                continue;
+            }
+            let a = rg.alpha[src_row + col as usize];
+            if a == 0 {
+                continue;
+            }
+            let off = (dst_row + dx as usize) * 4;
+            if a == 255 {
+                buf[off] = cb;
+                buf[off + 1] = cg;
+                buf[off + 2] = cr;
+                buf[off + 3] = 255;
+            } else {
+                let inv = 255u32 - a as u32;
+                let au = a as u32;
+                buf[off] = ((cb as u32 * au + buf[off] as u32 * inv + 127) / 255) as u8;
+                buf[off + 1] = ((cg as u32 * au + buf[off + 1] as u32 * inv + 127) / 255) as u8;
+                buf[off + 2] = ((cr as u32 * au + buf[off + 2] as u32 * inv + 127) / 255) as u8;
+                buf[off + 3] = 255;
+            }
+        }
     }
 }
 

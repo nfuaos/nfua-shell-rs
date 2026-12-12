@@ -6,6 +6,7 @@
 
 
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -23,7 +24,10 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use crate::icons;
 use crate::journal::{self, FilterState, LogKind, TimeRange, CRITICAL, ERROR, INFORMATION, WARNING};
 use crate::palette::{Palette, Rgb};
-use crate::ui::{AppState, DetailsTab, DetailsView, Rect, UI_LPX, MONO_LPX};
+use crate::ui::{
+    keywords_ui, level_full_ui, time_range_label_ui, AppState, DetailsTab, DetailsView, Rect,
+    MONO_LPX, UI_LPX,
+};
 
 const XK_BACKSPACE: u32 = 0xff08;
 
@@ -210,29 +214,31 @@ pub fn show_about(
     light: bool,
     repaint_parent: &mut dyn FnMut(),
 ) {
+    let bullets = [
+        i18n::tr("Built-in logs, per-unit logs, NFUA Shell logs, and saved JSON or journal files"),
+        i18n::tr("Live filtering by severity, time range, boot, source, event ID, and search query"),
+        i18n::tr("Non-blocking background journal streaming with instant column sorting"),
+        i18n::tr("Copy event details or message, and export all or selected events to CSV / TXT"),
+    ];
+    let shortcuts = [
+        ("Ctrl+L", i18n::tr("Filter current log")),
+        ("Ctrl+F", i18n::tr("Focus live search box")),
+        ("F3", i18n::tr("Find next match")),
+        ("F5", i18n::tr("Refresh current log")),
+        ("Enter", i18n::tr("Open selected event properties")),
+        ("Alt+Enter", i18n::tr("Open log properties")),
+        ("Ctrl+C", i18n::tr("Copy event details as text")),
+        ("Ctrl+S", i18n::tr("Save / export events")),
+        ("Alt+Left / Right", i18n::tr("Back / Forward in log history")),
+        ("F1", i18n::tr("About Event Viewer")),
+    ];
     let info = AboutInfo {
-        app_name: "Event Viewer",
+        app_name: i18n::tr("Event Viewer"),
         version: "1.0.0",
-        summary: "Views system, application, security, setup, kernel, crash, and NFUA Shell logs from the systemd journal and saved log files.",
-        bullets: &[
-            "Built-in logs, per-unit logs, NFUA Shell logs, and saved JSON or journal files",
-            "Live filtering by severity, time range, boot, source, event ID, and search query",
-            "Non-blocking background journal streaming with instant column sorting",
-            "Copy event details or message, and export all or selected events to CSV / TXT",
-        ],
-        shortcuts: &[
-            ("Ctrl+L", "Filter current log"),
-            ("Ctrl+F", "Focus live search box"),
-            ("F3", "Find next match"),
-            ("F5", "Refresh current log"),
-            ("Enter", "Open selected event properties"),
-            ("Alt+Enter", "Open log properties"),
-            ("Ctrl+C", "Copy event details as text"),
-            ("Ctrl+S", "Save / export events"),
-            ("Alt+Left / Right", "Back / Forward in log history"),
-            ("F1", "About Event Viewer"),
-        ],
-        footer: "NFUA OS Native Rust Event Viewer",
+        summary: i18n::tr("Views system, application, security, setup, kernel, crash, and NFUA Shell logs from the systemd journal and saved log files."),
+        bullets: &bullets,
+        shortcuts: &shortcuts,
+        footer: i18n::tr("NFUA OS Native Rust Event Viewer"),
     };
     dialogs::show_about_dialog(
         conn,
@@ -257,34 +263,45 @@ pub fn show_log_properties(
 ) {
     let Some(spec) = state.current_spec() else { return };
     let sc = state.scale;
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
     let ds = journal::journal_disk_stats(spec);
 
-    let title = format!("Log Properties - {} (Type: Administrative)", spec.name);
-    let w = spx(660, sc) as u32;
-    let h = spx(380, sc) as u32;
+    let title = if i18n::current_locale() == "en" {
+        format!("Log Properties - {} (Type: Administrative)", spec.name)
+    } else {
+        format!(
+            "{} - {} ({} {})",
+            i18n::tr("Properties"),
+            i18n::tr_dyn(&spec.name),
+            i18n::tr("Type:"),
+            i18n::tr("Administrative")
+        )
+    };
+    let w = spx(700, sc) as u32;
+    let h = spx(390, sc) as u32;
     let Some(win) = create_centered_modal(conn, screen_num, parent, &title, w, h) else {
         return;
     };
 
+    let files_suffix = if ds.files > 0 {
+        if i18n::current_locale() == "en" {
+            format!(" in {} files", ds.files)
+        } else {
+            format!(" ({} {})", ds.files, i18n::tr("Files").to_lowercase())
+        }
+    } else {
+        String::new()
+    };
     let mut rows: Vec<(&str, String)> = vec![
-        ("Full Name:", spec.full_path.clone()),
-        ("Log path:", ds.location),
-        ("Read from:", ds.source_desc),
+        (i18n::tr("Full Name:"), spec.full_path.clone()),
+        (i18n::tr("Log path:"), ds.location),
+        (i18n::tr("Read from:"), i18n::tr_dyn(&ds.source_desc).into_owned()),
         (
-            "Log size:",
-            format!(
-                "{}{}",
-                journal::format_bytes(ds.bytes),
-                if ds.files > 0 {
-                    format!(" in {} files", ds.files)
-                } else {
-                    String::new()
-                }
-            ),
+            i18n::tr("Log size:"),
+            format!("{}{}", journal::format_bytes(ds.bytes), files_suffix),
         ),
         (
-            "Modified:",
+            i18n::tr("Modified:"),
             if ds.newest_sec > 0 {
                 journal::format_time(ds.newest_sec * 1_000_000)
             } else {
@@ -292,7 +309,7 @@ pub fn show_log_properties(
             },
         ),
         (
-            "Oldest file:",
+            i18n::tr("Oldest file:"),
             if ds.oldest_sec > 0 {
                 journal::format_time(ds.oldest_sec * 1_000_000)
             } else {
@@ -300,14 +317,14 @@ pub fn show_log_properties(
             },
         ),
         (
-            "Number of events:",
+            i18n::tr("Number of events:"),
             format!(
                 "{}{}",
                 journal::format_number(state.store.events.len() as u64),
                 if state.store.history_done {
                     ""
                 } else {
-                    " (still loading)"
+                    i18n::tr(" (still loading)")
                 }
             ),
         ),
@@ -316,15 +333,15 @@ pub fn show_log_properties(
         let lo = first.rt_usec.min(last.rt_usec);
         let hi = first.rt_usec.max(last.rt_usec);
         rows.push((
-            "Time span:",
+            i18n::tr("Time span:"),
             format!("{} - {}", journal::format_time(lo), journal::format_time(hi)),
         ));
     }
     if !matches!(spec.kind, LogKind::Setup | LogKind::Crashes) {
-        rows.push(("Maximum log size:", journal::journald_max_use()));
+        rows.push((i18n::tr("Maximum log size:"), journal::journald_max_use()));
         rows.push((
-            "When full:",
-            "Overwrite events as needed (oldest events first, by journald)".into(),
+            i18n::tr("When full:"),
+            i18n::tr("Overwrite events as needed (oldest events first, by journald)").into(),
         ));
     }
 
@@ -333,12 +350,20 @@ pub fn show_log_properties(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut hover_close = false;
 
+    let close_lbl = i18n::tr("Close");
+    let close_w = spx(84, sc).max(text.measure_width(close_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc));
     let close_r = Rect::new(
-        w as i32 - spx(98, sc),
+        w as i32 - close_w - spx(14, sc),
         h as i32 - spx(40, sc),
-        spx(84, sc),
+        close_w,
         spx(28, sc),
     );
+    let kw_max = rows
+        .iter()
+        .map(|(k, _)| text.measure_width(k, UI_LPX, sc, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let kw = spx(136, sc).max(kw_max + spx(14, sc)).min(spx(240, sc));
 
     let draw = |surf: &mut ShmSurface, text: &mut TextEngine, hov: bool| {
         surf.clear(pal.chrome);
@@ -347,7 +372,6 @@ pub fn show_log_properties(
         draw_card(surf, pane.x, pane.y, pane.w, pane.h, sc, &pal.tok);
 
         let rh = spx(24, sc);
-        let kw = spx(136, sc);
         let mut ry = pane.y + spx(12, sc);
         for (k, v) in &rows {
             draw_text_vc(
@@ -385,7 +409,7 @@ pub fn show_log_properties(
         draw_text_vc(
             surf,
             text,
-            "Enable logging",
+            i18n::tr("Enable logging"),
             pane.x + spx(32, sc),
             cby - spx(2, sc),
             spx(18, sc),
@@ -396,7 +420,7 @@ pub fn show_log_properties(
             pal.disabled,
         );
 
-        draw_btn(surf, text, close_r, "Close", sc, &pal, true, hov);
+        draw_btn(surf, text, close_r, close_lbl, sc, &pal, true, hov);
     };
 
     draw(&mut surf, text, hover_close);
@@ -470,13 +494,15 @@ pub fn show_event_properties(
         return;
     }
     let sc = state.scale;
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
-    let w = spx(660, sc) as u32;
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
+    let w = spx(700, sc) as u32;
     let h = spx(540, sc) as u32;
     let init_title = {
         let Some(idx) = state.current_event_idx() else { return };
         format!(
-            "Event Properties - Event {}, {}",
+            "{} - {} {}, {}",
+            i18n::tr("Event Properties"),
+            i18n::tr("Event"),
             state.store.events[idx].eid,
             state.store.source(idx)
         )
@@ -493,17 +519,24 @@ pub fn show_event_properties(
     let mut dview = DetailsView::Friendly;
     let mut hover_id: Option<&'static str> = None;
 
+    let copy_lbl = i18n::tr("Copy");
+    let close_lbl = i18n::tr("Close");
+    let gen_lbl = i18n::tr("General");
+    let det_lbl = i18n::tr("Details");
+
     let btn_y = h as i32 - spx(42, sc);
     let btn_h = spx(28, sc);
-    let copy_r = Rect::new(spx(14, sc), btn_y, spx(86, sc), btn_h);
-    let close_r = Rect::new(w as i32 - spx(98, sc), btn_y, spx(84, sc), btn_h);
+    let copy_w = spx(86, sc).max(text.measure_width(copy_lbl, UI_LPX, sc, FontRole::UiRegular) + spx(28, sc));
+    let close_w = spx(84, sc).max(text.measure_width(close_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc));
+    let copy_r = Rect::new(spx(14, sc), btn_y, copy_w, btn_h);
+    let close_r = Rect::new(w as i32 - close_w - spx(14, sc), btn_y, close_w, btn_h);
     let down_r = Rect::new(close_r.x - spx(42, sc), btn_y, spx(34, sc), btn_h);
     let up_r = Rect::new(down_r.x - spx(40, sc), btn_y, spx(34, sc), btn_h);
 
     let tab_y = spx(12, sc);
     let tab_h = spx(28, sc);
-    let gen_w = text.measure_width("General", UI_LPX, sc, FontRole::UiBold) + spx(28, sc);
-    let det_w = text.measure_width("Details", UI_LPX, sc, FontRole::UiBold) + spx(28, sc);
+    let gen_w = text.measure_width(gen_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc);
+    let det_w = text.measure_width(det_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc);
     let tab_gen_r = Rect::new(spx(16, sc), tab_y + spx(2, sc), gen_w, tab_h - spx(4, sc));
     let tab_det_r = Rect::new(tab_gen_r.x + tab_gen_r.w + spx(4, sc), tab_y + spx(2, sc), det_w, tab_h - spx(4, sc));
 
@@ -528,8 +561,8 @@ pub fn show_event_properties(
         stroke_rounded_rect(surf, seg_r.x, seg_r.y, seg_r.w, seg_r.h, seg_rad, px1, pal.border);
 
         for (t, r, lbl) in [
-            (DetailsTab::General, tab_gen_r, "General"),
-            (DetailsTab::Details, tab_det_r, "Details"),
+            (DetailsTab::General, tab_gen_r, gen_lbl),
+            (DetailsTab::Details, tab_det_r, det_lbl),
         ] {
             let sel = tab == t;
             let tr_rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, sc);
@@ -584,7 +617,7 @@ pub fn show_event_properties(
                 let msg_h = (inner.h / 2).max(spx(110, sc));
                 let msg_r = Rect::new(inner.x, inner.y, inner.w, msg_h);
                 let in_rad = ModernTokens::radius_px(pal.tok.r_input, msg_r.w, msg_r.h, sc);
-                fill_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, in_rad, pal.panel);
+                fill_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, in_rad, pal.code_bg);
                 stroke_rounded_rect(surf, msg_r.x, msg_r.y, msg_r.w, msg_r.h, in_rad, px1, pal.border);
                 let line_h = spx(18, sc);
                 let mut ly = msg_r.y + spx(8, sc);
@@ -619,29 +652,51 @@ pub fn show_event_properties(
                 let rh = spx(20, sc);
                 let half = inner.w / 2;
                 let left = [
-                    ("Log Name:", log_name),
-                    ("Source:", state.store.source(idx).to_string()),
-                    ("Event ID:", ev.eid.to_string()),
-                    ("Level:", state.store.level_full_str(idx)),
-                    ("User:", journal::user_name(ev.uid)),
-                    ("Process:", state.store.process_str(idx)),
-                    ("Unit:", state.store.unit(idx).to_string()),
+                    (i18n::tr("Log Name:"), i18n::tr_dyn(&log_name).into_owned()),
+                    (i18n::tr("Source:"), state.store.source(idx).to_string()),
+                    (i18n::tr("Event ID:"), ev.eid.to_string()),
+                    (i18n::tr("Level:"), level_full_ui(&state.store, idx)),
+                    (i18n::tr("User:"), i18n::tr_dyn(&journal::user_name(ev.uid)).into_owned()),
+                    (i18n::tr("Process:"), state.store.process_str(idx)),
+                    (i18n::tr("Unit:"), state.store.unit(idx).to_string()),
                 ];
                 let right = [
-                    ("Logged:", journal::format_time(ev.rt_usec)),
-                    ("Task Category:", journal::category_name(ev.cat).to_string()),
-                    ("Keywords:", state.store.keywords_str(idx, log_kind)),
-                    ("Computer:", state.store.host_display(idx)),
-                    ("Boot:", state.store.boot(idx).chars().take(12).collect()),
-                    ("Message ID:", ev.message_id.clone()),
+                    (i18n::tr("Logged:"), journal::format_time(ev.rt_usec)),
+                    (
+                        i18n::tr("Task Category:"),
+                        i18n::tr_dyn(journal::category_name(ev.cat)).into_owned(),
+                    ),
+                    (i18n::tr("Keywords:"), keywords_ui(&state.store, idx, log_kind)),
+                    (i18n::tr("Computer:"), state.store.host_display(idx)),
+                    (i18n::tr("Boot:"), state.store.boot(idx).chars().take(12).collect()),
+                    (i18n::tr("Message ID:"), ev.message_id.clone()),
                 ];
+                let lkw = spx(80, sc)
+                    .max(
+                        left.iter()
+                            .map(|(k, _)| text.measure_width(k, UI_LPX, sc, FontRole::UiRegular))
+                            .max()
+                            .unwrap_or(0)
+                            + spx(8, sc),
+                    )
+                    .min(half - spx(90, sc));
+                let rkw = spx(102, sc)
+                    .max(
+                        right
+                            .iter()
+                            .map(|(k, _)| text.measure_width(k, UI_LPX, sc, FontRole::UiRegular))
+                            .max()
+                            .unwrap_or(0)
+                            + spx(8, sc),
+                    )
+                    .min(half - spx(90, sc));
                 for (r, (k, v)) in left.iter().enumerate() {
                     let y = gy + (r as i32) * rh;
                     if y + rh > inner.y + inner.h {
                         break;
                     }
-                    draw_text_vc(surf, text, k, inner.x, y, rh, inner.x + spx(80, sc), UI_LPX, sc, FontRole::UiRegular, pal.dim);
-                    draw_text_vc(surf, text, v, inner.x + spx(84, sc), y, rh, inner.x + half - spx(8, sc), UI_LPX, sc, FontRole::UiRegular, pal.text);
+                    draw_text_vc(surf, text, k, inner.x, y, rh, inner.x + lkw, UI_LPX, sc, FontRole::UiRegular, pal.dim);
+                    draw_text_vc(surf, text, v, inner.x + lkw + spx(4, sc), y, rh, inner.x + half - spx(8, sc), UI_LPX, sc, FontRole::UiRegular, pal.text);
                 }
                 for (r, (k, v)) in right.iter().enumerate() {
                     let y = gy + (r as i32) * rh;
@@ -649,14 +704,14 @@ pub fn show_event_properties(
                         break;
                     }
                     let rx = inner.x + half;
-                    draw_text_vc(surf, text, k, rx, y, rh, rx + spx(102, sc), UI_LPX, sc, FontRole::UiRegular, pal.dim);
-                    draw_text_vc(surf, text, v, rx + spx(106, sc), y, rh, inner.x + inner.w, UI_LPX, sc, FontRole::UiRegular, pal.text);
+                    draw_text_vc(surf, text, k, rx, y, rh, rx + rkw, UI_LPX, sc, FontRole::UiRegular, pal.dim);
+                    draw_text_vc(surf, text, v, rx + rkw + spx(4, sc), y, rh, inner.x + inner.w, UI_LPX, sc, FontRole::UiRegular, pal.text);
                 }
             } else {
                 let raw = state.store.format_raw_fields(idx);
                 let box_r = Rect::new(inner.x, inner.y, inner.w, inner.h);
                 let in_rad = ModernTokens::radius_px(pal.tok.r_input, box_r.w, box_r.h, sc);
-                fill_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, in_rad, pal.panel);
+                fill_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, in_rad, pal.code_bg);
                 stroke_rounded_rect(surf, box_r.x, box_r.y, box_r.w, box_r.h, in_rad, px1, pal.border);
                 let line_h = spx(18, sc);
                 let mut ly = box_r.y + spx(8, sc);
@@ -676,10 +731,10 @@ pub fn show_event_properties(
             }
         }
 
-        draw_btn(surf, text, copy_r, "Copy", sc, &pal, false, hov == Some("copy"));
+        draw_btn(surf, text, copy_r, copy_lbl, sc, &pal, false, hov == Some("copy"));
         draw_btn(surf, text, up_r, "▲", sc, &pal, false, hov == Some("up"));
         draw_btn(surf, text, down_r, "▼", sc, &pal, false, hov == Some("down"));
-        draw_btn(surf, text, close_r, "Close", sc, &pal, true, hov == Some("close"));
+        draw_btn(surf, text, close_r, close_lbl, sc, &pal, true, hov == Some("close"));
     };
 
     draw(&mut surf, text, state, tab, dview, hover_id);
@@ -731,7 +786,9 @@ pub fn show_event_properties(
                         repaint_parent();
                         if let Some(idx) = state.current_event_idx() {
                             let t = format!(
-                                "Event Properties - Event {}, {}",
+                                "{} - {} {}, {}",
+                                i18n::tr("Event Properties"),
+                                i18n::tr("Event"),
                                 state.store.events[idx].eid,
                                 state.store.source(idx)
                             );
@@ -743,7 +800,9 @@ pub fn show_event_properties(
                         repaint_parent();
                         if let Some(idx) = state.current_event_idx() {
                             let t = format!(
-                                "Event Properties - Event {}, {}",
+                                "{} - {} {}, {}",
+                                i18n::tr("Event Properties"),
+                                i18n::tr("Event"),
                                 state.store.events[idx].eid,
                                 state.store.source(idx)
                             );
@@ -805,13 +864,10 @@ pub fn show_filter_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<FilterState> {
     let sc = state.scale;
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
-    let w = spx(500, sc) as u32;
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
+    let w = spx(560, sc) as u32;
     let h = spx(370, sc) as u32;
-    let Some(win) = create_centered_modal(conn, screen_num, parent, "Filter Current Log", w, h)
-    else {
-        return None;
-    };
+    let win = create_centered_modal(conn, screen_num, parent, i18n::tr("Filter Current Log"), w, h)?;
 
     let mut flt = state.filter.clone();
     let mut range_idx = TimeRange::PRESETS
@@ -827,21 +883,50 @@ pub fn show_filter_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let pad = spx(14, sc);
-    let range_r = Rect::new(spx(116, sc), spx(24, sc), w as i32 - spx(144, sc), spx(28, sc));
+    let logged_lbl = i18n::tr("Logged:");
+    let level_lbl = i18n::tr("Event level:");
+    let kw_lbl = i18n::tr("Keywords:");
+    let max_lbl_w = [logged_lbl, level_lbl, kw_lbl]
+        .iter()
+        .map(|s| text.measure_width(s, UI_LPX, sc, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let lbl_end = (pad + spx(12, sc) + max_lbl_w + spx(10, sc))
+        .max(spx(112, sc))
+        .min(spx(210, sc));
+    let fld_x = lbl_end + spx(4, sc);
+    let fld_w = w as i32 - fld_x - pad - spx(14, sc);
+    let col_gap = (fld_w / 2).max(spx(140, sc));
+    let cb_w1 = col_gap - spx(8, sc);
+    let cb_w2 = (w as i32 - (fld_x + col_gap) - pad - spx(12, sc)).max(spx(140, sc));
+
+    let range_r = Rect::new(fld_x, spx(24, sc), fld_w, spx(28, sc));
     let cb_rects = [
-        (CRITICAL, Rect::new(spx(116, sc), spx(64, sc), spx(124, sc), spx(24, sc)), "Critical"),
-        (ERROR, Rect::new(spx(116, sc), spx(92, sc), spx(124, sc), spx(24, sc)), "Error"),
-        (WARNING, Rect::new(spx(254, sc), spx(64, sc), spx(124, sc), spx(24, sc)), "Warning"),
-        (INFORMATION, Rect::new(spx(254, sc), spx(92, sc), spx(146, sc), spx(24, sc)), "Information"),
+        (CRITICAL, Rect::new(fld_x, spx(64, sc), cb_w1, spx(24, sc)), i18n::tr("Critical")),
+        (ERROR, Rect::new(fld_x, spx(92, sc), cb_w1, spx(24, sc)), i18n::tr("Error")),
+        (WARNING, Rect::new(fld_x + col_gap, spx(64, sc), cb_w2, spx(24, sc)), i18n::tr("Warning")),
+        (INFORMATION, Rect::new(fld_x + col_gap, spx(92, sc), cb_w2, spx(24, sc)), i18n::tr("Information")),
     ];
     let ids_r = Rect::new(pad, spx(168, sc), w as i32 - pad * 2, spx(28, sc));
-    let kw_r = Rect::new(spx(116, sc), spx(210, sc), w as i32 - spx(144, sc), spx(28, sc));
+    let kw_r = Rect::new(fld_x, spx(210, sc), fld_w, spx(28, sc));
 
+    let clear_lbl = i18n::tr("Clear");
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_y = h as i32 - spx(42, sc);
     let btn_h = spx(28, sc);
-    let cancel_r = Rect::new(w as i32 - spx(98, sc), btn_y, spx(84, sc), btn_h);
-    let ok_r = Rect::new(cancel_r.x - spx(92, sc), btn_y, spx(84, sc), btn_h);
-    let clear_r = Rect::new(pad, btn_y, spx(84, sc), btn_h);
+    let clear_w = spx(84, sc).max(text.measure_width(clear_lbl, UI_LPX, sc, FontRole::UiRegular) + spx(28, sc));
+    let ok_w = spx(84, sc).max(text.measure_width(ok_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc));
+    let cancel_w = spx(84, sc).max(text.measure_width(cancel_lbl, UI_LPX, sc, FontRole::UiRegular) + spx(28, sc));
+    let cancel_r = Rect::new(w as i32 - cancel_w - pad, btn_y, cancel_w, btn_h);
+    let ok_r = Rect::new(cancel_r.x - ok_w - spx(8, sc), btn_y, ok_w, btn_h);
+    let clear_r = Rect::new(pad, btn_y, clear_w, btn_h);
+
+    let all_ids_ph = if i18n::current_locale() == "en" {
+        "<All Event IDs>".to_string()
+    } else {
+        format!("<{}: {}>", i18n::tr("All"), i18n::tr("Event ID"))
+    };
 
     let draw = |surf: &mut ShmSurface,
                 text: &mut TextEngine,
@@ -858,15 +943,15 @@ pub fn show_filter_dialog(
         let in_rad = ModernTokens::radius_px(pal.tok.r_input, range_r.w, range_r.h, sc);
 
         // Logged: time range cycle button
-        draw_text_vc(surf, text, "Logged:", pad + spx(12, sc), range_r.y, range_r.h, spx(112, sc), UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_text_vc(surf, text, logged_lbl, pad + spx(12, sc), range_r.y, range_r.h, lbl_end, UI_LPX, sc, FontRole::UiRegular, pal.dim);
         fill_rounded_rect(surf, range_r.x, range_r.y, range_r.w, range_r.h, in_rad, pal.field);
         stroke_rounded_rect(surf, range_r.x, range_r.y, range_r.w, range_r.h, in_rad, px1, pal.field_border);
-        let rlbl = TimeRange::PRESETS[range_idx].label();
+        let rlbl = time_range_label_ui(TimeRange::PRESETS[range_idx]);
         draw_text_vc(surf, text, &rlbl, range_r.x + spx(10, sc), range_r.y, range_r.h, range_r.x + range_r.w - spx(24, sc), UI_LPX, sc, FontRole::UiRegular, pal.text);
         icons::draw_chevron_down(surf, (range_r.x + range_r.w - spx(12, sc)) as f32, (range_r.y + range_r.h / 2) as f32, sc * 0.85, pal.chevron);
 
         // Event levels
-        draw_text_vc(surf, text, "Event level:", pad + spx(12, sc), spx(64, sc), spx(24, sc), spx(112, sc), UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_text_vc(surf, text, level_lbl, pad + spx(12, sc), spx(64, sc), spx(24, sc), lbl_end, UI_LPX, sc, FontRole::UiRegular, pal.dim);
         let cbs = spx(14, sc);
         let ico_s = spx(14, sc);
         for &(lvl, r, lbl) in &cb_rects {
@@ -882,7 +967,7 @@ pub fn show_filter_dialog(
         draw_text_vc(
             surf,
             text,
-            "Includes/Excludes Event IDs (e.g. 1,3,5-99,-76):",
+            i18n::tr("Includes/Excludes Event IDs (e.g. 1,3,5-99,-76):"),
             pad + spx(12, sc),
             spx(136, sc),
             spx(22, sc),
@@ -896,7 +981,7 @@ pub fn show_filter_dialog(
         let ids_rad = ModernTokens::radius_px(pal.tok.r_input, ids_box.w, ids_box.h, sc);
         fill_rounded_rect(surf, ids_box.x, ids_box.y, ids_box.w, ids_box.h, ids_rad, pal.field);
         stroke_rounded_rect(surf, ids_box.x, ids_box.y, ids_box.w, ids_box.h, ids_rad, px1, if focus_field == 0 { pal.accent } else { pal.field_border });
-        let id_disp = if flt.ids_text.is_empty() { "<All Event IDs>" } else { &flt.ids_text };
+        let id_disp = if flt.ids_text.is_empty() { all_ids_ph.as_str() } else { &flt.ids_text };
         draw_text_vc(
             surf,
             text,
@@ -912,11 +997,15 @@ pub fn show_filter_dialog(
         );
 
         // Keywords / Search
-        draw_text_vc(surf, text, "Keywords:", pad + spx(12, sc), kw_r.y, kw_r.h, spx(112, sc), UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_text_vc(surf, text, kw_lbl, pad + spx(12, sc), kw_r.y, kw_r.h, lbl_end, UI_LPX, sc, FontRole::UiRegular, pal.dim);
         let kw_rad = ModernTokens::radius_px(pal.tok.r_input, kw_r.w, kw_r.h, sc);
         fill_rounded_rect(surf, kw_r.x, kw_r.y, kw_r.w, kw_r.h, kw_rad, pal.field);
         stroke_rounded_rect(surf, kw_r.x, kw_r.y, kw_r.w, kw_r.h, kw_rad, px1, if focus_field == 1 { pal.accent } else { pal.field_border });
-        let kw_disp = if flt.search.is_empty() { "Words that must appear in the message" } else { &flt.search };
+        let kw_disp = if flt.search.is_empty() {
+            i18n::tr("Words that must appear in the message")
+        } else {
+            &flt.search
+        };
         draw_text_vc(
             surf,
             text,
@@ -935,9 +1024,9 @@ pub fn show_filter_dialog(
             draw_text_vc(surf, text, e, pad + spx(12, sc), spx(248, sc), spx(22, sc), w as i32 - pad * 2, UI_LPX, sc, FontRole::UiRegular, pal.tok.danger);
         }
 
-        draw_btn(surf, text, clear_r, "Clear", sc, &pal, false, hov == Some("clear"));
-        draw_btn(surf, text, ok_r, "OK", sc, &pal, true, hov == Some("ok"));
-        draw_btn(surf, text, cancel_r, "Cancel", sc, &pal, false, hov == Some("cancel"));
+        draw_btn(surf, text, clear_r, clear_lbl, sc, &pal, false, hov == Some("clear"));
+        draw_btn(surf, text, ok_r, ok_lbl, sc, &pal, true, hov == Some("ok"));
+        draw_btn(surf, text, cancel_r, cancel_lbl, sc, &pal, false, hov == Some("cancel"));
     };
 
     draw(&mut surf, text, &flt, range_idx, focus_field, &err_msg, hover_btn);
@@ -979,7 +1068,7 @@ pub fn show_filter_dialog(
                         break 'modal;
                     } else if ok_r.contains(mx, my) {
                         if !flt.ids_text.trim().is_empty() && journal::parse_ids(&flt.ids_text).is_err() {
-                            err_msg = Some("Invalid Event ID list (use e.g. 1,3,5-99,-76).".into());
+                            err_msg = Some(i18n::tr("Invalid Event ID list (use e.g. 1,3,5-99,-76).").into());
                             need_paint = true;
                         } else {
                             flt.time_range = TimeRange::PRESETS[range_idx];
@@ -1017,7 +1106,7 @@ pub fn show_filter_dialog(
                         break 'modal;
                     } else if ks == XK_RETURN {
                         if !flt.ids_text.trim().is_empty() && journal::parse_ids(&flt.ids_text).is_err() {
-                            err_msg = Some("Invalid Event ID list (use e.g. 1,3,5-99,-76).".into());
+                            err_msg = Some(i18n::tr("Invalid Event ID list (use e.g. 1,3,5-99,-76).").into());
                             need_paint = true;
                         } else {
                             flt.time_range = TimeRange::PRESETS[range_idx];
@@ -1090,13 +1179,10 @@ pub fn show_custom_view_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<CustomViewInput> {
     let sc = state.scale;
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
-    let w = spx(540, sc) as u32;
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
+    let w = spx(580, sc) as u32;
     let h = spx(470, sc) as u32;
-    let Some(win) = create_centered_modal(conn, screen_num, parent, "Create Custom View", w, h)
-    else {
-        return None;
-    };
+    let win = create_centered_modal(conn, screen_num, parent, i18n::tr("Create Custom View"), w, h)?;
 
     let mut name = default_name.to_string();
     let mut units_text = default_units.to_string();
@@ -1115,27 +1201,59 @@ pub fn show_custom_view_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let pad = spx(14, sc);
-    let lbl_w = spx(118, sc);
+    let name_lbl = i18n::tr("Name:");
+    let logged_lbl = i18n::tr("Logged:");
+    let level_lbl = i18n::tr("Event level:");
+    let max_lbl_w = [name_lbl, logged_lbl, level_lbl]
+        .iter()
+        .map(|s| text.measure_width(s, UI_LPX, sc, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let lbl_w = (pad + spx(12, sc) + max_lbl_w + spx(8, sc))
+        .max(spx(118, sc))
+        .min(spx(214, sc));
     let fld_x = lbl_w + spx(8, sc);
     let fld_w = w as i32 - fld_x - pad - spx(12, sc);
     let fh = spx(28, sc);
+    let col_gap = (fld_w / 2).max(spx(144, sc));
+    let cb_w1 = col_gap - spx(8, sc);
+    let cb_w2 = (w as i32 - (fld_x + col_gap) - pad - spx(12, sc)).max(spx(150, sc));
 
     let name_r = Rect::new(fld_x, spx(24, sc), fld_w, fh);
     let range_r = Rect::new(fld_x, spx(62, sc), fld_w, fh);
     let cb_rects = [
-        (CRITICAL, Rect::new(fld_x, spx(102, sc), spx(132, sc), spx(24, sc)), "Critical"),
-        (ERROR, Rect::new(fld_x, spx(130, sc), spx(132, sc), spx(24, sc)), "Error"),
-        (WARNING, Rect::new(fld_x + spx(144, sc), spx(102, sc), spx(132, sc), spx(24, sc)), "Warning"),
-        (INFORMATION, Rect::new(fld_x + spx(144, sc), spx(130, sc), spx(150, sc), spx(24, sc)), "Information"),
+        (CRITICAL, Rect::new(fld_x, spx(102, sc), cb_w1, spx(24, sc)), i18n::tr("Critical")),
+        (ERROR, Rect::new(fld_x, spx(130, sc), cb_w1, spx(24, sc)), i18n::tr("Error")),
+        (WARNING, Rect::new(fld_x + col_gap, spx(102, sc), cb_w2, spx(24, sc)), i18n::tr("Warning")),
+        (INFORMATION, Rect::new(fld_x + col_gap, spx(130, sc), cb_w2, spx(24, sc)), i18n::tr("Information")),
     ];
     let units_r = Rect::new(pad + spx(12, sc), spx(198, sc), w as i32 - (pad + spx(12, sc)) * 2, fh);
     let ids_r = Rect::new(pad + spx(12, sc), spx(260, sc), w as i32 - (pad + spx(12, sc)) * 2, fh);
     let kw_r = Rect::new(pad + spx(12, sc), spx(322, sc), w as i32 - (pad + spx(12, sc)) * 2, fh);
 
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_y = h as i32 - spx(42, sc);
     let btn_h = spx(28, sc);
-    let cancel_r = Rect::new(w as i32 - spx(98, sc), btn_y, spx(84, sc), btn_h);
-    let ok_r = Rect::new(cancel_r.x - spx(92, sc), btn_y, spx(84, sc), btn_h);
+    let ok_w = spx(84, sc).max(text.measure_width(ok_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc));
+    let cancel_w = spx(84, sc).max(text.measure_width(cancel_lbl, UI_LPX, sc, FontRole::UiRegular) + spx(28, sc));
+    let cancel_r = Rect::new(w as i32 - cancel_w - pad, btn_y, cancel_w, btn_h);
+    let ok_r = Rect::new(cancel_r.x - ok_w - spx(8, sc), btn_y, ok_w, btn_h);
+
+    let cur_log_ph = if i18n::current_locale() == "en" {
+        "<Use current log>".to_string()
+    } else {
+        let cname = state
+            .current_spec()
+            .map(|s| i18n::tr_dyn(&s.name).into_owned())
+            .unwrap_or_else(|| i18n::tr("Log").into());
+        format!("<{}: {}>", i18n::tr("Log"), cname)
+    };
+    let all_ids_ph = if i18n::current_locale() == "en" {
+        "<All Event IDs>".to_string()
+    } else {
+        format!("<{}: {}>", i18n::tr("All"), i18n::tr("Event ID"))
+    };
 
     let draw_input = |surf: &mut ShmSurface,
                       text: &mut TextEngine,
@@ -1187,20 +1305,20 @@ pub fn show_custom_view_dialog(
         draw_card(surf, pane.x, pane.y, pane.w, pane.h, sc, &pal.tok);
 
         // Name
-        draw_text_vc(surf, text, "Name:", pad + spx(12, sc), name_r.y, name_r.h, lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
-        draw_input(surf, text, name_r, name, "Custom View Name", focus_field == 0);
+        draw_text_vc(surf, text, name_lbl, pad + spx(12, sc), name_r.y, name_r.h, lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_input(surf, text, name_r, name, i18n::tr("Custom View Name"), focus_field == 0);
 
         // Logged: time range
-        draw_text_vc(surf, text, "Logged:", pad + spx(12, sc), range_r.y, range_r.h, lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_text_vc(surf, text, logged_lbl, pad + spx(12, sc), range_r.y, range_r.h, lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
         let in_rad = ModernTokens::radius_px(pal.tok.r_input, range_r.w, range_r.h, sc);
         fill_rounded_rect(surf, range_r.x, range_r.y, range_r.w, range_r.h, in_rad, pal.field);
         stroke_rounded_rect(surf, range_r.x, range_r.y, range_r.w, range_r.h, in_rad, px1, pal.field_border);
-        let rlbl = TimeRange::PRESETS[range_idx].label();
+        let rlbl = time_range_label_ui(TimeRange::PRESETS[range_idx]);
         draw_text_vc(surf, text, &rlbl, range_r.x + spx(10, sc), range_r.y, range_r.h, range_r.x + range_r.w - spx(24, sc), UI_LPX, sc, FontRole::UiRegular, pal.text);
         icons::draw_chevron_down(surf, (range_r.x + range_r.w - spx(12, sc)) as f32, (range_r.y + range_r.h / 2) as f32, sc * 0.85, pal.chevron);
 
         // Event levels
-        draw_text_vc(surf, text, "Event level:", pad + spx(12, sc), spx(102, sc), spx(24, sc), lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
+        draw_text_vc(surf, text, level_lbl, pad + spx(12, sc), spx(102, sc), spx(24, sc), lbl_w, UI_LPX, sc, FontRole::UiRegular, pal.dim);
         let cbs = spx(14, sc);
         let ico_s = spx(14, sc);
         for &(lvl, r, lbl) in &cb_rects {
@@ -1216,7 +1334,7 @@ pub fn show_custom_view_dialog(
         draw_text_vc(
             surf,
             text,
-            "Units (optional, comma-separated, e.g. sshd.service, docker.service):",
+            i18n::tr("Units (optional, comma-separated, e.g. sshd.service, docker.service):"),
             pad + spx(12, sc),
             spx(174, sc),
             spx(20, sc),
@@ -1226,13 +1344,13 @@ pub fn show_custom_view_dialog(
             FontRole::UiRegular,
             pal.dim,
         );
-        draw_input(surf, text, units_r, units_text, "<Use current log>", focus_field == 1);
+        draw_input(surf, text, units_r, units_text, &cur_log_ph, focus_field == 1);
 
         // Event IDs
         draw_text_vc(
             surf,
             text,
-            "Event IDs (optional, e.g. 1,3,5-99,-76):",
+            i18n::tr("Event IDs (optional, e.g. 1,3,5-99,-76):"),
             pad + spx(12, sc),
             spx(236, sc),
             spx(20, sc),
@@ -1242,13 +1360,13 @@ pub fn show_custom_view_dialog(
             FontRole::UiRegular,
             pal.dim,
         );
-        draw_input(surf, text, ids_r, &flt.ids_text, "<All Event IDs>", focus_field == 2);
+        draw_input(surf, text, ids_r, &flt.ids_text, &all_ids_ph, focus_field == 2);
 
         // Search / Keywords
         draw_text_vc(
             surf,
             text,
-            "Keywords / Search text (optional):",
+            i18n::tr("Keywords / Search text (optional):"),
             pad + spx(12, sc),
             spx(298, sc),
             spx(20, sc),
@@ -1258,7 +1376,7 @@ pub fn show_custom_view_dialog(
             FontRole::UiRegular,
             pal.dim,
         );
-        draw_input(surf, text, kw_r, &flt.search, "Words that must appear in the message", focus_field == 3);
+        draw_input(surf, text, kw_r, &flt.search, i18n::tr("Words that must appear in the message"), focus_field == 3);
 
         if let Some(ref e) = err_msg {
             draw_text_vc(
@@ -1276,8 +1394,8 @@ pub fn show_custom_view_dialog(
             );
         }
 
-        draw_btn(surf, text, ok_r, "OK", sc, &pal, true, hov == Some("ok"));
-        draw_btn(surf, text, cancel_r, "Cancel", sc, &pal, false, hov == Some("cancel"));
+        draw_btn(surf, text, ok_r, ok_lbl, sc, &pal, true, hov == Some("ok"));
+        draw_btn(surf, text, cancel_r, cancel_lbl, sc, &pal, false, hov == Some("cancel"));
     };
 
     draw(&mut surf, text, &name, &units_text, &flt, range_idx, focus_field, &err_msg, hover_btn);
@@ -1317,13 +1435,13 @@ pub fn show_custom_view_dialog(
                         break 'modal;
                     } else if ok_r.contains(mx, my) {
                         if name.trim().is_empty() {
-                            err_msg = Some("Enter a name for the custom view.".into());
+                            err_msg = Some(i18n::tr("Enter a name for the custom view.").into());
                             focus_field = 0;
                             need_paint = true;
                         } else if !flt.ids_text.trim().is_empty()
                             && journal::parse_ids(&flt.ids_text).is_err()
                         {
-                            err_msg = Some("Invalid Event ID list (use e.g. 1,3,5-99,-76).".into());
+                            err_msg = Some(i18n::tr("Invalid Event ID list (use e.g. 1,3,5-99,-76).").into());
                             focus_field = 2;
                             need_paint = true;
                         } else {
@@ -1363,13 +1481,13 @@ pub fn show_custom_view_dialog(
                         break 'modal;
                     } else if ks == XK_RETURN {
                         if name.trim().is_empty() {
-                            err_msg = Some("Enter a name for the custom view.".into());
+                            err_msg = Some(i18n::tr("Enter a name for the custom view.").into());
                             focus_field = 0;
                             need_paint = true;
                         } else if !flt.ids_text.trim().is_empty()
                             && journal::parse_ids(&flt.ids_text).is_err()
                         {
-                            err_msg = Some("Invalid Event ID list (use e.g. 1,3,5-99,-76).".into());
+                            err_msg = Some(i18n::tr("Invalid Event ID list (use e.g. 1,3,5-99,-76).").into());
                             focus_field = 2;
                             need_paint = true;
                         } else {
@@ -1466,12 +1584,10 @@ pub fn show_path_input_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
     let sc = state.scale;
-    let pal = Palette::for_mode(state.light, &state.accent_hex);
+    let pal = Palette::for_style(state.light, state.ui_style, &state.accent_hex);
     let w = spx(540, sc) as u32;
     let h = spx(186, sc) as u32;
-    let Some(win) = create_centered_modal(conn, screen_num, parent, title, w, h) else {
-        return None;
-    };
+    let win = create_centered_modal(conn, screen_num, parent, title, w, h)?;
 
     let mut path_text = initial_path.to_string();
     let mut hover_btn: Option<&'static str> = None;
@@ -1480,10 +1596,14 @@ pub fn show_path_input_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let pad = spx(14, sc);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_y = h as i32 - spx(42, sc);
     let btn_h = spx(28, sc);
-    let cancel_r = Rect::new(w as i32 - spx(98, sc), btn_y, spx(84, sc), btn_h);
-    let ok_r = Rect::new(cancel_r.x - spx(92, sc), btn_y, spx(84, sc), btn_h);
+    let ok_w = spx(84, sc).max(text.measure_width(ok_lbl, UI_LPX, sc, FontRole::UiBold) + spx(28, sc));
+    let cancel_w = spx(84, sc).max(text.measure_width(cancel_lbl, UI_LPX, sc, FontRole::UiRegular) + spx(28, sc));
+    let cancel_r = Rect::new(w as i32 - cancel_w - pad, btn_y, cancel_w, btn_h);
+    let ok_r = Rect::new(cancel_r.x - ok_w - spx(8, sc), btn_y, ok_w, btn_h);
     let fld_r = Rect::new(pad + spx(12, sc), spx(58, sc), w as i32 - (pad + spx(12, sc)) * 2, spx(28, sc));
 
     let draw = |surf: &mut ShmSurface,
@@ -1523,8 +1643,8 @@ pub fn show_path_input_dialog(
             FontRole::UiRegular,
             pal.text,
         );
-        draw_btn(surf, text, ok_r, "OK", sc, &pal, true, hov == Some("ok"));
-        draw_btn(surf, text, cancel_r, "Cancel", sc, &pal, false, hov == Some("cancel"));
+        draw_btn(surf, text, ok_r, ok_lbl, sc, &pal, true, hov == Some("ok"));
+        draw_btn(surf, text, cancel_r, cancel_lbl, sc, &pal, false, hov == Some("cancel"));
     };
 
     draw(&mut surf, text, &path_text, hover_btn);

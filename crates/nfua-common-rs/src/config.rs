@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -59,20 +59,95 @@ pub fn read(path: &Path) -> Map<String, Value> {
     read_checked(path).unwrap_or_default()
 }
 
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_string_no_follow(path: &Path) -> io::Result<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a small regular config file",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take((MAX_CONFIG_BYTES as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "config file exceeds cap",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn read_checked_no_follow(path: &Path) -> Result<Map<String, Value>, String> {
+    let raw = match read_string_no_follow(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!("{}: must hold one {{ }} object", path.display())),
+    }
+}
+
 /// Atomically write UTF-8 text to `path` via temp file + `fsync` + `rename`.
 ///
 /// Preserves existing permissions (default `0644`) and follows symlinks.
 pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
+    atomic_write_text_with(path, text, 0o644, true, false)
+}
+
+/// Atomically write UTF-8 text to `path` with strict `0600` permissions and
+/// without following symlinks at the target path.
+pub fn atomic_write_private(path: &Path, text: &str) -> io::Result<()> {
+    atomic_write_text_with(path, text, 0o600, false, true)
+}
+
+fn atomic_write_text_with(
+    path: &Path,
+    text: &str,
+    default_mode: u32,
+    follow_symlinks: bool,
+    force_mode: bool,
+) -> io::Result<()> {
+    let target = if follow_symlinks {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            }
+            _ => path.to_path_buf(),
+        }
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(m) if !m.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular target",
+                ));
+            }
+            _ => path.to_path_buf(),
+        }
     };
     let folder = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(folder)?;
+    if !folder.as_os_str().is_empty() {
+        crate::paths::create_dir_0700(folder)?;
+    }
 
-    let mode = fs::metadata(&target)
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
+    let mode = if force_mode {
+        default_mode
+    } else {
+        fs::metadata(&target)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(default_mode)
+    };
 
     let base = target
         .file_name()
@@ -87,11 +162,14 @@ pub fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        if mode != 0o600 {
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         drop(f);
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp_path, &target)?;
         Ok(())
     })();
@@ -175,7 +253,10 @@ pub fn merge_write(
     replace_broken: bool,
 ) -> Result<Map<String, Value>, String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            crate::paths::create_dir_0700(parent)
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
     }
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
     let lock_file = OpenOptions::new()
@@ -183,8 +264,22 @@ pub fn merge_write(
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let lock_meta = lock_file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    if !lock_meta.file_type().is_file() {
+        return Err(format!("{}: lock path is not a regular file", lock_path.display()));
+    }
+    if lock_meta.uid() != crate::paths::effective_uid() {
+        return Err(format!("{}: lock owned by unexpected uid", lock_path.display()));
+    }
+    if (lock_meta.permissions().mode() & 0o777) != 0o600 {
+        let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
 
     // SAFETY: `lock_file` is a valid open file descriptor.
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
@@ -285,9 +380,11 @@ impl ConfigStore {
                 if self.lastgood && !user.is_empty() {
                     if let Ok(raw) = fs::read_to_string(&self.path) {
                         let lg = self.lastgood_path();
-                        let same = fs::read_to_string(&lg).ok().as_deref() == Some(raw.as_str());
-                        if !same {
-                            let _ = atomic_write_text(&lg, &raw);
+                        let same = read_string_no_follow(&lg).ok().as_deref() == Some(raw.as_str());
+                        let mode_ok = fs::symlink_metadata(&lg)
+                            .is_ok_and(|m| m.file_type().is_file() && (m.permissions().mode() & 0o777) == 0o600);
+                        if !same || !mode_ok {
+                            let _ = atomic_write_text_with(&lg, &raw, 0o600, false, true);
                         }
                     }
                 }
@@ -297,7 +394,7 @@ impl ConfigStore {
                 if let Some((data, user)) = self.good.clone() {
                     self.data = data;
                     self.user = user;
-                } else if let Ok(lg_user) = read_checked(&self.lastgood_path()) {
+                } else if let Ok(lg_user) = read_checked_no_follow(&self.lastgood_path()) {
                     if !lg_user.is_empty() {
                         let data = self.build(&lg_user);
                         self.data = data.clone();
@@ -424,6 +521,76 @@ mod tests {
         let replaced = merge_write(&path, &patch, &[], true).unwrap();
         assert_eq!(replaced.get("step"), Some(&json!(6)));
         assert!(PathBuf::from(format!("{}.broken", path.display())).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lastgood_0600_nofollow_and_new_dir_0700() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("sec");
+        let nested_cfg = dir.join("sub").join("config.json");
+        let mut defaults = Map::new();
+        defaults.insert("k".into(), json!("default"));
+
+        let mut init = Map::new();
+        init.insert("k".into(), json!("user"));
+        atomic_write_json(&nested_cfg, &init).unwrap();
+
+        let sub_mode = fs::symlink_metadata(dir.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sub_mode, 0o700);
+
+        let _store = ConfigStore::new(nested_cfg.clone(), defaults.clone());
+        let lg = PathBuf::from(format!("{}.lastgood", nested_cfg.display()));
+        let lg_mode = fs::symlink_metadata(&lg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(lg_mode, 0o600);
+
+        // If `.lastgood` is replaced by a symlink, recovery must refuse to follow it.
+        fs::remove_file(&lg).unwrap();
+        let decoy = dir.join("decoy.json");
+        fs::write(&decoy, "{\"k\":\"decoy\"}\n").unwrap();
+        symlink(&decoy, &lg).unwrap();
+        fs::write(&nested_cfg, "{ broken").unwrap();
+        let store2 = ConfigStore::new(nested_cfg.clone(), defaults);
+        assert_eq!(store2.data.get("k"), Some(&json!("default")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_atomic_write_private_enforces_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("private");
+        let path = dir.join("nested").join("secret.json");
+        atomic_write_private(&path, "{\"token\":\"a\"}\n").unwrap();
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = fs::symlink_metadata(dir.join("nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        // Even if permissions were loosened on disk, atomic_write_private restores 0600.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&path, "{\"token\":\"b\"}\n").unwrap();
+        let mode2 = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+
+        // Symlink target is refused and the pointed-to file stays untouched.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        let link = dir.join("link.json");
+        symlink(&victim, &link).unwrap();
+        assert!(atomic_write_private(&link, "overwrite").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
     }

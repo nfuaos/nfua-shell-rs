@@ -318,7 +318,117 @@ fn a_btrfs_restore_swaps_the_subvolume_and_keeps_the_old_one() {
     let next = top.join("@/var/lib/nfua-restore");
     assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(next.join("last-result.json")).unwrap()).unwrap()["undo_id"], json!(undo));
     assert!(next.join(format!("points/{undo}/point.json")).is_file());
+    // The old @ is never made read-only while it may still be the mounted root ...
+    assert!(!run.lines().iter().any(|l| l.ends_with(&format!("{undo} ro true"))), "{:?}", run.lines());
+    // ... the next start seals it, once it is not `/` any more.
+    assert_eq!(job.points().seal_pending(), [undo]);
     assert!(run.lines().iter().any(|l| l.ends_with(&format!("{undo} ro true"))));
+    assert!(job.points().seal_pending().is_empty(), "sealed once");
+}
+
+#[test]
+fn btrfs_separate_boot_skips_update_grub_keeps_orphan_and_preserves_pending_on_running_fail() {
+    // 1. Separate /boot on btrfs restore uses --delay-updates --delete-after --fsync and NEVER runs update-grub.
+    let mut r_btrfs = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n".to_string();
+    r_btrfs += "3 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n";
+    let g = Rig::new("rb-btrfs-boot", &r_btrfs, "{\"enabled\": true}");
+    let top = g.r.path("/run/nfua-restore/top");
+    fill(&top.join("@"), "v1");
+    fs::create_dir_all(top.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(top.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    g.r.write("/boot/vmlinuz-7.0.0-1-generic", "oldboot");
+    g.r.write("/boot/initrd.img-7.0.0-1-generic", "oldinitrd");
+    g.r.write("/boot/grub/grub.cfg", "menuentry 'old' {}\n");
+    // Leftover staging directory must be renamed to .orphan-<uid>, not deleted via btrfs subvolume delete.
+    fs::create_dir_all(top.join("@.nfua-new")).unwrap();
+    let run = MockRunner::new(|t, a| match (t, a.first().copied()) {
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+            let (src, dst) = (a[a.len() - 2], a[a.len() - 1]);
+            copy_tree(Path::new(src), Path::new(dst));
+            ok("")
+        }
+        (Tool::Cp, _) => {
+            let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+            ok("")
+        }
+        (Tool::Rsync, _) => {
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run.clone();
+    let id = job.points().create("Before", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top.join("@/etc/version"), "v2").unwrap();
+    g.pend(&id);
+    let res = job.boot_run().unwrap();
+    assert_eq!(res["ok"], json!(true));
+    assert!(!run.lines().iter().any(|l| l.starts_with("UpdateGrub")));
+    assert!(run.lines().iter().any(|l| l.contains("--delay-updates --delete-after --fsync")));
+    assert!(fs::read_dir(top.join("@nfua-restore")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".orphan-")));
+
+    // 2. If running.json cannot be written, boot_run aborts WITHOUT removing pending.json.
+    let g2 = Rig::new("rb-run-err", EXT4, "{\"enabled\": true}");
+    let id2 = g2.make_point("Manual");
+    g2.pend(&id2);
+    // Block creating running.json by planting a non-empty directory at running.json.
+    fs::create_dir_all(g2.r.path(&format!("{STATE}/running.json/keep"))).unwrap();
+    let res2 = g2.job().boot_run().unwrap();
+    assert_eq!((&res2["ok"], &res2["changed"], &res2["reboot"]), (&json!(false), &json!(false), &json!(false)));
+    assert!(g2.r.path(&format!("{STATE}/pending.json")).is_file(), "pending.json must remain when running.json fails");
+
+    // 3. Post-swap failure on btrfs invokes put_back via atomic exchange(), restores @ to v2, and removes .failed-<uid>.
+    let mut r_btrfs2 = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n".to_string();
+    r_btrfs2 += "3 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n";
+    let g3 = Rig::new("rb-putback", &r_btrfs2, "{\"enabled\": true}");
+    let top3 = g3.r.path("/run/nfua-restore/top");
+    fill(&top3.join("@"), "v1");
+    fs::create_dir_all(top3.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(top3.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    g3.r.write("/boot/vmlinuz-7.0.0-1-generic", "oldboot");
+    g3.r.write("/boot/initrd.img-7.0.0-1-generic", "oldinitrd");
+    g3.r.write("/boot/grub/grub.cfg", "menuentry 'old' {}\n");
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    let run3 = MockRunner::new(move |t, a| match (t, a.first().copied()) {
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            ok("")
+        }
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "delete" => {
+            fs::remove_dir_all(a[2]).unwrap();
+            ok("")
+        }
+        (Tool::Cp, _) => {
+            let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+            ok("")
+        }
+        (Tool::Rsync, _) => {
+            let dst = a[a.len() - 1];
+            if dst.ends_with("/boot/")
+                && a.contains(&"--delete-after")
+                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return fail("boot restore disk full");
+            }
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(dst));
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    let mut job3 = g3.job();
+    job3.runner = run3.clone();
+    let id3 = job3.points().create("Before", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top3.join("@/etc/version"), "v2").unwrap();
+    g3.pend(&id3);
+    let res3 = job3.boot_run().unwrap();
+    assert_eq!((&res3["ok"], &res3["changed"]), (&json!(false), &json!(false)));
+    assert_eq!(fs::read_to_string(top3.join("@/etc/version")).unwrap(), "v2");
+    assert!(run3.lines().iter().any(|l| l.starts_with("Btrfs subvolume delete") && l.contains(".failed-")));
 }
 
 // ---- --restore-scheduled
@@ -340,6 +450,7 @@ fn scheduled_points_only_when_chosen_and_due() {
 #[test]
 fn scheduled_points_wait_for_game_mode_and_a_running_restore() {
     let g = Rig::new("rs-wait", EXT4, "{\"enabled\": true, \"schedule\": \"daily\"}");
+    // SAFETY: `geteuid` has no preconditions.
     let me = unsafe { libc::geteuid() };
     g.r.write("/run/systemd/seats/seat0", &format!("ACTIVE=c1\nACTIVE_UID={me}\n"));
     g.r.write(&format!("/run/user/{me}/nfua/gamemode/state.json"), "{\"on\": true}");
@@ -402,7 +513,7 @@ fn the_apt_hook_makes_one_point_before_package_changes() {
     assert!(j.apt_hook(UPGRADE).is_err());
     assert!(g.said.lock().unwrap().last().unwrap().starts_with("NFUA OS: no restore point made"));
     // A held lock (a restore point job of the window) is not waited for.
-    let _lock = JobLock::take(&g.r.config(), Duration::ZERO).unwrap();
+    let _lock = JobLock::take(&g.r.config(), Duration::from_secs(1)).unwrap();
     assert!(g.job().apt_hook(UPGRADE).unwrap_err().contains("another restore point job"));
 }
 
@@ -420,4 +531,516 @@ fn package_lists_are_read_and_labelled() {
     let many = "VERSION 3\n\na 1 x s < 2 x s /a.deb\nb 1 x s < 2 x s /b.deb\nc 1 x s < 2 x s /c.deb\nd 1 x s < 2 x s /d.deb\n";
     assert_eq!(label(&parse_hook_input(many), None, None).1, "Before updating a, b, c and 1 more");
     assert!(parse_hook_input("").is_empty() && parse_hook_input("VERSION 3\nno blank line").is_empty());
+}
+
+#[test]
+fn btrfs_tx_journal_recovers_from_swapped_phase_without_reswapping() {
+    let mut r_btrfs = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n".to_string();
+    r_btrfs += "3 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n";
+    let g = Rig::new("rb-tx-resume", &r_btrfs, "{\"enabled\": true}");
+    let top = g.r.path("/run/nfua-restore/top");
+    let store_dir = top.join("@nfua-restore");
+    let id = "20261206-100000";
+    let uid = "20261206-100500";
+    // Simulate state right after swap: `@` is already the restored v1 system, `@nfua-restore/<uid>` is old v2.
+    fill(&top.join("@"), "v1");
+    fs::create_dir_all(top.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(top.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    fill(&store_dir.join(id), "v1");
+    fs::create_dir_all(store_dir.join(id).join("usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(store_dir.join(id).join("usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    fill(&store_dir.join(uid), "v2");
+    // Archived boots for target & undo
+    let src_boot = store_dir.join(format!(".nfua-boot-archive-{id}"));
+    fs::create_dir_all(src_boot.join("grub")).unwrap();
+    fs::write(src_boot.join("vmlinuz-7.0.0-1-generic"), "v1kern").unwrap();
+    fs::write(src_boot.join("initrd.img-7.0.0-1-generic"), "v1initrd").unwrap();
+    fs::write(src_boot.join("grub/grub.cfg"), "menuentry 'v1' {}\n").unwrap();
+    let undo_boot = store_dir.join(format!(".nfua-boot-archive-{uid}"));
+    fs::create_dir_all(undo_boot.join("grub")).unwrap();
+    fs::write(undo_boot.join("vmlinuz-7.0.0-1-generic"), "v2kern").unwrap();
+    fs::write(undo_boot.join("initrd.img-7.0.0-1-generic"), "v2initrd").unwrap();
+    fs::write(undo_boot.join("grub/grub.cfg"), "menuentry 'v2' {}\n").unwrap();
+    g.r.write("/boot/vmlinuz-7.0.0-1-generic", "v2kern");
+    g.r.write("/boot/initrd.img-7.0.0-1-generic", "v2initrd");
+    g.r.write("/boot/grub/grub.cfg", "menuentry 'v2' {}\n");
+    // Index target point
+    g.r.write(
+        &format!("{STATE}/points/{id}/point.json"),
+        &json!({"id": id, "complete": true, "engine": "btrfs", "description": "Before"}).to_string(),
+    );
+    // Write durable journal at `swapped` and interrupted running.json with `undo_id: null` (Attempt 1 crash).
+    fs::write(
+        store_dir.join(".tx.json"),
+        json!({
+            "id": id, "undo_id": uid, "phase": "swapped",
+            "undo_boot_saved": true, "has_src_boot": true,
+            "nested": [], "crypttab_fixed": false, "initramfs_rebuilt": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    g.r.write(
+        &format!("{STATE}/running.json"),
+        &json!({"id": id, "attempt": 1, "undo_id": null, "by_uid": 1000}).to_string(),
+    );
+
+    let run = MockRunner::new(|t, a| match (t, a.first().copied()) {
+        (Tool::Rsync, _) => {
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run.clone();
+    let res = job.boot_run().unwrap();
+    assert_eq!((&res["ok"], &res["changed"], &res["undo_id"], &res["attempt"]), (&json!(true), &json!(true), &json!(uid), &json!(2)), "{res}");
+    // Must NOT have snapshotted or re-swapped `@`.
+    assert!(!run.lines().iter().any(|l| l.starts_with("Btrfs subvolume snapshot")));
+    assert_eq!(fs::read_to_string(top.join("@/etc/version")).unwrap(), "v1");
+    assert_eq!(fs::read_to_string(store_dir.join(uid).join("etc/version")).unwrap(), "v2");
+    // grub.cfg committed atomically, undo indexed with archived kernels, and `.tx.json` cleaned up.
+    assert_eq!(g.r.read("/boot/grub/grub.cfg"), "menuentry 'v1' {}\n");
+    let undo_meta: Value = serde_json::from_str(
+        &fs::read_to_string(top.join(format!("@/var/lib/nfua-restore/points/{uid}/point.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(undo_meta["kernels"], json!(["7.0.0-1-generic"]));
+    assert!(!store_dir.join(".tx.json").exists());
+    assert!(!run.lines().iter().any(|l| l.ends_with(&format!("{uid} ro true"))));
+    assert_eq!(job.points().seal_pending(), [uid]);
+}
+
+#[test]
+fn btrfs_crypttab_fix_rebuilds_initramfs_and_fails_closed_on_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let mounts = "1 0 0:20 /@ / rw - btrfs /dev/mapper/cryptroot rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n3 1 0:20 /@home /home rw - btrfs /dev/mapper/cryptroot rw\n";
+    let setup_case = |tag: &str, fail_initramfs: bool| {
+        let g = Rig::new(tag, mounts, "{\"enabled\": true}");
+        let top = g.r.path("/run/nfua-restore/top");
+        fill(&top.join("@"), "v1");
+        fs::create_dir_all(top.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+        fs::write(top.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+        fs::write(top.join("@/etc/crypttab"), "cryptroot UUID=1111-old none luks,discard\n").unwrap();
+        g.r.write("/etc/crypttab", "cryptroot UUID=2222-live none luks,discard\n");
+        g.r.write("/boot/vmlinuz-7.0.0-1-generic", "kern");
+        g.r.write("/boot/initrd.img-7.0.0-1-generic", "initrd");
+        fs::set_permissions(g.r.path("/boot/initrd.img-7.0.0-1-generic"), fs::Permissions::from_mode(0o644)).unwrap();
+        g.r.write("/boot/grub/grub.cfg", "menuentry 'NFUA' {}\n");
+
+        let run = MockRunner::new(move |t, a| match (t, a.first().copied()) {
+            (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+                copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+                ok("")
+            }
+            (Tool::Btrfs, Some("subvolume")) if a[1] == "delete" => {
+                let _ = fs::remove_dir_all(a[2]);
+                ok("")
+            }
+            (Tool::Cp, _) => {
+                let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+                if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+                ok("")
+            }
+            (Tool::Rsync, _) => {
+                copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+                ok("")
+            }
+            (Tool::Blkid, _) => ok("UUID=AA\nUUID=2222-live\n"),
+            (Tool::UpdateInitramfs, _) => {
+                if fail_initramfs {
+                    fail("cryptsetup hook failed")
+                } else {
+                    ok("")
+                }
+            }
+            _ => ok(""),
+        });
+        let mut job = g.job();
+        job.runner = run.clone();
+        let id = job.points().create("Before", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+        // Update live `@` to v2 with live crypttab UUID while snapshot still has old UUID.
+        fs::write(top.join("@/etc/version"), "v2").unwrap();
+        fs::write(top.join("@/etc/crypttab"), "cryptroot UUID=2222-live none luks,discard\n").unwrap();
+        g.pend(&id);
+        (g, job, run, top)
+    };
+
+    // 1. Success path: bind-mounts /dev,/proc,/sys,/boot, runs update-initramfs -u -k all, unmounts, tightens initrd to 0600.
+    let (g1, job1, run1, top1) = setup_case("rb-luks-ok", false);
+    let res1 = job1.boot_run().unwrap();
+    assert_eq!(res1["ok"], json!(true), "{res1}");
+    let lines = run1.lines();
+    assert!(lines.iter().any(|l| l == "UpdateInitramfs -u -k all"), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("Mount --bind ")).count(), 4);
+    assert_eq!(lines.iter().filter(|l| l.starts_with("Umount ")).count(), 4);
+    let mode = fs::metadata(g1.r.path("/boot/initrd.img-7.0.0-1-generic")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(fs::read_to_string(top1.join("@/etc/version")).unwrap(), "v1");
+    assert!(fs::read_to_string(top1.join("@/etc/crypttab")).unwrap().contains("2222-live"));
+
+    // 2. Failure path: update-initramfs failure fails closed via failed_swap and puts v2 `@` back!
+    let (_g2, job2, run2, top2) = setup_case("rb-luks-fail", true);
+    let res2 = job2.boot_run().unwrap();
+    assert_eq!((&res2["ok"], &res2["changed"]), (&json!(false), &json!(false)), "{res2}");
+    assert_eq!(fs::read_to_string(top2.join("@/etc/version")).unwrap(), "v2");
+    assert_eq!(run2.lines().iter().filter(|l| l.starts_with("Umount ")).count(), 4);
+    assert!(!top2.join("@nfua-restore/.tx.json").exists());
+}
+
+#[test]
+fn tx_undo_id_mounts_top_volume_and_unmounts_on_drop() {
+    use std::os::unix::fs::PermissionsExt;
+    let g = Rig::new("rb-tx-mount", BTRFS, r#"{"enabled": true}"#);
+    let top = g.r.path("/run/nfua-restore/top");
+    let top_for_run = top.clone();
+    let run = MockRunner::new(move |t, a| match t {
+        Tool::Mount if a.contains(&"subvolid=5") => {
+            fs::create_dir_all(top_for_run.join("@")).unwrap();
+            fs::create_dir_all(top_for_run.join("@nfua-restore")).unwrap();
+            fs::write(
+                top_for_run.join("@nfua-restore/.tx.json"),
+                r#"{"id":"20260101-010101","undo_id":"20260102-020202","phase":"swapped"}"#,
+            )
+            .unwrap();
+            ok("")
+        }
+        Tool::Umount => {
+            let _ = fs::remove_dir_all(&top_for_run);
+            ok("")
+        }
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run.clone();
+    let found = job.points().tx_undo_id("20260101-010101");
+    assert_eq!(found.as_deref(), Some("20260102-020202"));
+    let lines = run.lines();
+    assert!(lines.iter().any(|l| l.starts_with("Mount -o subvolid=5 ")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("Umount ")), "{lines:?}");
+    let run_dir_mode = fs::metadata(g.r.path("/run/nfua-restore")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(run_dir_mode, 0o700);
+}
+
+#[test]
+fn resumed_btrfs_restore_reconciles_nested_subvolumes_on_rollback() {
+    let g = Rig::new("rb-nested-resume", BTRFS, r#"{"enabled": true}"#);
+    let top = g.r.path("/run/nfua-restore/top");
+    fs::create_dir_all(top.join("@/var/lib/docker")).unwrap();
+    fs::write(top.join("@/var/lib/docker/data"), "precious").unwrap();
+    fs::create_dir_all(top.join("@/etc")).unwrap();
+    fs::create_dir_all(top.join("@/usr/bin")).unwrap();
+    fs::create_dir_all(top.join("@/var/lib/nfua-restore")).unwrap();
+    fs::create_dir_all(top.join("@nfua-restore/20260101-010101/etc")).unwrap();
+    fs::create_dir_all(top.join("@nfua-restore/20260101-010101/usr/bin")).unwrap();
+    fs::create_dir_all(top.join("@nfua-restore/20260101-010101/usr/lib")).unwrap();
+    fs::create_dir_all(top.join("@nfua-restore/20260101-010101/var/lib/dpkg")).unwrap();
+    fs::write(top.join("@nfua-restore/20260101-010101/var/lib/dpkg/status"), "").unwrap();
+    fs::write(top.join("@nfua-restore/20260101-010101/etc/fstab"), "UUID=aa / btrfs subvol=@ 0 0\n").unwrap();
+    fs::write(top.join("@nfua-restore/20260101-010101/etc/version"), "restored").unwrap();
+    g.r.write(
+        "/var/lib/nfua-restore/points/20260101-010101/point.json",
+        r#"{"id":"20260101-010101","complete":true,"engine":"btrfs","time":1.0}"#,
+    );
+    fs::create_dir_all(top.join("@nfua-restore/20260102-020202/var/lib")).unwrap();
+    fs::create_dir_all(top.join("@nfua-restore/20260102-020202/etc")).unwrap();
+    fs::write(top.join("@nfua-restore/20260102-020202/etc/version"), "old-system").unwrap();
+    // Simulate crash right after nested subvolume `var/lib/docker` was moved from `undo` into `cur`,
+    // in `boot_committed` phase where initramfs rebuild will fail on resume.
+    fs::write(
+        top.join("@nfua-restore/.tx.json"),
+        serde_json::json!({
+            "id": "20260101-010101",
+            "undo_id": "20260102-020202",
+            "phase": "boot_committed",
+            "undo_boot_saved": false,
+            "has_src_boot": false,
+            "nested": ["var/lib/docker"],
+            "moved_nested": ["var/lib/docker"],
+            "crypttab_fixed": true,
+            "initramfs_rebuilt": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let run = MockRunner::new(|t, a| match (t, a.first().copied()) {
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        (Tool::UpdateInitramfs, _) => fail("initramfs failed"),
+        (Tool::Btrfs, Some("subvolume")) if a.get(1) == Some(&"delete") => {
+            let _ = fs::remove_dir_all(a[2]);
+            ok("")
+        }
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run;
+    g.r.write("/var/lib/nfua-restore/running.json", r#"{"id":"20260101-010101","attempt":1}"#);
+    let res = job.boot_run().unwrap();
+    assert_eq!((&res["ok"], &res["changed"]), (&json!(false), &json!(false)), "{res}");
+    // Old system is back as `@` AND `var/lib/docker/data` was moved back into `@`!
+    assert_eq!(fs::read_to_string(top.join("@/etc/version")).unwrap(), "old-system");
+    assert_eq!(fs::read_to_string(top.join("@/var/lib/docker/data")).unwrap(), "precious");
+}
+
+#[test]
+fn btrfs_create_respects_cancellation_and_apply_schedule_checks_exit_codes() {
+    let g = Rig::new("rb-btrfs-cancel", BTRFS, r#"{"enabled": true}"#);
+    let top = g.r.path("/run/nfua-restore/top");
+    fs::create_dir_all(top.join("@/etc")).unwrap();
+    let run = MockRunner::new(|t, a| match t {
+        Tool::Systemctl if a == ["daemon-reload"] => fail("dbus unavailable"),
+        Tool::Btrfs if a.first() == Some(&"subvolume") && a.get(1) == Some(&"snapshot") => {
+            fs::create_dir_all(a[a.len() - 1]).unwrap();
+            ok("")
+        }
+        Tool::Btrfs if a.first() == Some(&"subvolume") && a.get(1) == Some(&"delete") => {
+            let _ = fs::remove_dir_all(a[2]);
+            ok("")
+        }
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run;
+    let pts = job.points();
+    let err = pts.create("Cancel me", "Manual", false, &|_, _, _| {}, &|| true).unwrap_err();
+    assert_eq!(err.kind, crate::error::Kind::Cancelled);
+    assert!(pts.all().is_empty());
+    let mut cfg_map = serde_json::Map::new();
+    cfg_map.insert("enabled".into(), json!(true));
+    cfg_map.insert("schedule".into(), json!("daily"));
+    assert!(pts.apply_schedule(&cfg_map).is_err());
+}
+
+/// The btrfs programs on the fake system: snapshots are copies, deletes remove the folder.
+fn btrfs_system() -> Arc<MockRunner> {
+    MockRunner::new(|t, a| match (t, a.first().copied()) {
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+            let (src, dst) = (a[a.len() - 2], a[a.len() - 1]);
+            copy_tree(Path::new(src), Path::new(dst));
+            ok("")
+        }
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "delete" => {
+            fs::remove_dir_all(a[2]).unwrap();
+            ok("")
+        }
+        (Tool::Cp, _) => {
+            let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    })
+}
+
+/// A btrfs system with the current `@` in the top level, accounts and a separate `/var/cache`.
+fn identity_rig(tag: &str, settings: &str) -> (Rig, Arc<MockRunner>, PathBuf) {
+    let mounts = format!("{BTRFS}3 1 0:20 /@var_cache /var/cache rw - btrfs /dev/sda1 rw\n4 1 8:2 / /boot/efi rw - vfat /dev/sda2 rw\n");
+    let g = Rig::new(tag, &mounts, settings);
+    let top = g.r.path("/run/nfua-restore/top");
+    fill(&top.join("@"), "v1");
+    for (f, t) in [
+        ("etc/shadow", "u:OLD-HASH:1::::::\n"),
+        ("etc/passwd", "u:x:1000:1000::/home/u:/bin/bash\n"),
+        ("var/lib/AccountsService/users/u", "[User]\nLanguage=uk_UA\n"),
+        ("usr/libexec/nfua/nfua-helperd", "helper v1"),
+        ("etc/nfua-restore/restore.json", settings),
+    ] {
+        let p = top.join("@").join(f);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, t).unwrap();
+    }
+    // The live debconf database (what the snapshot saves) and @var_cache (what a restore writes).
+    g.r.write("/var/cache/debconf/config.dat", "Name: a\nValue: then\n");
+    fs::create_dir_all(top.join("@var_cache/debconf")).unwrap();
+    (g, btrfs_system(), top)
+}
+
+#[test]
+fn f3_a_restore_keeps_todays_accounts_and_labels_the_broken_system() {
+    let (g, run, top) = identity_rig("rb-identity", "{\"enabled\": true}");
+    let mut job = g.job();
+    job.runner = run.clone();
+    let id = job.points().create("Before", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    // The snapshot is nested, with debconf saved beside it.
+    let store = top.join("@nfua-restore");
+    assert!(store.join(&id).join("snapshot/etc/shadow").is_file());
+    assert!(store.join(&id).join("extra/debconf/config.dat").is_file());
+    // After the point: a new password, a new user, a broken update, a newer debconf answer.
+    fs::write(top.join("@/etc/shadow"), "u:NEW-HASH:2::::::\nv:V-HASH:2::::::\n").unwrap();
+    fs::write(top.join("@/var/lib/AccountsService/users/v"), "[User]\n").unwrap();
+    fs::write(top.join("@/etc/version"), "broken").unwrap();
+    fs::write(top.join("@var_cache/debconf/config.dat"), "Name: a\nValue: now\n").unwrap();
+    // A failed-start counter is pending on the ESP.
+    g.r.write("/boot/efi/EFI/ubuntu/shimx64.efi", "");
+    crate::bootmenu::esp_update(&g.r.config(), true, |e| e.set("nfua_tries", "2")).unwrap();
+    g.pend(&id);
+    let res = job.boot_run().unwrap();
+    assert_eq!(res["ok"], true, "{res}");
+    // The system is the point again ...
+    assert_eq!(fs::read_to_string(top.join("@/etc/version")).unwrap(), "v1");
+    // ... but today's accounts stay: the keyring in /home still matches the password.
+    assert_eq!(fs::read_to_string(top.join("@/etc/shadow")).unwrap(), "u:NEW-HASH:2::::::\nv:V-HASH:2::::::\n");
+    assert!(top.join("@/var/lib/AccountsService/users/v").is_file());
+    // Debconf is back in step with the restored dpkg state.
+    assert_eq!(fs::read_to_string(top.join("@var_cache/debconf/config.dat")).unwrap(), "Name: a\nValue: then\n");
+    // The broken system is kept as the labelled undo point.
+    let undo = res["undo_id"].as_str().unwrap();
+    let m: Value = serde_json::from_str(&fs::read_to_string(top.join(format!("@/var/lib/nfua-restore/points/{undo}/point.json"))).unwrap()).unwrap();
+    assert_eq!((&m["type"], &m["label"]), (&json!("Undo"), &json!(format!("@broken-{undo}"))));
+    assert_eq!(m["reason"], json!(format!("rollback to {id}")));
+    // The restored system starts normally.
+    let env = crate::bootmenu::esp_env(&g.r.config()).unwrap();
+    assert_eq!((env.get("nfua_tries"), env.get("nfua_next")), (Some("0"), Some("")));
+}
+
+#[test]
+fn keep_identity_off_rolls_the_accounts_back_too() {
+    let (g, run, top) = identity_rig("rb-identity-off", "{\"enabled\": true, \"keep_identity\": false}");
+    let mut job = g.job();
+    job.runner = run;
+    let id = job.points().create("Before", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top.join("@/etc/shadow"), "u:NEW-HASH:2::::::\n").unwrap();
+    g.pend(&id);
+    assert_eq!(job.boot_run().unwrap()["ok"], true);
+    assert_eq!(fs::read_to_string(top.join("@/etc/shadow")).unwrap(), "u:OLD-HASH:1::::::\n");
+}
+
+#[test]
+fn an_emergency_promote_carries_state_but_no_programs() {
+    let (g, run, top) = identity_rig("rb-emergency", "{\"enabled\": true}");
+    let mut job = g.job();
+    job.runner = run;
+    let p = job.points();
+    let id = p.create("Before", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    // The broken system brought a broken helper and new settings.
+    fs::write(top.join("@/usr/libexec/nfua/nfua-helperd"), "helper BROKEN").unwrap();
+    fs::write(top.join("@/etc/nfua-restore/restore.json"), "{\"enabled\": true, \"keep_count\": 3}").unwrap();
+    fs::write(top.join("@/etc/shadow"), "u:NEW-HASH:2::::::\n").unwrap();
+    let log = |_: &str| {};
+    let out = p.restore_with(&id, None, points::CarryPolicy::Emergency, &|_, _, _| {}, &log).unwrap();
+    assert_eq!(out.result["ok"], true, "{}", out.result);
+    assert_eq!(fs::read_to_string(top.join("@/usr/libexec/nfua/nfua-helperd")).unwrap(), "helper v1", "no programs from a broken @");
+    assert!(fs::read_to_string(top.join("@/etc/nfua-restore/restore.json")).unwrap().contains("keep_count"));
+    assert_eq!(fs::read_to_string(top.join("@/etc/shadow")).unwrap(), "u:NEW-HASH:2::::::\n");
+    // The scheduled policy carries the restore system itself.
+    let p2 = job.points();
+    let id2 = p2.create("Again", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top.join("@/usr/libexec/nfua/nfua-helperd"), "helper v3").unwrap();
+    let out = p2.restore_with(&id2, None, points::CarryPolicy::Scheduled, &|_, _, _| {}, &log).unwrap();
+    assert_eq!(out.result["ok"], true);
+    assert_eq!(fs::read_to_string(top.join("@/usr/libexec/nfua/nfua-helperd")).unwrap(), "helper v3");
+}
+
+#[test]
+fn the_boot_menu_promote_entry_restores_from_the_running_snapshot() {
+    let (g, run, top) = identity_rig("rb-promote", "{\"enabled\": true}");
+    let mut job = g.job();
+    job.runner = run.clone();
+    let id = job.points().create("Before", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top.join("@/etc/version"), "broken").unwrap();
+    let treeid = job.points().get(&id).unwrap()["subvol"]["treeid"].as_u64().unwrap();
+    // The machine now runs the snapshot as an overlay from the "restore it now" entry.
+    g.r.write("/proc/1/mountinfo", "1 0 0:30 / / rw - overlay overlay rw\n2 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n");
+    let cmd = format!("root=UUID=aa rootflags=subvol=@nfua-restore/{id}/snapshot ro nfua.snapshot={id} nfua.snapshot.mode=promote quiet\n");
+    for (mode, tree, cmdline, want) in [
+        ("trial", treeid, cmd.clone(), "broken"),
+        ("promote", treeid + 1, cmd.clone(), "broken"),
+        ("promote", treeid, cmd.replace("mode=promote", "mode=trial"), "broken"),
+        ("promote", treeid, cmd.clone(), "v1"),
+    ] {
+        g.r.write("/proc/cmdline", &cmdline);
+        g.r.write(points::TRIAL_FILE, &json!({"id": id, "mode": mode, "device": "/dev/sda1", "treeid": tree}).to_string());
+        assert_eq!(job.boot(), 0);
+        assert_eq!(fs::read_to_string(top.join("@/etc/version")).unwrap(), want, "{mode} {tree} {cmdline}");
+    }
+    let res: Value = serde_json::from_str(&fs::read_to_string(top.join("@/var/lib/nfua-restore/last-result.json")).unwrap()).unwrap();
+    assert_eq!((&res["ok"], &res["from"]), (&json!(true), &json!("boot-menu")));
+    assert!(run.lines().iter().any(|l| l == "Systemctl --no-block reboot"));
+    // Automation sessions never promote.
+    fs::write(top.join("@/etc/version"), "broken").unwrap();
+    let mut j2 = g.job();
+    j2.runner = run;
+    j2.env = vec![("NFUA_HARNESS".into(), "1".into())];
+    j2.cfg.root = "/".into();
+    j2.cfg.state_base = g.r.path("/var/lib");
+    assert_eq!(j2.boot(), 0, "nothing on a real root that is not in promote mode");
+}
+
+/// A swap cut short by a power loss leaves its journal in the snapshot store (outside both roots).
+/// The boot step finds it even when neither root has pending.json or running.json, at most three
+/// times; afterwards it is left for the user.
+#[test]
+fn an_interrupted_journal_is_found_outside_both_roots() {
+    let v2 = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n\
+              5 1 0:20 /@snapshots /.snapshots rw - btrfs /dev/sda1 rw\n";
+    let mut g = Rig::new("rb-journal", v2, "{\"enabled\": true}");
+    g.euid = 0;
+    let (id, undo) = ("20261206-100000", "20261206-100500");
+    g.r.write("/.snapshots/.tx.json", &json!({"id": id, "undo_id": undo, "phase": "boot_staged", "opened": 1.0}).to_string());
+    assert!(g.job().points().interrupted_journal().is_some());
+    for n in 1..=3u64 {
+        assert_eq!(g.job().boot(), 0);
+        let tx: Value = serde_json::from_str(&g.r.read("/.snapshots/.tx.json")).unwrap();
+        assert_eq!(tx["discovered"], n, "the journal is kept and counted");
+        let res: Value = serde_json::from_str(&g.r.read(&format!("{STATE}/last-result.json"))).unwrap();
+        assert_eq!(res["id"], id, "the boot step carried the interrupted restore on: {res}");
+        let _ = fs::remove_file(g.r.path(&format!("{STATE}/last-result.json")));
+    }
+    // A fourth time: left alone (System Restore shows it).
+    assert_eq!(g.job().boot(), 0);
+    assert!(!g.r.path(&format!("{STATE}/last-result.json")).exists());
+    let said = g.said.lock().unwrap().join("\n");
+    assert!(said.contains("keeps failing"), "{said}");
+    // A finished journal is nothing to do.
+    g.r.write("/.snapshots/.tx.json", &json!({"id": id, "undo_id": undo, "phase": "done"}).to_string());
+    assert!(g.job().points().interrupted_journal().is_none());
+}
+
+/// A new restore never overwrites the journal of another one that did not finish.
+#[test]
+fn a_foreign_incomplete_journal_is_never_overwritten() {
+    let g = Rig::new("rb-journal-foreign", BTRFS, "{\"enabled\": true}");
+    let top = g.r.path("/run/nfua-restore/top");
+    fill(&top.join("@"), "v2");
+    let store = top.join("@nfua-restore");
+    fs::create_dir_all(&store).unwrap();
+    let journal = json!({"id": "20261206-100000", "undo_id": "20261206-100500", "phase": "swapped"}).to_string();
+    fs::write(store.join(".tx.json"), &journal).unwrap();
+    let id = "20261207-090000";
+    fill(&store.join(id), "v1");
+    g.r.write(&format!("{STATE}/points/{id}/point.json"), &json!({"id": id, "complete": true, "engine": "btrfs", "description": "x"}).to_string());
+    let mut job = g.job();
+    job.runner = MockRunner::new(|t, _| match t {
+        Tool::Blkid => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    g.pend(id);
+    let res = job.boot_run().unwrap();
+    assert_eq!((&res["ok"], &res["changed"]), (&json!(false), &json!(false)), "{res}");
+    assert!(res["message"].as_str().unwrap().contains("must finish first"), "{res}");
+    assert_eq!(fs::read_to_string(store.join(".tx.json")).unwrap(), journal);
+    assert_eq!(fs::read_to_string(top.join("@/etc/version")).unwrap(), "v2", "nothing swapped");
+}
+
+/// An undo point that is still mounted somewhere is never sealed; it waits for a later start.
+#[test]
+fn a_mounted_undo_point_is_not_sealed() {
+    let uid = "20261206-100500";
+    let mounts = format!("{BTRFS}9 1 0:20 /@nfua-restore/{uid} /mnt/old rw - btrfs /dev/sda1 rw\n");
+    let g = Rig::new("rb-seal-mounted", &mounts, "{\"enabled\": true}");
+    let top = g.r.path("/run/nfua-restore/top");
+    fill(&top.join("@"), "v1");
+    let store = top.join("@nfua-restore");
+    fill(&store.join(uid), "v2");
+    fs::create_dir_all(store.join(".nfua")).unwrap();
+    fs::write(store.join(".nfua/seal.json"), json!({"pending": [uid]}).to_string()).unwrap();
+    let mut job = g.job();
+    let run = MockRunner::new(|_, _| ok(""));
+    job.runner = run.clone();
+    assert!(job.points().seal_pending().is_empty());
+    assert!(!run.lines().iter().any(|l| l.contains("ro true")));
+    assert!(fs::read_to_string(store.join(".nfua/seal.json")).unwrap().contains(uid), "still queued");
 }

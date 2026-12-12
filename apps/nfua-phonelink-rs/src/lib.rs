@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc;
 use serde_json::{json, Value};
 
@@ -35,12 +36,12 @@ use crate::window::{MainLaunchOpts, ReplyLaunchOpts};
 fn pick_device(client: &DaemonClient, want: Option<&str>) -> Result<String, String> {
     let st = client
         .fetch_status()
-        .ok_or_else(|| format!("{DISPLAY_NAME} is not running"))?;
+        .ok_or_else(|| i18n::tr("Phone Link is not running").to_string())?;
     if let Some(w) = want {
         if let Some(d) = st.devices.iter().find(|d| d.id == w || d.name == w) {
             return Ok(d.id.clone());
         }
-        return Err(format!("no device '{w}'"));
+        return Err(format!("{}: '{w}'", i18n::tr("no device")));
     }
     let up: Vec<&model::DeviceInfo> = st
         .devices
@@ -51,9 +52,9 @@ fn pick_device(client: &DaemonClient, want: Option<&str>) -> Result<String, Stri
         return Ok(up[0].id.clone());
     }
     if up.is_empty() {
-        Err("no connected phone".into())
+        Err(i18n::tr("no connected phone").into())
     } else {
-        Err("several phones are connected: name one with --to".into())
+        Err(i18n::tr("several phones are connected: name one with --to").into())
     }
 }
 
@@ -81,15 +82,23 @@ fn cmd_status(as_json: bool) -> i32 {
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         } else {
-            println!("{DISPLAY_NAME} {VERSION} (running)");
-            println!("This PC: {} ({})", st.pc_name, st.device_id);
+            println!("{} {VERSION} ({})", i18n::tr(DISPLAY_NAME), i18n::tr("Running"));
+            println!("{}: {} ({})", i18n::tr("This PC"), st.pc_name, st.device_id);
             for d in st.sorted_devices() {
-                let conn = if d.reachable { ", connected" } else { "" };
-                let p = if d.paired { "paired" } else { "not paired" };
+                let conn = if d.reachable {
+                    format!(", {}", i18n::tr("Connected"))
+                } else {
+                    String::new()
+                };
+                let p = if d.paired {
+                    i18n::tr("Paired")
+                } else {
+                    i18n::tr("Not paired")
+                };
                 println!("  {}  {}{conn}", d.name, p);
             }
             if let Some(why) = model::safety_gate() {
-                println!("Read-only here: {why}");
+                println!("{why}");
             }
         }
         return 0;
@@ -126,17 +135,17 @@ fn cmd_status(as_json: bool) -> i32 {
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
-        println!("{DISPLAY_NAME} {VERSION} (not running)");
+        println!("{}", i18n::tr("Phone Link is not running"));
         if let Some(s) = &store {
-            println!("This PC: {} ({})", s.name, s.device_id);
+            println!("{}: {} ({})", i18n::tr("This PC"), s.name, s.device_id);
             for d in s.paired_devices.values() {
-                println!("  {}  paired", d.name);
+                println!("  {}  {}", d.name, i18n::tr("Paired"));
             }
         } else {
-            println!("This PC: not set up yet");
+            println!("{}: —", i18n::tr("This PC"));
         }
         if let Some(why) = model::safety_gate() {
-            println!("Read-only here: {why}");
+            println!("{why}");
         }
     }
     0
@@ -154,7 +163,7 @@ fn cmd_list(as_json: bool) -> i32 {
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else if list.is_empty() {
-        println!("No paired devices.");
+        println!("{}.", i18n::tr("No paired devices"));
     } else {
         for d in list {
             println!("{}  {}  ({})", d.id, d.name, d.device_type);
@@ -164,10 +173,12 @@ fn cmd_list(as_json: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     ui::_touch_model();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let as_json = raw_args.iter().any(|a| a == "--json");
@@ -179,6 +190,11 @@ fn __nfua_orig_main() {
     }
 
     if args.iter().any(|a| a == "--daemon" || a == "--resident") {
+        if args.iter().any(|a| a == "--if-paired")
+            && model::paired_count_on_disk(&model::config_dir()) == Some(0)
+        {
+            std::process::exit(0);
+        }
         std::process::exit(daemon::run_daemon());
     }
 

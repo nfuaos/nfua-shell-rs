@@ -2,14 +2,15 @@
 //!
 //! Raw events reach the root no matter who grabbed the devices. They are only observed, never eaten.
 
-use nfua_common_rs::lockwatch::{self, LockCheckOptions};
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths;
 use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{PhysicalKeys, XK_DELETE, XK_SUPER_L, XK_SUPER_R};
 use std::os::unix::process::CommandExt as _;
 use std::process::Stdio;
+use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, XIEventMask};
-use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{ButtonIndex, ConnectionExt as _, EventMask, GrabMode, ModMask, Window};
 use x11rb::rust_connection::RustConnection;
 
 const XK_KP_DELETE: u32 = 0xff9f;
@@ -80,12 +81,34 @@ impl Detector {
     pub fn button(&mut self) {
         self.armed = false;
     }
+
+    /// True while a lone Super press is armed and button presses must be observed to cancel it.
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+}
+
+/// XI2 raw event mask: `RAW_BUTTON_PRESS` is only selected while Super is actively armed so
+/// gameplay clicks and scroll-wheel ticks cause zero WM wakeups.
+pub fn raw_event_mask(super_armed: bool) -> XIEventMask {
+    let mut mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+    if super_armed {
+        mask |= XIEventMask::RAW_BUTTON_PRESS;
+    }
+    mask
+}
+
+/// Modifier combinations for the Super+click cancellation passive grab on root.
+fn super_button_modifiers() -> [ModMask; 4] {
+    let (sup, lock, num) = (ModMask::M4, ModMask::LOCK, ModMask::M2);
+    [sup, sup | lock, sup | num, sup | lock | num]
 }
 
 #[derive(Debug)]
 pub struct Watcher {
     keys: PhysicalKeys,
     detector: Detector,
+    button_selected: bool,
 }
 
 impl Watcher {
@@ -95,13 +118,34 @@ impl Watcher {
         if (v.major_version, v.minor_version) < (2, 1) {
             return None;
         }
-        let mask = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE | XIEventMask::RAW_BUTTON_PRESS;
-        select(conn, root, mask)?;
-        Some(Self { keys: PhysicalKeys::from_connection(conn), detector: Detector::default() })
+        select(conn, root, raw_event_mask(false))?;
+        // Passive Super+button grab on root closes the microsecond race before dynamic
+        // `RAW_BUTTON_PRESS` reaches the server while causing zero wakeups when Super is up.
+        for m in super_button_modifiers() {
+            let _ = conn.grab_button(
+                false,
+                root,
+                EventMask::BUTTON_PRESS,
+                GrabMode::SYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                ButtonIndex::ANY,
+                m,
+            );
+        }
+        Some(Self {
+            keys: PhysicalKeys::from_connection(conn),
+            detector: Detector::default(),
+            button_selected: false,
+        })
     }
 
     pub fn stop(self, conn: &RustConnection, root: Window) {
         let _ = select(conn, root, XIEventMask::default());
+        for m in super_button_modifiers() {
+            let _ = conn.ungrab_button(ButtonIndex::ANY, root, m);
+        }
     }
 
     pub fn keymap_changed(&mut self, conn: &RustConnection) {
@@ -116,16 +160,36 @@ impl Watcher {
         } else {
             conn.query_pointer(root).ok()?.reply().ok()?.mask.into()
         };
-        self.detector.press(key, held)
+        let hook = self.detector.press(key, held);
+        self.sync_button_mask(conn, root);
+        hook
     }
 
-    pub fn released(&mut self, code: u32) -> Option<Hook> {
+    pub fn released(&mut self, conn: &RustConnection, root: Window, code: u32) -> Option<Hook> {
         let key = self.key(code);
-        self.detector.release(key)
+        let hook = self.detector.release(key);
+        self.sync_button_mask(conn, root);
+        hook
     }
 
-    pub fn button(&mut self) {
+    pub fn button(&mut self, conn: &RustConnection, root: Window) {
         self.detector.button();
+        self.sync_button_mask(conn, root);
+    }
+
+    fn sync_button_mask(&mut self, conn: &RustConnection, root: Window) {
+        let want = self.detector.is_armed();
+        if want == self.button_selected {
+            return;
+        }
+        let m = xinput::EventMask {
+            deviceid: XI_ALL_MASTER_DEVICES,
+            mask: vec![raw_event_mask(want)],
+        };
+        if xinput::xi_select_events(conn, root, &[m]).is_ok() {
+            let _ = conn.flush();
+            self.button_selected = want;
+        }
     }
 
     fn key(&self, code: u32) -> Key {
@@ -144,8 +208,7 @@ pub fn launch(hook: Hook, hooks: bool) {
     if !hook.enabled(hooks, session::cad_rebind_allowed()) {
         return;
     }
-    let look = LockCheckOptions { fail_closed: false, query_logind: false, ..Default::default() };
-    if lockwatch::session_lock_state(&look).is_locked() {
+    if lockwatch::is_session_locked_fast() {
         return;
     }
     let (applet, arg) = match hook {
@@ -218,5 +281,29 @@ mod tests {
         assert_eq!(d.press(Key::Delete, ALT), None);
         assert_eq!(d.press(Key::Other, CTRL | ALT), None);
         assert_eq!(Key::from_keysym(XK_KP_DELETE), Key::Delete);
+    }
+
+    #[test]
+    fn raw_button_press_mask_is_only_selected_while_super_armed() {
+        let idle = raw_event_mask(false);
+        assert!(idle.contains(XIEventMask::RAW_KEY_PRESS));
+        assert!(idle.contains(XIEventMask::RAW_KEY_RELEASE));
+        assert!(!idle.contains(XIEventMask::RAW_BUTTON_PRESS));
+
+        let armed = raw_event_mask(true);
+        assert!(armed.contains(XIEventMask::RAW_KEY_PRESS));
+        assert!(armed.contains(XIEventMask::RAW_KEY_RELEASE));
+        assert!(armed.contains(XIEventMask::RAW_BUTTON_PRESS));
+
+        let mut d = Detector::default();
+        assert!(!d.is_armed());
+        d.press(Key::Super, 0);
+        assert!(d.is_armed());
+        d.button();
+        assert!(!d.is_armed());
+        d.press(Key::Super, 0);
+        assert!(d.is_armed());
+        assert_eq!(d.release(Key::Super), Some(Hook::SuperTap));
+        assert!(!d.is_armed());
     }
 }

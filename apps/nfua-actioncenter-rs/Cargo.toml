@@ -8,6 +8,7 @@ description = "Drop-in Rust org.freedesktop.Notifications server, toasts, and Ac
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+nfua-ui = { path = "../../crates/nfua-ui" }
 libc.workspace = true
 png.workspace = true
 serde_json.workspace = true

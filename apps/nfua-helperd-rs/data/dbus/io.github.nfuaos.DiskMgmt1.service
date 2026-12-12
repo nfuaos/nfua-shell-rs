@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.DiskMgmt1
+Exec=/usr/libexec/nfua/nfua-helperd --service diskmgmt
+User=root
+SystemdService=nfua-helperd@diskmgmt.service

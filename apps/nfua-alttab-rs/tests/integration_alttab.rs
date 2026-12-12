@@ -29,10 +29,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateWindowAux, GrabMode, GrabStatus, MapState, PropMode, Window,
-    WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, GrabMode,
+    GrabStatus, InputFocus, MapState, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest;
+use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
@@ -60,6 +62,15 @@ impl XvfbSandbox {
     }
 
     fn new_in_range(tag: &str, disp_range: RangeInclusive<u32>) -> Self {
+        // `NFUA_ALTTAB_IT_DISPLAYS=LO-HI` (both `>= 100`) moves every test into one hidden range.
+        let disp_range = std::env::var("NFUA_ALTTAB_IT_DISPLAYS")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
+            })
+            .filter(|&(a, b)| a >= 100 && a <= b)
+            .map_or(disp_range, |(a, b)| a..=b);
         let _g = DISP_LOCK.lock().unwrap();
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(format!(
@@ -205,6 +216,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_test_window(
     conn: &RustConnection,
     screen_num: usize,
@@ -1206,4 +1218,137 @@ fn test_standalone_show_and_sticky_oneshot() {
     }
     assert!(ec2.is_some_and(|c| c.success()));
     assert_keyboard_not_grabbed(&sb.disp_str);
+}
+
+/// Mashed Alt+Tab never types a Tab into the windows behind it: not with 20 ms taps, not when
+/// Alt goes up before Tab, not when Tab stays down past the autorepeat delay after Alt went up,
+/// and not in a burst of Tabs under one held Alt. A plain Tab still reaches the focused window.
+#[test]
+fn test_mashed_alt_tab_never_types_a_tab_into_apps() {
+    let sb = XvfbSandbox::new_in_range("tableak", 291..=295);
+    let at_dir = sb.cfg.join("nfua/alttab");
+    fs::create_dir_all(&at_dir).unwrap();
+    fs::write(at_dir.join("config.json"), r#"{"live": false}"#).unwrap();
+
+    let (conn, scr_num) = RustConnection::connect(Some(&sb.disp_str)).expect("x11 connect");
+    let root = conn.setup().roots[scr_num].root;
+    let wins: Vec<Window> = (0..3)
+        .map(|i| {
+            let off = 100 + 80 * i as i16;
+            create_test_window(&conn, scr_num, &format!("Pad {i}"), off, off, 900, 600, 0x203040)
+        })
+        .collect();
+    set_ewmh_clients(&conn, root, &wins, wins[2], 1);
+
+    // The "editors": every key event on any of the windows comes to this connection.
+    let (app, _) = RustConnection::connect(Some(&sb.disp_str)).expect("app connect");
+    for &w in &wins {
+        app.change_window_attributes(
+            w,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+        )
+        .unwrap();
+    }
+    app.set_input_focus(InputFocus::POINTER_ROOT, wins[2], CURRENT_TIME).unwrap();
+    app.sync().unwrap();
+
+    let mut daemon = ChildGuard(
+        sb.cmd(&["--daemon"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon"),
+    );
+    sb.wait_ready();
+
+    let keys = PhysicalKeys::from_connection(&conn);
+    let alt = keys.code_for_keysym(XK_ALT_L).unwrap();
+    let tab = keys.code_for_keysym(XK_TAB).unwrap();
+    let key = |down: bool, kc: u8| {
+        xtest::fake_input(&conn, if down { 2 } else { 3 }, kc, CURRENT_TIME, root, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+    };
+    let ms = |n: u64| thread::sleep(Duration::from_millis(n));
+    let settle = || {
+        conn.sync().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = sb.ask_json("state");
+            if st["open"] == false && st["key_drain"] == false {
+                return;
+            }
+            assert!(Instant::now() < end, "switcher did not settle: {st}");
+            ms(15);
+        }
+    };
+    let tabs_seen = || {
+        app.sync().unwrap();
+        let mut presses = Vec::new();
+        while let Some(ev) = app.poll_for_event().unwrap() {
+            if let Event::KeyPress(kp) = ev {
+                if kp.detail == tab {
+                    presses.push(u16::from(kp.state));
+                }
+            }
+        }
+        presses
+    };
+
+    // 1. 60 back-to-back taps, 20 ms each.
+    for _ in 0..60 {
+        key(true, alt);
+        key(true, tab);
+        ms(20);
+        key(false, tab);
+        key(false, alt);
+    }
+    settle();
+    assert_eq!(tabs_seen(), Vec::<u16>::new(), "20 ms taps");
+
+    // 2. Alt released before Tab (the order some tools use).
+    for _ in 0..20 {
+        key(true, alt);
+        key(true, tab);
+        ms(20);
+        key(false, alt);
+        key(false, tab);
+    }
+    settle();
+    assert_eq!(tabs_seen(), Vec::<u16>::new(), "Alt up before Tab");
+
+    // 3. Alt goes up while Tab stays down well past the autorepeat delay: the repeats are ours.
+    key(true, alt);
+    key(true, tab);
+    ms(5);
+    key(false, alt);
+    ms(150);
+    let during = sb.ask_json("state");
+    ms(1000);
+    key(false, tab);
+    settle();
+    assert_eq!(tabs_seen(), Vec::<u16>::new(), "held Tab after Alt went up");
+    assert_eq!((&during["open"], &during["key_drain"]), (&false.into(), &true.into()), "{during}");
+
+    // 4. A burst of Tabs under one held Alt.
+    key(true, alt);
+    for _ in 0..20 {
+        key(true, tab);
+        ms(20);
+        key(false, tab);
+        ms(5);
+    }
+    key(false, alt);
+    settle();
+    assert_eq!(tabs_seen(), Vec::<u16>::new(), "held-Alt burst");
+    assert_keyboard_not_grabbed(&sb.disp_str);
+
+    // A plain Tab is the window's: the test would see a leak.
+    fake_tap(&conn, root, tab);
+    conn.sync().unwrap();
+    ms(50);
+    assert_eq!(tabs_seen(), vec![0], "a plain Tab reaches the focused window");
+
+    assert_eq!(sb.ask_json("quit")["ok"], true);
+    let _ = daemon.0.wait();
 }

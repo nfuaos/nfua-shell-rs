@@ -2,6 +2,12 @@
 resolver = "2"
 members = [
     "crates/nfua-common-rs",
+    "crates/nfua-ui",
+    "crates/nfua-bootlogo",
+    "crates/nfua-btrfs-rs",
+    "crates/nfua-bpf",
+    "crates/nfua-archive-core",
+    "crates/nfua-probe-core",
     "apps/nfua-osd-rs",
     "apps/nfua-searchd-rs",
     "apps/nfua-watchers-rs",
@@ -33,6 +39,7 @@ members = [
     "apps/nfua-games-rs",
     "apps/nfua-install-rs",
     "apps/nfua-greeter-rs",
+    "apps/nfua-dm-rs",
     "apps/nfua-paint-rs",
     "apps/nfua-clock-rs",
     "apps/nfua-sticky-rs",
@@ -81,6 +88,20 @@ members = [
     "apps/nfua-wm-rs",
     "apps/nfua-session-rs",
     "apps/nfua-helperd-rs",
+    "apps/nfua-dispatcher-rs",
+    "apps/nfua-setup-rs",
+    "apps/nfua-sched-rs",
+    "apps/nfua-hud-rs",
+    "apps/nfua-hud-settings-rs",
+    "apps/nfua-splash-rs",
+    "apps/nfua-bootctl-rs",
+    "crates/nfua-capture-proto",
+    "crates/nfua-mux",
+    "apps/nfua-capture-d",
+    "apps/nfua-latency-probe-rs",
+    "apps/nfua-arcworker-rs",
+    "apps/nfua-archive-rs",
+    "apps/nfua-potato-rs",
 ]
 
 [workspace.package]
@@ -127,4 +148,22 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.nfua-pdf-rs]
+opt-level = 3
+
+[profile.release.package.nfua-common-rs]
+opt-level = 3
+
+[profile.release.package.nfua-archive-core]
+opt-level = 3
+
+[profile.release.package.nfua-arcworker-rs]
+opt-level = 3
+
+[profile.release.package.nfua-sched-rs]
+opt-level = 3
+
+[profile.release.package.nfua-hud-rs]
+opt-level = 3
+
+[profile.release.package.nfua-greeter-rs]
 opt-level = 3

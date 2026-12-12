@@ -1,0 +1,34 @@
+NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+      Keep also in mind that locking is deactivated,
+      so don't depend on the relevance to the real current situation!
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages were automatically installed and are no longer required:
+  libflashrom1 libftdi1-2 libjcat1
+Use 'apt autoremove' to remove them.
+The following NEW packages will be installed:
+  linux-headers-7.0.0-44 linux-image-7.0.0-44-generic
+The following upgrades have been deferred due to phasing:
+  libdrm-amdgpu1 libdrm-amdgpu1:i386 libdrm2 libdrm2:i386 libgbm1
+The following packages have been kept back:
+  libnvidia-gl-595 libnvidia-gl-595:i386 linux-modules-nvidia-595-open-generic
+The following packages will be upgraded:
+  eject fdisk libblkid1 libblkid1:i386 linux-image-generic
+5 upgraded, 2 newly installed, 0 to remove and 8 not upgraded.
+Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) []
+Inst fdisk [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) []
+Inst libblkid1 [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) [util-linux:amd64 on libblkid1:amd64] [libblkid1:amd64 on libblkid1:i386] [libblkid-dev:amd64 libmount1:amd64 ]
+Inst libblkid1:i386 [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [i386]) [util-linux:amd64 on libblkid1:amd64] [libmount1:i386 ]
+Inst linux-image-7.0.0-44-generic (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64]) []
+Inst linux-headers-7.0.0-44 (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [all]) []
+Conf eject (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf fdisk (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf libblkid1 (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf libblkid1:i386 (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [i386])
+Conf linux-image-7.0.0-44-generic (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf linux-image-generic (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])
+Conf linux-headers-7.0.0-44 (7.0.0-44.44 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [all])

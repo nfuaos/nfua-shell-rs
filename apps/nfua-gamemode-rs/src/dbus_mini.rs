@@ -18,6 +18,7 @@ const MSG_METHOD_RETURN: u8 = 2;
 const MSG_ERROR: u8 = 3;
 const MSG_SIGNAL: u8 = 4;
 
+#[allow(dead_code)]
 const FLAG_NO_AUTO_START: u8 = 0x2;
 
 const HDR_PATH: u8 = 1;
@@ -450,6 +451,7 @@ impl DbusConn {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn call_no_autostart(
         &mut self,
         dest: &str,
@@ -483,7 +485,7 @@ fn align8(n: usize) -> usize {
 }
 
 fn pad_to(buf: &mut Vec<u8>, align: usize) {
-    while buf.len() % align != 0 {
+    while !buf.len().is_multiple_of(align) {
         buf.push(0);
     }
 }

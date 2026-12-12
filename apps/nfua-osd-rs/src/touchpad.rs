@@ -1,13 +1,19 @@
 //! Touchpad detection and toggle (`nfua-osd touchpad toggle|on|off|status [--json]`)
 //! mirroring `nfua-osd/touchpad.py` and `nfua_common.input`.
 
-use serde_json::{json, Value};
+use nfua_common_rs::config;
+use nfua_common_rs::paths::{self, XdgKind};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const ENABLED_PROP: &str = "Device Enabled";
 const TAP_PROP: &str = "libinput Tapping Enabled";
+const DEV_NODE_PROP: &str = "Device Node";
 
 #[derive(Debug, Clone)]
 pub struct TouchpadInfo {
@@ -35,11 +41,98 @@ fn xinput_bin() -> String {
         .unwrap_or_else(|| "xinput".into())
 }
 
-fn xfconf_bin() -> String {
-    env::var("NFUA_OSD_XFCONF")
+fn udev_data_dir() -> PathBuf {
+    env::var("NFUA_OSD_UDEV_DATA")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "xfconf-query".into())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/udev/data"))
+}
+
+fn sysfs_input_dir() -> PathBuf {
+    let sys = env::var("NFUA_OSD_SYSFS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys"));
+    sys.join("class").join("input")
+}
+
+/// Returns `Some(true)` if `/run/udev/data/c<major>:<minor>` marks `ID_INPUT_TOUCHPAD=1`,
+/// `Some(false)` if udev data exists without `ID_INPUT_TOUCHPAD=1`, and `None` when no udev
+/// record is available for the device node.
+pub fn udev_is_touchpad_node(node_raw: &str) -> Option<bool> {
+    let node = node_raw.trim().trim_matches('"');
+    if node.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(node).ok()?;
+    let rdev = meta.rdev();
+    let maj = libc::major(rdev);
+    let min = libc::minor(rdev);
+    let data = fs::read_to_string(udev_data_dir().join(format!("c{maj}:{min}"))).ok()?;
+    Some(data.lines().any(|l| l.trim() == "E:ID_INPUT_TOUCHPAD=1"))
+}
+
+fn udev_is_touchpad_by_name(name: &str) -> Option<bool> {
+    let rd = fs::read_dir(sysfs_input_dir()).ok()?;
+    for ent in rd.flatten() {
+        let nm = ent.file_name().to_string_lossy().into_owned();
+        if !nm.starts_with("event") {
+            continue;
+        }
+        let dev_name = fs::read_to_string(ent.path().join("device/name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if dev_name != name {
+            continue;
+        }
+        let uev = fs::read_to_string(ent.path().join("uevent")).unwrap_or_default();
+        let mut maj = None;
+        let mut min = None;
+        for ln in uev.lines() {
+            if let Some(v) = ln.strip_prefix("MAJOR=") {
+                maj = v.trim().parse::<u64>().ok();
+            } else if let Some(v) = ln.strip_prefix("MINOR=") {
+                min = v.trim().parse::<u64>().ok();
+            }
+        }
+        if let (Some(ma), Some(mi)) = (maj, min) {
+            if let Ok(data) = fs::read_to_string(udev_data_dir().join(format!("c{ma}:{mi}"))) {
+                return Some(data.lines().any(|l| l.trim() == "E:ID_INPUT_TOUCHPAD=1"));
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub fn has_touchpad_udev() -> bool {
+    let Ok(rd) = fs::read_dir(udev_data_dir()) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with("c13:") {
+            continue;
+        }
+        if let Ok(txt) = fs::read_to_string(ent.path()) {
+            if txt.lines().any(|l| l.trim() == "E:ID_INPUT_TOUCHPAD=1") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn session_config_path() -> PathBuf {
+    paths::xdg_base(XdgKind::Config)
+        .join(paths::ROOT)
+        .join("session")
+        .join("config.json")
 }
 
 fn run_cmd(exe: &str, args: &[&str]) -> (i32, String, String) {
@@ -60,6 +153,7 @@ fn run_cmd(exe: &str, args: &[&str]) -> (i32, String, String) {
 }
 
 /// Convert a pointer device name to Xfce's `pointers` channel property prefix.
+#[allow(dead_code)]
 pub fn xf_pointer_name(name: &str) -> String {
     name.chars()
         .filter(|&c| (c.is_ascii() && c.is_ascii_alphanumeric()) || c == ' ')
@@ -139,7 +233,12 @@ pub fn touchpads() -> Result<Vec<TouchpadInfo>, String> {
             continue;
         };
         let props = list_props(&id);
-        if !props.contains_key(TAP_PROP) {
+        let is_tp = props
+            .get(DEV_NODE_PROP)
+            .and_then(|n| udev_is_touchpad_node(n))
+            .or_else(|| udev_is_touchpad_by_name(&name))
+            .unwrap_or_else(|| props.contains_key(TAP_PROP));
+        if !is_tp {
             continue;
         }
         let default_on = !floating;
@@ -157,20 +256,18 @@ pub fn touchpads() -> Result<Vec<TouchpadInfo>, String> {
     Ok(pads)
 }
 
-fn save_copy(device_name: &str, on: bool) -> bool {
-    let prop = format!("/{}/Properties/Device_Enabled", xf_pointer_name(device_name));
-    let val = if on { "1" } else { "0" };
-    let bin = xfconf_bin();
-    let (rc, _, _) = run_cmd(&bin, &["-c", "pointers", "-p", &prop]);
-    if rc == 0 {
-        run_cmd(&bin, &["-c", "pointers", "-p", &prop, "-s", val]).0 == 0
-    } else {
-        run_cmd(
-            &bin,
-            &["-c", "pointers", "-p", &prop, "-n", "-t", "int", "-s", val],
-        )
-        .0 == 0
+fn save_to_session(on: bool) -> Result<(), String> {
+    let path = session_config_path();
+    let val = json!(if on { "on" } else { "off" });
+    if config::read(&path).get("touchpad_enabled") == Some(&val) {
+        return Ok(());
     }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    config::merge_write(&path, &Map::from_iter([("touchpad_enabled".into(), val)]), &[], false)
+        .map(|_| ())
+        .map_err(|e| format!("nfua-session config save failed: {e}"))
 }
 
 pub fn set_enabled(on: bool) -> Result<(bool, String, Vec<TouchpadInfo>), String> {
@@ -190,13 +287,11 @@ pub fn set_enabled(on: bool) -> Result<(bool, String, Vec<TouchpadInfo>), String
                 .unwrap_or("failed")
                 .trim();
             problems.push(format!("{}: {detail}", d.name));
-            continue;
         }
-        if !save_copy(&d.name, on) {
-            problems.push(format!(
-                "{}: the saved copy (xfconf pointers) was not written",
-                d.name
-            ));
+    }
+    if problems.is_empty() {
+        if let Err(e) = save_to_session(on) {
+            problems.push(e);
         }
     }
     let after = touchpads()?;
@@ -232,5 +327,52 @@ mod tests {
             Some(("SynPS/2 Synaptics TouchPad".into(), "12".into(), true))
         );
         assert_eq!(xf_pointer_name("SynPS/2 Synaptics TouchPad"), "SynPS2_Synaptics_TouchPad");
+    }
+
+    #[test]
+    fn test_udev_touchpad_name_and_session_persistence() {
+        let _g = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_udev = env::var_os("NFUA_OSD_UDEV_DATA");
+        let prev_sys = env::var_os("NFUA_OSD_SYSFS");
+        let prev_cfg = env::var_os("XDG_CONFIG_HOME");
+
+        let dir = env::temp_dir().join(format!("nfua-osd-tp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let udev = dir.join("udev");
+        let ev7 = dir.join("sys/class/input/event7");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&udev).unwrap();
+        fs::create_dir_all(ev7.join("device")).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(ev7.join("device/name"), "ELAN0678:00 04F3:3195 Touchpad\n").unwrap();
+        fs::write(ev7.join("uevent"), "MAJOR=13\nMINOR=71\n").unwrap();
+        fs::write(udev.join("c13:71"), "E:ID_INPUT=1\nE:ID_INPUT_TOUCHPAD=1\n").unwrap();
+
+        env::set_var("NFUA_OSD_UDEV_DATA", &udev);
+        env::set_var("NFUA_OSD_SYSFS", dir.join("sys"));
+        env::set_var("XDG_CONFIG_HOME", &cfg);
+
+        assert!(has_touchpad_udev());
+        assert_eq!(
+            udev_is_touchpad_by_name("ELAN0678:00 04F3:3195 Touchpad"),
+            Some(true)
+        );
+        save_to_session(false).unwrap();
+        let saved = config::read(&cfg.join("nfua/session/config.json"));
+        assert_eq!(saved.get("touchpad_enabled"), Some(&json!("off")));
+
+        match prev_udev {
+            Some(v) => env::set_var("NFUA_OSD_UDEV_DATA", v),
+            None => env::remove_var("NFUA_OSD_UDEV_DATA"),
+        }
+        match prev_sys {
+            Some(v) => env::set_var("NFUA_OSD_SYSFS", v),
+            None => env::remove_var("NFUA_OSD_SYSFS"),
+        }
+        match prev_cfg {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

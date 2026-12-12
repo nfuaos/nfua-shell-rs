@@ -242,6 +242,18 @@ const BUILTIN_PROTECTED: &[(&str, &[&str])] = &[
         &["grub-*", "grub2-*", "shim-signed", "shim", "efibootmgr", "mokutil", "os-prober"],
     ),
     (
+        "disk encryption, LVM/RAID volumes and boot filesystems",
+        &[
+            "cryptsetup",
+            "cryptsetup-initramfs",
+            "dmsetup",
+            "lvm2",
+            "mdadm",
+            "btrfs-progs",
+            "zfs-initramfs",
+        ],
+    ),
+    (
         "Python 3 and the toolkit bindings the shell apps run on",
         &[
             "python3",
@@ -310,13 +322,43 @@ pub struct EnvCtx {
     pub xdg_data_home: String,
 }
 
+fn is_forbidden_sandbox_root(p: &Path) -> bool {
+    const FORBIDDEN_ROOTS: &[&str] = &[
+        "/", "/usr", "/var", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/boot",
+        "/opt", "/proc", "/sys", "/dev", "/run", "/snap", "/root",
+    ];
+    FORBIDDEN_ROOTS.iter().any(|&sys| p == Path::new(sys))
+}
+
+fn is_forbidden_sandbox_bin(p: &Path) -> bool {
+    const SYSTEM_BINS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/snap"];
+    SYSTEM_BINS.iter().any(|&sys| p.starts_with(Path::new(sys)))
+}
+
+fn canonical_existing_dir(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let canon = fs::canonicalize(raw).ok()?;
+    canon.is_dir().then_some(canon)
+}
+
 impl EnvCtx {
     pub fn from_env() -> Self {
-        let root = env::var("NFUA_PROGRAMS_ROOT")
-            .unwrap_or_default()
-            .trim_end_matches('/')
-            .to_string();
-        let bin = env::var("NFUA_PROGRAMS_BIN").unwrap_or_default();
+        let raw_root = env::var("NFUA_PROGRAMS_ROOT").unwrap_or_default();
+        let raw_bin = env::var("NFUA_PROGRAMS_BIN").unwrap_or_default();
+        let valid_root = canonical_existing_dir(&raw_root)
+            .filter(|c| !is_forbidden_sandbox_root(c))
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let valid_bin = if raw_bin.is_empty() {
+            String::new()
+        } else {
+            canonical_existing_dir(&raw_bin)
+                .filter(|c| !is_forbidden_sandbox_bin(c))
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let home = env::var("HOME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -336,8 +378,8 @@ impl EnvCtx {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{home}/.local/share/nfua/shell"));
         Self {
-            root,
-            bin,
+            root: valid_root,
+            bin: valid_bin,
             home,
             shell_dir,
             xdg_config_home,
@@ -346,14 +388,28 @@ impl EnvCtx {
     }
 
     pub fn is_sandbox(&self) -> bool {
-        !self.root.is_empty()
+        let Some(canon_root) = canonical_existing_dir(&self.root) else {
+            return false;
+        };
+        if is_forbidden_sandbox_root(&canon_root) {
+            return false;
+        }
+        if !self.bin.is_empty() {
+            let Some(canon_bin) = canonical_existing_dir(&self.bin) else {
+                return false;
+            };
+            if is_forbidden_sandbox_bin(&canon_bin) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn sys_path(&self, path: &str) -> String {
-        if self.root.is_empty() {
+        if !self.is_sandbox() {
             path.to_string()
         } else {
-            format!("{}{}", self.root, path)
+            format!("{}{}", self.root.trim_end_matches('/'), path)
         }
     }
 
@@ -1401,6 +1457,34 @@ fn build_updates(entries: &[AptEntry]) -> Vec<UpdateRow> {
     rows
 }
 
+/// Old kernels the system removed (App Installer's helper keeps one JSON row per removal in
+/// `/var/lib/nfua-install/kernels/pruned.jsonl`): shown as "Removed old kernels (…)" in
+/// `locale`. Read-only.
+pub fn pruned_kernel_rows(text: &str, locale: &str) -> Vec<UpdateRow> {
+    let title = crate::strings::tr_locale(locale, "Removed old kernels");
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| {
+            let images: Vec<String> = v["removed"]
+                .as_array()?
+                .iter()
+                .filter_map(|p| p.as_str()?.strip_prefix("linux-image-").map(str::to_string))
+                .collect();
+            if images.is_empty() {
+                return None;
+            }
+            let mb = v["bytes"].as_u64().unwrap_or(0) / 1_000_000;
+            Some(UpdateRow {
+                name: format!("{title} ({})", images.join(", ")),
+                version: format!("{mb} MB"),
+                previous: String::new(),
+                when: v["time"].as_f64().map(|t| t as i64),
+                installed_by: "NFUA OS".into(),
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Desktop launchers & hand-installed program resolution
 // ---------------------------------------------------------------------------
@@ -1654,36 +1738,46 @@ fn script_targets(ctx: &EnvCtx, path: &Path) -> (Vec<String>, Vec<String>) {
 
 struct Places {
     shell_dir: String,
+    home: String,
     containers: Vec<String>,
     loose: Vec<String>,
     never: Vec<String>,
 }
 
+fn canon_str(p: String) -> String {
+    fs::canonicalize(&p)
+        .unwrap_or_else(|_| PathBuf::from(&p))
+        .to_string_lossy()
+        .into_owned()
+}
+
 impl Places {
     fn new(ctx: &EnvCtx) -> Self {
+        let home = canon_str(ctx.home.clone());
         let mut loose = vec![
-            format!("{}/Downloads", ctx.home),
-            format!("{}/Desktop", ctx.home),
-            format!("{}/Documents", ctx.home),
-            ctx.home.clone(),
+            canon_str(format!("{}/Downloads", ctx.home)),
+            canon_str(format!("{}/Desktop", ctx.home)),
+            canon_str(format!("{}/Documents", ctx.home)),
+            home.clone(),
         ];
-        loose.sort_by(|a, b| b.len().cmp(&a.len()));
+        loose.sort_by_key(|a| std::cmp::Reverse(a.len()));
         Self {
-            shell_dir: ctx.shell_dir.clone(),
+            shell_dir: canon_str(ctx.shell_dir.clone()),
+            home,
             containers: vec![
-                format!("{}/.local/opt", ctx.home),
-                format!("{}/Applications", ctx.home),
-                format!("{}/Games", ctx.home),
-                ctx.sys_path("/opt"),
+                canon_str(format!("{}/.local/opt", ctx.home)),
+                canon_str(format!("{}/Applications", ctx.home)),
+                canon_str(format!("{}/Games", ctx.home)),
+                canon_str(ctx.sys_path("/opt")),
             ],
             loose,
             never: vec![
-                format!("{}/.local/bin", ctx.home),
-                format!("{}/.local/share", ctx.home),
-                format!("{}/.config", ctx.home),
-                format!("{}/.cache", ctx.home),
-                format!("{}/.steam", ctx.home),
-                format!("{}/Projects", ctx.home),
+                canon_str(format!("{}/.local/bin", ctx.home)),
+                canon_str(format!("{}/.local/share", ctx.home)),
+                canon_str(format!("{}/.config", ctx.home)),
+                canon_str(format!("{}/.cache", ctx.home)),
+                canon_str(format!("{}/.steam", ctx.home)),
+                canon_str(format!("{}/Projects", ctx.home)),
             ],
         }
     }
@@ -1729,6 +1823,11 @@ impl Places {
                         return None;
                     }
                     let tp = Path::new(&top);
+                    // Restrict direct $HOME top-level scan strictly to AppImage files,
+                    // never top-level directories under $HOME.
+                    if *c == self.home {
+                        return (!tp.is_dir() && is_appimage(tp)).then_some(top);
+                    }
                     if tp.is_dir() || is_appimage(tp) {
                         return Some(top);
                     }
@@ -2467,6 +2566,9 @@ pub fn scan_with_index(ctx: &EnvCtx, need_index: bool) -> (Inventory, Option<Dpk
         .collect();
     inv.history = parse_apt_history(ctx);
     inv.updates = build_updates(&inv.history);
+    let pruned = std::fs::read_to_string(ctx.sys_path("/var/lib/nfua-install/kernels/pruned.jsonl")).unwrap_or_default();
+    inv.updates.extend(pruned_kernel_rows(&pruned, nfua_common_rs::i18n::current_locale()));
+    inv.updates.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.name.cmp(&b.name)));
     let purpose = on_purpose_packages(&inv.history);
 
     let (shown, every) = scan_launchers(ctx);
@@ -2765,7 +2867,9 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn parse_user_protected_toml(ctx: &EnvCtx) -> (Vec<(String, String)>, Vec<(String, String)>) {
+type ProtectedEntries = (Vec<(String, String)>, Vec<(String, String)>);
+
+fn parse_user_protected_toml(ctx: &EnvCtx) -> ProtectedEntries {
     let path = format!("{}/nfua/programs/protected.toml", ctx.xdg_config_home);
     let Ok(text) = fs::read_to_string(&path) else {
         return (Vec::new(), Vec::new());
@@ -3271,5 +3375,102 @@ mod chaos_tests {
         for odd in ["", "-", "_v", "ґ-1.0", "a-ґ.1", "-v.", "x_9"] {
             let _ = extract_appimage_version(odd);
         }
+    }
+
+    #[test]
+    fn test_boot_critical_protection_and_home_appimage_restriction() {
+        let base = env::temp_dir().join(format!("nfua-prog-laser35-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let home = base.join("home");
+        fs::create_dir_all(root.join("var/lib/dpkg")).unwrap();
+        fs::create_dir_all(home.join("ProjectsRepo/sub")).unwrap();
+        fs::create_dir_all(home.join("Applications/GoodApp")).unwrap();
+        fs::write(home.join("MyTool.AppImage"), b"\x7fELF\x00\x00\x00\x00AI\x00").unwrap();
+        fs::write(home.join("ProjectsRepo/sub/run.sh"), b"#!/bin/sh\n").unwrap();
+
+        // Boot-critical packages present in BUILTIN_PROTECTED
+        let mut status = String::new();
+        for pkg in [
+            "cryptsetup",
+            "cryptsetup-initramfs",
+            "dmsetup",
+            "lvm2",
+            "mdadm",
+            "btrfs-progs",
+            "zfs-initramfs",
+        ] {
+            status.push_str(&format!(
+                "Package: {pkg}\nStatus: install ok installed\nPriority: optional\nArchitecture: amd64\nVersion: 1.0\nDescription: boot critical\n\n"
+            ));
+        }
+        fs::write(root.join("var/lib/dpkg/status"), status).unwrap();
+
+        let ctx = EnvCtx {
+            root: root.to_string_lossy().into_owned(),
+            bin: String::new(),
+            home: home.to_string_lossy().into_owned(),
+            shell_dir: home.join(".local/share/nfua/shell").to_string_lossy().into_owned(),
+            xdg_config_home: home.join(".config").to_string_lossy().into_owned(),
+            xdg_data_home: home.join(".local/share").to_string_lossy().into_owned(),
+        };
+        assert!(ctx.is_sandbox());
+        // Reject "/" and system bin in sandbox validation
+        let mut bad_root = ctx.clone();
+        bad_root.root = "/.".into();
+        assert!(!bad_root.is_sandbox());
+        let mut bad_bin = ctx.clone();
+        bad_bin.bin = "/usr/bin".into();
+        assert!(!bad_bin.is_sandbox());
+
+        let (inv, _prot) = scan_with_index(&ctx, false);
+        let prot = Protection::build(&ctx, &inv);
+        for pkg in [
+            "cryptsetup",
+            "cryptsetup-initramfs",
+            "dmsetup",
+            "lvm2",
+            "mdadm",
+            "btrfs-progs",
+            "zfs-initramfs",
+        ] {
+            assert!(prot.why(pkg).is_some(), "{pkg} must be protected");
+        }
+
+        // $HOME top-level scan only permits AppImage files, never arbitrary $HOME subdirs.
+        let places = Places::new(&ctx);
+        assert_eq!(
+            places.program_folder(home.join("ProjectsRepo/sub/run.sh").to_str().unwrap()),
+            None
+        );
+        assert!(places
+            .program_folder(home.join("MyTool.AppImage").to_str().unwrap())
+            .is_some());
+        assert!(places
+            .program_folder(home.join("Applications/GoodApp/app").to_str().unwrap())
+            .is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod pruned_tests {
+    use super::*;
+
+    #[test]
+    fn pruned_kernel_history_rows() {
+        let text = r#"{"time": 1796900040.5, "removed": ["linux-image-7.0.0-42-generic", "linux-modules-7.0.0-42-generic", "linux-image-7.0.14-nfua2"], "bytes": 951230464, "auto": true}
+not json
+{"time": 1, "removed": ["linux-modules-7.0.0-30-generic"], "bytes": 0}
+"#;
+        let rows = pruned_kernel_rows(text, "en");
+        assert_eq!(rows.len(), 1, "a row without kernel images is leftovers only");
+        assert_eq!(rows[0].name, "Removed old kernels (7.0.0-42-generic, 7.0.14-nfua2)");
+        assert_eq!(rows[0].version, "951 MB");
+        assert_eq!(rows[0].when, Some(1796900040));
+        assert_eq!(rows[0].installed_by, "NFUA OS");
+        let uk = pruned_kernel_rows(text, "uk");
+        assert_eq!(uk[0].name, "Видалено старі ядра (7.0.0-42-generic, 7.0.14-nfua2)");
     }
 }

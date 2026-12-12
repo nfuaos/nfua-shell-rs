@@ -4,16 +4,30 @@
 //! transforms, atomic PNG/JPEG/BMP/WebP I/O, and X11 clipboard helpers.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use image::ImageDecoder;
+use nfua_common_rs::i18n;
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 
 use crate::theme::{ShapeMode, ToolKind};
 
 pub const MAX_UNDO_STEPS: usize = 48;
+pub const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const MAX_IMAGE_DIM: u32 = 16_000;
+pub const MAX_IMAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024 * 1024;
+const XCLIP_TIMEOUT: Duration = Duration::from_secs(3);
+const CWEBP_TIMEOUT: Duration = Duration::from_secs(15);
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IRect {
@@ -113,6 +127,21 @@ impl UndoEntry {
     pub fn name(&self) -> &str {
         match self {
             Self::Patch { name, .. } | Self::FullStack { name, .. } => name,
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Patch { before, after, .. } => before.len().saturating_add(after.len()),
+            Self::FullStack { before, after, .. } => {
+                let snap_bytes = |s: &LayerSnapshot| -> usize {
+                    s.layers
+                        .iter()
+                        .map(|l| l.rgba.len())
+                        .fold(0usize, usize::saturating_add)
+                };
+                snap_bytes(before).saturating_add(snap_bytes(after))
+            }
         }
     }
 }
@@ -236,7 +265,7 @@ pub fn polygon_mask(pts: &[(f32, f32)], rect: IRect) -> Vec<bool> {
             }
         }
         xs.sort_by(|a, b| a.total_cmp(b));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             // Pixel centres cx = x0 + col + 0.5 with pair[0] <= cx < pair[1].
             let c0 = ((pair[0] - rect.x0 as f32 - 0.5).ceil().max(0.0)) as usize;
             let c1 = ((pair[1] - rect.x0 as f32 - 0.5).ceil().max(0.0) as usize).min(w);
@@ -260,7 +289,7 @@ pub fn mask_at(mask: &[bool], rect: IRect, px: i32, py: i32) -> bool {
 
 /// Make every RGBA pixel of a `rect`-sized buffer outside the free-form `mask` fully transparent.
 pub fn apply_mask_alpha(rgba: &mut [u8], mask: &[bool]) {
-    for (px, &inside) in rgba.chunks_exact_mut(4).zip(mask) {
+    for (px, &inside) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
         if !inside {
             px.copy_from_slice(&[0, 0, 0, 0]);
         }
@@ -274,7 +303,7 @@ pub fn trim_bounds_rgba(rgba: &[u8], w: u32, h: u32, tol_percent: i32) -> Option
     if wi < 2 || hi < 2 || rgba.len() < (w as usize) * (h as usize) * 4 {
         return None;
     }
-    let tol = ((tol_percent.clamp(0, 100) * 255 + 50) / 100) as i32;
+    let tol = (tol_percent.clamp(0, 100) * 255 + 50) / 100;
     let get = |x: i32, y: i32| -> [u8; 4] {
         let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
@@ -327,6 +356,51 @@ pub struct Canvas {
     pub path: Option<PathBuf>,
     pub file_size: Option<u64>,
     pub active_stroke: Option<ActiveStroke>,
+}
+
+/// Compute the exact integer canvas pixel bounding box `[x0, y0, x1, y1)` (half-open)
+/// stamped by a single click of a square freehand tool (`Pencil`, `Eraser`, `Highlighter`)
+/// at canvas float coordinates `(x, y)` with brush `size`.
+pub fn square_stamp_bounds(tool: ToolKind, x: f32, y: f32, size: i32) -> Option<IRect> {
+    let sz = size.max(1);
+    match tool {
+        ToolKind::Pencil | ToolKind::Eraser => {
+            let cx = x.floor() as i32;
+            let cy = y.floor() as i32;
+            let half_lo = (sz - 1) / 2;
+            let half_hi = sz - 1 - half_lo;
+            Some(IRect::new(
+                cx - half_lo,
+                cy - half_lo,
+                cx + half_hi + 1,
+                cy + half_hi + 1,
+            ))
+        }
+        ToolKind::Highlighter => {
+            let r = (sz as f32) * 0.5;
+            let axis_bounds = |pos: f32| -> (i32, i32) {
+                let mut lo = (pos - r - 0.5).ceil() as i32;
+                let mut hi = (pos + r - 0.5).floor() as i32 + 1;
+                while ((lo - 1) as f32 + 0.5 - pos).abs() <= r {
+                    lo -= 1;
+                }
+                while lo < hi && (lo as f32 + 0.5 - pos).abs() > r {
+                    lo += 1;
+                }
+                while (hi as f32 + 0.5 - pos).abs() <= r {
+                    hi += 1;
+                }
+                while hi > lo && ((hi - 1) as f32 + 0.5 - pos).abs() > r {
+                    hi -= 1;
+                }
+                (lo, hi.max(lo + 1))
+            };
+            let (x0, x1) = axis_bounds(x);
+            let (y0, y1) = axis_bounds(y);
+            Some(IRect::new(x0, y0, x1, y1))
+        }
+        _ => None,
+    }
 }
 
 impl Canvas {
@@ -718,7 +792,7 @@ impl Canvas {
         let bot = &mut self.layers[idx - 1];
         if top.visible && top.opacity > 0 {
             let op = top.opacity as u32;
-            for (d, s) in bot.rgba.chunks_exact_mut(4).zip(top.rgba.chunks_exact(4)) {
+            for (d, s) in bot.rgba.as_chunks_mut::<4>().0.iter_mut().zip(top.rgba.as_chunks::<4>().0.iter()) {
                 let sa = if op == 255 {
                     s[3]
                 } else {
@@ -812,11 +886,28 @@ impl Canvas {
         self.recomposite_rect(rect);
     }
 
-    pub fn push_undo(&mut self, entry: UndoEntry) {
-        self.undo_stack.push(entry);
-        if self.undo_stack.len() > MAX_UNDO_STEPS {
+    pub fn total_undo_bytes(&self) -> usize {
+        self.undo_stack
+            .iter()
+            .map(UndoEntry::approx_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn enforce_undo_budget(&mut self) {
+        self.enforce_undo_budget_cap(MAX_UNDO_STEPS, MAX_UNDO_BYTES);
+    }
+
+    pub(crate) fn enforce_undo_budget_cap(&mut self, max_steps: usize, max_bytes: usize) {
+        while !self.undo_stack.is_empty()
+            && (self.undo_stack.len() > max_steps || self.total_undo_bytes() > max_bytes)
+        {
             self.undo_stack.remove(0);
         }
+    }
+
+    pub fn push_undo(&mut self, entry: UndoEntry) {
+        self.undo_stack.push(entry);
+        self.enforce_undo_budget();
         self.redo_stack.clear();
         self.modified = true;
         self.untouched = false;
@@ -866,6 +957,7 @@ impl Canvas {
             }
         }
         self.undo_stack.push(entry);
+        self.enforce_undo_budget();
         self.modified = true;
         true
     }
@@ -946,7 +1038,7 @@ impl Canvas {
         let sz = size.max(1);
         let base_rgba = self.layers[layer_idx].rgba.clone();
         self.active_stroke = Some(ActiveStroke {
-            name: tool.label().to_string(),
+            name: tool.raw_label().to_string(),
             layer_idx,
             tool,
             color: col,
@@ -1014,15 +1106,15 @@ impl Canvas {
                 };
                 let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
                 let steps = dist.ceil().max(1.0) as i32;
-                let half_lo = (size - 1) / 2;
-                let half_hi = size - 1 - half_lo;
                 for i in 0..=steps {
                     let t = i as f32 / steps as f32;
-                    let cx = (x0 + (x1 - x0) * t).floor() as i32;
-                    let cy = (y0 + (y1 - y0) * t).floor() as i32;
-                    for py in (cy - half_lo)..=(cy + half_hi) {
-                        for px in (cx - half_lo)..=(cx + half_hi) {
-                            self.set_layer_rgba_raw(px, py, fill);
+                    let tx = x0 + (x1 - x0) * t;
+                    let ty = y0 + (y1 - y0) * t;
+                    if let Some(rect) = square_stamp_bounds(tool, tx, ty, size) {
+                        for py in rect.y0..rect.y1 {
+                            for px in rect.x0..rect.x1 {
+                                self.set_layer_rgba_raw(px, py, fill);
+                            }
                         }
                     }
                 }
@@ -1140,7 +1232,7 @@ impl Canvas {
         }
         let orig = self.get_layer_rgba(sx, sy);
         let target = [fill_rgb.0, fill_rgb.1, fill_rgb.2, 255];
-        let tol = ((tol_percent.clamp(0, 100) * 255 + 50) / 100) as i32;
+        let tol = (tol_percent.clamp(0, 100) * 255 + 50) / 100;
         if tol == 0 && orig == target {
             return false;
         }
@@ -1265,7 +1357,7 @@ impl Canvas {
         smooth: bool,
     ) {
         match tool {
-            ToolKind::Line => self.draw_line_raw(a.0, a.1, b.0, b.1, width, c1, smooth),
+            ToolKind::Line => self.draw_line_raw(a, b, width, c1, smooth),
             ToolKind::Arrow => {
                 let dx = b.0 - a.0;
                 let dy = b.1 - a.1;
@@ -1284,7 +1376,7 @@ impl Canvas {
                 let uy = dy / len;
                 let base = (b.0 - ux * head, b.1 - uy * head);
                 let stem_end = (b.0 - ux * head * 0.8, b.1 - uy * head * 0.8);
-                self.draw_line_raw(a.0, a.1, stem_end.0, stem_end.1, width, c1, smooth);
+                self.draw_line_raw(a, stem_end, width, c1, smooth);
                 let tri = [
                     b,
                     (base.0 - uy * half, base.1 + ux * half),
@@ -1380,7 +1472,9 @@ impl Canvas {
         }
     }
 
-    fn draw_line_raw(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: (u8, u8, u8), smooth: bool) {
+    fn draw_line_raw(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32, c: (u8, u8, u8), smooth: bool) {
+        let (x0, y0) = p0;
+        let (x1, y1) = p1;
         let r = (width * 0.5).max(0.5);
         let pad = (r + 2.0).ceil() as i32;
         let ix0 = (x0.min(x1).floor() as i32 - pad).max(0);
@@ -1796,7 +1890,7 @@ impl Canvas {
     pub fn invert(&mut self) {
         let before = self.snapshot();
         let idx = self.active_layer.min(self.layers.len().saturating_sub(1));
-        for px in self.layers[idx].rgba.chunks_exact_mut(4) {
+        for px in self.layers[idx].rgba.as_chunks_mut::<4>().0 {
             if px[3] > 0 {
                 px[0] = 255 - px[0];
                 px[1] = 255 - px[1];
@@ -1848,7 +1942,7 @@ impl Canvas {
         for (idx, layer) in self.layers.iter_mut().enumerate() {
             let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
             if idx == 0 && !transparent {
-                for px in out.chunks_exact_mut(4) {
+                for px in out.as_chunks_mut::<4>().0 {
                     px[0] = fill.0;
                     px[1] = fill.1;
                     px[2] = fill.2;
@@ -2017,7 +2111,7 @@ impl Canvas {
     // -----------------------------------------------------------------------
 
     pub fn load_file(&mut self, path: &Path) -> Result<(), String> {
-        let dyn_img = image::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        let (dyn_img, file_sz) = open_image_limited(path)?;
         let rgba_im = dyn_img.to_rgba8();
         self.w = rgba_im.width().max(1);
         self.h = rgba_im.height().max(1);
@@ -2037,7 +2131,7 @@ impl Canvas {
         self.modified = false;
         self.untouched = false;
         self.path = Some(path.to_path_buf());
-        self.file_size = fs::metadata(path).ok().map(|m| m.len());
+        self.file_size = Some(file_sz);
         self.active_stroke = None;
         Ok(())
     }
@@ -2048,6 +2142,20 @@ impl Canvas {
     }
 
     pub fn save_file_with_quality(&mut self, path: &Path, jpeg_q: u8, webp_q: u8) -> Result<u64, String> {
+        let raw_ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let ext = match raw_ext.as_deref() {
+            None | Some("") => "png",
+            Some(e @ ("png" | "jpg" | "jpeg" | "bmp" | "webp")) => e,
+            Some(other) => {
+                return Err(format!(
+                    "Cannot overwrite .{other} directly; use Save As with .png, .jpg, .webp, or .bmp"
+                ));
+            }
+        };
+
         if self.active_stroke.is_some() {
             self.commit_stroke();
         }
@@ -2055,69 +2163,121 @@ impl Canvas {
         self.recomposite_all();
         let im = image::RgbaImage::from_raw(self.w, self.h, self.rgba.clone())
             .ok_or_else(|| "invalid canvas buffer".to_string())?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+
+        // Preserve existing regular file permissions; new files default to 0600.
+        let orig_mode = fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.permissions().mode() & 0o7777);
+
+        let (mut tmp, mut tmp_file) = create_unique_temp(parent, "paint-save", ext)?;
+        let mut tmp_guard = TempGuard::new(tmp.clone());
+
         if ext == "jpg" || ext == "jpeg" {
             let mut rgb = Vec::with_capacity((self.w as usize) * (self.h as usize) * 3);
-            for px in self.rgba.chunks_exact(4) {
+            for px in self.rgba.as_chunks::<4>().0 {
                 let a = px[3] as u32;
                 let inv = 255 - a;
                 rgb.push(((px[0] as u32 * a + 255 * inv + 127) / 255) as u8);
                 rgb.push(((px[1] as u32 * a + 255 * inv + 127) / 255) as u8);
                 rgb.push(((px[2] as u32 * a + 255 * inv + 127) / 255) as u8);
             }
-            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, jpeg_q.clamp(1, 100));
-            enc.encode(&rgb, self.w, self.h, image::ExtendedColorType::Rgb8)
-                .map_err(|e| e.to_string())?;
+            {
+                let mut bw = BufWriter::new(&mut tmp_file);
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bw, jpeg_q.clamp(1, 100));
+                enc.encode(&rgb, self.w, self.h, image::ExtendedColorType::Rgb8)
+                    .map_err(|e| e.to_string())?;
+                bw.flush().map_err(|e| e.to_string())?;
+            }
+            tmp_file.sync_all().map_err(|e| format!("fsync: {e}"))?;
         } else if ext == "bmp" {
-            im.save_with_format(&tmp, image::ImageFormat::Bmp)
-                .map_err(|e| e.to_string())?;
+            {
+                let mut bw = BufWriter::new(&mut tmp_file);
+                im.write_to(&mut bw, image::ImageFormat::Bmp)
+                    .map_err(|e| e.to_string())?;
+                bw.flush().map_err(|e| e.to_string())?;
+            }
+            tmp_file.sync_all().map_err(|e| format!("fsync: {e}"))?;
         } else if ext == "webp" {
             let mut encoded_via_cwebp = false;
             if webp_q < 100 {
-                let tmp_png = tmp.with_extension("png");
-                if im.save_with_format(&tmp_png, image::ImageFormat::Png).is_ok() {
-                    if let Ok(st) = Command::new("cwebp")
-                        .args(["-quiet", "-q", &webp_q.clamp(1, 100).to_string()])
-                        .arg(&tmp_png)
-                        .arg("-o")
-                        .arg(&tmp)
-                        .status()
-                    {
-                        if st.success() {
-                            encoded_via_cwebp = true;
+                if let Ok((tmp_png, mut tmp_png_file)) = create_unique_temp(parent, "paint-cwebp", "png") {
+                    let _png_guard = TempGuard::new(tmp_png.clone());
+                    let png_ok = {
+                        let mut bw = BufWriter::new(&mut tmp_png_file);
+                        im.write_to(&mut bw, image::ImageFormat::Png).is_ok()
+                            && bw.flush().is_ok()
+                    } && tmp_png_file.sync_all().is_ok();
+                    drop(tmp_png_file);
+                    if png_ok {
+                        drop(tmp_file);
+                        if run_cwebp_timeout(&tmp_png, &tmp, webp_q.clamp(1, 100)) {
+                            if let Ok(f_check) = OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_NOFOLLOW)
+                                .open(&tmp)
+                            {
+                                if f_check.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                                    let _ = f_check.sync_all();
+                                    encoded_via_cwebp = true;
+                                }
+                            }
+                        }
+                        if !encoded_via_cwebp {
+                            tmp_guard = TempGuard::new(PathBuf::new());
+                            tmp_guard.disarm();
+                            let _ = fs::remove_file(&tmp);
+                            let (ntmp, nfile) = create_unique_temp(parent, "paint-save", ext)?;
+                            tmp = ntmp;
+                            tmp_file = nfile;
+                            tmp_guard = TempGuard::new(tmp.clone());
+                        } else {
+                            // Rebind unused placeholder so branches typecheck identically.
+                            if let Some(mode) = orig_mode {
+                                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+                                    .map_err(|e| format!("preserve permissions: {e}"))?;
+                            }
+                            fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+                            tmp_guard.disarm();
+                            let sz = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                            self.path = Some(path.to_path_buf());
+                            self.file_size = Some(sz);
+                            self.modified = false;
+                            return Ok(sz);
                         }
                     }
-                    let _ = fs::remove_file(&tmp_png);
                 }
             }
-            if !encoded_via_cwebp {
-                im.save_with_format(&tmp, image::ImageFormat::WebP)
+            {
+                let mut bw = BufWriter::new(&mut tmp_file);
+                im.write_to(&mut bw, image::ImageFormat::WebP)
                     .map_err(|e| e.to_string())?;
+                bw.flush().map_err(|e| e.to_string())?;
             }
+            tmp_file.sync_all().map_err(|e| format!("fsync: {e}"))?;
         } else {
-            im.save_with_format(&tmp, image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
+            {
+                let mut bw = BufWriter::new(&mut tmp_file);
+                im.write_to(&mut bw, image::ImageFormat::Png)
+                    .map_err(|e| e.to_string())?;
+                bw.flush().map_err(|e| e.to_string())?;
             }
+            tmp_file.sync_all().map_err(|e| format!("fsync: {e}"))?;
         }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            e.to_string()
-        })?;
+        drop(tmp_file);
+        if let Some(mode) = orig_mode {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("preserve permissions: {e}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        tmp_guard.disarm();
         let sz = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.path = Some(path.to_path_buf());
         self.file_size = Some(sz);
@@ -2192,7 +2352,7 @@ fn skew_rgba(
     let out_w = (max_x - min_x).ceil().clamp(1.0, 16000.0) as u32;
     let out_h = (max_y - min_y).ceil().clamp(1.0, 16000.0) as u32;
     let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&fill);
     }
     let wf = w as f64;
@@ -2277,22 +2437,84 @@ fn write_rect_to_buf(dst: &mut [u8], w: u32, h: u32, rect: IRect, src: &[u8]) {
     }
 }
 
-/// Read an image (PNG/BMP/etc.) from the X11 clipboard via `xclip` (if present).
+/// Read an image (PNG/BMP/etc.) from the X11 clipboard via `xclip` (bounded by timeout & size).
 pub fn read_clipboard_image() -> Option<(u32, u32, Vec<u8>)> {
-    let out = Command::new("xclip")
+    let mut child = Command::new("xclip")
         .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    let mut stdout = child.stdout.take()?;
+    set_fd_nonblock(stdout.as_raw_fd());
+
+    let deadline = Instant::now() + XCLIP_TIMEOUT;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let mut eof = false;
+
+    while Instant::now() < deadline {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_CLIPBOARD_BYTES {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    if !eof {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    let img = image::load_from_memory(&out.stdout).ok()?.to_rgba8();
+    let status = wait_child_until(&mut child, deadline)?;
+    if !status.success() || buf.is_empty() {
+        return None;
+    }
+    let img = decode_bytes_limited(&buf, None).ok()?.to_rgba8();
     Some((img.width(), img.height(), img.into_raw()))
 }
 
-/// Write PNG bytes to the X11 clipboard via `xclip`.
+/// Write PNG bytes to the X11 clipboard via `xclip` (bounded by 3 s timeout).
 pub fn write_clipboard_png(png_bytes: &[u8]) -> bool {
     let Ok(mut child) = Command::new("xclip")
         .args(["-selection", "clipboard", "-t", "image/png", "-i"])
@@ -2303,20 +2525,264 @@ pub fn write_clipboard_png(png_bytes: &[u8]) -> bool {
     else {
         return false;
     };
+    let deadline = Instant::now() + XCLIP_TIMEOUT;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(png_bytes);
+        set_fd_nonblock(stdin.as_raw_fd());
+        let mut off = 0usize;
+        while off < png_bytes.len() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: stdin.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc <= 0 {
+                if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            match stdin.write(&png_bytes[off..]) {
+                Ok(0) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                Ok(n) => off += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
-    let _ = child.wait();
-    true
+    wait_child_until(&mut child, deadline).is_some_and(|st| st.success())
+}
+
+struct TempGuard(Option<PathBuf>);
+impl TempGuard {
+    fn new(p: PathBuf) -> Self {
+        Self(Some(p))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            if !p.as_os_str().is_empty() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn random_u64() -> u64 {
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_ne_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn create_unique_temp(dir: &Path, prefix: &str, ext: &str) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    let clean_ext = ext.trim_start_matches('.').replace(['/', '\\'], "_");
+    for _ in 0..64 {
+        let name = if clean_ext.is_empty() {
+            format!(".{prefix}-{pid}-{:016x}.tmp", random_u64())
+        } else {
+            format!(".{prefix}-{pid}-{:016x}.{clean_ext}", random_u64())
+        };
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp {}: {e}", candidate.display())),
+        }
+    }
+    Err("Failed to allocate unique temp file".to_string())
+}
+
+fn set_fd_nonblock(fd: std::os::fd::RawFd) {
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn wait_child_until(child: &mut std::process::Child, deadline: Instant) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_cwebp_timeout(input_png: &Path, out_webp: &Path, q: u8) -> bool {
+    let Ok(mut child) = Command::new("cwebp")
+        .args(["-quiet", "-q", &q.to_string()])
+        .arg(input_png)
+        .arg("-o")
+        .arg(out_webp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    wait_child_until(&mut child, Instant::now() + CWEBP_TIMEOUT).is_some_and(|st| st.success())
+}
+
+pub fn requires_save_as(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let low = ext.to_ascii_lowercase();
+    !matches!(low.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
+}
+
+pub fn paint_image_limits() -> image::Limits {
+    let mut lim = image::Limits::default();
+    lim.max_image_width = Some(MAX_IMAGE_DIM);
+    lim.max_image_height = Some(MAX_IMAGE_DIM);
+    lim.max_alloc = Some((MAX_IMAGE_DIM as u64) * (MAX_IMAGE_DIM as u64) * 4 + 64 * 1024 * 1024);
+    lim
+}
+
+fn read_regular_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("Could not stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Refusing non-regular file {}", path.display()));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "File {} exceeds {} MiB limit",
+            path.display(),
+            cap / (1024 * 1024)
+        ));
+    }
+    let fd = f.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+        }
+    }
+    let mut out = Vec::with_capacity(meta.len().min(cap) as usize);
+    f.take(cap + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if out.len() as u64 > cap {
+        return Err(format!(
+            "File {} exceeds {} MiB limit",
+            path.display(),
+            cap / (1024 * 1024)
+        ));
+    }
+    Ok(out)
+}
+
+fn decode_with_format(
+    bytes: &[u8],
+    fmt: image::ImageFormat,
+) -> Result<image::DynamicImage, String> {
+    let lim = paint_image_limits();
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), fmt);
+    reader.limits(lim.clone());
+    let mut dec = reader
+        .into_decoder()
+        .map_err(|e| format!("Could not decode image: {e}"))?;
+    dec.set_limits(lim)
+        .map_err(|e| format!("Image exceeds size/dimension limit: {e}"))?;
+    let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!(
+            "Image dimensions {w}x{h} exceed {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} limit"
+        ));
+    }
+    image::DynamicImage::from_decoder(dec).map_err(|e| format!("Could not decode image: {e}"))
+}
+
+pub fn decode_bytes_limited(bytes: &[u8], path_hint: Option<&Path>) -> Result<image::DynamicImage, String> {
+    let guessed = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.format());
+    let ext_fmt = path_hint.and_then(|p| image::ImageFormat::from_path(p).ok());
+    match (guessed, ext_fmt) {
+        (Some(g), Some(e)) if g != e => decode_with_format(bytes, g).or_else(|_| decode_with_format(bytes, e)),
+        (Some(fmt), _) | (None, Some(fmt)) => decode_with_format(bytes, fmt),
+        (None, None) => Err("Unrecognized image format".to_string()),
+    }
+}
+
+pub fn open_image_limited(path: &Path) -> Result<(image::DynamicImage, u64), String> {
+    let bytes = read_regular_capped(path, MAX_IMAGE_FILE_BYTES)?;
+    let sz = bytes.len() as u64;
+    let img = decode_bytes_limited(&bytes, Some(path))
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    Ok((img, sz))
 }
 
 pub fn human_bytes(n: u64) -> String {
     if n < 1024 {
-        format!("{n} bytes")
+        format!("{n} {}", i18n::tr("Bytes").to_lowercase())
     } else if n < 1024 * 1024 {
         format!("{:.1} KB", n as f64 / 1024.0)
     } else if n < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+        format!("{:.1} {}", n as f64 / (1024.0 * 1024.0), i18n::tr("MB"))
     } else {
         format!("{:.1} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
     }
@@ -2338,4 +2804,24 @@ pub fn constrain_square(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     let sx = if dx < 0.0 { -s } else { s };
     let sy = if dy < 0.0 { -s } else { s };
     (a.0 + sx, a.1 + sy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wait_child_until_kills_hung_process() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let t0 = Instant::now();
+        let res = wait_child_until(&mut child, Instant::now() + Duration::from_millis(40));
+        assert!(res.is_none(), "hung process must time out and be killed");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
 }

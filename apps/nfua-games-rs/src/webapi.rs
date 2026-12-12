@@ -12,6 +12,7 @@
 //!   (sending key via `x-webapi-key` header, retrying with `?key=` if 401/403) and caches
 //!   the result in `~/.cache/nfua/games/owned.json` (matching `library.rs`).
 
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -86,7 +87,7 @@ pub fn validate_api_key(raw: &str) -> Result<String, String> {
     if k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(k.to_string())
     } else {
-        Err("That does not look like a Steam Web API key (expected 32 hex characters).".into())
+        Err(i18n::tr("That does not look like a Steam Web API key (expected 32 hex characters).").into())
     }
 }
 
@@ -264,7 +265,7 @@ pub fn detect_steamid64(steam_root: Option<&Path>) -> Option<String> {
 }
 
 fn curl_get_json(url: &str, key: &str) -> Result<Value, String> {
-    let curl = find_exe("curl").ok_or_else(|| "curl is not installed".to_string())?;
+    let curl = find_exe("curl").ok_or_else(|| i18n::tr("curl is not installed").to_string())?;
     for mode in ["header", "param"] {
         let mut cmd = Command::new(&curl);
         cmd.args([
@@ -283,7 +284,7 @@ fn curl_get_json(url: &str, key: &str) -> Result<Value, String> {
         let out = run_with_stdin(&mut cmd, config.as_bytes())
             .map_err(|e| format!("Steam could not be reached ({e})"))?;
         if !out.status.success() {
-            return Err("Steam could not be reached (network error)".into());
+            return Err(i18n::tr("Steam could not be reached (network error)").into());
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         let (body, code_str) = raw.rsplit_once('\n').unwrap_or((&raw, "0"));
@@ -293,16 +294,16 @@ fn curl_get_json(url: &str, key: &str) -> Result<Value, String> {
         }
         if code != 200 {
             let note = if code == 401 || code == 403 {
-                " (key refused)"
+                i18n::tr(" (key refused)")
             } else {
                 ""
             };
             return Err(format!("Steam answered HTTP {code}{note}"));
         }
         return serde_json::from_str::<Value>(body)
-            .map_err(|_| "Steam returned invalid JSON".to_string());
+            .map_err(|_| i18n::tr("Steam returned invalid JSON").to_string());
     }
-    Err("Steam refused the API key".into())
+    Err(i18n::tr("Steam refused the API key").into())
 }
 
 /// Quote a value for a curl config file (`"..."` with `\\` and `"` escaped, no newlines).

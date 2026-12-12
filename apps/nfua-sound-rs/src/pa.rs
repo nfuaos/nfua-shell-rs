@@ -14,11 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::pulse::{self, model::raw_of, Request, Target, Vol};
 use serde_json::{json, Map, Value};
 
 use crate::routing::{self, Routes};
@@ -427,6 +429,177 @@ pub fn sandbox_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(b));
     }
     Some(PathBuf::from("/nonexistent-sandbox"))
+}
+
+fn real_passwd_home() -> Option<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..4 {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == 0 {
+            if res.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let cstr = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
+            let os = std::ffi::OsStr::from_bytes(cstr.to_bytes());
+            if !os.is_empty() {
+                return Some(PathBuf::from(os));
+            }
+            return None;
+        }
+        if rc == libc::ERANGE {
+            buf.resize(buf.len() * 2, 0);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn lexical_abs(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = lexical_abs(path);
+    let mut tail = Vec::new();
+    let mut probe = abs.clone();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&probe) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                probe = parent.to_path_buf();
+            }
+            _ => return abs,
+        }
+    }
+}
+
+fn is_protected_host_path(path: &Path, real_home: Option<&Path>) -> bool {
+    let check_one = |candidate: &Path| -> bool {
+        if candidate == Path::new("/")
+            || matches!(
+                candidate.to_str(),
+                Some("/etc" | "/usr" | "/var" | "/home" | "/root" | "/bin" | "/sbin" | "/lib" | "/lib64" | "/boot" | "/dev" | "/proc" | "/sys")
+            )
+        {
+            return true;
+        }
+        if let Some(rh) = real_home {
+            let rh_canon = canonicalize_best_effort(rh);
+            if candidate == rh
+                || candidate == rh_canon
+                || rh.starts_with(candidate)
+                || rh_canon.starts_with(candidate)
+                || candidate.starts_with(rh.join(".config"))
+                || candidate.starts_with(rh_canon.join(".config"))
+                || candidate.starts_with(rh.join(".local"))
+                || candidate.starts_with(rh_canon.join(".local"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    let lex = lexical_abs(path);
+    let canon = canonicalize_best_effort(path);
+    check_one(&lex) || check_one(&canon)
+}
+
+fn resolve_sandbox_config_root_with(
+    sandbox: Option<&Path>,
+    xdg_config: &Path,
+    real_home: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(sb) = sandbox else {
+        return Ok(None);
+    };
+    if sb == Path::new("/nonexistent-sandbox") {
+        return Err("sandbox directory is not configured".to_string());
+    }
+    if is_protected_host_path(sb, real_home) {
+        return Err(format!("refusing unsafe sandbox root {}", sb.display()));
+    }
+    let sb_canon = canonicalize_best_effort(sb);
+    let xdg_canon = canonicalize_best_effort(xdg_config);
+    if xdg_canon.starts_with(&sb_canon) && !is_protected_host_path(&xdg_canon, real_home) {
+        return Ok(Some(xdg_canon));
+    }
+    let scoped = sb_canon.join("config");
+    if is_protected_host_path(&scoped, real_home) {
+        return Err(format!("refusing unsafe sandbox config root {}", scoped.display()));
+    }
+    Ok(Some(scoped))
+}
+
+/// Config base directory for WirePlumber / settings reads (`Err` if sandbox is unconfigured/unsafe).
+pub fn bt_stereo_config_dir_for_read() -> Result<PathBuf, String> {
+    let sb = sandbox_dir();
+    let xdg_cfg = paths::xdg_base(XdgKind::Config);
+    let real_home = real_passwd_home();
+    match resolve_sandbox_config_root_with(sb.as_deref(), &xdg_cfg, real_home.as_deref())? {
+        Some(dir) => Ok(dir),
+        None => Ok(xdg_cfg),
+    }
+}
+
+/// Config base directory for WirePlumber / settings writes, enforcing automation and sandbox bounds.
+pub fn bt_stereo_config_dir_for_write() -> Result<PathBuf, String> {
+    let sb = sandbox_dir();
+    let xdg_cfg = paths::xdg_base(XdgKind::Config);
+    let real_home = real_passwd_home();
+    match resolve_sandbox_config_root_with(sb.as_deref(), &xdg_cfg, real_home.as_deref()) {
+        Ok(Some(dir)) => Ok(dir),
+        Ok(None) => {
+            if paths::in_automation() {
+                Err("Read-only in automation session: WirePlumber config not modified.".to_string())
+            } else {
+                Ok(xdg_cfg)
+            }
+        }
+        Err(e) => {
+            if paths::in_automation() {
+                Err("Read-only in automation session: WirePlumber config not modified.".to_string())
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -1139,6 +1312,12 @@ pub fn config_dir() -> PathBuf {
             return parent.to_path_buf();
         }
     }
+    if sandbox_dir().is_some() {
+        return bt_stereo_config_dir_for_read()
+            .unwrap_or_else(|_| PathBuf::from("/nonexistent-sandbox/config"))
+            .join("nfua")
+            .join("sound");
+    }
     paths::xdg_base(XdgKind::Config).join("nfua").join("sound")
 }
 
@@ -1194,6 +1373,31 @@ pub fn log_change(what: &str, do_cmd: &str, undo_cmd: &str) {
     }
 }
 
+/// Stand-in socket of the native sound server link for tests.
+pub const PULSE_STANDIN: &str = "NFUA_SOUND_PULSE";
+
+/// A native connection to the sound server: the `NFUA_SOUND_PULSE` stand-in, else the real
+/// server, but never while a test pinned a `pactl` stand-in or in an automated session.
+pub fn native() -> Option<pulse::Client> {
+    let pactl_pinned = env::var_os("NFUA_SOUND_PACTL").is_some_and(|v| !v.is_empty());
+    let path = pulse::server_path(PULSE_STANDIN, !pactl_pinned && !cfg!(test))?;
+    pulse::Client::connect(&path, "nfua-sound", "io.github.nfuaos.sound").ok()
+}
+
+/// One change over the native link (logged like a `pactl` change, with the same do/undo words);
+/// `None` when there is no native link and `pactl` has to do it.
+fn native_change(req: Request, args: &[String], what: &str, undo_args: Option<&[String]>) -> Option<Result<(), String>> {
+    let mut c = native()?;
+    Some(c.act(req).map_err(|e| e.to_string()).map(|()| {
+        let undo_s = undo_args.map(cmdline).unwrap_or_else(|| "(none)".to_string());
+        log_change(what, &cmdline(args), &undo_s);
+    }))
+}
+
+fn dev_target(dev: &Device) -> Target {
+    Target::Name(dev.name.clone())
+}
+
 fn run_change(args: &[String], what: &str, undo_args: Option<&[String]>, log: bool) -> Result<String, String> {
     let out = pactl(args)?;
     if log {
@@ -1246,12 +1450,15 @@ pub fn set_default(dev: &Device, old: &str) -> Result<(), String> {
     } else {
         Some(vec![format!("set-default-{k}"), old.to_string()])
     };
-    run_change(
-        &args,
-        &format!("default {} device", dev.direction.as_str()),
-        undo.as_deref(),
-        true,
-    )?;
+    let what = format!("default {} device", dev.direction.as_str());
+    let req = match dev.direction {
+        Direction::Playback => Request::SetDefaultSink(dev.name.clone()),
+        Direction::Recording => Request::SetDefaultSource(dev.name.clone()),
+    };
+    if let Some(r) = native_change(req, &args, &what, undo.as_deref()) {
+        return r;
+    }
+    run_change(&args, &what, undo.as_deref(), true)?;
     Ok(())
 }
 
@@ -1271,12 +1478,16 @@ pub fn set_volume(dev: &Device, values: &[i32]) -> Result<Vec<i32>, String> {
     for v in &old {
         undo.push(format!("{v}%"));
     }
-    run_change(
-        &args,
-        &format!("volume of {}", dev.name),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("volume of {}", dev.name);
+    let raw: Vec<u32> = vals.iter().map(|v| raw_of(*v as u16)).collect();
+    let req = match dev.direction {
+        Direction::Playback => Request::SetSinkVolume(dev_target(dev), raw),
+        Direction::Recording => Request::SetSourceVolume(dev_target(dev), raw),
+    };
+    if let Some(r) = native_change(req, &args, &what, Some(&undo)) {
+        return r.map(|()| vals);
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(vals)
 }
 
@@ -1292,7 +1503,15 @@ pub fn set_mute(dev: &Device, on: bool) -> Result<(), String> {
         dev.name.clone(),
         if dev.mute { "1" } else { "0" }.to_string(),
     ];
-    run_change(&args, &format!("mute of {}", dev.name), Some(&undo), true)?;
+    let what = format!("mute of {}", dev.name);
+    let req = match dev.direction {
+        Direction::Playback => Request::SetSinkMute(dev_target(dev), on),
+        Direction::Recording => Request::SetSourceMute(dev_target(dev), on),
+    };
+    if let Some(r) = native_change(req, &args, &what, Some(&undo)) {
+        return r;
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(())
 }
 
@@ -1413,25 +1632,36 @@ pub fn enable_profile(card: &Card, dir: Direction, remembered: Option<&str>) -> 
     first
 }
 
+/// Reject empty values or characters (whitespace, quotes, backslash, control chars)
+/// that could inject extra arguments into PulseAudio/PipeWire `module-loopback`.
+pub fn modarg_safe(val: &str) -> Result<&str, String> {
+    if val.is_empty()
+        || val
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '\\'))
+    {
+        return Err(format!("unsafe sound server module argument: {val:?}"));
+    }
+    Ok(val)
+}
+
 pub fn listen_on(dev: &Device, sink: Option<&str>) -> Result<i64, String> {
     if dev.direction != Direction::Recording || dev.disabled {
         return Err("only a recording device can be listened to".to_string());
     }
+    let src = modarg_safe(&dev.name)?;
     let mut args = vec![
         "load-module".to_string(),
         "module-loopback".to_string(),
-        format!("source={}", dev.name),
+        format!("source={src}"),
     ];
     if let Some(sk) = sink.filter(|s| !s.is_empty()) {
-        args.push(format!("sink={sk}"));
+        let safe_sk = modarg_safe(sk)?;
+        args.push(format!("sink={safe_sk}"));
     }
     args.push("source_dont_move=true".to_string());
     args.push("latency_msec=60".to_string());
-    args.push(format!(
-        "sink_input_properties={}={}",
-        TAG,
-        dev.name.replace(' ', "_")
-    ));
+    args.push(format!("sink_input_properties={TAG}={src}"));
     let out = run_change(&args, &format!("listen to {}", dev.name), None, false)?;
     let idx_s = out.trim().lines().last().unwrap_or("").trim().to_string();
     let idx: i64 = idx_s
@@ -1479,12 +1709,19 @@ pub fn set_sink_input_volume(si: &SinkInput, value: i32) -> Result<i32, String> 
         idx,
         format!("{old}%"),
     ];
-    run_change(
-        &args,
-        &format!("volume of stream #{}", si.index),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("volume of stream #{}", si.index);
+    if let (Ok(index), Some(mut c)) = (u32::try_from(si.index), native()) {
+        // Keep the stream's balance: scale its channels instead of flattening them.
+        let current = match c.call(Request::SinkInput(index)) {
+            Ok(pulse::Reply::SinkInput(info)) => Vol(info.volume.clone()),
+            _ => Vol::flat(si.channels.len().max(1), old.clamp(0, 150) as u16),
+        };
+        let vol = current.scaled_to(val as u16).0;
+        c.act(Request::SetSinkInputVolume(index, vol)).map_err(|e| e.to_string())?;
+        log_change(&what, &cmdline(&args), &cmdline(&undo));
+        return Ok(val);
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(val)
 }
 
@@ -1500,12 +1737,13 @@ pub fn set_sink_input_mute(si: &SinkInput, on: bool) -> Result<(), String> {
         idx,
         if si.mute { "1" } else { "0" }.to_string(),
     ];
-    run_change(
-        &args,
-        &format!("mute of stream #{}", si.index),
-        Some(&undo),
-        true,
-    )?;
+    let what = format!("mute of stream #{}", si.index);
+    if let Ok(index) = u32::try_from(si.index) {
+        if let Some(r) = native_change(Request::SetSinkInputMute(index, on), &args, &what, Some(&undo)) {
+            return r;
+        }
+    }
+    run_change(&args, &what, Some(&undo), true)?;
     Ok(())
 }
 
@@ -1515,7 +1753,6 @@ pub fn route_app(key: &str, sink: Option<&str>) -> Result<(), String> {
     let path = routing::routes_path();
     let old = routing::load(&path).remove(key);
     routing::remember(&path, key, sink).map_err(|e| format!("the choice was not saved ({e})"))?;
-    let exe = tool("pactl").ok_or_else(|| "pactl is not installed".to_string())?;
     let target = sink.unwrap_or(routing::DEFAULT_SINK);
     let describe = |s: Option<&str>| match s {
         Some(s) => format!("remember {} for {}", sh_quote(s), sh_quote(key)),
@@ -1526,6 +1763,10 @@ pub fn route_app(key: &str, sink: Option<&str>) -> Result<(), String> {
         &describe(sink),
         &describe(old.as_deref()),
     );
+    if let Some(mut c) = native() {
+        return routing::move_app_with(&mut routing::NativeOps(&mut c), key, target).map(|_| ());
+    }
+    let exe = tool("pactl").ok_or_else(|| "pactl is not installed".to_string())?;
     routing::move_app(&exe, key, target).map(|_| ())
 }
 
@@ -1536,7 +1777,9 @@ pub fn reapply_routes(routes: &Routes, only: Option<i64>) {
     if paths::in_automation() && !stand_in {
         return;
     }
-    if let Some(exe) = tool("pactl") {
+    if let Some(mut c) = native() {
+        routing::reapply_with(&mut routing::NativeOps(&mut c), routes, only);
+    } else if let Some(exe) = tool("pactl") {
         routing::reapply(&exe, routes, only);
     }
 }
@@ -1545,8 +1788,7 @@ pub fn reapply_routes(routes: &Routes, only: Option<i64>) {
 // Sounds / meters / subscribe commands
 // ---------------------------------------------------------------------------
 
-pub fn play_cmd(path: &str, sink: Option<&str>, channel: Option<&str>) -> Option<(PathBuf, Vec<String>)> {
-    let exe = tool("paplay")?;
+pub fn play_args(path: &str, sink: Option<&str>, channel: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "--client-name=Sound".to_string(),
         "--property=media.role=event".to_string(),
@@ -1557,8 +1799,14 @@ pub fn play_cmd(path: &str, sink: Option<&str>, channel: Option<&str>) -> Option
     if let Some(c) = channel.filter(|c| !c.is_empty()) {
         args.push(format!("--channel-map={c}"));
     }
+    args.push("--".to_string());
     args.push(path.to_string());
-    Some((exe, args))
+    args
+}
+
+pub fn play_cmd(path: &str, sink: Option<&str>, channel: Option<&str>) -> Option<(PathBuf, Vec<String>)> {
+    let exe = tool("paplay")?;
+    Some((exe, play_args(path, sink, channel)))
 }
 
 pub fn meter_cmd(dev: &Device) -> Option<(PathBuf, Vec<String>)> {
@@ -1594,7 +1842,7 @@ pub fn meter_cmd(dev: &Device) -> Option<(PathBuf, Vec<String>)> {
 
 pub fn peak_s16le(data: &[u8]) -> f32 {
     let mut max_abs = 0i32;
-    for chunk in data.chunks_exact(2) {
+    for chunk in data.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
         max_abs = max_abs.max(sample.abs());
     }
@@ -1637,5 +1885,124 @@ pub fn avail_label(avail: &str) -> &str {
         "not available" => "unplugged",
         "availability unknown" => "no jack detection",
         _ => avail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_rec_device(name: &str) -> Device {
+        Device {
+            index: Some(1),
+            direction: Direction::Recording,
+            name: name.to_string(),
+            description: "Mic".to_string(),
+            node_nick: None,
+            device_description: None,
+            form_factor: None,
+            mute: false,
+            channels: Vec::new(),
+            spec: String::new(),
+            state: "IDLE".to_string(),
+            ports: Vec::new(),
+            active_port: String::new(),
+            monitor: String::new(),
+            card_name: None,
+            disabled: false,
+            default: false,
+        }
+    }
+
+    #[test]
+    fn test_modarg_safe_and_listen_on_validation() {
+        for ok in [
+            "alsa_input.pci-0000_00_1f.3.analog-stereo",
+            "bluez_output.AA_BB_CC_DD_EE_FF.1",
+            "@DEFAULT_SINK@",
+        ] {
+            assert_eq!(modarg_safe(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "mic one",
+            "mic\tsink=foo",
+            "mic\nsink=foo",
+            "mic\rsink=foo",
+            "mic\0sink",
+            "mic'evil",
+            "mic\"evil",
+            "mic\\evil",
+        ] {
+            assert!(modarg_safe(bad).is_err(), "{bad:?} must be refused");
+        }
+
+        let bad_dev = test_rec_device("alsa_input.mic evil=1");
+        assert!(listen_on(&bad_dev, None).is_err());
+
+        let good_dev = test_rec_device("alsa_input.mic");
+        assert!(listen_on(&good_dev, Some("sink \"injected\"")).is_err());
+    }
+
+    #[test]
+    fn test_play_args_inserts_double_dash_before_path() {
+        let args = play_args("--verbose-flag.wav", Some("alsa_output.main"), Some("front-left"));
+        let dash_pos = args.iter().position(|a| a == "--").expect("missing -- separator");
+        assert_eq!(args.get(dash_pos + 1).map(String::as_str), Some("--verbose-flag.wav"));
+        assert_eq!(dash_pos + 2, args.len());
+    }
+
+    #[test]
+    fn test_sandbox_config_root_scoping_and_guards() {
+        let tmp = env::temp_dir().join(format!("nfua-sound-sb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("home/.config")).unwrap();
+        let real_home = PathBuf::from("/home/tester");
+        let real_xdg = real_home.join(".config");
+
+        // No sandbox: resolves to None cleanly.
+        assert_eq!(
+            resolve_sandbox_config_root_with(None, &real_xdg, Some(&real_home)).unwrap(),
+            None
+        );
+
+        // Unconfigured sentinel sandbox: fails closed.
+        assert!(resolve_sandbox_config_root_with(
+            Some(Path::new("/nonexistent-sandbox")),
+            &real_xdg,
+            Some(&real_home),
+        )
+        .is_err());
+
+        // Real home or system directories cannot be used to bypass automation guards.
+        for unsafe_sb in [
+            real_home.as_path(),
+            real_xdg.as_path(),
+            Path::new("/home"),
+            Path::new("/"),
+        ] {
+            assert!(
+                resolve_sandbox_config_root_with(Some(unsafe_sb), &real_xdg, Some(&real_home)).is_err(),
+                "{} must be rejected",
+                unsafe_sb.display()
+            );
+        }
+
+        // Valid sandbox with unoverridden XDG_CONFIG_HOME scopes inside sandbox root, never real home.
+        let scoped = resolve_sandbox_config_root_with(Some(&tmp), &real_xdg, Some(&real_home))
+            .unwrap()
+            .unwrap();
+        let tmp_canon = fs::canonicalize(&tmp).unwrap();
+        assert_eq!(scoped, tmp_canon.join("config"));
+        assert!(scoped.starts_with(&tmp_canon));
+
+        // Valid sandbox with XDG_CONFIG_HOME already inside sandbox keeps it inside sandbox.
+        let sb_xdg = tmp.join("home/.config");
+        let inside = resolve_sandbox_config_root_with(Some(&tmp), &sb_xdg, Some(&real_home))
+            .unwrap()
+            .unwrap();
+        assert_eq!(inside, fs::canonicalize(&sb_xdg).unwrap());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

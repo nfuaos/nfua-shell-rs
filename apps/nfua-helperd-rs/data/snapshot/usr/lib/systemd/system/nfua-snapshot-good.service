@@ -1,0 +1,26 @@
+# NFUA OS boot guard: a start counts as good once the desktop is up. GRUB counts every start in the
+# EFI system partition (EFI/nfua/grubenv); two starts in a row that never got here make the next one
+# start the previous working snapshot (read-only trial) by itself.
+#
+# Never ordered before boot-complete.target: the distribution's grub2-common.service runs after
+# boot-complete.target and is wanted by multi-user.target, so a unit that waits for graphical.target
+# and also comes before boot-complete.target closes an ordering cycle (systemd then drops
+# grub2-common, grub-initrd-fallback or power-profiles-daemon on every start). nfua-boot-bless.service
+# waits for this unit instead.
+[Unit]
+Description=Mark this start of NFUA OS as good (snapshot boot menu)
+After=graphical.target
+# A slow desktop gets about three more minutes before the start counts as failed.
+StartLimitIntervalSec=600
+StartLimitBurst=7
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-snapshot boot-good
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=graphical.target

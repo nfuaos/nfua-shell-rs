@@ -18,6 +18,7 @@ use std::io::IoSlice;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ParseError;
 use x11rb::protocol::xproto::ConnectionExt;
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse;
 
@@ -28,6 +29,8 @@ pub const STATE_SHIFT: u16 = 1 << 0;
 pub const STATE_LOCK: u16 = 1 << 1;
 pub const STATE_CONTROL: u16 = 1 << 2;
 pub const STATE_MOD1: u16 = 1 << 3;
+/// NumLock modifier bit (`Mod2`).
+pub const STATE_MOD2: u16 = 1 << 4;
 pub const STATE_MOD5: u16 = 1 << 7;
 /// Default AltGr modifier mask (`Mod5`) when the modifier map can't be read.
 pub const DEFAULT_LEVEL3_MASK: u16 = STATE_MOD5;
@@ -45,6 +48,8 @@ pub struct KeyMods {
     pub caps: bool,
     pub ctrl: bool,
     pub alt: bool,
+    /// NumLock (`Mod2`) active.
+    pub numlock: bool,
     /// AltGr / `ISO_Level3_Shift` held.
     pub level3: bool,
     pub group: usize,
@@ -60,6 +65,7 @@ impl KeyMods {
             caps: state & STATE_LOCK != 0,
             ctrl: state & STATE_CONTROL != 0,
             alt: state & STATE_MOD1 != 0,
+            numlock: state & STATE_MOD2 != 0,
             level3: state & l3 != 0,
             group: active_group(state),
         }
@@ -101,8 +107,9 @@ pub fn char_to_keysym(c: char) -> u32 {
     }
 }
 
-/// Convert an X11 keysym (Latin-1, Unicode `0x0100_0000+`, legacy Ukrainian Cyrillic `0x06xx`)
-/// into a printable `char`. Function keys and control code points return `None`.
+/// Convert an X11 keysym (Latin-1, Unicode `0x0100_0000+`, printable NumPad `0xff80..=0xffbd`,
+/// legacy Ukrainian Cyrillic `0x06xx`) into a printable `char`. Function keys, keypad navigation
+/// keys, and control code points return `None`.
 pub fn keysym_to_char(ks: u32) -> Option<char> {
     if (0x0020..=0x007e).contains(&ks) || (0x00a0..=0x00ff).contains(&ks) {
         return char::from_u32(ks);
@@ -110,6 +117,19 @@ pub fn keysym_to_char(ks: u32) -> Option<char> {
     if (0x0100_0000..=0x0110_ffff).contains(&ks) {
         let ch = char::from_u32(ks - 0x0100_0000)?;
         return (!ch.is_control()).then_some(ch);
+    }
+    // Printable X11 keypad keysyms (keysymdef.h).
+    match ks {
+        0xff80 => return Some(' '), // XK_KP_Space
+        0xffaa => return Some('*'), // XK_KP_Multiply
+        0xffab => return Some('+'), // XK_KP_Add
+        0xffac => return Some(','), // XK_KP_Separator
+        0xffad => return Some('-'), // XK_KP_Subtract
+        0xffae => return Some('.'), // XK_KP_Decimal
+        0xffaf => return Some('/'), // XK_KP_Divide
+        0xffb0..=0xffb9 => return char::from_u32(('0' as u32) + (ks - 0xffb0)), // XK_KP_0..=XK_KP_9
+        0xffbd => return Some('='), // XK_KP_Equal
+        _ => {}
     }
     // Legacy X11 Cyrillic keysyms (keysymdef.h): the letters of the Ukrainian alphabet only.
     match ks {
@@ -150,7 +170,10 @@ pub struct CoreKeymap {
 
 impl CoreKeymap {
     /// Read the core keyboard mapping (all groups) from the server.
+    /// Automatically enables XKB text input on `conn` so group bits (bits 13-14)
+    /// are populated in core key events for every app using [`CoreKeymap`].
     pub fn from_connection(conn: &RustConnection) -> Self {
+        let _ = enable_xkb_text_input(conn);
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         let count = max_kc.saturating_sub(min_kc).saturating_add(1);
@@ -212,6 +235,18 @@ impl CoreKeymap {
             Some(o) => [at(o), at(o + 1), 0, 0],
             None => [at(goff), at(goff + 1), 0, 0],
         };
+        // X11 KEYPAD rule: keypad keys (0xff80..=0xffbd) with a second keypad/printable level
+        // (e.g. KP_End / KP_1, KP_Delete / KP_Decimal) select level 2 when `numlock != shift`,
+        // and level 1 otherwise. Single-level keypad operators (KP_Add, KP_Subtract, etc.)
+        // return level 1 directly.
+        if (0xff80..=0xffbd).contains(&levels[0]) {
+            if levels[1] != 0
+                && ((0xff80..=0xffbd).contains(&levels[1]) || keysym_to_char(levels[1]).is_some())
+            {
+                return if mods.numlock != mods.shift { levels[1] } else { levels[0] };
+            }
+            return levels[0];
+        }
         pick_level_keysym(levels, mods.shift, mods.caps, false)
     }
 
@@ -280,10 +315,10 @@ const XKB_MAP_NOTIFY_MASK: u16 = 1 << 1;
 /// `MapNotify` (an XKB-aware client no longer gets core `MappingNotify`). Returns the XKB first
 /// event code for [`is_xkb_keymap_change`], or `None` without XKEYBOARD.
 pub fn enable_xkb_text_input(conn: &RustConnection) -> Option<u8> {
-    let ext = conn.query_extension(b"XKEYBOARD").ok()?.reply().ok()?;
-    if !ext.present {
-        return None;
-    }
+    // Through x11rb's extension cache, not a bare QueryExtension: once XKEYBOARD is cached,
+    // its events parse as typed `Event::Xkb*` on this connection instead of being attributed
+    // to whichever cached extension has the nearest lower event base.
+    let ext = conn.extension_information("XKEYBOARD").ok()??;
     let op = ext.major_opcode;
     // UseExtension: minor 0, length 2 words, wantedMajor 1, wantedMinor 0.
     let use_ext: [u8; 8] = [op, 0, 2, 0, 1, 0, 0, 0];
@@ -309,6 +344,20 @@ pub fn enable_xkb_text_input(conn: &RustConnection) -> Option<u8> {
 /// keymap must be re-read with [`CoreKeymap::from_connection`].
 pub fn is_xkb_keymap_change(raw: &[u8], xkb_first_event: u8) -> bool {
     raw.len() >= 2 && raw[0] & 0x7f == xkb_first_event && raw[1] <= 1
+}
+
+/// True when `ev` means the keymap changed and must be re-read: an XKB `NewKeyboardNotify` or
+/// `MapNotify`, typed or raw. x11rb only parses XKB events into typed variants when this
+/// connection has XKEYBOARD in its extension cache (any typed XKB request or
+/// `extension_information("XKEYBOARD")`); otherwise they arrive as `Event::Unknown`. Matching
+/// both keeps the arm alive whichever way the connection was set up. `xkb_first_event` is the
+/// value [`enable_xkb_text_input`] returned.
+pub fn is_keymap_change_event(ev: &Event, xkb_first_event: Option<u8>) -> bool {
+    match ev {
+        Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => true,
+        Event::Unknown(raw) => xkb_first_event.is_some_and(|code| is_xkb_keymap_change(raw, code)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -433,5 +482,100 @@ mod tests {
         assert!(!is_xkb_keymap_change(&[85, 2, 0, 0], 85));
         assert!(!is_xkb_keymap_change(&[86, 1], 85));
         assert!(!is_xkb_keymap_change(&[85], 85));
+    }
+
+    #[test]
+    fn test_keymap_change_event_typed_and_raw() {
+        use x11rb::protocol::xkb::{MapNotifyEvent, NewKeyboardNotifyEvent, StateNotifyEvent};
+        // Typed form (XKEYBOARD cached on the connection), with or without a raw event code.
+        assert!(is_keymap_change_event(&Event::XkbMapNotify(MapNotifyEvent::default()), Some(85)));
+        assert!(is_keymap_change_event(&Event::XkbMapNotify(MapNotifyEvent::default()), None));
+        assert!(is_keymap_change_event(
+            &Event::XkbNewKeyboardNotify(NewKeyboardNotifyEvent::default()),
+            Some(85)
+        ));
+        assert!(!is_keymap_change_event(&Event::XkbStateNotify(StateNotifyEvent::default()), Some(85)));
+        // Raw form (XKEYBOARD not cached).
+        assert!(is_keymap_change_event(&Event::Unknown(vec![85, 1, 0, 0]), Some(85)));
+        assert!(is_keymap_change_event(&Event::Unknown(vec![85 | 0x80, 0, 0, 0]), Some(85)));
+        assert!(!is_keymap_change_event(&Event::Unknown(vec![85, 2, 0, 0]), Some(85)));
+        assert!(!is_keymap_change_event(&Event::Unknown(vec![85, 1, 0, 0]), None));
+        assert!(!is_keymap_change_event(&Event::Unknown(vec![86, 1, 0, 0]), Some(85)));
+    }
+
+    #[test]
+    fn test_numpad_digits_decimal_navigation_and_operators() {
+        // Keycodes 80..97: KP_0..KP_9, KP_Decimal, and single-level keypad operators.
+        // 2 columns per keycode: [level1 (nav/op), level2 (digit/decimal or 0)].
+        let km = CoreKeymap::from_parts(
+            80,
+            2,
+            vec![
+                0xff9e, 0xffb0, // 80: KP_Insert / KP_0
+                0xff9c, 0xffb1, // 81: KP_End    / KP_1
+                0xff99, 0xffb2, // 82: KP_Down   / KP_2
+                0xff9b, 0xffb3, // 83: KP_Next   / KP_3
+                0xff96, 0xffb4, // 84: KP_Left   / KP_4
+                0xff9d, 0xffb5, // 85: KP_Begin  / KP_5
+                0xff98, 0xffb6, // 86: KP_Right  / KP_6
+                0xff95, 0xffb7, // 87: KP_Home   / KP_7
+                0xff97, 0xffb8, // 88: KP_Up     / KP_8
+                0xff9a, 0xffb9, // 89: KP_Prior  / KP_9
+                0xff9f, 0xffae, // 90: KP_Delete / KP_Decimal
+                0xffab, 0,      // 91: KP_Add
+                0xffad, 0,      // 92: KP_Subtract
+                0xffaa, 0xffaa, // 93: KP_Multiply
+                0xffaf, 0,      // 94: KP_Divide
+                0xffbd, 0,      // 95: KP_Equal
+                0xffac, 0,      // 96: KP_Separator
+                0xff80, 0,      // 97: KP_Space
+            ],
+        );
+
+        let m = KeyMods::from_state(STATE_MOD2, 0);
+        assert!(m.numlock && !m.shift);
+
+        // NumLock ON (no Shift): types '0'..'9' and '.'
+        for d in 0u8..=9 {
+            let expected = (b'0' + d) as char;
+            assert_eq!(km.text_char(80 + d, STATE_MOD2), Some(expected));
+            // Also works in Ukrainian group (G1) when group 2 column is absent
+            assert_eq!(km.text_char(80 + d, G1 | STATE_MOD2), Some(expected));
+        }
+        assert_eq!(km.text_char(90, STATE_MOD2), Some('.'));
+
+        // NumLock OFF + Shift: also types '0'..'9' and '.'
+        for d in 0u8..=9 {
+            let expected = (b'0' + d) as char;
+            assert_eq!(km.text_char(80 + d, STATE_SHIFT), Some(expected));
+        }
+        assert_eq!(km.text_char(90, STATE_SHIFT), Some('.'));
+
+        // NumLock ON + Shift: reverts to navigation keysym (e.g. KP_End, KP_Delete)
+        assert_eq!(km.lookup(81, STATE_MOD2 | STATE_SHIFT), 0xff9c); // XK_KP_End
+        assert_eq!(km.text_char(81, STATE_MOD2 | STATE_SHIFT), None);
+        assert_eq!(km.lookup(90, STATE_MOD2 | STATE_SHIFT), 0xff9f); // XK_KP_Delete
+        assert_eq!(km.text_char(90, STATE_MOD2 | STATE_SHIFT), None);
+
+        // NumLock OFF (no Shift): navigation keysyms
+        assert_eq!(km.lookup(81, 0), 0xff9c);
+        assert_eq!(km.text_char(81, 0), None);
+        assert_eq!(km.lookup(90, 0), 0xff9f);
+        assert_eq!(km.text_char(90, 0), None);
+
+        // Keypad operators type properly regardless of NumLock or Shift
+        for (kc, ch) in [
+            (91, '+'), (92, '-'), (93, '*'), (94, '/'), (95, '='), (96, ','), (97, ' '),
+        ] {
+            assert_eq!(km.text_char(kc, 0), Some(ch));
+            assert_eq!(km.text_char(kc, STATE_MOD2), Some(ch));
+            assert_eq!(km.text_char(kc, STATE_SHIFT), Some(ch));
+            assert_eq!(km.text_char(kc, STATE_MOD2 | STATE_SHIFT), Some(ch));
+        }
+
+        // Non-printable keypad keys return None from keysym_to_char
+        for ks in [0xff8d, 0xff95, 0xff96, 0xff97, 0xff98, 0xff9c, 0xff9e, 0xff9f] {
+            assert_eq!(keysym_to_char(ks), None, "{ks:#x}");
+        }
     }
 }

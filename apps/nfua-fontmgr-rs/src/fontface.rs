@@ -71,17 +71,19 @@ impl FtLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let init_ft: unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int =
-                sym!(c"FT_Init_FreeType");
+            let init_ft = sym!(
+                c"FT_Init_FreeType",
+                unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int
+            );
             let mut library: *mut libc::c_void = std::ptr::null_mut();
             if init_ft(&mut library) != 0 || library.is_null() {
                 libc::dlclose(h);
@@ -90,13 +92,39 @@ impl FtLib {
             Some(Self {
                 handle: h,
                 library,
-                new_face: sym!(c"FT_New_Face"),
-                done_face: sym!(c"FT_Done_Face"),
-                done_ft: sym!(c"FT_Done_FreeType"),
-                set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
-                get_char_index: sym!(c"FT_Get_Char_Index"),
-                load_glyph: sym!(c"FT_Load_Glyph"),
-                render_glyph: sym!(c"FT_Render_Glyph"),
+                new_face: sym!(
+                    c"FT_New_Face",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const libc::c_char,
+                        libc::c_long,
+                        *mut *mut libc::c_void,
+                    ) -> libc::c_int
+                ),
+                done_face: sym!(
+                    c"FT_Done_Face",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+                ),
+                done_ft: sym!(
+                    c"FT_Done_FreeType",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+                ),
+                set_pixel_sizes: sym!(
+                    c"FT_Set_Pixel_Sizes",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int
+                ),
+                get_char_index: sym!(
+                    c"FT_Get_Char_Index",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32
+                ),
+                load_glyph: sym!(
+                    c"FT_Load_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int
+                ),
+                render_glyph: sym!(
+                    c"FT_Render_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int
+                ),
             })
         }
     }
@@ -361,17 +389,25 @@ impl FaceRenderer {
                 names.push(label);
             }
         }
-        if names.is_empty() {
-            if self.supports_char(ptr, '\u{2190}')
+        if names.is_empty()
+            && (self.supports_char(ptr, '\u{2190}')
                 || self.supports_char(ptr, '\u{f021}')
-                || self.supports_char(ptr, '\u{e000}')
-            {
-                names.push("Symbol");
-            }
+                || self.supports_char(ptr, '\u{e000}'))
+        {
+            names.push("Symbol");
         }
         let joined = names.join("; ");
         self.script_cache.insert(ck, joined.clone());
         joined
+    }
+
+    pub fn supports_all(&mut self, file: &str, index: i32, text: &str) -> bool {
+        let Some(ptr) = self.get_face(file, index) else {
+            return false;
+        };
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| self.supports_char(ptr, c))
     }
 
     /// Measure physical pixel width of `text` rendered with this font face at `phys_px`.
@@ -582,10 +618,15 @@ mod tests {
                 255,
             );
             assert!(adv > 10);
-            let dark_px = buf.chunks_exact(4).filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0).count();
+            let dark_px = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+                .count();
             assert!(dark_px > 20, "expected rasterized ink pixels, got {dark_px}");
             // HardPixel mode on white background with black ink: every pixel must be strictly 0 or 255
-            for px in buf.chunks_exact(4) {
+            for px in buf.as_chunks::<4>().0 {
                 assert!(
                     (px[0] == 0 && px[1] == 0 && px[2] == 0)
                         || (px[0] == 255 && px[1] == 255 && px[2] == 255),

@@ -2,6 +2,7 @@
 
 use crate::durations;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -16,6 +17,7 @@ pub const VERSION: &str = "0.1.0";
 pub const MAX_PRESETS: usize = 12;
 pub const RING_KEEP: f64 = 15.0 * 60.0;
 pub const DEFAULT_PRESETS: &[u64] = &[60, 180, 300, 600, 1500];
+pub type LapRow = (usize, f64, f64);
 
 pub fn wall_now() -> f64 {
     SystemTime::now()
@@ -291,6 +293,10 @@ impl FocusPhase {
         }
     }
 
+    pub fn localized_name(self) -> &'static str {
+        i18n::tr(self.display_name())
+    }
+
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "idle" => Some(Self::Idle),
@@ -437,9 +443,37 @@ pub fn fmt_hhmm_12h(hhmm: &str) -> String {
     format!("{h24:02}:{m:02}")
 }
 
-/// Format local date + time for alarm "Next" column (`"12/02/2026 18:19"`).
+/// Ukrainian month names in the genitive, the form used after a day number ("10 грудня").
+/// The nominative ("Грудень 2026") is only for month and year headers.
+pub const UK_MONTHS_GENITIVE: [&str; 12] = [
+    "січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня",
+    "листопада", "грудня",
+];
+
+/// `10 грудня`: day, then the month in the genitive.
+pub fn uk_day_month(month: i32, day: i32) -> String {
+    let m = UK_MONTHS_GENITIVE[(month.clamp(1, 12) - 1) as usize];
+    format!("{day} {m}")
+}
+
+/// Local date and time for the alarm "Next" column, in the active language.
 pub fn fmt_datetime_local(ts: f64) -> String {
+    fmt_datetime_local_in(i18n::current_locale(), ts, wall_now())
+}
+
+/// [`fmt_datetime_local`] for `lang`, `now` deciding whether the year is shown: English
+/// `12/10/2026 18:19`; Ukrainian `10 грудня, 18:19` (`10 грудня 2027 р., 18:19` in another year).
+pub fn fmt_datetime_local_in(lang: &str, ts: f64, now: f64) -> String {
     let tm = local_tm(ts);
+    if i18n::resolve_locale(lang).code == "uk" {
+        let date = uk_day_month(tm.tm_mon + 1, tm.tm_mday);
+        let year = tm.tm_year + 1900;
+        return if year == local_tm(now).tm_year + 1900 {
+            format!("{date}, {:02}:{:02}", tm.tm_hour, tm.tm_min)
+        } else {
+            format!("{date} {year} р., {:02}:{:02}", tm.tm_hour, tm.tm_min)
+        };
+    }
     format!(
         "{:02}/{:02}/{:04} {:02}:{:02}",
         tm.tm_mon + 1,
@@ -482,7 +516,7 @@ pub fn parse_days_str(text: &str) -> Result<Vec<u8>, String> {
         if part.is_empty() {
             continue;
         }
-        let pref = if part.len() >= 3 { &part[..3] } else { part };
+        let pref = part.get(..3).unwrap_or(part);
         if let Some(pos) = NAMES.iter().position(|&n| n == pref) {
             set.insert(pos as u8);
         } else if let Ok(num) = part.parse::<u8>() {
@@ -502,14 +536,15 @@ pub fn parse_days_str(text: &str) -> Result<Vec<u8>, String> {
 
 pub fn days_label(days: &[u8]) -> String {
     match days {
-        [] => "Once".into(),
-        [0, 1, 2, 3, 4, 5, 6] => "Every day".into(),
-        [0, 1, 2, 3, 4] => "Weekdays".into(),
-        [5, 6] => "Weekends".into(),
+        [] => i18n::tr("Once").to_owned(),
+        [0, 1, 2, 3, 4, 5, 6] => i18n::tr("Every day").to_owned(),
+        [0, 1, 2, 3, 4] => i18n::tr("Weekdays").to_owned(),
+        [5, 6] => i18n::tr("Weekends").to_owned(),
         _ => {
             const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
             days.iter()
                 .filter_map(|&d| NAMES.get(d as usize).copied())
+                .map(|n| i18n::tr(n).to_owned())
                 .collect::<Vec<_>>()
                 .join(", ")
         }
@@ -587,14 +622,14 @@ impl Engine {
         let map = config::read(&p);
         if !map.is_empty() {
             let mut eng = Self::default();
-            eng.from_map(&map);
+            eng.load_map(&map);
             return eng;
         }
         let lg = PathBuf::from(format!("{}.lastgood", p.display()));
         let map2 = config::read(&lg);
         let mut eng = Self::default();
         if !map2.is_empty() {
-            eng.from_map(&map2);
+            eng.load_map(&map2);
         }
         eng
     }
@@ -613,7 +648,10 @@ impl Engine {
     }
 
     pub fn publish(&self, logo: bool, now: f64) {
-        let p = Self::publish_path();
+        self.publish_to(&Self::publish_path(), logo, now);
+    }
+
+    pub fn publish_to(&self, p: &std::path::Path, logo: bool, now: f64) {
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -659,7 +697,7 @@ impl Engine {
                 "base": self.stopwatch.base,
             }),
         );
-        let _ = config::atomic_write_json(&p, &out);
+        let _ = config::atomic_write_json(p, &out);
     }
 
     fn has_state(&self) -> bool {
@@ -742,7 +780,7 @@ impl Engine {
         m
     }
 
-    pub fn from_map(&mut self, d: &Map<String, Value>) {
+    pub fn load_map(&mut self, d: &Map<String, Value>) {
         self.next_id = d
             .get("next_id")
             .and_then(Value::as_u64)
@@ -1229,7 +1267,7 @@ impl Engine {
     }
 
     /// Returns `(vec of (lap_num, lap_split, lap_total), best_lap_num, worst_lap_num)`.
-    pub fn sw_laps(&self) -> (Vec<(usize, f64, f64)>, Option<usize>, Option<usize>) {
+    pub fn sw_laps(&self) -> (Vec<LapRow>, Option<usize>, Option<usize>) {
         let mut out = Vec::with_capacity(self.stopwatch.laps.len());
         let mut prev = 0.0;
         for (i, &tot) in self.stopwatch.laps.iter().enumerate() {
@@ -1401,7 +1439,7 @@ impl Engine {
                 self.focus.today_count += 1;
             }
             let rbl = settings.rounds_before_long.max(1) as u32;
-            if self.focus.round % rbl == 0 {
+            if self.focus.round.is_multiple_of(rbl) {
                 FocusPhase::Long
             } else {
                 FocusPhase::Short
@@ -1957,6 +1995,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ukrainian_dates_use_the_genitive_after_the_day() {
+        assert_eq!(uk_day_month(12, 10), "10 грудня");
+        assert_eq!(uk_day_month(1, 1), "1 січня");
+        assert_eq!(uk_day_month(11, 30), "30 листопада");
+        for m in UK_MONTHS_GENITIVE {
+            assert!(m.chars().all(char::is_lowercase), "{m}");
+            assert!(!m.ends_with('ь'), "{m} is the nominative");
+        }
+    }
+
+    /// Local wall time to a timestamp.
+    fn local_ts(y: i32, mo: i32, d: i32, h: i32, mi: i32) -> f64 {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_isdst) = (y - 1900, mo - 1, d, h, mi, -1);
+        unsafe { libc::mktime(&mut tm) as f64 }
+    }
+
+    #[test]
+    fn the_next_alarm_reads_as_a_ukrainian_date() {
+        let ts = local_ts(2026, 12, 10, 18, 19);
+        let now = local_ts(2026, 12, 1, 9, 0);
+        assert_eq!(fmt_datetime_local_in("uk", ts, now), "10 грудня, 18:19");
+        let next_year = local_ts(2027, 1, 2, 7, 5);
+        assert_eq!(fmt_datetime_local_in("uk", next_year, now), "2 січня 2027 р., 07:05");
+        assert_eq!(fmt_datetime_local_in("en", ts, now), "12/10/2026 18:19");
+    }
+
+    #[test]
     fn test_timer_lifecycle_and_due() {
         let settings = Settings::default();
         let mut eng = Engine::default();
@@ -2021,9 +2087,62 @@ mod tests {
         assert!(!off.on && off.next.is_none());
         let saved = eng.to_map();
         let mut eng2 = Engine::default();
-        eng2.from_map(&saved);
+        eng2.load_map(&saved);
         assert_eq!(eng2.alarms.len(), 1);
         assert_eq!(eng2.alarms[0].label, "Wake up");
         assert!(!eng2.alarms[0].on);
+    }
+
+    #[test]
+    fn test_publish_writes_start_logo_contract_for_timer_focus_and_ringing() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-clock-publish-contract-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let pub_path = dir.join("state.json");
+
+        let settings = Settings::default();
+        let mut eng = Engine::default();
+        let t0 = 1_800_000_000.0;
+        let timer = eng.add_timer(60, Some("Tea"), true, t0);
+        eng.publish_to(&pub_path, settings.logo_progress, t0 + 30.0);
+
+        let raw = fs::read_to_string(&pub_path).expect("published state.json");
+        let v: Value = serde_json::from_str(&raw).expect("valid published json");
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["app"], "nfua-clock");
+        assert_eq!(v["show_on_logo"], true);
+        assert_eq!(v["active"]["kind"], "timer");
+        assert_eq!(v["active"]["label"], "Tea");
+        assert_eq!(v["active"]["total"], 60.0);
+        assert_eq!(v["active"]["ends_at"], t0 + 60.0);
+        assert_eq!(v["active"]["paused"], false);
+        assert!(v["active"]["left"].is_null());
+
+        eng.timer_pause(&timer.id, t0 + 30.0).unwrap();
+        eng.publish_to(&pub_path, false, t0 + 30.0);
+        let v_paused: Value = serde_json::from_str(&fs::read_to_string(&pub_path).unwrap()).unwrap();
+        assert_eq!(v_paused["show_on_logo"], false);
+        assert_eq!(v_paused["active"]["paused"], true);
+        assert_eq!(v_paused["active"]["left"], 30.0);
+
+        eng.timer_resume(&timer.id, t0 + 31.0).unwrap();
+        let _ = eng.due(t0 + 65.0, None, &settings);
+        eng.publish_to(&pub_path, true, t0 + 65.0);
+        let v_ring: Value = serde_json::from_str(&fs::read_to_string(&pub_path).unwrap()).unwrap();
+        assert!(v_ring["active"].is_null());
+        assert_eq!(v_ring["ringing"].as_array().unwrap().len(), 1);
+        assert_eq!(v_ring["ringing"][0]["label"], "Tea");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_days_str_ukrainian_utf8_never_panics() {
+        // Multi-byte Cyrillic tokens ("пн" = 4 bytes) used to panic on &part[..3].
+        assert!(parse_days_str("пн,вт").is_err());
+        assert!(parse_days_str("понеділок,середа").is_err());
+        assert_eq!(parse_days_str("mon,wed,fri").unwrap(), vec![0, 2, 4]);
     }
 }

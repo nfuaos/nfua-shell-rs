@@ -26,8 +26,9 @@ pub fn current_env() -> EnvMap {
     env::vars().collect()
 }
 
-/// Marker prefixes and session label loaded from `$NFUA_AUTOMATION_FILE` or
-/// `/usr/share/nfua/automation.txt`, falling back to built-in NFUA defaults.
+/// Extra marker prefixes and session label loaded from `$NFUA_AUTOMATION_FILE` or
+/// `/usr/share/nfua/automation.txt`. The built-in agent-session prefixes are always matched by
+/// hash (see `agent_gate`), with or without a list.
 pub fn automation_data() -> (Vec<String>, String) {
     let mut candidates = Vec::new();
     if let Ok(p) = env::var("NFUA_AUTOMATION_FILE") {
@@ -67,14 +68,15 @@ pub fn automation_data() -> (Vec<String>, String) {
             }
         }
     }
-    (
-        vec![
-            "CLAUDE".to_string(),
-            "ANTIGRAVITY_".to_string(),
-            "AGY_".to_string(),
-        ],
-        "automation session".to_string(),
-    )
+    (Vec::new(), "automation session".to_string())
+}
+
+/// A marker variable: built-in hashed agent-session prefix (by name), a neutral marker set to
+/// anything but empty / `0`, or an extra plain prefix from the list.
+fn is_marker(key: &[u8], value: &[u8], prefs: &[String]) -> bool {
+    nfua_common_rs::agent_gate::is_agent_env_key(key)
+        || nfua_common_rs::agent_gate::is_agent_env_pair(key, value)
+        || prefs.iter().any(|p| key.starts_with(p.as_bytes()))
 }
 
 pub fn prefixes() -> Vec<String> {
@@ -89,9 +91,9 @@ pub fn label() -> String {
 pub fn keys(env_map: &EnvMap) -> Vec<String> {
     let prefs = prefixes();
     let mut out: Vec<String> = env_map
-        .keys()
-        .filter(|k| prefs.iter().any(|p| k.starts_with(p.as_str())))
-        .cloned()
+        .iter()
+        .filter(|(k, v)| is_marker(k.as_bytes(), v.as_bytes(), &prefs))
+        .map(|(k, _)| k.clone())
         .collect();
     out.sort();
     out
@@ -113,9 +115,9 @@ pub fn env_keys(data: &[u8]) -> Vec<String> {
             Some(pos) => &entry[..pos],
             None => entry,
         };
-        let key = String::from_utf8_lossy(key_bytes);
-        if prefs.iter().any(|p| key.starts_with(p.as_str())) {
-            out.push(key.into_owned());
+        let value = entry.get(key_bytes.len() + 1..).unwrap_or(b"");
+        if is_marker(key_bytes, value, &prefs) {
+            out.push(String::from_utf8_lossy(key_bytes).into_owned());
         }
     }
     out
@@ -127,7 +129,9 @@ fn bytes_marked(data: &[u8]) -> bool {
         if entry.is_empty() {
             return false;
         }
-        prefs.iter().any(|p| entry.starts_with(p.as_bytes()))
+        let key = entry.split(|&b| b == b'=').next().unwrap_or(entry);
+        let value = entry.get(key.len() + 1..).unwrap_or(b"");
+        is_marker(key, value, &prefs)
     })
 }
 

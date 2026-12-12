@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="knobRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+  </defs>
+  <rect x="5.0" y="10.2" width="54.0" height="7.6" rx="3.8" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+  <rect x="5.0" y="28.2" width="54.0" height="7.6" rx="3.8" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+  <rect x="5.0" y="46.2" width="54.0" height="7.6" rx="3.8" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+  <rect x="5.8" y="11.0" width="38.2" height="6.0" rx="3.0" fill="#38bdf8"/>
+  <rect x="5.8" y="29.0" width="15.2" height="6.0" rx="3.0" fill="#0284c7"/>
+  <rect x="5.8" y="47.0" width="32.2" height="6.0" rx="3.0" fill="#facc15"/>
+  <circle cx="44.0" cy="14.0" r="7.5" fill="url(#knobRim)" stroke="#0f172a" stroke-width="1.8"/>
+  <circle cx="44.0" cy="14.0" r="3.9" fill="#38bdf8"/>
+  <circle cx="21.0" cy="32.0" r="7.5" fill="url(#knobRim)" stroke="#0f172a" stroke-width="1.8"/>
+  <circle cx="21.0" cy="32.0" r="3.9" fill="#0284c7"/>
+  <circle cx="38.0" cy="50.0" r="7.5" fill="url(#knobRim)" stroke="#0f172a" stroke-width="1.8"/>
+  <circle cx="38.0" cy="50.0" r="3.9" fill="#eab308"/>
+</svg>

@@ -22,7 +22,7 @@
 //!   hover peek strip -> show desktop; drop `.desktop` -> pin) + `.desktop` `Exec=` app launching.
 
 mod arrange;
-mod audio_route;
+mod audio_link;
 mod autohide;
 mod battery;
 // One Bluetooth A2DP stereo-lock WirePlumber helper for both the flyout and the Sound app.
@@ -39,14 +39,23 @@ mod edge;
 mod glyphs;
 mod hwkeys;
 mod jump;
+mod lang_overlay;
 mod logo_patterns;
 mod palette;
 mod popup;
 // One set of app keys and one file format for the flyout and the Sound app.
+// Shared with the Sound app: microphone noise filters.
+#[allow(dead_code)]
+#[path = "../../nfua-sound-rs/src/micfx.rs"]
+mod micfx;
+// Shared with the Sound app; the taskbar uses the native half (its pactl half stays unused).
+#[allow(dead_code)]
 #[path = "../../nfua-sound-rs/src/routing.rs"]
 mod routing;
+mod shutdown_dialog;
 mod sni;
 mod solar;
+mod super_keys;
 mod sysinfo;
 mod task_drag;
 mod wall;
@@ -56,7 +65,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufWriter};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -67,6 +76,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::config as common_cfg;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -74,7 +84,8 @@ use nfua_common_rs::lockwatch::{self, LockCheckOptions};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::session::{self, Leave};
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE,
+    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE,
+    XK_SUPER_L, XK_SUPER_R, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeCache, ThemeMode, UiStyle};
@@ -95,17 +106,17 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use crate::arrange::{compute_arrange_rects, ArrangeKind, ArrangeSnapshot, SavedWindowGeom};
 use crate::autohide::AutoHideState;
 use crate::battery::{
-    draw_battery_glyph, format_tooltip_with_devices, merge_device_batteries,
-    read_backlight_percent, read_battery, read_bluez_device_batteries, read_device_batteries,
-    BatteryInfo, ChargeState, DeviceBattery,
+    draw_battery_glyph, format_tooltip_with_devices, has_bluetooth_adapter, merge_device_batteries,
+    read_backlight_percent, read_bluez_device_batteries, read_power_supply_snapshot, BatteryInfo,
+    ChargeState, DeviceBattery,
 };
 use crate::calendar::{show_calendars_dialog, CalendarStore};
 use crate::config::{
     compute_bar_rect_on_monitor, compute_layout_with_drives, config_path, flatten_for_hooks,
     gamemode_state_path, geometry_path, is_dryrun, key_table, nearest_edge, presets_state_path,
-    socket_path, startmenu_state_path, switched_clock_items, taskview_state_path,
-    write_nested_config, BarAlign, BarEdge, BarLayout, BarSize, BarStyle, SearchMode,
-    TaskbarConfig, APP,
+    read_nested, remote_active_state_path, socket_path, startmenu_state_path, switched_clock_items,
+    taskview_state_path, write_nested_config, BarAlign, BarEdge, BarLayout, BarSize, BarStyle,
+    SearchMode, TaskbarConfig, APP,
 };
 use crate::dbus_hooks::{HooksRequest, TaskbarDbusBridge};
 use crate::desktop_launch::{
@@ -116,25 +127,36 @@ use crate::drives::{scan as scan_removable_drives, RemovableDrive};
 use crate::edge::{compute_struts, query_primary_monitor, HardEdgeGuard};
 use crate::glyphs::{
     blit_straight_rgba_alpha, draw_ac_bubble_glyph, draw_chevron_glyph, draw_grip_dots,
-    draw_magnifier_glyph, draw_network_glyph, draw_rounded_tile, draw_speaker_glyph,
-    draw_start_logo_with_rule, draw_taskview_glyph, draw_text_centered_hv, draw_text_centered_v,
-    draw_usb_eject_icon, draw_wall_dot, glyph_height, scale_rgba, IconRgba, Rgb,
+    draw_magnifier_glyph, draw_network_glyph, draw_remote_active_start_button, draw_rounded_tile,
+    draw_speaker_glyph, draw_start_logo_with_options, draw_taskview_glyph, draw_text_centered_hv,
+    draw_text_centered_v, draw_usb_eject_icon, draw_wall_dot, fit_icon_content, glyph_height,
+    scale_rgba, tray_icon_px, IconRgba, Rgb,
+};
+#[cfg(test)]
+use crate::glyphs::{
+    draw_start_logo_with_rule, REMOTE_ACTIVE_CENTER_RGB, REMOTE_ACTIVE_OUTER_HOVER_RGB,
+    REMOTE_ACTIVE_OUTER_RGB,
 };
 use crate::hwkeys::{classify_hardware_keysym, keysym_for_keycode, replay_keycode_async, HardwareKeyAction};
 use crate::jump::{
     load_desktop_jump_info, recent_files_for_app, DesktopAction, RecentFile,
 };
+use crate::lang_overlay::{LangOverlayAction, LangOverlayPopup};
 use crate::logo_patterns::{
-    cli_logo_render, listing_json, logo_patterns_path, program_of, read_patterns_file,
-    resolve_pattern, winning_rule, GlowColor, LogoPatternsFile,
+    check_pattern, cli_logo_render, listing_json, logo_patterns_path, program_of,
+    read_patterns_file, resolve_pattern, winning_rule, GlowColor, LogoAnim, LogoGlow, LogoPattern,
+    LogoPatternsFile, SquareSpec,
 };
+use nfua_common_rs::modern_ui::ModernTokens;
 use crate::palette::{
-    blend_over, parse_hex_color, rgb_to_hex, ResolvedPalette, DEFAULT_ACCENT,
+    blend_over, parse_hex_color, resolve_shell_modern_tokens, rgb_to_hex, ResolvedPalette,
+    DEFAULT_ACCENT,
 };
 use crate::popup::{
     today_ymd, BatteryFlyoutHit, BatteryFlyoutPopup, ClockFlyoutHit, ClockFlyoutPopup,
     DrivesFlyoutHit, DrivesFlyoutPopup, PreviewHit, TooltipPopup, TrayDragGhost,
-    TrayOverflowPopup, VolumeFlyoutHit, VolumeFlyoutPopup, WindowPreviewPopup,
+    MixerAction, NoiseFilterState, TrayOverflowPopup, VolumeFlyoutHit, VolumeFlyoutPopup,
+    WindowPreviewPopup,
 };
 use crate::sni::{
     fetch_dbus_menu, try_sni_activate, ActivateResult, DbusMenuItem, SniCommand, SniItem,
@@ -172,6 +194,30 @@ fn install_signals() {
     }
 }
 
+fn is_test_display_mode() -> bool {
+    paths::in_test()
+        || ipc::display_id(None)
+            .parse::<u32>()
+            .is_ok_and(|n| n >= 100)
+}
+
+fn create_exclusive_png_file(path: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("shot path must end with .png".into());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("create png: {e}"))
+}
+
 // ---------------------------------------------------------------------------
 // X11 Atoms
 // ---------------------------------------------------------------------------
@@ -182,6 +228,7 @@ struct Atoms {
     wm_window_type_desktop: Atom,
     wm_window_type_splash: Atom,
     wm_window_type_menu: Atom,
+    wm_window_type_popup_menu: Atom,
     wm_window_type_toolbar: Atom,
     wm_state: Atom,
     wm_state_sticky: Atom,
@@ -211,6 +258,8 @@ struct Atoms {
     utf8_string: Atom,
     wm_pid: Atom,
     wm_icon: Atom,
+    kde_desktop_file: Atom,
+    gtk_application_id: Atom,
     xkb_rules_names: Atom,
     xdnd: XdndAtoms,
 }
@@ -230,6 +279,7 @@ impl Atoms {
             wm_window_type_desktop: get("_NET_WM_WINDOW_TYPE_DESKTOP")?,
             wm_window_type_splash: get("_NET_WM_WINDOW_TYPE_SPLASH")?,
             wm_window_type_menu: get("_NET_WM_WINDOW_TYPE_MENU")?,
+            wm_window_type_popup_menu: get("_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
             wm_window_type_toolbar: get("_NET_WM_WINDOW_TYPE_TOOLBAR")?,
             wm_state: get("_NET_WM_STATE")?,
             wm_state_sticky: get("_NET_WM_STATE_STICKY")?,
@@ -259,6 +309,8 @@ impl Atoms {
             utf8_string: get("UTF8_STRING")?,
             wm_pid: get("_NET_WM_PID")?,
             wm_icon: get("_NET_WM_ICON")?,
+            kde_desktop_file: get("_KDE_NET_WM_DESKTOP_FILE")?,
+            gtk_application_id: get("_GTK_APPLICATION_ID")?,
             xkb_rules_names: get("_XKB_RULES_NAMES")?,
             xdnd: XdndAtoms::intern(conn)?,
         })
@@ -377,6 +429,24 @@ fn load_app_icon(loader: &mut IconLoader, id: &str, target_px: u32) -> Option<Ic
         })
 }
 
+/// Desktop ids a window names itself by (`_KDE_NET_WM_DESKTOP_FILE`, `_GTK_APPLICATION_ID`), best
+/// first, without empties, duplicates or the `WM_CLASS` id already tried. Toolkits that leave
+/// `_NET_WM_ICON` empty still publish these, and they name the `.desktop` file (and its `Icon=`).
+fn app_hint_candidates(hints: &[String], app_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for h in hints {
+        let t = h.trim().trim_end_matches('\0').trim();
+        let t = t.strip_suffix(".desktop").unwrap_or(t);
+        if t.is_empty() || t.contains('/') || t.eq_ignore_ascii_case(app_id) {
+            continue;
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Names to look up a playing app's icon by, best first. The icon name comes last: apps built on a
 /// shared web runtime send that runtime's icon name, not their own.
 fn stream_icon_names(binary: &str, name: &str, icon_name: &str) -> Vec<String> {
@@ -390,6 +460,15 @@ fn stream_icon_names(binary: &str, name: &str, icon_name: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Shell Modern design tokens (`theme.json` palette + dark/warm/pastel overrides)
+/// when `UiStyle::Modern` is on.
+fn shell_modern_tokens(ui_style: UiStyle) -> Option<ModernTokens> {
+    ui_style.is_modern().then(|| {
+        let snap = theme::current_theme();
+        resolve_shell_modern_tokens(snap.shell_mode == ThemeMode::Light, &snap.accent)
+    })
 }
 
 fn read_theme_custom_bg() -> Option<Rgb> {
@@ -442,6 +521,27 @@ fn single_window_click_action(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiddleClickAction {
+    LaunchNew,
+    CloseWindows,
+    None,
+}
+
+fn resolve_middle_click_action(setting: &str, has_windows: bool) -> MiddleClickAction {
+    match setting {
+        "none" => MiddleClickAction::None,
+        "close" => {
+            if has_windows {
+                MiddleClickAction::CloseWindows
+            } else {
+                MiddleClickAction::None
+            }
+        }
+        _ => MiddleClickAction::LaunchNew,
+    }
+}
+
 #[derive(Clone)]
 struct TaskButton {
     id: String,
@@ -466,7 +566,7 @@ impl TaskButton {
 
     fn hover_tooltip(&self) -> Option<String> {
         if self.is_withdrawn() {
-            Some(WALL_TOOLTIP.to_string())
+            Some(i18n::tr(WALL_TOOLTIP).to_string())
         } else {
             None
         }
@@ -491,19 +591,41 @@ struct BarDragState {
     live_vwidth: i32,
 }
 
-/// Icon for a tray item: a pixmap of at least `min_px` is used as sent (live icons), a smaller one
-/// only when no sharp themed icon matches its icon name or, with no name, its id.
+/// Icon for a tray item, always exactly `target_px`×`target_px` so the bar and the overflow
+/// flyout draw every item at the same full size. Third-party artwork has its baked-in transparent
+/// margin cropped first ([`fit_icon_content`]); the shell's own live icons are drawn to the slot
+/// by design and are only scaled.
 fn resolve_sni_icon_with(
     item: &SniItem,
     target_px: u32,
     min_px: u32,
     load: &mut dyn FnMut(&str, u32) -> Option<IconRgba>,
 ) -> Option<IconRgba> {
+    let target_px = target_px.max(1);
+    let ic = pick_sni_icon(item, target_px, min_px, load)?;
+    Some(if is_own_live_sni(item) {
+        scale_rgba(&ic.rgba, ic.w, ic.h, target_px)
+    } else {
+        fit_icon_content(&ic, target_px)
+    })
+}
+
+/// The shell's own tray icons are drawn live (graphs, counters) at every scale.
+fn is_own_live_sni(item: &SniItem) -> bool {
+    item.icon_name.is_empty() && item.id.starts_with("nfua-")
+}
+
+/// Source artwork for a tray item: a pixmap of at least `min_px` is used as sent (live icons), a
+/// smaller one only when no sharp themed icon matches its icon name or, with no name, its id.
+fn pick_sni_icon(
+    item: &SniItem,
+    target_px: u32,
+    min_px: u32,
+    load: &mut dyn FnMut(&str, u32) -> Option<IconRgba>,
+) -> Option<IconRgba> {
     if let Some(ref pm) = item.pixmap {
-        // The shell's own tray icons are drawn live (graphs, counters) at every scale.
-        let own_live = item.icon_name.is_empty() && item.id.starts_with("nfua-");
-        if own_live || (pm.w >= min_px && pm.h >= min_px) {
-            return Some(scale_rgba(&pm.rgba, pm.w, pm.h, target_px));
+        if is_own_live_sni(item) || (pm.w >= min_px && pm.h >= min_px) {
+            return Some(pm.clone());
         }
     }
     if !item.icon_name.is_empty() {
@@ -534,7 +656,7 @@ fn resolve_sni_icon_with(
                 return Some(ic);
             }
         }
-        return Some(scale_rgba(&pm.rgba, pm.w, pm.h, target_px));
+        return Some(pm.clone());
     }
     load("application-x-executable", target_px)
 }
@@ -559,49 +681,50 @@ struct TrayDragState {
 
 fn build_winx_menu() -> Vec<MenuItem> {
     vec![
-        MenuItem::action("apps_features", "Apps and Features").with_icon("nfua-programs"),
-        MenuItem::action("power_options", "Power Options").with_icon("nfua-power"),
-        MenuItem::action("event_viewer", "Event Viewer").with_icon("nfua-eventviewer"),
-        MenuItem::action("system", "System").with_icon("nfua-msinfo"),
-        MenuItem::action("device_mgr", "Device Manager").with_icon("nfua-devmgr"),
-        MenuItem::action("network_conn", "Network Connections").with_icon("nfua-network"),
-        MenuItem::action("disk_mgmt", "Disk Management").with_icon("nfua-diskmgmt"),
-        MenuItem::action("comp_mgmt", "Computer Management").with_icon("nfua-compmgmt"),
+        MenuItem::action("apps_features", i18n::tr("Apps and Features")).with_icon("nfua-programs"),
+        MenuItem::action("power_options", i18n::tr("Power Options")).with_icon("nfua-power"),
+        MenuItem::action("event_viewer", i18n::tr("Event Viewer")).with_icon("nfua-eventviewer"),
+        MenuItem::action("system", i18n::t(MsgKey::System)).with_icon("nfua-msinfo"),
+        MenuItem::action("device_mgr", i18n::tr("Device Manager")).with_icon("nfua-devmgr"),
+        MenuItem::action("network_conn", i18n::tr("Network Connections")).with_icon("nfua-network"),
+        MenuItem::action("disk_mgmt", i18n::tr("Disk Management")).with_icon("nfua-diskmgmt"),
+        MenuItem::action("comp_mgmt", i18n::tr("Computer Management")).with_icon("nfua-compmgmt"),
         MenuItem::Separator,
-        MenuItem::action("terminal", "Terminal").with_icon("utilities-terminal"),
-        MenuItem::action("terminal_admin", "Terminal (Admin)").with_icon("utilities-terminal"),
+        MenuItem::action("terminal", i18n::tr("Terminal")).with_icon("nfua-terminal"),
+        MenuItem::action("terminal_admin", i18n::tr("Terminal (Admin)")).with_icon("nfua-terminal-admin"),
         MenuItem::Separator,
-        MenuItem::action("task_mgr", "Task Manager")
+        MenuItem::action("task_mgr", i18n::t(MsgKey::TaskManager))
             .with_icon("nfua-taskmgr")
             .with_shortcut("Ctrl+Shift+Esc"),
-        MenuItem::action("settings", "Settings")
+        MenuItem::action("settings", i18n::t(MsgKey::Settings))
             .with_icon("nfua-settings-control")
             .with_shortcut("Win+I"),
-        MenuItem::action("start_settings", "Start Menu settings")
-            .with_icon("nfua-settings-control"),
-        MenuItem::action("explorer", "File Explorer")
+        MenuItem::action("start_settings", i18n::tr("Start Menu settings"))
+            .with_icon("nfua-startmenu-settings"),
+        MenuItem::action("explorer", i18n::tr("File Explorer"))
             .with_icon("nfua-explorer")
             .with_shortcut("Win+E"),
-        MenuItem::action("search", "Search")
+        MenuItem::action("search", i18n::t(MsgKey::Search))
             .with_icon("nfua-search")
             .with_shortcut("Win+S"),
-        MenuItem::action("run", "Run")
+        MenuItem::action("run", i18n::tr("Run"))
             .with_icon("nfua-run")
             .with_shortcut("Win+R"),
         MenuItem::Separator,
         MenuItem::submenu(
-            "Shut down or sign out",
+            i18n::tr("Shut down or sign out"),
             vec![
-                MenuItem::action("sign_out", "Sign out"),
-                MenuItem::action("lock", "Lock").with_shortcut("Win+L"),
-                MenuItem::action("restart", "Restart"),
-                MenuItem::action("shutdown", "Shut down").with_danger(),
+                MenuItem::action("sign_out", i18n::t(MsgKey::SignOut)),
+                MenuItem::action("lock", i18n::t(MsgKey::Lock)).with_shortcut("Win+L"),
+                MenuItem::action("restart", i18n::t(MsgKey::Restart)),
+                MenuItem::action("shutdown", i18n::t(MsgKey::ShutDown)).with_danger(),
             ],
         ),
-        MenuItem::action("desktop", "Desktop"),
+        MenuItem::action("desktop", i18n::t(MsgKey::Desktop)),
     ]
 }
 
+#[cfg(test)]
 fn build_taskbar_empty_menu(
     cfg: &TaskbarConfig,
     showing_desktop: bool,
@@ -622,22 +745,22 @@ fn build_taskbar_empty_menu_with_undo(
     let eff_align = cfg.effective_alignment();
     let mut items = vec![
         MenuItem::submenu(
-            "Search",
+            i18n::t(MsgKey::Search),
             vec![
-                MenuItem::action("search_hidden", "Hidden")
+                MenuItem::action("search_hidden", i18n::tr("Hidden"))
                     .with_mark(radio(cfg.search_mode == SearchMode::Hidden)),
-                MenuItem::action("search_icon", "Show search icon")
+                MenuItem::action("search_icon", i18n::tr("Show search icon"))
                     .with_mark(radio(cfg.search_mode == SearchMode::Icon)),
-                MenuItem::action("search_box", "Show search box")
+                MenuItem::action("search_box", i18n::tr("Show search box"))
                     .with_mark(radio(cfg.search_mode == SearchMode::Box)),
             ],
         ),
-        MenuItem::action("toggle_taskview", "Show Task View button")
+        MenuItem::action("toggle_taskview", i18n::tr("Show Task View button"))
             .with_mark(check(cfg.taskview_shown)),
         MenuItem::Separator,
-        MenuItem::action("arrange_cascade", "Cascade windows"),
-        MenuItem::action("arrange_stacked", "Show windows stacked"),
-        MenuItem::action("arrange_side", "Show windows side by side"),
+        MenuItem::action("arrange_cascade", i18n::tr("Cascade windows")),
+        MenuItem::action("arrange_stacked", i18n::tr("Show windows stacked")),
+        MenuItem::action("arrange_side", i18n::tr("Show windows side by side")),
     ];
     if let Some(ulabel) = undo_label {
         items.push(MenuItem::action("arrange_undo", ulabel));
@@ -646,70 +769,72 @@ fn build_taskbar_empty_menu_with_undo(
         MenuItem::action(
             "desktop",
             if showing_desktop {
-                "Show open windows"
+                i18n::tr("Show open windows")
             } else {
-                "Show the desktop"
+                i18n::t(MsgKey::ShowDesktop)
             },
         ),
         MenuItem::Separator,
-        MenuItem::action("toggle_locked", "Lock the taskbar").with_mark(check(cfg.locked)),
+        MenuItem::action("toggle_locked", i18n::t(MsgKey::LockTaskbar)).with_mark(check(cfg.locked)),
         MenuItem::submenu(
-            "Taskbar size",
+            i18n::tr("Taskbar size"),
             vec![
-                MenuItem::action("size_small", "Small").with_mark(radio(cfg.size == BarSize::Small)),
-                MenuItem::action("size_normal", "Medium")
+                MenuItem::action("size_small", i18n::tr("Small")).with_mark(radio(cfg.size == BarSize::Small)),
+                MenuItem::action("size_normal", i18n::tr("Medium"))
                     .with_mark(radio(cfg.size == BarSize::Normal)),
-                MenuItem::action("size_large", "Large").with_mark(radio(cfg.size == BarSize::Large)),
+                MenuItem::action("size_large", i18n::tr("Large")).with_mark(radio(cfg.size == BarSize::Large)),
             ],
         ),
         MenuItem::submenu(
-            "Taskbar style",
+            i18n::tr("Taskbar style"),
             vec![
-                MenuItem::action("style_classic", "Classic")
+                MenuItem::action("style_classic", i18n::tr("Classic"))
                     .with_mark(radio(cfg.style == BarStyle::Classic)),
-                MenuItem::action("style_modern", "Modern")
+                MenuItem::action("style_modern", i18n::tr("Modern"))
                     .with_mark(radio(cfg.style == BarStyle::Modern)),
             ],
         ),
         MenuItem::submenu(
-            "Icon position",
+            i18n::tr("Icon position"),
             vec![
-                MenuItem::action("align_left", "Left")
+                MenuItem::action("align_left", i18n::tr("Left"))
                     .with_mark(radio(eff_align == BarAlign::Left)),
-                MenuItem::action("align_center", "Centered")
+                MenuItem::action("align_center", i18n::tr("Centered"))
                     .with_mark(radio(eff_align == BarAlign::Center))
                     .with_enabled(can_center),
             ],
         ),
         MenuItem::submenu(
-            "Running app indicator",
+            i18n::tr("Running app indicator"),
             vec![
-                MenuItem::action("ind_classic", "Classic")
+                MenuItem::action("ind_classic", i18n::tr("Classic"))
                     .with_mark(radio(!cfg.indicator_modern)),
-                MenuItem::action("ind_modern", "Modern")
+                MenuItem::action("ind_modern", i18n::tr("Modern"))
                     .with_mark(radio(cfg.indicator_modern)),
             ],
         ),
-        MenuItem::action("tray_settings", "Customize notification area icons..."),
-        MenuItem::submenu("Turn system icons on or off", {
+        MenuItem::action("tray_settings", i18n::tr("Customize notification area icons...")),
+        MenuItem::submenu(i18n::tr("Turn system icons on or off"), {
             let mut sys_rows = vec![
-                MenuItem::action("sys_clock", "Clock").with_mark(check(cfg.show_clock)),
-                MenuItem::action("sys_volume", "Volume").with_mark(check(cfg.show_volume)),
-                MenuItem::action("sys_network", "Network").with_mark(check(cfg.show_network)),
-                MenuItem::action("sys_layout", "Input Indicator").with_mark(check(cfg.show_layout)),
-                MenuItem::action("sys_ac", "Action Center")
+                MenuItem::action("sys_clock", i18n::tr("Clock")).with_mark(check(cfg.show_clock)),
+                MenuItem::action("sys_volume", i18n::tr("Volume")).with_mark(check(cfg.show_volume)),
+                MenuItem::action("sys_network", i18n::tr("Network")).with_mark(check(cfg.show_network)),
+                MenuItem::action("sys_layout", i18n::tr("Input Indicator")).with_mark(check(cfg.show_layout)),
+                MenuItem::action("sys_ac", i18n::tr("Action Center"))
                     .with_mark(check(cfg.show_actioncenter)),
             ];
             if has_battery {
                 sys_rows.push(
-                    MenuItem::action("sys_battery", "Battery").with_mark(check(cfg.show_battery)),
+                    MenuItem::action("sys_battery", i18n::tr("Battery")).with_mark(check(cfg.show_battery)),
                 );
             }
             sys_rows
         }),
+        MenuItem::action("personalize", i18n::t(MsgKey::Personalize)).with_icon("nfua-personalize"),
         MenuItem::Separator,
-        MenuItem::action("task_mgr", "Task Manager").with_icon("nfua-taskmgr"),
-        MenuItem::action("taskbar_settings", "Taskbar settings").with_icon("nfua-settings-control"),
+        MenuItem::action("task_mgr", i18n::t(MsgKey::TaskManager)).with_icon("nfua-taskmgr"),
+        MenuItem::action("taskbar_settings", i18n::t(MsgKey::TaskbarSettings))
+            .with_icon("nfua-settings-control"),
     ]);
     items
 }
@@ -735,39 +860,54 @@ fn dbus_menu_to_items(items: &[DbusMenuItem]) -> Vec<MenuItem> {
         .collect()
 }
 
-fn build_clock_menu(
-    cfg: &TaskbarConfig,
-    showing_desktop: bool,
-    has_battery: bool,
-) -> Vec<MenuItem> {
+fn build_clock_menu(cfg: &TaskbarConfig) -> Vec<MenuItem> {
     let radio = |on: bool| if on { MenuMark::Radio } else { MenuMark::None };
     let check = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
-    let mut items = vec![
-        MenuItem::action("clock_adjust_datetime", "Adjust date/time")
+    vec![
+        MenuItem::action("clock_adjust_datetime", i18n::tr("Adjust date/time"))
             .with_icon("nfua-settings-control"),
-        MenuItem::action("clock_open_app", "Open Clock").with_icon("nfua-clock"),
+        MenuItem::action("clock_open_app", i18n::tr("Open Clock")).with_icon("nfua-clock"),
         MenuItem::Separator,
-        MenuItem::action("clock_mode_solar", "Solar clock").with_mark(radio(cfg.use_solar_clock)),
-        MenuItem::action("clock_mode_system", "System clock and calendar")
+        MenuItem::action("clock_mode_solar", i18n::tr("Solar clock")).with_mark(radio(cfg.use_solar_clock)),
+        MenuItem::action("clock_mode_system", i18n::tr("System clock and calendar"))
             .with_mark(radio(!cfg.use_solar_clock)),
-        MenuItem::action("clock_toggle_seconds", "Show seconds")
+        MenuItem::action("clock_toggle_seconds", i18n::tr("Show seconds"))
             .with_mark(check(cfg.clock_seconds)),
         MenuItem::Separator,
-        MenuItem::action("clock_calendars", "Calendars..."),
-        MenuItem::action("clock_refresh_calendars", "Refresh calendar events"),
+        MenuItem::action("clock_calendars", i18n::tr("Calendars...")),
+        MenuItem::action("clock_refresh_calendars", i18n::tr("Refresh calendar events")),
+    ]
+}
+
+fn build_actioncenter_menu(dnd_on: bool) -> Vec<MenuItem> {
+    let check = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
+    vec![
+        MenuItem::action("ac_open", i18n::tr("Open Action Center")),
         MenuItem::Separator,
-    ];
-    items.extend(build_taskbar_empty_menu(cfg, showing_desktop, has_battery));
-    items
+        MenuItem::action("ac_toggle_dnd", i18n::tr("Focus Assist (Do Not Disturb)")).with_mark(check(dnd_on)),
+        MenuItem::Separator,
+        MenuItem::action("ac_settings", i18n::tr("Notification & Action Center settings"))
+            .with_icon("nfua-settings-control"),
+    ]
+}
+
+fn read_actioncenter_dnd() -> bool {
+    let Ok(dir) = paths::config_dir("actioncenter") else {
+        return false;
+    };
+    nfua_common_rs::config::read(&dir.join("settings.json"))
+        .get("dnd")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn build_battery_menu(cfg: &TaskbarConfig) -> Vec<MenuItem> {
     let check = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
     vec![
-        MenuItem::action("bat_power_options", "Power Options").with_icon("nfua-power"),
-        MenuItem::action("bat_settings", "Battery settings").with_icon("nfua-settings-control"),
+        MenuItem::action("bat_power_options", i18n::tr("Power Options")).with_icon("nfua-power"),
+        MenuItem::action("bat_settings", i18n::tr("Battery settings")).with_icon("nfua-settings-control"),
         MenuItem::Separator,
-        MenuItem::action("bat_toggle_percent", "Show percentage")
+        MenuItem::action("bat_toggle_percent", i18n::tr("Show percentage"))
             .with_mark(check(cfg.battery_show_percent)),
     ]
 }
@@ -785,9 +925,10 @@ fn build_task_button_menu_with_jump(
     let mut items = Vec::new();
     if let Some(ref we) = btn.wall_entry {
         if btn.windows.is_empty() {
-            items.push(MenuItem::action("bring_back", "Bring back"));
+            items.push(MenuItem::action("bring_back", i18n::tr("Bring back")));
+            items.push(MenuItem::action("dismiss_wall", i18n::tr("Dismiss")));
             let prot = wall::is_protected_pid(we.pid);
-            let mut fc = MenuItem::action("force_close", "Force close").with_danger();
+            let mut fc = MenuItem::action("force_close", i18n::tr("Force close")).with_danger();
             if prot {
                 fc = fc.with_enabled(false);
             }
@@ -796,14 +937,14 @@ fn build_task_button_menu_with_jump(
         }
     }
     if !recent.is_empty() {
-        items.push(MenuItem::action("jump_hdr_recent", "Recent").with_enabled(false));
+        items.push(MenuItem::action("jump_hdr_recent", i18n::t(MsgKey::Recent)).with_enabled(false));
         for (i, rf) in recent.iter().take(6).enumerate() {
             items.push(MenuItem::action(format!("jump_recent:{i}"), &rf.name));
         }
         items.push(MenuItem::Separator);
     }
     if !actions.is_empty() {
-        items.push(MenuItem::action("jump_hdr_tasks", "Tasks").with_enabled(false));
+        items.push(MenuItem::action("jump_hdr_tasks", i18n::tr("Tasks")).with_enabled(false));
         for (i, act) in actions.iter().enumerate() {
             let mut mi = MenuItem::action(format!("jump_action:{i}"), &act.name);
             if !act.icon.is_empty() {
@@ -817,9 +958,9 @@ fn build_task_button_menu_with_jump(
     items.push(MenuItem::action(
         if btn.pinned { "unpin" } else { "pin" },
         if btn.pinned {
-            "Unpin from taskbar"
+            i18n::tr("Unpin from taskbar")
         } else {
-            "Pin to taskbar"
+            i18n::tr("Pin to taskbar")
         },
     ));
     if !btn.windows.is_empty() {
@@ -828,15 +969,15 @@ fn build_task_button_menu_with_jump(
             .windows
             .iter()
             .all(|tw| tw.pid > 1 && wall::is_protected_pid(tw.pid));
-        let mut et = MenuItem::action("end_task", "End task").with_danger();
+        let mut et = MenuItem::action("end_task", i18n::tr("End task")).with_danger();
         if all_prot {
             et = et.with_enabled(false);
         }
         items.push(et);
         let label = if btn.windows.len() == 1 {
-            "Close window"
+            i18n::tr("Close window")
         } else {
-            "Close all windows"
+            i18n::tr("Close all windows")
         };
         items.push(MenuItem::action("close_win", label).with_shortcut("Alt+F4"));
     }
@@ -845,13 +986,20 @@ fn build_task_button_menu_with_jump(
 
 fn build_volume_menu(muted: bool) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("vol_mixer", "Open Volume mixer"),
-        MenuItem::action("vol_settings", "Open Sound settings"),
-        MenuItem::action("vol_sounds", "Sounds"),
-        MenuItem::action("vol_playback", "Playback devices"),
-        MenuItem::action("vol_recording", "Recording devices"),
+        MenuItem::action("vol_mixer", i18n::tr("Open Volume mixer")),
+        MenuItem::action("vol_settings", i18n::tr("Open Sound settings")),
+        MenuItem::action("vol_sounds", i18n::tr("Sounds")),
+        MenuItem::action("vol_playback", i18n::tr("Playback devices")),
+        MenuItem::action("vol_recording", i18n::tr("Recording devices")),
         MenuItem::Separator,
-        MenuItem::action("vol_mute", if muted { "Unmute" } else { "Mute" }),
+        MenuItem::action(
+            "vol_mute",
+            if muted {
+                i18n::tr("Unmute")
+            } else {
+                i18n::tr("Mute")
+            },
+        ),
     ]
 }
 
@@ -962,8 +1110,1458 @@ impl Drop for DragGrabGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Taskbar Daemon
+// Live Start Logo State Pipeline (Clock ring/sweep, Recording, Mic, Rules)
 // ---------------------------------------------------------------------------
+
+const CLOCK_RING: [usize; 8] = [1, 2, 5, 8, 7, 6, 3, 0];
+const CLOCK_PAUSED_RGB: Rgb = (0x8a, 0x8a, 0x8a);
+const CLOCK_CENTRE_RGB: Rgb = (0xff, 0xd4, 0x00);
+const CLOCK_CENTRE_DIM_RGB: Rgb = (0x9e, 0x82, 0x00);
+const CLOCK_DONE_A: Rgb = (0xff, 0xd4, 0x00);
+const CLOCK_DONE_B: Rgb = (0x1e, 0x6f, 0xff);
+const RECORDING_PULSE_PERIOD_MS: u64 = 1200;
+const LOGO_ANIM_TICK_MS: u64 = 66;
+
+fn wall_secs_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn expand_runtime_path(raw: &str) -> PathBuf {
+    let run = paths::runtime_dir().to_string_lossy().into_owned();
+    let expanded = raw
+        .replace("$XDG_RUNTIME_DIR", &run)
+        .replace("${XDG_RUNTIME_DIR}", &run);
+    if let Some(rest) = expanded.strip_prefix("~/") {
+        paths::home_dir().join(rest)
+    } else if expanded == "~" {
+        paths::home_dir()
+    } else {
+        PathBuf::from(expanded)
+    }
+}
+
+/// Runtime state file published by `nfua-clock` (`$XDG_RUNTIME_DIR/nfua/clock/state.json`).
+pub fn clock_state_path(raw_cfg: &Map<String, Value>) -> PathBuf {
+    if let Ok(p) = env::var("NFUA_CLOCK_STATE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Some(s) = read_nested(raw_cfg, "start.clock_file").and_then(Value::as_str) {
+        if !s.trim().is_empty() {
+            return expand_runtime_path(s.trim());
+        }
+    }
+    paths::runtime_dir()
+        .join("nfua")
+        .join("clock")
+        .join("state.json")
+}
+
+/// Runtime state file published by `nfua-overlay` (`$XDG_RUNTIME_DIR/nfua/overlay/state.json`).
+pub fn overlay_state_path() -> PathBuf {
+    if let Ok(p) = env::var("NFUA_OVERLAY_STATE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    paths::runtime_dir()
+        .join("nfua")
+        .join("overlay")
+        .join("state.json")
+}
+
+/// Read `$XDG_RUNTIME_DIR/nfua/remote-active.json` published by `nfua-remote`.
+///
+/// Verifies `pid > 0` AND `/proc/<pid>` exists so a crashed / `kill -9` host can never
+/// leave a stuck Remote-Active alert on the Start button.
+pub(crate) fn read_remote_active_viewer(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let pid = v.get("pid")?.as_u64()?;
+    if pid == 0 || pid > u32::MAX as u64 {
+        return None;
+    }
+    if let Some(count) = v.get("count").and_then(Value::as_u64) {
+        if count == 0 {
+            return None;
+        }
+    }
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    let viewer = v
+        .get("viewer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Remote viewer");
+    Some(viewer.to_string())
+}
+
+/// Format Start button tooltip when an authenticated remote session is active (EN/UK,
+/// without touching `phrases.rs`).
+pub(crate) fn format_remote_active_tooltip(viewer: &str, locale: &str) -> String {
+    if locale.starts_with("uk") {
+        format!("Віддалений доступ: {viewer}")
+    } else {
+        format!("Remote active: {viewer}")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogoFileRule {
+    path: PathBuf,
+    key: Option<String>,
+    state: String,
+}
+
+#[derive(Debug, Clone)]
+struct StartLogoClockConfig {
+    enabled: bool,
+    tick_blink: bool,
+    centre_bright: Rgb,
+    centre_dim: Rgb,
+    done_colors: (Rgb, Rgb),
+    step_ms: u64,
+    logo_privacy: bool,
+    mic_ignore: Vec<String>,
+    file_rules: Vec<LogoFileRule>,
+    custom_states: HashMap<String, (i64, LogoPattern)>,
+}
+
+impl StartLogoClockConfig {
+    fn from_raw(raw: &Map<String, Value>) -> Self {
+        let enabled = read_nested(raw, "start.logo_clock")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tick_blink = read_nested(raw, "start.logo_clock_tick")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("blink"));
+        let (centre_bright, centre_dim) = read_nested(raw, "start.logo_clock_centre")
+            .and_then(Value::as_str)
+            .and_then(parse_hex_color)
+            .map(|rgb| {
+                if rgb == CLOCK_CENTRE_RGB {
+                    (CLOCK_CENTRE_RGB, CLOCK_CENTRE_DIM_RGB)
+                } else {
+                    let dim = (
+                        (f32::from(rgb.0) * 0.62).round() as u8,
+                        (f32::from(rgb.1) * 0.62).round() as u8,
+                        (f32::from(rgb.2) * 0.62).round() as u8,
+                    );
+                    (rgb, dim)
+                }
+            })
+            .unwrap_or((CLOCK_CENTRE_RGB, CLOCK_CENTRE_DIM_RGB));
+        let done_colors = read_nested(raw, "start.logo_clock_done")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                if arr.len() == 2 {
+                    let a = arr[0].as_str().and_then(parse_hex_color)?;
+                    let b = arr[1].as_str().and_then(parse_hex_color)?;
+                    Some((a, b))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((CLOCK_DONE_A, CLOCK_DONE_B));
+        let step_ms = read_nested(raw, "start.logo_clock_step")
+            .and_then(Value::as_u64)
+            .filter(|&n| (40..=2000).contains(&n))
+            .unwrap_or(100);
+        let logo_privacy = read_nested(raw, "start.logo_privacy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut mic_ignore = Vec::new();
+        let mut file_rules = Vec::new();
+        if let Some(arr) = read_nested(raw, "start.logo_rules").and_then(Value::as_array) {
+            for r in arr {
+                let Some(obj) = r.as_object() else { continue };
+                let trig = obj.get("trigger").and_then(Value::as_str).unwrap_or("");
+                let st = obj.get("state").and_then(Value::as_str).unwrap_or("").trim();
+                if trig == "mic" {
+                    if let Some(ign) = obj.get("ignore").and_then(Value::as_array) {
+                        for it in ign {
+                            if let Some(s) = it.as_str() {
+                                mic_ignore.push(s.to_string());
+                            }
+                        }
+                    }
+                } else if trig == "file" && !st.is_empty() {
+                    if let Some(p) = obj.get("path").and_then(Value::as_str) {
+                        if !p.trim().is_empty() {
+                            file_rules.push(LogoFileRule {
+                                path: expand_runtime_path(p.trim()),
+                                key: obj.get("key").and_then(Value::as_str).map(String::from),
+                                state: st.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut custom_states = HashMap::new();
+        if let Some(obj) = read_nested(raw, "start.logo_states").and_then(Value::as_object) {
+            for (name, val) in obj {
+                if let Ok(pat) = check_pattern(val, &format!("start.logo_states.{name}")) {
+                    let prio = val
+                        .as_object()
+                        .and_then(|m| m.get("priority"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(50)
+                        .clamp(-1000, 1000);
+                    custom_states.insert(name.clone(), (prio, pat));
+                }
+            }
+        }
+        for (_, pat) in custom_states.values_mut() {
+            sanitize_loaded_logo_pattern(pat);
+        }
+
+        Self {
+            enabled,
+            tick_blink,
+            centre_bright,
+            centre_dim,
+            done_colors,
+            step_ms,
+            logo_privacy,
+            mic_ignore,
+            file_rules,
+            custom_states,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClockLiveItem {
+    pub kind: String,
+    pub label: String,
+    pub total: f64,
+    pub ends_at: Option<f64>,
+    pub left: Option<f64>,
+    pub paused: bool,
+    pub state: String,
+}
+
+impl ClockLiveItem {
+    fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            kind: obj.get("kind").and_then(Value::as_str).unwrap_or("timer").to_string(),
+            label: obj
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            total: obj.get("total").and_then(Value::as_f64).unwrap_or(0.0),
+            ends_at: obj.get("ends_at").and_then(Value::as_f64),
+            left: obj.get("left").and_then(Value::as_f64),
+            paused: obj.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            state: obj.get("state").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+    }
+
+    pub fn left_at(&self, now_wall: f64) -> f64 {
+        if !self.paused {
+            if let Some(ea) = self.ends_at {
+                return (ea - now_wall).max(0.0);
+            }
+        }
+        self.left.unwrap_or(0.0).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClockRingingItem {
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClockStateSnapshot {
+    pub show_on_logo: bool,
+    pub active: Option<ClockLiveItem>,
+    pub items: Vec<ClockLiveItem>,
+    pub ringing: Vec<ClockRingingItem>,
+}
+
+impl Default for ClockStateSnapshot {
+    fn default() -> Self {
+        Self {
+            show_on_logo: true,
+            active: None,
+            items: Vec::new(),
+            ringing: Vec::new(),
+        }
+    }
+}
+
+impl ClockStateSnapshot {
+    /// Parse `nfua-clock`'s `$XDG_RUNTIME_DIR/nfua/clock/state.json`.
+    /// Returns `None` if JSON is malformed/half-written so the caller preserves its last state.
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.trim().is_empty() {
+            return Some(Self::default());
+        }
+        let v: Value = serde_json::from_str(raw).ok()?;
+        let obj = v.as_object()?;
+        if obj.get("version").and_then(Value::as_i64).unwrap_or(1) != 1 {
+            return Some(Self::default());
+        }
+        let show_on_logo = obj
+            .get("show_on_logo")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let active = obj.get("active").and_then(ClockLiveItem::from_value);
+        let items = obj
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(ClockLiveItem::from_value).collect())
+            .unwrap_or_default();
+        let ringing = obj
+            .get("ringing")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        let m = r.as_object()?;
+                        let lbl = m
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Timer")
+                            .to_string();
+                        Some(ClockRingingItem { label: lbl })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            show_on_logo,
+            active,
+            items,
+            ringing,
+        })
+    }
+
+    pub fn from_file(path: &Path) -> Option<Self> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Self::parse(&raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::default()),
+            Err(_) => None,
+        }
+    }
+
+    pub fn fmt_left(sec: f64) -> String {
+        let s = (sec.max(0.0) + 0.999) as u64;
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        let rem = s % 60;
+        if h > 0 {
+            format!("{h}:{m:02}:{rem:02}")
+        } else {
+            format!("{m}:{rem:02}")
+        }
+    }
+
+    pub fn tooltip_lines(&self, enabled: bool, now_wall: f64) -> Vec<String> {
+        if !enabled || !self.show_on_logo {
+            return Vec::new();
+        }
+        let is_en = i18n::active_locale() == "en";
+        let time_up_txt = i18n::tr("Clock: time is up")
+            .split_once(": ")
+            .map_or_else(|| i18n::tr("Clock: time is up"), |(_, rhs)| rhs);
+        let mut out = Vec::new();
+        for r in &self.ringing {
+            out.push(format!("{} \u{00b7} {time_up_txt}", r.label));
+        }
+        for it in self.items.iter().take(6) {
+            let lbl = if !it.label.is_empty() {
+                it.label.as_str()
+            } else if it.kind == "focus" {
+                i18n::tr("Focus")
+            } else {
+                i18n::tr("Timer")
+            };
+            let left_str = Self::fmt_left(it.left_at(now_wall));
+            let mut text = if is_en {
+                format!("{lbl} \u{00b7} {left_str} left")
+            } else {
+                format!("{lbl} \u{00b7} {left_str}")
+            };
+            if it.paused {
+                let tag = if it.state == "waiting" {
+                    if is_en { "waiting" } else { "…" }
+                } else if is_en {
+                    "paused"
+                } else {
+                    i18n::tr("Paused")
+                };
+                text.push_str(&format!(" ({tag})"));
+            }
+            out.push(text);
+        }
+        out
+    }
+
+    pub fn middle_click_tab(&self, enabled: bool, now_wall: f64) -> Option<&'static str> {
+        if self.tooltip_lines(enabled, now_wall).is_empty() {
+            return None;
+        }
+        let is_focus = self
+            .active
+            .as_ref()
+            .is_some_and(|it| it.kind == "focus");
+        Some(if is_focus { "focus" } else { "timer" })
+    }
+}
+
+pub fn clock_lit_squares(left: f64, total: f64) -> usize {
+    if !total.is_finite() || total <= 0.0 {
+        return 0;
+    }
+    let ratio = (left.max(0.0) * 8.0) / total;
+    (ratio.ceil() as isize).clamp(0, 8) as usize
+}
+
+fn clock_ring_squares(
+    lit: usize,
+    paused: bool,
+    dim_centre: bool,
+    cfg: &StartLogoClockConfig,
+) -> [SquareSpec; 9] {
+    let mut sq = [
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+    ];
+    let lit = lit.min(8);
+    for (i, &cell) in CLOCK_RING.iter().enumerate() {
+        sq[cell] = if i < 8 - lit {
+            SquareSpec::Off
+        } else if paused {
+            SquareSpec::Color(CLOCK_PAUSED_RGB)
+        } else {
+            SquareSpec::Accent
+        };
+    }
+    if !paused {
+        sq[4] = SquareSpec::Color(if dim_centre {
+            cfg.centre_dim
+        } else {
+            cfg.centre_bright
+        });
+    }
+    sq
+}
+
+fn clock_sweep_squares(frame: usize, done_colors: (Rgb, Rgb)) -> [SquareSpec; 9] {
+    let lap = (frame / 8) % 2;
+    let pos = frame % 8;
+    let (under, over) = if lap == 0 {
+        (done_colors.0, done_colors.1)
+    } else {
+        (done_colors.1, done_colors.0)
+    };
+    let mut sq = [
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+        SquareSpec::Color(under),
+    ];
+    for &cell in CLOCK_RING.iter().take(pos) {
+        sq[cell] = SquareSpec::Color(over);
+    }
+    sq
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OverlayStateSnapshot {
+    recording: bool,
+    replay: bool,
+    mic_open: bool,
+    mic_muted: bool,
+}
+
+impl OverlayStateSnapshot {
+    fn from_file(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return Self::default();
+        };
+        if let Some(pid) = v.get("pid").and_then(Value::as_u64) {
+            if pid > 0 && Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists() {
+                return Self::default();
+            }
+        }
+        let capturing = v.get("capturing").and_then(Value::as_bool).unwrap_or(false);
+        Self {
+            recording: v.get("recording").and_then(Value::as_bool).unwrap_or(false),
+            replay: v.get("replay").and_then(Value::as_bool).unwrap_or(false) && capturing,
+            mic_open: v.get("mic_open").and_then(Value::as_bool).unwrap_or(false),
+            mic_muted: v.get("mic_muted").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+}
+
+
+/// Non-blocking self-pipe shared between the main X11 `poll(2)` loop and short-lived
+/// on-demand battery refresh workers. Keeping both ends inside an `Arc` guarantees neither
+/// end closes while a worker thread is still running (zero `SIGPIPE`, zero use-after-close).
+struct BatteryWakePipe {
+    rd: RawFd,
+    wr: RawFd,
+}
+
+impl BatteryWakePipe {
+    fn new() -> Self {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+            for fd in fds {
+                unsafe {
+                    let fl = libc::fcntl(fd, libc::F_GETFL);
+                    if fl >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                    }
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            Self {
+                rd: fds[0],
+                wr: fds[1],
+            }
+        } else {
+            Self { rd: -1, wr: -1 }
+        }
+    }
+
+    fn signal(&self) {
+        if self.wr >= 0 {
+            let b = [1u8];
+            unsafe {
+                libc::write(self.wr, b.as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    fn drain(&self) {
+        if self.rd >= 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(self.rd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BatteryWakePipe {
+    fn drop(&mut self) {
+        if self.rd >= 0 {
+            unsafe {
+                libc::close(self.rd);
+            }
+        }
+        if self.wr >= 0 {
+            unsafe {
+                libc::close(self.wr);
+            }
+        }
+    }
+}
+
+struct BatteryRefreshResult {
+    battery: Option<BatteryInfo>,
+    device_batteries: Vec<DeviceBattery>,
+    bluez_batteries: Option<Vec<DeviceBattery>>,
+    power_profile: Option<String>,
+    backlight_percent: Option<Option<u8>>,
+}
+
+fn read_power_profile_sync() -> String {
+    if is_dryrun() {
+        return "balanced".into();
+    }
+    Command::new("powerprofilesctl")
+        .arg("get")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "balanced".into())
+}
+
+/// Lightweight on-demand background refresher for `/sys/class/power_supply/*`,
+/// `/sys/class/backlight/*`, BlueZ peripheral batteries, and `powerprofilesctl get`.
+///
+/// Spawns a short-lived worker only when triggered (30 s timer or battery flyout open)
+/// with an `AtomicBool` in-flight guard — zero persistent background threads when idle
+/// and zero ACPI EC `D`-state stalls on the main X11 UI thread.
+struct BatteryRefresher {
+    pipe: Arc<BatteryWakePipe>,
+    in_flight: Arc<AtomicBool>,
+    want_bluez: Arc<AtomicBool>,
+    want_flyout: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<BatteryRefreshResult>>>,
+}
+
+impl BatteryRefresher {
+    fn new() -> Self {
+        Self {
+            pipe: Arc::new(BatteryWakePipe::new()),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            want_bluez: Arc::new(AtomicBool::new(false)),
+            want_flyout: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.pipe.rd
+    }
+
+    fn drain_wake(&self) {
+        self.pipe.drain();
+    }
+
+    fn take_result(&self) -> Option<BatteryRefreshResult> {
+        self.result.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn trigger(&self, include_bluez: bool, include_flyout: bool) {
+        if include_bluez {
+            self.want_bluez.store(true, Ordering::Release);
+        }
+        if include_flyout {
+            self.want_flyout.store(true, Ordering::Release);
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pipe = Arc::clone(&self.pipe);
+        let in_flight = Arc::clone(&self.in_flight);
+        let want_bluez = Arc::clone(&self.want_bluez);
+        let want_flyout = Arc::clone(&self.want_flyout);
+        let result = Arc::clone(&self.result);
+        let spawned = std::thread::Builder::new()
+            .name("nfua-bat-ref".into())
+            .spawn(move || loop {
+                let do_bluez = want_bluez.swap(false, Ordering::AcqRel);
+                let do_flyout = want_flyout.swap(false, Ordering::AcqRel);
+
+                let (battery, device_batteries) = read_power_supply_snapshot();
+                let bluez_batteries = if do_bluez
+                    && !is_dryrun()
+                    && !paths::in_test()
+                    && !paths::in_automation()
+                {
+                    if has_bluetooth_adapter() {
+                        Some(read_bluez_device_batteries())
+                    } else {
+                        Some(Vec::new())
+                    }
+                } else {
+                    None
+                };
+                let (power_profile, backlight_percent) = if do_flyout {
+                    (Some(read_power_profile_sync()), Some(read_backlight_percent()))
+                } else {
+                    (None, None)
+                };
+
+                if let Ok(mut g) = result.lock() {
+                    let prev = g.take();
+                    *g = Some(BatteryRefreshResult {
+                        battery,
+                        device_batteries,
+                        bluez_batteries: bluez_batteries
+                            .or_else(|| prev.as_ref().and_then(|p| p.bluez_batteries.clone())),
+                        power_profile: power_profile
+                            .or_else(|| prev.as_ref().and_then(|p| p.power_profile.clone())),
+                        backlight_percent: backlight_percent
+                            .or_else(|| prev.as_ref().and_then(|p| p.backlight_percent)),
+                    });
+                }
+                pipe.signal();
+
+                if want_flyout.load(Ordering::Acquire) {
+                    continue;
+                }
+                in_flight.store(false, Ordering::Release);
+                if want_flyout.load(Ordering::Acquire)
+                    && in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            });
+        if spawned.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Compute idle `poll(2)` timeout when `clock_seconds == false` and no short UI timer is active:
+/// sleeps cleanly up to 30 s (aligned with the 30 s battery timer) or the exact next minute boundary.
+fn clock_minute_timeout_ms(unix_secs: u64) -> i32 {
+    let rem = 60 - (unix_secs % 60);
+    ((rem as i32) * 1000).clamp(500, 30_000)
+}
+
+fn recording_pulse_rgb(elapsed_ms: u64) -> Rgb {
+    let phase =
+        ((elapsed_ms % RECORDING_PULSE_PERIOD_MS) as f32) / (RECORDING_PULSE_PERIOD_MS as f32);
+    let t = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos();
+    let lerp = |a: u8, b: u8| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (lerp(0x7a, 0xff), lerp(0x08, 0x1a), lerp(0x12, 0x2e))
+}
+
+fn logo_anim_factor(anim: LogoAnim, period_ms: u32, elapsed_ms: u64) -> f32 {
+    let p = period_ms.max(600) as u64;
+    let phase = ((elapsed_ms % p) as f32) / (p as f32);
+    match anim {
+        LogoAnim::None => 1.0,
+        LogoAnim::Breathe => {
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos();
+            0.45 + 0.55 * w
+        }
+        LogoAnim::Pulse => {
+            let s = (std::f32::consts::PI * phase).sin();
+            0.35 + 0.65 * s * s
+        }
+    }
+}
+
+fn scale_rgb_brightness(c: Rgb, mult: f32) -> Rgb {
+    let m = mult.clamp(0.0, 1.0);
+    (
+        (f32::from(c.0) * m).round() as u8,
+        (f32::from(c.1) * m).round() as u8,
+        (f32::from(c.2) * m).round() as u8,
+    )
+}
+
+struct StartLogoComposeInput<'a> {
+    logo_effects: bool,
+    logo_privacy: bool,
+    logo_camera: bool,
+    active_states: &'a HashSet<String>,
+    custom_states: &'a HashMap<String, (i64, LogoPattern)>,
+    clock_layer: Option<[SquareSpec; 9]>,
+    clock_ringing_layer: Option<[SquareSpec; 9]>,
+    rule_pat: Option<LogoPattern>,
+    elapsed_ms: u64,
+}
+
+/// Compose all Start logo priority layers (Clock 40 < Game 50 < Rule 60 < Mic 80 < Camera 81 <
+/// Recording pulse 82 < Clock-ringing 90) into `(states_for_draw, composed_rule_pattern,
+/// rule_glow_strength_multiplier)`. Preserves strict 90° sharp corners (`rx=0`).
+fn compose_start_logo(
+    inp: StartLogoComposeInput<'_>,
+) -> (HashSet<String>, Option<LogoPattern>, f32) {
+    let mut draw_states = HashSet::new();
+    let recording = inp.active_states.contains("recording");
+    let mic = inp.active_states.contains("mic");
+    let camera = inp.logo_camera && inp.active_states.contains("camera");
+
+    if !inp.logo_effects {
+        if inp.logo_privacy {
+            if camera {
+                draw_states.insert("camera".into());
+            }
+            if recording {
+                let mut sq = [
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                    SquareSpec::Color(recording_pulse_rgb(inp.elapsed_ms)),
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                    SquareSpec::Base,
+                ];
+                if camera {
+                    sq[3] = SquareSpec::Color((0x00, 0x80, 0x80));
+                    sq[5] = SquareSpec::Color((0x00, 0x80, 0x80));
+                }
+                return (
+                    draw_states,
+                    Some(LogoPattern {
+                        name: "privacy-recording".into(),
+                        squares: sq,
+                        off_dark: false,
+                        glow: None,
+                        anim: LogoAnim::None,
+                        period_ms: 2400,
+                    }),
+                    1.0,
+                );
+            } else if mic {
+                draw_states.insert("mic".into());
+            }
+        }
+        return (draw_states, None, 1.0);
+    }
+
+    let game_on = inp.active_states.contains("game");
+    if game_on {
+        draw_states.insert("game".into());
+    }
+    if camera {
+        draw_states.insert("camera".into());
+    }
+    if mic && !recording {
+        draw_states.insert("mic".into());
+    }
+
+    let mut composed_sq = [
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+        SquareSpec::Base,
+    ];
+    let mut composed_off_dark = false;
+    let mut composed_glow: Option<LogoGlow> = None;
+    let mut has_layer = false;
+    let mut glow_mult = 1.0f32;
+
+    // Priority 40: Clock progress ring (below Game Mode 50 and per-program rules 60).
+    if !game_on {
+        if let Some(cl) = inp.clock_layer {
+            for i in 0..9 {
+                if cl[i] != SquareSpec::Base {
+                    composed_sq[i] = cl[i].clone();
+                    has_layer = true;
+                }
+            }
+        }
+    }
+
+    // Priority 60: Winning `logo-patterns.json` per-program rule (with optional Pulse/Breathe anim).
+    if let Some(rp) = inp.rule_pat {
+        let factor = logo_anim_factor(rp.anim, rp.period_ms, inp.elapsed_ms);
+        glow_mult = factor;
+        for i in 0..9 {
+            match &rp.squares[i] {
+                SquareSpec::Base => {}
+                SquareSpec::Color(c) if rp.anim != LogoAnim::None => {
+                    composed_sq[i] = SquareSpec::Color(scale_rgb_brightness(*c, factor));
+                    has_layer = true;
+                }
+                other => {
+                    composed_sq[i] = other.clone();
+                    has_layer = true;
+                }
+            }
+        }
+        if rp.off_dark {
+            composed_off_dark = true;
+            has_layer = true;
+        }
+        if let Some(g) = rp.glow {
+            composed_glow = Some(g);
+            has_layer = true;
+        }
+    }
+
+    // Custom `start.logo_states` entries currently active (sorted by priority).
+    let mut active_custom: Vec<(&String, i64, &LogoPattern)> = inp
+        .custom_states
+        .iter()
+        .filter(|(name, _)| *name != "game" && inp.active_states.contains(*name))
+        .map(|(name, (prio, pat))| (name, *prio, pat))
+        .collect();
+    active_custom.sort_by_key(|(name, prio, _)| (*prio, name.as_str()));
+    for (_name, _prio, pat) in active_custom {
+        for i in 0..9 {
+            if pat.squares[i] != SquareSpec::Base {
+                composed_sq[i] = pat.squares[i].clone();
+                has_layer = true;
+            }
+        }
+        if pat.off_dark {
+            composed_off_dark = true;
+            has_layer = true;
+        }
+    }
+
+    // Priority 82: Active recording — unmistakable pulsing crimson middle square!
+    if recording {
+        composed_sq[4] = SquareSpec::Color(recording_pulse_rgb(inp.elapsed_ms));
+        has_layer = true;
+    }
+
+    // Priority 90: Clock ringing sweep (yellow/blue clockwise sweep over everything).
+    if let Some(ring_sq) = inp.clock_ringing_layer {
+        composed_sq = ring_sq;
+        composed_off_dark = false;
+        has_layer = true;
+    }
+
+    let out_pat = if has_layer {
+        Some(LogoPattern {
+            name: "composed".into(),
+            squares: composed_sq,
+            off_dark: composed_off_dark,
+            glow: composed_glow,
+            anim: LogoAnim::None,
+            period_ms: 2400,
+        })
+    } else {
+        None
+    };
+    (draw_states, out_pat, glow_mult)
+}
+
+/// Returns true when the resolved 3×3 Start logo grid has a white/near-white top row (0..3),
+/// blue/cyan-blue middle row (3..6), and red/crimson bottom row (6..9).
+fn is_prohibited_tricolor_grid(resolved: &[Option<Rgb>; 9]) -> bool {
+    let is_white_top = |c: Option<Rgb>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        r >= 195 && g >= 195 && b >= 195 && (max_c - min_c) <= 45
+    };
+    let is_blue_mid = |c: Option<Rgb>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        (b >= 110 && b >= r + 35 && b >= g + 10) || (b >= 140 && b > r + 45)
+    };
+    let is_red_bot = |c: Option<Rgb>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        r >= 140 && r >= g + 45 && r >= b + 45
+    };
+
+    resolved[0..3].iter().copied().all(is_white_top)
+        && resolved[3..6].iter().copied().all(is_blue_mid)
+        && resolved[6..9].iter().copied().all(is_red_bot)
+}
+
+fn base_logo_pattern_mask(name: &str) -> [bool; 9] {
+    let bits = match name {
+        "plus" => "010111010",
+        "crosshair" => "010101010",
+        "x" => "101010101",
+        "corners" => "101000101",
+        "ring" => "111101111",
+        "centre" => "000010000",
+        _ => "111111111",
+    };
+    let mut out = [true; 9];
+    for (i, ch) in bits.chars().take(9).enumerate() {
+        out[i] = ch == '1';
+    }
+    out
+}
+
+/// Resolve the exact final 3×3 cell colours that `draw_start_logo_with_rule` would render.
+#[allow(clippy::too_many_arguments)]
+fn resolve_start_logo_grid(
+    ink: Rgb,
+    accent: Rgb,
+    dark: bool,
+    pattern: &str,
+    colours: &str,
+    active_states: &HashSet<String>,
+    rule_pattern: Option<&LogoPattern>,
+) -> [Option<Rgb>; 9] {
+    let off_col: Rgb = if dark {
+        (0x44, 0x44, 0x44)
+    } else {
+        (0x90, 0x90, 0x90)
+    };
+    let mut squares: [Option<Rgb>; 9] = [None; 9];
+    let mask = base_logo_pattern_mask(pattern);
+    for i in 0..9 {
+        if !mask[i] {
+            continue;
+        }
+        let c = match colours {
+            "nfua" => {
+                if i == 4 {
+                    nfua_common_rs::dialogs::NFUA_LOGO_YELLOW
+                } else {
+                    nfua_common_rs::dialogs::NFUA_LOGO_BLUE
+                }
+            }
+            "esports" => {
+                if i == 4 {
+                    (0x38, 0xbd, 0xf8)
+                } else {
+                    (0x00, 0x78, 0xd7)
+                }
+            }
+            "ua-dual" => {
+                if i < 6 {
+                    (0x00, 0x78, 0xff)
+                } else {
+                    (0xff, 0xd5, 0x00)
+                }
+            }
+            "ua-left-flag" => match i {
+                3 => (0x00, 0x78, 0xff),
+                6 => (0xff, 0xd5, 0x00),
+                _ => ink,
+            },
+            _ => ink,
+        };
+        squares[i] = Some(c);
+    }
+
+    if active_states.contains("game") {
+        let green = (0x2b, 0xd9, 0x4a);
+        squares = [
+            None,
+            Some(green),
+            None,
+            Some(green),
+            None,
+            Some(green),
+            None,
+            Some(green),
+            None,
+        ];
+    }
+
+    let safe_accent = theme::ensure_visible_on_bg(
+        accent,
+        if dark { (0x10, 0x10, 0x10) } else { (0xee, 0xee, 0xee) },
+        3.5,
+    );
+
+    if let Some(rp) = rule_pattern {
+        for i in 0..9 {
+            match rp.squares[i] {
+                SquareSpec::Base => {}
+                SquareSpec::Ink => squares[i] = Some(ink),
+                SquareSpec::Accent => squares[i] = Some(safe_accent),
+                SquareSpec::Off => {
+                    squares[i] = if rp.off_dark { Some(off_col) } else { None };
+                }
+                SquareSpec::Color(c) => squares[i] = Some(c),
+            }
+        }
+    }
+
+    if active_states.contains("mic") {
+        squares[4] = Some((0xe8, 0x22, 0x2b));
+    }
+    if active_states.contains("camera") {
+        squares[3] = Some((0x00, 0x80, 0x80));
+        squares[5] = Some((0x00, 0x80, 0x80));
+    }
+    if active_states.contains("clock-ringing") {
+        squares = [Some(safe_accent); 9];
+    }
+    squares
+}
+
+/// Sanitize a single loaded `LogoPattern` in place if it matches the prohibited tricolor under
+/// default dark/light taskbar ink & accent.
+fn sanitize_loaded_logo_pattern(pat: &mut LogoPattern) -> bool {
+    let empty_states = HashSet::new();
+    for (dark, ink) in [(true, (0xff, 0xff, 0xff)), (false, (0x18, 0x18, 0x18))] {
+        let resolved = resolve_start_logo_grid(
+            ink,
+            DEFAULT_ACCENT,
+            dark,
+            "all",
+            "mono",
+            &empty_states,
+            Some(pat),
+        );
+        if is_prohibited_tricolor_grid(&resolved) {
+            for (sq, col_opt) in pat.squares.iter_mut().zip(resolved.iter()) {
+                if let Some((r, g, b)) = *col_opt {
+                    *sq = SquareSpec::Color((255 - r, 255 - g, 255 - b));
+                }
+            }
+            pat.off_dark = false;
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_patterns_file(file: &mut LogoPatternsFile) {
+    for pat in file.patterns.values_mut() {
+        sanitize_loaded_logo_pattern(pat);
+    }
+}
+
+/// Enforce the 3×3 white/blue/red auto-inversion rule right before painting the Start button.
+#[allow(clippy::too_many_arguments)]
+fn sanitize_start_logo_for_draw(
+    ink: Rgb,
+    accent: Rgb,
+    dark: bool,
+    pattern: &str,
+    colours: &str,
+    active_states: &HashSet<String>,
+    rule_pattern: Option<LogoPattern>,
+) -> Option<LogoPattern> {
+    let resolved = resolve_start_logo_grid(
+        ink,
+        accent,
+        dark,
+        pattern,
+        colours,
+        active_states,
+        rule_pattern.as_ref(),
+    );
+    if !is_prohibited_tricolor_grid(&resolved) {
+        return rule_pattern;
+    }
+    let inverted: [SquareSpec; 9] = std::array::from_fn(|i| match resolved[i] {
+        Some((r, g, b)) => SquareSpec::Color((255 - r, 255 - g, 255 - b)),
+        None => SquareSpec::Off,
+    });
+    let (name, glow, anim, period_ms) = match rule_pattern {
+        Some(rp) => (rp.name, rp.glow, rp.anim, rp.period_ms),
+        None => ("sanitized".to_string(), None, LogoAnim::None, 2400),
+    };
+    Some(LogoPattern {
+        name,
+        squares: inverted,
+        off_dark: false,
+        glow,
+        anim,
+        period_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_safe_start_logo(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    size_px: i32,
+    ink: Rgb,
+    accent: Rgb,
+    dark: bool,
+    bar_bg: Rgb,
+    low_contrast: &str,
+    pattern: &str,
+    colours: &str,
+    active_states: &HashSet<String>,
+    rule_pattern: Option<LogoPattern>,
+    glow: Option<(Rgb, u8, [i32; 4])>,
+) {
+    let safe_rule = sanitize_start_logo_for_draw(
+        ink,
+        accent,
+        dark,
+        pattern,
+        colours,
+        active_states,
+        rule_pattern,
+    );
+    draw_start_logo_with_options(
+        surf,
+        cx,
+        cy,
+        size_px,
+        ink,
+        accent,
+        dark,
+        bar_bg,
+        low_contrast,
+        pattern,
+        colours,
+        active_states,
+        safe_rule.as_ref(),
+        glow,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Taskbar Daemon + Event-Driven Removable Drive & Window Cache Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct CachedWinMeta {
+    wanted: Option<bool>,
+    states: Option<(bool, bool, bool)>,
+    title: Option<String>,
+    app_id: Option<String>,
+    pid: Option<u32>,
+    icon_probed_px: Option<u32>,
+    icon: Option<IconRgba>,
+    event_mask_set: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayBarVisualItem {
+    id: String,
+    status: String,
+    icon_name: String,
+    icon_theme_path: String,
+    pixmap: Option<IconRgba>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TraySyncSig {
+    bar_visuals: Vec<TrayBarVisualItem>,
+    overflow_len: usize,
+    unread_count: u32,
+    own_watcher: bool,
+    all_keys: Vec<(String, u32)>,
+}
+
+impl TraySyncSig {
+    fn capture(d: &TaskbarDaemon) -> Self {
+        Self {
+            bar_visuals: d
+                .bar_tray_items
+                .iter()
+                .map(|it| TrayBarVisualItem {
+                    id: it.id.clone(),
+                    status: it.status.clone(),
+                    icon_name: it.icon_name.clone(),
+                    icon_theme_path: it.icon_theme_path.clone(),
+                    pixmap: it.pixmap.clone(),
+                })
+                .collect(),
+            overflow_len: d.overflow_tray_items.len(),
+            unread_count: d.unread_count,
+            own_watcher: d.sni_own_watcher,
+            all_keys: d
+                .sni_items
+                .iter()
+                .map(|it| (it.id.clone(), it.pid))
+                .collect(),
+        }
+    }
+}
+
+/// Event-driven removable drive change monitor (`NETLINK_KOBJECT_UEVENT` + `/proc/self/mounts`
+/// `POLLERR | POLLPRI` in production, raw `inotify` directory watch under `NFUA_REMOVABLE_ROOT`
+/// in integration tests). Avoids 2s idle timer wakeups on laptops!
+struct DriveMonitor {
+    uevent_fd: i32,
+    mounts_fd: i32,
+    test_inotify_fd: i32,
+    test_watch_fds: Vec<i32>,
+}
+
+impl DriveMonitor {
+    fn open() -> Self {
+        if let Ok(root_s) = env::var(crate::drives::ENV_ROOT) {
+            if !root_s.is_empty() {
+                return Self::open_test_root(Path::new(&root_s));
+            }
+        }
+        Self::open_live()
+    }
+
+    fn open_test_root(root: &Path) -> Self {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let mut watch_fds = Vec::new();
+        if fd >= 0 {
+            let mask = libc::IN_CREATE
+                | libc::IN_DELETE
+                | libc::IN_MOVED_TO
+                | libc::IN_CLOSE_WRITE
+                | libc::IN_MODIFY
+                | libc::IN_ATTRIB;
+            for sub in [
+                root.to_path_buf(),
+                root.join("sys"),
+                root.join("sys/block"),
+                root.join("proc"),
+            ] {
+                if sub.is_dir() {
+                    if let Ok(c) = std::ffi::CString::new(sub.to_string_lossy().as_bytes()) {
+                        let wd = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) };
+                        if wd >= 0 {
+                            watch_fds.push(wd);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            uevent_fd: -1,
+            mounts_fd: -1,
+            test_inotify_fd: fd,
+            test_watch_fds: watch_fds,
+        }
+    }
+
+    fn open_live() -> Self {
+        let uevent_fd = unsafe {
+            let fd = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            );
+            if fd >= 0 {
+                let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+                addr.nl_family = libc::AF_NETLINK as u16;
+                addr.nl_pid = 0;
+                addr.nl_groups = 1;
+                if libc::bind(
+                    fd,
+                    (&addr as *const libc::sockaddr_nl).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                ) != 0
+                {
+                    libc::close(fd);
+                    -1
+                } else {
+                    fd
+                }
+            } else {
+                -1
+            }
+        };
+        let mounts_fd = unsafe {
+            let c = c"/proc/self/mounts";
+            let fd = libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let mut buf = [0u8; 4096];
+                while libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) > 0 {}
+            }
+            fd
+        };
+        Self {
+            uevent_fd,
+            mounts_fd,
+            test_inotify_fd: -1,
+            test_watch_fds: Vec::new(),
+        }
+    }
+
+    fn has_event_fds(&self) -> bool {
+        self.uevent_fd >= 0 || self.mounts_fd >= 0 || (self.test_inotify_fd >= 0 && !self.test_watch_fds.is_empty())
+    }
+
+    fn drain_uevent(&self) -> bool {
+        if self.uevent_fd < 0 {
+            return false;
+        }
+        let mut interesting = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::recv(self.uevent_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n <= 0 {
+                break;
+            }
+            let txt = String::from_utf8_lossy(&buf[..n as usize]);
+            if txt.contains("SUBSYSTEM=block")
+                || txt.contains("SUBSYSTEM=usb")
+                || txt.contains("SUBSYSTEM=scsi")
+            {
+                interesting = true;
+            }
+        }
+        interesting
+    }
+
+    fn drain_mounts(&self) {
+        if self.mounts_fd >= 0 {
+            unsafe {
+                libc::lseek(self.mounts_fd, 0, libc::SEEK_SET);
+                let mut buf = [0u8; 4096];
+                while libc::read(self.mounts_fd, buf.as_mut_ptr().cast(), buf.len()) > 0 {}
+            }
+        }
+    }
+
+    fn drain_test_inotify(&mut self) -> bool {
+        if self.test_inotify_fd < 0 {
+            return false;
+        }
+        let mut any = false;
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.test_inotify_fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            any = true;
+        }
+        any
+    }
+}
+
+impl Drop for DriveMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            if self.uevent_fd >= 0 {
+                libc::close(self.uevent_fd);
+            }
+            if self.mounts_fd >= 0 {
+                libc::close(self.mounts_fd);
+            }
+            if self.test_inotify_fd >= 0 {
+                libc::close(self.test_inotify_fd);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SniMiddlePress {
+    bus: String,
+    path: String,
+    from_bar: bool,
+}
 
 struct TaskbarDaemon {
     conn: Rc<RustConnection>,
@@ -973,6 +2571,8 @@ struct TaskbarDaemon {
     scale: f32,
     atoms: Atoms,
     pkeys: PhysicalKeys,
+    super_digits: super_keys::SuperDigitKeys,
+    super_space: super_keys::SuperSpaceKeys,
     win: Window,
     gc: u32,
     surface: ShmSurface,
@@ -982,8 +2582,14 @@ struct TaskbarDaemon {
     raw_cfg: Map<String, Value>,
     cfg: TaskbarConfig,
     theme_cache: ThemeCache,
+    shell_theme_sig: Option<common_cfg::FileSig>,
+    locale_sig: Option<common_cfg::FileSig>,
     theme_mode: ThemeMode,
     ui_style: UiStyle,
+    /// Shell Modern design tokens while `UiStyle::Modern` is active (Titanium Neon bar look).
+    modern_tokens: Option<ModernTokens>,
+    /// Set when a popup-side `current_ui_style()` consumed a theme change the bar hasn't seen yet.
+    theme_dirty: bool,
     accent_rgb: Rgb,
     theme_custom_bg: Option<Rgb>,
     smoothing: FontSmoothing,
@@ -996,10 +2602,18 @@ struct TaskbarDaemon {
     bar_drag: Option<BarDragState>,
     tray_drag: Option<TrayDragState>,
     task_drag: Option<TaskDragState>,
+    bar_press: Option<(u8, String)>,
+    sni_middle_press: Option<SniMiddlePress>,
+    sni_right_press: Option<SniMiddlePress>,
+    task_middle_press: Option<String>,
+    overflow_hover_since: Option<Instant>,
     xdnd_state: XdndHoverState,
     tracked_windows: HashMap<Window, TrackedWindow>,
+    win_meta_cache: HashMap<Window, CachedWinMeta>,
     window_order: Vec<Window>,
     wall_entries: HashMap<Window, WallEntry>,
+    wall_pidfds: wall::WallPidMonitor,
+    last_wall_fallback_poll: Instant,
     last_wall_action: Option<WallActionResult>,
     buttons: Vec<TaskButton>,
     task_order: Vec<String>,
@@ -1018,15 +2632,34 @@ struct TaskbarDaemon {
     network: NetworkState,
     battery: Option<BatteryInfo>,
     device_batteries: Vec<DeviceBattery>,
-    bluez_batteries: Arc<Mutex<Vec<DeviceBattery>>>,
+    bluez_batteries: Vec<DeviceBattery>,
+    cached_power_profile: String,
+    cached_backlight: Option<u8>,
+    battery_refresher: BatteryRefresher,
     last_battery_poll: Instant,
     drives: Vec<RemovableDrive>,
+    drive_monitor: DriveMonitor,
     last_drives_poll: Instant,
     drives_popup: DrivesFlyoutPopup,
     solar_loc: (f64, f64, String),
     solar_state: Option<SolarState>,
     last_solar_min: i64,
     active_logo_states: HashMap<String, Option<Instant>>,
+    gamemode_on: bool,
+    remote_active_viewer: Option<String>,
+    logo_clock_cfg: StartLogoClockConfig,
+    clock_snapshot: ClockStateSnapshot,
+    clock_blink_dimmed: bool,
+    clock_next_blink_at: Option<Instant>,
+    clock_last_lit: Option<usize>,
+    clock_ringing_since: Option<Instant>,
+    clock_ringing_frame: usize,
+    clock_last_step_at: Option<Instant>,
+    overlay_snapshot: OverlayStateSnapshot,
+    rule_file_states: HashSet<String>,
+    logo_anim_epoch: Instant,
+    last_logo_anim_paint: Instant,
+    watched_paths: Vec<PathBuf>,
     logo_patterns: LogoPatternsFile,
     logo_patterns_error: Option<String>,
     logo_rule_winner: Option<(usize, String)>,
@@ -1056,8 +2689,11 @@ struct TaskbarDaemon {
     clock_popup: ClockFlyoutPopup,
     calendar: CalendarStore,
     volume_popup: VolumeFlyoutPopup,
-    audio_routes: audio_route::RouteWatcher,
+    /// The open flyout waits for a quiet moment (no drag, menu or volume request out) to
+    /// show the sound server's latest state.
+    mixer_dirty: bool,
     battery_popup: BatteryFlyoutPopup,
+    lang_overlay: LangOverlayPopup,
     last_clock_key: String,
     last_sys_poll: Instant,
     redraw_count: u64,
@@ -1083,9 +2719,13 @@ impl TaskbarDaemon {
         let atoms = Atoms::intern(&conn)?;
         let pkeys = PhysicalKeys::from_connection(&conn);
 
+        let (mon_rect, screen_size) = query_primary_monitor(&conn, screen_num);
         let raw_cfg = common_cfg::read(&config_path());
-        let cfg = TaskbarConfig::from_raw(&raw_cfg);
+        let cfg = TaskbarConfig::from_raw_for_display(&raw_cfg, mon_rect[3], scale);
+        i18n::reload_active_locale();
         let theme_cache = ThemeCache::new();
+        let shell_theme_sig = common_cfg::signature(&theme::theme_file());
+        let locale_sig = common_cfg::signature(&i18n::locale_file());
         let snap = theme_cache.snapshot().clone();
         let theme_mode = snap.shell_mode;
         let ui_style = theme_cache.ui_style();
@@ -1100,7 +2740,6 @@ impl TaskbarDaemon {
             });
         }
 
-        let (mon_rect, screen_size) = query_primary_monitor(&conn, screen_num);
         let bar_rect = compute_bar_rect_on_monitor(&cfg, mon_rect, scale);
 
         let win = conn.generate_id().map_err(|e| format!("gen id: {e}"))?;
@@ -1148,25 +2787,21 @@ impl TaskbarDaemon {
         );
 
         let mut surface = ShmSurface::new(&conn);
+        surface.enable_double_buffer(&conn);
         surface.ensure_size(&conn, bar_rect[2].max(1) as u32, bar_rect[3].max(1) as u32);
         let cursors = CursorManager::new(&conn, screen_num, scale);
         let preview_popup = WindowPreviewPopup::new(&conn);
         let hard_edge = HardEdgeGuard::new(&conn);
 
-        let watch_paths = vec![
-            config_path(),
-            logo_patterns_path(),
-            theme::theme_file(),
-            theme::fonts_file(),
-            startmenu_state_path(),
-            taskview_state_path(),
-            gamemode_state_path(),
-            presets_state_path(),
-        ];
-        let watcher = FileWatcher::new(&watch_paths).ok();
+        let logo_clock_cfg = StartLogoClockConfig::from_raw(&raw_cfg);
+        let watched_paths = Self::build_watch_paths(&raw_cfg, &logo_clock_cfg);
+        let watcher = FileWatcher::new(&watched_paths).ok();
 
         let (logo_patterns, logo_patterns_error) = match read_patterns_file(&logo_patterns_path()) {
-            Ok(data) => (data, None),
+            Ok(mut data) => {
+                sanitize_patterns_file(&mut data);
+                (data, None)
+            }
             Err(e) => (LogoPatternsFile::default(), Some(e)),
         };
 
@@ -1184,23 +2819,20 @@ impl TaskbarDaemon {
         let xkb_layouts = read_xkb_layouts(&conn, root, atoms.xkb_rules_names);
         let xkb_group = xkb.as_ref().map(|x| x.active_group()).unwrap_or(0);
 
-        let mut audio = AudioState::default();
-        audio.refresh();
+        let audio = AudioState::connect(logo_clock_cfg.mic_ignore.clone());
         let mut network = NetworkState::default();
         network.refresh();
-        let battery = read_battery();
-        let device_batteries = read_device_batteries();
-        let bluez_batteries: Arc<Mutex<Vec<DeviceBattery>>> = Arc::new(Mutex::new(Vec::new()));
-        if !is_dryrun() && !paths::in_test() && !paths::in_automation() {
-            let slot = Arc::clone(&bluez_batteries);
-            let _ = std::thread::Builder::new()
-                .name("nfua-bt-bat".into())
-                .spawn(move || {
-                    let devs = read_bluez_device_batteries();
-                    if let Ok(mut g) = slot.lock() {
-                        *g = devs;
-                    }
-                });
+        let (battery, device_batteries) = read_power_supply_snapshot();
+        let bluez_batteries = Vec::new();
+        let battery_refresher = BatteryRefresher::new();
+        let want_bt = !is_dryrun()
+            && !paths::in_test()
+            && !paths::in_automation()
+            && has_bluetooth_adapter();
+        let want_flyout_prefetch =
+            battery.is_some() && !is_dryrun() && !paths::in_test() && !paths::in_automation();
+        if want_bt || want_flyout_prefetch {
+            battery_refresher.trigger(want_bt, want_flyout_prefetch);
         }
 
         let solar_loc = resolve_location(cfg.solar_lat, cfg.solar_lon);
@@ -1222,6 +2854,8 @@ impl TaskbarDaemon {
             scale,
             atoms,
             pkeys,
+            super_digits: super_keys::SuperDigitKeys::default(),
+            super_space: super_keys::SuperSpaceKeys::default(),
             win,
             gc,
             surface,
@@ -1231,8 +2865,12 @@ impl TaskbarDaemon {
             raw_cfg,
             cfg,
             theme_cache,
+            shell_theme_sig,
+            locale_sig,
             theme_mode,
             ui_style,
+            modern_tokens: shell_modern_tokens(ui_style),
+            theme_dirty: false,
             accent_rgb,
             theme_custom_bg,
             smoothing,
@@ -1245,10 +2883,18 @@ impl TaskbarDaemon {
             bar_drag: None,
             tray_drag: None,
             task_drag: None,
+            bar_press: None,
+            sni_middle_press: None,
+            sni_right_press: None,
+            task_middle_press: None,
+            overflow_hover_since: None,
             xdnd_state,
             tracked_windows: HashMap::new(),
+            win_meta_cache: HashMap::new(),
             window_order: Vec::new(),
             wall_entries: HashMap::new(),
+            wall_pidfds: wall::WallPidMonitor::new(),
+            last_wall_fallback_poll: Instant::now(),
             last_wall_action: None,
             buttons: Vec::new(),
             task_order: Vec::new(),
@@ -1268,14 +2914,33 @@ impl TaskbarDaemon {
             battery,
             device_batteries,
             bluez_batteries,
+            cached_power_profile: "balanced".into(),
+            cached_backlight: None,
+            battery_refresher,
             last_battery_poll: Instant::now(),
             drives,
+            drive_monitor: DriveMonitor::open(),
             last_drives_poll: Instant::now(),
             drives_popup: DrivesFlyoutPopup::new(),
             solar_loc,
             solar_state,
             last_solar_min: 0,
             active_logo_states: HashMap::new(),
+            gamemode_on: false,
+            remote_active_viewer: None,
+            logo_clock_cfg,
+            clock_snapshot: ClockStateSnapshot::default(),
+            clock_blink_dimmed: false,
+            clock_next_blink_at: None,
+            clock_last_lit: None,
+            clock_ringing_since: None,
+            clock_ringing_frame: 0,
+            clock_last_step_at: None,
+            overlay_snapshot: OverlayStateSnapshot::default(),
+            rule_file_states: HashSet::new(),
+            logo_anim_epoch: Instant::now(),
+            last_logo_anim_paint: Instant::now(),
+            watched_paths,
             logo_patterns,
             logo_patterns_error,
             logo_rule_winner: None,
@@ -1305,8 +2970,9 @@ impl TaskbarDaemon {
             clock_popup: ClockFlyoutPopup::new(),
             calendar,
             volume_popup: VolumeFlyoutPopup::new(),
-            audio_routes: Default::default(),
+            mixer_dirty: false,
             battery_popup: BatteryFlyoutPopup::new(),
+            lang_overlay: LangOverlayPopup::new(),
             last_clock_key: String::new(),
             last_sys_poll: Instant::now(),
             redraw_count: 0,
@@ -1334,14 +3000,26 @@ impl TaskbarDaemon {
     }
 
     fn current_palette(&self) -> ResolvedPalette {
-        ResolvedPalette::resolve(
+        let titanium = self.modern_tokens.as_ref().filter(|_| self.titanium());
+        ResolvedPalette::resolve_styled(
             self.theme_mode,
             self.cfg.style,
             self.cfg.accent,
             self.accent_rgb,
             self.theme_custom_bg,
             &self.cfg.colors,
+            titanium,
         )
+    }
+
+    /// Modern bar style under the shell-wide Modern (Titanium Neon) UI style.
+    fn titanium(&self) -> bool {
+        palette::uses_titanium(self.cfg.style, self.ui_style)
+    }
+
+    /// Rounded hover / active tile radius in physical px for the Modern bar style.
+    fn tile_radius_px(&self) -> f32 {
+        (palette::tile_radius_lpx(self.titanium()) as f32 * self.scale).round()
     }
 
     fn apply_dock_properties(&self, update_struts: bool) {
@@ -1515,6 +3193,33 @@ impl TaskbarDaemon {
         }
     }
 
+    fn build_watch_paths(
+        raw_cfg: &Map<String, Value>,
+        clock_cfg: &StartLogoClockConfig,
+    ) -> Vec<PathBuf> {
+        let mut out = vec![
+            config_path(),
+            logo_patterns_path(),
+            theme::theme_file(),
+            theme::fonts_file(),
+            i18n::locale_file(),
+            paths::shell_file("region.json"),
+            startmenu_state_path(),
+            taskview_state_path(),
+            gamemode_state_path(),
+            presets_state_path(),
+            clock_state_path(raw_cfg),
+            overlay_state_path(),
+            remote_active_state_path(),
+        ];
+        for r in &clock_cfg.file_rules {
+            if !out.contains(&r.path) {
+                out.push(r.path.clone());
+            }
+        }
+        out
+    }
+
     fn refresh_runtime_states(&mut self) {
         let was_start_open = self.startmenu_open;
         self.startmenu_open = fs::read_to_string(startmenu_state_path())
@@ -1529,27 +3234,245 @@ impl TaskbarDaemon {
             .unwrap_or(false);
         if let Ok(raw) = fs::read_to_string(gamemode_state_path()) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if v.get("on").and_then(|b| b.as_bool()).unwrap_or(false) {
-                    self.active_logo_states.insert("game".into(), None);
-                } else {
-                    self.active_logo_states.remove("game");
-                }
+                self.gamemode_on = v.get("on").and_then(|b| b.as_bool()).unwrap_or(false);
             }
+        } else {
+            self.gamemode_on = false;
         }
         if let Ok(raw) = fs::read_to_string(presets_state_path()) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 let act = v.get("active").and_then(|s| s.as_str()).unwrap_or("");
                 if !act.is_empty() && act != "normal" {
                     self.active_preset = Some(act.to_string());
-                    self.active_logo_states
-                        .insert(format!("preset-{act}"), None);
                 } else {
                     self.active_preset = None;
-                    self.active_logo_states
-                        .retain(|s, _| !s.starts_with("preset-"));
+                }
+            }
+        } else {
+            self.active_preset = None;
+        }
+
+        if let Some(snap) = ClockStateSnapshot::from_file(&clock_state_path(&self.raw_cfg)) {
+            self.clock_snapshot = snap;
+        }
+        self.overlay_snapshot = OverlayStateSnapshot::from_file(&overlay_state_path());
+        let prev_remote_active = self.remote_active_viewer.clone();
+        self.remote_active_viewer = read_remote_active_viewer(&remote_active_state_path());
+        if self.remote_active_viewer != prev_remote_active
+            && self.tooltip_popup.visible()
+            && self.hover_part.as_deref() == Some("start")
+        {
+            self.tooltip_popup.hide(&self.conn);
+        }
+        let ignore_ov_loop = self.overlay_snapshot.mic_open && self.overlay_snapshot.mic_muted;
+        self.audio
+            .link
+            .update_mic_policy(self.logo_clock_cfg.mic_ignore.clone(), ignore_ov_loop);
+
+        let mut fstates = HashSet::new();
+        for rule in &self.logo_clock_cfg.file_rules {
+            let hit = match fs::read_to_string(&rule.path) {
+                Ok(raw) => {
+                    if let Some(ref k) = rule.key {
+                        serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.get(k).and_then(Value::as_bool))
+                            .unwrap_or(false)
+                    } else {
+                        !raw.trim().is_empty()
+                    }
+                }
+                Err(_) => false,
+            };
+            if hit {
+                fstates.insert(rule.state.clone());
+            }
+        }
+        self.rule_file_states = fstates;
+        self.sync_clock_timers(wall_secs_now(), Instant::now());
+    }
+
+    fn sync_clock_timers(&mut self, now_wall: f64, now_mono: Instant) {
+        let show = self.logo_clock_cfg.enabled && self.clock_snapshot.show_on_logo;
+        if show && !self.clock_snapshot.ringing.is_empty() {
+            if self.clock_ringing_since.is_none() {
+                self.clock_ringing_since = Some(now_mono);
+                self.clock_ringing_frame = 0;
+                self.clock_last_step_at = Some(now_mono);
+            }
+        } else {
+            self.clock_ringing_since = None;
+            self.clock_ringing_frame = 0;
+            self.clock_last_step_at = None;
+        }
+
+        if show {
+            if let Some(ref act) = self.clock_snapshot.active {
+                if act.total > 0.0 && !act.paused {
+                    let left = act.left_at(now_wall);
+                    self.clock_last_lit = Some(clock_lit_squares(left, act.total));
+                    if self.logo_clock_cfg.tick_blink {
+                        if self.clock_next_blink_at.is_none() {
+                            let frac = left - left.floor();
+                            let wait = if self.clock_blink_dimmed {
+                                0.25
+                            } else if frac > 0.02 {
+                                frac
+                            } else {
+                                1.0
+                            };
+                            self.clock_next_blink_at =
+                                Some(now_mono + Duration::from_millis((wait * 1000.0).max(20.0) as u64));
+                        }
+                    } else {
+                        self.clock_blink_dimmed = false;
+                        self.clock_next_blink_at = None;
+                    }
+                    return;
                 }
             }
         }
+        self.clock_last_lit = None;
+        self.clock_blink_dimmed = false;
+        self.clock_next_blink_at = None;
+    }
+
+    fn current_clock_layers(&self, now_wall: f64) -> (Option<[SquareSpec; 9]>, Option<[SquareSpec; 9]>) {
+        if !self.logo_clock_cfg.enabled || !self.clock_snapshot.show_on_logo {
+            return (None, None);
+        }
+        let clock_layer = self.clock_snapshot.active.as_ref().and_then(|act| {
+            if act.total <= 0.0 {
+                return None;
+            }
+            let left = act.left_at(now_wall);
+            let lit = clock_lit_squares(left, act.total);
+            let dim = !act.paused && self.logo_clock_cfg.tick_blink && self.clock_blink_dimmed;
+            Some(clock_ring_squares(lit, act.paused, dim, &self.logo_clock_cfg))
+        });
+        let ringing_layer = (!self.clock_snapshot.ringing.is_empty()).then(|| {
+            clock_sweep_squares(self.clock_ringing_frame, self.logo_clock_cfg.done_colors)
+        });
+        (clock_layer, ringing_layer)
+    }
+
+    fn is_recording_active(&self) -> bool {
+        let (_, mic_rec) = self.audio.link.mic_state();
+        self.overlay_snapshot.recording
+            || mic_rec
+            || self.active_logo_states.contains_key("recording")
+            || self.rule_file_states.contains("recording")
+    }
+
+    fn is_mic_active(&self) -> bool {
+        let (mic_on, _) = self.audio.link.mic_state();
+        let ov_mic = self.overlay_snapshot.mic_open && !self.overlay_snapshot.mic_muted;
+        mic_on
+            || ov_mic
+            || self.active_logo_states.contains_key("mic")
+            || self.rule_file_states.contains("mic")
+    }
+
+    fn has_continuous_logo_anim(&self) -> bool {
+        let priv_on = self.logo_clock_cfg.logo_privacy;
+        if self.is_recording_active() && (self.cfg.logo_effects || priv_on) {
+            return true;
+        }
+        if !self.cfg.logo_effects {
+            return false;
+        }
+        if self
+            .winning_logo_pattern()
+            .is_some_and(|p| p.anim != LogoAnim::None)
+        {
+            return true;
+        }
+        let start_hovered = self.hover_part.as_deref() == Some("start")
+            || self.active_logo_states.contains_key("hover");
+        self.cfg.hover_glow && self.cfg.glow_pulse && start_hovered
+    }
+
+    fn next_logo_anim_timeout_ms(&self, now_wall: f64, now_mono: Instant) -> Option<i32> {
+        let mut best: Option<i32> = None;
+        let mut consider = |ms: i32| {
+            let clamped = ms.max(10);
+            best = Some(best.map_or(clamped, |prev| prev.min(clamped)));
+        };
+        if self.has_continuous_logo_anim() {
+            consider(LOGO_ANIM_TICK_MS as i32);
+        }
+        if self.cfg.logo_effects && self.logo_clock_cfg.enabled && self.clock_snapshot.show_on_logo {
+            if let Some(last_step) = self.clock_last_step_at {
+                if self.clock_ringing_since.is_some() {
+                    let step = Duration::from_millis(self.logo_clock_cfg.step_ms);
+                    let rem = step
+                        .saturating_sub(now_mono.saturating_duration_since(last_step))
+                        .as_millis() as i32;
+                    consider(rem);
+                }
+            }
+            if let Some(ref act) = self.clock_snapshot.active {
+                if act.total > 0.0 && !act.paused {
+                    let left = act.left_at(now_wall);
+                    let lit = clock_lit_squares(left, act.total);
+                    if lit > 0 {
+                        let wait_s = left - ((lit - 1) as f64) * act.total / 8.0;
+                        let wait_ms = (wait_s * 1000.0).ceil().max(20.0) as i32 + 30;
+                        consider(wait_ms);
+                    }
+                    if let Some(nxt_blink) = self.clock_next_blink_at {
+                        let rem = nxt_blink.saturating_duration_since(now_mono).as_millis() as i32;
+                        consider(rem);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn tick_logo_animations(&mut self, now_wall: f64, now_mono: Instant) -> bool {
+        let mut need_paint = false;
+        if self.cfg.logo_effects && self.logo_clock_cfg.enabled && self.clock_snapshot.show_on_logo {
+            if self.clock_ringing_since.is_some() {
+                let step = Duration::from_millis(self.logo_clock_cfg.step_ms);
+                if let Some(last_step) = self.clock_last_step_at {
+                    if now_mono.duration_since(last_step) >= step {
+                        self.clock_ringing_frame = (self.clock_ringing_frame + 1) % 16;
+                        self.clock_last_step_at = Some(now_mono);
+                        need_paint = true;
+                    }
+                }
+            }
+            if let Some(ref act) = self.clock_snapshot.active {
+                if act.total > 0.0 && !act.paused {
+                    let left = act.left_at(now_wall);
+                    let lit = clock_lit_squares(left, act.total);
+                    if self.clock_last_lit != Some(lit) {
+                        self.clock_last_lit = Some(lit);
+                        need_paint = true;
+                    }
+                    if self.logo_clock_cfg.tick_blink {
+                        if let Some(nxt) = self.clock_next_blink_at {
+                            if now_mono >= nxt {
+                                self.clock_blink_dimmed = !self.clock_blink_dimmed;
+                                let next_wait = if self.clock_blink_dimmed { 250 } else { 750 };
+                                self.clock_next_blink_at =
+                                    Some(now_mono + Duration::from_millis(next_wait));
+                                need_paint = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.has_continuous_logo_anim()
+            && now_mono.duration_since(self.last_logo_anim_paint)
+                >= Duration::from_millis(LOGO_ANIM_TICK_MS)
+        {
+            self.last_logo_anim_paint = now_mono;
+            need_paint = true;
+        }
+        need_paint
     }
 
     fn set_logo_state(&mut self, name: &str, on: bool, seconds: u32) {
@@ -1587,12 +3510,39 @@ impl TaskbarDaemon {
     }
 
     fn active_logo_state_names(&self) -> HashSet<String> {
-        self.active_logo_states.keys().cloned().collect()
+        let mut out: HashSet<String> = self.active_logo_states.keys().cloned().collect();
+        if self.gamemode_on {
+            out.insert("game".into());
+        }
+        if let Some(ref p) = self.active_preset {
+            out.insert(format!("preset-{p}"));
+        }
+        if self.is_mic_active() {
+            out.insert("mic".into());
+        }
+        if self.is_recording_active() {
+            out.insert("recording".into());
+        }
+        if self.overlay_snapshot.replay {
+            out.insert("replay".into());
+        }
+        for s in &self.rule_file_states {
+            out.insert(s.clone());
+        }
+        let (clock_l, ring_l) = self.current_clock_layers(wall_secs_now());
+        if clock_l.is_some() {
+            out.insert("clock".into());
+        }
+        if ring_l.is_some() {
+            out.insert("clock-ringing".into());
+        }
+        out
     }
 
     fn reload_logo_patterns(&mut self) {
         match read_patterns_file(&logo_patterns_path()) {
-            Ok(data) => {
+            Ok(mut data) => {
+                sanitize_patterns_file(&mut data);
                 self.logo_patterns = data;
                 self.logo_patterns_error = None;
             }
@@ -1723,9 +3673,22 @@ impl TaskbarDaemon {
             let _ = self.conn.map_window(self.win);
             self.bar_mapped = true;
             self.assert_ewmh_dock_state();
-            let _ = self
-                .surface
-                .present(&self.conn, self.win, self.gc, self.depth);
+            if initial {
+                let _ = self
+                    .surface
+                    .present_and_swap(&self.conn, self.win, self.gc, self.depth);
+            } else {
+                let _ = self.surface.present_rect(
+                    &self.conn,
+                    self.win,
+                    self.gc,
+                    self.depth,
+                    0,
+                    0,
+                    self.surface.width() as i32,
+                    self.surface.height() as i32,
+                );
+            }
         }
         let _ = self.conn.flush();
     }
@@ -1773,6 +3736,10 @@ impl TaskbarDaemon {
         if self.drives_popup.visible() {
             self.drives_popup.hide(&self.conn);
             closed.push("DrivesFlyoutPopup".into());
+        }
+        if self.lang_overlay.visible() {
+            self.lang_overlay.hide(&self.conn);
+            closed.push("LangOverlayPopup".into());
         }
         self.preview_hide_at = None;
         self.pointer_in_preview = false;
@@ -2130,7 +4097,7 @@ impl TaskbarDaemon {
     fn resolve_sni_icon(&mut self, item: &SniItem, target_px: u32) -> Option<IconRgba> {
         // Pixmaps are stored at the bar icon size, so one that fills a bar slot is not low-res
         // even for a slightly larger target such as the drag ghost.
-        let bar_px = (16.0 * self.scale).round().max(16.0) as u32;
+        let bar_px = tray_icon_px(self.scale);
         let loader = &mut self.icon_loader;
         resolve_sni_icon_with(item, target_px, target_px.min(bar_px), &mut |key, px| {
             loader.load(key, px).map(|p| IconRgba {
@@ -2161,15 +4128,24 @@ impl TaskbarDaemon {
     // ---- EWMH Window Tracking + R25 Hidden-Process Wall ----
 
     fn query_ewmh_window_list(&self) -> (Vec<Window>, Window) {
-        let mut wins = Vec::new();
-        if let Ok(cookie) = self.conn.get_property(
+        let list_cookie = self.conn.get_property(
             false,
             self.root,
             self.atoms.client_list,
             AtomEnum::WINDOW,
             0,
             256,
-        ) {
+        );
+        let active_cookie = self.conn.get_property(
+            false,
+            self.root,
+            self.atoms.active_window,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        );
+        let mut wins = Vec::new();
+        if let Ok(cookie) = list_cookie {
             if let Ok(reply) = cookie.reply() {
                 if let Some(iter) = reply.value32() {
                     for w in iter {
@@ -2180,7 +4156,12 @@ impl TaskbarDaemon {
                 }
             }
         }
-        (wins, self.query_active_window().unwrap_or(0))
+        let active = active_cookie
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+            .unwrap_or(0);
+        (wins, active)
     }
 
     /// Live `_NET_ACTIVE_WINDOW` (`None` when the property cannot be read).
@@ -2194,142 +4175,59 @@ impl TaskbarDaemon {
         Some(reply.value32().and_then(|mut it| it.next()).unwrap_or(0))
     }
 
-    fn is_wanted_window(&self, w: Window) -> bool {
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, self.atoms.wm_window_type, AtomEnum::ATOM, 0, 16)
-        {
-            if let Ok(r) = c.reply() {
-                if let Some(it) = r.value32() {
-                    for a in it {
-                        if a == self.atoms.wm_window_type_dock
-                            || a == self.atoms.wm_window_type_desktop
-                            || a == self.atoms.wm_window_type_splash
-                            || a == self.atoms.wm_window_type_menu
-                            || a == self.atoms.wm_window_type_toolbar
-                        {
-                            return false;
-                        }
-                    }
-                }
+    fn parse_wanted_window_atoms(&self, vals: &[u32]) -> bool {
+        for &a in vals {
+            if a == self.atoms.wm_window_type_dock
+                || a == self.atoms.wm_window_type_desktop
+                || a == self.atoms.wm_window_type_splash
+                || a == self.atoms.wm_window_type_menu
+                || a == self.atoms.wm_window_type_toolbar
+            {
+                return false;
             }
         }
         true
     }
 
-    fn read_window_title(&self, w: Window) -> String {
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, self.atoms.wm_name, self.atoms.utf8_string, 0, 128)
-        {
-            if let Ok(r) = c.reply() {
-                if !r.value.is_empty() {
-                    if let Ok(s) = String::from_utf8(r.value) {
-                        let t = s.trim_end_matches('\0').trim().to_string();
-                        if !t.is_empty() {
-                            return t;
-                        }
-                    }
-                }
+    fn parse_wm_class_bytes(w: Window, value: &[u8]) -> String {
+        let parts: Vec<&str> = value
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .collect();
+        if let (Some(inst), Some(cls)) = (parts.first(), parts.last()) {
+            let inst_low = inst.to_lowercase();
+            let cls_low = cls.to_lowercase();
+            if inst_low.starts_with("nfua-")
+                || (inst_low != cls_low && inst_low.starts_with(&format!("{cls_low}-")))
+            {
+                return inst_low;
             }
+            return cls_low;
         }
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
-        {
-            if let Ok(r) = c.reply() {
-                let t = String::from_utf8_lossy(&r.value)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string();
-                if !t.is_empty() {
-                    return t;
-                }
-            }
-        }
-        "Window".into()
-    }
-
-    fn read_window_class(&self, w: Window) -> String {
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
-        {
-            if let Ok(r) = c.reply() {
-                let parts: Vec<&str> = r
-                    .value
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .filter_map(|s| std::str::from_utf8(s).ok())
-                    .collect();
-                // Prefer hyphenated NFUA applet instance names (e.g. "nfua-explorer", "nfua-settings")
-                // and more specific channel/profile instance names (e.g. "google-chrome-canary" when
-                // class is "Google-chrome") over generic PascalCase class names so pins & icons match 1:1!
-                if let (Some(inst), Some(cls)) = (parts.first(), parts.last()) {
-                    let inst_low = inst.to_lowercase();
-                    let cls_low = cls.to_lowercase();
-                    if inst_low.starts_with("nfua-")
-                        || (inst_low != cls_low && inst_low.starts_with(&format!("{cls_low}-")))
-                    {
-                        return inst_low;
-                    }
-                    return cls_low;
-                }
-                if let Some(cls) = parts.last() {
-                    return cls.to_lowercase();
-                }
-            }
+        if let Some(cls) = parts.last() {
+            return cls.to_lowercase();
         }
         format!("win-{w}")
     }
 
-    fn read_window_pid(&self, w: Window) -> u32 {
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, self.atoms.wm_pid, AtomEnum::CARDINAL, 0, 1)
-        {
-            if let Ok(r) = c.reply() {
-                if let Some(mut it) = r.value32() {
-                    return it.next().unwrap_or(0);
-                }
-            }
-        }
-        0
-    }
-
-    fn read_window_states(&self, w: Window) -> (bool, bool, bool) {
+    fn parse_window_states_atoms(&self, vals: &[u32]) -> (bool, bool, bool) {
         let mut skip = false;
         let mut urgent = false;
         let mut minimized = false;
-        if let Ok(c) =
-            self.conn
-                .get_property(false, w, self.atoms.wm_state, AtomEnum::ATOM, 0, 32)
-        {
-            if let Ok(r) = c.reply() {
-                if let Some(it) = r.value32() {
-                    for a in it {
-                        if a == self.atoms.wm_state_skip_taskbar {
-                            skip = true;
-                        } else if a == self.atoms.wm_state_demands_attention {
-                            urgent = true;
-                        } else if a == self.atoms.wm_state_hidden {
-                            minimized = true;
-                        }
-                    }
-                }
+        for &a in vals {
+            if a == self.atoms.wm_state_skip_taskbar {
+                skip = true;
+            } else if a == self.atoms.wm_state_demands_attention {
+                urgent = true;
+            } else if a == self.atoms.wm_state_hidden {
+                minimized = true;
             }
         }
         (skip, urgent, minimized)
     }
 
-    fn read_window_icon(&self, w: Window, target_px: u32) -> Option<IconRgba> {
-        let reply = self
-            .conn
-            .get_property(false, w, self.atoms.wm_icon, AtomEnum::CARDINAL, 0, 65536)
-            .ok()?
-            .reply()
-            .ok()?;
-        let data: Vec<u32> = reply.value32()?.collect();
+    fn decode_window_icon_words(data: &[u32], target_px: u32) -> Option<IconRgba> {
         let mut pos = 0usize;
         let mut best_ge: Option<(u32, u32, usize)> = None;
         let mut best_lt: Option<(u32, u32, usize)> = None;
@@ -2341,10 +4239,10 @@ impl TaskbarDaemon {
                 break;
             }
             if iw >= target_px {
-                if best_ge.map_or(true, |(bw, _, _)| iw < bw) {
+                if best_ge.is_none_or(|(bw, _, _)| iw < bw) {
                     best_ge = Some((iw, ih, pos + 2));
                 }
-            } else if best_lt.map_or(true, |(bw, _, _)| iw > bw) {
+            } else if best_lt.is_none_or(|(bw, _, _)| iw > bw) {
                 best_lt = Some((iw, ih, pos + 2));
             }
             pos += 2 + n;
@@ -2358,6 +4256,111 @@ impl TaskbarDaemon {
             rgba.push(((argb >> 24) & 0xff) as u8);
         }
         Some(scale_rgba(&rgba, iw, ih, target_px))
+    }
+
+    fn read_window_title(&self, w: Window) -> String {
+        if let Ok(c) = self.conn.get_property(false, w, self.atoms.wm_name, self.atoms.utf8_string, 0, 128) {
+            if let Ok(r) = c.reply() {
+                if !r.value.is_empty() {
+                    if let Ok(s) = String::from_utf8(r.value) {
+                        let t = s.trim_end_matches('\0').trim().to_string();
+                        if !t.is_empty() {
+                            return t;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(c) = self.conn.get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128) {
+            if let Ok(r) = c.reply() {
+                let t = String::from_utf8_lossy(&r.value).trim_end_matches('\0').trim().to_string();
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        "Window".into()
+    }
+
+    fn read_window_class(&self, w: Window) -> String {
+        self.conn
+            .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| Self::parse_wm_class_bytes(w, &r.value))
+            .unwrap_or_else(|| format!("win-{w}"))
+    }
+
+    /// Kernel-verified window PID via `XResQueryClientIds` (never trusts client-spoofable `_NET_WM_PID`).
+    fn read_window_xres_pid(&self, w: Window) -> Option<u32> {
+        use x11rb::protocol::res::{self, ClientIdMask, ClientIdSpec};
+        let spec = ClientIdSpec {
+            client: w,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        };
+        res::query_client_ids(&self.conn, &[spec])
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| {
+                r.ids
+                    .into_iter()
+                    .find_map(|id| id.value.first().copied().filter(|&p| p > 1))
+            })
+    }
+
+    fn read_window_pid(&self, w: Window) -> u32 {
+        if let Some(pid) = self.read_window_xres_pid(w) {
+            return pid;
+        }
+        self.conn
+            .get_property(false, w, self.atoms.wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+            .unwrap_or(0)
+    }
+
+    fn read_window_states(&self, w: Window) -> (bool, bool, bool) {
+        self.conn
+            .get_property(false, w, self.atoms.wm_state, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| self.parse_window_states_atoms(&it.collect::<Vec<_>>())))
+            .unwrap_or((false, false, false))
+    }
+
+    fn read_window_icon(&self, w: Window, target_px: u32) -> Option<IconRgba> {
+        let reply = self
+            .conn
+            .get_property(false, w, self.atoms.wm_icon, AtomEnum::CARDINAL, 0, 65536)
+            .ok()?
+            .reply()
+            .ok()?;
+        let data: Vec<u32> = reply.value32()?.collect();
+        Self::decode_window_icon_words(&data, target_px)
+    }
+
+    fn read_app_hints(&self, w: Window) -> Vec<String> {
+        [self.atoms.kde_desktop_file, self.atoms.gtk_application_id]
+            .into_iter()
+            .filter_map(|atom| {
+                let r = self
+                    .conn
+                    .get_property(false, w, atom, AtomEnum::ANY, 0, 128)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                (r.format == 8 && !r.value.is_empty())
+                    .then(|| String::from_utf8_lossy(&r.value).into_owned())
+            })
+            .collect()
+    }
+
+    fn window_hint_icon(&mut self, w: Window, app_id: &str, target_px: u32) -> Option<IconRgba> {
+        let hints = self.read_app_hints(w);
+        app_hint_candidates(&hints, app_id)
+            .iter()
+            .find_map(|id| self.cached_exact_app_icon(id, target_px))
     }
 
     fn cached_exact_app_icon(&mut self, id: &str, target_px: u32) -> Option<IconRgba> {
@@ -2385,10 +4388,9 @@ impl TaskbarDaemon {
         if !self.cfg.wall_enabled {
             return;
         }
-        let Ok(tree) = self.conn.query_tree(self.root).and_then(|c| Ok(c.reply())) else {
+        let Ok(Ok(tree)) = self.conn.query_tree(self.root).map(|c| c.reply()) else {
             return;
         };
-        let Ok(tree) = tree else { return };
         let my_uid = unsafe { libc::getuid() };
         let my_pid = std::process::id();
         let mut live_pids: HashSet<u32> = self.tracked_windows.values().map(|t| t.pid).collect();
@@ -2405,17 +4407,15 @@ impl TaskbarDaemon {
             {
                 continue;
             }
-            let Ok(attrs) = self.conn.get_window_attributes(w).and_then(|c| Ok(c.reply())) else {
+            let Ok(Ok(attrs)) = self.conn.get_window_attributes(w).map(|c| c.reply()) else {
                 continue;
             };
-            let Ok(attrs) = attrs else { continue };
             if attrs.override_redirect || attrs.map_state != x11rb::protocol::xproto::MapState::UNMAPPED {
                 continue;
             }
-            let Ok(geom) = self.conn.get_geometry(w).and_then(|c| Ok(c.reply())) else {
+            let Ok(Ok(geom)) = self.conn.get_geometry(w).map(|c| c.reply()) else {
                 continue;
             };
-            let Ok(geom) = geom else { continue };
             // Skip tiny helper / selection-owner windows (e.g. 1x1 or 3x3 Qt helpers)
             if geom.width < 64 || geom.height < 64 {
                 continue;
@@ -2458,7 +4458,7 @@ impl TaskbarDaemon {
             if app_id.is_empty() || title.is_empty() {
                 continue;
             }
-            if wall::is_resident_shell_daemon(pid, &app_id) {
+            if wall::should_exclude_from_wall(pid, &app_id) {
                 continue;
             }
             let Some(st) = wall::read_stat(pid) else {
@@ -2474,6 +4474,7 @@ impl TaskbarDaemon {
             let icon = self
                 .read_window_icon(w, ico_px)
                 .or_else(|| self.cached_exact_app_icon(&app_id, ico_px))
+                .or_else(|| self.window_hint_icon(w, &app_id, ico_px))
                 .or_else(|| self.cached_app_icon(&app_id, ico_px));
             live_pids.insert(pid);
             if !self.window_order.contains(&w) {
@@ -2506,44 +4507,164 @@ impl TaskbarDaemon {
     fn refresh_windows(&mut self, flush_grace: bool) {
         let (live_list, active_win) = self.query_ewmh_window_list();
         let live_set: HashSet<Window> = live_list.iter().copied().collect();
+        self.win_meta_cache.retain(|w, _| live_set.contains(w));
         let ico_px = ((self.cfg.task_icon_size as f32 * self.scale).round() as u32).max(16);
+        let conn = Rc::clone(&self.conn);
 
         let mut live_pids: HashSet<u32> = HashSet::new();
         for &w in &live_list {
-            if !self.is_wanted_window(w) {
-                continue;
-            }
-            let (skip, urgent, minimized) = self.read_window_states(w);
-            if skip {
-                continue;
-            }
-            let title = self.read_window_title(w);
-            let app_id = self.read_window_class(w);
-            let pid = self.read_window_pid(w);
-            if pid > 1 {
-                live_pids.insert(pid);
-            }
-            let prev_icon = self
-                .tracked_windows
-                .get(&w)
-                .and_then(|tw| tw.icon.as_ref().filter(|ic| ic.w == ico_px && ic.h == ico_px).cloned());
-            let icon = prev_icon.or_else(|| self.read_window_icon(w, ico_px));
-            if !self.window_order.contains(&w) {
-                self.window_order.push(w);
-            }
-            let is_new_win = !self.tracked_windows.contains_key(&w);
-            if is_new_win {
-                let _ = self.conn.change_window_attributes(
+            let mut meta = self.win_meta_cache.remove(&w).unwrap_or_default();
+            if !meta.event_mask_set {
+                let _ = conn.change_window_attributes(
                     w,
                     &ChangeWindowAttributesAux::new()
                         .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
                 );
+                meta.event_mask_set = true;
+            }
+            // Pipeline all uncached metadata property requests before awaiting replies.
+            let c_type = meta.wanted.is_none().then(|| {
+                conn.get_property(false, w, self.atoms.wm_window_type, AtomEnum::ATOM, 0, 16)
+                    .ok()
+            }).flatten();
+            let c_state = meta.states.is_none().then(|| {
+                conn.get_property(false, w, self.atoms.wm_state, AtomEnum::ATOM, 0, 32)
+                    .ok()
+            }).flatten();
+            let c_utf8_name = meta.title.is_none().then(|| {
+                conn.get_property(false, w, self.atoms.wm_name, self.atoms.utf8_string, 0, 128)
+                    .ok()
+            }).flatten();
+            let c_wm_name = meta.title.is_none().then(|| {
+                conn.get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                    .ok()
+            }).flatten();
+            let c_class = meta.app_id.is_none().then(|| {
+                conn.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+                    .ok()
+            }).flatten();
+            let c_pid = meta.pid.is_none().then(|| {
+                conn.get_property(false, w, self.atoms.wm_pid, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+            }).flatten();
+            let need_icon = meta.icon_probed_px != Some(ico_px);
+            let c_icon = need_icon
+                .then(|| {
+                    conn.get_property(false, w, self.atoms.wm_icon, AtomEnum::CARDINAL, 0, 65536)
+                        .ok()
+                })
+                .flatten();
+            let c_kde = need_icon
+                .then(|| {
+                    conn.get_property(false, w, self.atoms.kde_desktop_file, AtomEnum::ANY, 0, 128)
+                        .ok()
+                })
+                .flatten();
+            let c_gtk = need_icon
+                .then(|| {
+                    conn.get_property(false, w, self.atoms.gtk_application_id, AtomEnum::ANY, 0, 128)
+                        .ok()
+                })
+                .flatten();
+
+            if let Some(c) = c_type {
+                let wanted = c
+                    .reply()
+                    .ok()
+                    .and_then(|r| r.value32().map(|it| self.parse_wanted_window_atoms(&it.collect::<Vec<_>>())))
+                    .unwrap_or(true);
+                meta.wanted = Some(wanted);
+            }
+            if !meta.wanted.unwrap_or(true) {
+                self.win_meta_cache.insert(w, meta);
+                continue;
+            }
+            if let Some(c) = c_state {
+                let states = c
+                    .reply()
+                    .ok()
+                    .and_then(|r| r.value32().map(|it| self.parse_window_states_atoms(&it.collect::<Vec<_>>())))
+                    .unwrap_or((false, false, false));
+                meta.states = Some(states);
+            }
+            let (skip, urgent, minimized) = meta.states.unwrap_or((false, false, false));
+            if skip {
+                self.win_meta_cache.insert(w, meta);
+                continue;
+            }
+            if meta.title.is_none() {
+                let utf8 = c_utf8_name.and_then(|c| c.reply().ok()).and_then(|r| {
+                    if r.value.is_empty() {
+                        return None;
+                    }
+                    String::from_utf8(r.value).ok().and_then(|s| {
+                        let t = s.trim_end_matches('\0').trim().to_string();
+                        (!t.is_empty()).then_some(t)
+                    })
+                });
+                let title = utf8.or_else(|| {
+                    c_wm_name.and_then(|c| c.reply().ok()).and_then(|r| {
+                        let t = String::from_utf8_lossy(&r.value)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string();
+                        (!t.is_empty()).then_some(t)
+                    })
+                }).unwrap_or_else(|| "Window".into());
+                meta.title = Some(title);
+            }
+            if meta.app_id.is_none() {
+                let app_id = c_class
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| Self::parse_wm_class_bytes(w, &r.value))
+                    .unwrap_or_else(|| format!("win-{w}"));
+                meta.app_id = Some(app_id);
+            }
+            if meta.pid.is_none() {
+                let pid = c_pid
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().and_then(|mut it| it.next()))
+                    .unwrap_or(0);
+                meta.pid = Some(pid);
+            }
+            let title = meta.title.clone().unwrap_or_else(|| "Window".into());
+            let app_id = meta.app_id.clone().unwrap_or_else(|| format!("win-{w}"));
+            let pid = meta.pid.unwrap_or(0);
+            if need_icon {
+                let wm_ico = c_icon
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32().map(|it| it.collect::<Vec<_>>()))
+                    .and_then(|words| Self::decode_window_icon_words(&words, ico_px));
+                let ico = wm_ico.or_else(|| {
+                    let mut hints = Vec::new();
+                    for c in [c_kde, c_gtk].into_iter().flatten() {
+                        if let Ok(r) = c.reply() {
+                            if r.format == 8 && !r.value.is_empty() {
+                                hints.push(String::from_utf8_lossy(&r.value).into_owned());
+                            }
+                        }
+                    }
+                    app_hint_candidates(&hints, &app_id)
+                        .iter()
+                        .find_map(|id| self.cached_exact_app_icon(id, ico_px))
+                });
+                meta.icon_probed_px = Some(ico_px);
+                meta.icon = ico;
+            }
+            let icon = meta.icon.clone();
+            self.win_meta_cache.insert(w, meta);
+
+            if pid > 1 {
+                live_pids.insert(pid);
+            }
+            if !self.window_order.contains(&w) {
+                self.window_order.push(w);
             }
             self.tracked_windows.insert(
                 w,
                 TrackedWindow {
                     win: w,
-                    app_id: app_id.clone(),
+                    app_id,
                     title,
                     pid,
                     active: w == active_win,
@@ -2571,7 +4692,7 @@ impl TaskbarDaemon {
                     && tw.pid > 1
                     && tw.pid != std::process::id()
                     && !live_pids.contains(&tw.pid)
-                    && !wall::is_resident_shell_daemon(tw.pid, &tw.app_id)
+                    && !wall::should_exclude_from_wall(tw.pid, &tw.app_id)
                 {
                     if let Some(st) = wall::read_stat(tw.pid) {
                         if !matches!(st.state, 'Z' | 'X' | 'x') {
@@ -2623,7 +4744,11 @@ impl TaskbarDaemon {
             .collect();
         for (&w, we) in self.wall_entries.iter_mut() {
             wall::check_escalation(we);
-            if !we.is_alive() || live_pids.contains(&we.pid) || tray_claimed.contains(&w) {
+            if !we.is_alive()
+                || live_pids.contains(&we.pid)
+                || tray_claimed.contains(&w)
+                || wall::should_exclude_from_wall(we.pid, &we.app_id)
+            {
                 dead_wall.push(w);
                 continue;
             }
@@ -2637,6 +4762,7 @@ impl TaskbarDaemon {
             self.wall_entries.remove(&w);
             self.window_order.retain(|&x| x != w);
         }
+        self.wall_pidfds.sync(&self.wall_entries);
 
         // Build combined TaskButton list
         let mut buttons: Vec<TaskButton> = Vec::new();
@@ -2894,34 +5020,29 @@ impl TaskbarDaemon {
                     .height(new_rect[3].max(1) as u32),
             );
             // Also send _NET_MOVERESIZE_WINDOW so xfwm4 immediately moves/resizes dock windows!
-            if let Ok(c) = self.conn.intern_atom(false, b"_NET_MOVERESIZE_WINDOW") {
-                if let Ok(r) = c.reply() {
-                    let flags = 1u32 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12);
-                    let ev = ClientMessageEvent {
-                        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
-                        format: 32,
-                        sequence: 0,
-                        window: self.win,
-                        type_: r.atom,
-                        data: ClientMessageData::from([
-                            flags,
-                            new_rect[0] as u32,
-                            new_rect[1] as u32,
-                            new_rect[2].max(1) as u32,
-                            new_rect[3].max(1) as u32,
-                        ]),
-                    };
-                    let _ = self.conn.send_event(
-                        false,
-                        self.root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        ev,
-                    );
-                }
-            }
+            let ev = ClientMessageEvent {
+                response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: self.win,
+                type_: self.atoms.moveresize_window,
+                data: ClientMessageData::from([
+                    1u32 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (2 << 12),
+                    new_rect[0] as u32,
+                    new_rect[1] as u32,
+                    new_rect[2].max(1) as u32,
+                    new_rect[3].max(1) as u32,
+                ]),
+            };
+            let _ = self.conn.send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
             let _ = self
                 .surface
-                .present(&self.conn, self.win, self.gc, self.depth);
+                .present_and_swap(&self.conn, self.win, self.gc, self.depth);
             let _ = self.conn.flush();
         }
         if update_struts {
@@ -2932,6 +5053,8 @@ impl TaskbarDaemon {
     fn current_ui_style(&mut self) -> UiStyle {
         if self.theme_cache.refresh() {
             self.ui_style = self.theme_cache.ui_style();
+            // The bar repaints on the next poll even though this call consumed the change.
+            self.theme_dirty = true;
         }
         self.ui_style
     }
@@ -3008,23 +5131,49 @@ impl TaskbarDaemon {
                 ui_style,
             );
         }
+        if self.lang_overlay.visible() {
+            self.lang_overlay.paint(
+                &self.conn,
+                self.depth,
+                &mut self.text_engine,
+                self.scale,
+                self.theme_mode,
+                pal.flyout_bg,
+                pal.effective_accent,
+                ui_style,
+            );
+        }
     }
 
     fn reload_config_and_theme(&mut self) {
+        i18n::reload_active_locale();
+        let (mon_rect, _) = query_primary_monitor(&self.conn, self.screen_num);
         self.raw_cfg = common_cfg::read(&config_path());
-        self.cfg = TaskbarConfig::from_raw(&self.raw_cfg);
+        self.cfg = TaskbarConfig::from_raw_for_display(&self.raw_cfg, mon_rect[3], self.scale);
+        self.logo_clock_cfg = StartLogoClockConfig::from_raw(&self.raw_cfg);
+        let new_watch_paths = Self::build_watch_paths(&self.raw_cfg, &self.logo_clock_cfg);
+        if new_watch_paths != self.watched_paths {
+            self.watched_paths = new_watch_paths;
+            self.watcher = FileWatcher::new(&self.watched_paths).ok();
+        }
         self.xdnd_state.spring_ms = self.cfg.spring_ms.max(50);
         self.autohide.set_enabled(self.cfg.autohide, Instant::now());
         self.reload_logo_patterns();
+        self.refresh_runtime_states();
+        self.network.refresh();
         self.drives = if self.cfg.drives_enabled {
             scan_removable_drives()
         } else {
             Vec::new()
         };
         let _ = self.theme_cache.refresh();
+        self.shell_theme_sig = common_cfg::signature(&theme::theme_file());
+        self.locale_sig = common_cfg::signature(&i18n::locale_file());
         let snap = theme::current_theme();
         self.theme_mode = snap.shell_mode;
         self.ui_style = theme::ui_style();
+        self.modern_tokens = shell_modern_tokens(self.ui_style);
+        self.theme_dirty = false;
         self.accent_rgb = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
         self.theme_custom_bg = read_theme_custom_bg();
         let sm = theme::font_smoothing();
@@ -3039,6 +5188,8 @@ impl TaskbarDaemon {
         }
         self.solar_loc = resolve_location(self.cfg.solar_lat, self.cfg.solar_lon);
         self.solar_state = Some(SolarState::now(self.solar_loc.0, self.solar_loc.1));
+        self.sync_super_digit_keys();
+        self.sync_super_space_keys();
         self.relocate_bar_window(true);
         self.sync_sni();
         self.refresh_windows(false);
@@ -3083,7 +5234,7 @@ impl TaskbarDaemon {
         self.render_bar_pixels();
         let _ = self
             .surface
-            .present(&self.conn, self.win, self.gc, self.depth);
+            .present_and_swap(&self.conn, self.win, self.gc, self.depth);
         let _ = self.conn.flush();
         self.redraw_count += 1;
         self.last_redraw_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -3094,40 +5245,28 @@ impl TaskbarDaemon {
         self.render_bar_pixels();
         let _ = self
             .surface
-            .present(&self.conn, self.win, self.gc, self.depth);
+            .present_and_swap(&self.conn, self.win, self.gc, self.depth);
         let _ = self.conn.flush();
         self.redraw_count += 1;
         self.last_redraw_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     fn paint_part_hover(&mut self, rect: [i32; 4], modern: bool, top_inset: i32, bg: Rgb) {
-        let [x, y, w, h] = rect;
-        if modern {
-            let ins = (4.0 * self.scale).round() as i32;
-            let tw = (w - (2.0 * self.scale).round() as i32 * 2).max(4);
-            let th = (h - ins * 2).max(4);
-            draw_rounded_tile(
-                &mut self.surface,
-                x + (w - tw) / 2,
-                y + (h - th) / 2,
-                tw,
-                th,
-                4.0 * self.scale,
-                bg,
-                None,
-            );
-        } else {
-            let (rx, ry, rw, rh) = match self.cfg.edge {
-                BarEdge::Bottom => (x, y + top_inset, w, h - top_inset),
-                BarEdge::Top => (x, y, w, h - top_inset),
-                BarEdge::Left => (x, y, w - top_inset, h),
-                BarEdge::Right => (x + top_inset, y, w - top_inset, h),
-            };
-            self.surface.fill_rect(rx, ry, rw.max(1), rh.max(1), bg);
-        }
+        let r = if self.titanium() { self.tile_radius_px() } else { 4.0 * self.scale };
+        paint_part_hover_into(
+            &mut self.surface,
+            rect,
+            self.cfg.edge,
+            self.scale,
+            r,
+            modern,
+            top_inset,
+            bg,
+        );
     }
 
     fn render_bar_pixels(&mut self) {
+        let _ = self.surface.sync_before_draw(&self.conn);
         let pal = self.current_palette();
         let dark = pal.dark;
         let modern = self.cfg.style == BarStyle::Modern;
@@ -3158,6 +5297,9 @@ impl TaskbarDaemon {
         let lay = self.layout.clone();
         let gh = glyph_height(scale);
         let tile_px = p(self.cfg.modern_tile_logical());
+        // Rounded pill radius of the Modern hover / active tiles (Titanium Neon: 7 lpx).
+        let tile_r = self.tile_radius_px();
+        let titanium = self.titanium();
 
         // Unlocked grips (before tasks & before tray)
         if let Some(gr) = lay.grip_tasks {
@@ -3170,114 +5312,165 @@ impl TaskbarDaemon {
         // 1. Start Button (Strict 90° Sharp-Corner 3×3 NFUA Logo + Exact `glow.py` Neon Glow!)
         {
             let [sx, sy, sw, sh] = lay.start;
+            let now_wall = wall_secs_now();
+            let elapsed_ms = self.logo_anim_epoch.elapsed().as_millis() as u64;
             let logo_names = self.active_logo_state_names();
-            let rule_pat = if self.cfg.logo_effects {
-                self.winning_logo_pattern()
-            } else {
-                None
-            };
             let start_hovered =
                 self.hover_part.as_deref() == Some("start") || logo_names.contains("hover");
             let start_hot = self.startmenu_open || start_hovered;
-
-            let preset_glow_col = if self.cfg.logo_effects
-                && self.cfg.preset_glow
-                && logo_names.iter().any(|s| s.starts_with("preset-"))
-            {
-                if logo_names.contains("preset-max-fps") {
-                    Some((0xff, 0x37, 0x4b))
-                } else if logo_names.contains("preset-smooth")
-                    || logo_names.contains("preset-max-smoothness")
-                {
-                    Some((0xa8, 0x55, 0xf7))
-                } else if logo_names.contains("preset-max-beauty") {
-                    Some((0x38, 0xbd, 0xf8))
-                } else {
-                    Some(theme::ensure_visible_on_bg(
-                        pal.effective_accent,
-                        pal.bar_bg,
-                        3.5,
-                    ))
-                }
-            } else {
-                None
-            };
-            let rule_glow = rule_pat.as_ref().and_then(|rp| {
-                rp.glow.as_ref().map(|g| {
-                    let c = match g.colour {
-                        GlowColor::Accent => pal.effective_accent,
-                        GlowColor::Fixed(rgb) => rgb,
-                    };
-                    (c, g.strength)
-                })
-            });
-            let hover_glow_on = self.cfg.logo_effects && self.cfg.hover_glow && start_hovered;
-            let sanitize_glow = |c: Rgb, st: u8| -> (Rgb, u8) {
-                let vis = theme::ensure_visible_on_bg(c, pal.bar_bg, 3.0);
-                if !pal.dark {
-                    (vis, ((u32::from(st) * 45) / 100) as u8)
-                } else {
-                    (vis, st)
-                }
-            };
             let g_bounds = if modern {
                 let tsz = tile_px.min(sw).min(sh);
                 [sx + (sw - tsz) / 2, sy + (sh - tsz) / 2, tsz, tsz]
             } else {
                 [sx, sy + top_inset, sw, (sh - edge_inset).max(4)]
             };
-            let active_glow: Option<(Rgb, u8, [i32; 4])> = if hover_glow_on {
-                let (gc, gs) = sanitize_glow(
-                    self.cfg.glow_colour.unwrap_or(pal.effective_accent),
-                    self.cfg.glow_strength,
-                );
-                Some((gc, gs, g_bounds))
-            } else if let Some((rc, rs)) = rule_glow {
-                let (gc, gs) = sanitize_glow(rc, rs);
-                Some((gc, gs, g_bounds))
-            } else if let Some(pc) = preset_glow_col {
-                let (gc, gs) = sanitize_glow(pc, self.cfg.glow_strength);
-                Some((gc, gs, g_bounds))
-            } else {
-                None
-            };
 
-            // CRITICAL: When Start glow is active, NEVER paint an opaque hover box behind the logo!
-            if start_hot && !hover_glow_on {
-                if modern {
-                    // NFUA 3x3 logo rule #1: strict 90° corners, never a rounded wrapper.
-                    let tsz = tile_px.min(sw).min(sh);
-                    self.surface.fill_rect(
-                        sx + (sw - tsz) / 2,
-                        sy + (sh - tsz) / 2,
-                        tsz,
-                        tsz,
-                        pal.hover_bg,
-                    );
-                } else {
-                    self.paint_part_hover(lay.start, false, edge_inset, pal.hover_bg);
+            if self.remote_active_viewer.is_some() {
+                if self.startmenu_open && !start_hovered {
+                    if modern {
+                        let tsz = tile_px.min(sw).min(sh);
+                        self.surface.fill_rect(
+                            sx + (sw - tsz) / 2,
+                            sy + (sh - tsz) / 2,
+                            tsz,
+                            tsz,
+                            pal.hover_bg,
+                        );
+                    } else {
+                        self.paint_part_hover(lay.start, false, edge_inset, pal.hover_bg);
+                    }
                 }
-            }
-            let empty_states = HashSet::new();
-            let states_ref = if self.cfg.logo_effects {
-                &logo_names
+                draw_remote_active_start_button(
+                    &mut self.surface,
+                    lay.start,
+                    p(self.cfg.start_logo_px),
+                    scale,
+                    start_hovered,
+                    pal.dark,
+                    pal.bar_bg,
+                    pal.start_ink,
+                    &self.cfg.logo_low_contrast,
+                    g_bounds,
+                    self.cfg.edge,
+                );
             } else {
-                &empty_states
-            };
-            draw_start_logo_with_rule(
-                &mut self.surface,
-                sx + sw / 2,
-                sy + sh / 2,
-                p(self.cfg.start_logo_px),
-                pal.start_ink,
-                theme::ensure_visible_on_bg(pal.effective_accent, pal.bar_bg, 3.5),
-                pal.dark,
-                &self.cfg.logo_pattern,
-                &self.cfg.logo_colours,
-                states_ref,
-                rule_pat.as_ref(),
-                active_glow,
-            );
+                let raw_rule_pat = if self.cfg.logo_effects {
+                    self.winning_logo_pattern()
+                } else {
+                    None
+                };
+                let (clock_layer, clock_ringing_layer) = self.current_clock_layers(now_wall);
+                let (states_ref_owned, rule_pat, rule_glow_mult) =
+                    compose_start_logo(StartLogoComposeInput {
+                        logo_effects: self.cfg.logo_effects,
+                        logo_privacy: self.logo_clock_cfg.logo_privacy,
+                        logo_camera: self.cfg.logo_camera,
+                        active_states: &logo_names,
+                        custom_states: &self.logo_clock_cfg.custom_states,
+                        clock_layer,
+                        clock_ringing_layer,
+                        rule_pat: raw_rule_pat,
+                        elapsed_ms,
+                    });
+
+                let preset_glow_col = if self.cfg.logo_effects
+                    && self.cfg.preset_glow
+                    && logo_names.iter().any(|s| s.starts_with("preset-"))
+                {
+                    if logo_names.contains("preset-max-fps") {
+                        Some((0xff, 0x37, 0x4b))
+                    } else if logo_names.contains("preset-smooth")
+                        || logo_names.contains("preset-max-smoothness")
+                    {
+                        Some((0xa8, 0x55, 0xf7))
+                    } else if logo_names.contains("preset-max-beauty") {
+                        Some((0x38, 0xbd, 0xf8))
+                    } else {
+                        Some(theme::ensure_visible_on_bg(
+                            pal.effective_accent,
+                            pal.bar_bg,
+                            3.5,
+                        ))
+                    }
+                } else {
+                    None
+                };
+                let rule_glow = rule_pat.as_ref().and_then(|rp| {
+                    rp.glow.as_ref().map(|g| {
+                        let c = match g.colour {
+                            GlowColor::Accent => pal.effective_accent,
+                            GlowColor::Fixed(rgb) => rgb,
+                        };
+                        let scaled = (f32::from(g.strength) * rule_glow_mult).round().clamp(0.0, 100.0) as u8;
+                        (c, scaled)
+                    })
+                });
+                let hover_glow_on = self.cfg.logo_effects && self.cfg.hover_glow && start_hovered;
+                let sanitize_glow = |c: Rgb, st: u8| -> (Rgb, u8) {
+                    let vis = theme::ensure_visible_on_bg(c, pal.bar_bg, 3.0);
+                    if !pal.dark {
+                        (vis, ((u32::from(st) * 45) / 100) as u8)
+                    } else {
+                        (vis, st)
+                    }
+                };
+                let active_glow: Option<(Rgb, u8, [i32; 4])> = if hover_glow_on {
+                    let mult = if self.cfg.glow_pulse {
+                        logo_anim_factor(LogoAnim::Breathe, 2400, elapsed_ms)
+                    } else {
+                        1.0
+                    };
+                    let eff_strength = (f32::from(self.cfg.glow_strength) * mult)
+                        .round()
+                        .clamp(0.0, 100.0) as u8;
+                    let (gc, gs) = sanitize_glow(
+                        self.cfg.glow_colour.unwrap_or(pal.effective_accent),
+                        eff_strength,
+                    );
+                    Some((gc, gs, g_bounds))
+                } else if let Some((rc, rs)) = rule_glow {
+                    let (gc, gs) = sanitize_glow(rc, rs);
+                    Some((gc, gs, g_bounds))
+                } else if let Some(pc) = preset_glow_col {
+                    let (gc, gs) = sanitize_glow(pc, self.cfg.glow_strength);
+                    Some((gc, gs, g_bounds))
+                } else {
+                    None
+                };
+
+                // CRITICAL: When Start glow is active, NEVER paint an opaque hover box behind the logo!
+                if start_hot && !hover_glow_on {
+                    if modern {
+                        // NFUA 3x3 logo rule #1: strict 90° corners, never a rounded wrapper.
+                        let tsz = tile_px.min(sw).min(sh);
+                        self.surface.fill_rect(
+                            sx + (sw - tsz) / 2,
+                            sy + (sh - tsz) / 2,
+                            tsz,
+                            tsz,
+                            pal.hover_bg,
+                        );
+                    } else {
+                        self.paint_part_hover(lay.start, false, edge_inset, pal.hover_bg);
+                    }
+                }
+                draw_safe_start_logo(
+                    &mut self.surface,
+                    sx + sw / 2,
+                    sy + sh / 2,
+                    p(self.cfg.start_logo_px),
+                    pal.start_ink,
+                    theme::ensure_visible_on_bg(pal.effective_accent, pal.bar_bg, 3.5),
+                    pal.dark,
+                    pal.bar_bg,
+                    &self.cfg.logo_low_contrast,
+                    &self.cfg.logo_pattern,
+                    &self.cfg.logo_colours,
+                    &states_ref_owned,
+                    rule_pat,
+                    active_glow,
+                );
+            }
         }
 
         // 2. Search Button / Box (R13: 0 px gap right after Start!)
@@ -3293,7 +5486,7 @@ impl TaskbarDaemon {
                                 by + (bh - tsz) / 2,
                                 tsz,
                                 tsz,
-                                p(4) as f32,
+                                tile_r,
                                 pal.hover_bg,
                                 None,
                             );
@@ -3349,6 +5542,11 @@ impl TaskbarDaemon {
                         gh,
                         pal.search_text,
                     );
+                    let search_txt: &str = if self.cfg.search_box_text == "Type here to search" {
+                        i18n::tr("Type here to search")
+                    } else {
+                        &self.cfg.search_box_text
+                    };
                     draw_text_centered_v(
                         &mut self.surface,
                         &mut self.text_engine,
@@ -3356,7 +5554,7 @@ impl TaskbarDaemon {
                         box_y,
                         box_h,
                         bx + bw - p(8),
-                        &self.cfg.search_box_text,
+                        search_txt,
                         12.0,
                         scale,
                         FontRole::UiRegular,
@@ -3379,7 +5577,7 @@ impl TaskbarDaemon {
                         vy + (vh - tsz) / 2,
                         tsz,
                         tsz,
-                        p(4) as f32,
+                        tile_r,
                         pal.hover_bg,
                         None,
                     );
@@ -3401,13 +5599,11 @@ impl TaskbarDaemon {
         let line_h = (((self.cfg.height_logical as f32 / 20.0).round() as i32).max(2) as f32 * scale)
             .round()
             .max(2.0) as i32;
-        let mut dot_rects: Vec<Option<[i32; 4]>> = vec![None; self.buttons.len()];
-        let buttons_clone = self.buttons.clone();
         let vert = self.cfg.edge.is_vertical();
 
         // During an active task drag, draw neighbors in their shifted slots first, then draw
         // the dragged button LAST on top at its live sliding position (or dimmed if pulled off).
-        let visible_n = buttons_clone.len().min(lay.task_rects.len());
+        let visible_n = self.buttons.len().min(lay.task_rects.len());
         let drag_lifted = self
             .task_drag
             .as_ref()
@@ -3422,31 +5618,26 @@ impl TaskbarDaemon {
             .as_ref()
             .filter(|d| d.active && d.pulled_off)
             .map(|d| d.current_idx);
+        let drag_inactive = self.task_drag.as_ref().is_none_or(|d| !d.active);
 
-        let mut draw_order: Vec<(usize, [i32; 4], bool, bool)> = Vec::with_capacity(visible_n);
-        for idx in 0..visible_n {
-            if drag_lifted.is_some_and(|(di, _)| di == idx) {
-                continue;
-            }
-            let cancel_ghost = drag_cancel_idx == Some(idx);
-            draw_order.push((idx, lay.task_rects[idx], false, cancel_ghost));
-        }
-        if let Some((di, dr)) = drag_lifted {
-            if di < visible_n {
-                draw_order.push((di, dr, true, false));
-            }
-        }
+        let cfg = &self.cfg;
+        let hover_task = self.hover_task;
+        let xdnd_target = self.xdnd_state.target;
+        let surface = &mut self.surface;
+        let buttons = &mut self.buttons;
 
-        for (idx, rect, is_drag_lifted, is_cancel_ghost) in draw_order {
-            let btn = &buttons_clone[idx];
+        let mut draw_task_btn = |idx: usize,
+                                 btn: &mut TaskButton,
+                                 rect: [i32; 4],
+                                 is_drag_lifted: bool,
+                                 is_cancel_ghost: bool| {
             let [tx, ty, tw, th] = rect;
             let running = btn.is_running();
             let multi = btn.windows.len() > 1;
             let withdrawn = btn.is_withdrawn();
-            let xdnd_hot = self.xdnd_state.target == XdndTarget::TaskButton(idx);
+            let xdnd_hot = xdnd_target == XdndTarget::TaskButton(idx);
             let hot = is_drag_lifted
-                || (self.task_drag.as_ref().is_none_or(|d| !d.active)
-                    && (self.hover_task == Some(idx) || xdnd_hot));
+                || (drag_inactive && (hover_task == Some(idx) || xdnd_hot));
 
             if modern {
                 let tsz = tile_px.min(tw).min(th);
@@ -3468,12 +5659,12 @@ impl TaskbarDaemon {
                 let drag_bdr = is_drag_lifted.then(|| blend_over(pal.bar_bg, pal.veil, 0.35));
                 if let Some(bg) = tile_bg {
                     draw_rounded_tile(
-                        &mut self.surface,
+                        surface,
                         tile_x,
                         tile_y,
                         tsz,
                         tsz,
-                        p(4) as f32,
+                        tile_r,
                         bg,
                         drag_bdr,
                     );
@@ -3492,7 +5683,7 @@ impl TaskbarDaemon {
                         )
                     };
                     if vert {
-                        self.surface.fill_rect(
+                        surface.fill_rect(
                             tile_x + (tsz - stack_len) / 2,
                             tile_y + tsz - stack_thick,
                             stack_len,
@@ -3500,7 +5691,7 @@ impl TaskbarDaemon {
                             stack_col,
                         );
                     } else {
-                        self.surface.fill_rect(
+                        surface.fill_rect(
                             tile_x + tsz - stack_thick,
                             tile_y + (tsz - stack_len) / 2,
                             stack_thick,
@@ -3519,28 +5710,27 @@ impl TaskbarDaemon {
                     Some(pal.active_hover)
                 } else if btn.active {
                     Some(pal.active_bg)
-                } else if running && self.cfg.running_button_plate && hot {
+                } else if running && cfg.running_button_plate && hot {
                     Some(pal.run_hover)
-                } else if running && self.cfg.running_button_plate {
+                } else if running && cfg.running_button_plate {
                     Some(pal.run_bg)
                 } else if hot {
                     Some(pal.hover_bg)
                 } else {
                     None
                 };
-                let (rx, ry, rw, rh) = match self.cfg.edge {
+                let (rx, ry, rw, rh) = match cfg.edge {
                     BarEdge::Bottom => (tx, ty + edge_inset, tw, th - edge_inset),
                     BarEdge::Top => (tx, ty, tw, th - edge_inset),
                     BarEdge::Left => (tx, ty, tw - edge_inset, th),
                     BarEdge::Right => (tx + edge_inset, ty, tw - edge_inset, th),
                 };
                 if let Some(bg) = base_bg {
-                    self.surface.fill_rect(rx, ry, rw.max(1), rh.max(1), bg);
+                    surface.fill_rect(rx, ry, rw.max(1), rh.max(1), bg);
                 }
                 if is_drag_lifted {
                     let bdr_col = blend_over(pal.bar_bg, pal.veil, 0.35);
-                    self.surface
-                        .stroke_rect(rx, ry, rw.max(1), rh.max(1), edge_px, bdr_col);
+                    surface.stroke_rect(rx, ry, rw.max(1), rh.max(1), edge_px, bdr_col);
                 }
                 // Classic stacked multi-window card edge (style.css lines 250-273!)
                 if multi {
@@ -3551,14 +5741,14 @@ impl TaskbarDaemon {
                     let tab_px = p(3).max(2);
                     if vert {
                         let front_h = (rh - gap_px - tab_px).max(1);
-                        self.surface.fill_rect(rx, ry, rw, front_h, card_tint);
-                        self.surface.fill_rect(rx, ry + front_h, rw, gap_px, pal.bar_bg);
-                        self.surface.fill_rect(rx, ry + front_h + gap_px, rw, tab_px, edge_tint);
+                        surface.fill_rect(rx, ry, rw, front_h, card_tint);
+                        surface.fill_rect(rx, ry + front_h, rw, gap_px, pal.bar_bg);
+                        surface.fill_rect(rx, ry + front_h + gap_px, rw, tab_px, edge_tint);
                     } else {
                         let front_w = (rw - gap_px - tab_px).max(1);
-                        self.surface.fill_rect(rx, ry, front_w, rh, card_tint);
-                        self.surface.fill_rect(rx + front_w, ry, gap_px, rh, pal.bar_bg);
-                        self.surface.fill_rect(rx + front_w + gap_px, ry, tab_px, rh, edge_tint);
+                        surface.fill_rect(rx, ry, front_w, rh, card_tint);
+                        surface.fill_rect(rx + front_w, ry, gap_px, rh, pal.bar_bg);
+                        surface.fill_rect(rx + front_w + gap_px, ry, tab_px, rh, edge_tint);
                     }
                 }
             }
@@ -3568,12 +5758,12 @@ impl TaskbarDaemon {
             let iy = ty + (th - ico_px) / 2;
             let icon_alpha = if withdrawn || is_cancel_ghost { 0.55 } else { 1.0 };
             if let Some(ref img) = btn.icon {
-                let scaled = if img.w == ico_px as u32 && img.h == ico_px as u32 {
-                    img.clone()
+                if img.w == ico_px as u32 && img.h == ico_px as u32 {
+                    blit_straight_rgba_alpha(surface, ix, iy, img, icon_alpha);
                 } else {
-                    scale_rgba(&img.rgba, img.w, img.h, ico_px.max(8) as u32)
-                };
-                blit_straight_rgba_alpha(&mut self.surface, ix, iy, &scaled, icon_alpha);
+                    let scaled = scale_rgba(&img.rgba, img.w, img.h, ico_px.max(8) as u32);
+                    blit_straight_rgba_alpha(surface, ix, iy, &scaled, icon_alpha);
+                }
             }
 
             // Running app indicator (ALL 4 EDGES + Classic & Modern styles!)
@@ -3590,7 +5780,7 @@ impl TaskbarDaemon {
                     let tsz = tile_px.min(tw).min(th);
                     let tile_x = tx + (tw - tsz) / 2;
                     let pill_t = p(3).max(3);
-                    let pill_len = if !self.cfg.indicator_modern {
+                    let pill_len = if !cfg.indicator_modern {
                         // Modern style + Classic indicator: full tile width (tasks.py line 329)
                         tsz
                     } else {
@@ -3599,7 +5789,7 @@ impl TaskbarDaemon {
                         ((base * k) * scale).round().max(4.0) as i32
                     };
                     let inset = p(1).max(1);
-                    let (px0, py0, pw, ph) = match self.cfg.edge {
+                    let (px0, py0, pw, ph) = match cfg.edge {
                         BarEdge::Bottom => (
                             tx + (tw - pill_len) / 2,
                             ty + th - pill_t - inset,
@@ -3620,9 +5810,11 @@ impl TaskbarDaemon {
                             pill_len,
                         ),
                     };
-                    if self.cfg.indicator_modern {
+                    // Titanium Neon: always a crisp rounded pill (length still follows the
+                    // Classic / Modern indicator choice).
+                    if cfg.indicator_modern || titanium {
                         draw_rounded_tile(
-                            &mut self.surface,
+                            surface,
                             px0,
                             py0,
                             pw,
@@ -3632,13 +5824,13 @@ impl TaskbarDaemon {
                             None,
                         );
                     } else {
-                        self.surface.fill_rect(px0, py0, pw, ph, ind_col);
+                        surface.fill_rect(px0, py0, pw, ph, ind_col);
                     }
                 } else {
                     // Classic style: Classic line or Modern pill on all 4 edges!
-                    let screen_side = self.cfg.indicator_modern || !self.cfg.running_button_plate;
-                    let ind_len = if self.cfg.indicator_modern {
-                        let h_l = self.cfg.height_logical as f32;
+                    let screen_side = cfg.indicator_modern || !cfg.running_button_plate;
+                    let ind_len = if cfg.indicator_modern {
+                        let h_l = cfg.height_logical as f32;
                         let base = if btn.active || btn.urgent {
                             (h_l * 16.0 / 40.0).round().max(8.0)
                         } else {
@@ -3647,12 +5839,12 @@ impl TaskbarDaemon {
                         (base * scale).round() as i32
                     } else if btn.active {
                         if vert { th } else { tw }
-                    } else if self.cfg.running_button_plate {
+                    } else if cfg.running_button_plate {
                         (((if vert { th } else { tw }) as f32) * 0.82).round() as i32
                     } else {
-                        p(self.cfg.height_logical).min(if vert { th } else { tw })
+                        p(cfg.height_logical).min(if vert { th } else { tw })
                     };
-                    let (lx, ly, lw, lh) = match (self.cfg.edge, screen_side) {
+                    let (lx, ly, lw, lh) = match (cfg.edge, screen_side) {
                         (BarEdge::Bottom, true) | (BarEdge::Top, false) => {
                             (tx + (tw - ind_len) / 2, ty + th - line_h, ind_len, line_h)
                         }
@@ -3666,9 +5858,9 @@ impl TaskbarDaemon {
                             (tx + tw - line_h, ty + (th - ind_len) / 2, line_h, ind_len)
                         }
                     };
-                    if self.cfg.indicator_modern {
+                    if cfg.indicator_modern {
                         draw_rounded_tile(
-                            &mut self.surface,
+                            surface,
                             lx,
                             ly,
                             lw,
@@ -3678,19 +5870,30 @@ impl TaskbarDaemon {
                             None,
                         );
                     } else {
-                        self.surface.fill_rect(lx, ly, lw, lh, ind_col);
+                        surface.fill_rect(lx, ly, lw, lh, ind_col);
                     }
                 }
             }
 
             // SIGNATURE R25 HIDDEN-PROCESS WALL: Crisp orange/amber dot badge at top-right!
-            if withdrawn {
-                let dot_rect = draw_wall_dot(&mut self.surface, rect, scale, pal.wall_amber, pal.bar_bg);
-                dot_rects[idx] = Some(dot_rect);
+            btn.wall_dot_rect = if withdrawn {
+                Some(draw_wall_dot(surface, rect, scale, pal.wall_amber, pal.bar_bg))
+            } else {
+                None
+            };
+        };
+
+        for (idx, &rect) in lay.task_rects.iter().take(visible_n).enumerate() {
+            if drag_lifted.is_some_and(|(di, _)| di == idx) {
+                continue;
             }
+            let cancel_ghost = drag_cancel_idx == Some(idx);
+            draw_task_btn(idx, &mut buttons[idx], rect, false, cancel_ghost);
         }
-        for (btn, dr) in self.buttons.iter_mut().zip(dot_rects.into_iter()) {
-            btn.wall_dot_rect = dr;
+        if let Some((di, dr)) = drag_lifted {
+            if di < visible_n {
+                draw_task_btn(di, &mut buttons[di], dr, true, false);
+            }
         }
 
         // 5. Right-Hand Cluster (Chevron + SNI Tray + Network + Volume + Layout + Clock/Solar + AC + Peek)
@@ -3720,32 +5923,57 @@ impl TaskbarDaemon {
             );
         }
 
-        let tray_ico_px = p(16).max(16) as u32;
-        let bar_tray_clone = self.bar_tray_items.clone();
+        let tray_ico_px = tray_icon_px(scale);
         let active_tray_drag_id = self
             .tray_drag
             .as_ref()
             .filter(|d| d.active)
-            .map(|d| d.id.clone());
+            .map(|d| d.id.as_str());
         let drop_bar_idx = self
             .tray_drag
             .as_ref()
             .filter(|d| d.active && !d.over_overflow)
             .and_then(|d| d.drop_bar_idx);
+        let hover_r = if titanium { tile_r } else { 4.0 * scale };
+        let bar_tray_items = &self.bar_tray_items;
+        let icon_loader = &mut self.icon_loader;
+        let surface = &mut self.surface;
+        let hover_tray_idx = self.hover_tray_idx;
+        let bar_edge = self.cfg.edge;
 
-        for (idx, (item, rect)) in bar_tray_clone
+        for (idx, (item, rect)) in bar_tray_items
             .iter()
             .zip(lay.tray_icon_rects.iter())
             .enumerate()
         {
             let [tx, ty, tw, th] = *rect;
-            let being_dragged = active_tray_drag_id.as_deref() == Some(item.id.as_str());
-            if self.hover_tray_idx == Some(idx) || being_dragged {
-                self.paint_part_hover([tx, ty, tw, th], modern, edge_inset, pal.hover_bg);
+            let being_dragged = active_tray_drag_id == Some(item.id.as_str());
+            if hover_tray_idx == Some(idx) || being_dragged {
+                paint_part_hover_into(
+                    surface,
+                    [tx, ty, tw, th],
+                    bar_edge,
+                    scale,
+                    hover_r,
+                    modern,
+                    edge_inset,
+                    pal.hover_bg,
+                );
             }
-            if let Some(ic) = self.resolve_sni_icon(item, tray_ico_px) {
+            if let Some(ic) = resolve_sni_icon_with(
+                item,
+                tray_ico_px,
+                tray_ico_px,
+                &mut |key, px| {
+                    icon_loader.load(key, px).map(|p| IconRgba {
+                        w: p.w,
+                        h: p.h,
+                        rgba: p.rgba.clone(),
+                    })
+                },
+            ) {
                 blit_straight_rgba_alpha(
-                    &mut self.surface,
+                    surface,
                     tx + (tw - ic.w as i32) / 2,
                     ty + (th - ic.h as i32) / 2,
                     &ic,
@@ -4430,6 +6658,7 @@ impl TaskbarDaemon {
 
     /// Close the click-opened flyouts (clock, volume, battery, drives, tray overflow).
     fn hide_click_flyouts(&mut self) {
+        self.overflow_hover_since = None;
         self.overflow_popup.hide(&self.conn);
         self.clock_popup.hide(&self.conn);
         self.volume_popup.hide(&self.conn);
@@ -4438,6 +6667,7 @@ impl TaskbarDaemon {
     }
 
     fn dismiss_popups(&mut self) {
+        self.overflow_hover_since = None;
         self.tooltip_popup.hide(&self.conn);
         self.preview_popup.hide(&self.conn);
         self.overflow_popup.hide(&self.conn);
@@ -4445,6 +6675,7 @@ impl TaskbarDaemon {
         self.volume_popup.hide(&self.conn);
         self.battery_popup.hide(&self.conn);
         self.drives_popup.hide(&self.conn);
+        self.lang_overlay.hide(&self.conn);
         self.preview_hide_at = None;
         self.pointer_in_preview = false;
     }
@@ -4486,48 +6717,159 @@ impl TaskbarDaemon {
         );
     }
 
-    fn read_power_profile(&self) -> String {
-        if is_dryrun() {
-            return "balanced".into();
-        }
-        Command::new("powerprofilesctl")
-            .arg("get")
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "balanced".into())
-    }
-
     fn merged_device_batteries(&self) -> Vec<DeviceBattery> {
-        let bt = self
-            .bluez_batteries
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        merge_device_batteries(self.device_batteries.clone(), bt)
+        merge_device_batteries(self.device_batteries.clone(), self.bluez_batteries.clone())
     }
 
-    fn refresh_device_batteries(&mut self, spawn_bluez: bool) {
-        self.device_batteries = read_device_batteries();
-        if spawn_bluez && !is_dryrun() && !paths::in_test() && !paths::in_automation() {
-            let slot = Arc::clone(&self.bluez_batteries);
-            let _ = std::thread::Builder::new()
-                .name("nfua-bt-bat".into())
-                .spawn(move || {
-                    let devs = read_bluez_device_batteries();
-                    if let Ok(mut g) = slot.lock() {
-                        *g = devs;
+    fn apply_battery_refresh(&mut self, res: BatteryRefreshResult) {
+        self.device_batteries = res.device_batteries;
+        if let Some(bt) = res.bluez_batteries {
+            self.bluez_batteries = bt;
+        }
+        if self.volume_popup.visible() {
+            let merged = self.merged_device_batteries();
+            if merged != self.volume_popup.device_batteries {
+                let rows_changed =
+                    merged.len().min(3) != self.volume_popup.device_batteries.len().min(3);
+                self.volume_popup.set_device_batteries(merged);
+                let ui_style = self.current_ui_style();
+                let pal = self.current_palette();
+                if rows_changed {
+                    let vr = self
+                        .layout
+                        .volume
+                        .or(self.layout.clock)
+                        .unwrap_or(self.layout.peek);
+                    let anchor = [
+                        self.bar_rect[0] + vr[0],
+                        self.bar_rect[1] + vr[1],
+                        vr[2],
+                        vr[3],
+                    ];
+                    self.volume_popup.show(
+                        &self.conn,
+                        self.screen_num,
+                        self.depth,
+                        &mut self.text_engine,
+                        self.audio.level,
+                        self.audio.muted,
+                        anchor,
+                        self.cfg.edge,
+                        self.scale,
+                        self.theme_mode,
+                        pal.flyout_bg,
+                        pal.effective_accent,
+                        ui_style,
+                    );
+                } else {
+                    self.volume_popup.paint(
+                        &self.conn,
+                        self.depth,
+                        &mut self.text_engine,
+                        self.audio.level,
+                        self.audio.muted,
+                        self.scale,
+                        self.theme_mode,
+                        pal.flyout_bg,
+                        pal.effective_accent,
+                        ui_style,
+                    );
+                }
+            }
+        }
+        let mut flyout_meta_changed = false;
+        let mut bright_presence_changed = false;
+        if let Some(prof) = res.power_profile {
+            if !self.battery_popup.has_press() && prof != self.cached_power_profile {
+                self.cached_power_profile = prof;
+                flyout_meta_changed = true;
+            }
+        }
+        if let Some(bright) = res.backlight_percent {
+            if !self.battery_popup.dragging_bright && bright != self.cached_backlight {
+                if bright.is_some() != self.cached_backlight.is_some() {
+                    bright_presence_changed = true;
+                }
+                self.cached_backlight = bright;
+                flyout_meta_changed = true;
+            }
+        }
+        let battery_changed = res.battery != self.battery;
+        let presence_changed = res.battery.is_some() != self.battery.is_some();
+        self.battery = res.battery;
+        if presence_changed {
+            self.relayout_and_paint();
+        } else if battery_changed {
+            self.paint();
+        }
+        if self.battery_popup.visible() {
+            if let Some(ref b) = self.battery.clone() {
+                let need_popup_update = battery_changed
+                    || flyout_meta_changed
+                    || self.battery_popup.active_profile != self.cached_power_profile
+                    || (!self.battery_popup.dragging_bright
+                        && self.battery_popup.brightness != self.cached_backlight);
+                if need_popup_update {
+                    if !self.battery_popup.dragging_bright
+                        && self.battery_popup.brightness.is_some() != self.cached_backlight.is_some()
+                    {
+                        bright_presence_changed = true;
                     }
-                });
+                    let ui_style = self.current_ui_style();
+                    let pal = self.current_palette();
+                    if bright_presence_changed {
+                        if let Some(br) = self.layout.battery {
+                            let anchor = [
+                                self.bar_rect[0] + br[0],
+                                self.bar_rect[1] + br[1],
+                                br[2],
+                                br[3],
+                            ];
+                            self.battery_popup.show(
+                                &self.conn,
+                                self.screen_num,
+                                self.depth,
+                                &mut self.text_engine,
+                                b,
+                                &self.cached_power_profile,
+                                self.cached_backlight,
+                                anchor,
+                                self.cfg.edge,
+                                self.scale,
+                                self.theme_mode,
+                                pal.flyout_bg,
+                                pal.effective_accent,
+                                ui_style,
+                            );
+                        }
+                    } else {
+                        if !self.battery_popup.has_press() {
+                            self.battery_popup.active_profile = self.cached_power_profile.clone();
+                        }
+                        if !self.battery_popup.dragging_bright {
+                            self.battery_popup.brightness = self.cached_backlight;
+                        }
+                        self.battery_popup.paint(
+                            &self.conn,
+                            self.depth,
+                            &mut self.text_engine,
+                            b,
+                            self.scale,
+                            self.theme_mode,
+                            pal.flyout_bg,
+                            pal.effective_accent,
+                            ui_style,
+                        );
+                    }
+                }
+            } else {
+                self.battery_popup.hide(&self.conn);
+            }
         }
     }
 
     fn open_battery_flyout(&mut self) {
         let Some(br) = self.layout.battery else { return };
-        self.battery = read_battery();
         let Some(info) = self.battery.clone() else { return };
         let anchor = [
             self.bar_rect[0] + br[0],
@@ -4535,8 +6877,8 @@ impl TaskbarDaemon {
             br[2],
             br[3],
         ];
-        let profile = self.read_power_profile();
-        let bright = read_backlight_percent();
+        let profile = self.cached_power_profile.clone();
+        let bright = self.cached_backlight;
         let ui_style = self.current_ui_style();
         let pal = self.current_palette();
         self.battery_popup.show(
@@ -4555,6 +6897,9 @@ impl TaskbarDaemon {
             pal.effective_accent,
             ui_style,
         );
+        // Refresh battery, power profile, and backlight off the X11 UI thread; the
+        // self-pipe wakes `poll(2)` to repaint cleanly the millisecond it finishes.
+        self.battery_refresher.trigger(false, true);
     }
 
     fn open_overflow_popup(&mut self, for_drag: bool) {
@@ -4567,7 +6912,7 @@ impl TaskbarDaemon {
             cr[2],
             cr[3],
         ];
-        let ico_px = (16.0 * self.scale).round().max(16.0) as u32;
+        let ico_px = tray_icon_px(self.scale);
         let ov_clone = self.overflow_tray_items.clone();
         let mut slots = Vec::with_capacity(ov_clone.len());
         for it in ov_clone {
@@ -4704,7 +7049,16 @@ impl TaskbarDaemon {
             pal.effective_accent,
             &self.calendar,
             &mut || {
-                let _ = surf_ref.present(conn_ref, bar_win, bar_gc, bar_depth);
+                let _ = surf_ref.present_rect(
+                    conn_ref,
+                    bar_win,
+                    bar_gc,
+                    bar_depth,
+                    0,
+                    0,
+                    surf_ref.width() as i32,
+                    surf_ref.height() as i32,
+                );
                 let _ = conn_ref.flush();
             },
         );
@@ -4772,6 +7126,66 @@ impl TaskbarDaemon {
         self.app_icon_cache.get(&key).cloned().flatten()
     }
 
+    fn repaint_volume_flyout(&mut self) {
+        let pal = self.current_palette();
+        self.volume_popup.paint(
+            &self.conn,
+            self.depth,
+            &mut self.text_engine,
+            self.audio.level,
+            self.audio.muted,
+            self.scale,
+            self.theme_mode,
+            pal.flyout_bg,
+            pal.effective_accent,
+            self.ui_style,
+        );
+    }
+
+    /// Carries out what a press or release in the volume flyout asked for; `true` when the
+    /// taskbar itself (its volume icon) needs a repaint.
+    fn on_volume_hit(&mut self, hit: VolumeFlyoutHit) -> bool {
+        self.apply_mixer_actions();
+        match hit {
+            VolumeFlyoutHit::ToggleMute => {
+                self.audio.toggle_mute();
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::SetLevel(lvl) => {
+                self.audio.set_level(lvl);
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::SwitchSink => {
+                self.audio.refresh();
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::ToggleBtStereoLock => {
+                let enabled = self.volume_popup.bt_stereo_lock;
+                if !is_dryrun() && !paths::in_automation() && !paths::in_test() {
+                    let cfg_dir = bt_stereo::default_config_dir();
+                    if let Err(e) = bt_stereo::set_bt_stereo_lock_and_reload(&cfg_dir, enabled) {
+                        eprintln!("nfua-taskbar: BT stereo lock: {e}");
+                    }
+                }
+                self.repaint_volume_flyout();
+                false
+            }
+            VolumeFlyoutHit::StreamChanged => {
+                self.repaint_volume_flyout();
+                false
+            }
+            VolumeFlyoutHit::OpenMixer => {
+                self.volume_popup.hide(&self.conn);
+                self.spawn_cmd("nfua-sound", &["--tab", "playback"]);
+                false
+            }
+            VolumeFlyoutHit::None => false,
+        }
+    }
+
     fn open_volume_flyout(&mut self) {
         if self.cfg.autohide {
             self.autohide.reveal("flyout", true, Instant::now());
@@ -4788,11 +7202,15 @@ impl TaskbarDaemon {
             vr[2],
             vr[3],
         ];
-        self.audio.refresh();
-        self.refresh_device_batteries(true);
-        self.volume_popup.refresh_mixer();
+        let t_open = Instant::now();
+        self.audio.link.set_flyout_open(true);
+        self.audio.sync_from_link();
+        self.show_mixer_snapshot();
+        self.mixer_dirty = false;
+        let t_query = t_open.elapsed();
         self.volume_popup
             .set_device_batteries(self.merged_device_batteries());
+        self.battery_refresher.trigger(true, false);
         self.resolve_stream_icons();
         let ui_style = self.current_ui_style();
         let pal = self.current_palette();
@@ -4811,6 +7229,136 @@ impl TaskbarDaemon {
             pal.effective_accent,
             ui_style,
         );
+        if std::env::var_os("NFUA_TASKBAR_TRACE_OPEN").is_some() {
+            eprintln!(
+                "nfua-taskbar: volume flyout open: query {:?}, total {:?}",
+                t_query,
+                t_open.elapsed()
+            );
+        }
+    }
+
+    /// Put the link's model into the flyout, with the noise filter row and the boost limit.
+    fn show_mixer_snapshot(&mut self) {
+        let snap = self.audio.link.snapshot();
+        self.volume_popup.set_snapshot(snap, self.audio.link.routes());
+        self.volume_popup.server_down = !self.audio.link.connected();
+        self.volume_popup.boost_max = self.cfg.volume_boost_max;
+        let st = micfx::load(&micfx::config_dir());
+        let on = [micfx::Mode::Gate, micfx::Mode::Suppression]
+            .iter()
+            .any(|m| snap.sources.iter().any(|s| s.name == m.source_node()));
+        self.volume_popup.noise = self.volume_popup.mic.map(|_| NoiseFilterState {
+            on,
+            installed: micfx::installed(st.mode),
+            suppression: st.mode == micfx::Mode::Suppression,
+        });
+    }
+
+    /// Start the configured microphone filter (it becomes the default input once it is up), or
+    /// stop the running one and give the user's microphone back. The unit commands run off the
+    /// event loop; a filter whose input never shows up is stopped again.
+    fn toggle_noise_filter(&mut self) {
+        let Some(runner) = micfx::Runner::find(!is_dryrun()) else {
+            return;
+        };
+        let dir = micfx::config_dir();
+        let mut st = micfx::load(&dir);
+        let snap = self.audio.link.snapshot().clone();
+        let running: Vec<micfx::Mode> = [micfx::Mode::Gate, micfx::Mode::Suppression]
+            .into_iter()
+            .filter(|m| snap.sources.iter().any(|s| s.name == m.source_node()))
+            .collect();
+        if !running.is_empty() {
+            let back = st
+                .previous_source
+                .clone()
+                .filter(|p| snap.sources.iter().any(|s| &s.name == p));
+            if let Some(prev) = back {
+                self.audio.link.set_default_source(&prev);
+            }
+            std::thread::spawn(move || {
+                if let Err(e) = runner.stop_all(&running) {
+                    eprintln!("nfua-taskbar: microphone filter: {e}");
+                }
+            });
+            return;
+        }
+        if !micfx::installed(st.mode) {
+            return;
+        }
+        let mic = snap.server.default_source.clone();
+        if mic.is_empty() || snap.default_source().is_none_or(|s| s.is_monitor_source()) {
+            return;
+        }
+        let Some(sock) = self.audio.link.path().map(Path::to_path_buf) else {
+            return;
+        };
+        st.previous_source = Some(mic.clone());
+        if let Err(e) = micfx::save(&dir, &st) {
+            eprintln!("nfua-taskbar: microphone filter: {e}");
+            return;
+        }
+        std::thread::spawn(move || {
+            let res = nfua_common_rs::pulse::Client::connect(&sock, "nfua-taskbar", "io.github.nfuaos.taskbar")
+                .map_err(|e| e.to_string())
+                .and_then(|mut c| {
+                    runner.start_ready(&dir, &st, &mic, &mut c, micfx::READY_TRIES, micfx::READY_PAUSE)
+                });
+            if let Err(e) = res {
+                eprintln!("nfua-taskbar: microphone filter: {e}");
+            }
+        });
+    }
+
+    /// Carry out what the volume flyout asked of the sound server.
+    fn apply_mixer_actions(&mut self) {
+        for act in self.volume_popup.take_actions() {
+            let link = &mut self.audio.link;
+            match act {
+                MixerAction::StreamVolume(i, pct, unmute) => link.set_stream(i, pct, unmute),
+                MixerAction::StreamMute(i, m) => link.set_stream_mute(i, m),
+                MixerAction::Route { key, sink } => link.route_app(&key, sink.as_deref()),
+                MixerAction::DefaultSink(n) => link.set_default_sink(&n),
+                MixerAction::MoveStream(i, n) => link.move_stream(i, &n),
+                MixerAction::DefaultSource(n) => link.set_default_source(&n),
+                MixerAction::MicVolume(pct, unmute) => link.set_mic(pct, unmute),
+                MixerAction::MicMute(m) => link.set_mic_mute(m),
+                MixerAction::RecVolume(i, pct, unmute) => link.set_rec(i, pct, unmute),
+                MixerAction::RecMute(i, m) => link.set_rec_mute(i, m),
+                MixerAction::MoveRec(i, n) => link.move_rec(i, &n),
+                MixerAction::ToggleNoiseFilter => self.toggle_noise_filter(),
+            }
+        }
+    }
+
+    /// React to what the sound server reported: tray icon, start-logo microphone state and the
+    /// open flyout (once no drag, menu or volume request is pending, so a thumb never jumps).
+    fn on_audio_changes(&mut self, ch: audio_link::Changes) {
+        self.apply_mixer_actions();
+        let visible = self.volume_popup.visible();
+        self.audio.link.set_flyout_open(visible);
+        let mut repaint_bar = false;
+        if (ch.master || ch.link) && self.audio.sync_from_link() {
+            repaint_bar = true;
+        }
+        if ch.mic || ch.link {
+            repaint_bar = true;
+        }
+        if visible && (ch.mixer || ch.master || ch.link) {
+            self.mixer_dirty = true;
+        }
+        if self.mixer_dirty && visible && !self.volume_popup.busy() && self.audio.link.settled() {
+            self.mixer_dirty = false;
+            self.show_mixer_snapshot();
+            self.resolve_stream_icons();
+            self.repaint_volume_flyout();
+        } else if visible && (ch.master || ch.link) {
+            self.repaint_volume_flyout();
+        }
+        if repaint_bar {
+            self.paint();
+        }
     }
 
     fn open_winx_menu(&mut self, rx: i32, ry: i32) {
@@ -4824,7 +7372,16 @@ impl TaskbarDaemon {
         let depth = self.depth;
         let surf = &mut self.surface;
         let mut repaint = || {
-            let _ = surf.present(conn, win, gc, depth);
+            let _ = surf.present_rect(
+                conn,
+                win,
+                gc,
+                depth,
+                0,
+                0,
+                surf.width() as i32,
+                surf.height() as i32,
+            );
             let _ = conn.flush();
         };
         let chosen = context_menu::show_context_menu_with_expose(
@@ -4996,6 +7553,10 @@ impl TaskbarDaemon {
             "clock_open_app" => self.spawn_cmd("nfua-clock", &[]),
             "clock_calendars" => self.open_calendars_dialog(),
             "clock_refresh_calendars" => self.calendar.maybe_refresh(true),
+            // Action Center context menu actions
+            "ac_open" => self.spawn_cmd("nfua-actioncenter", &["--show"]),
+            "ac_toggle_dnd" => self.spawn_cmd("nfua-actioncenter", &["--toggle-dnd"]),
+            "ac_settings" => self.spawn_cmd("nfua-settings", &["--page", "notifications"]),
             "arrange_cascade" => self.arrange_windows(ArrangeKind::Cascade),
             "arrange_stacked" => self.arrange_windows(ArrangeKind::Stacked),
             "arrange_side" => self.arrange_windows(ArrangeKind::SideBySide),
@@ -5060,25 +7621,42 @@ impl TaskbarDaemon {
                 if !is_dryrun() {
                     if let Some(idx) = task_idx {
                         if let Some(btn) = self.buttons.get(idx).cloned() {
-                            let mut pids: Vec<u32> = Vec::new();
+                            // Strictly resolve kernel-verified PIDs via XResQueryClientIds before
+                            // ever calling libc::kill(); fall back to X11 kill_client(win) only
+                            // when no verified XRes PID is available.
+                            let mut verified: Vec<(u32, u64)> = Vec::new();
                             for tw in &btn.windows {
-                                if tw.pid > 1 && wall::is_protected_pid(tw.pid) {
-                                    continue;
-                                }
-                                let _ = self.conn.kill_client(tw.win);
-                                if tw.pid > 1 && !pids.contains(&tw.pid) {
-                                    pids.push(tw.pid);
+                                if let Some(xpid) = self.read_window_xres_pid(tw.win) {
+                                    if wall::is_protected_pid(xpid) {
+                                        continue;
+                                    }
+                                    let _ = self.conn.kill_client(tw.win);
+                                    if let Some(st) = wall::read_stat(xpid) {
+                                        if st.starttime != 0
+                                            && !verified.iter().any(|&(p, _)| p == xpid)
+                                        {
+                                            verified.push((xpid, st.starttime));
+                                        }
+                                    }
+                                } else {
+                                    // Unverified (_NET_WM_PID-only): close X11 connection only.
+                                    let _ = self.conn.kill_client(tw.win);
                                 }
                             }
                             let _ = self.conn.flush();
-                            for pid in pids {
+                            for (pid, starttime) in verified {
+                                if wall::is_protected_pid(pid)
+                                    || !wall::is_pid_alive(pid, Some(starttime))
+                                {
+                                    continue;
+                                }
                                 unsafe {
                                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                                 }
                                 let _ = std::thread::spawn(move || {
                                     std::thread::sleep(Duration::from_millis(350));
                                     if !wall::is_protected_pid(pid)
-                                        && wall::read_stat(pid).is_some()
+                                        && wall::is_pid_alive(pid, Some(starttime))
                                     {
                                         unsafe {
                                             libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -5097,6 +7675,25 @@ impl TaskbarDaemon {
                     if let Some(we) = self.buttons.get(idx).and_then(|b| b.wall_entry.clone()) {
                         let res = self.bring_wall_entry_back(we.xid, we.pid);
                         self.last_wall_action = Some(res);
+                    }
+                }
+            }
+            "dismiss_wall" => {
+                if let Some(idx) = task_idx {
+                    if let Some(xid) = self
+                        .buttons
+                        .get(idx)
+                        .and_then(|b| b.wall_entry.as_ref().map(|w| w.xid))
+                    {
+                        if let Some(res) = wall::dismiss_wall_entry(
+                            &mut self.wall_entries,
+                            &mut self.window_order,
+                            xid,
+                        ) {
+                            self.last_wall_action = Some(res);
+                        }
+                        self.refresh_windows(false);
+                        self.relayout_and_paint();
                     }
                 }
             }
@@ -5131,6 +7728,7 @@ impl TaskbarDaemon {
                 &["--title", "Terminal (Admin)", "-x", "sudo", "-i"],
             ),
             "task_mgr" => self.spawn_cmd("nfua-taskmgr", &["--show"]),
+            "personalize" => self.spawn_cmd("nfua-desktop", &["--personalize"]),
             "settings" => self.spawn_cmd("nfua-settings", &[]),
             "start_settings" => self.spawn_cmd("nfua-settings", &["--page", "start"]),
             "taskbar_settings" => self.spawn_cmd("nfua-settings", &["--page", "taskbar"]),
@@ -5213,7 +7811,16 @@ impl TaskbarDaemon {
         let depth = self.depth;
         let surf = &mut self.surface;
         let mut repaint = || {
-            let _ = surf.present(conn, win, gc, depth);
+            let _ = surf.present_rect(
+                conn,
+                win,
+                gc,
+                depth,
+                0,
+                0,
+                surf.width() as i32,
+                surf.height() as i32,
+            );
             let _ = conn.flush();
         };
         let chosen = context_menu::show_context_menu_with_expose(
@@ -5336,6 +7943,14 @@ impl TaskbarDaemon {
             }
         }
 
+        if let Some(lr) = self.layout.layout_ind {
+            if hit(lr) {
+                self.dismiss_popups();
+                self.spawn_cmd("nfua-settings", &["--page", "keyboard-layouts"]);
+                return;
+            }
+        }
+
         let undo_lbl = self.last_arrange.as_ref().map(|a| a.kind.undo_label());
         let (items, task_idx) = if let Some(idx) =
             self.layout.task_rects.iter().position(|r| hit(*r))
@@ -5352,10 +7967,9 @@ impl TaskbarDaemon {
                 return;
             }
         } else if self.layout.clock.map(hit).unwrap_or(false) {
-            (
-                build_clock_menu(&self.cfg, self.is_showing_desktop(), self.battery.is_some()),
-                None,
-            )
+            (build_clock_menu(&self.cfg), None)
+        } else if self.layout.actioncenter.map(hit).unwrap_or(false) {
+            (build_actioncenter_menu(read_actioncenter_dnd()), None)
         } else if self.layout.battery.map(hit).unwrap_or(false) {
             (build_battery_menu(&self.cfg), None)
         } else if self.layout.volume.map(hit).unwrap_or(false) {
@@ -5364,7 +7978,7 @@ impl TaskbarDaemon {
             (
                 vec![MenuItem::action(
                     "tray_settings",
-                    "Customize notification area icons...",
+                    i18n::tr("Customize notification area icons..."),
                 )],
                 None,
             )
@@ -5388,7 +8002,16 @@ impl TaskbarDaemon {
         let depth = self.depth;
         let surf = &mut self.surface;
         let mut repaint = || {
-            let _ = surf.present(conn, win, gc, depth);
+            let _ = surf.present_rect(
+                conn,
+                win,
+                gc,
+                depth,
+                0,
+                0,
+                surf.width() as i32,
+                surf.height() as i32,
+            );
             let _ = conn.flush();
         };
         let chosen = context_menu::show_context_menu_with_expose(
@@ -5409,6 +8032,47 @@ impl TaskbarDaemon {
         if let Some(act) = chosen {
             self.dispatch_menu_action(&act, task_idx);
         }
+    }
+
+    fn bar_static_part_at(&self, mx: i32, my: i32) -> Option<&'static str> {
+        let hit = |r: [i32; 4]| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3];
+        if hit(self.layout.start) {
+            return Some("start");
+        }
+        if self.layout.search.is_some_and(hit) {
+            return Some("search");
+        }
+        if self.layout.taskview.is_some_and(hit) {
+            return Some("taskview");
+        }
+        if self.layout.chevron.is_some_and(hit) {
+            return Some("chevron");
+        }
+        if self.layout.drives.is_some_and(hit) {
+            return Some("drives");
+        }
+        if self.layout.battery.is_some_and(hit) {
+            return Some("battery");
+        }
+        if self.layout.network.is_some_and(hit) {
+            return Some("network");
+        }
+        if self.layout.volume.is_some_and(hit) {
+            return Some("volume");
+        }
+        if self.layout.layout_ind.is_some_and(hit) {
+            return Some("layout");
+        }
+        if self.layout.clock.is_some_and(hit) {
+            return Some("clock");
+        }
+        if self.layout.actioncenter.is_some_and(hit) {
+            return Some("actioncenter");
+        }
+        if hit(self.layout.peek) {
+            return Some("peek");
+        }
+        None
     }
 
     fn is_on_inner_resize_edge(&self, mx: i32, my: i32) -> bool {
@@ -5450,6 +8114,16 @@ impl TaskbarDaemon {
             self.spawn_cmd("nfua-startmenu", &[]);
             return;
         }
+        if hit(self.layout.start) && button == 2 {
+            if let Some(tab) = self.clock_snapshot.middle_click_tab(
+                self.cfg.logo_effects && self.logo_clock_cfg.enabled,
+                wall_secs_now(),
+            ) {
+                self.dismiss_popups();
+                self.spawn_cmd("nfua-clock", &["--tab", tab]);
+                return;
+            }
+        }
         if let Some(sr) = self.layout.search {
             if hit(sr) && button == 1 {
                 self.dismiss_popups();
@@ -5477,11 +8151,11 @@ impl TaskbarDaemon {
             if hit(cr) && button == 1 {
                 if self.overflow_popup.visible() {
                     self.flyout_restore_focus = true; // its own icon toggled it shut
+                    self.overflow_hover_since = None;
+                    self.tooltip_popup.hide(&self.conn);
                     self.overflow_popup.hide(&self.conn);
                 } else {
-                    self.preview_popup.hide(&self.conn);
-                    self.clock_popup.hide(&self.conn);
-                    self.volume_popup.hide(&self.conn);
+                    self.dismiss_popups();
                     self.open_overflow_popup(false);
                 }
                 self.paint();
@@ -5511,9 +8185,11 @@ impl TaskbarDaemon {
                 });
                 return;
             } else if button == 2 {
-                self.dismiss_popups();
-                self.sni
-                    .send_command(SniCommand::SecondaryActivate { bus, path, x: rx, y: ry });
+                self.sni_middle_press = Some(SniMiddlePress {
+                    bus,
+                    path,
+                    from_bar: true,
+                });
                 return;
             }
         }
@@ -5598,8 +8274,11 @@ impl TaskbarDaemon {
         if let Some(ar) = self.layout.actioncenter {
             if hit(ar) && button == 1 {
                 self.dismiss_popups();
-                self.sni.send_command(SniCommand::ToggleActionCenter);
-                self.spawn_cmd("nfua-actioncenter", &[]);
+                if self.sni.has_bus() {
+                    self.sni.send_command(SniCommand::ToggleActionCenter);
+                } else {
+                    self.spawn_cmd("nfua-actioncenter", &[]);
+                }
                 return;
             }
         }
@@ -5614,8 +8293,8 @@ impl TaskbarDaemon {
             if hit(*rect) {
                 let Some(btn) = self.buttons.get(idx).cloned() else { return };
                 if button == 2 {
-                    self.dismiss_popups();
-                    self.launch_app_id(&btn.id);
+                    // Arm middle-click on press; commit close/launch on matching ButtonRelease!
+                    self.task_middle_press = Some(btn.id);
                     return;
                 }
                 if button != 1 {
@@ -5894,16 +8573,41 @@ impl TaskbarDaemon {
         self.overflow_popup.drop_slot_idx = None;
 
         if !td.active {
-            // Normal click (< 6 px drag) -> activate SNI icon (or open native dbusmenu)!
-            let (menu_path, item_is_menu) = self.sni_menu_info(&td.bus, &td.path);
-            self.handle_sni_left_click(
-                &td.bus,
-                &td.path,
-                menu_path.as_deref(),
-                item_is_menu,
-                rx,
-                ry,
-            );
+            // Normal click (< 6 px drag): activate ONLY if not cancelled (`keep`) AND released
+            // over the same tray icon (so Esc/lock never activates an icon at (0, 0)).
+            if keep {
+                let still_on_target = if td.from_bar {
+                    let lx = rx - self.bar_rect[0];
+                    let ly = ry - self.bar_rect[1];
+                    self.bar_tray_items
+                        .iter()
+                        .zip(self.layout.tray_icon_rects.iter())
+                        .any(|(item, r)| {
+                            lx >= r[0]
+                                && lx < r[0] + r[2]
+                                && ly >= r[1]
+                                && ly < r[1] + r[3]
+                                && item.bus == td.bus
+                                && item.path == td.path
+                        })
+                } else {
+                    self.overflow_popup
+                        .hit_slot_index_root(rx, ry)
+                        .and_then(|i| self.overflow_popup.slots.get(i))
+                        .is_some_and(|slot| slot.bus == td.bus && slot.path == td.path)
+                };
+                if still_on_target {
+                    let (menu_path, item_is_menu) = self.sni_menu_info(&td.bus, &td.path);
+                    self.handle_sni_left_click(
+                        &td.bus,
+                        &td.path,
+                        menu_path.as_deref(),
+                        item_is_menu,
+                        rx,
+                        ry,
+                    );
+                }
+            }
             return;
         }
 
@@ -5948,6 +8652,161 @@ impl TaskbarDaemon {
             self.open_overflow_popup(false);
         }
         self.write_geometry_atomic();
+    }
+
+    /// Grab or release `Super+1..9` & `Super+Shift+1..9` to match `tasks.super_number_keys`.
+    fn sync_super_digit_keys(&mut self) {
+        let enabled = self.cfg.super_number_keys;
+        self.super_digits.sync(&self.conn, self.root, &self.pkeys, enabled);
+    }
+
+    /// Always grab `Super+Space` & `Super+Shift+Space` (even when `tasks.super_number_keys` is off).
+    fn sync_super_space_keys(&mut self) {
+        self.super_space.sync(&self.conn, self.root, &self.pkeys);
+    }
+
+    /// `Super+N`: like a click on the Nth button (cycling multi-window groups).
+    /// `Super+Shift+N` (`new_instance = true`): always launch a fresh instance of that app.
+    fn activate_task_slot(&mut self, idx: usize, new_instance: bool) {
+        let Some(btn) = self.buttons.get(idx).cloned() else {
+            return;
+        };
+        if new_instance {
+            self.dismiss_popups();
+            self.launch_app_id(&btn.id);
+            return;
+        }
+        if btn.windows.len() > 1 {
+            let wins: Vec<Window> = btn.windows.iter().map(|w| w.win).collect();
+            let next = super_keys::next_in_group(&wins, self.query_active_window());
+            self.dismiss_popups();
+            self.activate_window(wins[next]);
+        } else {
+            self.activate_task_button(idx);
+        }
+    }
+
+    fn paint_lang_overlay(&mut self) {
+        let ui_style = self.current_ui_style();
+        let pal = self.current_palette();
+        self.lang_overlay.paint(
+            &self.conn,
+            self.depth,
+            &mut self.text_engine,
+            self.scale,
+            self.theme_mode,
+            pal.flyout_bg,
+            pal.effective_accent,
+            ui_style,
+        );
+    }
+
+    fn apply_xkb_group(&mut self, group: usize) {
+        let n = self.xkb_layouts.len().max(1);
+        let next = group % n;
+        self.xkb_group = next;
+        if let Some(ref xkb) = self.xkb {
+            xkb.set_group(next);
+        }
+        self.paint();
+    }
+
+    fn commit_lang_overlay(&mut self, group: usize) {
+        self.lang_overlay.hide(&self.conn);
+        self.apply_xkb_group(group);
+    }
+
+    fn cancel_lang_overlay(&mut self) {
+        self.lang_overlay.hide(&self.conn);
+    }
+
+    fn open_lang_overlay(&mut self, dir: super_keys::SuperSpaceDir) {
+        self.tooltip_popup.hide(&self.conn);
+        self.xkb_layouts = read_xkb_layouts(&self.conn, self.root, self.atoms.xkb_rules_names);
+        if let Some(ref xkb) = self.xkb {
+            self.xkb_group = xkb.active_group();
+        }
+        self.lang_overlay
+            .begin_cycle(self.xkb_layouts.clone(), self.xkb_group, dir.delta());
+
+        let workarea = self.current_workarea();
+        let ui_style = self.current_ui_style();
+        let pal = self.current_palette();
+        self.lang_overlay.show(
+            &self.conn,
+            self.screen_num,
+            self.depth,
+            self.atoms.wm_window_type,
+            self.atoms.wm_window_type_popup_menu,
+            &mut self.text_engine,
+            workarea,
+            self.scale,
+            self.theme_mode,
+            pal.flyout_bg,
+            pal.effective_accent,
+            ui_style,
+        );
+
+        let now = Instant::now();
+        let grabbed = self.lang_overlay.acquire_keyboard_grab(&self.conn, now);
+        let super_mask = self.super_space.super_mask();
+        let super_still_held = grabbed
+            && super_mask != 0
+            && self
+                .conn
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|rep| (u16::from(rep.mask) & super_mask) != 0);
+
+        if !super_still_held {
+            // Fast Win+Space tap: immediately ungrab, commit next layout, and show brief toast.
+            let chosen = self.lang_overlay.selected_idx();
+            self.lang_overlay.enter_toast(&self.conn, now);
+            self.apply_xkb_group(chosen);
+        }
+    }
+
+    fn handle_lang_overlay_key_press(&mut self, detail: u8, state: u16) {
+        const XK_KP_ENTER: u32 = 0xff8d;
+        let is_space = self.pkeys.is_keycode(detail, XK_SPACE);
+        let shift = (state & super_keys::MOD_SHIFT) != 0;
+        let is_up = self.pkeys.is_keycode(detail, XK_UP);
+        let is_down = self.pkeys.is_keycode(detail, XK_DOWN);
+        let is_enter =
+            self.pkeys.is_keycode(detail, XK_RETURN) || self.pkeys.is_keycode(detail, XK_KP_ENTER);
+        let is_escape = self.pkeys.is_keycode(detail, XK_ESCAPE);
+
+        match self
+            .lang_overlay
+            .handle_key_press_logic(is_space, shift, is_up, is_down, is_enter, is_escape)
+        {
+            LangOverlayAction::None => {}
+            LangOverlayAction::Repaint => self.paint_lang_overlay(),
+            LangOverlayAction::Commit(idx) => self.commit_lang_overlay(idx),
+            LangOverlayAction::Cancel => self.cancel_lang_overlay(),
+        }
+    }
+
+    fn handle_lang_overlay_key_release(&mut self, detail: u8) {
+        let is_super = self.super_space.is_super_keycode(detail)
+            || self.pkeys.is_keycode(detail, XK_SUPER_L)
+            || self.pkeys.is_keycode(detail, XK_SUPER_R);
+        if !is_super {
+            return;
+        }
+        let super_mask = self.super_space.super_mask();
+        let still_held = super_mask != 0
+            && self
+                .conn
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|rep| (u16::from(rep.mask) & super_mask) != 0);
+        if !still_held {
+            let chosen = self.lang_overlay.selected_idx();
+            self.commit_lang_overlay(chosen);
+        }
     }
 
     fn activate_task_button(&mut self, idx: usize) {
@@ -6135,11 +8994,7 @@ impl TaskbarDaemon {
     fn cycle_layout(&mut self, delta: isize) {
         let n = self.xkb_layouts.len().max(1) as isize;
         let next = ((self.xkb_group as isize + delta).rem_euclid(n)) as usize;
-        self.xkb_group = next;
-        if let Some(ref xkb) = self.xkb {
-            xkb.set_group(next);
-        }
-        self.paint();
+        self.apply_xkb_group(next);
     }
 
     fn handle_wheel(&mut self, mx: i32, my: i32, step_sign: i32, vertical: bool) {
@@ -6177,7 +9032,7 @@ impl TaskbarDaemon {
                 self.sni.send_command(SniCommand::Scroll {
                     bus: item.bus.clone(),
                     path: item.path.clone(),
-                    delta: if step_sign > 0 { -120 } else { 120 },
+                    delta: if step_sign > 0 { 120 } else { -120 },
                     vertical,
                 });
                 return;
@@ -6249,17 +9104,52 @@ impl TaskbarDaemon {
     }
 
     fn update_hover_popups(&mut self, force_immediate: bool) {
-        // Never show hover tooltips or previews while dragging OR while a click-opened flyout is visible!
+        // Never show hover tooltips or previews while dragging OR while non-overflow flyouts are visible!
         if self.bar_drag.is_some()
             || self.tray_drag.is_some()
             || self.task_drag.is_some()
-            || self.overflow_popup.visible()
             || self.clock_popup.visible()
             || self.volume_popup.visible()
             || self.battery_popup.visible()
             || self.drives_popup.visible()
         {
             self.tooltip_popup.hide(&self.conn);
+            return;
+        }
+        // Hover tooltips inside TrayOverflowPopup (shows hovered hidden tray icon's title).
+        if self.overflow_popup.visible() {
+            if let Some(since) = self.overflow_hover_since {
+                if force_immediate || since.elapsed().as_millis() >= 220 {
+                    if let Some(slot) = self.overflow_popup.hover_slot().cloned() {
+                        if !slot.title.is_empty() {
+                            let anchor = [
+                                self.overflow_popup.rect[0] + slot.rect[0],
+                                self.overflow_popup.rect[1] + slot.rect[1],
+                                slot.rect[2],
+                                slot.rect[3],
+                            ];
+                            let ui_style = self.current_ui_style();
+                            let pal = self.current_palette();
+                            self.tooltip_popup.show(
+                                &self.conn,
+                                self.screen_num,
+                                self.depth,
+                                &mut self.text_engine,
+                                &slot.title,
+                                anchor,
+                                self.cfg.edge,
+                                self.scale,
+                                self.theme_mode,
+                                pal.flyout_bg,
+                                pal.effective_accent,
+                                ui_style,
+                            );
+                        }
+                    }
+                }
+            } else {
+                self.tooltip_popup.hide(&self.conn);
+            }
             return;
         }
         // Bulletproof pointer watchdog: if preview_popup (or tooltip_popup) is visible and the
@@ -6423,13 +9313,37 @@ impl TaskbarDaemon {
             }
             let (tip, rect_opt) = match part.as_str() {
                 "start" => {
-                    let t = self.cfg.start_tooltip.trim().to_string();
-                    (t, Some(self.layout.start))
+                    let mut lines: Vec<String> = Vec::new();
+                    if let Some(ref viewer) = self.remote_active_viewer {
+                        lines.push(format_remote_active_tooltip(viewer, i18n::current_locale()));
+                    }
+                    let base_t = self.cfg.start_tooltip.trim().to_string();
+                    let clines = self.clock_snapshot.tooltip_lines(
+                        self.cfg.logo_effects && self.logo_clock_cfg.enabled,
+                        wall_secs_now(),
+                    );
+                    if !clines.is_empty() {
+                        if lines.is_empty() {
+                            lines.push(if base_t.is_empty() {
+                                if i18n::active_locale() == "en" {
+                                    "Start".to_string()
+                                } else {
+                                    i18n::tr("Start Menu").to_string()
+                                }
+                            } else {
+                                base_t
+                            });
+                        }
+                        lines.extend(clines);
+                    } else if lines.is_empty() && !base_t.is_empty() {
+                        lines.push(base_t);
+                    }
+                    (lines.join("\n"), Some(self.layout.start))
                 }
                 "search" if self.cfg.search_mode == SearchMode::Icon => {
-                    ("Search (Win+S)".into(), self.layout.search)
+                    (i18n::tr("Search (Win+S)").into(), self.layout.search)
                 }
-                "taskview" => ("Task View".into(), self.layout.taskview),
+                "taskview" => (i18n::tr("Task View").into(), self.layout.taskview),
                 "volume" => {
                     let devs = self.merged_device_batteries();
                     (
@@ -6450,12 +9364,24 @@ impl TaskbarDaemon {
                     )
                 }
                 "network" => (self.network.label.clone(), self.layout.network),
-                "layout" => ("Keyboard layout (Ctrl+Shift)".into(), self.layout.layout_ind),
-                "chevron" => ("Show hidden icons".into(), self.layout.chevron),
+                "layout" => (
+                    i18n::tr("Keyboard layout (click to switch · right-click for settings)").into(),
+                    self.layout.layout_ind,
+                ),
+                "chevron" => (i18n::tr("Show hidden icons").into(), self.layout.chevron),
                 "drives" => (
-                    "Safely Remove Hardware and Eject Media".into(),
+                    i18n::tr("Safely Remove Hardware and Eject Media").into(),
                     self.layout.drives,
                 ),
+                "actioncenter" => {
+                    let tip = if self.unread_count > 0 {
+                        format!("{} ({})", i18n::tr("Action Center"), self.unread_count)
+                    } else {
+                        i18n::tr("Action Center").into()
+                    };
+                    (tip, self.layout.actioncenter)
+                }
+                "peek" => (i18n::tr("Show desktop").into(), Some(self.layout.peek)),
                 "clock" if !self.cfg.use_solar_clock => {
                     let evs = self.calendar.occurrences_on(today_ymd());
                     if evs.is_empty() {
@@ -6466,7 +9392,7 @@ impl TaskbarDaemon {
                             .take(3)
                             .map(|o| {
                                 let w = if o.all_day {
-                                    "All day".to_string()
+                                    i18n::tr("All day").to_string()
                                 } else {
                                     format!("{:02}:{:02}", o.start.hour, o.start.minute)
                                 };
@@ -6475,6 +9401,19 @@ impl TaskbarDaemon {
                             .collect();
                         (lines.join(" · "), self.layout.clock)
                     }
+                }
+                "clock" => {
+                    let st = self
+                        .solar_state
+                        .clone()
+                        .unwrap_or_else(|| SolarState::now(self.solar_loc.0, self.solar_loc.1));
+                    let tip = format!(
+                        "{} · {} · {}",
+                        st.event_text(),
+                        st.until_nice(st.next_event_epoch()),
+                        st.moon_name()
+                    );
+                    (tip, self.layout.clock)
                 }
                 _ => (String::new(), None),
             };
@@ -6665,7 +9604,9 @@ impl TaskbarDaemon {
         }
     }
 
-    fn save_surface_png(&self, out_path: &Path) -> Result<(), String> {
+    fn save_surface_png(&mut self, out_path: &Path) -> Result<(), String> {
+        let file = create_exclusive_png_file(out_path)?;
+        self.render_bar_pixels();
         let w = self.surface.width();
         let h = self.surface.height();
         let bgra = self.surface.pixels();
@@ -6676,10 +9617,6 @@ impl TaskbarDaemon {
             rgba[i * 4 + 2] = bgra[i * 4];
             rgba[i * 4 + 3] = 255;
         }
-        if let Some(p) = out_path.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        let file = fs::File::create(out_path).map_err(|e| format!("create png: {e}"))?;
         let mut enc = png::Encoder::new(BufWriter::new(file), w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
@@ -6858,10 +9795,13 @@ impl TaskbarDaemon {
                 "count": self.preview_popup.cards.len(),
             }),
         );
+        let (sni_probes, sni_retry_pending) = self.sni.probe_stats();
         m.insert(
             "tray".into(),
             json!({
                 "own_watcher": self.sni_own_watcher,
+                "sni_probes": sni_probes,
+                "sni_retry_pending": sni_retry_pending,
                 "cfg_order": self.cfg.tray_order,
                 "cfg_shown": self.cfg.tray_shown.clone().unwrap_or_else(|| {
                     self.bar_tray_items.iter().map(|i| i.id.clone()).collect()
@@ -6915,9 +9855,29 @@ impl TaskbarDaemon {
             }),
         );
         m.insert("unread".into(), json!(self.unread_count));
+        let mut logo_states_list: Vec<String> = self.active_logo_state_names().into_iter().collect();
+        logo_states_list.sort();
+        m.insert("logo_states".into(), json!(logo_states_list));
+        m.insert("remote_active_viewer".into(), json!(self.remote_active_viewer));
+        let now_wall = wall_secs_now();
+        let clock_enabled = self.cfg.logo_effects && self.logo_clock_cfg.enabled;
+        let clock_lit = self
+            .clock_snapshot
+            .active
+            .as_ref()
+            .filter(|a| clock_enabled && self.clock_snapshot.show_on_logo && a.total > 0.0)
+            .map(|a| clock_lit_squares(a.left_at(now_wall), a.total));
         m.insert(
-            "logo_states".into(),
-            json!(self.active_logo_states.keys().cloned().collect::<Vec<_>>()),
+            "logo_clock".into(),
+            json!({
+                "enabled": clock_enabled,
+                "show_on_logo": self.clock_snapshot.show_on_logo,
+                "file": clock_state_path(&self.raw_cfg).to_string_lossy(),
+                "lit": clock_lit,
+                "ringing": clock_enabled && self.clock_snapshot.show_on_logo && !self.clock_snapshot.ringing.is_empty(),
+                "lines": self.clock_snapshot.tooltip_lines(clock_enabled, now_wall),
+                "tab": self.clock_snapshot.middle_click_tab(clock_enabled, now_wall),
+            }),
         );
         m.insert("last_spawned".into(), json!(self.last_spawned));
         m.insert("redraw_count".into(), json!(self.redraw_count));
@@ -6937,15 +9897,18 @@ impl TaskbarDaemon {
     fn run_daemon(&mut self, server: &mut LineServer) {
         let xfd = self.conn.stream().as_raw_fd();
         let sfd = server.listener_fd();
-        let wfd = self.watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
         let snifd = self.sni.wake_fd();
         let dbusfd = self.dbus_hooks.wake_fd();
+        let batfd = self.battery_refresher.wake_fd();
 
         // Compile-time leak-proof RAII grab guard held ONLY during active unlocked bar drag or tray drag!
         let mut active_drag_grab: Option<DragGrabGuard> = None;
         let mut flyout_saw_release = false;
+        self.sync_super_digit_keys();
+        self.sync_super_space_keys();
 
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            let wfd = self.watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
             // Sync RAII grabs with active drag state (bar move/resize, tray drag, or task drag)
             let want_grab = self.bar_drag.is_some()
                 || self.tray_drag.as_ref().is_some_and(|d| d.active)
@@ -6965,10 +9928,17 @@ impl TaskbarDaemon {
                 flyout_saw_release = false;
             }
 
+            self.wall_pidfds.sync(&self.wall_entries);
             let has_wall_any = !self.wall_entries.is_empty();
+            let has_wall_timer = self
+                .wall_entries
+                .values()
+                .any(|we| we.pending_until.is_some() || we.kill_escalate_at.is_some());
+            let has_wall_fallback = has_wall_any && self.wall_pidfds.has_fallback_pids();
             let hard_edge_dragging = self.hard_edge.as_ref().is_some_and(|h| h.is_dragging());
             let hard_edge_active = self.hard_edge.as_ref().is_some_and(|h| h.has_barrier());
             let hover_pending = self.hover_since.is_some()
+                || self.overflow_hover_since.is_some()
                 || self.preview_hide_at.is_some()
                 || self.preview_popup.visible()
                 || self.xdnd_state.has_pending_timer()
@@ -6982,7 +9952,7 @@ impl TaskbarDaemon {
                 25
             } else if self.calendar.is_busy() {
                 100
-            } else if has_wall_any {
+            } else if has_wall_timer {
                 250
             } else if self.cfg.clock_seconds {
                 500
@@ -6991,18 +9961,37 @@ impl TaskbarDaemon {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let rem = 60 - (secs % 60);
-                ((rem as i32) * 1000).clamp(500, 10_000)
+                clock_minute_timeout_ms(secs)
             };
+            if has_wall_fallback {
+                timeout_ms = timeout_ms.min(2_000);
+            }
+            if self.cfg.use_solar_clock {
+                timeout_ms = timeout_ms.min((self.cfg.solar_refresh.max(10) as i32) * 1000);
+            }
             if let Some(exp_ms) = self.next_logo_state_expiry_ms() {
                 timeout_ms = timeout_ms.min(exp_ms.max(10));
             }
-            if self.cfg.drives_enabled {
-                // Keep the 2 s removable drive check on time while nothing else wakes the bar.
-                timeout_ms = timeout_ms.min(2000);
+            if let Some(anim_ms) = self.next_logo_anim_timeout_ms(wall_secs_now(), Instant::now()) {
+                timeout_ms = timeout_ms.min(anim_ms.max(10));
+            }
+            if self.lang_overlay.visible() {
+                timeout_ms = timeout_ms.min(20);
+            }
+            if self.cfg.drives_enabled && !self.drive_monitor.has_event_fds() {
+                timeout_ms = timeout_ms.min(15_000);
             }
 
-            let mut fds = [
+            if let Some(ms) = self.audio.link.retry_timeout_ms() {
+                timeout_ms = timeout_ms.min(ms.max(10));
+            }
+            let (audiofd, audio_ev) = self.audio.link.session_fd();
+            let audio_watch_fd = self.audio.link.watch_fd();
+            let xkbfd = self.xkb.as_ref().and_then(XkbHandle::fd).unwrap_or(-1);
+            let uevfd = if self.cfg.drives_enabled { self.drive_monitor.uevent_fd } else { -1 };
+            let mntfd = if self.cfg.drives_enabled { self.drive_monitor.mounts_fd } else { -1 };
+            let drv_test_fd = if self.cfg.drives_enabled { self.drive_monitor.test_inotify_fd } else { -1 };
+            let mut fds = vec![
                 libc::pollfd {
                     fd: xfd,
                     events: libc::POLLIN,
@@ -7028,10 +10017,93 @@ impl TaskbarDaemon {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: xkbfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: audiofd,
+                    events: audio_ev,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: uevfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: mntfd,
+                    events: libc::POLLPRI | libc::POLLERR,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: drv_test_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: batfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: audio_watch_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 5, timeout_ms) };
+            const WALL_FD_START: usize = 12;
+            let wall_poll_keys = self.wall_pidfds.append_poll_fds(&mut fds);
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
             if rc < 0 {
                 continue;
+            }
+
+            if batfd >= 0 && (fds[10].revents & libc::POLLIN) != 0 {
+                self.battery_refresher.drain_wake();
+                if let Some(res) = self.battery_refresher.take_result() {
+                    self.apply_battery_refresh(res);
+                }
+            }
+
+            let mut wall_fired_keys: Vec<(u32, u64)> = Vec::new();
+            for (i, &key) in wall_poll_keys.iter().enumerate() {
+                if (fds[WALL_FD_START + i].revents
+                    & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+                    != 0
+                {
+                    wall_fired_keys.push(key);
+                }
+            }
+
+            // Sound server: tray volume, microphone indicator, routes and the open mixer, all
+            // from one subscribed socket that stays silent while nothing changes.
+            let mut audio_changes = audio_link::Changes::default();
+            if audiofd >= 0 && fds[6].revents != 0 {
+                audio_changes = self.audio.link.on_session_ready(fds[6].revents);
+            }
+            if audio_watch_fd >= 0 && (fds[11].revents & libc::POLLIN) != 0 {
+                let ch = self.audio.link.on_watch_ready();
+                audio_changes.master |= ch.master || ch.link;
+                audio_changes.mic |= ch.mic;
+                audio_changes.mixer |= ch.mixer || ch.link;
+            }
+            let ch = self.audio.link.on_tick();
+            audio_changes.master |= ch.master || ch.link;
+            audio_changes.mixer |= ch.mixer || ch.link;
+            self.on_audio_changes(audio_changes);
+
+            // Instant (<1 ms) XKB keyboard layout indicator update on Ctrl+Shift / group change.
+            if xkbfd >= 0 && (fds[5].revents & libc::POLLIN) != 0 {
+                if let Some(ref xkb) = self.xkb {
+                    let _ = xkb.drain_events();
+                    let g = xkb.active_group();
+                    if g != self.xkb_group {
+                        self.xkb_group = g;
+                        self.paint();
+                    }
+                }
             }
 
             let mut quit_now = false;
@@ -7243,11 +10315,14 @@ impl TaskbarDaemon {
             if want_grab
                 || self.tooltip_popup.visible()
                 || self.preview_popup.visible()
+                || self.lang_overlay.visible()
                 || any_flyout_open
             {
-                let mut opts = LockCheckOptions::default();
-                opts.fail_closed = false;
-                opts.query_logind = false;
+                let opts = LockCheckOptions {
+                    fail_closed: false,
+                    query_logind: false,
+                    ..LockCheckOptions::default()
+                };
                 if lockwatch::session_lock_state(&opts).is_locked() {
                     active_drag_grab = None;
                     self.finish_bar_drag(false);
@@ -7286,7 +10361,8 @@ impl TaskbarDaemon {
                             || Some(cn.window) == self.clock_popup.window()
                             || Some(cn.window) == self.volume_popup.window()
                             || Some(cn.window) == self.battery_popup.window()
-                            || Some(cn.window) == self.drives_popup.window();
+                            || Some(cn.window) == self.drives_popup.window()
+                            || Some(cn.window) == self.lang_overlay.window();
                         if !own_win {
                             need_hard_edge = true;
                         }
@@ -7319,11 +10395,46 @@ impl TaskbarDaemon {
                             }
                         }
                     }
+                    Event::KeyPress(kp) if self.lang_overlay.is_interactive() => {
+                        self.handle_lang_overlay_key_press(kp.detail, u16::from(kp.state));
+                    }
+                    Event::KeyRelease(kr) if self.lang_overlay.is_interactive() => {
+                        self.handle_lang_overlay_key_release(kr.detail);
+                    }
+                    Event::KeyPress(kp)
+                        if self
+                            .super_space
+                            .direction(u16::from(kp.state), kp.detail)
+                            .is_some() =>
+                    {
+                        if let Some(dir) =
+                            self.super_space.direction(u16::from(kp.state), kp.detail)
+                        {
+                            self.open_lang_overlay(dir);
+                        }
+                    }
+                    Event::KeyPress(kp)
+                        if self
+                            .super_digits
+                            .action(u16::from(kp.state), kp.detail)
+                            .is_some() =>
+                    {
+                        if let Some(act) =
+                            self.super_digits.action(u16::from(kp.state), kp.detail)
+                        {
+                            self.activate_task_slot(act.slot, act.new_instance);
+                            need_paint = true;
+                        }
+                    }
                     Event::KeyPress(kp) => {
                         if let Some((dx, dy)) = latest_task_drag_motion.take() {
                             self.handle_task_drag_motion(dx, dy);
                         }
                         if self.pkeys.is_keycode(kp.detail, XK_ESCAPE) {
+                            self.bar_press = None;
+                            self.sni_middle_press = None;
+                            self.sni_right_press = None;
+                            self.task_middle_press = None;
                             if self.bar_drag.is_some() {
                                 active_drag_grab = None;
                                 self.finish_bar_drag(false);
@@ -7333,6 +10444,8 @@ impl TaskbarDaemon {
                             } else if self.task_drag.is_some() {
                                 active_drag_grab = None;
                                 self.finish_task_drag(false, 0, 0);
+                            } else if self.volume_popup.visible() && self.volume_popup.close_menu() {
+                                self.repaint_volume_flyout();
                             } else {
                                 self.flyout_restore_focus = self.flyout_focus.is_some();
                                 self.dismiss_popups();
@@ -7340,7 +10453,25 @@ impl TaskbarDaemon {
                             }
                         } else {
                             let sym = keysym_for_keycode(&self.conn, kp.detail);
-                            if let Some(hw_act) = classify_hardware_keysym(sym) {
+                            let shift = u16::from(kp.state) & u16::from(x11rb::protocol::xproto::ModMask::SHIFT) != 0;
+                            let flyout_key = if self.volume_popup.visible() {
+                                self.volume_popup.handle_key(
+                                    sym,
+                                    shift,
+                                    self.cfg.volume_step,
+                                    self.audio.level,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(hit) = flyout_key {
+                                need_paint |= self.on_volume_hit(hit);
+                                self.repaint_volume_flyout();
+                            } else if self.volume_popup.visible() && is_mic_mute_key(sym, u16::from(kp.state)) {
+                                if self.volume_popup.toggle_mic() {
+                                    self.repaint_volume_flyout();
+                                }
+                            } else if let Some(hw_act) = classify_hardware_keysym(sym) {
                                 match hw_act {
                                     HardwareKeyAction::VolumeUp => {
                                         self.audio.step(self.cfg.volume_step);
@@ -7477,6 +10608,8 @@ impl TaskbarDaemon {
                                 pal.effective_accent,
                                 ui_style,
                             );
+                        } else if Some(ex.window) == self.lang_overlay.window() {
+                            self.paint_lang_overlay();
                         }
                     }
                     Event::PropertyNotify(pn) => {
@@ -7493,26 +10626,74 @@ impl TaskbarDaemon {
                                 );
                                 need_paint = true;
                             }
+                        } else if pn.window != self.win {
+                            if let Some(meta) = self.win_meta_cache.get_mut(&pn.window) {
+                                let mut invalidated = false;
+                                if pn.atom == self.atoms.wm_window_type {
+                                    meta.wanted = None;
+                                    invalidated = true;
+                                } else if pn.atom == self.atoms.wm_state {
+                                    meta.states = None;
+                                    invalidated = true;
+                                } else if pn.atom == self.atoms.wm_name
+                                    || pn.atom == u32::from(AtomEnum::WM_NAME)
+                                {
+                                    meta.title = None;
+                                    invalidated = true;
+                                } else if pn.atom == u32::from(AtomEnum::WM_CLASS) {
+                                    meta.app_id = None;
+                                    meta.icon_probed_px = None;
+                                    invalidated = true;
+                                } else if pn.atom == self.atoms.wm_pid {
+                                    meta.pid = None;
+                                    invalidated = true;
+                                } else if pn.atom == self.atoms.wm_icon
+                                    || pn.atom == self.atoms.kde_desktop_file
+                                    || pn.atom == self.atoms.gtk_application_id
+                                {
+                                    meta.icon_probed_px = None;
+                                    invalidated = true;
+                                }
+                                if invalidated {
+                                    need_win_refresh = true;
+                                }
+                            }
                         }
                     }
                     Event::ButtonPress(bp) => {
                         if Some(bp.event) == self.preview_popup.window() {
-                            match self.preview_popup.handle_click(
-                                bp.event_x as i32,
-                                bp.event_y as i32,
-                                bp.detail,
-                            ) {
-                                PreviewHit::Activate(xid) => {
-                                    self.activate_window(xid);
-                                    self.preview_popup.hide(&self.conn);
+                            if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                                if self.wheel.accept(dir, bp.time)
+                                    && self.preview_popup.handle_wheel(
+                                        dir,
+                                        self.scale,
+                                        self.cfg.previews,
+                                        self.ui_style,
+                                    )
+                                {
+                                    let pal = self.current_palette();
+                                    self.preview_popup.paint(
+                                        &self.conn,
+                                        self.depth,
+                                        &mut self.text_engine,
+                                        self.scale,
+                                        self.theme_mode,
+                                        pal.flyout_bg,
+                                        pal.effective_accent,
+                                        self.cfg.previews,
+                                        self.ui_style,
+                                    );
                                 }
-                                PreviewHit::Close(xid) => {
-                                    self.close_window(xid);
-                                    self.preview_popup.hide(&self.conn);
-                                }
-                                PreviewHit::None => {}
+                            } else if bp.detail == 1 || bp.detail == 2 {
+                                self.preview_popup.handle_press(
+                                    bp.event_x as i32,
+                                    bp.event_y as i32,
+                                    bp.detail,
+                                );
                             }
                         } else if Some(bp.event) == self.overflow_popup.window() {
+                            self.overflow_hover_since = None;
+                            self.tooltip_popup.hide(&self.conn);
                             if let Some(slot) = self
                                 .overflow_popup
                                 .hit_slot(bp.event_x as i32, bp.event_y as i32)
@@ -7532,26 +10713,21 @@ impl TaskbarDaemon {
                                         drop_overflow_idx: None,
                                     });
                                 } else if bp.detail == 3 {
-                                    let (menu_path, _) = self.sni_menu_info(&slot.bus, &slot.path);
-                                    self.open_sni_context_menu(
-                                        &slot.bus,
-                                        &slot.path,
-                                        menu_path.as_deref(),
-                                        bp.root_x as i32,
-                                        bp.root_y as i32,
-                                    );
-                                    need_paint = true;
-                                } else {
-                                    if bp.detail == 2 {
-                                        self.sni.send_command(SniCommand::SecondaryActivate {
-                                            bus: slot.bus,
-                                            path: slot.path,
-                                            x: bp.root_x as i32,
-                                            y: bp.root_y as i32,
-                                        });
-                                    }
-                                    self.overflow_popup.hide(&self.conn);
-                                    need_paint = true;
+                                    // Arm on Mouse-Down and open SNI ContextMenu on Mouse-Up so X11
+                                    // drops our implicit passive pointer grab before the remote SNI
+                                    // client tries grab_pointer() for its popup menu.
+                                    self.tooltip_popup.hide(&self.conn);
+                                    self.sni_right_press = Some(SniMiddlePress {
+                                        bus: slot.bus,
+                                        path: slot.path,
+                                        from_bar: false,
+                                    });
+                                } else if bp.detail == 2 {
+                                    self.sni_middle_press = Some(SniMiddlePress {
+                                        bus: slot.bus,
+                                        path: slot.path,
+                                        from_bar: false,
+                                    });
                                 }
                             }
                         } else if Some(bp.event) == self.clock_popup.window() {
@@ -7561,10 +10737,357 @@ impl TaskbarDaemon {
                                     self.paint_clock_flyout();
                                 }
                             } else if bp.detail == 1 {
-                                match self
-                                    .clock_popup
-                                    .handle_click(bp.event_x as i32, bp.event_y as i32)
+                                self.clock_popup
+                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                            }
+                        } else if Some(bp.event) == self.volume_popup.window() {
+                            if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                                if self.wheel.accept(dir, bp.time) {
+                                    let (x, y) = (bp.event_x as i32, bp.event_y as i32);
+                                    let step = self.cfg.volume_step;
+                                    if !self.volume_popup.handle_wheel(x, y, dir, step) {
+                                        self.audio.step(dir * step);
+                                    }
+                                    let pal = self.current_palette();
+                                    self.volume_popup.paint(
+                                        &self.conn,
+                                        self.depth,
+                                        &mut self.text_engine,
+                                        self.audio.level,
+                                        self.audio.muted,
+                                        self.scale,
+                                        self.theme_mode,
+                                        pal.flyout_bg,
+                                        pal.effective_accent,
+                                        self.ui_style,
+                                    );
+                                    need_paint = true;
+                                }
+                            } else if bp.detail == 1 {
+                                let hit = self
+                                    .volume_popup
+                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                                need_paint |= self.on_volume_hit(hit);
+                            }
+                        } else if Some(bp.event) == self.battery_popup.window() {
+                            if bp.detail == 1 {
+                                if let BatteryFlyoutHit::SetBrightness(lvl) = self
+                                    .battery_popup
+                                    .handle_press(bp.event_x as i32, bp.event_y as i32)
                                 {
+                                    let lvl = lvl.clamp(5, 100);
+                                    self.cached_backlight = Some(lvl);
+                                    self.battery_popup.brightness = Some(lvl);
+                                    let s = lvl.to_string();
+                                    self.spawn_cmd("nfua-osd", &["brightness", &s, "--no-show"]);
+                                    if let Some(ref info) = self.battery.clone() {
+                                        let pal = self.current_palette();
+                                        self.battery_popup.paint(
+                                            &self.conn,
+                                            self.depth,
+                                            &mut self.text_engine,
+                                            info,
+                                            self.scale,
+                                            self.theme_mode,
+                                            pal.flyout_bg,
+                                            pal.effective_accent,
+                                            self.ui_style,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if Some(bp.event) == self.drives_popup.window() {
+                            if bp.detail == 1 {
+                                self.drives_popup
+                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                            }
+                        } else if Some(bp.event) == self.lang_overlay.window() {
+                            if bp.detail == 1 {
+                                if let Some(idx) = self
+                                    .lang_overlay
+                                    .hit_row(bp.event_x as i32, bp.event_y as i32)
+                                {
+                                    self.commit_lang_overlay(idx);
+                                }
+                            }
+                        } else if bp.event == self.win {
+                            if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                                if self.wheel.accept(dir, bp.time) {
+                                    let vertical = matches!(bp.detail, 4 | 5);
+                                    self.handle_wheel(
+                                        bp.event_x as i32,
+                                        bp.event_y as i32,
+                                        dir,
+                                        vertical,
+                                    );
+                                }
+                            } else if matches!(bp.detail, 1..=3) {
+                                let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
+                                // Static taskbar buttons (Start, Search, Task View, Layout EN/UA,
+                                // Volume, Network, Battery, Drives, Clock, Action Center, Peek)
+                                // arm on Mouse-Down and activate on Mouse-Up over the same button!
+                                let static_part = if !(bp.detail == 1 && self.is_on_inner_resize_edge(mx, my)) {
+                                    self.bar_static_part_at(mx, my)
+                                } else {
+                                    None
+                                };
+                                if let Some(part) = static_part {
+                                    self.tooltip_popup.hide(&self.conn);
+                                    self.bar_press = Some((bp.detail, part.to_string()));
+                                } else if bp.detail == 3 {
+                                    // If right-clicking an SNI tray icon, arm on Mouse-Down and open
+                                    // its ContextMenu on Mouse-Up so X11 releases our passive grab
+                                    // before the remote SNI app calls grab_pointer().
+                                    let hit_sni = self
+                                        .bar_tray_items
+                                        .iter()
+                                        .zip(self.layout.tray_icon_rects.iter())
+                                        .find(|(_, r)| {
+                                            mx >= r[0]
+                                                && mx < r[0] + r[2]
+                                                && my >= r[1]
+                                                && my < r[1] + r[3]
+                                        })
+                                        .map(|(item, _)| (item.bus.clone(), item.path.clone()));
+                                    if let Some((bus, path)) = hit_sni {
+                                        self.tooltip_popup.hide(&self.conn);
+                                        self.sni_right_press = Some(SniMiddlePress {
+                                            bus,
+                                            path,
+                                            from_bar: true,
+                                        });
+                                    } else {
+                                        self.handle_right_click(
+                                            mx,
+                                            my,
+                                            bp.root_x as i32,
+                                            bp.root_y as i32,
+                                        );
+                                    }
+                                } else {
+                                    self.handle_click(
+                                        mx,
+                                        my,
+                                        bp.root_x as i32,
+                                        bp.root_y as i32,
+                                        bp.detail,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Event::ButtonRelease(br) => {
+                        if let Some((dx, dy)) = latest_task_drag_motion.take() {
+                            self.handle_task_drag_motion(dx, dy);
+                        }
+                        if self.preview_popup.has_press() && (br.detail == 1 || br.detail == 2) {
+                            let (x, y) = if Some(br.event) == self.preview_popup.window() {
+                                (br.event_x as i32, br.event_y as i32)
+                            } else {
+                                (-1, -1)
+                            };
+                            match self.preview_popup.handle_release(x, y, br.detail) {
+                                PreviewHit::Activate(xid) => {
+                                    self.activate_window(xid);
+                                    self.preview_popup.hide(&self.conn);
+                                }
+                                PreviewHit::Close(xid) => {
+                                    self.close_window(xid);
+                                    if self.preview_popup.cards.len() > 1 {
+                                        let pal = self.current_palette();
+                                        self.preview_popup.remove_card_in_place(
+                                            &self.conn,
+                                            self.depth,
+                                            &mut self.text_engine,
+                                            xid,
+                                            self.scale,
+                                            self.theme_mode,
+                                            pal.flyout_bg,
+                                            pal.effective_accent,
+                                            self.cfg.previews,
+                                            self.ui_style,
+                                        );
+                                        self.preview_hide_at = None;
+                                    } else {
+                                        self.preview_popup.hide(&self.conn);
+                                    }
+                                }
+                                PreviewHit::None => {}
+                            }
+                        } else if self.bar_press.as_ref().is_some_and(|(b, _)| *b == br.detail) {
+                            if let Some((btn, part)) = self.bar_press.take() {
+                                if br.event == self.win
+                                    && br.detail == btn
+                                    && self.bar_static_part_at(br.event_x as i32, br.event_y as i32)
+                                        == Some(part.as_str())
+                                {
+                                    if btn == 3 {
+                                        self.handle_right_click(
+                                            br.event_x as i32,
+                                            br.event_y as i32,
+                                            br.root_x as i32,
+                                            br.root_y as i32,
+                                        );
+                                    } else {
+                                        self.handle_click(
+                                            br.event_x as i32,
+                                            br.event_y as i32,
+                                            br.root_x as i32,
+                                            br.root_y as i32,
+                                            btn,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if br.detail == 3 {
+                            if let Some(rp) = self.sni_right_press.take() {
+                                let still_same = if rp.from_bar {
+                                    if br.event == self.win {
+                                        let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                                        self.bar_tray_items
+                                            .iter()
+                                            .zip(self.layout.tray_icon_rects.iter())
+                                            .any(|(item, r)| {
+                                                mx >= r[0]
+                                                    && mx < r[0] + r[2]
+                                                    && my >= r[1]
+                                                    && my < r[1] + r[3]
+                                                    && item.bus == rp.bus
+                                                    && item.path == rp.path
+                                            })
+                                    } else {
+                                        false
+                                    }
+                                } else if Some(br.event) == self.overflow_popup.window() {
+                                    self.overflow_popup
+                                        .hit_slot(br.event_x as i32, br.event_y as i32)
+                                        .is_some_and(|slot| slot.bus == rp.bus && slot.path == rp.path)
+                                } else {
+                                    false
+                                };
+                                if still_same {
+                                    let (menu_path, _) = self.sni_menu_info(&rp.bus, &rp.path);
+                                    self.open_sni_context_menu(
+                                        &rp.bus,
+                                        &rp.path,
+                                        menu_path.as_deref(),
+                                        br.root_x as i32,
+                                        br.root_y as i32,
+                                    );
+                                    need_paint = true;
+                                }
+                            }
+                        } else if br.detail == 2 {
+                            if let Some(tid) = self.task_middle_press.take() {
+                                if br.event == self.win {
+                                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                                    let released_btn = self
+                                        .layout
+                                        .task_rects
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, r)| {
+                                            mx >= r[0]
+                                                && mx < r[0] + r[2]
+                                                && my >= r[1]
+                                                && my < r[1] + r[3]
+                                        })
+                                        .and_then(|(idx, _)| self.buttons.get(idx).cloned());
+                                    if let Some(btn) = released_btn.filter(|b| b.id == tid) {
+                                        match resolve_middle_click_action(
+                                            &self.cfg.tasks_middle_click,
+                                            !btn.windows.is_empty(),
+                                        ) {
+                                            MiddleClickAction::LaunchNew => {
+                                                self.dismiss_popups();
+                                                self.launch_app_id(&btn.id);
+                                            }
+                                            MiddleClickAction::CloseWindows => {
+                                                self.dismiss_popups();
+                                                for tw in &btn.windows {
+                                                    self.close_window(tw.win);
+                                                }
+                                            }
+                                            MiddleClickAction::None => {}
+                                        }
+                                    }
+                                }
+                            } else if let Some(mp) = self.sni_middle_press.take() {
+                                if mp.from_bar {
+                                    if br.event == self.win {
+                                        let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                                        let still_same = self
+                                            .bar_tray_items
+                                            .iter()
+                                            .zip(self.layout.tray_icon_rects.iter())
+                                            .any(|(item, r)| {
+                                                mx >= r[0]
+                                                    && mx < r[0] + r[2]
+                                                    && my >= r[1]
+                                                    && my < r[1] + r[3]
+                                                    && item.bus == mp.bus
+                                                    && item.path == mp.path
+                                            });
+                                        if still_same {
+                                            self.dismiss_popups();
+                                            self.sni.send_command(SniCommand::SecondaryActivate {
+                                                bus: mp.bus,
+                                                path: mp.path,
+                                                x: br.root_x as i32,
+                                                y: br.root_y as i32,
+                                            });
+                                        }
+                                    }
+                                } else if Some(br.event) == self.overflow_popup.window() {
+                                    let still_same = self
+                                        .overflow_popup
+                                        .hit_slot(br.event_x as i32, br.event_y as i32)
+                                        .is_some_and(|slot| slot.bus == mp.bus && slot.path == mp.path);
+                                    if still_same {
+                                        self.sni.send_command(SniCommand::SecondaryActivate {
+                                            bus: mp.bus,
+                                            path: mp.path,
+                                            x: br.root_x as i32,
+                                            y: br.root_y as i32,
+                                        });
+                                        self.overflow_hover_since = None;
+                                        self.tooltip_popup.hide(&self.conn);
+                                        self.overflow_popup.hide(&self.conn);
+                                        need_paint = true;
+                                    }
+                                }
+                            }
+                        } else if br.detail == 1 {
+                            if self.bar_drag.is_some() {
+                                active_drag_grab = None;
+                                self.finish_bar_drag(true);
+                            } else if self.tray_drag.is_some() {
+                                active_drag_grab = None;
+                                self.finish_tray_drag(true, br.root_x as i32, br.root_y as i32);
+                            } else if self.task_drag.is_some() {
+                                active_drag_grab = None;
+                                self.finish_task_drag(true, br.root_x as i32, br.root_y as i32);
+                            } else if self.volume_popup.visible()
+                                && (Some(br.event) == self.volume_popup.window()
+                                    || self.volume_popup.dragging_slider
+                                    || self.volume_popup.dragging_stream.is_some())
+                            {
+                                // Buttons act on release over the pressed target; released
+                                // anywhere else, the press is cancelled.
+                                let (x, y) = if Some(br.event) == self.volume_popup.window() {
+                                    (br.event_x as i32, br.event_y as i32)
+                                } else {
+                                    (-1, -1)
+                                };
+                                let hit = self.volume_popup.handle_release(x, y);
+                                need_paint |= self.on_volume_hit(hit);
+                            } else if self.clock_popup.visible() && self.clock_popup.has_press() {
+                                let (x, y) = if Some(br.event) == self.clock_popup.window() {
+                                    (br.event_x as i32, br.event_y as i32)
+                                } else {
+                                    (-1, -1)
+                                };
+                                match self.clock_popup.handle_release(x, y) {
                                     ClockFlyoutHit::PrevMonth => {
                                         self.clock_popup.step_month(-1);
                                         self.paint_clock_flyout();
@@ -7594,161 +11117,16 @@ impl TaskbarDaemon {
                                     }
                                     ClockFlyoutHit::None => {}
                                 }
-                            }
-                        } else if Some(bp.event) == self.volume_popup.window() {
-                            if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                                if self.wheel.accept(dir, bp.time) {
-                                    let (x, y) = (bp.event_x as i32, bp.event_y as i32);
-                                    let step = self.cfg.volume_step;
-                                    if !self.volume_popup.handle_wheel(x, y, dir, step) {
-                                        self.audio.step(dir * step);
-                                    }
-                                    let pal = self.current_palette();
-                                    self.volume_popup.paint(
-                                        &self.conn,
-                                        self.depth,
-                                        &mut self.text_engine,
-                                        self.audio.level,
-                                        self.audio.muted,
-                                        self.scale,
-                                        self.theme_mode,
-                                        pal.flyout_bg,
-                                        pal.effective_accent,
-                                        self.ui_style,
-                                    );
-                                    need_paint = true;
-                                }
-                            } else if bp.detail == 1 {
-                                match self
-                                    .volume_popup
-                                    .handle_click(bp.event_x as i32, bp.event_y as i32)
-                                {
-                                    VolumeFlyoutHit::ToggleMute => {
-                                        self.audio.toggle_mute();
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::SetLevel(lvl) => {
-                                        self.audio.set_level(lvl);
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::SwitchSink => {
-                                        self.audio.refresh();
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::ToggleBtStereoLock => {
-                                        let enabled = self.volume_popup.bt_stereo_lock;
-                                        if !is_dryrun()
-                                            && !paths::in_automation()
-                                            && !paths::in_test()
-                                        {
-                                            let cfg_dir = bt_stereo::default_config_dir();
-                                            if let Err(e) = bt_stereo::set_bt_stereo_lock_and_reload(
-                                                &cfg_dir, enabled,
-                                            ) {
-                                                eprintln!("nfua-taskbar: BT stereo lock: {e}");
-                                            }
-                                        }
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                    }
-                                    VolumeFlyoutHit::StreamChanged => {
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                    }
-                                    VolumeFlyoutHit::OpenMixer => {
-                                        self.volume_popup.hide(&self.conn);
-                                        self.spawn_cmd("nfua-sound", &["--tab", "playback"]);
-                                    }
-                                    VolumeFlyoutHit::None => {}
-                                }
-                            }
-                        } else if Some(bp.event) == self.battery_popup.window() {
-                            if bp.detail == 1 {
-                                match self
-                                    .battery_popup
-                                    .handle_click(bp.event_x as i32, bp.event_y as i32)
-                                {
+                            } else if self.battery_popup.visible() && self.battery_popup.has_press() {
+                                let (x, y) = if Some(br.event) == self.battery_popup.window() {
+                                    (br.event_x as i32, br.event_y as i32)
+                                } else {
+                                    (-1, -1)
+                                };
+                                match self.battery_popup.handle_release(x, y) {
                                     BatteryFlyoutHit::SetProfile(prof) => {
+                                        self.cached_power_profile = prof.to_string();
                                         self.spawn_cmd("powerprofilesctl", &["set", prof]);
-                                        if let Some(ref info) = self.battery.clone() {
-                                            let pal = self.current_palette();
-                                            self.battery_popup.paint(
-                                                &self.conn,
-                                                self.depth,
-                                                &mut self.text_engine,
-                                                info,
-                                                self.scale,
-                                                self.theme_mode,
-                                                pal.flyout_bg,
-                                                pal.effective_accent,
-                                                self.ui_style,
-                                            );
-                                        }
-                                    }
-                                    BatteryFlyoutHit::SetBrightness(lvl) => {
-                                        let s = lvl.to_string();
-                                        self.spawn_cmd("nfua-osd", &["brightness", &s, "--no-show"]);
                                         if let Some(ref info) = self.battery.clone() {
                                             let pal = self.current_palette();
                                             self.battery_popup.paint(
@@ -7768,74 +11146,23 @@ impl TaskbarDaemon {
                                         self.battery_popup.hide(&self.conn);
                                         self.spawn_cmd("nfua-settings", &["--page", "batterysaver"]);
                                     }
-                                    BatteryFlyoutHit::None => {}
+                                    BatteryFlyoutHit::SetBrightness(_) | BatteryFlyoutHit::None => {}
                                 }
-                            }
-                        } else if Some(bp.event) == self.drives_popup.window() {
-                            if bp.detail == 1 {
-                                if let DrivesFlyoutHit::Eject(idx) = self
-                                    .drives_popup
-                                    .handle_click(bp.event_x as i32, bp.event_y as i32)
+                            } else if self.drives_popup.visible() && self.drives_popup.has_press() {
+                                let (x, y) = if Some(br.event) == self.drives_popup.window() {
+                                    (br.event_x as i32, br.event_y as i32)
+                                } else {
+                                    (-1, -1)
+                                };
+                                if let DrivesFlyoutHit::Eject(idx) =
+                                    self.drives_popup.handle_release(x, y)
                                 {
                                     if let Some(drive) = self.drives_popup.drives.get(idx).cloned() {
                                         self.drives_popup.hide(&self.conn);
-                                        // Flushes, unmounts, powers off and notifies; the 2 s drive
-                                        // check below takes the icon away once the disk is gone.
                                         self.spawn_cmd("nfua-devices", &["--eject", &drive.dev_path]);
                                         need_paint = true;
                                     }
                                 }
-                            }
-                        } else if bp.event == self.win {
-                            if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                                if self.wheel.accept(dir, bp.time) {
-                                    let vertical = matches!(bp.detail, 4 | 5);
-                                    self.handle_wheel(
-                                        bp.event_x as i32,
-                                        bp.event_y as i32,
-                                        dir,
-                                        vertical,
-                                    );
-                                }
-                            } else if bp.detail == 3 {
-                                self.handle_right_click(
-                                    bp.event_x as i32,
-                                    bp.event_y as i32,
-                                    bp.root_x as i32,
-                                    bp.root_y as i32,
-                                );
-                            } else if bp.detail == 1 || bp.detail == 2 {
-                                self.handle_click(
-                                    bp.event_x as i32,
-                                    bp.event_y as i32,
-                                    bp.root_x as i32,
-                                    bp.root_y as i32,
-                                    bp.detail,
-                                );
-                            }
-                        }
-                    }
-                    Event::ButtonRelease(br) => {
-                        if let Some((dx, dy)) = latest_task_drag_motion.take() {
-                            self.handle_task_drag_motion(dx, dy);
-                        }
-                        if br.detail == 1 {
-                            if self.bar_drag.is_some() {
-                                active_drag_grab = None;
-                                self.finish_bar_drag(true);
-                            } else if self.tray_drag.is_some() {
-                                active_drag_grab = None;
-                                self.finish_tray_drag(true, br.root_x as i32, br.root_y as i32);
-                            } else if self.task_drag.is_some() {
-                                active_drag_grab = None;
-                                self.finish_task_drag(true, br.root_x as i32, br.root_y as i32);
-                            } else if self.volume_popup.dragging_slider
-                                || self.volume_popup.dragging_stream.is_some()
-                            {
-                                self.volume_popup.dragging_slider = false;
-                                self.volume_popup.dragging_stream = None;
-                            } else if self.battery_popup.dragging_bright {
-                                self.battery_popup.dragging_bright = false;
                             }
                         }
                     }
@@ -7896,6 +11223,9 @@ impl TaskbarDaemon {
                                 .overflow_popup
                                 .handle_motion(mn.event_x as i32, mn.event_y as i32)
                             {
+                                self.tooltip_popup.hide(&self.conn);
+                                self.overflow_hover_since =
+                                    self.overflow_popup.hover_slot().map(|_| Instant::now());
                                 let pal = self.current_palette();
                                 self.overflow_popup.paint(
                                     &self.conn,
@@ -7943,6 +11273,7 @@ impl TaskbarDaemon {
                                 .battery_popup
                                 .handle_motion(mn.event_x as i32, mn.event_y as i32);
                             if let Some(br) = new_br {
+                                self.cached_backlight = Some(br);
                                 let s = br.to_string();
                                 self.spawn_cmd("nfua-osd", &["brightness", &s, "--no-show"]);
                             }
@@ -7962,23 +11293,28 @@ impl TaskbarDaemon {
                                     );
                                 }
                             }
-                        } else if Some(mn.event) == self.drives_popup.window() {
-                            if self
+                        } else if Some(mn.event) == self.drives_popup.window()
+                            && self
                                 .drives_popup
                                 .handle_motion(mn.event_x as i32, mn.event_y as i32)
-                            {
-                                let pal = self.current_palette();
-                                self.drives_popup.paint(
-                                    &self.conn,
-                                    self.depth,
-                                    &mut self.text_engine,
-                                    self.scale,
-                                    self.theme_mode,
-                                    pal.flyout_bg,
-                                    pal.effective_accent,
-                                    self.ui_style,
-                                );
-                            }
+                        {
+                            let pal = self.current_palette();
+                            self.drives_popup.paint(
+                                &self.conn,
+                                self.depth,
+                                &mut self.text_engine,
+                                self.scale,
+                                self.theme_mode,
+                                pal.flyout_bg,
+                                pal.effective_accent,
+                                self.ui_style,
+                            );
+                        } else if Some(mn.event) == self.lang_overlay.window()
+                            && self
+                                .lang_overlay
+                                .handle_motion(mn.event_x as i32, mn.event_y as i32)
+                        {
+                            self.paint_lang_overlay();
                         }
                     }
                     Event::LeaveNotify(ln) => {
@@ -8015,10 +11351,77 @@ impl TaskbarDaemon {
                             self.preview_hide_at = Some(
                                 Instant::now() + Duration::from_millis(self.cfg.hover_hide_ms),
                             );
-                        } else if Some(ln.event) == self.clock_popup.window() {
-                            if self.clock_popup.clear_hover() {
-                                self.paint_clock_flyout();
+                        } else if Some(ln.event) == self.clock_popup.window()
+                            && self.clock_popup.clear_hover()
+                        {
+                            self.paint_clock_flyout();
+                        } else if Some(ln.event) == self.overflow_popup.window() {
+                            self.overflow_hover_since = None;
+                            self.tooltip_popup.hide(&self.conn);
+                            if self.overflow_popup.clear_hover() {
+                                let pal = self.current_palette();
+                                self.overflow_popup.paint(
+                                    &self.conn,
+                                    self.depth,
+                                    &mut self.text_engine,
+                                    self.scale,
+                                    self.theme_mode,
+                                    pal.flyout_bg,
+                                    pal.effective_accent,
+                                    self.ui_style,
+                                );
                             }
+                        } else if Some(ln.event) == self.volume_popup.window()
+                            && self.volume_popup.clear_hover()
+                        {
+                            let pal = self.current_palette();
+                            self.volume_popup.paint(
+                                &self.conn,
+                                self.depth,
+                                &mut self.text_engine,
+                                self.audio.level,
+                                self.audio.muted,
+                                self.scale,
+                                self.theme_mode,
+                                pal.flyout_bg,
+                                pal.effective_accent,
+                                self.ui_style,
+                            );
+                        } else if Some(ln.event) == self.battery_popup.window()
+                            && self.battery_popup.clear_hover()
+                        {
+                            if let Some(ref info) = self.battery.clone() {
+                                let pal = self.current_palette();
+                                self.battery_popup.paint(
+                                    &self.conn,
+                                    self.depth,
+                                    &mut self.text_engine,
+                                    info,
+                                    self.scale,
+                                    self.theme_mode,
+                                    pal.flyout_bg,
+                                    pal.effective_accent,
+                                    self.ui_style,
+                                );
+                            }
+                        } else if Some(ln.event) == self.drives_popup.window()
+                            && self.drives_popup.clear_hover()
+                        {
+                            let pal = self.current_palette();
+                            self.drives_popup.paint(
+                                &self.conn,
+                                self.depth,
+                                &mut self.text_engine,
+                                self.scale,
+                                self.theme_mode,
+                                pal.flyout_bg,
+                                pal.effective_accent,
+                                self.ui_style,
+                            );
+                        } else if Some(ln.event) == self.lang_overlay.window()
+                            && self.lang_overlay.clear_hover()
+                        {
+                            self.paint_lang_overlay();
                         }
                     }
                     _ => {}
@@ -8032,15 +11435,22 @@ impl TaskbarDaemon {
                         Some(DragGrabGuard::acquire(Rc::clone(&self.conn), self.win));
                 }
             }
+            if self.tray_drag.as_ref().is_some_and(|d| d.active) && active_drag_grab.is_none() {
+                active_drag_grab = Some(DragGrabGuard::acquire(Rc::clone(&self.conn), self.win));
+            }
 
-            // Close click-opened flyouts cleanly on click outside (never on simple mouse leave!)
+            // Close click-opened flyouts cleanly on click outside (never on simple mouse leave
+            // and never mid-drag of a tray icon out of the overflow popup!).
+            let want_grab_now = self.bar_drag.is_some()
+                || self.tray_drag.is_some()
+                || self.task_drag.is_some();
             let any_flyout_now = self.overflow_popup.visible()
                 || self.clock_popup.visible()
                 || self.volume_popup.visible()
                 || self.battery_popup.visible()
                 || self.drives_popup.visible();
             if any_flyout_now
-                && !want_grab
+                && !want_grab_now
                 && !self.volume_popup.dragging_slider
                 && self.volume_popup.dragging_stream.is_none()
                 && !self.battery_popup.dragging_bright
@@ -8075,6 +11485,15 @@ impl TaskbarDaemon {
                         }
                     }
                 }
+            }
+
+            if let Some(chosen) = self.lang_overlay.watchdog_tick(
+                &self.conn,
+                self.root,
+                self.super_space.super_mask(),
+                Instant::now(),
+            ) {
+                self.apply_xkb_group(chosen);
             }
 
             self.sync_flyout_focus();
@@ -8187,13 +11606,19 @@ impl TaskbarDaemon {
 
             // Check SNI / D-Bus wakeup pipe
             if snifd >= 0 && (fds[3].revents & libc::POLLIN) != 0 {
-                let prev_counts = (self.bar_tray_items.len(), self.overflow_tray_items.len());
+                let prev_sig = TraySyncSig::capture(self);
                 self.sni.drain_wake();
                 self.sync_sni();
-                let next_counts = (self.bar_tray_items.len(), self.overflow_tray_items.len());
-                if next_counts != prev_counts {
+                let next_sig = TraySyncSig::capture(self);
+                if next_sig.all_keys != prev_sig.all_keys
+                    || next_sig.bar_visuals.len() != prev_sig.bar_visuals.len()
+                    || next_sig.overflow_len != prev_sig.overflow_len
+                {
                     need_win_refresh = true;
-                } else {
+                } else if next_sig.bar_visuals != prev_sig.bar_visuals
+                    || next_sig.unread_count != prev_sig.unread_count
+                    || next_sig.own_watcher != prev_sig.own_watcher
+                {
                     need_paint = true;
                 }
                 if self.overflow_popup.visible() {
@@ -8222,35 +11647,58 @@ impl TaskbarDaemon {
             // Update hover tooltips & live previews
             self.update_hover_popups(false);
 
-            // R25 Wall liveness + grace timer tick
-            if has_wall_any {
-                let now = Instant::now();
-                let mut wall_changed = false;
-                for we in self.wall_entries.values_mut() {
-                    if wall::check_escalation(we) {
-                        wall_changed = true;
-                    }
-                    if !we.is_alive() {
-                        wall_changed = true;
-                    }
-                    if let Some(until) = we.pending_until {
-                        if now >= until {
-                            we.pending_until = None;
+            // R25 Wall liveness (event-driven via pidfd_open) + finite grace/escalation timers
+            if !self.wall_entries.is_empty() {
+                let wall_pidfd_ready = !wall_fired_keys.is_empty();
+                let fallback_due = self.wall_pidfds.has_fallback_pids()
+                    && self.last_wall_fallback_poll.elapsed() >= Duration::from_secs(2);
+                if fallback_due {
+                    self.last_wall_fallback_poll = Instant::now();
+                }
+                let any_timer = self
+                    .wall_entries
+                    .values()
+                    .any(|we| we.pending_until.is_some() || we.kill_escalate_at.is_some());
+                if wall_pidfd_ready || any_timer || fallback_due {
+                    let now = Instant::now();
+                    let mut wall_changed = false;
+                    for we in self.wall_entries.values_mut() {
+                        if wall::check_escalation(we) {
                             wall_changed = true;
                         }
+                        if !we.is_alive() {
+                            wall_changed = true;
+                        }
+                        if let Some(until) = we.pending_until {
+                            if now >= until {
+                                we.pending_until = None;
+                                wall_changed = true;
+                            }
+                        }
                     }
-                }
-                if wall_changed {
-                    self.refresh_windows(false);
-                    self.relayout_and_paint();
+                    if wall_pidfd_ready && !wall_changed {
+                        for key in wall_fired_keys {
+                            self.wall_pidfds.downgrade_to_fallback(key);
+                        }
+                    }
+                    if wall_changed {
+                        self.refresh_windows(false);
+                        self.relayout_and_paint();
+                    }
                 }
             }
 
             // Periodic low-frequency XKB/network/solar/theme check
             if self.last_sys_poll.elapsed() >= Duration::from_secs(2) {
                 self.last_sys_poll = Instant::now();
-                self.audio_routes.sync();
-                if self.theme_cache.refresh() {
+                self.audio.link.sync_routes();
+                let next_theme_sig = common_cfg::signature(&theme::theme_file());
+                let next_locale_sig = common_cfg::signature(&i18n::locale_file());
+                if self.theme_cache.refresh()
+                    || std::mem::take(&mut self.theme_dirty)
+                    || next_theme_sig != self.shell_theme_sig
+                    || next_locale_sig != self.locale_sig
+                {
                     self.reload_config_and_theme();
                 }
                 let mut sys_changed = false;
@@ -8285,9 +11733,27 @@ impl TaskbarDaemon {
                 }
             }
 
-            // Periodic 2s removable drives check (USB / SD hot-plug)
-            if self.cfg.drives_enabled && self.last_drives_poll.elapsed() >= Duration::from_secs(2) {
-                self.last_drives_poll = Instant::now();
+            // Event-driven removable drives check (USB / SD hot-plug via uevent + mounts FD)
+            let mut drives_dirty = false;
+            if self.cfg.drives_enabled {
+                if uevfd >= 0 && (fds[7].revents & libc::POLLIN) != 0 && self.drive_monitor.drain_uevent() {
+                    drives_dirty = true;
+                }
+                if mntfd >= 0 && (fds[8].revents & (libc::POLLPRI | libc::POLLERR)) != 0 {
+                    self.drive_monitor.drain_mounts();
+                    drives_dirty = true;
+                }
+                if drv_test_fd >= 0 && (fds[9].revents & libc::POLLIN) != 0 && self.drive_monitor.drain_test_inotify() {
+                    drives_dirty = true;
+                }
+                if !self.drive_monitor.has_event_fds()
+                    && self.last_drives_poll.elapsed() >= Duration::from_secs(15)
+                {
+                    self.last_drives_poll = Instant::now();
+                    drives_dirty = true;
+                }
+            }
+            if drives_dirty {
                 let next_drives = scan_removable_drives();
                 if next_drives != self.drives {
                     let presence_changed = next_drives.is_empty() != self.drives.is_empty();
@@ -8306,37 +11772,11 @@ impl TaskbarDaemon {
                 }
             }
 
-            // Periodic 30s laptop + wireless peripheral battery refresh
+            // Periodic 30s laptop + wireless peripheral battery refresh (non-blocking background task)
             if self.last_battery_poll.elapsed() >= Duration::from_secs(30) {
                 self.last_battery_poll = Instant::now();
-                self.refresh_device_batteries(true);
-                let next_bat = read_battery();
-                if next_bat != self.battery {
-                    let presence_changed = next_bat.is_some() != self.battery.is_some();
-                    self.battery = next_bat;
-                    if presence_changed {
-                        self.relayout_and_paint();
-                    } else {
-                        self.paint();
-                    }
-                    if self.battery_popup.visible() {
-                        if let Some(ref b) = self.battery {
-                            let pal = self.current_palette();
-                            self.battery_popup.brightness = read_backlight_percent();
-                            self.battery_popup.paint(
-                                &self.conn,
-                                self.depth,
-                                &mut self.text_engine,
-                                b,
-                                self.scale,
-                                self.theme_mode,
-                                pal.flyout_bg,
-                                pal.effective_accent,
-                                self.ui_style,
-                            );
-                        }
-                    }
-                }
+                self.battery_refresher
+                    .trigger(true, self.battery_popup.visible());
             }
 
             let cal_updated = self.calendar.poll_refresh();
@@ -8356,13 +11796,32 @@ impl TaskbarDaemon {
 
             // Live inotify watcher on config.json, shell/theme.json, fonts.json, state files
             if wfd >= 0 && (fds[2].revents & libc::POLLIN) != 0 {
-                if let Some(ref mut w) = self.watcher {
-                    let changes = w.drain_changes();
-                    if !changes.is_empty() {
-                        self.refresh_runtime_states();
+                let changes = self
+                    .watcher
+                    .as_mut()
+                    .map(|w| w.drain_changes())
+                    .unwrap_or_default();
+                if !changes.is_empty() {
+                    let cfg_files = [
+                        config_path(),
+                        logo_patterns_path(),
+                        theme::theme_file(),
+                        theme::fonts_file(),
+                        i18n::locale_file(),
+                        paths::shell_file("region.json"),
+                    ];
+                    let need_cfg_reload = changes.iter().any(|p| cfg_files.contains(p));
+                    self.refresh_runtime_states();
+                    if need_cfg_reload {
                         self.reload_config_and_theme();
+                    } else {
+                        self.paint();
                     }
                 }
+            }
+
+            if self.tick_logo_animations(wall_secs_now(), Instant::now()) {
+                self.paint();
             }
 
             server.poll_once(|msg, _peer| {
@@ -8421,6 +11880,9 @@ impl TaskbarDaemon {
                     return Some("OK".into());
                 }
                 if let Some(out) = msg.strip_prefix("SHOT ") {
+                    if !is_test_display_mode() {
+                        return Some("ERR SHOT disabled outside test mode".into());
+                    }
                     return match self.save_surface_png(Path::new(out.trim())) {
                         Ok(()) => Some("OK".into()),
                         Err(e) => Some(format!("ERR {e}")),
@@ -8481,7 +11943,25 @@ impl TaskbarDaemon {
                     let _ = self.conn.flush();
                     return Some("OK".into());
                 }
+                if let Some(pid_s) = msg.strip_prefix("WALL_DISMISS ") {
+                    if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                        if let Some(res) = wall::dismiss_wall_pid(
+                            &mut self.wall_entries,
+                            &mut self.window_order,
+                            pid,
+                        ) {
+                            self.last_wall_action = Some(res);
+                        }
+                        self.refresh_windows(false);
+                        self.relayout_and_paint();
+                        let _ = self.conn.flush();
+                    }
+                    return Some("OK".into());
+                }
                 if let Some(pid_s) = msg.strip_prefix("WALL_FORCE_CLOSE ") {
+                    if !is_test_display_mode() {
+                        return Some("ERR WALL_FORCE_CLOSE disabled outside test mode".into());
+                    }
                     if let Ok(pid) = pid_s.trim().parse::<u32>() {
                         if let Some(we) = self.wall_entries.values_mut().find(|w| w.pid == pid) {
                             let res = wall::force_close_entry(we);
@@ -8547,17 +12027,47 @@ impl TaskbarDaemon {
                     return Some("OK".into());
                 }
                 if let Some(out) = msg.strip_prefix("WINX_SHOT ") {
+                    if !is_test_display_mode() {
+                        return Some("ERR WINX_SHOT disabled outside test mode".into());
+                    }
+                    let dest = Path::new(out.trim());
+                    let file = match create_exclusive_png_file(dest) {
+                        Ok(f) => f,
+                        Err(e) => return Some(format!("ERR {e}")),
+                    };
                     if let Some(ref mut eng) = self.text_engine {
                         let m = build_winx_menu();
-                        let _ = context_menu::save_menu_png(
-                            &self.conn,
+                        let geom = context_menu::measure_menu(&m, eng, self.scale);
+                        let mut surf = ShmSurface::new(&self.conn);
+                        surf.ensure_size(&self.conn, geom.width, geom.height);
+                        context_menu::render_menu_into(
+                            &mut surf,
                             eng,
                             &mut self.icon_loader,
                             &m,
+                            &geom,
                             Some(12),
                             self.scale,
-                            Path::new(out.trim()),
                         );
+                        let src = surf.pixels();
+                        let mut rgba = vec![0u8; (geom.width as usize) * (geom.height as usize) * 4];
+                        for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                        let mut enc = png::Encoder::new(BufWriter::new(file), geom.width, geom.height);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.set_depth(png::BitDepth::Eight);
+                        let res = enc
+                            .write_header()
+                            .map_err(|e| e.to_string())
+                            .and_then(|mut wr| wr.write_image_data(&rgba).map_err(|e| e.to_string()));
+                        surf.release(&self.conn);
+                        if let Err(e) = res {
+                            return Some(format!("ERR {e}"));
+                        }
                     }
                     return Some("OK".into());
                 }
@@ -8623,6 +12133,10 @@ impl TaskbarDaemon {
                 self.paint();
             }
 
+            // Flyout input of this round goes out now; a closed flyout narrows the subscription
+            // and a finished drag shows the server's state again.
+            self.on_audio_changes(audio_link::Changes::default());
+
             if quit_now {
                 break;
             }
@@ -8633,6 +12147,8 @@ impl TaskbarDaemon {
         if let Some(ref mut he) = self.hard_edge {
             he.clear_barriers(&self.conn);
         }
+        self.super_space.release(&self.conn, self.root);
+        self.super_digits.release(&self.conn, self.root);
         self.dismiss_popups();
         if let Some(sw) = self.autohide_sensor.take() {
             let _ = self.conn.destroy_window(sw);
@@ -8653,6 +12169,43 @@ impl TaskbarDaemon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_part_hover_into(
+    surface: &mut ShmSurface,
+    rect: [i32; 4],
+    edge: BarEdge,
+    scale: f32,
+    tile_r: f32,
+    modern: bool,
+    top_inset: i32,
+    bg: Rgb,
+) {
+    let [x, y, w, h] = rect;
+    if modern {
+        let ins = (4.0 * scale).round() as i32;
+        let tw = (w - (2.0 * scale).round() as i32 * 2).max(4);
+        let th = (h - ins * 2).max(4);
+        draw_rounded_tile(
+            surface,
+            x + (w - tw) / 2,
+            y + (h - th) / 2,
+            tw,
+            th,
+            tile_r,
+            bg,
+            None,
+        );
+    } else {
+        let (rx, ry, rw, rh) = match edge {
+            BarEdge::Bottom => (x, y + top_inset, w, h - top_inset),
+            BarEdge::Top => (x, y, w, h - top_inset),
+            BarEdge::Left => (x, y, w - top_inset, h),
+            BarEdge::Right => (x + top_inset, y, w - top_inset, h),
+        };
+        surface.fill_rect(rx, ry, rw.max(1), rh.max(1), bg);
+    }
+}
+
 /// Safe Pass-2 fallback matching reverse-DNS desktop/window IDs (e.g. `org.mozilla.firefox` <->
 /// `firefox`) without ever cross-matching distinct hyphenated channels like `google-chrome` vs
 /// `google-chrome-canary` or `google-chrome-beta`.
@@ -8662,10 +12215,7 @@ fn pin_matches_rdns_fallback(pin_l: &str, app_id: &str) -> bool {
     }
     let pin_tail = pin_l.rsplit('.').next().unwrap_or(pin_l);
     let app_tail = app_id.rsplit('.').next().unwrap_or(app_id);
-    if pin_tail == app_tail && (pin_l.contains('.') || app_id.contains('.')) {
-        return true;
-    }
-    false
+    pin_tail == app_tail && (pin_l.contains('.') || app_id.contains('.'))
 }
 
 fn pretty_app_name(id: &str) -> String {
@@ -8690,7 +12240,7 @@ pub(crate) enum TaskbarCli {
     Refresh(String),
     WinX,
     Mixer,
-    ShutdownDialog(Option<String>),
+    ShutdownDialog(shutdown_dialog::DialogArgs),
     LogoState {
         name: String,
         on: bool,
@@ -8757,12 +12307,9 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<TaskbarCli, (i32, String
             }
             Ok(TaskbarCli::Mixer)
         }
-        "--shutdown-dialog" => {
-            if args.len() > 2 {
-                return Err((2, format!("usage: {APP} --shutdown-dialog [ACTION]")));
-            }
-            Ok(TaskbarCli::ShutdownDialog(args.get(1).cloned()))
-        }
+        "--shutdown-dialog" => shutdown_dialog::parse_args(&args[1..])
+            .map(TaskbarCli::ShutdownDialog)
+            .map_err(|e| (2, e)),
         "--logo-state" => {
             let name = args.get(1).map(String::as_str).unwrap_or("");
             let word = args.get(2).map(String::as_str).unwrap_or("");
@@ -8910,67 +12457,9 @@ fn list_open_windows_json() -> Result<Value, String> {
 // Entrypoint & Front-End CLI Hooks
 // ---------------------------------------------------------------------------
 
-/// Ways to leave offered by the Shut Down box: menu id, label, what it does, question before an
-/// action named on the command line.
-const LEAVE_CHOICES: [(&str, &str, Leave, &str); 3] = [
-    ("sign_out", "Sign out", Leave::Logout, "Sign out of this session?"),
-    ("restart", "Restart", Leave::Reboot, "Restart this PC?"),
-    ("shutdown", "Shut down", Leave::Poweroff, "Shut down this PC?"),
-];
-
-fn leave_choice(word: &str) -> Option<&'static (&'static str, &'static str, Leave, &'static str)> {
-    let id = match word {
-        "logoff" | "logout" | "signout" | "sign-out" => "sign_out",
-        "reboot" => "restart",
-        "poweroff" | "halt" | "power-off" => "shutdown",
-        other => other,
-    };
-    LEAVE_CHOICES.iter().find(|c| c.0 == id)
-}
-
-/// `--shutdown-dialog [ACTION]`: a box in the middle of the screen. Nothing happens without a click.
-fn shutdown_dialog(action: Option<&str>) {
-    // SAFETY: back to the default action; the bar's own handler only sets a flag nobody reads here.
-    unsafe {
-        libc::signal(libc::SIGTERM, libc::SIG_DFL);
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-    }
-    let Ok((conn, screen)) = x11rb::connect(None) else { return };
-    let Some(mut text) = TextEngine::new(None) else { return };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen);
-    let root = &conn.setup().roots[screen];
-    let chosen = if let Some(&(_, label, how, question)) = action.and_then(leave_choice) {
-        let opts = nfua_common_rs::dialogs::ConfirmOpts {
-            title: label,
-            heading: question,
-            body: "This closes all open programs. Save your work first.",
-            confirm_label: label,
-            cancel_label: "Cancel",
-            danger: false,
-        };
-        let light = theme::current_theme().shell_mode == ThemeMode::Light;
-        nfua_common_rs::dialogs::show_confirm_dialog(
-            &conn, screen, root.root, &mut text, scale, light, &opts, &mut || {},
-        )
-        .then_some(how)
-    } else {
-        let mut icons = IconLoader::new();
-        let mut items: Vec<MenuItem> = LEAVE_CHOICES.iter().map(|c| MenuItem::action(c.0, c.1)).collect();
-        items.push(MenuItem::Separator);
-        items.push(MenuItem::action("cancel", "Cancel"));
-        let at = |len: u16, menu: f32| ((f32::from(len) - menu * scale) / 2.0) as i32;
-        let (x, y) = (at(root.width_in_pixels, 160.0), at(root.height_in_pixels, 130.0));
-        context_menu::show_context_menu(&conn, screen, &mut text, &mut icons, &items, x, y, scale, None)
-            .and_then(|id| leave_choice(&id))
-            .map(|c| c.2)
-    };
-    if let Some(how) = chosen {
-        let _ = session::leave_session(how);
-    }
-}
-
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -8992,7 +12481,7 @@ fn __nfua_orig_main() {
         TaskbarCli::Help => {
             println!(
                 "Usage: nfua-taskbar-rs [--daemon | --standalone | --restart | --reload | \
-                 --refresh [WHAT] | --winx | --mixer | --shutdown-dialog [ACTION] | \
+                 --refresh [WHAT] | --winx | --mixer | --shutdown-dialog [ACTION] [--shot FILE] [--theme dark|light] [--dry-run] | \
                  --logo-state NAME on|off [SECONDS] | --logo-patterns [--json] | \
                  --logo-check FILE | --logo-render ... | --windows | --pin ID | --unpin ID | \
                  --status | --get KEY | --set KEY VAL | --keys [--json] | --quit | --version]"
@@ -9063,11 +12552,8 @@ fn __nfua_orig_main() {
             }
             return;
         }
-        TaskbarCli::ShutdownDialog(choice) => {
-            if !is_dryrun() && !lockwatch::is_session_locked() {
-                shutdown_dialog(choice.as_deref());
-            }
-            return;
+        TaskbarCli::ShutdownDialog(opts) => {
+            std::process::exit(shutdown_dialog::run(&opts));
         }
         TaskbarCli::LogoState { name, on, seconds } => {
             let word = if on { "on" } else { "off" };
@@ -9247,8 +12733,28 @@ fn compute_search_pill_root_rect(
     ]
 }
 
+/// `M` (any layout: the key's first keysym) without Ctrl, Alt or Super: mutes the microphone
+/// while the volume flyout is open.
+fn is_mic_mute_key(sym: u32, state: u16) -> bool {
+    const SHIFT_LOCK_NUM: u16 = 0x0001 | 0x0002 | 0x0010;
+    matches!(sym, 0x6d | 0x4d) && state & !SHIFT_LOCK_NUM & 0x00ff == 0
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mic_mute_key_is_plain_m_in_any_lock_state() {
+        use super::is_mic_mute_key;
+        for state in [0u16, 0x0001, 0x0002, 0x0010, 0x0013, 0x0100] {
+            assert!(is_mic_mute_key(0x6d, state), "{state:#x}");
+            assert!(is_mic_mute_key(0x4d, state), "{state:#x}");
+        }
+        for state in [0x0004u16, 0x0008, 0x0040, 0x0080] {
+            assert!(!is_mic_mute_key(0x6d, state), "{state:#x}: a shortcut, not the mic");
+        }
+        assert!(!is_mic_mute_key(0x6e, 0));
+    }
 
     #[test]
     fn quick_second_click_minimizes_with_live_active_state() {
@@ -9297,6 +12803,51 @@ mod tests {
     use crate::solar::{zone_coords, ZONE_TAB};
     use crate::sysinfo::format_clock_tm;
 
+    pub(crate) static I18N_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) struct LocaleTestGuard {
+        prev_locale: String,
+        prev_env: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl LocaleTestGuard {
+        pub(crate) fn acquire(locale: &str) -> Self {
+            let lock = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_locale = i18n::active_locale();
+            let prev_env = env::var_os("NFUA_LOCALE_FILE");
+            i18n::set_active_locale(locale).expect("valid test locale");
+            Self {
+                prev_locale,
+                prev_env,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for LocaleTestGuard {
+        fn drop(&mut self) {
+            match self.prev_env.as_ref() {
+                Some(v) => unsafe { env::set_var("NFUA_LOCALE_FILE", v) },
+                None => unsafe { env::remove_var("NFUA_LOCALE_FILE") },
+            }
+            let _ = i18n::set_active_locale(&self.prev_locale);
+        }
+    }
+
+    #[test]
+    fn test_search_box_default_width_is_laptop_friendly_and_user_value_kept() {
+        let mut raw = Map::new();
+        raw.insert("search".into(), json!({"mode": "box"}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 220);
+        assert_eq!(TaskbarConfig::from_raw(&Map::new()).search_box_width, 220);
+        // An explicit user width in config.json wins over the default.
+        raw.insert("search".into(), json!({"mode": "box", "box_width": 300}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 300);
+        raw.insert("search".into(), json!({"mode": "box", "box_width": 180}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 180);
+    }
+
     #[test]
     fn test_r13_zero_gap_search_box_and_modern_center_layout() {
         let mut raw = Map::new();
@@ -9328,7 +12879,16 @@ mod tests {
 
     #[test]
     fn test_exact_python_right_cluster_widths_at_200_hidpi() {
-        let cfg = TaskbarConfig::from_raw(&Map::new());
+        let default_cfg = TaskbarConfig::from_raw(&Map::new());
+        let default_lay = compute_horizontal_layout(&default_cfg, 3840, 80, 2.0, 4, 0, false);
+        assert!(
+            default_lay.start[0] > 1000 && default_lay.start[0] < 2000,
+            "default taskbar alignment should be centered, got start={:?}",
+            default_lay.start
+        );
+        let mut left_raw = Map::new();
+        left_raw.insert("alignment".into(), json!("left"));
+        let cfg = TaskbarConfig::from_raw(&left_raw);
         let lay = compute_horizontal_layout(&cfg, 3840, 80, 2.0, 4, 0, false);
         assert_eq!(lay.start, [0, 0, 100, 80]);
         assert_eq!(lay.search, Some([100, 0, 96, 80]));
@@ -9368,8 +12928,10 @@ mod tests {
         assert_ne!(p_dark.bar_bg, p_light.bar_bg);
 
         // 3. User's live config bug: accent=true + colors.accent=#000000 MUST yield pitch black, NOT blue!
-        let mut black_acc = TaskbarColors::default();
-        black_acc.accent = Some((0x00, 0x00, 0x00));
+        let black_acc = TaskbarColors {
+            accent: Some((0x00, 0x00, 0x00)),
+            ..TaskbarColors::default()
+        };
         let p_black = ResolvedPalette::resolve(
             ThemeMode::Dark,
             BarStyle::Modern,
@@ -9394,8 +12956,10 @@ mod tests {
         assert!(p_blue.hover_bg.2 > p_blue.hover_bg.0 + 30);
 
         // 5. Explicit colors.background always wins over everything!
-        let mut custom_bg = TaskbarColors::default();
-        custom_bg.background = Some((0x22, 0x44, 0x11));
+        let custom_bg = TaskbarColors {
+            background: Some((0x22, 0x44, 0x11)),
+            ..TaskbarColors::default()
+        };
         let p_custom = ResolvedPalette::resolve(
             ThemeMode::Dark,
             BarStyle::Classic,
@@ -9520,6 +13084,7 @@ mod tests {
 
     #[test]
     fn test_solar_math_zone_lookup_and_clock_mode_switch() {
+        let _guard = LocaleTestGuard::acquire("en");
         // Noon UTC at 50N, 24E on summer solstice (2026-06-21 10:00 UTC)
         let st = SolarState::compute(49.84, 24.03, 1782036000.0);
         assert!(st.day, "should be daytime at 10:00 UTC in +2/+3 timezone");
@@ -9575,6 +13140,201 @@ mod tests {
         assert_eq!(find(&["voicewin"]).as_deref(), Some("voice-icon"));
         assert_eq!(find(&["plain", "unknown", ""]), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `px`×`px` straight-RGBA canvas with an opaque red square inset by `pad` on every side:
+    /// the shape of an app tray icon with transparent padding baked into its pixmap.
+    fn padded_icon(px: u32, pad: u32) -> IconRgba {
+        let mut rgba = vec![0u8; (px * px * 4) as usize];
+        for y in pad..px - pad {
+            for x in pad..px - pad {
+                let o = ((y * px + x) * 4) as usize;
+                rgba[o..o + 4].copy_from_slice(&[230, 20, 20, 255]);
+            }
+        }
+        IconRgba { w: px, h: px, rgba }
+    }
+
+    /// Opaque bounding box `(x0, y0, x1, y1)` (exclusive end) of a straight-RGBA icon.
+    fn opaque_bbox(ic: &IconRgba) -> (u32, u32, u32, u32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (ic.w, ic.h, 0, 0);
+        for y in 0..ic.h {
+            for x in 0..ic.w {
+                if ic.rgba[((y * ic.w + x) * 4 + 3) as usize] > 128 {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+            }
+        }
+        (x0, y0, x1, y1)
+    }
+
+    fn sni_with_pixmap(id: &str, pm: IconRgba) -> SniItem {
+        SniItem {
+            service: String::new(),
+            bus: String::new(),
+            path: String::new(),
+            id: id.into(),
+            title: String::new(),
+            status: "Active".into(),
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            pixmap: Some(pm),
+            pid: 0,
+            menu_path: None,
+            item_is_menu: false,
+        }
+    }
+
+    #[test]
+    fn test_tray_icon_px_matches_scale() {
+        assert_eq!(tray_icon_px(1.0), 16);
+        assert_eq!(tray_icon_px(1.25), 20);
+        assert_eq!(tray_icon_px(1.5), 24);
+        assert_eq!(tray_icon_px(2.0), 32);
+        assert_eq!(tray_icon_px(0.5), 16, "never below 16 px");
+    }
+
+    #[test]
+    fn test_small_and_padded_sni_pixmaps_fill_exact_icon_px() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let target = tray_icon_px(scale);
+            // Edge-to-edge and padded pixmaps of the sizes apps typically send.
+            for (px, pad) in [(16, 0), (22, 0), (24, 0), (64, 0), (16, 2), (22, 2), (24, 3), (64, 8)] {
+                let item = sni_with_pixmap("sampleapp", padded_icon(px, pad));
+                let ic = resolve_sni_icon_with(&item, target, target, &mut |_, _| None).unwrap();
+                assert_eq!((ic.w, ic.h), (target, target), "{px}px pad {pad} at {scale}x");
+                assert_eq!(
+                    opaque_bbox(&ic),
+                    (0, 0, target, target),
+                    "{px}px pad {pad} at {scale}x must fill the whole {target}px slot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_themed_icon_of_wrong_size_is_normalized_to_icon_px() {
+        // A theme that only ships a padded 24 px PNG for the requested 32 px.
+        let mut item = sni_with_pixmap("sampleapp", padded_icon(16, 0));
+        item.icon_name = "sample-status".into();
+        let ic = resolve_sni_icon_with(&item, 32, 32, &mut |key, _| {
+            (key == "sample-status").then(|| padded_icon(24, 2))
+        })
+        .unwrap();
+        assert_eq!((ic.w, ic.h), (32, 32));
+        assert_eq!(opaque_bbox(&ic), (0, 0, 32, 32));
+    }
+
+    #[test]
+    fn test_icon_content_crop_keeps_layout_and_limits_zoom() {
+        // The shell's own live icons are drawn to the slot by design: scaled, never cropped.
+        let own = sni_with_pixmap("nfua-sample", padded_icon(32, 4));
+        let ic = resolve_sni_icon_with(&own, 32, 32, &mut |_, _| None).unwrap();
+        assert_eq!(opaque_bbox(&ic), (4, 4, 28, 28));
+
+        // A tiny status dot is enlarged at most ICON_MAX_CONTENT_ZOOM, not blown up to the slot.
+        let dot = fit_icon_content(&padded_icon(32, 13), 32);
+        let (x0, _, x1, _) = opaque_bbox(&dot);
+        assert!(x1 - x0 <= 10 && x1 - x0 >= 6, "dot width {}", x1 - x0);
+
+        // Off-centre artwork: the same margin is cut on every side, so it keeps its placement.
+        let mut off = padded_icon(32, 0);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let keep = (2..26).contains(&x) && (4..28).contains(&y);
+                off.rgba[((y * 32 + x) * 4 + 3) as usize] = if keep { 255 } else { 0 };
+            }
+        }
+        let ic = fit_icon_content(&off, 28);
+        assert_eq!(opaque_bbox(&ic), (0, 2, 24, 26));
+
+        // A wide pixmap is centred on a square canvas, never stretched.
+        let mut wide = IconRgba { w: 32, h: 16, rgba: [9, 9, 9, 255].repeat(32 * 16) };
+        wide.rgba[3] = 255;
+        let ic = fit_icon_content(&wide, 32);
+        assert_eq!((ic.w, ic.h), (32, 32));
+        assert_eq!(opaque_bbox(&ic), (0, 8, 32, 24));
+
+        // Fully transparent or empty input still yields a slot-sized (blank) icon.
+        let blank = fit_icon_content(&IconRgba { w: 8, h: 8, rgba: vec![0; 256] }, 16);
+        assert_eq!((blank.w, blank.h), (16, 16));
+        let bad = fit_icon_content(&IconRgba { w: 4, h: 4, rgba: vec![] }, 16);
+        assert_eq!((bad.w, bad.h, bad.rgba.len()), (16, 16, 1024));
+    }
+
+    #[test]
+    fn test_window_without_net_wm_icon_resolves_its_desktop_icon() {
+        // A Qt-style app: WM_CLASS `rec`, empty `_NET_WM_ICON`, reverse-DNS desktop id published in
+        // `_KDE_NET_WM_DESKTOP_FILE` / `_GTK_APPLICATION_ID`, `StartupWMClass=rec` in the entry.
+        let hints = vec![
+            "org.example.Recorder".to_string(),
+            "org.example.Recorder\0".to_string(),
+            String::new(),
+            "rec".to_string(),
+            "/abs/path.desktop".to_string(),
+        ];
+        assert_eq!(app_hint_candidates(&hints, "rec"), ["org.example.Recorder"]);
+        assert_eq!(app_hint_candidates(&["x.desktop".into()], "rec"), ["x"]);
+        assert!(app_hint_candidates(&[], "rec").is_empty());
+
+        // The shared loader index maps the bare WM_CLASS to the entry's real `Icon=`, so the
+        // taskbar's exact app icon never falls through to the generic executable icon.
+        let dir = env::temp_dir().join(format!("nfua-taskbar-wmclass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("org.example.Recorder.desktop"),
+            "[Desktop Entry]\nName=Recorder\nExec=recorder\nIcon=org.example.Recorder\nStartupWMClass=rec\n",
+        )
+        .unwrap();
+        let index = nfua_common_rs::icon_loader::build_desktop_index(std::slice::from_ref(&dir));
+        let _ = fs::remove_dir_all(&dir);
+        use nfua_common_rs::icon_loader::match_desktop_index;
+        assert_eq!(match_desktop_index("rec", &index).as_deref(), Some("org.example.Recorder"));
+        assert_eq!(match_desktop_index("Rec", &index).as_deref(), Some("org.example.Recorder"));
+    }
+
+    #[test]
+    fn test_default_settings_pin_resolves_to_the_settings_icon_when_installed() {
+        // `nfua-settings` is pinned on fresh installs; its taskbar button must show the Settings
+        // cogwheel (`nfua-settings-control`, else `nfua-settings`) wherever NFUA icons are installed.
+        assert!(crate::config::default_pinned().iter().any(|p| p == "nfua-settings"));
+        let mut roots: Vec<std::path::PathBuf> = vec!["/usr/share/icons/hicolor".into(), "/usr/share/nfua/icons".into()];
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(std::path::Path::new(&home).join(".local/share/icons/hicolor"));
+            roots.push(std::path::Path::new(&home).join(".local/share/nfua/icons"));
+        }
+        let installed = roots.iter().any(|r| {
+            ["32x32/apps", "48x48/apps", "scalable/apps", ""].iter().any(|sub| {
+                ["nfua-settings-control", "nfua-settings"]
+                    .iter()
+                    .any(|n| ["png", "svg"].iter().any(|ext| r.join(sub).join(format!("{n}.{ext}")).is_file()))
+            })
+        });
+        if !installed {
+            return; // no NFUA icons on this machine: nothing to resolve against
+        }
+        let mut loader = IconLoader::new();
+        let ic = load_app_icon_exact(&mut loader, "nfua-settings", 32).expect("Settings cogwheel resolves");
+        assert_eq!((ic.w, ic.h), (32, 32));
+        assert!(ic.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "not a blank icon");
+    }
+
+    #[test]
+    fn test_personalize_window_gets_native_icon_on_the_bar() {
+        // The Personalization window's WM_CLASS instance is `nfua-personalize`; its button icon must
+        // be the built-in NFUA one, not the icon theme's desktop / wallpaper icon.
+        let mut loader = IconLoader::new();
+        let ic = load_app_icon_exact(&mut loader, "nfua-personalize", 32).expect("native icon");
+        assert_eq!((ic.w, ic.h), (32, 32));
+        let native = nfua_common_rs::icon_loader::decode_svg_bytes(
+            nfua_common_rs::native_icons::PERSONALIZE_SVG.as_bytes(),
+            32,
+        )
+        .unwrap();
+        if find_no_margins_icon("nfua-personalize", 32).is_none() {
+            assert_eq!(ic.rgba, native.rgba);
+        }
     }
 
     #[test]
@@ -9747,16 +13507,17 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=File Explorer\nExec=env FOO=1 /usr/local/bin/my-explorer --window %F\nStartupWMClass=NfuaExplorer\n",
         )
         .unwrap();
-        let got = resolve_app_command_in("nfua-explorer", &[tmp.clone()]).unwrap();
+        let got = resolve_app_command_in("nfua-explorer", std::slice::from_ref(&tmp)).unwrap();
         assert_eq!(got.0, "env");
         assert_eq!(got.1, vec!["FOO=1", "/usr/local/bin/my-explorer", "--window"]);
-        let by_class = resolve_app_command_in("nfuaexplorer", &[tmp.clone()]).unwrap();
+        let by_class = resolve_app_command_in("nfuaexplorer", std::slice::from_ref(&tmp)).unwrap();
         assert_eq!(by_class.0, "env");
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn test_settings_cross_audit_keys_and_clock_formats() {
+        let _guard = LocaleTestGuard::acquire("en");
         let table = key_table();
         for key in [
             "tasks.combine",
@@ -9854,6 +13615,7 @@ mod tests {
 
     #[test]
     fn test_context_menu_and_clock_menu_match_spec() {
+        let _guard = LocaleTestGuard::acquire("en");
         let cfg = TaskbarConfig::from_raw(&Map::new());
         let empty = build_taskbar_empty_menu(&cfg, false, false);
         let labels: Vec<&str> = empty
@@ -9866,7 +13628,7 @@ mod tests {
         for want in [
             "Search",
             "Show Task View button",
-            "Show the desktop",
+            "Show desktop",
             "Task Manager",
             "Lock the taskbar",
             "Taskbar size",
@@ -9875,6 +13637,7 @@ mod tests {
             "Running app indicator",
             "Customize notification area icons...",
             "Turn system icons on or off",
+            "Personalize",
             "Taskbar settings",
         ] {
             assert!(labels.contains(&want), "missing menu item: {want}");
@@ -9892,7 +13655,7 @@ mod tests {
             MenuItem::Action { id, label, .. } if id == "taskbar_settings" && label == "Taskbar settings"
         ));
 
-        let clk = build_clock_menu(&cfg, false, false);
+        let clk = build_clock_menu(&cfg);
         let clk_labels: Vec<&str> = clk
             .iter()
             .filter_map(|it| match it {
@@ -9905,6 +13668,26 @@ mod tests {
         assert!(clk_labels.contains(&"Show seconds"));
         assert!(clk_labels.contains(&"Adjust date/time"));
         assert!(clk_labels.contains(&"Open Clock"));
+        assert!(
+            !clk_labels.contains(&"Taskbar settings") && !clk_labels.contains(&"Cascade windows"),
+            "clock right-click menu must stay focused on clock/calendar settings"
+        );
+
+        let ac = build_actioncenter_menu(true);
+        let ac_labels: Vec<&str> = ac
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => Some(label.as_str()),
+                MenuItem::Separator => None,
+            })
+            .collect();
+        assert!(ac_labels.contains(&"Open Action Center"));
+        assert!(ac_labels.contains(&"Focus Assist (Do Not Disturb)"));
+        assert!(ac_labels.contains(&"Notification & Action Center settings"));
+        assert!(
+            !ac_labels.contains(&"Taskbar settings") && !ac_labels.contains(&"Lock the taskbar"),
+            "Action Center right-click menu must stay focused on notifications/Focus Assist"
+        );
     }
 
     #[test]
@@ -9924,6 +13707,7 @@ mod tests {
 
     #[test]
     fn test_r25_task_button_menu_has_bring_back_and_force_close() {
+        let _guard = LocaleTestGuard::acquire("en");
         let we = WallEntry {
             xid: 1234,
             pid: 999999,
@@ -9960,11 +13744,31 @@ mod tests {
             })
             .collect();
         assert!(labels.contains(&"Bring back"));
+        assert!(labels.contains(&"Dismiss"));
         assert!(labels.contains(&"Force close"));
+
+        // Even if a Wall entry happens to hold a protected PID (Force close disabled),
+        // Dismiss MUST remain enabled so the user can always clear it in one click.
+        let mut prot_btn = btn;
+        prot_btn.wall_entry.as_mut().unwrap().pid = std::process::id();
+        let prot_menu = build_task_button_menu(&prot_btn);
+        let dismiss_enabled = prot_menu.iter().find_map(|it| match it {
+            MenuItem::Action { id, enabled, .. } if id == "dismiss_wall" => Some(*enabled),
+            _ => None,
+        });
+        let fc_enabled = prot_menu.iter().find_map(|it| match it {
+            MenuItem::Action { id, enabled, .. } if id == "force_close" => Some(*enabled),
+            _ => None,
+        });
+        assert_eq!(dismiss_enabled, Some(true), "Dismiss must always be enabled");
+        assert_eq!(fc_enabled, Some(false), "Force close stays disabled for protected PIDs");
+        assert!(wall::should_exclude_from_wall(0, "xdg-desktop-portal-gtk"));
+        assert!(wall::should_exclude_from_wall(std::process::id(), "steam_app_730"));
     }
 
     #[test]
     fn test_laptop_battery_detection_and_desktop_auto_hide() {
+        let _guard = LocaleTestGuard::acquire("en");
         let base = env::temp_dir().join(format!("nfua-rust-lab-bat-{}", std::process::id()));
         let empty_ps = base.join("desktop_ps");
         let laptop_ps = base.join("laptop_ps");
@@ -10220,6 +14024,7 @@ mod tests {
 
     #[test]
     fn test_jump_list_desktop_actions_xbel_and_window_arrangement() {
+        let _guard = LocaleTestGuard::acquire("en");
         use crate::jump::{parse_desktop_jump_info, recent_files_from_xbel_text};
 
         let desktop = "\
@@ -10506,5 +14311,1018 @@ Exec=/usr/bin/code-editor --empty
         assert!(!point_in_rect(r, 40, 30));
         assert!(!point_in_rect(r, 20, 60));
         assert!(!point_in_rect(r, 9, 30));
+    }
+
+    fn menu_labels(items: &[MenuItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => {
+                    Some(label.as_str())
+                }
+                MenuItem::Separator => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_taskbar_right_click_menus_i18n_uk_de_and_live_reload() {
+        let _guard = LocaleTestGuard::acquire("en");
+        let cfg = TaskbarConfig::from_raw(&Map::new());
+
+        for (lang, want_empty, want_winx) in [
+            (
+                "uk",
+                [
+                    MsgKey::TaskManager,
+                    MsgKey::TaskbarSettings,
+                    MsgKey::LockTaskbar,
+                    MsgKey::ShowDesktop,
+                    MsgKey::Personalize,
+                    MsgKey::Search,
+                ],
+                [
+                    MsgKey::Settings,
+                    MsgKey::TaskManager,
+                    MsgKey::System,
+                    MsgKey::Search,
+                ],
+            ),
+            (
+                "de",
+                [
+                    MsgKey::TaskManager,
+                    MsgKey::TaskbarSettings,
+                    MsgKey::LockTaskbar,
+                    MsgKey::ShowDesktop,
+                    MsgKey::Personalize,
+                    MsgKey::Search,
+                ],
+                [
+                    MsgKey::Settings,
+                    MsgKey::TaskManager,
+                    MsgKey::System,
+                    MsgKey::Search,
+                ],
+            ),
+        ] {
+            i18n::set_active_locale(lang).unwrap();
+            let empty = build_taskbar_empty_menu(&cfg, false, false);
+            let elbls = menu_labels(&empty);
+            for k in want_empty {
+                let tr = i18n::t_for(lang, k);
+                assert!(elbls.contains(&tr), "{lang}: empty menu missing {k:?} = {tr}");
+            }
+            let winx = build_winx_menu();
+            let wlbls = menu_labels(&winx);
+            for k in want_winx {
+                let tr = i18n::t_for(lang, k);
+                assert!(wlbls.contains(&tr), "{lang}: winx menu missing {k:?} = {tr}");
+            }
+        }
+
+        // Verify reload_active_locale() picks up persisted NFUA_LOCALE_FILE cleanly + deep uk coverage.
+        let tmp = env::temp_dir().join(format!("nfua-tb-i18n-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let loc_file = tmp.join("locale.json");
+        unsafe { env::set_var("NFUA_LOCALE_FILE", &loc_file) };
+        i18n::save_locale_to(&loc_file, "uk").unwrap();
+        assert_eq!(i18n::reload_active_locale(), "uk");
+
+        let uk_empty = build_taskbar_empty_menu_with_undo(
+            &cfg,
+            false,
+            true,
+            Some(ArrangeKind::Cascade.undo_label()),
+        );
+        let uk_labels = menu_labels(&uk_empty);
+        assert!(uk_labels.contains(&i18n::t_for("uk", MsgKey::ShowDesktop)));
+        assert!(uk_labels.contains(&i18n::t_for("uk", MsgKey::Personalize)));
+        assert!(uk_labels.contains(&i18n::tr("Cascade windows")));
+        assert!(uk_labels.contains(&i18n::tr("Undo Cascade all windows")));
+        assert!(uk_labels.contains(&i18n::tr("Taskbar size")));
+        assert!(uk_labels.contains(&i18n::tr("Turn system icons on or off")));
+
+        let uk_winx_items = build_winx_menu();
+        let uk_winx = menu_labels(&uk_winx_items);
+        for phrase in [
+            "Terminal",
+            "Terminal (Admin)",
+            "Start Menu settings",
+            "File Explorer",
+            "Run",
+            "Shut down or sign out",
+        ] {
+            let tr = i18n::tr(phrase);
+            assert_ne!(tr, phrase, "expected uk translation for Win+X '{phrase}'");
+            assert!(uk_winx.contains(&tr), "uk Win+X missing {tr}");
+        }
+
+        let uk_clk_items = build_clock_menu(&cfg);
+        let uk_clk = menu_labels(&uk_clk_items);
+        assert!(uk_clk.contains(&i18n::tr("Adjust date/time")));
+        assert!(uk_clk.contains(&i18n::tr("Solar clock")));
+
+        let uk_ac_items = build_actioncenter_menu(true);
+        let uk_ac = menu_labels(&uk_ac_items);
+        assert!(uk_ac.contains(&i18n::tr("Focus Assist (Do Not Disturb)")));
+
+        let uk_bat_items = build_battery_menu(&cfg);
+        let uk_bat = menu_labels(&uk_bat_items);
+        assert!(uk_bat.contains(&i18n::tr("Battery settings")));
+
+        let uk_vol_items = build_volume_menu(false);
+        let uk_vol = menu_labels(&uk_vol_items);
+        assert!(uk_vol.contains(&i18n::tr("Open Volume mixer")));
+        assert!(uk_vol.contains(&i18n::tr("Mute")));
+
+        // Verify tray audio/network/battery/clock/solar helpers localize into uk cleanly.
+        let mut audio = AudioState {
+            muted: true,
+            ..Default::default()
+        };
+        assert_eq!(audio.tooltip(), i18n::tr("Speakers: muted"));
+        audio.muted = false;
+        audio.level = 64;
+        assert!(audio.tooltip().contains("64%"));
+        assert!(!audio.tooltip().starts_with("Speakers:"));
+
+        let net_def = NetworkState::default();
+        assert_eq!(net_def.label, i18n::tr("Ethernet: Connected"));
+
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = 126;
+        tm.tm_mon = 11;
+        tm.tm_mday = 2;
+        tm.tm_wday = 3;
+        tm.tm_hour = 14;
+        tm.tm_min = 5;
+        let (_, uk_date) = format_clock_tm(&tm, "%H:%M", "%a %d %b", false);
+        assert_eq!(
+            uk_date,
+            format!("{} 02 {}", i18n::tr("Wed"), i18n::tr("Dec"))
+        );
+
+        let solar = SolarState::compute(49.84, 24.03, 1782036000.0);
+        assert!(
+            solar.event_text().starts_with(i18n::tr("Sunrise"))
+                || solar.event_text().starts_with(i18n::tr("Sunset"))
+        );
+        assert_ne!(solar.moon_name(), "Full moon");
+
+        let sd_view = shutdown_dialog::View {
+            focus: 0,
+            hover: None,
+            pressed: None,
+            light: false,
+            accent: "#0078d7".into(),
+            version: "26.04".into(),
+        };
+        let (sd_title, sd_desc) = sd_view.description();
+        assert_eq!(sd_title, Some(i18n::tr("Shut down")));
+        assert_eq!(sd_desc, i18n::tr("Closes all apps and turns off the PC."));
+
+        // Offscreen render check in uk for Solar/Calendar clock & Volume flyout.
+        let mut clk_pop = crate::popup::ClockFlyoutPopup::new();
+        clk_pop.solar_mode = true;
+        let (sw, sh) = clk_pop.compute_size(None, 1.0, UiStyle::Modern);
+        clk_pop.rect = [0, 0, sw, sh];
+        let mut ssurf = ShmSurface::new_offscreen(sw as u32, sh as u32);
+        let mut eng = TextEngine::new(None);
+        clk_pop.draw(
+            &mut ssurf,
+            &mut eng,
+            Some(&solar),
+            None,
+            1,
+            1.0,
+            ThemeMode::Dark,
+            None,
+            (0x00, 0x78, 0xd7),
+            UiStyle::Modern,
+        );
+        clk_pop.solar_mode = false;
+        let (cw, ch) = clk_pop.compute_size(None, 1.0, UiStyle::Modern);
+        clk_pop.rect = [0, 0, cw, ch];
+        let mut csurf = ShmSurface::new_offscreen(cw as u32, ch as u32);
+        clk_pop.draw(
+            &mut csurf,
+            &mut eng,
+            None,
+            None,
+            1,
+            1.0,
+            ThemeMode::Dark,
+            None,
+            (0x00, 0x78, 0xd7),
+            UiStyle::Modern,
+        );
+        assert!(clk_pop.open_clock_rect[2] > 0 && clk_pop.calendars_rect[2] > 0);
+        assert!(clk_pop.open_clock_rect[0] + clk_pop.open_clock_rect[2] < clk_pop.calendars_rect[0]);
+        assert!(clk_pop.calendars_rect[0] + clk_pop.calendars_rect[2] < clk_pop.settings_rect[0]);
+        assert!(clk_pop.settings_rect[0] + clk_pop.settings_rect[2] <= cw);
+
+        i18n::save_locale_to(&loc_file, "de").unwrap();
+        assert_eq!(i18n::reload_active_locale(), "de");
+        let de_winx_items = build_winx_menu();
+        let de_winx = menu_labels(&de_winx_items);
+        assert!(de_winx.contains(&i18n::t_for("de", MsgKey::Settings)));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_taskbar_double_buffer_ping_pong_invariants() {
+        let mut s = ShmSurface::new_double_buffered_offscreen(16, 16);
+        assert!(s.is_double_buffered());
+        assert_eq!(s.active_buffer_index(), 0);
+        s.clear((10, 20, 30));
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (10, 20, 30));
+        s.swap_buffers();
+        assert_eq!(s.active_buffer_index(), 1);
+        s.clear((40, 50, 60));
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (40, 50, 60));
+        s.swap_buffers();
+        assert_eq!(s.active_buffer_index(), 0);
+        assert_eq!((s.pixels()[2], s.pixels()[1], s.pixels()[0]), (10, 20, 30));
+    }
+
+    fn read_surface_pixel(s: &ShmSurface, x: i32, y: i32) -> Rgb {
+        let off = ((y as usize) * (s.width() as usize) + (x as usize)) * 4;
+        let px = s.pixels();
+        (px[off + 2], px[off + 1], px[off])
+    }
+
+    fn logo_cell_center(cx: i32, cy: i32, size_px: i32, cell: usize) -> (i32, i32) {
+        let (m, sq, gap) = logo_grid_geometry(size_px);
+        let x0 = cx - size_px / 2;
+        let y0 = cy - size_px / 2;
+        let r = (cell / 3) as i32;
+        let c = (cell % 3) as i32;
+        (x0 + m + c * (sq + gap) + sq / 2, y0 + m + r * (sq + gap) + sq / 2)
+    }
+
+    #[test]
+    fn test_clock_timer_50_percent_and_ringing_render_start_logo_pixels() {
+        let _guard = LocaleTestGuard::acquire("en");
+        let t_now = 1_800_000_030.0;
+        // Exact JSON contract published by `nfua-clock` `Engine::publish()` for a 60s timer at 50% (30s left).
+        let published = json!({
+            "version": 1,
+            "app": "nfua-clock",
+            "updated": t_now,
+            "show_on_logo": true,
+            "active": {
+                "kind": "timer",
+                "id": "t1",
+                "label": "Tea",
+                "phase": Value::Null,
+                "ends_at": 1_800_000_060.0,
+                "total": 60.0,
+                "left": Value::Null,
+                "paused": false,
+                "state": "running"
+            },
+            "items": [{
+                "kind": "timer",
+                "id": "t1",
+                "label": "Tea",
+                "phase": Value::Null,
+                "ends_at": 1_800_000_060.0,
+                "total": 60.0,
+                "left": Value::Null,
+                "paused": false,
+                "state": "running"
+            }],
+            "ringing": [],
+            "stopwatch": {"running": false, "started_at": Value::Null, "base": 0.0}
+        })
+        .to_string();
+
+        let snap = ClockStateSnapshot::parse(&published).expect("parse clock state");
+        let cfg = StartLogoClockConfig::from_raw(&Map::new());
+        let act = snap.active.as_ref().expect("active timer");
+        let left = act.left_at(t_now);
+        assert!((left - 30.0).abs() < 1e-6);
+        let lit = clock_lit_squares(left, act.total);
+        assert_eq!(lit, 4, "50% timer must light 4 of 8 outer ring squares");
+
+        let clock_sq = clock_ring_squares(lit, act.paused, false, &cfg);
+        let empty_states = HashSet::new();
+        let empty_custom = HashMap::new();
+        let (draw_states, rule_pat, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &empty_states,
+            custom_states: &empty_custom,
+            clock_layer: Some(clock_sq),
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+
+        let bar_bg: Rgb = (0x10, 0x10, 0x10);
+        let ink: Rgb = (0xfc, 0xfc, 0xfc);
+        let accent: Rgb = (0x00, 0x78, 0xd7);
+        let safe_accent = theme::ensure_visible_on_bg(accent, bar_bg, 3.5);
+        let size_px = 48;
+        let mut surf = ShmSurface::new_double_buffered_offscreen(64, 64);
+        surf.clear(bar_bg);
+        draw_start_logo_with_rule(
+            &mut surf,
+            32,
+            32,
+            size_px,
+            ink,
+            safe_accent,
+            true,
+            "all",
+            "mono",
+            &draw_states,
+            rule_pat.as_ref(),
+            None,
+        );
+
+        // Drained clockwise from top-centre (1, 2, 5, 8 = Off/bar_bg; 7, 6, 3, 0 = accent; 4 = #ffd400)
+        for drained in [1usize, 2, 5, 8] {
+            let (px, py) = logo_cell_center(32, 32, size_px, drained);
+            assert_eq!(
+                read_surface_pixel(&surf, px, py),
+                bar_bg,
+                "drained cell {drained} must be off"
+            );
+        }
+        for lit_cell in [7usize, 6, 3, 0] {
+            let (px, py) = logo_cell_center(32, 32, size_px, lit_cell);
+            let got = read_surface_pixel(&surf, px, py);
+            assert_eq!(got, safe_accent, "lit cell {lit_cell} must be accent");
+            assert_ne!(got, ink, "lit cell {lit_cell} must differ from default ink");
+        }
+        let (cx, cy) = logo_cell_center(32, 32, size_px, 4);
+        assert_eq!(
+            read_surface_pixel(&surf, cx, cy),
+            (0xff, 0xd4, 0x00),
+            "running timer centre square must be bright yellow #ffd400"
+        );
+
+        // Tooltip & middle-click tab contract
+        assert_eq!(snap.tooltip_lines(true, t_now), vec!["Tea · 0:30 left"]);
+        assert_eq!(snap.middle_click_tab(true, t_now), Some("timer"));
+
+        // Paused at 50% turns remaining 4 ring squares grey (#8a8a8a)
+        let paused_sq = clock_ring_squares(4, true, false, &cfg);
+        let (p_states, p_rule, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &empty_states,
+            custom_states: &empty_custom,
+            clock_layer: Some(paused_sq),
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        surf.clear(bar_bg);
+        draw_start_logo_with_rule(
+            &mut surf,
+            32,
+            32,
+            size_px,
+            ink,
+            safe_accent,
+            true,
+            "all",
+            "mono",
+            &p_states,
+            p_rule.as_ref(),
+            None,
+        );
+        let (p6x, p6y) = logo_cell_center(32, 32, size_px, 6);
+        assert_eq!(read_surface_pixel(&surf, p6x, p6y), (0x8a, 0x8a, 0x8a));
+
+        // Ringing sweep: frame 0 = all yellow, frame 1 = blue at top-centre (cell 1)
+        let ring_f1 = clock_sweep_squares(1, cfg.done_colors);
+        let (r_states, r_rule, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &empty_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: Some(ring_f1),
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        surf.clear(bar_bg);
+        draw_start_logo_with_rule(
+            &mut surf,
+            32,
+            32,
+            size_px,
+            ink,
+            safe_accent,
+            true,
+            "all",
+            "mono",
+            &r_states,
+            r_rule.as_ref(),
+            None,
+        );
+        let (r1x, r1y) = logo_cell_center(32, 32, size_px, 1);
+        let (r2x, r2y) = logo_cell_center(32, 32, size_px, 2);
+        assert_eq!(read_surface_pixel(&surf, r1x, r1y), CLOCK_DONE_B);
+        assert_eq!(read_surface_pixel(&surf, r2x, r2y), CLOCK_DONE_A);
+    }
+
+    #[test]
+    fn test_recording_and_mic_states_light_up_start_logo_middle_square() {
+        // 1. Overlay state.json parsing + stale-PID safety
+        let dir = env::temp_dir().join(format!("nfua-tb-rec-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ov_path = dir.join("overlay-state.json");
+        fs::write(
+            &ov_path,
+            json!({
+                "recording": true,
+                "replay": true,
+                "capturing": true,
+                "mic_open": true,
+                "mic_muted": false,
+                "pid": std::process::id()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ov = OverlayStateSnapshot::from_file(&ov_path);
+        assert!(ov.recording);
+        assert!(ov.replay);
+        assert!(ov.mic_open && !ov.mic_muted);
+
+        // 2. Capture streams: nfua-recorder on the real mic counts, monitors and paused do not.
+        let mut st = nfua_common_rs::pulse::fake::FakeState::default();
+        st.add_source(1, "alsa_input.mic", "Mic", 100, None);
+        st.add_source(2, "alsa_output.spk.monitor", "Monitor", 100, Some(7));
+        st.add_source_output(10, "nfua-recorder", "parec", 1, 100);
+        st.add_source_output(11, "Meter", "", 2, 100);
+        st.add_source_output(12, "PausedApp", "", 1, 100);
+        st.source_outputs[2].corked = true;
+        let (mic_on, rec_on, apps) =
+            audio_link::mic_capture_state(&st.sources, &st.source_outputs, &[], false);
+        assert!(mic_on);
+        assert!(rec_on);
+        assert_eq!(apps, vec!["parec".to_string()]);
+
+        // 3. Render active recording state into 3x3 Start logo at two animation phases -> pulsing crimson centre!
+        let mut states = HashSet::new();
+        states.insert("recording".into());
+        states.insert("mic".into());
+        let empty_custom = HashMap::new();
+
+        let bar_bg: Rgb = (0x10, 0x10, 0x10);
+        let ink: Rgb = (0xfc, 0xfc, 0xfc);
+        let accent: Rgb = (0x00, 0x78, 0xd7);
+        let size_px = 48;
+        let (cx, cy) = logo_cell_center(32, 32, size_px, 4);
+        let (o0x, o0y) = logo_cell_center(32, 32, size_px, 0);
+
+        let render_at = |elapsed_ms: u64| -> (Rgb, Rgb) {
+            let (ds, rp, _) = compose_start_logo(StartLogoComposeInput {
+                logo_effects: true,
+                logo_privacy: false,
+                logo_camera: true,
+                active_states: &states,
+                custom_states: &empty_custom,
+                clock_layer: None,
+                clock_ringing_layer: None,
+                rule_pat: None,
+                elapsed_ms,
+            });
+            let mut surf = ShmSurface::new_double_buffered_offscreen(64, 64);
+            surf.clear(bar_bg);
+            draw_start_logo_with_rule(
+                &mut surf,
+                32,
+                32,
+                size_px,
+                ink,
+                accent,
+                true,
+                "all",
+                "mono",
+                &ds,
+                rp.as_ref(),
+                None,
+            );
+            (read_surface_pixel(&surf, cx, cy), read_surface_pixel(&surf, o0x, o0y))
+        };
+
+        let (mid_t0, outer_t0) = render_at(0);
+        let (mid_t600, outer_t600) = render_at(600);
+        assert_eq!(outer_t0, ink, "outer square keeps base logo while recording");
+        assert_eq!(outer_t600, ink);
+        assert_eq!(mid_t0, (0x7a, 0x08, 0x12), "crimson trough at phase 0");
+        assert_eq!(mid_t600, (0xff, 0x1a, 0x2e), "vivid crimson peak at phase 0.5");
+        assert_ne!(mid_t0, mid_t600, "recording middle square must visibly pulse");
+
+        // 4. Plain mic (not recording) sets solid red (0xe8, 0x22, 0x2b)
+        let mut mic_only = HashSet::new();
+        mic_only.insert("mic".into());
+        let (ms, mr, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &mic_only,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        let mut surf = ShmSurface::new_double_buffered_offscreen(64, 64);
+        surf.clear(bar_bg);
+        draw_start_logo_with_rule(
+            &mut surf,
+            32,
+            32,
+            size_px,
+            ink,
+            accent,
+            true,
+            "all",
+            "mono",
+            &ms,
+            mr.as_ref(),
+            None,
+        );
+        assert_eq!(read_surface_pixel(&surf, cx, cy), (0xe8, 0x22, 0x2b));
+
+        // 5. Strict 90-degree sharp corners on recording centre square
+        let (m, sq, gap) = logo_grid_geometry(size_px);
+        let sx = 32 - size_px / 2 + m + (sq + gap);
+        let sy = 32 - size_px / 2 + m + (sq + gap);
+        assert_eq!(read_surface_pixel(&surf, sx, sy), (0xe8, 0x22, 0x2b));
+        assert_eq!(read_surface_pixel(&surf, sx + sq - 1, sy), (0xe8, 0x22, 0x2b));
+        assert_eq!(read_surface_pixel(&surf, sx, sy + sq - 1), (0xe8, 0x22, 0x2b));
+        assert_eq!(read_surface_pixel(&surf, sx + sq - 1, sy + sq - 1), (0xe8, 0x22, 0x2b));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_start_logo_tricolor_auto_inversion_and_safe_presets() {
+        let bar_bg: Rgb = (0x10, 0x10, 0x10);
+        let ink: Rgb = (0xfc, 0xfc, 0xfc);
+        let accent: Rgb = (0x00, 0x78, 0xd7);
+        let size_px = 48;
+        let empty_states = HashSet::new();
+        let empty_custom = HashMap::new();
+
+        // 1. Prohibited top-white / mid-blue / bottom-red pattern in logo-patterns.json auto-inverts!
+        let prohibited_pat = LogoPattern {
+            name: "tampered".into(),
+            squares: [
+                SquareSpec::Color((0xff, 0xff, 0xff)),
+                SquareSpec::Color((0xf5, 0xf5, 0xf5)),
+                SquareSpec::Color((0xff, 0xff, 0xff)),
+                SquareSpec::Color((0x00, 0x55, 0xff)),
+                SquareSpec::Color((0x00, 0x66, 0xee)),
+                SquareSpec::Color((0x00, 0x55, 0xff)),
+                SquareSpec::Color((0xd5, 0x2b, 0x1e)),
+                SquareSpec::Color((0xe0, 0x20, 0x20)),
+                SquareSpec::Color((0xd5, 0x2b, 0x1e)),
+            ],
+            off_dark: false,
+            glow: None,
+            anim: LogoAnim::None,
+            period_ms: 2400,
+        };
+        let (ds, rp, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &empty_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: Some(prohibited_pat.clone()),
+            elapsed_ms: 0,
+        });
+        let mut surf = ShmSurface::new_double_buffered_offscreen(64, 64);
+        surf.clear(bar_bg);
+        draw_safe_start_logo(
+            &mut surf,
+            32,
+            32,
+            size_px,
+            ink,
+            accent,
+            true,
+            bar_bg,
+            "outline",
+            "all",
+            "mono",
+            &ds,
+            rp,
+            None,
+        );
+        let top_c = read_surface_pixel(&surf, logo_cell_center(32, 32, size_px, 0).0, logo_cell_center(32, 32, size_px, 0).1);
+        let mid_c = read_surface_pixel(&surf, logo_cell_center(32, 32, size_px, 4).0, logo_cell_center(32, 32, size_px, 4).1);
+        let bot_c = read_surface_pixel(&surf, logo_cell_center(32, 32, size_px, 6).0, logo_cell_center(32, 32, size_px, 6).1);
+        assert_eq!(top_c, (0, 0, 0), "white top must invert to black");
+        assert_eq!(mid_c, (255, 153, 17), "blue mid must invert");
+        assert_eq!(bot_c, (42, 212, 225), "red bot must invert");
+
+        // 2. Hand-edited taskbar/config.json `start.logo_states` also auto-inverts on config load!
+        let mut raw = Map::new();
+        raw.insert(
+            "start".into(),
+            json!({
+                "logo_states": {
+                    "custom": {
+                        "squares": [
+                            "#ffffff", "#ffffff", "#ffffff",
+                            "#0039a6", "#0039a6", "#0039a6",
+                            "#d52b1e", "#d52b1e", "#d52b1e"
+                        ]
+                    }
+                }
+            }),
+        );
+        let loaded_cfg = StartLogoClockConfig::from_raw(&raw);
+        let (_, loaded_pat) = loaded_cfg.custom_states.get("custom").expect("custom state loaded");
+        assert_eq!(loaded_pat.squares[0], SquareSpec::Color((0, 0, 0)));
+        assert_eq!(loaded_pat.squares[4], SquareSpec::Color((255, 198, 89)));
+        assert_eq!(loaded_pat.squares[8], SquareSpec::Color((42, 212, 225)));
+
+        // 3. Ukrainian Flag (`ua-dual`, custom blue-top / yellow-bottom), NFUA Sky & Gold, and normal Start logos are 100% untouched!
+        let ua_custom = LogoPattern {
+            name: "ua-flag".into(),
+            squares: [
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0x00, 0x57, 0xb7)),
+                SquareSpec::Color((0xff, 0xd7, 0x00)),
+                SquareSpec::Color((0xff, 0xd7, 0x00)),
+                SquareSpec::Color((0xff, 0xd7, 0x00)),
+            ],
+            off_dark: false,
+            glow: None,
+            anim: LogoAnim::None,
+            period_ms: 2400,
+        };
+        assert_eq!(
+            sanitize_start_logo_for_draw(ink, accent, true, "all", "mono", &empty_states, Some(ua_custom.clone())),
+            Some(ua_custom)
+        );
+        assert_eq!(
+            sanitize_start_logo_for_draw(ink, accent, true, "all", "ua-dual", &empty_states, None),
+            None
+        );
+        assert_eq!(
+            sanitize_start_logo_for_draw(ink, accent, true, "all", "nfua", &empty_states, None),
+            None
+        );
+        assert_eq!(
+            sanitize_start_logo_for_draw(ink, accent, true, "all", "mono", &empty_states, None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_shot_png_exclusive_refuses_overwrite_symlink_and_non_png() {
+        use std::os::unix::fs::symlink;
+        let dir = env::temp_dir().join(format!("nfua-tb-shot-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(create_exclusive_png_file(&dir.join("bad.txt")).is_err());
+        let ok = dir.join("shot.png");
+        assert!(create_exclusive_png_file(&ok).is_ok());
+        assert!(create_exclusive_png_file(&ok).is_err());
+        let sym = dir.join("sym.png");
+        symlink(&ok, &sym).unwrap();
+        assert!(create_exclusive_png_file(&sym).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_p4_config_keys_region_fallback_and_middle_click() {
+        let table = key_table();
+        for key in [
+            "start.logo_privacy",
+            "start.logo_low_contrast",
+            "start.logo_camera",
+            "tasks.middle_click",
+        ] {
+            assert!(table.get(key).is_some(), "missing key in key_table: {key}");
+        }
+        assert_eq!(
+            table.get("start.logo_low_contrast").unwrap().effective(Some(&json!("lift"))),
+            json!("lift")
+        );
+        assert_eq!(
+            table.get("start.logo_low_contrast").unwrap().effective(Some(&json!("as_is"))),
+            json!("as_is")
+        );
+        assert_eq!(
+            table.get("tasks.middle_click").unwrap().effective(Some(&json!("close"))),
+            json!("close")
+        );
+        assert_eq!(
+            table.get("tasks.middle_click").unwrap().effective(Some(&json!("none"))),
+            json!("none")
+        );
+
+        // region.json fallback when taskbar config does not override clock.time / clock.week_start
+        let empty = Map::new();
+        let region: Map<String, Value> =
+            serde_json::from_str(r#"{"clock": "12", "week_start": "sunday"}"#).unwrap();
+        let cfg_reg = TaskbarConfig::from_raw_with_region(&empty, &region, 2160, 2.0);
+        assert_eq!(cfg_reg.clock_time_fmt, "%I:%M %p");
+        assert_eq!(cfg_reg.clock_week_start, 6);
+
+        // explicit taskbar config overrides win over region.json
+        let explicit: Map<String, Value> =
+            serde_json::from_str(r#"{"clock": {"time": "%H:%M:%S", "week_start": 2}}"#).unwrap();
+        let cfg_exp = TaskbarConfig::from_raw_with_region(&explicit, &region, 2160, 2.0);
+        assert_eq!(cfg_exp.clock_time_fmt, "%H:%M:%S");
+        assert_eq!(cfg_exp.clock_week_start, 2);
+
+        // middle_click action resolution
+        assert_eq!(resolve_middle_click_action("new", true), MiddleClickAction::LaunchNew);
+        assert_eq!(resolve_middle_click_action("new", false), MiddleClickAction::LaunchNew);
+        assert_eq!(resolve_middle_click_action("close", true), MiddleClickAction::CloseWindows);
+        assert_eq!(resolve_middle_click_action("close", false), MiddleClickAction::None);
+        assert_eq!(resolve_middle_click_action("none", true), MiddleClickAction::None);
+    }
+
+    #[test]
+    fn test_start_logo_camera_toggle_and_low_contrast_modes() {
+        let mut cam_states = HashSet::new();
+        cam_states.insert("camera".to_string());
+        let empty_custom = HashMap::new();
+
+        // logo_camera = false suppresses camera in both effects-on and privacy-only modes
+        let (st_off, _, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: true,
+            logo_camera: false,
+            active_states: &cam_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        assert!(!st_off.contains("camera"));
+
+        let (st_priv_off, _, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: false,
+            logo_privacy: true,
+            logo_camera: false,
+            active_states: &cam_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        assert!(!st_priv_off.contains("camera"));
+
+        // logo_camera = true enables camera in both modes
+        let (st_on, _, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: true,
+            logo_privacy: false,
+            logo_camera: true,
+            active_states: &cam_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        assert!(st_on.contains("camera"));
+
+        let (st_priv_on, _, _) = compose_start_logo(StartLogoComposeInput {
+            logo_effects: false,
+            logo_privacy: true,
+            logo_camera: true,
+            active_states: &cam_states,
+            custom_states: &empty_custom,
+            clock_layer: None,
+            clock_ringing_layer: None,
+            rule_pat: None,
+            elapsed_ms: 0,
+        });
+        assert!(st_priv_on.contains("camera"));
+
+        // start.logo_low_contrast: dark blue bar matching esports blue (#0078d7)
+        let bar_bg: Rgb = (0x00, 0x78, 0xd7);
+        let ink: Rgb = (0xfc, 0xfc, 0xfc);
+        let size_px = 48;
+        let (m, sq, _gap) = logo_grid_geometry(size_px);
+        let corner_x = 32 - size_px / 2 + m;
+        let corner_y = 32 - size_px / 2 + m;
+        let (cx, cy) = logo_cell_center(32, 32, size_px, 0);
+        let empty = HashSet::new();
+
+        // "outline": 1 px ink border at the sharp corner, original blue inside
+        let mut s_out = ShmSurface::new_double_buffered_offscreen(64, 64);
+        s_out.clear(bar_bg);
+        draw_safe_start_logo(
+            &mut s_out, 32, 32, size_px, ink, bar_bg, true, bar_bg, "outline", "all", "esports", &empty, None, None,
+        );
+        assert_eq!(read_surface_pixel(&s_out, corner_x, corner_y), ink);
+        assert_eq!(read_surface_pixel(&s_out, corner_x + sq - 1, corner_y + sq - 1), ink);
+        assert_eq!(read_surface_pixel(&s_out, cx, cy), (0x00, 0x78, 0xd7));
+
+        // "lift": whole square lifted to >= 1.8 contrast against bar_bg
+        let mut s_lift = ShmSurface::new_double_buffered_offscreen(64, 64);
+        s_lift.clear(bar_bg);
+        draw_safe_start_logo(
+            &mut s_lift, 32, 32, size_px, ink, bar_bg, true, bar_bg, "lift", "all", "esports", &empty, None, None,
+        );
+        let lifted_px = read_surface_pixel(&s_lift, cx, cy);
+        assert_ne!(lifted_px, bar_bg);
+        assert!(theme::contrast_ratio_rgb(lifted_px, bar_bg) >= 1.8);
+
+        // "as_is": untouched square color even when low contrast
+        let mut s_raw = ShmSurface::new_double_buffered_offscreen(64, 64);
+        s_raw.clear(bar_bg);
+        draw_safe_start_logo(
+            &mut s_raw, 32, 32, size_px, ink, bar_bg, true, bar_bg, "as_is", "all", "esports", &empty, None, None,
+        );
+        assert_eq!(read_surface_pixel(&s_raw, corner_x, corner_y), (0x00, 0x78, 0xd7));
+        assert_eq!(read_surface_pixel(&s_raw, cx, cy), (0x00, 0x78, 0xd7));
+    }
+
+    #[test]
+    fn clock_minute_timeout_sleeps_up_to_30s_or_minute_boundary() {
+        assert_eq!(clock_minute_timeout_ms(0), 30_000);
+        assert_eq!(clock_minute_timeout_ms(10), 30_000);
+        assert_eq!(clock_minute_timeout_ms(30), 30_000);
+        assert_eq!(clock_minute_timeout_ms(45), 15_000);
+        assert_eq!(clock_minute_timeout_ms(59), 1_000);
+    }
+
+    #[test]
+    fn battery_refresher_wakes_self_pipe_and_releases_in_flight() {
+        let refresher = BatteryRefresher::new();
+        assert!(refresher.wake_fd() >= 0);
+        refresher.trigger(false, true);
+
+        let mut pfd = libc::pollfd {
+            fd: refresher.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 2_000) };
+        assert_eq!(rc, 1, "background battery refresh must wake self-pipe");
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+        refresher.drain_wake();
+        let res = refresher.take_result().expect("battery refresh result");
+        assert!(res.power_profile.is_some());
+        assert!(res.backlight_percent.is_some());
+
+        // Pipe must now be quiet until triggered again.
+        pfd.revents = 0;
+        let rc2 = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(rc2, 0);
+    }
+
+    #[test]
+    fn remote_active_state_file_liveness_watch_and_sharp_red_start_indicator() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-taskbar-remote-active-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("remote-active.json");
+
+        // 1. Missing file -> None (classic Start button untouched)
+        assert_eq!(read_remote_active_viewer(&state_file), None);
+
+        // Attach event-driven FileWatcher (zero polling!)
+        let mut watcher = FileWatcher::new(std::slice::from_ref(&state_file)).unwrap();
+        assert!(watcher.drain_changes().is_empty());
+
+        // 2. Dead PID (99999999) -> ignored (zero false stuck alert after kill -9!)
+        let dead_json = r#"{"pid":99999999,"viewer":"Stale Viewer (1.2.3.4)","count":1}"#;
+        fs::write(&state_file, dead_json).unwrap();
+        assert!(watcher.drain_changes().contains(&state_file));
+        assert_eq!(
+            read_remote_active_viewer(&state_file),
+            None,
+            "Dead PID must be ignored so kill -9 never leaves a stuck alert"
+        );
+
+        // 3. Valid remote-active.json with live PID -> returns viewer & triggers inotify on atomic rename
+        let live_pid = std::process::id();
+        let live_json = format!(
+            r#"{{"pid":{live_pid},"viewer":"Mobile 5G (1.2.3.4)","count":1}}"#
+        );
+        let tmp = dir.join(".remote-active.json.tmp");
+        fs::write(&tmp, &live_json).unwrap();
+        fs::rename(&tmp, &state_file).unwrap();
+        assert!(watcher.drain_changes().contains(&state_file));
+        let viewer = read_remote_active_viewer(&state_file);
+        assert_eq!(viewer.as_deref(), Some("Mobile 5G (1.2.3.4)"));
+
+        // Verify EN and UK localized Start tooltips (without touching phrases.rs)
+        assert_eq!(
+            format_remote_active_tooltip(viewer.as_deref().unwrap(), "en"),
+            "Remote active: Mobile 5G (1.2.3.4)"
+        );
+        assert_eq!(
+            format_remote_active_tooltip(viewer.as_deref().unwrap(), "uk"),
+            "Віддалений доступ: Mobile 5G (1.2.3.4)"
+        );
+
+        // Verify Start button pixel rendering: crimson-red #EF4444 outer cells + gold #FFD700 center,
+        // strict 90° sharp corners (all 4 corners of every square!), and 2 lpx red bottom bar across scales!
+        let bar_bg: Rgb = (0x10, 0x10, 0x10);
+        let ink: Rgb = (0xfc, 0xfc, 0xfc);
+        for &(scale, hovered, expected_outer) in &[
+            (1.0f32, false, REMOTE_ACTIVE_OUTER_RGB),
+            (1.25f32, false, REMOTE_ACTIVE_OUTER_RGB),
+            (1.5f32, true, REMOTE_ACTIVE_OUTER_HOVER_RGB),
+            (2.0f32, false, REMOTE_ACTIVE_OUTER_RGB),
+        ] {
+            let sw = (48.0 * scale).round() as i32;
+            let sh = (40.0 * scale).round() as i32;
+            let logo_px = (18.0 * scale).round() as i32;
+            let start_rect = [0, 0, sw, sh];
+            let mut surf = ShmSurface::new_double_buffered_offscreen(sw as u32, sh as u32);
+            surf.clear(bar_bg);
+            draw_remote_active_start_button(
+                &mut surf,
+                start_rect,
+                logo_px,
+                scale,
+                hovered,
+                true,
+                bar_bg,
+                ink,
+                "outline",
+                start_rect,
+                BarEdge::Bottom,
+            );
+
+            let cx = sw / 2;
+            let cy = sh / 2;
+            let (m, sq, gap) = logo_grid_geometry(logo_px);
+            let x0 = cx - logo_px / 2;
+            let y0 = cy - logo_px / 2;
+            for r in 0..3 {
+                for c in 0..3 {
+                    let rx = x0 + m + c * (sq + gap);
+                    let ry = y0 + m + r * (sq + gap);
+                    let want = if r == 1 && c == 1 {
+                        REMOTE_ACTIVE_CENTER_RGB
+                    } else {
+                        expected_outer
+                    };
+                    // Check ALL 4 corners of every square -> proves strict 90° sharp corners (rx=0)!
+                    for (px, py) in [
+                        (rx, ry),
+                        (rx + sq - 1, ry),
+                        (rx, ry + sq - 1),
+                        (rx + sq - 1, ry + sq - 1),
+                    ] {
+                        assert_eq!(
+                            read_surface_pixel(&surf, px, py),
+                            want,
+                            "scale={scale} cell=({r},{c}) corner=({px},{py}) must be exact 90° sharp pixel"
+                        );
+                    }
+                }
+            }
+
+            // Verify crisp 2 lpx DPI-scaled red accent bar along bottom edge of Start button
+            let bar_t = (2.0 * scale).round().max(2.0) as i32;
+            assert_eq!(
+                read_surface_pixel(&surf, sw / 2, sh - 1),
+                expected_outer,
+                "scale={scale} bottom row must show crimson accent bar"
+            );
+            assert_eq!(
+                read_surface_pixel(&surf, sw / 2, sh - bar_t),
+                expected_outer,
+                "scale={scale} top row of accent bar (thickness={bar_t}) must match crimson"
+            );
+        }
+
+        // 4. Removing file fires inotify and clears state back to None
+        fs::remove_file(&state_file).unwrap();
+        assert!(watcher.drain_changes().contains(&state_file));
+        assert_eq!(read_remote_active_viewer(&state_file), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

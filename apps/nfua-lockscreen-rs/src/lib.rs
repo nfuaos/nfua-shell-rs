@@ -11,15 +11,19 @@
 
 mod auth;
 mod daemon;
+mod dm_switch;
 mod graphics;
 mod idle_inhibit;
+mod layout_switch;
 mod locker;
 mod settings;
+mod strings;
 mod ui_app;
 mod view;
 mod x11_util;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::paths;
 use settings::{APP, VERSION};
@@ -33,6 +37,7 @@ const HELP: &str = "\
 nfua-lockscreen: lock screen UI, fail-closed auth relay, locker runner, and resident daemon.
 
   nfua-lockscreen --lock            lock now (the daemon does it; without a daemon this process does)
+  nfua-lockscreen --switch-user     lock now, wait for verified lock, then switch to greeter
   nfua-lockscreen --preview         the lock screen in an ordinary window: no grab, no PAM
   nfua-lockscreen --status          JSON: settings in force, the core, last lock / unlock, errors
   nfua-lockscreen --get KEY | --set KEY VALUE | --set K1=V1 K2=V2
@@ -67,7 +72,7 @@ fn print_help() {
 }
 
 fn cmd_restart() -> i32 {
-    if paths::in_automation() || paths::in_test() {
+    if cfg!(test) || paths::in_automation() || paths::in_test() {
         eprintln!("{APP}: --restart refused inside an automation or test session");
         return cli::REFUSED;
     }
@@ -145,6 +150,91 @@ fn lock_now() -> i32 {
     }
     let test_mode = settings::lock_env_var("TEST_LOCK").as_deref() == Some("1");
     locker::run_locker(test_mode, 10.0)
+}
+
+/// Fail-closed switch-user flow: trigger lock, poll until a verified `locked-<pid>` marker
+/// exists in `marker_dir` (refusing `locking-<pid>` or timeout), and only then invoke `switch_fn`.
+pub(crate) fn switch_user_with<F, G>(
+    marker_dir: &std::path::Path,
+    uid: u32,
+    timeout: Duration,
+    trigger_lock: F,
+    switch_fn: G,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+    G: FnOnce() -> Result<(), String>,
+{
+    if !nfua_common_rs::lockwatch::dir_has_verified_locked_marker(marker_dir, uid) {
+        trigger_lock()?;
+        let deadline = Instant::now() + timeout;
+        while !nfua_common_rs::lockwatch::dir_has_verified_locked_marker(marker_dir, uid) {
+            if Instant::now() >= deadline {
+                return Err(
+                    "timed out waiting for verified lock marker; refusing unlocked VT switch".into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    switch_fn()
+}
+
+fn switch_user() -> i32 {
+    if settings::is_live_session() {
+        eprintln!("{APP}: --switch-user refused on live session (cannot verify lock)");
+        return 1;
+    }
+    // Without a display manager that serves switch-to-greeter there is nothing to switch to:
+    // refuse before locking anything.
+    // The same executable the lock UI would run, resolved the same way for probe and switch.
+    let dm_tool = ui_app::dm_tool_path();
+    if !dm_switch::switch_to_greeter_available(&dm_tool) {
+        eprintln!(
+            "{APP}: --switch-user: no display manager owns {} (switching is unavailable)",
+            dm_switch::DM_BUS_NAME
+        );
+        return 1;
+    }
+    let rdir = settings::runtime_dir();
+    let uid = paths::effective_uid();
+    let res = switch_user_with(
+        &rdir,
+        uid,
+        Duration::from_secs(5),
+        || {
+            if let Some(pid) = daemon::daemon_pid() {
+                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) } == 0 {
+                    return Ok(());
+                }
+            }
+            let sock = settings::daemon_socket_path();
+            if let AskResult::Reply(r) = ipc::ask(&sock, "LOCK", Duration::from_millis(500)) {
+                if r.starts_with("OK") {
+                    return Ok(());
+                }
+            }
+            let mut cmd = paths::self_command(APP);
+            cmd.arg("--run-locker")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            paths::spawn_reaped(&mut cmd)
+                .map(|_| ())
+                .map_err(|e| format!("failed to spawn locker: {e}"))
+        },
+        || match dm_switch::run_switch_to_greeter(&dm_tool, dm_switch::SWITCH_TIMEOUT) {
+            dm_switch::SwitchResult::Switched => Ok(()),
+            dm_switch::SwitchResult::Failed(why) => Err(why),
+        },
+    );
+    match res {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("{APP}: --switch-user: {msg}");
+            1
+        }
+    }
 }
 
 fn parse_demo_args(args: &[String]) -> Result<ui_app::DemoOpts, String> {
@@ -227,10 +317,12 @@ fn parse_demo_args(args: &[String]) -> Result<ui_app::DemoOpts, String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         print_help();
@@ -282,6 +374,7 @@ fn __nfua_orig_main() {
             2
         }
         "--lock" => lock_now(),
+        "--switch-user" => switch_user(),
         "--run-locker" => {
             let test_mode = settings::lock_env_var("TEST_LOCK").as_deref() == Some("1");
             locker::run_locker(test_mode, 10.0)
@@ -563,6 +656,18 @@ mod tests {
 
     #[test]
     fn test_fixed_clock_24h_12h_and_date() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        static LS_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lk = LS_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _restore = Restore(prev);
+
+        let _ = i18n::set_active_locale("en");
         let fc = FixedClock::parse("2026-11-16 10:24").expect("parse");
         assert_eq!(fc.format_time(true), ("10:24".to_string(), None));
         assert_eq!(fc.format_time(false), ("10:24".to_string(), Some("AM")));
@@ -571,6 +676,15 @@ mod tests {
         let pm = FixedClock::parse("2026-11-16 15:05").expect("parse");
         assert_eq!(pm.format_time(true), ("15:05".to_string(), None));
         assert_eq!(pm.format_time(false), ("3:05".to_string(), Some("PM")));
+
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(
+            fc.format_date(),
+            format!("{}, {} 16", i18n::tr("Monday"), i18n::tr("November"))
+        );
+        assert_ne!(fc.format_date(), "Monday, November 16");
+        assert_ne!(i18n::tr("High Contrast"), "High Contrast");
+        assert_ne!(i18n::tr(view::WRONG_TEXT), view::WRONG_TEXT);
     }
 
     #[test]
@@ -637,6 +751,14 @@ mod tests {
         assert!(view.rects.contains_key("power"));
         assert!(view.rects.contains_key("user:other"));
 
+        // No display manager that can switch: the "Other user" tile (and its hit box) is gone,
+        // while the current user's tile stays.
+        view.dm_switch_available = false;
+        view.render(&mut surf, &mut text, 1.0);
+        assert!(!view.rects.contains_key("user:other"));
+        assert!(view.rects.contains_key("user:me"));
+        view.dm_switch_available = true;
+
         let arr = view.rects["arrow"];
         assert_eq!(view.hit(arr.cx(), arr.cy()).as_deref(), Some("arrow"));
 
@@ -685,10 +807,10 @@ mod tests {
         }
 
         // Verify Lock -> SignIn -> Lock transitions and slide targets
-        view.to_signin();
+        view.enter_signin();
         assert_eq!(view.state, view::LockState::SignIn);
         assert!(view.is_animating());
-        view.to_lock();
+        view.enter_lock();
         assert_eq!(view.state, view::LockState::Lock);
         assert_eq!(view.dots, 0);
         assert!(!view.power_menu);
@@ -793,7 +915,7 @@ mod tests {
         assert!(!p.exists());
         fs::write(&p, format!("{}\n", settings::now_text())).unwrap();
         assert!(p.exists());
-        assert!(daemon::lock_marker_is_up_in(&dir, None) == false);
+        assert!(!daemon::lock_marker_is_up_in(&dir, None));
         let me = std::process::id();
         fs::write(dir.join(format!("locked-{me}")), "1").unwrap();
         assert!(daemon::lock_marker_is_up_in(&dir, Some(me)));
@@ -1175,5 +1297,131 @@ DPMS (Display Power Management Signaling):
                 assert!(lbl.is_ascii(), "{code}: {lbl} must be Latin");
             }
         }
+    }
+
+    #[test]
+    fn test_lock_theme_sync_modern_classic_cozy_warm_and_fallback_backdrop() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-ls-theme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_p = dir.join("theme.json");
+
+        // 1. Cozy Warm light preset with modern_colors overrides & app_ui_styles.lockscreen
+        fs::write(
+            &theme_p,
+            r##"{
+                "shell": "light",
+                "accent": "#c2410c",
+                "ui_style": "classic",
+                "app_ui_styles": {"lockscreen": "modern"},
+                "active_preset": "warm-cream",
+                "modern_colors": {
+                    "canvas": "#fff9ef",
+                    "card": "#ffffff",
+                    "card2": "#fbf5ea",
+                    "text": "#2c2218",
+                    "muted": "#6e5c4a"
+                }
+            }"##,
+        )
+        .unwrap();
+        let th = settings::LockTheme::from_theme_path(&theme_p, None, None, None);
+        assert!(th.is_light);
+        assert!(th.rounded, "app_ui_styles.lockscreen=modern should override global classic");
+        assert_eq!(th.canvas, (0xff, 0xf9, 0xef));
+        assert_eq!(th.card2, (0xfb, 0xf5, 0xea));
+        assert_eq!(th.active_preset.as_deref(), Some("warm-cream"));
+
+        // 2. Mismatched dark/light overrides should be rejected cleanly when polarity conflicts
+        let forced_dark = settings::LockTheme::from_theme_path(
+            &theme_p,
+            Some(nfua_common_rs::theme::UiStyle::Classic),
+            Some("#000000"),
+            Some(nfua_common_rs::theme::ThemeMode::Dark),
+        );
+        assert!(!forced_dark.is_light);
+        assert!(!forced_dark.rounded);
+        assert_ne!(forced_dark.canvas, (0xff, 0xf9, 0xef));
+        assert!(
+            nfua_common_rs::theme::contrast_ratio_rgb(forced_dark.accent, forced_dark.card) >= 3.5,
+            "extreme #000000 accent on dark lock card must be lifted for WCAG legibility"
+        );
+
+        // 3. Fallback static picture resolution inside isolated directory + solid light backdrop check
+        let bg_dir = dir.join("backgrounds");
+        fs::create_dir_all(&bg_dir).unwrap();
+        assert_eq!(settings::resolve_fallback_picture_in(std::slice::from_ref(&bg_dir)), None);
+        let fallback_img = bg_dir.join("nfua-crimson-chevron-4k.jpg");
+        fs::write(&fallback_img, b"fake-jpeg-marker").unwrap();
+        assert_eq!(
+            settings::resolve_fallback_picture_in(std::slice::from_ref(&bg_dir)).as_ref(),
+            Some(&fallback_img)
+        );
+
+        // 4. Light solid backdrop detection (Warm Cream vs Crimson/Blue)
+        let warm_img = graphics::solid_bgra((0xff, 0xf9, 0xef), 32, 32);
+        assert!(graphics::backdrop_is_light(&warm_img));
+        let blue_img = graphics::default_picture(64, 36);
+        assert!(!graphics::backdrop_is_light(&blue_img));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_switch_user_fails_closed_until_verified_locked_marker() {
+        let dir = env::temp_dir().join(format!("nfua-ls-switch-user-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let uid = paths::effective_uid();
+        let pid = std::process::id();
+
+        // 1. Pre-lock locking-<pid> alone MUST NOT allow switching; times out & fails closed.
+        fs::write(dir.join(format!("locking-{pid}")), "").unwrap();
+        let mut switched = false;
+        let err = switch_user_with(
+            &dir,
+            uid,
+            Duration::from_millis(80),
+            || Ok(()),
+            || {
+                switched = true;
+                Ok(())
+            },
+        );
+        assert!(err.is_err(), "must fail closed without verified locked-<pid>");
+        assert!(!switched, "must NEVER run dm-tool when not verified locked");
+
+        // 2. When trigger_lock produces verified locked-<pid>, switch_fn runs.
+        let dir_clone = dir.clone();
+        let ok = switch_user_with(
+            &dir,
+            uid,
+            Duration::from_millis(500),
+            move || {
+                fs::write(dir_clone.join(format!("locked-{pid}")), "").map_err(|e| e.to_string())
+            },
+            || {
+                switched = true;
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(switched);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_packaged_refuses_test_env_overrides() {
+        assert!(!settings::lock_env_var_allowed("NO_LOGIND", true));
+        assert!(!settings::lock_env_var_allowed("TEST_LOCK", true));
+        assert!(!settings::lock_env_var_allowed("LOCKER_CMD", true));
+        assert!(settings::lock_env_var_allowed("NO_LOGIND", false));
+        assert!(settings::lock_env_var_allowed("TEST_LOCK", false));
+
+        // Packaged build ignores NFUA_TEST_LIVE_SESSION=1 unless kernel cmdline has boot=casper.
+        assert!(!settings::is_live_session_with(true, Some("1"), "BOOT_IMAGE=/vmlinuz quiet"));
+        assert!(settings::is_live_session_with(true, Some("0"), "BOOT_IMAGE=/vmlinuz boot=casper"));
+        assert!(settings::is_live_session_with(false, Some("1"), "BOOT_IMAGE=/vmlinuz quiet"));
     }
 }

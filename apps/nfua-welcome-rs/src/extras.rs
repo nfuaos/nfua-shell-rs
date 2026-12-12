@@ -85,7 +85,7 @@ pub fn now() -> ExtrasState {
             bundles: Vec::new(),
             error: Some(format!(
                 "NFUA Store gave no list: {}",
-                &msg[..msg.len().min(200)]
+                safety::clip_str(&msg, 200)
             )),
         };
     }
@@ -161,7 +161,7 @@ pub fn plan(ids: &[String]) -> Result<Value, String> {
             format!("exit {}", r.code)
         };
         return Ok(json!({
-            "error": format!("NFUA Store gave no plan: {}", &msg[..msg.len().min(200)])
+            "error": format!("NFUA Store gave no plan: {}", safety::clip_str(&msg, 200))
         }));
     }
     match serde_json::from_str::<Value>(&r.stdout) {

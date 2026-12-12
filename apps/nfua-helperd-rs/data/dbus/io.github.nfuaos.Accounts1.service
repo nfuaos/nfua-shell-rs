@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Accounts1
+Exec=/usr/libexec/nfua/nfua-helperd --service accounts
+User=root
+SystemdService=nfua-helperd@accounts.service

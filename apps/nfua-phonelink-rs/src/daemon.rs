@@ -25,12 +25,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface;
@@ -57,8 +59,41 @@ const MAX_LINE_BYTES: usize = 512 * 1024;
 /// Upper bound for idle `poll()` / socket timeouts that only exist to notice `STOP`.
 const LINK_IDLE_POLL_MS: libc::c_int = 1000;
 const PAYLOAD_CHUNK: usize = 64 * 1024;
+const PAIR_REQUEST_TTL: Duration = Duration::from_secs(30);
+const PAIR_NOTIFY_PEER_COOLDOWN: Duration = Duration::from_secs(30);
+const PAIR_NOTIFY_GLOBAL_COOLDOWN: Duration = Duration::from_secs(3);
+const GREETING_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TCP_CONNS: usize = 32;
+const MAX_UNPAIRED_DEVICES: usize = 64;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE_TCP_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+struct TcpConnGuard;
+impl TcpConnGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_TCP_CONNS.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_TCP_CONNS {
+                return None;
+            }
+            match ACTIVE_TCP_CONNS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+impl Drop for TcpConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_TCP_CONNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 extern "C" fn on_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
@@ -66,23 +101,21 @@ extern "C" fn on_sig(_: libc::c_int) {
 
 fn install_signals() {
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            on_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            on_sig as *const () as usize as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGHUP,
-            on_sig as *const () as usize as libc::sighandler_t,
-        );
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sig as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 }
 
 fn lock_state<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(|e| {
+        eprintln!("nfua-phonelink: WARNING: recovered poisoned DaemonState mutex after thread panic");
+        e.into_inner()
+    })
 }
 
 fn now_millis() -> u64 {
@@ -204,9 +237,56 @@ fn identity_packet(
     make_packet(T_IDENTITY, Value::Object(body))
 }
 
-/// Enumerate active non-loopback IPv4 broadcast addresses via `getifaddrs` + `255.255.255.255`.
-fn broadcast_addresses() -> Vec<Ipv4Addr> {
-    let mut out = vec![Ipv4Addr::BROADCAST];
+const FIREWALL_STATE_PATH: &str = "/var/lib/nfua-firewall/state.json";
+
+/// Read the set of network interfaces marked `"private"` in NFUA Firewall state.
+/// Unknown interfaces and unreadable/missing state fail closed (treated as `"public"`).
+fn private_interfaces_from(path: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return HashSet::new();
+    };
+    v.get("networks")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(_, cat)| cat.as_str() == Some("private"))
+                .map(|(iface, _)| iface.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn private_interfaces() -> HashSet<String> {
+    if let Ok(override_path) = std::env::var("NFUA_FIREWALL_STATE") {
+        if !override_path.is_empty() {
+            return private_interfaces_from(Path::new(&override_path));
+        }
+    }
+    private_interfaces_from(Path::new(FIREWALL_STATE_PATH))
+}
+
+fn ip_in_subnet(peer: IpAddr, iface_ip: IpAddr, netmask: IpAddr) -> bool {
+    match (peer, iface_ip, netmask) {
+        (IpAddr::V4(p), IpAddr::V4(a), IpAddr::V4(m)) => {
+            (u32::from(p) & u32::from(m)) == (u32::from(a) & u32::from(m))
+        }
+        (IpAddr::V6(p), IpAddr::V6(a), IpAddr::V6(m)) => {
+            (u128::from(p) & u128::from(m)) == (u128::from(a) & u128::from(m))
+        }
+        _ => false,
+    }
+}
+
+/// Enumerate active non-loopback IPv4 directed broadcast addresses ONLY for interfaces
+/// whose NFUA Firewall category is `"private"` (never broadcast on Public Wi-Fi).
+fn broadcast_addresses_for(private_ifaces: &HashSet<String>) -> Vec<Ipv4Addr> {
+    if private_ifaces.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
@@ -217,7 +297,17 @@ fn broadcast_addresses() -> Vec<Ipv4Addr> {
                 let up = (flags & libc::IFF_UP) != 0;
                 let bcast = (flags & libc::IFF_BROADCAST) != 0;
                 let lo = (flags & libc::IFF_LOOPBACK) != 0;
-                if up && bcast && !lo && !ifa.ifa_ifu.is_null() {
+                let ifname = if !ifa.ifa_name.is_null() {
+                    std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
+                if up
+                    && bcast
+                    && !lo
+                    && private_ifaces.contains(ifname.as_ref())
+                    && !ifa.ifa_ifu.is_null()
+                {
                     let sa = &*ifa.ifa_ifu;
                     if sa.sa_family as i32 == libc::AF_INET {
                         let sin = &*(ifa.ifa_ifu as *const libc::sockaddr_in);
@@ -235,15 +325,106 @@ fn broadcast_addresses() -> Vec<Ipv4Addr> {
     out
 }
 
+fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    broadcast_addresses_for(&private_interfaces())
+}
+
+/// True only when `peer_addr` is permitted on a Private network interface (or loopback in tests).
+fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
+    let trimmed = peer_addr.trim().trim_start_matches('[').trim_end_matches(']');
+    let (host, zone) = match trimmed.split_once('%') {
+        Some((h, z)) => (h, Some(z)),
+        None => (trimmed, None),
+    };
+    let Ok(raw_ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    let peer_ip = match raw_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    if allow_lo && peer_ip.is_loopback() {
+        return true;
+    }
+    if !model::address_allowed(peer_addr, allow_lo) {
+        return false;
+    }
+    let private_ifaces = private_interfaces();
+    if private_ifaces.is_empty() {
+        return false;
+    }
+    if let Some(z) = zone {
+        return private_ifaces.contains(z);
+    }
+    let mut matched = false;
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let up = (flags & libc::IFF_UP) != 0;
+                let lo = (flags & libc::IFF_LOOPBACK) != 0;
+                let ifname = if !ifa.ifa_name.is_null() {
+                    std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
+                if up
+                    && !lo
+                    && private_ifaces.contains(ifname.as_ref())
+                    && !ifa.ifa_addr.is_null()
+                    && !ifa.ifa_netmask.is_null()
+                {
+                    let family = (*ifa.ifa_addr).sa_family as i32;
+                    let mask_family = (*ifa.ifa_netmask).sa_family as i32;
+                    if family == libc::AF_INET && mask_family == libc::AF_INET {
+                        let a = Ipv4Addr::from(u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
+                        let m = Ipv4Addr::from(u32::from_be((*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr));
+                        if ip_in_subnet(peer_ip, IpAddr::V4(a), IpAddr::V4(m)) {
+                            matched = true;
+                            break;
+                        }
+                    } else if family == libc::AF_INET6 && mask_family == libc::AF_INET6 {
+                        let a = std::net::Ipv6Addr::from((*(ifa.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
+                        let m = std::net::Ipv6Addr::from((*(ifa.ifa_netmask as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
+                        if ip_in_subnet(peer_ip, IpAddr::V6(a), IpAddr::V6(m)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+    matched
+}
+
+fn is_forbidden_filename_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn sanitize_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("file")
-        .trim_matches(|c: char| c == '.' || c.is_control() || c.is_whitespace());
-    let cleaned: String = base
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("file");
+    let stripped: String = base
         .chars()
-        .map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c })
+        .filter(|&c| !is_forbidden_filename_char(c))
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    let cleaned: String = stripped
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .chars()
         .take(180)
         .collect();
     if cleaned.is_empty() {
@@ -316,12 +497,23 @@ fn send_desktop_notification(app_name: &str, title: &str, body: &str, urgent: bo
     );
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingPair {
+    pub link_id: u64,
+    pub peer_der: Vec<u8>,
+    pub started_at: Instant,
+}
+
 pub struct DaemonState {
     pub store: IdentityStore,
     pub cert_bundle: Option<CertBundle>,
     pub settings: PhoneSettings,
     pub devices: HashMap<String, DeviceInfo>,
     pub links: HashMap<String, PeerLink>,
+    pub pending_pairs: HashMap<String, PendingPair>,
+    pub peer_pair_requests: HashMap<String, PendingPair>,
+    pub last_pair_notify_by_peer: HashMap<String, Instant>,
+    pub last_pair_notify_global: Option<Instant>,
     pub transfers: Vec<TransferInfo>,
     pub notifications: Vec<NotificationItem>,
     pub last_clipboard: String,
@@ -354,17 +546,36 @@ impl DaemonState {
             store.fingerprint = b.fingerprint.clone();
         }
         let settings = PhoneSettings::load_from(&dir.join("settings.json"));
-        let devices = store.paired_devices.clone();
+        // Fail closed: any persisted paired device whose pinned X.509 cert is missing on disk
+        // must be treated as unpaired and dropped from persisted paired storage.
+        let mut devices = HashMap::new();
+        let mut had_certless = false;
+        for (id, mut dev) in store.paired_devices.clone() {
+            if dev.paired && tls::load_pinned_cert(&store.folder, &id).is_none() {
+                dev.paired = false;
+                dev.state = "unpaired".into();
+                dev.key = None;
+                dev.paired_since = 0;
+                had_certless = true;
+            }
+            if dev.paired {
+                devices.insert(id, dev);
+            }
+        }
         let udp_port = env::var("NFUA_PHONELINK_UDP_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(UDP_DISCOVERY_PORT);
-        Self {
+        let mut st = Self {
             store,
             cert_bundle,
             settings,
             devices,
             links: HashMap::new(),
+            pending_pairs: HashMap::new(),
+            peer_pair_requests: HashMap::new(),
+            last_pair_notify_by_peer: HashMap::new(),
+            last_pair_notify_global: None,
             transfers: Vec::new(),
             notifications: Vec::new(),
             last_clipboard: String::new(),
@@ -377,17 +588,98 @@ impl DaemonState {
             dbus_ready: false,
             next_seq: 1,
             replies_sent: Vec::new(),
+        };
+        if had_certless {
+            st.persist_paired();
         }
+        st
     }
 
     fn persist_paired(&mut self) {
+        let in_test = cfg!(test) || model::in_test_harness();
         self.store.paired_devices = self
             .devices
             .iter()
-            .filter(|(_, d)| d.paired)
+            .filter(|(id, d)| {
+                d.paired && (in_test || tls::load_pinned_cert(&self.store.folder, id).is_some())
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let _ = self.store.save_devices();
+    }
+
+    pub fn expire_pending_pairs(&mut self) {
+        let now = Instant::now();
+        let expired_out: Vec<String> = self
+            .pending_pairs
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.started_at) >= PAIR_REQUEST_TTL)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_out {
+            self.pending_pairs.remove(&id);
+            if let Some(dev) = self.devices.get_mut(&id) {
+                if !dev.paired && dev.state == "requested" {
+                    dev.state = "unpaired".into();
+                    dev.key = None;
+                }
+            }
+        }
+        let expired_in: Vec<String> = self
+            .peer_pair_requests
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.started_at) >= PAIR_REQUEST_TTL)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_in {
+            self.peer_pair_requests.remove(&id);
+            if let Some(dev) = self.devices.get_mut(&id) {
+                if !dev.paired && dev.state == "requested-by-peer" {
+                    dev.state = "unpaired".into();
+                    dev.key = None;
+                }
+            }
+        }
+    }
+
+    pub fn should_notify_pair(&mut self, peer_id: &str, now: Instant) -> bool {
+        if let Some(prev_global) = self.last_pair_notify_global {
+            if now.duration_since(prev_global) < PAIR_NOTIFY_GLOBAL_COOLDOWN {
+                return false;
+            }
+        }
+        if let Some(&prev_peer) = self.last_pair_notify_by_peer.get(peer_id) {
+            if now.duration_since(prev_peer) < PAIR_NOTIFY_PEER_COOLDOWN {
+                return false;
+            }
+        }
+        if self.last_pair_notify_by_peer.len() >= 128 {
+            self.last_pair_notify_by_peer
+                .retain(|_, ts| now.duration_since(*ts) < PAIR_NOTIFY_PEER_COOLDOWN);
+        }
+        self.last_pair_notify_by_peer
+            .insert(peer_id.to_string(), now);
+        self.last_pair_notify_global = Some(now);
+        true
+    }
+
+    fn prune_unpaired_devices_in_memory(&mut self) {
+        let unpaired_count = self.devices.values().filter(|d| !d.paired).count();
+        if unpaired_count <= MAX_UNPAIRED_DEVICES {
+            return;
+        }
+        let evict_ids: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|(id, d)| {
+                !d.paired && !d.reachable && !self.links.contains_key(*id) && d.state == "unpaired"
+            })
+            .take(unpaired_count - MAX_UNPAIRED_DEVICES)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in evict_ids {
+            self.devices.remove(&id);
+        }
     }
 
     fn compute_verification_key(&self, peer_id: &str, timestamp: u64) -> String {
@@ -407,7 +699,8 @@ impl DaemonState {
         )
     }
 
-    pub fn devices_json_list(&self) -> Vec<Value> {
+    pub fn devices_json_list(&mut self) -> Vec<Value> {
+        self.expire_pending_pairs();
         let mut devs: Vec<&DeviceInfo> = self.devices.values().collect();
         devs.sort_by(|a, b| {
             (!a.paired)
@@ -418,7 +711,8 @@ impl DaemonState {
         devs.into_iter().map(DeviceInfo::to_json).collect()
     }
 
-    pub fn status_map(&self) -> Map<String, Value> {
+    pub fn status_map(&mut self) -> Map<String, Value> {
+        self.expire_pending_pairs();
         let paired_count = self.devices.values().filter(|d| d.paired).count();
         let mut m = Map::new();
         m.insert("app".into(), Value::String(COMMAND.into()));
@@ -468,7 +762,7 @@ impl DaemonState {
         m
     }
 
-    pub fn status_json(&self) -> String {
+    pub fn status_json(&mut self) -> String {
         Value::Object(self.status_map()).to_string()
     }
 
@@ -515,22 +809,40 @@ impl DaemonState {
         if let Some(link) = self.links.get(id) {
             let _ = tls::save_pinned_cert(&self.store.folder, id, &link.peer_der);
         }
+        self.pending_pairs.remove(id);
+        self.peer_pair_requests.remove(id);
         self.persist_paired();
     }
 
     pub fn request_pair(&mut self, id: &str) -> Result<String, String> {
+        self.expire_pending_pairs();
         let Some(dev) = self.devices.get(id) else {
             return Err(format!("no such device: {id}"));
         };
         if !dev.reachable {
             return Err("device is not reachable".into());
         }
+        let Some(link) = self.links.get(id).cloned() else {
+            return Err("no live TLS connection to device".into());
+        };
+        if link.peer_der.is_empty() {
+            return Err("device has no verified TLS certificate".into());
+        }
         let ts = model::now_secs();
         let key = self.compute_verification_key(id, ts);
-        if let Some(link) = self.links.get(id) {
-            let pkt = make_packet(T_PAIR, json!({ "pair": true, "timestamp": ts }));
-            let _ = link.send_packet(&pkt);
+        let pkt = make_packet(T_PAIR, json!({ "pair": true, "timestamp": ts }));
+        if !link.send_packet(&pkt) {
+            return Err("failed to send pair request over live link".into());
         }
+        self.pending_pairs.insert(
+            id.to_string(),
+            PendingPair {
+                link_id: link.link_id,
+                peer_der: link.peer_der,
+                started_at: Instant::now(),
+            },
+        );
+        self.peer_pair_requests.remove(id);
         if let Some(dev) = self.devices.get_mut(id) {
             dev.state = "requested".into();
             dev.paired = false;
@@ -540,21 +852,52 @@ impl DaemonState {
     }
 
     pub fn accept_pair(&mut self, id: &str) -> Result<(), String> {
-        let now = model::now_secs();
-        let Some(dev) = self.devices.get_mut(id) else {
-            return Err(format!("no such device: {id}"));
+        self.expire_pending_pairs();
+        let Some(link) = self.links.get(id).cloned() else {
+            return Err("no live TLS connection to device".into());
         };
-        dev.paired = true;
-        dev.state = "paired".into();
-        dev.key = None;
-        if dev.paired_since == 0 {
-            dev.paired_since = now;
+        if link.peer_der.is_empty() {
+            return Err("device has no verified TLS certificate".into());
         }
-        if let Some(link) = self.links.get(id) {
-            let _ = tls::save_pinned_cert(&self.store.folder, id, &link.peer_der);
-            let pkt = make_packet(T_PAIR, json!({ "pair": true }));
-            let _ = link.send_packet(&pkt);
+        let cur_state = self
+            .devices
+            .get(id)
+            .map(|d| d.state.clone())
+            .ok_or_else(|| format!("no such device: {id}"))?;
+        if cur_state == "requested-by-peer" {
+            let Some(pending) = self.peer_pair_requests.get(id) else {
+                return Err("pairing request expired or missing".into());
+            };
+            if pending.link_id != link.link_id
+                || pending.peer_der != link.peer_der
+                || pending.started_at.elapsed() >= PAIR_REQUEST_TTL
+            {
+                self.peer_pair_requests.remove(id);
+                if let Some(dev) = self.devices.get_mut(id) {
+                    dev.state = "unpaired".into();
+                    dev.key = None;
+                    dev.paired = false;
+                }
+                return Err("pairing connection changed or request expired".into());
+            }
         }
+        tls::save_pinned_cert(&self.store.folder, id, &link.peer_der)?;
+        let pkt = make_packet(T_PAIR, json!({ "pair": true }));
+        if !link.send_packet(&pkt) {
+            tls::remove_pinned_cert(&self.store.folder, id);
+            return Err("failed to send pair acceptance over live link".into());
+        }
+        let now = model::now_secs();
+        if let Some(dev) = self.devices.get_mut(id) {
+            dev.paired = true;
+            dev.state = "paired".into();
+            dev.key = None;
+            if dev.paired_since == 0 {
+                dev.paired_since = now;
+            }
+        }
+        self.pending_pairs.remove(id);
+        self.peer_pair_requests.remove(id);
         self.persist_paired();
         Ok(())
     }
@@ -566,6 +909,8 @@ impl DaemonState {
         dev.paired = false;
         dev.state = "unpaired".into();
         dev.key = None;
+        self.pending_pairs.remove(id);
+        self.peer_pair_requests.remove(id);
         tls::remove_pinned_cert(&self.store.folder, id);
         if let Some(link) = self.links.get(id) {
             let pkt = make_packet(T_PAIR, json!({ "pair": false }));
@@ -583,6 +928,8 @@ impl DaemonState {
         dev.state = "unpaired".into();
         dev.key = None;
         dev.battery = None;
+        self.pending_pairs.remove(id);
+        self.peer_pair_requests.remove(id);
         self.transfers.retain(|t| t.device_id != id);
         self.notifications.retain(|n| n.device_id != id);
         tls::remove_pinned_cert(&self.store.folder, id);
@@ -968,8 +1315,7 @@ fn run_payload_upload(
     lock_state(&state).update_transfer(&tag, sent.max(1), Some(true), Some(String::new()));
 }
 
-fn run_payload_download(
-    state: Arc<Mutex<DaemonState>>,
+struct DownloadJob {
     peer_addr: String,
     port: u16,
     filename: String,
@@ -978,7 +1324,19 @@ fn run_payload_download(
     bundle: CertBundle,
     dest_dir: PathBuf,
     tag: String,
-) {
+}
+
+fn run_payload_download(state: Arc<Mutex<DaemonState>>, job: DownloadJob) {
+    let DownloadJob {
+        peer_addr,
+        port,
+        filename,
+        size,
+        pinned_der,
+        bundle,
+        dest_dir,
+        tag,
+    } = job;
     let stream = match TcpStream::connect_timeout(
         &match peer_socket_addr(&peer_addr, port) {
             Some(sa) => sa,
@@ -1073,10 +1431,15 @@ fn run_payload_download(
         return;
     }
     lock_state(&state).update_transfer(&tag, got.max(1), Some(true), Some(String::new()));
+    let save_body = if i18n::current_locale() == "en" {
+        format!("Saved to {}", final_path.display())
+    } else {
+        format!("{}: {}", i18n::tr("Saved"), final_path.display())
+    };
     send_desktop_notification(
-        DISPLAY_NAME,
-        "File received",
-        &format!("Saved to {}", final_path.display()),
+        i18n::tr(DISPLAY_NAME),
+        i18n::tr("File received"),
+        &save_body,
         false,
     );
 }
@@ -1108,7 +1471,11 @@ fn send_udp_identity(
             sent += 1;
         }
     }
+    let allow_lo = cfg!(test) || model::in_test_harness();
     for t in extra_targets {
+        if !peer_on_private_network(t, allow_lo) {
+            continue;
+        }
         if let Ok(ip) = t.parse::<IpAddr>() {
             if sock.send_to(&bytes, SocketAddr::new(ip, udp_port)).is_ok() {
                 sent += 1;
@@ -1163,7 +1530,7 @@ fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, a
                 continue;
             }
             let addr_str = src.ip().to_string();
-            if !model::address_allowed(&addr_str, allow_lo) {
+            if !peer_on_private_network(&addr_str, allow_lo) {
                 continue;
             }
             let Ok(text) = std::str::from_utf8(&buf[..n]) else {
@@ -1218,9 +1585,41 @@ fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, a
 // ---------------------------------------------------------------------------
 
 fn read_plain_line(stream: &mut TcpStream, limit: usize) -> Result<String, String> {
+    read_plain_line_with_deadline(stream, limit, GREETING_READ_TIMEOUT)
+}
+
+fn read_plain_line_with_deadline(
+    stream: &mut TcpStream,
+    limit: usize,
+    total_timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(512);
     let mut b = [0u8; 1];
     while buf.len() <= limit {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timeout reading greeting line".into());
+        };
+        if rem.is_zero() {
+            return Err("timeout reading greeting line".into());
+        }
+        let mut pfd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = rem.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err("poll error".into());
+        }
+        if rc == 0 {
+            return Err("timeout reading greeting line".into());
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut b) {
             Ok(0) => return Err("closed before newline".into()),
             Ok(_) => {
@@ -1229,6 +1628,7 @@ fn read_plain_line(stream: &mut TcpStream, limit: usize) -> Result<String, Strin
                 }
                 buf.push(b[0]);
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("read error: {e}")),
         }
     }
@@ -1236,6 +1636,19 @@ fn read_plain_line(stream: &mut TcpStream, limit: usize) -> Result<String, Strin
 }
 
 fn read_tls_line(tls: &mut TlsStream, leftover: &mut Vec<u8>, limit: usize) -> Result<String, String> {
+    let _ = tls.set_nonblocking(true);
+    let res = read_tls_line_with_deadline(tls, leftover, limit, GREETING_READ_TIMEOUT);
+    let _ = tls.set_nonblocking(false);
+    res
+}
+
+fn read_tls_line_with_deadline(
+    tls: &mut TlsStream,
+    leftover: &mut Vec<u8>,
+    limit: usize,
+    total_timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + total_timeout;
     let mut tmp = [0u8; 4096];
     loop {
         if let Some(pos) = leftover.iter().position(|&b| b == b'\n') {
@@ -1246,6 +1659,12 @@ fn read_tls_line(tls: &mut TlsStream, leftover: &mut Vec<u8>, limit: usize) -> R
         if leftover.len() > limit {
             return Err("TLS identity line too long".into());
         }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timeout reading TLS identity".into());
+        };
+        if rem.is_zero() {
+            return Err("timeout reading TLS identity".into());
+        }
         match tls.read(&mut tmp) {
             Ok(0) => return Err("closed before TLS identity".into()),
             Ok(n) => leftover.extend_from_slice(&tmp[..n]),
@@ -1255,9 +1674,13 @@ fn read_tls_line(tls: &mut TlsStream, leftover: &mut Vec<u8>, limit: usize) -> R
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
-                if rc <= 0 {
+                let ms = rem.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+                if rc == 0 {
                     return Err("timeout reading TLS identity".into());
+                }
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return Err("TLS poll error".into());
                 }
             }
             Err(e) => return Err(format!("TLS read error: {e}")),
@@ -1275,6 +1698,10 @@ pub fn connect_to_peer(
     expected_id: Option<&str>,
     peer_proto: i64,
 ) -> Result<(), String> {
+    let allow_lo = cfg!(test) || model::in_test_harness();
+    if !peer_on_private_network(addr, allow_lo) {
+        return Err(format!("peer {addr} is not on a Private network"));
+    }
     let (bundle, my_ident_plain, my_ident_tls, my_id) = {
         let g = lock_state(&state);
         let Some(b) = g.cert_bundle.clone() else {
@@ -1322,7 +1749,11 @@ pub fn connect_to_peer(
 /// `protocolVersion >= 7` (and not a single-shot mock test packet), upgrades as **TLS Client**!
 /// Otherwise handles single-shot JSON test packets cleanly.
 pub fn handle_inbound_tcp(state: Arc<Mutex<DaemonState>>, mut stream: TcpStream, peer_addr: String) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let allow_lo = cfg!(test) || model::in_test_harness();
+    if !peer_on_private_network(&peer_addr, allow_lo) {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(GREETING_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_nodelay(true);
 
@@ -1460,20 +1891,32 @@ fn finish_tls_link(
         }
     }
 
-    // Verify peer certificate Common Name matches deviceId
+    // Verify peer certificate is present and Common Name matches deviceId
     if tls.peer_common_name() != Some(peer_id.as_str()) {
         return Err("peer certificate CN does not match deviceId".into());
     }
     let peer_der = tls.peer_cert_der().to_vec();
     let peer_spki = tls.peer_spki_der().to_vec();
+    if peer_der.is_empty() {
+        return Err("peer certificate DER is empty".into());
+    }
 
-    // If paired, verify pinned X.509 DER certificate matches!
+    // If paired, verify pinned X.509 DER certificate matches; fail closed if cert is missing!
     {
-        let g = lock_state(&state);
+        let mut g = lock_state(&state);
+        g.expire_pending_pairs();
+        let dev_paired = g.devices.get(&peer_id).map(|d| d.paired).unwrap_or(false);
         if let Some(pinned) = tls::load_pinned_cert(&g.store.folder, &peer_id) {
             if pinned != peer_der {
                 return Err("peer certificate does not match pinned paired certificate".into());
             }
+        } else if dev_paired {
+            if let Some(dev) = g.devices.get_mut(&peer_id) {
+                dev.paired = false;
+                dev.state = "unpaired".into();
+                dev.key = None;
+            }
+            g.persist_paired();
         }
     }
 
@@ -1506,13 +1949,22 @@ fn finish_tls_link(
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let link_id = {
         let mut g = lock_state(&state);
+        g.expire_pending_pairs();
+        // NEVER let a new TCP connection silently replace an existing live (pending/paired) link.
+        if g.links.contains_key(&peer_id) {
+            return Err("active link already exists for peer".into());
+        }
         let lid = g.next_seq;
         g.next_seq += 1;
-        let is_paired = g
-            .devices
-            .get(&peer_id)
-            .map(|d| d.paired)
-            .unwrap_or(false);
+        let has_pinned_cert = tls::load_pinned_cert(&g.store.folder, &peer_id).is_some();
+        let is_paired = has_pinned_cert
+            && g.devices
+                .get(&peer_id)
+                .map(|d| d.paired)
+                .unwrap_or(false);
+        if !is_paired {
+            g.prune_unpaired_devices_in_memory();
+        }
         let entry = g.devices.entry(peer_id.clone()).or_insert_with(|| DeviceInfo {
             id: peer_id.clone(),
             name: peer_name.clone(),
@@ -1527,6 +1979,11 @@ fn finish_tls_link(
             protocol: peer_proto,
             paired_since: 0,
         });
+        if entry.paired && !has_pinned_cert {
+            entry.paired = false;
+            entry.state = "unpaired".into();
+            entry.key = None;
+        }
         entry.name = peer_name;
         entry.device_type = model::normalize_device_type(peer_type);
         entry.reachable = true;
@@ -1553,7 +2010,7 @@ fn finish_tls_link(
     let mut read_buf = [0u8; 16 * 1024];
 
     // Process any packets already buffered after the TLS identity line
-    drain_framed_lines(&state, &peer_id, &peer_addr, &peer_der, &mut leftover);
+    drain_framed_lines(&state, &peer_id, link_id, &peer_addr, &peer_der, &mut leftover);
 
     while !STOP.load(Ordering::Relaxed) {
         // Flush any pending outbound packets
@@ -1570,7 +2027,7 @@ fn finish_tls_link(
                 Ok(0) => break,
                 Ok(n) => {
                     leftover.extend_from_slice(&read_buf[..n]);
-                    drain_framed_lines(&state, &peer_id, &peer_addr, &peer_der, &mut leftover);
+                    drain_framed_lines(&state, &peer_id, link_id, &peer_addr, &peer_der, &mut leftover);
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -1624,7 +2081,7 @@ fn finish_tls_link(
                             cleanup_link(&state, &peer_id, link_id);
                             return Ok(());
                         }
-                        drain_framed_lines(&state, &peer_id, &peer_addr, &peer_der, &mut leftover);
+                        drain_framed_lines(&state, &peer_id, link_id, &peer_addr, &peer_der, &mut leftover);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
@@ -1649,6 +2106,24 @@ fn cleanup_link(state: &Arc<Mutex<DaemonState>>, peer_id: &str, link_id: u64) {
         .unwrap_or(false);
     if is_same {
         g.links.remove(peer_id);
+        if g.pending_pairs.get(peer_id).is_some_and(|p| p.link_id == link_id) {
+            g.pending_pairs.remove(peer_id);
+            if let Some(dev) = g.devices.get_mut(peer_id) {
+                if !dev.paired && dev.state == "requested" {
+                    dev.state = "unpaired".into();
+                    dev.key = None;
+                }
+            }
+        }
+        if g.peer_pair_requests.get(peer_id).is_some_and(|p| p.link_id == link_id) {
+            g.peer_pair_requests.remove(peer_id);
+            if let Some(dev) = g.devices.get_mut(peer_id) {
+                if !dev.paired && dev.state == "requested-by-peer" {
+                    dev.state = "unpaired".into();
+                    dev.key = None;
+                }
+            }
+        }
         if let Some(dev) = g.devices.get_mut(peer_id) {
             dev.reachable = false;
         }
@@ -1658,6 +2133,7 @@ fn cleanup_link(state: &Arc<Mutex<DaemonState>>, peer_id: &str, link_id: u64) {
 fn drain_framed_lines(
     state: &Arc<Mutex<DaemonState>>,
     peer_id: &str,
+    link_id: u64,
     peer_addr: &str,
     peer_der: &[u8],
     buf: &mut Vec<u8>,
@@ -1667,7 +2143,7 @@ fn drain_framed_lines(
         if let Ok(line) = std::str::from_utf8(&raw[..raw.len() - 1]) {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                handle_live_packet(state, peer_id, peer_addr, peer_der, trimmed);
+                handle_live_packet(state, peer_id, link_id, peer_addr, peer_der, trimmed);
             }
         }
     }
@@ -1677,6 +2153,7 @@ fn drain_framed_lines(
 fn handle_live_packet(
     state: &Arc<Mutex<DaemonState>>,
     peer_id: &str,
+    link_id: u64,
     peer_addr: &str,
     peer_der: &[u8],
     raw: &str,
@@ -1687,12 +2164,31 @@ fn handle_live_packet(
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
     let body = v.get("body").and_then(Value::as_object);
 
-    // Unpaired devices may ONLY send `kdeconnect.pair`!
-    let is_paired = lock_state(state)
-        .devices
-        .get(peer_id)
-        .map(|d| d.paired)
-        .unwrap_or(false);
+    // Ensure packets only dispatch for the active, exact link/cert, and fail closed if a paired
+    // device lacks a pinned certificate.
+    let is_paired = {
+        let mut g = lock_state(state);
+        g.expire_pending_pairs();
+        let active_match = g
+            .links
+            .get(peer_id)
+            .is_some_and(|l| l.link_id == link_id && l.peer_der == peer_der);
+        if !active_match {
+            return;
+        }
+        let marked_paired = g.devices.get(peer_id).map(|d| d.paired).unwrap_or(false);
+        if marked_paired && tls::load_pinned_cert(&g.store.folder, peer_id).is_none() {
+            if let Some(dev) = g.devices.get_mut(peer_id) {
+                dev.paired = false;
+                dev.state = "unpaired".into();
+                dev.key = None;
+            }
+            g.persist_paired();
+            false
+        } else {
+            marked_paired
+        }
+    };
     if !is_paired && kind != T_PAIR {
         return;
     }
@@ -1708,6 +2204,7 @@ fn handle_live_packet(
                 .and_then(Value::as_u64)
                 .unwrap_or_else(model::now_secs);
             let mut g = lock_state(state);
+            g.expire_pending_pairs();
             if !want_pair {
                 let _ = g.unpair(peer_id);
                 return;
@@ -1716,28 +2213,69 @@ fn handle_live_packet(
             let was_requested = g
                 .devices
                 .get(peer_id)
-                .map(|d| d.state == "requested")
-                .unwrap_or(false);
+                .is_some_and(|d| d.state == "requested");
             if was_requested {
+                let matches_pending = g.pending_pairs.get(peer_id).is_some_and(|p| {
+                    p.link_id == link_id
+                        && p.peer_der == peer_der
+                        && p.started_at.elapsed() < PAIR_REQUEST_TTL
+                });
+                if !matches_pending {
+                    g.pending_pairs.remove(peer_id);
+                    if let Some(dev) = g.devices.get_mut(peer_id) {
+                        dev.paired = false;
+                        dev.state = "unpaired".into();
+                        dev.key = None;
+                    }
+                    return;
+                }
+                if tls::save_pinned_cert(&g.store.folder, peer_id, peer_der).is_err() {
+                    return;
+                }
+                g.pending_pairs.remove(peer_id);
                 if let Some(dev) = g.devices.get_mut(peer_id) {
                     dev.paired = true;
                     dev.state = "paired".into();
                     dev.key = None;
                     dev.paired_since = model::now_secs();
                 }
-                let _ = tls::save_pinned_cert(&g.store.folder, peer_id, peer_der);
                 g.persist_paired();
-            } else if let Some(dev) = g.devices.get_mut(peer_id) {
-                dev.state = "requested-by-peer".into();
-                dev.key = Some(key);
-                let name = dev.name.clone();
-                drop(g);
-                send_desktop_notification(
-                    DISPLAY_NAME,
-                    "Pairing request",
-                    &format!("{name} wants to pair with this PC"),
-                    false,
+            } else {
+                let already_paired = g.devices.get(peer_id).is_some_and(|d| d.paired);
+                if already_paired {
+                    return;
+                }
+                let dev_name = {
+                    let Some(dev) = g.devices.get_mut(peer_id) else {
+                        return;
+                    };
+                    dev.state = "requested-by-peer".into();
+                    dev.key = Some(key);
+                    dev.name.clone()
+                };
+                g.peer_pair_requests.insert(
+                    peer_id.to_string(),
+                    PendingPair {
+                        link_id,
+                        peer_der: peer_der.to_vec(),
+                        started_at: Instant::now(),
+                    },
                 );
+                let notify_ok = g.should_notify_pair(peer_id, Instant::now());
+                drop(g);
+                if notify_ok {
+                    let pair_body = if i18n::current_locale() == "en" {
+                        format!("{dev_name} wants to pair with this PC")
+                    } else {
+                        format!("{dev_name}: {}", i18n::tr("Wants to pair"))
+                    };
+                    send_desktop_notification(
+                        i18n::tr(DISPLAY_NAME),
+                        i18n::tr("Pairing request"),
+                        &pair_body,
+                        false,
+                    );
+                }
             }
         }
         T_BATTERY => {
@@ -1768,12 +2306,15 @@ fn handle_live_packet(
             };
             drop(g);
             if let Some(name) = dev_name {
-                send_desktop_notification(
-                    DISPLAY_NAME,
-                    &format!("{name}: low battery"),
-                    &format!("{charge}% remaining"),
-                    false,
-                );
+                let (bat_title, bat_body) = if i18n::current_locale() == "en" {
+                    (format!("{name}: low battery"), format!("{charge}% remaining"))
+                } else {
+                    (
+                        format!("{name}: {}", i18n::tr("Battery")),
+                        format!("{charge}%"),
+                    )
+                };
+                send_desktop_notification(i18n::tr(DISPLAY_NAME), &bat_title, &bat_body, false);
             }
         }
         T_CLIPBOARD | T_CLIPBOARD_CONNECT => {
@@ -1854,7 +2395,7 @@ fn handle_live_packet(
                 )
             };
             if notify_enabled {
-                send_desktop_notification(DISPLAY_NAME, &disp_title, &disp_text, false);
+                send_desktop_notification(i18n::tr(DISPLAY_NAME), &disp_title, &disp_text, false);
             }
         }
         T_FINDMYPHONE => {
@@ -1864,9 +2405,9 @@ fn handle_live_packet(
             drop(g);
             if now_ring {
                 send_desktop_notification(
-                    DISPLAY_NAME,
-                    "Find my PC",
-                    "Your phone is ringing this PC",
+                    i18n::tr(DISPLAY_NAME),
+                    i18n::tr("Find my PC"),
+                    i18n::tr("Your phone is ringing this PC"),
                     true,
                 );
             }
@@ -1877,7 +2418,13 @@ fn handle_live_packet(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Ping!");
-            send_desktop_notification(DISPLAY_NAME, "Ping from phone", msg, false);
+            let disp_msg = i18n::tr_dyn(msg);
+            send_desktop_notification(
+                i18n::tr(DISPLAY_NAME),
+                i18n::tr("Ping from phone"),
+                &disp_msg,
+                false,
+            );
         }
         T_SHARE => {
             // File payload transfer?
@@ -1924,7 +2471,17 @@ fn handle_live_packet(
                         let der_c = peer_der.to_vec();
                         std::thread::spawn(move || {
                             run_payload_download(
-                                st_c, addr_c, port, filename, size, der_c, bundle, dest_dir, tag,
+                                st_c,
+                                DownloadJob {
+                                    peer_addr: addr_c,
+                                    port,
+                                    filename,
+                                    size,
+                                    pinned_der: der_c,
+                                    bundle,
+                                    dest_dir,
+                                    tag,
+                                },
                             );
                         });
                     }
@@ -1940,7 +2497,12 @@ fn handle_live_packet(
                 g.last_clipboard = txt.chars().take(MAX_CLIPBOARD_CHARS).collect();
                 g.clipboard_synced += 1;
                 drop(g);
-                send_desktop_notification(DISPLAY_NAME, "Shared from phone", txt, false);
+                send_desktop_notification(
+                    i18n::tr(DISPLAY_NAME),
+                    i18n::tr("Shared from phone"),
+                    txt,
+                    false,
+                );
             }
         }
         _ => {}
@@ -2077,6 +2639,8 @@ pub fn handle_tcp_packet(state: &Arc<Mutex<DaemonState>>, raw: &str) -> String {
                 entry.state = "paired".into();
                 entry.key = None;
                 entry.paired_since = model::now_secs();
+                g.pending_pairs.remove(id);
+                g.peer_pair_requests.remove(id);
                 g.persist_paired();
                 return json!({"ok": true, "paired": true, "id": id}).to_string();
             }
@@ -2365,7 +2929,8 @@ impl LegacyPhoneLinkDbus {
     }
 
     fn pair_device(&self, id: String, name: String) -> bool {
-        if id.trim().is_empty() {
+        let clean_id = id.trim();
+        if clean_id.is_empty() {
             return false;
         }
         let clean_name = if name.trim().is_empty() {
@@ -2373,7 +2938,14 @@ impl LegacyPhoneLinkDbus {
         } else {
             name.trim()
         };
-        lock_state(&self.state).pair_device_immediate(id.trim(), clean_name, "phone", None);
+        let mut g = lock_state(&self.state);
+        let Some(link) = g.links.get(clean_id).cloned() else {
+            return false;
+        };
+        if link.peer_der.is_empty() {
+            return false;
+        }
+        g.pair_device_immediate(clean_id, clean_name, "phone", None);
         true
     }
 
@@ -2586,6 +3158,7 @@ fn bind_kdeconnect_tcp_listener(bind_ip: [u8; 4], preferred_port: Option<u16>) -
 
 pub fn run_daemon() -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     install_signals();
 
     let sock = model::daemon_socket_path();
@@ -2672,17 +3245,32 @@ pub fn run_daemon() -> i32 {
 
     let sfd = server.listener_fd();
     let tfd = listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let lfd = locale_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
 
     while !STOP.load(Ordering::SeqCst) {
+        if let Some(ref mut lw) = locale_watcher {
+            if !lw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+            }
+        }
         if let Some(ref l) = listener {
             while let Ok((stream, peer_sa)) = l.accept() {
-                let st_c = Arc::clone(&state);
                 let peer_ip = peer_sa.ip().to_string();
+                if !peer_on_private_network(&peer_ip, in_test) {
+                    continue;
+                }
+                let Some(guard) = TcpConnGuard::try_acquire() else {
+                    continue;
+                };
+                let st_c = Arc::clone(&state);
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     handle_inbound_tcp(st_c, stream, peer_ip);
                 });
             }
         }
+        lock_state(&state).expire_pending_pairs();
 
         let mut quit_now = false;
         let _ = server.poll_once(|line, _peer| handle_ipc_command(line, &state, &keys, &mut quit_now));
@@ -2703,8 +3291,19 @@ pub fn run_daemon() -> i32 {
                 events: if tfd >= 0 { libc::POLLIN } else { 0 },
                 revents: 0,
             },
+            libc::pollfd {
+                fd: lfd,
+                events: if lfd >= 0 { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
         ];
-        let nfds = if tfd >= 0 { 2 } else { 1 };
+        let nfds = if lfd >= 0 {
+            3
+        } else if tfd >= 0 {
+            2
+        } else {
+            1
+        };
         unsafe {
             // IPC + TCP accepts are fd-driven; the timeout only bounds the STOP check when a
             // signal lands on another thread (idle-CPU: 1 wakeup / s instead of 4).
@@ -2836,6 +3435,27 @@ mod tests {
         );
         assert!(r_disc.contains("\"ok\":true"));
 
+        // Refuses without a live connection!
+        assert!(lock_state(&st).request_pair("phone-001").is_err());
+        assert!(lock_state(&st).accept_pair("phone-001").is_err());
+
+        // Attach a live link to complete the pairing handshake test
+        let (tx, _rx) = mpsc::channel();
+        {
+            let wake = Arc::new(WakePipe::new().unwrap());
+            let mut g = lock_state(&st);
+            g.links.insert(
+                "phone-001".into(),
+                PeerLink {
+                    tx,
+                    wake,
+                    peer_der: vec![0x30, 0x82, 0x01, 0x00],
+                    peer_spki: vec![0x30, 0x59],
+                    address: "127.0.0.1".into(),
+                    link_id: 99,
+                },
+            );
+        }
         let key = lock_state(&st).request_pair("phone-001").expect("req pair");
         assert_eq!(key.len(), 8);
         assert_eq!(lock_state(&st).devices["phone-001"].state, "requested");
@@ -2995,10 +3615,250 @@ mod tests {
         assert!(dest_file.exists(), "downloaded file should exist in Downloads");
         assert_eq!(fs::read(&dest_file).unwrap(), payload_bytes);
 
+        // Duplicate connection while paired/live must be refused without replacing existing link!
+        {
+            let attacker_dir = base.join("attacker");
+            let attacker_bundle = tls::ensure_identity_cert(&attacker_dir, &phone_id).unwrap();
+            let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port2 = listener2.local_addr().unwrap().port();
+            let pc_srv2 = Arc::clone(&pc_state);
+            let old_link_id = lock_state(&pc_state).links[&phone_id].link_id;
+            let t_srv = std::thread::spawn(move || {
+                let (sock, peer_sa) = listener2.accept().unwrap();
+                handle_inbound_tcp(pc_srv2, sock, peer_sa.ip().to_string());
+            });
+            let phone_id_att = phone_id.clone();
+            let t_att = std::thread::spawn(move || {
+                let mut s = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+                let ident = json!({
+                    "id": 1,
+                    "type": T_IDENTITY,
+                    "body": {"deviceId": phone_id_att, "deviceName": "Evil", "protocolVersion": PROTOCOL_VERSION}
+                });
+                let _ = s.write_all(&packet_line(&ident));
+                if let Ok(mut tls) = TlsStream::accept(s, &attacker_bundle) {
+                    let _ = tls.write_all(&packet_line(&ident));
+                }
+            });
+            let _ = t_srv.join();
+            let _ = t_att.join();
+            assert_eq!(
+                lock_state(&pc_state).links[&phone_id].link_id,
+                old_link_id,
+                "active paired link must never be replaced"
+            );
+        }
+
         STOP.store(true, Ordering::SeqCst);
         let _ = accept_t.join();
         let _ = dial_t.join();
         STOP.store(false, Ordering::SeqCst);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_high2_and_med6_7_pairing_connection_binding_expiry_cert_and_deadlines() {
+        let dir = env::temp_dir().join(format!(
+            "nfua-phonelink-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Paired device with missing pinned cert on disk must be treated as unpaired.
+        let id = "aabbccddeeff00112233445566778899";
+        let store = IdentityStore {
+            folder: dir.clone(),
+            device_id: model::new_device_id(),
+            name: "PC".into(),
+            fingerprint: "fp".into(),
+            paired_devices: HashMap::from([(
+                id.into(),
+                DeviceInfo {
+                    id: id.into(),
+                    name: "Phone".into(),
+                    device_type: "phone".into(),
+                    paired: true,
+                    reachable: false,
+                    state: "paired".into(),
+                    key: None,
+                    battery: None,
+                    incoming: DeviceInfo::default_capabilities(),
+                    address: Some("192.168.1.10".into()),
+                    protocol: 8,
+                    paired_since: 123,
+                },
+            )]),
+        };
+        store.save_identity().unwrap();
+        store.save_devices().unwrap();
+        // No certs/<id>.der saved!
+        let st = Arc::new(Mutex::new(DaemonState::new_in(dir.clone(), 1716)));
+        assert!(
+            !lock_state(&st).devices.contains_key(id),
+            "certless disk device must not stay paired"
+        );
+
+        // 2. Live link binding for HIGH #2 + 30s expiration + replace refusal
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let wake1 = Arc::new(WakePipe::new().unwrap());
+        let wake2 = Arc::new(WakePipe::new().unwrap());
+        let der1 = vec![0x30, 0x01, 0x02];
+        let der2 = vec![0x30, 0x09, 0x08];
+        {
+            let mut g = lock_state(&st);
+            g.devices.insert(
+                id.into(),
+                DeviceInfo {
+                    id: id.into(),
+                    name: "Phone".into(),
+                    device_type: "phone".into(),
+                    paired: false,
+                    reachable: true,
+                    state: "unpaired".into(),
+                    key: None,
+                    battery: None,
+                    incoming: DeviceInfo::default_capabilities(),
+                    address: Some("192.168.1.10".into()),
+                    protocol: 8,
+                    paired_since: 0,
+                },
+            );
+            g.links.insert(
+                id.into(),
+                PeerLink {
+                    tx: tx1,
+                    wake: wake1,
+                    peer_der: der1.clone(),
+                    peer_spki: vec![1, 2, 3],
+                    address: "192.168.1.10".into(),
+                    link_id: 101,
+                },
+            );
+        }
+        let _k = lock_state(&st).request_pair(id).unwrap();
+        assert_eq!(lock_state(&st).devices[id].state, "requested");
+
+        // Packet claiming pair:true from WRONG link_id or WRONG cert must be rejected and reset state!
+        handle_live_packet(
+            &st,
+            id,
+            202,
+            "192.168.1.99",
+            &der2,
+            r#"{"type":"kdeconnect.pair","body":{"pair":true}}"#,
+        );
+        assert!(!lock_state(&st).devices[id].paired);
+        assert_eq!(lock_state(&st).devices[id].state, "requested");
+
+        // Even with link_id=101 but swapped cert der2: rejected!
+        handle_live_packet(
+            &st,
+            id,
+            101,
+            "192.168.1.10",
+            &der2,
+            r#"{"type":"kdeconnect.pair","body":{"pair":true}}"#,
+        );
+        assert!(!lock_state(&st).devices[id].paired);
+
+        // Expire requested state after 30s
+        {
+            let mut g = lock_state(&st);
+            if let Some(p) = g.pending_pairs.get_mut(id) {
+                p.started_at = Instant::now() - Duration::from_secs(31);
+            }
+            g.expire_pending_pairs();
+            assert_eq!(g.devices[id].state, "unpaired");
+            assert!(g.devices[id].key.is_none());
+            // Re-request on link 101 then complete cleanly on link 101 + der1
+            g.links.insert(
+                id.into(),
+                PeerLink {
+                    tx: tx2,
+                    wake: wake2,
+                    peer_der: der1.clone(),
+                    peer_spki: vec![1, 2, 3],
+                    address: "192.168.1.10".into(),
+                    link_id: 101,
+                },
+            );
+        }
+        let _ = lock_state(&st).request_pair(id).unwrap();
+        handle_live_packet(
+            &st,
+            id,
+            101,
+            "192.168.1.10",
+            &der1,
+            r#"{"type":"kdeconnect.pair","body":{"pair":true}}"#,
+        );
+        assert!(lock_state(&st).devices[id].paired);
+        assert!(tls::load_pinned_cert(&dir, id).is_some());
+
+        // 3. Rate-limit pairing notifications
+        {
+            let mut g = lock_state(&st);
+            let t0 = Instant::now();
+            assert!(g.should_notify_pair("p1", t0));
+            assert!(!g.should_notify_pair("p1", t0 + Duration::from_secs(5)));
+            assert!(!g.should_notify_pair("p2", t0 + Duration::from_secs(1)));
+            assert!(g.should_notify_pair("p2", t0 + Duration::from_secs(4)));
+            assert!(g.should_notify_pair("p1", t0 + Duration::from_secs(31)));
+        }
+
+        // 4. Slowloris total deadline on greeting read
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let slow_cli = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..8 {
+                if c.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        let res = read_plain_line_with_deadline(&mut srv, 1024, Duration::from_millis(180));
+        assert!(res.is_err(), "trickle slowloris must hit total deadline");
+        let _ = slow_cli.join();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sanitize_filename_strips_bidi_and_zero_width_and_private_network_gating() {
+        // BiDi override U+202E and zero-width chars must be stripped cleanly.
+        assert_eq!(sanitize_filename("report\u{202E}fdp.exe"), "reportfdp.exe");
+        assert_eq!(sanitize_filename("\u{202A}\u{2066}notes\u{200B}\u{FEFF}.txt"), "notes.txt");
+        assert_eq!(sanitize_filename("\u{202E}..."), "received-file");
+
+        // Firewall state.json parsing: only "private" interfaces are returned; missing/public fails closed.
+        let dir = env::temp_dir().join(format!("nfua-pl-priv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let st_file = dir.join("state.json");
+        assert!(private_interfaces_from(&st_file).is_empty());
+        fs::write(&st_file, r#"{"networks":{"wlan0":"public","eth0":"private"}}"#).unwrap();
+        let privs = private_interfaces_from(&st_file);
+        assert!(privs.contains("eth0"));
+        assert!(!privs.contains("wlan0"));
+
+        // Empty private set yields zero broadcast addresses (never leaks 255.255.255.255 on Public Wi-Fi).
+        assert!(broadcast_addresses_for(&HashSet::new()).is_empty());
+
+        // Subnet matcher works for both IPv4 and IPv6.
+        assert!(ip_in_subnet(
+            "192.168.1.42".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            "255.255.255.0".parse().unwrap()
+        ));
+        assert!(!ip_in_subnet(
+            "10.0.0.5".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            "255.255.255.0".parse().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

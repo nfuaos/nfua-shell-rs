@@ -20,7 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
-use nfua_common_rs::{config, paths};
+use nfua_common_rs::{config, i18n, paths};
 use serde_json::{json, Map, Value};
 
 use crate::capture;
@@ -276,10 +276,10 @@ impl Availability {
     pub fn hint(&self) -> &'static str {
         match self {
             Self::Ready(_) => "",
-            Self::SandboxedOnly => {
-                "Only the sandboxed recorder is installed \u{2014} the gpu-screen-recorder command is needed"
-            }
-            Self::Missing => "Not installed \u{2014} Install via App Installer",
+            Self::SandboxedOnly => i18n::tr(
+                "Only the sandboxed recorder is installed \u{2014} the gpu-screen-recorder command is needed",
+            ),
+            Self::Missing => i18n::tr("Not installed \u{2014} Install via App Installer"),
         }
     }
 }
@@ -313,7 +313,8 @@ pub fn open_installer() -> Result<(), String> {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "nfua-install".to_string());
-    let path = capture::which_bin(&exe).ok_or("App Installer was not found")?;
+    let path = capture::which_bin(&exe)
+        .ok_or_else(|| i18n::tr("App Installer was not found").to_string())?;
     let mut cmd = Command::new(path);
     cmd.args(INSTALLER_ARGS)
         .stdin(Stdio::null())
@@ -321,7 +322,7 @@ pub fn open_installer() -> Result<(), String> {
         .stderr(Stdio::null());
     paths::spawn_reaped(&mut cmd)
         .map(|_| ())
-        .map_err(|e| format!("App Installer did not start: {e}"))
+        .map_err(|e| format!("{}: {e}", i18n::tr("App Installer")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -515,12 +516,26 @@ impl RecorderProcess {
             }));
         }
         if let Some(err) = child.stderr.take() {
+            const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
             let sh = Arc::clone(&shared);
-            let mut log = OpenOptions::new().append(true).open(log_path).ok();
+            let log_path_t = log_path.to_path_buf();
+            let mut log = OpenOptions::new().append(true).open(&log_path_t).ok();
+            let mut written: u64 = fs::metadata(&log_path_t).map(|m| m.len()).unwrap_or(0);
             readers.push(thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    if let Some(ref mut f) = log {
-                        let _ = writeln!(f, "{line}");
+                    if log.is_some() {
+                        let add = (line.len() as u64).saturating_add(1);
+                        if written.saturating_add(add) > MAX_LOG_BYTES {
+                            let prev = log_path_t.with_extension("log.1");
+                            let _ = fs::rename(&log_path_t, &prev);
+                            log = File::create(&log_path_t).ok();
+                            written = 0;
+                        }
+                        if let Some(ref mut f2) = log {
+                            if writeln!(f2, "{line}").is_ok() {
+                                written = written.saturating_add(add);
+                            }
+                        }
                     }
                     let t = line.trim();
                     if t.is_empty() {
@@ -730,11 +745,24 @@ pub fn status_json(
 pub fn status_line(st: &Value) -> String {
     let secs = st["seconds"].as_i64().unwrap_or(0);
     if st["active"] == true {
-        format!("Instant Replay: ON \u{b7} {secs}s")
+        if i18n::current_locale() == "en" {
+            format!("Instant Replay: ON \u{b7} {secs}s")
+        } else {
+            format!(
+                "{}: {} \u{b7} {secs}{}",
+                i18n::tr("Instant Replay"),
+                i18n::tr("On"),
+                i18n::tr("s")
+            )
+        }
     } else if st["installed"] == true {
-        "Instant Replay: OFF".to_string()
+        i18n::tr("Instant Replay: OFF").to_string()
     } else {
-        format!("Instant Replay: {}", st["hint"].as_str().unwrap_or(""))
+        format!(
+            "{}: {}",
+            i18n::tr("Instant Replay"),
+            st["hint"].as_str().unwrap_or("")
+        )
     }
 }
 
@@ -929,6 +957,7 @@ mod tests {
 
     #[test]
     fn missing_recorder_is_reported_not_fatal() {
+        let _guard = crate::test_locale_guard("en");
         let t = TempDir::new();
         let missing = availability_from(None, std::slice::from_ref(&t.0));
         assert_eq!(missing, Availability::Missing);

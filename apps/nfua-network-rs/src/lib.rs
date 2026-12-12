@@ -174,7 +174,7 @@ fn run_agent_hook(flag: &str) -> i32 {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r) {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| r)
+                        serde_json::to_string_pretty(&v).unwrap_or(r)
                     );
                 } else {
                     println!("{r}");
@@ -386,6 +386,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     ExitCode::from(run(args).clamp(0, 255) as u8)
 }
@@ -396,6 +397,16 @@ mod tests {
     use crate::model::{Device, IpConfig, IpSettings, NetworkSnapshot, ProfileSummary, RadioState, WifiNetwork};
     use crate::linkinfo::LinkStats;
     use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleReset(String);
+    impl Drop for LocaleReset {
+        fn drop(&mut self) {
+            let _ = nfua_common_rs::i18n::set_active_locale(&self.0);
+        }
+    }
 
     fn sample_snapshot() -> NetworkSnapshot {
         NetworkSnapshot {
@@ -541,6 +552,7 @@ mod tests {
             actives: vec![],
             checkpoints: vec![],
             error: None,
+            usb_iphone_present: false,
         }
     }
 
@@ -575,6 +587,10 @@ mod tests {
         use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
         use nfua_common_rs::shm_surface::ShmSurface;
         use nfua_common_rs::text::TextEngine;
+
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(nfua_common_rs::i18n::active_locale().to_string());
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
 
         let Some(mut text) = TextEngine::new(None) else {
             return;
@@ -673,6 +689,10 @@ mod tests {
 
     #[test]
     fn test_ui_state_transitions_and_views() {
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(nfua_common_rs::i18n::active_locale().to_string());
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+
         let snap = sample_snapshot();
         let mut st = state::UiState::new(
             snap.clone(),
@@ -730,5 +750,198 @@ mod tests {
         assert!(!dark.light && light.light);
         assert_ne!(dark.page, light.page);
         let _ = HashMap::<String, String>::new();
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_all_views() {
+        use nfua_common_rs::i18n;
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(i18n::active_locale().to_string());
+        i18n::set_active_locale("uk").unwrap();
+
+        let snap = sample_snapshot();
+        let mut st = state::UiState::new(
+            snap.clone(),
+            None,
+            state::ViewMode::Main { page: "status".into() },
+            "status".into(),
+            "tiles".into(),
+            false,
+        );
+        assert_eq!(render::tr_window_title(&st), "Параметри мережі");
+        st.view = state::ViewMode::Adapters;
+        assert_eq!(render::tr_window_title(&st), "Мережеві підключення");
+        st.view = state::ViewMode::DetailsDialog { iface: "eth0".into() };
+        assert_eq!(render::tr_window_title(&st), "Відомості про мережеве підключення");
+        assert_eq!(render::tr_text("Problem found: eth0 is disabled."), "Виявлено проблему: eth0 вимкнено.");
+        assert_eq!(render::tr_text("Actions").as_ref(), i18n::tr("Actions"));
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        assert!(crate::draw::switch_width(&mut text, 2.0) > 100);
+
+        let mut icons = icons::NetIconCache::new();
+        let pal = theme::NetPalette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+
+        for view in [
+            state::ViewMode::Main { page: "status".into() },
+            state::ViewMode::Main { page: "ethernet".into() },
+            state::ViewMode::Main { page: "wifi".into() },
+            state::ViewMode::Main { page: "airplane".into() },
+            state::ViewMode::Main { page: "hotspot".into() },
+            state::ViewMode::Main { page: "vpn".into() },
+            state::ViewMode::Main { page: "proxy".into() },
+            state::ViewMode::Adapters,
+            state::ViewMode::StatusDialog { iface: "eth0".into() },
+            state::ViewMode::DetailsDialog { iface: "eth0".into() },
+            state::ViewMode::PropertiesDialog { profile_path: "/prof/1".into() },
+            state::ViewMode::IpDialog { profile_path: "/prof/1".into(), fam: 4 },
+            state::ViewMode::AdvancedIpDialog { profile_path: "/prof/1".into(), fam: 4 },
+            state::ViewMode::ConfigureDialog { profile_path: "/prof/1".into() },
+            state::ViewMode::DiagnoseDialog { iface: "eth0".into() },
+            state::ViewMode::ResetDialog,
+            state::ViewMode::OverviewDialog,
+            state::ViewMode::KeepDialog,
+            state::ViewMode::KnownNetworksDialog,
+            state::ViewMode::RegDomainDialog,
+        ] {
+            let mut vst = state::UiState::new(
+                snap.clone(),
+                None,
+                view,
+                "status".into(),
+                "details".into(),
+                false,
+            );
+            vst.init_props_edit("/prof/1");
+            vst.init_ip_edit("/prof/1", 4);
+            vst.run_diagnose_sync("eth0");
+            let mut surf = ShmSurface::new_offscreen(1840, 1300);
+            render::render(&mut surf, &mut text, &mut icons, &mut vst, &pal, 2.0);
+            assert!(!vst.hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_usb_tethering_ui_layout_at_100_and_200_en_and_uk() {
+        use crate::linkinfo::{UsbTetherInfo, UsbTetherKind};
+        use crate::state::HitAction;
+        use nfua_common_rs::i18n;
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(i18n::active_locale().to_string());
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = icons::NetIconCache::new();
+        let pal = theme::NetPalette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+
+        // 1. Active iPhone USB tethering + disconnected Android USB tethering
+        let mut snap = sample_snapshot();
+        snap.devices[0].iface = "enp0s20f0u2c4i2".into();
+        snap.devices[0].ip_iface = "enp0s20f0u2c4i2".into();
+        snap.devices[0].driver = "ipheth".into();
+        snap.devices[0].connection_id = "Wired connection 1".into();
+        snap.devices[0].ip4.addresses = vec![("172.20.10.2".into(), 28)];
+        snap.devices[0].usb_tether = Some(UsbTetherInfo {
+            kind: UsbTetherKind::IPhone,
+            product: "iPhone".into(),
+        });
+        snap.devices[1].iface = "usb0".into();
+        snap.devices[1].ip_iface = "usb0".into();
+        snap.devices[1].driver = "rndis_host".into();
+        snap.devices[1].state = K::DISCONNECTED;
+        snap.devices[1].usb_tether = Some(UsbTetherInfo {
+            kind: UsbTetherKind::Android,
+            product: "Pixel 9".into(),
+        });
+
+        // Friendly title overrides raw "Wired connection 1"
+        assert_eq!(model::tile_name(&snap, &snap.devices[0]), "iPhone USB Tethering");
+        assert_eq!(model::tile_name(&snap, &snap.devices[1]), "Android USB Tethering");
+
+        // JSON schema remains backwards-compatible (missing usb_tether defaults to None)
+        let old_json = serde_json::to_string(&sample_snapshot()).unwrap();
+        let parsed: model::NetworkSnapshot = serde_json::from_str(&old_json).unwrap();
+        assert!(parsed.devices[0].usb_tether.is_none());
+        assert!(!parsed.usb_iphone_present);
+
+        for lang in ["en", "uk"] {
+            i18n::set_active_locale(lang).unwrap();
+            for &(scale, w, h) in &[(1.0f32, 920u32, 680u32), (2.0f32, 1840u32, 1360u32)] {
+                for view in [
+                    state::ViewMode::Main { page: "status".into() },
+                    state::ViewMode::Main { page: "ethernet".into() },
+                    state::ViewMode::Adapters,
+                ] {
+                    let mut st = state::UiState::new(
+                        snap.clone(),
+                        None,
+                        view.clone(),
+                        "status".into(),
+                        "tiles".into(),
+                        false,
+                    );
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    render::render(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                    if matches!(view, state::ViewMode::Main { .. }) {
+                        assert!(
+                            st.hits.iter().any(|hz| hz.action
+                                == HitAction::UsbTetherDisconnect("enp0s20f0u2c4i2".into())),
+                            "expected Disconnect button on {view:?} at scale {scale} ({lang})"
+                        );
+                        assert!(
+                            st.hits.iter().any(|hz| hz.action
+                                == HitAction::UsbTetherConnect("usb0".into())),
+                            "expected Connect button on {view:?} at scale {scale} ({lang})"
+                        );
+                    }
+                    // Verify all hit boxes stay within surface bounds
+                    for hz in &st.hits {
+                        assert!(hz.rect.w > 0 && hz.rect.h > 0);
+                        assert!(hz.rect.x >= 0 && hz.rect.x + hz.rect.w <= w as i32);
+                        assert!(hz.rect.y >= 0 && hz.rect.y + hz.rect.h <= h as i32);
+                    }
+                }
+            }
+        }
+
+        // 2. Unpaired iPhone plugged in via USB (no ipheth interface yet) shows Trust iPhone button
+        let mut snap_unpaired = sample_snapshot();
+        snap_unpaired.usb_iphone_present = true;
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(render::tr_text("iPhone USB Tethering"), "iPhone USB-модем");
+        assert_eq!(render::tr_text("Trust iPhone"), "Довіряти iPhone");
+        let mut st_up = state::UiState::new(
+            snap_unpaired,
+            None,
+            state::ViewMode::Main { page: "status".into() },
+            "status".into(),
+            "tiles".into(),
+            false,
+        );
+        let mut surf = ShmSurface::new_offscreen(1840, 1360);
+        render::render(&mut surf, &mut text, &mut icons, &mut st_up, &pal, 2.0);
+        assert!(st_up
+            .hits
+            .iter()
+            .any(|hz| hz.action == HitAction::UsbTrustIPhone));
     }
 }

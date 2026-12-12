@@ -1,22 +1,32 @@
 //! Native `zbus` `org.kde.StatusNotifierItem` system tray icon for Clipboard History.
 //!
-//! Draws a crisp monochrome white clipboard outline glyph (board + top clip + 3 horizontal lines
-//! on a transparent background) at 16x16 and 32x32 in network-order `[A, R, G, B]`, runs on a
+//! Draws a crisp monochrome clipboard outline glyph (board + top clip + 3 horizontal lines
+//! on a transparent background) at 16x16 and 32x32 in network-order `[A, R, G, B]` using a
+//! contrast-safe ink colour resolved from `shell/theme.json` and `taskbar/config.json`, runs on a
 //! lightweight background thread so D-Bus never blocks the X11 UI thread, wakes `libc::poll` via a
-//! non-blocking pipe on click, and re-registers as soon as
-//! `org.kde.StatusNotifierWatcher` changes owner (e.g. after a taskbar restart), driven by a
-//! `NameOwnerChanged` subscription instead of polling.
+//! non-blocking pipe on click, emits `org.kde.StatusNotifierItem.NewIcon` when the taskbar theme
+//! flips polarity, and re-registers as soon as `org.kde.StatusNotifierWatcher` changes owner
+//! (e.g. after a taskbar restart), driven by a `NameOwnerChanged` subscription instead of polling.
 
 use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use nfua_common_rs::config;
+use nfua_common_rs::i18n;
+use nfua_common_rs::lockwatch;
+use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::theme::{self, ThemeMode};
+use serde_json::Value;
 use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection as BusConn;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedObjectPath;
+
+type SniToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
 
 #[derive(Debug)]
 pub enum TrayAction {
@@ -45,6 +55,7 @@ fn round_px(v: f32) -> usize {
 /// Render a crisp monochrome clipboard outline glyph (board + top clip + 3 horizontal lines
 /// inside, transparent background) in network byte order `[A, R, G, B]` for
 /// `org.kde.StatusNotifierItem.IconPixmap`.
+#[allow(dead_code)]
 pub fn render_clipboard_icon_argb32(size: i32) -> (i32, i32, Vec<u8>) {
     render_clipboard_icon_argb32_ink(size, (0xff, 0xff, 0xff))
 }
@@ -85,7 +96,7 @@ pub fn render_clipboard_icon_argb32_ink(size: i32, ink: (u8, u8, u8)) -> (i32, i
     let bot = top + h;
 
     let mut bw = round_px(10.0 * sc);
-    if s.saturating_sub(bw) % 2 != 0 {
+    if !s.saturating_sub(bw).is_multiple_of(2) {
         if (bw as f32) <= 10.0 * sc {
             bw += 1;
         } else {
@@ -95,7 +106,7 @@ pub fn render_clipboard_icon_argb32_ink(size: i32, ink: (u8, u8, u8)) -> (i32, i
     let bx = s.saturating_sub(bw) / 2;
 
     let mut cw = round_px(4.0 * sc).max(3 * t);
-    if s.saturating_sub(cw) % 2 != 0 {
+    if !s.saturating_sub(cw).is_multiple_of(2) {
         if (cw as f32) <= 4.0 * sc {
             cw += 1;
         } else {
@@ -217,15 +228,119 @@ pub fn render_clipboard_icon_argb32_ink(size: i32, ink: (u8, u8, u8)) -> (i32, i
     (s as i32, s as i32, px)
 }
 
+#[allow(dead_code)]
 pub fn build_clipboard_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
+    build_clipboard_pixmaps_ink((0xff, 0xff, 0xff))
+}
+
+pub fn build_clipboard_pixmaps_ink(ink: (u8, u8, u8)) -> Vec<(i32, i32, Vec<u8>)> {
     [16, 32]
         .into_iter()
-        .map(render_clipboard_icon_argb32)
+        .map(|sz| render_clipboard_icon_argb32_ink(sz, ink))
         .collect()
 }
 
-struct SniObject {
+/// Path to `~/.config/nfua/taskbar/config.json` (honouring `$NFUA_TASKBAR_CONFIG_DIR`).
+pub fn taskbar_config_path() -> PathBuf {
+    if let Ok(d) = std::env::var("NFUA_TASKBAR_CONFIG_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("config.json");
+        }
+    }
+    paths::app_dir(XdgKind::Config, "taskbar")
+        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join("taskbar"))
+        .join("config.json")
+}
+
+/// Resolve the clipboard tray icon RGB ink from explicit `shell/theme.json` and
+/// `taskbar/config.json` paths so light/pastel taskbars get crisp dark ink and dark taskbars
+/// get crisp light ink.
+pub fn clipboard_tray_ink_from_files(
+    shell_theme_path: &Path,
+    taskbar_cfg_path: &Path,
+) -> (u8, u8, u8) {
+    let shell_map = config::read(shell_theme_path);
+    let tb_map = config::read(taskbar_cfg_path);
+
+    let tb_bg = config::get_in(&tb_map, "colors.background")
+        .or_else(|| tb_map.get("colors.background"))
+        .and_then(Value::as_str)
+        .and_then(theme::hex_to_rgb);
+    let shell_tb_bg = shell_map
+        .get("taskbar_bg")
+        .and_then(Value::as_str)
+        .and_then(theme::hex_to_rgb);
+    let tb_text = config::get_in(&tb_map, "colors.text")
+        .or_else(|| tb_map.get("colors.text"))
+        .and_then(Value::as_str)
+        .and_then(theme::hex_to_rgb);
+
+    let resolve_for_bg = |bar_bg: (u8, u8, u8)| -> (u8, u8, u8) {
+        if let Some(text_rgb) = tb_text {
+            if theme::contrast_ratio_rgb(text_rgb, bar_bg) >= 4.5 {
+                return text_rgb;
+            }
+        }
+        theme::contrast_ink(bar_bg)
+    };
+
+    if let Some(bar_bg) = tb_bg {
+        return resolve_for_bg(bar_bg);
+    }
+
+    let accent_bar = tb_map
+        .get("accent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if accent_bar {
+        let accent_rgb = config::get_in(&tb_map, "colors.accent")
+            .or_else(|| tb_map.get("colors.accent"))
+            .and_then(Value::as_str)
+            .and_then(theme::hex_to_rgb)
+            .or_else(|| {
+                shell_map
+                    .get("accent")
+                    .and_then(Value::as_str)
+                    .and_then(theme::hex_to_rgb)
+            })
+            .or_else(|| theme::hex_to_rgb(theme::DEFAULT_ACCENT))
+            .unwrap_or((0x00, 0x78, 0xd7));
+        return theme::contrast_ink(accent_rgb);
+    }
+
+    if let Some(bar_bg) = shell_tb_bg {
+        return resolve_for_bg(bar_bg);
+    }
+
+    let mode = shell_map
+        .get("shell")
+        .and_then(Value::as_str)
+        .and_then(ThemeMode::from_str_opt)
+        .or_else(|| {
+            shell_map
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(ThemeMode::from_str_opt)
+        })
+        .unwrap_or(ThemeMode::Dark);
+    match mode {
+        ThemeMode::Light => (0x1a, 0x1d, 0x26),
+        ThemeMode::Dark => (0xff, 0xff, 0xff),
+    }
+}
+
+/// Resolve the clipboard tray icon RGB ink for the live shell and taskbar configuration.
+pub fn clipboard_tray_ink_for_theme() -> (u8, u8, u8) {
+    clipboard_tray_ink_from_files(&theme::theme_file(), &taskbar_config_path())
+}
+
+struct TrayIconState {
+    ink: (u8, u8, u8),
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
+}
+
+struct SniObject {
+    icon: Arc<Mutex<TrayIconState>>,
     tx: mpsc::Sender<TrayAction>,
     wake_tx: RawFd,
 }
@@ -254,7 +369,7 @@ impl SniObject {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        "Clipboard history".into()
+        i18n::tr("Clipboard history").into()
     }
 
     #[zbus(property)]
@@ -289,15 +404,9 @@ impl SniObject {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let light = nfua_common_rs::theme::current_theme().shell_mode
-            == nfua_common_rs::theme::ThemeMode::Light;
-        if light {
-            [16, 32]
-                .into_iter()
-                .map(|sz| render_clipboard_icon_argb32_ink(sz, (0x18, 0x18, 0x18)))
-                .collect()
-        } else {
-            self.pixmaps.clone()
+        match self.icon.lock() {
+            Ok(g) => g.pixmaps.clone(),
+            Err(e) => e.into_inner().pixmaps.clone(),
         }
     }
 
@@ -317,11 +426,11 @@ impl SniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> SniToolTip {
         (
             String::new(),
             Vec::new(),
-            "Clipboard history".into(),
+            i18n::tr("Clipboard history").into(),
             String::new(),
         )
     }
@@ -398,6 +507,9 @@ impl ClipboardDbusBackend {
     }
 
     fn set_text_impl(&self, text: String) {
+        if lockwatch::is_session_locked() {
+            return;
+        }
         if let Ok(mut g) = self.snap.lock() {
             g.current_text = text.clone();
         }
@@ -408,6 +520,9 @@ impl ClipboardDbusBackend {
     }
 
     fn get_text_impl(&self) -> String {
+        if lockwatch::is_session_locked() {
+            return String::new();
+        }
         self.snap
             .lock()
             .map(|g| g.current_text.clone())
@@ -415,6 +530,9 @@ impl ClipboardDbusBackend {
     }
 
     fn history_impl(&self) -> Vec<String> {
+        if lockwatch::is_session_locked() {
+            return Vec::new();
+        }
         self.snap
             .lock()
             .map(|g| g.previews.clone())
@@ -422,7 +540,7 @@ impl ClipboardDbusBackend {
     }
 
     fn history_item_impl(&self, i: i32) -> String {
-        if i < 0 {
+        if i < 0 || lockwatch::is_session_locked() {
             return String::new();
         }
         self.snap
@@ -433,12 +551,17 @@ impl ClipboardDbusBackend {
     }
 
     fn send_simple(&self, act: TrayAction) {
+        if lockwatch::is_session_locked()
+            && !matches!(act, TrayAction::DbusHide | TrayAction::DbusClear | TrayAction::DbusClearClipboard)
+        {
+            return;
+        }
         let _ = self.tx.send(act);
         self.wake();
     }
 
     fn pin_impl(&self, i: i32, want: bool) -> bool {
-        if i < 0 {
+        if i < 0 || lockwatch::is_session_locked() {
             return false;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -591,6 +714,10 @@ const FALLBACK_RECHECK: Duration = Duration::from_secs(5);
 struct TrayFlags {
     /// The owner of `org.kde.StatusNotifierWatcher` changed: re-register.
     recheck: bool,
+    /// The tray icon pixmap changed: emit `org.kde.StatusNotifierItem.NewIcon`.
+    dirty_icon: bool,
+    /// Active UI locale changed: emit `NewTitle` / `NewToolTip`.
+    dirty_locale: bool,
     /// The tray is being dropped: leave the worker loop.
     stop: bool,
 }
@@ -627,6 +754,7 @@ fn spawn_watcher_listener(conn: &BusConn, flags: Arc<(Mutex<TrayFlags>, Condvar)
 pub struct ClipboardTray {
     rx: mpsc::Receiver<TrayAction>,
     snap: Arc<Mutex<ClipboardBusSnapshot>>,
+    icon: Arc<Mutex<TrayIconState>>,
     stop: Arc<(Mutex<TrayFlags>, Condvar)>,
     wake_rx: RawFd,
     wake_tx: RawFd,
@@ -643,7 +771,12 @@ impl ClipboardTray {
         let wake_tx = fds[1];
 
         let service_name = format!("org.kde.StatusNotifierItem-{}-clip", std::process::id());
-        let pixmaps = build_clipboard_pixmaps();
+        let initial_ink = clipboard_tray_ink_for_theme();
+        let icon = Arc::new(Mutex::new(TrayIconState {
+            ink: initial_ink,
+            pixmaps: build_clipboard_pixmaps_ink(initial_ink),
+        }));
+        let icon_t = Arc::clone(&icon);
         let (tx, rx) = mpsc::channel();
         let snap = Arc::new(Mutex::new(initial_snap));
         let snap_t = Arc::clone(&snap);
@@ -659,7 +792,7 @@ impl ClipboardTray {
                     wake_tx,
                 });
                 let obj = SniObject {
-                    pixmaps,
+                    icon: icon_t,
                     tx,
                     wake_tx,
                 };
@@ -717,13 +850,39 @@ impl ClipboardTray {
                         }
                     }
 
+                    let (emit_icon, emit_locale) = {
+                        let (lock, _) = &*stop_t;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        (
+                            std::mem::take(&mut guard.dirty_icon),
+                            std::mem::take(&mut guard.dirty_locale),
+                        )
+                    };
+                    if (emit_icon || emit_locale) && registered_owner.is_some() {
+                        if let Ok(iface_ref) =
+                            conn.object_server().interface::<_, SniObject>("/StatusNotifierItem")
+                        {
+                            let emitter = iface_ref.signal_emitter();
+                            if emit_icon {
+                                let _ = zbus::block_on(SniObject::new_icon(emitter));
+                            }
+                            if emit_locale {
+                                let _ = zbus::block_on(SniObject::new_title(emitter));
+                                let _ = zbus::block_on(SniObject::new_tool_tip(emitter));
+                            }
+                        }
+                    }
+
                     let (lock, cv) = &*stop_t;
                     let mut guard = match lock.lock() {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
                     let deadline = std::time::Instant::now() + FALLBACK_RECHECK;
-                    while !guard.stop && !guard.recheck {
+                    while !guard.stop && !guard.recheck && !guard.dirty_icon && !guard.dirty_locale {
                         if event_driven {
                             guard = match cv.wait(guard) {
                                 Ok(g) => g,
@@ -762,11 +921,52 @@ impl ClipboardTray {
         Some(Self {
             rx,
             snap,
+            icon,
             stop,
             wake_rx,
             wake_tx,
             worker: Some(worker),
         })
+    }
+
+    /// Re-check the shell/taskbar theme and update the SNI `IconPixmap` + emit
+    /// `org.kde.StatusNotifierItem.NewIcon` whenever the icon ink changed.
+    pub fn refresh_theme_icon(&self) -> bool {
+        let next_ink = clipboard_tray_ink_for_theme();
+        let changed = {
+            let mut g = match self.icon.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if g.ink == next_ink {
+                false
+            } else {
+                g.ink = next_ink;
+                g.pixmaps = build_clipboard_pixmaps_ink(next_ink);
+                true
+            }
+        };
+        if changed {
+            let (lock, cv) = &*self.stop;
+            let mut g = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            g.dirty_icon = true;
+            cv.notify_all();
+        }
+        changed
+    }
+
+    /// Notify StatusNotifierHost that the localized tray title and tooltip changed.
+    pub fn refresh_locale(&self) {
+        let (lock, cv) = &*self.stop;
+        let mut g = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.dirty_locale = true;
+        cv.notify_all();
     }
 
     pub fn update_snapshot(&self, next: ClipboardBusSnapshot) {
@@ -833,7 +1033,7 @@ mod tests {
         assert_eq!(&maps[1].2[0..4], &[0, 0, 0, 0]);
 
         // Clip top pixel at (6, 1) on 16x16 must be opaque white [A, R, G, B]
-        let off16 = (1 * 16 + 6) * 4;
+        let off16 = (16 + 6) * 4;
         assert_eq!(&maps[0].2[off16..off16 + 4], &[0xff, 0xff, 0xff, 0xff]);
 
         // All three interior lines at y = 6, 9, 12 on 16x16 must be opaque white at x = 6
@@ -841,5 +1041,182 @@ mod tests {
             let off = (y * 16 + 6) * 4;
             assert_eq!(&maps[0].2[off..off + 4], &[0xff, 0xff, 0xff, 0xff]);
         }
+    }
+
+    fn temp_theme_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-clip-tray-theme-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_tray_ink_dark_obsidian_vs_light_and_pastel_themes() {
+        let dir = temp_theme_dir("themes");
+        let shell_p = dir.join("theme.json");
+        let tb_p = dir.join("taskbar-config.json");
+
+        // 1. NFUA Obsidian (dark) -> light/white ink (>= 10:1 on #0b1018)
+        std::fs::write(
+            &shell_p,
+            r##"{"shell":"dark","mode":"dark","accent":"#0078d7"}"##,
+        )
+        .unwrap();
+        std::fs::write(&tb_p, r##"{"accent":false}"##).unwrap();
+        let obsidian_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert_eq!(obsidian_ink, (0xff, 0xff, 0xff));
+        assert!(
+            theme::contrast_ratio_rgb(obsidian_ink, (0x0b, 0x10, 0x18)) >= 10.0,
+            "obsidian ink contrast too low: {obsidian_ink:?}"
+        );
+
+        // 2. Sky Pastel (light) -> dark ink (>= 7:1 on #e5effb)
+        std::fs::write(
+            &shell_p,
+            r##"{"shell":"light","mode":"light","taskbar_bg":"#e0ebf7","accent":"#5b8def"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"accent":false,"colors":{"background":"#e5effb","text":"#1e2a38"}}"##,
+        )
+        .unwrap();
+        let sky_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert_ne!(sky_ink, (0xff, 0xff, 0xff));
+        assert!(
+            theme::contrast_ratio_rgb(sky_ink, (0xe5, 0xef, 0xfb)) >= 7.0,
+            "sky pastel ink contrast too low: {sky_ink:?}"
+        );
+
+        // 3. Warm Cream -> dark ink (>= 7:1 on #efe4d2)
+        std::fs::write(
+            &shell_p,
+            r##"{"shell":"light","mode":"light","taskbar_bg":"#efe4d2","accent":"#c85a32"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"accent":false,"colors":{"background":"#efe4d2","text":"#2c241e"}}"##,
+        )
+        .unwrap();
+        let warm_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert!(
+            theme::contrast_ratio_rgb(warm_ink, (0xef, 0xe4, 0xd2)) >= 7.0,
+            "warm cream ink contrast too low: {warm_ink:?}"
+        );
+
+        // 4. Sakura Pastel -> dark ink (>= 7:1 on #fae8f0)
+        std::fs::write(
+            &shell_p,
+            r##"{"shell":"light","mode":"light","taskbar_bg":"#fae8f0","accent":"#d96b90"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"accent":false,"colors":{"background":"#fae8f0","text":"#2e222b"}}"##,
+        )
+        .unwrap();
+        let sakura_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert!(
+            theme::contrast_ratio_rgb(sakura_ink, (0xfa, 0xe8, 0xf0)) >= 7.0,
+            "sakura pastel ink contrast too low: {sakura_ink:?}"
+        );
+
+        // 5. Latte Linen -> dark ink (>= 7:1 on #e5dac9)
+        std::fs::write(
+            &shell_p,
+            r##"{"shell":"light","mode":"light","taskbar_bg":"#e5dac9","accent":"#5e7a52"}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"accent":false,"colors":{"background":"#e5dac9","text":"#261e18"}}"##,
+        )
+        .unwrap();
+        let latte_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert!(
+            theme::contrast_ratio_rgb(latte_ink, (0xe5, 0xda, 0xc9)) >= 7.0,
+            "latte linen ink contrast too low: {latte_ink:?}"
+        );
+
+        // 6. Plain shell: "light" (no taskbar background) -> crisp dark ink (0x1a, 0x1d, 0x26)
+        std::fs::write(&shell_p, r##"{"shell":"light"}"##).unwrap();
+        std::fs::write(&tb_p, r##"{}"##).unwrap();
+        let plain_light_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert_eq!(plain_light_ink, (0x1a, 0x1d, 0x26));
+        for bg in [
+            (0xe5, 0xef, 0xfb),
+            (0xef, 0xe4, 0xd2),
+            (0xfa, 0xe8, 0xf0),
+        ] {
+            assert!(
+                theme::contrast_ratio_rgb(plain_light_ink, bg) >= 7.0,
+                "plain light ink contrast too low on {bg:?}"
+            );
+        }
+
+        // 7. Low-contrast colors.text on light taskbar falls back to contrast_ink
+        std::fs::write(&shell_p, r##"{"shell":"light"}"##).unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"colors":{"background":"#e5effb","text":"#ffffff"}}"##,
+        )
+        .unwrap();
+        let fallback_ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert!(theme::contrast_ratio_rgb(fallback_ink, (0xe5, 0xef, 0xfb)) >= 7.0);
+
+        // 8. Accent taskbar uses contrast_ink(accent_rgb)
+        std::fs::write(&shell_p, r##"{"shell":"dark","accent":"#ffd700"}"##).unwrap();
+        std::fs::write(&tb_p, r##"{"accent":true}"##).unwrap();
+        assert_eq!(
+            clipboard_tray_ink_from_files(&shell_p, &tb_p),
+            theme::contrast_ink((0xff, 0xd7, 0x00))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_light_theme_argb32_pixmap_paints_dark_ink_not_white() {
+        let dir = temp_theme_dir("pixmap");
+        let shell_p = dir.join("theme.json");
+        let tb_p = dir.join("taskbar-config.json");
+        std::fs::write(&shell_p, r##"{"shell":"light"}"##).unwrap();
+        std::fs::write(
+            &tb_p,
+            r##"{"colors":{"background":"#e5effb","text":"#1e2a38"}}"##,
+        )
+        .unwrap();
+
+        let ink = clipboard_tray_ink_from_files(&shell_p, &tb_p);
+        assert_eq!(ink, (0x1e, 0x2a, 0x38));
+        let maps = build_clipboard_pixmaps_ink(ink);
+        assert_eq!(maps.len(), 2);
+
+        // Clip top pixel (6, 1) and three interior lines (y = 6, 9, 12 at x = 6) on 16x16
+        for (x, y) in [(6usize, 1usize), (6, 6), (6, 9), (6, 12)] {
+            let off = (y * 16 + x) * 4;
+            let px = &maps[0].2[off..off + 4];
+            assert_eq!(px, &[0xff, ink.0, ink.1, ink.2]);
+            assert_ne!(px, &[0xff, 0xff, 0xff, 0xff]);
+        }
+
+        // Verify 32x32 also paints dark ink (never pure white) on opaque pixels
+        let opaque_32: Vec<&[u8; 4]> = maps[1]
+            .2
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] == 0xff)
+            .collect();
+        assert!(!opaque_32.is_empty());
+        assert!(opaque_32
+            .iter()
+            .all(|p| (p[1], p[2], p[3]) == (ink.0, ink.1, ink.2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

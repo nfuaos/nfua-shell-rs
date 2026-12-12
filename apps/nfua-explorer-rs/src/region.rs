@@ -506,10 +506,10 @@ impl RegionFmt {
         if ts <= 0 {
             return String::new();
         }
-        let mut t = ts as libc::time_t;
+        let t = ts as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         // SAFETY: `localtime_r` writes into our stack-allocated `tm` thread-safely.
-        let ok = unsafe { !libc::localtime_r(&mut t, &mut tm).is_null() };
+        let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
         let (year, month, day, hour, min, sec) = if ok {
             (
                 tm.tm_year + 1900,

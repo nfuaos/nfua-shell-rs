@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.HwSetup1
+Exec=/usr/libexec/nfua/nfua-helperd --service hwsetup
+User=root
+SystemdService=nfua-helperd@hwsetup.service

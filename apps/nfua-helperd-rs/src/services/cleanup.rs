@@ -10,13 +10,15 @@ use crate::error::{HelperError, Result};
 use crate::runner::{Output, Runner, Tool};
 use crate::Config;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use zbus::message::Body;
 
 const CLEAN: &str = "io.github.nfuaos.cleanup.clean";
+const CLEAN_KERNELS: &str = "io.github.nfuaos.cleanup.kernels";
+const CLEAN_JOURNAL: &str = "io.github.nfuaos.cleanup.journal";
 const SERVICE_VERSION: &str = "1.0";
 
 const METHODS: &[Method] = &[
@@ -104,6 +106,14 @@ enum Job {
 
 fn invalid<T>(m: impl Into<String>) -> Result<T> {
     Err(HelperError::invalid(m))
+}
+
+fn is_missing_binary_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("no such file or directory")
+        || low.contains("os error 2")
+        || low.contains("not found")
+        || low.contains("not there")
 }
 
 fn names(opts: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>> {
@@ -211,47 +221,6 @@ fn is_version(s: &str) -> bool {
     version_len(s) == Some(s.len())
 }
 
-/// The kernel version a package belongs to; `None` = not a package of one kernel version (the
-/// packages that always pull in the newest kernel have no version in their name).
-fn kernel_of(package: &str) -> Option<&str> {
-    let rest = package.strip_prefix("linux-")?;
-    let word = |s: &str| {
-        s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
-    };
-    const KINDS: &[&str] =
-        &["image", "modules", "modules-extra", "headers", "tools", "cloud-tools", "buildinfo"];
-    for (i, _) in rest.match_indices('-').collect::<Vec<_>>().into_iter().rev() {
-        let (kind, tail) = (&rest[..i], &rest[i + 1..]);
-        let Some(n) = version_len(tail) else { continue };
-        let flavour = &tail[n..];
-        let flavour_ok = flavour.is_empty()
-            || flavour.strip_prefix('-').is_some_and(|f| f.starts_with(|c: char| c.is_ascii_lowercase()) && word(f) && !f.contains('.'));
-        let plain = kind.strip_suffix("-unsigned").unwrap_or(kind);
-        // Extra driver modules: linux-main-modules-NAME-VERSION, linux-objects-NAME-VERSION, ...
-        let extra = ["main-modules-", "modules-", "objects-", "signatures-"]
-            .iter()
-            .any(|p| kind.strip_prefix(p).is_some_and(word));
-        if flavour_ok && (KINDS.contains(&plain) || extra) {
-            return Some(&tail[..n]);
-        }
-    }
-    None
-}
-
-fn version_key(v: &str) -> Vec<u64> {
-    v.split(['.', '-']).filter_map(|n| n.parse().ok()).collect()
-}
-
-/// Kernels that always stay besides the running one: the newest other one, as the way back. When
-/// the running kernel is not a packaged one, the newest two.
-fn fallbacks(images: &BTreeSet<&str>, running: &str) -> Vec<String> {
-    let mut order: Vec<&str> = images.iter().copied().filter(|v| *v != running).collect();
-    order.sort_by_key(|v| version_key(v));
-    let keep = if images.contains(running) { 1 } else { 2 };
-    order.iter().rev().take(keep).map(|v| v.to_string()).collect()
-}
-
 /// First word after `Purg`, `Remv` or `Inst` in the package manager's simulation.
 fn simulated<'a>(text: &'a str, verbs: &'a [&str]) -> BTreeSet<&'a str> {
     text.lines()
@@ -311,13 +280,14 @@ impl Cleanup {
         }
         let at = self.cfg.path(folder.path());
         let dev = top.stat().map_err(|e| HelperError::failed(e.to_string()))?.st_dev;
+        let mnt = top.mount_id().map_err(|e| HelperError::failed(e.to_string()))?;
         let walked = top.walk(&mut |dir, name, rel, st| {
             match dirfd::kind(st) {
                 libc::S_IFREG => {}
                 libc::S_IFLNK if dir.readlink(name).is_ok_and(|t| link_stays(&at, rel, &t)) => {}
                 _ => return Ok(()),
             }
-            if st.st_dev != dev {
+            if !dir.same_mount_at(name, dev, mnt, st) {
                 return Ok(());
             }
             match dir.unlink(name) {
@@ -382,13 +352,22 @@ impl Cleanup {
     /// Only revisions the snap service itself lists as disabled.
     fn clean_snaps(&self, want: Option<&[String]>) -> Result<Cleaned> {
         let mut res = Cleaned::default();
-        let Ok(list) = self.runner.run(Tool::Snap, &["list", "--all"]) else {
-            res.detail = "snap is not installed".into();
+        let list = match self.runner.run(Tool::Snap, &["list", "--all"]) {
+            Ok(out) => out,
+            Err(e) if is_missing_binary_err(&e) => {
+                res.detail = "snap is not installed".into();
+                res.skipped = want.unwrap_or_default().to_vec();
+                return Ok(res);
+            }
+            Err(e) => return Err(HelperError::failed(e)),
+        };
+        if !list.ok {
+            res.problems.push(format!("snap list: {}", list.why()));
             res.skipped = want.unwrap_or_default().to_vec();
             return Ok(res);
-        };
+        }
         let mut known = BTreeSet::new();
-        for l in list.stdout.lines().skip(1).filter(|_| list.ok) {
+        for l in list.stdout.lines().skip(1) {
             let f: Vec<&str> = l.split_whitespace().collect();
             let [name, _, rev, .., notes] = f.as_slice() else { continue };
             let good = f.len() >= 6
@@ -440,62 +419,68 @@ impl Cleanup {
         Ok(res)
     }
 
-    /// Installed kernel packages by version, with their size.
-    fn kernels(&self) -> Result<BTreeMap<String, (Vec<String>, u64)>> {
-        let out = self.tool(
-            Tool::DpkgQuery,
-            &[
-                "-W", "-f=${Package}\t${Status}\t${Installed-Size}\n", "linux-image-*", "linux-modules-*",
-                "linux-headers-*", "linux-tools-*", "linux-cloud-tools-*", "linux-buildinfo-*",
-                "linux-main-modules-*", "linux-objects-*", "linux-signatures-*",
-            ],
-        )?;
-        // It also "fails" when one of the patterns matches nothing: the list is still complete.
-        let mut found: BTreeMap<String, (Vec<String>, u64)> = BTreeMap::new();
-        for l in out.stdout.lines() {
-            let f: Vec<&str> = l.split('\t').collect();
-            let [package, "install ok installed" | "hold ok installed", size] = f.as_slice() else { continue };
-            if let Some(v) = kernel_of(package) {
-                let e = found.entry(v.to_string()).or_default();
-                e.0.push(package.to_string());
-                e.1 += size.parse::<u64>().unwrap_or(0) * 1024;
-            }
-        }
-        Ok(found)
-    }
-
+    /// Old kernels, chosen by version (`7.0.0-42` or `7.0.0-42-generic`). The choice is made by the shared
+    /// kernel planner (the same one App Installer uses), under App Installer's job lock, so the two never
+    /// run the package manager at once and never disagree about what may go.
     fn clean_kernels(&self, want: &[String]) -> Result<Cleaned> {
-        let release = std::fs::read_to_string(self.cfg.path("/proc/sys/kernel/osrelease")).unwrap_or_default();
-        let release = release.trim();
-        if release.is_empty() {
-            return Err(HelperError::failed("the running kernel could not be told, so no kernel is removed"));
-        }
-        let running = version_len(release).map(|n| &release[..n]).unwrap_or(release);
-        let all = self.kernels()?;
-        let images: BTreeSet<&str> = all
-            .iter()
-            .filter(|(_, (p, _))| p.iter().any(|p| p.starts_with("linux-image-")))
-            .map(|(v, _)| v.as_str())
-            .collect();
-        let back = fallbacks(&images, running);
+        use crate::kernels::{self, Kernels, Policy};
         let mut res = Cleaned::default();
-        let (mut packages, mut size) = (BTreeSet::new(), 0);
+        let state = self.cfg.state_dir("nfua-install");
+        crate::store::ensure_dir(&state, 0o755).map_err(|e| HelperError::failed(e.to_string()))?;
+        let lock = crate::store::lock(&state.join("job.lock"), std::time::Duration::ZERO).map_err(|e| HelperError::failed(e.to_string()))?;
+        let Some(_lock) = lock else {
+            res.problems.push("another package job is running".into());
+            res.detail = "nothing removed".into();
+            return Ok(res);
+        };
+        let settings: Value = std::fs::read(self.cfg.path("/etc/nfua-install/auto.json"))
+            .ok()
+            .and_then(|t| serde_json::from_slice(&t).ok())
+            .unwrap_or(Value::Null);
+        let kp = Kernels::new(&self.cfg, self.runner.clone()).plan(Policy::from_settings(&settings));
+        if kp.refused {
+            let why = kp.value["refuse"]["text"].as_str().unwrap_or("old kernels cannot be removed now");
+            return Err(HelperError::failed(why.to_string()));
+        }
+        let rows: Vec<Value> = kp.value["kernels"].as_array().cloned().unwrap_or_default();
+        let mut chosen: BTreeSet<String> = BTreeSet::new();
+        let mut numbers: BTreeSet<String> = BTreeSet::new();
         for v in want {
-            let why = match all.get(v).filter(|_| is_version(v)) {
-                None => "not installed",
-                Some(_) if v == running => "This is the kernel running now.",
-                Some(_) if back.contains(v) => {
-                    "This is the way back: the newest other kernel, kept in case the running one fails to start."
-                }
-                Some((p, s)) => {
-                    if p.iter().map(|p| packages.insert(p.as_str())).fold(false, |a, b| a | b) {
-                        size += s;
+            let hit = rows.iter().find(|r| {
+                let abi = r["abi"].as_str().unwrap_or("");
+                is_version(v) && (abi == v.as_str() || abi.strip_prefix(v.as_str()).is_some_and(|rest| rest.starts_with('-')))
+                    || abi == v.as_str()
+            });
+            let why = match hit {
+                None => "not installed".to_string(),
+                Some(r) if r["keep"] == true => {
+                    let reasons: Vec<&str> = r["why"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    if reasons.contains(&"running") {
+                        "This is the kernel running now.".into()
+                    } else {
+                        format!("Kept as a way back ({})", reasons.join(", "))
                     }
+                }
+                Some(r) => {
+                    let abi = r["abi"].as_str().unwrap_or("").to_string();
+                    numbers.insert(abi.rsplit_once('-').filter(|_| !abi.contains("-nfua")).map_or(abi.clone(), |(n, _)| n.to_string()));
+                    chosen.insert(abi);
                     continue;
                 }
             };
             res.skipped.push(format!("{}: {why}", brief(v)));
         }
+        let packages: BTreeSet<&str> = kp
+            .packages
+            .iter()
+            .filter(|p| chosen.iter().any(|a| kernels::of_abi(p, a)) || numbers.iter().any(|n| kernels::of_number(p, n)))
+            .map(String::as_str)
+            .collect();
+        let size: u64 = rows
+            .iter()
+            .filter(|r| chosen.contains(r["abi"].as_str().unwrap_or("")))
+            .filter_map(|r| r["bytes"].as_u64())
+            .sum();
         if packages.is_empty() {
             res.detail = "no kernel chosen".into();
             return Ok(res);
@@ -551,7 +536,7 @@ impl Service for Cleanup {
 
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
         match method {
-            "GetInfo" => Ok(Prepared::new(Access::Open, json!({}), |_| {
+            "GetInfo" => Ok(Prepared::new(Access::Probe(None), json!({}), |_| {
                 let ids: Vec<&str> = CATEGORIES.iter().map(|c| c.0).collect();
                 Ok(Reply::Text(json!({"version": SERVICE_VERSION, "categories": ids}).to_string()))
             })),
@@ -560,8 +545,13 @@ impl Service for Cleanup {
             "Clean" => {
                 let (category, options): (String, String) = args(body)?;
                 let job = check_request(&category, &options)?;
+                let action = match job {
+                    Job::Kernels(_) => CLEAN_KERNELS,
+                    Job::Journal(_) => CLEAN_JOURNAL,
+                    _ => CLEAN,
+                };
                 let shown: String = options.chars().take(400).collect();
-                Ok(Prepared::new(Access::Change(CLEAN), json!({"category": category, "options": shown}), move |_| {
+                Ok(Prepared::new(Access::Change(action), json!({"category": category, "options": shown}), move |_| {
                     self.clean(&job).map(|c| Reply::Text(c.json().to_string()))
                 }))
             }
@@ -695,6 +685,8 @@ mod tests {
         b.json("Clean", &("journal", "{}"));
         assert!(run.lines().contains(&"Journalctl --vacuum-time=2weeks".to_string()));
         assert!(run.lines().contains(&"Journalctl --vacuum-size=500M".to_string()));
+        let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        assert_eq!(asked, [CLEAN, CLEAN_JOURNAL, CLEAN_JOURNAL]);
         assert_eq!(parse_size("take up 1.5G in"), Some(3 << 29));
         assert_eq!((parse_size("12 x 7K"), parse_size("none")), (Some(7168), None));
     }
@@ -717,60 +709,85 @@ mod tests {
         let b = bench(&r, MockRunner::new(|_, _| Err("not there".into())));
         assert_eq!(b.json("Clean", &("snaps", "{}"))["detail"], "snap is not installed");
         assert_eq!(b.json("Clean", &("flatpak", "{}"))["detail"], "Flatpak is not installed");
+        // Command timeout / execution error must fail instead of claiming snap is not installed.
+        let b_to = bench(&r, MockRunner::new(|_, _| Err("/usr/bin/snap did not finish in time".into())));
+        assert_eq!(b_to.error("Clean", &("snaps", "{}")), "Failed");
+        // Non-zero exit from `snap list --all` must be reported in problems.
+        let b_err = bench(&r, MockRunner::new(|_, _| fail("cannot communicate with server")));
+        let v = b_err.json("Clean", &("snaps", "{\"revisions\": [\"core=10\"]}"));
+        assert_eq!(v["problems"], json!(["snap list: cannot communicate with server"]));
+        assert_eq!(v["skipped"], json!(["core=10"]));
     }
 
     #[test]
-    fn kernel_package_names() {
-        for (p, v) in [
-            ("linux-image-6.8.0-45-generic", Some("6.8.0-45")),
-            ("linux-image-unsigned-6.8.0-45-generic", Some("6.8.0-45")),
-            ("linux-modules-extra-6.8.0-45-generic", Some("6.8.0-45")),
-            ("linux-headers-6.8.0-45", Some("6.8.0-45")),
-            ("linux-main-modules-zfs-7.0.0-3-generic", Some("7.0.0-3")),
-            ("linux-objects-gfx-595-open-7.0-3-generic", Some("7.0-3")),
-            ("linux-image-generic", None),
-            ("linux-headers-generic-hwe-26.04", None),
-            ("linux-firmware", None),
-            ("linux-image-6.8.0-45-generic;x", None),
-            ("linux-other-6.8.0-45-generic", None),
-            ("bash", None),
-        ] {
-            assert_eq!(kernel_of(p), v, "{p}");
-        }
+    fn kernel_versions() {
         assert!(is_version("6.8.0-45") && !is_version("6.8.0-45x") && !is_version("6-1") && !is_version("1.2.3.4-5"));
-        assert!(version_key("6.10.0-2") > version_key("6.9.0-40"));
     }
 
-    const KERNELS: &str = "linux-image-6.8.0-40-generic\tinstall ok installed\t100\nlinux-modules-6.8.0-40-generic\tinstall ok installed\t100\nlinux-image-6.8.0-41-generic\tinstall ok installed\t100\nlinux-image-6.8.0-45-generic\tinstall ok installed\t100\nlinux-image-6.8.0-39-generic\tdeinstall ok config-files\t100\nlinux-image-generic\tinstall ok installed\t1\n";
+    /// nfua2 running, nfua1, generic 6.8.0-45 (signed), 6.8.0-41, 6.8.0-40 (+ modules), an rc leftover.
+    const KERNELS: &str = "linux-image-7.3.8-nfua2\t7.3.8-nfua2-1\tamd64\tlinux-nfua\tii \t100\n\
+linux-image-7.3.8-nfua1\t7.3.8-nfua1-1\tamd64\tlinux-nfua\tii \t100\n\
+linux-image-6.8.0-45-generic\t6.8.0-45.45\tamd64\tlinux-signed\tii \t100\n\
+linux-image-6.8.0-41-generic\t6.8.0-41.41\tamd64\tlinux-signed\tii \t100\n\
+linux-image-6.8.0-40-generic\t6.8.0-40.40\tamd64\tlinux-signed\tii \t100\n\
+linux-modules-6.8.0-40-generic\t6.8.0-40.40\tamd64\tlinux\tii \t100\n\
+linux-image-6.8.0-39-generic\t6.8.0-39.39\tamd64\tlinux-signed\trc \t100\n\
+linux-image-generic\t6.8.0-45.45\tamd64\tlinux-meta\tii \t1\n";
 
     fn kernel_run(sim: &'static str) -> Arc<MockRunner> {
         MockRunner::new(move |t, a| match (t, a[0]) {
             (Tool::DpkgQuery, _) => ok(KERNELS),
-            (Tool::AptGet, "-s") => ok(sim),
+            (Tool::Dpkg, "--audit") => ok(""),
+            (Tool::AptGet, "-s") => {
+                if sim.is_empty() {
+                    let at = a.iter().position(|w| *w == "purge").unwrap();
+                    return ok(&a[at + 1..].iter().map(|n| format!("Purg {n} [1]")).collect::<Vec<_>>().join("\n"));
+                }
+                ok(sim)
+            }
             _ => ok(""),
         })
     }
 
+    fn kernel_root(tag: &str) -> TempRoot {
+        let r = temp_root(tag);
+        r.write("/proc/1/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n");
+        for abi in ["7.3.8-nfua2", "7.3.8-nfua1", "6.8.0-45-generic", "6.8.0-41-generic", "6.8.0-40-generic"] {
+            r.write(&format!("/boot/vmlinuz-{abi}"), "k");
+            r.write(&format!("/boot/initrd.img-{abi}"), "i");
+            r.write(&format!("/usr/lib/modules/{abi}/modules.dep"), "");
+        }
+        r
+    }
+
     #[test]
-    fn the_running_kernel_and_the_way_back_stay() {
-        let r = temp_root("cl-kern");
-        let ask = "{\"versions\": [\"6.8.0-45\", \"6.8.0-41\", \"6.8.0-39\", \"6.8.0-40\", \"--x\"]}";
-        let run = kernel_run("Purg linux-image-6.8.0-40-generic [1]\nPurg linux-modules-6.8.0-40-generic [1]\n");
+    fn the_shared_planner_decides_which_kernels_may_go() {
+        let r = kernel_root("cl-kern");
+        let ask = "{\"versions\": [\"7.3.8-nfua2\", \"6.8.0-45\", \"6.8.0-41\", \"6.8.0-39\", \"6.8.0-40\", \"--x\"]}";
+        let run = kernel_run("");
         let b = bench(&r, run.clone());
         // Without knowing the running kernel nothing is removed.
         assert_eq!(b.error("Clean", &("kernels", ask)), "Failed");
-        r.write("/proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+        r.write("/proc/sys/kernel/osrelease", "7.3.8-nfua2\n");
         let v = b.json("Clean", &("kernels", ask));
-        assert_eq!((&v["files"], &v["freed"]), (&json!(2), &json!(200 * 1024)));
-        assert_eq!(v["skipped"].as_array().unwrap().len(), 4);
+        assert_eq!((&v["files"], &v["freed"]), (&json!(3), &json!(300 * 1024)), "{v}");
+        let skipped = v["skipped"].as_array().unwrap();
+        assert!(skipped.iter().any(|s| s.as_str().unwrap().starts_with("7.3.8-nfua2: This is the kernel running now.")));
+        assert!(skipped.iter().any(|s| s.as_str().unwrap().contains("secure-boot-fallback")), "{skipped:?}");
         let last = run.lines().pop().unwrap();
         assert_eq!(
             last,
-            "AptGet purge -y -q --no-install-recommends linux-image-6.8.0-40-generic linux-modules-6.8.0-40-generic"
+            "AptGet purge -y -q --no-install-recommends linux-image-6.8.0-40-generic linux-image-6.8.0-41-generic linux-modules-6.8.0-40-generic"
         );
-        // Started from a kernel that is not a package: the newest two stay.
-        r.write("/proc/sys/kernel/osrelease", "9.9.9-custom\n");
-        assert_eq!(b.json("Clean", &("kernels", "{\"versions\": [\"6.8.0-41\"]}"))["files"], 0);
+        let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        assert!(asked.iter().all(|a| a == CLEAN_KERNELS), "{asked:?}");
+        // App Installer's job holds the lock: nothing runs.
+        let lock = crate::store::lock(&r.path("/var/lib/nfua-install/job.lock"), std::time::Duration::ZERO).unwrap().unwrap();
+        let before = run.lines().len();
+        let v = b.json("Clean", &("kernels", "{\"versions\": [\"6.8.0-40\"]}"));
+        assert_eq!(v["detail"], "nothing removed");
+        assert_eq!(run.lines().len(), before);
+        drop(lock);
     }
 
     #[test]
@@ -779,12 +796,12 @@ mod tests {
             "Purg linux-image-6.8.0-40-generic [1]\nRemv desktop [1]\n",
             "Purg linux-image-6.8.0-40-generic [1]\nInst linux-image-6.8.0-50-generic (1)\n",
         ] {
-            let r = temp_root("cl-sim");
-            r.write("/proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+            let r = kernel_root("cl-sim");
+            r.write("/proc/sys/kernel/osrelease", "7.3.8-nfua2\n");
             let run = kernel_run(sim);
             let b = bench(&r, run.clone());
-            let v = b.json("Clean", &("kernels", "{\"versions\": [\"6.8.0-40\"]}"));
-            assert_eq!((&v["detail"], &v["files"]), (&json!("nothing removed"), &json!(0)));
+            // The planner's own simulation already refuses: nothing is removed.
+            assert_eq!(b.error("Clean", &("kernels", "{\"versions\": [\"6.8.0-40\"]}")), "Failed");
             assert!(!run.lines().iter().any(|l| l.starts_with("AptGet purge")));
         }
     }

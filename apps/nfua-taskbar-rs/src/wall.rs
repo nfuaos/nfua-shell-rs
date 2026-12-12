@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::os::fd::RawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -78,6 +79,19 @@ const WINE_PROTON_BINS: &[&str] = &[
     "proton",
     "pressure-vessel-wrap",
     "pressure-vessel-adverb",
+];
+
+/// Permanent system/portal/auth/keyring daemons whose temporary modal dialogs
+/// must vanish cleanly when closed instead of sticking on the Hidden-Process Wall.
+const SYSTEM_PORTAL_PREFIXES: &[&str] = &[
+    "xdg-desktop-portal",
+    "xdg-document-portal",
+    "xdg-permission-store",
+    "polkit",
+    "gcr-prompter",
+    "pinentry",
+    "kwalletd",
+    "gnome-keyring",
 ];
 
 #[derive(Debug, Clone)]
@@ -364,6 +378,104 @@ fn is_resident_cmdline(comm: &str, argv: &[String]) -> bool {
     ours && argv.iter().any(|a| RESIDENT_FLAGS.contains(&a.as_str()))
 }
 
+/// Returns `true` if `name` (WM_CLASS, `/proc/<pid>/comm`, executable basename, or argv[0])
+/// matches a permanent system/portal/auth/keyring service prefix.
+///
+/// Accounts for Linux's 15-byte `/proc/<pid>/comm` truncation (e.g. `xdg-desktop-por`
+/// for `xdg-desktop-portal-gtk`, `xdg-document-po` for `xdg-document-portal`, and
+/// `xdg-permission-` for `xdg-permission-store`).
+pub fn is_system_portal_daemon_name(name: &str) -> bool {
+    let clean = name.trim();
+    let clean = clean.strip_suffix(".desktop").unwrap_or(clean);
+    let low = clean.to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    SYSTEM_PORTAL_PREFIXES.iter().any(|&prefix| {
+        low.starts_with(prefix) || (prefix.len() > 15 && low == prefix[..15])
+    })
+}
+
+/// Pure eligibility gate (unit-testable without `/proc`): returns `true` when a
+/// process must NEVER be added to or kept on the Hidden-Process Wall.
+pub fn should_exclude_from_wall_info(
+    is_protected: bool,
+    app_id: &str,
+    comm: &str,
+    cmdline: &[String],
+    exe: &str,
+) -> bool {
+    if is_protected {
+        return true;
+    }
+    is_system_portal_daemon_name(app_id)
+        || is_system_portal_daemon_name(comm)
+        || is_system_portal_daemon_name(&clean_basename(exe))
+        || cmdline
+            .first()
+            .is_some_and(|a0| is_system_portal_daemon_name(&clean_basename(a0)))
+}
+
+/// Returns `true` if `pid` / `app_id` must NEVER be added to or kept on the
+/// Hidden-Process Wall: resident NFUA shell daemons, any protected process
+/// (`is_protected_pid`), or permanent portal/auth/keyring services.
+pub fn should_exclude_from_wall(pid: u32, app_id: &str) -> bool {
+    if is_resident_shell_daemon(pid, app_id) || is_system_portal_daemon_name(app_id) {
+        return true;
+    }
+    if pid <= 1 || is_protected_pid(pid) {
+        return true;
+    }
+    let comm = read_stat(pid).map(|st| st.comm).unwrap_or_default();
+    let cmdline = read_cmdline(pid);
+    let exe = read_exe(pid);
+    should_exclude_from_wall_info(false, app_id, &comm, &cmdline, &exe)
+}
+
+/// Dismiss a Hidden-Process Wall entry by X11 window ID without killing the underlying
+/// process. Also removes any sibling Wall entries sharing the same PID and cleans up
+/// `window_order`.
+pub fn dismiss_wall_entry(
+    wall_entries: &mut HashMap<Window, WallEntry>,
+    window_order: &mut Vec<Window>,
+    xid: Window,
+) -> Option<WallActionResult> {
+    let removed = wall_entries.remove(&xid)?;
+    let pid = removed.pid;
+    let mut removed_xids = vec![xid];
+    if pid > 1 {
+        let siblings: Vec<Window> = wall_entries
+            .iter()
+            .filter_map(|(&wx, we)| (we.pid == pid).then_some(wx))
+            .collect();
+        for wx in siblings {
+            wall_entries.remove(&wx);
+            removed_xids.push(wx);
+        }
+    }
+    window_order.retain(|w| !removed_xids.contains(w));
+    Some(WallActionResult {
+        action: "dismiss".into(),
+        pid,
+        ok: true,
+        refused: false,
+        reason: String::new(),
+        signals: Vec::new(),
+    })
+}
+
+/// Dismiss all Hidden-Process Wall entries for `pid` without killing the process.
+pub fn dismiss_wall_pid(
+    wall_entries: &mut HashMap<Window, WallEntry>,
+    window_order: &mut Vec<Window>,
+    pid: u32,
+) -> Option<WallActionResult> {
+    let xid = wall_entries
+        .iter()
+        .find_map(|(&wx, we)| (we.pid == pid).then_some(wx))?;
+    dismiss_wall_entry(wall_entries, window_order, xid)
+}
+
 #[derive(Clone)]
 pub struct WallEntry {
     pub xid: Window,
@@ -538,6 +650,123 @@ pub fn check_escalation(entry: &mut WallEntry) -> bool {
     false
 }
 
+/// RAII Linux `pidfd_open(2)` handle (`PIDFD_NONBLOCK`, implicitly `O_CLOEXEC`).
+/// Becomes readable (`POLLIN`) in `poll(2)` the instant the monitored process exits,
+/// allowing the taskbar main loop to sleep with 0 periodic wakeups while walled apps sit idle.
+pub struct OwnedPidFd(RawFd);
+
+impl OwnedPidFd {
+    pub fn open(pid: u32) -> Option<Self> {
+        if pid <= 1 {
+            return None;
+        }
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_open,
+                pid as libc::pid_t,
+                libc::PIDFD_NONBLOCK as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            None
+        } else {
+            Some(Self(fd as RawFd))
+        }
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl Drop for OwnedPidFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+/// Tracks one `pidfd` per active `(pid, starttime)` on the R25 Hidden-Process Wall.
+/// Automatically closes fds when wall entries are removed and falls back to 2 s polling
+/// only for entries where `pidfd_open(2)` failed.
+#[derive(Default)]
+pub struct WallPidMonitor {
+    fds: HashMap<(u32, u64), Option<OwnedPidFd>>,
+}
+
+impl WallPidMonitor {
+    pub fn new() -> Self {
+        Self {
+            fds: HashMap::new(),
+        }
+    }
+
+    pub fn sync(&mut self, entries: &HashMap<Window, WallEntry>) {
+        if entries.is_empty() {
+            self.fds.clear();
+            return;
+        }
+        let active: HashSet<(u32, u64)> =
+            entries.values().map(|we| (we.pid, we.starttime)).collect();
+        self.fds.retain(|k, _| active.contains(k));
+        for (pid, starttime) in active {
+            if self.fds.contains_key(&(pid, starttime)) {
+                continue;
+            }
+            let pidfd = OwnedPidFd::open(pid).and_then(|pfd| {
+                // Guard against PID reuse between initial `read_stat` and `pidfd_open`:
+                // if `/proc/<pid>/stat` is still present with a *different* starttime,
+                // this pidfd refers to an unrelated recycled process — drop it.
+                if let Some(st) = read_stat(pid) {
+                    if st.starttime != starttime {
+                        return None;
+                    }
+                }
+                Some(pfd)
+            });
+            self.fds.insert((pid, starttime), pidfd);
+        }
+    }
+
+    /// Append one `POLLIN` entry per open pidfd to `out`, returning the matching `(pid, starttime)`
+    /// keys in the exact same order.
+    pub fn append_poll_fds(&self, out: &mut Vec<libc::pollfd>) -> Vec<(u32, u64)> {
+        let mut keys = Vec::with_capacity(self.fds.len());
+        for (&key, opt_fd) in &self.fds {
+            if let Some(ref pfd) = opt_fd {
+                out.push(libc::pollfd {
+                    fd: pfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// True only if `pidfd_open` failed (or was downgraded) for at least one walled PID.
+    pub fn has_fallback_pids(&self) -> bool {
+        self.fds.values().any(|v| v.is_none())
+    }
+
+    /// Close a pidfd and fall back to slow polling if it ever reports a spurious event
+    /// while the process is still alive (prevents any busy-loop on `poll(2)`).
+    pub fn downgrade_to_fallback(&mut self, key: (u32, u64)) {
+        if let Some(slot) = self.fds.get_mut(&key) {
+            *slot = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn tracked_count(&self) -> usize {
+        self.fds.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +793,208 @@ mod tests {
         assert!(resident("nfua-brand-new", "nfua-brand-new --daemon"), "later programs need no entry");
         assert!(!resident("nfua-notepad", "/usr/bin/nfua-notepad notes.txt"), "an ordinary window");
         assert!(!resident("game", "./game --daemon"), "not one of ours");
+    }
+
+    #[test]
+    fn protected_and_portal_daemons_never_go_on_the_wall() {
+        // Protected PIDs (PID 1 and self) must never be kept on the Wall.
+        assert!(should_exclude_from_wall(1, "ordinary-app"));
+        assert!(should_exclude_from_wall(std::process::id(), "ordinary-app"));
+        assert!(should_exclude_from_wall_info(
+            true,
+            "ordinary-app",
+            "ordinary-app",
+            &[],
+            "",
+        ));
+
+        // Portal, polkit, prompt, and keyring services must never stick on the Wall,
+        // whether matched by WM_CLASS (app_id), full comm, 15-char kernel comm, argv[0], or exe.
+        let portal_names = [
+            "xdg-desktop-portal",
+            "xdg-desktop-portal-gtk",
+            "xdg-desktop-portal-kde",
+            "xdg-desktop-portal-gtk.desktop",
+            "xdg-document-portal",
+            "xdg-permission-store",
+            "polkit-gnome-authentication-agent-1",
+            "polkit-kde-authentication-agent-1",
+            "gcr-prompter",
+            "pinentry",
+            "pinentry-gtk-2",
+            "pinentry-qt",
+            "kwalletd5",
+            "kwalletd6",
+            "gnome-keyring-daemon",
+        ];
+        for name in portal_names {
+            assert!(
+                should_exclude_from_wall(0, name),
+                "{name} must be excluded by app_id"
+            );
+            assert!(
+                should_exclude_from_wall_info(false, "dialog", name, &[], ""),
+                "{name} must be excluded by comm"
+            );
+            let comm15: String = name.chars().take(15).collect();
+            assert!(
+                should_exclude_from_wall_info(false, "dialog", &comm15, &[], ""),
+                "{name} (15-char comm `{comm15}`) must be excluded"
+            );
+            let exe = format!("/usr/libexec/{name}");
+            assert!(
+                should_exclude_from_wall_info(false, "dialog", "worker", std::slice::from_ref(&exe), ""),
+                "{name} must be excluded by argv[0]"
+            );
+            assert!(
+                should_exclude_from_wall_info(false, "dialog", "worker", &[], &exe),
+                "{name} must be excluded by exe"
+            );
+        }
+
+        // Ordinary user apps remain eligible for the Hidden-Process Wall.
+        for normal in ["firefox", "steam_app_730", "vlc", "nfua-notepad"] {
+            assert!(
+                !should_exclude_from_wall_info(
+                    false,
+                    normal,
+                    normal,
+                    &[format!("/usr/bin/{normal}")],
+                    &format!("/usr/bin/{normal}"),
+                ),
+                "{normal} must remain eligible for the Wall"
+            );
+        }
+    }
+
+    #[test]
+    fn dismiss_wall_entry_and_pid_remove_cleanly() {
+        let mk_entry = |xid: Window, pid: u32, app: &str| WallEntry {
+            xid,
+            pid,
+            starttime: 100,
+            comm: app.into(),
+            app_id: app.into(),
+            title: app.into(),
+            icon: None,
+            is_game: false,
+            game_reason: String::new(),
+            steam_app_id: None,
+            pending_until: None,
+            kill_escalate_at: None,
+        };
+
+        let mut entries: HashMap<Window, WallEntry> = HashMap::new();
+        entries.insert(101, mk_entry(101, 5001, "stuck-app"));
+        entries.insert(102, mk_entry(102, 5001, "stuck-app"));
+        entries.insert(201, mk_entry(201, 5002, "other-app"));
+        let mut order = vec![101, 102, 201, 999];
+
+        let res = dismiss_wall_entry(&mut entries, &mut order, 101).expect("entry 101 dismissed");
+        assert_eq!(res.action, "dismiss");
+        assert_eq!(res.pid, 5001);
+        assert!(res.ok && !res.refused);
+        assert!(!entries.contains_key(&101));
+        assert!(!entries.contains_key(&102), "sibling wall entry for same PID must also clear");
+        assert!(entries.contains_key(&201), "unrelated wall entry must remain");
+        assert_eq!(order, vec![201, 999]);
+
+        let res2 = dismiss_wall_pid(&mut entries, &mut order, 5002).expect("pid 5002 dismissed");
+        assert_eq!(res2.action, "dismiss");
+        assert_eq!(res2.pid, 5002);
+        assert!(res2.ok);
+        assert!(entries.is_empty());
+        assert_eq!(order, vec![999]);
+
+        assert!(dismiss_wall_entry(&mut entries, &mut order, 101).is_none());
+        assert!(dismiss_wall_pid(&mut entries, &mut order, 5002).is_none());
+    }
+
+    #[test]
+    fn wall_pid_monitor_wakes_on_exit_and_closes_fd_on_removal() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        let st = read_stat(pid).expect("child /proc stat");
+
+        let mut entries: HashMap<Window, WallEntry> = HashMap::new();
+        entries.insert(
+            777,
+            WallEntry {
+                xid: 777,
+                pid,
+                starttime: st.starttime,
+                comm: st.comm,
+                app_id: "sleep".into(),
+                title: "sleep".into(),
+                icon: None,
+                is_game: false,
+                game_reason: String::new(),
+                steam_app_id: None,
+                pending_until: None,
+                kill_escalate_at: None,
+            },
+        );
+
+        let mut mon = WallPidMonitor::new();
+        mon.sync(&entries);
+        assert_eq!(mon.tracked_count(), 1);
+        assert!(!mon.has_fallback_pids(), "pidfd_open should succeed for live child");
+
+        let mut pfds = Vec::new();
+        let keys = mon.append_poll_fds(&mut pfds);
+        assert_eq!(keys, vec![(pid, st.starttime)]);
+        assert_eq!(pfds.len(), 1);
+        let raw_fd = pfds[0].fd;
+
+        // While child is alive, poll(0) must return 0 (no spurious wakeup).
+        let rc_alive = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) };
+        assert_eq!(rc_alive, 0, "live child pidfd must stay quiet in poll");
+
+        // Kill child -> pidfd must become immediately readable (POLLIN).
+        let _ = child.kill();
+        let _ = child.wait();
+        let rc_dead = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+        assert_eq!(rc_dead, 1, "exited child pidfd must wake poll immediately");
+        assert_ne!(pfds[0].revents & libc::POLLIN, 0);
+
+        // Removing the wall entry must drop and close the pidfd cleanly.
+        entries.clear();
+        mon.sync(&entries);
+        assert_eq!(mon.tracked_count(), 0);
+        assert!(!mon.has_fallback_pids());
+        let closed_check = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+        assert_eq!(closed_check, -1, "removed wall entry must close its pidfd");
+    }
+
+    #[test]
+    fn wall_pid_monitor_falls_back_when_pidfd_open_fails() {
+        let mut entries: HashMap<Window, WallEntry> = HashMap::new();
+        entries.insert(
+            888,
+            WallEntry {
+                xid: 888,
+                pid: 0,
+                starttime: 42,
+                comm: "gone".into(),
+                app_id: "gone".into(),
+                title: "gone".into(),
+                icon: None,
+                is_game: false,
+                game_reason: String::new(),
+                steam_app_id: None,
+                pending_until: None,
+                kill_escalate_at: None,
+            },
+        );
+        let mut mon = WallPidMonitor::new();
+        mon.sync(&entries);
+        assert_eq!(mon.tracked_count(), 1);
+        assert!(mon.has_fallback_pids());
+        let mut pfds = Vec::new();
+        let keys = mon.append_poll_fds(&mut pfds);
+        assert!(keys.is_empty() && pfds.is_empty());
     }
 }

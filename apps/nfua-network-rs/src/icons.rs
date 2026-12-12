@@ -60,6 +60,15 @@ pub fn device_bars(dev: &Device) -> u32 {
 }
 
 pub fn adapter_slot(dev: &Device, connectivity: Option<u32>) -> &'static str {
+    if dev.usb_tether.is_some() {
+        if dev.disabled || (!dev.carrier && dev.state != K::ACTIVATED) {
+            return "network.adapter-usb-tether-off";
+        } else if no_internet(dev, connectivity) {
+            return "network.adapter-usb-tether-warn";
+        } else {
+            return "network.adapter-usb-tether";
+        }
+    }
     match dev.kind.as_str() {
         "ethernet" => {
             if dev.disabled || !dev.carrier {
@@ -90,6 +99,13 @@ pub fn link_slot(dev: Option<&Device>, connectivity: Option<u32>) -> String {
     };
     if d.disabled || d.state != K::ACTIVATED {
         return "network.status-link".to_string();
+    }
+    if d.usb_tether.is_some() {
+        return if no_internet(d, connectivity) {
+            "network.adapter-usb-tether-warn".to_string()
+        } else {
+            "network.adapter-usb-tether".to_string()
+        };
     }
     match d.kind.as_str() {
         "ethernet" => {
@@ -298,6 +314,40 @@ fn build_slot_svg(slot: &str, color: &str) -> Option<String> {
 <circle cx="16.0" cy="21.0" r="2.0" fill="COLOR"/>
 </svg>"##
         }
+        "network.adapter-usb-tether" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<g fill="none" stroke="COLOR" stroke-width="1.9" stroke-linecap="butt" stroke-linejoin="miter">
+<rect x="8.5" y="3.2" width="15.0" height="22.8" rx="2.0"/>
+<line x1="13.2" y1="6.4" x2="18.8" y2="6.4" stroke-width="1.5"/>
+<circle cx="16.0" cy="22.8" r="1.1" fill="COLOR" stroke="none"/>
+<line x1="16.0" y1="26.0" x2="16.0" y2="30.2"/>
+<line x1="12.6" y1="29.2" x2="19.4" y2="29.2" stroke-width="1.5"/>
+</g></svg>"##
+        }
+        "network.adapter-usb-tether-warn" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<g fill="none" stroke="COLOR" stroke-width="1.9" stroke-linecap="butt" stroke-linejoin="miter">
+<rect x="6.5" y="3.2" width="14.5" height="22.8" rx="2.0"/>
+<line x1="11.0" y1="6.4" x2="16.5" y2="6.4" stroke-width="1.5"/>
+<line x1="13.8" y1="26.0" x2="13.8" y2="30.0"/>
+</g>
+<polygon points="24.6,17.8 30.8,29.0 18.4,29.0" fill="#f59e0b" stroke="#78350f" stroke-width="0.7" stroke-linejoin="miter"/>
+<line x1="24.6" y1="21.2" x2="24.6" y2="25.0" stroke="#0f172a" stroke-width="1.6" stroke-linecap="butt"/>
+<rect x="23.8" y="26.1" width="1.6" height="1.6" fill="#0f172a"/>
+</svg>"##
+        }
+        "network.adapter-usb-tether-off" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<g fill="none" stroke="COLOR" stroke-width="1.9" stroke-linecap="butt" stroke-linejoin="miter">
+<rect x="6.5" y="3.2" width="14.5" height="22.8" rx="2.0"/>
+<line x1="11.0" y1="6.4" x2="16.5" y2="6.4" stroke-width="1.5"/>
+<line x1="13.8" y1="26.0" x2="13.8" y2="30.0"/>
+</g>
+<circle cx="24.6" cy="24.2" r="5.2" fill="#ef4444" stroke="#7f1d1d" stroke-width="0.7"/>
+<line x1="22.2" y1="21.8" x2="27.0" y2="26.6" stroke="#ffffff" stroke-width="1.75" stroke-linecap="butt"/>
+<line x1="27.0" y1="21.8" x2="22.2" y2="26.6" stroke="#ffffff" stroke-width="1.75" stroke-linecap="butt"/>
+</svg>"##
+        }
         "network.adapter-other" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
 <g fill="none" stroke="COLOR" stroke-width="2.0">
@@ -415,6 +465,9 @@ mod tests {
             "network.adapter-wifi-warn",
             "network.adapter-wifi-off",
             "network.adapter-vpn",
+            "network.adapter-usb-tether",
+            "network.adapter-usb-tether-warn",
+            "network.adapter-usb-tether-off",
             "network.adapter-other",
             "network.wifi-4",
             "network.wifi-2-lock",
@@ -435,7 +488,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("slot {slot} failed"));
             assert_eq!(pix.w, 32);
             assert_eq!(pix.h, 32);
-            assert!(pix.rgba.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(pix.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         }
     }
 }

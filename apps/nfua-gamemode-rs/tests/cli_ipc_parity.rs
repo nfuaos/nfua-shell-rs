@@ -240,7 +240,8 @@ fn cli_keys_get_set_status_and_error_codes() {
     let rlo = env.cmd(true).arg("--launch-option").output().unwrap();
     assert_eq!(rlo.status.code(), Some(0));
     let lo = String::from_utf8_lossy(&rlo.stdout);
-    assert!(lo.contains("MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,no_display,"));
+    assert!(lo.contains("MANGOHUD=1 MANGOHUD_CONFIG=read_cfg,output_folder="));
+    assert!(!lo.contains("no_display"));
     assert!(lo.trim().ends_with("nfua-gamemode --run %command%"));
 
     let rcol = env.cmd(true).arg("--collect").output().unwrap();

@@ -16,19 +16,11 @@ pub const AGENT_GATE: &str =
 pub const READONLY_GATE: &str =
     "Read-only mode ($NFUA_SECURITY_READONLY): nothing is opened or saved.";
 
-/// Built-in default automation marker prefixes (kept in ASCII byte form so source code
-/// contains zero literal third-party agent identifiers).
-const BUILTIN_PREFIXES: &[&[u8]] = &[
-    &[67, 76, 65, 85, 68, 69],
-    &[65, 78, 84, 73, 71, 82, 65, 86, 73, 84, 89, 95],
-    &[65, 71, 89, 95],
-];
-
+/// Extra plain marker prefixes from an installed `automation.txt` (`prefix NAME` lines). The
+/// built-in agent-session prefixes are matched by hash in `agent_gate`, so the binary carries
+/// none of their names.
 fn load_automation_prefixes(env_map: Option<&HashMap<String, String>>) -> Vec<String> {
-    let mut prefixes: Vec<String> = BUILTIN_PREFIXES
-        .iter()
-        .filter_map(|b| std::str::from_utf8(b).ok().map(String::from))
-        .collect();
+    let mut prefixes: Vec<String> = Vec::new();
 
     let mut candidates = Vec::new();
     let custom_file = match env_map {
@@ -59,10 +51,7 @@ fn load_automation_prefixes(env_map: Option<&HashMap<String, String>>) -> Vec<St
 }
 
 fn is_automation_entry(key: &str, val: &str, prefixes: &[String]) -> bool {
-    if key == "NFUA_AUTOMATION" && !val.is_empty() && val != "0" {
-        return true;
-    }
-    !val.is_empty() && prefixes.iter().any(|p| key.starts_with(p.as_str()))
+    nfua_common_rs::agent_gate::is_agent_env_pair_with(key.as_bytes(), val.as_bytes(), prefixes)
 }
 
 /// True when running inside a test harness (`NFUA_HIDDEN_DISPLAY`, `NFUA_HARNESS`,
@@ -156,12 +145,16 @@ mod tests {
         ro.insert("NFUA_SECURITY_READONLY".into(), "1".into());
         assert!(gate_env(&ro).unwrap().contains("Read-only mode"));
 
-        for raw_prefix in BUILTIN_PREFIXES {
+        // The built-in agent-session prefixes (matched by hash in agent_gate) and the neutral marker.
+        for k in ["CLAUDE_TEST_MARKER", "ANTIGRAVITY_TEST_MARKER", "AGY_TEST_MARKER", "NFUA_AGENT_READONLY"] {
             let mut m = clean.clone();
-            let k = format!("{}_TEST_MARKER", std::str::from_utf8(raw_prefix).unwrap());
-            m.insert(k, "1".into());
-            assert!(gate_env(&m).unwrap().contains("automation session"));
+            m.insert(k.into(), "1".into());
+            assert!(gate_env(&m).unwrap().contains("automation session"), "{k}");
         }
+        // An empty value is not a marker.
+        let mut empty = clean.clone();
+        empty.insert("CLAUDE_TEST_MARKER".into(), String::new());
+        assert_eq!(gate_env(&empty), None);
     }
 
     #[test]

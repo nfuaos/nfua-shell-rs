@@ -5,6 +5,7 @@
 //! disconnect warning), VPN/WireGuard cards, `Network & Internet settings` link, and Wi-Fi /
 //! Airplane mode quick tiles onto an offscreen MIT-SHM surface at any HiDPI scale (100–200%).
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
@@ -16,9 +17,16 @@ use serde_json::{json, Value};
 
 use crate::icons::{draw_checkbox, draw_eye_icon, draw_net_icon, NetIcon};
 use crate::nm_dbus::NetAction;
+use crate::pingcard::{PingCardData, Tier, BTN_AGAIN, BTN_FIRST, BTN_RUNNING};
 use crate::state::{flyout_bars, NetState, SecretString, LAST_ONE_WARNING};
 
 pub const FLYOUT_LOGICAL_W: i32 = 360;
+const PING_MARGIN: i32 = 8;
+const PING_PAD: i32 = 10;
+const PING_HEAD_H: i32 = 26;
+const PING_BADGE_H: i32 = 18;
+const PING_ROW_H: i32 = 24;
+const PING_ROW_GAP: i32 = 4;
 const XK_BACKSPACE: u32 = 0xff08;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +79,8 @@ pub enum HitTarget {
     SettingsLink,
     TileWifi,
     TileAirplane,
+    /// Ping card button: fires on mouse-up only (see [`FlyoutView::ping_button_at`]).
+    PingAll,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +137,10 @@ pub struct FlyoutPalette {
     pub tile_on_hover: (u8, u8, u8),
     pub on_tile_on: (u8, u8, u8),
     pub accent: (u8, u8, u8),
+    pub card_bg: (u8, u8, u8),
+    pub good: (u8, u8, u8),
+    pub fair: (u8, u8, u8),
+    pub bad: (u8, u8, u8),
 }
 
 impl FlyoutPalette {
@@ -158,6 +172,10 @@ impl FlyoutPalette {
                 tile_on_hover: (0xb0, 0xd7, 0xf5),
                 on_tile_on: (0x00, 0x00, 0x00),
                 accent,
+                card_bg: (0xf8, 0xf8, 0xf8),
+                good: (0x0b, 0x7a, 0x0b),
+                fair: (0x9a, 0x5b, 0x00),
+                bad: (0xc4, 0x16, 0x2b),
             }
         } else {
             Self {
@@ -187,6 +205,10 @@ impl FlyoutPalette {
                 ),
                 on_tile_on: theme::contrast_ink(accent),
                 accent,
+                card_bg: (0x27, 0x27, 0x27),
+                good: (0x5f, 0xd0, 0x6a),
+                fair: (0xff, 0xb9, 0x3a),
+                bad: (0xff, 0x5c, 0x6c),
             }
         }
     }
@@ -216,6 +238,12 @@ pub struct FlyoutView {
     pub password_eye_rect: Option<PhysRect>,
     pub total_h_px: i32,
     pub list_area_rect: PhysRect,
+    /// Live ping card contents (set by the UI loop before every paint; `None` = no card).
+    pub ping: Option<PingCardData>,
+    /// Left button went down on the ping button and has not been released yet.
+    pub ping_pressed: bool,
+    pub ping_btn_rect: Option<PhysRect>,
+    pub ping_card_rect: Option<PhysRect>,
 }
 
 impl Default for FlyoutView {
@@ -250,6 +278,10 @@ impl FlyoutView {
             password_eye_rect: None,
             total_h_px: 200,
             list_area_rect: PhysRect { x: 0, y: 0, w: 0, h: 0 },
+            ping: None,
+            ping_pressed: false,
+            ping_btn_rect: None,
+            ping_card_rect: None,
         }
     }
 
@@ -261,6 +293,7 @@ impl FlyoutView {
         self.password_cursor = 0;
         self.password_visible = false;
         self.pending_autoconnect = true;
+        self.ping_pressed = false;
         self.scroll_px = 0;
         self.scrollbar = None;
         self.dragging_scrollbar = None;
@@ -366,6 +399,9 @@ impl FlyoutView {
             footer_h += s(1) + s(16) + (state.vpns.len() as i32) * card_h
                 + ((state.vpns.len().saturating_sub(1)) as i32) * s(4);
         }
+        if self.ping.is_some() {
+            footer_h += Self::ping_block_h(scale);
+        }
         if state.settings_ok {
             let (_, _, link_lh) = text.line_metrics(13.3, scale, FontRole::UiRegular);
             footer_h += s(1) + pad_y * 2 + link_lh + s(2) + dim_lh;
@@ -464,6 +500,8 @@ impl FlyoutView {
         self.airplane_tile_rect = None;
         self.password_rect = None;
         self.password_eye_rect = None;
+        self.ping_btn_rect = None;
+        self.ping_card_rect = None;
 
         surf.clear(pal.bg);
 
@@ -513,20 +551,20 @@ impl FlyoutView {
                     }
                 }
                 let word = if up {
-                    if state.internet() { "Connected" } else { "No internet" }
+                    if state.internet() { i18n::tr("Connected") } else { i18n::tr("No internet") }
                 } else {
                     match d.state {
-                        crate::state::DeviceState::Connecting => "Connecting",
-                        crate::state::DeviceState::Disconnecting => "Disconnecting",
-                        _ => "Not connected",
+                        crate::state::DeviceState::Connecting => i18n::tr("Connecting"),
+                        crate::state::DeviceState::Disconnecting => i18n::tr("Disconnecting"),
+                        _ => i18n::tr("Not connected"),
                     }
                 };
                 let title = if d.connection.is_empty() {
-                    format!("Ethernet ({})", d.iface)
+                    format!("{} ({})", i18n::tr("Ethernet"), d.iface)
                 } else {
                     d.connection.clone()
                 };
-                let sub = format!("Ethernet — {word}");
+                let sub = format!("{} — {word}", i18n::tr("Ethernet"));
                 let icon = if up {
                     if state.internet() {
                         NetIcon::Wired
@@ -560,7 +598,7 @@ impl FlyoutView {
                         ey += s(12);
                         let (r_yes, r_no) = self.draw_two_buttons(
                             surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                            "Disconnect anyway", "Cancel",
+                            i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                         );
                         self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                         self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -569,9 +607,9 @@ impl FlyoutView {
                     } else if !d.state.is_busy() {
                         ey += s(12);
                         let (lbl, name, target) = if up {
-                            ("Disconnect", "disconnect", HitTarget::RowDisconnect(rid.clone()))
+                            (i18n::tr("Disconnect"), "disconnect", HitTarget::RowDisconnect(rid.clone()))
                         } else {
-                            ("Connect", "connect", HitTarget::RowConnect(rid.clone()))
+                            (i18n::tr("Connect"), "connect", HitTarget::RowConnect(rid.clone()))
                         };
                         let br = self.draw_single_button(surf, text, &pal, content_right - pad_x, ey, btn_h, scale, lbl);
                         self.hits.push(HitRegion { rect: br, target });
@@ -641,16 +679,23 @@ impl FlyoutView {
                         }
                     }
 
-                    let mut sub = if ap.active {
-                        if state.internet() { "Connected" } else { "No internet" }.to_string()
+                    let sub = if ap.active {
+                        if ap.secure {
+                            if state.internet() {
+                                i18n::tr("Connected, secured").to_string()
+                            } else {
+                                i18n::tr("No internet, secured").to_string()
+                            }
+                        } else if state.internet() {
+                            i18n::tr("Connected").to_string()
+                        } else {
+                            i18n::tr("No internet").to_string()
+                        }
                     } else if ap.secure {
-                        "Secured".to_string()
+                        i18n::tr("Secured").to_string()
                     } else {
-                        "Open".to_string()
+                        i18n::tr("Open").to_string()
                     };
-                    if ap.active && ap.secure {
-                        sub.push_str(", secured");
-                    }
                     let icon = NetIcon::Wifi {
                         bars: flyout_bars(ap.signal),
                         locked: ap.secure,
@@ -682,7 +727,7 @@ impl FlyoutView {
                             ey += s(12);
                             let (r_yes, r_no) = self.draw_two_buttons(
                                 surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                "Disconnect anyway", "Cancel",
+                                i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                             self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -713,7 +758,7 @@ impl FlyoutView {
                             let ty = ey + (eh - dim_lh) / 2 + dim_asc;
                             if self.password.is_empty() {
                                 let ph_txt = text.elide_right(
-                                    "Enter the network security key",
+                                    i18n::tr("Enter the network security key"),
                                     (text_max_x - text_x).max(s(20)),
                                     12.0,
                                     scale,
@@ -754,7 +799,7 @@ impl FlyoutView {
                             ey += eh + s(12);
                             let (r_next, r_can) = self.draw_two_buttons(
                                 surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                "Next", "Cancel",
+                                i18n::tr("Next"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion {
                                 rect: r_next,
@@ -770,14 +815,14 @@ impl FlyoutView {
                             let cb_x = border + pad_x + icon_sz + icon_gap;
                             let cb_y = ey + (s(18) - cb_sz) / 2;
                             let checked = if ap.known { ap.autoconnect } else { self.pending_autoconnect };
-                            draw_checkbox(surf, cb_x, cb_y, cb_sz, checked, true, pal.accent, pal.light);
+                            draw_checkbox(surf, (cb_x, cb_y), cb_sz, checked, true, pal.accent, pal.light);
                             let lbl_x = cb_x + cb_sz + s(8);
                             surf.draw_text(
                                 text,
                                 lbl_x,
                                 ey + (s(18) - dim_lh) / 2 + dim_asc,
                                 content_right - pad_x,
-                                "Connect automatically",
+                                i18n::tr("Connect automatically"),
                                 12.0,
                                 scale,
                                 FontRole::UiRegular,
@@ -797,7 +842,7 @@ impl FlyoutView {
                             ey += s(18) + s(12);
 
                             // Action buttons: Connect/Disconnect (+ Forget if known)
-                            let primary_lbl = if ap.active { "Disconnect" } else { "Connect" };
+                            let primary_lbl = if ap.active { i18n::tr("Disconnect") } else { i18n::tr("Connect") };
                             let primary_name = if ap.active { "disconnect" } else { "connect" };
                             let primary_target = if ap.active {
                                 HitTarget::RowDisconnect(rid.clone())
@@ -807,7 +852,7 @@ impl FlyoutView {
                             if ap.known {
                                 let (r_pri, r_fgt) = self.draw_two_buttons(
                                     surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                    primary_lbl, "Forget",
+                                    primary_lbl, i18n::tr("Forget"),
                                 );
                                 self.hits.push(HitRegion { rect: r_pri, target: primary_target });
                                 self.hits.push(HitRegion {
@@ -856,13 +901,13 @@ impl FlyoutView {
 
         if !drew_rows {
             let empty_msg = if !state.ok {
-                "No information from NetworkManager"
+                i18n::tr("No information from NetworkManager")
             } else if state.wifi_hw && !state.wifi_on {
-                "Wi-Fi is turned off"
+                i18n::tr("Wi-Fi is turned off")
             } else if !state.wifi_hw {
-                "Ethernet cable unplugged"
+                i18n::tr("Ethernet cable unplugged")
             } else {
-                "No networks found"
+                i18n::tr("No networks found")
             };
             surf.draw_text(
                 text,
@@ -934,7 +979,7 @@ impl FlyoutView {
                 cy += s(12);
                 let (r_yes, r_no) = self.draw_two_buttons(
                     surf, text, &pal, pw - border - pad_x, cy, btn_h, scale,
-                    "Disconnect anyway", "Cancel",
+                    i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                 );
                 self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                 self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -967,7 +1012,7 @@ impl FlyoutView {
                     pal.light,
                 );
 
-                let btn_lbl = if v.active { "Disconnect" } else { "Connect" };
+                let btn_lbl = if v.active { i18n::tr("Disconnect") } else { i18n::tr("Connect") };
                 let blw = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiRegular);
                 let bw = blw + s(24);
                 let bh = s(26);
@@ -995,11 +1040,11 @@ impl FlyoutView {
                 let max_tw = (bx - s(8) - tx).max(s(40));
                 let kind_lbl = if v.kind == "wireguard" { "WireGuard" } else { "VPN" };
                 let sub = if v.state == "activating" {
-                    "Connecting...".to_string()
+                    i18n::tr("Connecting...").to_string()
                 } else if v.state == "deactivating" {
-                    "Disconnecting...".to_string()
+                    i18n::tr("Disconnecting...").to_string()
                 } else if v.active {
-                    format!("{kind_lbl} — Connected")
+                    format!("{kind_lbl} — {}", i18n::tr("Connected"))
                 } else {
                     kind_lbl.to_string()
                 };
@@ -1027,7 +1072,12 @@ impl FlyoutView {
             fy += s(8);
         }
 
-        // --- 5. "Network & Internet settings" link ---
+        // --- 5. Live multi-server ping & link card ---
+        if let Some(card) = self.ping.clone() {
+            fy = self.draw_ping_card(surf, text, &pal, &card, fy, pw, border, scale);
+        }
+
+        // --- 6. "Network & Internet settings" link ---
         if state.settings_ok {
             surf.fill_rect(border, fy, pw - border * 2, s(1).max(1), pal.line);
             fy += s(1).max(1);
@@ -1047,14 +1097,14 @@ impl FlyoutView {
                 border + pad_x,
                 fy + pad_y + link_asc,
                 pw - border - pad_x,
-                "Network & Internet settings",
+                i18n::tr("Network & Internet settings"),
                 13.3,
                 scale,
                 FontRole::UiRegular,
                 lcol,
             );
             let sub_txt = text.elide_right(
-                "Change settings, such as making a connection metered.",
+                i18n::tr("Change settings, such as making a connection metered."),
                 pw - border * 2 - pad_x * 2,
                 12.0,
                 scale,
@@ -1079,11 +1129,14 @@ impl FlyoutView {
             fy += lrect.h;
         }
 
-        // --- 6. Wi-Fi & Airplane mode Quick Tiles ---
+        // --- 7. Wi-Fi & Airplane mode Quick Tiles ---
         if state.wifi_hw {
             let tm = s(4);
-            let air_w = text.measure_width("Airplane mode", 11.5, scale, FontRole::UiRegular) + s(18);
-            let tile_w = s(86).max(air_w);
+            let wifi_lbl = i18n::tr("Wi-Fi");
+            let air_lbl = i18n::tr("Airplane mode");
+            let air_w = text.measure_width(air_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
+            let wifi_w = text.measure_width(wifi_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
+            let tile_w = s(86).max(air_w).max(wifi_w);
             let tile_h = s(64);
             let ty = fy + tm;
 
@@ -1096,7 +1149,7 @@ impl FlyoutView {
                 &pal,
                 wifi_rect,
                 NetIcon::Wifi { bars: 4, locked: false, warn: false },
-                "Wi-Fi",
+                wifi_lbl,
                 state.wifi_on,
                 scale,
             );
@@ -1106,7 +1159,7 @@ impl FlyoutView {
                 &pal,
                 air_rect,
                 NetIcon::Airplane,
-                "Airplane mode",
+                air_lbl,
                 state.airplane,
                 scale,
             );
@@ -1231,6 +1284,241 @@ impl FlyoutView {
             FontRole::UiRegular,
             pal.text,
         );
+    }
+
+    /// Physical height the ping card block adds to the footer (separator + margins + card).
+    pub fn ping_block_h(scale: f32) -> i32 {
+        let s = |v: i32| ((v as f32) * scale).round() as i32;
+        s(1).max(1) + s(PING_MARGIN) * 2 + Self::ping_card_h(scale)
+    }
+
+    fn ping_card_h(scale: f32) -> i32 {
+        let s = |v: i32| ((v as f32) * scale).round() as i32;
+        s(PING_PAD) * 2
+            + s(PING_HEAD_H)
+            + s(6)
+            + s(PING_BADGE_H)
+            + s(8)
+            + s(PING_ROW_H) * 3
+            + s(PING_ROW_GAP) * 2
+    }
+
+    /// `true` when `(px, py)` is on the ping card button.
+    pub fn ping_button_at(&self, px: i32, py: i32) -> bool {
+        self.ping_btn_rect.is_some_and(|r| r.contains(px, py))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ping_card(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &FlyoutPalette,
+        card: &PingCardData,
+        top: i32,
+        pw: i32,
+        border: i32,
+        scale: f32,
+    ) -> i32 {
+        let s = |v: i32| ((v as f32) * scale).round() as i32;
+        let one = s(1).max(1);
+        let tier_col = |t: Option<Tier>| match t {
+            Some(Tier::Good) => pal.good,
+            Some(Tier::Fair) => pal.fair,
+            Some(Tier::Bad) => pal.bad,
+            None => pal.dim,
+        };
+        surf.fill_rect(border, top, pw - border * 2, one, pal.line);
+        let cx = border + s(12);
+        let cw = pw - border * 2 - s(24);
+        let cy = top + one + s(PING_MARGIN);
+        let ch = Self::ping_card_h(scale);
+        self.ping_card_rect = Some(PhysRect { x: cx, y: cy, w: cw, h: ch });
+        surf.fill_rect(cx, cy, cw, ch, pal.card_bg);
+        surf.stroke_rect(cx, cy, cw, ch, one, pal.line);
+        let pad = s(PING_PAD);
+        let ix = cx + pad;
+        let iw = cw - pad * 2;
+
+        // Header: link square + "Ethernet · 1000 Mbps" + Re-ping button (sharp corners).
+        let hy = cy + pad;
+        let hh = s(PING_HEAD_H);
+        let bh = s(24);
+        let blpx = 12.0;
+        let bw = [BTN_FIRST, BTN_AGAIN, BTN_RUNNING]
+            .iter()
+            .map(|l| text.measure_width(i18n::tr(l), blpx, scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0)
+            + s(20);
+        let brect = PhysRect { x: ix + iw - bw, y: hy + (hh - bh) / 2, w: bw, h: bh };
+        let link_sq = s(8).max(4);
+        let link_ok = !card.link.starts_with("No ");
+        let sq_col = if link_ok { pal.good } else { pal.bad };
+        surf.fill_rect(ix, hy + (hh - link_sq) / 2, link_sq, link_sq, sq_col);
+        let (hasc, hdesc, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
+        let lx = ix + link_sq + s(8);
+        let disp_link = if card.link == "No default route" {
+            i18n::tr("No default route").to_string()
+        } else if card.link == "Ethernet" {
+            i18n::tr("Ethernet").to_string()
+        } else {
+            card.link.clone()
+        };
+        let link_txt = text.elide_right(&disp_link, brect.x - s(8) - lx, 12.5, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            lx,
+            hy + (hh - hasc - hdesc) / 2 + hasc,
+            brect.x - s(4),
+            &link_txt,
+            12.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+
+        let hov = self.hover_xy.is_some_and(|(x, y)| brect.contains(x, y));
+        // Dragged off the button: drawn released (and the release does nothing).
+        let down = self.ping_pressed && hov;
+        let (bbg, bbd, bfg) = if card.running {
+            (pal.card_bg, pal.line, pal.dim)
+        } else if down {
+            (pal.accent, pal.accent, theme::contrast_ink(pal.accent))
+        } else if hov {
+            (pal.btn_bg, pal.accent, pal.text)
+        } else {
+            (pal.btn_bg, pal.btn_hover_border, pal.text)
+        };
+        surf.fill_rect(brect.x, brect.y, brect.w, brect.h, bbg);
+        surf.stroke_rect(brect.x, brect.y, brect.w, brect.h, one, bbd);
+        let btn_tr = i18n::tr(card.button);
+        let btw = text.measure_width(btn_tr, blpx, scale, FontRole::UiBold);
+        let (basc, bdesc, _) = text.line_metrics(blpx, scale, FontRole::UiBold);
+        let off = if down { one } else { 0 };
+        surf.draw_text(
+            text,
+            brect.x + (brect.w - btw) / 2,
+            brect.y + (brect.h - basc - bdesc) / 2 + basc + off,
+            brect.x + brect.w - s(2),
+            btn_tr,
+            blpx,
+            scale,
+            FontRole::UiBold,
+            bfg,
+        );
+        self.ping_btn_rect = Some(brect);
+        self.hits.push(HitRegion { rect: brect, target: HitTarget::PingAll });
+
+        // Jitter / loss badge from the primary ICMP probe.
+        let by = hy + hh + s(6);
+        let bdh = s(PING_BADGE_H);
+        let blab = 11.5;
+        let (dasc, ddesc, _) = text.line_metrics(blab, scale, FontRole::UiBold);
+        let (btxt, bcol) = match &card.summary {
+            Some((t, tier)) => (t.as_str(), tier_col(Some(*tier))),
+            None => (i18n::tr("Jitter … · probing"), pal.dim),
+        };
+        let btw = text.measure_width(btxt, blab, scale, FontRole::UiBold).min(iw - s(12));
+        surf.fill_rect(ix, by, btw + s(14), bdh, pal.bg);
+        surf.fill_rect(ix, by, s(3).max(2), bdh, bcol);
+        surf.draw_text(
+            text,
+            ix + s(9),
+            by + (bdh - dasc - ddesc) / 2 + dasc,
+            ix + iw,
+            btxt,
+            blab,
+            scale,
+            FontRole::UiBold,
+            bcol,
+        );
+        let via = i18n::tr("via DNS 1.1.1.1");
+        let vlab = 11.0;
+        let vw = text.measure_width(via, vlab, scale, FontRole::UiRegular);
+        if btw + s(26) + vw <= iw {
+            let (vasc, vdesc, _) = text.line_metrics(vlab, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                ix + iw - vw,
+                by + (bdh - vasc - vdesc) / 2 + vasc,
+                ix + iw,
+                via,
+                vlab,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+        }
+
+        // 2 x 3 grid: short ICMP names left, wider column for the regional names right.
+        let gy = by + bdh + s(8);
+        let col_gap = s(6);
+        let rh = s(PING_ROW_H);
+        let dot = s(8).max(5);
+        let glpx = 12.0;
+        // Split from the label widths plus a fixed reference value, so the columns never
+        // shift between refreshes; spare room is shared evenly.
+        let avail = iw - col_gap;
+        let ref_val = text.measure_width("999 ms", glpx, scale, FontRole::UiBold);
+        let need = |text: &mut TextEngine, col: usize| {
+            card.rows
+                .iter()
+                .skip(col)
+                .step_by(2)
+                .map(|r| text.measure_width(&i18n::tr_dyn(&r.label), glpx, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0)
+                + ref_val
+                + dot
+                + s(22)
+        };
+        let (need_l, need_r) = (need(text, 0), need(text, 1));
+        let left_w = if need_l + need_r <= avail {
+            need_l + (avail - need_l - need_r) / 2
+        } else {
+            avail * need_l / (need_l + need_r).max(1)
+        };
+        let right_w = avail - left_w;
+        let (nasc, ndesc, _) = text.line_metrics(glpx, scale, FontRole::UiRegular);
+        let (vasc, vdesc, _) = text.line_metrics(glpx, scale, FontRole::UiBold);
+        for (i, row) in card.rows.iter().enumerate().take(6) {
+            let col = (i % 2) as i32;
+            let r = (i / 2) as i32;
+            let x = if col == 0 { ix } else { ix + left_w + col_gap };
+            let col_w = if col == 0 { left_w } else { right_w };
+            let y = gy + r * (rh + s(PING_ROW_GAP));
+            surf.fill_rect(x, y, col_w, rh, pal.bg);
+            let c = tier_col(row.tier);
+            draw_dot(surf, x + s(6), y + (rh - dot) / 2, dot, c);
+            let vw = text.measure_width(&row.value, glpx, scale, FontRole::UiBold);
+            let vx = x + col_w - s(6) - vw;
+            surf.draw_text(
+                text,
+                vx,
+                y + (rh - vasc - vdesc) / 2 + vasc,
+                x + col_w,
+                &row.value,
+                glpx,
+                scale,
+                FontRole::UiBold,
+                c,
+            );
+            let nx = x + s(6) + dot + s(6);
+            let name = text.elide_right(&i18n::tr_dyn(&row.label), (vx - s(4) - nx).max(s(20)), glpx, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                nx,
+                y + (rh - nasc - ndesc) / 2 + nasc,
+                vx - s(2),
+                &name,
+                glpx,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+        }
+        top + Self::ping_block_h(scale)
     }
 
     pub fn cursor_at(&self, px: i32, py: i32) -> CursorKind {
@@ -1445,13 +1733,15 @@ impl FlyoutView {
                 (true, None, false)
             }
             HitTarget::PasswordEntry => (false, None, false),
+            // Fires on the button release in the UI loop, never on the press.
+            HitTarget::PingAll => (false, None, false),
             HitTarget::PasswordEye => {
                 self.password_visible = !self.password_visible;
                 (true, None, false)
             }
             HitTarget::PasswordNext(ssid) => {
                 if self.password.char_len() < 8 {
-                    state.error = "Network security key must be at least 8 characters.".into();
+                    state.error = i18n::tr("Network security key must be at least 8 characters.").into();
                     return (true, None, false);
                 }
                 let secret = SecretString::from_string(self.password.take_into_string());
@@ -1531,7 +1821,7 @@ impl FlyoutView {
         if let Some(ssid) = self.ask_password.clone() {
             if keysym == XK_RETURN {
                 if self.password.char_len() < 8 {
-                    state.error = "Network security key must be at least 8 characters.".into();
+                    state.error = i18n::tr("Network security key must be at least 8 characters.").into();
                     return (true, None, false);
                 }
                 let secret = SecretString::from_string(self.password.take_into_string());
@@ -1675,6 +1965,23 @@ impl FlyoutView {
             "link_rect": self.link_rect.map(|r| r.to_json(win_x, win_y)),
             "wifi_tile_rect": self.wifi_tile_rect.map(|r| r.to_json(win_x, win_y)),
             "airplane_tile_rect": self.airplane_tile_rect.map(|r| r.to_json(win_x, win_y)),
+            "ping_card_rect": self.ping_card_rect.map(|r| r.to_json(win_x, win_y)),
+            "ping_button_rect": self.ping_btn_rect.map(|r| r.to_json(win_x, win_y)),
+            "ping_pressed": self.ping_pressed,
         })
+    }
+}
+
+/// Hard-pixel filled disc (no anti-aliasing, matches the hard-pixel UI text).
+fn draw_dot(surf: &mut ShmSurface, x: i32, y: i32, d: i32, col: (u8, u8, u8)) {
+    let r = d as f32 / 2.0;
+    for row in 0..d {
+        let dy = row as f32 + 0.5 - r;
+        let half = (r * r - dy * dy).max(0.0).sqrt();
+        let x0 = (r - half).round() as i32;
+        let x1 = (r + half).round() as i32;
+        if x1 > x0 {
+            surf.fill_rect(x + x0, y + row, x1 - x0, 1, col);
+        }
     }
 }

@@ -286,50 +286,31 @@ fn tail_that_fits(s: &str, mut fits: impl FnMut(&str) -> bool) -> &str {
 }
 
 fn fmt_mem(b: u64) -> String {
-    if b >= 1024 * 1024 * 1024 {
-        format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else {
-        format!("{:.0} MB", b as f64 / (1024.0 * 1024.0))
-    }
+    crate::i18n::fmt_mem(b)
 }
 
 fn fmt_ms(ms: f64) -> String {
-    if ms >= 1000.0 {
-        format!("{:.2} s", ms / 1000.0)
-    } else {
-        format!("{ms:.0} ms")
-    }
+    crate::i18n::fmt_ms(ms)
 }
 
 fn kind_text(it: &CatalogItem) -> &'static str {
-    if it.scheduled {
-        return "systemd timer. Off = the timer is disabled and stopped at once (disable --now); \
-                the service it runs is never touched, so running it by hand still works.";
-    }
-    match it.kind {
-        ItemKind::Xdg => "Autostart entry (XDG). Off = Hidden=true is added to the file; the file itself stays.",
-        ItemKind::XdgGen => "Autostart entry written by the project itself. Off = the file is kept in NFUA Startup's stash.",
-        ItemKind::KeptOff => "A system autostart entry that is kept off by a user override (Hidden=true). On = the override is moved to NFUA Startup's stash.",
-        ItemKind::UserUnit => "systemd user unit. Off = systemctl --user disable (the unit file stays).",
-        ItemKind::SystemUnit => "systemd system unit. Off = disabled through systemd itself, after the administrator password (the unit file stays).",
-        ItemKind::DropIn => "systemd drop-in. Off = renamed to *.disabled (systemd reads only *.conf).",
-    }
+    crate::i18n::kind_text(it)
 }
 
 fn impact_info(it: &CatalogItem, pal: &Palette) -> (&'static str, Rgb, Rgb) {
     if it.essential {
-        return ("Core shell · Required for desktop", pal.badge_med_bg, pal.badge_med_fg);
+        return (crate::i18n::tr("Core shell · Required for desktop"), pal.badge_med_bg, pal.badge_med_fg);
     }
     if it.kind == ItemKind::KeptOff {
-        return ("Kept off · Compatibility override", pal.badge_info_bg, pal.badge_info_fg);
+        return (crate::i18n::tr("Kept off · Compatibility override"), pal.badge_info_bg, pal.badge_info_fg);
     }
     if it.scheduled {
-        return ("Scheduled · Background timer", pal.badge_info_bg, pal.badge_info_fg);
+        return (crate::i18n::tr("Scheduled · Background timer"), pal.badge_info_bg, pal.badge_info_fg);
     }
     if it.confirm.is_some() || it.warn.is_some() || it.warn_on.is_some() {
-        return ("Important · Review before disabling", pal.badge_info_bg, pal.badge_info_fg);
+        return (crate::i18n::tr("Important · Review before disabling"), pal.badge_info_bg, pal.badge_info_fg);
     }
-    ("Optional · Safe to disable", pal.badge_low_bg, pal.badge_low_fg)
+    (crate::i18n::tr("Optional · Safe to disable"), pal.badge_low_bg, pal.badge_low_fg)
 }
 
 fn status_line(it: &CatalogItem, st: Option<&ItemStatus>, pal: &Palette, include_mem: bool) -> (String, Option<Rgb>) {
@@ -337,17 +318,13 @@ fn status_line(it: &CatalogItem, st: Option<&ItemStatus>, pal: &Palette, include
         return ("…".into(), None);
     };
     if !s.installed {
-        return ("Not installed".into(), None);
+        return (crate::i18n::tr("Not installed").into(), None);
     }
     if let Some(ref only) = s.only {
-        let tail = if it.kind == ItemKind::KeptOff {
-            if s.on_disk { "runs at its login" } else { "kept off" }
-        } else if s.on_disk {
-            "starts at its login"
-        } else {
-            "off"
-        };
-        return (format!("{only} only · {tail}"), Some(pal.other_desktop));
+        return (
+            crate::i18n::format_only_desktop(only, it.kind == ItemKind::KeptOff, s.on_disk),
+            Some(pal.other_desktop),
+        );
     }
     if !s.pids.is_empty() {
         let mut pid_str = s
@@ -367,12 +344,13 @@ fn status_line(it: &CatalogItem, st: Option<&ItemStatus>, pal: &Palette, include
             } else {
                 "RSS"
             };
+            let mem = fmt_mem(pss);
             return (
-                format!("Running · PID {pid_str} · {} {src}", fmt_mem(pss)),
+                crate::i18n::format_running_pid(&pid_str, Some((&mem, src))),
                 Some(pal.green),
             );
         }
-        return (format!("Running · PID {pid_str}"), Some(pal.green));
+        return (crate::i18n::format_running_pid(&pid_str, None), Some(pal.green));
     }
     if it.scheduled {
         if s.active.as_deref() == Some("active") {
@@ -384,44 +362,52 @@ fn status_line(it: &CatalogItem, st: Option<&ItemStatus>, pal: &Palette, include
                 } else {
                     &joined
                 };
-                return (format!("Scheduled · next {trimmed}"), Some(pal.green));
+                return (crate::i18n::format_scheduled_next(trimmed), Some(pal.green));
             }
-            return ("Scheduled".into(), Some(pal.green));
+            return (crate::i18n::tr("Scheduled").into(), Some(pal.green));
         }
         return (
             if !s.on_disk {
-                "Off (not scheduled)".into()
+                crate::i18n::tr("Off (not scheduled)").into()
             } else {
-                "Enabled, timer not running".into()
+                crate::i18n::tr("Enabled, timer not running").into()
             },
             None,
         );
     }
     if it.kind == ItemKind::UserUnit && s.active.as_deref() == Some("active") {
         let lbl = if s.sub.as_deref() == Some("waiting") {
-            "Waiting (timer)"
+            crate::i18n::tr("Waiting (timer)")
         } else {
-            "Active"
+            crate::i18n::tr("Active")
         };
         return (lbl.into(), Some(pal.green));
     }
     if it.oneshot || it.kind == ItemKind::DropIn {
         if it.kind == ItemKind::DropIn {
             return (
-                if s.on_disk { "Active".into() } else { "Off".into() },
+                if s.on_disk { crate::i18n::tr("Active").into() } else { crate::i18n::tr("Off").into() },
                 if s.on_disk { Some(pal.green) } else { None },
             );
         }
         if it.proof_unit.is_some() {
             let ok = s.active.as_deref() == Some("active");
             return (
-                if ok { "Ran at login".into() } else { "Did not run this session".into() },
+                if ok {
+                    crate::i18n::tr("Ran at login").into()
+                } else {
+                    crate::i18n::tr("Did not run this session").into()
+                },
                 if ok { Some(pal.green) } else { None },
             );
         }
         if matches!(it.kind, ItemKind::Xdg | ItemKind::XdgGen) && !s.desktop.is_empty() && !s.unit_loaded {
             return (
-                if s.on_disk { "Starts at login".into() } else { "Off".into() },
+                if s.on_disk {
+                    crate::i18n::tr("Starts at login").into()
+                } else {
+                    crate::i18n::tr("Off").into()
+                },
                 None,
             );
         }
@@ -429,22 +415,26 @@ fn status_line(it: &CatalogItem, st: Option<&ItemStatus>, pal: &Palette, include
             let ok = matches!(s.exit.as_deref(), None | Some("0"))
                 && matches!(s.result.as_deref(), None | Some("success"));
             if ok {
-                return ("Ran at login".into(), Some(pal.green));
+                return (crate::i18n::tr("Ran at login").into(), Some(pal.green));
             }
             return (
-                format!("Ran at login (exit {})", s.exit.as_deref().unwrap_or("?")),
+                crate::i18n::format_ran_exit(s.exit.as_deref().unwrap_or("?")),
                 Some(pal.red),
             );
         }
-        return ("Did not run this session".into(), None);
+        return (crate::i18n::tr("Did not run this session").into(), None);
     }
     if it.kind == ItemKind::KeptOff {
         return (
-            if s.on_disk { "Runs at login".into() } else { "Kept off".into() },
+            if s.on_disk {
+                crate::i18n::tr("Runs at login").into()
+            } else {
+                crate::i18n::tr("Kept off").into()
+            },
             None,
         );
     }
-    ("Not running".into(), Some(pal.not_running))
+    (crate::i18n::tr("Not running").into(), Some(pal.not_running))
 }
 
 fn cost_line(it: &CatalogItem, st: Option<&ItemStatus>) -> String {
@@ -453,20 +443,20 @@ fn cost_line(it: &CatalogItem, st: Option<&ItemStatus>) -> String {
         if let Some(ref c) = s.cost {
             if let Some(cpu_ms) = c.cpu_ms {
                 if !it.oneshot {
-                    parts.push(format!("start {} CPU", fmt_ms(cpu_ms as f64)));
+                    parts.push(crate::i18n::format_cost_start_cpu(&fmt_ms(cpu_ms as f64)));
                 }
             } else if let Some(run_ms) = c.run_ms {
-                parts.push(format!("took {}", fmt_ms(run_ms as f64)));
+                parts.push(crate::i18n::format_cost_took(&fmt_ms(run_ms as f64)));
             }
         } else if let Some(run_ms) = s.run_ms {
             if it.oneshot {
-                parts.push(format!("took {}", fmt_ms(run_ms)));
+                parts.push(crate::i18n::format_cost_took(&fmt_ms(run_ms)));
             }
         }
     }
     let owner = it.owner.trim();
     if !owner.is_empty() && owner != "NFUA OS" {
-        parts.push(owner.to_string());
+        parts.push(crate::i18n::owner_tr(owner).into_owned());
     }
     parts.join(" · ")
 }
@@ -539,14 +529,12 @@ fn fill_rounded_rect(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r: f
 
 fn stroke_rounded_rect(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: Rect,
     r: f32,
     stroke: f32,
     rgb: Rgb,
 ) {
+    let Rect { x, y, w, h } = rect;
     if w <= 0 || h <= 0 || stroke <= 0.0 {
         return;
     }
@@ -669,16 +657,13 @@ fn draw_admin_shield(surf: &mut ShmSurface, cx: i32, cy: i32, size: i32, pal: &P
 
 fn draw_toggle(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: Rect,
     scale: f32,
-    checked: bool,
-    enabled: bool,
-    hover: bool,
+    state: (bool, bool, bool),
     pal: &Palette,
 ) {
+    let Rect { x, y, w, h } = rect;
+    let (checked, enabled, hover) = state;
     let r = h as f32 * 0.5;
     let knob_r = (h as f32 - 6.0 * scale) * 0.5;
     if checked {
@@ -702,7 +687,7 @@ fn draw_toggle(
         } else {
             pal.check_disabled
         };
-        stroke_rounded_rect(surf, x, y, w, h, r, (1.5 * scale).max(1.0), border);
+        stroke_rounded_rect(surf, Rect::new(x, y, w, h), r, (1.5 * scale).max(1.0), border);
         let kx = x as f32 + 3.5 * scale + knob_r;
         let ky = y as f32 + h as f32 * 0.5;
         let knob_col = if hover && enabled {
@@ -722,12 +707,10 @@ fn draw_button(
     rect: Rect,
     label: &str,
     scale: f32,
-    primary: bool,
-    enabled: bool,
-    hover: bool,
-    down: bool,
+    flags: (bool, bool, bool, bool),
     pal: &Palette,
 ) {
+    let (primary, enabled, hover, down) = flags;
     let bg = if primary && enabled {
         if down {
             pal.primary_down
@@ -767,16 +750,24 @@ fn draw_button(
     surf.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
     surf.stroke_rect(rect.x, rect.y, rect.w, rect.h, bw, border);
 
-    let tw = text.measure_width(label, FONT_BASE, scale, FontRole::UiRegular);
+    let max_tw = (rect.w - bw * 4).max(1);
+    let raw_tw = text.measure_width(label, FONT_BASE, scale, FontRole::UiRegular);
+    let (drawn_lbl, tw) = if raw_tw > max_tw {
+        let el = text.elide_right(label, max_tw, FONT_BASE, scale, FontRole::UiRegular);
+        let ew = text.measure_width(&el, FONT_BASE, scale, FontRole::UiRegular);
+        (std::borrow::Cow::Owned(el), ew)
+    } else {
+        (std::borrow::Cow::Borrowed(label), raw_tw)
+    };
     let (asc, desc, _) = text.line_metrics(FONT_BASE, scale, FontRole::UiRegular);
-    let tx = rect.x + (rect.w - tw) / 2;
+    let tx = rect.x + ((rect.w - tw) / 2).max(bw * 2);
     let ty = rect.y + (rect.h + asc - desc) / 2;
     surf.draw_text(
         text,
         tx,
         ty,
         rect.x + rect.w - bw * 2,
-        label,
+        &drawn_lbl,
         FONT_BASE,
         scale,
         FontRole::UiRegular,
@@ -790,13 +781,10 @@ fn draw_pill(
     rect: Rect,
     label: &str,
     scale: f32,
-    checked: bool,
-    enabled: bool,
-    hover: bool,
-    down: bool,
-    recommended: bool,
+    flags: (bool, bool, bool, bool, bool),
     pal: &Palette,
 ) {
+    let (checked, enabled, hover, down, recommended) = flags;
     let (bg, border, fg) = if checked && enabled {
         let bg = if down {
             pal.primary_down
@@ -825,7 +813,7 @@ fn draw_pill(
     let rad = 11.5 * scale;
     fill_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rad, bg);
     if !(checked && enabled) {
-        stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rad, (1.0 * scale).max(1.0), border);
+        stroke_rounded_rect(surf, rect, rad, (1.0 * scale).max(1.0), border);
     }
 
     let mut txt_w_avail = rect.w;
@@ -836,16 +824,18 @@ fn draw_pill(
         fill_circle(surf, dot_x, dot_y, 2.5 * scale, dot_col);
         txt_w_avail -= (8.0 * scale).round() as i32;
     }
-    let tw = text.measure_width(label, FONT_BASE, scale, FontRole::UiRegular);
+    let pad_el = (txt_w_avail - (6.0 * scale).round() as i32).max(4);
+    let el = text.elide_right(label, pad_el, FONT_BASE, scale, FontRole::UiRegular);
+    let tw = text.measure_width(&el, FONT_BASE, scale, FontRole::UiRegular);
     let (asc, desc, _) = text.line_metrics(FONT_BASE, scale, FontRole::UiRegular);
     let tx = rect.x + (txt_w_avail - tw) / 2;
     let ty = rect.y + (rect.h + asc - desc) / 2;
     surf.draw_text(
         text,
-        tx,
+        tx.max(rect.x + 2),
         ty,
         rect.x + txt_w_avail,
-        label,
+        &el,
         FONT_BASE,
         scale,
         FontRole::UiRegular,
@@ -986,9 +976,9 @@ enum SortMode {
 impl SortMode {
     fn label(self) -> &'static str {
         match self {
-            Self::Category => "Sort: Category",
-            Self::Ram => "Sort: RAM ↓",
-            Self::Name => "Sort: Name",
+            Self::Category => crate::i18n::tr("Sort: Category"),
+            Self::Ram => crate::i18n::tr("Sort: RAM ↓"),
+            Self::Name => crate::i18n::tr("Sort: Name"),
         }
     }
 }
@@ -1003,19 +993,31 @@ struct ModalLine {
     bold: bool,
 }
 
-fn show_rich_confirm(
-    conn: &RustConnection,
+struct ModalHost<'a> {
+    conn: &'a RustConnection,
     screen_num: usize,
-    parent_win: Window,
-    text: &mut TextEngine,
+    win: Window,
+    text: &'a mut TextEngine,
     scale: f32,
     light: bool,
+}
+
+fn show_rich_confirm(
+    host: ModalHost<'_>,
     title: &str,
     lines: &[ModalLine],
     buttons: &[&str],
     default_idx: usize,
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<usize> {
+    let ModalHost {
+        conn,
+        screen_num,
+        win: parent_win,
+        text,
+        scale,
+        light,
+    } = host;
     let pal = Palette::for_mode(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let screen = &conn.setup().roots[screen_num];
@@ -1024,7 +1026,16 @@ fn show_rich_confirm(
 
     let pad_x = s(20);
     let pad_y = s(18);
-    let body_w = s(500).min(scr_w - pad_x * 2 - s(40)).max(s(280));
+    let mut btn_total_w = 0i32;
+    for (i, label) in buttons.iter().enumerate() {
+        let tw = text.measure_width(label, FONT_BASE, scale, FontRole::UiRegular);
+        let bw = (tw + s(30)).max(s(80));
+        btn_total_w += bw + if i > 0 { s(8) } else { 0 };
+    }
+    let body_w = s(500)
+        .max(btn_total_w)
+        .min(scr_w - pad_x * 2 - s(40))
+        .max(s(280));
     let (_, _, base_lh) = text.line_metrics(FONT_BASE, scale, FontRole::UiRegular);
     let line_step = (base_lh + s(3)).max(s(16));
 
@@ -1036,9 +1047,7 @@ fn show_rich_confirm(
         if ml.text.is_empty() {
             continue;
         }
-        if ml.bold && prev_bold {
-            content_h += s(10);
-        } else if ml.bold && !wrapped.is_empty() {
+        if ml.bold && (prev_bold || !wrapped.is_empty()) {
             content_h += s(10);
         }
         prev_bold = ml.bold;
@@ -1056,7 +1065,9 @@ fn show_rich_confirm(
     let view_h = content_h.min(max_body_h);
     let sb_w = if need_scroll { s(SCROLL_W) + s(4) } else { 0 };
     let btn_h = s(26);
-    let win_w = (body_w + sb_w + pad_x * 2).min(scr_w - s(24));
+    let win_w = (body_w + sb_w + pad_x * 2)
+        .max(btn_total_w + pad_x * 2)
+        .min(scr_w - s(24));
     let win_h = (pad_y + view_h + s(16) + btn_h + s(16)).min(scr_h - s(24));
 
     let (px, py, pw, ph) = window_geom::query_outer_geometry(conn, screen.root, parent_win)
@@ -1174,10 +1185,7 @@ fn show_rich_confirm(
                 rc,
                 label,
                 scale,
-                i == default_idx,
-                true,
-                hover_btn == Some(i),
-                down_btn == Some(i),
+                (i == default_idx, true, hover_btn == Some(i), down_btn == Some(i)),
                 &pal,
             );
         }
@@ -1255,18 +1263,14 @@ fn show_rich_confirm(
                 } else if sym == XK_RETURN || sym == XK_SPACE {
                     result = Some(default_idx);
                     break;
-                } else if sym == XK_DOWN || sym == XK_PAGE_DOWN {
-                    if need_scroll {
-                        let step = if sym == XK_PAGE_DOWN { view_h / 2 } else { line_step * 2 };
-                        scroll_y = (scroll_y + step).min(max_scroll);
-                        paint(&mut surf, text, scroll_y, hover_btn, down_btn);
-                    }
-                } else if sym == XK_UP || sym == XK_PAGE_UP {
-                    if need_scroll {
-                        let step = if sym == XK_PAGE_UP { view_h / 2 } else { line_step * 2 };
-                        scroll_y = (scroll_y - step).max(0);
-                        paint(&mut surf, text, scroll_y, hover_btn, down_btn);
-                    }
+                } else if (sym == XK_DOWN || sym == XK_PAGE_DOWN) && need_scroll {
+                    let step = if sym == XK_PAGE_DOWN { view_h / 2 } else { line_step * 2 };
+                    scroll_y = (scroll_y + step).min(max_scroll);
+                    paint(&mut surf, text, scroll_y, hover_btn, down_btn);
+                } else if (sym == XK_UP || sym == XK_PAGE_UP) && need_scroll {
+                    let step = if sym == XK_PAGE_UP { view_h / 2 } else { line_step * 2 };
+                    scroll_y = (scroll_y - step).max(0);
+                    paint(&mut surf, text, scroll_y, hover_btn, down_btn);
                 }
             }
             Ok(_) => {}
@@ -1405,11 +1409,7 @@ impl AppState {
                 }
             }
         }
-        if names.is_empty() {
-            Some("At login some saved choices were re-applied.".into())
-        } else {
-            Some(format!("At login the saved choice won again: {}", names.join("; ")))
-        }
+        Some(crate::i18n::format_banner_names(&names))
     }
 
     fn compute_initial_msg(eng: &Engine) -> String {
@@ -1421,13 +1421,10 @@ impl AppState {
                 .and_then(|v| v.as_array())
                 .map(|a| a.len())
                 .unwrap_or(0);
-            if n == 0 {
-                format!("Login check ran {short}: all saved choices held.")
-            } else {
-                format!("Login check ran {short}: re-applied {n} choice(s).")
-            }
+            crate::i18n::format_initial_check_msg(short, n)
         } else {
-            "Changes apply at the next login. “Save & Apply” also stops/starts them.".into()
+            crate::i18n::tr("Changes apply at the next login. “Save & Apply” also stops/starts them.")
+                .into()
         }
     }
 
@@ -1488,12 +1485,16 @@ impl AppState {
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             let hay = format!(
-                "{} {} {} {} {} {} {}",
+                "{} {} {} {} {} {} {} {} {} {} {}",
                 it.name,
                 it.id,
                 it.desc,
                 it.group,
                 it.owner,
+                crate::i18n::item_name(it),
+                crate::i18n::item_desc(it),
+                crate::i18n::group_tr(&it.group),
+                crate::i18n::owner_tr(&it.owner),
                 it.unit.as_deref().unwrap_or(""),
                 fname
             );
@@ -1577,7 +1578,7 @@ impl AppState {
                     rows.push(LayoutRow::FlatHead {
                         y,
                         h: HEAD_H,
-                        label: format!("Sorted by RAM ↓ · {} items", ordered.len()),
+                        label: crate::i18n::format_flat_head(true, ordered.len()),
                     });
                     y += HEAD_H;
                     for it in ordered {
@@ -1592,12 +1593,12 @@ impl AppState {
             }
             SortMode::Name => {
                 let mut ordered = self.visible_items.clone();
-                ordered.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                ordered.sort_by_key(|a| a.name.to_ascii_lowercase());
                 if !ordered.is_empty() {
                     rows.push(LayoutRow::FlatHead {
                         y,
                         h: HEAD_H,
-                        label: format!("Sorted by Name · {} items", ordered.len()),
+                        label: crate::i18n::format_flat_head(false, ordered.len()),
                     });
                     y += HEAD_H;
                     for it in ordered {
@@ -1622,16 +1623,15 @@ impl AppState {
                 _ => None,
             })
             .collect();
-        if !row_ids.is_empty() {
-            if self
+        if !row_ids.is_empty()
+            && self
                 .selected_id
                 .as_ref()
                 .map(|sel| !row_ids.contains(sel))
                 .unwrap_or(true)
-            {
-                self.selected_id = Some(row_ids[0].clone());
-                self.details_scroll_y = 0;
-            }
+        {
+            self.selected_id = Some(row_ids[0].clone());
+            self.details_scroll_y = 0;
         }
     }
 
@@ -1673,14 +1673,7 @@ impl AppState {
             .backups
             .to_string_lossy()
             .replace(&*self.eng.p.home.to_string_lossy(), "~");
-        self.status_msg = format!(
-            "Saved {saved} change(s).{} Backups in {bk}.",
-            if failed > 0 {
-                format!(" {failed} failed.")
-            } else {
-                String::new()
-            }
-        );
+        self.status_msg = crate::i18n::format_saved_msg(saved, failed, &bk);
     }
 
     fn summary_text(&self) -> String {
@@ -1706,28 +1699,24 @@ impl AppState {
         } else {
             "RSS"
         };
-        format!(
-            "Custom things that start when you log in  ·  {on} of {n} items start at login  ·  {} processes running now, {} {src}",
-            running.len(),
-            fmt_mem(pss)
-        )
+        crate::i18n::format_summary(on, n, running.len(), pss, src)
     }
 
     fn profile_status_text(&self) -> String {
         let st = &self.prof_status;
         let mut bits = Vec::new();
         if st.current == "custom" {
-            bits.push("Custom".to_string());
+            bits.push(crate::i18n::tr("Custom").to_string());
         }
-        bits.push(format!("Recommended: {}", profiles::pill_label(st.recommended)));
+        let rec_lbl = crate::i18n::profile_pill_tr(st.recommended, profiles::pill_label(st.recommended));
+        bits.push(crate::i18n::tr("Recommended: {0}").replace("{0}", &rec_lbl));
         if let Some(ref od) = st.outdated {
-            bits.push(format!(
-                "Outdated: click {} to update",
-                profiles::pill_label(&od.profile)
-            ));
+            let od_lbl = crate::i18n::profile_pill_tr(&od.profile, profiles::pill_label(&od.profile));
+            bits.push(crate::i18n::tr("Outdated: click {0} to update").replace("{0}", &od_lbl));
         }
         if let Some(ref u) = st.undo {
-            bits.push(format!("Undo → {}", profiles::pill_label(&u.to)));
+            let u_lbl = crate::i18n::profile_pill_tr(&u.to, profiles::pill_label(&u.to));
+            bits.push(crate::i18n::tr("Undo → {0}").replace("{0}", &u_lbl));
         }
         bits.join("  ·  ")
     }
@@ -1738,21 +1727,25 @@ impl AppState {
             let Ok(it) = self.eng.item(iid) else {
                 continue;
             };
-            let verb = if *on { "Start at login" } else { "Don't start at login" };
+            let verb = if *on {
+                crate::i18n::tr("Start at login")
+            } else {
+                crate::i18n::tr("Don't start at login")
+            };
             out.push(ModalLine {
-                text: format!("{verb}: {}", it.name),
+                text: format!("{verb}: {}", crate::i18n::item_name(it)),
                 color: pal.text,
                 bold: true,
             });
             if !on && it.kind != ItemKind::KeptOff && !it.off_means.is_empty() {
                 out.push(ModalLine {
-                    text: it.off_means.clone(),
+                    text: crate::i18n::item_off_means(it).into_owned(),
                     color: pal.dim,
                     bold: false,
                 });
             }
             if !on {
-                if let Some(ref w) = it.warn {
+                if let Some(w) = crate::i18n::item_warn(it) {
                     out.push(ModalLine {
                         text: format!("⚠ {w}"),
                         color: pal.amber,
@@ -1761,7 +1754,7 @@ impl AppState {
                 }
             }
             if *on {
-                if let Some(ref w) = it.warn_on {
+                if let Some(w) = crate::i18n::item_warn_on(it) {
                     out.push(ModalLine {
                         text: format!("⚠ {w}"),
                         color: pal.amber,
@@ -1771,7 +1764,7 @@ impl AppState {
             }
             if live && !on && it.closes_windows {
                 out.push(ModalLine {
-                    text: "Stopping it now closes its open windows.".into(),
+                    text: crate::i18n::tr("Stopping it now closes its open windows.").into(),
                     color: pal.amber,
                     bold: false,
                 });
@@ -1843,7 +1836,7 @@ impl AppState {
             s(62),
             title_ty,
             w - s(18),
-            "NFUA Startup",
+            crate::i18n::tr("NFUA Startup"),
             FONT_TITLE,
             scale,
             FontRole::UiRegular,
@@ -1890,19 +1883,17 @@ impl AppState {
                 FontRole::UiBold,
                 pal.banner,
             );
-            let dis_w = (text.measure_width("Dismiss", FONT_BASE, scale, FontRole::UiRegular) + s(24))
+            let dismiss_lbl = crate::i18n::tr("Dismiss");
+            let dis_w = (text.measure_width(dismiss_lbl, FONT_BASE, scale, FontRole::UiRegular) + s(24))
                 .max(s(76));
             let dis_rect = Rect::new(w - s(12) - dis_w, top_y + (bh - s(24)) / 2, dis_w, s(24));
             draw_button(
                 surf,
                 text,
                 dis_rect,
-                "Dismiss",
+                dismiss_lbl,
                 scale,
-                false,
-                true,
-                self.hover == Some(HitId::BannerDismiss),
-                self.down == Some(HitId::BannerDismiss),
+                (false, true, self.hover == Some(HitId::BannerDismiss), self.down == Some(HitId::BannerDismiss)),
                 pal,
             );
             self.hits.push((dis_rect, HitId::BannerDismiss));
@@ -1935,7 +1926,7 @@ impl AppState {
             px,
             p_mid_y,
             w,
-            "Profile:",
+            crate::i18n::tr("Profile:"),
             FONT_BASE,
             scale,
             FontRole::UiRegular,
@@ -1949,7 +1940,8 @@ impl AppState {
             let rec = self.prof_status.recommended == pdef.id;
             let checked = self.prof_status.current == pdef.id;
             let extra = if rec { s(10) } else { 0 };
-            let tw = text.measure_width(pdef.pill_label, FONT_BASE, scale, FontRole::UiRegular);
+            let plbl = crate::i18n::profile_pill_tr(pdef.id, pdef.pill_label);
+            let tw = text.measure_width(&plbl, FONT_BASE, scale, FontRole::UiRegular);
             let pw = (tw + s(20) + extra).max(s(38));
             let rc = Rect::new(px, pill_y, pw, pill_h);
             let hid = HitId::Profile(pdef.id.into());
@@ -1957,13 +1949,9 @@ impl AppState {
                 surf,
                 text,
                 rc,
-                pdef.pill_label,
+                &plbl,
                 scale,
-                checked,
-                true,
-                self.hover.as_ref() == Some(&hid),
-                self.down.as_ref() == Some(&hid),
-                rec,
+                (checked, true, self.hover.as_ref() == Some(&hid), self.down.as_ref() == Some(&hid), rec),
                 pal,
             );
             self.hits.push((rc, hid));
@@ -1971,19 +1959,17 @@ impl AppState {
         }
 
         let undo_en = self.prof_status.undo.is_some();
-        let undo_tw = text.measure_width("Undo profile", FONT_BASE, scale, FontRole::UiRegular);
+        let undo_lbl = crate::i18n::tr("Undo profile");
+        let undo_tw = text.measure_width(undo_lbl, FONT_BASE, scale, FontRole::UiRegular);
         let undo_w = (undo_tw + s(22)).max(s(56));
         let undo_rc = Rect::new(w - s(12) - undo_w, pill_y, undo_w, pill_h);
         draw_button(
             surf,
             text,
             undo_rc,
-            "Undo profile",
+            undo_lbl,
             scale,
-            false,
-            undo_en,
-            self.hover == Some(HitId::UndoProfile),
-            self.down == Some(HitId::UndoProfile),
+            (false, undo_en, self.hover == Some(HitId::UndoProfile), self.down == Some(HitId::UndoProfile)),
             pal,
         );
         self.hits.push((undo_rc, HitId::UndoProfile));
@@ -2023,40 +2009,64 @@ impl AppState {
         // Compute right-to-left widths for Sort box + Filter pills so search box takes remaining stretch
         let sort_lbl = self.sort_mode.label();
         let sort_tw = text.measure_width(sort_lbl, FONT_BASE, scale, FontRole::UiRegular);
-        let sort_w = (sort_tw + s(28)).max(s(110));
+        let filter_defs = [
+            (FilterMode::All, crate::i18n::tr("All")),
+            (FilterMode::Enabled, crate::i18n::tr("Enabled")),
+            (FilterMode::Running, crate::i18n::tr("Running")),
+            (FilterMode::Heaviest, crate::i18n::tr("Heaviest")),
+        ];
+        let search_x = s(10);
+        let min_search = s(64).min((left_w - search_x) / 5).max(s(24));
+        let max_right_budget = (left_w - s(10) - search_x - min_search).max(s(80));
+        let full_sort_w = (sort_tw + s(28)).max(s(110));
+        let full_pills_w: i32 = filter_defs
+            .iter()
+            .map(|(_, lbl)| (text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular) + s(20)).max(s(38)) + s(6))
+            .sum();
+        let compact = full_sort_w + full_pills_w > max_right_budget;
+        let pill_gap = if compact { s(4) } else { s(6) };
+        let sort_w = if compact {
+            (sort_tw + s(22)).clamp(s(76), (max_right_budget * 30 / 100).max(s(76)))
+        } else {
+            full_sort_w
+        };
         let sort_x = left_w - s(10) - sort_w;
         let sort_rc = Rect::new(sort_x, f_pill_y, sort_w, pill_h);
         self.sort_rect = sort_rc;
 
-        let filter_defs = [
-            (FilterMode::All, "All"),
-            (FilterMode::Enabled, "Enabled"),
-            (FilterMode::Running, "Running"),
-            (FilterMode::Heaviest, "Heaviest"),
-        ];
+        let pill_pad = if compact { s(10) } else { s(20) };
+        let pill_min = if compact { s(28) } else { s(38) };
+        let raw_pws: Vec<i32> = filter_defs
+            .iter()
+            .map(|(_, lbl)| (text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular) + pill_pad).max(pill_min))
+            .collect();
+        let raw_pills_sum: i32 = raw_pws.iter().sum();
+        let pills_budget = (max_right_budget - sort_w - pill_gap * 5).max(s(40));
+        let pws: Vec<i32> = if compact && raw_pills_sum > pills_budget {
+            raw_pws
+                .iter()
+                .map(|&w0| ((w0 as f32 * pills_budget as f32) / raw_pills_sum.max(1) as f32).floor().max(s(20) as f32) as i32)
+                .collect()
+        } else {
+            raw_pws
+        };
         let mut f_rects = Vec::new();
-        let mut fx = sort_x - s(6);
-        for (fm, lbl) in filter_defs.iter().rev() {
-            let tw = text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular);
-            let pw = (tw + s(20)).max(s(38));
+        let mut fx = sort_x - pill_gap;
+        for ((fm, lbl), &pw) in filter_defs.iter().zip(pws.iter()).rev() {
             fx -= pw;
             f_rects.push((*fm, *lbl, Rect::new(fx, f_pill_y, pw, pill_h)));
-            fx -= s(6);
+            fx -= pill_gap;
         }
         f_rects.reverse();
 
         // Search box
-        let search_x = s(10);
-        let search_w = (fx - search_x).max(s(80));
+        let search_w = (fx - search_x).max(0);
         let search_rc = Rect::new(search_x, f_pill_y, search_w, pill_h);
         fill_rounded_rect(surf, search_rc.x, search_rc.y, search_rc.w, search_rc.h, 4.0 * scale, pal.input_bg);
         let s_border = if self.search_focused { pal.accent } else { pal.input_border };
         stroke_rounded_rect(
             surf,
-            search_rc.x,
-            search_rc.y,
-            search_rc.w,
-            search_rc.h,
+            search_rc,
             4.0 * scale,
             (1.0 * scale).max(1.0),
             s_border,
@@ -2080,7 +2090,7 @@ impl AppState {
 
         let s_ty = search_rc.y + (search_rc.h + b_asc - b_desc) / 2;
         if self.search_query.is_empty() {
-            let ph = format!("Search {} items…", self.eng.items.len());
+            let ph = crate::i18n::format_search_placeholder(self.eng.items.len());
             let ph_el = text.elide_right(
                 &ph,
                 (search_text_right - search_rc.x - s(8)).max(20),
@@ -2140,11 +2150,7 @@ impl AppState {
                 rc,
                 lbl,
                 scale,
-                self.filter_mode == fm,
-                true,
-                self.hover.as_ref() == Some(&hid),
-                self.down.as_ref() == Some(&hid),
-                false,
+                (self.filter_mode == fm, true, self.hover.as_ref() == Some(&hid), self.down.as_ref() == Some(&hid), false),
                 pal,
             );
             self.hits.push((rc, hid));
@@ -2155,20 +2161,18 @@ impl AppState {
         fill_rounded_rect(surf, sort_rc.x, sort_rc.y, sort_rc.w, sort_rc.h, 4.0 * scale, pal.pill_bg);
         stroke_rounded_rect(
             surf,
-            sort_rc.x,
-            sort_rc.y,
-            sort_rc.w,
-            sort_rc.h,
+            sort_rc,
             4.0 * scale,
             (1.0 * scale).max(1.0),
             if sort_hover { pal.button_border_hover } else { pal.pill_border },
         );
+        let sort_el = text.elide_right(sort_lbl, (sort_rc.w - s(22)).max(16), FONT_BASE, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             sort_rc.x + s(8),
             sort_rc.y + (sort_rc.h + b_asc - b_desc) / 2,
             sort_rc.x + sort_rc.w - s(18),
-            sort_lbl,
+            &sort_el,
             FONT_BASE,
             scale,
             FontRole::UiRegular,
@@ -2200,13 +2204,17 @@ impl AppState {
         let (sm_asc, sm_desc, _) = text.line_metrics(FONT_SMALL, scale, FontRole::UiRegular);
         let (hd_asc, hd_desc, _) = text.line_metrics(FONT_HEAD, scale, FontRole::UiRegular);
         let (bd_asc, bd_desc, _) = text.line_metrics(FONT_BADGE, scale, FontRole::UiBold);
-        let status_w = (list_w / 3).clamp(s(195), s(280));
+        let status_w = if !crate::i18n::is_en() {
+            (list_w * 36 / 100).clamp(s(210), s(295))
+        } else {
+            (list_w / 3).clamp(s(195), s(280))
+        };
 
         if self.layout_rows.is_empty() {
             let msg = if self.eng.items.is_empty() {
                 ""
             } else {
-                "No matching startup items"
+                crate::i18n::tr("No matching startup items")
             };
             if !msg.is_empty() {
                 let tw = text.measure_width(msg, FONT_BASE, scale, FontRole::UiRegular);
@@ -2263,22 +2271,19 @@ impl AppState {
                                 draw_chevron_down(surf, s(16), cy, s(8), pal.heading);
                             }
                             let ty = py + s(7) + (s(20) + hd_asc - hd_desc) / 2;
+                            let g_disp = crate::i18n::group_tr(group);
                             let tw = surf.draw_text(
                                 text,
                                 s(28),
                                 ty,
                                 list_w - s(14),
-                                group,
+                                &g_disp,
                                 FONT_HEAD,
                                 scale,
                                 FontRole::UiRegular,
                                 pal.heading,
                             );
-                            let cnt = if g_pss > 0 {
-                                format!("{on} of {n} on · {} PSS", fmt_mem(g_pss))
-                            } else {
-                                format!("{on} of {n} on")
-                            };
+                            let cnt = crate::i18n::format_group_count(on, n, g_pss);
                             let cty = py + s(7) + (s(20) + sm_asc - sm_desc) / 2;
                             let cw = surf.draw_text(
                                 text,
@@ -2371,14 +2376,9 @@ impl AppState {
                         if tog_rc.y >= list_y && tog_rc.y + tog_rc.h <= list_y + list_h {
                             draw_toggle(
                                 surf,
-                                tog_rc.x,
-                                tog_rc.y,
-                                tog_rc.w,
-                                tog_rc.h,
+                                tog_rc,
                                 scale,
-                                checked,
-                                en,
-                                is_hov,
+                                (checked, en, is_hov),
                                 pal,
                             );
                         }
@@ -2397,10 +2397,11 @@ impl AppState {
                         let x = s(60);
                         let name_w = (list_w - x - status_w - s(16)).max(s(80));
                         let name_col = if en { pal.text } else { pal.dim2 };
+                        let disp_name = crate::i18n::item_name(&it);
                         let full_name = if en {
-                            it.name.clone()
+                            disp_name.into_owned()
                         } else {
-                            format!("{}  (not installed)", it.name)
+                            crate::i18n::format_not_installed(&disp_name)
                         };
                         let line1_y = py + s(5);
                         if line1_y >= list_y && line1_y + s(19) <= list_y + list_h {
@@ -2423,7 +2424,11 @@ impl AppState {
                                 gx += s(18);
                             }
                             if changed {
-                                let tag = if checked { "pending: on" } else { "pending: off" };
+                                let tag = if checked {
+                                    crate::i18n::tr("pending: on")
+                                } else {
+                                    crate::i18n::tr("pending: off")
+                                };
                                 let tty = line1_y + (s(19) + sm_asc - sm_desc) / 2;
                                 surf.draw_text(
                                     text,
@@ -2441,7 +2446,8 @@ impl AppState {
 
                         let line2_y = py + s(25);
                         if line2_y >= list_y && line2_y + s(17) <= list_y + list_h {
-                            let el_desc = text.elide_right(&it.desc, name_w, FONT_SMALL, scale, FontRole::UiRegular);
+                            let disp_desc = crate::i18n::item_desc(&it);
+                            let el_desc = text.elide_right(&disp_desc, name_w, FONT_SMALL, scale, FontRole::UiRegular);
                             let ty2 = line2_y + (s(17) + sm_asc - sm_desc) / 2;
                             surf.draw_text(
                                 text,
@@ -2540,9 +2546,7 @@ impl AppState {
         self.render_scrollbar(
             surf,
             self.list_sb_rect,
-            self.list_content_h,
-            list_view_h_log,
-            self.list_scroll_y,
+            (self.list_content_h, list_view_h_log, self.list_scroll_y),
             self.hover == Some(HitId::ListScrollbar) || self.dragging_list_sb,
             scale,
             pal,
@@ -2568,9 +2572,7 @@ impl AppState {
         self.render_scrollbar(
             surf,
             self.details_sb_rect,
-            self.details_content_h,
-            det_view_h_log,
-            self.details_scroll_y,
+            (self.details_content_h, det_view_h_log, self.details_scroll_y),
             self.hover == Some(HitId::DetailsScrollbar) || self.dragging_det_sb,
             scale,
             pal,
@@ -2584,64 +2586,90 @@ impl AppState {
 
         let btn_h = s(26);
         let btn_y = foot_y + (foot_h - btn_h) / 2;
-        let pad_btn = s(30);
-        let min_btn = s(80);
-        let mut lx = s(12);
-
-        let def_w = (text.measure_width("Restore defaults", FONT_BASE, scale, FontRole::UiRegular) + pad_btn).max(min_btn);
-        let def_rc = Rect::new(lx, btn_y, def_w, btn_h);
-        draw_button(
-            surf,
-            text,
-            def_rc,
-            "Restore defaults",
-            scale,
-            false,
-            true,
-            self.hover == Some(HitId::RestoreDefaults),
-            self.down == Some(HitId::RestoreDefaults),
-            pal,
-        );
-        self.hits.push((def_rc, HitId::RestoreDefaults));
-        lx += def_w + s(8);
-
-        let hist_w = (text.measure_width("History", FONT_BASE, scale, FontRole::UiRegular) + pad_btn).max(min_btn);
-        let hist_rc = Rect::new(lx, btn_y, hist_w, btn_h);
-        draw_button(
-            surf,
-            text,
-            hist_rc,
-            "History",
-            scale,
-            false,
-            true,
-            self.hover == Some(HitId::History),
-            self.down == Some(HitId::History),
-            pal,
-        );
-        self.hits.push((hist_rc, HitId::History));
-        lx += hist_w + s(10);
-
-        // Right-aligned footer buttons
         let n_pending = self.pending().len();
-        let save_lbl = if n_pending > 0 {
-            format!("Save ({n_pending})")
-        } else {
-            "Save".into()
-        };
-        let r_btns: [(&str, HitId, bool, bool); 4] = [
-            ("Discard", HitId::Discard, false, n_pending > 0),
+        let save_lbl = crate::i18n::format_save_btn(n_pending);
+        let f_btns: [(&str, HitId, bool, bool); 6] = [
+            (crate::i18n::tr("Restore defaults"), HitId::RestoreDefaults, false, true),
+            (crate::i18n::tr("History"), HitId::History, false, true),
+            (crate::i18n::tr("Discard"), HitId::Discard, false, n_pending > 0),
             (&save_lbl, HitId::Save, true, n_pending > 0),
-            ("Save & Apply", HitId::SaveApply, false, n_pending > 0),
-            ("Close", HitId::Close, false, true),
+            (crate::i18n::tr("Save & Apply"), HitId::SaveApply, false, n_pending > 0),
+            (crate::i18n::tr("Close"), HitId::Close, false, true),
         ];
+
+        let avail_w = (w - s(24)).max(6);
+        let text_ws: Vec<i32> = f_btns
+            .iter()
+            .map(|(lbl, _, _, _)| text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular))
+            .collect();
+
+        let full_pad = s(30);
+        let full_min = s(80);
+        let full_gap = s(8);
+        let full_ws: Vec<i32> = text_ws.iter().map(|&tw| (tw + full_pad).max(full_min)).collect();
+        let full_need: i32 = full_ws.iter().sum::<i32>() + full_gap * 5;
+
+        let (btn_ws, gap) = if full_need <= avail_w {
+            (full_ws, full_gap)
+        } else {
+            let cmp_pad = s(14);
+            let cmp_min = s(50);
+            let cmp_gap = s(4);
+            let cmp_ws: Vec<i32> = text_ws.iter().map(|&tw| (tw + cmp_pad).max(cmp_min)).collect();
+            let cmp_need: i32 = cmp_ws.iter().sum::<i32>() + cmp_gap * 5;
+            if cmp_need <= avail_w {
+                (cmp_ws, cmp_gap)
+            } else {
+                let tiny_gap = s(4).min((avail_w / 12).max(1));
+                let budget = (avail_w - tiny_gap * 5).max(6);
+                let total: i32 = cmp_ws.iter().sum::<i32>().max(1);
+                let mut scaled: Vec<i32> = cmp_ws
+                    .iter()
+                    .map(|&bw| (((bw as i64 * budget as i64) / total as i64) as i32).max(1))
+                    .collect();
+                let mut sum: i32 = scaled.iter().sum();
+                while sum > budget {
+                    if let Some((idx, _)) = scaled.iter().enumerate().max_by_key(|(_, v)| **v) {
+                        if scaled[idx] <= 1 {
+                            break;
+                        }
+                        scaled[idx] -= 1;
+                        sum -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                (scaled, tiny_gap)
+            }
+        };
+
+        let mut lx = s(12);
+        for i in 0..2 {
+            let (lbl, ref hid, prim, en) = f_btns[i];
+            let bw = btn_ws[i];
+            let rc = Rect::new(lx, btn_y, bw, btn_h);
+            draw_button(
+                surf,
+                text,
+                rc,
+                lbl,
+                scale,
+                (prim, en, self.hover.as_ref() == Some(hid), self.down.as_ref() == Some(hid)),
+                pal,
+            );
+            self.hits.push((rc, hid.clone()));
+            lx += bw + gap;
+        }
+        lx += s(2);
+
         let mut rx = w - s(12);
         let mut r_placed = Vec::new();
-        for (lbl, hid, prim, en) in r_btns.iter().rev() {
-            let bw = (text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular) + pad_btn).max(min_btn);
+        for i in (2..6).rev() {
+            let (lbl, ref hid, prim, en) = f_btns[i];
+            let bw = btn_ws[i];
             rx -= bw;
-            r_placed.push((lbl.to_string(), hid.clone(), *prim, *en, Rect::new(rx, btn_y, bw, btn_h)));
-            rx -= s(8);
+            r_placed.push((lbl.to_string(), hid.clone(), prim, en, Rect::new(rx, btn_y, bw, btn_h)));
+            rx -= gap;
         }
         for (lbl, hid, prim, en, rc) in r_placed {
             draw_button(
@@ -2650,28 +2678,27 @@ impl AppState {
                 rc,
                 &lbl,
                 scale,
-                prim,
-                en,
-                self.hover.as_ref() == Some(&hid),
-                self.down.as_ref() == Some(&hid),
+                (prim, en, self.hover.as_ref() == Some(&hid), self.down.as_ref() == Some(&hid)),
                 pal,
             );
             self.hits.push((rc, hid));
         }
 
-        let msg_avail = (rx - lx - s(4)).max(20);
-        let msg_el = text.elide_right(&self.status_msg, msg_avail, FONT_BASE, scale, FontRole::UiRegular);
-        surf.draw_text(
-            text,
-            lx,
-            foot_y + (foot_h + b_asc - b_desc) / 2,
-            rx,
-            &msg_el,
-            FONT_BASE,
-            scale,
-            FontRole::UiRegular,
-            pal.dim,
-        );
+        if rx > lx + s(24) {
+            let msg_avail = (rx - lx - s(4)).max(20);
+            let msg_el = text.elide_right(&self.status_msg, msg_avail, FONT_BASE, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                lx,
+                foot_y + (foot_h + b_asc - b_desc) / 2,
+                rx,
+                &msg_el,
+                FONT_BASE,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+        }
 
         let _ = sf;
     }
@@ -2680,13 +2707,12 @@ impl AppState {
         &self,
         surf: &mut ShmSurface,
         rect: Rect,
-        content_h_log: i32,
-        view_h_log: i32,
-        scroll_y_log: i32,
+        metrics: (i32, i32, i32),
         hover: bool,
         scale: f32,
         pal: &Palette,
     ) {
+        let (content_h_log, view_h_log, scroll_y_log) = metrics;
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.scroll_track);
         if content_h_log <= view_h_log || view_h_log <= 0 {
@@ -2760,14 +2786,19 @@ impl AppState {
         };
 
         // Title
-        draw_wrapped(surf, text, &mut cy, &it.name, FONT_BIG, FontRole::UiRegular, pal.text, 0);
+        let det_name = crate::i18n::item_name(&it).into_owned();
+        draw_wrapped(surf, text, &mut cy, &det_name, FONT_BIG, FontRole::UiRegular, pal.text, 0);
 
         // Subtitle
         let sub_txt = format!(
             "{} · {}{}",
-            it.group,
-            it.owner,
-            if it.essential { " · essential" } else { "" }
+            crate::i18n::group_tr(&it.group),
+            crate::i18n::owner_tr(&it.owner),
+            if it.essential {
+                format!(" · {}", crate::i18n::tr("essential"))
+            } else {
+                String::new()
+            }
         );
         draw_wrapped(surf, text, &mut cy, &sub_txt, FONT_SMALL, FontRole::UiRegular, pal.dim, 0);
 
@@ -2796,10 +2827,11 @@ impl AppState {
         cy += 28;
 
         // Description
-        draw_wrapped(surf, text, &mut cy, &it.desc, FONT_BASE, FontRole::UiRegular, pal.dim, 4);
+        let det_desc = crate::i18n::item_desc(&it).into_owned();
+        draw_wrapped(surf, text, &mut cy, &det_desc, FONT_BASE, FontRole::UiRegular, pal.dim, 4);
 
         // Actions
-        draw_wrapped(surf, text, &mut cy, "Actions", FONT_BASE, FontRole::UiBold, pal.text, 8);
+        draw_wrapped(surf, text, &mut cy, crate::i18n::tr("Actions"), FONT_BASE, FontRole::UiBold, pal.text, 8);
         let installed = st.as_ref().map(|s| s.installed).unwrap_or(true);
         let running = st
             .as_ref()
@@ -2814,9 +2846,9 @@ impl AppState {
         if act_y + cbtn_h >= view_top && act_y <= view_bot {
             let mut ax = x0;
             for (lbl, hid, en) in [
-                ("Start", HitId::ActionStart, can_run && !running),
-                ("Stop", HitId::ActionStop, can_stop && running),
-                ("Restart", HitId::ActionRestart, can_restart && running),
+                (crate::i18n::tr("Start"), HitId::ActionStart, can_run && !running),
+                (crate::i18n::tr("Stop"), HitId::ActionStop, can_stop && running),
+                (crate::i18n::tr("Restart"), HitId::ActionRestart, can_restart && running),
             ] {
                 let bw = (text.measure_width(lbl, FONT_BASE, scale, FontRole::UiRegular) + s(22)).max(s(56));
                 let rc = Rect::new(ax, act_y, bw, cbtn_h);
@@ -2826,10 +2858,7 @@ impl AppState {
                     rc,
                     lbl,
                     scale,
-                    false,
-                    en,
-                    self.hover.as_ref() == Some(&hid),
-                    self.down.as_ref() == Some(&hid),
+                    (false, en, self.hover.as_ref() == Some(&hid), self.down.as_ref() == Some(&hid)),
                     pal,
                 );
                 if act_y >= view_top && act_y + cbtn_h <= view_bot {
@@ -2841,7 +2870,7 @@ impl AppState {
         cy += 30;
 
         // Status
-        draw_wrapped(surf, text, &mut cy, "Status", FONT_BASE, FontRole::UiBold, pal.text, 8);
+        draw_wrapped(surf, text, &mut cy, crate::i18n::tr("Status"), FONT_BASE, FontRole::UiBold, pal.text, 8);
         let (st_full, _) = status_line(&it, st.as_ref(), pal, true);
         draw_wrapped(surf, text, &mut cy, &st_full, FONT_BASE, FontRole::UiRegular, pal.dim, 0);
 
@@ -2849,19 +2878,18 @@ impl AppState {
             if let Some(ref cost) = s_ref.cost {
                 let mut bits = Vec::new();
                 if let Some(cpu_ms) = cost.cpu_ms {
-                    bits.push(format!("{} CPU", fmt_ms(cpu_ms as f64)));
+                    bits.push(format!("{} {}", fmt_ms(cpu_ms as f64), crate::i18n::tr("CPU")));
                 }
                 if let Some(mem) = cost.mem {
-                    bits.push(format!("{} memory", fmt_mem(mem)));
+                    bits.push(format!("{} {}", fmt_mem(mem), crate::i18n::tr("memory")));
                 }
                 if let Some(run_ms) = cost.run_ms {
-                    bits.push(format!("ran {}", fmt_ms(run_ms as f64)));
+                    bits.push(crate::i18n::tr("ran {0}").replace("{0}", &fmt_ms(run_ms as f64)));
                 }
                 if !bits.is_empty() {
-                    let line = format!(
-                        "Start cost (measured ~30 s after login, {}): {}",
+                    let line = crate::i18n::format_det_start_cost(
                         s_ref.cost_time.as_deref().unwrap_or(""),
-                        bits.join(", ")
+                        &bits,
                     );
                     draw_wrapped(surf, text, &mut cy, &line, FONT_SMALL, FontRole::UiRegular, pal.dim, 0);
                 }
@@ -2879,9 +2907,14 @@ impl AppState {
                 } else if let Some(rss_v) = pi.rss {
                     parts.push(format!("{} RSS", fmt_mem(rss_v)));
                 }
-                parts.push(format!("{:.2} s CPU", pi.cpu));
+                parts.push(
+                    crate::i18n::tr("{0} s CPU").replace("{0}", &format!("{:.2}", pi.cpu)),
+                );
                 if let Some(age) = pi.age {
-                    parts.push(format!("up {:.1} h", age / 3600.0));
+                    parts.push(
+                        crate::i18n::tr("up {0} h")
+                            .replace("{0}", &format!("{:.1}", age / 3600.0)),
+                    );
                 }
                 let line = format!("PID {}: {}", pi.pid, parts.join(", "));
                 draw_wrapped(surf, text, &mut cy, &line, FONT_SMALL, FontRole::UiRegular, pal.dim2, 0);
@@ -2889,19 +2922,11 @@ impl AppState {
         }
 
         // How it starts
-        draw_wrapped(surf, text, &mut cy, "How it starts", FONT_BASE, FontRole::UiBold, pal.text, 8);
+        draw_wrapped(surf, text, &mut cy, crate::i18n::tr("How it starts"), FONT_BASE, FontRole::UiBold, pal.text, 8);
         draw_wrapped(surf, text, &mut cy, kind_text(&it), FONT_BASE, FontRole::UiRegular, pal.dim, 0);
         if it.scheduled {
             if let Some(ref s_ref) = st {
-                let line = format!(
-                    "Next run: {}{}",
-                    s_ref.next.as_deref().unwrap_or("none"),
-                    s_ref
-                        .last
-                        .as_deref()
-                        .map(|l| format!(" · last: {l}"))
-                        .unwrap_or_default()
-                );
+                let line = crate::i18n::format_det_next_run(s_ref.next.as_deref(), s_ref.last.as_deref());
                 draw_wrapped(surf, text, &mut cy, &line, FONT_SMALL, FontRole::UiRegular, pal.dim2, 0);
             }
         }
@@ -2920,9 +2945,9 @@ impl AppState {
             };
             if let Some(target_path) = open_target {
                 let open_lbl = if it.kind == ItemKind::DropIn {
-                    "Open .conf"
+                    crate::i18n::tr("Open .conf")
                 } else {
-                    "Open .desktop"
+                    crate::i18n::tr("Open .desktop")
                 };
                 let oy = view_top + s(cy - self.details_scroll_y);
                 let bw = (text.measure_width(open_lbl, FONT_BASE, scale, FontRole::UiRegular) + s(22)).max(s(56));
@@ -2935,10 +2960,7 @@ impl AppState {
                         rc,
                         open_lbl,
                         scale,
-                        false,
-                        true,
-                        self.hover.as_ref() == Some(&hid),
-                        self.down.as_ref() == Some(&hid),
+                        (false, true, self.hover.as_ref() == Some(&hid), self.down.as_ref() == Some(&hid)),
                         pal,
                     );
                     if oy >= view_top && oy + cbtn_h <= view_bot {
@@ -2949,48 +2971,51 @@ impl AppState {
             }
         }
         if let Some(ref u) = it.unit {
-            let ul = format!(
-                "{}{}{u}",
-                if it.kind == ItemKind::SystemUnit { "system " } else { "user " },
-                if it.scheduled { "timer " } else { "unit " }
-            );
+            let ul = crate::i18n::format_det_unit_label(it.kind == ItemKind::SystemUnit, it.scheduled, u);
             draw_wrapped(surf, text, &mut cy, &ul, FONT_SMALL, FontRole::UiRegular, pal.dim2, 0);
         }
 
         // Command
         let argv = self.eng.exec_argv(&it);
         if !argv.is_empty() {
-            draw_wrapped(surf, text, &mut cy, "Command", FONT_BASE, FontRole::UiBold, pal.text, 8);
+            draw_wrapped(surf, text, &mut cy, crate::i18n::tr("Command"), FONT_BASE, FontRole::UiBold, pal.text, 8);
             let cmd_s = argv.join(" ").replace(&home_str, "~");
             draw_wrapped(surf, text, &mut cy, &cmd_s, FONT_SMALL, FontRole::UiRegular, pal.dim2, 0);
         }
         if !it.quit.is_empty() {
-            let q_s = format!("Stopped with: {}", it.quit.join(" ").replace(&home_str, "~"));
+            let q_cmd = it.quit.join(" ").replace(&home_str, "~");
+            let q_s = crate::i18n::tr("Stopped with: {0}").replace("{0}", &q_cmd);
             draw_wrapped(surf, text, &mut cy, &q_s, FONT_SMALL, FontRole::UiRegular, pal.dim2, 0);
         }
 
         // Turning it off / on
         let off_head = if checked || it.kind != ItemKind::KeptOff {
-            "Turning it off"
+            crate::i18n::tr("Turning it off")
         } else {
-            "Turning it on"
+            crate::i18n::tr("Turning it on")
         };
         draw_wrapped(surf, text, &mut cy, off_head, FONT_BASE, FontRole::UiBold, pal.text, 8);
-        draw_wrapped(surf, text, &mut cy, &it.off_means, FONT_BASE, FontRole::UiRegular, pal.dim, 0);
-        for w_opt in [&it.confirm, &it.warn, &it.warn_on] {
-            if let Some(w_txt) = w_opt {
-                if !w_txt.is_empty() {
-                    draw_wrapped(
-                        surf,
-                        text,
-                        &mut cy,
-                        &format!("⚠ {w_txt}"),
-                        FONT_BASE,
-                        FontRole::UiRegular,
-                        pal.amber,
-                        6,
-                    );
-                }
+        let det_off_means = crate::i18n::item_off_means(&it).into_owned();
+        draw_wrapped(surf, text, &mut cy, &det_off_means, FONT_BASE, FontRole::UiRegular, pal.dim, 0);
+        for w_txt in [
+            crate::i18n::item_confirm(&it).map(std::borrow::Cow::into_owned),
+            crate::i18n::item_warn(&it).map(std::borrow::Cow::into_owned),
+            crate::i18n::item_warn_on(&it).map(std::borrow::Cow::into_owned),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !w_txt.is_empty() {
+                draw_wrapped(
+                    surf,
+                    text,
+                    &mut cy,
+                    &format!("⚠ {w_txt}"),
+                    FONT_BASE,
+                    FontRole::UiRegular,
+                    pal.amber,
+                    6,
+                );
             }
         }
 
@@ -3014,14 +3039,17 @@ impl AppState {
 fn open_desktop_file(
     app: &mut AppState,
     path: &str,
-    conn: &RustConnection,
-    screen_num: usize,
-    win: Window,
-    text: &mut TextEngine,
-    scale: f32,
-    light: bool,
+    host: ModalHost<'_>,
     on_expose: &mut dyn FnMut(),
 ) {
+    let ModalHost {
+        conn,
+        screen_num,
+        win,
+        text,
+        scale,
+        light,
+    } = host;
     if !Path::new(path).is_file() {
         return;
     }
@@ -3030,11 +3058,11 @@ fn open_desktop_file(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(path);
-        app.status_msg = format!("Opened {base} (sandbox).");
+        app.status_msg = crate::i18n::tr("Opened {0} (sandbox).").replace("{0}", base);
         return;
     }
     if let Some(why) = app.eng.agent_readonly_guard() {
-        app.status_msg = why;
+        app.status_msg = crate::i18n::tr_dyn(&why).into_owned();
         return;
     }
     // Try nfua-notepad if installed, otherwise show read-only preview modal
@@ -3076,7 +3104,7 @@ fn open_desktop_file(
                 .collect();
             if v.is_empty() {
                 vec![ModalLine {
-                    text: "(empty file)".into(),
+                    text: crate::i18n::tr("(empty file)").into(),
                     color: pal.dim,
                     bold: false,
                 }]
@@ -3093,17 +3121,12 @@ fn open_desktop_file(
     let title = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("File");
+        .unwrap_or_else(|| crate::i18n::tr("File"));
     let _ = show_rich_confirm(
-        conn,
-        screen_num,
-        win,
-        text,
-        scale,
-        light,
+        ModalHost { conn, screen_num, win, text, scale, light },
         title,
         &lines,
-        &["Close"],
+        &[crate::i18n::tr("Close")],
         0,
         on_expose,
     );
@@ -3160,6 +3183,7 @@ fn wait_readable(xfd: i32, extra: Option<i32>, timeout_ms: i32) -> bool {
 
 pub fn run_gui() -> Result<i32, String> {
     nfua_common_rs::shm_surface::configure_glibc_allocator();
+    crate::i18n::reload();
 
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let scale = detect_scale_strict(Some(&conn), screen_num);
@@ -3230,7 +3254,7 @@ pub fn run_gui() -> Result<i32, String> {
     )
     .map_err(|e| format!("create window: {e}"))?;
 
-    window_geom::set_window_title(&conn, win.window, "NFUA Startup");
+    window_geom::set_window_title(&conn, win.window, crate::i18n::tr("NFUA Startup"));
     window_geom::set_wm_class(&conn, win.window, "nfua-startup", "nfua-startup");
 
     let gc = conn.generate_id().map_err(|e| format!("gc id: {e}"))?;
@@ -3238,7 +3262,7 @@ pub fn run_gui() -> Result<i32, String> {
         .map_err(|e| format!("create_gc: {e}"))?;
 
     let mut surf = ShmSurface::new(&conn);
-    surf.ensure_size(&conn, ww as u32, wh as u32);
+    surf.ensure_size(&conn, ww, wh);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut keys = PhysicalKeys::from_connection(&conn);
     // Typed search text follows the active layout (us + ua), shortcuts stay on group-0 keys.
@@ -3266,10 +3290,15 @@ pub fn run_gui() -> Result<i32, String> {
     let mut cur_h = wh;
     let mut running = true;
     let mut last_theme_poll = Instant::now();
-    // Live Dark/Light + font switching: inotify on theme.json / fonts.json (zero idle
-    // wakeups); a timed re-check only when inotify is unavailable.
-    let mut theme_watch =
-        FileWatcher::new(&[nfua_common_rs::theme::theme_file(), nfua_common_rs::theme::fonts_file()]).ok();
+    // Live Dark/Light + font + locale switching: inotify on theme.json / fonts.json / locale.json
+    // (zero idle wakeups); a timed re-check only when inotify is unavailable.
+    let mut locale_sig = nfua_common_rs::config::signature(&nfua_common_rs::i18n::locale_file());
+    let mut theme_watch = FileWatcher::new(&[
+        nfua_common_rs::theme::theme_file(),
+        nfua_common_rs::theme::fonts_file(),
+        nfua_common_rs::i18n::locale_file(),
+    ])
+    .ok();
     let xfd = conn.stream().as_raw_fd();
     install_quit_signals();
 
@@ -3289,7 +3318,19 @@ pub fn run_gui() -> Result<i32, String> {
         };
         if theme_due {
             last_theme_poll = Instant::now();
-            if theme_cache.refresh() {
+            let theme_changed = theme_cache.refresh();
+            let next_locale_sig =
+                nfua_common_rs::config::signature(&nfua_common_rs::i18n::locale_file());
+            let locale_changed = next_locale_sig != locale_sig;
+            locale_sig = next_locale_sig;
+            if locale_changed {
+                crate::i18n::reload();
+                window_geom::set_window_title(&conn, win.window, crate::i18n::tr("NFUA Startup"));
+                app.banner_text = AppState::compute_banner(&app.eng);
+                app.status_msg = AppState::compute_initial_msg(&app.eng);
+                app.relayout_list();
+            }
+            if theme_changed || locale_changed {
                 snap = theme_cache.snapshot().clone();
                 let new_light = snap.mode(ThemeTarget::Apps) == ThemeMode::Light;
                 text.reload_smoothing();
@@ -3340,7 +3381,7 @@ pub fn run_gui() -> Result<i32, String> {
                 } else {
                     // Process latest motion first, then handle non-motion immediately below
                     if let Event::MotionNotify(m) = latest {
-                        if handle_motion(&mut app, &mut cursors, &conn, win.window, m.event_x as i32, m.event_y as i32, cur_w as i32, scale) {
+                        if handle_motion(&mut app, &mut cursors, &conn, win.window, (m.event_x as i32, m.event_y as i32), cur_w as i32, scale) {
                             dirty = true;
                         }
                     }
@@ -3392,8 +3433,7 @@ pub fn run_gui() -> Result<i32, String> {
                     &mut cursors,
                     &conn,
                     win.window,
-                    m.event_x as i32,
-                    m.event_y as i32,
+                    (m.event_x as i32, m.event_y as i32),
                     cur_w as i32,
                     scale,
                 ) {
@@ -3476,20 +3516,27 @@ pub fn run_gui() -> Result<i32, String> {
                                 && !it.oneshot
                                 && !matches!(it.kind, ItemKind::KeptOff | ItemKind::DropIn);
                             let mut menu = vec![
-                                MenuItem::action("toggle", if checked { "Turn off at login" } else { "Turn on at login" }),
+                                MenuItem::action(
+                                    "toggle",
+                                    if checked {
+                                        crate::i18n::tr("Turn off at login")
+                                    } else {
+                                        crate::i18n::tr("Turn on at login")
+                                    },
+                                ),
                                 MenuItem::Separator,
-                                MenuItem::action("start", "Start now").with_enabled(can_run && !running_now),
-                                MenuItem::action("stop", "Stop now").with_enabled(can_run && running_now),
-                                MenuItem::action("restart", "Restart now").with_enabled(can_run && running_now && it.kind != ItemKind::SystemUnit),
+                                MenuItem::action("start", crate::i18n::tr("Start now")).with_enabled(can_run && !running_now),
+                                MenuItem::action("stop", crate::i18n::tr("Stop now")).with_enabled(can_run && running_now),
+                                MenuItem::action("restart", crate::i18n::tr("Restart now")).with_enabled(can_run && running_now && it.kind != ItemKind::SystemUnit),
                             ];
                             if let Some(ref f) = it.file {
                                 if Path::new(f).is_file() {
                                     menu.push(MenuItem::Separator);
-                                    menu.push(MenuItem::action("open", "Open .desktop"));
+                                    menu.push(MenuItem::action("open", crate::i18n::tr("Open .desktop")));
                                 }
                             }
                             menu.push(MenuItem::Separator);
-                            menu.push(MenuItem::action("about", "About NFUA Startup"));
+                            menu.push(MenuItem::action("about", crate::i18n::tr("About NFUA Startup")));
 
                             let mut repaint = || {
                                 let _ = surf.present(&conn, win.window, gc, win.depth);
@@ -3510,14 +3557,14 @@ pub fn run_gui() -> Result<i32, String> {
                             if let Some(act) = picked {
                                 match act.as_str() {
                                     "toggle" => {
-                                        handle_toggle(&mut app, &iid, !checked, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                                        handle_toggle(&mut app, &iid, !checked, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                                     }
                                     "start" | "stop" | "restart" => {
                                         handle_item_action(&mut app, &iid, &act, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint);
                                     }
                                     "open" => {
                                         if let Some(ref f) = it.file {
-                                            open_desktop_file(&mut app, f, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                                            open_desktop_file(&mut app, f, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                                         }
                                     }
                                     "about" => {
@@ -3577,9 +3624,9 @@ pub fn run_gui() -> Result<i32, String> {
                         HitId::SortBox => {
                             let mark = |m: SortMode| if app.sort_mode == m { MenuMark::Radio } else { MenuMark::None };
                             let menu = vec![
-                                MenuItem::action("category", "Sort: Category").with_mark(mark(SortMode::Category)),
-                                MenuItem::action("ram", "Sort: RAM ↓").with_mark(mark(SortMode::Ram)),
-                                MenuItem::action("name", "Sort: Name").with_mark(mark(SortMode::Name)),
+                                MenuItem::action("category", SortMode::Category.label()).with_mark(mark(SortMode::Category)),
+                                MenuItem::action("ram", SortMode::Ram.label()).with_mark(mark(SortMode::Ram)),
+                                MenuItem::action("name", SortMode::Name.label()).with_mark(mark(SortMode::Name)),
                             ];
                             let (ox, oy) = conn
                                 .translate_coordinates(win.window, win.root, app.sort_rect.x as i16, (app.sort_rect.y + app.sort_rect.h) as i16)
@@ -3623,7 +3670,7 @@ pub fn run_gui() -> Result<i32, String> {
                                 app.details_scroll_y = 0;
                             }
                             let cur = app.ui_state.get(&iid).copied().unwrap_or(false);
-                            handle_toggle(&mut app, &iid, !cur, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                            handle_toggle(&mut app, &iid, !cur, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                         }
                         HitId::Row(iid) => {
                             let is_dbl = app.last_click_id.as_deref() == Some(iid.as_str())
@@ -3636,7 +3683,7 @@ pub fn run_gui() -> Result<i32, String> {
                             }
                             if is_dbl {
                                 let cur = app.ui_state.get(&iid).copied().unwrap_or(false);
-                                handle_toggle(&mut app, &iid, !cur, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                                handle_toggle(&mut app, &iid, !cur, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                             }
                         }
                         HitId::ActionStart => {
@@ -3655,14 +3702,14 @@ pub fn run_gui() -> Result<i32, String> {
                             }
                         }
                         HitId::OpenFile(path) => {
-                            open_desktop_file(&mut app, &path, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                            open_desktop_file(&mut app, &path, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                         }
                         HitId::RestoreDefaults => {
                             let ch = app.eng.restore_defaults_changes();
                             handle_save(&mut app, false, Some(ch), true, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint);
                         }
                         HitId::History => {
-                            show_history(&app, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                            show_history(&app, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                         }
                         HitId::Discard => {
                             app.ui_state = app.disk.clone();
@@ -3674,10 +3721,10 @@ pub fn run_gui() -> Result<i32, String> {
                         HitId::SaveApply => {
                             handle_save(&mut app, true, None, false, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint);
                         }
-                        HitId::Close => {
-                            if confirm_close(&mut app, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint) {
-                                running = false;
-                            }
+                        HitId::Close
+                            if confirm_close(&mut app, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint) =>
+                        {
+                            running = false;
                         }
                         _ => {}
                     }
@@ -3702,7 +3749,7 @@ pub fn run_gui() -> Result<i32, String> {
                     dirty = true;
                 } else if base_sym == XK_F5 {
                     app.refresh();
-                    app.status_msg = "Refreshed startup state.".into();
+                    app.status_msg = crate::i18n::tr("Refreshed startup state.").into();
                     dirty = true;
                 } else if base_sym == XK_F1 {
                     if shift {
@@ -3715,19 +3762,19 @@ pub fn run_gui() -> Result<i32, String> {
                             &mut text,
                             scale,
                             light,
-                            "Keyboard Shortcuts",
+                            crate::i18n::tr("Keyboard Shortcuts"),
                             &[
-                                ("Navigation", &[
-                                    ("Up / Down / J / K", "Move selection"),
-                                    ("Home / End", "Jump to first / last item"),
-                                    ("Space", "Toggle selected item"),
+                                (crate::i18n::tr("Navigation"), &[
+                                    (crate::i18n::tr("Up / Down / J / K"), crate::i18n::tr("Move selection")),
+                                    (crate::i18n::tr("Home / End"), crate::i18n::tr("Jump to first / last item")),
+                                    (crate::i18n::tr("Space"), crate::i18n::tr("Toggle selected item")),
                                 ]),
-                                ("Actions", &[
-                                    ("Ctrl+S", "Save pending changes"),
-                                    ("Ctrl+F", "Focus search box"),
-                                    ("F5", "Refresh inventory and live memory"),
-                                    ("Esc", "Clear search or close window"),
-                                    ("F1 / Shift+F1", "Keyboard shortcuts / About"),
+                                (crate::i18n::tr("Actions"), &[
+                                    (crate::i18n::tr("Ctrl+S"), crate::i18n::tr("Save pending changes")),
+                                    (crate::i18n::tr("Ctrl+F"), crate::i18n::tr("Focus search box")),
+                                    (crate::i18n::tr("F5"), crate::i18n::tr("Refresh inventory and live memory")),
+                                    (crate::i18n::tr("Esc"), crate::i18n::tr("Clear search or close window")),
+                                    (crate::i18n::tr("F1 / Shift+F1"), crate::i18n::tr("Keyboard shortcuts / About")),
                                 ]),
                             ],
                             &mut repaint,
@@ -3804,7 +3851,7 @@ pub fn run_gui() -> Result<i32, String> {
                         } else if base_sym == XK_SPACE {
                             if let Some(iid) = app.selected_id.clone() {
                                 let cur = app.ui_state.get(&iid).copied().unwrap_or(false);
-                                handle_toggle(&mut app, &iid, !cur, &conn, screen_num, win.window, &mut text, scale, light, &mut repaint);
+                                handle_toggle(&mut app, &iid, !cur, ModalHost { conn: &conn, screen_num, win: win.window, text: &mut text, scale, light }, &mut repaint);
                                 dirty = true;
                             }
                         }
@@ -3816,14 +3863,16 @@ pub fn run_gui() -> Result<i32, String> {
                 keys = PhysicalKeys::from_connection(&conn);
                 tkeys = TextKeymap::from_connection(&conn);
             }
-            Event::ClientMessage(cm) if cm.window == win.window => {
-                if cm.type_ == win.wm_protocols && cm.data.as_data32()[0] == win.wm_delete_window {
-                    let mut repaint = || {
-                        let _ = surf.present(&conn, win.window, gc, win.depth);
-                    };
-                    if confirm_close(&mut app, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint) {
-                        running = false;
-                    }
+            Event::ClientMessage(cm)
+                if cm.window == win.window
+                    && cm.type_ == win.wm_protocols
+                    && cm.data.as_data32()[0] == win.wm_delete_window =>
+            {
+                let mut repaint = || {
+                    let _ = surf.present(&conn, win.window, gc, win.depth);
+                };
+                if confirm_close(&mut app, &conn, screen_num, win.window, &mut text, &mut cursors, scale, light, &mut repaint) {
+                    running = false;
                 }
             }
             _ => {}
@@ -3839,7 +3888,7 @@ pub fn run_gui() -> Result<i32, String> {
     if let Some(ref st) = store {
         if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, win.root, win.window) {
             let maxd = window_geom::is_maximized(&conn, win.window);
-            let _ = st.save("main", SavedGeom::new(ox, oy, ow as u32, oh as u32, maxd, scale));
+            let _ = st.save("main", SavedGeom::new(ox, oy, ow, oh, maxd, scale));
         }
     }
 
@@ -3857,11 +3906,11 @@ fn handle_motion(
     cursors: &mut CursorManager,
     conn: &RustConnection,
     win: Window,
-    x: i32,
-    y: i32,
+    pos: (i32, i32),
     win_w: i32,
     scale: f32,
 ) -> bool {
+    let (x, y) = pos;
     if app.dragging_split && win_w > 0 {
         app.split_ratio = (x as f32 / win_w as f32).clamp(0.32, 0.75);
         cursors.set(conn, win, CursorKind::ResizeEW);
@@ -3925,14 +3974,17 @@ fn handle_toggle(
     app: &mut AppState,
     iid: &str,
     on: bool,
-    conn: &RustConnection,
-    screen_num: usize,
-    win: Window,
-    text: &mut TextEngine,
-    scale: f32,
-    light: bool,
+    host: ModalHost<'_>,
     repaint: &mut dyn FnMut(),
 ) {
+    let ModalHost {
+        conn,
+        screen_num,
+        win,
+        text,
+        scale,
+        light,
+    } = host;
     let Ok(it) = app.eng.item(iid).cloned() else {
         return;
     };
@@ -3941,22 +3993,31 @@ fn handle_toggle(
     }
     if !on && (it.essential || it.confirm.is_some()) && app.disk.get(iid).copied().unwrap_or(false) {
         let pal = Palette::for_mode(light);
-        let first = it
-            .confirm
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{} is marked essential.", it.name));
+        let name_disp = crate::i18n::item_name(&it);
+        let first = crate::i18n::item_confirm(&it)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|| {
+                crate::i18n::tr("{0} is marked essential.").replace("{0}", &name_disp)
+            });
         let title = if it.essential {
-            "Turn off an essential item?".to_string()
+            crate::i18n::tr("Turn off an essential item?").to_string()
         } else {
-            format!("Turn off {}?", it.name)
+            crate::i18n::tr("Turn off {0}?").replace("{0}", &name_disp)
         };
         let lines = vec![
             ModalLine { text: first, color: pal.text, bold: true },
-            ModalLine { text: it.off_means.clone(), color: pal.dim, bold: false },
-            ModalLine { text: "Turn it off anyway?".into(), color: pal.text, bold: false },
+            ModalLine { text: crate::i18n::item_off_means(&it).into_owned(), color: pal.dim, bold: false },
+            ModalLine { text: crate::i18n::tr("Turn it off anyway?").into(), color: pal.text, bold: false },
         ];
-        if show_rich_confirm(conn, screen_num, win, text, scale, light, &title, &lines, &["Turn off", "Keep it on"], 1, repaint) != Some(0) {
+        if show_rich_confirm(
+            ModalHost { conn, screen_num, win, text, scale, light },
+            &title,
+            &lines,
+            &[crate::i18n::tr("Turn off"), crate::i18n::tr("Keep it on")],
+            1,
+            repaint,
+        ) != Some(0)
+        {
             return;
         }
     }
@@ -3982,42 +4043,61 @@ fn handle_item_action(
         return;
     };
     let pal = Palette::for_mode(light);
+    let name_disp = crate::i18n::item_name(&it).into_owned();
     if matches!(action, "stop" | "restart")
         && (it.essential || it.confirm.is_some() || it.closes_windows || it.warn.is_some())
     {
-        let title_verb = if action == "stop" { "Stop" } else { "Restart" };
+        let title_verb = if action == "stop" {
+            crate::i18n::tr("Stop")
+        } else {
+            crate::i18n::tr("Restart")
+        };
+        let q_line = if action == "stop" {
+            crate::i18n::tr("Stop {0} now?").replace("{0}", &name_disp)
+        } else {
+            crate::i18n::tr("Restart {0} now?").replace("{0}", &name_disp)
+        };
         let mut lines = vec![ModalLine {
-            text: format!("{title_verb} {} now?", it.name),
+            text: q_line,
             color: pal.text,
             bold: true,
         }];
         if it.essential || it.confirm.is_some() {
+            let txt = crate::i18n::item_confirm(&it)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|| {
+                    crate::i18n::tr("{0} is marked essential.").replace("{0}", &name_disp)
+                });
             lines.push(ModalLine {
-                text: it
-                    .confirm
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("{} is marked essential.", it.name)),
+                text: txt,
                 color: pal.amber,
                 bold: false,
             });
         }
         if it.closes_windows {
             lines.push(ModalLine {
-                text: "Stopping it now closes its open windows.".into(),
+                text: crate::i18n::tr("Stopping it now closes its open windows.").into(),
                 color: pal.amber,
                 bold: false,
             });
         }
-        if let Some(ref w) = it.warn {
+        if let Some(w) = crate::i18n::item_warn(&it) {
             lines.push(ModalLine {
                 text: format!("⚠ {w}"),
                 color: pal.amber,
                 bold: false,
             });
         }
-        let title = format!("{title_verb} {}", it.name);
-        if show_rich_confirm(conn, screen_num, win, text, scale, light, &title, &lines, &[title_verb, "Cancel"], 1, repaint) != Some(0) {
+        let title = format!("{title_verb} {name_disp}");
+        if show_rich_confirm(
+            ModalHost { conn, screen_num, win, text, scale, light },
+            &title,
+            &lines,
+            &[title_verb, crate::i18n::tr("Cancel")],
+            1,
+            repaint,
+        ) != Some(0)
+        {
             return;
         }
     }
@@ -4028,7 +4108,8 @@ fn handle_item_action(
         _ => app.eng.restart_now(&it),
     };
     app.refresh();
-    app.status_msg = format!("{}: {msg}.", it.name);
+    let msg_tr = crate::i18n::tr_dyn(&msg);
+    app.status_msg = format!("{name_disp}: {msg_tr}.");
     cursors.set(conn, win, CursorKind::Arrow);
 }
 
@@ -4057,20 +4138,20 @@ fn handle_save(
     let needs_ask = defaults || has_amber || (live && !changes.is_empty());
     if needs_ask {
         let title = if defaults {
-            "Restore defaults"
+            crate::i18n::tr("Restore defaults")
         } else if live {
-            "Save & Apply"
+            crate::i18n::tr("Save & Apply")
         } else {
-            "Save"
+            crate::i18n::tr("Save")
         };
         if defaults {
             lines.insert(
                 0,
                 ModalLine {
                     text: if !changes.is_empty() {
-                        "Back to how the projects installed them:".into()
+                        crate::i18n::tr("Back to how the projects installed them:").into()
                     } else {
-                        "Everything is already as the projects installed it. Saved choices will be forgotten, so later project installs decide again.".into()
+                        crate::i18n::tr("Everything is already as the projects installed it. Saved choices will be forgotten, so later project installs decide again.").into()
                     },
                     color: pal.text,
                     bold: false,
@@ -4078,13 +4159,17 @@ fn handle_save(
             );
         }
         let btns: Vec<&str> = if defaults {
-            vec!["Restore", "Restore and apply now", "Cancel"]
+            vec![
+                crate::i18n::tr("Restore"),
+                crate::i18n::tr("Restore and apply now"),
+                crate::i18n::tr("Cancel"),
+            ]
         } else if live {
-            vec!["Apply now", "Cancel"]
+            vec![crate::i18n::tr("Apply now"), crate::i18n::tr("Cancel")]
         } else {
-            vec!["Save", "Cancel"]
+            vec![crate::i18n::tr("Save"), crate::i18n::tr("Cancel")]
         };
-        let choice = show_rich_confirm(conn, screen_num, win, text, scale, light, title, &lines, &btns, 0, repaint);
+        let choice = show_rich_confirm(ModalHost { conn, screen_num, win, text, scale, light }, title, &lines, &btns, 0, repaint);
         match choice {
             None => return false,
             Some(c) if c == btns.len() - 1 => return false,
@@ -4105,14 +4190,28 @@ fn handle_save(
     let failed: Vec<ModalLine> = rep
         .iter()
         .filter(|(_, m)| m.starts_with("failed"))
-        .map(|(i, m)| ModalLine {
-            text: format!("{}: {m}", app.eng.name_of(i)),
-            color: pal.red,
-            bold: false,
+        .map(|(i, m)| {
+            let item_disp = app
+                .eng
+                .item(i)
+                .map(|it| crate::i18n::item_name(it).into_owned())
+                .unwrap_or_else(|_| app.eng.name_of(i).to_string());
+            ModalLine {
+                text: format!("{item_disp}: {}", crate::i18n::tr_dyn(m)),
+                color: pal.red,
+                bold: false,
+            }
         })
         .collect();
     if !failed.is_empty() {
-        let _ = show_rich_confirm(conn, screen_num, win, text, scale, light, "Some changes failed", &failed, &["OK"], 0, repaint);
+        let _ = show_rich_confirm(
+            ModalHost { conn, screen_num, win, text, scale, light },
+            crate::i18n::tr("Some changes failed"),
+            &failed,
+            &[crate::i18n::tr("OK")],
+            0,
+            repaint,
+        );
     }
     true
 }
@@ -4133,40 +4232,33 @@ fn handle_apply_profile(
     let pal = Palette::for_mode(light);
     if !app.pending().is_empty() {
         let _ = show_rich_confirm(
-            conn,
-            screen_num,
-            win,
-            text,
-            scale,
-            light,
-            "Session profile",
+            ModalHost { conn, screen_num, win, text, scale, light },
+            crate::i18n::tr("Session profile"),
             &[ModalLine {
-                text: "Save or discard your unsaved changes first.".into(),
+                text: crate::i18n::tr("Save or discard your unsaved changes first.").into(),
                 color: pal.text,
                 bold: false,
             }],
-            &["OK"],
+            &[crate::i18n::tr("OK")],
             0,
             repaint,
         );
         return;
     }
+    let prof_title = crate::i18n::profile_title_tr(name, profiles::title(name));
     let changes = profiles::changes_for(&mut app.eng, name, None);
     if changes.is_empty() {
+        let msg = crate::i18n::tr("{0} is already in place: nothing to change.")
+            .replace("{0}", &prof_title);
         let _ = show_rich_confirm(
-            conn,
-            screen_num,
-            win,
-            text,
-            scale,
-            light,
-            "Session profile",
+            ModalHost { conn, screen_num, win, text, scale, light },
+            crate::i18n::tr("Session profile"),
             &[ModalLine {
-                text: format!("{} is already in place: nothing to change.", profiles::title(name)),
+                text: msg,
                 color: pal.text,
                 bold: false,
             }],
-            &["OK"],
+            &[crate::i18n::tr("OK")],
             0,
             repaint,
         );
@@ -4177,21 +4269,12 @@ fn handle_apply_profile(
     let mut lines = app.change_lines(&changes, false, &pal);
     let tgt = est
         .target_mb
-        .map(|t| {
-            format!(
-                "; target under {t} MB: {}",
-                if est.mb < t as i64 { "met" } else { "not met" }
-            )
-        })
+        .map(|t| crate::i18n::format_profile_target(t, est.mb < t as i64))
         .unwrap_or_default();
     lines.insert(
         0,
         ModalLine {
-            text: format!(
-                "Switch to {} (idle shell ~{} MB PSS{tgt}). The current choices are backed up first; “Undo profile” goes back to exactly them. Takes effect at the next login.",
-                profiles::title(name),
-                est.mb
-            ),
+            text: crate::i18n::format_profile_switch_desc(&prof_title, est.mb, &tgt),
             color: pal.text,
             bold: false,
         },
@@ -4199,7 +4282,7 @@ fn handle_apply_profile(
     if let Some(pdef) = profiles::get(name) {
         for &note in pdef.notes {
             lines.push(ModalLine {
-                text: note.into(),
+                text: crate::i18n::profile_note_tr(note).into_owned(),
                 color: pal.dim2,
                 bold: false,
             });
@@ -4208,22 +4291,40 @@ fn handle_apply_profile(
     for (iid, ls) in profiles::asks(&app.eng, &changes) {
         if let Ok(it) = app.eng.item(&iid) {
             if it.essential || it.confirm.is_some() {
+                let warn_msg = if let Some(c) = crate::i18n::item_confirm(it) {
+                    c.into_owned()
+                } else if let Some(w) = crate::i18n::item_warn(it) {
+                    w.into_owned()
+                } else {
+                    ls.join(" ")
+                };
                 lines.push(ModalLine {
-                    text: format!("⚠ {}", ls.join(" ")),
+                    text: format!("⚠ {warn_msg}"),
                     color: pal.amber,
                     bold: false,
                 });
             }
         }
     }
-    let title = format!("Apply {}", profiles::title(name));
-    if show_rich_confirm(conn, screen_num, win, text, scale, light, &title, &lines, &["Apply", "Cancel"], 1, repaint) != Some(0) {
+    let title = crate::i18n::tr("Apply {0}").replace("{0}", &prof_title);
+    if show_rich_confirm(
+        ModalHost { conn, screen_num, win, text, scale, light },
+        &title,
+        &lines,
+        &[crate::i18n::tr("Apply"), crate::i18n::tr("Cancel")],
+        1,
+        repaint,
+    ) != Some(0)
+    {
         return;
     }
     cursors.set(conn, win, CursorKind::Wait);
     match profiles::apply(&mut app.eng, name, false) {
         Ok((rep, _)) => app.sync_after_apply(&rep),
-        Err(err) => app.status_msg = format!("Failed: {err}"),
+        Err(err) => {
+            app.status_msg =
+                crate::i18n::tr("Failed: {0}").replace("{0}", &crate::i18n::tr_dyn(&err));
+        }
     }
     cursors.set(conn, win, CursorKind::Arrow);
 }
@@ -4243,19 +4344,14 @@ fn handle_undo_profile(
     let pal = Palette::for_mode(light);
     if !app.pending().is_empty() {
         let _ = show_rich_confirm(
-            conn,
-            screen_num,
-            win,
-            text,
-            scale,
-            light,
-            "Undo profile",
+            ModalHost { conn, screen_num, win, text, scale, light },
+            crate::i18n::tr("Undo profile"),
             &[ModalLine {
-                text: "Save or discard your unsaved changes first.".into(),
+                text: crate::i18n::tr("Save or discard your unsaved changes first.").into(),
                 color: pal.text,
                 bold: false,
             }],
-            &["OK"],
+            &[crate::i18n::tr("OK")],
             0,
             repaint,
         );
@@ -4265,19 +4361,14 @@ fn handle_undo_profile(
         Ok(v) => v,
         Err(err) => {
             let _ = show_rich_confirm(
-                conn,
-                screen_num,
-                win,
-                text,
-                scale,
-                light,
-                "Undo profile",
+                ModalHost { conn, screen_num, win, text, scale, light },
+                crate::i18n::tr("Undo profile"),
                 &[ModalLine {
-                    text: err,
+                    text: crate::i18n::tr_dyn(&err).into_owned(),
                     color: pal.text,
                     bold: false,
                 }],
-                &["OK"],
+                &[crate::i18n::tr("OK")],
                 0,
                 repaint,
             );
@@ -4287,14 +4378,11 @@ fn handle_undo_profile(
     let mut lines = app.change_lines(&changes, false, &pal);
     let prof_name = last.get("profile").and_then(|v| v.as_str()).unwrap_or("");
     let tm = last.get("time").and_then(|v| v.as_str()).unwrap_or("");
+    let prof_title = crate::i18n::profile_title_tr(prof_name, profiles::title(prof_name));
     lines.insert(
         0,
         ModalLine {
-            text: format!(
-                "Back to the choices from before {} ({tm}): {} change(s).",
-                profiles::title(prof_name),
-                changes.len()
-            ),
+            text: crate::i18n::format_profile_undo_desc(&prof_title, tm, changes.len()),
             color: pal.text,
             bold: false,
         },
@@ -4302,35 +4390,52 @@ fn handle_undo_profile(
     for (iid, ls) in profiles::asks(&app.eng, &changes) {
         if let Ok(it) = app.eng.item(&iid) {
             if it.essential || it.confirm.is_some() {
+                let warn_msg = if let Some(c) = crate::i18n::item_confirm(it) {
+                    c.into_owned()
+                } else if let Some(w) = crate::i18n::item_warn(it) {
+                    w.into_owned()
+                } else {
+                    ls.join(" ")
+                };
                 lines.push(ModalLine {
-                    text: format!("⚠ {}", ls.join(" ")),
+                    text: format!("⚠ {warn_msg}"),
                     color: pal.amber,
                     bold: false,
                 });
             }
         }
     }
-    if show_rich_confirm(conn, screen_num, win, text, scale, light, "Undo profile", &lines, &["Undo", "Cancel"], 0, repaint) != Some(0) {
+    if show_rich_confirm(
+        ModalHost { conn, screen_num, win, text, scale, light },
+        crate::i18n::tr("Undo profile"),
+        &lines,
+        &[crate::i18n::tr("Undo"), crate::i18n::tr("Cancel")],
+        0,
+        repaint,
+    ) != Some(0)
+    {
         return;
     }
     cursors.set(conn, win, CursorKind::Wait);
     match profiles::undo(&mut app.eng, false) {
         Ok((rep, _, _)) => app.sync_after_apply(&rep),
-        Err(err) => app.status_msg = format!("Failed: {err}"),
+        Err(err) => {
+            app.status_msg =
+                crate::i18n::tr("Failed: {0}").replace("{0}", &crate::i18n::tr_dyn(&err));
+        }
     }
     cursors.set(conn, win, CursorKind::Arrow);
 }
 
-fn show_history(
-    app: &AppState,
-    conn: &RustConnection,
-    screen_num: usize,
-    win: Window,
-    text: &mut TextEngine,
-    scale: f32,
-    light: bool,
-    repaint: &mut dyn FnMut(),
-) {
+fn show_history(app: &AppState, host: ModalHost<'_>, repaint: &mut dyn FnMut()) {
+    let ModalHost {
+        conn,
+        screen_num,
+        win,
+        text,
+        scale,
+        light,
+    } = host;
     let pal = Palette::for_mode(light);
     let mut lines = Vec::new();
     if let Some(evs) = app.eng.cfg.get("events").and_then(|v| v.as_array()) {
@@ -4348,7 +4453,7 @@ fn show_history(
     }
     if lines.is_empty() {
         lines.push(ModalLine {
-            text: "Nothing changed through NFUA Startup yet.".into(),
+            text: crate::i18n::tr("Nothing changed through NFUA Startup yet.").into(),
             color: pal.dim,
             bold: false,
         });
@@ -4359,12 +4464,23 @@ fn show_history(
         .backups
         .to_string_lossy()
         .replace(&*app.eng.p.home.to_string_lossy(), "~");
+    let backup_note = crate::i18n::tr(
+        "Every changed file is backed up first: {0} (first copies in originals/).",
+    )
+    .replace("{0}", &bk);
     lines.push(ModalLine {
-        text: format!("Every changed file is backed up first: {bk} (first copies in originals/)."),
+        text: backup_note,
         color: pal.dim2,
         bold: false,
     });
-    let _ = show_rich_confirm(conn, screen_num, win, text, scale, light, "History", &lines, &["Close"], 0, repaint);
+    let _ = show_rich_confirm(
+        ModalHost { conn, screen_num, win, text, scale, light },
+        crate::i18n::tr("History"),
+        &lines,
+        &[crate::i18n::tr("Close")],
+        0,
+        repaint,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4383,8 +4499,7 @@ fn confirm_close(
     if pending.is_empty() {
         return true;
     }
-    let n = pending.len();
-    let desc = format!("the startup list ({n} {})", if n == 1 { "change" } else { "changes" });
+    let desc = crate::i18n::format_unsaved_desc(pending.len());
     match dialogs::show_unsaved_changes_dialog(conn, screen_num, win, text, scale, light, &desc, repaint) {
         UnsavedChoice::Save => {
             handle_save(app, false, None, false, conn, screen_num, win, text, cursors, scale, light, repaint);
@@ -4412,22 +4527,22 @@ fn show_about(
         scale,
         light,
         &AboutInfo {
-            app_name: "NFUA Startup",
+            app_name: crate::i18n::tr("NFUA Startup"),
             version: env!("CARGO_PKG_VERSION"),
-            summary: "Manage NFUA OS login items, session profiles (Full, Balanced, Lite, Headless), and live startup memory.",
+            summary: crate::i18n::tr("Manage NFUA OS login items, session profiles (Full, Balanced, Lite, Headless), and live startup memory."),
             bullets: &[
-                "Reversible XDG autostart, systemd user/system unit, and kept-off override management",
-                "Real-time PSS memory badges and hardware-aware session profile recommendations",
-                "Zero-flicker 200% HiDPI native X11 rendering with Dark and Light theme sync",
+                crate::i18n::tr("Reversible XDG autostart, systemd user/system unit, and kept-off override management"),
+                crate::i18n::tr("Real-time PSS memory badges and hardware-aware session profile recommendations"),
+                crate::i18n::tr("Zero-flicker 200% HiDPI native X11 rendering with Dark and Light theme sync"),
             ],
             shortcuts: &[
-                ("Ctrl+S", "Save pending changes"),
-                ("Ctrl+F", "Focus search box"),
-                ("Space", "Toggle selected item"),
-                ("F5", "Refresh inventory"),
-                ("F1", "Show keyboard shortcuts"),
+                (crate::i18n::tr("Ctrl+S"), crate::i18n::tr("Save pending changes")),
+                (crate::i18n::tr("Ctrl+F"), crate::i18n::tr("Focus search box")),
+                (crate::i18n::tr("Space"), crate::i18n::tr("Toggle selected item")),
+                (crate::i18n::tr("F5"), crate::i18n::tr("Refresh inventory")),
+                (crate::i18n::tr("F1"), crate::i18n::tr("Show keyboard shortcuts")),
             ],
-            footer: "NFUA OS",
+            footer: crate::i18n::tr("NFUA OS"),
         },
         repaint,
     );
@@ -4538,6 +4653,61 @@ mod render_chaos_tests {
                     let mut surf = ShmSurface::new_offscreen(w, h);
                     app.render(&mut surf, &mut text, None, scale, &pal);
                     assert!(app.list_scroll_y >= 0 && app.details_scroll_y >= 0);
+                }
+            }
+        }
+
+        // Verify Ukrainian localization renders cleanly without button/pill overlap across narrow and default widths
+        struct LocaleReset(&'static str);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = nfua_common_rs::i18n::set_active_locale(self.0);
+            }
+        }
+        let prev_loc = nfua_common_rs::i18n::current_locale();
+        let _loc_reset = LocaleReset(prev_loc);
+        app.search_query.clear();
+        app.relayout_list();
+        let pal = Palette::for_mode(false);
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+        let mut surf_en = ShmSurface::new_offscreen(2160, 1400);
+        app.render(&mut surf_en, &mut text, None, 2.0, &pal);
+
+        let _ = nfua_common_rs::i18n::set_active_locale("uk");
+        app.relayout_list();
+        for &(w, h) in &[(1440u32, 920u32), (2160u32, 1400u32)] {
+            let mut surf_uk = ShmSurface::new_offscreen(w, h);
+            app.render(&mut surf_uk, &mut text, None, 2.0, &pal);
+            if (w, h) == (2160, 1400) {
+                assert_ne!(surf_en.pixels(), surf_uk.pixels());
+            }
+            let rects: Vec<&Rect> = app
+                .hits
+                .iter()
+                .filter(|(_, id)| {
+                    matches!(
+                        id,
+                        HitId::Profile(_)
+                            | HitId::UndoProfile
+                            | HitId::SearchBox
+                            | HitId::Filter(_)
+                            | HitId::SortBox
+                            | HitId::RestoreDefaults
+                            | HitId::History
+                            | HitId::Discard
+                            | HitId::Save
+                            | HitId::SaveApply
+                            | HitId::Close
+                    )
+                })
+                .map(|(r, _)| r)
+                .collect();
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (a, b) = (rects[i], rects[j]);
+                    let ox = a.x < b.x + b.w && b.x < a.x + a.w;
+                    let oy = a.y < b.y + b.h && b.y < a.y + a.h;
+                    assert!(!(ox && oy), "uk rects overlap at {w}x{h}: {a:?} vs {b:?}");
                 }
             }
         }

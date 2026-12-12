@@ -3,6 +3,7 @@
 //! Uses `ShmSurface::fill_rect` for solid interior bands and only computes signed-distance
 //! coverage on corner quadrants, keeping 4K @ 200% HiDPI redraws sub-millisecond.
 
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -47,7 +48,7 @@ fn blend_px_raw(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, rgb: (u8, u8, 
     }
 }
 
-/// Fill an anti-aliased rounded rectangle.
+/// Fill an anti-aliased rounded rectangle (`radius <= 0` draws a crisp sharp rectangle).
 pub fn fill_round_rect(
     surf: &mut ShmSurface,
     x: i32,
@@ -57,60 +58,10 @@ pub fn fill_round_rect(
     radius: i32,
     rgb: (u8, u8, u8),
 ) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let r = radius.min(w / 2).min(h / 2).max(0);
-    if r <= 0 {
-        surf.fill_rect(x, y, w, h, rgb);
-        return;
-    }
-
-    // Solid interior bands (fast memcpy fill)
-    if h > 2 * r {
-        surf.fill_rect(x, y + r, w, h - 2 * r, rgb);
-    }
-    if w > 2 * r {
-        surf.fill_rect(x + r, y, w - 2 * r, r, rgb);
-        surf.fill_rect(x + r, y + h - r, w - 2 * r, r, rgb);
-    }
-
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let buf = surf.pixels_mut();
-    let rf = r as f32;
-
-    // 4 corner boxes: (box_x, box_y, center_x, center_y)
-    let corners = [
-        (x, y, x as f32 + rf, y as f32 + rf),
-        (x + w - r, y, (x + w) as f32 - rf, y as f32 + rf),
-        (x, y + h - r, x as f32 + rf, (y + h) as f32 - rf),
-        (
-            x + w - r,
-            y + h - r,
-            (x + w) as f32 - rf,
-            (y + h) as f32 - rf,
-        ),
-    ];
-
-    for (bx, by, cx, cy) in corners {
-        for py in by..(by + r) {
-            let dy = (py as f32 + 0.5) - cy;
-            let dy2 = dy * dy;
-            for px in bx..(bx + r) {
-                let dx = (px as f32 + 0.5) - cx;
-                let dist = (dx * dx + dy2).sqrt();
-                let cov = (rf + 0.5 - dist).clamp(0.0, 1.0);
-                if cov > 0.01 {
-                    let a = (cov * 255.0).round() as u8;
-                    blend_px_raw(buf, bw, bh, px, py, rgb, a);
-                }
-            }
-        }
-    }
+    modern_ui::fill_rounded_rect(surf, x, y, w, h, radius.max(0), rgb);
 }
 
-/// Stroke an anti-aliased rounded rectangle border.
+/// Stroke an anti-aliased rounded rectangle border (`radius <= 0` draws a crisp sharp border).
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_round_rect(
     surf: &mut ShmSurface,
@@ -122,66 +73,7 @@ pub fn stroke_round_rect(
     thickness: i32,
     rgb: (u8, u8, u8),
 ) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let t = thickness.max(1);
-    let r = radius.min(w / 2).min(h / 2).max(0);
-    if r <= 0 {
-        surf.stroke_rect(x, y, w, h, t, rgb);
-        return;
-    }
-
-    // Straight edges
-    if w > 2 * r {
-        surf.fill_rect(x + r, y, w - 2 * r, t, rgb);
-        surf.fill_rect(x + r, y + h - t, w - 2 * r, t, rgb);
-    }
-    if h > 2 * r {
-        surf.fill_rect(x, y + r, t, h - 2 * r, rgb);
-        surf.fill_rect(x + w - t, y + r, t, h - 2 * r, rgb);
-    }
-
-    let bw = surf.width() as i32;
-    let bh = surf.height() as i32;
-    let buf = surf.pixels_mut();
-    let r_out = r as f32;
-    let r_in = (r - t).max(0) as f32;
-    let span = r.max(t);
-
-    let corners = [
-        (x, y, x as f32 + r_out, y as f32 + r_out),
-        (x + w - span, y, (x + w) as f32 - r_out, y as f32 + r_out),
-        (x, y + h - span, x as f32 + r_out, (y + h) as f32 - r_out),
-        (
-            x + w - span,
-            y + h - span,
-            (x + w) as f32 - r_out,
-            (y + h) as f32 - r_out,
-        ),
-    ];
-
-    for (bx, by, cx, cy) in corners {
-        for py in by..(by + span) {
-            let dy = (py as f32 + 0.5) - cy;
-            let dy2 = dy * dy;
-            for px in bx..(bx + span) {
-                let dx = (px as f32 + 0.5) - cx;
-                let dist = (dx * dx + dy2).sqrt();
-                let outer = (r_out + 0.5 - dist).clamp(0.0, 1.0);
-                let inner = if r_in > 0.0 {
-                    (dist - (r_in - 0.5)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let cov = outer.min(inner);
-                if cov > 0.01 {
-                    let a = (cov * 255.0).round() as u8;
-                    blend_px_raw(buf, bw, bh, px, py, rgb, a);
-                }
-            }
-        }
-    }
+    modern_ui::stroke_rounded_rect(surf, x, y, w, h, radius.max(0), thickness.max(1), rgb);
 }
 
 /// Fill an anti-aliased circle (e.g. crisp status dots).

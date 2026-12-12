@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
@@ -47,7 +48,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::graph::GraphSize;
 use crate::sampler::{Sampler, Want};
 use crate::table::TableState;
-use crate::ui::{ResMonApp, ThemeSetting, APP_NAME, DISPLAY_NAME, TAB_IDS, VERSION};
+use crate::ui::{ResMonApp, ThemeSetting, APP_NAME, TAB_IDS, VERSION};
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_PAGE_UP: u32 = 0xff55;
@@ -280,7 +281,8 @@ fn run_cli_action(action: &str, pid: u32, yes: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -296,6 +298,7 @@ fn __nfua_orig_main() {
 }
 
 fn run(args: Vec<String>) -> i32 {
+    let _ = i18n::reload_active_locale();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{}", usage_text());
         return 0;
@@ -518,7 +521,6 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
     ) else {
         return fail("failed to create X11 window", 1);
     };
-    window_geom::set_window_title(&conn, win.window, DISPLAY_NAME);
     window_geom::set_wm_class(&conn, win.window, APP_NAME, APP_NAME);
 
     // Load settings & state
@@ -546,6 +548,8 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
         snap.apps_mode,
         snap.accent.clone(),
     );
+    window_geom::set_window_title(&conn, win.window, &app.window_title());
+    let mut last_locale_sig = file_sig(&i18n::locale_file());
 
     let st_map = config::read(&state_path());
     if let Some(secs) = st_map.get("sections").and_then(Value::as_object) {
@@ -929,13 +933,21 @@ fn run_gui(initial_tab: Option<String>, standalone: bool) -> i32 {
             dirty = true;
         }
 
-        // Check shell theme.json / fonts.json every 500ms
+        // Check shell theme.json / fonts.json / locale.json every 500ms
         if now.duration_since(last_theme_check) >= THEME_CHECK {
             last_theme_check = now;
             if theme_cache.refresh() {
                 let sn = theme_cache.snapshot().clone();
                 app.update_theme(sn.apps_mode, &sn.accent);
                 text.reload_smoothing();
+                dirty = true;
+            }
+            let cur_locale_sig = file_sig(&i18n::locale_file());
+            if cur_locale_sig != last_locale_sig {
+                last_locale_sig = cur_locale_sig;
+                let _ = i18n::reload_active_locale();
+                app.on_locale_changed();
+                window_geom::set_window_title(&conn, win.window, &app.window_title());
                 dirty = true;
             }
         }
@@ -1064,9 +1076,45 @@ fn save_settings(app: &ResMonApp) {
     let _ = config::merge_write(&cfg_path(), &m, &[], false);
 }
 
+fn file_sig(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(p).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    pub(crate) struct TestLocaleGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_code: String,
+        prev_env: Option<OsString>,
+    }
+
+    impl Drop for TestLocaleGuard {
+        fn drop(&mut self) {
+            match &self.prev_env {
+                Some(v) => env::set_var("NFUA_LOCALE_FILE", v),
+                None => env::remove_var("NFUA_LOCALE_FILE"),
+            }
+            let _ = i18n::set_active_locale(&self.prev_code);
+        }
+    }
+
+    pub(crate) fn test_locale_guard(code: &str) -> TestLocaleGuard {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_code = i18n::active_locale();
+        let prev_env = env::var_os("NFUA_LOCALE_FILE");
+        let _ = i18n::set_active_locale(code);
+        TestLocaleGuard {
+            _lock: lock,
+            prev_code,
+            prev_env,
+        }
+    }
 
     #[test]
     fn test_idle_timeout_waits_for_the_next_job_only() {

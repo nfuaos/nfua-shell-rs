@@ -1,0 +1,22 @@
+[package]
+name = "nfua-dispatcher-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "NFUA Smart Core & CCD Dispatcher: places game and background processes on the right CPU core groups on the fly"
+
+[[bin]]
+name = "nfua-dispatcher"
+path = "src/main.rs"
+
+[lib]
+name = "nfua_dispatcher"
+path = "src/lib.rs"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+x11rb.workspace = true

@@ -12,6 +12,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use nfua_common_rs::display_hz::{mode_refresh_hz, sane_hz};
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 use x11rb::protocol::randr::{self, Connection as RandrConnection};
@@ -44,10 +46,10 @@ pub enum RevertPayload {
 
 pub fn choice_title(choice: &str) -> &'static str {
     match choice {
-        "pc" => "PC screen only",
-        "duplicate" => "Duplicate",
-        "extend" => "Extend",
-        "second" => "Second screen only",
+        "pc" => i18n::tr("PC screen only"),
+        "duplicate" => i18n::tr("Duplicate"),
+        "extend" => i18n::tr("Extend"),
+        "second" => i18n::tr("Second screen only"),
         _ => "",
     }
 }
@@ -105,13 +107,14 @@ pub enum ApplyOutcome {
     },
 }
 
-/// Whole-number refresh rate matching `display.clean_rate` (tolerance `<= 0.05 Hz`).
+/// Whole-number refresh rate matching `display.clean_rate`: within 0.05 Hz, or 0.01 % of the
+/// rate on fast panels (a 1000.08 Hz mode is a clean 1000). Corrupt rates give `None`.
 pub fn clean_rate(rate: f64) -> Option<i32> {
-    if !rate.is_finite() || rate <= 0.0 {
+    if !sane_hz(rate) {
         return None;
     }
     let r = rate.round() as i32;
-    if r > 0 && (rate - f64::from(r)).abs() <= 0.05 {
+    if r > 0 && (rate - f64::from(r)).abs() <= 0.05_f64.max(rate * 1e-4) {
         Some(r)
     } else {
         None
@@ -178,8 +181,8 @@ pub fn parse_xrandr_verbose(text: &str) -> Vec<OutputInfo> {
             let toks: Vec<&str> = line.split_whitespace().collect();
             if toks.len() >= 3 && toks[1].starts_with("(0x") {
                 if let Some((w, h, interlaced)) = parse_wh_token(toks[0]) {
-                    let is_cur = toks.iter().any(|&t| t == "*current");
-                    let is_pref = toks.iter().any(|&t| t == "+preferred");
+                    let is_cur = toks.contains(&"*current");
+                    let is_pref = toks.contains(&"+preferred");
                     pending_mode = Some((w, h, interlaced, is_cur, is_pref));
                     continue;
                 }
@@ -241,6 +244,66 @@ pub fn parse_xrandr_verbose(text: &str) -> Vec<OutputInfo> {
     outs
 }
 
+/// One connected display as shown in the flyout header: `HDMI-1: 3840×2160 @ 160 Hz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorBadge {
+    pub output: String,
+    /// Active mode (`None` = connected but switched off).
+    pub mode: Option<(u32, u32)>,
+    pub hz: Option<i32>,
+    pub primary: bool,
+}
+
+impl MonitorBadge {
+    pub fn label(&self) -> String {
+        match (self.mode, self.hz) {
+            (Some((w, h)), Some(hz)) => format!("{}: {w}\u{d7}{h} @ {hz} Hz", self.output),
+            (Some((w, h)), None) => format!("{}: {w}\u{d7}{h}", self.output),
+            _ => format!("{}: off", self.output),
+        }
+    }
+
+    pub fn localized_label(&self) -> String {
+        match (self.mode, self.hz) {
+            (Some((w, h)), Some(hz)) => format!("{}: {w}\u{d7}{h} @ {hz} Hz", self.output),
+            (Some((w, h)), None) => format!("{}: {w}\u{d7}{h}", self.output),
+            _ => {
+                if i18n::current_locale() == "en" {
+                    format!("{}: off", self.output)
+                } else {
+                    format!("{}: {}", self.output, i18n::tr("Off"))
+                }
+            }
+        }
+    }
+}
+
+/// Badges for every connected output (active, primary first, as `parse_xrandr_verbose` sorts).
+/// A rate is rounded to whole Hz (`159.98` -> `160`).
+pub fn monitor_badges(outs: &[OutputInfo]) -> Vec<MonitorBadge> {
+    outs.iter()
+        .map(|o| MonitorBadge {
+            output: o.output.clone(),
+            mode: o.current.as_ref().map(|m| (m.w, m.h)),
+            hz: o
+                .current
+                .as_ref()
+                .filter(|m| m.rate.is_finite() && m.rate > 0.0)
+                .map(|m| m.rate.round() as i32),
+            primary: o.primary,
+        })
+        .collect()
+}
+
+/// `HDMI-1: 3840×2160 @ 160 Hz · DP-1: 2560×1440 @ 144 Hz` (empty when nothing is connected).
+pub fn badge_line(badges: &[MonitorBadge]) -> String {
+    badges
+        .iter()
+        .map(MonitorBadge::label)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
 fn parse_geom_pos(tok: &str) -> Option<(i32, i32)> {
     let (wh, rest) = tok.split_once('+')?;
     let (w, h) = wh.split_once('x')?;
@@ -278,6 +341,16 @@ fn parse_clock_hz(line: &str) -> Option<f64> {
     num.parse::<f64>().ok()
 }
 
+/// RandR mode id -> (width, height, Hz). Interlaced modes are left out (the `xrandr` text parser
+/// drops them too) and so are corrupt ones: an unknown rate is never guessed.
+fn randr_mode_map(modes: &[randr::ModeInfo]) -> HashMap<u32, (u32, u32, f64)> {
+    modes
+        .iter()
+        .filter(|m| !m.mode_flags.contains(randr::ModeFlag::INTERLACE))
+        .filter_map(|m| Some((m.id, (u32::from(m.width), u32::from(m.height), mode_refresh_hz(m)?))))
+        .collect()
+}
+
 /// Fallback native X11 RandR topology query when `xrandr` binary is unavailable.
 pub fn probe_randr_x11(conn: &RustConnection, root: Window) -> Vec<OutputInfo> {
     let mut outs = Vec::new();
@@ -294,16 +367,7 @@ pub fn probe_randr_x11(conn: &RustConnection, root: Window) -> Vec<OutputInfo> {
         .map(|r| r.output)
         .unwrap_or(0);
 
-    let mut mode_map: HashMap<u32, (u32, u32, f64)> = HashMap::new();
-    for m in &res.modes {
-        let total = f64::from(m.htotal) * f64::from(m.vtotal);
-        let hz = if total > 0.0 {
-            f64::from(m.dot_clock) / total
-        } else {
-            60.0
-        };
-        mode_map.insert(m.id, (u32::from(m.width), u32::from(m.height), hz));
-    }
+    let mode_map = randr_mode_map(&res.modes);
 
     for &oid in &res.outputs {
         let Ok(info) = randr::get_output_info(conn, oid, res.config_timestamp)
@@ -519,11 +583,11 @@ pub fn choice_of(outs: &[OutputInfo], main: Option<&str>) -> Option<String> {
     }
 }
 
+/// Display name, active mode `(w, h)`, active rate, and candidate rates.
+pub type RateChoices = (Option<String>, Option<(u32, u32)>, Option<i32>, Vec<i32>);
+
 /// Supported clean refresh rates for the active/main display (1:1 with `project.rate_choices`).
-pub fn compute_rate_choices(
-    outs: &[OutputInfo],
-    main: Option<&str>,
-) -> (Option<String>, Option<(u32, u32)>, Option<i32>, Vec<i32>) {
+pub fn compute_rate_choices(outs: &[OutputInfo], main: Option<&str>) -> RateChoices {
     let m = main
         .and_then(|mn| outs.iter().find(|o| o.output == mn && o.current.is_some()))
         .or_else(|| outs.iter().find(|o| o.current.is_some()));
@@ -541,20 +605,38 @@ pub fn compute_rate_choices(
     if sorted_r.len() <= 1 {
         return (Some(m.output.clone()), Some((w, h)), Some(cur_r), Vec::new());
     }
-    if sorted_r.len() > 6 {
-        const WANTED: [i32; 9] = [60, 75, 100, 120, 144, 160, 165, 180, 240];
-        let picked: Vec<i32> = sorted_r
-            .iter()
-            .copied()
-            .filter(|r| WANTED.contains(r) || *r == cur_r)
-            .collect();
-        if picked.len() >= 2 {
-            sorted_r = picked.into_iter().take(6).collect();
-        } else {
-            sorted_r.truncate(6);
-        }
+    if sorted_r.len() > MAX_RATE_PILLS {
+        sorted_r = pick_rate_pills(&sorted_r, cur_r);
     }
     (Some(m.output.clone()), Some((w, h)), Some(cur_r), sorted_r)
+}
+
+/// Most rate pills the flyout ever offers.
+pub const MAX_RATE_PILLS: usize = 6;
+
+/// At most [`MAX_RATE_PILLS`] rates out of an ascending list: the current one, the top one, 60 Hz
+/// when offered, then the fastest of the rest. The result stays ascending.
+pub fn pick_rate_pills(asc: &[i32], cur: i32) -> Vec<i32> {
+    if asc.len() <= MAX_RATE_PILLS {
+        return asc.to_vec();
+    }
+    let mut keep = BTreeSet::new();
+    if asc.contains(&cur) {
+        keep.insert(cur);
+    }
+    if let Some(&top) = asc.last() {
+        keep.insert(top);
+    }
+    if asc.contains(&60) {
+        keep.insert(60);
+    }
+    for &r in asc.iter().rev() {
+        if keep.len() >= MAX_RATE_PILLS {
+            break;
+        }
+        keep.insert(r);
+    }
+    keep.into_iter().collect()
 }
 
 pub fn build_snapshot(
@@ -1272,7 +1354,7 @@ fn ensure_vrr_policy_in_metamode(text: &str) -> String {
     out.join(", ")
 }
 
-/// Automated-agent write gate: a session started by an agent (`CLAUDE*`, `NFUA_AUTOMATION`, ...)
+/// Automated-agent write gate: a session started by an agent (agent-session env, `NFUA_AUTOMATION`, ...)
 /// may only drive mocked display tools (`NFUA_PROJECT_XRANDR` / `NFUA_PROJECT_NVIDIA_SETTINGS`)
 /// or dry runs; it never changes the real display layout.
 pub fn automation_refuses(tool_is_mocked: bool, in_automation: bool) -> bool {
@@ -1377,7 +1459,7 @@ pub fn apply_rate(rate_hz: i32, snap: &TopologySnapshot) -> Result<ApplyOutcome,
     let out_name = snap
         .rate_output
         .as_deref()
-        .ok_or_else(|| "No active display output.".to_string())?;
+        .ok_or_else(|| i18n::tr("No active display output.").to_string())?;
     let (w, h) = snap
         .rate_mode
         .ok_or_else(|| format!("Could not read current mode for {out_name}."))?;
@@ -1526,12 +1608,108 @@ DP-1 disconnected (normal left inverted right x axis y axis)
         assert!(sec_args.contains(&"--primary".to_string()));
     }
 
+    const TWO_MON_QUERY: &str = "\
+Screen 0: minimum 8 x 8, current 6400 x 2160, maximum 32767 x 32767
+HDMI-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 698mm x 393mm
+   3840x2160     60.00 +  159.98*  120.00
+   2560x1440    144.00    59.95
+DP-1 connected 2560x1440+3840+0 (normal left inverted right x axis y axis) 597mm x 336mm
+   2560x1440     59.95 +  143.97*
+   1920x1080     60.00
+DP-2 disconnected (normal left inverted right x axis y axis)
+HDMI-2 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+";
+
+    #[test]
+    fn badges_from_xrandr_query_round_rates_and_mark_off_outputs() {
+        let outs = parse_xrandr_verbose(TWO_MON_QUERY);
+        let b = monitor_badges(&outs);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0].output, "HDMI-1");
+        assert!(b[0].primary);
+        assert_eq!(b[0].mode, Some((3840, 2160)));
+        assert_eq!(b[0].hz, Some(160));
+        assert_eq!(b[1].label(), "DP-1: 2560\u{d7}1440 @ 144 Hz");
+        assert_eq!(b[2].label(), "HDMI-2: off");
+        assert_eq!(
+            badge_line(&b[..2]),
+            "HDMI-1: 3840\u{d7}2160 @ 160 Hz \u{b7} DP-1: 2560\u{d7}1440 @ 144 Hz"
+        );
+    }
+
+    #[test]
+    fn badges_from_verbose_and_empty_input() {
+        let b = monitor_badges(&parse_xrandr_verbose(TWO_MON_VERBOSE));
+        assert_eq!(b[0].label(), "HDMI-0: 3840\u{d7}2160 @ 160 Hz");
+        assert_eq!(b[1].label(), "DP-0: off");
+        assert!(monitor_badges(&parse_xrandr_verbose("")).is_empty());
+        assert_eq!(badge_line(&[]), "");
+        let odd = MonitorBadge {
+            output: "X".into(),
+            mode: Some((800, 600)),
+            hz: None,
+            primary: false,
+        };
+        assert_eq!(odd.label(), "X: 800\u{d7}600");
+    }
+
     #[test]
     fn test_clean_rate_tolerance() {
         assert_eq!(clean_rate(159.98), Some(160));
         assert_eq!(clean_rate(60.0), Some(60));
         assert_eq!(clean_rate(59.94), None);
         assert_eq!(clean_rate(119.88), None);
+        assert_eq!(clean_rate(1024.0), Some(1024));
+        assert_eq!(clean_rate(3999.98), Some(4000));
+        assert_eq!(clean_rate(1000.08), Some(1000));
+        assert_eq!(clean_rate(2e5), None);
+        assert_eq!(clean_rate(f64::INFINITY), None);
+        assert_eq!(clean_rate(f64::NAN), None);
+    }
+
+    #[test]
+    fn rate_pills_keep_the_fastest_rates() {
+        let ten = [60, 100, 120, 144, 165, 240, 360, 480, 540, 1000];
+        assert_eq!(pick_rate_pills(&ten, 1000), vec![60, 240, 360, 480, 540, 1000]);
+        assert_eq!(pick_rate_pills(&ten, 100), vec![60, 100, 360, 480, 540, 1000]);
+        let fast = [60, 120, 240, 480, 1024, 2000, 4000];
+        assert_eq!(pick_rate_pills(&fast, 60), vec![60, 240, 480, 1024, 2000, 4000]);
+        assert_eq!(pick_rate_pills(&[60, 144], 144), vec![60, 144]);
+        // No 60 Hz offered: the current rate plus the five fastest.
+        let no60 = [75, 100, 120, 144, 165, 240, 360];
+        assert_eq!(pick_rate_pills(&no60, 75), vec![75, 120, 144, 165, 240, 360]);
+    }
+
+    #[test]
+    fn randr_modes_use_exact_rates_and_skip_interlace_and_corrupt() {
+        let mode = |id: u32, clk: u32, ht: u16, vt: u16, flags: randr::ModeFlag| randr::ModeInfo {
+            id,
+            width: 1920,
+            height: 1080,
+            dot_clock: clk,
+            hsync_start: 0,
+            hsync_end: 0,
+            htotal: ht,
+            hskew: 0,
+            vsync_start: 0,
+            vsync_end: 0,
+            vtotal: vt,
+            name_len: 0,
+            mode_flags: flags,
+        };
+        let none = randr::ModeFlag::from(0u32);
+        let map = randr_mode_map(&[
+            mode(1, 1_680_000_000, 800, 525, none),
+            mode(2, 2_366_341_120, 2080, 1111, none),
+            mode(3, 74_250_000, 2200, 1125, randr::ModeFlag::INTERLACE),
+            mode(4, 0, 2200, 1125, none),
+            mode(5, 25_175_000, 800, 525, randr::ModeFlag::DOUBLE_SCAN),
+        ]);
+        assert_eq!(clean_rate(map[&1].2), Some(4000));
+        assert_eq!(clean_rate(map[&2].2), Some(1024));
+        assert!(!map.contains_key(&3) && !map.contains_key(&4), "interlaced and corrupt modes are skipped");
+        assert!((map[&5].2 - 29.97).abs() < 0.01, "DoubleScan halves the rate like xrandr");
     }
 
     #[test]

@@ -35,8 +35,10 @@ const MIN_SETTLE_MS: i32 = 50;
 const HELP: &str = "\
 nfua-steamwatch-rs: drop-in Rust Steam setup watcher for NFUA OS Game Library.
 
-    nfua-steamwatch-rs [--steam-watch]       watch Steam exit/start and apply pending VDF sync
-    nfua-steamwatch-rs --once                wait for Steam exit (if running), sync once, exit
+    nfua-steamwatch-rs [--steam-watch] [--force]
+                                             watch Steam exit/start and apply pending VDF sync
+                                             (exits 0 immediately if Steam is not installed)
+    nfua-steamwatch-rs --once [--force]      wait for Steam exit (if running), sync once, exit
     nfua-steamwatch-rs --status              print JSON watcher status (read-only)
     nfua-steamwatch-rs --keys                list settings (none; JSON with --json)
     nfua-steamwatch-rs --stop | --quit       stop the running watcher via SIGTERM
@@ -130,6 +132,45 @@ fn is_enabled() -> bool {
     is_enabled_in(
         &app_dir_path(paths::XdgKind::Config, SHORT),
         &app_dir_path(paths::XdgKind::State, SHORT),
+    )
+}
+
+/// Check whether Steam (native, Flatpak, or NFUA Game Library config) is present on this machine.
+fn has_steam_install_in(
+    home: &Path,
+    games_cfg_dir: &Path,
+    extra_pid_dir: Option<&Path>,
+    bin_paths: &[&Path],
+    which_steam: bool,
+) -> bool {
+    if which_steam {
+        return true;
+    }
+    if bin_paths.iter().any(|p| p.exists()) {
+        return true;
+    }
+    if let Some(pdir) = extra_pid_dir {
+        if pdir.exists() {
+            return true;
+        }
+    }
+    home.join(".steam").exists()
+        || home.join(".local/share/Steam").exists()
+        || home.join(".var/app/com.valvesoftware.Steam").exists()
+        || games_cfg_dir.exists()
+}
+
+fn has_steam_install() -> bool {
+    let extra_pid = env::var("NFUA_GAMES_STEAM_PIDDIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    has_steam_install_in(
+        &paths::home_dir(),
+        &app_dir_path(paths::XdgKind::Config, SHORT),
+        extra_pid.as_deref(),
+        &[Path::new("/usr/games/steam"), Path::new("/usr/bin/steam")],
+        which_exe("steam").is_some(),
     )
 }
 
@@ -284,6 +325,7 @@ fn apply_pending_sync_locked() -> bool {
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(&lock_p)
         .ok();
     if let Some(ref f) = apply_lock {
@@ -342,7 +384,13 @@ fn watcher_status_json() -> Value {
     let lf = lock_path();
     let mut running = false;
     let mut pid: Option<u32> = None;
-    if let Ok(mut f) = OpenOptions::new().create(true).read(true).write(true).open(&lf) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lf)
+    {
         // SAFETY: Non-blocking flock probe.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
@@ -361,6 +409,7 @@ fn watcher_status_json() -> Value {
         "running": running,
         "pid": pid,
         "enabled": is_enabled(),
+        "steam_installed": has_steam_install(),
         "log": log_path().to_string_lossy(),
     })
 }
@@ -397,10 +446,20 @@ fn stop_watcher() -> Value {
     json!({"stopped": !still, "was_running": true, "pid": p})
 }
 
-fn run_watch(once: bool) -> i32 {
+fn run_watch(once: bool, force: bool) -> i32 {
+    if !force && (!has_steam_install() || !is_enabled()) {
+        return 0;
+    }
+
     let lf = lock_path();
     ensure_parent(&lf);
-    let Ok(f) = OpenOptions::new().create(true).read(true).write(true).open(&lf) else {
+    let Ok(f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lf)
+    else {
         eprintln!("nfua-steamwatch-rs: cannot open lock {}", lf.display());
         return 1;
     };
@@ -425,7 +484,7 @@ fn run_watch(once: bool) -> i32 {
     let settle_ms = settle_ms_from(env::var("NFUA_GAMES_SETTLE_MS").ok().as_deref());
     let wake_settle_ms: i32 = settle_ms.min(500);
 
-    while !sig_pipe.terminated() && is_enabled() {
+    while !sig_pipe.terminated() && (force || is_enabled()) {
         let pids = find_steam_pids();
         if !pids.is_empty() {
             append_log(&format!("steam running ({pids:?}); waiting via pidfd"));
@@ -442,7 +501,7 @@ fn run_watch(once: bool) -> i32 {
         if once {
             break;
         }
-        if !is_enabled() || sig_pipe.terminated() {
+        if (!force && !is_enabled()) || sig_pipe.terminated() {
             break;
         }
         wait_for_start_or_wake(&sig_pipe);
@@ -456,12 +515,14 @@ fn run_watch(once: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut has_once = false;
+    let mut has_force = false;
     let mut has_status = false;
     let mut has_stop = false;
     let mut has_help = false;
@@ -472,6 +533,7 @@ fn __nfua_orig_main() {
         match a.as_str() {
             "--steam-watch" | "--daemon" => {}
             "--once" => has_once = true,
+            "--force" => has_force = true,
             "--status" => has_status = true,
             "--stop" | "--quit" => has_stop = true,
             "--help" | "-h" => has_help = true,
@@ -507,7 +569,7 @@ fn __nfua_orig_main() {
         );
         0
     } else {
-        run_watch(has_once)
+        run_watch(has_once, has_force)
     };
     std::process::exit(rc);
 }
@@ -583,5 +645,64 @@ mod tests {
         assert_eq!(settle_ms_from(Some("-5")), MIN_SETTLE_MS);
         assert_eq!(settle_ms_from(Some("junk")), 1000);
         assert_eq!(settle_ms_from(Some("999999999")), 60_000);
+    }
+
+    #[test]
+    fn test_has_steam_install() {
+        let dir = PathBuf::from(format!(
+            "/tmp/nfua-rust-lab-steam-install-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let cfg = dir.join("cfg/nfua/games");
+        let missing_bin = dir.join("usr/games/steam");
+        fs::create_dir_all(&home).unwrap();
+
+        // Nothing present -> false
+        assert!(!has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+
+        // `which steam` true -> true
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], true));
+
+        // Binary path exists -> true
+        fs::create_dir_all(missing_bin.parent().unwrap()).unwrap();
+        fs::write(&missing_bin, "").unwrap();
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+        let _ = fs::remove_file(&missing_bin);
+        assert!(!has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+
+        // ~/.steam exists -> true
+        fs::create_dir_all(home.join(".steam")).unwrap();
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+        let _ = fs::remove_dir_all(home.join(".steam"));
+
+        // ~/.local/share/Steam exists -> true
+        fs::create_dir_all(home.join(".local/share/Steam")).unwrap();
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+        let _ = fs::remove_dir_all(home.join(".local/share/Steam"));
+
+        // Flatpak Steam dir exists -> true
+        fs::create_dir_all(home.join(".var/app/com.valvesoftware.Steam")).unwrap();
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+        let _ = fs::remove_dir_all(home.join(".var/app/com.valvesoftware.Steam"));
+
+        // ~/.config/nfua/games exists -> true
+        fs::create_dir_all(&cfg).unwrap();
+        assert!(has_steam_install_in(&home, &cfg, None, &[&missing_bin], false));
+        let _ = fs::remove_dir_all(&cfg);
+
+        // Extra pid dir exists -> true
+        let extra = dir.join("custom_pid_dir");
+        fs::create_dir_all(&extra).unwrap();
+        assert!(has_steam_install_in(
+            &home,
+            &cfg,
+            Some(&extra),
+            &[&missing_bin],
+            false
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

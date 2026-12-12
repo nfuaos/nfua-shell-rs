@@ -4,23 +4,31 @@
 //! `~/.config/nfua/desktop/menu_order.json`, 1:1 with Python `nfua-desktop/menus.py`.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::MenuItem;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode};
-use nfua_common_rs::window_geom;
+use nfua_common_rs::{window_geom, x11};
 use serde_json::{Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, PropMode, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, PropMode, Window,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+const XK_HOME: u32 = 0xff50;
+const XK_END: u32 = 0xff57;
+const XK_KP_ENTER: u32 = 0xff8d;
 
 pub const MENU_SEP: &str = "---";
 pub const TOOL_EDIT: &str = "Edit this menu";
@@ -133,15 +141,110 @@ impl MenuCustomization {
     }
 }
 
+fn canonical_key_for_action_id(id: &str, raw_label: &str) -> Option<&'static str> {
+    match id {
+        "refresh" => Some("Refresh"),
+        "paste" | "item_paste_into" => Some("Paste"),
+        "paste_shortcut" => Some("Paste shortcut"),
+        "undo" => Some("Undo"),
+        "redo" => Some("Redo"),
+        "terminal" => Some("Open in Terminal"),
+        "arrange_menu" | "item_arrange_menu" => Some(TOOL_ARRANGE),
+        "item_edit_menu" => Some(TOOL_EDIT),
+        "gpu_driver_settings" => Some("Graphics Driver Settings"),
+        "gpu_tuning" => Some("GPU Tuning"),
+        "next_bg" => Some("Next desktop background"),
+        "display" => Some("Display settings"),
+        "personalize" => Some("Personalize"),
+        "item_open" => Some("Open"),
+        "item_quick_look" => Some("Quick Look"),
+        "set_wallpaper" => Some("Set as desktop background"),
+        "item_edit_paint" => Some("Edit with Paint"),
+        "item_edit_notepad" => Some("Edit with Notepad"),
+        "item_extract_all" => Some("Extract All..."),
+        "item_extract_here" => Some("Extract here"),
+        "item_extract_folder" => {
+            if raw_label.contains('"') {
+                Some("Extract to")
+            } else {
+                Some("Extract each to its own folder")
+            }
+        }
+        "item_iso_mount" => Some("Mount"),
+        "item_iso_unmount" => Some("Unmount"),
+        "item_iso_write_usb" => Some("Write to USB..."),
+        "item_cut" => Some("Cut"),
+        "item_copy" => Some("Copy"),
+        "item_duplicate" => Some("Duplicate"),
+        "item_create_link_in" => Some("Create link in..."),
+        "item_create_shortcut" => Some("Create shortcut"),
+        "item_delete" => Some("Delete"),
+        "item_rename" => Some("Rename"),
+        "item_copy_path" => Some("Copy as path"),
+        "item_props" => Some("Properties"),
+        _ => None,
+    }
+}
+
+fn canonical_key_for_submenu(raw_label: &str) -> Option<&'static str> {
+    if raw_label == i18n::t(MsgKey::View) {
+        return Some("View");
+    }
+    if raw_label == i18n::t(MsgKey::SortBy) {
+        return Some("Sort by");
+    }
+    if raw_label == i18n::t(MsgKey::OpenWith) {
+        return Some("Open with");
+    }
+    const SUBMENU_KEYS: &[&str] = &[
+        "View",
+        "Sort by",
+        "New",
+        "Open with",
+        "Actions",
+        "Send to",
+        "Rating",
+        "Copy to",
+        "Move to",
+    ];
+    SUBMENU_KEYS
+        .iter()
+        .copied()
+        .find(|&canon| raw_label == canon || i18n::tr(canon) == raw_label)
+}
+
 pub fn menu_item_key(item: &MenuItem) -> Option<String> {
     let raw = match item {
         MenuItem::Separator => return None,
-        MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => label.trim(),
+        MenuItem::Action { id, label, .. } => {
+            let trimmed = label.trim();
+            if let Some(canon) = canonical_key_for_action_id(id.as_str(), trimmed) {
+                return Some(canon.to_string());
+            }
+            trimmed
+        }
+        MenuItem::Submenu { label, .. } => {
+            let trimmed = label.trim();
+            if let Some(canon) = canonical_key_for_submenu(trimmed) {
+                return Some(canon.to_string());
+            }
+            trimmed
+        }
     };
-    if raw.starts_with("Undo ") || raw == "Undo" {
+    let undo_tr = i18n::tr("Undo");
+    if raw.starts_with("Undo ")
+        || raw == "Undo"
+        || raw.starts_with(&format!("{undo_tr} "))
+        || raw == undo_tr
+    {
         return Some("Undo".to_string());
     }
-    if raw.starts_with("Redo ") || raw == "Redo" {
+    let redo_tr = i18n::tr("Redo");
+    if raw.starts_with("Redo ")
+        || raw == "Redo"
+        || raw.starts_with(&format!("{redo_tr} "))
+        || raw == redo_tr
+    {
         return Some("Redo".to_string());
     }
     if let Some((prefix, _)) = raw.split_once('"') {
@@ -150,7 +253,7 @@ pub fn menu_item_key(item: &MenuItem) -> Option<String> {
             return Some(p.to_string());
         }
     }
-    if raw == "Rename..." {
+    if raw == "Rename..." || raw == i18n::tr("Rename...") {
         return Some("Rename".to_string());
     }
     Some(raw.to_string())
@@ -173,12 +276,26 @@ pub fn merge_order_keys(saved: &[String], defaults: &[String]) -> Vec<String> {
     if saved.is_empty() {
         return defaults.to_vec();
     }
-    let mut out: Vec<String> = saved
-        .iter()
-        .filter(|k| k.as_str() != MENU_SEP)
-        .cloned()
-        .collect();
-    let mut have: HashSet<String> = out.iter().cloned().collect();
+    // Map localized labels back to their canonical default keys so legacy or cross-locale
+    // configs never produce duplicate rows in the arranger list.
+    let mut tr_to_canon: HashMap<String, String> = HashMap::with_capacity(defaults.len());
+    for d in defaults {
+        if d != MENU_SEP {
+            let tr_d = i18n::tr_dyn(d).into_owned();
+            tr_to_canon.entry(tr_d).or_insert_with(|| d.clone());
+        }
+    }
+    let mut out: Vec<String> = Vec::with_capacity(saved.len().max(defaults.len()));
+    let mut have: HashSet<String> = HashSet::new();
+    for k in saved {
+        if k == MENU_SEP {
+            continue;
+        }
+        let canon = tr_to_canon.get(k).cloned().unwrap_or_else(|| k.clone());
+        if have.insert(canon.clone()) {
+            out.push(canon);
+        }
+    }
     let mut prev: Option<String> = None;
     for k in defaults {
         if k == MENU_SEP {
@@ -204,8 +321,37 @@ pub fn apply_menu_order(
     hidden: &[String],
     show_tools: bool,
 ) -> Vec<MenuItem> {
-    let hidden_set: HashSet<&str> = hidden.iter().map(String::as_str).collect();
-    let is_tool = |k: &str| k == TOOL_EDIT || k == TOOL_ARRANGE;
+    let mut hidden_set: HashSet<String> = HashSet::with_capacity(hidden.len() * 2);
+    for h in hidden {
+        hidden_set.insert(h.clone());
+        hidden_set.insert(i18n::tr_dyn(h).into_owned());
+    }
+    let is_hidden = |k: &str| {
+        hidden_set.contains(k) || hidden_set.contains(i18n::tr_dyn(k).as_ref())
+    };
+    let tool_edit_tr = i18n::tr(TOOL_EDIT);
+    let tool_arrange_tr = i18n::tr(TOOL_ARRANGE);
+    let is_tool = |k: &str, it: &MenuItem| {
+        k == TOOL_EDIT
+            || k == TOOL_ARRANGE
+            || k == tool_edit_tr
+            || k == tool_arrange_tr
+            || matches!(
+                it,
+                MenuItem::Action { id, .. }
+                    if id == "arrange_menu" || id == "item_arrange_menu" || id == "item_edit_menu"
+            )
+    };
+    let is_arrange_tool = |k: &str, it: &MenuItem| {
+        k == TOOL_ARRANGE
+            || k == tool_arrange_tr
+            || matches!(
+                it,
+                MenuItem::Action { id, .. } if id == "arrange_menu" || id == "item_arrange_menu"
+            )
+    };
+
+    let mut fallback_arrange: Option<MenuItem> = None;
 
     if order.is_empty() {
         let mut filtered = Vec::with_capacity(items.len());
@@ -214,7 +360,10 @@ pub fn apply_menu_order(
                 MenuItem::Separator => filtered.push(it),
                 _ => {
                     if let Some(k) = menu_item_key(&it) {
-                        if hidden_set.contains(k.as_str()) && !(show_tools && is_tool(&k)) {
+                        if fallback_arrange.is_none() && is_arrange_tool(&k, &it) {
+                            fallback_arrange = Some(it.clone());
+                        }
+                        if is_hidden(&k) && !(show_tools && is_tool(&k, &it)) {
                             continue;
                         }
                     }
@@ -222,41 +371,59 @@ pub fn apply_menu_order(
                 }
             }
         }
-        return collapse_separators(filtered);
+        let mut out = collapse_separators(filtered);
+        if out.is_empty() {
+            if let Some(arr) = fallback_arrange {
+                out.push(arr);
+            }
+        }
+        return out;
     }
 
-    let mut rank: HashMap<&str, usize> = HashMap::new();
+    let mut rank: HashMap<String, usize> = HashMap::new();
     let mut sep_positions: Vec<usize> = Vec::new();
     for (i, k) in order.iter().enumerate() {
         if k == MENU_SEP {
             sep_positions.push(i);
         } else {
-            rank.entry(k.as_str()).or_insert(i);
+            rank.entry(k.clone()).or_insert(i);
+            let tr_k = i18n::tr_dyn(k).into_owned();
+            rank.entry(tr_k).or_insert(i);
         }
     }
 
-    let mut placed: Vec<(f64, usize, bool, MenuItem)> = Vec::new();
+    let mut placed: Vec<(f64, usize, usize, bool, MenuItem)> = Vec::new();
     let mut last_rank = -1.0_f64;
+    let mut orig_group: usize = 0;
     let mut prev_was_sep = false;
 
     for (orig_idx, it) in items.into_iter().enumerate() {
         if matches!(it, MenuItem::Separator) {
+            if !prev_was_sep {
+                orig_group += 1;
+            }
             prev_was_sep = true;
             continue;
         }
         let key = menu_item_key(&it).unwrap_or_default();
-        if hidden_set.contains(key.as_str()) && !(show_tools && is_tool(&key)) {
-            prev_was_sep = false;
+        if fallback_arrange.is_none() && is_arrange_tool(&key, &it) {
+            fallback_arrange = Some(it.clone());
+        }
+        if is_hidden(&key) && !(show_tools && is_tool(&key, &it)) {
             continue;
         }
-        let (r, line_before) = if let Some(&ri) = rank.get(key.as_str()) {
+        let found_rank = rank
+            .get(key.as_str())
+            .copied()
+            .or_else(|| rank.get(i18n::tr_dyn(&key).as_ref()).copied());
+        let (r, line_before) = if let Some(ri) = found_rank {
             last_rank = ri as f64;
             (ri as f64, false)
         } else {
             let synth = last_rank + 0.0001 * ((orig_idx + 1) as f64);
             (synth, prev_was_sep)
         };
-        placed.push((r, orig_idx, line_before, it));
+        placed.push((r, orig_idx, orig_group, line_before, it));
         prev_was_sep = false;
     }
 
@@ -266,33 +433,45 @@ pub fn apply_menu_order(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    let mut out = Vec::with_capacity(placed.len() + sep_positions.len());
+    let use_orig_groups = sep_positions.is_empty();
+    let mut out = Vec::with_capacity(placed.len() + sep_positions.len() + 8);
     let mut prev_rank: Option<f64> = None;
-    for (r, _, line_before, it) in placed {
+    let mut prev_group: Option<usize> = None;
+    for (r, _, grp, line_before, it) in placed {
         if let Some(pr) = prev_rank {
-            let need_sep = line_before
-                || sep_positions
-                    .iter()
-                    .any(|&s| (s as f64) > pr && (s as f64) < r);
+            let need_sep = if use_orig_groups {
+                line_before || prev_group.is_some_and(|pg| pg != grp)
+            } else {
+                line_before
+                    || sep_positions
+                        .iter()
+                        .any(|&s| (s as f64) > pr && (s as f64) < r)
+            };
             if need_sep {
                 out.push(MenuItem::Separator);
             }
         }
         out.push(it);
         prev_rank = Some(r);
+        prev_group = Some(grp);
     }
 
-    collapse_separators(out)
+    let mut out = collapse_separators(out);
+    if out.is_empty() {
+        if let Some(arr) = fallback_arrange {
+            out.push(arr);
+        }
+    }
+    out
 }
 
 fn collapse_separators(items: Vec<MenuItem>) -> Vec<MenuItem> {
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        if matches!(it, MenuItem::Separator) {
-            if out.is_empty() || matches!(out.last(), Some(MenuItem::Separator)) {
+        if matches!(it, MenuItem::Separator)
+            && (out.is_empty() || matches!(out.last(), Some(MenuItem::Separator))) {
                 continue;
             }
-        }
         out.push(it);
     }
     while matches!(out.last(), Some(MenuItem::Separator)) {
@@ -301,11 +480,55 @@ fn collapse_separators(items: Vec<MenuItem>) -> Vec<MenuItem> {
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuArrangerOutcome {
     pub order: Vec<String>,
     pub hidden: Vec<String>,
     pub reset_default: bool,
+}
+
+/// Build the persisted outcome for the Menu Arranger dialog.
+///
+/// When the user only toggled visibility without changing order (or moved rows back
+/// to match `default_keys`), `order` stays empty so the default menu order and every
+/// natural separator remain completely untouched.
+pub(crate) fn build_arranger_outcome(
+    rows: &[(String, bool)],
+    default_keys: &[String],
+    is_reset: bool,
+) -> MenuArrangerOutcome {
+    if is_reset {
+        return MenuArrangerOutcome {
+            order: Vec::new(),
+            hidden: Vec::new(),
+            reset_default: true,
+        };
+    }
+    let current_order: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+    let hidden: Vec<String> = rows
+        .iter()
+        .filter(|(_, visible)| !*visible)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let order = if current_order == default_keys {
+        Vec::new()
+    } else {
+        current_order
+    };
+    MenuArrangerOutcome {
+        order,
+        hidden,
+        reset_default: false,
+    }
+}
+
+fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd: conn.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(0)) };
 }
 
 fn sp(logical: i32, scale: f32) -> i32 {
@@ -450,6 +673,7 @@ struct RowDrag {
     press_x: i32,
     press_y: i32,
     pointer_y: i32,
+    offset_y: i32,
     active: bool,
     drop_idx: usize,
 }
@@ -473,13 +697,106 @@ pub fn show_menu_arranger_dialog(
         parent,
         text,
         scale,
-        "Arrange menu — Desktop",
-        "Arrange Desktop right-click menu",
+        i18n::tr("Arrange menu — Desktop"),
+        i18n::tr("Arrange Desktop right-click menu"),
         initial_keys,
         default_keys,
         initial_hidden,
         repaint_parent,
     )
+}
+
+const ARRANGER_LOGICAL_W: i32 = 480;
+const ARRANGER_LOGICAL_H: i32 = 500;
+
+fn intersect_rect(a: x11::Rect, b: x11::Rect) -> Option<x11::Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 > x0 && y1 > y0 {
+        Some(x11::Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Strictly clamp a candidate outer origin `(x, y)` and client size `(cw, ch)` with WM frame
+/// margins `(frame_w, frame_h)` inside `wa` so the window can never clip past any edge.
+pub(crate) fn clamp_outer_to_workarea(
+    wa: x11::Rect,
+    x: i32,
+    y: i32,
+    cw: u32,
+    ch: u32,
+    frame_w: i32,
+    frame_h: i32,
+) -> (i32, i32, u32, u32) {
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let fw = frame_w.max(0);
+    let fh = frame_h.max(0);
+    let max_x = wa.x + (wa_w - cw as i32 - fw).max(0);
+    let max_y = wa.y + (wa_h - ch as i32 - fh).max(0);
+    let clamped_x = x.clamp(wa.x, max_x);
+    let clamped_y = y.clamp(wa.y, max_y);
+    (clamped_x, clamped_y, cw, ch)
+}
+
+/// Compute centered, workarea-clamped initial client geometry `(x, y, w, h)` for the
+/// Menu Arranger dialog at `scale`, reserving scaled WM frame margins so neither the
+/// titlebar nor borders can ever clip off-screen (e.g. negative X at 200% HiDPI).
+pub(crate) fn compute_arranger_placement(wa: x11::Rect, scale: f32) -> (i32, i32, u32, u32) {
+    let eff_scale = if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    };
+    let w_req = sp(ARRANGER_LOGICAL_W, eff_scale).max(1) as u32;
+    let h_req = sp(ARRANGER_LOGICAL_H, eff_scale).max(1) as u32;
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let raw_fw = sp(16, eff_scale).max(window_geom::WM_FRAME_MARGIN_W);
+    let raw_fh = sp(36, eff_scale).max(window_geom::WM_FRAME_MARGIN_H);
+    let frame_w = if wa_w > raw_fw + 64 { raw_fw } else { 0 };
+    let frame_h = if wa_h > raw_fh + 64 { raw_fh } else { 0 };
+    let avail_w = (wa_w - frame_w).max(1) as u32;
+    let avail_h = (wa_h - frame_h).max(1) as u32;
+    let cw = w_req.min(avail_w).max(1);
+    let ch = h_req.min(avail_h).max(1);
+    let cx = wa.x + (wa_w - cw as i32 - frame_w) / 2;
+    let cy = wa.y + (wa_h - ch as i32 - frame_h) / 2;
+    clamp_outer_to_workarea(wa, cx, cy, cw, ch, frame_w, frame_h)
+}
+
+fn visible_workarea(conn: &RustConnection, screen_num: usize) -> x11::Rect {
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let root_rect = conn
+        .get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|g| g.width > 0 && g.height > 0)
+        .map(|g| x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(g.width),
+            height: i32::from(g.height),
+        })
+        .unwrap_or(x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(screen.width_in_pixels),
+            height: i32::from(screen.height_in_pixels),
+        });
+    let (mon, _) = x11::primary_monitor(conn, root, root_rect);
+    let wa = x11::workarea(conn, root, mon);
+    intersect_rect(wa, mon).unwrap_or(mon)
 }
 
 /// Interactive 200% HiDPI modal dialog with explicit window title and heading.
@@ -498,11 +815,9 @@ pub fn show_menu_arranger_dialog_titled(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<MenuArrangerOutcome> {
     let screen = &conn.setup().roots[screen_num];
-    let w_req = sp(480, scale) as u32;
-    let h_req = sp(500, scale) as u32;
-    let cx = (screen.width_in_pixels as i32 - w_req as i32) / 2;
-    let cy = (screen.height_in_pixels as i32 - h_req as i32) / 2;
-    let (x, y, cw, ch) = window_geom::clamp_client_to_workarea(conn, screen_num, cx, cy, w_req, h_req, w_req, h_req);
+    let root = screen.root;
+    let wa = visible_workarea(conn, screen_num);
+    let (x, y, cw, ch) = compute_arranger_placement(wa, scale);
     let Ok(zfw) = window_geom::create_zero_flicker_window(
         conn,
         screen_num,
@@ -528,13 +843,28 @@ pub fn show_menu_arranger_dialog_titled(
     let wm_delete = zfw.wm_delete_window;
     window_geom::set_window_title(conn, win, win_title);
     window_geom::set_wm_class(conn, win, "nfua-desktop", "NfuaDesktopDialog");
-    let _ = conn.change_property32(
-        PropMode::REPLACE,
-        win,
-        AtomEnum::WM_TRANSIENT_FOR,
-        AtomEnum::WINDOW,
-        &[parent],
-    );
+    if let (Ok(Ok(wt)), Ok(Ok(wd))) = (
+        conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").map(|c| c.reply()),
+        conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")
+            .map(|c| c.reply()),
+    ) {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            wt.atom,
+            AtomEnum::ATOM,
+            &[wd.atom],
+        );
+    }
+    if parent != 0 && parent != root {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[parent],
+        );
+    }
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, cw, ch);
@@ -554,6 +884,7 @@ pub fn show_menu_arranger_dialog_titled(
     let rule = if light { (215, 215, 215) } else { (56, 56, 56) };
     let btn_bg = if light { (225, 225, 225) } else { (51, 51, 51) };
     let btn_hov = if light { (229, 241, 251) } else { (68, 68, 68) };
+    let btn_press = if light { (204, 228, 247) } else { (82, 82, 82) };
     let sel_bg = if light { (204, 232, 255) } else { (45, 76, 108) };
     let fg = if light { (0, 0, 0) } else { (240, 240, 240) };
     let dim = if light { (96, 96, 96) } else { (160, 160, 160) };
@@ -565,7 +896,13 @@ pub fn show_menu_arranger_dialog_titled(
 
     let mut rows: Vec<(String, bool)> = initial_keys
         .iter()
-        .map(|k| (k.clone(), !initial_hidden.iter().any(|h| h == k)))
+        .map(|k| {
+            let tr_k = i18n::tr_dyn(k);
+            let hidden = initial_hidden.iter().any(|h| {
+                h == k || h.as_str() == tr_k.as_ref() || i18n::tr_dyn(h).as_ref() == tr_k.as_ref()
+            });
+            (k.clone(), !hidden)
+        })
         .collect();
     if rows.is_empty() {
         rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
@@ -574,11 +911,17 @@ pub fn show_menu_arranger_dialog_titled(
     let mut scroll: usize = 0;
     let mut is_reset = false;
     let mut hover_id: u8 = 0;
+    let mut pressed_btn: u8 = 0;
+    let mut pressed_sw: Option<usize> = None;
     let mut hover_row: Option<usize> = None;
     let mut drag: Option<RowDrag> = None;
+    let mut last_auto_scroll = Instant::now();
     let mut need_draw = true;
     let mut mapped = false;
-    let mut row_rects: Vec<(usize, (i32, i32, i32, i32), (i32, i32, i32, i32))> = Vec::new();
+    let mut mapped_at: Option<Instant> = None;
+    let mut user_interacted = false;
+    type RowRect = (i32, i32, i32, i32);
+    let mut row_rects: Vec<(usize, RowRect, RowRect)> = Vec::new();
 
     let mut outcome: Option<MenuArrangerOutcome> = None;
 
@@ -591,7 +934,25 @@ pub fn show_menu_arranger_dialog_titled(
         let sub_y = head_y + sp(21, scale);
         let list_x = pad;
         let list_y = sub_y + sp(22, scale);
-        let btn_col_w = sp(114, scale);
+        let up_lbl = i18n::tr("Move Up");
+        let down_lbl = i18n::tr("Move Down");
+        let hide_lbl = i18n::tr("Hide");
+        let show_lbl = if i18n::current_locale() == "en" {
+            "Show"
+        } else {
+            i18n::tr("Enable")
+        };
+        let reset_lbl = i18n::tr("Reset default");
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let hidden_lbl = i18n::tr("Hidden");
+        let btn_pad = sp(22, scale);
+        let max_side_w = [up_lbl, down_lbl, hide_lbl, show_lbl, reset_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + btn_pad)
+            .max()
+            .unwrap_or(0);
+        let btn_col_w = sp(114, scale).max(max_side_w).min((w - pad * 4) / 2);
         let list_w = w - pad * 3 - btn_col_w;
         let list_h = h - list_y - sp(54, scale);
         let row_h = sp(28, scale);
@@ -611,11 +972,73 @@ pub fn show_menu_arranger_dialog_titled(
         let toggle_r = (side_x, list_y + (sbtn_h + sp(8, scale)) * 2, btn_col_w, sbtn_h);
         let reset_r = (side_x, list_y + list_h - sbtn_h, btn_col_w, sbtn_h);
 
-        let bbtn_w = sp(86, scale);
+        let max_bot_w = [ok_lbl, cancel_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + btn_pad)
+            .max()
+            .unwrap_or(0);
+        let bbtn_w = sp(86, scale).max(max_bot_w).min((w - pad * 3) / 2);
         let bbtn_h = sp(28, scale);
         let bbtn_y = h - pad - bbtn_h;
         let cancel_r = (w - pad - bbtn_w, bbtn_y, bbtn_w, bbtn_h);
         let ok_r = (cancel_r.0 - sp(8, scale) - bbtn_w, bbtn_y, bbtn_w, bbtn_h);
+
+        let can_up = !rows.is_empty() && sel > 0;
+        let can_down = !rows.is_empty() && sel + 1 < rows.len();
+        let can_toggle = !rows.is_empty();
+        let button_at = |mx: i32, my: i32| -> u8 {
+            if hit_rect(mx, my, up_r) {
+                1
+            } else if hit_rect(mx, my, down_r) {
+                2
+            } else if hit_rect(mx, my, toggle_r) {
+                3
+            } else if hit_rect(mx, my, reset_r) {
+                4
+            } else if hit_rect(mx, my, ok_r) {
+                5
+            } else if hit_rect(mx, my, cancel_r) {
+                6
+            } else {
+                0
+            }
+        };
+        let button_enabled = |bid: u8| -> bool {
+            match bid {
+                1 => can_up,
+                2 => can_down,
+                3 => can_toggle,
+                4..=6 => true,
+                _ => false,
+            }
+        };
+        let drop_slot_for_y = |my: i32, cur_scroll: usize, n_rows: usize| -> usize {
+            let rel_y = my - (list_y + t1);
+            let raw_slot = if rel_y <= 0 {
+                0isize
+            } else {
+                ((rel_y + row_h / 2) / row_h) as isize
+            };
+            (cur_scroll as isize + raw_slot).clamp(0, n_rows as isize) as usize
+        };
+
+        // Smooth rate-limited edge auto-scroll while actively dragging near list top/bottom
+        if let Some(ref mut d) = drag {
+            if d.active && max_scroll > 0 && last_auto_scroll.elapsed() >= Duration::from_millis(90) {
+                let edge = sp(16, scale).max(row_h / 2);
+                if d.pointer_y < list_y + edge && scroll > 0 {
+                    scroll = scroll.saturating_sub(1);
+                    d.drop_idx = drop_slot_for_y(d.pointer_y, scroll, rows.len());
+                    last_auto_scroll = Instant::now();
+                    need_draw = true;
+                } else if d.pointer_y > list_y + list_h - edge && scroll < max_scroll {
+                    scroll = (scroll + 1).min(max_scroll);
+                    d.drop_idx = drop_slot_for_y(d.pointer_y, scroll, rows.len());
+                    last_auto_scroll = Instant::now();
+                    need_draw = true;
+                }
+            }
+        }
 
         if need_draw {
             need_draw = false;
@@ -625,7 +1048,7 @@ pub fn show_menu_arranger_dialog_titled(
             surf.draw_text(text, pad, head_y + asc_b, w - pad, heading, 13.5, scale, FontRole::UiBold, fg);
             let (asc_s, _, _) = text.line_metrics(10.0, scale, FontRole::UiRegular);
             let sub_txt = text.elide_right(
-                "Drag rows to reorder or toggle switches to hide. Shift+right-click shows all.",
+                i18n::tr("Drag rows to reorder or toggle switches to hide. Shift+right-click shows all."),
                 w - pad * 2,
                 10.0,
                 scale,
@@ -653,7 +1076,7 @@ pub fn show_menu_arranger_dialog_titled(
 
             let sw_w = sp(30, scale);
             let sw_h = sp(15, scale);
-            let hidden_tw = text.measure_width("Hidden", 9.5, scale, FontRole::UiRegular);
+            let hidden_tw = text.measure_width(hidden_lbl, 9.5, scale, FontRole::UiRegular);
             let tag_pad_x = sp(5, scale);
             let tag_w = hidden_tw + tag_pad_x * 2;
             let tag_h = sp(16, scale);
@@ -688,7 +1111,7 @@ pub fn show_menu_arranger_dialog_titled(
                         tx_tag + tag_pad_x,
                         tby,
                         tx_tag + tag_w - 1,
-                        "Hidden",
+                        hidden_lbl,
                         9.5,
                         scale,
                         FontRole::UiRegular,
@@ -702,7 +1125,8 @@ pub fn show_menu_arranger_dialog_titled(
                 let tx = grip_x + sp(14, scale);
                 let tcol = if dimmed_slot || !visible { disabled } else { fg };
                 let max_lbl_w = (right_limit - tx).max(24);
-                let disp = text.elide_right(label, max_lbl_w, 12.0, scale, FontRole::UiRegular);
+                let tr_label = i18n::tr_dyn(label);
+                let disp = text.elide_right(tr_label.as_ref(), max_lbl_w, 12.0, scale, FontRole::UiRegular);
                 let by = ry + (row_h + asc_r - desc_r) / 2;
                 surf.draw_text(text, tx, by, right_limit, &disp, 12.0, scale, FontRole::UiRegular, tcol);
             };
@@ -772,8 +1196,9 @@ pub fn show_menu_arranger_dialog_titled(
 
                     let card_x = list_x + t1 + sp(4, scale);
                     let card_w = (inner_w - sp(8, scale)).max(60);
-                    let card_y = (d.pointer_y - row_h / 2)
-                        .clamp(list_y + t1, (list_y + list_h - t1 - row_h).max(list_y + t1));
+                    let card_min_y = list_y + t1;
+                    let card_max_y = (list_y + list_h - t1 - row_h).max(card_min_y);
+                    let card_y = (d.pointer_y - d.offset_y).min(card_max_y).max(card_min_y);
                     let sh = sp(3, scale).max(2);
                     surf.blend_rect(card_x + sh, card_y + sh, card_w, row_h, (0, 0, 0), 48);
                     surf.fill_rect(card_x, card_y, card_w, row_h, card_bg);
@@ -787,11 +1212,27 @@ pub fn show_menu_arranger_dialog_titled(
                             text: &mut TextEngine,
                             r: (i32, i32, i32, i32),
                             lbl: &str,
-                            hov: bool,
+                            bid: u8,
                             primary: bool,
                             en: bool| {
-                let bbg = if !en { btn_bg } else if hov { btn_hov } else { btn_bg };
-                let bbd = if !en { border } else if primary { accent } else { border };
+                let hov = hover_id == bid && (pressed_btn == 0 || pressed_btn == bid);
+                let active = pressed_btn == bid && hover_id == bid && en;
+                let bbg = if !en {
+                    btn_bg
+                } else if active {
+                    btn_press
+                } else if hov {
+                    btn_hov
+                } else {
+                    btn_bg
+                };
+                let bbd = if !en {
+                    border
+                } else if primary || active {
+                    accent
+                } else {
+                    border
+                };
                 let bw = if primary && en { sp(2, scale) } else { t1 };
                 surf.fill_rect(r.0, r.1, r.2, r.3, bbg);
                 surf.stroke_rect(r.0, r.1, r.2, r.3, bw, bbd);
@@ -801,23 +1242,26 @@ pub fn show_menu_arranger_dialog_titled(
                 surf.draw_text(text, tx, by, r.0 + r.2 - 2, lbl, 12.0, scale, FontRole::UiRegular, if en { fg } else { disabled });
             };
 
-            let can_up = !rows.is_empty() && sel > 0;
-            let can_down = !rows.is_empty() && sel + 1 < rows.len();
-            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) { "Hide" } else { "Show" };
-            draw_btn(&mut surf, text, up_r, "Move Up", hover_id == 1, false, can_up);
-            draw_btn(&mut surf, text, down_r, "Move Down", hover_id == 2, false, can_down);
-            draw_btn(&mut surf, text, toggle_r, toggle_lbl, hover_id == 3, false, !rows.is_empty());
-            draw_btn(&mut surf, text, reset_r, "Reset default", hover_id == 4, false, true);
+            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) {
+                hide_lbl
+            } else {
+                show_lbl
+            };
+            draw_btn(&mut surf, text, up_r, up_lbl, 1, false, can_up);
+            draw_btn(&mut surf, text, down_r, down_lbl, 2, false, can_down);
+            draw_btn(&mut surf, text, toggle_r, toggle_lbl, 3, false, can_toggle);
+            draw_btn(&mut surf, text, reset_r, reset_lbl, 4, false, true);
 
             surf.fill_rect(pad, bbtn_y - sp(10, scale), w - pad * 2, t1, rule);
-            draw_btn(&mut surf, text, ok_r, "OK", hover_id == 5, true, true);
-            draw_btn(&mut surf, text, cancel_r, "Cancel", hover_id == 6, false, true);
+            draw_btn(&mut surf, text, ok_r, ok_lbl, 5, true, true);
+            draw_btn(&mut surf, text, cancel_r, cancel_lbl, 6, false, true);
 
             let _ = surf.present(conn, win, gc, depth);
             if !mapped {
                 let _ = conn.map_window(win);
                 let _ = surf.present(conn, win, gc, depth);
                 mapped = true;
+                mapped_at = Some(Instant::now());
             }
             let _ = conn.flush();
         }
@@ -825,6 +1269,40 @@ pub fn show_menu_arranger_dialog_titled(
         let mut moved = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
+                Event::MapNotify(mn) if mn.window == win => {
+                    if !user_interacted {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, win);
+                            let (fx, fy, _, _) =
+                                clamp_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
+                Event::ConfigureNotify(cn) if cn.window == win => {
+                    if !user_interacted
+                        && mapped_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+                    {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, win);
+                            let (fx, fy, _, _) =
+                                clamp_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
                 Event::Expose(ex) => {
                     if ex.window == win {
                         let _ = surf.present(conn, win, gc, depth);
@@ -844,44 +1322,24 @@ pub fn show_menu_arranger_dialog_titled(
                             let thresh = sp(4, scale).max(4);
                             if (mx - d.press_x).abs() >= thresh || (my - d.press_y).abs() >= thresh {
                                 d.active = true;
+                                last_auto_scroll = Instant::now();
                             }
                         }
                         if d.active {
-                            if my < list_y + row_h / 2 && scroll > 0 {
-                                scroll = scroll.saturating_sub(1);
-                            } else if my > list_y + list_h - row_h / 2 && scroll < max_scroll {
-                                scroll = (scroll + 1).min(max_scroll);
-                            }
-                            let rel_y = my - (list_y + t1);
-                            let raw_slot = if rel_y <= 0 {
-                                0isize
-                            } else {
-                                ((rel_y + row_h / 2) / row_h) as isize
-                            };
-                            d.drop_idx = (scroll as isize + raw_slot).clamp(0, rows.len() as isize) as usize;
+                            d.drop_idx = drop_slot_for_y(my, scroll, rows.len());
                             need_draw = true;
                         }
                         continue;
                     }
-                    let nh = if hit_rect(mx, my, up_r) {
-                        1
-                    } else if hit_rect(mx, my, down_r) {
-                        2
-                    } else if hit_rect(mx, my, toggle_r) {
-                        3
-                    } else if hit_rect(mx, my, reset_r) {
-                        4
-                    } else if hit_rect(mx, my, ok_r) {
-                        5
-                    } else if hit_rect(mx, my, cancel_r) {
-                        6
+                    let nh = button_at(mx, my);
+                    let n_row = if pressed_btn != 0 {
+                        None
                     } else {
-                        0
+                        row_rects
+                            .iter()
+                            .find(|&&(_, rrect, _)| hit_rect(mx, my, rrect))
+                            .map(|&(idx, _, _)| idx)
                     };
-                    let n_row = row_rects
-                        .iter()
-                        .find(|&&(_, rrect, _)| hit_rect(mx, my, rrect))
-                        .map(|&(idx, _, _)| idx);
                     if nh != hover_id || n_row != hover_row {
                         hover_id = nh;
                         hover_row = n_row;
@@ -889,6 +1347,61 @@ pub fn show_menu_arranger_dialog_titled(
                     }
                 }
                 Event::ButtonRelease(br) if br.event == win && br.detail == 1 => {
+                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                    if pressed_btn != 0 {
+                        let bid = pressed_btn;
+                        pressed_btn = 0;
+                        hover_id = button_at(mx, my);
+                        need_draw = true;
+                        if hover_id == bid && button_enabled(bid) {
+                            match bid {
+                                1 if sel > 0 && sel < rows.len() => {
+                                    rows.swap(sel - 1, sel);
+                                    sel -= 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                2 if sel + 1 < rows.len() => {
+                                    rows.swap(sel, sel + 1);
+                                    sel += 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                3 if sel < rows.len() => {
+                                    rows[sel].1 = !rows[sel].1;
+                                    is_reset = false;
+                                }
+                                4 => {
+                                    rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
+                                    sel = 0;
+                                    scroll = 0;
+                                    is_reset = true;
+                                    drag = None;
+                                }
+                                5 => {
+                                    outcome = Some(build_arranger_outcome(&rows, default_keys, is_reset));
+                                    break 'dlg;
+                                }
+                                6 => {
+                                    break 'dlg;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(sw_idx) = pressed_sw.take() {
+                        if row_rects
+                            .iter()
+                            .any(|&(idx, _, sw_rect)| idx == sw_idx && hit_rect(mx, my, sw_rect))
+                            && sw_idx < rows.len()
+                        {
+                            rows[sw_idx].1 = !rows[sw_idx].1;
+                            is_reset = false;
+                        }
+                        need_draw = true;
+                        continue;
+                    }
                     if let Some(d) = drag.take() {
                         if d.active {
                             if let Some(new_sel) = reorder_row(&mut rows, d.src_idx, d.drop_idx) {
@@ -901,12 +1414,18 @@ pub fn show_menu_arranger_dialog_titled(
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == win => {
+                    user_interacted = true;
                     // 1 row per event: the 3x wheel driver sends 3 events per notch
                     if matches!(bp.detail, 4..=7) {
                         match bp.detail {
                             4 => scroll = scroll.saturating_sub(1),
                             5 => scroll = (scroll + 1).min(max_scroll),
                             _ => {}
+                        }
+                        if let Some(ref mut d) = drag {
+                            if d.active {
+                                d.drop_idx = drop_slot_for_y(d.pointer_y, scroll, rows.len());
+                            }
                         }
                         need_draw = true;
                         continue;
@@ -915,59 +1434,24 @@ pub fn show_menu_arranger_dialog_titled(
                         continue;
                     }
                     let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
-                    if hit_rect(mx, my, ok_r) {
-                        outcome = Some(if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        });
-                        break 'dlg;
-                    } else if hit_rect(mx, my, cancel_r) {
-                        break 'dlg;
-                    } else if hit_rect(mx, my, up_r) && sel > 0 && sel < rows.len() {
-                        rows.swap(sel - 1, sel);
-                        sel -= 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, down_r) && sel + 1 < rows.len() {
-                        rows.swap(sel, sel + 1);
-                        sel += 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, toggle_r) && sel < rows.len() {
-                        rows[sel].1 = !rows[sel].1;
-                        is_reset = false;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, reset_r) {
-                        rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
-                        sel = 0;
-                        scroll = 0;
-                        is_reset = true;
-                        drag = None;
+                    let bid = button_at(mx, my);
+                    if bid != 0 && button_enabled(bid) {
+                        pressed_btn = bid;
+                        hover_id = bid;
                         need_draw = true;
                     } else {
                         for &(idx, rrect, sw_rect) in &row_rects {
                             if hit_rect(mx, my, rrect) {
                                 sel = idx;
                                 if hit_rect(mx, my, sw_rect) {
-                                    rows[idx].1 = !rows[idx].1;
-                                    is_reset = false;
+                                    pressed_sw = Some(idx);
                                 } else {
                                     drag = Some(RowDrag {
                                         src_idx: idx,
                                         press_x: mx,
                                         press_y: my,
                                         pointer_y: my,
+                                        offset_y: (my - rrect.1).clamp(0, row_h),
                                         active: false,
                                         drop_idx: idx,
                                     });
@@ -979,28 +1463,18 @@ pub fn show_menu_arranger_dialog_titled(
                     }
                 }
                 Event::KeyPress(kp) if kp.event == win => {
+                    user_interacted = true;
                     let ks = pkeys.group0_keysym(kp.detail);
                     let alt = (u16::from(kp.state) & 8) != 0;
                     if ks == XK_ESCAPE {
-                        if drag.take().is_some() {
+                        if drag.take().is_some() || pressed_btn != 0 || pressed_sw.take().is_some() {
+                            pressed_btn = 0;
                             need_draw = true;
                         } else {
                             break 'dlg;
                         }
-                    } else if ks == XK_RETURN {
-                        outcome = Some(if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        });
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                        outcome = Some(build_arranger_outcome(&rows, default_keys, is_reset));
                         break 'dlg;
                     } else if ks == XK_UP {
                         if alt && sel > 0 && sel < rows.len() {
@@ -1022,6 +1496,14 @@ pub fn show_menu_arranger_dialog_titled(
                         }
                         moved = true;
                         need_draw = true;
+                    } else if ks == XK_HOME && !rows.is_empty() {
+                        sel = 0;
+                        moved = true;
+                        need_draw = true;
+                    } else if ks == XK_END && !rows.is_empty() {
+                        sel = rows.len() - 1;
+                        moved = true;
+                        need_draw = true;
                     } else if ks == 0x20 && sel < rows.len() {
                         rows[sel].1 = !rows[sel].1;
                         is_reset = false;
@@ -1038,7 +1520,10 @@ pub fn show_menu_arranger_dialog_titled(
                 scroll = sel + 1 - vis_rows;
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if !need_draw {
+            let auto_scroll_tick = drag.as_ref().is_some_and(|d| d.active) && max_scroll > 0;
+            wait_x11_event(conn, if auto_scroll_tick { 45 } else { 50 });
+        }
     }
 
     surf.release(conn);
@@ -1082,5 +1567,276 @@ mod tests {
         let mut r = mk();
         assert_eq!(reorder_row(&mut r, 1, 1), None);
         assert_eq!(reorder_row(&mut r, 1, 2), None);
+    }
+
+    #[test]
+    fn test_arranger_placement_clamped_inside_workarea_at_100_and_200_scale() {
+        // 100% scale on 1920x1080 with 40px bottom taskbar
+        let wa_100 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let (x1, y1, w1, h1) = compute_arranger_placement(wa_100, 1.0);
+        assert_eq!((w1, h1), (480, 500));
+        assert!(x1 >= wa_100.x && x1 >= 0, "100% x must not be negative: {x1}");
+        assert!(y1 >= wa_100.y && y1 >= 0, "100% y must not be negative: {y1}");
+        assert!(x1 + w1 as i32 <= wa_100.x + wa_100.width);
+        assert!(y1 + h1 as i32 <= wa_100.y + wa_100.height);
+
+        // 200% HiDPI on 4K 3840x2160 with 80px bottom taskbar
+        let wa_200 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2080,
+        };
+        let (x2, y2, w2, h2) = compute_arranger_placement(wa_200, 2.0);
+        assert_eq!((w2, h2), (960, 1000));
+        assert!(x2 >= wa_200.x && x2 >= 0, "200% x must not be negative: {x2}");
+        assert!(y2 >= wa_200.y && y2 >= 0, "200% y must not be negative: {y2}");
+        assert!(x2 + w2 as i32 <= wa_200.x + wa_200.width);
+        assert!(y2 + h2 as i32 <= wa_200.y + wa_200.height);
+
+        // Tight viewport at 200% (800x700 < 960x1000): old (screen_w - w_req)/2 gave negative X!
+        let wa_tight = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 700,
+        };
+        let (xt, yt, wt, ht) = compute_arranger_placement(wa_tight, 2.0);
+        assert!(xt >= 0, "tight 200% x must never be negative: {xt}");
+        assert!(yt >= 0, "tight 200% y must never be negative: {yt}");
+        assert!(xt + wt as i32 <= wa_tight.width);
+        assert!(yt + ht as i32 <= wa_tight.height);
+
+        // Left-docked taskbar / offset monitor workarea at 200%
+        let wa_offset = x11::Rect {
+            x: 80,
+            y: 0,
+            width: 3760,
+            height: 2160,
+        };
+        let (xo, yo, wo, ho) = compute_arranger_placement(wa_offset, 2.0);
+        assert!(xo >= wa_offset.x, "offset x must stay >= wa.x: {xo}");
+        assert!(yo >= wa_offset.y);
+        assert!(xo + wo as i32 <= wa_offset.x + wa_offset.width);
+        assert!(yo + ho as i32 <= wa_offset.y + wa_offset.height);
+
+        // Post-map WM drift clamp: negative X or off-right coordinates snap back inside workarea.
+        let (cx, cy, _, _) = clamp_outer_to_workarea(wa_200, -48, -24, 960, 1000, 32, 72);
+        assert_eq!((cx, cy), (0, 0));
+        let (rx, ry, _, _) = clamp_outer_to_workarea(wa_100, 5000, 3000, 480, 500, 16, 36);
+        assert_eq!(rx, 1920 - 480 - 16);
+        assert_eq!(ry, 1040 - 500 - 36);
+    }
+
+    fn sample_desktop_menu() -> Vec<MenuItem> {
+        vec![
+            MenuItem::submenu(i18n::tr("View"), vec![]),
+            MenuItem::submenu(i18n::tr("Sort by"), vec![]),
+            MenuItem::action("refresh", i18n::tr("Refresh")),
+            MenuItem::Separator,
+            MenuItem::action("paste", i18n::tr("Paste")),
+            MenuItem::action("paste_shortcut", i18n::tr("Paste shortcut")),
+            MenuItem::Separator,
+            MenuItem::action("undo", i18n::tr("Undo")),
+            MenuItem::action("redo", i18n::tr("Redo")),
+            MenuItem::Separator,
+            MenuItem::action("terminal", i18n::tr("Open in Terminal")),
+            MenuItem::action("arrange_menu", i18n::tr(TOOL_ARRANGE)),
+            MenuItem::Separator,
+            MenuItem::action("gpu_driver_settings", i18n::tr("Graphics Driver Settings")),
+            MenuItem::action("gpu_tuning", i18n::tr("GPU Tuning")),
+            MenuItem::Separator,
+            MenuItem::submenu(i18n::tr("New"), vec![]),
+            MenuItem::Separator,
+            MenuItem::action("display", i18n::tr("Display settings")),
+            MenuItem::action("personalize", i18n::t(MsgKey::Personalize)),
+        ]
+    }
+
+    fn menu_signature(items: &[MenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|it| match it {
+                MenuItem::Separator => MENU_SEP.to_string(),
+                _ => menu_item_key(it).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn assert_clean_separators(items: &[MenuItem]) {
+        assert!(!matches!(items.first(), Some(MenuItem::Separator)), "leading separator");
+        assert!(!matches!(items.last(), Some(MenuItem::Separator)), "trailing separator");
+        for pair in items.windows(2) {
+            assert!(
+                !(matches!(pair[0], MenuItem::Separator) && matches!(pair[1], MenuItem::Separator)),
+                "consecutive separators"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reordering_preserves_natural_group_separators() {
+        let raw = sample_desktop_menu();
+        let mut order = default_menu_keys(&raw);
+        // Move "Open in Terminal" to the very top (no explicit MENU_SEP in order!)
+        let idx = order.iter().position(|k| k == "Open in Terminal").unwrap();
+        let moved = order.remove(idx);
+        order.insert(0, moved);
+
+        let arranged = apply_menu_order(raw, &order, &[], false);
+        assert_clean_separators(&arranged);
+        let sig = menu_signature(&arranged);
+        assert_eq!(
+            sig,
+            vec![
+                "Open in Terminal",
+                "---",
+                "View",
+                "Sort by",
+                "Refresh",
+                "---",
+                "Paste",
+                "Paste shortcut",
+                "---",
+                "Undo",
+                "Redo",
+                "---",
+                "Arrange this menu...",
+                "---",
+                "Graphics Driver Settings",
+                "GPU Tuning",
+                "---",
+                "New",
+                "---",
+                "Display settings",
+                "Personalize",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_hiding_one_item_preserves_all_remaining_separators_with_and_without_order() {
+        let raw = sample_desktop_menu();
+        let defaults = default_menu_keys(&raw);
+
+        // 1. Hiding without reordering keeps `order` empty via build_arranger_outcome
+        let rows: Vec<(String, bool)> = defaults
+            .iter()
+            .map(|k| (k.clone(), k != "Paste"))
+            .collect();
+        let outcome = build_arranger_outcome(&rows, &defaults, false);
+        assert!(outcome.order.is_empty(), "unchanged order must stay empty");
+        assert_eq!(outcome.hidden, vec!["Paste".to_string()]);
+        assert!(!outcome.reset_default);
+
+        let arranged_empty_order = apply_menu_order(raw.clone(), &outcome.order, &outcome.hidden, false);
+        assert_clean_separators(&arranged_empty_order);
+
+        // 2. Even with a pre-existing flat `order` (from older saved JSON without MENU_SEP),
+        //    every natural separator MUST stay intact!
+        let arranged_flat_order = apply_menu_order(raw, &defaults, &["Paste".to_string()], false);
+        assert_clean_separators(&arranged_flat_order);
+        assert_eq!(menu_signature(&arranged_flat_order), menu_signature(&arranged_empty_order));
+        let sep_count = arranged_flat_order
+            .iter()
+            .filter(|it| matches!(it, MenuItem::Separator))
+            .count();
+        assert_eq!(sep_count, 6, "all 6 group separators must survive hiding 1 item");
+    }
+
+    #[test]
+    fn test_explicit_menu_sep_still_works_identically() {
+        let raw = sample_desktop_menu();
+        // Full order with a single explicit MENU_SEP between Display settings and Refresh:
+        // explicit MENU_SEP controls separator placement directly.
+        let order = vec![
+            "Personalize".to_string(),
+            "Display settings".to_string(),
+            MENU_SEP.to_string(),
+            "Refresh".to_string(),
+            "View".to_string(),
+            "Sort by".to_string(),
+            "Paste".to_string(),
+            "Paste shortcut".to_string(),
+            "Undo".to_string(),
+            "Redo".to_string(),
+            "Open in Terminal".to_string(),
+            TOOL_ARRANGE.to_string(),
+            "Graphics Driver Settings".to_string(),
+            "GPU Tuning".to_string(),
+            "New".to_string(),
+        ];
+        let arranged = apply_menu_order(raw, &order, &[], false);
+        assert_clean_separators(&arranged);
+        let sig = menu_signature(&arranged);
+        assert_eq!(&sig[..5], &["Personalize", "Display settings", "---", "Refresh", "View"]);
+        assert_eq!(
+            arranged.iter().filter(|m| matches!(m, MenuItem::Separator)).count(),
+            1,
+            "explicit MENU_SEP order must emit only its explicit separator(s): {sig:?}"
+        );
+    }
+
+    #[test]
+    fn test_reset_default_restores_all_items_and_separators() {
+        let raw = sample_desktop_menu();
+        let defaults = default_menu_keys(&raw);
+        let rows: Vec<(String, bool)> = defaults.iter().map(|k| (k.clone(), true)).collect();
+        let reset = build_arranger_outcome(&rows, &defaults, true);
+        assert!(reset.reset_default);
+        assert!(reset.order.is_empty());
+        assert!(reset.hidden.is_empty());
+
+        let restored = apply_menu_order(raw.clone(), &reset.order, &reset.hidden, false);
+        assert_eq!(menu_signature(&restored), menu_signature(&raw));
+    }
+
+    #[test]
+    fn test_hiding_all_items_never_locks_out_user() {
+        let raw = sample_desktop_menu();
+        let all_keys = default_menu_keys(&raw);
+
+        // Shift+right-click (show_tools = true) MUST show Arrange this menu...
+        let shifted = apply_menu_order(raw.clone(), &all_keys, &all_keys, true);
+        assert_eq!(menu_signature(&shifted), vec![TOOL_ARRANGE]);
+
+        // Even normal right-click when EVERY item is hidden falls back to Arrange this menu...
+        let fallback = apply_menu_order(raw, &all_keys, &all_keys, false);
+        assert_eq!(menu_signature(&fallback), vec![TOOL_ARRANGE]);
+    }
+
+    #[test]
+    fn test_ukrainian_labels_round_trip_with_separators_intact() {
+        let _lg = crate::LocaleTestGuard::set("uk");
+        let raw_uk = sample_desktop_menu();
+        let defaults_uk = default_menu_keys(&raw_uk);
+        assert!(defaults_uk.iter().any(|k| k == "View"));
+        assert!(defaults_uk.iter().any(|k| k == "Display settings"));
+        assert!(defaults_uk.iter().any(|k| k == "Personalize"));
+        assert!(defaults_uk.iter().any(|k| k == TOOL_ARRANGE));
+
+        // Reorder under Ukrainian locale (Personalize first, hide Paste shortcut)
+        let mut custom_order = defaults_uk.clone();
+        let p_idx = custom_order.iter().position(|k| k == "Personalize").unwrap();
+        let p = custom_order.remove(p_idx);
+        custom_order.insert(0, p);
+        let hidden = vec!["Paste shortcut".to_string()];
+
+        let arranged_uk = apply_menu_order(raw_uk, &custom_order, &hidden, false);
+        assert_clean_separators(&arranged_uk);
+        let sig_uk = menu_signature(&arranged_uk);
+        assert_eq!(sig_uk[0], "Personalize");
+        assert_eq!(sig_uk[1], "---");
+        assert_eq!(sig_uk[2], "View");
+        assert!(!sig_uk.iter().any(|k| k == "Paste shortcut"));
+        assert!(
+            arranged_uk.iter().filter(|m| matches!(m, MenuItem::Separator)).count() >= 6,
+            "separators vanished under Ukrainian locale: {sig_uk:?}"
+        );
     }
 }

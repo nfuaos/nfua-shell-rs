@@ -438,6 +438,28 @@ pub struct DisplayInfo {
     pub x: i32,
     pub y: i32,
     pub refresh: Option<f64>,
+    /// Highest refresh rate the output offers at its current resolution.
+    pub max_refresh: Option<f64>,
+}
+
+/// Refresh rates on one `xrandr` mode line (`   3840x2160  60.00*+ 160.00  144.00`):
+/// `(active rate, highest rate)`.
+pub fn mode_line_rates(line: &str) -> (Option<f64>, Option<f64>) {
+    let mut active = None;
+    let mut max: Option<f64> = None;
+    for tok in line.split_whitespace().skip(1) {
+        let clean: String = tok
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(r) = clean.parse::<f64>() {
+            if tok.contains('*') {
+                active = Some(r);
+            }
+            max = Some(max.map_or(r, |m: f64| m.max(r)));
+        }
+    }
+    (active, max)
 }
 
 fn parse_xrandr_text(text: &str) -> Vec<DisplayInfo> {
@@ -476,19 +498,14 @@ fn parse_xrandr_text(text: &str) -> Vec<DisplayInfo> {
                     x,
                     y,
                     refresh: None,
+                    max_refresh: None,
                 });
             }
         } else if let Some(cur) = out.last_mut() {
-            for tok in line.split_whitespace().skip(1) {
-                if tok.contains('*') {
-                    let clean: String = tok
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit() || *c == '.')
-                        .collect();
-                    if let Ok(r) = clean.parse::<f64>() {
-                        cur.refresh = Some(r);
-                    }
-                }
+            let (active, max) = mode_line_rates(line);
+            if active.is_some() {
+                cur.refresh = active;
+                cur.max_refresh = max;
             }
         }
     }
@@ -529,7 +546,7 @@ fn query_displays() -> BTreeMap<String, DisplayInfo> {
         .map(|r| r.output)
         .unwrap_or(0);
 
-    let mode_rates: BTreeMap<u32, f64> = res
+    let mode_info: BTreeMap<u32, (f64, u16, u16)> = res
         .modes
         .iter()
         .filter_map(|m| {
@@ -537,12 +554,13 @@ fn query_displays() -> BTreeMap<String, DisplayInfo> {
             let vtot = m.vtotal as f64;
             if htot > 0.0 && vtot > 0.0 && m.dot_clock > 0 {
                 let hz = (m.dot_clock as f64) / (htot * vtot);
-                Some((m.id, (hz * 100.0).round() / 100.0))
+                Some((m.id, ((hz * 100.0).round() / 100.0, m.width, m.height)))
             } else {
                 None
             }
         })
         .collect();
+    let mode_rates: BTreeMap<u32, f64> = mode_info.iter().map(|(k, v)| (*k, v.0)).collect();
 
     for out_id in res.outputs {
         let Some(oi) = conn
@@ -557,6 +575,7 @@ fn query_displays() -> BTreeMap<String, DisplayInfo> {
         }
         let name = String::from_utf8_lossy(&oi.name).into_owned();
         let (mut width, mut height, mut x, mut y, mut refresh) = (0u32, 0u32, 0i32, 0i32, None);
+        let mut max_refresh: Option<f64> = None;
         if oi.crtc != 0 {
             if let Some(ci) = conn
                 .randr_get_crtc_info(oi.crtc, res.config_timestamp)
@@ -568,6 +587,14 @@ fn query_displays() -> BTreeMap<String, DisplayInfo> {
                 x = ci.x as i32;
                 y = ci.y as i32;
                 refresh = mode_rates.get(&ci.mode).copied();
+                // Fastest mode this output offers at the same resolution.
+                for mid in &oi.modes {
+                    if let Some(&(hz, mw, mh)) = mode_info.get(mid) {
+                        if u32::from(mw) == width && u32::from(mh) == height {
+                            max_refresh = Some(max_refresh.map_or(hz, |m: f64| m.max(hz)));
+                        }
+                    }
+                }
             }
         }
         map.insert(
@@ -580,6 +607,7 @@ fn query_displays() -> BTreeMap<String, DisplayInfo> {
                 x,
                 y,
                 refresh,
+                max_refresh,
             },
         );
     }
@@ -1220,11 +1248,11 @@ fn run_glx_vram_probe(chunk_mb: u32) -> QuickVramTestResult {
                     ),
                 }
             } else {
-                let gen_buf_p = glx_gpa(b"glGenBuffers\0".as_ptr());
-                let del_buf_p = glx_gpa(b"glDeleteBuffers\0".as_ptr());
-                let bind_buf_p = glx_gpa(b"glBindBuffer\0".as_ptr());
-                let buf_data_p = glx_gpa(b"glBufferData\0".as_ptr());
-                let get_sub_p = glx_gpa(b"glGetBufferSubData\0".as_ptr());
+                let gen_buf_p = glx_gpa(c"glGenBuffers".as_ptr().cast());
+                let del_buf_p = glx_gpa(c"glDeleteBuffers".as_ptr().cast());
+                let bind_buf_p = glx_gpa(c"glBindBuffer".as_ptr().cast());
+                let buf_data_p = glx_gpa(c"glBufferData".as_ptr().cast());
+                let get_sub_p = glx_gpa(c"glGetBufferSubData".as_ptr().cast());
                 if gen_buf_p.is_null()
                     || del_buf_p.is_null()
                     || bind_buf_p.is_null()
@@ -1267,7 +1295,7 @@ fn run_glx_vram_probe(chunk_mb: u32) -> QuickVramTestResult {
                     let mut readback = vec![0u8; tile_bytes];
                     for idx in 0..tiles {
                         let p4 = pats[(idx as usize) % pats.len()];
-                        for chunk in pat_buf.chunks_exact_mut(4) {
+                        for chunk in pat_buf.as_chunks_mut::<4>().0 {
                             chunk.copy_from_slice(&p4);
                         }
                         let mut vbo = 0u32;

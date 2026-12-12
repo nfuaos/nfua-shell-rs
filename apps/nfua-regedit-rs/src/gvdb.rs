@@ -158,9 +158,8 @@ mod tests {
 
     /// Build a minimal valid GVDB file in memory for testing.
     fn make_test_gvdb(entries: &[(&str, &GVal)]) -> Vec<u8> {
-        let mut buf = Vec::new();
         // 24-byte header placeholder
-        buf.resize(24, 0);
+        let mut buf = vec![0; 24];
         buf[..8].copy_from_slice(SIGNATURE);
 
         // Encode keys and values first
@@ -170,7 +169,7 @@ mod tests {
             buf.extend_from_slice(k.as_bytes());
             let ksize = k.len() as u16;
             // Pad to 8 bytes for variant
-            while buf.len() % 8 != 0 {
+            while !buf.len().is_multiple_of(8) {
                 buf.push(0);
             }
             let vstart = buf.len() as u32;
@@ -182,7 +181,7 @@ mod tests {
         }
 
         // Root table: bloom_raw=0, n_buckets=0, then 24-byte items
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
         let rstart = buf.len() as u32;

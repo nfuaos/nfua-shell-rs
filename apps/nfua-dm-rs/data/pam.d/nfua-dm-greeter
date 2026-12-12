@@ -1,0 +1,10 @@
+# PAM stack for nfua-dm-greeter (same modules and order as the distribution's standard
+# display-manager stack, so keyring unlock and logind registration behave identically).
+session      required pam_env.so readenv=1
+session      required pam_env.so readenv=1 envfile=/etc/default/locale
+auth      required pam_permit.so
+account   required pam_permit.so
+password  required pam_deny.so
+session   required pam_unix.so
+session   optional pam_systemd.so
+@include common-session

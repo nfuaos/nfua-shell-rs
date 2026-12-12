@@ -16,6 +16,8 @@ pub const VERSION: &str = "0.1.0";
 pub const STATE_DIR: &str = "/var/lib/nfua-restore";
 pub const POINTS_DIR: &str = "/var/lib/nfua-restore/points";
 pub const CONF_FILE: &str = "/etc/nfua-restore/restore.json";
+/// Written by the initramfs when a snapshot runs as a read-only trial.
+pub const TRIAL_FILE: &str = "/run/nfua-snap/active.json";
 
 pub const GB: u64 = 1024 * 1024 * 1024;
 pub const MANUAL: &str = "Manual";

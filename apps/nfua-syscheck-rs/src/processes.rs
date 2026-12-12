@@ -391,10 +391,7 @@ fn is_laptop_machine() -> bool {
             return true;
         }
     }
-    if !sysroot::listdir("/proc/acpi/button/lid").is_empty() {
-        return true;
-    }
-    false
+    !sysroot::listdir("/proc/acpi/button/lid").is_empty()
 }
 
 fn read_proc_table(sample_interval_ms: u64) -> BTreeMap<i32, ProcEntry> {
@@ -642,10 +639,7 @@ fn is_protected_proc(p: &ProcEntry) -> bool {
             }
         }
     }
-    if protected::classify_by_names(p.pid as u32, &p.comm, &p.argv) != protected::Protection::None {
-        return true;
-    }
-    false
+    protected::classify_by_names(p.pid as u32, &p.comm, &p.argv) != protected::Protection::None
 }
 
 fn has_window_family(
@@ -679,10 +673,10 @@ fn has_window_family(
     let comm_l = p.comm.to_ascii_lowercase();
     let is_worker = GPU_WORKER_COMMS.contains(&comm_l.as_str())
         || GPU_WORKER_FLAGS.iter().any(|f| cmd_str.contains(f));
-    if mapped_pgids.contains(&p.pgid) || mapped_sids.contains(&p.sid) {
-        if is_worker || (!p.exe.is_empty() && mapped_exes.contains(&p.exe)) {
-            return true;
-        }
+    if (mapped_pgids.contains(&p.pgid) || mapped_sids.contains(&p.sid))
+        && (is_worker || (!p.exe.is_empty() && mapped_exes.contains(&p.exe)))
+    {
+        return true;
     }
     if is_worker && !p.exe.is_empty() && mapped_exes.contains(&p.exe) {
         return true;
@@ -897,7 +891,7 @@ pub fn close_cleanly(
     let item = res
         .stuck_gpu
         .into_iter()
-        .chain(res.orphans.into_iter())
+        .chain(res.orphans)
         .find(|x| x.pid == pid);
     let Some(item) = item else {
         return ActionResult {

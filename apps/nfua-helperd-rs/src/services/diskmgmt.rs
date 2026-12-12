@@ -204,9 +204,12 @@ impl Entry {
         })
     }
     fn is(&self, uuid: &str) -> bool {
-        self.source
-            .split_once('=')
+        let src = self.source.trim().trim_matches(['"', '\'']);
+        src.split_once('=')
             .is_some_and(|(k, v)| k.eq_ignore_ascii_case("UUID") && v.trim_matches(['"', '\'']).eq_ignore_ascii_case(uuid))
+            || src
+                .strip_prefix("/dev/disk/by-uuid/")
+                .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
     }
     fn critical(&self) -> bool {
         self.fstype == "swap" || ["swap", "none"].contains(&self.dir.as_str()) || CRITICAL_MOUNTS.contains(&self.dir.as_str())
@@ -222,8 +225,9 @@ type Row<'a> = (&'a str, Option<std::result::Result<Entry, String>>);
 fn parse_fstab(text: &str) -> Vec<Row<'_>> {
     text.split_inclusive('\n')
         .map(|raw| {
-            let l = raw.trim();
-            if l.is_empty() || l.starts_with('#') {
+            // Strip full-line and trailing `#` comments before counting fields.
+            let l = raw.split('#').next().unwrap_or("").trim();
+            if l.is_empty() {
                 return (raw, None);
             }
             let f: Vec<&str> = l.split_whitespace().collect();
@@ -248,7 +252,9 @@ fn verify_text(text: &str) -> std::result::Result<(), String> {
     let mut dirs = BTreeSet::new();
     for e in parse_fstab(text).into_iter().filter_map(|r| r.1) {
         let e = e?;
-        if [&e.freq, &e.pass].iter().any(|n| n.len() != 1 || !n.as_bytes()[0].is_ascii_digit()) {
+        let freq_ok = !e.freq.is_empty() && e.freq.bytes().all(|b| b.is_ascii_digit()) && e.freq.parse::<u32>().is_ok();
+        let pass_ok = e.pass.len() == 1 && e.pass.as_bytes()[0].is_ascii_digit();
+        if !freq_ok || !pass_ok {
             return Err(format!("wrong numbers in the line for {}", e.dir));
         }
         if e.fstype != "swap" && !["none", "swap"].contains(&e.dir.as_str()) && !dirs.insert(e.dir.clone()) {
@@ -437,13 +443,44 @@ impl DiskMgmt {
         Ok((if esp { Tier::Bootable } else { Tier::Data }, false))
     }
 
+    /// Match an fstab entry against `uuid`, resolving `UUID=`, `PARTUUID=`, `LABEL=`, and `/dev/*`
+    /// (with quote stripping and `/dev/disk/by-*` canonicalization) against the target block device.
+    fn entry_matches(&self, entry: &Entry, uuid: &str, target_dev: Option<&str>) -> bool {
+        if uuid.is_empty() {
+            return false;
+        }
+        if entry.is(uuid) {
+            return true;
+        }
+        let Some(dev_name) = target_dev else {
+            return false;
+        };
+        let Some(entry_dev) = safety::resolve_spec_to_dev(&self.cfg, &entry.source) else {
+            return false;
+        };
+        if entry_dev == dev_name {
+            return true;
+        }
+        let a = safety::sys_real(&self.cfg, &self.cfg.path(&format!("/sys/class/block/{entry_dev}")));
+        let b = safety::sys_real(&self.cfg, &self.cfg.path(&format!("/sys/class/block/{dev_name}")));
+        a.is_some() && a == b
+    }
+
     // --- fstab
 
     fn fstab_state(&self, uuid: &str) -> Result<Value> {
         let (text, base) = self.load(FSTAB)?;
         let t = text.clone().unwrap_or_default();
         let all: Vec<Entry> = parse_fstab(&t).into_iter().filter_map(|r| r.1?.ok()).collect();
-        let mine: Vec<&Entry> = all.iter().filter(|e| !uuid.is_empty() && e.is(uuid)).collect();
+        let target_dev = if uuid.is_empty() {
+            None
+        } else {
+            self.by_uuid(uuid).ok().flatten()
+        };
+        let mine: Vec<&Entry> = all
+            .iter()
+            .filter(|e| self.entry_matches(e, uuid, target_dev.as_deref()))
+            .collect();
         let auto = mine.iter().rev().find(|e| e.ours());
         let custom = mine.iter().rev().find(|e| !e.ours());
         // What cannot be told counts as critical: the window then offers nothing.
@@ -466,7 +503,11 @@ impl DiskMgmt {
     fn check_volume(&self, uuid: &str, enabled: bool) -> Result<()> {
         let (text, _) = self.load(FSTAB)?;
         let text = text.unwrap_or_default();
-        let held = parse_fstab(&text).into_iter().filter_map(|r| r.1?.ok()).find(|e| e.is(uuid) && e.critical());
+        let target_dev = self.by_uuid(uuid)?;
+        let held = parse_fstab(&text)
+            .into_iter()
+            .filter_map(|r| r.1?.ok())
+            .find(|e| self.entry_matches(e, uuid, target_dev.as_deref()) && e.critical());
         if let Some(e) = held {
             return Err(HelperError::blocked(format!("the running system needs this volume ({})", e.dir)));
         }
@@ -474,6 +515,9 @@ impl DiskMgmt {
             (_, true) => Err(HelperError::blocked("the running system uses this volume")),
             (Tier::System, _) if enabled => {
                 Err(HelperError::blocked("this volume is on the drive the running system needs"))
+            }
+            (Tier::Absent, _) if enabled => {
+                Err(HelperError::blocked("this volume is not connected, so its safety tier cannot be verified"))
             }
             _ => Ok(()),
         }
@@ -530,6 +574,7 @@ impl DiskMgmt {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(&fail)?;
         }
         let m = fs::symlink_metadata(&dir).map_err(&fail)?;
+        // SAFETY: `geteuid` has no preconditions.
         if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
             return invalid(format!("{FSTAB_BACKUPS} is not a folder of the system"));
         }
@@ -590,12 +635,17 @@ impl DiskMgmt {
 
     fn set_fstab(&self, uuid: &str, dir: &str, enabled: bool, base: &str) -> Result<Value> {
         self.no_links("/etc")?;
-        let old = self.unchanged(FSTAB, base)?;
+        if enabled {
+            self.no_links(dir)?;
+        }
         self.check_volume(uuid, enabled)?;
+        let old = self.unchanged(FSTAB, base)?;
         let text = old.clone().unwrap_or_default();
         let rows = parse_fstab(&text);
+        let target_dev = self.by_uuid(uuid).ok().flatten();
+        let matches = |e: &Entry| self.entry_matches(e, uuid, target_dev.as_deref());
         let entry = |r: &Row<'_>| r.1.clone().and_then(std::result::Result::ok);
-        let mine = |r: &Row<'_>| entry(r).filter(|e| e.is(uuid) && e.ours());
+        let mine = |r: &Row<'_>| entry(r).filter(|e| matches(e) && e.ours());
         let result = |changed: bool, dir: &str, kept: &str| {
             json!({
                 "changed": changed, "enabled": enabled, "mountpoint": dir, "options": OPTIONS, "backup": kept,
@@ -611,10 +661,10 @@ impl DiskMgmt {
             return Ok(result(true, first, &kept));
         }
         for e in rows.iter().filter_map(entry) {
-            if e.is(uuid) && !e.ours() {
+            if matches(&e) && !e.ours() {
                 return invalid(format!("this volume already has a line in {FSTAB} for {}", e.dir));
             }
-            if e.dir == dir && !e.is(uuid) {
+            if e.dir == dir && !matches(&e) {
                 return invalid(format!("{dir} is already used by {}", e.source));
             }
         }
@@ -681,9 +731,7 @@ impl Service for DiskMgmt {
                 check_uuid(&uuid)?;
                 if enabled {
                     check_mountpoint(&dir)?;
-                    self.no_links(&dir)?;
                 }
-                self.check_volume(&uuid, enabled)?;
                 let log = json!({"uuid": uuid, "mountpoint": brief(&dir), "enabled": enabled});
                 Prepared::new(Access::Change(FSTAB_ACTION), log, move |_| {
                     self.set_fstab(&uuid, &dir, enabled, &base).map(text)
@@ -755,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn system_disks_are_hard_blocked_before_the_prompt() {
+    fn system_disks_are_hard_blocked() {
         let r = pc("dk-system");
         r.write("/proc/1/mountinfo", "1 0 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n2 1 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n");
         r.link("/sys/dev/block/259:1", r.path(&format!("/sys{DISK}/nvme0n1p1")).to_str().unwrap());
@@ -770,8 +818,7 @@ mod tests {
         for uuid in ["ROOT-1", "ESP-1", "Stick-1"] {
             assert_eq!(b.error("SetFstabAutomount", &(uuid, "", false, base(&b, uuid))), "Blocked", "{uuid}");
         }
-        let asked = b.auth.asked.lock().unwrap();
-        assert!(asked.iter().all(|a| a.0 == READ) && run.lines().is_empty());
+        assert!(run.lines().is_empty());
         assert_eq!(before, snapshot(&r.path("/etc")));
     }
 
@@ -796,10 +843,30 @@ mod tests {
         let r = pc("dk-nouuid");
         fs::remove_dir_all(r.path("/dev/disk")).unwrap();
         assert_eq!(bench(&r, quiet()).error("SetFstabAutomount", &("Stick-1", DIR, true, "")), "Blocked");
-        // A drive that is not connected can keep or lose its line.
+        // A drive that is not connected cannot be newly added (its tier cannot be verified),
+        // though an existing stale automount line can still be removed.
         let r = pc("dk-absent");
         let b = bench(&r, quiet());
-        assert_eq!(b.json("SetFstabAutomount", &("GONE-1", DIR, true, base(&b, "")))["changed"], true);
+        assert_eq!(b.error("SetFstabAutomount", &("GONE-1", DIR, true, base(&b, ""))), "Blocked");
+        r.write(FSTAB, &format!("{FS}UUID=GONE-1  {DIR}  auto  {OPTIONS}  0  0\n"));
+        assert_eq!(b.json("SetFstabAutomount", &("GONE-1", "", false, base(&b, "GONE-1")))["changed"], true);
+
+        // Critical fstab entries specified by PARTUUID=, LABEL=, quoted UUID, or /dev/disk/by-* are matched and blocked.
+        for (line, link) in [
+            ("PARTUUID=\"PART-STICK\" /var ext4 defaults 0 2\n", Some("/dev/disk/by-partuuid/PART-STICK")),
+            ("LABEL=\"MySys\" /opt ext4 defaults 0 2\n", Some("/dev/disk/by-label/MySys")),
+            ("/dev/sdb1 /srv ext4 defaults 0 2\n", None),
+            ("/dev/disk/by-uuid/Stick-1 /efi vfat defaults 0 2\n", None),
+        ] {
+            let r = pc("dk-spec");
+            if let Some(l) = link {
+                r.link(l, "../../sdb1");
+            }
+            r.write(FSTAB, &format!("{FS}{line}"));
+            let b = bench(&r, quiet());
+            assert_eq!(b.error("SetFstabAutomount", &("Stick-1", DIR, true, base(&b, "Stick-1"))), "Blocked", "{line}");
+            assert_eq!(b.json("GetFstabAutomount", &("Stick-1",))["critical"], true, "{line}");
+        }
     }
 
     #[test]
@@ -849,6 +916,20 @@ mod tests {
         }
         assert!(verify_text("UUID=a /x ext4\nUUID=b /x ext4\n").is_err());
         assert!(verify_text("one\n").is_err() && verify_text("a /b c d 0 10\n").is_err() && verify_text(FS).is_ok());
+        // Trailing `#` comments and multi-digit dump frequencies are valid fstab syntax.
+        assert!(verify_text("UUID=a /mnt/data ext4 defaults 14 2 # backup volume\n").is_ok());
+        // PARTUUID= automount line is matched consistently across GetFstabAutomount and SetFstabAutomount.
+        let r = pc("dk-partuuid");
+        r.link("/dev/disk/by-partuuid/PART-STICK", "../../sdb1");
+        r.write(FSTAB, &format!("{FS}PARTUUID=PART-STICK  {DIR}  auto  {OPTIONS}  0  0 # comment\n"));
+        let b = bench(&r, quiet());
+        assert_eq!(b.json("GetFstabAutomount", &("Stick-1",))["enabled"], true);
+        let del = b.json("SetFstabAutomount", &("Stick-1", "", false, base(&b, "Stick-1")));
+        assert_eq!(del["changed"], true);
+        assert_eq!(r.read(FSTAB), FS);
+        // Custom PARTUUID= mount prevents duplicate UUID= automount entry.
+        r.write(FSTAB, &format!("{FS}PARTUUID=PART-STICK /media/custom ext4 defaults 0 2\n"));
+        assert_eq!(b.error("SetFstabAutomount", &("Stick-1", DIR, true, base(&b, "Stick-1"))), "Invalid");
     }
 
     #[test]

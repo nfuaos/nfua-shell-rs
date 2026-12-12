@@ -1,0 +1,18 @@
+# systemd-boot start counting: bless this entry only once the boot guard has seen the desktop
+# (nfua-snapshot-good.service); a start that never got there stays counted as a try.
+[Unit]
+Description=Mark this NFUA OS start-up as good
+DefaultDependencies=no
+Requires=boot-complete.target nfua-snapshot-good.service
+After=local-fs.target boot-complete.target graphical.target nfua-snapshot-good.service
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/nfua/nfua-bootctl bless
+
+[Install]
+WantedBy=multi-user.target

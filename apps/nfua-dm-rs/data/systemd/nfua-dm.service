@@ -1,0 +1,37 @@
+# nfua-dm: X11 display manager for NFUA OS.
+#
+# - Restart=always: a daemon that dies by a signal systemd counts as clean (SIGHUP/SIGTERM sent
+#   from outside) still comes back; the login screen is never left dark.
+# - RestartMode=direct: an automatic restart goes straight back to activating without passing
+#   through the failed state, so OnFailure= does not fire (and grab VT7) on every restart.
+# - A crash loop trips the start limit (3 starts in 5 minutes); the unit then fails and
+#   OnFailure= hands VT7 to a text login instead of leaving a black screen.
+# - When X server / greeter / session start keeps failing inside one run, the daemon exits
+#   with status 78, which is never restarted: the fallback takes over at once.
+# - Conflicts= with the fallback getty: a later good start of the display manager stops it.
+# - KillMode stays control-group: Xorg lives in this cgroup and dies with the service. Session
+#   workers (own session id via setsid) live in their logind session scopes and end their
+#   sessions themselves when the daemon goes away (parent-death signal), closing PAM cleanly.
+#   The daemon itself never opens a PAM session, so it is never a session leader and
+#   `loginctl terminate-session` only ever ends that login.
+[Unit]
+Description=NFUA display manager
+After=systemd-user-sessions.service systemd-logind.service dbus.service
+Wants=systemd-logind.service
+Conflicts=plymouth-quit.service getty@tty7.service
+After=plymouth-quit.service getty@tty7.service
+OnFailure=plymouth-quit.service getty@tty7.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+ExecStart=/usr/libexec/nfua/nfua-dm
+Restart=always
+RestartMode=direct
+RestartSec=1s
+RestartPreventExitStatus=78
+# Worker teardown (10 s) + X server stop (5 s) fit comfortably.
+TimeoutStopSec=30
+
+[Install]
+Alias=display-manager.service

@@ -648,7 +648,7 @@ pub fn cmd_units(ctx: &ShellContext, as_json: bool) -> Result<i32, String> {
         println!("{}", pretty_json_1(&rows));
         return Ok(0);
     }
-    println!("{:<32} {:<13} {:<11} {}", "unit", "app", "state", "description");
+    println!("{:<32} {:<13} {:<11} description", "unit", "app", "state");
     for r in &rows {
         let app_s = if r.app.is_empty() { "-" } else { &r.app };
         println!("{:<32} {:<13} {:<11} {}", r.name, app_s, r.state, r.description);

@@ -1,6 +1,7 @@
 //! Per-app tiers (Freeze / Lower priority / Leave alone), `.desktop` metadata,
 //! and systemd user unit cgroup freezer / `CPUWeight=idle` helpers (1:1 port of `tiers.py`).
 
+use nfua_common_rs::i18n;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -261,14 +262,14 @@ impl DesktopIndex {
             .collect();
         for n in &lowers {
             if let Some(why) = leave_name(n) {
-                return why.to_string();
+                return i18n::tr(why).to_string();
             }
         }
         for n in &lowers {
             if let Some(cats) = self.cat_map.get(n) {
                 for c in cats {
                     if let Some(why) = leave_category(c) {
-                        return why.to_string();
+                        return i18n::tr(why).to_string();
                     }
                 }
             }

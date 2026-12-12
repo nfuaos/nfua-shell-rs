@@ -4,8 +4,9 @@
 //! `Apps & Mixer`, the taskbar volume flyout from its output selector; this one module is compiled
 //! into both (`#[path]` in the taskbar) so they always agree on keys and file format.
 //!
-//! Every function that talks to the sound server takes the `pactl` program from its caller, so a
-//! test can only ever reach the stand-in it passes in.
+//! Every function that talks to the sound server takes its link from the caller ([`MixerOps`]:
+//! [`PactlOps`] with a `pactl` program or [`NativeOps`] with a native protocol client), so a test
+//! can only ever reach the stand-in it passes in.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -17,6 +18,7 @@ use std::process::{Command, Stdio};
 
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::pulse::{self, Proplist};
 use serde_json::{Map, Value};
 
 /// `pactl`'s name for whatever output is the default one.
@@ -69,10 +71,19 @@ pub fn prop<'a>(stream: &'a Value, name: &str) -> &'a str {
 
 /// [`app_key`] of one entry of `pactl -f json list sink-inputs`.
 pub fn stream_key(stream: &Value) -> String {
-    let node = ["node.name", "media.name"].map(|n| prop(stream, n));
+    key_from(|n| prop(stream, n))
+}
+
+/// [`app_key`] of a stream's native property list (the same keys `pactl` shows).
+pub fn stream_key_props(props: &Proplist) -> String {
+    key_from(|n| props.str(n))
+}
+
+fn key_from<'a>(get: impl Fn(&str) -> &'a str) -> String {
+    let node = ["node.name", "media.name"].map(&get);
     app_key(
-        prop(stream, "application.process.binary"),
-        prop(stream, "application.name"),
+        get("application.process.binary"),
+        get("application.name"),
         if node[0].is_empty() { node[1] } else { node[0] },
     )
 }
@@ -146,36 +157,142 @@ pub struct Move {
     pub sink: String,
 }
 
+/// A playback stream as routing sees it, whichever way it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRef {
+    pub index: i64,
+    /// [`app_key`] of the stream.
+    pub key: String,
+    /// Output it plays on now.
+    pub sink: Option<i64>,
+}
+
+/// An output: index and name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkRef {
+    pub index: i64,
+    pub name: String,
+}
+
+/// `pactl -f json list sink-inputs` as [`StreamRef`]s.
+pub fn json_streams(streams: &Value) -> Vec<StreamRef> {
+    streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|st| {
+            Some(StreamRef {
+                index: st.get("index")?.as_i64()?,
+                key: stream_key(st),
+                sink: st.get("sink").and_then(Value::as_i64),
+            })
+        })
+        .collect()
+}
+
+/// `pactl -f json list sinks` as [`SinkRef`]s.
+pub fn json_sinks(sinks: &Value) -> Vec<SinkRef> {
+    sinks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            Some(SinkRef {
+                index: s.get("index")?.as_i64()?,
+                name: s.get("name")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Native sink-input records as [`StreamRef`]s.
+pub fn native_streams(inputs: &[pulse::SinkInputInfo]) -> Vec<StreamRef> {
+    inputs
+        .iter()
+        .map(|si| StreamRef {
+            index: si.index as i64,
+            key: stream_key_props(&si.props),
+            sink: Some(si.sink as i64),
+        })
+        .collect()
+}
+
+/// Native sink records as [`SinkRef`]s.
+pub fn native_sinks(sinks: &[pulse::SinkInfo]) -> Vec<SinkRef> {
+    sinks
+        .iter()
+        .map(|s| SinkRef { index: s.index as i64, name: s.name.clone() })
+        .collect()
+}
+
 /// Moves that put every stream on its remembered output. Streams already there and routes whose
 /// sink does not exist right now (unplugged) need none. `only` limits it to one stream.
-pub fn plan(routes: &Routes, streams: &Value, sinks: &Value, only: Option<i64>) -> Vec<Move> {
-    let sink_index = |name: &str| {
-        sinks
-            .as_array()?
-            .iter()
-            .find(|s| s.get("name").and_then(Value::as_str) == Some(name))?
-            .get("index")?
-            .as_i64()
-    };
+pub fn plan_refs(routes: &Routes, streams: &[StreamRef], sinks: &[SinkRef], only: Option<i64>) -> Vec<Move> {
     let mut out = Vec::new();
-    for st in streams.as_array().into_iter().flatten() {
-        let Some(index) = st.get("index").and_then(Value::as_i64) else {
-            continue;
-        };
-        if only.is_some_and(|o| o != index) {
+    for st in streams {
+        if only.is_some_and(|o| o != st.index) {
             continue;
         }
-        let Some(sink) = routes.get(&stream_key(st)) else {
+        let Some(sink) = routes.get(&st.key) else {
             continue;
         };
-        let Some(target) = sink_index(sink) else {
+        let Some(target) = sinks.iter().find(|s| &s.name == sink).map(|s| s.index) else {
             continue;
         };
-        if st.get("sink").and_then(Value::as_i64) != Some(target) {
-            out.push(Move { index, sink: sink.clone() });
+        if st.sink != Some(target) {
+            out.push(Move { index: st.index, sink: sink.clone() });
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Links to the sound server
+// ---------------------------------------------------------------------------
+
+/// What routing needs from the sound server.
+pub trait MixerOps {
+    fn list_inputs(&mut self) -> Result<Vec<StreamRef>, String>;
+    fn list_sinks(&mut self) -> Result<Vec<SinkRef>, String>;
+    /// Move stream `index` to the sink named `sink` (or [`DEFAULT_SINK`]).
+    fn move_input(&mut self, index: i64, sink: &str) -> Result<(), String>;
+}
+
+/// Through a `pactl` program (the real one or a test's stand-in).
+pub struct PactlOps<'a>(pub &'a Path);
+
+impl MixerOps for PactlOps<'_> {
+    fn list_inputs(&mut self) -> Result<Vec<StreamRef>, String> {
+        list(self.0, "sink-inputs").map(|v| json_streams(&v))
+    }
+
+    fn list_sinks(&mut self) -> Result<Vec<SinkRef>, String> {
+        list(self.0, "sinks").map(|v| json_sinks(&v))
+    }
+
+    fn move_input(&mut self, index: i64, sink: &str) -> Result<(), String> {
+        run(self.0, &["move-sink-input", &index.to_string(), sink]).map(|_| ())
+    }
+}
+
+/// Through a native protocol connection.
+pub struct NativeOps<'a>(pub &'a mut pulse::Client);
+
+impl MixerOps for NativeOps<'_> {
+    fn list_inputs(&mut self) -> Result<Vec<StreamRef>, String> {
+        self.0.sink_inputs().map(|v| native_streams(&v)).map_err(|e| e.to_string())
+    }
+
+    fn list_sinks(&mut self) -> Result<Vec<SinkRef>, String> {
+        self.0.sinks().map(|v| native_sinks(&v)).map_err(|e| e.to_string())
+    }
+
+    fn move_input(&mut self, index: i64, sink: &str) -> Result<(), String> {
+        let index = u32::try_from(index).map_err(|_| "no such stream".to_string())?;
+        self.0
+            .act(pulse::Request::MoveSinkInput(index, pulse::Target::Name(sink.to_string())))
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Run `pactl` (C locale) and return what it printed.
@@ -204,33 +321,32 @@ pub fn list(pactl: &Path, what: &str) -> Result<Value, String> {
 
 /// Put running streams on their remembered outputs; returns how many were moved. A stream that
 /// ended meanwhile or may not be moved is skipped.
-pub fn reapply(pactl: &Path, routes: &Routes, only: Option<i64>) -> usize {
+pub fn reapply_with(ops: &mut dyn MixerOps, routes: &Routes, only: Option<i64>) -> usize {
     if routes.is_empty() {
         return 0;
     }
-    let (Ok(streams), Ok(sinks)) = (list(pactl, "sink-inputs"), list(pactl, "sinks")) else {
+    let (Ok(streams), Ok(sinks)) = (ops.list_inputs(), ops.list_sinks()) else {
         return 0;
     };
-    plan(routes, &streams, &sinks, only)
+    plan_refs(routes, &streams, &sinks, only)
         .iter()
-        .filter(|m| run(pactl, &["move-sink-input", &m.index.to_string(), &m.sink]).is_ok())
+        .filter(|m| ops.move_input(m.index, &m.sink).is_ok())
         .count()
 }
 
+/// [`reapply_with`] through `pactl`.
+pub fn reapply(pactl: &Path, routes: &Routes, only: Option<i64>) -> usize {
+    reapply_with(&mut PactlOps(pactl), routes, only)
+}
+
 /// Move every running stream of app `key` to `sink` (a sink name or [`DEFAULT_SINK`]).
-pub fn move_app(pactl: &Path, key: &str, sink: &str) -> Result<usize, String> {
-    let streams = list(pactl, "sink-inputs")?;
+pub fn move_app_with(ops: &mut dyn MixerOps, key: &str, sink: &str) -> Result<usize, String> {
+    let streams = ops.list_inputs()?;
     let mut moved = 0;
     let mut failed = None;
-    for st in streams.as_array().into_iter().flatten() {
-        let Some(index) = st.get("index").and_then(Value::as_i64) else {
-            continue;
-        };
-        if stream_key(st) != key {
-            continue;
-        }
-        match run(pactl, &["move-sink-input", &index.to_string(), sink]) {
-            Ok(_) => moved += 1,
+    for st in streams.iter().filter(|st| st.key == key) {
+        match ops.move_input(st.index, sink) {
+            Ok(()) => moved += 1,
             Err(e) => failed = Some(e),
         }
     }
@@ -238,6 +354,11 @@ pub fn move_app(pactl: &Path, key: &str, sink: &str) -> Result<usize, String> {
         Some(e) if moved == 0 => Err(e),
         _ => Ok(moved),
     }
+}
+
+/// [`move_app_with`] through `pactl`.
+pub fn move_app(pactl: &Path, key: &str, sink: &str) -> Result<usize, String> {
+    move_app_with(&mut PactlOps(pactl), key, sink)
 }
 
 #[cfg(test)]
@@ -341,10 +462,11 @@ mod tests {
             ("browser".into(), "unplugged".into()),
         ]);
         let want = vec![Move { index: 10, sink: "headphones".into() }];
-        assert_eq!(plan(&routes, &streams, &sinks(), None), want);
-        assert_eq!(plan(&routes, &streams, &sinks(), Some(10)), want);
-        assert!(plan(&routes, &streams, &sinks(), Some(13)).is_empty());
-        assert!(plan(&routes, &Value::Null, &Value::Null, None).is_empty());
+        let plan = |st: &Value, sk: &Value, only| plan_refs(&routes, &json_streams(st), &json_sinks(sk), only);
+        assert_eq!(plan(&streams, &sinks(), None), want);
+        assert_eq!(plan(&streams, &sinks(), Some(10)), want);
+        assert!(plan(&streams, &sinks(), Some(13)).is_empty());
+        assert!(plan(&Value::Null, &Value::Null, None).is_empty());
     }
 
     #[test]
@@ -366,5 +488,28 @@ mod tests {
             "move-sink-input 10 headphones\nmove-sink-input 11 @DEFAULT_SINK@\nmove-sink-input 12 @DEFAULT_SINK@\n"
         );
         assert!(move_app(Path::new("/nonexistent/pactl"), "browser", "speakers").is_err());
+    }
+
+    #[test]
+    fn native_ops_route_through_the_stand_in_server() {
+        use nfua_common_rs::pulse::fake::{FakeServer, FakeState};
+        let t = Tmp::new("native");
+        let mut st = FakeState::typical();
+        st.add_sink_input(10, "Voice", "voice-app", 1, 50);
+        st.add_sink_input(11, "Browser", "browser", 1, 50);
+        st.add_sink_input(12, "Browser", "browser", 1, 50);
+        let srv = FakeServer::start(&t.0.join("native"), st).unwrap();
+        let mut c = pulse::Client::connect(srv.path(), "t", "t").unwrap();
+        let routes = Routes::from([("voice-app".into(), "hp".into())]);
+        assert_eq!(reapply_with(&mut NativeOps(&mut c), &routes, None), 1);
+        assert_eq!(reapply_with(&mut NativeOps(&mut c), &routes, None), 0, "already there");
+        assert_eq!(move_app_with(&mut NativeOps(&mut c), "browser", DEFAULT_SINK), Ok(2));
+        assert_eq!(
+            srv.log(),
+            ["move-sink-input 10 hp", "move-sink-input 11 @DEFAULT_SINK@", "move-sink-input 12 @DEFAULT_SINK@"]
+        );
+        assert_eq!(srv.state().sink_inputs[0].sink, 2);
+        let props = Proplist::from_pairs(&[("application.process.binary", "/usr/bin/Game.exe")]);
+        assert_eq!(stream_key_props(&props), "game.exe");
     }
 }

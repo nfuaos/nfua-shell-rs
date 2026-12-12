@@ -1,0 +1,11 @@
+[Unit]
+Description=NFUA OS boot logo on %I
+DefaultDependencies=no
+ConditionPathExists=/dev/%I
+# never paint over a running display server: any X socket (:0, :1, ...) skips the logo
+ConditionDirectoryNotEmpty=!/tmp/.X11-unix
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-splash --once --quiet /dev/%I

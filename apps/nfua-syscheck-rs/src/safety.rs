@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 128;
 
-/// Load agent-session environment variable prefixes from the shared `automation.txt` data file.
+/// Load extra agent-session environment variable prefixes from the shared `automation.txt` data
+/// file. The built-in prefixes are always matched by hash (see `agent_gate`).
 pub fn automation_prefixes() -> Vec<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
@@ -53,12 +54,14 @@ pub fn automation_prefixes() -> Vec<String> {
             }
         }
     }
-    // Fail-closed baseline prefixes when no data file is installed on the host.
-    vec!["ANTIGRAVITY_".into(), "AGY_".into()]
+    Vec::new()
 }
 
 pub fn is_marker_key(name: &str, prefixes: &[String]) -> bool {
-    if name == "NFUA_AUTOMATION" {
+    if name == "NFUA_AUTOMATION"
+        || name == nfua_common_rs::agent_gate::READONLY_VAR
+        || nfua_common_rs::agent_gate::is_agent_env_key(name.as_bytes())
+    {
         return true;
     }
     prefixes.iter().any(|p| name.starts_with(p.as_str()))
@@ -69,7 +72,7 @@ pub fn marker_keys_from_map(env_map: &HashMap<String, String>) -> Vec<String> {
     let mut out: Vec<String> = env_map
         .iter()
         .filter(|(k, v)| {
-            if k.as_str() == "NFUA_AUTOMATION" {
+            if k.as_str() == "NFUA_AUTOMATION" || k.as_str() == nfua_common_rs::agent_gate::READONLY_VAR {
                 !v.is_empty() && v.as_str() != "0"
             } else {
                 is_marker_key(k, &prefixes)
@@ -97,7 +100,7 @@ pub fn env_bytes_keys(raw: &[u8]) -> Vec<String> {
         let k_bytes = parts.next().unwrap_or(&[]);
         let v_bytes = parts.next().unwrap_or(&[]);
         let k = String::from_utf8_lossy(k_bytes);
-        if k == "NFUA_AUTOMATION" {
+        if k == "NFUA_AUTOMATION" || k == nfua_common_rs::agent_gate::READONLY_VAR {
             if !v_bytes.is_empty() && v_bytes != b"0" {
                 out.push(k.into_owned());
             }

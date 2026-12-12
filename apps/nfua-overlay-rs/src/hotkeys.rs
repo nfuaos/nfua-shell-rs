@@ -2,13 +2,13 @@
 //!
 //! Combines BOTH:
 //! - XInput2 `XI_RawKeyPress` on the root window (`XIAllMasterDevices`) + live `QueryKeymap`
-//!   modifier inspection so hotkeys (`Alt+Z`, `Alt+F9`, `Alt+F10`, `Alt+F1`, `Alt+R`, `Alt+F11`,
+//!   modifier inspection so hotkeys (`Alt+Shift+Z`, `Alt+F9`, `Alt+F10`, `Alt+F1`, `Alt+R`, `Alt+F11`,
 //!   etc.) work reliably even over fullscreen games holding keyboard grabs.
 //! - Passive `XGrabKey` on the root window across NumLock / CapsLock mask variants so standard
 //!   desktop sessions & Xvfb/XTest dispatches are caught seamlessly.
 //! - Per-action 250 ms debounce prevents double-firing when both XI2 raw & passive grab deliver
 //!   the same key press.
-//! - Strictly respects `settings::readonly_reason` (`CLAUDE*` / agent / test display gates)
+//! - Strictly respects `settings::readonly_reason` (agent-session / test display gates)
 //!   and `lockwatch::is_session_locked()` (fail-closed when locked).
 
 use std::collections::HashMap;
@@ -231,6 +231,7 @@ pub struct GlobalHotkeyListener {
     ctrl_codes: Vec<u8>,
     alt_codes: Vec<u8>,
     super_codes: Vec<u8>,
+    held_mod_codes: Vec<u8>,
     last_fire: HashMap<String, Instant>,
 }
 
@@ -250,9 +251,10 @@ impl GlobalHotkeyListener {
         let pkeys = PhysicalKeys::from_connection(conn);
         let specs = collect_bindings(cfg);
 
-        // Try enabling XInput2 raw key press listening on root (works over fullscreen game grabs!)
+        // Try enabling XInput2 raw key press listening on root (works over fullscreen game grabs!).
+        // Negotiate XI 2.2 (>= 2.1 required so Xorg delivers XI_Raw* events during active grabs).
         let xi2_active = conn
-            .xinput_xi_query_version(2, 0)
+            .xinput_xi_query_version(2, 2)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some()
@@ -261,7 +263,7 @@ impl GlobalHotkeyListener {
                     root,
                     &[xinput::EventMask {
                         deviceid: 1, // XIAllMasterDevices
-                        mask: vec![XIEventMask::RAW_KEY_PRESS],
+                        mask: vec![XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE],
                     }],
                 )
                 .is_ok();
@@ -310,7 +312,7 @@ impl GlobalHotkeyListener {
                 .collect()
         };
 
-        Ok(Self {
+        let mut listener = Self {
             root,
             xi2_active,
             binds,
@@ -318,8 +320,13 @@ impl GlobalHotkeyListener {
             ctrl_codes: collect_codes(&[0xffe3, 0xffe4]),  // Control_L, Control_R
             alt_codes: collect_codes(&[0xffe9, 0xffea]),   // Alt_L, Alt_R
             super_codes: collect_codes(&[0xffeb, 0xffec]), // Super_L, Super_R
+            held_mod_codes: Vec::with_capacity(8),
             last_fire: HashMap::new(),
-        })
+        };
+        if xi2_active {
+            listener.seed_held_mods(conn);
+        }
+        Ok(listener)
     }
 
     pub fn xi2_active(&self) -> bool {
@@ -357,15 +364,83 @@ impl GlobalHotkeyListener {
         m
     }
 
-    fn match_and_debounce(&mut self, keycode: u8, mods: u8) -> Option<String> {
-        if lockwatch::is_session_locked() {
-            return None;
+    fn seed_held_mods(&mut self, conn: &RustConnection) {
+        let Some(km) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) else {
+            return;
+        };
+        self.held_mod_codes.clear();
+        for codes in [
+            &self.shift_codes,
+            &self.ctrl_codes,
+            &self.alt_codes,
+            &self.super_codes,
+        ] {
+            for &kc in codes {
+                let idx = (kc / 8) as usize;
+                let bit = 1u8 << (kc % 8);
+                if km.keys.get(idx).is_some_and(|&b| (b & bit) != 0)
+                    && !self.held_mod_codes.contains(&kc)
+                {
+                    self.held_mod_codes.push(kc);
+                }
+            }
         }
+    }
+
+    fn is_modifier_keycode(&self, keycode: u8) -> bool {
+        self.shift_codes.contains(&keycode)
+            || self.ctrl_codes.contains(&keycode)
+            || self.alt_codes.contains(&keycode)
+            || self.super_codes.contains(&keycode)
+    }
+
+    fn note_raw_key_release(&mut self, keycode: u8) {
+        if self.is_modifier_keycode(keycode) {
+            self.held_mod_codes.retain(|&kc| kc != keycode);
+        }
+    }
+
+    fn held_mods(&self) -> u8 {
+        let mut m = 0u8;
+        if self.held_mod_codes.iter().any(|kc| self.shift_codes.contains(kc)) {
+            m |= MOD_SHIFT;
+        }
+        if self.held_mod_codes.iter().any(|kc| self.ctrl_codes.contains(kc)) {
+            m |= MOD_CTRL;
+        }
+        if self.held_mod_codes.iter().any(|kc| self.alt_codes.contains(kc)) {
+            m |= MOD_ALT;
+        }
+        if self.held_mod_codes.iter().any(|kc| self.super_codes.contains(kc)) {
+            m |= MOD_SUPER;
+        }
+        m
+    }
+
+    fn reconcile_held_mods(&mut self, live_mods: u8) {
+        if live_mods & MOD_SHIFT == 0 {
+            self.held_mod_codes.retain(|kc| !self.shift_codes.contains(kc));
+        }
+        if live_mods & MOD_CTRL == 0 {
+            self.held_mod_codes.retain(|kc| !self.ctrl_codes.contains(kc));
+        }
+        if live_mods & MOD_ALT == 0 {
+            self.held_mod_codes.retain(|kc| !self.alt_codes.contains(kc));
+        }
+        if live_mods & MOD_SUPER == 0 {
+            self.held_mod_codes.retain(|kc| !self.super_codes.contains(kc));
+        }
+    }
+
+    fn match_and_debounce(&mut self, keycode: u8, mods: u8) -> Option<String> {
         let action = self
             .binds
             .iter()
             .find(|b| b.keycode == keycode && b.mods == mods)
             .map(|b| b.action.clone())?;
+        if lockwatch::is_session_locked_fast() {
+            return None;
+        }
         let now = Instant::now();
         if let Some(prev) = self.last_fire.get(&action) {
             if now.duration_since(*prev) < Duration::from_millis(DEBOUNCE_MS) {
@@ -376,14 +451,54 @@ impl GlobalHotkeyListener {
         Some(action)
     }
 
-    /// Inspect an incoming X11 event (`XinputRawKeyPress` or grabbed `KeyPress`).
+    fn has_bound_keycode(&self, keycode: u8) -> bool {
+        self.binds.iter().any(|b| b.keycode == keycode)
+    }
+
+    fn handle_raw_keycode<F>(&mut self, keycode: u8, query_mods: F) -> Option<String>
+    where
+        F: FnOnce(&Self) -> u8,
+    {
+        if self.is_modifier_keycode(keycode) {
+            if !self.held_mod_codes.contains(&keycode) {
+                self.held_mod_codes.push(keycode);
+            }
+            return None;
+        }
+        if !self.has_bound_keycode(keycode) {
+            return None;
+        }
+        let held = self.held_mods();
+        if !self
+            .binds
+            .iter()
+            .any(|b| b.keycode == keycode && (b.mods & held) == b.mods)
+        {
+            return None;
+        }
+        let mods = if held == 0 {
+            0
+        } else {
+            let live = query_mods(self);
+            self.reconcile_held_mods(live);
+            live
+        };
+        self.match_and_debounce(keycode, mods)
+    }
+
+    /// Inspect an incoming X11 event (`XinputRawKeyPress`, `XinputRawKeyRelease`, or grabbed `KeyPress`).
     /// Returns the matched action name (e.g. `"panel"`, `"record"`, `"save_replay"`).
     pub fn handle_event(&mut self, conn: &RustConnection, ev: &Event) -> Option<String> {
         match ev {
             Event::XinputRawKeyPress(raw) => {
-                let kc = raw.detail as u8;
-                let mods = self.query_live_mods(conn);
-                self.match_and_debounce(kc, mods)
+                let kc = u8::try_from(raw.detail).ok()?;
+                self.handle_raw_keycode(kc, |this| this.query_live_mods(conn))
+            }
+            Event::XinputRawKeyRelease(raw) => {
+                if let Ok(kc) = u8::try_from(raw.detail) {
+                    self.note_raw_key_release(kc);
+                }
+                None
             }
             Event::KeyPress(kp) if kp.event == self.root => {
                 let mods = keybut_to_mods(kp.state);
@@ -391,6 +506,16 @@ impl GlobalHotkeyListener {
             }
             _ => None,
         }
+    }
+
+    /// Inspect a `KeyPress` delivered to an active modal window grab (such as `panel_win`)
+    /// so panel/capture hotkeys (notably `Alt+Shift+Z`) still close or toggle cleanly when grabbed.
+    pub fn handle_grabbed_keypress(
+        &mut self,
+        kp: &x11rb::protocol::xproto::KeyPressEvent,
+    ) -> Option<String> {
+        let mods = keybut_to_mods(kp.state);
+        self.match_and_debounce(kp.detail, mods)
     }
 
     /// Release all passive root grabs cleanly.
@@ -422,6 +547,10 @@ mod tests {
     #[test]
     fn test_parse_and_format_overlay_hotkeys() {
         assert_eq!(parse_hotkey("Alt+Z"), Some((MOD_ALT, b'z' as u32)));
+        assert_eq!(
+            parse_hotkey("Alt+Shift+Z"),
+            Some((MOD_ALT | MOD_SHIFT, b'z' as u32))
+        );
         assert_eq!(parse_hotkey("Alt+F9"), Some((MOD_ALT, 0xffc6)));
         assert_eq!(parse_hotkey("Alt+F10"), Some((MOD_ALT, 0xffc7)));
         assert_eq!(
@@ -435,16 +564,120 @@ mod tests {
 
         assert_eq!(format_hotkey(MOD_ALT, b'z' as u32).as_deref(), Some("Alt+Z"));
         assert_eq!(
+            format_hotkey(MOD_ALT | MOD_SHIFT, b'z' as u32).as_deref(),
+            Some("Alt+Shift+Z")
+        );
+        assert_eq!(
             format_hotkey(MOD_ALT | MOD_SHIFT, 0xffc7).as_deref(),
             Some("Alt+Shift+F10")
         );
 
         let cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let binds = collect_bindings(&cfg);
-        assert!(binds.iter().any(|b| b.action == "panel" && b.combo == "Alt+Z"));
+        assert!(binds.iter().any(|b| b.action == "panel" && b.combo == "Alt+Shift+Z"));
         assert!(binds.iter().any(|b| b.action == "record" && b.combo == "Alt+F9"));
         assert!(binds.iter().any(|b| b.action == "save_replay" && b.combo == "Alt+F10"));
         assert!(binds.iter().any(|b| b.action == "fps" && b.combo == "Alt+R"));
         assert!(binds.iter().any(|b| b.combo == "Alt+F11"));
+    }
+
+    #[test]
+    fn test_raw_keycode_short_circuits_without_keymap_query() {
+        let mut hk = GlobalHotkeyListener {
+            root: 1,
+            xi2_active: true,
+            binds: vec![
+                GrabbedKey {
+                    action: "panel".into(),
+                    mods: MOD_ALT,
+                    keycode: 52, // Z
+                    grabbed_passive: true,
+                },
+                GrabbedKey {
+                    action: "record".into(),
+                    mods: MOD_ALT,
+                    keycode: 75, // F9
+                    grabbed_passive: true,
+                },
+            ],
+            shift_codes: vec![50],
+            ctrl_codes: vec![37],
+            alt_codes: vec![64],
+            super_codes: vec![133],
+            held_mod_codes: Vec::new(),
+            last_fire: HashMap::new(),
+        };
+
+        let mut queries = 0usize;
+        // Non-bound gameplay keys (W, A, S, D, Q, E, R, Space) must NEVER query keymap.
+        for kc in [25u8, 38, 39, 40, 24, 26, 27, 65] {
+            let act = hk.handle_raw_keycode(kc, |_| {
+                queries += 1;
+                MOD_ALT
+            });
+            assert_eq!(act, None);
+        }
+        assert_eq!(queries, 0, "unbound keycodes must do zero X11 keymap queries");
+
+        // Plain bound keycode (Z) with NO modifier held must also do zero X11 keymap queries.
+        let plain_z = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            0
+        });
+        assert_eq!(plain_z, None);
+        assert_eq!(queries, 0, "plain Z with no modifier held must do zero keymap queries");
+
+        // Holding an unrelated modifier (Shift) + pressing Z must also do zero keymap queries.
+        assert_eq!(hk.handle_raw_keycode(50, |_| { queries += 1; MOD_SHIFT }), None);
+        let shift_z = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            MOD_SHIFT
+        });
+        assert_eq!(shift_z, None);
+        assert_eq!(queries, 0, "Shift+Z when only Alt+Z is bound must do zero keymap queries");
+        hk.note_raw_key_release(50);
+
+        // Holding Alt + pressing Z queries once and fires (when session is unlocked).
+        assert_eq!(hk.handle_raw_keycode(64, |_| { queries += 1; MOD_ALT }), None);
+        let hit = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            MOD_ALT
+        });
+        assert_eq!(queries, 1);
+        if !lockwatch::is_session_locked_fast() {
+            assert_eq!(hit.as_deref(), Some("panel"));
+            // Immediate repeat within debounce window is suppressed.
+            let dup = hk.handle_raw_keycode(52, |_| {
+                queries += 1;
+                MOD_ALT
+            });
+            assert_eq!(dup, None);
+            assert_eq!(queries, 2);
+        }
+
+        // Releasing Alt returns Z to zero keymap queries.
+        hk.note_raw_key_release(64);
+        let after_rel = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            0
+        });
+        assert_eq!(after_rel, None);
+        let q_after_rel = queries;
+
+        // If a modifier release was ever missed, a live query returning 0 reconciles held_mod_codes.
+        assert_eq!(hk.handle_raw_keycode(64, |_| { queries += 1; 0 }), None);
+        let stale = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            0
+        });
+        assert_eq!(stale, None);
+        assert_eq!(queries, q_after_rel + 1);
+        // Subsequent plain Z does zero queries again because stale Alt was pruned.
+        let clean = hk.handle_raw_keycode(52, |_| {
+            queries += 1;
+            0
+        });
+        assert_eq!(clean, None);
+        assert_eq!(queries, q_after_rel + 1);
     }
 }

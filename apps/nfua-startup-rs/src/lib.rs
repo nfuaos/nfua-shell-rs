@@ -3,6 +3,7 @@
 mod catalog;
 mod cli;
 mod engine;
+mod i18n;
 mod inifile;
 mod keytext;
 mod profiles;
@@ -17,6 +18,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    i18n::reload();
     let args: Vec<String> = env::args().skip(1).collect();
     match cli::dispatch(&args) {
         cli::CliAction::Exit(code) => ExitCode::from(code.clamp(0, 255) as u8),

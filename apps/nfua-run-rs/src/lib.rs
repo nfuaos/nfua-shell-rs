@@ -5,11 +5,13 @@
 //! icon, desktop-themed HiDPI Xcursors, full `names.toml` / `$PATH` / `.desktop` / URL / SMB /
 //! power-safe resolver, inline autocomplete + live semantic suggestions popup + MRU dropdown popup
 //! + modal ErrorBox with `"Did you mean…?"` & `"Search NFUA OS"`, window position save/restore,
-//! and 100% CLI + Unix socket IPC compatibility.
+//!   and 100% CLI + Unix socket IPC compatibility.
 
 mod complete;
 mod config_store;
 mod edit;
+mod elevate;
+mod fuzzy;
 mod nav;
 mod resolver;
 mod theme_pal;
@@ -29,9 +31,12 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ALT_L, XK_ALT_R, XK_DELETE, XK_DOWN,
     XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -59,6 +64,7 @@ use crate::x11_util::{ThemedCursors, X11Atoms};
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_F4: u32 = 0xffc1;
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
 const WHEEL_BURST_MS: u128 = 45;
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -82,7 +88,10 @@ The Run box (Win+R).
                                autocomplete
     nfua-run --do clear_history   empty the history (also: nfua-run --clear-history)
     nfua-run --standalone      run without single-instance lock (for isolated testing)
-    nfua-run --dry-run         resolve and record history without spawning launched programs";
+    nfua-run --dry-run         resolve and record history without spawning launched programs
+
+In the box: typing shows a live fuzzy list (recent history first, then apps, commands);
+Up / Down pick a row, Tab completes, Enter runs, Ctrl+Enter runs as administrator (pkexec).";
 
 struct PopupWin {
     win: Window,
@@ -185,9 +194,22 @@ struct ActiveErrorBox {
     sugs: Vec<Suggestion>,
     hover: Option<ErrorHit>,
     pressed: Option<ErrorHit>,
+    focus: ErrorHit,
 }
 
 impl ActiveErrorBox {
+    fn focus_order(&self) -> Vec<ErrorHit> {
+        let mut order = Vec::with_capacity(self.layout.sug_rects.len() + 2);
+        for i in 0..self.layout.sug_rects.len() {
+            order.push(ErrorHit::Suggest(i));
+        }
+        if self.layout.search_rect.is_some() {
+            order.push(ErrorHit::Search);
+        }
+        order.push(ErrorHit::Ok);
+        order
+    }
+
     fn destroy(&mut self, conn: &RustConnection) {
         let _ = conn.unmap_window(self.win);
         self.surf.release(conn);
@@ -216,7 +238,21 @@ fn stopped_state_map() -> Map<String, Value> {
     m
 }
 
+/// Sanitize `SHOW\t=<cmd>` pre-fill text from IPC: keeps only the first line, strips control chars, and caps length.
+pub(crate) fn sanitize_show_prefill(raw: &str) -> String {
+    let first_line = raw.split(['\r', '\n']).next().unwrap_or("");
+    let cleaned: String = edit::single_line(first_line)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    cleaned.trim().to_string()
+}
+
 fn run_dialog(opts: LaunchOptions) -> i32 {
+    if opts.shot.is_none() && lockwatch::is_session_locked() {
+        return 0;
+    }
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
     unsafe {
@@ -232,7 +268,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     // Single-instance hand-over unless `--standalone` or `--shot` or `--test-sock`
     let _instance_lock: Option<InstanceLock> = if !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none() {
         let msg = match &opts.initial_text {
-            Some(t) => format!("SHOW\t={t}"),
+            Some(t) => format!("SHOW\t={}", edit::single_line(t)),
             None => "SHOW\t".to_string(),
         };
         match ipc::ask(&sock_path, &msg, Duration::from_secs(3)) {
@@ -281,6 +317,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     };
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut active_locale = i18n::reload_active_locale();
     let mut theme_cache = ThemeCache::new();
     let mut pal = Palette::from_snapshot(theme_cache.snapshot(), theme::ui_style());
     let mut text_engine = match TextEngine::new(None) {
@@ -350,7 +387,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         return 1;
     }
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
-    x11_util::set_window_title(&conn, win, &atoms, "Run");
+    x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
     x11_util::set_wm_class(&conn, win, APP, APP);
     x11_util::set_dialog_type(&conn, win, &atoms);
     x11_util::set_wm_normal_hints_fixed(&conn, win, &atoms, target_x, target_y, pw, ph);
@@ -429,8 +466,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     if let Some(ref shot_path) = opts.shot {
         if opts.open_dropdown && !history.is_empty() {
             if let Ok(mut dd) = PopupWin::new(&conn, screen_num) {
-                let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
-                let layout = MainLayout::compute(scale, pal.ui_style);
+                let layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
+                let (dw, dh) =
+                    ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
                 let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
                 let dd_r = popup_card_radius(&pal, dw, dh, scale);
                 let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
@@ -484,6 +522,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let mut dd_sb_hover = false;
     let mut dd_selected: Option<usize> = None;
     let mut dd_hover: Option<usize> = None;
+    // Row under a held left button in the MRU dropdown: commits on release over the same row.
+    let mut dd_pressed: Option<usize> = None;
     let mut last_wheel_time = Instant::now() - Duration::from_secs(1);
 
     let mut suggest_pop = PopupWin::new(&conn, screen_num).ok();
@@ -491,6 +531,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let mut sug_selected: Option<usize> = None;
     let mut sug_hover: Option<usize> = None;
     let mut sug_navigated = false;
+    // Row under a held left button: it fires on release over the same row (drag-off cancels).
+    let mut sug_pressed: Option<usize> = None;
 
     let mut error_box: Option<ActiveErrorBox> = None;
 
@@ -508,10 +550,11 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let mut moved_by_user = false;
     let mut frame_synced = false;
 
-    let mut layout = MainLayout::compute(scale, pal.ui_style);
+    let mut layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
     if opts.open_dropdown && !history.is_empty() {
         if let Some(ref mut dd) = dropdown {
-            let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
+            let (dw, dh) =
+                ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
             let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
             let dd_r = popup_card_radius(&pal, dw, dh, scale);
             let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
@@ -555,7 +598,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             return;
         }
         let Some(ref mut d) = dd else { return };
-        let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
+        let (dw, dh) = ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
         let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
         let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
         let mut py = cy + layout.combo.y + layout.combo.h + dd_gap;
@@ -615,7 +658,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             hide_suggest_fn(sp, suggestions, sug_selected, sug_hover, sug_navigated);
             return;
         }
-        let sugs = completer.suggest(typed, ctx, ui::SUGGEST_MAX_VISIBLE, false);
+        let sugs = completer.live_suggest(typed, ctx, ui::SUGGEST_MAX_VISIBLE);
         if sugs.is_empty() {
             hide_suggest_fn(sp, suggestions, sug_selected, sug_hover, sug_navigated);
             return;
@@ -625,7 +668,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         *sug_hover = None;
         *sug_navigated = false;
         if let Some(ref mut s) = sp {
-            let (sw, sh) = ui::suggest_size(suggestions.len(), scale, pal.ui_style);
+            let (sw, sh) =
+                ui::suggest_size_for_width(layout.combo.w, suggestions.len(), scale, pal.ui_style);
             let sug_gap = if pal.is_modern() { px(4, scale) } else { px(2, scale) };
             let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
             let mut py = cy + layout.combo.y + layout.combo.h + sug_gap;
@@ -704,7 +748,18 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         x11_util::set_net_wm_icon(&conn, ewin, &atoms, std::slice::from_ref(error_icon));
         let mut esurf = ShmSurface::new(&conn);
         esurf.ensure_size(&conn, el.width, el.height);
-        ui::render_error_box(&mut esurf, text_engine, &el, error_icon, &sugs, None, None, pal, scale);
+        ui::render_error_box(
+            &mut esurf,
+            text_engine,
+            &el,
+            error_icon,
+            &sugs,
+            None,
+            None,
+            ErrorHit::Ok,
+            pal,
+            scale,
+        );
         let _ = conn.map_window(ewin);
         let _ = esurf.present(&conn, ewin, egc, depth);
         x11_util::raise_and_focus(&conn, root, ewin, &atoms);
@@ -719,6 +774,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             sugs,
             hover: None,
             pressed: None,
+            focus: ErrorHit::Ok,
         });
     };
 
@@ -742,7 +798,51 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         });
     };
 
+    let lock_triggered = Arc::new(AtomicBool::new(false));
+    let (lock_wake_rd, lock_wake_wr) = {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+            (fds[0], fds[1])
+        } else {
+            (-1, -1)
+        }
+    };
+    let _lock_watch = if opts.shot.is_none() && !paths::in_test() {
+        let trig = Arc::clone(&lock_triggered);
+        Some(lockwatch::LockWatchListener::spawn(
+            lockwatch::LockWatchConfig::default(),
+            move |_ev| {
+                trig.store(true, Ordering::SeqCst);
+                if lock_wake_wr >= 0 {
+                    let b = [1u8];
+                    unsafe {
+                        let _ = libc::write(lock_wake_wr, b.as_ptr().cast(), 1);
+                    }
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
     while running && !STOP.load(Ordering::SeqCst) {
+        if opts.shot.is_none()
+            && (lock_triggered.load(Ordering::SeqCst)
+                || lockwatch::has_live_lock_marker())
+        {
+            hide_dropdown_fn(&mut dropdown);
+            hide_suggest_fn(
+                &mut suggest_pop,
+                &mut suggestions,
+                &mut sug_selected,
+                &mut sug_hover,
+                &mut sug_navigated,
+            );
+            if let Some(mut eb) = error_box.take() {
+                eb.destroy(&conn);
+            }
+            break;
+        }
         // Check completed async Browse... picker
         if let Ok(mut guard) = browse_result.lock() {
             if let Some(picked_opt) = guard.take() {
@@ -774,17 +874,23 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             }
         }
 
-        // Live theme / ui_style / smoothing reload every 250ms
+        // Live theme / ui_style / smoothing / locale reload every 250ms
         if last_theme_check.elapsed() >= Duration::from_millis(250) {
             last_theme_check = Instant::now();
-            if theme_cache.refresh() {
+            let new_locale = i18n::reload_active_locale();
+            let locale_changed = new_locale != active_locale;
+            if locale_changed {
+                active_locale = new_locale;
+                x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
+            }
+            if theme_cache.refresh() || locale_changed {
                 let prev_style = pal.ui_style;
                 pal = Palette::from_snapshot(theme_cache.snapshot(), theme_cache.ui_style());
                 text_engine.set_mode(TextMode::from(theme_cache.snapshot().font_smoothing));
                 error_icon = None;
                 need_main = true;
-                if pal.ui_style != prev_style {
-                    layout = MainLayout::compute(scale, pal.ui_style);
+                if pal.ui_style != prev_style || locale_changed {
+                    layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
                     if dropdown.as_ref().is_some_and(|d| d.visible) {
                         open_dropdown_fn(
                             &mut dropdown,
@@ -854,7 +960,20 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 
         // Service Unix socket IPC commands
         if let Some(ref mut srv) = server {
-            srv.poll_once(|line, _pid| {
+            let ipc_test_mode = env::var("NFUA_RUN_TEST").ok().as_deref() == Some("1");
+            srv.poll_once(|line, pid| {
+                let verb = line
+                    .split(|c: char| c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let mutating = matches!(
+                    verb.as_str(),
+                    "SET" | "SETMANY" | "DO" | "QUIT"
+                ) || line.starts_with("SHOW\t=");
+                if mutating && !ipc_test_mode && !paths::in_test() && ipc::peer_is_automation(pid) {
+                    return Some("ERR refused: automation session may not mutate Run dialog".into());
+                }
                 // Standard CLI hook protocol (`STATUS`, `GET`, `SET`, `SETMANY`)
                 if let Some(reply) = cli::serve_hook(
                     line,
@@ -916,9 +1035,28 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     };
                 }
                 if line == "SHOW" || line.starts_with("SHOW\t") {
+                    if lockwatch::is_session_locked() {
+                        hide_dropdown_fn(&mut dropdown);
+                        hide_suggest_fn(
+                            &mut suggest_pop,
+                            &mut suggestions,
+                            &mut sug_selected,
+                            &mut sug_hover,
+                            &mut sug_navigated,
+                        );
+                        return Some("ERR session locked".into());
+                    }
+                    let new_locale = i18n::reload_active_locale();
+                    if new_locale != active_locale {
+                        active_locale = new_locale;
+                        x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
+                        layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
+                        need_main = true;
+                    }
                     if let Some(arg) = line.strip_prefix("SHOW\t") {
                         if let Some(new_txt) = arg.strip_prefix('=') {
-                            edit.set_text_selected(new_txt);
+                            let safe = sanitize_show_prefill(new_txt);
+                            edit.set_text_selected(&safe);
                             hide_dropdown_fn(&mut dropdown);
                             hide_suggest_fn(
                                 &mut suggest_pop,
@@ -939,9 +1077,15 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     running = false;
                     return Some("OK".into());
                 }
-                // Test / A-B benchmark helpers
+                // Test / A-B benchmark helpers (restricted to NFUA_RUN_TEST=1)
                 if let Some(path) = line.strip_prefix("SHOT ") {
+                    if !ipc_test_mode {
+                        return Some("ERR test mode only".into());
+                    }
                     let p = Path::new(path.trim());
+                    if fs::symlink_metadata(p).is_ok() || p.extension().and_then(|e| e.to_str()) != Some("png") {
+                        return Some("ERR invalid shot path".into());
+                    }
                     ui::render_main(
                         &mut surf,
                         &mut text_engine,
@@ -991,7 +1135,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         ThemeMode::Dark
                     };
                     pal = Palette::from_mode(mode, &theme_cache.snapshot().accent, st);
-                    layout = MainLayout::compute(scale, pal.ui_style);
+                    layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
                     error_icon = None;
                     need_main = true;
                     if dropdown.as_ref().is_some_and(|d| d.visible) {
@@ -1039,6 +1183,10 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     return Some("OK".into());
                 }
                 if line == "OPEN_DROPDOWN" {
+                    if lockwatch::is_session_locked() {
+                        hide_dropdown_fn(&mut dropdown);
+                        return Some("ERR session locked".into());
+                    }
                     open_dropdown_fn(
                         &mut dropdown,
                         &mut suggest_pop,
@@ -1061,7 +1209,10 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     return Some("OK".into());
                 }
                 if let Some(t) = line.strip_prefix("SET_TEXT ") {
-                    edit.set_text_selected(t);
+                    if !ipc_test_mode {
+                        return Some("ERR test mode only".into());
+                    }
+                    edit.set_text_selected(&edit::single_line(t));
                     need_main = true;
                     return Some("OK".into());
                 }
@@ -1095,6 +1246,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 
         // Drain X11 events
         let mut pending_run = false;
+        let mut pending_admin = false;
         let mut pending_search_query: Option<String> = None;
 
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1165,6 +1317,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     }
                     if nav::focus_out_closes_popups(fo.mode, fo.detail) {
                         dd_dragging_sb = None;
+                        dd_pressed = None;
                         if hide_dropdown_fn(&mut dropdown) {
                             need_main = true;
                         }
@@ -1257,7 +1410,14 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         }
                     }
                     if suggest_pop.as_ref().is_some_and(|s| s.visible && s.win == mn.event) {
-                        let nh = ui::suggest_hit_row(my, suggestions.len(), scale, pal.ui_style);
+                        let in_x = suggest_pop
+                            .as_ref()
+                            .is_some_and(|s| mx >= 0 && mx < s.surf.width() as i32);
+                        let nh = if in_x {
+                            ui::suggest_hit_row(my, suggestions.len(), scale, pal.ui_style)
+                        } else {
+                            None
+                        };
                         if nh != sug_hover {
                             sug_hover = nh;
                             need_sug = true;
@@ -1287,7 +1447,12 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     if let Some(ref mut eb) = error_box {
                         if eb.win == bp.event && bp.detail == 1 {
                             eb.pressed = eb.layout.hit_test(bx, by);
+                            if let Some(hit) = eb.pressed {
+                                eb.focus = hit;
+                            }
                             need_err = true;
+                        } else if bp.event == win {
+                            x11_util::raise_and_focus(&conn, root, eb.win, &atoms);
                         }
                         continue;
                     }
@@ -1334,17 +1499,18 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                     }
                                 }
                             }
-                            if let Some(idx) = ui::dropdown_hit_row(by, history.len(), dd_scroll, scale, pal.ui_style) {
-                                if let Some(chosen) = history.get(idx).cloned() {
-                                    edit.set_text_selected(&chosen);
-                                    history_cycle_idx = Some(idx);
-                                }
+                            dd_pressed = ui::dropdown_hit_row(by, history.len(), dd_scroll, scale, pal.ui_style);
+                            if dd_pressed.is_some() {
+                                dd_hover = dd_pressed;
+                                dd_selected = dd_pressed;
+                                need_dd = true;
+                            } else {
+                                dd_dragging_sb = None;
+                                dd_sb_hover = false;
+                                hide_dropdown_fn(&mut dropdown);
+                                focus = Focus::Combo;
+                                need_main = true;
                             }
-                            dd_dragging_sb = None;
-                            dd_sb_hover = false;
-                            hide_dropdown_fn(&mut dropdown);
-                            focus = Focus::Combo;
-                            need_main = true;
                         }
                         continue;
                     }
@@ -1352,26 +1518,16 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     // Suggest popup click
                     if suggest_pop.as_ref().is_some_and(|s| s.visible && s.win == bp.event) {
                         if bp.detail == 1 {
-                            if let Some(idx) = ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style) {
-                                if let Some(sug) = suggestions.get(idx).cloned() {
-                                    edit.set_text_at_end(&sug.run_text);
-                                }
-                            }
-                            hide_suggest_fn(
-                                &mut suggest_pop,
-                                &mut suggestions,
-                                &mut sug_selected,
-                                &mut sug_hover,
-                                &mut sug_navigated,
-                            );
-                            focus = Focus::Combo;
-                            need_main = true;
+                            sug_pressed = ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style);
+                            sug_hover = sug_pressed;
+                            need_sug = true;
                         }
                         continue;
                     }
 
                     if bp.event == win && bp.detail == 1 {
                         let hit = layout.hit_test(bx, by);
+                        hover = hit;
                         if hit != Some(MainHit::ComboArrow) && hide_dropdown_fn(&mut dropdown) {
                             need_main = true;
                         }
@@ -1491,6 +1647,75 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         }
                         continue;
                     }
+                    if br.detail == 1 && dropdown.as_ref().is_some_and(|d| d.visible && d.win == br.event) {
+                        if let Some(was) = dd_pressed.take() {
+                            let inside = dropdown.as_ref().is_some_and(|d| {
+                                let w = d.surf.width() as i32;
+                                let h = d.surf.height() as i32;
+                                let on_sb = ui::dropdown_scrollbar(
+                                    w,
+                                    h,
+                                    history.len(),
+                                    dd_scroll,
+                                    scale,
+                                    pal.ui_style,
+                                )
+                                .is_some_and(|sb| sb.hit_track(bx, by));
+                                bx >= 0 && bx < w && !on_sb
+                            });
+                            let now_row = if inside {
+                                ui::dropdown_hit_row(by, history.len(), dd_scroll, scale, pal.ui_style)
+                            } else {
+                                None
+                            };
+                            if now_row == Some(was) {
+                                if let Some(chosen) = history.get(was).cloned() {
+                                    edit.set_text_selected(&chosen);
+                                    history_cycle_idx = Some(was);
+                                }
+                                dd_dragging_sb = None;
+                                dd_sb_hover = false;
+                                hide_dropdown_fn(&mut dropdown);
+                                focus = Focus::Combo;
+                                need_main = true;
+                            } else {
+                                need_dd = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if br.detail == 1 && dd_pressed.take().is_some() {
+                        need_dd = true;
+                    }
+                    if br.detail == 1 && suggest_pop.as_ref().is_some_and(|s| s.win == br.event) {
+                        if let Some(was) = sug_pressed.take() {
+                            let inside = suggest_pop
+                                .as_ref()
+                                .is_some_and(|s| s.visible && bx >= 0 && bx < s.surf.width() as i32);
+                            let now_row = if inside {
+                                ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style)
+                            } else {
+                                None
+                            };
+                            if now_row == Some(was) {
+                                if let Some(sug) = suggestions.get(was).cloned() {
+                                    edit.set_text_at_end(&sug.run_text);
+                                }
+                                hide_suggest_fn(
+                                    &mut suggest_pop,
+                                    &mut suggestions,
+                                    &mut sug_selected,
+                                    &mut sug_hover,
+                                    &mut sug_navigated,
+                                );
+                                focus = Focus::Combo;
+                                need_main = true;
+                            } else {
+                                need_sug = true;
+                            }
+                        }
+                        continue;
+                    }
                     if br.event == win && br.detail == 1 {
                         edit.dragging = false;
                         if let Some(was) = pressed.take() {
@@ -1522,9 +1747,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     let shift = kp.state.contains(KeyButMask::SHIFT);
                     let alt = kp.state.contains(KeyButMask::MOD1);
 
-                    // ErrorBox keyboard handling
+                    // ErrorBox keyboard handling (Tab / arrows cycle focus across suggestions, Search, OK)
                     if error_box.is_some() {
-                        if matches!(ks, XK_ESCAPE | XK_RETURN | XK_KP_ENTER | XK_SPACE) {
+                        if ks == XK_ESCAPE {
                             if let Some(mut old) = error_box.take() {
                                 old.destroy(&conn);
                             }
@@ -1532,6 +1757,59 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                             focus = Focus::Combo;
                             x11_util::raise_and_focus(&conn, root, win, &atoms);
                             need_main = true;
+                        } else if matches!(
+                            ks,
+                            XK_TAB | XK_ISO_LEFT_TAB | XK_UP | XK_DOWN | XK_LEFT | XK_RIGHT
+                        ) {
+                            if let Some(ref mut eb) = error_box {
+                                let order = eb.focus_order();
+                                if !order.is_empty() {
+                                    let idx = order.iter().position(|&h| h == eb.focus).unwrap_or(order.len() - 1);
+                                    let back = shift || matches!(ks, XK_ISO_LEFT_TAB | XK_UP | XK_LEFT);
+                                    let next = if back {
+                                        (idx + order.len() - 1) % order.len()
+                                    } else {
+                                        (idx + 1) % order.len()
+                                    };
+                                    eb.focus = order[next];
+                                    need_err = true;
+                                }
+                            }
+                        } else if matches!(ks, XK_RETURN | XK_KP_ENTER | XK_SPACE) {
+                            let target = error_box.as_ref().map(|eb| eb.focus).unwrap_or(ErrorHit::Ok);
+                            match target {
+                                ErrorHit::Ok => {
+                                    if let Some(mut old) = error_box.take() {
+                                        old.destroy(&conn);
+                                    }
+                                    edit.select_all();
+                                    focus = Focus::Combo;
+                                    x11_util::raise_and_focus(&conn, root, win, &atoms);
+                                    need_main = true;
+                                }
+                                ErrorHit::Search => {
+                                    let q = error_box
+                                        .as_ref()
+                                        .map(|eb| eb.query.clone())
+                                        .unwrap_or_default();
+                                    if let Some(mut old) = error_box.take() {
+                                        old.destroy(&conn);
+                                    }
+                                    pending_search_query = Some(q);
+                                }
+                                ErrorHit::Suggest(idx) => {
+                                    let chosen = error_box
+                                        .as_ref()
+                                        .and_then(|eb| eb.sugs.get(idx).map(|s| s.run_text.clone()));
+                                    if let Some(mut old) = error_box.take() {
+                                        old.destroy(&conn);
+                                    }
+                                    if let Some(rt) = chosen {
+                                        edit.set_text_at_end(&rt);
+                                        pending_run = true;
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1678,18 +1956,19 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                 }
                                 continue;
                             }
-                            XK_TAB => {
-                                let pick = sug_selected.unwrap_or(0);
-                                if let Some(sug) = suggestions.get(pick).cloned() {
-                                    edit.set_text_at_end(&sug.run_text);
-                                    hide_suggest_fn(
-                                        &mut suggest_pop,
-                                        &mut suggestions,
-                                        &mut sug_selected,
-                                        &mut sug_hover,
-                                        &mut sug_navigated,
-                                    );
-                                    need_main = true;
+                            XK_TAB if sug_navigated => {
+                                if let Some(pick) = sug_selected {
+                                    if let Some(sug) = suggestions.get(pick).cloned() {
+                                        edit.set_text_at_end(&sug.run_text);
+                                        hide_suggest_fn(
+                                            &mut suggest_pop,
+                                            &mut suggestions,
+                                            &mut sug_selected,
+                                            &mut sug_hover,
+                                            &mut sug_navigated,
+                                        );
+                                        need_main = true;
+                                    }
                                 }
                                 continue;
                             }
@@ -1714,6 +1993,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                             &mut sug_hover,
                                             &mut sug_navigated,
                                         );
+                                        pending_run = true;
+                                        pending_admin = ctrl;
                                         need_main = true;
                                         continue;
                                     }
@@ -1730,6 +2011,13 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                             continue;
                         }
                         XK_TAB => {
+                            hide_suggest_fn(
+                                &mut suggest_pop,
+                                &mut suggestions,
+                                &mut sug_selected,
+                                &mut sug_hover,
+                                &mut sug_navigated,
+                            );
                             let ok_enabled = !edit.text.trim().is_empty();
                             focus = if shift {
                                 match focus {
@@ -1765,6 +2053,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                 Focus::Ok | Focus::Combo => {
                                     if !edit.text.trim().is_empty() {
                                         pending_run = true;
+                                        // Ctrl+Enter: run as administrator (pkexec).
+                                        pending_admin = ctrl;
                                     }
                                 }
                             }
@@ -1827,10 +2117,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                     edit.move_right(shift, true);
                                     need_main = true;
                                 }
-                                XK_BACKSPACE => {
-                                    if edit.delete_word_back() {
-                                        text_edited = true;
-                                    }
+                                XK_BACKSPACE if edit.delete_word_back() => {
+                                    text_edited = true;
                                 }
                                 _ => {}
                             }
@@ -1993,7 +2281,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     Err(err) => {
                         spawn_error_box(
                             &mut error_box,
-                            if q.is_empty() { "Search" } else { &q },
+                            if q.is_empty() { i18n::tr("Search") } else { &q },
                             &err,
                             Vec::new(),
                             "",
@@ -2040,7 +2328,21 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         frame_ext,
                     );
                 } else {
-                    match resolver::launch_result(&res, opts.dry_run) {
+                    let launch = if pending_admin {
+                        let dry = opts.dry_run
+                            || env::var("NFUA_RUN_DRYRUN").is_ok_and(|v| !v.is_empty());
+                        elevate::elevate(
+                            &res,
+                            env::var("DISPLAY").ok().as_deref(),
+                            env::var("XAUTHORITY").ok().as_deref(),
+                            nfua_common_rs::paths::in_automation(),
+                            dry,
+                        )
+                        .and_then(|r| resolver::launch_result(&r, opts.dry_run))
+                    } else {
+                        resolver::launch_result(&res, opts.dry_run)
+                    };
+                    match launch {
                         Ok(()) => {
                             config_store::add_history(&cmd_text);
                             running = false;
@@ -2065,7 +2367,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         }
 
         // Atomic SHM repaints
-        if running {
+        if running && !STOP.load(Ordering::SeqCst) {
             if need_main {
                 need_main = false;
                 ui::render_main(
@@ -2111,11 +2413,16 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                 need_sug = false;
                 if let Some(ref mut s) = suggest_pop {
                     if s.visible {
+                        // Pressed feedback: the held row shows selected while the pointer stays on it.
+                        let shown_sel = match sug_pressed {
+                            Some(p) if sug_hover == Some(p) => Some(p),
+                            _ => sug_selected,
+                        };
                         ui::render_suggest(
                             &mut s.surf,
                             &mut text_engine,
                             &suggestions,
-                            sug_selected,
+                            shown_sel,
                             sug_hover,
                             &pal,
                             scale,
@@ -2139,6 +2446,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         &eb.sugs,
                         eb.hover,
                         eb.pressed,
+                        eb.focus,
                         &pal,
                         scale,
                     );
@@ -2168,6 +2476,13 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     });
                 }
             }
+            if lock_wake_rd >= 0 {
+                pfds.push(libc::pollfd {
+                    fd: lock_wake_rd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             let caret_blinking = focus == Focus::Combo
                 && edit.selection_range().is_none()
                 && error_box.is_none()
@@ -2182,6 +2497,14 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                 libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
             }
         }
+    }
+
+    drop(_lock_watch);
+    if lock_wake_rd >= 0 {
+        unsafe { libc::close(lock_wake_rd); }
+    }
+    if lock_wake_wr >= 0 {
+        unsafe { libc::close(lock_wake_wr); }
     }
 
     // Persist moved outer window position if user dragged the dialog
@@ -2215,8 +2538,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 }
 
 fn pick_file_dialog(home: &str) -> Option<String> {
+    let browse_title = format!("--title={}", i18n::tr("Browse...").trim_end_matches("..."));
     let candidates: &[(&str, &[&str])] = &[
-        ("zenity", &["--file-selection", "--title=Browse"]),
+        ("zenity", &["--file-selection", &browse_title]),
         ("kdialog", &["--getopenfilename", home]),
     ];
     for &(bin, args) in candidates {
@@ -2257,7 +2581,7 @@ fn save_composite_png(
 
     let mut rgba = vec![0u8; (total_w as usize) * (total_h as usize) * 4];
     // Fill opaque black background below main window (matches Xvfb root background)
-    for ch in rgba.chunks_exact_mut(4) {
+    for ch in rgba.as_chunks_mut::<4>().0 {
         ch[3] = 255;
     }
 
@@ -2404,7 +2728,8 @@ fn handle_do_clear_history(sock: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -2547,13 +2872,15 @@ fn __nfua_orig_main() {
         i += 1;
     }
 
-    let initial_text = explicit_text.or_else(|| {
-        if positional.is_empty() {
-            None
-        } else {
-            Some(positional.join(" "))
-        }
-    });
+    let initial_text = explicit_text
+        .or_else(|| {
+            if positional.is_empty() {
+                None
+            } else {
+                Some(positional.join(" "))
+            }
+        })
+        .map(|t| edit::single_line(&t));
 
     std::process::exit(run_dialog(LaunchOptions {
         initial_text,
@@ -2563,4 +2890,17 @@ fn __nfua_orig_main() {
         test_sock,
         open_dropdown,
     }));
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::sanitize_show_prefill;
+
+    #[test]
+    fn sanitize_show_prefill_strips_controls_and_caps_length() {
+        assert_eq!(sanitize_show_prefill("  calc\r\nrm -rf /  "), "calc");
+        assert_eq!(sanitize_show_prefill("echo\x07\x1b[31mhi"), "echo[31mhi");
+        let long = "a".repeat(800);
+        assert_eq!(sanitize_show_prefill(&long).len(), 512);
+    }
 }

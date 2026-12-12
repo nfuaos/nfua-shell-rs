@@ -1,8 +1,30 @@
 //! Modern NFUA Settings dark & light palettes for `nfua-sharing-rs`.
 
-use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, ThemeTarget};
+use nfua_common_rs::modern_ui::{self, mix_rgb, ModernPaletteId, ModernTokens};
+use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, ThemeTarget, UiStyle};
 
 pub type Rgb = (u8, u8, u8);
+
+/// Corner rounding preference synced with the shell's `ui_style` (`Classic` -> Sharp, `Modern` -> Rounded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CornerStyle {
+    Sharp,
+    Rounded,
+}
+
+impl CornerStyle {
+    pub fn from_ui_style(style: UiStyle) -> Self {
+        match style {
+            UiStyle::Classic => Self::Sharp,
+            UiStyle::Modern => Self::Rounded,
+        }
+    }
+
+    #[inline]
+    pub fn is_rounded(self) -> bool {
+        matches!(self, Self::Rounded)
+    }
+}
 
 fn adjust_rgb(c: Rgb, delta: i16) -> Rgb {
     (
@@ -15,6 +37,7 @@ fn adjust_rgb(c: Rgb, delta: i16) -> Rgb {
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    pub corner_style: CornerStyle,
     pub accent: Rgb,
     pub accent_hover: Rgb,
     pub accent_pressed: Rgb,
@@ -65,7 +88,7 @@ pub struct Palette {
     pub badge_border: Rgb,
     pub toggle_off: Rgb,
     pub toggle_off_hover: Rgb,
-    pub toggle_knob: Rgb,
+    pub toggle_off_knob: Rgb,
     pub table: Rgb,
     pub table_head: Rgb,
     pub hover_list: Rgb,
@@ -93,171 +116,197 @@ pub struct Palette {
 }
 
 impl Palette {
+    #[allow(dead_code)]
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let raw = theme::hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
-        // Checked against the nested card surface, the closest one to the accent in each mode
-        let bg = if light { (0xf6, 0xf8, 0xfb) } else { (0x1b, 0x20, 0x2b) };
-        let accent = theme::ensure_visible_on_bg(raw, bg, 3.5);
+        Self::for_mode_with_corners(light, accent_hex, CornerStyle::Rounded)
+    }
+
+    pub fn for_mode_with_corners(light: bool, accent_hex: &str, corner_style: CornerStyle) -> Self {
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, light, accent_hex);
+        Self::from_tokens(tok, corner_style)
+    }
+
+    pub fn from_tokens(tok: ModernTokens, corner_style: CornerStyle) -> Self {
+        let light = tok.is_light;
+        let accent = tok.accent;
         let accent_hover = adjust_rgb(accent, if light { -14 } else { 18 });
         let accent_pressed = adjust_rgb(accent, if light { -28 } else { -16 });
-        let accent_ink = theme::contrast_ink(accent);
+        let accent_ink = tok.accent_ink;
+        let toggle_off_knob = modern_ui::toggle_off_knob(&tok);
+        let pill_fg = |fg: Rgb, bg: Rgb, card: Rgb| -> Rgb {
+            let mut c = theme::ensure_visible_on_bg(fg, bg, 4.5);
+            if theme::contrast_ratio_rgb(c, card) < 4.5 {
+                c = theme::ensure_visible_on_bg(c, card, 4.5);
+            }
+            c
+        };
         if light {
+            let ok_bg = mix_rgb(tok.card, tok.success, 0.14);
+            let off_bg = tok.card2;
+            let danger_bg = mix_rgb(tok.card, tok.danger, 0.12);
+            let badge_bg = tok.accent_soft;
             Self {
                 light: true,
+                corner_style,
                 accent,
                 accent_hover,
                 accent_pressed,
                 accent_ink,
-                page: (0xf3, 0xf5, 0xf8),
-                frame: (0xff, 0xff, 0xff),
-                card_bg: (0xff, 0xff, 0xff),
-                card_sub: (0xf6, 0xf8, 0xfb),
-                card_border: (0xdd, 0xe2, 0xea),
-                divider: (0xea, 0xee, 0xf5),
-                text: (0x18, 0x1c, 0x24),
-                text_dim: (0x5a, 0x63, 0x72),
-                disabled_text: (0x8c, 0x94, 0xa3),
-                head: (0x14, 0x18, 0x20),
-                link: (0x00, 0x64, 0xc8),
-                link_hover: (0x00, 0x7a, 0xeb),
-                dim: (0x5a, 0x63, 0x72),
-                border: (0xd0, 0xd7, 0xe2),
-                group_line: (0xe2, 0xe6, 0xee),
-                dialog_strip_line: (0xdf, 0xe3, 0xeb),
-                field: (0xff, 0xff, 0xff),
-                field_text: (0x18, 0x1c, 0x24),
-                field_border: (0xc6, 0xce, 0xda),
-                field_border_hover: (0x8d, 0x98, 0xa8),
+                page: tok.canvas,
+                frame: tok.card,
+                card_bg: tok.card,
+                card_sub: tok.card2,
+                card_border: tok.border,
+                divider: mix_rgb(tok.border, tok.card, 0.35),
+                text: tok.text,
+                text_dim: tok.muted,
+                disabled_text: mix_rgb(tok.muted, tok.card, 0.38),
+                head: tok.text,
+                link: theme::ensure_visible_on_bg(accent, tok.card, 4.5),
+                link_hover: theme::ensure_visible_on_bg(accent_hover, tok.card, 4.5),
+                dim: tok.muted,
+                border: tok.border,
+                group_line: tok.border,
+                dialog_strip_line: tok.border,
+                field: tok.card,
+                field_text: tok.text,
+                field_border: tok.border_strong,
+                field_border_hover: mix_rgb(tok.border_strong, tok.text, 0.35),
                 field_border_focus: accent,
-                button: (0xf4, 0xf6, 0xf9),
-                button_hover: (0xe9, 0xee, 0xf5),
-                button_pressed: (0xdc, 0xe4, 0xef),
-                button_border: (0xcf, 0xd6, 0xe0),
-                button_disabled: (0xf1, 0xf3, 0xf6),
-                button_border_disabled: (0xe2, 0xe6, 0xed),
-                warn_bg: (0xfd, 0xef, 0xf0),
-                warn_line: (0xdc, 0x26, 0x35),
-                warn_text: (0x1e, 0x14, 0x16),
-                info_bg: (0xff, 0xf8, 0xe6),
-                info_line: (0xd9, 0x9b, 0x16),
-                ok_bg: (0xe7, 0xf7, 0xed),
-                ok_fg: (0x15, 0x7a, 0x3d),
-                ok_border: (0xb8, 0xe5, 0xc8),
-                off_bg: (0xee, 0xf1, 0xf6),
-                off_fg: (0x5a, 0x63, 0x72),
-                off_border: (0xd8, 0xde, 0xe8),
-                danger_bg: (0xfd, 0xec, 0xee),
-                danger_fg: (0xc4, 0x1e, 0x2b),
-                danger_border: (0xf2, 0xbf, 0xc5),
-                badge_bg: (0xe8, 0xf2, 0xfe),
-                badge_fg: (0x00, 0x5c, 0xb8),
-                badge_border: (0xc0, 0xda, 0xf8),
-                toggle_off: (0xb8, 0xc0, 0xcc),
-                toggle_off_hover: (0x9f, 0xa9, 0xb8),
-                toggle_knob: (0xff, 0xff, 0xff),
-                table: (0xff, 0xff, 0xff),
-                table_head: (0xf7, 0xf9, 0xfc),
-                hover_list: (0xee, 0xf5, 0xfd),
-                row_sel: (0xd8, 0xeb, 0xff),
-                row_sel_text: (0x12, 0x18, 0x24),
+                button: tok.card2,
+                button_hover: tok.hover,
+                button_pressed: mix_rgb(tok.hover, tok.border_strong, 0.35),
+                button_border: tok.border_strong,
+                button_disabled: tok.sidebar,
+                button_border_disabled: tok.border,
+                warn_bg: mix_rgb(tok.card, tok.danger, 0.10),
+                warn_line: tok.danger,
+                warn_text: tok.text,
+                info_bg: mix_rgb(tok.card, tok.warning, 0.14),
+                info_line: tok.warning,
+                ok_bg,
+                ok_fg: pill_fg((0x15, 0x7a, 0x3d), ok_bg, tok.card),
+                ok_border: mix_rgb(tok.border, tok.success, 0.45),
+                off_bg,
+                off_fg: theme::ensure_visible_on_bg(tok.muted, off_bg, 4.5),
+                off_border: tok.border,
+                danger_bg,
+                danger_fg: pill_fg((0xc4, 0x1e, 0x2b), danger_bg, tok.card),
+                danger_border: mix_rgb(tok.border, tok.danger, 0.45),
+                badge_bg,
+                badge_fg: theme::ensure_visible_on_bg(accent, badge_bg, 4.5),
+                badge_border: mix_rgb(tok.border, accent, 0.40),
+                toggle_off: tok.border_strong,
+                toggle_off_hover: mix_rgb(tok.border_strong, tok.text, 0.14),
+                toggle_off_knob,
+                table: tok.card,
+                table_head: tok.card2,
+                hover_list: tok.hover,
+                row_sel: tok.accent_soft,
+                row_sel_text: tok.text,
                 folder: (0xf2, 0xc9, 0x4c),
                 folder_dark: (0xc9, 0x9a, 0x1e),
                 folder_back: (0xdc, 0xae, 0x32),
                 person: (0x5b, 0x8f, 0xd6),
                 person_dark: (0x2a, 0x5b, 0xa8),
                 shield_blue: (0x2a, 0x62, 0xc9),
-                cp_page: (0xf3, 0xf5, 0xf8),
-                cp_head: (0x14, 0x18, 0x20),
-                cp_text: (0x1c, 0x20, 0x28),
-                cp_dim: (0x5a, 0x63, 0x72),
-                cp_addr_line: (0xdf, 0xe4, 0xec),
-                cp_strip: (0xff, 0xff, 0xff),
-                scrollbar_track: (0xf0, 0xf2, 0xf6),
-                scrollbar_thumb: (0xc5, 0xcc, 0xd6),
-                scrollbar_thumb_hover: (0x9e, 0xa8, 0xb6),
-                indicator_bg: (0xff, 0xff, 0xff),
-                indicator_border: (0x5a, 0x63, 0x72),
-                indicator_disabled_bg: (0xec, 0xef, 0xf4),
-                indicator_disabled_border: (0xc4, 0xca, 0xd4),
+                cp_page: tok.canvas,
+                cp_head: tok.text,
+                cp_text: tok.text,
+                cp_dim: tok.muted,
+                cp_addr_line: tok.border,
+                cp_strip: tok.sidebar,
+                scrollbar_track: tok.sidebar,
+                scrollbar_thumb: tok.border_strong,
+                scrollbar_thumb_hover: tok.muted,
+                indicator_bg: tok.card,
+                indicator_border: tok.muted,
+                indicator_disabled_bg: tok.sidebar,
+                indicator_disabled_border: tok.border,
             }
         } else {
+            let ok_bg = mix_rgb(tok.card, tok.success, 0.16);
+            let off_bg = tok.card2;
+            let danger_bg = mix_rgb(tok.card, tok.danger, 0.18);
+            let badge_bg = tok.accent_soft;
             Self {
                 light: false,
+                corner_style,
                 accent,
                 accent_hover,
                 accent_pressed,
                 accent_ink,
-                page: (0x06, 0x07, 0x09),
-                frame: (0x0c, 0x0e, 0x13),
-                card_bg: (0x12, 0x15, 0x1c),
-                card_sub: (0x1b, 0x20, 0x2b),
-                card_border: (0x2c, 0x34, 0x45),
-                divider: (0x2c, 0x34, 0x45),
-                text: (0xff, 0xff, 0xff),
-                text_dim: (0x8f, 0x9b, 0xb0),
-                disabled_text: (0x5a, 0x65, 0x7a),
-                head: (0xff, 0xff, 0xff),
-                link: (0x5c, 0xb8, 0xff),
-                link_hover: (0x94, 0xd4, 0xff),
-                dim: (0x8f, 0x9b, 0xb0),
-                border: (0x2c, 0x34, 0x45),
-                group_line: (0x2c, 0x34, 0x45),
-                dialog_strip_line: (0x2c, 0x34, 0x45),
-                field: (0x0c, 0x0e, 0x13),
-                field_text: (0xff, 0xff, 0xff),
-                field_border: (0x2c, 0x34, 0x45),
-                field_border_hover: (0x4a, 0x57, 0x72),
+                page: tok.canvas,
+                frame: tok.sidebar,
+                card_bg: tok.card,
+                card_sub: tok.card2,
+                card_border: tok.border,
+                divider: tok.border,
+                text: tok.text,
+                text_dim: tok.muted,
+                disabled_text: mix_rgb(tok.muted, tok.card, 0.36),
+                head: tok.text,
+                link: theme::ensure_visible_on_bg(accent, tok.card, 4.5),
+                link_hover: theme::ensure_visible_on_bg(accent_hover, tok.card, 4.5),
+                dim: tok.muted,
+                border: tok.border,
+                group_line: tok.border,
+                dialog_strip_line: tok.border,
+                field: tok.sidebar,
+                field_text: tok.text,
+                field_border: tok.border,
+                field_border_hover: tok.border_strong,
                 field_border_focus: accent,
-                button: (0x1b, 0x20, 0x2b),
-                button_hover: (0x24, 0x2b, 0x3a),
-                button_pressed: (0x12, 0x15, 0x1c),
-                button_border: (0x4a, 0x57, 0x72),
-                button_disabled: (0x0c, 0x0e, 0x13),
-                button_border_disabled: (0x2c, 0x34, 0x45),
-                warn_bg: (0x2b, 0x11, 0x16),
-                warn_line: (0xef, 0x44, 0x44),
-                warn_text: (0xff, 0xff, 0xff),
-                info_bg: (0x2a, 0x1f, 0x0c),
-                info_line: (0xf5, 0x9e, 0x0b),
-                ok_bg: (0x0d, 0x26, 0x19),
-                ok_fg: (0x22, 0xc5, 0x5e),
-                ok_border: (0x1b, 0x4d, 0x32),
-                off_bg: (0x1b, 0x20, 0x2b),
-                off_fg: (0x8f, 0x9b, 0xb0),
-                off_border: (0x2c, 0x34, 0x45),
-                danger_bg: (0x2b, 0x11, 0x16),
-                danger_fg: (0xef, 0x44, 0x44),
-                danger_border: (0x64, 0x22, 0x2a),
-                badge_bg: (0x13, 0x23, 0x3a),
-                badge_fg: (0x72, 0xbd, 0xff),
-                badge_border: (0x24, 0x41, 0x69),
-                toggle_off: (0x2c, 0x34, 0x45),
-                toggle_off_hover: (0x4a, 0x57, 0x72),
-                toggle_knob: (0xff, 0xff, 0xff),
-                table: (0x12, 0x15, 0x1c),
-                table_head: (0x0c, 0x0e, 0x13),
-                hover_list: (0x24, 0x2b, 0x3a),
+                button: tok.card2,
+                button_hover: tok.hover,
+                button_pressed: tok.card,
+                button_border: tok.border_strong,
+                button_disabled: tok.sidebar,
+                button_border_disabled: tok.border,
+                warn_bg: mix_rgb(tok.card, tok.danger, 0.18),
+                warn_line: tok.danger,
+                warn_text: tok.text,
+                info_bg: mix_rgb(tok.card, tok.warning, 0.18),
+                info_line: tok.warning,
+                ok_bg,
+                ok_fg: pill_fg(tok.success, ok_bg, tok.card),
+                ok_border: mix_rgb(tok.border, tok.success, 0.45),
+                off_bg,
+                off_fg: theme::ensure_visible_on_bg(tok.muted, off_bg, 4.5),
+                off_border: tok.border,
+                danger_bg,
+                danger_fg: pill_fg(tok.danger, danger_bg, tok.card),
+                danger_border: mix_rgb(tok.border, tok.danger, 0.45),
+                badge_bg,
+                badge_fg: theme::ensure_visible_on_bg(accent, badge_bg, 4.5),
+                badge_border: mix_rgb(tok.border, accent, 0.40),
+                toggle_off: tok.border_strong,
+                toggle_off_hover: mix_rgb(tok.border_strong, tok.text, 0.14),
+                toggle_off_knob,
+                table: tok.card,
+                table_head: tok.sidebar,
+                hover_list: tok.hover,
                 row_sel: accent,
-                row_sel_text: (0xff, 0xff, 0xff),
+                row_sel_text: accent_ink,
                 folder: (0xe8, 0xb8, 0x4a),
                 folder_dark: (0xb8, 0x8a, 0x22),
                 folder_back: (0xc9, 0x9a, 0x2e),
                 person: (0x9f, 0xc8, 0xff),
                 person_dark: (0x4a, 0x7f, 0xb8),
                 shield_blue: (0x3a, 0x7b, 0xd5),
-                cp_page: (0x06, 0x07, 0x09),
-                cp_head: (0xff, 0xff, 0xff),
-                cp_text: (0xff, 0xff, 0xff),
-                cp_dim: (0x8f, 0x9b, 0xb0),
-                cp_addr_line: (0x2c, 0x34, 0x45),
-                cp_strip: (0x0c, 0x0e, 0x13),
-                scrollbar_track: (0x0c, 0x0e, 0x13),
-                scrollbar_thumb: (0x2c, 0x34, 0x45),
-                scrollbar_thumb_hover: (0x4a, 0x57, 0x72),
-                indicator_bg: (0x0c, 0x0e, 0x13),
-                indicator_border: (0x4a, 0x57, 0x72),
-                indicator_disabled_bg: (0x12, 0x15, 0x1c),
-                indicator_disabled_border: (0x2c, 0x34, 0x45),
+                cp_page: tok.canvas,
+                cp_head: tok.text,
+                cp_text: tok.text,
+                cp_dim: tok.muted,
+                cp_addr_line: tok.border,
+                cp_strip: tok.sidebar,
+                scrollbar_track: tok.sidebar,
+                scrollbar_thumb: tok.border,
+                scrollbar_thumb_hover: tok.border_strong,
+                indicator_bg: tok.sidebar,
+                indicator_border: tok.border_strong,
+                indicator_disabled_bg: tok.card,
+                indicator_disabled_border: tok.border,
             }
         }
     }
@@ -268,7 +317,32 @@ impl Palette {
             "dark" => ThemeMode::Dark,
             _ => snap.mode(ThemeTarget::Apps),
         });
-        Self::for_mode(mode == ThemeMode::Light, &snap.accent)
+        let corners = CornerStyle::from_ui_style(theme::effective_ui_style(crate::shares::APP));
+        let tok = ModernTokens::from_mode_accent(mode == ThemeMode::Light, &snap.accent);
+        Self::from_tokens(tok, corners)
+    }
+
+    #[inline]
+    pub fn radius(&self, logical_r: f32, scale: f32) -> f32 {
+        if self.corner_style.is_rounded() {
+            (logical_r * scale).max(2.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn pill_radius(&self, h: i32) -> f32 {
+        if self.corner_style.is_rounded() {
+            h as f32 * 0.5
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+        mix_rgb(a, b, t)
     }
 }
 

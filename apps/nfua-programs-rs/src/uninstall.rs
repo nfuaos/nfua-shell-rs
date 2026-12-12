@@ -2,8 +2,8 @@
 //!
 //! 1:1 with `nfua-programs/uninstall.py` & `tools.py`:
 //! - `may_change()` ALWAYS refuses real modifications when `NFUA_PROGRAMS_READONLY=1`
-//!   or when any automation session variable (`CLAUDE*`, `ANTIGRAVITY*`, `CODEX*`,
-//!   `OPENAI*`, `AGENT_*`) is present against the real system.
+//!   or when any automation session variable (hashed agent-session, tool-family and vendor
+//!   credential prefixes, see `agent_gate`; `AI_AGENT`) is present against the real system.
 //! - Every deb uninstall runs `apt-get -s` first with strict `APT_OPTIONS`
 //!   (`AutomaticRemove=false`, `allow-change-held-packages=false`,
 //!   `allow-remove-essential=false`, `Download=false`, `Fix-Broken=false`,
@@ -13,6 +13,7 @@
 //!   after explicit red confirmation from the user.
 
 use crate::inventory::{fmt_size, EnvCtx, Inventory, Pkg, Program, Protection};
+use nfua_common_rs::i18n;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -72,10 +73,9 @@ pub fn may_change(ctx: &EnvCtx) -> (bool, String) {
             continue;
         }
         let u = k.to_ascii_uppercase();
-        if u.starts_with("CLAUDE")
-            || u.starts_with("ANTIGRAVITY")
-            || u.starts_with("CODEX")
-            || u.starts_with("OPENAI_")
+        if nfua_common_rs::agent_gate::is_secret_env_key(u.as_bytes())
+            || nfua_common_rs::agent_gate::is_family_env_key(u.as_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
             || u == "AI_AGENT"
         {
             return (
@@ -342,22 +342,35 @@ impl Plan {
     }
 
     pub fn summary_body(&self) -> String {
+        let is_en = i18n::current_locale() == "en";
         let mut lines = Vec::new();
         if !self.ok() {
             for (h, det) in &self.refused {
-                lines.push(h.clone());
+                lines.push(i18n::tr_dyn(h).into_owned());
                 for d in det.iter().take(6) {
-                    lines.push(format!("  - {d}"));
+                    lines.push(format!("  - {}", i18n::tr_dyn(d)));
                 }
             }
-            lines.push("Nothing was changed.".to_string());
+            lines.push(i18n::tr("Nothing was changed.").to_string());
             return lines.join("\n");
         }
         if let Some(ref h) = self.handoff {
-            lines.push(format!("Starts external uninstaller: {}", h.join(" ")));
+            if is_en {
+                lines.push(format!("Starts external uninstaller: {}", h.join(" ")));
+            } else {
+                lines.push(format!("{}: {}", i18n::tr("Run"), h.join(" ")));
+            }
         }
         if !self.also.is_empty() {
-            lines.push(format!("Will also remove {} package(s):", self.also.len()));
+            if is_en {
+                lines.push(format!("Will also remove {} package(s):", self.also.len()));
+            } else {
+                lines.push(format!(
+                    "{}: {}",
+                    i18n::tr("Remove"),
+                    i18n::format_items_count(i18n::current_locale(), self.also.len())
+                ));
+            }
             for (n, v, s) in self.also.iter().take(6) {
                 if *s > 0 {
                     lines.push(format!("  - {n} {v} ({})", fmt_size(*s)));
@@ -366,23 +379,80 @@ impl Plan {
                 }
             }
             if self.also.len() > 6 {
-                lines.push(format!("  ... and {} more", self.also.len() - 6));
+                if is_en {
+                    lines.push(format!("  ... and {} more", self.also.len() - 6));
+                } else {
+                    lines.push(format!(
+                        "  ... +{}",
+                        i18n::format_items_count(i18n::current_locale(), self.also.len() - 6)
+                    ));
+                }
             }
         }
         if !self.trash.is_empty() {
-            lines.push("Will move to Trash:".to_string());
+            lines.push(if is_en {
+                "Will move to Trash:".to_string()
+            } else {
+                format!("{}:", i18n::tr("Move to Trash"))
+            });
             for (p, w) in self.trash.iter().take(5) {
-                lines.push(format!("  - {p} ({w})"));
+                lines.push(format!("  - {p} ({})", i18n::tr_dyn(w)));
             }
         }
         if let Some(freed) = self.freed.filter(|&b| b > 0) {
-            lines.push(format!("Space freed: {}", fmt_size(freed)));
+            lines.push(if is_en {
+                format!("Space freed: {}", fmt_size(freed))
+            } else {
+                format!("{} {}", i18n::tr("Size:"), fmt_size(freed))
+            });
         }
         for n in &self.notes {
-            lines.push(n.clone());
+            lines.push(i18n::tr_dyn(n).into_owned());
         }
         lines.join("\n")
     }
+}
+
+fn dir_contains_protected_marker(dir: &Path) -> Option<&'static str> {
+    const MARKER_NAMES: &[(&str, &str)] = &[
+        (".git", "contains a git repository (.git)"),
+        (".bashrc", "contains shell configuration (.bashrc)"),
+        (".bash_profile", "contains shell configuration (.bash_profile)"),
+        (".profile", "contains shell configuration (.profile)"),
+        (".zshrc", "contains shell configuration (.zshrc)"),
+        (".zprofile", "contains shell configuration (.zprofile)"),
+        (".config", "contains user config (.config)"),
+        (".local", "contains user local state (.local)"),
+        (".ssh", "contains SSH keys (.ssh)"),
+        (".gnupg", "contains GnuPG keys (.gnupg)"),
+    ];
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        for &(name, why) in MARKER_NAMES {
+            if cur.join(name).exists() {
+                return Some(why);
+            }
+        }
+        if depth >= 2 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            seen += 1;
+            if seen > 256 {
+                return None;
+            }
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_dir() {
+                    stack.push((ent.path(), depth + 1));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn check_trash(ctx: &EnvCtx, path: &str, program: &Program) -> Result<(), String> {
@@ -405,28 +475,39 @@ pub fn check_trash(ctx: &EnvCtx, path: &str, program: &Program) -> Result<(), St
     if path == "/" || path == ctx.home {
         return Err("a folder of the home folder itself".to_string());
     }
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home_canon = fs::canonicalize(&ctx.home).unwrap_or_else(|_| PathBuf::from(&ctx.home));
+    if canon == Path::new("/") || canon == home_canon || home_canon.starts_with(&canon) {
+        return Err("a folder of the home folder itself".to_string());
+    }
     if let Some(rel) = path.strip_prefix(&format!("{}/", ctx.home)) {
-        if !rel.contains('/')
-            && !md.file_type().is_symlink()
-            && matches!(
-                rel,
-                "Desktop"
-                    | "Documents"
-                    | "Downloads"
-                    | "Pictures"
-                    | "Music"
-                    | "Videos"
-                    | ".config"
-                    | ".local"
-                    | ".cache"
-            )
-        {
-            return Err("a folder of the home folder itself".to_string());
+        if !rel.contains('/') && (md.is_dir() || canon.is_dir()) {
+            return Err("a top-level folder of the home folder itself".to_string());
         }
     }
-    if let Ok(canon) = fs::canonicalize(p) {
-        if canon.to_string_lossy() == ctx.shell_dir {
-            return Err("the shell folder itself".to_string());
+    let shell_canon = fs::canonicalize(&ctx.shell_dir).unwrap_or_else(|_| PathBuf::from(&ctx.shell_dir));
+    if canon == shell_canon || shell_canon.starts_with(&canon) {
+        return Err("the shell folder or one of its parent directories".to_string());
+    }
+    if md.is_dir() || canon.is_dir() {
+        for raw_protected in [
+            ctx.xdg_config_home.as_str(),
+            ctx.xdg_data_home.as_str(),
+        ] {
+            let pc = fs::canonicalize(raw_protected).unwrap_or_else(|_| PathBuf::from(raw_protected));
+            if canon == pc || pc.starts_with(&canon) || canon.starts_with(&pc) {
+                return Err("a config/data folder or one of its parent directories".to_string());
+            }
+        }
+        for sub in [".config", ".local", ".cache", ".ssh", ".gnupg", ".bashrc", ".profile", ".zshrc"] {
+            let sub_p = PathBuf::from(&ctx.home).join(sub);
+            let sub_c = fs::canonicalize(&sub_p).unwrap_or(sub_p);
+            if canon == sub_c || sub_c.starts_with(&canon) || (sub.starts_with('.') && canon.starts_with(&sub_c) && !sub.starts_with(".local")) {
+                return Err("a user shell/config folder or one of its parent directories".to_string());
+            }
+        }
+        if let Some(why) = dir_contains_protected_marker(&canon) {
+            return Err(why.to_string());
         }
     }
     let uid = unsafe { libc::getuid() };
@@ -743,7 +824,7 @@ pub fn plan_repair(ctx: &EnvCtx, program: &Program, inv: &Inventory) -> Plan {
             .push((format!("Invalid version string: {}", k.version), Vec::new()));
         return pl;
     }
-    let sim = match simulate_apt(ctx, "install", &[target.clone()], &["--reinstall", "--no-download"]) {
+    let sim = match simulate_apt(ctx, "install", std::slice::from_ref(&target), &["--reinstall", "--no-download"]) {
         Ok(s) => s,
         Err(e) => {
             pl.refused
@@ -1099,10 +1180,12 @@ pub fn execute_plan_streaming(
 ) {
     let (allowed, why) = may_change(ctx);
     if !allowed {
-        let _ = tx.send(ExecEvent::Finished(
-            false,
-            format!("Nothing was changed: {why}."),
-        ));
+        let msg = if i18n::current_locale() == "en" {
+            format!("Nothing was changed: {why}.")
+        } else {
+            format!("{} ({why})", i18n::tr("Nothing was changed."))
+        };
+        let _ = tx.send(ExecEvent::Finished(false, msg));
         return;
     }
     if let Some(ref handoff) = pl.handoff {
@@ -1153,7 +1236,7 @@ pub fn execute_plan_streaming(
             write_job_log(ctx, tag, &pl.title, &pl.program_key, pl.sim.as_ref(), &combined_log, 130);
             let _ = tx.send(ExecEvent::Finished(
                 false,
-                "Cancelled. Nothing more was changed.".to_string(),
+                i18n::tr("Cancelled. Nothing more was changed.").to_string(),
             ));
             return;
         }
@@ -1162,45 +1245,56 @@ pub fn execute_plan_streaming(
             Ok(0) => {}
             Ok(126) => {
                 write_job_log(ctx, tag, &pl.title, &pl.program_key, pl.sim.as_ref(), &combined_log, 126);
-                let _ = tx.send(ExecEvent::Finished(
-                    false,
+                let msg = if i18n::current_locale() == "en" {
                     format!(
                         "{} was not {}. The password window was closed, so nothing was changed.",
                         pl.title,
                         if repair { "repaired" } else { "removed" }
-                    ),
-                ));
+                    )
+                } else {
+                    format!("{}: {}", pl.title, i18n::tr("Operation cancelled."))
+                };
+                let _ = tx.send(ExecEvent::Finished(false, msg));
                 return;
             }
             Ok(code) => {
                 write_job_log(ctx, tag, &pl.title, &pl.program_key, pl.sim.as_ref(), &combined_log, code);
-                let _ = tx.send(ExecEvent::Finished(
-                    false,
+                let msg = if i18n::current_locale() == "en" {
                     format!(
                         "{} was not {} (exit code {code}).",
                         pl.title,
                         if repair { "repaired" } else { "removed" }
-                    ),
-                ));
+                    )
+                } else {
+                    format!("{}: {} ({code})", pl.title, i18n::tr("Failed"))
+                };
+                let _ = tx.send(ExecEvent::Finished(false, msg));
                 return;
             }
             Err(e) => {
                 write_job_log(ctx, tag, &pl.title, &pl.program_key, pl.sim.as_ref(), &combined_log, 130);
-                let _ = tx.send(ExecEvent::Finished(false, e));
+                let _ = tx.send(ExecEvent::Finished(false, i18n::tr_dyn(&e).into_owned()));
                 return;
             }
         }
     }
 
     write_job_log(ctx, tag, &pl.title, &pl.program_key, pl.sim.as_ref(), &combined_log, 0);
-    let verb = if repair {
-        "repaired"
-    } else if purge && pl.can_purge {
-        "uninstalled and purged"
+    let done_msg = if i18n::current_locale() == "en" {
+        let verb = if repair {
+            "repaired"
+        } else if purge && pl.can_purge {
+            "uninstalled and purged"
+        } else {
+            "uninstalled"
+        };
+        format!("{} was {verb}.", pl.title)
+    } else if purge && pl.can_purge && !repair {
+        format!("{}: {}", pl.title, i18n::tr("uninstalled and purged"))
     } else {
-        "uninstalled"
+        format!("{}: {}", pl.title, i18n::tr("Finished"))
     };
-    let _ = tx.send(ExecEvent::Finished(true, format!("{} was {verb}.", pl.title)));
+    let _ = tx.send(ExecEvent::Finished(true, done_msg));
 }
 
 /// Execute a verified leftover-removal argv on a background worker with live streaming.
@@ -1213,10 +1307,12 @@ pub fn execute_argv_streaming(
 ) {
     let (allowed, why) = may_change(ctx);
     if !allowed {
-        let _ = tx.send(ExecEvent::Finished(
-            false,
-            format!("Nothing was changed: {why}."),
-        ));
+        let msg = if i18n::current_locale() == "en" {
+            format!("Nothing was changed: {why}.")
+        } else {
+            format!("{} ({why})", i18n::tr("Nothing was changed."))
+        };
+        let _ = tx.send(ExecEvent::Finished(false, msg));
         return;
     }
     if let Err(e) = verify_command_tokens(&argv) {
@@ -1233,26 +1329,29 @@ pub fn execute_argv_streaming(
             write_job_log(ctx, "leftovers", title, "leftovers", None, &combined_log, 0);
             let _ = tx.send(ExecEvent::Finished(
                 true,
-                "Leftover packages were removed.".to_string(),
+                i18n::tr("Leftover packages were removed.").to_string(),
             ));
         }
         Ok(126) => {
             write_job_log(ctx, "leftovers", title, "leftovers", None, &combined_log, 126);
             let _ = tx.send(ExecEvent::Finished(
                 false,
-                "Leftover packages were not removed. The password window was closed.".to_string(),
+                i18n::tr("Leftover packages were not removed. The password window was closed.")
+                    .to_string(),
             ));
         }
         Ok(code) => {
             write_job_log(ctx, "leftovers", title, "leftovers", None, &combined_log, code);
-            let _ = tx.send(ExecEvent::Finished(
-                false,
-                format!("Leftover removal failed (exit code {code})."),
-            ));
+            let msg = if i18n::current_locale() == "en" {
+                format!("Leftover removal failed (exit code {code}).")
+            } else {
+                format!("{} ({code})", i18n::tr("Failed"))
+            };
+            let _ = tx.send(ExecEvent::Finished(false, msg));
         }
         Err(e) => {
             write_job_log(ctx, "leftovers", title, "leftovers", None, &combined_log, 130);
-            let _ = tx.send(ExecEvent::Finished(false, e));
+            let _ = tx.send(ExecEvent::Finished(false, i18n::tr_dyn(&e).into_owned()));
         }
     }
 }
@@ -1331,10 +1430,48 @@ pub fn parse_flatpak_unused_dry_run(output: &str) -> Vec<String> {
     refs
 }
 
+fn is_protected_or_held(pkg: &str, inv: &Inventory, prot: &Protection) -> bool {
+    let norm = norm_pkg(pkg, &inv.pkgs);
+    let bare = norm.split(':').next().unwrap_or(&norm);
+    let orig_bare = pkg.split(':').next().unwrap_or(pkg);
+    prot.why(&norm).is_some()
+        || prot.why(pkg).is_some()
+        || inv.held.contains(&norm)
+        || inv.held.contains(pkg)
+        || inv.held.contains(bare)
+        || inv.held.contains(orig_bare)
+}
+
+fn sim_is_safe_leftover_removal(sim: &SimResult, inv: &Inventory, prot: &Protection) -> Option<Vec<String>> {
+    if sim.rc != 0 || !sim.errors.is_empty() || !sim.install.is_empty() || !sim.held.is_empty() {
+        return None;
+    }
+    let mut gone: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (n, _) in sim.gone() {
+        let norm = norm_pkg(&n, &inv.pkgs);
+        if !is_valid_pkg_name(&norm) || is_protected_or_held(&norm, inv, prot) {
+            return None;
+        }
+        if seen.insert(norm.clone()) {
+            gone.push(norm);
+        }
+    }
+    gone.sort();
+    (!gone.is_empty()).then_some(gone)
+}
+
 /// Check for orphaned leftover packages (`apt-get --dry-run autoremove`) or unused Flatpak
 /// runtimes (`flatpak uninstall --unused --dry-run`) after a successful uninstall.
-/// Always read-only! Returns `None` if nothing orphaned is found.
-pub fn check_leftovers(ctx: &EnvCtx, kind: &str, flatpak_inst: &str) -> Option<LeftoverCheck> {
+/// Filters out protected & held packages and re-simulates cleanly before offering removal.
+/// Always read-only! Returns `None` if nothing safe & orphaned is found.
+pub fn check_leftovers(
+    ctx: &EnvCtx,
+    kind: &str,
+    flatpak_inst: &str,
+    inv: &Inventory,
+    prot: &Protection,
+) -> Option<LeftoverCheck> {
     match kind {
         "deb" => {
             let (rc, out, err) = ctx.run_readonly("apt-get", &["--dry-run", "autoremove"]);
@@ -1342,10 +1479,36 @@ pub fn check_leftovers(ctx: &EnvCtx, kind: &str, flatpak_inst: &str) -> Option<L
                 return None;
             }
             let combined = format!("{out}\n{err}");
-            let packages = parse_apt_autoremove_dry_run(&combined);
-            if packages.is_empty() {
+            let filtered: Vec<String> = parse_apt_autoremove_dry_run(&combined)
+                .into_iter()
+                .filter(|p| is_valid_pkg_name(p) && !is_protected_or_held(p, inv, prot))
+                .collect();
+            if filtered.is_empty() {
                 return None;
             }
+
+            // Re-simulate cleanly on the filtered candidate list; if removing the whole batch
+            // pulls a protected/held/replacement package, narrow to candidates that simulate cleanly.
+            let mut safe_targets = filtered.clone();
+            let sim_ok = simulate_apt(ctx, "remove", &safe_targets, &[])
+                .ok()
+                .and_then(|s| sim_is_safe_leftover_removal(&s, inv, prot));
+            let packages = if let Some(verified) = sim_ok {
+                verified
+            } else {
+                safe_targets.retain(|pkg| {
+                    simulate_apt(ctx, "remove", std::slice::from_ref(pkg), &[])
+                        .ok()
+                        .and_then(|s| sim_is_safe_leftover_removal(&s, inv, prot))
+                        .is_some()
+                });
+                if safe_targets.is_empty() {
+                    return None;
+                }
+                let re_sim = simulate_apt(ctx, "remove", &safe_targets, &[]).ok()?;
+                sim_is_safe_leftover_removal(&re_sim, inv, prot)?
+            };
+
             let pk = ctx.tool("pkexec")?;
             let apt = ctx.tool("apt-get")?;
             let mut argv = vec![
@@ -1359,7 +1522,7 @@ pub fn check_leftovers(ctx: &EnvCtx, kind: &str, flatpak_inst: &str) -> Option<L
                 "--yes".to_string(),
             ];
             argv.extend(APT_OPTIONS.iter().map(|s| (*s).to_string()));
-            argv.extend(packages.iter().cloned());
+            argv.extend(safe_targets);
             verify_command_tokens(&argv).ok()?;
             Some(LeftoverCheck {
                 kind: "deb".to_string(),
@@ -1500,5 +1663,137 @@ These runtimes in installation 'user' are pinned or unused:
             let with_purge = build_commands(&ctx, &fp_pl, false, true).unwrap();
             assert!(with_purge[0].1.contains(&"--delete-data".to_string()));
         }
+    }
+
+    #[test]
+    fn check_trash_refuses_git_shell_and_config_parent_dirs() {
+        let base = env::temp_dir().join(format!("nfua-prog-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let home = base.join("home");
+        let cfg = home.join(".config");
+        let data = home.join(".local/share");
+        let shell_dir = data.join("nfua/shell");
+        let dl_parent = home.join("Downloads/ParentWithGit");
+        let dl_git = dl_parent.join("repo/.git");
+        let top_dir = home.join("TopFolder");
+        let ok_app = home.join("Applications/CleanApp");
+        let appimage = home.join("CleanTool.AppImage");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&shell_dir).unwrap();
+        fs::create_dir_all(&dl_git).unwrap();
+        fs::create_dir_all(&top_dir).unwrap();
+        fs::create_dir_all(&ok_app).unwrap();
+        fs::write(&appimage, b"app").unwrap();
+
+        let ctx = EnvCtx {
+            root: root.to_string_lossy().into_owned(),
+            bin: String::new(),
+            home: home.to_string_lossy().into_owned(),
+            shell_dir: shell_dir.to_string_lossy().into_owned(),
+            xdg_config_home: cfg.to_string_lossy().into_owned(),
+            xdg_data_home: data.to_string_lossy().into_owned(),
+        };
+        let mk_prog = |path: &Path| Program {
+            key: "folder:test".into(),
+            kind: "folder".into(),
+            name: "test".into(),
+            path: path.to_string_lossy().into_owned(),
+            files: vec![(path.to_string_lossy().into_owned(), "folder".into())],
+            ..Program::new("folder:test", "folder", "test")
+        };
+
+        assert!(check_trash(&ctx, dl_parent.to_str().unwrap(), &mk_prog(&dl_parent)).is_err());
+        assert!(check_trash(&ctx, data.to_str().unwrap(), &mk_prog(&data)).is_err());
+        assert!(check_trash(&ctx, top_dir.to_str().unwrap(), &mk_prog(&top_dir)).is_err());
+        assert!(check_trash(&ctx, ok_app.to_str().unwrap(), &mk_prog(&ok_app)).is_ok());
+        assert!(check_trash(&ctx, appimage.to_str().unwrap(), &mk_prog(&appimage)).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_leftovers_filters_protected_and_held_and_resimulates() {
+        let base = env::temp_dir().join(format!("nfua-prog-leftovers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let bin = base.join("bin");
+        let home = base.join("home");
+        fs::create_dir_all(root.join("var/lib/dpkg")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let mk_exec = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = fs::metadata(&p).unwrap().permissions();
+            perm.set_mode(0o755);
+            fs::set_permissions(&p, perm).unwrap();
+        };
+        mk_exec("pkexec", "exit 0");
+        mk_exec(
+            "apt-get",
+            r#"
+case "$*" in
+  *"--dry-run autoremove"*)
+    echo "Remv libsafe-orphan [1.0]"
+    echo "Remv cryptsetup [2.7]"
+    echo "Remv held-pkg [1.2]"
+    exit 0 ;;
+  *"-s "*"remove"*"cryptsetup"*)
+    echo "Remv cryptsetup [2.7]"
+    exit 0 ;;
+  *"-s "*"remove libsafe-orphan"*)
+    echo "Remv libsafe-orphan [1.0]"
+    exit 0 ;;
+esac
+exit 1
+"#,
+        );
+
+        fs::write(
+            root.join("var/lib/dpkg/status"),
+            "\
+Package: libsafe-orphan
+Status: install ok installed
+Priority: optional
+Architecture: amd64
+Version: 1.0
+Description: orphan
+
+Package: cryptsetup
+Status: install ok installed
+Priority: optional
+Architecture: amd64
+Version: 2.7
+Description: crypto
+
+Package: held-pkg
+Status: hold ok installed
+Priority: optional
+Architecture: amd64
+Version: 1.2
+Description: held
+",
+        )
+        .unwrap();
+
+        let ctx = EnvCtx {
+            root: root.to_string_lossy().into_owned(),
+            bin: bin.to_string_lossy().into_owned(),
+            home: home.to_string_lossy().into_owned(),
+            shell_dir: home.join(".local/share/nfua/shell").to_string_lossy().into_owned(),
+            xdg_config_home: home.join(".config").to_string_lossy().into_owned(),
+            xdg_data_home: home.join(".local/share").to_string_lossy().into_owned(),
+        };
+        let (inv, _) = crate::inventory::scan_with_index(&ctx, false);
+        let prot = Protection::build(&ctx, &inv);
+        let res = check_leftovers(&ctx, "deb", "", &inv, &prot).expect("safe leftover remains");
+        assert_eq!(res.packages, vec!["libsafe-orphan".to_string()]);
+        assert!(!res.remove_argv.iter().any(|a| a == "cryptsetup" || a == "held-pkg"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

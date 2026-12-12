@@ -143,8 +143,11 @@ pub struct SniProps {
     pub pid: u32,
 }
 
+/// Compact visual fingerprint used to skip redundant tray repaints.
+pub type VisualFingerprint = (String, String, String, String, Option<(u32, u32, usize)>);
+
 impl SniProps {
-    pub fn visual_fingerprint(&self) -> (String, String, String, String, Option<(u32, u32, usize)>) {
+    pub fn visual_fingerprint(&self) -> VisualFingerprint {
         (
             self.title.clone(),
             self.status.clone(),
@@ -699,7 +702,7 @@ pub fn best_sni_pixmap(pixmaps: &[(i32, i32, Vec<u8>)], want: i32) -> Option<Ico
     }
     let (_, w, h, src) = best?;
     let mut rgba = vec![0u8; src.len()];
-    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
         // SNI IconPixmap is network byte order ARGB32 -> straight RGBA8
         d[0] = s[1]; // R
         d[1] = s[2]; // G

@@ -96,7 +96,7 @@ impl PixelTarget for MemSurface {
 
     fn clear(&mut self, rgb: Rgb) {
         let pat = [rgb.2, rgb.1, rgb.0, 255u8];
-        for px in self.buf.chunks_exact_mut(4) {
+        for px in self.buf.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&pat);
         }
     }
@@ -230,6 +230,14 @@ impl TableGeom {
             sep_t: st,
         }
     }
+}
+
+/// A logical rectangle in physical pixels with snapped edges: `x0 = round(lx*s)`,
+/// `x1 = round((lx+lw)*s)` (never truncation), so neighbours share an edge at 125/150/175 %.
+pub fn snap_rect(lx: i32, ly: i32, lw: i32, lh: i32, s: f32) -> UiRect {
+    let r = |v: i32| (v as f32 * s).round() as i32;
+    let (x0, y0) = (r(lx), r(ly));
+    UiRect::new(x0, y0, r(lx + lw) - x0, r(ly + lh) - y0)
 }
 
 pub fn surface_rect<S: PixelTarget>(surf: &S) -> UiRect {
@@ -554,6 +562,15 @@ pub fn measure_wrapped_height(
     (lines.len() as i32) * step
 }
 
+/// Strip legacy applet filename tags (`(firewall.cpl)` / `(wf.msc)`) from
+/// translated UI strings so visible labels stay clean across all locales.
+pub fn strip_legacy_applet_tags(s: &str) -> String {
+    s.replace(" (firewall.cpl)", "")
+        .replace("(firewall.cpl)", "")
+        .replace(" (wf.msc)", "")
+        .replace("(wf.msc)", "")
+}
+
 #[inline]
 fn blend_px_bgra(buf: &mut [u8], idx: usize, col: Rgb, alpha: f32) {
     if alpha <= 0.002 {
@@ -731,7 +748,7 @@ pub fn draw_card_clipped<S: PixelTarget>(
     draw_card_tinted_clipped(surf, rect, clip, tok.card, tok.border, scale, tok);
 }
 
-/// Draw a Code C `12 lpx` rounded card with custom fill & border colors + dark specular rim.
+/// Draw a Code C `12 lpx` rounded card with custom fill & border colors.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card_tinted_clipped<S: PixelTarget>(
     surf: &mut S,
@@ -749,15 +766,6 @@ pub fn draw_card_tinted_clipped<S: PixelTarget>(
     let bw = (1.0 * scale).round().max(1.0) as i32;
     fill_rounded_rect_clipped(surf, rect, r, clip, bg);
     stroke_rounded_rect_clipped(surf, rect, r, bw, clip, border);
-    if !tok.is_light && rect.w > r * 2 + 4 {
-        let spec = mix_rgb(bg, (255, 255, 255), 0.12);
-        fill_rect_clipped(
-            surf,
-            UiRect::new(rect.x + r, rect.y + bw, rect.w - r * 2, bw),
-            clip,
-            spec,
-        );
-    }
 }
 
 /// Draw a Code C — Titanium Neon full-pill toggle switch strictly clipped to `clip`.
@@ -777,20 +785,21 @@ pub fn draw_toggle_modern_clipped<S: PixelTarget>(
     if vis.is_empty() {
         return;
     }
-    if vis == rect && enabled && !hovered && !pending {
+    if vis == rect && enabled && !hovered && !pending && tok.r_pill > 0 {
         if let Some(shm) = surf.as_shm_mut() {
             modern_ui::draw_toggle_switch(shm, rect.x, rect.y, rect.w, rect.h, on, tok);
             return;
         }
     }
-    let r = rect.h / 2;
+    let rounded = tok.r_pill > 0;
+    let r = if rounded { rect.h / 2 } else { 0 };
     let base_track = if on { tok.accent } else { tok.border_strong };
     let track = if !enabled && !pending {
         mix_rgb(base_track, tok.card, 0.55)
     } else if pending {
         mix_rgb(base_track, tok.card, 0.35)
     } else if hovered {
-        mix_rgb(base_track, (255, 255, 255), 0.14)
+        mix_rgb(base_track, tok.text, 0.14)
     } else {
         base_track
     };
@@ -802,21 +811,27 @@ pub fn draw_toggle_modern_clipped<S: PixelTarget>(
     } else {
         rect.x + pad
     };
-    let knob_col = if !enabled && !pending {
-        mix_rgb((255, 255, 255), tok.card, 0.45)
+    let active_knob = if on {
+        tok.accent_ink
     } else {
-        (255, 255, 255)
+        modern_ui::toggle_off_knob(tok)
+    };
+    let knob_col = if !enabled && !pending {
+        let dim = mix_rgb(active_knob, tok.card, 0.45);
+        nfua_common_rs::theme::ensure_visible_on_bg(dim, track, 2.4)
+    } else {
+        active_knob
     };
     fill_rounded_rect_clipped(
         surf,
         UiRect::new(kx, rect.y + pad, knob, knob),
-        knob / 2,
+        if rounded { knob / 2 } else { 0 },
         clip,
         knob_col,
     );
 }
 
-/// Draw a Code C full-pill badge/chip with optional border and crisp centered label.
+/// Draw a Code C pill/sharp badge with optional border and crisp centered label.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_badge_pill_clipped<S: PixelTarget>(
     surf: &mut S,
@@ -830,12 +845,13 @@ pub fn draw_badge_pill_clipped<S: PixelTarget>(
     font_px: f32,
     bold: bool,
     scale: f32,
+    rounded: bool,
 ) {
     let vis = rect.intersect(clip);
     if vis.is_empty() {
         return;
     }
-    let r = rect.h / 2;
+    let r = if rounded { rect.h / 2 } else { 0 };
     let bw = px(1, scale).max(1);
     fill_rounded_rect_clipped(surf, rect, r, clip, bg);
     if let Some(bcol) = border {
@@ -913,7 +929,8 @@ pub fn draw_search_box_clipped<S: PixelTarget>(
         );
         let hov = cr.intersect(vis).contains(hover_x, hover_y);
         if hov {
-            fill_rounded_rect_clipped(surf, cr, cb_sz / 2, vis, pal.tok.hover);
+            let cr_rad = if pal.corner_style.is_rounded() { cb_sz / 2 } else { 0 };
+            fill_rounded_rect_clipped(surf, cr, cr_rad, vis, pal.tok.hover);
         }
         let tw = text.measure_width("\u{00d7}", 12.0, scale, FontRole::UiBold);
         draw_text_centered_y_clipped(

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -155,7 +156,7 @@ impl TableState {
         }
         let px = |v: i32| ((v as f32) * scale).round() as i32;
         for col in &mut self.cols {
-            let tw = text.measure_width(col.title, 12.0, scale, FontRole::UiRegular) + px(26);
+            let tw = text.measure_width(i18n::tr(col.title), 12.0, scale, FontRole::UiRegular) + px(26);
             col.width_px = px(col.default_width).max(tw);
         }
         self.widths_initialized = true;
@@ -374,7 +375,8 @@ impl TableState {
             if cx + cw > ix && cx < ix + vp_w {
                 let cell_clip = Rect { x: cx, y: iy, w: cw, h: hh }.to_clip().intersect(hclip);
                 let avail_w = (cw - pad_l - pad_r).max(0);
-                let elided = text.elide_right(col.title, avail_w, 12.0, scale, FontRole::UiRegular);
+                let title_tr = i18n::tr(col.title);
+                let elided = text.elide_right(title_tr, avail_w, 12.0, scale, FontRole::UiRegular);
                 let tw = text.measure_width(&elided, 12.0, scale, FontRole::UiRegular);
                 let tx = if col.right {
                     cx + cw - pad_r - tw

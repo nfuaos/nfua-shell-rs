@@ -775,12 +775,11 @@ fn has_word(t: &str, word: &str) -> bool {
     t.split_whitespace().any(|w| w == word)
 }
 
-fn is_power_command(t: &str) -> bool {
-    let mut s = t;
+fn is_power_tail(t: &str) -> bool {
     // Optional trailing target noun
     const NOUNS: &[&str] = &["computer", "pc", "system", "machine", "session", "device"];
     const DETS: &[&str] = &["the", "my", "this"];
-    let words: Vec<&str> = s.split_whitespace().collect();
+    let words: Vec<&str> = t.split_whitespace().collect();
     let mut end = words.len();
     if end >= 2 && NOUNS.contains(&words[end - 1]) {
         end -= 1;
@@ -789,9 +788,8 @@ fn is_power_command(t: &str) -> bool {
         }
     }
     let head = words[..end].join(" ");
-    s = head.as_str();
     matches!(
-        s,
+        head.as_str(),
         "shut down"
             | "shut off"
             | "shut it down"
@@ -816,6 +814,32 @@ fn is_power_command(t: &str) -> bool {
             | "hibernate"
             | "go to sleep"
     )
+}
+
+fn is_power_command(t: &str) -> bool {
+    if is_power_tail(t) {
+        return true;
+    }
+    for verbs in [OPEN_VERBS, FOCUS_VERBS] {
+        if let Some(rest) = strip_any_prefix(t, verbs) {
+            if is_power_tail(rest) || is_power_tail(&strip_target(rest)) {
+                return true;
+            }
+            for part in split_targets(rest) {
+                if is_power_tail(&part) || is_power_tail(&strip_target(&part)) {
+                    return true;
+                }
+                for sub_verbs in [OPEN_VERBS, FOCUS_VERBS] {
+                    if let Some(sub_rest) = strip_any_prefix(&part, sub_verbs) {
+                        if is_power_tail(sub_rest) || is_power_tail(&strip_target(sub_rest)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_danger_command(t: &str) -> bool {
@@ -883,7 +907,7 @@ fn take_dur_part(words: &[&str]) -> Option<(i32, usize)> {
         return Some((u, 2));
     }
     let (n, used) = take_num_front(words)?;
-    let u = unit_seconds(*words.get(used)?)?;
+    let u = unit_seconds(words.get(used)?)?;
     Some((n * u, used + 1))
 }
 
@@ -1873,7 +1897,7 @@ fn plan_search(t: &str) -> Option<Value> {
         .map(|(k, _)| *k)
         .chain(FILE_SEARCH.iter().copied())
         .collect();
-    all_eng.sort_by(|a, b| b.len().cmp(&a.len()));
+    all_eng.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     // 1. `<SEARCH> [on|in|the] <eng> [for|called|named|about] <query>`
     if let Some(after_v) = strip_any_prefix(t, SEARCH_VERBS) {
@@ -2066,7 +2090,7 @@ pub fn collapse_repeat(sentence: &str) -> String {
     let keys: Vec<String> = words.iter().map(|w| word_key(w)).collect();
     let n = keys.len();
     for size in 1..=(n / 2) {
-        if n % size == 0 {
+        if n.is_multiple_of(size) {
             let chunk = &keys[..size];
             if keys.chunks(size).all(|c| c == chunk) {
                 return words[..size].join(" ");
@@ -2500,16 +2524,24 @@ fn finish_done(
     Value::Object(out)
 }
 
-fn finish_fail(
-    mut out: Map<String, Value>,
-    say: String,
+struct FailCtx<'a> {
     near: bool,
     offer: bool,
-    t: &str,
-    cat: &mut Catalog,
+    t: &'a str,
+    cat: &'a mut Catalog,
     now: Option<LocalNow>,
-    context: Option<&str>,
-) -> Value {
+    context: Option<&'a str>,
+}
+
+fn finish_fail(mut out: Map<String, Value>, say: String, ctx: FailCtx<'_>) -> Value {
+    let FailCtx {
+        near,
+        offer,
+        t,
+        cat,
+        now,
+        context,
+    } = ctx;
     out.insert("ok".into(), json!(false));
     out.insert("say".into(), json!(say));
     if near && offer {
@@ -2561,7 +2593,11 @@ fn plan_one(
     }
 
     if t.is_empty() {
-        return finish_fail(out, "Didn't catch a command".into(), false, offer, &t, cat, now, context);
+        return finish_fail(
+            out,
+            "Didn't catch a command".into(),
+            FailCtx { near: false, offer, t: &t, cat, now, context },
+        );
     }
     if matches!(
         t.as_str(),
@@ -2573,12 +2609,7 @@ fn plan_one(
         return finish_fail(
             out,
             "Power commands are not available by voice".into(),
-            false,
-            offer,
-            &t,
-            cat,
-            now,
-            context,
+            FailCtx { near: false, offer, t: &t, cat, now, context },
         );
     }
 
@@ -2606,12 +2637,7 @@ fn plan_one(
         return finish_fail(
             out,
             format!("Not available by voice: {t}"),
-            false,
-            offer,
-            &t,
-            cat,
-            now,
-            context,
+            FailCtx { near: false, offer, t: &t, cat, now, context },
         );
     }
 
@@ -2739,7 +2765,11 @@ fn plan_one(
     if let Some(cp) = plan_clock(&t, context) {
         return match cp {
             ClockPlan::Refused(why) => {
-                finish_fail(out, why, false, offer, &t, cat, now, context)
+                finish_fail(
+                    out,
+                    why,
+                    FailCtx { near: false, offer, t: &t, cat, now, context },
+                )
             }
             ClockPlan::Ok(acts, say) => finish_done(out, acts, say, &back),
         };
@@ -3455,12 +3485,7 @@ fn plan_one(
                     return finish_fail(
                         out,
                         format!("No app called \"{target}\""),
-                        true,
-                        offer,
-                        &t,
-                        cat,
-                        now,
-                        context,
+                        FailCtx { near: true, offer, t: &t, cat, now, context },
                     );
                 };
                 acts.push(json!({ "do": "close", "app": app.id, "name": app.label() }));
@@ -3483,12 +3508,7 @@ fn plan_one(
             return finish_fail(
                 out,
                 format!("No app called \"{target}\""),
-                true,
-                offer,
-                &t,
-                cat,
-                now,
-                context,
+                FailCtx { near: true, offer, t: &t, cat, now, context },
             );
         };
         let label = app.label();
@@ -3525,12 +3545,7 @@ fn plan_one(
         return finish_fail(
             out,
             format!("No app called \"{target}\""),
-            true,
-            offer,
-            &t,
-            cat,
-            now,
-            context,
+            FailCtx { near: true, offer, t: &t, cat, now, context },
         );
     }
 
@@ -3558,12 +3573,7 @@ fn plan_one(
             return finish_fail(
                 out,
                 format!("No app called \"{stripped}\""),
-                true,
-                offer,
-                &t,
-                cat,
-                now,
-                context,
+                FailCtx { near: true, offer, t: &t, cat, now, context },
             );
         }
         let names: Vec<String> = acts
@@ -3589,11 +3599,6 @@ fn plan_one(
     finish_fail(
         out,
         format!("Not a command: \"{t}\""),
-        true,
-        offer,
-        &t,
-        cat,
-        now,
-        context,
+        FailCtx { near: true, offer, t: &t, cat, now, context },
     )
 }

@@ -51,17 +51,18 @@ pub fn test_bus() -> bool {
     test_bus_env(&current_env_map())
 }
 
+/// Agent-session or vendor-agent key (hashed prefixes, see `agent_gate`) or `NFUA_AUTOMATION`.
 fn is_automation_var(key: &str) -> bool {
-    key.starts_with("CLAUDE")
-        || key == "NFUA_AUTOMATION"
-        || key == "ANTHROPIC_CLAUDE_CODE"
-        || key.starts_with("ANTIGRAVITY_")
+    nfua_common_rs::agent_gate::is_secret_env_key(key.as_bytes()) || key == "NFUA_AUTOMATION"
+}
+
+fn is_automation_pair(key: &str, value: &str) -> bool {
+    (!value.is_empty() && is_automation_var(key))
+        || nfua_common_rs::agent_gate::is_agent_env_pair(key.as_bytes(), value.as_bytes())
 }
 
 pub fn automation_in_env(env_map: &HashMap<String, String>) -> bool {
-    env_map
-        .iter()
-        .any(|(k, v)| !v.is_empty() && is_automation_var(k))
+    env_map.iter().any(|(k, v)| is_automation_pair(k, v))
 }
 
 fn read_proc_ppid(pid: u32) -> Option<u32> {
@@ -84,7 +85,7 @@ fn proc_has_automation_env(pid: u32) -> bool {
         }
         if let Ok(s) = std::str::from_utf8(entry) {
             if let Some((k, v)) = s.split_once('=') {
-                if !v.is_empty() && is_automation_var(k) {
+                if is_automation_pair(k, v) {
                     return true;
                 }
             }

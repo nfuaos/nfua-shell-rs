@@ -30,26 +30,45 @@ pub struct MultiGroupKeymap {
     min_kc: u8,
     per_kc: usize,
     keysyms: Vec<u32>,
+    core: nfua_common_rs::xkb::CoreKeymap,
+    level3_mask: u16,
 }
 
 impl MultiGroupKeymap {
     pub fn from_connection(conn: &RustConnection) -> Self {
+        let _ = nfua_common_rs::xkb::enable_xkb_text_input(conn);
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         let count = max_kc.saturating_sub(min_kc).saturating_add(1);
         if let Ok(cookie) = conn.get_keyboard_mapping(min_kc, count) {
             if let Ok(rep) = cookie.reply() {
+                let per_kc = rep.keysyms_per_keycode as usize;
+                let core = nfua_common_rs::xkb::CoreKeymap::from_parts(
+                    min_kc,
+                    per_kc,
+                    rep.keysyms.clone(),
+                );
+                let level3_mask = nfua_common_rs::xkb::level3_mask(conn, &core);
                 return Self {
                     min_kc,
-                    per_kc: rep.keysyms_per_keycode as usize,
+                    per_kc,
                     keysyms: rep.keysyms,
+                    core,
+                    level3_mask,
                 };
             }
         }
+        Self::from_parts(min_kc, 0, Vec::new())
+    }
+
+    pub fn from_parts(min_kc: u8, per_kc: usize, keysyms: Vec<u32>) -> Self {
+        let core = nfua_common_rs::xkb::CoreKeymap::from_parts(min_kc, per_kc, keysyms.clone());
         Self {
             min_kc,
-            per_kc: 0,
-            keysyms: Vec::new(),
+            per_kc,
+            keysyms,
+            core,
+            level3_mask: nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK,
         }
     }
 
@@ -77,48 +96,14 @@ impl MultiGroupKeymap {
         g0
     }
 
-    /// Resolve the keysym for `detail` and `state` (honoring XKB group bits 13..14, Shift, CapsLock).
+    /// Resolve the keysym for `detail` and `state` via `nfua_common_rs::xkb::CoreKeymap`
+    /// (honoring XKB group bits 13..14, Shift, CapsLock, AltGr, and keypad NumLock).
     pub fn keysym_for_event(&self, detail: u8, state: u16) -> u32 {
-        let group = ((state >> 13) & 0x03) as usize;
-        let shift = (state & 0x0001) != 0;
-        let caps = (state & 0x0002) != 0;
-
-        let base_col = group * 2;
-        let mut unshifted = self.sym_at(detail, base_col);
-        let mut shifted = self.sym_at(detail, base_col + 1);
-
-        // Fallback to group 0 if the active group has no keysym in that column (e.g. nav/digits).
-        if unshifted == 0 && group > 0 {
-            unshifted = self.sym_at(detail, 0);
-            shifted = self.sym_at(detail, 1);
-        }
-        if shifted == 0 {
-            shifted = unshifted;
-        }
-
-        let chosen = if shift { shifted } else { unshifted };
-        if caps {
-            if let Some(ch) = keysym_to_char(chosen) {
-                if ch.is_alphabetic() {
-                    let alt = if shift { unshifted } else { shifted };
-                    if alt != 0 && alt != chosen {
-                        return alt;
-                    }
-                    // Synthesize case toggle if keysym table only stored one case
-                    if !shift {
-                        if let Some(up) = ch.to_uppercase().next() {
-                            return 0x0100_0000 | (up as u32);
-                        }
-                    } else if let Some(lo) = ch.to_lowercase().next() {
-                        return 0x0100_0000 | (lo as u32);
-                    }
-                }
-            }
-        }
-        chosen
+        self.core.lookup_with_level3(detail, state, self.level3_mask)
     }
 
-    /// Decode a `KeyPress` into a printable Unicode character (supports US Latin & Ukrainian Cyrillic).
+    /// Decode a `KeyPress` into a printable Unicode character (supports US Latin,
+    /// Ukrainian Cyrillic, AltGr, and NumLock keypad).
     pub fn decode_char(&self, detail: u8, state: u16) -> Option<char> {
         let ks = self.keysym_for_event(detail, state);
         keysym_to_char(ks)
@@ -138,19 +123,10 @@ pub fn mapping_reload_needed(request: Mapping) -> bool {
     request == Mapping::KEYBOARD || request == Mapping::MODIFIER
 }
 
-/// Convert an X11 keysym to `char`: Latin-1, Unicode `0x0100xxxx` and the Ukrainian legacy
-/// Cyrillic `0x06xx` letters via `nfua_common_rs::xkb`, plus the numeric keypad.
+/// Convert an X11 keysym to `char`: Latin-1, Unicode `0x0100xxxx`, printable numeric keypad,
+/// and Ukrainian legacy Cyrillic `0x06xx` letters via `nfua_common_rs::xkb`.
 pub fn keysym_to_char(ks: u32) -> Option<char> {
-    match ks {
-        0xffaa => Some('*'),
-        0xffab => Some('+'),
-        0xffad => Some('-'),
-        0xffae => Some('.'),
-        0xffaf => Some('/'),
-        0xffb0..=0xffb9 => char::from_u32(b'0' as u32 + (ks - 0xffb0)),
-        0xffbd => Some('='),
-        _ => nfua_common_rs::xkb::keysym_to_char(ks),
-    }
+    nfua_common_rs::xkb::keysym_to_char(ks)
 }
 
 #[cfg(test)]
@@ -186,11 +162,11 @@ mod tests {
 
     #[test]
     fn test_empty_keymap_never_panics() {
-        let km = MultiGroupKeymap { min_kc: 8, per_kc: 0, keysyms: Vec::new() };
+        let km = MultiGroupKeymap::from_parts(8, 0, Vec::new());
         assert_eq!(km.decode_char(0, 0xffff), None);
         assert_eq!(km.shortcut_keysym(255), 0);
         // per_kc larger than the table: out-of-range reads give 0, not a panic
-        let km = MultiGroupKeymap { min_kc: 8, per_kc: 4, keysyms: vec![0x61] };
+        let km = MultiGroupKeymap::from_parts(8, 4, vec![0x61]);
         assert_eq!(km.decode_char(8, 0), Some('a'));
         assert_eq!(km.decode_char(200, 3 << 13 | 3), None);
     }
@@ -202,16 +178,49 @@ mod tests {
         // ua,us: group 0 = Cyrillic ef, group 1 = Latin a
         table[0..4].copy_from_slice(&[0x06c6, 0x06e6, 0x0061, 0x0041]);
         table[4..8].copy_from_slice(&[0xff1b, 0, 0xff1b, 0]);
-        let km = MultiGroupKeymap { min_kc: 38, per_kc: 4, keysyms: table.clone() };
+        let km = MultiGroupKeymap::from_parts(38, 4, table.clone());
         assert_eq!(km.group0_keysym(38), 0x06c6);
         assert_eq!(km.shortcut_keysym(38), 0x0061, "Ctrl+A must still select all");
         assert_eq!(km.shortcut_keysym(39), 0xff1b, "function keys are unchanged");
         assert_eq!(km.decode_char(38, 0), Some('ф'), "typing still uses the active group");
         // us,ua: Latin first -> unchanged
         table[0..4].copy_from_slice(&[0x0061, 0x0041, 0x06c6, 0x06e6]);
-        let km = MultiGroupKeymap { min_kc: 38, per_kc: 4, keysyms: table };
+        let km = MultiGroupKeymap::from_parts(38, 4, table);
         assert_eq!(km.shortcut_keysym(38), 0x0061);
         assert_eq!(km.decode_char(38, 1 << 13), Some('ф'));
+    }
+
+    #[test]
+    fn test_numpad_numlock_and_ukrainian_group() {
+        // Keycode 87 = KP_End (0xff9c) / KP_1 (0xffb1); keycode 42 = g / G / п / П + AltGr ґ / Ґ
+        let table = vec![
+            0xff9c, 0xffb1, 0, 0, 0, 0, // kc 87: KP_End / KP_1
+            0x0067, 0x0047, 0x06d0, 0x06f0, 0x06ad, 0x06bd, // kc 88: g G п П ґ Ґ
+        ];
+        let km = MultiGroupKeymap::from_parts(87, 6, table);
+        // NumLock off -> KP_End (non-printable navigation)
+        assert_eq!(km.decode_char(87, 0), None);
+        // NumLock on (Mod2 = 0x10) -> '1'
+        assert_eq!(km.decode_char(87, nfua_common_rs::xkb::STATE_MOD2), Some('1'));
+        // NumLock + Shift -> KP_End (Shift inverts NumLock)
+        assert_eq!(
+            km.decode_char(
+                87,
+                nfua_common_rs::xkb::STATE_MOD2 | nfua_common_rs::xkb::STATE_SHIFT
+            ),
+            None
+        );
+        // Ukrainian group 1 + AltGr -> 'ґ', Shift+AltGr -> 'Ґ'
+        let g1 = 1u16 << 13;
+        assert_eq!(km.decode_char(88, g1), Some('п'));
+        assert_eq!(km.decode_char(88, g1 | nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK), Some('ґ'));
+        assert_eq!(
+            km.decode_char(
+                88,
+                g1 | nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK | nfua_common_rs::xkb::STATE_SHIFT
+            ),
+            Some('Ґ')
+        );
     }
 
     #[test]

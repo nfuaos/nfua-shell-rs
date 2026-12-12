@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::context_menu::{MenuItem, MenuMark, MenuOutcome};
 use nfua_common_rs::icon_loader::{blit_rgba_to_bgra, IconLoader};
-use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens};
+use nfua_common_rs::modern_ui::{fill_rounded_rect, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::shm_surface::{
     create_popup_window, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
@@ -173,10 +173,6 @@ pub fn render_menu_into_themed(
 
     surf.clear(bg);
     surf.stroke_rect(0, 0, pw, ph, bw, border);
-    if !tok.is_light && pw > bw * 4 {
-        let spec = mix_rgb(tok.card, (255, 255, 255), 0.12);
-        surf.fill_rect(bw, bw, pw - bw * 2, bw, spec);
-    }
 
     let ico_sz = spx(16, scale);
     let label_x = spx(30, scale);
@@ -342,8 +338,8 @@ impl Drop for PopupMenuGuard<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn show_context_menu_with_expose<'a>(
-    conn: &'a RustConnection,
+pub fn show_context_menu_with_expose(
+    conn: &RustConnection,
     screen_num: usize,
     text: &mut TextEngine,
     icons: &mut IconLoader,
@@ -863,7 +859,7 @@ pub fn show_menubar_menu_with_expose<'a>(
             }
         }
         if need_host_expose {
-            if let Some(cb) = on_host_expose.as_deref_mut() {
+            if let Some(ref mut cb) = on_host_expose {
                 cb();
             }
         }
@@ -902,7 +898,7 @@ pub fn show_menubar_menu_with_expose<'a>(
 
     drop(sub_popup);
     drop(popup);
-    if let Some(cb) = on_host_expose.as_deref_mut() {
+    if let Some(cb) = on_host_expose {
         cb();
     }
 

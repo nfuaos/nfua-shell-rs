@@ -1,0 +1,37 @@
+#!/bin/sh
+# nfua-bootctl package: keep the boot partition in step with grub, shim and systemd-boot
+# upgrades (dpkg triggers), stop GRUB upgrades from adding a competing firmware entry, and
+# enable the start-up health units (boot counting would mark every new image bad without them).
+set -e
+UNITS="nfua-boot-bless.service nfua-boot-heal.service"
+case "$1" in
+configure | abort-upgrade | abort-deconfigure | abort-remove)
+	if [ -e /etc/nfua/boot.toml ] && grep -qs '^mode *= *"sdboot"' /etc/nfua/boot.toml; then
+		if command -v debconf-set-selections >/dev/null 2>&1; then
+			echo "grub-efi-amd64 grub2/update_nvram boolean false" | debconf-set-selections || true
+		fi
+	fi
+	for u in $UNITS; do
+		if command -v deb-systemd-helper >/dev/null 2>&1; then
+			# new installs are enabled; an administrator's "disable" is kept on upgrades
+			if deb-systemd-helper --quiet was-enabled "$u"; then
+				deb-systemd-helper enable "$u" >/dev/null || true
+			else
+				deb-systemd-helper update-state "$u" >/dev/null || true
+			fi
+		elif command -v systemctl >/dev/null 2>&1; then
+			systemctl --no-reload enable "$u" >/dev/null 2>&1 || true
+		fi
+	done
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		udevadm control --reload >/dev/null 2>&1 || true
+	fi
+	;;
+triggered)
+	if [ -e /etc/nfua/boot.toml ] && [ -x /usr/libexec/nfua/nfua-bootctl ]; then
+		/usr/libexec/nfua/nfua-bootctl sync || echo "nfua-bootctl: sync after $2 failed" >&2
+	fi
+	;;
+esac
+exit 0

@@ -9,6 +9,7 @@ use std::f64::consts::PI;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 
 use crate::glyphs::{blit_premul_pixmap, Rgb};
@@ -376,18 +377,22 @@ impl SolarState {
     pub fn event_text(&self) -> String {
         let Some(nxt) = self.next_event_epoch() else {
             return if self.day {
-                "Polar day".into()
+                i18n::tr("Polar day").into()
             } else {
-                "Polar night".into()
+                i18n::tr("Polar night").into()
             };
         };
-        let label = if self.rise_next { "Sunrise" } else { "Sunset" };
+        let label = if self.rise_next {
+            i18n::tr("Sunrise")
+        } else {
+            i18n::tr("Sunset")
+        };
         format!("{label} {}", format_hhmm(Some(nxt)))
     }
 
     pub fn moon_name(&self) -> &'static str {
         let f = self.moon_phase;
-        if !(0.03..=0.97).contains(&f) {
+        let raw = if !(0.03..=0.97).contains(&f) {
             "New moon"
         } else if f < 0.22 {
             "Waxing crescent"
@@ -403,7 +408,8 @@ impl SolarState {
             "Last quarter"
         } else {
             "Waning crescent"
-        }
+        };
+        i18n::tr(raw)
     }
 }
 
@@ -462,8 +468,10 @@ pub fn draw_compact_solar_sky(
             }
         }
         if let Some(path) = pb.finish() {
-            let mut paint = tiny_skia::Paint::default();
-            paint.anti_alias = true;
+            let mut paint = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             if light {
                 paint.set_color_rgba8(26, 26, 26, 122);
             } else {
@@ -501,8 +509,10 @@ pub fn draw_compact_solar_sky(
             } else {
                 (196, 222, 255)
             };
-            let mut paint = tiny_skia::Paint::default();
-            paint.anti_alias = true;
+            let mut paint = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             paint.set_color_rgba8(col.0, col.1, col.2, 255);
             let stroke = tiny_skia::Stroke {
                 width: (hf / 16.0).max(1.5),
@@ -530,19 +540,25 @@ pub fn draw_compact_solar_sky(
         if !light {
             // Subtle tight halo in dark mode
             if let Some(halo) = tiny_skia::PathBuilder::from_circle(bx, by, br * 1.48) {
-                let mut p = tiny_skia::Paint::default();
-                p.anti_alias = true;
+                let mut p = tiny_skia::Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
                 p.set_color_rgba8(edge_c.0, edge_c.1, edge_c.2, 75);
                 pm.fill_path(&halo, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
             }
         }
         if let Some(disc) = tiny_skia::PathBuilder::from_circle(bx, by, br) {
-            let mut p = tiny_skia::Paint::default();
-            p.anti_alias = true;
+            let mut p = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             p.set_color_rgba8(core_c.0, core_c.1, core_c.2, 255);
             pm.fill_path(&disc, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
-            let mut rim = tiny_skia::Paint::default();
-            rim.anti_alias = true;
+            let mut rim = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             if light {
                 rim.set_color_rgba8(110, 52, 0, 255);
             } else {
@@ -557,8 +573,10 @@ pub fn draw_compact_solar_sky(
     } else {
         // Moon disc with phase terminator
         if let Some(disc) = tiny_skia::PathBuilder::from_circle(bx, by, br) {
-            let mut dark_p = tiny_skia::Paint::default();
-            dark_p.anti_alias = true;
+            let mut dark_p = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             if light {
                 dark_p.set_color_rgba8(34, 48, 92, 255);
             } else {
@@ -568,8 +586,10 @@ pub fn draw_compact_solar_sky(
         }
         let f = st.moon_phase - st.moon_phase.floor();
         if (0.02..=0.98).contains(&f) {
-            let mut lit_p = tiny_skia::Paint::default();
-            lit_p.anti_alias = true;
+            let mut lit_p = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
             lit_p.set_color_rgba8(242, 246, 255, 255);
             if (0.48..=0.52).contains(&f) {
                 if let Some(full) = tiny_skia::PathBuilder::from_circle(bx, by, br) {

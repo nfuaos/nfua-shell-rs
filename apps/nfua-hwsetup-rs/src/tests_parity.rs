@@ -59,12 +59,11 @@ fn pci_dev(
     root: &Path,
     parents: &[&str],
     slot: &str,
-    vendor: &str,
-    device: &str,
-    cls: &str,
+    ids: (&str, &str, &str),
     control: Option<&str>,
     runtime: Option<&str>,
 ) -> PathBuf {
+    let (vendor, device, cls) = ids;
     let mut d = root.join("sys/devices/pci0000:00");
     for p in parents {
         d.push(p);
@@ -96,7 +95,7 @@ fn pci_dev(
 }
 
 fn mk_bridge(root: &Path, slot: &str, control: &str, vendor: &str, device: &str) {
-    pci_dev(root, &[], slot, vendor, device, "0x060400", Some(control), Some("active"));
+    pci_dev(root, &[], slot, (vendor, device, "0x060400"), Some(control), Some("active"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +114,7 @@ fn mk_card(
     runtime: &str,
     dev_nodes: bool,
 ) -> PathBuf {
-    let d = pci_dev(root, parents, slot, vendor, device, "0x030000", Some("auto"), Some(runtime));
+    let d = pci_dev(root, parents, slot, (vendor, device, "0x030000"), Some("auto"), Some(runtime));
     w(&d.join("uevent"), &format!("DRIVER={driver}\nPCI_SLOT_NAME={slot}"));
     w(&d.join("boot_vga"), if boot_vga { "1" } else { "0" });
     let drv = root.join("sys/bus/pci/drivers").join(driver);
@@ -673,7 +672,7 @@ fn write_zoneinfo(root: &Path) {
 #[test]
 fn test_distro_formula_full_hard_rule_regdom_and_refusals() {
     let gib: u64 = 1 << 30;
-    assert_eq!(distro_mode::min_free_kib(1 * gib), 65536);
+    assert_eq!(distro_mode::min_free_kib(gib), 65536);
     assert_eq!(distro_mode::min_free_kib(4 * gib), 65536);
     assert_eq!(distro_mode::min_free_kib(16 * gib), 167772);
     assert_eq!(distro_mode::min_free_kib(64 * gib), 671089);
@@ -712,21 +711,54 @@ fn test_distro_formula_full_hard_rule_regdom_and_refusals() {
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["memory", "zram", "coredump", "nvidia", "gpu-firstboot", "regdomain", "distributor"]);
+    assert_eq!(
+        ids,
+        vec![
+            "memory",
+            "mm-tmpfiles",
+            "zram",
+            "io-scheduler",
+            "hid-pm",
+            "coredump",
+            "nvidia",
+            "gpu-firstboot",
+            "regdomain",
+            "distributor"
+        ]
+    );
 
     // Full apply + idempotence + undo.
     let (rc, out, _) = run_cli(&["--distro", "--target", &target.to_string_lossy()], &env, Some(0));
     assert_eq!(rc, 0, "{out}");
-    assert!(fs::read_to_string(target.join("etc/sysctl.d/60-nfua-memory.conf")).unwrap().contains("vm.min_free_kbytes = 167772"));
-    assert!(fs::read_to_string(target.join("etc/systemd/zram-generator.conf")).unwrap().contains("compression-algorithm = zstd"));
+    let mem_txt = fs::read_to_string(target.join("etc/sysctl.d/60-nfua-memory.conf")).unwrap();
+    assert!(mem_txt.contains("vm.min_free_kbytes = 167772"));
+    assert!(mem_txt.contains("vm.swappiness = 150"));
+    assert!(mem_txt.contains("vm.page-cluster = 0"));
+    assert!(mem_txt.contains("net.core.default_qdisc = fq"));
+    assert!(mem_txt.contains("net.ipv4.tcp_congestion_control = bbr"));
+    let mm_txt = fs::read_to_string(target.join("etc/tmpfiles.d/60-nfua-mm.conf")).unwrap();
+    assert!(mm_txt.contains("w! /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise"));
+    assert!(mm_txt.contains("w! /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000"));
+    let zram_txt = fs::read_to_string(target.join("etc/systemd/zram-generator.conf")).unwrap();
+    assert!(zram_txt.contains("zram-size = min(ram, 8192)"));
+    assert!(zram_txt.contains("compression-algorithm = zstd"));
+    let io_txt = fs::read_to_string(target.join("etc/udev/rules.d/60-nfua-io-scheduler.rules")).unwrap();
+    assert!(io_txt.contains("mq-deadline") && io_txt.contains("bfq") && io_txt.contains("none"));
+    let hid_txt = fs::read_to_string(target.join("etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules")).unwrap();
+    assert!(hid_txt.contains(r#"ATTR{bInterfaceClass}=="03""#));
     assert!(fs::read_to_string(target.join("etc/systemd/coredump.conf.d/60-nfua-coredump.conf")).unwrap().contains("MaxUse=150M"));
     assert!(fs::read_to_string(target.join("etc/modprobe.d/nfua-regdom.conf")).unwrap().contains("ieee80211_regdom=UA"));
+    let grub_cfg = fs::read_to_string(target.join("etc/default/grub.d/60-nfua-distributor.cfg")).unwrap();
+    assert!(!grub_cfg.contains("mitigations=off"));
     assert!(fs::symlink_metadata(target.join("etc/systemd/system/display-manager.service.wants/nfua-gpu-firstboot.service")).unwrap().file_type().is_symlink());
 
     // Undo removes cleanly.
     let (rc, out_u, _) = run_cli(&["--distro", "--target", &target.to_string_lossy(), "--undo"], &env, Some(0));
     assert_eq!(rc, 0, "{out_u}");
     assert!(!target.join("etc/sysctl.d/60-nfua-memory.conf").exists());
+    assert!(!target.join("etc/tmpfiles.d/60-nfua-mm.conf").exists());
+    assert!(!target.join("etc/udev/rules.d/60-nfua-io-scheduler.rules").exists());
+    assert!(!target.join("etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules").exists());
     assert!(!target.join("etc/modprobe.d/nfua-regdom.conf").exists());
 
     // Refuses / even on dry-run.
@@ -742,11 +774,25 @@ fn test_distro_formula_full_hard_rule_regdom_and_refusals() {
 }
 
 // ============================================================================= 5. BOOT MODE
+fn mk_nvidia_suspend_units(root: &Path) {
+    for (unit, wants) in [
+        ("nvidia-suspend.service", "systemd-suspend.service.wants"),
+        ("nvidia-hibernate.service", "systemd-hibernate.service.wants"),
+        ("nvidia-resume.service", "systemd-suspend.service.wants"),
+    ] {
+        let u = root.join("usr/lib/systemd/system").join(unit);
+        w(&u, "[Unit]\nDescription=NVIDIA sleep hook");
+        let link = root.join("etc/systemd/system").join(wants).join(unit);
+        rel_link(Path::new(&format!("/usr/lib/systemd/system/{unit}")), &link);
+    }
+}
+
 #[test]
 fn test_boot_apply_undo_hardware_switch_and_gates() {
     let td = TempDir::new("boot");
     let root = build_profile(td.path(), "hybrid-nvidia-laptop", true);
     w(&root.join("sys/bus/pci/devices/0000:01:00.0/power/control"), "on");
+    mk_nvidia_suspend_units(&root);
     let env = env_for(td.path(), Some(&root), None);
 
     let (rc, out, _) = run_cli(&["--boot", "--root", &root.to_string_lossy()], &env, Some(0));
@@ -756,7 +802,8 @@ fn test_boot_apply_undo_hardware_switch_and_gates() {
     assert!(!root.join(plan::XCONF.trim_start_matches('/')).exists());
     assert!(!root.join("etc/skel/.config/environment.d/60-nfua-hwsetup-igpu.conf").exists());
 
-    // In-place switch nvidia -> nouveau removes nvidia-sleep and adds xconf + DRI_PRIME.
+    // In-place switch nvidia -> nouveau removes nvidia-sleep and adds DRI_PRIME,
+    // but never writes AutoAddGPU off during unattended --boot.
     let dev1 = root.join("sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0");
     fs::remove_file(dev1.join("driver")).unwrap();
     let nv_drv = root.join("sys/bus/pci/drivers/nouveau");
@@ -765,7 +812,7 @@ fn test_boot_apply_undo_hardware_switch_and_gates() {
     let (rc, out2, _) = run_cli(&["--boot", "--root", &root.to_string_lossy()], &env, Some(0));
     assert_eq!(rc, 0, "{out2}");
     assert!(!root.join(plan::NVIDIA_SLEEP_MODPROBE.trim_start_matches('/')).exists());
-    assert!(root.join(plan::XCONF.trim_start_matches('/')).is_file());
+    assert!(!root.join(plan::XCONF.trim_start_matches('/')).exists());
     assert!(root.join("etc/skel/.config/environment.d/60-nfua-hwsetup-igpu.conf").is_file());
 
     // Undo cleans up everything.
@@ -777,9 +824,9 @@ fn test_boot_apply_undo_hardware_switch_and_gates() {
     assert!(boot_mode::write_problem("/", &EnvMap::new(), Some(1000))
         .unwrap()
         .contains("must run as root"));
-    let mut claude_env = EnvMap::new();
-    claude_env.insert("CLAUDE_X".into(), "1".into());
-    assert!(boot_mode::write_problem("/", &claude_env, Some(0))
+    let mut agent_env = EnvMap::new();
+    agent_env.insert("CLAUDE_X".into(), "1".into());
+    assert!(boot_mode::write_problem("/", &agent_env, Some(0))
         .unwrap()
         .contains("--dry-run"));
 }
@@ -1015,7 +1062,7 @@ fn test_firstboot_fingerprint_conditions_and_aud20_reconcile() {
 
     // Stock gpu-manager.service with !nogpumanager in cmdline: switched off, nothing runs.
     let r2 = td.path().join("fb-cmdline");
-    pci_dev(&r2, &[], "0000:2b:00.0", "0x10de", "0x2782", "0x030000", Some("on"), Some("active"));
+    pci_dev(&r2, &[], "0000:2b:00.0", ("0x10de", "0x2782", "0x030000"), Some("on"), Some("active"));
     w(&r2.join("usr/lib/systemd/system/gpu-manager.service"), "[Unit]\nConditionKernelCommandLine=!nogpumanager\nConditionPathExists=/etc/missing");
     fs::create_dir_all(r2.join("etc/systemd/system/display-manager.service.wants")).unwrap();
     symlink("/usr/lib/systemd/system/gpu-manager.service", r2.join("etc/systemd/system/display-manager.service.wants/gpu-manager.service")).unwrap();
@@ -1123,4 +1170,455 @@ fn test_corrupt_records_and_empty_args_do_not_panic() {
     let (rc, _, err) = run_cli(&[], &env, Some(1000));
     assert_eq!(rc, 2);
     assert!(err.starts_with("usage:"));
+}
+
+#[test]
+fn test_prime_run_supports_mesa_and_firstboot_reconciles_mesa_hybrid() {
+    let prime = std::str::from_utf8(plan::PRIME_RUN_BYTES).unwrap();
+    assert!(prime.contains("DRI_PRIME=1"), "prime-run must support Intel+AMD Mesa offload");
+    assert!(prime.contains("__NV_PRIME_RENDER_OFFLOAD=1"), "prime-run must keep NVIDIA offload");
+
+    // Mesa hybrid laptop (i915 + amdgpu) with same PCI fingerprint across boots:
+    // plugging a monitor into amdgpu moves AutoAddGPU-off out, unplugging restores it!
+    let td = TempDir::new("mesa-reconcile");
+    let r = td.path().join("fb-mesa");
+    mk_common(&r);
+    mk_card(&r, 0, &[], "0000:00:02.0", "0x8086", "0x46a6", "i915", true, 128, &["eDP-1"], &["eDP-1"], "active", true);
+    mk_bridge(&r, "0000:00:01.0", "on", "0x8086", "0x0151");
+    mk_card(&r, 1, &["0000:00:01.0"], "0000:01:00.0", "0x1002", "0x6660", "amdgpu", false, 129, &["HDMI-A-1"], &[], "suspended", true);
+
+    let marked = "# nfua-hwsetup, hybrid GPU sleep.\nSection \"ServerFlags\"\n    Option \"AutoAddGPU\" \"off\"\nEndSection";
+    let xconf = r.join("etc/X11/xorg.conf.d/31-nfua-hybrid-gpu-sleep.conf");
+    let bk = r.join("var/backups/nfua-hwsetup/xconf-before-nvidia.conf");
+    w(&xconf, marked);
+    let env = EnvMap::new();
+
+    // First boot: no active dGPU output -> xconf stays in place, fingerprint recorded.
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(xconf.is_file());
+    assert!(!bk.exists());
+
+    // Plug external monitor onto amdgpu -> dGPU wakes active + HDMI-A-1 connected, SAME PCI fingerprint!
+    let dev1 = r.join("sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0");
+    w(&dev1.join("power/runtime_status"), "active");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/status"), "connected");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/enabled"), "enabled");
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(!xconf.exists(), "must reconcile xconf on Mesa hybrid even when PCI fingerprint unchanged");
+    assert!(bk.is_file());
+
+    // Unplug monitor -> dGPU goes back to suspended with no outputs -> xconf restored with same fingerprint!
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/status"), "disconnected");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/enabled"), "disabled");
+    w(&dev1.join("power/runtime_status"), "suspended");
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(xconf.is_file(), "must restore xconf when Mesa dGPU output disconnects");
+    assert!(!bk.exists());
+}
+
+// ============================================================================= 13. PILLAR 3B: RAM TIERS, MM TMPFILES, UDEV, MESA HYBRID BOOT & HARDENING
+#[test]
+fn test_distro_ram_tiers_sysctls_zram_and_disk_swap() {
+    let gib = distro_mode::GIB;
+    let mib = distro_mode::MIB;
+
+    struct TierCase {
+        ram_gib: u64,
+        min_free: u64,
+        wmark: u64,
+        swap_zram: u64,
+        swap_disk: u64,
+        dirty: u64,
+        dirty_bg: u64,
+        vfs: u64,
+        max_map: u64,
+        thp: &'static str,
+        zram_size: &'static str,
+    }
+
+    let cases = [
+        TierCase {
+            ram_gib: 4,
+            min_free: 65536,
+            wmark: 125,
+            swap_zram: 150,
+            swap_disk: 100,
+            dirty: 128 * mib,
+            dirty_bg: 32 * mib,
+            vfs: 100,
+            max_map: 1_048_576,
+            thp: "madvise",
+            zram_size: "min(ram, 8192)",
+        },
+        TierCase {
+            ram_gib: 8,
+            min_free: 83886,
+            wmark: 125,
+            swap_zram: 150,
+            swap_disk: 100,
+            dirty: 128 * mib,
+            dirty_bg: 32 * mib,
+            vfs: 100,
+            max_map: 1_048_576,
+            thp: "madvise",
+            zram_size: "min(ram, 8192)",
+        },
+        TierCase {
+            ram_gib: 16,
+            min_free: 167772,
+            wmark: 150,
+            swap_zram: 150,
+            swap_disk: 100,
+            dirty: 256 * mib,
+            dirty_bg: 64 * mib,
+            vfs: 75,
+            max_map: 2_147_483_642,
+            thp: "madvise",
+            zram_size: "min(ram, 8192)",
+        },
+        TierCase {
+            ram_gib: 32,
+            min_free: 335544,
+            wmark: 200,
+            swap_zram: 120,
+            swap_disk: 100,
+            dirty: 512 * mib,
+            dirty_bg: 128 * mib,
+            vfs: 50,
+            max_map: 2_147_483_642,
+            thp: "always",
+            zram_size: "min(ram, 24576)",
+        },
+        TierCase {
+            ram_gib: 64,
+            min_free: 671089,
+            wmark: 200,
+            swap_zram: 100,
+            swap_disk: 60,
+            dirty: gib,
+            dirty_bg: 256 * mib,
+            vfs: 50,
+            max_map: 2_147_483_642,
+            thp: "always",
+            zram_size: "min(ram, 32768)",
+        },
+        TierCase {
+            ram_gib: 128,
+            min_free: 1048576,
+            wmark: 200,
+            swap_zram: 100,
+            swap_disk: 60,
+            dirty: gib,
+            dirty_bg: 256 * mib,
+            vfs: 50,
+            max_map: 2_147_483_642,
+            thp: "always",
+            zram_size: "min(ram, 32768)",
+        },
+    ];
+
+    for c in &cases {
+        let td = TempDir::new(&format!("tier-{}g", c.ram_gib));
+        let target = td.path().join("target");
+        fs::create_dir_all(target.join("etc/sysctl.d")).unwrap();
+        w(&target.join("usr/lib/systemd/system-generators/zram-generator"), "bin");
+        w(&target.join("boot/config-7.0.0"), "CONFIG_ZRAM_BACKEND_ZSTD=y");
+        w(&target.join("etc/default/grub"), "GRUB_DEFAULT=0\n");
+
+        let mut env = env_for(td.path(), None, None);
+        env.insert("NFUA_HARNESS".into(), "1".into());
+        let ram_bytes = (c.ram_gib * gib).to_string();
+
+        // Pure zram pass.
+        let (rc, out, _) = run_cli(
+            &[
+                "--distro",
+                "--target",
+                &target.to_string_lossy(),
+                "--ram-bytes",
+                &ram_bytes,
+            ],
+            &env,
+            Some(0),
+        );
+        assert_eq!(rc, 0, "{} GiB: {out}", c.ram_gib);
+
+        let mem = fs::read_to_string(target.join("etc/sysctl.d/60-nfua-memory.conf")).unwrap();
+        let expected_lines = [
+            format!("vm.min_free_kbytes = {}", c.min_free),
+            format!("vm.watermark_scale_factor = {}", c.wmark),
+            "vm.watermark_boost_factor = 0".to_string(),
+            format!("vm.swappiness = {}", c.swap_zram),
+            "vm.page-cluster = 0".to_string(),
+            format!("vm.dirty_bytes = {}", c.dirty),
+            format!("vm.dirty_background_bytes = {}", c.dirty_bg),
+            format!("vm.vfs_cache_pressure = {}", c.vfs),
+            "vm.compaction_proactiveness = 0".to_string(),
+            format!("vm.max_map_count = {}", c.max_map),
+            "kernel.split_lock_mitigate = 0".to_string(),
+            "kernel.nmi_watchdog = 0".to_string(),
+            "net.core.default_qdisc = fq".to_string(),
+            "net.ipv4.tcp_congestion_control = bbr".to_string(),
+        ];
+        for line in &expected_lines {
+            assert!(
+                mem.lines().any(|l| l == line),
+                "{} GiB missing `{line}` in:\n{mem}",
+                c.ram_gib
+            );
+        }
+
+        let zram = fs::read_to_string(target.join("etc/systemd/zram-generator.conf")).unwrap();
+        assert!(
+            zram.lines().any(|l| l == format!("zram-size = {}", c.zram_size)),
+            "{} GiB wrong zram-size:\n{zram}",
+            c.ram_gib
+        );
+        assert!(!zram.lines().any(|l| l == "zram-size = ram"));
+
+        let mm = fs::read_to_string(target.join("etc/tmpfiles.d/60-nfua-mm.conf")).unwrap();
+        for expected in [
+            "w! /sys/kernel/mm/transparent_hugepage/defrag - - - - defer+madvise",
+            &format!("w! /sys/kernel/mm/transparent_hugepage/enabled - - - - {}", c.thp),
+            "w! /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled - - - - always",
+            "w! /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled - - - - inherit",
+            "w! /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 0",
+            "w! /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000",
+        ] {
+            assert!(
+                mm.lines().any(|l| l == expected),
+                "{} GiB missing `{expected}` in:\n{mm}",
+                c.ram_gib
+            );
+        }
+
+        // GRUB defaults never inject mitigations=off.
+        let grub_dropin =
+            fs::read_to_string(target.join("etc/default/grub.d/60-nfua-distributor.cfg")).unwrap();
+        assert!(!grub_dropin.contains("mitigations=off"));
+
+        // Disk swap present -> swappiness switches to disk-swap tier.
+        w(&target.join("etc/fstab"), "/swapfile none swap sw 0 0");
+        let (rc, out2, _) = run_cli(
+            &[
+                "--distro",
+                "--target",
+                &target.to_string_lossy(),
+                "--ram-bytes",
+                &ram_bytes,
+            ],
+            &env,
+            Some(0),
+        );
+        assert_eq!(rc, 0, "{} GiB disk swap: {out2}", c.ram_gib);
+        let mem_disk = fs::read_to_string(target.join("etc/sysctl.d/60-nfua-memory.conf")).unwrap();
+        assert!(
+            mem_disk.lines().any(|l| l == format!("vm.swappiness = {}", c.swap_disk)),
+            "{} GiB disk swap expected vm.swappiness = {}:\n{mem_disk}",
+            c.ram_gib,
+            c.swap_disk
+        );
+    }
+
+    // Realistic firmware-reserved MemTotal values (e.g. 62.7 GiB on 64 GB host, 31.2 GiB on 32 GB laptop).
+    let t64_real = distro_mode::ram_tuning(62 * gib + 700 * mib);
+    assert_eq!(t64_real.swappiness_zram, 100);
+    assert_eq!(t64_real.swappiness_disk, 60);
+    assert_eq!(t64_real.zram_size, "min(ram, 32768)");
+    assert_eq!(t64_real.thp_enabled, "always");
+
+    let t32_real = distro_mode::ram_tuning(31 * gib + 200 * mib);
+    assert_eq!(t32_real.swappiness_zram, 120);
+    assert_eq!(t32_real.swappiness_disk, 100);
+    assert_eq!(t32_real.zram_size, "min(ram, 24576)");
+    assert_eq!(t32_real.thp_enabled, "always");
+    assert_eq!(t32_real.watermark_scale_factor, 200);
+}
+
+#[test]
+fn test_distro_udev_rules_and_override_respect() {
+    let td = TempDir::new("distro-udev");
+    let target = td.path().join("target");
+    fs::create_dir_all(target.join("etc")).unwrap();
+    let mut env = env_for(td.path(), None, None);
+    env.insert("NFUA_HARNESS".into(), "1".into());
+
+    let (rc, out, _) = run_cli(
+        &[
+            "--distro",
+            "--target",
+            &target.to_string_lossy(),
+            "--ram-bytes",
+            &(16 * distro_mode::GIB).to_string(),
+        ],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out}");
+
+    let io_rules =
+        fs::read_to_string(target.join("etc/udev/rules.d/60-nfua-io-scheduler.rules")).unwrap();
+    assert!(io_rules.contains(r#"KERNEL=="nvme[0-9]*n[0-9]*""#));
+    assert!(io_rules.contains(r#"ATTR{queue/scheduler}="none""#));
+    assert!(io_rules.contains(r#"ATTR{queue/rotational}=="0", TEST=="queue/scheduler", ATTR{queue/scheduler}="mq-deadline""#));
+    assert!(io_rules.contains(r#"ATTR{queue/rotational}=="1", TEST=="queue/scheduler", ATTR{queue/scheduler}="bfq""#));
+
+    let hid_rules =
+        fs::read_to_string(target.join("etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules")).unwrap();
+    let active_hid: Vec<&str> = hid_rules
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(active_hid.len(), 1);
+    assert!(active_hid[0].contains(r#"SUBSYSTEM=="usb""#));
+    assert!(active_hid[0].contains(r#"ATTR{bInterfaceClass}=="03""#));
+    assert!(active_hid[0].contains(r#"ATTR{../power/control}="on""#));
+
+    // Target's own udev and tmpfiles overrides are left alone.
+    let target2 = td.path().join("target2");
+    fs::create_dir_all(target2.join("etc/udev/rules.d")).unwrap();
+    w(
+        &target2.join("etc/udev/rules.d/50-custom-sched.rules"),
+        r#"ACTION=="add", KERNEL=="sd*", ATTR{queue/scheduler}="none""#,
+    );
+    w(
+        &target2.join("etc/tmpfiles.d/50-custom-thp.conf"),
+        "w! /sys/kernel/mm/transparent_hugepage/enabled - - - - never",
+    );
+    let (rc, out2, _) = run_cli(
+        &[
+            "--distro",
+            "--target",
+            &target2.to_string_lossy(),
+            "--ram-bytes",
+            &(32 * distro_mode::GIB).to_string(),
+        ],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out2}");
+    assert!(!target2.join("etc/udev/rules.d/60-nfua-io-scheduler.rules").exists());
+    let mm2 = fs::read_to_string(target2.join("etc/tmpfiles.d/60-nfua-mm.conf")).unwrap();
+    assert!(!mm2.contains("/sys/kernel/mm/transparent_hugepage/enabled"));
+    assert!(mm2.contains("/sys/kernel/mm/lru_gen/min_ttl_ms"));
+}
+
+#[test]
+fn test_mesa_hybrid_boot_never_writes_autoaddgpu_off() {
+    let td = TempDir::new("mesa-boot");
+    for prof in ["hybrid-output-wired", "older-hybrid-laptop", "apu-dgpu-laptop"] {
+        let root = build_profile(td.path(), prof, true);
+        let env = env_for(td.path(), Some(&root), None);
+        let (rc, js_out, _) = run_cli(
+            &["--boot", "--root", &root.to_string_lossy(), "--dry-run", "--json"],
+            &env,
+            Some(0),
+        );
+        assert_eq!(rc, 0, "{prof}: {js_out}");
+        let js: Value = serde_json::from_str(&js_out).unwrap();
+        let xconf_part = js["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "xconf")
+            .unwrap();
+        assert_eq!(xconf_part["install"], false, "{prof}: --boot must not install xconf");
+        assert!(xconf_part["files"].as_array().unwrap().is_empty());
+
+        // Real --boot apply into fake root writes bridge/skel rules, NEVER AutoAddGPU off.
+        let (rc, out, _) = run_cli(&["--boot", "--root", &root.to_string_lossy()], &env, Some(0));
+        assert_eq!(rc, 0, "{prof}: {out}");
+        assert!(
+            !root.join(plan::XCONF.trim_start_matches('/')).exists(),
+            "{prof}: --boot must not write {}",
+            plan::XCONF
+        );
+        assert!(root.join(plan::BRIDGE_RULE.trim_start_matches('/')).is_file());
+        assert!(root
+            .join("etc/skel/.config/environment.d/60-nfua-hwsetup-igpu.conf")
+            .is_file());
+    }
+}
+
+#[test]
+fn test_nvidia_sleep_requires_suspend_units_and_atomic_root_write() {
+    let td = TempDir::new("nv-suspend-gate");
+
+    // 1. Units missing -> nvidia-sleep skipped.
+    let root_missing = build_profile(td.path(), "hybrid-nvidia-laptop", true);
+    let env = env_for(td.path(), Some(&root_missing), None);
+    let (rc, out, _) = run_cli(
+        &["--boot", "--root", &root_missing.to_string_lossy()],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(!root_missing
+        .join(plan::NVIDIA_SLEEP_MODPROBE.trim_start_matches('/'))
+        .exists());
+    assert!(out.contains("nvidia-suspend.service"));
+
+    // 2. Units exist on disk but NOT enabled (.wants missing) -> skipped.
+    for unit in plan::NVIDIA_SUSPEND_UNITS {
+        w(
+            &root_missing.join("usr/lib/systemd/system").join(unit),
+            "[Unit]\nDescription=NVIDIA sleep hook",
+        );
+    }
+    let (rc, out_dis, _) = run_cli(
+        &["--boot", "--root", &root_missing.to_string_lossy()],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out_dis}");
+    assert!(!root_missing
+        .join(plan::NVIDIA_SLEEP_MODPROBE.trim_start_matches('/'))
+        .exists());
+
+    // 3. Units enabled, then one masked -> skipped; unmasked -> installed.
+    mk_nvidia_suspend_units(&root_missing);
+    rel_link(
+        Path::new("/dev/null"),
+        &root_missing.join("etc/systemd/system/nvidia-resume.service"),
+    );
+    let (rc, out_mask, _) = run_cli(
+        &["--boot", "--root", &root_missing.to_string_lossy()],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out_mask}");
+    assert!(!root_missing
+        .join(plan::NVIDIA_SLEEP_MODPROBE.trim_start_matches('/'))
+        .exists());
+    assert!(out_mask.contains("nvidia-resume.service"));
+
+    fs::remove_file(root_missing.join("etc/systemd/system/nvidia-resume.service")).unwrap();
+    let (rc, out_ok, _) = run_cli(
+        &["--boot", "--root", &root_missing.to_string_lossy()],
+        &env,
+        Some(0),
+    );
+    assert_eq!(rc, 0, "{out_ok}");
+    assert!(root_missing
+        .join(plan::NVIDIA_SLEEP_MODPROBE.trim_start_matches('/'))
+        .is_file());
+
+    // 4. Atomic write via system_mode::Root::write leaves no leftover temp files.
+    let fake = td.path().join("atomic-root");
+    fs::create_dir_all(&fake).unwrap();
+    let env_atomic = env_for(td.path(), Some(&fake), Some(&fake));
+    let r = system_mode::Root::new(fake.to_string_lossy().into_owned(), false, &env_atomic);
+    let ok = r
+        .write("/etc/sysctl.d/99-test.conf", b"vm.swappiness = 100\n", 0o644, &mut |_| {})
+        .unwrap();
+    assert!(ok);
+    let dest = fake.join("etc/sysctl.d/99-test.conf");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "vm.swappiness = 100\n");
+    assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o644);
+    let entries: Vec<String> = fs::read_dir(fake.join("etc/sysctl.d"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["99-test.conf"]);
 }

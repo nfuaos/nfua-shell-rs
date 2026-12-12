@@ -9,12 +9,58 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_NOTE_CHARS: usize = 1_000_000;
+pub const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
+const MIN_GEOM_DIM: f64 = 64.0;
+const MAX_GEOM_DIM: f64 = 8192.0;
+const MIN_GEOM_POS: f64 = -32_768.0;
+const MAX_GEOM_POS: f64 = 32_768.0;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn clamp_geometry_f64(x: f64, y: f64, w: f64, h: f64) -> Option<[i32; 4]> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some([
+        x.round().clamp(MIN_GEOM_POS, MAX_GEOM_POS) as i32,
+        y.round().clamp(MIN_GEOM_POS, MAX_GEOM_POS) as i32,
+        w.round().clamp(MIN_GEOM_DIM, MAX_GEOM_DIM) as i32,
+        h.round().clamp(MIN_GEOM_DIM, MAX_GEOM_DIM) as i32,
+    ])
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let mut end = 0usize;
+    for _ in 0..max_chars {
+        let Some(c) = chars.next() else {
+            return s.to_string();
+        };
+        end += c.len_utf8();
+    }
+    s[..end].to_string()
+}
+
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -28,7 +74,7 @@ pub const KEEP_DELETED_DAYS: i64 = 7;
 pub const COLOURS: &[&str] = &["yellow", "green", "pink", "purple", "blue", "grey"];
 
 pub fn colour_display_name(c: &str) -> &'static str {
-    match c {
+    let key = match c {
         "yellow" => "Yellow",
         "green" => "Green",
         "pink" => "Pink",
@@ -36,7 +82,8 @@ pub fn colour_display_name(c: &str) -> &'static str {
         "blue" => "Blue",
         "grey" => "Grey",
         _ => "Yellow",
-    }
+    };
+    i18n::tr(key)
 }
 
 pub fn is_valid_colour(c: &str) -> bool {
@@ -85,19 +132,22 @@ pub fn new_id() -> String {
 // Automation / read-only gate
 // ---------------------------------------------------------------------------
 
-const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY", "AGY"];
 const MAX_PROC_DEPTH: usize = 64;
 
+/// Agent-session or tool-family key in any letter case (hashed prefixes, see `agent_gate`).
 fn is_automation_var(key: &str) -> bool {
     let up = key.to_ascii_uppercase();
-    AUTOMATION_PREFIXES.iter().any(|p| up.starts_with(p))
+    nfua_common_rs::agent_gate::is_agent_env_key(up.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(up.as_bytes())
 }
 
 pub fn gate_reason() -> Option<String> {
     for (k, v) in env::vars() {
-        if !v.is_empty() && is_automation_var(&k) {
+        if (!v.is_empty() && is_automation_var(&k))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             return Some(
-                "Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.".to_string(),
+                i18n::tr("Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.").to_owned(),
             );
         }
     }
@@ -105,7 +155,7 @@ pub fn gate_reason() -> Option<String> {
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
-        return Some("Read-only mode ($NFUA_STICKY_READONLY): nothing is written.".to_string());
+        return Some(i18n::tr("Read-only mode ($NFUA_STICKY_READONLY): nothing is written.").to_owned());
     }
     None
 }
@@ -150,7 +200,7 @@ fn peer_gate_in_proc(pid: u32, proc_root: &Path) -> Option<String> {
     }
     if pid <= 1 {
         return Some(
-            "Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.".to_string(),
+            i18n::tr("Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.").to_owned(),
         );
     }
     let my_uid = paths::real_uid();
@@ -168,9 +218,11 @@ fn peer_gate_in_proc(pid: u32, proc_root: &Path) -> Option<String> {
                     if let Some(eq) = entry.iter().position(|&b| b == b'=') {
                         let k = String::from_utf8_lossy(&entry[..eq]);
                         let v = &entry[eq + 1..];
-                        if !v.is_empty() && is_automation_var(&k) {
+                        if (!v.is_empty() && is_automation_var(&k))
+                            || nfua_common_rs::agent_gate::is_agent_env_pair(&entry[..eq], v)
+                        {
                             return Some(
-                                "Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.".to_string(),
+                                i18n::tr("Started from an automation session: Sticky Notes only reads here. To write notes, open Sticky Notes yourself.").to_owned(),
                             );
                         }
                     }
@@ -333,22 +385,20 @@ pub fn load_list_geometry() -> Option<[i32; 4]> {
     let g = map.get("geometry")?;
     if let Some(arr) = g.as_array() {
         if arr.len() == 4 {
-            let x = arr[0].as_i64()? as i32;
-            let y = arr[1].as_i64()? as i32;
-            let w = arr[2].as_i64()? as i32;
-            let h = arr[3].as_i64()? as i32;
-            if w > 0 && h > 0 {
-                return Some([x, y, w, h]);
-            }
+            return clamp_geometry_f64(
+                arr[0].as_f64()?,
+                arr[1].as_f64()?,
+                arr[2].as_f64()?,
+                arr[3].as_f64()?,
+            );
         }
     } else if let Some(obj) = g.as_object() {
-        let x = obj.get("x").and_then(Value::as_i64)? as i32;
-        let y = obj.get("y").and_then(Value::as_i64)? as i32;
-        let w = obj.get("w").and_then(Value::as_i64)? as i32;
-        let h = obj.get("h").and_then(Value::as_i64)? as i32;
-        if w > 0 && h > 0 {
-            return Some([x, y, w, h]);
-        }
+        return clamp_geometry_f64(
+            obj.get("x").and_then(Value::as_f64)?,
+            obj.get("y").and_then(Value::as_f64)?,
+            obj.get("w").and_then(Value::as_f64)?,
+            obj.get("h").and_then(Value::as_f64)?,
+        );
     }
     None
 }
@@ -357,10 +407,13 @@ pub fn save_list_geometry(geom: [i32; 4]) {
     if gate_reason().is_some() {
         return;
     }
+    let Some(g) = clamp_geometry_f64(geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64) else {
+        return;
+    };
     let mut patch = Map::new();
     patch.insert(
         "geometry".to_string(),
-        json!({"x": geom[0], "y": geom[1], "w": geom[2], "h": geom[3]}),
+        json!({"x": g[0], "y": g[1], "w": g[2], "h": g[3]}),
     );
     let _ = config::merge_write(&list_window_path(), &patch, &[], false);
 }
@@ -382,6 +435,9 @@ pub struct NoteRecord {
     pub created: f64,
     pub modified: f64,
     pub deleted: Option<f64>,
+    /// Last observed `(mtime, inode)` of `<id>.json` when loaded or written by us;
+    /// used to detect concurrent external edits before saving.
+    pub disk_stamp: Option<(SystemTime, u64)>,
 }
 
 impl NoteRecord {
@@ -391,22 +447,27 @@ impl NoteRecord {
             .filter(|c| is_valid_colour(c))
             .map(str::to_string)
             .unwrap_or_else(|| StickySettings::load().colour);
+        let capped_text = truncate_chars(text, MAX_NOTE_CHARS);
+        let clamped_geom = geometry.and_then(|g| {
+            clamp_geometry_f64(g[0] as f64, g[1] as f64, g[2] as f64, g[3] as f64)
+        });
         Self {
             version: FORMAT,
             id: new_id(),
-            html: if text.is_empty() {
+            html: if capped_text.is_empty() {
                 String::new()
             } else {
-                text_to_html(text)
+                truncate_utf8_bytes(&text_to_html(&capped_text), MAX_PASTE_BYTES * 2)
             },
-            text: text.to_string(),
+            text: capped_text,
             colour: col,
-            geometry,
+            geometry: clamped_geom,
             open: true,
             on_top: false,
             created: ts,
             modified: ts,
             deleted: None,
+            disk_stamp: None,
         }
     }
 
@@ -421,22 +482,24 @@ impl NoteRecord {
             if arr.len() != 4 {
                 return None;
             }
-            let x = arr[0].as_f64()? as i32;
-            let y = arr[1].as_f64()? as i32;
-            let w = arr[2].as_f64()? as i32;
-            let h = arr[3].as_f64()? as i32;
-            Some([x, y, w, h])
+            clamp_geometry_f64(
+                arr[0].as_f64()?,
+                arr[1].as_f64()?,
+                arr[2].as_f64()?,
+                arr[3].as_f64()?,
+            )
         });
         let num = |k: &str, dflt: f64| -> f64 {
             obj.get(k)
                 .and_then(|val| if val.is_boolean() { None } else { val.as_f64() })
+                .filter(|v| v.is_finite())
                 .unwrap_or(dflt)
         };
         let created = num("created", 0.0);
         let modified = num("modified", created);
         let deleted = match obj.get("deleted") {
             Some(Value::Null) | None => None,
-            Some(val) if !val.is_boolean() => val.as_f64(),
+            Some(val) if !val.is_boolean() => val.as_f64().filter(|v| v.is_finite()),
             _ => None,
         };
         let colour = obj
@@ -445,19 +508,19 @@ impl NoteRecord {
             .filter(|c| is_valid_colour(c))
             .unwrap_or(COLOURS[0])
             .to_string();
+        let text = truncate_chars(
+            obj.get("text").and_then(Value::as_str).unwrap_or(""),
+            MAX_NOTE_CHARS,
+        );
+        let html = truncate_utf8_bytes(
+            obj.get("html").and_then(Value::as_str).unwrap_or(""),
+            MAX_PASTE_BYTES * 2,
+        );
         Some(Self {
             version: FORMAT,
             id: id.to_string(),
-            html: obj
-                .get("html")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            text: obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            html,
+            text,
             colour,
             geometry,
             open: obj.get("open").and_then(Value::as_bool).unwrap_or(true),
@@ -465,6 +528,7 @@ impl NoteRecord {
             created,
             modified,
             deleted,
+            disk_stamp: None,
         })
     }
 
@@ -553,18 +617,75 @@ pub fn note_path(nid: &str) -> Result<PathBuf, String> {
     Ok(notes_dir(false).join(format!("{nid}.json")))
 }
 
+struct NotesDirLock(File);
+
+impl Drop for NotesDirLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn lock_notes_dir() -> Result<NotesDirLock, String> {
+    let dir = notes_dir(true);
+    let lp = dir.join(".lock");
+    if fs::symlink_metadata(&lp).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("notes lock path is a symlink".into());
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&lp)
+        .map_err(|e| format!("open notes lock: {e}"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // Fallback brief retry up to 200 ms for sibling saves, else report contention cleanly.
+        let mut acquired = false;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                acquired = true;
+                break;
+            }
+        }
+        if !acquired {
+            return Err("notes storage is locked by another process".into());
+        }
+    }
+    Ok(NotesDirLock(f))
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<(SystemTime, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink note path",
+        ));
+    }
+    let mtime = meta.modified()?;
+    Ok((mtime, meta.ino()))
+}
+
 pub(crate) fn atomic_write_json(path: &Path, val: &Value) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to write over symlink".into());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let body = serde_json::to_string_pretty(val).map_err(|e| format!("{e}"))?;
     let written = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
             // Notes are private: owner-only even under a permissive umask.
             .mode(0o600)
             .open(&tmp)?;
@@ -583,22 +704,45 @@ pub(crate) fn atomic_write_json(path: &Path, val: &Value) -> Result<(), String> 
     })
 }
 
-pub fn save_note(note: &NoteRecord, bypass_gate: bool) -> Result<(), String> {
+pub fn save_note(note: &mut NoteRecord, bypass_gate: bool) -> Result<(), String> {
     if !bypass_gate {
         if let Some(why) = gate_reason() {
             return Err(why);
         }
     }
-    let _ = notes_dir(true);
+    let _dir_lock = lock_notes_dir()?;
     let path = note_path(&note.id)?;
-    atomic_write_json(&path, &note.to_value())
+    match file_stamp(&path) {
+        Ok(cur_stamp) => match note.disk_stamp {
+            Some(expected) if cur_stamp == expected => {}
+            Some(_) => return Err("note changed on disk; refusing stale overwrite".into()),
+            None => return Err("note already exists on disk".into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if note.disk_stamp.is_some() {
+                return Err("note was deleted on disk".into());
+            }
+        }
+        Err(e) => return Err(format!("{e}")),
+    }
+    note.text = truncate_chars(&note.text, MAX_NOTE_CHARS);
+    note.html = truncate_utf8_bytes(&note.html, MAX_PASTE_BYTES * 2);
+    note.geometry = note.geometry.and_then(|g| {
+        clamp_geometry_f64(g[0] as f64, g[1] as f64, g[2] as f64, g[3] as f64)
+    });
+    atomic_write_json(&path, &note.to_value())?;
+    note.disk_stamp = file_stamp(&path).ok();
+    Ok(())
 }
 
 pub fn load_note(nid: &str) -> Option<NoteRecord> {
     let path = note_path(nid).ok()?;
-    let raw = fs::read_to_string(path).ok()?;
+    let stamp = file_stamp(&path).ok()?;
+    let raw = fs::read_to_string(&path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    NoteRecord::from_value(&val)
+    let mut rec = NoteRecord::from_value(&val)?;
+    rec.disk_stamp = Some(stamp);
+    Some(rec)
 }
 
 pub fn load_all() -> (Vec<NoteRecord>, Vec<String>) {
@@ -616,10 +760,13 @@ pub fn load_all() -> (Vec<NoteRecord>, Vec<String>) {
     names.sort();
     for name in names {
         let p = dir.join(&name);
-        let parsed = fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| NoteRecord::from_value(&v));
+        let parsed = file_stamp(&p).ok().and_then(|stamp| {
+            let s = fs::read_to_string(&p).ok()?;
+            let v: Value = serde_json::from_str(&s).ok()?;
+            let mut rec = NoteRecord::from_value(&v)?;
+            rec.disk_stamp = Some(stamp);
+            Some(rec)
+        });
         match parsed {
             Some(rec) if format!("{}.json", rec.id) == name => out.push(rec),
             _ => bad.push(name),
@@ -639,7 +786,11 @@ pub fn remove_file(nid: &str, bypass_gate: bool) -> Result<bool, String> {
             return Err(why);
         }
     }
+    let _dir_lock = lock_notes_dir()?;
     let path = note_path(nid)?;
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to remove symlink".into());
+    }
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

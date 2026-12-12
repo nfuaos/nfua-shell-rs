@@ -63,11 +63,11 @@ pub const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("browser", "google-chrome"),
     ("web browser", "google-chrome"),
     ("internet", "google-chrome"),
-    ("terminal", "xfce4-terminal"),
-    ("console", "xfce4-terminal"),
-    ("command prompt", "xfce4-terminal"),
-    ("cmd", "xfce4-terminal"),
-    ("shell", "xfce4-terminal"),
+    ("terminal", "nfua-terminal"),
+    ("console", "nfua-terminal"),
+    ("command prompt", "nfua-terminal"),
+    ("cmd", "nfua-terminal"),
+    ("shell", "nfua-terminal"),
     ("steam", "steam"),
     ("torrent", "org.qbittorrent.qBittorrent"),
     ("torrents", "org.qbittorrent.qBittorrent"),
@@ -143,6 +143,8 @@ pub fn is_blocked(text: &str) -> bool {
         "restart-pc",
         "logout",
         "log out",
+        "logoff",
+        "log off",
         "signout",
         "sign out",
         "suspend",
@@ -157,7 +159,9 @@ pub fn is_blocked(text: &str) -> bool {
     if SUBSTRINGS.iter().any(|s| low.contains(s)) {
         return true;
     }
-    const WHOLE_WORDS: &[&str] = &["halt", "kill", "xkill", "killall", "xkillall", "rm", "format"];
+    const WHOLE_WORDS: &[&str] = &[
+        "halt", "kill", "xkill", "killall", "xkillall", "rm", "format", "sleep", "restart",
+    ];
     // Split on non-word ASCII characters (Python `\b` checks `[a-z0-9_]`)
     for token in low.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
         if WHOLE_WORDS.contains(&token) {
@@ -599,14 +603,14 @@ fn data_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn walk_desktop_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk_desktop_files(_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() {
-            walk_desktop_files(root, &p, out);
+            walk_desktop_files(_root, &p, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("desktop") {
             out.push(p);
         }
@@ -1120,6 +1124,12 @@ mod tests {
         assert!(is_blocked("net.local.shutdown-now"));
         assert!(is_blocked("xkill"));
         assert!(is_blocked("format-disk"));
+        assert!(is_blocked("Log Off"));
+        assert!(is_blocked("logoff"));
+        assert!(is_blocked("Sleep"));
+        assert!(is_blocked("Restart PC"));
+        assert!(!is_blocked("Sleeping Dogs"));
+        assert!(!is_blocked("Power Options"));
         assert!(!is_blocked("System Information"));
         assert!(!is_blocked("nfua-msinfo"));
     }

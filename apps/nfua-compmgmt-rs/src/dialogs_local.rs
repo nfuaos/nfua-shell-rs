@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::theme::UiStyle;
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use x11rb::connection::Connection;
@@ -20,6 +23,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+use crate::draw_modern;
 use crate::icons::MmcIcons;
 use crate::snapins;
 use crate::theme_mmc::MmcPalette;
@@ -58,23 +62,39 @@ pub fn show_about_compmgmt(
     light: bool,
     on_parent_expose: &mut dyn FnMut(),
 ) {
+    let app_name = i18n::tr(snapins::TITLE);
+    let summary = i18n::tr("Unified administration console for system tools, storage, and services.");
+    let b0 = i18n::tr(
+        "Hosts Task Scheduler, Event Viewer, Device Manager, Disk Management, Services, and Local Users and Groups.",
+    );
+    let b1 = i18n::tr(
+        "Built-in Shared Folders view (Shares, Sessions, Open Files) and Performance summary linking to Task Manager.",
+    );
+    let b2 = i18n::tr(
+        "Relays each hosted tool's menus, toolbar actions, and shortcuts inside the console.",
+    );
+    let b3 = i18n::tr(
+        "Customizable layout (... menu > Customize View...) for Console Tree, Standard Toolbar, Status Bar, and Action Pane.",
+    );
+    let s0 = i18n::tr("Navigate back");
+    let s1 = i18n::tr("Navigate forward");
+    let s2 = i18n::tr("Open Properties for selected item");
+    let s3 = i18n::tr("Refresh current view");
+    let footer = i18n::tr(ABOUT_FOOTER);
+    let bullets = [b0, b1, b2, b3];
+    let shortcuts = [
+        ("Alt+Left", s0),
+        ("Alt+Right", s1),
+        ("Alt+Enter", s2),
+        ("F5", s3),
+    ];
     let info = AboutInfo {
-        app_name: snapins::TITLE,
+        app_name,
         version: env!("CARGO_PKG_VERSION"),
-        summary: "Unified administration console for system tools, storage, and services.",
-        bullets: &[
-            "Hosts Task Scheduler, Event Viewer, Device Manager, Disk Management, Services, and Local Users and Groups.",
-            "Built-in Shared Folders view (Shares, Sessions, Open Files) and Performance summary linking to Task Manager.",
-            "Relays each hosted tool's menus, toolbar actions, and shortcuts inside the console.",
-            "Customizable layout (... menu > Customize View...) for Console Tree, Standard Toolbar, Status Bar, and Action Pane.",
-        ],
-        shortcuts: &[
-            ("Alt+Left", "Navigate back"),
-            ("Alt+Right", "Navigate forward"),
-            ("Alt+Enter", "Open Properties for selected item"),
-            ("F5", "Refresh current view"),
-        ],
-        footer: ABOUT_FOOTER,
+        summary,
+        bullets: &bullets,
+        shortcuts: &shortcuts,
+        footer,
     };
     dialogs::show_about_dialog(
         conn,
@@ -110,8 +130,27 @@ pub fn show_customize_dialog(
     on_parent_expose: &mut dyn FnMut(),
 ) -> CustomizeState {
     let px = |v: i32| ((v as f32) * scale).round() as i32;
-    let w = px(380).max(260) as u32;
-    let h = px(220).max(170) as u32;
+    let prompt = i18n::tr(
+        "Select or clear the check boxes to show or hide items in the console window.",
+    );
+    let rows: [(&str, &str); 4] = [
+        ("console_tree", i18n::tr("Console tree")),
+        ("toolbar", i18n::tr("Standard toolbar")),
+        ("statusbar", i18n::tr("Status bar")),
+        ("actions_pane", i18n::tr("Action pane")),
+    ];
+    let ok_lbl = i18n::t(MsgKey::Ok);
+    let max_cb_w = rows
+        .iter()
+        .map(|(_, l)| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let w = (px(380)
+        .max(max_cb_w + px(70))
+        .max(px(260))) as u32;
+    let prompt_lines = wrapped_line_count(text, prompt, w as i32 - px(28), 12.0, scale, FontRole::UiRegular);
+    let extra_prompt_h = (prompt_lines - 2).max(0) * ((12.0 * 1.35 * scale).round() as i32);
+    let h = (px(220) + extra_prompt_h).max(170) as u32;
     let (cx, cy) = center_over_parent(conn, screen_num, parent, w, h);
 
     let Ok(win) = window_geom::create_zero_flicker_window(
@@ -134,7 +173,8 @@ pub fn show_customize_dialog(
         return state;
     };
 
-    window_geom::set_window_title(conn, win.window, "Customize View");
+    let dlg_title = i18n::tr("Customize View");
+    window_geom::set_window_title(conn, win.window, dlg_title);
     window_geom::set_wm_class(conn, win.window, "nfua-compmgmt", "nfua-compmgmt");
     set_transient_for(conn, win.window, parent);
 
@@ -146,22 +186,17 @@ pub fn show_customize_dialog(
     let mut focus_idx: usize = 0; // 0..4 checkboxes, 4 = OK button
     let mut hover_idx: Option<usize> = None;
 
-    let rows: [(&str, &str); 4] = [
-        ("console_tree", "Console tree"),
-        ("toolbar", "Standard toolbar"),
-        ("statusbar", "Status bar"),
-        ("actions_pane", "Action pane"),
-    ];
-
+    let ok_btn_w = (text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold) + px(28)).max(px(78));
+    let prompt_y_end = px(14) + prompt_lines * ((12.0 * 1.35 * scale).round() as i32) + px(4);
     let layout = |w: i32, h: i32| -> ([Rect; 4], Rect) {
         let pad = px(14);
         let mut cbs = [Rect::default(); 4];
-        let mut y = pad + px(36);
+        let mut y = prompt_y_end;
         for cb in &mut cbs {
             *cb = Rect::new(pad, y, w - 2 * pad, px(24));
             y += px(26);
         }
-        let ok_w = px(78);
+        let ok_w = ok_btn_w;
         let ok_h = px(26);
         let ok_rect = Rect::new(w - pad - ok_w, h - px(12) - ok_h, ok_w, ok_h);
         (cbs, ok_rect)
@@ -177,19 +212,33 @@ pub fn show_customize_dialog(
         let (cbs, ok_rect) = layout(iw, ih);
         surf.clear(pal.dialog);
 
-        // Bottom strip
+        // Elevated card container
+        let pad = px(14);
         let strip_h = px(48);
+        let card_m = px(8);
+        pal.draw_elevated_card(
+            surf,
+            card_m,
+            card_m,
+            iw - card_m * 2,
+            (ih - strip_h - card_m * 2).max(px(80)),
+            pal.tok.r_card,
+            scale,
+            pal.card,
+            pal.hairline,
+        );
+
+        // Bottom strip
         surf.fill_rect(0, ih - strip_h, iw, strip_h, pal.dialog_strip);
         surf.fill_rect(0, ih - strip_h, iw, px(1).max(1), pal.dialog_strip_line);
 
-        let pad = px(14);
         draw_wrapped(
             surf,
             text,
             pad,
             pad,
             iw - 2 * pad,
-            "Select or clear the check boxes to show or hide items in the console window.",
+            prompt,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -197,7 +246,8 @@ pub fn show_customize_dialog(
         );
 
         let vals = [st.console_tree, st.toolbar, st.statusbar, st.actions_pane];
-        let box_sz = px(13).max(10);
+        let box_sz = px(14).max(10);
+        let chk_r = pal.rad(4, box_sz, box_sz, scale);
         for (i, &(_, label)) in rows.iter().enumerate() {
             let r = cbs[i];
             let bx = r.x;
@@ -205,15 +255,13 @@ pub fn show_customize_dialog(
             let is_hov = hover == Some(i);
             let is_foc = focus == i;
             let bg = if vals[i] { pal.accent } else { pal.field };
-            let bdr = if vals[i] {
-                pal.accent
-            } else if is_hov || is_foc {
+            let bdr = if vals[i] || is_hov || is_foc {
                 pal.accent
             } else {
                 pal.field_border
             };
-            surf.fill_rect(bx, by, box_sz, box_sz, bg);
-            surf.stroke_rect(bx, by, box_sz, box_sz, px(1).max(1), bdr);
+            modern_ui::fill_rounded_rect(surf, bx, by, box_sz, box_sz, chk_r, bg);
+            modern_ui::stroke_rounded_rect(surf, bx, by, box_sz, box_sz, chk_r, px(1).max(1), bdr);
             if vals[i] {
                 draw_check_glyph(surf, bx, by, box_sz, pal.ink_on(bg));
             }
@@ -233,35 +281,36 @@ pub fn show_customize_dialog(
 
         // OK button
         let ok_bg = if hover == Some(4) {
-            pal.button_hover
+            pal.accent_hover()
         } else {
-            pal.button
-        };
-        let ok_bdr = if focus == 4 || hover == Some(4) {
             pal.accent
-        } else {
-            pal.button_border
         };
-        surf.fill_rect(ok_rect.x, ok_rect.y, ok_rect.w, ok_rect.h, ok_bg);
-        surf.stroke_rect(
+        let ok_r = pal.pill_rad(ok_rect.w, ok_rect.h, scale);
+        draw_modern::draw_pill(
+            surf,
             ok_rect.x,
             ok_rect.y,
             ok_rect.w,
             ok_rect.h,
-            if focus == 4 { px(2).max(2) } else { px(1).max(1) },
-            ok_bdr,
+            ok_r,
+            ok_bg,
+            if focus == 4 {
+                Some((pal.text, px(2).max(2)))
+            } else {
+                None
+            },
         );
-        let tw = text.measure_width("OK", 12.0, scale, FontRole::UiRegular);
+        let tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_rect.x + (ok_rect.w - tw) / 2,
             ok_rect.y + (ok_rect.h + px(9)) / 2,
             ok_rect.x + ok_rect.w,
-            "OK",
+            ok_lbl,
             12.0,
             scale,
-            FontRole::UiRegular,
-            pal.text,
+            FontRole::UiBold,
+            pal.ink_on(ok_bg),
         );
     };
 
@@ -332,9 +381,7 @@ pub fn show_customize_dialog(
                 }
                 Event::KeyPress(k) if k.event == win.window => {
                     let ks = pkeys.group0_keysym(k.detail);
-                    if ks == XK_ESCAPE {
-                        running = false;
-                    } else if ks == XK_RETURN {
+                    if ks == XK_ESCAPE || ks == XK_RETURN {
                         running = false;
                     } else if ks == XK_TAB || ks == XK_DOWN {
                         focus_idx = (focus_idx + 1) % 5;
@@ -351,7 +398,10 @@ pub fn show_customize_dialog(
                 _ => {}
             }
         }
-        if dirty && running {
+        if !running {
+            break;
+        }
+        if dirty {
             render(&mut surf, text, &state, focus_idx, hover_idx);
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
@@ -410,13 +460,60 @@ pub fn show_account_properties_dialog(
     on_parent_expose: &mut dyn FnMut(),
 ) {
     let px = |v: i32| ((v as f32) * scale).round() as i32;
-    let w = px(400).max(320) as u32;
-    let h = px(470).max(380) as u32;
+    let lbl_full = i18n::tr("Full name:");
+    let lbl_desc = i18n::tr("Description:");
+    let lbl_uid = i18n::tr("User ID:");
+    let lbl_pg = i18n::tr("Primary group:");
+    let lbl_home = i18n::tr("Home folder:");
+    let lbl_shell = i18n::tr("Shell:");
+    let lbl_gid = i18n::tr("Group ID:");
+    let cb_nologin = i18n::tr("Account can't sign in (no login shell)");
+    let cb_admin = i18n::tr("Administrator (member of sudo)");
+    let settings_btn_lbl = i18n::tr("Open Settings > Accounts");
+    let ok_lbl = i18n::t(MsgKey::Ok);
+    let note_txt = i18n::tr(SETTINGS_ACCOUNTS_NOTE);
+
+    let max_field_lbl_w = [
+        lbl_full,
+        lbl_desc,
+        lbl_uid,
+        lbl_pg,
+        lbl_home,
+        lbl_shell,
+        lbl_gid,
+    ]
+    .iter()
+    .map(|s| text.measure_width(s, 12.0, scale, FontRole::UiRegular))
+    .max()
+    .unwrap_or(0);
+    let user_label_w = (max_field_lbl_w + px(14)).max(px(108));
+    let max_cb_w = [cb_nologin, cb_admin]
+        .iter()
+        .map(|s| text.measure_width(s, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+        + px(64);
+    let btn_row_min_w = text.measure_width(settings_btn_lbl, 12.0, scale, FontRole::UiRegular)
+        + text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold)
+        + px(90);
+    let w = px(400)
+        .max(user_label_w + px(260))
+        .max(max_cb_w)
+        .max(btn_row_min_w)
+        .max(320) as u32;
+    let note_lines = wrapped_line_count(text, note_txt, w as i32 - px(20), 11.5, scale, FontRole::UiRegular);
+    let extra_note_h = (note_lines - 2).max(0) * ((11.5 * 1.35 * scale).round() as i32);
+    let h = (px(470) + extra_note_h).max(380) as u32;
     let (cx, cy) = center_over_parent(conn, screen_num, parent, w, h);
 
-    let title = match subject {
-        AccountSubject::User(a) => format!("{} Properties", a.name),
-        AccountSubject::Group(g) => format!("{} Properties", g.name),
+    let subj_name = match subject {
+        AccountSubject::User(a) => a.name.as_str(),
+        AccountSubject::Group(g) => g.name.as_str(),
+    };
+    let title = if i18n::current_locale() == "en" {
+        format!("{subj_name} Properties")
+    } else {
+        format!("{subj_name} — {}", i18n::t(MsgKey::Properties))
     };
 
     let Ok(win) = window_geom::create_zero_flicker_window(
@@ -472,72 +569,69 @@ pub fn show_account_properties_dialog(
         let ih = surf.height() as i32;
         surf.clear(pal.dialog);
 
-        let pad = px(8);
-        let tab_h = px(24);
+        let pad = px(10);
+        let tab_h = px(28);
         let tab_y = pad;
         let mut tab_rects = Vec::new();
-        let tab_labels: &[&str] = if is_user {
-            &["General", "Member Of"]
+        let tab_gen = i18n::tr("General");
+        let tab_mem = i18n::tr("Member Of");
+        let tab_labels: Vec<&str> = if is_user {
+            vec![tab_gen, tab_mem]
         } else {
-            &["General"]
+            vec![tab_gen]
         };
         let mut tx = pad;
         for (i, &lbl) in tab_labels.iter().enumerate() {
-            let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + px(18);
+            let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiBold) + px(20);
             let tr = Rect::new(tx, tab_y, tw, tab_h);
-            let bg = if i == tab { pal.dialog } else { pal.dialog_strip };
-            surf.fill_rect(tr.x, tr.y, tr.w, tr.h, bg);
-            surf.stroke_rect(tr.x, tr.y, tr.w, tr.h, px(1).max(1), pal.border);
-            if i == tab {
-                // Erase bottom border to merge with pane
-                surf.fill_rect(
-                    tr.x + px(1).max(1),
-                    tr.y + tr.h - px(1).max(1),
-                    tr.w - 2 * px(1).max(1),
-                    px(2).max(2),
-                    pal.dialog,
-                );
-            }
-            let fg = if i == tab { pal.text } else { pal.text_dim };
+            let is_act = i == tab;
+            let tr_rad = pal.rad(8, tr.w, tr.h, scale);
+            let bg = if is_act { pal.card } else { pal.pill_bg };
+            let bdr = if is_act { pal.accent_border } else { pal.hairline };
+            modern_ui::fill_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, bg);
+            modern_ui::stroke_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, px(1).max(1), bdr);
+            let role = if is_act { FontRole::UiBold } else { FontRole::UiRegular };
+            let fg = if is_act { pal.text } else { pal.text_dim };
+            let lw = text.measure_width(lbl, 12.0, scale, role);
             surf.draw_text(
                 text,
-                tr.x + px(9),
+                tr.x + (tr.w - lw) / 2,
                 tr.y + (tr.h + px(9)) / 2,
                 tr.x + tr.w,
                 lbl,
                 12.0,
                 scale,
-                FontRole::UiRegular,
+                role,
                 fg,
             );
             tab_rects.push(tr);
-            tx += tw - px(1).max(1);
+            tx += tw + px(6);
         }
 
-        let footer_h = px(78);
-        let pane_y = tab_y + tab_h - px(1).max(1);
+        let footer_h = px(82) + extra_note_h;
+        let pane_y = tab_y + tab_h + px(8);
         let pane_h = (ih - pane_y - footer_h).max(px(120));
         let pane = Rect::new(pad, pane_y, iw - 2 * pad, pane_h);
-        surf.fill_rect(pane.x, pane.y, pane.w, pane.h, pal.dialog);
-        surf.stroke_rect(pane.x, pane.y, pane.w, pane.h, px(1).max(1), pal.border);
-        if let Some(tr) = tab_rects.get(tab) {
-            surf.fill_rect(
-                tr.x + px(1).max(1),
-                pane.y,
-                tr.w - 2 * px(1).max(1),
-                px(1).max(1),
-                pal.dialog,
-            );
-        }
+        pal.draw_elevated_card(
+            surf,
+            pane.x,
+            pane.y,
+            pane.w,
+            pane.h,
+            pal.tok.r_card,
+            scale,
+            pal.card,
+            pal.hairline,
+        );
 
-        let inner_x = pane.x + px(12);
-        let inner_w = pane.w - px(24);
+        let inner_x = pane.x + px(14);
+        let inner_w = pane.w - px(28);
         let mut list_area = Rect::default();
         let mut list_sb: Option<VScrollbar> = None;
 
         match &subject {
             AccountSubject::User(a) if tab == 0 => {
-                let mut y = pane.y + px(12);
+                let mut y = pane.y + px(14);
                 surf.draw_text(
                     text,
                     inner_x,
@@ -550,17 +644,18 @@ pub fn show_account_properties_dialog(
                     pal.text,
                 );
                 y += px(28);
-                let label_w = px(108);
+                let label_w = user_label_w.min((inner_w - px(80)).max(px(80)));
                 let field_x = inner_x + label_w;
                 let field_w = (inner_w - label_w).max(px(80));
                 let row_h = px(24);
+                let f_rad = pal.input_rad(field_w, row_h, scale);
                 let fields = [
-                    ("Full name:", a.full.clone()),
-                    ("Description:", a.description()),
-                    ("User ID:", a.uid.to_string()),
-                    ("Primary group:", a.primary.clone()),
-                    ("Home folder:", a.home.clone()),
-                    ("Shell:", a.shell.clone()),
+                    (lbl_full, a.full.clone()),
+                    (lbl_desc, a.display_description()),
+                    (lbl_uid, a.uid.to_string()),
+                    (lbl_pg, a.primary.clone()),
+                    (lbl_home, a.home.clone()),
+                    (lbl_shell, a.shell.clone()),
                 ];
                 for (lbl, val) in &fields {
                     surf.draw_text(
@@ -572,15 +667,24 @@ pub fn show_account_properties_dialog(
                         12.0,
                         scale,
                         FontRole::UiRegular,
-                        pal.text,
+                        pal.text_dim,
                     );
-                    surf.fill_rect(field_x, y, field_w, row_h, pal.field);
-                    surf.stroke_rect(field_x, y, field_w, row_h, px(1).max(1), pal.field_border);
+                    modern_ui::fill_rounded_rect(surf, field_x, y, field_w, row_h, f_rad, pal.field);
+                    modern_ui::stroke_rounded_rect(
+                        surf,
+                        field_x,
+                        y,
+                        field_w,
+                        row_h,
+                        f_rad,
+                        px(1).max(1),
+                        pal.field_border,
+                    );
                     surf.draw_text(
                         text,
-                        field_x + px(5),
+                        field_x + px(7),
                         y + px(16),
-                        field_x + field_w - px(4),
+                        field_x + field_w - px(6),
                         val,
                         12.0,
                         scale,
@@ -593,22 +697,27 @@ pub fn show_account_properties_dialog(
                 // Two read-only checkboxes
                 y += px(4);
                 let cbs = [
-                    (!a.can_sign_in(), "Account can't sign in (no login shell)"),
-                    (a.admin, "Administrator (member of sudo)"),
+                    (!a.can_sign_in(), cb_nologin),
+                    (a.admin, cb_admin),
                 ];
                 let bsz = px(13).max(10);
+                let chk_r = pal.rad(4, bsz, bsz, scale);
                 for (checked, label) in cbs {
                     let by = y + (px(20) - bsz) / 2;
-                    surf.fill_rect(
+                    let chk_bg = if checked { pal.disabled_text } else { pal.dialog_strip };
+                    modern_ui::fill_rounded_rect(surf, inner_x, by, bsz, bsz, chk_r, chk_bg);
+                    modern_ui::stroke_rounded_rect(
+                        surf,
                         inner_x,
                         by,
                         bsz,
                         bsz,
-                        if checked { pal.disabled_text } else { pal.dialog_strip },
+                        chk_r,
+                        px(1).max(1),
+                        pal.border,
                     );
-                    surf.stroke_rect(inner_x, by, bsz, bsz, px(1).max(1), pal.border);
                     if checked {
-                        draw_check_glyph(surf, inner_x, by, bsz, pal.dialog);
+                        draw_check_glyph(surf, inner_x, by, bsz, pal.card);
                     }
                     surf.draw_text(
                         text,
@@ -625,20 +734,21 @@ pub fn show_account_properties_dialog(
                 }
             }
             AccountSubject::User(a) => {
-                let mut y = pane.y + px(12);
+                let mut y = pane.y + px(14);
+                let mem_of_hdr = i18n::tr("Member of:");
                 surf.draw_text(
                     text,
                     inner_x,
                     y + px(12),
                     inner_x + inner_w,
-                    "Member of:",
+                    mem_of_hdr,
                     12.0,
                     scale,
-                    FontRole::UiRegular,
+                    FontRole::UiBold,
                     pal.text,
                 );
                 y += px(22);
-                list_area = Rect::new(inner_x, y, inner_w, (pane.y + pane.h - y - px(12)).max(px(60)));
+                list_area = Rect::new(inner_x, y, inner_w, (pane.y + pane.h - y - px(14)).max(px(60)));
                 list_sb = draw_member_list(
                     surf,
                     text,
@@ -654,7 +764,7 @@ pub fn show_account_properties_dialog(
                 );
             }
             AccountSubject::Group(g) => {
-                let mut y = pane.y + px(12);
+                let mut y = pane.y + px(14);
                 surf.draw_text(
                     text,
                     inner_x,
@@ -667,13 +777,19 @@ pub fn show_account_properties_dialog(
                     pal.text,
                 );
                 y += px(28);
-                let label_w = px(92);
+                let label_w = (text
+                    .measure_width(lbl_desc, 12.0, scale, FontRole::UiRegular)
+                    .max(text.measure_width(lbl_gid, 12.0, scale, FontRole::UiRegular))
+                    + px(14))
+                .max(px(92))
+                .min((inner_w - px(80)).max(px(72)));
                 let field_x = inner_x + label_w;
                 let field_w = (inner_w - label_w).max(px(80));
                 let row_h = px(24);
+                let f_rad = pal.input_rad(field_w, row_h, scale);
                 for (lbl, val) in [
-                    ("Description:", g.description().to_string()),
-                    ("Group ID:", g.gid.to_string()),
+                    (lbl_desc, g.display_description()),
+                    (lbl_gid, g.gid.to_string()),
                 ] {
                     surf.draw_text(
                         text,
@@ -684,15 +800,24 @@ pub fn show_account_properties_dialog(
                         12.0,
                         scale,
                         FontRole::UiRegular,
-                        pal.text,
+                        pal.text_dim,
                     );
-                    surf.fill_rect(field_x, y, field_w, row_h, pal.field);
-                    surf.stroke_rect(field_x, y, field_w, row_h, px(1).max(1), pal.field_border);
+                    modern_ui::fill_rounded_rect(surf, field_x, y, field_w, row_h, f_rad, pal.field);
+                    modern_ui::stroke_rounded_rect(
+                        surf,
+                        field_x,
+                        y,
+                        field_w,
+                        row_h,
+                        f_rad,
+                        px(1).max(1),
+                        pal.field_border,
+                    );
                     surf.draw_text(
                         text,
-                        field_x + px(5),
+                        field_x + px(7),
                         y + px(16),
-                        field_x + field_w - px(4),
+                        field_x + field_w - px(6),
                         &val,
                         12.0,
                         scale,
@@ -702,31 +827,37 @@ pub fn show_account_properties_dialog(
                     y += row_h + px(6);
                 }
                 y += px(4);
+                let members_hdr = i18n::tr("Members:");
                 surf.draw_text(
                     text,
                     inner_x,
                     y + px(12),
                     inner_x + inner_w,
-                    "Members:",
+                    members_hdr,
                     12.0,
                     scale,
-                    FontRole::UiRegular,
+                    FontRole::UiBold,
                     pal.text,
                 );
                 y += px(20);
+                let primary_tag = if i18n::current_locale() == "en" {
+                    "primary group".to_string()
+                } else {
+                    lbl_pg.trim_end_matches(':').to_lowercase()
+                };
                 let items: Vec<String> = g
                     .all_members()
                     .into_iter()
                     .map(|m| {
                         let primary_only = g.primary_of.contains(&m) && !g.members.contains(&m);
                         if primary_only {
-                            format!("{m}  (primary group)")
+                            format!("{m}  ({primary_tag})")
                         } else {
                             m
                         }
                     })
                     .collect();
-                list_area = Rect::new(inner_x, y, inner_w, (pane.y + pane.h - y - px(12)).max(px(60)));
+                list_area = Rect::new(inner_x, y, inner_w, (pane.y + pane.h - y - px(14)).max(px(60)));
                 list_sb = draw_member_list(
                     surf,
                     text,
@@ -751,7 +882,7 @@ pub fn show_account_properties_dialog(
             pad,
             note_y,
             iw - 2 * pad,
-            SETTINGS_ACCOUNTS_NOTE,
+            note_txt,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -759,14 +890,18 @@ pub fn show_account_properties_dialog(
         );
 
         // Buttons row
-        let btn_h = px(26);
+        let btn_h = px(28);
         let btn_y = ih - pad - btn_h;
-        let ok_w = px(78);
+        let ok_w = (text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold) + px(28)).max(px(82));
         let ok_rect = Rect::new(iw - pad - ok_w, btn_y, ok_w, btn_h);
 
         let settings_rect = if has_settings {
-            let sw = text.measure_width("Open Settings > Accounts", 12.0, scale, FontRole::UiRegular)
-                + px(20);
+            let sw = text.measure_width(
+                settings_btn_lbl,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            ) + px(22);
             Some(Rect::new(pad, btn_y, sw, btn_h))
         } else {
             None
@@ -778,15 +913,24 @@ pub fn show_account_properties_dialog(
             } else {
                 pal.button
             };
-            surf.fill_rect(sr.x, sr.y, sr.w, sr.h, bg);
-            surf.stroke_rect(sr.x, sr.y, sr.w, sr.h, px(1).max(1), pal.button_border);
-            let tw = text.measure_width("Open Settings > Accounts", 12.0, scale, FontRole::UiRegular);
+            let sr_rad = pal.pill_rad(sr.w, sr.h, scale);
+            draw_modern::draw_pill(
+                surf,
+                sr.x,
+                sr.y,
+                sr.w,
+                sr.h,
+                sr_rad,
+                bg,
+                Some((pal.button_border, px(1).max(1))),
+            );
+            let tw = text.measure_width(settings_btn_lbl, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 sr.x + (sr.w - tw) / 2,
                 sr.y + (sr.h + px(9)) / 2,
                 sr.x + sr.w,
-                "Open Settings > Accounts",
+                settings_btn_lbl,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -795,30 +939,23 @@ pub fn show_account_properties_dialog(
         }
 
         let ok_bg = if hov_btn == Some(0) {
-            pal.button_hover
+            pal.accent_hover()
         } else {
-            pal.button
+            pal.accent
         };
-        surf.fill_rect(ok_rect.x, ok_rect.y, ok_rect.w, ok_rect.h, ok_bg);
-        surf.stroke_rect(
-            ok_rect.x,
-            ok_rect.y,
-            ok_rect.w,
-            ok_rect.h,
-            px(2).max(2),
-            pal.accent,
-        );
-        let ok_tw = text.measure_width("OK", 12.0, scale, FontRole::UiRegular);
+        let ok_rad = pal.pill_rad(ok_rect.w, ok_rect.h, scale);
+        draw_modern::draw_pill(surf, ok_rect.x, ok_rect.y, ok_rect.w, ok_rect.h, ok_rad, ok_bg, None);
+        let ok_tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_rect.x + (ok_rect.w - ok_tw) / 2,
             ok_rect.y + (ok_rect.h + px(9)) / 2,
             ok_rect.x + ok_rect.w,
-            "OK",
+            ok_lbl,
             12.0,
             scale,
-            FontRole::UiRegular,
-            pal.text,
+            FontRole::UiBold,
+            pal.ink_on(ok_bg),
         );
 
         (tab_rects, ok_rect, settings_rect, list_area, list_sb)
@@ -990,7 +1127,7 @@ pub fn show_account_properties_dialog(
                                 "{}\t{}\t{}\tuid={}\thome={}\tshell={}",
                                 a.name,
                                 a.full,
-                                a.description(),
+                                a.display_description(),
                                 a.uid,
                                 a.home,
                                 a.shell
@@ -998,7 +1135,7 @@ pub fn show_account_properties_dialog(
                             AccountSubject::Group(g) => format!(
                                 "{}\t{}\tgid={}\tmembers={}",
                                 g.name,
-                                g.description(),
+                                g.display_description(),
                                 g.gid,
                                 g.all_members().join(",")
                             ),
@@ -1009,7 +1146,10 @@ pub fn show_account_properties_dialog(
                 _ => {}
             }
         }
-        if dirty && running {
+        if !running {
+            break;
+        }
+        if dirty {
             let res = render(
                 &mut surf,
                 text,
@@ -1040,7 +1180,6 @@ pub fn show_account_properties_dialog(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw_member_list(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1055,18 +1194,19 @@ fn draw_member_list(
     sb_active: bool,
 ) -> Option<VScrollbar> {
     let px = |v: i32| ((v as f32) * scale).round() as i32;
-    surf.fill_rect(area.x, area.y, area.w, area.h, pal.tree);
-    surf.stroke_rect(area.x, area.y, area.w, area.h, px(1).max(1), pal.field_border);
+    let card_r = pal.rad(8, area.w, area.h, scale);
+    modern_ui::fill_rounded_rect(surf, area.x, area.y, area.w, area.h, card_r, pal.field);
+    modern_ui::stroke_rounded_rect(surf, area.x, area.y, area.w, area.h, card_r, px(1).max(1), pal.field_border);
 
-    let row_h = px(20).max(16);
+    let row_h = px(22).max(18);
     let ic_sz = px(16).max(12) as u32;
-    let vis = ((area.h - px(2)) / row_h).max(1) as usize;
+    let vis = ((area.h - px(6)) / row_h).max(1) as usize;
     let bar_w = px(6).max(4);
     let sb = VScrollbar::from_counts(
-        area.x + area.w - bar_w - px(2),
-        area.y + px(2),
+        area.x + area.w - bar_w - px(3),
+        area.y + px(3),
         bar_w,
-        (area.h - px(4)).max(1),
+        (area.h - px(6)).max(1),
         vis as i32,
         items.len() as i32,
         scroll as i32,
@@ -1074,48 +1214,54 @@ fn draw_member_list(
         (14.0 * scale).round() as i32,
     );
     let text_right = if sb.is_some() {
-        area.x + area.w - bar_w - px(6)
+        area.x + area.w - bar_w - px(8)
     } else {
-        area.x + area.w - px(6)
+        area.x + area.w - px(8)
     };
-    let mut y = area.y + px(1);
+    let mut y = area.y + px(3);
     for (idx, item) in items.iter().enumerate().skip(scroll).take(vis) {
         let is_sel = selected == Some(idx);
+        let row_w = (text_right - area.x - px(4)).max(1);
+        let row_r = pal.rad(6, row_w, row_h, scale);
         if is_sel {
-            surf.fill_rect(
-                area.x + px(1),
-                y,
-                (text_right - area.x).max(1),
-                row_h,
-                pal.tree_sel,
+            modern_ui::fill_rounded_rect(surf, area.x + px(3), y, row_w, row_h, row_r, pal.nav_active);
+            let bar_w_l = px(3).max(2);
+            let bar_r = if pal.ui_style == UiStyle::Classic { 0 } else { bar_w_l / 2 };
+            modern_ui::fill_rounded_rect(
+                surf,
+                area.x + px(4),
+                y + px(3),
+                bar_w_l,
+                (row_h - px(6)).max(4),
+                bar_r,
+                pal.accent,
             );
+        } else if idx % 2 == 1 {
+            modern_ui::fill_rounded_rect(surf, area.x + px(3), y, row_w, row_h, row_r, pal.row_alt);
         }
         let pix = icons.get(icon_name, ic_sz, pal, false);
-        surf.blit_icon(area.x + px(4), y + (row_h - ic_sz as i32) / 2, pix);
+        surf.blit_icon(area.x + px(10), y + (row_h - ic_sz as i32) / 2, pix);
         surf.draw_text(
             text,
-            area.x + px(4) + ic_sz as i32 + px(6),
+            area.x + px(10) + ic_sz as i32 + px(6),
             y + (row_h + px(9)) / 2,
             text_right,
             item,
             12.0,
             scale,
-            FontRole::UiRegular,
-            if is_sel { pal.tree_sel_text } else { pal.tree_text },
+            if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
+            if is_sel { pal.text } else { pal.field_text },
         );
         y += row_h;
     }
     if let Some(sb) = sb {
         let col = if sb_active {
-            if pal.light {
-                (0x92, 0x9c, 0xad)
-            } else {
-                (0x6e, 0x7e, 0x9c)
-            }
+            pal.border_strong
         } else {
             pal.scroll_handle
         };
-        surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, col);
+        let th_r = pal.pill_rad(sb.track_w, sb.thumb_h, scale);
+        modern_ui::fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, th_r, col);
     }
     sb
 }
@@ -1140,6 +1286,35 @@ fn draw_check_glyph(surf: &mut ShmSurface, x: i32, y: i32, size: i32, col: (u8, 
         let cy = y2 + (y3 - y2) * i / steps2;
         surf.fill_rect(cx, cy, t, t, col);
     }
+}
+
+fn wrapped_line_count(
+    text: &mut TextEngine,
+    s: &str,
+    max_w: i32,
+    lpx: f32,
+    scale: f32,
+    role: FontRole,
+) -> i32 {
+    let mut cur = String::new();
+    let mut lines = 0i32;
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && text.measure_width(&cand, lpx, scale, role) > max_w {
+            lines += 1;
+            cur = word.to_string();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        lines += 1;
+    }
+    lines.max(1)
 }
 
 #[allow(clippy::too_many_arguments)]

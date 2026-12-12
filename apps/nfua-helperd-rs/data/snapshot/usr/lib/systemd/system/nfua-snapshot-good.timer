@@ -1,0 +1,10 @@
+[Unit]
+Description=Mark this start of NFUA OS as good (snapshot boot menu)
+
+[Timer]
+OnActiveSec=45s
+AccuracySec=1s
+Unit=nfua-snapshot-good.service
+
+[Install]
+WantedBy=graphical.target

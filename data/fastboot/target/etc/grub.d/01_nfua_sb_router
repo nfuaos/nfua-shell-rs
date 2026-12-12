@@ -1,0 +1,37 @@
+#!/bin/sh
+# NFUA OS Secure Boot router for GRUB menus (written by nfua-bootctl install).
+# With Secure Boot on, the signed GRUB sets $lockdown / $shim_lock; then the newest
+# Canonical-signed -generic kernel is the default instead of the custom kernel (which shim
+# would refuse). Prints nothing when no -generic kernel is installed.
+set -e
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+# NFUA_GRUB_ROOT is empty on a real system; tests point it at a scratch tree.
+R="${NFUA_GRUB_ROOT:-}"
+. "$R$datarootdir/grub/grub-mkconfig_lib"
+
+# kernel releases: the same characters nfua-bootctl accepts, nothing else reaches GRUB
+kver="$(for f in "$R"/boot/vmlinuz-*-generic; do
+	[ -e "$f" ] || continue
+	k="${f#"$R"/boot/vmlinuz-}"
+	case "$k" in
+	"" | [!A-Za-z0-9]* | *[!A-Za-z0-9._+~-]*) continue ;;
+	esac
+	echo "$k"
+done | version_sort -r | head -n 1)"
+[ -n "$kver" ] || exit 0
+
+dev_id="$(grub_get_device_id "${GRUB_DEVICE}")"
+# the same values 10_linux treats as "no submenu"
+case "x${GRUB_DISABLE_SUBMENU}" in
+xtrue | xy | xyes) id="gnulinux-${kver}-advanced-${dev_id}" ;;
+*) id="gnulinux-advanced-${dev_id}>gnulinux-${kver}-advanced-${dev_id}" ;;
+esac
+qid="$(printf '%s\n' "$id" | grub_quote)"
+
+cat <<ROUTER
+if [ "\$lockdown" = "y" ]; then set default='${qid}'; fi
+if [ "\$shim_lock" = "y" ]; then set default='${qid}'; fi
+ROUTER

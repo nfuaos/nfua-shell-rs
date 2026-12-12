@@ -1,5 +1,5 @@
 //! `--brand-check --tree <Rust workspace>`: the native Rust workspace (no app of apps.toml) is
-//! scanned as one repo, with the automation-gate environment names and test deny-lists allowed.
+//! scanned as one repo, with the agent-session gate environment names and test deny-lists allowed.
 //!
 //! This file holds the brand check's own rules and test data, so it allows itself.
 
@@ -15,14 +15,11 @@ pub const RUST_WORKSPACE_REPO: &str = "nfua-rust";
 /// Folders of the workspace whose tracked files are scanned: every crate's sources and data.
 pub const RUST_SCAN_DIRS: &[&str] = &["apps/", "crates/"];
 
-/// Functional automation-gate environment names (upper case only): the shell's apps read
-/// `CLAUDE*`, `ANTIGRAVITY_*` & co. to turn read-only inside an agent session, and hide
-/// `ANTHROPIC_*` secrets. Prose, identifiers and lower-case names are still reported.
+/// Allow rules of the workspace. The functional agent-session gate environment names (the apps
+/// read them to turn read-only inside an agent session and hide vendor credentials) are allowed
+/// by [`blank_gate_env_tokens`], which matches them by hashed prefix (`agent_gate`), so no name
+/// is spelled here. Prose, identifiers and lower-case names are still reported.
 pub const RUST_GATE_ENV_ALLOW: &[&str] = &[
-    r"(?<![A-Za-z])(?:CLAUDE|ANTIGRAVITY|ANTHROPIC|GEMINI|AGY)[A-Z0-9_]*(?![a-z])",
-    // Gate tests: a lower-case name must match (prefixes ignore case), a non-prefix must not.
-    r#"(?<=")(?:claude|antigravity)_[a-z0-9_]+(?=")"#,
-    r#"(?<=")X(?:CLAUDE|ANTIGRAVITY)[A-Z0-9_]*(?=")"#,
     // Official test deny-lists: `let banned = ["windows", …];` is the list a test checks against.
     r"(?<=let banned = \[)[^\]]*",
     // Powers of ten (`pow10`, `mul_pow10`): arithmetic, not the old short name.
@@ -61,9 +58,58 @@ pub fn rust_workspace_files(files: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A gate environment name: an agent-session, vendor-credential or tool-family prefix.
+fn is_gate_env_name(tok: &[u8]) -> bool {
+    nfua_common_rs::agent_gate::is_secret_env_key(tok) || nfua_common_rs::agent_gate::is_family_env_key(tok)
+}
+
+/// Blank (same length) the gate environment names in `text`:
+/// - an upper-case token `[A-Z][A-Z0-9_]*` with no letter before it and no lower-case letter
+///   after it, whose prefix is a gate name (also inside a longer name after `_` or a digit);
+/// - gate tests: a quoted lower-case `"name_x"` whose upper-case form is a gate name (prefixes
+///   ignore case), and a quoted `"X…"` probe that a gate name follows (a non-prefix must not match).
+pub fn blank_gate_env_tokens(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let is_upper_tail = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_';
+    let is_lower_tail = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        let prev = if i > 0 { b[i - 1] } else { 0 };
+        if prev.is_ascii_alphabetic() || !b[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let upper = b[i].is_ascii_uppercase();
+        let mut j = i + 1;
+        while j < b.len() && if upper { is_upper_tail(b[j]) } else { is_lower_tail(b[j]) } {
+            j += 1;
+        }
+        let tok = &b[i..j];
+        let quoted = prev == b'"' && b.get(j) == Some(&b'"');
+        let allowed = if upper {
+            (!b.get(j).is_some_and(|c| c.is_ascii_lowercase()) && is_gate_env_name(tok))
+                || (quoted && tok.len() > 1 && tok[0] == b'X' && is_gate_env_name(&tok[1..]))
+        } else {
+            quoted
+                && tok.iter().position(|&c| c == b'_').is_some_and(|u| u > 0 && u + 1 < tok.len())
+                && is_gate_env_name(&tok.to_ascii_uppercase())
+        };
+        if allowed {
+            out[i..j].fill(b' ');
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // Only ASCII bytes were replaced by ASCII spaces, so the text stays valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// The library's rules plus the workspace's gate-env allow list and deny-list files.
 pub fn rust_workspace_rules(base: &BrandRules) -> BrandRules {
     let mut rules = base.clone();
+    rules.allow_blank.push(blank_gate_env_tokens);
     for pat in RUST_GATE_ENV_ALLOW {
         match Regex::new(pat) {
             Ok(rx) => rules.allow.push(rx),
@@ -215,6 +261,26 @@ mod tests {
         let plain = scan_paths(&t.0, &files, &base_rules());
         assert!(plain.hits.iter().any(|h| h.file == "apps/a/src/clean0.rs"));
         assert!(plain.hits.iter().any(|h| h.file == "apps/a/src/clean5.rs"));
+    }
+
+    #[test]
+    fn gate_env_tokens_are_blanked_by_hashed_prefix_only() {
+        let blank = |s: &str| blank_gate_env_tokens(s);
+        // Same length, only the gate names blanked.
+        let s = r#"k == "CLAUDECODE" || k.starts_with("AGY_") && x == MY_ANTHROPIC_KEY"#;
+        assert_eq!(blank(s).len(), s.len());
+        assert_eq!(blank(s), r#"k == "          " || k.starts_with("    ") && x == MY_             "#);
+        assert_eq!(blank("CODEX_SANDBOX OPENAI_API_KEY GEMINI_CLI_X ANTIGRAVITY"), "                                                     ");
+        // No letter before, no lower-case letter after.
+        assert_eq!(blank("XCLAUDE CLAUDEx Claude"), "XCLAUDE CLAUDEx Claude");
+        // Digits before are fine (an environ blob), plain words are not gate names.
+        assert_eq!(blank(r"\0CLAUDE_X=1"), r"\0        =1");
+        assert_eq!(blank("GEMINI ANTHROPIC WINDOWS"), "GEMINI ANTHROPIC WINDOWS");
+        // Quoted test forms.
+        assert_eq!(blank(r#"f("claude_x") f("XCLAUDE") f("XPATH")"#), r#"f("        ") f("       ") f("XPATH")"#);
+        assert_eq!(blank(r#"f("claude") f("claude_") f(claude_x)"#), r#"f("claude") f("claude_") f(claude_x)"#);
+        // Non-ASCII text stays intact.
+        assert_eq!(blank("Привіт CLAUDE_X ї"), "Привіт          ї");
     }
 
     #[test]

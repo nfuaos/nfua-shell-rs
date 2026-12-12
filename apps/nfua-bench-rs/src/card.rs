@@ -4,6 +4,7 @@
 use crate::assets::{self, AssetCache};
 use crate::settings::{INDEX_VERSION, SEASON};
 use crate::{history, privacy, scoring};
+use nfua_common_rs::i18n;
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme;
 use serde_json::{Map, Value};
@@ -18,15 +19,15 @@ use tiny_skia::{
 pub const CARD_W: u32 = 1200;
 pub const CARD_H: u32 = 675;
 
-fn rgb(hex: &str) -> (u8, u8, u8) {
+pub(crate) fn rgb(hex: &str) -> (u8, u8, u8) {
     theme::hex_to_rgb(hex).unwrap_or((255, 255, 255))
 }
 
-fn color_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+pub(crate) fn color_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
-fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
@@ -42,7 +43,7 @@ fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
+pub(crate) fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
     if let Some(p) = rrect(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(c);
@@ -51,7 +52,14 @@ fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color)
     }
 }
 
-fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, width: f32) {
+pub(crate) fn stroke_rrect(
+    pm: &mut Pixmap,
+    rect: (f32, f32, f32, f32),
+    r: f32,
+    c: Color,
+    width: f32,
+) {
+    let (x, y, w, h) = rect;
     if let Some(p) = rrect(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(c);
@@ -64,9 +72,29 @@ fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Colo
     }
 }
 
+/// Pick the largest font size between `px` and `min_px` (stepping by 0.5 px) that fits within `max_w`.
+pub(crate) fn fit_px_rgba(
+    te: &mut TextEngine,
+    text: &str,
+    max_w: i32,
+    px: f32,
+    min_px: f32,
+    role: FontRole,
+) -> f32 {
+    let lim = max_w.max(1);
+    let mut cur = px;
+    while cur > min_px + 0.05 {
+        if te.measure_width(text, cur, 1.0, role) <= lim {
+            return cur;
+        }
+        cur = (cur - 0.5).max(min_px);
+    }
+    min_px
+}
+
 /// Draw UTF-8 line onto a `tiny-skia` RGBA `Pixmap` using `TextEngine` (swapping R/B for BGRA helper).
 #[allow(clippy::too_many_arguments)]
-fn draw_text_rgba(
+pub(crate) fn draw_text_rgba(
     pm: &mut Pixmap,
     te: &mut TextEngine,
     x: i32,
@@ -79,8 +107,10 @@ fn draw_text_rgba(
     col: (u8, u8, u8),
     align_h: i8, // -1 left, 0 center, 1 right
 ) {
+    let lim = box_w.max(1);
+    let elided = te.elide_right(text, lim, px, 1.0, role);
     let (asc, desc, _lh) = te.line_metrics(px, 1.0, role);
-    let text_w = te.measure_width(text, px, 1.0, role);
+    let text_w = te.measure_width(&elided, px, 1.0, role);
     let ox = match align_h {
         0 => x + (box_w - text_w) / 2,
         1 => x + box_w - text_w,
@@ -95,8 +125,8 @@ fn draw_text_rgba(
         h,
         ox,
         baseline,
-        x + box_w,
-        text,
+        x + lim,
+        &elided,
         px,
         1.0,
         role,
@@ -224,8 +254,7 @@ pub fn render_pixmap(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
+        let paint = Paint { shader, ..Paint::default() };
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, CARD_W as f32, CARD_H as f32) {
             pm.fill_rect(rect, &paint, Transform::identity(), None);
         }
@@ -244,8 +273,7 @@ pub fn render_pixmap(
         SpreadMode::Pad,
         Transform::identity(),
     ) {
-        let mut paint = Paint::default();
-        paint.shader = shader;
+        let paint = Paint { shader, ..Paint::default() };
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, CARD_W as f32, CARD_H as f32) {
             pm.fill_rect(rect, &paint, Transform::identity(), None);
         }
@@ -268,18 +296,17 @@ pub fn render_pixmap(
     // Outer frame border
     stroke_rrect(
         &mut pm,
-        14.0,
-        14.0,
-        (CARD_W - 28) as f32,
-        (CARD_H - 28) as f32,
+        (14.0, 14.0, (CARD_W - 28) as f32, (CARD_H - 28) as f32),
         20.0,
         color_rgba(255, 255, 255, 26),
         2.0,
     );
 
     // 2. Header strip + Version pill
-    let title_w = te.measure_width("NFUA PERFORMANCE INDEX", 26.0, 1.0, FontRole::UiBold);
-    let pill_w = 148;
+    let idx_title = i18n::tr("NFUA PERFORMANCE INDEX");
+    let pill_w = (te.measure_width(INDEX_VERSION, 14.0, 1.0, FontRole::UiBold) + 28).max(148);
+    let title_px = fit_px_rgba(&mut te, idx_title, 762 - 46 - pill_w - 22, 26.0, 17.5, FontRole::UiBold);
+    let title_w = te.measure_width(idx_title, title_px, 1.0, FontRole::UiBold);
     let pill_x = (46 + title_w + 18).clamp(420, 762 - pill_w);
     draw_text_rgba(
         &mut pm,
@@ -288,8 +315,8 @@ pub fn render_pixmap(
         36,
         (pill_x - 56).max(200),
         36,
-        "NFUA PERFORMANCE INDEX",
-        26.0,
+        idx_title,
+        title_px,
         FontRole::UiBold,
         (0xf3, 0xf6, 0xfc),
         -1,
@@ -306,10 +333,7 @@ pub fn render_pixmap(
     );
     stroke_rrect(
         &mut pm,
-        pill_x as f32,
-        40.0,
-        pill_w as f32,
-        28.0,
+        (pill_x as f32, 40.0, pill_w as f32, 28.0),
         14.0,
         color_rgba(accent.0, accent.1, accent.2, 255),
         1.5,
@@ -329,15 +353,16 @@ pub fn render_pixmap(
     );
 
     // Privacy-safe sanitized hardware spec strip
+    let unk = i18n::tr("Unknown");
     let spec_raw = format!(
         "{}  ·  {}  ·  {}  ·  {}",
-        specs.get("cpu").and_then(Value::as_str).unwrap_or("Unknown"),
-        specs.get("gpu").and_then(Value::as_str).unwrap_or("Unknown"),
-        specs.get("ram").and_then(Value::as_str).unwrap_or("Unknown"),
+        specs.get("cpu").and_then(Value::as_str).unwrap_or(unk),
+        specs.get("gpu").and_then(Value::as_str).unwrap_or(unk),
+        specs.get("ram").and_then(Value::as_str).unwrap_or(unk),
         specs
             .get("storage")
             .and_then(Value::as_str)
-            .unwrap_or("Unknown"),
+            .unwrap_or(unk),
     );
     let spec_clean = privacy::sanitize_text(&spec_raw, extra_redact);
     let spec_elided = te.elide_right(&spec_clean, 720, 15.0, 1.0, FontRole::UiRegular);
@@ -367,10 +392,7 @@ pub fn render_pixmap(
     );
     stroke_rrect(
         &mut pm,
-        44.0,
-        122.0,
-        718.0,
-        472.0,
+        (44.0, 122.0, 718.0, 472.0),
         16.0,
         color_rgba(255, 255, 255, 22),
         1.5,
@@ -423,15 +445,17 @@ pub fn render_pixmap(
         }
 
         // Title
+        let part_title = i18n::tr(st.title);
+        let pt_px = fit_px_rgba(&mut te, part_title, 286, 16.0, 12.5, FontRole::UiBold);
         draw_text_rgba(
             &mut pm,
             &mut te,
             122,
             y + 2,
-            260,
+            286,
             24,
-            st.title,
-            16.0,
+            part_title,
+            pt_px,
             FontRole::UiBold,
             (0xe8, 0xee, 0xf9),
             -1,
@@ -526,9 +550,11 @@ pub fn render_pixmap(
                 Transform::identity(),
             ),
         ) {
-            let mut paint = Paint::default();
-            paint.shader = shader;
-            paint.anti_alias = true;
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
         y += row_h;
@@ -546,10 +572,7 @@ pub fn render_pixmap(
     );
     stroke_rrect(
         &mut pm,
-        784.0,
-        122.0,
-        370.0,
-        472.0,
+        (784.0, 122.0, 370.0, 472.0),
         18.0,
         color_rgba(accent.0, accent.1, accent.2, 110),
         2.0,
@@ -575,21 +598,22 @@ pub fn render_pixmap(
     );
 
     // Tier Pill
+    let tier_upper = i18n::tr_dyn(tier).to_uppercase();
+    let tier_pw = (te.measure_width(&tier_upper, 14.0, 1.0, FontRole::UiBold) + 34).clamp(200, 330);
+    let tier_px_x = 969 - tier_pw / 2;
+    let tier_font = fit_px_rgba(&mut te, &tier_upper, tier_pw - 20, 14.0, 10.5, FontRole::UiBold);
     fill_rrect(
         &mut pm,
-        869.0,
+        tier_px_x as f32,
         322.0,
-        200.0,
+        tier_pw as f32,
         32.0,
         16.0,
         color_rgba(accent.0, accent.1, accent.2, 55),
     );
     stroke_rrect(
         &mut pm,
-        869.0,
-        322.0,
-        200.0,
-        32.0,
+        (tier_px_x as f32, 322.0, tier_pw as f32, 32.0),
         16.0,
         color_rgba(glow.0, glow.1, glow.2, 255),
         1.8,
@@ -597,22 +621,30 @@ pub fn render_pixmap(
     draw_text_rgba(
         &mut pm,
         &mut te,
-        869,
+        tier_px_x,
         322,
-        200,
+        tier_pw,
         32,
-        &tier.to_ascii_uppercase(),
-        14.0,
+        &tier_upper,
+        tier_font,
         FontRole::UiBold,
         (255, 255, 255),
         0,
     );
 
     // World Percentile + Compare delta
-    let mut pct_line = format!("Top {w_pct}% in the world");
+    let pct_tmpl = i18n::tr("Top 0.1% in the world");
+    let mut pct_line = if pct_tmpl.contains("0.1") {
+        pct_tmpl.replacen("0.1", &w_pct.to_string(), 1)
+    } else if pct_tmpl.contains("0,1") {
+        pct_tmpl.replacen("0,1", &w_pct.to_string(), 1)
+    } else {
+        format!("Top {w_pct}%")
+    };
     if let Some(d_txt) = delta.and_then(delta_summary) {
         pct_line = format!("{pct_line}  ·  {d_txt}");
     }
+    let pct_px = fit_px_rgba(&mut te, &pct_line, 338, 13.0, 9.5, FontRole::UiBold);
     draw_text_rgba(
         &mut pm,
         &mut te,
@@ -621,7 +653,7 @@ pub fn render_pixmap(
         338,
         22,
         &pct_line,
-        13.0,
+        pct_px,
         FontRole::UiBold,
         glow,
         0,
@@ -634,7 +666,7 @@ pub fn render_pixmap(
             if let Some(lbl) = t.get("label").and_then(Value::as_str) {
                 let s = privacy::sanitize_text(lbl, extra_redact);
                 if !s.is_empty() {
-                    shown_tags.push(s);
+                    shown_tags.push(i18n::tr_dyn(&s).into_owned());
                     if shown_tags.len() >= 4 {
                         break;
                     }
@@ -643,20 +675,21 @@ pub fn render_pixmap(
         }
     }
     if !shown_tags.is_empty() {
-        let mut rows: Vec<Vec<(String, i32)>> = Vec::new();
-        let mut cur_row: Vec<(String, i32)> = Vec::new();
+        let mut rows: Vec<Vec<(String, i32, f32)>> = Vec::new();
+        let mut cur_row: Vec<(String, i32, f32)> = Vec::new();
         let mut cur_w = 0i32;
         for lbl in shown_tags {
-            let pw = te.measure_width(&lbl, 11.0, 1.0, FontRole::UiBold) + 20;
+            let fsz = fit_px_rgba(&mut te, &lbl, 310, 11.0, 9.0, FontRole::UiBold);
+            let pw = (te.measure_width(&lbl, fsz, 1.0, FontRole::UiBold) + 20).min(330);
             if !cur_row.is_empty() && cur_w + 8 + pw > 330 {
                 rows.push(cur_row);
-                cur_row = vec![(lbl, pw)];
+                cur_row = vec![(lbl, pw, fsz)];
                 cur_w = pw;
             } else {
                 if !cur_row.is_empty() {
                     cur_w += 8;
                 }
-                cur_row.push((lbl, pw));
+                cur_row.push((lbl, pw, fsz));
                 cur_w += pw;
             }
         }
@@ -665,10 +698,10 @@ pub fn render_pixmap(
         }
         let mut bx_row_y = 394i32;
         for r_items in rows.into_iter().take(2) {
-            let tot_w: i32 = r_items.iter().map(|(_, w)| *w).sum::<i32>()
+            let tot_w: i32 = r_items.iter().map(|(_, w, _)| *w).sum::<i32>()
                 + (r_items.len().saturating_sub(1) as i32) * 8;
             let mut rx = 969 - tot_w / 2;
-            for (lbl, pw) in r_items {
+            for (lbl, pw, fsz) in r_items {
                 fill_rrect(
                     &mut pm,
                     rx as f32,
@@ -680,10 +713,7 @@ pub fn render_pixmap(
                 );
                 stroke_rrect(
                     &mut pm,
-                    rx as f32,
-                    bx_row_y as f32,
-                    pw as f32,
-                    22.0,
+                    (rx as f32, bx_row_y as f32, pw as f32, 22.0),
                     11.0,
                     color_rgba(accent.0, accent.1, accent.2, 120),
                     1.0,
@@ -696,7 +726,7 @@ pub fn render_pixmap(
                     pw,
                     22,
                     &lbl,
-                    11.0,
+                    fsz,
                     FontRole::UiBold,
                     (0xe2, 0xe8, 0xf0),
                     0,
@@ -708,19 +738,21 @@ pub fn render_pixmap(
     }
 
     // Limiting Factor / System Balance
-    let w_title = privacy::sanitize_text(
+    let w_title_raw = privacy::sanitize_text(
         weakest
             .get("label")
             .and_then(Value::as_str)
             .unwrap_or("Balanced System"),
         extra_redact,
     );
-    let w_tip = privacy::sanitize_text(
+    let w_title = i18n::tr_dyn(&w_title_raw);
+    let w_tip_raw = privacy::sanitize_text(
         weakest.get("tip").and_then(Value::as_str).unwrap_or(""),
         extra_redact,
     );
+    let w_tip = i18n::tr_dyn(&w_tip_raw);
     let (w_hdr_col, w_hdr_text) = if weak_balanced {
-        ((0x38, 0xf2, 0xaf), "System Balance: Well Balanced".to_string())
+        ((0x38, 0xf2, 0xaf), i18n::tr("System Balance: Well Balanced").to_string())
     } else {
         let w_elo = weakest
             .get("elo")
@@ -730,12 +762,14 @@ pub fn render_pixmap(
         (
             (0xff, 0xc8, 0x57),
             format!(
-                "Limiting Factor: {} ({} ELO)",
+                "{}: {} ({} ELO)",
+                i18n::tr("Limiting"),
                 w_title,
                 scoring::format_commas(w_elo)
             ),
         )
     };
+    let w_hdr_px = fit_px_rgba(&mut te, &w_hdr_text, 330, 13.0, 10.5, FontRole::UiBold);
     draw_wrapped_centered(
         &mut pm,
         &mut te,
@@ -744,7 +778,7 @@ pub fn render_pixmap(
         330,
         2,
         &w_hdr_text,
-        13.0,
+        w_hdr_px,
         FontRole::UiBold,
         w_hdr_col,
     );
@@ -756,16 +790,16 @@ pub fn render_pixmap(
         322,
         4,
         &w_tip,
-        12.0,
+        11.5,
         FontRole::UiRegular,
         (0xb8, 0xc5, 0xda),
     );
 
     // 5. Bottom Footer + NFUA OS corner stamp
     let mut mode_tag = if result.get("quick").and_then(Value::as_bool).unwrap_or(false) {
-        "Quick Mode".to_string()
+        i18n::tr("Quick Mode").to_string()
     } else {
-        "Full Calibration".to_string()
+        i18n::tr("Full Calibration").to_string()
     };
     if cats
         .get("graphics_3d")
@@ -773,26 +807,27 @@ pub fn render_pixmap(
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        mode_tag.push_str("  ·  Software GL Fallback");
+        mode_tag.push_str(i18n::tr("  ·  Software GL Fallback"));
     }
     let footer_txt = format!(
-        "{}  ·  {}  ·  Privacy-Safe Card  ·  {}",
+        "{}  ·  {}  ·  {}",
         specs
             .get("display")
             .and_then(Value::as_str)
-            .unwrap_or("Unknown"),
-        SEASON,
+            .unwrap_or(unk),
+        i18n::tr(SEASON),
         mode_tag
     );
+    let foot_px = fit_px_rgba(&mut te, &footer_txt, 948, 13.0, 10.5, FontRole::UiRegular);
     draw_text_rgba(
         &mut pm,
         &mut te,
         46,
         614,
-        720,
+        948,
         28,
         &footer_txt,
-        13.0,
+        foot_px,
         FontRole::UiRegular,
         (0x6e, 0x80, 0x9d),
         -1,
@@ -809,10 +844,7 @@ pub fn render_pixmap(
     );
     stroke_rrect(
         &mut pm,
-        1018.0,
-        610.0,
-        136.0,
-        34.0,
+        (1018.0, 610.0, 136.0, 34.0),
         8.0,
         color_rgba(accent.0, accent.1, accent.2, 255),
         1.5,
@@ -843,7 +875,7 @@ pub fn encode_pixmap_png(pm: &Pixmap) -> Result<Vec<u8>, String> {
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
         let mut straight = vec![0u8; pm.data().len()];
-        for (src, dst) in pm.data().chunks_exact(4).zip(straight.chunks_exact_mut(4)) {
+        for (src, dst) in pm.data().as_chunks::<4>().0.iter().zip(straight.as_chunks_mut::<4>().0.iter_mut()) {
             let a = src[3];
             if a == 255 {
                 dst.copy_from_slice(src);
@@ -894,7 +926,7 @@ pub fn save_png(
 
 /// Write `bytes` to `path` via a fresh `O_EXCL` temp sibling (never follows a planted
 /// symlink, never clobbers another writer's temp) + `rename`; the temp is removed on failure.
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut name = path.file_name().unwrap_or_default().to_os_string();

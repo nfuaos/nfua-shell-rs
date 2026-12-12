@@ -27,6 +27,17 @@ mod features;
 static TURN: Mutex<()> = Mutex::new(());
 const DISPLAYS: std::ops::RangeInclusive<u32> = 252..=259;
 
+/// Private displays to use: `NFUA_WM_TEST_DISPLAYS=<first>-<last>` (both at least 100) overrides the
+/// default range, so parallel runs on one machine never share a server.
+fn displays() -> std::ops::RangeInclusive<u32> {
+    let parsed = std::env::var("NFUA_WM_TEST_DISPLAYS").ok().and_then(|v| {
+        let (a, b) = v.split_once('-')?;
+        let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+        (100 <= a && a <= b).then_some(a..=b)
+    });
+    parsed.unwrap_or(DISPLAYS)
+}
+
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         UTF8_STRING, WM_S0, WM_PROTOCOLS, WM_DELETE_WINDOW, WM_TAKE_FOCUS, WM_STATE, WM_CHANGE_STATE,
@@ -42,7 +53,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_FOCUSED, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
-        _NFUA_SHELL_POPUP,
+        _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT,
     }
 }
 
@@ -111,13 +122,21 @@ impl Lab {
         let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("nfua-wm-it-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        for d in ["home", "config/nfua/shell", "cache", "run"] {
+        for d in ["home", "config/nfua/shell", "config/nfua/wm", "cache", "run"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("config/nfua/shell/theme.json"), r##"{"apps":"dark","shell":"dark"}"##).unwrap();
         fs::write(dir.join("config/nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
-        let n = DISPLAYS
+        // Default non-physics integration tests to immediate geometry/opacity; physics tests
+        // opt back in explicitly via `Lab::with` or `lab.frames_config`.
+        fs::write(dir.join("config/nfua/wm/config.json"), r#"{"window_physics":"off"}"#).unwrap();
+        // Stand-in for the Shut Down box that Alt+F4 on the desktop starts: it only writes down its call.
+        let stand_in = dir.join("shutdown-dialog.sh");
+        let log = dir.join("shutdown-dialog.log");
+        fs::write(&stand_in, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+        let n = displays()
             .into_iter()
             .find(|n| {
                 !Path::new(&format!("/tmp/.X{n}-lock")).exists()
@@ -165,7 +184,10 @@ impl Lab {
     }
 
     /// Settings for the next window manager.
-    fn configure(&self, config: Value) {
+    fn configure(&self, mut config: Value) {
+        if let Some(obj) = config.as_object_mut() {
+            obj.entry("window_physics").or_insert_with(|| serde_json::json!("off"));
+        }
         fs::create_dir_all(self.dir.join("config/nfua/wm")).unwrap();
         fs::write(self.dir.join("config/nfua/wm/config.json"), config.to_string()).unwrap();
     }
@@ -182,8 +204,16 @@ impl Lab {
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env("NFUA_HARNESS", "1")
             .env("NFUA_SCALE_FACTOR", "2")
+            .env("NFUA_WM_SHUTDOWN_CMD", format!("{} --shutdown-dialog", self.dir.join("shutdown-dialog.sh").display()))
             .stdin(Stdio::null());
         c
+    }
+
+    /// Calls of the Shut Down box stand-in so far.
+    fn shutdown_dialog_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("shutdown-dialog.log"))
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     }
 
     fn cli(&self, args: &[&str]) -> Output {
@@ -193,6 +223,13 @@ impl Lab {
     fn status(&self) -> Value {
         let out = self.cli(&["--status"]);
         serde_json::from_slice(&out.stdout).expect("status json")
+    }
+
+    fn ask(&self, line: &str) -> nfua_common_rs::ipc::AskResult {
+        let uid = nfua_common_rs::paths::real_uid();
+        let disp = nfua_common_rs::ipc::display_id(Some(&self.display));
+        let sock = self.dir.join("run").join(format!("nfua-wm-{uid}-{disp}.sock"));
+        nfua_common_rs::ipc::ask(&sock, line, Duration::from_secs(2))
     }
 
     /// Start a WM and wait until it answers. Returns its index in `wms`.
@@ -515,6 +552,69 @@ fn killed_wm_loses_no_window() {
     }
 }
 
+/// A crash loop: the WM is killed again and again, also while it is still adopting. The fullscreen
+/// window must come back fullscreen, and leaving fullscreen must still give back its own size.
+#[test]
+fn fullscreen_survives_a_crash_loop() {
+    let mut lab = Lab::new("crash-loop");
+    let fs = lab.normal(400, 300, 1190, 749);
+    let max = lab.normal(500, 400, 900, 600);
+    let (h, v) = (lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.change_state(max, 1, h, v);
+    lab.change_state(fs, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.inner(fs), (0, 0, 3840, 2160));
+    // Kill moments spread from "not connected yet" over "mid-adoption" to "settled".
+    for (round, delay_ms) in [0u64, 3, 8, 15, 25, 40, 70, 120, 1].into_iter().enumerate() {
+        let i = lab.wms.len() - 1;
+        signal(&lab.wms[i], libc::SIGKILL);
+        assert!(wait_exit(&mut lab.wms[i], Duration::from_secs(5)).is_some(), "round {round}");
+        let child = spawn(&mut lab.command(&[]));
+        lab.wms.push(child);
+        sleep(Duration::from_millis(delay_ms));
+    }
+    let i = lab.wms.len() - 1;
+    signal(&lab.wms[i], libc::SIGKILL);
+    assert!(wait_exit(&mut lab.wms[i], Duration::from_secs(5)).is_some());
+    lab.start_wm(&[]);
+    until("adoption", || lab.client_list().len() == 2);
+    lab.settle();
+    assert!(lab.states(fs).contains(&lab.a._NET_WM_STATE_FULLSCREEN), "{:?}", lab.states(fs));
+    assert_eq!(lab.inner(fs), (0, 0, 3840, 2160));
+    assert!(lab.states(max).contains(&h) && lab.states(max).contains(&v), "{:?}", lab.states(max));
+    lab.change_state(fs, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!((lab.inner(fs).2, lab.inner(fs).3), (1190, 749), "own size back");
+    lab.change_state(max, 0, h, v);
+    assert_eq!((lab.inner(max).2, lab.inner(max).3), (900, 600));
+}
+
+/// A WM killed between writing `_NET_WM_STATE` and `WM_STATE` leaves the two disagreeing: the next
+/// one follows `_NET_WM_STATE`, the one written last.
+#[test]
+fn adoption_follows_the_state_written_last() {
+    let mut lab = Lab::new("half-written");
+    let restored = lab.normal(400, 300, 800, 600);
+    let minimized = lab.normal(500, 400, 700, 500);
+    signal(&lab.wms[0], libc::SIGKILL);
+    assert!(wait_exit(&mut lab.wms[0], Duration::from_secs(5)).is_some());
+    for w in [restored, minimized] {
+        until("the save-set to rescue the window", || lab.parent(w) == lab.root && lab.viewable(w));
+    }
+    let (c, a) = (&lab.conn, &lab.a);
+    c.change_property32(PropMode::REPLACE, restored, a._NET_WM_STATE, AtomEnum::ATOM, &[]).unwrap();
+    c.change_property32(PropMode::REPLACE, restored, a.WM_STATE, a.WM_STATE, &[3, 0]).unwrap();
+    c.change_property32(PropMode::REPLACE, minimized, a._NET_WM_STATE, AtomEnum::ATOM, &[a._NET_WM_STATE_HIDDEN])
+        .unwrap();
+    c.change_property32(PropMode::REPLACE, minimized, a.WM_STATE, a.WM_STATE, &[1, 0]).unwrap();
+    c.sync().unwrap();
+    lab.start_wm(&[]);
+    until("adoption", || lab.client_list().len() == 2);
+    lab.settle();
+    assert!(lab.viewable(restored), "restored last");
+    assert!(!lab.viewable(minimized), "minimized last");
+    assert!(lab.states(minimized).contains(&lab.a._NET_WM_STATE_HIDDEN));
+    assert_eq!(lab.prop32(minimized, lab.a.WM_STATE).first(), Some(&3));
+}
+
 #[test]
 fn maximized_restore_rect_survives_a_wm_restart() {
     let mut lab = Lab::new("restart-max");
@@ -621,6 +721,81 @@ fn types_and_motif_hints_decide_decorations() {
     let w = lab.raw_window(0, 0, 100, 100);
     lab.message(w, a._NET_REQUEST_FRAME_EXTENTS, [0; 5]);
     assert_eq!(lab.extents(w), [2, 2, 62, 2]);
+}
+
+/// Colour of the striped desktop at row `y`: a different colour every 4 rows, so any vertical
+/// shift of its picture shows.
+fn stripe(y: i32) -> u32 {
+    let band = (y / 4) as u32;
+    0x01_00_00 * (band % 251) + 0x00_01_00 * (band * 7 % 253) + 0x40
+}
+
+/// A game window maps without a background (`BackPixmap::NONE`) and, before it has drawn anything,
+/// drops its decorations (`_MOTIF_WM_HINTS`): its client moves up inside the frame by the title bar
+/// height. The server copies the window's contents along with every move, and the contents of a
+/// window that never drew are only the stale screen it was mapped over: copied 62 px up, the whole
+/// desktop under it jumps up by one title bar, with a ghost band of the old picture at the bottom.
+#[test]
+fn unpainted_window_losing_its_title_bar_does_not_shift_the_screen() {
+    let lab = Lab::new("stale-shift");
+    let c = &lab.conn;
+    let a = &lab.a;
+    // Striped desktop, painted once.
+    let desk = lab.typed(a._NET_WM_WINDOW_TYPE_DESKTOP, 0, 0, 3840, 2160);
+    lab.map_managed(desk);
+    let gc = c.generate_id().unwrap();
+    c.create_gc(gc, desk, &CreateGCAux::new()).unwrap();
+    for y in (0..2160).step_by(4) {
+        c.change_gc(gc, &ChangeGCAux::new().foreground(stripe(y))).unwrap();
+        c.poly_fill_rectangle(desk, gc, &[Rectangle { x: 0, y: y as i16, width: 3840, height: 4 }]).unwrap();
+    }
+    lab.settle();
+    assert_eq!(lab.pixel(800, 500), stripe(500));
+
+    let motif = |win: Window, deco: u32| {
+        let m = a._MOTIF_WM_HINTS;
+        c.change_property32(PropMode::REPLACE, win, m, m, &[2, 0, deco, 0, 0]).unwrap();
+        lab.settle();
+    };
+    let bare_window = |x: i16, y: i16| {
+        let win = c.generate_id().unwrap();
+        c.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, win, lab.root, x, y, 1600, 1000, 0,
+            WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().background_pixmap(x11rb::NONE).event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap();
+        lab.user_position(win, x.into(), y.into());
+        win
+    };
+
+    // The game: decorated at first, borderless right after the map, before its first frame.
+    let game = bare_window(0, 0);
+    lab.map_managed(game);
+    assert_eq!(lab.inner(game), (2, 62, 1600, 1000));
+    motif(game, 0);
+    assert_eq!(lab.inner(game), (0, 0, 1600, 1000));
+    for y in [100, 300, 500, 900] {
+        let p = lab.pixel(800, y);
+        assert_ne!(p, stripe(y + 62), "row {y} shows the desktop from 62 rows lower: the screen jumped up");
+        assert!(p == 0 || p == stripe(y), "row {y}: neither black nor the desktop in place: {p:06x}");
+    }
+    // No ghost of the old picture at the bottom edge either.
+    let p = lab.pixel(800, 980);
+    assert!(p == 0 || p == stripe(980), "bottom band: {p:06x}");
+
+    // A window that has drawn keeps its picture through the same change: no flash, no blanking.
+    let app = bare_window(2000, 300);
+    lab.map_managed(app);
+    let red = c.generate_id().unwrap();
+    c.create_gc(red, app, &CreateGCAux::new().foreground(0xd0_20_20)).unwrap();
+    c.poly_fill_rectangle(app, red, &[Rectangle { x: 0, y: 0, width: 1600, height: 1000 }]).unwrap();
+    lab.settle();
+    motif(app, 0);
+    assert_eq!(lab.inner(app), (2000, 300, 1600, 1000));
+    assert_eq!(lab.pixel(2800, 800), 0xd0_20_20, "the drawn picture moved along");
+    motif(app, 1);
+    assert_eq!(lab.pixel(2800, 800), 0xd0_20_20, "and back");
 }
 
 #[test]
@@ -855,6 +1030,74 @@ fn unplaced_windows_are_centred_cascaded_and_fitted() {
     assert_eq!((d.0 + d.2 / 2, d.1 + d.3 / 2), (x + w / 2, y + h / 2), "dialog centred on its parent");
 }
 
+#[test]
+fn same_program_windows_cascade_instead_of_stacking_on_one_spot() {
+    let mut lab = Lab::bare("same-spot");
+    lab.configure(serde_json::json!({ "window_memory": true }));
+    // The program was last closed at (400, 300): frame origin plus client size.
+    let saved = serde_json::json!({ "windows": { "cascade-probe": { "x": 400, "y": 300, "w": 900, "h": 600, "used": 1 } } });
+    fs::write(lab.dir.join("config/nfua/wm/window-memory.json"), saved.to_string()).unwrap();
+    lab.start_wm(&[]);
+    lab.dock();
+    let area = lab.workarea();
+    let (ax, ay, aw, ah) = (area[0] as i32, area[1] as i32, area[2] as i32, area[3] as i32);
+    let classed = |class: &str, x: i16, y: i16| {
+        let win = lab.raw_window(x, y, 900, 600);
+        let wm_class = format!("{class}\0{class}\0");
+        lab.conn
+            .change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, wm_class.as_bytes())
+            .unwrap();
+        lab.title(win, "Untitled");
+        win
+    };
+    let check = |what: &str, wins: &[Window], first: (i32, i32)| {
+        let spots: Vec<(i32, i32)> = wins.iter().map(|&w| lab.outer(w)).map(|(x, y, ..)| (x, y)).collect();
+        assert_eq!(spots[0], first, "{what}: the first window opens exactly where asked");
+        for (i, &w) in wins.iter().enumerate() {
+            let (x, y, w, h) = lab.outer(w);
+            assert!(x >= ax && y >= ay && x + w <= ax + aw && y + h <= ay + ah, "{what} #{i} inside the workarea");
+        }
+        for (i, a) in spots.iter().enumerate() {
+            for b in &spots[i + 1..] {
+                assert!((a.0 - b.0).abs() > 32 || (a.1 - b.1).abs() > 32, "{what}: {a:?} and {b:?} overlap: {spots:?}");
+            }
+        }
+        for pair in spots.windows(2) {
+            assert!(pair[1].0 > pair[0].0 && pair[1].1 > pair[0].1, "{what}: steps down-right: {spots:?}");
+        }
+    };
+
+    // Window memory: all five instances recall the same spot.
+    let remembered: Vec<Window> = (0..5).map(|_| classed("cascade-probe", 0, 0)).collect();
+    for &w in &remembered {
+        lab.map_managed(w);
+    }
+    check("remembered", &remembered, (400, 300));
+
+    // A program that places itself (USPosition) at its own saved spot, five at once.
+    let placed: Vec<Window> = (0..5)
+        .map(|_| {
+            let w = classed("self-placer", 1600, 900);
+            lab.user_position(w, 1600, 900);
+            w
+        })
+        .collect();
+    for &w in &placed {
+        lab.map(w);
+    }
+    until("all five to be managed", || placed.iter().all(|w| lab.client_list().contains(w)));
+    lab.settle();
+    check("self-placed", &placed, (1600, 900));
+
+    // A closed window frees its spot for the next one.
+    lab.conn.destroy_window(placed[0]).unwrap();
+    until("the first to go", || !lab.client_list().contains(&placed[0]));
+    let again = classed("self-placer", 1600, 900);
+    lab.user_position(again, 1600, 900);
+    lab.map_managed(again);
+    assert_eq!((lab.outer(again).0, lab.outer(again).1), (1600, 900), "the freed spot is reused");
+}
+
 // -------------------------------------------------------------------------------------------------
 // Closing and lifecycle
 // -------------------------------------------------------------------------------------------------
@@ -976,6 +1219,64 @@ fn layers_keep_desktop_at_the_bottom_and_docks_above() {
     assert_eq!(lab.active(), desk);
 }
 
+/// The polkit password prompt over a fullscreen window: on top of it and of the taskbar, with the
+/// keyboard, and nothing the fullscreen window does puts it back on top or takes the keyboard.
+#[test]
+fn password_prompt_covers_a_fullscreen_window_and_keeps_the_keyboard() {
+    let lab = Lab::new("secure-prompt");
+    let dock = lab.dock();
+    let viewer = lab.normal(400, 300, 1190, 749);
+    lab.change_state(viewer, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.input_focus(), viewer);
+    assert_eq!(lab.real_stack(&[dock, viewer]), [dock, viewer]);
+
+    let prompt = |class: &[u8]| {
+        let w = lab.typed(lab.a._NET_WM_WINDOW_TYPE_DIALOG, 1620, 930, 600, 300);
+        lab.conn.change_property8(PropMode::REPLACE, w, AtomEnum::WM_CLASS, AtomEnum::STRING, class).unwrap();
+        lab.conn
+            .change_property32(PropMode::REPLACE, w, lab.a._NET_WM_STATE, AtomEnum::ATOM, &[lab.a._NET_WM_STATE_ABOVE])
+            .unwrap();
+        lab.title(w, "Authentication Required");
+        lab.map_managed(w);
+        w
+    };
+    // Any other program's "above" dialog waits behind the fullscreen window, as before.
+    let other = prompt(b"other-app\0Other-app\0");
+    assert_eq!(lab.input_focus(), viewer);
+    assert_eq!(lab.real_stack(&[dock, viewer, other]).last(), Some(&viewer));
+    lab.conn.destroy_window(other).unwrap();
+    lab.settle();
+
+    let auth = prompt(b"nfua-polkit-agent\0nfua-polkit-agent\0");
+    let all = [dock, viewer, auth];
+    assert_eq!(lab.real_stack(&all).last(), Some(&auth), "the prompt is on top");
+    assert_eq!(lab.input_focus(), auth, "and has the keyboard");
+    assert_eq!(lab.active(), auth);
+
+    // The fullscreen window grabs the keyboard by itself: it goes back to the prompt.
+    lab.conn.set_input_focus(InputFocus::POINTER_ROOT, viewer, CURRENT_TIME).unwrap();
+    lab.settle();
+    assert_eq!(lab.input_focus(), auth);
+    // It asks to be activated: only attention.
+    lab.message(viewer, lab.a._NET_ACTIVE_WINDOW, [1, 0, 0, 0, 0]);
+    assert_eq!(lab.input_focus(), auth);
+    assert_eq!(lab.real_stack(&all).last(), Some(&auth));
+    // The user switches to it on purpose: it gets the keyboard and the fullscreen layer back, the
+    // prompt stays visible on top.
+    lab.message(viewer, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), viewer);
+    assert_eq!(lab.real_stack(&all), [dock, viewer, auth]);
+    lab.message(auth, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.input_focus(), auth);
+
+    // Answered: the keyboard and the top of the stack go back to the fullscreen window.
+    lab.conn.destroy_window(auth).unwrap();
+    lab.settle();
+    assert_eq!(lab.input_focus(), viewer);
+    assert_eq!(lab.real_stack(&[dock, viewer]), [dock, viewer]);
+    assert!(lab.states(viewer).contains(&lab.a._NET_WM_STATE_FULLSCREEN));
+}
+
 #[test]
 fn fullscreen_gives_way_to_the_shell_and_to_activated_windows() {
     let lab = Lab::new("fullgame");
@@ -1075,6 +1376,145 @@ fn dialogs_stay_above_their_parent() {
     lab.message(dialog, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
     lab.conn.destroy_window(dialog).unwrap();
     until("focus on the parent", || lab.active() == parent);
+}
+
+/// Dialog transient for `parent` (`_NET_WM_WINDOW_TYPE_DIALOG`), mapped without a user time, or
+/// with the given one (`Some(0)`: "do not focus me on map").
+fn transient_dialog(lab: &Lab, parent: Window, user_time: Option<u32>) -> Window {
+    let dialog = lab.typed(lab.a._NET_WM_WINDOW_TYPE_DIALOG, 0, 0, 600, 400);
+    lab.conn
+        .change_property32(PropMode::REPLACE, dialog, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[parent])
+        .unwrap();
+    if let Some(t) = user_time {
+        lab.conn
+            .change_property32(PropMode::REPLACE, dialog, lab.a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[t])
+            .unwrap();
+    }
+    lab.title(dialog, "Open file");
+    lab.map_managed(dialog);
+    dialog
+}
+
+fn file_dialog(lab: &Lab, parent: Window) -> Window {
+    transient_dialog(lab, parent, None)
+}
+
+#[test]
+fn file_dialog_maps_above_its_maximized_parent_and_takes_the_focus() {
+    let lab = Lab::new("file-dialog");
+    let other = lab.normal(600, 400, 800, 600);
+    let browser = lab.normal(400, 300, 1200, 800);
+    lab.change_state(browser, 1, lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.message(browser, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), browser);
+
+    // A transient that says "do not focus me on map" (user time 0: ShowInactive,
+    // focus_on_map = FALSE) stays above its parent without the keyboard.
+    let quiet = transient_dialog(&lab, browser, Some(0));
+    assert!(lab.viewable(quiet));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(lab.active(), browser, "an explicit zero user time vetoes the focus");
+    lab.conn.destroy_window(quiet).unwrap();
+    lab.conn.flush().unwrap();
+    until("the quiet dialog is gone", || !lab.client_list().contains(&quiet));
+    // The active window's dialog takes the focus even without a user time (file choosers).
+    let dialog = file_dialog(&lab, browser);
+    assert!(lab.viewable(dialog));
+    assert_eq!(lab.real_stack(&[other, browser, dialog]), [other, browser, dialog]);
+    until("focus on the dialog", || lab.active() == dialog);
+    // Clicking the browser keeps its dialog on top.
+    lab.click(200, 1000);
+    assert_eq!(lab.real_stack(&[other, browser, dialog]), [other, browser, dialog]);
+}
+
+#[test]
+fn dialog_with_a_gone_unmanaged_or_minimized_parent_still_shows() {
+    let lab = Lab::new("orphan-dialog");
+    let browser = lab.normal(400, 300, 1200, 800);
+    lab.message(browser, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+
+    // WM_TRANSIENT_FOR names a window that no longer exists.
+    let gone = lab.raw_window(0, 0, 10, 10);
+    lab.conn.destroy_window(gone).unwrap();
+    let orphan = file_dialog(&lab, gone);
+    assert!(lab.viewable(orphan));
+    assert_eq!(lab.prop32(orphan, lab.a._NET_WM_DESKTOP), [0], "on the current desktop");
+    assert_eq!(lab.real_stack(&[browser, orphan]), [browser, orphan]);
+    lab.conn.destroy_window(orphan).unwrap();
+    lab.settle();
+
+    // ... or one that was never mapped (an unmanaged group leader).
+    let leader = lab.raw_window(0, 0, 10, 10);
+    let led = file_dialog(&lab, leader);
+    assert!(lab.viewable(led));
+    assert_eq!(lab.real_stack(&[browser, led]), [browser, led]);
+    lab.conn.destroy_window(led).unwrap();
+    lab.settle();
+
+    // A minimized parent comes back with its new dialog right above it.
+    lab.message(browser, lab.a.WM_CHANGE_STATE, [3, 0, 0, 0, 0]);
+    assert!(!lab.viewable(browser));
+    let dialog = file_dialog(&lab, browser);
+    assert!(lab.viewable(dialog) && lab.viewable(browser));
+    assert!(!lab.states(browser).contains(&lab.a._NET_WM_STATE_HIDDEN));
+    assert_eq!(lab.real_stack(&[browser, dialog]), [browser, dialog]);
+}
+
+#[test]
+fn alt_drag_moves_a_windowed_borderless_game() {
+    const ALT_L: u32 = 0xffe9;
+    let lab = Lab::new("alt-drag");
+    let other = lab.normal(2600, 200, 800, 600);
+    // Windowed borderless game: motif decorations = 0, USPosition, smaller than the monitor.
+    let game = lab.raw_window(400, 300, 1600, 900);
+    lab.user_position(game, 400, 300);
+    let m = lab.a._MOTIF_WM_HINTS;
+    lab.conn.change_property32(PropMode::REPLACE, game, m, m, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(game);
+    assert_eq!(lab.extents(game), [0, 0, 0, 0]);
+    assert_eq!(lab.outer(game), (400, 300, 1600, 900));
+    assert!(!lab.states(game).contains(&lab.a._NET_WM_STATE_FULLSCREEN));
+    lab.message(other, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+
+    // A plain drag inside the game is the game's own business.
+    lab.drag((1200, 700), (1300, 800));
+    assert_eq!(lab.outer(game), (400, 300, 1600, 900));
+
+    // Alt + left drag moves it, raises it and gives it the focus.
+    lab.key(ALT_L, true);
+    lab.drag((1200, 700), (1600, 900));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(game), (800, 500, 1600, 900));
+    assert_eq!(lab.active(), game);
+    // Never locked into the fullscreen layer: a normal window activated later covers it.
+    lab.message(other, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.real_stack(&[game, other]), [game, other]);
+
+    // A fullscreen game keeps Alt + click for itself.
+    lab.change_state(game, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(game), (0, 0, 3840, 2160));
+    lab.events();
+    lab.key(ALT_L, true);
+    lab.drag((1200, 700), (1600, 900));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(game), (0, 0, 3840, 2160));
+    let got_press = lab.events().iter().any(|e| matches!(e, Event::ButtonPress(b) if b.event == game));
+    assert!(got_press, "the replayed Alt + click reaches the game");
+}
+
+#[test]
+fn alt_drag_can_be_switched_off() {
+    const ALT_L: u32 = 0xffe9;
+    let lab = Lab::with("alt-drag-off", serde_json::json!({"alt_drag": false}));
+    let win = lab.normal(400, 300, 800, 600);
+    let before = lab.outer(win);
+    lab.key(ALT_L, true);
+    lab.drag((800, 600), (1000, 700));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(win), before);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1306,6 +1746,85 @@ fn dragging_moves_and_resizes() {
 }
 
 #[test]
+fn frameless_windows_resize_from_the_outer_ring() {
+    let lab = Lab::new("csdring");
+    let a = &lab.a;
+    // A client-side decorated window: `_MOTIF_WM_HINTS` decorations = 0, no WM border at all.
+    let csd = lab.raw_window(500, 400, 640, 480);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    assert_eq!(lab.extents(csd), [0, 0, 0, 0]);
+    assert_eq!(lab.outer(csd), (500, 400, 640, 480));
+    // The ring is 12 px wide outside the window at 200 %: grab its right edge, then the bottom-right
+    // corner, then the left edge.
+    lab.drag((1146, 640), (1246, 640));
+    assert_eq!(lab.outer(csd), (500, 400, 740, 480));
+    lab.drag((1246, 886), (1306, 926));
+    assert_eq!(lab.outer(csd), (500, 400, 800, 520));
+    lab.drag((494, 600), (444, 600));
+    assert_eq!(lab.outer(csd), (450, 400, 850, 520));
+    assert_eq!(lab.inner(csd), (450, 400, 850, 520), "the client fills its frame");
+
+    // Maximized: no ring, so a press just outside the old edge does nothing to the window.
+    lab.change_state(csd, 1, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    assert_eq!(lab.outer(csd), (0, 0, 3840, 2160));
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    assert_eq!(lab.outer(csd), (450, 400, 850, 520), "restored");
+    lab.drag((1306, 600), (1406, 600));
+    assert_eq!(lab.outer(csd), (450, 400, 950, 520), "the ring is back after the restore");
+}
+
+#[test]
+fn client_side_maximize_glides_with_window_physics() {
+    let lab = Lab::with("csdglide", serde_json::json!({"window_physics": "springs"}));
+    let a = &lab.a;
+    // A taskbar: maximized stays short of the monitor, so it is no borderless-fullscreen game
+    // (those are always placed at once and drawn directly).
+    lab.dock();
+    let w = lab.workarea();
+    let full = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+    assert_ne!(full, (0, 0, 3840, 2160));
+    let csd = lab.raw_window(500, 400, 640, 480);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    until("the open pop-in to finish", || lab.outer(csd) == (500, 400, 640, 480));
+    sleep(Duration::from_millis(300));
+    // The client's own Maximize button sends `_NET_WM_STATE`: the frame must pass through
+    // in-between rectangles on its way, not jump.
+    let seen = |lab: &Lab, to: (i32, i32, i32, i32)| {
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            let o = lab.outer(csd);
+            if seen.last() != Some(&o) {
+                seen.push(o);
+            }
+            if o == to {
+                break;
+            }
+            sleep(Duration::from_millis(4));
+        }
+        seen
+    };
+    lab.change_state(csd, 1, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    let path = seen(&lab, full);
+    assert_eq!(path.last(), Some(&full), "maximized: {path:?}");
+    assert!(path.iter().any(|&o| o != full && o != (500, 400, 640, 480)), "glided: {path:?}");
+    assert!(lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    let back = (500, 400, 640, 480);
+    let path = seen(&lab, back);
+    assert_eq!(path.last(), Some(&back), "restored: {path:?}");
+    assert!(path.iter().any(|&o| o != full && o != back), "glided back: {path:?}");
+
+    // Fullscreen stays instant.
+    lab.change_state(csd, 1, a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(csd), (0, 0, 3840, 2160));
+}
+
+#[test]
 fn moved_windows_stick_gently_to_the_left_and_right_screen_edge() {
     let lab = Lab::new("magnet");
     lab.dock();
@@ -1442,8 +1961,16 @@ fn settings_and_theme_apply_live() {
     fs::write(&theme, r#"{"apps":"light","shell":"dark"}"#).unwrap();
     until("the light title bar", || lab.pixel(900, 304) == 0xffffff);
     fs::write(&theme, r##"{"apps":"dark","ui_style":"modern","accent":"#38bdf8"}"##).unwrap();
+    // Modern: the deep title bar and a strong neutral border; the accent only with accent surfaces.
+    until("the deep modern title bar", || lab.pixel(900, 304) == 0x0d1420);
+    assert_eq!(lab.pixel(400, 300), 0x4a5772, "no accent on the border by default");
+    lab.frames_config(serde_json::json!({"accent_border": true}));
     until("the neon border", || lab.pixel(400, 300) == 0x38bdf8);
-    assert_eq!(lab.pixel(900, 304), 0x0c0e13);
+    assert_ne!(lab.pixel(900, 304), 0x0d1420, "a faint accent tint on the active title bar");
+    // Classic again: pixel for pixel what it always was.
+    fs::write(&theme, r#"{"apps":"dark","shell":"dark"}"#).unwrap();
+    until("the classic title bar", || lab.pixel(900, 304) == 0x000000);
+    assert_eq!(lab.pixel(400, 300), 0x4c4e51);
 }
 
 #[test]
@@ -1456,7 +1983,7 @@ fn command_line_contract() {
     assert_eq!(text(&["--version"]), (Some(0), "nfua-wm 0.1.0\n".to_string()));
     let keys = text(&["--keys"]).1;
     for k in ["focus_mode", "titlebar_height", "selective_composite_classes", "selective_composite_auto",
-        "selective_composite_backend", "workspaces", "edge_snap", "edge_magnet_px", "window_memory", "key_bindings", "raw_input_hooks"] {
+        "selective_composite_backend", "workspaces", "edge_snap", "edge_magnet_px", "window_memory", "alt_drag", "key_bindings", "raw_input_hooks"] {
         assert!(keys.contains(k));
     }
     assert_eq!(lab.status()["running"], false);
@@ -1468,4 +1995,729 @@ fn command_line_contract() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("private display"));
     let owner = lab.conn.get_selection_owner(lab.a.WM_S0).unwrap().reply().unwrap().owner;
     assert_eq!(owner, x11rb::NONE);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Frame look: rounded corners, buttons on the left, live reload
+// -------------------------------------------------------------------------------------------------
+
+impl Lab {
+    /// The frames settings Welcome, Personalization and Settings write.
+    fn frames_config(&self, v: Value) {
+        fs::create_dir_all(self.dir.join("config/nfua/frames")).unwrap();
+        let tmp = self.dir.join("config/nfua/frames/config.json.tmp");
+        fs::write(&tmp, v.to_string()).unwrap();
+        fs::rename(&tmp, self.dir.join("config/nfua/frames/config.json")).unwrap();
+    }
+
+    /// Bounding shape of a window as rectangles (one covering rectangle when it has none).
+    fn bounding(&self, win: Window) -> Vec<(i32, i32, i32, i32)> {
+        use x11rb::protocol::shape::{self, SK};
+        let r = shape::get_rectangles(&self.conn, win, SK::BOUNDING).unwrap().reply().unwrap();
+        r.rectangles.iter().map(|q| (q.x.into(), q.y.into(), q.width.into(), q.height.into())).collect()
+    }
+
+    fn rounded(&self, win: Window) -> Option<i64> {
+        let st = self.status();
+        let c = st["clients"].as_array().unwrap().iter().find(|c| c["window"] == win).cloned().unwrap();
+        c["rounded"].as_i64()
+    }
+}
+
+#[test]
+fn frames_config_rounds_corners_moves_buttons_left_and_reloads_live() {
+    let mut lab = Lab::bare("look");
+    lab.frames_config(serde_json::json!({"button_side": "left", "corner_radius": 8}));
+    lab.start_wm(&[]);
+    let st = lab.status();
+    assert_eq!(st["frame_look"]["corner_radius"], 8);
+    assert_eq!(st["frame_look"]["corner_radius_px"], 16, "8 logical px at 200 %");
+    assert_eq!(st["frame_look"]["button_side"], "left");
+
+    let win = lab.normal(400, 300, 800, 600);
+    lab.settle();
+    let frame = lab.parent(win);
+    let (_, _, fw, fh) = lab.outer(win);
+    assert_eq!(lab.rounded(win), Some(16));
+    let shape = lab.bounding(frame);
+    assert!(shape.len() > 3, "scanline strips, not one rectangle: {shape:?}");
+    let covers = |x: i32, y: i32| shape.iter().any(|&(sx, sy, sw, sh)| x >= sx && x < sx + sw && y >= sy && y < sy + sh);
+    for (x, y) in [(0, 0), (fw - 1, 0), (0, fh - 1), (fw - 1, fh - 1)] {
+        assert!(!covers(x, y), "corner {x},{y} is cut");
+    }
+    assert!(covers(fw / 2, 0) && covers(0, fh / 2) && covers(fw / 2, fh / 2));
+    // Four border-coloured corner pieces sit above the client.
+    let kids = lab.conn.query_tree(frame).unwrap().reply().unwrap().children;
+    assert!(kids.len() >= 6, "title, client and four corner pieces: {kids:?}");
+    assert_eq!(kids.iter().filter(|&&k| lab.viewable(k)).count(), kids.len());
+
+    // On screen: behind the cut corner the root shows, on the curve the border colour (dark theme,
+    // active), inside it the title bar.
+    let (ox, oy, _, _) = lab.outer(win);
+    let backdrop = lab.pixel(5, 5);
+    assert_eq!(lab.pixel(ox, oy), backdrop, "nothing of the frame in the cut corner");
+    assert_eq!(lab.pixel(ox + fw - 1, oy + fh - 1), backdrop);
+    // Squircle corners (n = 4, r = 16, border 2): along the diagonal the border band lies between
+    // ~2.6 and ~4.2 px in from the corner, so pixel 3 sits on it; pixel 6 is already the inside.
+    assert_eq!(lab.pixel(ox + 3, oy + 3), 0x4c4e51, "the border follows the top curve");
+    assert_eq!(lab.pixel(ox + 3, oy + fh - 4), 0x4c4e51, "and the bottom one");
+    assert_eq!(lab.pixel(ox + fw - 4, oy + fh - 4), 0x4c4e51);
+    assert_ne!(lab.pixel(ox + 6, oy + 6), 0x4c4e51, "the squircle keeps the inner corner for the title bar");
+    assert_eq!(lab.pixel(ox + 400, oy + 1), 0x4c4e51, "straight top border");
+
+    // Buttons on the left: a click on the second one minimizes.
+    lab.click(ox + 2 + 92 + 30, oy + 30);
+    until("minimize from the left buttons", || !lab.viewable(win));
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_HIDDEN, 0);
+    lab.message(win, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("shown again", || lab.viewable(win));
+
+    // Maximized: square again, restored: round again.
+    let (h, v) = (lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.change_state(win, 1, h, v);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    assert_eq!(lab.bounding(frame), [(0, 0, 3840, 2160)], "maximized frames are plain rectangles");
+    lab.change_state(win, 0, h, v);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(16));
+    // Fullscreen: square.
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(16));
+
+    // Any write to frames/config.json shows at once, without --reload.
+    lab.frames_config(serde_json::json!({"button_side": "right", "corner_radius": 0}));
+    until("the square, right-button look", || {
+        let st = lab.status();
+        st["frame_look"]["corner_radius"] == 0 && st["frame_look"]["button_side"] == "right"
+    });
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    let (_, _, fw, fh) = lab.outer(win);
+    assert_eq!(lab.bounding(frame), [(0, 0, fw, fh)], "the shape is reset to the plain rectangle");
+
+    // `--reload` reaches the running WM through the root window.
+    lab.frames_config(serde_json::json!({"corner_radius": 12}));
+    let out = lab.cli(&["--reload"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    until("the reloaded radius", || lab.status()["frame_look"]["corner_radius"] == 12);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(24));
+    assert!(!lab.cli(&["--reload", "x"]).status.success());
+}
+
+#[test]
+fn vertical_stretch_on_top_and_bottom_edge_resize() {
+    let lab = Lab::new("vstretch");
+    let a = &lab.a;
+    lab.dock();
+    let wa = lab.workarea();
+    let (wy, wh) = (wa[1] as i32, wa[3] as i32);
+    assert!(wh < 2160, "dock reserves bottom strut: {wa:?}");
+
+    // 1. Frameless CSD window (e.g., web browser): drag top outer grip ring to the top screen border.
+    let csd = lab.raw_window(500, 400, 1000, 600);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    assert_eq!(lab.outer(csd), (500, 400, 1000, 600));
+
+    // Top outer ring sits at y = 394 (6 px above the window), x = 1000 (center of top edge).
+    lab.drag((1000, 394), (1000, 0));
+    assert_eq!(lab.outer(csd), (500, wy, 1000, wh), "top edge resize to top border stretches full vertical workarea");
+    let st = lab.states(csd);
+    assert!(st.contains(&a._NET_WM_STATE_MAXIMIZED_VERT), "MAXIMIZED_VERT set");
+    assert!(!st.contains(&a._NET_WM_STATE_MAXIMIZED_HORZ), "MAXIMIZED_HORZ not set");
+
+    // Moving the stretched window away restores its original pre-stretch height.
+    lab.pointer(1000, 30);
+    lab.button(1, true);
+    lab.conn.ungrab_pointer(CURRENT_TIME).unwrap();
+    lab.message(csd, a._NET_WM_MOVERESIZE, [1000, 30, 8, 1, 1]);
+    lab.pointer(1100, 300);
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.outer(csd).2, 1000, "width preserved on move restore");
+    assert_eq!(lab.outer(csd).3, 600, "original height restored when dragged away");
+    assert!(!lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+
+    // 2. Client-initiated `_NET_WM_MOVERESIZE` SIZE_TOP (dir = 1, how CSD apps resize).
+    let (cx, cy, cw, ch) = lab.outer(csd);
+    lab.pointer(cx + cw / 2, cy);
+    lab.button(1, true);
+    lab.conn.ungrab_pointer(CURRENT_TIME).unwrap();
+    lab.message(csd, a._NET_WM_MOVERESIZE, [(cx + cw / 2) as u32, cy as u32, 1, 1, 1]);
+    for i in 1..=6 {
+        lab.pointer(cx + cw / 2, cy - cy * i / 6);
+    }
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.outer(csd), (cx, wy, cw, wh), "CSD _NET_WM_MOVERESIZE top edge stretches vertically");
+
+    // Clear max_v back to floating before testing bottom stretch & corner rejection.
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_VERT, 0);
+    assert_eq!(lab.outer(csd), (cx, cy, cw, ch));
+
+    // 3. Bottom edge resize down to the taskbar stretches full vertical workarea too.
+    lab.drag((cx + cw / 2, cy + ch + 6), (cx + cw / 2, wy + wh));
+    assert_eq!(lab.outer(csd), (cx, wy, cw, wh), "bottom edge resize to workarea bottom stretches vertically");
+
+    // 4. Corner resize (top-left) to top border must NOT trigger vertical stretch.
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_VERT, 0);
+    let (cx, cy, _cw, _ch) = lab.outer(csd);
+    lab.drag((cx - 4, cy - 4), (cx - 100, 0));
+    let after = lab.outer(csd);
+    assert_ne!(after.3, wh, "corner resize must not auto-stretch to full height: {after:?}");
+    assert!(!lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+
+    // 5. Decorated window dragged from top border to top screen edge also stretches vertically.
+    let dec = lab.normal(1800, 400, 800, 500);
+    let (dx, dy, dw, _dh) = lab.outer(dec);
+    lab.drag((dx + dw / 2, dy), (dx + dw / 2, 0));
+    assert_eq!(lab.outer(dec), (dx, wy, dw, wh), "decorated top-edge resize stretches vertically");
+}
+
+impl Lab {
+    fn title_point(&self, win: Window) -> (i32, i32) {
+        let (x, y, w, _) = self.outer(win);
+        (x + w / 2, y + 14)
+    }
+
+    fn csd(&self, x: i16, y: i16, w: u16, h: u16) -> Window {
+        let win = self.raw_window(x, y, w, h);
+        self.user_position(win, x.into(), y.into());
+        self.conn
+            .change_property32(PropMode::REPLACE, win, self.a._MOTIF_WM_HINTS, self.a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])
+            .unwrap();
+        self.map_managed(win);
+        win
+    }
+}
+
+#[test]
+fn snap_assist_ipc_and_glued_seam_resize_work_end_to_end() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::new("snap_glue");
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    let (wx, wy, ww, wh) = (0, 0, 3840, 2160);
+    let w1 = lab.normal(200, 200, 900, 600);
+    let w2 = lab.normal(1400, 300, 820, 540);
+    let orig_w1 = lab.outer(w1);
+    let orig_w2 = lab.outer(w2);
+
+    // 1. Drag w1 to the left screen edge -> snaps Left and notifies Snap Assist for Right half.
+    let t = lab.title_point(w1);
+    lab.drag(t, (0, 600));
+    assert_eq!(lab.outer(w1), (wx, wy, ww / 2, wh), "w1 snapped to left half");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        msg,
+        format!("snap_rect {w1} {} {wy} {} {wh} 5000 0 10000 10000 1 1\n", ww / 2, ww / 2),
+        "Snap Assist must receive exact free right-half tile"
+    );
+
+    // 2. Untrusted X11 ClientMessage _NFUA_WM_SNAP_RECT MUST be ignored;
+    //    authenticated LineServer IPC SNAP_RECT places w2 into the right half!
+    let pre_w2 = lab.outer(w2);
+    lab.message(w2, lab.a._NFUA_WM_SNAP_RECT, [5000, 0, 10000, 10000, (1 << 8) | 1]);
+    lab.settle();
+    assert_eq!(lab.outer(w2), pre_w2, "untrusted X11 _NFUA_WM_SNAP_RECT must be ignored");
+
+    let packed = (1u32 << 8) | 1;
+    assert_eq!(
+        lab.ask(&format!("SNAP_RECT {w2} 5000 0 10000 10000 {packed}")),
+        nfua_common_rs::ipc::AskResult::Reply("OK".into())
+    );
+    lab.settle();
+    assert_eq!(lab.outer(w2), (ww / 2, wy, ww / 2, wh), "w2 glued to right half");
+
+    // 3. Glued seam resize: drag w1's right border +240px right -> BOTH w1 and w2 resize in lockstep!
+    let seam_x = lab.outer(w1).0 + lab.outer(w1).2 - 2;
+    lab.drag((seam_x, 900), (seam_x + 240, 900));
+    let o1 = lab.outer(w1);
+    let o2 = lab.outer(w2);
+    assert_eq!(o1.0 + o1.2, o2.0, "zero gap along glued seam after drag");
+    assert!((o1.2 - (ww / 2 + 240)).abs() <= 4, "w1 grew along seam: {o1:?}");
+    assert!((o2.2 - (ww / 2 - 240)).abs() <= 4, "w2 shrank in lockstep: {o2:?}");
+
+    // 4. Dragging w1 away restores its original pre-snap width (preserved across seam resize!).
+    let t1 = lab.title_point(w1);
+    lab.drag(t1, (1600, 900));
+    assert_eq!(lab.outer(w1).2, orig_w1.2, "w1 restores original width");
+    let t2 = lab.title_point(w2);
+    lab.drag(t2, (1600, 1000));
+    assert_eq!(lab.outer(w2).2, orig_w2.2, "w2 restores original width");
+}
+
+#[test]
+fn top_snap_bar_drops_into_67_33_layout_and_notifies_snap_assist() {
+    use nfua_wm_rs::geom::Rect;
+    use nfua_wm_rs::organize::{top_bar_geometry, LayoutId};
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::with("top_bar", serde_json::json!({"snap_bar": true}));
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    let w1 = lab.normal(300, 400, 900, 600);
+    let _w2 = lab.normal(1400, 400, 800, 500);
+
+    // Target the 67/33 layout card's slot 0 inside the Top Snap Bar at the Xvfb's detected scale.
+    let scale = nfua_common_rs::shm_surface::detect_scale_strict(Some(&lab.conn), 0).max(1.0);
+    let mon = Rect::new(0, 0, 3840, 2160);
+    let bar = top_bar_geometry(mon, scale);
+    let slot0 = bar
+        .slots
+        .iter()
+        .find(|s| s.layout == LayoutId::Focus67 && s.slot == 0)
+        .expect("Focus67 slot 0");
+    let drop_x = bar.bounds.x + slot0.rect.x + slot0.rect.w / 2;
+    let drop_y = bar.bounds.y + slot0.rect.y + slot0.rect.h / 2;
+
+    // Drag w1 to top-center trigger strip first, then down onto Focus67 slot 0 and release.
+    let start = lab.title_point(w1);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    for i in 1..=6 {
+        let px = start.0 + (1920 - start.0) * i / 6;
+        let py = start.1 + (4 - start.1) * i / 6;
+        lab.pointer(px, py);
+    }
+    lab.settle();
+    lab.pointer(drop_x, drop_y);
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+
+    let o1 = lab.outer(w1);
+    let want_w = (3840 * 6667) / 10000;
+    assert_eq!(o1, (0, 0, want_w, 2160), "w1 snapped to 67% focus left slot");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(
+        msg.contains("6667 0 10000 10000 2 1"),
+        "Snap Assist must offer the 33% right complement of Focus67: got {msg:?}"
+    );
+}
+
+#[test]
+fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::with("flyout_kbd", serde_json::json!({"key_bindings": true}));
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    // Frameless CSD window (like a modern browser or editor) + second window for Snap Assist.
+    let csd = lab.csd(500, 300, 1000, 600);
+    let _other = lab.normal(1700, 300, 800, 500);
+    lab.message(csd, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    lab.settle();
+
+    // Press Super+Z -> press '3' (ThreeCol card, slot 0) -> press Return!
+    const XK_SUPER_L: u32 = 0xffeb;
+    const XK_Z: u32 = 0x7a;
+    const XK_3: u32 = 0x33;
+    const XK_RETURN: u32 = 0xff0d;
+    lab.key(XK_SUPER_L, true);
+    lab.key(XK_Z, true);
+    lab.key(XK_Z, false);
+    lab.key(XK_SUPER_L, false);
+    lab.settle();
+    lab.key(XK_3, true);
+    lab.key(XK_3, false);
+    lab.settle();
+    lab.key(XK_RETURN, true);
+    lab.key(XK_RETURN, false);
+    lab.settle();
+
+    let want_w = (3840 * 3333) / 10000;
+    assert_eq!(lab.outer(csd), (0, 0, want_w, 2160), "CSD window snapped to ThreeCol slot 0 via Super+Z");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(
+        msg.contains("3333 0 6667 10000 4 1"),
+        "Snap Assist must offer column 2 of ThreeCol: got {msg:?}"
+    );
+}
+
+#[test]
+fn shift_drag_power_zones_drops_into_middle_column_and_spans_with_ctrl() {
+    let lab = Lab::with("shift_zones", serde_json::json!({"zone_preset": "three_col", "snap_gap_px": 0}));
+    let w1 = lab.normal(200, 300, 900, 600);
+    const XK_SHIFT_L: u32 = 0xffe1;
+    const XK_CONTROL_L: u32 = 0xffe3;
+
+    // 1. Shift+Drag over middle column (x = 1920) -> snaps to 3333..6667.
+    let start = lab.title_point(w1);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    lab.key(XK_SHIFT_L, true);
+    lab.pointer(1920, 900);
+    lab.settle();
+    lab.button(1, false);
+    lab.key(XK_SHIFT_L, false);
+    lab.settle();
+
+    let x0 = (3840 * 3333) / 10000;
+    let x1 = (3840 * 6667) / 10000;
+    assert_eq!(lab.outer(w1), (x0, 0, x1 - x0, 2160), "Shift+Drag snapped into middle column");
+
+    // 2. Shift+Ctrl+Drag from column 1 across column 2 -> spans 0..6667 (two thirds)!
+    let start2 = lab.title_point(w1);
+    lab.pointer(start2.0, start2.1);
+    lab.button(1, true);
+    lab.key(XK_SHIFT_L, true);
+    lab.pointer(400, 900);
+    lab.settle();
+    lab.key(XK_CONTROL_L, true);
+    lab.pointer(1920, 900);
+    lab.settle();
+    lab.button(1, false);
+    lab.key(XK_CONTROL_L, false);
+    lab.key(XK_SHIFT_L, false);
+    lab.settle();
+
+    assert_eq!(lab.outer(w1), (0, 0, x1, 2160), "Shift+Ctrl+Drag spanned columns 1+2");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Alpha shapes of small 32-bit popups
+// -------------------------------------------------------------------------------------------------
+
+/// Every rectangle of a shape kind (one covering rectangle when the window has none of its own).
+type ShapeRects = Vec<(i32, i32, i32, i32)>;
+
+impl Lab {
+    fn argb_visual(&self) -> Visualid {
+        let screen = &self.conn.setup().roots[0];
+        let depth = screen.allowed_depths.iter().find(|d| d.depth == 32).expect("a 32-bit depth");
+        depth.visuals.iter().find(|v| v.class == VisualClass::TRUE_COLOR).expect("an ARGB visual").visual_id
+    }
+
+    /// Unmapped override-redirect window with an ARGB visual (a menu or toast of a toolkit).
+    fn argb_popup(&self, x: i16, y: i16, w: u16, h: u16) -> Window {
+        let visual = self.argb_visual();
+        let cmap = self.conn.generate_id().unwrap();
+        self.conn.create_colormap(ColormapAlloc::NONE, cmap, self.root, visual).unwrap();
+        let win = self.conn.generate_id().unwrap();
+        let aux = CreateWindowAux::new()
+            .override_redirect(1)
+            .border_pixel(0)
+            .colormap(cmap)
+            .event_mask(EventMask::STRUCTURE_NOTIFY);
+        self.conn.create_window(32, win, self.root, x, y, w, h, 0, WindowClass::INPUT_OUTPUT, visual, &aux).unwrap();
+        x11rb::protocol::shape::select_input(&self.conn, win, true).unwrap();
+        win
+    }
+
+    /// Paint premultiplied ARGB with the given alpha per pixel (grey colour).
+    fn paint_alpha(&self, win: Window, w: u16, h: u16, alpha: impl Fn(i32, i32) -> u8) {
+        let mut data = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for y in 0..i32::from(h) {
+            for x in 0..i32::from(w) {
+                let a = alpha(x, y);
+                data.extend_from_slice(&[a / 2, a / 2, a / 2, a]);
+            }
+        }
+        let gc = self.conn.generate_id().unwrap();
+        self.conn.create_gc(gc, win, &CreateGCAux::new()).unwrap();
+        self.conn.put_image(ImageFormat::Z_PIXMAP, win, gc, w, h, 0, 0, 0, 32, &data).unwrap();
+        self.conn.free_gc(gc).unwrap();
+        self.conn.flush().unwrap();
+    }
+
+    fn shape_rects(&self, win: Window, kind: x11rb::protocol::shape::SK) -> ShapeRects {
+        let r = x11rb::protocol::shape::get_rectangles(&self.conn, win, kind).unwrap().reply().unwrap();
+        r.rectangles.iter().map(|r| (r.x.into(), r.y.into(), r.width.into(), r.height.into())).collect()
+    }
+
+    fn bounding_shaped(&self, win: Window) -> bool {
+        x11rb::protocol::shape::query_extents(&self.conn, win).unwrap().reply().unwrap().bounding_shaped
+    }
+
+    /// `(watched, shaped, deferred)` windows of the alpha shaper.
+    fn alpha(&self) -> (u64, u64, u64) {
+        let s = self.status();
+        let n = |k: &str| s["alpha_shapes"][k].as_u64().unwrap();
+        (n("watched"), n("shaped"), n("deferred"))
+    }
+
+    /// Peak resident memory of the first window manager (KiB).
+    fn wm_peak_kib(&self) -> u64 {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.wms[0].id())).unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+}
+
+/// Any ShapeNotify seen so far that made a kind of `win` empty.
+fn empty_shapes(lab: &Lab, win: Window) -> Vec<String> {
+    lab.events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ShapeNotify(n) if n.affected_window == win && n.shaped && (n.extents_width == 0 || n.extents_height == 0) => {
+                Some(format!("{:?}", n.shape_kind))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 200 x 100 popup body: opaque inside a 20 / 10 px fully transparent margin, `a` its alpha.
+fn popup_body(a: u8) -> impl Fn(i32, i32) -> u8 {
+    move |x, y| if (20..180).contains(&x) && (10..90).contains(&y) { a } else { 0 }
+}
+
+#[test]
+fn a_fading_in_argb_popup_is_shaped_from_its_alpha_and_never_emptied() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-fade");
+    let win = lab.argb_popup(300, 200, 200, 100);
+    lab.map(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    // Fade-in frames below half alpha (and the unpainted window): no shape, never an empty one.
+    for a in [0u8, 40, 90, 127] {
+        lab.paint_alpha(win, 200, 100, popup_body(a));
+        lab.settle();
+        sleep(Duration::from_millis(20));
+        lab.settle();
+        assert!(!lab.bounding_shaped(win), "alpha {a}: no shape yet");
+    }
+    assert_eq!(lab.alpha(), (1, 0, 0));
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    let body = vec![(20, 10, 160, 80)];
+    until("the shape of the opaque body", || lab.shape_rects(win, SK::BOUNDING) == body);
+    assert_eq!(lab.shape_rects(win, SK::INPUT), body, "clicks go through the transparent margin");
+    assert_eq!(lab.alpha(), (1, 1, 0));
+    // A soft shadow under half alpha stays a hole; the window keeps its outline.
+    lab.paint_alpha(win, 200, 100, |x, y| if popup_body(255)(x, y) == 255 { 255 } else { 60 });
+    lab.settle();
+    sleep(Duration::from_millis(20));
+    lab.settle();
+    assert_eq!(lab.shape_rects(win, SK::BOUNDING), body);
+    // Fading out to nothing takes the shape off instead of emptying it.
+    lab.paint_alpha(win, 200, 100, popup_body(20));
+    lab.settle();
+    sleep(Duration::from_millis(20));
+    lab.settle();
+    assert!(!lab.bounding_shaped(win), "unshaped, not empty");
+    assert_eq!(empty_shapes(&lab, win), Vec::<String>::new(), "an empty shape was never set");
+    assert!(lab.status()["running"] == true);
+}
+
+#[test]
+fn an_argb_popup_with_its_own_input_shape_keeps_it() {
+    use x11rb::protocol::shape::{self, SK, SO};
+    let lab = Lab::new("alpha-input");
+    let win = lab.argb_popup(300, 200, 200, 100);
+    let own = Rectangle { x: 50, y: 20, width: 40, height: 30 };
+    shape::rectangles(&lab.conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[own]).unwrap();
+    lab.map(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the bounding shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+    assert_eq!(lab.shape_rects(win, SK::INPUT), [(50, 20, 40, 30)], "the client's own input shape");
+    // Unmapped: the WM takes off only what it set.
+    lab.conn.unmap_window(win).unwrap();
+    lab.conn.flush().unwrap();
+    until("the watch to end", || lab.alpha().0 == 0);
+    assert!(!lab.bounding_shaped(win));
+    assert_eq!(lab.shape_rects(win, SK::INPUT), [(50, 20, 40, 30)]);
+}
+
+#[test]
+fn an_argb_popup_grown_past_the_limits_is_let_go_without_a_big_allocation() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-grow");
+    let win = lab.argb_popup(300, 200, 200, 100);
+    lab.map(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+    let peak = lab.wm_peak_kib();
+    // A synthetic ConfigureNotify with the largest size changes nothing.
+    let fake = ConfigureNotifyEvent {
+        response_type: CONFIGURE_NOTIFY_EVENT,
+        sequence: 0,
+        event: lab.root,
+        window: win,
+        above_sibling: x11rb::NONE,
+        x: 300,
+        y: 200,
+        width: 65535,
+        height: 65535,
+        border_width: 0,
+        override_redirect: true,
+    };
+    lab.conn.send_event(false, lab.root, EventMask::SUBSTRUCTURE_NOTIFY, fake).unwrap();
+    lab.settle();
+    assert_eq!(lab.alpha(), (1, 1, 0), "only real size changes count");
+    // Really grown as far as the server lets a 32-bit window grow: its pixmap sides end at 32767,
+    // a 65535 side is refused outright (BadAlloc, the window keeps its size).
+    lab.conn.configure_window(win, &ConfigureWindowAux::new().width(65535).height(65535)).unwrap();
+    lab.settle();
+    assert_eq!(lab.alpha(), (1, 1, 0), "nothing happened");
+    // The widest it can be (a strip, so the server's pixmap stays at 8 MiB).
+    lab.conn.configure_window(win, &ConfigureWindowAux::new().width(32767).height(64)).unwrap();
+    lab.settle();
+    let g = lab.conn.get_geometry(win).unwrap().reply().unwrap();
+    assert_eq!((g.width, g.height), (32767, 64));
+    until("the watch to end", || lab.alpha() == (0, 0, 0));
+    assert!(!lab.bounding_shaped(win), "the WM's shape is taken off");
+    let grown = lab.wm_peak_kib().saturating_sub(peak);
+    assert!(grown < 16 * 1024, "the WM allocated {grown} KiB for it");
+    assert!(lab.status()["running"] == true);
+}
+
+#[test]
+fn a_reused_argb_popup_is_unshaped_on_unmap_and_shaped_anew_on_map() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-reuse");
+    let win = lab.argb_popup(300, 200, 200, 100);
+    lab.map(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the first shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+    lab.conn.unmap_window(win).unwrap();
+    lab.conn.flush().unwrap();
+    until("the watch to end", || lab.alpha() == (0, 0, 0));
+    assert!(!lab.bounding_shaped(win), "no stale mask on a hidden popup");
+    assert_eq!(lab.shape_rects(win, SK::INPUT), [(0, 0, 200, 100)]);
+    // The toolkit shows the same window again with other content.
+    lab.map(win);
+    until("the popup to be watched again", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, |x, y| if (5..195).contains(&x) && (40..100).contains(&y) { 255 } else { 0 });
+    until("the new shape", || lab.shape_rects(win, SK::BOUNDING) == [(5, 40, 190, 60)]);
+    // Unmapped and destroyed at once: nothing left behind, no error.
+    lab.conn.destroy_window(win).unwrap();
+    lab.conn.flush().unwrap();
+    until("the watch to end", || lab.alpha() == (0, 0, 0));
+    assert!(lab.status()["running"] == true);
+}
+
+#[test]
+fn argb_popups_wait_for_the_end_of_a_fullscreen_game() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-game");
+    let game = lab.normal(400, 300, 800, 600);
+    lab.change_state(game, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("the game to be fullscreen", || lab.status()["fullscreen_active"] == true);
+    let win = lab.argb_popup(300, 200, 200, 100);
+    lab.map(win);
+    lab.settle();
+    assert_eq!(lab.alpha(), (0, 0, 1), "not enrolled while the game runs");
+    lab.change_state(game, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("the game to leave fullscreen", || lab.status()["fullscreen_active"] == false);
+    until("the popup to be watched", || lab.alpha() == (1, 0, 0));
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+}
+
+#[test]
+fn an_argb_popup_embedded_elsewhere_is_let_go() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-embed");
+    let win = lab.argb_popup(300, 200, 200, 100);
+    lab.map(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+    // Taken into another program's window: its destruction would never reach the WM.
+    let holder = lab.conn.generate_id().unwrap();
+    lab.conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, holder, lab.root, 0, 0, 400, 300, 0, WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT, &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap();
+    lab.conn.reparent_window(win, holder, 10, 10).unwrap();
+    lab.conn.flush().unwrap();
+    until("the watch to end", || lab.alpha() == (0, 0, 0));
+    assert!(!lab.bounding_shaped(win), "the WM's shape is taken off");
+}
+
+#[test]
+fn a_managed_argb_popup_is_reshaped_after_a_resize() {
+    use x11rb::protocol::shape::SK;
+    let lab = Lab::new("alpha-managed");
+    let visual = lab.argb_visual();
+    let cmap = lab.conn.generate_id().unwrap();
+    lab.conn.create_colormap(ColormapAlloc::NONE, cmap, lab.root, visual).unwrap();
+    let win = lab.conn.generate_id().unwrap();
+    let aux = CreateWindowAux::new().border_pixel(0).colormap(cmap).event_mask(EventMask::STRUCTURE_NOTIFY);
+    lab.conn.create_window(32, win, lab.root, 300, 200, 200, 100, 0, WindowClass::INPUT_OUTPUT, visual, &aux).unwrap();
+    let kind = lab.a._NET_WM_WINDOW_TYPE_POPUP_MENU;
+    lab.conn.change_property32(PropMode::REPLACE, win, lab.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[kind]).unwrap();
+    lab.map_managed(win);
+    until("the popup to be watched", || lab.alpha().0 == 1);
+    lab.paint_alpha(win, 200, 100, popup_body(255));
+    until("the shape", || lab.shape_rects(win, SK::BOUNDING) == [(20, 10, 160, 80)]);
+    // It grows (reported through its frame): the old mask comes off, the new content is read.
+    lab.conn.configure_window(win, &ConfigureWindowAux::new().width(240).height(120)).unwrap();
+    lab.conn.flush().unwrap();
+    until("the new size", || lab.inner(win).2 == 240);
+    until("the old mask to come off", || !lab.bounding_shaped(win));
+    lab.paint_alpha(win, 240, 120, |x, y| if (10..230).contains(&x) && (10..110).contains(&y) { 255 } else { 0 });
+    until("the new shape", || lab.shape_rects(win, SK::BOUNDING) == [(10, 10, 220, 100)]);
+}
+
+#[test]
+fn fewer_desktops_take_their_gtk_workareas_along() {
+    let lab = Lab::new("gtk-workareas");
+    let workareas = |d: u32| {
+        let atom = lab.conn.intern_atom(false, format!("_GTK_WORKAREAS_D{d}").as_bytes()).unwrap().reply().unwrap().atom;
+        lab.prop32(lab.root, atom)
+    };
+    for d in 0..4 {
+        assert_eq!(workareas(d), [0, 0, 3840, 2160], "desktop {d}");
+    }
+    assert!(lab.cli(&["--set", "workspaces", "2"]).status.success());
+    until("two desktops", || lab.prop32(lab.root, lab.a._NET_NUMBER_OF_DESKTOPS) == [2]);
+    lab.settle();
+    assert_eq!(workareas(1), [0, 0, 3840, 2160]);
+    assert!(workareas(2).is_empty() && workareas(3).is_empty(), "no stale workarea of a gone desktop");
 }

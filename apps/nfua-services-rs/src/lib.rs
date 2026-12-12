@@ -14,7 +14,7 @@
 //! - Modernized 4-tab Service Properties modal (`General`, `Log On`, editable `Recovery`, `Dependencies`)
 //! - Full-control safety model: hard blocks ONLY for instant session-breakers (`lightdm`, `dbus`,
 //!   `logind`, `polkit`, `user@uid`, unguarded `nfua-power`), red danger warnings + typed name
-//!   confirmation for critical services, strict read-only gate in `CLAUDE*`/`ANTIGRAVITY*` sessions
+//!   confirmation for critical services, strict read-only gate in agent sessions
 //! - Computer Management `--embed-into SLOT [--embed-top TOP]` X11 embedding
 //! - Zero-flicker MIT-SHM, drift-free `WindowGeomStore`, `CursorManager`, `WheelCoalescer`,
 //!   `ClipboardManager`, `F1` About via `dialogs::show_about_dialog` (strict 90° 3×3 NFUA emblem).
@@ -44,6 +44,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config::{self, ConfigStore};
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
@@ -81,8 +82,8 @@ use crate::props_dialog::{
 use crate::protect::{change_gate, Scope};
 use crate::sysbus::Manager;
 use crate::ui::{
-    render_main_window, visible_selection, visible_services, FocusPane, FrameLayout, HitTarget, ScopeFilter,
-    StatusFilter, UiState, ViewMode, ROW_H_LOGICAL,
+    render_main_window, tr_text, visible_selection, visible_services, FocusPane, FrameLayout,
+    HitTarget, ScopeFilter, StatusFilter, UiState, ViewMode, ROW_H_LOGICAL,
 };
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -528,57 +529,63 @@ enum DragState {
 
 fn build_overflow_menu(ui: &UiState, theme_setting: &str) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("toggle_pane", "Inspector Drawer").with_mark(if ui.show_inspector {
-            MenuMark::Check
-        } else {
-            MenuMark::None
-        }),
-        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
-        MenuItem::action("export", "Export List..."),
+        MenuItem::action("toggle_pane", i18n::tr("Inspector Drawer")).with_mark(
+            if ui.show_inspector {
+                MenuMark::Check
+            } else {
+                MenuMark::None
+            },
+        ),
+        MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
+        MenuItem::action("export", i18n::tr("Export List...")),
         MenuItem::Separator,
         MenuItem::submenu(
-            "Theme",
+            i18n::tr("Theme"),
             vec![
-                MenuItem::action("theme_follow", "Follow the Shell").with_mark(
+                MenuItem::action("theme_follow", i18n::tr("Follow the Shell")).with_mark(
                     if theme_setting == "follow" {
                         MenuMark::Radio
                     } else {
                         MenuMark::None
                     },
                 ),
-                MenuItem::action("theme_dark", "Dark").with_mark(if theme_setting == "dark" {
-                    MenuMark::Radio
-                } else {
-                    MenuMark::None
-                }),
-                MenuItem::action("theme_light", "Light").with_mark(if theme_setting == "light" {
-                    MenuMark::Radio
-                } else {
-                    MenuMark::None
-                }),
+                MenuItem::action("theme_dark", i18n::tr("Dark")).with_mark(
+                    if theme_setting == "dark" {
+                        MenuMark::Radio
+                    } else {
+                        MenuMark::None
+                    },
+                ),
+                MenuItem::action("theme_light", i18n::tr("Light")).with_mark(
+                    if theme_setting == "light" {
+                        MenuMark::Radio
+                    } else {
+                        MenuMark::None
+                    },
+                ),
             ],
         ),
         MenuItem::Separator,
-        MenuItem::action("about", "About Services").with_shortcut("F1"),
-        MenuItem::action("exit", "Exit").with_shortcut("Ctrl+Q"),
+        MenuItem::action("about", i18n::tr("About Services")).with_shortcut("F1"),
+        MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Ctrl+Q"),
     ]
 }
 
 fn build_row_context_menu(sel: &Service) -> Vec<MenuItem> {
     let al = sel.allowed();
     vec![
-        MenuItem::action("start", "Start").with_enabled(al["start"].0),
-        MenuItem::action("stop", "Stop").with_enabled(al["stop"].0),
-        MenuItem::action("pause", "Pause").with_enabled(al["pause"].0),
-        MenuItem::action("resume", "Resume").with_enabled(al["resume"].0),
-        MenuItem::action("restart", "Restart").with_enabled(al["restart"].0),
+        MenuItem::action("start", i18n::tr("Start")).with_enabled(al["start"].0),
+        MenuItem::action("stop", i18n::tr("Stop")).with_enabled(al["stop"].0),
+        MenuItem::action("pause", i18n::tr("Pause")).with_enabled(al["pause"].0),
+        MenuItem::action("resume", i18n::tr("Resume")).with_enabled(al["resume"].0),
+        MenuItem::action("restart", i18n::tr("Restart")).with_enabled(al["restart"].0),
         MenuItem::Separator,
-        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+        MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
         MenuItem::Separator,
-        MenuItem::action("properties", "Properties / Recovery").with_shortcut("Enter"),
+        MenuItem::action("properties", i18n::tr("Properties / Recovery")).with_shortcut("Enter"),
         MenuItem::Separator,
-        MenuItem::action("copy_unit", "Copy Unit Name").with_shortcut("Ctrl+C"),
-        MenuItem::action("help", "Help").with_shortcut("F1"),
+        MenuItem::action("copy_unit", i18n::tr("Copy Unit Name")).with_shortcut("Ctrl+C"),
+        MenuItem::action("help", i18n::tr("Help")).with_shortcut("F1"),
     ]
 }
 
@@ -825,10 +832,12 @@ fn spawn_pkg_enrichment(services: Vec<Service>, tx: BgTx) {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     wake::init_signal_fd();
     // SAFETY: standard POSIX signal handlers doing only an atomic store and one eventfd write.
@@ -1036,7 +1045,7 @@ fn __nfua_orig_main() {
                     std::process::exit(1);
                 }
             };
-            window_geom::set_window_title(&conn, zw.window, "Services");
+            window_geom::set_window_title(&conn, zw.window, i18n::tr("Services"));
             window_geom::set_wm_class(&conn, zw.window, APP_NAME, APP_NAME);
             (
                 zw.window,
@@ -1113,13 +1122,19 @@ fn __nfua_orig_main() {
     let mut last_click_row: Option<(usize, Instant)> = None;
     let mut pending_debounce: Option<Instant> = None;
     let mut last_theme_check = Instant::now();
-    // Live theme / font-smoothing reload through inotify (zero idle wakeups); without
+    let mut last_locale = i18n::active_locale();
+    // Live theme / font-smoothing / locale reload through inotify (zero idle wakeups); without
     // inotify the old once-a-second check is the fallback.
-    let mut file_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut file_watcher = FileWatcher::new(&[
+        theme::theme_file(),
+        theme::fonts_file(),
+        i18n::locale_file(),
+    ])
+    .ok();
     let mut theme_dirty = false;
     let mut x_lost = false;
     let mut last_smoothing = smoothing;
-    let mut last_palette_key = (pal.light, pal.accent);
+    let mut last_palette_key = (pal.light, pal.accent, pal.canvas, pal.card, pal.sharp);
 
     // Helper: repaint main window immediately
     let repaint_now = |ctx: &mut AppCtx,
@@ -1150,13 +1165,31 @@ fn __nfua_orig_main() {
                                text: &mut TextEngine,
                                icons: &mut IconCache,
                                on_expose: &mut dyn FnMut(),
-                               target: &Service,
+                               target_in: &Service,
                                action: &str,
                                extra: ChangeExtra|
      -> Option<Service> {
         let p = ctx.palette();
+        let mgr = match target_in.scope {
+            Scope::System => &ctx.sys_mgr,
+            Scope::User => &ctx.usr_mgr,
+        };
+        let hydrated;
+        let target = if (target_in.names.is_empty() || target_in.deps.is_empty())
+            && target_in.path.is_some()
+        {
+            hydrated = model::read_one(
+                mgr,
+                target_in,
+                target_in.path.as_deref().unwrap_or(""),
+                &model::load_shell_apps(),
+            );
+            &hydrated
+        } else {
+            target_in
+        };
         let al = target.allowed();
-        let blocked =
+        let mut blocked =
             if action == "startup" && matches!(&extra, ChangeExtra::Startup(k) if k == "Disabled") {
                 target.blocks.get("disabled").cloned()
             } else if !al.get(action).map(|(ok, _)| *ok).unwrap_or(false) {
@@ -1164,6 +1197,17 @@ fn __nfua_orig_main() {
             } else {
                 None
             };
+        if blocked.is_none()
+            && matches!(action, "start" | "restart")
+            && al.get(action).map(|(ok, _)| *ok).unwrap_or(false)
+        {
+            if let Some((conf_unit, conf_why)) = mgr.find_start_conflict(&target.name) {
+                blocked = Some(format!(
+                    "starting {} conflicts with {conf_unit} ({conf_why})",
+                    target.name
+                ));
+            }
+        }
 
         if let Some(why) = blocked {
             model::log_change(
@@ -1173,16 +1217,18 @@ fn __nfua_orig_main() {
                 "refused",
                 &format!("blocked: {why}"),
             );
-            let verb = if action == "startup" {
-                "set Disabled for"
+            let raw_blocked = protect::blocked_text(&why);
+            let blocked_disp = tr_text(&raw_blocked);
+            let body = if i18n::current_locale() == "en" {
+                let verb = if action == "startup" {
+                    "set Disabled for"
+                } else {
+                    action
+                };
+                format!("Services cannot {verb} {}.\n\n{}", target.display, blocked_disp)
             } else {
-                action
+                format!("{}: {}\n\n{}", i18n::tr("Blocked"), target.display, blocked_disp)
             };
-            let body = format!(
-                "Services cannot {verb} {}.\n\n{}",
-                target.display,
-                protect::blocked_text(&why)
-            );
             show_message_modal(
                 &conn,
                 screen_num,
@@ -1192,7 +1238,7 @@ fn __nfua_orig_main() {
                 &p,
                 scale,
                 &MessageModalOpts {
-                    title: "Services",
+                    title: i18n::tr("Services"),
                     heading: None,
                     text: &body,
                     items: &[],
@@ -1207,6 +1253,7 @@ fn __nfua_orig_main() {
         }
 
         if let Some((false, why)) = al.get(action) {
+            let why_tr = tr_text(why);
             show_message_modal(
                 &conn,
                 screen_num,
@@ -1216,9 +1263,9 @@ fn __nfua_orig_main() {
                 &p,
                 scale,
                 &MessageModalOpts {
-                    title: "Services",
+                    title: i18n::tr("Services"),
                     heading: None,
-                    text: why,
+                    text: &why_tr,
                     items: &[],
                     after: None,
                     glyph: Glyph::Help,
@@ -1230,10 +1277,6 @@ fn __nfua_orig_main() {
             return None;
         }
 
-        let mgr = match target.scope {
-            Scope::System => &ctx.sys_mgr,
-            Scope::User => &ctx.usr_mgr,
-        };
         if let Some(why) = change_gate(mgr.is_fake()) {
             model::log_change(
                 target.scope,
@@ -1242,7 +1285,12 @@ fn __nfua_orig_main() {
                 "refused",
                 &why,
             );
-            let body = format!("Nothing was changed: {why}.");
+            let why_tr = tr_text(&why);
+            let body = if i18n::current_locale() == "en" {
+                format!("Nothing was changed: {why_tr}.")
+            } else {
+                format!("{} ({why_tr})", i18n::tr("Nothing was changed."))
+            };
             show_message_modal(
                 &conn,
                 screen_num,
@@ -1252,7 +1300,7 @@ fn __nfua_orig_main() {
                 &p,
                 scale,
                 &MessageModalOpts {
-                    title: "Services",
+                    title: i18n::tr("Services"),
                     heading: None,
                     text: &body,
                     items: &[],
@@ -1269,6 +1317,9 @@ fn __nfua_orig_main() {
         let mut confirmed_bool = false;
         let mut confirmed_text: Option<String> = None;
         if let Some(w) = target.warning(action, extra.as_str_opt()) {
+            let w_title = i18n::tr_dyn(&w.title);
+            let w_text = tr_text(&w.text);
+            let w_head = i18n::tr("Warning: this changes how this PC works.");
             if let Some(ref need) = w.typed {
                 match show_message_modal(
                     &conn,
@@ -1279,9 +1330,9 @@ fn __nfua_orig_main() {
                     &p,
                     scale,
                     &MessageModalOpts {
-                        title: &w.title,
-                        heading: Some("Warning: this changes how this PC works."),
-                        text: &w.text,
+                        title: &w_title,
+                        heading: Some(w_head),
+                        text: &w_text,
                         items: &[],
                         after: None,
                         glyph: Glyph::Warning,
@@ -1305,11 +1356,11 @@ fn __nfua_orig_main() {
                     scale,
                     p.light,
                     &ConfirmOpts {
-                        title: &w.title,
-                        heading: "Warning: this changes how this PC works.",
-                        body: &w.text,
-                        confirm_label: "Yes",
-                        cancel_label: "No",
+                        title: &w_title,
+                        heading: w_head,
+                        body: &w_text,
+                        confirm_label: i18n::tr("Yes"),
+                        cancel_label: i18n::tr("No"),
                         danger: true,
                     },
                     on_expose,
@@ -1331,23 +1382,34 @@ fn __nfua_orig_main() {
             if !confirmed_bool || !deps.is_empty() {
                 let dep_names: Vec<String> = deps.iter().map(|d| d.display.clone()).collect();
                 let (title, body, after) = if !dep_names.is_empty() {
-                    (
-                        "Stop Other Services",
+                    let body = if i18n::current_locale() == "en" {
                         format!(
                             "When {} stops, these other services will also stop.",
                             target.display
-                        ),
-                        Some("Do you want to stop these services?"),
+                        )
+                    } else {
+                        format!(
+                            "{}: {} ({})",
+                            i18n::tr("Stop"),
+                            target.display,
+                            i18n::tr("Do you want to stop these services?")
+                        )
+                    };
+                    (
+                        i18n::tr("Stop Other Services"),
+                        body,
+                        Some(i18n::tr("Do you want to stop these services?")),
                     )
                 } else {
-                    (
-                        "Services",
+                    let body = if i18n::current_locale() == "en" {
                         format!(
                             "Are you sure you want to stop the {} service?",
                             target.display
-                        ),
-                        None,
-                    )
+                        )
+                    } else {
+                        format!("{}: {}?", i18n::tr("Stop"), target.display)
+                    };
+                    (i18n::tr("Services"), body, None)
                 };
                 match show_message_modal(
                     &conn,
@@ -1386,14 +1448,22 @@ fn __nfua_orig_main() {
         );
         if let Err(err) = res {
             let where_s = if target.scope == Scope::System {
-                "Local Computer"
+                i18n::tr("Local Computer")
             } else {
-                "your user manager"
+                i18n::tr("your user manager")
             };
-            let body = format!(
-                "NFUA OS could not {action} the {} service on {where_s}.\n\n{err}",
-                target.display
-            );
+            let body = if i18n::current_locale() == "en" {
+                format!(
+                    "NFUA OS could not {action} the {} service on {where_s}.\n\n{err}",
+                    target.display
+                )
+            } else {
+                format!(
+                    "{}: {} ({where_s})\n\n{err}",
+                    i18n::tr("Error"),
+                    target.display
+                )
+            };
             show_message_modal(
                 &conn,
                 screen_num,
@@ -1403,7 +1473,7 @@ fn __nfua_orig_main() {
                 &p,
                 scale,
                 &MessageModalOpts {
-                    title: "Services",
+                    title: i18n::tr("Services"),
                     heading: None,
                     text: &body,
                     items: &[],
@@ -1505,12 +1575,29 @@ fn __nfua_orig_main() {
                 };
                 let rows = visible_services(&ctx.scan_res.services, &ctx.ui);
                 let msg = match export_services_to_file(&rows, &out_path) {
-                    Ok(()) => format!(
-                        "Exported {} services to {}.",
-                        rows.len(),
-                        out_path.display()
-                    ),
-                    Err(e) => format!("Could not export list: {e}"),
+                    Ok(()) => {
+                        if i18n::current_locale() == "en" {
+                            format!(
+                                "Exported {} services to {}.",
+                                rows.len(),
+                                out_path.display()
+                            )
+                        } else {
+                            format!(
+                                "{} ({}) \u{2192} {}",
+                                i18n::tr("Export List"),
+                                i18n::format_items_count(i18n::current_locale(), rows.len()),
+                                out_path.display()
+                            )
+                        }
+                    }
+                    Err(e) => {
+                        if i18n::current_locale() == "en" {
+                            format!("Could not export list: {e}")
+                        } else {
+                            format!("{}: {e}", i18n::tr("Error"))
+                        }
+                    }
                 };
                 let p = ctx.palette();
                 let mut on_expose = || {
@@ -1526,7 +1613,7 @@ fn __nfua_orig_main() {
                     &p,
                     scale,
                     &MessageModalOpts {
-                        title: "Export List",
+                        title: i18n::tr("Export List"),
                         heading: None,
                         text: &msg,
                         items: &[],
@@ -1547,7 +1634,11 @@ fn __nfua_orig_main() {
                     .strip_prefix(&home)
                     .map(|rel| format!("~/{}", rel.display()))
                     .unwrap_or_else(|_| log_p.display().to_string());
-                let footer = format!("Changes are written to {nice_path}.");
+                let footer = if i18n::current_locale() == "en" {
+                    format!("Changes are written to {nice_path}.")
+                } else {
+                    nice_path
+                };
                 let mut on_expose = || {
                     let _ = surf.present(&conn, win, gc, depth);
                     let _ = conn.flush();
@@ -1560,21 +1651,21 @@ fn __nfua_orig_main() {
                     scale,
                     p.light,
                     &AboutInfo {
-                        app_name: "Services",
+                        app_name: i18n::tr("Services"),
                         version: "2.0.0",
-                        summary: "Modern native Rust manager for systemd system and user services.",
+                        summary: i18n::tr("Modern native Rust manager for systemd system and user services."),
                         bullets: &[
-                            "Filter live by Running, Failed, Stopped, System, User, or instant search",
-                            "Start, stop, pause, resume, restart, and configure startup policy or failure recovery",
-                            "Inspect PID, memory usage, dependencies, and recent journal logs inline",
-                            "Live updates from systemd signals; system changes prompt via polkit",
+                            i18n::tr("Filter live by Running, Failed, Stopped, System, User, or instant search"),
+                            i18n::tr("Start, stop, pause, resume, restart, and configure startup policy or failure recovery"),
+                            i18n::tr("Inspect PID, memory usage, dependencies, and recent journal logs inline"),
+                            i18n::tr("Live updates from systemd signals; system changes prompt via polkit"),
                         ],
                         shortcuts: &[
-                            ("F5", "Refresh service list"),
-                            ("Enter", "Open selected service properties"),
-                            ("Ctrl+F", "Focus live search"),
-                            ("Ctrl+C", "Copy selected unit name"),
-                            ("F1", "About Services"),
+                            ("F5", i18n::tr("Refresh service list")),
+                            ("Enter", i18n::tr("Open selected service properties")),
+                            ("Ctrl+F", i18n::tr("Focus live search")),
+                            ("Ctrl+C", i18n::tr("Copy selected unit name")),
+                            ("F1", i18n::tr("About Services")),
                         ],
                         footer: &footer,
                     },
@@ -1840,10 +1931,20 @@ fn __nfua_orig_main() {
                                     }
                                 }
                                 "TREE" => {
+                                    let user_tree_lbl = if i18n::current_locale() == "en" {
+                                        format!("Services (User: {})", current_username())
+                                    } else {
+                                        format!(
+                                            "{} ({}: {})",
+                                            i18n::tr("Services"),
+                                            i18n::tr("User"),
+                                            current_username()
+                                        )
+                                    };
                                     let tree = json!([
-                                        {"t": "Services (Local)", "i": null, "x": false, "on": true, "p": "0", "k": []},
-                                        {"t": format!("Services (User: {})", current_username()), "i": null, "x": true, "on": true, "p": "1",
-                                         "k": [{"t": "This shell's services", "i": null, "x": false, "on": true, "p": "1/0", "k": []}]}
+                                        {"t": i18n::tr("Services (Local)"), "i": null, "x": false, "on": true, "p": "0", "k": []},
+                                        {"t": user_tree_lbl, "i": null, "x": true, "on": true, "p": "1",
+                                         "k": [{"t": i18n::tr("This shell's services"), "i": null, "x": false, "on": true, "p": "1/0", "k": []}]}
                                     ]);
                                     wire.send(&format!("TREE {tree}"));
                                 }
@@ -1951,6 +2052,14 @@ fn __nfua_orig_main() {
         };
         if theme_due {
             last_theme_check = Instant::now();
+            let new_loc = i18n::reload_active_locale();
+            if new_loc != last_locale {
+                last_locale = new_loc;
+                if opts.embed.is_none() {
+                    window_geom::set_window_title(&conn, win, i18n::tr("Services"));
+                }
+                need_paint = true;
+            }
             let sm = theme::font_smoothing();
             if sm != last_smoothing {
                 last_smoothing = sm;
@@ -1958,7 +2067,7 @@ fn __nfua_orig_main() {
                 need_paint = true;
             }
             let p = ctx.palette();
-            let key = (p.light, p.accent);
+            let key = (p.light, p.accent, p.canvas, p.card, p.sharp);
             if key != last_palette_key {
                 last_palette_key = key;
                 icons.clear();
@@ -2709,11 +2818,13 @@ fn pick_export_save_path(home: &std::path::Path, light: bool) -> Option<PathBuf>
     let dir_str = home.to_string_lossy().into_owned();
     let theme_arg = if light { "light" } else { "dark" };
 
+    let export_title = i18n::tr("Export List");
+    let zenity_title_arg = format!("--title={export_title}");
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--save",
             "--title",
-            "Export List",
+            export_title,
             "--dir",
             &dir_str,
             "--name",
@@ -2746,7 +2857,7 @@ fn pick_export_save_path(home: &std::path::Path, light: bool) -> Option<PathBuf>
             "--file-selection",
             "--save",
             "--confirm-overwrite",
-            "--title=Export List",
+            &zenity_title_arg,
             &format!("--filename={default_file}"),
             "--file-filter=Text (Tab Delimited) (*.txt) | *.txt",
             "--file-filter=Text (Comma Delimited) (*.csv) | *.csv",

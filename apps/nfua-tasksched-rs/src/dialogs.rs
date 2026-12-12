@@ -1,3 +1,4 @@
+#![allow(clippy::while_let_loop)]
 //! Modern HiDPI modal X11 dialogs for NFUA OS Task Scheduler (`nfua-tasksched-rs`).
 //!
 //! Includes:
@@ -79,7 +80,7 @@ const LOGIN_DELAYS: &[(f64, &str)] = &[
 ];
 
 pub fn kind_label(k: &str) -> &'static str {
-    match k {
+    let en = match k {
         "once" => "One time",
         "daily" => "Daily",
         "weekly" => "Weekly",
@@ -87,7 +88,8 @@ pub fn kind_label(k: &str) -> &'static str {
         "boot" => "At startup",
         "logon" => "At login",
         _ => "Custom",
-    }
+    };
+    crate::i18n::tr(en)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -356,7 +358,7 @@ pub fn draw_pill_button(
     scale: f32,
     pal: &TsPalette,
 ) {
-    let rad = (r.h / 2).min(theme_ts::px(14, scale));
+    let rad = pal.radius(14, r.w, r.h, scale);
     let bdr = theme_ts::px(1, scale).max(1);
     let (bg, fg, stroke) = if !enabled {
         (pal.muted_bg, pal.text_muted, Some(pal.hairline))
@@ -367,11 +369,14 @@ pub fn draw_pill_button(
                 pal.on_accent,
                 None,
             ),
-            BtnKind::Danger => (
-                if hovered { pal.crimson } else { pal.crimson_bg },
-                if hovered { (255, 255, 255) } else { pal.crimson_fg },
-                Some(pal.crimson),
-            ),
+            BtnKind::Danger => {
+                let hovered_fg = nfua_common_rs::theme::contrast_ink(pal.crimson);
+                (
+                    if hovered { pal.crimson } else { pal.crimson_bg },
+                    if hovered { hovered_fg } else { pal.crimson_fg },
+                    Some(pal.crimson),
+                )
+            }
             BtnKind::Secondary => (
                 if hovered { pal.btn_hover } else { pal.btn_bg },
                 pal.text,
@@ -388,11 +393,17 @@ pub fn draw_pill_button(
     } else {
         FontRole::UiRegular
     };
-    let tw = theme_ts::measure_text(text, label, role, UI_LPX, scale);
+    let hpad = theme_ts::px(10, scale);
+    let max_tw = (r.w - hpad).max(8);
+    let raw_tw = theme_ts::measure_text(text, label, role, UI_LPX, scale);
     let lh = theme_ts::text_line_h(text, role, UI_LPX, scale);
-    let tx = r.x + (r.w - tw) / 2;
     let ty = r.y + (r.h - lh) / 2;
-    theme_ts::draw_text_top(surf, text, label, tx, ty, role, UI_LPX, scale, fg);
+    if raw_tw <= max_tw {
+        let tx = r.x + ((r.w - raw_tw) / 2).max(hpad / 2);
+        theme_ts::draw_text_top(surf, text, label, tx, ty, role, UI_LPX, scale, fg);
+    } else {
+        draw_clipped_text(surf, text, label, r.x + hpad / 2, ty, max_tw, role, UI_LPX, scale, fg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -427,7 +438,7 @@ fn draw_text_field_ph(
     scale: f32,
     pal: &TsPalette,
 ) {
-    let rad = theme_ts::px(7, scale);
+    let rad = pal.radius(7, r.w, r.h, scale);
     let bdr = if focused && enabled {
         theme_ts::px(2, scale).max(2)
     } else {
@@ -555,7 +566,7 @@ fn draw_combo(
     scale: f32,
     pal: &TsPalette,
 ) {
-    let rad = theme_ts::px(7, scale);
+    let rad = pal.radius(7, r.w, r.h, scale);
     let bdr = theme_ts::px(1, scale).max(1);
     let bg = if enabled { pal.input_bg } else { pal.muted_bg };
     let bc = if hovered && enabled {
@@ -598,7 +609,7 @@ fn draw_card_box(
     scale: f32,
     pal: &TsPalette,
 ) {
-    let rad = theme_ts::px(9, scale);
+    let rad = pal.radius(9, r.w, r.h, scale);
     let bdr = theme_ts::px(1, scale).max(1);
     theme_ts::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, pal.card);
     theme_ts::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bdr, pal.hairline);
@@ -628,7 +639,7 @@ fn draw_chip(
     scale: f32,
     pal: &TsPalette,
 ) {
-    let rad = r.h / 2;
+    let rad = pal.radius(999, r.w, r.h, scale);
     let bdr = theme_ts::px(1, scale).max(1);
     let (bg, fg, stroke) = if active {
         (pal.accent, pal.on_accent, None)
@@ -646,19 +657,26 @@ fn draw_chip(
     } else {
         FontRole::UiRegular
     };
-    let tw = theme_ts::measure_text(text, label, role, 11.5, scale);
+    let hpad = theme_ts::px(10, scale);
+    let max_tw = (r.w - hpad).max(8);
+    let raw_tw = theme_ts::measure_text(text, label, role, 11.5, scale);
     let lh = theme_ts::text_line_h(text, role, 11.5, scale);
-    theme_ts::draw_text_top(
-        surf,
-        text,
-        label,
-        r.x + (r.w - tw) / 2,
-        r.y + (r.h - lh) / 2,
-        role,
-        11.5,
-        scale,
-        fg,
-    );
+    let ty = r.y + (r.h - lh) / 2;
+    if raw_tw <= max_tw {
+        theme_ts::draw_text_top(
+            surf,
+            text,
+            label,
+            r.x + ((r.w - raw_tw) / 2).max(hpad / 2),
+            ty,
+            role,
+            11.5,
+            scale,
+            fg,
+        );
+    } else {
+        draw_clipped_text(surf, text, label, r.x + hpad / 2, ty, max_tw, role, 11.5, scale, fg);
+    }
 }
 
 fn spawn_modal_window(
@@ -669,6 +687,7 @@ fn spawn_modal_window(
     h: u32,
     title: &str,
 ) -> Result<(ZeroFlickerWindow, u32, u8), String> {
+    crate::i18n::reload();
     let root = conn.setup().roots[screen_num].root;
     let depth = conn.setup().roots[screen_num].root_depth;
     let (px_i, py_i) =
@@ -844,7 +863,8 @@ pub fn show_warning_box(
         + theme_ts::px(16, scale);
     let h = (content_h.max(theme_ts::px(130, scale)) + strip_h) as u32;
 
-    let Ok((mwin, gc, depth)) = spawn_modal_window(conn, screen_num, parent, w, h, "Task Scheduler")
+    let Ok((mwin, gc, depth)) =
+        spawn_modal_window(conn, screen_num, parent, w, h, crate::i18n::tr("Task Scheduler"))
     else {
         return false;
     };
@@ -884,13 +904,17 @@ pub fn show_warning_box(
         let bw = theme_ts::px(88, scale);
         let bh = theme_ts::px(30, scale);
         let by = sy + (strip_h - bh) / 2;
-        let no_r = Rect::new(wi - theme_ts::px(16, scale) - bw, by, bw, bh);
-        let yes_r = Rect::new(no_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
+        let no_lbl = crate::i18n::tr("No");
+        let yes_lbl = crate::i18n::tr("Yes");
+        let no_w = bw.max(theme_ts::measure_text(text, no_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
+        let yes_w = bw.max(theme_ts::measure_text(text, yes_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let no_r = Rect::new(wi - theme_ts::px(16, scale) - no_w, by, no_w, bh);
+        let yes_r = Rect::new(no_r.x - theme_ts::px(10, scale) - yes_w, by, yes_w, bh);
         draw_pill_button(
             surf,
             text,
             yes_r,
-            "Yes",
+            yes_lbl,
             BtnKind::Danger,
             hover_btn == Some(0) || focus_btn == 0,
             true,
@@ -901,7 +925,7 @@ pub fn show_warning_box(
             surf,
             text,
             no_r,
-            "No",
+            no_lbl,
             if focus_btn == 1 {
                 BtnKind::Primary
             } else {
@@ -1043,7 +1067,7 @@ pub fn show_info_box(
             bw,
             bh,
         );
-        draw_pill_button(surf, text, ok_r, "OK", BtnKind::Primary, hovered, true, scale, pal);
+        draw_pill_button(surf, text, ok_r, crate::i18n::tr("OK"), BtnKind::Primary, hovered, true, scale, pal);
         ok_r
     };
 
@@ -1250,7 +1274,7 @@ impl TaskDialogState {
         };
 
         Self {
-            title: "Create New Task".to_string(),
+            title: crate::i18n::tr("Create New Task").to_string(),
             is_create: true,
             advanced_mode: false,
             editable: true,
@@ -1304,12 +1328,12 @@ impl TaskDialogState {
     ) -> Self {
         let sp = task.to_editable_spec();
         let mut st = Self::for_create(Some(&sp));
-        st.title = format!("{} — Properties", task.name);
+        st.title = crate::i18n::format_props_title(&task.name);
         st.is_create = false;
         st.advanced_mode = true;
         st.editable = editable;
         st.reason = reason;
-        st.location = task.location();
+        st.location = crate::i18n::location_label(&task.location());
         st.author = task.author.clone();
         st.scope_user = task.scope == "user";
         st.has_open_file = !editable && task.kind == "timer" && !task.paths.is_empty();
@@ -1551,23 +1575,25 @@ fn render_create_single_page(
         pal.accent,
         pal,
     );
-    theme_ts::draw_text_top(
+    draw_clipped_text(
         surf,
         text,
-        "Create New Task",
+        crate::i18n::tr("Create New Task"),
         pad + ic_sz + theme_ts::px(10, scale),
         theme_ts::px(11, scale),
+        (wi - pad * 2 - ic_sz - theme_ts::px(10, scale)).max(80),
         FontRole::UiBold,
         15.0,
         scale,
         pal.text,
     );
-    theme_ts::draw_text_top(
+    draw_clipped_text(
         surf,
         text,
-        "Creates a systemd user timer (nfua-task-*) you can toggle or edit anytime",
+        crate::i18n::tr("Creates a systemd user timer (nfua-task-*) you can toggle or edit anytime"),
         pad + ic_sz + theme_ts::px(10, scale),
         theme_ts::px(33, scale),
+        (wi - pad * 2 - ic_sz - theme_ts::px(10, scale)).max(80),
         FontRole::UiRegular,
         11.0,
         scale,
@@ -1577,7 +1603,7 @@ fn render_create_single_page(
     let mut y = hdr_h + theme_ts::px(14, scale);
 
     // 1. Task Name
-    theme_ts::draw_text_top(surf, text, "Task Name", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+    theme_ts::draw_text_top(surf, text, crate::i18n::tr("Task Name"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
     y += lh_lbl + theme_ts::px(5, scale);
     hits.name_rect = Rect::new(pad, y, iw, fh);
     draw_text_field_ph(
@@ -1585,7 +1611,7 @@ fn render_create_single_page(
         text,
         hits.name_rect,
         &st.name,
-        "e.g. Nightly Backup, Cleanup Cache...",
+        crate::i18n::tr("e.g. Nightly Backup, Cleanup Cache..."),
         st.create_focus == 0,
         true,
         scale,
@@ -1597,11 +1623,11 @@ fn render_create_single_page(
     let cmd_w = (iw * 62) / 100;
     let gap = theme_ts::px(10, scale);
     let args_w = iw - cmd_w - gap;
-    theme_ts::draw_text_top(surf, text, "Command / Script", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+    theme_ts::draw_text_top(surf, text, crate::i18n::tr("Command / Script"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
     theme_ts::draw_text_top(
         surf,
         text,
-        "Arguments (optional)",
+        crate::i18n::tr("Arguments (optional)"),
         pad + cmd_w + gap,
         y,
         FontRole::UiBold,
@@ -1617,7 +1643,7 @@ fn render_create_single_page(
         text,
         hits.cmd_rect,
         &st.cmd_fld,
-        "/usr/bin/my-script.sh",
+        crate::i18n::tr("/usr/bin/my-script.sh"),
         st.create_focus == 1,
         true,
         scale,
@@ -1628,7 +1654,7 @@ fn render_create_single_page(
         text,
         hits.args_rect,
         &st.args_fld,
-        "--quiet",
+        crate::i18n::tr("--quiet"),
         st.create_focus == 2,
         true,
         scale,
@@ -1637,18 +1663,37 @@ fn render_create_single_page(
     y += fh + theme_ts::px(14, scale);
 
     // 3. Schedule / Trigger preset pills
-    theme_ts::draw_text_top(surf, text, "Schedule Trigger", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+    theme_ts::draw_text_top(surf, text, crate::i18n::tr("Schedule Trigger"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
     y += lh_lbl + theme_ts::px(6, scale);
 
-    let presets = ["Every hour", "Daily", "Weekly", "At Login", "Custom"];
+    let presets = [
+        crate::i18n::tr("Every hour"),
+        crate::i18n::tr("Daily"),
+        crate::i18n::tr("Weekly"),
+        crate::i18n::tr("At Login"),
+        crate::i18n::tr("Custom"),
+    ];
     let p_gap = theme_ts::px(6, scale);
     let p_h = theme_ts::px(28, scale);
-    let p_w = (iw - p_gap * 4) / 5;
+    let p_budget = iw - p_gap * 4;
+    let p_raw: Vec<i32> = presets
+        .iter()
+        .map(|lbl| (theme_ts::measure_text(text, lbl, FontRole::UiBold, 11.5, scale) + theme_ts::px(20, scale)).max(theme_ts::px(68, scale)))
+        .collect();
+    let p_sum: i32 = p_raw.iter().sum();
+    let mut px_p = pad;
     for (i, &lbl) in presets.iter().enumerate() {
-        let rx = pad + i as i32 * (p_w + p_gap);
-        let pr = Rect::new(rx, y, p_w, p_h);
+        let pw = if p_sum <= p_budget {
+            let extra = (p_budget - p_sum) / 5;
+            p_raw[i] + extra
+        } else {
+            ((p_raw[i] as i64 * p_budget as i64) / p_sum.max(1) as i64) as i32
+        };
+        let pw = if i == 4 { (pad + iw - px_p).max(20) } else { pw };
+        let pr = Rect::new(px_p, y, pw, p_h);
         draw_chip(surf, text, pr, lbl, st.preset == i, hover(pr), scale, pal);
         hits.preset_pills[i] = pr;
+        px_p += pw + p_gap;
     }
     y += p_h + theme_ts::px(10, scale);
 
@@ -1698,6 +1743,9 @@ fn render_create_single_page(
         let bh = theme_ts::px(26, scale);
         let by = ty + (fh - bh) / 2;
         for (idx, &(delta, lbl)) in steps.iter().enumerate() {
+            if bx + bw > sc_r.x + sc_r.w - theme_ts::px(8, scale) {
+                break;
+            }
             let br = Rect::new(bx, by, bw, bh);
             draw_chip(surf, text, br, lbl, false, hover(br), scale, pal);
             hits.time_step_btns[idx] = (delta, br);
@@ -1707,13 +1755,14 @@ fn render_create_single_page(
 
     match st.preset {
         0 => {
-            draw_time_picker(surf, text, sx, sy, "Start at:", &mut hits);
-            theme_ts::draw_text_top(
+            draw_time_picker(surf, text, sx, sy, crate::i18n::tr("Start at:"), &mut hits);
+            draw_clipped_text(
                 surf,
                 text,
-                "Repeats every 1 hour indefinitely after the scheduled start time.",
+                crate::i18n::tr("Repeats every 1 hour indefinitely after the scheduled start time."),
                 sx,
                 sy + fh + theme_ts::px(12, scale),
+                sc_r.w - theme_ts::px(28, scale),
                 FontRole::UiRegular,
                 11.0,
                 scale,
@@ -1721,13 +1770,14 @@ fn render_create_single_page(
             );
         }
         1 => {
-            draw_time_picker(surf, text, sx, sy, "Run daily at:", &mut hits);
-            theme_ts::draw_text_top(
+            draw_time_picker(surf, text, sx, sy, crate::i18n::tr("Run daily at:"), &mut hits);
+            draw_clipped_text(
                 surf,
                 text,
-                "Triggers once every day at the chosen 24-hour local time (HH:MM).",
+                crate::i18n::tr("Triggers once every day at the chosen 24-hour local time (HH:MM)."),
                 sx,
                 sy + fh + theme_ts::px(12, scale),
+                sc_r.w - theme_ts::px(28, scale),
                 FontRole::UiRegular,
                 11.0,
                 scale,
@@ -1735,14 +1785,14 @@ fn render_create_single_page(
             );
         }
         2 => {
-            draw_time_picker(surf, text, sx, sy, "Run at:", &mut hits);
+            draw_time_picker(surf, text, sx, sy, crate::i18n::tr("Run at:"), &mut hits);
             let dy = sy + fh + theme_ts::px(12, scale);
             let dgap = theme_ts::px(6, scale);
             let dw = (sc_r.w - theme_ts::px(28, scale) - dgap * 6) / 7;
             let dh = theme_ts::px(26, scale);
-            for (i, &abbr) in sched::DAY_ABBR.iter().enumerate() {
+            for i in 0..7 {
                 let dr = Rect::new(sx + i as i32 * (dw + dgap), dy, dw, dh);
-                draw_chip(surf, text, dr, abbr, st.week_days[i], hover(dr), scale, pal);
+                draw_chip(surf, text, dr, crate::i18n::day_abbr(i), st.week_days[i], hover(dr), scale, pal);
                 hits.week_pills[i] = dr;
             }
         }
@@ -1750,7 +1800,7 @@ fn render_create_single_page(
             theme_ts::draw_text_top(
                 surf,
                 text,
-                "Startup delay after login:",
+                crate::i18n::tr("Startup delay after login:"),
                 sx,
                 sy,
                 FontRole::UiRegular,
@@ -1764,26 +1814,34 @@ fn render_create_single_page(
             let ph = theme_ts::px(28, scale);
             for (i, &(_, lbl)) in LOGIN_DELAYS.iter().enumerate() {
                 let pr = Rect::new(sx + i as i32 * (pw + pgap), py, pw, ph);
-                draw_chip(surf, text, pr, lbl, st.login_delay_idx == i, hover(pr), scale, pal);
+                draw_chip(surf, text, pr, crate::i18n::tr(lbl), st.login_delay_idx == i, hover(pr), scale, pal);
                 hits.login_delay_pills[i] = pr;
             }
         }
         _ => {
-            let ckinds = ["One time", "Monthly", "At Startup"];
+            let ckinds = [
+                crate::i18n::tr("One time"),
+                crate::i18n::tr("Monthly"),
+                crate::i18n::tr("At Startup"),
+            ];
             let cgap = theme_ts::px(6, scale);
-            let cw = theme_ts::px(96, scale);
             let ch = theme_ts::px(26, scale);
+            let mut cx_c = sx;
             for (i, &lbl) in ckinds.iter().enumerate() {
-                let cr = Rect::new(sx + i as i32 * (cw + cgap), sy, cw, ch);
+                let cw = (theme_ts::measure_text(text, lbl, FontRole::UiBold, 11.5, scale) + theme_ts::px(20, scale))
+                    .max(theme_ts::px(96, scale));
+                let cr = Rect::new(cx_c, sy, cw, ch);
                 draw_chip(surf, text, cr, lbl, st.custom_kind == i, hover(cr), scale, pal);
                 hits.custom_kind_pills[i] = cr;
+                cx_c += cw + cgap;
             }
             let row2 = sy + ch + theme_ts::px(12, scale);
             if st.custom_kind == 0 {
+                let dlbl = crate::i18n::tr("Date:");
                 theme_ts::draw_text_top(
                     surf,
                     text,
-                    "Date:",
+                    dlbl,
                     sx,
                     row2 + (fh - lh) / 2,
                     FontRole::UiRegular,
@@ -1791,25 +1849,28 @@ fn render_create_single_page(
                     scale,
                     pal.text_dim,
                 );
-                let dr = Rect::new(sx + theme_ts::px(42, scale), row2, theme_ts::px(110, scale), fh);
+                let dlw = theme_ts::measure_text(text, dlbl, FontRole::UiRegular, UI_LPX, scale)
+                    + theme_ts::px(8, scale);
+                let dr = Rect::new(sx + dlw, row2, theme_ts::px(108, scale), fh);
                 draw_text_field_ph(
                     surf,
                     text,
                     dr,
                     &st.date_fld,
-                    "YYYY-MM-DD",
+                    crate::i18n::tr("YYYY-MM-DD"),
                     st.create_focus == 4,
                     true,
                     scale,
                     pal,
                 );
                 hits.date_or_mday_rect = dr;
-                draw_time_picker(surf, text, dr.x + dr.w + theme_ts::px(14, scale), row2, "Time:", &mut hits);
+                draw_time_picker(surf, text, dr.x + dr.w + theme_ts::px(12, scale), row2, crate::i18n::tr("Time:"), &mut hits);
             } else if st.custom_kind == 1 {
+                let mlbl = crate::i18n::tr("Day(s):");
                 theme_ts::draw_text_top(
                     surf,
                     text,
-                    "Day(s):",
+                    mlbl,
                     sx,
                     row2 + (fh - lh) / 2,
                     FontRole::UiRegular,
@@ -1817,27 +1878,30 @@ fn render_create_single_page(
                     scale,
                     pal.text_dim,
                 );
-                let dr = Rect::new(sx + theme_ts::px(50, scale), row2, theme_ts::px(102, scale), fh);
+                let mlw = theme_ts::measure_text(text, mlbl, FontRole::UiRegular, UI_LPX, scale)
+                    + theme_ts::px(8, scale);
+                let dr = Rect::new(sx + mlw, row2, theme_ts::px(100, scale), fh);
                 draw_text_field_ph(
                     surf,
                     text,
                     dr,
                     &st.month_day_fld,
-                    "1,15 or last",
+                    crate::i18n::tr("1,15 or last"),
                     st.create_focus == 4,
                     true,
                     scale,
                     pal,
                 );
                 hits.date_or_mday_rect = dr;
-                draw_time_picker(surf, text, dr.x + dr.w + theme_ts::px(14, scale), row2, "Time:", &mut hits);
+                draw_time_picker(surf, text, dr.x + dr.w + theme_ts::px(12, scale), row2, crate::i18n::tr("Time:"), &mut hits);
             } else {
-                theme_ts::draw_text_top(
+                draw_clipped_text(
                     surf,
                     text,
-                    "Triggers on your first login after the system boots (OnBootSec=0).",
+                    crate::i18n::tr("Triggers on your first login after the system boots (OnBootSec=0)."),
                     sx,
                     row2 + theme_ts::px(6, scale),
+                    sc_r.w - theme_ts::px(28, scale),
                     FontRole::UiRegular,
                     11.5,
                     scale,
@@ -1852,19 +1916,20 @@ fn render_create_single_page(
     let csz = theme_ts::px(15, scale);
     let opt_w = iw / 3;
     let opts = [
-        (0, st.persistent, "Run missed starts"),
-        (1, st.ac_power, "AC power only"),
-        (2, st.enabled, "Enable immediately"),
+        (0, st.persistent, crate::i18n::tr("Run missed starts")),
+        (1, st.ac_power, crate::i18n::tr("AC power only")),
+        (2, st.enabled, crate::i18n::tr("Enable immediately")),
     ];
     for (i, checked, lbl) in opts {
         let ox = pad + i * opt_w;
         theme_ts::draw_checkbox(surf, ox, y + (lh - csz) / 2, csz, checked, true, pal);
-        theme_ts::draw_text_top(
+        draw_clipped_text(
             surf,
             text,
             lbl,
             ox + csz + theme_ts::px(7, scale),
             y,
+            opt_w - csz - theme_ts::px(14, scale),
             FontRole::UiRegular,
             11.5,
             scale,
@@ -1881,13 +1946,15 @@ fn render_create_single_page(
 
     // 6. Live Schedule Preview Pill (or Validation Error Banner)
     let prev_h = theme_ts::px(30, scale);
+    let prev_r = pal.radius(8, iw, prev_h, scale);
     if !st.error.is_empty() {
-        theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, theme_ts::px(8, scale), pal.crimson_bg);
-        theme_ts::stroke_rounded_rect(surf, pad, y, iw, prev_h, theme_ts::px(8, scale), bdr, pal.crimson);
+        let err_tr = crate::i18n::translate_error(&st.error);
+        theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, prev_r, pal.crimson_bg);
+        theme_ts::stroke_rounded_rect(surf, pad, y, iw, prev_h, prev_r, bdr, pal.crimson);
         draw_clipped_text(
             surf,
             text,
-            &st.error,
+            &err_tr,
             pad + theme_ts::px(10, scale),
             y + (prev_h - lh) / 2,
             iw - theme_ts::px(20, scale),
@@ -1898,8 +1965,9 @@ fn render_create_single_page(
         );
     } else {
         let preview_trig = st.build_quick_trigger();
-        let preview = format!("Schedule: {}", units::trigger_spec_text(&preview_trig));
-        theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, theme_ts::px(8, scale), pal.accent_soft);
+        let trig_tr = crate::i18n::translate_sched_text(&units::trigger_spec_text(&preview_trig));
+        let preview = crate::i18n::format_schedule_preview(&trig_tr);
+        theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, prev_r, pal.accent_soft);
         draw_clipped_text(
             surf,
             text,
@@ -1921,13 +1989,15 @@ fn render_create_single_page(
     let bh = theme_ts::px(32, scale);
     let by = sy_bot + (strip_h - bh) / 2;
 
-    let adv_w = theme_ts::px(116, scale);
+    let adv_lbl = crate::i18n::tr("Advanced...");
+    let adv_w = theme_ts::px(116, scale)
+        .max(theme_ts::measure_text(text, adv_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(26, scale));
     hits.mode_toggle_btn = Rect::new(pad, by, adv_w, bh);
     draw_pill_button(
         surf,
         text,
         hits.mode_toggle_btn,
-        "Advanced...",
+        adv_lbl,
         BtnKind::Secondary,
         hover(hits.mode_toggle_btn),
         true,
@@ -1935,15 +2005,19 @@ fn render_create_single_page(
         pal,
     );
 
-    let create_w = theme_ts::px(116, scale);
-    let cancel_w = theme_ts::px(84, scale);
+    let create_lbl = crate::i18n::tr("Create Task");
+    let cancel_lbl = crate::i18n::tr("Cancel");
+    let create_w = theme_ts::px(116, scale)
+        .max(theme_ts::measure_text(text, create_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(26, scale));
+    let cancel_w = theme_ts::px(84, scale)
+        .max(theme_ts::measure_text(text, cancel_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
     hits.ok_btn = Rect::new(wi - pad - create_w, by, create_w, bh);
     hits.cancel_btn = Rect::new(hits.ok_btn.x - theme_ts::px(10, scale) - cancel_w, by, cancel_w, bh);
     draw_pill_button(
         surf,
         text,
         hits.cancel_btn,
-        "Cancel",
+        cancel_lbl,
         BtnKind::Secondary,
         hover(hits.cancel_btn),
         true,
@@ -1954,7 +2028,7 @@ fn render_create_single_page(
         surf,
         text,
         hits.ok_btn,
-        "Create Task",
+        create_lbl,
         BtnKind::Primary,
         hover(hits.ok_btn),
         true,
@@ -1989,8 +2063,9 @@ fn render_properties_tabbed(
         let rlines = wrap_lines(text, &st.reason, wi - pad * 2 - theme_ts::px(20, scale), FontRole::UiRegular, 11.0, scale);
         let lh_s = theme_ts::text_line_h(text, FontRole::UiRegular, 11.0, scale);
         let box_h = rlines.len() as i32 * (lh_s + theme_ts::px(2, scale)) + theme_ts::px(12, scale);
-        theme_ts::fill_rounded_rect(surf, pad, top_y, wi - pad * 2, box_h, theme_ts::px(8, scale), pal.card);
-        theme_ts::stroke_rounded_rect(surf, pad, top_y, wi - pad * 2, box_h, theme_ts::px(8, scale), bdr, pal.hairline);
+        let box_r = pal.radius(8, wi - pad * 2, box_h, scale);
+        theme_ts::fill_rounded_rect(surf, pad, top_y, wi - pad * 2, box_h, box_r, pal.card);
+        theme_ts::stroke_rounded_rect(surf, pad, top_y, wi - pad * 2, box_h, box_r, bdr, pal.hairline);
         let mut ry = top_y + theme_ts::px(6, scale);
         for l in &rlines {
             theme_ts::draw_text_top(surf, text, l, pad + theme_ts::px(10, scale), ry, FontRole::UiRegular, 11.0, scale, pal.text_dim);
@@ -2000,9 +2075,15 @@ fn render_properties_tabbed(
     }
 
     // Modern pill tab bar
-    let mut tab_names = vec!["General", "Triggers", "Actions", "Conditions", "Settings"];
+    let mut tab_names = vec![
+        crate::i18n::tr("General"),
+        crate::i18n::tr("Triggers"),
+        crate::i18n::tr("Actions"),
+        crate::i18n::tr("Conditions"),
+        crate::i18n::tr("Settings"),
+    ];
     if st.history.is_some() {
-        tab_names.push("History");
+        tab_names.push(crate::i18n::tr("History"));
     }
     let tab_h = theme_ts::px(28, scale);
     let mut tx = pad;
@@ -2018,8 +2099,9 @@ fn render_properties_tabbed(
     let pane_y = top_y + tab_h + theme_ts::px(10, scale);
     let pane_h = (hi - strip_h - pad - pane_y).max(theme_ts::px(120, scale));
     let pane = Rect::new(pad, pane_y, wi - pad * 2, pane_h);
-    theme_ts::fill_rounded_rect(surf, pane.x, pane.y, pane.w, pane.h, theme_ts::px(10, scale), pal.card);
-    theme_ts::stroke_rounded_rect(surf, pane.x, pane.y, pane.w, pane.h, theme_ts::px(10, scale), bdr, pal.hairline);
+    let pane_r = pal.radius(10, pane.w, pane.h, scale);
+    theme_ts::fill_rounded_rect(surf, pane.x, pane.y, pane.w, pane.h, pane_r, pal.card);
+    theme_ts::stroke_rounded_rect(surf, pane.x, pane.y, pane.w, pane.h, pane_r, bdr, pal.hairline);
 
     let ix = pane.x + theme_ts::px(14, scale);
     let iw = pane.w - theme_ts::px(28, scale);
@@ -2027,50 +2109,58 @@ fn render_properties_tabbed(
 
     match st.active_tab {
         0 => {
-            let lbl_w = theme_ts::px(90, scale);
+            let lbls = ["Name", "Location", "Author", "Description"];
+            let max_lw = lbls
+                .iter()
+                .map(|k| theme_ts::measure_text(text, crate::i18n::tr(k), FontRole::UiBold, 11.5, scale) + theme_ts::px(14, scale))
+                .max()
+                .unwrap_or(0);
+            let lbl_w = theme_ts::px(90, scale).max(max_lw);
             let field_x = ix + lbl_w;
             let field_w = iw - lbl_w;
             let fh = theme_ts::px(28, scale);
 
-            theme_ts::draw_text_top(surf, text, "Name", ix, y + (fh - lh) / 2, FontRole::UiBold, 11.5, scale, pal.text_dim);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Name"), ix, y + (fh - lh) / 2, FontRole::UiBold, 11.5, scale, pal.text_dim);
             hits.name_rect = Rect::new(field_x, y, field_w, fh);
             draw_text_field(surf, text, hits.name_rect, &st.name, st.focus_field == 0, st.editable, scale, pal);
             y += fh + theme_ts::px(8, scale);
 
-            theme_ts::draw_text_top(surf, text, "Location", ix, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
-            theme_ts::draw_text_top(surf, text, &st.location, field_x, y, FontRole::UiRegular, UI_LPX, scale, pal.text);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Location"), ix, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+            draw_clipped_text(surf, text, &st.location, field_x, y, field_w, FontRole::UiRegular, UI_LPX, scale, pal.text);
             y += lh + theme_ts::px(6, scale);
 
-            theme_ts::draw_text_top(surf, text, "Author", ix, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
-            theme_ts::draw_text_top(surf, text, &st.author, field_x, y, FontRole::UiRegular, UI_LPX, scale, pal.text);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Author"), ix, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+            draw_clipped_text(surf, text, &st.author, field_x, y, field_w, FontRole::UiRegular, UI_LPX, scale, pal.text);
             y += lh + theme_ts::px(8, scale);
 
-            theme_ts::draw_text_top(surf, text, "Description", ix, y + theme_ts::px(4, scale), FontRole::UiBold, 11.5, scale, pal.text_dim);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Description"), ix, y + theme_ts::px(4, scale), FontRole::UiBold, 11.5, scale, pal.text_dim);
             let dh = theme_ts::px(64, scale);
             hits.desc_rect = Rect::new(field_x, y, field_w, dh);
             draw_text_field(surf, text, hits.desc_rect, &st.desc, st.focus_field == 1, st.editable, scale, pal);
             y += dh + theme_ts::px(12, scale);
 
             let sec_h = theme_ts::px(64, scale);
-            theme_ts::fill_rounded_rect(surf, ix, y, iw, sec_h, theme_ts::px(8, scale), pal.canvas);
-            theme_ts::stroke_rounded_rect(surf, ix, y, iw, sec_h, theme_ts::px(8, scale), bdr, pal.hairline);
+            let sec_r = pal.radius(8, iw, sec_h, scale);
+            theme_ts::fill_rounded_rect(surf, ix, y, iw, sec_h, sec_r, pal.canvas);
+            theme_ts::stroke_rounded_rect(surf, ix, y, iw, sec_h, sec_r, bdr, pal.hairline);
             let sx = ix + theme_ts::px(12, scale);
             let sy = y + theme_ts::px(9, scale);
             let acct = if st.scope_user {
-                format!("User account: {} (runs when logged on)", units::current_user_name())
+                crate::i18n::format_user_account(&units::current_user_name())
             } else {
-                "Account: SYSTEM (system manager service)".to_string()
+                crate::i18n::tr("Account: SYSTEM (system manager service)").to_string()
             };
-            theme_ts::draw_text_top(surf, text, "Security", sx, sy, FontRole::UiBold, 11.0, scale, pal.text_dim);
-            theme_ts::draw_text_top(surf, text, &acct, sx, sy + lh + theme_ts::px(4, scale), FontRole::UiRegular, UI_LPX, scale, pal.text);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Security"), sx, sy, FontRole::UiBold, 11.0, scale, pal.text_dim);
+            draw_clipped_text(surf, text, &acct, sx, sy + lh + theme_ts::px(4, scale), iw - theme_ts::px(24, scale), FontRole::UiRegular, UI_LPX, scale, pal.text);
             y += sec_h + theme_ts::px(12, scale);
 
             let csz = theme_ts::px(15, scale);
+            let en_lbl = crate::i18n::tr("Enabled");
             theme_ts::draw_checkbox(surf, ix, y + (lh - csz) / 2, csz, st.enabled, st.editable, pal);
             theme_ts::draw_text_top(
                 surf,
                 text,
-                "Enabled",
+                en_lbl,
                 ix + csz + theme_ts::px(8, scale),
                 y,
                 FontRole::UiRegular,
@@ -2078,7 +2168,8 @@ fn render_properties_tabbed(
                 scale,
                 if st.editable { pal.text } else { pal.text_muted },
             );
-            hits.enabled_rect = Rect::new(ix, y, theme_ts::px(110, scale), lh.max(csz) + theme_ts::px(4, scale));
+            let en_w = theme_ts::px(110, scale).max(theme_ts::measure_text(text, en_lbl, FontRole::UiRegular, UI_LPX, scale) + csz + theme_ts::px(16, scale));
+            hits.enabled_rect = Rect::new(ix, y, en_w, lh.max(csz) + theme_ts::px(4, scale));
         }
         1 => {
             let btn_h = theme_ts::px(28, scale);
@@ -2086,15 +2177,20 @@ fn render_properties_tabbed(
             let list_h = (pane.y + pane.h - theme_ts::px(14, scale) - btn_h - raw_h - theme_ts::px(14, scale) - y)
                 .max(theme_ts::px(80, scale));
             let lr = Rect::new(ix, y, iw, list_h);
-            theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), pal.canvas);
-            theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), bdr, pal.hairline);
+            let lr_r = pal.radius(8, lr.w, lr.h, scale);
+            theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, pal.canvas);
+            theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, bdr, pal.hairline);
 
             let hdr_h = theme_ts::px(26, scale);
-            let c0 = theme_ts::px(110, scale);
-            let c2 = theme_ts::px(80, scale);
+            let c0 = theme_ts::px(110, scale).max(theme_ts::measure_text(text, crate::i18n::tr("Trigger"), FontRole::UiBold, 11.0, scale) + theme_ts::px(24, scale));
+            let c2 = theme_ts::px(80, scale).max(theme_ts::measure_text(text, crate::i18n::tr("Disabled"), FontRole::UiRegular, 11.5, scale) + theme_ts::px(20, scale));
             let c1 = (lr.w - c0 - c2).max(theme_ts::px(100, scale));
             surf.fill_rect(lr.x + bdr, lr.y + hdr_h, lr.w - bdr * 2, bdr, pal.hairline);
-            for (cx, title) in [(lr.x, "Trigger"), (lr.x + c0, "Details"), (lr.x + c0 + c1, "Status")] {
+            for (cx, title) in [
+                (lr.x, crate::i18n::tr("Trigger")),
+                (lr.x + c0, crate::i18n::tr("Details")),
+                (lr.x + c0 + c1, crate::i18n::tr("Status")),
+            ] {
                 theme_ts::draw_text_top(
                     surf,
                     text,
@@ -2127,25 +2223,25 @@ fn render_properties_tabbed(
                 let (kstr, dstr, sstr) = if !st.readonly_triggers.is_empty() {
                     let (ref txt, ref raw) = st.readonly_triggers[i];
                     let k = if raw.contains("OnCalendar") {
-                        "Schedule"
+                        crate::i18n::tr("Schedule")
                     } else if raw.contains("OnStartup") {
-                        "At login"
+                        crate::i18n::tr("At login")
                     } else if raw.contains("OnBoot") {
-                        "At startup"
+                        crate::i18n::tr("At startup")
                     } else {
-                        raw.split('=').next().unwrap_or("Trigger")
+                        raw.split('=').next().unwrap_or(crate::i18n::tr("Trigger"))
                     };
                     (
                         k.to_string(),
-                        txt.clone(),
-                        if st.enabled { "Enabled" } else { "Disabled" }.to_string(),
+                        crate::i18n::translate_sched_text(txt),
+                        if st.enabled { crate::i18n::tr("Enabled") } else { crate::i18n::tr("Disabled") }.to_string(),
                     )
                 } else {
                     let t = &st.triggers[i];
                     (
                         kind_label(&t.kind).to_string(),
-                        units::trigger_spec_text(t),
-                        "Enabled".to_string(),
+                        crate::i18n::translate_sched_text(&units::trigger_spec_text(t)),
+                        crate::i18n::tr("Enabled").to_string(),
                     )
                 };
                 draw_clipped_text(surf, text, &kstr, lr.x + theme_ts::px(8, scale), ry + (row_h - lh) / 2, c0 - theme_ts::px(12, scale), FontRole::UiBold, 11.5, scale, pal.text);
@@ -2173,30 +2269,37 @@ fn render_properties_tabbed(
             draw_clipped_text(surf, text, &raw_preview, ix, raw_y, iw, FontRole::Mono, 11.0, scale, pal.text_dim);
 
             let by = raw_y + raw_h + theme_ts::px(4, scale);
-            let bw = theme_ts::px(82, scale);
             let gap = theme_ts::px(8, scale);
-            hits.trig_new = Rect::new(ix, by, bw, btn_h);
-            hits.trig_edit = Rect::new(ix + bw + gap, by, bw, btn_h);
-            hits.trig_del = Rect::new(ix + (bw + gap) * 2, by, bw, btn_h);
+            let l_new = crate::i18n::tr("New...");
+            let l_edit = crate::i18n::tr("Edit...");
+            let l_del = crate::i18n::tr("Delete");
+            let w_new = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_new, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
+            let w_edit = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_edit, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+            let w_del = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_del, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+            hits.trig_new = Rect::new(ix, by, w_new, btn_h);
+            hits.trig_edit = Rect::new(ix + w_new + gap, by, w_edit, btn_h);
+            hits.trig_del = Rect::new(ix + w_new + w_edit + gap * 2, by, w_del, btn_h);
             let picked = st.selected_trigger.is_some();
-            draw_pill_button(surf, text, hits.trig_new, "New...", BtnKind::Primary, hover(hits.trig_new), st.editable, scale, pal);
-            draw_pill_button(surf, text, hits.trig_edit, "Edit...", BtnKind::Secondary, hover(hits.trig_edit), picked, scale, pal);
-            draw_pill_button(surf, text, hits.trig_del, "Delete", BtnKind::Danger, hover(hits.trig_del), picked && st.editable, scale, pal);
+            draw_pill_button(surf, text, hits.trig_new, l_new, BtnKind::Primary, hover(hits.trig_new), st.editable, scale, pal);
+            draw_pill_button(surf, text, hits.trig_edit, l_edit, BtnKind::Secondary, hover(hits.trig_edit), picked, scale, pal);
+            draw_pill_button(surf, text, hits.trig_del, l_del, BtnKind::Danger, hover(hits.trig_del), picked && st.editable, scale, pal);
         }
         2 => {
             let btn_h = theme_ts::px(28, scale);
             let list_h = (pane.y + pane.h - theme_ts::px(14, scale) - btn_h - theme_ts::px(10, scale) - y)
                 .max(theme_ts::px(80, scale));
             let lr = Rect::new(ix, y, iw, list_h);
-            theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), pal.canvas);
-            theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), bdr, pal.hairline);
+            let lr_r = pal.radius(8, lr.w, lr.h, scale);
+            theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, pal.canvas);
+            theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, bdr, pal.hairline);
 
             let hdr_h = theme_ts::px(26, scale);
-            let c0 = theme_ts::px(120, scale);
+            let act_lbl = crate::i18n::tr("Start program");
+            let c0 = theme_ts::px(120, scale).max(theme_ts::measure_text(text, act_lbl, FontRole::UiBold, 11.5, scale) + theme_ts::px(24, scale));
             let c1 = (lr.w - c0).max(theme_ts::px(100, scale));
             surf.fill_rect(lr.x + bdr, lr.y + hdr_h, lr.w - bdr * 2, bdr, pal.hairline);
-            theme_ts::draw_text_top(surf, text, "Action", lr.x + theme_ts::px(8, scale), lr.y + (hdr_h - lh) / 2, FontRole::UiBold, 11.0, scale, pal.text_dim);
-            theme_ts::draw_text_top(surf, text, "Command", lr.x + c0 + theme_ts::px(8, scale), lr.y + (hdr_h - lh) / 2, FontRole::UiBold, 11.0, scale, pal.text_dim);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Action"), lr.x + theme_ts::px(8, scale), lr.y + (hdr_h - lh) / 2, FontRole::UiBold, 11.0, scale, pal.text_dim);
+            theme_ts::draw_text_top(surf, text, crate::i18n::tr("Command"), lr.x + c0 + theme_ts::px(8, scale), lr.y + (hdr_h - lh) / 2, FontRole::UiBold, 11.0, scale, pal.text_dim);
 
             let row_h = theme_ts::px(24, scale);
             let mut ry = lr.y + hdr_h + bdr;
@@ -2208,27 +2311,32 @@ fn render_properties_tabbed(
                 if st.selected_action == Some(i) {
                     surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.accent_soft);
                 }
-                draw_clipped_text(surf, text, "Start program", lr.x + theme_ts::px(8, scale), ry + (row_h - lh) / 2, c0 - theme_ts::px(12, scale), FontRole::UiBold, 11.5, scale, pal.text);
+                draw_clipped_text(surf, text, act_lbl, lr.x + theme_ts::px(8, scale), ry + (row_h - lh) / 2, c0 - theme_ts::px(12, scale), FontRole::UiBold, 11.5, scale, pal.text);
                 draw_clipped_text(surf, text, &units::action_text(a), lr.x + c0 + theme_ts::px(8, scale), ry + (row_h - lh) / 2, c1 - theme_ts::px(12, scale), FontRole::Mono, 11.5, scale, pal.text);
                 hits.act_rows.push(rr);
                 ry += row_h;
             }
 
             let by = lr.y + lr.h + theme_ts::px(10, scale);
-            let bw = theme_ts::px(82, scale);
             let gap = theme_ts::px(8, scale);
-            hits.act_new = Rect::new(ix, by, bw, btn_h);
-            hits.act_edit = Rect::new(ix + bw + gap, by, bw, btn_h);
-            hits.act_del = Rect::new(ix + (bw + gap) * 2, by, bw, btn_h);
+            let l_new = crate::i18n::tr("New...");
+            let l_edit = crate::i18n::tr("Edit...");
+            let l_del = crate::i18n::tr("Delete");
+            let w_new = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_new, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
+            let w_edit = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_edit, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+            let w_del = theme_ts::px(82, scale).max(theme_ts::measure_text(text, l_del, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+            hits.act_new = Rect::new(ix, by, w_new, btn_h);
+            hits.act_edit = Rect::new(ix + w_new + gap, by, w_edit, btn_h);
+            hits.act_del = Rect::new(ix + w_new + w_edit + gap * 2, by, w_del, btn_h);
             let picked = st.selected_action.is_some();
-            draw_pill_button(surf, text, hits.act_new, "New...", BtnKind::Primary, hover(hits.act_new), st.editable, scale, pal);
-            draw_pill_button(surf, text, hits.act_edit, "Edit...", BtnKind::Secondary, hover(hits.act_edit), picked, scale, pal);
-            draw_pill_button(surf, text, hits.act_del, "Delete", BtnKind::Danger, hover(hits.act_del), picked && st.editable, scale, pal);
+            draw_pill_button(surf, text, hits.act_new, l_new, BtnKind::Primary, hover(hits.act_new), st.editable, scale, pal);
+            draw_pill_button(surf, text, hits.act_edit, l_edit, BtnKind::Secondary, hover(hits.act_edit), picked, scale, pal);
+            draw_pill_button(surf, text, hits.act_del, l_del, BtnKind::Danger, hover(hits.act_del), picked && st.editable, scale, pal);
         }
         3 => {
             let intro = wrap_lines(
                 text,
-                "Conditions determine whether the task is allowed to start when its trigger fires.",
+                crate::i18n::tr("Conditions determine whether the task is allowed to start when its trigger fires."),
                 iw,
                 FontRole::UiRegular,
                 UI_LPX,
@@ -2240,23 +2348,35 @@ fn render_properties_tabbed(
             }
             y += theme_ts::px(12, scale);
             let csz = theme_ts::px(15, scale);
+            let chk_y0 = y;
             theme_ts::draw_checkbox(surf, ix, y + (lh - csz) / 2, csz, st.ac_power, st.editable, pal);
-            theme_ts::draw_text_top(
-                surf,
+            let ac_lines = wrap_lines(
                 text,
-                "Start the task only if the computer is on AC power",
-                ix + csz + theme_ts::px(8, scale),
-                y,
+                crate::i18n::tr("Start the task only if the computer is on AC power"),
+                iw - csz - theme_ts::px(10, scale),
                 FontRole::UiRegular,
                 UI_LPX,
                 scale,
-                if st.editable { pal.text } else { pal.text_muted },
             );
-            hits.ac_rect = Rect::new(ix, y, iw, lh.max(csz) + theme_ts::px(6, scale));
-            y += lh + theme_ts::px(18, scale);
+            for l in &ac_lines {
+                theme_ts::draw_text_top(
+                    surf,
+                    text,
+                    l,
+                    ix + csz + theme_ts::px(8, scale),
+                    y,
+                    FontRole::UiRegular,
+                    UI_LPX,
+                    scale,
+                    if st.editable { pal.text } else { pal.text_muted },
+                );
+                y += lh + theme_ts::px(2, scale);
+            }
+            hits.ac_rect = Rect::new(ix, chk_y0, iw, (y - chk_y0).max(csz) + theme_ts::px(4, scale));
+            y += theme_ts::px(16, scale);
             for l in wrap_lines(
                 text,
-                "Idle, network, and wake-to-run conditions are not supported by systemd user timers.",
+                crate::i18n::tr("Idle, network, and wake-to-run conditions are not supported by systemd user timers."),
                 iw,
                 FontRole::UiRegular,
                 11.0,
@@ -2269,32 +2389,44 @@ fn render_properties_tabbed(
         4 => {
             let csz = theme_ts::px(15, scale);
             let fh = theme_ts::px(28, scale);
-            let col2_x = ix + (iw * 54) / 100;
+            let col2_x = ix + (iw * 58) / 100;
             let col2_w = ix + iw - col2_x;
             let fg_en = if st.editable { pal.text } else { pal.text_muted };
 
+            let p_y0 = y;
             theme_ts::draw_checkbox(surf, ix, y + (lh - csz) / 2, csz, st.persistent, st.editable, pal);
-            theme_ts::draw_text_top(
-                surf,
+            for l in wrap_lines(
                 text,
-                "Run task as soon as possible after a scheduled start is missed",
-                ix + csz + theme_ts::px(8, scale),
-                y,
+                crate::i18n::tr("Run task as soon as possible after a scheduled start is missed"),
+                iw - csz - theme_ts::px(10, scale),
                 FontRole::UiRegular,
                 UI_LPX,
                 scale,
-                fg_en,
-            );
-            hits.pers_rect = Rect::new(ix, y, iw, lh.max(csz) + theme_ts::px(6, scale));
-            y += fh + theme_ts::px(10, scale);
+            ) {
+                theme_ts::draw_text_top(
+                    surf,
+                    text,
+                    &l,
+                    ix + csz + theme_ts::px(8, scale),
+                    y,
+                    FontRole::UiRegular,
+                    UI_LPX,
+                    scale,
+                    fg_en,
+                );
+                y += lh + theme_ts::px(2, scale);
+            }
+            hits.pers_rect = Rect::new(ix, p_y0, iw, (y - p_y0).max(csz) + theme_ts::px(6, scale));
+            y += theme_ts::px(10, scale);
 
             theme_ts::draw_checkbox(surf, ix, y + (fh - csz) / 2, csz, st.rnd_on, st.editable, pal);
-            theme_ts::draw_text_top(
+            draw_clipped_text(
                 surf,
                 text,
-                "Random delay up to:",
+                crate::i18n::tr("Random delay up to:"),
                 ix + csz + theme_ts::px(8, scale),
                 y + (fh - lh) / 2,
+                col2_x - ix - csz - theme_ts::px(16, scale),
                 FontRole::UiRegular,
                 UI_LPX,
                 scale,
@@ -2303,16 +2435,17 @@ fn render_properties_tabbed(
             hits.rnd_chk = Rect::new(ix, y, col2_x - ix - theme_ts::px(8, scale), fh);
             hits.rnd_combo = Rect::new(col2_x, y, col2_w, fh);
             let rnd_lbl = DELAYS.get(st.rnd_idx).map(|(_, s)| *s).unwrap_or("30 minutes");
-            draw_combo(surf, text, hits.rnd_combo, rnd_lbl, st.editable, hover(hits.rnd_combo), scale, pal);
+            draw_combo(surf, text, hits.rnd_combo, crate::i18n::tr(rnd_lbl), st.editable, hover(hits.rnd_combo), scale, pal);
             y += fh + theme_ts::px(10, scale);
 
             theme_ts::draw_checkbox(surf, ix, y + (fh - csz) / 2, csz, st.to_on, st.editable, pal);
-            theme_ts::draw_text_top(
+            draw_clipped_text(
                 surf,
                 text,
-                "Stop if running longer than:",
+                crate::i18n::tr("Stop if running longer than:"),
                 ix + csz + theme_ts::px(8, scale),
                 y + (fh - lh) / 2,
+                col2_x - ix - csz - theme_ts::px(16, scale),
                 FontRole::UiRegular,
                 UI_LPX,
                 scale,
@@ -2321,22 +2454,26 @@ fn render_properties_tabbed(
             hits.to_chk = Rect::new(ix, y, col2_x - ix - theme_ts::px(8, scale), fh);
             hits.to_combo = Rect::new(col2_x, y, col2_w, fh);
             let to_lbl = SPANS.get(st.to_idx).map(|(_, s)| *s).unwrap_or("3 days");
-            draw_combo(surf, text, hits.to_combo, to_lbl, st.editable, hover(hits.to_combo), scale, pal);
+            draw_combo(surf, text, hits.to_combo, crate::i18n::tr(to_lbl), st.editable, hover(hits.to_combo), scale, pal);
         }
         5 => {
             if let Some(ref rows) = st.history {
-                let cnt = format!("{} events recorded", sched::format_num(rows.len() as i64));
+                let cnt = crate::i18n::format_events_recorded(rows.len());
                 theme_ts::draw_text_top(surf, text, &cnt, ix, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
                 y += lh + theme_ts::px(8, scale);
                 let lr = Rect::new(ix, y, iw, (pane.y + pane.h - theme_ts::px(14, scale) - y).max(theme_ts::px(60, scale)));
-                theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), pal.canvas);
-                theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, theme_ts::px(8, scale), bdr, pal.hairline);
+                let lr_r = pal.radius(8, lr.w, lr.h, scale);
+                theme_ts::fill_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, pal.canvas);
+                theme_ts::stroke_rounded_rect(surf, lr.x, lr.y, lr.w, lr.h, lr_r, bdr, pal.hairline);
                 let hdr_h = theme_ts::px(24, scale);
+                let c0 = theme_ts::px(86, scale);
+                let c1 = theme_ts::px(136, scale);
+                let c2 = theme_ts::px(110, scale);
                 let cols = [
-                    ("Level", theme_ts::px(76, scale)),
-                    ("Date & Time", theme_ts::px(136, scale)),
-                    ("Category", theme_ts::px(100, scale)),
-                    ("Message", (lr.w - theme_ts::px(312, scale)).max(theme_ts::px(90, scale))),
+                    (crate::i18n::tr("Level"), c0),
+                    (crate::i18n::tr("Date & Time"), c1),
+                    (crate::i18n::tr("Category"), c2),
+                    (crate::i18n::tr("Message"), (lr.w - c0 - c1 - c2).max(theme_ts::px(90, scale))),
                 ];
                 surf.fill_rect(lr.x + bdr, lr.y + hdr_h, lr.w - bdr * 2, bdr, pal.hairline);
                 let mut cx = lr.x;
@@ -2365,7 +2502,7 @@ fn render_properties_tabbed(
                         thumb_y,
                         tw,
                         thumb_h,
-                        tw / 2,
+                        pal.radius(999, tw, thumb_h, scale),
                         pal.scroll_thumb,
                     );
                 }
@@ -2375,7 +2512,10 @@ fn render_properties_tabbed(
                         break;
                     }
                     let dt = sched::format_datetime(Some(r.time));
-                    let vals = [r.level.as_str(), &dt, r.category.as_str(), r.message.as_str()];
+                    let lvl_tr = crate::i18n::history_level_tr(&r.level);
+                    let cat_tr = crate::i18n::history_category_tr(&r.category);
+                    let msg_tr = crate::i18n::history_message_tr(&r.message);
+                    let vals = [lvl_tr.as_ref(), &dt, cat_tr.as_ref(), &msg_tr];
                     let mut rx = lr.x;
                     for (vi, (val, (_, cw))) in vals.iter().zip(cols.iter()).enumerate() {
                         let col = if vi == 0 && r.level.eq_ignore_ascii_case("error") {
@@ -2398,10 +2538,11 @@ fn render_properties_tabbed(
     }
 
     if !st.error.is_empty() {
+        let err_tr = crate::i18n::translate_error(&st.error);
         draw_clipped_text(
             surf,
             text,
-            &st.error,
+            &err_tr,
             ix,
             pane.y + pane.h - lh - theme_ts::px(8, scale),
             iw,
@@ -2420,26 +2561,31 @@ fn render_properties_tabbed(
     let by = sy + (strip_h - bh) / 2;
 
     if st.is_create {
-        let bw = theme_ts::px(124, scale);
+        let lbl = crate::i18n::tr("Simple view");
+        let bw = theme_ts::px(124, scale).max(theme_ts::measure_text(text, lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
         hits.mode_toggle_btn = Rect::new(pad, by, bw, bh);
-        draw_pill_button(surf, text, hits.mode_toggle_btn, "Simple view", BtnKind::Secondary, hover(hits.mode_toggle_btn), true, scale, pal);
+        draw_pill_button(surf, text, hits.mode_toggle_btn, lbl, BtnKind::Secondary, hover(hits.mode_toggle_btn), true, scale, pal);
     } else if st.has_open_file {
-        let ow = theme_ts::px(122, scale);
+        let lbl = crate::i18n::tr("Open unit file");
+        let ow = theme_ts::px(122, scale).max(theme_ts::measure_text(text, lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
         hits.open_file_btn = Rect::new(pad, by, ow, bh);
-        draw_pill_button(surf, text, hits.open_file_btn, "Open unit file", BtnKind::Secondary, hover(hits.open_file_btn), true, scale, pal);
+        draw_pill_button(surf, text, hits.open_file_btn, lbl, BtnKind::Secondary, hover(hits.open_file_btn), true, scale, pal);
     }
 
-    let ok_w = theme_ts::px(106, scale);
-    let can_w = theme_ts::px(84, scale);
     if st.editable {
+        let ok_lbl = if st.is_create { crate::i18n::tr("Create Task") } else { crate::i18n::tr("Save") };
+        let can_lbl = crate::i18n::tr("Cancel");
+        let ok_w = theme_ts::px(106, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(26, scale));
+        let can_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
         hits.ok_btn = Rect::new(wi - pad - ok_w, by, ok_w, bh);
         hits.cancel_btn = Rect::new(hits.ok_btn.x - theme_ts::px(10, scale) - can_w, by, can_w, bh);
-        let ok_lbl = if st.is_create { "Create Task" } else { "Save" };
-        draw_pill_button(surf, text, hits.cancel_btn, "Cancel", BtnKind::Secondary, hover(hits.cancel_btn), true, scale, pal);
+        draw_pill_button(surf, text, hits.cancel_btn, can_lbl, BtnKind::Secondary, hover(hits.cancel_btn), true, scale, pal);
         draw_pill_button(surf, text, hits.ok_btn, ok_lbl, BtnKind::Primary, hover(hits.ok_btn), true, scale, pal);
     } else {
-        hits.ok_btn = Rect::new(wi - pad - can_w, by, can_w, bh);
-        draw_pill_button(surf, text, hits.ok_btn, "Close", BtnKind::Primary, hover(hits.ok_btn), true, scale, pal);
+        let cls_lbl = crate::i18n::tr("Close");
+        let cls_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, cls_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(26, scale));
+        hits.ok_btn = Rect::new(wi - pad - cls_w, by, cls_w, bh);
+        draw_pill_button(surf, text, hits.ok_btn, cls_lbl, BtnKind::Primary, hover(hits.ok_btn), true, scale, pal);
     }
 
     hits
@@ -2467,6 +2613,7 @@ pub(crate) fn scroll_history(first: usize, delta: i32, total: usize, page: usize
     clamp_history_scroll(moved, total, page)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_task_dialog(
     conn: &RustConnection,
     screen_num: usize,
@@ -2699,10 +2846,11 @@ pub fn show_task_dialog(
                                                 .map(|t| t.has_op("change"))
                                                 .unwrap_or(false)
                                             {
-                                                "Use Edit in the Inspector to change this schedule via a drop-in."
+                                                crate::i18n::tr("Use Edit in the Inspector to change this schedule via a drop-in.")
                                             } else {
-                                                "This task is read-only here."
+                                                crate::i18n::tr("This task is read-only here.")
                                             };
+                                            let txt_tr = crate::i18n::translate_sched_text(txt);
                                             show_info_box(
                                                 conn,
                                                 screen_num,
@@ -2710,8 +2858,8 @@ pub fn show_task_dialog(
                                                 text,
                                                 scale,
                                                 pal,
-                                                "Task Scheduler",
-                                                &format!("{txt}\n\n{raw}\n\n{where_msg}"),
+                                                crate::i18n::tr("Task Scheduler"),
+                                                &format!("{txt_tr}\n\n{raw}\n\n{where_msg}"),
                                                 &mut sub_expose,
                                             );
                                         }
@@ -2963,12 +3111,12 @@ pub fn show_trigger_dialog(
 ) -> Option<TriggerSpec> {
     let init = existing.cloned().unwrap_or_default();
     let title = if existing.is_some() {
-        "Edit Trigger"
+        crate::i18n::tr("Edit Trigger")
     } else {
-        "New Trigger"
+        crate::i18n::tr("New Trigger")
     };
-    let w = theme_ts::px(560, scale) as u32;
-    let h = theme_ts::px(490, scale) as u32;
+    let w = theme_ts::px(600, scale) as u32;
+    let h = theme_ts::px(500, scale) as u32;
     let Ok((mwin, gc, depth)) = spawn_modal_window(conn, screen_num, parent, w, h, title) else {
         return None;
     };
@@ -3153,10 +3301,11 @@ pub fn show_trigger_dialog(
         surf.clear(pal.canvas);
         let mut y = pad;
 
+        let begin_lbl = crate::i18n::tr("Begin the task:");
         theme_ts::draw_text_top(
             surf,
             text,
-            "Begin the task:",
+            begin_lbl,
             pad,
             y + (fh - lh) / 2,
             FontRole::UiBold,
@@ -3164,29 +3313,44 @@ pub fn show_trigger_dialog(
             scale,
             pal.text,
         );
-        let bx = pad + theme_ts::px(100, scale);
+        let blw = theme_ts::measure_text(text, begin_lbl, FontRole::UiBold, 11.5, scale)
+            + theme_ts::px(12, scale);
+        let bx = pad + theme_ts::px(100, scale).max(blw);
         hts.begin_combo = Rect::new(bx, y, wi - bx - pad, fh);
-        let blbl = ["On a schedule", "At login", "At startup"][begin_idx];
+        let blbl = crate::i18n::tr(["On a schedule", "At login", "At startup"][begin_idx]);
         draw_combo(surf, text, hts.begin_combo, blbl, editable, false, scale, pal);
         y += fh + theme_ts::px(12, scale);
 
-        let set_h = theme_ts::px(266, scale);
-        draw_card_box(surf, text, Rect::new(pad, y, wi - pad * 2, set_h), "Schedule", scale, pal);
+        let set_h = theme_ts::px(270, scale);
+        draw_card_box(surf, text, Rect::new(pad, y, wi - pad * 2, set_h), crate::i18n::tr("Schedule"), scale, pal);
         let sx = pad + theme_ts::px(12, scale);
         let sy0 = y + theme_ts::px(28, scale);
 
         if begin_idx == 0 {
-            let rnames = ["One time", "Daily", "Weekly", "Monthly"];
+            let rnames = [
+                crate::i18n::tr("One time"),
+                crate::i18n::tr("Daily"),
+                crate::i18n::tr("Weekly"),
+                crate::i18n::tr("Monthly"),
+            ];
+            let max_rw = rnames
+                .iter()
+                .map(|rn| theme_ts::measure_text(text, rn, FontRole::UiRegular, UI_LPX, scale) + csz + theme_ts::px(18, scale))
+                .max()
+                .unwrap_or(0)
+                .max(theme_ts::px(90, scale));
             for (i, &rn) in rnames.iter().enumerate() {
                 let ry = sy0 + i as i32 * theme_ts::px(24, scale);
                 theme_ts::draw_radio(surf, sx, ry + (lh - csz) / 2, csz, sched_kind == i, editable, pal);
                 theme_ts::draw_text_top(surf, text, rn, sx + csz + theme_ts::px(7, scale), ry, FontRole::UiRegular, UI_LPX, scale, pal.text);
-                hts.radios[i] = Rect::new(sx, ry, theme_ts::px(90, scale), theme_ts::px(22, scale));
+                hts.radios[i] = Rect::new(sx, ry, max_rw, theme_ts::px(22, scale));
             }
 
-            let rx = sx + theme_ts::px(102, scale);
-            theme_ts::draw_text_top(surf, text, "Start:", rx, sy0 + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
-            let mut fx = rx + theme_ts::px(42, scale);
+            let rx = sx + max_rw + theme_ts::px(10, scale);
+            let start_lbl = crate::i18n::tr("Start:");
+            theme_ts::draw_text_top(surf, text, start_lbl, rx, sy0 + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
+            let slw = theme_ts::measure_text(text, start_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(10, scale);
+            let mut fx = rx + theme_ts::px(42, scale).max(slw);
             if sched_kind == 0 {
                 hts.date_r = Rect::new(fx, sy0, theme_ts::px(96, scale), fh);
                 draw_text_field(surf, text, hts.date_r, date_fld, !focus_time, editable, scale, pal);
@@ -3195,65 +3359,72 @@ pub fn show_trigger_dialog(
             hts.time_r = Rect::new(fx, sy0, theme_ts::px(68, scale), fh);
             draw_text_field(surf, text, hts.time_r, time_fld, focus_time, editable, scale, pal);
 
+            let right_avail = (wi - pad - theme_ts::px(10, scale) - rx).max(theme_ts::px(160, scale));
             let mut cy = sy0 + fh + theme_ts::px(10, scale);
             if sched_kind == 1 {
-                theme_ts::draw_text_top(surf, text, "Repeats every day.", rx, cy, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Repeats every day."), rx, cy, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
             } else if sched_kind == 2 {
-                let cw = theme_ts::px(96, scale);
+                let cw = right_avail / 4;
                 for i in 0..7 {
                     let gx = rx + (i as i32 % 4) * cw;
                     let gy = cy + (i as i32 / 4) * theme_ts::px(24, scale);
                     theme_ts::draw_checkbox(surf, gx, gy + (lh - csz) / 2, csz, days[i], editable, pal);
-                    theme_ts::draw_text_top(surf, text, sched::DAYS[i], gx + csz + theme_ts::px(6, scale), gy, FontRole::UiRegular, UI_LPX, scale, pal.text);
+                    draw_clipped_text(surf, text, crate::i18n::day_name(i), gx + csz + theme_ts::px(6, scale), gy, cw - csz - theme_ts::px(10, scale), FontRole::UiRegular, UI_LPX, scale, pal.text);
                     hts.days_r[i] = Rect::new(gx, gy, cw - 4, theme_ts::px(22, scale));
                 }
             } else if sched_kind == 3 {
-                theme_ts::draw_text_top(surf, text, "Months (none = every month):", rx, cy, FontRole::UiRegular, 11.0, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Months (none = every month):"), rx, cy, FontRole::UiRegular, 11.0, scale, pal.text_dim);
                 cy += lh + theme_ts::px(4, scale);
-                let cw = theme_ts::px(96, scale);
+                let cw = right_avail / 4;
                 for i in 0..12 {
                     let gx = rx + (i as i32 % 4) * cw;
                     let gy = cy + (i as i32 / 4) * theme_ts::px(19, scale);
                     theme_ts::draw_checkbox(surf, gx, gy + (lh - csz) / 2, csz, months[i], editable, pal);
-                    theme_ts::draw_text_top(surf, text, sched::MONTHS[i], gx + csz + theme_ts::px(5, scale), gy, FontRole::UiRegular, 11.0, scale, pal.text);
+                    draw_clipped_text(surf, text, crate::i18n::month_name(i), gx + csz + theme_ts::px(5, scale), gy, cw - csz - theme_ts::px(9, scale), FontRole::UiRegular, 11.0, scale, pal.text);
                     hts.months_r[i] = Rect::new(gx, gy, cw - 4, theme_ts::px(18, scale));
                 }
                 cy += 3 * theme_ts::px(19, scale) + theme_ts::px(6, scale);
-                theme_ts::draw_text_top(surf, text, "Days:", rx, cy, FontRole::UiRegular, 11.0, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Days:"), rx, cy, FontRole::UiRegular, 11.0, scale, pal.text_dim);
                 cy += lh + theme_ts::px(3, scale);
-                let dw = theme_ts::px(46, scale);
+                let dw = right_avail / 8;
                 for i in 0..32 {
                     let gx = rx + (i as i32 % 8) * dw;
                     let gy = cy + (i as i32 / 8) * theme_ts::px(19, scale);
                     theme_ts::draw_checkbox(surf, gx, gy + (lh - csz) / 2, csz, mdays[i], editable, pal);
-                    let lbl = if i < 31 { format!("{}", i + 1) } else { "Last".to_string() };
+                    let lbl = if i < 31 { format!("{}", i + 1) } else { crate::i18n::tr("Last").to_string() };
                     theme_ts::draw_text_top(surf, text, &lbl, gx + csz + theme_ts::px(4, scale), gy, FontRole::UiRegular, 10.5, scale, pal.text);
                     hts.mdays_r[i] = Rect::new(gx, gy, dw - 2, theme_ts::px(18, scale));
                 }
             }
         } else {
             let note_str = if begin_idx == 1 {
-                "Runs when your user systemd manager starts at login."
+                crate::i18n::tr("Runs when your user systemd manager starts at login.")
             } else {
-                "Runs at your first login after system boot."
+                crate::i18n::tr("Runs at your first login after system boot.")
             };
             theme_ts::draw_text_top(surf, text, note_str, sx, sy0, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
         }
 
         y += set_h + theme_ts::px(10, scale);
 
-        let adv_h = theme_ts::px(92, scale);
-        draw_card_box(surf, text, Rect::new(pad, y, wi - pad * 2, adv_h), "Advanced", scale, pal);
+        let adv_h = theme_ts::px(94, scale);
+        draw_card_box(surf, text, Rect::new(pad, y, wi - pad * 2, adv_h), crate::i18n::tr("Advanced"), scale, pal);
         let ay0 = y + theme_ts::px(28, scale);
         let delay_en = editable && begin_idx != 0;
-        let col2 = sx + theme_ts::px(150, scale);
-        let cw2 = theme_ts::px(150, scale);
+        let lbl_delay = crate::i18n::tr("Delay task for:");
+        let lbl_rep = crate::i18n::tr("Repeat every:");
+        let adv_lw = theme_ts::measure_text(text, lbl_delay, FontRole::UiRegular, UI_LPX, scale)
+            .max(theme_ts::measure_text(text, lbl_rep, FontRole::UiRegular, UI_LPX, scale))
+            + csz
+            + theme_ts::px(16, scale);
+        let col2 = sx + theme_ts::px(150, scale).max(adv_lw);
+        let cw2 = theme_ts::px(160, scale).min(wi - pad * 2 - (col2 - pad));
 
         theme_ts::draw_checkbox(surf, sx, ay0 + (fh - csz) / 2, csz, delay_on, delay_en, pal);
         theme_ts::draw_text_top(
             surf,
             text,
-            "Delay task for:",
+            lbl_delay,
             sx + csz + theme_ts::px(7, scale),
             ay0 + (fh - lh) / 2,
             FontRole::UiRegular,
@@ -3263,14 +3434,14 @@ pub fn show_trigger_dialog(
         );
         hts.delay_chk = Rect::new(sx, ay0, col2 - sx - 4, fh);
         hts.delay_combo = Rect::new(col2, ay0, cw2, fh);
-        draw_combo(surf, text, hts.delay_combo, DELAYS[delay_idx].1, delay_en, false, scale, pal);
+        draw_combo(surf, text, hts.delay_combo, crate::i18n::tr(DELAYS[delay_idx].1), delay_en, false, scale, pal);
 
         let ay1 = ay0 + fh + theme_ts::px(6, scale);
         theme_ts::draw_checkbox(surf, sx, ay1 + (fh - csz) / 2, csz, repeat_on, editable, pal);
         theme_ts::draw_text_top(
             surf,
             text,
-            "Repeat every:",
+            lbl_rep,
             sx + csz + theme_ts::px(7, scale),
             ay1 + (fh - lh) / 2,
             FontRole::UiRegular,
@@ -3280,22 +3451,26 @@ pub fn show_trigger_dialog(
         );
         hts.rep_chk = Rect::new(sx, ay1, col2 - sx - 4, fh);
         hts.rep_combo = Rect::new(col2, ay1, cw2, fh);
-        draw_combo(surf, text, hts.rep_combo, SPANS[repeat_idx].1, editable, false, scale, pal);
+        draw_combo(surf, text, hts.rep_combo, crate::i18n::tr(SPANS[repeat_idx].1), editable, false, scale, pal);
 
         if !error.is_empty() {
-            draw_clipped_text(surf, text, error, pad, hi - strip_h - lh - theme_ts::px(6, scale), wi - pad * 2, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
+            let err_tr = crate::i18n::translate_error(error);
+            draw_clipped_text(surf, text, &err_tr, pad, hi - strip_h - lh - theme_ts::px(6, scale), wi - pad * 2, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
         }
 
         let sy = hi - strip_h;
         surf.fill_rect(0, sy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, sy, wi, theme_ts::px(1, scale).max(1), pal.hairline);
-        let bw = theme_ts::px(84, scale);
+        let ok_lbl = crate::i18n::tr("OK");
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let ok_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
         let bh = theme_ts::px(30, scale);
         let by = sy + (strip_h - bh) / 2;
-        hts.cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        hts.ok_r = Rect::new(hts.cancel_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
-        draw_button(surf, text, hts.ok_r, "OK", editable, false, editable, scale, pal);
-        draw_button(surf, text, hts.cancel_r, "Cancel", false, false, true, scale, pal);
+        hts.cancel_r = Rect::new(wi - pad - can_w, by, can_w, bh);
+        hts.ok_r = Rect::new(hts.cancel_r.x - theme_ts::px(10, scale) - ok_w, by, ok_w, bh);
+        draw_button(surf, text, hts.ok_r, ok_lbl, editable, false, editable, scale, pal);
+        draw_button(surf, text, hts.cancel_r, can_lbl, false, false, true, scale, pal);
         hts
     };
 
@@ -3501,9 +3676,9 @@ pub fn show_action_dialog(
 ) -> Option<ActionSpec> {
     let init = existing.cloned().unwrap_or_default();
     let title = if existing.is_some() {
-        "Edit Action"
+        crate::i18n::tr("Edit Action")
     } else {
-        "New Action"
+        crate::i18n::tr("New Action")
     };
     let w = theme_ts::px(480, scale) as u32;
     let h = theme_ts::px(310, scale) as u32;
@@ -3535,44 +3710,50 @@ pub fn show_action_dialog(
         let fh = theme_ts::px(30, scale);
         let strip_h = theme_ts::px(52, scale);
         let iw = wi - pad * 2;
-        let browse_w = theme_ts::px(86, scale);
+        let browse_lbl = crate::i18n::tr("Browse...");
+        let browse_w = theme_ts::px(86, scale)
+            .max(theme_ts::measure_text(text, browse_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(22, scale));
         let browse_gap = theme_ts::px(8, scale);
         surf.clear(pal.canvas);
 
         let mut y = pad;
-        theme_ts::draw_text_top(surf, text, "Program / script", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("Program / script"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
         y += lh + theme_ts::px(5, scale);
         let r_prog = Rect::new(pad, y, (iw - browse_w - browse_gap).max(theme_ts::px(120, scale)), fh);
         let r_browse = Rect::new(r_prog.x + r_prog.w + browse_gap, y, browse_w, fh);
-        draw_text_field_ph(surf, text, r_prog, prog, "/usr/bin/my-script.sh", focus == 0, editable, scale, pal);
-        draw_button(surf, text, r_browse, "Browse...", false, false, editable, scale, pal);
+        draw_text_field_ph(surf, text, r_prog, prog, crate::i18n::tr("/usr/bin/my-script.sh"), focus == 0, editable, scale, pal);
+        draw_button(surf, text, r_browse, browse_lbl, false, false, editable, scale, pal);
         y += fh + theme_ts::px(12, scale);
 
-        theme_ts::draw_text_top(surf, text, "Arguments (optional)", pad, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("Arguments (optional)"), pad, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
         y += lh + theme_ts::px(5, scale);
         let r_args = Rect::new(pad, y, iw, fh);
         draw_text_field(surf, text, r_args, args, focus == 1, editable, scale, pal);
         y += fh + theme_ts::px(12, scale);
 
-        theme_ts::draw_text_top(surf, text, "Working directory (optional)", pad, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("Working directory (optional)"), pad, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
         y += lh + theme_ts::px(5, scale);
         let r_sin = Rect::new(pad, y, iw, fh);
         draw_text_field(surf, text, r_sin, start_in, focus == 2, editable, scale, pal);
 
         if !error.is_empty() {
-            draw_clipped_text(surf, text, error, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
+            let err_tr = crate::i18n::translate_error(error);
+            draw_clipped_text(surf, text, &err_tr, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
         }
 
         let bsy = hi - strip_h;
         surf.fill_rect(0, bsy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, bsy, wi, theme_ts::px(1, scale).max(1), pal.hairline);
-        let bw = theme_ts::px(84, scale);
+        let ok_lbl = crate::i18n::tr("OK");
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let ok_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
         let bh = theme_ts::px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
-        let cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
-        draw_button(surf, text, ok_r, "OK", editable, false, editable, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", false, false, true, scale, pal);
+        let cancel_r = Rect::new(wi - pad - can_w, by, can_w, bh);
+        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - ok_w, by, ok_w, bh);
+        draw_button(surf, text, ok_r, ok_lbl, editable, false, editable, scale, pal);
+        draw_button(surf, text, cancel_r, can_lbl, false, false, true, scale, pal);
         (r_prog, r_browse, r_args, r_sin, ok_r, cancel_r)
     };
 
@@ -3716,9 +3897,14 @@ pub fn show_basic_wizard(
 ) -> Option<WizardResult> {
     let w = theme_ts::px(640, scale) as u32;
     let h = theme_ts::px(460, scale) as u32;
-    let Ok((mwin, gc, depth)) =
-        spawn_modal_window(conn, screen_num, parent, w, h, "Create Basic Task Wizard")
-    else {
+    let Ok((mwin, gc, depth)) = spawn_modal_window(
+        conn,
+        screen_num,
+        parent,
+        w,
+        h,
+        crate::i18n::tr("Create Basic Task Wizard"),
+    ) else {
         return None;
     };
     let mut surf = ShmSurface::new(conn);
@@ -3844,12 +4030,12 @@ pub fn show_basic_wizard(
 
         let k_lbl = kind_label(kind_names[trig_kind]);
         let heads = [
-            "Create a Basic Task",
-            "Task Trigger",
+            crate::i18n::tr("Create a Basic Task"),
+            crate::i18n::tr("Task Trigger"),
             k_lbl,
-            "Action",
-            "Start a Program",
-            "Summary",
+            crate::i18n::tr("Action"),
+            crate::i18n::tr("Start a Program"),
+            crate::i18n::tr("Summary"),
         ];
         theme_ts::draw_text_top(
             surf,
@@ -3866,12 +4052,12 @@ pub fn show_basic_wizard(
         surf.fill_rect(0, head_h, side_w, hi - head_h - strip_h, pal.sidebar);
         surf.fill_rect(side_w, head_h, bdr, hi - head_h - strip_h, pal.hairline);
         let steps = [
-            "Name",
-            "Trigger",
+            crate::i18n::tr("Name"),
+            crate::i18n::tr("Trigger"),
             k_lbl,
-            "Action",
-            "Program",
-            "Finish",
+            crate::i18n::tr("Action"),
+            crate::i18n::tr("Program"),
+            crate::i18n::tr("Finish"),
         ];
         let mut sy = head_h + theme_ts::px(14, scale);
         for (i, &st_name) in steps.iter().enumerate() {
@@ -3880,22 +4066,25 @@ pub fn show_basic_wizard(
             }
             let active = i == page;
             if active {
+                let sw_box = side_w - theme_ts::px(16, scale);
+                let sh_box = lh + theme_ts::px(8, scale);
                 theme_ts::fill_rounded_rect(
                     surf,
                     theme_ts::px(8, scale),
                     sy - theme_ts::px(4, scale),
-                    side_w - theme_ts::px(16, scale),
-                    lh + theme_ts::px(8, scale),
-                    theme_ts::px(6, scale),
+                    sw_box,
+                    sh_box,
+                    pal.radius(6, sw_box, sh_box, scale),
                     pal.accent_soft,
                 );
             }
-            theme_ts::draw_text_top(
+            draw_clipped_text(
                 surf,
                 text,
                 st_name,
                 theme_ts::px(16, scale),
                 sy,
+                side_w - theme_ts::px(24, scale),
                 if active { FontRole::UiBold } else { FontRole::UiRegular },
                 UI_LPX,
                 scale,
@@ -3910,26 +4099,26 @@ pub fn show_basic_wizard(
 
         match page {
             0 => {
-                theme_ts::draw_text_top(surf, text, "Name", bx, y, FontRole::UiBold, 11.5, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Name"), bx, y, FontRole::UiBold, 11.5, scale, pal.text);
                 y += lh + theme_ts::px(5, scale);
                 hts.f0 = Rect::new(bx, y, bw, fh);
                 draw_text_field(surf, text, hts.f0, name, focus == 0, true, scale, pal);
                 y += fh + theme_ts::px(12, scale);
-                theme_ts::draw_text_top(surf, text, "Description", bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Description"), bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
                 y += lh + theme_ts::px(5, scale);
                 hts.f1 = Rect::new(bx, y, bw, theme_ts::px(90, scale));
                 draw_text_field(surf, text, hts.f1, desc, focus == 1, true, scale, pal);
             }
             1 => {
-                theme_ts::draw_text_top(surf, text, "When do you want the task to start?", bx, y, FontRole::UiBold, UI_LPX, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("When do you want the task to start?"), bx, y, FontRole::UiBold, UI_LPX, scale, pal.text);
                 y += lh + theme_ts::px(12, scale);
                 let opts = [
-                    "Daily",
-                    "Weekly",
-                    "Monthly",
-                    "One time",
-                    "When the computer starts",
-                    "When I log on",
+                    crate::i18n::tr("Daily"),
+                    crate::i18n::tr("Weekly"),
+                    crate::i18n::tr("Monthly"),
+                    crate::i18n::tr("One time"),
+                    crate::i18n::tr("When the computer starts"),
+                    crate::i18n::tr("When I log on"),
                 ];
                 for (i, &lbl) in opts.iter().enumerate() {
                     theme_ts::draw_radio(surf, bx, y + (lh - csz) / 2, csz, trig_kind == i, true, pal);
@@ -3940,10 +4129,10 @@ pub fn show_basic_wizard(
             }
             2 => {
                 let heading = match trig_kind {
-                    0 => "Start every day at:",
-                    1 => "Start at this time on the selected days:",
-                    2 => "Start on day 1 of every month at:",
-                    _ => "Start once at:",
+                    0 => crate::i18n::tr("Start every day at:"),
+                    1 => crate::i18n::tr("Start at this time on the selected days:"),
+                    2 => crate::i18n::tr("Start on day 1 of every month at:"),
+                    _ => crate::i18n::tr("Start once at:"),
                 };
                 theme_ts::draw_text_top(surf, text, heading, bx, y, FontRole::UiBold, UI_LPX, scale, pal.text);
                 y += lh + theme_ts::px(12, scale);
@@ -3957,38 +4146,40 @@ pub fn show_basic_wizard(
                 draw_text_field(surf, text, hts.f1, time_fld, focus == 1 || trig_kind != 3, true, scale, pal);
                 y += fh + theme_ts::px(14, scale);
                 if trig_kind == 1 {
-                    let cw = theme_ts::px(108, scale);
+                    let cw = bw / 4;
                     for i in 0..7 {
                         let gx = bx + (i as i32 % 4) * cw;
                         let gy = y + (i as i32 / 4) * theme_ts::px(26, scale);
                         theme_ts::draw_checkbox(surf, gx, gy + (lh - csz) / 2, csz, days[i], true, pal);
-                        theme_ts::draw_text_top(surf, text, sched::DAYS[i], gx + csz + theme_ts::px(6, scale), gy, FontRole::UiRegular, UI_LPX, scale, pal.text);
+                        draw_clipped_text(surf, text, crate::i18n::day_name(i), gx + csz + theme_ts::px(6, scale), gy, cw - csz - theme_ts::px(10, scale), FontRole::UiRegular, UI_LPX, scale, pal.text);
                         hts.days_r[i] = Rect::new(gx, gy, cw - 4, theme_ts::px(24, scale));
                     }
                 }
             }
             3 => {
-                theme_ts::draw_text_top(surf, text, "Action to perform:", bx, y, FontRole::UiBold, UI_LPX, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Action to perform:"), bx, y, FontRole::UiBold, UI_LPX, scale, pal.text);
                 y += lh + theme_ts::px(12, scale);
                 theme_ts::draw_radio(surf, bx, y + (lh - csz) / 2, csz, true, true, pal);
-                theme_ts::draw_text_top(surf, text, "Start a program", bx + csz + theme_ts::px(8, scale), y, FontRole::UiRegular, UI_LPX, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Start a program"), bx + csz + theme_ts::px(8, scale), y, FontRole::UiRegular, UI_LPX, scale, pal.text);
             }
             4 => {
-                let browse_w = theme_ts::px(82, scale);
+                let browse_lbl = crate::i18n::tr("Browse...");
+                let browse_w = theme_ts::px(82, scale)
+                    .max(theme_ts::measure_text(text, browse_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(22, scale));
                 let browse_gap = theme_ts::px(8, scale);
-                theme_ts::draw_text_top(surf, text, "Program / script", bx, y, FontRole::UiBold, 11.5, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Program / script"), bx, y, FontRole::UiBold, 11.5, scale, pal.text);
                 y += lh + theme_ts::px(5, scale);
                 hts.f0 = Rect::new(bx, y, (bw - browse_w - browse_gap).max(theme_ts::px(100, scale)), fh);
                 hts.browse_r = Rect::new(hts.f0.x + hts.f0.w + browse_gap, y, browse_w, fh);
                 draw_text_field(surf, text, hts.f0, prog, focus == 0, true, scale, pal);
-                draw_button(surf, text, hts.browse_r, "Browse...", false, false, true, scale, pal);
+                draw_button(surf, text, hts.browse_r, browse_lbl, false, false, true, scale, pal);
                 y += fh + theme_ts::px(10, scale);
-                theme_ts::draw_text_top(surf, text, "Arguments (optional)", bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Arguments (optional)"), bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
                 y += lh + theme_ts::px(5, scale);
                 hts.f1 = Rect::new(bx, y, bw, fh);
                 draw_text_field(surf, text, hts.f1, args, focus == 1, true, scale, pal);
                 y += fh + theme_ts::px(10, scale);
-                theme_ts::draw_text_top(surf, text, "Working directory (optional)", bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Working directory (optional)"), bx, y, FontRole::UiBold, 11.5, scale, pal.text_dim);
                 y += lh + theme_ts::px(5, scale);
                 hts.f2 = Rect::new(bx, y, bw, fh);
                 draw_text_field(surf, text, hts.f2, start_in, focus == 2, true, scale, pal);
@@ -3996,41 +4187,53 @@ pub fn show_basic_wizard(
             _ => {
                 let sp = build_spec(name, desc, trig_kind, date_fld, time_fld, days, prog, args, start_in);
                 let rows = [
-                    ("Name:", sp.name.clone()),
-                    ("Trigger:", units::trigger_spec_text(&sp.triggers[0])),
-                    ("Action:", units::action_text(&sp.actions[0])),
+                    (crate::i18n::tr("Name:"), sp.name.clone()),
+                    (crate::i18n::tr("Trigger:"), crate::i18n::translate_sched_text(&units::trigger_spec_text(&sp.triggers[0]))),
+                    (crate::i18n::tr("Action:"), units::action_text(&sp.actions[0])),
                 ];
+                let kw = rows
+                    .iter()
+                    .map(|(k, _)| theme_ts::measure_text(text, k, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(12, scale))
+                    .max()
+                    .unwrap_or(0)
+                    .max(theme_ts::px(80, scale));
                 for (k, v) in rows {
                     theme_ts::draw_text_top(surf, text, k, bx, y, FontRole::UiBold, UI_LPX, scale, pal.text_dim);
-                    for l in wrap_lines(text, &v, bw - theme_ts::px(84, scale), FontRole::UiRegular, UI_LPX, scale) {
-                        theme_ts::draw_text_top(surf, text, &l, bx + theme_ts::px(80, scale), y, FontRole::UiRegular, UI_LPX, scale, pal.text);
+                    for l in wrap_lines(text, &v, bw - kw - theme_ts::px(4, scale), FontRole::UiRegular, UI_LPX, scale) {
+                        theme_ts::draw_text_top(surf, text, &l, bx + kw, y, FontRole::UiRegular, UI_LPX, scale, pal.text);
                         y += lh + theme_ts::px(3, scale);
                     }
                     y += theme_ts::px(6, scale);
                 }
                 let cy = hi - strip_h - theme_ts::px(42, scale);
                 theme_ts::draw_checkbox(surf, bx, cy + (lh - csz) / 2, csz, open_props, true, pal);
-                theme_ts::draw_text_top(surf, text, "Open Properties after creation", bx + csz + theme_ts::px(8, scale), cy, FontRole::UiRegular, UI_LPX, scale, pal.text);
+                theme_ts::draw_text_top(surf, text, crate::i18n::tr("Open Properties after creation"), bx + csz + theme_ts::px(8, scale), cy, FontRole::UiRegular, UI_LPX, scale, pal.text);
                 hts.open_chk = Rect::new(bx, cy, bw, lh.max(csz) + theme_ts::px(4, scale));
             }
         }
 
         if !error.is_empty() {
-            draw_clipped_text(surf, text, error, bx, hi - strip_h - lh - theme_ts::px(6, scale), bw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
+            let err_tr = crate::i18n::translate_error(error);
+            draw_clipped_text(surf, text, &err_tr, bx, hi - strip_h - lh - theme_ts::px(6, scale), bw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
         }
 
         let bsy = hi - strip_h;
         surf.fill_rect(0, bsy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, bsy, wi, bdr, pal.hairline);
-        let btw = theme_ts::px(84, scale);
+        let back_lbl = crate::i18n::tr("Back");
+        let next_lbl = if page == 5 { crate::i18n::tr("Finish") } else { crate::i18n::tr("Next") };
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let next_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, next_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
+        let back_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, back_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
         let bth = theme_ts::px(30, scale);
         let bty = bsy + (strip_h - bth) / 2;
-        hts.cancel_r = Rect::new(wi - pad - btw, bty, btw, bth);
-        hts.next_r = Rect::new(hts.cancel_r.x - theme_ts::px(8, scale) - btw, bty, btw, bth);
-        hts.back_r = Rect::new(hts.next_r.x - theme_ts::px(8, scale) - btw, bty, btw, bth);
-        draw_button(surf, text, hts.back_r, "Back", false, false, page > 0, scale, pal);
-        draw_button(surf, text, hts.next_r, if page == 5 { "Finish" } else { "Next" }, true, false, true, scale, pal);
-        draw_button(surf, text, hts.cancel_r, "Cancel", false, false, true, scale, pal);
+        hts.cancel_r = Rect::new(wi - pad - can_w, bty, can_w, bth);
+        hts.next_r = Rect::new(hts.cancel_r.x - theme_ts::px(8, scale) - next_w, bty, next_w, bth);
+        hts.back_r = Rect::new(hts.next_r.x - theme_ts::px(8, scale) - back_w, bty, back_w, bth);
+        draw_button(surf, text, hts.back_r, back_lbl, false, false, page > 0, scale, pal);
+        draw_button(surf, text, hts.next_r, next_lbl, true, false, true, scale, pal);
+        draw_button(surf, text, hts.cancel_r, can_lbl, false, false, true, scale, pal);
         hts
     };
 
@@ -4201,7 +4404,7 @@ pub fn show_timer_edit_dialog(
 ) -> Option<TimerEditValue> {
     let w = theme_ts::px(560, scale) as u32;
     let h = theme_ts::px(440, scale) as u32;
-    let title = format!("Edit {}", task.name);
+    let title = crate::i18n::format_edit_title(&task.name);
     let Ok((mwin, gc, depth)) = spawn_modal_window(conn, screen_num, parent, w, h, &title) else {
         return None;
     };
@@ -4235,13 +4438,8 @@ pub fn show_timer_edit_dialog(
             .to_string_lossy()
             .into_owned()
     };
-    let mut note = format!(
-        "Writes a drop-in to {where_path} (original unit {} is untouched).",
-        if task.fragment.is_empty() { &task.unit } else { &task.fragment }
-    );
-    if task.scope == "system" {
-        note.push_str(" System timers require polkit authentication.");
-    }
+    let orig_unit = if task.fragment.is_empty() { &task.unit } else { &task.fragment };
+    let note = crate::i18n::format_timer_dropin_note(&where_path, orig_unit, task.scope == "system");
 
     let preview_words = |s: &str| -> String {
         let mut sec: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -4254,9 +4452,12 @@ pub fn show_timer_edit_dialog(
         }
         let tr = sched::timer_triggers(&sec, task.scope == "user");
         if tr.is_empty() {
-            "No trigger.".to_string()
+            crate::i18n::tr("No trigger.").to_string()
         } else {
-            tr.into_iter().map(|(t, _)| t).collect::<Vec<_>>().join(" · ")
+            tr.into_iter()
+                .map(|(t, _)| crate::i18n::translate_sched_text(&t))
+                .collect::<Vec<_>>()
+                .join(" · ")
         }
     };
 
@@ -4281,7 +4482,7 @@ pub fn show_timer_edit_dialog(
         surf.clear(pal.canvas);
 
         let mut y = pad;
-        theme_ts::draw_text_top(surf, text, "Timer directives (OnCalendar=, OnBootSec=, OnStartupSec=...)", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+        draw_clipped_text(surf, text, crate::i18n::tr("Timer directives (OnCalendar=, OnBootSec=, OnStartupSec=...)"), pad, y, iw, FontRole::UiBold, 11.5, scale, pal.text);
         y += lh + theme_ts::px(6, scale);
         let r_sched = Rect::new(pad, y, iw, theme_ts::px(82, scale));
         draw_text_field(surf, text, r_sched, sched_fld, focus == 0, true, scale, pal);
@@ -4291,19 +4492,20 @@ pub fn show_timer_edit_dialog(
         draw_clipped_text(surf, text, &prev, pad, y, iw, FontRole::UiRegular, 11.0, scale, pal.accent);
         y += lh + theme_ts::px(12, scale);
 
-        theme_ts::draw_text_top(surf, text, "Command / ExecStart", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("Command / ExecStart"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
         y += lh + theme_ts::px(5, scale);
         let r_cmd = Rect::new(pad, y, iw, fh);
         draw_text_field(surf, text, r_cmd, cmd_fld, focus == 1, cmd_enabled, scale, pal);
         y += fh + theme_ts::px(12, scale);
 
         theme_ts::draw_checkbox(surf, pad, y + (lh - csz) / 2, csz, persistent, true, pal);
-        theme_ts::draw_text_top(
+        draw_clipped_text(
             surf,
             text,
-            "Run missed starts as soon as possible (Persistent=true)",
+            crate::i18n::tr("Run missed starts as soon as possible (Persistent=true)"),
             pad + csz + theme_ts::px(8, scale),
             y,
+            iw - csz - theme_ts::px(10, scale),
             FontRole::UiRegular,
             UI_LPX,
             scale,
@@ -4312,11 +4514,13 @@ pub fn show_timer_edit_dialog(
         let r_pers = Rect::new(pad, y, iw, lh.max(csz) + theme_ts::px(4, scale));
         y += lh + theme_ts::px(12, scale);
 
-        theme_ts::draw_text_top(surf, text, "Random delay:", pad, y + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text);
-        let dx = pad + theme_ts::px(106, scale);
+        let dlbl = crate::i18n::tr("Random delay:");
+        theme_ts::draw_text_top(surf, text, dlbl, pad, y + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text);
+        let dlw = theme_ts::measure_text(text, dlbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(10, scale);
+        let dx = pad + theme_ts::px(106, scale).max(dlw);
         let r_delay = Rect::new(dx, y, theme_ts::px(90, scale), fh);
         draw_text_field(surf, text, r_delay, delay_fld, focus == 2, true, scale, pal);
-        theme_ts::draw_text_top(surf, text, "seconds", dx + theme_ts::px(98, scale), y + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("seconds"), dx + theme_ts::px(98, scale), y + (fh - lh) / 2, FontRole::UiRegular, UI_LPX, scale, pal.text_dim);
         y += fh + theme_ts::px(12, scale);
 
         for l in wrap_lines(text, &note, iw, FontRole::UiRegular, 11.0, scale) {
@@ -4328,19 +4532,23 @@ pub fn show_timer_edit_dialog(
         }
 
         if !error.is_empty() {
-            draw_clipped_text(surf, text, error, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
+            let err_tr = crate::i18n::translate_error(error);
+            draw_clipped_text(surf, text, &err_tr, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
         }
 
         let bsy = hi - strip_h;
         surf.fill_rect(0, bsy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, bsy, wi, theme_ts::px(1, scale).max(1), pal.hairline);
-        let bw = theme_ts::px(88, scale);
+        let ok_lbl = crate::i18n::tr("Save");
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(88, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let ok_w = theme_ts::px(88, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
         let bh = theme_ts::px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
-        let cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
-        draw_button(surf, text, ok_r, "Save", true, false, true, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", false, false, true, scale, pal);
+        let cancel_r = Rect::new(wi - pad - can_w, by, can_w, bh);
+        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - ok_w, by, ok_w, bh);
+        draw_button(surf, text, ok_r, ok_lbl, true, false, true, scale, pal);
+        draw_button(surf, text, cancel_r, can_lbl, false, false, true, scale, pal);
         (r_sched, r_cmd, r_pers, r_delay, ok_r, cancel_r)
     };
 
@@ -4469,7 +4677,7 @@ pub fn show_cron_edit_dialog(
     let c = task.cron.as_ref()?;
     let w = theme_ts::px(520, scale) as u32;
     let h = theme_ts::px(if c.system { 330 } else { 280 }, scale) as u32;
-    let title = format!("Edit {}", task.name);
+    let title = crate::i18n::format_edit_title(&task.name);
     let Ok((mwin, gc, depth)) = spawn_modal_window(conn, screen_num, parent, w, h, &title) else {
         return None;
     };
@@ -4483,11 +4691,7 @@ pub fn show_cron_edit_dialog(
     let mut focus = 0usize;
     let mut error = String::new();
 
-    let where_str = if c.system { c.etc.as_str() } else { "your crontab" };
-    let mut note = format!("Updates line {} of {where_str} (backed up first).", c.line);
-    if c.system {
-        note.push_str(" System cron edits require polkit authentication.");
-    }
+    let note = crate::i18n::format_cron_edit_note(c.line, c.system, &c.etc);
 
     let paint = |surf: &mut ShmSurface,
                  text: &mut TextEngine,
@@ -4507,26 +4711,28 @@ pub fn show_cron_edit_dialog(
         surf.clear(pal.canvas);
 
         let mut y = pad;
-        theme_ts::draw_text_top(surf, text, "Schedule (min hour dom mon dow, or @daily / @reboot)", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+        draw_clipped_text(surf, text, crate::i18n::tr("Schedule (min hour dom mon dow, or @daily / @reboot)"), pad, y, iw, FontRole::UiBold, 11.5, scale, pal.text);
         y += lh + theme_ts::px(5, scale);
         let r_sched = Rect::new(pad, y, iw, fh);
         draw_text_field(surf, text, r_sched, sched_fld, focus == 0, true, scale, pal);
         y += fh + theme_ts::px(5, scale);
 
-        let words = sched::cron_text(&sched_fld.value);
+        let words = crate::i18n::translate_sched_text(&sched::cron_text(&sched_fld.value));
         draw_clipped_text(surf, text, &words, pad, y, iw, FontRole::UiRegular, 11.0, scale, pal.accent);
         y += lh + theme_ts::px(10, scale);
 
         let mut r_user = Rect::default();
         if c.system {
-            theme_ts::draw_text_top(surf, text, "Run as user:", pad, y + (fh - lh) / 2, FontRole::UiBold, 11.5, scale, pal.text);
-            let ux = pad + theme_ts::px(92, scale);
-            r_user = Rect::new(ux, y, iw - theme_ts::px(92, scale), fh);
+            let ulbl = crate::i18n::tr("Run as user:");
+            theme_ts::draw_text_top(surf, text, ulbl, pad, y + (fh - lh) / 2, FontRole::UiBold, 11.5, scale, pal.text);
+            let ulw = theme_ts::measure_text(text, ulbl, FontRole::UiBold, 11.5, scale) + theme_ts::px(10, scale);
+            let uoff = theme_ts::px(92, scale).max(ulw);
+            r_user = Rect::new(pad + uoff, y, iw - uoff, fh);
             draw_text_field(surf, text, r_user, user_fld, focus == 1, true, scale, pal);
             y += fh + theme_ts::px(10, scale);
         }
 
-        theme_ts::draw_text_top(surf, text, "Command", pad, y, FontRole::UiBold, 11.5, scale, pal.text);
+        theme_ts::draw_text_top(surf, text, crate::i18n::tr("Command"), pad, y, FontRole::UiBold, 11.5, scale, pal.text);
         y += lh + theme_ts::px(5, scale);
         let r_cmd = Rect::new(pad, y, iw, fh);
         draw_text_field(surf, text, r_cmd, cmd_fld, focus == 2, true, scale, pal);
@@ -4537,19 +4743,23 @@ pub fn show_cron_edit_dialog(
             y += lh + theme_ts::px(2, scale);
         }
         if !error.is_empty() {
-            draw_clipped_text(surf, text, error, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
+            let err_tr = crate::i18n::translate_error(error);
+            draw_clipped_text(surf, text, &err_tr, pad, hi - strip_h - lh - theme_ts::px(6, scale), iw, FontRole::UiBold, 11.5, scale, pal.crimson_fg);
         }
 
         let bsy = hi - strip_h;
         surf.fill_rect(0, bsy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, bsy, wi, theme_ts::px(1, scale).max(1), pal.hairline);
-        let bw = theme_ts::px(88, scale);
+        let ok_lbl = crate::i18n::tr("Save");
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(88, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let ok_w = theme_ts::px(88, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
         let bh = theme_ts::px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
-        let cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
-        draw_button(surf, text, ok_r, "Save", true, false, true, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", false, false, true, scale, pal);
+        let cancel_r = Rect::new(wi - pad - can_w, by, can_w, bh);
+        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - ok_w, by, ok_w, bh);
+        draw_button(surf, text, ok_r, ok_lbl, true, false, true, scale, pal);
+        draw_button(surf, text, cancel_r, can_lbl, false, false, true, scale, pal);
         (r_sched, r_user, r_cmd, ok_r, cancel_r)
     };
 
@@ -4760,13 +4970,16 @@ fn show_path_input_dialog(
         let bsy = hi - strip_h;
         surf.fill_rect(0, bsy, wi, strip_h, pal.sidebar);
         surf.fill_rect(0, bsy, wi, theme_ts::px(1, scale).max(1), pal.hairline);
-        let bw = theme_ts::px(84, scale);
+        let ok_lbl = crate::i18n::tr("OK");
+        let can_lbl = crate::i18n::tr("Cancel");
+        let can_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, can_lbl, FontRole::UiRegular, UI_LPX, scale) + theme_ts::px(24, scale));
+        let ok_w = theme_ts::px(84, scale).max(theme_ts::measure_text(text, ok_lbl, FontRole::UiBold, UI_LPX, scale) + theme_ts::px(24, scale));
         let bh = theme_ts::px(30, scale);
         let by = bsy + (strip_h - bh) / 2;
-        let cancel_r = Rect::new(wi - pad - bw, by, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - bw, by, bw, bh);
-        draw_button(surf, text, ok_r, "OK", true, false, true, scale, pal);
-        draw_button(surf, text, cancel_r, "Cancel", false, false, true, scale, pal);
+        let cancel_r = Rect::new(wi - pad - can_w, by, can_w, bh);
+        let ok_r = Rect::new(cancel_r.x - theme_ts::px(10, scale) - ok_w, by, ok_w, bh);
+        draw_button(surf, text, ok_r, ok_lbl, true, false, true, scale, pal);
+        draw_button(surf, text, cancel_r, can_lbl, false, false, true, scale, pal);
         (r_fld, ok_r, cancel_r)
     };
 
@@ -4802,11 +5015,11 @@ fn show_path_input_dialog(
                                 break;
                             }
                             Some(_) => {
-                                error = "Enter an existing folder path.".to_string();
+                                error = crate::i18n::tr("Enter an existing folder path.").to_string();
                                 dirty = true;
                             }
                             None => {
-                                error = "Enter a path.".to_string();
+                                error = crate::i18n::tr("Enter a path.").to_string();
                                 dirty = true;
                             }
                         }
@@ -4827,11 +5040,11 @@ fn show_path_input_dialog(
                                 break;
                             }
                             Some(_) => {
-                                error = "Enter an existing folder path.".to_string();
+                                error = crate::i18n::tr("Enter an existing folder path.").to_string();
                                 dirty = true;
                             }
                             None => {
-                                error = "Enter a path.".to_string();
+                                error = crate::i18n::tr("Enter a path.").to_string();
                                 dirty = true;
                             }
                         }
@@ -4875,11 +5088,12 @@ pub fn pick_export_folder(
     let dir_str = start_dir.to_string_lossy().into_owned();
     let theme_arg = if pal.light { "light" } else { "dark" };
 
+    let exp_title = crate::i18n::tr("Export task to folder");
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--folder",
             "--title",
-            "Export task to folder",
+            exp_title,
             "--dir",
             &dir_str,
             "--theme",
@@ -4911,7 +5125,7 @@ pub fn pick_export_folder(
         .args([
             "--file-selection",
             "--directory",
-            "--title=Export task to folder",
+            &format!("--title={exp_title}"),
             &format!("--filename={with_slash}"),
         ])
         .stdin(Stdio::null())
@@ -4958,8 +5172,8 @@ pub fn pick_export_folder(
         clip,
         scale,
         pal,
-        "Export task to folder",
-        "Destination folder path",
+        exp_title,
+        crate::i18n::tr("Destination folder path"),
         &dir_str,
         true,
         on_parent_expose,
@@ -4987,17 +5201,19 @@ pub fn pick_program_file(
     let dir_str = start_dir.to_string_lossy().into_owned();
     let theme_arg = if pal.light { "light" } else { "dark" };
 
+    let choose_title = crate::i18n::tr("Choose program or script");
+    let all_filter = crate::i18n::tr("All files|*");
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Choose program or script",
+            choose_title,
             "--dir",
             &dir_str,
             "--theme",
             theme_arg,
             "--filter",
-            "All files|*",
+            all_filter,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -5026,7 +5242,7 @@ pub fn pick_program_file(
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Choose program or script",
+            &format!("--title={choose_title}"),
             &format!("--filename={with_slash}"),
         ])
         .stdin(Stdio::null())
@@ -5077,8 +5293,8 @@ pub fn pick_program_file(
         clip,
         scale,
         pal,
-        "Choose program or script",
-        "Program or script path",
+        choose_title,
+        crate::i18n::tr("Program or script path"),
         if current.trim().is_empty() {
             &dir_str
         } else {

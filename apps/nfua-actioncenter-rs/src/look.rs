@@ -3,10 +3,13 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use nfua_common_rs::config;
+use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths;
 use nfua_common_rs::theme;
+use serde_json::{Map, Value};
 
 pub type Rgb = (u8, u8, u8);
 
@@ -237,6 +240,45 @@ pub fn toast_look(light: bool, accent_hex: &str) -> ToastLook {
     }
 }
 
+/// Resolve Code C `ModernTokens` honoring BOTH dark and Cozy Warm / Soft Pastel
+/// `modern_colors` overrides while preventing mismatched dark/light overrides from
+/// bleeding across modes and keeping default Titanium Neon presets pixel-identical.
+pub fn resolve_modern_tokens_with(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = nfua_ui::palette::tokens_for(palette, is_light, accent_hex);
+    tok.apply_overrides(overrides);
+    tok
+}
+
+/// Resolve shell `ModernTokens` from an explicit `shell/theme.json` path.
+pub fn resolve_shell_modern_tokens_from(
+    theme_path: &Path,
+    is_light: bool,
+    accent_hex: &str,
+) -> ModernTokens {
+    let map = config::read(theme_path);
+    let palette = map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    let overrides = map
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    resolve_modern_tokens_with(palette, is_light, accent_hex, &overrides)
+}
+
+/// Resolve live shell `ModernTokens` from the active `shell/theme.json`.
+pub fn resolve_shell_modern_tokens(is_light: bool, accent_hex: &str) -> ModernTokens {
+    resolve_shell_modern_tokens_from(&theme::theme_file(), is_light, accent_hex)
+}
+
 // ---------------------------------------------------------------------------
 // Taskbar Geometry Contract (taskbar_geom.py)
 // ---------------------------------------------------------------------------
@@ -354,6 +396,7 @@ pub fn resolve_toast_corner<'a>(setting: &'a str, bar_edge: &str) -> &'a str {
 }
 
 /// Physical `(x, y)` positions for toasts (oldest first, newest nearest corner).
+#[allow(clippy::too_many_arguments)]
 pub fn toast_spots_phys(
     scr_w: i32,
     scr_h: i32,

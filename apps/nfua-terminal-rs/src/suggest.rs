@@ -11,6 +11,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths;
 
 const SHELL_BUILTINS: &[&str] = &[
@@ -55,6 +56,7 @@ impl LocalSuggester {
                 let t = line.trim();
                 if t.len() >= 2
                     && !t.starts_with('#')
+                    && !has_control_chars(t)
                     && !is_sensitive_command(t)
                     && seen.insert(t.to_string())
                 {
@@ -76,7 +78,7 @@ impl LocalSuggester {
                 if let Ok(rd) = fs::read_dir(PathBuf::from(dir)) {
                     for ent in rd.flatten() {
                         if let Some(nm) = ent.file_name().to_str() {
-                            if nm.len() >= 2 && !nm.starts_with('.') {
+                            if nm.len() >= 2 && !nm.starts_with('.') && !has_control_chars(nm) {
                                 bins_set.insert(nm.to_string());
                             }
                         }
@@ -96,7 +98,11 @@ impl LocalSuggester {
     /// Record a freshly executed command into the front of the in-memory history.
     pub fn record_session_command(&mut self, cmd: &str) {
         let t = cmd.trim();
-        if t.len() < 2 || is_sensitive_command(t) || is_password_prompt_line(t) {
+        if t.len() < 2
+            || has_control_chars(t)
+            || is_sensitive_command(t)
+            || is_password_prompt_line(t)
+        {
             return;
         }
         if let Some(pos) = self.history.iter().position(|h| h == t) {
@@ -175,20 +181,20 @@ impl LocalSuggester {
 
     /// Return ONLY the remaining ghost suffix to display after `typed`!
     pub fn ghost_suffix(&self, typed: &str) -> Option<String> {
-        if typed.is_empty() || typed.len() > 160 {
+        if typed.is_empty() || typed.len() > 160 || has_control_chars(typed) {
             return None;
         }
         // 1. Most-recent matching command from ~/.bash_history / session history
         for cmd in &self.history {
-            if cmd.len() > typed.len() && cmd.starts_with(typed) {
+            if cmd.len() > typed.len() && cmd.starts_with(typed) && !has_control_chars(cmd) {
                 return Some(cmd[typed.len()..].to_string());
             }
         }
         // 2. If single word (no spaces), match `$PATH` executables & builtins
         if !typed.contains(' ') && typed.len() >= 2 {
             for bin in &self.path_bins {
-                if bin.len() > typed.len() && bin.starts_with(typed) {
-                    return Some(bin[typed.len()..].to_string());
+                if bin.len() > typed.len() && bin.starts_with(typed) && !has_control_chars(bin) {
+                    return Some(escape_shell_completion(&bin[typed.len()..]));
                 }
             }
         }
@@ -197,7 +203,7 @@ impl LocalSuggester {
 
     /// Build ranked interactive completion candidates (history, subcommands, flags, local paths, `$PATH` bins).
     pub fn popup_candidates(&self, typed: &str, cwd: &Path, limit: usize) -> Vec<SuggestionItem> {
-        if typed.is_empty() || typed.len() > 160 || limit == 0 {
+        if typed.is_empty() || typed.len() > 160 || limit == 0 || has_control_chars(typed) {
             return Vec::new();
         }
         let mut out: Vec<SuggestionItem> = Vec::new();
@@ -205,7 +211,11 @@ impl LocalSuggester {
 
         // 1. Recent history matches
         for cmd in &self.history {
-            if cmd.len() > typed.len() && cmd.starts_with(typed) && seen.insert(cmd.clone()) {
+            if cmd.len() > typed.len()
+                && cmd.starts_with(typed)
+                && !has_control_chars(cmd)
+                && seen.insert(cmd.clone())
+            {
                 out.push(SuggestionItem {
                     insert_suffix: cmd[typed.len()..].to_string(),
                     display: cmd.clone(),
@@ -266,6 +276,9 @@ impl LocalSuggester {
                     let mut names: Vec<(String, bool)> = Vec::new();
                     for ent in rd.flatten() {
                         if let Some(nm) = ent.file_name().to_str() {
+                            if has_control_chars(nm) {
+                                continue;
+                            }
                             if nm.starts_with(prefix_name)
                                 && (prefix_name.starts_with('.') || !nm.starts_with('.'))
                             {
@@ -276,11 +289,11 @@ impl LocalSuggester {
                     }
                     names.sort_by(|a, b| a.0.cmp(&b.0));
                     for (nm, is_dir) in names {
-                        let suffix_base = &nm[prefix_name.len()..];
+                        let suffix_base = escape_shell_completion(&nm[prefix_name.len()..]);
                         let suffix = if is_dir {
                             format!("{suffix_base}/")
                         } else {
-                            suffix_base.to_string()
+                            suffix_base
                         };
                         if suffix.is_empty() {
                             continue;
@@ -304,9 +317,13 @@ impl LocalSuggester {
         // 3. Single-word `$PATH` executables & builtins
         if !typed.contains(' ') {
             for bin in &self.path_bins {
-                if bin.len() > typed.len() && bin.starts_with(typed) && seen.insert(bin.clone()) {
+                if bin.len() > typed.len()
+                    && bin.starts_with(typed)
+                    && !has_control_chars(bin)
+                    && seen.insert(bin.clone())
+                {
                     out.push(SuggestionItem {
-                        insert_suffix: bin[typed.len()..].to_string(),
+                        insert_suffix: escape_shell_completion(&bin[typed.len()..]),
                         display: bin.clone(),
                         kind: "cmd",
                     });
@@ -451,7 +468,34 @@ fn resolve_path_completion_dir<'a>(cwd: &Path, tok: &'a str) -> (PathBuf, &'a st
     }
 }
 
+/// Returns `true` if `s` contains any ASCII or Unicode control character (C0, DEL, or C1).
+pub fn has_control_chars(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Escape POSIX shell metacharacters in an unquoted completion suffix using backslashes.
+pub fn escape_shell_completion(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if !c.is_ascii()
+            || c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '-' | '_' | '+' | ':' | '@')
+        {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Shell-quote a dropped filesystem path for safe insertion into the terminal prompt.
+/// Uses ANSI-C `$'...'` quoting when control characters (`\r`, `\n`, ESC, etc.) are present
+/// so dropped filenames can never inject newlines or execute commands at the shell prompt.
 pub fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     let safe = !s.is_empty()
@@ -459,7 +503,32 @@ pub fn shell_quote_path(path: &Path) -> String {
             b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b':' | b'@')
         });
     if safe {
-        s.into_owned()
+        return s.into_owned();
+    }
+    let has_ctrl = s.chars().any(|c| c.is_control());
+    if has_ctrl {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push_str("$'");
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\x{:02x}", c as u32);
+                }
+                c if c.is_control() => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
@@ -510,12 +579,20 @@ pub fn inspect_paste(text: &str) -> PasteCheck {
     let line_count = lines.len().max(1);
     if has_nl {
         if lines.len() > 1 {
-            reasons.push(format!(
-                "Contains {} lines (multi-line paste runs commands immediately)",
-                lines.len()
-            ));
+            let base = i18n::tr("Contains a line break (executes immediately upon paste)");
+            let msg = if base == "Contains a line break (executes immediately upon paste)" {
+                format!(
+                    "Contains {} lines (multi-line paste runs commands immediately)",
+                    lines.len()
+                )
+            } else {
+                format!("{base} ({})", lines.len())
+            };
+            reasons.push(msg);
         } else {
-            reasons.push("Contains a line break (executes immediately upon paste)".into());
+            reasons.push(
+                i18n::tr("Contains a line break (executes immediately upon paste)").into(),
+            );
         }
     }
 
@@ -549,47 +626,49 @@ pub fn inspect_paste(text: &str) -> PasteCheck {
             || low.contains("--recursive")
             || low.contains("--force"))
     {
-        reasons.push("Risky command: Recursive/forced delete (`rm -rf`)".into());
+        reasons.push(i18n::tr("Risky command: Recursive/forced delete (`rm -rf`)").into());
     }
     if has_word(&low, "sudo") || has_word(&low, "pkexec") || has_word(&low, "doas") {
-        reasons.push("Risky command: Elevated privilege (`sudo` / `pkexec`)".into());
+        reasons.push(i18n::tr("Risky command: Elevated privilege (`sudo` / `pkexec`)").into());
     }
     if low.contains("mkfs.") || has_word(&low, "mkfs") {
-        reasons.push("Risky command: Filesystem format (`mkfs`)".into());
+        reasons.push(i18n::tr("Risky command: Filesystem format (`mkfs`)").into());
     }
     if has_word(&low, "dd") && (low.contains("if=") || low.contains("of=")) {
-        reasons.push("Risky command: Raw block copy (`dd`)".into());
+        reasons.push(i18n::tr("Risky command: Raw block copy (`dd`)").into());
     }
     if (has_word(&low, "chmod") || has_word(&low, "chown"))
         && (text.contains(" -R") || low.contains("--recursive"))
     {
-        reasons.push("Risky command: Recursive permissions (`chmod -R` / `chown -R`)".into());
+        reasons.push(
+            i18n::tr("Risky command: Recursive permissions (`chmod -R` / `chown -R`)").into(),
+        );
     }
     if (has_word(&low, "curl") || has_word(&low, "wget"))
         && low.contains('|')
         && (low.contains("sh") || low.contains("bash") || low.contains("python"))
     {
-        reasons.push("Risky command: Remote pipe to shell (`curl/wget | sh`)".into());
+        reasons.push(i18n::tr("Risky command: Remote pipe to shell (`curl/wget | sh`)").into());
     }
     if low.contains("> /dev/sd")
         || low.contains(">/dev/sd")
         || low.contains("> /dev/nvme")
         || low.contains(">/dev/nvme")
     {
-        reasons.push("Risky command: Direct block device write (`> /dev/...`)".into());
+        reasons.push(i18n::tr("Risky command: Direct block device write (`> /dev/...`)").into());
     }
     if has_word(&low, "shutdown")
         || has_word(&low, "poweroff")
         || has_word(&low, "reboot")
         || has_word(&low, "halt")
     {
-        reasons.push("Risky command: System power/reboot command".into());
+        reasons.push(i18n::tr("Risky command: System power/reboot command").into());
     }
     if text
         .bytes()
         .any(|b| matches!(b, 0x00..=0x08 | 0x0e..=0x1f | 0x7f))
     {
-        reasons.push("Contains terminal control characters (Escape/Ctrl bytes)".into());
+        reasons.push(i18n::tr("Contains terminal control characters (Escape/Ctrl bytes)").into());
     }
 
     let preview = if text.chars().count() <= 400 {
@@ -640,6 +719,7 @@ pub fn is_reverse_search_line(line: &str) -> bool {
 /// - Suppresses canonical no-echo (`ICANON && !ECHO`, e.g. `sudo`/`ssh`/`passwd`/`read -s`)
 /// - Suppresses raw no-signal mode (`!ISIG`, e.g. fullscreen TUI / vim / htop)
 /// - Also suppresses whenever `ECHO` is off while `ICANON` is on, or raw mode.
+///
 /// Note: interactive bash readline runs in non-canonical mode (`~ICANON, ~ECHO, ISIG`),
 /// while simple shells / cooked PTYs run in (`ICANON, ECHO, ISIG`).
 pub fn pty_allows_suggestions(master_fd: i32) -> bool {
@@ -771,6 +851,25 @@ mod tests {
         // Shell quoting for XDND paths
         assert_eq!(shell_quote_path(Path::new("/tmp/clean.txt")), "/tmp/clean.txt");
         assert_eq!(shell_quote_path(Path::new("/tmp/my file's.txt")), "'/tmp/my file'\\''s.txt'");
+        // Control chars (\r, \n, ESC) MUST use ANSI-C $'...' quoting with zero raw newlines
+        let quoted_nl = shell_quote_path(Path::new("/tmp/evil\r\nwhoami"));
+        assert_eq!(quoted_nl, "$'/tmp/evil\\r\\nwhoami'");
+        assert!(!quoted_nl.contains('\n') && !quoted_nl.contains('\r'));
+        let quoted_esc = shell_quote_path(Path::new("/tmp/a\x1bb'c"));
+        assert_eq!(quoted_esc, "$'/tmp/a\\x1bb\\'c'");
+
+        // Security: skip filenames containing control characters & shell-escape metacharacters
+        let _ = fs::write(dir.join("evil\nrm -rf"), b"x");
+        let _ = fs::write(dir.join("evil\x1b[201~"), b"x");
+        let _ = fs::write(dir.join("evil$(touch pwn).txt"), b"x");
+        let evil_cands = sug.popup_candidates("ls evil", &dir, 7);
+        assert!(evil_cands.iter().all(|c| !has_control_chars(&c.insert_suffix)));
+        assert!(evil_cands.iter().all(|c| !c.display.contains('\n') && !c.display.contains('\x1b')));
+        let meta = evil_cands
+            .iter()
+            .find(|c| c.display == "evil$(touch pwn).txt")
+            .expect("metachar file candidate present");
+        assert_eq!(meta.insert_suffix, r"\$\(touch\ pwn\).txt");
 
         let _ = fs::remove_dir_all(&dir);
     }

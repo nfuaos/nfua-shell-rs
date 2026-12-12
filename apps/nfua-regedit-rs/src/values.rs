@@ -679,7 +679,17 @@ pub const NEW_KINDS: &[NewKindSpec] = &[
 
 // ------------------------------------------------------------------ formatting helpers
 
+/// Maximum GVariant / JSON nesting depth accepted by the parser and codec.
+pub const MAX_PARSE_DEPTH: usize = 128;
+
 fn canonical_json_string(v: &JsonValue) -> String {
+    canonical_json_string_at(v, 0)
+}
+
+fn canonical_json_string_at(v: &JsonValue, depth: usize) -> String {
+    if depth > MAX_PARSE_DEPTH {
+        return serde_json::to_string(v).unwrap_or_default();
+    }
     match v {
         JsonValue::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -691,13 +701,16 @@ fn canonical_json_string(v: &JsonValue) -> String {
                 }
                 out.push_str(&serde_json::to_string(k).unwrap_or_default());
                 out.push_str(": ");
-                out.push_str(&canonical_json_string(&map[*k]));
+                out.push_str(&canonical_json_string_at(&map[*k], depth + 1));
             }
             out.push('}');
             out
         }
         JsonValue::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(canonical_json_string).collect();
+            let parts: Vec<String> = arr
+                .iter()
+                .map(|x| canonical_json_string_at(x, depth + 1))
+                .collect();
             format!("[{}]", parts.join(", "))
         }
         other => serde_json::to_string(other).unwrap_or_default(),
@@ -866,6 +879,13 @@ pub fn is_valid_gvariant_sig(sig: &str) -> bool {
 
 /// Consume one complete GVariant type from the front of `s`, returning `(first_type, rest)`.
 pub fn consume_one_sig(s: &str) -> Option<(&str, &str)> {
+    consume_one_sig_at(s, 0)
+}
+
+fn consume_one_sig_at(s: &str, depth: usize) -> Option<(&str, &str)> {
+    if depth > MAX_PARSE_DEPTH {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -874,14 +894,14 @@ pub fn consume_one_sig(s: &str) -> Option<(&str, &str)> {
         b'b' | b'y' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b's' | b'o' | b'g'
         | b'v' | b'h' => Some((&s[..1], &s[1..])),
         b'a' | b'm' => {
-            let (inner, rest) = consume_one_sig(&s[1..])?;
+            let (inner, rest) = consume_one_sig_at(&s[1..], depth + 1)?;
             let total = 1 + inner.len();
             Some((&s[..total], rest))
         }
         b'(' => {
             let mut pos = 1;
             while pos < s.len() && bytes[pos] != b')' {
-                let (part, _) = consume_one_sig(&s[pos..])?;
+                let (part, _) = consume_one_sig_at(&s[pos..], depth + 1)?;
                 pos += part.len();
             }
             if pos >= s.len() || bytes[pos] != b')' {
@@ -891,12 +911,12 @@ pub fn consume_one_sig(s: &str) -> Option<(&str, &str)> {
             Some((&s[..pos], &s[pos..]))
         }
         b'{' => {
-            let (k, rest1) = consume_one_sig(&s[1..])?;
+            let (k, rest1) = consume_one_sig_at(&s[1..], depth + 1)?;
             // Key must be basic type.
             if k.len() != 1 || !matches!(k.as_bytes()[0], b'b' | b'y' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b's' | b'o' | b'g') {
                 return None;
             }
-            let (v, rest2) = consume_one_sig(rest1)?;
+            let (v, rest2) = consume_one_sig_at(rest1, depth + 1)?;
             if !rest2.starts_with('}') {
                 return None;
             }
@@ -1101,11 +1121,11 @@ impl<'a> GvParser<'a> {
         }
         while self.pos < bytes.len() {
             let b = bytes[self.pos];
-            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_') {
-                self.pos += 1;
-            } else if matches!(b, b'+' | b'-')
-                && self.pos > start
-                && matches!(bytes[self.pos - 1], b'e' | b'E')
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_')
+                || (matches!(b, b'+' | b'-')
+                    && self.pos > start
+                    && matches!(bytes[self.pos - 1], b'e' | b'E'))
             {
                 self.pos += 1;
             } else {
@@ -1149,7 +1169,12 @@ impl<'a> GvParser<'a> {
         GVal::from_int_sig(sig, n)
     }
 
-    fn parse_typed(&mut self, expected_sig: &str) -> Result<GVal, BadValue> {
+    fn parse_typed(&mut self, expected_sig: &str, depth: usize) -> Result<GVal, BadValue> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(BadValue(format!(
+                "GVariant value nested too deeply (max depth {MAX_PARSE_DEPTH})."
+            )));
+        }
         self.skip_ws();
         if let Some(ann) = self.parse_optional_type_prefix()? {
             if ann != expected_sig {
@@ -1182,7 +1207,7 @@ impl<'a> GvParser<'a> {
                 if !self.eat_char('<') {
                     return Err(BadValue("expected '<' for variant".into()));
                 }
-                let inner = self.parse_inferred()?;
+                let inner = self.parse_inferred(depth + 1)?;
                 self.skip_ws();
                 if !self.eat_char('>') {
                     return Err(BadValue("expected '>' closing variant".into()));
@@ -1198,7 +1223,7 @@ impl<'a> GvParser<'a> {
                     });
                 }
                 let _ = self.eat_word("just");
-                let inner = self.parse_typed(elem_sig)?;
+                let inner = self.parse_typed(elem_sig, depth + 1)?;
                 Ok(GVal::Maybe {
                     elem_sig: elem_sig.into(),
                     value: Some(Box::new(inner)),
@@ -1215,12 +1240,12 @@ impl<'a> GvParser<'a> {
                     self.skip_ws();
                     if !self.eat_char('}') {
                         loop {
-                            let k = self.parse_typed(ksig)?;
+                            let k = self.parse_typed(ksig, depth + 1)?;
                             self.skip_ws();
                             if !self.eat_char(':') {
                                 return Err(BadValue("expected ':' in dictionary".into()));
                             }
-                            let v = self.parse_typed(vsig)?;
+                            let v = self.parse_typed(vsig, depth + 1)?;
                             items.push(GVal::DictEntry(Box::new(k), Box::new(v)));
                             self.skip_ws();
                             if self.eat_char(',') {
@@ -1247,7 +1272,7 @@ impl<'a> GvParser<'a> {
                     self.skip_ws();
                     if !self.eat_char(']') {
                         loop {
-                            items.push(self.parse_typed(elem_sig)?);
+                            items.push(self.parse_typed(elem_sig, depth + 1)?);
                             self.skip_ws();
                             if self.eat_char(',') {
                                 self.skip_ws();
@@ -1280,7 +1305,7 @@ impl<'a> GvParser<'a> {
                     }
                 } else {
                     for (i, es) in elem_sigs.iter().enumerate() {
-                        elems.push(self.parse_typed(es)?);
+                        elems.push(self.parse_typed(es, depth + 1)?);
                         self.skip_ws();
                         if i + 1 < elem_sigs.len() {
                             if !self.eat_char(',') {
@@ -1302,12 +1327,12 @@ impl<'a> GvParser<'a> {
                 if !self.eat_char('{') {
                     return Err(BadValue("expected '{' for dict entry".into()));
                 }
-                let k = self.parse_typed(ksig)?;
+                let k = self.parse_typed(ksig, depth + 1)?;
                 self.skip_ws();
                 if !self.eat_char(',') && !self.eat_char(':') {
                     return Err(BadValue("expected ',' or ':' in dict entry".into()));
                 }
-                let v = self.parse_typed(vsig)?;
+                let v = self.parse_typed(vsig, depth + 1)?;
                 self.skip_ws();
                 if !self.eat_char('}') {
                     return Err(BadValue("expected '}' closing dict entry".into()));
@@ -1318,15 +1343,20 @@ impl<'a> GvParser<'a> {
         }
     }
 
-    fn parse_inferred(&mut self) -> Result<GVal, BadValue> {
+    fn parse_inferred(&mut self, depth: usize) -> Result<GVal, BadValue> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(BadValue(format!(
+                "GVariant value nested too deeply (max depth {MAX_PARSE_DEPTH})."
+            )));
+        }
         self.skip_ws();
         if let Some(ann) = self.parse_optional_type_prefix()? {
-            return self.parse_typed(&ann);
+            return self.parse_typed(&ann, depth);
         }
         self.skip_ws();
         match self.peek() {
             Some('\'' | '"') => Ok(GVal::Str(self.parse_string_lit()?)),
-            Some('<') => self.parse_typed("v"),
+            Some('<') => self.parse_typed("v", depth),
             Some('[') => {
                 self.pos += 1;
                 self.skip_ws();
@@ -1336,7 +1366,7 @@ impl<'a> GvParser<'a> {
                         items: Vec::new(),
                     });
                 }
-                let first = self.parse_inferred()?;
+                let first = self.parse_inferred(depth + 1)?;
                 let elem_sig = first.sig();
                 let mut items = vec![first];
                 self.skip_ws();
@@ -1345,7 +1375,7 @@ impl<'a> GvParser<'a> {
                     if self.eat_char(']') {
                         return Ok(GVal::Array { elem_sig, items });
                     }
-                    items.push(self.parse_typed(&elem_sig)?);
+                    items.push(self.parse_typed(&elem_sig, depth + 1)?);
                     self.skip_ws();
                 }
                 if !self.eat_char(']') {
@@ -1361,7 +1391,7 @@ impl<'a> GvParser<'a> {
                 }
                 let mut elems = Vec::new();
                 loop {
-                    elems.push(self.parse_inferred()?);
+                    elems.push(self.parse_inferred(depth + 1)?);
                     self.skip_ws();
                     if self.eat_char(',') {
                         self.skip_ws();
@@ -1411,8 +1441,11 @@ impl<'a> GvParser<'a> {
 }
 
 pub fn parse_gvariant(sig: &str, text: &str) -> Result<GVal, BadValue> {
+    if !is_valid_gvariant_sig(sig) {
+        return Err(BadValue(format!("invalid GVariant type {sig:?}")));
+    }
     let mut p = GvParser::new(text);
-    let val = p.parse_typed(sig)?;
+    let val = p.parse_typed(sig, 0)?;
     p.skip_ws();
     if !p.rest().is_empty() {
         return Err(BadValue(format!("unexpected trailing text: {:?}", p.rest())));
@@ -1424,6 +1457,15 @@ pub fn parse_gvariant(sig: &str, text: &str) -> Result<GVal, BadValue> {
 
 /// Alignment and fixed size (`Some(n)` if fixed-size, `None` if variable-size) for a GVariant type.
 pub fn gvariant_type_info(sig: &str) -> Result<(usize, Option<usize>), BadValue> {
+    gvariant_type_info_at(sig, 0)
+}
+
+fn gvariant_type_info_at(sig: &str, depth: usize) -> Result<(usize, Option<usize>), BadValue> {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(BadValue(format!(
+            "GVariant type nested too deeply (max depth {MAX_PARSE_DEPTH})."
+        )));
+    }
     match sig {
         "b" | "y" => Ok((1, Some(1))),
         "n" | "q" => Ok((2, Some(2))),
@@ -1432,7 +1474,7 @@ pub fn gvariant_type_info(sig: &str) -> Result<(usize, Option<usize>), BadValue>
         "s" | "o" | "g" => Ok((1, None)),
         "v" => Ok((8, None)),
         s if s.starts_with('a') || s.starts_with('m') => {
-            let (align, _) = gvariant_type_info(&s[1..])?;
+            let (align, _) = gvariant_type_info_at(&s[1..], depth + 1)?;
             Ok((align, None))
         }
         s if s.starts_with('(') => {
@@ -1444,7 +1486,7 @@ pub fn gvariant_type_info(sig: &str) -> Result<(usize, Option<usize>), BadValue>
             let mut offset = 0usize;
             let mut fixed = true;
             for e in elems {
-                let (a, fsz) = gvariant_type_info(e)?;
+                let (a, fsz) = gvariant_type_info_at(e, depth + 1)?;
                 max_align = max_align.max(a);
                 if fixed {
                     if let Some(sz) = fsz {
@@ -1462,8 +1504,8 @@ pub fn gvariant_type_info(sig: &str) -> Result<(usize, Option<usize>), BadValue>
         }
         s if s.starts_with('{') => {
             let (ks, vs) = split_dict_sig(s)?;
-            let (ka, ksz) = gvariant_type_info(ks)?;
-            let (va, vsz) = gvariant_type_info(vs)?;
+            let (ka, ksz) = gvariant_type_info_at(ks, depth + 1)?;
+            let (va, vsz) = gvariant_type_info_at(vs, depth + 1)?;
             let max_align = ka.max(va);
             match (ksz, vsz) {
                 (Some(k), Some(v)) => {
@@ -1522,6 +1564,15 @@ fn read_offset(data: &[u8], pos: usize, size: usize) -> Result<usize, BadValue> 
 
 /// Decode little-endian GVariant binary bytes of type `sig`.
 pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
+    decode_gvariant_bytes_at(sig, data, 0)
+}
+
+fn decode_gvariant_bytes_at(sig: &str, data: &[u8], depth: usize) -> Result<GVal, BadValue> {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(BadValue(format!(
+            "GVariant binary value nested too deeply (max depth {MAX_PARSE_DEPTH})."
+        )));
+    }
     match sig {
         "b" => Ok(GVal::Bool(data.first().copied().unwrap_or(0) != 0)),
         "y" => Ok(GVal::Byte(data.first().copied().unwrap_or(0))),
@@ -1599,7 +1650,7 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
             if !is_valid_gvariant_sig(child_sig) {
                 return Err(BadValue(format!("variant invalid signature {child_sig:?}")));
             }
-            let inner = decode_gvariant_bytes(child_sig, &data[..nul])?;
+            let inner = decode_gvariant_bytes_at(child_sig, &data[..nul], depth + 1)?;
             Ok(GVal::Variant(Box::new(inner)))
         }
         s if s.starts_with('m') => {
@@ -1616,7 +1667,7 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
             } else {
                 &data[..data.len() - 1]
             };
-            let inner = decode_gvariant_bytes(elem_sig, child_slice)?;
+            let inner = decode_gvariant_bytes_at(elem_sig, child_slice, depth + 1)?;
             Ok(GVal::Maybe {
                 elem_sig: elem_sig.into(),
                 value: Some(Box::new(inner)),
@@ -1632,12 +1683,12 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
             }
             let (align, fixed_sz) = gvariant_type_info(elem_sig)?;
             if let Some(sz) = fixed_sz {
-                if sz == 0 || data.len() % sz != 0 {
+                if sz == 0 || !data.len().is_multiple_of(sz) {
                     return Err(BadValue("misaligned fixed-size GVariant array".into()));
                 }
                 let mut items = Vec::with_capacity(data.len() / sz);
                 for chunk in data.chunks_exact(sz) {
-                    items.push(decode_gvariant_bytes(elem_sig, chunk)?);
+                    items.push(decode_gvariant_bytes_at(elem_sig, chunk, depth + 1)?);
                 }
                 return Ok(GVal::Array {
                     elem_sig: elem_sig.into(),
@@ -1646,7 +1697,7 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
             }
             let off_sz = framing_offset_size(data.len());
             let last_end = read_offset(data, data.len() - off_sz, off_sz)?;
-            if last_end > data.len() || (data.len() - last_end) % off_sz != 0 {
+            if last_end > data.len() || !(data.len() - last_end).is_multiple_of(off_sz) {
                 return Err(BadValue("corrupt variable-size GVariant array".into()));
             }
             let n_items = (data.len() - last_end) / off_sz;
@@ -1658,7 +1709,7 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
                 if aligned_start > end || end > last_end {
                     return Err(BadValue("invalid GVariant array element bounds".into()));
                 }
-                items.push(decode_gvariant_bytes(elem_sig, &data[aligned_start..end])?);
+                items.push(decode_gvariant_bytes_at(elem_sig, &data[aligned_start..end], depth + 1)?);
                 start = end;
             }
             Ok(GVal::Array {
@@ -1710,7 +1761,7 @@ pub fn decode_gvariant_bytes(sig: &str, data: &[u8]) -> Result<GVal, BadValue> {
                 if pos > end || end > payload_end {
                     return Err(BadValue("invalid GVariant tuple element bounds".into()));
                 }
-                elems.push(decode_gvariant_bytes(es, &data[pos..end])?);
+                elems.push(decode_gvariant_bytes_at(es, &data[pos..end], depth + 1)?);
                 pos = end;
             }
             if is_dict {
@@ -1754,6 +1805,15 @@ fn choose_framing_size(payload_len: usize, num_offsets: usize) -> usize {
 
 /// Encode a `GVal` into little-endian GVariant binary bytes.
 pub fn encode_gvariant_bytes(val: &GVal) -> Result<Vec<u8>, BadValue> {
+    encode_gvariant_bytes_at(val, 0)
+}
+
+fn encode_gvariant_bytes_at(val: &GVal, depth: usize) -> Result<Vec<u8>, BadValue> {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(BadValue(format!(
+            "GVariant value nested too deeply (max depth {MAX_PARSE_DEPTH})."
+        )));
+    }
     let mut out = Vec::new();
     match val {
         GVal::Bool(b) => out.push(if *b { 1 } else { 0 }),
@@ -1770,14 +1830,14 @@ pub fn encode_gvariant_bytes(val: &GVal) -> Result<Vec<u8>, BadValue> {
             out.push(0);
         }
         GVal::Variant(inner) => {
-            let child = encode_gvariant_bytes(inner)?;
+            let child = encode_gvariant_bytes_at(inner, depth + 1)?;
             out.extend_from_slice(&child);
             out.push(0);
             out.extend_from_slice(inner.sig().as_bytes());
         }
         GVal::Maybe { elem_sig, value } => {
             if let Some(inner) = value {
-                let child = encode_gvariant_bytes(inner)?;
+                let child = encode_gvariant_bytes_at(inner, depth + 1)?;
                 out.extend_from_slice(&child);
                 let (_, fixed_sz) = gvariant_type_info(elem_sig)?;
                 if fixed_sz.is_none() {
@@ -1792,7 +1852,7 @@ pub fn encode_gvariant_bytes(val: &GVal) -> Result<Vec<u8>, BadValue> {
             let (align, fixed_sz) = gvariant_type_info(elem_sig)?;
             if fixed_sz.is_some() {
                 for it in items {
-                    out.extend_from_slice(&encode_gvariant_bytes(it)?);
+                    out.extend_from_slice(&encode_gvariant_bytes_at(it, depth + 1)?);
                 }
                 return Ok(out);
             }
@@ -1800,7 +1860,7 @@ pub fn encode_gvariant_bytes(val: &GVal) -> Result<Vec<u8>, BadValue> {
             for it in items {
                 let pad = align_up(out.len(), align) - out.len();
                 out.resize(out.len() + pad, 0);
-                out.extend_from_slice(&encode_gvariant_bytes(it)?);
+                out.extend_from_slice(&encode_gvariant_bytes_at(it, depth + 1)?);
                 ends.push(out.len());
             }
             let off_sz = choose_framing_size(out.len(), ends.len());
@@ -1809,16 +1869,21 @@ pub fn encode_gvariant_bytes(val: &GVal) -> Result<Vec<u8>, BadValue> {
             }
         }
         GVal::Tuple(elems) => {
-            encode_container(elems, &mut out)?;
+            encode_container(elems, &mut out, depth + 1)?;
         }
         GVal::DictEntry(k, v) => {
-            encode_container(&[k.as_ref().clone(), v.as_ref().clone()], &mut out)?;
+            encode_container(&[k.as_ref().clone(), v.as_ref().clone()], &mut out, depth + 1)?;
         }
     }
     Ok(out)
 }
 
-fn encode_container(elems: &[GVal], out: &mut Vec<u8>) -> Result<(), BadValue> {
+fn encode_container(elems: &[GVal], out: &mut Vec<u8>, depth: usize) -> Result<(), BadValue> {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(BadValue(format!(
+            "GVariant value nested too deeply (max depth {MAX_PARSE_DEPTH})."
+        )));
+    }
     if elems.is_empty() {
         out.push(0);
         return Ok(());
@@ -1832,7 +1897,7 @@ fn encode_container(elems: &[GVal], out: &mut Vec<u8>) -> Result<(), BadValue> {
         max_align = max_align.max(align);
         let pad = align_up(out.len(), align) - out.len();
         out.resize(out.len() + pad, 0);
-        out.extend_from_slice(&encode_gvariant_bytes(e)?);
+        out.extend_from_slice(&encode_gvariant_bytes_at(e, depth)?);
         if fixed_sz.is_none() {
             fixed = false;
             if idx + 1 < elems.len() {
@@ -2010,5 +2075,24 @@ mod tests {
         let obj = Val::of_json(&json!({"a": 1}));
         assert_eq!(obj.reg_type(), "REG_SZ (JSON)");
         assert!(!obj.editable());
+    }
+
+    #[test]
+    fn test_parser_recursion_depth_capped_at_128() {
+        let deep_variants = format!("v:{}1{}", "<".repeat(130), ">".repeat(130));
+        assert!(Val::from_text(&deep_variants).is_err());
+
+        let deep_sig = format!("{}i", "a".repeat(129));
+        assert!(!is_valid_gvariant_sig(&deep_sig));
+        assert!(parse_gvariant(&deep_sig, "0").is_err());
+
+        let ok_sig = format!("{}i", "a".repeat(10));
+        assert!(is_valid_gvariant_sig(&ok_sig));
+
+        let ok_variants = format!("v:{}1{}", "<".repeat(64), ">".repeat(64));
+        assert!(Val::from_text(&ok_variants).is_ok());
+
+        let deep_tuple = format!("{}{}{}", "(".repeat(129), "1", ")".repeat(129));
+        assert!(Val::from_text(&format!("v:{deep_tuple}")).is_err());
     }
 }

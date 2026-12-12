@@ -18,16 +18,19 @@ struct Identity {
 fn identity(uid: u32) -> Result<Identity, String> {
     let unknown = || "the caller's account is unknown".to_string();
     let mut buf = vec![0 as libc::c_char; 65536];
+    // SAFETY: an all-zero value is valid for this plain C struct.
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found = std::ptr::null_mut();
-    // All pointers live through the call; `found` is null when there is no such account.
+    // SAFETY: all pointers live through the call; `found` is null when there is no such account.
     let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
     if rc != 0 || found.is_null() || pw.pw_name.is_null() {
         return Err(unknown());
     }
+    // SAFETY: a successful lookup filled `pw_name` with a NUL-terminated string inside `buf`, which is still alive.
     let name = unsafe { CStr::from_ptr(pw.pw_name) }.to_owned();
     let mut n: libc::c_int = 1024;
     let mut groups = vec![0; n as usize];
+    // SAFETY: `name` is a valid C string and `groups` has room for `n` entries.
     let rc = unsafe { libc::getgrouplist(name.as_ptr(), pw.pw_gid, groups.as_mut_ptr(), &mut n) };
     if rc < 0 || n < 0 {
         return Err(unknown());
@@ -39,11 +42,13 @@ fn identity(uid: u32) -> Result<Identity, String> {
 /// Give this thread (and only it) the file rights of an account. The signal and process rights stay
 /// root's, so the account cannot reach into the helper meanwhile.
 fn become_user(id: &Identity) -> io::Result<()> {
-    // The raw call changes one thread; the C library's own would change all of them.
+    // SAFETY: the raw call changes one thread; the C library's own would change all of them.
     let rc = unsafe { libc::syscall(libc::SYS_setgroups, id.groups.len(), id.groups.as_ptr()) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: setfsgid/setfsuid take plain ids, change only this thread's filesystem ids and have no
+    // memory preconditions.
     unsafe {
         libc::setfsgid(id.gid);
         libc::setfsuid(id.uid);
@@ -58,6 +63,7 @@ fn become_user(id: &Identity) -> io::Result<()> {
 /// Open `path` below `root` for reading, as the kernel allows it for `uid`. No part of the path may be
 /// a link; pipes and devices never block here.
 pub fn open(root: &Path, path: &str, uid: u32) -> Result<File, String> {
+    // SAFETY: `geteuid` has no preconditions.
     let me = unsafe { libc::geteuid() };
     let id = match uid {
         u if u == me => None,
@@ -75,12 +81,14 @@ pub fn open(root: &Path, path: &str, uid: u32) -> Result<File, String> {
             if let Some(id) = &id {
                 become_user(id)?;
             }
+            // SAFETY: an all-zero value is valid for this plain C struct.
             let mut how: libc::open_how = unsafe { std::mem::zeroed() };
             how.flags = (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC) as u64;
             how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_BENEATH;
             let size = std::mem::size_of::<libc::open_how>();
+            // SAFETY: valid descriptor, C string and `open_how` of the size passed, all alive for the call.
             let fd = unsafe { libc::syscall(libc::SYS_openat2, top.as_raw_fd(), rel.as_ptr(), &how, size) };
-            // A fresh descriptor that nothing else owns.
+            // SAFETY: a fresh descriptor that nothing else owns.
             if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd as i32) }) }
         })
         .join()
@@ -110,6 +118,7 @@ pub fn stage(root: &Path, path: &str, uid: u32, sha: &str, dir: &Path, max: u64)
         _ => {}
     }
     let d = fs::symlink_metadata(dir).map_err(fail)?;
+    // SAFETY: `geteuid` has no preconditions.
     if !d.is_dir() || d.uid() != unsafe { libc::geteuid() } {
         return Err("the staging folder is not the helper's own".into());
     }
@@ -155,6 +164,7 @@ mod tests {
     use crate::testing::temp_root;
 
     fn me() -> u32 {
+        // SAFETY: `geteuid` has no preconditions.
         unsafe { libc::geteuid() }
     }
 
@@ -201,6 +211,7 @@ mod tests {
         assert!(go("/home/u/a.deb", &sha, 3).is_err());
         assert!(go("/home/u", &sha, 100).is_err());
         let fifo = CString::new(r.path("/home/u/pipe.deb").to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string for the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(go("/home/u/pipe.deb", &sha, 100).unwrap_err().contains("regular"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "no half copy stays");

@@ -524,13 +524,18 @@ pub fn app_status(
     let (mut own, mut own_pid, mut detail) = own_status(app, ctx, st_env, installed, Some(&mut said));
     // The status command of the old program cannot see a native one: ask that itself.
     let native = main.and_then(|m| m.applet.as_deref());
-    if let (Some(name), Some("down")) = (native, own.as_deref()) {
-        if let Some(bin) = ctx.launcher_path(name) {
-            let asks = AppSpec {
-                status: Some(vec![bin.to_string_lossy().into_owned(), "--status".into()]),
-                ..app.clone()
-            };
-            (own, own_pid, detail) = own_status(&asks, ctx, st_env, installed, Some(&mut said));
+    if let Some(name) = native {
+        if matches!(own.as_deref(), Some("down") | Some("unknown") | None) {
+            if let Some(bin) = ctx
+                .launcher_path(name)
+                .or_else(|| app.launcher.as_deref().and_then(|l| ctx.launcher_path(l)))
+            {
+                let asks = AppSpec {
+                    status: Some(vec![bin.to_string_lossy().into_owned(), "--status".into()]),
+                    ..app.clone()
+                };
+                (own, own_pid, detail) = own_status(&asks, ctx, st_env, installed, Some(&mut said));
+            }
         }
     }
     if own.as_deref() == Some("silent") && main.is_none() {
@@ -569,9 +574,14 @@ pub fn app_status(
 
     // A native program is known for certain by its file and name, whatever its status command says.
     let mute = native.is_some() && own.as_deref() == Some("down");
-    // Guarded processes hide their environment; their own status naming the same pid settles it.
+    // Guarded processes (`PR_SET_DUMPABLE=0`) hide their environment; their own status or active
+    // binary/unit settles it without reporting `unknown`.
     let vouched = own.as_deref() == Some("up")
         && main.is_some_and(|m| own_pid.as_ref().is_some_and(|ps| ps.contains(&m.pid)));
+    let guarded_active = main.is_some_and(|m| {
+        !m.env_known
+            && crate::proc_scan::is_guarded_non_dumpable(m, app.unit.as_deref(), ctx)
+    });
     let state = if app.kind == "theme" && session::nfua_wm_active() {
         detail = "the window manager draws its own frames".into();
         "not selected".into()
@@ -677,7 +687,7 @@ pub fn app_status(
             .unwrap_or_else(|| "None".into());
         detail = format!("own status names pid {}, found {}", first_op, found_pid);
         "unknown".into()
-    } else if seen && !mains_env_known && !(native.is_some() && vouched) {
+    } else if seen && !mains_env_known && !((native.is_some() && vouched) || guarded_active) {
         detail = "cannot read the process environment".into();
         "unknown".into()
     } else {

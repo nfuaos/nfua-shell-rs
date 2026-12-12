@@ -283,7 +283,9 @@ fn read_u32(data: &[u8], off: usize, le: bool) -> Option<u32> {
     })
 }
 
-fn parse_ifd(data: &[u8], base: usize, off: usize, le: bool) -> (HashMap<u16, (u16, u32, [u8; 4])>, u32) {
+type IfdEntry = (u16, u32, [u8; 4]);
+
+fn parse_ifd(data: &[u8], base: usize, off: usize, le: bool) -> (HashMap<u16, IfdEntry>, u32) {
     let mut tags = HashMap::new();
     let Some(p) = base.checked_add(off) else {
         return (tags, 0);
@@ -445,10 +447,14 @@ pub fn exif_thumb(data: &[u8]) -> Option<&[u8]> {
 
 /// Read creation time from a local MP4 / MOV (`moov/mvhd`, seconds since 1904 UTC).
 pub fn mp4_time(path: &Path) -> Option<f64> {
+    const MAX_MP4_BOXES: usize = 1024;
     let mut f = open_nofollow(path).ok()?;
     let size = f.metadata().ok()?.len();
     let mut pos: u64 = 0;
-    while pos + 8 <= size {
+    for _ in 0..MAX_MP4_BOXES {
+        if pos + 8 > size {
+            break;
+        }
         f.seek(SeekFrom::Start(pos)).ok()?;
         let mut hdr = [0u8; 16];
         let got = f.read(&mut hdr).ok()?;

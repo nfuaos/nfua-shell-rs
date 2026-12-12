@@ -317,10 +317,10 @@ impl DconfSystem {
         names.sort();
         for fn_name in names {
             let p = self.folder.join(&fn_name);
-            t.node_mut(&[fn_name.clone()]);
+            t.node_mut(std::slice::from_ref(&fn_name));
             if let Ok(map) = gvdb::read_gvdb(&p) {
                 for (path, gval) in map {
-                    dconf_put(&mut t, &path, Val::of_gval(gval), &[fn_name.clone()]);
+                    dconf_put(&mut t, &path, Val::of_gval(gval), std::slice::from_ref(&fn_name));
                 }
             }
         }
@@ -677,6 +677,7 @@ pub struct AppsStore {
     pub error: Option<String>,
     pub apps: HashMap<String, AppEntry>,
     pub problems: HashMap<String, String>,
+    pub is_test_override: bool,
     tree: Option<TreeNode>,
 }
 
@@ -686,6 +687,7 @@ impl AppsStore {
             error: None,
             apps: HashMap::new(),
             problems: HashMap::new(),
+            is_test_override: false,
             tree: None,
         }
     }
@@ -693,6 +695,7 @@ impl AppsStore {
     pub fn refresh(&mut self) {
         self.tree = None;
         self.error = None;
+        self.is_test_override = false;
     }
 
     /// Tests: the options the apps would report (no app runs).
@@ -714,9 +717,10 @@ impl AppsStore {
         self.apps.clear();
         self.problems.clear();
 
-        let Some((toml_path, base, _is_test)) = find_apps_toml() else {
+        let Some((toml_path, base, is_test)) = find_apps_toml() else {
             return t;
         };
+        self.is_test_override = is_test;
         let Ok(raw) = fs::read_to_string(&toml_path) else {
             return t;
         };

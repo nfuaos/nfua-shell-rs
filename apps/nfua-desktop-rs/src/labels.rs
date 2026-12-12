@@ -140,9 +140,31 @@ pub fn wrap_label<F: FnMut(&str) -> i32>(
             cut = n;
         }
         if cut == 0 {
+            // Avoid stranding 1–2 trailing letters of a long first word onto the next line
+            // right before a space (e.g. "Frametim" / "e Bench"): on unselected multi-line
+            // labels, elide the over-wide word cleanly on this line and put the next word on line 2.
+            let next_space = chars[n..].iter().position(|&c| c == ' ').map(|o| n + o);
+            if max_lines.is_some() && lines.len() + 1 < limit {
+                if let Some(sp) = next_space {
+                    if sp.saturating_sub(n) <= 2 {
+                        let first_word = slice_str(&chars, 0, sp);
+                        lines.push(elide_label(&first_word, adv, width));
+                        rest = slice_str(&chars, sp, chars.len()).trim_start().to_string();
+                        continue;
+                    }
+                }
+            }
             cut = n.max(1);
         }
-        let head = slice_str(&chars, 0, cut).trim_end().to_string();
+        let mut head = slice_str(&chars, 0, cut).trim_end().to_string();
+        while cut > 1 && adv(&head) > width {
+            cut -= 1;
+            head = slice_str(&chars, 0, cut).trim_end().to_string();
+        }
+        if head.is_empty() {
+            head = slice_str(&chars, 0, 1);
+            cut = 1;
+        }
         lines.push(head);
         rest = slice_str(&chars, cut, chars.len()).trim_start().to_string();
     }
@@ -186,5 +208,16 @@ mod tests {
         let u = wrap_label("Alpha Beta Gamma Delta Epsilon", &mut adv, 110, Some(2));
         let s = wrap_label("Alpha Beta Gamma Delta Epsilon", &mut adv, 110, None);
         assert_eq!(u[0], s[0]);
+    }
+
+    #[test]
+    fn test_no_single_letter_orphan_before_space() {
+        // 80px fits 8 chars ("Frametim"), leaving just 1 letter "e" before " Bench".
+        // Unselected label must never produce "Frametim" / "e Bench".
+        let mut adv = |s: &str| (s.chars().count() as i32) * 10;
+        let lines = wrap_label("Frametime Bench", &mut adv, 80, Some(2));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(ELLIPSIS));
+        assert_eq!(lines[1], "Bench");
     }
 }

@@ -50,6 +50,9 @@ impl XvfbEnv {
         fs::create_dir_all(tmp.join("home/.config/nfua/photoviewer")).unwrap();
         fs::create_dir_all(tmp.join("home/.local/share")).unwrap();
         fs::create_dir_all(tmp.join("rt")).unwrap();
+        // A runtime dir must be private, or the app falls back to the shared one and the test
+        // instances meet each other's single-instance lock.
+        fs::set_permissions(tmp.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::write(
             tmp.join("home/.config/nfua/shell/theme.json"),
             r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,
@@ -968,9 +971,9 @@ fn test_fast_held_right_left_navigation_never_sticks() {
         let p = dir.join(format!("{i:02}_img.png"));
         image::RgbaImage::from_fn(640, 480, |x, y| {
             image::Rgba([
-                ((x as u32 + i as u32 * 13) % 256) as u8,
-                ((y as u32 + i as u32 * 7) % 256) as u8,
-                (i * 12) as u8,
+                ((x + i as u32 * 13) % 256) as u8,
+                ((y + i as u32 * 7) % 256) as u8,
+                i * 12,
                 255,
             ])
         })
@@ -1348,4 +1351,53 @@ time.sleep(0.25)
 
     let _ = env.base_cmd(bin).arg("--quit").output();
     let _ = child.wait();
+}
+
+#[test]
+fn test_missing_broken_link_and_fifo_show_their_own_error_never_a_neighbour() {
+    // Regression: asked to open a missing file, a dangling symlink or a FIFO, the
+    // viewer showed `00_corrupt.png` from the same folder under the requested name.
+    let env = XvfbEnv::start("requested");
+    let bin = env!("CARGO_BIN_EXE_nfua-photoviewer-rs");
+    let pics = env.tmp.join("pics");
+    let (p1, _, _) = make_test_images(&pics);
+    fs::write(pics.join("00_corrupt.png"), b"\x89PNG\r\n\x1a\n broken").unwrap();
+    let missing = pics.join("missing.png");
+    let dangling = pics.join("dangling.png");
+    std::os::unix::fs::symlink(pics.join("nowhere.png"), &dangling).unwrap();
+    let fifo = pics.join("fifo.png");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    for (req, words) in [(&missing, "can't find"), (&dangling, "no longer exists"), (&fifo, "not a file")] {
+        let ready = env.tmp.join("ready_requested.txt");
+        let _ = fs::remove_file(&ready);
+        let mut child = env
+            .base_cmd(bin)
+            .env("NFUA_PHOTOVIEWER_READY_FILE", &ready)
+            .args(["--geometry", "900x600+40+40"])
+            .arg(req)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn viewer");
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl && !ready.exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(ready.exists(), "{req:?}: the viewer starts at once (never blocks on a FIFO)");
+        std::thread::sleep(Duration::from_millis(80));
+        let st = env.query_status(bin);
+        assert_eq!(st["file"], req.to_string_lossy().as_ref(), "{st}");
+        assert!(st["image_size"].is_null(), "{st}");
+        assert!(st["error"].as_str().unwrap_or("").contains(words), "{req:?}: {st}");
+        // Arrows still walk the folder afterwards.
+        send_xtest_script(&env.display, "move(500, 500)\nkey(0xff53) # Right\ntime.sleep(0.3)\n");
+        let st2 = env.query_status(bin);
+        assert_ne!(st2["file"], st["file"], "Right moves on: {st2}");
+        let _ = env.base_cmd(bin).arg("--quit").output();
+        let _ = child.wait();
+    }
+    assert!(p1.exists());
 }

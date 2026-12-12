@@ -24,7 +24,9 @@ use crate::widgets::{
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
@@ -37,6 +39,7 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::json;
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Mapping, Window};
@@ -94,14 +97,53 @@ struct MainLayout {
     preview_title_r: UiRect,
     sim_btn: UiRect,
     preview_out_r: UiRect,
+    preview_wrap: bool,
+    preview_lbl_y: i32,
 }
 
 fn kind_filter_label(k: &str) -> &'static str {
-    match k {
+    i18n::tr(match k {
         "snippet" => "Snippets Only",
         "macro" => "Macros Only",
         _ => "All Rules",
+    })
+}
+
+fn display_scope(scope: &model::Scope) -> String {
+    if scope.mode == "global" {
+        return i18n::tr("Global").to_string();
     }
+    let mut pats = Vec::new();
+    pats.extend(scope.wm_class.iter().cloned());
+    pats.extend(scope.title.iter().cloned());
+    let prefix = if scope.mode == "include" {
+        i18n::tr("Only: ")
+    } else {
+        i18n::tr("Except: ")
+    };
+    let mut text = pats.join(", ");
+    if text.chars().count() > 32 {
+        let cut: String = text.chars().take(29).collect();
+        text = format!("{cut}...");
+    }
+    format!("{prefix}{text}")
+}
+
+fn tr_pause_reason(raw: &str) -> String {
+    let translated = i18n::tr_dyn(raw);
+    if translated.as_ref() != raw {
+        return translated.into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("Game window active (") {
+        let game = i18n::tr("Game");
+        return format!("{game} ({rest}");
+    }
+    raw.to_string()
+}
+
+fn btn_width(text_eng: &mut TextEngine, label: &str, min_lpx: f32, scale: f32) -> i32 {
+    let tw = text_eng.measure_width(label, UI_LPX, scale, FontRole::UiRegular);
+    (tw + sc(crate::widgets::BTN_PAD_LPX * 2.0 + 6.0, scale)).max(sc(min_lpx, scale))
 }
 
 struct AppState {
@@ -154,18 +196,21 @@ impl AppState {
             theme_choice,
             theme_mode,
             theme_cache: ThemeCache::new(),
-            search_edit: TextInput::single("Filter by name, trigger, hotkey, or scope…", false)
-                .with_clear(),
+            search_edit: TextInput::single(
+                i18n::tr("Filter by name, trigger, hotkey, or scope…"),
+                false,
+            )
+            .with_clear(),
             kind_filter: "all".to_string(),
             selected_id: None,
             table_scroll: 0,
             table_sb: None,
             preview_query: TextInput::single(
-                "Type trigger (e.g. ';mail ') or hotkey (e.g. 'Ctrl+Alt+M')",
+                i18n::tr("Type trigger (e.g. ';mail ') or hotkey (e.g. 'Ctrl+Alt+M')"),
                 true,
             ),
-            preview_class: TextInput::single("Sim WM_CLASS (optional)", false),
-            preview_title: TextInput::single("Sim Title (optional)", false),
+            preview_class: TextInput::single(i18n::tr("Sim WM_CLASS (optional)"), false),
+            preview_title: TextInput::single(i18n::tr("Sim Title (optional)"), false),
             preview_lines: Vec::new(),
             preview_scroll: 0,
             preview_sb: None,
@@ -175,11 +220,22 @@ impl AppState {
             dragging_splitter: false,
             status_text: String::new(),
             status_kind: StatusKind::Idle,
-            daemon_btn_text: "Start Watcher".into(),
+            daemon_btn_text: i18n::tr("Start Watcher").into(),
             daemon_btn_enabled: false,
         };
         st.refresh_all(false);
         st
+    }
+
+    fn on_locale_changed(&mut self) {
+        self.search_edit.placeholder =
+            i18n::tr("Filter by name, trigger, hotkey, or scope…").into();
+        self.preview_query.placeholder =
+            i18n::tr("Type trigger (e.g. ';mail ') or hotkey (e.g. 'Ctrl+Alt+M')").into();
+        self.preview_class.placeholder = i18n::tr("Sim WM_CLASS (optional)").into();
+        self.preview_title.placeholder = i18n::tr("Sim Title (optional)").into();
+        self.update_status_banner();
+        self.update_preview();
     }
 
     fn ensure_kb_loaded(&mut self) -> Vec<KeybinderBinding> {
@@ -202,8 +258,10 @@ impl AppState {
                     return true;
                 }
                 let trig = r.trigger_or_hotkey();
-                let sc_str = model::format_scope(r.scope());
-                let hay = format!("{} {} {} {}", r.name(), r.kind(), trig, sc_str).to_lowercase();
+                let sc_raw = model::format_scope(r.scope());
+                let sc_disp = display_scope(r.scope());
+                let hay = format!("{} {} {} {} {}", r.name(), r.kind(), trig, sc_raw, sc_disp)
+                    .to_lowercase();
                 hay.contains(&q)
             })
             .collect()
@@ -244,41 +302,75 @@ impl AppState {
             None
         };
 
+        let is_en = i18n::current_locale() == "en";
         if !writable {
             self.status_kind = StatusKind::Paused;
-            self.status_text = format!(
-                "Read-only automation session — {snips} snippet(s), {macros} macro(s) enabled"
-            );
+            self.status_text = if is_en {
+                format!(
+                    "Read-only automation session — {snips} snippet(s), {macros} macro(s) enabled"
+                )
+            } else {
+                format!(
+                    "{} — {}: {snips}, {}: {macros} ({})",
+                    i18n::tr("Read-Only"),
+                    i18n::tr("Snippet"),
+                    i18n::tr("Macro"),
+                    i18n::tr("Enabled")
+                )
+            };
             self.daemon_btn_enabled = false;
-            self.daemon_btn_text = "Read-Only".into();
+            self.daemon_btn_text = i18n::tr("Read-Only").into();
         } else if let Some(ref st) = d_stat {
             if st.get("paused").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let reason = st
+                let reason_raw = st
                     .get("pause_reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Game / Fullscreen");
                 self.status_kind = StatusKind::Paused;
-                self.status_text = format!("Auto-Paused: {reason}");
+                self.status_text = if is_en {
+                    format!("Auto-Paused: {reason_raw}")
+                } else {
+                    format!("{}: {}", i18n::tr("Paused"), tr_pause_reason(reason_raw))
+                };
             } else {
                 let pid = st.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
                 self.status_kind = StatusKind::Active;
-                self.status_text = format!(
-                    "Active (Watcher PID {pid}) — {snips} snippet(s), {macros} macro(s) enabled"
-                );
+                self.status_text = if is_en {
+                    format!(
+                        "Active (Watcher PID {pid}) — {snips} snippet(s), {macros} macro(s) enabled"
+                    )
+                } else {
+                    format!(
+                        "{} (PID {pid}) — {}: {snips}, {}: {macros}",
+                        i18n::tr("Active"),
+                        i18n::tr("Snippet"),
+                        i18n::tr("Macro")
+                    )
+                };
             }
             self.daemon_btn_enabled = true;
-            self.daemon_btn_text = "Stop Watcher".into();
+            self.daemon_btn_text = i18n::tr("Stop Watcher").into();
         } else if enabled_cnt == 0 {
             self.status_kind = StatusKind::Idle;
-            self.status_text = "Idle (0 rules enabled — zero-idle watcher stays stopped)".into();
+            self.status_text =
+                i18n::tr("Idle (0 rules enabled — zero-idle watcher stays stopped)").into();
             self.daemon_btn_enabled = false;
-            self.daemon_btn_text = "Start Watcher".into();
+            self.daemon_btn_text = i18n::tr("Start Watcher").into();
         } else {
             self.status_kind = StatusKind::Active;
-            self.status_text =
-                format!("Ready — {snips} snippet(s), {macros} macro(s) enabled (watcher stopped)");
+            self.status_text = if is_en {
+                format!("Ready — {snips} snippet(s), {macros} macro(s) enabled (watcher stopped)")
+            } else {
+                format!(
+                    "{} — {}: {snips}, {}: {macros} ({})",
+                    i18n::tr("Ready"),
+                    i18n::tr("Snippet"),
+                    i18n::tr("Macro"),
+                    i18n::tr("Stopped")
+                )
+            };
             self.daemon_btn_enabled = true;
-            self.daemon_btn_text = "Start Watcher".into();
+            self.daemon_btn_text = i18n::tr("Start Watcher").into();
         }
     }
 
@@ -291,7 +383,7 @@ impl AppState {
                 let plan = engine::plan_rule(r, &wcls, &wtitle, None, "<clipboard>", "");
                 serde_json::to_string_pretty(&plan).unwrap_or_default()
             } else {
-                "Type a trigger (e.g. ';mail ') or macro hotkey above, or select a rule and click Simulate Selected.".into()
+                i18n::tr("Type a trigger (e.g. ';mail ') or macro hotkey above, or select a rule and click Simulate Selected.").into()
             }
         } else {
             let plan = engine::plan_trigger(&self.rules, &q, &wcls, &wtitle, None, "<clipboard>");
@@ -328,7 +420,17 @@ impl AppState {
     }
 }
 
-fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale: f32) -> MainLayout {
+#[allow(clippy::too_many_arguments)]
+fn compute_layout(
+    w: i32,
+    h: i32,
+    has_corrupt: bool,
+    splitter_ratio: f32,
+    scale: f32,
+    text_eng: &mut TextEngine,
+    watcher_label: &str,
+    kind_filter: &str,
+) -> MainLayout {
     let pad_x = sc(14.0, scale);
     let pad_y = sc(12.0, scale);
     let gap = sc(10.0, scale);
@@ -340,8 +442,8 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
     let b_pad_x = sc(14.0, scale);
     let btn_h = sc(30.0, scale);
     let btn_y = banner_r.y + (banner_r.h - btn_h) / 2;
-    let theme_w = sc(94.0, scale);
-    let watcher_w = sc(114.0, scale);
+    let theme_w = btn_width(text_eng, i18n::tr("Theme ▾"), 94.0, scale);
+    let watcher_w = btn_width(text_eng, watcher_label, 114.0, scale);
     let theme_btn = UiRect::new(banner_r.x + banner_r.w - b_pad_x - theme_w, btn_y, theme_w, btn_h);
     let watcher_btn = UiRect::new(theme_btn.x - sc(8.0, scale) - watcher_w, btn_y, watcher_w, btn_h);
 
@@ -357,46 +459,101 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
         None
     };
 
-    // Action & filter toolbar
+    // Action & filter toolbar (wraps cleanly into 2 rows if single row would cramp search bar)
     let tb_h = sc(30.0, scale);
     let tb_gap = sc(6.0, scale);
-    let exp_w = sc(84.0, scale);
-    let imp_w = sc(84.0, scale);
-    let cc_w = sc(116.0, scale);
-    let del_w = sc(80.0, scale);
-    let edit_w = sc(74.0, scale);
-    let new_m_w = sc(108.0, scale);
-    let new_s_w = sc(116.0, scale);
-    let kind_w = sc(106.0, scale);
-    let fixed_total = exp_w + imp_w + cc_w + del_w + edit_w + new_m_w + new_s_w + kind_w + tb_gap * 8;
-    let search_w = (inner_w - fixed_total).max(sc(110.0, scale));
+    let kind_max_w = ["All Rules", "Snippets Only", "Macros Only"]
+        .iter()
+        .map(|k| {
+            text_eng.measure_width(i18n::tr(k), UI_LPX, scale, FontRole::UiRegular)
+                + sc(34.0, scale)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(
+            text_eng.measure_width(kind_filter_label(kind_filter), UI_LPX, scale, FontRole::UiRegular)
+                + sc(34.0, scale),
+        )
+        .max(sc(106.0, scale));
+    let new_s_w = btn_width(text_eng, i18n::tr("+ New Snippet"), 116.0, scale);
+    let new_m_w = btn_width(text_eng, i18n::tr("+ New Macro"), 108.0, scale);
+    let edit_w = btn_width(text_eng, i18n::tr("Edit"), 74.0, scale);
+    let del_w = btn_width(text_eng, i18n::tr("Delete"), 80.0, scale);
+    let cc_w = btn_width(text_eng, i18n::tr("Check Conflicts"), 116.0, scale);
+    let imp_w = btn_width(text_eng, i18n::tr("Import…"), 84.0, scale);
+    let exp_w = btn_width(text_eng, i18n::tr("Export…"), 84.0, scale);
 
-    let mut x = pad_x;
-    let search_r = UiRect::new(x, cur_y, search_w, tb_h);
-    x += search_w + tb_gap;
-    let kind_r = UiRect::new(x, cur_y, kind_w, tb_h);
-    x += kind_w + tb_gap;
-    let new_snip_btn = UiRect::new(x, cur_y, new_s_w, tb_h);
-    x += new_s_w + tb_gap;
-    let new_macro_btn = UiRect::new(x, cur_y, new_m_w, tb_h);
-    x += new_m_w + tb_gap;
-    let edit_btn = UiRect::new(x, cur_y, edit_w, tb_h);
-    x += edit_w + tb_gap;
-    let del_btn = UiRect::new(x, cur_y, del_w, tb_h);
-    x += del_w + tb_gap;
-    let conflicts_btn = UiRect::new(x, cur_y, cc_w, tb_h);
-    x += cc_w + tb_gap;
-    let import_btn = UiRect::new(x, cur_y, imp_w, tb_h);
-    x += imp_w + tb_gap;
-    let export_btn = UiRect::new(x, cur_y, (pad_x + inner_w - x).max(sc(64.0, scale)), tb_h);
+    let mut action_ws = [new_s_w, new_m_w, edit_w, del_w, cc_w, imp_w, exp_w];
+    let fixed_total = kind_max_w + action_ws.iter().sum::<i32>() + tb_gap * 8;
+    let min_search_w = sc(150.0, scale);
 
-    cur_y += tb_h + gap;
+    let (search_r, kind_r, action_rects, tb_bottom_y) = if fixed_total + min_search_w <= inner_w {
+        let search_w = inner_w - fixed_total;
+        let mut x = pad_x;
+        let sr = UiRect::new(x, cur_y, search_w, tb_h);
+        x += search_w + tb_gap;
+        let kr = UiRect::new(x, cur_y, kind_max_w, tb_h);
+        x += kind_max_w + tb_gap;
+        let mut ars = [UiRect::default(); 7];
+        for (i, w_i) in action_ws.iter().enumerate() {
+            let rw = if i == 6 {
+                (pad_x + inner_w - x).max(*w_i)
+            } else {
+                *w_i
+            };
+            ars[i] = UiRect::new(x, cur_y, rw, tb_h);
+            x += rw + tb_gap;
+        }
+        (sr, kr, ars, cur_y + tb_h)
+    } else {
+        let r1_kind_w = kind_max_w.min((inner_w / 3).max(sc(100.0, scale)));
+        let r1_search_w = (inner_w - r1_kind_w - tb_gap).max(sc(100.0, scale));
+        let sr = UiRect::new(pad_x, cur_y, r1_search_w, tb_h);
+        let kr = UiRect::new(pad_x + r1_search_w + tb_gap, cur_y, inner_w - r1_search_w - tb_gap, tb_h);
+        let y2 = cur_y + tb_h + tb_gap;
+        let act_total: i32 = action_ws.iter().sum::<i32>() + tb_gap * 6;
+        if act_total > inner_w {
+            let avail = (inner_w - tb_gap * 6).max(140);
+            let sum_b: i32 = action_ws.iter().sum::<i32>().max(1);
+            for wref in &mut action_ws {
+                *wref = ((*wref as i64 * avail as i64) / sum_b as i64) as i32;
+            }
+        }
+        let mut ars = [UiRect::default(); 7];
+        let mut x = pad_x;
+        for (i, w_i) in action_ws.iter().enumerate() {
+            ars[i] = UiRect::new(x, y2, *w_i, tb_h);
+            x += *w_i + tb_gap;
+        }
+        (sr, kr, ars, y2 + tb_h)
+    };
+    let [new_snip_btn, new_macro_btn, edit_btn, del_btn, conflicts_btn, import_btn, export_btn] =
+        action_rects;
+
+    cur_y = tb_bottom_y + gap;
+
+    // Live Dry-Run Preview bar calculation before vertical split so wrapped mode gets proper min height
+    let p_pad_x = sc(12.0, scale);
+    let p_pad_y = sc(10.0, scale);
+    let p_gap = sc(8.0, scale);
+    let prev_bar_w = sc(3.0, scale).max(2);
+    let prev_lbl = i18n::tr("Live Dry-Run Preview");
+    let prev_lbl_w = text_eng.measure_width(prev_lbl, UI_LPX, scale, FontRole::UiBold)
+        + prev_bar_w
+        + sc(22.0, scale);
+    let sim_w = btn_width(text_eng, i18n::tr("Simulate Selected"), 132.0, scale);
+    let preview_wrap = prev_lbl_w + sim_w + sc(260.0, scale) > inner_w - p_pad_x * 2;
+    let (_, _, ui_lh) = text_eng.line_metrics(UI_LPX, scale, FontRole::UiBold);
 
     // Vertical splitter area
     let rem_h = (h - cur_y - pad_y).max(sc(220.0, scale));
     let split_h = sc(10.0, scale);
-    let min_prev_h = sc(142.0, scale);
-    let max_prev_h = sc(250.0, scale);
+    let min_prev_h = if preview_wrap {
+        sc(142.0, scale) + ui_lh + sc(6.0, scale)
+    } else {
+        sc(142.0, scale)
+    };
+    let max_prev_h = sc(260.0, scale).max(min_prev_h + sc(20.0, scale));
     let desired_table_h = ((rem_h - split_h) as f32 * splitter_ratio).round() as i32;
     let prev_h = (rem_h - split_h - desired_table_h).clamp(min_prev_h, max_prev_h);
     let table_h = (rem_h - split_h - prev_h).max(sc(100.0, scale));
@@ -421,12 +578,31 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
     let row_h = sc(32.0, scale);
 
     // Column layout: On | Name (stretch) | Type | Trigger/Hotkey | Scope | Status
-    let c0_w = sc(52.0, scale);
-    let c2_w = sc(84.0, scale);
+    let c0_w = (text_eng.measure_width(i18n::tr("On"), UI_LPX, scale, FontRole::UiBold)
+        + sc(18.0, scale))
+    .max(sc(52.0, scale));
+    let c2_w = ["Type", "Snippet", "Macro"]
+        .iter()
+        .map(|s| {
+            text_eng.measure_width(i18n::tr(s), UI_LPX, scale, FontRole::UiBold)
+                + sc(34.0, scale)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(sc(84.0, scale));
     let c3_w = sc(146.0, scale);
     let c4_w = sc(162.0, scale);
-    let c5_w = sc(112.0, scale).min((table_hdr_r.w / 4).max(sc(86.0, scale)));
-    let c1_w = (table_hdr_r.w - (c0_w + c2_w + c3_w + c4_w + c5_w)).max(sc(140.0, scale));
+    let c5_need = ["Status", "Conflict", "Warning", "Disabled", "OK"]
+        .iter()
+        .map(|s| {
+            text_eng.measure_width(i18n::tr(s), UI_LPX, scale, FontRole::UiBold)
+                + sc(42.0, scale)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(sc(112.0, scale));
+    let c5_w = c5_need.min((table_hdr_r.w / 4).max(sc(96.0, scale)));
+    let c1_w = (table_hdr_r.w - (c0_w + c2_w + c3_w + c4_w + c5_w)).max(sc(130.0, scale));
     let tx = table_hdr_r.x;
     let col_x = [
         tx,
@@ -442,17 +618,23 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
 
     // Live Dry-Run Preview card
     let preview_card_r = UiRect::new(pad_x, splitter_r.y + splitter_r.h, inner_w, prev_h);
-    let p_pad_x = sc(12.0, scale);
-    let p_pad_y = sc(10.0, scale);
-    let p_gap = sc(8.0, scale);
-    let lbl_w = sc(136.0, scale);
-    let sim_w = sc(132.0, scale);
-    let flex_avail = (preview_card_r.w - p_pad_x * 2 - lbl_w - sim_w - p_gap * 4).max(sc(180.0, scale));
+    let preview_lbl_y = preview_card_r.y + p_pad_y;
+    let py = if preview_wrap {
+        preview_lbl_y + ui_lh + sc(6.0, scale)
+    } else {
+        preview_lbl_y
+    };
+    let inputs_left = if preview_wrap {
+        preview_card_r.x + p_pad_x
+    } else {
+        preview_card_r.x + p_pad_x + prev_lbl_w + p_gap
+    };
+    let flex_avail = (preview_card_r.x + preview_card_r.w - p_pad_x - inputs_left - sim_w - p_gap * 3)
+        .max(sc(180.0, scale));
     let q_w = flex_avail / 2;
     let c_w = (flex_avail - q_w) / 2;
     let t_w = flex_avail - q_w - c_w;
-    let py = preview_card_r.y + p_pad_y;
-    let mut px = preview_card_r.x + p_pad_x + lbl_w + p_gap;
+    let mut px = inputs_left;
     let preview_query_r = UiRect::new(px, py, q_w, tb_h);
     px += q_w + p_gap;
     let preview_class_r = UiRect::new(px, py, c_w, tb_h);
@@ -500,6 +682,8 @@ fn compute_layout(w: i32, h: i32, has_corrupt: bool, splitter_ratio: f32, scale:
         preview_title_r,
         sim_btn,
         preview_out_r,
+        preview_wrap,
+        preview_lbl_y,
     }
 }
 
@@ -563,7 +747,16 @@ fn render_main(
 ) {
     let w = surf.width() as i32;
     let h = surf.height() as i32;
-    let lay = compute_layout(w, h, st.corrupt_error.is_some(), st.splitter_ratio, scale);
+    let lay = compute_layout(
+        w,
+        h,
+        st.corrupt_error.is_some(),
+        st.splitter_ratio,
+        scale,
+        text_eng,
+        &st.daemon_btn_text,
+        &st.kind_filter,
+    );
     let b1 = sc(1.0, scale).max(1);
     let (asc, _, lh) = text_eng.line_metrics(UI_LPX, scale, FontRole::UiRegular);
     let (t_asc, _, t_lh) = text_eng.line_metrics(TITLE_LPX, scale, FontRole::UiBold);
@@ -580,10 +773,13 @@ fn render_main(
 
     let tx = logo_x + logo_sz + sc(12.0, scale);
     let title_y = lay.banner_r.y + sc(9.0, scale);
+    let title_max_w = (lay.watcher_btn.x - tx - sc(12.0, scale)).max(40);
+    let title_elided =
+        text_eng.elide_right(i18n::tr(model::NAME), title_max_w, TITLE_LPX, scale, FontRole::UiBold);
     draw_text(
         surf,
         text_eng,
-        model::NAME,
+        &title_elided,
         tx,
         title_y + t_asc,
         TITLE_LPX,
@@ -640,7 +836,7 @@ fn render_main(
         text_eng,
         pal,
         lay.theme_btn,
-        "Theme ▾",
+        i18n::tr("Theme ▾"),
         BtnStyle::Normal,
         lay.theme_btn.contains(mouse.0, mouse.1),
         false,
@@ -659,9 +855,13 @@ fn render_main(
             pal.tok.r_input,
             scale,
         );
-        let msg = format!(
-            "Warning: existing rules file could not be loaded ({err}). Showing empty list; file left untouched."
-        );
+        let msg = if i18n::current_locale() == "en" {
+            format!(
+                "Warning: existing rules file could not be loaded ({err}). Showing empty list; file left untouched."
+            )
+        } else {
+            format!("{}: {err}", i18n::tr("Warning"))
+        };
         let pad_msg = sc(12.0, scale);
         let shown = text_eng.elide_right(&msg, (cr.w - pad_msg * 2).max(20), UI_LPX, scale, FontRole::UiBold);
         draw_text(
@@ -683,8 +883,10 @@ fn render_main(
         text_eng,
         pal,
         lay.search_r,
-        st.focus == FocusTarget::Search,
-        lay.search_r.contains(mouse.0, mouse.1),
+        (
+            st.focus == FocusTarget::Search,
+            lay.search_r.contains(mouse.0, mouse.1),
+        ),
         scale,
     );
     draw_combo(
@@ -704,7 +906,7 @@ fn render_main(
         text_eng,
         pal,
         lay.new_snip_btn,
-        "+ New Snippet",
+        i18n::tr("+ New Snippet"),
         BtnStyle::Primary,
         lay.new_snip_btn.contains(mouse.0, mouse.1),
         false,
@@ -716,7 +918,7 @@ fn render_main(
         text_eng,
         pal,
         lay.new_macro_btn,
-        "+ New Macro",
+        i18n::tr("+ New Macro"),
         BtnStyle::Primary,
         lay.new_macro_btn.contains(mouse.0, mouse.1),
         false,
@@ -728,7 +930,7 @@ fn render_main(
         text_eng,
         pal,
         lay.edit_btn,
-        "Edit",
+        i18n::tr("Edit"),
         BtnStyle::Normal,
         lay.edit_btn.contains(mouse.0, mouse.1),
         false,
@@ -740,7 +942,7 @@ fn render_main(
         text_eng,
         pal,
         lay.del_btn,
-        "Delete",
+        i18n::tr("Delete"),
         BtnStyle::Danger,
         lay.del_btn.contains(mouse.0, mouse.1),
         false,
@@ -752,7 +954,7 @@ fn render_main(
         text_eng,
         pal,
         lay.conflicts_btn,
-        "Check Conflicts",
+        i18n::tr("Check Conflicts"),
         BtnStyle::Normal,
         lay.conflicts_btn.contains(mouse.0, mouse.1),
         false,
@@ -764,7 +966,7 @@ fn render_main(
         text_eng,
         pal,
         lay.import_btn,
-        "Import…",
+        i18n::tr("Import…"),
         BtnStyle::Normal,
         lay.import_btn.contains(mouse.0, mouse.1),
         false,
@@ -776,7 +978,7 @@ fn render_main(
         text_eng,
         pal,
         lay.export_btn,
-        "Export…",
+        i18n::tr("Export…"),
         BtnStyle::Normal,
         lay.export_btn.contains(mouse.0, mouse.1),
         false,
@@ -796,7 +998,14 @@ fn render_main(
         hdr_rad,
         pal.bar,
     );
-    let headers = ["On", "Name", "Type", "Trigger / Hotkey", "Scope", "Status"];
+    let headers = [
+        i18n::tr("On"),
+        i18n::tr("Name"),
+        i18n::tr("Type"),
+        i18n::tr("Trigger / Hotkey"),
+        i18n::tr("Scope"),
+        i18n::tr("Status"),
+    ];
     for (ci, title) in headers.iter().enumerate() {
         let cx = lay.col_x[ci];
         let cw = lay.col_x[ci + 1] - cx;
@@ -843,7 +1052,7 @@ fn render_main(
     let badge_h = sc(20.0, scale);
 
     if filtered.is_empty() {
-        let empty_msg = "No rules match — click + New Snippet or + New Macro to create one.";
+        let empty_msg = i18n::tr("No rules match — click + New Snippet or + New Macro to create one.");
         let shown = text_eng.elide_right(
             empty_msg,
             (lay.table_body_r.w - sc(24.0, scale)).max(40),
@@ -961,9 +1170,9 @@ fn render_main(
 
         // Col 2: Type semantic pill badge
         let (type_s, type_bg, type_fg) = if rule.kind() == "snippet" {
-            ("Snippet", pal.pill_snippet_bg, pal.pill_snippet_fg)
+            (i18n::tr("Snippet"), pal.pill_snippet_bg, pal.pill_snippet_fg)
         } else {
-            ("Macro", pal.pill_macro_bg, pal.pill_macro_fg)
+            (i18n::tr("Macro"), pal.pill_macro_bg, pal.pill_macro_fg)
         };
         let c2_avail = (lay.col_x[3] - lay.col_x[2] - pad_c * 2).max(24);
         draw_pill_badge(
@@ -1024,7 +1233,7 @@ fn render_main(
         // Col 4: Scope
         let c4_w = (lay.col_x[5] - lay.col_x[4] - pad_c * 2).max(10);
         let scope_s = text_eng.elide_right(
-            &model::format_scope(rule.scope()),
+            &display_scope(rule.scope()),
             c4_w,
             UI_LPX,
             scale,
@@ -1052,14 +1261,14 @@ fn render_main(
             if let Some(hits) = st.conflict_report.by_rule.get(rule.id()) {
                 let has_err = hits.iter().any(|h| h.severity == "error");
                 if has_err {
-                    ("Conflict", pal.pill_err_bg, pal.conflict, Some(pal.tok.danger))
+                    (i18n::tr("Conflict"), pal.pill_err_bg, pal.conflict, Some(pal.tok.danger))
                 } else {
-                    ("Warning", pal.pill_warn_bg, pal.warn, Some(pal.tok.warning))
+                    (i18n::tr("Warning"), pal.pill_warn_bg, pal.warn, Some(pal.tok.warning))
                 }
             } else if !rule.enabled() {
-                ("Disabled", pal.tok.card2, pal.text_dim, Some(pal.text_faint))
+                (i18n::tr("Disabled"), pal.tok.card2, pal.text_dim, Some(pal.text_faint))
             } else {
-                ("OK", pal.pill_ok_bg, pal.ok, Some(pal.tok.success))
+                (i18n::tr("OK"), pal.pill_ok_bg, pal.ok, Some(pal.tok.success))
             };
         let c5_avail = (lay.col_x[6] - lay.col_x[5] - pad_c * 2 - sb_w).max(24);
         draw_pill_badge(
@@ -1120,21 +1329,35 @@ fn render_main(
     let prev_bar_w = sc(3.0, scale).max(2);
     let prev_bar_h = sc(14.0, scale);
     let prev_bar_x = lay.preview_card_r.x + sc(12.0, scale);
+    let hdr_row_h = if lay.preview_wrap { lh } else { lay.preview_query_r.h };
     fill_rounded_rect(
         surf,
         prev_bar_x,
-        lay.preview_query_r.y + (lay.preview_query_r.h - prev_bar_h) / 2,
+        lay.preview_lbl_y + (hdr_row_h - prev_bar_h) / 2,
         prev_bar_w,
         prev_bar_h,
         prev_bar_w / 2,
         pal.accent,
     );
+    let prev_lbl_x = prev_bar_x + prev_bar_w + sc(7.0, scale);
+    let prev_lbl_max_w = if lay.preview_wrap {
+        (lay.preview_card_r.x + lay.preview_card_r.w - sc(12.0, scale) - prev_lbl_x).max(40)
+    } else {
+        (lay.preview_query_r.x - sc(8.0, scale) - prev_lbl_x).max(40)
+    };
+    let prev_lbl_shown = text_eng.elide_right(
+        i18n::tr("Live Dry-Run Preview"),
+        prev_lbl_max_w,
+        UI_LPX,
+        scale,
+        FontRole::UiBold,
+    );
     draw_text(
         surf,
         text_eng,
-        "Live Dry-Run Preview",
-        prev_bar_x + prev_bar_w + sc(7.0, scale),
-        lay.preview_query_r.y + (lay.preview_query_r.h - lh) / 2 + asc,
+        &prev_lbl_shown,
+        prev_lbl_x,
+        lay.preview_lbl_y + (hdr_row_h - lh) / 2 + asc,
         UI_LPX,
         scale,
         FontRole::UiBold,
@@ -1145,8 +1368,10 @@ fn render_main(
         text_eng,
         pal,
         lay.preview_query_r,
-        st.focus == FocusTarget::PreviewQuery,
-        lay.preview_query_r.contains(mouse.0, mouse.1),
+        (
+            st.focus == FocusTarget::PreviewQuery,
+            lay.preview_query_r.contains(mouse.0, mouse.1),
+        ),
         scale,
     );
     st.preview_class.draw(
@@ -1154,8 +1379,10 @@ fn render_main(
         text_eng,
         pal,
         lay.preview_class_r,
-        st.focus == FocusTarget::PreviewClass,
-        lay.preview_class_r.contains(mouse.0, mouse.1),
+        (
+            st.focus == FocusTarget::PreviewClass,
+            lay.preview_class_r.contains(mouse.0, mouse.1),
+        ),
         scale,
     );
     st.preview_title.draw(
@@ -1163,8 +1390,10 @@ fn render_main(
         text_eng,
         pal,
         lay.preview_title_r,
-        st.focus == FocusTarget::PreviewTitle,
-        lay.preview_title_r.contains(mouse.0, mouse.1),
+        (
+            st.focus == FocusTarget::PreviewTitle,
+            lay.preview_title_r.contains(mouse.0, mouse.1),
+        ),
         scale,
     );
     draw_button(
@@ -1172,7 +1401,7 @@ fn render_main(
         text_eng,
         pal,
         lay.sim_btn,
-        "Simulate Selected",
+        i18n::tr("Simulate Selected"),
         BtnStyle::Normal,
         lay.sim_btn.contains(mouse.0, mouse.1),
         false,
@@ -1272,6 +1501,20 @@ fn show_about(
     light: bool,
     repaint: &mut dyn FnMut(),
 ) {
+    let bullets = [
+        i18n::tr("Text snippets with endchar or immediate triggers, template variables, and rotating phrases"),
+        i18n::tr("Multi-step desktop macros with modifier-required hotkeys and safe ordered steps"),
+        i18n::tr("Zero-idle event-driven X11 watcher with automatic Game Mode and Fullscreen pause"),
+        i18n::tr("On-demand conflict checker against NFUA Key Binder and internal rules"),
+    ];
+    let shortcuts = [
+        ("Ctrl+N", i18n::tr("New Snippet")),
+        ("Ctrl+M", i18n::tr("New Macro")),
+        ("Enter", i18n::tr("Edit selected rule")),
+        ("Space", i18n::tr("Toggle rule enabled")),
+        ("Delete", i18n::tr("Delete selected rule")),
+        ("F1", i18n::tr("About NFUA Macros & Snippets")),
+    ];
     dialogs::show_about_dialog(
         conn,
         screen_num,
@@ -1280,24 +1523,12 @@ fn show_about(
         scale,
         light,
         &AboutInfo {
-            app_name: model::NAME,
+            app_name: i18n::tr(model::NAME),
             version: model::VERSION,
-            summary: "Power-user desktop automation for NFUA OS: text expansion snippets (hotstrings) and safe multi-step desktop macros.",
-            bullets: &[
-                "Text snippets with endchar or immediate triggers, template variables, and rotating phrases",
-                "Multi-step desktop macros with modifier-required hotkeys and safe ordered steps",
-                "Zero-idle event-driven X11 watcher with automatic Game Mode and Fullscreen pause",
-                "On-demand conflict checker against NFUA Key Binder and internal rules",
-            ],
-            shortcuts: &[
-                ("Ctrl+N", "New Snippet"),
-                ("Ctrl+M", "New Macro"),
-                ("Enter", "Edit selected rule"),
-                ("Space", "Toggle rule enabled"),
-                ("Delete", "Delete selected rule"),
-                ("F1", "About NFUA Macros & Snippets"),
-            ],
-            footer: "NFUA OS — Native X11 Rust Edition",
+            summary: i18n::tr("Power-user desktop automation for NFUA OS: text expansion snippets (hotstrings) and safe multi-step desktop macros."),
+            bullets: &bullets,
+            shortcuts: &shortcuts,
+            footer: i18n::tr("NFUA OS — Native X11 Rust Edition"),
         },
         repaint,
     );
@@ -1312,6 +1543,25 @@ fn show_shortcuts(
     light: bool,
     repaint: &mut dyn FnMut(),
 ) {
+    let ud = i18n::tr("Up / Down");
+    let mgr_items = [
+        ("Ctrl+N", i18n::tr("Create a new text snippet")),
+        ("Ctrl+M", i18n::tr("Create a new multi-step macro")),
+        ("Enter", i18n::tr("Edit selected rule")),
+        ("Space", i18n::tr("Toggle enabled checkbox on selected rule")),
+        ("Delete", i18n::tr("Delete selected rule")),
+        (ud, i18n::tr("Move table selection")),
+        ("Ctrl+F", i18n::tr("Focus rule search filter")),
+    ];
+    let ed_items = [
+        ("Tab", i18n::tr("Move focus to next field")),
+        ("Esc", i18n::tr("Close dialog (prompts if unsaved)")),
+        ("F1", i18n::tr("About NFUA Macros & Snippets")),
+    ];
+    let groups = [
+        (i18n::tr("Rules Manager"), &mgr_items[..]),
+        (i18n::tr("Editors & Help"), &ed_items[..]),
+    ];
     dialogs::show_shortcuts_dialog(
         conn,
         screen_num,
@@ -1319,35 +1569,15 @@ fn show_shortcuts(
         text_eng,
         scale,
         light,
-        "Keyboard Shortcuts",
-        &[
-            (
-                "Rules Manager",
-                &[
-                    ("Ctrl+N", "Create a new text snippet"),
-                    ("Ctrl+M", "Create a new multi-step macro"),
-                    ("Enter", "Edit selected rule"),
-                    ("Space", "Toggle enabled checkbox on selected rule"),
-                    ("Delete", "Delete selected rule"),
-                    ("Up / Down", "Move table selection"),
-                    ("Ctrl+F", "Focus rule search filter"),
-                ],
-            ),
-            (
-                "Editors & Help",
-                &[
-                    ("Tab", "Move focus to next field"),
-                    ("Esc", "Close dialog (prompts if unsaved)"),
-                    ("F1", "About NFUA Macros & Snippets"),
-                ],
-            ),
-        ],
+        i18n::tr("Keyboard Shortcuts"),
+        &groups,
         repaint,
     );
 }
 
 /// Launch the native X11 Manager Window.
 pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
+    i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         eprintln!("{}: cannot connect to X11 display", model::APP);
@@ -1402,7 +1632,7 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
     let gc = zwin.gc;
     let depth = zwin.depth;
     let wm_delete = zwin.wm_delete_window;
-    window_geom::set_window_title(&conn, win, model::NAME);
+    window_geom::set_window_title(&conn, win, i18n::tr(model::NAME));
     window_geom::set_wm_class(&conn, win, model::APP, model::APP);
 
     let mut cur_w = ww.max(min_w);
@@ -1430,11 +1660,65 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
     let _ = conn.map_window(win);
     let _ = surf.present(&conn, win, gc, depth);
 
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let x_fd = conn.stream().as_raw_fd();
+
     let mut running = true;
     let mut pending_ev: Option<Event> = None;
     let mut paint = PaintCoalescer::default();
     while running {
-        let Some(ev) = next_event(&conn, &mut pending_ev) else {
+        let ev = if let Some(ev) = pending_ev.take() {
+            Some(ev)
+        } else {
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(ev)) => break Some(ev),
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+                let _ = conn.flush();
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: x_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: locale_watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
+                // SAFETY: `pfds` points to a valid slice of `pollfd`.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, -1) };
+                if rc < 0 {
+                    continue;
+                }
+                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    && (pfds[0].revents & libc::POLLIN) == 0
+                {
+                    break None;
+                }
+                if nfds == 2 && (pfds[1].revents & libc::POLLIN) != 0 {
+                    let changed = locale_watcher
+                        .as_mut()
+                        .is_some_and(|w| {
+                            let c = !w.drain_changes().is_empty();
+                            w.arm_all();
+                            c
+                        });
+                    if changed {
+                        i18n::reload_active_locale();
+                        st.on_locale_changed();
+                        window_geom::set_window_title(&conn, win, i18n::tr(model::NAME));
+                        render_main(&mut surf, &mut text_eng, &mut st, &pal, mouse, scale);
+                        let _ = surf.present(&conn, win, gc, depth);
+                    }
+                }
+            }
+        };
+        let Some(ev) = ev else {
             break;
         };
 
@@ -1470,9 +1754,7 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 keys = PhysicalKeys::from_connection(&conn);
                 crate::keymap::reload(&conn);
             }
-            Event::Unknown(ref raw)
-                if xkb_event.is_some_and(|code| crate::keymap::is_xkb_keymap_change(raw, code)) =>
-            {
+            ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                 keys = PhysicalKeys::from_connection(&conn);
                 crate::keymap::reload(&conn);
             }
@@ -1525,6 +1807,9 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                         st.corrupt_error.is_some(),
                         st.splitter_ratio,
                         scale,
+                        &mut text_eng,
+                        &st.daemon_btn_text,
+                        &st.kind_filter,
                     );
                     if st.dragging_splitter {
                         let top = lay.table_r.y;
@@ -1573,6 +1858,9 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     st.corrupt_error.is_some(),
                     st.splitter_ratio,
                     scale,
+                    &mut text_eng,
+                    &st.daemon_btn_text,
+                    &st.kind_filter,
                 );
                 if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                     if lay.preview_out_r.contains(mx, my) {
@@ -1603,16 +1891,16 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     }
                     let has_sel = st.selected_rule().is_some();
                     let items = vec![
-                        MenuItem::action("edit", "Edit Rule…").with_shortcut("Enter").with_enabled(has_sel),
-                        MenuItem::action("toggle", "Toggle Enabled").with_shortcut("Space").with_enabled(has_sel),
-                        MenuItem::action("sim", "Simulate Selected").with_enabled(has_sel),
-                        MenuItem::action("dup", "Duplicate Rule").with_enabled(has_sel),
+                        MenuItem::action("edit", i18n::tr("Edit Rule…")).with_shortcut("Enter").with_enabled(has_sel),
+                        MenuItem::action("toggle", i18n::tr("Toggle Enabled")).with_shortcut("Space").with_enabled(has_sel),
+                        MenuItem::action("sim", i18n::tr("Simulate Selected")).with_enabled(has_sel),
+                        MenuItem::action("dup", i18n::tr("Duplicate Rule")).with_enabled(has_sel),
                         MenuItem::Separator,
-                        MenuItem::action("del", "Delete Rule").with_shortcut("Del").with_danger().with_enabled(has_sel),
+                        MenuItem::action("del", i18n::tr("Delete Rule")).with_shortcut("Del").with_danger().with_enabled(has_sel),
                         MenuItem::Separator,
-                        MenuItem::action("conflicts", "Check Conflicts"),
-                        MenuItem::action("shortcuts", "Keyboard Shortcuts…"),
-                        MenuItem::action("about", "About NFUA Macros & Snippets…").with_shortcut("F1"),
+                        MenuItem::action("conflicts", i18n::tr("Check Conflicts")),
+                        MenuItem::action("shortcuts", i18n::tr("Keyboard Shortcuts…")),
+                        MenuItem::action("about", i18n::tr("About NFUA Macros & Snippets…")).with_shortcut("F1"),
                     ];
                     let (rx, ry) = (bp.root_x as i32, bp.root_y as i32);
                     let mut rep = || {
@@ -1646,8 +1934,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                                             let _ = surf.present(&conn, win, gc, depth);
                                         };
                                         editor_ui::show_info_dialog(
-                                            &conn, screen_num, win, &mut text_eng, &pal, scale,
-                                            model::NAME, &e, true, &mut rep2,
+                                            editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                            i18n::tr(model::NAME), &e, true, &mut rep2,
                                         );
                                     }
                                     st.refresh_all(false);
@@ -1689,13 +1977,13 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     } else if lay.theme_btn.contains(mx, my) {
                         let (ax, ay) = screen_anchor(&conn, root, win, lay.theme_btn);
                         let items = vec![
-                            MenuItem::action("follow", "Follow the apps setting").with_mark(
+                            MenuItem::action("follow", i18n::tr("Follow the apps setting")).with_mark(
                                 if st.theme_choice == "follow" { MenuMark::Radio } else { MenuMark::None },
                             ),
-                            MenuItem::action("dark", "Dark").with_mark(
+                            MenuItem::action("dark", i18n::tr("Dark")).with_mark(
                                 if st.theme_choice == "dark" { MenuMark::Radio } else { MenuMark::None },
                             ),
-                            MenuItem::action("light", "Light").with_mark(
+                            MenuItem::action("light", i18n::tr("Light")).with_mark(
                                 if st.theme_choice == "light" { MenuMark::Radio } else { MenuMark::None },
                             ),
                         ];
@@ -1727,13 +2015,13 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     } else if lay.kind_r.contains(mx, my) {
                         let (ax, ay) = screen_anchor(&conn, root, win, lay.kind_r);
                         let items = vec![
-                            MenuItem::action("all", "All Rules").with_mark(
+                            MenuItem::action("all", i18n::tr("All Rules")).with_mark(
                                 if st.kind_filter == "all" { MenuMark::Radio } else { MenuMark::None },
                             ),
-                            MenuItem::action("snippet", "Snippets Only").with_mark(
+                            MenuItem::action("snippet", i18n::tr("Snippets Only")).with_mark(
                                 if st.kind_filter == "snippet" { MenuMark::Radio } else { MenuMark::None },
                             ),
-                            MenuItem::action("macro", "Macros Only").with_mark(
+                            MenuItem::action("macro", i18n::tr("Macros Only")).with_mark(
                                 if st.kind_filter == "macro" { MenuMark::Radio } else { MenuMark::None },
                             ),
                         ];
@@ -1823,8 +2111,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                                         let _ = surf.present(&conn, win, gc, depth);
                                     };
                                     editor_ui::show_info_dialog(
-                                        &conn, screen_num, win, &mut text_eng, &pal, scale,
-                                        model::NAME, &e, true, &mut rep,
+                                        editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                        i18n::tr(model::NAME), &e, true, &mut rep,
                                     );
                                 }
                                 st.selected_id = Some(rid);
@@ -2034,7 +2322,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 st.rules.push(Rule::Snippet(new_r));
                 if let Err(e) = st.persist_rules() {
                     editor_ui::show_info_dialog(
-                        &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &e, true, &mut rep,
+                        editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                        i18n::tr(model::NAME), &e, true, &mut rep,
                     );
                 } else {
                     st.selected_id = Some(new_id);
@@ -2068,7 +2357,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 st.rules.push(Rule::Macro(new_r));
                 if let Err(e) = st.persist_rules() {
                     editor_ui::show_info_dialog(
-                        &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &e, true, &mut rep,
+                        editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                        i18n::tr(model::NAME), &e, true, &mut rep,
                     );
                 } else {
                     st.selected_id = Some(new_id);
@@ -2107,7 +2397,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     }
                     if let Err(e) = st.persist_rules() {
                         editor_ui::show_info_dialog(
-                            &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &e, true, &mut rep,
+                            editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                            i18n::tr(model::NAME), &e, true, &mut rep,
                         );
                     } else {
                         st.refresh_all(true);
@@ -2125,10 +2416,20 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 let (ok, why) = gate::writes_allowed(None, false);
                 if !ok {
                     editor_ui::show_info_dialog(
-                        &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &why, true, &mut rep,
+                        editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                        i18n::tr(model::NAME), &why, true, &mut rep,
                     );
                 } else {
-                    let heading = format!("Delete {} '{}'?", sel.kind(), sel.name());
+                    let heading = if i18n::current_locale() == "en" {
+                        format!("Delete {} '{}'?", sel.kind(), sel.name())
+                    } else {
+                        let k = i18n::tr(if sel.kind() == "snippet" {
+                            "Snippet"
+                        } else {
+                            "Macro"
+                        });
+                        format!("{} {} '{}'?", i18n::tr("Delete"), k, sel.name())
+                    };
                     let confirmed = dialogs::show_confirm_dialog(
                         &conn,
                         screen_num,
@@ -2137,11 +2438,11 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                         scale,
                         pal.light,
                         &ConfirmOpts {
-                            title: model::NAME,
+                            title: i18n::tr(model::NAME),
                             heading: &heading,
-                            body: "This rule will be removed from rules.json.",
-                            confirm_label: "Delete",
-                            cancel_label: "Cancel",
+                            body: i18n::tr("This rule will be removed from rules.json."),
+                            confirm_label: i18n::tr("Delete"),
+                            cancel_label: i18n::tr("Cancel"),
                             danger: true,
                         },
                         &mut rep,
@@ -2152,7 +2453,8 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                         st.selected_id = None;
                         if let Err(e) = st.persist_rules() {
                             editor_ui::show_info_dialog(
-                                &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &e, true, &mut rep,
+                                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                i18n::tr(model::NAME), &e, true, &mut rep,
                             );
                         } else {
                             st.refresh_all(true);
@@ -2173,30 +2475,26 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
             };
             if st.conflict_report.count == 0 {
                 editor_ui::show_info_dialog(
-                    &conn,
-                    screen_num,
-                    win,
-                    &mut text_eng,
-                    &pal,
-                    scale,
-                    model::NAME,
-                    "No conflicts detected across snippets, macros, or Key Binder.",
+                    editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                    i18n::tr(model::NAME),
+                    i18n::tr("No conflicts detected across snippets, macros, or Key Binder."),
                     false,
                     &mut rep,
                 );
             } else {
-                let mut lines = vec![format!("Found {} conflict(s):", st.conflict_report.count)];
+                let hdr = if i18n::current_locale() == "en" {
+                    format!("Found {} conflict(s):", st.conflict_report.count)
+                } else {
+                    format!("{}: {}", i18n::tr("Conflict"), st.conflict_report.count)
+                };
+                let mut lines = vec![hdr];
                 for c in st.conflict_report.conflicts.iter().take(15) {
-                    lines.push(format!("• [{}] {}: {}", c.severity, c.rule_name, c.message));
+                    let sev = i18n::tr_dyn(c.severity.as_str());
+                    lines.push(format!("• [{sev}] {}: {}", c.rule_name, c.message));
                 }
                 editor_ui::show_info_dialog(
-                    &conn,
-                    screen_num,
-                    win,
-                    &mut text_eng,
-                    &pal,
-                    scale,
-                    model::NAME,
+                    editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                    i18n::tr(model::NAME),
                     &lines.join("\n"),
                     true,
                     &mut rep,
@@ -2212,40 +2510,178 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
             let (ok, why) = gate::writes_allowed(None, false);
             if !ok {
                 editor_ui::show_info_dialog(
-                    &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &why, true, &mut rep,
+                    editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                    i18n::tr(model::NAME), &why, true, &mut rep,
                 );
             } else if let Some(path_str) = editor_ui::show_text_prompt(
-                &conn,
-                screen_num,
-                win,
-                &mut text_eng,
-                &pal,
-                scale,
+                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
                 &mut clip,
-                "Import Rules JSON",
-                "Path to rules JSON file to import:",
+                i18n::tr("Import Rules JSON"),
+                i18n::tr("Path to rules JSON file to import:"),
                 "",
                 &mut rep,
             ) {
                 let trimmed = path_str.trim();
                 if !trimmed.is_empty() {
-                    match store::import_file(&store::expand_user_path(trimmed), None, false, false, None) {
-                        Ok((merged, summary)) => {
-                            st.rules = merged;
-                            let _ = daemon::reload_daemon(Duration::from_millis(300));
-                            st.refresh_all(true);
-                            let msg = format!(
-                                "Imported rules: {} added, {} updated ({} total).",
-                                summary.added, summary.updated, summary.total
-                            );
-                            editor_ui::show_info_dialog(
-                                &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &msg, false, &mut rep,
-                            );
+                    let src_path = store::expand_user_path(trimmed);
+                    match store::parse_import_file(&src_path) {
+                        Ok(imported) => {
+                            let cmds = model::collect_imported_commands(&imported);
+                            let conflicts = store::find_id_conflicts(&st.rules, &imported);
+                            let macro_count = imported.iter().filter(|r| r.kind() == "macro").count();
+                            let snip_count = imported.len().saturating_sub(macro_count);
+
+                            let mut proceeded = true;
+                            if !cmds.is_empty() || macro_count > 0 {
+                                let mut lines = vec![if i18n::current_locale() == "en" {
+                                    format!(
+                                        "Ready to import {macro_count} macro(s) and {snip_count} snippet(s). Imported macros start disabled until you review and enable them."
+                                    )
+                                } else {
+                                    format!(
+                                        "{}: {macro_count} / {snip_count} ({})",
+                                        i18n::tr("Import Rules JSON"),
+                                        i18n::tr("Disabled")
+                                    )
+                                }];
+                                if !cmds.is_empty() {
+                                    lines.push(String::new());
+                                    lines.push(i18n::tr("Commands in imported rules (review before enabling):").to_string());
+                                    for c in cmds.iter().take(6) {
+                                        let shown_cmd: String = c.command.chars().take(120).collect();
+                                        lines.push(format!("• {} [{}]: {shown_cmd}", c.rule_name, c.step_kind));
+                                    }
+                                    if cmds.len() > 6 {
+                                        lines.push(format!("… +{} more", cmds.len() - 6));
+                                    }
+                                }
+                                let heading = if !cmds.is_empty() {
+                                    i18n::tr("Review imported commands")
+                                } else {
+                                    i18n::tr("Import macros disabled?")
+                                };
+                                proceeded = dialogs::show_confirm_dialog(
+                                    &conn,
+                                    screen_num,
+                                    win,
+                                    &mut text_eng,
+                                    scale,
+                                    pal.light,
+                                    &ConfirmOpts {
+                                        title: i18n::tr(model::NAME),
+                                        heading,
+                                        body: &lines.join("\n"),
+                                        confirm_label: i18n::tr("Import"),
+                                        cancel_label: i18n::tr("Cancel"),
+                                        danger: !cmds.is_empty(),
+                                    },
+                                    &mut rep,
+                                );
+                            }
+
+                            if proceeded {
+                                let mut overwrite_conflicts = false;
+                                if !conflicts.is_empty() {
+                                    let preview: Vec<String> = conflicts
+                                        .iter()
+                                        .take(6)
+                                        .map(|(id, name)| {
+                                            format!("• {} ({id})", model::sanitize_command_display(name))
+                                        })
+                                        .collect();
+                                    let extra = if conflicts.len() > 6 {
+                                        format!("\n… +{} more", conflicts.len() - 6)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let body = if i18n::current_locale() == "en" {
+                                        format!(
+                                            "{} existing rule(s) have the same ID:\n{}{extra}\n\nReplace them with the imported rules, or keep your existing rules?",
+                                            conflicts.len(),
+                                            preview.join("\n")
+                                        )
+                                    } else {
+                                        format!(
+                                            "{}: {}\n{}{extra}",
+                                            i18n::tr("Conflict"),
+                                            conflicts.len(),
+                                            preview.join("\n")
+                                        )
+                                    };
+                                    overwrite_conflicts = dialogs::show_confirm_dialog(
+                                        &conn,
+                                        screen_num,
+                                        win,
+                                        &mut text_eng,
+                                        scale,
+                                        pal.light,
+                                        &ConfirmOpts {
+                                            title: i18n::tr(model::NAME),
+                                            heading: i18n::tr("Overwrite existing rules?"),
+                                            body: &body,
+                                            confirm_label: i18n::tr("Overwrite"),
+                                            cancel_label: i18n::tr("Keep Existing"),
+                                            danger: true,
+                                        },
+                                        &mut rep,
+                                    );
+                                }
+
+                                match store::import_file_with_policy(
+                                    &src_path,
+                                    None,
+                                    false,
+                                    overwrite_conflicts,
+                                    false,
+                                    None,
+                                ) {
+                                    Ok((merged, summary)) => {
+                                        st.rules = merged;
+                                        let _ = daemon::reload_daemon(Duration::from_millis(300));
+                                        st.refresh_all(true);
+                                        let msg = if i18n::current_locale() == "en" {
+                                            format!(
+                                                "Imported rules: {} added, {} updated, {} kept unchanged ({} total).\nImported macros are disabled until enabled.",
+                                                summary.added, summary.updated, summary.skipped, summary.total
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}: +{} / {} / ={} ({})",
+                                                i18n::tr("Done"),
+                                                summary.added,
+                                                summary.updated,
+                                                summary.skipped,
+                                                summary.total
+                                            )
+                                        };
+                                        editor_ui::show_info_dialog(
+                                            editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                            i18n::tr(model::NAME), &msg, false, &mut rep,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let msg = if i18n::current_locale() == "en" {
+                                            format!("Import failed:\n{e}")
+                                        } else {
+                                            format!("{}:\n{e}", i18n::tr("Error"))
+                                        };
+                                        editor_ui::show_info_dialog(
+                                            editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                            i18n::tr(model::NAME), &msg, true, &mut rep,
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
-                            let msg = format!("Import failed:\n{e}");
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Import failed:\n{e}")
+                            } else {
+                                format!("{}:\n{e}", i18n::tr("Error"))
+                            };
                             editor_ui::show_info_dialog(
-                                &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &msg, true, &mut rep,
+                                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                i18n::tr(model::NAME), &msg, true, &mut rep,
                             );
                         }
                     }
@@ -2265,15 +2701,10 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                 .to_string_lossy()
                 .into_owned();
             if let Some(path_str) = editor_ui::show_text_prompt(
-                &conn,
-                screen_num,
-                win,
-                &mut text_eng,
-                &pal,
-                scale,
+                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
                 &mut clip,
-                "Export Rules JSON",
-                "Destination path for exported rules JSON bundle:",
+                i18n::tr("Export Rules JSON"),
+                i18n::tr("Destination path for exported rules JSON bundle:"),
                 &default_exp,
                 &mut rep,
             ) {
@@ -2283,24 +2714,40 @@ pub fn run_gui(theme_override: Option<String>, _standalone: bool) -> i32 {
                     // Empty path: nothing to do.
                 } else if let Err(why) = gate::export_target_allowed(&dest, None) {
                     editor_ui::show_info_dialog(
-                        &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &why, true, &mut rep,
+                        editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                        i18n::tr(model::NAME), &why, true, &mut rep,
                     );
                 } else {
                     match store::export_bundle(&st.rules, &dest) {
                         Ok(_) => {
-                            let msg = format!(
-                                "Exported {} rule(s) to {}.",
-                                st.rules.len(),
-                                dest.display()
-                            );
+                            let msg = if i18n::current_locale() == "en" {
+                                format!(
+                                    "Exported {} rule(s) to {}.",
+                                    st.rules.len(),
+                                    dest.display()
+                                )
+                            } else {
+                                format!(
+                                    "{}: {} ({})",
+                                    i18n::tr("Exported JSON ✓"),
+                                    st.rules.len(),
+                                    dest.display()
+                                )
+                            };
                             editor_ui::show_info_dialog(
-                                &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &msg, false, &mut rep,
+                                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                i18n::tr(model::NAME), &msg, false, &mut rep,
                             );
                         }
                         Err(e) => {
-                            let msg = format!("Export failed:\n{e}");
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Export failed:\n{e}")
+                            } else {
+                                format!("{}:\n{e}", i18n::tr("Error"))
+                            };
                             editor_ui::show_info_dialog(
-                                &conn, screen_num, win, &mut text_eng, &pal, scale, model::NAME, &msg, true, &mut rep,
+                                editor_ui::ModalHost { conn: &conn, screen_num, parent: win, text_eng: &mut text_eng, pal: &pal, scale },
+                                i18n::tr(model::NAME), &msg, true, &mut rep,
                             );
                         }
                     }
@@ -2382,5 +2829,75 @@ mod paint_coalescer_tests {
         let mut p = PaintCoalescer::default();
         assert!(p.should_paint(true, false));
         assert!(!p.should_paint(false, false));
+    }
+}
+
+#[cfg(test)]
+mod i18n_layout_tests {
+    use super::*;
+
+    #[test]
+    fn main_window_layout_no_overlap_en_uk_de() {
+        let _i18n_guard = crate::TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::current_locale();
+        let mut text_eng = TextEngine::new(None).expect("text engine");
+
+        for loc in ["en", "uk", "de"] {
+            let _ = i18n::set_active_locale(loc);
+            let mut st = AppState::new(Some(Vec::new()));
+            st.on_locale_changed();
+            if loc == "uk" {
+                assert_eq!(i18n::tr(model::NAME), "Макроси та сніпети NFUA");
+            } else if loc == "en" {
+                assert_eq!(i18n::tr(model::NAME), model::NAME);
+            } else {
+                assert!(!i18n::tr(model::NAME).is_empty());
+            }
+            for (lw, lh) in [(1040, 700), (780, 520)] {
+                let scale = 2.0;
+                let w = sc(lw as f32, scale);
+                let h = sc(lh as f32, scale);
+                let lay = compute_layout(
+                    w,
+                    h,
+                    true,
+                    st.splitter_ratio,
+                    scale,
+                    &mut text_eng,
+                    &st.daemon_btn_text,
+                    &st.kind_filter,
+                );
+                // Banner controls stay inside banner and don't overlap each other.
+                assert!(lay.watcher_btn.x + lay.watcher_btn.w < lay.theme_btn.x, "loc {loc} {lw}");
+                assert!(
+                    lay.theme_btn.x + lay.theme_btn.w <= lay.banner_r.x + lay.banner_r.w,
+                    "loc {loc} {lw}"
+                );
+                // Toolbar buttons stay within inner width and do not overlap search.
+                assert!(lay.search_r.w >= sc(95.0, scale), "loc {loc} {lw} search_w={}", lay.search_r.w);
+                assert!(
+                    lay.export_btn.x + lay.export_btn.w <= lay.banner_r.x + lay.banner_r.w + 2,
+                    "loc {loc} {lw}"
+                );
+                assert!(lay.table_r.y >= lay.export_btn.y + lay.export_btn.h, "loc {loc} {lw}");
+                // Columns monotonically increase and fit within table_hdr_r.
+                for ci in 0..6 {
+                    assert!(lay.col_x[ci] < lay.col_x[ci + 1], "loc {loc} {lw} col {ci}");
+                }
+                assert_eq!(lay.col_x[6], lay.table_hdr_r.x + lay.table_hdr_r.w);
+                // Preview bar inputs stay inside preview card and never overlap Simulate button or output pane.
+                assert!(
+                    lay.preview_title_r.x + lay.preview_title_r.w < lay.sim_btn.x,
+                    "loc {loc} {lw}"
+                );
+                assert!(
+                    lay.sim_btn.x + lay.sim_btn.w <= lay.preview_card_r.x + lay.preview_card_r.w,
+                    "loc {loc} {lw}"
+                );
+                assert!(lay.preview_out_r.y > lay.sim_btn.y + lay.sim_btn.h, "loc {loc} {lw}");
+                assert!(lay.preview_out_r.h >= sc(36.0, scale), "loc {loc} {lw}");
+            }
+        }
+        let _ = i18n::set_active_locale(prev);
     }
 }

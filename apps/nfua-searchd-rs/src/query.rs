@@ -2,6 +2,7 @@
 //! mirroring `nfua-search/query.py` over the compact in-memory `SearchIndex` and `Catalog`.
 
 use crate::calc;
+use crate::power_cmd;
 use crate::catalog::{recent_xbel_files, startmenu_usage, Catalog, CatalogItem};
 use crate::config::{
     glob_match, kind_cat, scrub_content, strip_markup, SearchConfig, C_DONE, F_DIR, F_HIDDEN,
@@ -9,6 +10,7 @@ use crate::config::{
     K_PICTURE, K_PROGRAM, K_VIDEO,
 };
 use crate::index::{decode_text_bytes, open_ro, SearchIndex};
+use crate::mounts::{safe_resolve, MountClass, MountTable};
 use crate::textutil::{
     edit_distance, fold, layout_variants, match_quality, query_words, split_words, typo_limit,
     ACRONYM, EXACT, INFIX, NONE, STARTS, WORDS_ANY, WORDS_ORDER,
@@ -40,6 +42,7 @@ fn cat_title(cat: &str) -> &'static str {
         "files" => "Other files",
         "web" => "Search the web",
         "answers" => "Answers",
+        "commands" => "Commands",
         _ => "Results",
     }
 }
@@ -127,6 +130,116 @@ fn looks_like_url(q: &str) -> bool {
     } else {
         false
     }
+}
+
+fn catalog_item_binary(it: &CatalogItem) -> &str {
+    if let Some(first) = it.argv.first() {
+        if let Some(base) = Path::new(first).file_name().and_then(|s| s.to_str()) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    let stem = it.key.split_once(':').map(|(_, r)| r).unwrap_or(&it.key);
+    stem.strip_suffix(".desktop").unwrap_or(stem)
+}
+
+fn core_tool_alias_bonus(it: &CatalogItem, qf: &str) -> f64 {
+    let bin = catalog_item_binary(it);
+    let aliases: &[&str] = match bin {
+        "nfua-taskmgr" => &[
+            "task",
+            "taskmgr",
+            "task manager",
+            "taskmanager",
+            "tm",
+            "processes",
+            "диспетчер",
+            "диспетчер завдань",
+        ],
+        "nfua-settings" => &[
+            "settings",
+            "setting",
+            "set",
+            "preferences",
+            "prefs",
+            "control",
+            "control panel",
+            "параметри",
+            "налаштування",
+        ],
+        "nfua-explorer" => &[
+            "explorer",
+            "files",
+            "file explorer",
+            "file manager",
+            "this pc",
+            "my pc",
+            "провідник",
+            "файли",
+        ],
+        "nfua-terminal" => &[
+            "terminal",
+            "term",
+            "cmd",
+            "console",
+            "shell",
+            "bash",
+            "cli",
+            "термінал",
+        ],
+        "nfua-calc" => &["calc", "calculator", "калькулятор"],
+        _ => return 0.0,
+    };
+    if aliases.contains(&qf) {
+        16.0
+    } else if qf.chars().count() >= 3 && aliases.iter().any(|&a| a.starts_with(qf)) {
+        6.0
+    } else {
+        0.0
+    }
+}
+
+fn is_pure_arithmetic_query(q: &str) -> bool {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_op = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(ch, '+' | '-' | '*' | '/' | '^' | '%' | '×' | '÷') {
+            has_op = true;
+        } else if matches!(ch, ' ' | '.' | ',' | '(' | ')' | '=') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_digit && has_op
+}
+
+fn is_desktop_catalog_duplicate(
+    full_path: &str,
+    name: &str,
+    desktop_dir_prefix: &str,
+    catalog_desktop_files: &HashSet<String>,
+    catalog_app_nfolds: &HashSet<String>,
+) -> bool {
+    if !full_path.starts_with(desktop_dir_prefix) {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    let Some(stem) = low.strip_suffix(".desktop") else {
+        return false;
+    };
+    if catalog_desktop_files.contains(&low) {
+        return true;
+    }
+    let stem_fold = fold(stem);
+    !stem_fold.is_empty() && catalog_app_nfolds.contains(&stem_fold)
 }
 
 fn app_boost(usage: &UsageStore, menu: &HashMap<String, f64>, key: &str, now: f64) -> f64 {
@@ -311,27 +424,40 @@ pub fn execute_search(
     };
 
     let mut scored_items: Vec<(f64, String, Value)> = Vec::new(); // (score, cat, json)
-    let calc_hit = if cat == "all" && types.is_none() {
+    let palette_hits = if matches!(cat, "all" | "settings") && types.is_none() {
+        power_cmd::evaluate_power_palette(q, cat)
+    } else {
+        Vec::new()
+    };
+    let palette_has_unit = palette_hits.iter().any(|p| p.item_type == "calc");
+    let calc_hit = if cat == "all" && types.is_none() && !palette_has_unit && palette_hits.is_empty() {
         calc::evaluate(q)
     } else {
         None
     };
-    let has_confident_calc = calc_hit.as_ref().map(|c| c.confident).unwrap_or(false);
+    let has_confident_calc = calc_hit.as_ref().map(|c| c.confident).unwrap_or(false)
+        || !palette_hits.is_empty();
+    let suppress_math_catalog =
+        calc_hit.as_ref().is_some_and(|c| c.confident) && is_pure_arithmetic_query(q);
 
     // 1. Catalog matches (apps & settings)
-    if matches!(cat, "all" | "apps" | "settings")
+    if !suppress_math_catalog
+        && matches!(cat, "all" | "apps" | "settings")
         && (type_allowed("app") || type_allowed("setting"))
     {
         let menu = startmenu_usage();
         let short = qlen_chars <= cfg.short_query;
         for it in &catalog.items {
+            let is_nfua_settings = catalog_item_binary(it) == "nfua-settings";
             if cat == "apps" && it.item_type != "app" {
                 continue;
             }
-            if cat == "settings" && it.item_type != "setting" {
+            if cat == "settings" && it.item_type != "setting" && !is_nfua_settings {
                 continue;
             }
-            if !type_allowed(&it.item_type) {
+            if !type_allowed(&it.item_type)
+                && !(cat == "settings" && is_nfua_settings && type_allowed("setting"))
+            {
                 continue;
             }
 
@@ -352,14 +478,21 @@ pub fn execute_search(
                 } else {
                     cfg.setting_bonus
                 };
+                let core_bonus = variants
+                    .iter()
+                    .map(|(vf, _, pen)| (core_tool_alias_bonus(it, vf) - pen * 2.0).max(0.0))
+                    .fold(0.0f64, f64::max);
                 let mut total = best_s
                     + bonus
+                    + core_bonus
                     + app_boost(usage, &menu, &it.key, now)
                     + usage.pick_boost(&qf, &it.key, now);
                 if short {
                     total += if it.item_type == "app" { 10.0 } else { 6.0 };
                 }
-                let item_cat = if it.item_type == "app" {
+                let item_cat = if cat == "settings" && is_nfua_settings {
+                    "settings"
+                } else if it.item_type == "app" {
                     "apps"
                 } else {
                     "settings"
@@ -569,6 +702,26 @@ pub fn execute_search(
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.3.cmp(&a.3)));
 
+        let desktop_dir_prefix = format!("{}/Desktop/", home_str.trim_end_matches('/'));
+        let mut catalog_desktop_files: HashSet<String> = HashSet::new();
+        let mut catalog_app_nfolds: HashSet<String> = HashSet::new();
+        for it in &catalog.items {
+            if it.item_type != "app" {
+                continue;
+            }
+            if !it.nfold.is_empty() {
+                catalog_app_nfolds.insert(it.nfold.clone());
+            }
+            if let Some((_, rest)) = it.key.split_once(':') {
+                if rest.to_ascii_lowercase().ends_with(".desktop") {
+                    catalog_desktop_files.insert(rest.to_ascii_lowercase());
+                }
+            }
+            if let Some(fname) = Path::new(&it.desktop).file_name().and_then(|s| s.to_str()) {
+                catalog_desktop_files.insert(fname.to_ascii_lowercase());
+            }
+        }
+
         let mut taken = 0usize;
         let max_scan = (lim * 4).max(64);
         let max_taken = if cat == "all" {
@@ -576,6 +729,7 @@ pub fn execute_search(
         } else {
             (lim * 2).max(40)
         };
+        let mut mount_table: Option<MountTable> = None;
         for (eid, base_score, how, _) in ranked.into_iter().take(max_scan) {
             let Some(e) = idx.get(eid) else { continue };
             if e.parent == 0 {
@@ -601,9 +755,25 @@ pub fn execute_search(
             if !type_allowed(item_type) {
                 continue;
             }
+            if !is_dir
+                && is_desktop_catalog_duplicate(
+                    &full_path,
+                    name,
+                    &desktop_dir_prefix,
+                    &catalog_desktop_files,
+                    &catalog_app_nfolds,
+                )
+            {
+                continue;
+            }
 
-            // Verify local file still exists (never touch network mounts while searching)
-            if !root.network && fs::symlink_metadata(&full_path).is_err() {
+            // Verify local file still exists (never touch network mounts while searching,
+            // including a share mounted over an indexed folder after it was crawled).
+            let local_now = !root.network
+                && mount_table
+                    .get_or_insert_with(MountTable::load)
+                    .is_local(&full_path);
+            if local_now && fs::symlink_metadata(&full_path).is_err() {
                 stale_paths.push(PathBuf::from(full_path));
                 continue;
             }
@@ -692,7 +862,12 @@ pub fn execute_search(
         }
     }
 
-    // 3. Specials (calculator/base/unit/currency, direct path + prefix completion, URL)
+    // 3. Specials (power palette, calculator/base/unit/currency, direct path + prefix completion, URL)
+    if matches!(cat, "all" | "settings") && types.is_none() {
+        for p in palette_hits {
+            scored_items.push((p.score, p.cat.clone(), p.to_json()));
+        }
+    }
     if cat == "all" && types.is_none() {
         if let Some(c) = calc_hit {
             let sc = if c.confident { 200.0 } else { 45.0 };
@@ -723,10 +898,15 @@ pub fn execute_search(
                 PathBuf::from(q)
             };
             let p_str = p.to_string_lossy();
-            let is_net = idx.roots.iter().any(|r| {
-                r.network
-                    && (p_str == r.path || p_str.starts_with(&format!("{}/", r.path.trim_end_matches('/'))))
-            }) || p_str.starts_with("/mnt/")
+            let table = MountTable::load();
+            let resolved = safe_resolve(&p, &table);
+            let is_net = resolved.class != MountClass::Local
+                || idx.roots.iter().any(|r| {
+                    r.network
+                        && (p_str == r.path
+                            || p_str.starts_with(&format!("{}/", r.path.trim_end_matches('/'))))
+                })
+                || p_str.starts_with("/mnt/")
                 || p_str.starts_with("/net/")
                 || p_str.starts_with("/run/user/");
 
@@ -783,54 +963,54 @@ pub fn execute_search(
                 };
 
                 if let Some(dir_to_list) = list_dir {
-                    if let Ok(rd) = fs::read_dir(&dir_to_list) {
-                        let mut names: Vec<String> = rd
-                            .flatten()
-                            .filter_map(|e| e.file_name().into_string().ok())
-                            .collect();
-                        names.sort_by_key(|n| n.to_lowercase());
-                        let pp_str = dir_to_list.to_string_lossy().into_owned();
-                        let mut n_added = 0usize;
-                        for nm in names.into_iter().take(4000) {
-                            if !stem.is_empty() && !fold(&nm).starts_with(&stem) {
-                                continue;
-                            }
-                            if nm.starts_with('.') && !stem.starts_with('.') {
-                                continue;
-                            }
-                            let full = dir_to_list.join(&nm);
-                            let Ok(st) = fs::symlink_metadata(&full) else {
-                                continue;
-                            };
-                            let is_dir = full.is_dir();
-                            let full_s = full.to_string_lossy().into_owned();
-                            let icat = if is_dir { "folders" } else { "files" };
-                            let sc = 120.0 - (n_added as f64);
-                            scored_items.push((
-                                sc,
-                                icat.into(),
-                                json!({
-                                    "type": if is_dir { "folder" } else { "file" },
-                                    "key": format!("file:{full_s}"),
-                                    "name": nm,
-                                    "path": full_s,
-                                    "dir": pp_str,
-                                    "kind": if is_dir { "folder" } else { "other" },
-                                    "cat": icat,
-                                    "size": if is_dir { 0 } else { st.len() },
-                                    "mtime": st.mtime(),
-                                    "score": sc,
-                                    "match": "path",
-                                    "hidden": false,
-                                    "link": false,
-                                    "content": false,
-                                    "network": false,
-                                }),
-                            ));
-                            n_added += 1;
-                            if n_added >= 8 {
-                                break;
-                            }
+                    // Mount checks run on the symlink-resolved folder, so a link to a
+                    // folder holding a share mount point is caught too.
+                    let real_dir = safe_resolve(&dir_to_list, &table);
+                    let names = if real_dir.class == MountClass::Local {
+                        completion_names(&real_dir.path, &stem)
+                    } else {
+                        Vec::new()
+                    };
+                    let pp_str = dir_to_list.to_string_lossy().into_owned();
+                    let mut n_added = 0usize;
+                    for nm in names {
+                        let full = dir_to_list.join(&nm);
+                        let real = real_dir.path.join(&nm);
+                        // A network or pseudo mount point inside a local folder: no stat.
+                        if !table.is_local(&real.to_string_lossy()) {
+                            continue;
+                        }
+                        let Ok(st) = fs::symlink_metadata(&real) else {
+                            continue;
+                        };
+                        let is_dir = is_dir_local_only(&real, &st, &table);
+                        let full_s = full.to_string_lossy().into_owned();
+                        let icat = if is_dir { "folders" } else { "files" };
+                        let sc = 120.0 - (n_added as f64);
+                        scored_items.push((
+                            sc,
+                            icat.into(),
+                            json!({
+                                "type": if is_dir { "folder" } else { "file" },
+                                "key": format!("file:{full_s}"),
+                                "name": nm,
+                                "path": full_s,
+                                "dir": pp_str,
+                                "kind": if is_dir { "folder" } else { "other" },
+                                "cat": icat,
+                                "size": if is_dir { 0 } else { st.len() },
+                                "mtime": st.mtime(),
+                                "score": sc,
+                                "match": "path",
+                                "hidden": false,
+                                "link": false,
+                                "content": false,
+                                "network": false,
+                            }),
+                        ));
+                        n_added += 1;
+                        if n_added >= 8 {
+                            break;
                         }
                     }
                 }
@@ -944,6 +1124,48 @@ pub fn execute_search(
     }
 }
 
+/// Most directory entries read for one path completion (huge folders stop early).
+pub const MAX_COMPLETION_SCAN: usize = 16_384;
+/// Most matching names kept (and sorted) for one path completion.
+pub const MAX_COMPLETION_MATCHES: usize = 4_000;
+
+/// Names in `dir` that match the folded `stem` (hidden ones only for a dotted stem), sorted
+/// case-insensitively. Reading stops after [`MAX_COMPLETION_SCAN`] entries and matches are
+/// capped *before* sorting, so a folder with millions of files costs a bounded amount.
+pub fn completion_names(dir: &Path, stem: &str) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for e in rd.flatten().take(MAX_COMPLETION_SCAN) {
+        let Ok(nm) = e.file_name().into_string() else {
+            continue;
+        };
+        if !stem.is_empty() && !fold(&nm).starts_with(stem) {
+            continue;
+        }
+        if nm.starts_with('.') && !stem.starts_with('.') {
+            continue;
+        }
+        names.push(nm);
+        if names.len() >= MAX_COMPLETION_MATCHES {
+            break;
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// `is_dir` for an `lstat()` result, following a symlink only when its target resolves on a
+/// local filesystem (a link into an offline share must not block the query).
+fn is_dir_local_only(path: &Path, st: &fs::Metadata, table: &MountTable) -> bool {
+    if !st.file_type().is_symlink() {
+        return st.is_dir();
+    }
+    let res = safe_resolve(path, table);
+    res.class == MountClass::Local && fs::metadata(&res.path).is_ok_and(|m| m.is_dir())
+}
+
 /// Build the `home` response (top apps, recent files, recent searches).
 pub fn execute_home(
     idx: &SearchIndex,
@@ -983,6 +1205,7 @@ pub fn execute_home(
 
     let mut recent = Vec::new();
     let mut seen = HashSet::new();
+    let table = MountTable::load();
     for (p, used) in cands {
         if !seen.insert(p.clone()) {
             continue;
@@ -993,13 +1216,13 @@ pub fn execute_home(
         let Some(root) = idx.roots.get(ridx) else {
             continue;
         };
-        if !root.online || root.network {
+        if !root.online || root.network || !table.is_local(&p) {
             continue;
         }
         let Ok(st) = fs::symlink_metadata(&p) else {
             continue;
         };
-        let is_dir = Path::new(&p).is_dir();
+        let is_dir = is_dir_local_only(Path::new(&p), &st, &table);
         let name = Path::new(&p)
             .file_name()
             .and_then(|n| n.to_str())
@@ -1067,25 +1290,83 @@ pub fn check_covers(idx: &SearchIndex, path: &str) -> Result<(String, bool, u32)
     Ok((root.path.clone(), root.content, eid))
 }
 
-/// Recursive indexed `find` inside `base` (returns matching items up to `limit`).
+/// Hard ceilings for one `find` request (the caller's `limit` is clamped to `max_results`).
+#[derive(Debug, Clone, Copy)]
+pub struct FindLimits {
+    pub max_results: usize,
+    /// Index entries visited (names compared + content candidates checked).
+    pub max_scanned: usize,
+    /// Serialized JSON bytes of all results together.
+    pub max_bytes: usize,
+    pub deadline: Instant,
+}
+
+/// Results of a bounded `find`, already serialized so the index lock can be dropped before
+/// anything is written to the client.
+#[derive(Debug, Default)]
+pub struct FindOutcome {
+    pub items: Vec<String>,
+    pub bytes: usize,
+    pub scanned: usize,
+    /// Which ceiling stopped the walk (`limit`, `scan_limit`, `byte_limit`, `time_limit`).
+    pub truncated: Option<&'static str>,
+}
+
+impl FindOutcome {
+    /// Add one result; `false` once a ceiling is reached (the item is then not added).
+    fn push(&mut self, item: &Value, lim: &FindLimits) -> bool {
+        if self.items.len() >= lim.max_results {
+            self.truncated = Some("limit");
+            return false;
+        }
+        let text = serde_json::to_string(item).unwrap_or_else(|_| "{}".into());
+        if self.bytes.saturating_add(text.len() + 1) > lim.max_bytes {
+            self.truncated = Some("byte_limit");
+            return false;
+        }
+        self.bytes += text.len() + 1;
+        self.items.push(text);
+        true
+    }
+
+    /// Count one visited entry; `false` once the scan or time ceiling is reached.
+    fn tick(&mut self, lim: &FindLimits) -> bool {
+        self.scanned += 1;
+        if self.scanned > lim.max_scanned {
+            self.truncated = Some("scan_limit");
+            return false;
+        }
+        if self.scanned & 1023 == 0 && Instant::now() >= lim.deadline {
+            self.truncated = Some("time_limit");
+            return false;
+        }
+        true
+    }
+}
+
+/// Recursive indexed `find` inside `base`, bounded by `lim` (results, visited entries,
+/// serialized bytes and wall time).
 pub fn execute_find(
     idx: &SearchIndex,
     q: &str,
     base: &str,
     contents: bool,
     hidden: bool,
-    limit: usize,
-) -> Result<Vec<Value>, String> {
+    lim: &FindLimits,
+) -> Result<FindOutcome, String> {
     let (_, _, root_eid) = check_covers(idx, base)?;
     let q_trim = q.trim();
     let qf = fold(q_trim);
     let is_wild = q_trim.contains('*') || q_trim.contains('?');
     let mut stack = vec![root_eid];
-    let mut results = Vec::new();
+    let mut out = FindOutcome::default();
     let mut seen = HashSet::new();
 
-    while let Some(dir_eid) = stack.pop() {
+    'walk: while let Some(dir_eid) = stack.pop() {
         for cid in idx.children_of(dir_eid) {
+            if !out.tick(lim) {
+                break 'walk;
+            }
             let Some(e) = idx.get(cid) else { continue };
             let is_hid = e.flags & F_HIDDEN != 0;
             if is_hid && !hidden {
@@ -1116,7 +1397,7 @@ pub fn execute_find(
                         .get(usize::from(e.root_idx))
                         .map(|r| r.network)
                         .unwrap_or(false);
-                    results.push(json!({
+                    let item = json!({
                         "type": if is_dir { "folder" } else { "file" },
                         "key": format!("file:{full_path}"),
                         "name": name,
@@ -1132,22 +1413,25 @@ pub fn execute_find(
                         "link": (e.flags & F_LINK) != 0,
                         "content": e.cstate == C_DONE,
                         "network": network,
-                    }));
-                    if results.len() >= limit {
-                        return Ok(results);
+                    });
+                    if !out.push(&item, lim) {
+                        return Ok(out);
                     }
                 }
             }
         }
     }
+    if out.truncated.is_some() {
+        return Ok(out);
+    }
 
-    if contents && results.len() < limit {
+    if contents && out.items.len() < lim.max_results {
         let words = query_words(q_trim);
         if let Some(seed) = words
             .iter()
             .min_by_key(|w| (idx.content_prefix_freq_hint(w), std::cmp::Reverse(w.len())))
         {
-            let mut cands = idx.prefix_content_candidates(seed, limit.min(20_000));
+            let mut cands = idx.prefix_content_candidates(seed, lim.max_results.min(20_000));
             if words.len() > 1 && !cands.is_empty() {
                 let mut sets: Vec<HashSet<u32>> = Vec::new();
                 for w in &words {
@@ -1160,6 +1444,9 @@ pub fn execute_find(
             }
             let base_pref = format!("{}/", base.trim_end_matches('/'));
             for eid in cands {
+                if !out.tick(lim) {
+                    break;
+                }
                 if seen.contains(&eid) {
                     continue;
                 }
@@ -1186,7 +1473,7 @@ pub fn execute_find(
                         .get(usize::from(e.root_idx))
                         .map(|r| r.network)
                         .unwrap_or(false);
-                    results.push(json!({
+                    let item = json!({
                         "type": "file",
                         "key": format!("file:{full_path}"),
                         "name": name,
@@ -1202,8 +1489,8 @@ pub fn execute_find(
                         "link": (e.flags & F_LINK) != 0,
                         "content": true,
                         "network": network,
-                    }));
-                    if results.len() >= limit {
+                    });
+                    if !out.push(&item, lim) {
                         break;
                     }
                 }
@@ -1211,24 +1498,45 @@ pub fn execute_find(
         }
     }
 
-    Ok(results)
+    Ok(out)
 }
 
 /// Extract scrubbed contextual excerpt windows for `snippet` op (matching `extract.py::snippet`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &str) -> Vec<String> {
-    let Some((eid, _)) = idx.lookup_path(path) else {
-        return Vec::new();
-    };
-    let Some(e) = idx.get(eid) else {
-        return Vec::new();
-    };
-    if e.cstate != C_DONE {
-        return Vec::new();
+    match snippet_source(idx, path) {
+        Some(src) => snippet_from_file(path, &src.name, snippet_byte_cap(cfg), q),
+        None => Vec::new(),
     }
+}
+
+/// What a snippet needs from the index, copied out so the file is read with no lock held.
+#[derive(Debug, Clone)]
+pub struct SnippetSource {
+    pub name: String,
+    pub mtime: i64,
+    pub size: u64,
+}
+
+pub fn snippet_source(idx: &SearchIndex, path: &str) -> Option<SnippetSource> {
+    let (eid, _) = idx.lookup_path(path)?;
+    let e = idx.get(eid)?;
+    (e.cstate == C_DONE).then(|| SnippetSource {
+        name: idx.entry_name(e).to_string(),
+        mtime: e.mtime,
+        size: e.size,
+    })
+}
+
+pub fn snippet_byte_cap(cfg: &SearchConfig) -> usize {
+    cfg.content_max_words_bytes.min(cfg.content_max_text_bytes as usize)
+}
+
+/// Read `path` (at most `cap` bytes) and cut up to three excerpts around the query words.
+pub fn snippet_from_file(path: &str, name: &str, cap: usize, q: &str) -> Vec<String> {
     let Ok(file) = open_ro(Path::new(path)) else {
         return Vec::new();
     };
-    let cap = cfg.content_max_words_bytes.min(cfg.content_max_text_bytes as usize);
     let mut buf = Vec::with_capacity(cap.min(65536));
     if file.take(cap as u64).read_to_end(&mut buf).is_err() {
         return Vec::new();
@@ -1236,7 +1544,6 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
     let Some(mut text) = decode_text_bytes(&buf) else {
         return Vec::new();
     };
-    let name = idx.entry_name(e);
     let ext = name
         .rsplit_once('.')
         .map(|(_, x)| x.to_ascii_lowercase())
@@ -1256,7 +1563,14 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
     let width = 220usize;
     let max_lines = 3usize;
     let chars: Vec<char> = collapsed.chars().collect();
-    let lower_chars: Vec<char> = collapsed.to_lowercase().chars().collect();
+    let mut lower_chars: Vec<char> = Vec::with_capacity(chars.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(chars.len());
+    for (orig_idx, &ch) in chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            lower_to_orig.push(orig_idx);
+        }
+    }
     let mut out = Vec::new();
     let mut used: Vec<(usize, usize)> = Vec::new();
 
@@ -1269,18 +1583,20 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
         while out.len() < max_lines && start + wc.len() <= lower_chars.len() {
             let found = (start..=lower_chars.len() - wc.len())
                 .find(|&pos| lower_chars[pos..pos + wc.len()] == wc[..]);
-            let Some(i) = found else { break };
-            start = i + wc.len();
-            if used.iter().any(|&(a, b)| a <= i && i < b) {
+            let Some(li) = found else { break };
+            start = li + wc.len();
+            let orig_i = lower_to_orig.get(li).copied().unwrap_or(chars.len()).min(chars.len());
+            if used.iter().any(|&(a, b)| a <= orig_i && orig_i < b) {
                 continue;
             }
-            let mut a = i.saturating_sub(width / 3);
+            let mut a = orig_i.saturating_sub(width / 3);
             let b = (a + width).min(chars.len());
-            if a > 0 {
-                if let Some(sp) = (a..i).find(|&k| chars[k] == ' ') {
+            if a > 0 && a < orig_i {
+                if let Some(sp) = (a..orig_i).find(|&k| chars[k] == ' ') {
                     a = sp + 1;
                 }
             }
+            let a = a.min(b);
             used.push((a, b));
             let piece: String = chars[a..b].iter().collect();
             let piece = piece.trim();
@@ -1304,10 +1620,332 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
 mod tests {
     use super::*;
 
+    fn find_limits(results: usize, scanned: usize, bytes: usize) -> FindLimits {
+        FindLimits {
+            max_results: results,
+            max_scanned: scanned,
+            max_bytes: bytes,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn test_find_is_bounded_by_results_scan_bytes_and_time() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-find-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("deep/er")).unwrap();
+        for i in 0..300 {
+            fs::write(dir.join(format!("deep/er/findme_{i:03}.txt")), "x").unwrap();
+        }
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_enabled: false,
+            ..SearchConfig::default()
+        };
+        let excluder = crate::config::Excluder::from_config(&cfg, &crate::config::SearchPaths::resolve());
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+        let base = dir.to_string_lossy().into_owned();
+
+        let all = execute_find(&idx, "findme", &base, false, false, &find_limits(20_000, 1 << 20, 16 << 20)).unwrap();
+        assert_eq!(all.items.len(), 300);
+        assert_eq!(all.truncated, None);
+        assert_eq!(all.bytes, all.items.iter().map(|i| i.len() + 1).sum::<usize>());
+        let first: Value = serde_json::from_str(&all.items[0]).unwrap();
+        assert!(first["name"].as_str().unwrap().starts_with("findme_"));
+
+        let few = execute_find(&idx, "findme", &base, false, false, &find_limits(25, 1 << 20, 16 << 20)).unwrap();
+        assert_eq!(few.items.len(), 25);
+        assert_eq!(few.truncated, Some("limit"));
+
+        let scan = execute_find(&idx, "nothing_matches", &base, false, false, &find_limits(100, 50, 16 << 20)).unwrap();
+        assert!(scan.items.is_empty());
+        assert_eq!(scan.truncated, Some("scan_limit"));
+        assert!(scan.scanned <= 51);
+
+        let one = all.items[0].len() + 1;
+        let bytes = execute_find(&idx, "findme", &base, false, false, &find_limits(20_000, 1 << 20, one * 10)).unwrap();
+        assert!(bytes.items.len() <= 10 && bytes.items.len() >= 9);
+        assert!(bytes.bytes <= one * 10);
+        assert_eq!(bytes.truncated, Some("byte_limit"));
+
+        let expired = FindLimits {
+            deadline: Instant::now(),
+            ..find_limits(20_000, 1 << 20, 16 << 20)
+        };
+        // The clock is read every 1024 visited entries: a big walk stops at the deadline.
+        let mut big = SearchIndex::new();
+        for i in 0..1200 {
+            fs::write(dir.join(format!("deep/bulk_{i:04}.dat")), "").unwrap();
+        }
+        big.full_build(&cfg, &excluder);
+        let late = execute_find(&big, "no_such_name", &base, false, false, &expired).unwrap();
+        assert_eq!(late.truncated, Some("time_limit"));
+
+        assert!(execute_find(&idx, "x", "/definitely/not/indexed", false, false, &expired).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_path_completion_reads_a_bounded_number_of_names() {
+        let dir = std::env::temp_dir().join(format!("nfua-searchd-complete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..(MAX_COMPLETION_MATCHES + 150) {
+            fs::write(dir.join(format!("Match_{i:05}")), "").unwrap();
+        }
+        for i in 0..20 {
+            fs::write(dir.join(format!("other_{i}")), "").unwrap();
+        }
+        fs::write(dir.join(".hidden_match"), "").unwrap();
+
+        let names = completion_names(&dir, "match_");
+        assert_eq!(names.len(), MAX_COMPLETION_MATCHES, "matches are capped before sorting");
+        assert!(names.windows(2).all(|w| w[0].to_lowercase() <= w[1].to_lowercase()));
+        assert!(names.iter().all(|n| n.starts_with("Match_")));
+        assert_eq!(completion_names(&dir, "other_").len(), 20);
+        assert_eq!(completion_names(&dir, ".hidden").len(), 1);
+        assert!(completion_names(&dir, "").iter().all(|n| !n.starts_with('.')));
+        assert!(completion_names(&dir.join("missing"), "").is_empty());
+
+        // A local symlink to a folder is a folder; a link into a network mount is not stat'ed.
+        std::os::unix::fs::symlink(&dir, dir.join("self_link")).unwrap();
+        let st = fs::symlink_metadata(dir.join("self_link")).unwrap();
+        let local = MountTable::parse("1 0 8:1 / / rw - ext4 /dev/root rw\n");
+        assert!(is_dir_local_only(&dir.join("self_link"), &st, &local));
+        let d = dir.to_string_lossy();
+        let remote = MountTable::parse(&format!(
+            "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:9 / {d} rw - cifs //h/s rw\n"
+        ));
+        assert!(!is_dir_local_only(&dir.join("self_link"), &st, &remote));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_url_detection() {
         assert!(looks_like_url("example.com"));
         assert!(looks_like_url("https://nfua.dev/docs"));
         assert!(!looks_like_url("hello world"));
+    }
+
+    #[test]
+    fn test_power_palette_integration_in_execute_search() {
+        let idx = SearchIndex::new();
+        let cat = Catalog::load();
+        let tmp_db = std::env::temp_dir().join(format!(
+            "nfua-query-power-test-{}.json",
+            std::process::id()
+        ));
+        let usage = UsageStore::load(tmp_db.clone());
+        let cfg = SearchConfig::default();
+
+        // Data rate conversion hits best match with DATA RATE badge
+        let r_rate = execute_search(&idx, &cat, &usage, &cfg, "1000 mbps to mb/s", "all", None, None, false, None);
+        assert_eq!(r_rate.response["best"]["type"], "calc");
+        assert_eq!(r_rate.response["best"]["value"], "125 MB/s");
+        assert_eq!(r_rate.response["best"]["badge"], "DATA RATE");
+
+        // Color inspector hits best match with RGB + HSL + WCAG metadata
+        let r_col = execute_search(&idx, &cat, &usage, &cfg, "#FAF5EB", "all", None, None, false, None);
+        assert_eq!(r_col.response["best"]["type"], "color");
+        assert_eq!(r_col.response["best"]["name"], "#FAF5EB");
+        assert_eq!(r_col.response["best"]["color_rgb"], json!([250, 245, 235]));
+
+        // 1-line commands rank exact preset as best match, zero Russian results
+        let r_th = execute_search(&idx, &cat, &usage, &cfg, "theme warm cream", "all", None, None, false, None);
+        assert_eq!(r_th.response["best"]["type"], "command");
+        assert_eq!(r_th.response["best"]["cmd_kind"], "theme");
+        assert_eq!(r_th.response["best"]["cmd_target"], "warm-cream");
+
+        let r_ru = execute_search(&idx, &cat, &usage, &cfg, "lang russian", "all", None, None, false, None);
+        assert_ne!(r_ru.response["best"]["type"], "command");
+
+        let _ = std::fs::remove_file(tmp_db);
+    }
+
+    #[test]
+    fn test_extract_snippet_with_expanding_unicode_never_panics() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-query-unicode-snip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("istanbul.txt");
+        // U+0130 ('İ') expands to two chars ("i\u{307}") on .to_lowercase(), shifting lower_chars.
+        let mut body = "İstanbul ".repeat(40);
+        body.push_str("needle target phrase at the tail");
+        std::fs::write(&file, &body).unwrap();
+
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
+        let spaths = crate::config::SearchPaths::resolve();
+        let excluder = crate::config::Excluder::from_config(&cfg, &spaths);
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+
+        let lines = extract_snippet(&idx, &cfg, &file.to_string_lossy(), "needle");
+        assert!(!lines.is_empty());
+        assert!(lines.iter().any(|l| l.contains("needle")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_test_catalog_item(
+        item_type: &str,
+        key: &str,
+        name: &str,
+        argv: &[&str],
+        kws: &[&str],
+    ) -> CatalogItem {
+        let nfold = fold(name);
+        let words = split_words(name);
+        let kfold: Vec<String> = kws.iter().map(|k| fold(k)).collect();
+        let mut kwords = Vec::new();
+        for k in kws {
+            kwords.extend(split_words(k));
+        }
+        CatalogItem {
+            item_type: item_type.into(),
+            key: key.into(),
+            name: name.into(),
+            nfold,
+            words,
+            generic: String::new(),
+            comment: String::new(),
+            kfold,
+            kwords,
+            argv: argv.iter().map(|s| (*s).to_string()).collect(),
+            icon: String::new(),
+            desktop: format!("/usr/share/applications/{}.desktop", key.split_once(':').map(|(_, r)| r).unwrap_or(key)),
+            terminal: false,
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_core_tool_ranking_math_noise_suppression_settings_tab_and_desktop_dedup() {
+        let idx = SearchIndex::new();
+        let mut cat = Catalog::default();
+        let items = vec![
+            mk_test_catalog_item(
+                "app",
+                "app:nfua-tasksched.desktop",
+                "Task Scheduler",
+                &["nfua-tasksched"],
+                &["tasks", "schedule"],
+            ),
+            mk_test_catalog_item(
+                "app",
+                "app:nfua-taskmgr.desktop",
+                "Task Manager",
+                &["nfua-taskmgr"],
+                &["task", "taskmgr", "processes"],
+            ),
+            mk_test_catalog_item(
+                "setting",
+                "set:page:taskbar",
+                "Taskbar",
+                &["nfua-settings", "--page", "taskbar"],
+                &["taskbar", "panel"],
+            ),
+            mk_test_catalog_item(
+                "app",
+                "app:nfua-settings.desktop",
+                "Settings",
+                &["nfua-settings"],
+                &["settings", "preferences", "control panel"],
+            ),
+            mk_test_catalog_item(
+                "app",
+                "app:dota2.desktop",
+                "Dota 2",
+                &["steam", "steam://rungameid/570"],
+                &["game", "dota"],
+            ),
+            mk_test_catalog_item(
+                "app",
+                "app:cs2.desktop",
+                "CS2",
+                &["steam", "steam://rungameid/730"],
+                &["counter strike"],
+            ),
+        ];
+        for (i, it) in items.iter().enumerate() {
+            cat.by_key.insert(it.key.clone(), i);
+        }
+        cat.items = items;
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "nfua-query-ranking-test-{}.json",
+            std::process::id()
+        ));
+        let usage = UsageStore::load(tmp_db.clone());
+        let cfg = SearchConfig::default();
+
+        // 1. "task" ranks Task Manager #1 ahead of Task Scheduler and Taskbar!
+        let r_task = execute_search(&idx, &cat, &usage, &cfg, "task", "all", None, None, false, None);
+        assert_eq!(r_task.response["best"]["name"], "Task Manager");
+        assert_eq!(r_task.response["best"]["key"], "app:nfua-taskmgr.desktop");
+
+        // 2. "2+2" returns calc "= 4" and NEVER matches "Dota 2" or "CS2"!
+        let r_math = execute_search(&idx, &cat, &usage, &cfg, "2+2", "all", None, None, false, None);
+        assert_eq!(r_math.response["best"]["type"], "calc");
+        assert_eq!(r_math.response["best"]["value"], "4");
+        let groups = r_math.response["groups"].as_array().unwrap();
+        for g in groups {
+            for it in g["items"].as_array().unwrap() {
+                let nm = it["name"].as_str().unwrap_or("");
+                assert_ne!(nm, "Dota 2", "2+2 must not match Dota 2");
+                assert_ne!(nm, "CS2", "2+2 must not match CS2");
+            }
+        }
+
+        // 3. Settings tab includes nfua-settings!
+        let r_set = execute_search(&idx, &cat, &usage, &cfg, "settings", "settings", None, None, false, None);
+        let set_items = r_set.response["items"].as_array().unwrap();
+        assert!(
+            set_items.iter().any(|it| it["key"] == "app:nfua-settings.desktop"),
+            "settings tab must include nfua-settings, got {set_items:?}"
+        );
+
+        // 4. Duplicate ~/Desktop/*.desktop file matching catalog app is suppressed; non-matching custom shortcut kept!
+        let mut dfiles = HashSet::new();
+        dfiles.insert("nfua-taskmgr.desktop".to_string());
+        let mut nfolds = HashSet::new();
+        nfolds.insert("task manager".to_string());
+        assert!(is_desktop_catalog_duplicate(
+            "/home/testuser/Desktop/Task Manager.desktop",
+            "Task Manager.desktop",
+            "/home/testuser/Desktop/",
+            &dfiles,
+            &nfolds,
+        ));
+        assert!(is_desktop_catalog_duplicate(
+            "/home/testuser/Desktop/nfua-taskmgr.desktop",
+            "nfua-taskmgr.desktop",
+            "/home/testuser/Desktop/",
+            &dfiles,
+            &nfolds,
+        ));
+        assert!(!is_desktop_catalog_duplicate(
+            "/home/testuser/Desktop/Custom Script.desktop",
+            "Custom Script.desktop",
+            "/home/testuser/Desktop/",
+            &dfiles,
+            &nfolds,
+        ));
+        assert!(!is_desktop_catalog_duplicate(
+            "/home/testuser/Documents/Task Manager.desktop",
+            "Task Manager.desktop",
+            "/home/testuser/Desktop/",
+            &dfiles,
+            &nfolds,
+        ));
+
+        let _ = std::fs::remove_file(tmp_db);
     }
 }

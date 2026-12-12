@@ -13,10 +13,10 @@
 //!   strictly refused inside automation, test harnesses, or unit tests.
 
 use crate::{dbus_ops, gate, removable};
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 /// re-enumerations never fire multiple toasts in rapid succession.
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(10);
 
-/// Poll interval fallback when waiting on `/proc/mounts` (catches USB phone plug-ins).
-const POLL_TIMEOUT_MS: i32 = 2000;
+/// Slow fallback poll interval used ONLY if `NETLINK_KOBJECT_UEVENT` socket creation fails
+/// (e.g. inside a restricted sandbox). Normally `poll(2)` blocks with `timeout = -1`.
+const FALLBACK_POLL_TIMEOUT_MS: i32 = 10_000;
 
 /// Notification ready to be presented to the desktop notification daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,54 +97,19 @@ fn usb_serial_for_block(root: &Path, dev_name: &str) -> Option<String> {
     None
 }
 
-fn parse_proc_mounts(text: &str) -> HashMap<String, Vec<String>> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for line in text.lines() {
-        let mut cols = line.split_whitespace();
-        if let (Some(dev), Some(mnt)) = (cols.next(), cols.next()) {
-            if dev.starts_with("/dev/") {
-                map.entry(unescape_proc(dev))
-                    .or_default()
-                    .push(unescape_proc(mnt));
-            }
-        }
-    }
-    map
-}
-
-fn unescape_proc(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' {
-            if let Some(d) = s.get(i + 1..i + 4) {
-                let v = match d.strip_prefix('x') {
-                    Some(hex) => u8::from_str_radix(hex, 16),
-                    None => u8::from_str_radix(d, 8),
-                };
-                if let Ok(v) = v {
-                    out.push(v);
-                    i += 4;
-                    continue;
-                }
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn is_system_mount(mp: &str) -> bool {
     const EXACT: &[&str] = &["/", "/home", "/usr", "/var", "/etc", "/opt", "/srv", "/root", "/efi"];
     EXACT.contains(&mp) || mp == "/boot" || mp.starts_with("/boot/")
 }
 
 /// Scan mounted removable USB drives (and removable SD cards on `mmcblk*`) under `root`.
+/// Reads `/proc/mounts`, `/proc/swaps`, `/dev/disk/by-label`, and `/sys/block` once.
 pub fn scan_mounted_drives_in(root: &Path) -> Vec<MountedDriveEvent> {
+    let Some(snap) = removable::scan_with_tables_in(root) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for drive in removable::scan_in(root) {
+    for drive in &snap.drives {
         let size_text = removable::capacity_label(drive.size_bytes);
         let device_key = usb_serial_for_block(root, &drive.dev_name)
             .unwrap_or_else(|| format!("block:{}", drive.dev_path));
@@ -167,44 +133,13 @@ pub fn scan_mounted_drives_in(root: &Path) -> Vec<MountedDriveEvent> {
     }
 
     // Also include removable SD cards (mmcblk* with device/type starting with "SD")
-    let Ok(mounts_txt) = fs::read_to_string(root.join("proc/mounts")) else {
-        return out;
-    };
-    let mounts = parse_proc_mounts(&mounts_txt);
-    let swaps: HashSet<String> = fs::read_to_string(root.join("proc/swaps"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_whitespace().next().map(unescape_proc))
-        .collect();
-    let by_label_dir = root.join("dev/disk/by-label");
-    let mut labels: HashMap<String, String> = HashMap::new();
-    if let Ok(rd) = fs::read_dir(&by_label_dir) {
-        for ent in rd.flatten() {
-            if let Ok(target) = fs::read_link(ent.path()) {
-                if let Some(dev) = target.file_name().and_then(|n| n.to_str()) {
-                    labels.insert(
-                        dev.to_string(),
-                        unescape_proc(&ent.file_name().to_string_lossy()),
-                    );
-                }
-            }
-        }
-    }
-
+    // reusing the already-loaded mount/swap/label/block tables.
     let sys_block = root.join("sys/block");
-    let mut block_names: Vec<String> = fs::read_dir(&sys_block)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    block_names.sort();
-
-    for name in block_names {
+    for name in &snap.block_names {
         if !name.starts_with("mmcblk") || name.contains("boot") || name.contains("rpmb") {
             continue;
         }
-        let dir = sys_block.join(&name);
+        let dir = sys_block.join(name);
         let card_type = read_trimmed(&dir.join("device/type"));
         if !card_type.to_ascii_uppercase().starts_with("SD") {
             continue;
@@ -230,7 +165,7 @@ pub fn scan_mounted_drives_in(root: &Path) -> Vec<MountedDriveEvent> {
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|p| p.starts_with(&name) && dir.join(p).join("partition").exists())
+            .filter(|p| p.starts_with(name.as_str()) && dir.join(p).join("partition").exists())
             .collect();
         part_names.sort();
 
@@ -239,17 +174,17 @@ pub fn scan_mounted_drives_in(root: &Path) -> Vec<MountedDriveEvent> {
         let mut found_parts: Vec<(String, String)> = Vec::new();
         for p in &part_names {
             let dev_path = format!("/dev/{p}");
-            if swaps.contains(&dev_path) {
+            if snap.swaps.contains(&dev_path) {
                 system_card = true;
                 break;
             }
-            if let Some(mps) = mounts.get(&dev_path) {
+            if let Some(mps) = snap.mounts.get(&dev_path) {
                 if mps.iter().any(|m| is_system_mount(m)) {
                     system_card = true;
                     break;
                 }
                 for mp in mps {
-                    let lbl = labels.get(p).cloned().unwrap_or_else(|| card_name.clone());
+                    let lbl = snap.labels.get(p).cloned().unwrap_or_else(|| card_name.clone());
                     found_parts.push((lbl, mp.clone()));
                 }
             }
@@ -310,13 +245,8 @@ fn is_phone_interface(iface_dir: &Path) -> bool {
 
     // Vendor interface string containing MTP, ADB, or PTP (case-insensitive)
     let iface_str = read_trimmed(&iface_dir.join("interface")).to_ascii_lowercase();
-    if !iface_str.is_empty()
+    !iface_str.is_empty()
         && (iface_str.contains("mtp") || iface_str.contains("adb") || iface_str.contains("ptp"))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Scan `<root>/sys/bus/usb/devices/*` for connected MTP / PTP / Android / Apple mobile devices.
@@ -573,52 +503,83 @@ impl HotplugTracker {
         phones: &[UsbPhoneDevice],
         printers: &[UsbPrinterDevice],
     ) -> Vec<HotplugToast> {
-        let cur_mounts: HashSet<(String, String)> = drives
-            .iter()
-            .map(|d| (d.device_key.clone(), d.mount_point.clone()))
-            .collect();
-        let cur_phones: HashSet<String> = phones.iter().map(|p| p.device_key.clone()).collect();
-        let cur_printers: HashSet<String> = printers.iter().map(|p| p.device_key.clone()).collect();
+        self.poll_partial(now, Some(drives), Some(phones), Some(printers))
+    }
+
+    /// Diff whichever device categories were rescanned (`Some`), leaving unscanned (`None`) sets intact.
+    pub fn poll_partial(
+        &mut self,
+        now: Instant,
+        drives: Option<&[MountedDriveEvent]>,
+        phones: Option<&[UsbPhoneDevice]>,
+        printers: Option<&[UsbPrinterDevice]>,
+    ) -> Vec<HotplugToast> {
+        let cur_mounts = drives.map(|list| {
+            list.iter()
+                .map(|d| (d.device_key.clone(), d.mount_point.clone()))
+                .collect::<HashSet<_>>()
+        });
+        let cur_phones =
+            phones.map(|list| list.iter().map(|p| p.device_key.clone()).collect::<HashSet<_>>());
+        let cur_printers =
+            printers.map(|list| list.iter().map(|p| p.device_key.clone()).collect::<HashSet<_>>());
 
         if !self.seeded {
             self.seeded = true;
-            self.known_mounts = cur_mounts;
-            self.known_phones = cur_phones;
-            self.known_printers = cur_printers;
+            if let Some(m) = cur_mounts {
+                self.known_mounts = m;
+            }
+            if let Some(p) = cur_phones {
+                self.known_phones = p;
+            }
+            if let Some(pr) = cur_printers {
+                self.known_printers = pr;
+            }
             return Vec::new();
         }
 
         let mut toasts = Vec::new();
 
-        for ev in drives {
-            let pair = (ev.device_key.clone(), ev.mount_point.clone());
-            if !self.known_mounts.contains(&pair) && self.cooled_down(now, &ev.device_key) {
-                self.last_notified.insert(ev.device_key.clone(), now);
-                toasts.push(format_usb_drive_toast(ev));
+        if let Some(drives) = drives {
+            for ev in drives {
+                let pair = (ev.device_key.clone(), ev.mount_point.clone());
+                if !self.known_mounts.contains(&pair) && self.cooled_down(now, &ev.device_key) {
+                    self.last_notified.insert(ev.device_key.clone(), now);
+                    toasts.push(format_usb_drive_toast(ev));
+                }
+            }
+            if let Some(m) = cur_mounts {
+                self.known_mounts = m;
             }
         }
 
-        for phone in phones {
-            if !self.known_phones.contains(&phone.device_key)
-                && self.cooled_down(now, &phone.device_key)
-            {
-                self.last_notified.insert(phone.device_key.clone(), now);
-                toasts.push(format_phone_toast(phone));
+        if let Some(phones) = phones {
+            for phone in phones {
+                if !self.known_phones.contains(&phone.device_key)
+                    && self.cooled_down(now, &phone.device_key)
+                {
+                    self.last_notified.insert(phone.device_key.clone(), now);
+                    toasts.push(format_phone_toast(phone));
+                }
+            }
+            if let Some(p) = cur_phones {
+                self.known_phones = p;
             }
         }
 
-        for printer in printers {
-            if !self.known_printers.contains(&printer.device_key)
-                && self.cooled_down(now, &printer.device_key)
-            {
-                self.last_notified.insert(printer.device_key.clone(), now);
-                toasts.push(format_printer_toast(printer));
+        if let Some(printers) = printers {
+            for printer in printers {
+                if !self.known_printers.contains(&printer.device_key)
+                    && self.cooled_down(now, &printer.device_key)
+                {
+                    self.last_notified.insert(printer.device_key.clone(), now);
+                    toasts.push(format_printer_toast(printer));
+                }
+            }
+            if let Some(pr) = cur_printers {
+                self.known_printers = pr;
             }
         }
-
-        self.known_mounts = cur_mounts;
-        self.known_phones = cur_phones;
-        self.known_printers = cur_printers;
 
         // Prune stale cooldown records well past expiry to keep memory bounded.
         let prune_after = self.cooldown.saturating_mul(6).max(Duration::from_secs(60));
@@ -640,11 +601,14 @@ pub fn dispatch_toast(toast: &HotplugToast) -> bool {
     if !may_notify_live() {
         return false;
     }
+    let app_name = i18n::tr_dyn(toast.app_name);
+    let title = i18n::tr_dyn(&toast.title);
+    let body = i18n::tr_dyn(&toast.body);
     if dbus_ops::send_notification_with_icon(
-        toast.app_name,
+        app_name.as_ref(),
         toast.icon,
-        &toast.title,
-        &toast.body,
+        title.as_ref(),
+        body.as_ref(),
     ) > 0
     {
         return true;
@@ -652,11 +616,12 @@ pub fn dispatch_toast(toast: &HotplugToast) -> bool {
     let mut cmd = Command::new("notify-send");
     cmd.args([
         "-a",
-        toast.app_name,
+        app_name.as_ref(),
         "-i",
         toast.icon,
-        &toast.title,
-        &toast.body,
+        "--",
+        title.as_ref(),
+        body.as_ref(),
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -664,7 +629,85 @@ pub fn dispatch_toast(toast: &HotplugToast) -> bool {
     paths::spawn_reaped(&mut cmd).is_ok()
 }
 
-/// Watch `/proc/mounts` and `/sys/bus/usb/devices` until process exit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UeventScope {
+    block: bool,
+    usb: bool,
+}
+
+/// Classify a single `NETLINK_KOBJECT_UEVENT` payload by subsystem and action.
+fn classify_uevent(buf: &[u8]) -> UeventScope {
+    let mut action: Option<&[u8]> = None;
+    let mut subsystem: Option<&[u8]> = None;
+    for part in buf.split(|&b| b == 0) {
+        if let Some(v) = part.strip_prefix(b"ACTION=") {
+            action = Some(v);
+        } else if let Some(v) = part.strip_prefix(b"SUBSYSTEM=") {
+            subsystem = Some(v);
+        } else if action.is_none() {
+            if let Some(at) = part.iter().position(|&b| b == b'@') {
+                action = Some(&part[..at]);
+            }
+        }
+    }
+    let mut scope = UeventScope::default();
+    match subsystem {
+        Some(b"block") => scope.block = true,
+        Some(b"usb")
+            if matches!(action, Some(b"add" | b"bind" | b"remove")) =>
+        {
+            scope.usb = true;
+        }
+        _ => {}
+    }
+    scope
+}
+
+fn open_uevent_socket() -> Option<OwnedFd> {
+    // SAFETY: standard non-blocking CLOEXEC netlink kobject uevent socket bound to group 1.
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_KOBJECT_UEVENT,
+        );
+        if fd < 0 {
+            return None;
+        }
+        let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+        addr.nl_family = libc::AF_NETLINK as u16;
+        addr.nl_pid = 0;
+        addr.nl_groups = 1;
+        if libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        ) != 0
+        {
+            libc::close(fd);
+            return None;
+        }
+        Some(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn drain_uevents(fd: RawFd) -> UeventScope {
+    let mut scope = UeventScope::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: reading into valid stack buffer from non-blocking netlink socket.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            break;
+        }
+        let ev = classify_uevent(&buf[..n as usize]);
+        scope.block |= ev.block;
+        scope.usb |= ev.usb;
+    }
+    scope
+}
+
+/// Watch `/proc/mounts` and kernel `NETLINK_KOBJECT_UEVENT` until process exit.
 /// Only one hotplug watcher runs per user session.
 pub fn run() -> i32 {
     if !may_notify_live() {
@@ -688,24 +731,90 @@ pub fn run() -> i32 {
     let _ = tracker.poll_snapshot_all(Instant::now(), &init_drives, &init_phones, &init_printers);
 
     let mounts_file = File::open("/proc/mounts").ok();
+    let uevent_fd = open_uevent_socket();
+    let poll_timeout_ms = if uevent_fd.is_some() {
+        -1
+    } else {
+        FALLBACK_POLL_TIMEOUT_MS
+    };
+
     loop {
-        if let Some(ref f) = mounts_file {
-            let mut pfd = libc::pollfd {
+        let mut pfds = [
+            libc::pollfd { fd: -1, events: 0, revents: 0 },
+            libc::pollfd { fd: -1, events: 0, revents: 0 },
+        ];
+        let mut nfds = 0usize;
+        let mounts_idx = mounts_file.as_ref().map(|f| {
+            let idx = nfds;
+            pfds[idx] = libc::pollfd {
                 fd: f.as_raw_fd(),
                 events: libc::POLLPRI | libc::POLLERR,
                 revents: 0,
             };
-            // SAFETY: valid pollfd for an open `/proc/mounts` descriptor.
-            unsafe {
-                libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS);
+            nfds += 1;
+            idx
+        });
+        let uevent_idx = uevent_fd.as_ref().map(|u| {
+            let idx = nfds;
+            pfds[idx] = libc::pollfd {
+                fd: u.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            idx
+        });
+
+        let (mut scan_mounts, mut scan_usb) = (false, false);
+        if nfds > 0 {
+            // SAFETY: valid pollfd array of length `nfds` with open descriptors.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_timeout_ms) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            if rc == 0 {
+                // Only reached in the slow 10 s fallback when netlink socket creation failed.
+                scan_mounts = true;
+                scan_usb = true;
+            } else {
+                if mounts_idx.is_some_and(|i| pfds[i].revents & (libc::POLLPRI | libc::POLLERR) != 0)
+                {
+                    scan_mounts = true;
+                }
+                if uevent_idx.is_some_and(|i| pfds[i].revents & libc::POLLIN != 0) {
+                    if let Some(ref u) = uevent_fd {
+                        let scope = drain_uevents(u.as_raw_fd());
+                        scan_mounts |= scope.block;
+                        scan_usb |= scope.usb;
+                    }
+                }
             }
         } else {
-            thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
+            thread::sleep(Duration::from_millis(FALLBACK_POLL_TIMEOUT_MS as u64));
+            scan_mounts = true;
+            scan_usb = true;
         }
-        let drives = scan_mounted_drives_in(root);
-        let phones = scan_usb_phones_in(root);
-        let printers = scan_usb_printers_in(root);
-        let toasts = tracker.poll_snapshot_all(Instant::now(), &drives, &phones, &printers);
+
+        if !scan_mounts && !scan_usb {
+            continue;
+        }
+
+        let drives = scan_mounts.then(|| scan_mounted_drives_in(root));
+        let (phones, printers) = if scan_usb {
+            (Some(scan_usb_phones_in(root)), Some(scan_usb_printers_in(root)))
+        } else {
+            (None, None)
+        };
+        let toasts = tracker.poll_partial(
+            Instant::now(),
+            drives.as_deref(),
+            phones.as_deref(),
+            printers.as_deref(),
+        );
         for toast in &toasts {
             let _ = dispatch_toast(toast);
         }
@@ -928,5 +1037,75 @@ mod tests {
         assert!(!may_notify_live(), "unit tests must never dispatch live notifications");
         let toast = format_phone_toast(&phones[0]);
         assert!(!dispatch_toast(&toast));
+    }
+
+    #[test]
+    fn test_uevent_classification_filters_block_and_usb_actions() {
+        assert_eq!(
+            classify_uevent(b"add@/devices/pci/block/sde1\0ACTION=add\0SUBSYSTEM=block\0"),
+            UeventScope { block: true, usb: false }
+        );
+        assert_eq!(
+            classify_uevent(b"change@/devices/pci/block/sde\0ACTION=change\0SUBSYSTEM=block\0"),
+            UeventScope { block: true, usb: false }
+        );
+        for act in ["add", "bind", "remove"] {
+            let msg = format!("{act}@/devices/pci/usb1/1-2\0ACTION={act}\0SUBSYSTEM=usb\0");
+            assert_eq!(
+                classify_uevent(msg.as_bytes()),
+                UeventScope { block: false, usb: true },
+                "usb {act} must trigger usb scan"
+            );
+        }
+        assert_eq!(
+            classify_uevent(b"change@/devices/pci/usb1/1-2\0ACTION=change\0SUBSYSTEM=usb\0"),
+            UeventScope::default(),
+            "usb change must not trigger usb scan"
+        );
+        assert_eq!(
+            classify_uevent(b"change@/devices/LNXSYSTM/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0"),
+            UeventScope::default(),
+            "unrelated subsystem uevents must be ignored"
+        );
+    }
+
+    #[test]
+    fn test_partial_poll_preserves_unscanned_categories() {
+        let now = Instant::now();
+        let drive = MountedDriveEvent {
+            device_key: "usb:0781:5583:SER1".into(),
+            label: "STICK".into(),
+            size_text: "32 GB".into(),
+            mount_point: "/run/media/user/STICK".into(),
+        };
+        let phone = UsbPhoneDevice {
+            device_key: "phone:18d1:4ee1:PIX1".into(),
+            vendor_id: "18d1".into(),
+            product_id: "4ee1".into(),
+            product_name: "Pixel".into(),
+        };
+        let printer = UsbPrinterDevice {
+            device_key: "printer:03f0:1234:PR1".into(),
+            product_name: "HP LaserJet".into(),
+        };
+
+        let mut tracker = HotplugTracker::new(Duration::from_secs(10));
+        assert!(tracker
+            .poll_snapshot_all(now, std::slice::from_ref(&drive), std::slice::from_ref(&phone), std::slice::from_ref(&printer))
+            .is_empty());
+
+        // Drive-only scan must not wipe known phones/printers.
+        let t1 = now + Duration::from_secs(20);
+        assert!(tracker.poll_partial(t1, Some(&[]), None, None).is_empty());
+        // Subsequent USB-only scan with existing phone & printer must emit zero duplicate toasts.
+        let t2 = now + Duration::from_secs(25);
+        assert!(tracker
+            .poll_partial(t2, None, Some(std::slice::from_ref(&phone)), Some(std::slice::from_ref(&printer)))
+            .is_empty());
+        // Re-mounting drive after cooldown fires only the drive toast.
+        let t3 = now + Duration::from_secs(30);
+        let toasts = tracker.poll_partial(t3, Some(std::slice::from_ref(&drive)), None, None);
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].device_key, drive.device_key);
     }
 }

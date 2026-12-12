@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DELETE, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
@@ -147,7 +148,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -920,7 +921,7 @@ fn finish_event(raw: &RawEvent, cal: &str) -> Option<CalEvent> {
         .map(|(_, v)| unescape_ics_text(v))
         .unwrap_or_default();
     let summary: String = if summary_raw.is_empty() {
-        "(No title)".to_string()
+        i18n::tr("(No title)").to_string()
     } else {
         summary_raw.chars().take(300).collect()
     };
@@ -1374,6 +1375,9 @@ struct RefreshResult {
     errors: HashMap<String, String>,
 }
 
+type YmdTuple = (i32, i32, i32);
+type RangeCacheKey = (u64, YmdTuple, YmdTuple);
+
 pub struct CalendarStore {
     feeds: Vec<CalendarFeed>,
     events_by_url: HashMap<String, Vec<CalEvent>>,
@@ -1384,8 +1388,8 @@ pub struct CalendarStore {
     busy: bool,
     rx: Option<Receiver<RefreshResult>>,
     version: u64,
-    range_cache_key: Option<(u64, (i32, i32, i32), (i32, i32, i32))>,
-    range_cache: HashMap<(i32, i32, i32), Vec<CalOccurrence>>,
+    range_cache_key: Option<RangeCacheKey>,
+    range_cache: HashMap<YmdTuple, Vec<CalOccurrence>>,
 }
 
 impl CalendarStore {
@@ -1562,7 +1566,7 @@ impl CalendarStore {
             return String::new();
         }
         if self.busy {
-            return "Syncing…".to_string();
+            return i18n::tr("Syncing…").to_string();
         }
         for f in &self.feeds {
             if let Some(err) = self.errors.get(&f.url) {
@@ -1571,7 +1575,10 @@ impl CalendarStore {
                     .get(&f.url)
                     .is_some_and(|v| !v.is_empty());
                 return if has_old {
-                    format!("{err} (cached)")
+                    let suffix = i18n::tr("Updated (cached)")
+                        .split_once(' ')
+                        .map_or("(cached)", |(_, s)| s);
+                    format!("{err} {suffix}")
                 } else {
                     err.clone()
                 };
@@ -1584,7 +1591,11 @@ impl CalendarStore {
                 unsafe {
                     libc::localtime_r(&secs, &mut tm);
                 }
-                return format!("Updated {:02}:{:02}", tm.tm_hour, tm.tm_min);
+                let updated = i18n::tr("Updated (cached)")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("Updated");
+                return format!("{updated} {:02}:{:02}", tm.tm_hour, tm.tm_min);
             }
         }
         String::new()
@@ -1650,7 +1661,8 @@ fn curl_config_for_url(url: &str) -> String {
 
 fn fetch_one_ics(url: &str) -> Result<Vec<u8>, String> {
     if let Some(local_path) = url.strip_prefix("file://") {
-        return read_capped(Path::new(local_path)).map_err(|_| "Cannot read local calendar".into());
+        return read_capped(Path::new(local_path))
+            .map_err(|_| i18n::tr("Cannot read local calendar").into());
     }
     // The secret iCal address is a bearer token: hand it to curl through a config on stdin,
     // never in argv (any local user can read `/proc/<pid>/cmdline`).
@@ -1682,10 +1694,10 @@ fn fetch_one_ics(url: &str) -> Result<Vec<u8>, String> {
         .wait_with_output()
         .map_err(|_| "curl unavailable".to_string())?;
     if !out.status.success() {
-        return Err("Can't reach calendar server".to_string());
+        return Err(i18n::tr("Can't reach calendar server").to_string());
     }
     if out.stdout.len() > MAX_BYTES {
-        return Err("Calendar file too large".to_string());
+        return Err(i18n::tr("Calendar file too large").to_string());
     }
     Ok(out.stdout)
 }
@@ -1809,6 +1821,7 @@ pub fn show_calendars_dialog(
             sync_now: false,
         };
     }
+    let _ = i18n::reload_active_locale();
 
     let eff_scale = scale.max(0.5);
     let log_w = 560;
@@ -1848,7 +1861,7 @@ pub fn show_calendars_dialog(
         };
     };
 
-    window_geom::set_window_title(conn, zfw.window, "Calendars");
+    window_geom::set_window_title(conn, zfw.window, i18n::tr("Calendars"));
     window_geom::set_wm_class(conn, zfw.window, "nfua-taskbar-calendar", "nfua-taskbar-calendar");
     if let (Ok(Ok(wt)), Ok(Ok(wd))) = (
         conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").map(|c| c.reply()),
@@ -2009,7 +2022,7 @@ pub fn show_calendars_dialog(
                                     note.clear();
                                     note_is_err = false;
                                 } else {
-                                    note = "Clipboard is empty".to_string();
+                                    note = i18n::tr("Clipboard is empty").to_string();
                                     note_is_err = true;
                                 }
                             }
@@ -2073,7 +2086,7 @@ pub fn show_calendars_dialog(
                                 if scroll_off > 0 && scroll_off >= feeds.len() {
                                     scroll_off = feeds.len().saturating_sub(1);
                                 }
-                                note = "Calendar removed (click Save to apply)".to_string();
+                                note = i18n::tr("Calendar removed (click Save to apply)").to_string();
                                 note_is_err = false;
                                 dirty = true;
                             }
@@ -2267,7 +2280,7 @@ fn add_feed_from_inputs(
     note_is_err: &mut bool,
 ) -> bool {
     let Some(cleaned) = clean_url(url_buf) else {
-        *note = "Enter a valid https://, http://, or webcal:// iCal URL".to_string();
+        *note = i18n::tr("Enter a valid https://, http://, or webcal:// iCal URL").to_string();
         *note_is_err = true;
         return false;
     };
@@ -2278,14 +2291,14 @@ fn add_feed_from_inputs(
             existing.name = name;
         }
         existing.color = color;
-        *note = "Updated existing calendar".to_string();
+        *note = i18n::tr("Updated existing calendar").to_string();
     } else {
         feeds.push(CalendarFeed {
             name,
             url: cleaned,
             color,
         });
-        *note = "Calendar added (click Save or Sync now)".to_string();
+        *note = i18n::tr("Calendar added (click Save or Sync now)").to_string();
     }
     *note_is_err = false;
     name_buf.clear();
@@ -2343,6 +2356,13 @@ fn render_calendars_dialog(
 
     surf.clear(pal.bg);
 
+    let btn_w_for = |eng: &mut Option<TextEngine>, label: &str, min_lp: f32| -> i32 {
+        let tw = eng
+            .as_mut()
+            .map_or(p(min_lp), |e| e.measure_width(label, 11.0, scale, FontRole::UiRegular));
+        (tw + p(20.0)).max(p(min_lp))
+    };
+
     // Header + help text
     draw_text_centered_v(
         surf,
@@ -2351,7 +2371,7 @@ fn render_calendars_dialog(
         p(14.0),
         p(24.0),
         w - pad,
-        "Online Calendar / iCal Feeds",
+        i18n::tr("Online Calendar / iCal Feeds"),
         14.0,
         scale,
         FontRole::UiBold,
@@ -2364,7 +2384,7 @@ fn render_calendars_dialog(
         p(42.0),
         p(16.0),
         w - pad,
-        "In your calendar's web settings, find its private iCal address:",
+        i18n::tr("In your calendar's web settings, find its private iCal address:"),
         10.5,
         scale,
         FontRole::UiRegular,
@@ -2377,7 +2397,7 @@ fn render_calendars_dialog(
         p(58.0),
         p(16.0),
         w - pad,
-        "copy the \"Secret address in iCal format\" and paste below. Stored privately (0600).",
+        i18n::tr("copy the \"Secret address in iCal format\" and paste below. Stored privately (0600)."),
         10.5,
         scale,
         FontRole::UiRegular,
@@ -2394,7 +2414,7 @@ fn render_calendars_dialog(
         y_lbl1,
         p(16.0),
         pad + name_w,
-        "Display name (optional)",
+        i18n::tr("Display name (optional)"),
         10.5,
         scale,
         FontRole::UiBold,
@@ -2408,7 +2428,7 @@ fn render_calendars_dialog(
         y_lbl1,
         p(16.0),
         w - pad,
-        "Color",
+        i18n::tr("Color"),
         10.5,
         scale,
         FontRole::UiBold,
@@ -2423,7 +2443,7 @@ fn render_calendars_dialog(
         engine,
         hits.name_box,
         name_buf,
-        "Work, Personal…",
+        i18n::tr("Work, Personal…"),
         focus_field == 0,
         sel_all && focus_field == 0,
         scale,
@@ -2452,15 +2472,17 @@ fn render_calendars_dialog(
         y_lbl2,
         p(16.0),
         w - pad,
-        "Secret iCal URL (https:// or webcal://)",
+        i18n::tr("Secret iCal URL (https:// or webcal://)"),
         10.5,
         scale,
         FontRole::UiBold,
         pal.fg,
     );
     let y_inp2 = p(162.0);
-    let add_w = p(64.0);
-    let paste_w = p(64.0);
+    let paste_lbl = i18n::t(MsgKey::Paste);
+    let add_lbl = i18n::tr("Add");
+    let paste_w = btn_w_for(engine, paste_lbl, 64.0).min(p(112.0));
+    let add_w = btn_w_for(engine, add_lbl, 64.0).min(p(112.0));
     let btn_gap = p(6.0);
     let url_w = (inner_w - paste_w - add_w - btn_gap * 2).max(p(140.0));
     hits.url_box = [pad, y_inp2, url_w, inp_h];
@@ -2479,12 +2501,12 @@ fn render_calendars_dialog(
         scale,
         pal,
     );
-    draw_dlg_button(surf, engine, hits.paste_btn, "Paste", false, hover_id == 1, scale, pal);
-    draw_dlg_button(surf, engine, hits.add_btn, "Add", true, hover_id == 2, scale, pal);
+    draw_dlg_button(surf, engine, hits.paste_btn, paste_lbl, false, hover_id == 1, scale, pal);
+    draw_dlg_button(surf, engine, hits.add_btn, add_lbl, true, hover_id == 2, scale, pal);
 
     // Connected feeds list
     let y_list_hdr = p(204.0);
-    let list_hdr = format!("Connected calendars ({})", feeds.len());
+    let list_hdr = format!("{} ({})", i18n::tr("Calendars"), feeds.len());
     draw_text_centered_v(
         surf,
         engine,
@@ -2527,13 +2549,15 @@ fn render_calendars_dialog(
             list_y,
             inner_w,
             list_h,
-            "No calendars connected yet. Paste an iCal URL above and click Add.",
+            i18n::tr("No calendars connected yet. Paste an iCal URL above and click Add."),
             11.0,
             scale,
             FontRole::UiRegular,
             pal.dim,
         );
     } else {
+        let rm_lbl = i18n::tr("Remove");
+        let rm_w = btn_w_for(engine, rm_lbl, 68.0).min(p(120.0));
         let row_h = p(36.0);
         for (vi, feed) in feeds.iter().skip(scroll_off).take(4).enumerate() {
             let ry = list_y + p(2.0) + (vi as i32) * row_h;
@@ -2550,13 +2574,12 @@ fn render_calendars_dialog(
             );
             hits.row_colors.push(dot_r);
 
-            let rm_w = p(68.0);
             let rm_r = [pad + inner_w - rm_w - p(8.0), ry + p(5.0), rm_w, p(26.0)];
             draw_dlg_button(
                 surf,
                 engine,
                 rm_r,
-                "Remove",
+                rm_lbl,
                 false,
                 hover_id == 100 + vi as u16,
                 scale,
@@ -2569,7 +2592,7 @@ fn render_calendars_dialog(
             } else if let Some(cn) = cal_names.get(&feed.url) {
                 cn.clone()
             } else {
-                format!("Calendar {}", scroll_off + vi + 1)
+                format!("{} {}", i18n::tr("Calendars"), scroll_off + vi + 1)
             };
             let host = safe_feed_host(&feed.url);
             let tx = pad + p(38.0);
@@ -2625,10 +2648,16 @@ fn render_calendars_dialog(
     surf.fill_rect(0, foot_y, w, bdr, pal.border);
     let by = foot_y + p(11.0);
     let bh = p(30.0);
-    let web_w = p(182.0);
-    let sync_w = p(88.0);
-    let cancel_w = p(74.0);
-    let save_w = p(74.0);
+    let web_lbl = i18n::tr("Web calendar settings");
+    let sync_lbl = i18n::tr("Sync now");
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let save_lbl = i18n::t(MsgKey::Save);
+    let save_w = btn_w_for(engine, save_lbl, 74.0).min(p(116.0));
+    let cancel_w = btn_w_for(engine, cancel_lbl, 74.0).min(p(116.0));
+    let right_reserved = save_w + cancel_w + p(24.0);
+    let sync_w = btn_w_for(engine, sync_lbl, 88.0).min(p(140.0));
+    let web_max = (inner_w - right_reserved - sync_w - p(16.0)).max(p(140.0));
+    let web_w = btn_w_for(engine, web_lbl, 170.0).min(web_max);
     hits.web_btn = [pad, by, web_w, bh];
     hits.sync_btn = [pad + web_w + p(8.0), by, sync_w, bh];
     hits.save_btn = [w - pad - save_w, by, save_w, bh];
@@ -2638,7 +2667,7 @@ fn render_calendars_dialog(
         surf,
         engine,
         hits.web_btn,
-        "Web calendar settings",
+        web_lbl,
         false,
         hover_id == 3,
         scale,
@@ -2648,7 +2677,7 @@ fn render_calendars_dialog(
         surf,
         engine,
         hits.sync_btn,
-        "Sync now",
+        sync_lbl,
         false,
         hover_id == 4,
         scale,
@@ -2658,7 +2687,7 @@ fn render_calendars_dialog(
         surf,
         engine,
         hits.cancel_btn,
-        "Cancel",
+        cancel_lbl,
         false,
         hover_id == 5,
         scale,
@@ -2668,7 +2697,7 @@ fn render_calendars_dialog(
         surf,
         engine,
         hits.save_btn,
-        "Save",
+        save_lbl,
         true,
         hover_id == 6,
         scale,

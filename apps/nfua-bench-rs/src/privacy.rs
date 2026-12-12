@@ -42,11 +42,30 @@ fn identity_tokens(extra: &[&str]) -> Vec<String> {
             }
         }
     }
-    for env_k in ["USER", "LOGNAME", "HOME"] {
+    for env_k in ["USER", "USERNAME", "LOGNAME", "HOME", "HOSTNAME", "HOST"] {
         if let Ok(val) = env::var(env_k) {
             let trimmed = val.trim();
             if trimmed.len() >= 3 && trimmed != "/" && !is_generic(trimmed) {
                 tokens.push(trimmed.to_string());
+                if matches!(env_k, "HOSTNAME" | "HOST") {
+                    if let Some(short) = trimmed.split('.').next().map(str::trim) {
+                        if short.len() >= 3 && !is_generic(short) {
+                            tokens.push(short.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let etc_host_path = crate::sysinfo::sysroot_path("/etc/hostname");
+    if let Ok(raw_host) = fs::read_to_string(etc_host_path) {
+        let full = raw_host.trim();
+        if full.len() >= 3 && !is_generic(full) {
+            tokens.push(full.to_string());
+            if let Some(short) = full.split('.').next().map(str::trim) {
+                if short.len() >= 3 && !is_generic(short) {
+                    tokens.push(short.to_string());
+                }
             }
         }
     }
@@ -55,7 +74,11 @@ fn identity_tokens(extra: &[&str]) -> Vec<String> {
     if unsafe { libc::gethostname(hbuf.as_mut_ptr().cast(), hbuf.len()) } == 0 {
         if let Ok(cs) = CStr::from_bytes_until_nul(&hbuf) {
             let host = cs.to_string_lossy();
-            let short = host.split('.').next().unwrap_or("").trim();
+            let full = host.trim();
+            if full.len() >= 3 && !is_generic(full) {
+                tokens.push(full.to_string());
+            }
+            let short = full.split('.').next().unwrap_or("").trim();
             if short.len() >= 3 && !is_generic(short) {
                 tokens.push(short.to_string());
             }
@@ -130,6 +153,7 @@ fn strip_mounts(input: &str) -> String {
     const ROOTS: &[&str] = &[
         "/run/media/",
         "/home/",
+        "/Users/",
         "/mnt/",
         "/media/",
         "/tmp/",
@@ -511,7 +535,7 @@ pub fn build_leaderboard_payload(result: &Value, extra_redact: &[&str]) -> Value
     let w_pct = result
         .get("world_percentile")
         .and_then(Value::as_i64)
-        .unwrap_or_else(|| scoring::world_percentile(total_elo) as i64);
+        .unwrap_or_else(|| scoring::world_percentile(total_elo));
 
     let cats_in = result.get("categories").and_then(Value::as_object);
     let mut cats_out = Map::new();

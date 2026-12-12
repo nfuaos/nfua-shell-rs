@@ -72,7 +72,7 @@ pub struct HueBboxCache {
 }
 
 impl HueBboxCache {
-    /// Extract non-black bounding box (any pixel with R|G|B >= 8) from a BGRA32 surface.
+    /// Extract non-black bounding box (any pixel with R|G|B >= 2) from a BGRA32 surface.
     pub fn extract_from_bgra(bgra: &[u8], full_w: u32, full_h: u32) -> Option<Self> {
         let mut min_x = full_w;
         let mut min_y = full_h;
@@ -83,7 +83,7 @@ impl HueBboxCache {
             let row = &bgra[(y as usize) * stride..(y as usize + 1) * stride];
             for x in 0..full_w {
                 let off = (x as usize) * 4;
-                if row[off] >= 8 || row[off + 1] >= 8 || row[off + 2] >= 8 {
+                if row[off] >= 2 || row[off + 1] >= 2 || row[off + 2] >= 2 {
                     if x < min_x {
                         min_x = x;
                     }
@@ -108,7 +108,7 @@ impl HueBboxCache {
         let first_px = [bgra[first], bgra[first + 1], bgra[first + 2]];
         let is_solid = (min_y..=max_y).all(|y| {
             let row = &bgra[(y as usize) * stride + (min_x as usize) * 4..(y as usize) * stride + (max_x as usize + 1) * 4];
-            row.chunks_exact(4).all(|p| p[..3] == first_px)
+            row.as_chunks::<4>().0.iter().all(|p| p[..3] == first_px)
         });
         if is_solid {
             return Some(Self {
@@ -140,6 +140,20 @@ impl HueBboxCache {
         })
     }
 
+    /// Whole-screen cache of one solid colour, built straight from the configured colour
+    /// (never from screen pixels, so desktop icons can never end up in it). Black is kept
+    /// too: unlike `extract_from_bgra`, which returns `None` on an all-black screen.
+    pub fn from_solid(full_w: u32, full_h: u32, rgb: (u8, u8, u8)) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            w: full_w,
+            h: full_h,
+            rgb24: Vec::new(),
+            solid: Some([rgb.0, rgb.1, rgb.2]),
+        }
+    }
+
     /// Bytes of source pixels this cache keeps on the heap.
     pub fn heap_bytes(&self) -> usize {
         self.rgb24.capacity()
@@ -159,7 +173,7 @@ impl HueBboxCache {
             let x0 = (self.x0 as usize) * 4;
             let x1 = x0 + (self.w as usize) * 4;
             for y in self.y0 as usize..(self.y0 + self.h) as usize {
-                for d in dst_bgra[y * dst_stride + x0..y * dst_stride + x1].chunks_exact_mut(4) {
+                for d in dst_bgra[y * dst_stride + x0..y * dst_stride + x1].as_chunks_mut::<4>().0 {
                     d.copy_from_slice(&px);
                 }
             }
@@ -175,7 +189,7 @@ impl HueBboxCache {
                 .zip(src_band.chunks_exact(src_stride))
             {
                 let dst_row = &mut dst_full_row[x0_bytes..x0_bytes + row_dst_bytes];
-                for (dpx, spx) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                for (dpx, spx) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<3>().0.iter()) {
                     let r = spx[0] as i32;
                     let g = spx[1] as i32;
                     let b = spx[2] as i32;
@@ -484,15 +498,23 @@ fn blit_rgb_styled(
 /// Decode any gdk-pixbuf-supported image (`jpg`, `jpeg`, `webp`, `bmp`, `gif`, `tiff`, etc.)
 /// into a crisp aspect-preserving RGBA8888 thumbnail scaled to fit within `target_px × target_px`.
 pub fn decode_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let sz = target_px.clamp(16, 512) as libc::c_int;
+    decode_thumbnail_rgba_box(path, target_px, target_px)
+}
+
+/// [`decode_thumbnail_rgba`] fitting a `max_w × max_h` box instead of a square (aspect ratio kept,
+/// no cropping): wide desktop image previews use the full cell width.
+pub fn decode_thumbnail_rgba_box(path: &Path, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let bw = max_w.clamp(16, 512) as libc::c_int;
+    let bh = max_h.clamp(16, 512) as libc::c_int;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     unsafe {
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let flags = libc::RTLD_LAZY | libc::RTLD_NODELETE;
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
             return None;
         }
-        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
-        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), flags);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), flags);
 
         type NewAtScaleFn = unsafe extern "C" fn(
             *const libc::c_char,
@@ -539,7 +561,7 @@ pub fn decode_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(u32, u32, V
         let f_px: GetPixelsFn = std::mem::transmute(p_px);
 
         let mut gerr: *mut libc::c_void = std::ptr::null_mut();
-        let pixbuf = f_new(c_path.as_ptr(), sz, sz, 1, &mut gerr);
+        let pixbuf = f_new(c_path.as_ptr(), bw, bh, 1, &mut gerr);
         if pixbuf.is_null() {
             if !gerr.is_null() && !p_err_free.is_null() {
                 let f_ef: UnrefFn = std::mem::transmute(p_err_free);
@@ -583,12 +605,13 @@ pub fn decode_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(u32, u32, V
 fn decode_via_gdk_pixbuf(surface: &mut ShmSurface, path: &Path, style: &str) -> Result<bool, String> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "bad path".to_string())?;
     unsafe {
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let flags = libc::RTLD_LAZY | libc::RTLD_NODELETE;
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
             return Err("libgdk_pixbuf-2.0.so.0 not available".into());
         }
-        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
-        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), libc::RTLD_LAZY);
+        let gobj = libc::dlopen(c"libgobject-2.0.so.0".as_ptr(), flags);
+        let glib = libc::dlopen(c"libglib-2.0.so.0".as_ptr(), flags);
 
         type NewFromFileFn =
             unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_void) -> *mut libc::c_void;
@@ -715,7 +738,7 @@ pub fn render_wallpaper_into_surface(
             let dst_row = &mut dst[(y as usize) * stride..(y as usize + 1) * stride];
             match color_type {
                 png::ColorType::Rgb => {
-                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                    for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0.iter()) {
                         d[0] = s[2];
                         d[1] = s[1];
                         d[2] = s[0];
@@ -723,7 +746,7 @@ pub fn render_wallpaper_into_surface(
                     }
                 }
                 png::ColorType::Rgba => {
-                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
                         d[0] = s[2];
                         d[1] = s[1];
                         d[2] = s[0];
@@ -731,7 +754,7 @@ pub fn render_wallpaper_into_surface(
                     }
                 }
                 png::ColorType::Grayscale => {
-                    for (d, &v) in dst_row.chunks_exact_mut(4).zip(src.iter()) {
+                    for (d, &v) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
                         d[0] = v;
                         d[1] = v;
                         d[2] = v;
@@ -739,7 +762,7 @@ pub fn render_wallpaper_into_surface(
                     }
                 }
                 png::ColorType::GrayscaleAlpha => {
-                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
+                    for (d, s) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
                         d[0] = s[0];
                         d[1] = s[0];
                         d[2] = s[0];
@@ -867,7 +890,7 @@ mod tests {
             y0: 0,
             w,
             h,
-            rgb24: src.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect(),
+            rgb24: src.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect(),
             solid: None,
         };
         for deg in [0.0, 2.0, 73.0, 180.0, 359.0] {
@@ -889,7 +912,7 @@ mod tests {
         assert_eq!((hc.x0, hc.y0, hc.w, hc.h), (10, 5, 290, 265));
         assert_eq!(hc.heap_bytes(), 290 * 265 * 3, "3 bytes per bbox pixel, not 4 per screen pixel");
         let mut out = vec![0u8; src.len()];
-        for p in out.chunks_exact_mut(4) {
+        for p in out.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         hc.apply_hue_to_bgra(&mut out, w, 0.0);

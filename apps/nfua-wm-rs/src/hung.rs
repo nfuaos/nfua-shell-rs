@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::res::{self, ClientIdMask, ClientIdSpec};
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 
 /// Parsed arguments for `nfua-wm --hung-dialog`.
@@ -120,6 +121,49 @@ pub enum KillDecision {
     KillWindowAndPid(u32),
 }
 
+/// Result of querying XRes (`LOCAL_CLIENT_PID`) for a client window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XresPid {
+    /// Server-authenticated local client PID via Unix socket peer credentials.
+    Local(u32),
+    /// XRes answered cleanly with no local PID (remote client or window already gone).
+    NoLocalPid,
+    /// XRes extension is unavailable or failed to answer.
+    Unavailable,
+}
+
+/// Query the X server's trusted local PID for `win` via XRes.
+pub fn query_xres_pid(conn: &impl x11rb::connection::Connection, win: Window) -> XresPid {
+    let spec = ClientIdSpec {
+        client: win,
+        mask: ClientIdMask::LOCAL_CLIENT_PID,
+    };
+    let Ok(cookie) = res::query_client_ids(conn, &[spec]) else {
+        return XresPid::Unavailable;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return XresPid::Unavailable;
+    };
+    match reply
+        .ids
+        .into_iter()
+        .find_map(|id| id.value.first().copied().filter(|&p| p > 1))
+    {
+        Some(pid) => XresPid::Local(pid),
+        None => XresPid::NoLocalPid,
+    }
+}
+
+/// Prefer the server-authenticated XRes PID; if XRes confirms there is no local PID
+/// (remote or gone client), return `0` so termination falls back safely to `XKillClient` only.
+pub fn resolve_target_pid(xres: XresPid, passed_pid: u32) -> u32 {
+    match xres {
+        XresPid::Local(pid) => pid,
+        XresPid::NoLocalPid => 0,
+        XresPid::Unavailable => passed_pid,
+    }
+}
+
 /// Decide how to act after the user confirms `End Process`.
 pub fn decide_kill(
     pid: u32,
@@ -149,6 +193,21 @@ pub fn pid_owned_by_current_uid(pid: u32) -> bool {
     fs::metadata(format!("/proc/{pid}"))
         .map(|m| m.uid() == paths::effective_uid())
         .unwrap_or(false)
+}
+
+/// True when a `/proc/<pid>/stat` line shows a stopped (`T`) or traced (`t`) process.
+///
+/// A process stopped on purpose (Potato Mode's `SIGSTOP`, a shell job suspended with Ctrl+Z, or
+/// a debugger) cannot answer pings until it is resumed: it is frozen, not hung, and must never be
+/// shown as `(Not Responding)` or offered for `End Process`.
+pub fn stat_is_stopped(stat_txt: &str) -> bool {
+    let Some(rp) = stat_txt.rfind(')') else { return false };
+    matches!(stat_txt[rp + 1..].split_whitespace().next(), Some("T" | "t"))
+}
+
+/// True when `pid` is alive and currently stopped (see [`stat_is_stopped`]).
+pub fn pid_is_stopped(pid: u32) -> bool {
+    pid > 1 && fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| stat_is_stopped(&s))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -224,16 +283,22 @@ pub fn run(args: &[String]) -> i32 {
         return cli::REFUSED;
     };
 
+    // A stopped (frozen) client is not hung: never offer to end it.
+    if pid_is_stopped(resolve_target_pid(query_xres_pid(&conn, parsed.window), parsed.pid)) {
+        return cli::OK;
+    }
+
+    nfua_common_rs::i18n::reload_active_locale();
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(1.0);
     let light = theme::current_theme().apps_mode == ThemeMode::Light;
     let app_name = display_title(&parsed.title);
-    let heading = format!("{app_name} is not responding");
+    let heading = nfua_common_rs::i18n::tr("{app} is not responding").replace("{app}", &app_name);
     let opts = ConfirmOpts {
         title: &app_name,
         heading: &heading,
-        body: "If you close the program, you might lose unsaved work. Do you want to end this process now?",
-        confirm_label: "End Process",
-        cancel_label: "Wait",
+        body: nfua_common_rs::i18n::tr("If you close the program, you might lose unsaved work. Do you want to end this process now?"),
+        confirm_label: nfua_common_rs::i18n::tr("End Process"),
+        cancel_label: nfua_common_rs::i18n::tr("Wait"),
         danger: true,
     };
 
@@ -251,10 +316,11 @@ pub fn run(args: &[String]) -> i32 {
         return cli::OK;
     }
 
-    let is_prot = parsed.pid > 0 && protected::is_protected(parsed.pid);
-    let owned = parsed.pid > 1 && pid_owned_by_current_uid(parsed.pid);
+    let target_pid = resolve_target_pid(query_xres_pid(&conn, parsed.window), parsed.pid);
+    let is_prot = target_pid > 0 && protected::is_protected(target_pid);
+    let owned = target_pid > 1 && pid_owned_by_current_uid(target_pid);
     match decide_kill(
-        parsed.pid,
+        target_pid,
         paths::in_automation(),
         is_prot,
         owned,
@@ -267,7 +333,7 @@ pub fn run(args: &[String]) -> i32 {
         KillDecision::RefuseProtected => {
             eprintln!(
                 "nfua-wm --hung-dialog: refusing to end protected session process (pid {})",
-                parsed.pid
+                target_pid
             );
             cli::REFUSED
         }
@@ -471,5 +537,46 @@ mod tests {
             KillDecision::KillWindowAndPid(5000)
         );
         assert!(protected::is_protected(1));
+    }
+
+    #[test]
+    fn stopped_and_traced_processes_are_frozen_not_hung() {
+        assert!(stat_is_stopped("4242 (Web Content (2)) T 1 4242 1 0 -1"));
+        assert!(stat_is_stopped("4242 (traced one) t 1 4242 1 0 -1"));
+        assert!(!stat_is_stopped("4242 (editor) S 1 4242 1 0 -1"));
+        assert!(!stat_is_stopped("4242 (busy) R 1 4242 1 0 -1"));
+        assert!(!stat_is_stopped("4242 (odd) D 1 4242 1 0 -1"));
+        assert!(!stat_is_stopped("garbage"));
+        assert!(!pid_is_stopped(0));
+        assert!(!pid_is_stopped(1));
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(!pid_is_stopped(pid));
+        // SAFETY: stopping our own direct child.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_is_stopped(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pid_is_stopped(pid));
+        // SAFETY: resuming our own direct child.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn resolve_target_pid_prefers_xres_and_falls_back_safely() {
+        assert_eq!(resolve_target_pid(XresPid::Local(4242), 9999), 4242);
+        assert_eq!(resolve_target_pid(XresPid::NoLocalPid, 9999), 0);
+        assert_eq!(resolve_target_pid(XresPid::Unavailable, 4242), 4242);
+        assert_eq!(resolve_target_pid(XresPid::Unavailable, 0), 0);
     }
 }

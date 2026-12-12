@@ -16,11 +16,13 @@
 mod capture;
 mod emoji;
 mod emoji_data;
+mod hidpi;
 mod placement;
 mod render;
 mod selection;
 mod store;
 mod tray;
+mod worker;
 
 use std::env;
 use std::fs;
@@ -34,6 +36,7 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -42,7 +45,7 @@ use nfua_common_rs::xkb;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
-    self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
+    self, create_popup_window, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
     XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_SPACE, XK_UP,
 };
 use nfua_common_rs::text::TextEngine;
@@ -70,8 +73,8 @@ use crate::placement::{
     compute_flyout_pos, effective_workarea, keep_inside_workarea, save_flyout_geom,
 };
 use crate::render::{
-    render_popup, sc, FilterTab, HitTarget, PopupLayout, RenderState, ThumbCache, DRAG_START,
-    HEAD_H, POPUP_W,
+    render_popup, sc, FilterEditState, FilterTab, HitTarget, PopupLayout, RenderState, ThumbCache,
+    DRAG_START, HEAD_H, POPUP_W,
 };
 use crate::selection::Selection;
 use crate::store::{ClipStore, ItemKind};
@@ -99,8 +102,11 @@ const XK_ALT_R: u32 = 0xffea;
 const XK_SUPER_L: u32 = 0xffeb;
 const XK_SUPER_R: u32 = 0xffec;
 const XK_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+const XK_A: u32 = 0x0061;
+const XK_C: u32 = 0x0063;
 const XK_T: u32 = 0x0074;
 const XK_V: u32 = 0x0076;
+const XK_X: u32 = 0x0078;
 
 const RELEASE_BEFORE_PASTE: &[u32] = &[
     XK_SUPER_L,
@@ -164,6 +170,15 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|_| paths::xdg_base(XdgKind::Data).join("nfua").join(ID))
 }
 
+const DEFAULT_EXCLUDED_APPS: &[&str] = &[
+    "keepassxc",
+    "bitwarden",
+    "1password",
+    "enpass",
+    "seahorse",
+    "gnupg",
+];
+
 fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
     t.insert(
@@ -185,7 +200,7 @@ fn key_table() -> KeyTable {
     t.insert(
         "excluded_apps",
         KeySpec::Names {
-            default: Vec::new(),
+            default: DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).into()).collect(),
             most: 64,
             max_len: 128,
             help: "window classes whose copies are not recorded".into(),
@@ -260,25 +275,6 @@ fn active_window(conn: &RustConnection, root: Window, active_atom: Atom) -> Wind
         .unwrap_or(0)
 }
 
-fn focused_wm_classes(conn: &RustConnection, root: Window, active_atom: Atom) -> Vec<String> {
-    let win = active_window(conn, root, active_atom);
-    if win == 0 {
-        return Vec::new();
-    }
-    conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::ANY, 0, 256)
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .filter(|r| r.format == 8 && !r.value.is_empty())
-        .map(|r| {
-            String::from_utf8_lossy(&r.value)
-                .split('\0')
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn any_release_key_held(conn: &RustConnection, phys: &PhysicalKeys) -> bool {
     let Ok(Ok(km)) = conn.query_keymap().map(|c| c.reply()) else {
         return false;
@@ -325,6 +321,10 @@ struct FlyoutGrabs<'a> {
 }
 
 impl<'a> FlyoutGrabs<'a> {
+    fn ptr_mask() -> EventMask {
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION
+    }
+
     fn acquire(conn: &'a RustConnection, win: Window) -> Self {
         let mut kbd = None;
         // Retry briefly if hotkey daemon still holds keyboard grab while shortcut releases
@@ -337,12 +337,30 @@ impl<'a> FlyoutGrabs<'a> {
                 std::thread::sleep(Duration::from_millis(12));
             }
         }
-        let ptr_mask =
-            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
-        let ptr = PointerGrabGuard::acquire(conn, win, true, ptr_mask)
-            .ok()
-            .flatten();
+        let mut ptr = None;
+        let ptr_mask = Self::ptr_mask();
+        // Retry briefly if another client or window manager still holds a transient pointer grab
+        for attempt in 0..8 {
+            if let Ok(Some(g)) = PointerGrabGuard::acquire(conn, win, true, ptr_mask) {
+                ptr = Some(g);
+                break;
+            }
+            if attempt < 7 {
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
         Self { kbd, ptr }
+    }
+
+    fn try_acquire_ptr(&mut self, conn: &'a RustConnection, win: Window) -> bool {
+        if self.ptr.is_some() {
+            return true;
+        }
+        if let Ok(Some(g)) = PointerGrabGuard::acquire(conn, win, true, Self::ptr_mask()) {
+            self.ptr = Some(g);
+            return true;
+        }
+        false
     }
 
     fn has_kbd(&self) -> bool {
@@ -441,12 +459,14 @@ struct FlyoutState {
     shown: bool,
     emoji_mode: bool,
     filter: String,
+    filter_edit: FilterEditState,
     tab: FilterTab,
     selected: usize,
     kb_focus: bool,
     scroll: i32,
     hover: Option<HitTarget>,
     pressed: Option<HitTarget>,
+    emoji_pressed: Option<EmojiHit>,
     sb_hover: bool,
     /// `(press_y, scroll_at_press, scroll_px_per_thumb_px)`
     sb_drag: Option<(i32, i32, f64)>,
@@ -468,6 +488,34 @@ struct FlyoutState {
     /// moves a card between the pinned and unpinned groups).
     follow_id: Option<String>,
     layout: PopupLayout,
+    /// Times the flyout took over a new scale on open.
+    rescales: u64,
+}
+
+/// Take over a newly resolved scale. Everything sized for the old one goes: cached glyphs,
+/// the cursors (their size follows the scale) and the window shape. The layout is rebuilt by the
+/// caller. Returns whether the scale changed.
+fn rescale(
+    conn: &RustConnection,
+    new_scale: f32,
+    scale_cell: &std::cell::Cell<f32>,
+    text_engine: &mut Option<TextEngine>,
+    cursors: &mut Option<CursorManager>,
+    st: &mut FlyoutState,
+) -> bool {
+    if (new_scale - scale_cell.get()).abs() < 1e-3 {
+        return false;
+    }
+    scale_cell.set(new_scale);
+    if let Some(eng) = text_engine.as_mut() {
+        eng.flush_cache();
+    }
+    if let Some(mut cm) = cursors.take() {
+        cm.release(conn);
+    }
+    st.last_shape = None;
+    st.rescales += 1;
+    true
 }
 
 fn send_xtest_paste(
@@ -507,16 +555,9 @@ fn send_xtest_paste(
     false
 }
 
-fn capture_from_clipboard(
-    conn: &RustConnection,
-    root: Window,
-    clip: &mut Selection,
-    extra: &ExtraAtoms,
-    store: &mut ClipStore,
-    settings: &Map<String, Value>,
-) -> bool {
-    // Check excluded_apps
-    let excluded: Vec<String> = settings
+/// `excluded_apps` as lowercase names.
+fn excluded_apps(settings: &Map<String, Value>) -> Vec<String> {
+    settings
         .get("excluded_apps")
         .and_then(Value::as_array)
         .map(|a| {
@@ -524,15 +565,7 @@ fn capture_from_clipboard(
                 .filter_map(|v| v.as_str().map(str::to_lowercase))
                 .collect()
         })
-        .unwrap_or_default();
-    if !excluded.is_empty() {
-        let cls = focused_wm_classes(conn, root, extra.net_active_window);
-        if cls.iter().any(|c| excluded.contains(c)) {
-            return false;
-        }
-    }
-
-    capture::capture(conn, clip, store)
+        .unwrap_or_default()
 }
 
 fn show_about(
@@ -548,28 +581,28 @@ fn show_about(
         return;
     };
     let info = AboutInfo {
-        app_name: "Clipboard",
+        app_name: i18n::tr("Clipboard"),
         version: env!("CARGO_PKG_VERSION"),
-        summary: "Instant XFixes clipboard history manager with live search, pinning, image previews, and file paste.",
+        summary: i18n::tr("Instant XFixes clipboard history manager with live search, pinning, image previews, and file paste."),
         bullets: &[
-            "Records text, PNG pictures, and copied files atomically to disk",
-            "Skips password-manager secret hints and excluded window classes",
-            "Survives source-app exit by keeping the newest item on CLIPBOARD",
-            "Zero-flicker 200% HiDPI rendering and < 6 MB idle memory when hidden",
+            i18n::tr("Records text, PNG pictures, and copied files atomically to disk"),
+            i18n::tr("Skips password-manager secret hints and excluded window classes"),
+            i18n::tr("Survives source-app exit by keeping the newest item on CLIPBOARD"),
+            i18n::tr("Zero-flicker 200% HiDPI rendering and < 6 MB idle memory when hidden"),
         ],
         shortcuts: &[
-            ("Win+V / Insert", "Open clipboard history"),
-            ("Up / Down / PgUp / PgDn", "Select history card"),
-            ("Enter / Space / Click", "Paste selected item"),
-            ("Shift+Enter / Shift+Click", "Paste as plain text"),
-            ("1 - 9", "Quick-paste visible card"),
-            ("Type / Backspace", "Live search filter"),
-            ("Delete", "Delete selected card"),
-            ("Menu / Shift+F10 / Right-click", "Card options menu"),
-            ("F1", "About Clipboard"),
-            ("Esc", "Close flyout"),
+            (i18n::tr("Win+V / Insert"), i18n::tr("Open clipboard history")),
+            (i18n::tr("Up / Down / PgUp / PgDn"), i18n::tr("Select history card")),
+            (i18n::tr("Enter / Space / Click"), i18n::tr("Paste selected item")),
+            (i18n::tr("Shift+Enter / Shift+Click"), i18n::tr("Paste as plain text")),
+            (i18n::tr("Ctrl+1..9 / Alt+1..9"), i18n::tr("Quick-paste visible card")),
+            (i18n::tr("Type / Backspace"), i18n::tr("Live search filter")),
+            (i18n::tr("Delete"), i18n::tr("Delete selected card")),
+            (i18n::tr("Menu / Shift+F10 / Right-click"), i18n::tr("Card options menu")),
+            (i18n::tr("F1"), i18n::tr("About Clipboard")),
+            (i18n::tr("Esc"), i18n::tr("Close flyout")),
         ],
-        footer: "NFUA OS Desktop",
+        footer: i18n::tr("NFUA OS Desktop"),
     };
     dialogs::show_about_dialog(conn, screen_num, pop_win, eng, scale, light, &info, repaint_host);
 }
@@ -591,23 +624,23 @@ fn open_card_menu(
     let eng = text_engine.as_mut()?;
     let it = store.items.get(item_idx)?.clone();
     let mut items = Vec::new();
-    items.push(MenuItem::action("delete", "Delete"));
+    items.push(MenuItem::action("delete", i18n::tr("Delete")));
     items.push(
-        MenuItem::action("pin", if it.pinned { "Unpin" } else { "Pin" })
+        MenuItem::action("pin", i18n::tr(if it.pinned { "Unpin" } else { "Pin" }))
             .with_enabled(it.pinned || store.can_pin()),
     );
     if it.kind == ItemKind::Image {
         let found = store.find_screenshot_file(item_idx);
         let label = if found.is_some() {
-            "Copy file location"
+            i18n::tr("Copy file location")
         } else {
-            "Copy file location (not in Screenshots)"
+            i18n::tr("Copy file location (not in Screenshots)")
         };
         items.push(MenuItem::action("copy_path", label).with_enabled(found.is_some()));
     }
-    items.push(MenuItem::action("clear", "Clear all").with_enabled(store.has_unpinned()));
+    items.push(MenuItem::action("clear", i18n::tr("Clear all")).with_enabled(store.has_unpinned()));
     if matches!(it.kind, ItemKind::Text | ItemKind::Files) {
-        items.push(MenuItem::action("paste_plain", "Paste as plain text"));
+        items.push(MenuItem::action("paste_plain", i18n::tr("Paste as plain text")));
     }
     context_menu::show_context_menu_with_expose(
         conn,
@@ -621,6 +654,23 @@ fn open_card_menu(
         None,
         Some(light),
         Some(repaint_host),
+    )
+}
+
+fn stats_previews(store: &ClipStore, test_mode: bool) -> Option<Vec<Value>> {
+    if !test_mode {
+        return None;
+    }
+    Some(
+        store
+            .ordered_indices("")
+            .into_iter()
+            .filter_map(|i| store.items.get(i))
+            .map(|i| {
+                let p: String = i.preview.chars().take(60).collect();
+                json!([i.kind.as_str(), i.pinned, p])
+            })
+            .collect(),
     )
 }
 
@@ -648,6 +698,37 @@ fn build_bus_snapshot(store: &ClipStore, current_text: String) -> ClipboardBusSn
         current_text: cur,
         previews,
         full_texts,
+    }
+}
+
+/// Raw button events are wanted only to block middle-click paste, and never during a game:
+/// they would wake the daemon on every click and wheel notch.
+fn raw_buttons_wanted(xi2: bool, block_primary_paste: bool, game_active: bool) -> bool {
+    xi2 && block_primary_paste && !game_active
+}
+
+/// Game Mode as `nfua-gamemode` publishes it under `<runtime>/nfua/gamemode`: `sched.json`
+/// (`{"on": …}`) wins, `state.json` is the fallback. Symlinks and oversized files count as off.
+fn game_mode_active(dir: &Path) -> bool {
+    let read = |name: &str, max: u64| -> Option<Option<bool>> {
+        let path = dir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(_) => return Some(Some(false)),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max {
+            return Some(Some(false));
+        }
+        let on = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("on").and_then(Value::as_bool));
+        Some(on)
+    };
+    match read("sched.json", 4 << 10) {
+        Some(on) => on.unwrap_or(false),
+        None => read("state.json", 64 << 10).flatten().unwrap_or(false),
     }
 }
 
@@ -687,6 +768,7 @@ fn run_runtime(
 ) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_signals();
+    let mut locale_sig = i18n::reload_active_locale();
 
     let sock = socket_path();
     let _lock = if standalone {
@@ -726,12 +808,14 @@ fn run_runtime(
         }
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    // Resolved again on every open (see `hidpi`): the flyout may open on another monitor, or
+    // the desktop scale may have changed since the daemon started.
+    let scale_cell = std::cell::Cell::new(hidpi::popup_scale(&conn, screen_num, None));
     let phys_keys = PhysicalKeys::from_connection(&conn);
     // XKB-aware connection: the server then reports the active layout group in key states, so
-    // the filter types Ukrainian when that layout is active (AltGr mask read once).
-    let _ = xkb::enable_xkb_text_input(&conn);
-    let level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
+    // the filter types Ukrainian when that layout is active (AltGr mask refreshed on keymap change).
+    let xkb_event = xkb::enable_xkb_text_input(&conn);
+    let mut level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
     let keys = key_table();
     let cfg_path = config_path();
     let mut settings = keys.effective(&config::read(&cfg_path));
@@ -754,12 +838,32 @@ fn run_runtime(
             .unwrap_or(256) as usize,
     );
 
-    if !standalone && settings.get("persistence").and_then(Value::as_bool) == Some(false) {
-        store.clear_unpinned();
+    let initial_persist = standalone || settings.get("persistence").and_then(Value::as_bool) != Some(false);
+    store.set_persist_unpinned(initial_persist);
+    if !standalone && !initial_persist {
+        store.delete_unpinned_outright();
     }
+    // Copies are read, decoded and written on a worker thread, index writes included, so this
+    // thread stays free for Win+V, IPC and paste requests.
+    let mut work = if standalone || shot_path.is_some() {
+        None
+    } else {
+        match worker::Worker::start() {
+            Ok(w) => {
+                store.set_index_sink(Some(w.index_sink()));
+                Some(w)
+            }
+            Err(e) => {
+                eprintln!("nfua-clipboard: worker thread: {e}");
+                return 1;
+            }
+        }
+    };
+    let mut clip_gen: u64 = 0;
+    let mut pending_takeover: Option<(bool, u32)> = None;
 
-    let init_w = sc(POPUP_W, scale).max(1) as u16;
-    let init_h = sc(HEAD_H + 110, scale).max(1) as u16;
+    let init_w = sc(POPUP_W, scale_cell.get()).max(1) as u16;
+    let init_h = sc(HEAD_H + 110, scale_cell.get()).max(1) as u16;
     let pop_mask = EventMask::EXPOSURE
         | EventMask::KEY_PRESS
         | EventMask::BUTTON_PRESS
@@ -775,7 +879,7 @@ fn run_runtime(
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, pop_win, "Clipboard");
+    window_geom::set_window_title(&conn, pop_win, i18n::tr("Clipboard"));
     window_geom::set_wm_class(&conn, pop_win, APP, "Clipboard");
 
     let (owner_win, _) = match create_popup_window(
@@ -804,6 +908,25 @@ fn run_runtime(
     let session_cfg_path = session_conf_path();
     let gtk3_cfg_path = gtk3_ini_path();
     let mut block_primary_paste = !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
+    let mut xi2_available = false;
+    let mut xi2_raw_buttons_selected = false;
+    // Game Mode state as `nfua-gamemode` publishes it; watched through inotify, never polled.
+    let gm_dir = paths::xdg_base(XdgKind::Runtime).join("nfua").join("gamemode");
+    let gm_files = [gm_dir.join("sched.json"), gm_dir.join("state.json")];
+    let mut game_active = !standalone && game_mode_active(&gm_dir);
+
+    let set_xi2_raw_buttons = |conn: &RustConnection, enabled: bool| {
+        let mask = if enabled {
+            XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE
+        } else {
+            XIEventMask::default()
+        };
+        let xi_mask = xinput::EventMask {
+            deviceid: u16::from(xinput::Device::ALL_MASTER),
+            mask: vec![mask],
+        };
+        let _ = xinput::xi_select_events(conn, root, &[xi_mask]);
+    };
 
     if !standalone {
         let _ = xfixes::query_version(&conn, 5, 0)
@@ -820,16 +943,15 @@ fn run_runtime(
         // XInput2 raw middle-button monitor: clears X11 PRIMARY on button 2 when Middle-click
         // paste is disabled, blocking middle-click paste in Chrome/Electron/Qt/X11 apps without
         // un-highlighting text selections or interfering with middle-click tabs/links/autoscroll.
-        if xinput::xi_query_version(&conn, 2, 2)
+        // Only selected while `block_primary_paste` is enabled and Game Mode is off, so no click
+        // or wheel notch wakes the daemon when middle-click paste is allowed or a game runs.
+        xi2_available = xinput::xi_query_version(&conn, 2, 2)
             .ok()
             .and_then(|c| c.reply().ok())
-            .is_some()
-        {
-            let xi_mask = xinput::EventMask {
-                deviceid: u16::from(xinput::Device::ALL_MASTER),
-                mask: vec![XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE],
-            };
-            let _ = xinput::xi_select_events(&conn, root, &[xi_mask]);
+            .is_some();
+        if raw_buttons_wanted(xi2_available, block_primary_paste, game_active) {
+            set_xi2_raw_buttons(&conn, true);
+            xi2_raw_buttons_selected = true;
         }
         let _ = conn.flush();
     }
@@ -852,14 +974,21 @@ fn run_runtime(
         .and_then(|c| c.reply().ok())
         .is_some();
 
-    let mut watcher = FileWatcher::new(&[
+    let mut watched = vec![
         theme::theme_file(),
         theme::fonts_file(),
+        i18n::locale_file(),
         cfg_path.clone(),
         session_cfg_path.clone(),
         gtk3_cfg_path.clone(),
-    ])
-    .ok();
+        crate::tray::taskbar_config_path(),
+    ];
+    if !standalone {
+        // Private like `nfua-gamemode` makes it; the watch needs the folder to exist.
+        let _ = paths::create_dir_0700(&gm_dir);
+        watched.extend(gm_files.iter().cloned());
+    }
+    let mut watcher = FileWatcher::new(&watched).ok();
 
     let mut theme_cache = ThemeCache::new();
     // Lazy UI resources: keep background XFixes monitor ultra-lean (< 5 MB RSS when hidden!)
@@ -877,7 +1006,7 @@ fn run_runtime(
         "",
         FilterTab::All,
         &mut text_engine,
-        scale,
+        scale_cell.get(),
         wa.height,
         theme_cache.ui_style().is_modern(),
     );
@@ -891,12 +1020,14 @@ fn run_runtime(
         shown: false,
         emoji_mode: false,
         filter: String::new(),
+        filter_edit: FilterEditState::default(),
         tab: FilterTab::All,
         selected: 0,
         kb_focus: true,
         scroll: 0,
         hover: None,
         pressed: None,
+        emoji_pressed: None,
         sb_hover: false,
         sb_drag: None,
         content_press: None,
@@ -914,6 +1045,7 @@ fn run_runtime(
         no_restore: false,
         follow_id: None,
         layout: init_layout,
+        rescales: 0,
     };
 
     let test_mode = standalone
@@ -930,6 +1062,7 @@ fn run_runtime(
                       cursors: &mut Option<CursorManager>,
                       grabs: &mut Option<FlyoutGrabs<'_>>,
                       st: &mut FlyoutState| {
+        let scale = scale_cell.get();
         grabs.take();
         if let Some(ref mut cm) = cursors {
             cm.set(conn, pop_win, CursorKind::Arrow);
@@ -946,9 +1079,11 @@ fn run_runtime(
         }
         st.emoji_mode = false;
         st.filter.clear();
+        st.filter_edit.reset();
         st.tab = FilterTab::All;
         st.hover = None;
         st.pressed = None;
+        st.emoji_pressed = None;
         st.sb_hover = false;
         st.sb_drag = None;
         st.content_press = None;
@@ -972,6 +1107,7 @@ fn run_runtime(
                      st: &mut FlyoutState,
                      rebuild_layout: bool,
                      keep_top: bool| {
+        let scale = scale_cell.get();
         let theme_changed = theme_cache.refresh();
         let snap = theme_cache.snapshot();
         let light = snap.apps_mode == ThemeMode::Light;
@@ -1071,6 +1207,8 @@ fn run_runtime(
             store,
             layout: &st.layout,
             filter: &st.filter,
+            filter_cursor: st.filter_edit.cursor,
+            filter_sel: st.filter_edit.sel_range(&st.filter),
             tab: st.tab,
             selected: st.selected,
             kb_focus: st.kb_focus,
@@ -1106,6 +1244,15 @@ fn run_runtime(
             return None;
         }
         let t0 = Instant::now();
+        rescale(
+            &conn,
+            hidpi::popup_scale(&conn, screen_num, None),
+            &scale_cell,
+            text_engine,
+            cursors,
+            st,
+        );
+        let mut scale = scale_cell.get();
         theme_cache.refresh();
         let snap = theme_cache.snapshot();
         let light = snap.apps_mode == ThemeMode::Light;
@@ -1118,18 +1265,17 @@ fn run_runtime(
         if let Some(ref mut eng) = text_engine {
             eng.set_mode(want_mode);
         }
-        if cursors.is_none() {
-            *cursors = Some(CursorManager::new(&conn, screen_num, scale));
-        }
         st.prev_window = active_window(&conn, root, extra.net_active_window);
         st.emoji_mode = false;
         st.filter.clear();
+        st.filter_edit.reset();
         st.tab = FilterTab::All;
         st.selected = 0;
         st.kb_focus = true;
         st.scroll = 0;
         st.hover = None;
         st.pressed = None;
+        st.emoji_pressed = None;
         st.sb_hover = false;
         st.sb_drag = None;
         st.content_press = None;
@@ -1137,38 +1283,51 @@ fn run_runtime(
         wheel.reset();
 
         let wa = effective_workarea(&conn, screen_num);
-        st.layout = PopupLayout::build(
-            store,
-            &st.filter,
-            st.tab,
-            text_engine,
-            scale,
-            wa.height,
-            modern,
-        );
-        st.win_w = st.layout.width;
-        st.win_h = st.layout.height;
         let pos_mode = settings
             .get("position")
             .and_then(Value::as_str)
             .unwrap_or("tray");
-        let (x, y) = compute_flyout_pos(
-            &conn,
-            screen_num,
-            root,
-            wa,
-            pos_mode,
-            st.prev_window,
-            extra.net_wm_window_type,
-            extra.net_wm_window_type_desktop,
-            &data_root,
-            geom_store.as_ref(),
-            st.win_w,
-            st.win_h,
-            scale,
-        );
-        st.win_x = x;
-        st.win_y = y;
+        // Placed at the pointer's scale first; when the flyout lands on a monitor with another
+        // scale, it is laid out once more at that one.
+        for _ in 0..2 {
+            st.layout = PopupLayout::build(
+                store,
+                &st.filter,
+                st.tab,
+                text_engine,
+                scale,
+                wa.height,
+                modern,
+            );
+            st.win_w = st.layout.width;
+            st.win_h = st.layout.height;
+            let (x, y) = compute_flyout_pos(
+                &conn,
+                screen_num,
+                root,
+                wa,
+                pos_mode,
+                st.prev_window,
+                extra.net_wm_window_type,
+                extra.net_wm_window_type_desktop,
+                &data_root,
+                geom_store.as_ref(),
+                st.win_w,
+                st.win_h,
+                scale,
+            );
+            st.win_x = x;
+            st.win_y = y;
+            let centre = (x + st.win_w / 2, y + st.win_h / 2);
+            let there = hidpi::popup_scale(&conn, screen_num, Some(centre));
+            if !rescale(&conn, there, &scale_cell, text_engine, cursors, st) {
+                break;
+            }
+            scale = scale_cell.get();
+        }
+        if cursors.is_none() {
+            *cursors = Some(CursorManager::new(&conn, screen_num, scale));
+        }
 
         let _ = conn.configure_window(
             pop_win,
@@ -1195,6 +1354,8 @@ fn run_runtime(
             store,
             layout: &st.layout,
             filter: &st.filter,
+            filter_cursor: st.filter_edit.cursor,
+            filter_sel: st.filter_edit.sel_range(&st.filter),
             tab: st.tab,
             selected: st.selected,
             kb_focus: st.kb_focus,
@@ -1236,6 +1397,15 @@ fn run_runtime(
             return None;
         }
         let t0 = Instant::now();
+        rescale(
+            &conn,
+            hidpi::popup_scale(&conn, screen_num, None),
+            &scale_cell,
+            text_engine,
+            cursors,
+            st,
+        );
+        let mut scale = scale_cell.get();
         theme_cache.refresh();
         let snap = theme_cache.snapshot();
         let light = snap.apps_mode == ThemeMode::Light;
@@ -1249,13 +1419,11 @@ fn run_runtime(
         if let Some(ref mut eng) = text_engine {
             eng.set_mode(want_mode);
         }
-        if cursors.is_none() {
-            *cursors = Some(CursorManager::new(&conn, screen_num, scale));
-        }
         st.prev_window = active_window(&conn, root, extra.net_active_window);
         st.emoji_mode = true;
         st.hover = None;
         st.pressed = None;
+        st.emoji_pressed = None;
         st.sb_hover = false;
         st.sb_drag = None;
         st.content_press = None;
@@ -1264,29 +1432,40 @@ fn run_runtime(
         emoji_st.reset_on_open();
 
         let wa = effective_workarea(&conn, screen_num);
-        st.win_w = sc(EMOJI_W, scale);
-        st.win_h = sc(EMOJI_H, scale);
         let pos_mode = settings
             .get("emoji_position")
             .and_then(Value::as_str)
             .unwrap_or("mouse");
-        let (x, y) = compute_flyout_pos(
-            &conn,
-            screen_num,
-            root,
-            wa,
-            pos_mode,
-            st.prev_window,
-            extra.net_wm_window_type,
-            extra.net_wm_window_type_desktop,
-            &data_root,
-            None,
-            st.win_w,
-            st.win_h,
-            scale,
-        );
-        st.win_x = x;
-        st.win_y = y;
+        for _ in 0..2 {
+            st.win_w = sc(EMOJI_W, scale);
+            st.win_h = sc(EMOJI_H, scale);
+            let (x, y) = compute_flyout_pos(
+                &conn,
+                screen_num,
+                root,
+                wa,
+                pos_mode,
+                st.prev_window,
+                extra.net_wm_window_type,
+                extra.net_wm_window_type_desktop,
+                &data_root,
+                None,
+                st.win_w,
+                st.win_h,
+                scale,
+            );
+            st.win_x = x;
+            st.win_y = y;
+            let centre = (x + st.win_w / 2, y + st.win_h / 2);
+            let there = hidpi::popup_scale(&conn, screen_num, Some(centre));
+            if !rescale(&conn, there, &scale_cell, text_engine, cursors, st) {
+                break;
+            }
+            scale = scale_cell.get();
+        }
+        if cursors.is_none() {
+            *cursors = Some(CursorManager::new(&conn, screen_num, scale));
+        }
 
         let _ = conn.configure_window(
             pop_win,
@@ -1416,6 +1595,20 @@ fn run_runtime(
     } else {
         None
     };
+    if let Some(ref tr) = tray {
+        tr.refresh_theme_icon();
+    }
+
+    let persistence_on = |settings: &Map<String, Value>| -> bool {
+        standalone || settings.get("persistence").and_then(Value::as_bool) != Some(false)
+    };
+    let clear_history = |store: &mut ClipStore, settings: &Map<String, Value>| {
+        if persistence_on(settings) {
+            store.clear_unpinned();
+        } else {
+            store.delete_unpinned_outright();
+        }
+    };
 
     let sync_dbus_snap = |store: &ClipStore, tray: &Option<ClipboardTray>, cur_txt: String| {
         if let Some(ref tr) = tray {
@@ -1433,6 +1626,10 @@ fn run_runtime(
                                cursors: &mut Option<CursorManager>,
                                grabs: &mut Option<FlyoutGrabs<'_>>,
                                st: &mut FlyoutState| {
+        if !standalone && lockwatch::is_session_locked() {
+            hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
+            return;
+        }
         let Some(chosen) = emoji_st.shown_text(idx) else {
             return;
         };
@@ -1457,18 +1654,124 @@ fn run_runtime(
     let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
     let tfd = tray.as_ref().map(ClipboardTray::wake_fd).unwrap_or(-1);
 
+    // Event-driven LockWatchListener: wakes poll(2) immediately on LockScreen.Locking /
+    // ScreenSaver.ActiveChanged / login1.Session.Lock / PrepareForSleep so active X11 grabs
+    // are dropped before xsecurelock tries to grab keyboard/pointer (prevents 10s lock deadlock).
+    let (lw_rd, lw_wr) = if !standalone && !test_mode && !paths::in_test() {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+            (fds[0], fds[1])
+        } else {
+            (-1, -1)
+        }
+    } else {
+        (-1, -1)
+    };
+    let lock_drop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lock_watch = if !standalone && !test_mode && !paths::in_test() {
+        let flag_cb = std::sync::Arc::clone(&lock_drop_flag);
+        Some(lockwatch::LockWatchListener::spawn(
+            lockwatch::LockWatchConfig::default(),
+            move |_ev| {
+                flag_cb.store(true, Ordering::Release);
+                if lw_wr >= 0 {
+                    let b = 1u8;
+                    unsafe {
+                        let _ = libc::write(lw_wr, (&b as *const u8).cast(), 1);
+                    }
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
+    // Helper: delete an item, prompting for confirmation first if it is pinned.
+    #[allow(clippy::too_many_arguments)]
+    fn delete_item_maybe_confirm<'a>(
+        item_idx: usize,
+        store: &mut ClipStore,
+        conn: &'a RustConnection,
+        screen_num: usize,
+        pop_win: Window,
+        pop_gc: u32,
+        depth: u8,
+        scale: f32,
+        text_engine: &mut Option<TextEngine>,
+        surface: &mut ShmSurface,
+        theme_cache: &mut ThemeCache,
+        grabs: &mut Option<FlyoutGrabs<'a>>,
+    ) -> bool {
+        let Some(item) = store.items.get(item_idx) else {
+            return false;
+        };
+        if !item.pinned {
+            return store.delete_index(item_idx);
+        }
+        let is_uk = i18n::active_locale() == "uk";
+        let confirmed = if let Some(eng) = text_engine.as_mut() {
+            theme_cache.refresh();
+            let light = theme_cache.snapshot().apps_mode == ThemeMode::Light;
+            grabs.take();
+            let mut repaint_cb = || {
+                let _ = surface.present(conn, pop_win, pop_gc, depth);
+                let _ = conn.flush();
+            };
+            let opts = dialogs::ConfirmOpts {
+                title: i18n::tr("Clipboard"),
+                heading: if is_uk {
+                    "Видалити закріплений елемент?"
+                } else {
+                    "Delete pinned item?"
+                },
+                body: if is_uk {
+                    "Цей елемент закріплено в історії буфера обміну. Видалити його назавжди?"
+                } else {
+                    "This item is pinned to keep it in your clipboard history. Delete it permanently?"
+                },
+                confirm_label: i18n::tr("Delete"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            };
+            let ok = dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                pop_win,
+                eng,
+                scale,
+                light,
+                &opts,
+                &mut repaint_cb,
+            );
+            *grabs = Some(FlyoutGrabs::acquire(conn, pop_win));
+            ok
+        } else {
+            false
+        };
+        if confirmed {
+            store.delete_index_confirmed(item_idx)
+        } else {
+            false
+        }
+    }
+
     // Helper closure for activating (pasting) a card by layout index
     let activate_card = |card_idx: usize,
                          plain: bool,
                          conn: &RustConnection,
                          clip: &mut Selection,
                          store: &mut ClipStore,
+                         tray: &Option<ClipboardTray>,
                          surface: &mut ShmSurface,
                          thumbs: &mut ThumbCache,
                          icons: &mut IconLoader,
                          cursors: &mut Option<CursorManager>,
                          grabs: &mut Option<FlyoutGrabs<'_>>,
                          st: &mut FlyoutState| {
+        if !standalone && lockwatch::is_session_locked() {
+            hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
+            return;
+        }
         let Some(card) = st.layout.cards.get(card_idx) else {
             return;
         };
@@ -1486,9 +1789,11 @@ fn run_runtime(
         hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
         if !ok {
             store.delete_index(item_idx);
+            sync_dbus_snap(store, tray, String::new());
             return;
         }
         store.touch(item_idx);
+        sync_dbus_snap(store, tray, String::new());
         if send_xtest_paste(
             conn,
             root,
@@ -1502,6 +1807,21 @@ fn run_runtime(
     };
 
     let mut standalone_serving = false;
+    let mut lock_check_at = Instant::now() + Duration::from_millis(500);
+    let mut pfds = Vec::with_capacity(12);
+    let mut lw_ready = lw_rd >= 0;
+    let mut ifd_ready = ifd >= 0;
+    let mut done_ready = false;
+
+    let check_locked_fast = || -> bool {
+        if standalone {
+            return false;
+        }
+        match lock_watch.as_ref() {
+            Some(lw) => lw.is_locked_hint(),
+            None => lockwatch::is_session_locked_fast(),
+        }
+    };
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_repaint = false;
@@ -1509,28 +1829,102 @@ fn run_runtime(
         let mut keep_top_on_rebuild = false;
         let mut quit_after = false;
 
-        while let Some(ev) = clip.next_event(&conn) {
-            match ev {
-                Event::XinputRawButtonPress(re) if block_primary_paste && re.detail == 2 => {
-                    let _ = conn.set_selection_owner(
-                        x11rb::NONE,
-                        Atom::from(AtomEnum::PRIMARY),
-                        x11rb::CURRENT_TIME,
+        if lw_ready && lw_rd >= 0 {
+            let mut drain = [0u8; 32];
+            unsafe {
+                let _ = libc::read(lw_rd, drain.as_mut_ptr().cast(), drain.len());
+            }
+        }
+        let mut locked_cached: Option<bool> = None;
+        let lock_dropped = lock_drop_flag.swap(false, Ordering::AcqRel);
+        if lock_dropped {
+            locked_cached = Some(true);
+            if st.shown || grabs.is_some() {
+                hide_popup(
+                    &conn,
+                    &mut surface,
+                    &mut thumbs,
+                    &mut icons,
+                    &mut cursors,
+                    &mut grabs,
+                    &mut st,
+                );
+            }
+        } else if st.shown || lw_ready {
+            let is_locked_now = *locked_cached.get_or_insert_with(&check_locked_fast);
+            if st.shown && is_locked_now {
+                hide_popup(
+                    &conn,
+                    &mut surface,
+                    &mut thumbs,
+                    &mut icons,
+                    &mut cursors,
+                    &mut grabs,
+                    &mut st,
+                );
+            } else if st.shown && !standalone && Instant::now() >= lock_check_at {
+                lock_check_at = Instant::now() + Duration::from_millis(500);
+                if lockwatch::is_session_locked() {
+                    locked_cached = Some(true);
+                    hide_popup(
+                        &conn,
+                        &mut surface,
+                        &mut thumbs,
+                        &mut icons,
+                        &mut cursors,
+                        &mut grabs,
+                        &mut st,
                     );
-                    let _ = conn.flush();
+                }
+            }
+        }
+
+        if st.shown
+            && !*locked_cached.get_or_insert_with(&check_locked_fast)
+            && grabs.as_ref().is_some_and(|g| !g.has_ptr())
+        {
+            if let Some(ref mut g) = grabs {
+                g.try_acquire_ptr(&conn, pop_win);
+            }
+        }
+
+        while let Some(ev) = clip.next_event(&conn) {
+            let scale = scale_cell.get();
+            match ev {
+                // Only button 2 does anything; other buttons and wheel notches end at the read.
+                // Known limit: the target app gets its own press at the same moment and may ask
+                // for PRIMARY before the clear below lands. Clearing PRIMARY whenever it is set
+                // would close that gap, but losing PRIMARY makes terminals and editors drop their
+                // highlighted selection, so copying it with the keyboard would break.
+                Event::XinputRawButtonPress(re) if block_primary_paste && re.detail == 2 => {
+                    if !*locked_cached.get_or_insert_with(&check_locked_fast) {
+                        let _ = conn.set_selection_owner(
+                            x11rb::NONE,
+                            Atom::from(AtomEnum::PRIMARY),
+                            x11rb::CURRENT_TIME,
+                        );
+                        let _ = conn.flush();
+                    }
                 }
                 Event::XinputRawButtonRelease(re) if block_primary_paste && re.detail == 2 => {
-                    let _ = conn.set_selection_owner(
-                        x11rb::NONE,
-                        Atom::from(AtomEnum::PRIMARY),
-                        x11rb::CURRENT_TIME,
-                    );
-                    let _ = conn.flush();
+                    if !*locked_cached.get_or_insert_with(&check_locked_fast) {
+                        let _ = conn.set_selection_owner(
+                            x11rb::NONE,
+                            Atom::from(AtomEnum::PRIMARY),
+                            x11rb::CURRENT_TIME,
+                        );
+                        let _ = conn.flush();
+                    }
                 }
                 Event::XfixesSelectionNotify(sn) if sn.selection == clip.clipboard => {
                     if sn.owner == owner_win {
                         clip.note_owned_since(sn.selection_timestamp);
                         continue;
+                    }
+                    // Any read still running for an older owner is pointless now.
+                    clip_gen += 1;
+                    if let Some(ref w) = work {
+                        w.note_change(clip_gen);
                     }
                     // An explicit "clear clipboard" suppresses exactly one takeover.
                     let no_restore =
@@ -1539,25 +1933,24 @@ fn run_runtime(
                         continue; // already history: only the current state counts
                     }
                     if sn.owner == x11rb::NONE {
-                        // The source is gone: keep its data alive.
+                        // The source is gone: keep its data alive. A copy of it still being
+                        // read goes first, so the takeover offers that one.
                         let emptied = sn.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER;
-                        if !no_restore
-                            && capture::take_over(&conn, &mut clip, &store, emptied, sn.timestamp)
-                        {
-                            st.restores += 1;
-                        }
+                        pending_takeover = (!no_restore).then_some((emptied, sn.timestamp));
                         continue;
                     }
-                    if capture_from_clipboard(&conn, root, &mut clip, &extra, &mut store, &settings)
-                    {
-                        st.captures += 1;
-                        sync_dbus_snap(&store, &tray, String::new());
-                        if st.shown && !st.emoji_mode {
-                            need_rebuild = true;
-                            need_repaint = true;
-                        }
+                    pending_takeover = None;
+                    if let Some(ref w) = work {
+                        // Read, checked, decoded and written on the worker thread.
+                        w.capture(worker::CaptureJob {
+                            gen: clip_gen,
+                            owner: sn.owner,
+                            selection_time: sn.selection_timestamp,
+                            excluded: excluded_apps(&settings),
+                            persist: store.persist_unpinned,
+                            data_path: store.data_path(),
+                        });
                     }
-                    shm_surface::trim_heap();
                 }
                 Event::SelectionRequest(req) => {
                     clip.handle_request(&conn, &req);
@@ -1567,6 +1960,12 @@ fn run_runtime(
                     if standalone_serving && ev.selection == clip.clipboard {
                         quit_after = true;
                     }
+                }
+                Event::MappingNotify(_) => {
+                    level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    level3_mask = xkb::level3_mask(&conn, &xkb::CoreKeymap::from_connection(&conn));
                 }
                 Event::Expose(e) if e.count == 0 && st.shown => {
                     need_repaint = true;
@@ -1593,6 +1992,28 @@ fn run_runtime(
                     let ex = i32::from(e.event_x);
                     let ey = i32::from(e.event_y);
                     if st.emoji_mode {
+                        if emoji_st.filter_edit.dragging && e.state.contains(KeyButMask::BUTTON1) {
+                            if let Some(ref mut eng) = text_engine {
+                                let sr = emoji_st.search_rect();
+                                let sp = emoji::rect_phys(sr, scale);
+                                let tx = sp.x + sc(10, scale);
+                                let max_w = (sp.w - sc(20, scale)).max(8);
+                                if emoji_st.filter_edit.mouse_drag_x(
+                                    &emoji_st.filter,
+                                    ex - tx,
+                                    max_w,
+                                    eng,
+                                    13.5,
+                                    scale,
+                                ) {
+                                    need_repaint = true;
+                                }
+                            }
+                            if let Some(ref mut cm) = cursors {
+                                cm.set(&conn, pop_win, CursorKind::Text);
+                            }
+                            continue;
+                        }
                         let h = if ex >= 0 && ex < st.win_w && ey >= 0 && ey < st.win_h {
                             emoji_st.hit_test(ex, ey, scale)
                         } else {
@@ -1604,10 +2025,10 @@ fn run_runtime(
                                 cm.set(
                                     &conn,
                                     pop_win,
-                                    if h.is_some() {
-                                        CursorKind::Pointer
-                                    } else {
-                                        CursorKind::Arrow
+                                    match h {
+                                        Some(EmojiHit::SearchBox) => CursorKind::Text,
+                                        Some(_) => CursorKind::Pointer,
+                                        None => CursorKind::Arrow,
                                     },
                                 );
                             }
@@ -1617,6 +2038,36 @@ fn run_runtime(
                     }
                     let btn_down =
                         e.state.contains(KeyButMask::BUTTON1) || e.state.contains(KeyButMask::BUTTON2);
+                    if st.filter_edit.dragging && e.state.contains(KeyButMask::BUTTON1) {
+                        if let Some(ref mut eng) = text_engine {
+                            let (tx, right_x, lpx) = if st.layout.modern {
+                                let sr = st.layout.search_rect;
+                                let right = st
+                                    .layout
+                                    .search_clear_rect
+                                    .map(|r| r.x - sc(6, scale))
+                                    .unwrap_or_else(|| sr.right() - sc(10, scale));
+                                (sr.x + sc(28, scale), right, 12.5)
+                            } else {
+                                (sc(render::PAD + 22, scale), st.layout.clear_rect.x - sc(6, scale), 15.0)
+                            };
+                            let max_w = (right_x - tx).max(sc(12, scale));
+                            if st.filter_edit.mouse_drag_x(
+                                &st.filter,
+                                ex - tx,
+                                max_w,
+                                eng,
+                                lpx,
+                                scale,
+                            ) {
+                                need_repaint = true;
+                            }
+                        }
+                        if let Some(ref mut cm) = cursors {
+                            cm.set(&conn, pop_win, CursorKind::Text);
+                        }
+                        continue;
+                    }
                     if let Some((y0, s0, k)) = st.sb_drag {
                         if btn_down {
                             let next = (s0 as f64 + (ey - y0) as f64 * k).round() as i32;
@@ -1669,6 +2120,7 @@ fn run_runtime(
                         }
                         let cur_kind = match h {
                             Some(HitTarget::Clear) if st.layout.header_enabled => CursorKind::Pointer,
+                            Some(HitTarget::SearchBox) => CursorKind::Text,
                             Some(HitTarget::SearchClear)
                             | Some(HitTarget::Tab(_))
                             | Some(HitTarget::Pin(_))
@@ -1732,38 +2184,53 @@ fn run_runtime(
 
                     if st.emoji_mode {
                         if e.detail == 1 {
+                            let shift = e.state.contains(KeyButMask::SHIFT);
                             match emoji_st.hit_test(ex, ey, scale) {
                                 Some(EmojiHit::Tab(i)) => {
                                     emoji_st.set_tab(i);
+                                    st.emoji_pressed = None;
+                                    need_repaint = true;
+                                }
+                                Some(EmojiHit::SearchBox) => {
+                                    emoji_st.filter_focus = true;
+                                    st.emoji_pressed = None;
+                                    if let Some(ref mut eng) = text_engine {
+                                        let sr = emoji_st.search_rect();
+                                        let sp = emoji::rect_phys(sr, scale);
+                                        let tx = sp.x + sc(10, scale);
+                                        let max_w = (sp.w - sc(20, scale)).max(8);
+                                        emoji_st.filter_edit.mouse_press_x(
+                                            &emoji_st.filter,
+                                            ex - tx,
+                                            max_w,
+                                            eng,
+                                            13.5,
+                                            scale,
+                                            shift,
+                                            Instant::now(),
+                                        );
+                                    }
                                     need_repaint = true;
                                 }
                                 Some(EmojiHit::Tone) => {
                                     emoji_st.cycle_tone();
+                                    st.emoji_pressed = None;
                                     need_repaint = true;
                                 }
                                 Some(EmojiHit::Cat(i)) => {
                                     emoji_st.set_cat(i);
+                                    st.emoji_pressed = None;
                                     need_repaint = true;
                                 }
                                 Some(EmojiHit::Cell(i)) => {
+                                    emoji_st.filter_focus = false;
                                     emoji_st.sel = i;
-                                    activate_emoji_item(
-                                        i,
-                                        &conn,
-                                        &mut clip,
-                                        &mut emoji_st,
-                                        &mut surface,
-                                        &mut thumbs,
-                                        &mut icons,
-                                        &mut cursors,
-                                        &mut grabs,
-                                        &mut st,
-                                    );
-                                    if standalone {
-                                        standalone_serving = true;
-                                    }
+                                    st.emoji_pressed = Some(EmojiHit::Cell(i));
+                                    need_repaint = true;
                                 }
-                                None => {}
+                                None => {
+                                    st.emoji_pressed = None;
+                                }
                             }
                         }
                         continue;
@@ -1808,19 +2275,36 @@ fn run_runtime(
                             grabs = Some(FlyoutGrabs::acquire(&conn, pop_win));
                             match action.as_deref() {
                                 Some("delete") => {
-                                    store.delete_index(item_idx);
-                                    need_rebuild = true;
+                                    if delete_item_maybe_confirm(
+                                        item_idx,
+                                        &mut store,
+                                        &conn,
+                                        screen_num,
+                                        pop_win,
+                                        pop_gc,
+                                        depth,
+                                        scale,
+                                        &mut text_engine,
+                                        &mut surface,
+                                        &mut theme_cache,
+                                        &mut grabs,
+                                    ) {
+                                        sync_dbus_snap(&store, &tray, String::new());
+                                        need_rebuild = true;
+                                    }
                                     need_repaint = true;
                                 }
                                 Some("pin") => {
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
                                 Some("clear") => {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     st.selected = 0;
                                     st.scroll = 0;
                                     need_rebuild = true;
@@ -1833,6 +2317,7 @@ fn run_runtime(
                                         &conn,
                                         &mut clip,
                                         &mut store,
+                                        &tray,
                                         &mut surface,
                                         &mut thumbs,
                                         &mut icons,
@@ -1851,6 +2336,7 @@ fn run_runtime(
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
                                         clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
+                                        sync_dbus_snap(&store, &tray, p);
                                         if standalone {
                                             standalone_serving = true;
                                         }
@@ -1878,6 +2364,38 @@ fn run_runtime(
 
                     // Left-click
                     if e.detail == 1 {
+                        if h == Some(HitTarget::SearchBox) {
+                            let shift = e.state.contains(KeyButMask::SHIFT);
+                            if let Some(ref mut eng) = text_engine {
+                                let (tx, right_x, lpx) = if st.layout.modern {
+                                    let sr = st.layout.search_rect;
+                                    let right = st
+                                        .layout
+                                        .search_clear_rect
+                                        .map(|r| r.x - sc(6, scale))
+                                        .unwrap_or_else(|| sr.right() - sc(10, scale));
+                                    (sr.x + sc(28, scale), right, 12.5)
+                                } else {
+                                    (sc(render::PAD + 22, scale), st.layout.clear_rect.x - sc(6, scale), 15.0)
+                                };
+                                let max_w = (right_x - tx).max(sc(12, scale));
+                                st.filter_edit.mouse_press_x(
+                                    &st.filter,
+                                    ex - tx,
+                                    max_w,
+                                    eng,
+                                    lpx,
+                                    scale,
+                                    shift,
+                                    Instant::now(),
+                                );
+                            }
+                            st.pressed = None;
+                            st.content_press = None;
+                            st.content_drag = false;
+                            need_repaint = true;
+                            continue;
+                        }
                         if h == Some(HitTarget::Scrollbar) {
                             if let Some((mut track, mut thumb)) =
                                 st.layout.scrollbar_rects(st.scroll, true)
@@ -1968,19 +2486,36 @@ fn run_runtime(
                             grabs = Some(FlyoutGrabs::acquire(&conn, pop_win));
                             match action.as_deref() {
                                 Some("delete") => {
-                                    store.delete_index(item_idx);
-                                    need_rebuild = true;
+                                    if delete_item_maybe_confirm(
+                                        item_idx,
+                                        &mut store,
+                                        &conn,
+                                        screen_num,
+                                        pop_win,
+                                        pop_gc,
+                                        depth,
+                                        scale,
+                                        &mut text_engine,
+                                        &mut surface,
+                                        &mut theme_cache,
+                                        &mut grabs,
+                                    ) {
+                                        sync_dbus_snap(&store, &tray, String::new());
+                                        need_rebuild = true;
+                                    }
                                     need_repaint = true;
                                 }
                                 Some("pin") => {
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
                                 Some("clear") => {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     st.selected = 0;
                                     st.scroll = 0;
                                     need_rebuild = true;
@@ -1993,6 +2528,7 @@ fn run_runtime(
                                         &conn,
                                         &mut clip,
                                         &mut store,
+                                        &tray,
                                         &mut surface,
                                         &mut thumbs,
                                         &mut icons,
@@ -2011,6 +2547,7 @@ fn run_runtime(
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
                                         clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
+                                        sync_dbus_snap(&store, &tray, p);
                                         if standalone {
                                             standalone_serving = true;
                                         }
@@ -2029,6 +2566,38 @@ fn run_runtime(
                 }
                 Event::ButtonRelease(e) if st.shown => {
                     if st.emoji_mode {
+                        if e.detail == 1 {
+                            if emoji_st.filter_edit.dragging {
+                                emoji_st.filter_edit.mouse_release();
+                                need_repaint = true;
+                                continue;
+                            }
+                            let pressed = st.emoji_pressed.take();
+                            if let Some(EmojiHit::Cell(pi)) = pressed {
+                                let ex = i32::from(e.event_x);
+                                let ey = i32::from(e.event_y);
+                                if emoji_st.hit_test(ex, ey, scale) == Some(EmojiHit::Cell(pi)) {
+                                    emoji_st.sel = pi;
+                                    activate_emoji_item(
+                                        pi,
+                                        &conn,
+                                        &mut clip,
+                                        &mut emoji_st,
+                                        &mut surface,
+                                        &mut thumbs,
+                                        &mut icons,
+                                        &mut cursors,
+                                        &mut grabs,
+                                        &mut st,
+                                    );
+                                    if standalone {
+                                        standalone_serving = true;
+                                    }
+                                } else {
+                                    need_repaint = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                     if e.detail == 2 {
@@ -2040,6 +2609,11 @@ fn run_runtime(
                         continue;
                     }
                     if e.detail != 1 {
+                        continue;
+                    }
+                    if st.filter_edit.dragging {
+                        st.filter_edit.mouse_release();
+                        need_repaint = true;
                         continue;
                     }
                     let ex = i32::from(e.event_x);
@@ -2069,6 +2643,7 @@ fn run_runtime(
                                     &conn,
                                     &mut clip,
                                     &mut store,
+                                    &tray,
                                     &mut surface,
                                     &mut thumbs,
                                     &mut icons,
@@ -2089,7 +2664,9 @@ fn run_runtime(
                                     let item_idx = card.item_idx;
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
-                                    let _ = store.pin_index(item_idx, !cur);
+                                    if store.pin_index(item_idx, !cur).is_ok() {
+                                        sync_dbus_snap(&store, &tray, String::new());
+                                    }
                                     need_rebuild = true;
                                     keep_top_on_rebuild = true;
                                 }
@@ -2097,9 +2674,24 @@ fn run_runtime(
                             Some(HitTarget::Delete(ci)) => {
                                 if let Some(card) = st.layout.cards.get(ci) {
                                     let item_idx = card.item_idx;
-                                    store.delete_index(item_idx);
-                                    need_rebuild = true;
-                                    keep_top_on_rebuild = true;
+                                    if delete_item_maybe_confirm(
+                                        item_idx,
+                                        &mut store,
+                                        &conn,
+                                        screen_num,
+                                        pop_win,
+                                        pop_gc,
+                                        depth,
+                                        scale,
+                                        &mut text_engine,
+                                        &mut surface,
+                                        &mut theme_cache,
+                                        &mut grabs,
+                                    ) {
+                                        sync_dbus_snap(&store, &tray, String::new());
+                                        need_rebuild = true;
+                                        keep_top_on_rebuild = true;
+                                    }
                                 }
                             }
                             Some(HitTarget::Tab(tab)) => {
@@ -2115,6 +2707,7 @@ fn run_runtime(
                             Some(HitTarget::SearchClear) => {
                                 if !st.filter.is_empty() {
                                     st.filter.clear();
+                                    st.filter_edit.reset();
                                     st.selected = 0;
                                     st.scroll = 0;
                                     st.kb_focus = true;
@@ -2123,11 +2716,12 @@ fn run_runtime(
                                 }
                             }
                             Some(HitTarget::Clear) if st.layout.header_enabled => {
-                                if st.layout.header_label == "Restore" {
+                                if st.layout.header_is_restore {
                                     store.restore_cleared();
                                 } else {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
                                 }
+                                sync_dbus_snap(&store, &tray, String::new());
                                 st.selected = 0;
                                 st.scroll = 0;
                                 need_rebuild = true;
@@ -2147,6 +2741,8 @@ fn run_runtime(
                         if phys_keys.is_keycode(kc, XK_ESCAPE) {
                             if !emoji_st.filter.is_empty() {
                                 emoji_st.filter.clear();
+                                emoji_st.filter_edit.reset();
+                                emoji_st.filter_focus = false;
                                 emoji_st.sel = 0;
                                 emoji_st.scroll = 0;
                                 emoji_st.rebuild();
@@ -2163,6 +2759,36 @@ fn run_runtime(
                                 );
                                 if standalone && !standalone_serving {
                                     quit_after = true;
+                                }
+                            }
+                        } else if ctrl && phys_keys.is_keycode(kc, XK_A) {
+                            if !emoji_st.filter.is_empty() {
+                                emoji_st.filter_focus = true;
+                                emoji_st.filter_edit.select_all(&emoji_st.filter);
+                                need_repaint = true;
+                            }
+                        } else if ctrl && phys_keys.is_keycode(kc, XK_C) {
+                            if let Some(txt) = emoji_st.filter_edit.selected_text(&emoji_st.filter) {
+                                clip.own_text(&conn, txt);
+                            }
+                        } else if ctrl && phys_keys.is_keycode(kc, XK_X) {
+                            if let Some(txt) = emoji_st.filter_edit.selected_text(&emoji_st.filter) {
+                                clip.own_text(&conn, txt);
+                                emoji_st.filter_edit.delete_selection(&mut emoji_st.filter);
+                                emoji_st.filter_focus = true;
+                                emoji_st.sel = 0;
+                                emoji_st.scroll = 0;
+                                emoji_st.rebuild();
+                                need_repaint = true;
+                            }
+                        } else if ctrl && phys_keys.is_keycode(kc, XK_V) {
+                            if let Some(txt) = clip.read_text_sync(&conn) {
+                                if emoji_st.filter_edit.insert_str(&mut emoji_st.filter, &txt) {
+                                    emoji_st.filter_focus = true;
+                                    emoji_st.sel = 0;
+                                    emoji_st.scroll = 0;
+                                    emoji_st.rebuild();
+                                    need_repaint = true;
                                 }
                             }
                         } else if phys_keys.is_keycode(kc, XK_TAB) {
@@ -2197,34 +2823,75 @@ fn run_runtime(
                                 }
                             }
                         } else if phys_keys.is_keycode(kc, XK_LEFT) {
-                            emoji_st.move_selection(-1, 0);
+                            if emoji_st.filter_focus
+                                || shift
+                                || (!emoji_st.filter.is_empty()
+                                    && emoji_st.filter_edit.sel_range(&emoji_st.filter).is_some())
+                            {
+                                emoji_st.filter_focus = true;
+                                emoji_st.filter_edit.move_left(&emoji_st.filter, shift);
+                            } else {
+                                emoji_st.move_selection(-1, 0);
+                            }
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_RIGHT) {
-                            emoji_st.move_selection(1, 0);
+                            if emoji_st.filter_focus
+                                || shift
+                                || (!emoji_st.filter.is_empty()
+                                    && emoji_st.filter_edit.sel_range(&emoji_st.filter).is_some())
+                            {
+                                emoji_st.filter_focus = true;
+                                emoji_st.filter_edit.move_right(&emoji_st.filter, shift);
+                            } else {
+                                emoji_st.move_selection(1, 0);
+                            }
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_UP) {
+                            emoji_st.filter_focus = false;
                             emoji_st.move_selection(0, -1);
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_DOWN) {
+                            emoji_st.filter_focus = false;
                             emoji_st.move_selection(0, 1);
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_PAGE_UP) {
+                            emoji_st.filter_focus = false;
                             emoji_st.move_selection(0, -5);
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_PAGE_DOWN) {
+                            emoji_st.filter_focus = false;
                             emoji_st.move_selection(0, 5);
                             need_repaint = true;
                         } else if phys_keys.is_keycode(kc, XK_HOME) {
-                            emoji_st.sel = 0;
-                            emoji_st.ensure_selected_visible();
+                            if emoji_st.filter_focus || shift {
+                                emoji_st.filter_focus = true;
+                                emoji_st.filter_edit.move_home(&emoji_st.filter, shift);
+                            } else {
+                                emoji_st.sel = 0;
+                                emoji_st.ensure_selected_visible();
+                            }
                             need_repaint = true;
-                        } else if phys_keys.is_keycode(kc, XK_END) && !emoji_st.items.is_empty() {
-                            emoji_st.sel = emoji_st.items.len() - 1;
-                            emoji_st.ensure_selected_visible();
-                            need_repaint = true;
+                        } else if phys_keys.is_keycode(kc, XK_END) {
+                            if emoji_st.filter_focus || shift {
+                                emoji_st.filter_focus = true;
+                                emoji_st.filter_edit.move_end(&emoji_st.filter, shift);
+                                need_repaint = true;
+                            } else if !emoji_st.items.is_empty() {
+                                emoji_st.sel = emoji_st.items.len() - 1;
+                                emoji_st.ensure_selected_visible();
+                                need_repaint = true;
+                            }
                         } else if phys_keys.is_keycode(kc, XK_BACKSPACE) {
-                            if !emoji_st.filter.is_empty() {
-                                emoji_st.filter.pop();
+                            if emoji_st.filter_edit.backspace(&mut emoji_st.filter) {
+                                emoji_st.filter_focus = !emoji_st.filter.is_empty();
+                                emoji_st.sel = 0;
+                                emoji_st.scroll = 0;
+                                emoji_st.rebuild();
+                                need_repaint = true;
+                            }
+                        } else if phys_keys.is_keycode(kc, XK_DELETE) {
+                            if emoji_st.filter_edit.delete_forward(&mut emoji_st.filter) {
+                                emoji_st.filter_focus = !emoji_st.filter.is_empty();
                                 emoji_st.sel = 0;
                                 emoji_st.scroll = 0;
                                 emoji_st.rebuild();
@@ -2232,8 +2899,12 @@ fn run_runtime(
                             }
                         } else if !ctrl && !alt && !meta {
                             if let Some(ch) = decode_keysym_char(&conn, kc, e.state, level3_mask) {
-                                if !ch.is_control() {
-                                    emoji_st.filter.push(ch);
+                                let mut buf = [0u8; 4];
+                                if emoji_st
+                                    .filter_edit
+                                    .insert_str(&mut emoji_st.filter, ch.encode_utf8(&mut buf))
+                                {
+                                    emoji_st.filter_focus = true;
                                     emoji_st.sel = 0;
                                     emoji_st.scroll = 0;
                                     emoji_st.rebuild();
@@ -2246,6 +2917,17 @@ fn run_runtime(
                     let n = st.layout.cards.len();
 
                     if phys_keys.is_keycode(kc, XK_ESCAPE) {
+                        if !st.filter.is_empty() {
+                            st.filter.clear();
+                            st.filter_edit.reset();
+                            st.selected = 0;
+                            st.scroll = 0;
+                            st.kb_focus = true;
+                            need_rebuild = true;
+                            keep_top_on_rebuild = true;
+                            need_repaint = true;
+                            continue;
+                        }
                         hide_popup(
                             &conn,
                             &mut surface,
@@ -2259,6 +2941,47 @@ fn run_runtime(
                             quit_after = true;
                         }
                         continue;
+                    }
+                    if ctrl && !alt && !meta {
+                        if phys_keys.is_keycode(kc, XK_A) {
+                            if !st.filter.is_empty() {
+                                st.filter_edit.select_all(&st.filter);
+                                need_repaint = true;
+                            }
+                            continue;
+                        }
+                        if phys_keys.is_keycode(kc, XK_C) {
+                            if let Some(txt) = st.filter_edit.selected_text(&st.filter) {
+                                clip.own_text(&conn, txt);
+                            }
+                            continue;
+                        }
+                        if phys_keys.is_keycode(kc, XK_X) {
+                            if let Some(txt) = st.filter_edit.selected_text(&st.filter) {
+                                clip.own_text(&conn, txt);
+                                st.filter_edit.delete_selection(&mut st.filter);
+                                st.selected = 0;
+                                st.scroll = 0;
+                                st.kb_focus = true;
+                                need_rebuild = true;
+                                keep_top_on_rebuild = true;
+                                need_repaint = true;
+                            }
+                            continue;
+                        }
+                        if phys_keys.is_keycode(kc, XK_V) {
+                            if let Some(txt) = clip.read_text_sync(&conn) {
+                                if st.filter_edit.insert_str(&mut st.filter, &txt) {
+                                    st.selected = 0;
+                                    st.scroll = 0;
+                                    st.kb_focus = true;
+                                    need_rebuild = true;
+                                    keep_top_on_rebuild = true;
+                                    need_repaint = true;
+                                }
+                            }
+                            continue;
+                        }
                     }
                     if phys_keys.is_keycode(kc, XK_TAB)
                         && st.layout.modern
@@ -2312,6 +3035,7 @@ fn run_runtime(
                                 &conn,
                                 &mut clip,
                                 &mut store,
+                                &tray,
                                 &mut surface,
                                 &mut thumbs,
                                 &mut icons,
@@ -2328,37 +3052,35 @@ fn run_runtime(
                         }
                         continue;
                     }
-                    // Quick-paste 1..9 (when filter empty without Ctrl/Alt/Meta, or with Ctrl/Alt)
+                    // Quick-paste 1..9 requires Ctrl or Alt so typing digits into an empty search
+                    // box filters normally instead of hijacking input.
                     let g0 = phys_keys.group0_keysym(kc);
-                    if (0x0031..=0x0039).contains(&g0) && n > 0 {
-                        let direct = st.filter.is_empty() && !ctrl && !alt && !meta;
-                        let modded = ctrl || alt;
-                        if direct || modded {
-                            let slot = (g0 - 0x0031) as usize;
-                            let vis = st.layout.visible_indices(st.scroll);
-                            if let Some(&card_idx) = vis.get(slot) {
-                                activate_card(
-                                    card_idx,
-                                    shift,
-                                    &conn,
-                                    &mut clip,
-                                    &mut store,
-                                    &mut surface,
-                                    &mut thumbs,
-                                    &mut icons,
-                                    &mut cursors,
-                                    &mut grabs,
-                                    &mut st,
-                                );
-                                if standalone {
-                                    if store.dirty {
-                                        store.save();
-                                    }
-                                    standalone_serving = true;
+                    if (0x0031..=0x0039).contains(&g0) && n > 0 && (ctrl || alt) && !meta {
+                        let slot = (g0 - 0x0031) as usize;
+                        let vis = st.layout.visible_indices(st.scroll);
+                        if let Some(&card_idx) = vis.get(slot) {
+                            activate_card(
+                                card_idx,
+                                shift,
+                                &conn,
+                                &mut clip,
+                                &mut store,
+                                &tray,
+                                &mut surface,
+                                &mut thumbs,
+                                &mut icons,
+                                &mut cursors,
+                                &mut grabs,
+                                &mut st,
+                            );
+                            if standalone {
+                                if store.dirty {
+                                    store.save();
                                 }
+                                standalone_serving = true;
                             }
-                            continue;
                         }
+                        continue;
                     }
 
                     if phys_keys.is_keycode(kc, XK_UP) && n > 0 {
@@ -2398,21 +3120,70 @@ fn run_runtime(
                         st.kb_focus = true;
                         st.scroll = st.layout.ensure_visible_scroll(st.selected, st.scroll);
                         need_repaint = true;
-                    } else if phys_keys.is_keycode(kc, XK_HOME) && n > 0 {
-                        st.selected = 0;
-                        st.kb_focus = true;
-                        st.scroll = st.layout.ensure_visible_scroll(0, st.scroll);
-                        need_repaint = true;
-                    } else if phys_keys.is_keycode(kc, XK_END) && n > 0 {
-                        st.selected = n - 1;
-                        st.kb_focus = true;
-                        st.scroll = st.layout.ensure_visible_scroll(st.selected, st.scroll);
-                        need_repaint = true;
-                    } else if phys_keys.is_keycode(kc, XK_DELETE) && n > 0 {
-                        let item_idx = st.layout.cards[st.selected].item_idx;
-                        store.delete_index(item_idx);
-                        need_rebuild = true;
-                        need_repaint = true;
+                    } else if phys_keys.is_keycode(kc, XK_LEFT) {
+                        if !st.filter.is_empty() {
+                            st.filter_edit.move_left(&st.filter, shift);
+                            need_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_RIGHT) {
+                        if !st.filter.is_empty() {
+                            st.filter_edit.move_right(&st.filter, shift);
+                            need_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_HOME) {
+                        if !st.filter.is_empty() || shift {
+                            st.filter_edit.move_home(&st.filter, shift);
+                            need_repaint = true;
+                        } else if n > 0 {
+                            st.selected = 0;
+                            st.kb_focus = true;
+                            st.scroll = st.layout.ensure_visible_scroll(0, st.scroll);
+                            need_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_END) {
+                        if !st.filter.is_empty() || shift {
+                            st.filter_edit.move_end(&st.filter, shift);
+                            need_repaint = true;
+                        } else if n > 0 {
+                            st.selected = n - 1;
+                            st.kb_focus = true;
+                            st.scroll = st.layout.ensure_visible_scroll(st.selected, st.scroll);
+                            need_repaint = true;
+                        }
+                    } else if phys_keys.is_keycode(kc, XK_DELETE) {
+                        if !st.filter.is_empty()
+                            && (st.filter_edit.sel_range(&st.filter).is_some()
+                                || st.filter_edit.cursor < st.filter.chars().count())
+                        {
+                            if st.filter_edit.delete_forward(&mut st.filter) {
+                                st.selected = 0;
+                                st.scroll = 0;
+                                st.kb_focus = true;
+                                need_rebuild = true;
+                                keep_top_on_rebuild = true;
+                                need_repaint = true;
+                            }
+                        } else if n > 0 {
+                            let item_idx = st.layout.cards[st.selected].item_idx;
+                            if delete_item_maybe_confirm(
+                                item_idx,
+                                &mut store,
+                                &conn,
+                                screen_num,
+                                pop_win,
+                                pop_gc,
+                                depth,
+                                scale,
+                                &mut text_engine,
+                                &mut surface,
+                                &mut theme_cache,
+                                &mut grabs,
+                            ) {
+                                sync_dbus_snap(&store, &tray, String::new());
+                                need_rebuild = true;
+                            }
+                            need_repaint = true;
+                        }
                     } else if (phys_keys.is_keycode(kc, XK_MENU)
                         || (phys_keys.is_keycode(kc, XK_F10) && shift))
                         && n > 0
@@ -2463,19 +3234,36 @@ fn run_runtime(
                         grabs = Some(FlyoutGrabs::acquire(&conn, pop_win));
                         match action.as_deref() {
                             Some("delete") => {
-                                store.delete_index(item_idx);
-                                need_rebuild = true;
+                                if delete_item_maybe_confirm(
+                                    item_idx,
+                                    &mut store,
+                                    &conn,
+                                    screen_num,
+                                    pop_win,
+                                    pop_gc,
+                                    depth,
+                                    scale,
+                                    &mut text_engine,
+                                    &mut surface,
+                                    &mut theme_cache,
+                                    &mut grabs,
+                                ) {
+                                    sync_dbus_snap(&store, &tray, String::new());
+                                    need_rebuild = true;
+                                }
                                 need_repaint = true;
                             }
                             Some("pin") => {
                                 let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                 st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                 let _ = store.pin_index(item_idx, !cur);
+                                sync_dbus_snap(&store, &tray, String::new());
                                 need_rebuild = true;
                                 need_repaint = true;
                             }
                             Some("clear") => {
-                                store.clear_unpinned();
+                                clear_history(&mut store, &settings);
+                                sync_dbus_snap(&store, &tray, String::new());
                                 st.selected = 0;
                                 st.scroll = 0;
                                 need_rebuild = true;
@@ -2488,6 +3276,7 @@ fn run_runtime(
                                     &conn,
                                     &mut clip,
                                     &mut store,
+                                    &tray,
                                     &mut surface,
                                     &mut thumbs,
                                     &mut icons,
@@ -2506,6 +3295,7 @@ fn run_runtime(
                                 if let Some(p) = store.find_screenshot_file(item_idx) {
                                     clip.own_text(&conn, p.clone());
                                     store.add_text(&p);
+                                    sync_dbus_snap(&store, &tray, p);
                                     if standalone {
                                         standalone_serving = true;
                                     }
@@ -2518,8 +3308,7 @@ fn run_runtime(
                             }
                         }
                     } else if phys_keys.is_keycode(kc, XK_BACKSPACE) {
-                        if !st.filter.is_empty() {
-                            st.filter.pop();
+                        if st.filter_edit.backspace(&mut st.filter) {
                             st.selected = 0;
                             st.scroll = 0;
                             st.kb_focus = true;
@@ -2529,8 +3318,8 @@ fn run_runtime(
                         }
                     } else if !ctrl && !alt && !meta {
                         if let Some(ch) = decode_keysym_char(&conn, kc, e.state, level3_mask) {
-                            if !ch.is_control() {
-                                st.filter.push(ch);
+                            let mut buf = [0u8; 4];
+                            if st.filter_edit.insert_str(&mut st.filter, ch.encode_utf8(&mut buf)) {
                                 st.selected = 0;
                                 st.scroll = 0;
                                 st.kb_focus = true;
@@ -2721,43 +3510,41 @@ fn run_runtime(
                             .iter()
                             .map(|c| json!([c.y - st.scroll, c.h]))
                             .collect();
-                        let previews: Vec<Value> = store
-                            .ordered_indices("")
-                            .into_iter()
-                            .filter_map(|i| store.items.get(i))
-                            .map(|i| {
-                                let p: String = i.preview.chars().take(60).collect();
-                                json!([i.kind.as_str(), i.pinned, p])
-                            })
-                            .collect();
-                        Some(
-                            json!({
-                                "items": store.items.len(),
-                                "pinned": store.items.iter().filter(|i| i.pinned).count(),
-                                "visible": st.shown,
-                                "grabbed": grabs.as_ref().is_some_and(FlyoutGrabs::has_kbd),
-                                "open_ms": [(st.open_ms * 100.0).round() / 100.0],
-                                "pid": std::process::id(),
-                                "rss_kb": rss_kb(),
-                                "shm_bytes": surface.width() * surface.height() * 4,
-                                "captures": st.captures,
-                                "pastes": st.pastes,
-                                "restores": st.restores,
-                                "block_primary_paste": block_primary_paste,
-                                "filter": st.filter,
-                                "selected": st.selected,
-                                "geometry": [st.win_x, st.win_y, st.win_w, st.win_h],
-                                "cards": cards,
-                                "scroll": st.scroll,
-                                "max_scroll": st.layout.max_scroll(),
-                                "previews": previews,
-                                "ui_style": theme_cache.ui_style().as_str(),
-                            })
-                            .to_string(),
-                        )
+                        let mut stats = json!({
+                            "items": store.items.len(),
+                            "pinned": store.items.iter().filter(|i| i.pinned).count(),
+                            "visible": st.shown,
+                            "grabbed": grabs.as_ref().is_some_and(FlyoutGrabs::has_kbd),
+                            "open_ms": [(st.open_ms * 100.0).round() / 100.0],
+                            "pid": std::process::id(),
+                            "rss_kb": rss_kb(),
+                            "shm_bytes": surface.width() * surface.height() * 4,
+                            "captures": st.captures,
+                            "pastes": st.pastes,
+                            "restores": st.restores,
+                            "block_primary_paste": block_primary_paste,
+                            "raw_buttons": xi2_raw_buttons_selected,
+                            "game_mode": game_active,
+                            "scale": scale_cell.get(),
+                            "rescales": st.rescales,
+                            "filter": st.filter,
+                            "selected": st.selected,
+                            "geometry": [st.win_x, st.win_y, st.win_w, st.win_h],
+                            "cards": cards,
+                            "scroll": st.scroll,
+                            "max_scroll": st.layout.max_scroll(),
+                            "ui_style": theme_cache.ui_style().as_str(),
+                        });
+                        if let Some(previews) = stats_previews(&store, test_mode) {
+                            if let Some(obj) = stats.as_object_mut() {
+                                obj.insert("previews".into(), Value::Array(previews));
+                            }
+                        }
+                        Some(stats.to_string())
                     }
                     "CLEAR" => {
-                        store.clear_unpinned();
+                        clear_history(&mut store, &settings);
+                        sync_dbus_snap(&store, &tray, String::new());
                         st.selected = 0;
                         st.scroll = 0;
                         if st.shown {
@@ -2768,6 +3555,9 @@ fn run_runtime(
                     }
                     "RESTORE" => {
                         let n = store.restore_cleared();
+                        if n > 0 {
+                            sync_dbus_snap(&store, &tray, String::new());
+                        }
                         if st.shown {
                             need_rebuild = true;
                             need_repaint = true;
@@ -2789,6 +3579,7 @@ fn run_runtime(
                             });
                         match res {
                             Ok(()) => {
+                                sync_dbus_snap(&store, &tray, String::new());
                                 if st.shown {
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -2812,7 +3603,9 @@ fn run_runtime(
                     }
                     "ADD" if test_mode => {
                         let txt = parts.next().unwrap_or("");
-                        store.add_text(txt);
+                        if store.add_text(txt) {
+                            sync_dbus_snap(&store, &tray, String::new());
+                        }
                         if st.shown {
                             need_rebuild = true;
                             need_repaint = true;
@@ -2823,6 +3616,7 @@ fn run_runtime(
                         let p = parts.next().unwrap_or("");
                         match fs::read(p) {
                             Ok(bytes) if store.add_image_png(&bytes) => {
+                                sync_dbus_snap(&store, &tray, String::new());
                                 if st.shown {
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -2867,6 +3661,7 @@ fn run_runtime(
 
         if let Some(ref tr) = tray {
             for act in tr.drain_actions() {
+                let scale = scale_cell.get();
                 match act {
                     TrayAction::Toggle(x, y) => {
                         if x > 0 || y > 0 {
@@ -2874,9 +3669,9 @@ fn run_runtime(
                             let lx = (x as f32 / s).round() as i32;
                             let ly = (y as f32 / s).round() as i32;
                             let _ = fs::create_dir_all(&data_root);
-                            let _ = fs::write(
-                                data_root.join("tray.json"),
-                                json!({"x": lx, "y": ly}).to_string(),
+                            let _ = store::write_private_bytes(
+                                &data_root.join("tray.json"),
+                                json!({"x": lx, "y": ly}).to_string().as_bytes(),
                             );
                         }
                         if st.shown && !st.emoji_mode {
@@ -2990,7 +3785,7 @@ fn run_runtime(
                         );
                     }
                     TrayAction::DbusClear => {
-                        store.clear_unpinned();
+                        clear_history(&mut store, &settings);
                         sync_dbus_snap(&store, &tray, String::new());
                         st.selected = 0;
                         st.scroll = 0;
@@ -3039,28 +3834,106 @@ fn run_runtime(
                 .and_then(Value::as_u64)
                 .unwrap_or(256) as usize)
                 .saturating_mul(1024 * 1024);
+            let persist = persistence_on(&settings);
+            store.set_persist_unpinned(persist);
+            if !persist {
+                store.delete_unpinned_outright();
+            }
             store.trim();
             store.save();
+            sync_dbus_snap(&store, &tray, String::new());
             if st.shown {
                 need_rebuild = true;
                 need_repaint = true;
             }
         }
 
-        if let Some(ref mut w) = watcher {
-            if !w.drain_changes().is_empty() {
-                settings = keys.effective(&config::read(&cfg_path));
-                block_primary_paste =
-                    !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
-                if theme_cache.refresh() {
-                    let want_mode = smoothing_to_text_mode(theme_cache.snapshot().font_smoothing);
-                    if let Some(ref mut eng) = text_engine {
-                        eng.set_mode(want_mode);
+        if ifd_ready {
+            if let Some(ref mut w) = watcher {
+                let changes = w.drain_changes();
+                if changes.iter().any(|c| gm_files.contains(c)) {
+                    game_active = game_mode_active(&gm_dir);
+                    let want = raw_buttons_wanted(xi2_available, block_primary_paste, game_active);
+                    if !standalone && want != xi2_raw_buttons_selected {
+                        set_xi2_raw_buttons(&conn, want);
+                        xi2_raw_buttons_selected = want;
+                        let _ = conn.flush();
                     }
                 }
-                if st.shown {
-                    need_rebuild = true;
-                    need_repaint = true;
+                if changes.iter().any(|c| !gm_files.contains(c)) {
+                    settings = keys.effective(&config::read(&cfg_path));
+                    let persist = persistence_on(&settings);
+                    store.set_persist_unpinned(persist);
+                    if !persist {
+                        store.delete_unpinned_outright();
+                        sync_dbus_snap(&store, &tray, String::new());
+                    }
+                    let next_block =
+                        !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
+                    if next_block != block_primary_paste {
+                        block_primary_paste = next_block;
+                        let want =
+                            raw_buttons_wanted(xi2_available, block_primary_paste, game_active);
+                        if !standalone && want != xi2_raw_buttons_selected {
+                            set_xi2_raw_buttons(&conn, want);
+                            xi2_raw_buttons_selected = want;
+                            let _ = conn.flush();
+                        }
+                    }
+                    let next_locale = i18n::reload_active_locale();
+                    let locale_changed = next_locale != locale_sig;
+                    if locale_changed {
+                        locale_sig = next_locale;
+                        window_geom::set_window_title(&conn, pop_win, i18n::tr("Clipboard"));
+                        if let Some(ref tr) = tray {
+                            tr.refresh_locale();
+                        }
+                        let _ = conn.flush();
+                    }
+                    if theme_cache.refresh() {
+                        let want_mode =
+                            smoothing_to_text_mode(theme_cache.snapshot().font_smoothing);
+                        if let Some(ref mut eng) = text_engine {
+                            eng.set_mode(want_mode);
+                        }
+                    }
+                    if let Some(ref tr) = tray {
+                        tr.refresh_theme_icon();
+                    }
+                    if st.shown || locale_changed {
+                        need_rebuild = true;
+                        need_repaint = st.shown;
+                    }
+                }
+            }
+        }
+
+        if done_ready || pending_takeover.is_some() {
+            done_ready = false;
+            // Asked before the results are taken: a capture that ends in between leaves its
+            // result for the next round instead of being overtaken by the takeover.
+            let busy = work.as_ref().is_some_and(worker::Worker::capturing);
+            let done = work.as_ref().map(worker::Worker::take_done).unwrap_or_default();
+            let any = !done.is_empty();
+            for d in done {
+                let worker::Done::Captured(item) = d;
+                if item.is_some_and(|p| store.commit(p)) {
+                    st.captures += 1;
+                    sync_dbus_snap(&store, &tray, String::new());
+                    if st.shown && !st.emoji_mode {
+                        need_rebuild = true;
+                        need_repaint = true;
+                    }
+                }
+            }
+            if any {
+                shm_surface::trim_heap();
+            }
+            if !busy {
+                if let Some((emptied, time)) = pending_takeover.take() {
+                    if capture::take_over(&conn, &mut clip, &store, emptied, time) {
+                        st.restores += 1;
+                    }
                 }
             }
         }
@@ -3084,11 +3957,13 @@ fn run_runtime(
         clip.expire(&conn);
         let _ = conn.flush();
         if clip.stash_pending(&conn) {
+            lw_ready = false;
+            ifd_ready = false;
             continue;
         }
 
         // ZERO idle wakeups (unless a large paste is being served): wait indefinitely on X11 + Unix socket listener + active clients + inotify + tray wake pipe!
-        let mut pfds = Vec::with_capacity(9);
+        pfds.clear();
         pfds.push(libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
@@ -3110,13 +3985,17 @@ fn run_runtime(
                 });
             }
         }
-        if ifd >= 0 {
+        let ifd_idx = if ifd >= 0 {
+            let idx = pfds.len();
             pfds.push(libc::pollfd {
                 fd: ifd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-        }
+            Some(idx)
+        } else {
+            None
+        };
         if tfd >= 0 {
             pfds.push(libc::pollfd {
                 fd: tfd,
@@ -3124,17 +4003,79 @@ fn run_runtime(
                 revents: 0,
             });
         }
-        unsafe {
+        let lw_idx = if lw_rd >= 0 {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: lw_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let done_idx = work.as_ref().map(|w| {
+            pfds.push(libc::pollfd {
+                fd: w.done_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.len() - 1
+        });
+        let mut poll_ms = clip.poll_timeout_ms();
+        if st.shown && grabs.as_ref().is_some_and(|g| !g.has_ptr()) {
+            poll_ms = if poll_ms < 0 { 50 } else { poll_ms.min(50) };
+        }
+        if st.shown && !standalone {
+            let lock_ms = lock_check_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(10, 500) as i32;
+            poll_ms = if poll_ms < 0 {
+                lock_ms
+            } else {
+                poll_ms.min(lock_ms)
+            };
+        }
+        let rc = unsafe {
             libc::poll(
                 pfds.as_mut_ptr(),
                 pfds.len() as libc::nfds_t,
-                clip.poll_timeout_ms(),
-            );
+                poll_ms,
+            )
+        };
+        if rc > 0 {
+            ifd_ready = ifd_idx.is_some_and(|i| pfds[i].revents != 0);
+            lw_ready = lw_idx.is_some_and(|i| pfds[i].revents != 0);
+            done_ready = done_idx.is_some_and(|i| pfds[i].revents != 0);
+        } else {
+            ifd_ready = false;
+            lw_ready = false;
         }
     }
 
+    drop(lock_watch);
+    if lw_rd >= 0 {
+        unsafe {
+            libc::close(lw_rd);
+        }
+    }
+    if lw_wr >= 0 {
+        unsafe {
+            libc::close(lw_wr);
+        }
+    }
+    // Writes go back to this thread; what the worker finished still joins the history.
+    store.set_index_sink(None);
+    if let Some(w) = work.take() {
+        for worker::Done::Captured(item) in w.finish() {
+            if let Some(p) = item {
+                store.commit(p);
+            }
+        }
+    }
     if !standalone && settings.get("persistence").and_then(Value::as_bool) == Some(false) {
-        store.clear_unpinned();
+        store.delete_unpinned_outright();
     }
     if store.dirty {
         store.save();
@@ -3230,7 +4171,8 @@ fn spawn_detached_daemon() -> bool {
 }
 
 fn cmd_restart(sock: &Path) -> i32 {
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE"))
+    if (nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty())
         && env::var("NFUA_CLIPBOARD_SERVER")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -3271,10 +4213,12 @@ fn cmd_restart(sock: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let action = parse_cli_action(&args);
     let keys = key_table();
@@ -3404,6 +4348,14 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = i18n::set_active_locale(code);
+    g
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3475,6 +4427,170 @@ mod tests {
         assert!(primary_paste_enabled_from(&sess, &gtk3));
         fs::write(&sess, r#"{"xsettings_extra":{"Gtk/EnablePrimaryPaste":0}}"#).unwrap();
         assert!(!primary_paste_enabled_from(&sess, &gtk3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_i18n_uk_clipboard_and_emoji_labels() {
+        let _lg = crate::test_locale_guard("uk");
+        assert_eq!(i18n::tr("Clipboard"), "Буфер обміну");
+        assert_eq!(i18n::tr("Clipboard history"), "Журнал буфера обміну");
+        assert_eq!(FilterTab::All.label(), "Усі");
+        assert_eq!(FilterTab::Pinned.label(), "Закріплені");
+        assert_eq!(FilterTab::Images.label(), "Зображення");
+        assert_eq!(FilterTab::Files.label(), "Файли");
+        assert_eq!(i18n::tr("Type to filter clipboard…"), "Введіть текст для фільтрування буфера обміну…");
+
+        let dir = env::temp_dir().join(format!("nfua-clip-i18n-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
+        let mut te = TextEngine::new(None);
+        st.add_text("alpha");
+        let lay = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, true);
+        assert_eq!(lay.header_label, "Очистити все");
+        assert!(!lay.header_is_restore);
+
+        st.clear_unpinned();
+        let lay_rest = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, true);
+        assert_eq!(lay_rest.header_label, "Відновити");
+        assert!(lay_rest.header_is_restore);
+
+        let est = EmojiPickerState::open(dir.clone());
+        let cats = est.cat_headers();
+        assert_eq!(cats[0].0.as_ref(), "Нещодавні");
+        assert_eq!(cats[1].0.as_ref(), "Смайлики");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
+    fn test_default_excluded_apps_and_stats_previews_gating() {
+        let keys = key_table();
+        let eff = keys.effective(&Map::new());
+        let excluded: Vec<String> = eff
+            .get("excluded_apps")
+            .and_then(Value::as_array)
+            .expect("excluded_apps array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        for expected in DEFAULT_EXCLUDED_APPS {
+            assert!(
+                excluded.iter().any(|x| x == expected),
+                "missing default excluded app: {expected}"
+            );
+        }
+
+        let dir = env::temp_dir().join(format!("nfua-clip-stats-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
+        st.add_text("top-secret-password");
+        assert!(stats_previews(&st, false).is_none());
+        let test_prevs = stats_previews(&st, true).expect("previews present in test_mode");
+        assert_eq!(test_prevs.len(), 1);
+        assert_eq!(test_prevs[0][2], json!("top-secret-password"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clipboard_and_emoji_filter_full_editing_mouse_and_ukrainian() {
+        use nfua_common_rs::text::FontRole;
+        let mut eng = TextEngine::new(None).expect("UI font");
+        let mut filter = String::from("привіт clipboard_42");
+        let mut ed = FilterEditState::default();
+        ed.cursor = filter.chars().count();
+        let t0 = Instant::now();
+
+        // Shift+Left / Home / End selection & replacement
+        ed.move_home(&filter, false);
+        assert_eq!(ed.cursor, 0);
+        ed.move_right(&filter, true);
+        ed.move_right(&filter, true);
+        assert_eq!(ed.selected_text(&filter).as_deref(), Some("пр"));
+        assert!(ed.insert_str(&mut filter, "Пр"));
+        assert_eq!(filter, "Привіт clipboard_42");
+        assert_eq!(ed.cursor, 2);
+
+        // Mouse click-to-place caret, drag highlight, double-click word, triple-click all
+        let x7 = eng.measure_width(
+            &filter[..FilterEditState::byte_idx(&filter, 7)],
+            12.5,
+            2.0,
+            FontRole::UiRegular,
+        );
+        let x16 = eng.measure_width(
+            &filter[..FilterEditState::byte_idx(&filter, 16)],
+            12.5,
+            2.0,
+            FontRole::UiRegular,
+        );
+        ed.mouse_press_x(&filter, x7, 600, &mut eng, 12.5, 2.0, false, t0);
+        assert_eq!(ed.cursor, 7);
+        assert!(ed.dragging);
+        assert!(ed.mouse_drag_x(&filter, x16, 600, &mut eng, 12.5, 2.0));
+        assert_eq!(ed.selected_text(&filter).as_deref(), Some("clipboard"));
+        ed.mouse_release();
+
+        // Shift+click extends to end of string
+        let x_end = eng.measure_width(&filter, 12.5, 2.0, FontRole::UiRegular);
+        ed.mouse_press_x(
+            &filter,
+            x_end,
+            600,
+            &mut eng,
+            12.5,
+            2.0,
+            true,
+            t0 + Duration::from_millis(600),
+        );
+        assert_eq!(ed.selected_text(&filter).as_deref(), Some("clipboard_42"));
+        ed.mouse_release();
+
+        // Double-click selects Ukrainian word "Привіт"
+        let t1 = t0 + Duration::from_millis(1200);
+        let x2 = eng.measure_width(
+            &filter[..FilterEditState::byte_idx(&filter, 2)],
+            12.5,
+            2.0,
+            FontRole::UiRegular,
+        );
+        ed.mouse_press_x(&filter, x2, 600, &mut eng, 12.5, 2.0, false, t1);
+        ed.mouse_press_x(
+            &filter,
+            x2,
+            600,
+            &mut eng,
+            12.5,
+            2.0,
+            false,
+            t1 + Duration::from_millis(100),
+        );
+        assert_eq!(ed.selected_text(&filter).as_deref(), Some("Привіт"));
+
+        // Triple-click selects all, Backspace clears all
+        ed.mouse_press_x(
+            &filter,
+            x2,
+            600,
+            &mut eng,
+            12.5,
+            2.0,
+            false,
+            t1 + Duration::from_millis(200),
+        );
+        assert_eq!(ed.selected_text(&filter).as_deref(), Some("Привіт clipboard_42"));
+        assert!(ed.backspace(&mut filter));
+        assert!(filter.is_empty());
+
+        // Emoji search box hit test
+        let dir = env::temp_dir().join(format!("nfua-clip-emoji-hit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let est = EmojiPickerState::open(dir.clone());
+        let sr = est.search_rect();
+        assert_eq!(
+            est.hit_test((sr.x + 20) * 2, (sr.y + 10) * 2, 2.0),
+            Some(EmojiHit::SearchBox)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

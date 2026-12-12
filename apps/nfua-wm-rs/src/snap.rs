@@ -3,7 +3,8 @@
 //! Everything but [`Preview`] is pure. A snapped window keeps its floating geometry in
 //! `Client::float`; only [`crate::client::Client::snap`] says that it currently fills a zone.
 
-use crate::geom::{Extents, Rect, SizeHints};
+use crate::geom::{Extents, Rect, ResizeEdges, SizeHints};
+use crate::organize::TilePlacement;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
@@ -33,6 +34,10 @@ pub enum Zone {
 pub enum Target {
     Maximize,
     Zone(Zone),
+    /// Arbitrary multi-layout slot or Shift-drag power zone (including multi-zone spans).
+    Tile(TilePlacement),
+    /// Vertical stretch across the workarea height on top/bottom edge resize.
+    VerticalStretch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +193,17 @@ pub fn zone_at(x: i32, y: i32, monitor: Rect, scale: f32) -> Option<Target> {
     }
 }
 
+/// Vertical stretch for a top-only or bottom-only resize pushed to the workarea border.
+pub fn stretch_at(edges: ResizeEdges, y: i32, workarea: Rect, scale: f32) -> Option<Target> {
+    if edges.left || edges.right || edges.top == edges.bottom {
+        return None;
+    }
+    let edge = ((EDGE_LPX * scale).round() as i32).max(1);
+    let hit_top = edges.top && y < workarea.y + edge;
+    let hit_bottom = edges.bottom && y >= workarea.bottom() - edge;
+    (hit_top || hit_bottom).then_some(Target::VerticalStretch)
+}
+
 /// Frame origin that puts a window of outer width `w` under the pointer, centred on it.
 pub fn unsnap_origin(pointer_x: i32, top: i32, w: i32) -> (i32, i32) {
     (pointer_x - w / 2, top)
@@ -210,19 +226,18 @@ impl Magnet {
     pub fn pull(&mut self, raw: Rect, workareas: &[Rect], reach: i32) -> i32 {
         let away = |x: i32| (raw.x - x).abs();
         // Own side to own side only, on monitors the window is level with.
-        let mut flush: Vec<i32> = workareas
-            .iter()
-            .filter(|wa| raw.y < wa.bottom() && raw.bottom() > wa.y)
-            .flat_map(|wa| [wa.x, wa.right() - raw.w])
-            .collect();
-        if reach <= 0 {
-            flush.clear();
-        }
-        if let Some(x) = flush.iter().copied().filter(|&x| away(x) <= reach).min_by_key(|&x| away(x)) {
+        // Walked twice instead of collected: nothing is allocated on a motion tick.
+        let flush = || {
+            workareas
+                .iter()
+                .filter(move |wa| reach > 0 && raw.y < wa.bottom() && raw.bottom() > wa.y)
+                .flat_map(|wa| [wa.x, wa.right() - raw.w])
+        };
+        if let Some(x) = flush().filter(|&x| away(x) <= reach).min_by_key(|&x| away(x)) {
             self.held = Some(x);
             return x;
         }
-        self.held = self.held.filter(|&x| flush.contains(&x) && away(x) < 2 * reach);
+        self.held = self.held.filter(|&x| flush().any(|f| f == x) && away(x) < 2 * reach);
         self.held.map_or(raw.x, |x| x + (raw.x - x).signum() * 2 * (away(x) - reach))
     }
 }
@@ -482,5 +497,37 @@ mod tests {
         }
         assert_eq!(Zone::from_code(0), None);
         assert_eq!(Zone::from_code(7), None);
+    }
+
+    #[test]
+    fn stretch_at_triggers_only_for_pure_vertical_edges_at_workarea_borders() {
+        let wa = Rect::new(0, 0, 3840, 2064);
+        let top = ResizeEdges::new(false, false, true, false);
+        let bottom = ResizeEdges::new(false, false, false, true);
+        // 200% scale -> 8 px reach at top (0..8) and bottom (2056..).
+        assert_eq!(stretch_at(top, 0, wa, 2.0), Some(Target::VerticalStretch));
+        assert_eq!(stretch_at(top, 7, wa, 2.0), Some(Target::VerticalStretch));
+        assert_eq!(stretch_at(top, 8, wa, 2.0), None);
+        assert_eq!(stretch_at(top, 2064, wa, 2.0), None, "top edge at bottom never stretches");
+        assert_eq!(stretch_at(bottom, 2056, wa, 2.0), Some(Target::VerticalStretch));
+        assert_eq!(stretch_at(bottom, 2159, wa, 2.0), Some(Target::VerticalStretch), "over bottom taskbar");
+        assert_eq!(stretch_at(bottom, 2055, wa, 2.0), None);
+        assert_eq!(stretch_at(bottom, 0, wa, 2.0), None, "bottom edge at top never stretches");
+        // Corners and horizontal edges never trigger vertical stretch.
+        for e in [
+            ResizeEdges::new(true, false, true, false),
+            ResizeEdges::new(false, true, true, false),
+            ResizeEdges::new(true, false, false, true),
+            ResizeEdges::new(false, true, false, true),
+            ResizeEdges::new(true, false, false, false),
+            ResizeEdges::new(false, true, false, false),
+        ] {
+            assert_eq!(stretch_at(e, 0, wa, 2.0), None, "{e:?} at top");
+            assert_eq!(stretch_at(e, 2064, wa, 2.0), None, "{e:?} at bottom");
+        }
+        // Top panel workarea offset is respected too.
+        let top_panel = Rect::new(0, 80, 3840, 2080);
+        assert_eq!(stretch_at(top, 87, top_panel, 2.0), Some(Target::VerticalStretch));
+        assert_eq!(stretch_at(top, 88, top_panel, 2.0), None);
     }
 }

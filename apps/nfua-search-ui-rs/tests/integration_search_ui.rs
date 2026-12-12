@@ -718,3 +718,187 @@ fn test_search_ui_live_keymap_reload_and_click_on_release() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn read_x11_clipboard(disp: &str) -> Option<String> {
+    use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, EventMask, WindowClass};
+    let (conn, screen_num) = RustConnection::connect(Some(disp)).ok()?;
+    let root = conn.setup().roots[screen_num].root;
+    let win = conn.generate_id().ok()?;
+    conn.create_window(
+        x11rb::COPY_FROM_PARENT as u8,
+        win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    let clip_atom = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+    let utf8_atom = conn.intern_atom(false, b"UTF8_STRING").ok()?.reply().ok()?.atom;
+    let prop_atom = conn.intern_atom(false, b"NFUA_TEST_CLIP").ok()?.reply().ok()?.atom;
+    conn.convert_selection(win, clip_atom, utf8_atom, prop_atom, x11rb::CURRENT_TIME)
+        .ok()?;
+    conn.flush().ok()?;
+
+    let dl = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < dl {
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            if let x11rb::protocol::Event::SelectionNotify(sn) = ev {
+                if sn.property == x11rb::NONE {
+                    return None;
+                }
+                let rep = conn
+                    .get_property(true, win, sn.property, AtomEnum::ANY, 0, 4096)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                return Some(String::from_utf8_lossy(&rep.value).into_owned());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn decode_png_rgb_counts(path: &Path, target: (u8, u8, u8)) -> usize {
+    let f = fs::File::open(path).unwrap();
+    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    let raw = &buf[..info.buffer_size()];
+    let step = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        other => panic!("unexpected PNG color type: {other:?}"),
+    };
+    raw.chunks_exact(step)
+        .filter(|px| (px[0], px[1], px[2]) == target)
+        .count()
+}
+
+#[test]
+fn test_search_ui_power_palette_xtest_color_unit_clipboard_warm_cream_and_commands() {
+    let (_d, disp, _xvfb) = spawn_xvfb_in_slice();
+    let tmp = std::env::temp_dir().join(format!("nfua-rust-lab-sui-pp-{}", std::process::id()));
+    let rt = tmp.join("rt");
+    let cfg = tmp.join("cfg");
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(cfg.join("nfua/shell")).unwrap();
+
+    // Activate Warm Cream preset (`modern_colors`, light mode, Modern style)
+    let warm = nfua_common_rs::themes_gallery::find_theme("warm-cream").unwrap();
+    nfua_common_rs::themes_gallery::apply_theme_to_config_dir(warm, &cfg.join("nfua")).unwrap();
+    fs::write(cfg.join("nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+
+    let fsock = rt.join("flyout-pp.sock");
+    let shot_color = tmp.join("shot-color.png");
+    let bin = env!("CARGO_BIN_EXE_nfua-search-ui-rs");
+    let mut daemon = ProcGuard(Some(
+        Command::new(bin)
+            .arg("--daemon")
+            .env("DISPLAY", &disp)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("NFUA_SEARCH_FLYOUT_SOCKET", &fsock)
+            .env("NFUA_SEARCH_SOCKET", rt.join("offline-searchd.sock"))
+            .env("NFUA_SEARCH_UI_TEST", "1")
+            .env("NFUA_SEARCH_DRYRUN", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn search-ui daemon"),
+    ));
+    wait_pong(&fsock);
+
+    let (conn, _) = RustConnection::connect(Some(&disp)).unwrap();
+
+    // 1. Live #HEX Color Swatch + Warm Cream modern_colors surfaces + SHOT PNG verification
+    assert!(matches!(
+        ipc::ask(&fsock, "QUERY #0078D7", Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    std::thread::sleep(Duration::from_millis(80));
+    let st = ask_stats(&fsock);
+    assert_eq!(st["visible"], true);
+    assert_eq!(st["selected_name"], "#0078D7");
+    assert_eq!(st["theme"], "light");
+    assert_eq!(st["ui_style"], "modern");
+    assert_eq!(st["actions"], json!(["copy", "copy_alt", "copy_third"]));
+
+    assert!(matches!(
+        ipc::ask(&fsock, &format!("SHOT {}", shot_color.display()), Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    // Verify BOTH Warm Cream canvas (#faf5eb) AND #0078D7 visual swatch square pixels in PNG!
+    assert!(
+        decode_png_rgb_counts(&shot_color, (0xfa, 0xf5, 0xeb)) > 50_000,
+        "Warm Cream canvas #faf5eb missing from live SHOT"
+    );
+    assert!(
+        decode_png_rgb_counts(&shot_color, (0x00, 0x78, 0xd7)) > 15_000,
+        "#0078D7 swatch preview pixels missing from live SHOT"
+    );
+
+    // Press Return -> copies #0078D7 straight to X11 CLIPBOARD and hides!
+    send_key(&conn, 0xff0d);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(ask_stats(&fsock)["visible"], false);
+    assert_eq!(read_x11_clipboard(&disp).as_deref(), Some("#0078D7"));
+
+    // 2. Data transfer converter (`1000 mbps to mb/s`) -> Enter copies "125 MB/s" to X11 CLIPBOARD!
+    assert!(matches!(
+        ipc::ask(&fsock, "QUERY 1000 mbps to mb/s", Duration::from_secs(2)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    std::thread::sleep(Duration::from_millis(80));
+    let st_u = ask_stats(&fsock);
+    assert_eq!(st_u["selected_name"], "= 125 MB/s");
+    assert_eq!(st_u["actions"], json!(["copy", "copy_alt"]));
+    send_key(&conn, 0xff0d);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(ask_stats(&fsock)["visible"], false);
+    assert_eq!(read_x11_clipboard(&disp).as_deref(), Some("125 MB/s"));
+
+    // 3. 1-keypress OS commands (`theme sakura`, `lang uk`, `wallpaper borealis`) execute safely in dry-run
+    for (query, exp_name, exp_cmd) in [
+        ("theme sakura", "Sakura Pastel", vec!["power-cmd", "theme", "sakura-pastel"]),
+        ("lang uk", "Ukrainian · Українська [uk]", vec!["power-cmd", "lang", "uk"]),
+        ("wallpaper borealis", "Aurora Borealis (Live)", vec!["power-cmd", "wallpaper", "borealis"]),
+    ] {
+        assert!(matches!(
+            ipc::ask(&fsock, &format!("QUERY {query}"), Duration::from_secs(2)),
+            AskResult::Reply(ref r) if r == "OK"
+        ));
+        std::thread::sleep(Duration::from_millis(80));
+        let st_c = ask_stats(&fsock);
+        assert_eq!(st_c["selected_name"], exp_name, "{query}: {st_c}");
+        assert_eq!(st_c["actions"], json!(["apply", "open_settings"]));
+        send_key(&conn, 0xff0d);
+        std::thread::sleep(Duration::from_millis(60));
+        let after = ask_stats(&fsock);
+        assert_eq!(after["visible"], false);
+        assert!(
+            after["launched"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == &json!(exp_cmd)),
+            "expected {exp_cmd:?} in launched: {after}"
+        );
+    }
+
+    let _ = ipc::ask(&fsock, "QUIT", Duration::from_secs(2));
+    if let Some(mut c) = daemon.0.take() {
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

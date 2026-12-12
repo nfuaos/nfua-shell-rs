@@ -659,6 +659,64 @@ fn check_command(command: &str, required: bool) -> VResult<String> {
     Ok(cmd.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedCommandPreview {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub step_kind: &'static str,
+    pub command: String,
+}
+
+pub fn sanitize_command_display(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control()
+                || ('\u{200B}'..='\u{200F}').contains(&c)
+                || ('\u{202A}'..='\u{202E}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c)
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Collect every `Run` and `FocusOrLaunch` command across a list of rules for explicit pre-use review.
+pub fn collect_imported_commands(rules: &[Rule]) -> Vec<ImportedCommandPreview> {
+    let mut out = Vec::new();
+    for r in rules {
+        if let Rule::Macro(m) = r {
+            for step in &m.steps {
+                match step {
+                    MacroStep::Run { command, .. } if !command.trim().is_empty() => {
+                        out.push(ImportedCommandPreview {
+                            rule_id: m.id.clone(),
+                            rule_name: sanitize_command_display(&m.name),
+                            step_kind: "RUN",
+                            command: sanitize_command_display(command),
+                        });
+                    }
+                    MacroStep::FocusOrLaunch { command, .. } if !command.trim().is_empty() => {
+                        out.push(ImportedCommandPreview {
+                            rule_id: m.id.clone(),
+                            rule_name: sanitize_command_display(&m.name),
+                            step_kind: "FOCUS_OR_LAUNCH",
+                            command: sanitize_command_display(command),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 fn clean_patterns_str(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();

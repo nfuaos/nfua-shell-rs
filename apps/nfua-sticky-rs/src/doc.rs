@@ -4,7 +4,7 @@
 
 use nfua_common_rs::text::{FontRole, TextEngine};
 
-use crate::store::escape_html;
+use crate::store::{escape_html, truncate_chars, truncate_utf8_bytes, MAX_NOTE_CHARS, MAX_PASTE_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CharFmt {
@@ -66,6 +66,24 @@ pub struct VisualLine {
 }
 
 const MAX_UNDO: usize = 200;
+pub const MAX_UNDO_CHARS: usize = 4_000_000;
+
+impl DocSnapshot {
+    fn char_len(&self) -> usize {
+        self.paras
+            .iter()
+            .map(|p| p.chars.len() + 1)
+            .sum()
+    }
+}
+
+fn trim_history_stack(stack: &mut Vec<DocSnapshot>) {
+    let mut total: usize = stack.iter().map(DocSnapshot::char_len).sum();
+    while stack.len() > MAX_UNDO || (total > MAX_UNDO_CHARS && stack.len() > 1) {
+        let removed = stack.remove(0);
+        total = total.saturating_sub(removed.char_len());
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NoteDoc {
@@ -93,13 +111,24 @@ impl NoteDoc {
 
     pub fn from_plain(text: &str) -> Self {
         let mut doc = Self::new();
-        if !text.is_empty() {
-            doc.paras = text
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .split('\n')
-                .map(|line| Paragraph::from_plain(line, CharFmt::default()))
-                .collect();
+        let capped = truncate_chars(text, MAX_NOTE_CHARS);
+        if !capped.is_empty() {
+            let norm = capped.replace("\r\n", "\n").replace('\r', "\n");
+            let mut rem = MAX_NOTE_CHARS;
+            let mut paras = Vec::new();
+            for line in norm.split('\n') {
+                if !paras.is_empty() {
+                    if rem == 0 {
+                        break;
+                    }
+                    rem -= 1; // newline separator
+                }
+                let take: String = line.chars().take(rem).collect();
+                let took = take.chars().count();
+                rem -= took;
+                paras.push(Paragraph::from_plain(&take, CharFmt::default()));
+            }
+            doc.paras = paras;
             if doc.paras.is_empty() {
                 doc.paras.push(Paragraph::empty());
             }
@@ -153,10 +182,8 @@ impl NoteDoc {
             self.redo_stack.clear();
             return;
         }
-        if self.undo_stack.len() >= MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
         self.undo_stack.push(self.snapshot());
+        trim_history_stack(&mut self.undo_stack);
         self.redo_stack.clear();
         self.last_edit_was_typing = is_typing;
     }
@@ -164,6 +191,7 @@ impl NoteDoc {
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.snapshot());
+            trim_history_stack(&mut self.redo_stack);
             self.paras = prev.paras;
             self.caret = prev.caret;
             self.anchor = prev.anchor;
@@ -178,6 +206,7 @@ impl NoteDoc {
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.snapshot());
+            trim_history_stack(&mut self.undo_stack);
             self.paras = next.paras;
             self.caret = next.caret;
             self.anchor = next.anchor;
@@ -322,13 +351,13 @@ impl NoteDoc {
         let (pa, ca) = self.flat_to_pos(a);
         let (pb, cb) = self.flat_to_pos(b);
         let mut out = String::new();
-        for pi in pa..=pb {
-            if pi > pa {
+        for (offset, para) in self.paras[pa..=pb].iter().enumerate() {
+            if offset > 0 {
                 out.push('\n');
             }
-            let s = if pi == pa { ca } else { 0 };
-            let e = if pi == pb { cb } else { self.paras[pi].chars.len() };
-            for sc in &self.paras[pi].chars[s..e] {
+            let s = if offset == 0 { ca } else { 0 };
+            let e = if pa + offset == pb { cb } else { para.chars.len() };
+            for sc in &para.chars[s..e] {
                 out.push(sc.ch);
             }
         }
@@ -445,7 +474,19 @@ impl NoteDoc {
         }
     }
 
+    fn remaining_budget_after_selection(&self) -> usize {
+        let sel_len = self
+            .selection_range()
+            .map(|(a, b)| b.saturating_sub(a))
+            .unwrap_or(0);
+        let after_del = self.total_len().saturating_sub(sel_len);
+        MAX_NOTE_CHARS.saturating_sub(after_del)
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        if self.remaining_budget_after_selection() == 0 {
+            return;
+        }
         let break_word = ch.is_whitespace();
         self.push_undo(!break_word);
         if let Some((a, b)) = self.selection_range() {
@@ -464,6 +505,18 @@ impl NoteDoc {
     }
 
     pub fn insert_newline(&mut self) {
+        if self.remaining_budget_after_selection() == 0 {
+            if let Some((a, b)) = self.selection_range() {
+                if a == b {
+                    return;
+                }
+            } else {
+                let (pi, _) = self.flat_to_pos(self.caret);
+                if !(self.paras[pi].bullet && self.paras[pi].chars.is_empty()) {
+                    return;
+                }
+            }
+        }
         self.push_undo(false);
         if let Some((a, b)) = self.selection_range() {
             self.delete_range_raw(a, b);
@@ -540,11 +593,20 @@ impl NoteDoc {
         if text.is_empty() {
             return;
         }
+        let rem = self.remaining_budget_after_selection();
+        if rem == 0 {
+            return;
+        }
+        let bounded = truncate_utf8_bytes(text, MAX_PASTE_BYTES);
+        let norm_raw = bounded.replace("\r\n", "\n").replace('\r', "\n");
+        let norm = truncate_chars(&norm_raw, rem);
+        if norm.is_empty() {
+            return;
+        }
         self.push_undo(false);
         if let Some((a, b)) = self.selection_range() {
             self.delete_range_raw(a, b);
         }
-        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<&str> = norm.split('\n').collect();
         let (pi, col) = self.flat_to_pos(self.caret);
         let fmt = self.typing_fmt;
@@ -585,7 +647,35 @@ impl NoteDoc {
 
     /// Insert sanitized HTML (keeping only bold/italic/underline/strike/bullets).
     pub fn insert_sanitized_html(&mut self, html: &str) {
-        let parsed = parse_sanitized_html(html);
+        let rem = self.remaining_budget_after_selection();
+        if rem == 0 {
+            return;
+        }
+        let bounded = truncate_utf8_bytes(html, MAX_PASTE_BYTES);
+        let mut parsed = parse_sanitized_html(&bounded);
+        if parsed.is_empty() {
+            return;
+        }
+        // Trim parsed paragraphs cleanly to remaining MAX_NOTE_CHARS budget
+        let mut left = rem;
+        let mut trimmed_paras = Vec::new();
+        for (idx, mut p) in parsed.drain(..).enumerate() {
+            if idx > 0 {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+            }
+            if p.chars.len() > left {
+                p.chars.truncate(left);
+            }
+            left -= p.chars.len();
+            trimmed_paras.push(p);
+            if left == 0 {
+                break;
+            }
+        }
+        let parsed = trimmed_paras;
         if parsed.is_empty() {
             return;
         }
@@ -625,8 +715,8 @@ impl NoteDoc {
             let (pa, _) = self.flat_to_pos(a);
             let (pb, _) = self.flat_to_pos(b);
             let all_bullet = (pa..=pb).all(|pi| self.paras[pi].bullet);
-            for pi in pa..=pb {
-                self.paras[pi].bullet = !all_bullet;
+            for para in &mut self.paras[pa..=pb] {
+                para.bullet = !all_bullet;
             }
             return true;
         }
@@ -650,10 +740,10 @@ impl NoteDoc {
             self.push_undo(false);
             let (pa, ca) = self.flat_to_pos(a);
             let (pb, cb) = self.flat_to_pos(b);
-            for pi in pa..=pb {
-                let s = if pi == pa { ca } else { 0 };
-                let e = if pi == pb { cb } else { self.paras[pi].chars.len() };
-                for sc in &mut self.paras[pi].chars[s..e] {
+            for (offset, para) in self.paras[pa..=pb].iter_mut().enumerate() {
+                let s = if offset == 0 { ca } else { 0 };
+                let e = if pa + offset == pb { cb } else { para.chars.len() };
+                for sc in &mut para.chars[s..e] {
                     match key {
                         "bold" => sc.fmt.bold = new_val,
                         "italic" => sc.fmt.italic = new_val,
@@ -858,12 +948,13 @@ impl NoteDoc {
 
 fn parse_sanitized_html(html: &str) -> Vec<Paragraph> {
     // Strip <head>...</head> and <style>...</style> completely
-    let clean = strip_tag_blocks(&strip_tag_blocks(html, "head"), "style");
+    let clean = strip_tag_blocks(&strip_tag_blocks(&truncate_utf8_bytes(html, MAX_PASTE_BYTES * 2), "head"), "style");
     let mut paras: Vec<Paragraph> = Vec::new();
     let mut cur = Paragraph::empty();
     let mut has_started_para = false;
     let mut fmt_stack: Vec<CharFmt> = vec![CharFmt::default()];
     let mut in_li = false;
+    let mut total_chars = 0usize;
 
     let bytes = clean.as_bytes();
     let mut i = 0usize;
@@ -889,6 +980,10 @@ fn parse_sanitized_html(html: &str) -> Vec<Paragraph> {
 
             match name.as_str() {
                 "br" => {
+                    if total_chars >= MAX_NOTE_CHARS {
+                        break;
+                    }
+                    total_chars += 1;
                     paras.push(cur);
                     cur = Paragraph {
                         bullet: in_li,
@@ -908,6 +1003,10 @@ fn parse_sanitized_html(html: &str) -> Vec<Paragraph> {
                         }
                     } else {
                         if has_started_para && (!cur.chars.is_empty() || cur.bullet) {
+                            if total_chars >= MAX_NOTE_CHARS {
+                                break;
+                            }
+                            total_chars += 1;
                             paras.push(cur);
                             cur = Paragraph::empty();
                         }
@@ -951,8 +1050,15 @@ fn parse_sanitized_html(html: &str) -> Vec<Paragraph> {
                 if ch == '\u{fffc}' {
                     continue; // Qt object replacement char (images stripped)
                 }
+                if total_chars >= MAX_NOTE_CHARS {
+                    break;
+                }
+                total_chars += 1;
                 has_started_para = true;
                 cur.chars.push(StyledChar { ch, fmt: cur_fmt });
+            }
+            if total_chars >= MAX_NOTE_CHARS {
+                break;
             }
         }
     }

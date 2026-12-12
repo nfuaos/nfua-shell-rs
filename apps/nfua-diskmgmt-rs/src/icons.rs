@@ -235,7 +235,7 @@ fn fill_polygon(surf: &mut ShmSurface, pts: &[(f32, f32)], ox: i32, oy: i32, sc:
             }
         }
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let x0 = pair[0].round() as i32;
             let x1 = pair[1].round() as i32;
             if x1 > x0 {
@@ -246,6 +246,7 @@ fn fill_polygon(surf: &mut ShmSurface, pts: &[(f32, f32)], ox: i32, oy: i32, sc:
 }
 
 /// Draw crisp vector micro-glyphs for the modern contextual toolbar pills.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_tool_glyph(
     surf: &mut ShmSurface,
     ox: i32,
@@ -471,6 +472,7 @@ pub fn draw_warning_triangle(surf: &mut ShmSurface, ox: i32, oy: i32, size: i32)
 }
 
 /// Draw a flat 3D pie chart for Volume Properties.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_usage_pie(
     surf: &mut ShmSurface,
     ox: i32,

@@ -411,6 +411,10 @@ pub struct TickCosts {
     pub files_ms: f64,
 }
 
+type FileFdKey = (u32, u64, i32, String);
+type FilePosEntry = (FileFdKey, (u64, u32));
+type FileHistMap = HashMap<FileFdKey, VecDeque<(f64, f64)>>;
+
 pub struct Sampler {
     pub root: PathBuf,
     pub sys: PathBuf,
@@ -460,8 +464,8 @@ pub struct Sampler {
     tables_at: f64,
     tables: Vec<SocketRow>,
     sock_hist: HashMap<u64, VecDeque<(f64, f64, f64)>>,
-    file_pos: HashMap<(u32, u64, i32, String), (u64, u32)>,
-    file_hist: HashMap<(u32, u64, i32, String), VecDeque<(f64, f64)>>,
+    file_pos: HashMap<FileFdKey, (u64, u32)>,
+    file_hist: FileHistMap,
     fd_cursor: HashMap<(u32, u64), usize>,
     desktop: Option<HashMap<String, String>>,
     user_cache: HashMap<u32, String>,
@@ -972,10 +976,7 @@ impl Sampler {
             seen.insert(pid);
 
             let mut need_first_look = false;
-            let is_new = match self.procs.get(&pid) {
-                Some(p) if p.start == s.start => false,
-                _ => true,
-            };
+            let is_new = !matches!(self.procs.get(&pid), Some(p) if p.start == s.start);
 
             let mut pr = if is_new {
                 need_first_look = true;
@@ -1254,8 +1255,7 @@ impl Sampler {
             .map(|p| (p.pid, p.start, p.image.clone(), p.io_moved))
             .collect();
 
-        let mut by_proc: HashMap<(u32, u64), Vec<((u32, u64, i32, String), (u64, u32))>> =
-            HashMap::new();
+        let mut by_proc: HashMap<(u32, u64), Vec<FilePosEntry>> = HashMap::new();
         for (k, v) in &self.file_pos {
             by_proc.entry((k.0, k.1)).or_default().push((k.clone(), *v));
         }
@@ -1287,7 +1287,7 @@ impl Sampler {
                 .collect();
             let n_total = names.len();
 
-            let (batch, carry): (Vec<String>, Vec<((u32, u64, i32, String), (u64, u32))>) =
+            let (batch, carry): (Vec<String>, Vec<FilePosEntry>) =
                 if n_total <= FD_BATCH {
                     self.fd_cursor.remove(&proc_key);
                     (names, Vec::new())
@@ -1414,11 +1414,11 @@ impl Sampler {
 
     #[allow(clippy::too_many_arguments)]
     fn push_file_row(
-        file_hist: &mut HashMap<(u32, u64, i32, String), VecDeque<(f64, f64)>>,
+        file_hist: &mut FileHistMap,
         acts: &mut Vec<FileActRow>,
         pid: u32,
         image: &str,
-        key: &(u32, u64, i32, String),
+        key: &FileFdKey,
         pos: u64,
         acc: u32,
         now: f64,

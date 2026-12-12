@@ -267,6 +267,7 @@ fn build_app_icon_exact(size: u32) -> IconPixmap {
     const DISC_HOLE_LINE: Rgb = (0x7d, 0x89, 0x96);
 
     let mut img = RgbaBuf::new(size);
+    #[allow(clippy::type_complexity)]
     let (win, title, lines, bx, side, label, ink, disc, band, hub, hole, open): (
         (i32, i32, i32, i32),
         i32,
@@ -568,7 +569,7 @@ pub fn render_chrome_glyph(name: &str, size: u32, rgb: Rgb) -> IconPixmap {
   <polygon points="1.2,2.8 8.8,2.8 5,7.5" fill="{col}"/>
 </svg>"##
         ),
-        _ => format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>"##),
+        _ => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>"##.to_string(),
     };
     render_svg(&svg, size)
 }
@@ -674,7 +675,7 @@ impl ProgramIcons {
 /// True when an icon has at least one visible pixel. Some themes resolve a name to a file that
 /// decodes fully transparent (e.g. `mini.xterm`): such a row used to show no icon at all.
 pub fn has_visible_pixels(p: &IconPixmap) -> bool {
-    p.w > 0 && p.h > 0 && p.rgba.chunks_exact(4).any(|px| px[3] > 8)
+    p.w > 0 && p.h > 0 && p.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 8)
 }
 
 #[cfg(test)]

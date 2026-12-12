@@ -146,7 +146,7 @@ impl XConn {
     }
 
     pub fn sync(&self) {
-        let _ = self.conn.get_input_focus().and_then(|c| Ok(c.reply()));
+        let _ = self.conn.get_input_focus().map(|c| c.reply());
     }
 
     pub fn flush(&self) {

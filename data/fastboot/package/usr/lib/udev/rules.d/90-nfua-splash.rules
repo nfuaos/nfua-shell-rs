@@ -1,0 +1,2 @@
+# NFUA OS: repaint the boot logo whenever a GPU driver brings up a new framebuffer.
+SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nfua-splash@%k.service"

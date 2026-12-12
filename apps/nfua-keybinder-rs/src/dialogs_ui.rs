@@ -4,6 +4,7 @@
 //! - `show_plan_dialog`: Restore default / Restore all dry-run preview + Apply/Close.
 //! - `show_keep_dialog`: 15 s keep-or-revert safety countdown (auto-reverts on timeout).
 //! - `show_overlay_dialog`: Key overlay settings (Toggle/Hold, Idle seconds spinbox, Bind/Show/Save).
+//!
 //! 1:1 behavioral parity with `nfua_keybinder/editor.py`.
 
 use crate::combo::{self, Mods};
@@ -12,6 +13,7 @@ use crate::look::Palette;
 use crate::overlay::OverlaySettings;
 use crate::readers::CollectResult;
 use crate::{catalog, gate, overlay, plan, xkb};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
@@ -135,10 +137,9 @@ fn draw_button(
     label: &str,
     scale: f32,
     pal: Palette,
-    primary: bool,
-    hovered: bool,
-    enabled: bool,
+    state: (bool, bool, bool),
 ) {
+    let (primary, hovered, enabled) = state;
     let rad = 4.0 * scale;
     let (bg, border, fg, bw) = if !enabled {
         (pal.key_top, pal.key_edge, pal.text_dim, scale)
@@ -182,9 +183,9 @@ fn draw_input(
     value: &str,
     placeholder: &str,
     focused: bool,
-    scale: f32,
-    pal: Palette,
+    look: (f32, Palette),
 ) {
+    let (scale, pal) = look;
     let rad = 4.0 * scale;
     draw::fill_rrect(surf, r, rad, pal.key_bottom, 255);
     draw::stroke_rrect(
@@ -340,9 +341,9 @@ fn draw_radio(
     label: &str,
     checked: bool,
     enabled: bool,
-    scale: f32,
-    pal: Palette,
+    look: (f32, Palette),
 ) {
+    let (scale, pal) = look;
     let rad = 7.0 * scale;
     let cx = r.x + rad + 1.0 * scale;
     let cy = r.y + r.h * 0.5;
@@ -613,7 +614,7 @@ pub fn show_edit_dialog(
         .filter(|p| !p.hidden)
         .map(|p| (p.name.clone(), p.exec.clone()))
         .collect();
-    all_programs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    all_programs.sort_by_key(|a| a.0.to_lowercase());
     let mut prog_idx = 0usize;
 
     let shell_items: Vec<(String, String)> = catalog::actions_list()
@@ -734,7 +735,12 @@ pub fn show_edit_dialog(
         close_btn: RectF,
     }
 
-    let build_layout = |w: u32, h: u32, show_adv: bool, show_details: bool, kind_idx: usize| -> Layout {
+    let build_layout = |text: &mut TextEngine,
+                        w: u32,
+                        h: u32,
+                        show_adv: bool,
+                        show_details: bool,
+                        kind_idx: usize| -> Layout {
         let pad = 16.0 * scale;
         let full_w = w as f32 - 2.0 * pad;
         let mut y = pad + 26.0 * scale;
@@ -799,8 +805,14 @@ pub fn show_edit_dialog(
         let dd_h = ((h as f32 - combo_box.bottom() - pad).min(210.0 * scale)).max(80.0 * scale);
         let dropdown_box = RectF::new(combo_box.x, combo_box.bottom() + 2.0 * scale, combo_box.w, dd_h);
 
-        let close_w = 84.0 * scale;
-        let apply_w = 88.0 * scale;
+        let close_lbl = i18n::t(MsgKey::Close);
+        let apply_lbl = i18n::t(MsgKey::Apply);
+        let close_w = (text.measure_width(close_lbl, 13.0, scale, FontRole::UiRegular) as f32
+            + 26.0 * scale)
+            .max(84.0 * scale);
+        let apply_w = (text.measure_width(apply_lbl, 13.0, scale, FontRole::UiBold) as f32
+            + 26.0 * scale)
+            .max(88.0 * scale);
         let close_btn = RectF::new(w as f32 - pad - close_w, btn_y, close_w, btn_h);
         let apply_btn = RectF::new(close_btn.x - 8.0 * scale - apply_w, btn_y, apply_w, btn_h);
 
@@ -884,7 +896,7 @@ pub fn show_edit_dialog(
             pad as i32,
             pad as i32 + h_asc,
             (w as f32 - pad) as i32,
-            "Edit shortcut",
+            i18n::tr("Edit shortcut"),
             16.0,
             scale,
             FontRole::UiBold,
@@ -911,12 +923,17 @@ pub fn show_edit_dialog(
             if !held_hint.is_empty() {
                 held_hint.to_string()
             } else {
-                "Press keys to record… (Esc to cancel)".to_string()
+                i18n::tr("Press keys to record… (Esc to cancel)").to_string()
             }
         } else if !keysym.trim().is_empty() {
-            format!("Shortcut: {}  (click to change)", combo::text(mods, Some(keysym.trim()), None))
+            format!(
+                "{}: {}  ({})",
+                i18n::tr("Shortcut"),
+                combo::text(mods, Some(keysym.trim()), None),
+                i18n::tr("click to change")
+            )
         } else {
-            "Press keys to record…".to_string()
+            i18n::tr("Press keys to record…").to_string()
         };
         let cap_tw = text.measure_width(&cap_text, 14.0, scale, FontRole::UiBold);
         let (c_asc, c_desc, _) = text.line_metrics(14.0, scale, FontRole::UiBold);
@@ -934,9 +951,9 @@ pub fn show_edit_dialog(
 
         // Advanced toggle link
         let adv_lbl = if show_adv {
-            "Advanced: manual modifiers & keysym ▾"
+            i18n::tr("Advanced: manual modifiers & keysym ▾")
         } else {
-            "Advanced: manual modifiers & keysym ▸"
+            i18n::tr("Advanced: manual modifiers & keysym ▸")
         };
         let (l_asc, l_desc, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
         surf.draw_text(
@@ -953,7 +970,7 @@ pub fn show_edit_dialog(
 
         if show_adv {
             let ky = lay.mod_checks[0].y as i32 + (lay.mod_checks[0].h as i32 + l_asc - l_desc.abs()) / 2;
-            surf.draw_text(text, pad as i32, ky, (pad + 42.0 * scale) as i32, "Keys:", 13.0, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, pad as i32, ky, (pad + 42.0 * scale) as i32, i18n::tr("Keys:"), 13.0, scale, FontRole::UiRegular, pal.text);
             for (i, &m) in combo::MODS.iter().enumerate() {
                 draw_checkbox(surf, text, lay.mod_checks[i], combo::mod_text(m), mods.contains(m), scale, pal);
             }
@@ -975,32 +992,35 @@ pub fn show_edit_dialog(
                 keysym,
                 "key name (s, F5, Delete, XF86AudioMute ...)",
                 focus == EditFocus::KeyInput,
-                scale,
-                pal,
+                (scale, pal),
             );
         }
 
         // Action radio row
         let ay = lay.radios[0].y as i32 + (lay.radios[0].h as i32 + l_asc - l_desc.abs()) / 2;
-        surf.draw_text(text, pad as i32, ay, (pad + 54.0 * scale) as i32, "Action:", 13.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad as i32, ay, (pad + 54.0 * scale) as i32, i18n::tr("Action:"), 13.0, scale, FontRole::UiRegular, pal.text);
         for (i, &(k, lbl)) in EDIT_KINDS.iter().enumerate() {
             let en = !(k == "key" && !mods.is_empty());
-            draw_radio(surf, text, lay.radios[i], lbl, kind_idx == i, en, scale, pal);
+            draw_radio(surf, text, lay.radios[i], i18n::tr(lbl), kind_idx == i, en, (scale, pal));
         }
 
         // Action stack
         let dd_items = current_dd_items(kind_idx, app_search);
         match kind_idx {
             0 => {
+                let app_ph = if i18n::active_locale() == "en" {
+                    "Search installed apps…".to_string()
+                } else {
+                    format!("{}…", i18n::t(MsgKey::Search))
+                };
                 draw_input(
                     surf,
                     text,
                     lay.app_search,
                     app_search,
-                    "Search installed apps…",
+                    &app_ph,
                     focus == EditFocus::AppSearch,
-                    scale,
-                    pal,
+                    (scale, pal),
                 );
                 let cur_lbl = dd_items.get(prog_idx).map(|x| x.0.as_str()).unwrap_or("(pick an app or type a command)");
                 draw_combo_box(surf, text, lay.combo_box, cur_lbl, dropdown_open, scale, pal);
@@ -1011,8 +1031,7 @@ pub fn show_edit_dialog(
                     command_str,
                     "or type command line",
                     focus == EditFocus::CommandInput,
-                    scale,
-                    pal,
+                    (scale, pal),
                 );
             }
             1 => {
@@ -1145,23 +1164,19 @@ pub fn show_edit_dialog(
             surf,
             text,
             lay.apply_btn,
-            "Apply",
+            i18n::t(MsgKey::Apply),
             scale,
             pal,
-            apply_ok,
-            lay.apply_btn.contains(hover_pos.0, hover_pos.1),
-            apply_ok,
+            (apply_ok, lay.apply_btn.contains(hover_pos.0, hover_pos.1), apply_ok),
         );
         draw_button(
             surf,
             text,
             lay.close_btn,
-            "Close",
+            i18n::t(MsgKey::Close),
             scale,
             pal,
-            false,
-            lay.close_btn.contains(hover_pos.0, hover_pos.1),
-            true,
+            (false, lay.close_btn.contains(hover_pos.0, hover_pos.1), true),
         );
 
         // Open dropdown popup overlay
@@ -1206,7 +1221,7 @@ pub fn show_edit_dialog(
         }
     };
 
-    let mut lay = build_layout(w, h, show_adv, show_details, kind_idx);
+    let mut lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
     render(
         &mut surf, text, w, h, &lay, &mods, &keysym, recording, &held_hint, show_adv,
         show_details, focus, kind_idx, &app_search, &command_str, prog_idx, shell_idx,
@@ -1242,7 +1257,7 @@ pub fn show_edit_dialog(
                         w = nw;
                         h = nh;
                         surf.ensure_size(conn, w, h);
-                        lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                        lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                         dirty = true;
                     }
                 }
@@ -1343,12 +1358,12 @@ pub fn show_edit_dialog(
                     } else if lay.adv_link.contains(px, py) {
                         recording = false;
                         show_adv = !show_adv;
-                        lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                        lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                         dirty = true;
                     } else if lay.details_link.contains(px, py) {
                         recording = false;
                         show_details = !show_details;
-                        lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                        lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                         dirty = true;
                     } else if lay.close_btn.contains(px, py) {
                         break 'dlg;
@@ -1380,7 +1395,7 @@ pub fn show_edit_dialog(
                                     mods.toggle(m);
                                     if !mods.is_empty() && kind_idx == 3 {
                                         kind_idx = 1;
-                                        lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                                        lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                                     }
                                     (cur_plan, cur_err) = compute_plan(&mods, &keysym, kind_idx, &command_str, shell_idx, wm_idx, remap_idx);
                                     dirty = true;
@@ -1394,7 +1409,7 @@ pub fn show_edit_dialog(
                                 }
                                 recording = false;
                                 kind_idx = i;
-                                lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                                lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                                 (cur_plan, cur_err) = compute_plan(&mods, &keysym, kind_idx, &command_str, shell_idx, wm_idx, remap_idx);
                                 dirty = true;
                             }
@@ -1418,7 +1433,7 @@ pub fn show_edit_dialog(
                             held_hint.clear();
                             if !mods.is_empty() && kind_idx == 3 {
                                 kind_idx = 1;
-                                lay = build_layout(w, h, show_adv, show_details, kind_idx);
+                                lay = build_layout(text, w, h, show_adv, show_details, kind_idx);
                             }
                             (cur_plan, cur_err) = compute_plan(&mods, &keysym, kind_idx, &command_str, shell_idx, wm_idx, remap_idx);
                             dirty = true;
@@ -1571,13 +1586,19 @@ pub fn show_plan_dialog(
             py += line_h;
         }
 
-        let close_w = 84.0 * scale;
-        let apply_w = 88.0 * scale;
+        let close_lbl = i18n::t(MsgKey::Close);
+        let apply_lbl = i18n::t(MsgKey::Apply);
+        let close_w = (text.measure_width(close_lbl, 13.0, scale, FontRole::UiRegular) as f32
+            + 26.0 * scale)
+            .max(84.0 * scale);
+        let apply_w = (text.measure_width(apply_lbl, 13.0, scale, FontRole::UiBold) as f32
+            + 26.0 * scale)
+            .max(88.0 * scale);
         let by = h as f32 - pad - btn_h;
         let close_r = RectF::new(w as f32 - pad - close_w, by, close_w, btn_h);
         let apply_r = RectF::new(close_r.x - 8.0 * scale - apply_w, by, apply_w, btn_h);
-        draw_button(surf, text, apply_r, "Apply", scale, pal, apply_ok, apply_r.contains(hover.0, hover.1), apply_ok);
-        draw_button(surf, text, close_r, "Close", scale, pal, false, close_r.contains(hover.0, hover.1), true);
+        draw_button(surf, text, apply_r, apply_lbl, scale, pal, (apply_ok, apply_r.contains(hover.0, hover.1), apply_ok));
+        draw_button(surf, text, close_r, close_lbl, scale, pal, (false, close_r.contains(hover.0, hover.1), true));
         (apply_r, close_r)
     };
 
@@ -1706,20 +1727,22 @@ pub fn show_keep_dialog(
         surf.clear(pal.bg);
         let pad = 16.0 * scale;
         let (h_asc, _, _) = text.line_metrics(16.0, scale, FontRole::UiBold);
-        surf.draw_text(text, pad as i32, pad as i32 + h_asc, cw as i32 - pad as i32, "Keep these key changes?", 16.0, scale, FontRole::UiBold, pal.select);
+        surf.draw_text(text, pad as i32, pad as i32 + h_asc, cw as i32 - pad as i32, i18n::tr("Keep these key changes?"), 16.0, scale, FontRole::UiBold, pal.select);
         let el = text.elide_right(what, cw as i32 - (2.0 * pad) as i32, 13.0, scale, FontRole::UiRegular);
         surf.draw_text(text, pad as i32, (pad + 48.0 * scale) as i32, cw as i32 - pad as i32, &el, 13.0, scale, FontRole::UiRegular, pal.text);
-        let msg = format!("The change is undone by itself in {left} s unless you keep it.");
+        let msg = i18n::tr("The change is undone by itself in {s} s unless you keep it.").replace("{s}", &left.to_string());
         surf.draw_text(text, pad as i32, (pad + 80.0 * scale) as i32, cw as i32 - pad as i32, &msg, 13.0, scale, FontRole::UiBold, pal.conflict);
 
         let btn_h = 30.0 * scale;
         let by = ch as f32 - pad - btn_h;
-        let undo_w = 104.0 * scale;
-        let keep_w = 122.0 * scale;
+        let keep_lbl = i18n::tr("Keep changes");
+        let undo_lbl = i18n::tr("Undo now");
+        let undo_w = (text.measure_width(undo_lbl, 13.0, scale, FontRole::UiBold) as f32 + 24.0 * scale).max(104.0 * scale);
+        let keep_w = (text.measure_width(keep_lbl, 13.0, scale, FontRole::UiRegular) as f32 + 24.0 * scale).max(122.0 * scale);
         let undo_r = RectF::new(cw as f32 - pad - undo_w, by, undo_w, btn_h);
         let keep_r = RectF::new(undo_r.x - 8.0 * scale - keep_w, by, keep_w, btn_h);
-        draw_button(surf, text, keep_r, "Keep changes", scale, pal, false, keep_r.contains(hover.0, hover.1), true);
-        draw_button(surf, text, undo_r, "Undo now", scale, pal, true, undo_r.contains(hover.0, hover.1), true);
+        draw_button(surf, text, keep_r, keep_lbl, scale, pal, (false, keep_r.contains(hover.0, hover.1), true));
+        draw_button(surf, text, undo_r, undo_lbl, scale, pal, (true, undo_r.contains(hover.0, hover.1), true));
         (keep_r, undo_r)
     };
 
@@ -1859,19 +1882,19 @@ pub fn show_overlay_dialog(
         surf.clear(pal.bg);
         let pad = 16.0 * scale;
         let (h_asc, _, _) = text.line_metrics(16.0, scale, FontRole::UiBold);
-        surf.draw_text(text, pad as i32, pad as i32 + h_asc, cw as i32 - pad as i32, "Key overlay (cheat sheet)", 16.0, scale, FontRole::UiBold, pal.select);
-        surf.draw_text(text, pad as i32, (pad + 44.0 * scale) as i32, cw as i32 - pad as i32, "A see-through keyboard over the desktop with the bindings of the modifiers you hold.", 12.5, scale, FontRole::UiRegular, pal.text);
-        surf.draw_text(text, pad as i32, (pad + 64.0 * scale) as i32, cw as i32 - pad as i32, "It never takes the keyboard or the mouse and never shows over a full-screen game.", 12.5, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad as i32, pad as i32 + h_asc, cw as i32 - pad as i32, i18n::tr("Key overlay (cheat sheet)"), 16.0, scale, FontRole::UiBold, pal.select);
+        surf.draw_text(text, pad as i32, (pad + 44.0 * scale) as i32, cw as i32 - pad as i32, i18n::tr("A see-through keyboard over the desktop with the bindings of the modifiers you hold."), 12.5, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad as i32, (pad + 64.0 * scale) as i32, cw as i32 - pad as i32, i18n::tr("It never takes the keyboard or the mouse and never shows over a full-screen game."), 12.5, scale, FontRole::UiRegular, pal.text);
         surf.draw_text(text, pad as i32, (pad + 94.0 * scale) as i32, cw as i32 - pad as i32, &bound_line, 13.0, scale, FontRole::UiBold, pal.text);
 
         let ry = pad + 114.0 * scale;
         let toggle_rb = RectF::new(pad, ry, 310.0 * scale, 26.0 * scale);
         let hold_rb = RectF::new(pad + 318.0 * scale, ry, 280.0 * scale, 26.0 * scale);
-        draw_radio(surf, text, toggle_rb, "Toggle: the key shows it, again hides it", cfg.mode == "toggle", true, scale, pal);
-        draw_radio(surf, text, hold_rb, "Hold: shown while keys are held", cfg.mode == "hold", true, scale, pal);
+        draw_radio(surf, text, toggle_rb, i18n::tr("Toggle: the key shows it, again hides it"), cfg.mode == "toggle", true, (scale, pal));
+        draw_radio(surf, text, hold_rb, i18n::tr("Hold: shown while keys are held"), cfg.mode == "hold", true, (scale, pal));
 
         let sy = ry + 38.0 * scale;
-        surf.draw_text(text, pad as i32, (sy + 19.0 * scale) as i32, cw as i32 - pad as i32, "Hide after (toggle mode, no key held):", 13.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, pad as i32, (sy + 19.0 * scale) as i32, cw as i32 - pad as i32, i18n::tr("Hide after (toggle mode, no key held):"), 13.0, scale, FontRole::UiRegular, pal.text);
         let spin_box = RectF::new(pad + 265.0 * scale, sy, 110.0 * scale, 28.0 * scale);
         draw::fill_rrect(surf, spin_box, 4.0 * scale, pal.key_bottom, 255);
         draw::stroke_rrect(surf, spin_box, 4.0 * scale, scale, pal.key_edge, 255);
@@ -1885,10 +1908,14 @@ pub fn show_overlay_dialog(
         surf.draw_text(text, (spin_dn.x + 7.0 * scale) as i32, (spin_dn.y + 11.0 * scale) as i32, spin_dn.right() as i32, "▼", 9.0, scale, FontRole::UiRegular, pal.text);
 
         let ay = sy + 44.0 * scale;
-        let bind_b = RectF::new(pad, ay, 118.0 * scale, 30.0 * scale);
-        let show_b = RectF::new(bind_b.right() + 10.0 * scale, ay, 118.0 * scale, 30.0 * scale);
-        draw_button(surf, text, bind_b, "Bind a key…", scale, pal, false, bind_b.contains(hover.0, hover.1), writes_ok);
-        draw_button(surf, text, show_b, "Show it now", scale, pal, false, show_b.contains(hover.0, hover.1), true);
+        let bind_lbl = i18n::tr("Bind a key…");
+        let show_lbl = i18n::tr("Show it now");
+        let bind_w = (text.measure_width(bind_lbl, 13.0, scale, FontRole::UiRegular) as f32 + 24.0 * scale).max(118.0 * scale);
+        let show_w = (text.measure_width(show_lbl, 13.0, scale, FontRole::UiRegular) as f32 + 24.0 * scale).max(118.0 * scale);
+        let bind_b = RectF::new(pad, ay, bind_w, 30.0 * scale);
+        let show_b = RectF::new(bind_b.right() + 10.0 * scale, ay, show_w, 30.0 * scale);
+        draw_button(surf, text, bind_b, bind_lbl, scale, pal, (false, bind_b.contains(hover.0, hover.1), writes_ok));
+        draw_button(surf, text, show_b, show_lbl, scale, pal, (false, show_b.contains(hover.0, hover.1), true));
 
         if !msg.is_empty() {
             surf.draw_text(text, pad as i32, (ay + 50.0 * scale) as i32, cw as i32 - pad as i32, msg, 12.5, scale, FontRole::UiRegular, pal.select);
@@ -1899,10 +1926,18 @@ pub fn show_overlay_dialog(
 
         let btn_h = 30.0 * scale;
         let by = ch as f32 - pad - btn_h;
-        let close_b = RectF::new(cw as f32 - pad - 84.0 * scale, by, 84.0 * scale, btn_h);
-        let save_b = RectF::new(close_b.x - 8.0 * scale - 84.0 * scale, by, 84.0 * scale, btn_h);
-        draw_button(surf, text, save_b, "Save", scale, pal, writes_ok, save_b.contains(hover.0, hover.1), writes_ok);
-        draw_button(surf, text, close_b, "Close", scale, pal, false, close_b.contains(hover.0, hover.1), true);
+        let close_lbl = i18n::t(MsgKey::Close);
+        let save_lbl = i18n::t(MsgKey::Save);
+        let close_w = (text.measure_width(close_lbl, 13.0, scale, FontRole::UiRegular) as f32
+            + 26.0 * scale)
+            .max(84.0 * scale);
+        let save_w = (text.measure_width(save_lbl, 13.0, scale, FontRole::UiBold) as f32
+            + 26.0 * scale)
+            .max(84.0 * scale);
+        let close_b = RectF::new(cw as f32 - pad - close_w, by, close_w, btn_h);
+        let save_b = RectF::new(close_b.x - 8.0 * scale - save_w, by, save_w, btn_h);
+        draw_button(surf, text, save_b, save_lbl, scale, pal, (writes_ok, save_b.contains(hover.0, hover.1), writes_ok));
+        draw_button(surf, text, close_b, close_lbl, scale, pal, (false, close_b.contains(hover.0, hover.1), true));
 
         OvRects { toggle_rb, hold_rb, spin_box, spin_up, spin_dn, bind_b, show_b, save_b, close_b }
     };
@@ -1985,10 +2020,10 @@ pub fn show_overlay_dialog(
                         break 'ov;
                     }
                 }
-                Event::KeyPress(kp) if kp.event == win.window => {
-                    if pkeys.group0_keysym(kp.detail) == XK_ESCAPE {
-                        break 'ov;
-                    }
+                Event::KeyPress(kp)
+                    if kp.event == win.window && pkeys.group0_keysym(kp.detail) == XK_ESCAPE =>
+                {
+                    break 'ov;
                 }
                 _ => {}
             }

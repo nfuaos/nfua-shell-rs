@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self as shell_theme, ThemeMode};
 use serde_json::{json, Map, Value};
@@ -555,11 +556,33 @@ pub fn format_int_sep(n: u64) -> String {
 
 /// Properties "Size" value: the short size plus the exact byte count, without repeating
 /// the same number twice for files under 1 KB ("162 bytes", not "162 bytes (162 bytes)").
+#[cfg(test)]
 pub fn format_size_exact(bytes: u64) -> String {
     if bytes < 1024 {
         format_size(bytes)
     } else {
         format!("{} ({} bytes)", format_size(bytes), format_int_sep(bytes))
+    }
+}
+
+pub fn format_size_display(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} {}", i18n::tr("Bytes").to_lowercase())
+    } else {
+        format_size(bytes)
+    }
+}
+
+pub fn format_size_exact_display(bytes: u64) -> String {
+    if bytes < 1024 {
+        format_size_display(bytes)
+    } else {
+        format!(
+            "{} ({} {})",
+            format_size_display(bytes),
+            format_int_sep(bytes),
+            i18n::tr("Bytes").to_lowercase()
+        )
     }
 }
 
@@ -588,10 +611,10 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 pub fn format_local_datetime(unix_secs: i64) -> String {
-    let mut t = unix_secs as libc::time_t;
+    let t = unix_secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
-        libc::localtime_r(&mut t, &mut tm);
+        libc::localtime_r(&t, &mut tm);
     }
     format!(
         "{:02}/{:02}/{:04} {:02}:{:02}",

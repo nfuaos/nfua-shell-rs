@@ -1,11 +1,12 @@
 //! Low-level Linux/POSIX syscall wrappers (zero external crate dependencies).
 //!
 //! Covers process signals, `flock`, CPU affinity (`sched_getaffinity` /
-//! `sched_setaffinity`), `PR_SET_PDEATHSIG`, `fsync` + directory fsync,
+//! `sched_setaffinity`), thread nice values (`getpriority` / `setpriority`,
+//! `RLIMIT_NICE`), `PR_SET_PDEATHSIG`, `fsync` + directory fsync,
 //! `execvp`, `poll`, and `mktime` / `lgamma`.
 
 use std::collections::BTreeSet;
-use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -26,6 +27,9 @@ const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
 
 const PR_SET_PDEATHSIG: c_int = 1;
+const PRIO_PROCESS: c_int = 0;
+const RLIMIT_NICE: c_int = 13;
+const CAP_SYS_NICE: u32 = 23;
 const SC_CLK_TCK: c_int = 2;
 const CPU_SET_WORDS: usize = 16; // 1024 CPUs = 128 bytes
 const CPU_SET_BYTES: usize = CPU_SET_WORDS * std::mem::size_of::<u64>();
@@ -64,6 +68,11 @@ struct SigAction {
 
 extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn getpriority(which: c_int, who: c_uint) -> c_int;
+    fn setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int;
+    fn getrlimit(resource: c_int, rlim: *mut [u64; 2]) -> c_int;
+    fn geteuid() -> u32;
+    fn __errno_location() -> *mut c_int;
     fn flock(fd: c_int, op: c_int) -> c_int;
     fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut u64) -> c_int;
     fn sched_setaffinity(pid: c_int, cpusetsize: usize, mask: *const u64) -> c_int;
@@ -237,6 +246,71 @@ pub fn set_affinity(tid: u32, cpus: &BTreeSet<usize>) -> bool {
     }
     // SAFETY: `words` is valid 128-byte storage matching `CPU_SET_BYTES`.
     unsafe { sched_setaffinity(tid as c_int, CPU_SET_BYTES, words.as_ptr()) == 0 }
+}
+
+/// Nice value of one thread (`getpriority(PRIO_PROCESS, tid)`; on Linux a TID
+/// addresses a single thread). `None` when the thread is gone or not readable.
+pub fn get_nice(tid: u32) -> Option<i32> {
+    if tid == 0 || tid > i32::MAX as u32 {
+        return None;
+    }
+    // SAFETY: `__errno_location` returns this thread's errno slot; -1 is a valid
+    // nice value, so errno must be cleared first to tell it from an error.
+    unsafe {
+        *__errno_location() = 0;
+        let v = getpriority(PRIO_PROCESS, tid as c_uint);
+        if v == -1 && *__errno_location() != 0 {
+            return None;
+        }
+        Some(v)
+    }
+}
+
+/// Set the nice value of one thread. Raising nice is always allowed for an own
+/// thread; lowering it needs `CAP_SYS_NICE` or room under `RLIMIT_NICE`
+/// (`EACCES` / `EPERM` otherwise, returned as the error).
+pub fn set_nice(tid: u32, nice: i32) -> io::Result<()> {
+    if tid == 0 || tid > i32::MAX as u32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid tid"));
+    }
+    let n = nice.clamp(-20, 19);
+    // SAFETY: plain syscall wrapper, no pointers.
+    let rc = unsafe { setpriority(PRIO_PROCESS, tid as c_uint, n) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// True when the effective capability set holds `CAP_SYS_NICE` (or we run as root).
+pub fn has_cap_sys_nice() -> bool {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { geteuid() } == 0 {
+        return true;
+    }
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            let line = s.lines().find(|l| l.starts_with("CapEff:"))?;
+            u64::from_str_radix(line["CapEff:".len()..].trim(), 16).ok()
+        })
+        .is_some_and(|caps| caps & (1u64 << CAP_SYS_NICE) != 0)
+}
+
+/// The lowest nice value this process may set on its own threads
+/// (`20 - RLIMIT_NICE`, or -20 with `CAP_SYS_NICE`). 20 = it can never lower one.
+pub fn nice_floor() -> i32 {
+    if has_cap_sys_nice() {
+        return -20;
+    }
+    let mut lim = [0u64; 2];
+    // SAFETY: `lim` is a valid `struct rlimit` (two `rlim_t` = u64 on Linux).
+    if unsafe { getrlimit(RLIMIT_NICE, &mut lim) } != 0 {
+        return 20;
+    }
+    let cur = lim[0].min(40) as i32;
+    (20 - cur).clamp(-20, 20)
 }
 
 pub fn set_parent_death_sigterm() {

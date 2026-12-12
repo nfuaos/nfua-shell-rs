@@ -70,7 +70,9 @@ fn parse_regdb(data: &[u8]) -> BTreeSet<String> {
         return BTreeSet::new();
     }
     data[8..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take_while(|e| e[2] != 0 || e[3] != 0)
         .filter_map(|e| std::str::from_utf8(&e[..2]).ok())
         .filter(|c| is_code(c))
@@ -267,11 +269,16 @@ impl Service for HwSetup {
 
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
         Ok(match method {
-            "GetInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.info_json().to_string()))),
+            "GetInfo" => Prepared::new(Access::Probe(None), json!({}), move |_| Ok(Reply::Text(self.info_json().to_string()))),
             "SetRegdomain" => {
                 let (raw,): (String,) = args(body)?;
-                let code = self.check(&raw)?;
+                let code = raw.trim().to_uppercase();
+                if code != WORLD && !is_code(&code) {
+                    return Err(HelperError::invalid(format!("{:?} is not a two-letter country code", brief(&raw))));
+                }
+                // The installed wireless rules are read only after polkit said yes.
                 Prepared::new(Access::Change(ACTION), json!({"country": code}), move |_| {
+                    let code = self.check(&code)?;
                     self.apply(&code).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -327,10 +334,17 @@ mod tests {
         let r = root("hw-bad");
         let run = MockRunner::new(|_, _| ok(""));
         let b = bench(&r, run.clone());
-        for no in ["", "U", "FR", "XX", "U A", "UA\noptions x", "../x", "01"] {
+        for no in ["", "U", "U A", "UA\noptions x", "../x", "01"] {
             assert_eq!(b.error("SetRegdomain", &(no,)), "Invalid", "{no:?}");
         }
         assert!(b.auth.asked.lock().unwrap().is_empty() && run.lines().is_empty());
+        // Codes this computer's rules do not know are refused after polkit (the installed tables
+        // are never shown to a refused caller).
+        for no in ["FR", "XX"] {
+            assert_eq!(b.error("SetRegdomain", &(no,)), "Invalid", "{no:?}");
+        }
+        assert_eq!(b.auth.asked.lock().unwrap().len(), 2);
+        assert!(run.lines().is_empty());
         // No table at all: nothing is valid.
         let r = temp_root("hw-none");
         assert_eq!(bench(&r, run).error("SetRegdomain", &("DE",)), "Invalid");

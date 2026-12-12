@@ -8,12 +8,16 @@
 use crate::icons;
 use crate::power::{self, APP};
 use crate::theme::Palette;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::InstanceLock;
+use nfua_common_rs::modern_ui::mix_rgb;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_ui::math_ui::{self, SQUIRCLE_N};
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -90,6 +94,46 @@ fn cd_step(focus: &mut FocusBtn, failed: bool, input: CdInput) -> CdAction {
 /// carry local paths.
 const FAIL_TEXT: &str = "The system did not switch off. Choose Close to keep working.";
 
+fn tr_cd_text<'a>(s: &'a str) -> Cow<'a, str> {
+    let cat = i18n::tr_dyn(s);
+    if cat.as_ref() != s {
+        return cat;
+    }
+    if !crate::is_uk() {
+        return Cow::Borrowed(s);
+    }
+    match s {
+        "Shut down" => Cow::Borrowed("Вимкнення"),
+        "Could not shut down" => Cow::Borrowed("Не вдалося вимкнути"),
+        FAIL_TEXT => {
+            Cow::Borrowed("Систему не вдалося вимкнути. Натисніть «Закрити», щоб продовжити роботу.")
+        }
+        "Save your work. Choose Cancel to keep working." => {
+            Cow::Borrowed("Збережіть свою роботу. Натисніть «Скасувати», щоб продовжити роботу.")
+        }
+        "Close" => Cow::Borrowed("Закрити"),
+        "Cancel" => Cow::Borrowed("Скасувати"),
+        "Shut down now" => Cow::Borrowed("Вимкнути зараз"),
+        _ => Cow::Borrowed(s),
+    }
+}
+
+fn tr_countdown_heading(failed: bool, left: u32) -> String {
+    if failed {
+        return tr_cd_text("Could not shut down").into_owned();
+    }
+    if crate::is_uk() {
+        let unit = crate::uk_plural(left as i64, "секунду", "секунди", "секунд");
+        return format!("Вимкнення через {left} {unit}");
+    }
+    if left == 1 {
+        crate::tr_tpl("Shutting down in 1 second", "Вимкнення через 1 секунду").to_string()
+    } else {
+        crate::tr_tpl("Shutting down in {0} seconds", "Вимкнення через {0} секунд")
+            .replace("{0}", &left.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountdownOutcome {
     PowerOff,
@@ -97,14 +141,21 @@ pub enum CountdownOutcome {
     Failed(String),
 }
 
+/// Notice length: 5 s. `NFUA_POWER_COUNTDOWN` may shorten it only inside hidden test runs; a
+/// real session can lengthen it (up to 60 s) but never cut the notice below 5 s.
 fn countdown_seconds() -> u32 {
-    power::power_env("COUNTDOWN")
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|v| (v.round() as u32).max(1))
+    countdown_seconds_for(power::power_env("COUNTDOWN").as_deref(), power::in_test())
+}
+
+fn countdown_seconds_for(raw: Option<&str>, test: bool) -> u32 {
+    let floor = if test { 1 } else { 5 };
+    raw.and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| (v.round().clamp(0.0, 60.0) as u32).max(floor))
         .unwrap_or(5)
 }
 
-/// An automation session (CLAUDE* / NFUA_AUTOMATION) never switches the real PC off; only a
+/// An automation session (agent-session env / NFUA_AUTOMATION) never switches the real PC off; only a
 /// hidden test session may go on, and `safe_system_bus` then insists on a private system bus.
 fn power_off_gate(automation: bool, test: bool) -> Result<(), String> {
     if automation && !test {
@@ -121,6 +172,7 @@ fn call_power_off() -> Result<(), String> {
 }
 
 pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> i32 {
+    let _ = i18n::reload_active_locale();
     let _lock = if shot_path.is_none() {
         match InstanceLock::acquire_app(&format!("{APP}-countdown")) {
             Ok(Some(l)) => Some(l),
@@ -136,7 +188,27 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
         return 1;
     };
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
-    let log_w = 420.0f32;
+    let mut text = match TextEngine::new(None) {
+        Some(t) => t,
+        None => return 1,
+    };
+
+    let mut left = countdown_seconds();
+    let pad_log = 20.0f32;
+    let logo_log = 18.0f32 + 10.0f32;
+    let head_sample = tr_countdown_heading(false, left.max(5));
+    let head_fail = tr_countdown_heading(true, 0);
+    let sub_norm = tr_cd_text("Save your work. Choose Cancel to keep working.");
+    let sub_fail = tr_cd_text(FAIL_TEXT);
+    let mut max_txt_w = text
+        .measure_width(&head_sample, 15.0, scale, FontRole::UiBold)
+        .max(text.measure_width(&head_fail, 15.0, scale, FontRole::UiBold)) as f32
+        / scale
+        + logo_log;
+    max_txt_w = max_txt_w
+        .max(text.measure_width(&sub_norm, 12.0, scale, FontRole::UiRegular) as f32 / scale)
+        .max(text.measure_width(&sub_fail, 12.0, scale, FontRole::UiRegular) as f32 / scale);
+    let log_w = 420.0f32.max((max_txt_w + pad_log * 2.0 + 16.0).ceil());
     let log_h = 148.0f32;
     let phys_w = (log_w * scale).round() as u32;
     let phys_h = (log_h * scale).round() as u32;
@@ -167,17 +239,13 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
         return 1;
     };
 
-    window_geom::set_window_title(&conn, win.window, "Shut down");
+    window_geom::set_window_title(&conn, win.window, &tr_cd_text("Shut down"));
     window_geom::set_wm_class(&conn, win.window, "nfua-power", "nfua-power");
     window_geom::set_always_on_top(&conn, win.root, win.window, true);
 
     let mut icon_loader = IconLoader::new();
     icons::set_window_icon(&conn, win.window, &mut icon_loader);
 
-    let mut text = match TextEngine::new(None) {
-        Some(t) => t,
-        None => return 1,
-    };
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, cw, ch);
 
@@ -187,7 +255,6 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
         .unwrap_or("follow")
         .to_string();
     let pal = Palette::resolve(&pin, theme_override);
-    let mut left = countdown_seconds();
     let mut focus = FocusBtn::Cancel; // Focus starts on Cancel (Enter never powers off by accident)
     let mut hover: Option<FocusBtn> = None;
     let mut failed = false;
@@ -207,36 +274,66 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
                  cancel_rect: &mut (i32, i32, i32, i32)| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
-        surf.clear(pal.cp_bg);
-        let pad_x = (24.0 * scale).round() as i32;
-        let pad_y = (20.0 * scale).round() as i32;
-
-        let heading = if failed {
-            "Could not shut down".to_string()
-        } else if left == 1 {
-            "Shutting down in 1 second".to_string()
-        } else {
-            format!("Shutting down in {left} seconds")
+        let fill_box = |surf: &mut ShmSurface, x: i32, y: i32, bw: i32, bh: i32, r: i32, col| {
+            if r <= 0 {
+                surf.fill_rect(x, y, bw, bh, col);
+            } else {
+                math_ui::fill_squircle_rect(surf, x, y, bw, bh, r, SQUIRCLE_N, col);
+            }
         };
-        let (asc_h, _, lh_h) = text.line_metrics(15.0, scale, FontRole::UiRegular);
+        let stroke_box = |surf: &mut ShmSurface, x: i32, y: i32, bw: i32, bh: i32, r: i32, th: i32, col| {
+            if r <= 0 {
+                surf.stroke_rect(x, y, bw, bh, th, col);
+            } else {
+                math_ui::stroke_squircle_rect(surf, x, y, bw, bh, r, th, SQUIRCLE_N, col);
+            }
+        };
+
+        surf.clear(pal.cp_bg);
+        let pad_x = (20.0 * scale).round() as i32;
+        let pad_y = (16.0 * scale).round() as i32;
+        let t_border = scale.round().max(1.0) as i32;
+        let t_focus = (2.0 * scale).round().max(2.0) as i32;
+
+        // Elevated Titanium Neon card framing the dialog
+        let card_x = (10.0 * scale).round() as i32;
+        let card_y = (10.0 * scale).round() as i32;
+        let card_w = (w - card_x * 2).max(100);
+        let card_h = (h - card_y * 2).max(60);
+        let card_r = pal.radius(pal.tok.r_card, card_w, card_h, scale);
+        fill_box(surf, card_x, card_y, card_w, card_h, card_r, pal.card);
+        stroke_box(surf, card_x, card_y, card_w, card_h, card_r, t_border, pal.border_strong);
+
+        // Strict 90-deg NFUA 3x3 emblem + countdown heading
+        let logo_sz = (18.0 * scale).round() as i32;
+        surf.draw_nfua_logo_3x3(pad_x, pad_y + (2.0 * scale).round() as i32, logo_sz);
+
+        let heading = tr_countdown_heading(failed, left);
+        let (asc_h, _, lh_h) = text.line_metrics(15.0, scale, FontRole::UiBold);
         let bw = surf.width();
         let bh = surf.height();
+        let tx = pad_x + logo_sz + (10.0 * scale).round() as i32;
         text.draw_line_bgra(
             surf.pixels_mut(),
             bw,
             bh,
-            pad_x,
+            tx,
             pad_y + asc_h,
             w - pad_x,
             &heading,
             15.0,
             scale,
-            FontRole::UiRegular,
+            FontRole::UiBold,
             pal.cp_heading,
         );
 
-        let sub_y = pad_y + lh_h + (14.0 * scale).round() as i32;
+        let sub_y = pad_y + lh_h + (10.0 * scale).round() as i32;
         let (asc_b, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+        let sub_label = if failed {
+            tr_cd_text(FAIL_TEXT)
+        } else {
+            tr_cd_text("Save your work. Choose Cancel to keep working.")
+        };
         text.draw_line_bgra(
             surf.pixels_mut(),
             bw,
@@ -244,55 +341,55 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             pad_x,
             sub_y + asc_b,
             w - pad_x,
-            if failed {
-                FAIL_TEXT
-            } else {
-                "Save your work. Choose Cancel to keep working."
-            },
+            &sub_label,
             12.0,
             scale,
             FontRole::UiRegular,
-            pal.cp_text,
+            pal.cp_dim,
         );
 
         // Buttons row at bottom right
-        let btn_h = (28.0 * scale).round() as i32;
-        let btn_y = h - (18.0 * scale).round() as i32 - btn_h;
+        let btn_h = (30.0 * scale).round() as i32;
+        let btn_y = h - (20.0 * scale).round() as i32 - btn_h;
         let gap = (8.0 * scale).round() as i32;
-        let cancel_label = if failed { "Close" } else { "Cancel" };
-        let cancel_w = (text.measure_width(cancel_label, 12.0, scale, FontRole::UiRegular)
+        let cancel_label = if failed {
+            tr_cd_text("Close")
+        } else {
+            tr_cd_text("Cancel")
+        };
+        let cancel_w = (text.measure_width(&cancel_label, 12.0, scale, FontRole::UiBold)
+            + (26.0 * scale).round() as i32)
+            .max((78.0 * scale).round() as i32);
+        let now_label = tr_cd_text("Shut down now");
+        let now_w = (text.measure_width(&now_label, 12.0, scale, FontRole::UiRegular)
             + (24.0 * scale).round() as i32)
-            .max((76.0 * scale).round() as i32);
-        let now_label = "Shut down now";
-        let now_w = (text.measure_width(now_label, 12.0, scale, FontRole::UiRegular)
-            + (24.0 * scale).round() as i32)
-            .max((110.0 * scale).round() as i32);
+            .max((112.0 * scale).round() as i32);
 
         let cancel_x = w - pad_x - cancel_w;
         let now_x = cancel_x - gap - now_w;
         *now_rect = (now_x, btn_y, now_w, btn_h);
         *cancel_rect = (cancel_x, btn_y, cancel_w, btn_h);
 
-        let t_border = scale.round().max(1.0) as i32;
-        let t_focus = (2.0 * scale).round().max(2.0) as i32;
-
         // Shut down now button
+        let now_r = pal.radius(8, now_w, btn_h, scale);
         let now_bg = if !failed && hover == Some(FocusBtn::ShutDownNow) {
             pal.btn_hover
         } else {
             pal.btn_bg
         };
-        surf.fill_rect(now_x, btn_y, now_w, btn_h, now_bg);
+        fill_box(surf, now_x, btn_y, now_w, btn_h, now_r, now_bg);
         let now_border = if !failed && focus == FocusBtn::ShutDownNow {
             pal.accent
         } else {
             pal.btn_border
         };
-        surf.stroke_rect(
+        stroke_box(
+            surf,
             now_x,
             btn_y,
             now_w,
             btn_h,
+            now_r,
             if !failed && focus == FocusBtn::ShutDownNow {
                 t_focus
             } else {
@@ -300,7 +397,7 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             },
             now_border,
         );
-        let ntw = text.measure_width(now_label, 12.0, scale, FontRole::UiRegular);
+        let ntw = text.measure_width(&now_label, 12.0, scale, FontRole::UiRegular);
         let (na, nd, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
         text.draw_line_bgra(
             surf.pixels_mut(),
@@ -309,7 +406,7 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             now_x + (now_w - ntw) / 2,
             btn_y + (btn_h + na - nd) / 2,
             now_x + now_w,
-            now_label,
+            &now_label,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -320,43 +417,40 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
             },
         );
 
-        // Cancel button
-        let c_bg = if hover == Some(FocusBtn::Cancel) {
+        // Cancel button (focused by default -> accented Titanium Neon fill)
+        let c_r = pal.radius(8, cancel_w, btn_h, scale);
+        let c_focused = focus == FocusBtn::Cancel;
+        let c_bg = if c_focused {
+            if hover == Some(FocusBtn::Cancel) {
+                mix_rgb(pal.accent, (255, 255, 255), 0.12)
+            } else {
+                pal.accent
+            }
+        } else if hover == Some(FocusBtn::Cancel) {
             pal.btn_hover
         } else {
             pal.btn_bg
         };
-        surf.fill_rect(cancel_x, btn_y, cancel_w, btn_h, c_bg);
-        let c_border = if focus == FocusBtn::Cancel {
-            pal.accent
-        } else {
-            pal.btn_border
-        };
-        surf.stroke_rect(
-            cancel_x,
-            btn_y,
-            cancel_w,
-            btn_h,
-            if focus == FocusBtn::Cancel {
-                t_focus
-            } else {
-                t_border
-            },
-            c_border,
-        );
-        let ctw = text.measure_width(cancel_label, 12.0, scale, FontRole::UiRegular);
+        let c_fg = if c_focused { pal.accent_ink } else { pal.btn_text };
+        fill_box(surf, cancel_x, btn_y, cancel_w, btn_h, c_r, c_bg);
+        if !c_focused {
+            stroke_box(surf, cancel_x, btn_y, cancel_w, btn_h, c_r, t_border, pal.btn_border);
+        }
+        let c_role = if c_focused { FontRole::UiBold } else { FontRole::UiRegular };
+        let ctw = text.measure_width(&cancel_label, 12.0, scale, c_role);
+        let (ca, cd, _) = text.line_metrics(12.0, scale, c_role);
         text.draw_line_bgra(
             surf.pixels_mut(),
             bw,
             bh,
             cancel_x + (cancel_w - ctw) / 2,
-            btn_y + (btn_h + na - nd) / 2,
+            btn_y + (btn_h + ca - cd) / 2,
             cancel_x + cancel_w,
-            cancel_label,
+            &cancel_label,
             12.0,
             scale,
-            FontRole::UiRegular,
-            pal.btn_text,
+            c_role,
+            c_fg,
         );
     };
 
@@ -585,6 +679,18 @@ pub fn run_countdown(shot_path: Option<&Path>, theme_override: Option<bool>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_is_never_shorter_than_five_seconds_outside_tests() {
+        assert_eq!(countdown_seconds_for(None, false), 5);
+        assert_eq!(countdown_seconds_for(Some("1"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("0"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("-3"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("nan"), false), 5);
+        assert_eq!(countdown_seconds_for(Some("10"), false), 10);
+        assert_eq!(countdown_seconds_for(Some("9999"), false), 60);
+        assert_eq!(countdown_seconds_for(Some("1"), true), 1);
+    }
 
     #[test]
     fn failed_countdown_can_always_be_closed() {

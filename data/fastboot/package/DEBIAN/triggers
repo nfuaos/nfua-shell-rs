@@ -1,0 +1,3 @@
+interest-noawait /usr/lib/grub
+interest-noawait /usr/lib/shim
+interest-noawait /usr/lib/systemd/boot/efi

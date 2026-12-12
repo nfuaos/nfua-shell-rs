@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use nfua_common_rs::context_menu::{MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -14,8 +15,8 @@ use crate::media::{
     ThumbCache, VideoInfo,
 };
 use crate::theme::{
-    format_int_sep, format_local_datetime, format_pct, format_size, format_size_exact, Palette, Rgb, ViewerConfig,
-    PT_TO_PX,
+    format_int_sep, format_local_datetime, format_pct, format_size_display,
+    format_size_exact_display, Palette, Rgb, ViewerConfig, PT_TO_PX,
 };
 use crate::video::VideoHudState;
 
@@ -280,7 +281,7 @@ pub fn render_frame(
         }
     } else if v.loading {
         let f_load = 10.0 * PT_TO_PX;
-        let msg = "Loading...";
+        let msg = i18n::tr("Loading...");
         let tw = text.measure_width(msg, f_load, scale, FontRole::UiRegular);
         let (asc, _, lh) = text.line_metrics(f_load, scale, FontRole::UiRegular);
         let tx = canvas_rect.x + (canvas_rect.w - tw) / 2;
@@ -412,9 +413,9 @@ fn draw_top_bar(
     let chev_sz = dp(8, scale).max(6) as u32;
 
     for (label, act) in [
-        ("File", HitAction::MenuFile),
-        ("Open", HitAction::MenuOpen),
-        ("View", HitAction::MenuView),
+        (i18n::tr("File"), HitAction::MenuFile),
+        (i18n::tr("Open"), HitAction::MenuOpen),
+        (i18n::tr("View"), HitAction::MenuView),
     ] {
         let tw = text.measure_width(label, font_px, scale, FontRole::UiRegular);
         let bw = tw + dp(30, scale);
@@ -722,7 +723,11 @@ fn draw_bottom_bar(
 
     // Right index text ("1 of 3")
     if !v.files.is_empty() && v.index < v.files.len() {
-        let idx_txt = format!("{} of {}", v.index + 1, v.files.len());
+        let idx_txt = if i18n::current_locale() == "en" {
+            format!("{} of {}", v.index + 1, v.files.len())
+        } else {
+            format!("{} / {}", v.index + 1, v.files.len())
+        };
         let tw = text.measure_width(&idx_txt, font_px, scale, FontRole::UiRegular);
         let right = w - dp(14, scale);
         if right - tw > group_right + dp(20, scale) {
@@ -1241,7 +1246,7 @@ fn draw_minimap(surf: &mut ShmSurface, canvas: Rect, img: &DecodedImage, v: &Vie
 
     // Draw scaled preview into `nr`
     let (sw, sh, src) = img.pick_source(nw as f32 / img.w.max(1) as f32);
-    blit_rgba_fit(surf, nr.x, nr.y, nr.w, nr.h, sw, sh, src);
+    blit_rgba_fit(surf, (nr.x, nr.y, nr.w, nr.h), (sw, sh), src);
 
     // Visible viewport rectangle inside mini-map
     let (ox, oy) = image_origin(canvas, img.w, img.h, v.is_fit, v.eff_zoom, v.cx, v.cy);
@@ -1265,7 +1270,9 @@ fn draw_minimap(surf: &mut ShmSurface, canvas: Rect, img: &DecodedImage, v: &Vie
     nr
 }
 
-fn blit_rgba_fit(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, sw: u32, sh: u32, src: &[u8]) {
+fn blit_rgba_fit(surf: &mut ShmSurface, dst_rect: (i32, i32, i32, i32), src_size: (u32, u32), src: &[u8]) {
+    let (x, y, w, h) = dst_rect;
+    let (sw, sh) = src_size;
     if w <= 0 || h <= 0 || sw == 0 || sh == 0 {
         return;
     }
@@ -1362,7 +1369,7 @@ fn draw_filmstrip(
             let th_h = th.h as i32;
             let tx = bx + (box_w - tw) / 2;
             let ty = top + (box_h - th_h) / 2;
-            blit_rgba_fit(surf, tx, ty, tw, th_h, th.w, th.h, &th.rgba);
+            blit_rgba_fit(surf, (tx, ty, tw, th_h), (th.w, th.h), &th.rgba);
         } else {
             if !thumbs.contains(&v.files[i]) {
                 missing_thumbs.push(v.files[i].clone());
@@ -1423,7 +1430,7 @@ fn draw_info_panel(
             content_x,
             y + asc,
             content_x + content_w,
-            "No picture",
+            i18n::tr("No picture"),
             f9,
             scale,
             FontRole::UiRegular,
@@ -1485,33 +1492,34 @@ fn draw_info_panel(
         if let Some(vi) = v.video_info {
             if vi.width > 0 && vi.height > 0 {
                 vid_rows.push((
-                    "Dimensions".into(),
+                    i18n::tr("Dimensions").into(),
                     format!("{} \u{00d7} {}", format_int_sep(vi.width as u64), format_int_sep(vi.height as u64)),
                 ));
             }
             if vi.duration_secs > 0.0 {
-                vid_rows.push(("Duration".into(), format_duration(vi.duration_secs)));
+                vid_rows.push((i18n::tr("Duration").into(), format_duration(vi.duration_secs)));
             }
             if let Some(ref vc) = vi.video_codec {
-                vid_rows.push(("Video codec".into(), vc.clone()));
+                vid_rows.push((i18n::tr("Video codec").into(), vc.clone()));
             }
             if let Some(fps) = vi.fps {
-                vid_rows.push(("Frame rate".into(), format!("{fps:.2} fps")));
+                vid_rows.push((i18n::tr("Frame rate").into(), format!("{fps:.2} fps")));
             }
             if let Some(ref ac) = vi.audio_codec {
-                vid_rows.push(("Audio codec".into(), ac.clone()));
+                vid_rows.push((i18n::tr("Audio codec").into(), ac.clone()));
             }
             if let Some(br) = vi.bitrate {
-                vid_rows.push(("Bitrate".into(), format!("{} kbps", format_int_sep(br / 1000))));
+                vid_rows.push((i18n::tr("Bitrate").into(), format!("{} kbps", format_int_sep(br / 1000))));
             }
         }
         if let Some(ref m) = meta {
-            vid_rows.push(("Size".into(), format_size(m.len())));
+            vid_rows.push((i18n::tr("Size").into(), format_size_display(m.len())));
         }
         let ext = crate::media::ext_of(path);
         let (type_label, _) = mime_for_ext(&ext);
-        vid_rows.push(("Type".into(), type_label.into()));
-        y = draw_info_section(surf, text, ir, content_x, y, content_w, "VIDEO", &vid_rows, f_head, f_body, scale, pal);
+        vid_rows.push((i18n::tr("Type").into(), type_label.into()));
+        let v_head = i18n::tr("Video").to_uppercase();
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, &v_head, &vid_rows, f_head, f_body, scale, pal);
     } else {
         let mut pic_rows: Vec<(String, String)> = Vec::new();
         if let Some(img) = v.image {
@@ -1531,53 +1539,56 @@ fn draw_info_panel(
                     format_int_sep(dh as u64)
                 )
             };
-            pic_rows.push(("Dimensions".into(), dim));
+            pic_rows.push((i18n::tr("Dimensions").into(), dim));
         }
         if let Some(ref m) = meta {
-            pic_rows.push(("Size".into(), format_size(m.len())));
+            pic_rows.push((i18n::tr("Size").into(), format_size_display(m.len())));
         }
         if let Some(img) = v.image {
-            pic_rows.push(("Type".into(), img.format_name.clone()));
-            pic_rows.push(("Bit depth".into(), img.bit_depth.clone()));
+            pic_rows.push((i18n::tr("Type").into(), img.format_name.clone()));
+            pic_rows.push((i18n::tr("Bit depth").into(), img.bit_depth.clone()));
             if img.frames.len() > 1 {
-                pic_rows.push(("Animation".into(), "yes".into()));
+                pic_rows.push((i18n::tr("Animation").into(), i18n::tr("Yes").to_lowercase()));
             }
         }
-        let head = if unreadable { "FILE" } else { "PICTURE" };
-        y = draw_info_section(surf, text, ir, content_x, y, content_w, head, &pic_rows, f_head, f_body, scale, pal);
+        let head = i18n::tr(if unreadable { "File" } else { "Picture" }).to_uppercase();
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, &head, &pic_rows, f_head, f_body, scale, pal);
     }
 
-    let cam_desc = v.camera.describe();
+    let cam_desc = v.camera.describe_labeled();
     let cam_rows: Vec<(String, String)> = cam_desc
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "Program name" | "Authors" | "Copyright"))
-        .cloned()
+        .filter(|(raw, _, _)| !matches!(*raw, "Program name" | "Authors" | "Copyright"))
+        .map(|(_, loc, val)| ((*loc).to_string(), val.clone()))
         .collect();
-    y = draw_info_section(surf, text, ir, content_x, y, content_w, "CAMERA", &cam_rows, f_head, f_body, scale, pal);
+    let cam_head = i18n::tr("Camera").to_uppercase();
+    y = draw_info_section(surf, text, ir, content_x, y, content_w, &cam_head, &cam_rows, f_head, f_body, scale, pal);
 
     if let Some((lat, lon, alt)) = v.camera.gps {
         let mut loc_rows = vec![
             (
-                "Latitude".into(),
+                i18n::tr("Latitude").into(),
                 format!("{:.5}\u{00b0} {}", lat.abs(), if lat >= 0.0 { "N" } else { "S" }),
             ),
             (
-                "Longitude".into(),
+                i18n::tr("Longitude").into(),
                 format!("{:.5}\u{00b0} {}", lon.abs(), if lon >= 0.0 { "E" } else { "W" }),
             ),
         ];
         if let Some(a) = alt {
-            loc_rows.push(("Altitude".into(), format!("{:.0} m", a)));
+            loc_rows.push((i18n::tr("Altitude").into(), format!("{:.0} m", a)));
         }
-        y = draw_info_section(surf, text, ir, content_x, y, content_w, "LOCATION", &loc_rows, f_head, f_body, scale, pal);
+        let loc_head = i18n::tr("Location").to_uppercase();
+        y = draw_info_section(surf, text, ir, content_x, y, content_w, &loc_head, &loc_rows, f_head, f_body, scale, pal);
         // Clickable "Show on map" link
         let (_, _, lh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
         let (asc, _, _) = text.line_metrics(f_body, scale, FontRole::UiRegular);
         let key_col_w = dp(82, scale);
         let lx = content_x + key_col_w;
-        let lw = text.measure_width("Show on map", f_body, scale, FontRole::UiRegular);
+        let map_lbl = i18n::tr("Show on map");
+        let lw = text.measure_width(map_lbl, f_body, scale, FontRole::UiRegular);
         if y >= ir.y && y + lh <= ir.y + ir.h {
-            surf.draw_text(text, lx, y + asc, content_x + content_w, "Show on map", f_body, scale, FontRole::UiRegular, pal.link);
+            surf.draw_text(text, lx, y + asc, content_x + content_w, map_lbl, f_body, scale, FontRole::UiRegular, pal.link);
             surf.fill_rect(lx, y + asc + dp(2, scale), lw, dp(1, scale).max(1), pal.link);
             hits.push(HitTarget {
                 rect: Rect { x: lx, y, w: lw, h: lh },
@@ -1592,16 +1603,17 @@ fn draw_info_panel(
     if let Some(ref m) = meta {
         if let Ok(mod_t) = m.modified() {
             if let Ok(d) = mod_t.duration_since(UNIX_EPOCH) {
-                file_rows.push(("Modified".into(), format_local_datetime(d.as_secs() as i64)));
+                file_rows.push((i18n::tr("Modified").into(), format_local_datetime(d.as_secs() as i64)));
             }
         }
     }
-    for (k, val) in &cam_desc {
-        if matches!(k.as_str(), "Program name" | "Authors" | "Copyright") {
-            file_rows.push((k.clone(), val.clone()));
+    for (raw, loc, val) in &cam_desc {
+        if matches!(*raw, "Program name" | "Authors" | "Copyright") {
+            file_rows.push(((*loc).to_string(), val.clone()));
         }
     }
-    let _ = draw_info_section(surf, text, ir, content_x, y, content_w, "FILE", &file_rows, f_head, f_body, scale, pal);
+    let file_head = i18n::tr("File").to_uppercase();
+    let _ = draw_info_section(surf, text, ir, content_x, y, content_w, &file_head, &file_rows, f_head, f_body, scale, pal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1696,7 @@ fn draw_wrapped_clipped(
         let mut lo = 1usize;
         let mut hi = chars.len();
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             let end = chars.get(mid).map(|c| c.0).unwrap_or(rest.len());
             if text.measure_width(&rest[..end], font_px, scale, role) <= max_w {
                 lo = mid;
@@ -1995,7 +2007,7 @@ fn draw_properties_modal(
     let pal = v.pal;
     fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 130);
 
-    let mw = dp(480, scale).min(win_w - dp(40, scale));
+    let mw = dp(540, scale).min(win_w - dp(40, scale));
     let mh = dp(420, scale).min(win_h - dp(40, scale));
     let mx = (win_w - mw) / 2;
     let my = (win_h - mh) / 2;
@@ -2011,8 +2023,8 @@ fn draw_properties_modal(
         .current_path
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Picture".into());
-    let title = format!("{fname} Properties");
+        .unwrap_or_else(|| i18n::tr("Picture").into());
+    let title = format!("{fname} — {}", i18n::tr("Properties"));
     surf.draw_text(
         text,
         mx + dp(16, scale),
@@ -2028,21 +2040,21 @@ fn draw_properties_modal(
 
     let mut rows: Vec<(String, String)> = Vec::new();
     if let Some(p) = v.current_path {
-        rows.push(("Name".into(), fname));
+        rows.push((i18n::tr("Name").into(), fname));
         rows.push((
-            "Folder".into(),
+            i18n::tr("Folder").into(),
             p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
         ));
         let (comment, mime) = mime_for_ext(&crate::media::ext_of(p));
-        rows.push(("Type".into(), format!("{comment} ({mime})")));
+        rows.push((i18n::tr("Type").into(), format!("{comment} ({mime})")));
         if let Ok(m) = std::fs::metadata(p) {
             rows.push((
-                "Size".into(),
-                format_size_exact(m.len()),
+                i18n::tr("Size").into(),
+                format_size_exact_display(m.len()),
             ));
             if let Ok(mt) = m.modified() {
                 if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
-                    rows.push(("Modified".into(), format_local_datetime(d.as_secs() as i64)));
+                    rows.push((i18n::tr("Modified").into(), format_local_datetime(d.as_secs() as i64)));
                 }
             }
         }
@@ -2052,7 +2064,7 @@ fn draw_properties_modal(
         let mp = (dw as f64 * dh as f64) / 1e6;
         let dim = if mp >= 1.0 {
             format!(
-                "{} \u{00d7} {} ({:.1} megapixels)",
+                "{} \u{00d7} {} ({:.1} MP)",
                 format_int_sep(dw as u64),
                 format_int_sep(dh as u64),
                 mp
@@ -2064,15 +2076,15 @@ fn draw_properties_modal(
                 format_int_sep(dh as u64)
             )
         };
-        rows.push(("Dimensions".into(), dim));
-        rows.push(("Bit depth".into(), img.bit_depth.clone()));
+        rows.push((i18n::tr("Dimensions").into(), dim));
+        rows.push((i18n::tr("Bit depth").into(), img.bit_depth.clone()));
         if img.frames.len() > 1 {
-            rows.push(("Frames".into(), format!("{} (animated)", img.frames.len())));
+            rows.push((i18n::tr("Frames").into(), format!("{}", img.frames.len())));
         }
-        rows.push(("Format".into(), img.format_name.clone()));
+        rows.push((i18n::tr("Format").into(), img.format_name.clone()));
     }
-    for (k, val) in v.camera.describe() {
-        rows.push((k, val));
+    for (_, loc, val) in v.camera.describe_labeled() {
+        rows.push((loc.to_string(), val));
     }
 
     let footer_h = dp(48, scale);
@@ -2082,7 +2094,12 @@ fn draw_properties_modal(
         w: mw - dp(32, scale),
         h: (mh - header_h - footer_h - dp(16, scale)).max(40),
     };
-    let key_w = dp(115, scale);
+    let mut key_w = dp(115, scale);
+    for (k, _) in &rows {
+        let kw = text.measure_width(&format!("{k}:"), f_body, scale, FontRole::UiRegular);
+        key_w = key_w.max(kw);
+    }
+    key_w = key_w.min((clip.w - dp(40, scale)) / 2);
     let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
     let mut y = clip.y - scroll_px;
     for (k, val) in &rows {
@@ -2095,7 +2112,9 @@ fn draw_properties_modal(
     }
 
     // OK button
-    let btn_w = dp(80, scale);
+    let ok_lbl = i18n::tr("OK");
+    let ok_tw = text.measure_width(ok_lbl, f_body, scale, FontRole::UiRegular);
+    let btn_w = dp(80, scale).max(ok_tw + dp(28, scale));
     let btn_h = dp(28, scale);
     let ok_r = Rect {
         x: mx + mw - btn_w - dp(16, scale),
@@ -2103,7 +2122,7 @@ fn draw_properties_modal(
         w: btn_w,
         h: btn_h,
     };
-    draw_modal_button(surf, text, ok_r, "OK", true, false, v.hover_action == Some(HitAction::ModalOk), scale, pal);
+    draw_modal_button(surf, text, ok_r, ok_lbl, true, false, v.hover_action == Some(HitAction::ModalOk), scale, pal);
     hits.push(HitTarget {
         rect: ok_r,
         action: HitAction::ModalOk,
@@ -2124,11 +2143,22 @@ fn draw_delete_confirm_modal(
     hits: &mut Vec<HitTarget>,
 ) {
     fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
-    let mw = dp(420, scale).min(win_w - dp(40, scale));
     let f_title = 10.0 * PT_TO_PX;
     let f_body = 9.0 * PT_TO_PX;
+    let del_lbl = i18n::tr("Delete");
+    let cancel_lbl = i18n::tr("Cancel");
+    let del_tw = text.measure_width(del_lbl, f_body, scale, FontRole::UiRegular);
+    let can_tw = text.measure_width(cancel_lbl, f_body, scale, FontRole::UiRegular);
+    let btn_w = dp(86, scale).max(del_tw.max(can_tw) + dp(28, scale));
+    let mw = dp(420, scale)
+        .max(btn_w * 2 + dp(64, scale))
+        .min(win_w - dp(40, scale));
     let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
-    let msg = format!("Move \"{filename}\" to the Recycle Bin?");
+    let msg = if i18n::current_locale() == "en" {
+        format!("Move \"{filename}\" to the Recycle Bin?")
+    } else {
+        format!("{} — \"{filename}\"", i18n::tr("Move to Recycle Bin?"))
+    };
     // Size the dialog to the wrapped message (1-3 lines) instead of always reserving three
     // lines: a short name used to leave a large empty gap above the buttons. An empty clip
     // measures without drawing.
@@ -2147,7 +2177,7 @@ fn draw_delete_confirm_modal(
         mx + dp(18, scale),
         my + dp(16, scale) + tasc,
         mx + mw - dp(18, scale),
-        "Delete File",
+        i18n::tr("Delete File"),
         f_title,
         scale,
         FontRole::UiBold,
@@ -2161,7 +2191,6 @@ fn draw_delete_confirm_modal(
     };
     let _ = draw_wrapped_clipped(surf, text, clip, clip.x, clip.y, clip.w, &msg, f_body, scale, FontRole::UiRegular, pal.dim);
 
-    let btn_w = dp(86, scale);
     let by = my + mh - btn_h - dp(14, scale);
     let cancel_r = Rect {
         x: mx + mw - btn_w - dp(16, scale),
@@ -2175,8 +2204,8 @@ fn draw_delete_confirm_modal(
         w: btn_w,
         h: btn_h,
     };
-    draw_modal_button(surf, text, del_r, "Delete", true, true, hover == Some(HitAction::ModalDeleteConfirm), scale, pal);
-    draw_modal_button(surf, text, cancel_r, "Cancel", false, false, hover == Some(HitAction::ModalCancel), scale, pal);
+    draw_modal_button(surf, text, del_r, del_lbl, true, true, hover == Some(HitAction::ModalDeleteConfirm), scale, pal);
+    draw_modal_button(surf, text, cancel_r, cancel_lbl, false, false, hover == Some(HitAction::ModalCancel), scale, pal);
     hits.push(HitTarget {
         rect: del_r,
         action: HitAction::ModalDeleteConfirm,
@@ -2201,47 +2230,13 @@ fn draw_help_about_modal(
     hits: &mut Vec<HitTarget>,
 ) {
     fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
-    let mw = dp(520, scale).min(win_w - dp(40, scale));
-    let mh = dp(470, scale).min(win_h - dp(40, scale));
-    let mx = (win_w - mw) / 2;
-    let my = (win_h - mh) / 2;
-    surf.fill_rect(mx, my, mw, mh, pal.bar);
-    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
-
-    // Canonical strict 90-degree sharp-corner NFUA 3x3 emblem (Rule #1!)
-    let emb_sz = dp(30, scale);
-    surf.draw_nfua_logo_3x3(mx + dp(18, scale), my + dp(14, scale), emb_sz);
 
     let f_title = 11.0 * PT_TO_PX;
     let f_body = 9.0 * PT_TO_PX;
     let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
     let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
-    surf.draw_text(
-        text,
-        mx + dp(58, scale),
-        my + dp(12, scale) + tasc,
-        mx + mw - dp(16, scale),
-        "NFUA Photo Viewer",
-        f_title,
-        scale,
-        FontRole::UiBold,
-        pal.text,
-    );
-    surf.draw_text(
-        text,
-        mx + dp(58, scale),
-        my + dp(12, scale) + tlh + dp(2, scale) + basc,
-        mx + mw - dp(16, scale),
-        "Native X11 Picture Viewer  \u{00b7}  Keyboard Shortcuts",
-        f_body,
-        scale,
-        FontRole::UiRegular,
-        pal.dim,
-    );
-    let div_y = my + dp(56, scale);
-    surf.fill_rect(mx, div_y, mw, dp(1, scale).max(1), pal.line);
 
-    let shortcuts: &[(&str, &str)] = &[
+    let raw_shortcuts: &[(&str, &str)] = &[
         ("Left / Right, PgUp / PgDn", "Previous / next picture in folder"),
         ("Home / End", "First / last picture"),
         ("Mouse wheel, + / -", "Zoom in / out around cursor"),
@@ -2258,10 +2253,58 @@ fn draw_help_about_modal(
         ("Del  /  Ctrl+Z", "Delete to Recycle Bin / Undo"),
         ("Alt+Enter  /  F1", "Image properties / Keyboard shortcuts"),
     ];
+    let shortcuts: Vec<(&'static str, &'static str)> = raw_shortcuts
+        .iter()
+        .map(|&(k, d)| (i18n::tr(k), i18n::tr(d)))
+        .collect();
+    let mut key_col_w = dp(185, scale);
+    let mut desc_col_w = dp(260, scale);
+    for &(k, d) in &shortcuts {
+        key_col_w = key_col_w.max(text.measure_width(k, f_body, scale, FontRole::UiBold) + dp(8, scale));
+        desc_col_w = desc_col_w.max(text.measure_width(d, f_body, scale, FontRole::UiRegular));
+    }
+    let mw = dp(520, scale)
+        .max(key_col_w + desc_col_w + dp(48, scale))
+        .min(win_w - dp(40, scale));
+    key_col_w = key_col_w.min((mw - dp(64, scale)) / 2);
+    let mh = dp(470, scale).min(win_h - dp(40, scale));
+    let mx = (win_w - mw) / 2;
+    let my = (win_h - mh) / 2;
+    surf.fill_rect(mx, my, mw, mh, pal.bar);
+    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
+
+    // Canonical strict 90-degree sharp-corner NFUA 3x3 emblem (Rule #1!)
+    let emb_sz = dp(30, scale);
+    surf.draw_nfua_logo_3x3(mx + dp(18, scale), my + dp(14, scale), emb_sz);
+
+    surf.draw_text(
+        text,
+        mx + dp(58, scale),
+        my + dp(12, scale) + tasc,
+        mx + mw - dp(16, scale),
+        i18n::tr("NFUA Photo Viewer"),
+        f_title,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    surf.draw_text(
+        text,
+        mx + dp(58, scale),
+        my + dp(12, scale) + tlh + dp(2, scale) + basc,
+        mx + mw - dp(16, scale),
+        i18n::tr("Native X11 Picture Viewer  \u{00b7}  Keyboard Shortcuts"),
+        f_body,
+        scale,
+        FontRole::UiRegular,
+        pal.dim,
+    );
+    let div_y = my + dp(56, scale);
+    surf.fill_rect(mx, div_y, mw, dp(1, scale).max(1), pal.line);
+
     let mut y = div_y + dp(12, scale);
-    let key_col_w = dp(185, scale);
     let max_y = my + mh - dp(50, scale);
-    for &(k, desc) in shortcuts {
+    for &(k, desc) in &shortcuts {
         if y + blh > max_y {
             break;
         }
@@ -2270,7 +2313,9 @@ fn draw_help_about_modal(
         y += blh + dp(5, scale);
     }
 
-    let btn_w = dp(80, scale);
+    let ok_lbl = i18n::tr("OK");
+    let ok_tw = text.measure_width(ok_lbl, f_body, scale, FontRole::UiRegular);
+    let btn_w = dp(80, scale).max(ok_tw + dp(28, scale));
     let btn_h = dp(28, scale);
     let ok_r = Rect {
         x: mx + mw - btn_w - dp(16, scale),
@@ -2278,7 +2323,7 @@ fn draw_help_about_modal(
         w: btn_w,
         h: btn_h,
     };
-    draw_modal_button(surf, text, ok_r, "OK", true, false, hover == Some(HitAction::ModalOk), scale, pal);
+    draw_modal_button(surf, text, ok_r, ok_lbl, true, false, hover == Some(HitAction::ModalOk), scale, pal);
     hits.push(HitTarget {
         rect: ok_r,
         action: HitAction::ModalOk,
@@ -2347,7 +2392,7 @@ pub fn build_folder_action_submenu(prefix: &str, folders: &[(String, std::path::
     if !items.is_empty() {
         items.push(MenuItem::Separator);
     }
-    items.push(MenuItem::action(format!("{prefix}_browse"), "Choose folder..."));
+    items.push(MenuItem::action(format!("{prefix}_browse"), i18n::tr("Choose folder...")));
     items
 }
 
@@ -2358,26 +2403,26 @@ pub fn build_file_menu(
     folders: &[(String, std::path::PathBuf)],
 ) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("open_dialog", "Open...").with_shortcut("Ctrl+O"),
-        MenuItem::action("make_copy", "Make a copy...").with_shortcut("Ctrl+S").with_enabled(have),
-        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(have),
-        MenuItem::action("copy_path", "Copy as path").with_shortcut("Ctrl+Shift+C").with_enabled(have),
-        MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have),
-        MenuItem::action("edit_paint", "Edit in Paint").with_shortcut("E").with_enabled(can_paint),
+        MenuItem::action("open_dialog", i18n::tr("Open...")).with_shortcut("Ctrl+O"),
+        MenuItem::action("make_copy", i18n::tr("Make a copy...")).with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(have),
+        MenuItem::action("copy_path", i18n::tr("Copy as path")).with_shortcut("Ctrl+Shift+C").with_enabled(have),
+        MenuItem::action("show_folder", i18n::tr("Show in folder")).with_shortcut("Ctrl+E").with_enabled(have),
+        MenuItem::action("edit_paint", i18n::tr("Edit in Paint")).with_shortcut("E").with_enabled(can_paint),
         MenuItem::Separator,
-        MenuItem::submenu("Move to", build_folder_action_submenu("move_to", folders)).with_enabled(have),
-        MenuItem::submenu("Copy to", build_folder_action_submenu("copy_to", folders)).with_enabled(have),
+        MenuItem::submenu(i18n::tr("Move to"), build_folder_action_submenu("move_to", folders)).with_enabled(have),
+        MenuItem::submenu(i18n::tr("Copy to"), build_folder_action_submenu("copy_to", folders)).with_enabled(have),
         MenuItem::Separator,
-        MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(have).with_danger(),
+        MenuItem::action("delete", i18n::tr("Delete")).with_shortcut("Del").with_enabled(have).with_danger(),
     ];
     if let Some(ul) = undo_label {
         items.push(MenuItem::action("undo", ul).with_shortcut("Ctrl+Z"));
     }
     items.extend([
         MenuItem::Separator,
-        MenuItem::action("properties", "Properties").with_shortcut("Alt+Return").with_enabled(have),
+        MenuItem::action("properties", i18n::tr("Properties")).with_shortcut("Alt+Return").with_enabled(have),
         MenuItem::Separator,
-        MenuItem::action("exit", "Exit").with_shortcut("Ctrl+W"),
+        MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Ctrl+W"),
     ]);
     items
 }
@@ -2387,7 +2432,7 @@ pub fn build_open_menu(
     can_paint: bool,
     open_with_apps: &[crate::media::OpenWithApp],
 ) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem::action("edit_paint", "NFUA Paint").with_enabled(can_paint)];
+    let mut items = vec![MenuItem::action("edit_paint", i18n::tr("NFUA Paint")).with_enabled(can_paint)];
     if have && !open_with_apps.is_empty() {
         items.push(MenuItem::Separator);
         for (i, app) in open_with_apps.iter().enumerate() {
@@ -2398,37 +2443,37 @@ pub fn build_open_menu(
         }
     }
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("open_default_ext", "Open with system default").with_enabled(have));
-    items.push(MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have));
+    items.push(MenuItem::action("open_default_ext", i18n::tr("Open with system default")).with_enabled(have));
+    items.push(MenuItem::action("show_folder", i18n::tr("Show in folder")).with_shortcut("Ctrl+E").with_enabled(have));
     items
 }
 
 pub fn build_view_menu(cfg: &ViewerConfig, fullscreen: bool, has_items: bool) -> Vec<MenuItem> {
     let trans_items = vec![
-        MenuItem::action("trans_checker", "Checkerboard").with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("trans_dark", "Dark").with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("trans_light", "Light").with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_checker", i18n::tr("Checkerboard")).with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_dark", i18n::tr("Dark")).with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_light", i18n::tr("Light")).with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
     ];
     vec![
-        MenuItem::action("toggle_info", "Info panel")
+        MenuItem::action("toggle_info", i18n::tr("Info panel"))
             .with_shortcut("I")
             .with_mark(if cfg.info_panel { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_filmstrip", "Filmstrip")
+        MenuItem::action("toggle_filmstrip", i18n::tr("Filmstrip"))
             .with_shortcut("F")
             .with_mark(if cfg.filmstrip { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_videos", "Show video clips with the pictures")
+        MenuItem::action("toggle_videos", i18n::tr("Show video clips with the pictures"))
             .with_mark(if cfg.show_videos { MenuMark::Check } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("toggle_full", "Full screen")
+        MenuItem::action("toggle_full", i18n::tr("Full screen"))
             .with_shortcut("F11")
             .with_mark(if fullscreen { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("start_slideshow", "Play slide show")
+        MenuItem::action("start_slideshow", i18n::tr("Play slide show"))
             .with_shortcut("F5")
             .with_enabled(has_items),
         MenuItem::Separator,
-        MenuItem::submenu("Transparent areas", trans_items),
+        MenuItem::submenu(i18n::tr("Transparent areas"), trans_items),
         MenuItem::Separator,
-        MenuItem::action("help_about", "Keyboard shortcuts & About").with_shortcut("F1"),
+        MenuItem::action("help_about", i18n::tr("Keyboard shortcuts & About")).with_shortcut("F1"),
     ]
 }
 
@@ -2440,17 +2485,17 @@ pub fn build_zoom_menu(
     cfg: &ViewerConfig,
 ) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("zoom_fit", "Fit to window")
+        MenuItem::action("zoom_fit", i18n::tr("Fit to window"))
             .with_shortcut("Ctrl+0")
             .with_mark(if is_fit { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("zoom_fill", "Fill window").with_shortcut("Ctrl+9"),
+        MenuItem::action("zoom_fill", i18n::tr("Fill window")).with_shortcut("Ctrl+9"),
         MenuItem::Separator,
     ];
     for p in [25, 50, 100, 200, 400, 800] {
         let z = p as f32 / 100.0;
         let ok = z >= min_zoom - 1e-4 && z <= max_zoom + 1e-4;
         let label = if p == 100 {
-            "100%   (actual size)".to_string()
+            i18n::tr("100%   (actual size)").to_string()
         } else {
             format!("{p}%")
         };
@@ -2468,11 +2513,11 @@ pub fn build_zoom_menu(
     }
     items.push(MenuItem::Separator);
     items.push(
-        MenuItem::action("toggle_keep_zoom", "Keep zoom when changing pictures")
+        MenuItem::action("toggle_keep_zoom", i18n::tr("Keep zoom when changing pictures"))
             .with_mark(if cfg.keep_zoom { MenuMark::Check } else { MenuMark::None }),
     );
     items.push(
-        MenuItem::action("toggle_smooth_zoom", "Smooth zooming")
+        MenuItem::action("toggle_smooth_zoom", i18n::tr("Smooth zooming"))
             .with_mark(if cfg.smooth_zoom { MenuMark::Check } else { MenuMark::None }),
     );
     items
@@ -2492,80 +2537,80 @@ pub fn build_canvas_context_menu(
     open_with_apps: &[crate::media::OpenWithApp],
 ) -> Vec<MenuItem> {
     let zoom_sub = vec![
-        MenuItem::action("zoom_fit", "Fit to window").with_shortcut("Ctrl+0").with_enabled(ok),
-        MenuItem::action("zoom_actual", "Actual size").with_shortcut("Ctrl+1").with_enabled(ok),
-        MenuItem::action("zoom_fill", "Fill window").with_shortcut("Ctrl+9").with_enabled(ok),
-        MenuItem::action("zoom_toggle", "Fit / actual size").with_shortcut("Z").with_enabled(ok),
+        MenuItem::action("zoom_fit", i18n::tr("Fit to window")).with_shortcut("Ctrl+0").with_enabled(ok),
+        MenuItem::action("zoom_actual", i18n::tr("Actual size")).with_shortcut("Ctrl+1").with_enabled(ok),
+        MenuItem::action("zoom_fill", i18n::tr("Fill window")).with_shortcut("Ctrl+9").with_enabled(ok),
+        MenuItem::action("zoom_toggle", i18n::tr("Fit / actual size")).with_shortcut("Z").with_enabled(ok),
         MenuItem::Separator,
-        MenuItem::action("toggle_keep_zoom", "Keep zoom when changing pictures")
+        MenuItem::action("toggle_keep_zoom", i18n::tr("Keep zoom when changing pictures"))
             .with_mark(if cfg.keep_zoom { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_smooth_zoom", "Smooth zooming")
+        MenuItem::action("toggle_smooth_zoom", i18n::tr("Smooth zooming"))
             .with_mark(if cfg.smooth_zoom { MenuMark::Check } else { MenuMark::None }),
     ];
     let trans_sub = vec![
-        MenuItem::action("trans_checker", "Checkerboard").with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("trans_dark", "Dark").with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("trans_light", "Light").with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_checker", i18n::tr("Checkerboard")).with_mark(if cfg.transparency == "checker" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_dark", i18n::tr("Dark")).with_mark(if cfg.transparency == "dark" { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("trans_light", i18n::tr("Light")).with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
     ];
     let mut items = vec![
-        MenuItem::action("show_folder", "Show in folder").with_shortcut("Ctrl+E").with_enabled(have),
-        MenuItem::action("edit_paint", "Edit in Paint").with_shortcut("E").with_enabled(can_paint),
-        MenuItem::submenu("Open with", build_open_menu(have, can_paint, open_with_apps)).with_enabled(have),
+        MenuItem::action("show_folder", i18n::tr("Show in folder")).with_shortcut("Ctrl+E").with_enabled(have),
+        MenuItem::action("edit_paint", i18n::tr("Edit in Paint")).with_shortcut("E").with_enabled(can_paint),
+        MenuItem::submenu(i18n::tr("Open with"), build_open_menu(have, can_paint, open_with_apps)).with_enabled(have),
         MenuItem::Separator,
-        MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(have),
-        MenuItem::action("copy_path", "Copy as path").with_shortcut("Ctrl+Shift+C").with_enabled(have),
-        MenuItem::action("make_copy", "Make a copy...").with_shortcut("Ctrl+S").with_enabled(have),
-        MenuItem::submenu("Move to", build_folder_action_submenu("move_to", folders)).with_enabled(have),
-        MenuItem::submenu("Copy to", build_folder_action_submenu("copy_to", folders)).with_enabled(have),
+        MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(have),
+        MenuItem::action("copy_path", i18n::tr("Copy as path")).with_shortcut("Ctrl+Shift+C").with_enabled(have),
+        MenuItem::action("make_copy", i18n::tr("Make a copy...")).with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::submenu(i18n::tr("Move to"), build_folder_action_submenu("move_to", folders)).with_enabled(have),
+        MenuItem::submenu(i18n::tr("Copy to"), build_folder_action_submenu("copy_to", folders)).with_enabled(have),
         MenuItem::Separator,
-        MenuItem::action("rot_cw", "Rotate clockwise").with_shortcut("Ctrl+.").with_enabled(ok),
-        MenuItem::action("rot_ccw", "Rotate counterclockwise").with_shortcut("Ctrl+,").with_enabled(ok),
-        MenuItem::action("flip_h", "Flip horizontal").with_shortcut("H").with_enabled(ok),
-        MenuItem::action("flip_v", "Flip vertical").with_shortcut("V").with_enabled(ok),
+        MenuItem::action("rot_cw", i18n::tr("Rotate clockwise")).with_shortcut("Ctrl+.").with_enabled(ok),
+        MenuItem::action("rot_ccw", i18n::tr("Rotate counterclockwise")).with_shortcut("Ctrl+,").with_enabled(ok),
+        MenuItem::action("flip_h", i18n::tr("Flip horizontal")).with_shortcut("H").with_enabled(ok),
+        MenuItem::action("flip_v", i18n::tr("Flip vertical")).with_shortcut("V").with_enabled(ok),
         MenuItem::Separator,
-        MenuItem::submenu("Zoom", zoom_sub),
-        MenuItem::action("toggle_full", "Full screen")
+        MenuItem::submenu(i18n::tr("Zoom"), zoom_sub),
+        MenuItem::action("toggle_full", i18n::tr("Full screen"))
             .with_shortcut("F11")
             .with_mark(if fullscreen { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("start_slideshow", "Play slide show")
+        MenuItem::action("start_slideshow", i18n::tr("Play slide show"))
             .with_shortcut("F5")
             .with_enabled(has_items),
     ];
     if animated {
         items.push(
-            MenuItem::action("toggle_anim_pause", "Pause animation")
+            MenuItem::action("toggle_anim_pause", i18n::tr("Pause animation"))
                 .with_shortcut("Space")
                 .with_mark(if anim_paused { MenuMark::Check } else { MenuMark::None }),
         );
     }
     items.extend([
-        MenuItem::submenu("Transparent areas", trans_sub),
+        MenuItem::submenu(i18n::tr("Transparent areas"), trans_sub),
         MenuItem::Separator,
-        MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(have).with_danger(),
+        MenuItem::action("delete", i18n::tr("Delete")).with_shortcut("Del").with_enabled(have).with_danger(),
         MenuItem::Separator,
-        MenuItem::action("properties", "Properties").with_shortcut("Alt+Return").with_enabled(have),
+        MenuItem::action("properties", i18n::tr("Properties")).with_shortcut("Alt+Return").with_enabled(have),
     ]);
     items
 }
 
 pub fn build_slideshow_menu(paused: bool, cfg: &ViewerConfig) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("slide_toggle", if paused { "Play" } else { "Pause" }).with_shortcut("Space"),
-        MenuItem::action("nav_next", "Next").with_shortcut("Right"),
-        MenuItem::action("nav_prev", "Back").with_shortcut("Left"),
+        MenuItem::action("slide_toggle", i18n::tr(if paused { "Play" } else { "Pause" })).with_shortcut("Space"),
+        MenuItem::action("nav_next", i18n::tr("Next")).with_shortcut("Right"),
+        MenuItem::action("nav_prev", i18n::tr("Back")).with_shortcut("Left"),
         MenuItem::Separator,
-        MenuItem::action("toggle_shuffle", "Shuffle")
+        MenuItem::action("toggle_shuffle", i18n::tr("Shuffle"))
             .with_mark(if cfg.shuffle { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_loop", "Loop")
+        MenuItem::action("toggle_loop", i18n::tr("Loop"))
             .with_mark(if cfg.loop_show { MenuMark::Check } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("speed_7000", "Slide show speed: Slow")
+        MenuItem::action("speed_7000", i18n::tr("Slide show speed: Slow"))
             .with_mark(if cfg.slideshow_speed == 7000 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("speed_4000", "Slide show speed: Medium")
+        MenuItem::action("speed_4000", i18n::tr("Slide show speed: Medium"))
             .with_mark(if cfg.slideshow_speed == 4000 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("speed_2000", "Slide show speed: Fast")
+        MenuItem::action("speed_2000", i18n::tr("Slide show speed: Fast"))
             .with_mark(if cfg.slideshow_speed == 2000 { MenuMark::Radio } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("exit_full", "Exit").with_shortcut("Esc"),
+        MenuItem::action("exit_full", i18n::tr("Exit")).with_shortcut("Esc"),
     ]
 }

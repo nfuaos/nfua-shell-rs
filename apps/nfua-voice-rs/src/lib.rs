@@ -7,6 +7,7 @@ mod catalog;
 mod daemon;
 mod history;
 mod hotkeys;
+mod i18n;
 mod osd;
 mod panel;
 mod parse;
@@ -498,6 +499,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    crate::i18n::reload();
     let args: Vec<String> = env::args().skip(1).collect();
     ExitCode::from(run(&args) as u8)
 }
@@ -645,10 +647,10 @@ mod integration_tests {
                 "",
             ),
             App::new(
-                "xfce4-terminal",
-                "Xfce Terminal",
-                vec!["xfce4-terminal".into()],
-                "/tmp/xfce4-terminal.desktop",
+                "nfua-terminal",
+                "Terminal",
+                vec!["nfua-terminal".into()],
+                "/tmp/nfua-terminal.desktop",
                 "Terminal Emulator",
                 vec![],
                 "",
@@ -731,7 +733,7 @@ mod integration_tests {
             ("Open Paint.", &[("launch", "nfua-paint")]),
             ("Open crome", &[("launch", "google-chrome")]),
             ("Chrome.", &[("launch", "google-chrome")]),
-            ("Open terminal", &[("launch", "xfce4-terminal")]),
+            ("Open terminal", &[("launch", "nfua-terminal")]),
             ("Open torrent", &[("launch", "org.qbittorrent.qBittorrent")]),
             ("Open my game", &[("launch", "Dota 2")]),
             ("Open bank", &[("url", "https://bank.example/")]),
@@ -834,6 +836,13 @@ mod integration_tests {
             "Close all windows",
             "Empty the recycle bin",
             "Install something",
+            "Open log off",
+            "Run sleep",
+            "Launch restart",
+            "Start shut down",
+            "Execute power off",
+            "Open the restart app",
+            "Open chrome and run sleep",
         ];
         for text in refused {
             let p = parse::plan(text, &mut cat, Some(fixed_now()), true, None);
@@ -844,10 +853,51 @@ mod integration_tests {
             );
             assert_eq!(p["actions"], json!([]), "must produce zero actions: {text:?}");
         }
+        // Legitimate stopwatch reset still parses cleanly.
+        assert_eq!(
+            parse::plan("Restart the stopwatch", &mut cat, Some(fixed_now()), true, None)["ok"],
+            json!(true)
+        );
         // Typed text must still succeed even if it mentions "remove"
         let typed = parse::plan("Type remove the file", &mut cat, Some(fixed_now()), true, None);
         assert_eq!(typed["ok"], json!(true));
         assert_eq!(typed["actions"][0]["text"], json!("remove the file"));
+    }
+
+    #[test]
+    fn test_lock_stops_remaining_executor_actions() {
+        struct Rec(Vec<String>);
+        impl ActionRunner for Rec {
+            fn start(&mut self, argv: &[String]) -> bool {
+                self.0.push(format!("start:{}", argv.join(" ")));
+                true
+            }
+            fn call(&mut self, argv: &[String]) -> Option<String> {
+                self.0.push(format!("call:{}", argv.join(" ")));
+                Some(String::new())
+            }
+            fn query(&mut self, _argv: &[String]) -> Option<String> {
+                None
+            }
+            fn x11(&mut self, _msg: &str, _xid: u32, _values: &[u32]) -> bool {
+                false
+            }
+        }
+        let mut cat = fixture_catalog();
+        let plan = parse::plan(
+            "Lock the computer. Open Chrome.",
+            &mut cat,
+            Some(fixed_now()),
+            true,
+            None,
+        );
+        assert_eq!(plan["actions"].as_array().unwrap().len(), 2);
+        let mut rec = Rec(Vec::new());
+        let mut ex = Executor::new(Some(true), None, Some(&mut rec));
+        let res = ex.run(&plan, &cat);
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(rec.0, vec!["call:loginctl lock-session"]);
+        assert_eq!(res["did"].as_array().unwrap().len(), 1);
     }
 
     #[test]

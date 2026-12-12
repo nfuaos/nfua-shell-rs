@@ -618,7 +618,7 @@ fn rewrite_percent_of(input: &str) -> String {
                     j += 1;
                 }
                 let rest = &input[j..];
-                let kw_len = if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("of") {
+                let kw_len = if rest.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("of")) {
                     Some(2)
                 } else if rest.starts_with("від") || rest.starts_with("ВІД") || rest.starts_with("Від") {
                     Some("від".len())
@@ -789,7 +789,7 @@ fn format_bases_summary(n: i128) -> String {
 
 fn split_conversion_last(s: &str) -> Option<(&str, &str)> {
     // Find the last occurrence of whitespace + (to|in|as|->|→) + whitespace
-    let lower = s.to_lowercase();
+    let lower = s.to_ascii_lowercase();
     let mut best: Option<(usize, usize)> = None;
     let seps = [" to ", " in ", " as ", " -> ", " → "];
     for sep in seps {
@@ -928,7 +928,7 @@ fn linear_unit(tok: &str) -> Option<(&'static str, &'static str, f64)> {
         "wh" => ("eng", "Wh", 3600.0),
         "kwh" => ("eng", "kWh", 3.6e6),
         "mwh" => ("eng", "MWh", 3.6e9),
-        "btu" => ("eng", "BTU", 1055.055_852_62),
+        "btu" => ("eng", "BTU", 1_055.055_852_62),
         // Speed (m/s)
         "m/s" | "mps" => ("spd", "m/s", 1.0),
         "km/h" | "kmh" | "kph" => ("spd", "km/h", 1.0 / 3.6),
@@ -966,7 +966,7 @@ fn linear_unit(tok: &str) -> Option<(&'static str, &'static str, f64)> {
         "ha" | "hectare" => ("area", "ha", 1e4),
         "ft2" | "ft^2" | "sqft" => ("area", "ft²", 0.092_903_04),
         "mi2" | "sqmi" => ("area", "mi²", 2_589_988.110_336),
-        "acre" | "acres" => ("area", "acre", 4046.856_422_4),
+        "acre" | "acres" => ("area", "acre", 4_046.856_422_4),
         // Volume (L)
         "ml" => ("vol", "mL", 1e-3),
         "l" | "liter" | "liters" | "litre" | "litres" => ("vol", "L", 1.0),
@@ -984,7 +984,7 @@ fn linear_unit(tok: &str) -> Option<(&'static str, &'static str, f64)> {
         "mpa" => ("pres", "MPa", 1e6),
         "bar" => ("pres", "bar", 1e5),
         "mbar" => ("pres", "mbar", 100.0),
-        "psi" => ("pres", "psi", 6894.757_293_168),
+        "psi" => ("pres", "psi", 6_894.757_293_168),
         "atm" => ("pres", "atm", 101_325.0),
         "mmhg" => ("pres", "mmHg", 133.322_387_415),
         "torr" => ("pres", "Torr", 101_325.0 / 760.0),
@@ -1432,5 +1432,13 @@ mod tests {
         assert_eq!(evaluate("-7//-2").map(|r| r.value), Some("3".into()));
         assert_eq!(evaluate("-7//2").map(|r| r.value), Some("-4".into()));
         assert!(evaluate("round(1, 13)").is_none());
+    }
+
+    #[test]
+    fn test_utf8_percent_currency_and_kelvin_never_panic() {
+        for q in ["20% ₴", "5%€", "10%…", "100K to C", "50 K in F"] {
+            let r = std::panic::catch_unwind(|| evaluate(q));
+            assert!(r.is_ok(), "calc::evaluate panicked on {q:?}");
+        }
     }
 }

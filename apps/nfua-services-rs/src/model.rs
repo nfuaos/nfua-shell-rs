@@ -315,6 +315,7 @@ pub struct WarningSpec {
 pub struct Service {
     pub scope: Scope,
     pub name: String,
+    pub names: Vec<String>,
     pub display: String,
     pub description: String,
     pub long_desc: String,
@@ -365,6 +366,7 @@ impl Service {
         Self {
             scope,
             name,
+            names: Vec::new(),
             display,
             description: String::new(),
             long_desc: String::new(),
@@ -409,6 +411,21 @@ impl Service {
 
     pub fn id(&self) -> String {
         format!("{}:{}", self.scope.as_str(), self.name)
+    }
+
+    pub fn all_names(&self) -> Vec<String> {
+        let mut out = vec![self.name.clone()];
+        for n in &self.names {
+            if !n.is_empty() && !out.iter().any(|x| x == n) {
+                out.push(n.clone());
+            }
+        }
+        if let Some(frag_name) = Path::new(&self.fragment).file_name().and_then(|n| n.to_str()) {
+            if !frag_name.is_empty() && !out.iter().any(|x| x == frag_name) {
+                out.push(frag_name.to_string());
+            }
+        }
+        out
     }
 
     pub fn status(&self) -> &'static str {
@@ -926,11 +943,15 @@ const DEP_KEYS: &[&str] = &[
     "Wants",
     "BindsTo",
     "PartOf",
+    "Upholds",
     "RequiredBy",
     "RequisiteOf",
     "WantedBy",
     "BoundBy",
     "ConsistsOf",
+    "UpheldBy",
+    "Conflicts",
+    "ConflictedBy",
     "After",
     "Before",
     "TriggeredBy",
@@ -940,6 +961,10 @@ const DEP_KEYS: &[&str] = &[
 pub fn finish_service(mgr: &Manager, s: &mut Service, apps: &[ShellAppInfo]) {
     if let Some(ref upath) = s.path {
         if let Ok(uprops) = mgr.get_all_props(upath, UNIT_IFACE) {
+            let names = get_str_vec(&uprops, "Names");
+            if !names.is_empty() {
+                s.names = names;
+            }
             if let Some(d) = get_str(&uprops, "Description") {
                 if !d.is_empty() {
                     s.description = d;
@@ -1035,14 +1060,24 @@ pub fn finish_service(mgr: &Manager, s: &mut Service, apps: &[ShellAppInfo]) {
         .as_ref()
         .filter(|a| a.kind == "resident")
         .map(|a| a.id.as_str());
-    s.protected = protect::warning_reason(mgr.scope, &s.name, resident_id);
+    let all = s.all_names();
+    let all_refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    s.protected = protect::warning_reason_for(mgr.scope, &all_refs, resident_id);
     if s.protected.is_none() && s.is_shell && s.shell_app.is_none() && s.name.starts_with("nfua-") {
         s.protected = Some(
             "a part of this shell that the shell tool does not list yet: it stops working until it is started again (its own project's README says how)".into(),
         );
     }
-    s.blocks = protect::hard_blocks(mgr.scope, &s.name);
-    s.critical = protect::is_critical(mgr.scope, &s.name);
+    s.blocks = protect::hard_blocks_for(mgr.scope, &all_refs);
+    for c in s.dep_list("Conflicts").iter().chain(s.dep_list("ConflictedBy")) {
+        if let Some(why) = protect::hard_blocks(mgr.scope, c).get("stop") {
+            let msg = format!("starting {} conflicts with {c} ({why})", s.name);
+            s.blocks.entry("start".into()).or_insert_with(|| msg.clone());
+            s.blocks.entry("restart".into()).or_insert(msg);
+            break;
+        }
+    }
+    s.critical = protect::is_critical_for(mgr.scope, &all_refs);
     if let Some(ref a) = s.shell_app {
         s.long_desc = format!("NFUA shell: {}", a.name);
     }
@@ -1052,10 +1087,13 @@ pub fn read_scope(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Service>, 
     let units = mgr.list_units()?;
     let files = mgr.list_unit_files()?;
     let mut map: HashMap<String, Service> = HashMap::with_capacity(units.len() + files.len());
+    let mut aliases: HashSet<String> = HashSet::new();
 
     for u in units {
-        let (name, desc, load, active, sub, _follow, path, _jid, jtype, _jpath) = u;
-        if load == "not-found" && active == "inactive" {
+        let (name, desc, load, active, sub, follow, path, _jid, jtype, _jpath) = u;
+        if (load == "not-found" && active == "inactive")
+            || (!follow.is_empty() && follow != name)
+        {
             continue;
         }
         let mut s = Service::new(mgr.scope, name.clone());
@@ -1074,7 +1112,10 @@ pub fn read_scope(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Service>, 
             .and_then(|n| n.to_str())
             .unwrap_or(&fpath)
             .to_string();
-        if name.ends_with("@.service") {
+        if name.ends_with("@.service") || state == "alias" {
+            if state == "alias" {
+                aliases.insert(name);
+            }
             continue;
         }
         let s = map.entry(name.clone()).or_insert_with(|| {
@@ -1091,6 +1132,9 @@ pub fn read_scope(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Service>, 
             svc
         });
         s.file_state = state;
+    }
+    for alias in aliases {
+        map.remove(&alias);
     }
 
     let mut list: Vec<Service> = map.into_values().collect();
@@ -1126,10 +1170,13 @@ pub fn read_scope_fast(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Servi
     let units = mgr.list_units()?;
     let files = mgr.list_unit_files()?;
     let mut map: HashMap<String, Service> = HashMap::with_capacity(units.len() + files.len());
+    let mut aliases: HashSet<String> = HashSet::new();
 
     for u in units {
-        let (name, desc, load, active, sub, _follow, path, _jid, jtype, _jpath) = u;
-        if load == "not-found" && active == "inactive" {
+        let (name, desc, load, active, sub, follow, path, _jid, jtype, _jpath) = u;
+        if (load == "not-found" && active == "inactive")
+            || (!follow.is_empty() && follow != name)
+        {
             continue;
         }
         let mut s = Service::new(mgr.scope, name.clone());
@@ -1148,7 +1195,10 @@ pub fn read_scope_fast(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Servi
             .and_then(|n| n.to_str())
             .unwrap_or(&fpath)
             .to_string();
-        if name.ends_with("@.service") {
+        if name.ends_with("@.service") || state == "alias" {
+            if state == "alias" {
+                aliases.insert(name);
+            }
             continue;
         }
         let s = map.entry(name.clone()).or_insert_with(|| {
@@ -1165,6 +1215,9 @@ pub fn read_scope_fast(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Servi
             svc
         });
         s.file_state = state;
+    }
+    for alias in aliases {
+        map.remove(&alias);
     }
 
     let mut list: Vec<Service> = map.into_values().collect();
@@ -1190,9 +1243,11 @@ pub fn read_scope_fast(mgr: &Manager, apps: &[ShellAppInfo]) -> Result<Vec<Servi
             .as_ref()
             .filter(|a| a.kind == "resident")
             .map(|a| a.id.as_str());
-        s.protected = protect::warning_reason(mgr.scope, &s.name, resident_id);
-        s.blocks = protect::hard_blocks(mgr.scope, &s.name);
-        s.critical = protect::is_critical(mgr.scope, &s.name);
+        let all = s.all_names();
+        let all_refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        s.protected = protect::warning_reason_for(mgr.scope, &all_refs, resident_id);
+        s.blocks = protect::hard_blocks_for(mgr.scope, &all_refs);
+        s.critical = protect::is_critical_for(mgr.scope, &all_refs);
         if let Some(ref a) = s.shell_app {
             s.long_desc = format!("NFUA shell: {}", a.name);
         }
@@ -1240,6 +1295,7 @@ pub fn scan_fast(sys_mgr: &Manager, usr_mgr: &Manager) -> ScanResult {
 
 pub fn read_one(mgr: &Manager, old: &Service, path: &str, apps: &[ShellAppInfo]) -> Service {
     let mut s = Service::new(old.scope, old.name.clone());
+    s.names = old.names.clone();
     s.path = Some(path.to_string());
     s.file_state = old.file_state.clone();
     s.fragment = old.fragment.clone();
@@ -1805,7 +1861,7 @@ pub fn export_services_to_file(services: &[&Service], path: &Path) -> Result<(),
 /// Read the last `max_lines` compact journal entries for `unit` via `journalctl`.
 ///
 /// Returns `(is_dry_run, lines)`: skipped completely inside test harnesses, stand-in managers,
-/// or automation (`CLAUDE*` / `ANTIGRAVITY*`) sessions so tests and dry-runs stay isolated.
+/// or automation (agent-session env, see `agent_gate`) sessions so tests and dry-runs stay isolated.
 pub fn read_journal_tail(
     scope: Scope,
     unit: &str,
@@ -1933,5 +1989,36 @@ mod tests {
         let deps = running_dependents(&all, &cups);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "cups-browsed.service");
+    }
+
+    #[test]
+    fn test_alias_names_and_conflict_hard_blocks() {
+        let mut s = Service::new(Scope::System, "dbus-org.freedesktop.alias.service".into());
+        s.names = vec![
+            "dbus-org.freedesktop.alias.service".into(),
+            "systemd-logind.service".into(),
+        ];
+        let all = s.all_names();
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        s.blocks = protect::hard_blocks_for(Scope::System, &refs);
+        assert!(s.blocks.contains_key("stop"));
+        assert!(s.blocks.contains_key("restart"));
+        assert!(protect::is_critical_for(Scope::System, &refs));
+
+        let mut pq = Service::new(Scope::System, "plymouth-quit.service".into());
+        pq.deps
+            .insert("ConflictedBy".into(), vec!["lightdm.service".into()]);
+        let found_stop: Option<String> = pq
+            .dep_list("Conflicts")
+            .iter()
+            .chain(pq.dep_list("ConflictedBy"))
+            .find_map(|c| protect::hard_blocks(Scope::System, c).get("stop").cloned());
+        if let Some(why) = found_stop {
+            pq.blocks.insert("start".into(), why.clone());
+            pq.blocks.insert("restart".into(), why);
+        }
+        let al = pq.allowed();
+        assert!(!al["start"].0);
+        assert!(!al["restart"].0);
     }
 }

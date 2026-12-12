@@ -213,6 +213,7 @@ pub fn apply_normal_hints(
 }
 
 /// Configure position & size and raise/activate the window cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn position_and_raise(
     conn: &RustConnection,
     root: Window,

@@ -1,11 +1,18 @@
 //! System Properties (`nfua-sysprop-rs`) — 1:1 native Rust drop-in replacement for `nfua-sysprop`.
 
 mod envd;
+mod i18n;
 mod idle;
 mod keymap;
 mod palette;
 mod rules;
 mod sysbus;
+mod remote_ssh;
+mod ssh_connect;
+mod ssh_firewall;
+mod ssh_install;
+#[cfg(test)]
+mod test_bus;
 mod sysinfo;
 mod ui_dialogs;
 mod ui_main;
@@ -386,6 +393,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    i18n::reload();
     ExitCode::from((run_main() & 0xff) as u8)
 }
 
@@ -422,6 +430,9 @@ mod tests {
             fs::create_dir_all(cfg.join("nfua").join("shell")).unwrap();
             fs::create_dir_all(cfg.join("environment.d")).unwrap();
             fs::create_dir_all(&rt).unwrap();
+            // A private runtime dir (0700), or the app falls back to the shared one and two
+            // parallel live tests reach each other's window through one IPC socket.
+            fs::set_permissions(&rt, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             fs::create_dir_all(fake_sys.join("etc").join("default").join("grub.d")).unwrap();
             fs::create_dir_all(fake_sys.join("etc").join("samba")).unwrap();
             fs::create_dir_all(fake_sys.join("proc").join("sys").join("kernel")).unwrap();
@@ -518,6 +529,15 @@ mod tests {
         }
     }
 
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn bin() -> PathBuf {
         let target = env::var_os("CARGO_TARGET_DIR")
             .filter(|v| !v.is_empty())
@@ -531,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_list_json_and_claude_readonly_gate() {
+    fn test_cli_list_json_and_agent_readonly_gate() {
         let exe = bin();
         if !exe.is_file() {
             return;
@@ -552,7 +572,7 @@ mod tests {
         let uvars = v["user_variables"].as_array().unwrap();
         assert!(uvars.iter().any(|r| r["name"] == "DEMO_VAR" && r["value"] == "hello_nfua"));
 
-        // --set-mitigations MUST refuse under CLAUDE* gate (exit 1)
+        // --set-mitigations MUST refuse under the agent-session gate (exit 1)
         let mut c2 = Command::new(&exe);
         te.apply_cmd(&mut c2);
         c2.env("CLAUDE_CODE", "1");
@@ -650,7 +670,8 @@ mod tests {
             .args(["--tab", "name"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = child_cmd.spawn().unwrap();
+        let mut child_guard = ChildGuard(child_cmd.spawn().unwrap());
+        let child = &mut child_guard.0;
 
         // Wait until --status reports running: true
         let dl = Instant::now() + Duration::from_secs(5);
@@ -724,6 +745,7 @@ mod tests {
             let _ = child.wait();
             panic!("nfua-sysprop-rs did not exit after --quit");
         }
+        let _ = child.wait();
 
         // Verify windows.json geometry was persisted on close
         let win_json = te.cfg.join("nfua").join("sysprop").join("windows.json");
@@ -756,7 +778,8 @@ mod tests {
             .args(["--tab", "name"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = child_cmd.spawn().unwrap();
+        let mut child_guard = ChildGuard(child_cmd.spawn().unwrap());
+        let child = &mut child_guard.0;
 
         // Wait for running
         let dl = Instant::now() + Duration::from_secs(5);
@@ -789,7 +812,7 @@ mod tests {
             if let Ok(c) = x11rb::protocol::xproto::ConnectionExt::get_geometry(&conn, w) {
                 if let Ok(g) = c.reply() {
                     if g.width >= 800 && g.height >= 900 {
-                        target_geom = Some((g.x as i16, g.y as i16));
+                        target_geom = Some((g.x, g.y));
                         break;
                     }
                 }

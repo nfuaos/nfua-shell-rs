@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::ipc;
@@ -141,7 +141,39 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-/// Read window corner radius (`0..=12` logical px) from `nfua/frames/settings.json`.
+/// Resolve a well-known user folder (`DOCUMENTS`, `PICTURES`, `VIDEOS`, `DOWNLOAD`, …)
+/// from `user-dirs.dirs`, falling back to `~/<fallback>` when unset or missing.
+pub fn xdg_user_dir(key: &str, fallback: &str) -> PathBuf {
+    let home = home_dir();
+    let cfg_home = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let raw = fs::read_to_string(cfg_home.join("user-dirs.dirs")).unwrap_or_default();
+    parse_user_dir(&raw, key, &home).unwrap_or_else(|| home.join(fallback))
+}
+
+/// Pure parser for one `XDG_<KEY>_DIR="…"` line of a `user-dirs.dirs` file.
+pub fn parse_user_dir(raw: &str, key: &str, home: &Path) -> Option<PathBuf> {
+    let prefix = format!("XDG_{key}_DIR=");
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(|rest| {
+            let v = rest.trim().trim_matches('"');
+            match v.strip_prefix("$HOME") {
+                Some(tail) => home.join(tail.trim_start_matches('/')),
+                None => PathBuf::from(v),
+            }
+        })
+        // `$HOME` itself means "disabled" for this folder: use the fallback instead.
+        .filter(|p| !p.as_os_str().is_empty() && p != home)
+}
+
+/// Read window corner radius (`0..=12` logical px) from `nfua/frames/config.json`
+/// (with legacy `nfua/frames/settings.json` fallback).
 pub fn read_corner_radius() -> i32 {
     let mut cands = Vec::new();
     if let Ok(p) = env::var("NFUA_FRAMES_SETTINGS") {
@@ -149,12 +181,9 @@ pub fn read_corner_radius() -> i32 {
             cands.push(PathBuf::from(p));
         }
     }
-    cands.push(
-        paths::xdg_base(XdgKind::Config)
-            .join("nfua")
-            .join("frames")
-            .join("settings.json"),
-    );
+    let frames_dir = paths::xdg_base(XdgKind::Config).join("nfua").join("frames");
+    cands.push(frames_dir.join("config.json"));
+    cands.push(frames_dir.join("settings.json"));
     for path in cands {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
@@ -252,14 +281,11 @@ pub fn read_taskbar_alignment(geo: Option<&TaskbarGeo>) -> String {
                         return al.to_string();
                     }
                 }
-                if map.get("style").and_then(|v| v.as_str()) == Some("modern") {
-                    return "center".into();
-                }
-                return "left".into();
+                return "center".into();
             }
         }
     }
-    "left".into()
+    "center".into()
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +361,7 @@ pub fn key_table() -> KeyTable {
     t.insert("width", KeySpec::int(407, 360, 1000, "Classic menu width in logical px"));
     t.insert(
         "right_width",
-        KeySpec::int(151, 120, 320, "Classic right column width in logical px"),
+        KeySpec::int(163, 120, 320, "Classic right column width in logical px"),
     );
     t.insert("height", KeySpec::int(490, 380, 1400, "Classic menu height in logical px"));
     t.insert(
@@ -434,7 +460,7 @@ pub fn classic_preset_spec(preset: SizePreset) -> ClassicPresetSpec {
     match preset {
         SizePreset::Compact => ClassicPresetSpec {
             width: 407,
-            right_width: 151,
+            right_width: 163,
             height: 443,
             row_height: 28,
             icon_size: 22,
@@ -444,7 +470,7 @@ pub fn classic_preset_spec(preset: SizePreset) -> ClassicPresetSpec {
         },
         SizePreset::Normal => ClassicPresetSpec {
             width: 407,
-            right_width: 151,
+            right_width: 163,
             height: 490,
             row_height: 32,
             icon_size: 24,
@@ -454,7 +480,7 @@ pub fn classic_preset_spec(preset: SizePreset) -> ClassicPresetSpec {
         },
         SizePreset::Large => ClassicPresetSpec {
             width: 470,
-            right_width: 170,
+            right_width: 182,
             height: 560,
             row_height: 38,
             icon_size: 30,
@@ -1169,6 +1195,9 @@ impl MenuSettings {
 }
 
 /// Compute screen-px window rect anchored cleanly to taskbar geometry (both Classic & Modern).
+#[cfg(test)]
+pub(crate) static I18N_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn compute_window_rect(
     cfg: &MenuSettings,
     screen_w: i32,

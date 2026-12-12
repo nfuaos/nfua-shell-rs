@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -191,36 +191,6 @@ fn reap_in_background(mut child: std::process::Child) {
         });
     // Thread creation failed: the child is reaped by init once this process exits.
     let _ = spawned;
-}
-
-pub fn run_external_cmd(argv: &[&str]) -> Option<(i32, String, String)> {
-    if argv.is_empty() {
-        return None;
-    }
-    let program: PathBuf = if env::var("NFUA_FONTMGR_LAUNCH_LOG")
-        .ok()
-        .is_some_and(|v| !v.is_empty())
-    {
-        let base = Path::new(argv[0])
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(argv[0]);
-        let key: String = base
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
-            .collect();
-        let stand = env::var(format!("NFUA_FONTMGR_STANDIN_{key}")).ok()?;
-        PathBuf::from(stand)
-    } else {
-        find_in_path(argv[0])?
-    };
-
-    let out = Command::new(program).args(&argv[1..]).output().ok()?;
-    Some((
-        out.status.code().unwrap_or(1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
 }
 
 pub fn cmd_list(args: &[String]) -> i32 {
@@ -408,7 +378,7 @@ mod tests {
                 .ok()
                 .and_then(|s| s.rsplit_once(") ").map(|(_, r)| r.starts_with('Z')))
                 .unwrap_or(false);
-            if !zombie && !Path::new(&stat).exists() {
+            if !zombie && !std::path::Path::new(&stat).exists() {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "child {pid} left as a zombie");

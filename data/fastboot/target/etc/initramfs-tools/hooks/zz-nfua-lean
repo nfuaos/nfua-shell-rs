@@ -1,0 +1,42 @@
+#!/bin/sh
+# NFUA OS start-up image hook (written by nfua-bootctl install).
+# Every image: the boot logo painter and its udev rule.
+# Lean image only: the one-shot fallback record, and no hardware database.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+BOOT_TOML=/etc/nfua/boot.toml
+
+if [ -x /usr/libexec/nfua/nfua-splash ]; then
+	copy_exec /usr/libexec/nfua/nfua-splash /usr/bin/nfua-splash
+	if [ -e /usr/share/nfua/fastboot/90-nfua-splash-initrd.rules ]; then
+		mkdir -p "$DESTDIR/usr/lib/udev/rules.d"
+		cp /usr/share/nfua/fastboot/90-nfua-splash-initrd.rules "$DESTDIR/usr/lib/udev/rules.d/90-nfua-splash.rules"
+	fi
+fi
+
+# the full-driver image keeps everything
+[ "${NFUA_INITRD_FULL:-0}" = 1 ] && exit 0
+grep -qs '^initrd *= *"lean"' "$BOOT_TOML" || exit 0
+
+# one-shot fallback to the full-driver image (systemd-boot mode only; nfua-bootctl writes it)
+if [ -s /var/lib/nfua-boot/oneshot-full.var ]; then
+	mkdir -p "$DESTDIR/etc/nfua-boot"
+	cp /var/lib/nfua-boot/oneshot-full.var "$DESTDIR/etc/nfua-boot/oneshot-full.var"
+	[ -x /usr/bin/chattr ] && copy_exec /usr/bin/chattr /usr/bin/chattr
+fi
+
+# hardware database (about 14 MB): only exotic keymaps need it this early; encrypted systems
+# keep it for the passphrase keyboard
+if ! grep -qs '^luks *= *true' "$BOOT_TOML"; then
+	rm -f "$DESTDIR/usr/lib/udev/hwdb.bin" "$DESTDIR/etc/udev/hwdb.bin"
+fi
+exit 0

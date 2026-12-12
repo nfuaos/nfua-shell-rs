@@ -1,7 +1,9 @@
 //! Exact drop-in settings & CLI control contract matching `nfua-notepad/ctl.py` & `notepad.py`.
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nfua_common_rs::config;
@@ -167,6 +169,32 @@ fn current_date_time_parts() -> (String, String) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeModePref {
+    Plain,
+    Code,
+    Auto,
+}
+
+impl CodeModePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Code => "code",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plain" | "simple" | "classic" | "false" | "0" | "no" | "off" => Some(Self::Plain),
+            "code" | "true" | "1" | "yes" | "on" => Some(Self::Code),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NotepadSettings {
     pub width: i32,
@@ -179,6 +207,7 @@ pub struct NotepadSettings {
     pub zoom: i32,
     pub theme: String, // "follow" | "dark" | "light"
     pub super_mode: bool,
+    pub code_mode: CodeModePref,
     pub restore_unsaved: bool,
     pub keep_on_close: bool,
     pub font_family: Option<String>,
@@ -206,6 +235,7 @@ impl Default for NotepadSettings {
             zoom: 100,
             theme: "follow".to_string(),
             super_mode: false,
+            code_mode: CodeModePref::Plain,
             restore_unsaved: true,
             keep_on_close: false,
             font_family: None,
@@ -234,20 +264,86 @@ pub fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+fn rundir_env_override() -> Option<PathBuf> {
+    env::var("NFUA_NOTEPAD_RUNDIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn rundir() -> PathBuf {
-    if let Ok(d) = env::var("NFUA_NOTEPAD_RUNDIR") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
+    if let Some(d) = rundir_env_override() {
+        return d;
     }
+    let uid = unsafe { libc::geteuid() };
     if let Ok(base) = env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(base);
-        if p.is_dir() {
+        if paths::verify_private_dir(&p, uid) {
             return p.join("nfua").join("notepad");
         }
     }
+    // Never fall back to a predictable world-writable `/tmp/nfua-notepad-<uid>` directory;
+    // keep runtime state inside the user's private state hierarchy.
+    paths::xdg_base(XdgKind::State)
+        .join("nfua")
+        .join("notepad")
+        .join("run")
+}
+
+fn ensure_private_rundir(d: &Path) -> bool {
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/nfua-notepad-{uid}"))
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if builder.create(d).is_err() {
+        return false;
+    }
+    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    paths::verify_private_dir(d, uid)
+}
+
+fn rundir_is_safe(d: &Path, allow_lax_test_perms: bool) -> bool {
+    let uid = unsafe { libc::geteuid() };
+    if paths::verify_private_dir(d, uid) {
+        return true;
+    }
+    if allow_lax_test_perms {
+        if let Ok(meta) = fs::symlink_metadata(d) {
+            return meta.file_type().is_dir() && meta.uid() == uid;
+        }
+    }
+    false
+}
+
+/// Verify `pid` belongs to the current user and its `/proc/<pid>/exe` is NFUA Notepad.
+pub fn is_notepad_pid(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let Ok(pmeta) = fs::metadata(format!("/proc/{pid}")) else {
+        return false;
+    };
+    if pmeta.uid() != uid {
+        return false;
+    }
+    let exe_link = format!("/proc/{pid}/exe");
+    let Ok(target) = fs::read_link(&exe_link) else {
+        return false;
+    };
+    if let (Ok(my_meta), Ok(t_meta)) = (
+        env::current_exe().and_then(fs::metadata),
+        fs::metadata(&exe_link),
+    ) {
+        if my_meta.dev() == t_meta.dev() && my_meta.ino() == t_meta.ino() {
+            return true;
+        }
+    }
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim_end_matches(" (deleted)");
+    matches!(fname, "nfua-notepad" | "nfua-notepad-rs")
 }
 
 fn proc_start_time(pid: i32) -> Option<String> {
@@ -259,21 +355,39 @@ fn proc_start_time(pid: i32) -> Option<String> {
 
 pub fn register_pid() {
     let d = rundir();
-    let _ = fs::create_dir_all(&d);
+    if !ensure_private_rundir(&d) {
+        return;
+    }
     let pid = std::process::id() as i32;
     if let Some(st) = proc_start_time(pid) {
-        let _ = fs::write(d.join(pid.to_string()), st);
+        let p = d.join(pid.to_string());
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+        {
+            let _ = f.write_all(st.as_bytes());
+        }
     }
 }
 
 pub fn unregister_pid() {
     let pid = std::process::id();
-    let _ = fs::remove_file(rundir().join(pid.to_string()));
+    let d = rundir();
+    if rundir_is_safe(&d, rundir_env_override().is_some()) {
+        let _ = fs::remove_file(d.join(pid.to_string()));
+    }
 }
 
 pub fn running_pids() -> Vec<i32> {
     let mut out = Vec::new();
     let d = rundir();
+    if !rundir_is_safe(&d, rundir_env_override().is_some()) {
+        return out;
+    }
     let Ok(rd) = fs::read_dir(&d) else {
         return out;
     };
@@ -285,7 +399,7 @@ pub fn running_pids() -> Vec<i32> {
         let Ok(saved) = fs::read_to_string(&p) else {
             continue;
         };
-        if proc_start_time(pid).as_deref() == Some(saved.trim()) {
+        if proc_start_time(pid).as_deref() == Some(saved.trim()) && is_notepad_pid(pid) {
             out.push(pid);
         } else {
             let _ = fs::remove_file(&p);
@@ -293,6 +407,17 @@ pub fn running_pids() -> Vec<i32> {
     }
     out.sort_unstable();
     out
+}
+
+fn send_signal_to_running(sig: libc::c_int) {
+    let self_pid = std::process::id() as i32;
+    for pid in running_pids() {
+        if pid != self_pid && is_notepad_pid(pid) {
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        }
+    }
 }
 
 impl NotepadSettings {
@@ -336,6 +461,24 @@ impl NotepadSettings {
         }
         if let Some(v) = raw.get("super").and_then(Value::as_bool) {
             s.super_mode = v;
+            if v {
+                s.code_mode = CodeModePref::Code;
+            }
+        }
+        if let Some(v) = raw.get("code_mode") {
+            match v {
+                Value::Bool(b) => {
+                    s.code_mode = if *b { CodeModePref::Code } else { CodeModePref::Plain };
+                    s.super_mode = *b;
+                }
+                Value::String(st) => {
+                    if let Some(cm) = CodeModePref::from_str_opt(st) {
+                        s.code_mode = cm;
+                        s.super_mode = cm == CodeModePref::Code;
+                    }
+                }
+                _ => {}
+            }
         }
         if let Some(v) = raw.get("restore_unsaved").and_then(Value::as_bool) {
             s.restore_unsaved = v;
@@ -401,6 +544,14 @@ impl NotepadSettings {
         let _ = config::merge_write(&path, &changes, &[], true);
     }
 
+    pub fn initial_code_mode(&self, is_code_file: bool) -> bool {
+        match self.code_mode {
+            CodeModePref::Code => true,
+            CodeModePref::Auto => is_code_file || self.super_mode,
+            CodeModePref::Plain => self.super_mode,
+        }
+    }
+
     pub fn view_json(&self) -> Value {
         json!({
             "wrap": self.wrap,
@@ -408,6 +559,7 @@ impl NotepadSettings {
             "zoom": self.zoom,
             "theme": self.theme,
             "super": self.super_mode,
+            "code_mode": self.code_mode.as_str(),
             "restore_unsaved": self.restore_unsaved,
             "keep_on_close": self.keep_on_close,
             "font_family": self.font_family,
@@ -435,7 +587,13 @@ const KEY_HELP: &[(&str, &str, &str, &str)] = &[
         "false",
         "old View > Dark Theme: true = theme dark, false = follow the shell",
     ),
-    ("super", "on/off", "false", "View > Super User Mode"),
+    ("super", "on/off", "false", "View > Code Mode (legacy alias)"),
+    (
+        "code_mode",
+        "plain, code, auto",
+        "\"plain\"",
+        "View > Code Mode / menubar Plain|Code pill toggle",
+    ),
     (
         "restore_unsaved",
         "on/off",
@@ -550,12 +708,31 @@ pub fn try_cli(args: &[String]) -> Option<i32> {
 
             let mut changes = Map::new();
             match key {
-                "wrap" | "statusbar" | "super" | "restore_unsaved" | "keep_on_close" => {
+                "wrap" | "statusbar" | "restore_unsaved" | "keep_on_close" => {
                     let Some(b) = parse_bool(val_str) else {
                         eprintln!("bad value: {key} must be true/false");
                         return Some(2);
                     };
                     changes.insert(key.to_string(), Value::Bool(b));
+                }
+                "super" => {
+                    let Some(b) = parse_bool(val_str) else {
+                        eprintln!("bad value: super must be true/false");
+                        return Some(2);
+                    };
+                    changes.insert("super".to_string(), Value::Bool(b));
+                    changes.insert(
+                        "code_mode".to_string(),
+                        Value::String(if b { "code" } else { "plain" }.to_string()),
+                    );
+                }
+                "code_mode" => {
+                    let Some(cm) = CodeModePref::from_str_opt(val_str) else {
+                        eprintln!("bad value: code_mode must be plain, code, or auto");
+                        return Some(2);
+                    };
+                    changes.insert("code_mode".to_string(), Value::String(cm.as_str().to_string()));
+                    changes.insert("super".to_string(), Value::Bool(cm == CodeModePref::Code));
                 }
                 "dark" => {
                     let Some(b) = parse_bool(val_str) else {
@@ -625,19 +802,11 @@ pub fn try_cli(args: &[String]) -> Option<i32> {
                 eprintln!("save error: {e}");
                 return Some(1);
             }
-            for pid in running_pids() {
-                unsafe {
-                    libc::kill(pid, libc::SIGUSR1);
-                }
-            }
+            send_signal_to_running(libc::SIGUSR1);
             Some(0)
         }
         "--quit" => {
-            for pid in running_pids() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
+            send_signal_to_running(libc::SIGTERM);
             Some(0)
         }
         _ => None,

@@ -294,7 +294,8 @@ pub fn draw_toggle_switch_clipped(
     if w <= 0 || h <= 0 || y + h <= clip_top || y >= clip_bot {
         return;
     }
-    let r = h as f32 * 0.5;
+    let rounded = pal.corner_style.is_rounded();
+    let r = if rounded { h as f32 * 0.5 } else { 0.0 };
     let track_col = if !enabled {
         if on {
             // Muted accent blend when disabled + ON
@@ -325,15 +326,22 @@ pub fn draw_toggle_switch_clipped(
     };
     let knob_cy = y as f32 + r;
     let knob_col = if enabled && on {
-        pal.accent_ink
+        nfua_common_rs::theme::contrast_ink(track_col)
     } else if enabled {
-        pal.toggle_knob
+        pal.toggle_off_knob
     } else if pal.light {
         (0xf4, 0xf6, 0xf9)
     } else {
         (0xaa, 0xb0, 0xbc)
     };
-    fill_circle_clipped(surf, knob_cx, knob_cy, knob_r, knob_col, clip_top, clip_bot);
+    if rounded {
+        fill_circle_clipped(surf, knob_cx, knob_cy, knob_r, knob_col, clip_top, clip_bot);
+    } else {
+        let pad_i = (h / 8).max(2);
+        let ksz = (h - pad_i * 2).max(4);
+        let kx = if on { x + w - pad_i - ksz } else { x + pad_i };
+        fill_rounded_rect_clipped(surf, kx, y + pad_i, ksz, ksz, 0.0, knob_col, clip_top, clip_bot);
+    }
 }
 
 /// Draw an anti-aliased line segment from `(x0, y0)` to `(x1, y1)` with width `thickness`.
@@ -669,6 +677,7 @@ pub fn draw_admin_shield(
 }
 
 /// Draw a crisp square checkbox at `(x, y)` of size `sz`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_checkbox(
     surf: &mut ShmSurface,
     x: i32,
@@ -680,7 +689,11 @@ pub fn draw_checkbox(
     pal: &Palette,
 ) {
     let st = (sz / 12).max(1);
-    let r = (sz as f32 * 0.20).min(4.0);
+    let r = if pal.corner_style.is_rounded() {
+        (sz as f32 * 0.20).min(4.0)
+    } else {
+        0.0
+    };
     let bh = surf.height() as i32;
     if checked {
         let fill = if enabled {
@@ -744,7 +757,7 @@ pub fn set_window_icon(conn: &RustConnection, win: Window, icons: &mut IconLoade
     let mut data: Vec<u32> = Vec::with_capacity(2 + (pix.w * pix.h) as usize);
     data.push(pix.w);
     data.push(pix.h);
-    for px in pix.rgba.chunks_exact(4) {
+    for px in pix.rgba.as_chunks::<4>().0 {
         let r = px[0] as u32;
         let g = px[1] as u32;
         let b = px[2] as u32;

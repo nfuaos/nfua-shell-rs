@@ -6,8 +6,10 @@ use nfua_common_rs::assets;
 use nfua_common_rs::icon_loader::{self, IconPixmap};
 use std::collections::HashMap;
 
+type IconCacheKey = (String, u32, (u8, u8, u8));
+
 pub struct SlotIcons {
-    cache: HashMap<(String, u32, (u8, u8, u8)), IconPixmap>,
+    cache: HashMap<IconCacheKey, IconPixmap>,
 }
 
 impl Default for SlotIcons {
@@ -40,7 +42,7 @@ impl SlotIcons {
 }
 
 fn tint_pixmap(mut pix: IconPixmap, rgb: (u8, u8, u8)) -> IconPixmap {
-    for px in pix.rgba.chunks_exact_mut(4) {
+    for px in pix.rgba.as_chunks_mut::<4>().0 {
         if px[3] > 0 {
             px[0] = rgb.0;
             px[1] = rgb.1;
@@ -138,7 +140,7 @@ pub fn to_net_wm_icon(pix: &IconPixmap) -> Vec<u32> {
     let mut out = Vec::with_capacity(2 + (pix.w as usize) * (pix.h as usize));
     out.push(pix.w);
     out.push(pix.h);
-    for ch in pix.rgba.chunks_exact(4) {
+    for ch in pix.rgba.as_chunks::<4>().0 {
         let a = ch[3] as u32;
         let r = ch[0] as u32;
         let g = ch[1] as u32;

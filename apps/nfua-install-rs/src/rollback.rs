@@ -446,33 +446,46 @@ pub fn load_apt_history(root: Option<&Path>, limit: usize) -> Vec<AptHistoryEntr
 }
 
 /// Build a safe APT `PlanRequest` to revert an APT history transaction (removes newly installed
-/// non-critical packages and reinstalls removed/previous versions where available).
+/// non-critical packages and reinstalls removed/previous versions via structured `versions` pins).
 pub fn build_history_revert_request(entry: &AptHistoryEntry) -> Result<PlanRequest, String> {
     let mut to_install = Vec::new();
     let mut to_remove = Vec::new();
+    let mut versions = std::collections::BTreeMap::new();
     let mut accept_downgrade = Vec::new();
 
     for p in &entry.upgrade {
         if let Some(ref old_ver) = p.from {
             let bare = p.name.split(':').next().unwrap_or(&p.name);
-            if aptplan::valid_package(&p.name) {
-                to_install.push(format!("{}={old_ver}", p.name));
-                accept_downgrade.push(bare.to_string());
+            if aptplan::valid_package(&p.name) && aptplan::valid_version(old_ver) {
+                if !to_install.contains(&p.name) {
+                    to_install.push(p.name.clone());
+                }
+                versions.insert(p.name.clone(), old_ver.clone());
+                if !accept_downgrade.iter().any(|x| x == bare) {
+                    accept_downgrade.push(bare.to_string());
+                }
             }
         }
     }
     for p in &entry.remove {
         if aptplan::valid_package(&p.name) {
-            if let Some(ref old_ver) = p.from {
-                to_install.push(format!("{}={old_ver}", p.name));
-            } else {
+            if !to_install.contains(&p.name) {
                 to_install.push(p.name.clone());
+            }
+            if let Some(ref old_ver) = p.from {
+                if aptplan::valid_version(old_ver) {
+                    versions.insert(p.name.clone(), old_ver.clone());
+                }
             }
         }
     }
     for p in &entry.install {
         let bare = p.name.split(':').next().unwrap_or(&p.name);
-        if aptplan::valid_package(&p.name) && aptplan::critical_packages([bare]).is_empty() {
+        if aptplan::valid_package(&p.name)
+            && aptplan::critical_packages([bare]).is_empty()
+            && !to_install.iter().any(|x| x.split(':').next().unwrap_or(x) == bare)
+            && !to_remove.contains(&p.name)
+        {
             to_remove.push(p.name.clone());
         }
     }
@@ -492,9 +505,17 @@ pub fn build_history_revert_request(entry: &AptHistoryEntry) -> Result<PlanReque
     Ok(PlanRequest {
         op: op.to_string(),
         packages: if op == "remove" { to_remove.clone() } else { to_install },
+        versions: if op == "remove" {
+            std::collections::BTreeMap::new()
+        } else {
+            versions
+        },
         remove: if op == "change" { to_remove } else { Vec::new() },
         deb: None,
+        deb_sha256: None,
         accept_remove: Vec::new(),
         accept_downgrade,
+        licence_accepted: false,
+        licence_ask_live: false,
     })
 }

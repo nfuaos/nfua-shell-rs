@@ -10,6 +10,7 @@
 //! - SFNT / TTC / WOFF header & name/OS2/DSIG/GSUB/GPOS table reader (seeks only needed tables)
 //! - Strict `NFUA_FONTMGR_TEST=1` write fence refusing any write to real HOME paths.
 
+use nfua_common_rs::i18n;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -161,6 +162,93 @@ pub fn inside(path: &Path, folder: &Path) -> bool {
     let p = resolve_realpath(path);
     let f = resolve_realpath(folder);
     p == f || p.starts_with(&f)
+}
+
+fn is_clean_abs_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || !path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+fn is_valid_fc_font_file(path: &Path) -> bool {
+    if !is_clean_abs_path(path) || !is_font_ext(path) {
+        return false;
+    }
+    fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn is_strictly_inside_user_dir(path: &Path) -> bool {
+    let p = resolve_realpath(path);
+    user_dirs().iter().any(|d| {
+        let f = resolve_realpath(d);
+        p != f && p.starts_with(&f)
+    })
+}
+
+fn validate_user_font_target(path: &Path) -> Result<(), Refused> {
+    if !is_clean_abs_path(path) {
+        return Err(Refused(format!(
+            "refusing non-canonical font path: {}",
+            path.display()
+        )));
+    }
+    if !is_font_ext(path) {
+        return Err(Refused(format!(
+            "refusing non-font file: {}",
+            path.display()
+        )));
+    }
+    if !is_strictly_inside_user_dir(path) {
+        return Err(Refused(format!(
+            "refusing path outside or equal to user font folder: {}",
+            path.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| Refused(e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(Refused(format!(
+            "refusing folder, symlink, or special file: {}",
+            path.display()
+        )));
+    }
+    // Verify no symlink exists between the user font directory and `path`.
+    let matching_root = user_dirs()
+        .into_iter()
+        .find(|d| {
+            let rd = resolve_realpath(d);
+            let rp = resolve_realpath(path);
+            rp != rd && rp.starts_with(&rd)
+        });
+    if let Some(root) = matching_root {
+        let root_real = resolve_realpath(&root);
+        if let Ok(rel) = path.strip_prefix(&root).or_else(|_| path.strip_prefix(&root_real)) {
+            let mut cur = root;
+            for comp in rel.components() {
+                if let std::path::Component::Normal(part) = comp {
+                    cur.push(part);
+                    if let Ok(m) = fs::symlink_metadata(&cur) {
+                        if m.file_type().is_symlink() {
+                            return Err(Refused(format!(
+                                "refusing symlink component in font path: {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn is_user_file(path: &Path) -> bool {
@@ -328,7 +416,10 @@ fn parse_fc_output(text: &str, hidden: bool) -> Vec<Face> {
     let mut faces = Vec::new();
     for line in text.lines() {
         let p: Vec<&str> = line.split(SEP).collect();
-        if p.len() < 16 || p[0].is_empty() || p[2].is_empty() {
+        if p.len() != 16 || p[0].is_empty() || p[2].is_empty() {
+            continue;
+        }
+        if !is_valid_fc_font_file(Path::new(p[2])) {
             continue;
         }
         if p[13].trim().eq_ignore_ascii_case("true") {
@@ -379,6 +470,7 @@ pub fn scan_file(path: &Path) -> Vec<Face> {
     let Ok(out) = Command::new("fc-scan")
         .arg("--format")
         .arg(FC_FORMAT)
+        .arg("--")
         .arg(path)
         .output()
     else {
@@ -541,7 +633,7 @@ fn zlib_uncompress(raw: &[u8], orig_len: usize) -> Option<Vec<u8>> {
 fn decode_name_string(platform: u16, _encoding: u16, raw: &[u8]) -> String {
     if platform == 0 || platform == 3 {
         let mut units = Vec::with_capacity(raw.len() / 2);
-        for pair in raw.chunks_exact(2) {
+        for pair in raw.as_chunks::<2>().0 {
             units.push(u16::from_be_bytes([pair[0], pair[1]]));
         }
         String::from_utf16_lossy(&units)
@@ -780,6 +872,38 @@ pub fn designer(face: &Face, info: Option<&FontInfo>) -> String {
     }
 }
 
+pub fn kind_text_ui(info: &FontInfo, path: &str) -> String {
+    if nfua_common_rs::i18n::current_locale() == "en" {
+        return kind_text(info, path);
+    }
+    let mut bits = Vec::new();
+    if info.layout {
+        bits.push(i18n::tr("OpenType Layout"));
+    }
+    if info.signed {
+        bits.push(i18n::tr("Digitally Signed"));
+    }
+    if info.outlines == "TrueType" {
+        bits.push(i18n::tr("TrueType Outlines"));
+    } else if info.outlines == "CFF" {
+        bits.push(i18n::tr("PostScript Outlines"));
+    }
+    if bits.is_empty() {
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let fallback = match ext.as_str() {
+            "woff2" => i18n::tr("WOFF2 web font"),
+            "woff" => i18n::tr("WOFF web font"),
+            _ => i18n::tr("Font file"),
+        };
+        bits.push(fallback);
+    }
+    bits.join(", ")
+}
+
 pub fn kind_text(info: &FontInfo, path: &str) -> String {
     let mut bits = Vec::new();
     if info.layout {
@@ -920,6 +1044,7 @@ pub fn owners(paths: &[String]) -> HashMap<String, Option<String>> {
     }
     if let Ok(res) = Command::new(&cmd)
         .arg("-S")
+        .arg("--")
         .args(&args)
         .env("LC_ALL", "C")
         .output()
@@ -968,6 +1093,37 @@ pub fn owners(paths: &[String]) -> HashMap<String, Option<String>> {
     out
 }
 
+pub fn delete_reason_ui(path: &str, package: Option<&str>) -> String {
+    if i18n::current_locale() != "uk" {
+        return delete_reason(path, package);
+    }
+    if let Some(pkg) = package {
+        let scripts = script_owners_map();
+        let rp = resolve_realpath(Path::new(path));
+        let by_script = rp
+            .parent()
+            .and_then(|d| scripts.get(&d.to_string_lossy().into_owned()))
+            .is_some_and(|p| p == pkg);
+        if by_script {
+            format!(
+                "Це системний шрифт, установлений пакунком «{pkg}». Системні шрифти тут доступні лише для читання; щоб вилучити його, видаліть цей пакунок у «Встановлені програми»."
+            )
+        } else {
+            format!(
+                "Це системний шрифт із пакунка «{pkg}». Системні шрифти тут доступні лише для читання; щоб вилучити його, видаліть цей пакунок у «Встановлені програми»."
+            )
+        }
+    } else {
+        let parent = Path::new(path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        format!(
+            "Це системний шрифт ({parent}), розташований поза вашою текою шрифтів. Системні шрифти тут доступні лише для читання."
+        )
+    }
+}
+
 pub fn delete_reason(path: &str, package: Option<&str>) -> String {
     if let Some(pkg) = package {
         let scripts = script_owners_map();
@@ -1002,6 +1158,13 @@ pub fn delete_reason(path: &str, package: Option<&str>) -> String {
 // Hide / Show (60-nfua-fontmgr-hidden.conf)
 // ---------------------------------------------------------------------------
 
+fn has_forbidden_xml_control(s: &str) -> bool {
+    s.chars().any(|c| {
+        let code = c as u32;
+        code == 0x7f || (code < 0x20 && c != '\t' && c != '\n' && c != '\r')
+    })
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1010,6 +1173,10 @@ fn xml_escape(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("&#10;"),
+            '\t' => out.push_str("&#9;"),
             _ => out.push(ch),
         }
     }
@@ -1017,7 +1184,10 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
+    s.replace("&#13;", "\r")
+        .replace("&#10;", "\n")
+        .replace("&#9;", "\t")
+        .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -1069,6 +1239,13 @@ pub fn write_hidden(paths: &[String]) -> Result<PathBuf, Refused> {
     let path = hidden_file();
     guard(&[path.as_path()])?;
     let unique: BTreeSet<&String> = paths.iter().collect();
+    for p in &unique {
+        if has_forbidden_xml_control(p) {
+            return Err(Refused(
+                "refusing font path containing illegal XML control characters".into(),
+            ));
+        }
+    }
     if unique.is_empty() {
         if path.exists() {
             fs::remove_file(&path).map_err(|e| Refused(e.to_string()))?;
@@ -1094,10 +1271,11 @@ pub fn write_hidden(paths: &[String]) -> Result<PathBuf, Refused> {
     body.push_str("  </rejectfont>\n </selectfont>\n</fontconfig>\n");
 
     let tmp = parent.join(format!(".nfua-fontmgr-{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o644)
         .open(&tmp)
         .map_err(|e| Refused(e.to_string()))?;
@@ -1170,29 +1348,64 @@ pub fn show_all() -> Result<(), Refused> {
 // Install & fc-cache
 // ---------------------------------------------------------------------------
 
+const MAX_WALK_DEPTH: usize = 16;
+const MAX_FONT_FILES: usize = 4096;
+
 pub fn font_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     for p in paths {
-        if p.is_dir() {
-            walk_fonts(p, &mut out, &mut seen);
-        } else if p.is_file() && seen.insert(p.clone()) {
+        if out.len() >= MAX_FONT_FILES {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if visited_dirs.insert((meta.dev(), meta.ino())) {
+                walk_fonts(p, 0, &mut out, &mut seen, &mut visited_dirs);
+            }
+        } else if meta.file_type().is_file() && seen.insert(p.clone()) {
             out.push(p.clone());
         }
     }
     out
 }
 
-fn walk_fonts(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+fn walk_fonts(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<(u64, u64)>,
+) {
+    if depth >= MAX_WALK_DEPTH || out.len() >= MAX_FONT_FILES {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        if p.is_dir() {
-            walk_fonts(&p, out, seen);
-        } else if p.is_file() && is_font_ext(&p) && seen.insert(p.clone()) {
+        if out.len() >= MAX_FONT_FILES {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if visited_dirs.insert((meta.dev(), meta.ino())) {
+                walk_fonts(&p, depth + 1, out, seen, visited_dirs);
+            }
+        } else if meta.file_type().is_file() && is_font_ext(&p) && seen.insert(p.clone()) {
             out.push(p);
         }
     }
@@ -1536,6 +1749,7 @@ pub fn rebuild_cache() -> Result<i32, Refused> {
         return Ok(0);
     }
     let code = Command::new("fc-cache")
+        .arg("--")
         .arg(&root)
         .output()
         .map(|o| o.status.code().unwrap_or(1))
@@ -1578,7 +1792,58 @@ fn local_iso_timestamp() -> String {
     }
 }
 
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(());
+            }
+            Err(le) if le.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            Err(le)
+                if matches!(
+                    le.raw_os_error(),
+                    Some(libc::EPERM | libc::EOPNOTSUPP | libc::EXDEV | libc::ENOSYS)
+                ) =>
+            {
+                if fs::symlink_metadata(dst).is_ok() {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                return fs::rename(src, dst);
+            }
+            Err(le) => return Err(le),
+        }
+    }
+    Err(err)
+}
+
 fn move_to_trash(path: &Path) -> Result<PathBuf, Refused> {
+    validate_user_font_target(path)?;
     guard(&[path])?;
     let tdir = trash_dir();
     guard(&[tdir.as_path()])?;
@@ -1602,46 +1867,105 @@ fn move_to_trash(path: &Path) -> Result<PathBuf, Refused> {
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
 
-    let mut n = 1u32;
-    let mut name = base.clone();
-    let mut info_file = loop {
-        let info_path = info_dir.join(format!("{name}.trashinfo"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&info_path)
-        {
-            Ok(f) => break f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                n += 1;
-                name = format!("{stem}.{n}{ext}");
-            }
-            Err(e) => return Err(Refused(e.to_string())),
-        }
-    };
-
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir().unwrap_or_default().join(path)
     };
-    let content = format!(
+    let info_body = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
         url_encode_path(&abs),
         local_iso_timestamp()
     );
-    info_file
-        .write_all(content.as_bytes())
-        .map_err(|e| Refused(e.to_string()))?;
-    drop(info_file);
 
-    let dest = files_dir.join(&name);
-    if fs::rename(path, &dest).is_err() {
-        fs::copy(path, &dest).map_err(|e| Refused(e.to_string()))?;
-        fs::remove_file(path).map_err(|e| Refused(e.to_string()))?;
+    let mut n = 1u32;
+    for _ in 0..10_000 {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            format!("{stem}.{n}{ext}")
+        };
+        let dest = files_dir.join(&name);
+        if fs::symlink_metadata(&dest).is_ok() {
+            n += 1;
+            continue;
+        }
+        let info_path = info_dir.join(format!("{name}.trashinfo"));
+        let mut info_file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&info_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                n += 1;
+                continue;
+            }
+            Err(e) => return Err(Refused(e.to_string())),
+        };
+        if let Err(e) = info_file.write_all(info_body.as_bytes()) {
+            drop(info_file);
+            let _ = fs::remove_file(&info_path);
+            return Err(Refused(e.to_string()));
+        }
+        drop(info_file);
+
+        match rename_noreplace(path, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || e.raw_os_error() == Some(libc::EEXIST) =>
+            {
+                let _ = fs::remove_file(&info_path);
+                n += 1;
+                continue;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let copy_res = (|| -> io::Result<()> {
+                    let mut src_f = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(path)?;
+                    let mut dst_f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .mode(0o600)
+                        .open(&dest)?;
+                    io::copy(&mut src_f, &mut dst_f)?;
+                    dst_f.sync_all()?;
+                    Ok(())
+                })();
+                match copy_res {
+                    Ok(()) => {
+                        if let Err(re) = fs::remove_file(path) {
+                            let _ = fs::remove_file(&dest);
+                            let _ = fs::remove_file(&info_path);
+                            return Err(Refused(re.to_string()));
+                        }
+                        return Ok(dest);
+                    }
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                        let _ = fs::remove_file(&info_path);
+                        n += 1;
+                        continue;
+                    }
+                    Err(ce) => {
+                        let _ = fs::remove_file(&dest);
+                        let _ = fs::remove_file(&info_path);
+                        return Err(Refused(ce.to_string()));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(Refused(e.to_string()));
+            }
+        }
     }
-    Ok(dest)
+    Err(Refused("could not allocate unique trash slot".into()))
 }
 
 pub fn delete(files: &[String]) -> Result<Vec<(String, PathBuf)>, Refused> {
@@ -1662,6 +1986,9 @@ pub fn delete(files: &[String]) -> Result<Vec<(String, PathBuf)>, Refused> {
             sys_files.join(", ")
         )));
     }
+    for p_str in &unique {
+        validate_user_font_target(Path::new(p_str))?;
+    }
     let root = user_font_dir();
     guard(&[root.as_path()])?;
     let root_real = resolve_realpath(&root);
@@ -1669,7 +1996,7 @@ pub fn delete(files: &[String]) -> Result<Vec<(String, PathBuf)>, Refused> {
 
     for p_str in &unique {
         let p = Path::new(p_str);
-        if p.exists() {
+        if fs::symlink_metadata(p).is_ok() {
             let dst = move_to_trash(p)?;
             moved.push((p_str.clone(), dst));
             let mut cur = p.parent().map(Path::to_path_buf);
@@ -1960,5 +2287,79 @@ mod tests {
             kind_text(&inf, "a.ttf"),
             "OpenType Layout, Digitally Signed, TrueType Outlines"
         );
+    }
+
+    #[test]
+    fn test_laser10_hardening_fc_parse_symlinks_xml_and_trash() {
+        with_fenced_home(|tmp| {
+            // 1. parse_fc_output requires exact 16 fields and clean absolute regular font file
+            let valid_font = tmp.join("good/MyFont.ttf");
+            fs::create_dir_all(valid_font.parent().unwrap()).unwrap();
+            fs::write(&valid_font, b"dummy").unwrap();
+            let non_font = tmp.join("good/notes.txt");
+            fs::write(&non_font, b"secret").unwrap();
+            let line_ok = format!(
+                "MyFont\x1fRegular\x1f{}\x1f0\x1fTrueType\x1fFOUN\x1ffalse\x1f65536\x1f80\x1f0\x1f100\x1f0\x1fMyFont\x1ffalse\x1fen\x1fMyFont\n",
+                valid_font.display()
+            );
+            let line_17 = format!(
+                "My\x1fFont\x1fRegular\x1f{}\x1f0\x1fTrueType\x1fFOUN\x1ffalse\x1f65536\x1f80\x1f0\x1f100\x1f0\x1fMyFont\x1ffalse\x1fen\x1fMyFont\n",
+                valid_font.display()
+            );
+            let line_nonfont = format!(
+                "MyFont\x1fRegular\x1f{}\x1f0\x1fTrueType\x1fFOUN\x1ffalse\x1f65536\x1f80\x1f0\x1f100\x1f0\x1fMyFont\x1ffalse\x1fen\x1fMyFont\n",
+                non_font.display()
+            );
+            let line_traversal = "MyFont\x1fRegular\x1f/tmp/../etc/x.ttf\x1f0\x1fTrueType\x1fFOUN\x1ffalse\x1f65536\x1f80\x1f0\x1f100\x1f0\x1fMyFont\x1ffalse\x1fen\x1fMyFont\n";
+            let parsed = parse_fc_output(&format!("{line_ok}{line_17}{line_nonfont}{line_traversal}"), false);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].file, valid_font.to_string_lossy());
+
+            // 2. delete() & move_to_trash() refuse folders, roots, symlinks, and non-fonts
+            let udir = user_font_dir();
+            let fam = udir.join("MyFam");
+            fs::create_dir_all(&fam).unwrap();
+            let nonf = fam.join("readme.txt");
+            fs::write(&nonf, b"txt").unwrap();
+            let link_font = fam.join("link.ttf");
+            std::os::unix::fs::symlink(&valid_font, &link_font).unwrap();
+            assert!(delete(&[udir.to_string_lossy().into_owned()]).is_err());
+            assert!(delete(&[fam.to_string_lossy().into_owned()]).is_err());
+            assert!(delete(&[nonf.to_string_lossy().into_owned()]).is_err());
+            assert!(delete(&[link_font.to_string_lossy().into_owned()]).is_err());
+            assert!(move_to_trash(&fam).is_err());
+            assert!(move_to_trash(&nonf).is_err());
+
+            // 3. Trash collision checking Trash/files too (orphaned file without .trashinfo)
+            let orphan = trash_dir().join("files/Dup.ttf");
+            fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+            fs::write(&orphan, b"KEEP_ORPHAN").unwrap();
+            let dup_font = fam.join("Dup.ttf");
+            fs::write(&dup_font, b"TRASHED_FONT").unwrap();
+            let trashed = delete(&[dup_font.to_string_lossy().into_owned()]).unwrap();
+            assert_eq!(fs::read(&orphan).unwrap(), b"KEEP_ORPHAN");
+            assert_ne!(trashed[0].1, orphan);
+            assert_eq!(fs::read(&trashed[0].1).unwrap(), b"TRASHED_FONT");
+
+            // 4. font_files never follows symlinked folders or loops
+            let walk_root = tmp.join("walk");
+            let real_sub = walk_root.join("sub");
+            let secret_dir = tmp.join("secret_dir");
+            fs::create_dir_all(&real_sub).unwrap();
+            fs::create_dir_all(&secret_dir).unwrap();
+            fs::write(real_sub.join("a.ttf"), b"a").unwrap();
+            fs::write(secret_dir.join("secret.ttf"), b"s").unwrap();
+            std::os::unix::fs::symlink(&secret_dir, walk_root.join("sym_sub")).unwrap();
+            let found = font_files(&[walk_root]);
+            assert_eq!(found, vec![real_sub.join("a.ttf")]);
+
+            // 5. write_hidden refuses XML control chars and escapes \r as &#13;
+            assert!(write_hidden(&["/usr/share/fonts/bad\x01.ttf".to_string()]).is_err());
+            let cr_path = "/usr/share/fonts/Has\rCR.ttf".to_string();
+            write_hidden(std::slice::from_ref(&cr_path)).unwrap();
+            let xml = fs::read_to_string(hidden_file()).unwrap();
+            assert!(xml.contains("&#13;"));
+            assert_eq!(hidden_files(), vec![cr_path]);
+        });
     }
 }

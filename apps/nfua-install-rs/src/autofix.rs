@@ -1,5 +1,4 @@
-//! Post-install 1-click auto-fixes (Epic Games Store GPU rendering + NVIDIA launcher profile,
-//! Discord lockout prevention)
+//! Post-install 1-click auto-fixes (Epic Games Store GPU rendering + NVIDIA launcher profile)
 //! and safe orphaned desktop shortcut cleanup after package removal.
 
 use std::collections::HashSet;
@@ -231,13 +230,6 @@ pub fn epic_transition(before: bool, after: bool) -> EpicTransition {
     }
 }
 
-/// Prevent Discord's mandatory `.deb` host-update lockout screen by setting
-/// `"SKIP_HOST_UPDATE": true` in `~/.config/discord/settings.json` while preserving all existing keys.
-pub fn configure_discord_skip_host_update(home: &Path) -> Result<bool, String> {
-    let path = home.join(".config").join("discord").join("settings.json");
-    merge_json_bool(&path, "SKIP_HOST_UPDATE", true)
-}
-
 /// Extract the primary executable token from a parsed `Exec=` argv, skipping `env` and `KEY=VAL` prefixes.
 fn extract_exec_target(argv: &[String]) -> Option<(&str, Option<&str>)> {
     let mut i = 0;
@@ -454,17 +446,17 @@ mod tests {
             .join(".local/share/com.epicgames.eglv2/settings/app-settings.json");
 
         // 1. No-op when has_hw_gpu == false (must not create file)
-        assert_eq!(configure_epic_gpu_rendering(&tmp.0, false).unwrap(), false);
+        assert!(!configure_epic_gpu_rendering(&tmp.0, false).unwrap());
         assert!(!settings_path.exists());
 
         // 2. Creates new file with cpuRendering: false when missing
-        assert_eq!(configure_epic_gpu_rendering(&tmp.0, true).unwrap(), true);
+        assert!(configure_epic_gpu_rendering(&tmp.0, true).unwrap());
         let doc: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(doc["cpuRendering"], Value::Bool(false));
 
         // 3. Idempotent when already false
-        assert_eq!(configure_epic_gpu_rendering(&tmp.0, true).unwrap(), false);
+        assert!(!configure_epic_gpu_rendering(&tmp.0, true).unwrap());
 
         // 4. Preserves existing keys and flips cpuRendering: true -> false
         fs::write(
@@ -472,7 +464,7 @@ mod tests {
             r#"{"cpuRendering": true, "language": "en", "nested": {"fps": 160}}"#,
         )
         .unwrap();
-        assert_eq!(configure_epic_gpu_rendering(&tmp.0, true).unwrap(), true);
+        assert!(configure_epic_gpu_rendering(&tmp.0, true).unwrap());
         let merged: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(merged["cpuRendering"], Value::Bool(false));
@@ -489,11 +481,11 @@ mod tests {
         assert!(path.starts_with(&tmp.0), "never the real home");
 
         // Non-NVIDIA: nothing written.
-        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), false).unwrap(), false);
+        assert!(!apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), false).unwrap());
         assert!(!path.exists());
 
         // NVIDIA: the packaged entry with only Exec replaced and the marker added.
-        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), true);
+        assert!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap());
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("Exec=env EGL_LINUX_GL=gpu GDK_GL=gles /usr/bin/EpicGamesLauncher %u\n"));
         assert_eq!(text.matches("Exec=").count(), 1);
@@ -503,7 +495,7 @@ mod tests {
         assert_eq!(parse_desktop_exec_if_app(&text).unwrap()[..3], ["env", "EGL_LINUX_GL=gpu", "GDK_GL=gles"]);
 
         // Idempotent.
-        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), false);
+        assert!(!apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap());
 
         // Without a packaged entry a complete minimal one is written.
         let minimal = epic_override_text(None);
@@ -518,7 +510,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let own = "[Desktop Entry]\nType=Application\nExec=/opt/own/EpicGamesLauncher %u\n";
         fs::write(&path, own).unwrap();
-        assert_eq!(apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap(), false);
+        assert!(!apply_epic_nvidia_override(&tmp.0, Some(SYSTEM_EPIC), true).unwrap());
         assert!(!remove_epic_nvidia_override(&tmp.0));
         assert_eq!(fs::read_to_string(&path).unwrap(), own);
     }
@@ -559,34 +551,6 @@ mod tests {
         assert_eq!(epic_transition(true, false), EpicTransition::Removed);
         assert_eq!(epic_transition(true, true), EpicTransition::Unchanged);
         assert_eq!(epic_transition(false, false), EpicTransition::Unchanged);
-    }
-
-    #[test]
-    fn test_configure_discord_skip_host_update_creates_and_preserves_keys() {
-        let tmp = TempDir::new("discord");
-        let settings_path = tmp.0.join(".config/discord/settings.json");
-
-        // 1. Creates new file cleanly when absent
-        assert_eq!(configure_discord_skip_host_update(&tmp.0).unwrap(), true);
-        let doc: Value =
-            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-        assert_eq!(doc["SKIP_HOST_UPDATE"], Value::Bool(true));
-
-        // 2. Idempotent when already true
-        assert_eq!(configure_discord_skip_host_update(&tmp.0).unwrap(), false);
-
-        // 3. Merges into existing settings without losing user preferences
-        fs::write(
-            &settings_path,
-            r##"{"BACKGROUND_COLOR": "#202225", "MINIMIZE_TO_TRAY": true}"##,
-        )
-        .unwrap();
-        assert_eq!(configure_discord_skip_host_update(&tmp.0).unwrap(), true);
-        let merged: Value =
-            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-        assert_eq!(merged["SKIP_HOST_UPDATE"], Value::Bool(true));
-        assert_eq!(merged["BACKGROUND_COLOR"], Value::String("#202225".into()));
-        assert_eq!(merged["MINIMIZE_TO_TRAY"], Value::Bool(true));
     }
 
     #[test]

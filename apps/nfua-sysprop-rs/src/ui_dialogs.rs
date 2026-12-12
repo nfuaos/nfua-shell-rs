@@ -7,19 +7,22 @@
 //! - Red Warning (typed confirmation + recovery box) & Message dialogs.
 
 use crate::envd::{self, EnvPlan, EnvRow};
+use crate::i18n;
 use crate::palette::{self, Palette};
 use crate::rules::{self, RiskKind};
 use crate::sysbus::{self, HelperClient, TimedatedClient};
 use crate::sysinfo::{self, ComputerInfo, SwapInfo};
 use crate::widgets::{
-    bdr_px, draw_button, draw_checkbox, draw_combo_box, draw_group_box, draw_link_button,
-    draw_radio, draw_spinbox, draw_tab_widget, draw_table, draw_text_input, draw_wrapped_text,
-    measure_wrapped_height, spx, Rect, TableRowData, TableState, TextInputState, MONO_FONT_LPX,
-    TITLE_FONT_LPX, UI_FONT_LPX,
+    bdr_px, draw_banner, draw_button, draw_button_styled, draw_checkbox, draw_combo_box,
+    draw_footer_bar, draw_link_button, draw_pill_scrollbar, draw_radio, draw_section_card,
+    draw_spinbox, draw_sub_card, draw_tab_widget, draw_table, draw_text_input, draw_wrapped_text,
+    ellipsize, measure_wrapped_height, spx, ButtonStyle, Rect, TableRowData, TableState,
+    TextInputState, MONO_FONT_LPX, SUB_FONT_LPX, TITLE_FONT_LPX, UI_FONT_LPX,
 };
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::modern_ui::{draw_card, fill_rounded_rect, stroke_rounded_rect};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
@@ -114,11 +117,13 @@ impl<'a> ModalWin<'a> {
         resizable: bool,
         geom_key: Option<&str>,
     ) -> Result<Self, String> {
+        i18n::reload();
         let phys_w = spx(logical_w as i32, ctx.scale).max(200) as u32;
         let phys_h = spx(logical_h as i32, ctx.scale).max(160) as u32;
         let saved = geom_key.and_then(|k| ctx.geom_store.load(k, ctx.scale));
         let (dx, dy, dw, dh) = if let Some(g) = saved {
-            (g.x, g.y, g.w, g.h)
+            // A fixed-size dialog keeps only its place: its size follows the current layout.
+            if resizable { (g.x, g.y, g.w, g.h) } else { (g.x, g.y, phys_w, phys_h) }
         } else if let Some(p) = parent {
             let root = ctx.conn.setup().roots[ctx.screen_num].root;
             if let Some((px, py, pw, ph)) = window_geom::query_outer_geometry(ctx.conn, root, p) {
@@ -260,16 +265,16 @@ pub fn show_message_dialog(
     default_key: &str,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> Option<String> {
-    let w_log = 420u32;
-    let body_w = spx(345, ctx.scale);
-    let mut h_px = spx(28, ctx.scale)
+    let w_log = 450u32;
+    let body_w = spx(356, ctx.scale);
+    let mut h_px = spx(52, ctx.scale)
         + measure_wrapped_height(ctx.text, body, body_w, UI_FONT_LPX, ctx.scale, FontRole::UiRegular);
     if let Some(d) = detail {
         h_px += spx(10, ctx.scale)
             + measure_wrapped_height(ctx.text, d, body_w, UI_FONT_LPX, ctx.scale, FontRole::UiRegular);
     }
-    h_px = h_px.max(spx(74, ctx.scale)) + spx(54, ctx.scale);
-    let h_log = ((h_px as f32) / ctx.scale).ceil().max(135.0) as u32;
+    h_px = h_px.max(spx(86, ctx.scale)) + spx(56, ctx.scale);
+    let h_log = ((h_px as f32) / ctx.scale).ceil().max(156.0) as u32;
 
     let Ok(mut dlg) = ModalWin::create(ctx, parent, title, w_log, h_log, false, None) else {
         return None;
@@ -286,21 +291,24 @@ pub fn show_message_dialog(
         let pal = &ctx.pal;
         let w = dlg.w as i32;
         let h = dlg.h as i32;
-        let strip_h = spx(42, s);
+        let strip_h = spx(48, s);
         let body_h = h - strip_h;
         dlg.surf.clear(pal.dialog);
-        dlg.surf.fill_rect(0, 0, w, body_h, pal.page);
+
+        let outer_pad = spx(12, s);
+        let card_r = Rect::new(outer_pad, outer_pad, w - outer_pad * 2, (body_h - outer_pad * 2).max(spx(54, s)));
+        draw_card(&mut dlg.surf, card_r.x, card_r.y, card_r.w, card_r.h, s, &pal.tok);
 
         let pad = spx(14, s);
         let isz = spx(32, s);
         match icon {
-            MsgIcon::Info => palette::draw_info_icon(&mut dlg.surf, pad, pad, isz),
-            MsgIcon::Warning => palette::draw_warning_icon(&mut dlg.surf, pad, pad, isz),
-            MsgIcon::Error => palette::draw_error_icon(&mut dlg.surf, pad, pad, isz),
+            MsgIcon::Info => palette::draw_info_icon(&mut dlg.surf, card_r.x + pad, card_r.y + pad, isz),
+            MsgIcon::Warning => palette::draw_warning_icon(&mut dlg.surf, card_r.x + pad, card_r.y + pad, isz),
+            MsgIcon::Error => palette::draw_error_icon(&mut dlg.surf, card_r.x + pad, card_r.y + pad, isz),
         }
-        let tx = pad + isz + spx(12, s);
-        let tw = (w - tx - pad).max(40);
-        let mut cy = pad;
+        let tx = card_r.x + pad + isz + spx(12, s);
+        let tw = (card_r.x + card_r.w - tx - pad).max(40);
+        let mut cy = card_r.y + pad;
         cy += draw_wrapped_text(
             &mut dlg.surf,
             ctx.text,
@@ -329,15 +337,16 @@ pub fn show_message_dialog(
             );
         }
 
+        draw_footer_bar(&mut dlg.surf, body_h, w, strip_h, s, pal);
         btn_rects.clear();
-        let bh = spx(24, s);
-        let gap = spx(6, s);
-        let mut rx = w - spx(10, s);
+        let bh = spx(28, s);
+        let gap = spx(8, s);
+        let mut rx = w - outer_pad;
         let by = body_h + (strip_h - bh) / 2;
         let mut rects_rev = Vec::new();
         for &(k, lbl) in buttons.iter().rev() {
-            let bw = (ctx.text.measure_width(lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(20, s))
-                .max(spx(75, s));
+            let bw = (ctx.text.measure_width(lbl, UI_FONT_LPX, s, FontRole::UiBold) + spx(26, s))
+                .max(spx(84, s));
             rx -= bw;
             rects_rev.push((k, lbl, Rect::new(rx, by, bw, bh)));
             rx -= gap;
@@ -367,10 +376,7 @@ pub fn show_message_dialog(
     dlg.map();
     paint(&mut dlg, ctx, hovered_btn, &mut btn_rects);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return None;
@@ -433,11 +439,11 @@ pub fn show_diff_dialog(
     diff_text: &str,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) {
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, title, 560, 360, true, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, title, 580, 390, true, None) else {
         return;
     };
     let lines: Vec<String> = if diff_text.trim().is_empty() {
-        vec!["(no change)".to_string()]
+        vec![i18n::tr("(no change)").to_string()]
     } else {
         diff_text.lines().map(String::from).collect()
     };
@@ -461,7 +467,7 @@ pub fn show_diff_dialog(
         let w = dlg.w as i32;
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
         let mut cy = pad;
         cy += draw_wrapped_text(
             &mut dlg.surf,
@@ -475,37 +481,38 @@ pub fn show_diff_dialog(
             FontRole::UiRegular,
             pal.text,
         );
-        cy += spx(8, s);
-        let strip_h = spx(40, s);
-        let box_r = Rect::new(pad, cy, w - pad * 2, (h - strip_h - cy).max(spx(80, s)));
+        cy += spx(10, s);
+        let strip_h = spx(48, s);
+        let box_r = Rect::new(pad, cy, w - pad * 2, (h - strip_h - pad - cy).max(spx(80, s)));
         let b = bdr_px(s);
-        dlg.surf.fill_rect(box_r.x, box_r.y, box_r.w, box_r.h, pal.field);
-        dlg.surf.stroke_rect(box_r.x, box_r.y, box_r.w, box_r.h, b, pal.field_border);
+        let rad = spx(10, s).min((box_r.w.min(box_r.h) / 2).max(0));
+        fill_rounded_rect(&mut dlg.surf, box_r.x, box_r.y, box_r.w, box_r.h, rad, pal.field);
+        stroke_rounded_rect(&mut dlg.surf, box_r.x, box_r.y, box_r.w, box_r.h, rad, b, pal.field_border);
 
         let (asc, _desc, lh) = ctx.text.line_metrics(MONO_FONT_LPX, s, FontRole::Mono);
-        let step = (lh + spx(2, s)).max(1);
-        let inner_h = (box_r.h - spx(9, s)).max(step);
+        let step = (lh + spx(3, s)).max(1);
+        let inner_h = (box_r.h - spx(12, s)).max(step);
         let vis_lines = (inner_h / step).max(1) as usize;
-        let sb_w = spx(14, s);
+        let sb_w = spx(12, s);
         *sb_geom = VScrollbar::from_counts(
-            box_r.x + box_r.w - b - sb_w,
-            box_r.y + b,
+            box_r.x + box_r.w - b - sb_w - spx(3, s),
+            box_r.y + spx(4, s),
             sb_w,
-            (box_r.h - b * 2).max(1),
+            (box_r.h - spx(8, s)).max(1),
             vis_lines as i32,
             lines.len() as i32,
             scroll as i32,
             spx(20, s),
-            (14.0 * s).round() as i32,
+            sb_w,
         );
         let text_right = if sb_geom.is_some() {
-            box_r.x + box_r.w - b - sb_w - spx(6, s)
+            box_r.x + box_r.w - b - sb_w - spx(10, s)
         } else {
-            box_r.x + box_r.w - spx(6, s)
+            box_r.x + box_r.w - spx(10, s)
         };
-        let mut ly = box_r.y + spx(5, s);
+        let mut ly = box_r.y + spx(7, s);
         for ln in lines.iter().skip(scroll) {
-            if ly + step > box_r.y + box_r.h - spx(4, s) {
+            if ly + step > box_r.y + box_r.h - spx(5, s) {
                 break;
             }
             let col = if ln.starts_with('+') && !ln.starts_with("+++") {
@@ -517,7 +524,7 @@ pub fn show_diff_dialog(
             };
             dlg.surf.draw_text(
                 ctx.text,
-                box_r.x + spx(6, s),
+                box_r.x + spx(10, s),
                 ly + asc,
                 text_right,
                 ln,
@@ -529,32 +536,21 @@ pub fn show_diff_dialog(
             ly += step;
         }
         if let Some(sb) = *sb_geom {
-            dlg.surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            let thumb_col = if sb_dragging {
-                pal.scroll_handle_active
-            } else if sb_hover {
-                pal.scroll_handle_hover
-            } else {
-                pal.scroll_handle
-            };
-            dlg.surf.fill_rect(
-                sb.track_x + b,
-                sb.thumb_y,
-                (sb.track_w - b * 2).max(1),
-                sb.thumb_h,
-                thumb_col,
-            );
+            draw_pill_scrollbar(&mut dlg.surf, &sb, sb_dragging, sb_hover, s, pal);
         }
 
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        *close_r = Rect::new(w - pad - bw, h - spx(10, s) - bh, bw, bh);
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let close_lbl = i18n::tr("Close");
+        let bw = (ctx.text.measure_width(close_lbl, UI_FONT_LPX, s, FontRole::UiBold) + spx(26, s))
+            .max(spx(88, s));
+        let bh = spx(28, s);
+        *close_r = Rect::new(w - pad - bw, h - strip_h + (strip_h - bh) / 2, bw, bh);
         draw_button(
             &mut dlg.surf,
             ctx.text,
             ctx.icons,
             *close_r,
-            "Close",
+            close_lbl,
             s,
             pal,
             true,
@@ -570,8 +566,7 @@ pub fn show_diff_dialog(
     dlg.map();
     paint(&mut dlg, ctx, scroll, &mut sb_geom, false, sb_hover, hover_close, &mut close_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
@@ -674,9 +669,9 @@ pub fn show_red_warning_dialog(
     go_label: &str,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> bool {
-    let w_log = 480u32;
-    let body_w = spx(450, ctx.scale);
-    let mut h_px = spx(50, ctx.scale)
+    let w_log = 500u32;
+    let body_w = spx(448, ctx.scale);
+    let mut h_px = spx(74, ctx.scale)
         + spx(24, ctx.scale)
         + measure_wrapped_height(ctx.text, body, body_w, UI_FONT_LPX, ctx.scale, FontRole::UiRegular);
     for pt in points {
@@ -691,14 +686,14 @@ pub fn show_red_warning_dialog(
             );
     }
     if let Some(rec) = recovery {
-        h_px += spx(32, ctx.scale)
-            + measure_wrapped_height(ctx.text, rec, body_w - spx(16, ctx.scale), MONO_FONT_LPX, ctx.scale, FontRole::Mono);
+        h_px += spx(36, ctx.scale)
+            + measure_wrapped_height(ctx.text, rec, body_w - spx(20, ctx.scale), MONO_FONT_LPX, ctx.scale, FontRole::Mono);
     }
     if typed.is_some() {
-        h_px += spx(58, ctx.scale);
+        h_px += spx(64, ctx.scale);
     }
-    h_px += spx(56, ctx.scale);
-    let h_log = ((h_px as f32) / ctx.scale).ceil().clamp(210.0, 620.0) as u32;
+    h_px += spx(68, ctx.scale);
+    let h_log = ((h_px as f32) / ctx.scale).ceil().clamp(240.0, 640.0) as u32;
 
     let Ok(mut dlg) = ModalWin::create(ctx, parent, title, w_log, h_log, false, None) else {
         return false;
@@ -728,19 +723,18 @@ pub fn show_red_warning_dialog(
         let pal = &ctx.pal;
         let w = dlg.w as i32;
         let h = dlg.h as i32;
-        let strip_h = spx(42, s);
-        let head_h = spx(44, s);
+        let strip_h = spx(48, s);
+        let head_h = spx(50, s);
+        let pad = spx(12, s);
         dlg.surf.clear(pal.dialog);
         dlg.surf.fill_rect(0, 0, w, head_h, pal.warn_head);
-        dlg.surf.fill_rect(0, head_h, w, h - head_h - strip_h, pal.page);
 
-        let pad = spx(14, s);
         let isz = spx(24, s);
-        palette::draw_warning_icon(&mut dlg.surf, pad, (head_h - isz) / 2, isz);
+        palette::draw_warning_icon(&mut dlg.surf, pad + spx(2, s), (head_h - isz) / 2, isz);
         let (asc_t, desc_t, _) = ctx.text.line_metrics(TITLE_FONT_LPX, s, FontRole::UiBold);
         dlg.surf.draw_text(
             ctx.text,
-            pad + isz + spx(10, s),
+            pad + isz + spx(12, s),
             (head_h - (asc_t + desc_t)) / 2 + asc_t,
             w - pad,
             heading,
@@ -750,12 +744,22 @@ pub fn show_red_warning_dialog(
             pal.warn_head_text,
         );
 
-        let mut cy = head_h + spx(12, s);
-        let bw = w - pad * 2;
+        let body_card = Rect::new(
+            pad,
+            head_h + pad,
+            w - pad * 2,
+            (h - strip_h - head_h - pad * 2).max(spx(80, s)),
+        );
+        draw_card(&mut dlg.surf, body_card.x, body_card.y, body_card.w, body_card.h, s, &pal.tok);
+
+        let in_pad = spx(14, s);
+        let mut cy = body_card.y + spx(12, s);
+        let bx = body_card.x + in_pad;
+        let bw = body_card.w - in_pad * 2;
         cy += draw_wrapped_text(
             &mut dlg.surf,
             ctx.text,
-            pad,
+            bx,
             cy,
             bw,
             body,
@@ -769,7 +773,7 @@ pub fn show_red_warning_dialog(
             cy += draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
-                pad,
+                bx,
                 cy,
                 bw,
                 &format!("•  {pt}"),
@@ -780,40 +784,42 @@ pub fn show_red_warning_dialog(
             );
         }
         if let Some(rec) = recovery {
-            cy += spx(8, s);
+            cy += spx(10, s);
+            let undo_lbl = i18n::tr("To undo it from a text console (Ctrl+Alt+F3):");
             let rh1 = measure_wrapped_height(
                 ctx.text,
-                "To undo it from a text console (Ctrl+Alt+F3):",
-                bw - spx(16, s),
+                undo_lbl,
+                bw - spx(20, s),
                 UI_FONT_LPX,
                 s,
                 FontRole::UiRegular,
             );
-            let rh2 = measure_wrapped_height(ctx.text, rec, bw - spx(16, s), MONO_FONT_LPX, s, FontRole::Mono);
-            let box_h = rh1 + rh2 + spx(16, s);
-            let rb = Rect::new(pad, cy, bw, box_h);
-            dlg.surf.fill_rect(rb.x, rb.y, rb.w, rb.h, pal.warn_bg);
-            dlg.surf.stroke_rect(rb.x, rb.y, rb.w, rb.h, bdr_px(s), pal.warn_line);
-            let mut ry = rb.y + spx(6, s);
+            let rh2 = measure_wrapped_height(ctx.text, rec, bw - spx(20, s), MONO_FONT_LPX, s, FontRole::Mono);
+            let box_h = rh1 + rh2 + spx(18, s);
+            let rb = Rect::new(bx, cy, bw, box_h);
+            let r_rad = spx(8, s).min((rb.w.min(rb.h) / 2).max(0));
+            fill_rounded_rect(&mut dlg.surf, rb.x, rb.y, rb.w, rb.h, r_rad, pal.warn_bg);
+            stroke_rounded_rect(&mut dlg.surf, rb.x, rb.y, rb.w, rb.h, r_rad, bdr_px(s), pal.warn_line);
+            let mut ry = rb.y + spx(8, s);
             ry += draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
-                rb.x + spx(8, s),
+                rb.x + spx(10, s),
                 ry,
-                rb.w - spx(16, s),
-                "To undo it from a text console (Ctrl+Alt+F3):",
+                rb.w - spx(20, s),
+                undo_lbl,
                 UI_FONT_LPX,
                 s,
-                FontRole::UiRegular,
+                FontRole::UiBold,
                 pal.text,
             );
-            ry += spx(3, s);
+            ry += spx(4, s);
             draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
-                rb.x + spx(8, s),
+                rb.x + spx(10, s),
                 ry,
-                rb.w - spx(16, s),
+                rb.w - spx(20, s),
                 rec,
                 MONO_FONT_LPX,
                 s,
@@ -823,54 +829,58 @@ pub fn show_red_warning_dialog(
             cy += box_h;
         }
         if let Some(want) = typed {
-            cy += spx(10, s);
+            cy += spx(12, s);
+            let type_prompt = i18n::tr("Type {0} to confirm:").replace("{0}", want);
             cy += draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
-                pad,
+                bx,
                 cy,
                 bw,
-                &format!("Type {want} to confirm:"),
+                &type_prompt,
                 UI_FONT_LPX,
                 s,
-                FontRole::UiRegular,
+                FontRole::UiBold,
                 pal.text,
             );
-            cy += spx(4, s);
-            *edit_r = Rect::new(pad, cy, bw, spx(24, s));
+            cy += spx(5, s);
+            *edit_r = Rect::new(bx, cy, bw, spx(28, s));
             draw_text_input(&mut dlg.surf, ctx.text, *edit_r, typed_in, true, hover_id == Some(3), s, pal);
         }
 
-        let bh = spx(24, s);
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let bh = spx(28, s);
         let by = h - strip_h + (strip_h - bh) / 2;
-        let cw = spx(75, s);
-        let gw = (ctx.text.measure_width(go_label, UI_FONT_LPX, s, FontRole::UiRegular) + spx(38, s))
-            .max(spx(95, s));
-        *cancel_r = Rect::new(w - spx(10, s) - cw, by, cw, bh);
-        *go_r = Rect::new(cancel_r.x - spx(6, s) - gw, by, gw, bh);
-        draw_button(
+        let cancel_lbl = i18n::tr("Cancel");
+        let cw = (ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiBold) + spx(26, s))
+            .max(spx(88, s));
+        let gw = (ctx.text.measure_width(go_label, UI_FONT_LPX, s, FontRole::UiBold) + spx(44, s))
+            .max(spx(110, s));
+        *cancel_r = Rect::new(w - pad - cw, by, cw, bh);
+        *go_r = Rect::new(cancel_r.x - spx(8, s) - gw, by, gw, bh);
+        draw_button_styled(
             &mut dlg.surf,
             ctx.text,
             ctx.icons,
             *go_r,
             go_label,
+            ButtonStyle::Danger,
             s,
             pal,
             can_go(typed_in),
-            false,
             hover_id == Some(1),
             false,
             true,
         );
-        draw_button(
+        draw_button_styled(
             &mut dlg.surf,
             ctx.text,
             ctx.icons,
             *cancel_r,
-            "Cancel",
+            cancel_lbl,
+            ButtonStyle::Primary,
             s,
             pal,
-            true,
             true,
             hover_id == Some(2),
             false,
@@ -883,8 +893,7 @@ pub fn show_red_warning_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &typed_in, hover_id, &mut go_r, &mut cancel_r, &mut edit_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return false;
@@ -960,11 +969,7 @@ pub fn show_red_warning_dialog(
                     return false;
                 }
                 if sym == XK_RETURN || sym == XK_KP_ENTER {
-                    return if typed.is_some() && can_go(&typed_in) {
-                        true
-                    } else {
-                        false
-                    };
+                    return typed.is_some() && can_go(&typed_in);
                 }
                 if typed.is_some() && typed_in.handle_key(&kp, ctx.keys, ctx.clip, ctx.conn, dlg.win) {
                     paint(&mut dlg, ctx, &typed_in, hover_id, &mut go_r, &mut cancel_r, &mut edit_r);
@@ -998,12 +1003,13 @@ fn show_edit_var_dialog(
     name_readonly: bool,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> Option<(String, String)> {
-    let title = format!(
-        "{} {} Variable",
-        if is_new { "New" } else { "Edit" },
-        if scope == "user" { "User" } else { "System" }
-    );
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, &title, 460, 172, false, None) else {
+    let title = match (is_new, scope == "user") {
+        (true, true) => i18n::tr("New User Variable"),
+        (true, false) => i18n::tr("New System Variable"),
+        (false, true) => i18n::tr("Edit User Variable"),
+        (false, false) => i18n::tr("Edit System Variable"),
+    };
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, title, 480, 214, false, None) else {
         return None;
     };
     let mut name_in = TextInputState::new(init_name, 255);
@@ -1034,11 +1040,14 @@ fn show_edit_var_dialog(
         if !rules::name_ok(n) {
             return (
                 false,
-                "A variable name has letters, digits and _ only, and does not start with a digit.".into(),
+                i18n::tr("A variable name has letters, digits and _ only, and does not start with a digit.").into(),
             );
         }
         if taken.iter().any(|t| t == n) {
-            return (false, format!("{n} already exists: use Edit."));
+            return (
+                false,
+                i18n::tr("{0} already exists: use Edit.").replace("{0}", n),
+            );
         }
         if scope == "system" {
             if let Err(e) = rules::check_system_value(n, &v) {
@@ -1062,86 +1071,95 @@ fn show_edit_var_dialog(
         let pal = &ctx.pal;
         let w = dlg.w as i32;
         let h = dlg.h as i32;
+        let strip_h = spx(48, s);
+        let pad = spx(12, s);
         dlg.surf.clear(pal.dialog);
 
-        let pad = spx(12, s);
-        let lbl_w = spx(96, s);
-        let fld_h = spx(24, s);
+        let card_r = Rect::new(pad, pad, w - pad * 2, (h - strip_h - pad * 2).max(spx(80, s)));
+        let inner = draw_section_card(&mut dlg.surf, ctx.text, card_r, title, None, s, pal, true);
+
+        let n_lbl = i18n::tr("Variable name:");
+        let v_lbl = i18n::tr("Variable value:");
+        let lbl_w = ctx
+            .text
+            .measure_width(n_lbl, UI_FONT_LPX, s, FontRole::UiRegular)
+            .max(ctx.text.measure_width(v_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(10, s))
+            .max(spx(102, s))
+            .min(inner.w / 2);
+        let fld_h = spx(28, s);
         let (asc, desc, _) = ctx.text.line_metrics(UI_FONT_LPX, s, FontRole::UiRegular);
-        let mut cy = pad;
+        let mut cy = inner.y;
 
-        *name_r = Rect::new(pad + lbl_w, cy, w - pad * 2 - lbl_w, fld_h);
+        *name_r = Rect::new(inner.x + lbl_w, cy, inner.w - lbl_w, fld_h);
         dlg.surf.draw_text(
             ctx.text,
-            pad,
+            inner.x,
             cy + (fld_h - (asc + desc)) / 2 + asc,
-            name_r.x - spx(4, s),
-            "Variable name:",
-            UI_FONT_LPX,
-            s,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        draw_text_input(&mut dlg.surf, ctx.text, *name_r, name_in, focus_field == 0, hovered == Some(3), s, pal);
-
-        cy += fld_h + spx(8, s);
-        *val_r = Rect::new(pad + lbl_w, cy, w - pad * 2 - lbl_w, fld_h);
-        dlg.surf.draw_text(
-            ctx.text,
-            pad,
-            cy + (fld_h - (asc + desc)) / 2 + asc,
-            val_r.x - spx(4, s),
-            "Variable value:",
-            UI_FONT_LPX,
-            s,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        draw_text_input(&mut dlg.surf, ctx.text, *val_r, val_in, focus_field == 1, hovered == Some(4), s, pal);
-
-        cy += fld_h + spx(8, s);
-        let hint = if scope == "user" {
-            "Use ${NAME} (or %NAME%) for another variable's value; $$ for a dollar sign."
-        } else {
-            "A system variable is read by the sign-in as it is: no $, quotes or backslashes."
-        };
-        cy += draw_wrapped_text(
-            &mut dlg.surf,
-            ctx.text,
-            pad,
-            cy,
-            w - pad * 2,
-            hint,
+            name_r.x - spx(6, s),
+            n_lbl,
             UI_FONT_LPX,
             s,
             FontRole::UiRegular,
             pal.text_dim,
         );
+        draw_text_input(&mut dlg.surf, ctx.text, *name_r, name_in, focus_field == 0, hovered == Some(3), s, pal);
 
+        cy += fld_h + spx(10, s);
+        *val_r = Rect::new(inner.x + lbl_w, cy, inner.w - lbl_w, fld_h);
+        dlg.surf.draw_text(
+            ctx.text,
+            inner.x,
+            cy + (fld_h - (asc + desc)) / 2 + asc,
+            val_r.x - spx(6, s),
+            v_lbl,
+            UI_FONT_LPX,
+            s,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        draw_text_input(&mut dlg.surf, ctx.text, *val_r, val_in, focus_field == 1, hovered == Some(4), s, pal);
+
+        cy += fld_h + spx(10, s);
+        let hint = if scope == "user" {
+            i18n::tr("Use ${NAME} (or %NAME%) for another variable's value; $$ for a dollar sign.")
+        } else {
+            i18n::tr("A system variable is read by the sign-in as it is: no $, quotes or backslashes.")
+        };
         let (ok_en, prob) = validate(&name_in.text, &val_in.text);
-        if !prob.is_empty() {
-            cy += spx(4, s);
-            draw_wrapped_text(
-                &mut dlg.surf,
-                ctx.text,
-                pad,
-                cy,
-                w - pad * 2,
-                &prob,
-                UI_FONT_LPX,
-                s,
-                FontRole::UiRegular,
-                pal.error_text,
-            );
-        }
+        let (foot_msg, foot_col) = if !prob.is_empty() {
+            (prob.as_str(), pal.error_text)
+        } else {
+            (hint, pal.text_dim)
+        };
+        draw_wrapped_text(
+            &mut dlg.surf,
+            ctx.text,
+            inner.x,
+            cy,
+            inner.w,
+            foot_msg,
+            SUB_FONT_LPX,
+            s,
+            FontRole::UiRegular,
+            foot_col,
+        );
 
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        let by = h - spx(10, s) - bh;
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let bh = spx(28, s);
+        let by = h - strip_h + (strip_h - bh) / 2;
         *cancel_r = Rect::new(w - pad - bw, by, bw, bh);
-        *ok_r = Rect::new(cancel_r.x - spx(6, s) - bw, by, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, "OK", s, pal, ok_en, true, hovered == Some(1), false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, "Cancel", s, pal, true, false, hovered == Some(2), false, false);
+        *ok_r = Rect::new(cancel_r.x - spx(8, s) - bw, by, bw, bh);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, ok_lbl, s, pal, ok_en, true, hovered == Some(1), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, cancel_lbl, s, pal, true, false, hovered == Some(2), false, false);
         dlg.present(ctx.depth);
     };
 
@@ -1149,8 +1167,7 @@ fn show_edit_var_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &name_in, &val_in, focus_field, hovered, &mut name_r, &mut val_r, &mut ok_r, &mut cancel_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             return None;
@@ -1269,7 +1286,7 @@ fn show_list_edit_dialog(
     session: &HashMap<String, String>,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> Option<String> {
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, "Edit environment variable", 455, 390, true, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, i18n::tr("Edit environment variable"), 500, 420, true, None) else {
         return None;
     };
     let marker = format!("${{{var_name}}}");
@@ -1311,11 +1328,25 @@ fn show_list_edit_dialog(
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
 
-        let pad = spx(11, s);
-        let btn_col_w = spx(92, s);
-        let strip_h = spx(42, s);
+        let pad = spx(12, s);
+        let side_specs: &[(&str, &str)] = &[
+            ("new", i18n::tr("New")),
+            ("edit", i18n::tr("Edit")),
+            ("delete", i18n::tr("Delete")),
+            ("up", i18n::tr("Move Up")),
+            ("down", i18n::tr("Move Down")),
+            ("text", i18n::tr("Edit text...")),
+        ];
+        let mut btn_col_w = spx(106, s);
+        for &(_, lbl) in side_specs {
+            btn_col_w = btn_col_w.max(ctx.text.measure_width(lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s));
+        }
+        btn_col_w = btn_col_w.min((w / 2).max(spx(106, s)));
+        let strip_h = spx(48, s);
+        let card_r = Rect::new(pad, pad, w - pad * 2, (h - strip_h - pad * 2).max(spx(140, s)));
+        let inner = draw_section_card(&mut dlg.surf, ctx.text, card_r, var_name, None, s, pal, true);
         let note_h = spx(32, s);
-        *table_r = Rect::new(pad, pad, w - pad * 3 - btn_col_w, h - pad - strip_h - note_h);
+        *table_r = Rect::new(inner.x, inner.y, inner.w - spx(12, s) - btn_col_w, (inner.h - note_h).max(spx(90, s)));
 
         let rows: Vec<TableRowData> = entries
             .iter()
@@ -1325,8 +1356,18 @@ fn show_list_edit_dialog(
                         .get(var_name)
                         .map(|v| v.split(':').filter(|p| !p.is_empty()).count())
                         .unwrap_or(0);
+                    let cell = if i18n::is_uk() {
+                        let noun = i18n::uk_plural(n, "тека", "теки", "тек");
+                        format!("{marker}   (система + вхід: {n} {noun})")
+                    } else if n == 1 {
+                        i18n::tr("{0}   (system + sign-in: 1 folder)").replace("{0}", &marker)
+                    } else {
+                        i18n::tr("{0}   (system + sign-in: {1} folders)")
+                            .replace("{0}", &marker)
+                            .replace("{1}", &n.to_string())
+                    };
                     TableRowData {
-                        cells: vec![format!("{marker}   (system + sign-in: {n} folders)")],
+                        cells: vec![cell],
                         disabled: true,
                         icon: None,
                     }
@@ -1346,27 +1387,27 @@ fn show_list_edit_dialog(
         let has_sel = sel_idx.is_some();
 
         btns.clear();
-        let bx = table_r.x + table_r.w + pad;
-        let bh = spx(24, s);
+        let bx = table_r.x + table_r.w + spx(12, s);
+        let bh = spx(28, s);
         let gap = spx(6, s);
-        let mut by = pad;
+        let mut by = inner.y;
         let specs: &[(&str, &str, bool, bool)] = &[
-            ("new", "New", true, false),
-            ("edit", "Edit", has_sel && !is_marker, false),
-            ("delete", "Delete", has_sel && !is_marker, true),
-            ("up", "Move Up", sel_idx.map(|i| i > 0).unwrap_or(false), false),
-            ("down", "Move Down", sel_idx.map(|i| i + 1 < entries.len()).unwrap_or(false), true),
-            ("text", "Edit text...", true, false),
+            ("new", side_specs[0].1, true, false),
+            ("edit", side_specs[1].1, has_sel && !is_marker, false),
+            ("delete", side_specs[2].1, has_sel && !is_marker, true),
+            ("up", side_specs[3].1, sel_idx.map(|i| i > 0).unwrap_or(false), false),
+            ("down", side_specs[4].1, sel_idx.map(|i| i + 1 < entries.len()).unwrap_or(false), true),
+            ("text", side_specs[5].1, true, false),
         ];
         for (i, &(k, lbl, en, extra_gap)) in specs.iter().enumerate() {
             let r = Rect::new(bx, by, btn_col_w, bh);
             draw_button(&mut dlg.surf, ctx.text, ctx.icons, r, lbl, s, pal, en, false, hovered_btn == Some(i), false, false);
             btns.push((k, r, en));
-            by += bh + gap + if extra_gap { spx(12, s) } else { 0 };
+            by += bh + gap + if extra_gap { spx(10, s) } else { 0 };
         }
 
         let note = if scope == "user" && var_name == "PATH" {
-            "Folders below the greyed row are searched after the system's.".to_string()
+            i18n::tr("Folders below the greyed row are searched after the system's.").to_string()
         } else if scope == "system" && var_name == "PATH" {
             let missing: Vec<&str> = rules::ESSENTIAL_PATH
                 .iter()
@@ -1374,10 +1415,8 @@ fn show_list_edit_dialog(
                 .filter(|e| !entries.iter().any(|x| x.trim_end_matches('/') == *e))
                 .collect();
             if !missing.is_empty() {
-                format!(
-                    "Missing: {}. Without them the sign-in, sudo and most commands are not found.",
-                    missing.join(", ")
-                )
+                i18n::tr("Missing: {0}. Without them the sign-in, sudo and most commands are not found.")
+                    .replace("{0}", &missing.join(", "))
             } else {
                 String::new()
             }
@@ -1388,27 +1427,35 @@ fn show_list_edit_dialog(
             draw_wrapped_text(
                 &mut dlg.surf,
                 ctx.text,
-                pad,
-                table_r.y + table_r.h + spx(6, s),
-                w - pad * 2,
+                inner.x,
+                table_r.y + table_r.h + spx(8, s),
+                inner.w,
                 &note,
-                UI_FONT_LPX,
+                SUB_FONT_LPX,
                 s,
                 FontRole::UiRegular,
                 pal.text_dim,
             );
         }
 
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
         let ok_en = entries.iter().any(|e| !e.trim().is_empty());
-        let bw = spx(75, s);
-        let sy = h - spx(10, s) - bh;
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let sy = h - strip_h + (strip_h - bh) / 2;
         let cancel_r = Rect::new(w - pad - bw, sy, bw, bh);
-        let ok_r = Rect::new(cancel_r.x - spx(6, s) - bw, sy, bw, bh);
+        let ok_r = Rect::new(cancel_r.x - spx(8, s) - bw, sy, bw, bh);
         let ok_idx = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, "OK", s, pal, ok_en, true, hovered_btn == Some(ok_idx), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, ok_lbl, s, pal, ok_en, true, hovered_btn == Some(ok_idx), false, false);
         btns.push(("ok", ok_r, ok_en));
         let can_idx = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, "Cancel", s, pal, true, false, hovered_btn == Some(can_idx), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, cancel_lbl, s, pal, true, false, hovered_btn == Some(can_idx), false, false);
         btns.push(("cancel", cancel_r, true));
         dlg.present(ctx.depth);
     };
@@ -1622,14 +1669,14 @@ fn show_sources_dialog(
     session: &HashMap<String, String>,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) {
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, "Variables of this session", 740, 460, true, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, i18n::tr("Variables of this session"), 760, 480, true, None) else {
         return;
     };
     let src_map = envd::sources(session);
     let rows: Vec<TableRowData> = rules::session_source_rows(session, &src_map)
         .into_iter()
         .map(|(k, val, from)| TableRowData {
-            cells: vec![k, val, from],
+            cells: vec![k, val, i18n::source_list_tr(&from)],
             disabled: false,
             icon: None,
         })
@@ -1650,7 +1697,7 @@ fn show_sources_dialog(
         let w = dlg.w as i32;
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
         let mut cy = pad;
         cy += draw_wrapped_text(
             &mut dlg.surf,
@@ -1658,30 +1705,35 @@ fn show_sources_dialog(
             pad,
             cy,
             w - pad * 2,
-            "Every variable programs started from the desktop get now, and the files or programs that set it. Greyed in the lists = set by the sign-in or another app.",
+            i18n::tr("Every variable programs started from the desktop get now, and the files or programs that set it. Greyed in the lists = set by the sign-in or another app."),
             UI_FONT_LPX,
             s,
             FontRole::UiRegular,
-            pal.text,
+            pal.text_dim,
         );
-        cy += spx(8, s);
-        let strip_h = spx(40, s);
-        *table_r = Rect::new(pad, cy, w - pad * 2, (h - strip_h - cy).max(spx(100, s)));
+        cy += spx(10, s);
+        let strip_h = spx(48, s);
+        let card_r = Rect::new(pad, cy, w - pad * 2, (h - strip_h - pad - cy).max(spx(120, s)));
+        let inner = draw_section_card(&mut dlg.surf, ctx.text, card_r, i18n::tr("Active Session Variables"), None, s, pal, true);
+        *table_r = inner;
         draw_table(
             &mut dlg.surf,
             ctx.text,
             *table_r,
-            &["Variable", "Value", "Comes from"],
+            &[i18n::tr("Variable"), i18n::tr("Value"), i18n::tr("Comes from")],
             &[190, 260, 250],
             &rows,
             tbl,
             s,
             pal,
         );
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        *close_r = Rect::new(w - pad - bw, h - spx(10, s) - bh, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *close_r, "Close", s, pal, true, true, hover_close, false, false);
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let close_lbl = i18n::tr("Close");
+        let bw = (ctx.text.measure_width(close_lbl, UI_FONT_LPX, s, FontRole::UiBold) + spx(26, s))
+            .max(spx(88, s));
+        let bh = spx(28, s);
+        *close_r = Rect::new(w - pad - bw, h - strip_h + (strip_h - bh) / 2, bw, bh);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *close_r, close_lbl, s, pal, true, true, hover_close, false, false);
         dlg.present(ctx.depth);
     };
 
@@ -1689,8 +1741,7 @@ fn show_sources_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &tbl, hover_close, &mut table_r, &mut close_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
@@ -1808,12 +1859,12 @@ pub fn show_env_vars_dialog(
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) {
     let gate = sysbus::gate();
-    let h_log = if gate.is_some() { 590 } else { 555 };
+    let h_log = if gate.is_some() { 640 } else { 600 };
     let Ok(mut dlg) = ModalWin::create(
         ctx,
         parent,
-        "Environment Variables",
-        625,
+        i18n::tr("Environment Variables"),
+        650,
         h_log,
         true,
         if parent.is_none() { Some("env") } else { None },
@@ -1848,15 +1899,13 @@ pub fn show_env_vars_dialog(
         s
     };
     let extra_note = if !others.is_empty() && import_all {
-        format!(
-            "At the next sign-in your own files ({}) also reach programs started from the desktop, not only services.",
-            others.join(", ")
-        )
+        i18n::tr("At the next sign-in your own files ({0}) also reach programs started from the desktop, not only services.")
+            .replace("{0}", &others.join(", "))
     } else {
         String::new()
     };
 
-    let mut note_text = "New values apply to programs started after you sign out and back in.".to_string();
+    let mut note_text = i18n::tr("New values apply to programs started after you sign out and back in.").to_string();
     let mut user_tbl = TableState::default();
     let mut sys_tbl = TableState::default();
     let mut u_table_r = Rect::default();
@@ -1868,7 +1917,7 @@ pub fn show_env_vars_dialog(
 
     let sorted_rows = |m: &BTreeMap<String, EnvRow>| -> Vec<EnvRow> {
         let mut v: Vec<EnvRow> = m.values().cloned().collect();
-        v.sort_by(|a, b| a.name.to_uppercase().cmp(&b.name.to_uppercase()));
+        v.sort_by_key(|a| a.name.to_uppercase());
         v
     };
 
@@ -1892,52 +1941,46 @@ pub fn show_env_vars_dialog(
         let w = dlg.w as i32;
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
         let mut cy = pad;
 
         if let Some(ref gtxt) = gate {
-            let gh = measure_wrapped_height(ctx.text, gtxt, w - pad * 2 - spx(16, s), UI_FONT_LPX, s, FontRole::UiRegular)
-                + spx(12, s);
-            let gr = Rect::new(pad, cy, w - pad * 2, gh);
-            dlg.surf.fill_rect(gr.x, gr.y, gr.w, gr.h, pal.note_bg);
-            dlg.surf.stroke_rect(gr.x, gr.y, gr.w, gr.h, bdr_px(s), pal.note_line);
-            draw_wrapped_text(
-                &mut dlg.surf,
-                ctx.text,
-                gr.x + spx(8, s),
-                gr.y + spx(6, s),
-                gr.w - spx(16, s),
-                gtxt,
-                UI_FONT_LPX,
-                s,
-                FontRole::UiRegular,
-                pal.text,
-            );
-            cy += gh + spx(8, s);
+            let g_tr = i18n::tr_dyn(gtxt);
+            let br = draw_banner(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, &g_tr, pal.note_bg, pal.note_line, pal.text, s);
+            cy = br.y + br.h + spx(10, s);
         }
 
-        let footer_h = spx(106, s) + if extra_note.is_empty() { 0 } else { spx(26, s) };
-        let avail_h = (h - cy - footer_h).max(spx(260, s));
+        let strip_h = spx(48, s);
+        let note_area_h = spx(74, s) + if extra_note.is_empty() { 0 } else { spx(28, s) };
+        let avail_h = (h - strip_h - cy - note_area_h).max(spx(290, s));
         let grp_h = (avail_h - spx(10, s)) / 2;
 
         let u_list = sorted_rows(user);
         let s_list = sorted_rows(sys);
 
         btns.clear();
-        let bh = spx(24, s);
-        let bw = spx(75, s);
-        let bgap = spx(6, s);
+        let bh = spx(28, s);
+        let del_lbl = i18n::tr("Delete");
+        let edit_lbl = i18n::tr("Edit...");
+        let new_lbl = i18n::tr("New...");
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let max_act_w = [del_lbl, edit_lbl, new_lbl]
+            .iter()
+            .map(|l| ctx.text.measure_width(l, UI_FONT_LPX, s, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0);
+        let bw = (max_act_w + spx(24, s))
+            .max(ctx.text.measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold) + spx(26, s))
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+            .max(spx(86, s));
+        let bgap = spx(8, s);
 
-        // User variables group
+        // User variables card
         let ug_r = Rect::new(pad, cy, w - pad * 2, grp_h);
-        draw_group_box(&mut dlg.surf, ctx.text, ug_r, &format!("User variables for {uname}"), pal.dialog, s, pal, true);
-        let inner_pad = spx(9, s);
-        *u_table_r = Rect::new(
-            ug_r.x + inner_pad,
-            ug_r.y + spx(16, s),
-            ug_r.w - inner_pad * 2,
-            ug_r.h - spx(24, s) - bh - spx(8, s),
-        );
+        let u_title = i18n::tr("User variables for {0}").replace("{0}", &uname);
+        let u_in = draw_section_card(&mut dlg.surf, ctx.text, ug_r, &u_title, None, s, pal, true);
+        *u_table_r = Rect::new(u_in.x, u_in.y, u_in.w, (u_in.h - bh - spx(10, s)).max(spx(64, s)));
         let u_trows: Vec<TableRowData> = u_list
             .iter()
             .map(|r| TableRowData {
@@ -1946,12 +1989,12 @@ pub fn show_env_vars_dialog(
                 icon: None,
             })
             .collect();
-        draw_table(&mut dlg.surf, ctx.text, *u_table_r, &["Variable", "Value"], &[205, 360], &u_trows, user_tbl, s, pal);
+        draw_table(&mut dlg.surf, ctx.text, *u_table_r, &[i18n::tr("Variable"), i18n::tr("Value")], &[244, 340], &u_trows, user_tbl, s, pal);
         let u_sel_ed = user_tbl.selected.and_then(|i| u_list.get(i)).map(|r| r.editable).unwrap_or(false);
         let u_en = gate.is_none();
-        let u_by = u_table_r.y + u_table_r.h + spx(6, s);
-        let mut bx = ug_r.x + ug_r.w - inner_pad;
-        for &(k, lbl, en) in &[("u_del", "Delete", u_en && u_sel_ed), ("u_edit", "Edit...", u_en && u_sel_ed), ("u_new", "New...", u_en)] {
+        let u_by = u_table_r.y + u_table_r.h + spx(10, s);
+        let mut bx = u_in.x + u_in.w;
+        for &(k, lbl, en) in &[("u_del", del_lbl, u_en && u_sel_ed), ("u_edit", edit_lbl, u_en && u_sel_ed), ("u_new", new_lbl, u_en)] {
             bx -= bw;
             let r = Rect::new(bx, u_by, bw, bh);
             let idx = btns.len();
@@ -1960,16 +2003,11 @@ pub fn show_env_vars_dialog(
             bx -= bgap;
         }
 
-        // System variables group
-        cy += grp_h + spx(8, s);
+        // System variables card
+        cy += grp_h + spx(10, s);
         let sg_r = Rect::new(pad, cy, w - pad * 2, grp_h);
-        draw_group_box(&mut dlg.surf, ctx.text, sg_r, "System variables", pal.dialog, s, pal, true);
-        *s_table_r = Rect::new(
-            sg_r.x + inner_pad,
-            sg_r.y + spx(16, s),
-            sg_r.w - inner_pad * 2,
-            sg_r.h - spx(24, s) - bh - spx(8, s),
-        );
+        let s_in = draw_section_card(&mut dlg.surf, ctx.text, sg_r, i18n::tr("System variables"), None, s, pal, true);
+        *s_table_r = Rect::new(s_in.x, s_in.y, s_in.w, (s_in.h - bh - spx(10, s)).max(spx(64, s)));
         let s_trows: Vec<TableRowData> = s_list
             .iter()
             .map(|r| TableRowData {
@@ -1978,13 +2016,13 @@ pub fn show_env_vars_dialog(
                 icon: None,
             })
             .collect();
-        draw_table(&mut dlg.surf, ctx.text, *s_table_r, &["Variable", "Value"], &[205, 360], &s_trows, sys_tbl, s, pal);
+        draw_table(&mut dlg.surf, ctx.text, *s_table_r, &[i18n::tr("Variable"), i18n::tr("Value")], &[244, 340], &s_trows, sys_tbl, s, pal);
         let s_sel_ed = sys_tbl.selected.and_then(|i| s_list.get(i)).map(|r| r.editable).unwrap_or(false);
         let s_en = sys_reason.is_none();
-        let s_by = s_table_r.y + s_table_r.h + spx(6, s);
-        let s_bw = spx(84, s);
-        let mut sbx = sg_r.x + sg_r.w - inner_pad;
-        for &(k, lbl, en) in &[("s_del", "Delete", s_en && s_sel_ed), ("s_edit", "Edit...", s_en && s_sel_ed), ("s_new", "New...", s_en)] {
+        let s_by = s_table_r.y + s_table_r.h + spx(10, s);
+        let s_bw = (max_act_w + spx(42, s)).max(spx(94, s));
+        let mut sbx = s_in.x + s_in.w;
+        for &(k, lbl, en) in &[("s_del", del_lbl, s_en && s_sel_ed), ("s_edit", edit_lbl, s_en && s_sel_ed), ("s_new", new_lbl, s_en)] {
             sbx -= s_bw;
             let r = Rect::new(sbx, s_by, s_bw, bh);
             let idx = btns.len();
@@ -1993,11 +2031,11 @@ pub fn show_env_vars_dialog(
             sbx -= bgap;
         }
 
-        cy += grp_h + spx(8, s);
-        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, note_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        cy += grp_h + spx(10, s);
+        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, note_text, SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
         if !extra_note.is_empty() {
             cy += spx(4, s);
-            cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, &extra_note, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+            cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, &extra_note, SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
         }
         cy += spx(6, s);
         *src_link_r = draw_link_button(
@@ -2007,7 +2045,7 @@ pub fn show_env_vars_dialog(
             pad,
             cy,
             w - pad * 2,
-            "Where does each variable come from?",
+            i18n::tr("Where does each variable come from?"),
             s,
             pal,
             true,
@@ -2015,14 +2053,15 @@ pub fn show_env_vars_dialog(
             false,
         );
 
-        let sy = h - spx(10, s) - bh;
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let sy = h - strip_h + (strip_h - bh) / 2;
         let cancel_r = Rect::new(w - pad - bw, sy, bw, bh);
         let ok_r = Rect::new(cancel_r.x - bgap - bw, sy, bw, bh);
         let oi = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, "OK", s, pal, true, true, hovered_btn == Some(oi), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, ok_lbl, s, pal, true, true, hovered_btn == Some(oi), false, false);
         btns.push(("ok", ok_r, true));
         let ci = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, "Cancel", s, pal, true, false, hovered_btn == Some(ci), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, cancel_lbl, s, pal, true, false, hovered_btn == Some(ci), false, false);
         btns.push(("cancel", cancel_r, true));
 
         dlg.present(ctx.depth);
@@ -2037,8 +2076,7 @@ pub fn show_env_vars_dialog(
     paint(&mut dlg, ctx, &user, &sys, &user_tbl, &sys_tbl, &note_text, hovered_btn, hovered_link, &mut u_table_r, &mut s_table_r, &mut src_link_r, &mut btns);
 
     let mut last_row_click: Option<(&'static str, usize, u32)> = None;
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
@@ -2324,31 +2362,34 @@ pub fn show_env_vars_dialog(
                     let mut confirmed = Vec::new();
                     let mut aborted = false;
                     for (sc, name, kind) in risky_items {
-                        let (a, b) = kind.words(&name);
+                        let (a, b) = i18n::risk_words_tr(kind, &name);
                         let where_str = if sc == "user" {
                             if kind == RiskKind::Session {
-                                "your user variables (only systemd services get it: programs started from the desktop keep the session's own value)"
+                                i18n::tr("your user variables (only systemd services get it: programs started from the desktop keep the session's own value)")
                             } else {
-                                "your user variables (every program you start)"
+                                i18n::tr("your user variables (every program you start)")
                             }
                         } else {
-                            "/etc/environment: every account, sudo and ssh sign-ins"
+                            i18n::tr("/etc/environment: every account, sudo and ssh sign-ins")
                         };
                         let rec = if sc == "user" {
                             format!("rm ~/.config/environment.d/{}   (or put back a copy from ~/.local/share/nfua/sysprop/backups/)", envd::OWN_FILE)
                         } else {
                             "/usr/bin/sudo /usr/bin/cp /var/lib/nfua-sysprop/backups/environment/<newest>/environment /etc/environment   (or: sudo nano /etc/environment)".into()
                         };
+                        let heading = i18n::tr("Changing {0} can break the next sign-in")
+                            .replace("{0}", &name);
+                        let p1 = i18n::tr("Where: {0}").replace("{0}", where_str);
                         let ok = show_red_warning_dialog(
                             ctx,
                             Some(dlg.win),
-                            "Environment Variables",
-                            &format!("Changing {name} can break the next sign-in"),
+                            i18n::tr("Environment Variables"),
+                            &heading,
                             &format!("{a} {b}"),
-                            &[format!("Where: {where_str}"), "It takes effect at the next sign-in.".into()],
+                            &[p1, i18n::tr("It takes effect at the next sign-in.").into()],
                             Some(&name),
                             Some(&rec),
-                            "Change it",
+                            i18n::tr("Change it"),
                             &mut |_| {},
                         );
                         if !ok {
@@ -2367,20 +2408,21 @@ pub fn show_env_vars_dialog(
                         if confirmed.is_empty() {
                             let mut names: Vec<String> = plan.sys_set.keys().cloned().chain(plan.sys_remove.iter().cloned()).collect();
                             names.sort();
+                            let vlist = i18n::tr("Variables: {0}").replace("{0}", &names.join(", "));
                             let ok = show_red_warning_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "Environment Variables",
-                                "Change the system environment variables?",
-                                "System variables are in /etc/environment: every account on this PC gets them at sign-in, and so do sudo and ssh sign-ins (system services keep their own).",
+                                i18n::tr("Environment Variables"),
+                                i18n::tr("Change the system environment variables?"),
+                                i18n::tr("System variables are in /etc/environment: every account on this PC gets them at sign-in, and so do sudo and ssh sign-ins (system services keep their own)."),
                                 &[
-                                    format!("Variables: {}", names.join(", ")),
-                                    "A copy of the file is kept first (/var/lib/nfua-sysprop/backups).".into(),
-                                    "You are asked for your password next.".into(),
+                                    vlist,
+                                    i18n::tr("A copy of the file is kept first (/var/lib/nfua-sysprop/backups).").into(),
+                                    i18n::tr("You are asked for your password next.").into(),
                                 ],
                                 None,
                                 None,
-                                "Change",
+                                i18n::tr("Change"),
                                 &mut |_| {},
                             );
                             if !ok {
@@ -2390,16 +2432,18 @@ pub fn show_env_vars_dialog(
                         }
                         if let Err(e) = HelperClient.set_system_env(&plan.sys_set, &plan.sys_remove, &confirmed, &base_hash) {
                             if e.kind == "Dismissed" {
-                                note_text = "Nothing was changed: the password window was closed.".into();
+                                note_text = i18n::tr("Nothing was changed: the password window was closed.").into();
                             } else {
+                                let body = i18n::tr("The system variables were not changed.\n\n{0}")
+                                    .replace("{0}", &e.message);
                                 show_message_dialog(
                                     ctx,
                                     Some(dlg.win),
-                                    "Environment Variables",
-                                    &format!("The system variables were not changed.\n\n{}", e.message),
+                                    i18n::tr("Environment Variables"),
+                                    &body,
                                     None,
                                     MsgIcon::Error,
-                                    &[("ok", "OK")],
+                                    &[("ok", i18n::tr("OK"))],
                                     "ok",
                                     &mut |_| {},
                                 );
@@ -2411,14 +2455,16 @@ pub fn show_env_vars_dialog(
                     let uch = plan.user_changes();
                     if !uch.is_empty() {
                         if let Err(e) = envd::write_user(&uch) {
+                            let body = i18n::tr("Your user variables were not saved:\n\n{0}")
+                                .replace("{0}", &e.to_string());
                             show_message_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "Environment Variables",
-                                &format!("Your user variables were not saved:\n\n{e}"),
+                                i18n::tr("Environment Variables"),
+                                &body,
                                 None,
                                 MsgIcon::Error,
-                                &[("ok", "OK")],
+                                &[("ok", i18n::tr("OK"))],
                                 "ok",
                                 &mut |_| {},
                             );
@@ -2464,9 +2510,9 @@ pub fn show_startup_dialog(
     let Ok(mut dlg) = ModalWin::create(
         ctx,
         parent,
-        "Startup and Recovery",
-        475,
-        668,
+        i18n::tr("Startup and Recovery"),
+        510,
+        646,
         true,
         if parent.is_none() { Some("startup") } else { None },
     ) else {
@@ -2518,7 +2564,8 @@ pub fn show_startup_dialog(
                 .and_then(|v| v.get("GRUB_DEFAULT"))
                 .and_then(Value::as_str)
                 .unwrap_or("0");
-            entries.push((format!("(current: {gd})"), gd.to_string()));
+            let cur_lbl = i18n::tr("(current: {0})").replace("{0}", gd);
+            entries.push((cur_lbl, gd.to_string()));
         }
         let v = &st["values"];
         let hidden = v.get("GRUB_TIMEOUT_STYLE").and_then(Value::as_str).unwrap_or("menu") == "hidden";
@@ -2543,18 +2590,18 @@ pub fn show_startup_dialog(
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
         osp_found_text = if !in_menu.is_empty() {
-            format!("In the boot menu now: {}.", in_menu.join("; "))
+            i18n::tr("In the boot menu now: {0}.").replace("{0}", &in_menu.join("; "))
         } else if osp_on {
-            "os-prober found no other system the last time the boot menu was made.".into()
+            i18n::tr("os-prober found no other system the last time the boot menu was made.").into()
         } else {
-            "Off: other systems are not added to the boot menu.".into()
+            i18n::tr("Off: other systems are not added to the boot menu.").into()
         };
         let svc_ver = st.get("service").and_then(Value::as_str).unwrap_or("1.0");
         osp_reason = boot_reason.clone().or_else(|| {
             if !rules::version_at_least(svc_ver, rules::OSPROBER_HELPER_MIN) {
-                Some("The installed System Properties helper is older than this window.".into())
+                Some(i18n::tr("The installed System Properties helper is older than this window.").into())
             } else if !osp.and_then(|o| o.get("installed")).and_then(Value::as_bool).unwrap_or(false) {
-                Some("os-prober is not installed (package os-prober).".into())
+                Some(i18n::tr("os-prober is not installed (package os-prober).").into())
             } else {
                 None
             }
@@ -2568,8 +2615,8 @@ pub fn show_startup_dialog(
         rec_on = true;
         rec_time = vals.get("GRUB_RECORDFAIL_TIMEOUT").and_then(|s| s.parse().ok()).unwrap_or(30);
         osp_on = rules::os_prober_on(vals.get("GRUB_DISABLE_OS_PROBER").map(String::as_str), Some("")).unwrap_or(false);
-        osp_found_text = "What os-prober put into the boot menu shows once the helper can read it.".into();
-        boot_reason = Some(helper_reason_text(sysbus::INSTALL_HINT));
+        osp_found_text = i18n::tr("What os-prober put into the boot menu shows once the helper can read it.").into();
+        boot_reason = Some(i18n::helper_reason_tr(&helper_reason_text(sysbus::INSTALL_HINT)));
         osp_reason = boot_reason.clone();
     }
 
@@ -2587,29 +2634,30 @@ pub fn show_startup_dialog(
     let init_local_rtc = local_rtc;
     let clock_ok = clock_res.is_ok();
     let clock_reason = if !clock_ok {
-        Some(format!(
-            "The clock mode could not be read (timedated): {}",
-            clock_res.as_ref().err().map(|e| e.message.as_str()).unwrap_or("unavailable")
-        ))
+        let err = clock_res.as_ref().err().map(|e| e.message.as_str()).unwrap_or(i18n::tr("unavailable"));
+        Some(i18n::tr("The clock mode could not be read (timedated): {0}").replace("{0}", err))
     } else {
         gate.clone()
     };
     let mut rtc_now_text = match &clock_res {
         Ok(c) => {
             let mut t = if c.local_rtc {
-                format!("Now: local time ({}).", if c.timezone.is_empty() { "?" } else { &c.timezone })
+                let tz = if c.timezone.is_empty() { "?" } else { &c.timezone };
+                i18n::tr("Now: local time ({0}).").replace("{0}", tz)
             } else {
-                "Now: UTC, as Linux keeps it; dual-boot OS needs RealTimeIsUniversal=1 to agree.".into()
+                i18n::tr("Now: UTC, as Linux keeps it; dual-boot OS needs RealTimeIsUniversal=1 to agree.").into()
             };
             if !c.ntp {
-                t.push_str(" Network time is off, so neither system corrects the clock on its own.");
+                t.push(' ');
+                t.push_str(i18n::tr("Network time is off, so neither system corrects the clock on its own."));
             }
             t
         }
-        Err(e) => format!("The clock mode could not be read (timedated): {}", e.message),
+        Err(e) => i18n::tr("The clock mode could not be read (timedated): {0}")
+            .replace("{0}", &e.message),
     };
 
-    let mut status_text = boot_reason.clone().unwrap_or_default();
+    let mut status_text = boot_reason.as_deref().map(|s| i18n::tr_dyn(s).into_owned()).unwrap_or_default();
     let mut scroll_y = 0i32;
 
     #[derive(Default)]
@@ -2659,191 +2707,211 @@ pub fn show_startup_dialog(
         let pal = &ctx.pal;
         let w = dlg.w as i32;
         let h = dlg.h as i32;
-        let strip_h = spx(42, s);
+        let strip_h = spx(48, s);
         let body_h = h - strip_h;
         dlg.surf.clear(pal.dialog);
 
-        let pad = spx(11, s);
-        let in_pad = spx(9, s);
-        let gw = w - pad * 2 - spx(14, s);
+        let pad = spx(12, s);
+        let sb_gutter = spx(16, s);
+        let gw = w - pad * 2 - sb_gutter;
+        let in_pad = spx(14, s);
+        let giw = gw - in_pad * 2;
+        let bh = spx(28, s);
+        let row_h = spx(28, s);
+        let card_head_h = spx(38, s);
+        let card_bot_pad = spx(12, s);
         let mut cy = pad - scroll_y;
 
-        // ---- Group 1: System startup ----
+        // ---- Card 1: System startup (pre-measure dynamic notes so card draws cleanly first) ----
         let forced_note = if menu_forced && (!list_on || list_time == 0) {
-            format!("On this PC the list still shows for {forced_timeout} seconds: the boot loader always shows it when the time is 0 and another system is found.")
+            i18n::tr("On this PC the list still shows for {0} seconds: the boot loader always shows it when the time is 0 and another system is found.")
+                .replace("{0}", &forced_timeout.to_string())
         } else if !list_on {
-            "The list then shows only while you hold Esc as the PC starts.".into()
+            i18n::tr("The list then shows only while you hold Esc as the PC starts.").into()
         } else {
             String::new()
         };
-        let g1_min = spx(198, s) + if forced_note.is_empty() { 0 } else { spx(28, s) };
-        let g1_r = Rect::new(pad, cy, gw, g1_min);
-        let gx = g1_r.x + in_pad;
-        let giw = g1_r.w - in_pad * 2;
-        let mut y1 = g1_r.y + spx(18, s);
-        y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, "Default operating system:", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        y1 += spx(4, s);
-        hits.combo = Rect::new(gx, y1, giw, spx(24, s));
+        let forced_h = if forced_note.is_empty() {
+            0
+        } else {
+            measure_wrapped_height(ctx.text, &forced_note, giw, SUB_FONT_LPX, s, FontRole::UiRegular) + spx(6, s)
+        };
+        let probe_lbl = i18n::tr("Look for them now...");
+        let probe_w = (ctx.text.measure_width(probe_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+            .max(spx(150, s))
+            .min(giw / 2);
+        let osp_txt_h = measure_wrapped_height(ctx.text, &osp_found_text, (giw - probe_w - spx(10, s)).max(60), SUB_FONT_LPX, s, FontRole::UiRegular);
+        let def_os_lbl = i18n::tr("Default operating system:");
+        let g1_body_top = cy + card_head_h;
+        let def_lbl_h = measure_wrapped_height(ctx.text, def_os_lbl, giw, UI_FONT_LPX, s, FontRole::UiRegular);
+        let osp_row_y = g1_body_top + def_lbl_h + spx(6, s) + row_h + spx(10, s) + (row_h + spx(8, s)) * 2 + forced_h + spx(24, s);
+        let g1_h = fit_group_height(spx(236, s), cy, osp_row_y + osp_txt_h.max(bh), card_bot_pad);
+        let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), i18n::tr("System startup"), None, s, pal, true);
+
+        let gx = in1.x;
+        let mut y1 = in1.y;
+        y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, def_os_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        y1 += spx(5, s);
+        hits.combo = Rect::new(gx, y1, giw, row_h);
         let cur_lbl = entries.get(selected_idx).map(|x| x.0.as_str()).unwrap_or("");
         draw_combo_box(&mut dlg.surf, ctx.text, hits.combo, cur_lbl, boot_en, hover_tag == Some("combo"), false, s, pal);
-        y1 += spx(30, s);
+        y1 += row_h + spx(10, s);
 
-        let spin_w = spx(58, s);
-        let sec_w = spx(54, s);
-        let chk_w = giw - spin_w - sec_w - spx(12, s);
+        let sec_lbl = i18n::tr("seconds");
+        let sec_w = (ctx.text.measure_width(sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(8, s))
+            .min(spx(56, s))
+            .max(spx(30, s));
+        let spin_w = spx(64, s);
+        let chk_w = giw - spin_w - sec_w - spx(14, s);
         let (asc, desc, _) = ctx.text.line_metrics(UI_FONT_LPX, s, FontRole::UiRegular);
-        let row_h = spx(24, s);
-        hits.chk_list = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(3, s), chk_w, "Time to display list of operating systems:", list_on, boot_en, hover_tag == Some("chk_list"), s, pal);
-        let spin1_r = Rect::new(gx + chk_w + spx(4, s), y1, spin_w, row_h);
+        hits.chk_list = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(4, s), chk_w, i18n::tr("Time to display list of OSes:"), list_on, boot_en, hover_tag == Some("chk_list"), s, pal);
+        let spin1_r = Rect::new(gx + chk_w + spx(6, s), y1, spin_w, row_h);
         let (u1, d1) = draw_spinbox(&mut dlg.surf, ctx.text, spin1_r, list_time, boot_en && list_on, hover_tag == Some("s1u"), hover_tag == Some("s1d"), false, s, pal);
         hits.spin_list_up = u1;
         hits.spin_list_dn = d1;
-        dlg.surf.draw_text(ctx.text, spin1_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, "seconds", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+        dlg.surf.draw_text(ctx.text, spin1_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
 
-        y1 += row_h + spx(6, s);
-        hits.chk_rec = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(3, s), chk_w, "Time to display recovery options when needed:", rec_on, boot_en, hover_tag == Some("chk_rec"), s, pal);
-        let spin2_r = Rect::new(gx + chk_w + spx(4, s), y1, spin_w, row_h);
+        y1 += row_h + spx(8, s);
+        hits.chk_rec = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(4, s), chk_w, i18n::tr("Time for recovery options:"), rec_on, boot_en, hover_tag == Some("chk_rec"), s, pal);
+        let spin2_r = Rect::new(gx + chk_w + spx(6, s), y1, spin_w, row_h);
         let (u2, d2) = draw_spinbox(&mut dlg.surf, ctx.text, spin2_r, rec_time, boot_en && rec_on, hover_tag == Some("s2u"), hover_tag == Some("s2d"), false, s, pal);
         hits.spin_rec_up = u2;
         hits.spin_rec_dn = d2;
-        dlg.surf.draw_text(ctx.text, spin2_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, "seconds", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+        dlg.surf.draw_text(ctx.text, spin2_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
 
-        y1 += row_h + spx(6, s);
+        y1 += row_h + spx(8, s);
         if !forced_note.is_empty() {
-            y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, &forced_note, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
-            y1 += spx(4, s);
+            y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, &forced_note, SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+            y1 += spx(6, s);
         }
-        hits.chk_osp = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1, giw, "Show other operating systems at startup", osp_on, osp_en, hover_tag == Some("chk_osp"), s, pal);
-        y1 += spx(22, s);
-        let probe_w = spx(122, s);
-        let bh = spx(24, s);
-        hits.btn_probe = Rect::new(gx + giw - probe_w, y1, probe_w, bh);
-        let osp_h = draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw - probe_w - spx(8, s), &osp_found_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_probe, "Look for them now...", s, pal, osp_en, false, hover_tag == Some("probe"), false, false);
-        // The frame grows with its text (long os-prober results, the forced-menu note).
-        let g1_h = fit_group_height(g1_min, g1_r.y, y1 + osp_h.max(bh), spx(10, s));
-        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), "System startup", pal.dialog, s, pal, true);
+        hits.chk_osp = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1, giw, i18n::tr("Show other operating systems at startup"), osp_on, osp_en, hover_tag == Some("chk_osp"), s, pal);
+        y1 += spx(24, s);
+        let osp_row_h = osp_txt_h.max(bh);
+        hits.btn_probe = Rect::new(gx + giw - probe_w, y1 + (osp_row_h - bh) / 2, probe_w, bh);
+        draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, (giw - probe_w - spx(10, s)).max(60), &osp_found_text, SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_probe, probe_lbl, s, pal, osp_en, false, hover_tag == Some("probe"), false, false);
 
-        // ---- Group 2: Dual boot clock ----
-        cy += g1_h + spx(8, s);
-        let g2_r = Rect::new(pad, cy, gw, spx(172, s));
-        let mut y2 = g2_r.y + spx(18, s);
+        // ---- Card 2: Dual boot clock ----
+        cy += g1_h + spx(10, s);
+        let reg_lbl = i18n::tr("Save registry file...");
+        let reg_w = (ctx.text.measure_width(reg_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+            .max(spx(150, s))
+            .min(giw / 2);
+        let reg_msg = i18n::tr("Dual-boot systems may keep the hardware clock in local time while Linux uses UTC; when they differ, the clock is hours off after switching. For UTC, import the saved file and restart.");
+        let rtc_h = measure_wrapped_height(ctx.text, rtc_now_text, giw, UI_FONT_LPX, s, FontRole::UiRegular);
+        let utc_lbl = i18n::tr("Hardware clock in UTC (requires RealTimeIsUniversal on the other OS)");
+        let utc_h = measure_wrapped_height(ctx.text, utc_lbl, (giw - spx(24, s)).max(80), UI_FONT_LPX, s, FontRole::UiRegular).max(spx(22, s));
+        let reg_note_h = measure_wrapped_height(ctx.text, reg_msg, (giw - reg_w - spx(10, s)).max(60), SUB_FONT_LPX, s, FontRole::UiRegular);
+        let g2_content_bottom = cy + card_head_h + rtc_h + spx(8, s) + spx(24, s) + utc_h + spx(10, s) + reg_note_h.max(bh);
+        let g2_h = fit_group_height(spx(190, s), cy, g2_content_bottom, card_bot_pad);
+        let in2 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g2_h), i18n::tr("Dual boot: keep the clock in step"), None, s, pal, true);
+
+        let mut y2 = in2.y;
         y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y2, giw, rtc_now_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        y2 += spx(6, s);
-        hits.rad_local = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, "Hardware clock in local time", local_rtc, clk_en, hover_tag == Some("rl"), s, pal);
-        y2 += spx(20, s);
-        hits.rad_utc = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, "Hardware clock in UTC (requires RealTimeIsUniversal on the other OS)", !local_rtc, clk_en, hover_tag == Some("ru"), s, pal);
+        y2 += spx(8, s);
+        hits.rad_local = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, i18n::tr("Hardware clock in local time"), local_rtc, clk_en, hover_tag == Some("rl"), s, pal);
         y2 += spx(24, s);
-        let reg_w = spx(122, s);
-        hits.btn_reg = Rect::new(gx + giw - reg_w, y2, reg_w, bh);
-        let reg_note_h = draw_wrapped_text(
+        hits.rad_utc = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, utc_lbl, !local_rtc, clk_en, hover_tag == Some("ru"), s, pal);
+        y2 += utc_h + spx(8, s);
+        let reg_row_h = reg_note_h.max(bh);
+        hits.btn_reg = Rect::new(gx + giw - reg_w, y2 + (reg_row_h - bh) / 2, reg_w, bh);
+        draw_wrapped_text(
             &mut dlg.surf,
             ctx.text,
             gx,
             y2,
-            giw - reg_w - spx(8, s),
-            "Dual-boot systems may keep the hardware clock in local time while Linux uses UTC; when they differ, the clock is hours off after switching. For UTC, import the saved file and restart.",
-            UI_FONT_LPX,
+            (giw - reg_w - spx(10, s)).max(60),
+            reg_msg,
+            SUB_FONT_LPX,
             s,
             FontRole::UiRegular,
             pal.text_dim,
         );
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_reg, "Save registry file...", s, pal, true, false, hover_tag == Some("reg"), false, false);
-        // A multi-line clock status (e.g. timedated cannot be reached) pushes the note down:
-        // the frame grows with it instead of cutting through the last line.
-        let g2_h = fit_group_height(g2_r.h, g2_r.y, y2 + reg_note_h.max(bh), spx(10, s));
-        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(g2_r.x, g2_r.y, g2_r.w, g2_h), "Dual boot: keep the clock in step", pal.dialog, s, pal, true);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_reg, reg_lbl, s, pal, true, false, hover_tag == Some("reg"), false, false);
 
-        // ---- Group 3: System failure (read-only / greyed 1:1) ----
-        cy += g2_h + spx(8, s);
-        let g3_h = spx(226, s);
-        let g3_r = Rect::new(pad, cy, gw, g3_h);
-        draw_group_box(&mut dlg.surf, ctx.text, g3_r, "System failure", pal.dialog, s, pal, true);
-        let mut y3 = g3_r.y + spx(18, s);
-        draw_checkbox(&mut dlg.surf, ctx.text, gx, y3, giw, "Write an event to the system log", true, false, false, s, pal);
-        y3 += spx(20, s);
-        draw_checkbox(&mut dlg.surf, ctx.text, gx, y3, giw, "Automatically restart", true, false, false, s, pal);
+        // ---- Card 3: System failure (read-only / disabled) ----
+        cy += g2_h + spx(10, s);
+        let g3_h = spx(280, s);
+        let in3 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g3_h), i18n::tr("System failure"), None, s, pal, true);
+        let mut y3 = in3.y;
+        draw_checkbox(&mut dlg.surf, ctx.text, gx, y3, giw, i18n::tr("Write an event to the system log"), true, false, false, s, pal);
         y3 += spx(24, s);
-        let sub_r = Rect::new(gx, y3, giw, spx(124, s));
-        draw_group_box(&mut dlg.surf, ctx.text, sub_r, "Write debugging information", pal.dialog, s, pal, true);
-        let sx = sub_r.x + spx(8, s);
-        let siw = sub_r.w - spx(16, s);
-        let mut sy3 = sub_r.y + spx(18, s);
-        draw_combo_box(&mut dlg.surf, ctx.text, Rect::new(sx, sy3, siw, spx(22, s)), "Automatic memory dump", false, false, false, s, pal);
-        sy3 += spx(26, s);
-        sy3 += draw_wrapped_text(&mut dlg.surf, ctx.text, sx, sy3, siw, "Dump file:", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        sy3 += spx(2, s);
+        draw_checkbox(&mut dlg.surf, ctx.text, gx, y3, giw, i18n::tr("Automatically restart"), true, false, false, s, pal);
+        y3 += spx(26, s);
+        let sub_r = Rect::new(gx, y3, giw, spx(146, s));
+        let sub_in = draw_sub_card(&mut dlg.surf, ctx.text, sub_r, i18n::tr("Write debugging information"), s, pal, false);
+        let sx = sub_in.x;
+        let siw = sub_in.w;
+        let mut sy3 = sub_in.y;
+        draw_combo_box(&mut dlg.surf, ctx.text, Rect::new(sx, sy3, siw, spx(24, s)), i18n::tr("Automatic memory dump"), false, false, false, s, pal);
+        sy3 += spx(28, s);
+        sy3 += draw_wrapped_text(&mut dlg.surf, ctx.text, sx, sy3, siw, i18n::tr("Dump file:"), SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        sy3 += spx(3, s);
         let mut df = TextInputState::new("/var/crash", 64);
         df.enabled = false;
-        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(sx, sy3, siw, spx(22, s)), &df, false, false, s, pal);
-        sy3 += spx(26, s);
-        draw_checkbox(&mut dlg.surf, ctx.text, sx, sy3, siw, "Overwrite any existing file", true, false, false, s, pal);
-        sy3 += spx(18, s);
-        draw_checkbox(&mut dlg.surf, ctx.text, sx, sy3, siw, "Disable automatic deletion of memory dumps when disk space is low", false, false, false, s, pal);
+        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(sx, sy3, siw, spx(24, s)), &df, false, false, s, pal);
+        sy3 += spx(28, s);
+        draw_checkbox(&mut dlg.surf, ctx.text, sx, sy3, siw, i18n::tr("Overwrite any existing file"), true, false, false, s, pal);
+        sy3 += spx(20, s);
+        draw_checkbox(&mut dlg.surf, ctx.text, sx, sy3, siw, i18n::tr("Disable automatic deletion when disk space is low"), false, false, false, s, pal);
 
-        y3 += sub_r.h + spx(6, s);
+        y3 += sub_r.h + spx(8, s);
         draw_wrapped_text(
             &mut dlg.surf,
             ctx.text,
             gx,
             y3,
             giw,
-            "kdump is not installed, so Linux keeps no crash dumps here; after a kernel panic the PC restarts as the kernel decides.",
-            UI_FONT_LPX,
+            i18n::tr("kdump is not installed, so Linux keeps no crash dumps here; after a kernel panic the PC restarts as the kernel decides."),
+            SUB_FONT_LPX,
             s,
             FontRole::UiRegular,
             pal.text_dim,
         );
 
-        cy += g3_h + spx(6, s);
+        cy += g3_h + spx(8, s);
         if !status_text.is_empty() {
             cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, status_text, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
         }
-        let content_h = (cy + scroll_y + spx(10, s)).max(body_h);
-        let sb_w = spx(14, s);
-        let sbx = w - sb_w;
+        let content_h = (cy + scroll_y + spx(12, s)).max(body_h);
+        let sb_w = spx(12, s);
+        let sbx = w - sb_w - spx(4, s);
         hits.sb = VScrollbar::compute(
             sbx,
-            0,
+            spx(4, s),
             sb_w,
-            body_h,
+            (body_h - spx(8, s)).max(1),
             body_h,
             content_h,
             scroll_y,
             spx(24, s),
-            (14.0 * s).round() as i32,
+            sb_w,
         );
         if let Some(sb) = hits.sb {
-            dlg.surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            let thumb_col = if hits.sb_drag.is_some() {
-                pal.scroll_handle_active
-            } else if hits.sb_hover {
-                pal.scroll_handle_hover
-            } else {
-                pal.scroll_handle
-            };
-            let b = bdr_px(s);
-            dlg.surf.fill_rect(
-                sb.track_x + b,
-                sb.thumb_y,
-                (sb.track_w - b * 2).max(1),
-                sb.thumb_h,
-                thumb_col,
-            );
+            draw_pill_scrollbar(&mut dlg.surf, &sb, hits.sb_drag.is_some(), hits.sb_hover, s, pal);
         }
 
-        // Fixed bottom strip (painted over scroll content cleanly)
-        dlg.surf.fill_rect(0, body_h, w, strip_h, pal.dialog);
-        let bw = spx(75, s);
-        let pw = spx(108, s);
-        let bgap = spx(6, s);
+        // Fixed pinned footer bar (painted cleanly over scrolled body)
+        draw_footer_bar(&mut dlg.surf, body_h, w, strip_h, s, pal);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let preview_lbl = i18n::tr("Show changes...");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let pw = (ctx.text.measure_width(preview_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+            .max(spx(136, s));
+        let bgap = spx(8, s);
         let by = body_h + (strip_h - bh) / 2;
         hits.btn_cancel = Rect::new(w - pad - bw, by, bw, bh);
         hits.btn_ok = Rect::new(hits.btn_cancel.x - bgap - bw, by, bw, bh);
         hits.btn_preview = Rect::new(hits.btn_ok.x - bgap - pw, by, pw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_preview, "Show changes...", s, pal, boot_res.is_some(), false, hover_tag == Some("preview"), false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_ok, "OK", s, pal, boot_en || clk_en, true, hover_tag == Some("ok"), false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_cancel, "Cancel", s, pal, true, false, hover_tag == Some("cancel"), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_preview, preview_lbl, s, pal, boot_res.is_some(), false, hover_tag == Some("preview"), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_ok, ok_lbl, s, pal, boot_en || clk_en, true, hover_tag == Some("ok"), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, hits.btn_cancel, cancel_lbl, s, pal, true, false, hover_tag == Some("cancel"), false, false);
         dlg.present(ctx.depth);
     };
 
@@ -2974,14 +3042,16 @@ pub fn show_startup_dialog(
                     let dest = paths::home_dir().join(rules::REG_NAME);
                     match fs::write(&dest, rules::reg_bytes()) {
                         Ok(()) => {
+                            let body = i18n::tr("Saved {0}.\n\nIn the other OS: open it (double-click, Yes), then restart. From then on it keeps the hardware clock in UTC, as Linux does.")
+                                .replace("{0}", &dest.display().to_string());
                             show_message_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "Startup and Recovery",
-                                &format!("Saved {}.\n\nIn the other OS: open it (double-click, Yes), then restart. From then on it keeps the hardware clock in UTC, as Linux does.", dest.display()),
+                                i18n::tr("Startup and Recovery"),
+                                &body,
                                 None,
                                 MsgIcon::Info,
-                                &[("ok", "OK")],
+                                &[("ok", i18n::tr("OK"))],
                                 "ok",
                                 &mut |_| {},
                             );
@@ -2990,11 +3060,11 @@ pub fn show_startup_dialog(
                             show_message_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "Startup and Recovery",
-                                "The file was not saved.",
+                                i18n::tr("Startup and Recovery"),
+                                i18n::tr("The file was not saved."),
                                 Some(&e.to_string()),
                                 MsgIcon::Error,
-                                &[("ok", "OK")],
+                                &[("ok", i18n::tr("OK"))],
                                 "ok",
                                 &mut |_| {},
                             );
@@ -3052,27 +3122,25 @@ pub fn show_startup_dialog(
                         Ok(val) => {
                             let found = val.as_array().cloned().unwrap_or_default();
                             let msg = if found.is_empty() {
-                                "os-prober found no other operating system on this PC's drives.".into()
+                                i18n::tr("os-prober found no other operating system on this PC's drives.").into()
                             } else {
                                 let lines: Vec<String> = found
                                     .iter()
                                     .map(|f| {
-                                        format!(
-                                            "{} on {}",
-                                            f.get("name").and_then(Value::as_str).unwrap_or(""),
-                                            f.get("device").and_then(Value::as_str).unwrap_or("")
-                                        )
+                                        let nm = f.get("name").and_then(Value::as_str).unwrap_or("");
+                                        let dev = f.get("device").and_then(Value::as_str).unwrap_or("");
+                                        i18n::tr("{0} on {1}").replace("{0}", nm).replace("{1}", dev)
                                     })
                                     .collect();
-                                format!("os-prober found:\n\n{}", lines.join("\n"))
+                                i18n::tr("os-prober found:\n\n{0}").replace("{0}", &lines.join("\n"))
                             };
-                            show_message_dialog(ctx, Some(dlg.win), "Startup and Recovery", &msg, None, MsgIcon::Info, &[("ok", "OK")], "ok", &mut |_| {});
+                            show_message_dialog(ctx, Some(dlg.win), i18n::tr("Startup and Recovery"), &msg, None, MsgIcon::Info, &[("ok", i18n::tr("OK"))], "ok", &mut |_| {});
                         }
                         Err(e) if e.kind == "Dismissed" => {
-                            status_text = "Nothing was changed: the password window was closed.".into();
+                            status_text = i18n::tr("Nothing was changed: the password window was closed.").into();
                         }
                         Err(e) => {
-                            show_message_dialog(ctx, Some(dlg.win), "Startup and Recovery", "os-prober could not look for other systems.", Some(&e.message), MsgIcon::Error, &[("ok", "OK")], "ok", &mut |_| {});
+                            show_message_dialog(ctx, Some(dlg.win), i18n::tr("Startup and Recovery"), i18n::tr("os-prober could not look for other systems."), Some(&e.message), MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut |_| {});
                         }
                     }
                     paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
@@ -3095,14 +3163,14 @@ pub fn show_startup_dialog(
                             show_diff_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "Startup and Recovery",
-                                "What OK would write to /etc/default/grub (then update-grub rebuilds the boot menu; it also looks for other systems with os-prober):",
+                                i18n::tr("Startup and Recovery"),
+                                i18n::tr("What OK would write to /etc/default/grub (then update-grub rebuilds the boot menu; it also looks for other systems with os-prober):"),
                                 &diff,
                                 &mut |_| {},
                             );
                         }
                         Err(e) => {
-                            show_message_dialog(ctx, Some(dlg.win), "Startup and Recovery", &e.message, None, MsgIcon::Error, &[("ok", "OK")], "ok", &mut |_| {});
+                            show_message_dialog(ctx, Some(dlg.win), i18n::tr("Startup and Recovery"), &e.message, None, MsgIcon::Error, &[("ok", i18n::tr("OK"))], "ok", &mut |_| {});
                         }
                     }
                     paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
@@ -3133,20 +3201,20 @@ pub fn show_startup_dialog(
                         let ok = show_red_warning_dialog(
                             ctx,
                             Some(dlg.win),
-                            "Startup and Recovery",
-                            "Change how the hardware clock keeps time?",
-                            "Some operating systems read the hardware clock as local time, Linux as UTC (world time). When they disagree, the clock is off by your time zone's hours after switching systems.",
+                            i18n::tr("Startup and Recovery"),
+                            i18n::tr("Change how the hardware clock keeps time?"),
+                            i18n::tr("Some operating systems read the hardware clock as local time, Linux as UTC (world time). When they disagree, the clock is off by your time zone's hours after switching systems."),
                             &[
                                 if local_rtc {
-                                    "Hardware clock in local time: another OS then shows the right time with no change there.".into()
+                                    i18n::tr("Hardware clock in local time: another OS then shows the right time with no change there.").into()
                                 } else {
-                                    "Hardware clock in UTC: another OS needs the registry file (RealTimeIsUniversal=1), or its clock is off by your time zone's hours.".into()
+                                    i18n::tr("Hardware clock in UTC: another OS needs the registry file (RealTimeIsUniversal=1), or its clock is off by your time zone's hours.").into()
                                 },
-                                "You are asked for your password (timedated).".into(),
+                                i18n::tr("You are asked for your password (timedated).").into(),
                             ],
                             None,
                             None,
-                            "Change",
+                            i18n::tr("Change"),
                             &mut |_| {},
                         );
                         if !ok {
@@ -3158,16 +3226,16 @@ pub fn show_startup_dialog(
                                 log_change("clock", &[], &[], &[]);
                                 if !local_rtc {
                                     stay_open = true;
-                                    rtc_now_text = "Now: UTC, as Linux keeps it; dual-boot OS needs RealTimeIsUniversal=1 to agree.".into();
-                                    status_text = "The hardware clock keeps UTC now. Save the registry file with \"Save registry file...\" below; OK closes this window.".into();
+                                    rtc_now_text = i18n::tr("Now: UTC, as Linux keeps it; dual-boot OS needs RealTimeIsUniversal=1 to agree.").into();
+                                    status_text = i18n::tr("The hardware clock keeps UTC now. Save the registry file with \"Save registry file...\" below; OK closes this window.").into();
                                     show_message_dialog(
                                         ctx,
                                         Some(dlg.win),
-                                        "Startup and Recovery",
-                                        "The hardware clock now keeps UTC.\n\nSave the registry file (the button in this dialog) and import it in the other OS, or its clock is off after the next switch.",
+                                        i18n::tr("Startup and Recovery"),
+                                        i18n::tr("The hardware clock now keeps UTC.\n\nSave the registry file (the button in this dialog) and import it in the other OS, or its clock is off after the next switch."),
                                         None,
                                         MsgIcon::Info,
-                                        &[("ok", "OK")],
+                                        &[("ok", i18n::tr("OK"))],
                                         "ok",
                                         &mut |_| {},
                                     );
@@ -3175,9 +3243,10 @@ pub fn show_startup_dialog(
                             }
                             Err(e) => {
                                 status_text = if e.kind == "Dismissed" {
-                                    "Nothing was changed: the password window was closed.".into()
+                                    i18n::tr("Nothing was changed: the password window was closed.").into()
                                 } else {
-                                    format!("The clock mode was not changed: {}", e.message)
+                                    i18n::tr("The clock mode was not changed: {0}")
+                                        .replace("{0}", &e.message)
                                 };
                                 paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
                                 continue;
@@ -3188,16 +3257,16 @@ pub fn show_startup_dialog(
                         let ok = show_red_warning_dialog(
                             ctx,
                             Some(dlg.win),
-                            "Startup and Recovery",
-                            "Change how this PC starts?",
-                            "A wrong default can start another system instead of this one.",
+                            i18n::tr("Startup and Recovery"),
+                            i18n::tr("Change how this PC starts?"),
+                            i18n::tr("A wrong default can start another system instead of this one."),
                             &[
-                                "/etc/default/grub is copied first; update-grub then rebuilds the boot menu, and if it fails both files are put back.".into(),
-                                "You are asked for your password every time.".into(),
+                                i18n::tr("/etc/default/grub is copied first; update-grub then rebuilds the boot menu, and if it fails both files are put back.").into(),
+                                i18n::tr("You are asked for your password every time.").into(),
                             ],
                             None,
                             None,
-                            "Change",
+                            i18n::tr("Change"),
                             &mut |_| {},
                         );
                         if !ok {
@@ -3208,13 +3277,14 @@ pub fn show_startup_dialog(
                         match helper.set_boot(&req) {
                             Ok(_) => {
                                 log_change("boot", &[], &[], &[]);
-                                show_message_dialog(ctx, Some(dlg.win), "Startup and Recovery", "The boot menu was rebuilt.", None, MsgIcon::Info, &[("ok", "OK")], "ok", &mut |_| {});
+                                show_message_dialog(ctx, Some(dlg.win), i18n::tr("Startup and Recovery"), i18n::tr("The boot menu was rebuilt."), None, MsgIcon::Info, &[("ok", i18n::tr("OK"))], "ok", &mut |_| {});
                             }
                             Err(e) => {
                                 status_text = if e.kind == "Dismissed" {
-                                    "Nothing was changed: the password window was closed.".into()
+                                    i18n::tr("Nothing was changed: the password window was closed.").into()
                                 } else {
-                                    format!("The boot menu was not changed: {}", e.message)
+                                    i18n::tr("The boot menu was not changed: {0}")
+                                        .replace("{0}", &e.message)
                                 };
                                 paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
                                 continue;
@@ -3246,25 +3316,9 @@ pub fn show_startup_dialog(
 // Performance Options (`--performance`) + Virtual Memory
 // ---------------------------------------------------------------------------
 
-const EFFECTS: &[(&str, &str, bool)] = &[
-    ("anim_controls", "Animate controls and elements inside windows", false),
-    ("anim_windows", "Animate windows when minimizing and maximizing", false),
-    ("anim_taskbar", "Animations in the taskbar", false),
-    ("peek", "Enable Peek", false),
-    ("fade_menus", "Fade or slide menus into view", false),
-    ("fade_tips", "Fade or slide ToolTips into view", false),
-    ("fade_items", "Fade out menu items after clicking", false),
-    ("taskbar_thumbs", "Save taskbar thumbnail previews", false),
-    ("pointer_shadow", "Show shadows under mouse pointer", false),
-    ("window_shadow", "Show shadows under windows", false),
-    ("thumbnails", "Show thumbnails instead of icons", true),
-    ("rubber_band", "Show translucent selection rectangle", false),
-    ("drag_contents", "Show window contents while dragging", true),
-    ("combo_slide", "Slide open combo boxes", false),
-    ("font_smoothing", "Smooth edges of screen fonts", true),
-    ("smooth_scroll", "Smooth-scroll list boxes", false),
-    ("icon_shadows", "Use drop shadows for icon labels on the desktop", true),
-];
+/// Bottom line of the Visual Effects tab.
+const EFFECTS_HINT: &str =
+    "All visual effects apply live with zero full-screen compositor overhead — fullscreen games stay at native latency.";
 
 fn show_virtual_memory_dialog(
     ctx: &mut UiCtx<'_>,
@@ -3272,7 +3326,7 @@ fn show_virtual_memory_dialog(
     swap: &SwapInfo,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) {
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, "Virtual Memory", 420, 440, false, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, i18n::tr("Virtual Memory"), 460, 490, false, None) else {
         return;
     };
     let mut ok_r = Rect::default();
@@ -3283,7 +3337,7 @@ fn show_virtual_memory_dialog(
         .areas
         .iter()
         .map(|a| TableRowData {
-            cells: vec![a.label.clone(), format!("{} (priority {})", a.size / 1_048_576, a.priority)],
+            cells: vec![i18n::tr_dyn(&a.label).into_owned(), i18n::unit_priority(a.size / 1_048_576, a.priority)],
             disabled: false,
             icon: None,
         })
@@ -3300,40 +3354,50 @@ fn show_virtual_memory_dialog(
         let w = dlg.w as i32;
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
+        let strip_h = spx(48, s);
         let gw = w - pad * 2;
         let mut cy = pad;
-        draw_checkbox(&mut dlg.surf, ctx.text, pad, cy, gw, "Automatically manage paging file size for all drives", false, false, false, s, pal);
-        cy += spx(24, s);
+        draw_checkbox(&mut dlg.surf, ctx.text, pad, cy, gw, i18n::tr("Automatically manage paging file size for all drives"), false, false, false, s, pal);
+        cy += spx(28, s);
 
-        let g1_h = spx(186, s);
-        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), "Paging file size for each drive", pal.dialog, s, pal, true);
-        let gx = pad + spx(9, s);
-        let giw = gw - spx(18, s);
-        let mut y1 = cy + spx(18, s);
-        draw_table(&mut dlg.surf, ctx.text, Rect::new(gx, y1, giw, spx(78, s)), &["Drive [Volume Label]", "Paging File Size (MB)"], &[230, 140], &rows, &tbl, s, pal);
-        y1 += spx(84, s);
-        let sel_lbl = swap.areas.first().map(|a| a.label.as_str()).unwrap_or("-");
-        y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, &format!("Selected drive:   {sel_lbl}"), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        y1 += spx(4, s);
-        draw_radio(&mut dlg.surf, ctx.text, gx, y1, giw, "Custom size:", false, false, false, s, pal);
-        y1 += spx(18, s);
-        draw_radio(&mut dlg.surf, ctx.text, gx, y1, giw, "System managed size", false, false, false, s, pal);
-        y1 += spx(18, s);
-        draw_radio(&mut dlg.surf, ctx.text, gx, y1, giw, "No paging file", false, false, false, s, pal);
+        let g1_h = spx(222, s);
+        let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), i18n::tr("Paging file size for each drive"), None, s, pal, true);
+        let mut y1 = in1.y;
+        draw_table(&mut dlg.surf, ctx.text, Rect::new(in1.x, y1, in1.w, spx(92, s)), &[i18n::tr("Drive [Volume Label]"), i18n::tr("Paging File Size (MB)")], &[240, 150], &rows, &tbl, s, pal);
+        y1 += spx(98, s);
+        let sel_lbl_raw = swap.areas.first().map(|a| i18n::tr_dyn(&a.label)).unwrap_or_else(|| std::borrow::Cow::Borrowed("-"));
+        let sel_txt = i18n::tr("Selected drive:   {0}").replace("{0}", &sel_lbl_raw);
+        y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &sel_txt, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
+        y1 += spx(6, s);
+        draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Custom size:"), false, false, false, s, pal);
+        y1 += spx(20, s);
+        draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("System managed size"), false, false, false, s, pal);
+        y1 += spx(20, s);
+        draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("No paging file"), false, false, false, s, pal);
 
-        cy += g1_h + spx(8, s);
-        let g2_h = spx(106, s);
-        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g2_h), "Total paging file size for all drives", pal.dialog, s, pal, true);
-        let mut y2 = cy + spx(18, s);
-        for (a, b) in [
-            ("Minimum allowed:", "0 MB".to_string()),
-            ("Recommended:", format!("{} MB", swap.ram / 1_048_576 / 4)),
-            ("Currently allocated:", format!("{} MB", swap.total / 1_048_576)),
-            ("Swappiness / page-cluster:", format!("{} / {}", swap.swappiness, swap.page_cluster)),
-        ] {
-            draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y2, giw, &format!("{a:<28} {b}"), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-            y2 += spx(19, s);
+        cy += g1_h + spx(10, s);
+        let g2_h = spx(126, s);
+        let in2 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g2_h), i18n::tr("Total paging file size for all drives"), None, s, pal, true);
+        let mut y2 = in2.y;
+        let mb = i18n::mb_unit();
+        let vm_rows = [
+            (i18n::tr("Minimum allowed:"), format!("0 {mb}")),
+            (i18n::tr("Recommended:"), format!("{} {mb}", swap.ram / 1_048_576 / 4)),
+            (i18n::tr("Currently allocated:"), format!("{} {mb}", swap.total / 1_048_576)),
+            (i18n::tr("Swappiness / page-cluster:"), format!("{} / {}", swap.swappiness, swap.page_cluster)),
+        ];
+        let lbl_col_w = vm_rows
+            .iter()
+            .map(|(a, _)| ctx.text.measure_width(a, UI_FONT_LPX, s, FontRole::UiRegular) + spx(12, s))
+            .max()
+            .unwrap_or(0)
+            .max(spx(210, s))
+            .min(in2.w - spx(80, s));
+        for (a, b) in vm_rows {
+            draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x, y2, lbl_col_w - spx(8, s), a, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+            draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x + lbl_col_w, y2, (in2.w - lbl_col_w).max(40), &b, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
+            y2 += spx(20, s);
         }
 
         cy += g2_h + spx(8, s);
@@ -3343,20 +3407,28 @@ fn show_virtual_memory_dialog(
             pad,
             cy,
             gw,
-            "Swap is tuned by hand; it is shown here, not changed.",
-            UI_FONT_LPX,
+            i18n::tr("Swap is tuned by hand; it is shown here, not changed."),
+            SUB_FONT_LPX,
             s,
             FontRole::UiRegular,
             pal.text_dim,
         );
 
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        let by = h - spx(10, s) - bh;
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let bh = spx(28, s);
+        let by = h - strip_h + (strip_h - bh) / 2;
         *cancel_r = Rect::new(w - pad - bw, by, bw, bh);
-        *ok_r = Rect::new(cancel_r.x - spx(6, s) - bw, by, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, "OK", s, pal, true, true, hover == Some(1), false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, "Cancel", s, pal, true, false, hover == Some(2), false, false);
+        *ok_r = Rect::new(cancel_r.x - spx(8, s) - bw, by, bw, bh);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, ok_lbl, s, pal, true, true, hover == Some(1), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, cancel_lbl, s, pal, true, false, hover == Some(2), false, false);
         dlg.present(ctx.depth);
     };
 
@@ -3364,8 +3436,7 @@ fn show_virtual_memory_dialog(
     dlg.map();
     paint(&mut dlg, ctx, hover, &mut ok_r, &mut cancel_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
@@ -3412,9 +3483,9 @@ pub fn show_performance_dialog(
     let Ok(mut dlg) = ModalWin::create(
         ctx,
         parent,
-        "Performance Options",
-        445,
-        548,
+        i18n::tr("Performance Options"),
+        540,
+        610,
         false,
         if parent.is_none() { Some("performance") } else { None },
     ) else {
@@ -3424,21 +3495,25 @@ pub fn show_performance_dialog(
     let gate = sysbus::gate();
     let swap = sysinfo::swaps();
     let state0 = sysinfo::effects();
-    let mut eff_vals: BTreeMap<String, bool> = BTreeMap::new();
-    for &(k, _, real) in EFFECTS {
-        if real {
-            eff_vals.insert(k.to_string(), state0.get(k).and_then(|x| *x).unwrap_or(false));
-        }
-    }
+    // What is on disk now; `eff_vals` is what the dialog shows. Apply writes only the difference.
+    let mut eff_base: BTreeMap<String, bool> = sysinfo::EFFECTS
+        .iter()
+        .map(|&(k, _)| (k.to_string(), state0.get(k).and_then(|x| *x).unwrap_or(false)))
+        .collect();
+    let mut eff_vals = eff_base.clone();
     let mut mit_state = sysinfo::mitigations();
     let mut mit_want_on = mit_state.next_boot;
     let nx_ok = rules::read_text(Path::new("/proc/cpuinfo")).contains(" nx ");
 
     let mut active_tab = 0usize;
-    let mut preset_idx = 3usize; // 0=auto,1=appearance,2=performance,3=custom
+    let mut preset_idx = sysinfo::matching_preset(&eff_vals); // 0=auto,1=appearance,2=performance,3=custom
     let mut tab_rects: Vec<Rect> = Vec::new();
     let mut radio_rects: Vec<Rect> = Vec::new();
-    let mut eff_rects: Vec<(String, Rect, bool)> = Vec::new();
+    let mut eff_rects: Vec<(usize, Rect)> = Vec::new();
+    let mut eff_scroll = 0usize;
+    let mut eff_hover: Option<usize> = None;
+    let mut eff_list = Rect::default();
+    let mut eff_max_scroll = 0usize;
     let mut vm_btn = Rect::default();
     let mut mit_on_r = Rect::default();
     let mut mit_off_r = Rect::default();
@@ -3449,11 +3524,18 @@ pub fn show_performance_dialog(
     let mut vtbl = TableState::default();
     let mut hover_tab: Option<usize> = None;
 
-    let has_changes = |eff_vals: &BTreeMap<String, bool>, mit_want_on: bool, mit_state: &rules::MitigationsState| -> bool {
+    let eff_changes = |eff_vals: &BTreeMap<String, bool>, eff_base: &BTreeMap<String, bool>| -> BTreeMap<String, bool> {
+        eff_vals
+            .iter()
+            .filter(|(k, v)| eff_base.get(*k) != Some(*v))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    };
+    let has_changes = |eff_vals: &BTreeMap<String, bool>, eff_base: &BTreeMap<String, bool>, mit_want_on: bool, mit_state: &rules::MitigationsState| -> bool {
         if gate.is_some() {
             return false;
         }
-        let eff_chg = eff_vals.iter().any(|(k, &v)| state0.get(k).and_then(|x| *x).map(|o| o != v).unwrap_or(false));
+        let eff_chg = !eff_changes(eff_vals, eff_base).is_empty();
         let mit_chg = mit_want_on != mit_state.next_boot && mit_state.helper_installed;
         eff_chg || mit_chg
     };
@@ -3463,12 +3545,17 @@ pub fn show_performance_dialog(
                  active_tab: usize,
                  preset_idx: usize,
                  eff_vals: &BTreeMap<String, bool>,
+                 eff_base: &BTreeMap<String, bool>,
                  mit_want_on: bool,
                  mit_state: &rules::MitigationsState,
                  hover_tab: Option<usize>,
                  tab_rects: &mut Vec<Rect>,
                  radio_rects: &mut Vec<Rect>,
-                 eff_rects: &mut Vec<(String, Rect, bool)>,
+                 eff_rects: &mut Vec<(usize, Rect)>,
+                 eff_scroll: usize,
+                 eff_hover: Option<usize>,
+                 eff_list: &mut Rect,
+                 eff_max_scroll: &mut usize,
                  vm_btn: &mut Rect,
                  mit_on_r: &mut Rect,
                  mit_off_r: &mut Rect,
@@ -3483,164 +3570,203 @@ pub fn show_performance_dialog(
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
 
-        let pad = spx(8, s);
-        let strip_h = spx(40, s);
-        let titles = ["Visual Effects", "Advanced", "Data Execution Prevention", "CPU Mitigations"];
-        let (tr, pane) = draw_tab_widget(&mut dlg.surf, ctx.text, pad, pad, w - pad * 2, h - pad - strip_h, &titles, active_tab, hover_tab, s, pal);
+        let pad = spx(12, s);
+        let top_pad = spx(10, s);
+        let strip_h = spx(48, s);
+        let body_bottom = h - strip_h;
+        let titles = [
+            i18n::tr("Visual Effects"),
+            i18n::tr("Advanced"),
+            i18n::tr("Data Execution Prevention"),
+            i18n::tr("CPU Mitigations"),
+        ];
+        let (tr, pane) = draw_tab_widget(&mut dlg.surf, ctx.text, pad, top_pad, w - pad * 2, body_bottom - top_pad - spx(8, s), &titles, active_tab, hover_tab, s, pal);
         *tab_rects = tr;
 
         radio_rects.clear();
         eff_rects.clear();
-        let px_in = spx(10, s);
-        let x = pane.x + px_in;
-        let pw = pane.w - px_in * 2;
-        let mut cy = pane.y + px_in;
+        let x = pane.x;
+        let pw = pane.w;
+        let mut cy = pane.y;
 
         match active_tab {
             0 => {
-                cy += draw_wrapped_text(
+                let inner = draw_section_card(
                     &mut dlg.surf,
                     ctx.text,
-                    x,
-                    cy,
-                    pw,
-                    "Select the settings you want to use for the appearance and performance of NFUA OS on this computer.",
-                    UI_FONT_LPX,
+                    pane,
+                    i18n::tr("Visual Effects"),
+                    Some(i18n::tr("Select settings for the appearance and performance of NFUA OS on this computer")),
                     s,
-                    FontRole::UiRegular,
-                    pal.text,
+                    pal,
+                    true,
                 );
-                cy += spx(6, s);
+                let mut iy = inner.y;
                 let labels = [
-                    "Let NFUA OS choose what's best for my computer",
-                    "Adjust for best appearance",
-                    "Adjust for best performance",
-                    "Custom:",
+                    i18n::tr("Let NFUA OS choose what's best for my computer"),
+                    i18n::tr("Adjust for best appearance"),
+                    i18n::tr("Adjust for best performance"),
+                    i18n::tr("Custom:"),
                 ];
                 for (i, lbl) in labels.iter().enumerate() {
-                    let r = draw_radio(&mut dlg.surf, ctx.text, x, cy, pw, lbl, preset_idx == i, gate.is_none(), false, s, pal);
+                    let r = draw_radio(&mut dlg.surf, ctx.text, inner.x, iy, inner.w, lbl, preset_idx == i, gate.is_none(), false, s, pal);
                     radio_rects.push(r);
-                    cy += spx(19, s);
+                    iy += spx(22, s);
                 }
-                cy += spx(4, s);
-                let list_h = spx(17, s) * EFFECTS.len() as i32 + spx(8, s);
-                let lr = Rect::new(x, cy, pw, list_h);
-                dlg.surf.fill_rect(lr.x, lr.y, lr.w, lr.h, pal.table);
-                dlg.surf.stroke_rect(lr.x, lr.y, lr.w, lr.h, bdr_px(s), pal.field_border);
-                let mut ey = lr.y + spx(4, s);
-                for &(k, lbl, real) in EFFECTS {
-                    let avail = real && state0.get(k).and_then(|x| *x).is_some() && gate.is_none();
-                    let checked = real && *eff_vals.get(k).unwrap_or(&false);
-                    let rr = draw_checkbox(&mut dlg.surf, ctx.text, lr.x + spx(6, s), ey, lr.w - spx(12, s), lbl, checked, avail, false, s, pal);
-                    eff_rects.push((k.to_string(), rr, avail));
-                    ey += spx(17, s);
+                iy += spx(6, s);
+                let eff_hint = i18n::tr(EFFECTS_HINT);
+                let hint_h = measure_wrapped_height(ctx.text, eff_hint, inner.w, SUB_FONT_LPX, s, FontRole::UiRegular);
+                let (_, _, lh) = ctx.text.line_metrics(UI_FONT_LPX, s, FontRole::UiRegular);
+                let cb_h = lh.max(spx(15, s)) + spx(2, s);
+                let row_h = spx(24, s).max(cb_h + spx(4, s));
+                let b = bdr_px(s);
+                let inner_pad = spx(4, s);
+                let total = sysinfo::EFFECTS.len();
+                let room = inner.y + inner.h - hint_h - spx(8, s) - iy - inner_pad * 2;
+                let vis = ((room / row_h).max(3) as usize).min(total);
+                *eff_max_scroll = total - vis;
+                let first = eff_scroll.min(*eff_max_scroll);
+                let lr = Rect::new(inner.x, iy, inner.w, row_h * vis as i32 + inner_pad * 2);
+                *eff_list = lr;
+                let lrad = spx(8, s).min((lr.w.min(lr.h) / 2).max(0));
+                fill_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, pal.table);
+
+                let sb_w = spx(12, s);
+                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w);
+                let row_w = lr.w - b * 2 - if sb.is_some() { sb_w + spx(6, s) } else { spx(4, s) };
+                let avail = gate.is_none();
+                let mut ey = lr.y + inner_pad;
+                for (i, &(k, lbl)) in sysinfo::EFFECTS.iter().enumerate().skip(first).take(vis) {
+                    let row = Rect::new(lr.x + b + spx(3, s), ey, row_w, row_h);
+                    if avail && eff_hover == Some(i) {
+                        fill_rounded_rect(&mut dlg.surf, row.x, row.y + spx(1, s), row.w, row.h - spx(2, s), spx(5, s), pal.table_hover);
+                    }
+                    let checked = *eff_vals.get(k).unwrap_or(&false);
+                    let cx = row.x + spx(8, s);
+                    draw_checkbox(&mut dlg.surf, ctx.text, cx, ey + (row_h - cb_h) / 2, row.x + row.w - cx - spx(6, s), i18n::tr(lbl), checked, avail, avail && eff_hover == Some(i), s, pal);
+                    eff_rects.push((i, row));
+                    ey += row_h;
                 }
-                cy += list_h + spx(6, s);
-                draw_wrapped_text(
-                    &mut dlg.surf,
-                    ctx.text,
-                    x,
-                    cy,
-                    pw,
-                    "Greyed: there is nothing on this desktop for it to switch (point at one to see why). The window compositor stays off.",
-                    UI_FONT_LPX,
-                    s,
-                    FontRole::UiRegular,
-                    pal.text_dim,
-                );
+                if let Some(sb) = sb {
+                    draw_pill_scrollbar(&mut dlg.surf, &sb, false, false, s, pal);
+                }
+                stroke_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, b, pal.field_border);
+                iy += lr.h + spx(8, s);
+                draw_wrapped_text(&mut dlg.surf, ctx.text, inner.x, iy, inner.w, eff_hint, SUB_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
             }
             1 => {
-                let g1_h = spx(116, s);
-                draw_group_box(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g1_h), "Processor scheduling", pal.page, s, pal, true);
-                let gx = x + spx(9, s);
-                let giw = pw - spx(18, s);
-                let mut y1 = cy + spx(18, s);
-                y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, "Choose how to allocate processor resources.", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+                let g1_h = spx(146, s);
+                let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g1_h), i18n::tr("Processor scheduling"), None, s, pal, true);
+                let mut y1 = in1.y;
+                y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Choose how to allocate processor resources."), UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+                y1 += spx(8, s);
+                y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Adjust for best performance of:"), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
                 y1 += spx(6, s);
-                y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, "Adjust for best performance of:", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-                y1 += spx(4, s);
-                draw_radio(&mut dlg.surf, ctx.text, gx, y1, giw, "Programs", true, false, false, s, pal);
-                y1 += spx(20, s);
-                draw_radio(&mut dlg.surf, ctx.text, gx, y1, giw, "Background services", false, false, false, s, pal);
+                draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Programs"), true, false, false, s, pal);
+                y1 += spx(22, s);
+                draw_radio(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Background services"), false, false, false, s, pal);
 
                 cy += g1_h + spx(10, s);
-                let g2_h = spx(118, s);
-                draw_group_box(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g2_h), "Virtual memory", pal.page, s, pal, true);
-                let mut y2 = cy + spx(18, s);
-                y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y2, giw, "A paging file is an area on the hard disk that NFUA OS uses as if it were RAM.", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-                y2 += spx(10, s);
-                y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y2, giw, &format!("Total paging file size for all drives:   {}", sysinfo::format_size(swap.total)), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-                y2 += spx(10, s);
-                let bw = spx(80, s);
-                let bh = spx(24, s);
-                *vm_btn = Rect::new(gx + giw - bw, y2, bw, bh);
-                draw_button(&mut dlg.surf, ctx.text, ctx.icons, *vm_btn, "Change...", s, pal, true, false, false, false, false);
+                let g2_h = spx(150, s);
+                let in2 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g2_h), i18n::tr("Virtual memory"), None, s, pal, true);
+                let mut y2 = in2.y;
+                y2 += draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, i18n::tr("A paging file is an area on the hard disk that NFUA OS uses as if it were RAM."), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+                y2 += spx(12, s);
+                let sz_str = i18n::format_size(swap.total);
+                let tot_line = i18n::tr("Total paging file size for all drives:   {0}")
+                    .replace("{0}", &sz_str);
+                draw_wrapped_text(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, &tot_line, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
+                let vm_lbl = i18n::tr("Change...");
+                let bw = (ctx.text.measure_width(vm_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+                    .max(spx(104, s))
+                    .min(in2.w / 2);
+                let bh = spx(28, s);
+                *vm_btn = Rect::new(in2.x + in2.w - bw, in2.y + in2.h - bh, bw, bh);
+                draw_button(&mut dlg.surf, ctx.text, ctx.icons, *vm_btn, vm_lbl, s, pal, true, false, false, false, false);
             }
             2 => {
-                cy += draw_wrapped_text(&mut dlg.surf, ctx.text, x, cy, pw, "Data Execution Prevention (DEP) helps protect against damage from viruses and other security threats.", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-                cy += spx(12, s);
-                draw_radio(&mut dlg.surf, ctx.text, x, cy, pw, "Turn on DEP for essential NFUA OS programs and services only", false, false, false, s, pal);
-                cy += spx(22, s);
-                draw_radio(&mut dlg.surf, ctx.text, x, cy, pw, "Turn on DEP for all programs and services except those I select:", true, false, false, s, pal);
+                let g1_h = spx(218, s);
+                let inner = draw_section_card(
+                    &mut dlg.surf,
+                    ctx.text,
+                    Rect::new(x, cy, pw, g1_h),
+                    i18n::tr("Data Execution Prevention (DEP)"),
+                    Some(i18n::tr("Helps protect memory against damage from unauthorized code execution")),
+                    s,
+                    pal,
+                    true,
+                );
+                let mut iy = inner.y;
+                draw_radio(&mut dlg.surf, ctx.text, inner.x, iy, inner.w, i18n::tr("Turn on DEP for essential NFUA OS programs and services only"), false, false, false, s, pal);
+                iy += spx(24, s);
+                draw_radio(&mut dlg.surf, ctx.text, inner.x, iy, inner.w, i18n::tr("Turn on DEP for all programs and services except those I select:"), true, false, false, s, pal);
                 let note = if nx_ok {
-                    "Your computer's processor supports hardware-based DEP (the NX bit), and Linux uses it for all programs."
+                    i18n::tr("Your computer's processor supports hardware-based DEP (the NX bit), and Linux uses it for all programs.")
                 } else {
-                    "The NX bit was not found in /proc/cpuinfo."
+                    i18n::tr("The NX bit was not found in /proc/cpuinfo.")
                 };
-                draw_wrapped_text(&mut dlg.surf, ctx.text, x, pane.y + pane.h - spx(46, s), pw, note, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+                iy += spx(34, s);
+                draw_banner(&mut dlg.surf, ctx.text, inner.x, iy, inner.w, note, pal.note_bg, pal.note_line, pal.text, s);
             }
             _ => {
-                let g1_h = spx(76, s);
-                draw_group_box(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g1_h), "CPU security mitigations status", pal.page, s, pal, true);
-                let gx = x + spx(9, s);
-                let giw = pw - spx(18, s);
-                let mut y1 = cy + spx(20, s);
-                draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, &format!("Current boot:   {}", mit_state.current_label), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-                y1 += spx(20, s);
+                let g1_h = spx(96, s);
+                let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g1_h), i18n::tr("CPU security mitigations status"), None, s, pal, true);
+                let mut y1 = in1.y;
+                let cur_lbl = i18n::tr_dyn(&mit_state.current_label);
+                let cur_line = i18n::tr("Current boot:   {0}").replace("{0}", &cur_lbl);
+                draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &cur_line, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+                y1 += spx(22, s);
+                let nxt_val = i18n::tr_dyn(&mit_state.next_label);
                 let nxt = if mit_state.pending_reboot {
-                    format!("{} (pending reboot)", mit_state.next_label)
+                    i18n::tr("{0} (pending reboot)").replace("{0}", &nxt_val)
                 } else {
-                    mit_state.next_label.clone()
+                    nxt_val.into_owned()
                 };
-                draw_wrapped_text(&mut dlg.surf, ctx.text, gx, y1, giw, &format!("Next boot:      {nxt}"), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+                let nxt_line = i18n::tr("Next boot:      {0}").replace("{0}", &nxt);
+                draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, &nxt_line, UI_FONT_LPX, s, FontRole::UiBold, pal.text);
 
-                cy += g1_h + spx(8, s);
+                cy += g1_h + spx(10, s);
                 let g2_h = spx(172, s);
-                draw_group_box(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g2_h), "Boot policy (/etc/default/grub.d/60-nfua-mitigations.cfg)", pal.page, s, pal, true);
-                let mut y2 = cy + spx(18, s);
+                let in2 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, g2_h), i18n::tr("Boot policy (/etc/default/grub.d/60-nfua-mitigations.cfg)"), None, s, pal, true);
+                let mut y2 = in2.y;
                 let mit_en = gate.is_none() && mit_state.helper_installed;
-                *mit_on_r = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, "On — Safe Default (recommended)", mit_want_on, mit_en, false, s, pal);
-                y2 += spx(20, s);
-                *mit_off_r = draw_radio(&mut dlg.surf, ctx.text, gx, y2, giw, "Off — Max Performance (mitigations=off)", !mit_want_on, mit_en, false, s, pal);
-                y2 += spx(24, s);
+                *mit_on_r = draw_radio(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, i18n::tr("On — Safe Default (recommended)"), mit_want_on, mit_en, false, s, pal);
+                y2 += spx(22, s);
+                *mit_off_r = draw_radio(&mut dlg.surf, ctx.text, in2.x, y2, in2.w, i18n::tr("Off — Max Performance (mitigations=off)"), !mit_want_on, mit_en, false, s, pal);
+                y2 += spx(26, s);
                 draw_wrapped_text(
                     &mut dlg.surf,
                     ctx.text,
-                    gx,
+                    in2.x,
                     y2,
-                    giw,
-                    "Trade-off disclosure: Disabling CPU mitigations stops hardware and kernel protections against speculative-execution and side-channel leaks. Changes require a reboot and administrator password.",
-                    UI_FONT_LPX,
+                    in2.w,
+                    i18n::tr("Trade-off disclosure: Disabling CPU mitigations stops hardware and kernel protections against speculative-execution and side-channel leaks. Changes require a reboot and administrator password."),
+                    SUB_FONT_LPX,
                     s,
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
 
-                cy += g2_h + spx(8, s);
+                cy += g2_h + spx(10, s);
                 let s_sum = &mit_state.summary;
-                cy += draw_wrapped_text(
-                    &mut dlg.surf,
-                    ctx.text,
-                    x,
-                    cy,
-                    pw,
-                    &format!("Kernel CPU status: {} entries ({} mitigated, {} vulnerable, {} not affected)", s_sum.total, s_sum.mitigated, s_sum.vulnerable, s_sum.not_affected),
-                    UI_FONT_LPX,
-                    s,
-                    FontRole::UiRegular,
-                    pal.text_dim,
-                );
-                cy += spx(4, s);
+                let sum_line = if i18n::is_uk() {
+                    format!(
+                        "{} {} ({} пом'якшено, {} вразливі, {} не стосується)",
+                        s_sum.total,
+                        i18n::uk_plural(s_sum.total, "запис", "записи", "записів"),
+                        s_sum.mitigated,
+                        s_sum.vulnerable,
+                        s_sum.not_affected
+                    )
+                } else {
+                    i18n::tr("{0} entries ({1} mitigated, {2} vulnerable, {3} not affected)")
+                        .replace("{0}", &s_sum.total.to_string())
+                        .replace("{1}", &s_sum.mitigated.to_string())
+                        .replace("{2}", &s_sum.vulnerable.to_string())
+                        .replace("{3}", &s_sum.not_affected.to_string())
+                };
+                let rem_card_h = (pane.y + pane.h - cy).max(spx(110, s));
+                let in3 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(x, cy, pw, rem_card_h), i18n::tr("Kernel CPU Vulnerability Status"), Some(&sum_line), s, pal, true);
                 let vrows: Vec<TableRowData> = mit_state
                     .vulnerabilities
                     .iter()
@@ -3650,32 +3776,41 @@ pub fn show_performance_dialog(
                         icon: None,
                     })
                     .collect();
-                let rem_h = (pane.y + pane.h - cy - spx(8, s)).max(spx(60, s));
-                *vuln_r = Rect::new(x, cy, pw, rem_h);
-                draw_table(&mut dlg.surf, ctx.text, *vuln_r, &["Vulnerability", "Status"], &[125, 250], &vrows, vtbl, s, pal);
+                *vuln_r = in3;
+                draw_table(&mut dlg.surf, ctx.text, *vuln_r, &[i18n::tr("Vulnerability"), i18n::tr("Status")], &[145, 300], &vrows, vtbl, s, pal);
             }
         }
 
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        let bgap = spx(6, s);
-        let by = h - spx(8, s) - bh;
+        draw_footer_bar(&mut dlg.surf, body_bottom, w, strip_h, s, pal);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let apply_lbl = i18n::tr("Apply");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .max(ctx.text.measure_width(apply_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let bh = spx(28, s);
+        let bgap = spx(8, s);
+        let by = body_bottom + (strip_h - bh) / 2;
         *apply_r = Rect::new(w - pad - bw, by, bw, bh);
         *cancel_r = Rect::new(apply_r.x - bgap - bw, by, bw, bh);
         *ok_r = Rect::new(cancel_r.x - bgap - bw, by, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, "OK", s, pal, true, true, false, false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, "Cancel", s, pal, true, false, false, false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *apply_r, "Apply", s, pal, has_changes(eff_vals, mit_want_on, mit_state), false, false, false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, ok_lbl, s, pal, true, true, false, false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, cancel_lbl, s, pal, true, false, false, false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *apply_r, apply_lbl, s, pal, has_changes(eff_vals, eff_base, mit_want_on, mit_state), false, false, false, false);
         dlg.present(ctx.depth);
     };
 
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
     if let Some(sp) = shot_path {
         let _ = dlg.surf.save_png(sp);
         return;
     }
     dlg.map();
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
 
     let mut enter_click: Option<Event> = None;
     loop {
@@ -3693,7 +3828,7 @@ pub fn show_performance_dialog(
         match ev {
             Event::Expose(ex) => {
                 if ex.window == dlg.win {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 } else if parent == Some(ex.window) {
                     on_host_expose(ctx.conn);
                 }
@@ -3702,30 +3837,48 @@ pub fn show_performance_dialog(
                 let (x, y) = (m.event_x as i32, m.event_y as i32);
                 if active_tab == 3 && vtbl.sb_drag.is_some() {
                     if vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
                 let sb_changed = active_tab == 3
                     && vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y);
                 let nt = tab_rects.iter().position(|r| r.contains(x, y));
-                if nt != hover_tab || sb_changed {
+                let ne = if active_tab == 0 && gate.is_none() {
+                    eff_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
+                } else {
+                    None
+                };
+                if nt != hover_tab || sb_changed || ne != eff_hover {
                     hover_tab = nt;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    eff_hover = ne;
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
                 if vtbl.sb_release(br.event_x as i32, br.event_y as i32) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonPress(bp) if bp.event == dlg.win => {
                 let (x, y) = (bp.event_x as i32, bp.event_y as i32);
                 if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                    if active_tab == 3 && vuln_r.contains(x, y) {
+                    if active_tab == 0 && eff_list.contains(x, y) {
+                        let next = if dir > 0 { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
+                        if next != eff_scroll {
+                            eff_scroll = next;
+                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                            // The row under the pointer changed: highlight the new one.
+                            let ne = if gate.is_none() { eff_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i) } else { None };
+                            if ne != eff_hover {
+                                eff_hover = ne;
+                                paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                            }
+                        }
+                    } else if active_tab == 3 && vuln_r.contains(x, y) {
                         let vis = vtbl.visible_count(vuln_r, true, ctx.scale);
                         vtbl.scroll_by(if dir > 0 { -1 } else { 1 }, mit_state.vulnerabilities.len(), vis);
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
@@ -3733,12 +3886,12 @@ pub fn show_performance_dialog(
                     continue;
                 }
                 if active_tab == 3 && vtbl.sb_press(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if let Some(t) = tab_rects.iter().position(|r| r.contains(x, y)) {
                     active_tab = t;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if cancel_r.contains(x, y) {
@@ -3747,95 +3900,84 @@ pub fn show_performance_dialog(
                 if active_tab == 0 && gate.is_none() {
                     if let Some(ri) = radio_rects.iter().position(|r| r.contains(x, y)) {
                         preset_idx = ri;
-                        match ri {
-                            0 => {
-                                eff_vals.insert("thumbnails".into(), true);
-                                eff_vals.insert("drag_contents".into(), true);
-                                eff_vals.insert("icon_shadows".into(), true);
-                            }
-                            1 => {
-                                for v in eff_vals.values_mut() {
-                                    *v = true;
-                                }
-                            }
-                            2 => {
-                                for v in eff_vals.values_mut() {
-                                    *v = false;
-                                }
-                            }
-                            _ => {}
+                        if let Some(vals) = sysinfo::effects_preset(ri) {
+                            eff_vals = vals;
                         }
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
-                    if let Some((k, _, avail)) = eff_rects.iter().find(|(_, r, _)| r.contains(x, y)) {
-                        if *avail {
-                            let cur = *eff_vals.get(k).unwrap_or(&false);
-                            eff_vals.insert(k.clone(), !cur);
-                            preset_idx = 3;
-                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
-                            continue;
-                        }
+                    if let Some(&(i, _)) = eff_rects.iter().find(|(_, r)| r.contains(x, y)) {
+                        let k = sysinfo::EFFECTS[i].0;
+                        let cur = *eff_vals.get(k).unwrap_or(&false);
+                        eff_vals.insert(k.to_string(), !cur);
+                        preset_idx = 3;
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        continue;
                     }
                 } else if active_tab == 1 && vm_btn.contains(x, y) {
                     show_virtual_memory_dialog(ctx, Some(dlg.win), &swap, &mut |_| {});
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 } else if active_tab == 3 && gate.is_none() && mit_state.helper_installed {
                     if mit_on_r.contains(x, y) {
                         mit_want_on = true;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     } else if mit_off_r.contains(x, y) {
                         mit_want_on = false;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                 }
-                if ok_r.contains(x, y) || (apply_r.contains(x, y) && has_changes(&eff_vals, mit_want_on, &mit_state)) {
+                if ok_r.contains(x, y) || (apply_r.contains(x, y) && has_changes(&eff_vals, &eff_base, mit_want_on, &mit_state)) {
                     let close = ok_r.contains(x, y);
                     if gate.is_none() {
-                        let ch: BTreeMap<String, bool> = eff_vals
-                            .iter()
-                            .filter(|(k, &v)| state0.get(*k).and_then(|x| *x).map(|o| o != v).unwrap_or(false))
-                            .map(|(k, &v)| (k.clone(), v))
-                            .collect();
+                        let ch = eff_changes(&eff_vals, &eff_base);
                         if !ch.is_empty() {
                             let _ = sysinfo::set_effects(&ch);
                             let names: Vec<String> = ch.keys().cloned().collect();
                             log_change("effects", &names, &[], &[]);
+                            // What really landed on disk; a row that failed keeps Apply enabled.
+                            let now = sysinfo::effects();
+                            for (k, v) in eff_base.iter_mut() {
+                                if let Some(Some(n)) = now.get(k) {
+                                    *v = *n;
+                                }
+                            }
                         }
                         if mit_want_on != mit_state.next_boot && mit_state.helper_installed {
                             let ok = show_red_warning_dialog(
                                 ctx,
                                 Some(dlg.win),
-                                "CPU Security Mitigations",
-                                if mit_want_on { "Enable CPU security mitigations (Safe Default)?" } else { "Disable CPU security mitigations (mitigations=off)?" },
+                                i18n::tr("CPU Security Mitigations"),
                                 if mit_want_on {
-                                    "CPU speculative-execution mitigations will be restored to their safe defaults at the next boot."
+                                    i18n::tr("Enable CPU security mitigations (Safe Default)?")
                                 } else {
-                                    "Disabling mitigations removes speculative-execution protections to maximize CPU speed. Never run untrusted code in this mode."
+                                    i18n::tr("Disable CPU security mitigations (mitigations=off)?")
+                                },
+                                if mit_want_on {
+                                    i18n::tr("CPU speculative-execution mitigations will be restored to their safe defaults at the next boot.")
+                                } else {
+                                    i18n::tr("Disabling mitigations removes speculative-execution protections to maximize CPU speed. Never run untrusted code in this mode.")
                                 },
                                 &[
-                                    "Creates an atomic backup and runs update-grub (auto-rollback on error).".into(),
-                                    "Requires administrator authentication and a computer restart to take effect.".into(),
+                                    i18n::tr("Creates an atomic backup and runs update-grub (auto-rollback on error).").into(),
+                                    i18n::tr("Requires administrator authentication and a computer restart to take effect.").into(),
                                 ],
                                 None,
                                 None,
-                                "Change",
+                                i18n::tr("Change"),
                                 &mut |_| {},
                             );
-                            if ok {
-                                if HelperClient.set_mitigations(mit_want_on, &mit_state.base).is_ok() {
-                                    mit_state = sysinfo::mitigations();
-                                }
+                            if ok && HelperClient.set_mitigations(mit_want_on, &mit_state.base).is_ok() {
+                                mit_state = sysinfo::mitigations();
                             }
                         }
                     }
                     if close {
                         break;
                     }
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
@@ -3845,6 +3987,13 @@ pub fn show_performance_dialog(
                 }
                 if sym == XK_RETURN || sym == XK_KP_ENTER {
                     enter_click = Some(click_at_center(dlg.win, ok_r, kp.time));
+                }
+                if active_tab == 0 && (sym == XK_UP || sym == XK_DOWN) {
+                    let next = if sym == XK_UP { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
+                    if next != eff_scroll {
+                        eff_scroll = next;
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    }
                 }
             }
             _ => {}
@@ -3865,9 +4014,9 @@ pub fn show_profiles_dialog(
     let Ok(mut dlg) = ModalWin::create(
         ctx,
         parent,
-        "User Profiles",
-        475,
-        320,
+        i18n::tr("User Profiles"),
+        540,
+        396,
         true,
         if parent.is_none() { Some("profiles") } else { None },
     ) else {
@@ -3881,10 +4030,16 @@ pub fn show_profiles_dialog(
     let rows: Vec<TableRowData> = profs
         .iter()
         .map(|p| {
-            let sz = p.size.map(sysinfo::format_size).unwrap_or_else(|| "—".into());
+            let sz = p.size.map(i18n::format_size).unwrap_or_else(|| "—".into());
             let md = p.modified.map(sysinfo::format_date).unwrap_or_default();
             TableRowData {
-                cells: vec![format!("{host}\\{}", p.name), sz, p.kind.clone(), p.status.clone(), md],
+                cells: vec![
+                    format!("{host}\\{}", p.name),
+                    sz,
+                    i18n::tr_dyn(&p.kind).into_owned(),
+                    i18n::tr_dyn(&p.status).into_owned(),
+                    md,
+                ],
                 disabled: false,
                 icon: None,
             }
@@ -3913,7 +4068,8 @@ pub fn show_profiles_dialog(
         let w = dlg.w as i32;
         let h = dlg.h as i32;
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
+        let strip_h = spx(48, s);
         let mut cy = pad;
         cy += draw_wrapped_text(
             &mut dlg.surf,
@@ -3921,24 +4077,25 @@ pub fn show_profiles_dialog(
             pad,
             cy,
             w - pad * 2,
-            "User profiles contain settings for desktops and other information related to your sign-in. A different profile can be created on each computer you use, or you can select a roaming profile that is the same on every computer you use.",
+            i18n::tr("User profiles contain settings for desktops and other information related to your sign-in. A different profile can be created on each computer you use, or you can select a roaming profile."),
             UI_FONT_LPX,
             s,
             FontRole::UiRegular,
-            pal.text,
+            pal.text_dim,
         );
-        cy += spx(8, s);
-        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, w - pad * 2, "Profiles stored on this computer:", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        cy += spx(6, s);
+        cy += spx(10, s);
 
-        let footer_h = spx(102, s);
-        *table_r = Rect::new(pad, cy, w - pad * 2, (h - cy - footer_h).max(spx(90, s)));
+        let bh = spx(28, s);
+        let link_area = spx(32, s);
+        let card_h = (h - strip_h - pad - cy - link_area).max(spx(140, s));
+        let inner = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, w - pad * 2, card_h), i18n::tr("Profiles stored on this computer"), None, s, pal, true);
+        *table_r = Rect::new(inner.x, inner.y, inner.w, (inner.h - bh - spx(10, s)).max(spx(80, s)));
         draw_table(
             &mut dlg.surf,
             ctx.text,
             *table_r,
-            &["Name", "Size", "Type", "Status", "Modified"],
-            &[150, 75, 58, 58, 95],
+            &[i18n::tr("Name"), i18n::tr("Size"), i18n::tr("Type"), i18n::tr("Status"), i18n::tr("Modified")],
+            &[156, 78, 64, 62, 100],
             &rows,
             tbl,
             s,
@@ -3947,14 +4104,22 @@ pub fn show_profiles_dialog(
 
         let cur_prof = tbl.selected.and_then(|i| profs.get(i));
         btns.clear();
-        let bh = spx(24, s);
-        let bw = spx(85, s);
-        let gap = spx(6, s);
-        let row_y = table_r.y + table_r.h + spx(8, s);
-        let mut bx = w - pad;
+        let copy_lbl = i18n::tr("Copy To");
+        let del_lbl = i18n::tr("Delete");
+        let typ_lbl = i18n::tr("Change Type");
+        let gap = spx(8, s);
+        let bw = [copy_lbl, del_lbl, typ_lbl]
+            .iter()
+            .map(|l| ctx.text.measure_width(l, UI_FONT_LPX, s, FontRole::UiRegular) + spx(24, s))
+            .max()
+            .unwrap_or(0)
+            .max(spx(104, s))
+            .min(((inner.w - gap * 2) / 3).max(spx(90, s)));
+        let row_y = table_r.y + table_r.h + spx(10, s);
+        let mut bx = inner.x + inner.w;
         let del_en = cur_prof.map(|p| has_accounts && !p.current).unwrap_or(false);
         let typ_en = cur_prof.is_some() && has_accounts;
-        for &(k, lbl, en) in &[("copy", "Copy To", false), ("delete", "Delete", del_en), ("type", "Change Type", typ_en)] {
+        for &(k, lbl, en) in &[("copy", copy_lbl, false), ("delete", del_lbl, del_en), ("type", typ_lbl, typ_en)] {
             bx -= bw;
             let r = Rect::new(bx, row_y, bw, bh);
             let idx = btns.len();
@@ -3963,18 +4128,26 @@ pub fn show_profiles_dialog(
             bx -= gap;
         }
 
-        let ly = row_y + bh + spx(8, s);
-        *link_r = draw_link_button(&mut dlg.surf, ctx.text, ctx.icons, pad, ly, w - pad * 2, "To create new user accounts, open User Accounts in Control Panel.", s, pal, has_accounts, false, false);
+        let ly = cy + card_h + spx(8, s);
+        *link_r = draw_link_button(&mut dlg.surf, ctx.text, ctx.icons, pad, ly, w - pad * 2, i18n::tr("To create new user accounts, open User Accounts in Control Panel."), s, pal, has_accounts, false, false);
 
-        let sy = h - spx(10, s) - bh;
-        let b75 = spx(75, s);
-        let cancel_r = Rect::new(w - pad - b75, sy, b75, bh);
-        let ok_r = Rect::new(cancel_r.x - gap - b75, sy, b75, bh);
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let sy = h - strip_h + (strip_h - bh) / 2;
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let b86 = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let cancel_r = Rect::new(w - pad - b86, sy, b86, bh);
+        let ok_r = Rect::new(cancel_r.x - gap - b86, sy, b86, bh);
         let oi = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, "OK", s, pal, true, true, hover_btn == Some(oi), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, ok_r, ok_lbl, s, pal, true, true, hover_btn == Some(oi), false, false);
         btns.push(("ok", ok_r, true));
         let ci = btns.len();
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, "Cancel", s, pal, true, false, hover_btn == Some(ci), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, cancel_r, cancel_lbl, s, pal, true, false, hover_btn == Some(ci), false, false);
         btns.push(("cancel", cancel_r, true));
         dlg.present(ctx.depth);
     };
@@ -3987,8 +4160,7 @@ pub fn show_profiles_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &tbl, hover_btn, &mut table_r, &mut link_r, &mut btns);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         if dlg.is_delete(&ev) {
             break;
@@ -4100,7 +4272,7 @@ pub fn show_name_changes_dialog(
     info: &ComputerInfo,
     on_host_expose: &mut dyn FnMut(&RustConnection),
 ) -> bool {
-    let Ok(mut dlg) = ModalWin::create(ctx, parent, "Computer Name/Domain Changes", 390, 355, false, None) else {
+    let Ok(mut dlg) = ModalWin::create(ctx, parent, i18n::tr("Computer Name/Domain Changes"), 436, 444, false, None) else {
         return false;
     };
     let mut name_in = TextInputState::new(&info.static_name, 63);
@@ -4118,7 +4290,7 @@ pub fn show_name_changes_dialog(
         if rules::check_hostname(t).is_err() {
             return (
                 false,
-                "The new computer name may contain only letters (a-z, A-Z), numbers (0-9) and hyphens (-), may not start or end with a hyphen and may not be only numbers.".into(),
+                i18n::tr("The new computer name may contain only letters (a-z, A-Z), numbers (0-9) and hyphens (-), may not start or end with a hyphen and may not be only numbers.").into(),
             );
         }
         (true, String::new())
@@ -4136,53 +4308,67 @@ pub fn show_name_changes_dialog(
         let pal = &ctx.pal;
         let w = dlg.w as i32;
         let h = dlg.h as i32;
+        let strip_h = spx(48, s);
         dlg.surf.clear(pal.dialog);
-        let pad = spx(11, s);
+        let pad = spx(12, s);
         let gw = w - pad * 2;
+        let bh = spx(28, s);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let more_lbl = i18n::tr("More...");
+        let bw = ctx
+            .text
+            .measure_width(ok_lbl, UI_FONT_LPX, s, FontRole::UiBold)
+            .max(ctx.text.measure_width(cancel_lbl, UI_FONT_LPX, s, FontRole::UiRegular))
+            .saturating_add(spx(26, s))
+            .max(spx(86, s));
+        let more_w = (ctx.text.measure_width(more_lbl, UI_FONT_LPX, s, FontRole::UiRegular) + spx(26, s))
+            .max(spx(86, s));
         let mut cy = pad;
-        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, "You can change the name and the membership of this computer. Changes might affect access to network resources.", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        cy += spx(8, s);
-        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, "Computer name:", UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        cy += spx(4, s);
-        *name_r = Rect::new(pad, cy, gw, spx(24, s));
-        draw_text_input(&mut dlg.surf, ctx.text, *name_r, name_in, true, hover == Some(4), s, pal);
-        cy += spx(30, s);
-        cy += draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, &format!("Full computer name:  {}", name_in.text.trim()), UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
-        cy += spx(4, s);
-        let bw = spx(75, s);
-        let bh = spx(24, s);
-        *more_r = Rect::new(w - pad - bw, cy, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *more_r, "More...", s, pal, true, false, hover == Some(3), false, false);
-        cy += bh + spx(10, s);
 
-        let mg_h = spx(116, s);
-        draw_group_box(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, mg_h), "Member of", pal.dialog, s, pal, true);
-        let gx = pad + spx(9, s);
-        let giw = gw - spx(18, s);
-        let mut my = cy + spx(18, s);
-        draw_radio(&mut dlg.surf, ctx.text, gx, my, giw, "Domain:", false, false, false, s, pal);
-        my += spx(20, s);
+        let g1_h = spx(172, s);
+        let in1 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, g1_h), i18n::tr("Computer Name"), None, s, pal, true);
+        let mut y1 = in1.y;
+        y1 += draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1, in1.w, i18n::tr("Change the name and network identity of this computer."), UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        y1 += spx(8, s);
+        *name_r = Rect::new(in1.x, y1, in1.w, spx(28, s));
+        draw_text_input(&mut dlg.surf, ctx.text, *name_r, name_in, true, hover == Some(4), s, pal);
+        y1 += spx(34, s);
+        let trim_n = name_in.text.trim();
+        let full_raw = i18n::tr("Full computer name:  {0}").replace("{0}", trim_n);
+        let full_lbl = ellipsize(ctx.text, &full_raw, (in1.w - more_w - spx(10, s)).max(40), UI_FONT_LPX, s, FontRole::UiRegular);
+        draw_wrapped_text(&mut dlg.surf, ctx.text, in1.x, y1 + spx(5, s), (in1.w - more_w - spx(10, s)).max(40), &full_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text);
+        *more_r = Rect::new(in1.x + in1.w - more_w, y1, more_w, bh);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *more_r, more_lbl, s, pal, true, false, hover == Some(3), false, false);
+
+        cy += g1_h + spx(10, s);
+        let mg_h = spx(150, s);
+        let in2 = draw_section_card(&mut dlg.surf, ctx.text, Rect::new(pad, cy, gw, mg_h), i18n::tr("Member of"), None, s, pal, true);
+        let mut my = in2.y;
+        draw_radio(&mut dlg.surf, ctx.text, in2.x, my, in2.w, i18n::tr("Domain:"), false, false, false, s, pal);
+        my += spx(22, s);
         let mut dom = TextInputState::new("", 64);
         dom.enabled = false;
-        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(gx, my, giw, spx(22, s)), &dom, false, false, s, pal);
-        my += spx(26, s);
-        draw_radio(&mut dlg.surf, ctx.text, gx, my, giw, "Workgroup:", true, false, false, s, pal);
-        my += spx(20, s);
+        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(in2.x, my, in2.w, spx(24, s)), &dom, false, false, s, pal);
+        my += spx(30, s);
+        draw_radio(&mut dlg.surf, ctx.text, in2.x, my, in2.w, i18n::tr("Workgroup:"), true, false, false, s, pal);
+        my += spx(22, s);
         let mut wg = TextInputState::new(info.workgroup.as_deref().unwrap_or("WORKGROUP"), 64);
         wg.enabled = false;
-        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(gx, my, giw, spx(22, s)), &wg, false, false, s, pal);
+        draw_text_input(&mut dlg.surf, ctx.text, Rect::new(in2.x, my, in2.w, spx(24, s)), &wg, false, false, s, pal);
 
-        cy += mg_h + spx(6, s);
+        cy += mg_h + spx(8, s);
         let (ok_en, prob) = validate(&name_in.text);
         if !prob.is_empty() {
-            draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, &prob, UI_FONT_LPX, s, FontRole::UiRegular, pal.error_text);
+            draw_wrapped_text(&mut dlg.surf, ctx.text, pad, cy, gw, &prob, SUB_FONT_LPX, s, FontRole::UiRegular, pal.error_text);
         }
 
-        let by = h - spx(10, s) - bh;
+        draw_footer_bar(&mut dlg.surf, h - strip_h, w, strip_h, s, pal);
+        let by = h - strip_h + (strip_h - bh) / 2;
         *cancel_r = Rect::new(w - pad - bw, by, bw, bh);
-        *ok_r = Rect::new(cancel_r.x - spx(6, s) - bw, by, bw, bh);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, "OK", s, pal, ok_en, true, hover == Some(1), false, false);
-        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, "Cancel", s, pal, true, false, hover == Some(2), false, false);
+        *ok_r = Rect::new(cancel_r.x - spx(8, s) - bw, by, bw, bh);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *ok_r, ok_lbl, s, pal, ok_en, true, hover == Some(1), false, false);
+        draw_button(&mut dlg.surf, ctx.text, ctx.icons, *cancel_r, cancel_lbl, s, pal, true, false, hover == Some(2), false, false);
         dlg.present(ctx.depth);
     };
 
@@ -4190,8 +4376,7 @@ pub fn show_name_changes_dialog(
     dlg.map();
     paint(&mut dlg, ctx, &name_in, hover, &mut name_r, &mut more_r, &mut ok_r, &mut cancel_r);
 
-    loop {
-        let Ok(ev) = ctx.conn.wait_for_event() else { break };
+    while let Ok(ev) = ctx.conn.wait_for_event() {
         crate::keymap::observe(ctx.conn, &ev);
         let mut submit = false;
         if dlg.is_delete(&ev) {
@@ -4230,14 +4415,15 @@ pub fn show_name_changes_dialog(
                 }
                 if more_r.contains(x, y) {
                     let nb: String = name_in.text.trim().to_ascii_uppercase().chars().take(15).collect();
+                    let nb_body = i18n::tr("NetBIOS computer name: {0}").replace("{0}", &nb);
                     show_message_dialog(
                         ctx,
                         Some(dlg.win),
-                        "DNS Suffix and NetBIOS Computer Name",
-                        &format!("NetBIOS computer name: {nb}"),
-                        Some("This name is used for interoperability with older computers and services (Samba's folder sharing)."),
+                        i18n::tr("DNS Suffix and NetBIOS Computer Name"),
+                        &nb_body,
+                        Some(i18n::tr("This name is used for interoperability with older computers and services (Samba's folder sharing).")),
                         MsgIcon::Info,
-                        &[("ok", "OK")],
+                        &[("ok", i18n::tr("OK"))],
                         "ok",
                         &mut |_| {},
                     );
@@ -4282,14 +4468,16 @@ pub fn show_name_changes_dialog(
             }
             if n.len() > 15 {
                 let nb: String = n.to_ascii_uppercase().chars().take(15).collect();
+                let len_msg = i18n::tr("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{0}\". Do you want to continue?")
+                    .replace("{0}", &nb);
                 let cont = show_message_dialog(
                     ctx,
                     Some(dlg.win),
-                    "Computer Name/Domain Changes",
-                    &format!("The computer name is longer than 15 characters. Older computers and folder sharing (Samba's NetBIOS name) will see it shortened to \"{nb}\". Do you want to continue?"),
+                    i18n::tr("Computer Name/Domain Changes"),
+                    &len_msg,
                     None,
                     MsgIcon::Warning,
-                    &[("yes", "Yes"), ("no", "No")],
+                    &[("yes", i18n::tr("Yes")), ("no", i18n::tr("No"))],
                     "no",
                     &mut |_| {},
                 );
@@ -4303,20 +4491,24 @@ pub fn show_name_changes_dialog(
             } else {
                 &info.static_name
             };
+            let hd = i18n::tr("Rename this computer to {0}?").replace("{0}", &n);
+            let bd = i18n::tr("The new name takes effect when you restart the PC. Things that know this PC as {0}:").replace("{0}", old);
+            let pt1 = i18n::tr("Other computers: drive mappings and ssh known_hosts entries for {0} stop matching.").replace("{0}", old);
+            let pt2 = i18n::tr("Devices and services on your network that use {0}.local.").replace("{0}", old);
             let ok = show_red_warning_dialog(
                 ctx,
                 Some(dlg.win),
-                "Computer Name/Domain Changes",
-                &format!("Rename this computer to {n}?"),
-                &format!("The new name takes effect when you restart the PC. Things that know this PC as {old}:"),
+                i18n::tr("Computer Name/Domain Changes"),
+                &hd,
+                &bd,
                 &[
-                    format!("Other computers: drive mappings and ssh known_hosts entries for {old} stop matching."),
-                    format!("Devices and services on your network that use {old}.local."),
-                    "A copy of /etc/hostname and /etc/hosts is kept first; you are asked for your password.".into(),
+                    pt1,
+                    pt2,
+                    i18n::tr("A copy of /etc/hostname and /etc/hosts is kept first; you are asked for your password.").into(),
                 ],
                 None,
                 None,
-                "Rename",
+                i18n::tr("Rename"),
                 &mut |_| {},
             );
             if !ok {
@@ -4329,25 +4521,27 @@ pub fn show_name_changes_dialog(
                     show_message_dialog(
                         ctx,
                         Some(dlg.win),
-                        "Computer Name/Domain Changes",
-                        "You must restart your computer to apply these changes.",
-                        Some("Before restarting, save any open files and close all programs."),
+                        i18n::tr("Computer Name/Domain Changes"),
+                        i18n::tr("You must restart your computer to apply these changes."),
+                        Some(i18n::tr("Before restarting, save any open files and close all programs.")),
                         MsgIcon::Info,
-                        &[("ok", "OK")],
+                        &[("ok", i18n::tr("OK"))],
                         "ok",
                         &mut |_| {},
                     );
                     return true;
                 }
                 Err(e) => {
+                    let body = i18n::tr("The computer was not renamed.\n\n{0}")
+                        .replace("{0}", &e.message);
                     show_message_dialog(
                         ctx,
                         Some(dlg.win),
-                        "Computer Name/Domain Changes",
-                        &format!("The computer was not renamed.\n\n{}", e.message),
+                        i18n::tr("Computer Name/Domain Changes"),
+                        &body,
                         None,
                         MsgIcon::Error,
-                        &[("ok", "OK")],
+                        &[("ok", i18n::tr("OK"))],
                         "ok",
                         &mut |_| {},
                     );

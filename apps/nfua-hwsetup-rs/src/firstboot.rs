@@ -154,7 +154,7 @@ fn reconcile_xconf(root: &str, scan: &GpuScan, out: &mut dyn FnMut(&str)) {
     let bk_dir = join_root(root, XCONF_BK_DIR_REL);
     let bk = join_root(root, XCONF_BK_REL);
 
-    if scan.gpu_count >= 2 && scan.nv_dgpu {
+    if scan.gpu_count >= 2 && (scan.nv_dgpu || (scan.mesa_dgpu && scan.mesa_dgpu_output)) {
         if is_regular_non_symlink(&xconf)
             && fs::read_to_string(&xconf)
                 .map(|s| s.contains(XCONF_MARKER))
@@ -162,9 +162,14 @@ fn reconcile_xconf(root: &str, scan: &GpuScan, out: &mut dyn FnMut(&str)) {
         {
             let _ = fs::create_dir_all(&bk_dir);
             let _ = fs::set_permissions(&bk_dir, fs::Permissions::from_mode(0o700));
+            let reason = if scan.nv_dgpu {
+                "hybrid dGPU bound to nvidia"
+            } else {
+                "hybrid Mesa dGPU has active output"
+            };
             if fs::rename(&xconf, &bk).is_ok() {
                 out(&format!(
-                    "nfua-gpu-firstboot: moved {} to {} (hybrid dGPU bound to nvidia)",
+                    "nfua-gpu-firstboot: moved {} to {} ({reason})",
                     xconf.display(),
                     bk.display()
                 ));
@@ -278,7 +283,7 @@ fn stock_gpu_manager_state(root: &str) -> String {
             {
                 continue;
             }
-            let val_tok = raw_v.trim().split_whitespace().next().unwrap_or("");
+            let val_tok = raw_v.split_whitespace().next().unwrap_or("");
             if val_tok.is_empty() {
                 off = None;
                 false_c = None;
@@ -411,7 +416,11 @@ pub fn main_firstboot(
     };
 
     if !old.is_empty() && old == scan.fingerprint {
-        if scan.gpu_count >= 2 && scan.nv_dgpu && is_regular_non_symlink(&join_root(r, XCONF_REL)) {
+        if scan.gpu_count >= 2
+            && (scan.nv_dgpu || scan.mesa_dgpu)
+            && (is_regular_non_symlink(&join_root(r, XCONF_REL))
+                || is_regular_non_symlink(&join_root(r, XCONF_BK_REL)))
+        {
             reconcile_xconf(r, &scan, out);
         }
         run_quirks(out);

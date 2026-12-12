@@ -9,9 +9,10 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n::{self, t, MsgKey};
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
     XK_SPACE, XK_TAB, XK_UP,
@@ -53,7 +54,7 @@ pub const NOTEPAD_FEATURES: [&str; 4] = [
     "Preserves original encoding, line endings (LF / CRLF / CR / mixed), and raw invalid bytes",
     "Atomic saves with external-change checks and crash-safe unsaved session restore",
     "Find, Replace, Go To, word wrap, zoom, printing, and clickable status bar controls",
-    "Super User Mode with syntax highlighting, line numbers, indent guides, and bracket matching",
+    "1-click Code Mode (Plain / Code) with syntax highlighting, line numbers, JSON formatter, and split Markdown preview",
 ];
 
 pub const NOTEPAD_SHORTCUTS: [(&str, &str); 14] = [
@@ -65,9 +66,9 @@ pub const NOTEPAD_SHORTCUTS: [(&str, &str); 14] = [
     ("Ctrl+F / F3 / Shift+F3", "Find / find next / find previous"),
     ("Ctrl+H / Ctrl+G", "Replace / go to line"),
     ("Ctrl+A / F5", "Select all / insert time and date"),
-    ("Ctrl+E", "Search selected text on the web"),
+    ("Ctrl+E / Ctrl+Shift+F", "Search selected text on web / Format JSON (2-space indent)"),
     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / zoom out / restore 100% (or Ctrl+Wheel)"),
-    ("Ctrl+Shift+U", "Toggle Super User Mode"),
+    ("Ctrl+Shift+M / Ctrl+Shift+U", "Toggle Code Mode (Plain / Code)"),
     ("Ctrl+Up / Ctrl+Down", "Scroll view one line without moving cursor"),
     ("Ctrl+Left / Ctrl+Right", "Move by word (Ctrl+Home / End: start / end of file)"),
     ("Ctrl+Backspace / Ctrl+Del", "Delete word left / right"),
@@ -101,12 +102,12 @@ pub const HELP_SECTIONS: [(&str, &[&str]); 4] = [
         ],
     ),
     (
-        "Fonts, Themes & Super User Mode",
+        "Fonts, Themes & Code Mode",
         &[
             "Format -> Font... opens the full system font picker with family search, Regular/Italic/Bold/Bold Italic styles, size list, and live sample preview.",
             "Format -> Word Wrap toggles soft wrapping; Ctrl+Wheel or Ctrl+Plus/Minus zooms 10%-500%.",
             "View -> Theme follows the shell look or pins Dark / Light mode.",
-            "Super User Mode (Ctrl+Shift+U) enables line numbers, indent guides, current-line highlight, and syntax coloring.",
+            "Code Mode (Plain | Code pill or Ctrl+Shift+M) enables 9-language syntax highlighting, line numbers, Ctrl+Shift+F JSON formatting, and split Markdown preview.",
         ],
     ),
 ];
@@ -495,7 +496,7 @@ pub fn show_unsaved_dialog(
 ) -> UnsavedChoice {
     let message = format!("Do you want to save changes to {doc_label}?");
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
 
     // Measure wrapped message to size dialog height cleanly
     let log_w = 430;
@@ -506,12 +507,14 @@ pub fn show_unsaved_dialog(
     let msg_block_h = ((msg_lines.len() as i32) * (msg_lh + s(4))).max(s(28));
     let log_h = ((msg_block_h as f32 / ctx.scale).ceil() as i32 + 102).clamp(146, 280);
 
-    let Ok(mut mw) = ModalWin::create(ctx, "Notepad", log_w, log_h) else {
+    let Ok(mut mw) = ModalWin::create(ctx, i18n::tr("Notepad"), log_w, log_h) else {
         return UnsavedChoice::Cancel;
     };
 
     let mut focused_btn: usize = 0; // 0 = Save, 1 = Don't Save, 2 = Cancel
     let mut hovered_btn: Option<usize> = None;
+    // Button pressed with the left button: it fires on mouse-up over the same button.
+    let mut pressed_btn: Option<usize> = None;
 
     let render = |mw: &mut ModalWin,
                   text: &mut TextEngine,
@@ -523,9 +526,9 @@ pub fn show_unsaved_dialog(
         let band_h = s(48);
         let top_h = h - band_h;
 
-        let top_bg = if ctx.dark { (43, 43, 43) } else { (255, 255, 255) };
-        let band_bg = if ctx.dark { (32, 32, 32) } else { (240, 240, 240) };
-        let instr_col = if ctx.dark { (126, 196, 255) } else { (0, 51, 153) };
+        let top_bg = pal.dlg_top_bg;
+        let band_bg = pal.bar_bg;
+        let instr_col = pal.dlg_instr;
 
         mw.surf.fill_rect(0, 0, w, top_h, top_bg);
         mw.surf.fill_rect(0, top_h, w, band_h, band_bg);
@@ -553,9 +556,18 @@ pub fn show_unsaved_dialog(
         let bh = s(26);
         let by = top_h + (band_h - bh) / 2;
         let gap = s(8);
-        let w_cancel = s(78);
-        let w_dont = s(92);
-        let w_save = s(78);
+        let dont_lbl = i18n::tr("Don't Save");
+        let w_cancel = s(78).max(
+            text.measure_width(t(MsgKey::Cancel), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                + s(20),
+        );
+        let w_dont = s(92).max(
+            text.measure_width(dont_lbl, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular) + s(20),
+        );
+        let w_save = s(78).max(
+            text.measure_width(t(MsgKey::Save), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                + s(20),
+        );
         let x_cancel = w - s(16) - w_cancel;
         let x_dont = x_cancel - gap - w_dont;
         let x_save = x_dont - gap - w_save;
@@ -565,7 +577,7 @@ pub fn show_unsaved_dialog(
             Rect::new(x_dont, by, w_dont, bh),
             Rect::new(x_cancel, by, w_cancel, bh),
         ];
-        let labels = ["Save", "Don't Save", "Cancel"];
+        let labels = [t(MsgKey::Save), dont_lbl, t(MsgKey::Cancel)];
         for i in 0..3 {
             draw_button(
                 &mut mw.surf,
@@ -633,7 +645,12 @@ pub fn show_unsaved_dialog(
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win && bp.detail == 1 => {
                     let (px, py) = (i32::from(bp.event_x), i32::from(bp.event_y));
-                    if let Some(idx) = btn_rects.iter().position(|r| r.contains(px, py)) {
+                    pressed_btn = btn_rects.iter().position(|r| r.contains(px, py));
+                }
+                Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
+                    let (px, py) = (i32::from(br.event_x), i32::from(br.event_y));
+                    let over = btn_rects.iter().position(|r| r.contains(px, py));
+                    if let Some(idx) = pressed_btn.take().filter(|&p| Some(p) == over) {
                         choice = match idx {
                             0 => UnsavedChoice::Save,
                             1 => UnsavedChoice::DontSave,
@@ -697,7 +714,7 @@ pub fn show_unsaved_dialog(
 
         if open && ctx.test_listener.is_some() {
             let (rx, ry) = mw.root_origin(ctx.conn);
-            let labels = ["Save", "Don't Save", "Cancel"];
+            let labels = [t(MsgKey::Save), i18n::tr("Don't Save"), t(MsgKey::Cancel)];
             let btns: Vec<Value> = btn_rects
                 .iter()
                 .enumerate()
@@ -801,9 +818,9 @@ pub fn show_font_dialog(
     let mut preview_font = EditorFont::new(Some(&selected_family), &selected_style, mode);
 
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
 
-    let Ok(mut mw) = ModalWin::create(ctx, "Font", 560, 470) else {
+    let Ok(mut mw) = ModalWin::create(ctx, i18n::tr("Font"), 560, 470) else {
         return None;
     };
 
@@ -853,9 +870,9 @@ pub fn show_font_dialog(
         let bdr_px = s(1).max(1);
         let (ui_asc, ui_desc, _) = text.line_metrics(UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
 
-        let dlg_bg = if ctx.dark { (38, 38, 38) } else { (240, 240, 240) };
-        let list_bg = if ctx.dark { (28, 28, 28) } else { (255, 255, 255) };
-        let bdr_col = if ctx.dark { (92, 92, 92) } else { (171, 173, 179) };
+        let dlg_bg = pal.dlg_bg;
+        let list_bg = pal.dlg_card_bg;
+        let bdr_col = pal.inp_bdr;
 
         mw.surf.fill_rect(0, 0, w, h, dlg_bg);
 
@@ -879,9 +896,9 @@ pub fn show_font_dialog(
 
         // Column headers
         for (cx, cw, title) in [
-            (x_fam, fam_w, "Font:"),
-            (x_style, style_w, "Font style:"),
-            (x_size, size_w, "Size:"),
+            (x_fam, fam_w, i18n::tr("Font:")),
+            (x_style, style_w, i18n::tr("Font style:")),
+            (x_size, size_w, i18n::tr("Size:")),
         ] {
             mw.surf.draw_text(
                 text,
@@ -1017,7 +1034,8 @@ pub fn show_font_dialog(
 
         // 2. Font style display box + list (Regular / Italic / Bold / Bold Italic)
         let style_box = Rect::new(x_style, inp_y, style_w, inp_h);
-        draw_box(&mut mw.surf, text, style_box, selected_style, "", false);
+        let disp_selected_style = i18n::tr_dyn(selected_style);
+        draw_box(&mut mw.surf, text, style_box, &disp_selected_style, "", false);
 
         let style_list = Rect::new(x_style, list_y, style_w, list_h);
         mw.surf
@@ -1045,7 +1063,7 @@ pub fn show_font_dialog(
                 style_list.x + bdr_px + s(6),
                 ty,
                 style_list.x + style_list.w - s(6),
-                st_name,
+                i18n::tr(st_name),
                 UI_LOGICAL_PX,
                 ctx.scale,
                 role,
@@ -1147,7 +1165,7 @@ pub fn show_font_dialog(
             .stroke_rect(samp_rect.x, samp_rect.y, samp_rect.w, samp_rect.h, bdr_px, bdr_col);
 
         // Group box header label ("Sample") on top border
-        let hdr_lbl = " Sample ";
+        let hdr_lbl = i18n::tr(" Sample ");
         let hdr_w = text.measure_width(hdr_lbl, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
         mw.surf
             .fill_rect(samp_rect.x + s(10), samp_rect.y - s(8), hdr_w + s(4), s(16), dlg_bg);
@@ -1188,7 +1206,8 @@ pub fn show_font_dialog(
 
         // Subtle footer caption inside sample box showing exact chosen family/style/size + total fonts
         let meta = format!(
-            "{selected_family} · {selected_style} · {} pt   ({} installed fonts)",
+            "{selected_family} · {} · {} pt   ({} installed fonts)",
+            i18n::tr_dyn(selected_style),
             size_pt.round() as i32,
             all_families.len()
         );
@@ -1206,7 +1225,14 @@ pub fn show_font_dialog(
 
         // 5. Bottom OK / Cancel buttons
         let bh = s(28);
-        let bw = s(86);
+        let bw_ok = s(86).max(
+            text.measure_width(t(MsgKey::Ok), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular) + s(20),
+        );
+        let bw_cancel = s(86).max(
+            text.measure_width(t(MsgKey::Cancel), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                + s(20),
+        );
+        let bw = bw_ok.max(bw_cancel);
         let by = h - s(16) - bh;
         let cancel_btn = Rect::new(w - pad - bw, by, bw, bh);
         let ok_btn = Rect::new(cancel_btn.x - s(8) - bw, by, bw, bh);
@@ -1214,7 +1240,7 @@ pub fn show_font_dialog(
             &mut mw.surf,
             text,
             ok_btn,
-            "OK",
+            t(MsgKey::Ok),
             ctx.scale,
             &pal,
             ctx.dark,
@@ -1226,7 +1252,7 @@ pub fn show_font_dialog(
             &mut mw.surf,
             text,
             cancel_btn,
-            "Cancel",
+            t(MsgKey::Cancel),
             ctx.scale,
             &pal,
             ctx.dark,
@@ -1677,9 +1703,9 @@ pub fn show_font_dialog(
 
 pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
 
-    let Ok(mut mw) = ModalWin::create(ctx, "About Notepad", 600, 684) else {
+    let Ok(mut mw) = ModalWin::create(ctx, i18n::tr("About Notepad"), 600, 684) else {
         return;
     };
 
@@ -1696,10 +1722,10 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         let h = mw.h as i32;
         let bdr_px = s(1).max(1);
 
-        let dlg_bg = if ctx.dark { (32, 32, 32) } else { (244, 244, 244) };
-        let pill_bg = if ctx.dark { (45, 45, 45) } else { (230, 230, 230) };
-        let pill_bdr = if ctx.dark { (82, 82, 82) } else { (190, 190, 190) };
-        let div_col = if ctx.dark { (64, 64, 64) } else { (212, 212, 212) };
+        let dlg_bg = pal.dlg_bg;
+        let pill_bg = pal.dlg_pill_bg;
+        let pill_bdr = pal.dlg_pill_bdr;
+        let div_col = pal.dlg_div;
 
         mw.surf.fill_rect(0, 0, w, h, dlg_bg);
 
@@ -1718,7 +1744,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
             hx,
             y + t_asc,
             w - pad_x,
-            "Notepad",
+            i18n::tr("Notepad"),
             title_lpx,
             ctx.scale,
             FontRole::UiBold,
@@ -1750,7 +1776,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         let (s_asc, _, s_lh) = text.line_metrics(sum_lpx, ctx.scale, FontRole::UiRegular);
         let sum_lines = wrap_text_lines(
             text,
-            NOTEPAD_SUMMARY,
+            i18n::tr(NOTEPAD_SUMMARY),
             sum_lpx,
             ctx.scale,
             FontRole::UiRegular,
@@ -1790,7 +1816,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
             );
             let lines = wrap_text_lines(
                 text,
-                feat,
+                i18n::tr(feat),
                 feat_lpx,
                 ctx.scale,
                 FontRole::UiRegular,
@@ -1826,7 +1852,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
             pad_x,
             y + sh_asc,
             w - pad_x,
-            "Keyboard Shortcuts",
+            i18n::tr("Keyboard Shortcuts"),
             sec_lpx,
             ctx.scale,
             FontRole::UiBold,
@@ -1855,7 +1881,14 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         let mut row_heights = Vec::with_capacity(NOTEPAD_SHORTCUTS.len());
         let mut total_h = 0i32;
         for (_, desc) in &NOTEPAD_SHORTCUTS {
-            let dlines = wrap_text_lines(text, desc, feat_lpx, ctx.scale, FontRole::UiRegular, desc_max_w);
+            let dlines = wrap_text_lines(
+                text,
+                i18n::tr(desc),
+                feat_lpx,
+                ctx.scale,
+                FontRole::UiRegular,
+                desc_max_w,
+            );
             let rh = row_h.max((dlines.len() as i32) * (f_lh + s(2)) + s(4));
             row_heights.push((rh, dlines));
             total_h += rh + row_gap;
@@ -1867,41 +1900,43 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         let mut cy = list_rect.y - *scroll_px;
         for (idx, (keys, _)) in NOTEPAD_SHORTCUTS.iter().enumerate() {
             let (rh, ref dlines) = row_heights[idx];
-            if cy + rh >= list_rect.y && cy < list_rect.y + list_rect.h {
-                if cy >= list_rect.y - s(2) && cy + rh <= list_rect.y + list_rect.h + s(2) {
-                    let kw = text.measure_width(keys, key_lpx, ctx.scale, FontRole::Mono) + s(14);
-                    let kh = (k_asc + k_desc) + s(6);
-                    let ky = cy + (rh - kh) / 2;
-                    mw.surf.fill_rect(list_rect.x, ky, kw, kh, pill_bg);
-                    mw.surf.stroke_rect(list_rect.x, ky, kw, kh, bdr_px, pill_bdr);
+            if cy + rh >= list_rect.y
+                && cy < list_rect.y + list_rect.h
+                && cy >= list_rect.y - s(2)
+                && cy + rh <= list_rect.y + list_rect.h + s(2)
+            {
+                let kw = text.measure_width(keys, key_lpx, ctx.scale, FontRole::Mono) + s(14);
+                let kh = (k_asc + k_desc) + s(6);
+                let ky = cy + (rh - kh) / 2;
+                mw.surf.fill_rect(list_rect.x, ky, kw, kh, pill_bg);
+                mw.surf.stroke_rect(list_rect.x, ky, kw, kh, bdr_px, pill_bdr);
+                mw.surf.draw_text(
+                    text,
+                    list_rect.x + s(7),
+                    ky + (kh - (k_asc + k_desc)) / 2 + k_asc,
+                    list_rect.x + kw - s(4),
+                    keys,
+                    key_lpx,
+                    ctx.scale,
+                    FontRole::Mono,
+                    pal.menu_fg,
+                );
+
+                let d_total_h = (dlines.len() as i32) * (f_lh + s(2)) - s(2);
+                let mut dy = cy + (rh - d_total_h) / 2;
+                for dl in dlines {
                     mw.surf.draw_text(
                         text,
-                        list_rect.x + s(7),
-                        ky + (kh - (k_asc + k_desc)) / 2 + k_asc,
-                        list_rect.x + kw - s(4),
-                        keys,
-                        key_lpx,
+                        desc_x,
+                        dy + f_asc,
+                        desc_x + desc_max_w,
+                        dl,
+                        feat_lpx,
                         ctx.scale,
-                        FontRole::Mono,
+                        FontRole::UiRegular,
                         pal.menu_fg,
                     );
-
-                    let d_total_h = (dlines.len() as i32) * (f_lh + s(2)) - s(2);
-                    let mut dy = cy + (rh - d_total_h) / 2;
-                    for dl in dlines {
-                        mw.surf.draw_text(
-                            text,
-                            desc_x,
-                            dy + f_asc,
-                            desc_x + desc_max_w,
-                            dl,
-                            feat_lpx,
-                            ctx.scale,
-                            FontRole::UiRegular,
-                            pal.menu_fg,
-                        );
-                        dy += f_lh + s(2);
-                    }
+                    dy += f_lh + s(2);
                 }
             }
             cy += rh + row_gap;
@@ -1938,7 +1973,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
             pad_x,
             foot_y + s(14) + e_asc,
             w - pad_x - s(100),
-            "NFUA OS · Native Rust X11 / MIT-SHM · FreeType + Fontconfig",
+            i18n::tr("NFUA OS · Native Rust X11 / MIT-SHM · FreeType + Fontconfig"),
             extra_lpx,
             ctx.scale,
             FontRole::UiRegular,
@@ -1952,7 +1987,7 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
             &mut mw.surf,
             text,
             ok_btn,
-            "OK",
+            t(MsgKey::Ok),
             ctx.scale,
             &pal,
             ctx.dark,
@@ -2092,11 +2127,9 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != max_scroll {
-                                scroll_px = max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != max_scroll => {
+                            scroll_px = max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -2147,11 +2180,11 @@ pub fn show_help_dialog(
     shot_only: Option<&Path>,
 ) {
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
     let title = if focus_shortcuts {
-        "Keyboard Shortcuts - Notepad"
+        i18n::tr("Keyboard Shortcuts - Notepad")
     } else {
-        "Notepad Help"
+        i18n::tr("Notepad Help")
     };
 
     let Ok(mut mw) = ModalWin::create(ctx, title, 640, 620) else {
@@ -2173,11 +2206,11 @@ pub fn show_help_dialog(
         let h = mw.h as i32;
         let bdr_px = s(1).max(1);
 
-        let dlg_bg = if ctx.dark { (32, 32, 32) } else { (244, 244, 244) };
-        let card_bg = if ctx.dark { (26, 26, 26) } else { (255, 255, 255) };
-        let pill_bg = if ctx.dark { (45, 45, 45) } else { (232, 232, 232) };
-        let pill_bdr = if ctx.dark { (82, 82, 82) } else { (190, 190, 190) };
-        let div_col = if ctx.dark { (64, 64, 64) } else { (212, 212, 212) };
+        let dlg_bg = pal.dlg_bg;
+        let card_bg = pal.dlg_card_bg;
+        let pill_bg = pal.dlg_pill_bg;
+        let pill_bdr = pal.dlg_pill_bdr;
+        let div_col = pal.dlg_div;
 
         mw.surf.fill_rect(0, 0, w, h, dlg_bg);
 
@@ -2211,12 +2244,12 @@ pub fn show_help_dialog(
         if !focus_shortcuts {
             for &(sec_title, items) in &HELP_SECTIONS {
                 let hh = hd_lh + s(6);
-                blocks.push((HelpBlock::Heading(sec_title.to_string()), hh));
+                blocks.push((HelpBlock::Heading(i18n::tr(sec_title).to_string()), hh));
                 total_h += hh;
                 for &item in items {
                     let lines = wrap_text_lines(
                         text,
-                        item,
+                        i18n::tr(item),
                         body_lpx,
                         ctx.scale,
                         FontRole::UiRegular,
@@ -2233,14 +2266,17 @@ pub fn show_help_dialog(
 
         let shortcuts_y_offset = total_h.saturating_sub(s(8));
         let sh_h = hd_lh + s(8);
-        blocks.push((HelpBlock::Heading("Keyboard Shortcuts".to_string()), sh_h));
+        blocks.push((
+            HelpBlock::Heading(i18n::tr("Keyboard Shortcuts").to_string()),
+            sh_h,
+        ));
         total_h += sh_h;
 
         let min_row_h = (k_asc + k_desc + s(10)).max(bd_lh + s(8));
         for &(keys, desc) in &NOTEPAD_SHORTCUTS {
             let dlines = wrap_text_lines(
                 text,
-                desc,
+                i18n::tr(desc),
                 body_lpx,
                 ctx.scale,
                 FontRole::UiRegular,
@@ -2414,7 +2450,7 @@ pub fn show_help_dialog(
             &mut mw.surf,
             text,
             ok_btn,
-            "OK",
+            t(MsgKey::Ok),
             ctx.scale,
             &pal,
             ctx.dark,
@@ -2559,11 +2595,9 @@ pub fn show_help_dialog(
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != max_scroll {
-                                scroll_px = max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != max_scroll => {
+                            scroll_px = max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -2633,11 +2667,41 @@ impl PsField {
 
 pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> Option<PageSetup> {
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
 
-    let log_w = 540;
+    let pad = s(14);
+    let paper_lbl = i18n::tr("Paper size:");
+    let orient_lbl = i18n::tr("Orientation:");
+    let margins_lbl = i18n::tr("Margins (millimeters):");
+    let left_lbl = i18n::tr("Left:");
+    let right_lbl = i18n::tr("Right:");
+    let top_lbl = i18n::tr("Top:");
+    let bottom_lbl = i18n::tr("Bottom:");
+    let header_lbl = i18n::tr("Header:");
+    let footer_lbl = i18n::tr("Footer:");
+    let portrait_lbl = i18n::tr("Portrait");
+    let landscape_lbl = i18n::tr("Landscape");
+
+    let mut meas = |txt: &str| ctx.text.measure_width(txt, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
+    let top_ctl_x = s(96).max(pad + meas(paper_lbl).max(meas(orient_lbl)) + s(10));
+    let pw_btn = s(112).max(meas(&format!("(o) {portrait_lbl}")) + s(18));
+    let lw_btn = s(118).max(meas(&format!("(o) {landscape_lbl}")) + s(18));
+    let orient_end_x = top_ctl_x + pw_btn + s(8) + lw_btn;
+
+    let col1_x = s(74).max(pad + meas(left_lbl).max(meas(top_lbl)) + s(10));
+    let m_box_w = s(82);
+    let col2_lbl_x = s(178).max(col1_x + m_box_w + s(16));
+    let col2_x = s(244).max(col2_lbl_x + meas(right_lbl).max(meas(bottom_lbl)) + s(10));
+    let m_end_x = col2_x + m_box_w;
+
+    let hf_x = s(74).max(pad + meas(header_lbl).max(meas(footer_lbl)) + s(10));
+    let hf_end_x = hf_x + s(266).min(s(266));
+
+    let prev_x = s(368).max(orient_end_x.max(m_end_x).max(hf_end_x) + s(14));
+    let extra_w_log = (((prev_x - s(368)).max(0) as f32) / ctx.scale).ceil() as i32;
+    let log_w = 540 + extra_w_log;
     let log_h = 370;
-    let Ok(mut mw) = ModalWin::create(ctx, "Page Setup", log_w, log_h) else {
+    let Ok(mut mw) = ModalWin::create(ctx, i18n::tr("Page Setup"), log_w, log_h) else {
         return None;
     };
 
@@ -2701,7 +2765,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
         let w = mw.w as i32;
         let h = mw.h as i32;
         let bdr = s(1).max(1);
-        let bg = if ctx.dark { (36, 36, 36) } else { (240, 240, 240) };
+        let bg = pal.dlg_bg;
         let band_h = s(46);
         mw.surf.fill_rect(0, 0, w, h, bg);
         mw.surf.fill_rect(0, h - band_h, w, bdr, pal.menu_border);
@@ -2710,8 +2774,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
         let small_pt = 8.2 * PT_TO_PX;
         let (s_asc, _, _) = text.line_metrics(small_pt, ctx.scale, FontRole::UiRegular);
 
-        let left_w = s(348);
-        let pad = s(14);
+        let left_w = prev_x - s(20);
         let row_h = s(24);
 
         // Paper row
@@ -2719,14 +2782,14 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             text,
             pad,
             s(16) + (row_h - lh) / 2 + asc,
-            s(90),
-            "Paper size:",
+            top_ctl_x - s(4),
+            paper_lbl,
             UI_LOGICAL_PX,
             ctx.scale,
             FontRole::UiRegular,
             pal.menu_fg,
         );
-        let paper_btn = Rect::new(s(96), s(16), s(130), row_h);
+        let paper_btn = Rect::new(top_ctl_x, s(16), s(130), row_h);
         draw_button(
             &mut mw.surf,
             text,
@@ -2745,20 +2808,30 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             text,
             pad,
             s(52) + (row_h - lh) / 2 + asc,
-            s(90),
-            "Orientation:",
+            top_ctl_x - s(4),
+            orient_lbl,
             UI_LOGICAL_PX,
             ctx.scale,
             FontRole::UiRegular,
             pal.menu_fg,
         );
-        let portrait_btn = Rect::new(s(96), s(52), s(112), row_h);
-        let landscape_btn = Rect::new(s(216), s(52), s(118), row_h);
+        let portrait_btn = Rect::new(top_ctl_x, s(52), pw_btn, row_h);
+        let landscape_btn = Rect::new(top_ctl_x + pw_btn + s(8), s(52), lw_btn, row_h);
+        let portrait_btn_lbl = if !landscape {
+            format!("(o) {portrait_lbl}")
+        } else {
+            format!("( ) {portrait_lbl}")
+        };
+        let landscape_btn_lbl = if landscape {
+            format!("(o) {landscape_lbl}")
+        } else {
+            format!("( ) {landscape_lbl}")
+        };
         draw_button(
             &mut mw.surf,
             text,
             portrait_btn,
-            if !landscape { "(o) Portrait" } else { "( ) Portrait" },
+            &portrait_btn_lbl,
             ctx.scale,
             &pal,
             ctx.dark,
@@ -2770,7 +2843,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             &mut mw.surf,
             text,
             landscape_btn,
-            if landscape { "(o) Landscape" } else { "( ) Landscape" },
+            &landscape_btn_lbl,
             ctx.scale,
             &pal,
             ctx.dark,
@@ -2785,7 +2858,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             pad,
             s(90) + asc,
             left_w,
-            "Margins (millimeters):",
+            margins_lbl,
             UI_LOGICAL_PX,
             ctx.scale,
             FontRole::UiBold,
@@ -2821,16 +2894,16 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
 
         let m_y1 = s(114);
         let m_y2 = s(146);
-        let left_r = Rect::new(s(74), m_y1, s(82), row_h);
-        let right_r = Rect::new(s(244), m_y1, s(82), row_h);
-        let top_r = Rect::new(s(74), m_y2, s(82), row_h);
-        let bottom_r = Rect::new(s(244), m_y2, s(82), row_h);
+        let left_r = Rect::new(col1_x, m_y1, m_box_w, row_h);
+        let right_r = Rect::new(col2_x, m_y1, m_box_w, row_h);
+        let top_r = Rect::new(col1_x, m_y2, m_box_w, row_h);
+        let bottom_r = Rect::new(col2_x, m_y2, m_box_w, row_h);
 
         for (lx, ly, lbl, r, val, fld) in [
-            (pad, m_y1, "Left:", left_r, left_s, PsField::Left),
-            (s(178), m_y1, "Right:", right_r, right_s, PsField::Right),
-            (pad, m_y2, "Top:", top_r, top_s, PsField::Top),
-            (s(178), m_y2, "Bottom:", bottom_r, bottom_s, PsField::Bottom),
+            (pad, m_y1, left_lbl, left_r, left_s, PsField::Left),
+            (col2_lbl_x, m_y1, right_lbl, right_r, right_s, PsField::Right),
+            (pad, m_y2, top_lbl, top_r, top_s, PsField::Top),
+            (col2_lbl_x, m_y2, bottom_lbl, bottom_r, bottom_s, PsField::Bottom),
         ] {
             mw.surf.draw_text(
                 text,
@@ -2849,11 +2922,12 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
         // Header / Footer
         let h_y = s(188);
         let f_y = s(222);
-        let hdr_r = Rect::new(s(74), h_y, s(266), row_h);
-        let ftr_r = Rect::new(s(74), f_y, s(266), row_h);
+        let hf_w = (prev_x - s(14) - hf_x).max(s(140));
+        let hdr_r = Rect::new(hf_x, h_y, hf_w, row_h);
+        let ftr_r = Rect::new(hf_x, f_y, hf_w, row_h);
         for (ly, lbl, r, val, fld) in [
-            (h_y, "Header:", hdr_r, header_s, PsField::Header),
-            (f_y, "Footer:", ftr_r, footer_s, PsField::Footer),
+            (h_y, header_lbl, hdr_r, header_s, PsField::Header),
+            (f_y, footer_lbl, ftr_r, footer_s, PsField::Footer),
         ] {
             mw.surf.draw_text(
                 text,
@@ -2874,7 +2948,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
             pad,
             s(258) + s_asc,
             w - pad,
-            "Codes: &f file name, &p page, &d date, &t time, &l &c &r align, && literal &",
+            i18n::tr("Codes: &f file name, &p page, &d date, &t time, &l &c &r align, && literal &"),
             small_pt,
             ctx.scale,
             FontRole::UiRegular,
@@ -2882,7 +2956,7 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
         );
 
         // Live Page Preview box on right
-        let prev_box = Rect::new(s(368), s(16), s(156), s(212));
+        let prev_box = Rect::new(prev_x, s(16), s(156), s(212));
         mw.surf.stroke_rect(prev_box.x, prev_box.y, prev_box.w, prev_box.h, bdr, pal.menu_border);
         let cur_p = build_page(paper_idx, landscape, left_s, right_s, top_s, bottom_s, header_s, footer_s);
         let (pw_mm, ph_mm) = cur_p.size_mm();
@@ -2908,10 +2982,17 @@ pub fn show_page_setup_dialog(ctx: &mut DialogCtx<'_>, initial: &PageSetup) -> O
 
         let bh = s(26);
         let by = h - band_h + (band_h - bh) / 2;
-        let cancel_btn = Rect::new(w - s(16) - s(82), by, s(82), bh);
-        let ok_btn = Rect::new(cancel_btn.x - s(8) - s(82), by, s(82), bh);
-        draw_button(&mut mw.surf, text, ok_btn, "OK", ctx.scale, &pal, ctx.dark, true, false, hovered_btn == Some(0));
-        draw_button(&mut mw.surf, text, cancel_btn, "Cancel", ctx.scale, &pal, ctx.dark, false, false, hovered_btn == Some(1));
+        let ok_w = s(82).max(
+            text.measure_width(t(MsgKey::Ok), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular) + s(20),
+        );
+        let cancel_w = s(82).max(
+            text.measure_width(t(MsgKey::Cancel), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                + s(20),
+        );
+        let cancel_btn = Rect::new(w - s(16) - cancel_w, by, cancel_w, bh);
+        let ok_btn = Rect::new(cancel_btn.x - s(8) - ok_w, by, ok_w, bh);
+        draw_button(&mut mw.surf, text, ok_btn, t(MsgKey::Ok), ctx.scale, &pal, ctx.dark, true, false, hovered_btn == Some(0));
+        draw_button(&mut mw.surf, text, cancel_btn, t(MsgKey::Cancel), ctx.scale, &pal, ctx.dark, false, false, hovered_btn == Some(1));
 
         PsLayout {
             paper_btn,
@@ -3265,6 +3346,79 @@ pub fn discover_printers() -> Vec<String> {
     out
 }
 
+fn is_pdf_extension(p: &Path) -> bool {
+    p.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn default_print_pdf_path(doc_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = doc_path {
+        if is_pdf_extension(p) {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled");
+            let name = format!("{stem}-print.pdf");
+            return match p.parent() {
+                Some(par) if !par.as_os_str().is_empty() => par.join(name),
+                _ => PathBuf::from(name),
+            };
+        }
+        return p.with_extension("pdf");
+    }
+    nfua_common_rs::paths::home_dir().join("Untitled.pdf")
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    let canon_with_name = |p: &Path| -> Option<(PathBuf, std::ffi::OsString)> {
+        let fname = p.file_name()?.to_os_string();
+        let par = match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        Some((std::fs::canonicalize(par).ok()?, fname))
+    };
+    matches!((canon_with_name(a), canon_with_name(b)), (Some(ca), Some(cb)) if ca == cb)
+}
+
+pub fn write_exported_pdf(
+    target: &Path,
+    opened_doc: Option<&Path>,
+    pdf_bytes: &[u8],
+) -> Result<(), String> {
+    if target.as_os_str().is_empty() {
+        return Err("Empty PDF path".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to write through a symlink".to_string());
+        }
+        if meta.file_type().is_dir() {
+            return Err("Target path is a directory".to_string());
+        }
+    }
+    if let Some(doc_p) = opened_doc {
+        if paths_refer_to_same_file(target, doc_p) {
+            return Err(
+                "Refusing to overwrite the currently open file; choose a different PDF path"
+                    .to_string(),
+            );
+        }
+    }
+    crate::doc::atomic_write(target, pdf_bytes)
+}
+
 pub fn show_print_dialog(
     ctx: &mut DialogCtx<'_>,
     doc: &Document,
@@ -3272,29 +3426,20 @@ pub fn show_print_dialog(
     font_pt: f32,
 ) -> Option<String> {
     let s = |v: i32| ((v as f32) * ctx.scale).round() as i32;
-    let pal = Palette::for_mode(ctx.dark, ctx.accent);
+    let pal = Palette::current(ctx.dark, ctx.accent);
 
     let printers = discover_printers();
     let mut printer_idx: usize = if printers.len() > 1 { 1 } else { 0 };
     let mut copies_s = "1".to_string();
-    let default_pdf = {
-        let base = doc
-            .path
-            .as_ref()
-            .and_then(|p| p.with_extension("pdf").to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-                format!("{home}/Untitled.pdf")
-            });
-        base
-    };
-    let mut pdf_path_s = default_pdf;
+    let mut pdf_path_s = default_print_pdf_path(doc.path.as_deref())
+        .to_string_lossy()
+        .into_owned();
     let mut active_field = 0u8; // 0 = pdf_path, 1 = copies
     let mut hovered_btn: Option<usize> = None;
 
     let log_w = 480;
     let log_h = 250;
-    let Ok(mut mw) = ModalWin::create(ctx, "Print", log_w, log_h) else {
+    let Ok(mut mw) = ModalWin::create(ctx, i18n::tr("Print"), log_w, log_h) else {
         return None;
     };
 
@@ -3309,7 +3454,7 @@ pub fn show_print_dialog(
         let w = mw.w as i32;
         let h = mw.h as i32;
         let bdr = s(1).max(1);
-        let bg = if ctx.dark { (36, 36, 36) } else { (240, 240, 240) };
+        let bg = pal.dlg_bg;
         let band_h = s(46);
         mw.surf.fill_rect(0, 0, w, h, bg);
         mw.surf.fill_rect(0, h - band_h, w, bdr, pal.menu_border);
@@ -3318,23 +3463,41 @@ pub fn show_print_dialog(
         let pad = s(16);
         let row_h = s(26);
 
+        let pr_lbl = i18n::tr("Printer:");
+        let field_lbl = if printer_idx == 0 {
+            i18n::tr("PDF File:")
+        } else {
+            i18n::tr("Copies:")
+        };
+        let ctl_x = s(108).max(
+            pad + text
+                .measure_width(pr_lbl, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                .max(text.measure_width(field_lbl, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular))
+                + s(10),
+        );
+
         mw.surf.draw_text(
             text,
             pad,
             s(20) + (row_h - lh) / 2 + asc,
-            s(104),
-            "Printer:",
+            ctl_x - s(4),
+            pr_lbl,
             UI_LOGICAL_PX,
             ctx.scale,
             FontRole::UiRegular,
             pal.menu_fg,
         );
-        let pr_btn = Rect::new(s(108), s(20), w - s(124), row_h);
+        let pr_btn = Rect::new(ctl_x, s(20), (w - ctl_x - pad).max(s(120)), row_h);
+        let pr_disp = if printer_idx == 0 {
+            i18n::tr("Print to PDF file")
+        } else {
+            &printers[printer_idx]
+        };
         draw_button(
             &mut mw.surf,
             text,
             pr_btn,
-            &format!("{}  v", printers[printer_idx]),
+            &format!("{pr_disp}  v"),
             ctx.scale,
             &pal,
             ctx.dark,
@@ -3344,13 +3507,13 @@ pub fn show_print_dialog(
         );
 
         let is_pdf = printer_idx == 0;
-        let pdf_r = Rect::new(s(108), s(62), w - s(124), row_h);
+        let pdf_r = Rect::new(ctl_x, s(62), (w - ctl_x - pad).max(s(120)), row_h);
         mw.surf.draw_text(
             text,
             pad,
             s(62) + (row_h - lh) / 2 + asc,
-            s(104),
-            if is_pdf { "PDF File:" } else { "Copies:" },
+            ctl_x - s(4),
+            field_lbl,
             UI_LOGICAL_PX,
             ctx.scale,
             FontRole::UiRegular,
@@ -3377,12 +3540,12 @@ pub fn show_print_dialog(
             draw_box(&mut mw.surf, text, pdf_r, pdf_path_s, active_field == 0);
             Rect::new(0, 0, 0, 0)
         } else {
-            let cr = Rect::new(s(108), s(62), s(88), row_h);
+            let cr = Rect::new(ctl_x, s(62), s(88), row_h);
             draw_box(&mut mw.surf, text, cr, copies_s, active_field == 1);
             cr
         };
 
-        let orient = if page.landscape { "Landscape" } else { "Portrait" };
+        let orient = i18n::tr(if page.landscape { "Landscape" } else { "Portrait" });
         let summary = format!(
             "Layout: {} {}, margins {:.0}/{:.0}/{:.0}/{:.0} mm",
             page.paper, orient, page.left_mm, page.right_mm, page.top_mm, page.bottom_mm
@@ -3401,11 +3564,22 @@ pub fn show_print_dialog(
 
         let bh = s(26);
         let by = h - band_h + (band_h - bh) / 2;
-        let cancel_btn = Rect::new(w - s(16) - s(82), by, s(82), bh);
-        let ok_btn = Rect::new(cancel_btn.x - s(8) - s(88), by, s(88), bh);
-        let ok_lbl = if is_pdf { "Export PDF" } else { "Print" };
+        let ok_lbl = if is_pdf {
+            i18n::tr("Export PDF")
+        } else {
+            i18n::tr("Print")
+        };
+        let cancel_w = s(82).max(
+            text.measure_width(t(MsgKey::Cancel), UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular)
+                + s(20),
+        );
+        let ok_w = s(88).max(
+            text.measure_width(ok_lbl, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular) + s(20),
+        );
+        let cancel_btn = Rect::new(w - s(16) - cancel_w, by, cancel_w, bh);
+        let ok_btn = Rect::new(cancel_btn.x - s(8) - ok_w, by, ok_w, bh);
         draw_button(&mut mw.surf, text, ok_btn, ok_lbl, ctx.scale, &pal, ctx.dark, true, false, hovered_btn == Some(0));
-        draw_button(&mut mw.surf, text, cancel_btn, "Cancel", ctx.scale, &pal, ctx.dark, false, false, hovered_btn == Some(1));
+        draw_button(&mut mw.surf, text, cancel_btn, t(MsgKey::Cancel), ctx.scale, &pal, ctx.dark, false, false, hovered_btn == Some(1));
         (pr_btn, pdf_r, copies_r, ok_btn, cancel_btn)
     };
 
@@ -3508,17 +3682,26 @@ pub fn show_print_dialog(
     let (pdf_bytes, pages) = generate_document_pdf(doc, page, font_pt);
     if printer_idx == 0 {
         let target = Path::new(pdf_path_s.trim());
-        match std::fs::write(target, &pdf_bytes) {
+        match write_exported_pdf(target, doc.path.as_deref(), &pdf_bytes) {
             Ok(()) => Some(format!("Exported PDF ({pages} pages)")),
             Err(e) => Some(format!("PDF export failed: {e}")),
         }
     } else {
         let printer = &printers[printer_idx];
         let copies = copies_s.trim().parse::<u32>().unwrap_or(1).clamp(1, 99);
-        let tmp = std::env::temp_dir().join(format!("nfua-notepad-print-{}.pdf", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &pdf_bytes) {
+        let spool_dir = nfua_common_rs::paths::safe_tmp_dir("notepad-print");
+        let (tmp, mut tmp_file) =
+            match crate::doc::create_unique_temp(&spool_dir, "print", "pdf") {
+                Ok(pair) => pair,
+                Err(e) => return Some(format!("Print error: {e}")),
+            };
+        let _tmp_guard = crate::doc::TempGuard(Some(tmp.clone()));
+        if let Err(e) = std::io::Write::write_all(&mut tmp_file, &pdf_bytes)
+            .and_then(|()| tmp_file.sync_all())
+        {
             return Some(format!("Print error: {e}"));
         }
+        drop(tmp_file);
         let lp_res = std::process::Command::new("lp")
             .arg("-d")
             .arg(printer)
@@ -3539,7 +3722,7 @@ pub fn show_print_dialog(
                 .map(|st| st.success())
                 .unwrap_or(false),
         };
-        let _ = std::fs::remove_file(&tmp);
+        drop(_tmp_guard);
         if ok {
             Some(format!("Sent {pages} page(s) to {printer}"))
         } else {

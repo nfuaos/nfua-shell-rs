@@ -230,7 +230,8 @@ pub fn compute_layout(sizes: &[(i32, i32)], mon_w: i32, mon_h: i32, thumb_h: i32
 
     let (rows, tile_h, total_h) = loop {
         let th_full = PAD + TITLE_H + TITLE_GAP + h_cur + PAD;
-        let mut rows: Vec<(Vec<(usize, i32, i32)>, i32)> = Vec::new();
+        type LayoutRow = (Vec<(usize, i32, i32)>, i32);
+        let mut rows: Vec<LayoutRow> = Vec::new();
         let mut row: Vec<(usize, i32, i32)> = Vec::new();
         let mut row_w = 0i32;
 

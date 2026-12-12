@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>NFUA OS</vendor>
+  <action id="io.github.nfuaos.restore.bootonce">
+    <description>Start a system snapshot once</description>
+    <description xml:lang="uk">Запустити знімок системи один раз</description>
+    <message>Authentication is required to start a system snapshot at the next restart</message>
+    <message xml:lang="uk">Щоб запустити знімок системи під час наступного перезапуску, потрібна автентифікація</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

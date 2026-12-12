@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Restore1
+Exec=/usr/libexec/nfua/nfua-helperd --service restore
+User=root
+SystemdService=nfua-helperd-pkg@restore.service

@@ -94,7 +94,7 @@ fn downsample(big: &Pixmap, n: u32) -> Option<Pixmap> {
     let (w, h) = (big.width() / n, big.height() / n);
     let mut out = Pixmap::new(w, h)?;
     let (src, row) = (big.data(), big.width() as usize * 4);
-    for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
+    for (i, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % w as usize * n as usize, i / w as usize * n as usize);
         for (c, v) in px.iter_mut().enumerate() {
             let sum: u32 = (0..n as usize)

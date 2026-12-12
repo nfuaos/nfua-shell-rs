@@ -403,10 +403,11 @@ pub fn describe(pid: u32) -> ProcDesc {
 
 fn valid_appid(val: &str) -> Option<String> {
     let s = val.trim();
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-        if s.parse::<u64>().ok().is_some_and(|n| n > 0) {
-            return Some(s.to_string());
-        }
+    if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().ok().is_some_and(|n| n > 0)
+    {
+        return Some(s.to_string());
     }
     None
 }
@@ -578,9 +579,10 @@ fn game_root_cached(
         if is_steam_client(Some(st), argv) {
             break;
         }
-        if is_game_reaper(st, argv) || is_gamescope(st, argv) {
-            best = Some(p);
-        } else if GAME_ROOT_NAMES.contains(&st.comm.as_str()) && st.comm != "reaper" {
+        if is_game_reaper(st, argv)
+            || is_gamescope(st, argv)
+            || (GAME_ROOT_NAMES.contains(&st.comm.as_str()) && st.comm != "reaper")
+        {
             best = Some(p);
         }
         p = st.ppid;
@@ -602,9 +604,10 @@ pub fn game_root_in(root: &Path, pid: u32) -> Option<u32> {
         if is_steam_client(Some(&st), &argv) {
             break;
         }
-        if is_game_reaper(&st, &argv) || is_gamescope(&st, &argv) {
-            best = Some(p);
-        } else if GAME_ROOT_NAMES.contains(&st.comm.as_str()) && st.comm != "reaper" {
+        if is_game_reaper(&st, &argv)
+            || is_gamescope(&st, &argv)
+            || (GAME_ROOT_NAMES.contains(&st.comm.as_str()) && st.comm != "reaper")
+        {
             best = Some(p);
         }
         p = st.ppid;
@@ -1128,15 +1131,16 @@ pub fn is_ancestor_in(root: &Path, anc: u32, pid: u32) -> bool {
 }
 
 pub fn resolve_in(root: &Path, xres_pid: u32, claimed: u32) -> (u32, u32) {
+    let claimed_ok = signal_pid(claimed).is_some();
     if xres_pid == 0 {
-        let p = if claimed > 0 && alive_in(root, claimed) {
+        let p = if claimed_ok && alive_in(root, claimed) {
             claimed
         } else {
             0
         };
         return (p, 0);
     }
-    if claimed > 0
+    if claimed_ok
         && claimed != xres_pid
         && alive_in(root, claimed)
         && is_ancestor_in(root, xres_pid, claimed)
@@ -1288,32 +1292,51 @@ pub fn snapshot_identities(list: &[u32]) -> HashMap<u32, u64> {
     snapshot_identities_in(&proc_root(), list)
 }
 
-/// True when running inside an AI automation session (`NFUA_AUTOMATION`, `ANTIGRAVITY_*`, `CLAUDE*`).
+/// True when running inside an automation session (`NFUA_AUTOMATION`, agent-session env prefixes,
+/// see `agent_gate`).
 /// Never signal processes or trigger destructive host actions when active.
 pub fn automation_blocked() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| !v.is_empty() && k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 pub fn automation_label() -> &'static str {
     "an automation session"
 }
 
+pub const MAX_SIGNAL_PID: u32 = 4_194_304;
+
+/// Validate a PID before casting to `libc::pid_t` for `kill(2)`.
+/// Rejects `0`, `1`, values `> i32::MAX` (which wrap negative, e.g. `-1`),
+/// and values exceeding Linux's `PID_MAX_LIMIT` (`4_194_304`).
+pub fn signal_pid(pid: u32) -> Option<libc::pid_t> {
+    if pid <= 1 || pid > (i32::MAX as u32) || pid > MAX_SIGNAL_PID {
+        return None;
+    }
+    libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
+}
+
 pub fn send_signal(pid: u32, sig: libc::c_int, expected_start: Option<u64>) -> bool {
-    if pid <= 1
-        || pid == std::process::id()
+    let Some(kpid) = signal_pid(pid) else {
+        return false;
+    };
+    let Some(exp_start) = expected_start.filter(|&s| s > 0) else {
+        return false;
+    };
+    if pid == std::process::id()
         || protection(pid) == Protection::Critical
         || automation_blocked()
     {
         return false;
     }
-    if expected_start.is_some() && !same_process(pid, expected_start) {
+    if !same_process(pid, Some(exp_start)) {
         return false;
     }
-    // SAFETY: `pid` verified > 1, not self, not protected, not in automation, start time matches.
-    unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+    // SAFETY: `kpid` is validated by `signal_pid` (`2..=MAX_SIGNAL_PID`), not self,
+    // not critical, not in automation, and verified non-zero start time matches.
+    unsafe { libc::kill(kpid, sig) == 0 }
 }
 
 /// Seconds to a `Duration` that never panics: NaN / negative give zero, huge / infinite
@@ -1371,7 +1394,7 @@ pub fn terminate_group(
 
     let root = proc_root();
     let eligible = |p: u32, starts_map: &HashMap<u32, u64>| -> bool {
-        if p <= 1 || p == std::process::id() {
+        if signal_pid(p).is_none() || p == std::process::id() {
             return false;
         }
         if matches!(
@@ -1383,7 +1406,7 @@ pub fn terminate_group(
         let Some(st) = stat_in(&root, p) else {
             return false;
         };
-        if matches!(st.state.as_str(), "Z" | "X") {
+        if matches!(st.state.as_str(), "Z" | "X") || st.start == 0 {
             return false;
         }
         let argv = cmdline_in(&root, p);
@@ -1391,7 +1414,7 @@ pub fn terminate_group(
             return false;
         }
         if let Some(&exp) = starts_map.get(&p) {
-            if st.start != exp {
+            if exp == 0 || st.start != exp {
                 return false;
             }
         }
@@ -1413,9 +1436,9 @@ pub fn terminate_group(
                 let all = pids_in(&root);
                 let kids = children_map_in(&root, &all);
                 for c in descendants(r, &kids) {
-                    if !starts_map.contains_key(&c) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = starts_map.entry(c) {
                         if let Some(s) = pid_start_in(&root, c) {
-                            starts_map.insert(c, s);
+                            e.insert(s);
                         }
                     }
                     if seen.insert(c) {
@@ -1427,9 +1450,9 @@ pub fn terminate_group(
         let mut out: Vec<u32> = Vec::new();
         for p in cand {
             if eligible(p, starts_map) {
-                if !starts_map.contains_key(&p) {
+                if let std::collections::hash_map::Entry::Vacant(e) = starts_map.entry(p) {
                     if let Some(s) = pid_start_in(&root, p) {
-                        starts_map.insert(p, s);
+                        e.insert(s);
                     }
                 }
                 out.push(p);
@@ -1521,9 +1544,9 @@ mod tests {
         state: &str,
         ppid: u32,
         start: u64,
-        argv: &[&str],
-        env_kv: &[(&str, &str)],
+        proc_io: (&[&str], &[(&str, &str)]),
     ) {
+        let (argv, env_kv) = proc_io;
         let pdir = root.join(pid.to_string());
         let _ = fs::create_dir_all(&pdir);
         // fields after (comm): state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
@@ -1551,7 +1574,7 @@ mod tests {
     fn test_hidden_games_r25_reaper_proton_excludes_steam_and_mapped() {
         let root = make_fake_proc("hidden");
         // Steam client (must NEVER be listed as a hidden game!)
-        write_proc(&root, 100, "steam", "S", 1, 1000, &["/usr/bin/steam"], &[]);
+        write_proc(&root, 100, "steam", "S", 1, 1000, (&["/usr/bin/steam"], &[]));
         write_proc(
             &root,
             101,
@@ -1559,8 +1582,7 @@ mod tests {
             "S",
             100,
             1001,
-            &["steamwebhelper"],
-            &[],
+            (&["steamwebhelper"], &[]),
         );
         // NFUA shell app (must NEVER be listed)
         write_proc(
@@ -1570,8 +1592,7 @@ mod tests {
             "S",
             1,
             1002,
-            &["nfua-taskbar"],
-            &[("STEAM_GAME", "99999")],
+            (&["nfua-taskbar"], &[("STEAM_GAME", "99999")]),
         );
         // Hidden Proton game under reaper AppId=12210
         write_proc(
@@ -1581,11 +1602,13 @@ mod tests {
             "S",
             100,
             2000,
-            &["/opt/reaper", "SteamLaunch", "AppId=12210", "--"],
-            &[
-                ("DISPLAY", ":260"),
-                ("STEAM_COMPAT_DATA_PATH", "/games/compatdata/12210"),
-            ],
+            (
+                &["/opt/reaper", "SteamLaunch", "AppId=12210", "--"],
+                &[
+                    ("DISPLAY", ":260"),
+                    ("STEAM_COMPAT_DATA_PATH", "/games/compatdata/12210"),
+                ],
+            ),
         );
         write_proc(
             &root,
@@ -1594,12 +1617,14 @@ mod tests {
             "S",
             200,
             2001,
-            &["Z:\\games\\GTAIV\\GTAIV.exe"],
-            &[
-                ("DISPLAY", ":260"),
-                ("WINEPREFIX", "/games/compatdata/12210/pfx"),
-                ("SteamAppId", "12210"),
-            ],
+            (
+                &["Z:\\games\\GTAIV\\GTAIV.exe"],
+                &[
+                    ("DISPLAY", ":260"),
+                    ("WINEPREFIX", "/games/compatdata/12210/pfx"),
+                    ("SteamAppId", "12210"),
+                ],
+            ),
         );
         write_proc(
             &root,
@@ -1608,8 +1633,7 @@ mod tests {
             "S",
             1,
             2002,
-            &["wineserver"],
-            &[("WINEPREFIX", "/games/compatdata/12210/pfx")],
+            (&["wineserver"], &[("WINEPREFIX", "/games/compatdata/12210/pfx")]),
         );
         // Game on another display (:0) must be skipped when filtering for :260
         write_proc(
@@ -1619,8 +1643,7 @@ mod tests {
             "S",
             100,
             3000,
-            &["reaper", "AppId=570"],
-            &[("DISPLAY", ":0")],
+            (&["reaper", "AppId=570"], &[("DISPLAY", ":0")]),
         );
 
         let mapped = HashSet::new();
@@ -1645,7 +1668,7 @@ mod tests {
     #[test]
     fn test_protection_and_wine_helpers() {
         let root = make_fake_proc("prot");
-        write_proc(&root, 10, "Xorg", "S", 1, 10, &["/usr/lib/xorg/Xorg"], &[]);
+        write_proc(&root, 10, "Xorg", "S", 1, 10, (&["/usr/lib/xorg/Xorg"], &[]));
         write_proc(
             &root,
             11,
@@ -1653,8 +1676,7 @@ mod tests {
             "S",
             1,
             11,
-            &["xfsettingsd"],
-            &[],
+            (&["xfsettingsd"], &[]),
         );
         write_proc(
             &root,
@@ -1663,8 +1685,7 @@ mod tests {
             "S",
             1,
             12,
-            &["C:\\Game\\Game.exe"],
-            &[("WINEPREFIX", "/tmp/pfx1")],
+            (&["C:\\Game\\Game.exe"], &[("WINEPREFIX", "/tmp/pfx1")]),
         );
         write_proc(
             &root,
@@ -1673,8 +1694,7 @@ mod tests {
             "S",
             1,
             13,
-            &["C:\\sys\\services.exe"],
-            &[("WINEPREFIX", "/tmp/pfx1")],
+            (&["C:\\sys\\services.exe"], &[("WINEPREFIX", "/tmp/pfx1")]),
         );
         write_proc(
             &root,
@@ -1683,8 +1703,7 @@ mod tests {
             "S",
             1,
             14,
-            &["wineserver"],
-            &[("WINEPREFIX", "/tmp/pfx1")],
+            (&["wineserver"], &[("WINEPREFIX", "/tmp/pfx1")]),
         );
 
         assert_eq!(protection_in(&root, 1), Protection::Critical);
@@ -1696,5 +1715,23 @@ mod tests {
         assert_eq!(wine_helpers_in(&root, 12, &[]), vec![13, 14]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_signal_pid_validation_and_send_signal_requires_start_time() {
+        assert_eq!(signal_pid(0), None);
+        assert_eq!(signal_pid(1), None);
+        assert_eq!(signal_pid(u32::MAX), None);
+        assert_eq!(signal_pid((i32::MAX as u32) + 1), None);
+        assert_eq!(signal_pid(MAX_SIGNAL_PID + 1), None);
+        assert_eq!(signal_pid(2), Some(2));
+        assert_eq!(signal_pid(MAX_SIGNAL_PID), Some(MAX_SIGNAL_PID as libc::pid_t));
+
+        // Even for a valid PID > 1, missing or zero expected_start must be refused.
+        let pid = std::process::id();
+        assert!(!send_signal(u32::MAX, libc::SIGTERM, Some(1)));
+        assert!(!send_signal(pid, libc::SIGTERM, None));
+        assert!(!send_signal(pid, libc::SIGTERM, Some(0)));
+        assert!(!send_signal(MAX_SIGNAL_PID + 1, libc::SIGTERM, Some(10)));
     }
 }

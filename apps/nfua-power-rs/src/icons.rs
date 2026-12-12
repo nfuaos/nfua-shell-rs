@@ -56,7 +56,7 @@ pub fn set_window_icon(conn: &RustConnection, window: Window, loader: &mut IconL
         if let Some(p) = pix {
             data.push(p.w);
             data.push(p.h);
-            for px in p.rgba.chunks_exact(4) {
+            for px in p.rgba.as_chunks::<4>().0 {
                 let argb = ((px[3] as u32) << 24)
                     | ((px[0] as u32) << 16)
                     | ((px[1] as u32) << 8)
@@ -174,6 +174,7 @@ pub fn draw_circle_filled(surf: &mut ShmSurface, cx: f32, cy: f32, radius: f32, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_arc(
     surf: &mut ShmSurface,
     cx: f32,
@@ -216,6 +217,10 @@ pub enum GlyphKind {
     Lid,
     Battery,
     Plug,
+    Gauge,
+    Leaf,
+    Bolt,
+    Flame,
     Info,
     Warn,
 }
@@ -387,6 +392,47 @@ pub fn draw_glyph(
             draw_line_aa(surf, cx - size * 0.20, bot, cx + size * 0.20, bot, sw, rgb);
             draw_line_aa(surf, cx, bot, cx, cy + size * 0.42, sw, rgb);
         }
+        GlyphKind::Gauge => {
+            let gr = size * 0.40;
+            draw_arc(surf, cx, cy + size * 0.08, gr, sw, 145.0, 395.0, rgb);
+            draw_circle_filled(surf, cx, cy + size * 0.12, (sw * 1.1).max(1.6), rgb);
+            draw_line_aa(surf, cx, cy + size * 0.12, cx + gr * 0.56, cy - gr * 0.36, sw * 1.1, rgb);
+        }
+        GlyphKind::Leaf => {
+            // Eco leaf curve + stem
+            let x0 = cx - size * 0.32;
+            let y0 = cy + size * 0.34;
+            let x1 = cx + size * 0.34;
+            let y1 = cy - size * 0.34;
+            draw_line_aa(surf, x0, y0, x1, y1, sw, rgb);
+            draw_arc(surf, cx - size * 0.04, cy - size * 0.04, size * 0.42, sw, -45.0, 135.0, rgb);
+            draw_arc(surf, cx + size * 0.06, cy + size * 0.06, size * 0.42, sw, 135.0, 315.0, rgb);
+        }
+        GlyphKind::Bolt => {
+            let swb = (sw * 1.15).max(1.3);
+            let p0 = (cx + size * 0.08, cy - size * 0.42);
+            let p1 = (cx - size * 0.24, cy + size * 0.04);
+            let p2 = (cx + size * 0.04, cy + size * 0.04);
+            let p3 = (cx - size * 0.08, cy + size * 0.44);
+            let p4 = (cx + size * 0.24, cy - size * 0.04);
+            let p5 = (cx - size * 0.02, cy - size * 0.04);
+            draw_line_aa(surf, p0.0, p0.1, p1.0, p1.1, swb, rgb);
+            draw_line_aa(surf, p1.0, p1.1, p2.0, p2.1, swb, rgb);
+            draw_line_aa(surf, p2.0, p2.1, p3.0, p3.1, swb, rgb);
+            draw_line_aa(surf, p3.0, p3.1, p4.0, p4.1, swb, rgb);
+            draw_line_aa(surf, p4.0, p4.1, p5.0, p5.1, swb, rgb);
+            draw_line_aa(surf, p5.0, p5.1, p0.0, p0.1, swb, rgb);
+        }
+        GlyphKind::Flame => {
+            // Double speed / max-performance chevrons + boost diamond
+            let swf = (sw * 1.2).max(1.4);
+            draw_line_aa(surf, cx - size * 0.28, cy - size * 0.08, cx, cy - size * 0.36, swf, rgb);
+            draw_line_aa(surf, cx, cy - size * 0.36, cx + size * 0.28, cy - size * 0.08, swf, rgb);
+            draw_line_aa(surf, cx - size * 0.28, cy + size * 0.16, cx, cy - size * 0.12, swf, rgb);
+            draw_line_aa(surf, cx, cy - size * 0.12, cx + size * 0.28, cy + size * 0.16, swf, rgb);
+            draw_line_aa(surf, cx - size * 0.24, cy + size * 0.38, cx, cy + size * 0.14, swf, rgb);
+            draw_line_aa(surf, cx, cy + size * 0.14, cx + size * 0.24, cy + size * 0.38, swf, rgb);
+        }
         GlyphKind::Info => {
             let ir = size * 0.44;
             let swi = (size * 0.065).max(1.1);
@@ -410,6 +456,7 @@ pub fn draw_glyph(
 }
 
 /// Draw a Control Panel radio button matching Qt Fusion (`nfua_common.qt.marks`).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_radio(
     surf: &mut ShmSurface,
     cx: f32,
@@ -435,48 +482,5 @@ pub fn draw_radio(
         draw_circle_filled(surf, cx, cy, 3.3 * scale, accent);
     } else {
         draw_circle_ring(surf, cx, cy, outer_r, sw, border);
-    }
-}
-
-/// Draw a Control Panel checkbox matching Qt Fusion (`nfua_common.qt.marks`).
-pub fn draw_checkbox(
-    surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    size: i32,
-    scale: f32,
-    checked: bool,
-    enabled: bool,
-    accent: Rgb,
-    border: Rgb,
-    bg: Rgb,
-) {
-    let t = scale.round().max(1.0) as i32;
-    if checked && enabled {
-        surf.fill_rect(x, y, size, size, accent);
-        let sw = (1.7 * scale).max(1.5);
-        let x0 = x as f32 + size as f32 * 0.22;
-        let y0 = y as f32 + size as f32 * 0.52;
-        let xm = x as f32 + size as f32 * 0.42;
-        let ym = y as f32 + size as f32 * 0.74;
-        let x1 = x as f32 + size as f32 * 0.80;
-        let y1 = y as f32 + size as f32 * 0.26;
-        let tick_ink = nfua_common_rs::theme::contrast_ink(accent);
-        draw_line_aa(surf, x0, y0, xm, ym, sw, tick_ink);
-        draw_line_aa(surf, xm, ym, x1, y1, sw, tick_ink);
-    } else {
-        surf.fill_rect(x, y, size, size, bg);
-        surf.stroke_rect(x, y, size, size, t, border);
-    }
-}
-
-/// Draw a solid downward triangle for ComboBox dropdown arrows.
-pub fn draw_combo_arrow(surf: &mut ShmSurface, cx: i32, cy: i32, scale: f32, rgb: Rgb) {
-    let half_w = (3.5 * scale).round() as i32;
-    let h = (4.0 * scale).round().max(3.0) as i32;
-    let top_y = cy - h / 2;
-    for row in 0..h {
-        let span = ((h - 1 - row) * half_w) / (h - 1).max(1);
-        surf.fill_rect(cx - span, top_y + row, span * 2 + 1, 1, rgb);
     }
 }

@@ -76,7 +76,49 @@ pub fn real_home_dir() -> Option<PathBuf> {
 }
 
 fn canonical_or_raw(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    resolve_no_follow_missing(p)
+}
+
+fn resolve_no_follow_missing(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for s in suffix.into_iter().rev() {
+                base.push(s);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
+fn is_forbidden_fake_bin(fb: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(fb) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return true;
+    }
+    let canon = resolve_no_follow_missing(fb);
+    if canon == Path::new("/") {
+        return true;
+    }
+    const SYSTEM_BINS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/snap"];
+    SYSTEM_BINS.iter().any(|&sys| canon.starts_with(Path::new(sys)))
+}
+
+fn is_outside_real_home(p: &Path, real_home: &Path) -> bool {
+    let resolved = resolve_no_follow_missing(p);
+    resolved != Path::new("/") && !resolved.starts_with(real_home) && !real_home.starts_with(&resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -512,18 +554,21 @@ pub struct Runner {
 impl Runner {
     pub fn new(paths: &Paths, readonly: bool, auto_cfg: AutomationConfig) -> Result<Self, String> {
         let real_h = real_home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let sandboxed = canonical_or_raw(&paths.home) != canonical_or_raw(&real_h);
+        let real_canon = resolve_no_follow_missing(&real_h);
+        let sandboxed = is_outside_real_home(&paths.home, &real_canon);
         let has_sandbox_env = env::var("NFUA_STARTUP_SANDBOX")
             .map(|v| !v.is_empty())
             .unwrap_or(false);
+        let valid_fake_bin = paths.fake_bin.as_deref().is_some_and(|fb| !is_forbidden_fake_bin(fb));
+        let paths_isolated = Engine::sandbox_paths_isolated(paths);
         let mut probe_only = false;
 
-        if (sandboxed || has_sandbox_env) && !(paths.fake_bin.is_some() && has_sandbox_env) {
+        if (sandboxed || has_sandbox_env) && !(valid_fake_bin && has_sandbox_env && paths_isolated) {
             if readonly && sandboxed && paths.fake_bin.is_none() && !has_sandbox_env {
                 probe_only = true;
             } else {
                 return Err(
-                    "sandbox needs both NFUA_STARTUP_FAKE_BIN and NFUA_STARTUP_SANDBOX (tests only)"
+                    "sandbox needs valid NFUA_STARTUP_FAKE_BIN, NFUA_STARTUP_SANDBOX, and isolated paths outside real HOME (tests only)"
                         .into(),
                 );
             }
@@ -1003,11 +1048,40 @@ impl Engine {
         Ok(eng)
     }
 
+    fn sandbox_paths_isolated(p: &Paths) -> bool {
+        let Some(real_h) = real_home_dir() else {
+            return false;
+        };
+        let real_canon = resolve_no_follow_missing(&real_h);
+        if real_canon == Path::new("/") {
+            return false;
+        }
+        let user_sd = p.config.join("systemd").join("user");
+        let checked = [
+            p.home.as_path(),
+            p.config.as_path(),
+            p.data.as_path(),
+            p.cache.as_path(),
+            p.autostart.as_path(),
+            p.app_config.as_path(),
+            p.config_file.as_path(),
+            p.app_data.as_path(),
+            p.stash.as_path(),
+            p.backups.as_path(),
+            p.originals.as_path(),
+            p.costs_file.as_path(),
+            user_sd.as_path(),
+        ];
+        checked.iter().all(|path| is_outside_real_home(path, &real_canon))
+    }
+
     fn in_test_sandbox_parts(p: &Paths) -> bool {
         let has_sb = env::var("NFUA_STARTUP_SANDBOX")
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-        p.fake_bin.is_some() && has_sb
+        has_sb
+            && p.fake_bin.as_deref().is_some_and(|fb| !is_forbidden_fake_bin(fb))
+            && Self::sandbox_paths_isolated(p)
     }
 
     fn agent_readonly_guard_parts(p: &Paths, auto_cfg: &AutomationConfig) -> Option<String> {
@@ -1187,6 +1261,13 @@ impl Engine {
                     }
                     it.file = Some(final_file);
                 }
+                if it.user && !self.user_item_file_allowed(&it) {
+                    self.catalog.errors.push(format!(
+                        "{}: file path escapes allowed autostart/user-systemd scope",
+                        it.id
+                    ));
+                    continue;
+                }
                 if let Some(base) = it
                     .file
                     .as_deref()
@@ -1195,6 +1276,12 @@ impl Engine {
                 {
                     known.insert(base.to_string());
                 }
+            } else if it.user && !self.user_item_file_allowed(&it) {
+                self.catalog.errors.push(format!(
+                    "{}: file path missing or outside allowed scope",
+                    it.id
+                ));
+                continue;
             }
 
             if it.kind == ItemKind::UserUnit {
@@ -1230,7 +1317,7 @@ impl Engine {
                 }
                 let path = self.p.autostart.join(&n);
                 let text = fs::read_to_string(&path).unwrap_or_default();
-                let sys_file = self.p.system_autostart(&[n.clone()]);
+                let sys_file = self.p.system_autostart(std::slice::from_ref(&n));
                 let has_exec_line = inifile::get(&text, DE, "Exec")
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
@@ -1306,7 +1393,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let Some(sys_file) = self.p.system_autostart(&[n.clone()]) else {
+                let Some(sys_file) = self.p.system_autostart(std::slice::from_ref(&n)) else {
                     continue;
                 };
                 let text = fs::read_to_string(&sys_file).unwrap_or_default();
@@ -2021,12 +2108,60 @@ impl Engine {
         Ok(())
     }
 
+    fn user_item_file_allowed(&self, it: &CatalogItem) -> bool {
+        if !it.user {
+            return true;
+        }
+        let Some(ref f) = it.file else {
+            return matches!(it.kind, ItemKind::UserUnit | ItemKind::SystemUnit);
+        };
+        let p = Path::new(f);
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+        match it.kind {
+            ItemKind::Xdg | ItemKind::XdgGen | ItemKind::KeptOff => {
+                let Some(parent) = p.parent() else {
+                    return false;
+                };
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                fname.ends_with(".desktop")
+                    && resolve_no_follow_missing(parent) == resolve_no_follow_missing(&self.p.autostart)
+            }
+            ItemKind::DropIn => {
+                let Some(parent) = p.parent() else {
+                    return false;
+                };
+                let Some(grand) = parent.parent() else {
+                    return false;
+                };
+                let Some(dname) = parent.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                let user_sd = self.p.config.join("systemd").join("user");
+                !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+                    && dname.ends_with(".d")
+                    && fname.ends_with(".conf")
+                    && resolve_no_follow_missing(grand) == resolve_no_follow_missing(&user_sd)
+            }
+            ItemKind::UserUnit | ItemKind::SystemUnit => false,
+        }
+    }
+
     pub fn set_disk(&mut self, it: &CatalogItem, on: bool) -> Result<bool, String> {
         if let Some(why) = self.agent_readonly_guard() {
             return Err(why);
         }
         if self.readonly {
             return Err("read-only engine".into());
+        }
+        if !self.user_item_file_allowed(it) {
+            return Err("refused: user catalog item path escapes allowed directory".into());
         }
         if self.enabled_on_disk(it) == on {
             return Ok(false);
@@ -2602,5 +2737,50 @@ mod run_timeout_tests {
         let (rc, _, _) = wait_with_timeout(sh("sleep 3 & exit 0"), Duration::from_secs(10));
         assert_eq!(rc, 0);
         assert!(t0.elapsed() < Duration::from_millis(2500), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn sandbox_rejects_paths_resolving_inside_real_home_or_system_bin() {
+        let real_h = real_home_dir().unwrap();
+        let tmp = std::env::temp_dir().join(format!("nfua-startup-sbx-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_bin = tmp.join("fake_bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let iso_home = tmp.join("iso-home");
+        fs::create_dir_all(&iso_home).unwrap();
+
+        let mut p = Paths::from_env();
+        p.home = iso_home.clone();
+        p.config = iso_home.join(".config");
+        p.data = iso_home.join(".local/share");
+        p.cache = iso_home.join(".cache");
+        p.autostart = p.config.join("autostart");
+        p.app_config = p.config.join("nfua/startup");
+        p.config_file = p.app_config.join("config.json");
+        p.app_data = p.data.join("nfua/startup");
+        p.stash = p.app_data.join("stash");
+        p.backups = p.app_data.join("backups");
+        p.originals = p.app_data.join("originals");
+        p.costs_file = p.cache.join("nfua/startup/costs.json");
+        p.fake_bin = Some(fake_bin.clone());
+
+        assert!(Engine::sandbox_paths_isolated(&p));
+        assert!(!is_forbidden_fake_bin(&fake_bin));
+        assert!(is_forbidden_fake_bin(Path::new("/usr/bin")));
+
+        // Pointing autostart back into real_home (even via symlink!) must fail isolation check.
+        let sym_auto = p.config.join("autostart_link");
+        fs::create_dir_all(&p.config).unwrap();
+        std::os::unix::fs::symlink(real_h.join(".config/autostart"), &sym_auto).unwrap();
+        let mut p_sym = p.clone();
+        p_sym.autostart = sym_auto;
+        assert!(!Engine::sandbox_paths_isolated(&p_sym));
+
+        let mut p_real = p.clone();
+        p_real.home = real_h;
+        assert!(!Engine::sandbox_paths_isolated(&p_real));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

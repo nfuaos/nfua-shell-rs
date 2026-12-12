@@ -8,7 +8,7 @@
 //! - Never launches `nvidia-smi` or `nvidia-settings` unless the NVIDIA kernel driver
 //!   is actually active (`/proc/driver/nvidia/gpus` or DRM driver == `nvidia`).
 //! - All mutating actions (mode change, VRR toggle, NVIDIA driver switches) are strictly
-//!   gated by `backends::is_sandboxed()` (`CLAUDE*`, `NFUA_SETTINGS_DRY_RUN=1`, or `/tmp`
+//!   gated by `backends::is_sandboxed()` (agent session, `NFUA_SETTINGS_DRY_RUN=1`, or `/tmp`
 //!   config sandbox) so automated tests never touch the live display.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use nfua_common_rs::config;
+use nfua_common_rs::display_hz::sane_hz;
 use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::backends;
@@ -100,7 +100,7 @@ impl DisplayOutput {
     pub fn offered_resolutions(&self, exact_rates: bool) -> Vec<(u32, u32)> {
         let mut set: HashSet<(u32, u32)> = HashSet::new();
         for m in &self.modes {
-            if exact_rates || clean_rate(m.rate).is_some() {
+            if (exact_rates && sane_hz(m.rate)) || clean_rate(m.rate).is_some() {
                 set.insert((m.w, m.h));
             }
         }
@@ -118,7 +118,7 @@ impl DisplayOutput {
         let mut raw: Vec<f64> = self
             .modes
             .iter()
-            .filter(|m| m.w == w && m.h == h)
+            .filter(|m| m.w == w && m.h == h && sane_hz(m.rate))
             .map(|m| m.rate)
             .collect();
         raw.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
@@ -145,7 +145,7 @@ impl DisplayOutput {
         let cur = self.current.as_ref()?;
         self.modes
             .iter()
-            .filter(|m| m.w == cur.w && m.h == cur.h)
+            .filter(|m| m.w == cur.w && m.h == cur.h && sane_hz(m.rate))
             .map(|m| m.rate)
             .fold(None, |acc: Option<f64>, r| {
                 Some(acc.map_or(r, |prev| prev.max(r)))
@@ -173,6 +173,7 @@ pub struct LinkHealth {
     pub summary: String,
     pub dsc_active: bool,
     pub verified: bool,
+    pub edid_verified: bool,
     pub permission_denied: bool,
     pub verify_detail: String,
     pub color_space: String,
@@ -193,6 +194,7 @@ impl Default for LinkHealth {
             summary: String::new(),
             dsc_active: false,
             verified: false,
+            edid_verified: false,
             permission_denied: false,
             verify_detail: String::new(),
             color_space: String::new(),
@@ -353,9 +355,14 @@ pub(crate) fn run_cmd_c(prog: &str, args: &[&str]) -> Option<(i32, String, Strin
     Some((rc, stdout, stderr))
 }
 
+/// Whole-number rate of a mode within 0.05 Hz, or 0.01 % of the rate on fast panels (the nvidia
+/// backend reports 1000.08 Hz for a clean 1000). Corrupt rates give `None`.
 pub fn clean_rate(rate: f64) -> Option<u32> {
+    if !sane_hz(rate) {
+        return None;
+    }
     let r = rate.round();
-    if r > 0.0 && (rate - r).abs() <= 0.05 {
+    if r > 0.0 && (rate - r).abs() <= 0.05_f64.max(rate * 1e-4) {
         Some(r as u32)
     } else {
         None
@@ -420,11 +427,11 @@ pub fn decode_hex(hex: &str) -> Vec<u8> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.chunks_exact(2) {
+    for pair in clean.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16);
         let lo = (pair[1] as char).to_digit(16);
         if let (Some(h), Some(l)) = (hi, lo) {
@@ -854,7 +861,8 @@ fn query_nv_settings_batch(primary_output: Option<&str>) -> HashMap<String, Stri
 }
 
 fn query_nvidia_smi() -> Vec<NvSmiGpu> {
-    if !nvidia_driver_present() {
+    // A sleeping (RTD3) hybrid-laptop card is never woken up just to be shown.
+    if !nvidia_driver_present() || crate::gpu_tuning::all_nvidia_suspended() {
         return Vec::new();
     }
     let Some((0, stdout, _)) = run_cmd_c(
@@ -1051,10 +1059,7 @@ fn refresh_hz_of(outputs: &[DisplayOutput]) -> Option<i64> {
 }
 
 fn read_scale_summary(gdk_scaling: Option<&str>) -> String {
-    let shell_scale = config::read(&paths::shell_file("scale.json"))
-        .get("scale")
-        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
-        .filter(|&f| f > 0.2 && f <= 4.0);
+    let shell_scale = nfua_common_rs::monitor_scale::read_shell_scale();
 
     let qt_env = env::var("QT_SCREEN_SCALE_FACTORS")
         .ok()
@@ -1438,6 +1443,7 @@ impl ScdcProbe {
 /// 1. `<conn>/scdc` sysfs fixture (if present)
 /// 2. `<conn>/ddc/i2c-dev/i2c-*`
 /// 3. GPU-PCI `<conn>/device/device/i2c-*` matched by EDID 0x50 bytes (NVIDIA DRM)
+///
 /// Never globs arbitrary `/dev/i2c-*` buses!
 fn probe_connector_scdc(dc: &DrmConnector) -> ScdcProbe {
     if let Ok(raw) = fs::read(dc.path.join("scdc")) {
@@ -1528,9 +1534,7 @@ fn probe_connector_scdc(dc: &DrmConnector) -> ScdcProbe {
                                 return ScdcProbe::read(scdc, format!("/dev/{bus} (EDID matched)"));
                             }
                             return ScdcProbe {
-                                detail: format!(
-                                    "EDID verified on /dev/{bus}; live HDMI SCDC register probe unavailable on this GPU I2C bridge (using EDID capability + pixel clock)"
-                                ),
+                                detail: "Display link verified from monitor EDID (live HDMI cable register telemetry isn't exposed by this GPU driver).".into(),
                                 edid_bus: Some(format!("/dev/{bus}")),
                                 ..Default::default()
                             };
@@ -1551,7 +1555,7 @@ fn probe_connector_scdc(dc: &DrmConnector) -> ScdcProbe {
         };
     }
     ScdcProbe {
-        detail: "SCDC register 0x54 unavailable on this connector".into(),
+        detail: "Live HDMI cable register telemetry isn't exposed on this connector.".into(),
         ..Default::default()
     }
 }
@@ -1851,6 +1855,7 @@ fn inspect_link(
     let mut dsc_likely = false;
     let mut unverified_link = false;
     let mut verified = false;
+    let mut edid_verified = false;
     let mut permission_denied = false;
     let mut verify_detail = String::new();
     let mut hw_link_desc = String::new();
@@ -1861,6 +1866,9 @@ fn inspect_link(
             let probe = probe_scdc(dc);
             permission_denied = probe.permission_denied;
             verify_detail = probe.detail;
+            if probe.edid_bus.is_some() {
+                edid_verified = true;
+            }
             if let (Some(bus), Some(c), Some(g)) = (&probe.edid_bus, cur, raw_gbps) {
                 let bits = if bpc_auto && bpc < 10 { format!("{bpc}–10") } else { bpc.to_string() };
                 let facts = DriverLink {
@@ -1870,7 +1878,9 @@ fn inspect_link(
                 };
                 if let Some(desc) = verify_by_driver(bus, nv, &caps, &facts) {
                     verified = true;
-                    verify_detail = format!("{desc}. The GPU's I2C bridge does not pass HDMI SCDC reads on.");
+                    verify_detail = format!(
+                        "{desc}. Live HDMI cable register telemetry isn't exposed by this GPU driver."
+                    );
                     hw_link_desc = desc;
                 }
             }
@@ -1995,6 +2005,7 @@ fn inspect_link(
         summary,
         dsc_active,
         verified,
+        edid_verified,
         permission_denied,
         verify_detail,
         color_space,
@@ -2142,11 +2153,14 @@ pub fn read_proton_cap_at(path: &Path) -> (Option<i64>, Option<i64>, bool) {
     (dxvk, vkd3d, true)
 }
 
+/// Highest frame cap the pickers accept: the corrupt-input ceiling, not a product limit.
+pub const MAX_FPS_CAP: i64 = nfua_common_rs::display_hz::MAX_SANE_HZ as i64;
+
 /// Atomically write `DXVK_FRAME_RATE` and `VKD3D_FRAME_RATE` to `path`, preserving all other lines.
-/// Valid values: `0` (no cap) or `30..=1000`.
+/// Valid values: `0` (no cap) or `30..=MAX_FPS_CAP`.
 pub fn write_proton_cap_at(path: &Path, fps: i64) -> Result<(), String> {
-    if !(fps == 0 || (30..=1000).contains(&fps)) {
-        return Err("A frame cap must be 0 (no cap) or between 30 and 1000 fps.".into());
+    if !(fps == 0 || (30..=MAX_FPS_CAP).contains(&fps)) {
+        return Err("A frame cap must be 0 (no cap) or between 30 and 100000 fps.".into());
     }
     let existing = fs::read_to_string(path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
@@ -2170,7 +2184,7 @@ pub fn write_proton_cap_at(path: &Path, fps: i64) -> Result<(), String> {
 }
 
 /// Write Proton frame cap to `~/.config/environment.d/proton-fps-limit.conf`.
-/// Refuses writes to the real home config during automation (`CLAUDE*`) unless sandboxed in `/tmp`.
+/// Refuses writes to the real home config during automation (agent session) unless sandboxed in `/tmp`.
 pub fn write_proton_cap(fps: i64) -> Result<(), String> {
     let p = proton_cap_path();
     let in_tmp = p.starts_with("/tmp");
@@ -2786,6 +2800,7 @@ fn ensure_entry_vrr_token(entry: &str, token: &str) -> String {
 
 /// Build updated NVIDIA `CurrentMetaMode` string for `(output, w, h, rate)` while preserving
 /// multi-monitor peers, rotation, position, extra options, and `AllowGSYNCCompatible=Off` when VRR is off.
+#[allow(dead_code)]
 pub fn build_nvidia_metamode(
     live_meta: &str,
     output: &str,
@@ -2866,6 +2881,90 @@ pub fn metamode_again(live_meta: &str, keep_vrr_off: bool) -> String {
     entries.iter().map(|e| ensure_entry_vrr_token(e, VRR_OFF_TOKEN)).collect::<Vec<_>>().join(", ")
 }
 
+/// `WxH` at the start of `s` (`3840x2160`, `3840x2160_144`, `3840x2160+0+0`).
+fn lead_size(s: &str) -> Option<(u32, u32)> {
+    let (w, rest) = s.trim().split_once('x')?;
+    let h: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Value of option `key` (case-insensitive) inside the entry's `{…}`.
+fn entry_opt<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+    let (a, b) = (entry.find('{')?, entry.rfind('}')?);
+    entry.get(a + 1..b)?.split(',').find_map(|t| {
+        let (k, v) = t.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case(key).then_some(v.trim())
+    })
+}
+
+/// The `@WxH` panning domain of an entry.
+fn entry_panning(entry: &str) -> Option<(u32, u32)> {
+    entry.split('{').next()?.split_whitespace().find_map(|t| lead_size(t.strip_prefix('@')?))
+}
+
+/// What the entry shows 1:1, the way the picture stands (portrait swaps it): its `ViewPortOut`
+/// size, else its mode. `None` when neither is stated as a size (`nvidia-auto-select`).
+fn entry_native(entry: &str) -> Option<(u32, u32)> {
+    let mode = entry.split_once(':').and_then(|(_, r)| r.split_whitespace().next()).and_then(lead_size);
+    let (w, h) = entry_opt(entry, "ViewPortOut").and_then(lead_size).or(mode)?;
+    let portrait = parse_entry_opts(entry).0.is_some_and(|r| matches!(r.as_str(), "left" | "right" | "90" | "270"));
+    Some(if portrait { (h, w) } else { (w, h) })
+}
+
+/// The entry shows its framebuffer part scaled or panned: its `ViewPortIn` or panning domain is not
+/// its native size. An entry whose native size cannot be told counts as scaled: nothing proves it
+/// is not.
+pub fn meta_entry_scaled(entry: &str) -> bool {
+    let Some(native) = entry_native(entry) else { return true };
+    let differs = |v: Option<(u32, u32)>| v.is_some_and(|v| v != native);
+    differs(entry_opt(entry, "ViewPortIn").and_then(lead_size)) || differs(entry_panning(entry))
+}
+
+/// Index of the entry of `output`: by name, else by its place `at` (the driver calls them `DPY-n`).
+fn meta_entry_of(entries: &[String], output: &str, at: (i32, i32)) -> Option<usize> {
+    entries
+        .iter()
+        .position(|e| entry_dpy_name(e).is_some_and(|n| n.eq_ignore_ascii_case(output)))
+        .or_else(|| entries.iter().position(|e| parse_entry_pos(e) == at))
+}
+
+/// Whether the entry of `output` in `meta` is scaled; `None` when there is no such entry.
+pub fn metamode_scaled_at(meta: &str, output: &str, at: (i32, i32)) -> Option<bool> {
+    let body = meta.split_once("::").map_or(meta, |(_, rhs)| rhs).trim();
+    let entries = split_meta_entries(body);
+    meta_entry_of(&entries, output, at).map(|i| meta_entry_scaled(&entries[i]))
+}
+
+/// `meta` with the entry of `output` (found by name, else at `at`) shown 1:1: its `ViewPortIn` and
+/// panning domain become its native size. Every other entry, and every other option, stays as it is.
+pub fn metamode_unscaled(meta: &str, output: &str, at: (i32, i32)) -> String {
+    let body = meta.split_once("::").map_or(meta, |(_, rhs)| rhs).trim();
+    let mut entries = split_meta_entries(body);
+    let Some(i) = meta_entry_of(&entries, output, at) else { return body.to_string() };
+    let e = &entries[i];
+    let (Some(native), true) = (entry_native(e), meta_entry_scaled(e)) else { return body.to_string() };
+    let size = format!("{}x{}", native.0, native.1);
+    let (head, opts) = e.split_once('{').map_or((e.as_str(), None), |(h, o)| (h, Some(o)));
+    let head: Vec<String> =
+        head.split_whitespace().map(|t| if t.starts_with('@') { format!("@{size}") } else { t.to_string() }).collect();
+    let mut out = head.join(" ");
+    if let Some(o) = opts {
+        let inner = o.rsplit_once('}').map_or(o, |(i, _)| i);
+        let toks: Vec<String> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| match t.split_once('=') {
+                Some((k, _)) if k.trim().eq_ignore_ascii_case("ViewPortIn") => format!("ViewPortIn={size}"),
+                _ => t.to_string(),
+            })
+            .collect();
+        out.push_str(&format!(" {{{}}}", toks.join(", ")));
+    }
+    entries[i] = out;
+    entries.join(", ")
+}
+
 /// Metamode for several monitors. `ViewPortIn` larger than the mode is what `xrandr --scale` does.
 /// Extra options of the live entries are kept; the driver calls them `DPY-n`, so they are found by the
 /// place of their monitor.
@@ -2903,6 +3002,7 @@ fn automation_gate_error(action: &str) -> Option<String> {
 }
 
 /// Apply display resolution and refresh rate safely (strictly gated in automation/sandbox).
+#[allow(dead_code)]
 pub fn apply_display_mode(
     info: &AdvancedDisplayInfo,
     output: &str,
@@ -3158,14 +3258,14 @@ mod tests {
     use super::*;
 
     const SAMPLE_EDID_HEX: &str = "\
-        00ffffffffffff0005e383b4b5690f00\
+        00ffffffffffff0005e383b445230100\
         04230103804627782ec9f5ad5146a124\
         0c5054bfef00d1c081803168317c4568\
         457c0101010150d000a0f0703e803058\
-        8a00ba892100001a000000ff00313332\
-        32313331323331323333000000fc0055\
+        8a00ba892100001a000000ff00303030\
+        30303030303030303031000000fc0055\
         33324734550a202020202020000000fd\
-        0830a01e6996000a2020202020200188\
+        0830a01e6996000a2020202020200166\
         02034af1e278024f9004031f1301125d\
         5e5f60613f757623090707830100006d\
         030c00200038442000600102036dd85d\
@@ -3180,14 +3280,14 @@ Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767
 DP-0 disconnected (normal left inverted right x axis y axis)
 HDMI-0 connected primary 3840x2160+0+0 (0x1bf) normal (normal left inverted right x axis y axis) 700mm x 390mm
 \tEDID: 
-\t\t00ffffffffffff0005e383b4b5690f00
+\t\t00ffffffffffff0005e383b445230100
 \t\t04230103804627782ec9f5ad5146a124
 \t\t0c5054bfef00d1c081803168317c4568
 \t\t457c0101010150d000a0f0703e803058
-\t\t8a00ba892100001a000000ff00313332
-\t\t32313331323331323333000000fc0055
+\t\t8a00ba892100001a000000ff00303030
+\t\t30303030303030303031000000fc0055
 \t\t33324734550a202020202020000000fd
-\t\t0830a01e6996000a2020202020200188
+\t\t0830a01e6996000a2020202020200166
 \t\t02034af1e278024f9004031f1301125d
 \t\t5e5f60613f757623090707830100006d
 \t\t030c00200038442000600102036dd85d
@@ -3240,6 +3340,51 @@ HDMI-0 connected primary 3840x2160+0+0 (0x1bf) normal (normal left inverted righ
         assert_eq!(o.top_rate_at_current(), Some(160.0));
         assert_eq!(o.offered_resolutions(false), vec![(3840, 2160), (2560, 1440)]);
         assert_eq!(o.offered_rates(3840, 2160, false), vec![160.0, 144.0]);
+    }
+
+    #[test]
+    fn clean_rate_scales_its_tolerance_and_rejects_corrupt_rates() {
+        assert_eq!(clean_rate(59.94), None);
+        assert_eq!(clean_rate(143.99), Some(144));
+        assert_eq!(clean_rate(1000.08), Some(1000));
+        assert_eq!(clean_rate(1023.98), Some(1024));
+        assert_eq!(clean_rate(4000.3), Some(4000));
+        assert_eq!(clean_rate(1e6), None);
+        assert_eq!(clean_rate(0.0), None);
+        assert_eq!(clean_rate(f64::INFINITY), None);
+        assert_eq!(clean_rate(f64::NAN), None);
+    }
+
+    #[test]
+    fn offered_rates_hide_zero_hz_and_keep_fast_modes() {
+        let mut o = parse_xrandr(SAMPLE_XRANDR).remove(0);
+        let mode = |w: u32, h: u32, rate: f64| DisplayModeEntry { w, h, rate, pixel_clock_mhz: 0.0, current: false, preferred: false };
+        o.modes.push(mode(3840, 2160, 0.0));
+        o.modes.push(mode(3840, 2160, f64::NAN));
+        o.modes.push(mode(3840, 2160, 1000.08));
+        o.modes.push(mode(7680, 4320, 0.0));
+        assert_eq!(o.offered_rates(3840, 2160, false), vec![1000.0, 160.0, 144.0]);
+        assert_eq!(o.offered_rates(3840, 2160, true), vec![1000.08, 160.0, 144.0]);
+        assert_eq!(o.top_rate_at_current(), Some(1000.08));
+        assert!(o.offered_resolutions(true).iter().all(|r| *r != (7680, 4320)), "a 0 Hz mode offers no resolution");
+    }
+
+    #[test]
+    fn edid_range_offsets_reach_510_hz() {
+        let mut e = vec![0u8; 128];
+        e[..8].copy_from_slice(b"\x00\xff\xff\xff\xff\xff\xff\x00");
+        e[57] = 0xFD;
+        e[58] = 0x02;
+        e[59] = 48;
+        e[60] = 255;
+        assert_eq!(parse_edid(&e).vrr_range, Some((48, 510)));
+        e[58] = 0x03;
+        e[59] = 1;
+        assert_eq!(parse_edid(&e).vrr_range, Some((256, 510)));
+        e[58] = 0x01;
+        e[59] = 48;
+        e[60] = 144;
+        assert_eq!(parse_edid(&e).vrr_range, None);
     }
 
     #[test]
@@ -3373,7 +3518,10 @@ HDMI-0 connected primary 3840x2160+0+0 (0x1bf) normal (normal left inverted righ
 
         assert_eq!(read_proton_cap_at(&f), (Some(141), None, true));
         assert!(write_proton_cap_at(&f, 15).is_err());
-        assert!(write_proton_cap_at(&f, 1200).is_err());
+        write_proton_cap_at(&f, 4097).unwrap();
+        assert_eq!(read_proton_cap_at(&f), (Some(4097), Some(4097), true));
+        write_proton_cap_at(&f, MAX_FPS_CAP).unwrap();
+        assert!(write_proton_cap_at(&f, 100_001).is_err());
         write_proton_cap_at(&f, 157).unwrap();
         let content = fs::read_to_string(&f).unwrap();
         assert!(content.contains("# keep comment"));

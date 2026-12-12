@@ -443,13 +443,11 @@ fn test_concurrent_8_process_migration() {
 fn create_test_window(
     conn: &RustConnection,
     screen_num: usize,
-    x: i16,
-    y: i16,
-    w: u16,
-    h: u16,
+    rect: (i16, i16, u16, u16),
     instance: &str,
     pid: u32,
 ) -> Window {
+    let (x, y, w, h) = rect;
     let screen = &conn.setup().roots[screen_num];
     let win = conn.generate_id().unwrap();
     conn.create_window(
@@ -494,17 +492,27 @@ fn test_live_x11_map_restore_move_resize_save_reopen_on_xvfb_475() {
     let (conn, screen_num) = RustConnection::connect(Some(&disp)).unwrap();
     let my_pid = std::process::id();
 
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     // 1. Track window by --pid: verify initial save, move save, resize save, skip when maximized, destroy exit.
-    let win = create_test_window(&conn, screen_num, 200, 150, 800, 600, "e2eapp", my_pid);
-    let mut tracker = Command::new(BIN)
-        .args(["track", "e2e", "--pid", &my_pid.to_string()])
-        .env_clear()
-        .envs(&env_map)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let win = create_test_window(&conn, screen_num, (200, 150, 800, 600), "e2eapp", my_pid);
+    let mut tracker = ChildGuard(
+        Command::new(BIN)
+            .args(["track", "e2e", "--pid", &my_pid.to_string()])
+            .env_clear()
+            .envs(&env_map)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
 
     // Wait for initial spot save
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -569,7 +577,7 @@ fn test_live_x11_map_restore_move_resize_save_reopen_on_xvfb_475() {
     let exit_deadline = Instant::now() + Duration::from_secs(3);
     let mut exited = false;
     while Instant::now() < exit_deadline {
-        if let Ok(Some(status)) = tracker.try_wait() {
+        if let Ok(Some(status)) = tracker.0.try_wait() {
             assert_eq!(status.code(), Some(0));
             exited = true;
             break;
@@ -601,7 +609,7 @@ fn test_live_x11_map_restore_move_resize_save_reopen_on_xvfb_475() {
     assert_eq!(fork_status.code(), Some(0));
 
     // Create new window at a completely different initial position (50, 60, 500, 300)
-    let win2 = create_test_window(&conn, screen_num, 50, 60, 500, 300, "e2erestore", my_pid);
+    let win2 = create_test_window(&conn, screen_num, (50, 60, 500, 300), "e2erestore", my_pid);
     let restore_deadline = Instant::now() + Duration::from_secs(3);
     let mut restored = (0i16, 0i16, 0u16, 0u16);
     while Instant::now() < restore_deadline {

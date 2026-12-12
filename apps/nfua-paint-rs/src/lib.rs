@@ -19,6 +19,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
@@ -32,14 +34,16 @@ use serde_json::json;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-    CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, PropMode, Window, WindowClass,
+    CreateWindowAux, EventMask, Gravity, KeyButMask, Mapping, NotifyMode, PropMode, Window,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::canvas::{
-    read_clipboard_image, write_clipboard_png, Canvas, FloatingPiece, IRect,
+    open_image_limited, read_clipboard_image, requires_save_as, write_clipboard_png, Canvas,
+    FloatingPiece, IRect,
 };
 use crate::theme::{
     config_path, register_pid, unregister_pid, PaintConfig, PaintPalette, ToolKind,
@@ -78,6 +82,57 @@ struct LaunchOpts {
     geometry_override: Option<(i32, i32)>,
 }
 
+/// Identity of an open dropdown: (menubar index, anchor x, anchor y).
+type MenuKey = (Option<usize>, i32, i32);
+
+fn menu_key(m: &OpenMenu) -> MenuKey {
+    (m.menu_index, m.anchor_x, m.anchor_y)
+}
+
+/// Mouse wheel buttons (4=up, 5=down, 6=left, 7=right) never start or end a drag/stroke.
+#[inline]
+fn is_wheel_button(detail: u8) -> bool {
+    matches!(detail, 4..=7)
+}
+
+/// Dropdown items run on mouse-up: when the release lands on the item the press armed, or on
+/// any item of a dropdown the same press opened (press on a title, drag, release).
+fn release_runs_menu_item(armed: Option<&str>, released_on: &str, opened_by_this_press: bool) -> bool {
+    armed == Some(released_on) || opened_by_this_press
+}
+
+/// In-window modal controls (buttons, toggles, swatches, unit radios, text fields).
+fn is_modal_control(act: &HitAction) -> bool {
+    matches!(
+        act,
+        HitAction::ColorPickerApply(_)
+            | HitAction::ModalClose
+            | HitAction::UnsavedSave
+            | HitAction::UnsavedDiscard
+            | HitAction::ResizeUnit(_)
+            | HitAction::ResizeField(_)
+            | HitAction::ResizeToggleAspect
+            | HitAction::ResizeToggleSmooth
+            | HitAction::ResizeApply
+            | HitAction::CanvasField(_)
+            | HitAction::CanvasAnchor(..)
+            | HitAction::CanvasToggleTransparent
+            | HitAction::CanvasApply
+            | HitAction::QualityDelta(_)
+            | HitAction::QualityApply
+    )
+}
+
+/// Text fields take focus on the mouse-down like any edit box; everything else is mouse-up.
+fn modal_control_acts_on_press(act: &HitAction) -> bool {
+    matches!(act, HitAction::ResizeField(_) | HitAction::CanvasField(_))
+}
+
+/// An armed modal control runs only when the left release lands on that same control.
+fn modal_release_fires(armed: Option<&HitAction>, released_on: Option<&HitAction>) -> bool {
+    armed.is_some() && armed == released_on
+}
+
 struct AppState {
     cfg_path: PathBuf,
     cfg: PaintConfig,
@@ -93,6 +148,13 @@ struct AppState {
     status_note: String,
     open_menu: Option<OpenMenu>,
     menu_hover_idx: Option<usize>,
+    /// Dropdown item armed by a press (it runs on the mouse-up over the same item).
+    menu_armed: Option<String>,
+    /// Button of the current press + which dropdown was open when it went down
+    /// (a dropdown that a press opened accepts press-drag-release on its items).
+    menu_press: Option<(u8, Option<MenuKey>)>,
+    /// In-window modal control armed by a left press (runs on the mouse-up over it).
+    modal_armed: Option<HitAction>,
     shape_drag: Option<ShapeDrag>,
     text_edit: Option<TextEditState>,
     crop: Option<CropState>,
@@ -146,7 +208,7 @@ impl AppState {
                 canvas = Canvas::from_rgba(w, h, rgba);
                 status_note = format!("Opened {w} × {h} px from clipboard.");
             } else {
-                status_note = "The clipboard holds no picture.".into();
+                status_note = i18n::tr("The clipboard holds no picture.").into();
             }
         }
         if let Some(ref sp) = opts.save_path {
@@ -173,6 +235,9 @@ impl AppState {
             status_note,
             open_menu: None,
             menu_hover_idx: None,
+            menu_armed: None,
+            menu_press: None,
+            modal_armed: None,
             shape_drag: None,
             text_edit: None,
             crop: None,
@@ -254,9 +319,12 @@ impl AppState {
         let Some(p) = run_file_dialog(false) else {
             return;
         };
-        let Ok(dyn_img) = image::open(&p) else {
-            self.status_note = format!("Could not load image {}.", p.display());
-            return;
+        let (dyn_img, _) = match open_image_limited(&p) {
+            Ok(res) => res,
+            Err(e) => {
+                self.status_note = e;
+                return;
+            }
         };
         let rgba_im = dyn_img.to_rgba8();
         let w = rgba_im.width().max(1);
@@ -287,17 +355,19 @@ impl AppState {
     }
 
     fn window_title(&self) -> String {
+        let untitled = i18n::tr("Untitled");
         let name = self
             .canvas
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("Untitled");
+            .unwrap_or(untitled);
+        let app_name = i18n::tr("Paint");
         if self.canvas.modified {
-            format!("*{name} - Paint")
+            format!("*{name} - {app_name}")
         } else {
-            format!("{name} - Paint")
+            format!("{name} - {app_name}")
         }
     }
 
@@ -416,7 +486,7 @@ impl AppState {
                 hist: Vec::new(),
                 fut: Vec::new(),
             });
-            self.status_note = "Cropping pasted image — drag handles, Enter applies, Esc cancels.".into();
+            self.status_note = i18n::tr("Cropping pasted image — drag handles, Enter applies, Esc cancels.").into();
             return;
         }
         let w = self.canvas.w as i32;
@@ -456,7 +526,7 @@ impl AppState {
                     c.rect = b;
                     c.hist.clear();
                     c.fut.clear();
-                    self.status_note = "Cropping pasted image — canvas stays untouched.".into();
+                    self.status_note = i18n::tr("Cropping pasted image — canvas stays untouched.").into();
                 }
             }
             CropTarget::Canvas => {
@@ -466,7 +536,7 @@ impl AppState {
                 c.rect = b;
                 c.hist.clear();
                 c.fut.clear();
-                self.status_note = "Cropping whole canvas.".into();
+                self.status_note = i18n::tr("Cropping whole canvas.").into();
             }
         }
     }
@@ -483,9 +553,13 @@ impl AppState {
                     self.active_tool = ToolKind::Select;
                     self.cfg.tool = ToolKind::Select;
                     self.status_note = if trimmed {
-                        format!("Cropped pasted image to {nw} × {nh} px (canvas unchanged). Enter places it.")
+                        format!(
+                            "{}: {nw} × {nh} {}",
+                            i18n::tr("Crop pasted image"),
+                            i18n::tr("px")
+                        )
                     } else {
-                        "Pasted image unchanged.".into()
+                        i18n::tr("Pasted image unchanged.").into()
                     };
                 } else {
                     let back = if self.prev_tool == ToolKind::Crop { ToolKind::Brush } else { self.prev_tool };
@@ -510,7 +584,7 @@ impl AppState {
         if was_pasted && self.select.floating.is_some() {
             self.active_tool = ToolKind::Select;
             self.cfg.tool = ToolKind::Select;
-            self.status_note = "Crop cancelled. Drag pasted image or Enter to place.".into();
+            self.status_note = i18n::tr("Crop cancelled. Drag pasted image or Enter to place.").into();
         } else {
             let back = if self.prev_tool == ToolKind::Crop { ToolKind::Brush } else { self.prev_tool };
             self.set_tool(back, text_eng);
@@ -529,20 +603,26 @@ impl AppState {
                 c.hist.push(c.rect);
                 c.fut.clear();
                 c.rect = tb;
-                self.status_note = "Auto-crop: rectangle fitted to content. Enter applies.".into();
+                self.status_note = i18n::tr("Auto-crop: rectangle fitted to content. Enter applies.").into();
             } else {
-                self.status_note = "Auto-crop: no uniform border found at this tolerance.".into();
+                self.status_note = i18n::tr("Auto-crop: no uniform border found at this tolerance.").into();
             }
             return;
         }
         if let Some(tb) = self.canvas.trim_bounds(tol) {
             if self.canvas.crop(tb) {
                 self.view.center(self.canvas.w, self.canvas.h, self.scale);
-                self.status_note = format!("Auto-crop: trimmed to {} × {} px.", tb.width(), tb.height());
+                self.status_note = format!(
+                    "{}: {} × {} {}",
+                    i18n::tr("Auto-crop"),
+                    tb.width(),
+                    tb.height(),
+                    i18n::tr("px")
+                );
                 self.title_dirty = true;
             }
         } else {
-            self.status_note = "Auto-crop: no uniform border found at this tolerance.".into();
+            self.status_note = i18n::tr("Auto-crop: no uniform border found at this tolerance.").into();
         }
     }
 
@@ -614,12 +694,12 @@ impl AppState {
                 let _ = write_clipboard_png(&png);
             }
         }
-        self.status_note = format!("Copied {what} ({w} × {h} px).");
+        self.status_note = format!("{} {} ({w} × {h} {})", i18n::tr("Copied"), i18n::tr(what), i18n::tr("px"));
     }
 
     fn paste_clipboard(&mut self, text_eng: &mut TextEngine) {
         let Some((w, h, rgba)) = read_clipboard_image() else {
-            self.status_note = "The clipboard holds no picture.".into();
+            self.status_note = i18n::tr("The clipboard holds no picture.").into();
             return;
         };
         if self.canvas.untouched && !self.canvas.modified {
@@ -632,7 +712,7 @@ impl AppState {
                 after,
             });
             self.view.fit_or_actual(w, h, self.scale, Some(1.0));
-            self.status_note = format!("Pasted a {w} × {h} px picture.");
+            self.status_note = format!("{}: {w} × {h} {}", i18n::tr("Paste"), i18n::tr("px"));
             self.title_dirty = true;
             return;
         }
@@ -653,7 +733,7 @@ impl AppState {
             is_pasted: true,
         });
         self.select.rect = Some(IRect::new(0, 0, w as i32, h as i32));
-        self.status_note = format!("Pasted {w} × {h} px. Drag to place, C crops pasted image, Enter stamps.");
+        self.status_note = format!("{}: {w} × {h} {}", i18n::tr("Paste"), i18n::tr("px"));
     }
 
     fn paste_as_new_layer(&mut self, text_eng: &mut TextEngine, win_w: i32, win_h: i32) {
@@ -661,12 +741,12 @@ impl AppState {
             self.select.rect = None;
             let idx = self.canvas.add_layer_from_rgba("Pasted Image".into(), fp.x, fp.y, fp.w, fp.h, &fp.rgba);
             self.ensure_layers_panel_open(win_w, win_h);
-            self.status_note = format!("Moved pasted image to new layer '{}' (#{}).", self.canvas.layers[idx].name, idx + 1);
+            self.status_note = format!("{}: {} (#{})", i18n::tr("Move to new layer"), self.canvas.layers[idx].name, idx + 1);
             self.title_dirty = true;
             return;
         }
         let Some((w, h, rgba)) = read_clipboard_image() else {
-            self.status_note = "The clipboard holds no picture.".into();
+            self.status_note = i18n::tr("The clipboard holds no picture.").into();
             return;
         };
         self.commit_pending(text_eng);
@@ -743,8 +823,9 @@ impl AppState {
             Ok(sz) => {
                 self.push_recent(path);
                 self.status_note = format!(
-                    "Saved {}, {} in {:.0} ms.",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                    "{}: {}, {} ({:.0} ms)",
+                    i18n::tr("Saved"),
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
                     crate::canvas::human_bytes(sz),
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
@@ -758,13 +839,134 @@ impl AppState {
         }
     }
 
+    /// Run a clicked in-window modal control (called on its mouse-up, or on the press for
+    /// text-field focus). Returns whether the frame needs a repaint.
+    fn activate_modal_hit(&mut self, act: HitAction, text: &mut TextEngine) -> bool {
+        let mut need = false;
+        match act {
+            HitAction::ColorPickerApply(c) => {
+                if let Some(ActiveModal::ColorPicker(m)) = self.modal.take() {
+                    if m.slot == 1 { self.cfg.color1 = c; } else { self.cfg.color2 = c; }
+                }
+                need = true;
+            }
+            HitAction::ModalClose => {
+                self.modal = None;
+                need = true;
+            }
+            HitAction::UnsavedSave => {
+                if let Some(ActiveModal::UnsavedConfirm { action }) = self.modal.take() {
+                    if self.save_current(text, false) {
+                        self.execute_pending_action(action, text);
+                    }
+                }
+                need = true;
+            }
+            HitAction::UnsavedDiscard => {
+                if let Some(ActiveModal::UnsavedConfirm { action }) = self.modal.take() {
+                    self.execute_pending_action(action, text);
+                }
+                need = true;
+            }
+            HitAction::ResizeUnit(pct) => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.set_unit(pct);
+                    need = true;
+                }
+            }
+            HitAction::ResizeField(fld) => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.active_field = fld;
+                    need = true;
+                }
+            }
+            HitAction::ResizeToggleAspect => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.keep_aspect = !m.keep_aspect;
+                    m.sync_aspect(true);
+                    need = true;
+                }
+            }
+            HitAction::ResizeToggleSmooth => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.smooth = !m.smooth;
+                    need = true;
+                }
+            }
+            HitAction::ResizeApply => {
+                if let Some(ActiveModal::Resize(m)) = self.modal.take() {
+                    let (nw, nh) = m.target_size();
+                    let (kh, kv) = m.skew_degrees();
+                    self.canvas.resize_image_ex(nw, nh, m.smooth, kh, kv, self.cfg.color2);
+                    self.view.center(self.canvas.w, self.canvas.h, self.scale);
+                    self.title_dirty = true;
+                    self.status_note = format!("{}: {} × {} {}", i18n::tr("Resize"), self.canvas.w, self.canvas.h, i18n::tr("px"));
+                    need = true;
+                }
+            }
+            HitAction::CanvasField(fld) => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.active_field = fld;
+                    need = true;
+                }
+            }
+            HitAction::CanvasAnchor(ax, ay) => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.anchor_x = ax;
+                    m.anchor_y = ay;
+                    need = true;
+                }
+            }
+            HitAction::CanvasToggleTransparent => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.transparent = !m.transparent;
+                    need = true;
+                }
+            }
+            HitAction::CanvasApply => {
+                if let Some(ActiveModal::CanvasSize(m)) = self.modal.take() {
+                    let (nw, nh) = m.target_size();
+                    self.canvas.resize_canvas_anchored(nw, nh, m.anchor_x, m.anchor_y, self.cfg.color2, m.transparent);
+                    self.view.center(self.canvas.w, self.canvas.h, self.scale);
+                    self.title_dirty = true;
+                    self.status_note = format!("{}: {} × {} {}", i18n::tr("Canvas size"), self.canvas.w, self.canvas.h, i18n::tr("px"));
+                    need = true;
+                }
+            }
+            HitAction::QualityDelta(delta) => {
+                if let Some(ActiveModal::Quality(ref mut m)) = self.modal {
+                    m.quality = (m.quality + delta).clamp(1, 100);
+                    need = true;
+                }
+            }
+            HitAction::QualityApply => {
+                if let Some(ActiveModal::Quality(m)) = self.modal.take() {
+                    if m.is_webp {
+                        self.cfg.webp_quality = m.quality.clamp(1, 100);
+                    } else {
+                        self.cfg.jpeg_quality = m.quality.clamp(1, 100);
+                    }
+                    if let Some(tp) = m.target_path {
+                        self.save_to_path_direct(&tp);
+                    } else {
+                        self.status_note = format!("{} ({}): {}%", m.fmt_label, i18n::tr("Quality:").trim_end_matches(':'), m.quality);
+                    }
+                    need = true;
+                }
+            }
+            _ => {}
+        }
+        need
+    }
+
     fn save_current(&mut self, text_eng: &mut TextEngine, ask_dialog: bool) -> bool {
         self.commit_pending(text_eng);
-        let target = if !ask_dialog { self.canvas.path.clone() } else { None };
+        let force_save_as = save_target_needs_dialog(self.canvas.path.as_deref(), ask_dialog);
+        let target = if !force_save_as { self.canvas.path.clone() } else { None };
         let path = match target {
             Some(p) => p,
             None => {
-                if ask_dialog {
+                if force_save_as {
                     if let Some(picked) = run_file_dialog(true) {
                         let ext = picked
                             .extension()
@@ -825,7 +1027,7 @@ impl AppState {
                     self.view.fit_or_actual(w, h, self.scale, Some(1.0));
                     self.title_dirty = true;
                 } else {
-                    self.status_note = "The clipboard holds no picture.".into();
+                    self.status_note = i18n::tr("The clipboard holds no picture.").into();
                 }
             }
             PendingAction::Open => {
@@ -901,7 +1103,7 @@ impl AppState {
             }
             "clear_recent" => {
                 self.cfg.recent.clear();
-                self.status_note = "Cleared recent files list.".into();
+                self.status_note = i18n::tr("Cleared recent files list.").into();
             }
             "save" => { self.save_current(text_eng, false); }
             "save_as" => { self.save_current(text_eng, true); }
@@ -936,7 +1138,7 @@ impl AppState {
                 self.commit_pending(text_eng);
                 if let Ok(png) = self.canvas.encode_png_bytes() {
                     let _ = write_clipboard_png(&png);
-                    self.status_note = format!("Copied whole picture ({} × {} px).", self.canvas.w, self.canvas.h);
+                    self.status_note = format!("{}: {} × {} {}", i18n::tr("Copied"), self.canvas.w, self.canvas.h, i18n::tr("px"));
                 }
             }
             "exit" => self.request_destructive(PendingAction::Exit, text_eng),
@@ -1018,7 +1220,7 @@ impl AppState {
                     self.canvas.apply_blur(r, self.cfg.opts.blur_size);
                     self.title_dirty = true;
                 } else {
-                    self.status_note = "Select an area first (or drag with Blur tool).".into();
+                    self.status_note = i18n::tr("Select an area first (or drag with Blur tool).").into();
                 }
             }
             "pix_sel" => {
@@ -1027,7 +1229,7 @@ impl AppState {
                     self.canvas.apply_pixelate(r, self.cfg.opts.pixelate_size);
                     self.title_dirty = true;
                 } else {
-                    self.status_note = "Select an area first (or drag with Pixelate tool).".into();
+                    self.status_note = i18n::tr("Select an area first (or drag with Pixelate tool).").into();
                 }
             }
             "invert" => {
@@ -1149,7 +1351,7 @@ impl AppState {
         if !self.canvas.active_layer_visible()
             && !matches!(self.active_tool, ToolKind::Picker | ToolKind::Crop | ToolKind::Select | ToolKind::Free)
         {
-            self.status_note = "Active layer is hidden — click its eye icon in Layers to show it.".into();
+            self.status_note = i18n::tr("Active layer is hidden — click its eye icon in Layers to show it.").into();
         }
 
         match self.active_tool {
@@ -1213,7 +1415,7 @@ impl AppState {
                     color: self.cfg.color1,
                     dragging: None,
                 });
-                self.status_note = "Type the text. Click outside or press Ctrl+Enter to place it, Esc to drop.".into();
+                self.status_note = i18n::tr("Type the text. Click outside or press Ctrl+Enter to place it, Esc to drop.").into();
             }
             ToolKind::Select | ToolKind::Free => {
                 if right {
@@ -1390,6 +1592,9 @@ impl AppState {
                     v.clamp(lo, hi)
                 };
                 if handle == "new" {
+                    if (ix - c.drag_start_img.0).abs().max((iy - c.drag_start_img.1).abs()) < 2.0 {
+                        return false;
+                    }
                     let ax = (c.drag_start_img.0.round() as i32).clamp(b.x0, b.x1);
                     let ay = (c.drag_start_img.1.round() as i32).clamp(b.y0, b.y1);
                     let bx = snap_val(ix.round() as i32, b.x0, b.x1, &mut c.snapped_x);
@@ -1451,39 +1656,41 @@ impl AppState {
         }
         if let Some(sd) = self.shape_drag.take() {
             let (a, b) = resolve_shape_endpoints(&sd);
-            match sd.tool {
-                ToolKind::Blur => {
-                    let r = IRect::new(
-                        a.0.min(b.0).floor() as i32,
-                        a.1.min(b.1).floor() as i32,
-                        a.0.max(b.0).ceil() as i32,
-                        a.1.max(b.1).ceil() as i32,
-                    );
-                    self.canvas.apply_blur(r, self.cfg.opts.blur_size);
+            if ((b.0 - a.0).abs() + (b.1 - a.1).abs()) >= 1.0 {
+                match sd.tool {
+                    ToolKind::Blur => {
+                        let r = IRect::new(
+                            a.0.min(b.0).floor() as i32,
+                            a.1.min(b.1).floor() as i32,
+                            a.0.max(b.0).ceil() as i32,
+                            a.1.max(b.1).ceil() as i32,
+                        );
+                        self.canvas.apply_blur(r, self.cfg.opts.blur_size);
+                    }
+                    ToolKind::Pixelate => {
+                        let r = IRect::new(
+                            a.0.min(b.0).floor() as i32,
+                            a.1.min(b.1).floor() as i32,
+                            a.0.max(b.0).ceil() as i32,
+                            a.1.max(b.1).ceil() as i32,
+                        );
+                        self.canvas.apply_pixelate(r, self.cfg.opts.pixelate_size);
+                    }
+                    _ => {
+                        self.canvas.commit_shape(
+                            sd.tool,
+                            a,
+                            b,
+                            self.cfg.opts.size_for(sd.tool),
+                            sd.c1,
+                            sd.c2,
+                            self.cfg.opts.shape_mode_for(sd.tool),
+                            self.cfg.opts.smooth_for(sd.tool),
+                        );
+                    }
                 }
-                ToolKind::Pixelate => {
-                    let r = IRect::new(
-                        a.0.min(b.0).floor() as i32,
-                        a.1.min(b.1).floor() as i32,
-                        a.0.max(b.0).ceil() as i32,
-                        a.1.max(b.1).ceil() as i32,
-                    );
-                    self.canvas.apply_pixelate(r, self.cfg.opts.pixelate_size);
-                }
-                _ => {
-                    self.canvas.commit_shape(
-                        sd.tool,
-                        a,
-                        b,
-                        self.cfg.opts.size_for(sd.tool),
-                        sd.c1,
-                        sd.c2,
-                        self.cfg.opts.shape_mode_for(sd.tool),
-                        self.cfg.opts.smooth_for(sd.tool),
-                    );
-                }
+                self.title_dirty = true;
             }
-            self.title_dirty = true;
             changed = true;
         }
         if let Some(ref mut te) = self.text_edit {
@@ -1531,6 +1738,25 @@ impl AppState {
         changed
     }
 
+    /// Release active drags/strokes and close open dropdowns on real focus loss (`NotifyMode::NORMAL`),
+    /// ignoring transient global-hotkey grabs (`NotifyMode::GRAB` / `UNGRAB`).
+    fn handle_focus_out(&mut self, mode: NotifyMode) -> bool {
+        if mode != NotifyMode::NORMAL {
+            return false;
+        }
+        self.space_held = false;
+        let menu_cleared = self.open_menu.take().is_some();
+        let hover_cleared = self.menu_hover_idx.take().is_some();
+        let mut need = menu_cleared || hover_cleared;
+        self.menu_armed = None;
+        self.menu_press = None;
+        self.modal_armed = None;
+        if self.handle_release() {
+            need = true;
+        }
+        need
+    }
+
     fn apply_shot_demo(&mut self, demo: &str, win_w: i32, win_h: i32) {
         match demo {
             "layers" => {
@@ -1571,7 +1797,7 @@ impl AppState {
                 self.canvas.set_active_layer(1);
                 self.ensure_layers_panel_open(win_w, win_h);
                 self.hover_action = Some(HitAction::Tool(ToolKind::Brush));
-                self.status_note = "Multi-layer stack active — draw behind or in front of any layer.".into();
+                self.status_note = i18n::tr("Multi-layer stack active — draw behind or in front of any layer.").into();
             }
             "crop-pasted" => {
                 // Demo: 1600x900 canvas with background art + 420x300 pasted image actively being cropped independently!
@@ -1703,6 +1929,10 @@ fn auto_save_path() -> PathBuf {
     }
 }
 
+fn save_target_needs_dialog(current_path: Option<&Path>, ask_dialog: bool) -> bool {
+    ask_dialog || current_path.is_some_and(requires_save_as)
+}
+
 fn run_file_dialog(save: bool) -> Option<PathBuf> {
     let mut args = vec!["--file-selection"];
     if save {
@@ -1767,6 +1997,8 @@ fn text_delete(s: &mut String, caret: &mut usize) {
 const IDLE_POLL_MS: i32 = 5_000;
 
 fn run_paint(opts: LaunchOpts) -> i32 {
+    let mut locale_sig = i18n::reload_active_locale();
+    let mut locale_watch = FileWatcher::new(&[i18n::locale_file()]).ok();
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
     unsafe {
@@ -1872,6 +2104,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
 
     let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let utf8_string = conn.intern_atom(false, b"UTF8_STRING").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let net_wm_state = conn.intern_atom(false, b"_NET_WM_STATE").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let net_wm_state_fullscreen = conn.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     if let (Some(wp), Some(wd)) = (wm_protocols, wm_delete) {
@@ -1886,13 +2120,17 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     if let Some(ref demo) = opts.shot_demo {
         app.apply_shot_demo(demo, pw as i32, ph as i32);
     }
+    let init_title = app.window_title();
     let _ = conn.change_property8(
         PropMode::REPLACE,
         win,
         AtomEnum::WM_NAME,
         AtomEnum::STRING,
-        app.window_title().as_bytes(),
+        init_title.as_bytes(),
     );
+    if let (Some(nwn), Some(u8a)) = (net_wm_name, utf8_string) {
+        let _ = conn.change_property8(PropMode::REPLACE, win, nwn, u8a, init_title.as_bytes());
+    }
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, pw, ph);
@@ -1909,6 +2147,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                 view: &app.view,
                 active_tool: app.active_tool,
                 hover_action: app.hover_action.as_ref(),
+                pressed_action: app.modal_armed.as_ref(),
                 cursor_win: app.cursor_win,
                 cursor_img: app.cursor_img,
                 status_note: &app.status_note,
@@ -1984,6 +2223,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
 
     while app.running && !STOP.load(Ordering::SeqCst) {
         let mut need = false;
+        let prev_cursor_win = app.cursor_win;
         let mut pending_hover: Option<(i32, i32)> = None;
         let mut pending_drag_motion: Option<(i32, i32, bool, bool, bool)> = None;
 
@@ -2007,7 +2247,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
                 }
-                Event::Unknown(ref raw) if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) => {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     pkeys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
@@ -2062,11 +2302,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         }
                     }
                 }
-                Event::FocusOut(_) => {
-                    app.space_held = false;
-                    app.pan_drag = None;
-                    if app.canvas.active_stroke.is_some() {
-                        app.canvas.commit_stroke();
+                Event::FocusOut(fo) if fo.mode == NotifyMode::NORMAL => {
+                    if app.handle_focus_out(fo.mode) {
                         need = true;
                     }
                 }
@@ -2085,7 +2322,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     let alt = bp.state.contains(KeyButMask::MOD1);
 
                     // Mouse wheel (4=up, 5=down, 6=left, 7=right) with strict 45ms + X11-time coalescing!
-                    if matches!(bp.detail, 4 | 5 | 6 | 7) {
+                    if matches!(bp.detail, 4..=7) {
                         let now = Instant::now();
                         let dir = if bp.detail == 4 || bp.detail == 6 { 1 } else { -1 };
                         let horiz = bp.detail == 6 || bp.detail == 7;
@@ -2123,9 +2360,11 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 let step = ((cur as f32 * 0.15).round() as i32).max(1);
                                 app.cfg.opts.set_size_for(app.active_tool, cur + dir * step);
                                 app.status_note = format!(
-                                    "{} size: {} px",
+                                    "{} {}: {} {}",
                                     app.active_tool.label(),
-                                    app.cfg.opts.size_for(app.active_tool)
+                                    i18n::tr("Size").to_lowercase(),
+                                    app.cfg.opts.size_for(app.active_tool),
+                                    i18n::tr("px")
                                 );
                                 need = true;
                             }
@@ -2146,6 +2385,9 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         continue;
                     }
 
+                    app.menu_armed = None;
+                    app.menu_press = Some((bp.detail, app.open_menu.as_ref().map(menu_key)));
+
                     // Search hits in reverse order (topmost overlays first)
                     let mut matched: Option<(HitAction, i32, i32, i32, i32)> = None;
                     for hb in layout.hits.iter().rev() {
@@ -2155,146 +2397,36 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         }
                     }
 
-                    // Modal click handling
+                    // Modal click handling: buttons, toggles and swatches arm on the left press
+                    // and run on the mouse-up over the same control (dragging off cancels);
+                    // text fields take focus on the press.
                     if app.modal.is_some() {
-                        if let Some((act, ..)) = matched {
-                            match act {
-                                HitAction::ColorPickerApply(c) => {
-                                    if let Some(ActiveModal::ColorPicker(m)) = app.modal.take() {
-                                        if m.slot == 1 { app.cfg.color1 = c; } else { app.cfg.color2 = c; }
-                                    }
-                                    need = true;
-                                }
-                                HitAction::ModalClose => {
-                                    app.modal = None;
-                                    need = true;
-                                }
-                                HitAction::UnsavedSave => {
-                                    if let Some(ActiveModal::UnsavedConfirm { action }) = app.modal.take() {
-                                        if app.save_current(&mut text, false) {
-                                            app.execute_pending_action(action, &mut text);
-                                        }
-                                    }
-                                    need = true;
-                                }
-                                HitAction::UnsavedDiscard => {
-                                    if let Some(ActiveModal::UnsavedConfirm { action }) = app.modal.take() {
-                                        app.execute_pending_action(action, &mut text);
-                                    }
-                                    need = true;
-                                }
-                                HitAction::ResizeUnit(pct) => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.set_unit(pct);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeField(fld) => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.active_field = fld;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeToggleAspect => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.keep_aspect = !m.keep_aspect;
-                                        m.sync_aspect(true);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeToggleSmooth => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.smooth = !m.smooth;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeApply => {
-                                    if let Some(ActiveModal::Resize(m)) = app.modal.take() {
-                                        let (nw, nh) = m.target_size();
-                                        let (kh, kv) = m.skew_degrees();
-                                        app.canvas.resize_image_ex(nw, nh, m.smooth, kh, kv, app.cfg.color2);
-                                        app.view.center(app.canvas.w, app.canvas.h, app.scale);
-                                        app.title_dirty = true;
-                                        app.status_note = format!("Resized to {} × {} px.", app.canvas.w, app.canvas.h);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasField(fld) => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.active_field = fld;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasAnchor(ax, ay) => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.anchor_x = ax;
-                                        m.anchor_y = ay;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasToggleTransparent => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.transparent = !m.transparent;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasApply => {
-                                    if let Some(ActiveModal::CanvasSize(m)) = app.modal.take() {
-                                        let (nw, nh) = m.target_size();
-                                        app.canvas.resize_canvas_anchored(nw, nh, m.anchor_x, m.anchor_y, app.cfg.color2, m.transparent);
-                                        app.view.center(app.canvas.w, app.canvas.h, app.scale);
-                                        app.title_dirty = true;
-                                        app.status_note = format!("Canvas size set to {} × {} px.", app.canvas.w, app.canvas.h);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::QualityDelta(delta) => {
-                                    if let Some(ActiveModal::Quality(ref mut m)) = app.modal {
-                                        m.quality = (m.quality + delta).clamp(1, 100);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::QualityApply => {
-                                    if let Some(ActiveModal::Quality(m)) = app.modal.take() {
-                                        if m.is_webp {
-                                            app.cfg.webp_quality = m.quality.clamp(1, 100);
-                                        } else {
-                                            app.cfg.jpeg_quality = m.quality.clamp(1, 100);
-                                        }
-                                        if let Some(tp) = m.target_path {
-                                            app.save_to_path_direct(&tp);
-                                        } else {
-                                            app.status_note = format!("{} quality set to {}%.", m.fmt_label, m.quality);
-                                        }
-                                        need = true;
-                                    }
-                                }
-                                _ => {
-                                    if !matches!(
-                                        app.modal,
-                                        Some(
-                                            ActiveModal::UnsavedConfirm { .. }
-                                                | ActiveModal::Resize(_)
-                                                | ActiveModal::CanvasSize(_)
-                                                | ActiveModal::Quality(_)
-                                        )
-                                    ) {
-                                        app.modal = None;
+                        app.modal_armed = None;
+                        match matched {
+                            Some((act, ..)) if is_modal_control(&act) => {
+                                if bp.detail == 1 {
+                                    if modal_control_acts_on_press(&act) {
+                                        need |= app.activate_modal_hit(act, &mut text);
+                                    } else {
+                                        app.modal_armed = Some(act);
                                         need = true;
                                     }
                                 }
                             }
-                        } else if !matches!(
-                            app.modal,
-                            Some(
-                                ActiveModal::UnsavedConfirm { .. }
-                                    | ActiveModal::Resize(_)
-                                    | ActiveModal::CanvasSize(_)
-                                    | ActiveModal::Quality(_)
-                            )
-                        ) {
-                            app.modal = None;
-                            need = true;
+                            _ => {
+                                if !matches!(
+                                    app.modal,
+                                    Some(
+                                        ActiveModal::UnsavedConfirm { .. }
+                                            | ActiveModal::Resize(_)
+                                            | ActiveModal::CanvasSize(_)
+                                            | ActiveModal::Quality(_)
+                                    )
+                                ) {
+                                    app.modal = None;
+                                    need = true;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2302,7 +2434,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     // Open dropdown menu handling
                     if app.open_menu.is_some() {
                         if let Some((HitAction::MenuItem(id), ..)) = matched {
-                            app.run_menu_action(&id, &mut text, pw as i32, ph as i32);
+                            // Mouse-down only arms the item; it runs on ButtonRelease.
+                            app.menu_armed = Some(id);
                             need = true;
                             continue;
                         }
@@ -2395,10 +2528,10 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                     anchor_y: hy + hh,
                                     menu_index: None,
                                     items: vec![
-                                        ui::DropdownEntry::act("resize_skew", "Resize and skew...", "Ctrl+W"),
-                                        ui::DropdownEntry::act("canvas_size", "Canvas size...", "Ctrl+Shift+W"),
+                                        ui::DropdownEntry::act("resize_skew", i18n::tr("Resize and skew..."), "Ctrl+W"),
+                                        ui::DropdownEntry::act("canvas_size", i18n::tr("Canvas size..."), "Ctrl+Shift+W"),
                                         ui::DropdownEntry::sep(),
-                                        ui::DropdownEntry::act("autocrop", "Auto-crop (trim borders)", "Ctrl+Shift+T"),
+                                        ui::DropdownEntry::act("autocrop", i18n::tr("Auto-crop (trim borders)"), "Ctrl+Shift+T"),
                                     ],
                                 });
                             }
@@ -2465,21 +2598,21 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.delete_layer(idx) {
-                                    app.status_note = "Deleted layer.".into();
+                                    app.status_note = i18n::tr("Deleted layer.").into();
                                     app.title_dirty = true;
                                 }
                             }
                             HitAction::LayerMoveUp => {
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_up(idx) {
-                                    app.status_note = "Moved layer up (in front).".into();
+                                    app.status_note = i18n::tr("Moved layer up (in front).").into();
                                     app.title_dirty = true;
                                 }
                             }
                             HitAction::LayerMoveDown => {
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_down(idx) {
-                                    app.status_note = "Moved layer down (behind).".into();
+                                    app.status_note = i18n::tr("Moved layer down (behind).").into();
                                     app.title_dirty = true;
                                 }
                             }
@@ -2487,7 +2620,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.merge_down(idx) {
-                                    app.status_note = "Merged layer down.".into();
+                                    app.status_note = i18n::tr("Merged layer down.").into();
                                     app.title_dirty = true;
                                 }
                             }
@@ -2495,14 +2628,14 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if let Some(ni) = app.canvas.duplicate_layer(idx) {
-                                    app.status_note = format!("Duplicated as '{}'.", app.canvas.layers[ni].name);
+                                    app.status_note = format!("{}: {}", i18n::tr("Duplicate layer"), app.canvas.layers[ni].name);
                                     app.title_dirty = true;
                                 }
                             }
                             HitAction::LayerFlatten => {
                                 app.commit_pending(&mut text);
                                 if app.canvas.flatten_layers() {
-                                    app.status_note = "Flattened all visible layers.".into();
+                                    app.status_note = i18n::tr("Flattened all visible layers.").into();
                                     app.title_dirty = true;
                                 }
                             }
@@ -2610,7 +2743,32 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         pending_hover = Some((px, py));
                     }
                 }
-                Event::ButtonRelease(_) => {
+                Event::ButtonRelease(br) => {
+                    if is_wheel_button(br.detail) {
+                        continue;
+                    }
+                    if br.detail == 1 {
+                        if let Some(armed_ctl) = app.modal_armed.take() {
+                            let (px, py) = (br.event_x as i32, br.event_y as i32);
+                            let released_on = layout.hits.iter().rev().find(|h| h.contains(px, py)).map(|h| &h.action);
+                            if modal_release_fires(Some(&armed_ctl), released_on) {
+                                app.activate_modal_hit(armed_ctl, &mut text);
+                            }
+                            need = true;
+                        }
+                    }
+                    let armed = app.menu_armed.take();
+                    if let Some((button, menu_before)) = app.menu_press.take() {
+                        let (px, py) = (br.event_x as i32, br.event_y as i32);
+                        let open_now = app.open_menu.as_ref().map(menu_key);
+                        let released_on = layout.hits.iter().rev().find(|h| h.contains(px, py)).map(|h| h.action.clone());
+                        if let (true, Some(_), Some(HitAction::MenuItem(id))) = (button == br.detail, open_now, released_on) {
+                            if release_runs_menu_item(armed.as_deref(), &id, open_now != menu_before) {
+                                app.run_menu_action(&id, &mut text, pw as i32, ph as i32);
+                                need = true;
+                            }
+                        }
+                    }
                     if let Some((px, py, shift, ctrl, alt)) = pending_drag_motion.take() {
                         if app.handle_canvas_motion(px, py, shift, ctrl, alt) {
                             need = true;
@@ -2673,7 +2831,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                     if let Some(tp) = m.target_path {
                                         app.save_to_path_direct(&tp);
                                     } else {
-                                        app.status_note = format!("{} quality set to {}%.", m.fmt_label, m.quality);
+                                        app.status_note = format!("{}: {} {}%", m.fmt_label, i18n::tr("Quality:").trim_end_matches(':'), m.quality);
                                     }
                                 }
                                 _ => {}
@@ -3090,22 +3248,62 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                 if app.active_tool == ToolKind::Picker {
                     if let Some((cx, cy)) = new_cimg {
                         let (r, g, b) = app.canvas.get_rgb(cx, cy);
-                        app.status_note = format!("Colour under the pointer: #{r:02X}{g:02X}{b:02X}  (R {r}, G {g}, B {b})");
+                        app.status_note = format!("{}: #{r:02X}{g:02X}{b:02X}  (R {r}, G {g}, B {b})", i18n::tr("Colour"));
                     }
                 }
                 need = true;
+            } else if new_cimg.is_some() && prev_cursor_win != Some((px, py)) {
+                let sz = app.cfg.opts.size_for(app.active_tool);
+                if app.active_tool == ToolKind::Brush && sz as f32 * app.view.zoom >= 6.0 {
+                    need = true;
+                } else if app.active_tool == ToolKind::Highlighter {
+                    let cur_box = crate::ui::snapped_cursor_box(&app.view, ToolKind::Highlighter, sz, px, py);
+                    let old_box = prev_cursor_win.and_then(|(ox, oy)| {
+                        crate::ui::snapped_cursor_box(&app.view, ToolKind::Highlighter, sz, ox, oy)
+                    });
+                    if cur_box != old_box {
+                        need = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mut w) = locale_watch {
+            if !w.drain_changes().is_empty() {
+                let next_loc = i18n::reload_active_locale();
+                if next_loc != locale_sig {
+                    locale_sig = next_loc;
+                    app.title_dirty = true;
+                    if let Some(ref mut om) = app.open_menu {
+                        if let Some(idx) = om.menu_index {
+                            om.items = build_menubar_dropdown(
+                                idx,
+                                &app.canvas,
+                                &app.cfg,
+                                app.active_tool,
+                                app.layers_panel_open,
+                                app.is_fullscreen,
+                            );
+                        }
+                    }
+                    need = true;
+                }
             }
         }
 
         if app.title_dirty {
             app.title_dirty = false;
+            let title = app.window_title();
             let _ = conn.change_property8(
                 PropMode::REPLACE,
                 win,
                 AtomEnum::WM_NAME,
                 AtomEnum::STRING,
-                app.window_title().as_bytes(),
+                title.as_bytes(),
             );
+            if let (Some(nwn), Some(u8a)) = (net_wm_name, utf8_string) {
+                let _ = conn.change_property8(PropMode::REPLACE, win, nwn, u8a, title.as_bytes());
+            }
         }
 
         if need && app.running {
@@ -3139,16 +3337,22 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                 break;
             }
         }
-        let mut pfd = libc::pollfd {
+        let mut pfds = Vec::with_capacity(2);
+        pfds.push(libc::pollfd {
             fd: xfd,
             events: libc::POLLIN,
             revents: 0,
-        };
-        // Nothing runs on a timer: sleep until X11 input arrives. SIGTERM / SIGINT interrupt
-        // poll() (EINTR); the long timeout only covers a signal landing between the STOP
-        // check above and poll().
-        let r = unsafe { libc::poll(&mut pfd, 1, IDLE_POLL_MS) };
-        if r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && pfd.revents & libc::POLLIN == 0 {
+        });
+        if let Some(ref w) = locale_watch {
+            pfds.push(libc::pollfd {
+                fd: w.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // Nothing runs on a timer: sleep until X11 input or locale file change arrives.
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, IDLE_POLL_MS) };
+        if r > 0 && pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && pfds[0].revents & libc::POLLIN == 0 {
             eprintln!("nfua-paint-rs: X11 connection closed");
             break;
         }
@@ -3178,10 +3382,12 @@ fn parse_geometry(s: &str) -> Option<(i32, i32)> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nfua-paint-rs 0.2.0");
@@ -3253,6 +3459,54 @@ fn __nfua_orig_main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropdown_items_run_on_release_only() {
+        use super::release_runs_menu_item as runs;
+        assert!(runs(Some("save_as"), "save_as", false), "press + release on the same item");
+        assert!(!runs(Some("save_as"), "save", false), "pressed one item, released on another");
+        assert!(!runs(None, "save_as", false), "release without a press on an item");
+        assert!(runs(None, "save_as", true), "press on the title, drag, release on the item");
+    }
+
+    #[test]
+    fn modal_buttons_run_on_release_over_the_same_control() {
+        use super::{is_modal_control, modal_control_acts_on_press, modal_release_fires as fires};
+        use crate::ui::HitAction as A;
+        // Press -> release inside the same button fires.
+        assert!(fires(Some(&A::ResizeApply), Some(&A::ResizeApply)));
+        assert!(fires(Some(&A::UnsavedSave), Some(&A::UnsavedSave)));
+        // Press -> drag off -> release outside (or on another control) cancels.
+        assert!(!fires(Some(&A::UnsavedSave), None));
+        assert!(!fires(Some(&A::UnsavedSave), Some(&A::UnsavedDiscard)));
+        assert!(!fires(Some(&A::CanvasAnchor(0, 0)), Some(&A::CanvasAnchor(1, 1))));
+        // A release without an armed control (e.g. the click that opened the modal) is inert.
+        assert!(!fires(None, Some(&A::QualityApply)));
+        // Text fields focus on press; buttons, toggles and swatches wait for the mouse-up.
+        assert!(modal_control_acts_on_press(&A::ResizeField(1)));
+        assert!(modal_control_acts_on_press(&A::CanvasField(0)));
+        for a in [A::ModalClose, A::UnsavedSave, A::UnsavedDiscard, A::ResizeApply, A::ResizeToggleAspect,
+                  A::CanvasApply, A::CanvasToggleTransparent, A::QualityApply, A::QualityDelta(5),
+                  A::ColorPickerApply((1, 2, 3)), A::ResizeUnit(true)] {
+            assert!(is_modal_control(&a), "{a:?} is a modal control");
+            assert!(!modal_control_acts_on_press(&a), "{a:?} must run on mouse-up");
+        }
+        assert!(!is_modal_control(&A::Undo), "base-window hits are not modal controls");
+    }
+
+    #[test]
+    fn pressed_modal_hit_only_while_pointer_on_armed_control() {
+        use crate::ui::{pressed_modal_hit, HitAction as A, HitBox};
+        let hits = vec![
+            HitBox { x: 0, y: 0, w: 50, h: 20, action: A::UnsavedSave },
+            HitBox { x: 60, y: 0, w: 50, h: 20, action: A::ModalClose },
+        ];
+        let save = A::UnsavedSave;
+        assert_eq!(pressed_modal_hit(&hits, Some(&save), Some((10, 10))).map(|h| h.x), Some(0));
+        assert!(pressed_modal_hit(&hits, Some(&save), Some((70, 10))).is_none(), "dragged onto another button");
+        assert!(pressed_modal_hit(&hits, Some(&save), Some((200, 10))).is_none(), "dragged off");
+        assert!(pressed_modal_hit(&hits, None, Some((10, 10))).is_none(), "nothing armed");
+    }
+
     use super::*;
     use crate::theme::ShapeMode;
 
@@ -3349,11 +3603,13 @@ mod tests {
     #[test]
     fn test_config_roundtrip_and_cli_parsing() {
         let tmp = env::temp_dir().join(format!("nfua-rust-lab-paint-cfg-{}.json", std::process::id()));
-        let mut cfg = PaintConfig::default();
-        cfg.color1 = (0x12, 0x34, 0x56);
+        let mut cfg = PaintConfig {
+            color1: (0x12, 0x34, 0x56),
+            grid: true,
+            geometry: Some([120, 80, 1400, 860]),
+            ..Default::default()
+        };
         cfg.opts.brush_size = 18;
-        cfg.grid = true;
-        cfg.geometry = Some([120, 80, 1400, 860]);
         cfg.save(&tmp).unwrap();
         let loaded = PaintConfig::load(&tmp);
         assert_eq!(loaded.color1, (0x12, 0x34, 0x56));
@@ -3535,7 +3791,7 @@ mod tests {
     #[test]
     fn test_resize_skew_and_anchored_canvas_size() {
         let fill_solid = |c: &mut Canvas, px: [u8; 4]| {
-            for p in c.layers[0].rgba.chunks_exact_mut(4) {
+            for p in c.layers[0].rgba.as_chunks_mut::<4>().0 {
                 p.copy_from_slice(&px);
             }
             c.recomposite_all();
@@ -3574,7 +3830,7 @@ mod tests {
             for x in 0..128 {
                 let off = (y * 128 + x) * 4;
                 c.layers[0].rgba[off] = ((x * 7 + y * 3) % 256) as u8;
-                c.layers[0].rgba[off + 1] = ((x * 11 ^ y * 5) % 256) as u8;
+                c.layers[0].rgba[off + 1] = (((x * 11) ^ (y * 5)) % 256) as u8;
                 c.layers[0].rgba[off + 2] = ((x * 13 + y * 17) % 256) as u8;
                 c.layers[0].rgba[off + 3] = 255;
             }
@@ -3607,7 +3863,7 @@ mod tests {
     }
 
     fn fill_background(c: &mut Canvas, px: [u8; 4]) {
-        for p in c.layers[0].rgba.chunks_exact_mut(4) {
+        for p in c.layers[0].rgba.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&px);
         }
         c.recomposite_all();
@@ -3705,9 +3961,30 @@ mod tests {
         // start with a hard-coded font family name).
         let src = include_str!("ui.rs");
         assert!(
-            src.contains("draw_dim(surf, text, &mut x, \"Ctrl+Enter or click outside places the text.\");"),
+            src.contains("draw_dim(surf, text, &mut x, i18n::tr(\"Ctrl+Enter or click outside places the text.\"));"),
             "the Text toolbar hint must not name a font family; fonts are chosen by role"
         );
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = nfua_common_rs::i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_paint_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(ToolKind::Brush.label(), "Пензель");
+        assert_eq!(ToolKind::Fill.label(), "Заливка кольором");
+        assert_eq!(ShapeMode::Both.label(), "Контур + заповнення (колір 2)");
+        assert_eq!(i18n::tr(MENU_TITLES[0]), "Файл");
+        let canvas = Canvas::new(100, 100);
+        let cfg = PaintConfig::default();
+        let file_menu = build_menubar_dropdown(0, &canvas, &cfg, ToolKind::Brush, false, false);
+        assert_eq!(file_menu[0].label, "Створити");
+        let _ = i18n::set_active_locale("en");
     }
 
     // ---- Wave 2 Diamond pass ----
@@ -3853,5 +4130,454 @@ mod tests {
         }
         assert_eq!(crate::theme::sat_i32(i64::MAX), i32::MAX);
         assert_eq!(crate::theme::sat_i32(-5), -5);
+    }
+
+    #[test]
+    fn test_snapped_cursor_box_aligns_identically_with_stamped_pixels_across_zooms() {
+        use crate::canvas::square_stamp_bounds;
+        use crate::ui::snapped_cursor_box;
+
+        for &zoom in &[1.0_f32, 2.0, 4.0, 8.0, 16.0] {
+            let mut st = test_app(64, 64);
+            st.view.zoom = zoom;
+            st.view.ox = 40.0;
+            st.view.oy = 30.0;
+            let z = zoom as i32;
+
+            for &(tool, size) in &[
+                (ToolKind::Pencil, 1),
+                (ToolKind::Pencil, 2),
+                (ToolKind::Pencil, 3),
+                (ToolKind::Eraser, 1),
+                (ToolKind::Eraser, 4),
+                (ToolKind::Eraser, 16),
+            ] {
+                if (size as f32 * zoom) < 6.0 {
+                    assert!(
+                        snapped_cursor_box(&st.view, tool, size, st.view.vx + 40, st.view.vy + 30).is_none(),
+                        "{tool:?} size={size} zoom={zoom} should hide box below 6px"
+                    );
+                    continue;
+                }
+                let target_cx = 12;
+                let target_cy = 15;
+                let (wx0_f, wy0_f) = st.view.img_to_win(target_cx as f32, target_cy as f32);
+                let wx0 = wx0_f.round() as i32;
+                let wy0 = wy0_f.round() as i32;
+
+                let expected_bounds = square_stamp_bounds(tool, target_cx as f32 + 0.5, target_cy as f32 + 0.5, size)
+                    .expect("square stamp bounds");
+                let (ex0_f, ey0_f) = st.view.img_to_win(expected_bounds.x0 as f32, expected_bounds.y0 as f32);
+                let (ex1_f, ey1_f) = st.view.img_to_win(expected_bounds.x1 as f32, expected_bounds.y1 as f32);
+                let expected_screen = (
+                    ex0_f.round() as i32,
+                    ey0_f.round() as i32,
+                    (ex1_f - ex0_f).round() as i32,
+                    (ey1_f - ey0_f).round() as i32,
+                );
+
+                // Every sub-pixel pointer position inside canvas pixel (target_cx, target_cy)
+                // must snap to the exact same screen rect and match what clicking paints/erases.
+                for dy in 0..z {
+                    for dx in 0..z {
+                        let wx = wx0 + dx;
+                        let wy = wy0 + dy;
+                        let got = snapped_cursor_box(&st.view, tool, size, wx, wy)
+                            .expect("cursor box must appear when dia >= 6");
+                        assert_eq!(
+                            got, expected_screen,
+                            "{tool:?} size={size} zoom={zoom} subpixel=({dx},{dy}) straddled pixel boundary"
+                        );
+
+                        // Verify actual canvas stroke stamps the exact same integer pixel rect.
+                        let mut c = Canvas::new(64, 64);
+                        if tool == ToolKind::Eraser {
+                            fill_background(&mut c, [20, 40, 60, 255]);
+                        }
+                        let (ix, iy) = st.view.win_to_img(wx as f32, wy as f32);
+                        c.begin_stroke(tool, ix, iy, size, (220, 10, 10));
+                        c.commit_stroke();
+                        let expected_rgb = if tool == ToolKind::Eraser { (255, 255, 255) } else { (220, 10, 10) };
+                        let untouched_rgb = if tool == ToolKind::Eraser { (20, 40, 60) } else { (255, 255, 255) };
+                        for py in (expected_bounds.y0 - 1)..=(expected_bounds.y1) {
+                            for px in (expected_bounds.x0 - 1)..=(expected_bounds.x1) {
+                                let inside = px >= expected_bounds.x0
+                                    && px < expected_bounds.x1
+                                    && py >= expected_bounds.y0
+                                    && py < expected_bounds.y1;
+                                assert_eq!(
+                                    c.get_rgb(px, py),
+                                    if inside { expected_rgb } else { untouched_rgb },
+                                    "{tool:?} size={size} zoom={zoom} canvas pixel ({px},{py}) mismatch"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_highlighter_snapped_cursor_box_matches_stamped_pixels() {
+        use crate::ui::snapped_cursor_box;
+
+        let mut st = test_app(64, 64);
+        st.view.zoom = 8.0;
+        st.view.ox = 20.0;
+        st.view.oy = 20.0;
+        let size = 6;
+        let (wx0_f, wy0_f) = st.view.img_to_win(20.0, 22.0);
+        for (dx, dy) in [(0, 0), (3, 4), (7, 7)] {
+            let wx = wx0_f.round() as i32 + dx;
+            let wy = wy0_f.round() as i32 + dy;
+            let (rx, ry, rw, rh) = snapped_cursor_box(&st.view, ToolKind::Highlighter, size, wx, wy).unwrap();
+            assert_eq!((rx - st.view.vx - 20) % 8, 0, "left edge must snap to 8x grid");
+            assert_eq!((ry - st.view.vy - 20) % 8, 0, "top edge must snap to 8x grid");
+            assert_eq!(rw % 8, 0, "width must be a multiple of 8x zoom");
+            assert_eq!(rh % 8, 0, "height must be a multiple of 8x zoom");
+
+            let (ix, iy) = st.view.win_to_img(wx as f32, wy as f32);
+            let mut c = Canvas::new(64, 64);
+            c.begin_stroke(ToolKind::Highlighter, ix, iy, size, (255, 255, 0));
+            c.commit_stroke();
+            let px0 = (rx - st.view.vx - 20) / 8;
+            let py0 = (ry - st.view.vy - 20) / 8;
+            let px1 = px0 + rw / 8;
+            let py1 = py0 + rh / 8;
+            for py in (py0 - 1)..=(py1) {
+                for px in (px0 - 1)..=(px1) {
+                    let inside = px >= px0 && px < px1 && py >= py0 && py < py1;
+                    assert_eq!(
+                        c.get_rgb(px, py),
+                        if inside { (255, 255, 0) } else { (255, 255, 255) },
+                        "highlighter ({px},{py}) at subpixel ({dx},{dy})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rendered_pixel_highlight_box_is_grid_snapped_at_8x_and_16x() {
+        use crate::ui::{render_frame, RenderState};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        for &zoom in &[8.0_f32, 16.0] {
+            let mut st = test_app(32, 32);
+            st.active_tool = ToolKind::Pencil;
+            st.cfg.opts.pencil_size = 1;
+            st.cfg.grid = false;
+            st.layers_panel_open = false;
+            st.view.update_bounds(900, 700, st.scale, st.cfg.statusbar, st.layers_panel_open);
+            st.view.zoom = zoom;
+            st.view.center(st.canvas.w, st.canvas.h, st.scale);
+            // Make canvas solid mid-gray so both white (255,255,255) and black (0,0,0) borders are distinct.
+            fill_background(&mut st.canvas, [100, 120, 140, 255]);
+
+            let (cx0_f, cy0_f) = st.view.img_to_win(10.0, 12.0);
+            let (cx1_f, cy1_f) = st.view.img_to_win(11.0, 13.0);
+            let sx0 = cx0_f.round() as i32;
+            let sy0 = cy0_f.round() as i32;
+            let sx1 = cx1_f.round() as i32;
+            let sy1 = cy1_f.round() as i32;
+
+            // Hover off-center near the top-left corner of pixel (10, 12): previously this
+            // caused the white/black square to straddle pixels (9,11)..(10,12).
+            let hover_x = sx0 + 1;
+            let hover_y = sy0 + 2;
+            st.cursor_win = Some((hover_x, hover_y));
+            st.cursor_img = st.image_pixel_at(hover_x, hover_y);
+            assert_eq!(st.cursor_img, Some((10, 12)));
+
+            let mut surf = ShmSurface::new_offscreen(900, 700);
+            render_frame(
+                &mut surf,
+                &mut text,
+                &RenderState {
+                    pal: &st.pal,
+                    scale: st.scale,
+                    cfg: &st.cfg,
+                    canvas: &st.canvas,
+                    view: &st.view,
+                    active_tool: st.active_tool,
+                    hover_action: None,
+                    pressed_action: None,
+                    cursor_win: st.cursor_win,
+                    cursor_img: st.cursor_img,
+                    status_note: &st.status_note,
+                    open_menu: None,
+                    menu_hover_idx: None,
+                    shape_drag: None,
+                    text_edit: None,
+                    crop: None,
+                    select: &st.select,
+                    modal: None,
+                    spin_editing: None,
+                    canvas_resize_preview: None,
+                    layers_panel_open: st.layers_panel_open,
+                    layers_scroll: st.layers_scroll,
+                    sb_drag: None,
+                },
+            );
+
+            let px_rgb = |x: i32, y: i32| -> (u8, u8, u8) {
+                let off = (y as usize * surf.width() as usize + x as usize) * 4;
+                let p = surf.pixels();
+                (p[off + 2], p[off + 1], p[off])
+            };
+
+            // Inner white border sits exactly on [sx0, sx1) x [sy0, sy1) edges;
+            // outer black border sits 1px outside on [sx0 - 1, sx1] x [sy0 - 1, sy1];
+            // interior remains solid canvas color (100, 120, 140).
+            assert_eq!(px_rgb(sx0, sy0), (255, 255, 255), "top-left white border at zoom {zoom}");
+            assert_eq!(px_rgb(sx1 - 1, sy1 - 1), (255, 255, 255), "bottom-right white border at zoom {zoom}");
+            assert_eq!(px_rgb(sx0 - 1, sy0 - 1), (0, 0, 0), "top-left black outer border at zoom {zoom}");
+            assert_eq!(px_rgb(sx1, sy1), (0, 0, 0), "bottom-right black outer border at zoom {zoom}");
+            assert_eq!(px_rgb(sx0 + 2, sy0 + 2), (100, 120, 140), "interior untouched at zoom {zoom}");
+            assert_eq!(px_rgb(sx0 - 2, sy0 + 2), (100, 120, 140), "neighbor pixel untouched at zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn test_save_preserves_permissions_rejects_gif_ico_and_uses_no_predictable_temps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("nfua-paint-sec-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut c = Canvas::new(16, 16);
+
+        // 1. Existing file with strict 0640 permissions preserves 0640 on save, leaves no temp files.
+        let png_path = dir.join("secret.png");
+        fs::write(&png_path, b"placeholder").unwrap();
+        fs::set_permissions(&png_path, fs::Permissions::from_mode(0o640)).unwrap();
+        c.save_file_with_quality(&png_path, 92, 90).unwrap();
+        let mode = fs::metadata(&png_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "existing file mode must be preserved across save");
+
+        // 2. WebP save leaves neither art.tmp.png nor any stray temp file behind.
+        let webp_path = dir.join("art.webp");
+        c.save_file_with_quality(&webp_path, 92, 85).unwrap();
+        assert!(!dir.join("art.tmp.png").exists());
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(left.len(), 2, "only target files should remain, found {left:?}");
+
+        // 3. Rejects .gif and .ico without overwriting original content.
+        for ext in ["gif", "ico"] {
+            let p = dir.join(format!("anim.{ext}"));
+            let orig = format!("ORIGINAL_{ext}_DATA").into_bytes();
+            fs::write(&p, &orig).unwrap();
+            assert!(requires_save_as(&p));
+            assert!(save_target_needs_dialog(Some(&p), false), "Ctrl+S on .{ext} must request Save As");
+            let err = c.save_file_with_quality(&p, 92, 90).unwrap_err();
+            assert!(err.contains(ext), "error should name extension {ext}: {err}");
+            assert_eq!(fs::read(&p).unwrap(), orig, "original .{ext} must remain untouched");
+        }
+        assert!(!requires_save_as(Path::new("/tmp/a.png")));
+        assert!(!save_target_needs_dialog(Some(Path::new("/tmp/a.png")), false));
+        assert!(save_target_needs_dialog(Some(Path::new("/tmp/a.png")), true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_image_limited_rejects_fifo_and_oversized_dimensions() {
+        let dir = env::temp_dir().join(format!("nfua-paint-sec-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-blocking FIFO check: must return Err immediately without hanging.
+        let fifo = dir.join("hang.png");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let t0 = Instant::now();
+        let err = open_image_limited(&fifo).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(err.contains("non-regular"), "got {err}");
+
+        // Oversized BMP header claiming 16001 x 16001 pixels -> rejected before allocating.
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&(54u32).to_le_bytes());
+        bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
+        bmp[14..18].copy_from_slice(&(40u32).to_le_bytes());
+        bmp[18..22].copy_from_slice(&(16001i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(16001i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&(1u16).to_le_bytes());
+        bmp[28..30].copy_from_slice(&(24u16).to_le_bytes());
+        let big_bmp = dir.join("bomb.bmp");
+        fs::write(&big_bmp, &bmp).unwrap();
+        let derr = open_image_limited(&big_bmp).unwrap_err();
+        assert!(derr.contains("limit") || derr.contains("dimension") || derr.contains("exceed"), "got {derr}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_undo_byte_budget_accounting_and_eviction() {
+        use crate::canvas::{UndoEntry, MAX_UNDO_BYTES};
+
+        let mut c = Canvas::new(4, 4);
+        assert_eq!(c.total_undo_bytes(), 0);
+        for i in 0..4u8 {
+            c.push_undo(UndoEntry::Patch {
+                name: format!("p{i}"),
+                layer_idx: 0,
+                rect: IRect::new(0, 0, 2, 2),
+                before: vec![i; 64],
+                after: vec![i + 1; 64],
+            });
+        }
+        assert_eq!(c.undo_stack.len(), 4);
+        assert_eq!(c.total_undo_bytes(), 512);
+        assert_eq!(MAX_UNDO_BYTES, 2 * 1024 * 1024 * 1024);
+
+        // Enforce a 300-byte budget: oldest entries (p0, p1) are evicted leaving p2, p3 (256 bytes).
+        c.enforce_undo_budget_cap(48, 300);
+        assert_eq!(c.undo_stack.len(), 2);
+        assert_eq!(c.undo_stack[0].name(), "p2");
+        assert_eq!(c.undo_stack[1].name(), "p3");
+        assert!(c.total_undo_bytes() <= 300);
+    }
+
+    #[test]
+    fn test_wheel_button_release_guard() {
+        assert!(!is_wheel_button(1));
+        assert!(!is_wheel_button(2));
+        assert!(!is_wheel_button(3));
+        for btn in 4..=7 {
+            assert!(is_wheel_button(btn), "wheel button {btn} must be ignored on ButtonRelease");
+        }
+        assert!(!is_wheel_button(8));
+    }
+
+    #[test]
+    fn test_crop_new_handle_requires_2px_drag_and_zero_drag_shapes_do_not_commit() {
+        let mut st = test_app(64, 64);
+        st.view.update_bounds(600, 500, st.scale, st.cfg.statusbar, false);
+        st.view.zoom = 1.0;
+        st.view.center(st.canvas.w, st.canvas.h, st.scale);
+
+        // 1. Crop "new" handle: sub-2px motion must NOT overwrite existing crop rect.
+        let initial_crop = IRect::new(10, 10, 50, 50);
+        st.crop = Some(CropState {
+            target: CropTarget::Canvas,
+            bounds: IRect::new(0, 0, 64, 64),
+            rect: initial_crop,
+            drag_handle: Some("new".into()),
+            drag_start_img: (20.0, 20.0),
+            drag_start_rect: initial_crop,
+            active_handle: "new".into(),
+            hist: Vec::new(),
+            fut: Vec::new(),
+            snapped_x: None,
+            snapped_y: None,
+        });
+        let (wx_small, wy_small) = st.view.img_to_win(21.0, 21.0);
+        assert!(!st.handle_canvas_motion(wx_small.round() as i32, wy_small.round() as i32, false, false, false));
+        assert_eq!(st.crop.as_ref().unwrap().rect, initial_crop);
+
+        // Dragging >= 2px updates c.rect as expected.
+        let (wx_big, wy_big) = st.view.img_to_win(36.0, 40.0);
+        assert!(st.handle_canvas_motion(wx_big.round() as i32, wy_big.round() as i32, false, false, false));
+        assert_eq!(st.crop.as_ref().unwrap().rect, IRect::new(20, 20, 36, 40));
+        st.crop = None;
+
+        // 2. Blur / Pixelate / Rect zero-drag clicks must NOT push undo or dirty canvas/title.
+        for tool in [ToolKind::Blur, ToolKind::Pixelate, ToolKind::Rect] {
+            st.canvas.undo_stack.clear();
+            st.canvas.modified = false;
+            st.title_dirty = false;
+            st.shape_drag = Some(ShapeDrag {
+                tool,
+                start: (20.0, 20.0),
+                cur: (20.2, 20.2),
+                c1: (0, 0, 0),
+                c2: (255, 255, 255),
+                shift: false,
+                alt: false,
+            });
+            assert!(st.handle_release());
+            assert!(st.canvas.undo_stack.is_empty(), "{tool:?} zero-drag must not push undo");
+            assert!(!st.canvas.modified, "{tool:?} zero-drag must not mark canvas modified");
+            assert!(!st.title_dirty, "{tool:?} zero-drag must not mark title dirty");
+        }
+
+        // Real drag DOES commit and push undo.
+        st.shape_drag = Some(ShapeDrag {
+            tool: ToolKind::Blur,
+            start: (10.0, 10.0),
+            cur: (24.0, 24.0),
+            c1: (0, 0, 0),
+            c2: (255, 255, 255),
+            shift: false,
+            alt: false,
+        });
+        assert!(st.handle_release());
+        assert_eq!(st.canvas.undo_stack.len(), 1);
+        assert!(st.canvas.modified);
+        assert!(st.title_dirty);
+    }
+
+    #[test]
+    fn test_focus_out_ignores_transient_grab_and_releases_all_drags_on_normal() {
+        let mut st = test_app(64, 64);
+        st.space_held = true;
+        st.open_menu = Some(OpenMenu {
+            anchor_x: 0,
+            anchor_y: 24,
+            menu_index: Some(0),
+            items: build_menubar_dropdown(0, &st.canvas, &st.cfg, st.active_tool, false, false),
+        });
+        st.menu_hover_idx = Some(1);
+        st.pan_drag = Some((10, 10, 0.0, 0.0));
+        st.zoom_slider_drag = true;
+        st.opacity_slider_drag = true;
+        st.select.drag_mode = Some(SelectDragMode::NewRect { sx: 1.0, sy: 1.0 });
+        st.crop = Some(CropState {
+            target: CropTarget::Canvas,
+            bounds: IRect::new(0, 0, 64, 64),
+            rect: IRect::new(0, 0, 64, 64),
+            drag_handle: Some("move".into()),
+            drag_start_img: (5.0, 5.0),
+            drag_start_rect: IRect::new(0, 0, 64, 64),
+            active_handle: "move".into(),
+            hist: Vec::new(),
+            fut: Vec::new(),
+            snapped_x: None,
+            snapped_y: None,
+        });
+        st.canvas.begin_stroke(ToolKind::Pencil, 5.0, 5.0, 1, (255, 0, 0));
+
+        // Transient global-hotkey GRAB must leave everything untouched.
+        assert!(!st.handle_focus_out(NotifyMode::GRAB));
+        assert!(st.space_held);
+        assert!(st.open_menu.is_some());
+        assert_eq!(st.menu_hover_idx, Some(1));
+        assert!(st.pan_drag.is_some());
+        assert!(st.zoom_slider_drag);
+        assert!(st.opacity_slider_drag);
+        assert!(st.select.drag_mode.is_some());
+        assert!(st.crop.as_ref().unwrap().drag_handle.is_some());
+        assert!(st.canvas.active_stroke.is_some());
+
+        // Real FocusOut (NotifyMode::NORMAL) clears menu and releases every drag/stroke cleanly.
+        assert!(st.handle_focus_out(NotifyMode::NORMAL));
+        assert!(!st.space_held);
+        assert!(st.open_menu.is_none());
+        assert!(st.menu_hover_idx.is_none());
+        assert!(st.pan_drag.is_none());
+        assert!(!st.zoom_slider_drag);
+        assert!(!st.opacity_slider_drag);
+        assert!(st.select.drag_mode.is_none());
+        assert!(st.crop.as_ref().unwrap().drag_handle.is_none());
+        assert!(st.canvas.active_stroke.is_none());
     }
 }

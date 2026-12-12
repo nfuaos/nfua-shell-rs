@@ -136,7 +136,7 @@ pub fn dim_bgra(dst: &mut [u8], keep: u32) {
 
 pub mod scalar {
     pub fn fill_bgra(dst: &mut [u8], pat: [u8; 4]) {
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&pat);
         }
     }
@@ -147,7 +147,7 @@ pub mod scalar {
         let sb = rgb.2 as u32 * au;
         let sg = rgb.1 as u32 * au;
         let sr = rgb.0 as u32 * au;
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px[0] = ((sb + px[0] as u32 * inv + 127) / 255) as u8;
             px[1] = ((sg + px[1] as u32 * inv + 127) / 255) as u8;
             px[2] = ((sr + px[2] as u32 * inv + 127) / 255) as u8;
@@ -160,7 +160,7 @@ pub mod scalar {
         let cb = rgb.2 as f32 * alpha;
         let cg = rgb.1 as f32 * alpha;
         let cr = rgb.0 as f32 * alpha;
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px[0] = ((px[0] as f32) * inv + cb).round().clamp(0.0, 255.0) as u8;
             px[1] = ((px[1] as f32) * inv + cg).round().clamp(0.0, 255.0) as u8;
             px[2] = ((px[2] as f32) * inv + cr).round().clamp(0.0, 255.0) as u8;
@@ -169,7 +169,7 @@ pub mod scalar {
     }
 
     pub fn blit_rgba_over_bgra(dst: &mut [u8], src_rgba: &[u8]) {
-        for (d, s) in dst.chunks_exact_mut(4).zip(src_rgba.chunks_exact(4)) {
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src_rgba.as_chunks::<4>().0.iter()) {
             let a = s[3] as u32;
             if a == 0 {
                 continue;
@@ -190,7 +190,7 @@ pub mod scalar {
     }
 
     pub fn dim_bgra(dst: &mut [u8], keep: u32) {
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px[0] = ((px[0] as u32 * keep) / 255) as u8;
             px[1] = ((px[1] as u32 * keep) / 255) as u8;
             px[2] = ((px[2] as u32 * keep) / 255) as u8;
@@ -572,13 +572,13 @@ mod tests {
                 // all-opaque and all-transparent rows to exercise the block fast paths.
                 let mut srcs = vec![noise(w * 4, 900 + k as u32)];
                 let mut cyc = noise(w * 4, 77 + k as u32);
-                for (i, px) in cyc.chunks_exact_mut(4).enumerate() {
+                for (i, px) in cyc.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     px[3] = ALPHAS[i % ALPHAS.len()];
                 }
                 srcs.push(cyc);
                 for fixed in ALPHAS {
                     let mut s = noise(w * 4, 5 + fixed as u32);
-                    for px in s.chunks_exact_mut(4) {
+                    for px in s.as_chunks_mut::<4>().0 {
                         px[3] = fixed;
                     }
                     srcs.push(s);
@@ -721,7 +721,7 @@ mod tests {
             let mut fast = noisy_surface(37, 5, 13);
             let mut refr = noisy_surface(37, 5, 13);
             fast.dim_all(keep);
-            for p in refr.pixels_mut().chunks_exact_mut(4) {
+            for p in refr.pixels_mut().as_chunks_mut::<4>().0 {
                 for c in &mut p[..3] {
                     *c = ((*c as u32 * keep) / 255) as u8;
                 }
@@ -731,7 +731,7 @@ mod tests {
         }
         let mut fast = noisy_surface(33, 3, 17);
         fast.clear((0x38, 0xBD, 0xF8));
-        assert!(fast.pixels().chunks_exact(4).all(|p| p == [0xF8, 0xBD, 0x38, 255]));
+        assert!(fast.pixels().as_chunks::<4>().0.iter().all(|p| p == &[0xF8, 0xBD, 0x38, 255]));
     }
 
     fn ref_rect(
@@ -758,7 +758,7 @@ mod tests {
         let (bw, bh) = (61u32, 23u32);
         for (k, iw) in [1u32, 7, 8, 9, 17, 33, 40].into_iter().enumerate() {
             let mut rgba = noise((iw * 9 * 4) as usize, 50 + k as u32);
-            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if i % 5 == 0 {
                     px[3] = ALPHAS[i % ALPHAS.len()];
                 }

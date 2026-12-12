@@ -139,7 +139,7 @@ fn parse_gsettings_strv(s: &str) -> Vec<String> {
     }
     inner
         .split(',')
-        .map(|part| strip_gsettings_str(part))
+        .map(strip_gsettings_str)
         .filter(|x| !x.is_empty())
         .collect()
 }
@@ -578,7 +578,7 @@ pub fn backups() -> Vec<(PathBuf, u64)> {
             }
         }
     }
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|item| std::cmp::Reverse(item.1));
     out
 }
 

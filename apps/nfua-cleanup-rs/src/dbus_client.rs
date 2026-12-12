@@ -150,3 +150,12 @@ impl CleanupClient {
         })
     }
 }
+
+/// App Installer's kernel plan (`io.github.nfuaos.Install1.KernelPlan`, read-only, no password): the
+/// one place that decides which kernels may go. `None` when the helper cannot be asked.
+pub fn kernel_plan() -> Option<Value> {
+    let conn = Connection::system().ok()?;
+    let proxy = Proxy::new(&conn, "io.github.nfuaos.Install1", "/io/github/nfuaos/Install1", "io.github.nfuaos.Install1").ok()?;
+    let text: String = proxy.call("KernelPlan", &("{}",)).ok()?;
+    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+}

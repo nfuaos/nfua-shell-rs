@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -140,7 +141,16 @@ fn fill_rect_clipped(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb:
     }
 }
 
-fn blend_pixel(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb: Rgb, alpha: u8, clip: ClipRect) {
+fn blend_pixel(
+    buf: &mut [u8],
+    dims: (usize, i32, i32),
+    pos: (i32, i32),
+    rgb: Rgb,
+    alpha: u8,
+    clip: ClipRect,
+) {
+    let (stride, bw, bh) = dims;
+    let (x, y) = pos;
     if x < clip.x || x >= clip.x1() || y < clip.y || y >= clip.y1() || x < 0 || y < 0 || x >= bw || y >= bh {
         return;
     }
@@ -162,14 +172,14 @@ fn blend_pixel(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, 
 
 fn draw_line_clipped(
     surf: &mut ShmSurface,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
     thickness: i32,
     rgb: Rgb,
     clip: ClipRect,
 ) {
+    let (x0, y0) = p0;
+    let (x1, y1) = p1;
     let bw = surf.width() as i32;
     let bh = surf.height() as i32;
     let stride = surf.width() as usize;
@@ -185,7 +195,7 @@ fn draw_line_clipped(
         let py = (y0 + dy * t).round() as i32;
         for oy in half_lo..half_hi {
             for ox in half_lo..half_hi {
-                blend_pixel(buf, stride, bw, bh, px + ox, py + oy, rgb, 255, clip);
+                blend_pixel(buf, (stride, bw, bh), (px + ox, py + oy), rgb, 255, clip);
             }
         }
     }
@@ -482,7 +492,7 @@ pub fn render_graph(
                 fill_under_polyline(surf, &pts, plot_y + plot_h - 2, col, 60, inner);
             }
             for pair in pts.windows(2) {
-                draw_line_clipped(surf, pair[0].0, pair[0].1, pair[1].0, pair[1].1, stroke_w, col, inner);
+                draw_line_clipped(surf, pair[0], pair[1], stroke_w, col, inner);
             }
         }
     }
@@ -502,7 +512,7 @@ pub fn render_graph(
         bot_y,
         lh,
         bounds,
-        "60 Seconds",
+        i18n::tr("60 Seconds"),
         font_px,
         scale,
         FontRole::UiRegular,

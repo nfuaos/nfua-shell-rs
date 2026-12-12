@@ -10,6 +10,7 @@
 
 use std::os::fd::AsRawFd;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB, XK_UP,
@@ -35,6 +36,7 @@ use crate::model::{
 };
 use crate::palette::{Palette, ON_STATUS};
 use crate::protect::Scope;
+use crate::ui::tr_text;
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_DELETE: u32 = 0xffff;
@@ -98,7 +100,7 @@ fn draw_pill_button(
     hovered: bool,
     tone: BtnTone,
 ) {
-    let rad = s(6, scale);
+    let rad = pal.pill_rad(r.w, r.h, scale);
     let b1 = s(1, scale).max(1);
     let (bg, bdr, fg, role) = if !enabled {
         (pal.input_bg, pal.hairline, pal.text_muted, FontRole::UiRegular)
@@ -308,7 +310,17 @@ pub fn show_message_modal(
     let mut typed_val = String::new();
     let mut hover_btn: Option<usize> = None;
 
-    let btn_w = s(86, scale);
+    let ok_lbl = i18n::tr("OK");
+    let yes_lbl = i18n::tr("Yes");
+    let no_lbl = i18n::tr("No");
+    let btn_w = if opts.yes_no {
+        let w1 = text.measure_width(yes_lbl, 11.5, scale, FontRole::UiBold);
+        let w2 = text.measure_width(no_lbl, 11.5, scale, FontRole::UiBold);
+        (w1.max(w2) + s(28, scale)).max(s(86, scale))
+    } else {
+        let w1 = text.measure_width(ok_lbl, 11.5, scale, FontRole::UiBold);
+        (w1 + s(28, scale)).max(s(86, scale))
+    };
     let btn_h = s(30, scale);
     let btn_y = body_h + (strip_h - btn_h) / 2;
     let btns: Vec<Rect> = if opts.yes_no {
@@ -366,8 +378,9 @@ pub fn show_message_modal(
         if !opts.items.is_empty() {
             let ly = y - s(4, scale);
             let box_h = (opts.items.len().min(6) as i32) * s(22, scale) + s(8, scale);
-            fill_round_rect(surf, col_x, ly, col_w, box_h, s(6, scale), pal.card);
-            stroke_round_rect(surf, col_x, ly, col_w, box_h, s(6, scale), b1, pal.hairline);
+            let list_rad = pal.tile_rad(col_w, box_h, scale);
+            fill_round_rect(surf, col_x, ly, col_w, box_h, list_rad, pal.card);
+            stroke_round_rect(surf, col_x, ly, col_w, box_h, list_rad, b1, pal.hairline);
             let mut iy = ly + s(17, scale);
             for item in opts.items.iter().take(6) {
                 draw_ellipsized(
@@ -406,8 +419,19 @@ pub fn show_message_modal(
         if let Some(target) = opts.typed_target {
             let fy = y - s(4, scale);
             let fh = s(30, scale);
-            fill_round_rect(surf, col_x, fy, col_w, fh, s(6, scale), pal.input_bg);
-            stroke_round_rect(surf, col_x, fy, col_w, fh, s(6, scale), s(2, scale).max(2), pal.accent);
+            let inp_rad = pal.input_rad(col_w, fh, scale);
+            let matched = typed_val.trim().eq_ignore_ascii_case(target);
+            fill_round_rect(surf, col_x, fy, col_w, fh, inp_rad, pal.input_bg);
+            stroke_round_rect(
+                surf,
+                col_x,
+                fy,
+                col_w,
+                fh,
+                inp_rad,
+                s(2, scale).max(2),
+                if matched { pal.emerald } else { pal.accent },
+            );
             let f_base = fy + (fh + s(9, scale)) / 2;
             if typed_val.is_empty() {
                 surf.draw_text(
@@ -452,7 +476,7 @@ pub fn show_message_modal(
                 surf,
                 text,
                 btns[0],
-                "Yes",
+                yes_lbl,
                 pal,
                 scale,
                 yes_ok,
@@ -467,7 +491,7 @@ pub fn show_message_modal(
                 surf,
                 text,
                 btns[1],
-                "No",
+                no_lbl,
                 pal,
                 scale,
                 true,
@@ -479,7 +503,7 @@ pub fn show_message_modal(
                 surf,
                 text,
                 btns[0],
-                "OK",
+                ok_lbl,
                 pal,
                 scale,
                 true,
@@ -688,15 +712,37 @@ pub fn show_properties_modal<FLookup, FAction>(
         &mut dyn FnMut(),
     ) -> Option<Service>,
 {
-    let dlg_w = s(476, scale) as u32;
+    let pad = s(14, scale);
+    let max_tab_tw = PROP_TABS
+        .iter()
+        .map(|&k| text.measure_width(i18n::tr(k), 11.5, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let apply_lbl = i18n::tr("Apply");
+    let ok_w = (text.measure_width(ok_lbl, 11.5, scale, FontRole::UiBold) + s(28, scale)).max(s(84, scale));
+    let cancel_w =
+        (text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiBold) + s(28, scale)).max(s(84, scale));
+    let apply_w =
+        (text.measure_width(apply_lbl, 11.5, scale, FontRole::UiBold) + s(28, scale)).max(s(84, scale));
+    let min_tabs_w = (max_tab_tw + s(22, scale)) * 4 + pad * 2 + s(8, scale);
+    let min_btns_w = ok_w + cancel_w + apply_w + s(16, scale) + pad * 2 + s(24, scale);
+    let dlg_w = (s(476, scale).max(min_tabs_w).max(min_btns_w)) as u32;
     let dlg_h = s(532, scale) as u32;
     let mut svc = initial_service.clone();
     let where_str = if svc.scope == Scope::System {
-        "Local Computer".to_string()
-    } else {
+        i18n::tr("Local Computer").to_string()
+    } else if i18n::current_locale() == "en" {
         format!("User: {}", current_username())
+    } else {
+        format!("{}: {}", i18n::tr("User"), current_username())
     };
-    let title = format!("{} Properties ({where_str})", svc.display);
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Properties ({where_str})", svc.display)
+    } else {
+        format!("{} — {} ({where_str})", svc.display, i18n::tr("Properties"))
+    };
 
     let Ok((win, gc, depth, wm_protocols, wm_delete)) =
         create_modal_window(conn, screen_num, parent, &title, dlg_w, dlg_h)
@@ -742,7 +788,6 @@ pub fn show_properties_modal<FLookup, FAction>(
     let mut mouse_x = -1;
     let mut mouse_y = -1;
 
-    let pad = s(14, scale);
     let strip_h = s(52, scale);
     let tab_bar_h = s(34, scale);
     let tab_bar_rect = Rect::new(pad, pad, dlg_w as i32 - pad * 2, tab_bar_h);
@@ -751,30 +796,29 @@ pub fn show_properties_modal<FLookup, FAction>(
     let pane_w = dlg_w as i32 - pad * 2;
     let pane_h = dlg_h as i32 - strip_h - pane_y - pad;
 
-    let btn_w = s(84, scale);
     let btn_h = s(30, scale);
     let btn_y = dlg_h as i32 - strip_h + (strip_h - btn_h) / 2;
-    let r_apply = Rect::new(dlg_w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
-    let r_cancel = Rect::new(r_apply.x - s(8, scale) - btn_w, btn_y, btn_w, btn_h);
-    let r_ok = Rect::new(r_cancel.x - s(8, scale) - btn_w, btn_y, btn_w, btn_h);
+    let r_apply = Rect::new(dlg_w as i32 - pad - apply_w, btn_y, apply_w, btn_h);
+    let r_cancel = Rect::new(r_apply.x - s(8, scale) - cancel_w, btn_y, cancel_w, btn_h);
+    let r_ok = Rect::new(r_cancel.x - s(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
     let mut tab_rects = [Rect::default(); 4];
     {
         let ins = s(3, scale);
         let seg_w = (tab_bar_rect.w - ins * 2) / 4;
-        for i in 0..4 {
+        for (i, slot) in tab_rects.iter_mut().enumerate() {
             let x = tab_bar_rect.x + ins + i as i32 * seg_w;
             let w = if i == 3 {
                 tab_bar_rect.x + tab_bar_rect.w - ins - x
             } else {
                 seg_w
             };
-            tab_rects[i] = Rect::new(x, tab_bar_rect.y + ins, w, tab_bar_rect.h - ins * 2);
+            *slot = Rect::new(x, tab_bar_rect.y + ins, w, tab_bar_rect.h - ins * 2);
         }
     }
 
     let build_dep_rows = |s_cur: &Service,
-                          groups: &[(&str, &str)],
+                          groups: &[(&'static str, &'static str)],
                           exp: &std::collections::HashSet<String>|
      -> Vec<DepRow> {
         let mut rows = Vec::new();
@@ -784,10 +828,11 @@ pub fn show_properties_modal<FLookup, FAction>(
                 continue;
             }
             let is_exp = exp.contains(key);
+            let label_tr = i18n::tr(label);
             rows.push(DepRow {
                 is_group: true,
                 group_key: key.to_string(),
-                label: format!("{label} ({})", list.len()),
+                label: format!("{label_tr} ({})", list.len()),
                 expanded: is_exp,
             });
             if is_exp {
@@ -803,10 +848,15 @@ pub fn show_properties_modal<FLookup, FAction>(
             }
         }
         if rows.is_empty() {
+            let empty_lbl = if i18n::current_locale() == "en" {
+                "<No Dependencies>".into()
+            } else {
+                i18n::tr("(None)").into()
+            };
             rows.push(DepRow {
                 is_group: false,
                 group_key: String::new(),
-                label: "<No Dependencies>".into(),
+                label: empty_lbl,
                 expanded: false,
             });
         }
@@ -903,8 +953,9 @@ pub fn show_properties_modal<FLookup, FAction>(
                   sb_dep_down: &mut Option<VScrollbar>| {
         surf.clear(pal.canvas);
         let b1 = s(1, scale).max(1);
-        let card_rad = s(8, scale);
-        let inp_rad = s(6, scale);
+        let tab_track_rad = pal.pill_rad(tab_bar_rect.w, tab_bar_rect.h, scale);
+        let fh = s(26, scale);
+        let inp_rad = pal.input_rad(pane_w, fh, scale);
 
         // Segmented Pill Tab Bar
         fill_round_rect(
@@ -913,7 +964,7 @@ pub fn show_properties_modal<FLookup, FAction>(
             tab_bar_rect.y,
             tab_bar_rect.w,
             tab_bar_rect.h,
-            card_rad,
+            tab_track_rad,
             pal.chrome,
         );
         stroke_round_rect(
@@ -922,19 +973,21 @@ pub fn show_properties_modal<FLookup, FAction>(
             tab_bar_rect.y,
             tab_bar_rect.w,
             tab_bar_rect.h,
-            card_rad,
+            tab_track_rad,
             b1,
             pal.hairline,
         );
 
         for (i, &lbl) in PROP_TABS.iter().enumerate() {
+            let lbl_tr = i18n::tr(lbl);
             let tr = tab_rects[i];
             let sel = i == active_tab;
             let hov = !sel && tr.contains(mx, my);
+            let tr_rad = pal.pill_rad(tr.w, tr.h, scale);
             if sel {
-                fill_round_rect(surf, tr.x, tr.y, tr.w, tr.h, s(6, scale), pal.accent);
+                fill_round_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, pal.accent);
             } else if hov {
-                fill_round_rect(surf, tr.x, tr.y, tr.w, tr.h, s(6, scale), pal.btn_hover);
+                fill_round_rect(surf, tr.x, tr.y, tr.w, tr.h, tr_rad, pal.btn_hover);
             }
             let role = if sel {
                 FontRole::UiBold
@@ -946,13 +999,15 @@ pub fn show_properties_modal<FLookup, FAction>(
             } else {
                 pal.text_secondary
             };
-            let tw = text.measure_width(lbl, 11.5, scale, role);
-            surf.draw_text(
+            let tw = text.measure_width(lbl_tr, 11.5, scale, role);
+            let tx = tr.x + ((tr.w - tw) / 2).max(s(4, scale));
+            draw_ellipsized(
+                surf,
                 text,
-                tr.x + (tr.w - tw) / 2,
+                tx,
                 tr.y + (tr.h + s(8, scale)) / 2,
-                tr.x + tr.w - s(4, scale),
-                lbl,
+                (tr.w - s(8, scale)).max(8),
+                lbl_tr,
                 11.5,
                 scale,
                 role,
@@ -961,17 +1016,28 @@ pub fn show_properties_modal<FLookup, FAction>(
         }
 
         // Main Content Card
-        fill_round_rect(surf, pane_x, pane_y, pane_w, pane_h, card_rad, pal.card);
-        stroke_round_rect(surf, pane_x, pane_y, pane_w, pane_h, card_rad, b1, pal.hairline);
+        pal.draw_card(surf, pane_x, pane_y, pane_w, pane_h, scale);
 
         let ix = pane_x + s(16, scale);
         let iw = pane_w - s(32, scale);
-        let col1_w = s(112, scale);
+        let col1_max = [
+            "Service name:",
+            "Display name:",
+            "Description:",
+            "Startup type:",
+            "Service status:",
+            "This account:",
+            "Other groups:",
+        ]
+        .into_iter()
+        .map(|k| text.measure_width(i18n::tr(k), 11.5, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0);
+        let col1_w = (col1_max + s(14, scale)).max(s(112, scale)).min(iw / 2);
         let vx = ix + col1_w;
         let vw = iw - col1_w;
         let al = svc.allowed();
         let lh = s(16, scale);
-        let fh = s(26, scale);
 
         r_startup_items.clear();
         r_restart_items.clear();
@@ -982,19 +1048,19 @@ pub fn show_properties_modal<FLookup, FAction>(
             0 => {
                 // ---------------- GENERAL ----------------
                 let mut y = pane_y + s(16, scale);
-                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), "Service name:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), i18n::tr("Service name:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 draw_ellipsized(surf, text, vx, y + s(12, scale), vw, &svc.name, 11.5, scale, FontRole::Mono, pal.text);
                 y += s(24, scale);
 
                 // Display name
-                surf.draw_text(text, ix, y + s(17, scale), vx - s(4, scale), "Display name:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(17, scale), vx - s(4, scale), i18n::tr("Display name:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 fill_round_rect(surf, vx, y, vw, fh, inp_rad, pal.input_bg);
                 stroke_round_rect(surf, vx, y, vw, fh, inp_rad, b1, pal.hairline);
                 draw_ellipsized(surf, text, vx + s(8, scale), y + s(17, scale), vw - s(16, scale), &svc.display, 12.0, scale, FontRole::UiRegular, pal.text);
                 y += fh + s(10, scale);
 
                 // Description multiline box
-                surf.draw_text(text, ix, y + s(14, scale), vx - s(4, scale), "Description:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(14, scale), vx - s(4, scale), i18n::tr("Description:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let dh = s(58, scale);
                 fill_round_rect(surf, vx, y, vw, dh, inp_rad, pal.input_bg);
                 stroke_round_rect(surf, vx, y, vw, dh, inp_rad, b1, pal.hairline);
@@ -1009,7 +1075,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                     if !desc.is_empty() {
                         desc.push('\n');
                     }
-                    desc.push_str(&format!("Package: {}", svc.package));
+                    desc.push_str(&format!("{}: {}", i18n::tr("Package"), svc.package));
                 }
                 let dlines = wrap_lines(text, &desc, vw - s(16, scale), 11.5, scale, FontRole::UiRegular);
                 for (li, line) in dlines.iter().take(3).enumerate() {
@@ -1028,7 +1094,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                 y += dh + s(10, scale);
 
                 // Path to executable
-                surf.draw_text(text, ix, y + s(12, scale), ix + iw, "Path to executable:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), ix + iw, i18n::tr("Path to executable:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 y += s(18, scale);
                 fill_round_rect(surf, ix, y, iw, fh, inp_rad, pal.input_bg);
                 stroke_round_rect(surf, ix, y, iw, fh, inp_rad, b1, pal.hairline);
@@ -1042,7 +1108,7 @@ pub fn show_properties_modal<FLookup, FAction>(
 
                 // Startup type combo
                 let st_ok = al["startup"].0;
-                surf.draw_text(text, ix, y + s(17, scale), vx - s(4, scale), "Startup type:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(17, scale), vx - s(4, scale), i18n::tr("Startup type:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let cb = Rect::new(vx, y, vw, fh);
                 *r_startup_combo = cb;
                 fill_round_rect(surf, cb.x, cb.y, cb.w, cb.h, inp_rad, pal.input_bg);
@@ -1056,13 +1122,14 @@ pub fn show_properties_modal<FLookup, FAction>(
                     if startup_open { s(2, scale).max(2) } else { b1 },
                     if startup_open { pal.accent } else { pal.border_strong },
                 );
+                let st_disp = tr_text(STARTUP_ITEMS[startup_idx]);
                 draw_ellipsized(
                     surf,
                     text,
                     cb.x + s(8, scale),
                     cb.y + s(17, scale),
                     cb.w - s(26, scale),
-                    STARTUP_ITEMS[startup_idx],
+                    &st_disp,
                     12.0,
                     scale,
                     FontRole::UiRegular,
@@ -1095,11 +1162,20 @@ pub fn show_properties_modal<FLookup, FAction>(
                 // Protected / blocked banner if applicable
                 let mut notes = Vec::new();
                 if let Some(ref p) = svc.protected {
-                    notes.push(format!("Warning: {p}."));
+                    let pt = tr_text(p);
+                    if i18n::current_locale() == "en" {
+                        notes.push(format!("Warning: {pt}."));
+                    } else {
+                        notes.push(format!("{}: {pt}.", i18n::tr("Warning")));
+                    }
                 }
                 if !svc.blocks.is_empty() {
                     let ks: Vec<&str> = svc.blocks.keys().map(|k| k.as_str()).collect();
-                    notes.push(format!("Not offered here ({}).", ks.join(", ")));
+                    if i18n::current_locale() == "en" {
+                        notes.push(format!("Not offered here ({}).", ks.join(", ")));
+                    } else {
+                        notes.push(format!("{} ({}).", i18n::tr("Blocked"), ks.join(", ")));
+                    }
                 }
                 if !notes.is_empty() {
                     y += s(6, scale);
@@ -1108,8 +1184,9 @@ pub fn show_properties_modal<FLookup, FAction>(
                     let show_n = nlines.len().min(3);
                     let nh = show_n as i32 * s(14, scale) + s(12, scale);
                     let is_blk = !svc.blocks.is_empty();
-                    fill_round_rect(surf, ix, y, iw, nh, s(6, scale), if is_blk { pal.crimson_bg } else { pal.amber_bg });
-                    stroke_round_rect(surf, ix, y, iw, nh, s(6, scale), b1, if is_blk { pal.crimson_border } else { pal.amber_border });
+                    let note_rad = pal.tile_rad(iw, nh, scale);
+                    fill_round_rect(surf, ix, y, iw, nh, note_rad, if is_blk { pal.crimson_bg } else { pal.amber_bg });
+                    stroke_round_rect(surf, ix, y, iw, nh, note_rad, b1, if is_blk { pal.crimson_border } else { pal.amber_border });
                     for (li, line) in nlines.iter().take(show_n).enumerate() {
                         surf.draw_text(
                             text,
@@ -1131,29 +1208,48 @@ pub fn show_properties_modal<FLookup, FAction>(
                 surf.fill_rect(ix, y, iw, b1, pal.hairline);
                 y += s(10, scale);
 
-                // Service status + live dot
-                let st_word = if svc.status().is_empty() { "Stopped" } else { svc.status() };
-                let dot_col = match svc.status() {
-                    "Running" => pal.emerald,
-                    "Failed" => pal.crimson,
-                    "Paused" | "Stopping" => pal.amber,
-                    "Starting" => pal.accent,
-                    _ => pal.muted_pill_text,
+                // Service status pill + live dot
+                let st_raw = if svc.status().is_empty() { "Stopped" } else { svc.status() };
+                let st_word = i18n::tr(st_raw);
+                let (dot_col, pill_bg, pill_bdr) = match svc.status() {
+                    "Running" => (pal.emerald, pal.emerald_bg, pal.emerald_border),
+                    "Failed" => (pal.crimson, pal.crimson_bg, pal.crimson_border),
+                    "Paused" | "Stopping" => (pal.amber, pal.amber_bg, pal.amber_border),
+                    "Starting" => (pal.accent, pal.accent_soft, pal.accent_border),
+                    _ => (pal.muted_pill_text, pal.muted_pill_bg, pal.muted_pill_border),
                 };
-                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), "Service status:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
-                fill_circle(surf, vx as f32 + s(4, scale) as f32, y as f32 + s(8, scale) as f32, (3.2 * scale).max(2.5), dot_col);
-                surf.draw_text(text, vx + s(13, scale), y + s(12, scale), ix + iw, st_word, 12.0, scale, FontRole::UiBold, dot_col);
-                y += s(24, scale);
+                surf.draw_text(text, ix, y + s(14, scale), vx - s(4, scale), i18n::tr("Service status:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                let sp_h = s(22, scale);
+                let dot_r = (3.0 * scale).max(2.5);
+                let st_tw = text.measure_width(st_word, 11.5, scale, FontRole::UiBold);
+                let sp_w = (s(9, scale) + (dot_r * 2.0).round() as i32 + s(6, scale) + st_tw + s(10, scale)).min(vw);
+                let sp_rad = pal.pill_rad(sp_w, sp_h, scale);
+                fill_round_rect(surf, vx, y, sp_w, sp_h, sp_rad, pill_bg);
+                stroke_round_rect(surf, vx, y, sp_w, sp_h, sp_rad, b1, pill_bdr);
+                fill_circle(surf, vx as f32 + s(9, scale) as f32 + dot_r, y as f32 + sp_h as f32 * 0.5, dot_r, dot_col);
+                draw_ellipsized(
+                    surf,
+                    text,
+                    vx + s(9, scale) + (dot_r * 2.0).round() as i32 + s(6, scale),
+                    y + (sp_h + s(8, scale)) / 2,
+                    (sp_w - s(24, scale)).max(8),
+                    st_word,
+                    11.5,
+                    scale,
+                    FontRole::UiBold,
+                    dot_col,
+                );
+                y += sp_h + s(8, scale);
 
                 // Start / Stop / Pause / Resume row
                 let gap = s(8, scale);
                 let bw = (iw - gap * 3) / 4;
                 let bh = s(28, scale);
                 let labels = [
-                    ("start", "Start", BtnTone::Emerald),
-                    ("stop", "Stop", BtnTone::Crimson),
-                    ("pause", "Pause", BtnTone::Neutral),
-                    ("resume", "Resume", BtnTone::Neutral),
+                    ("start", i18n::tr("Start"), BtnTone::Emerald),
+                    ("stop", i18n::tr("Stop"), BtnTone::Crimson),
+                    ("pause", i18n::tr("Pause"), BtnTone::Neutral),
+                    ("resume", i18n::tr("Resume"), BtnTone::Neutral),
                 ];
                 for (i, &(key, lbl, tone)) in labels.iter().enumerate() {
                     let br = Rect::new(ix + i as i32 * (bw + gap), y, bw, bh);
@@ -1176,7 +1272,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                         let ok = choices[item].0;
                         let hov = ok && ir.contains(mx, my);
                         if hov {
-                            fill_round_rect(surf, ir.x, ir.y, ir.w, ir.h, s(4, scale), pal.accent);
+                            fill_round_rect(surf, ir.x, ir.y, ir.w, ir.h, pal.rad(5, ir.w, ir.h, scale), pal.accent);
                         }
                         let fg = if !ok {
                             pal.text_muted
@@ -1185,14 +1281,15 @@ pub fn show_properties_modal<FLookup, FAction>(
                         } else {
                             pal.text
                         };
-                        surf.draw_text(text, ir.x + s(8, scale), ir.y + s(17, scale), ir.x + ir.w - s(6, scale), item, 12.0, scale, FontRole::UiRegular, fg);
+                        let item_tr = tr_text(item);
+                        draw_ellipsized(surf, text, ir.x + s(8, scale), ir.y + s(17, scale), ir.w - s(16, scale), &item_tr, 12.0, scale, FontRole::UiRegular, fg);
                     }
                 }
             }
             1 => {
                 // ---------------- LOG ON ----------------
                 let mut y = pane_y + s(18, scale);
-                surf.draw_text(text, ix, y + s(12, scale), ix + iw, "Log on as:", 12.0, scale, FontRole::UiBold, pal.text);
+                surf.draw_text(text, ix, y + s(12, scale), ix + iw, i18n::tr("Log on as:"), 12.0, scale, FontRole::UiBold, pal.text);
                 y += s(26, scale);
 
                 let is_local_sys = svc.scope == Scope::System && !svc.dynamic_user && svc.logon() == "Local System";
@@ -1206,18 +1303,21 @@ pub fn show_properties_modal<FLookup, FAction>(
                     }
                 };
                 draw_radio(surf, ix, y + s(1, scale), is_local_sys);
-                surf.draw_text(text, ix + s(22, scale), y + s(12, scale), ix + iw, "Local System account", 12.0, scale, FontRole::UiRegular, pal.text_secondary);
+                surf.draw_text(text, ix + s(22, scale), y + s(12, scale), ix + iw, i18n::tr("Local System account"), 12.0, scale, FontRole::UiRegular, pal.text_secondary);
                 y += s(28, scale);
 
                 draw_radio(surf, ix, y + s(6, scale), !is_local_sys);
-                surf.draw_text(text, ix + s(22, scale), y + s(17, scale), vx - s(4, scale), "This account:", 12.0, scale, FontRole::UiRegular, pal.text_secondary);
-                fill_round_rect(surf, vx, y, vw, fh, inp_rad, pal.input_bg);
-                stroke_round_rect(surf, vx, y, vw, fh, inp_rad, b1, pal.hairline);
+                let this_acct_lbl = i18n::tr("This account:");
+                let acct_field_x = (ix + s(22, scale) + text.measure_width(this_acct_lbl, 12.0, scale, FontRole::UiRegular) + s(10, scale)).max(vx);
+                let acct_field_w = (ix + iw - acct_field_x).max(s(80, scale));
+                surf.draw_text(text, ix + s(22, scale), y + s(17, scale), acct_field_x - s(4, scale), this_acct_lbl, 12.0, scale, FontRole::UiRegular, pal.text_secondary);
+                fill_round_rect(surf, acct_field_x, y, acct_field_w, fh, inp_rad, pal.input_bg);
+                stroke_round_rect(surf, acct_field_x, y, acct_field_w, fh, inp_rad, b1, pal.hairline);
                 let acct = if svc.scope == Scope::User {
                     current_username()
                 } else if svc.dynamic_user {
                     if svc.user.is_empty() {
-                        "(made for each run)".into()
+                        i18n::tr("(made for each run)").into()
                     } else {
                         svc.user.clone()
                     }
@@ -1226,15 +1326,15 @@ pub fn show_properties_modal<FLookup, FAction>(
                 } else {
                     svc.user.clone()
                 };
-                draw_ellipsized(surf, text, vx + s(8, scale), y + s(17, scale), vw - s(16, scale), &acct, 12.0, scale, FontRole::Mono, pal.text);
+                draw_ellipsized(surf, text, acct_field_x + s(8, scale), y + s(17, scale), acct_field_w - s(16, scale), &acct, 12.0, scale, FontRole::Mono, pal.text);
                 y += fh + s(18, scale);
 
-                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), "Group:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), i18n::tr("Group:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let grp = if svc.group.is_empty() { "-" } else { &svc.group };
                 surf.draw_text(text, vx, y + s(12, scale), ix + iw, grp, 12.0, scale, FontRole::Mono, pal.text);
                 y += s(24, scale);
 
-                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), "Other groups:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), vx - s(4, scale), i18n::tr("Other groups:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let others = if svc.supplementary_groups.is_empty() {
                     "-".to_string()
                 } else {
@@ -1243,7 +1343,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                 draw_ellipsized(surf, text, vx, y + s(12, scale), vw, &others, 12.0, scale, FontRole::Mono, pal.text);
                 y += s(30, scale);
 
-                let note = if svc.scope == Scope::User {
+                let note = i18n::tr(if svc.scope == Scope::User {
                     "A service of your own user manager runs as you (systemctl --user). The account is set in the unit file; this window shows it, it does not change it."
                 } else if svc.dynamic_user {
                     "DynamicUser=yes: systemd makes a user of its own for each run of this service and removes it afterwards. The account is set in the unit file; this window shows it, it does not change it."
@@ -1251,7 +1351,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                     "No User= in the unit file: the service runs as root. The account is set in the unit file; this window shows it, it does not change it."
                 } else {
                     "User= in the unit file. The account is set in the unit file; this window shows it, it does not change it."
-                };
+                });
                 for line in wrap_lines(text, note, iw, 11.5, scale, FontRole::UiRegular) {
                     surf.draw_text(text, ix, y + s(12, scale), ix + iw, &line, 11.5, scale, FontRole::UiRegular, pal.text_muted);
                     y += lh;
@@ -1261,15 +1361,26 @@ pub fn show_properties_modal<FLookup, FAction>(
                 // ---------------- RECOVERY (EDITABLE!) ----------------
                 let rec_ok = al["recovery"].0;
                 let mut y = pane_y + s(16, scale);
-                surf.draw_text(text, ix, y + s(12, scale), ix + iw, "Select the computer's response if this service fails.", 12.0, scale, FontRole::UiRegular, pal.text_secondary);
+                draw_ellipsized(surf, text, ix, y + s(12, scale), iw, i18n::tr("Select the computer's response if this service fails."), 12.0, scale, FontRole::UiRegular, pal.text_secondary);
                 y += s(28, scale);
 
-                let r_lbl_w = s(130, scale);
+                let r_lbl_max = [
+                    "After a failure:",
+                    "Restart service after:",
+                    "Give up after:",
+                    "Restarts so far:",
+                    "Last result:",
+                ]
+                .into_iter()
+                .map(|k| text.measure_width(i18n::tr(k), 11.5, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(0);
+                let r_lbl_w = (r_lbl_max + s(14, scale)).max(s(130, scale)).min(iw / 2);
                 let rvx = ix + r_lbl_w;
                 let rvw = iw - r_lbl_w;
 
                 // After a failure combo
-                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), "After a failure:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), i18n::tr("After a failure:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let cb = Rect::new(rvx, y, rvw, fh);
                 *r_restart_combo = cb;
                 fill_round_rect(surf, cb.x, cb.y, cb.w, cb.h, inp_rad, pal.input_bg);
@@ -1289,7 +1400,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                     cb.x + s(8, scale),
                     cb.y + s(17, scale),
                     cb.w - s(26, scale),
-                    RESTART_LABELS[restart_idx].1,
+                    i18n::tr(RESTART_LABELS[restart_idx].1),
                     11.5,
                     scale,
                     FontRole::UiRegular,
@@ -1303,8 +1414,17 @@ pub fn show_properties_modal<FLookup, FAction>(
                 y += fh + s(12, scale);
 
                 // Restart service after:
-                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), "Restart service after:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
-                let r_ra = Rect::new(rvx, y, s(112, scale), fh);
+                let sec_lbl = i18n::tr("seconds");
+                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), i18n::tr("Restart service after:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                let ra_txt = if focus_field == FocusField::RestartAfter {
+                    format!("{restart_sec_str}| {sec_lbl}")
+                } else {
+                    format!("{restart_sec_str} {sec_lbl}")
+                };
+                let ra_w = (text.measure_width(&ra_txt, 12.0, scale, FontRole::UiRegular) + s(24, scale))
+                    .max(s(112, scale))
+                    .min(rvw);
+                let r_ra = Rect::new(rvx, y, ra_w, fh);
                 *r_restart_after = r_ra;
                 let ra_foc = focus_field == FocusField::RestartAfter;
                 fill_round_rect(surf, r_ra.x, r_ra.y, r_ra.w, r_ra.h, inp_rad, pal.input_bg);
@@ -1318,17 +1438,23 @@ pub fn show_properties_modal<FLookup, FAction>(
                     if ra_foc { s(2, scale).max(2) } else { b1 },
                     if ra_foc { pal.accent } else { pal.border_strong },
                 );
-                let ra_txt = if ra_foc {
-                    format!("{restart_sec_str}| seconds")
-                } else {
-                    format!("{restart_sec_str} seconds")
-                };
                 surf.draw_text(text, r_ra.x + s(8, scale), r_ra.y + s(17, scale), r_ra.x + r_ra.w - s(6, scale), &ra_txt, 12.0, scale, FontRole::UiRegular, if rec_ok { pal.text } else { pal.text_muted });
                 y += fh + s(12, scale);
 
                 // Give up after: [burst] starts in [interval]
-                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), "Give up after:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
-                let r_b = Rect::new(rvx, y, s(68, scale), fh);
+                surf.draw_text(text, ix, y + s(17, scale), rvx - s(4, scale), i18n::tr("Give up after:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                let b_txt = if focus_field == FocusField::Burst {
+                    format!("{burst_str}|")
+                } else if burst_str == "0" || burst_str.is_empty() {
+                    i18n::tr("no limit").into()
+                } else {
+                    burst_str.to_string()
+                };
+                let no_lim_w = text.measure_width(i18n::tr("no limit"), 12.0, scale, FontRole::UiRegular);
+                let starts_lbl = i18n::tr("starts in");
+                let si_tw = text.measure_width(starts_lbl, 11.5, scale, FontRole::UiRegular);
+                let b_w = (no_lim_w + s(18, scale)).max(s(68, scale)).min((rvw / 3).max(s(64, scale)));
+                let r_b = Rect::new(rvx, y, b_w, fh);
                 *r_burst = r_b;
                 let b_foc = focus_field == FocusField::Burst;
                 fill_round_rect(surf, r_b.x, r_b.y, r_b.w, r_b.h, inp_rad, pal.input_bg);
@@ -1342,19 +1468,16 @@ pub fn show_properties_modal<FLookup, FAction>(
                     if b_foc { s(2, scale).max(2) } else { b1 },
                     if b_foc { pal.accent } else { pal.border_strong },
                 );
-                let b_txt = if b_foc {
-                    format!("{burst_str}|")
-                } else if burst_str == "0" || burst_str.is_empty() {
-                    "no limit".into()
-                } else {
-                    burst_str.to_string()
-                };
-                surf.draw_text(text, r_b.x + s(8, scale), r_b.y + s(17, scale), r_b.x + r_b.w - s(6, scale), &b_txt, 12.0, scale, FontRole::UiRegular, if rec_ok { pal.text } else { pal.text_muted });
+                draw_ellipsized(surf, text, r_b.x + s(8, scale), r_b.y + s(17, scale), r_b.w - s(14, scale), &b_txt, 12.0, scale, FontRole::UiRegular, if rec_ok { pal.text } else { pal.text_muted });
 
                 let si_x = r_b.x + r_b.w + s(8, scale);
-                surf.draw_text(text, si_x, y + s(17, scale), si_x + s(56, scale), "starts in", 11.5, scale, FontRole::UiRegular, pal.text_secondary);
+                let iv_min_w = s(86, scale);
+                let si_w = si_tw.min((ix + iw - si_x - iv_min_w - s(8, scale)).max(s(36, scale)));
+                draw_ellipsized(surf, text, si_x, y + s(17, scale), si_w, starts_lbl, 11.5, scale, FontRole::UiRegular, pal.text_secondary);
 
-                let r_iv = Rect::new(si_x + s(56, scale), y, s(106, scale), fh);
+                let iv_x = si_x + si_w + s(8, scale);
+                let iv_w = (ix + iw - iv_x).max(s(64, scale));
+                let r_iv = Rect::new(iv_x, y, iv_w, fh);
                 *r_interval = r_iv;
                 let iv_foc = focus_field == FocusField::Interval;
                 fill_round_rect(surf, r_iv.x, r_iv.y, r_iv.w, r_iv.h, inp_rad, pal.input_bg);
@@ -1369,22 +1492,22 @@ pub fn show_properties_modal<FLookup, FAction>(
                     if iv_foc { pal.accent } else { pal.border_strong },
                 );
                 let iv_txt = if iv_foc {
-                    format!("{interval_sec_str}| seconds")
+                    format!("{interval_sec_str}| {sec_lbl}")
                 } else {
-                    format!("{interval_sec_str} seconds")
+                    format!("{interval_sec_str} {sec_lbl}")
                 };
-                surf.draw_text(text, r_iv.x + s(8, scale), r_iv.y + s(17, scale), r_iv.x + r_iv.w - s(6, scale), &iv_txt, 12.0, scale, FontRole::UiRegular, if rec_ok { pal.text } else { pal.text_muted });
+                draw_ellipsized(surf, text, r_iv.x + s(8, scale), r_iv.y + s(17, scale), r_iv.w - s(14, scale), &iv_txt, 12.0, scale, FontRole::UiRegular, if rec_ok { pal.text } else { pal.text_muted });
                 y += fh + s(16, scale);
 
                 // Restarts so far / Last result
-                surf.draw_text(text, ix, y + s(12, scale), rvx - s(4, scale), "Restarts so far:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), rvx - s(4, scale), i18n::tr("Restarts so far:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 surf.draw_text(text, rvx, y + s(12, scale), ix + iw, &svc.n_restarts.to_string(), 12.0, scale, FontRole::Mono, pal.text);
                 y += s(22, scale);
 
-                surf.draw_text(text, ix, y + s(12, scale), rvx - s(4, scale), "Last result:", 11.5, scale, FontRole::UiBold, pal.text_secondary);
+                surf.draw_text(text, ix, y + s(12, scale), rvx - s(4, scale), i18n::tr("Last result:"), 11.5, scale, FontRole::UiBold, pal.text_secondary);
                 let mut res_s = if svc.result.is_empty() { "-".to_string() } else { svc.result.clone() };
                 if svc.exec_main_status != 0 {
-                    res_s.push_str(&format!(" (exit status {})", svc.exec_main_status));
+                    res_s.push_str(&format!(" ({}: {})", i18n::tr("Exit"), svc.exec_main_status));
                 }
                 surf.draw_text(text, rvx, y + s(12, scale), ix + iw, &res_s, 12.0, scale, FontRole::Mono, pal.text);
                 y += s(26, scale);
@@ -1392,15 +1515,19 @@ pub fn show_properties_modal<FLookup, FAction>(
                 // Drop-in note
                 let dp = tilde_home(&dropin_path(svc));
                 let mut note = if rec_ok {
-                    format!("Apply writes these settings to {dp} (a drop-in: the unit file itself is not changed) and reloads systemd.")
+                    if i18n::current_locale() == "en" {
+                        format!("Apply writes these settings to {dp} (a drop-in: the unit file itself is not changed) and reloads systemd.")
+                    } else {
+                        format!("{dp} ({})", i18n::tr("Apply"))
+                    }
                 } else {
-                    al["recovery"].1.clone()
+                    tr_text(&al["recovery"].1).into_owned()
                 };
                 if rec_ok && svc.scope == Scope::System {
-                    note.push_str(" systemd asks for your password (polkit).");
+                    note.push_str(i18n::tr(" systemd asks for your password (polkit)."));
                 }
                 if rec_ok && rec_orig.ours {
-                    note.push_str(" The settings shown come from that file now.");
+                    note.push_str(i18n::tr(" The settings shown come from that file now."));
                 }
                 for line in wrap_lines(text, &note, iw, 11.0, scale, FontRole::UiRegular).iter().take(6) {
                     surf.draw_text(text, ix, y + s(12, scale), ix + iw, line, 11.0, scale, FontRole::UiRegular, pal.text_muted);
@@ -1409,10 +1536,14 @@ pub fn show_properties_modal<FLookup, FAction>(
                 y += s(12, scale);
 
                 // "Use the unit file's settings" button
-                let ub = Rect::new(ix, y, s(195, scale), s(28, scale));
+                let ub_lbl = i18n::tr("Use the unit file's settings");
+                let ub_w = (text.measure_width(ub_lbl, 11.5, scale, FontRole::UiBold) + s(28, scale))
+                    .max(s(195, scale))
+                    .min(iw);
+                let ub = Rect::new(ix, y, ub_w, s(28, scale));
                 *r_unitfile_btn = ub;
                 let ub_en = rec_ok && rec_orig.ours;
-                draw_pill_button(surf, text, ub, "Use the unit file's settings", pal, scale, ub_en, ub_en && ub.contains(mx, my), BtnTone::Neutral);
+                draw_pill_button(surf, text, ub, ub_lbl, pal, scale, ub_en, ub_en && ub.contains(mx, my), BtnTone::Neutral);
 
                 // Restart policy dropdown overlay
                 if restart_open {
@@ -1426,7 +1557,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                         r_restart_items.push(ir);
                         let hov = ir.contains(mx, my);
                         if hov {
-                            fill_round_rect(surf, ir.x, ir.y, ir.w, ir.h, s(4, scale), pal.accent);
+                            fill_round_rect(surf, ir.x, ir.y, ir.w, ir.h, pal.rad(5, ir.w, ir.h, scale), pal.accent);
                         }
                         draw_ellipsized(
                             surf,
@@ -1434,7 +1565,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                             ir.x + s(7, scale),
                             ir.y + s(16, scale),
                             ir.w - s(14, scale),
-                            lbl,
+                            i18n::tr(lbl),
                             11.0,
                             scale,
                             FontRole::UiRegular,
@@ -1448,7 +1579,7 @@ pub fn show_properties_modal<FLookup, FAction>(
                 let mut y = pane_y + s(14, scale);
                 for line in wrap_lines(
                     text,
-                    "Some services depend on other services or units. If a service is stopped or not running properly, dependent services can be affected.",
+                    i18n::tr("Some services depend on other services or units. If a service is stopped or not running properly, dependent services can be affected."),
                     iw,
                     11.5,
                     scale,
@@ -1461,7 +1592,11 @@ pub fn show_properties_modal<FLookup, FAction>(
                     y += s(15, scale);
                 }
                 y += s(8, scale);
-                let h1 = format!("{} depends on:", svc.display);
+                let h1 = if i18n::current_locale() == "en" {
+                    format!("{} depends on:", svc.display)
+                } else {
+                    format!("{}: {}", svc.display, i18n::tr("Dependencies"))
+                };
                 draw_ellipsized(surf, text, ix, y + s(12, scale), iw, &h1, 11.5, scale, FontRole::UiBold, pal.text);
                 y += s(20, scale);
 
@@ -1513,15 +1648,19 @@ pub fn show_properties_modal<FLookup, FAction>(
                     min_hit_w,
                 );
                 if let Some(sb) = *sb_dep_up {
-                    fill_round_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, sb.track_w / 2, pal.scroll_track);
+                    fill_round_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.pill_rad(sb.track_w, sb.track_h, scale), pal.scroll_track);
                     let active = matches!(dep_drag, Some((true, _))) || sb.hit_track(mx, my);
                     let col = if active { pal.scroll_thumb_hover } else { pal.scroll_thumb };
                     let tw = (sb.track_w - s(2, scale)).max(3);
-                    fill_round_rect(surf, sb.track_x + (sb.track_w - tw) / 2, sb.thumb_y, tw, sb.thumb_h, tw / 2, col);
+                    fill_round_rect(surf, sb.track_x + (sb.track_w - tw) / 2, sb.thumb_y, tw, sb.thumb_h, pal.pill_rad(tw, sb.thumb_h, scale), col);
                 }
                 y = r_up.y + r_up.h + s(12, scale);
 
-                let h2 = format!("Dependent on {}:", svc.display);
+                let h2 = if i18n::current_locale() == "en" {
+                    format!("Dependent on {}:", svc.display)
+                } else {
+                    format!("{} ({})", i18n::tr("Dependencies"), svc.display)
+                };
                 draw_ellipsized(surf, text, ix, y + s(12, scale), iw, &h2, 11.5, scale, FontRole::UiBold, pal.text);
                 y += s(20, scale);
 
@@ -1569,11 +1708,11 @@ pub fn show_properties_modal<FLookup, FAction>(
                     min_hit_w,
                 );
                 if let Some(sb) = *sb_dep_down {
-                    fill_round_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, sb.track_w / 2, pal.scroll_track);
+                    fill_round_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.pill_rad(sb.track_w, sb.track_h, scale), pal.scroll_track);
                     let active = matches!(dep_drag, Some((false, _))) || sb.hit_track(mx, my);
                     let col = if active { pal.scroll_thumb_hover } else { pal.scroll_thumb };
                     let tw = (sb.track_w - s(2, scale)).max(3);
-                    fill_round_rect(surf, sb.track_x + (sb.track_w - tw) / 2, sb.thumb_y, tw, sb.thumb_h, tw / 2, col);
+                    fill_round_rect(surf, sb.track_x + (sb.track_w - tw) / 2, sb.thumb_y, tw, sb.thumb_h, pal.pill_rad(tw, sb.thumb_h, scale), col);
                 }
             }
         }
@@ -1592,9 +1731,9 @@ pub fn show_properties_modal<FLookup, FAction>(
             interval_sec_str,
             rec_orig,
         );
-        draw_pill_button(surf, text, r_ok, "OK", pal, scale, true, r_ok.contains(mx, my), BtnTone::Primary);
-        draw_pill_button(surf, text, r_cancel, "Cancel", pal, scale, true, r_cancel.contains(mx, my), BtnTone::Neutral);
-        draw_pill_button(surf, text, r_apply, "Apply", pal, scale, dirty, dirty && r_apply.contains(mx, my), BtnTone::Neutral);
+        draw_pill_button(surf, text, r_ok, ok_lbl, pal, scale, true, r_ok.contains(mx, my), BtnTone::Primary);
+        draw_pill_button(surf, text, r_cancel, cancel_lbl, pal, scale, true, r_cancel.contains(mx, my), BtnTone::Neutral);
+        draw_pill_button(surf, text, r_apply, apply_lbl, pal, scale, dirty, dirty && r_apply.contains(mx, my), BtnTone::Neutral);
 
         let _ = surf.present(conn, win, gc, depth);
         let _ = conn.flush();

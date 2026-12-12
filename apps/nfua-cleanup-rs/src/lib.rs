@@ -11,6 +11,7 @@ mod icons;
 mod model;
 mod restore;
 mod sense;
+mod strings;
 mod theme;
 mod ui;
 
@@ -18,10 +19,12 @@ use std::env;
 use std::process;
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let parsed = match cli::parse_args(&raw_args) {
         Ok(p) => p,

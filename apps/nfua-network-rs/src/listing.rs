@@ -49,6 +49,9 @@ fn dev_json(d: &Device) -> Value {
         "state_text": model::device_state_text(d),
         "dhcp4": dhcp4,
     });
+    if let Some(ref ut) = d.usb_tether {
+        obj["usb_tether"] = json!(ut);
+    }
     if d.kind == "wifi" {
         let nets: Vec<Value> = d
             .networks

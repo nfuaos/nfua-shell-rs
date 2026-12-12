@@ -1,0 +1,1 @@
+{"version": 1, "disk": "/dev/nvme0n1", "erase_disk": true, "filesystem": "btrfs", "encryption": null, "swap": "none", "locale": "en_US.UTF-8", "keyboard": {"layout": "us", "variant": ""}, "timezone": "Etc/UTC", "hostname": "testu-pc", "user": {"full_name": "Test User", "login": "testu", "password": "test", "autologin": false}, "reboot": true}

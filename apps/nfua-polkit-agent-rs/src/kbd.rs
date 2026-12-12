@@ -56,26 +56,44 @@ impl X11XkbLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut c_void, $ty>(p)
                 }};
             }
             Some(Self {
                 handle: h,
-                open_display: sym!(c"XOpenDisplay"),
-                close_display: sym!(c"XCloseDisplay"),
-                connection_number: sym!(c"XConnectionNumber"),
-                pending: sym!(c"XPending"),
-                next_event: sym!(c"XNextEvent"),
-                flush: sym!(c"XFlush"),
-                xkb_get_state: sym!(c"XkbGetState"),
-                xkb_lock_group: sym!(c"XkbLockGroup"),
-                xkb_select_event_details: sym!(c"XkbSelectEventDetails"),
+                open_display: sym!(
+                    c"XOpenDisplay",
+                    unsafe extern "C" fn(*const c_char) -> *mut c_void
+                ),
+                close_display: sym!(c"XCloseDisplay", unsafe extern "C" fn(*mut c_void) -> c_int),
+                connection_number: sym!(
+                    c"XConnectionNumber",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                pending: sym!(c"XPending", unsafe extern "C" fn(*mut c_void) -> c_int),
+                next_event: sym!(
+                    c"XNextEvent",
+                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+                ),
+                flush: sym!(c"XFlush", unsafe extern "C" fn(*mut c_void) -> c_int),
+                xkb_get_state: sym!(
+                    c"XkbGetState",
+                    unsafe extern "C" fn(*mut c_void, c_uint, *mut XkbStateRec) -> c_int
+                ),
+                xkb_lock_group: sym!(
+                    c"XkbLockGroup",
+                    unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_int
+                ),
+                xkb_select_event_details: sym!(
+                    c"XkbSelectEventDetails",
+                    unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_ulong, c_ulong) -> c_int
+                ),
             })
         }
     }
@@ -242,6 +260,25 @@ impl KbdWatcher {
         let changed = fresh != self.layouts;
         self.layouts = fresh;
         self.refresh() || changed
+    }
+
+    /// The X server went away: drop the Xlib display without another call into Xlib (any request
+    /// on a dead connection runs its I/O error handler, which ends the whole process). Only the
+    /// socket is closed; the small Display struct and the loaded library are left as they are.
+    pub fn abandon(&mut self) {
+        if !self.dpy.is_null() {
+            let fd = self.fd();
+            if fd >= 0 {
+                // SAFETY: Closing the socket of our own (now abandoned) Display once.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            self.dpy = std::ptr::null_mut();
+        }
+        if let Some(lib) = self.lib.take() {
+            std::mem::forget(lib);
+        }
     }
 
     pub fn set_caps_override(&mut self, on: bool) {

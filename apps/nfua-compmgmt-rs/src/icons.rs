@@ -13,7 +13,7 @@ use crate::theme_mmc::{MmcPalette, Rgb};
 
 #[derive(Debug, Default)]
 pub struct MmcIcons {
-    cache: HashMap<(String, u32, bool, bool), IconPixmap>,
+    cache: HashMap<(String, u32, bool, Rgb, Rgb, bool), IconPixmap>,
     b64_cache: HashMap<(String, u32), Option<IconPixmap>>,
 }
 
@@ -28,7 +28,7 @@ impl MmcIcons {
 
     pub fn get(&mut self, name: &str, size: u32, pal: &MmcPalette, disabled: bool) -> &IconPixmap {
         let sz = size.max(8);
-        let key = (name.to_string(), sz, pal.light, disabled);
+        let key = (name.to_string(), sz, pal.light, pal.glyph, pal.accent, disabled);
         self.cache.entry(key).or_insert_with(|| {
             let mut pix = render_icon(name, sz, pal);
             if disabled {
@@ -54,7 +54,7 @@ impl MmcIcons {
 }
 
 fn desaturate_disabled(pix: &mut IconPixmap) {
-    for ch in pix.rgba.chunks_exact_mut(4) {
+    for ch in pix.rgba.as_chunks_mut::<4>().0 {
         let a = ch[3];
         if a > 0 {
             let v = (0.3 * ch[0] as f32 + 0.59 * ch[1] as f32 + 0.11 * ch[2] as f32) as i32;
@@ -241,6 +241,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_arc(
         &mut self,
         cx: f32,
@@ -385,6 +386,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_gear(
         &mut self,
         cx: f32,
@@ -663,11 +665,14 @@ pub fn render_icon(name: &str, size: u32, p: &MmcPalette) -> IconPixmap {
                 lw,
             );
         }
-        "wmimgmt" => {
-            let lw = (0.8 * u).max(1.0);
-            c.fill_rect(2.0 * u, 5.0 * u, 12.0 * u, 9.0 * u, p.disk);
-            c.stroke_rect(2.0 * u, 5.0 * u, 12.0 * u, 9.0 * u, lw, p.case_dark);
-            c.draw_gear(8.0 * u, 6.0 * u, 4.5 * u, p.gear, p.gear_dark, 8, 0.2, lw);
+        "msinfo" => {
+            // Monitor with a blue "i" info badge.
+            draw_monitor(&mut c, u, p, 1.0, 1.5, 11.0, 8.0);
+            let lw = (0.7 * u).max(1.0);
+            c.fill_circle(11.5 * u, 11.5 * u, 4.0 * u, (0x2f, 0x7e, 0xd8));
+            c.stroke_circle(11.5 * u, 11.5 * u, 4.0 * u, lw, (0x1b, 0x4f, 0x8a));
+            c.fill_circle(11.5 * u, 9.3 * u, 0.75 * u, (0xff, 0xff, 0xff));
+            c.fill_rect(10.85 * u, 10.6 * u, 1.3 * u, 3.6 * u, (0xff, 0xff, 0xff));
         }
         "folder" => {
             draw_folder(&mut c, u, p);

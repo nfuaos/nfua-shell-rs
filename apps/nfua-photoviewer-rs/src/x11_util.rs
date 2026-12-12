@@ -131,14 +131,12 @@ pub fn set_wm_class(conn: &RustConnection, win: Window, instance: &str, class_na
 pub fn set_wm_normal_hints(
     conn: &RustConnection,
     win: Window,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    min_w: u32,
-    min_h: u32,
+    geom: (i32, i32, u32, u32),
+    min_size: (u32, u32),
     explicit_pos: bool,
 ) {
+    let (x, y, w, h) = geom;
+    let (min_w, min_h) = min_size;
     const US_POSITION: u32 = 1 << 0;
     const P_POSITION: u32 = 1 << 2;
     const P_MIN_SIZE: u32 = 1 << 4;
@@ -286,7 +284,7 @@ pub fn set_net_wm_icon(conn: &RustConnection, win: Window, atoms: &X11Atoms) {
                 let mut data = Vec::with_capacity(2 + (w * h) as usize);
                 data.push(w);
                 data.push(h);
-                for px in rgba.as_raw().chunks_exact(4) {
+                for px in rgba.as_raw().as_chunks::<4>().0 {
                     let argb = ((px[3] as u32) << 24)
                         | ((px[0] as u32) << 16)
                         | ((px[1] as u32) << 8)
@@ -332,7 +330,7 @@ impl ThemedCursors {
         let target_px = (24.0 * scale).round().clamp(24.0, 96.0) as u32;
         let argb_fmt = find_argb32_pictformat(conn);
         let blank = argb_fmt
-            .and_then(|fmt| create_rgba_cursor(conn, root, fmt, 1, 1, 0, 0, &[0, 0, 0, 0]))
+            .and_then(|fmt| create_rgba_cursor(conn, root, fmt, (1, 1), (0, 0), &[0, 0, 0, 0]))
             .unwrap_or(x11rb::NONE);
         let open_hand = argb_fmt
             .and_then(|fmt| load_themed_cursor(conn, root, fmt, &["grab", "openhand", "hand1"], target_px))
@@ -400,12 +398,12 @@ fn create_rgba_cursor(
     conn: &RustConnection,
     root: Window,
     pict_fmt: u32,
-    w: u16,
-    h: u16,
-    hx: u16,
-    hy: u16,
+    size: (u16, u16),
+    hotspot: (u16, u16),
     bgra_premul: &[u8],
 ) -> Option<u32> {
+    let (w, h) = size;
+    let (hx, hy) = hotspot;
     let pixmap = conn.generate_id().ok()?;
     let gc = conn.generate_id().ok()?;
     let pic: Picture = conn.generate_id().ok()?;
@@ -454,7 +452,7 @@ fn load_themed_cursor(
         for &name in names {
             let p = dir.join(name);
             if let Some((w, h, hx, hy, data)) = parse_xcursor_file(&p, target_px) {
-                if let Some(cid) = create_rgba_cursor(conn, root, pict_fmt, w, h, hx, hy, &data) {
+                if let Some(cid) = create_rgba_cursor(conn, root, pict_fmt, (w, h), (hx, hy), &data) {
                     return Some(cid);
                 }
             }
@@ -660,12 +658,7 @@ impl XdndReceiver {
             atoms.text_plain,
             Atom::from(AtomEnum::STRING),
         ];
-        for cand in pref {
-            if offered.contains(&cand) {
-                return Some(cand);
-            }
-        }
-        None
+        pref.into_iter().find(|&cand| offered.contains(&cand))
     }
 
     fn send_status(

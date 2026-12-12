@@ -29,7 +29,7 @@ pub fn encode_net_wm_icon(pixmaps: &[&IconPixmap]) -> Vec<u32> {
         }
         out.push(ic.w);
         out.push(ic.h);
-        for px in ic.rgba[..expected].chunks_exact(4) {
+        for px in ic.rgba[..expected].as_chunks::<4>().0 {
             let a = u32::from(px[3]);
             let r = u32::from(px[0]);
             let g = u32::from(px[1]);

@@ -2,6 +2,7 @@
 //! primitives over `ShmSurface` + `TextEngine`, powered by `nfua_common_rs::modern_ui`.
 
 use crate::theme::{NetPalette, Rgb};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::modern_ui::{
     self, draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect,
@@ -42,15 +43,15 @@ pub fn sc(logical: f32, scale: f32) -> i32 {
 #[inline]
 fn blend_px_clipped(
     buf: &mut [u8],
-    bw: i32,
-    bh: i32,
-    px: i32,
-    py: i32,
-    clip_top: i32,
-    clip_bot: i32,
+    bounds: (i32, i32),
+    pos: (i32, i32),
+    clip: (i32, i32),
     rgb: Rgb,
     cov: f32,
 ) {
+    let (bw, bh) = bounds;
+    let (px, py) = pos;
+    let (clip_top, clip_bot) = clip;
     if px < 0
         || py < 0
         || px >= bw
@@ -82,18 +83,15 @@ fn blend_px_clipped(
 
 pub fn fill_rect_clipped(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: Rect,
     clip_top: i32,
     clip_bot: i32,
     rgb: Rgb,
 ) {
-    let y0 = y.max(clip_top);
-    let y1 = (y + h).min(clip_bot);
-    if y1 > y0 && w > 0 {
-        surf.fill_rect(x, y0, w, y1 - y0, rgb);
+    let y0 = rect.y.max(clip_top);
+    let y1 = (rect.y + rect.h).min(clip_bot);
+    if y1 > y0 && rect.w > 0 {
+        surf.fill_rect(rect.x, y0, rect.w, y1 - y0, rgb);
     }
 }
 
@@ -116,7 +114,7 @@ pub fn fill_rounded_rect_clipped(
     }
     let r = radius.clamp(0, (w.min(h) / 2).max(0));
     if r == 0 {
-        fill_rect_clipped(surf, x, y, w, h, clip_top, clip_bot, col);
+        fill_rect_clipped(surf, Rect::new(x, y, w, h), clip_top, clip_bot, col);
         return;
     }
     let sw = surf.width() as i32;
@@ -174,7 +172,7 @@ pub fn fill_rounded_rect_clipped(
                 (rf + 0.5 - d).clamp(0.0, 1.0)
             };
             if cov > 0.002 {
-                blend_px_clipped(buf, sw, sh, px, py, clip_top, clip_bot, col, cov);
+                blend_px_clipped(buf, (sw, sh), (px, py), (clip_top, clip_bot), col, cov);
             }
         }
     }
@@ -230,14 +228,14 @@ pub fn stroke_rounded_rect_clipped(
             let inner = (sd + t + 0.5).clamp(0.0, 1.0);
             let cov = outer.min(inner);
             if cov > 0.002 {
-                blend_px_clipped(buf, sw, sh, px, py, clip_top, clip_bot, col, cov);
+                blend_px_clipped(buf, (sw, sh), (px, py), (clip_top, clip_bot), col, cov);
             }
         }
     }
 }
 
-/// Draw a Code C — Titanium Neon `12 lpx` elevated card with 12% dark top specular rim,
-/// clipped vertically to `[clip_top, clip_bot)`. Delegates to `modern_ui::draw_card` when unclipped.
+/// Draw a Code C — Titanium Neon `12 lpx` elevated card, clipped vertically to `[clip_top, clip_bot)`.
+/// Delegates to `modern_ui::draw_card` when unclipped.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card_clipped(
     surf: &mut ShmSurface,
@@ -260,7 +258,7 @@ pub fn draw_card_clipped(
     );
 }
 
-/// Draw a Code C `12 lpx` rounded card with custom fill & border colors + 12% dark specular rim.
+/// Draw a Code C `12 lpx` rounded card with custom fill & border colors.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card_tinted_clipped(
     surf: &mut ShmSurface,
@@ -281,19 +279,6 @@ pub fn draw_card_tinted_clipped(
     stroke_rounded_rect_clipped(
         surf, rect.x, rect.y, rect.w, rect.h, r, bw, clip_top, clip_bot, border,
     );
-    if !tok.is_light && rect.w > r * 2 + 4 {
-        let spec = mix_rgb(bg, (255, 255, 255), 0.12);
-        fill_rect_clipped(
-            surf,
-            rect.x + r,
-            rect.y + bw,
-            rect.w - r * 2,
-            bw,
-            clip_top,
-            clip_bot,
-            spec,
-        );
-    }
 }
 
 /// Draw a full-pill (`999 lpx`) status badge with optional leading indicator dot.
@@ -644,6 +629,18 @@ pub fn measure_wrapped_height(
     (lines.len() as i32) * lh
 }
 
+/// Measure width needed for `draw_switch` under the active locale.
+pub fn switch_width(text: &mut TextEngine, scale: f32) -> i32 {
+    let pill_w = sc(44.0, scale);
+    let on_w = text
+        .layout_line(i18n::tr("On"), 12.0, scale, FontRole::UiBold)
+        .width_phys;
+    let off_w = text
+        .layout_line(i18n::tr("Off"), 12.0, scale, FontRole::UiBold)
+        .width_phys;
+    pill_w + sc(16.0, scale) + on_w.max(off_w)
+}
+
 /// Draw a Code C — Titanium Neon smooth full-pill toggle switch (`draw_toggle_switch`) + On/Off label.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_switch(
@@ -700,7 +697,11 @@ pub fn draw_switch(
         );
     }
 
-    let label = if on { "On" } else { "Off" };
+    let label = if on {
+        i18n::tr("On")
+    } else {
+        i18n::tr("Off")
+    };
     let tcol = if enabled {
         pal.text
     } else {
@@ -1050,12 +1051,9 @@ pub fn draw_radio(
             if ring_d < 0.75 {
                 blend_px_clipped(
                     buf,
-                    bw,
-                    bh,
-                    px,
-                    py,
-                    clip_top,
-                    clip_bot,
+                    (bw, bh),
+                    (px, py),
+                    (clip_top, clip_bot),
                     col,
                     (0.5 - ring_d).clamp(0.0, 1.0),
                 );
@@ -1065,12 +1063,9 @@ pub fn draw_radio(
                 if dot_d < 0.75 {
                     blend_px_clipped(
                         buf,
-                        bw,
-                        bh,
-                        px,
-                        py,
-                        clip_top,
-                        clip_bot,
+                        (bw, bh),
+                        (px, py),
+                        (clip_top, clip_bot),
                         col,
                         (0.5 - dot_d).clamp(0.0, 1.0),
                     );
@@ -1182,10 +1177,7 @@ pub fn draw_text_field(
         let caret_y = rect.y + (rect.h - caret_h) / 2;
         fill_rect_clipped(
             surf,
-            caret_x,
-            caret_y,
-            sc(1.2, scale).max(1),
-            caret_h,
+            Rect::new(caret_x, caret_y, sc(1.2, scale).max(1), caret_h),
             clip_top,
             clip_bot,
             pal.accent,
@@ -1303,7 +1295,7 @@ fn draw_segment_aa(
             let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - half;
             if d < 0.75 {
                 let cov = (0.5 - d).clamp(0.0, 1.0);
-                blend_px_clipped(buf, bw, bh, px, py, clip_top, clip_bot, rgb, cov);
+                blend_px_clipped(buf, (bw, bh), (px, py), (clip_top, clip_bot), rgb, cov);
             }
         }
     }

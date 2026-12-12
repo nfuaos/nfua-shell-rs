@@ -28,9 +28,14 @@ use crate::fs_ops::{self, DirEntryItem, FileJobHandle, JobKind, SortBy};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 64;
-const MAX_ZIP_DIRECTORY: u64 = 512 * 1024 * 1024;
-/// Long names and pax records of a tar file; anything larger is an attack or damage.
-const MAX_TAR_META: u64 = 1024 * 1024;
+const MAX_ZIP_DIRECTORY: u64 = 64 * 1024 * 1024;
+/// Cumulative decompressed byte cap for TAR browsing/streaming (blocks tar bombs).
+const MAX_TAR_DECOMPRESSED: u64 = 2 * 1024 * 1024 * 1024;
+/// Long names and pax records of one tar member, all together; anything larger is an attack
+/// or damage.
+const MAX_TAR_META: u64 = 64 * 1024;
+/// Extension headers in front of one tar member.
+const MAX_TAR_META_HEADERS: u32 = 64;
 const MAX_CACHED: usize = 8;
 /// Previews up to this size may live in memory (`$XDG_RUNTIME_DIR`), larger ones go to the disk.
 const MAX_RAM_STAGE: u64 = 256 * 1024 * 1024;
@@ -222,7 +227,7 @@ impl ArchiveIndex {
         if self.members.len() >= MAX_ENTRIES {
             return Err("The archive has too many entries to browse".into());
         }
-        self.ensure_dir(&split_member(&m.rel_path).0.to_string(), m.mtime);
+        self.ensure_dir(split_member(&m.rel_path).0, m.mtime);
         if let Some(&i) = self.by_path.get(&m.rel_path) {
             let old = &mut self.members[i];
             if m.is_dir || !old.is_dir {
@@ -260,7 +265,7 @@ impl ArchiveIndex {
                 self.children.entry(dir.to_string()).or_default();
             }
             None => {
-                self.ensure_dir(&split_member(dir).0.to_string(), mtime);
+                self.ensure_dir(split_member(dir).0, mtime);
                 self.push(ArchiveMember::dir(dir.to_string(), mtime));
             }
         }
@@ -726,74 +731,120 @@ impl Drop for Reaped {
     }
 }
 
-enum TarStream {
+enum TarStreamKind {
     Plain(BufReader<File>),
-    Packed(BufReader<std::process::ChildStdout>, Reaped),
+    /// Decompressed in this process (gzip on zlib-rs, zstd / xz / bzip2 through the system
+    /// libraries), no helper process.
+    Packed(BufReader<Box<dyn Read + Send>>),
+}
+
+struct TarStream {
+    kind: TarStreamKind,
+    bytes_read: u64,
+    limit: u64,
 }
 
 impl TarStream {
     fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_limit(path, MAX_TAR_DECOMPRESSED)
+    }
+
+    fn open_with_limit(path: &Path, limit: u64) -> Result<Self, String> {
         let no = |e: io::Error| format!("The archive cannot be opened: {e}");
         let mut f = File::open(path).map_err(no)?;
         let mut magic = Vec::new();
         Read::by_ref(&mut f).take(6).read_to_end(&mut magic).map_err(no)?;
         f.seek(SeekFrom::Start(0)).map_err(no)?;
-        let (tool, args): (&str, &[&str]) = if magic.starts_with(b"\x1f\x8b") {
-            ("gzip", &["-dc"])
-        } else if magic.starts_with(b"\xfd7zXZ") {
-            ("xz", &["-dc"])
-        } else if magic.starts_with(b"BZh") {
-            ("bzip2", &["-dc"])
-        } else if magic.starts_with(b"\x28\xb5\x2f\xfd") {
-            ("zstd", &["-dc", "--long=31"])
-        } else {
-            return Ok(Self::Plain(BufReader::new(f)));
+        let Some(codec) = nfua_archive_core::codec::Codec::from_magic(&magic) else {
+            return Ok(Self {
+                kind: TarStreamKind::Plain(BufReader::new(f)),
+                bytes_read: 0,
+                limit,
+            });
         };
-        let mut child = Command::new(tool)
-            .args(args)
-            .stdin(f)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("This archive needs '{tool}': {e}"))?;
-        let out = child.stdout.take().ok_or("no pipe")?;
-        Ok(Self::Packed(BufReader::with_capacity(128 * 1024, out), Reaped(child)))
+        let dec = nfua_archive_core::codec::decoder(codec, Box::new(f))
+            .map_err(|e| format!("This archive cannot be unpacked ({}): {e}", codec.name()))?;
+        Ok(Self {
+            kind: TarStreamKind::Packed(BufReader::with_capacity(128 * 1024, dec)),
+            bytes_read: 0,
+            limit,
+        })
+    }
+
+    fn account(&mut self, n: u64) -> io::Result<()> {
+        let next = self.bytes_read.saturating_add(n);
+        if next > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Archive exceeds decompressed size limit",
+            ));
+        }
+        self.bytes_read = next;
+        Ok(())
     }
 
     fn skip(&mut self, n: u64) -> io::Result<()> {
-        match self {
-            Self::Plain(f) => f.seek_relative(i64::try_from(n).map_err(io::Error::other)?),
-            Self::Packed(r, _) => match io::copy(&mut r.take(n), &mut io::sink())? {
-                got if got == n => Ok(()),
-                _ => Err(io::ErrorKind::UnexpectedEof.into()),
-            },
+        match &mut self.kind {
+            TarStreamKind::Plain(f) => f.seek_relative(i64::try_from(n).map_err(io::Error::other)?),
+            TarStreamKind::Packed(_) => {
+                let mut left = n;
+                let mut buf = [0u8; 32 * 1024];
+                while left > 0 {
+                    let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                    let got = self.read(&mut buf[..want])?;
+                    if got == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    left -= got as u64;
+                }
+                Ok(())
+            }
         }
     }
 
-    /// Read what is left and let the decompressor check its own checksum: TAR has none for the
+    /// Read what is left so the decompressor checks its own checksum: TAR has none for the
     /// data, so a damaged `.tar.gz` would otherwise give damaged files without a word.
     fn rest_is_sound(&mut self) -> bool {
-        match self {
-            Self::Plain(_) => true,
-            Self::Packed(r, _) => io::copy(r, &mut io::sink()).is_ok() && self.finished_well(),
+        if matches!(self.kind, TarStreamKind::Plain(_)) {
+            return true;
         }
-    }
-
-    /// The decompressor is done: did it like the file?
-    fn finished_well(&mut self) -> bool {
-        match self {
-            Self::Plain(_) => true,
-            Self::Packed(_, child) => child.0.wait().is_ok_and(|st| st.success()),
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            match self.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
         }
     }
 }
 
 impl Read for TarStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(f) => f.read(buf),
-            Self::Packed(r, _) => r.read(buf),
+        let n = match &mut self.kind {
+            TarStreamKind::Plain(f) => f.read(buf)?,
+            TarStreamKind::Packed(r) => {
+                let rem = self.limit.saturating_sub(self.bytes_read);
+                if rem == 0 {
+                    // Check if stream has any extra byte beyond the cap
+                    let mut probe = [0u8; 1];
+                    return if r.read(&mut probe)? > 0 {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Archive exceeds decompressed size limit",
+                        ))
+                    } else {
+                        Ok(0)
+                    };
+                }
+                let want = buf.len().min(usize::try_from(rem).unwrap_or(usize::MAX));
+                r.read(&mut buf[..want])?
+            }
+        };
+        if matches!(self.kind, TarStreamKind::Packed(_)) && n > 0 {
+            self.account(n as u64)?;
         }
+        Ok(n)
     }
 }
 
@@ -849,9 +900,8 @@ impl TarReader {
         let mut got = 0;
         while got < b.len() {
             match self.src.read(&mut b[got..]).map_err(tar_damaged)? {
-                0 if got == 0 => {
-                    return if self.src.finished_well() { Ok(None) } else { Err(tar_damaged(())) };
-                }
+                // The in-process decoder already failed the read if its checksum was wrong.
+                0 if got == 0 => return Ok(None),
                 0 => return Err(tar_damaged(())),
                 n => got += n,
             }
@@ -870,9 +920,10 @@ impl TarReader {
         self.pad = (512 - size % 512) % 512;
     }
 
-    /// The content of a long-name or pax entry.
-    fn meta(&mut self, size: u64) -> Result<Vec<u8>, String> {
-        if size > MAX_TAR_META {
+    /// The content of a long-name or pax entry; `used` counts every such record of the member.
+    fn meta(&mut self, size: u64, used: &mut u64) -> Result<Vec<u8>, String> {
+        *used = used.saturating_add(size);
+        if *used > MAX_TAR_META {
             return Err(tar_damaged(()));
         }
         self.set_data(size);
@@ -887,6 +938,7 @@ impl TarReader {
         self.skip_rest()?;
         let (mut long_name, mut long_link) = (None, None);
         let mut pax: HashMap<String, String> = HashMap::new();
+        let (mut used, mut headers) = (0u64, 0u32);
         loop {
             let Some(b) = self.block()? else {
                 return Ok(None);
@@ -899,12 +951,18 @@ impl TarReader {
                 return Err(tar_damaged(()));
             }
             let size = tar_number(&b[124..136]);
+            if matches!(b[156], b'L' | b'K' | b'x' | b'g') {
+                headers += 1;
+                if headers > MAX_TAR_META_HEADERS {
+                    return Err(tar_damaged(()));
+                }
+            }
             match b[156] {
-                b'L' => long_name = Some(tar_text(&self.meta(size)?)),
-                b'K' => long_link = Some(tar_text(&self.meta(size)?)),
-                b'x' => pax.extend(parse_pax(&self.meta(size)?)),
+                b'L' => long_name = Some(tar_text(&self.meta(size, &mut used)?)),
+                b'K' => long_link = Some(tar_text(&self.meta(size, &mut used)?)),
+                b'x' => pax.extend(parse_pax(&self.meta(size, &mut used)?)),
                 b'g' => {
-                    self.meta(size)?;
+                    self.meta(size, &mut used)?;
                 }
                 kind => {
                     let mut name = tar_text(&b[..100]);
@@ -1021,7 +1079,7 @@ pub(crate) fn find_7z() -> Result<PathBuf, String> {
 
 fn read_7z(path: &Path) -> Result<ArchiveIndex, String> {
     let out = tool(&find_7z()?)
-        .args(["l", "-slt", "-ba", "-sccUTF-8", "--"])
+        .args(["l", "-slt", "-ba", "-spd", "-sccUTF-8", "--"])
         .arg(path)
         .output()
         .map_err(|e| format!("7z: {e}"))?;
@@ -1163,7 +1221,12 @@ impl OutTree<'_> {
             Err(e)
         };
         // `create_new` never follows a planted link.
-        let mode = if m.executable { 0o777 } else { 0o666 };
+        // Never preserve execute bits on extracted `.desktop` or `.AppImage` files.
+        let strip_exec = target
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage"));
+        let mode = if m.executable && !strip_exec { 0o777 } else { 0o666 };
         let mut out = match OpenOptions::new().write(true).create_new(true).mode(mode).open(&part) {
             Ok(f) => f,
             Err(e) => return Err(format!("{}: {e}", target.display())),
@@ -1287,48 +1350,17 @@ fn extract_zip(archive: &Path, wanted: &Wanted, tree: &mut OutTree) -> Result<()
     if deflated.is_empty() {
         return Ok(());
     }
-    // A gzip file is a deflate stream with a header and a CRC, and gzip reads many in a row: one
-    // process unpacks and checks everything. The known sizes say where each member ends.
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("This archive needs 'gzip': {e}"))?;
-    let (Some(mut to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err("no pipe".into());
-    };
-    let mut child = Reaped(child);
-    let parts: Vec<(u64, u64, u32, u64)> = deflated
-        .iter()
-        .filter_map(|(m, _)| match m.source {
-            Source::Zip { header, crc, .. } => Some((header, m.packed, crc, m.size)),
-            _ => None,
-        })
-        .collect();
-    let feeder = std::thread::spawn(move || -> io::Result<()> {
-        for (header, packed, crc, size) in parts {
-            to.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3])?;
-            io::copy(&mut zip_data(&mut f, header, packed)?, &mut to)?;
-            to.write_all(&crc.to_le_bytes())?;
-            to.write_all(&(size as u32).to_le_bytes())?;
-        }
-        Ok(())
-    });
-    let mut from = BufReader::with_capacity(128 * 1024, from);
+    // Deflate runs in this process (zlib-rs); the CRC of every member is checked.
     for (m, outs) in &deflated {
-        write_all_copies(tree, m, outs, &mut from)?;
+        let Source::Zip { header, crc, .. } = m.source else { continue };
+        let raw = zip_data(&mut f, header, m.packed).map_err(tar_damaged)?;
+        let mut r = Crc(flate2::read::DeflateDecoder::new(raw).take(m.size), 0);
+        write_all_copies(tree, m, outs, &mut r)?;
+        if r.1 != crc {
+            return Err(format!("{}: the archive is damaged", m.rel_path));
+        }
     }
-    let rest = from.read(&mut [0u8; 1]).map_err(tar_damaged)?;
-    drop(from);
-    let fed = feeder.join().is_ok_and(|r| r.is_ok());
-    let ok = child.0.wait().is_ok_and(|st| st.success());
-    if rest == 0 && fed && ok {
-        Ok(())
-    } else {
-        Err(tar_damaged(()))
-    }
+    Ok(())
 }
 
 fn extract_tar(archive: &Path, wanted: &Wanted, tree: &mut OutTree) -> Result<(), String> {
@@ -2164,6 +2196,29 @@ mod tests {
     }
 
     #[test]
+    fn tar_extension_headers_share_one_small_budget() {
+        let t = Tmp::new("paxchain");
+        let rec = |n: usize| {
+            let body = format!(" comment={}\n", "c".repeat(n));
+            let mut len = body.len() + 5;
+            while len != body.len() + len.to_string().len() {
+                len = body.len() + len.to_string().len();
+            }
+            format!("{len}{body}")
+        };
+        let big = rec(40 * 1024);
+        let arc = t.0.join("chain.tar");
+        fs::write(&arc, raw_tar(&[("p", b'x', "", big.as_str()), ("p", b'x', "", big.as_str()), ("f", b'0', "", "x")])).unwrap();
+        assert!(list(&arc, "").is_err(), "two 40 KiB records for one member");
+        let empty: Vec<(&str, u8, &str, &str)> = (0..=MAX_TAR_META_HEADERS).map(|_| ("p", b'x', "", "")).chain([("f", b'0', "", "x")]).collect();
+        fs::write(&arc, raw_tar(&empty)).unwrap();
+        assert!(list(&arc, "").is_err(), "an endless chain of empty records");
+        let ok = rec(30 * 1024);
+        fs::write(&arc, raw_tar(&[("p", b'x', "", ok.as_str()), ("f", b'0', "", "x")])).unwrap();
+        assert_eq!(list(&arc, "").unwrap().len(), 1);
+    }
+
+    #[test]
     fn old_dos_names_and_prefixed_zip() {
         assert_eq!(decode_dos_name(b"caf\x82.txt"), "café.txt");
         assert_eq!(decode_dos_name(b"\x8f\xe0\xa8\xa2\xf5\xe2.txt"), "Привїт.txt");
@@ -2275,5 +2330,32 @@ mod tests {
             fs_ops::run_extract_sync(&arc, &dest).unwrap();
             assert_eq!(fs::read_to_string(dest.join("docs/Нова папка/файл ї.txt")).unwrap(), "глибоко", "{kind}");
         }
+    }
+
+    #[test]
+    fn tar_stream_enforces_decompressed_byte_cap_and_zip_cd_cap_is_64mib() {
+        assert_eq!(MAX_ZIP_DIRECTORY, 64 * 1024 * 1024);
+        assert_eq!(MAX_TAR_DECOMPRESSED, 2 * 1024 * 1024 * 1024);
+
+        let t = Tmp::new("tarcap");
+        let payload = t.0.join("payload.bin");
+        fs::write(&payload, vec![b'A'; 64 * 1024]).unwrap();
+        let tgz = t.0.join("big.tar.gz");
+        let st = Command::new("tar")
+            .args(["--force-local", "-czf"])
+            .arg(&tgz)
+            .arg("-C")
+            .arg(&t.0)
+            .arg("--")
+            .arg("payload.bin")
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // Reading a 64 KiB compressed tar with a 4 KiB decompressed cap must fail closed!
+        let mut stream = TarStream::open_with_limit(&tgz, 4096).unwrap();
+        let mut sink = Vec::new();
+        let res = stream.read_to_end(&mut sink);
+        assert!(res.is_err(), "TarStream must abort when decompressed bytes exceed cap");
     }
 }

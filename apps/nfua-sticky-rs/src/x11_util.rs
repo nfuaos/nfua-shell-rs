@@ -250,11 +250,11 @@ pub fn start_wm_moveresize(
     root: Window,
     win: Window,
     atoms: &X11Atoms,
-    root_x: i32,
-    root_y: i32,
+    root_pos: (i32, i32),
     direction: u32,
     button: u32,
 ) {
+    let (root_x, root_y) = root_pos;
     let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
     let ev = ClientMessageEvent::new(
         32,
@@ -712,13 +712,12 @@ pub fn handle_selection_request(
                     reply_prop = prop;
                 }
             }
-        } else if req.target == atoms.utf8_string
+        } else if (req.target == atoms.utf8_string
             || req.target == atoms.text_plain_utf8
             || req.target == atoms.text_plain
             || req.target == atoms.text_atom
-            || req.target == Atom::from(AtomEnum::STRING)
-        {
-            if conn
+            || req.target == Atom::from(AtomEnum::STRING))
+            && conn
                 .change_property8(
                     PropMode::REPLACE,
                     req.requestor,
@@ -727,9 +726,8 @@ pub fn handle_selection_request(
                     clip.text.as_bytes(),
                 )
                 .is_ok()
-            {
-                reply_prop = prop;
-            }
+        {
+            reply_prop = prop;
         }
     }
 
@@ -753,13 +751,23 @@ pub fn read_clipboard(
     own: &ClipboardData,
     want_html: bool,
 ) -> Option<(String, Option<String>)> {
+    let max_bytes = crate::store::MAX_PASTE_BYTES;
     if let Ok(cookie) = conn.get_selection_owner(atoms.clipboard) {
         if let Ok(rep) = cookie.reply() {
             if rep.owner == win {
                 if own.text.is_empty() && own.html.is_none() {
                     return None;
                 }
-                return Some((own.text.clone(), if want_html { own.html.clone() } else { None }));
+                return Some((
+                    crate::store::truncate_utf8_bytes(&own.text, max_bytes),
+                    if want_html {
+                        own.html
+                            .as_deref()
+                            .map(|h| crate::store::truncate_utf8_bytes(h, max_bytes))
+                    } else {
+                        None
+                    },
+                ));
             }
             if rep.owner == x11rb::NONE {
                 return None;
@@ -767,6 +775,7 @@ pub fn read_clipboard(
         }
     }
 
+    let max_longs = (max_bytes / 4) as u32;
     let fetch = |target: Atom| -> Option<String> {
         let _ = conn.delete_property(win, atoms.xfer_prop);
         conn.convert_selection(win, atoms.clipboard, target, atoms.xfer_prop, x11rb::CURRENT_TIME)
@@ -786,11 +795,12 @@ pub fn read_clipboard(
                             sn.property,
                             AtomEnum::ANY,
                             0,
-                            4 * 1024 * 1024,
+                            max_longs,
                         ) {
                             if let Ok(rep) = c.reply() {
                                 if !rep.value.is_empty() {
-                                    return Some(String::from_utf8_lossy(&rep.value).into_owned());
+                                    let slice = &rep.value[..rep.value.len().min(max_bytes)];
+                                    return Some(String::from_utf8_lossy(slice).into_owned());
                                 }
                             }
                         }

@@ -27,6 +27,11 @@ pub fn hotkeys_file() -> PathBuf {
     session_dir().join("hotkeys.json")
 }
 
+/// Keyboard layouts and the switch key, set again at every sign-in.
+pub fn keyboard_file() -> PathBuf {
+    session_dir().join("keyboard.json")
+}
+
 /// `$XDG_RUNTIME_DIR/nfua-sessiond.sock`.
 pub fn socket_path() -> PathBuf {
     paths::runtime_dir().join("nfua-sessiond.sock")
@@ -36,6 +41,12 @@ pub fn socket_path() -> PathBuf {
 pub fn legacy_shortcuts_xml() -> PathBuf {
     paths::xdg_base(XdgKind::Config)
         .join("xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml")
+}
+
+/// Keyboard layout file of the previous desktop, read once when `keyboard.json` is missing.
+pub fn legacy_keyboard_xml() -> PathBuf {
+    paths::xdg_base(XdgKind::Config)
+        .join("xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml")
 }
 
 /// Every setting `--get` / `--set` / `--keys` knows.
@@ -65,14 +76,23 @@ pub fn key_table() -> KeyTable {
         "xft_rgba",
         KeySpec::word("none", &["none", "rgb", "bgr", "vrgb", "vbgr"], "subpixel order"),
     );
-    t.insert("animations", KeySpec::bool(true, "toolkit animations"));
+    t.insert("animations", KeySpec::bool(false, "toolkit animations (opt-in; off by default for zero-lag responsiveness)"));
     t.insert("hotkeys", KeySpec::bool(true, "grab the global hotkeys"));
-    t.insert("key_repeat_delay", KeySpec::int(0, 0, 5000, "ms before a held key repeats, e.g. 250; 0 = leave as it is"));
-    t.insert("key_repeat_rate", KeySpec::int(0, 0, 250, "repeats per second of a held key, e.g. 40; 0 = leave as it is"));
+    t.insert("key_repeat_delay", KeySpec::int(250, 0, 5000, "ms before a held key repeats (default 250; 0 = leave Xorg default)"));
+    t.insert("key_repeat_rate", KeySpec::int(40, 0, 250, "repeats per second of a held key (default 40; 0 = leave Xorg default)"));
+    t.insert("numlock", KeySpec::word("auto", &["auto", "on", "off"], "Num Lock at sign-in and reload; auto = leave as it is"));
     inputprefs::add_keys(&mut t);
     crate::accessx::add_keys(&mut t);
     t.insert("import_legacy_hotkeys", KeySpec::bool(true, "import old shortcuts once when hotkeys.json is missing"));
-    t.insert("window_manager", KeySpec::text("", 400, true, "window manager command; empty = automatic (next sign-in)"));
+    t.insert("import_legacy_keyboard", KeySpec::bool(true, "import old keyboard layouts once when keyboard.json is missing"));
+    t.insert(
+        "window_manager",
+        KeySpec::word(
+            "",
+            &["", "nfua-wm", "xfwm4"],
+            "window manager; empty = automatic (next sign-in)",
+        ),
+    );
     t.insert("desktop_name", KeySpec::text("NFUA", 60, false, "XDG_CURRENT_DESKTOP when the login did not set it"));
     t.insert("autostart", KeySpec::bool(true, "run XDG autostart entries (next sign-in)"));
     t.insert("autostart_delay_ms", KeySpec::int(500, 0, 60_000, "pause between the shell and autostart"));
@@ -176,6 +196,14 @@ impl SessionConfig {
         KeyRepeat { delay: of("key_repeat_delay"), rate: of("key_repeat_rate") }
     }
 
+    pub fn numlock(&self) -> Option<bool> {
+        match self.text("numlock") {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn millis(&self, key: &str) -> std::time::Duration {
         std::time::Duration::from_millis(self.int(key).max(0) as u64)
     }
@@ -206,14 +234,17 @@ mod tests {
     fn defaults_and_overrides() {
         let empty = SessionConfig::from_map(&Map::new());
         assert_eq!(empty.text("cursor_theme"), "NFUA-Cursors");
-        assert!(empty.flag("animations"));
+        assert!(!empty.flag("animations"), "animations opt-in by default");
         assert_eq!(empty.int("restart_limit"), 8);
+        assert_eq!(empty.numlock(), None);
         assert!(empty.services.is_empty());
-        assert!(!empty.key_repeat().is_set(), "untouched unless asked for");
+        assert_eq!(empty.key_repeat().delay, 250, "snappy key repeat delay by default");
+        assert_eq!(empty.key_repeat().rate, 40, "snappy key repeat rate by default");
 
         let raw = json!({
-            "animations": false,
+            "animations": true,
             "cursor_size": 48,
+            "numlock": "on",
             "xft_rgba": "nonsense",
             "services": [
                 {"name": "nfua-osd", "enabled": false},
@@ -223,11 +254,25 @@ mod tests {
             ]
         });
         let cfg = SessionConfig::from_map(raw.as_object().unwrap());
-        assert!(!cfg.flag("animations"));
+        assert!(cfg.flag("animations"));
         assert_eq!(cfg.int("cursor_size"), 48);
+        assert_eq!(cfg.numlock(), Some(true));
         assert_eq!(cfg.text("xft_rgba"), "none");
         assert_eq!(cfg.services.len(), 2);
         assert!(!cfg.services[0].enabled);
         assert_eq!(cfg.services[1].restart, Some(Restart::Always));
+    }
+
+    #[test]
+    fn window_manager_is_allowlisted() {
+        let bad = json!({"window_manager": "/tmp/evil --shell"});
+        let cfg_bad = SessionConfig::from_map(bad.as_object().unwrap());
+        assert_eq!(cfg_bad.text("window_manager"), "");
+
+        for ok in ["", "nfua-wm", "xfwm4"] {
+            let v = json!({"window_manager": ok});
+            let c = SessionConfig::from_map(v.as_object().unwrap());
+            assert_eq!(c.text("window_manager"), ok);
+        }
     }
 }

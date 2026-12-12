@@ -6,6 +6,7 @@ use crate::gate;
 use crate::model::{self, Rule, RulesDocument, SCHEMA_VERSION};
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -49,46 +50,46 @@ pub fn settings_key_table(include_actions: bool) -> KeyTable {
         KeySpec::word(
             "follow",
             &["follow", "dark", "light"],
-            "window theme (follow/dark/light)",
+            i18n::tr("window theme (follow/dark/light)"),
         ),
     );
     t.insert(
         "pause_on_fullscreen",
         KeySpec::bool(
             true,
-            "auto-pause snippets and macros over fullscreen windows",
+            i18n::tr("auto-pause snippets and macros over fullscreen windows"),
         ),
     );
     t.insert(
         "pause_on_gamemode",
-        KeySpec::bool(true, "auto-pause while NFUA Game Mode is active"),
+        KeySpec::bool(true, i18n::tr("auto-pause while NFUA Game Mode is active")),
     );
     t.insert(
         "paste_restore_clipboard",
         KeySpec::bool(
             true,
-            "restore previous clipboard text after paste expansion",
+            i18n::tr("restore previous clipboard text after paste expansion"),
         ),
     );
     t.insert(
         "rules_file",
         KeySpec::ReadOnly {
             default: json!("~/.config/nfua/macros/rules.json"),
-            why: "rules file path is fixed".into(),
-            help: "rules storage file".into(),
+            why: i18n::tr("rules file path is fixed").into(),
+            help: i18n::tr("rules storage file").into(),
         },
     );
     if include_actions {
         t.insert(
             "reload",
             KeySpec::Action {
-                help: "ask running daemon to reload rules.json".into(),
+                help: i18n::tr("ask running daemon to reload rules.json").into(),
             },
         );
         t.insert(
             "stop_daemon",
             KeySpec::Action {
-                help: "ask running daemon to stop cleanly".into(),
+                help: i18n::tr("ask running daemon to stop cleanly").into(),
             },
         );
     }
@@ -427,7 +428,13 @@ pub fn parse_import_file(file_path: &Path) -> Result<Vec<Rule>, StoreError> {
             "rules": raw,
         });
     }
-    let doc = model::normalize_document_value(&raw).map_err(|e| StoreError::Validation(e.0))?;
+    let mut doc = model::normalize_document_value(&raw).map_err(|e| StoreError::Validation(e.0))?;
+    // Security HIGH #4: imported macro rules ALWAYS start disabled until reviewed & enabled.
+    for r in &mut doc.rules {
+        if let Rule::Macro(m) = r {
+            m.enabled = false;
+        }
+    }
     Ok(doc.rules)
 }
 
@@ -436,9 +443,12 @@ pub struct ImportSummary {
     pub mode: String,
     pub added: usize,
     pub updated: usize,
+    pub skipped: usize,
     pub total: usize,
     pub dry_run: bool,
     pub target: String,
+    pub conflicts: Vec<String>,
+    pub commands: Vec<String>,
 }
 
 impl ImportSummary {
@@ -447,20 +457,57 @@ impl ImportSummary {
             "mode": self.mode,
             "added": self.added,
             "updated": self.updated,
+            "skipped": self.skipped,
             "total": self.total,
             "dry_run": self.dry_run,
             "target": self.target,
+            "conflicts": self.conflicts,
+            "commands": self.commands,
         })
     }
 }
 
+pub fn find_id_conflicts(existing: &[Rule], imported: &[Rule]) -> Vec<(String, String)> {
+    let by_id: HashMap<&str, &str> = existing
+        .iter()
+        .map(|r| (r.id(), r.name()))
+        .collect();
+    let mut out = Vec::new();
+    for r in imported {
+        if let Some(&ex_name) = by_id.get(r.id()) {
+            out.push((r.id().to_string(), ex_name.to_string()));
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 pub fn merge_imported_rules(
     existing: &[Rule],
     imported: &[Rule],
     replace: bool,
 ) -> (Vec<Rule>, ImportSummary) {
+    merge_imported_rules_with_policy(existing, imported, replace, false)
+}
+
+pub fn merge_imported_rules_with_policy(
+    existing: &[Rule],
+    imported: &[Rule],
+    replace: bool,
+    overwrite_conflicts: bool,
+) -> (Vec<Rule>, ImportSummary) {
+    let cmd_lines: Vec<String> = model::collect_imported_commands(imported)
+        .into_iter()
+        .map(|c| format!("[{}] {}: {}", c.step_kind, c.rule_name, c.command))
+        .collect();
+
     if replace {
-        let merged = imported.to_vec();
+        let mut merged = imported.to_vec();
+        for r in &mut merged {
+            if let Rule::Macro(m) = r {
+                m.enabled = false;
+            }
+        }
         let total = merged.len();
         return (
             merged,
@@ -468,9 +515,12 @@ pub fn merge_imported_rules(
                 mode: "replace".into(),
                 added: total,
                 updated: 0,
+                skipped: 0,
                 total,
                 dry_run: false,
                 target: String::new(),
+                conflicts: Vec::new(),
+                commands: cmd_lines,
             },
         );
     }
@@ -483,13 +533,24 @@ pub fn merge_imported_rules(
     let mut merged = existing.to_vec();
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut conflicts = Vec::new();
     for r in imported {
-        if let Some(&idx) = by_id.get(r.id()) {
-            merged[idx] = r.clone();
-            updated += 1;
+        let mut candidate = r.clone();
+        if let Rule::Macro(m) = &mut candidate {
+            m.enabled = false;
+        }
+        if let Some(&idx) = by_id.get(candidate.id()) {
+            if overwrite_conflicts {
+                merged[idx] = candidate;
+                updated += 1;
+            } else {
+                conflicts.push(candidate.id().to_string());
+                skipped += 1;
+            }
         } else {
-            by_id.insert(r.id().to_string(), merged.len());
-            merged.push(r.clone());
+            by_id.insert(candidate.id().to_string(), merged.len());
+            merged.push(candidate);
             added += 1;
         }
     }
@@ -500,17 +561,32 @@ pub fn merge_imported_rules(
             mode: "merge".into(),
             added,
             updated,
+            skipped,
             total,
             dry_run: false,
             target: String::new(),
+            conflicts,
+            commands: cmd_lines,
         },
     )
 }
 
+#[allow(dead_code)]
 pub fn import_file(
     file_path: &Path,
     target_path: Option<&Path>,
     replace: bool,
+    dry_run: bool,
+    env_map: Option<&HashMap<String, String>>,
+) -> Result<(Vec<Rule>, ImportSummary), StoreError> {
+    import_file_with_policy(file_path, target_path, replace, false, dry_run, env_map)
+}
+
+pub fn import_file_with_policy(
+    file_path: &Path,
+    target_path: Option<&Path>,
+    replace: bool,
+    overwrite_conflicts: bool,
     dry_run: bool,
     env_map: Option<&HashMap<String, String>>,
 ) -> Result<(Vec<Rule>, ImportSummary), StoreError> {
@@ -529,7 +605,8 @@ pub fn import_file(
             return Err(StoreError::Corrupt(reason));
         }
     }
-    let (merged, mut summary) = merge_imported_rules(&doc.rules, &imported, replace);
+    let (merged, mut summary) =
+        merge_imported_rules_with_policy(&doc.rules, &imported, replace, overwrite_conflicts);
     summary.dry_run = dry_run;
     summary.target = p.to_string_lossy().into_owned();
     if !dry_run {

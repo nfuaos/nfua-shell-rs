@@ -3,7 +3,7 @@
 //! Reads `/etc/nfua-install/auto.json` and the systemd timer state (`nfua-update.timer`),
 //! validates schedule/what/mode settings, writes user-space preferences and the user-level
 //! `nfua-maker-check.timer`, and applies system settings via `io.github.nfuaos.Install1.SetAuto`.
-//! Strictly refuses live mutations inside automation sessions (`CLAUDE*` etc.).
+//! Strictly refuses live mutations inside automation sessions (agent-session env, see `agent_gate`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -319,7 +319,7 @@ pub fn apply_cli_kv(base: &AutoConfig, pairs: &[String]) -> Result<AutoConfig, S
             "day" => {
                 if let Some(idx) = DAYS_SHORT
                     .iter()
-                    .position(|d| v.len() >= 3 && d.eq_ignore_ascii_case(&v[..3]))
+                    .position(|d| v.get(..3).is_some_and(|p| d.eq_ignore_ascii_case(p)))
                 {
                     cfg.day = idx as u8;
                 } else {
@@ -373,9 +373,11 @@ pub fn apply_settings(cfg: &AutoConfig, prefs: &UserAutoPrefs) -> Result<Value, 
     let tok = deb::new_token();
     let payload = set_auto_payload(cfg, &tok);
     let res = deb::call_helper_method("SetAuto", &payload)?;
-    let _ = save_user_prefs_to(&user_prefs_path(), prefs);
-    let want_maker = cfg.enabled && prefs.maker_updates;
-    let _ = sync_maker_timer_in(&user_systemd_dir(), &default_launcher_path(), cfg, want_maker, true);
+    if deb::helper_ok(&res) {
+        let _ = save_user_prefs_to(&user_prefs_path(), prefs);
+        let want_maker = cfg.enabled && prefs.maker_updates;
+        let _ = sync_maker_timer_in(&user_systemd_dir(), &default_launcher_path(), cfg, want_maker, true);
+    }
     Ok(res)
 }
 

@@ -4,6 +4,7 @@
 //! the window manager keeps answering clients while the menu is open and loses none of its events.
 
 use nfua_common_rs::context_menu::{show_context_menu, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::text::TextEngine;
 use std::io::{Read as _, Write as _};
@@ -52,13 +53,13 @@ pub fn items(can: Can) -> Vec<MenuItem> {
     let item = |c: Choice, label: &str, on: bool| MenuItem::action(c.id(), label).with_enabled(on);
     let mark = if can.above { MenuMark::Check } else { MenuMark::None };
     vec![
-        item(Choice::Restore, "Restore", can.restore),
-        item(Choice::Minimize, "Minimize", can.minimize),
-        item(Choice::Maximize, "Maximize", can.maximize),
+        item(Choice::Restore, i18n::tr("Restore"), can.restore),
+        item(Choice::Minimize, i18n::tr("Minimize"), can.minimize),
+        item(Choice::Maximize, i18n::tr("Maximize"), can.maximize),
         MenuItem::Separator,
-        item(Choice::Above, "Always on Top", true).with_mark(mark),
+        item(Choice::Above, i18n::tr("Always on Top"), true).with_mark(mark),
         MenuItem::Separator,
-        item(Choice::Close, "Close", true).with_shortcut("Alt+F4"),
+        item(Choice::Close, i18n::tr("Close"), true).with_shortcut("Alt+F4"),
     ]
 }
 
@@ -74,6 +75,7 @@ impl Open {
         let (done, mut tell) = UnixStream::pair().ok()?;
         let body = move || {
             let pick = || {
+                i18n::reload_active_locale();
                 let (conn, screen) = x11rb::connect(None).ok()?;
                 let mut text = TextEngine::new(None)?;
                 let mut icons = IconLoader::new();
@@ -115,7 +117,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let want = [("Restore", false), ("Minimize", true), ("Maximize", true), ("Always on Top", true), ("Close", true)];
+        let want = [
+            (i18n::tr("Restore"), false),
+            (i18n::tr("Minimize"), true),
+            (i18n::tr("Maximize"), true),
+            (i18n::tr("Always on Top"), true),
+            (i18n::tr("Close"), true),
+        ];
         assert_eq!(enabled, want.map(|(l, e)| (l.to_string(), e)));
         assert!(menu.iter().any(|i| matches!(i, MenuItem::Action { mark: MenuMark::Check, .. })));
     }

@@ -16,22 +16,26 @@
 //! - Crisp at 100%, 150%, and 200% HiDPI in both Dark and Light modes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
-    draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
+    self, draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernPaletteId, ModernTokens,
 };
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN};
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 use nfua_common_rs::window_geom;
 use nfua_common_rs::xcursor::CursorKind;
 use nfua_common_rs::xkb;
+use serde_json::{Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
 use x11rb::protocol::Event;
@@ -71,8 +75,131 @@ impl IRect {
     }
 }
 
+fn parse_ui_style(s: &str) -> Option<UiStyle> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "classic" | "legacy" | "sharp" | "square" | "0" => Some(UiStyle::Classic),
+        "modern" | "soft_fluent" | "fluent" | "rounded" | "round" | "1" => Some(UiStyle::Modern),
+        _ => None,
+    }
+}
+
+/// Resolve active `UiStyle` (`Modern` rounded vs `Classic` sharp) from env pins or
+/// `theme.json` (`corner_style`, `app_ui_styles.msinfo`, `ui_style`). Defaults to `Modern`.
+pub fn resolve_ui_style() -> UiStyle {
+    resolve_ui_style_from(&theme::theme_file())
+}
+
+pub fn resolve_ui_style_from(path: &Path) -> UiStyle {
+    for var in [
+        "NFUA_MSINFO_CORNERS",
+        "NFUA_SHELL_CORNER_STYLE",
+        "NFUA_SHELL_UI_STYLE",
+    ] {
+        if let Ok(pin) = env::var(var) {
+            if let Some(style) = parse_ui_style(&pin) {
+                return style;
+            }
+        }
+    }
+    let map = config::read(path);
+    if let Some(style) = map
+        .get("corner_style")
+        .and_then(Value::as_str)
+        .and_then(parse_ui_style)
+    {
+        return style;
+    }
+    if let Some(apps) = map.get("app_ui_styles").and_then(Value::as_object) {
+        for key in ["msinfo", "nfua-msinfo"] {
+            if let Some(style) = apps
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(parse_ui_style)
+            {
+                return style;
+            }
+        }
+    }
+    if let Some(style) = map
+        .get("ui_style")
+        .and_then(Value::as_str)
+        .and_then(parse_ui_style)
+    {
+        return style;
+    }
+    UiStyle::Modern
+}
+
+fn ensure_accent_on_surfaces(
+    raw_acc: Rgb,
+    card: Rgb,
+    canvas: Rgb,
+    sidebar: Rgb,
+    min_ratio: f64,
+) -> Rgb {
+    let mut acc = theme::ensure_visible_on_bg(raw_acc, card, min_ratio);
+    if theme::contrast_ratio_rgb(acc, canvas) < min_ratio {
+        acc = theme::ensure_visible_on_bg(acc, canvas, min_ratio);
+    }
+    if theme::contrast_ratio_rgb(acc, sidebar) < min_ratio {
+        acc = theme::ensure_visible_on_bg(acc, sidebar, min_ratio);
+    }
+    let min_c = theme::contrast_ratio_rgb(acc, card)
+        .min(theme::contrast_ratio_rgb(acc, canvas))
+        .min(theme::contrast_ratio_rgb(acc, sidebar));
+    if min_c < min_ratio {
+        let w_min = theme::contrast_ratio_rgb((255, 255, 255), card)
+            .min(theme::contrast_ratio_rgb((255, 255, 255), canvas))
+            .min(theme::contrast_ratio_rgb((255, 255, 255), sidebar));
+        let k_min = theme::contrast_ratio_rgb((0, 0, 0), card)
+            .min(theme::contrast_ratio_rgb((0, 0, 0), canvas))
+            .min(theme::contrast_ratio_rgb((0, 0, 0), sidebar));
+        acc = if w_min >= k_min {
+            (255, 255, 255)
+        } else {
+            (0, 0, 0)
+        };
+    }
+    acc
+}
+
+/// Resolve `ModernTokens` supporting Titanium Neon Dark, Clean Light, built-in `ModernPaletteId`,
+/// Cozy Warm / Pastel `modern_colors` overrides in BOTH light & dark modes, and `UiStyle`.
+pub fn resolve_tokens_with(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+    ui_style: UiStyle,
+) -> ModernTokens {
+    let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+    tok.apply_overrides(overrides);
+
+    tok.accent = ensure_accent_on_surfaces(tok.accent, tok.card, tok.canvas, tok.sidebar, 3.5);
+    tok.accent_ink = theme::contrast_ink(tok.accent);
+    tok.accent_soft = mix_rgb(tok.card, tok.accent, if is_light { 0.14 } else { 0.24 });
+    tok.text = theme::ensure_visible_on_bg(tok.text, tok.card, 7.0);
+    if theme::contrast_ratio_rgb(tok.text, tok.canvas) < 7.0 {
+        tok.text = theme::ensure_visible_on_bg(tok.text, tok.canvas, 7.0);
+    }
+    tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    if theme::contrast_ratio_rgb(tok.muted, tok.sidebar) < 4.5 {
+        tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.sidebar, 4.5);
+    }
+
+    if ui_style == UiStyle::Classic {
+        tok.r_window = 0;
+        tok.r_card = 0;
+        tok.r_input = 0;
+        tok.r_tile = 0;
+        tok.r_pill = 0;
+    }
+    tok
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub ui_style: UiStyle,
     pub tok: ModernTokens,
     pub window: Rgb,
     pub tree: Rgb,
@@ -80,6 +207,7 @@ pub struct Palette {
     pub table_alt: Rgb,
     pub table_header: Rgb,
     pub table_text: Rgb,
+    pub spec_key_text: Rgb,
     pub text: Rgb,
     pub text_dim: Rgb,
     pub chevron: Rgb,
@@ -96,6 +224,7 @@ pub struct Palette {
     pub field_border_hover: Rgb,
     pub field_border_focus: Rgb,
     pub accent: Rgb,
+    pub accent_border: Rgb,
     pub button: Rgb,
     pub button_hover: Rgb,
     pub button_pressed: Rgb,
@@ -113,54 +242,100 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
-        let accent = tok.accent;
-        let field = if light { tok.card } else { tok.card2 };
-        let button = if light { tok.card } else { tok.card2 };
-        let table_alt = mix_rgb(tok.card, tok.card2, 0.55);
-        let selected_inactive = mix_rgb(tok.card, tok.hover, 0.72);
+        Self::for_mode_style(light, accent_hex, resolve_ui_style())
+    }
+
+    pub fn for_mode_style(light: bool, accent_hex: &str, ui_style: UiStyle) -> Self {
+        let palette = modern_ui::current_palette_id();
+        let overrides = modern_ui::current_custom_colors();
+        let tok = resolve_tokens_with(palette, light, accent_hex, &overrides, ui_style);
+        Self::for_tokens(tok, ui_style)
+    }
+
+    pub fn for_tokens(mut tok: ModernTokens, ui_style: UiStyle) -> Self {
+        if ui_style == UiStyle::Classic {
+            tok.r_window = 0;
+            tok.r_card = 0;
+            tok.r_input = 0;
+            tok.r_tile = 0;
+            tok.r_pill = 0;
+        }
+        let light = tok.is_light;
+        let card = tok.card;
+        let accent = ensure_accent_on_surfaces(tok.accent, card, tok.canvas, tok.sidebar, 3.5);
+        tok.accent = accent;
+        tok.accent_ink = theme::contrast_ink(accent);
+        tok.accent_soft = mix_rgb(card, accent, if light { 0.14 } else { 0.24 });
+
+        let field = if light { card } else { tok.card2 };
+        let button = if light { card } else { tok.card2 };
+        let table_alt = mix_rgb(card, tok.card2, if light { 0.72 } else { 0.56 });
+        let selected_inactive = mix_rgb(card, tok.hover, 0.72);
         let button_pressed = mix_rgb(tok.hover, accent, 0.28);
 
-        let (redacted_bg, redacted_border, redacted_fg) = if light {
+        let text = theme::ensure_visible_on_bg(tok.text, tok.canvas, 7.0);
+        let table_text = theme::ensure_visible_on_bg(
+            theme::ensure_visible_on_bg(text, card, 7.0),
+            table_alt,
+            7.0,
+        );
+        let field_text = theme::ensure_visible_on_bg(text, field, 7.0);
+        let row_sel = tok.accent_soft;
+        let row_sel_text = theme::ensure_visible_on_bg(text, row_sel, 4.5);
+        let hover_safe = if theme::contrast_ratio_rgb(text, tok.hover) >= 4.5 {
+            tok.hover
+        } else {
+            mix_rgb(card, text, 0.08)
+        };
+        let text_dim = theme::ensure_visible_on_bg(tok.muted, table_alt, 4.5);
+        let spec_key_text =
+            theme::ensure_visible_on_bg(mix_rgb(text, tok.muted, 0.58), table_alt, 4.5);
+        let accent_border = mix_rgb(tok.border, accent, if light { 0.34 } else { 0.46 });
+
+        let (redacted_bg, redacted_border, redacted_fg_raw) = if light {
             (
-                mix_rgb(tok.card, tok.warning, 0.14),
+                mix_rgb(card, tok.warning, 0.14),
                 mix_rgb(tok.border, tok.warning, 0.42),
-                mix_rgb(tok.warning, (0, 0, 0), 0.36),
+                mix_rgb(tok.warning, (0, 0, 0), 0.38),
             )
         } else {
             (
-                mix_rgb(tok.card, tok.warning, 0.18),
+                mix_rgb(card, tok.warning, 0.18),
                 mix_rgb(tok.border, tok.warning, 0.46),
                 mix_rgb(tok.warning, (255, 255, 255), 0.28),
             )
         };
+        let redacted_fg = theme::ensure_visible_on_bg(redacted_fg_raw, redacted_bg, 4.5);
 
         Self {
+            ui_style,
             tok,
             window: tok.canvas,
-            tree: tok.sidebar,
-            table: tok.card,
+            tree: card,
+            table: card,
             table_alt,
             table_header: tok.card2,
-            table_text: tok.text,
-            text: tok.text,
-            text_dim: tok.muted,
-            chevron: tok.muted,
+            table_text,
+            spec_key_text,
+            text,
+            text_dim,
+            chevron: text_dim,
             line: tok.border,
             border: tok.border,
-            hover: tok.hover,
-            row_sel: tok.accent_soft,
-            row_sel_text: tok.text,
+            hover: hover_safe,
+            row_sel,
+            row_sel_text,
             selected_inactive,
             find_bar: tok.sidebar,
             field,
-            field_text: tok.text,
+            field_text,
             field_border: tok.border,
             field_border_hover: tok.border_strong,
             field_border_focus: accent,
             accent,
+            accent_border,
             button,
-            button_hover: tok.hover,
+            button_hover: hover_safe,
             button_pressed,
             button_border: tok.border,
             button_border_hover: tok.border_strong,
@@ -172,6 +347,14 @@ impl Palette {
             redacted_fg,
             scroll_handle: tok.border,
             scroll_handle_hover: tok.border_strong,
+        }
+    }
+
+    pub fn rad(&self, logical_r: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.ui_style == UiStyle::Classic {
+            0
+        } else {
+            ModernTokens::radius_px(logical_r, w, h, scale)
         }
     }
 }
@@ -211,7 +394,7 @@ pub enum HeroCardKind {
 
 #[derive(Debug, Clone)]
 pub struct HeroCard {
-    pub label: &'static str,
+    pub label: String,
     pub primary: String,
     pub secondary: String,
     pub copy_value: String,
@@ -236,6 +419,7 @@ pub struct Layout {
     pub note_rect: IRect,
 
     pub tree_outer: IRect,
+    pub tree_card: IRect,
     pub tree_inner: IRect,
     pub tree_vscroll: IRect,
     pub splitter: IRect,
@@ -250,6 +434,7 @@ pub struct Layout {
     pub table_body: IRect,
     pub table_vscroll: IRect,
     pub table_hscroll: IRect,
+    pub row_copy_btn: Option<(usize, IRect)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +453,7 @@ pub enum HoverTarget {
     HeroCard(usize),
     TreeRow(usize),
     TableRow(usize),
+    RowCopyBtn(usize),
     TreeVThumb,
     TableVThumb,
     TableHThumb,
@@ -330,12 +516,24 @@ pub struct AppState {
     pub last_table_click: Option<(usize, Instant)>,
     pub light: bool,
     pub accent: String,
+    pub ui_style: UiStyle,
     pub scale: f32,
+    pub row_copy_btn_w: i32,
     pub layout: Layout,
 }
 
 impl AppState {
     pub fn new(src: Src, scale: f32, light: bool, accent: String) -> Self {
+        Self::new_with_style(src, scale, light, accent, resolve_ui_style())
+    }
+
+    pub fn new_with_style(
+        src: Src,
+        scale: f32,
+        light: bool,
+        accent: String,
+        ui_style: UiStyle,
+    ) -> Self {
         let flat_pages = info::walk_tree(&info::tree());
         let mut page_index = HashMap::new();
         for (i, fp) in flat_pages.iter().enumerate() {
@@ -385,7 +583,9 @@ impl AppState {
             last_table_click: None,
             light,
             accent,
+            ui_style,
             scale: scale.max(0.5),
+            row_copy_btn_w: 0,
             layout: Layout::default(),
         };
         st.show_page(PageId::SystemSummary);
@@ -409,7 +609,7 @@ impl AppState {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::for_mode(self.light, &self.accent)
+        Palette::for_mode_style(self.light, &self.accent, self.ui_style)
     }
 
     pub fn page(&self, id: PageId) -> &FlatPage {
@@ -499,6 +699,7 @@ impl AppState {
         }
         let sum = self.rows_for(PageId::SystemSummary);
         let disp = self.rows_for(PageId::Display);
+        let is_en = i18n::current_locale() == "en";
 
         let find_val = |rows: &[Vec<String>], key: &str| -> String {
             rows.iter()
@@ -509,35 +710,38 @@ impl AppState {
         };
 
         // 1. OS & Kernel
-        let os_name = find_val(&sum, "OS Name");
+        let os_name = i18n::tr_dyn(&find_val(&sum, "OS Name")).into_owned();
         let ver_raw = find_val(&sum, "Version");
-        let desktop = find_val(&sum, "Desktop");
+        let desktop = i18n::tr_dyn(&find_val(&sum, "Desktop")).into_owned();
         let kernel_short = ver_raw
             .split("(kernel ")
             .nth(1)
             .and_then(|s| s.strip_suffix(')'))
             .map(str::trim)
             .unwrap_or("");
-        let os_secondary = if !kernel_short.is_empty() && desktop != secrets::NOT_AVAILABLE {
-            format!("Kernel {kernel_short} · {desktop}")
+        let k_lbl = i18n::tr("Kernel");
+        let os_secondary = if !kernel_short.is_empty() && desktop != i18n::tr(secrets::NOT_AVAILABLE) {
+            format!("{k_lbl} {kernel_short} · {desktop}")
         } else if !kernel_short.is_empty() {
-            format!("Kernel {kernel_short}")
+            format!("{k_lbl} {kernel_short}")
         } else {
             ver_raw.clone()
         };
-        let os_copy = format!("OS & Kernel: {os_name} ({os_secondary})");
+        let os_copy = format!("{}: {os_name} ({os_secondary})", i18n::tr("OS & KERNEL"));
 
         // 2. Processor
         let proc_raw = find_val(&sum, "Processor");
         let x86_lvl_raw = find_val(&sum, "x86-64 Level");
         let x86_lvl = x86_lvl_raw.split(':').next().unwrap_or("").trim();
         let mut proc_parts = proc_raw.split(", ");
-        let cpu_model = proc_parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(secrets::NOT_AVAILABLE)
-            .to_string();
+        let cpu_model = i18n::tr_dyn(
+            proc_parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(secrets::NOT_AVAILABLE),
+        )
+        .into_owned();
         let mut proc_meta = Vec::new();
         let mut mhz_s: Option<String> = None;
         let mut cores_s: Option<String> = None;
@@ -545,10 +749,10 @@ impl AppState {
             let t = seg.trim();
             if t.ends_with("Core(s)") {
                 let n = t.trim_end_matches("Core(s)").trim();
-                cores_s = Some(format!("{n} Cores"));
+                cores_s = Some(format!("{n} {}", i18n::tr("Cores")));
             } else if t.ends_with("Mhz") || t.ends_with("MHz") {
                 let n = t.trim_end_matches("Mhz").trim_end_matches("MHz").trim();
-                mhz_s = Some(format!("{n} MHz"));
+                mhz_s = Some(format!("{n} {}", i18n::tr("MHz")));
             }
         }
         if let Some(c) = cores_s {
@@ -558,41 +762,58 @@ impl AppState {
             proc_meta.push(m);
         }
         if !x86_lvl.is_empty() && x86_lvl != secrets::NOT_AVAILABLE {
-            proc_meta.push(x86_lvl.to_string());
+            proc_meta.push(i18n::tr_dyn(x86_lvl).into_owned());
         }
         let proc_secondary = if proc_meta.is_empty() {
-            find_val(&sum, "System Type")
+            i18n::tr_dyn(&find_val(&sum, "System Type")).into_owned()
         } else {
             proc_meta.join(" · ")
         };
-        let proc_copy = format!("Processor: {proc_raw}");
+        let proc_copy = format!("{} {proc_raw}", i18n::tr("Processor:"));
 
         // 3. Memory
-        let installed = find_val(&sum, "Installed Physical Memory (RAM)");
-        let total_mem = find_val(&sum, "Total Physical Memory");
-        let avail_mem = find_val(&sum, "Available Physical Memory");
-        let mem_primary = if installed != secrets::NOT_AVAILABLE {
+        let installed_raw = find_val(&sum, "Installed Physical Memory (RAM)");
+        let total_mem_raw = find_val(&sum, "Total Physical Memory");
+        let avail_mem_raw = find_val(&sum, "Available Physical Memory");
+        let installed = i18n::tr_dyn(&installed_raw).into_owned();
+        let total_mem = i18n::tr_dyn(&total_mem_raw).into_owned();
+        let avail_mem = i18n::tr_dyn(&avail_mem_raw).into_owned();
+        let mem_primary = if installed_raw != secrets::NOT_AVAILABLE {
             format!("{installed} RAM")
         } else {
             total_mem.clone()
         };
-        let mem_secondary = if avail_mem != secrets::NOT_AVAILABLE && total_mem != secrets::NOT_AVAILABLE {
-            format!("{avail_mem} free · {total_mem} total")
-        } else if avail_mem != secrets::NOT_AVAILABLE {
-            format!("{avail_mem} available")
+        let mem_secondary = if avail_mem_raw != secrets::NOT_AVAILABLE && total_mem_raw != secrets::NOT_AVAILABLE {
+            if is_en {
+                format!("{avail_mem} free · {total_mem} total")
+            } else {
+                format!(
+                    "{avail_mem} {} · {total_mem} {}",
+                    i18n::tr("Free").to_lowercase(),
+                    i18n::tr("Total").to_lowercase()
+                )
+            }
+        } else if avail_mem_raw != secrets::NOT_AVAILABLE {
+            if is_en {
+                format!("{avail_mem} available")
+            } else {
+                format!("{avail_mem} ({})", i18n::tr("Available").to_lowercase())
+            }
         } else {
             total_mem.clone()
         };
-        let mem_copy = format!("Memory: {mem_primary} ({mem_secondary})");
+        let mem_copy = format!("{}: {mem_primary} ({mem_secondary})", i18n::tr("Memory"));
 
         // 4. Graphics
-        let gpu_name = disp
-            .iter()
-            .find(|r| r.first().map(String::as_str) == Some("Name"))
-            .and_then(|r| r.get(1))
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| secrets::NOT_AVAILABLE.to_string());
+        let gpu_name = i18n::tr_dyn(
+            disp.iter()
+                .find(|r| r.first().map(String::as_str) == Some("Name"))
+                .and_then(|r| r.get(1))
+                .filter(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or(secrets::NOT_AVAILABLE),
+        )
+        .into_owned();
         let res_str = disp
             .iter()
             .find(|r| {
@@ -610,38 +831,39 @@ impl AppState {
             .filter(|s| !s.is_empty() && s.as_str() != secrets::NOT_AVAILABLE)
             .cloned()
             .unwrap_or_default();
+        let drv_lbl = i18n::tr("Driver");
         let gpu_secondary = match (!res_str.is_empty(), !drv_ver.is_empty()) {
-            (true, true) => format!("{res_str} · Driver {drv_ver}"),
+            (true, true) => format!("{res_str} · {drv_lbl} {drv_ver}"),
             (true, false) => res_str,
-            (false, true) => format!("Driver {drv_ver}"),
-            (false, false) => "Display adapter".to_string(),
+            (false, true) => format!("{drv_lbl} {drv_ver}"),
+            (false, false) => i18n::tr("Display adapter").to_string(),
         };
-        let gpu_copy = format!("Graphics: {gpu_name} ({gpu_secondary})");
+        let gpu_copy = format!("{} {gpu_name} ({gpu_secondary})", i18n::tr("Graphics:"));
 
         self.hero_cards = Some([
             HeroCard {
-                label: "OS & KERNEL",
+                label: i18n::tr("OS & KERNEL").to_string(),
                 primary: os_name,
                 secondary: os_secondary,
                 copy_value: os_copy,
                 kind: HeroCardKind::OsKernel,
             },
             HeroCard {
-                label: "PROCESSOR",
+                label: i18n::tr("Processor").to_uppercase(),
                 primary: cpu_model,
                 secondary: proc_secondary,
                 copy_value: proc_copy,
                 kind: HeroCardKind::Processor,
             },
             HeroCard {
-                label: "MEMORY",
+                label: i18n::tr("Memory").to_uppercase(),
                 primary: mem_primary,
                 secondary: mem_secondary,
                 copy_value: mem_copy,
                 kind: HeroCardKind::Memory,
             },
             HeroCard {
-                label: "GRAPHICS",
+                label: i18n::tr("Graphics").to_uppercase(),
                 primary: gpu_name,
                 secondary: gpu_secondary,
                 copy_value: gpu_copy,
@@ -686,12 +908,18 @@ impl AppState {
         let pg = self.page(id);
         self.note_text = if id == PageId::LoadedModules {
             if let Some(ref pid) = self.modules_pid {
-                format!("Shared libraries of process {pid}.")
+                if i18n::current_locale() == "en" {
+                    format!("Shared libraries of process {pid}.")
+                } else {
+                    format!("{}: PID {pid}.", i18n::tr("Loaded Modules"))
+                }
             } else {
-                pg.note.to_string()
+                i18n::tr(pg.note).to_string()
             }
+        } else if pg.note.is_empty() {
+            String::new()
         } else {
-            pg.note.to_string()
+            i18n::tr(pg.note).to_string()
         };
         self.ensure_tree_selection_visible();
     }
@@ -848,14 +1076,18 @@ impl AppState {
         let max_w = self.px(320.0);
         let pad = self.px(28.0);
 
-        for c in 0..ncols {
-            let mut w = text.measure_width(cols[c], 11.5, self.scale, FontRole::UiBold) + pad;
+        for (c, col_title) in cols.iter().enumerate() {
+            let disp_col = i18n::tr_dyn(col_title);
+            let mut w = text.measure_width(disp_col.as_ref(), 11.5, self.scale, FontRole::UiBold) + pad;
             for r in self.current_rows.iter().take(200) {
                 if let Some(val) = r.get(c) {
+                    let disp_owned;
                     let display_val = if val == secrets::HIDDEN || val == secrets::HIDDEN_PART {
-                        "•••• (redacted)   "
+                        disp_owned = format!("{}   ", i18n::tr("•••• (redacted)"));
+                        disp_owned.as_str()
                     } else {
-                        val.as_str()
+                        disp_owned = i18n::tr_dyn(val).into_owned();
+                        disp_owned.as_str()
                     };
                     let vw =
                         text.measure_width(display_val, FONT_LOGICAL_PX, self.scale, FontRole::UiRegular)
@@ -942,15 +1174,15 @@ impl AppState {
 
     pub fn find_btn_label(&self) -> &'static str {
         if self.find_state.is_some() {
-            "Find Next"
+            i18n::tr("Find Next")
         } else {
-            "Find"
+            i18n::tr("Find")
         }
     }
 
     pub fn find_next(&mut self) -> Option<(PageId, Option<usize>)> {
         let trimmed = self.find_text.trim().to_string();
-        let query = trimmed.to_ascii_lowercase();
+        let query = trimmed.to_lowercase();
         if query.is_empty() {
             return None;
         }
@@ -973,7 +1205,9 @@ impl AppState {
             };
             let mut hits = Vec::new();
             for fp in search_pages {
-                if fp.name.to_ascii_lowercase().contains(&query) {
+                if fp.name.to_lowercase().contains(&query)
+                    || i18n::tr(fp.name).to_lowercase().contains(&query)
+                {
                     hits.push((fp.id, None));
                 }
                 if self.find_only_names {
@@ -982,9 +1216,10 @@ impl AppState {
                 if !fp.columns.is_empty() {
                     let rows = self.rows_for(fp.id);
                     for (ri, r) in rows.iter().enumerate() {
-                        if r.iter()
-                            .any(|cell| cell.to_ascii_lowercase().contains(&query))
-                        {
+                        if r.iter().any(|cell| {
+                            cell.to_lowercase().contains(&query)
+                                || i18n::tr_dyn(cell).to_lowercase().contains(&query)
+                        }) {
                             hits.push((fp.id, Some(ri)));
                         }
                     }
@@ -1008,7 +1243,11 @@ impl AppState {
             }
         };
         let Some((page_id, row_opt)) = next_hit else {
-            self.note_text = format!("Search complete: no more matches for \"{trimmed}\".");
+            self.note_text = if i18n::current_locale() == "en" {
+                format!("Search complete: no more matches for \"{trimmed}\".")
+            } else {
+                format!("{}: \"{trimmed}\"", i18n::tr("No matches"))
+            };
             let _ = total;
             return None;
         };
@@ -1027,7 +1266,11 @@ impl AppState {
                 self.pending_reveal_row = Some(ri);
             }
         }
-        self.note_text = format!("Match {match_num} of {total}.");
+        self.note_text = if i18n::current_locale() == "en" {
+            format!("Match {match_num} of {total}.")
+        } else {
+            format!("{}: {match_num} / {total}", i18n::tr("Find"))
+        };
         Some((page_id, row_opt))
     }
 
@@ -1117,6 +1360,36 @@ impl AppState {
         lines.join("\n")
     }
 
+    /// Copy a single scrubbed row (preserving secret redaction).
+    pub fn copy_single_row_text(&self, ri: usize) -> String {
+        self.current_rows
+            .get(ri)
+            .map(|r| r.join("\t"))
+            .unwrap_or_default()
+    }
+
+    /// Bounding box for the inline row `"Copy"` pill inside `body`, when visible & wide enough.
+    pub fn calc_row_copy_btn(&self, ri: usize, body: IRect) -> Option<IRect> {
+        let row = self.current_rows.get(ri)?;
+        if row.iter().all(|c| c.is_empty()) || body.w < self.px(170.0) || body.h <= 0 {
+            return None;
+        }
+        let row_h = self.table_row_h();
+        let ry = body.y + (ri as i32) * row_h - self.table_scroll_y;
+        if ry < body.y - self.px(2.0) || ry + row_h > body.y + body.h + self.px(3.0) {
+            return None;
+        }
+        let btn_w = if self.row_copy_btn_w > 0 {
+            self.row_copy_btn_w
+        } else {
+            self.px(54.0)
+        };
+        let btn_h = self.px(20.0).min(row_h - self.px(6.0)).max(14);
+        let btn_x = body.x + body.w - btn_w - self.px(10.0);
+        let btn_y = ry + (row_h - btn_h) / 2;
+        Some(IRect::new(btn_x, btn_y, btn_w, btn_h))
+    }
+
     pub fn select_all(&mut self) {
         if self.focus == FocusZone::FindEdit {
             self.find_sel_anchor = Some(0);
@@ -1154,16 +1427,19 @@ impl AppState {
             let tw = text.measure_width(label, 11.5, s, FontRole::UiBold);
             (tw + px(38.0)).max(px(74.0))
         };
-        let refresh_w = pill_w(text, "Refresh");
-        let export_w = pill_w(text, "Export…");
-        let copy_w = pill_w(text, "Copy");
+        let refresh_w = pill_w(text, i18n::tr("Refresh"));
+        let export_w = pill_w(text, i18n::tr("Export…"));
+        let copy_w = pill_w(text, i18n::tr("Copy"));
+        self.row_copy_btn_w =
+            (text.measure_width(i18n::tr("Copy"), 10.0, s, FontRole::UiBold) + px(26.0))
+                .max(px(54.0));
 
         let btn_refresh = IRect::new(btn_more.x - btn_gap - refresh_w, btn_y, refresh_w, btn_h);
         let btn_export = IRect::new(btn_refresh.x - btn_gap - export_w, btn_y, export_w, btn_h);
         let btn_copy = IRect::new(btn_export.x - btn_gap - copy_w, btn_y, copy_w, btn_h);
 
         // Left title footprint + live search box in remaining header width
-        let title_w = text.measure_width(TITLE, 15.0, s, FontRole::UiBold);
+        let title_w = text.measure_width(i18n::tr(TITLE), 15.0, s, FontRole::UiBold);
         let left_end = h_pad_x + px(26.0) + px(10.0) + title_w + px(18.0);
         let right_start = btn_copy.x - px(14.0);
         let avail_search_w = (right_start - left_end).max(0);
@@ -1212,9 +1488,13 @@ impl AppState {
             let find_w = (text.measure_width(self.find_btn_label(), 11.5, s, FontRole::UiBold)
                 + px(24.0))
             .max(px(74.0));
-            let close_w =
-                (text.measure_width("Close Find", 11.5, s, FontRole::UiRegular) + px(22.0))
-                    .max(px(78.0));
+            let close_w = (text.measure_width(
+                i18n::tr("Close Find"),
+                11.5,
+                s,
+                FontRole::UiRegular,
+            ) + px(22.0))
+            .max(px(78.0));
 
             find_btn = IRect::new(fb_pad, fb_y, find_w, fb_btn_h);
             close_find_btn = IRect::new(win_w - fb_pad - close_w, fb_y, close_w, fb_btn_h);
@@ -1222,13 +1502,13 @@ impl AppState {
             let chk_box = px(15.0);
             let chk_sp = px(6.0);
             let chk1_tw = text.measure_width(
-                "Selected category only",
+                i18n::tr("Selected category only"),
                 11.5,
                 s,
                 FontRole::UiRegular,
             );
             let chk2_tw = text.measure_width(
-                "Category names only",
+                i18n::tr("Category names only"),
                 11.5,
                 s,
                 FontRole::UiRegular,
@@ -1250,7 +1530,7 @@ impl AppState {
             note_rect = IRect::new(note_x, fb_y, note_w, fb_btn_h);
         }
 
-        // 3. Main split area (Sidebar + Right Canvas)
+        // 3. Main split area (Elevated Category Tree Card on Left + Right Canvas)
         let content_y = header_h + findbar_h;
         let content_h = (win_h - content_y).max(px(60.0));
         let max_tree = (win_w - px(260.0)).max(px(140.0));
@@ -1260,16 +1540,26 @@ impl AppState {
         let tree_outer = IRect::new(0, content_y, tree_w, content_h);
         let splitter = IRect::new(tree_w - px(3.0), content_y, px(6.0).max(4), content_h);
 
+        let c_pad_top = px(14.0);
+        let c_pad_bot = px(16.0);
+        let tree_card_x = tree_outer.x + px(14.0);
+        let tree_card_w = (tree_outer.w - px(14.0) - px(6.0)).max(px(100.0));
+        let tree_card_y = tree_outer.y + c_pad_top;
+        let tree_card_h = (tree_outer.h - c_pad_top - c_pad_bot).max(px(64.0));
+        let tree_card = IRect::new(tree_card_x, tree_card_y, tree_card_w, tree_card_h);
+
         let sb_w = px(10.0).max(6);
         let tree_row_h = self.tree_row_h();
         let vis_count = self.visible_tree_nodes().len() as i32;
-        let tree_pad_v = px(8.0);
-        let tree_inner_h = (content_h - 2 * tree_pad_v).max(1);
+        let tree_hdr_h = px(30.0).max(22);
+        let tree_pad_bot = px(6.0);
+        let tree_inner_h =
+            (tree_card.h - 2 * px1 - tree_hdr_h - px(4.0) - tree_pad_bot).max(1);
         let tree_need_v = vis_count * tree_row_h > tree_inner_h;
         let tree_vscroll = if tree_need_v {
             IRect::new(
-                tree_outer.x + tree_outer.w - sb_w - px(2.0),
-                tree_outer.y + tree_pad_v,
+                tree_card.x + tree_card.w - px1 - sb_w - px(2.0),
+                tree_card.y + px1 + tree_hdr_h + px(4.0),
                 sb_w,
                 tree_inner_h,
             )
@@ -1277,9 +1567,9 @@ impl AppState {
             IRect::default()
         };
         let tree_inner = IRect::new(
-            tree_outer.x,
-            tree_outer.y + tree_pad_v,
-            (tree_outer.w - if tree_need_v { sb_w + px(3.0) } else { px1 }).max(1),
+            tree_card.x + px1,
+            tree_card.y + px1 + tree_hdr_h + px(4.0),
+            (tree_card.w - 2 * px1 - if tree_need_v { sb_w + px(3.0) } else { 0 }).max(1),
             tree_inner_h,
         );
         let max_tree_scroll = (vis_count * tree_row_h - tree_inner.h).max(0);
@@ -1293,8 +1583,6 @@ impl AppState {
             content_h,
         );
         let c_pad_x = px(18.0);
-        let c_pad_top = px(14.0);
-        let c_pad_bot = px(16.0);
         let inner_x = main_canvas.x + c_pad_x;
         let inner_w = (main_canvas.w - 2 * c_pad_x).max(px(80.0));
         let mut cur_y = main_canvas.y + c_pad_top;
@@ -1408,6 +1696,7 @@ impl AppState {
             chk_names,
             note_rect,
             tree_outer,
+            tree_card,
             tree_inner,
             tree_vscroll,
             splitter,
@@ -1420,6 +1709,7 @@ impl AppState {
             table_body,
             table_vscroll,
             table_hscroll,
+            row_copy_btn: None,
         };
         if let Some(row) = self.pending_reveal_row.take() {
             self.ensure_table_row_visible(row);
@@ -1428,6 +1718,13 @@ impl AppState {
         if std::mem::take(&mut self.pending_tree_reveal) {
             self.ensure_tree_selection_visible();
         }
+        let active_copy_row = match self.hover {
+            HoverTarget::RowCopyBtn(ri) | HoverTarget::TableRow(ri) => Some(ri),
+            _ if self.selected_rows.len() == 1 => self.selected_rows.iter().next().copied(),
+            _ => None,
+        };
+        self.layout.row_copy_btn = active_copy_row
+            .and_then(|ri| self.calc_row_copy_btn(ri, self.layout.table_body).map(|r| (ri, r)));
     }
 
     // ------------------------------------------------------------ Scrollbar thumb math
@@ -1514,6 +1811,9 @@ impl AppState {
         {
             return CursorKind::Pointer;
         }
+        if self.layout.row_copy_btn.is_some_and(|(_, r)| r.contains(x, y)) {
+            return CursorKind::Pointer;
+        }
         CursorKind::Arrow
     }
 
@@ -1592,10 +1892,26 @@ impl AppState {
             } else if self.layout.table_hscroll.contains(x, y) {
                 h = HoverTarget::TableHThumb;
             } else if self.layout.table_body.contains(x, y) {
-                let row_h = self.table_row_h();
-                let idx = ((y - self.layout.table_body.y + self.table_scroll_y) / row_h) as usize;
-                if idx < self.current_rows.len() {
-                    h = HoverTarget::TableRow(idx);
+                if let Some((btn_ri, btn_r)) = self.layout.row_copy_btn {
+                    if btn_r.contains(x, y) {
+                        h = HoverTarget::RowCopyBtn(btn_ri);
+                    }
+                }
+                if h == HoverTarget::None {
+                    let row_h = self.table_row_h();
+                    let idx = ((y - self.layout.table_body.y + self.table_scroll_y) / row_h) as usize;
+                    if idx < self.current_rows.len() {
+                        if let Some(btn_r) = self.calc_row_copy_btn(idx, self.layout.table_body) {
+                            self.layout.row_copy_btn = Some((idx, btn_r));
+                            if btn_r.contains(x, y) {
+                                h = HoverTarget::RowCopyBtn(idx);
+                            } else {
+                                h = HoverTarget::TableRow(idx);
+                            }
+                        } else {
+                            h = HoverTarget::TableRow(idx);
+                        }
+                    }
                 }
             }
         }
@@ -1639,7 +1955,7 @@ impl AppState {
         let icon_sz = self.px(26.0);
         let icon_x = self.px(16.0);
         let icon_y = hb.y + (hb.h - icon_sz) / 2;
-        let icon_r = ModernTokens::radius_px(8, icon_sz, icon_sz, s);
+        let icon_r = pal.rad(8, icon_sz, icon_sz, s);
         fill_rounded_rect(surf, icon_x, icon_y, icon_sz, icon_sz, icon_r, tok.accent_soft);
         stroke_rounded_rect(
             surf,
@@ -1667,7 +1983,7 @@ impl AppState {
             title_x,
             title_by,
             self.layout.find_edit.x - self.px(10.0),
-            TITLE,
+            i18n::tr(TITLE),
             15.0,
             s,
             FontRole::UiBold,
@@ -1682,7 +1998,7 @@ impl AppState {
             surf,
             text,
             self.layout.btn_copy,
-            "Copy",
+            i18n::tr("Copy"),
             HoverTarget::CopyBtn,
             false,
             Some(HeaderIcon::Copy),
@@ -1692,7 +2008,7 @@ impl AppState {
             surf,
             text,
             self.layout.btn_export,
-            "Export…",
+            i18n::tr("Export…"),
             HoverTarget::ExportBtn,
             false,
             Some(HeaderIcon::Export),
@@ -1702,7 +2018,7 @@ impl AppState {
             surf,
             text,
             self.layout.btn_refresh,
-            "Refresh",
+            i18n::tr("Refresh"),
             HoverTarget::RefreshBtn,
             false,
             Some(HeaderIcon::Refresh),
@@ -1732,7 +2048,7 @@ impl AppState {
                 surf,
                 text,
                 self.layout.chk_selected,
-                "Selected category only",
+                i18n::tr("Selected category only"),
                 self.find_only_selected,
                 self.hover == HoverTarget::ChkSelected,
                 &pal,
@@ -1741,7 +2057,7 @@ impl AppState {
                 surf,
                 text,
                 self.layout.chk_names,
-                "Category names only",
+                i18n::tr("Category names only"),
                 self.find_only_names,
                 self.hover == HoverTarget::ChkNames,
                 &pal,
@@ -1770,7 +2086,7 @@ impl AppState {
                 surf,
                 text,
                 self.layout.close_find_btn,
-                "Close Find",
+                i18n::tr("Close Find"),
                 HoverTarget::CloseFindBtn,
                 false,
                 None,
@@ -1779,13 +2095,79 @@ impl AppState {
         }
 
         // ============================================================
-        // 3. Sleek Left Category Sidebar (`#0c0e13` dark / `#eff1f6` light)
+        // 3. Elevated Left Category Tree Card
         // ============================================================
-        let to = self.layout.tree_outer;
+        let tc = self.layout.tree_card;
         let ti = self.layout.tree_inner;
-        surf.fill_rect(to.x, to.y, to.w, to.h, pal.tree);
-        // Right sidebar divider hairline
-        surf.fill_rect(to.x + to.w, to.y, px1, to.h, pal.line);
+        let tc_rad = pal.rad(tok.r_card, tc.w, tc.h, s);
+        draw_card(surf, tc.x, tc.y, tc.w, tc.h, s, &tok);
+
+        // Card header strip ("CATEGORIES" + count badge)
+        let tc_hdr_h = self.px(30.0).max(22);
+        let tc_hdr_fill_h = (tc_hdr_h + tc_rad).min((tc.h - px1).max(1));
+        fill_rounded_rect(
+            surf,
+            tc.x + px1,
+            tc.y + px1,
+            (tc.w - 2 * px1).max(1),
+            tc_hdr_fill_h,
+            (tc_rad - px1).max(0),
+            pal.table_header,
+        );
+        let tc_below_y = tc.y + px1 + tc_hdr_h;
+        let tc_restore_h = (tc.y + px1 + tc_hdr_fill_h - tc_below_y).max(0);
+        if tc_restore_h > 0 {
+            surf.fill_rect(
+                tc.x + px1,
+                tc_below_y,
+                (tc.w - 2 * px1).max(1),
+                tc_restore_h,
+                pal.tree,
+            );
+        }
+        surf.fill_rect(
+            tc.x + px1,
+            tc.y + px1 + tc_hdr_h - px1,
+            (tc.w - 2 * px1).max(1),
+            px1,
+            pal.line,
+        );
+        let (ch_asc, _, ch_lh) = text.line_metrics(10.0, s, FontRole::UiBold);
+        let cat_cnt = format!("{}", self.flat_pages.len());
+        let (cc_asc, _, cc_lh) = text.line_metrics(9.5, s, FontRole::UiBold);
+        let cc_tw = text.measure_width(&cat_cnt, 9.5, s, FontRole::UiBold);
+        let cc_w = cc_tw + self.px(12.0);
+        let cc_h = self.px(17.0);
+        let cc_x = tc.x + tc.w - self.px(10.0) - cc_w;
+        let cc_y = tc.y + px1 + (tc_hdr_h - cc_h) / 2;
+        if cc_x > tc.x + self.px(64.0) {
+            let cc_r = pal.rad(tok.r_pill, cc_w, cc_h, s);
+            fill_rounded_rect(surf, cc_x, cc_y, cc_w, cc_h, cc_r, pal.table);
+            stroke_rounded_rect(surf, cc_x, cc_y, cc_w, cc_h, cc_r, px1, tok.border);
+            surf.draw_text(
+                text,
+                cc_x + (cc_w - cc_tw) / 2,
+                cc_y + (cc_h - cc_lh) / 2 + cc_asc,
+                cc_x + cc_w,
+                &cat_cnt,
+                9.5,
+                s,
+                FontRole::UiBold,
+                pal.text_dim,
+            );
+        }
+        let cat_hdr = i18n::tr("Categories").to_uppercase();
+        surf.draw_text(
+            text,
+            tc.x + self.px(12.0),
+            tc.y + px1 + (tc_hdr_h - ch_lh) / 2 + ch_asc,
+            (cc_x - self.px(6.0)).max(tc.x + self.px(12.0)),
+            &cat_hdr,
+            10.0,
+            s,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
 
         let vis_nodes = self.visible_tree_nodes();
         let tree_row_h = self.tree_row_h();
@@ -1795,8 +2177,8 @@ impl AppState {
         let first_vis = (self.tree_scroll_y / tree_row_h).max(0) as usize;
         let max_vis = ((ti.h / tree_row_h) + 2) as usize;
 
-        for idx in first_vis..(first_vis + max_vis).min(vis_nodes.len()) {
-            let pid = vis_nodes[idx];
+        let end_vis = (first_vis + max_vis).min(vis_nodes.len());
+        for (idx, &pid) in vis_nodes.iter().enumerate().take(end_vis).skip(first_vis) {
             let ry = ti.y + (idx as i32) * tree_row_h - self.tree_scroll_y;
             if ry + tree_row_h <= ti.y || ry >= ti.y + ti.h {
                 continue;
@@ -1812,7 +2194,7 @@ impl AppState {
             let pill_w = (ti.w - 2 * pill_margin_x).max(self.px(24.0));
             let pill_y = ry + pill_inset_y;
             let pill_h = (tree_row_h - 2 * pill_inset_y).max(self.px(16.0));
-            let pill_r = ModernTokens::radius_px(tok.r_tile, pill_w, pill_h, s);
+            let pill_r = pal.rad(tok.r_tile, pill_w, pill_h, s);
 
             if is_sel {
                 fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pill_r, pal.row_sel);
@@ -1824,13 +2206,13 @@ impl AppState {
                     pill_h,
                     pill_r,
                     px1,
-                    mix_rgb(tok.border, tok.accent, if tok.is_light { 0.25 } else { 0.42 }),
+                    pal.accent_border,
                 );
-                // Signature 4 lpx left accent indicator bar inset cleanly inside the 10 lpx tile
+                // Signature 4 lpx left accent indicator bar inset cleanly inside the active pill
                 let bar_w = self.px(tok.accent_bar_w as f32).max(3);
                 let bar_h = (pill_h - self.px(10.0)).max(self.px(10.0));
                 let bar_y = pill_y + (pill_h - bar_h) / 2;
-                let bar_r = bar_w / 2;
+                let bar_r = pal.rad(bar_w, bar_w, bar_h, 1.0);
                 fill_rounded_rect(
                     surf,
                     pill_x + self.px(4.0),
@@ -1877,14 +2259,13 @@ impl AppState {
             let (r_asc, r_lh) = if is_sel { (asc_b, lh_b) } else { (asc, lh) };
             let fg = if is_sel {
                 pal.row_sel_text
-            } else if is_hov {
-                pal.text
-            } else if fp.depth <= 1 {
+            } else if is_hov || fp.depth <= 1 {
                 pal.text
             } else {
                 mix_rgb(pal.text, pal.text_dim, 0.22)
             };
-            let elided = text.elide_right(fp.name, (max_tx - tx).max(0), FONT_LOGICAL_PX, s, role);
+            let fp_name = i18n::tr(fp.name);
+            let elided = text.elide_right(fp_name, (max_tx - tx).max(0), FONT_LOGICAL_PX, s, role);
             surf.draw_text(
                 text,
                 tx,
@@ -1914,9 +2295,12 @@ impl AppState {
             } else {
                 pal.scroll_handle
             };
-            let rad = ModernTokens::radius_px(tok.r_pill, thumb.w, thumb.h, s);
+            let rad = pal.rad(tok.r_pill, thumb.w, thumb.h, s);
             fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, rad, col);
         }
+
+        // Re-stroke elevated tree card border crisply
+        stroke_rounded_rect(surf, tc.x, tc.y, tc.w, tc.h, tc_rad, px1, tok.border);
 
         // ============================================================
         // 4. Right Main Canvas: Page Header + Hero Cards + Spec Table
@@ -1931,23 +2315,41 @@ impl AppState {
     }
 
     fn effective_search_note(&self) -> String {
+        let is_en = i18n::current_locale() == "en";
         if let Some(ref st) = self.find_state {
             if !self.note_text.is_empty() {
                 return self.note_text.clone();
             }
-            return format!("{} match(es) across categories", st.hits.len());
+            return if is_en {
+                format!("{} match(es) across categories", st.hits.len())
+            } else {
+                format!("{}: {}", i18n::tr("Search"), st.hits.len())
+            };
         }
-        let q = self.find_text.trim().to_ascii_lowercase();
+        let q = self.find_text.trim().to_lowercase();
         if !q.is_empty() {
             let local_hits = self
                 .current_rows
                 .iter()
-                .filter(|r| r.iter().any(|c| c.to_ascii_lowercase().contains(&q)))
+                .filter(|r| {
+                    r.iter().any(|c| {
+                        c.to_lowercase().contains(&q)
+                            || i18n::tr_dyn(c).to_lowercase().contains(&q)
+                    })
+                })
                 .count();
             if local_hits > 0 {
-                return format!("{local_hits} match(es) on this page · Press Enter to search all");
+                return if is_en {
+                    format!("{local_hits} match(es) on this page · Press Enter to search all")
+                } else {
+                    format!(
+                        "{}: {local_hits} · {}",
+                        i18n::tr("Find"),
+                        i18n::tr("Press Enter to search all categories")
+                    )
+                };
             }
-            return "Press Enter to search all categories".to_string();
+            return i18n::tr("Press Enter to search all categories").to_string();
         }
         self.note_text.clone()
     }
@@ -1964,7 +2366,7 @@ impl AppState {
         let s = self.scale;
         let px1 = self.px_min1(1.0);
         let tok = pal.tok;
-        let rad = ModernTokens::radius_px(tok.r_input, fe.w, fe.h, s);
+        let rad = pal.rad(tok.r_input, fe.w, fe.h, s);
 
         let focused = self.focus == FocusZone::FindEdit;
         let hovered = self.hover == HoverTarget::FindEdit;
@@ -2009,13 +2411,14 @@ impl AppState {
                 let sx0 = x0.clamp(fe_tx, fe_max_x);
                 let sx1 = x1.clamp(fe_tx, fe_max_x);
                 if sx1 > sx0 {
+                    let sel_h = (fe.h - self.px(10.0)).max(4);
                     fill_rounded_rect(
                         surf,
                         sx0,
                         fe.y + self.px(5.0),
                         sx1 - sx0,
-                        (fe.h - self.px(10.0)).max(4),
-                        self.px(3.0),
+                        sel_h,
+                        pal.rad(3, sx1 - sx0, sel_h, s),
                         tok.accent_soft,
                     );
                 }
@@ -2024,7 +2427,7 @@ impl AppState {
 
         if self.find_text.is_empty() {
             let ph = text.elide_right(
-                "Find across all specs...",
+                i18n::tr("Find across all specs..."),
                 (fe_max_x - fe_tx).max(0),
                 FONT_LOGICAL_PX,
                 s,
@@ -2047,7 +2450,7 @@ impl AppState {
                 let kh = self.px(19.0);
                 let kx = fe.x + fe.w - kw - self.px(7.0);
                 let ky = fe.y + (fe.h - kh) / 2;
-                let kr = ModernTokens::radius_px(5, kw, kh, s);
+                let kr = pal.rad(5, kw, kh, s);
                 fill_rounded_rect(
                     surf,
                     kx,
@@ -2108,7 +2511,7 @@ impl AppState {
         // Clear '×' pill button when text is present
         if self.layout.find_clear_btn.w > 0 {
             let cb = self.layout.find_clear_btn;
-            let cr = ModernTokens::radius_px(tok.r_pill, cb.w, cb.h, s);
+            let cr = pal.rad(tok.r_pill, cb.w, cb.h, s);
             if self.hover == HoverTarget::FindClearBtn {
                 fill_rounded_rect(surf, cb.x, cb.y, cb.w, cb.h, cr, pal.hover);
             }
@@ -2127,15 +2530,16 @@ impl AppState {
         let tok = pal.tok;
         let px1 = self.px_min1(1.0);
         let fp = self.current_page_def();
+        let fp_title = i18n::tr(fp.name);
 
         let (h_asc, _, h_lh) = text.line_metrics(15.5, s, FontRole::UiBold);
-        let title_w = text.measure_width(fp.name, 15.5, s, FontRole::UiBold);
+        let title_w = text.measure_width(fp_title, 15.5, s, FontRole::UiBold);
         surf.draw_text(
             text,
             ph.x,
             ph.y + (ph.h - h_lh) / 2 + h_asc,
             ph.x + ph.w,
-            fp.name,
+            fp_title,
             15.5,
             s,
             FontRole::UiBold,
@@ -2151,14 +2555,14 @@ impl AppState {
                 .iter()
                 .filter(|r| r.iter().any(|c| !c.is_empty()))
                 .count();
-            let badge_txt = format!("{non_blank} items");
+            let badge_txt = i18n::format_items_count(i18n::current_locale(), non_blank);
             let (b_asc, _, b_lh) = text.line_metrics(10.5, s, FontRole::UiBold);
             let btw = text.measure_width(&badge_txt, 10.5, s, FontRole::UiBold);
             let bw = btw + self.px(14.0);
             let bh = self.px(20.0);
             let by = ph.y + (ph.h - bh) / 2;
             if cur_x + bw < ph.x + ph.w {
-                let br = ModernTokens::radius_px(tok.r_pill, bw, bh, s);
+                let br = pal.rad(tok.r_pill, bw, bh, s);
                 fill_rounded_rect(surf, cur_x, by, bw, bh, br, tok.card2);
                 stroke_rounded_rect(surf, cur_x, by, bw, bh, br, px1, tok.border);
                 surf.draw_text(
@@ -2185,7 +2589,7 @@ impl AppState {
             let pill_x = ph.x + ph.w - pill_w;
             let pill_y = ph.y + (ph.h - pill_h) / 2;
             if pill_x >= cur_x {
-                let pr = ModernTokens::radius_px(tok.r_pill, pill_w, pill_h, s);
+                let pr = pal.rad(tok.r_pill, pill_w, pill_h, s);
                 let tone = if self.toast_error { tok.danger } else { tok.success };
                 let bg = mix_rgb(tok.card, tone, if tok.is_light { 0.14 } else { 0.22 });
                 let bdr = mix_rgb(tok.border, tone, 0.45);
@@ -2248,9 +2652,9 @@ impl AppState {
             let hovered = self.hover == HoverTarget::HeroCard(i);
             let pressed = self.pressed_btn == HoverTarget::HeroCard(i);
 
-            // Official Code C 12 lpx elevated card + dark 12% top specular rim
+            // Official Code C 12 lpx elevated card + dark 12% top specular rim (or Classic sharp)
             draw_card(surf, r.x, r.y, r.w, r.h, s, &tok);
-            let card_r = ModernTokens::radius_px(tok.r_card, r.w, r.h, s);
+            let card_r = pal.rad(tok.r_card, r.w, r.h, s);
             if pressed {
                 fill_rounded_rect(
                     surf,
@@ -2296,7 +2700,7 @@ impl AppState {
             let badge_sz = self.px(20.0);
             let bx = r.x + pad_x;
             let by = r.y + pad_y;
-            let br = ModernTokens::radius_px(6, badge_sz, badge_sz, s);
+            let br = pal.rad(6, badge_sz, badge_sz, s);
             let badge_bg = mix_rgb(tok.card, tint, if tok.is_light { 0.14 } else { 0.20 });
             fill_rounded_rect(surf, bx, by, badge_sz, badge_sz, br, badge_bg);
             draw_hero_icon(
@@ -2316,7 +2720,7 @@ impl AppState {
                 lx,
                 by + (badge_sz - lbl_lh) / 2 + lbl_asc,
                 max_x,
-                card.label,
+                &card.label,
                 10.0,
                 s,
                 FontRole::UiBold,
@@ -2378,7 +2782,7 @@ impl AppState {
         let s = self.scale;
         let tok = pal.tok;
         let px1 = self.px_min1(1.0);
-        let card_r = ModernTokens::radius_px(tok.r_card, tbl_o.w, tbl_o.h, s);
+        let card_r = pal.rad(tok.r_card, tbl_o.w, tbl_o.h, s);
 
         // 1. Elevated 12 lpx card backdrop
         draw_card(surf, tbl_o.x, tbl_o.y, tbl_o.w, tbl_o.h, s, &tok);
@@ -2415,15 +2819,16 @@ impl AppState {
         let cell_pad = self.px(12.0);
         let col_ws = self.rendered_col_widths();
         let row_h = self.table_row_h();
-        let search_q = self.find_text.trim().to_ascii_lowercase();
+        let search_q = self.find_text.trim().to_lowercase();
 
         if self.current_rows.is_empty() {
             let msg = if self.current_page_def().columns.is_empty() {
-                "Select a sub-category in the sidebar to inspect hardware and system details."
+                i18n::tr("Select a sub-category in the sidebar to inspect hardware and system details.")
             } else {
-                "No items reported for this category."
+                i18n::tr("No items reported for this category.")
             };
-            let tw = text.measure_width(msg, FONT_LOGICAL_PX, s, FontRole::UiRegular);
+            let elided = text.elide_right(msg, (body.w - 2 * cell_pad).max(0), FONT_LOGICAL_PX, s, FontRole::UiRegular);
+            let tw = text.measure_width(&elided, FONT_LOGICAL_PX, s, FontRole::UiRegular);
             let tx = body.x + ((body.w - tw) / 2).max(cell_pad);
             let ty = body.y + (body.h - lh) / 2 + asc;
             surf.draw_text(
@@ -2431,7 +2836,7 @@ impl AppState {
                 tx,
                 ty,
                 body.x + body.w - cell_pad,
-                msg,
+                &elided,
                 FONT_LOGICAL_PX,
                 s,
                 FontRole::UiRegular,
@@ -2451,10 +2856,18 @@ impl AppState {
                 let row = &self.current_rows[ri];
                 let is_blank = row.iter().all(|c| c.is_empty());
                 let is_sel = self.selected_rows.contains(&ri);
-                let is_hov = self.hover == HoverTarget::TableRow(ri);
+                let is_hov = self.hover == HoverTarget::TableRow(ri)
+                    || self.hover == HoverTarget::RowCopyBtn(ri);
+                let row_copy_btn = self
+                    .layout
+                    .row_copy_btn
+                    .and_then(|(btn_ri, r)| (btn_ri == ri).then_some(r));
                 let is_search_hit = !search_q.is_empty()
                     && !is_blank
-                    && row.iter().any(|c| c.to_ascii_lowercase().contains(&search_q));
+                    && row.iter().any(|c| {
+                        c.to_lowercase().contains(&search_q)
+                            || i18n::tr_dyn(c).to_lowercase().contains(&search_q)
+                    });
 
                 let clip_y0 = ry.max(body.y);
                 let clip_y1 = (ry + row_h).min(body.y + body.h);
@@ -2509,9 +2922,13 @@ impl AppState {
 
                 let by = ry + (row_h - lh) / 2 + asc;
                 let mut cx = body.x - self.table_scroll_x;
+                let max_text_right = match row_copy_btn {
+                    Some(br) => (br.x - self.px(8.0)).max(body.x),
+                    None => body.x + body.w,
+                };
                 for (ci, &cw) in col_ws.iter().enumerate() {
                     let cell_left = cx.max(body.x);
-                    let cell_right = (cx + cw).min(body.x + body.w);
+                    let cell_right = (cx + cw).min(max_text_right);
                     if cell_right > cell_left + self.px(4.0) {
                         if let Some(val) = row.get(ci) {
                             if !val.is_empty() {
@@ -2534,8 +2951,7 @@ impl AppState {
                                     let fg = if is_sel {
                                         pal.row_sel_text
                                     } else if is_kv_table && ci == 0 {
-                                        // Muted crisp labels on left
-                                        pal.text_dim
+                                        pal.spec_key_text
                                     } else if matches!(col_name, "Status" | "State")
                                         && matches!(
                                             val.as_str(),
@@ -2552,8 +2968,14 @@ impl AppState {
                                     } else {
                                         pal.table_text
                                     };
+                                    let cell_role = if is_kv_table && ci == 0 {
+                                        FontRole::UiBold
+                                    } else {
+                                        FontRole::UiRegular
+                                    };
 
                                     if tx >= body.x - cw {
+                                        let disp_val = i18n::tr_dyn(val);
                                         draw_text_clipped_left(
                                             surf,
                                             text,
@@ -2561,10 +2983,10 @@ impl AppState {
                                             by,
                                             body.x,
                                             cell_right - self.px(6.0),
-                                            val,
+                                            disp_val.as_ref(),
                                             FONT_LOGICAL_PX,
                                             s,
-                                            FontRole::UiRegular,
+                                            cell_role,
                                             fg,
                                         );
                                     }
@@ -2574,6 +2996,48 @@ impl AppState {
                     }
                     cx += cw;
                 }
+
+                // Inline "Copy" micro-pill button on hovered or selected row
+                if let Some(br) = row_copy_btn {
+                    let is_copy_hov = self.hover == HoverTarget::RowCopyBtn(ri);
+                    let is_copy_prs = self.pressed_btn == HoverTarget::RowCopyBtn(ri);
+                    let c_rad = pal.rad(tok.r_pill, br.w, br.h, s);
+                    let (c_bg, c_bdr, c_fg) = if is_copy_prs {
+                        (mix_rgb(tok.accent, (0, 0, 0), 0.16), tok.accent, tok.accent_ink)
+                    } else if is_copy_hov {
+                        (tok.accent, tok.accent, tok.accent_ink)
+                    } else {
+                        (pal.button, pal.accent_border, pal.text)
+                    };
+                    fill_rounded_rect(surf, br.x, br.y, br.w, br.h, c_rad, c_bg);
+                    if !is_copy_hov && !is_copy_prs {
+                        stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, c_rad, px1, c_bdr);
+                    }
+                    let lbl = i18n::tr("Copy");
+                    let (c_asc, _, c_lh) = text.line_metrics(10.0, s, FontRole::UiBold);
+                    let ltw = text.measure_width(lbl, 10.0, s, FontRole::UiBold);
+                    let ic_w = self.px(10.0);
+                    let gap = self.px(4.0);
+                    let tot = ic_w + gap + ltw;
+                    let sx = br.x + (br.w - tot) / 2;
+                    let ic_col = if is_copy_hov || is_copy_prs {
+                        tok.accent_ink
+                    } else {
+                        tok.accent
+                    };
+                    draw_copy_icon(surf, sx + ic_w / 2, br.y + br.h / 2, s * 0.85, ic_col);
+                    surf.draw_text(
+                        text,
+                        sx + ic_w + gap,
+                        br.y + (br.h - c_lh) / 2 + c_asc,
+                        br.x + br.w - self.px(4.0),
+                        lbl,
+                        10.0,
+                        s,
+                        FontRole::UiBold,
+                        c_fg,
+                    );
+                }
             }
         }
 
@@ -2582,6 +3046,7 @@ impl AppState {
         let hdr_by = hdr.y + (hdr.h - h_lh) / 2 + h_asc;
         let mut hx = hdr.x - self.table_scroll_x;
         for (ci, (&col_name, &cw)) in cols.iter().zip(col_ws.iter()).enumerate() {
+            let disp_col = i18n::tr_dyn(col_name);
             let cell_right = (hx + cw).min(hdr.x + hdr.w);
             if cell_right > hdr.x {
                 draw_text_clipped_left(
@@ -2591,7 +3056,7 @@ impl AppState {
                     hdr_by,
                     hdr.x,
                     cell_right - self.px(4.0),
-                    col_name,
+                    disp_col.as_ref(),
                     11.0,
                     s,
                     FontRole::UiBold,
@@ -2599,7 +3064,7 @@ impl AppState {
                 );
                 if let Some((sc, desc)) = self.sort {
                     if sc == ci {
-                        let lw = text.measure_width(col_name, 11.0, s, FontRole::UiBold);
+                        let lw = text.measure_width(disp_col.as_ref(), 11.0, s, FontRole::UiBold);
                         let half = self.px(4.0).max(3);
                         let ax = hx + cell_pad + lw + self.px(7.0);
                         let ay = hdr.y + hdr.h / 2;
@@ -2653,7 +3118,7 @@ impl AppState {
             } else {
                 pal.scroll_handle
             };
-            let rad = ModernTokens::radius_px(tok.r_pill, thumb.w, thumb.h, s);
+            let rad = pal.rad(tok.r_pill, thumb.w, thumb.h, s);
             fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, rad, col);
         }
         if self.layout.table_hscroll.h > 0 {
@@ -2667,16 +3132,12 @@ impl AppState {
             } else {
                 pal.scroll_handle
             };
-            let rad = ModernTokens::radius_px(tok.r_pill, thumb.w, thumb.h, s);
+            let rad = pal.rad(tok.r_pill, thumb.w, thumb.h, s);
             fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, rad, col);
         }
 
-        // 5. Re-stroke card border + dark 12% top specular rim crisply over everything
+        // 5. Re-stroke card border crisply over everything
         stroke_rounded_rect(surf, tbl_o.x, tbl_o.y, tbl_o.w, tbl_o.h, card_r, px1, tok.border);
-        if !tok.is_light && tbl_o.w > card_r * 2 + 4 {
-            let spec = mix_rgb(pal.table_header, (255, 255, 255), 0.12);
-            surf.fill_rect(tbl_o.x + card_r, tbl_o.y + px1, tbl_o.w - card_r * 2, px1, spec);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2692,7 +3153,7 @@ impl AppState {
     ) {
         let s = self.scale;
         let px1 = self.px_min1(1.0);
-        let label = "•••• (redacted)";
+        let label = i18n::tr("•••• (redacted)");
         let (p_asc, _, p_lh) = text.line_metrics(10.5, s, FontRole::UiBold);
         let tw = text.measure_width(label, 10.5, s, FontRole::UiBold);
         let lock_w = self.px(11.0);
@@ -2707,7 +3168,7 @@ impl AppState {
         let pw = full_w.min(avail);
         let ph = self.px(20.0).min(row_h - self.px(4.0)).max(14);
         let py = row_y + (row_h - ph) / 2;
-        let rad = ModernTokens::radius_px(pal.tok.r_pill, pw, ph, s);
+        let rad = pal.rad(pal.tok.r_pill, pw, ph, s);
 
         fill_rounded_rect(surf, x, py, pw, ph, rad, pal.redacted_bg);
         stroke_rounded_rect(surf, x, py, pw, ph, rad, px1, pal.redacted_border);
@@ -2752,7 +3213,7 @@ impl AppState {
         let s = self.scale;
         let px1 = self.px_min1(1.0);
         let tok = pal.tok;
-        let rad = ModernTokens::radius_px(tok.r_pill, r.w, r.h, s);
+        let rad = pal.rad(tok.r_pill, r.w, r.h, s);
 
         let is_pressed = self.pressed_btn == target;
         let is_hover = self.hover == target;
@@ -2834,7 +3295,7 @@ impl AppState {
         }
         let s = self.scale;
         let px1 = self.px_min1(1.0);
-        let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s);
+        let rad = pal.rad(pal.tok.r_pill, r.w, r.h, s);
         let (bg, bdr) = if self.pressed_btn == HoverTarget::MoreBtn {
             (pal.button_pressed, pal.accent)
         } else if self.hover == HoverTarget::MoreBtn {
@@ -2849,7 +3310,7 @@ impl AppState {
         } else {
             pal.text_dim
         };
-        draw_more_dots_icon(surf, r.x + r.w / 2, r.y + r.h / 2, s, dot_col);
+        draw_more_dots_icon(surf, r.x + r.w / 2, r.y + r.h / 2, s, dot_col, pal.ui_style == UiStyle::Classic);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2868,7 +3329,7 @@ impl AppState {
         let box_sz = self.px(15.0);
         let bx = r.x;
         let by = r.y + (r.h - box_sz) / 2;
-        let rad = ModernTokens::radius_px(4, box_sz, box_sz, s);
+        let rad = pal.rad(4, box_sz, box_sz, s);
 
         if checked {
             fill_rounded_rect(surf, bx, by, box_sz, box_sz, rad, pal.accent);
@@ -2899,23 +3360,23 @@ impl AppState {
 
     pub fn more_menu_items() -> Vec<MenuItem> {
         vec![
-            MenuItem::action("summary", "System Summary"),
-            MenuItem::action("selectall", "Select All").with_shortcut("Ctrl+A"),
-            MenuItem::action("find", "Find").with_shortcut("Ctrl+F"),
+            MenuItem::action("summary", i18n::tr("System Summary")),
+            MenuItem::action("selectall", i18n::tr("Select All")).with_shortcut("Ctrl+A"),
+            MenuItem::action("find", i18n::tr("Find")).with_shortcut("Ctrl+F"),
             MenuItem::Separator,
-            MenuItem::action("export", "Export…"),
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("export", i18n::tr("Export…")),
+            MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
             MenuItem::Separator,
-            MenuItem::action("about", "About System Information"),
-            MenuItem::action("close", "Close"),
+            MenuItem::action("about", i18n::tr("About System Information")),
+            MenuItem::action("close", i18n::tr("Close")),
         ]
     }
 
     pub fn table_context_items(&self, row_idx: Option<usize>) -> Vec<MenuItem> {
         let mut items = vec![
-            MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C"),
-            MenuItem::action("copy_value", "Copy Value"),
-            MenuItem::action("selectall", "Select All").with_shortcut("Ctrl+A"),
+            MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C"),
+            MenuItem::action("copy_value", i18n::tr("Copy Value")),
+            MenuItem::action("selectall", i18n::tr("Select All")).with_shortcut("Ctrl+A"),
         ];
         if self.current_page == PageId::RunningTasks {
             if let Some(ri) = row_idx {
@@ -2923,7 +3384,7 @@ impl AppState {
                     items.push(MenuItem::Separator);
                     items.push(MenuItem::action(
                         format!("modules:{pid}"),
-                        "Show loaded modules",
+                        i18n::tr("Show loaded modules"),
                     ));
                 }
             }
@@ -2993,6 +3454,26 @@ impl AppState {
             let _ = surf.present(conn, parent, gc, depth);
             let _ = conn.flush();
         };
+        let bullets = [
+            i18n::tr("Reads hardware, kernel, and system state from /proc, /sys, udev, and read-only commands."),
+            i18n::tr("Live instant search across all 39 categories or within the selected category."),
+            i18n::tr("Click any Hero Hardware Card or double-click any spec row to copy to clipboard."),
+            i18n::tr("Inspect shared libraries from Running Tasks (right-click > Show loaded modules)."),
+            i18n::tr("Click a column header to sort list pages (again to reverse, a third time to reset)."),
+            i18n::tr("Export the current category as plain text (JSON with --export FILE --json)."),
+        ];
+        let esc_desc = if i18n::current_locale() == "en" {
+            "Clear and close search bar"
+        } else {
+            i18n::tr("Close Find")
+        };
+        let shortcuts = [
+            ("Ctrl+C", i18n::tr("Copy selected rows or search text")),
+            ("Ctrl+A", i18n::tr("Select all rows or search text")),
+            ("Ctrl+F", i18n::tr("Focus live search box")),
+            ("Esc", esc_desc),
+            ("F5", i18n::tr("Refresh system information")),
+        ];
         dialogs::show_about_dialog(
             conn,
             screen_num,
@@ -3001,25 +3482,12 @@ impl AppState {
             self.scale,
             self.light,
             &AboutInfo {
-                app_name: TITLE,
+                app_name: i18n::tr(TITLE),
                 version: "1.0.0",
-                summary: "Read-only system information viewer for hardware, resources, and software environment.",
-                bullets: &[
-                    "Reads hardware, kernel, and system state from /proc, /sys, udev, and read-only commands.",
-                    "Live instant search across all 39 categories or within the selected category.",
-                    "Click any Hero Hardware Card or double-click any spec row to copy to clipboard.",
-                    "Inspect shared libraries from Running Tasks (right-click > Show loaded modules).",
-                    "Click a column header to sort list pages (again to reverse, a third time to reset).",
-                    "Export the current category as plain text (JSON with --export FILE --json).",
-                ],
-                shortcuts: &[
-                    ("Ctrl+C", "Copy selected rows or search text"),
-                    ("Ctrl+A", "Select all rows or search text"),
-                    ("Ctrl+F", "Focus live search box"),
-                    ("Esc", "Clear and close search bar"),
-                    ("F5", "Refresh system information"),
-                ],
-                footer: "Read-only, no root needed. Secret-looking values are redacted.",
+                summary: i18n::tr("Read-only system information viewer for hardware, resources, and software environment."),
+                bullets: &bullets,
+                shortcuts: &shortcuts,
+                footer: i18n::tr("Read-only, no root needed. Secret-looking values are redacted."),
             },
             &mut repaint,
         );
@@ -3212,7 +3680,7 @@ pub fn show_export_dialog(
             | EventMask::POINTER_MOTION,
     )
     .ok()?;
-    window_geom::set_window_title(conn, win.window, "Export System Information");
+    window_geom::set_window_title(conn, win.window, i18n::tr("Export System Information"));
     window_geom::set_wm_class(conn, win.window, "nfua-msinfo", "nfua-msinfo");
 
     let mut surf = ShmSurface::new(conn);
@@ -3224,10 +3692,14 @@ pub fn show_export_dialog(
     let mut hovered_cancel = false;
 
     let pad = px(20.0);
-    let btn_w = px(92.0);
+    let save_lbl = i18n::tr("Save");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_w = px(92.0).max(text.measure_width(save_lbl, 12.0, scale, FontRole::UiBold) + px(28.0));
+    let cancel_w =
+        px(92.0).max(text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + px(28.0));
     let btn_h = px(32.0);
-    let cancel_r = IRect::new(cw as i32 - pad - btn_w, ch as i32 - pad - btn_h, btn_w, btn_h);
-    let ok_r = IRect::new(cancel_r.x - px(10.0) - btn_w, cancel_r.y, btn_w, btn_h);
+    let cancel_r = IRect::new(cw as i32 - pad - cancel_w, ch as i32 - pad - btn_h, cancel_w, btn_h);
+    let ok_r = IRect::new(cancel_r.x - px(10.0) - ok_w, cancel_r.y, ok_w, btn_h);
     let field_r = IRect::new(pad, px(54.0), cw as i32 - 2 * pad, px(34.0));
 
     let draw = |surf: &mut ShmSurface,
@@ -3256,15 +3728,15 @@ pub fn show_export_dialog(
             pad,
             px(22.0) + b_asc,
             cw as i32 - pad,
-            "Export System Information report to file:",
+            i18n::tr("Export System Information report to file:"),
             13.0,
             scale,
             FontRole::UiBold,
             pal.text,
         );
 
-        // 10 lpx rounded path field
-        let f_rad = ModernTokens::radius_px(tok.r_input, field_r.w, field_r.h, scale);
+        // 10 lpx rounded (or Classic sharp) path field
+        let f_rad = pal.rad(tok.r_input, field_r.w, field_r.h, scale);
         fill_rounded_rect(
             surf,
             field_r.x,
@@ -3322,7 +3794,7 @@ pub fn show_export_dialog(
         );
 
         // Full-pill primary Save button
-        let ok_rad = ModernTokens::radius_px(tok.r_pill, ok_r.w, ok_r.h, scale);
+        let ok_rad = pal.rad(tok.r_pill, ok_r.w, ok_r.h, scale);
         let ok_bg = if hov_ok {
             mix_rgb(tok.accent, (255, 255, 255), if tok.is_light { 0.08 } else { 0.14 })
         } else {
@@ -3330,13 +3802,13 @@ pub fn show_export_dialog(
         };
         fill_rounded_rect(surf, ok_r.x, ok_r.y, ok_r.w, ok_r.h, ok_rad, ok_bg);
         let (btn_asc, _, btn_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
-        let sw = text.measure_width("Save", 12.0, scale, FontRole::UiBold);
+        let sw = text.measure_width(save_lbl, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_r.x + (ok_r.w - sw) / 2,
             ok_r.y + (ok_r.h - btn_lh) / 2 + btn_asc,
             ok_r.x + ok_r.w,
-            "Save",
+            save_lbl,
             12.0,
             scale,
             FontRole::UiBold,
@@ -3344,7 +3816,7 @@ pub fn show_export_dialog(
         );
 
         // Full-pill secondary Cancel button
-        let can_rad = ModernTokens::radius_px(tok.r_pill, cancel_r.w, cancel_r.h, scale);
+        let can_rad = pal.rad(tok.r_pill, cancel_r.w, cancel_r.h, scale);
         fill_rounded_rect(
             surf,
             cancel_r.x,
@@ -3368,13 +3840,13 @@ pub fn show_export_dialog(
                 pal.button_border
             },
         );
-        let cw_txt = text.measure_width("Cancel", 12.0, scale, FontRole::UiRegular);
+        let cw_txt = text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cancel_r.x + (cancel_r.w - cw_txt) / 2,
             cancel_r.y + (cancel_r.h - lh) / 2 + asc,
             cancel_r.x + cancel_r.w,
-            "Cancel",
+            cancel_lbl,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3549,11 +4021,19 @@ fn draw_refresh_icon(surf: &mut ShmSurface, cx: i32, cy: i32, scale: f32, col: R
     draw_thick_line(surf, ax, ay - ah, ax, ay, t, col);
 }
 
-fn draw_more_dots_icon(surf: &mut ShmSurface, cx: i32, cy: i32, scale: f32, col: Rgb) {
+fn draw_more_dots_icon(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    scale: f32,
+    col: Rgb,
+    sharp: bool,
+) {
     let d = (2.2 * scale).round().max(2.0) as i32;
     let sp = (4.2 * scale).round().max(3.0) as i32;
+    let r = if sharp { 0 } else { d / 2 };
     for dy in [-sp, 0, sp] {
-        fill_rounded_rect(surf, cx - d / 2, cy + dy - d / 2, d, d, d / 2, col);
+        fill_rounded_rect(surf, cx - d / 2, cy + dy - d / 2, d, d, r, col);
     }
 }
 

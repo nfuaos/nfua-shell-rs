@@ -209,8 +209,12 @@ pub fn check(settings: &Map<String, Value>) -> Result<Map<String, Value>, Invali
                         let preview: String = p.chars().take(40).collect();
                         return Err(Invalid(format!("not a plain absolute folder: '{preview}'")));
                     }
-                    let norm = format!("/{}", p.trim_matches('/'));
-                    if PROTECTED.contains(&norm.as_str()) {
+                    let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+                    let norm = format!("/{}", segs.join("/"));
+                    if PROTECTED
+                        .iter()
+                        .any(|prot| norm == *prot || (*prot != "/" && norm.starts_with(&format!("{prot}/"))))
+                    {
                         return Err(Invalid(format!(
                             "{norm} cannot be left out of a restore point"
                         )));
@@ -309,9 +313,11 @@ mod tests {
         assert_eq!(checked["keep_count"], json!(12));
         assert_eq!(checked["schedule"], json!("weekly"));
 
-        let mut bad = Map::new();
-        bad.insert("extra_excludes".into(), json!(["/etc"]));
-        assert!(check(&bad).is_err());
+        for p in ["/etc", "/etc/sudoers.d", "/etc/polkit-1", "/etc/systemd/system", "/boot/grub"] {
+            let mut bad = Map::new();
+            bad.insert("extra_excludes".into(), json!([p]));
+            assert!(check(&bad).is_err(), "{p} must be blocked");
+        }
 
         let mut bad_pct = Map::new();
         bad_pct.insert("max_percent".into(), json!(95));

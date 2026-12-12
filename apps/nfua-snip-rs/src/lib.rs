@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
+use nfua_common_rs::dialogs::{self, ModalHost, UnsavedChoice};
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -57,6 +59,9 @@ const DRAG_MIN_LOGICAL: f32 = 4.0;
 const GRAB_RETRY_ATTEMPTS: usize = 5;
 const GRAB_RETRY_STEP_MS: u64 = 10;
 const GRAB_BG_RETRY_MS: u64 = 30;
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(120);
+const QUICK_SAVE_TOAST_MS: u64 = 1600;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -108,6 +113,30 @@ fn config_path() -> PathBuf {
     paths::xdg_base(XdgKind::Config)
         .join("snip")
         .join("settings.json")
+}
+
+fn lock_poll_due(last_poll: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last_poll.is_none_or(|t| now.saturating_duration_since(t) >= interval)
+}
+
+fn overlay_timed_out(opened_at: Option<Instant>, now: Instant, max_age: Duration) -> bool {
+    opened_at.is_some_and(|at| now.saturating_duration_since(at) >= max_age)
+}
+
+fn absolutize_output_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--output FILE is needed".into());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("--output FILE contains invalid control characters".into());
+    }
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    std::path::absolute(&expanded)
+        .map_err(|e| format!("cannot resolve output path {raw:?}: {e}"))
 }
 
 fn session_locked() -> bool {
@@ -222,11 +251,17 @@ fn setting_str<'a>(settings: &'a Map<String, Value>, key: &str, default: &'a str
 // RAII Best-Effort Grab Guard (R12-safe: failure to grab NEVER cancels snip!)
 // ---------------------------------------------------------------------------
 
+/// Keyboard + pointer grab for the overlay, held as one unit: both or neither.
+///
+/// A half grab (keyboard without pointer, or the other way round) is never kept: the part
+/// that succeeded is released at once and the overlay runs on the R12 keymap / pointer
+/// polling until a later retry gets both. The guard also carries its own lifetime
+/// deadline, which the host loop enforces independently of the overlay state.
 struct BestEffortGrab<'a> {
     conn: &'a RustConnection,
-    kbd: bool,
-    ptr: bool,
+    held: bool,
     last_retry: Instant,
+    expires_at: Instant,
 }
 
 impl<'a> BestEffortGrab<'a> {
@@ -259,6 +294,20 @@ impl<'a> BestEffortGrab<'a> {
         .is_some_and(|r| r.status == GrabStatus::SUCCESS)
     }
 
+    /// Take keyboard and pointer together. If either fails, whatever was taken is released
+    /// before returning `false`, so the server never sees a half grab from us.
+    fn grab_both(conn: &RustConnection, win: Window, cursor: u32) -> bool {
+        if !Self::grab_kbd(conn, win) {
+            return false;
+        }
+        if Self::grab_ptr(conn, win, cursor) {
+            return true;
+        }
+        let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+        false
+    }
+
     /// Acquire keyboard + pointer grabs with bounded retry so launches from Desktop
     /// double-click or launcher menus settle cleanly without ever blocking or cancelling
     /// under permanent foreign grabs (R12).
@@ -268,18 +317,13 @@ impl<'a> BestEffortGrab<'a> {
         cursor: u32,
         max_attempts: usize,
         step_ms: u64,
+        lifetime: Duration,
     ) -> Self {
-        let mut kbd = false;
-        let mut ptr = false;
+        let mut held = false;
         let attempts = max_attempts.max(1);
         for attempt in 0..attempts {
-            if !kbd {
-                kbd = Self::grab_kbd(conn, win);
-            }
-            if !ptr {
-                ptr = Self::grab_ptr(conn, win, cursor);
-            }
-            if kbd && ptr {
+            held = Self::grab_both(conn, win, cursor);
+            if held {
                 break;
             }
             if attempt + 1 < attempts {
@@ -287,39 +331,35 @@ impl<'a> BestEffortGrab<'a> {
             }
         }
         let _ = conn.flush();
+        let now = Instant::now();
         Self {
             conn,
-            kbd,
-            ptr,
-            last_retry: Instant::now(),
+            held,
+            last_retry: now,
+            expires_at: now + lifetime,
         }
     }
 
-    /// Non-blocking periodic retry while overlay is open: picks up keyboard/pointer
-    /// grabs the instant a transient Desktop double-click release completes.
+    /// Non-blocking periodic retry while overlay is open: picks up both grabs the instant a
+    /// transient Desktop double-click release completes.
     fn retry_missing(&mut self, win: Window, cursor: u32) {
-        if (self.kbd && self.ptr)
-            || self.last_retry.elapsed() < Duration::from_millis(GRAB_BG_RETRY_MS)
-        {
+        if self.held || self.last_retry.elapsed() < Duration::from_millis(GRAB_BG_RETRY_MS) {
             return;
         }
-        if !self.kbd {
-            self.kbd = Self::grab_kbd(self.conn, win);
-        }
-        if !self.ptr {
-            self.ptr = Self::grab_ptr(self.conn, win, cursor);
-        }
+        self.held = Self::grab_both(self.conn, win, cursor);
         self.last_retry = Instant::now();
         let _ = self.conn.flush();
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.expires_at
     }
 }
 
 impl Drop for BestEffortGrab<'_> {
     fn drop(&mut self) {
-        if self.kbd {
+        if self.held {
             let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-        }
-        if self.ptr {
             let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
         }
         let _ = self
@@ -327,6 +367,79 @@ impl Drop for BestEffortGrab<'_> {
             .allow_events(Allow::ASYNC_BOTH, x11rb::CURRENT_TIME);
         let _ = self.conn.flush();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ready / painted markers: never written on the grab-owning thread
+// ---------------------------------------------------------------------------
+
+/// Write `1` to a marker file without ever blocking and without following a symlink.
+///
+/// The path is opened `O_NOFOLLOW | O_NONBLOCK`, so a FIFO without a reader fails with
+/// `ENXIO` instead of waiting. What was opened must be a regular file owned by us; any
+/// other target (FIFO with a reader, device, symlink, foreign file) is replaced by a fresh
+/// private file renamed into place, which never opens the old target at all.
+fn write_marker_file(path: &Path) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path);
+    if let Ok(mut f) = opened {
+        let own_regular = f
+            .metadata()
+            .is_ok_and(|m| m.file_type().is_file() && m.uid() == paths::effective_uid());
+        if own_regular {
+            f.set_len(0)?;
+            return f.write_all(b"1");
+        }
+    }
+
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "marker path has no file name"))?;
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(b"1"))
+        .and_then(|_| fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Write a marker from a short-lived worker thread, so a slow or hostile path can never
+/// stall the thread that owns the overlay grabs. Best effort: nothing is reported back.
+fn write_marker_detached(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("snip-marker".into())
+        .spawn(move || {
+            let _ = write_marker_file(&path);
+        });
+}
+
+/// Caller-supplied ready marker (`-` or empty means none).
+fn ready_marker_path(raw: Option<&str>) -> Option<PathBuf> {
+    raw.filter(|s| !s.is_empty() && *s != "-").map(PathBuf::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +528,7 @@ impl OverlayKeycodes {
         }
     }
 
-    fn from_keycode(&self, kc: u8) -> Option<OverlayKey> {
+    fn resolve_keycode(&self, kc: u8) -> Option<OverlayKey> {
         let m = Some(kc);
         if m == self.esc {
             Some(OverlayKey::Esc)
@@ -607,9 +720,277 @@ impl ToastState {
     }
 }
 
+fn quick_save_toast_message(path: &Path) -> String {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Screenshot.png");
+    format!("Screenshot saved: {fname}")
+}
+
+/// Standalone `--quick-save` runner: captures full active monitor, saves atomic PNG into
+/// `effective_save_dir`, copies to X11 clipboard while showing a 1.6 s toast, then exits cleanly.
+fn run_quick_save_standalone(keys: &KeyTable) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    install_signals();
+    if session_locked() {
+        eprintln!("snip: session is locked");
+        return 1;
+    }
+    let (conn, screen_num) = match RustConnection::connect(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("snip: cannot open display: {e}");
+            return 1;
+        }
+    };
+    let scr = &conn.setup().roots[screen_num];
+    let root = scr.root;
+    let scr_w = scr.width_in_pixels as u32;
+    let scr_h = scr.height_in_pixels as u32;
+    let shm_ok = shm::query_version(&conn)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some();
+    let eff = keys.effective(&config::read(&config_path()));
+    let save_dir = effective_save_dir(&eff);
+    let q = setting_i64(&eff, "png_quality", 80);
+
+    let (saved_path, png_bytes) =
+        match capture::do_quick_save(&conn, root, scr_w, scr_h, shm_ok, &save_dir, q) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("snip: {e}");
+                return 1;
+            }
+        };
+
+    println!("{}", saved_path.display());
+    let _ = io::Write::flush(&mut io::stdout());
+
+    let mut clipboard = ClipboardManager::new(&conn).ok();
+    let clip_win = create_popup_window(
+        &conn,
+        screen_num,
+        -10,
+        -10,
+        1,
+        1,
+        EventMask::PROPERTY_CHANGE,
+    )
+    .ok()
+    .map(|(w, _)| w);
+    if let (Some(ref mut cb), Some(cw)) = (&mut clipboard, clip_win) {
+        cb.set_png(&conn, cw, png_bytes);
+    }
+
+    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let ui_fam = theme::ui_font_family();
+    let mut text_engine = TextEngine::new(ui_fam.as_deref());
+    if let Some(ref mut eng) = text_engine {
+        eng.set_mode(match theme::font_smoothing() {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+    }
+
+    let msg = quick_save_toast_message(&saved_path);
+    let toast = ToastState::open(
+        &conn,
+        screen_num,
+        &mut text_engine,
+        msg,
+        QUICK_SAVE_TOAST_MS,
+        scale,
+    );
+    if let Some(toast) = toast {
+        let xfd = conn.stream().as_raw_fd();
+        while !STOP_REQUESTED.load(Ordering::Relaxed) {
+            while let Ok(Some(ev)) = conn.poll_for_event() {
+                match ev {
+                    Event::SelectionRequest(req) => {
+                        if let Some(ref mut cb) = clipboard {
+                            cb.handle_selection_request(&conn, &req);
+                        }
+                    }
+                    Event::SelectionClear(ev) => {
+                        if let Some(ref mut cb) = clipboard {
+                            cb.handle_selection_clear(&ev);
+                        }
+                    }
+                    Event::Expose(e) if e.count == 0 && e.window == toast.win => {
+                        let _ = toast.surface.present(&conn, toast.win, toast.gc, toast.depth);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = conn.flush();
+            let now = Instant::now();
+            if now >= toast.expires_at {
+                break;
+            }
+            let timeout_ms = poll_timeout_ms(now, None, &[Some(toast.expires_at)]);
+            let mut pfd = libc::pollfd {
+                fd: xfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                libc::poll(&mut pfd, 1, timeout_ms);
+            }
+        }
+        toast.destroy(&conn);
+    }
+    if let Some(cw) = clip_win {
+        let _ = conn.destroy_window(cw);
+        let _ = conn.flush();
+    }
+    0
+}
+
 // ---------------------------------------------------------------------------
 // Initial Launch Request (shared between Daemon & Standalone modes)
 // ---------------------------------------------------------------------------
+
+/// Store one `--set` / `SET` value in the settings file.
+fn apply_setting(key: &str, value: Value) -> Result<(), String> {
+    let mut obj = Map::new();
+    obj.insert(key.to_string(), value);
+    config::merge_write(&config_path(), &obj, &[], true)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Socket verbs that start or change a capture; refused while the unsaved-changes prompt
+/// is open (the user has to answer it first).
+const CAPTURE_VERBS: &[&str] = &[
+    "snip", "snipwin", "snippaint", "pickcolor", "snipbar", "quicksave", "full", "delay",
+    "cancel", "shot",
+];
+
+/// What happened on the socket while the unsaved-changes prompt was open.
+#[derive(Debug, Default)]
+struct PromptOutcome {
+    quit: bool,
+    settings_changed: bool,
+    clip_lost: bool,
+}
+
+/// Socket reply while the unsaved-changes prompt is open. Status and settings keep
+/// working; captures get a clean `ERR busy` instead of a timeout.
+fn prompt_ipc_reply(
+    line: &str,
+    keys: &KeyTable,
+    status: &Map<String, Value>,
+    stats: &str,
+    outcome: &mut PromptOutcome,
+) -> String {
+    let trimmed = line.trim();
+    if let Some(r) = cli::serve_hook(
+        trimmed,
+        keys,
+        || keys.effective(&config::read(&config_path())),
+        |k, v| {
+            outcome.settings_changed = true;
+            apply_setting(k, v)
+        },
+        || status.clone(),
+    ) {
+        return r;
+    }
+    match trimmed.split_whitespace().next().unwrap_or("") {
+        "PING" => "PONG".into(),
+        "QUIT" => {
+            outcome.quit = true;
+            "OK".into()
+        }
+        "stats" => stats.to_string(),
+        verb if CAPTURE_VERBS.contains(&verb) => "ERR busy".into(),
+        _ => "ERR unknown command".into(),
+    }
+}
+
+/// Keeps the daemon alive while the editor's unsaved-changes prompt runs its own loop:
+/// CLIPBOARD requests are answered live, the socket is served, our other windows repaint,
+/// and every other event is queued in order and replayed once the prompt closes.
+struct PromptHost<'a> {
+    conn: &'a RustConnection,
+    clipboard: &'a mut ClipboardManager,
+    server: Option<&'a mut LineServer>,
+    keys: &'a KeyTable,
+    status: &'a Map<String, Value>,
+    stats: &'a str,
+    editor: Window,
+    pinned: &'a [PinnedWin],
+    post_bar: Option<&'a PostBarWin>,
+    toast: Option<&'a ToastState>,
+    deferred: &'a mut Vec<Event>,
+    outcome: &'a mut PromptOutcome,
+}
+
+impl PromptHost<'_> {
+    /// Repaint one of our own non-editor windows; `false` if `win` is none of them.
+    fn present_own(&self, win: Window) -> bool {
+        if let Some(pw) = self.pinned.iter().find(|p| p.win == win) {
+            let _ = pw.surface.present(self.conn, pw.win, pw.gc, pw.depth);
+        } else if let Some(b) = self.post_bar.filter(|b| b.win == win) {
+            let _ = b.surface.present(self.conn, b.win, b.gc, b.depth);
+        } else if let Some(t) = self.toast.filter(|t| t.win == win) {
+            let _ = t.surface.present(self.conn, t.win, t.gc, t.depth);
+        } else {
+            return false;
+        }
+        let _ = self.conn.flush();
+        true
+    }
+}
+
+impl ModalHost for PromptHost<'_> {
+    fn foreign_event(&mut self, ev: Event) {
+        match ev {
+            Event::SelectionRequest(req) => {
+                self.clipboard.handle_selection_request(self.conn, &req);
+            }
+            Event::SelectionClear(sc) => {
+                self.clipboard.handle_selection_clear(&sc);
+                if !self.clipboard.owns_clipboard() {
+                    self.outcome.clip_lost = true;
+                }
+            }
+            Event::Expose(e) if e.count == 0 && self.present_own(e.window) => {}
+            // The prompt is modal for the editor: input aimed at it is dropped, not queued,
+            // so nothing typed or clicked there replays after the prompt closes.
+            Event::KeyPress(e) if e.event == self.editor => {}
+            Event::KeyRelease(e) if e.event == self.editor => {}
+            Event::ButtonPress(e) if e.event == self.editor => {}
+            Event::ButtonRelease(e) if e.event == self.editor => {}
+            Event::MotionNotify(e) if e.event == self.editor => {}
+            Event::ClientMessage(e) if e.window == self.editor => {}
+            other => self.deferred.push(other),
+        }
+    }
+
+    fn wait_fds(&mut self, fds: &mut Vec<std::os::fd::RawFd>) {
+        if let Some(srv) = self.server.as_deref() {
+            fds.push(srv.listener_fd());
+            fds.extend(srv.client_fds_iter());
+        }
+    }
+
+    fn service(&mut self) {
+        let Some(srv) = self.server.as_deref_mut() else {
+            return;
+        };
+        let (keys, status, stats) = (self.keys, self.status, self.stats);
+        let outcome = &mut *self.outcome;
+        let _ = srv.poll_once(|line, _peer| Some(prompt_ipc_reply(line, keys, status, stats, outcome)));
+    }
+
+    fn wants_close(&self) -> bool {
+        self.outcome.quit
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SnipRequest {
@@ -729,8 +1110,10 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         theme::theme_file(),
         theme::fonts_file(),
         config_path(),
+        i18n::locale_file(),
     ])
     .ok();
+    let mut active_locale = i18n::active_locale();
 
     let mut apps_theme = theme::current_theme().mode(ThemeTarget::Apps);
     let mut text_mode = match theme::font_smoothing() {
@@ -746,6 +1129,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
 
     // Overlay state (all 4K frame memory dropped immediately on close!)
     let mut overlay_open = false;
+    let mut overlay_opened_at: Option<Instant> = None;
+    let mut lock_poll_at: Option<Instant> = None;
     let mut overlay_mode = OverlayMode::Region;
     let mut overlay_started = false;
     let mut overlay_open_in_paint = false;
@@ -764,6 +1149,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
     let mut cached_windows: Option<Vec<PxRect>> = None;
     let mut win_hover: Option<PxRect> = None;
     let mut hint_hits: Vec<(PxRect, HintAction)> = Vec::new();
+    let mut hint_pressed: Option<HintAction> = None;
     let mut deco_bounds = PxRect::default();
 
     // Countdown state
@@ -797,6 +1183,10 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
 
+    // X events read ahead of the main drain (inside a reply wait) or held back while a
+    // prompt was open; always handled before new events.
+    let mut pending_events: VecDeque<Event> = VecDeque::new();
+
     // Helper: close overlay & immediately release 32 MB 4K frame + SHM + glibc heap!
     macro_rules! close_overlay {
         () => {{
@@ -806,16 +1196,248 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 let _ = conn.sync();
                 overlay_open = false;
             }
+            overlay_opened_at = None;
             drag_btn = None;
             dragged = false;
             overlay_started = false;
             cached_windows = None;
             win_hover = None;
             hint_hits.clear();
+            hint_pressed = None;
             deco_bounds = PxRect::default();
             raw_frame = None;
             ov_surface.release(&conn);
             shm_surface::trim_heap();
+        }};
+    }
+
+    macro_rules! snip_status {
+        ($prompt_open:expr) => {{
+            let held = grab_guard.as_ref().is_some_and(|g| g.held);
+            let mut st = Map::new();
+            st.insert("since".into(), json!(since_ts));
+            st.insert("overlay_open".into(), json!(overlay_open));
+            st.insert(
+                "color_picker_open".into(),
+                json!(overlay_open && overlay_mode == OverlayMode::ColorPicker),
+            );
+            st.insert("editor_open".into(), json!(editor_win.is_some()));
+            st.insert("prompt_open".into(), json!($prompt_open));
+            st.insert(
+                "countdown".into(),
+                json!(countdown_until.is_some() || countdown_shoot_at.is_some()),
+            );
+            st.insert("bar_open".into(), json!(post_bar.is_some()));
+            st.insert("pinned_count".into(), json!(pinned_wins.len()));
+            // Keyboard and pointer are only ever held together (never a half grab).
+            st.insert("grab_keyboard".into(), json!(held));
+            st.insert("grab_pointer".into(), json!(held));
+            st.insert("socket".into(), json!(sock.to_string_lossy()));
+            st.insert("config".into(), json!(config_path().to_string_lossy()));
+            st.insert("config_exists".into(), json!(config_path().exists()));
+            st.insert(
+                "save_dir_effective".into(),
+                json!(effective_save_dir(&settings).to_string_lossy()),
+            );
+            st.insert("last_saved".into(), json!(last_saved));
+            for (k, v) in theme::status_fields(ThemeTarget::Apps) {
+                st.insert(k, v);
+            }
+            if let Some(ref ed) = editor_win {
+                st.insert("editor_theme".into(), ed.theme_info());
+                st.insert("editor_strokes".into(), json!(ed.canvas.stroke_count()));
+                st.insert("editor_can_redo".into(), json!(ed.canvas.can_redo()));
+            }
+            st
+        }};
+    }
+
+    // The grab carries its own deadline: checked at the top of every loop pass and for
+    // every drained event, so a busy loop or an event flood cannot keep it alive.
+    macro_rules! enforce_grab_deadline {
+        () => {{
+            if grab_guard.as_ref().is_some_and(|g| g.expired(Instant::now())) {
+                close_overlay!();
+            }
+        }};
+    }
+
+    macro_rules! close_editor_discard {
+        () => {{
+            if let Some(ed_owned) = editor_win.take() {
+                let quality = setting_i64(&settings, "png_quality", 80);
+                if let Ok(png) = capture::encode_bgra_png(
+                    &ed_owned.canvas.composited,
+                    ed_owned.img_w,
+                    0,
+                    0,
+                    ed_owned.img_w,
+                    ed_owned.img_h,
+                    quality,
+                ) {
+                    clipboard.set_png(&conn, clip_win, png);
+                }
+                ed_owned.destroy(&conn);
+                if !daemon_mode {
+                    instance_lock.take();
+                    standalone_delivered_at = Some(Instant::now());
+                    standalone_clip_lost = false;
+                }
+                shm_surface::trim_heap();
+            }
+        }};
+    }
+
+    macro_rules! request_close_editor {
+        () => {{
+            let needs_prompt = editor_win
+                .as_ref()
+                .is_some_and(|ed| ed.canvas.stroke_count() > 0);
+            if needs_prompt {
+                // No overlay grab may outlive into the prompt: it would steal the prompt's
+                // input, and the prompt's loop does not run the grab deadline.
+                if overlay_open || grab_guard.is_some() {
+                    close_overlay!();
+                }
+                // The prompt runs its own loop; it keeps answering the socket from this
+                // snapshot (nothing it reports can change while the prompt is open).
+                let status_snapshot = snip_status!(true);
+                let stats_snapshot = json!({
+                    "overlay_open": overlay_open,
+                    "editor_open": editor_win.is_some(),
+                    "has_raw_frame": raw_frame.is_some(),
+                    "shm_bytes": ov_surface.width() * ov_surface.height() * 4,
+                })
+                .to_string();
+                let mut deferred: Vec<Event> = Vec::new();
+                let mut outcome = PromptOutcome::default();
+                let choice = if let (Some(ed), Some(eng)) =
+                    (editor_win.as_ref(), text_engine.as_mut())
+                {
+                    let light = ed.mode == nfua_common_rs::theme::ThemeMode::Light;
+                    let mut repaint_cb = || {
+                        let _ = ed.surface.present(&conn, ed.zfw.window, ed.zfw.gc, ed.zfw.depth);
+                        let _ = conn.flush();
+                    };
+                    let mut host = PromptHost {
+                        conn: &conn,
+                        clipboard: &mut clipboard,
+                        server: server.as_mut(),
+                        keys: &keys,
+                        status: &status_snapshot,
+                        stats: &stats_snapshot,
+                        editor: ed.zfw.window,
+                        pinned: &pinned_wins,
+                        post_bar: post_bar.as_ref(),
+                        toast: toast_win.as_ref(),
+                        deferred: &mut deferred,
+                        outcome: &mut outcome,
+                    };
+                    dialogs::show_unsaved_changes_dialog_hosted(
+                        &conn,
+                        screen_num,
+                        ed.zfw.window,
+                        eng,
+                        scale,
+                        light,
+                        i18n::tr("Snip"),
+                        &mut repaint_cb,
+                        &mut host,
+                    )
+                } else {
+                    UnsavedChoice::DontSave
+                };
+                // Events for other windows waited in order; replay them before new ones.
+                pending_events.extend(deferred);
+                if outcome.clip_lost {
+                    standalone_clip_lost = true;
+                    shm_surface::trim_heap();
+                }
+                if outcome.settings_changed {
+                    settings = keys.effective(&config::read(&config_path()));
+                }
+                if outcome.quit {
+                    STOP_REQUESTED.store(true, Ordering::SeqCst);
+                }
+                match choice {
+                    UnsavedChoice::Save => {
+                        if let Some(ed_owned) = editor_win.take() {
+                            let bgra = ed_owned.canvas.composited.clone();
+                            let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
+                            ed_owned.destroy(&conn);
+                            deliver_capture!(bgra, iw, ih, false, Some(false), None);
+                        }
+                    }
+                    UnsavedChoice::DontSave => {
+                        close_editor_discard!();
+                    }
+                    UnsavedChoice::Cancel => {}
+                }
+            } else {
+                close_editor_discard!();
+            }
+        }};
+    }
+
+    macro_rules! dispatch_editor_action {
+        ($act:expr) => {{
+            match $act {
+                EditorAction::Save { open_in_paint } => {
+                    if let Some(ed_owned) = editor_win.take() {
+                        let bgra = ed_owned.canvas.composited.clone();
+                        let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
+                        ed_owned.destroy(&conn);
+                        deliver_capture!(bgra, iw, ih, open_in_paint, Some(false), None);
+                    }
+                }
+                EditorAction::CopyImage => {
+                    if let Some(ed) = editor_win.as_mut() {
+                        let quality = setting_i64(&settings, "png_quality", 80);
+                        if let Ok(png) = capture::encode_bgra_png(
+                            &ed.canvas.composited,
+                            ed.img_w,
+                            0,
+                            0,
+                            ed.img_w,
+                            ed.img_h,
+                            quality,
+                        ) {
+                            clipboard.set_png(&conn, clip_win, png);
+                            ed.clip_dirty_at = None;
+                            show_toast!(i18n::tr("Copied").to_string(), 1600);
+                        }
+                    }
+                }
+                EditorAction::Pin => {
+                    if let Some(ed) = editor_win.as_ref() {
+                        let bgra = ed.canvas.composited.clone();
+                        let (iw, ih) = (ed.img_w, ed.img_h);
+                        if let Ok(pw) = PinnedWin::open(
+                            &conn,
+                            screen_num,
+                            &mut text_engine,
+                            bgra,
+                            iw,
+                            ih,
+                            None,
+                            scale,
+                        ) {
+                            pinned_wins.push(pw);
+                        }
+                    }
+                }
+                EditorAction::CopyText => {
+                    if let Some(ed) = editor_win.as_ref() {
+                        let base = ed.canvas.base.clone();
+                        let (iw, ih) = (ed.img_w, ed.img_h);
+                        start_ocr!(base, iw, ih, true);
+                    }
+                }
+                EditorAction::Close => {
+                    request_close_editor!();
+                }
+                EditorAction::None => {}
+            }
         }};
     }
 
@@ -832,16 +1454,15 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         ($secs:expr, $req:expr) => {{
             close_overlay!();
             let req: SnipRequest = $req;
-            if let Some(ref rf) = req.ready_file {
-                if rf != "-" && !rf.is_empty() {
-                    let _ = fs::write(rf, b"1");
-                }
+            if let Some(rf) = ready_marker_path(req.ready_file.as_deref()) {
+                write_marker_detached(rf);
             }
             let secs = ($secs as u64).max(1);
             countdown_until = Some(Instant::now() + Duration::from_secs(secs));
             countdown_shoot_at = None;
             countdown_last_sec = secs;
             countdown_req = Some(req);
+            lock_poll_at = Some(Instant::now());
             let (cw, ch, lh) = draw::countdown_dims(&mut text_engine, scale);
             ov_surface.ensure_size(&conn, cw, ch);
             draw::render_countdown(&mut ov_surface, &mut text_engine, secs, scale);
@@ -949,6 +1570,9 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     );
                     let _ = conn.map_window(ov_win);
                     overlay_open = true;
+                    let now_open = Instant::now();
+                    overlay_opened_at = Some(now_open);
+                    lock_poll_at = Some(now_open);
                     let _ = ov_surface.present(&conn, ov_win, ov_gc, depth);
 
                     let cross_cur = cursors.cursor_id(&conn, CursorKind::Crosshair);
@@ -958,13 +1582,14 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         cross_cur,
                         GRAB_RETRY_ATTEMPTS,
                         GRAB_RETRY_STEP_MS,
+                        OVERLAY_TIMEOUT,
                     ));
 
-                    let _ = fs::write(painted_marker_path(), b"1");
-                    if let Some(ref rf) = req.ready_file {
-                        if rf != "-" && !rf.is_empty() {
-                            let _ = fs::write(rf, b"1");
-                        }
+                    // Markers are written off this thread: it owns the grabs now, and a
+                    // FIFO or a hung filesystem at a marker path must never stall it.
+                    write_marker_detached(painted_marker_path());
+                    if let Some(rf) = ready_marker_path(req.ready_file.as_deref()) {
+                        write_marker_detached(rf);
                     }
                     Ok(())
                 }
@@ -1011,7 +1636,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         Some(p)
                     }
                     Err(e) => {
-                        show_toast!(format!("Could not save screenshot: {e}"), 3500);
+                        let msg = if i18n::current_locale() == "en" {
+                            format!("Could not save screenshot: {e}")
+                        } else {
+                            format!("{}: {e}", i18n::tr("Saving failed"))
+                        };
+                        show_toast!(msg, 3500);
                         None
                     }
                 };
@@ -1070,11 +1700,16 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     let saved = match capture::write_new_snip_file(&dir, prefix, &png_bytes) {
                         Ok(p) => {
                             last_saved = Some(p.to_string_lossy().into_owned());
-                            show_toast!("Saved & copied".into(), 1800);
+                            show_toast!(i18n::tr("Saved & copied").to_string(), 1800);
                             Some(p)
                         }
                         Err(e) => {
-                            show_toast!(format!("Could not save screenshot: {e}"), 3500);
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Could not save screenshot: {e}")
+                            } else {
+                                format!("{}: {e}", i18n::tr("Saving failed"))
+                            };
+                            show_toast!(msg, 3500);
                             None
                         }
                     };
@@ -1206,9 +1841,9 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
     let sfd = server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
     let ifd = watcher.as_ref().map(|w| w.as_raw_fd()).unwrap_or(-1);
 
-    let mut pending_events: VecDeque<Event> = VecDeque::new();
-
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        enforce_grab_deadline!();
+
         // 1. Drain X11 events (coalescing MotionNotify for 160 Hz zero-lag drag!)
         let mut latest_ov_motion: Option<(i32, i32)> = None;
         let mut latest_ed_motion: Option<(i32, i32)> = None;
@@ -1220,6 +1855,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             .pop_front()
             .or_else(|| conn.poll_for_event().ok().flatten())
         {
+            enforce_grab_deadline!();
             match ev {
                 Event::SelectionRequest(req) => {
                     clipboard.handle_selection_request(&conn, &req);
@@ -1280,34 +1916,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     }
                 }
                 Event::ClientMessage(cm) => {
-                    if let Some(ref ed) = editor_win {
-                        if cm.window == ed.zfw.window
+                    if editor_win.as_ref().is_some_and(|ed| {
+                        cm.window == ed.zfw.window
                             && cm.type_ == ed.zfw.wm_protocols
                             && cm.data.as_data32()[0] == ed.zfw.wm_delete_window
-                        {
-                            // Close editor without saving file (keep drawing on clipboard)
-                            if let Some(ed_owned) = editor_win.take() {
-                                let quality = setting_i64(&settings, "png_quality", 80);
-                                if let Ok(png) = capture::encode_bgra_png(
-                                    &ed_owned.canvas.composited,
-                                    ed_owned.img_w,
-                                    0,
-                                    0,
-                                    ed_owned.img_w,
-                                    ed_owned.img_h,
-                                    quality,
-                                ) {
-                                    clipboard.set_png(&conn, clip_win, png);
-                                }
-                                ed_owned.destroy(&conn);
-                                if !daemon_mode {
-                                    instance_lock.take();
-                                    standalone_delivered_at = Some(Instant::now());
-                                    standalone_clip_lost = false;
-                                }
-                                shm_surface::trim_heap();
-                            }
-                        }
+                    }) {
+                        request_close_editor!();
                     }
                 }
                 Event::MotionNotify(m) => {
@@ -1351,7 +1965,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 }
                 Event::KeyPress(kp) => {
                     if kp.event == ov_win && overlay_open {
-                        if let Some(ok) = okc.from_keycode(kp.detail) {
+                        if let Some(ok) = okc.resolve_keycode(kp.detail) {
                             if !key_seen.contains(&ok) {
                                 key_seen.insert(ok);
                                 handle_overlay_key(
@@ -1365,6 +1979,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     scale,
                                     &settings,
                                     &mut overlay_open,
+                                    &mut overlay_opened_at,
                                     &mut overlay_mode,
                                     &mut overlay_started,
                                     &mut overlay_open_in_paint,
@@ -1397,59 +2012,17 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             }
                         }
                     } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == kp.event) {
-                        {
-                            let ctrl = (kp.state.bits() & 0x04) != 0;
-                            let shift = (kp.state.bits() & 0x01) != 0;
-                            let sym = phys_keys.group0_keysym(kp.detail);
-                            let act = ed.handle_key(sym, ctrl, shift, &conn, &mut text_engine);
-                            if act != EditorAction::None {
-                                match act {
-                                    EditorAction::Save { open_in_paint } => {
-                                        if let Some(ed_owned) = editor_win.take() {
-                                            let bgra = ed_owned.canvas.composited.clone();
-                                            let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
-                                            ed_owned.destroy(&conn);
-                                            deliver_capture!(bgra, iw, ih, open_in_paint, Some(false), None);
-                                        }
-                                    }
-                                    EditorAction::CopyText => {
-                                        let base = ed.canvas.base.clone();
-                                        let (iw, ih) = (ed.img_w, ed.img_h);
-                                        start_ocr!(base, iw, ih, true);
-                                    }
-                                    EditorAction::Close => {
-                                        if let Some(ed_owned) = editor_win.take() {
-                                            let quality = setting_i64(&settings, "png_quality", 80);
-                                            if let Ok(png) = capture::encode_bgra_png(
-                                                &ed_owned.canvas.composited,
-                                                ed_owned.img_w,
-                                                0,
-                                                0,
-                                                ed_owned.img_w,
-                                                ed_owned.img_h,
-                                                quality,
-                                            ) {
-                                                clipboard.set_png(&conn, clip_win, png);
-                                            }
-                                            ed_owned.destroy(&conn);
-                                            if !daemon_mode {
-                                                instance_lock.take();
-                                                standalone_delivered_at = Some(Instant::now());
-                                                standalone_clip_lost = false;
-                                            }
-                                            shm_surface::trim_heap();
-                                        }
-                                    }
-                                    EditorAction::None => {}
-                                }
-                            }
-                        }
-                    } else if pinned_wins.iter().any(|p| p.win == kp.event) {
-                        if phys_keys.is_keycode(kp.detail, XK_ESCAPE) {
-                            if let Some(idx) = pinned_wins.iter().position(|p| p.win == kp.event) {
-                                let pw = pinned_wins.remove(idx);
-                                pw.destroy(&conn);
-                            }
+                        let ctrl = (kp.state.bits() & 0x04) != 0;
+                        let shift = (kp.state.bits() & 0x01) != 0;
+                        let sym = phys_keys.group0_keysym(kp.detail);
+                        let act = ed.handle_key(sym, ctrl, shift, &conn, &mut text_engine);
+                        dispatch_editor_action!(act);
+                    } else if pinned_wins.iter().any(|p| p.win == kp.event)
+                        && phys_keys.is_keycode(kp.detail, XK_ESCAPE)
+                    {
+                        if let Some(idx) = pinned_wins.iter().position(|p| p.win == kp.event) {
+                            let pw = pinned_wins.remove(idx);
+                            pw.destroy(&conn);
                         }
                     }
                 }
@@ -1472,14 +2045,16 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         if let Some((b, bit)) = btn {
                             last_btn_mask |= bit;
                             if press_from_poll && drag_btn == Some(b) {
-                                drag_start = pos;
+                                if !dragged {
+                                    drag_start = pos;
+                                }
                                 press_from_poll = false;
                                 need_dirty_repaint = true;
                             } else if drag_btn.is_none() {
-                                // Check clickable hint pill actions first (before starting drag!)
+                                // Arm clickable hint pill actions on press; dispatch on matching ButtonRelease.
                                 if b == DragButton::Left && !overlay_started && overlay_mode == OverlayMode::Region {
                                     if let Some(&(_, act)) = hint_hits.iter().find(|(rc, _)| rc.contains(pos.0, pos.1)) {
-                                        trigger_hint_action!(act, pos);
+                                        hint_pressed = Some(act);
                                         continue;
                                     }
                                 }
@@ -1506,95 +2081,28 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             }
                         }
                     } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == bp.event) {
-                        {
-                            let act = ed.handle_button_press(
+                        let act = ed.handle_button_press(
+                            bp.event_x as i32,
+                            bp.event_y as i32,
+                            bp.detail,
+                            &conn,
+                            &mut text_engine,
+                        );
+                        dispatch_editor_action!(act);
+                    } else if let Some(ref mut b) = post_bar {
+                        if bp.event == b.win {
+                            b.handle_button_press(
                                 bp.event_x as i32,
                                 bp.event_y as i32,
                                 bp.detail,
                                 &conn,
                                 &mut text_engine,
                             );
-                            match act {
-                                EditorAction::Save { open_in_paint } => {
-                                    if let Some(ed_owned) = editor_win.take() {
-                                        let bgra = ed_owned.canvas.composited.clone();
-                                        let (iw, ih) = (ed_owned.img_w, ed_owned.img_h);
-                                        ed_owned.destroy(&conn);
-                                        deliver_capture!(bgra, iw, ih, open_in_paint, Some(false), None);
-                                    }
-                                }
-                                EditorAction::CopyText => {
-                                    let base = ed.canvas.base.clone();
-                                    let (iw, ih) = (ed.img_w, ed.img_h);
-                                    start_ocr!(base, iw, ih, true);
-                                }
-                                _ => {}
-                            }
-                        }
-                    } else if let Some(ref b) = post_bar {
-                        if bp.event == b.win {
-                            let act = b.handle_click(bp.event_x as i32, bp.event_y as i32, bp.detail);
-                            if act != PostBarAction::None {
-                                if let Some(b_owned) = post_bar.take() {
-                                    let bgra = b_owned.img_bgra.clone();
-                                    let (iw, ih) = (b_owned.img_w, b_owned.img_h);
-                                    let path = b_owned.saved_path.clone();
-                                    let rect = b_owned.src_rect;
-                                    b_owned.destroy(&conn);
-                                    match act {
-                                        PostBarAction::Pin => {
-                                            if let Ok(pw) = PinnedWin::open(
-                                                &conn,
-                                                screen_num,
-                                                &mut text_engine,
-                                                bgra,
-                                                iw,
-                                                ih,
-                                                rect,
-                                                scale,
-                                            ) {
-                                                pinned_wins.push(pw);
-                                            }
-                                        }
-                                        PostBarAction::Ocr => {
-                                            start_ocr!(bgra, iw, ih, true);
-                                        }
-                                        PostBarAction::Annotate => {
-                                            if let Some(old) = editor_win.take() {
-                                                old.destroy(&conn);
-                                            }
-                                            let mw = setting_i64(&settings, "marker_width", 4);
-                                            let mc = setting_str(&settings, "marker_color", "red");
-                                            if let Ok(ed) = EditorWin::open(
-                                                &conn,
-                                                screen_num,
-                                                &mut text_engine,
-                                                bgra,
-                                                iw,
-                                                ih,
-                                                scale,
-                                                apps_theme,
-                                                mw,
-                                                mc,
-                                            ) {
-                                                editor_win = Some(ed);
-                                            }
-                                        }
-                                        PostBarAction::ShowFolder => {
-                                            let dir = effective_save_dir(&settings);
-                                            capture::show_in_folder(path.as_deref(), &dir);
-                                        }
-                                        PostBarAction::Dismiss | PostBarAction::None => {}
-                                    }
-                                }
-                            }
                         }
                     } else if let Some(idx) = pinned_wins.iter().position(|p| p.win == bp.event) {
                         let should_close = pinned_wins[idx].handle_button_press(
-                            bp.event_x as i32,
-                            bp.event_y as i32,
-                            bp.root_x as i32,
-                            bp.root_y as i32,
+                            (bp.event_x as i32, bp.event_y as i32),
+                            (bp.root_x as i32, bp.root_y as i32),
                             bp.detail,
                             bp.time,
                             &conn,
@@ -1617,14 +2125,26 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         };
                         if let Some((b, bit)) = btn {
                             last_btn_mask &= !bit;
+                            if b == DragButton::Left {
+                                if let Some(armed) = hint_pressed.take() {
+                                    if !overlay_started
+                                        && overlay_mode == OverlayMode::Region
+                                        && hint_hits
+                                            .iter()
+                                            .any(|(rc, a)| *a == armed && rc.contains(pos.0, pos.1))
+                                    {
+                                        trigger_hint_action!(armed, pos);
+                                    }
+                                    continue;
+                                }
+                            }
                             if drag_btn == Some(b) {
                                 drag_cur = pos;
-                                if b != DragButton::Middle && overlay_mode != OverlayMode::ColorPicker {
-                                    let min_d = (DRAG_MIN_LOGICAL * scale).round() as i32;
-                                    if (drag_cur.0 - drag_start.0).abs().max((drag_cur.1 - drag_start.1).abs()) >= min_d {
+                                let min_d = (DRAG_MIN_LOGICAL * scale).round().max(4.0) as i32;
+                                if b != DragButton::Middle && overlay_mode != OverlayMode::ColorPicker
+                                    && (drag_cur.0 - drag_start.0).abs().max((drag_cur.1 - drag_start.1).abs()) >= min_d {
                                         dragged = true;
                                     }
-                                }
                                 // Execute release action!
                                 match finish_overlay_release(
                                     b,
@@ -1635,21 +2155,24 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     win_hover,
                                     scr_w,
                                     scr_h,
+                                    min_d,
                                     &raw_frame,
                                     &mut color_fmt_idx,
                                 ) {
                                     ReleaseAction::RepaintFull => {
                                         drag_btn = None;
+                                        dragged = false;
                                         need_full_repaint = true;
                                     }
                                     ReleaseAction::ResetClick => {
                                         drag_btn = None;
+                                        dragged = false;
                                         need_dirty_repaint = true;
                                     }
                                     ReleaseAction::PickColor(txt) => {
                                         close_overlay!();
                                         clipboard.set_text(&conn, clip_win, txt.clone());
-                                        show_toast!(format!("Copied {txt}"), 1600);
+                                        show_toast!(format!("{} {txt}", i18n::tr("Copied")), 1600);
                                         if !daemon_mode {
                                             instance_lock.take();
                                             standalone_delivered_at = Some(Instant::now());
@@ -1711,14 +2234,90 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             }
                         }
                     } else if let Some(ed) = editor_win.as_mut().filter(|e| e.zfw.window == br.event) {
-                        ed.handle_button_release(br.detail, br.event_x as i32, br.event_y as i32, &conn);
-                    } else if let Some(idx) = pinned_wins.iter().position(|p| p.win == br.event) {
-                        pinned_wins[idx].handle_button_release(
+                        let act = ed.handle_button_release(
                             br.detail,
-                            br.root_x as i32,
-                            br.root_y as i32,
+                            br.event_x as i32,
+                            br.event_y as i32,
                             &conn,
+                            &mut text_engine,
                         );
+                        dispatch_editor_action!(act);
+                    } else if let Some(ref mut b) = post_bar {
+                        if br.event == b.win {
+                            let act = b.handle_button_release(
+                                br.event_x as i32,
+                                br.event_y as i32,
+                                br.detail,
+                                &conn,
+                                &mut text_engine,
+                            );
+                            if act != PostBarAction::None {
+                                if let Some(b_owned) = post_bar.take() {
+                                    let bgra = b_owned.img_bgra.clone();
+                                    let (iw, ih) = (b_owned.img_w, b_owned.img_h);
+                                    let path = b_owned.saved_path.clone();
+                                    let rect = b_owned.src_rect;
+                                    b_owned.destroy(&conn);
+                                    match act {
+                                        PostBarAction::Pin => {
+                                            if let Ok(pw) = PinnedWin::open(
+                                                &conn,
+                                                screen_num,
+                                                &mut text_engine,
+                                                bgra,
+                                                iw,
+                                                ih,
+                                                rect,
+                                                scale,
+                                            ) {
+                                                pinned_wins.push(pw);
+                                            }
+                                        }
+                                        PostBarAction::Ocr => {
+                                            start_ocr!(bgra, iw, ih, true);
+                                        }
+                                        PostBarAction::Annotate => {
+                                            if let Some(old) = editor_win.take() {
+                                                old.destroy(&conn);
+                                            }
+                                            let mw = setting_i64(&settings, "marker_width", 4);
+                                            let mc = setting_str(&settings, "marker_color", "red");
+                                            if let Ok(ed) = EditorWin::open(
+                                                &conn,
+                                                screen_num,
+                                                &mut text_engine,
+                                                bgra,
+                                                iw,
+                                                ih,
+                                                scale,
+                                                apps_theme,
+                                                mw,
+                                                mc,
+                                            ) {
+                                                editor_win = Some(ed);
+                                            }
+                                        }
+                                        PostBarAction::ShowFolder => {
+                                            let dir = effective_save_dir(&settings);
+                                            capture::show_in_folder(path.as_deref(), &dir);
+                                        }
+                                        PostBarAction::Dismiss | PostBarAction::None => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(idx) = pinned_wins.iter().position(|p| p.win == br.event) {
+                        let should_close = pinned_wins[idx].handle_button_release(
+                            br.detail,
+                            (br.event_x as i32, br.event_y as i32),
+                            (br.root_x as i32, br.root_y as i32),
+                            &conn,
+                            &mut text_engine,
+                        );
+                        if should_close {
+                            let pw = pinned_wins.remove(idx);
+                            pw.destroy(&conn);
+                        }
                     }
                 }
                 _ => {}
@@ -1822,7 +2421,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     OcrOutcome::Text(txt) => {
                         let n = txt.chars().count();
                         clipboard.set_text(&conn, clip_win, txt);
-                        show_toast!(format!("Text copied ({n} characters)"), 1600);
+                        let msg = if i18n::current_locale() == "en" {
+                            format!("Text copied ({n} characters)")
+                        } else {
+                            format!("{}: {n}", i18n::tr("Copied"))
+                        };
+                        show_toast!(msg, 1600);
                         if !daemon_mode {
                             instance_lock.take();
                             standalone_delivered_at = Some(Instant::now());
@@ -1830,7 +2434,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     }
                     OcrOutcome::NoText => {
-                        show_toast!("No text found".into(), 1600);
+                        show_toast!(i18n::tr("No text found").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
@@ -1838,7 +2442,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     }
                     OcrOutcome::MissingTesseract => {
                         show_toast!(
-                            "Text recognition needs tesseract (not installed)".into(),
+                            i18n::tr("Text recognition needs tesseract (not installed)").to_string(),
                             2500
                         );
                         if ocr_quit_on_empty {
@@ -1847,14 +2451,14 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     }
                     OcrOutcome::TimedOut => {
-                        show_toast!("Text recognition timed out".into(), 1600);
+                        show_toast!(i18n::tr("Text recognition timed out").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
                         }
                     }
                     OcrOutcome::Failed(_) => {
-                        show_toast!("Text recognition failed".into(), 1600);
+                        show_toast!(i18n::tr("Text recognition failed").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
@@ -1864,7 +2468,34 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             }
         }
 
-        // 5. Countdown timer & 150ms post-hide shoot delay (R12-safe!)
+        // 5. Security guard: poll lockwatch every 200 ms while overlay or countdown is active
+        //    and close/cancel immediately on session lock (+ 120s overlay safety timeout).
+        let lock_guard_active =
+            overlay_open || countdown_until.is_some() || countdown_shoot_at.is_some();
+        if lock_guard_active {
+            let now = Instant::now();
+            if lock_poll_due(lock_poll_at, now, LOCK_POLL_INTERVAL) {
+                lock_poll_at = Some(now);
+                if session_locked() {
+                    countdown_until = None;
+                    countdown_shoot_at = None;
+                    countdown_req = None;
+                    if !overlay_open {
+                        let _ = conn.unmap_window(ov_win);
+                        let _ = conn.sync();
+                        ov_surface.release(&conn);
+                    }
+                    close_overlay!();
+                }
+            }
+            if overlay_open && overlay_timed_out(overlay_opened_at, Instant::now(), OVERLAY_TIMEOUT) {
+                close_overlay!();
+            }
+        } else {
+            lock_poll_at = None;
+        }
+
+        // 5b. Countdown timer & 150ms post-hide shoot delay (R12-safe!)
         // When the timer expires (or countdown pill is clicked early), immediately capture
         // the full screen via MIT-SHM, save PNG to save_dir, push image/png to CLIPBOARD,
         // and show "Saved & copied" toast — never reopening the region overlay!
@@ -1919,7 +2550,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         // 6. Background grab retry + R12-safe active overlay XQueryKeymap + XQueryPointer poll
         if overlay_open {
             if let Some(ref mut g) = grab_guard {
-                if !g.kbd || !g.ptr {
+                if !g.held {
                     let cur_kind = if !overlay_started
                         && overlay_mode == OverlayMode::Region
                         && hint_hits.iter().any(|(rc, _)| rc.contains(drag_cur.0, drag_cur.1))
@@ -1950,6 +2581,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             scale,
                             &settings,
                             &mut overlay_open,
+                            &mut overlay_opened_at,
                             &mut overlay_mode,
                             &mut overlay_started,
                             &mut overlay_open_in_paint,
@@ -1989,7 +2621,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         }
 
         if overlay_open {
-            let ptr_grabbed = grab_guard.as_ref().is_some_and(|g| g.ptr);
+            let ptr_grabbed = grab_guard.as_ref().is_some_and(|g| g.held);
             if !ptr_grabbed {
                 if let Some(qp) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
                     let pos = (qp.root_x as i32, qp.root_y as i32);
@@ -2010,7 +2642,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                 if let Some(&(_, act)) =
                                     hint_hits.iter().find(|(rc, _)| rc.contains(pos.0, pos.1))
                                 {
-                                    trigger_hint_action!(act, pos);
+                                    hint_pressed = Some(act);
                                     hint_handled = true;
                                     break;
                                 }
@@ -2066,7 +2698,24 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             (0x0400u16, DragButton::Right),
                             (0x0200u16, DragButton::Middle),
                         ] {
+                            if btn == DragButton::Left
+                                && (last_btn_mask & bit) != 0
+                                && (mask & bit) == 0
+                            {
+                                if let Some(armed) = hint_pressed.take() {
+                                    if !overlay_started
+                                        && overlay_mode == OverlayMode::Region
+                                        && hint_hits
+                                            .iter()
+                                            .any(|(rc, a)| *a == armed && rc.contains(pos.0, pos.1))
+                                    {
+                                        trigger_hint_action!(armed, pos);
+                                    }
+                                    continue;
+                                }
+                            }
                             if (last_btn_mask & bit) != 0 && (mask & bit) == 0 && drag_btn == Some(btn) {
+                                let min_d = (DRAG_MIN_LOGICAL * scale).round().max(4.0) as i32;
                                 match finish_overlay_release(
                                     btn,
                                     overlay_mode,
@@ -2076,21 +2725,24 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     win_hover,
                                     scr_w,
                                     scr_h,
+                                    min_d,
                                     &raw_frame,
                                     &mut color_fmt_idx,
                                 ) {
                                     ReleaseAction::RepaintFull => {
                                         drag_btn = None;
+                                        dragged = false;
                                         need_full_repaint = true;
                                     }
                                     ReleaseAction::ResetClick => {
                                         drag_btn = None;
+                                        dragged = false;
                                         need_dirty_repaint = true;
                                     }
                                     ReleaseAction::PickColor(txt) => {
                                         close_overlay!();
                                         clipboard.set_text(&conn, clip_win, txt.clone());
-                                        show_toast!(format!("Copied {txt}"), 1600);
+                                        show_toast!(format!("{} {txt}", i18n::tr("Copied")), 1600);
                                         if !daemon_mode {
                                             instance_lock.take();
                                             standalone_delivered_at = Some(Instant::now());
@@ -2169,51 +2821,10 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     &keys,
                     || keys.effective(&config::read(&config_path())),
                     |k, v| {
-                        let mut obj = Map::new();
-                        obj.insert(k.to_string(), v);
-                        let res = config::merge_write(&config_path(), &obj, &[], true)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string());
                         settings_changed = true;
-                        res
+                        apply_setting(k, v)
                     },
-                    || {
-                        let mut st = Map::new();
-                        st.insert("since".into(), json!(since_ts));
-                        st.insert("overlay_open".into(), json!(overlay_open));
-                        st.insert(
-                            "color_picker_open".into(),
-                            json!(overlay_open && overlay_mode == OverlayMode::ColorPicker),
-                        );
-                        st.insert("editor_open".into(), json!(editor_win.is_some()));
-                        st.insert(
-                            "countdown".into(),
-                            json!(countdown_until.is_some() || countdown_shoot_at.is_some()),
-                        );
-                        st.insert("bar_open".into(), json!(post_bar.is_some()));
-                        st.insert("pinned_count".into(), json!(pinned_wins.len()));
-                        st.insert(
-                            "grab_keyboard".into(),
-                            json!(grab_guard.as_ref().is_some_and(|g| g.kbd)),
-                        );
-                        st.insert("socket".into(), json!(sock.to_string_lossy()));
-                        st.insert("config".into(), json!(config_path().to_string_lossy()));
-                        st.insert("config_exists".into(), json!(config_path().exists()));
-                        st.insert(
-                            "save_dir_effective".into(),
-                            json!(effective_save_dir(&settings).to_string_lossy()),
-                        );
-                        st.insert("last_saved".into(), json!(last_saved));
-                        for (k, v) in theme::status_fields(ThemeTarget::Apps) {
-                            st.insert(k, v);
-                        }
-                        if let Some(ref ed) = editor_win {
-                            st.insert("editor_theme".into(), ed.theme_info());
-                            st.insert("editor_strokes".into(), json!(ed.canvas.stroke_count()));
-                            st.insert("editor_can_redo".into(), json!(ed.canvas.can_redo()));
-                        }
-                        st
-                    },
+                    || snip_status!(false),
                 ) {
                     return Some(r);
                 }
@@ -2240,12 +2851,20 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             .to_string(),
                         )
                     }
-                    "full" if parts.len() == 4 => {
+                    "full" => {
+                        let full_parts: Vec<&str> = trimmed.splitn(4, ' ').collect();
+                        if full_parts.len() != 4 {
+                            return Some("ERR unknown command".into());
+                        }
                         if session_locked() {
                             return Some("ERR locked".into());
                         }
-                        let at_a = if parts[1] == "-" { None } else { Some(parts[1]) };
-                        let mon_a = if parts[2] == "-" { None } else { Some(parts[2]) };
+                        let out_p = Path::new(full_parts[3].trim());
+                        if full_parts[3].trim().is_empty() || !out_p.is_absolute() {
+                            return Some("ERR output path must be absolute".into());
+                        }
+                        let at_a = if full_parts[1] == "-" { None } else { Some(full_parts[1]) };
+                        let mon_a = if full_parts[2] == "-" { None } else { Some(full_parts[2]) };
                         let q = setting_i64(&settings, "png_quality", 80);
                         match capture::do_full_shot(
                             &conn,
@@ -2255,10 +2874,30 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             shm_ok,
                             at_a,
                             mon_a,
-                            Path::new(parts[3]),
+                            out_p,
                             q,
                         ) {
                             Ok(p) => Some(format!("ok {}", p.to_string_lossy())),
+                            Err(e) => Some(format!("ERR {e}")),
+                        }
+                    }
+                    "quicksave" => {
+                        if session_locked() {
+                            return Some("ERR locked".into());
+                        }
+                        if overlay_open {
+                            close_overlay!();
+                        }
+                        settings = keys.effective(&config::read(&config_path()));
+                        let dir = effective_save_dir(&settings);
+                        let q = setting_i64(&settings, "png_quality", 80);
+                        match capture::do_quick_save(&conn, root, scr_w, scr_h, shm_ok, &dir, q) {
+                            Ok((p, png_bytes)) => {
+                                clipboard.set_png(&conn, clip_win, png_bytes);
+                                last_saved = Some(p.to_string_lossy().into_owned());
+                                show_toast!(quick_save_toast_message(&p), QUICK_SAVE_TOAST_MS);
+                                Some(format!("ok {}", p.to_string_lossy()))
+                            }
                             Err(e) => Some(format!("ERR {e}")),
                         }
                     }
@@ -2273,6 +2912,47 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             let _ = conn.sync();
                             ov_surface.release(&conn);
                             countdown_shoot_at = Some(Instant::now() + Duration::from_millis(150));
+                            return Some("ok".into());
+                        }
+                        // If the dimmed overlay is already open (e.g. double Print press or
+                        // duplicate hotkey trigger), NEVER re-grab the root window — doing so
+                        // would screenshot our own dimmed overlay! Keep the clean un-dimmed
+                        // `raw_frame`, update mode/flags if requested, and repaint cleanly.
+                        if overlay_open && raw_frame.is_some() {
+                            let new_mode = match verb {
+                                "pickcolor" => OverlayMode::ColorPicker,
+                                "snipwin" => OverlayMode::Window,
+                                _ => OverlayMode::Region,
+                            };
+                            if overlay_mode != new_mode {
+                                overlay_mode = new_mode;
+                                if overlay_mode == OverlayMode::Window {
+                                    let skip = own_windows(
+                                        ov_win,
+                                        clip_win,
+                                        &editor_win,
+                                        &post_bar,
+                                        &toast_win,
+                                        &pinned_wins,
+                                    );
+                                    let wins = list_window_rects(&conn, root, &skip);
+                                    win_hover = hovered_window_rect(
+                                        &wins,
+                                        drag_cur.0,
+                                        drag_cur.1,
+                                        scr_w as i32,
+                                        scr_h as i32,
+                                    );
+                                    cached_windows = Some(wins);
+                                }
+                            }
+                            if verb == "snippaint" {
+                                overlay_open_in_paint = true;
+                            }
+                            if verb == "snipbar" {
+                                overlay_force_bar = Some(true);
+                            }
+                            need_full_repaint = true;
                             return Some("ok".into());
                         }
                         settings = keys.effective(&config::read(&config_path()));
@@ -2312,7 +2992,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                         let ms = parts[1].parse::<u64>().unwrap_or(200).clamp(50, 60_000);
                         close_overlay!();
-                        countdown_until = Some(Instant::now() + Duration::from_millis(ms));
+                        let now_delay = Instant::now();
+                        countdown_until = Some(now_delay + Duration::from_millis(ms));
                         countdown_shoot_at = None;
                         countdown_last_sec = (ms / 1000).max(1);
                         countdown_req = Some(SnipRequest {
@@ -2321,6 +3002,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             force_bar: None,
                             ready_file: None,
                         });
+                        lock_poll_at = Some(now_delay);
                         Some("ok".into())
                     }
                     "cancel" => {
@@ -2358,10 +3040,15 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             settings = keys.effective(&config::read(&config_path()));
         }
 
-        // 8. Live config / theme.json / fonts.json updates via inotify
+        // 8. Live config / theme.json / fonts.json / locale.json updates via inotify
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
                 settings = keys.effective(&config::read(&config_path()));
+                let new_locale = i18n::reload_active_locale();
+                let locale_changed = new_locale != active_locale;
+                if locale_changed {
+                    active_locale = new_locale;
+                }
                 let new_theme = theme::current_theme().mode(ThemeTarget::Apps);
                 if new_theme != apps_theme {
                     apps_theme = new_theme;
@@ -2372,6 +3059,17 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         b.mode = apps_theme;
                         b.render(&mut text_engine);
                         let _ = b.surface.present(&conn, b.win, b.gc, b.depth);
+                    }
+                }
+                if locale_changed {
+                    if let Some(ref mut ed) = editor_win {
+                        ed.refresh_locale(&conn, &mut text_engine);
+                    }
+                    if let Some(ref mut b) = post_bar {
+                        b.refresh_locale(&conn, &mut text_engine);
+                    }
+                    if overlay_open {
+                        need_full_repaint = true;
                     }
                 }
                 let new_mode = match theme::font_smoothing() {
@@ -2474,10 +3172,21 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         } else {
             None
         };
+        let lock_deadline = (overlay_open || countdown_until.is_some() || countdown_shoot_at.is_some())
+            .then(|| lock_poll_at.map_or_else(Instant::now, |t| t + LOCK_POLL_INTERVAL));
+        let overlay_deadline = if overlay_open {
+            overlay_opened_at.map(|at| at + OVERLAY_TIMEOUT)
+        } else {
+            None
+        };
+        let grab_deadline = grab_guard.as_ref().map(|g| g.expires_at);
         let timeout_ms = poll_timeout_ms(
             Instant::now(),
             tick,
             &[
+                lock_deadline,
+                overlay_deadline,
+                grab_deadline,
                 countdown_shoot_at,
                 toast_win.as_ref().map(|t| t.expires_at),
                 post_bar.as_ref().and_then(|b| b.expires_at),
@@ -2506,6 +3215,17 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             .into_iter()
             .filter(|p| p.fd >= 0)
             .collect();
+        if let Some(ref srv) = server {
+            for cfd in srv.client_fds() {
+                if cfd >= 0 {
+                    active_fds.push(libc::pollfd {
+                        fd: cfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+        }
         unsafe {
             libc::poll(
                 active_fds.as_mut_ptr(),
@@ -2556,6 +3276,7 @@ fn handle_overlay_key(
     scale: f32,
     settings: &Map<String, Value>,
     overlay_open: &mut bool,
+    overlay_opened_at: &mut Option<Instant>,
     overlay_mode: &mut OverlayMode,
     overlay_started: &mut bool,
     overlay_open_in_paint: &mut bool,
@@ -2593,6 +3314,7 @@ fn handle_overlay_key(
                 let _ = conn.sync();
                 *overlay_open = false;
             }
+            *overlay_opened_at = None;
             *drag_btn = None;
             *dragged = false;
             *overlay_started = false;
@@ -2647,7 +3369,7 @@ fn handle_overlay_key(
             *overlay_force_bar = Some(!cur);
             *need_full_repaint = true;
         }
-        OverlayKey::K3 | OverlayKey::K5 | OverlayKey::K9 | OverlayKey::K0 => {
+            OverlayKey::K3 | OverlayKey::K5 | OverlayKey::K9 | OverlayKey::K0 => {
             let secs = match k {
                 OverlayKey::K3 => 3u64,
                 OverlayKey::K5 => 5u64,
@@ -2659,6 +3381,7 @@ fn handle_overlay_key(
                 let _ = conn.sync();
                 *overlay_open = false;
             }
+            *overlay_opened_at = None;
             *drag_btn = None;
             *dragged = false;
             *overlay_started = false;
@@ -2702,6 +3425,7 @@ fn handle_overlay_key(
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum ReleaseAction {
     RepaintFull,
     ResetClick,
@@ -2723,6 +3447,7 @@ fn finish_overlay_release(
     win_hover: Option<PxRect>,
     scr_w: u32,
     scr_h: u32,
+    min_dim: i32,
     raw_frame: &Option<RawFrame>,
     color_fmt_idx: &mut u8,
 ) -> ReleaseAction {
@@ -2748,32 +3473,41 @@ fn finish_overlay_release(
         };
     }
 
+    let min_side = min_dim.max(4);
+
     if mode == OverlayMode::TextOcr && dragged {
         let rc = inclusive_rect(start, cur, scr_w, scr_h);
-        return ReleaseAction::Capture {
-            rect: Some(rc),
-            edit: false,
-            ocr: true,
-        };
+        if rc.w >= min_side && rc.h >= min_side {
+            return ReleaseAction::Capture {
+                rect: Some(rc),
+                edit: false,
+                ocr: true,
+            };
+        }
+        return ReleaseAction::ResetClick;
     }
 
     if mode == OverlayMode::Window && !dragged {
         if let Some(rc) = win_hover {
+            if rc.w >= min_side && rc.h >= min_side {
+                return ReleaseAction::Capture {
+                    rect: Some(rc),
+                    edit: btn == DragButton::Right,
+                    ocr: false,
+                };
+            }
+        }
+    }
+
+    if dragged {
+        let rc = inclusive_rect(start, cur, scr_w, scr_h);
+        if rc.w >= min_side && rc.h >= min_side {
             return ReleaseAction::Capture {
                 rect: Some(rc),
                 edit: btn == DragButton::Right,
                 ocr: false,
             };
         }
-    }
-
-    if dragged {
-        let rc = inclusive_rect(start, cur, scr_w, scr_h);
-        return ReleaseAction::Capture {
-            rect: Some(rc),
-            edit: btn == DragButton::Right,
-            ocr: false,
-        };
     }
 
     ReleaseAction::ResetClick
@@ -2804,6 +3538,7 @@ enum CliAction {
     StartDaemon,
     Quit,
     Full,
+    QuickSave,
     Interactive,
 }
 
@@ -2821,10 +3556,25 @@ fn parse_cli_action(args: &[String]) -> CliAction {
             _ => {}
         }
     }
+    if args.iter().any(|a| a == "--quick-save") {
+        return CliAction::QuickSave;
+    }
     if args.iter().any(|a| a == "--full") {
         return CliAction::Full;
     }
     CliAction::Interactive
+}
+
+fn parse_quick_save_args(args: &[String]) -> Result<bool, String> {
+    let mut standalone = false;
+    for a in args {
+        match a.as_str() {
+            "--quick-save" => {}
+            "--standalone" => standalone = true,
+            other => return Err(format!("unknown option {other:?}")),
+        }
+    }
+    Ok(standalone)
 }
 
 fn daemon_command_argv_for(exe: &Path) -> Vec<String> {
@@ -2909,7 +3659,10 @@ fn find_session_env_for_display(tag: &str) -> Option<(Vec<(String, String)>, Str
     }
     for (pid, name) in candidates {
         if let Some(env_pairs) = read_proc_env(pid) {
-            if env_pairs.iter().any(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_")) {
+            if env_pairs.iter().any(|(k, v)| {
+                nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
+                    || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+            }) {
                 continue;
             }
             let disp = env_pairs
@@ -3015,7 +3768,10 @@ fn cmd_restart(sock: &Path) -> i32 {
 
     let (daemon_env, donor) = if let Some(pid) = old_pid {
         if let Some(penv) = read_proc_env(pid) {
-            if !penv.iter().any(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_")) {
+            if !penv.iter().any(|(k, v)| {
+                nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
+                    || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+            }) {
                 (clean_daemon_env(penv), format!("the running daemon (pid {pid})"))
             } else if let Some(found) = find_session_env_for_display(&tag) {
                 found
@@ -3117,6 +3873,43 @@ fn cmd_start_daemon(sock: &Path) -> i32 {
     0
 }
 
+/// Answer from the daemon socket for a client request.
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonAnswer {
+    Reply(String),
+    /// Nothing is listening: safe to do the work in this process instead.
+    Absent,
+    /// The daemon took the request but did not answer in time. It may still act on it, so
+    /// this process must not start a second overlay or capture of its own.
+    Pending,
+}
+
+/// Classify one [`ipc::ask`] result. A missing reply only counts as "daemon absent" when a
+/// fresh probe finds nobody listening (the daemon died); a live but slow daemon is pending.
+fn classify_daemon_answer(first: AskResult, probe: impl FnOnce() -> AskResult) -> DaemonAnswer {
+    match first {
+        AskResult::Reply(r) => DaemonAnswer::Reply(r),
+        AskResult::NoServer => DaemonAnswer::Absent,
+        AskResult::NoReply => match probe() {
+            AskResult::NoServer => DaemonAnswer::Absent,
+            _ => DaemonAnswer::Pending,
+        },
+    }
+}
+
+fn ask_daemon(sock: &Path, line: &str, timeout: Duration) -> DaemonAnswer {
+    classify_daemon_answer(ipc::ask(sock, line, timeout), || {
+        ipc::ask(sock, ipc::PING, Duration::from_millis(300))
+    })
+}
+
+fn daemon_reply_error(reply: &str) -> String {
+    match reply {
+        "ERR busy" => "busy: answer the open snip prompt first".into(),
+        r => r.strip_prefix("ERR ").unwrap_or(r).to_string(),
+    }
+}
+
 fn print_help() {
     println!(
         "usage: nfua-snip-rs [--region]      the snipping overlay (drag / middle-click / right-drag)\n\
@@ -3125,6 +3918,7 @@ fn print_help() {
          \x20      nfua-snip-rs --pick-color    zoomed 11x11 screen color picker (#RRGGBB / rgb / hsl)\n\
          \x20      nfua-snip-rs --bar           snip with post-capture micro-bar\n\
          \x20      nfua-snip-rs --standalone    one-shot mode without talking to daemon\n\
+         \x20      nfua-snip-rs --quick-save    instant full-screen PNG to screenshots folder + clipboard\n\
          \x20      nfua-snip-rs --full [--at X,Y | --monitor NAME] --output FILE\n\
          \x20      nfua-snip-rs --daemon        resident daemon mode\n\
          \x20      nfua-snip-rs --restart       restart the daemon (user unit nfua-snip)\n\
@@ -3137,7 +3931,7 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
     let mut flat: Vec<String> = Vec::new();
     for a in args {
         if let Some((k, v)) = a.split_once('=') {
-            if matches!(k, "--at" | "--monitor" | "--output") {
+            if matches!(k, "--at" | "--monitor" | "--output" | "-o") {
                 flat.push(k.to_string());
                 flat.push(v.to_string());
                 continue;
@@ -3172,7 +3966,7 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
             }
             "--output" | "-o" => {
                 let v = flat.get(i + 1).ok_or("--output needs a value")?;
-                out_arg = Some(expand_tilde(v));
+                out_arg = Some(absolutize_output_path(v)?);
                 i += 2;
             }
             other => return Err(format!("unknown option {other:?}")),
@@ -3186,10 +3980,12 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let keys = key_table();
     let sock = socket_path();
@@ -3251,6 +4047,36 @@ fn __nfua_orig_main() {
             let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(3));
             std::process::exit(0);
         }
+        CliAction::QuickSave => {
+            let standalone_flag = match parse_quick_save_args(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("snip: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let standalone = standalone_flag || env::var("SNIP_NO_DAEMON").as_deref() == Ok("1");
+            if !standalone {
+                match ask_daemon(&sock, "quicksave", Duration::from_secs(20)) {
+                    DaemonAnswer::Reply(r) => {
+                        if let Some(p) = r.strip_prefix("ok ") {
+                            println!("{p}");
+                            std::process::exit(0);
+                        }
+                        if !r.starts_with("ERR unknown command") {
+                            eprintln!("snip: {}", daemon_reply_error(&r));
+                            std::process::exit(1);
+                        }
+                    }
+                    DaemonAnswer::Pending => {
+                        eprintln!("snip: the daemon did not answer in time; not saving a second copy");
+                        std::process::exit(1);
+                    }
+                    DaemonAnswer::Absent => {}
+                }
+            }
+            std::process::exit(run_quick_save_standalone(&keys));
+        }
         CliAction::Full | CliAction::Interactive => {}
     }
 
@@ -3272,15 +4098,22 @@ fn __nfua_orig_main() {
                 mon_arg.as_deref().unwrap_or("-"),
                 out_path.to_string_lossy()
             );
-            if let AskResult::Reply(r) = ipc::ask(&sock, &line, Duration::from_secs(20)) {
-                if let Some(p) = r.strip_prefix("ok ") {
-                    println!("{p}");
-                    std::process::exit(0);
+            match ask_daemon(&sock, &line, Duration::from_secs(20)) {
+                DaemonAnswer::Reply(r) => {
+                    if let Some(p) = r.strip_prefix("ok ") {
+                        println!("{p}");
+                        std::process::exit(0);
+                    }
+                    if !r.starts_with("ERR unknown command") {
+                        eprintln!("snip: {}", daemon_reply_error(&r));
+                        std::process::exit(1);
+                    }
                 }
-                if !r.starts_with("ERR unknown command") {
-                    eprintln!("snip: {}", r.strip_prefix("ERR ").unwrap_or(&r));
+                DaemonAnswer::Pending => {
+                    eprintln!("snip: the daemon did not answer in time; it may still write the file");
                     std::process::exit(1);
                 }
+                DaemonAnswer::Absent => {}
             }
         }
         if session_locked() {
@@ -3359,15 +4192,31 @@ fn __nfua_orig_main() {
         } else {
             "snip"
         };
-        let cmd = format!("{verb} cli {}", ready.as_deref().unwrap_or("-"));
-        match ipc::ask(&sock, &cmd, Duration::from_secs(3)) {
-            AskResult::Reply(r) if r.starts_with("ok") => std::process::exit(0),
-            AskResult::Reply(r) if r.starts_with("ERR locked") => std::process::exit(0),
-            AskResult::Reply(r) => {
-                eprintln!("snip: {r}");
+        // The daemon's "ok" is the ready acknowledgement: it is sent once the overlay is
+        // up and the grab attempt is done. The ready marker is written here, in the
+        // client, so the daemon never touches a caller-chosen path.
+        let cmd = format!("{verb} cli -");
+        match ask_daemon(&sock, &cmd, Duration::from_secs(3)) {
+            DaemonAnswer::Reply(r) if r.starts_with("ok") => {
+                if let Some(rf) = ready_marker_path(ready.as_deref()) {
+                    if let Err(e) = write_marker_file(&rf) {
+                        eprintln!("snip: ready marker {}: {e}", rf.display());
+                    }
+                }
+                std::process::exit(0);
+            }
+            DaemonAnswer::Reply(r) if r.starts_with("ERR locked") => std::process::exit(0),
+            DaemonAnswer::Reply(r) => {
+                eprintln!("snip: {}", daemon_reply_error(&r));
                 std::process::exit(1);
             }
-            _ => {
+            DaemonAnswer::Pending => {
+                // A slow daemon may still open its overlay; a second one here would fight
+                // it for the grab.
+                eprintln!("snip: the daemon did not answer in time; not opening a second overlay");
+                std::process::exit(1);
+            }
+            DaemonAnswer::Absent => {
                 // Daemon not running -> seamlessly fall back to standalone one-shot!
             }
         }
@@ -3389,7 +4238,7 @@ mod tests {
     #[test]
     fn test_encode_bgra_png_roundtrip() {
         let mut bgra = vec![0u8; 4 * 4 * 4];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = 0x10; // B
             px[1] = 0x20; // G
             px[2] = 0x30; // R
@@ -3601,6 +4450,15 @@ mod tests {
             parse_cli_action(&["--full".into(), "--output".into(), "/tmp/a.png".into()]),
             CliAction::Full
         );
+        assert_eq!(parse_cli_action(&["--quick-save".into()]), CliAction::QuickSave);
+        assert_eq!(
+            parse_cli_action(&["--quick-save".into(), "--standalone".into()]),
+            CliAction::QuickSave
+        );
+        assert_eq!(
+            parse_cli_action(&["--quick-save".into(), "--help".into()]),
+            CliAction::Help
+        );
         assert_eq!(parse_cli_action(&["--bar".into()]), CliAction::Interactive);
 
         // Multi-call vs standalone daemon command construction
@@ -3620,5 +4478,301 @@ mod tests {
         );
         assert!(busy_status_fields(r#"{"overlay_open":false}"#).is_empty());
         assert!(busy_status_fields("not json").is_empty());
+    }
+
+    #[test]
+    fn test_i18n_uk_snip_labels() {
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale("uk");
+        let snip = i18n::tr("Snip");
+        let undo = i18n::tr("Undo");
+        let save = i18n::tr("Save");
+        let pin = i18n::tr("Pin on screen");
+        let bar = i18n::tr(" [Bar: ON]");
+        let _ = i18n::set_active_locale(&prev);
+        assert_eq!(snip, "Фрагмент");
+        assert_eq!(undo, "Скасувати");
+        assert_eq!(save, "Зберегти");
+        assert_eq!(pin, "Закріпити на екрані");
+        assert_eq!(bar, " [Панель: УВІМК.]");
+    }
+
+    #[test]
+    fn test_laser34_snip_security_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Relative -o paths are absolutized against cwd
+        let a = vec!["--full".into(), "-o".into(), "rel_shot.png".into()];
+        let (_, _, out) = parse_full_args(&a).unwrap();
+        assert!(out.is_absolute(), "relative -o must be absolutized: {out:?}");
+        assert!(out.ends_with("rel_shot.png"));
+
+        let a_eq = vec!["--full".into(), "-o=eq_shot.png".into()];
+        let (_, _, out_eq) = parse_full_args(&a_eq).unwrap();
+        assert!(out_eq.is_absolute());
+        assert!(out_eq.ends_with("eq_shot.png"));
+
+        // Empty or control chars in -o rejected
+        assert!(absolutize_output_path("").is_err());
+        assert!(absolutize_output_path("/tmp/bad\n.png").is_err());
+
+        // 2. Editor resize dims capped safely (prevents huge ConfigureNotify SHM OOM)
+        assert_eq!(editor::clamp_editor_dims(0, 100, 3840, 2160), None);
+        assert_eq!(editor::clamp_editor_dims(65535, 65535, 3840, 2160), Some((3840, 2160)));
+        assert_eq!(editor::clamp_editor_dims(1200, 800, 3840, 2160), Some((1200, 800)));
+
+        // 3. Safe 0600 file creation, no clobber, and u32::MAX filename counter doesn't hang
+        let dir = env::temp_dir().join(format!("nfua-snip-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let atomic_p = dir.join("atomic.png");
+        capture::write_atomic_bytes(&atomic_p, b"pngdata").unwrap();
+        let mode_a = fs::metadata(&atomic_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_a, 0o600);
+
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&secs, &mut tm); }
+        let day = format!("{:04}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        let max_sentinel = dir.join(format!("Snip_{day}_000000_{}.png", u32::MAX));
+        fs::write(&max_sentinel, b"max").unwrap();
+        let saved = capture::write_new_snip_file(&dir, "Snip", b"png2").unwrap();
+        let mode_s = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_s, 0o600);
+        assert_ne!(saved, max_sentinel);
+
+        // 4. Lockwatch poll + 120s overlay timeout helpers
+        let base = Instant::now();
+        assert!(lock_poll_due(None, base, LOCK_POLL_INTERVAL));
+        assert!(!lock_poll_due(Some(base), base + Duration::from_millis(199), LOCK_POLL_INTERVAL));
+        assert!(lock_poll_due(Some(base), base + Duration::from_millis(200), LOCK_POLL_INTERVAL));
+        assert!(!overlay_timed_out(Some(base), base + Duration::from_secs(119), OVERLAY_TIMEOUT));
+        assert!(overlay_timed_out(Some(base), base + Duration::from_secs(120), OVERLAY_TIMEOUT));
+
+        // 5. Invalid OCR lang flag rejected
+        assert_eq!(capture::resolve_ocr_langs("-badflag"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_finish_overlay_release_rejects_tiny_1x1_captures() {
+        let mut fmt = 0u8;
+        // 1x1 degenerate drag back to start must ResetClick, never emit a 1x1 PNG
+        assert_eq!(
+            finish_overlay_release(
+                DragButton::Left,
+                OverlayMode::Region,
+                true,
+                (500, 500),
+                (500, 500),
+                None,
+                3840,
+                2160,
+                8,
+                &None,
+                &mut fmt,
+            ),
+            ReleaseAction::ResetClick
+        );
+        // 1-pixel-tall horizontal sliver must also ResetClick
+        assert_eq!(
+            finish_overlay_release(
+                DragButton::Left,
+                OverlayMode::Region,
+                true,
+                (500, 500),
+                (700, 500),
+                None,
+                3840,
+                2160,
+                8,
+                &None,
+                &mut fmt,
+            ),
+            ReleaseAction::ResetClick
+        );
+        // Tiny 1x1 window hover must not capture
+        assert_eq!(
+            finish_overlay_release(
+                DragButton::Left,
+                OverlayMode::Window,
+                false,
+                (10, 10),
+                (10, 10),
+                Some(PxRect::new(10, 10, 1, 1)),
+                3840,
+                2160,
+                8,
+                &None,
+                &mut fmt,
+            ),
+            ReleaseAction::ResetClick
+        );
+        // Valid 200x100 region succeeds cleanly
+        assert_eq!(
+            finish_overlay_release(
+                DragButton::Left,
+                OverlayMode::Region,
+                true,
+                (100, 100),
+                (299, 199),
+                None,
+                3840,
+                2160,
+                8,
+                &None,
+                &mut fmt,
+            ),
+            ReleaseAction::Capture {
+                rect: Some(PxRect::new(100, 100, 200, 100)),
+                edit: false,
+                ocr: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_quick_save_cli_and_screenshot_filename_generation() {
+        assert_eq!(parse_cli_action(&["--quick-save".into()]), CliAction::QuickSave);
+        assert_eq!(parse_quick_save_args(&["--quick-save".into()]), Ok(false));
+        assert_eq!(
+            parse_quick_save_args(&["--quick-save".into(), "--standalone".into()]),
+            Ok(true)
+        );
+        assert!(parse_quick_save_args(&["--quick-save".into(), "--bogus".into()]).is_err());
+
+        let dir = env::temp_dir()
+            .join(format!("nfua-snip-quicksave-{}", std::process::id()))
+            .join("nested");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+
+        let p1 = capture::write_new_snip_file(&dir, capture::QUICK_SAVE_PREFIX, b"png1").unwrap();
+        let p2 = capture::write_new_snip_file(&dir, capture::QUICK_SAVE_PREFIX, b"png2").unwrap();
+        let n1 = p1.file_name().unwrap().to_str().unwrap();
+        let n2 = p2.file_name().unwrap().to_str().unwrap();
+        assert!(n1.starts_with("Screenshot_") && n1.ends_with("_1.png"), "got {n1}");
+        assert!(n2.starts_with("Screenshot_") && n2.ends_with("_2.png"), "got {n2}");
+        assert_eq!(quick_save_toast_message(&p1), format!("Screenshot saved: {n1}"));
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn test_marker_file_never_blocks_never_follows_links() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir = env::temp_dir().join(format!("nfua-snip-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let is_marker = |p: &Path| {
+            fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+                && fs::read(p).is_ok_and(|b| b == b"1")
+        };
+
+        // New file: created private.
+        let plain = dir.join("plain");
+        write_marker_file(&plain).unwrap();
+        assert!(is_marker(&plain));
+        assert_eq!(fs::metadata(&plain).unwrap().permissions().mode() & 0o777, 0o600);
+        // Existing own file: rewritten in place.
+        fs::write(&plain, b"old contents").unwrap();
+        write_marker_file(&plain).unwrap();
+        assert!(is_marker(&plain));
+
+        // FIFO without a reader: must return at once (a blocking open would hang here).
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t0 = Instant::now();
+        write_marker_file(&fifo).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(is_marker(&fifo), "FIFO replaced by a regular marker");
+        assert!(!fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+        // Symlink: the target stays untouched, the link becomes the marker.
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        write_marker_file(&link).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(is_marker(&link));
+
+        // A directory is refused, and no temp file is left behind.
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(write_marker_file(&sub).is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+        assert_eq!(ready_marker_path(None), None);
+        assert_eq!(ready_marker_path(Some("-")), None);
+        assert_eq!(ready_marker_path(Some("")), None);
+        assert_eq!(ready_marker_path(Some("/x/y")), Some(PathBuf::from("/x/y")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_client_falls_back_only_when_the_daemon_is_absent() {
+        let probe_gone = || AskResult::NoServer;
+        let probe_alive = || AskResult::Reply("PONG".into());
+        let probe_hung = || AskResult::NoReply;
+        assert_eq!(
+            classify_daemon_answer(AskResult::Reply("ok".into()), probe_alive),
+            DaemonAnswer::Reply("ok".into())
+        );
+        assert_eq!(classify_daemon_answer(AskResult::NoServer, probe_alive), DaemonAnswer::Absent);
+        // Timed out but still there: the request may still open an overlay.
+        assert_eq!(classify_daemon_answer(AskResult::NoReply, probe_alive), DaemonAnswer::Pending);
+        assert_eq!(classify_daemon_answer(AskResult::NoReply, probe_hung), DaemonAnswer::Pending);
+        // Took the request and died: X dropped its grabs, standalone is safe.
+        assert_eq!(classify_daemon_answer(AskResult::NoReply, probe_gone), DaemonAnswer::Absent);
+        assert_eq!(daemon_reply_error("ERR busy"), "busy: answer the open snip prompt first");
+        assert_eq!(daemon_reply_error("ERR locked"), "locked");
+    }
+
+    #[test]
+    fn test_prompt_socket_answers_status_and_refuses_captures() {
+        let keys = key_table();
+        let mut status = Map::new();
+        status.insert("prompt_open".into(), json!(true));
+        status.insert("editor_open".into(), json!(true));
+        let stats = r#"{"overlay_open":false}"#;
+        let mut out = PromptOutcome::default();
+
+        let st: Value =
+            serde_json::from_str(&prompt_ipc_reply("STATUS", &keys, &status, stats, &mut out)).unwrap();
+        assert_eq!(st["prompt_open"], json!(true));
+        assert_eq!(st["running"], json!(true));
+        assert_eq!(prompt_ipc_reply("PING", &keys, &status, stats, &mut out), "PONG");
+        assert_eq!(prompt_ipc_reply("stats trim", &keys, &status, stats, &mut out), stats);
+        for verb in CAPTURE_VERBS {
+            assert_eq!(
+                prompt_ipc_reply(&format!("{verb} cli -"), &keys, &status, stats, &mut out),
+                "ERR busy",
+                "{verb}"
+            );
+        }
+        assert_eq!(prompt_ipc_reply("bogus", &keys, &status, stats, &mut out), "ERR unknown command");
+        assert!(!out.quit && !out.settings_changed);
+        assert_eq!(prompt_ipc_reply("QUIT", &keys, &status, stats, &mut out), "OK");
+        assert!(out.quit);
+    }
+
+    #[test]
+    fn test_grab_deadline_bounds_the_poll_timeout() {
+        let now = Instant::now();
+        let grab_deadline = Some(now + Duration::from_millis(40));
+        // Even with no tick and later deadlines, the wait never outlives the grab.
+        assert_eq!(
+            poll_timeout_ms(now, None, &[Some(now + OVERLAY_TIMEOUT), grab_deadline]),
+            40
+        );
+        assert_eq!(poll_timeout_ms(now, Some(6), &[grab_deadline]), 6);
     }
 }

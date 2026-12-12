@@ -929,25 +929,11 @@ impl CatalogStore {
             let title = pr.get("title").and_then(Value::as_str).unwrap_or(pid).to_string();
             let about = pr.get("about").and_then(Value::as_str).unwrap_or("").to_string();
             let publisher = pr.get("publisher").and_then(Value::as_str).unwrap_or("").to_string();
-            let note = {
-                let raw_note = pr
-                    .get("note")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
-                if pid == "discord" {
-                    let lockout_note = "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab.";
-                    match raw_note {
-                        Some(existing) if existing.contains("Updates tab") => Some(existing),
-                        Some(existing) if !existing.trim().is_empty() => {
-                            Some(format!("{existing} {lockout_note}"))
-                        }
-                        _ => Some(lockout_note.to_string()),
-                    }
-                } else {
-                    raw_note
-                }
-            };
+            let note = pr
+                .get("note")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
             let tag_badge = pr.get("badge").and_then(Value::as_str).unwrap_or("").to_string();
             let checked = pr.get("checked").and_then(Value::as_str).unwrap_or("").to_string();
             let url = route.and_then(|r| r.get("url")).and_then(Value::as_str).map(String::from);
@@ -1474,70 +1460,213 @@ impl CatalogStore {
         hits.into_iter().map(|h| h.2).collect()
     }
 
+    /// Resolve a catalog-aware display name and concise description for an alternative item.
+    fn resolve_alternative_entry(
+        &self,
+        aid: &str,
+        obj: &serde_json::Map<String, Value>,
+    ) -> AlternativeEntry {
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("package");
+        let badge = match kind {
+            "web" => "Web app",
+            "maker" => "Maker's site",
+            "entry" => "Recommended",
+            _ => "Archive",
+        };
+        let entry_ref = obj.get("entry").and_then(Value::as_str);
+        let package = obj.get("package").and_then(Value::as_str).map(String::from);
+        let flatpak = obj.get("flatpak").and_then(Value::as_str).map(String::from);
+        let url = obj.get("url").and_then(Value::as_str).map(String::from);
+
+        let cat_item = entry_ref
+            .and_then(|e| self.resolve_entry(e))
+            .or_else(|| self.resolve_entry(aid))
+            .or_else(|| package.as_deref().and_then(|p| self.resolve_entry(p)))
+            .and_then(|k| self.get(&k));
+        let builtin = builtin_alternative_meta(aid)
+            .or_else(|| package.as_deref().and_then(builtin_alternative_meta))
+            .or_else(|| entry_ref.and_then(builtin_alternative_meta));
+
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| cat_item.map(|it| it.title.trim()).filter(|s| !s.is_empty()))
+            .or_else(|| builtin.map(|(t, _)| t))
+            .or(package.as_deref())
+            .unwrap_or(aid)
+            .to_string();
+
+        let about = obj
+            .get("about")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| cat_item.map(|it| it.summary.trim()).filter(|s| !s.is_empty()))
+            .or_else(|| builtin.map(|(_, d)| d))
+            .unwrap_or("")
+            .to_string();
+
+        AlternativeEntry {
+            id: entry_ref.unwrap_or(aid).to_string(),
+            kind: kind.to_string(),
+            title,
+            about,
+            badge: badge.to_string(),
+            package,
+            flatpak,
+            url,
+        }
+    }
+
+    fn make_builtin_alt_entry(
+        &self,
+        id: &str,
+        package: &str,
+        flatpak: Option<&str>,
+        kind: &str,
+    ) -> AlternativeEntry {
+        let cat_item = self
+            .resolve_entry(id)
+            .or_else(|| self.resolve_entry(package))
+            .and_then(|k| self.get(&k));
+        let builtin = builtin_alternative_meta(id).or_else(|| builtin_alternative_meta(package));
+        let title = builtin
+            .map(|(t, _)| t)
+            .or_else(|| cat_item.map(|it| it.title.trim()).filter(|s| !s.is_empty()))
+            .unwrap_or(package)
+            .to_string();
+        let about = builtin
+            .map(|(_, d)| d)
+            .or_else(|| cat_item.map(|it| it.summary.trim()).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_string();
+        let badge = match kind {
+            "entry" => "Recommended",
+            "web" => "Web app",
+            "maker" => "Maker's site",
+            _ => "Archive",
+        };
+        AlternativeEntry {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            title,
+            about,
+            badge: badge.to_string(),
+            package: Some(package.to_string()),
+            flatpak: flatpak.map(String::from),
+            url: None,
+        }
+    }
+
+    /// Built-in fallback alternatives for common office/creative queries not covered by `alternatives.json`
+    /// (or when `alternatives.json` is absent in standalone environments).
+    fn match_builtin_alternatives(&self, q: &str) -> Option<AlternativeCard> {
+        let matches_any = |names: &[&str]| {
+            names.iter().any(|n| {
+                *n == q || (q.len() >= 4 && (n.contains(q) || q.contains(n)))
+            })
+        };
+        if matches_any(&["word", "word processor", "docx"]) {
+            return Some(AlternativeCard {
+                heading: "Word is not made for Linux. Similar programs:".to_string(),
+                items: vec![
+                    self.make_builtin_alt_entry(
+                        "libreoffice-writer",
+                        "libreoffice",
+                        Some("org.libreoffice.LibreOffice"),
+                        "package",
+                    ),
+                    self.make_builtin_alt_entry("wordcraft", "wordcraft", None, "entry"),
+                ],
+            });
+        }
+        if matches_any(&["excel", "spreadsheet", "xlsx"]) {
+            return Some(AlternativeCard {
+                heading: "Excel is not made for Linux. Similar programs:".to_string(),
+                items: vec![
+                    self.make_builtin_alt_entry(
+                        "libreoffice-calc",
+                        "libreoffice",
+                        Some("org.libreoffice.LibreOffice"),
+                        "package",
+                    ),
+                    self.make_builtin_alt_entry("gridcraft", "gridcraft", None, "entry"),
+                ],
+            });
+        }
+        if matches_any(&["powerpoint", "power point", "pptx"]) {
+            return Some(AlternativeCard {
+                heading: "PowerPoint is not made for Linux. Similar programs:".to_string(),
+                items: vec![self.make_builtin_alt_entry(
+                    "libreoffice-impress",
+                    "libreoffice",
+                    Some("org.libreoffice.LibreOffice"),
+                    "package",
+                )],
+            });
+        }
+        if matches_any(&["photoshop", "photo shop"]) {
+            return Some(AlternativeCard {
+                heading: "Photoshop is not made for Linux. Similar programs:".to_string(),
+                items: vec![
+                    self.make_builtin_alt_entry("gimp", "gimp", Some("org.gimp.GIMP"), "package"),
+                    self.make_builtin_alt_entry("krita", "krita", Some("org.kde.krita"), "package"),
+                    self.make_builtin_alt_entry("photocraft", "photocraft", None, "entry"),
+                ],
+            });
+        }
+        None
+    }
+
     /// Match non-Linux app names against `alternatives.json` (e.g. `"photoshop"` -> GIMP, Krita, Photopea).
     pub fn match_alternatives(&self, query: &str) -> Option<AlternativeCard> {
-        let alt = self.alternatives_json.as_ref()?;
         let q = query.trim().to_ascii_lowercase();
         if q.len() < 3 {
             return None;
         }
-        let items_map = alt.get("items")?.as_object()?;
-        let names_arr = alt.get("names")?.as_array()?;
-        for entry in names_arr {
-            let matched = entry
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().filter_map(Value::as_str).any(|n| {
-                        let nl = n.to_ascii_lowercase();
-                        nl == q || (q.len() >= 4 && (nl.contains(&q) || q.contains(&nl)))
-                    })
-                })
-                .unwrap_or(false);
-            if !matched {
-                continue;
-            }
-            let title = entry.get("title").and_then(Value::as_str).unwrap_or(query);
-            let heading = entry
-                .get("text")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("{title} is not made for Linux. Similar programs:"));
-            let mut out_items = Vec::new();
-            if let Some(aids) = entry.get("alternatives").and_then(Value::as_array) {
-                for aid in aids.iter().filter_map(Value::as_str) {
-                    if let Some(obj) = items_map.get(aid).and_then(Value::as_object) {
-                        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("package");
-                        let badge = match kind {
-                            "web" => "Web app",
-                            "maker" => "Maker's site",
-                            "entry" => "Recommended",
-                            _ => "Archive",
-                        };
-                        out_items.push(AlternativeEntry {
-                            id: aid.to_string(),
-                            kind: kind.to_string(),
-                            title: obj
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .or_else(|| obj.get("package").and_then(Value::as_str))
-                                .unwrap_or(aid)
-                                .to_string(),
-                            about: obj.get("about").and_then(Value::as_str).unwrap_or("").to_string(),
-                            badge: badge.to_string(),
-                            package: obj.get("package").and_then(Value::as_str).map(String::from),
-                            flatpak: obj.get("flatpak").and_then(Value::as_str).map(String::from),
-                            url: obj.get("url").and_then(Value::as_str).map(String::from),
-                        });
+        if let Some(alt) = self.alternatives_json.as_ref() {
+            if let (Some(items_map), Some(names_arr)) = (
+                alt.get("items").and_then(Value::as_object),
+                alt.get("names").and_then(Value::as_array),
+            ) {
+                for entry in names_arr {
+                    let matched = entry
+                        .get("names")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter().filter_map(Value::as_str).any(|n| {
+                                let nl = n.to_ascii_lowercase();
+                                nl == q || (q.len() >= 4 && (nl.contains(&q) || q.contains(&nl)))
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !matched {
+                        continue;
                     }
+                    let title = entry.get("title").and_then(Value::as_str).unwrap_or(query);
+                    let heading = entry
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("{title} is not made for Linux. Similar programs:"));
+                    let mut out_items = Vec::new();
+                    if let Some(aids) = entry.get("alternatives").and_then(Value::as_array) {
+                        for aid in aids.iter().filter_map(Value::as_str) {
+                            if let Some(obj) = items_map.get(aid).and_then(Value::as_object) {
+                                out_items.push(self.resolve_alternative_entry(aid, obj));
+                            }
+                        }
+                    }
+                    return Some(AlternativeCard {
+                        heading,
+                        items: out_items,
+                    });
                 }
             }
-            return Some(AlternativeCard {
-                heading,
-                items: out_items,
-            });
         }
-        None
+        self.match_builtin_alternatives(&q)
     }
 
     pub fn to_catalog_json(&self) -> Value {
@@ -1578,6 +1707,122 @@ impl CatalogStore {
             "count": self.items.len(),
             "apps": apps,
         })
+    }
+}
+
+/// Fallback display names and concise descriptions for alternative entries whose `alternatives.json`
+/// record omits `title` or `about` and is absent from the curated catalog.
+fn builtin_alternative_meta(id_or_pkg: &str) -> Option<(&'static str, &'static str)> {
+    match id_or_pkg.trim().to_ascii_lowercase().as_str() {
+        "gimp" => Some((
+            "GIMP",
+            "Full-featured raster image editor for photo retouching, layers, and artwork.",
+        )),
+        "krita" => Some((
+            "Krita",
+            "Digital painting and illustration studio with brush engines and animation.",
+        )),
+        "inkscape" => Some((
+            "Inkscape",
+            "Scalable vector graphics (SVG) editor for illustrations, icons, and diagrams.",
+        )),
+        "pinta" => Some((
+            "Pinta",
+            "Simple, fast raster image editor with layers, brushes, and drawing tools.",
+        )),
+        "darktable" => Some((
+            "darktable",
+            "Non-destructive RAW photography workflow and colour grading studio.",
+        )),
+        "rawtherapee" => Some((
+            "RawTherapee",
+            "High-precision RAW photo processor with tone curves and lens controls.",
+        )),
+        "blender" => Some((
+            "Blender",
+            "3D modeling, sculpting, animation, rendering, and compositing suite.",
+        )),
+        "kdenlive" => Some((
+            "Kdenlive",
+            "Multi-track nonlinear video editor with transitions, effects, and proxy clips.",
+        )),
+        "shotcut" => Some((
+            "Shotcut",
+            "Timeline video editor supporting wide formats and hardware-accelerated export.",
+        )),
+        "audacity" => Some((
+            "Audacity",
+            "Multi-track audio recorder and waveform editor with plugin effects.",
+        )),
+        "ardour" => Some((
+            "Ardour",
+            "Multi-track digital audio workstation for recording, mixing, and mastering.",
+        )),
+        "lmms" => Some((
+            "LMMS",
+            "Music production studio with synthesizers, beat editor, and MIDI support.",
+        )),
+        "scribus" => Some((
+            "Scribus",
+            "Desktop publishing and page layout studio for print and PDF documents.",
+        )),
+        "natron" => Some((
+            "Natron",
+            "Node-based visual effects and motion graphics compositor.",
+        )),
+        "librecad" => Some((
+            "LibreCAD",
+            "Open-source 2D CAD application for technical drawings and floor plans.",
+        )),
+        "freecad" => Some((
+            "FreeCAD",
+            "Parametric 3D CAD modeler for engineering, mechanical design, and 3D printing.",
+        )),
+        "obs" | "obs-studio" => Some((
+            "OBS Studio",
+            "Live streaming and screen or game recording.",
+        )),
+        "libreoffice" => Some((
+            "LibreOffice",
+            "Complete office suite for documents, spreadsheets, and presentations.",
+        )),
+        "libreoffice-writer" => Some((
+            "LibreOffice Writer",
+            "Full-featured word processor compatible with DOCX, ODT, and PDF documents.",
+        )),
+        "libreoffice-calc" => Some((
+            "LibreOffice Calc",
+            "Full-featured spreadsheet editor compatible with XLSX, ODS, and CSV files.",
+        )),
+        "libreoffice-impress" => Some((
+            "LibreOffice Impress",
+            "Presentation and slide deck editor compatible with PPTX and ODP files.",
+        )),
+        "wordcraft" => Some((
+            "WordCraft",
+            "Native Rust open-source word processor and document editor.",
+        )),
+        "gridcraft" => Some((
+            "GridCraft",
+            "Native Rust open-source spreadsheet and data grid editor.",
+        )),
+        "photocraft" => Some((
+            "PhotoCraft",
+            "Native Rust open-source layered raster and PSD image editor.",
+        )),
+        "vectorcraft" => Some((
+            "VectorCraft",
+            "Native Rust open-source vector illustration and SVG editor.",
+        )),
+        "classic-web-fonts" | "fonts" => Some((
+            "Classic web fonts",
+            "Installer for classic serif and sans-serif web document font families.",
+        )),
+        "resolve" | "davinci-resolve" => Some((
+            "DaVinci Resolve",
+            "Professional video editor and colour grading suite with a free Linux edition.",
+        )),
+        _ => None,
     }
 }
 
@@ -1894,7 +2139,7 @@ fn fallback_programs_json() -> Value {
     json!({
         "programs": [
             {"id": "epic-games", "title": "Epic Games Store (Fortnite Linux Beta)", "badge": "New", "names": ["epic", "epic games", "epic games store", "epic games launcher", "egs", "fortnite"], "publisher": "Epic Games, Inc.", "about": "Official native Linux Epic Games Store (.deb) from Epic Games", "note": "Official native Linux Epic Games Store (.deb). Installs Proton runtime on first launch; Fortnite on Linux is available when Epic enables it for your account/PC. Open System Check -> Anti-Cheat Readiness to verify UEFI Secure Boot, TPM 2.0, BPF LSM, IOMMU, and kernel lockdown. Downloaded over HTTPS from the maker's official host (launcher-public-service-prod06.ol.epicgames.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncher-x86_64.deb", "hosts": ["launcher-public-service-prod06.ol.epicgames.com", "content-download-egs.distro.on.epicgames.com", "launcher.epicgames.com"], "package": "epic-games-launcher", "source": "Official Epic Games Launcher self-updates; Check for updates also checks Epic's Linux .deb redirect."}},
-            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab. Downloaded over HTTPS from the maker's official host (discord.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
+            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "Downloaded over HTTPS from the maker's official host (discord.com); every redirect must stay on the maker's listed hosts. Keeps Discord's built-in updater enabled so security updates apply promptly.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
             {"id": "chrome", "title": "Google Chrome", "names": ["chrome", "google chrome"], "publisher": "Google LLC", "about": "Google's web browser", "note": "Downloaded over HTTPS from the maker's official host (dl.google.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb", "hosts": ["dl.google.com"], "package": "google-chrome-stable", "source": "Adds Google's own signed update source."}},
             {"id": "firefox", "title": "Firefox", "names": ["firefox"], "publisher": "Mozilla", "about": "Mozilla's web browser", "route": {"via": "flathub", "id": "org.mozilla.firefox", "package": "firefox"}},
             {"id": "photocraft", "title": "PhotoCraft", "badge": "Early Alpha", "names": ["photocraft"], "publisher": "storytold (MIT / Apache-2.0)", "about": "Native Rust open-source layered raster and PSD image editor", "route": {"via": "deb", "url": "https://github.com/storytold/photocraft/releases", "hosts": gh_hosts, "package": "photocraft", "digest": {"kind": "github-release", "api": "https://api.github.com/repos/storytold/photocraft/releases?per_page=10", "asset_pattern": "\\.deb$", "allow_prerelease": true}, "source": "GitHub Releases"}},

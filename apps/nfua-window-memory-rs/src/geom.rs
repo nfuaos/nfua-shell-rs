@@ -263,11 +263,8 @@ pub fn xfce_scale() -> Option<f64> {
 }
 
 fn valid_shell_scale(v: f64) -> Option<f64> {
-    if !v.is_finite() || v <= 0.0 {
-        return None;
-    }
-    let q = (v * 4.0).round() / 4.0;
-    Some(q.clamp(1.0, 4.0))
+    let v = nfua_common_rs::monitor_scale::shell_scale_value(&Value::from(v))?;
+    Some((v * 4.0).round() / 4.0)
 }
 
 /// Read shell scale setting (`$NFUA_SHELL_SCALE` pin, or `$NFUA_SHELL_SCALE_FILE` /

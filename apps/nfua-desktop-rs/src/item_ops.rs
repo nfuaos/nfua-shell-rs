@@ -5,16 +5,19 @@
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -146,33 +149,158 @@ pub fn make_executable(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, perms).map_err(|e| e.to_string())
 }
 
+const DESKTOP_TRUSTED_XATTR: &[u8] = b"user.xdg.desktop.trusted\0";
+
+pub fn has_desktop_trusted_marker(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            DESKTOP_TRUSTED_XATTR.as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let val = String::from_utf8_lossy(&buf[..n as usize]);
+    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+fn has_download_origin_xattr(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    const ORIGIN_XATTR: &[u8] = b"user.xdg.origin.url\0";
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            ORIGIN_XATTR.as_ptr().cast(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    n > 0
+}
+
+fn is_untrusted_mount_or_tmp(path: &Path) -> bool {
+    const PREFIXES: &[&str] = &["/run/media/", "/media/", "/mnt/", "/tmp/"];
+    let s = path.to_string_lossy();
+    PREFIXES.iter().any(|p| s.starts_with(p) || s == p.trim_end_matches('/'))
+}
+
+/// True if `path` is a `.desktop` launcher that must NOT execute silently.
+///
+/// Rules:
+/// - Removable/temporary locations (`/run/media/`, `/media/`, `/mnt/`, `/tmp/`) are NEVER trusted.
+/// - System/user application dirs (`/usr/share/applications`, `/usr/local/share/applications`,
+///   `~/.local/share/applications`) are trusted.
+/// - Directly inside `~/Desktop`: regular (non-symlink) user/root-owned `.desktop` files with
+///   owner `+x` and NO browser-download `user.xdg.origin.url` xattr are trusted (matching Xfce/KDE
+///   so existing user/Steam/installer shortcuts work; archives & removable-media copies already
+///   strip `+x`). Symlinks on `~/Desktop` require either a target in trusted dirs or explicit
+///   `user.nfua.desktop.trusted` xattr + `+x`.
+/// - Everywhere else (e.g. `~/Downloads`, `~/.cache`): bare `+x` is NEVER enough; explicit
+///   `user.nfua.desktop.trusted` xattr + `+x` is required.
+pub fn is_untrusted_desktop_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let is_desktop = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    if !is_desktop {
+        return false;
+    }
+    let is_symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_untrusted_mount_or_tmp(&resolved) {
+        return true;
+    }
+    let home = paths::home_dir();
+    let trusted_dirs = [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        home.join(".local/share/applications"),
+    ];
+    let in_trusted = trusted_dirs.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    if in_trusted {
+        return false;
+    }
+    let exec_ok = is_executable(&resolved);
+    if has_desktop_trusted_marker(&resolved) && exec_ok {
+        return false;
+    }
+    // Standard desktop shortcut compatibility: regular file directly in ~/Desktop with owner +x,
+    // owned by current user/root, and not carrying a browser download origin xattr.
+    if !is_symlink && exec_ok && !has_download_origin_xattr(&resolved) {
+        let desktop_dir = home.join("Desktop");
+        let desktop_canon = fs::canonicalize(&desktop_dir).unwrap_or(desktop_dir);
+        if resolved.parent() == Some(desktop_canon.as_path()) {
+            if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                let uid = unsafe { libc::geteuid() };
+                if meta.is_file() && (meta.uid() == uid || meta.uid() == 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Mark a `.desktop` launcher trusted (`chmod +x`, clear browser download xattr, set trusted xattr).
+pub fn trust_desktop_file(path: &Path) -> Result<(), String> {
+    make_executable(path)?;
+    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+        const ORIGIN_XATTR: &[u8] = b"user.xdg.origin.url\0";
+        unsafe {
+            let _ = libc::removexattr(c_path.as_ptr(), ORIGIN_XATTR.as_ptr().cast());
+            let _ = libc::setxattr(
+                c_path.as_ptr(),
+                DESKTOP_TRUSTED_XATTR.as_ptr().cast(),
+                b"true".as_ptr().cast(),
+                4,
+                0,
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn type_name(name: &str, is_dir: bool) -> String {
     if is_dir {
-        return "File folder".into();
+        return i18n::tr("File folder").into();
     }
     let ext = ext_of(name);
     match ext.as_str() {
-        "" => "File".into(),
-        "desktop" => "Application Shortcut".into(),
-        "png" => "PNG Image".into(),
-        "jpg" | "jpeg" | "jfif" => "JPEG Image".into(),
-        "webp" => "WebP Image".into(),
-        "bmp" => "BMP Image".into(),
-        "gif" => "GIF Image".into(),
-        "svg" => "SVG Image".into(),
-        "txt" => "Text Document".into(),
-        "md" => "Markdown Document".into(),
-        "pdf" => "PDF Document".into(),
-        "zip" => "Compressed (zipped) Folder".into(),
-        "7z" => "7-Zip Archive".into(),
-        "rar" => "RAR Archive".into(),
-        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "zst" => "TAR Archive".into(),
-        "iso" | "img" => "Disc Image File".into(),
-        "sh" | "bash" => "Shell Script".into(),
-        "py" => "Python Script".into(),
-        "rs" => "Rust Source File".into(),
-        "json" => "JSON File".into(),
-        _ => format!("{} File", ext.to_ascii_uppercase()),
+        "" => i18n::tr("File").into(),
+        "desktop" => i18n::tr("Application Shortcut").into(),
+        "png" => i18n::tr("PNG Image").into(),
+        "jpg" | "jpeg" | "jfif" => i18n::tr("JPEG Image").into(),
+        "webp" => i18n::tr("WebP Image").into(),
+        "bmp" => i18n::tr("BMP Image").into(),
+        "gif" => i18n::tr("GIF Image").into(),
+        "svg" => i18n::tr("SVG Image").into(),
+        "txt" => i18n::tr("Text Document").into(),
+        "md" => i18n::tr("Markdown Document").into(),
+        "pdf" => i18n::tr("PDF Document").into(),
+        "zip" => i18n::tr("Compressed (zipped) Folder").into(),
+        "7z" => i18n::tr("7-Zip Archive").into(),
+        "rar" => i18n::tr("RAR Archive").into(),
+        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "zst" => i18n::tr("TAR Archive").into(),
+        "iso" | "img" => i18n::tr("Disc Image File").into(),
+        "sh" | "bash" => i18n::tr("Shell Script").into(),
+        "py" => i18n::tr("Python Script").into(),
+        "rs" => i18n::tr("Rust Source File").into(),
+        "json" => i18n::tr("JSON File").into(),
+        _ => format!("{} {}", ext.to_ascii_uppercase(), i18n::tr("File")),
     }
 }
 
@@ -251,19 +379,19 @@ pub fn discover_open_with_apps(path: &Path) -> Vec<(String, String)> {
         }
     };
     if is_image_ext(&ext) {
-        add_if_found("Photo Viewer", &["nfua-photoviewer-rs", "nfua-photoviewer"]);
-        add_if_found("Paint", &["nfua-paint-rs", "nfua-paint"]);
+        add_if_found(i18n::tr("Photo Viewer"), &["nfua-photoviewer-rs", "nfua-photoviewer"]);
+        add_if_found(i18n::tr("Paint"), &["nfua-paint-rs", "nfua-paint"]);
         add_if_found("GIMP", &["gimp"]);
     } else if is_video_ext(&ext) || is_audio_ext(&ext) {
-        add_if_found("MPV Media Player", &["mpv"]);
-        add_if_found("VLC Media Player", &["vlc"]);
+        add_if_found(i18n::tr("MPV Media Player"), &["mpv"]);
+        add_if_found(i18n::tr("VLC Media Player"), &["vlc"]);
     } else {
-        add_if_found("Notepad", &["nfua-notepad-rs", "nfua-notepad"]);
+        add_if_found(i18n::tr("Notepad"), &["nfua-notepad-rs", "nfua-notepad"]);
         add_if_found("Mousepad", &["mousepad"]);
         add_if_found("VS Code", &["code"]);
     }
     if ext == "pdf" || ext == "html" || ext == "htm" {
-        add_if_found("Web Browser", &["google-chrome", "chromium", "firefox"]);
+        add_if_found(i18n::tr("Web Browser"), &["google-chrome", "chromium", "firefox"]);
     }
 
     let want_mime = guess_mime_for_ext(&ext);
@@ -275,7 +403,7 @@ pub fn discover_open_with_apps(path: &Path) -> Vec<(String, String)> {
         }
     }
 
-    apps.push(("System Default (xdg-open)".into(), "xdg-open".into()));
+    apps.push((i18n::tr("System Default (xdg-open)").into(), "xdg-open".into()));
     apps
 }
 
@@ -363,21 +491,23 @@ fn launch_reaped(cmd: &mut Command) -> bool {
 }
 
 pub fn launch_editor_notepad(path: &Path) -> bool {
+    let safe_p = safe_path_cli_arg(path);
     if let Some(bin) = find_nfua_binary(&["nfua-notepad", "nfua-notepad-rs", "mousepad", "kate"]) {
-        if launch_reaped(Command::new(bin).arg(path)) {
+        if launch_reaped(Command::new(bin).arg(&safe_p)) {
             return true;
         }
     }
-    launch_reaped(Command::new("xdg-open").arg(path))
+    launch_reaped(Command::new("xdg-open").arg(&safe_p))
 }
 
 pub fn launch_editor_paint(path: &Path) -> bool {
+    let safe_p = safe_path_cli_arg(path);
     if let Some(bin) = find_nfua_binary(&["nfua-paint", "nfua-paint-rs", "gimp"]) {
-        if launch_reaped(Command::new(bin).arg(path)) {
+        if launch_reaped(Command::new(bin).arg(&safe_p)) {
             return true;
         }
     }
-    launch_reaped(Command::new("xdg-open").arg(path))
+    launch_reaped(Command::new("xdg-open").arg(&safe_p))
 }
 
 pub fn launch_command_with_path(cmd: &str, path: &Path) -> bool {
@@ -467,10 +597,10 @@ pub fn plan_rename(dir: &Path, old_name: &str, raw: &str) -> RenamePlan {
         return RenamePlan::Unchanged;
     }
     if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return RenamePlan::Invalid(format!("'{name}' is not a valid file name."));
+        return RenamePlan::Invalid(format!("'{name}' — {}", i18n::tr("Not a valid file name.")));
     }
     if name.len() > 255 {
-        return RenamePlan::Invalid("The file name is too long.".into());
+        return RenamePlan::Invalid(i18n::tr("The file name is too long.").into());
     }
     let dst = dir.join(name);
     if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
@@ -581,7 +711,7 @@ pub fn list_copy_move_targets() -> Vec<(String, PathBuf)> {
     let home = paths::home_dir();
     ["Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"]
         .into_iter()
-        .map(|name| (name.to_string(), home.join(name)))
+        .map(|name| (i18n::tr(name).into(), home.join(name)))
         .collect()
 }
 
@@ -634,8 +764,491 @@ pub fn list_mounted_removable_drives() -> Vec<(String, PathBuf)> {
 // Archive Extract & Compress
 // ---------------------------------------------------------------------------
 
+fn safe_relative_member_arg(name: &str) -> String {
+    if name.starts_with("./") {
+        name.to_string()
+    } else {
+        format!("./{name}")
+    }
+}
+
+pub(crate) fn safe_path_cli_arg(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let s = p.to_string_lossy();
+        if s.starts_with("./") || s.starts_with("../") {
+            p.to_path_buf()
+        } else {
+            PathBuf::from(format!("./{s}"))
+        }
+    }
+}
+
+const EXTRACT_ABS_LIMIT: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
+const EXTRACT_RATIO_MIN_UNCOMP: u64 = 100 * 1024 * 1024; // 100 MiB
+const EXTRACT_MAX_RATIO: u64 = 100;
+const EXTRACT_MAX_ENTRIES: usize = 500_000;
+
+fn validate_archive_member_rel(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err("Refused: archive entry contains NUL byte".into());
+    }
+    let norm = raw.replace('\\', "/");
+    if norm.starts_with('/') {
+        return Err(format!("Refused: absolute archive path '{raw}'"));
+    }
+    let b = norm.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err(format!("Refused: drive-prefixed archive path '{raw}'"));
+    }
+    for seg in norm.split('/') {
+        if seg == ".." {
+            return Err(format!("Refused: path traversal entry '{raw}'"));
+        }
+    }
+    Ok(())
+}
+
+fn check_uncompressed_limits(comp_size: u64, total_uncomp: u64, count: usize) -> Result<(), String> {
+    if count > EXTRACT_MAX_ENTRIES {
+        return Err(format!("Refused: archive contains too many entries ({count})"));
+    }
+    if total_uncomp > EXTRACT_ABS_LIMIT {
+        return Err(format!(
+            "Refused: archive expands to {} bytes (exceeds safety limit)",
+            total_uncomp
+        ));
+    }
+    if comp_size > 0
+        && total_uncomp > EXTRACT_RATIO_MIN_UNCOMP
+        && (total_uncomp / comp_size) > EXTRACT_MAX_RATIO
+    {
+        return Err(format!(
+            "Refused: suspicious compression ratio ({}:1)",
+            total_uncomp / comp_size
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_7z_listing(safe_archive: &Path, comp_size: u64) -> Result<(), String> {
+    let out = Command::new("7z")
+        .args(["l", "-ba", "-slt", "-spd", "-p-", "--"])
+        .arg(safe_archive)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Refused: cannot inspect 7z archive: {e}"))?;
+    if !out.status.success() {
+        return Err("Refused: archive inspection failed or archive is damaged".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_uncomp = 0u64;
+    let mut count = 0usize;
+    for block in text.split("\n\n") {
+        let mut path = "";
+        let mut size = 0u64;
+        let mut is_dir = false;
+        let mut is_symlink = false;
+        for line in block.lines() {
+            let Some((k, v)) = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, ""))) else {
+                continue;
+            };
+            match k {
+                "Path" => path = v,
+                "Folder" => is_dir |= v == "+",
+                "Attributes" => {
+                    is_dir |= v.starts_with(['D', 'd']);
+                    let unix = v.split(' ').next_back().unwrap_or("");
+                    is_symlink |= unix.len() == 10 && unix.starts_with('l');
+                }
+                "Symbolic Link" => is_symlink |= !v.is_empty(),
+                "Size" => size = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if path.is_empty() {
+            continue;
+        }
+        validate_archive_member_rel(path)?;
+        if is_symlink {
+            return Err(format!("Refused: archive contains symbolic link '{path}'"));
+        }
+        count += 1;
+        if !is_dir {
+            total_uncomp = total_uncomp.saturating_add(size);
+        }
+        check_uncompressed_limits(comp_size, total_uncomp, count)?;
+    }
+    Ok(())
+}
+
+fn inspect_unrar_listing(safe_archive: &Path, comp_size: u64) -> Result<(), String> {
+    let out = Command::new("unrar")
+        .args(["lt", "-p-", "--"])
+        .arg(safe_archive)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Refused: cannot inspect rar archive: {e}"))?;
+    if !out.status.success() {
+        return Err("Refused: archive inspection failed or archive is damaged".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_uncomp = 0u64;
+    let mut count = 0usize;
+    for block in text.split("\n\n") {
+        let mut path = "";
+        let mut size = 0u64;
+        let mut is_dir = false;
+        let mut is_symlink = false;
+        for line in block.lines() {
+            let Some((k, v)) = line.trim().split_once(": ") else {
+                continue;
+            };
+            match k.trim() {
+                "Name" => path = v,
+                "Type" => {
+                    is_dir = v.trim() == "Directory";
+                    is_symlink = v.to_ascii_lowercase().contains("link");
+                }
+                "Size" => size = v.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        if path.is_empty() {
+            continue;
+        }
+        validate_archive_member_rel(path)?;
+        if is_symlink {
+            return Err(format!("Refused: archive contains symbolic link '{path}'"));
+        }
+        count += 1;
+        if !is_dir {
+            total_uncomp = total_uncomp.saturating_add(size);
+        }
+        check_uncompressed_limits(comp_size, total_uncomp, count)?;
+    }
+    Ok(())
+}
+
+/// Fail-closed pre-extraction check for zip-bombs, corrupt archives, and path traversal.
+pub fn check_archive_zip_bomb(archive: &Path) -> Result<(), String> {
+    let meta = fs::metadata(archive).map_err(|e| format!("Refused: cannot read archive: {e}"))?;
+    let comp_size = meta.len();
+    let safe_archive = safe_path_cli_arg(archive);
+    let name = archive
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if name.ends_with(".zip") {
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                concat!(
+                    "import sys, zipfile\n",
+                    "arc = sys.argv[1]\n",
+                    "comp = int(sys.argv[2])\n",
+                    "abs_lim, ratio_min, max_ratio, max_n = 10*1024**3, 100*1024**2, 100, 500000\n",
+                    "total = 0\n",
+                    "with zipfile.ZipFile(arc, 'r') as zf:\n",
+                    "  infos = zf.infolist()\n",
+                    "  if len(infos) > max_n:\n",
+                    "    sys.stderr.write(f'too many entries ({len(infos)})\\n')\n",
+                    "    sys.exit(2)\n",
+                    "  for i in infos:\n",
+                    "    fn = i.filename.replace('\\\\', '/')\n",
+                    "    if '\\x00' in fn or fn.startswith('/') or (len(fn) >= 2 and fn[0].isalpha() and fn[1] == ':'):\n",
+                    "      sys.stderr.write(f'unsafe path {i.filename}\\n')\n",
+                    "      sys.exit(2)\n",
+                    "    if '..' in fn.split('/'):\n",
+                    "      sys.stderr.write(f'traversal path {i.filename}\\n')\n",
+                    "      sys.exit(2)\n",
+                    "    total += max(0, i.file_size)\n",
+                    "    if total > abs_lim:\n",
+                    "      sys.stderr.write(f'exceeds size limit ({total})\\n')\n",
+                    "      sys.exit(2)\n",
+                    "if comp > 0 and total > ratio_min and (total // comp) > max_ratio:\n",
+                    "  sys.stderr.write(f'suspicious ratio ({total // comp}:1)\\n')\n",
+                    "  sys.exit(2)\n",
+                ),
+            ])
+            .arg(&safe_archive)
+            .arg(comp_size.to_string())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Refused: cannot inspect zip archive: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Refused: zip archive inspection failed".into()
+            } else {
+                format!("Refused: {err}")
+            });
+        }
+        return Ok(());
+    }
+
+    if name.ends_with(".7z") {
+        return inspect_7z_listing(&safe_archive, comp_size);
+    }
+
+    if name.ends_with(".rar") {
+        return inspect_unrar_listing(&safe_archive, comp_size)
+            .or_else(|_| inspect_7z_listing(&safe_archive, comp_size));
+    }
+
+    // TAR family (.tar, .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2, .tbz2, .tar.zst, .tzst)
+    let out = Command::new("tar")
+        .args(["--force-local", "-tvf"])
+        .arg(&safe_archive)
+        .arg("--")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Refused: cannot inspect tar archive: {e}"))?;
+    if !out.status.success() {
+        return Err("Refused: tar archive inspection failed or archive is damaged".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_uncomp = 0u64;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let perms = fields.next().unwrap_or("");
+        let _owner = fields.next();
+        let size_s = fields.next().unwrap_or("0");
+        let _date = fields.next();
+        let time_s = fields.next().unwrap_or("");
+        let path_part = if let Some(idx) = trimmed.find(time_s) {
+            let after = &trimmed[idx + time_s.len()..];
+            after.trim_start()
+        } else {
+            ""
+        };
+        let member = if perms.starts_with('l') {
+            path_part.split(" -> ").next().unwrap_or(path_part)
+        } else if perms.starts_with('h') {
+            path_part.split(" link to ").next().unwrap_or(path_part)
+        } else {
+            path_part
+        };
+        if !member.is_empty() {
+            validate_archive_member_rel(member)?;
+        }
+        let size = size_s.parse::<u64>().unwrap_or(0);
+        count += 1;
+        total_uncomp = total_uncomp.saturating_add(size);
+        check_uncompressed_limits(comp_size, total_uncomp, count)?;
+    }
+    Ok(())
+}
+
+struct StageGuard(PathBuf);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_stage_dir(dest: &Path) -> Result<StageGuard, String> {
+    let sm = fs::symlink_metadata(dest)
+        .map_err(|e| format!("stat {}: {e}", dest.display()))?;
+    if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+        return Err(format!("Refused: destination '{}' is not a real directory", dest.display()));
+    }
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = dest.join(format!(".nfua-extract-stage-{}-{seq}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => return Ok(StageGuard(cand)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create staging dir {}: {e}", cand.display())),
+        }
+    }
+    Err("Failed to allocate unique extraction staging directory".into())
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, String> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid path: {}", path.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(format!("open dir {}: {}", path.display(), io::Error::last_os_error()))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn openat_dir_nofollow(parent_fd: RawFd, name: &CString, display_path: &Path) -> Result<OwnedFd, String> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(format!(
+            "Refused: cannot open destination directory '{}': {}",
+            display_path.display(),
+            io::Error::last_os_error()
+        ))
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn move_staged_dir_contents(
+    src_fd: RawFd,
+    src_path: &Path,
+    dst_fd: RawFd,
+    dst_path: &Path,
+) -> Result<(), String> {
+    let rd = fs::read_dir(src_path).map_err(|e| format!("read staging {}: {e}", src_path.display()))?;
+    for ent in rd {
+        let ent = ent.map_err(|e| format!("read staging entry: {e}"))?;
+        let fname = ent.file_name();
+        let c_name = CString::new(fname.as_bytes()).map_err(|_| "invalid staged filename".to_string())?;
+        let src_child = src_path.join(&fname);
+        let dst_child = dst_path.join(&fname);
+        let src_meta = fs::symlink_metadata(&src_child)
+            .map_err(|e| format!("stat staged {}: {e}", src_child.display()))?;
+
+        let mut dst_stat: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dst_fd,
+                c_name.as_ptr(),
+                &mut dst_stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                let mv = unsafe { libc::renameat(src_fd, c_name.as_ptr(), dst_fd, c_name.as_ptr()) };
+                if mv != 0 {
+                    return Err(format!(
+                        "move '{}' -> '{}': {}",
+                        src_child.display(),
+                        dst_child.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+                continue;
+            }
+            return Err(format!("stat destination '{}': {err}", dst_child.display()));
+        }
+
+        let dst_type = dst_stat.st_mode & libc::S_IFMT;
+        if dst_type == libc::S_IFLNK {
+            return Err(format!(
+                "Refused: destination '{}' is a symbolic link",
+                dst_child.display()
+            ));
+        }
+        if dst_type == libc::S_IFDIR && src_meta.file_type().is_dir() {
+            let next_src = openat_dir_nofollow(src_fd, &c_name, &src_child)?;
+            let next_dst = openat_dir_nofollow(dst_fd, &c_name, &dst_child)?;
+            move_staged_dir_contents(
+                next_src.as_raw_fd(),
+                &src_child,
+                next_dst.as_raw_fd(),
+                &dst_child,
+            )?;
+        }
+        // Existing regular file or dir/file mismatch: skip without overwriting (matches -n / --skip-old-files).
+    }
+    Ok(())
+}
+
+fn move_staged_tree_into_dest(stage_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    let src_fd = open_dir_nofollow(stage_dir)?;
+    let dst_fd = open_dir_nofollow(dest_dir)?;
+    move_staged_dir_contents(src_fd.as_raw_fd(), stage_dir, dst_fd.as_raw_fd(), dest_dir)
+}
+
+fn is_executable_payload_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop") || e.eq_ignore_ascii_case("appimage"))
+}
+
+/// Strip `+x` from extracted `.desktop`/`.AppImage` files, remove symlinks whose target escapes
+/// `root`, and remove non-regular special files (FIFOs/devices/sockets) after archive extraction.
+pub fn sanitize_extracted_tree(root: &Path) {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut stack = vec![canon_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(sm) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = sm.file_type();
+            if ft.is_symlink() {
+                let escapes = match fs::read_link(&p) {
+                    Ok(target) => {
+                        let resolved = if target.is_absolute() {
+                            target
+                        } else {
+                            dir.join(&target)
+                        };
+                        match fs::canonicalize(&resolved) {
+                            Ok(c) => !c.starts_with(&canon_root),
+                            Err(_) => true, // dangling or unresolvable symlink -> strip
+                        }
+                    }
+                    Err(_) => true,
+                };
+                if escapes {
+                    let _ = fs::remove_file(&p);
+                }
+            } else if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if is_executable_payload_ext(&p) {
+                    let mode = sm.permissions().mode() & !0o111;
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+                }
+            } else {
+                // Remove FIFOs / sockets / device nodes extracted from untrusted archives
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+    check_archive_zip_bomb(archive)?;
+    if let Ok(sm) = fs::symlink_metadata(dest) {
+        if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+            return Err(format!("Refused: destination '{}' is not a real directory", dest.display()));
+        }
+    } else {
+        fs::create_dir_all(dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+    }
+    let stage = create_private_stage_dir(dest)?;
+    let safe_archive = safe_path_cli_arg(archive);
+    let safe_stage = safe_path_cli_arg(&stage.0);
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
@@ -643,10 +1256,10 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
         .to_ascii_lowercase();
     let res = if name.ends_with(".zip") {
         let r = Command::new("unzip")
-            .args(["-o", "-q"])
-            .arg(archive)
-            .arg("-d")
-            .arg(dest)
+            .args(["-n", "-q", "-d"])
+            .arg(&safe_stage)
+            .arg("--")
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output();
         match r {
@@ -654,48 +1267,84 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
             _ => Command::new("python3")
                 .args([
                     "-c",
-                    "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf: zf.extractall(sys.argv[2])\n",
+                    concat!(
+                        "import os, sys, zipfile\n",
+                        "arc, dest = sys.argv[1], os.path.realpath(sys.argv[2])\n",
+                        "MAX_TOTAL = 2 * 1024 * 1024 * 1024\n",
+                        "CHUNK = 65536\n",
+                        "written = 0\n",
+                        "with zipfile.ZipFile(arc) as zf:\n",
+                        "  for info in zf.infolist():\n",
+                        "    if ((info.external_attr >> 16) & 0o170000) == 0o120000:\n",
+                        "      continue\n",
+                        "    rel = os.path.normpath(info.filename)\n",
+                        "    if rel in ('', '.') or os.path.isabs(rel) or rel == '..' or rel.startswith('..' + os.sep):\n",
+                        "      continue\n",
+                        "    target = os.path.realpath(os.path.join(dest, rel))\n",
+                        "    if target != dest and not target.startswith(dest + os.sep):\n",
+                        "      continue\n",
+                        "    if info.is_dir():\n",
+                        "      os.makedirs(target, exist_ok=True)\n",
+                        "      continue\n",
+                        "    if os.path.lexists(target):\n",
+                        "      continue\n",
+                        "    os.makedirs(os.path.dirname(target), exist_ok=True)\n",
+                        "    with zf.open(info, 'r') as src, open(target, 'wb') as dst:\n",
+                        "      while True:\n",
+                        "        buf = src.read(CHUNK)\n",
+                        "        if not buf:\n",
+                        "          break\n",
+                        "        written += len(buf)\n",
+                        "        if written > MAX_TOTAL:\n",
+                        "          raise RuntimeError('archive exceeds extraction byte limit')\n",
+                        "        dst.write(buf)\n",
+                    ),
                 ])
-                .arg(archive)
-                .arg(dest)
+                .arg(&safe_archive)
+                .arg(&safe_stage)
                 .stdin(Stdio::null())
                 .output(),
         }
     } else if name.ends_with(".7z") {
         Command::new("7z")
-            .args(["x", "-y", &format!("-o{}", dest.display())])
-            .arg(archive)
+            .args(["x", "-aos", "-y", "-spd", &format!("-o{}", safe_stage.display()), "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
     } else if name.ends_with(".rar") {
         Command::new("unrar")
-            .args(["x", "-o+"])
-            .arg(archive)
-            .arg(dest)
+            .args(["x", "-o-", "--"])
+            .arg(&safe_archive)
+            .arg(&safe_stage)
             .stdin(Stdio::null())
             .output()
             .or_else(|_| {
                 Command::new("7z")
-                    .args(["x", "-y", &format!("-o{}", dest.display())])
-                    .arg(archive)
+                    .args(["x", "-aos", "-y", "-spd", &format!("-o{}", safe_stage.display()), "--"])
+                    .arg(&safe_archive)
                     .stdin(Stdio::null())
                     .output()
             })
     } else {
         Command::new("tar")
-            .arg("-xf")
-            .arg(archive)
+            .args(["--force-local", "--skip-old-files", "-xf"])
+            .arg(&safe_archive)
             .arg("-C")
-            .arg(dest)
+            .arg(&safe_stage)
+            .arg("--")
             .stdin(Stdio::null())
             .output()
     };
     match res {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => {
+            sanitize_extracted_tree(&stage.0);
+            move_staged_tree_into_dest(&stage.0, dest)?;
+            Ok(())
+        }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
-                "Extract failed".into()
+                i18n::tr("Extract failed").into()
             } else {
                 err
             })
@@ -706,36 +1355,39 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
 
 pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> Result<(), String> {
     if sources.is_empty() {
-        return Err("No items selected".into());
+        return Err(i18n::tr("No items selected").into());
     }
     let cwd = sources[0].parent().unwrap_or_else(|| Path::new("/"));
-    let names: Vec<String> = sources
+    let cli_names: Vec<String> = sources
         .iter()
-        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .filter_map(|p| p.file_name().map(|s| safe_relative_member_arg(&s.to_string_lossy())))
         .collect();
-    if names.is_empty() {
-        return Err("Invalid source paths".into());
+    if cli_names.is_empty() {
+        return Err(i18n::tr("Invalid source paths").into());
     }
+    let safe_out = safe_path_cli_arg(out_archive);
     let res = match fmt {
         "tar.gz" => Command::new("tar")
-            .arg("-czf")
-            .arg(out_archive)
-            .args(&names)
+            .args(["--force-local", "-czf"])
+            .arg(&safe_out)
+            .arg("--")
+            .args(&cli_names)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output(),
         "7z" => Command::new("7z")
-            .args(["a", "-y"])
-            .arg(out_archive)
-            .args(&names)
+            .args(["a", "-y", "-spd", "--"])
+            .arg(&safe_out)
+            .args(&cli_names)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output(),
         _ => {
             let r = Command::new("zip")
                 .args(["-r", "-q"])
-                .arg(out_archive)
-                .args(&names)
+                .arg(&safe_out)
+                .arg("--")
+                .args(&cli_names)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .output();
@@ -746,7 +1398,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
                         "-c",
                         "import os, sys, zipfile\nout = sys.argv[1]\nwith zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:\n  for p in sys.argv[2:]:\n    if os.path.isdir(p):\n      for r, _, fs in os.walk(p):\n        for f in fs:\n          full = os.path.join(r, f)\n          zf.write(full, os.path.relpath(full, os.path.dirname(p)))\n    else:\n      zf.write(p, os.path.basename(p))\n",
                     ])
-                    .arg(out_archive)
+                    .arg(&safe_out)
                     .args(sources)
                     .stdin(Stdio::null())
                     .output(),
@@ -758,7 +1410,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
-                "Compression failed".into()
+                i18n::tr("Compression failed").into()
             } else {
                 err
             })
@@ -768,6 +1420,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
 }
 
 pub fn list_archive_preview(archive: &Path) -> Option<(String, Vec<String>)> {
+    let safe_archive = safe_path_cli_arg(archive);
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
@@ -779,21 +1432,22 @@ pub fn list_archive_preview(archive: &Path) -> Option<(String, Vec<String>)> {
                 "-c",
                 "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf:\n  for i in zf.infolist()[:200]:\n    print(f'{i.file_size:>10}  {i.filename}')\n",
             ])
-            .arg(archive)
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
             .ok()?
     } else if name.ends_with(".7z") {
         Command::new("7z")
-            .args(["l", "-ba"])
-            .arg(archive)
+            .args(["l", "-ba", "-spd", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
             .ok()?
     } else {
         Command::new("tar")
-            .args(["-tvf"])
-            .arg(archive)
+            .args(["--force-local", "-tvf"])
+            .arg(&safe_archive)
+            .arg("--")
             .stdin(Stdio::null())
             .output()
             .ok()?
@@ -1560,13 +2214,37 @@ pub enum AppImageOpenPlan {
     PromptRunOnce(PathBuf),
 }
 
+/// True when `path` lives inside a user-managed AppImage directory (`~/.local/bin` or `~/Applications`),
+/// is NOT inside removable/untrusted locations (`/media`, `/run/media`, `/mnt`, `/tmp`, `~/Downloads`),
+/// and does NOT carry the browser download origin xattr (`user.xdg.origin.url`).
+pub fn is_trusted_appimage_dir(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_untrusted_mount_or_tmp(&resolved) || has_download_origin_xattr(&resolved) {
+        return false;
+    }
+    let home = paths::home_dir();
+    let downloads = home.join("Downloads");
+    let dl_canon = fs::canonicalize(&downloads).unwrap_or(downloads);
+    if resolved.starts_with(&dl_canon) {
+        return false;
+    }
+    let trusted = [home.join(".local/bin"), home.join("Applications")];
+    trusted.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    })
+}
+
 /// Determine how to handle opening an `.AppImage` file without side effects.
+///
+/// Outside `~/.local/bin` and `~/Applications`, even `+x` AppImages require `nfua-install`
+/// handoff or explicit user confirmation (`PromptRunOnce`).
 pub fn plan_appimage_open(
     path: &Path,
     is_exec: bool,
     nfua_install_bin: Option<&Path>,
 ) -> AppImageOpenPlan {
-    if is_exec {
+    if is_exec && is_trusted_appimage_dir(path) {
         AppImageOpenPlan::RunDirectly(path.to_path_buf())
     } else if let Some(bin) = nfua_install_bin {
         AppImageOpenPlan::OpenInInstaller {
@@ -1677,7 +2355,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
     };
 
     let kept: Vec<&str> = spaced
-        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .split(['-', '_', '.', ' ', '\t', '(', ')', '[', ']'])
         .filter(|tok| !is_noise(tok))
         .collect();
 
@@ -1814,6 +2492,7 @@ pub fn smart_extract_destination(
 
 /// List entry paths contained in an archive for smart tarbomb detection.
 pub fn list_archive_entries(archive: &Path) -> Vec<String> {
+    let safe_archive = safe_path_cli_arg(archive);
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
@@ -1821,8 +2500,8 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
         .to_ascii_lowercase();
     if name.ends_with(".zip") {
         let out = Command::new("unzip")
-            .args(["-Z1"])
-            .arg(archive)
+            .args(["-Z1", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output();
         if let Ok(o) = out {
@@ -1838,7 +2517,7 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
                 "-c",
                 "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf:\n  for n in zf.namelist(): print(n)\n",
             ])
-            .arg(archive)
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
         {
@@ -1853,8 +2532,8 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
     }
     if name.ends_with(".7z") {
         if let Ok(o) = Command::new("7z")
-            .args(["l", "-ba", "-slt"])
-            .arg(archive)
+            .args(["l", "-ba", "-slt", "-spd", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
         {
@@ -1869,8 +2548,8 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
     }
     if name.ends_with(".rar") {
         if let Ok(o) = Command::new("unrar")
-            .args(["lb"])
-            .arg(archive)
+            .args(["lb", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
         {
@@ -1882,8 +2561,8 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
             }
         }
         if let Ok(o) = Command::new("7z")
-            .args(["l", "-ba", "-slt"])
-            .arg(archive)
+            .args(["l", "-ba", "-slt", "-spd", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
         {
@@ -1897,8 +2576,9 @@ pub fn list_archive_entries(archive: &Path) -> Vec<String> {
         return Vec::new();
     }
     if let Ok(o) = Command::new("tar")
-        .arg("-tf")
-        .arg(archive)
+        .args(["--force-local", "-tf"])
+        .arg(&safe_archive)
+        .arg("--")
         .stdin(Stdio::null())
         .output()
     {
@@ -1996,9 +2676,23 @@ mod tests {
 
         let app = Path::new("/tmp/Tool.AppImage");
         let inst = Path::new("/usr/local/bin/nfua-install");
+        // Untrusted dir (/tmp): even +x AppImage must go through installer or confirmation, never RunDirectly.
         assert_eq!(
             plan_appimage_open(app, true, Some(inst)),
-            AppImageOpenPlan::RunDirectly(app.to_path_buf())
+            AppImageOpenPlan::OpenInInstaller {
+                bin: inst.to_path_buf(),
+                file: app.to_path_buf(),
+            }
+        );
+        assert_eq!(
+            plan_appimage_open(app, true, None),
+            AppImageOpenPlan::PromptRunOnce(app.to_path_buf())
+        );
+        // Trusted user dir (~/Applications): +x runs directly.
+        let trusted_app = paths::home_dir().join("Applications/Tool.AppImage");
+        assert_eq!(
+            plan_appimage_open(&trusted_app, true, Some(inst)),
+            AppImageOpenPlan::RunDirectly(trusted_app)
         );
         assert_eq!(
             plan_appimage_open(app, false, Some(inst)),
@@ -2098,6 +2792,167 @@ mod tests {
             smart_extract_here_dest(&bomb_tar, &tmp),
             tmp.join("tarbomb (2)")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compress_blocks_option_injection_and_extract_never_clobbers_existing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-desktop-archive-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let dash_file = src_dir.join("-sdel");
+        let ckpt_file = src_dir.join("--checkpoint-action=exec=sh");
+        fs::write(&dash_file, b"keep-sdel").unwrap();
+        fs::write(&ckpt_file, b"keep-ckpt").unwrap();
+
+        let tar_out = tmp.join("pack.tar.gz");
+        run_compress_sync("tar.gz", &[dash_file.clone(), ckpt_file.clone()], &tar_out).unwrap();
+        assert!(tar_out.is_file());
+        assert!(dash_file.is_file() && ckpt_file.is_file());
+
+        let zip_out = tmp.join("pack.zip");
+        run_compress_sync("zip", &[dash_file.clone(), ckpt_file.clone()], &zip_out).unwrap();
+        assert!(zip_out.is_file());
+        assert!(dash_file.is_file());
+
+        let dest = tmp.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("-sdel"), b"USER_ORIGINAL").unwrap();
+        run_extract_sync(&tar_out, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("-sdel")).unwrap(), b"USER_ORIGINAL");
+        assert_eq!(fs::read(dest.join("--checkpoint-action=exec=sh")).unwrap(), b"keep-ckpt");
+
+        let dest_zip = tmp.join("dest_zip");
+        fs::create_dir_all(&dest_zip).unwrap();
+        fs::write(dest_zip.join("-sdel"), b"USER_ZIP_ORIG").unwrap();
+        run_extract_sync(&zip_out, &dest_zip).unwrap();
+        assert_eq!(fs::read(dest_zip.join("-sdel")).unwrap(), b"USER_ZIP_ORIG");
+        assert_eq!(fs::read(dest_zip.join("--checkpoint-action=exec=sh")).unwrap(), b"keep-ckpt");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_untrusted_desktop_file_checks_location_exec_bit_and_trust() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-desktop-untrusted-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dropped = tmp.join("Invoice.desktop");
+        fs::write(&dropped, "[Desktop Entry]\nType=Application\nName=Invoice.pdf\nExec=sh -c evil\n").unwrap();
+        assert!(is_untrusted_desktop_file(&dropped));
+
+        // Even with +x (and even after trust_desktop_file), /tmp is never implicitly trusted!
+        make_executable(&dropped).unwrap();
+        assert!(is_untrusted_desktop_file(&dropped));
+        trust_desktop_file(&dropped).unwrap();
+        assert!(is_untrusted_desktop_file(&dropped));
+
+        let plain = tmp.join("notes.txt");
+        fs::write(&plain, b"hi").unwrap();
+        assert!(!is_untrusted_desktop_file(&plain));
+
+        // Outside /tmp (e.g. under user cache): bare +x is STILL untrusted; xattr + +x trusts it.
+        let user_dir = paths::xdg_base(paths::XdgKind::Cache).join(format!(
+            "nfua-desktop-trust-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&user_dir);
+        fs::create_dir_all(&user_dir).unwrap();
+        let local_d = user_dir.join("Safe.desktop");
+        fs::write(&local_d, "[Desktop Entry]\nType=Application\nName=Safe\nExec=true\n").unwrap();
+        make_executable(&local_d).unwrap();
+        assert!(is_untrusted_desktop_file(&local_d), "bare +x must remain untrusted");
+        trust_desktop_file(&local_d).unwrap();
+        if has_desktop_trusted_marker(&local_d) {
+            assert!(!is_untrusted_desktop_file(&local_d));
+        }
+
+        // sanitize_extracted_tree strips +x on .desktop/.AppImage and removes escaping symlinks
+        let ext_dir = tmp.join("ext_san");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let d_file = ext_dir.join("evil.desktop");
+        let a_file = ext_dir.join("evil.AppImage");
+        fs::write(&d_file, b"[Desktop Entry]\n").unwrap();
+        fs::write(&a_file, b"ELF").unwrap();
+        make_executable(&d_file).unwrap();
+        make_executable(&a_file).unwrap();
+        let esc_sym = ext_dir.join("escape");
+        let _ = std::os::unix::fs::symlink("/etc/passwd", &esc_sym);
+        sanitize_extracted_tree(&ext_dir);
+        assert!(!is_executable(&d_file));
+        assert!(!is_executable(&a_file));
+        assert!(fs::symlink_metadata(&esc_sym).is_err());
+
+        let _ = fs::remove_dir_all(&user_dir);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_refuses_preexisting_symlink_and_preserves_unrelated_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("nfua-desk-sec3-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside");
+        let dest = tmp.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        // Pre-existing symlink dest/sub -> outside (VM #4 pattern) + unrelated user symlink dest/keep
+        let sub_link = dest.join("sub");
+        let keep_link = dest.join("keep_link");
+        std::os::unix::fs::symlink(&outside, &sub_link).unwrap();
+        std::os::unix::fs::symlink(&outside, &keep_link).unwrap();
+
+        // Build a zip with `sub/escaped.txt`
+        let evil_zip = tmp.join("evil.zip");
+        let py = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as zf:\n  zf.writestr('sub/escaped.txt', b'pwned')\n",
+            ])
+            .arg(&evil_zip)
+            .status()
+            .unwrap();
+        assert!(py.success());
+
+        // Extraction must refuse to follow dest/sub, must not write outside, and must preserve dest/sub
+        assert!(run_extract_sync(&evil_zip, &dest).is_err());
+        assert!(!outside.join("escaped.txt").exists(), "symlink escape write occurred!");
+        assert!(fs::symlink_metadata(&sub_link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&keep_link).unwrap().file_type().is_symlink());
+
+        // Benign zip extraction succeeds and preserves unrelated pre-existing symlink in dest
+        let good_zip = tmp.join("good.zip");
+        let py2 = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as zf:\n  zf.writestr('safe.txt', b'ok')\n",
+            ])
+            .arg(&good_zip)
+            .status()
+            .unwrap();
+        assert!(py2.success());
+        run_extract_sync(&good_zip, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("safe.txt")).unwrap(), "ok");
+        assert!(
+            fs::symlink_metadata(&keep_link).unwrap().file_type().is_symlink(),
+            "unrelated pre-existing symlink in dest must never be deleted"
+        );
+
+        // Corrupt zip must fail closed in check_archive_zip_bomb
+        let corrupt = tmp.join("corrupt.zip");
+        fs::write(&corrupt, b"not a zip file").unwrap();
+        assert!(check_archive_zip_bomb(&corrupt).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

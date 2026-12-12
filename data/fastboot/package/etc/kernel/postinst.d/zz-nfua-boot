@@ -1,0 +1,13 @@
+#!/bin/sh
+# NFUA OS: put a newly installed kernel on the boot partition (start-up image file or
+# systemd-boot entry). Runs after the initramfs hook and before zz-update-grub. A failure never
+# fails the package installation: the previous kernel's boot files stay and keep working.
+version="$1"
+image="$2"
+[ -n "$version" ] || exit 0
+[ -x /usr/libexec/nfua/nfua-bootctl ] || exit 0
+[ -e /etc/nfua/boot.toml ] || exit 0
+if ! /usr/libexec/nfua/nfua-bootctl kernel-added "$version" ${image:+"$image"}; then
+	echo "nfua-bootctl: could not add kernel $version to the boot partition; run: sudo nfua-bootctl kernel-added $version" >&2
+fi
+exit 0

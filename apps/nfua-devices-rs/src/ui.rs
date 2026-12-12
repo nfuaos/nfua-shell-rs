@@ -22,6 +22,7 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config::{self, FileSig};
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self as common_dialogs, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::modern_ui::{
@@ -84,7 +85,7 @@ pub fn state_file() -> PathBuf {
         .join("state.json")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HitMap {
     pub refresh_btn: Rect,
     pub search_box: Rect,
@@ -136,27 +137,6 @@ impl HitMap {
             cmd: self.cmd_btns.iter().position(|(_, r, _)| r.contains(x, y)),
             group: self.group_headers.iter().position(|(_, r)| r.contains(x, y)),
             flags,
-        }
-    }
-}
-
-impl Default for HitMap {
-    fn default() -> Self {
-        Self {
-            refresh_btn: Rect::default(),
-            search_box: Rect::default(),
-            search_clear: None,
-            cmd_btns: Vec::new(),
-            body_rect: Rect::default(),
-            sb_track: None,
-            sb_thumb: None,
-            group_headers: Vec::new(),
-            turn_off_btn: None,
-            turn_on_btn: None,
-            print_toggle_on_btn: None,
-            tiles: Vec::new(),
-            tile_spans: Vec::new(),
-            content_h: 0,
         }
     }
 }
@@ -233,6 +213,7 @@ impl AppState {
                 f.is_empty()
                     || matches_filter(&t.name, &f)
                     || matches_filter(t.category(), &f)
+                    || matches_filter(i18n::tr_dyn(t.category()).as_ref(), &f)
                     || matches_filter(&t.manufacturer, &f)
             })
             .collect()
@@ -370,7 +351,22 @@ pub fn render_main_window(
         .unwrap_or_default();
 
     let hdr_h = s(32);
-    let banner_h = s(52);
+    let banner_msg = match printing_svc.as_str() {
+        "off" => i18n::tr("Printing is off. Printers found on the network or on USB are listed; turning printing on sets them up, and your printers and their documents show again."),
+        "missing" => i18n::tr("The print service (CUPS) is not installed on this PC."),
+        _ => i18n::tr("The print service cannot be read."),
+    };
+    let turn_on_lbl = i18n::tr("Turn on printing");
+    let turn_on_bw = text.measure_width(turn_on_lbl, 12.0, sc, FontRole::UiBold) + s(24);
+    let max_banner_w = wi - 2 * pad_x - sb_w - s(4);
+    let max_banner_text = if printing_svc == "off" {
+        (max_banner_w - turn_on_bw - s(40)).max(s(120))
+    } else {
+        (max_banner_w - s(30)).max(s(120))
+    };
+    let (_, _, banner_lh) = text.line_metrics(11.5, sc, FontRole::UiRegular);
+    let banner_lines_est = wrap_lines(text, banner_msg, max_banner_text, 11.5, sc, FontRole::UiRegular, 4);
+    let banner_h = (banner_lines_est.len().max(1) as i32 * banner_lh + s(20)).max(s(52));
     let mut total_h = pad_y;
     for &(sec_key, _sec_title) in SECTIONS {
         let count = vis_tiles.iter().filter(|t| t.section == sec_key).count();
@@ -410,6 +406,7 @@ pub fn render_main_window(
     let in_body_hover = st.hover_y >= body_y && st.hover_y < pane_y;
 
     for &(sec_key, sec_title) in SECTIONS {
+        let sec_label = i18n::tr(sec_title);
         let sec_tiles: Vec<&Tile> = vis_tiles.iter().filter(|t| t.section == sec_key).collect();
         let count = sec_tiles.len();
         let show = count > 0
@@ -421,7 +418,7 @@ pub fn render_main_window(
         let open = !st.folded.contains(sec_key);
 
         if cy + hdr_h > body_y && cy < pane_y {
-            let tw = text.measure_width(sec_title, 13.0, sc, FontRole::UiBold);
+            let tw = text.measure_width(sec_label, 13.0, sc, FontRole::UiBold);
             let cnt_str = count.to_string();
             let cw_est = text.measure_width(&cnt_str, 10.5, sc, FontRole::UiBold) + s(18);
             let tri_w = s(20);
@@ -440,11 +437,8 @@ pub fn render_main_window(
                 pad_x + tri_w,
                 cy + (hdr_h - hdr_lh) / 2,
                 tw + s(4),
-                sec_title,
-                13.0,
-                sc,
-                FontRole::UiBold,
-                title_col,
+                sec_label,
+                (13.0, sc, FontRole::UiBold, title_col),
             );
             let badge_x = pad_x + tri_w + tw + s(8);
             let badge_y = cy + (hdr_h - s(20)) / 2;
@@ -459,7 +453,7 @@ pub fn render_main_window(
             let mut line_end = content_right;
             if sec_key == "printers" && (printing_svc == "on" || printing_svc == "off") {
                 let is_on = printing_svc == "on";
-                let tog_lbl = "Print service";
+                let tog_lbl = i18n::tr("Print service");
                 let tog_w = text.measure_width(tog_lbl, 11.5, sc, FontRole::UiBold) + s(60);
                 let tog_h = s(26);
                 let tog_rect = Rect::new(content_right - tog_w, cy + (hdr_h - tog_h) / 2, tog_w, tog_h);
@@ -484,20 +478,15 @@ pub fn render_main_window(
                 if cy + banner_h > body_y && cy < pane_y {
                     let br = Rect::new(pad_x, cy + s(4), content_right - pad_x, banner_h);
                     draw_tinted_card(surf, br, pal.banner, pal.banner_line, pal.tok.warning, sc, &pal.tok);
-                    let msg = match printing_svc.as_str() {
-                        "off" => "Printing is off. Printers found on the network or on USB are listed; turning printing on sets them up, and your printers and their documents show again.",
-                        "missing" => "The print service (CUPS) is not installed on this PC.",
-                        _ => "The print service cannot be read.",
-                    };
                     let mut text_max = br.w - s(30);
                     if printing_svc == "off" {
-                        let bw = text.measure_width("Turn on printing", 12.0, sc, FontRole::UiBold) + s(24);
+                        let bw = turn_on_bw;
                         let on_btn = Rect::new(br.x + br.w - s(12) - bw, br.y + (br.h - s(30)) / 2, bw, s(30));
                         draw_button(
                             surf,
                             text,
                             on_btn,
-                            "Turn on printing",
+                            turn_on_lbl,
                             sc,
                             &pal,
                             in_body_hover && on_btn.contains(st.hover_x, st.hover_y),
@@ -507,21 +496,17 @@ pub fn render_main_window(
                         hits.turn_on_btn = Some(on_btn);
                         text_max = on_btn.x - br.x - s(28);
                     }
-                    let blines = wrap_lines(text, msg, text_max, 11.5, sc, FontRole::UiRegular, 2);
-                    let (_, _, blh) = text.line_metrics(11.5, sc, FontRole::UiRegular);
-                    let start_y = br.y + (br.h - blines.len() as i32 * blh) / 2;
+                    let blines = wrap_lines(text, banner_msg, text_max, 11.5, sc, FontRole::UiRegular, 4);
+                    let start_y = br.y + (br.h - blines.len() as i32 * banner_lh) / 2;
                     for (li, l) in blines.iter().enumerate() {
                         draw_text_line(
                             surf,
                             text,
                             br.x + s(18),
-                            start_y + li as i32 * blh,
+                            start_y + li as i32 * banner_lh,
                             text_max,
                             l,
-                            11.5,
-                            sc,
-                            FontRole::UiRegular,
-                            pal.text,
+                            (11.5, sc, FontRole::UiRegular, pal.text),
                         );
                     }
                 }
@@ -564,10 +549,6 @@ pub fn render_main_window(
                 } else if hov {
                     fill_rounded_rect(surf, r.x, r.y, r.w, r.h, r_card, pal.tile_hover);
                     stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, r_card, bdr, pal.button_border_hover);
-                    if !pal.light && r.w > r_card * 2 + 4 {
-                        let spec = mix_rgb(pal.tile_hover, (255, 255, 255), 0.14);
-                        surf.fill_rect(r.x + r_card, r.y + bdr, r.w - r_card * 2, bdr, spec);
-                    }
                 } else {
                     draw_card(surf, r.x, r.y, r.w, r.h, sc, &pal.tok);
                 }
@@ -627,10 +608,7 @@ pub fn render_main_window(
                         ly,
                         max_lbl_w,
                         line,
-                        11.5,
-                        sc,
-                        lbl_role,
-                        pal.tile_text,
+                        (11.5, sc, lbl_role, pal.tile_text),
                     );
                     ly += tile_lh;
                 }
@@ -651,11 +629,8 @@ pub fn render_main_window(
             pad_x,
             cy + s(6),
             content_right - pad_x,
-            "No items match your search.",
-            12.5,
-            sc,
-            FontRole::UiRegular,
-            pal.text_dim,
+            i18n::tr("No items match your search."),
+            (12.5, sc, FontRole::UiRegular, pal.text_dim),
         );
     }
 
@@ -695,7 +670,8 @@ pub fn render_main_window(
     let search_y = (addr_h - search_h) / 2;
     hits.search_box = Rect::new(search_x, search_y, search_w, search_h);
 
-    let ref_w = text.measure_width("Refresh", 12.0, sc, FontRole::UiRegular) + s(24);
+    let ref_lbl = i18n::tr("Refresh");
+    let ref_w = text.measure_width(ref_lbl, 12.0, sc, FontRole::UiRegular) + s(24);
     let ref_h = s(28);
     let ref_x = search_x - s(8) - ref_w;
     let ref_y = (addr_h - ref_h) / 2;
@@ -705,9 +681,10 @@ pub fn render_main_window(
     let logo_sz = s(18);
     surf.draw_nfua_logo_3x3(s(14), (addr_h - logo_sz) / 2, logo_sz);
 
+    let title_txt = i18n::tr(TITLE);
     let title_x = s(14) + logo_sz + s(10);
     let (_, _, title_lh) = text.line_metrics(14.0, sc, FontRole::UiBold);
-    let title_w = text.measure_width(TITLE, 14.0, sc, FontRole::UiBold);
+    let title_w = text.measure_width(title_txt, 14.0, sc, FontRole::UiBold);
     let avail_title_w = (ref_x - title_x - s(16)).max(s(40));
     draw_text_line(
         surf,
@@ -715,29 +692,28 @@ pub fn render_main_window(
         title_x,
         (addr_h - title_lh) / 2,
         avail_title_w,
-        TITLE,
-        14.0,
-        sc,
-        FontRole::UiBold,
-        pal.text,
+        title_txt,
+        (14.0, sc, FontRole::UiBold, pal.text),
     );
 
     let badge_x = title_x + title_w.min(avail_title_w) + s(10);
-    let (hdr_badge_lbl, hdr_bg, hdr_fg, hdr_dot) = if st.loading {
-        ("Scanning...", pal.pill_accent_bg, pal.pill_accent_fg, Some(pal.accent))
+    let (dyn_badge, hdr_bg, hdr_fg, hdr_dot) = if st.loading {
+        (
+            i18n::tr("Scanning...").to_string(),
+            pal.pill_accent_bg,
+            pal.pill_accent_fg,
+            Some(pal.accent),
+        )
     } else {
         let n = vis_tiles.len();
-        (
-            if n == 1 { "1 device" } else { "devices" },
-            pal.pill_muted_bg,
-            pal.pill_muted_fg,
-            None,
-        )
-    };
-    let dyn_badge = if st.loading || vis_tiles.len() == 1 {
-        hdr_badge_lbl.to_string()
-    } else {
-        format!("{} {hdr_badge_lbl}", vis_tiles.len())
+        let lbl = if n == 1 {
+            i18n::tr("1 device").to_string()
+        } else if i18n::current_locale() == "en" {
+            format!("{n} devices")
+        } else {
+            format!("{} · {n}", i18n::tr("Devices"))
+        };
+        (lbl, pal.pill_muted_bg, pal.pill_muted_fg, None)
     };
     let bw_est = text.measure_width(&dyn_badge, 10.5, sc, FontRole::UiBold) + s(26);
     if badge_x + bw_est < ref_x - s(10) {
@@ -759,7 +735,7 @@ pub fn render_main_window(
         surf,
         text,
         hits.refresh_btn,
-        "Refresh",
+        ref_lbl,
         sc,
         &pal,
         hits.refresh_btn.contains(st.hover_x, st.hover_y),
@@ -812,7 +788,11 @@ pub fn render_main_window(
     let input_w = (hits.search_box.x + hits.search_box.w - clear_pad - input_x).max(s(24));
     let st_y = hits.search_box.y + (hits.search_box.h - input_lh) / 2;
     if st.filter.is_empty() {
-        let placeholder = format!("Search {TITLE}");
+        let placeholder = if i18n::current_locale() == "en" {
+            format!("Search {TITLE}")
+        } else {
+            i18n::tr("Search devices").to_string()
+        };
         draw_text_line(
             surf,
             text,
@@ -820,10 +800,7 @@ pub fn render_main_window(
             st_y,
             input_w,
             &placeholder,
-            12.0,
-            sc,
-            FontRole::UiRegular,
-            pal.text_dim,
+            (12.0, sc, FontRole::UiRegular, pal.text_dim),
         );
     } else {
         draw_text_line(
@@ -833,10 +810,7 @@ pub fn render_main_window(
             st_y,
             input_w,
             &st.filter,
-            12.0,
-            sc,
-            FontRole::UiRegular,
-            pal.text,
+            (12.0, sc, FontRole::UiRegular, pal.text),
         );
         let clr_sz = s(18);
         let clr = Rect::new(
@@ -871,14 +845,15 @@ pub fn render_main_window(
     surf.fill_rect(0, bar_y + bar_h - bdr, wi, bdr, pal.bar_line);
 
     let devmgr_avail = actions::devmgr_command(None).is_some();
-    let dm_w = text.measure_width("Device Manager", 12.0, sc, FontRole::UiRegular) + s(24);
+    let dm_lbl = i18n::tr("Device Manager");
+    let dm_w = text.measure_width(dm_lbl, 12.0, sc, FontRole::UiRegular) + s(24);
     let dm_h = s(28);
     let dm_rect = Rect::new(wi - s(12) - dm_w, bar_y + (bar_h - dm_h) / 2, dm_w, dm_h);
     draw_button(
         surf,
         text,
         dm_rect,
-        "Device Manager",
+        dm_lbl,
         sc,
         &pal,
         dm_rect.contains(st.hover_x, st.hover_y),
@@ -895,8 +870,8 @@ pub fn render_main_window(
 
     let mut cx = s(12);
     let mut left_cmds: Vec<(&str, &str, bool, ButtonStyle)> = vec![
-        ("add_device", "Add a device", true, ButtonStyle::AccentSoft),
-        ("add_printer", "Add a printer", true, ButtonStyle::AccentSoft),
+        ("add_device", i18n::tr("Add a device"), true, ButtonStyle::AccentSoft),
+        ("add_printer", i18n::tr("Add a printer"), true, ButtonStyle::AccentSoft),
     ];
     for &(key, label) in COMMANDS {
         if offered.contains(key) {
@@ -915,7 +890,7 @@ pub fn render_main_window(
                 "add_found" | "connect" => ButtonStyle::Primary,
                 _ => ButtonStyle::Secondary,
             };
-            left_cmds.push((key, label, enabled, style));
+            left_cmds.push((key, i18n::tr(label), enabled, style));
         }
     }
 
@@ -980,35 +955,41 @@ pub fn render_main_window(
             name_y,
             name_w + s(4),
             &t.name,
-            14.0,
-            sc,
-            FontRole::UiBold,
-            pal.text,
+            (14.0, sc, FontRole::UiBold, pal.text),
         );
 
         // Semantic Code C status pill badges alongside device title
         let mut bx = col_x + name_w + s(10);
         let by = name_y - s(1);
         let max_bx = dcard.x + dcard.w - s(14);
-        if t.default && bx + s(110) <= max_bx {
-            let (pw, _) = draw_pill_badge(
-                surf, text, bx, by, "Default printer",
-                pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success), sc, &pal,
-            );
-            bx += pw + s(6);
+        let pill_est = |text: &mut TextEngine, lbl: &str, has_dot: bool| {
+            text.measure_width(lbl, 10.5, sc, FontRole::UiBold) + s(if has_dot { 30 } else { 20 })
+        };
+        if t.default {
+            let dlbl = i18n::tr("Default printer");
+            if bx + pill_est(text, dlbl, true) <= max_bx {
+                let (pw, _) = draw_pill_badge(
+                    surf, text, bx, by, dlbl,
+                    pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success), sc, &pal,
+                );
+                bx += pw + s(6);
+            }
         }
-        if !t.problem.is_empty() && bx + s(96) <= max_bx {
-            draw_pill_badge(
-                surf, text, bx, by, "Attention",
-                pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning), sc, &pal,
-            );
+        if !t.problem.is_empty() {
+            let albl = i18n::tr("Attention");
+            if bx + pill_est(text, albl, true) <= max_bx {
+                draw_pill_badge(
+                    surf, text, bx, by, albl,
+                    pal.pill_warn_bg, pal.pill_warn_fg, Some(pal.tok.warning), sc, &pal,
+                );
+            }
         } else if let Some(ref bt) = t.tile_ref.bt {
             let (blbl, bbg, bfg, bdot) = if bt.connected {
-                ("Connected", pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success))
+                (i18n::tr("Connected"), pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success))
             } else {
-                ("Paired", pal.pill_muted_bg, pal.pill_muted_fg, None)
+                (i18n::tr("Paired"), pal.pill_muted_bg, pal.pill_muted_fg, None)
             };
-            if bx + s(86) <= max_bx {
+            if bx + pill_est(text, blbl, bdot.is_some()) <= max_bx {
                 let (pw, _) = draw_pill_badge(surf, text, bx, by, blbl, bbg, bfg, bdot, sc, &pal);
                 bx += pw + s(6);
             }
@@ -1019,34 +1000,38 @@ pub fn render_main_window(
                 } else {
                     (pal.pill_ok_bg, pal.pill_ok_fg, Some(pal.tok.success))
                 };
-                if bx + s(56) <= max_bx {
+                if bx + pill_est(text, &btxt, true) <= max_bx {
                     draw_pill_badge(surf, text, bx, by, &btxt, pbg, pfg, pdot, sc, &pal);
                 }
             }
         } else if let Some(ref q) = t.tile_ref.queue {
-            if !q.jobs.is_empty() && bx + s(76) <= max_bx {
+            if !q.jobs.is_empty() {
                 let jtxt = if q.jobs.len() == 1 {
-                    "1 job".to_string()
-                } else {
+                    i18n::tr("1 job").to_string()
+                } else if i18n::current_locale() == "en" {
                     format!("{} jobs", q.jobs.len())
+                } else {
+                    format!("{}: {}", i18n::tr("Print Jobs"), q.jobs.len())
                 };
-                draw_pill_badge(
-                    surf, text, bx, by, &jtxt,
-                    pal.pill_accent_bg, pal.pill_accent_fg, Some(pal.accent), sc, &pal,
-                );
+                if bx + pill_est(text, &jtxt, true) <= max_bx {
+                    draw_pill_badge(
+                        surf, text, bx, by, &jtxt,
+                        pal.pill_accent_bg, pal.pill_accent_fg, Some(pal.accent), sc, &pal,
+                    );
+                }
             }
         }
 
         let mut rows: Vec<(String, String)> = vec![
-            ("Category".into(), t.category().into()),
-            ("Status".into(), t.status.clone()),
+            (i18n::tr("Category").into(), i18n::tr_dyn(t.category()).into_owned()),
+            (i18n::tr("Status").into(), dialogs_ui::localize_status(&t.status)),
         ];
         if !t.manufacturer.is_empty() {
-            rows.insert(0, ("Manufacturer".into(), t.manufacturer.clone()));
+            rows.insert(0, (i18n::tr("Manufacturer").into(), t.manufacturer.clone()));
         }
         if !t.model.is_empty() && t.model != t.name {
             let pos = if !rows.is_empty() { 1 } else { 0 };
-            rows.insert(pos, ("Model".into(), t.model.clone()));
+            rows.insert(pos, (i18n::tr("Model").into(), t.model.clone()));
         }
 
         let mut gx = col_x;
@@ -1076,10 +1061,7 @@ pub fn render_main_window(
                         ry,
                         kw + s(2),
                         &key_lbl,
-                        11.5,
-                        sc,
-                        FontRole::UiRegular,
-                        pal.label_dim,
+                        (11.5, sc, FontRole::UiRegular, pal.label_dim),
                     );
                 }
                 let vw = text
@@ -1092,10 +1074,7 @@ pub fn render_main_window(
                     ry,
                     avail_v,
                     v,
-                    11.5,
-                    sc,
-                    FontRole::UiRegular,
-                    pal.text,
+                    (11.5, sc, FontRole::UiRegular, pal.text),
                 );
                 chunk_w = chunk_w.max((vx - gx) + vw);
             }
@@ -1108,7 +1087,13 @@ pub fn render_main_window(
         let n = vis_tiles.len();
         let pm = pics.get("devices.app", p_icon_sz, false, false, pal.text);
         surf.blit_icon(p_icon_x, p_icon_y, &pm);
-        let cnt_txt = format!("{n} item{}", if n == 1 { "" } else { "s" });
+        let cnt_txt = if n == 1 {
+            i18n::tr("1 item").to_string()
+        } else if i18n::current_locale() == "en" {
+            format!("{n} items")
+        } else {
+            format!("{} · {n}", i18n::tr("Devices"))
+        };
         draw_text_line(
             surf,
             text,
@@ -1116,10 +1101,7 @@ pub fn render_main_window(
             dcard.y + s(16),
             col_w,
             &cnt_txt,
-            14.5,
-            sc,
-            FontRole::UiBold,
-            pal.text,
+            (14.5, sc, FontRole::UiBold, pal.text),
         );
         draw_text_line(
             surf,
@@ -1127,11 +1109,8 @@ pub fn render_main_window(
             col_x,
             dcard.y + s(40),
             col_w,
-            "Select a device to view details, or right-click for actions.",
-            11.5,
-            sc,
-            FontRole::UiRegular,
-            pal.text_dim,
+            i18n::tr("Select a device to view details, or right-click for actions."),
+            (11.5, sc, FontRole::UiRegular, pal.text_dim),
         );
     }
 
@@ -1155,10 +1134,7 @@ pub fn render_main_window(
             sb_y + (status_h - slh) / 2,
             wi - sx - s(14),
             &st.status_msg,
-            11.0,
-            sc,
-            FontRole::UiRegular,
-            pal.text_dim,
+            (11.0, sc, FontRole::UiRegular, pal.text_dim),
         );
     }
 
@@ -1343,6 +1319,7 @@ fn visible_accent(light: bool, accent_hex: &str) -> (u8, u8, u8) {
 }
 
 pub fn run_window(opts: RunOptions) -> i32 {
+    i18n::reload_active_locale();
     install_quit_signals();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
@@ -1416,7 +1393,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, TITLE);
+    window_geom::set_window_title(&conn, win.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -1448,7 +1425,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
             return;
         }
         st.loading = true;
-        st.status_msg = "Reading the devices...".to_string();
+        st.status_msg = i18n::tr("Reading the devices...").to_string();
         let tx_c = tx.clone();
         thread::spawn(move || {
             // A panicking reader must still answer, or the page would stay "Reading..."
@@ -1514,7 +1491,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
             let page = match read {
                 Some(page) => page,
                 None => {
-                    st.status_msg = "Reading the devices failed. Press F5 to try again.".to_string();
+                    st.status_msg = i18n::tr("Reading the devices failed. Press F5 to try again.").to_string();
                     // Keep showing the last good page (if any).
                     if st.refresh_queued {
                         st.refresh_queued = false;
@@ -1550,12 +1527,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
             match res {
                 Ok(msg) => {
                     if !msg.is_empty() {
-                        st.status_msg = msg;
+                        st.status_msg = dialogs_ui::localize_status(&msg);
                     }
                     trigger_refresh(&mut st, &read_tx);
                 }
                 Err(err) => {
-                    st.status_msg = err.lines().next().unwrap_or(&err).to_string();
+                    let err_tr = dialogs_ui::localize_status(&err);
+                    st.status_msg = err_tr.lines().next().unwrap_or(&err_tr).to_string();
                     let mut rep = || {
                         let _ = surf.present(&conn, win.window, win.gc, win.depth);
                     };
@@ -1567,11 +1545,11 @@ pub fn run_window(opts: RunOptions) -> i32 {
                         scale,
                         st.light,
                         &ConfirmOpts {
-                            title: TITLE,
-                            heading: "Action refused or failed",
-                            body: &err,
-                            confirm_label: "OK",
-                            cancel_label: "Close",
+                            title: i18n::tr(TITLE),
+                            heading: i18n::tr("Action refused or failed"),
+                            body: &err_tr,
+                            confirm_label: i18n::tr("OK"),
+                            cancel_label: i18n::tr("Close"),
                             danger: false,
                         },
                         &mut rep,
@@ -1859,20 +1837,20 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             scale,
                             st.light,
                             &AboutInfo {
-                                app_name: TITLE,
+                                app_name: i18n::tr(TITLE),
                                 version: env!("CARGO_PKG_VERSION"),
-                                summary: "Native NFUA OS Devices and Printers Control Panel.",
+                                summary: i18n::tr("Native NFUA OS Devices and Printers Control Panel."),
                                 bullets: &[
-                                    "Unified physical device tiles (USB, Bluetooth, Monitors, Printers, Phones & Cameras)",
-                                    "Native BlueZ, UDisks2, CUPS & Avahi DNS-SD integration",
-                                    "Zero-flicker 200% HiDPI rendering & fail-closed safety gates",
+                                    i18n::tr("Unified physical device tiles (USB, Bluetooth, Monitors, Printers, Phones & Cameras)"),
+                                    i18n::tr("Native BlueZ, UDisks2, CUPS & Avahi DNS-SD integration"),
+                                    i18n::tr("Zero-flicker 200% HiDPI rendering & fail-closed safety gates"),
                                 ],
                                 shortcuts: &[
-                                    ("F5", "Refresh devices"),
-                                    ("Ctrl+F / Ctrl+E", "Search devices"),
-                                    ("Alt+Enter", "Device Properties"),
-                                    ("Delete", "Remove device / printer"),
-                                    ("Ctrl+W", "Close window"),
+                                    ("F5", i18n::tr("Refresh devices")),
+                                    ("Ctrl+F / Ctrl+E", i18n::tr("Search devices")),
+                                    ("Alt+Enter", i18n::tr("Device Properties")),
+                                    ("Delete", i18n::tr("Remove device / printer")),
+                                    ("Ctrl+W", i18n::tr("Close window")),
                                 ],
                                 footer: "NFUA OS",
                             },
@@ -2070,28 +2048,28 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
 fn build_tile_menu(t: &Tile, page: Option<&Page>) -> Vec<MenuItem> {
     let mut order: Vec<Option<(&str, String)>> = vec![
-        Some(("add_found", "Add this printer".into())),
-        Some(("import_media", "Import photos and videos".into())),
-        Some(("open_device", "Open".into())),
+        Some(("add_found", i18n::tr("Add this printer").into())),
+        Some(("import_media", i18n::tr("Import photos and videos").into())),
+        Some(("open_device", i18n::tr("Open").into())),
         None,
-        Some(("see_printing", "See what's printing".into())),
-        Some(("set_default", "Set as default printer".into())),
-        Some(("prefs", "Printing preferences".into())),
-        Some(("test_page", "Print a test page".into())),
+        Some(("see_printing", i18n::tr("See what's printing").into())),
+        Some(("set_default", i18n::tr("Set as default printer").into())),
+        Some(("prefs", i18n::tr("Printing preferences").into())),
+        Some(("test_page", i18n::tr("Print a test page").into())),
         None,
-        Some(("eject", format!("Eject {}", t.name))),
-        Some(("connect", "Connect".into())),
-        Some(("disconnect", "Disconnect".into())),
+        Some(("eject", format!("{} {}", i18n::tr("Eject"), t.name))),
+        Some(("connect", i18n::tr("Connect").into())),
+        Some(("disconnect", i18n::tr("Disconnect").into())),
         None,
-        Some(("devmgr", "Device Manager".into())),
-        Some(("troubleshoot", "Troubleshoot".into())),
+        Some(("devmgr", i18n::tr("Device Manager").into())),
+        Some(("troubleshoot", i18n::tr("Troubleshoot").into())),
         None,
-        Some(("remove", "Remove device".into())),
+        Some(("remove", i18n::tr("Remove device").into())),
         None,
-        Some(("properties", "Properties".into())),
+        Some(("properties", i18n::tr("Properties").into())),
     ];
     if t.actions.iter().any(|a| a == "add_printer") {
-        order.insert(0, Some(("add_printer", "Add a printer".into())));
+        order.insert(0, Some(("add_printer", i18n::tr("Add a printer").into())));
     }
 
     let mut out = Vec::new();
@@ -2130,20 +2108,20 @@ fn build_tile_menu(t: &Tile, page: Option<&Page>) -> Vec<MenuItem> {
 
 fn build_space_menu(page: Option<&Page>) -> Vec<MenuItem> {
     let mut out = vec![
-        MenuItem::action("add_device", "Add devices and printers"),
-        MenuItem::action("add_printer", "Add a printer"),
+        MenuItem::action("add_device", i18n::tr("Add devices and printers")),
+        MenuItem::action("add_printer", i18n::tr("Add a printer")),
     ];
     if let Some(svc) = page.map(|p| p.printing.service.as_str()) {
         if svc == "on" {
-            out.push(MenuItem::action("printing_off", "Turn off printing"));
+            out.push(MenuItem::action("printing_off", i18n::tr("Turn off printing")));
         } else if svc == "off" {
-            out.push(MenuItem::action("printing_on", "Turn on printing"));
+            out.push(MenuItem::action("printing_on", i18n::tr("Turn on printing")));
         }
     }
     out.push(MenuItem::Separator);
-    out.push(MenuItem::action("devmgr", "Device Manager"));
+    out.push(MenuItem::action("devmgr", i18n::tr("Device Manager")));
     out.push(MenuItem::Separator);
-    out.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+    out.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
     out
 }
 
@@ -2191,12 +2169,12 @@ fn execute_command(
     };
 
     let spawn_action = |st: &mut AppState, label: &str, pa: PerformAction| {
-        st.status_msg = format!("{label}...");
+        st.status_msg = format!("{}...", i18n::tr_dyn(label));
         st.actions_inflight += 1;
         let tx = act_tx.clone();
         thread::spawn(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::perform(pa)))
-                .unwrap_or_else(|_| Err("The action stopped unexpectedly.".to_string()));
+                .unwrap_or_else(|_| Err(i18n::tr("The action stopped unexpectedly.").to_string()));
             let _ = tx.send(res);
         });
     };
@@ -2231,17 +2209,17 @@ fn execute_command(
                 .and_then(|t| t.devpath.as_deref());
             if let Some(argv) = actions::devmgr_command(dp) {
                 match launch_detached(&argv) {
-                    Ok(()) => st.status_msg = "Opening Device Manager...".to_string(),
-                    Err(e) => st.status_msg = format!("Device Manager could not be opened: {e}"),
+                    Ok(()) => st.status_msg = i18n::tr("Opening Device Manager...").to_string(),
+                    Err(e) => st.status_msg = format!("{}: {e}", i18n::tr("Device Manager")),
                 }
             } else {
-                st.status_msg = "Device Manager is not installed.".to_string();
+                st.status_msg = i18n::tr("Device Manager is not installed.").to_string();
             }
         }
         "printing_on" => {
             let p = actions::plan("printing-on", None, "", st.page.as_ref());
             if let Some(g) = p.gate {
-                st.status_msg = g;
+                st.status_msg = dialogs_ui::localize_status(&g);
                 return;
             }
             spawn_action(st, actions::action_label("printing-on"), PerformAction::PrintingOn);
@@ -2249,23 +2227,40 @@ fn execute_command(
         "printing_off" => {
             let p = actions::plan("printing-off", None, "", st.page.as_ref());
             if let Some(g) = p.gate {
-                st.status_msg = g;
+                st.status_msg = dialogs_ui::localize_status(&g);
                 return;
             }
             if !p.possible {
-                st.status_msg = p.why;
+                st.status_msg = dialogs_ui::localize_status(&p.why);
                 return;
             }
-            let body = p.confirm.unwrap_or_else(|| "Turn off printing?".to_string());
+            let body = if i18n::current_locale() == "en" {
+                p.confirm.unwrap_or_else(|| "Turn off printing?".to_string())
+            } else {
+                let jobs_n: usize = st
+                    .page
+                    .as_ref()
+                    .map(|pg| pg.printing.printers.iter().map(|q| q.jobs.len()).sum())
+                    .unwrap_or(0);
+                if jobs_n > 0 {
+                    format!(
+                        "{} ({}: {jobs_n})",
+                        i18n::tr("Turn off printing?"),
+                        i18n::tr("Documents")
+                    )
+                } else {
+                    i18n::tr("Turn off printing?").to_string()
+                }
+            };
             let mut rep = || { let _ = surf.present(conn, win_id, gc, depth); };
             if common_dialogs::show_confirm_dialog(
                 conn, screen_num, win_id, text, st.scale, st.light,
                 &ConfirmOpts {
-                    title: "Turn off printing",
-                    heading: "Turn off printing?",
+                    title: i18n::tr("Turn off printing"),
+                    heading: i18n::tr("Turn off printing?"),
                     body: &body,
-                    confirm_label: "Yes",
-                    cancel_label: "No",
+                    confirm_label: i18n::tr("Yes"),
+                    cancel_label: i18n::tr("No"),
                     danger: false,
                 },
                 &mut rep,
@@ -2328,7 +2323,7 @@ fn execute_command(
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == "eject")) {
                 let p = actions::plan("eject", Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
                 spawn_action(st, "Eject", PerformAction::Eject(t));
@@ -2338,7 +2333,7 @@ fn execute_command(
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == "set_default")) {
                 let p = actions::plan("set-default", Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
                 spawn_action(st, "Set as default printer", PerformAction::SetDefault(t));
@@ -2348,17 +2343,56 @@ fn execute_command(
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == "add_found")) {
                 let p = actions::plan("add-found", Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
-                spawn_action(st, "Add", PerformAction::AddFound(t));
+                if !p.possible {
+                    if !p.why.is_empty() {
+                        st.status_msg = dialogs_ui::localize_status(&p.why);
+                    }
+                    return;
+                }
+                let heading = if i18n::current_locale() == "en" {
+                    format!("Add {}?", t.name)
+                } else {
+                    format!("{}: {}?", i18n::tr("Add"), t.name)
+                };
+                let body = if let Some(ref f) = t.tile_ref.found {
+                    if i18n::current_locale() == "en" {
+                        p.confirm.unwrap_or_else(|| {
+                            format!(
+                                "Add discovered printer {} ({})?",
+                                f.name, f.uri
+                            )
+                        })
+                    } else {
+                        format!("{} ({})", f.name, f.uri)
+                    }
+                } else {
+                    heading.clone()
+                };
+                let mut rep = || { let _ = surf.present(conn, win_id, gc, depth); };
+                if common_dialogs::show_confirm_dialog(
+                    conn, screen_num, win_id, text, st.scale, st.light,
+                    &ConfirmOpts {
+                        title: i18n::tr("Add a printer"),
+                        heading: &heading,
+                        body: &body,
+                        confirm_label: i18n::tr("Yes"),
+                        cancel_label: i18n::tr("No"),
+                        danger: false,
+                    },
+                    &mut rep,
+                ) {
+                    spawn_action(st, "Add", PerformAction::AddFound(t));
+                }
             }
         }
         "test_page" => {
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == "test_page")) {
                 let p = actions::plan("test-page", Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
                 spawn_action(st, "Print a test page", PerformAction::TestPage(t));
@@ -2368,7 +2402,7 @@ fn execute_command(
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == effective_cmd)) {
                 let p = actions::plan(effective_cmd, Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
                 let pa = if effective_cmd == "connect" {
@@ -2383,21 +2417,40 @@ fn execute_command(
             if let Some(t) = cur.filter(|t| t.actions.iter().any(|a| a == "remove")) {
                 let p = actions::plan("remove", Some(&t), "", st.page.as_ref());
                 if let Some(g) = p.gate {
-                    st.status_msg = g;
+                    st.status_msg = dialogs_ui::localize_status(&g);
                     return;
                 }
-                let body = p
-                    .confirm
-                    .unwrap_or_else(|| format!("Are you sure you want to remove {}?", t.name));
+                let heading = if i18n::current_locale() == "en" {
+                    format!("Remove {}?", t.name)
+                } else {
+                    format!("{}: {}?", i18n::tr("Remove device"), t.name)
+                };
+                let body = if i18n::current_locale() == "en" {
+                    p.confirm
+                        .unwrap_or_else(|| format!("Are you sure you want to remove {}?", t.name))
+                } else if let Some(ref q) = t.tile_ref.queue {
+                    if !q.jobs.is_empty() {
+                        format!(
+                            "{} ({}: {})",
+                            heading,
+                            i18n::tr("Documents"),
+                            q.jobs.len()
+                        )
+                    } else {
+                        heading.clone()
+                    }
+                } else {
+                    heading.clone()
+                };
                 let mut rep = || { let _ = surf.present(conn, win_id, gc, depth); };
                 if common_dialogs::show_confirm_dialog(
                     conn, screen_num, win_id, text, st.scale, st.light,
                     &ConfirmOpts {
-                        title: "Remove Device",
-                        heading: &format!("Remove {}?", t.name),
+                        title: i18n::tr("Remove Device"),
+                        heading: &heading,
                         body: &body,
-                        confirm_label: "Yes",
-                        cancel_label: "No",
+                        confirm_label: i18n::tr("Yes"),
+                        cancel_label: i18n::tr("No"),
                         danger: true,
                     },
                     &mut rep,
@@ -2415,14 +2468,20 @@ fn execute_command(
                 };
                 let p = actions::plan(act, Some(&t), "", st.page.as_ref());
                 if !p.possible {
-                    st.status_msg = p.why;
+                    st.status_msg = dialogs_ui::localize_status(&p.why);
                     return;
                 }
                 if let Some(ref m) = t.tile_ref.media {
                     if let Some(argv) = actions::media_command(act, &m.uri) {
                         match launch_detached(&argv) {
-                            Ok(()) => st.status_msg = format!("Opening {}...", t.name),
-                            Err(e) => st.status_msg = format!("{} could not be started: {e}", argv.first().map_or("The viewer", String::as_str)),
+                            Ok(()) => {
+                                st.status_msg = if i18n::current_locale() == "en" {
+                                    format!("Opening {}...", t.name)
+                                } else {
+                                    format!("{}: {}...", i18n::tr("Open"), t.name)
+                                };
+                            }
+                            Err(e) => st.status_msg = format!("{} ({}): {e}", i18n::tr("Failure"), argv.first().map_or(i18n::tr("Open"), String::as_str)),
                         }
                     }
                 }
@@ -2516,10 +2575,12 @@ mod manual_qa_regressions {
 
     #[test]
     fn hover_repaints_only_when_the_hovered_element_changes() {
-        let mut h = HitMap::default();
-        h.body_rect = Rect::new(0, 100, 800, 400);
-        h.tiles = vec![("a".into(), Rect::new(10, 110, 100, 80)), ("b".into(), Rect::new(120, 110, 100, 80))];
-        h.refresh_btn = Rect::new(700, 10, 40, 40);
+        let h = HitMap {
+            body_rect: Rect::new(0, 100, 800, 400),
+            tiles: vec![("a".into(), Rect::new(10, 110, 100, 80)), ("b".into(), Rect::new(120, 110, 100, 80))],
+            refresh_btn: Rect::new(700, 10, 40, 40),
+            ..Default::default()
+        };
         // Moving inside one tile: same signature, no repaint.
         assert_eq!(h.hover_sig(20, 120), h.hover_sig(90, 180));
         // Tile to tile, tile to empty body, body to toolbar button: repaint.

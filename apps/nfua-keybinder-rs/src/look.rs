@@ -2,7 +2,9 @@
 //! Exact 1:1 colour table with `nfua_keybinder/look.py`.
 
 use crate::gate;
-use nfua_common_rs::{paths, theme};
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui::{self, ModernPaletteId, ModernTokens};
+use nfua_common_rs::{config, paths, theme::{self, ThemeMode}};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -13,13 +15,13 @@ pub const SETTINGS: [&str; 3] = ["follow", "dark", "light"];
 pub fn setting_text(v: &str) -> &'static str {
     match v {
         "follow" => "Follow the apps setting",
-        "light" => "Light",
-        "dark" => "Dark",
+        "light" => i18n::t(MsgKey::Light),
+        "dark" => i18n::t(MsgKey::Dark),
         _ => "Follow the apps setting",
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub is_light: bool,
     pub bg: (u8, u8, u8),
@@ -157,6 +159,247 @@ pub fn palette_for(mode: &str) -> Palette {
     }
 }
 
+fn color_is_light(rgb: (u8, u8, u8)) -> bool {
+    (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
+}
+
+fn ensure_dual(fg: (u8, u8, u8), bg1: (u8, u8, u8), bg2: (u8, u8, u8), min_ratio: f64) -> (u8, u8, u8) {
+    let mut c = theme::ensure_visible_on_bg(fg, bg1, min_ratio);
+    if theme::contrast_ratio_rgb(c, bg2) >= min_ratio {
+        return c;
+    }
+    let darker_target = !color_is_light(bg1) && !color_is_light(bg2);
+    let end = if darker_target { (255u8, 255u8, 255u8) } else { (0u8, 0u8, 0u8) };
+    for step in 1..=20 {
+        let t = (step as f32) / 20.0;
+        let cand = modern_ui::mix_rgb(c, end, t);
+        if theme::contrast_ratio_rgb(cand, bg1) >= min_ratio
+            && theme::contrast_ratio_rgb(cand, bg2) >= min_ratio
+        {
+            return cand;
+        }
+        c = cand;
+    }
+    c
+}
+
+/// Resolve [`ModernTokens`] from a `theme.json` object, supporting both light and dark
+/// Cozy Warm (`Warm Cream`, `Latte Linen`, `Amber Dusk`) and Pastel Soft `modern_colors`.
+pub fn tokens_from_theme_map(
+    map: &serde_json::Map<String, Value>,
+    is_light: bool,
+    accent_hex: &str,
+) -> ModernTokens {
+    let palette_id = map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    let mut tok = ModernTokens::for_palette(palette_id, is_light, accent_hex);
+    if let Some(overrides) = map.get("modern_colors").and_then(Value::as_object) {
+        tok.apply_overrides(overrides);
+    }
+    tok
+}
+
+/// Convert [`ModernTokens`] into a Key Binder [`Palette`] preserving tactile keycap depth
+/// and strict WCAG contrast ratios across Cozy Warm, Dark, and Light presets.
+pub fn palette_from_modern_tokens(tok: &ModernTokens) -> Palette {
+    let base = if tok.is_light { LIGHT } else { DARK };
+    let bg = tok.canvas;
+    let board = tok.card;
+    let board_line = tok.border;
+    let (key_top, key_bottom, key_edge, key_edge_hi, alt_row, sel_row, tooltip_bg) = if tok.is_light {
+        (
+            modern_ui::mix_rgb(tok.card, (255, 255, 255), 0.72),
+            modern_ui::mix_rgb(tok.canvas, tok.border, 0.45),
+            modern_ui::mix_rgb(tok.border_strong, tok.text, 0.08),
+            modern_ui::mix_rgb(tok.border_strong, tok.text, 0.16),
+            modern_ui::mix_rgb(tok.card, tok.canvas, 0.60),
+            modern_ui::mix_rgb(tok.card, tok.accent, 0.18),
+            tok.card,
+        )
+    } else {
+        (
+            modern_ui::mix_rgb(tok.card2, tok.text, 0.06),
+            modern_ui::mix_rgb(tok.canvas, tok.card, 0.65),
+            tok.border,
+            tok.border_strong,
+            modern_ui::mix_rgb(tok.card, tok.canvas, 0.45),
+            modern_ui::mix_rgb(tok.card, tok.accent, 0.28),
+            tok.card2,
+        )
+    };
+    let text = ensure_dual(tok.text, board, key_bottom, 4.5);
+    let text_dim = ensure_dual(tok.muted, board, key_bottom, 4.5);
+    let text_count = if tok.is_light {
+        ensure_dual((0x0b, 0x0f, 0x17), board, key_bottom, 7.0)
+    } else {
+        (0xff, 0xff, 0xff)
+    };
+    let hover = modern_ui::mix_rgb(key_edge_hi, text, 0.25);
+    let select = ensure_dual(tok.accent, board, bg, 3.5);
+    let mod_on_bg = tok.accent;
+    let mod_on_alpha = if tok.is_light { 38 } else { 64 };
+    let btn_blend = modern_ui::mix_rgb(bg, mod_on_bg, f32::from(mod_on_alpha) / 255.0);
+    let on_checked = ensure_dual(tok.text, btn_blend, bg, 4.5);
+    let layer_mod = ensure_dual(base.layer_mod, board, key_bottom, 4.5);
+    let search = ensure_dual(
+        modern_ui::mix_rgb(base.search, tok.warning, 0.45),
+        board,
+        key_bottom,
+        4.5,
+    );
+    let conflict = ensure_dual(
+        modern_ui::mix_rgb(base.conflict, tok.danger, 0.45),
+        board,
+        key_bottom,
+        4.5,
+    );
+    let missing = conflict;
+    let remap_text = ensure_dual(base.remap_text, board, key_bottom, 4.5);
+    let program = ensure_dual(
+        modern_ui::mix_rgb(base.program, tok.accent, 0.35),
+        board,
+        key_bottom,
+        4.5,
+    );
+    let shell = ensure_dual(base.shell, board, key_bottom, 4.5);
+    let window = ensure_dual(
+        modern_ui::mix_rgb(base.window, tok.warning, 0.35),
+        board,
+        key_bottom,
+        4.5,
+    );
+    let remap = ensure_dual(base.remap, board, key_bottom, 4.5);
+    let disabled = text_dim;
+
+    Palette {
+        is_light: tok.is_light,
+        bg,
+        board,
+        board_line,
+        key_top,
+        key_bottom,
+        key_edge,
+        key_edge_hi,
+        text,
+        text_dim,
+        text_count,
+        hover,
+        select,
+        search,
+        layer_mod,
+        conflict,
+        missing,
+        remap_text,
+        program,
+        shell,
+        window,
+        remap,
+        disabled,
+        alt_row,
+        sel_row,
+        tooltip_bg,
+        mod_on_bg,
+        mod_on_alpha,
+        on_checked,
+        shade_alpha: base.shade_alpha,
+        corner_alpha: base.corner_alpha,
+        board_alpha: base.board_alpha,
+        veil_alpha: base.veil_alpha,
+    }
+}
+
+fn should_harmonize_modern(map: &serde_json::Map<String, Value>, target_is_light: bool) -> bool {
+    if let Some(ov) = map.get("modern_colors").and_then(Value::as_object) {
+        if !ov.is_empty() {
+            let ov_light = ov
+                .get("canvas")
+                .or_else(|| ov.get("card"))
+                .and_then(Value::as_str)
+                .and_then(theme::hex_to_rgb)
+                .map(color_is_light);
+            if ov_light == Some(target_is_light) {
+                return true;
+            }
+        }
+    }
+    if map
+        .get("ui_style")
+        .and_then(Value::as_str)
+        .and_then(theme::UiStyle::from_str_opt)
+        .is_some_and(|s| s.is_modern())
+    {
+        return true;
+    }
+    if map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .is_some_and(|p| p != ModernPaletteId::TitaniumNeon)
+    {
+        return true;
+    }
+    if map
+        .get("accent")
+        .and_then(Value::as_str)
+        .and_then(theme::parse_hex)
+        .is_some_and(|a| !a.eq_ignore_ascii_case(theme::DEFAULT_ACCENT))
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolve the active [`Palette`] purely from a parsed `theme.json` map, optional env override,
+/// saved user setting (`choice`), and optional `--theme` flag (`forced`).
+pub fn effective_palette_from(
+    map: &serde_json::Map<String, Value>,
+    env_shell_theme: Option<&str>,
+    choice: Option<&str>,
+    forced: Option<&str>,
+) -> Palette {
+    if let Some(f) = forced {
+        if f.eq_ignore_ascii_case("light") {
+            return LIGHT;
+        }
+        if f.eq_ignore_ascii_case("dark") {
+            return DARK;
+        }
+    }
+    let ch = choice.unwrap_or("follow");
+    if ch == "dark" || ch == "light" {
+        return palette_for(ch);
+    }
+    let env_mode = env_shell_theme.and_then(theme::ThemeMode::from_str_opt);
+    let file_mode = map
+        .get("apps")
+        .and_then(Value::as_str)
+        .and_then(theme::ThemeMode::from_str_opt);
+    let mode = env_mode.or(file_mode).unwrap_or(ThemeMode::Dark);
+    let is_light = mode == ThemeMode::Light;
+    if !should_harmonize_modern(map, is_light) {
+        return if is_light { LIGHT } else { DARK };
+    }
+    let accent = map
+        .get("accent")
+        .and_then(Value::as_str)
+        .and_then(theme::parse_hex)
+        .unwrap_or_else(|| theme::DEFAULT_ACCENT.to_string());
+    let tokens = tokens_from_theme_map(map, is_light, &accent);
+    palette_from_modern_tokens(&tokens)
+}
+
+/// Resolve the active [`Palette`], harmonizing with NFUA 5.0 Cozy Warm / Modern `theme.json`
+/// whenever Key Binder is set to Follow Shell / Apps (`"follow"`).
+pub fn effective_palette(choice: Option<&str>, forced: Option<&str>) -> Palette {
+    let ch = choice.map(String::from).unwrap_or_else(setting);
+    let env_mode = env::var("NFUA_SHELL_THEME").ok();
+    let map = config::read(&theme::theme_file());
+    effective_palette_from(&map, env_mode.as_deref(), Some(&ch), forced)
+}
+
 pub fn config_dir() -> PathBuf {
     paths::config_dir("keybinder").unwrap_or_else(|_| paths::xdg_base(paths::XdgKind::Config).join("nfua/keybinder"))
 }
@@ -190,10 +433,8 @@ pub fn save_setting(value: &str) -> Result<String, String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dst = settings_file();
-    let tmp = dst.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&json!({"theme": value})).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    crate::store::durable_write(&dst, &body).map_err(|e| e.to_string())?;
     Ok(value.to_string())
 }
 
@@ -221,11 +462,16 @@ pub fn wanted(choice: Option<&str>) -> &'static str {
 pub fn status_fields() -> Value {
     let ch = setting();
     let mode = wanted(Some(&ch));
+    let pal = effective_palette(Some(&ch), None);
+    let bg_hex = format!("#{:02x}{:02x}{:02x}", pal.bg.0, pal.bg.1, pal.bg.2);
+    let sel_hex = format!("#{:02x}{:02x}{:02x}", pal.select.0, pal.select.1, pal.select.2);
     json!({
         "theme": mode,
         "theme_setting": ch,
         "theme_which": "apps",
         "theme_has_light": true,
+        "theme_bg": bg_hex,
+        "theme_accent": sel_hex,
     })
 }
 

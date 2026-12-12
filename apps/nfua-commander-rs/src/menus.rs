@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use nfua_common_rs::context_menu::{MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 
 use crate::fs_model::{is_plain_archive, list_volumes, PanelState};
 use crate::settings::{CommanderSettings, APP_NAME};
@@ -28,84 +29,84 @@ pub fn build_menubar_menu(
 
 fn build_files_menu() -> Vec<MenuItem> {
     vec![
-        MenuItem::action("view", "View").with_shortcut("F3").with_icon("document-preview"),
-        MenuItem::action("edit", "Edit").with_shortcut("F4").with_icon("document-edit"),
-        MenuItem::action("new_file", "Edit new file…").with_shortcut("Shift+F4").with_icon("document-new"),
+        MenuItem::action("view", i18n::tr("View")).with_shortcut("F3").with_icon("document-preview"),
+        MenuItem::action("edit", i18n::tr("Edit")).with_shortcut("F4").with_icon("document-edit"),
+        MenuItem::action("new_file", i18n::tr("Edit new file…")).with_shortcut("Shift+F4").with_icon("document-new"),
         MenuItem::Separator,
-        MenuItem::action("copy", "Copy…").with_shortcut("F5").with_icon("edit-copy"),
-        MenuItem::action("copy_same", "Copy in same directory…").with_shortcut("Shift+F5"),
-        MenuItem::action("move", "Rename / Move…").with_shortcut("F6").with_icon("edit-cut"),
-        MenuItem::action("rename", "Rename in place…").with_shortcut("Shift+F6").with_icon("edit-rename"),
-        MenuItem::action("multi_rename", "Multi-rename tool…").with_shortcut("Ctrl+M").with_icon("edit-rename"),
-        MenuItem::action("mkdir", "New folder…").with_shortcut("F7").with_icon("folder-new"),
-        MenuItem::action("symlink", "Create link…").with_shortcut("Ctrl+Shift+F5").with_icon("insert-link"),
-        MenuItem::action("chmod", "Change permissions (chmod)…").with_icon("document-properties"),
-        MenuItem::action("delete_trash", "Delete (to trash)").with_shortcut("F8").with_icon("user-trash"),
-        MenuItem::action("delete_perm", "Delete permanently")
+        MenuItem::action("copy", i18n::tr("Copy…")).with_shortcut("F5").with_icon("edit-copy"),
+        MenuItem::action("copy_same", i18n::tr("Copy in same directory…")).with_shortcut("Shift+F5"),
+        MenuItem::action("move", i18n::tr("Rename / Move…")).with_shortcut("F6").with_icon("edit-cut"),
+        MenuItem::action("rename", i18n::tr("Rename in place…")).with_shortcut("Shift+F6").with_icon("edit-rename"),
+        MenuItem::action("multi_rename", i18n::tr("Multi-rename tool…")).with_shortcut("Ctrl+M").with_icon("edit-rename"),
+        MenuItem::action("mkdir", i18n::tr("New folder…")).with_shortcut("F7").with_icon("folder-new"),
+        MenuItem::action("symlink", i18n::tr("Create link…")).with_shortcut("Ctrl+Shift+F5").with_icon("insert-link"),
+        MenuItem::action("chmod", i18n::tr("Change permissions (chmod)…")).with_icon("document-properties"),
+        MenuItem::action("delete_trash", i18n::tr("Delete (to trash)")).with_shortcut("F8").with_icon("user-trash"),
+        MenuItem::action("delete_perm", i18n::tr("Delete permanently"))
             .with_shortcut("Shift+F8")
             .with_icon("edit-delete")
             .with_danger(),
         MenuItem::Separator,
-        MenuItem::action("pack", "Pack…").with_shortcut("Alt+F5").with_icon("archive-insert"),
-        MenuItem::action("unpack", "Unpack…").with_shortcut("Alt+F9").with_icon("archive-extract"),
-        MenuItem::action("compare_content", "Compare by content…")
+        MenuItem::action("pack", i18n::tr("Pack…")).with_shortcut("Alt+F5").with_icon("archive-insert"),
+        MenuItem::action("unpack", i18n::tr("Unpack…")).with_shortcut("Alt+F9").with_icon("archive-extract"),
+        MenuItem::action("compare_content", i18n::tr("Compare by content…"))
             .with_shortcut("Ctrl+Shift+F2")
             .with_icon("document-compare"),
         MenuItem::Separator,
-        MenuItem::action("calc_space", "Calculate occupied space")
+        MenuItem::action("calc_space", i18n::tr("Calculate occupied space"))
             .with_shortcut("Ctrl+L")
             .with_icon("view-statistics"),
-        MenuItem::action("copy_names", "Copy names to clipboard").with_icon("edit-copy"),
-        MenuItem::action("copy_paths", "Copy full paths to clipboard")
+        MenuItem::action("copy_names", i18n::tr("Copy names to clipboard")).with_icon("edit-copy"),
+        MenuItem::action("copy_paths", i18n::tr("Copy full paths to clipboard"))
             .with_shortcut("Ctrl+Shift+C")
             .with_icon("edit-copy"),
         MenuItem::Separator,
-        MenuItem::action("quit", "Quit").with_shortcut("Ctrl+Q").with_icon("application-exit"),
+        MenuItem::action("quit", i18n::tr("Quit")).with_shortcut("Ctrl+Q").with_icon("application-exit"),
     ]
 }
 
 fn build_mark_menu() -> Vec<MenuItem> {
     vec![
-        MenuItem::action("mark_group", "Select group…").with_shortcut("Num +").with_icon("edit-select"),
-        MenuItem::action("unmark_group", "Unselect group…").with_shortcut("Num -"),
-        MenuItem::action("mark_all", "Select all").with_shortcut("Ctrl+A").with_icon("edit-select-all"),
-        MenuItem::action("unmark_all", "Unselect all").with_shortcut("Ctrl+Shift+A").with_icon("edit-select-none"),
-        MenuItem::action("invert_marks", "Invert selection").with_shortcut("Num *").with_icon("edit-select-invert"),
-        MenuItem::action("mark_same_ext", "Select all with same extension").with_shortcut("Alt+Num +"),
-        MenuItem::action("restore_marks", "Restore selection").with_shortcut("Num /"),
+        MenuItem::action("mark_group", i18n::tr("Select group…")).with_shortcut("Num +").with_icon("edit-select"),
+        MenuItem::action("unmark_group", i18n::tr("Unselect group…")).with_shortcut("Num -"),
+        MenuItem::action("mark_all", i18n::tr("Select all")).with_shortcut("Ctrl+A").with_icon("edit-select-all"),
+        MenuItem::action("unmark_all", i18n::tr("Unselect all")).with_shortcut("Ctrl+Shift+A").with_icon("edit-select-none"),
+        MenuItem::action("invert_marks", i18n::tr("Invert selection")).with_shortcut("Num *").with_icon("edit-select-invert"),
+        MenuItem::action("mark_same_ext", i18n::tr("Select all with same extension")).with_shortcut("Alt+Num +"),
+        MenuItem::action("restore_marks", i18n::tr("Restore selection")).with_shortcut("Num /"),
         MenuItem::Separator,
-        MenuItem::action("compare_dirs", "Compare directories").with_shortcut("Shift+F2"),
+        MenuItem::action("compare_dirs", i18n::tr("Compare directories")).with_shortcut("Shift+F2"),
     ]
 }
 
 fn build_commands_menu() -> Vec<MenuItem> {
     vec![
-        MenuItem::action("find", "Search…").with_shortcut("Alt+F7").with_icon("edit-find"),
-        MenuItem::action("hotlist", "Directory hotlist").with_shortcut("Ctrl+D").with_icon("bookmarks"),
-        MenuItem::action("history", "Directory history").with_shortcut("Alt+Down").with_icon("view-history"),
+        MenuItem::action("find", i18n::tr("Search…")).with_shortcut("Alt+F7").with_icon("edit-find"),
+        MenuItem::action("hotlist", i18n::tr("Directory hotlist")).with_shortcut("Ctrl+D").with_icon("bookmarks"),
+        MenuItem::action("history", i18n::tr("Directory history")).with_shortcut("Alt+Down").with_icon("view-history"),
         MenuItem::Separator,
-        MenuItem::action("back", "Back").with_shortcut("Alt+Left").with_icon("go-previous"),
-        MenuItem::action("forward", "Forward").with_shortcut("Alt+Right").with_icon("go-next"),
-        MenuItem::action("go_up", "Parent directory").with_shortcut("Backspace").with_icon("go-up"),
-        MenuItem::action("go_root", "Root directory").with_shortcut("Ctrl+\\").with_icon("go-top"),
-        MenuItem::action("go_home", "Home directory").with_shortcut("Ctrl+`").with_icon("go-home"),
-        MenuItem::action("open_left", "Open in left panel").with_shortcut("Ctrl+Left"),
-        MenuItem::action("open_right", "Open in right panel").with_shortcut("Ctrl+Right"),
-        MenuItem::action("swap", "Swap panels").with_shortcut("Ctrl+U").with_icon("document-swap"),
-        MenuItem::action("target_eq_src", "Target = Source").with_shortcut("Alt+Shift+Enter"),
+        MenuItem::action("back", i18n::tr("Back")).with_shortcut("Alt+Left").with_icon("go-previous"),
+        MenuItem::action("forward", i18n::tr("Forward")).with_shortcut("Alt+Right").with_icon("go-next"),
+        MenuItem::action("go_up", i18n::tr("Parent directory")).with_shortcut("Backspace").with_icon("go-up"),
+        MenuItem::action("go_root", i18n::tr("Root directory")).with_shortcut("Ctrl+\\").with_icon("go-top"),
+        MenuItem::action("go_home", i18n::tr("Home directory")).with_shortcut("Ctrl+`").with_icon("go-home"),
+        MenuItem::action("open_left", i18n::tr("Open in left panel")).with_shortcut("Ctrl+Left"),
+        MenuItem::action("open_right", i18n::tr("Open in right panel")).with_shortcut("Ctrl+Right"),
+        MenuItem::action("swap", i18n::tr("Swap panels")).with_shortcut("Ctrl+U").with_icon("document-swap"),
+        MenuItem::action("target_eq_src", i18n::tr("Target = Source")).with_shortcut("Alt+Shift+Enter"),
         MenuItem::Separator,
-        MenuItem::action("new_tab", "New folder tab").with_shortcut("Ctrl+T").with_icon("tab-new"),
-        MenuItem::action("open_new_tab", "Open folder in new tab").with_shortcut("Ctrl+Up").with_icon("tab-new"),
-        MenuItem::action("close_tab", "Close tab").with_shortcut("Ctrl+W").with_icon("tab-close"),
-        MenuItem::action("next_tab", "Next tab").with_shortcut("Ctrl+Tab"),
-        MenuItem::action("prev_tab", "Previous tab").with_shortcut("Ctrl+Shift+Tab"),
+        MenuItem::action("new_tab", i18n::tr("New folder tab")).with_shortcut("Ctrl+T").with_icon("tab-new"),
+        MenuItem::action("open_new_tab", i18n::tr("Open folder in new tab")).with_shortcut("Ctrl+Up").with_icon("tab-new"),
+        MenuItem::action("close_tab", i18n::tr("Close tab")).with_shortcut("Ctrl+W").with_icon("tab-close"),
+        MenuItem::action("next_tab", i18n::tr("Next tab")).with_shortcut("Ctrl+Tab"),
+        MenuItem::action("prev_tab", i18n::tr("Previous tab")).with_shortcut("Ctrl+Shift+Tab"),
         MenuItem::Separator,
-        MenuItem::action("terminal", "Open terminal here").with_shortcut("F9").with_icon("utilities-terminal"),
-        MenuItem::action("open_explorer", "Open in Explorer").with_icon("system-file-manager"),
-        MenuItem::action("cmd_copy_path", "Copy path to command line").with_shortcut("Ctrl+P"),
-        MenuItem::action("cmd_history", "Command line history").with_shortcut("Alt+F8"),
-        MenuItem::action("drive_left", "Left drive list").with_shortcut("Alt+F1"),
-        MenuItem::action("drive_right", "Right drive list").with_shortcut("Alt+F2"),
+        MenuItem::action("terminal", i18n::tr("Open terminal here")).with_shortcut("F9").with_icon("utilities-terminal"),
+        MenuItem::action("open_explorer", i18n::tr("Open in Explorer")).with_icon("system-file-manager"),
+        MenuItem::action("cmd_copy_path", i18n::tr("Copy path to command line")).with_shortcut("Ctrl+P"),
+        MenuItem::action("cmd_history", i18n::tr("Command line history")).with_shortcut("Alt+F8"),
+        MenuItem::action("drive_left", i18n::tr("Left drive list")).with_shortcut("Alt+F1"),
+        MenuItem::action("drive_right", i18n::tr("Right drive list")).with_shortcut("Alt+F2"),
     ]
 }
 
@@ -115,94 +116,94 @@ fn build_net_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
         items.push(
             MenuItem::action(
                 "net_shares",
-                format!("Network shares ({})", settings.network_shares.trim()),
+                format!("{} ({})", i18n::tr("Shares"), settings.network_shares.trim()),
             )
             .with_icon("network-workgroup"),
         );
     }
-    items.push(MenuItem::action("net_connect", "Connect to server…").with_icon("network-connect"));
-    items.push(MenuItem::action("net_gvfs", "Mounted network shares").with_icon("folder-remote"));
+    items.push(MenuItem::action("net_connect", i18n::tr("Connect to server…")).with_icon("network-connect"));
+    items.push(MenuItem::action("net_gvfs", i18n::tr("Mounted network shares")).with_icon("folder-remote"));
     items
 }
 
 fn build_show_menu(settings: &CommanderSettings, active: &PanelState) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("toggle_hidden", "Hidden files")
+        MenuItem::action("toggle_hidden", i18n::tr("Hidden files"))
             .with_shortcut("Ctrl+H")
             .with_mark(if settings.show_hidden { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("filter", "Filter (show only matching files)…")
+        MenuItem::action("filter", i18n::tr("Filter (show only matching files)…"))
             .with_shortcut("Ctrl+S")
             .with_icon("view-filter"),
-        MenuItem::action("show_all", "Show all files").with_shortcut("Ctrl+F10"),
+        MenuItem::action("show_all", i18n::tr("Show all files")).with_shortcut("Ctrl+F10"),
         MenuItem::Separator,
-        MenuItem::action("sort_name", "Sort by Name")
+        MenuItem::action("sort_name", i18n::tr("Sort by Name"))
             .with_shortcut("Ctrl+F3")
             .with_mark(if active.sort_col == 0 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("sort_ext", "Sort by Extension")
+        MenuItem::action("sort_ext", i18n::tr("Sort by Extension"))
             .with_shortcut("Ctrl+F4")
             .with_mark(if active.sort_col == 1 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("sort_size", "Sort by Size")
+        MenuItem::action("sort_size", i18n::tr("Sort by Size"))
             .with_shortcut("Ctrl+F6")
             .with_mark(if active.sort_col == 2 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("sort_date", "Sort by Date/time")
+        MenuItem::action("sort_date", i18n::tr("Sort by Date/time"))
             .with_shortcut("Ctrl+F5")
             .with_mark(if active.sort_col == 3 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("reverse_sort", "Reverse order").with_shortcut("Ctrl+F7"),
-        MenuItem::action("toggle_natural", "Natural sorting (file2 before file10)")
+        MenuItem::action("reverse_sort", i18n::tr("Reverse order")).with_shortcut("Ctrl+F7"),
+        MenuItem::action("toggle_natural", i18n::tr("Natural sorting (file2 before file10)"))
             .with_mark(if settings.natural_sort { MenuMark::Check } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("reload", "Reread source").with_shortcut("Ctrl+R").with_icon("view-refresh"),
+        MenuItem::action("reload", i18n::tr("Reread source")).with_shortcut("Ctrl+R").with_icon("view-refresh"),
         MenuItem::Separator,
-        MenuItem::action("choose_font", "Font…").with_icon("preferences-desktop-font"),
+        MenuItem::action("choose_font", i18n::tr("Font…")).with_icon("preferences-desktop-font"),
     ]
 }
 
 fn build_config_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
     let theme_sub = vec![
-        MenuItem::action("theme_follow", "Follow the shell")
+        MenuItem::action("theme_follow", i18n::tr("Follow the shell"))
             .with_mark(if settings.theme_mode == "follow" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("theme_dark", "Dark")
+        MenuItem::action("theme_dark", i18n::tr("Dark"))
             .with_mark(if settings.theme_mode == "dark" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("theme_light", "Light")
+        MenuItem::action("theme_light", i18n::tr("Light"))
             .with_mark(if settings.theme_mode == "light" { MenuMark::Radio } else { MenuMark::None }),
     ];
     let folder_sub = vec![
-        MenuItem::action("ficons_classic", "Classic")
+        MenuItem::action("ficons_classic", i18n::tr("Classic"))
             .with_mark(if settings.folder_icons == "classic" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("ficons_esports", "Esports")
+        MenuItem::action("ficons_esports", i18n::tr("Esports"))
             .with_mark(if settings.folder_icons == "esports" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("ficons_quick-access", "Quick Access")
+        MenuItem::action("ficons_quick-access", i18n::tr("Fast Access"))
             .with_mark(if settings.folder_icons == "quick-access" { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("ficons_explorer", "Same as Explorer")
+        MenuItem::action("ficons_explorer", i18n::tr("Same as Explorer"))
             .with_mark(if settings.folder_icons == "explorer" { MenuMark::Radio } else { MenuMark::None }),
     ];
     let options_sub = vec![
-        MenuItem::action("choose_font", "Font…").with_icon("preferences-desktop-font"),
-        MenuItem::action("choose_editor", "Editor command…").with_icon("document-edit"),
+        MenuItem::action("choose_font", i18n::tr("Font…")).with_icon("preferences-desktop-font"),
+        MenuItem::action("choose_editor", i18n::tr("Editor command…")).with_icon("document-edit"),
         MenuItem::Separator,
-        MenuItem::submenu("Dark / light mode", theme_sub.clone()),
-        MenuItem::submenu("Folder icons", folder_sub.clone()),
+        MenuItem::submenu(i18n::tr("Dark / light mode"), theme_sub.clone()),
+        MenuItem::submenu(i18n::tr("Folder icons"), folder_sub.clone()),
     ];
     vec![
-        MenuItem::submenu("Options", options_sub),
-        MenuItem::action("choose_font", "Font…").with_icon("preferences-desktop-font"),
+        MenuItem::submenu(i18n::tr("Options"), options_sub),
+        MenuItem::action("choose_font", i18n::tr("Font…")).with_icon("preferences-desktop-font"),
         MenuItem::Separator,
-        MenuItem::submenu("Dark / light mode", theme_sub),
-        MenuItem::action("toggle_dir_ext", "Show <DIR> in Ext column")
+        MenuItem::submenu(i18n::tr("Dark / light mode"), theme_sub),
+        MenuItem::action("toggle_dir_ext", i18n::tr("Show <DIR> in Ext column"))
             .with_mark(if settings.dir_in_ext { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("reset_columns", "Restore default column widths").with_icon("edit-reset"),
-        MenuItem::action("toggle_yellow", "Yellow folders")
+        MenuItem::action("reset_columns", i18n::tr("Restore default column widths")).with_icon("edit-reset"),
+        MenuItem::action("toggle_yellow", i18n::tr("Yellow folders"))
             .with_mark(if settings.yellow_folders { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_panel_bold", "Bold panel font")
+        MenuItem::action("toggle_panel_bold", i18n::tr("Bold panel font"))
             .with_mark(if settings.panel_bold { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::submenu("Folder icons", folder_sub),
-        MenuItem::action("toggle_archives", "Enter opens archives like folders")
+        MenuItem::submenu(i18n::tr("Folder icons"), folder_sub),
+        MenuItem::action("toggle_archives", i18n::tr("Enter opens archives like folders"))
             .with_mark(if settings.browse_archives { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_single", "Only one window")
+        MenuItem::action("toggle_single", i18n::tr("Only one window"))
             .with_mark(if settings.single_instance { MenuMark::Check } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("choose_editor", "Editor command…").with_icon("document-edit"),
-        MenuItem::action("save_settings", "Save position & settings").with_icon("document-save"),
+        MenuItem::action("choose_editor", i18n::tr("Editor command…")).with_icon("document-edit"),
+        MenuItem::action("save_settings", i18n::tr("Save position & settings")).with_icon("document-save"),
     ]
 }
 
@@ -214,7 +215,16 @@ fn build_start_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
             items.push(MenuItem::Separator);
         } else if let Some((title, cmd)) = trimmed.split_once('=') {
             if !cmd.trim().is_empty() {
-                items.push(MenuItem::action(format!("start:{idx}"), title.trim()));
+                let tr_full = i18n::tr_dyn(trimmed);
+                let disp = if tr_full.as_ref() != trimmed {
+                    tr_full
+                        .split_once('=')
+                        .map(|(t, _)| t.trim().to_string())
+                        .unwrap_or_else(|| tr_full.into_owned())
+                } else {
+                    i18n::tr_dyn(title.trim()).into_owned()
+                };
+                items.push(MenuItem::action(format!("start:{idx}"), disp));
             }
         }
     }
@@ -222,11 +232,12 @@ fn build_start_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
 }
 
 fn build_help_menu() -> Vec<MenuItem> {
+    let about_prefix = i18n::tr("About (F1)").trim_end_matches(" (F1)");
     vec![
-        MenuItem::action("shortcuts", "Keyboard shortcuts")
+        MenuItem::action("shortcuts", i18n::tr("Keyboard shortcuts"))
             .with_shortcut("F1")
             .with_icon("help-contents"),
-        MenuItem::action("about", format!("About {APP_NAME}")).with_icon("help-about"),
+        MenuItem::action("about", format!("{about_prefix} — {APP_NAME}")).with_icon("help-about"),
     ]
 }
 
@@ -238,72 +249,72 @@ pub fn build_item_context_menu(pane: &PanelState, on_item: bool) -> Vec<MenuItem
     };
     let mut items = Vec::new();
     if let Some(ent) = e {
-        items.push(MenuItem::action("open", "Open").with_icon("document-open"));
+        items.push(MenuItem::action("open", i18n::tr("Open")).with_icon("document-open"));
         if ent.is_dir {
             items.push(
-                MenuItem::action("open_new_tab", "Open in new tab")
+                MenuItem::action("open_new_tab", i18n::tr("Open in new tab"))
                     .with_shortcut("Ctrl+Up")
                     .with_icon("tab-new"),
             );
         } else {
             if !pane.in_archive() {
-                items.push(MenuItem::action("open_with", "Open with…").with_icon("document-open"));
+                items.push(MenuItem::action("open_with", i18n::tr("Open with…")).with_icon("document-open"));
             }
-            items.push(MenuItem::action("view", "View").with_shortcut("F3").with_icon("document-preview"));
+            items.push(MenuItem::action("view", i18n::tr("View")).with_shortcut("F3").with_icon("document-preview"));
             if !pane.in_archive() {
-                items.push(MenuItem::action("edit", "Edit").with_shortcut("F4").with_icon("document-edit"));
+                items.push(MenuItem::action("edit", i18n::tr("Edit")).with_shortcut("F4").with_icon("document-edit"));
             }
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("clip_cut", "Cut").with_shortcut("Ctrl+X").with_icon("edit-cut"));
-        items.push(MenuItem::action("clip_copy", "Copy").with_shortcut("Ctrl+C").with_icon("edit-copy"));
+        items.push(MenuItem::action("clip_cut", i18n::tr("Cut")).with_shortcut("Ctrl+X").with_icon("edit-cut"));
+        items.push(MenuItem::action("clip_copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_icon("edit-copy"));
     }
-    items.push(MenuItem::action("clip_paste", "Paste").with_shortcut("Ctrl+V").with_icon("edit-paste"));
+    items.push(MenuItem::action("clip_paste", i18n::tr("Paste")).with_shortcut("Ctrl+V").with_icon("edit-paste"));
     if let Some(ent) = e {
         items.push(MenuItem::Separator);
         if !pane.in_archive() {
-            items.push(MenuItem::action("rename", "Rename").with_shortcut("Shift+F6").with_icon("edit-rename"));
-            items.push(MenuItem::action("multi_rename", "Multi-rename tool…").with_shortcut("Ctrl+M").with_icon("edit-rename"));
-            items.push(MenuItem::action("chmod", "Permissions (chmod)…").with_icon("document-properties"));
+            items.push(MenuItem::action("rename", i18n::tr("Rename")).with_shortcut("Shift+F6").with_icon("edit-rename"));
+            items.push(MenuItem::action("multi_rename", i18n::tr("Multi-rename tool…")).with_shortcut("Ctrl+M").with_icon("edit-rename"));
+            items.push(MenuItem::action("chmod", i18n::tr("Permissions (chmod)…")).with_icon("document-properties"));
             if !ent.is_dir {
-                items.push(MenuItem::action("compare_content", "Compare by content…").with_shortcut("Ctrl+Shift+F2").with_icon("document-compare"));
+                items.push(MenuItem::action("compare_content", i18n::tr("Compare by content…")).with_shortcut("Ctrl+Shift+F2").with_icon("document-compare"));
             }
         }
         items.push(
-            MenuItem::action("delete_trash", "Move to trash")
+            MenuItem::action("delete_trash", i18n::tr("Move to trash"))
                 .with_shortcut("F8")
                 .with_icon("user-trash"),
         );
         items.push(
-            MenuItem::action("delete_perm", "Delete permanently")
+            MenuItem::action("delete_perm", i18n::tr("Delete permanently"))
                 .with_shortcut("Shift+F8")
                 .with_icon("edit-delete")
                 .with_danger(),
         );
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("pack", "Pack…").with_shortcut("Alt+F5").with_icon("archive-insert"));
+        items.push(MenuItem::action("pack", i18n::tr("Pack…")).with_shortcut("Alt+F5").with_icon("archive-insert"));
         if !ent.is_dir && is_plain_archive(&ent.name) {
-            items.push(MenuItem::action("unpack", "Unpack…").with_shortcut("Alt+F9").with_icon("archive-extract"));
+            items.push(MenuItem::action("unpack", i18n::tr("Unpack…")).with_shortcut("Alt+F9").with_icon("archive-extract"));
         }
-        items.push(MenuItem::action("copy_paths", "Copy full path").with_icon("edit-copy"));
-        items.push(MenuItem::action("copy_names", "Copy name"));
+        items.push(MenuItem::action("copy_paths", i18n::tr("Copy full path")).with_icon("edit-copy"));
+        items.push(MenuItem::action("copy_names", i18n::tr("Copy name")));
         if ent.is_dir && ent.dir_size < 0 {
             items.push(
-                MenuItem::action("calc_cur_size", "Calculate size")
+                MenuItem::action("calc_cur_size", i18n::tr("Calculate size"))
                     .with_shortcut("Space")
                     .with_icon("view-statistics"),
             );
         }
     }
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("mkdir", "New folder…").with_shortcut("F7").with_icon("folder-new"));
-    items.push(MenuItem::action("new_file", "New text file…").with_shortcut("Shift+F4").with_icon("document-new"));
+    items.push(MenuItem::action("mkdir", i18n::tr("New folder…")).with_shortcut("F7").with_icon("folder-new"));
+    items.push(MenuItem::action("new_file", i18n::tr("New text file…")).with_shortcut("Shift+F4").with_icon("document-new"));
     items.push(
-        MenuItem::action("terminal", "Open terminal here")
+        MenuItem::action("terminal", i18n::tr("Open terminal here"))
             .with_shortcut("F9")
             .with_icon("utilities-terminal"),
     );
-    items.push(MenuItem::action("reload", "Refresh").with_shortcut("Ctrl+R").with_icon("view-refresh"));
+    items.push(MenuItem::action("reload", i18n::tr("Refresh")).with_shortcut("Ctrl+R").with_icon("view-refresh"));
     items
 }
 
@@ -391,35 +402,50 @@ pub fn build_hotlist_menu(settings: &CommanderSettings, here: &Path) -> Vec<Menu
     }
     let here_s = here.display().to_string();
     if settings.hotlist.iter().any(|x| x == &here_s) {
-        items.push(MenuItem::action("hot_remove", format!("Remove {here_s}")).with_icon("list-remove"));
+        items.push(
+            MenuItem::action("hot_remove", format!("{} {here_s}", i18n::tr("Remove")))
+                .with_icon("list-remove"),
+        );
     } else {
-        items.push(MenuItem::action("hot_add", format!("Add {here_s}")).with_icon("list-add"));
+        items.push(
+            MenuItem::action("hot_add", format!("{} {here_s}", i18n::tr("Add")))
+                .with_icon("list-add"),
+        );
     }
     items
 }
 
 pub fn build_col_header_menu(settings: &CommanderSettings) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("reset_col_this", "Restore default column widths (this panel)")
-            .with_icon("edit-reset"),
-        MenuItem::action("reset_columns", "Restore default column widths (both panels)"),
+        MenuItem::action(
+            "reset_col_this",
+            i18n::tr("Restore default column widths (this panel)"),
+        )
+        .with_icon("edit-reset"),
+        MenuItem::action(
+            "reset_columns",
+            i18n::tr("Restore default column widths (both panels)"),
+        ),
         MenuItem::Separator,
-        MenuItem::action("toggle_dir_ext", "Show <DIR> in Ext column")
+        MenuItem::action("toggle_dir_ext", i18n::tr("Show <DIR> in Ext column"))
             .with_mark(if settings.dir_in_ext { MenuMark::Check } else { MenuMark::None }),
     ]
 }
 
 pub fn build_tab_menu(tab_idx: Option<usize>) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("tab_new", "New tab").with_shortcut("Ctrl+T").with_icon("tab-new"),
+        MenuItem::action("tab_new", i18n::tr("New tab")).with_shortcut("Ctrl+T").with_icon("tab-new"),
     ];
     if let Some(i) = tab_idx {
         items.push(
-            MenuItem::action(format!("tab_close:{i}"), "Close tab")
+            MenuItem::action(format!("tab_close:{i}"), i18n::tr("Close tab"))
                 .with_shortcut("Ctrl+W")
                 .with_icon("tab-close"),
         );
-        items.push(MenuItem::action(format!("tab_close_others:{i}"), "Close all other tabs"));
+        items.push(MenuItem::action(
+            format!("tab_close_others:{i}"),
+            i18n::tr("Close all other tabs"),
+        ));
     }
     items
 }

@@ -396,13 +396,12 @@ fn name_variants(name: &str, ctx: &ShellContext) -> Vec<String> {
     }
     let mut best: Option<&String> = None;
     for n in groups.keys() {
-        if name == n.as_str()
+        if (name == n.as_str()
             || name.starts_with(&format!("{}-", n))
-            || name.starts_with(&format!("{}.", n))
+            || name.starts_with(&format!("{}.", n)))
+            && best.map(|b| n.len() > b.len()).unwrap_or(true)
         {
-            if best.map(|b| n.len() > b.len()).unwrap_or(true) {
-                best = Some(n);
-            }
+            best = Some(n);
         }
     }
     let Some(b) = best else {
@@ -559,13 +558,12 @@ pub fn startup_profile(ctx: &ShellContext) -> Option<StartupProfile> {
         let Some(id) = io.get("id").and_then(JsonValue::as_str) else {
             continue;
         };
-        if io.get("profile") == Some(&JsonValue::Bool(false)) {
-            if cur != "custom"
+        if io.get("profile") == Some(&JsonValue::Bool(false))
+            && (cur != "custom"
                 || io.get("now") == Some(&JsonValue::Bool(false))
-                || !od_items.contains(id)
-            {
-                off.insert(id.to_string());
-            }
+                || !od_items.contains(id))
+        {
+            off.insert(id.to_string());
         }
     }
     Some(StartupProfile {
@@ -841,7 +839,7 @@ fn idle_check_run(
         let calm = idle_ms.map(|ms| ms >= elapsed_ms).unwrap_or(false);
         let changes = watch.stop().map(|(a, b)| a + b);
 
-        for (r, aft) in rows.iter_mut().zip(after.into_iter()) {
+        for (r, aft) in rows.iter_mut().zip(after) {
             let (Some(b), Some(a)) = (r.before, aft) else {
                 continue;
             };
@@ -1145,13 +1143,14 @@ pub fn doctor_checks(ctx: &ShellContext, installed: bool) -> Vec<DoctorCheck> {
                             cands.insert(r);
                         }
                     } else {
-                        for opt in [ctx.packaged_command(&got), which_in_path(&got, None)] {
-                            if let Some(w) = opt {
-                                if let Ok(r) = fs::canonicalize(&w) {
-                                    cands.insert(r);
-                                }
-                                cands.insert(w);
+                        for w in [ctx.packaged_command(&got), which_in_path(&got, None)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Ok(r) = fs::canonicalize(&w) {
+                                cands.insert(r);
                             }
+                            cands.insert(w);
                         }
                     }
                 }
@@ -1376,77 +1375,90 @@ pub fn doctor_checks(ctx: &ShellContext, installed: bool) -> Vec<DoctorCheck> {
     // 3. Autoruns Tuner catalog
     {
         let startup_dir = ctx.resolve_path("nfua-startup");
-        let probe = "import json, os, sys; sys.path.insert(0, sys.argv[1]); import catalog; print(json.dumps({'n': len(catalog.ITEMS), 'files': [os.path.basename(i.get('file','')) for i in catalog.ITEMS], 'units': [i.get('unit','') for i in catalog.ITEMS]}))";
-        let (rc, out, err) = run_cmd(
-            &[
-                "/usr/bin/python3".into(),
-                "-c".into(),
-                probe.into(),
-                startup_dir.to_string_lossy().into_owned(),
-            ],
-            10.0,
-            None,
-            None,
-        );
-        if rc == Some(0) {
-            if let Some(d) = read_json(&out) {
-                let n = d.get("n").and_then(JsonValue::as_u64).unwrap_or(0);
-                let files: BTreeSet<String> = d
-                    .get("files")
-                    .and_then(JsonValue::as_array)
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                let units_set: BTreeSet<String> = d
-                    .get("units")
-                    .and_then(JsonValue::as_array)
-                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                let mut bad = Vec::new();
-                for a in &active_apps {
-                    if a.kind != "resident" {
-                        continue;
-                    }
-                    for fname in &a.autostart {
-                        if !catalog_has(fname, &files, ctx) {
-                            bad.push(format!("{}: {} not in the catalog", a.id, fname));
+        let catalog_py = startup_dir.join("catalog.py");
+        if !catalog_py.is_file() {
+            add(
+                &mut checks,
+                "every resident app is in the Autoruns Tuner catalog",
+                Vec::new(),
+                "Pure-Rust mode (no legacy catalog.py)".into(),
+                false,
+                String::new(),
+                String::new(),
+            );
+        } else {
+            let probe = "import json, os, sys; sys.path.insert(0, sys.argv[1]); import catalog; print(json.dumps({'n': len(catalog.ITEMS), 'files': [os.path.basename(i.get('file','')) for i in catalog.ITEMS], 'units': [i.get('unit','') for i in catalog.ITEMS]}))";
+            let (rc, out, err) = run_cmd(
+                &[
+                    "/usr/bin/python3".into(),
+                    "-c".into(),
+                    probe.into(),
+                    startup_dir.to_string_lossy().into_owned(),
+                ],
+                10.0,
+                None,
+                None,
+            );
+            if rc == Some(0) {
+                if let Some(d) = read_json(&out) {
+                    let n = d.get("n").and_then(JsonValue::as_u64).unwrap_or(0);
+                    let files: BTreeSet<String> = d
+                        .get("files")
+                        .and_then(JsonValue::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let units_set: BTreeSet<String> = d
+                        .get("units")
+                        .and_then(JsonValue::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let mut bad = Vec::new();
+                    for a in &active_apps {
+                        if a.kind != "resident" {
+                            continue;
+                        }
+                        for fname in &a.autostart {
+                            if !catalog_has(fname, &files, ctx) {
+                                bad.push(format!("{}: {} not in the catalog", a.id, fname));
+                            }
+                        }
+                        if let Some(u) = &a.unit {
+                            if !units_set.contains(u) {
+                                bad.push(format!("{}: unit {} not in the catalog", a.id, u));
+                            }
                         }
                     }
-                    if let Some(u) = &a.unit {
-                        if !units_set.contains(u) {
-                            bad.push(format!("{}: unit {} not in the catalog", a.id, u));
-                        }
-                    }
+                    add(
+                        &mut checks,
+                        "every resident app is in the Autoruns Tuner catalog",
+                        bad,
+                        format!("{} catalog entries", n),
+                        false,
+                        String::new(),
+                        String::new(),
+                    );
+                } else {
+                    add(
+                        &mut checks,
+                        "every resident app is in the Autoruns Tuner catalog",
+                        Vec::new(),
+                        "cannot read catalog.py: invalid JSON".into(),
+                        true,
+                        String::new(),
+                        String::new(),
+                    );
                 }
-                add(
-                    &mut checks,
-                    "every resident app is in the Autoruns Tuner catalog",
-                    bad,
-                    format!("{} catalog entries", n),
-                    false,
-                    String::new(),
-                    String::new(),
-                );
             } else {
                 add(
                     &mut checks,
                     "every resident app is in the Autoruns Tuner catalog",
                     Vec::new(),
-                    "cannot read catalog.py: invalid JSON".into(),
+                    format!("cannot read catalog.py: {}", err.trim()),
                     true,
                     String::new(),
                     String::new(),
                 );
             }
-        } else {
-            add(
-                &mut checks,
-                "every resident app is in the Autoruns Tuner catalog",
-                Vec::new(),
-                format!("cannot read catalog.py: {}", err.trim()),
-                true,
-                String::new(),
-                String::new(),
-            );
         }
     }
 
@@ -1493,7 +1505,11 @@ pub fn doctor_checks(ctx: &ShellContext, installed: bool) -> Vec<DoctorCheck> {
                     ));
                 }
             }
-            if !a.path.is_dir() && !(installed && a.kind == "data" && app_in_dpkg(a, &dpkg)) {
+            if !a.path.is_dir()
+                && !(installed
+                    && ((a.kind == "data" && app_in_dpkg(a, &dpkg))
+                        || a.launcher.as_deref().is_some_and(|l| ctx.launcher_path(l).is_some())))
+            {
                 bad.push(format!("{}: folder {} missing", a.id, a.path.display()));
             }
         }
@@ -1638,19 +1654,17 @@ pub fn doctor_checks(ctx: &ShellContext, installed: bool) -> Vec<DoctorCheck> {
             let mut t = OwnTiming::default();
             own_status(a, ctx, &st_env, installed, Some(&mut t));
             let limit = a.status_limit.unwrap_or(STATUS_LIMIT);
-            if t.exit.is_none() {
-                bad.push(format!("{}: status command did not finish", a.id));
-            } else if !t.valid_json {
-                bad.push(format!(
+            match t.exit {
+                None => bad.push(format!("{}: status command did not finish", a.id)),
+                Some(exit_code) if !t.valid_json => bad.push(format!(
                     "{}: answer is not valid JSON (exit code {})",
-                    a.id,
-                    t.exit.unwrap()
-                ));
-            } else if t.seconds >= limit {
-                bad.push(format!(
+                    a.id, exit_code
+                )),
+                Some(_) if t.seconds >= limit => bad.push(format!(
                     "{}: took {:.2} s (limit {} s)",
                     a.id, t.seconds, limit
-                ));
+                )),
+                Some(_) => {}
             }
             match theme_of(t.data.as_ref(), (th_apps.as_str(), th_shell.as_str())) {
                 None => silent_theme.push(a.id.clone()),
@@ -2624,6 +2638,44 @@ fn hotkeys_overlay_check(ctx: &ShellContext) -> (Vec<String>, String) {
 }
 
 fn library_layout_check(ctx: &ShellContext) -> (String, String, String) {
+    let entries = |d: &str, pre: &str| -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(d)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with(pre))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    };
+    let distro_files = entries("/usr/libexec/nfua", "");
+    let local_dirs = entries("/usr/local/libexec", "nfua-");
+
+    let lib = ctx.apps.iter().find(|a| a.kind == "library");
+    let folder = lib
+        .filter(|l| l.path.join("nfua_common/__init__.py").is_file())
+        .map(|l| l.path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if folder.is_empty() && crate::env_paths::installed_library_dir().is_none() {
+        let lay = if !distro_files.is_empty() || ctx.installed_system() {
+            "distro"
+        } else {
+            "local"
+        };
+        return (
+            format!(
+                "Pure-Rust mode (native nfua-common-rs); helpers: {} in /usr/libexec/nfua, {} folders /usr/local/libexec/nfua-*",
+                distro_files.len(),
+                local_dirs.len()
+            ),
+            String::new(),
+            lay.to_string(),
+        );
+    }
+
     let probe = r#"
 import json, os, sys
 root = sys.argv[1]
@@ -2671,11 +2723,6 @@ print("\n@@" + json.dumps(out))
         }
         Some(val)
     };
-    let lib = ctx.apps.iter().find(|a| a.kind == "library");
-    let folder = lib
-        .filter(|l| l.path.join("nfua_common/__init__.py").is_file())
-        .map(|l| l.path.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let plain = ask("");
     let apps_v = if !folder.is_empty() {
         ask(&folder)
@@ -2717,22 +2764,6 @@ print("\n@@" + json.dumps(out))
             lay_s
         )
     };
-
-    let entries = |d: &str, pre: &str| -> Vec<String> {
-        let mut out: Vec<String> = fs::read_dir(d)
-            .ok()
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .filter(|n| n.starts_with(pre))
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        out
-    };
-    let distro_files = entries("/usr/libexec/nfua", "");
-    let local_dirs = entries("/usr/local/libexec", "nfua-");
 
     let mut parts = vec![format!("apps import {}", where_str(apps_v.as_ref()))];
     if !folder.is_empty() {
@@ -2802,6 +2833,9 @@ fn helper_copies_check(ctx: &ShellContext, layout: &str) -> (Vec<String>, String
         .root
         .join(ctx.folder_name("nfua-accounts", None))
         .join("install.py");
+    if !inst.is_file() {
+        return (Vec::new(), "Pure-Rust mode (native helpers)".into());
+    }
     let clean = ctx.clean_env(&[]);
     let (_rc, text, _) = run_cmd(
         &[
@@ -3094,9 +3128,9 @@ fn sysprop_signin_checks(ctx: &ShellContext) -> Vec<(String, Vec<String>, String
     out_checks
 }
 
-fn root_calls_of_tests(
-    ctx: &ShellContext,
-) -> (Vec<String>, Vec<String>, BTreeMap<(String, String), usize>) {
+type RootCallReport = (Vec<String>, Vec<String>, BTreeMap<(String, String), usize>);
+
+fn root_calls_of_tests(ctx: &ShellContext) -> RootCallReport {
     let (rc, out, _) = run_cmd(
         &[
             "sudo".into(),
@@ -3200,7 +3234,7 @@ fn summary_count_without_status(ctx: &ShellContext) -> BTreeMap<String, Vec<Stri
                 let code = line.split('#').next().unwrap_or("");
                 for (s, end) in rx.find_all(code) {
                     let matched = &code[s..end];
-                    let rest = matched.splitn(2, "_count").nth(1).unwrap_or("");
+                    let rest = matched.split_once("_count").map(|x| x.1).unwrap_or("");
                     if rest.trim_start().starts_with("()") {
                         continue;
                     }
@@ -3253,6 +3287,9 @@ fn filedialog_checks(ctx: &ShellContext) -> Vec<(String, Vec<String>, String, St
         .root
         .join(ctx.folder_name("nfua-filedialog", None))
         .join("install.py");
+    if !inst.is_file() {
+        return Vec::new();
+    }
     let clean = ctx.clean_env(&[]);
     let (_rc, out, _) = run_cmd(
         &[
@@ -4215,7 +4252,7 @@ fn has_qt_import(lines: &[String]) -> bool {
                     || (mod_part == "nfua_common"
                         && names_part
                             .split(',')
-                            .any(|n| n.trim().split_whitespace().next() == Some("qt")))
+                            .any(|n| n.split_whitespace().next() == Some("qt")))
                 {
                     return true;
                 }
@@ -4388,7 +4425,7 @@ pub fn sudo_change_findings(
 fn is_sudo_exempt_scope(folder: &str, rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let base = *parts.last().unwrap_or(&"");
-    if parts[..parts.len() - 1]
+    parts[..parts.len() - 1]
         .iter()
         .any(|&p| p == "tests" || p == "test" || p == "libexec")
         || base.starts_with("test_")
@@ -4398,10 +4435,6 @@ fn is_sudo_exempt_scope(folder: &str, rel: &str) -> bool {
         || matches!(base, "setup.py" | "build.sh" | "stage.sh" | "Makefile")
         || parts.iter().any(|p| p.contains("helper"))
         || (folder == "nfua-iso" && rel.starts_with("config/"))
-    {
-        return true;
-    }
-    false
 }
 
 fn detect_sudo_n_line(line: &str, is_py: bool, is_c: bool) -> Option<(Option<String>, Option<String>)> {
@@ -4531,20 +4564,29 @@ fn is_sudo_read_only(prog: Option<&str>, verb: Option<&str>) -> bool {
     if SUDO_READ_ONLY.contains(&p) {
         return true;
     }
-    match (p, verb) {
+    matches!(
+        (p, verb),
         (
             "systemctl",
             Some(
-                "status" | "show" | "is-active" | "is-enabled" | "is-failed" | "list-units"
-                | "list-unit-files" | "list-timers" | "cat",
+                "status"
+                    | "show"
+                    | "is-active"
+                    | "is-enabled"
+                    | "is-failed"
+                    | "list-units"
+                    | "list-unit-files"
+                    | "list-timers"
+                    | "cat",
             ),
-        ) => true,
-        ("localectl", Some("status" | "list-locales" | "list-keymaps" | "list-x11-keymap-layouts")) => true,
-        ("timedatectl", Some("status" | "show")) => true,
-        ("loginctl", Some("show-session" | "show-user" | "list-sessions")) => true,
-        ("ufw", Some("status")) => true,
-        _ => false,
-    }
+        ) | (
+            "localectl",
+            Some("status" | "list-locales" | "list-keymaps" | "list-x11-keymap-layouts")
+        ) | ("timedatectl", Some("status" | "show"))
+            | ("loginctl", Some("show-session" | "show-user" | "list-sessions"))
+            | ("ufw", Some("status"))
+            | ("nft", Some("list"))
+    )
 }
 
 fn library_state_check(ctx: &ShellContext, installed: bool) -> DoctorCheck {
@@ -4573,11 +4615,22 @@ fn library_state_check(ctx: &ShellContext, installed: bool) -> DoctorCheck {
     env_m.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
     env_m.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
 
-    if installed && !repo.join("nfua_common/__init__.py").is_file() {
+    if !repo.join("nfua_common/__init__.py").is_file() {
         if let Some(inst) = crate::env_paths::installed_library_dir() {
             if let Some(p) = inst.parent() {
                 repo = p.to_path_buf();
             }
+        } else {
+            return DoctorCheck {
+                check: check_name.into(),
+                ok: true,
+                unknown: false,
+                known: String::new(),
+                found: 0,
+                detail: "Pure-Rust mode: native nfua-common-rs".into(),
+                note: None,
+                skipped: None,
+            };
         }
     }
 

@@ -13,6 +13,7 @@
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -28,6 +29,8 @@ use x11rb::protocol::xproto::{
     Gravity, KeyButMask, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+
+type Rect4 = (i32, i32, i32, i32);
 
 use crate::store::{self, format_datetime, NoteRecord, DISPLAY_NAME, KEEP_DELETED_DAYS};
 use crate::theme_look::{
@@ -68,6 +71,7 @@ pub struct NotesListWindow {
     pub w: i32,
     pub h: i32,
     pub scale: f32,
+    pub new_btn_w: i32,
     pub visible: bool,
     pub painted: bool,
     pub tab: usize, // 0 = Notes, 1 = Recently deleted
@@ -158,7 +162,7 @@ impl NotesListWindow {
         conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
             .map_err(|e| format!("{e}"))?;
 
-        x11_util::set_window_title(conn, win, atoms, DISPLAY_NAME);
+        x11_util::set_window_title(conn, win, atoms, i18n::tr(DISPLAY_NAME));
         x11_util::set_wm_class(conn, win, store::APP, store::APP);
         nfua_common_rs::window_icon::set_window_icon(conn, win, store::APP);
         x11_util::set_wm_protocols(conn, win, atoms);
@@ -166,6 +170,7 @@ impl NotesListWindow {
 
         let mut surf = ShmSurface::new(conn);
         surf.ensure_size(conn, gw as u32, gh as u32);
+        let new_btn_w = Self::calc_new_btn_w(text, scale);
 
         let mut lw = Self {
             win,
@@ -176,6 +181,7 @@ impl NotesListWindow {
             w: gw,
             h: gh,
             scale,
+            new_btn_w,
             visible: true,
             painted: false,
             tab: 0,
@@ -248,8 +254,15 @@ impl NotesListWindow {
         self.scroll_y = self.scroll_y.clamp(0, (total_h - lh).max(0));
     }
 
+    fn calc_new_btn_w(text: &mut TextEngine, scale: f32) -> i32 {
+        let lbl = i18n::tr("New note");
+        let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiBold);
+        let s = |v: i32| ((v as f32) * scale).round() as i32;
+        s(104).max(s(13) + s(5) + tw + s(24))
+    }
+
     fn new_btn_rect(&self) -> (i32, i32, i32, i32) {
-        (self.s(14), self.s(14), self.s(104), self.s(34))
+        (self.s(14), self.s(14), self.new_btn_w, self.s(34))
     }
 
     fn search_rect(&self) -> (i32, i32, i32, i32) {
@@ -343,7 +356,7 @@ impl NotesListWindow {
         (lx, ry + gap_y, rw, (row_h - gap_y * 2).max(32))
     }
 
-    fn card_action_rects(&self, idx: usize) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    fn card_action_rects(&self, idx: usize) -> (Rect4, Rect4) {
         let (rx, cy, rw, ch) = self.card_rect_for_idx(idx);
         let bsz = self.s(26);
         let gap = self.s(6);
@@ -355,6 +368,7 @@ impl NotesListWindow {
     }
 
     pub fn render(&mut self, text: &mut TextEngine, light: bool, accent: Rgb) {
+        self.new_btn_w = Self::calc_new_btn_w(text, self.scale);
         let pal = list_palette(light, accent);
         let w = self.w;
         let h = self.h;
@@ -372,21 +386,22 @@ impl NotesListWindow {
         let (asc_t, _, _) = text.line_metrics(10.5, self.scale, FontRole::UiRegular);
 
         if self.filtered.is_empty() {
-            let empty_msg = if !self.search.trim().is_empty() {
+            let empty_msg = i18n::tr(if !self.search.trim().is_empty() {
                 "No matching notes"
             } else if self.tab == 1 {
                 "No recently deleted notes"
             } else {
                 "No notes yet — click + New note"
-            };
+            });
             let (ea, ed, _) = text.line_metrics(12.0, self.scale, FontRole::UiRegular);
-            let ew = text.measure_width(empty_msg, 12.0, self.scale, FontRole::UiRegular);
+            let elided_empty = elide_text(text, empty_msg, 12.0, self.scale, FontRole::UiRegular, lw - self.s(16));
+            let ew = text.measure_width(&elided_empty, 12.0, self.scale, FontRole::UiRegular);
             self.surf.draw_text(
                 text,
                 lx + (lw - ew) / 2,
                 ly + lh / 3 + (ea - ed) / 2,
                 lx + lw,
-                empty_msg,
+                &elided_empty,
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -415,11 +430,6 @@ impl NotesListWindow {
                     };
                     fill_rounded_rect(&mut self.surf, rx, cy, rw, ch, r_card, card_bg);
                     stroke_rounded_rect(&mut self.surf, rx, cy, rw, ch, r_card, bdr, card_bdr);
-                    if !light && rw > r_card * 2 + 4 {
-                        let spec = mix_rgb(card_bg, (255, 255, 255), 0.14);
-                        self.surf
-                            .fill_rect(rx + r_card, cy + bdr, rw - r_card * 2, bdr, spec);
-                    }
                 }
 
                 // Crisp 4 lpx rounded coloured left accent bar inside card
@@ -444,7 +454,7 @@ impl NotesListWindow {
                 let title_str = {
                     let t = note.title(60);
                     if t.is_empty() {
-                        "(empty note)".to_string()
+                        i18n::tr("(empty note)").to_owned()
                     } else {
                         t
                     }
@@ -486,20 +496,27 @@ impl NotesListWindow {
                 }
 
                 // Second line preview snippet
-                let mut rest_parts: Vec<&str> = note
+                let rest_parts: Vec<&str> = note
                     .text
                     .lines()
                     .skip(1)
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
                     .collect();
-                let mut rest = rest_parts.drain(..).collect::<Vec<_>>().join(" ");
+                let mut rest = rest_parts.join(" ");
                 if let Some(del_ts) = note.deleted {
                     let elapsed_days =
                         ((store::now_unix() - del_ts).max(0.0) / 86400.0).floor() as i64;
                     let left = (KEEP_DELETED_DAYS - elapsed_days).max(0);
-                    let prefix =
-                        format!("kept {left} more day{}", if left == 1 { "" } else { "s" });
+                    let prefix = if i18n::current_locale() == "en" {
+                        format!("kept {left} more day{}", if left == 1 { "" } else { "s" })
+                    } else if left == 1 {
+                        i18n::tr("1 day").to_owned()
+                    } else if left == 7 {
+                        i18n::tr("7 days").to_owned()
+                    } else {
+                        format!("{left} / {}", i18n::tr("7 days"))
+                    };
                     rest = if rest.is_empty() {
                         prefix
                     } else {
@@ -637,8 +654,9 @@ impl NotesListWindow {
         fill_rounded_rect(&mut self.surf, nx, ny, nw, nh, r_new, nb_bg);
 
         let (asc12, desc12, _) = text.line_metrics(12.0, self.scale, FontRole::UiBold);
+        let new_lbl = i18n::tr("New note");
         let plus_sz = self.s(13);
-        let new_tw = text.measure_width("New note", 12.0, self.scale, FontRole::UiBold);
+        let new_tw = text.measure_width(new_lbl, 12.0, self.scale, FontRole::UiBold);
         let content_w = plus_sz + self.s(5) + new_tw;
         let content_x = nx + (nw - content_w) / 2;
         draw_plus_icon(
@@ -653,7 +671,7 @@ impl NotesListWindow {
             content_x + plus_sz + self.s(5),
             ny + (nh + asc12 - desc12) / 2,
             nx + nw - self.s(6),
-            "New note",
+            new_lbl,
             12.0,
             self.scale,
             FontRole::UiBold,
@@ -699,7 +717,7 @@ impl NotesListWindow {
                 text_x,
                 text_y,
                 text_max,
-                "Search notes…",
+                i18n::tr("Search notes…"),
                 12.0,
                 self.scale,
                 FontRole::UiRegular,
@@ -772,16 +790,18 @@ impl NotesListWindow {
 
         let total = self.notes_all.iter().filter(|d| d.deleted.is_none()).count();
         let gone = self.notes_all.len() - total;
+        let notes_hdr = i18n::tr("Notes");
+        let del_hdr = i18n::tr("Recently deleted");
         let tab_labels = [
             if total > 0 {
-                format!("Notes ({total})")
+                format!("{notes_hdr} ({total})")
             } else {
-                "Notes".to_string()
+                notes_hdr.to_owned()
             },
             if gone > 0 {
-                format!("Recently deleted ({gone})")
+                format!("{del_hdr} ({gone})")
             } else {
-                "Recently deleted".to_string()
+                del_hdr.to_owned()
             },
         ];
 
@@ -832,23 +852,47 @@ impl NotesListWindow {
             .fill_rect(0, foot_top, w, h - foot_top, pal.window);
         self.surf.fill_rect(fx, foot_top, fw, bdr, pal.border);
 
-        let mut parts = vec![format!("{total} note{}", if total == 1 { "" } else { "s" })];
+        let is_en = i18n::current_locale() == "en";
+        let mut parts = if is_en {
+            vec![format!("{total} note{}", if total == 1 { "" } else { "s" })]
+        } else {
+            vec![format!("{}: {total}", i18n::tr("Notes"))]
+        };
         if gone > 0 {
-            parts.push(format!("{gone} recently deleted"));
+            if is_en {
+                parts.push(format!("{gone} recently deleted"));
+            } else {
+                parts.push(format!("{}: {gone}", i18n::tr("Recently deleted")));
+            }
         }
         if !self.search.trim().is_empty() {
-            parts.push(format!("{} found", self.filtered.len()));
+            if is_en {
+                parts.push(format!("{} found", self.filtered.len()));
+            } else {
+                parts.push(format!("{}: {}", i18n::tr("Found"), self.filtered.len()));
+            }
         }
         let mut foot = parts.join(" · ");
         if !self.bad_files.is_empty() {
             let nb = self.bad_files.len();
-            foot.push_str(&format!(
-                " · {nb} file{} could not be read (left as they are)",
-                if nb == 1 { "" } else { "s" }
-            ));
+            if is_en {
+                foot.push_str(&format!(
+                    " · {nb} file{} could not be read (left as they are)",
+                    if nb == 1 { "" } else { "s" }
+                ));
+            } else {
+                foot.push_str(&format!(
+                    " · {} ({nb})",
+                    i18n::tr("some files could not be read")
+                ));
+            }
         }
         if self.tab == 1 {
-            foot.push_str(&format!(" · kept {KEEP_DELETED_DAYS} days"));
+            if is_en {
+                foot.push_str(&format!(" · kept {KEEP_DELETED_DAYS} days"));
+            } else {
+                foot.push_str(&format!(" · {}", i18n::tr("7 days")));
+            }
         }
         let foot_col = if self.bad_files.is_empty() {
             pal.text_dim
@@ -1022,18 +1066,18 @@ impl NotesListWindow {
                 self.selected_id = Some(nid.clone());
                 let items = if self.tab == 1 {
                     vec![
-                        MenuItem::action("restore", "Restore"),
-                        MenuItem::action("forget", "Delete for good…").with_danger(),
+                        MenuItem::action("restore", i18n::tr("Restore")),
+                        MenuItem::action("forget", i18n::tr("Delete for good…")).with_danger(),
                     ]
                 } else {
                     vec![
-                        MenuItem::action("open", "Open note"),
+                        MenuItem::action("open", i18n::tr("Open note")),
                         MenuItem::Separator,
-                        MenuItem::action("copy_note", "Copy note").with_shortcut("Ctrl+Shift+C"),
-                        MenuItem::action("copy_note_rich", "Copy note with formatting"),
-                        MenuItem::action("duplicate", "Duplicate note"),
+                        MenuItem::action("copy_note", i18n::tr("Copy note")).with_shortcut("Ctrl+Shift+C"),
+                        MenuItem::action("copy_note_rich", i18n::tr("Copy note with formatting")),
+                        MenuItem::action("duplicate", i18n::tr("Duplicate note")),
                         MenuItem::Separator,
-                        MenuItem::action("delete", "Delete note").with_danger(),
+                        MenuItem::action("delete", i18n::tr("Delete note")).with_danger(),
                     ]
                 };
                 let _ = (pkeys, accent);

@@ -698,7 +698,7 @@ mod tests {
         let (dir, sp) = tmp_state("notdir");
         assert!(list_spots(&sp).is_empty());
         assert_eq!(read_raw_spot(&sp, "x"), None);
-        assert_eq!(delete_spot(&sp, "x").unwrap(), false);
+        assert!(!delete_spot(&sp, "x").unwrap());
         fs::create_dir_all(&sp.app_dir).unwrap();
         fs::write(&sp.spots_dir, "not a dir").unwrap();
         assert!(list_spots(&sp).is_empty());

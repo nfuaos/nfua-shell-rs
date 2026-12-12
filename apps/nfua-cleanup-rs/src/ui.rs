@@ -3,7 +3,7 @@
 //! Styled with the official NFUA OS Modern Design Code (**C6 — Titanium Neon**,
 //! Code C Plush Shapes) via `nfua_common_rs::modern_ui`, while preserving 100% of
 //! Disk Cleanup's scanners, safety fences, polkit system cleanup, Storage Sense,
-//! Restore Points, CLI flags, `CLAUDE*`/automation safety gate, and keyboard/wheel
+//! Restore Points, CLI flags, agent-session/automation safety gate, and keyboard/wheel
 //! interactions:
 //! - Drive Selection dialog (when multiple local Linux drives exist)
 //! - Scan / Clean Progress dialog (Cancel during system rescan drops late answer)
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::modern_ui::{
@@ -57,6 +58,7 @@ use crate::icons::{CleanupIcon, IconCache};
 use crate::model::{CategoryReport, Ctx, DriveInfo, KernelRow, ScanReport, APP, NAME, VERSION};
 use crate::restore::{self, RestoreState};
 use crate::sense;
+use crate::strings;
 use crate::theme::{Palette, Rgb};
 
 const DEFAULT_LOGICAL_W: f32 = 700.0;
@@ -452,20 +454,60 @@ fn draw_dropdown_arrow(surf: &mut ShmSurface, cx: i32, cy: i32, scale: f32, col:
     }
 }
 
+fn display_drive_name(d: &DriveInfo) -> String {
+    if i18n::current_locale() == "en" {
+        return d.name.clone();
+    }
+    if d.label.is_empty() {
+        let lbl = if d.mount == "/" {
+            i18n::tr("System")
+        } else {
+            i18n::tr("Local Disk")
+        };
+        format!("{lbl} ({})", d.mount)
+    } else {
+        d.name.clone()
+    }
+}
+
+fn display_cat_name(e: &CategoryReport) -> String {
+    if i18n::current_locale() == "en" {
+        return e.name.clone();
+    }
+    let tr = strings::tr_dyn(&e.name);
+    if tr != e.name.as_str() {
+        return tr.into_owned();
+    }
+    if let Some(rest) = e.name.strip_prefix("Web browser cache ") {
+        return format!("{} {rest}", i18n::tr("The web browser"));
+    }
+    e.name.clone()
+}
+
 fn journal_label(entry: &CategoryReport, choice: &Value) -> String {
     if let Some(sz) = choice.get("vacuum_size").and_then(Value::as_str) {
         let nice = sz.replace('M', " MB").replace('G', " GB");
         let est = entry.journal_estimate(sz).unwrap_or(0);
-        return format!("{nice} (frees about {})", fmt_size(est));
+        if i18n::current_locale() == "en" {
+            return format!("{nice} (frees about {})", fmt_size(est));
+        }
+        return format!("{nice} (~{})", fmt_size(est));
     }
     if let Some(age) = choice.get("vacuum_time").and_then(Value::as_str) {
+        if i18n::current_locale() == "en" {
+            let nice = age
+                .replace("weeks", " weeks")
+                .replace("months", " months")
+                .replace("month", " month");
+            return format!("the last {nice}");
+        }
         let nice = age
-            .replace("weeks", " weeks")
-            .replace("months", " months")
-            .replace("month", " month");
-        return format!("the last {nice}");
+            .replace("weeks", &format!(" {}", i18n::tr("Weeks").to_lowercase()))
+            .replace("days", &format!(" {}", i18n::tr("Days").to_lowercase()))
+            .replace("hours", &format!(" {}", i18n::tr("Hours").to_lowercase()));
+        return nice;
     }
-    "500 MB".to_string()
+    i18n::tr("500 MB").to_string()
 }
 
 fn journal_choices(entry: &CategoryReport) -> Vec<(String, Value)> {
@@ -485,11 +527,11 @@ fn journal_choices(entry: &CategoryReport) -> Vec<(String, Value)> {
 
 fn kernel_badge(k: &KernelRow, pal: &Palette) -> Option<(&'static str, Rgb, Rgb)> {
     if k.running {
-        Some(("Running", pal.success_soft, pal.success))
+        Some((i18n::tr("Running"), pal.success_soft, pal.success))
     } else if k.blocked {
-        Some(("Fallback", pal.warning_soft, pal.warning))
+        Some((i18n::tr("Fallback"), pal.warning_soft, pal.warning))
     } else if k.newest {
-        Some(("Newest", pal.accent_soft, pal.accent))
+        Some((i18n::tr("Newest"), pal.accent_soft, pal.accent))
     } else {
         None
     }
@@ -497,17 +539,17 @@ fn kernel_badge(k: &KernelRow, pal: &Palette) -> Option<(&'static str, Rgb, Rgb)
 
 fn safety_pill_for(e: &CategoryReport, pal: &Palette) -> (&'static str, Rgb, Rgb) {
     if !e.available {
-        ("Unavailable", pal.warning_soft, pal.warning)
+        (i18n::tr("Unavailable"), pal.warning_soft, pal.warning)
     } else if e.id == "trash" {
-        ("Permanent", pal.danger_soft, pal.danger)
+        (i18n::tr("Permanent"), pal.danger_soft, pal.danger)
     } else if e.id == "kernels" {
-        ("System · Caution", pal.danger_soft, pal.danger)
+        (i18n::tr("System · Caution"), pal.danger_soft, pal.danger)
     } else if e.system {
-        ("System", pal.warning_soft, pal.warning)
+        (i18n::tr("System"), pal.warning_soft, pal.warning)
     } else if e.default {
-        ("Safe", pal.success_soft, pal.success)
+        (i18n::tr("Safe"), pal.success_soft, pal.success)
     } else {
-        ("Optional", pal.card2, pal.text_muted)
+        (i18n::tr("Optional"), pal.card2, pal.text_muted)
     }
 }
 
@@ -555,6 +597,7 @@ fn x_fd_hung_up(revents: libc::c_short) -> bool {
 
 pub fn run_gui(args: &ParsedArgs) -> i32 {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
     let ctx = Ctx::for_user();
     let (conn, screen_num) = match RustConnection::connect(None) {
         Ok(c) => c,
@@ -644,12 +687,18 @@ pub fn run_gui(args: &ParsedArgs) -> i32 {
         ) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
+                let dname = display_drive_name(&drive);
+                let msg = if i18n::current_locale() == "en" {
+                    format!("Could not scan {dname}: {e}")
+                } else {
+                    format!("{dname}: {}", strings::tr_dyn(&e))
+                };
                 show_message_box(
                     &conn,
                     screen_num,
                     &mut text,
                     &mut icons,
-                    &format!("Could not scan {}: {e}", drive.name),
+                    &msg,
                     scale,
                     &pal,
                 );
@@ -720,19 +769,20 @@ fn show_drive_picker(
         screen_num,
         cx,
         cy,
-        cw as u32,
-        ch as u32,
-        cw as u32,
-        ch as u32,
-        Some((cw as u32, ch as u32)),
+        cw,
+        ch,
+        cw,
+        ch,
+        Some((cw, ch)),
         mask,
     )
     .ok()?;
-    window_geom::set_window_title(conn, win.window, &format!("{NAME} — Select Drive"));
+    let picker_title = format!("{} — {}", i18n::tr(NAME), i18n::tr("Select Drive"));
+    window_geom::set_window_title(conn, win.window, &picker_title);
     window_geom::set_wm_class(conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, cw as u32, ch as u32);
+    surf.ensure_size(conn, cw, ch);
     let keys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut wheel = WheelCoalescer::new();
@@ -740,6 +790,15 @@ fn show_drive_picker(
     let mut selected = default_idx.min(ds.len().saturating_sub(1));
     let mut hover_btn = 0u8; // 1=combo, 2=ok, 3=exit
     let mut pressed_btn = 0u8;
+
+    let ok_lbl = i18n::t(MsgKey::Continue);
+    let exit_lbl = i18n::tr("Exit");
+    let exit_w_meas = (text.measure_width(exit_lbl, FONT_BODY_LPX, scale, FontRole::UiRegular)
+        + s(28.0, scale))
+    .max(s(84.0, scale));
+    let ok_w_meas = (text.measure_width(ok_lbl, FONT_BODY_LPX, scale, FontRole::UiBold)
+        + s(28.0, scale))
+    .max(s(104.0, scale));
 
     let layout = |ww: i32, hh: i32| -> (Rect, Rect, Rect, Rect) {
         let pad = s(16.0, scale);
@@ -752,10 +811,8 @@ fn show_drive_picker(
         );
         let bh = s(32.0, scale);
         let by = hh - pad - bh;
-        let exit_w = s(84.0, scale);
-        let ok_w = s(104.0, scale);
-        let exit_r = Rect::new(ww - pad - exit_w, by, exit_w, bh);
-        let ok_r = Rect::new(exit_r.x - s(8.0, scale) - ok_w, by, ok_w, bh);
+        let exit_r = Rect::new(ww - pad - exit_w_meas, by, exit_w_meas, bh);
+        let ok_r = Rect::new(exit_r.x - s(8.0, scale) - ok_w_meas, by, ok_w_meas, bh);
         (card, combo, ok_r, exit_r)
     };
 
@@ -788,7 +845,7 @@ fn show_drive_picker(
             tx,
             title_base,
             ww - pad,
-            "Select Drive",
+            i18n::tr("Select Drive"),
             14.0,
             scale,
             FontRole::UiBold,
@@ -807,7 +864,7 @@ fn show_drive_picker(
             tx,
             sub_base,
             ww - pad,
-            "Choose a local drive to analyze and reclaim space.",
+            i18n::tr("Choose a local drive to analyze and reclaim space."),
             FONT_SMALL_LPX,
             scale,
             FontRole::UiRegular,
@@ -829,7 +886,7 @@ fn show_drive_picker(
             combo.x,
             lbl_base,
             card.x + card.w - s(12.0, scale),
-            "Target drive",
+            i18n::tr("Target drive"),
             FONT_SMALL_LPX,
             scale,
             FontRole::UiBold,
@@ -864,8 +921,13 @@ fn show_drive_picker(
                 scale,
                 FontRole::UiRegular,
             );
+            let free_lbl = if i18n::current_locale() == "en" {
+                "free".to_string()
+            } else {
+                i18n::tr("Free").to_lowercase()
+            };
             let free_str = if d.size > 0 {
-                format!("{} free", fmt_size(d.free))
+                format!("{} {free_lbl}", fmt_size(d.free))
             } else {
                 String::new()
             };
@@ -874,9 +936,10 @@ fn show_drive_picker(
             } else {
                 text.measure_width(&free_str, FONT_SMALL_LPX, scale, FontRole::UiRegular)
             };
+            let dname_disp = display_drive_name(d);
             let right_edge = combo.x + combo.w - s(24.0, scale);
             let name_max_w = (right_edge - (combo.x + s(32.0, scale)) - free_w - s(10.0, scale)).max(40);
-            let shown_name = text.elide_right(&d.name, name_max_w, FONT_BODY_LPX, scale, FontRole::UiRegular);
+            let shown_name = text.elide_right(&dname_disp, name_max_w, FONT_BODY_LPX, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 combo.x + s(32.0, scale),
@@ -923,7 +986,7 @@ fn show_drive_picker(
             text,
             icons,
             ok_r,
-            "Continue",
+            ok_lbl,
             None,
             ButtonKind::Primary,
             true,
@@ -939,7 +1002,7 @@ fn show_drive_picker(
             text,
             icons,
             exit_r,
-            "Exit",
+            exit_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -959,10 +1022,7 @@ fn show_drive_picker(
     let _ = surf.present(conn, win.window, win.gc, win.depth);
 
     let mut result = None;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = conn.wait_for_event() {
         let (_card, combo, ok_r, exit_r) = layout(surf.width() as i32, surf.height() as i32);
         match ev {
             Event::Expose(e) if e.count == 0 => {
@@ -1026,7 +1086,8 @@ fn show_drive_picker(
                             .iter()
                             .enumerate()
                             .map(|(i, d)| {
-                                let mut it = MenuItem::action(i.to_string(), &d.name);
+                                let dname_disp = display_drive_name(d);
+                                let mut it = MenuItem::action(i.to_string(), &dname_disp);
                                 if i == selected {
                                     it = it.with_mark(MenuMark::Check);
                                 }
@@ -1137,10 +1198,12 @@ fn run_scan_with_progress(
         let _ = tx_done.send(res);
     });
 
-    let msg = format!(
-        "{NAME} is calculating how much space you can reclaim on {}.",
-        drive.name
-    );
+    let dname = display_drive_name(drive);
+    let msg = if i18n::current_locale() == "en" {
+        format!("{NAME} is calculating how much space you can reclaim on {dname}.")
+    } else {
+        format!("{} ({dname})", i18n::tr("Choose a local drive to analyze and reclaim space."))
+    };
     run_progress_window(
         conn,
         screen_num,
@@ -1157,7 +1220,7 @@ fn run_scan_with_progress(
                 let step = if name.is_empty() {
                     String::new()
                 } else {
-                    format!("Scanning: {name}")
+                    strings::tr_dyn(&name).into_owned()
                 };
                 latest = Some((pct as u32, step));
             }
@@ -1212,7 +1275,11 @@ fn run_clean_with_progress(
         let _ = tx_done.send(res);
     });
 
-    let msg = format!("{NAME} is cleaning selected files safely.");
+    let msg = if i18n::current_locale() == "en" {
+        format!("{NAME} is cleaning selected files safely.")
+    } else {
+        i18n::tr("Clean selected files").to_string()
+    };
     run_progress_window(
         conn,
         screen_num,
@@ -1229,7 +1296,7 @@ fn run_clean_with_progress(
                 let step = if name.is_empty() {
                     String::new()
                 } else {
-                    format!("Cleaning: {name}")
+                    strings::tr_dyn(&name).into_owned()
                 };
                 latest = Some((pct as u32, step));
             }
@@ -1274,25 +1341,28 @@ where
         screen_num,
         cx,
         cy,
-        cw as u32,
-        ch as u32,
-        cw as u32,
-        ch as u32,
-        Some((cw as u32, ch as u32)),
+        cw,
+        ch,
+        cw,
+        ch,
+        Some((cw, ch)),
         mask,
     )
     .ok()?;
-    window_geom::set_window_title(conn, win.window, NAME);
+    window_geom::set_window_title(conn, win.window, i18n::tr(NAME));
     window_geom::set_wm_class(conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, cw as u32, ch as u32);
+    surf.ensure_size(conn, cw, ch);
     let keys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     cursors.set(conn, win.window, CursorKind::Wait);
 
     let pad = s(16.0, scale);
-    let bw = s(92.0, scale);
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let bw = (text.measure_width(cancel_lbl, FONT_BODY_LPX, scale, FontRole::UiRegular)
+        + s(28.0, scale))
+    .max(s(92.0, scale));
     let bh = s(30.0, scale);
     let cancel_r = Rect::new((cw as i32) - pad - bw, (ch as i32) - pad - bh, bw, bh);
 
@@ -1405,7 +1475,7 @@ where
             text,
             icons,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -1588,24 +1658,27 @@ fn show_warning_confirm(
         screen_num,
         cx,
         cy,
-        cw as u32,
-        ch as u32,
-        cw as u32,
-        ch as u32,
-        Some((cw as u32, ch as u32)),
+        cw,
+        ch,
+        cw,
+        ch,
+        Some((cw, ch)),
         mask,
     ) else {
         return false;
     };
-    window_geom::set_window_title(conn, win.window, NAME);
+    window_geom::set_window_title(conn, win.window, i18n::tr(NAME));
     window_geom::set_wm_class(conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, cw as u32, ch as u32);
+    surf.ensure_size(conn, cw, ch);
     let keys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
 
-    let cancel_w = s(92.0, scale);
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let cancel_w = (text.measure_width(cancel_lbl, FONT_BODY_LPX, scale, FontRole::UiRegular)
+        + s(28.0, scale))
+    .max(s(92.0, scale));
     let ok_w = (text.measure_width(ok_label, FONT_BODY_LPX, scale, FontRole::UiBold)
         + s(if ok_shield { 46.0 } else { 30.0 }, scale))
     .max(s(104.0, scale));
@@ -1729,7 +1802,7 @@ fn show_warning_confirm(
             text,
             icons,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             None,
             ButtonKind::Secondary,
             true,
@@ -1749,10 +1822,7 @@ fn show_warning_confirm(
     let _ = surf.present(conn, win.window, win.gc, win.depth);
 
     let mut accepted = false;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = conn.wait_for_event() {
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -1806,13 +1876,12 @@ fn show_warning_confirm(
                 }
                 render(&mut surf, text, icons, hov, prs);
             }
-            Event::KeyPress(kp) => {
+            Event::KeyPress(kp)
                 if keys.is_keycode(kp.detail, shm_surface::XK_ESCAPE)
-                    || keys.is_keycode(kp.detail, shm_surface::XK_RETURN)
-                {
-                    // Cancel is default on destructive confirm dialogs
-                    break;
-                }
+                    || keys.is_keycode(kp.detail, shm_surface::XK_RETURN) =>
+            {
+                // Cancel is default on destructive confirm dialogs
+                break;
             }
             _ => {}
         }
@@ -1867,24 +1936,27 @@ fn show_message_box(
         screen_num,
         cx,
         cy,
-        cw as u32,
-        ch as u32,
-        cw as u32,
-        ch as u32,
-        Some((cw as u32, ch as u32)),
+        cw,
+        ch,
+        cw,
+        ch,
+        Some((cw, ch)),
         mask,
     ) else {
         return;
     };
-    window_geom::set_window_title(conn, win.window, NAME);
+    window_geom::set_window_title(conn, win.window, i18n::tr(NAME));
     window_geom::set_wm_class(conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, cw as u32, ch as u32);
+    surf.ensure_size(conn, cw, ch);
     let keys = PhysicalKeys::from_connection(conn);
     let mut cursors = CursorManager::new(conn, screen_num, scale);
 
-    let bw = s(88.0, scale);
+    let ok_lbl = i18n::t(MsgKey::Ok);
+    let bw = (text.measure_width(ok_lbl, FONT_BODY_LPX, scale, FontRole::UiBold)
+        + s(28.0, scale))
+    .max(s(88.0, scale));
     let ok_r = Rect::new((cw as i32) - pad - bw, (ch as i32) - pad - bh, bw, bh);
     let mut hov = false;
     let mut prs = false;
@@ -1911,7 +1983,7 @@ fn show_message_box(
             text,
             icons,
             ok_r,
-            "OK",
+            ok_lbl,
             None,
             ButtonKind::Primary,
             true,
@@ -1930,10 +2002,7 @@ fn show_message_box(
     let _ = conn.flush();
     let _ = surf.present(conn, win.window, win.gc, win.depth);
 
-    loop {
-        let Ok(ev) = conn.wait_for_event() else {
-            break;
-        };
+    while let Ok(ev) = conn.wait_for_event() {
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
@@ -1971,12 +2040,11 @@ fn show_message_box(
                 }
                 render(&mut surf, text, icons, hov, prs);
             }
-            Event::KeyPress(kp) => {
+            Event::KeyPress(kp)
                 if keys.is_keycode(kp.detail, shm_surface::XK_RETURN)
-                    || keys.is_keycode(kp.detail, shm_surface::XK_ESCAPE)
-                {
-                    break;
-                }
+                    || keys.is_keycode(kp.detail, shm_surface::XK_ESCAPE) =>
+            {
+                break;
             }
             _ => {}
         }
@@ -2124,8 +2192,8 @@ impl MainDialog {
             screen_num,
             x,
             y,
-            w as u32,
-            h as u32,
+            w,
+            h,
             min_w,
             min_h,
             None,
@@ -2136,13 +2204,18 @@ impl MainDialog {
         let dname = report
             .drive
             .as_ref()
-            .map(|d| d.name.as_str())
-            .unwrap_or(&drive.name);
-        window_geom::set_window_title(conn, win.window, &format!("{NAME} for {dname}"));
+            .map(display_drive_name)
+            .unwrap_or_else(|| display_drive_name(&drive));
+        let win_title = if i18n::current_locale() == "en" {
+            format!("{NAME} for {dname}")
+        } else {
+            format!("{} — {dname}", i18n::tr(NAME))
+        };
+        window_geom::set_window_title(conn, win.window, &win_title);
         window_geom::set_wm_class(conn, win.window, APP, APP);
 
         let mut surf = ShmSurface::new(conn);
-        surf.ensure_size(conn, w as u32, h as u32);
+        surf.ensure_size(conn, w, h);
         let cursors = CursorManager::new(conn, screen_num, scale);
         let keys = PhysicalKeys::from_connection(conn);
 
@@ -2168,7 +2241,7 @@ impl MainDialog {
             kernel_ticks: HashSet::new(),
             kernel_scroll: 0,
             sense_checked: false,
-            sense_status_text: "Schedule: off".to_string(),
+            sense_status_text: i18n::tr("Schedule: off").to_string(),
             restore_state: RestoreState::default(),
             layout: Layout::default(),
             hover: Hit::None,
@@ -2201,13 +2274,21 @@ impl MainDialog {
         let st = sense::timer_status(&self.ctx);
         self.sense_checked = cfg.storage_sense && st.installed && st.enabled;
         self.sense_status_text = if cfg.storage_sense && st.installed && st.enabled && st.active {
-            format!("Daily ({} active)", st.unit)
+            if i18n::current_locale() == "en" {
+                format!("Daily ({} active)", st.unit)
+            } else {
+                format!("{} ({}: {})", i18n::tr("Daily"), st.unit, i18n::tr("Active").to_lowercase())
+            }
         } else if cfg.storage_sense && st.installed && st.enabled {
-            format!("Daily ({} enabled)", st.unit)
+            if i18n::current_locale() == "en" {
+                format!("Daily ({} enabled)", st.unit)
+            } else {
+                format!("{} ({}: {})", i18n::tr("Daily"), st.unit, i18n::tr("Enabled").to_lowercase())
+            }
         } else if cfg.storage_sense {
-            "Timer inactive — toggle to activate".to_string()
+            i18n::tr("Timer inactive — toggle to activate").to_string()
         } else {
-            "Off".to_string()
+            i18n::tr("Off").to_string()
         };
     }
 
@@ -2343,15 +2424,16 @@ impl MainDialog {
             icons.get(CleanupIcon::App, ic18, pal.accent),
         );
 
+        let app_title = i18n::tr(NAME);
         let title_x = outer + well_sz + s(10.0, sc);
-        let title_w = text.measure_width(NAME, FONT_TITLE_LPX, sc, FontRole::UiBold);
+        let title_w = text.measure_width(app_title, FONT_TITLE_LPX, sc, FontRole::UiBold);
         let title_base = center_baseline(text, cy, hdr_h, FONT_TITLE_LPX, sc, FontRole::UiBold);
         self.surf.draw_text(
             text,
             title_x,
             title_base,
             title_x + title_w + s(4.0, sc),
-            NAME,
+            app_title,
             FONT_TITLE_LPX,
             sc,
             FontRole::UiBold,
@@ -2360,13 +2442,14 @@ impl MainDialog {
 
         // Right-side header controls: either segmented tabs (system mode) or System Files pill
         let right_edge = outer + pw;
-        let right_controls_x;
-        if self.report.system {
+        let right_controls_x = if self.report.system {
             let tab_h = s(28.0, sc);
             let tab_y = cy + (hdr_h - tab_h) / 2;
-            let t1_w = text.measure_width("Disk Cleanup", FONT_SMALL_LPX, sc, FontRole::UiBold)
+            let t1_lbl = i18n::tr("Disk Cleanup");
+            let t2_lbl = i18n::tr("More Options");
+            let t1_w = text.measure_width(t1_lbl, FONT_SMALL_LPX, sc, FontRole::UiBold)
                 + s(22.0, sc);
-            let t2_w = text.measure_width("More Options", FONT_SMALL_LPX, sc, FontRole::UiBold)
+            let t2_w = text.measure_width(t2_lbl, FONT_SMALL_LPX, sc, FontRole::UiBold)
                 + s(22.0, sc);
             let track_pad = s(3.0, sc);
             let track_w = t1_w + t2_w + track_pad * 2;
@@ -2382,8 +2465,8 @@ impl MainDialog {
             self.layout.tab_more = Rect::new(track_x + track_pad + t1_w, tab_y, t2_w, tab_h);
 
             for (tab_id, rect, label) in [
-                (ActiveTab::DiskCleanup, self.layout.tab_cleanup, "Disk Cleanup"),
-                (ActiveTab::MoreOptions, self.layout.tab_more, "More Options"),
+                (ActiveTab::DiskCleanup, self.layout.tab_cleanup, t1_lbl),
+                (ActiveTab::MoreOptions, self.layout.tab_more, t2_lbl),
             ] {
                 let active = self.tab == tab_id;
                 let hovered = self.hover == Hit::Tab(tab_id);
@@ -2410,12 +2493,12 @@ impl MainDialog {
                     fg,
                 );
             }
-            right_controls_x = track_x - s(10.0, sc);
+            track_x - s(10.0, sc)
         } else {
             let sys_label = if pw >= s(600.0, sc) {
-                "Clean up system files"
+                i18n::tr("Clean up system files")
             } else {
-                "System files"
+                i18n::tr("System files")
             };
             let btn_h = s(30.0, sc);
             let sys_w = text.measure_width(sys_label, FONT_SMALL_LPX, sc, FontRole::UiRegular)
@@ -2442,16 +2525,16 @@ impl MainDialog {
                 sc,
                 &pal,
             );
-            right_controls_x = self.layout.system_btn.x - s(10.0, sc);
-        }
+            self.layout.system_btn.x - s(10.0, sc)
+        };
 
         // Drive pill next to title
         let dname = self
             .report
             .drive
             .as_ref()
-            .map(|d| d.name.as_str())
-            .unwrap_or(&self.drive.name);
+            .map(display_drive_name)
+            .unwrap_or_else(|| display_drive_name(&self.drive));
         let pill_x = title_x + title_w + s(10.0, sc);
         let pill_avail = right_controls_x - pill_x;
         if pill_avail >= s(72.0, sc) {
@@ -2459,7 +2542,7 @@ impl MainDialog {
             let pill_y = cy + (hdr_h - pill_h) / 2;
             let ic13 = s(13.0, sc) as u32;
             let d_max_w = (pill_avail - ic13 as i32 - s(24.0, sc)).max(32);
-            let d_shown = text.elide_right(dname, d_max_w, FONT_SMALL_LPX, sc, FontRole::UiRegular);
+            let d_shown = text.elide_right(&dname, d_max_w, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             let d_tw = text.measure_width(&d_shown, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             let pill_w = (ic13 as i32 + d_tw + s(20.0, sc)).min(pill_avail);
             let pr = pill_h / 2;
@@ -2524,13 +2607,14 @@ impl MainDialog {
         let cta_h = s(34.0, sc);
         let cta_y = hero.y + hpad_y + s(10.0, sc);
         let clean_label = if pw >= s(580.0, sc) {
-            "Clean selected files"
+            i18n::tr("Clean selected files")
         } else {
-            "Clean selected"
+            i18n::tr("Clean selected")
         };
+        let rescan_lbl = i18n::tr("Rescan");
         let clean_w = text.measure_width(clean_label, FONT_BODY_LPX, sc, FontRole::UiBold)
             + s(44.0, sc);
-        let rescan_w = text.measure_width("Rescan", FONT_BODY_LPX, sc, FontRole::UiRegular)
+        let rescan_w = text.measure_width(rescan_lbl, FONT_BODY_LPX, sc, FontRole::UiRegular)
             + s(28.0, sc);
         let cta_gap = s(8.0, sc);
 
@@ -2548,7 +2632,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.rescan_btn,
-            "Rescan",
+            rescan_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -2580,7 +2664,7 @@ impl MainDialog {
         let left_max_x = self.layout.rescan_btn.x - s(14.0, sc);
         let eye_y = hero.y + hpad_y;
         let eye_h = s(16.0, sc);
-        let eye_label = "RECLAIMABLE SPACE";
+        let eye_label = i18n::tr("RECLAIMABLE SPACE");
         let eye_w = text.measure_width(eye_label, FONT_TINY_LPX, sc, FontRole::UiBold);
         let eye_base = center_baseline(text, eye_y, eye_h, FONT_TINY_LPX, sc, FontRole::UiBold);
         self.surf.draw_text(
@@ -2597,9 +2681,14 @@ impl MainDialog {
 
         let sel_n = self.selected_count();
         let avail_n = self.available_count();
-        let count_txt = format!("{sel_n}/{avail_n} selected");
+        let count_txt = if i18n::current_locale() == "en" {
+            format!("{sel_n}/{avail_n} selected")
+        } else {
+            format!("{sel_n}/{avail_n}")
+        };
         let count_x = hx + eye_w + s(8.0, sc);
-        if count_x + s(60.0, sc) < left_max_x {
+        let count_w = text.measure_width(&count_txt, FONT_TINY_LPX, sc, FontRole::UiBold) + s(16.0, sc);
+        if count_x + count_w <= left_max_x {
             draw_pill_badge(
                 &mut self.surf,
                 text,
@@ -2635,8 +2724,12 @@ impl MainDialog {
 
         let cap_x = hx + num_w + s(10.0, sc);
         let cap_avail = left_max_x - cap_x;
-        if cap_avail >= s(72.0, sc) {
-            let cap_raw = format!("of {} reclaimable", fmt_size(self.total_free_up_to()));
+        if cap_avail >= s(54.0, sc) {
+            let cap_raw = if i18n::current_locale() == "en" {
+                format!("of {} reclaimable", fmt_size(self.total_free_up_to()))
+            } else {
+                format!("/ {} ({})", fmt_size(self.total_free_up_to()), i18n::tr("Available").to_lowercase())
+            };
             let cap_shown = text.elide_right(&cap_raw, cap_avail, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             let cap_base = num_base - s(2.0, sc);
             self.surf.draw_text(
@@ -2664,10 +2757,10 @@ impl MainDialog {
             .categories
             .iter()
             .filter(|e| e.available && self.ticked.contains(&e.id))
-            .map(|e| (e.name.clone(), self.size_of(e), pal.category_color(&e.id)))
+            .map(|e| (display_cat_name(e), self.size_of(e), pal.category_color(&e.id)))
             .filter(|(_, sz, _)| *sz > 0)
             .collect();
-        segs.sort_by(|a, b| b.1.cmp(&a.1));
+        segs.sort_by_key(|a| std::cmp::Reverse(a.1));
 
         let denom = self.total_free_up_to().max(self.total_ticked()).max(1);
         let inner_bx = hx + bw;
@@ -2696,9 +2789,9 @@ impl MainDialog {
         let leg_base = center_baseline(text, leg_y, leg_h, FONT_TINY_LPX, sc, FontRole::UiRegular);
         if segs.is_empty() {
             let hint = if sel_n > 0 {
-                "Selected categories currently hold 0 bytes."
+                i18n::tr("Selected categories currently hold 0 bytes.")
             } else {
-                "Toggle categories below to choose files to clean."
+                i18n::tr("Toggle categories below to choose files to clean.")
             };
             self.surf.draw_text(
                 text,
@@ -2745,7 +2838,11 @@ impl MainDialog {
                 shown_cnt += 1;
             }
             if segs.len() > shown_cnt && lx + s(38.0, sc) <= hx + hw {
-                let more = format!("+{} more", segs.len() - shown_cnt);
+                let more = if i18n::current_locale() == "en" {
+                    format!("+{} more", segs.len() - shown_cnt)
+                } else {
+                    format!("+{} {}", segs.len() - shown_cnt, i18n::tr("More").to_lowercase())
+                };
                 self.surf.draw_text(
                     text,
                     lx,
@@ -2764,44 +2861,17 @@ impl MainDialog {
 
         // ---- Section Toolbar Row ----
         let tb_h = s(24.0, sc);
-        let sec_label = "Cleanup categories";
-        let sec_w = text.measure_width(sec_label, FONT_BODY_LPX, sc, FontRole::UiBold);
-        let sec_base = center_baseline(text, cy, tb_h, FONT_BODY_LPX, sc, FontRole::UiBold);
-        self.surf.draw_text(
-            text,
-            px,
-            sec_base,
-            px + sec_w + s(4.0, sc),
-            sec_label,
-            FONT_BODY_LPX,
-            sc,
-            FontRole::UiBold,
-            pal.text,
-        );
-        let n_badge = format!("{} items", self.report.categories.len());
-        draw_pill_badge(
-            &mut self.surf,
-            text,
-            px + sec_w + s(8.0, sc),
-            cy + s(2.0, sc),
-            s(20.0, sc),
-            &n_badge,
-            FONT_TINY_LPX,
-            FontRole::UiBold,
-            pal.card2,
-            Some(pal.border),
-            pal.text_muted,
-            sc,
-        );
-
         let sel_entry = self.selected_entry().cloned();
         let view_enabled = sel_entry.as_ref().map(|e| e.view_exists()).unwrap_or(false);
         let g_gap = s(6.0, sc);
-        let view_w = text.measure_width("View files", FONT_SMALL_LPX, sc, FontRole::UiRegular)
+        let view_lbl = i18n::tr("View files");
+        let desel_lbl = i18n::tr("Deselect all");
+        let selall_lbl = i18n::tr("Select all");
+        let view_w = text.measure_width(view_lbl, FONT_SMALL_LPX, sc, FontRole::UiRegular)
             + s(20.0, sc);
-        let desel_w = text.measure_width("Deselect all", FONT_SMALL_LPX, sc, FontRole::UiRegular)
+        let desel_w = text.measure_width(desel_lbl, FONT_SMALL_LPX, sc, FontRole::UiRegular)
             + s(20.0, sc);
-        let selall_w = text.measure_width("Select all", FONT_SMALL_LPX, sc, FontRole::UiRegular)
+        let selall_w = text.measure_width(selall_lbl, FONT_SMALL_LPX, sc, FontRole::UiRegular)
             + s(20.0, sc);
 
         self.layout.view_btn = Rect::new(px + pw - view_w, cy, view_w, tb_h);
@@ -2814,12 +2884,51 @@ impl MainDialog {
             tb_h,
         );
 
+        let sec_label = i18n::tr("Cleanup categories");
+        let sec_w = text.measure_width(sec_label, FONT_BODY_LPX, sc, FontRole::UiBold);
+        let n_badge = if i18n::current_locale() == "en" {
+            format!("{} items", self.report.categories.len())
+        } else {
+            i18n::format_items_count(i18n::current_locale(), self.report.categories.len())
+        };
+        let nb_w = text.measure_width(&n_badge, FONT_TINY_LPX, sc, FontRole::UiBold) + s(16.0, sc);
+        let sec_avail = (self.layout.select_all_btn.x - px - s(8.0, sc)).max(40);
+        let shown_sec = text.elide_right(sec_label, sec_avail, FONT_BODY_LPX, sc, FontRole::UiBold);
+        let sec_base = center_baseline(text, cy, tb_h, FONT_BODY_LPX, sc, FontRole::UiBold);
+        self.surf.draw_text(
+            text,
+            px,
+            sec_base,
+            self.layout.select_all_btn.x - s(4.0, sc),
+            &shown_sec,
+            FONT_BODY_LPX,
+            sc,
+            FontRole::UiBold,
+            pal.text,
+        );
+        if px + sec_w + s(8.0, sc) + nb_w <= self.layout.select_all_btn.x - s(6.0, sc) {
+            draw_pill_badge(
+                &mut self.surf,
+                text,
+                px + sec_w + s(8.0, sc),
+                cy + s(2.0, sc),
+                s(20.0, sc),
+                &n_badge,
+                FONT_TINY_LPX,
+                FontRole::UiBold,
+                pal.card2,
+                Some(pal.border),
+                pal.text_muted,
+                sc,
+            );
+        }
+
         draw_pill_button(
             &mut self.surf,
             text,
             icons,
             self.layout.select_all_btn,
-            "Select all",
+            selall_lbl,
             None,
             ButtonKind::Ghost,
             false,
@@ -2835,7 +2944,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.deselect_all_btn,
-            "Deselect all",
+            desel_lbl,
             None,
             ButtonKind::Ghost,
             false,
@@ -2851,7 +2960,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.view_btn,
-            "View files",
+            view_lbl,
             None,
             ButtonKind::Ghost,
             false,
@@ -3007,7 +3116,11 @@ impl MainDialog {
 
             let sz_val = self.size_of(e);
             let size_str = if e.id == "kernels" && self.kernel_ticks.is_empty() {
-                format!("{} avail", fmt_size(e.offered_kernels_size()))
+                if i18n::current_locale() == "en" {
+                    format!("{} avail", fmt_size(e.offered_kernels_size()))
+                } else {
+                    format!("{} · {}", fmt_size(e.offered_kernels_size()), i18n::tr("Available").to_lowercase())
+                }
             } else {
                 fmt_size(sz_val)
             };
@@ -3049,15 +3162,17 @@ impl MainDialog {
             let pill_h = s(18.0, sc);
             let pill_w = text.measure_width(pill_txt, FONT_TINY_LPX, sc, FontRole::UiBold)
                 + s(16.0, sc);
+            let est_lbl = if i18n::current_locale() == "en" { "Est." } else { "~" };
             let est_w = if e.estimate && e.available {
-                text.measure_width("Est.", FONT_TINY_LPX, sc, FontRole::UiBold) + s(16.0, sc)
+                text.measure_width(est_lbl, FONT_TINY_LPX, sc, FontRole::UiBold) + s(16.0, sc)
             } else {
                 0
             };
             let badges_need = pill_w + s(8.0, sc) + if est_w > 0 { est_w + s(5.0, sc) } else { 0 };
             let name_budget = (mid_w - badges_need).max(s(90.0, sc));
             let name_fg = if e.available { pal.text } else { pal.text_disabled };
-            let shown_name = text.elide_right(&e.name, name_budget, 12.5, sc, FontRole::UiBold);
+            let cname_disp = display_cat_name(e);
+            let shown_name = text.elide_right(&cname_disp, name_budget, 12.5, sc, FontRole::UiBold);
             let shown_name_w = text.measure_width(&shown_name, 12.5, sc, FontRole::UiBold);
             let name_base = center_baseline(text, line1_y, line1_h, 12.5, sc, FontRole::UiBold);
             self.surf.draw_text(
@@ -3097,7 +3212,7 @@ impl MainDialog {
                     bx,
                     line1_y + s(1.0, sc),
                     pill_h,
-                    "Est.",
+                    est_lbl,
                     FONT_TINY_LPX,
                     FontRole::UiBold,
                     pal.card2,
@@ -3109,12 +3224,12 @@ impl MainDialog {
 
             let line2_y = card.y + s(31.0, sc);
             let line2_h = s(18.0, sc);
-            let (desc_src, desc_col) = if !e.available && !e.reason.is_empty() {
-                (e.reason.as_str(), pal.warn_text)
+            let (desc_cow, desc_col) = if !e.available && !e.reason.is_empty() {
+                (strings::tr_dyn(&e.reason), pal.warn_text)
             } else {
-                (e.description.as_str(), pal.text_muted)
+                (strings::tr_dyn(&e.description), pal.text_muted)
             };
-            let shown_desc = text.elide_right(desc_src, mid_w, FONT_SMALL_LPX, sc, FontRole::UiRegular);
+            let shown_desc = text.elide_right(&desc_cow, mid_w, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             let desc_base = center_baseline(text, line2_y, line2_h, FONT_SMALL_LPX, sc, FontRole::UiRegular);
             self.surf.draw_text(
                 text,
@@ -3185,7 +3300,7 @@ impl MainDialog {
                 let dr = Rect::new(px, drawer_y, pw, drawer_h);
                 draw_card(&mut self.surf, dr.x, dr.y, dr.w, dr.h, sc, &pal.tok);
                 let dpad = s(14.0, sc);
-                let lbl = "Keep system journal at:";
+                let lbl = i18n::tr("Keep system journal at:");
                 let lw = text.measure_width(lbl, FONT_BODY_LPX, sc, FontRole::UiBold) + s(12.0, sc);
                 let lb = center_baseline(text, dr.y, dr.h, FONT_BODY_LPX, sc, FontRole::UiBold);
                 self.surf.draw_text(
@@ -3255,7 +3370,7 @@ impl MainDialog {
                 draw_card(&mut self.surf, dr.x, dr.y, dr.w, dr.h, sc, &pal.tok);
                 let dpad = s(12.0, sc);
                 let khdr_h = s(22.0, sc);
-                let kh_title = "Installed kernel versions";
+                let kh_title = i18n::tr("Installed kernel versions");
                 let kh_tw = text.measure_width(kh_title, FONT_SMALL_LPX, sc, FontRole::UiBold);
                 let kh_base = center_baseline(
                     text,
@@ -3276,7 +3391,7 @@ impl MainDialog {
                     FontRole::UiBold,
                     pal.text,
                 );
-                let prot_txt = "Running & fallback protected";
+                let prot_txt = i18n::tr("Running & fallback protected");
                 let prot_w = text.measure_width(prot_txt, FONT_TINY_LPX, sc, FontRole::UiBold)
                     + s(16.0, sc);
                 let prot_x = dr.x + dpad + kh_tw + s(8.0, sc);
@@ -3427,7 +3542,10 @@ impl MainDialog {
         draw_card(&mut self.surf, foot.x, foot.y, foot.w, foot.h, sc, &pal.tok);
 
         let fpad = s(14.0, sc);
-        let close_w = s(84.0, sc);
+        let close_lbl = i18n::t(MsgKey::Close);
+        let close_w = (text.measure_width(close_lbl, FONT_BODY_LPX, sc, FontRole::UiRegular)
+            + s(28.0, sc))
+        .max(s(84.0, sc));
         let close_h = s(30.0, sc);
         self.layout.cancel_btn = Rect::new(
             foot.x + foot.w - fpad - close_w,
@@ -3440,7 +3558,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.cancel_btn,
-            "Close",
+            close_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -3474,7 +3592,7 @@ impl MainDialog {
 
         let s_tx = stog_x + stog_w + s(10.0, sc);
         let s_max_x = self.layout.cancel_btn.x - s(12.0, sc);
-        let s_title = "Storage Sense";
+        let s_title = i18n::tr("Storage Sense");
         let s_tw = text.measure_width(s_title, FONT_BODY_LPX, sc, FontRole::UiBold);
         let s_base1 = center_baseline(
             text,
@@ -3529,7 +3647,7 @@ impl MainDialog {
             );
         }
         let s_sub = text.elide_right(
-            "Auto-empty Recycle Bin items older than 30 days",
+            i18n::tr("Auto-empty Recycle Bin items older than 30 days"),
             (s_max_x - s_tx).max(40),
             FONT_TINY_LPX,
             sc,
@@ -3572,7 +3690,10 @@ impl MainDialog {
         let well_sz = s(42.0, sc);
         let well_r = ModernTokens::radius_px(10, well_sz, well_sz, sc);
         let ic22 = s(22.0, sc) as u32;
-        let btn_w = s(126.0, sc);
+        let clean_up_lbl = i18n::tr("Clean up...");
+        let btn_w = (text.measure_width(clean_up_lbl, FONT_BODY_LPX, sc, FontRole::UiRegular)
+            + s(28.0, sc))
+        .max(s(126.0, sc));
         let btn_h = s(32.0, sc);
 
         // Card 1: Programs and Features
@@ -3607,7 +3728,7 @@ impl MainDialog {
             tx,
             t1_base,
             tx + tw_avail,
-            "Programs and Features",
+            i18n::tr("Programs and Features"),
             13.5,
             sc,
             FontRole::UiBold,
@@ -3620,7 +3741,7 @@ impl MainDialog {
             c1.y + s(44.0, sc),
             tw_avail,
             3,
-            "Free more disk space by removing applications and packages you no longer use.",
+            i18n::tr("Free more disk space by removing applications and packages you no longer use."),
             FONT_BODY_LPX,
             sc,
             FontRole::UiRegular,
@@ -3637,7 +3758,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.programs_btn,
-            "Clean up...",
+            clean_up_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -3690,7 +3811,7 @@ impl MainDialog {
             tx,
             t2_base,
             tx + tw_avail,
-            "System Restore",
+            i18n::tr("System Restore"),
             13.5,
             sc,
             FontRole::UiBold,
@@ -3703,7 +3824,7 @@ impl MainDialog {
             c2.y + s(44.0, sc),
             tw_avail,
             2,
-            "Free more disk space by deleting all but the most recent restore point.",
+            i18n::tr("Free more disk space by deleting all but the most recent restore point."),
             FONT_BODY_LPX,
             sc,
             FontRole::UiRegular,
@@ -3713,10 +3834,14 @@ impl MainDialog {
         let status_y = c2.y + c2.h - s(30.0, sc);
         if self.restore_state.available {
             let n = self.restore_state.delete.len();
-            let st = format!(
-                "{n} older restore point{} can be removed",
-                if n == 1 { "" } else { "s" }
-            );
+            let st = if i18n::current_locale() == "en" {
+                format!(
+                    "{n} older restore point{} can be removed",
+                    if n == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{}: {n}", i18n::tr("System Restore"))
+            };
             draw_pill_badge(
                 &mut self.surf,
                 text,
@@ -3732,8 +3857,9 @@ impl MainDialog {
                 sc,
             );
         } else if !self.restore_state.reason.is_empty() {
+            let reason_tr = strings::tr_dyn(&self.restore_state.reason);
             let shown = text.elide_right(
-                &self.restore_state.reason,
+                &reason_tr,
                 tw_avail,
                 FONT_SMALL_LPX,
                 sc,
@@ -3764,7 +3890,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.restore_btn,
-            "Clean up...",
+            clean_up_lbl,
             None,
             if self.restore_state.available {
                 ButtonKind::Danger
@@ -3781,7 +3907,10 @@ impl MainDialog {
         );
 
         // Bottom Close pill
-        let close_w = s(92.0, sc);
+        let close_lbl = i18n::t(MsgKey::Close);
+        let close_w = (text.measure_width(close_lbl, FONT_BODY_LPX, sc, FontRole::UiRegular)
+            + s(28.0, sc))
+        .max(s(92.0, sc));
         let close_h = s(32.0, sc);
         self.layout.cancel_btn = Rect::new(px + pw - close_w, bottom_y - close_h, close_w, close_h);
         draw_pill_button(
@@ -3789,7 +3918,7 @@ impl MainDialog {
             text,
             icons,
             self.layout.cancel_btn,
-            "Close",
+            close_lbl,
             None,
             ButtonKind::Secondary,
             false,
@@ -4122,7 +4251,7 @@ impl MainDialog {
                         let px = bp.event_x as i32;
                         let py = bp.event_y as i32;
                         if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                            self.handle_wheel(dir, bp.time, px, py, conn, text, icons);
+                            self.handle_wheel(dir, bp.time, (px, py), conn, text, icons);
                             continue;
                         }
                         if bp.detail == 3 {
@@ -4278,27 +4407,23 @@ impl MainDialog {
                                             screen_num,
                                             text,
                                             icons,
-                                            "Programs and Features was not found.",
+                                            i18n::tr("Programs and Features was not found."),
                                             self.scale,
                                             &self.pal,
                                         );
                                     }
                                 }
-                                Hit::RestoreBtn => {
-                                    if self.restore_state.available {
-                                        self.on_clean_restore(conn, screen_num, text, icons);
-                                    }
+                                Hit::RestoreBtn if self.restore_state.available => {
+                                    self.on_clean_restore(conn, screen_num, text, icons);
                                 }
                                 _ => {}
                             }
                         }
                         self.render(conn, text, icons);
                     }
-                    Event::KeyPress(kp) => {
-                        if self.handle_key(conn, screen_num, text, icons, kp.detail) {
-                            quit = true;
-                            break;
-                        }
+                    Event::KeyPress(kp) if self.handle_key(conn, screen_num, text, icons, kp.detail) => {
+                        quit = true;
+                        break;
                     }
                     _ => {}
                 }
@@ -4325,12 +4450,12 @@ impl MainDialog {
         &mut self,
         dir: i32,
         time: u32,
-        px: i32,
-        py: i32,
+        pos: (i32, i32),
         conn: &RustConnection,
         text: &mut TextEngine,
         icons: &mut IconCache,
     ) {
+        let (px, py) = pos;
         if self.tab != ActiveTab::DiskCleanup {
             return;
         }
@@ -4518,21 +4643,21 @@ impl MainDialog {
         let can_toggle = sel.as_ref().map(|e| e.available).unwrap_or(false);
 
         let mut items = vec![
-            MenuItem::action("toggle", "Toggle Selected Category")
+            MenuItem::action("toggle", i18n::tr("Toggle Selected Category"))
                 .with_shortcut("Space")
                 .with_enabled(can_toggle),
-            MenuItem::action("select_all", "Select All Available"),
-            MenuItem::action("deselect_all", "Deselect All"),
+            MenuItem::action("select_all", i18n::tr("Select All Available")),
+            MenuItem::action("deselect_all", i18n::tr("Deselect All")),
             MenuItem::Separator,
-            MenuItem::action("view", "View Files").with_enabled(can_view),
-            MenuItem::action("rescan", "Rescan Drive").with_shortcut("F5"),
+            MenuItem::action("view", i18n::tr("View Files")).with_enabled(can_view),
+            MenuItem::action("rescan", i18n::tr("Rescan Drive")).with_shortcut("F5"),
         ];
         if !self.report.system {
-            items.push(MenuItem::action("system", "Clean up system files"));
+            items.push(MenuItem::action("system", i18n::tr("Clean up system files")));
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("shortcuts", "Keyboard Shortcuts"));
-        items.push(MenuItem::action("about", "About Disk Cleanup").with_shortcut("F1"));
+        items.push(MenuItem::action("shortcuts", i18n::tr("Keyboard Shortcuts")));
+        items.push(MenuItem::action("about", i18n::tr("About Disk Cleanup")).with_shortcut("F1"));
 
         let surf_ref = &self.surf;
         let win = self.win;
@@ -4587,18 +4712,18 @@ impl MainDialog {
                     text,
                     self.scale,
                     self.pal.light,
-                    "Disk Cleanup — Keyboard Shortcuts",
+                    i18n::tr("Disk Cleanup — Keyboard Shortcuts"),
                     &[(
-                        "Navigation & Actions",
+                        i18n::tr("Navigation & Actions"),
                         &[
-                            ("Up / Down", "Move selection across category cards"),
-                            ("Home / End", "Jump to first / last category"),
-                            ("Space", "Toggle selected category"),
-                            ("F5", "Rescan drive"),
-                            ("Tab", "Switch Disk Cleanup / More Options tab"),
-                            ("Enter", "Clean selected categories"),
-                            ("Esc", "Close Disk Cleanup"),
-                            ("F1", "About Disk Cleanup"),
+                            (i18n::tr("Up / Down"), i18n::tr("Move selection across category cards")),
+                            ("Home / End", i18n::tr("Jump to first / last category")),
+                            ("Space", i18n::tr("Toggle selected category")),
+                            ("F5", i18n::tr("Rescan drive")),
+                            ("Tab", i18n::tr("Switch Disk Cleanup / More Options tab")),
+                            ("Enter", i18n::tr("Clean selected categories")),
+                            ("Esc", i18n::tr("Close Disk Cleanup")),
+                            ("F1", i18n::tr("About Disk Cleanup")),
                         ],
                     )],
                     &mut repaint,
@@ -4624,19 +4749,19 @@ impl MainDialog {
             self.scale,
             self.pal.light,
             &AboutInfo {
-                app_name: NAME,
+                app_name: i18n::tr(NAME),
                 version: VERSION,
-                summary: "Reclaim disk space safely across user caches, Recycle Bin, logs, packages, and old kernels.",
+                summary: i18n::tr("Reclaim disk space safely across user caches, Recycle Bin, logs, packages, and old kernels."),
                 bullets: &[
-                    "Fenced O_NOFOLLOW deletion guard (never crosses mounts or follows symlinks out)",
-                    "System cleanup via polkit-authorized io.github.nfuaos.Cleanup1 helper",
-                    "Storage Sense automatic Recycle Bin cleanup (>30 days) and Restore Points cleanup",
+                    i18n::tr("Fenced O_NOFOLLOW deletion guard (never crosses mounts or follows symlinks out)"),
+                    i18n::tr("System cleanup via polkit-authorized io.github.nfuaos.Cleanup1 helper"),
+                    i18n::tr("Storage Sense automatic Recycle Bin cleanup (>30 days) and Restore Points cleanup"),
                 ],
                 shortcuts: &[
-                    ("Space", "Toggle selected category"),
-                    ("F5", "Rescan drive"),
-                    ("Enter", "Confirm & delete selected files"),
-                    ("Esc", "Close Disk Cleanup"),
+                    ("Space", i18n::tr("Toggle selected category")),
+                    ("F5", i18n::tr("Rescan drive")),
+                    ("Enter", i18n::tr("Confirm & delete selected files")),
+                    ("Esc", i18n::tr("Close Disk Cleanup")),
                 ],
                 footer: "NFUA OS",
             },
@@ -4652,7 +4777,8 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            show_message_box(conn, screen_num, text, icons, why, self.scale, &self.pal);
+            let why_tr = strings::tr_dyn(why);
+            show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             self.render(conn, text, icons);
             return;
         }
@@ -4668,7 +4794,8 @@ impl MainDialog {
             }
             Err(e) => {
                 self.refresh_sense_ui();
-                show_message_box(conn, screen_num, text, icons, &e, self.scale, &self.pal);
+                let tr_e = strings::tr_dyn(&e);
+                show_message_box(conn, screen_num, text, icons, &tr_e, self.scale, &self.pal);
                 self.render(conn, text, icons);
             }
         }
@@ -4682,19 +4809,29 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            show_message_box(conn, screen_num, text, icons, why, self.scale, &self.pal);
+            let why_tr = strings::tr_dyn(why);
+            show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return;
         }
         if !dbus_client::installed(None) {
+            let msg = if i18n::current_locale() == "en" {
+                format!(
+                    "The system part of {NAME} is not installed, so system files cannot be cleaned yet. \
+                     It is installed with the program's installer (install.py --helper)."
+                )
+            } else {
+                format!(
+                    "{}: {}",
+                    i18n::tr(NAME),
+                    i18n::tr("the system part is not installed")
+                )
+            };
             show_message_box(
                 conn,
                 screen_num,
                 text,
                 icons,
-                &format!(
-                    "The system part of {NAME} is not installed, so system files cannot be cleaned yet. \
-                     It is installed with the program's installer (install.py --helper)."
-                ),
+                &msg,
                 self.scale,
                 &self.pal,
             );
@@ -4704,10 +4841,10 @@ impl MainDialog {
         let auth_res = match CleanupClient::connect(None) {
             Ok(c) => match c.authorize() {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(dbus_client::MSG_NOT_AUTHORIZED.to_string()),
-                Err(e) => Err(e.words()),
+                Ok(false) => Err(i18n::tr(dbus_client::MSG_NOT_AUTHORIZED).to_string()),
+                Err(e) => Err(strings::tr_dyn(&e.words()).into_owned()),
             },
-            Err(e) => Err(e.words()),
+            Err(e) => Err(strings::tr_dyn(&e.words()).into_owned()),
         };
         self.cursors.set(conn, self.win.window, CursorKind::Arrow);
 
@@ -4757,27 +4894,36 @@ impl MainDialog {
             return true;
         }
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            show_message_box(conn, screen_num, text, icons, why, self.scale, &self.pal);
+            let why_tr = strings::tr_dyn(why);
+            show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return false;
         }
 
         let mut warnings = Vec::new();
         if chosen.iter().any(|e| e.id == "trash") {
             warnings.push(
-                "Everything in the Recycle Bin is deleted for good and cannot be restored."
+                i18n::tr("Everything in the Recycle Bin is deleted for good and cannot be restored.")
                     .to_string(),
             );
         }
         if let Some(kcat) = chosen.iter().find(|e| e.id == "kernels") {
             for k in kcat.kernels() {
                 if self.kernel_ticks.contains(&k.version) {
-                    let mut w = format!(
-                        "Kernel {} and its {} packages are removed.",
-                        k.version,
-                        k.packages.len()
-                    );
+                    let mut w = if i18n::current_locale() == "en" {
+                        format!(
+                            "Kernel {} and its {} packages are removed.",
+                            k.version,
+                            k.packages.len()
+                        )
+                    } else {
+                        format!("{} ({})", k.version, k.packages.len())
+                    };
                     if k.newest {
-                        w.push_str(" It is the newest kernel: the next start uses an older one.");
+                        w.push(' ');
+                        w.push_str(
+                            i18n::tr(" It is the newest kernel: the next start uses an older one.")
+                                .trim(),
+                        );
                     }
                     warnings.push(w);
                 }
@@ -4789,10 +4935,10 @@ impl MainDialog {
             screen_num,
             text,
             icons,
-            "Are you sure you want to permanently delete these files?",
+            i18n::tr("Are you sure you want to permanently delete these files?"),
             None,
             &warnings,
-            "Delete Files",
+            i18n::tr("Delete Files"),
             false,
             self.scale,
             &self.pal,
@@ -4852,17 +4998,19 @@ impl MainDialog {
         icons: &mut IconCache,
     ) {
         if let Some(why) = gate::refusal(Some(&self.ctx.env)) {
-            show_message_box(conn, screen_num, text, icons, why, self.scale, &self.pal);
+            let why_tr = strings::tr_dyn(why);
+            show_message_box(conn, screen_num, text, icons, &why_tr, self.scale, &self.pal);
             return;
         }
         self.restore_state = restore::state();
         if !self.restore_state.available {
+            let reason_tr = strings::tr_dyn(&self.restore_state.reason);
             show_message_box(
                 conn,
                 screen_num,
                 text,
                 icons,
-                &self.restore_state.reason,
+                &reason_tr,
                 self.scale,
                 &self.pal,
             );
@@ -4875,11 +5023,15 @@ impl MainDialog {
             .as_ref()
             .filter(|p| !p.description.is_empty())
             .map(|p| p.description.as_str())
-            .unwrap_or("The newest point");
-        let sub = format!(
-            "{n} restore point{} will be deleted. \"{newest_desc}\" is kept.",
-            if n == 1 { "" } else { "s" }
-        );
+            .unwrap_or_else(|| i18n::tr("The newest point"));
+        let sub = if i18n::current_locale() == "en" {
+            format!(
+                "{n} restore point{} will be deleted. \"{newest_desc}\" is kept.",
+                if n == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("{} ({n}) — \"{newest_desc}\"", i18n::tr("System Restore"))
+        };
         let mut warnings: Vec<String> = self
             .restore_state
             .pinned
@@ -4890,20 +5042,26 @@ impl MainDialog {
                 } else {
                     &p.description
                 };
-                format!("\"{label}\" is pinned and is deleted too.")
+                if i18n::current_locale() == "en" {
+                    format!("\"{label}\" is pinned and is deleted too.")
+                } else {
+                    format!("• {label}")
+                }
             })
             .collect();
-        warnings.push("The system can no longer be restored to the deleted points.".to_string());
+        warnings.push(
+            i18n::tr("The system can no longer be restored to the deleted points.").to_string(),
+        );
 
         let ok = show_warning_confirm(
             conn,
             screen_num,
             text,
             icons,
-            "Are you sure you want to delete all but the most recent restore point?",
+            i18n::tr("Are you sure you want to delete all but the most recent restore point?"),
             Some(&sub),
             &warnings,
-            "Delete",
+            i18n::t(MsgKey::Delete),
             true,
             self.scale,
             &self.pal,
@@ -4915,7 +5073,8 @@ impl MainDialog {
         let (_ok, msg) = restore::delete_all_but_newest(&self.restore_state.delete);
         self.cursors.set(conn, self.win.window, CursorKind::Arrow);
         self.restore_state = restore::state();
-        show_message_box(conn, screen_num, text, icons, &msg, self.scale, &self.pal);
+        let msg_tr = strings::tr_dyn(&msg);
+        show_message_box(conn, screen_num, text, icons, &msg_tr, self.scale, &self.pal);
     }
 
     fn cleanup(&mut self, conn: &RustConnection) {

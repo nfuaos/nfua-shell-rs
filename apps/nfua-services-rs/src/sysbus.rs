@@ -6,8 +6,11 @@
 //!   natively (zero `sudo`, zero `pkexec`).
 //! - Writes/removes system recovery drop-ins via `StartTransientUnit` matching `sysbus.py`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +18,7 @@ use zbus::blocking::Connection;
 use zbus::proxy::MethodFlags;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::protect::{in_harness, Scope};
+use crate::protect::{self, in_harness, Scope};
 
 pub const DEST: &str = "org.freedesktop.systemd1";
 pub const PATH: &str = "/org/freedesktop/systemd1";
@@ -63,12 +66,94 @@ remove) rm -f -- "$path"
 *) exit 2;;
 esac"#;
 
+fn extract_unix_socket_path(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed.contains([';', '\0', '%', '\n', '\r', ','])
+    {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("unix:path=")?;
+    if rest.is_empty() || !rest.starts_with('/') {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+fn is_real_bus_socket_path(path: &Path) -> bool {
+    let real_system = [
+        Path::new("/run/dbus/system_bus_socket"),
+        Path::new("/var/run/dbus/system_bus_socket"),
+    ];
+    if real_system.iter().any(|p| path == *p || path.starts_with("/run/dbus/") || path.starts_with("/var/run/dbus/")) {
+        return true;
+    }
+    if path.starts_with("/run/user/") && path.file_name().is_some_and(|n| n == "bus") {
+        return true;
+    }
+    for var in ["DBUS_SYSTEM_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Ok(val) = env::var(var) {
+            for part in val.split(';') {
+                if let Some(p_str) = part.trim().strip_prefix("unix:path=").and_then(|r| r.split(',').next()) {
+                    let p = Path::new(p_str);
+                    if path == p || fs::canonicalize(p).ok().as_deref() == Some(path) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validate a stand-in D-Bus socket address so real system/user D-Bus sockets (or symlinks /
+/// D-Bus multi-address fallbacks pointing at them) can never bypass the read-only gate.
+pub fn validate_stand_in_address(raw: &str) -> Result<String, String> {
+    let Some(sock_str) = extract_unix_socket_path(raw) else {
+        return Err("stand-in bus address must be a single unix:path=/... socket".into());
+    };
+    let sock_path = Path::new(&sock_str);
+    if is_real_bus_socket_path(sock_path) {
+        return Err("stand-in bus address cannot point to a real system or user D-Bus socket".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() {
+            return Err("stand-in bus socket cannot be a symlink".into());
+        }
+        // SAFETY: `geteuid()` always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && meta.uid() != euid {
+            return Err("stand-in bus socket must be owned by the current user".into());
+        }
+    }
+    let canonical = match fs::canonicalize(sock_path) {
+        Ok(c) => c,
+        Err(_) => {
+            let Some(parent) = sock_path.parent() else {
+                return Err("stand-in bus path has no parent directory".into());
+            };
+            let Some(fname) = sock_path.file_name() else {
+                return Err("stand-in bus path has no socket name".into());
+            };
+            let Ok(parent_c) = fs::canonicalize(parent) else {
+                return Err("stand-in bus directory does not exist".into());
+            };
+            parent_c.join(fname)
+        }
+    };
+    if is_real_bus_socket_path(&canonical) {
+        return Err("stand-in bus address resolves to a real system or user D-Bus socket".into());
+    }
+    Ok(format!("unix:path={sock_str}"))
+}
+
 pub fn stand_in_address(scope: Scope) -> Option<String> {
     let key = match scope {
         Scope::System => "NFUA_SERVICES_SYSTEM_ADDRESS",
         Scope::User => "NFUA_SERVICES_USER_ADDRESS",
     };
-    env::var(key).ok().filter(|v| !v.trim().is_empty())
+    let raw = env::var(key).ok().filter(|v| !v.trim().is_empty())?;
+    validate_stand_in_address(&raw).ok()
 }
 
 pub fn format_dbus_error(err: &str) -> String {
@@ -181,7 +266,8 @@ impl Manager {
             return Ok(c.clone());
         }
         let c = if let Some(addr) = &self.address {
-            zbus::blocking::connection::Builder::address(addr.as_str())
+            let safe_addr = validate_stand_in_address(addr)?;
+            zbus::blocking::connection::Builder::address(safe_addr.as_str())
                 .map_err(|e| format!("invalid address: {e}"))?
                 .build()
                 .map_err(|e| format!("bus connect failed: {e}"))?
@@ -338,7 +424,79 @@ impl Manager {
         self.scope == Scope::System
     }
 
+    pub fn find_start_conflict(&self, name: &str) -> Option<(String, String)> {
+        const PULL_KEYS: &[&str] = &["Requires", "Requisite", "Wants", "BindsTo", "Upholds"];
+        const MAX_VISITED: usize = 256;
+
+        fn prop_vec(map: &HashMap<String, OwnedValue>, key: &str) -> Vec<String> {
+            map.get(key)
+                .and_then(|v| Vec::<String>::try_from(v.try_clone().ok()?).ok())
+                .unwrap_or_default()
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut checked_aliases: HashSet<String> = HashSet::new();
+        visited.insert(name.to_string());
+        queue.push_back(name.to_string());
+
+        while let Some(cur) = queue.pop_front() {
+            let Ok(Some(upath)) = self.unit_path(&cur, true) else {
+                continue;
+            };
+            let Ok(uprops) = self.get_all_props(&upath, UNIT_IFACE) else {
+                continue;
+            };
+
+            let mut conflicts = prop_vec(&uprops, "Conflicts");
+            conflicts.extend(prop_vec(&uprops, "ConflictedBy"));
+            // Pass 1: direct pattern match against stop-blocked unit names.
+            for target in &conflicts {
+                if let Some(why) = protect::hard_blocks(self.scope, target).get("stop") {
+                    return Some((target.clone(), why.clone()));
+                }
+            }
+            // Pass 2: resolve Names on already-loaded conflicting units in case an alias matched.
+            for target in conflicts {
+                if !checked_aliases.insert(target.clone()) {
+                    continue;
+                }
+                if let Ok(Some(tpath)) = self.unit_path(&target, false) {
+                    if let Ok(tprops) = self.get_all_props(&tpath, UNIT_IFACE) {
+                        let tnames = prop_vec(&tprops, "Names");
+                        let refs: Vec<&str> = tnames.iter().map(String::as_str).collect();
+                        if let Some(why) = protect::hard_blocks_for(self.scope, &refs).get("stop") {
+                            return Some((target, why.clone()));
+                        }
+                    }
+                }
+            }
+
+            for pk in PULL_KEYS {
+                for dep in prop_vec(&uprops, pk) {
+                    if visited.len() >= MAX_VISITED {
+                        break;
+                    }
+                    if visited.insert(dep.clone()) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn ensure_no_start_conflict(&self, name: &str) -> Result<(), String> {
+        if let Some((blocked_unit, why)) = self.find_start_conflict(name) {
+            return Err(protect::blocked_text(&format!(
+                "starting {name} conflicts with {blocked_unit} ({why})"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn start_unit(&self, name: &str) -> Result<(), String> {
+        self.ensure_no_start_conflict(name)?;
         let _: OwnedObjectPath = self.call_raw(
             PATH,
             MANAGER,
@@ -361,6 +519,7 @@ impl Manager {
     }
 
     pub fn restart_unit(&self, name: &str) -> Result<(), String> {
+        self.ensure_no_start_conflict(name)?;
         let _: OwnedObjectPath = self.call_raw(
             PATH,
             MANAGER,
@@ -552,5 +711,37 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"[Service]\nRestart=on-failure\n"), "W1NlcnZpY2VdClJlc3RhcnQ9b24tZmFpbHVyZQo=");
+    }
+
+    #[test]
+    fn test_stand_in_address_validation_blocks_real_bus_and_symlinks() {
+        let uid = unsafe { libc::geteuid() };
+        assert!(validate_stand_in_address("unix:path=/run/dbus/system_bus_socket").is_err());
+        assert!(validate_stand_in_address("unix:path=/var/run/dbus/system_bus_socket").is_err());
+        assert!(validate_stand_in_address(&format!("unix:path=/run/user/{uid}/bus")).is_err());
+        assert!(validate_stand_in_address("unix:path=/tmp/ok.sock;unix:path=/run/dbus/system_bus_socket").is_err());
+        assert!(validate_stand_in_address("unix:path=/tmp/%2frun%2fdbus").is_err());
+        assert!(validate_stand_in_address("unix:abstract=/tmp/fake").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("nfua-svc-bus-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sock = tmp.join("fake.sock");
+        assert!(validate_stand_in_address(&format!("unix:path={}", sock.display())).is_ok());
+        let link = tmp.join("evil-link.sock");
+        let _ = std::os::unix::fs::symlink("/run/dbus/system_bus_socket", &link);
+        assert!(validate_stand_in_address(&format!("unix:path={}", link.display())).is_err());
+
+        // Attempting to point NFUA_SERVICES_SYSTEM_ADDRESS at the real system bus socket
+        // must NOT mark Manager as fake or disable change_gate().
+        env::set_var("NFUA_SERVICES_SYSTEM_ADDRESS", "unix:path=/run/dbus/system_bus_socket");
+        env::set_var("NFUA_SERVICES_READONLY", "1");
+        let m = Manager::new(Scope::System);
+        assert!(!m.is_fake());
+        assert!(protect::change_gate(m.is_fake()).is_some());
+        env::remove_var("NFUA_SERVICES_SYSTEM_ADDRESS");
+        env::remove_var("NFUA_SERVICES_READONLY");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

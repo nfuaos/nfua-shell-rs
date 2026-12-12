@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use zbus::blocking::connection::Builder as BusBuilder;
+use nfua_common_rs::i18n;
 use zbus::blocking::Connection as BusConn;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -95,6 +95,9 @@ struct TrayShared {
     dirty_tip: bool,
 }
 
+type TrayPixmapEntry = (i32, i32, Vec<u8>);
+type TrayToolTip = (String, Vec<TrayPixmapEntry>, String, String);
+
 struct SniObject {
     shared: Arc<Mutex<TrayShared>>,
     tx: mpsc::Sender<TrayEvent>,
@@ -125,7 +128,7 @@ impl SniObject {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        "Task Manager".into()
+        i18n::tr("Task Manager").into()
     }
 
     #[zbus(property)]
@@ -182,12 +185,12 @@ impl SniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> TrayToolTip {
         let tip = self
             .shared
             .lock()
             .map(|g| g.tooltip.clone())
-            .unwrap_or_else(|_| "Task Manager".into());
+            .unwrap_or_else(|_| i18n::tr("Task Manager").into());
         (String::new(), Vec::new(), tip, String::new())
     }
 
@@ -256,6 +259,42 @@ fn watcher_recheck_interval(registered: bool) -> Duration {
     }
 }
 
+/// Subscribe to `NameOwnerChanged` for the StatusNotifierWatcher name only and raise
+/// `flag` + poke the worker on every change. Returns the task (cancelled on drop), or `None`
+/// if the subscription failed (the worker then falls back to periodic polling).
+fn spawn_watcher_owner_watch(
+    conn: &zbus::blocking::Connection,
+    flag: &Arc<AtomicBool>,
+    notify: mpsc::Sender<()>,
+) -> Option<zbus::Task<()>> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .ok()?
+        .interface("org.freedesktop.DBus")
+        .ok()?
+        .member("NameOwnerChanged")
+        .ok()?
+        .arg(0, "org.kde.StatusNotifierWatcher")
+        .ok()?
+        .build();
+    let inner = conn.inner();
+    let mut stream = zbus::block_on(zbus::MessageStream::for_match_rule(rule, inner, Some(4))).ok()?;
+    let flag = Arc::clone(flag);
+    Some(inner.executor().spawn(
+        async move {
+            use futures_lite::StreamExt;
+            while let Some(Ok(_)) = stream.next().await {
+                flag.store(true, Ordering::SeqCst);
+                if notify.send(()).is_err() {
+                    break;
+                }
+            }
+        },
+        "sni-watcher-owner",
+    ))
+}
+
 impl TrayHandle {
     pub fn start(initial_samples: &[f32], initial_tip: String) -> Option<Self> {
         let mut fds = [-1 as libc::c_int; 2];
@@ -279,6 +318,7 @@ impl TrayHandle {
 
         let shared_t = Arc::clone(&shared);
         let stop_t = Arc::clone(&stop);
+        let notify_sig = notify.clone();
         let svc_t = service_name.clone();
 
         let worker = thread::Builder::new()
@@ -289,7 +329,7 @@ impl TrayHandle {
                     tx,
                     wake_tx,
                 };
-                let Ok(builder) = BusBuilder::session() else { return };
+                let Ok(builder) = crate::bus::session_builder() else { return };
                 let Ok(builder) = builder.name(svc_t.as_str()) else { return };
                 let builder = builder.allow_name_replacements(false).replace_existing_names(false);
                 let Ok(builder) = builder.serve_at("/StatusNotifierItem", obj) else { return };
@@ -307,8 +347,14 @@ impl TrayHandle {
                     .and_then(|m| m.body().deserialize::<String>().ok())
                 };
 
+                // Narrow NameOwnerChanged(arg0 = watcher) subscription: a taskbar (re)start wakes
+                // this worker instead of a GetNameOwner poll every few seconds. The task runs on
+                // the connection's own executor thread and is cancelled when dropped below.
+                let owner_changed = Arc::new(AtomicBool::new(false));
+                let owner_watch = spawn_watcher_owner_watch(&conn, &owner_changed, notify_sig);
+
                 let mut registered = register_with_watcher(&conn, &svc_t);
-                let mut watcher_owner = if registered {
+                let mut watcher_owner = if registered || owner_watch.is_some() {
                     query_watcher_owner(&conn)
                 } else {
                     None
@@ -316,13 +362,22 @@ impl TrayHandle {
                 let mut last_reg_try = Instant::now();
 
                 while !stop_t.load(Ordering::Relaxed) {
-                    if last_reg_try.elapsed() >= watcher_recheck_interval(registered) {
+                    let signalled = owner_changed.swap(false, Ordering::SeqCst);
+                    let poll_due = owner_watch.is_none()
+                        || (!registered && watcher_owner.is_some());
+                    if signalled
+                        || (poll_due && last_reg_try.elapsed() >= watcher_recheck_interval(registered))
+                    {
                         last_reg_try = Instant::now();
                         let cur_owner = query_watcher_owner(&conn);
-                        if !registered || (cur_owner.is_some() && cur_owner != watcher_owner) {
+                        if cur_owner.is_some()
+                            && (!registered || cur_owner != watcher_owner || signalled)
+                        {
                             registered = register_with_watcher(&conn, &svc_t);
-                            watcher_owner = if registered { cur_owner } else { None };
+                        } else if cur_owner.is_none() {
+                            registered = false;
                         }
+                        watcher_owner = cur_owner;
                     }
 
                     let (emit_icon, emit_tip) = if let Ok(mut g) = shared_t.lock() {
@@ -335,7 +390,7 @@ impl TrayHandle {
                         (false, false)
                     };
 
-                    if emit_icon || emit_tip {
+                    if registered && (emit_icon || emit_tip) {
                         if let Ok(iface_ref) =
                             conn.object_server().interface::<_, SniObject>("/StatusNotifierItem")
                         {
@@ -349,14 +404,23 @@ impl TrayHandle {
                         }
                     }
 
-                    // Sleep until the next change / shutdown, or the next watcher re-check.
-                    let wait = watcher_recheck_interval(registered).saturating_sub(last_reg_try.elapsed());
-                    match notify_rx.recv_timeout(wait.max(Duration::from_millis(10))) {
+                    // Sleep until the next change / shutdown / watcher owner change. Only poll the
+                    // watcher when the subscription failed or a present watcher refused us.
+                    let poll_due = owner_watch.is_none() || (!registered && watcher_owner.is_some());
+                    let res = if poll_due {
+                        let wait = watcher_recheck_interval(registered)
+                            .saturating_sub(last_reg_try.elapsed());
+                        notify_rx.recv_timeout(wait.max(Duration::from_millis(10)))
+                    } else {
+                        notify_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    match res {
                         Ok(()) => while notify_rx.try_recv().is_ok() {},
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                drop(owner_watch);
                 // Dropping `conn` automatically unregisters our D-Bus bus name!
             })
             .ok();

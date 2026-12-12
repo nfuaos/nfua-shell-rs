@@ -155,10 +155,22 @@ impl FluentFace {
                 libc::c_long,
                 *mut *mut libc::c_void,
             ) -> i32 = std::mem::transmute(sym(b"FT_New_Face\0")?);
-            let set_pixel_sizes = std::mem::transmute(sym(b"FT_Set_Pixel_Sizes\0")?);
-            let get_char_index = std::mem::transmute(sym(b"FT_Get_Char_Index\0")?);
-            let load_glyph = std::mem::transmute(sym(b"FT_Load_Glyph\0")?);
-            let render_glyph = std::mem::transmute(sym(b"FT_Render_Glyph\0")?);
+            let set_pixel_sizes = std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> i32,
+            >(sym(b"FT_Set_Pixel_Sizes\0")?);
+            let get_char_index = std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32,
+            >(sym(b"FT_Get_Char_Index\0")?);
+            let load_glyph = std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> i32,
+            >(sym(b"FT_Load_Glyph\0")?);
+            let render_glyph = std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(*mut libc::c_void, u32) -> i32,
+            >(sym(b"FT_Render_Glyph\0")?);
             let done_face: unsafe extern "C" fn(*mut libc::c_void) -> i32 =
                 std::mem::transmute(sym(b"FT_Done_Face\0")?);
             let done_freetype: unsafe extern "C" fn(*mut libc::c_void) -> i32 =
@@ -372,7 +384,7 @@ impl Pictures {
 }
 
 fn tint_rgba(pix: &mut IconPixmap, rgb: (u8, u8, u8)) {
-    for px in pix.rgba.chunks_exact_mut(4) {
+    for px in pix.rgba.as_chunks_mut::<4>().0 {
         if px[3] > 0 {
             px[0] = rgb.0;
             px[1] = rgb.1;
@@ -437,13 +449,11 @@ fn put_aa(buf: &mut [u8], size: u32, x: i32, y: i32, rgb: (u8, u8, u8), alpha: f
 fn draw_box_outline(
     buf: &mut [u8],
     size: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    bounds: (f32, f32, f32, f32),
     stroke: f32,
     rgb: (u8, u8, u8),
 ) {
+    let (x0, y0, x1, y1) = bounds;
     let s = size as f32;
     let px0 = (x0 * s).round() as i32;
     let py0 = (y0 * s).round() as i32;
@@ -502,18 +512,18 @@ fn render_fallback(slot: &str, size: u32, rgb: (u8, u8, u8)) -> IconPixmap {
     let st = 0.065;
     match slot {
         "devices.computer" => {
-            draw_box_outline(&mut buf, size, 0.14, 0.14, 0.44, 0.84, st, rgb);
-            draw_box_outline(&mut buf, size, 0.36, 0.28, 0.88, 0.72, st, rgb);
+            draw_box_outline(&mut buf, size, (0.14, 0.14, 0.44, 0.84), st, rgb);
+            draw_box_outline(&mut buf, size, (0.36, 0.28, 0.88, 0.72), st, rgb);
             draw_box_fill(&mut buf, size, 0.56, 0.72, 0.68, 0.84, rgb);
             draw_box_fill(&mut buf, size, 0.46, 0.80, 0.78, 0.86, rgb);
         }
         "devices.monitor" => {
-            draw_box_outline(&mut buf, size, 0.12, 0.18, 0.88, 0.70, st, rgb);
+            draw_box_outline(&mut buf, size, (0.12, 0.18, 0.88, 0.70), st, rgb);
             draw_box_fill(&mut buf, size, 0.44, 0.70, 0.56, 0.82, rgb);
             draw_box_fill(&mut buf, size, 0.32, 0.79, 0.68, 0.85, rgb);
         }
         "devices.keyboard" => {
-            draw_box_outline(&mut buf, size, 0.10, 0.28, 0.90, 0.72, st, rgb);
+            draw_box_outline(&mut buf, size, (0.10, 0.28, 0.90, 0.72), st, rgb);
             for col in 0..5 {
                 let x = 0.20 + col as f32 * 0.13;
                 draw_box_fill(&mut buf, size, x, 0.39, x + 0.07, 0.46, rgb);
@@ -522,11 +532,11 @@ fn render_fallback(slot: &str, size: u32, rgb: (u8, u8, u8)) -> IconPixmap {
             draw_box_fill(&mut buf, size, 0.28, 0.60, 0.72, 0.65, rgb);
         }
         "devices.mouse" => {
-            draw_box_outline(&mut buf, size, 0.30, 0.14, 0.70, 0.86, st, rgb);
+            draw_box_outline(&mut buf, size, (0.30, 0.14, 0.70, 0.86), st, rgb);
             draw_box_fill(&mut buf, size, 0.47, 0.24, 0.53, 0.42, rgb);
         }
         "devices.gamepad" => {
-            draw_box_outline(&mut buf, size, 0.12, 0.28, 0.88, 0.74, st, rgb);
+            draw_box_outline(&mut buf, size, (0.12, 0.28, 0.88, 0.74), st, rgb);
             draw_box_fill(&mut buf, size, 0.28, 0.42, 0.34, 0.60, rgb);
             draw_box_fill(&mut buf, size, 0.22, 0.48, 0.40, 0.54, rgb);
             draw_ring(&mut buf, size, 0.66, 0.46, 0.05, 0.05, rgb);
@@ -534,25 +544,25 @@ fn render_fallback(slot: &str, size: u32, rgb: (u8, u8, u8)) -> IconPixmap {
         }
         "devices.headset" => {
             draw_ring(&mut buf, size, 0.50, 0.50, 0.34, st, rgb);
-            draw_box_outline(&mut buf, size, 0.14, 0.50, 0.30, 0.82, st, rgb);
-            draw_box_outline(&mut buf, size, 0.70, 0.50, 0.86, 0.82, st, rgb);
+            draw_box_outline(&mut buf, size, (0.14, 0.50, 0.30, 0.82), st, rgb);
+            draw_box_outline(&mut buf, size, (0.70, 0.50, 0.86, 0.82), st, rgb);
         }
         "devices.phone" => {
-            draw_box_outline(&mut buf, size, 0.28, 0.12, 0.72, 0.88, st, rgb);
+            draw_box_outline(&mut buf, size, (0.28, 0.12, 0.72, 0.88), st, rgb);
             draw_box_fill(&mut buf, size, 0.42, 0.74, 0.58, 0.79, rgb);
         }
         "devices.storage" => {
-            draw_box_outline(&mut buf, size, 0.34, 0.12, 0.66, 0.34, st, rgb);
-            draw_box_outline(&mut buf, size, 0.26, 0.32, 0.74, 0.88, st, rgb);
+            draw_box_outline(&mut buf, size, (0.34, 0.12, 0.66, 0.34), st, rgb);
+            draw_box_outline(&mut buf, size, (0.26, 0.32, 0.74, 0.88), st, rgb);
         }
         "devices.camera" | "devices.webcam" => {
-            draw_box_outline(&mut buf, size, 0.12, 0.26, 0.88, 0.78, st, rgb);
+            draw_box_outline(&mut buf, size, (0.12, 0.26, 0.88, 0.78), st, rgb);
             draw_ring(&mut buf, size, 0.50, 0.52, 0.16, st, rgb);
         }
         "devices.printer" | "devices.app" | "devices.printer_pdf" => {
-            draw_box_outline(&mut buf, size, 0.26, 0.14, 0.74, 0.36, st, rgb);
-            draw_box_outline(&mut buf, size, 0.14, 0.32, 0.86, 0.70, st, rgb);
-            draw_box_outline(&mut buf, size, 0.26, 0.54, 0.74, 0.86, st, rgb);
+            draw_box_outline(&mut buf, size, (0.26, 0.14, 0.74, 0.36), st, rgb);
+            draw_box_outline(&mut buf, size, (0.14, 0.32, 0.86, 0.70), st, rgb);
+            draw_box_outline(&mut buf, size, (0.26, 0.54, 0.74, 0.86), st, rgb);
         }
         "devices.overlay.default" => {
             draw_ring(&mut buf, size, 0.50, 0.50, 0.40, 0.12, rgb);

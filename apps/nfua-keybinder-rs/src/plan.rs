@@ -216,6 +216,10 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
             if !mods.is_empty() {
                 return Err("a key remap takes one key without modifiers".into());
             }
+            let sym = action.get("keysym").and_then(Value::as_str).unwrap_or("");
+            if !store::valid_remap("KEY", sym) {
+                return Err(format!("refused remap target {sym:?}"));
+            }
             let opts = result.spec.option_list().join(",");
             writes.push(json!({
                 "where": format!("own XKB symbols file + setxkbmap (keeping the options {opts})"),
@@ -266,7 +270,7 @@ pub fn make(spec: &str, result: &CollectResult) -> Result<Value, String> {
             }));
         }
         _ => {
-            let has_own = !mods.is_empty() == false
+            let has_own = mods.is_empty()
                 && result
                     .bindings
                     .iter()

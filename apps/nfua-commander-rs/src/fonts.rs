@@ -275,17 +275,19 @@ impl FtLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let init_ft: unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int =
-                sym!(c"FT_Init_FreeType");
+            let init_ft = sym!(
+                c"FT_Init_FreeType",
+                unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int
+            );
             let mut library: *mut libc::c_void = std::ptr::null_mut();
             if init_ft(&mut library) != 0 || library.is_null() {
                 libc::dlclose(h);
@@ -294,13 +296,39 @@ impl FtLib {
             Some(Self {
                 handle: h,
                 library,
-                new_face: sym!(c"FT_New_Face"),
-                done_face: sym!(c"FT_Done_Face"),
-                done_ft: sym!(c"FT_Done_FreeType"),
-                set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
-                get_char_index: sym!(c"FT_Get_Char_Index"),
-                load_glyph: sym!(c"FT_Load_Glyph"),
-                render_glyph: sym!(c"FT_Render_Glyph"),
+                new_face: sym!(
+                    c"FT_New_Face",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const libc::c_char,
+                        libc::c_long,
+                        *mut *mut libc::c_void,
+                    ) -> libc::c_int
+                ),
+                done_face: sym!(
+                    c"FT_Done_Face",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+                ),
+                done_ft: sym!(
+                    c"FT_Done_FreeType",
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+                ),
+                set_pixel_sizes: sym!(
+                    c"FT_Set_Pixel_Sizes",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int
+                ),
+                get_char_index: sym!(
+                    c"FT_Get_Char_Index",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32
+                ),
+                load_glyph: sym!(
+                    c"FT_Load_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int
+                ),
+                render_glyph: sym!(
+                    c"FT_Render_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int
+                ),
             })
         }
     }
@@ -896,7 +924,7 @@ mod tests {
         assert!(fb.iter().any(|f| f == "DejaVu Sans Mono"));
         // Must remain sorted alphabetically case-insensitively
         let mut sorted = fb.clone();
-        sorted.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        sorted.sort_by_key(|a| a.to_ascii_lowercase());
         assert_eq!(fb, sorted);
     }
 

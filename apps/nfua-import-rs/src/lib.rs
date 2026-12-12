@@ -21,6 +21,7 @@ mod ui;
 mod widgets;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -152,11 +153,11 @@ fn run_cli_import(args: &[String]) -> i32 {
         Ok(res) => {
             if s.notify {
                 let title = if res.done {
-                    "Import finished"
+                    i18n::tr("Import finished")
                 } else {
-                    "Import stopped"
+                    i18n::tr("Import stopped")
                 };
-                importer::notify_send(title, &importer::result_text(&res), false);
+                importer::notify_send(title, &importer::result_text_ui(&res), false);
             }
             dump_json(&res.to_json());
             if res.done { 0 } else { 1 }
@@ -389,6 +390,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    i18n::reload_active_locale();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rc = dispatch(&args);
     ExitCode::from(rc as u8)
@@ -511,7 +513,7 @@ Volume(4): Canon EOS R6
 
         // Clear any agent markers for this fenced engine test
         let extra_agent: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_"))
+            .filter(|(k, _)| nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR)
             .collect();
         for (k, _) in &extra_agent {
             std::env::remove_var(k);
@@ -523,10 +525,12 @@ Volume(4): Canon EOS R6
         std::env::set_var("NFUA_IMPORT_FENCE", &root);
         std::env::remove_var("NFUA_AUTOMATION");
 
-        let mut sett = settings::Settings::default();
-        sett.pictures = pic_dst.to_string_lossy().into_owned();
-        sett.videos = vid_dst.to_string_lossy().into_owned();
-        sett.notify = false;
+        let sett = settings::Settings {
+            pictures: pic_dst.to_string_lossy().into_owned(),
+            videos: vid_dst.to_string_lossy().into_owned(),
+            notify: false,
+            ..Default::default()
+        };
 
         let dev = devices::folder_device(&src);
         let files = scan::scan(&dev, None::<fn(usize, &str) -> bool>).unwrap();
@@ -606,7 +610,7 @@ Volume(4): Canon EOS R6
         let keys = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "NFUA_IMPORT_TEST", "NFUA_IMPORT_FENCE", "NFUA_AUTOMATION"];
         let saved: Vec<(&str, Option<String>)> = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
         let agent: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("CLAUDE") || k.starts_with("ANTIGRAVITY_") || k.starts_with("AGY_"))
+            .filter(|(k, _)| nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR)
             .collect();
         for (k, _) in &agent {
             std::env::remove_var(k);
@@ -617,10 +621,12 @@ Volume(4): Canon EOS R6
         std::env::set_var("NFUA_IMPORT_FENCE", &root);
         std::env::remove_var("NFUA_AUTOMATION");
 
-        let mut sett = settings::Settings::default();
-        sett.pictures = pic_dst.to_string_lossy().into_owned();
-        sett.videos = vid_dst.to_string_lossy().into_owned();
-        sett.notify = false;
+        let sett = settings::Settings {
+            pictures: pic_dst.to_string_lossy().into_owned(),
+            videos: vid_dst.to_string_lossy().into_owned(),
+            notify: false,
+            ..Default::default()
+        };
         let dev = devices::folder_device(&src);
         let files = scan::scan(&dev, None::<fn(usize, &str) -> bool>).unwrap();
 
@@ -664,6 +670,118 @@ Volume(4): Canon EOS R6
     }
 
     #[test]
+    fn test_card_source_never_deletes_self_duplicates() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = mk_sandbox("card_self");
+        let cfg = root.join("cfg");
+        let state_dir = root.join("state");
+        let card = root.join("card_drive");
+        let dcim = card.join("DCIM/100PHOTO");
+        let pic_dst = card.join("Pictures");
+        let vid_dst = root.join("Videos");
+        for d in [&cfg, &state_dir, &dcim, &pic_dst, &vid_dst] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let photo = dcim.join("IMG_20261201_120000.jpg");
+        fs::write(&photo, b"PRECIOUS_CARD_PHOTO_DATA").unwrap();
+
+        let keys = [
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "NFUA_IMPORT_TEST",
+            "NFUA_IMPORT_FENCE",
+            "NFUA_AUTOMATION",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        let agent: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| {
+                nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes()) || k == nfua_common_rs::agent_gate::READONLY_VAR
+            })
+            .collect();
+        for (k, _) in &agent {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        std::env::set_var("XDG_STATE_HOME", &state_dir);
+        std::env::set_var("NFUA_IMPORT_TEST", "1");
+        std::env::set_var("NFUA_IMPORT_FENCE", &root);
+        std::env::remove_var("NFUA_AUTOMATION");
+
+        let sett = settings::Settings {
+            pictures: pic_dst.to_string_lossy().into_owned(),
+            videos: vid_dst.to_string_lossy().into_owned(),
+            notify: false,
+            ..Default::default()
+        };
+
+        // Construct a "card" device whose root holds both DCIM and Pictures (dest inside card)
+        let mut dev = devices::folder_device(&card);
+        dev.kind = "card".into();
+        let existing = pic_dst.join("2026-12-01/IMG_20261201_120500_KEEP.jpg");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"EXISTING_LIBRARY_PHOTO_UNIQUE").unwrap();
+
+        let files2 = scan::scan(&dev, None::<fn(usize, &str) -> bool>).unwrap();
+        assert_eq!(files2.len(), 2);
+
+        let p = plan::build(dev.clone(), &files2, &sett, &state::State::load(), true);
+        let res = importer::run(
+            &dev,
+            &p,
+            &sett,
+            None::<fn(importer::ImportProgress)>,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(res.done);
+        // Before the fix, `existing` matched itself in SizeIndex (because `skip` was only
+        // populated for kind=="folder") and `verify_before_delete` deleted it without any copy!
+        let preserved = pic_dst.join("2026-12-01").read_dir().unwrap().flatten().any(|e| {
+            fs::read(e.path()).ok().as_deref() == Some(b"EXISTING_LIBRARY_PHOTO_UNIQUE")
+        });
+        assert!(
+            preserved,
+            "existing photo on card sharing Pictures library must NEVER be deleted without a copy"
+        );
+        assert!(pic_dst.join("2026-12-01/IMG_20261201_120000.jpg").is_file());
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        for (k, v) in agent {
+            std::env::set_var(k, v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_mp4_time_caps_chunk_reads_at_1024() {
+        let dir = mk_sandbox("mp4_cap");
+        let p = dir.join("many_free.mp4");
+        let mut buf = Vec::with_capacity(1100 * 8 + 32);
+        for _ in 0..1030 {
+            buf.extend_from_slice(&8u32.to_be_bytes());
+            buf.extend_from_slice(b"free");
+        }
+        // Put a valid-looking moov box after 1030 free boxes: must stop at 1024.
+        buf.extend_from_slice(&20u32.to_be_bytes());
+        buf.extend_from_slice(b"moov");
+        buf.extend_from_slice(&12u32.to_be_bytes());
+        buf.extend_from_slice(b"mvhd");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&3_800_000_000u32.to_be_bytes());
+        fs::write(&p, &buf).unwrap();
+        assert!(media::mp4_time(&p).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_slot_icons_render_and_tint() {
         let mut cache = icons::SlotIcons::new();
         for slot in [
@@ -681,7 +799,7 @@ Volume(4): Canon EOS R6
             let pix = cache.get(slot, 48, (0x00, 0x78, 0xd7)).expect(slot);
             assert_eq!(pix.w, 48);
             assert_eq!(pix.h, 48);
-            assert!(pix.rgba.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(pix.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         }
     }
 }

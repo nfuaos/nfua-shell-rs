@@ -7,13 +7,15 @@
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
-use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
@@ -21,7 +23,7 @@ use nfua_common_rs::shm_surface::{
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme;
-use nfua_common_rs::window_geom;
+use nfua_common_rs::{window_geom, x11};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, PropMode, Window,
@@ -30,7 +32,12 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
-use crate::archive_fs;
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::context_menu;
+use nfua_common_rs::icon_loader::IconLoader;
+
+use crate::map_input::{self, FieldKey, FieldKind};
+use crate::render::LineEditState;
 use crate::fs_ops::{
     self, ChecksumJob, DirEntryItem, DriveInfo, FileJobHandle, ResolveJobHandle,
 };
@@ -41,11 +48,25 @@ pub(crate) const XK_BACKSPACE: u32 = 0xff08;
 pub(crate) const XK_TAB: u32 = 0xff09;
 #[allow(dead_code)]
 pub(crate) const XK_ISO_LEFT_TAB: u32 = 0xfe20;
-
-const CALCULATING: &str = "Calculating...";
+const XK_HOME: u32 = 0xff50;
+const XK_END: u32 = 0xff57;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_SPACE: u32 = 0x0020;
 
 pub(crate) fn sp(logical: i32, scale: f32) -> i32 {
     ((logical as f32) * scale).round() as i32
+}
+
+fn dyn_btn_w(text: &mut TextEngine, label: &str, min_log: i32, scale: f32) -> i32 {
+    (text.measure_width(label, 12.0, scale, FontRole::UiRegular) + sp(24, scale)).max(sp(min_log, scale))
+}
+
+fn max_label_w(text: &mut TextEngine, labels: &[&str], logical_px: f32, scale: f32) -> i32 {
+    labels
+        .iter()
+        .map(|s| text.measure_width(s, logical_px, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,10 +211,83 @@ impl<'a> ModalWin<'a> {
                 | EventMask::BUTTON_PRESS
                 | EventMask::BUTTON_RELEASE
                 | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
                 | EventMask::STRUCTURE_NOTIFY,
         )?;
         window_geom::set_window_title(conn, zfw.window, title);
         window_geom::set_wm_class(conn, zfw.window, wm_instance, wm_class);
+        if parent != 0 {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                zfw.window,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent],
+            );
+        }
+        let mut surf = ShmSurface::new(conn);
+        surf.ensure_size(conn, cw, ch);
+        Ok(Self {
+            conn,
+            parent,
+            win: zfw.window,
+            gc: zfw.gc,
+            depth: zfw.depth,
+            wm_delete: zfw.wm_delete_window,
+            surf,
+            x,
+            y,
+            w: cw as i32,
+            h: ch as i32,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_placed(
+        conn: &'a RustConnection,
+        screen_num: usize,
+        parent: Window,
+        title: &str,
+        x: i32,
+        y: i32,
+        cw: u32,
+        ch: u32,
+        wm_instance: &str,
+        wm_class: &str,
+    ) -> Result<Self, String> {
+        let zfw = window_geom::create_zero_flicker_window(
+            conn,
+            screen_num,
+            x,
+            y,
+            cw,
+            ch,
+            cw,
+            ch,
+            Some((cw, ch)),
+            EventMask::EXPOSURE
+                | EventMask::KEY_PRESS
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::POINTER_MOTION
+                | EventMask::LEAVE_WINDOW
+                | EventMask::STRUCTURE_NOTIFY,
+        )?;
+        window_geom::set_window_title(conn, zfw.window, title);
+        window_geom::set_wm_class(conn, zfw.window, wm_instance, wm_class);
+        if let (Ok(Ok(wt)), Ok(Ok(wd))) = (
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").map(|c| c.reply()),
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")
+                .map(|c| c.reply()),
+        ) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                zfw.window,
+                wt.atom,
+                AtomEnum::ATOM,
+                &[wd.atom],
+            );
+        }
         if parent != 0 {
             let _ = conn.change_property32(
                 PropMode::REPLACE,
@@ -302,31 +396,48 @@ pub fn show_about(
     light: bool,
     repaint_parent: &mut dyn FnMut(),
 ) {
+    let app_name = i18n::tr("File Explorer");
+    let summary = i18n::tr(
+        "Fast, native tabbed file manager for NFUA OS with archive, search, and media tools.",
+    );
+    let s0 = i18n::tr("Back / forward (also Backspace)");
+    let s1 = i18n::tr("Up one folder (or double-click empty space)");
+    let s2 = i18n::tr("Edit address bar");
+    let s3 = i18n::tr("Focus live search box");
+    let s4 = i18n::tr("Refresh folder");
+    let s5 = i18n::tr("New tab / close tab (Ctrl+Tab: next tab)");
+    let s6 = i18n::tr("Rename / new folder");
+    let s7 = i18n::tr("Move to Recycle Bin / permanent delete");
+    let s8 = i18n::tr("Copy / cut / paste (Ctrl+Shift+C: copy path)");
+    let s9 = i18n::tr("Undo / redo file action");
+    let s10 = i18n::tr("Properties / select all");
+    let s11 = i18n::tr("Toggle hidden items / About & Shortcuts");
+    let shortcuts = [
+        ("Alt+Left / Alt+Right", s0),
+        ("Alt+Up", s1),
+        ("Ctrl+L / Alt+D", s2),
+        ("Ctrl+E / Ctrl+F", s3),
+        ("F5 / Ctrl+R", s4),
+        ("Ctrl+T / Ctrl+W", s5),
+        ("F2 / Ctrl+Shift+N", s6),
+        ("Del / Shift+Del", s7),
+        ("Ctrl+C / Ctrl+X / Ctrl+V", s8),
+        ("Ctrl+Z / Ctrl+Y", s9),
+        ("Alt+Enter / Ctrl+A", s10),
+        ("Ctrl+H / F1", s11),
+    ];
     let info = AboutInfo {
-        app_name: "File Explorer",
+        app_name,
         version: env!("CARGO_PKG_VERSION"),
-        summary: "Fast, native tabbed file manager for NFUA OS with archive, search, and media tools.",
+        summary,
         bullets: &[
-            "Tabbed browsing, Quick Access pins, clickable breadcrumb bar, and My PC drive bars",
+            "Tabbed browsing, Fast Access pins, clickable breadcrumb bar, and My PC drive bars",
             "Background copy and move operations with pause, speed graph, and Ctrl+Z undo",
             "Create and extract ZIP, 7z, and TAR archives; R8 DaVinci Resolve converter",
             "R10 BitLocker & LUKS encrypted drive unlock and AppImage Allow & Run",
         ],
-        shortcuts: &[
-            ("Alt+Left / Alt+Right", "Back / forward (also Backspace)"),
-            ("Alt+Up", "Up one folder (or double-click empty space)"),
-            ("Ctrl+L / Alt+D", "Edit address bar"),
-            ("Ctrl+E / Ctrl+F", "Focus live search box"),
-            ("F5 / Ctrl+R", "Refresh folder"),
-            ("Ctrl+T / Ctrl+W", "New tab / close tab (Ctrl+Tab: next tab)"),
-            ("F2 / Ctrl+Shift+N", "Rename / new folder"),
-            ("Del / Shift+Del", "Move to Recycle Bin / permanent delete"),
-            ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste (Ctrl+Shift+C: copy path)"),
-            ("Ctrl+Z / Ctrl+Y", "Undo / redo file action"),
-            ("Alt+Enter / Ctrl+A", "Properties / select all"),
-            ("Ctrl+H / F1", "Toggle hidden items / About & Shortcuts"),
-        ],
-        footer: "NFUA OS — Native Rust File Explorer",
+        shortcuts: &shortcuts,
+        footer: "NFUA OS",
     };
     dialogs::show_about_dialog(conn, screen_num, parent, text, scale, light, &info, repaint_parent);
 }
@@ -589,7 +700,11 @@ fn draw_copy_details_toggle(
         draw_aa_segment(surf, ccx, ccy + ch * 1.05, ccx + cw, ccy - ch * 0.65, stroke, chev_col);
     }
 
-    let lbl = if expanded { "Fewer details" } else { "More details" };
+    let lbl = if expanded {
+        i18n::tr("Fewer details")
+    } else {
+        i18n::tr("More details")
+    };
     let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
     let by = y + (h + asc - desc) / 2;
     let tx = x + sp(26, scale);
@@ -623,6 +738,81 @@ fn sample_speed_smooth(samples: &[f64], u: f64) -> f64 {
     (samples[i0] * (1.0 - smooth) + samples[i1] * smooth).max(0.0)
 }
 
+/// Format the speed caption for the Copy Progress Dialog, checking `paused` BEFORE `spd > 0`.
+pub(crate) fn copy_dialog_speed_caption(paused: bool, spd: u64) -> String {
+    if paused {
+        i18n::tr("Speed: Paused").to_string()
+    } else if spd > 0 {
+        format!("{} {}/s", i18n::tr("Speed:"), fs_ops::fmt_size(spd))
+    } else {
+        i18n::tr("Speed: Calculating...").to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_cancel_active_transfer(
+    conn: &RustConnection,
+    screen_num: usize,
+    dlg: &mut ModalWin<'_>,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    job: &Arc<FileJobHandle>,
+    repaint_parent: &mut dyn FnMut(),
+) -> bool {
+    if !job.active.load(Ordering::Relaxed) || job.cancelled.load(Ordering::Relaxed) {
+        return true;
+    }
+    let was_paused = job.paused.load(Ordering::Relaxed);
+    if !was_paused {
+        job.set_paused(true);
+    }
+    let is_en = i18n::current_locale() == "en";
+    let dlg_win = dlg.win;
+    let mut repaint_both = || {
+        repaint_parent();
+        dlg.present();
+    };
+    let confirmed = dialogs::show_confirm_dialog(
+        conn,
+        screen_num,
+        dlg_win,
+        text,
+        scale,
+        pal.light,
+        &ConfirmOpts {
+            title: if is_en { "Cancel operation" } else { "Скасувати операцію" },
+            heading: if is_en {
+                "Cancel this file operation?"
+            } else {
+                "Скасувати операцію з файлами?"
+            },
+            body: if is_en {
+                "The transfer is still in progress. Stop it now?"
+            } else {
+                "Передачу ще не завершено. Зупинити її зараз?"
+            },
+            confirm_label: if is_en { "Cancel transfer" } else { "Скасувати" },
+            cancel_label: if is_en { "Continue" } else { "Продовжити" },
+            danger: true,
+        },
+        &mut repaint_both,
+    );
+    if confirmed {
+        job.cancelled.store(true, Ordering::SeqCst);
+        job.paused.store(false, Ordering::SeqCst);
+        job.speed_bps.store(0, Ordering::Relaxed);
+        let _ = conn.unmap_window(dlg.win);
+        let _ = conn.flush();
+        true
+    } else {
+        if !was_paused {
+            job.set_paused(false);
+        }
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_copy_progress_dialog(
     conn: &RustConnection,
@@ -642,7 +832,8 @@ fn run_copy_progress_dialog(
 
     let prefs = CopyDialogPrefs::load();
     let mut more_details = prefs.more_details && !prefs.classic;
-    let init_title = format!("{}...", job.kind.verb());
+    let init_verb = i18n::tr(job.kind.verb());
+    let init_title = format!("{init_verb}...");
     let Ok(mut dlg) = ModalWin::open_with_class(
         conn,
         screen_num,
@@ -658,22 +849,32 @@ fn run_copy_progress_dialog(
     };
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut hover_btn = 0u8;
+    let mut armed_btn = 0u8;
     let mut mapped = false;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut last_title = init_title;
+    let more_w = sp(124, scale).max(
+        text.measure_width(i18n::tr("More details"), 11.5, scale, FontRole::UiRegular)
+            .max(text.measure_width(i18n::tr("Fewer details"), 11.5, scale, FontRole::UiRegular))
+            + sp(34, scale),
+    );
 
     let action_rects = |w: i32, h: i32| {
         let pad = sp(18, scale);
         let btn_sz = sp(30, scale);
         let btn_y = sp(40, scale);
         let r_cancel = (w - pad - btn_sz, btn_y, btn_sz, btn_sz);
-        let r_pause = (r_cancel.0 - sp(6, scale) - btn_sz, btn_y, btn_sz, btn_sz);
-        let r_more = (pad - sp(4, scale), h - sp(34, scale), sp(124, scale), sp(24, scale));
+        let r_pause = (r_cancel.0 - sp(14, scale) - btn_sz, btn_y, btn_sz, btn_sz);
+        let r_more = (pad - sp(4, scale), h - sp(34, scale), more_w, sp(24, scale));
         (r_pause, r_cancel, r_more)
     };
 
-    while job.active.load(Ordering::SeqCst) {
+    'dlg_loop: while job.active.load(Ordering::SeqCst) {
         let mut need_draw = last_draw.elapsed() >= Duration::from_millis(60);
+        if job.pending_question().is_some() {
+            answer_archive_question(conn, screen_num, dlg.win, text, pal, scale, job, repaint_parent);
+            need_draw = true;
+        }
         let mut need_parent = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -684,16 +885,49 @@ fn run_copy_progress_dialog(
                         need_draw = true;
                     }
                 }
+                Event::LeaveNotify(l) if l.event == dlg.win => {
+                    if hover_btn != 0 {
+                        hover_btn = 0;
+                        need_draw = true;
+                    }
+                }
                 Event::ClientMessage(cm) => {
                     if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                        if confirm_cancel_active_transfer(
+                            conn,
+                            screen_num,
+                            &mut dlg,
+                            text,
+                            pal,
+                            scale,
+                            job,
+                            repaint_parent,
+                        ) {
+                            break 'dlg_loop;
+                        }
+                        need_draw = true;
                     }
                 }
                 Event::KeyPress(kp) => {
-                    if pkeys.group0_keysym(kp.detail) == XK_ESCAPE {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                    let ks = pkeys.group0_keysym(kp.detail);
+                    if ks == XK_ESCAPE {
+                        if confirm_cancel_active_transfer(
+                            conn,
+                            screen_num,
+                            &mut dlg,
+                            text,
+                            pal,
+                            scale,
+                            job,
+                            repaint_parent,
+                        ) {
+                            break 'dlg_loop;
+                        }
+                        need_draw = true;
+                    } else if matches!(ks, XK_SPACE | 0x0070 | 0x0050 | 0x06da | 0x06fa) {
+                        let prev = job.paused.load(Ordering::Relaxed);
+                        job.set_paused(!prev);
+                        need_draw = true;
                     }
                 }
                 Event::MotionNotify(m) if m.event == dlg.win => {
@@ -718,17 +952,62 @@ fn run_copy_progress_dialog(
                     let mx = bp.event_x as i32;
                     let my = bp.event_y as i32;
                     let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
-                    if hit_rect(mx, my, r_pause) {
-                        let prev = job.paused.load(Ordering::Relaxed);
-                        job.paused.store(!prev, Ordering::SeqCst);
-                        need_draw = true;
+                    armed_btn = if hit_rect(mx, my, r_pause) {
+                        1
                     } else if hit_rect(mx, my, r_cancel) {
-                        job.cancelled.store(true, Ordering::SeqCst);
-                        break;
+                        2
                     } else if !prefs.classic && hit_rect(mx, my, r_more) {
-                        more_details = !more_details;
-                        CopyDialogPrefs::save_more_details(more_details);
-                        dlg.resize(W_LOG, if more_details { H_DETAILS } else { H_COMPACT }, scale);
+                        3
+                    } else {
+                        0
+                    };
+                    need_draw = true;
+                }
+                Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let armed = std::mem::replace(&mut armed_btn, 0);
+                    let mx = br.event_x as i32;
+                    let my = br.event_y as i32;
+                    let (r_pause, r_cancel, r_more) = action_rects(dlg.w, dlg.h);
+                    let rel = if hit_rect(mx, my, r_pause) {
+                        1
+                    } else if hit_rect(mx, my, r_cancel) {
+                        2
+                    } else if !prefs.classic && hit_rect(mx, my, r_more) {
+                        3
+                    } else {
+                        0
+                    };
+                    if armed != 0 && armed == rel {
+                        match armed {
+                            1 => {
+                                let prev = job.paused.load(Ordering::Relaxed);
+                                job.set_paused(!prev);
+                                need_draw = true;
+                            }
+                            2 => {
+                                if confirm_cancel_active_transfer(
+                                    conn,
+                                    screen_num,
+                                    &mut dlg,
+                                    text,
+                                    pal,
+                                    scale,
+                                    job,
+                                    repaint_parent,
+                                ) {
+                                    break 'dlg_loop;
+                                }
+                                need_draw = true;
+                            }
+                            3 => {
+                                more_details = !more_details;
+                                CopyDialogPrefs::save_more_details(more_details);
+                                dlg.resize(W_LOG, if more_details { H_DETAILS } else { H_COMPACT }, scale);
+                                need_draw = true;
+                            }
+                            _ => {}
+                        }
+                    } else if armed != 0 {
                         need_draw = true;
                     }
                 }
@@ -746,12 +1025,23 @@ fn run_copy_progress_dialog(
             let frac = job.progress_frac();
             let pct = (frac * 100.0).round() as u32;
             let paused = job.paused.load(Ordering::Relaxed);
-            let next_title = if paused {
-                format!("{pct}% complete (Paused)")
+            let cancelling = job.cancelled.load(Ordering::Relaxed);
+            let is_en = i18n::current_locale() == "en";
+            let verb = i18n::tr(job.kind.verb());
+            let next_title = if cancelling {
+                if is_en { "Cancelling...".to_string() } else { "Скасування...".to_string() }
+            } else if paused {
+                if is_en {
+                    format!("{pct}% complete (Paused)")
+                } else {
+                    format!("{verb} — {pct}% ({})", i18n::tr("Paused"))
+                }
             } else if scanning && tb == 0 && db == 0 {
-                format!("{}...", job.kind.verb())
-            } else {
+                format!("{verb}...")
+            } else if is_en {
                 format!("{pct}% complete")
+            } else {
+                format!("{verb} — {pct}%")
             };
             if next_title != last_title {
                 window_geom::set_window_title(conn, dlg.win, &next_title);
@@ -769,12 +1059,20 @@ fn run_copy_progress_dialog(
             draw_text_top(&mut dlg.surf, text, &head, pad, sp(14, scale), w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
 
             // Bold percentage headline + sleek vector Pause/Play & Cancel buttons
-            let pct_txt = if paused {
-                format!("{pct}% complete (Paused)")
+            let pct_txt = if cancelling {
+                if is_en { "Cancelling...".to_string() } else { "Скасування...".to_string() }
+            } else if paused {
+                if is_en {
+                    format!("{pct}% complete (Paused)")
+                } else {
+                    format!("{pct}% ({})", i18n::tr("Paused"))
+                }
             } else if scanning && tb == 0 && db == 0 {
-                "Calculating...".to_string()
-            } else {
+                i18n::tr("Calculating...").to_string()
+            } else if is_en {
                 format!("{pct}% complete")
+            } else {
+                format!("{pct}%")
             };
             draw_text_top(
                 &mut dlg.surf,
@@ -789,8 +1087,8 @@ fn run_copy_progress_dialog(
                 pal.text,
             );
 
-            draw_copy_icon_btn(&mut dlg.surf, pal, r_pause, if paused { 1 } else { 0 }, hover_btn == 1, scale);
-            draw_copy_icon_btn(&mut dlg.surf, pal, r_cancel, 2, hover_btn == 2, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_pause, if paused { 1 } else { 0 }, hover_btn == 1 || armed_btn == 1, scale);
+            draw_copy_icon_btn(&mut dlg.surf, pal, r_cancel, 2, hover_btn == 2 || armed_btn == 2, scale);
 
             let bar_y = sp(84, scale);
             let bar_w = w - pad * 2;
@@ -906,13 +1204,7 @@ fn run_copy_progress_dialog(
                 }
 
                 // 4. Clean Speed caption at top-left of graph
-                let spd_txt = if spd > 0 {
-                    format!("Speed: {}/s", fs_ops::fmt_size(spd))
-                } else if paused {
-                    "Speed: Paused".to_string()
-                } else {
-                    "Speed: Calculating...".to_string()
-                };
+                let spd_txt = copy_dialog_speed_caption(paused, spd);
                 draw_text_top(
                     &mut dlg.surf,
                     text,
@@ -936,7 +1228,7 @@ fn run_copy_progress_dialog(
 
             let mut detail_y = bar_y + bar_h + sp(14, scale);
             let name_line = text.elide_right(
-                &format!("Name: {cur_name}"),
+                &format!("{} {cur_name}", i18n::tr("Name:")),
                 w - pad * 2,
                 11.0,
                 scale,
@@ -946,32 +1238,47 @@ fn run_copy_progress_dialog(
             detail_y += sp(20, scale);
 
             let eta_str = if paused {
-                "Paused".to_string()
+                i18n::tr("Paused").to_string()
             } else if let Some(secs) = job.eta_seconds() {
                 fs_ops::fmt_eta(secs)
             } else {
-                "Calculating...".to_string()
+                i18n::tr("Calculating...").to_string()
             };
 
             if more_details {
-                let eta_line = format!("Time remaining: {eta_str}");
+                let eta_line = if is_en {
+                    format!("Time remaining: {eta_str}")
+                } else {
+                    format!("{}: {eta_str}", i18n::tr("Time"))
+                };
                 draw_text_top(&mut dlg.surf, text, &eta_line, pad, detail_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
                 detail_y += sp(20, scale);
-                let items_line = if tb > 0 {
-                    let rem_b = tb.saturating_sub(db);
+                let items_line = if is_en {
+                    if tb > 0 {
+                        let rem_b = tb.saturating_sub(db);
+                        format!(
+                            "Items remaining: {rem_f} ({} left, {} / {})",
+                            fs_ops::fmt_size(rem_b),
+                            fs_ops::fmt_size(db),
+                            fs_ops::fmt_size(tb)
+                        )
+                    } else {
+                        format!("Items remaining: {rem_f} ({done_f}/{tot_f})")
+                    }
+                } else if tb > 0 {
                     format!(
-                        "Items remaining: {rem_f} ({} left, {} / {})",
-                        fs_ops::fmt_size(rem_b),
+                        "{} {rem_f} ({} / {})",
+                        i18n::tr("Items:"),
                         fs_ops::fmt_size(db),
                         fs_ops::fmt_size(tb)
                     )
                 } else {
-                    format!("Items remaining: {rem_f} ({done_f}/{tot_f})")
+                    format!("{} {rem_f} ({done_f}/{tot_f})", i18n::tr("Items:"))
                 };
                 let items_elided = text.elide_right(&items_line, w - pad * 2, 11.0, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &items_elided, pad, detail_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             } else {
-                let summary_line = if spd > 0 {
+                let summary_line = if !paused && spd > 0 {
                     format!("{}/s  \u{00b7}  {eta_str}  ({done_f}/{tot_f})", fs_ops::fmt_size(spd))
                 } else {
                     format!("{eta_str}  ({done_f}/{tot_f})")
@@ -997,6 +1304,32 @@ fn run_copy_progress_dialog(
     }
     drop(dlg);
     repaint_parent();
+}
+
+/// Show the red zip-bomb warning an archive job is waiting on and pass the answer back. In
+/// automated sessions the answer is "no" and the reason goes to the job's errors.
+#[allow(clippy::too_many_arguments)]
+pub fn answer_archive_question(
+    conn: &RustConnection,
+    screen_num: usize,
+    parent: Window,
+    text: &mut TextEngine,
+    pal: &ExplorerPalette,
+    scale: f32,
+    job: &Arc<FileJobHandle>,
+    repaint_parent: &mut dyn FnMut(),
+) {
+    let Some(q) = job.pending_question() else { return };
+    let yes = if crate::fs_ops::is_automated_session() {
+        if let Ok(mut e) = job.errors.lock() {
+            e.push(q.clone());
+        }
+        false
+    } else {
+        let name = job.sources.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::archive_dialogs::show_archive_budget_warning(conn, screen_num, parent, text, pal, scale, &name, &q, repaint_parent)
+    };
+    job.answer_question(yes);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,7 +1504,12 @@ fn paint_drive_properties(
     let t1 = sp(1, scale).max(1);
     surf.fill_rect(0, 0, w, h, pal.dialog);
 
-    let tabs = ["General", "Tools", "Hardware", "Sharing"];
+    let tabs = [
+        i18n::tr("General"),
+        i18n::tr("Tools"),
+        i18n::tr("Hardware"),
+        i18n::tr("Sharing"),
+    ];
     let tab_y = sp(8, scale);
     let tab_h = sp(28, scale);
     let body_x = pad;
@@ -1219,35 +1557,51 @@ fn paint_drive_properties(
             y += sp(10, scale);
 
             let kind_lbl = if d.network {
-                "Network Drive"
+                i18n::tr("Network Drive")
             } else if d.kind == "usb" {
-                "USB Drive"
+                i18n::tr("USB Drive")
             } else if d.kind == "optical" {
-                "CD / DVD Drive"
+                i18n::tr("CD / DVD Drive")
             } else {
-                "Local Disk"
+                i18n::tr("Local Disk")
             };
             let mp_str = d
                 .mount_point
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(not mounted)".into());
-            let val_x = px + sp(114, scale);
+                .unwrap_or_else(|| i18n::tr("(not mounted)").into());
+            let k_type = i18n::tr("Type:");
+            let k_fs = i18n::tr("File system:");
+            let k_loc = i18n::tr("Location:");
+            let k_dev = i18n::tr("Device:");
+            let k_status = i18n::tr("Status:");
+            let k_cap = i18n::tr("Capacity:");
+            let k_used = i18n::tr("Used space:");
+            let k_free = i18n::tr("Free space:");
+            let sw_sz = sp(11, scale);
+            let lbl_max = max_label_w(
+                text,
+                &[k_type, k_fs, k_loc, k_dev, k_status, k_cap],
+                12.0,
+                scale,
+            );
+            let cap_lbl_max = max_label_w(text, &[k_used, k_free, k_cap], 12.0, scale) + sw_sz + sp(7, scale);
+            let val_x = (px + lbl_max.max(cap_lbl_max) + sp(10, scale)).max(px + sp(114, scale));
             let mut info_rows: Vec<(&str, String)> = vec![
-                ("Type:", kind_lbl.into()),
-                ("File system:", if d.fs_type.is_empty() { "Unknown".into() } else { d.fs_type.clone() }),
-                ("Location:", mp_str),
+                (k_type, kind_lbl.into()),
+                (k_fs, if d.fs_type.is_empty() { i18n::tr("Unknown").into() } else { d.fs_type.clone() }),
+                (k_loc, mp_str),
             ];
             if !d.dev.is_empty() {
-                info_rows.push(("Device:", d.dev.clone()));
+                info_rows.push((k_dev, d.dev.clone()));
             }
             if d.locked {
                 info_rows.push((
-                    "Status:",
+                    k_status,
                     if d.clear_key {
-                        "Locked (Clear key detected)".into()
+                        i18n::tr("Locked (Clear key detected)").into()
                     } else {
-                        "Locked".into()
+                        i18n::tr("Locked").into()
                     },
                 ));
             }
@@ -1265,14 +1619,13 @@ fn paint_drive_properties(
             if let (Some(tot), Some(free)) = (d.total_bytes, d.free_bytes) {
                 if tot > 0 {
                     let used = tot.saturating_sub(free);
-                    let sw_sz = sp(11, scale);
-                    let bytes_col_x = px + sp(114, scale);
+                    let bytes_col_x = val_x;
                     let human_col_x = px + pw - sp(72, scale);
 
                     // Used space row with color swatch
                     surf.fill_rect(px, y + sp(3, scale), sw_sz, sw_sz, pal.bar);
                     surf.stroke_rect(px, y + sp(3, scale), sw_sz, sw_sz, t1, pal.pie_edge);
-                    draw_text_top(surf, text, "Used space:", px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
+                    draw_text_top(surf, text, k_used, px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(used), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(used), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
@@ -1280,7 +1633,7 @@ fn paint_drive_properties(
                     // Free space row with color swatch
                     surf.fill_rect(px, y + sp(3, scale), sw_sz, sw_sz, pal.pie_free);
                     surf.stroke_rect(px, y + sp(3, scale), sw_sz, sw_sz, t1, pal.pie_edge);
-                    draw_text_top(surf, text, "Free space:", px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
+                    draw_text_top(surf, text, k_free, px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(free), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(free), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(24, scale);
@@ -1289,7 +1642,7 @@ fn paint_drive_properties(
                     y += sp(8, scale);
 
                     // Capacity row
-                    draw_text_top(surf, text, "Capacity:", px, y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
+                    draw_text_top(surf, text, k_cap, px, y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(tot), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(tot), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(26, scale);
@@ -1316,24 +1669,40 @@ fn paint_drive_properties(
 
                     // "Drive X:" + "Disk Cleanup" button row
                     let drv_lbl = match d.letter {
-                        Some(ref lt) => format!("Drive {lt}:"),
-                        None => d.label.clone(),
+                        Some(ref lt) => {
+                            if i18n::current_locale() == "en" {
+                                format!("Drive {lt}:")
+                            } else {
+                                format!("{} {lt}:", i18n::tr("Disk"))
+                            }
+                        }
+                        None => d.display_name(),
                     };
+                    let cleanup_lbl = i18n::tr("Disk Cleanup");
+                    let cw = dyn_btn_w(text, cleanup_lbl, 114, scale);
+                    let show_cleanup = d.mounted && d.mount_point.is_some() && !d.network;
                     let dlw = text.measure_width(&drv_lbl, 12.0, scale, FontRole::UiBold);
-                    draw_text_top(surf, text, &drv_lbl, px + (pw - dlw) / 2, y + sp(4, scale), px + pw, 12.0, scale, FontRole::UiBold, pal.text);
+                    let dlx = if show_cleanup {
+                        (px + (pw - cw - sp(8, scale) - dlw).max(0) / 2).max(px)
+                    } else {
+                        px + (pw - dlw) / 2
+                    };
+                    draw_text_top(surf, text, &drv_lbl, dlx, y + sp(4, scale), px + pw, 12.0, scale, FontRole::UiBold, pal.text);
 
-                    if d.mounted && d.mount_point.is_some() && !d.network {
-                        let cw = sp(114, scale);
+                    if show_cleanup {
                         let ch = sp(25, scale);
                         let cr = (px + pw - cw, y, cw, ch);
-                        draw_button(surf, text, pal, cr.0, cr.1, cr.2, cr.3, "Disk Cleanup", hover_id == 10, false, true, scale);
+                        draw_button(surf, text, pal, cr.0, cr.1, cr.2, cr.3, cleanup_lbl, hover_id == 10, false, true, scale);
                         lay.cleanup_rect = Some(cr);
                     }
                     y += sp(34, scale);
                 }
             } else {
-                let cap_str = d.total_bytes.map(fs_ops::fmt_size).unwrap_or_else(|| "Unknown".into());
-                draw_text_top(surf, text, "Capacity:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                let cap_str = d
+                    .total_bytes
+                    .map(fs_ops::fmt_size)
+                    .unwrap_or_else(|| i18n::tr("Unknown").into());
+                draw_text_top(surf, text, k_cap, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                 draw_text_top(surf, text, &cap_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                 y += sp(30, scale);
             }
@@ -1342,24 +1711,29 @@ fn paint_drive_properties(
             let mut ax = px;
             let btn_h = sp(25, scale);
             if d.locked {
-                let uw = sp(124, scale);
+                let ulbl = i18n::tr("Unlock Drive...");
+                let uw = dyn_btn_w(text, ulbl, 124, scale);
                 let ur = (ax, y, uw, btn_h);
-                draw_button(surf, text, pal, ur.0, ur.1, ur.2, ur.3, "Unlock Drive...", hover_id == 13, true, true, scale);
+                draw_button(surf, text, pal, ur.0, ur.1, ur.2, ur.3, ulbl, hover_id == 13, true, true, scale);
                 lay.unlock_rect = Some(ur);
             } else {
                 let can_change_letter = d.key != "/" && d.kind != "os";
                 if can_change_letter {
-                    let lw = sp(156, scale);
+                    let llbl = i18n::tr("Change drive letter...");
+                    let lw = dyn_btn_w(text, llbl, 140, scale);
                     let lr = (ax, y, lw, btn_h);
-                    draw_button(surf, text, pal, lr.0, lr.1, lr.2, lr.3, "Change drive letter...", hover_id == 11, false, true, scale);
+                    draw_button(surf, text, pal, lr.0, lr.1, lr.2, lr.3, llbl, hover_id == 11, false, true, scale);
                     lay.letter_rect = Some(lr);
                     ax += lw + sp(8, scale);
                 }
                 if !d.network && d.kind != "os" && !d.dev.is_empty() && matches!(d.kind.as_str(), "fixed" | "usb") {
-                    let mw = sp(142, scale);
-                    let mr = (ax, y, mw, btn_h);
-                    draw_button(surf, text, pal, mr.0, mr.1, mr.2, mr.3, "Mount at startup...", hover_id == 12, false, true, scale);
-                    lay.mount_rect = Some(mr);
+                    let mlbl = i18n::tr("Mount at startup...");
+                    let mw = dyn_btn_w(text, mlbl, 130, scale).min(px + pw - ax);
+                    if mw >= sp(80, scale) {
+                        let mr = (ax, y, mw, btn_h);
+                        draw_button(surf, text, pal, mr.0, mr.1, mr.2, mr.3, mlbl, hover_id == 12, false, true, scale);
+                        lay.mount_rect = Some(mr);
+                    }
                 }
             }
             if !status_note.is_empty() {
@@ -1378,10 +1752,15 @@ fn paint_drive_properties(
                                 hov: bool|
              -> (i32, i32, i32, i32) {
                 draw_text_top(surf, text, heading, px, gy + sp(4, scale), px + pw, 12.0, scale, FontRole::UiBold, pal.text);
-                draw_text_top(surf, text, desc, px, gy + sp(26, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
-                let bw = sp(104, scale);
+                let lines = wrap_dialog_lines(text, desc, pw, 11.5, scale, FontRole::UiRegular, 2);
+                let mut dy = gy + sp(26, scale);
+                for ln in &lines {
+                    draw_text_top(surf, text, ln, px, dy, px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
+                    dy += sp(16, scale);
+                }
+                let bw = dyn_btn_w(text, btn_lbl, 104, scale);
                 let bh = sp(25, scale);
-                let br = (px + pw - bw, gy + gh - bh - sp(10, scale), bw, bh);
+                let br = (px + pw - bw, gy + gh - bh - sp(6, scale), bw, bh);
                 draw_button(surf, text, pal, br.0, br.1, br.2, br.3, btn_lbl, hov, false, true, scale);
                 br
             };
@@ -1389,32 +1768,32 @@ fn paint_drive_properties(
                 surf,
                 text,
                 y,
-                sp(96, scale),
-                "Error checking",
-                "This option will check the drive for file system errors.",
-                "Check",
+                sp(102, scale),
+                i18n::tr("Error checking"),
+                i18n::tr("This option will check the drive for file system errors."),
+                i18n::tr("Check"),
                 hover_id == 20,
             ));
-            y += sp(102, scale);
+            y += sp(108, scale);
             surf.fill_rect(px, y, pw, t1, pal.rule);
             y += sp(12, scale);
             lay.tools_opt_rect = Some(draw_section(
                 surf,
                 text,
                 y,
-                sp(96, scale),
-                "Optimize and defragment drive",
-                "Optimizing your drives helps keep SSD TRIM and performance healthy.",
-                "Optimize",
+                sp(102, scale),
+                i18n::tr("Optimize and defragment drive"),
+                i18n::tr("Optimizing your drives helps keep SSD TRIM and performance healthy."),
+                i18n::tr("Optimize"),
                 hover_id == 21,
             ));
             if !status_note.is_empty() {
-                draw_text_top(surf, text, status_note, px, y + sp(110, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.note);
+                draw_text_top(surf, text, status_note, px, y + sp(114, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.note);
             }
         }
         2 => {
             // Hardware tab
-            draw_text_top(surf, text, "All disk drives:", px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(surf, text, i18n::tr("All disk drives:"), px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
             y += sp(24, scale);
             let list_h = sp(170, scale);
             surf.fill_rect(px, y, pw, list_h, pal.field);
@@ -1430,7 +1809,7 @@ fn paint_drive_properties(
                     surf.fill_rect(px + t1, ry, pw - t1 * 2, row_h, pal.selfocus);
                 }
                 let cap = drv.total_bytes.map(fs_ops::fmt_size).unwrap_or_else(|| "—".into());
-                let line = format!("{}   [{}]   {}", drv.name, drv.dev, cap);
+                let line = format!("{}   [{}]   {}", drv.display_name(), drv.dev, cap);
                 let el = text.elide_right(&line, pw - sp(16, scale), 12.0, scale, FontRole::UiRegular);
                 draw_text_top(surf, text, &el, px + sp(8, scale), ry + sp(5, scale), px + pw - sp(8, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                 lay.hw_rows.push((i, (px, ry, pw, row_h)));
@@ -1440,37 +1819,65 @@ fn paint_drive_properties(
             surf.fill_rect(px, y, pw, t1, pal.rule);
             y += sp(12, scale);
             let sel_drv = all_local.get(hw_selected).unwrap_or(d);
-            draw_text_top(surf, text, "Device Properties", px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
-            draw_text_top(surf, text, &format!("Device: {}", sel_drv.dev), px, y + sp(24, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
-            draw_text_top(surf, text, &format!("File system: {}", sel_drv.fs_type), px, y + sp(44, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
-            draw_text_top(surf, text, "Device status: This device is working properly.", px, y + sp(66, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(surf, text, i18n::tr("Device Properties"), px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(surf, text, &format!("{} {}", i18n::tr("Device:"), sel_drv.dev), px, y + sp(24, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(surf, text, &format!("{} {}", i18n::tr("File system:"), sel_drv.fs_type), px, y + sp(44, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
+            let status_el = text.elide_right(i18n::tr("Device status: This device is working properly."), pw, 11.5, scale, FontRole::UiRegular);
+            draw_text_top(surf, text, &status_el, px, y + sp(66, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
         }
         _ => {
             // Sharing tab (clean borderless section with crisp hairline)
-            draw_text_top(surf, text, "Network File and Folder Sharing", px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
-            let mp = d.mount_point.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not mounted".into());
-            draw_text_top(surf, text, &format!("Mount path: {mp}"), px, y + sp(26, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
-            draw_text_top(surf, text, "Configure Samba network shares and permissions via Folder Sharing.", px, y + sp(48, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
-            let bw = sp(156, scale);
+            draw_text_top(surf, text, i18n::tr("Network File and Folder Sharing"), px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
+            let mp = d
+                .mount_point
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| i18n::tr("Not mounted").into());
+            let mp_line = if i18n::current_locale() == "en" {
+                format!("Mount path: {mp}")
+            } else {
+                format!("{} {mp}", i18n::tr("Mounted at:"))
+            };
+            let mp_e = text.elide_right(&mp_line, pw, 11.5, scale, FontRole::UiRegular);
+            draw_text_top(surf, text, &mp_e, px, y + sp(26, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
+            let sh_lines = wrap_dialog_lines(
+                text,
+                i18n::tr("Configure Samba network shares and permissions via Folder Sharing."),
+                pw,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                2,
+            );
+            let mut sy = y + sp(48, scale);
+            for ln in &sh_lines {
+                draw_text_top(surf, text, ln, px, sy, px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
+                sy += sp(16, scale);
+            }
+            let sh_lbl = i18n::tr("Advanced Sharing...");
+            let bw = dyn_btn_w(text, sh_lbl, 156, scale);
             let bh = sp(25, scale);
-            let br = (px + pw - bw, y + sp(80, scale), bw, bh);
-            draw_button(surf, text, pal, br.0, br.1, br.2, br.3, "Advanced Sharing...", hover_id == 30, false, d.mount_point.is_some(), scale);
+            let br = (px + pw - bw, sy + sp(12, scale), bw, bh);
+            draw_button(surf, text, pal, br.0, br.1, br.2, br.3, sh_lbl, hover_id == 30, false, d.mount_point.is_some(), scale);
             lay.share_btn_rect = Some(br);
-            surf.fill_rect(px, y + sp(118, scale), pw, t1, pal.rule);
+            surf.fill_rect(px, br.1 + bh + sp(12, scale), pw, t1, pal.rule);
             if !status_note.is_empty() {
-                draw_text_top(surf, text, status_note, px, y + sp(128, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.note);
+                draw_text_top(surf, text, status_note, px, br.1 + bh + sp(22, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.note);
             }
         }
     }
 
     // Bottom OK / Cancel buttons
-    let btn_w = sp(84, scale);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let ok_w = dyn_btn_w(text, ok_lbl, 84, scale);
+    let cancel_w = dyn_btn_w(text, cancel_lbl, 84, scale);
     let btn_h = sp(26, scale);
     let btn_y = h - sp(38, scale);
-    lay.cancel_rect = (w - pad - btn_w, btn_y, btn_w, btn_h);
-    lay.ok_rect = (lay.cancel_rect.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
-    draw_button(surf, text, pal, lay.ok_rect.0, lay.ok_rect.1, lay.ok_rect.2, lay.ok_rect.3, "OK", hover_id == 1, true, true, scale);
-    draw_button(surf, text, pal, lay.cancel_rect.0, lay.cancel_rect.1, lay.cancel_rect.2, lay.cancel_rect.3, "Cancel", hover_id == 2, false, true, scale);
+    lay.cancel_rect = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+    lay.ok_rect = (lay.cancel_rect.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
+    draw_button(surf, text, pal, lay.ok_rect.0, lay.ok_rect.1, lay.ok_rect.2, lay.ok_rect.3, ok_lbl, hover_id == 1, true, true, scale);
+    draw_button(surf, text, pal, lay.cancel_rect.0, lay.cancel_rect.1, lay.cancel_rect.2, lay.cancel_rect.3, cancel_lbl, hover_id == 2, false, true, scale);
 
     lay
 }
@@ -1528,7 +1935,15 @@ pub fn show_change_drive_letter_dialog(
     all_drives: &[DriveInfo],
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<DriveLetterChoice> {
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Change Drive Letter", 448, 396, scale) else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Change Drive Letter"),
+        448,
+        396,
+        scale,
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1556,11 +1971,14 @@ pub fn show_change_drive_letter_dialog(
         let cell_h = sp(32, scale);
         let none_y = grid_y + 5 * (cell_h + gap) + sp(4, scale);
         let none_rect = (pad, none_y, dlg.w - pad * 2, sp(28, scale));
-        let btn_w = sp(86, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_w = dyn_btn_w(text, ok_lbl, 86, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 86, scale);
         let btn_h = sp(26, scale);
         let btn_y = dlg.h - sp(40, scale);
-        let cancel_r = (dlg.w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (dlg.w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         let cell_rect = |i: usize| -> (i32, i32, i32, i32) {
             let r = (i as i32) / cols;
@@ -1574,9 +1992,20 @@ pub fn show_change_drive_letter_dialog(
             let t1 = sp(1, scale).max(1);
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
 
-            let head = format!("Assign a drive letter to {}:", drive.name);
+            let head = if i18n::current_locale() == "en" {
+                format!("Assign a drive letter to {}:", drive.name)
+            } else {
+                format!("{}: {}", i18n::tr("Change Drive Letter"), drive.display_name())
+            };
             draw_text_top(&mut dlg.surf, text, &head, pad, sp(16, scale), w - pad, 13.0, scale, FontRole::UiBold, pal.text);
-            draw_text_top(&mut dlg.surf, text, "Select an available letter (or pick an in-use letter to swap):", pad, sp(36, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
+            let sub_e = text.elide_right(
+                i18n::tr("Select an available letter (or pick an in-use letter to swap):"),
+                w - pad * 2,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+            );
+            draw_text_top(&mut dlg.surf, text, &sub_e, pad, sp(36, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
 
             for (i, lt) in letters_list.iter().enumerate() {
                 let r = cell_rect(i);
@@ -1598,7 +2027,11 @@ pub fn show_change_drive_letter_dialog(
                 dlg.surf.fill_rect(r.0, r.1, r.2, r.3, bg);
                 dlg.surf.stroke_rect(r.0, r.1, r.2, r.3, if is_sel { sp(2, scale) } else { t1 }, border);
                 let lbl = if other.is_some() {
-                    format!("{lt}: (swap)")
+                    if i18n::current_locale() == "en" {
+                        format!("{lt}: (swap)")
+                    } else {
+                        format!("{lt}: ({})", i18n::tr("Swap"))
+                    }
                 } else {
                     format!("{lt}:")
                 };
@@ -1645,7 +2078,7 @@ pub fn show_change_drive_letter_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "None (remove drive letter)",
+                i18n::tr("None (remove drive letter)"),
                 none_rect.0 + sp(10, scale),
                 none_rect.1 + sp(6, scale),
                 none_rect.0 + none_rect.2 - sp(8, scale),
@@ -1656,27 +2089,37 @@ pub fn show_change_drive_letter_dialog(
             );
 
             // Live helper note
+            let is_en = i18n::current_locale() == "en";
             let note = match selected.as_deref() {
-                None => "Removing the letter hides this drive from My PC without deleting data.".to_string(),
+                None => i18n::tr("Removing the letter hides this drive from My PC without deleting data.").to_string(),
                 Some(lt) => {
                     if let Some(other) = all_drives
                         .iter()
                         .find(|d| d.key != drive.key && d.letter.as_deref() == Some(lt))
                     {
-                        if let Some(ref cur) = drive.letter {
+                        if !is_en {
+                            if let Some(ref cur) = drive.letter {
+                                format!("{lt}: ⇄ {cur}: ({})", other.display_name())
+                            } else {
+                                format!("{lt}: ← {}", other.display_name())
+                            }
+                        } else if let Some(ref cur) = drive.letter {
                             format!("Clicking OK swaps letters: this drive gets {lt}:, and {} gets {cur}:.", other.label)
                         } else {
                             format!("Clicking OK moves {lt}: here and unassigns {}.", other.label)
                         }
-                    } else {
+                    } else if is_en {
                         format!("Clicking OK assigns {lt}: to {}.", drive.label)
+                    } else {
+                        format!("{lt}: → {}", drive.display_name())
                     }
                 }
             };
+            let note_e = text.elide_right(&note, w - pad * 2, 11.5, scale, FontRole::UiRegular);
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                &note,
+                &note_e,
                 pad,
                 none_rect.1 + none_rect.3 + sp(14, scale),
                 w - pad,
@@ -1686,8 +2129,8 @@ pub fn show_change_drive_letter_dialog(
                 pal.note,
             );
 
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_idx == Some(100), true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_idx == Some(101), false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_idx == Some(100), true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_idx == Some(101), false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -1844,7 +2287,11 @@ fn show_drive_properties_modal(
     repaint_parent: &mut dyn FnMut(),
 ) -> PropertiesOutcome {
     let mut outcome = PropertiesOutcome::default();
-    let title = format!("{} Properties", d.name);
+    let title = if i18n::current_locale() == "en" {
+        format!("{} Properties", d.name)
+    } else {
+        format!("{} {}", i18n::tr("Properties:"), d.display_name())
+    };
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 448, 530, scale) else {
         return outcome;
     };
@@ -1986,9 +2433,9 @@ fn show_drive_properties_modal(
                     } else if lay.cleanup_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if let Some(ref mp) = d.mount_point {
                             if fs_ops::launch_disk_cleanup(mp) {
-                                status_note = format!("Launched Disk Cleanup for {}", mp.display());
+                                status_note = format!("{}: {}", i18n::tr("Disk Cleanup"), mp.display());
                             } else {
-                                status_note = "nfua-cleanup is not installed on PATH.".into();
+                                status_note = format!("nfua-cleanup: {}", i18n::tr("not installed"));
                             }
                             need_draw = true;
                         }
@@ -2018,9 +2465,9 @@ fn show_drive_properties_modal(
                         need_draw = true;
                     } else if lay.mount_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if fs_ops::launch_disk_management(Some(&d.dev)) {
-                            status_note = "Opened Disk Management.".into();
+                            status_note = i18n::tr("Opened Disk Management.").into();
                         } else {
-                            status_note = "nfua-diskmgmt is not installed on PATH.".into();
+                            status_note = format!("nfua-diskmgmt: {}", i18n::tr("not installed"));
                         }
                         need_draw = true;
                     } else if lay.unlock_rect.is_some_and(|r| hit_rect(mx, my, r)) {
@@ -2030,24 +2477,24 @@ fn show_drive_properties_modal(
                         return outcome;
                     } else if lay.tools_check_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if fs_ops::launch_disk_management(Some(&d.dev)) {
-                            status_note = "Opened Disk Management for file system check.".into();
+                            status_note = i18n::tr("Opened Disk Management for file system check.").into();
                         } else {
-                            status_note = format!("File system {} is mounted and healthy.", d.fs_type);
+                            status_note = format!("{} {} — {}", i18n::tr("File system:"), d.fs_type, i18n::tr("OK"));
                         }
                         need_draw = true;
                     } else if lay.tools_opt_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if fs_ops::launch_disk_management(Some(&d.dev)) {
-                            status_note = "Opened Disk Management for drive optimization.".into();
+                            status_note = i18n::tr("Opened Disk Management for drive optimization.").into();
                         } else {
-                            status_note = "Scheduled SSD TRIM is managed by fstrim.timer.".into();
+                            status_note = i18n::tr("Scheduled SSD TRIM is managed by fstrim.timer.").into();
                         }
                         need_draw = true;
                     } else if lay.share_btn_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if let Some(ref mp) = d.mount_point {
                             if fs_ops::launch_sharing(mp) {
-                                status_note = "Opened Folder Sharing.".into();
+                                status_note = i18n::tr("Opened Folder Sharing.").into();
                             } else {
-                                status_note = "nfua-sharing is not installed on PATH.".into();
+                                status_note = format!("nfua-sharing: {}", i18n::tr("not installed"));
                             }
                             need_draw = true;
                         }
@@ -2091,8 +2538,10 @@ fn show_path_properties_modal(
     let is_link = single && meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
     let orig_name = if single {
         first_p.file_name().and_then(|s| s.to_str()).unwrap_or("/").to_string()
-    } else {
+    } else if i18n::current_locale() == "en" {
         format!("{} items selected", paths.len())
+    } else {
+        i18n::format_items_count(i18n::current_locale(), paths.len())
     };
     let icon_name = if single {
         fs_ops::icon_name_for(&first_p, &orig_name, is_dir)
@@ -2100,9 +2549,13 @@ fn show_path_properties_modal(
         "file".into()
     };
     let title = if single {
-        format!("{orig_name} Properties")
+        if i18n::current_locale() == "en" {
+            format!("{orig_name} Properties")
+        } else {
+            format!("{} {orig_name}", i18n::tr("Properties:"))
+        }
     } else {
-        "Multiple items Properties".into()
+        i18n::tr("Multiple items Properties").into()
     };
 
     struct CancelOnDrop(Arc<AtomicBool>);
@@ -2150,18 +2603,19 @@ fn show_path_properties_modal(
     } else {
         Vec::new()
     };
+    let sys_def_lbl = i18n::tr("System Default");
     let mut opens_with_lbl = if single && !is_dir && !is_link {
         let def_lbl = crate::openwith::default_app_display_name(&first_p);
-        if def_lbl != "System Default" {
+        if def_lbl != sys_def_lbl {
             def_lbl
         } else {
             open_apps
                 .first()
                 .map(|(n, _)| n.clone())
-                .unwrap_or_else(|| "System Default".into())
+                .unwrap_or_else(|| sys_def_lbl.into())
         }
     } else {
-        "System Default".into()
+        sys_def_lbl.into()
     };
 
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 444, 486, scale) else {
@@ -2169,13 +2623,23 @@ fn show_path_properties_modal(
     };
     let pkeys = PhysicalKeys::from_connection(conn);
     let ic_pix = icons.load(&icon_name, sp(32, scale) as u32);
-    let tabs: Vec<&str> = if single && is_dir {
-        vec!["General", "Permissions", "Sharing", "Details"]
+    let tab_specs: Vec<(&str, &str)> = if single && is_dir {
+        vec![
+            ("General", i18n::tr("General")),
+            ("Permissions", i18n::tr("Permissions")),
+            ("Sharing", i18n::tr("Sharing")),
+            ("Details", i18n::tr("Details")),
+        ]
     } else if single {
-        vec!["General", "Permissions", "Details"]
+        vec![
+            ("General", i18n::tr("General")),
+            ("Permissions", i18n::tr("Permissions")),
+            ("Details", i18n::tr("Details")),
+        ]
     } else {
-        vec!["General"]
+        vec![("General", i18n::tr("General"))]
     };
+    let tab_labels: Vec<&str> = tab_specs.iter().map(|&(_, l)| l).collect();
 
     let mut active_tab: usize = 0;
     let mut name_text = orig_name.clone();
@@ -2224,7 +2688,11 @@ fn show_path_properties_modal(
                 nd = dr;
                 stats_done = done;
                 if !single {
-                    name_text = format!("{nf} Files, {nd} Folders");
+                    name_text = if i18n::current_locale() == "en" {
+                        format!("{nf} Files, {nd} Folders")
+                    } else {
+                        format!("{nf} {}, {nd} {}", i18n::tr("Files"), i18n::tr("Folders"))
+                    };
                 }
                 got_tick = true;
             }
@@ -2244,21 +2712,24 @@ fn show_path_properties_modal(
         let body_h = h - body_y - sp(48, scale);
         let px = body_x + sp(4, scale);
         let pw = body_w - sp(8, scale);
-        let btn_w = sp(84, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_w = dyn_btn_w(text, ok_lbl, 84, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 84, scale);
         let btn_h = sp(26, scale);
         let btn_y = h - sp(38, scale);
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         if need_draw {
             need_draw = false;
             play = PathPropsLayout::default();
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            play.tab_rects = draw_tab_strip(&mut dlg.surf, text, pal, &tabs, active_tab, body_x, tab_y, body_w, tab_h, scale);
+            play.tab_rects = draw_tab_strip(&mut dlg.surf, text, pal, &tab_labels, active_tab, body_x, tab_y, body_w, tab_h, scale);
             dlg.surf.fill_rect(body_x, body_y + body_h, body_w, t1, pal.rule);
 
             let mut y = body_y + sp(14, scale);
-            let cur_tab = tabs.get(active_tab).copied().unwrap_or("General");
+            let cur_tab = tab_specs.get(active_tab).map(|&(id, _)| id).unwrap_or("General");
             match cur_tab {
                 "General" => {
                     if let Some(ref pix) = ic_pix {
@@ -2282,55 +2753,83 @@ fn show_path_properties_modal(
                     dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                     y += sp(10, scale);
 
-                    let val_x = px + sp(106, scale);
+                    let k_type = i18n::tr("Type:");
+                    let k_open = i18n::tr("Opens with:");
+                    let k_loc = i18n::tr("Location:");
+                    let k_sz = i18n::tr("Size:");
+                    let k_dsz = i18n::tr("Size on disk:");
+                    let k_cont = i18n::tr("Contains:");
+                    let k_chg = i18n::tr("Changed:");
+                    let k_mod = i18n::tr("Modified:");
+                    let k_acc = i18n::tr("Accessed:");
+                    let k_attr = i18n::tr("Attributes:");
+                    let gen_lbl_max = max_label_w(
+                        text,
+                        &[k_type, k_open, k_loc, k_sz, k_dsz, k_cont, k_chg, k_mod, k_acc, k_attr],
+                        12.0,
+                        scale,
+                    );
+                    let val_x = (px + gen_lbl_max + sp(12, scale)).max(px + sp(106, scale));
                     let type_str = if single {
-                        fs_ops::type_name(&orig_name, is_dir)
+                        i18n::tr_dyn(&fs_ops::type_name(&orig_name, is_dir)).into_owned()
                     } else {
-                        "Multiple Types".into()
+                        i18n::tr("Multiple Types").into()
                     };
-                    draw_text_top(&mut dlg.surf, text, "Type:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_type, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &type_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     if single && !is_dir && !is_link {
-                        draw_text_top(&mut dlg.surf, text, "Opens with:", px, y + sp(2, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
-                        let ow_bw = sp(80, scale);
+                        draw_text_top(&mut dlg.surf, text, k_open, px, y + sp(2, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        let chg_lbl = i18n::tr("Change...");
+                        let ow_bw = dyn_btn_w(text, chg_lbl, 80, scale);
                         let ow_bh = sp(22, scale);
                         let ow_r = (px + pw - ow_bw, y - sp(1, scale), ow_bw, ow_bh);
                         let ow_e = text.elide_right(&opens_with_lbl, ow_r.0 - val_x - sp(6, scale), 12.0, scale, FontRole::UiRegular);
                         draw_text_top(&mut dlg.surf, text, &ow_e, val_x, y + sp(2, scale), ow_r.0 - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
-                        draw_button(&mut dlg.surf, text, pal, ow_r.0, ow_r.1, ow_r.2, ow_r.3, "Change...", hover_id == 40, false, true, scale);
+                        draw_button(&mut dlg.surf, text, pal, ow_r.0, ow_r.1, ow_r.2, ow_r.3, chg_lbl, hover_id == 40, false, true, scale);
                         play.openwith_rect = Some(ow_r);
                         y += sp(24, scale);
                     }
 
                     let loc_str = first_p
                         .parent()
-                        .map(|p| if single { p.display().to_string() } else { format!("All in {}", p.display()) })
+                        .map(|p| {
+                            if single || i18n::current_locale() != "en" {
+                                p.display().to_string()
+                            } else {
+                                format!("All in {}", p.display())
+                            }
+                        })
                         .unwrap_or_else(|| "/".into());
                     let loc_e = text.elide_right(&loc_str, px + pw - val_x, 12.0, scale, FontRole::UiRegular);
-                    draw_text_top(&mut dlg.surf, text, "Location:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_loc, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &loc_e, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
-                    let suffix = if stats_done { "" } else { "  (calculating...)" };
+                    let suffix = if stats_done { "" } else { i18n::tr("  (calculating...)") };
                     let sz_str = format!("{} ({}){suffix}", fs_ops::fmt_size(logical_bytes), fs_ops::fmt_bytes_full(logical_bytes));
-                    draw_text_top(&mut dlg.surf, text, "Size:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_sz, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &sz_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     let dsz_str = format!("{} ({})", fs_ops::fmt_size(disk_bytes), fs_ops::fmt_bytes_full(disk_bytes));
-                    draw_text_top(&mut dlg.surf, text, "Size on disk:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_dsz, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &dsz_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     if is_dir || !single {
-                        let cont = if stats_done {
+                        let base_cont = if i18n::current_locale() == "en" {
                             format!("{nf} Files, {nd} Folders")
                         } else {
-                            format!("{nf} Files, {nd} Folders...")
+                            format!("{nf} {}, {nd} {}", i18n::tr("Files"), i18n::tr("Folders"))
                         };
-                        draw_text_top(&mut dlg.surf, text, "Contains:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        let cont = if stats_done {
+                            base_cont
+                        } else {
+                            format!("{base_cont}...")
+                        };
+                        draw_text_top(&mut dlg.surf, text, k_cont, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         draw_text_top(&mut dlg.surf, text, &cont, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                         y += sp(22, scale);
                     }
@@ -2340,52 +2839,75 @@ fn show_path_properties_modal(
                             y += sp(4, scale);
                             dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                             y += sp(10, scale);
-                            draw_text_top(&mut dlg.surf, text, "Changed:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, k_chg, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             draw_text_top(&mut dlg.surf, text, &fs_ops::fmt_mtime(m.ctime()), val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                             y += sp(22, scale);
-                            draw_text_top(&mut dlg.surf, text, "Modified:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, k_mod, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             draw_text_top(&mut dlg.surf, text, &fs_ops::fmt_mtime(m.mtime()), val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                             y += sp(22, scale);
-                            draw_text_top(&mut dlg.surf, text, "Accessed:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, k_acc, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             draw_text_top(&mut dlg.surf, text, &fs_ops::fmt_mtime(m.atime()), val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                             y += sp(24, scale);
 
                             dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                             y += sp(10, scale);
-                            draw_text_top(&mut dlg.surf, text, "Attributes:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, k_attr, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            let ro_lbl = i18n::tr("Read-only");
+                            let ro_tw = text.measure_width(ro_lbl, 12.0, scale, FontRole::UiRegular);
+                            let hid_lbl = i18n::tr("Hidden");
+                            let hid_tw = text.measure_width(hid_lbl, 12.0, scale, FontRole::UiRegular);
                             draw_checkbox(&mut dlg.surf, pal, val_x, y + sp(1, scale), read_only, scale);
-                            draw_text_top(&mut dlg.surf, text, "Read-only", val_x + sp(20, scale), y, val_x + sp(112, scale), 12.0, scale, FontRole::UiRegular, pal.text);
-                            play.ro_rect = (val_x, y - sp(2, scale), sp(105, scale), sp(20, scale));
+                            draw_text_top(&mut dlg.surf, text, ro_lbl, val_x + sp(20, scale), y, val_x + sp(24, scale) + ro_tw, 12.0, scale, FontRole::UiRegular, pal.text);
+                            play.ro_rect = (val_x, y - sp(2, scale), sp(26, scale) + ro_tw, sp(20, scale));
 
-                            let hx = val_x + sp(116, scale);
+                            let hx = val_x + sp(32, scale) + ro_tw;
                             draw_checkbox(&mut dlg.surf, pal, hx, y + sp(1, scale), hidden_attr, scale);
-                            draw_text_top(&mut dlg.surf, text, "Hidden", hx + sp(20, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
-                            play.hid_rect = (hx, y - sp(2, scale), sp(90, scale), sp(20, scale));
+                            draw_text_top(&mut dlg.surf, text, hid_lbl, hx + sp(20, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
+                            play.hid_rect = (hx, y - sp(2, scale), sp(26, scale) + hid_tw, sp(20, scale));
                         }
                     }
                 }
                 "Permissions" => {
-                    let val_x = px + sp(106, scale);
-                    draw_text_top(&mut dlg.surf, text, "Owner:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    let k_own = i18n::tr("Owner:");
+                    let k_grp = i18n::tr("Group:");
+                    let k_mod = i18n::tr("Mode:");
+                    let r_own = i18n::tr("Owner");
+                    let r_grp = i18n::tr("Group");
+                    let r_oth = i18n::tr("Others");
+                    let left_max = max_label_w(text, &[k_own, k_grp, k_mod, r_own, r_grp, r_oth], 12.0, scale);
+                    let val_x = (px + left_max + sp(14, scale)).max(px + sp(106, scale));
+                    draw_text_top(&mut dlg.surf, text, k_own, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &owner_name, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
-                    draw_text_top(&mut dlg.surf, text, "Group:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_grp, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &group_name, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
-                    draw_text_top(&mut dlg.surf, text, "Mode:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, k_mod, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &format!("{mode_str}  ({perm_bits:04o})"), val_x, y, px + pw, 12.0, scale, FontRole::Mono, pal.text);
                     y += sp(28, scale);
                     dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                     y += sp(14, scale);
 
                     // 3x3 interactive permission grid (Owner/Group/Others x Read/Write/Run-or-Open)
-                    let cols = ["Read", "Write", if is_dir { "Open" } else { "Run" }];
-                    let col_x = [px + sp(106, scale), px + sp(186, scale), px + sp(266, scale)];
+                    let cols = [
+                        i18n::tr("Read"),
+                        i18n::tr("Write"),
+                        if is_dir { i18n::tr("Open") } else { i18n::tr("Run") },
+                    ];
+                    let col_hdr_need = cols
+                        .iter()
+                        .map(|c| text.measure_width(c, 12.0, scale, FontRole::UiBold) + sp(14, scale))
+                        .max()
+                        .unwrap_or(0);
+                    let col_step = sp(80, scale)
+                        .max(col_hdr_need)
+                        .min(((px + pw - val_x) / 3).max(sp(74, scale)));
+                    let col_x = [val_x, val_x + col_step, val_x + col_step * 2];
                     for (ci, &cl) in cols.iter().enumerate() {
                         draw_text_top(&mut dlg.surf, text, cl, col_x[ci], y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
                     }
                     y += sp(26, scale);
-                    for (who, shift) in [("Owner", 6u32), ("Group", 3u32), ("Others", 0u32)] {
+                    for (who, shift) in [(r_own, 6u32), (r_grp, 3u32), (r_oth, 0u32)] {
                         draw_text_top(&mut dlg.surf, text, who, px, y, col_x[0] - sp(8, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                         for (ci, bit) in [4u32, 2u32, 1u32].iter().enumerate() {
                             let mask = bit << shift;
@@ -2396,36 +2918,65 @@ fn show_path_properties_modal(
                         y += sp(28, scale);
                     }
                     if !can_chmod {
-                        draw_text_top(&mut dlg.surf, text, "Only the file owner can modify permissions.", px, y + sp(8, scale), px + pw, 11.0, scale, FontRole::UiRegular, pal.note);
+                        let own_e = text.elide_right(i18n::tr("Only the file owner can modify permissions."), pw, 11.0, scale, FontRole::UiRegular);
+                        draw_text_top(&mut dlg.surf, text, &own_e, px, y + sp(8, scale), px + pw, 11.0, scale, FontRole::UiRegular, pal.note);
                     }
                 }
                 "Sharing" => {
-                    draw_text_top(&mut dlg.surf, text, "Network File and Folder Sharing", px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
+                    draw_text_top(&mut dlg.surf, text, i18n::tr("Network File and Folder Sharing"), px, y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
                     let pe = text.elide_right(&first_p.display().to_string(), pw, 11.5, scale, FontRole::UiRegular);
                     draw_text_top(&mut dlg.surf, text, &pe, px, y + sp(26, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
-                    draw_text_top(&mut dlg.surf, text, "Share this folder on your private network with Samba.", px, y + sp(48, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
-                    let bw = sp(156, scale);
+                    let sh_desc = wrap_dialog_lines(
+                        text,
+                        i18n::tr("Share this folder on your private network with Samba."),
+                        pw,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        2,
+                    );
+                    let mut sy = y + sp(48, scale);
+                    for ln in &sh_desc {
+                        draw_text_top(&mut dlg.surf, text, ln, px, sy, px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
+                        sy += sp(16, scale);
+                    }
+                    let sh_lbl = i18n::tr("Advanced Sharing...");
+                    let bw = dyn_btn_w(text, sh_lbl, 156, scale);
                     let bh = sp(25, scale);
-                    let sr = (px + pw - bw, y + sp(78, scale), bw, bh);
-                    draw_button(&mut dlg.surf, text, pal, sr.0, sr.1, sr.2, sr.3, "Advanced Sharing...", hover_id == 41, false, true, scale);
-                    dlg.surf.fill_rect(px, y + sp(116, scale), pw, t1, pal.rule);
+                    let sr = (px + pw - bw, sy + sp(12, scale), bw, bh);
+                    draw_button(&mut dlg.surf, text, pal, sr.0, sr.1, sr.2, sr.3, sh_lbl, hover_id == 41, false, true, scale);
+                    dlg.surf.fill_rect(px, sr.1 + bh + sp(12, scale), pw, t1, pal.rule);
                     play.share_rect = Some(sr);
                 }
                 _ => {
                     // Details tab
-                    let val_x = px + sp(106, scale);
+                    let k_name = i18n::tr("Name:");
+                    let k_itype = i18n::tr("Item type:");
+                    let k_fpath = i18n::tr("Folder path:");
+                    let k_sz = i18n::tr("Size:");
+                    let k_dsz = i18n::tr("Size on disk:");
+                    let k_own = i18n::tr("Owner:");
+                    let k_perm = i18n::tr("Permissions:");
+                    let k_link = i18n::tr("Link target:");
+                    let det_max = max_label_w(
+                        text,
+                        &[k_name, k_itype, k_fpath, k_sz, k_dsz, k_own, k_perm, k_link],
+                        12.0,
+                        scale,
+                    );
+                    let val_x = (px + det_max + sp(12, scale)).max(px + sp(106, scale));
                     let mut drows: Vec<(&str, String)> = vec![
-                        ("Name:", orig_name.clone()),
-                        ("Item type:", fs_ops::type_name(&orig_name, is_dir)),
-                        ("Folder path:", first_p.parent().map(|p| p.display().to_string()).unwrap_or_else(|| "/".into())),
-                        ("Size:", fs_ops::fmt_size(logical_bytes)),
-                        ("Size on disk:", fs_ops::fmt_size(disk_bytes)),
-                        ("Owner:", format!("{owner_name}:{group_name}")),
-                        ("Permissions:", format!("{mode_str} ({perm_bits:04o})")),
+                        (k_name, orig_name.clone()),
+                        (k_itype, i18n::tr_dyn(&fs_ops::type_name(&orig_name, is_dir)).into_owned()),
+                        (k_fpath, first_p.parent().map(|p| p.display().to_string()).unwrap_or_else(|| "/".into())),
+                        (k_sz, fs_ops::fmt_size(logical_bytes)),
+                        (k_dsz, fs_ops::fmt_size(disk_bytes)),
+                        (k_own, format!("{owner_name}:{group_name}")),
+                        (k_perm, format!("{mode_str} ({perm_bits:04o})")),
                     ];
                     if is_link {
                         if let Ok(tgt) = fs::read_link(&first_p) {
-                            drows.push(("Link target:", tgt.display().to_string()));
+                            drows.push((k_link, tgt.display().to_string()));
                         }
                     }
                     for (k, v) in &drows {
@@ -2438,13 +2989,16 @@ fn show_path_properties_modal(
                         y += sp(6, scale);
                         dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                         y += sp(12, scale);
-                        let bw = sp(106, scale);
+                        let sha_lbl = i18n::tr("Calc SHA-256");
+                        let md5_lbl = i18n::tr("Calc MD5");
+                        let bw = dyn_btn_w(text, sha_lbl, 106, scale);
+                        let mw = dyn_btn_w(text, md5_lbl, 92, scale);
                         let bh = sp(24, scale);
                         let sr = (px, y, bw, bh);
-                        draw_button(&mut dlg.surf, text, pal, sr.0, sr.1, sr.2, sr.3, "Calc SHA-256", hover_id == 42, false, true, scale);
+                        draw_button(&mut dlg.surf, text, pal, sr.0, sr.1, sr.2, sr.3, sha_lbl, hover_id == 42, false, true, scale);
                         play.sha_rect = Some(sr);
-                        let mr = (px + bw + sp(8, scale), y, sp(92, scale), bh);
-                        draw_button(&mut dlg.surf, text, pal, mr.0, mr.1, mr.2, mr.3, "Calc MD5", hover_id == 43, false, true, scale);
+                        let mr = (px + bw + sp(8, scale), y, mw, bh);
+                        draw_button(&mut dlg.surf, text, pal, mr.0, mr.1, mr.2, mr.3, md5_lbl, hover_id == 43, false, true, scale);
                         play.md5_rect = Some(mr);
                         y += sp(32, scale);
                         if !sha256_str.is_empty() {
@@ -2464,8 +3018,8 @@ fn show_path_properties_modal(
                 draw_text_top(&mut dlg.surf, text, &status_note, px, body_y + body_h - sp(24, scale), px + pw, 11.0, scale, FontRole::UiRegular, pal.note);
             }
 
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2501,7 +3055,7 @@ fn show_path_properties_modal(
                 if !desired.is_empty() && desired != orig_name && !desired.contains('/') {
                     if let Some(par) = target_path.parent() {
                         let dst = par.join(&desired);
-                        if !dst.exists() && !fs_ops::fenced_out(&dst) && fs::rename(&target_path, &dst).is_ok() {
+                        if !fs_ops::fenced_out(&dst) && crate::fs_robust::rename_no_clobber(&target_path, &dst).is_ok() {
                             outcome.renamed = Some((target_path.clone(), dst.clone()));
                             target_path = dst;
                         }
@@ -2606,7 +3160,7 @@ fn show_path_properties_modal(
                             }
                             status_note.clear();
                         } else {
-                            status_note = "Only the file owner can change Read-only.".into();
+                            status_note = i18n::tr("Only the file owner can change Read-only.").into();
                         }
                         need_draw = true;
                     } else if single && active_tab == 0 && hit_rect(mx, my, play.hid_rect) {
@@ -2626,22 +3180,22 @@ fn show_path_properties_modal(
                             repaint_parent,
                         ) {
                             opens_with_lbl = chosen.app.name;
-                            status_note = format!("Default app set to {opens_with_lbl}.");
+                            status_note = format!("{}: {opens_with_lbl}", i18n::tr("Opens with:"));
                         }
                         need_draw = true;
                     } else if play.share_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if fs_ops::launch_sharing(&first_p) {
-                            status_note = "Opened Folder Sharing.".into();
+                            status_note = i18n::tr("Opened Folder Sharing.").into();
                         } else {
-                            status_note = "nfua-sharing is not installed on PATH.".into();
+                            status_note = format!("nfua-sharing: {}", i18n::tr("not installed"));
                         }
                         need_draw = true;
                     } else if play.sha_rect.is_some_and(|r| hit_rect(mx, my, r)) {
-                        sha256_str = CALCULATING.into();
+                        sha256_str = i18n::tr("Calculating...").into();
                         sha_job = Some(ChecksumJob::start(&first_p, "sha256"));
                         need_draw = true;
                     } else if play.md5_rect.is_some_and(|r| hit_rect(mx, my, r)) {
-                        md5_str = CALCULATING.into();
+                        md5_str = i18n::tr("Calculating...").into();
                         md5_job = Some(ChecksumJob::start(&first_p, "md5"));
                         need_draw = true;
                     } else if can_chmod {
@@ -2784,7 +3338,7 @@ pub fn show_resolve_convert_dialog(
         conn,
         screen_num,
         parent,
-        "Convert for DaVinci Resolve",
+        i18n::tr("Convert for DaVinci Resolve"),
         470,
         290,
         scale,
@@ -2826,33 +3380,47 @@ pub fn show_resolve_convert_dialog(
             break;
         }
 
+        let (w, h) = (dlg.w, dlg.h);
+        let pad = sp(18, scale);
+        let btn_y = h - sp(42, scale);
+        let conv_lbl = i18n::tr("Convert");
+        let cancel_lbl = i18n::tr("Cancel");
+        let conv_w = dyn_btn_w(text, conv_lbl, 96, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 96, scale);
+        let btn_h = sp(26, scale);
+        let r_cancel = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let r_conv = (r_cancel.0 - sp(10, scale) - conv_w, btn_y, conv_w, btn_h);
+
         if need_draw {
             need_draw = false;
-            let (w, h) = (dlg.w, dlg.h);
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            let pad = sp(18, scale);
             let t1 = sp(1, scale).max(1);
 
-            let title_str = format!(
-                "Convert {} video {} for DaVinci Resolve",
-                sources.len(),
-                if sources.len() == 1 { "file" } else { "files" }
-            );
-            draw_text_top(&mut dlg.surf, text, &title_str, pad, sp(16, scale), w - pad, 14.0, scale, FontRole::UiBold, pal.text);
+            let title_str = if i18n::current_locale() == "en" {
+                format!(
+                    "Convert {} video {} for DaVinci Resolve",
+                    sources.len(),
+                    if sources.len() == 1 { "file" } else { "files" }
+                )
+            } else {
+                format!("{} ({})", i18n::tr("Convert for DaVinci Resolve"), sources.len())
+            };
+            let title_e = text.elide_right(&title_str, w - pad * 2, 14.0, scale, FontRole::UiBold);
+            draw_text_top(&mut dlg.surf, text, &title_e, pad, sp(16, scale), w - pad, 14.0, scale, FontRole::UiBold, pal.text);
 
             let r1_y = sp(56, scale);
             draw_radio(&mut dlg.surf, pal, pad, r1_y, !full_dnxhr, scale);
-            draw_text_top(&mut dlg.surf, text, "Audio-Only PCM fix (Fast, lossless video copy)", pad + sp(22, scale), r1_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
-            draw_text_top(&mut dlg.surf, text, "Remuxes H.264/H.265 with PCM audio -> *_resolve_audio.mov", pad + sp(22, scale), r1_y + sp(18, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Audio-Only PCM fix (Fast, lossless video copy)"), pad + sp(22, scale), r1_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Remuxes H.264/H.265 with PCM audio -> *_resolve_audio.mov"), pad + sp(22, scale), r1_y + sp(18, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
 
             let r2_y = sp(106, scale);
             draw_radio(&mut dlg.surf, pal, pad, r2_y, full_dnxhr, scale);
-            draw_text_top(&mut dlg.surf, text, "Full DNxHR SQ + PCM (Best Resolve compatibility)", pad + sp(22, scale), r2_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
-            draw_text_top(&mut dlg.surf, text, "Transcodes to 4:2:2 DNxHR SQ + PCM -> *_resolve.mov", pad + sp(22, scale), r2_y + sp(18, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Full DNxHR SQ + PCM (Best Resolve compatibility)"), pad + sp(22, scale), r2_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Transcodes to 4:2:2 DNxHR SQ + PCM -> *_resolve.mov"), pad + sp(22, scale), r2_y + sp(18, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
 
             let cb_y = sp(156, scale);
             draw_checkbox(&mut dlg.surf, pal, pad, cb_y, subfolder, scale);
-            draw_text_top(&mut dlg.surf, text, "Save output into \"Resolve Ready\" subfolder", pad + sp(22, scale), cb_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Save output into \"Resolve Ready\" subfolder"), pad + sp(22, scale), cb_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             let pb_y = sp(194, scale);
             let pb_w = w - pad * 2;
@@ -2868,16 +3436,11 @@ pub fn show_resolve_convert_dialog(
             } else if !status_msg.is_empty() {
                 draw_text_top(&mut dlg.surf, text, &status_msg, pad, pb_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.warn);
             } else {
-                draw_text_top(&mut dlg.surf, text, "Original video files are never overwritten.", pad, pb_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
+                draw_text_top(&mut dlg.surf, text, i18n::tr("Original video files are never overwritten."), pad, pb_y, w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
             }
 
-            let btn_y = h - sp(42, scale);
-            let btn_w = sp(96, scale);
-            let btn_h = sp(26, scale);
-            let r_cancel = (w - pad - btn_w, btn_y, btn_w, btn_h);
-            let r_conv = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
-            draw_button(&mut dlg.surf, text, pal, r_conv.0, r_conv.1, r_conv.2, r_conv.3, "Convert", hover == 1, true, job.is_none(), scale);
-            draw_button(&mut dlg.surf, text, pal, r_cancel.0, r_cancel.1, r_cancel.2, r_cancel.3, "Cancel", hover == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_conv.0, r_conv.1, r_conv.2, r_conv.3, conv_lbl, hover == 1, true, job.is_none(), scale);
+            draw_button(&mut dlg.surf, text, pal, r_cancel.0, r_cancel.1, r_cancel.2, r_cancel.3, cancel_lbl, hover == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2920,12 +3483,6 @@ pub fn show_resolve_convert_dialog(
                     }
                 }
                 Event::MotionNotify(m) if m.event == dlg.win => {
-                    let pad = sp(18, scale);
-                    let btn_y = dlg.h - sp(42, scale);
-                    let btn_w = sp(96, scale);
-                    let btn_h = sp(26, scale);
-                    let r_cancel = (dlg.w - pad - btn_w, btn_y, btn_w, btn_h);
-                    let r_conv = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
                     let nh = if hit_rect(m.event_x as i32, m.event_y as i32, r_conv) {
                         1
                     } else if hit_rect(m.event_x as i32, m.event_y as i32, r_cancel) {
@@ -2941,12 +3498,6 @@ pub fn show_resolve_convert_dialog(
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let mx = bp.event_x as i32;
                     let my = bp.event_y as i32;
-                    let pad = sp(18, scale);
-                    let btn_y = dlg.h - sp(42, scale);
-                    let btn_w = sp(96, scale);
-                    let btn_h = sp(26, scale);
-                    let r_cancel = (dlg.w - pad - btn_w, btn_y, btn_w, btn_h);
-                    let r_conv = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
                     if hit_rect(mx, my, r_cancel) {
                         if let Some(ref j) = job {
                             j.cancelled.store(true, Ordering::SeqCst);
@@ -3000,7 +3551,8 @@ pub fn show_unlock_drive_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
     let is_bitlocker = drive.enc_type == "bitlocker";
-    let title = format!("Unlock {} ({})", drive.label, if is_bitlocker { "BitLocker" } else { "LUKS" });
+    let kind_tag = if is_bitlocker { "BitLocker" } else { "LUKS" };
+    let title = format!("{} {} ({kind_tag})", i18n::tr("Unlock"), drive.label);
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 480, 320, scale) else {
         return None;
     };
@@ -3013,30 +3565,44 @@ pub fn show_unlock_drive_dialog(
     let mut mapped = false;
 
     loop {
+        let (w, h) = (dlg.w, dlg.h);
+        let pad = sp(18, scale);
+        let btn_y = h - sp(42, scale);
+        let unlock_lbl = i18n::tr("Unlock");
+        let cancel_lbl = i18n::tr("Cancel");
+        let unlock_w = dyn_btn_w(text, unlock_lbl, 96, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 96, scale);
+        let btn_h = sp(26, scale);
+        let r_cancel = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let r_unlock = (r_cancel.0 - sp(10, scale) - unlock_w, btn_y, unlock_w, btn_h);
+
         if need_draw {
             need_draw = false;
-            let (w, h) = (dlg.w, dlg.h);
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            let pad = sp(18, scale);
             let t1 = sp(1, scale).max(1);
 
-            let head = if is_bitlocker && drive.clear_key {
-                format!("{} — BitLocker Clear Key Detected", drive.label)
-            } else if is_bitlocker {
-                format!("Unlock BitLocker Drive: {}", drive.label)
+            let head = if i18n::current_locale() == "en" {
+                if is_bitlocker && drive.clear_key {
+                    format!("{} — BitLocker Clear Key Detected", drive.label)
+                } else if is_bitlocker {
+                    format!("Unlock BitLocker Drive: {}", drive.label)
+                } else {
+                    format!("Unlock LUKS Drive: {}", drive.label)
+                }
             } else {
-                format!("Unlock LUKS Drive: {}", drive.label)
+                format!("{} {} ({kind_tag})", i18n::tr("Unlock"), drive.label)
             };
             draw_text_top(&mut dlg.surf, text, &head, pad, sp(16, scale), w - pad, 14.0, scale, FontRole::UiBold, pal.text);
 
             let prompt = if is_bitlocker && drive.clear_key {
-                "Pre-encrypted clear-key volume: click Unlock directly or enter recovery key:"
+                i18n::tr("Pre-encrypted clear-key volume: click Unlock directly or enter recovery key:")
             } else if is_bitlocker {
-                "Enter your 48-digit BitLocker recovery key (hyphens optional):"
+                i18n::tr("Enter your 48-digit BitLocker recovery key (hyphens optional):")
             } else {
-                "Enter your LUKS passphrase:"
+                i18n::tr("Enter your LUKS passphrase:")
             };
-            draw_text_top(&mut dlg.surf, text, prompt, pad, sp(46, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.dim);
+            let prompt_e = text.elide_right(prompt, w - pad * 2, 12.0, scale, FontRole::UiRegular);
+            draw_text_top(&mut dlg.surf, text, &prompt_e, pad, sp(46, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.dim);
 
             let inp_y = sp(72, scale);
             let inp_w = w - pad * 2;
@@ -3049,7 +3615,7 @@ pub fn show_unlock_drive_dialog(
                 "*".repeat(input.chars().count())
             };
             let display_text = if shown.is_empty() {
-                if is_bitlocker { "000000-000000-..." } else { "Passphrase" }
+                if is_bitlocker { "000000-000000-..." } else { i18n::tr("Passphrase") }
             } else {
                 &shown
             };
@@ -3059,9 +3625,9 @@ pub fn show_unlock_drive_dialog(
             if is_bitlocker {
                 let (digits, invalid) = fs_ops::count_bitlocker_digits(&input);
                 let cnt = if invalid {
-                    format!("{digits} / 48 digits (invalid characters!)")
+                    format!("{digits} / 48 (!)")
                 } else {
-                    format!("{digits} / 48 digits")
+                    format!("{digits} / 48")
                 };
                 let ccol = if invalid { pal.warn } else if digits == 48 { pal.progress_chunk } else { pal.note };
                 draw_text_top(&mut dlg.surf, text, &cnt, pad, sp(106, scale), w - pad, 11.0, scale, FontRole::UiRegular, ccol);
@@ -3069,29 +3635,32 @@ pub fn show_unlock_drive_dialog(
 
             let ro_y = sp(132, scale);
             draw_radio(&mut dlg.surf, pal, pad, ro_y, read_only, scale);
-            draw_text_top(&mut dlg.surf, text, "Mount Read-Only (safest if Fast Startup was on)", pad + sp(22, scale), ro_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            let ro_e = text.elide_right(
+                i18n::tr("Mount Read-Only (safest if Fast Startup was on)"),
+                w - pad * 2 - sp(24, scale),
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            );
+            draw_text_top(&mut dlg.surf, text, &ro_e, pad + sp(22, scale), ro_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
             let rw_y = sp(158, scale);
             draw_radio(&mut dlg.surf, pal, pad, rw_y, !read_only, scale);
-            draw_text_top(&mut dlg.surf, text, "Mount Read-Write", pad + sp(22, scale), rw_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Mount Read-Write"), pad + sp(22, scale), rw_y - sp(1, scale), w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             let guide = if is_bitlocker {
-                "Unlocks via udisks2 + polkit without writing your key to disk."
+                i18n::tr("Unlocks via udisks2 + polkit without writing your key to disk.")
             } else {
-                "LUKS partitions unlock and mount via udisks2."
+                i18n::tr("LUKS partitions unlock and mount via udisks2.")
             };
-            draw_text_top(&mut dlg.surf, text, guide, pad, sp(196, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
+            let guide_e = text.elide_right(guide, w - pad * 2, 11.0, scale, FontRole::UiRegular);
+            draw_text_top(&mut dlg.surf, text, &guide_e, pad, sp(196, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
 
             if !error_msg.is_empty() {
                 draw_text_top(&mut dlg.surf, text, &error_msg, pad, sp(224, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.warn);
             }
 
-            let btn_y = h - sp(42, scale);
-            let btn_w = sp(96, scale);
-            let btn_h = sp(26, scale);
-            let r_cancel = (w - pad - btn_w, btn_y, btn_w, btn_h);
-            let r_unlock = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
-            draw_button(&mut dlg.surf, text, pal, r_unlock.0, r_unlock.1, r_unlock.2, r_unlock.3, "Unlock", hover == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_cancel.0, r_cancel.1, r_cancel.2, r_cancel.3, "Cancel", hover == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_unlock.0, r_unlock.1, r_unlock.2, r_unlock.3, unlock_lbl, hover == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_cancel.0, r_cancel.1, r_cancel.2, r_cancel.3, cancel_lbl, hover == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -3138,12 +3707,6 @@ pub fn show_unlock_drive_dialog(
                     }
                 }
                 Event::MotionNotify(m) if m.event == dlg.win => {
-                    let pad = sp(18, scale);
-                    let btn_y = dlg.h - sp(42, scale);
-                    let btn_w = sp(96, scale);
-                    let btn_h = sp(26, scale);
-                    let r_cancel = (dlg.w - pad - btn_w, btn_y, btn_w, btn_h);
-                    let r_unlock = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
                     let nh = if hit_rect(m.event_x as i32, m.event_y as i32, r_unlock) {
                         1
                     } else if hit_rect(m.event_x as i32, m.event_y as i32, r_cancel) {
@@ -3159,12 +3722,6 @@ pub fn show_unlock_drive_dialog(
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let mx = bp.event_x as i32;
                     let my = bp.event_y as i32;
-                    let pad = sp(18, scale);
-                    let btn_y = dlg.h - sp(42, scale);
-                    let btn_w = sp(96, scale);
-                    let btn_h = sp(26, scale);
-                    let r_cancel = (dlg.w - pad - btn_w, btn_y, btn_w, btn_h);
-                    let r_unlock = (r_cancel.0 - sp(10, scale) - btn_w, btn_y, btn_w, btn_h);
                     if hit_rect(mx, my, r_cancel) {
                         drop(dlg);
                         repaint_parent();
@@ -3193,7 +3750,7 @@ pub fn show_unlock_drive_dialog(
                     fs_ops::normalize_bitlocker_key(&input)
                 }
             } else if input.is_empty() {
-                Err("Enter a LUKS passphrase.".into())
+                Err(i18n::tr("Enter your LUKS passphrase:").into())
             } else {
                 Ok(input.clone())
             };
@@ -3265,11 +3822,183 @@ pub(crate) fn draw_checkbox(surf: &mut ShmSurface, pal: &ExplorerPalette, x: i32
 // ---------------------------------------------------------------------------
 
 /// Outcome of the interactive Menu Arranger modal dialog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuArrangerOutcome {
     pub order: Vec<String>,
     pub hidden: Vec<String>,
     pub reset_default: bool,
+}
+
+/// Build the persisted outcome for the Menu Arranger dialog.
+///
+/// When the user only toggled visibility without changing order (or moved rows back
+/// to match `default_keys`), `order` stays empty so the default menu order and every
+/// natural separator remain completely untouched.
+pub(crate) fn build_arranger_outcome(
+    rows: &[(String, bool)],
+    default_keys: &[String],
+    is_reset: bool,
+) -> MenuArrangerOutcome {
+    if is_reset {
+        return MenuArrangerOutcome {
+            order: Vec::new(),
+            hidden: Vec::new(),
+            reset_default: true,
+        };
+    }
+    let current_order: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+    let hidden: Vec<String> = rows
+        .iter()
+        .filter(|(_, visible)| !*visible)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let order = if current_order == default_keys {
+        Vec::new()
+    } else {
+        current_order
+    };
+    MenuArrangerOutcome {
+        order,
+        hidden,
+        reset_default: false,
+    }
+}
+
+pub(crate) fn reorder_arranger_row(
+    rows: &mut Vec<(String, bool)>,
+    src_idx: usize,
+    drop_idx: usize,
+) -> Option<usize> {
+    if src_idx >= rows.len() || rows.len() <= 1 {
+        return None;
+    }
+    let clamped_drop = drop_idx.min(rows.len());
+    let target = if clamped_drop > src_idx {
+        clamped_drop - 1
+    } else {
+        clamped_drop
+    }
+    .min(rows.len() - 1);
+    if target == src_idx {
+        return None;
+    }
+    let item = rows.remove(src_idx);
+    rows.insert(target, item);
+    Some(target)
+}
+
+fn intersect_workarea_rect(a: x11::Rect, b: x11::Rect) -> Option<x11::Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 > x0 && y1 > y0 {
+        Some(x11::Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Strictly clamp a candidate outer origin `(x, y)` and client size `(cw, ch)` with WM frame
+/// margins `(frame_w, frame_h)` inside `wa` so the dialog can never clip off-screen or cover the taskbar.
+pub(crate) fn clamp_arranger_outer_to_workarea(
+    wa: x11::Rect,
+    x: i32,
+    y: i32,
+    cw: u32,
+    ch: u32,
+    frame_w: i32,
+    frame_h: i32,
+) -> (i32, i32, u32, u32) {
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let fw = frame_w.max(0);
+    let fh = frame_h.max(0);
+    let max_x = wa.x + (wa_w - cw as i32 - fw).max(0);
+    let max_y = wa.y + (wa_h - ch as i32 - fh).max(0);
+    let clamped_x = x.clamp(wa.x, max_x);
+    let clamped_y = y.clamp(wa.y, max_y);
+    (clamped_x, clamped_y, cw, ch)
+}
+
+/// Compute workarea-clamped initial client geometry `(x, y, cw, ch)` for Explorer's
+/// Menu Arranger dialog at `scale`, reserving scaled WM frame margins so neither titlebar
+/// nor borders can ever clip off-screen or overlap the taskbar at 100% or 200% HiDPI.
+pub(crate) fn compute_arranger_placement(
+    wa: x11::Rect,
+    parent_outer: Option<(i32, i32, u32, u32)>,
+    w_log: i32,
+    h_log: i32,
+    scale: f32,
+) -> (i32, i32, u32, u32) {
+    let eff_scale = if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    };
+    let w_req = sp(w_log, eff_scale).max(1) as u32;
+    let h_req = sp(h_log, eff_scale).max(1) as u32;
+    let wa_w = wa.width.max(1);
+    let wa_h = wa.height.max(1);
+    let raw_fw = sp(16, eff_scale).max(window_geom::WM_FRAME_MARGIN_W);
+    let raw_fh = sp(36, eff_scale).max(window_geom::WM_FRAME_MARGIN_H);
+    let frame_w = if wa_w > raw_fw + 64 { raw_fw } else { 0 };
+    let frame_h = if wa_h > raw_fh + 64 { raw_fh } else { 0 };
+    let avail_w = (wa_w - frame_w).max(1) as u32;
+    let avail_h = (wa_h - frame_h).max(1) as u32;
+    let cw = w_req.min(avail_w).max(1);
+    let ch = h_req.min(avail_h).max(1);
+    let (cx, cy) = if let Some((px, py, pw, ph)) = parent_outer {
+        (
+            px + (pw as i32 - cw as i32 - frame_w) / 2,
+            py + (ph as i32 - ch as i32 - frame_h) / 2,
+        )
+    } else {
+        (
+            wa.x + (wa_w - cw as i32 - frame_w) / 2,
+            wa.y + (wa_h - ch as i32 - frame_h) / 2,
+        )
+    };
+    clamp_arranger_outer_to_workarea(wa, cx, cy, cw, ch, frame_w, frame_h)
+}
+
+fn arranger_visible_workarea(conn: &RustConnection, screen_num: usize) -> x11::Rect {
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let root_rect = conn
+        .get_geometry(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|g| g.width > 0 && g.height > 0)
+        .map(|g| x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(g.width),
+            height: i32::from(g.height),
+        })
+        .unwrap_or(x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(screen.width_in_pixels),
+            height: i32::from(screen.height_in_pixels),
+        });
+    let (mon, _) = x11::primary_monitor(conn, root, root_rect);
+    let wa = x11::workarea(conn, root, mon);
+    intersect_workarea_rect(wa, mon).unwrap_or(mon)
+}
+
+fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd: conn.stream().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(0)) };
 }
 
 fn draw_rounded_pill(
@@ -3298,7 +4027,7 @@ fn draw_rounded_pill(
             surf.fill_rect(x0, py, x1 - x0, 1, fill);
         }
         let l_frac = ((x0 as f32) - (cx_l - dx)).clamp(0.0, 1.0);
-        if l_frac > 0.08 && x0 - 1 >= x {
+        if l_frac > 0.08 && x0 > x {
             surf.blend_rect(x0 - 1, py, 1, 1, fill, (l_frac * 255.0).round() as u8);
         }
         let r_frac = ((cx_r + dx) - (x1 as f32)).clamp(0.0, 1.0);
@@ -3433,7 +4162,7 @@ fn draw_arranger_row_content(
     // Optional "Hidden" tag badge to the left of switch when hidden
     let mut text_right = sw_x - sp(10, scale);
     if !visible {
-        let tag_str = "Hidden";
+        let tag_str = i18n::tr("Hidden");
         let tag_tw = text.measure_width(tag_str, 10.0, scale, FontRole::UiRegular);
         let tag_w = tag_tw + sp(12, scale);
         let tag_h = sp(17, scale);
@@ -3468,7 +4197,8 @@ fn draw_arranger_row_content(
     } else {
         pal.text
     };
-    let disp = text.elide_right(label, avail_w, 12.0, scale, FontRole::UiRegular);
+    let disp_label = crate::archive_text::tr_dyn(label);
+    let disp = text.elide_right(&disp_label, avail_w, 12.0, scale, FontRole::UiRegular);
     let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let by = ry + (row_h + asc - desc) / 2;
     surf.draw_text(text, tx, by, text_right, &disp, 12.0, scale, FontRole::UiRegular, fg);
@@ -3490,15 +4220,65 @@ pub fn show_menu_arranger_dialog(
     initial_hidden: &[String],
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<MenuArrangerOutcome> {
-    let title = format!("Arrange menu — {surface_title}");
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 520, 520, scale) else {
+    let title = if i18n::current_locale() == "en" {
+        format!("Arrange menu — {surface_title}")
+    } else {
+        format!(
+            "{} — {}",
+            i18n::tr("Arrange right-click menu"),
+            i18n::tr_dyn(surface_title)
+        )
+    };
+    let up_lbl = i18n::tr("Move Up");
+    let down_lbl = i18n::tr("Move Down");
+    let hide_lbl = i18n::tr("Hide");
+    let show_lbl = if i18n::current_locale() == "en" {
+        "Show"
+    } else {
+        i18n::tr("Enable")
+    };
+    let reset_lbl = i18n::tr("Reset default");
+    let side_btn_w = [up_lbl, down_lbl, hide_lbl, show_lbl, reset_lbl]
+        .into_iter()
+        .map(|l| dyn_btn_w(text, l, 114, scale))
+        .max()
+        .unwrap_or_else(|| sp(114, scale));
+    let extra_log_w = ((side_btn_w - sp(114, scale)) as f32 / scale.max(1.0)).ceil().max(0.0) as i32;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let wa = arranger_visible_workarea(conn, screen_num);
+    let parent_outer = if parent != 0 && parent != root {
+        window_geom::query_outer_geometry(conn, root, parent)
+    } else {
+        None
+    };
+    let (init_x, init_y, init_w, init_h) =
+        compute_arranger_placement(wa, parent_outer, 520 + extra_log_w, 536, scale);
+    let Ok(mut dlg) = ModalWin::open_placed(
+        conn,
+        screen_num,
+        parent,
+        &title,
+        init_x,
+        init_y,
+        init_w,
+        init_h,
+        "nfua-explorer",
+        "NfuaExplorerDialog",
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let mut rows: Vec<(String, bool)> = initial_keys
         .iter()
-        .map(|k| (k.clone(), !initial_hidden.iter().any(|h| h == k)))
+        .map(|k| {
+            let tr_k = i18n::tr_dyn(k);
+            let hidden = initial_hidden.iter().any(|h| {
+                h == k || h.as_str() == tr_k.as_ref() || i18n::tr_dyn(h).as_ref() == tr_k.as_ref()
+            });
+            (k.clone(), !hidden)
+        })
         .collect();
     if rows.is_empty() {
         rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
@@ -3507,13 +4287,19 @@ pub fn show_menu_arranger_dialog(
     let mut scroll: usize = 0;
     let mut is_reset = false;
     let mut hover_id: u8 = 0;
+    let mut pressed_btn: u8 = 0;
+    let mut pressed_sw: Option<usize> = None;
     let mut hover_row: Option<usize> = None;
     let mut need_draw = true;
     let mut mapped = false;
-    let mut row_rects: Vec<(usize, (i32, i32, i32, i32), (i32, i32, i32, i32))> = Vec::new();
+    let mut mapped_at: Option<Instant> = None;
+    let mut user_interacted = false;
+    type Rect4 = (i32, i32, i32, i32);
+    let mut row_rects: Vec<(usize, Rect4, Rect4)> = Vec::new();
 
     // Live pointer drag-and-drop reorder state
     let mut drag_src: Option<usize> = None;
+    let mut drag_start_x: i32 = 0;
     let mut drag_start_y: i32 = 0;
     let mut drag_y: i32 = 0;
     let mut drag_offset_y: i32 = 0;
@@ -3529,9 +4315,18 @@ pub fn show_menu_arranger_dialog(
         let t1 = sp(1, scale).max(1);
         let head_y = pad;
         let sub_y = head_y + sp(22, scale);
+        let sub_lines = wrap_dialog_lines(
+            text,
+            i18n::tr("Drag rows to reorder or toggle switches to hide. Shift+right-click shows all."),
+            w - pad * 2,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            2,
+        );
+        let list_y = sub_y + sp(16, scale) * (sub_lines.len().max(1) as i32) + sp(8, scale);
         let list_x = pad;
-        let list_y = sub_y + sp(24, scale);
-        let btn_col_w = sp(114, scale);
+        let btn_col_w = side_btn_w;
         let list_w = w - pad * 3 - btn_col_w;
         let list_h = h - list_y - sp(54, scale);
         let row_h = sp(32, scale);
@@ -3563,27 +4358,63 @@ pub fn show_menu_arranger_dialog(
         let toggle_r = (side_x, list_y + (sbtn_h + sp(8, scale)) * 2, btn_col_w, sbtn_h);
         let reset_r = (side_x, list_y + list_h - sbtn_h, btn_col_w, sbtn_h);
 
-        let bbtn_w = sp(86, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_w = dyn_btn_w(text, ok_lbl, 86, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 86, scale);
         let bbtn_h = sp(28, scale);
         let bbtn_y = h - pad - bbtn_h;
-        let cancel_r = (w - pad - bbtn_w, bbtn_y, bbtn_w, bbtn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - bbtn_w, bbtn_y, bbtn_w, bbtn_h);
+        let cancel_r = (w - pad - cancel_w, bbtn_y, cancel_w, bbtn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, bbtn_y, ok_w, bbtn_h);
+
+        let can_up = !rows.is_empty() && sel > 0;
+        let can_down = !rows.is_empty() && sel + 1 < rows.len();
+        let can_toggle = !rows.is_empty();
+        let button_at = |mx: i32, my: i32| -> u8 {
+            if hit_rect(mx, my, up_r) {
+                1
+            } else if hit_rect(mx, my, down_r) {
+                2
+            } else if hit_rect(mx, my, toggle_r) {
+                3
+            } else if hit_rect(mx, my, reset_r) {
+                4
+            } else if hit_rect(mx, my, ok_r) {
+                5
+            } else if hit_rect(mx, my, cancel_r) {
+                6
+            } else {
+                0
+            }
+        };
+        let button_enabled = |bid: u8| -> bool {
+            match bid {
+                1 => can_up,
+                2 => can_down,
+                3 => can_toggle,
+                4..=6 => true,
+                _ => false,
+            }
+        };
+        let drop_slot_for_y = |my: i32, cur_scroll: usize, n_rows: usize| -> usize {
+            let rel_y = my - (list_y + t1);
+            let slot_vis = (rel_y + row_h / 2)
+                .div_euclid(row_h)
+                .clamp(0, vis_rows as i32) as usize;
+            (cur_scroll + slot_vis).min(n_rows)
+        };
 
         // Edge auto-scroll while actively dragging near top/bottom of list
         if drag_active && max_scroll > 0 && last_auto_scroll.elapsed() >= Duration::from_millis(90) {
-            let edge = sp(16, scale);
+            let edge = sp(16, scale).max(row_h / 2);
             if drag_y < list_y + edge && scroll > 0 {
                 scroll -= 1;
-                let rel_y = drag_y - (list_y + t1);
-                let slot_vis = (rel_y + row_h / 2).div_euclid(row_h).clamp(0, vis_rows as i32) as usize;
-                drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                 last_auto_scroll = Instant::now();
                 need_draw = true;
             } else if drag_y > list_y + list_h - edge && scroll < max_scroll {
                 scroll += 1;
-                let rel_y = drag_y - (list_y + t1);
-                let slot_vis = (rel_y + row_h / 2).div_euclid(row_h).clamp(0, vis_rows as i32) as usize;
-                drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                 last_auto_scroll = Instant::now();
                 need_draw = true;
             }
@@ -3596,7 +4427,7 @@ pub fn show_menu_arranger_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Arrange right-click menu",
+                i18n::tr("Arrange right-click menu"),
                 pad,
                 head_y,
                 w - pad,
@@ -3605,18 +4436,20 @@ pub fn show_menu_arranger_dialog(
                 FontRole::UiBold,
                 pal.text,
             );
-            draw_text_top(
-                &mut dlg.surf,
-                text,
-                "Drag rows to reorder or toggle switches to hide. Shift+right-click shows all.",
-                pad,
-                sub_y,
-                w - pad,
-                10.5,
-                scale,
-                FontRole::UiRegular,
-                pal.dim,
-            );
+            for (li, sl) in sub_lines.iter().enumerate() {
+                draw_text_top(
+                    &mut dlg.surf,
+                    text,
+                    sl,
+                    pad,
+                    sub_y + (li as i32) * sp(16, scale),
+                    w - pad,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.dim,
+                );
+            }
 
             // List box
             dlg.surf.fill_rect(list_x, list_y, list_w, list_h, pal.field);
@@ -3676,7 +4509,7 @@ pub fn show_menu_arranger_dialog(
                         if drag_insert_idx >= scroll && drag_insert_idx <= scroll + vis_rows {
                             let bar_h = sp(2, scale).max(2);
                             let raw_bar_y = list_y + t1 + ((drag_insert_idx - scroll) as i32) * row_h - bar_h / 2;
-                            let bar_y = raw_bar_y.clamp(list_y + t1, list_y + list_h - t1 - bar_h);
+                            let bar_y = raw_bar_y.min(list_y + list_h - t1 - bar_h).max(list_y + t1);
                             let bar_x = rx + sp(4, scale);
                             let bar_w = (inner_w - sp(8, scale)).max(sp(16, scale));
                             dlg.surf.fill_rect(bar_x, bar_y, bar_w, bar_h, pal.accent);
@@ -3686,8 +4519,9 @@ pub fn show_menu_arranger_dialog(
                         }
 
                         // Elevated floating row card following pointer_y
-                        let card_y = (drag_y - drag_offset_y)
-                            .clamp(list_y - row_h / 3, list_y + list_h - (row_h * 2) / 3);
+                        let card_min_y = list_y - row_h / 3;
+                        let card_max_y = (list_y + list_h - (row_h * 2) / 3).max(card_min_y);
+                        let card_y = (drag_y - drag_offset_y).min(card_max_y).max(card_min_y);
                         let card_x = rx + sp(2, scale);
                         let card_w = (inner_w - sp(4, scale)).max(sp(40, scale));
                         dlg.surf.blend_rect(
@@ -3744,22 +4578,23 @@ pub fn show_menu_arranger_dialog(
             }
 
             // Side buttons
-            let can_up = !rows.is_empty() && sel > 0;
-            let can_down = !rows.is_empty() && sel + 1 < rows.len();
-            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) { "Hide" } else { "Show" };
-            draw_button(&mut dlg.surf, text, pal, up_r.0, up_r.1, up_r.2, up_r.3, "Move Up", hover_id == 1, false, can_up, scale);
-            draw_button(&mut dlg.surf, text, pal, down_r.0, down_r.1, down_r.2, down_r.3, "Move Down", hover_id == 2, false, can_down, scale);
-            draw_button(&mut dlg.surf, text, pal, toggle_r.0, toggle_r.1, toggle_r.2, toggle_r.3, toggle_lbl, hover_id == 3, false, !rows.is_empty(), scale);
-            draw_button(&mut dlg.surf, text, pal, reset_r.0, reset_r.1, reset_r.2, reset_r.3, "Reset default", hover_id == 4, false, true, scale);
+            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) { hide_lbl } else { show_lbl };
+            let btn_hov = |bid: u8| hover_id == bid && (pressed_btn == 0 || pressed_btn == bid);
+            let btn_pri = |bid: u8, base: bool, en: bool| base || (pressed_btn == bid && hover_id == bid && en);
+            draw_button(&mut dlg.surf, text, pal, up_r.0, up_r.1, up_r.2, up_r.3, up_lbl, btn_hov(1), btn_pri(1, false, can_up), can_up, scale);
+            draw_button(&mut dlg.surf, text, pal, down_r.0, down_r.1, down_r.2, down_r.3, down_lbl, btn_hov(2), btn_pri(2, false, can_down), can_down, scale);
+            draw_button(&mut dlg.surf, text, pal, toggle_r.0, toggle_r.1, toggle_r.2, toggle_r.3, toggle_lbl, btn_hov(3), btn_pri(3, false, can_toggle), can_toggle, scale);
+            draw_button(&mut dlg.surf, text, pal, reset_r.0, reset_r.1, reset_r.2, reset_r.3, reset_lbl, btn_hov(4), btn_pri(4, false, true), true, scale);
 
             // Bottom separator + OK/Cancel
             dlg.surf.fill_rect(pad, bbtn_y - sp(10, scale), w - pad * 2, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_id == 5, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 6, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, btn_hov(5), btn_pri(5, true, true), true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, btn_hov(6), btn_pri(6, false, true), true, scale);
 
             if !mapped {
                 dlg.show();
                 mapped = true;
+                mapped_at = Some(Instant::now());
             } else {
                 dlg.present();
             }
@@ -3768,6 +4603,40 @@ pub fn show_menu_arranger_dialog(
         let mut moved = false;
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
+                Event::MapNotify(mn) if mn.window == dlg.win => {
+                    if !user_interacted {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, dlg.win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, dlg.win);
+                            let (fx, fy, _, _) =
+                                clamp_arranger_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    dlg.win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
+                Event::ConfigureNotify(cn) if cn.window == dlg.win => {
+                    if !user_interacted
+                        && mapped_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+                    {
+                        if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(conn, root, dlg.win) {
+                            let (fl, fr, ft, fb) = window_geom::read_frame_extents(conn, dlg.win);
+                            let (fx, fy, _, _) =
+                                clamp_arranger_outer_to_workarea(wa, ox, oy, ow, oh, fl + fr, ft + fb);
+                            if fx != ox || fy != oy {
+                                let _ = conn.configure_window(
+                                    dlg.win,
+                                    &ConfigureWindowAux::new().x(fx).y(fy),
+                                );
+                                let _ = conn.flush();
+                            }
+                        }
+                    }
+                }
                 Event::Expose(ex) => {
                     if ex.window == dlg.win {
                         dlg.present();
@@ -3792,35 +4661,21 @@ pub fn show_menu_arranger_dialog(
                         }
                     } else if drag_src.is_some() {
                         drag_y = my;
-                        if !drag_active && (my - drag_start_y).abs() >= sp(4, scale) {
+                        let thresh = sp(4, scale).max(4);
+                        if !drag_active
+                            && ((mx - drag_start_x).abs() >= thresh || (my - drag_start_y).abs() >= thresh)
+                        {
                             drag_active = true;
+                            last_auto_scroll = Instant::now();
                         }
                         if drag_active {
-                            let rel_y = my - (list_y + t1);
-                            let slot_vis = (rel_y + row_h / 2)
-                                .div_euclid(row_h)
-                                .clamp(0, vis_rows as i32) as usize;
-                            drag_insert_idx = (scroll + slot_vis).min(rows.len());
+                            drag_insert_idx = drop_slot_for_y(my, scroll, rows.len());
                             need_draw = true;
                         }
                     } else {
-                        let nsb = list_sb.is_some_and(|sb| sb.hit_track(mx, my));
-                        let nh = if hit_rect(mx, my, up_r) {
-                            1
-                        } else if hit_rect(mx, my, down_r) {
-                            2
-                        } else if hit_rect(mx, my, toggle_r) {
-                            3
-                        } else if hit_rect(mx, my, reset_r) {
-                            4
-                        } else if hit_rect(mx, my, ok_r) {
-                            5
-                        } else if hit_rect(mx, my, cancel_r) {
-                            6
-                        } else {
-                            0
-                        };
-                        let nrow = if nsb {
+                        let nsb = pressed_btn == 0 && list_sb.is_some_and(|sb| sb.hit_track(mx, my));
+                        let nh = button_at(mx, my);
+                        let nrow = if nsb || pressed_btn != 0 {
                             None
                         } else {
                             row_rects
@@ -3837,19 +4692,72 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
                     if sb_drag_grab.take().is_some() {
                         need_draw = true;
                     }
+                    if pressed_btn != 0 {
+                        let bid = pressed_btn;
+                        pressed_btn = 0;
+                        hover_id = button_at(mx, my);
+                        need_draw = true;
+                        if hover_id == bid && button_enabled(bid) {
+                            match bid {
+                                1 if sel > 0 && sel < rows.len() => {
+                                    rows.swap(sel - 1, sel);
+                                    sel -= 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                2 if sel + 1 < rows.len() => {
+                                    rows.swap(sel, sel + 1);
+                                    sel += 1;
+                                    is_reset = false;
+                                    moved = true;
+                                }
+                                3 if sel < rows.len() => {
+                                    rows[sel].1 = !rows[sel].1;
+                                    is_reset = false;
+                                }
+                                4 => {
+                                    rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
+                                    sel = 0;
+                                    scroll = 0;
+                                    is_reset = true;
+                                    drag_src = None;
+                                    drag_active = false;
+                                }
+                                5 => {
+                                    let out = build_arranger_outcome(&rows, default_keys, is_reset);
+                                    drop(dlg);
+                                    repaint_parent();
+                                    return Some(out);
+                                }
+                                6 => {
+                                    drop(dlg);
+                                    repaint_parent();
+                                    return None;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(sw_idx) = pressed_sw.take() {
+                        if row_rects
+                            .iter()
+                            .any(|&(idx, _, swrect)| idx == sw_idx && hit_rect(mx, my, swrect))
+                            && sw_idx < rows.len()
+                        {
+                            rows[sw_idx].1 = !rows[sw_idx].1;
+                            is_reset = false;
+                        }
+                        need_draw = true;
+                        continue;
+                    }
                     if let Some(src) = drag_src.take() {
                         if drag_active {
-                            let mut target = drag_insert_idx.min(rows.len());
-                            if src < rows.len() && target != src && target != src + 1 {
-                                let item = rows.remove(src);
-                                if target > src {
-                                    target -= 1;
-                                }
-                                let target = target.min(rows.len());
-                                rows.insert(target, item);
+                            if let Some(target) = reorder_arranger_row(&mut rows, src, drag_insert_idx) {
                                 sel = target;
                                 is_reset = false;
                                 moved = true;
@@ -3860,12 +4768,16 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == dlg.win => {
+                    user_interacted = true;
                     // 1 row per event: the 3x wheel driver sends 3 events per notch
                     if matches!(bp.detail, 4..=7) {
                         match bp.detail {
                             4 => scroll = scroll.saturating_sub(1),
                             5 => scroll = (scroll + 1).min(max_scroll),
                             _ => {}
+                        }
+                        if drag_active {
+                            drag_insert_idx = drop_slot_for_y(drag_y, scroll, rows.len());
                         }
                         need_draw = true;
                         continue;
@@ -3885,61 +4797,23 @@ pub fn show_menu_arranger_dialog(
                             continue;
                         }
                     }
-                    if hit_rect(mx, my, ok_r) {
-                        let out = if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        };
-                        drop(dlg);
-                        repaint_parent();
-                        return Some(out);
-                    } else if hit_rect(mx, my, cancel_r) {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
-                    } else if hit_rect(mx, my, up_r) && sel > 0 && sel < rows.len() {
-                        rows.swap(sel - 1, sel);
-                        sel -= 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, down_r) && sel + 1 < rows.len() {
-                        rows.swap(sel, sel + 1);
-                        sel += 1;
-                        is_reset = false;
-                        moved = true;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, toggle_r) && sel < rows.len() {
-                        rows[sel].1 = !rows[sel].1;
-                        is_reset = false;
-                        need_draw = true;
-                    } else if hit_rect(mx, my, reset_r) {
-                        rows = default_keys.iter().map(|k| (k.clone(), true)).collect();
-                        sel = 0;
-                        scroll = 0;
-                        is_reset = true;
+                    let bid = button_at(mx, my);
+                    if bid != 0 && button_enabled(bid) {
+                        pressed_btn = bid;
+                        hover_id = bid;
                         need_draw = true;
                     } else {
                         for &(idx, rrect, swrect) in &row_rects {
                             if hit_rect(mx, my, rrect) {
                                 sel = idx;
                                 if hit_rect(mx, my, swrect) {
-                                    rows[idx].1 = !rows[idx].1;
-                                    is_reset = false;
+                                    pressed_sw = Some(idx);
                                 } else {
                                     drag_src = Some(idx);
+                                    drag_start_x = mx;
                                     drag_start_y = my;
                                     drag_y = my;
-                                    drag_offset_y = my - rrect.1;
+                                    drag_offset_y = (my - rrect.1).clamp(0, row_h);
                                     drag_active = false;
                                     drag_insert_idx = idx;
                                 }
@@ -3950,32 +4824,22 @@ pub fn show_menu_arranger_dialog(
                     }
                 }
                 Event::KeyPress(kp) if kp.event == dlg.win => {
+                    user_interacted = true;
                     let ks = pkeys.group0_keysym(kp.detail);
                     let alt = (u16::from(kp.state) & 8) != 0;
                     if ks == XK_ESCAPE {
-                        if drag_active || drag_src.is_some() {
+                        if drag_active || drag_src.is_some() || pressed_btn != 0 || pressed_sw.take().is_some() {
                             drag_src = None;
                             drag_active = false;
+                            pressed_btn = 0;
                             need_draw = true;
                         } else {
                             drop(dlg);
                             repaint_parent();
                             return None;
                         }
-                    } else if ks == XK_RETURN {
-                        let out = if is_reset {
-                            MenuArrangerOutcome {
-                                order: Vec::new(),
-                                hidden: Vec::new(),
-                                reset_default: true,
-                            }
-                        } else {
-                            MenuArrangerOutcome {
-                                order: rows.iter().map(|(k, _)| k.clone()).collect(),
-                                hidden: rows.iter().filter(|(_, v)| !*v).map(|(k, _)| k.clone()).collect(),
-                                reset_default: false,
-                            }
-                        };
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                        let out = build_arranger_outcome(&rows, default_keys, is_reset);
                         drop(dlg);
                         repaint_parent();
                         return Some(out);
@@ -3999,6 +4863,14 @@ pub fn show_menu_arranger_dialog(
                         }
                         moved = true;
                         need_draw = true;
+                    } else if ks == XK_HOME && !rows.is_empty() {
+                        sel = 0;
+                        moved = true;
+                        need_draw = true;
+                    } else if ks == XK_END && !rows.is_empty() {
+                        sel = rows.len() - 1;
+                        moved = true;
+                        need_draw = true;
                     } else if ks == 0x20 && sel < rows.len() {
                         rows[sel].1 = !rows[sel].1;
                         is_reset = false;
@@ -4015,360 +4887,10 @@ pub fn show_menu_arranger_dialog(
                 scroll = sel + 1 - vis_rows;
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 7. Quick Look Preview Modal (`Ctrl+Space`)
-// ---------------------------------------------------------------------------
-
-enum QuickLookBody {
-    Image { pix: nfua_common_rs::icon_loader::IconPixmap, dims: String },
-    Text { lines: Vec<String> },
-    Archive { summary: String, lines: Vec<String> },
-    Generic { details: Vec<(String, String)> },
-}
-
-fn build_quick_look_body(path: &std::path::Path, icons: &mut ExplorerIcons, max_img_px: u32) -> QuickLookBody {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
-    let ext = fs_ops::ext_of(name);
-    let meta = fs::metadata(path).ok();
-
-    if fs_ops::is_image_ext(&ext) {
-        if let Some(pix) = icons.load_thumb_sync(path, max_img_px) {
-            let dims = format!("{} × {} px", pix.w, pix.h);
-            return QuickLookBody::Image { pix, dims };
+        if !need_draw {
+            let auto_scroll_tick = drag_active && max_scroll > 0;
+            wait_x11_event(conn, if auto_scroll_tick { 45 } else { 50 });
         }
-    }
-
-    if archive_fs::is_browsable_archive(path) {
-        if let Ok(index) = archive_fs::open_index(path) {
-            let members = &index.members;
-            let files_n = members.iter().filter(|m| !m.is_dir).count();
-            let dirs_n = members.iter().filter(|m| m.is_dir).count();
-            let total: u64 = members.iter().map(|m| m.size).sum();
-            let packed: u64 = members.iter().map(|m| m.packed).sum();
-            let any_enc = members.iter().any(|m| m.encrypted);
-            let mut summary = format!(
-                "{files_n} files, {dirs_n} folders — {} uncompressed",
-                fs_ops::fmt_size(total)
-            );
-            if packed > 0 {
-                summary.push_str(&format!(" ({} packed)", fs_ops::fmt_size(packed)));
-            }
-            if any_enc {
-                summary.push_str(" [Encrypted]");
-            }
-            let lines = members
-                .iter()
-                .take(200)
-                .map(|m| {
-                    if m.is_dir {
-                        format!("[DIR]  {}/", m.rel_path)
-                    } else {
-                        format!("{:>10}  {}", fs_ops::fmt_size(m.size), m.rel_path)
-                    }
-                })
-                .collect();
-            return QuickLookBody::Archive { summary, lines };
-        }
-    }
-
-    if ext == "pdf" {
-        if let Ok(out) = std::process::Command::new("pdftotext")
-            .args(["-f", "1", "-l", "3"])
-            .arg(path)
-            .arg("-")
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let txt = String::from_utf8_lossy(&out.stdout);
-                let lines: Vec<String> = txt.lines().take(200).map(str::to_string).collect();
-                if !lines.is_empty() {
-                    return QuickLookBody::Text { lines };
-                }
-            }
-        }
-    }
-
-    // Text / code preview (bounded 64 KiB read, UTF-8 check)
-    if let Ok(mut f) = fs::File::open(path) {
-        use std::io::Read;
-        let mut buf = Vec::with_capacity(65536);
-        let _ = f.by_ref().take(65536).read_to_end(&mut buf);
-        let looks_binary = buf.iter().take(512).any(|&b| b == 0);
-        if !looks_binary && (fs_ops::is_text_like(path) || std::str::from_utf8(&buf).is_ok()) {
-            let txt = String::from_utf8_lossy(&buf);
-            let lines: Vec<String> = txt
-                .lines()
-                .take(400)
-                .map(|l| l.replace('\t', "    "))
-                .collect();
-            return QuickLookBody::Text { lines };
-        }
-    }
-
-    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-    let mut details = vec![
-        ("Name".into(), name.to_string()),
-        ("Type".into(), fs_ops::type_name(name, is_dir)),
-        ("Location".into(), path.parent().map(|p| p.display().to_string()).unwrap_or_default()),
-    ];
-    if let Some(m) = meta {
-        if !is_dir {
-            details.push(("Size".into(), format!("{} ({})", fs_ops::fmt_size(m.len()), fs_ops::fmt_bytes_full(m.len()))));
-        }
-        details.push(("Modified".into(), fs_ops::fmt_mtime(m.mtime())));
-        details.push(("Permissions".into(), fs_ops::filemode_string(m.mode())));
-    }
-    let rating = fs_ops::get_rating(path);
-    if rating > 0 {
-        details.push(("Rating".into(), "★".repeat(rating as usize)));
-    }
-    QuickLookBody::Generic { details }
-}
-
-/// Instant Quick Look preview modal (`Ctrl+Space`). Returns `Some(path)` if user clicks `Open`.
-#[allow(clippy::too_many_arguments)]
-pub fn show_quick_look_dialog(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
-    text: &mut TextEngine,
-    icons: &mut ExplorerIcons,
-    pal: &ExplorerPalette,
-    scale: f32,
-    paths: &[PathBuf],
-    start_idx: usize,
-    repaint_parent: &mut dyn FnMut(),
-) -> Option<PathBuf> {
-    if paths.is_empty() {
-        return None;
-    }
-    let mut idx = start_idx.min(paths.len() - 1);
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Quick Look", 680, 520, scale) else {
-        return None;
-    };
-    let pkeys = PhysicalKeys::from_connection(conn);
-    let max_img_px = sp(420, scale) as u32;
-    let mut body = build_quick_look_body(&paths[idx], icons, max_img_px);
-    let mut scroll: usize = 0;
-    let mut hover_id: u8 = 0;
-    let mut need_draw = true;
-    let mut mapped = false;
-
-    loop {
-        let cur_path = &paths[idx];
-        let fname = cur_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("File");
-        let (w, h) = (dlg.w, dlg.h);
-        let pad = sp(14, scale);
-        let t1 = sp(1, scale).max(1);
-        let hdr_h = sp(34, scale);
-        let ftr_h = sp(44, scale);
-        let body_y = hdr_h + pad / 2;
-        let body_h = h - body_y - ftr_h - pad / 2;
-        let btn_w = sp(86, scale);
-        let btn_h = sp(26, scale);
-        let btn_y = h - pad - btn_h;
-        let close_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let open_r = (close_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
-        let prev_r = (pad, btn_y, sp(70, scale), btn_h);
-        let next_r = (prev_r.0 + prev_r.2 + sp(6, scale), btn_y, sp(70, scale), btn_h);
-
-        if need_draw {
-            need_draw = false;
-            window_geom::set_window_title(conn, dlg.win, &format!("Quick Look — {fname}"));
-            dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
-            dlg.surf.fill_rect(0, 0, w, hdr_h, pal.tabrow);
-            dlg.surf.fill_rect(0, hdr_h - t1, w, t1, pal.rule);
-
-            let hdr_e = text.elide_right(fname, w - pad * 2 - sp(80, scale), 13.0, scale, FontRole::UiBold);
-            draw_text_top(&mut dlg.surf, text, &hdr_e, pad, sp(8, scale), w - pad - sp(70, scale), 13.0, scale, FontRole::UiBold, pal.text);
-            let counter = format!("{} / {}", idx + 1, paths.len());
-            let cw = text.measure_width(&counter, 11.0, scale, FontRole::UiRegular);
-            draw_text_top(&mut dlg.surf, text, &counter, w - pad - cw, sp(10, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
-
-            dlg.surf.fill_rect(pad, body_y, w - pad * 2, body_h, pal.field);
-            dlg.surf.stroke_rect(pad, body_y, w - pad * 2, body_h, t1, pal.border);
-
-            match &body {
-                QuickLookBody::Image { pix, dims } => {
-                    let ix = pad + ((w - pad * 2) - pix.w as i32) / 2;
-                    let iy = body_y + (body_h - sp(22, scale) - pix.h as i32) / 2;
-                    dlg.surf.blit_icon(ix.max(pad + t1), iy.max(body_y + t1), pix);
-                    let dw = text.measure_width(dims, 11.0, scale, FontRole::UiRegular);
-                    draw_text_top(&mut dlg.surf, text, dims, (w - dw) / 2, body_y + body_h - sp(20, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
-                }
-                QuickLookBody::Text { lines } => {
-                    let lh = sp(18, scale);
-                    let vis = ((body_h - sp(12, scale)) / lh).max(1) as usize;
-                    let max_sc = lines.len().saturating_sub(vis);
-                    if scroll > max_sc {
-                        scroll = max_sc;
-                    }
-                    let mut ly = body_y + sp(6, scale);
-                    for (ln_i, line) in lines.iter().enumerate().skip(scroll).take(vis) {
-                        let num = format!("{:>4} ", ln_i + 1);
-                        draw_text_top(&mut dlg.surf, text, &num, pad + sp(6, scale), ly, pad + sp(50, scale), 11.0, scale, FontRole::Mono, pal.dim);
-                        let le = text.elide_right(line, w - pad * 2 - sp(58, scale), 11.0, scale, FontRole::Mono);
-                        draw_text_top(&mut dlg.surf, text, &le, pad + sp(48, scale), ly, w - pad - sp(6, scale), 11.0, scale, FontRole::Mono, pal.text);
-                        ly += lh;
-                    }
-                }
-                QuickLookBody::Archive { summary, lines } => {
-                    draw_text_top(&mut dlg.surf, text, summary, pad + sp(10, scale), body_y + sp(8, scale), w - pad - sp(10, scale), 11.5, scale, FontRole::UiBold, pal.text);
-                    dlg.surf.fill_rect(pad + t1, body_y + sp(28, scale), w - pad * 2 - t1 * 2, t1, pal.rule);
-                    let lh = sp(18, scale);
-                    let vis = ((body_h - sp(38, scale)) / lh).max(1) as usize;
-                    let max_sc = lines.len().saturating_sub(vis);
-                    if scroll > max_sc {
-                        scroll = max_sc;
-                    }
-                    let mut ly = body_y + sp(34, scale);
-                    for line in lines.iter().skip(scroll).take(vis) {
-                        let le = text.elide_right(line, w - pad * 2 - sp(20, scale), 11.0, scale, FontRole::Mono);
-                        draw_text_top(&mut dlg.surf, text, &le, pad + sp(10, scale), ly, w - pad - sp(8, scale), 11.0, scale, FontRole::Mono, pal.text);
-                        ly += lh;
-                    }
-                }
-                QuickLookBody::Generic { details } => {
-                    let ic_name = fs_ops::icon_name_for(cur_path, fname, cur_path.is_dir());
-                    if let Some(pix) = icons.load(&ic_name, sp(64, scale) as u32) {
-                        dlg.surf.blit_icon(pad + sp(20, scale), body_y + sp(20, scale), &pix);
-                    }
-                    let mut ly = body_y + sp(24, scale);
-                    let lx = pad + sp(104, scale);
-                    let vx = lx + sp(96, scale);
-                    for (k, v) in details {
-                        draw_text_top(&mut dlg.surf, text, &format!("{k}:"), lx, ly, vx - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
-                        let ve = text.elide_right(v, w - pad - vx - sp(12, scale), 12.0, scale, FontRole::UiRegular);
-                        draw_text_top(&mut dlg.surf, text, &ve, vx, ly, w - pad - sp(10, scale), 12.0, scale, FontRole::UiRegular, pal.text);
-                        ly += sp(24, scale);
-                    }
-                }
-            }
-
-            if paths.len() > 1 {
-                draw_button(&mut dlg.surf, text, pal, prev_r.0, prev_r.1, prev_r.2, prev_r.3, "< Prev", hover_id == 1, false, idx > 0, scale);
-                draw_button(&mut dlg.surf, text, pal, next_r.0, next_r.1, next_r.2, next_r.3, "Next >", hover_id == 2, false, idx + 1 < paths.len(), scale);
-            }
-            draw_button(&mut dlg.surf, text, pal, open_r.0, open_r.1, open_r.2, open_r.3, "Open", hover_id == 3, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, close_r.0, close_r.1, close_r.2, close_r.3, "Close", hover_id == 4, false, true, scale);
-
-            if !mapped {
-                dlg.show();
-                mapped = true;
-            } else {
-                dlg.present();
-            }
-        }
-
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            match ev {
-                Event::Expose(ex) => {
-                    if ex.window == dlg.win {
-                        dlg.present();
-                    } else if ex.window == parent {
-                        repaint_parent();
-                    }
-                }
-                Event::ClientMessage(cm) if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete => {
-                    drop(dlg);
-                    repaint_parent();
-                    return None;
-                }
-                Event::MotionNotify(m) if m.event == dlg.win => {
-                    let (mx, my) = (m.event_x as i32, m.event_y as i32);
-                    let nh = if paths.len() > 1 && hit_rect(mx, my, prev_r) {
-                        1
-                    } else if paths.len() > 1 && hit_rect(mx, my, next_r) {
-                        2
-                    } else if hit_rect(mx, my, open_r) {
-                        3
-                    } else if hit_rect(mx, my, close_r) {
-                        4
-                    } else {
-                        0
-                    };
-                    if nh != hover_id {
-                        hover_id = nh;
-                        need_draw = true;
-                    }
-                }
-                Event::ButtonPress(bp) if bp.event == dlg.win => {
-                    // 1 row per event: the 3x wheel driver sends 3 events per notch
-                    if matches!(bp.detail, 4..=7) {
-                        match bp.detail {
-                            4 => scroll = scroll.saturating_sub(1),
-                            5 => scroll += 1,
-                            _ => {}
-                        }
-                        need_draw = true;
-                        continue;
-                    }
-                    if bp.detail != 1 {
-                        continue;
-                    }
-                    let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
-                    if hit_rect(mx, my, close_r) {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
-                    } else if hit_rect(mx, my, open_r) {
-                        let out = paths[idx].clone();
-                        drop(dlg);
-                        repaint_parent();
-                        return Some(out);
-                    } else if paths.len() > 1 && hit_rect(mx, my, prev_r) && idx > 0 {
-                        idx -= 1;
-                        scroll = 0;
-                        body = build_quick_look_body(&paths[idx], icons, max_img_px);
-                        need_draw = true;
-                    } else if paths.len() > 1 && hit_rect(mx, my, next_r) && idx + 1 < paths.len() {
-                        idx += 1;
-                        scroll = 0;
-                        body = build_quick_look_body(&paths[idx], icons, max_img_px);
-                        need_draw = true;
-                    }
-                }
-                Event::KeyPress(kp) if kp.event == dlg.win => {
-                    let ks = pkeys.group0_keysym(kp.detail);
-                    if ks == XK_ESCAPE || ks == 0x20 {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
-                    } else if ks == XK_RETURN {
-                        let out = paths[idx].clone();
-                        drop(dlg);
-                        repaint_parent();
-                        return Some(out);
-                    } else if ks == XK_LEFT && idx > 0 {
-                        idx -= 1;
-                        scroll = 0;
-                        body = build_quick_look_body(&paths[idx], icons, max_img_px);
-                        need_draw = true;
-                    } else if ks == XK_RIGHT && idx + 1 < paths.len() {
-                        idx += 1;
-                        scroll = 0;
-                        body = build_quick_look_body(&paths[idx], icons, max_img_px);
-                        need_draw = true;
-                    } else if ks == XK_UP {
-                        scroll = scroll.saturating_sub(3);
-                        need_draw = true;
-                    } else if ks == XK_DOWN {
-                        scroll += 3;
-                        need_draw = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -4405,11 +4927,13 @@ pub fn show_path_prompt_dialog(
         let t1 = sp(1, scale).max(1);
         let field_y = pad + sp(32, scale);
         let field_h = sp(26, scale);
-        let btn_w = sp(88, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_w = dyn_btn_w(text, confirm_label, 88, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 88, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         if need_draw {
             need_draw = false;
@@ -4424,7 +4948,7 @@ pub fn show_path_prompt_dialog(
             dlg.surf.fill_rect(pad + sp(7, scale) + lw, field_y + sp(4, scale), t1, field_h - sp(8, scale), pal.text);
 
             draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, confirm_label, hover_id == 1, true, !input.trim().is_empty(), scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -4528,7 +5052,7 @@ pub fn show_checksums_dialog(
     path: &std::path::Path,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or_else(|| i18n::tr("File"));
     // Hashing a multi-GB file takes minutes: never on the X11 thread
     let jobs = [
         ChecksumJob::start(path, "sha256"),
@@ -4536,11 +5060,12 @@ pub fn show_checksums_dialog(
     ];
     let mut sums: [Option<Result<String, String>>; 2] = [None, None];
     let shown = |s: &Option<Result<String, String>>| match s {
-        None => CALCULATING.to_string(),
+        None => i18n::tr("Calculating...").to_string(),
         Some(Ok(h)) => h.clone(),
-        Some(Err(e)) => format!("Error: {e}"),
+        Some(Err(e)) => format!("{}: {e}", i18n::tr("Error")),
     };
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &format!("Checksums — {fname}"), 560, 210, scale) else {
+    let chk_title = format!("SHA-256 / MD5 — {fname}");
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &chk_title, 560, 210, scale) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -4552,11 +5077,14 @@ pub fn show_checksums_dialog(
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(16, scale);
         let t1 = sp(1, scale).max(1);
-        let btn_w = sp(104, scale);
+        let copy_lbl = i18n::tr("Copy SHA-256");
+        let close_lbl = i18n::tr("Close");
+        let copy_w = dyn_btn_w(text, copy_lbl, 104, scale);
+        let close_w = dyn_btn_w(text, close_lbl, 84, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let close_r = (w - pad - sp(84, scale), btn_y, sp(84, scale), btn_h);
-        let copy_r = (close_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let close_r = (w - pad - close_w, btn_y, close_w, btn_h);
+        let copy_r = (close_r.0 - sp(8, scale) - copy_w, btn_y, copy_w, btn_h);
 
         for (sum, job) in sums.iter_mut().zip(&jobs) {
             if let Some(res) = job.poll() {
@@ -4583,8 +5111,8 @@ pub fn show_checksums_dialog(
             dlg.surf.stroke_rect(pad, y, w - pad * 2, sp(24, scale), t1, pal.border);
             draw_text_top(&mut dlg.surf, text, &shown(&sums[1]), pad + sp(6, scale), y + sp(5, scale), w - pad - sp(6, scale), 10.5, scale, FontRole::Mono, pal.text);
 
-            draw_button(&mut dlg.surf, text, pal, copy_r.0, copy_r.1, copy_r.2, copy_r.3, "Copy SHA-256", hover_id == 1, false, matches!(sums[0], Some(Ok(_))), scale);
-            draw_button(&mut dlg.surf, text, pal, close_r.0, close_r.1, close_r.2, close_r.3, "Close", hover_id == 2, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, copy_r.0, copy_r.1, copy_r.2, copy_r.3, copy_lbl, hover_id == 1, false, matches!(sums[0], Some(Ok(_))), scale);
+            draw_button(&mut dlg.surf, text, pal, close_r.0, close_r.1, close_r.2, close_r.3, close_lbl, hover_id == 2, true, true, scale);
             if !mapped {
                 dlg.show();
                 mapped = true;
@@ -4671,9 +5199,13 @@ pub fn show_archive_entry_properties_dialog(
         return;
     }
     let title = if entries.len() == 1 {
-        format!("{} Properties", entries[0].name)
+        if i18n::current_locale() == "en" {
+            format!("{} Properties", entries[0].name)
+        } else {
+            format!("{} {}", i18n::tr("Properties:"), entries[0].name)
+        }
     } else {
-        format!("{} items Properties", entries.len())
+        i18n::tr("Multiple items Properties").into()
     };
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 440, 250, scale) else {
         return;
@@ -4691,26 +5223,27 @@ pub fn show_archive_entry_properties_dialog(
     };
     if entries.len() == 1 {
         let e = &entries[0];
-        rows.push(("Name:".into(), e.name.clone()));
-        rows.push(("Type:".into(), e.kind_label.clone()));
-        rows.push(("Archive:".into(), loc_s));
+        rows.push((i18n::tr("Name:").into(), e.name.clone()));
+        rows.push((i18n::tr("Type:").into(), i18n::tr_dyn(&e.kind_label).into_owned()));
+        rows.push((i18n::tr("Archive:").into(), loc_s));
         if !e.is_dir {
-            rows.push(("Size:".into(), format!("{} ({})", fs_ops::fmt_size(e.size), fs_ops::fmt_bytes_full(e.size))));
+            rows.push((i18n::tr("Size:").into(), format!("{} ({})", fs_ops::fmt_size(e.size), fs_ops::fmt_bytes_full(e.size))));
         }
         if e.mtime > 0 {
-            rows.push(("Modified:".into(), fs_ops::fmt_mtime(e.mtime)));
+            rows.push((i18n::tr("Modified:").into(), fs_ops::fmt_mtime(e.mtime)));
         }
     } else {
         let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-        rows.push(("Items:".into(), format!("{} selected", entries.len())));
-        rows.push(("Archive:".into(), loc_s));
-        rows.push(("Total size:".into(), format!("{} ({})", fs_ops::fmt_size(total), fs_ops::fmt_bytes_full(total))));
+        rows.push((i18n::tr("Items:").into(), i18n::format_items_count(i18n::current_locale(), entries.len())));
+        rows.push((i18n::tr("Archive:").into(), loc_s));
+        rows.push((i18n::tr("Total size:").into(), format!("{} ({})", fs_ops::fmt_size(total), fs_ops::fmt_bytes_full(total))));
     }
 
     loop {
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(16, scale);
-        let btn_w = sp(84, scale);
+        let ok_lbl = i18n::tr("OK");
+        let btn_w = dyn_btn_w(text, ok_lbl, 84, scale);
         let btn_h = sp(28, scale);
         let ok_r = (w - pad - btn_w, h - pad - btn_h, btn_w, btn_h);
 
@@ -4718,14 +5251,19 @@ pub fn show_archive_entry_properties_dialog(
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
             let mut y = pad;
-            let val_x = pad + sp(96, scale);
+            let k_max = rows
+                .iter()
+                .map(|(k, _)| text.measure_width(k, 12.0, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let val_x = (pad + k_max + sp(12, scale)).max(pad + sp(96, scale));
             for (k, v) in &rows {
                 draw_text_top(&mut dlg.surf, text, k, pad, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                 let ve = text.elide_right(v, w - pad - val_x, 12.0, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &ve, val_x, y, w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
                 y += sp(26, scale);
             }
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_ok, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_ok, true, true, scale);
             if !mapped {
                 dlg.show();
                 mapped = true;
@@ -4942,7 +5480,44 @@ fn split_domain_user(raw_user: &str, raw_domain: &str) -> (String, String) {
     (u.to_string(), d.to_string())
 }
 
+fn map_field_kind(field: u8) -> FieldKind {
+    match field {
+        0 => FieldKind::Path,
+        3 => FieldKind::Secret,
+        _ => FieldKind::Text,
+    }
+}
+
+/// Carry out a field key / menu result against the shared X11 `CLIPBOARD` (owned by the
+/// Explorer main window, exactly like the address bar). Returns true when the text changed.
+fn apply_map_field_outcome(
+    conn: &RustConnection,
+    owner: Window,
+    clipboard: &mut ClipboardManager,
+    ed: &mut LineEditState,
+    field: u8,
+    outcome: FieldKey,
+) -> bool {
+    match outcome {
+        FieldKey::Edited => true,
+        FieldKey::Moved | FieldKey::Ignored => false,
+        FieldKey::Copy(t) => {
+            clipboard.set_text(conn, owner, t);
+            false
+        }
+        FieldKey::Cut(t) => {
+            clipboard.set_text(conn, owner, t);
+            true
+        }
+        FieldKey::Paste => clipboard
+            .read_text(conn, owner, false, Duration::from_millis(250))
+            .is_some_and(|raw| map_input::paste_into(ed, &raw, map_field_kind(field))),
+    }
+}
+
 /// 200% HiDPI polished `Map Network Drive` modal dialog (matching `panels.py` `MapDriveDialog` 1:1).
+/// Every text field supports caret / selection editing, the X11 clipboard and a right-click
+/// Cut / Copy / Paste / Select All menu. `prefill` seeds the folder field (`Map as drive...`).
 #[allow(clippy::too_many_arguments)]
 pub fn show_map_network_drive_dialog(
     conn: &RustConnection,
@@ -4953,6 +5528,9 @@ pub fn show_map_network_drive_dialog(
     scale: f32,
     free_letters: &[String],
     history: &[String],
+    prefill: Option<&str>,
+    clipboard: &mut ClipboardManager,
+    menu_icons: &mut IconLoader,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<MapDriveRequest> {
     const DLG_W: i32 = 560;
@@ -4963,7 +5541,7 @@ pub fn show_map_network_drive_dialog(
         conn,
         screen_num,
         parent,
-        "Map Network Drive",
+        i18n::tr("Map Network Drive"),
         DLG_W,
         DLG_H_COMPACT,
         scale,
@@ -4973,15 +5551,16 @@ pub fn show_map_network_drive_dialog(
     let pkeys = PhysicalKeys::from_connection(conn);
 
     let mut sel_letter_idx: usize = 0;
-    let mut folder = String::new();
+    // Text fields: 0 = folder, 1 = username, 2 = domain, 3 = password
+    let mut fields: [LineEditState; 4] = Default::default();
+    if let Some(p) = prefill.map(map_input::clean_pasted_path).filter(|p| !p.is_empty()) {
+        fields[0] = LineEditState::from_selected(p);
+    }
     let mut reconnect = true;
     let mut use_creds = false;
-    let mut username = String::new();
-    let mut domain = String::new();
-    let mut password = String::new();
     let mut remember = false;
     let mut note = if free_letters.is_empty() {
-        "Every drive letter is in use.".to_string()
+        i18n::tr("Every drive letter is in use.").to_string()
     } else {
         String::new()
     };
@@ -4995,6 +5574,18 @@ pub fn show_map_network_drive_dialog(
     let mut hover_drop_row: Option<usize> = None;
     let mut need_draw = true;
     let mut mapped = false;
+    // Mouse selection: field being drag-selected, and the last left click for double-click
+    let mut drag_field: Option<u8> = None;
+    let mut last_click: Option<(u8, Instant)> = None;
+
+    let lbl_drive = i18n::tr("Drive:");
+    let lbl_folder = i18n::tr("Folder:");
+    let lbl_browse = i18n::tr("Browse...");
+    let lbl_user = i18n::tr("Username:");
+    let lbl_dom = i18n::tr("Domain:");
+    let lbl_pass = i18n::tr("Password:");
+    let lbl_finish = i18n::tr("Finish");
+    let lbl_cancel = i18n::tr("Cancel");
 
     loop {
         let target_h = if use_creds { DLG_H_CREDS } else { DLG_H_COMPACT };
@@ -5003,7 +5594,8 @@ pub fn show_map_network_drive_dialog(
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(20, scale);
         let t1 = sp(1, scale).max(1);
-        let lbl_w = sp(68, scale);
+        let lbl_w = (max_label_w(text, &[lbl_drive, lbl_folder], 12.0, scale) + sp(12, scale))
+            .max(sp(68, scale));
         let field_x = pad + lbl_w;
         let field_h = sp(28, scale);
 
@@ -5011,7 +5603,7 @@ pub fn show_map_network_drive_dialog(
         let drive_r = (field_x, drive_y, sp(92, scale), field_h);
 
         let folder_y = sp(110, scale);
-        let browse_w = sp(88, scale);
+        let browse_w = dyn_btn_w(text, lbl_browse, 88, scale);
         let gap = sp(8, scale);
         let folder_w = w - pad - browse_w - gap - field_x;
         let folder_r = (field_x, folder_y, folder_w, field_h);
@@ -5030,7 +5622,9 @@ pub fn show_map_network_drive_dialog(
         let cb2_r = (pad, cb2_y - sp(4, scale), w - pad * 2, sp(24, scale));
 
         let cred_sep_y = sp(228, scale);
-        let cred_lbl_w = sp(82, scale);
+        let cred_lbl_w = (max_label_w(text, &[lbl_user, lbl_dom, lbl_pass], 12.0, scale)
+            + sp(12, scale))
+        .max(sp(82, scale));
         let cred_x = pad + cred_lbl_w;
         let cred_w = w - pad - cred_x;
         let user_r = (cred_x, sp(244, scale), cred_w, field_h);
@@ -5041,11 +5635,12 @@ pub fn show_map_network_drive_dialog(
 
         let note_y = if use_creds { sp(392, scale) } else { sp(228, scale) };
 
-        let btn_w = sp(90, scale);
+        let finish_w = dyn_btn_w(text, lbl_finish, 90, scale);
+        let cancel_w = dyn_btn_w(text, lbl_cancel, 90, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let finish_r = (cancel_r.0 - gap - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let finish_r = (cancel_r.0 - gap - finish_w, btn_y, finish_w, btn_h);
 
         // Dropdown overlay geometries (drawn on top when open)
         let drop_row_h = sp(24, scale);
@@ -5064,17 +5659,41 @@ pub fn show_map_network_drive_dialog(
             drop_row_h * (hist_vis_rows as i32) + t1 * 2,
         );
 
-        let can_finish = !free_letters.is_empty() && !folder.trim().is_empty();
+        let can_finish = !free_letters.is_empty() && !fields[0].text.trim().is_empty();
+        let field_rect = |f: u8| match f {
+            1 => user_r,
+            2 => dom_r,
+            3 => pass_r,
+            _ => folder_r,
+        };
+        let field_inset = |f: u8| if f == 0 { hist_btn_w } else { 0 };
+        let creds_shown = use_creds;
+        let field_at = move |mx: i32, my: i32| -> Option<u8> {
+            if hit_rect(mx, my, (folder_r.0, folder_r.1, folder_r.2 - hist_btn_w, folder_r.3)) {
+                Some(0)
+            } else if creds_shown {
+                [1u8, 2, 3].into_iter().find(|&f| hit_rect(mx, my, field_rect(f)))
+            } else {
+                None
+            }
+        };
 
         if need_draw {
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
 
             // Title + subtitle
+            let m_head_e = text.elide_right(
+                i18n::tr("Map a drive letter to a network share or folder"),
+                w - pad * 2,
+                13.5,
+                scale,
+                FontRole::UiBold,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Map a drive letter to a network share or folder",
+                &m_head_e,
                 pad,
                 sp(16, scale),
                 w - pad,
@@ -5083,10 +5702,17 @@ pub fn show_map_network_drive_dialog(
                 FontRole::UiBold,
                 pal.link,
             );
+            let m_sub_e = text.elide_right(
+                i18n::tr("Choose a drive letter and enter a network share or local folder path:"),
+                w - pad * 2,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Choose a drive letter and enter a network share or local folder path:",
+                &m_sub_e,
                 pad,
                 sp(42, scale),
                 w - pad,
@@ -5100,7 +5726,7 @@ pub fn show_map_network_drive_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Drive:",
+                lbl_drive,
                 pad,
                 drive_y + sp(6, scale),
                 field_x - sp(4, scale),
@@ -5128,7 +5754,7 @@ pub fn show_map_network_drive_dialog(
             let cur_letter = free_letters
                 .get(sel_letter_idx)
                 .map(|l| format!("{l}:"))
-                .unwrap_or_else(|| "None".into());
+                .unwrap_or_else(|| i18n::tr("None").into());
             let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
             let d_by = drive_r.1 + (drive_r.3 + asc - desc) / 2;
             dlg.surf.draw_text(
@@ -5159,7 +5785,7 @@ pub fn show_map_network_drive_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Folder:",
+                lbl_folder,
                 pad,
                 folder_y + sp(6, scale),
                 field_x - sp(4, scale),
@@ -5168,13 +5794,13 @@ pub fn show_map_network_drive_dialog(
                 FontRole::UiRegular,
                 pal.text,
             );
-            draw_flat_input(
+            map_input::draw_edit_field(
                 &mut dlg.surf,
                 text,
                 pal,
                 folder_r,
-                &folder,
-                r"\\server\share, smb://server/share, or /path/to/folder",
+                &fields[0],
+                r"\\server\share, smb://server/share, /path/to/folder",
                 focus_field == 0 && !letter_drop_open && !hist_drop_open,
                 false,
                 hist_btn_w,
@@ -5207,7 +5833,7 @@ pub fn show_map_network_drive_dialog(
                 browse_r.1,
                 browse_r.2,
                 browse_r.3,
-                "Browse...",
+                lbl_browse,
                 hover_btn == 1,
                 false,
                 true,
@@ -5215,10 +5841,15 @@ pub fn show_map_network_drive_dialog(
             );
 
             // Example hint
+            let ex_hint = if i18n::current_locale() == "en" {
+                r"Example: \\server\share, smb://server/share, or /path/to/folder"
+            } else {
+                r"\\server\share, smb://server/share, /path/to/folder"
+            };
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                r"Example: \\server\share, smb://server/share, or /path/to/folder",
+                ex_hint,
                 field_x,
                 sp(143, scale),
                 w - pad,
@@ -5233,7 +5864,7 @@ pub fn show_map_network_drive_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Reconnect at sign-in",
+                i18n::tr("Reconnect at sign-in"),
                 pad + sp(22, scale),
                 cb1_y - sp(1, scale),
                 w - pad,
@@ -5246,7 +5877,7 @@ pub fn show_map_network_drive_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Connect using different credentials",
+                i18n::tr("Connect using different credentials"),
                 pad + sp(22, scale),
                 cb2_y - sp(1, scale),
                 w - pad,
@@ -5264,7 +5895,7 @@ pub fn show_map_network_drive_dialog(
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "Username:",
+                    lbl_user,
                     pad,
                     user_r.1 + sp(6, scale),
                     cred_x - sp(4, scale),
@@ -5273,13 +5904,18 @@ pub fn show_map_network_drive_dialog(
                     FontRole::UiRegular,
                     pal.text,
                 );
-                draw_flat_input(
+                let user_ph = if i18n::current_locale() == "en" {
+                    r"User name or DOMAIN\user"
+                } else {
+                    r"DOMAIN\user"
+                };
+                map_input::draw_edit_field(
                     &mut dlg.surf,
                     text,
                     pal,
                     user_r,
-                    &username,
-                    r"User name or DOMAIN\user",
+                    &fields[1],
+                    user_ph,
                     focus_field == 1,
                     false,
                     0,
@@ -5289,7 +5925,7 @@ pub fn show_map_network_drive_dialog(
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "Domain:",
+                    lbl_dom,
                     pad,
                     dom_r.1 + sp(6, scale),
                     cred_x - sp(4, scale),
@@ -5298,13 +5934,13 @@ pub fn show_map_network_drive_dialog(
                     FontRole::UiRegular,
                     pal.text,
                 );
-                draw_flat_input(
+                map_input::draw_edit_field(
                     &mut dlg.surf,
                     text,
                     pal,
                     dom_r,
-                    &domain,
-                    "Optional (e.g. WORKGROUP)",
+                    &fields[2],
+                    i18n::tr("Optional (e.g. WORKGROUP)"),
                     focus_field == 2,
                     false,
                     0,
@@ -5314,7 +5950,7 @@ pub fn show_map_network_drive_dialog(
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "Password:",
+                    lbl_pass,
                     pad,
                     pass_r.1 + sp(6, scale),
                     cred_x - sp(4, scale),
@@ -5323,13 +5959,13 @@ pub fn show_map_network_drive_dialog(
                     FontRole::UiRegular,
                     pal.text,
                 );
-                draw_flat_input(
+                map_input::draw_edit_field(
                     &mut dlg.surf,
                     text,
                     pal,
                     pass_r,
-                    &password,
-                    "Password",
+                    &fields[3],
+                    i18n::tr("Password"),
                     focus_field == 3,
                     true,
                     0,
@@ -5340,7 +5976,7 @@ pub fn show_map_network_drive_dialog(
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "Remember my credentials",
+                    i18n::tr("Remember my credentials"),
                     cred_x + sp(22, scale),
                     rem_y - sp(1, scale),
                     w - pad,
@@ -5377,7 +6013,7 @@ pub fn show_map_network_drive_dialog(
                 finish_r.1,
                 finish_r.2,
                 finish_r.3,
-                "Finish",
+                lbl_finish,
                 hover_btn == 2,
                 true,
                 can_finish,
@@ -5391,7 +6027,7 @@ pub fn show_map_network_drive_dialog(
                 cancel_r.1,
                 cancel_r.2,
                 cancel_r.3,
-                "Cancel",
+                lbl_cancel,
                 hover_btn == 3,
                 false,
                 true,
@@ -5525,14 +6161,19 @@ pub fn show_map_network_drive_dialog(
                           rem_b: bool|
          -> Result<MapDriveRequest, String> {
             let Some(lt) = free_letters.get(sel_idx) else {
-                return Err("Every drive letter is in use.".into());
+                return Err(i18n::tr("Every drive letter is in use.").into());
             };
             let trimmed = folder_s.trim();
             if crate::netmap::parse_target(trimmed).is_none() {
-                return Err(
+                return Err(if i18n::current_locale() == "en" {
                     r"This folder can't be found. Enter \\server\share, smb://server/share, or an existing folder."
-                        .into(),
-                );
+                        .into()
+                } else {
+                    format!(
+                        "{}: \\\\server\\share, smb://server/share, /path/to/folder",
+                        i18n::tr("Error")
+                    )
+                });
             }
             let (u, d) = split_domain_user(user_s, dom_s);
             Ok(MapDriveRequest {
@@ -5565,6 +6206,15 @@ pub fn show_map_network_drive_dialog(
                     repaint_parent();
                     return None;
                 }
+                Event::SelectionRequest(req) => {
+                    clipboard.handle_selection_request(conn, &req);
+                }
+                Event::SelectionClear(ev) => {
+                    clipboard.handle_selection_clear(&ev);
+                }
+                Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    drag_field = None;
+                }
                 Event::MotionNotify(m) if m.event == dlg.win => {
                     let (mx, my) = (m.event_x as i32, m.event_y as i32);
                     if letter_drop_open {
@@ -5592,6 +6242,20 @@ pub fn show_map_network_drive_dialog(
                             need_draw = true;
                         }
                         continue;
+                    }
+                    if let Some(f) = drag_field {
+                        if (u16::from(m.state) & 0x100) != 0 {
+                            let ed = &mut fields[f as usize];
+                            let ci = map_input::field_hit_index(
+                                text, field_rect(f), ed, f == 3, field_inset(f), scale, mx,
+                            );
+                            if ci != ed.cursor {
+                                ed.cursor = ci;
+                                need_draw = true;
+                            }
+                        } else {
+                            drag_field = None;
+                        }
                     }
                     let nh = if hit_rect(mx, my, browse_r) {
                         1
@@ -5625,6 +6289,42 @@ pub fn show_map_network_drive_dialog(
                         }
                         continue;
                     }
+                    if bp.detail == 3 && !letter_drop_open && !hist_drop_open {
+                        if let Some(f) = field_at(mx, my) {
+                            focus_field = f;
+                            drag_field = None;
+                            need_draw = true;
+                            let kind = map_field_kind(f);
+                            let items = map_input::field_menu_items(&fields[f as usize], kind);
+                            let picked = {
+                                let mut on_expose = || {
+                                    dlg.present();
+                                    repaint_parent();
+                                };
+                                context_menu::show_context_menu_with_expose(
+                                    conn,
+                                    screen_num,
+                                    text,
+                                    menu_icons,
+                                    &items,
+                                    i32::from(bp.root_x),
+                                    i32::from(bp.root_y),
+                                    scale,
+                                    None,
+                                    Some(pal.light),
+                                    Some(&mut on_expose),
+                                )
+                            };
+                            if let Some(id) = picked {
+                                let ed = &mut fields[f as usize];
+                                let outcome = map_input::field_menu_action(ed, kind, &id);
+                                if apply_map_field_outcome(conn, parent, clipboard, ed, f, outcome) {
+                                    note.clear();
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if bp.detail != 1 {
                         continue;
                     }
@@ -5647,7 +6347,7 @@ pub fn show_map_network_drive_dialog(
                         if hit_rect(mx, my, hist_drop_r) {
                             let row = ((my - hist_drop_r.1 - t1) / drop_row_h.max(1)) as usize;
                             if let Some(val) = history.get(row) {
-                                folder = val.clone();
+                                fields[0].set_text_end(val.clone());
                                 note.clear();
                                 focus_field = 0;
                             }
@@ -5674,15 +6374,37 @@ pub fn show_map_network_drive_dialog(
                         letter_drop_open = false;
                         hover_drop_row = None;
                         need_draw = true;
-                    } else if hit_rect(mx, my, folder_r) {
-                        focus_field = 0;
+                    } else if let Some(f) = field_at(mx, my) {
+                        let shift = (u16::from(bp.state) & 1) != 0;
+                        let now = Instant::now();
+                        let double = last_click.is_some_and(|(lf, t)| {
+                            lf == f && now.duration_since(t) < Duration::from_millis(450)
+                        });
+                        focus_field = f;
+                        let ed = &mut fields[f as usize];
+                        if double {
+                            ed.select_all();
+                            last_click = None;
+                            drag_field = None;
+                        } else {
+                            let ci = map_input::field_hit_index(
+                                text, field_rect(f), ed, f == 3, field_inset(f), scale, mx,
+                            );
+                            ed.cursor = ci;
+                            if !shift {
+                                ed.sel_anchor = ci;
+                            }
+                            last_click = Some((f, now));
+                            drag_field = Some(f);
+                        }
                         need_draw = true;
                     } else if hit_rect(mx, my, browse_r) {
-                        let start = PathBuf::from(folder.trim());
+                        let typed = fields[0].text.trim().to_string();
+                        let start = PathBuf::from(&typed);
                         if let Some(picked) =
                             fs_ops::pick_folder_dialog(start.is_dir().then_some(start.as_path()))
                         {
-                            folder = picked.to_string_lossy().into_owned();
+                            fields[0].set_text_end(picked.to_string_lossy().into_owned());
                             note.clear();
                             focus_field = 0;
                         }
@@ -5714,12 +6436,12 @@ pub fn show_map_network_drive_dialog(
                     } else if hit_rect(mx, my, finish_r) && can_finish {
                         match try_submit(
                             sel_letter_idx,
-                            &folder,
+                            &fields[0].text,
                             reconnect,
                             use_creds,
-                            &username,
-                            &domain,
-                            &password,
+                            &fields[1].text,
+                            &fields[2].text,
+                            &fields[3].text,
                             remember,
                         ) {
                             Ok(req) => {
@@ -5785,12 +6507,12 @@ pub fn show_map_network_drive_dialog(
                         if can_finish {
                             match try_submit(
                                 sel_letter_idx,
-                                &folder,
+                                &fields[0].text,
                                 reconnect,
                                 use_creds,
-                                &username,
-                                &domain,
-                                &password,
+                                &fields[1].text,
+                                &fields[2].text,
+                                &fields[3].text,
                                 remember,
                             ) {
                                 Ok(req) => {
@@ -5805,16 +6527,15 @@ pub fn show_map_network_drive_dialog(
                             }
                         }
                     } else {
-                        let buf = match focus_field {
-                            1 => &mut username,
-                            2 => &mut domain,
-                            3 => &mut password,
-                            _ => &mut folder,
-                        };
-                        if edit_text_key(buf, crate::typed_char(conn, kp.detail, u16::from(kp.state)), ks, ctrl, alt) {
+                        let f = if use_creds { focus_field.min(3) } else { 0 };
+                        let typed = crate::typed_char(conn, kp.detail, u16::from(kp.state));
+                        let outcome = map_input::field_key(
+                            &mut fields[f as usize], map_field_kind(f), ks, typed, ctrl, shift, alt,
+                        );
+                        if apply_map_field_outcome(conn, parent, clipboard, &mut fields[f as usize], f, outcome) {
                             note.clear();
-                            need_draw = true;
                         }
+                        need_draw = true;
                     }
                 }
                 _ => {}
@@ -5842,7 +6563,7 @@ pub fn show_credentials_dialog(
         conn,
         screen_num,
         parent,
-        "Network credentials",
+        i18n::tr("Network credentials"),
         440,
         h_log,
         scale,
@@ -5859,10 +6580,18 @@ pub fn show_credentials_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
+    let lbl_user = i18n::tr("Username:");
+    let lbl_dom = i18n::tr("Domain:");
+    let lbl_pass = i18n::tr("Password:");
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+
     loop {
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(20, scale);
-        let lbl_w = sp(80, scale);
+        let lbl_w = (max_label_w(text, &[lbl_user, lbl_dom, lbl_pass], 12.0, scale)
+            + sp(12, scale))
+        .max(sp(80, scale));
         let fx = pad + lbl_w;
         let fw = w - pad - fx;
         let fh = sp(28, scale);
@@ -5878,11 +6607,12 @@ pub fn show_credentials_dialog(
         let rem_y = base_y + sp(116, scale);
         let rem_r = (fx, rem_y - sp(4, scale), fw, sp(24, scale));
 
-        let btn_w = sp(88, scale);
+        let ok_w = dyn_btn_w(text, ok_lbl, 88, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 88, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         if need_draw {
             need_draw = false;
@@ -5891,7 +6621,7 @@ pub fn show_credentials_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Enter network credentials",
+                i18n::tr("Enter network credentials"),
                 pad,
                 sp(16, scale),
                 w - pad,
@@ -5900,7 +6630,11 @@ pub fn show_credentials_dialog(
                 FontRole::UiBold,
                 pal.text,
             );
-            let sub = format!("Connect to: {where_label}");
+            let sub = if i18n::current_locale() == "en" {
+                format!("Connect to: {where_label}")
+            } else {
+                format!("{}: {where_label}", i18n::tr("Connect"))
+            };
             let sub_e = text.elide_right(&sub, w - pad * 2, 11.5, scale, FontRole::UiRegular);
             draw_text_top(
                 &mut dlg.surf,
@@ -5934,7 +6668,7 @@ pub fn show_credentials_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Username:",
+                lbl_user,
                 pad,
                 user_r.1 + sp(6, scale),
                 fx - sp(4, scale),
@@ -5943,13 +6677,18 @@ pub fn show_credentials_dialog(
                 FontRole::UiRegular,
                 pal.text,
             );
+            let user_ph = if i18n::current_locale() == "en" {
+                r"User name or DOMAIN\user"
+            } else {
+                r"DOMAIN\user"
+            };
             draw_flat_input(
                 &mut dlg.surf,
                 text,
                 pal,
                 user_r,
                 &username,
-                r"User name or DOMAIN\user",
+                user_ph,
                 focus_field == 0,
                 false,
                 0,
@@ -5959,7 +6698,7 @@ pub fn show_credentials_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Domain:",
+                lbl_dom,
                 pad,
                 dom_r.1 + sp(6, scale),
                 fx - sp(4, scale),
@@ -5974,7 +6713,7 @@ pub fn show_credentials_dialog(
                 pal,
                 dom_r,
                 &domain,
-                "Optional",
+                i18n::tr("Optional"),
                 focus_field == 1,
                 false,
                 0,
@@ -5984,7 +6723,7 @@ pub fn show_credentials_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Password:",
+                lbl_pass,
                 pad,
                 pass_r.1 + sp(6, scale),
                 fx - sp(4, scale),
@@ -5999,7 +6738,7 @@ pub fn show_credentials_dialog(
                 pal,
                 pass_r,
                 &password,
-                "Password",
+                i18n::tr("Password"),
                 focus_field == 2,
                 true,
                 0,
@@ -6010,7 +6749,7 @@ pub fn show_credentials_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Remember my credentials",
+                i18n::tr("Remember my credentials"),
                 fx + sp(22, scale),
                 rem_y - sp(1, scale),
                 w - pad,
@@ -6028,7 +6767,7 @@ pub fn show_credentials_dialog(
                 ok_r.1,
                 ok_r.2,
                 ok_r.3,
-                "OK",
+                ok_lbl,
                 hover_btn == 1,
                 true,
                 true,
@@ -6042,7 +6781,7 @@ pub fn show_credentials_dialog(
                 cancel_r.1,
                 cancel_r.2,
                 cancel_r.3,
-                "Cancel",
+                cancel_lbl,
                 hover_btn == 2,
                 false,
                 true,
@@ -6182,7 +6921,7 @@ pub fn show_disconnect_drives_dialog(
         conn,
         screen_num,
         parent,
-        "Disconnect Network Drives",
+        i18n::tr("Disconnect Network Drives"),
         480,
         320,
         scale,
@@ -6203,6 +6942,9 @@ pub fn show_disconnect_drives_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+
     loop {
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(20, scale);
@@ -6210,7 +6952,8 @@ pub fn show_disconnect_drives_dialog(
         let list_x = pad;
         let list_y = sp(72, scale);
         let list_w = w - pad * 2;
-        let btn_w = sp(88, scale);
+        let ok_w = dyn_btn_w(text, ok_lbl, 88, scale);
+        let cancel_w = dyn_btn_w(text, cancel_lbl, 88, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
         let list_h = (btn_y - sp(16, scale) - list_y).max(sp(80, scale));
@@ -6229,8 +6972,8 @@ pub fn show_disconnect_drives_dialog(
             sp(20, scale),
             (14.0 * scale).round() as i32,
         );
-        let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         if need_draw {
             need_draw = false;
@@ -6239,7 +6982,7 @@ pub fn show_disconnect_drives_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Disconnect Network Drives",
+                i18n::tr("Disconnect Network Drives"),
                 pad,
                 sp(16, scale),
                 w - pad,
@@ -6248,10 +6991,17 @@ pub fn show_disconnect_drives_dialog(
                 FontRole::UiBold,
                 pal.text,
             );
+            let disc_sub = text.elide_right(
+                i18n::tr("Select the network drive(s) you want to disconnect, and then click OK."),
+                w - pad * 2,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Select the network drive(s) you want to disconnect, and then click OK.",
+                &disc_sub,
                 pad,
                 sp(44, scale),
                 w - pad,
@@ -6346,7 +7096,7 @@ pub fn show_disconnect_drives_dialog(
                 ok_r.1,
                 ok_r.2,
                 ok_r.3,
-                "OK",
+                ok_lbl,
                 hover_btn == 1,
                 true,
                 !selected.is_empty(),
@@ -6360,7 +7110,7 @@ pub fn show_disconnect_drives_dialog(
                 cancel_r.1,
                 cancel_r.2,
                 cancel_r.3,
-                "Cancel",
+                cancel_lbl,
                 hover_btn == 2,
                 false,
                 true,
@@ -6591,37 +7341,55 @@ pub fn show_conflict_dialog_ext(
     let fname = src
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("item");
+        .unwrap_or_else(|| i18n::tr("File"));
     let src_meta = fs::symlink_metadata(src).ok();
     let dst_meta = fs::symlink_metadata(dest).ok();
+    let folder_lbl = i18n::tr("Folder");
+    let src_prefix = i18n::tr("Source");
+    let dst_prefix = i18n::tr("Existing: (unknown)")
+        .split(':')
+        .next()
+        .unwrap_or("Existing");
     let src_info = src_meta
         .as_ref()
         .map(|m| {
             format!(
-                "Source: {}  ({})",
-                if m.is_dir() { "Folder".into() } else { fs_ops::fmt_size(m.len()) },
+                "{src_prefix}: {}  ({})",
+                if m.is_dir() { folder_lbl.into() } else { fs_ops::fmt_size(m.len()) },
                 fs_ops::fmt_mtime(m.mtime())
             )
         })
-        .unwrap_or_else(|| "Source: (unknown)".into());
+        .unwrap_or_else(|| i18n::tr("Source: (unknown)").into());
     let dst_info = dst_meta
         .as_ref()
         .map(|m| {
             format!(
-                "Existing: {}  ({})",
-                if m.is_dir() { "Folder".into() } else { fs_ops::fmt_size(m.len()) },
+                "{dst_prefix}: {}  ({})",
+                if m.is_dir() { folder_lbl.into() } else { fs_ops::fmt_size(m.len()) },
                 fs_ops::fmt_mtime(m.mtime())
             )
         })
-        .unwrap_or_else(|| "Existing: (unknown)".into());
+        .unwrap_or_else(|| i18n::tr("Existing: (unknown)").into());
     let dst_info = existing.unwrap_or(dst_info);
+
+    let rep_lbl = i18n::tr("Replace");
+    let skip_lbl = i18n::tr("Skip");
+    let keep_lbl = i18n::tr("Keep both");
+    let can_lbl = i18n::tr("Cancel");
+    let bw_rep = dyn_btn_w(text, rep_lbl, 96, scale);
+    let bw_skip = dyn_btn_w(text, skip_lbl, 86, scale);
+    let bw_keep = dyn_btn_w(text, keep_lbl, 96, scale);
+    let bw_can = dyn_btn_w(text, can_lbl, 82, scale);
+    let needed_log_w = ((sp(32, scale) + bw_rep + bw_skip + bw_keep + bw_can + sp(24, scale)) as f32
+        / scale.max(1.0))
+    .ceil() as i32;
 
     let Ok(mut dlg) = ModalWin::open(
         conn,
         screen_num,
         parent,
-        "Replace or Skip Files",
-        470,
+        i18n::tr("Replace or Skip Files"),
+        needed_log_w.max(470),
         244,
         scale,
     ) else {
@@ -6630,6 +7398,9 @@ pub fn show_conflict_dialog_ext(
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut apply_all = false;
     let mut hover_id: u8 = 0;
+    let mut armed_id: u8 = 0;
+    // Default keyboard focus starts on safe non-destructive Skip (2), never Replace (1).
+    let mut focused_id: u8 = 2;
     let mut need_draw = true;
     let mut mapped = false;
 
@@ -6640,10 +7411,6 @@ pub fn show_conflict_dialog_ext(
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
         let gap = sp(8, scale);
-        let bw_rep = sp(96, scale);
-        let bw_skip = sp(86, scale);
-        let bw_keep = sp(96, scale);
-        let bw_can = sp(82, scale);
         let r_can = (w - pad - bw_can, btn_y, bw_can, btn_h);
         let r_keep = (r_can.0 - gap - bw_keep, btn_y, bw_keep, btn_h);
         let r_skip = (r_keep.0 - gap - bw_skip, btn_y, bw_skip, btn_h);
@@ -6655,8 +7422,13 @@ pub fn show_conflict_dialog_ext(
             need_draw = false;
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
             let mut y = pad;
+            let raw_head = if i18n::current_locale() == "en" {
+                format!("The destination already has an item named \"{fname}\"")
+            } else {
+                format!("{}: \"{fname}\"", i18n::tr("Replace or Skip Files"))
+            };
             let head = text.elide_right(
-                &format!("The destination already has an item named \"{fname}\""),
+                &raw_head,
                 w - pad * 2,
                 13.0,
                 scale,
@@ -6668,7 +7440,7 @@ pub fn show_conflict_dialog_ext(
                 .parent()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let loc_e = text.elide_right(&format!("In folder: {dst_dir}"), w - pad * 2, 11.5, scale, FontRole::UiRegular);
+            let loc_e = text.elide_right(&format!("{}: {dst_dir}", i18n::tr("In folder")), w - pad * 2, 11.5, scale, FontRole::UiRegular);
             draw_text_top(&mut dlg.surf, text, &loc_e, pad, y, w - pad, 11.5, scale, FontRole::UiRegular, pal.dim);
             y += sp(24, scale);
             dlg.surf.fill_rect(pad, y, w - pad * 2, t1, pal.rule);
@@ -6679,7 +7451,11 @@ pub fn show_conflict_dialog_ext(
 
             if remaining_conflicts > 1 {
                 draw_checkbox(&mut dlg.surf, pal, chk_r.0, chk_r.1 + sp(2, scale), apply_all, scale);
-                let lbl = format!("Do this for all remaining conflicts ({remaining_conflicts})");
+                let lbl = if i18n::current_locale() == "en" {
+                    format!("Do this for all remaining conflicts ({remaining_conflicts})")
+                } else {
+                    format!("Застосувати до всіх конфліктів ({remaining_conflicts})")
+                };
                 draw_text_top(
                     &mut dlg.surf,
                     text,
@@ -6694,10 +7470,10 @@ pub fn show_conflict_dialog_ext(
                 );
             }
 
-            draw_button(&mut dlg.surf, text, pal, r_rep.0, r_rep.1, r_rep.2, r_rep.3, "Replace", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_skip.0, r_skip.1, r_skip.2, r_skip.3, "Skip", hover_id == 2, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_keep.0, r_keep.1, r_keep.2, r_keep.3, "Keep both", hover_id == 3, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, "Cancel", hover_id == 4, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_rep.0, r_rep.1, r_rep.2, r_rep.3, rep_lbl, hover_id == 1 || armed_id == 1, focused_id == 1, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_skip.0, r_skip.1, r_skip.2, r_skip.3, skip_lbl, hover_id == 2 || armed_id == 2, focused_id == 2, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_keep.0, r_keep.1, r_keep.2, r_keep.3, keep_lbl, hover_id == 3 || armed_id == 3, focused_id == 3, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, can_lbl, hover_id == 4 || armed_id == 4, focused_id == 4, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -6715,6 +7491,12 @@ pub fn show_conflict_dialog_ext(
                         dlg.present();
                     } else {
                         need_parent = true;
+                    }
+                }
+                Event::LeaveNotify(l) if l.event == dlg.win => {
+                    if hover_id != 0 {
+                        hover_id = 0;
+                        need_draw = true;
                     }
                 }
                 Event::ClientMessage(cm) if cm.window == dlg.win && cm.data.as_data32()[0] == dlg.wm_delete => {
@@ -6742,37 +7524,97 @@ pub fn show_conflict_dialog_ext(
                 }
                 Event::ButtonPress(bp) if bp.event == dlg.win && bp.detail == 1 => {
                     let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
-                    if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
-                        apply_all = !apply_all;
-                        need_draw = true;
+                    armed_id = if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
+                        5
                     } else if hit_rect(mx, my, r_rep) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::Replace, apply_all));
+                        1
                     } else if hit_rect(mx, my, r_skip) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::Skip, apply_all));
+                        2
                     } else if hit_rect(mx, my, r_keep) {
-                        drop(dlg);
-                        repaint_parent();
-                        return Some((fs_ops::ConflictAction::KeepBoth, apply_all));
+                        3
                     } else if hit_rect(mx, my, r_can) {
-                        drop(dlg);
-                        repaint_parent();
-                        return None;
+                        4
+                    } else {
+                        0
+                    };
+                    if (1..=4).contains(&armed_id) {
+                        focused_id = armed_id;
+                    }
+                    need_draw = true;
+                }
+                Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
+                    let armed = std::mem::replace(&mut armed_id, 0);
+                    let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                    let rel = if remaining_conflicts > 1 && hit_rect(mx, my, chk_r) {
+                        5
+                    } else if hit_rect(mx, my, r_rep) {
+                        1
+                    } else if hit_rect(mx, my, r_skip) {
+                        2
+                    } else if hit_rect(mx, my, r_keep) {
+                        3
+                    } else if hit_rect(mx, my, r_can) {
+                        4
+                    } else {
+                        0
+                    };
+                    if armed != 0 && armed == rel {
+                        match armed {
+                            5 => {
+                                apply_all = !apply_all;
+                                need_draw = true;
+                            }
+                            1 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::Replace, apply_all));
+                            }
+                            2 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::Skip, apply_all));
+                            }
+                            3 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return Some((fs_ops::ConflictAction::KeepBoth, apply_all));
+                            }
+                            4 => {
+                                drop(dlg);
+                                repaint_parent();
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    } else if armed != 0 {
+                        need_draw = true;
                     }
                 }
                 Event::KeyPress(kp) if kp.event == dlg.win => {
                     let ks = pkeys.group0_keysym(kp.detail);
+                    let shift = (u16::from(kp.state) & 1) != 0;
                     if ks == XK_ESCAPE {
                         drop(dlg);
                         repaint_parent();
                         return None;
-                    } else if ks == XK_RETURN {
+                    } else if ks == XK_ISO_LEFT_TAB || (ks == XK_TAB && shift) || ks == XK_LEFT {
+                        focused_id = if focused_id <= 1 { 4 } else { focused_id - 1 };
+                        need_draw = true;
+                    } else if ks == XK_TAB || ks == XK_RIGHT {
+                        focused_id = if focused_id >= 4 { 1 } else { focused_id + 1 };
+                        need_draw = true;
+                    } else if ks == XK_SPACE && remaining_conflicts > 1 {
+                        apply_all = !apply_all;
+                        need_draw = true;
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
                         drop(dlg);
                         repaint_parent();
-                        return Some((fs_ops::ConflictAction::Replace, apply_all));
+                        return match focused_id {
+                            1 => Some((fs_ops::ConflictAction::Replace, apply_all)),
+                            2 => Some((fs_ops::ConflictAction::Skip, apply_all)),
+                            3 => Some((fs_ops::ConflictAction::KeepBoth, apply_all)),
+                            _ => None,
+                        };
                     }
                 }
                 _ => {}
@@ -6801,11 +7643,16 @@ pub fn show_extract_all_dialog(
     default_dest: &Path,
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<(PathBuf, bool)> {
+    let ex_title = if i18n::current_locale() == "en" {
+        format!("Extract Compressed Folder — {archive_name}")
+    } else {
+        format!("{} — {archive_name}", i18n::tr("Extract All"))
+    };
     let Ok(mut dlg) = ModalWin::open(
         conn,
         screen_num,
         parent,
-        &format!("Extract Compressed Folder — {archive_name}"),
+        &ex_title,
         480,
         196,
         scale,
@@ -6819,6 +7666,9 @@ pub fn show_extract_all_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
+    let ext_lbl = i18n::tr("Extract");
+    let can_lbl = i18n::tr("Cancel");
+
     loop {
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(16, scale);
@@ -6828,11 +7678,12 @@ pub fn show_extract_all_dialog(
         let inp_r = (pad, inp_y, w - pad * 2, inp_h);
         let chk_y = inp_y + inp_h + sp(14, scale);
         let chk_r = (pad, chk_y, w - pad * 2, sp(22, scale));
-        let btn_w = sp(92, scale);
+        let ok_w = dyn_btn_w(text, ext_lbl, 92, scale);
+        let can_w = dyn_btn_w(text, can_lbl, 92, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let r_can = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let r_ok = (r_can.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let r_can = (w - pad - can_w, btn_y, can_w, btn_h);
+        let r_ok = (r_can.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         if need_draw {
             need_draw = false;
@@ -6840,7 +7691,7 @@ pub fn show_extract_all_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Files will be extracted to this folder:",
+                i18n::tr("Files will be extracted to this folder:"),
                 pad,
                 pad,
                 w - pad,
@@ -6871,7 +7722,7 @@ pub fn show_extract_all_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Show extracted files when complete",
+                i18n::tr("Show extracted files when complete"),
                 chk_r.0 + sp(22, scale),
                 chk_r.1 + sp(1, scale),
                 w - pad,
@@ -6881,8 +7732,8 @@ pub fn show_extract_all_dialog(
                 pal.text,
             );
 
-            draw_button(&mut dlg.surf, text, pal, r_ok.0, r_ok.1, r_ok.2, r_ok.3, "Extract", hover_id == 1, true, !dest_text.trim().is_empty(), scale);
-            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, r_ok.0, r_ok.1, r_ok.2, r_ok.3, ext_lbl, hover_id == 1, true, !dest_text.trim().is_empty(), scale);
+            draw_button(&mut dlg.surf, text, pal, r_can.0, r_can.1, r_can.2, r_can.3, can_lbl, hover_id == 2, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -6995,10 +7846,11 @@ pub fn show_error_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
+    let ok_lbl = i18n::tr("OK");
     loop {
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(16, scale);
-        let btn_w = sp(86, scale);
+        let btn_w = dyn_btn_w(text, ok_lbl, 86, scale);
         let btn_h = sp(28, scale);
         let ok_r = (w - pad - btn_w, h - pad - btn_h, btn_w, btn_h);
 
@@ -7015,10 +7867,14 @@ pub fn show_error_dialog(
                 y += sp(20, scale);
             }
             if errors.len() > 6 {
-                let more = format!("...and {} more error(s)", errors.len() - 6);
+                let more = if i18n::current_locale() == "en" {
+                    format!("...and {} more error(s)", errors.len() - 6)
+                } else {
+                    format!("+{} ({})", errors.len() - 6, i18n::tr("Error"))
+                };
                 draw_text_top(&mut dlg.surf, text, &more, pad, y, w - pad, 11.0, scale, FontRole::UiRegular, pal.note);
             }
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_ok, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_ok, true, true, scale);
             if !mapped {
                 dlg.show();
                 mapped = true;
@@ -7142,8 +7998,29 @@ pub fn show_exe_installer_dialog(
     if fs_ops::is_automated_session() || nfua_common_rs::paths::in_automation() {
         return ExeInstallerChoice::Cancel;
     }
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Executable file", 520, 236, scale)
-    else {
+    let lbl_search = i18n::tr("Search in App Installer");
+    let lbl_open_with = i18n::tr("Open with...");
+    let lbl_cancel = i18n::tr("Cancel");
+    let btn_pad_x = sp(22, scale);
+    let w_cancel = (text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+        .max(sp(82, scale));
+    let w_open = (text.measure_width(lbl_open_with, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+        .max(sp(102, scale));
+    let w_search = (text.measure_width(lbl_search, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
+        .max(sp(168, scale));
+    let req_log_w = ((sp(36, scale) + w_cancel + w_open + w_search + sp(16, scale)) as f32
+        / scale.max(1.0))
+    .ceil() as i32;
+
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Executable file"),
+        req_log_w.max(520),
+        236,
+        scale,
+    ) else {
         return ExeInstallerChoice::Cancel;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -7157,20 +8034,29 @@ pub fn show_exe_installer_dialog(
     } else {
         format!(".{}", ext.to_ascii_lowercase())
     };
-    let heading = format!("{filename} is a PC installer ({ext_dot})");
-    let body = format!(
-        "{filename} is a PC executable ({ext_dot}) rather than a native Linux app.\n\n\
-         Check App Installer for a native Linux version first, or run it via Steam Proton or WinBoat."
-    );
+    let is_en = i18n::current_locale() == "en";
+    let heading = if is_en {
+        format!("{filename} is a PC installer ({ext_dot})")
+    } else {
+        format!("{filename} ({ext_dot}) — {}", i18n::tr("Executable file"))
+    };
+    let body = if is_en {
+        format!(
+            "{filename} is a PC executable ({ext_dot}) rather than a native Linux app.\n\n\
+             Check App Installer for a native Linux version first, or run it via Steam Proton or WinBoat."
+        )
+    } else {
+        format!(
+            "{} ({ext_dot})\n\n{}: {lbl_search} / {lbl_open_with}",
+            i18n::tr("Executable file"),
+            i18n::tr("App Installer")
+        )
+    };
     let hint = if search_query.trim().is_empty() {
         None
     } else {
-        Some(format!("App Installer search: {}", search_query.trim()))
+        Some(format!("{}: {}", i18n::tr("App Installer"), search_query.trim()))
     };
-
-    let lbl_search = "Search in App Installer";
-    let lbl_open_with = "Open with...";
-    let lbl_cancel = "Cancel";
 
     loop {
         let (w, h) = (dlg.w, dlg.h);
@@ -7178,14 +8064,6 @@ pub fn show_exe_installer_dialog(
         let gap = sp(8, scale);
         let btn_h = sp(28, scale);
         let btn_y = h - pad - btn_h;
-        let btn_pad_x = sp(22, scale);
-
-        let w_cancel = (text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
-            .max(sp(82, scale));
-        let w_open = (text.measure_width(lbl_open_with, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
-            .max(sp(102, scale));
-        let w_search = (text.measure_width(lbl_search, 12.0, scale, FontRole::UiRegular) + btn_pad_x)
-            .max(sp(168, scale));
 
         let r_cancel = (w - pad - w_cancel, btn_y, w_cancel, btn_h);
         let r_open = (r_cancel.0 - gap - w_open, btn_y, w_open, btn_h);
@@ -7395,5 +8273,98 @@ mod tests {
         let idx = ((40 * 240 + 180) * 4) as usize;
         let pix = surf.pixels();
         assert_ne!((pix[idx + 2], pix[idx + 1], pix[idx]), pal.dialog);
+    }
+
+    #[test]
+    fn explorer_arranger_placement_clamps_to_workarea_at_100_and_200_scale() {
+        // 100% scale on 1920x1080 with 40px bottom taskbar
+        let wa_100 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let (x1, y1, w1, h1) = compute_arranger_placement(wa_100, None, 520, 536, 1.0);
+        assert_eq!((w1, h1), (520, 536));
+        assert!(x1 >= wa_100.x && y1 >= wa_100.y);
+        assert!(x1 + w1 as i32 + 16 <= wa_100.x + wa_100.width);
+        assert!(y1 + h1 as i32 + 36 <= wa_100.y + wa_100.height);
+
+        // 200% HiDPI on 4K 3840x2160 with 80px bottom taskbar, centered over parent
+        let wa_200 = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2080,
+        };
+        let parent_200 = Some((400, 200, 2000, 1400));
+        let (x2, y2, w2, h2) = compute_arranger_placement(wa_200, parent_200, 520, 536, 2.0);
+        assert_eq!((w2, h2), (1040, 1072));
+        assert!(x2 >= wa_200.x && y2 >= wa_200.y);
+        assert!(x2 + w2 as i32 + 32 <= wa_200.x + wa_200.width);
+        assert!(y2 + h2 as i32 + 72 <= wa_200.y + wa_200.height);
+
+        // Parent near top-left / negative coordinates must still clamp strictly inside workarea
+        let parent_offscreen = Some((-500, -300, 400, 400));
+        let (xo, yo, wo, ho) = compute_arranger_placement(wa_200, parent_offscreen, 520, 536, 2.0);
+        assert_eq!((xo, yo), (0, 0));
+        assert!(xo + wo as i32 + 32 <= wa_200.width);
+        assert!(yo + ho as i32 + 72 <= wa_200.height);
+
+        // Tight viewport at 200% (900x800 < 1040x1072): shrinks cleanly & never clips taskbar
+        let wa_tight = x11::Rect {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 800,
+        };
+        let (xt, yt, wt, ht) = compute_arranger_placement(wa_tight, None, 520, 536, 2.0);
+        assert!(xt >= 0 && yt >= 0);
+        assert!(xt + wt as i32 + 32 <= wa_tight.width);
+        assert!(yt + ht as i32 + 72 <= wa_tight.height);
+
+        // Left-docked taskbar workarea at 200%
+        let wa_left = x11::Rect {
+            x: 80,
+            y: 0,
+            width: 3760,
+            height: 2160,
+        };
+        let (xl, yl, wl, hl) = compute_arranger_placement(wa_left, Some((0, 0, 100, 100)), 520, 536, 2.0);
+        assert!(xl >= wa_left.x);
+        assert!(yl >= wa_left.y);
+        assert!(xl + wl as i32 + 32 <= wa_left.x + wa_left.width);
+        assert!(yl + hl as i32 + 72 <= wa_left.y + wa_left.height);
+
+        // Post-map WM drift clamp snaps negative / off-right coordinates back inside workarea
+        let (cx, cy, _, _) = clamp_arranger_outer_to_workarea(wa_200, -64, -40, 1040, 1072, 32, 72);
+        assert_eq!((cx, cy), (0, 0));
+        let (rx, ry, _, _) = clamp_arranger_outer_to_workarea(wa_100, 5000, 5000, 520, 536, 16, 36);
+        assert_eq!(rx, 1920 - 520 - 16);
+        assert_eq!(ry, 1040 - 536 - 36);
+    }
+
+    #[test]
+    fn explorer_arranger_reorder_and_outcome_keep_default_order_empty_when_only_hiding() {
+        let defaults = vec!["Open".to_string(), "Cut".to_string(), "Copy".to_string(), "Delete".to_string()];
+        let mut rows: Vec<(String, bool)> = defaults.iter().map(|k| (k.clone(), k != "Cut")).collect();
+
+        // Hiding only: order stays empty so default order + separators remain untouched
+        let hide_only = build_arranger_outcome(&rows, &defaults, false);
+        assert!(hide_only.order.is_empty());
+        assert_eq!(hide_only.hidden, vec!["Cut".to_string()]);
+        assert!(!hide_only.reset_default);
+
+        // Dragging row 3 ("Delete") to top (slot 0)
+        assert_eq!(reorder_arranger_row(&mut rows, 3, 0), Some(0));
+        let moved = build_arranger_outcome(&rows, &defaults, false);
+        assert_eq!(moved.order, vec!["Delete", "Open", "Cut", "Copy"]);
+        assert_eq!(moved.hidden, vec!["Cut".to_string()]);
+
+        // Reset default clears order & hidden
+        let reset = build_arranger_outcome(&rows, &defaults, true);
+        assert!(reset.reset_default);
+        assert!(reset.order.is_empty());
+        assert!(reset.hidden.is_empty());
     }
 }

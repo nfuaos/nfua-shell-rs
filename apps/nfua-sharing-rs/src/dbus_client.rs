@@ -215,10 +215,50 @@ pub fn call_set_password(mut password: String) -> Result<(), String> {
     res
 }
 
-/// Synchronously invoke `io.github.nfuaos.Firewall1.SetFileSharing(on)` with
-/// `ALLOW_INTERACTIVE_AUTHORIZATION`. Returns `Ok(())` on success OR if firewall
-/// is not installed; `Err(msg)` on denial/failure.
-pub fn call_firewall_set(on: bool) -> Result<(), String> {
+/// Query `io.github.nfuaos.Firewall1.GetState()` to check whether at least one
+/// connected (`state == "up"`) Private network exists.
+/// Returns `Ok(true)` if a Private network is up OR if `Firewall1` is not installed;
+/// `Ok(false)` if `Firewall1` is installed and no connected Private network exists.
+pub fn firewall_has_private_network() -> Result<bool, String> {
+    let conn = match connect_bus() {
+        Ok(c) => c,
+        Err(_) => return Ok(true),
+    };
+    match conn.call_method(Some(FW_NAME), FW_OBJ, Some(FW_IFACE), "GetState", &()) {
+        Ok(reply) => {
+            let json_str: String = reply.body().deserialize().map_err(|e| e.to_string())?;
+            let val: Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+            Ok(state_has_private_network(&val))
+        }
+        Err(e) => {
+            let text = e.to_string();
+            if text.contains("ServiceUnknown")
+                || text.contains("was not provided by any .service files")
+                || text.contains("NameHasNoOwner")
+            {
+                Ok(true)
+            } else {
+                Err(format!("The firewall couldn't be queried: {text}"))
+            }
+        }
+    }
+}
+
+pub fn state_has_private_network(val: &Value) -> bool {
+    let Some(nets) = val.get("networks").and_then(Value::as_array) else {
+        return false;
+    };
+    nets.iter().any(|n| {
+        let cat = n.get("category").and_then(Value::as_str).unwrap_or("");
+        let st = n.get("state").and_then(Value::as_str).unwrap_or("");
+        cat == "private" && st.eq_ignore_ascii_case("up")
+    })
+}
+
+/// Synchronously invoke a boolean method (`SetFileSharing` or `SetNetworkDiscovery`)
+/// on `io.github.nfuaos.Firewall1` with `ALLOW_INTERACTIVE_AUTHORIZATION`.
+/// Returns `Ok(())` on success OR if firewall is not installed; `Err(msg)` on denial/failure.
+pub fn call_firewall_method(method: &str, on: bool) -> Result<(), String> {
     let conn = match connect_bus() {
         Ok(c) => c,
         Err(_) => {
@@ -228,7 +268,7 @@ pub fn call_firewall_set(on: bool) -> Result<(), String> {
     let proxy = zbus::blocking::Proxy::new(&conn, FW_NAME, FW_OBJ, FW_IFACE)
         .map_err(|e| e.to_string())?;
     match proxy.call_with_flags::<_, _, ()>(
-        "SetFileSharing",
+        method,
         zbus::proxy::MethodFlags::AllowInteractiveAuth.into(),
         &(on,),
     ) {
@@ -237,13 +277,18 @@ pub fn call_firewall_set(on: bool) -> Result<(), String> {
     }
 }
 
+pub fn call_firewall_set(on: bool) -> Result<(), String> {
+    call_firewall_method("SetFileSharing", on)
+}
+
 /// A single save step in the Control Panel `Advanced sharing settings` pipeline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveStep {
     UserGuests(bool),
     UserPublic(bool),
     RootBool(&'static str, bool),
-    Firewall(bool),
+    FirewallFileSharing(bool),
+    FirewallDiscovery(bool),
 }
 
 /// Completion result from the background save worker.
@@ -253,25 +298,115 @@ pub struct SaveOutcome {
     pub fw_errors: Vec<String>,
 }
 
-/// Execute `steps` in exact Python order on a background thread without blocking X11.
+const NO_PRIVATE_NET_MSG: &str =
+    "No Private network is connected. Set your home or office network to Private in NFUA Firewall first.";
+
+/// Testable core executor for save steps with preflight Private-network check and
+/// automatic rollback of `Sharing1` if the corresponding `Firewall1` call fails.
+pub fn run_save_steps_with<FPre, FShare, FFw, FUser>(
+    steps: Vec<SaveStep>,
+    mut preflight_private: FPre,
+    mut call_sharing: FShare,
+    mut call_firewall: FFw,
+    mut run_user: FUser,
+) -> SaveOutcome
+where
+    FPre: FnMut() -> Result<bool, String>,
+    FShare: FnMut(&str, bool) -> Result<(), String>,
+    FFw: FnMut(&str, bool) -> Result<(), String>,
+    FUser: FnMut(&SaveStep) -> Result<(), String>,
+{
+    let mut errors = Vec::new();
+    let mut fw_errors = Vec::new();
+    let needs_private = steps.iter().any(|s| {
+        matches!(
+            s,
+            SaveStep::RootBool("SetFileSharing", true)
+                | SaveStep::RootBool("SetDiscovery", true)
+                | SaveStep::FirewallFileSharing(true)
+                | SaveStep::FirewallDiscovery(true)
+        )
+    });
+    if needs_private {
+        match preflight_private() {
+            Ok(true) => {}
+            Ok(false) => {
+                errors.push(NO_PRIVATE_NET_MSG.to_string());
+                return SaveOutcome { errors, fw_errors };
+            }
+            Err(e) => {
+                errors.push(e);
+                return SaveOutcome { errors, fw_errors };
+            }
+        }
+    }
+
+    let mut enabled_fs = false;
+    let mut enabled_disc = false;
+    for step in steps {
+        match step {
+            SaveStep::UserGuests(_) | SaveStep::UserPublic(_) => {
+                if let Err(e) = run_user(&step) {
+                    errors.push(e);
+                    break;
+                }
+            }
+            SaveStep::RootBool(method, val) => {
+                if let Err(e) = call_sharing(method, val) {
+                    errors.push(e);
+                    break;
+                }
+                if method == "SetFileSharing" && val {
+                    enabled_fs = true;
+                } else if method == "SetDiscovery" && val {
+                    enabled_disc = true;
+                }
+            }
+            SaveStep::FirewallFileSharing(want) => {
+                if let Err(e) = call_firewall("SetFileSharing", want) {
+                    fw_errors.push(e);
+                    if want && enabled_fs {
+                        if let Err(rb) = call_sharing("SetFileSharing", false) {
+                            errors.push(format!("Rollback of file sharing failed: {rb}"));
+                        }
+                        enabled_fs = false;
+                    }
+                }
+            }
+            SaveStep::FirewallDiscovery(want) => {
+                if let Err(e) = call_firewall("SetNetworkDiscovery", want) {
+                    fw_errors.push(e);
+                    if want && enabled_disc {
+                        if let Err(rb) = call_sharing("SetDiscovery", false) {
+                            errors.push(format!("Rollback of network discovery failed: {rb}"));
+                        }
+                        enabled_disc = false;
+                    }
+                }
+            }
+        }
+    }
+    SaveOutcome { errors, fw_errors }
+}
+
+/// Execute `steps` in order on a background thread without blocking X11.
 pub fn spawn_save_steps(steps: Vec<SaveStep>) -> Receiver<SaveOutcome> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut errors = Vec::new();
-        let mut fw_errors = Vec::new();
-        for step in steps {
-            match step {
+        let outcome = run_save_steps_with(
+            steps,
+            firewall_has_private_network,
+            call_sharing_bool,
+            call_firewall_method,
+            |step| match *step {
                 SaveStep::UserGuests(guest_ok) => {
                     let conf = shares::Conf::load(None);
-                    if let Err(e) = shares::set_guest_flags(guest_ok, &conf) {
-                        errors.push(e);
-                        break;
-                    }
+                    shares::set_guest_flags(guest_ok, &conf).map(|_| ())
                 }
                 SaveStep::UserPublic(turn_on) => {
                     let conf = shares::Conf::load(None);
                     let pub_dir = shares::public_dir();
-                    let res = if turn_on {
+                    if turn_on {
                         let existing = shares::read_shares(&conf);
                         let name = if shares::name_problem(shares::PUBLIC_NAME, &conf, &existing, &[])
                             .is_none()
@@ -295,43 +430,45 @@ pub fn spawn_save_steps(steps: Vec<SaveStep>) -> Receiver<SaveOutcome> {
                             &conf,
                             false,
                         )
+                        .map(|_| ())
                     } else {
                         shares::stop_sharing(&pub_dir, &conf).map(|_| ())
-                    };
-                    if let Err(e) = res {
-                        errors.push(e);
-                        break;
                     }
                 }
-                SaveStep::RootBool(method, val) => {
-                    if let Err(e) = call_sharing_bool(method, val) {
-                        errors.push(e);
-                        break;
-                    }
-                }
-                SaveStep::Firewall(want) => {
-                    if let Err(e) = call_firewall_set(want) {
-                        fw_errors.push(e);
-                    }
-                }
-            }
-        }
-        let _ = tx.send(SaveOutcome { errors, fw_errors });
+                _ => Ok(()),
+            },
+        );
+        let _ = tx.send(outcome);
     });
     rx
 }
 
-/// Run `SetFileSharing(true)` then `Firewall.SetFileSharing(true)` on a background thread
-/// (used by the "Turn on file sharing" button on Network access page 2).
+/// Run preflight Private-network check, `SetFileSharing(true)`, then `Firewall.SetFileSharing(true)`
+/// with automatic rollback if `Firewall1` fails.
 pub fn spawn_turn_on_sharing() -> Receiver<(Option<String>, Option<String>)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        match firewall_has_private_network() {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = tx.send((Some(NO_PRIVATE_NET_MSG.to_string()), None));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send((Some(e), None));
+                return;
+            }
+        }
         if let Err(e) = call_sharing_bool("SetFileSharing", true) {
             let _ = tx.send((Some(e), None));
             return;
         }
-        let fw_err = call_firewall_set(true).err();
-        let _ = tx.send((None, fw_err));
+        if let Err(fw_err) = call_firewall_set(true) {
+            let _ = call_sharing_bool("SetFileSharing", false);
+            let _ = tx.send((None, Some(fw_err)));
+            return;
+        }
+        let _ = tx.send((None, None));
     });
     rx
 }

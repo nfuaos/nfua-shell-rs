@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self as shell_theme, ThemeMode};
 use serde_json::{json, Map, Value};
@@ -249,7 +250,7 @@ impl ToolKind {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn raw_label(self) -> &'static str {
         match self {
             Self::Free => "Free-form selection",
             Self::Select => "Rectangle selection",
@@ -268,6 +269,10 @@ impl ToolKind {
             Self::Blur => "Blur a rectangle",
             Self::Pixelate => "Pixelate a rectangle",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        i18n::tr(self.raw_label())
     }
 
     pub fn shortcut_letter(self) -> char {
@@ -345,9 +350,9 @@ impl ShapeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Outline => "Outline",
-            Self::Fill => "Filled (colour 1)",
-            Self::Both => "Outline + fill (colour 2)",
+            Self::Outline => i18n::tr("Outline"),
+            Self::Fill => i18n::tr("Filled (colour 1)"),
+            Self::Both => i18n::tr("Outline + fill (colour 2)"),
         }
     }
 

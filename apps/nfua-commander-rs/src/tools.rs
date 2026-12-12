@@ -333,8 +333,32 @@ struct CompiledRegex {
     inner: libc::regex_t,
 }
 
+fn ensure_utf8_ctype_locale() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr());
+    });
+}
+
+fn snap_char_floor(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn snap_char_ceil(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 impl CompiledRegex {
     fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
+        ensure_utf8_ctype_locale();
         let ere = preprocess_ere_pattern(pattern);
         let cpat = CString::new(ere).map_err(|_| "Pattern contains NUL byte".to_string())?;
         let mut inner: libc::regex_t = unsafe { std::mem::zeroed() };
@@ -384,8 +408,10 @@ impl CompiledRegex {
                 out.push_str(slice);
                 break;
             }
-            let so = matches[0].rm_so.max(0) as usize;
-            let eo = matches[0].rm_eo.max(0) as usize;
+            let raw_so = matches[0].rm_so.max(0) as usize;
+            let raw_eo = matches[0].rm_eo.max(0) as usize;
+            let so = snap_char_floor(slice, raw_so);
+            let eo = snap_char_ceil(slice, raw_eo).max(so);
             out.push_str(&slice[..so]);
 
             // Expand $0..$9 and \0..\9 backreferences in replacement string
@@ -397,8 +423,8 @@ impl CompiledRegex {
                     if let Some(d) = nxt.to_digit(10) {
                         let gi = d as usize;
                         if gi < matches.len() && matches[gi].rm_so >= 0 && matches[gi].rm_eo >= matches[gi].rm_so {
-                            let gs = matches[gi].rm_so as usize;
-                            let ge = matches[gi].rm_eo as usize;
+                            let gs = snap_char_floor(slice, matches[gi].rm_so as usize);
+                            let ge = snap_char_ceil(slice, matches[gi].rm_eo as usize).max(gs);
                             if ge <= slice.len() {
                                 out.push_str(&slice[gs..ge]);
                             }
@@ -1042,45 +1068,76 @@ pub fn diff_text_lines(
     }
 }
 
+fn open_regular_nonblocking(path: &Path) -> Result<(fs::File, fs::Metadata), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!(
+            "Cannot compare {}: not a regular file (FIFO, device, or directory)",
+            path.display()
+        ));
+    }
+    Ok((file, md))
+}
+
 /// Compare two files on disk by content (text line-by-line diff or binary first-byte diff).
 pub fn compare_files_by_content(path_a: &Path, path_b: &Path) -> Result<CompareReport, String> {
     const TEXT_LIMIT: u64 = 8 * 1024 * 1024;
-    let ma = fs::metadata(path_a).map_err(|e| format!("Cannot read {}: {e}", path_a.display()))?;
-    let mb = fs::metadata(path_b).map_err(|e| format!("Cannot read {}: {e}", path_b.display()))?;
+    let (mut fa, ma) = open_regular_nonblocking(path_a)?;
+    let (mut fb, mb) = open_regular_nonblocking(path_b)?;
     let sa = ma.len();
     let sb = mb.len();
 
     if sa <= TEXT_LIMIT && sb <= TEXT_LIMIT {
-        let da = fs::read(path_a).map_err(|e| format!("Cannot read {}: {e}", path_a.display()))?;
-        let db = fs::read(path_b).map_err(|e| format!("Cannot read {}: {e}", path_b.display()))?;
-        if da == db {
-            return Ok(CompareReport {
-                path_a: path_a.to_path_buf(),
-                path_b: path_b.to_path_buf(),
-                summary: "The two files are identical.".into(),
-                identical: true,
-                side_by_side: Vec::new(),
-                unified: Vec::new(),
-                diff_blocks_sbs: Vec::new(),
-                diff_blocks_uni: Vec::new(),
-            });
-        }
-        let bin_a = da.iter().take(8192).any(|&b| b == 0);
-        let bin_b = db.iter().take(8192).any(|&b| b == 0);
-        if !bin_a && !bin_b {
-            let ta = String::from_utf8_lossy(&da);
-            let tb = String::from_utf8_lossy(&db);
-            let la: Vec<String> = ta.lines().map(|l| l.replace('\t', "    ")).collect();
-            let lb: Vec<String> = tb.lines().map(|l| l.replace('\t', "    ")).collect();
-            if la.len() + lb.len() <= 60_000 {
-                return Ok(diff_text_lines(path_a, path_b, &la, &lb));
+        let mut da = Vec::with_capacity(sa as usize);
+        let mut db = Vec::with_capacity(sb as usize);
+        (&mut fa)
+            .take(TEXT_LIMIT + 1)
+            .read_to_end(&mut da)
+            .map_err(|e| format!("Cannot read {}: {e}", path_a.display()))?;
+        (&mut fb)
+            .take(TEXT_LIMIT + 1)
+            .read_to_end(&mut db)
+            .map_err(|e| format!("Cannot read {}: {e}", path_b.display()))?;
+        if da.len() as u64 <= TEXT_LIMIT && db.len() as u64 <= TEXT_LIMIT {
+            if da == db {
+                return Ok(CompareReport {
+                    path_a: path_a.to_path_buf(),
+                    path_b: path_b.to_path_buf(),
+                    summary: "The two files are identical.".into(),
+                    identical: true,
+                    side_by_side: Vec::new(),
+                    unified: Vec::new(),
+                    diff_blocks_sbs: Vec::new(),
+                    diff_blocks_uni: Vec::new(),
+                });
             }
+            let bin_a = da.iter().take(8192).any(|&b| b == 0);
+            let bin_b = db.iter().take(8192).any(|&b| b == 0);
+            if !bin_a && !bin_b {
+                let ta = String::from_utf8_lossy(&da);
+                let tb = String::from_utf8_lossy(&db);
+                let la: Vec<String> = ta.lines().map(|l| l.replace('\t', "    ")).collect();
+                let lb: Vec<String> = tb.lines().map(|l| l.replace('\t', "    ")).collect();
+                if la.len() + lb.len() <= 60_000 {
+                    return Ok(diff_text_lines(path_a, path_b, &la, &lb));
+                }
+            }
+            // Reopen/rewind not needed if identical check didn't return, seek back for binary streaming
         }
+        use std::io::Seek;
+        let _ = fa.seek(std::io::SeekFrom::Start(0));
+        let _ = fb.seek(std::io::SeekFrom::Start(0));
     }
 
-    // Streaming binary comparison
-    let mut fa = fs::File::open(path_a).map_err(|e| format!("Cannot read {}: {e}", path_a.display()))?;
-    let mut fb = fs::File::open(path_b).map_err(|e| format!("Cannot read {}: {e}", path_b.display()))?;
+    // Streaming binary comparison (using already-opened regular-file descriptors)
     let mut buf_a = vec![0u8; 256 * 1024];
     let mut buf_b = vec![0u8; 256 * 1024];
     let mut off: u64 = 0;
@@ -1199,7 +1256,7 @@ pub fn discover_open_with_apps() -> Vec<DesktopAppEntry> {
             out.push(DesktopAppEntry { name, exec, comment });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -1218,7 +1275,20 @@ pub fn expand_desktop_exec(exec: &str, file_path: &Path) -> Vec<String> {
             "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
             other => {
                 if other.contains("%f") || other.contains("%u") {
-                    out.push(other.replace("%f", &path_s).replace("%u", &path_s));
+                    let mut expanded = String::with_capacity(other.len() + path_s.len());
+                    let mut idx = 0usize;
+                    let b = other.as_bytes();
+                    while idx < b.len() {
+                        if b[idx] == b'%' && idx + 1 < b.len() && (b[idx + 1] == b'f' || b[idx + 1] == b'u') {
+                            expanded.push_str(&path_s);
+                            idx += 2;
+                            continue;
+                        }
+                        let ch = other[idx..].chars().next().unwrap();
+                        expanded.push(ch);
+                        idx += ch.len_utf8();
+                    }
+                    out.push(expanded);
                     substituted = true;
                 } else {
                     out.push(other.to_string());
@@ -1375,6 +1445,60 @@ mod tests {
         assert!(!rep_bin.identical);
         assert!(rep_bin.summary.contains("First difference at byte 2"));
 
+        // Refuse FIFOs and special devices in compare
+        assert!(compare_files_by_content(Path::new("/dev/zero"), &a).is_err());
+        let fifo = tmp.join("pipe");
+        let cfifo = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+        assert!(compare_files_by_content(&fifo, &a).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_batch_rename_regex_cyrillic_utf8_no_panic() {
+        let tmp = mk_tmp("cyrre");
+        let items = vec![
+            MultiRenameItem {
+                folder: tmp.clone(),
+                old_name: "Привіт_світ.txt".into(),
+                is_dir: false,
+                mtime: 1_700_000_000,
+            },
+            MultiRenameItem {
+                folder: tmp.clone(),
+                old_name: "їжак_ґанок.txt".into(),
+                is_dir: false,
+                mtime: 1_700_000_000,
+            },
+        ];
+        for pat in [".", "..", ".*", "^.", "([[:alpha:]]+)", "$", "\\w+"] {
+            let cfg = MultiRenameConfig {
+                mask_name: "[N]".into(),
+                mask_ext: "[E]".into(),
+                search: pat.into(),
+                replace: "X".into(),
+                use_regex: true,
+                case_sensitive: false,
+                ..Default::default()
+            };
+            let plan = compute_multi_rename(&items, &cfg);
+            assert!(plan.error.is_none(), "pat={pat:?} err={:?}", plan.error);
+            assert_eq!(plan.rows.len(), 2);
+        }
+        // Verify `.` replaces full Cyrillic characters rather than slicing mid-UTF-8
+        let cfg_dot = MultiRenameConfig {
+            mask_name: "[N]".into(),
+            mask_ext: "[E]".into(),
+            search: "^.".into(),
+            replace: "Z".into(),
+            use_regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let plan_dot = compute_multi_rename(&items, &cfg_dot);
+        assert_eq!(plan_dot.rows[0].new_name, "Zривіт_світ.txt");
+        assert_eq!(plan_dot.rows[1].new_name, "Zжак_ґанок.txt");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

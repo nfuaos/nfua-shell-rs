@@ -15,9 +15,10 @@ use crate::kb_view::{self, KeyboardCanvas};
 use crate::look::{self, Palette};
 use crate::model::{is_shown, kind_text, Binding, APP, KINDS, NAME, VERSION};
 use crate::readers::CollectResult;
-use crate::{apply, gate, journal, plan, readers, store};
+use crate::{apply, gate, journal, layouts, plan, readers, store, xkb};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
@@ -26,6 +27,8 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::xkb::{self as common_xkb, CoreKeymap};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
@@ -38,8 +41,8 @@ use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, KeyPressEven
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
-/// How often the window re-reads the shell theme while it follows it.
-const THEME_POLL: Duration = Duration::from_millis(500);
+/// Fallback re-read of the shell theme when no inotify watch could be set up.
+const THEME_POLL_FALLBACK: Duration = Duration::from_secs(5);
 const DEFAULT_W_LOGICAL: f32 = 1500.0;
 const DEFAULT_H_LOGICAL: f32 = 820.0;
 const MIN_W_LOGICAL: f32 = 960.0;
@@ -103,11 +106,7 @@ struct AppState {
 impl AppState {
     fn new(result: CollectResult, opts: &LaunchOpts) -> Self {
         let theme_choice = look::setting();
-        let mode = opts
-            .theme_override
-            .as_deref()
-            .unwrap_or_else(|| look::wanted(Some(&theme_choice)));
-        let pal = look::palette_for(mode);
+        let pal = look::effective_palette(Some(&theme_choice), opts.theme_override.as_deref());
         let mut canvas = KeyboardCanvas::new();
         canvas.sync_keys(&result);
         if let Some(ref l) = opts.layer {
@@ -116,9 +115,8 @@ impl AppState {
             }
         }
         if let Some(g) = opts.group {
-            if g < result.spec.layouts().len() {
-                canvas.group = g;
-            }
+            let max_g = result.spec.layouts().len().saturating_sub(1);
+            canvas.group = g.min(max_g);
         }
         if let Some(ref k) = opts.key {
             canvas.selected_key = Some(k.to_uppercase());
@@ -153,9 +151,8 @@ impl AppState {
         self.canvas.sync_keys(&self.result);
         self.canvas.selected_key = sel;
         self.canvas.layer = layer;
-        if group < self.result.spec.layouts().len() {
-            self.canvas.group = group;
-        }
+        let max_g = self.result.spec.layouts().len().saturating_sub(1);
+        self.canvas.group = group.min(max_g);
         self.update_search_highlights();
         self.clamp_row();
     }
@@ -273,8 +270,7 @@ impl AppState {
         let _ = look::save_setting(value);
         self.theme_choice = value.to_string();
         self.theme_forced = None;
-        let mode = look::wanted(Some(value));
-        self.pal = look::palette_for(mode);
+        self.pal = look::effective_palette(Some(value), None);
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -282,19 +278,47 @@ impl AppState {
     }
 }
 
+fn theme_btn_label() -> String {
+    if i18n::active_locale() == "en" {
+        "Theme ▾".to_string()
+    } else {
+        format!("{} ▾", i18n::t(MsgKey::Themes))
+    }
+}
+
+fn search_placeholder() -> String {
+    if i18n::active_locale() == "en" {
+        "Find: a key (alt+s) or what it does (terminal)".to_string()
+    } else {
+        format!("{}: alt+s / terminal", i18n::t(MsgKey::Search))
+    }
+}
+
+/// Standard localized chrome strings resolved through `nfua_common_rs::i18n::t`.
+#[cfg(test)]
+pub fn chrome_common_labels() -> [&'static str; 9] {
+    [
+        i18n::t(MsgKey::Search),
+        i18n::t(MsgKey::Apply),
+        i18n::t(MsgKey::Cancel),
+        i18n::t(MsgKey::Close),
+        i18n::t(MsgKey::Save),
+        i18n::t(MsgKey::Settings),
+        i18n::t(MsgKey::Reset),
+        i18n::t(MsgKey::Delete),
+        i18n::t(MsgKey::Ok),
+    ]
+}
+
 fn draw_spaced_text(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    x: i32,
-    baseline_y: i32,
-    max_x: i32,
+    pos: (i32, i32, i32),
     s: &str,
-    lpx: f32,
-    scale: f32,
-    role: FontRole,
-    spacing_px: i32,
-    rgb: (u8, u8, u8),
+    style: (f32, f32, FontRole, i32, (u8, u8, u8)),
 ) {
+    let (x, baseline_y, max_x) = pos;
+    let (lpx, scale, role, spacing_px, rgb) = style;
     let mut cx = x;
     let mut buf = [0u8; 4];
     for ch in s.chars() {
@@ -314,10 +338,9 @@ fn draw_btn(
     label: &str,
     scale: f32,
     pal: Palette,
-    primary: bool,
-    hovered: bool,
-    enabled: bool,
+    state: (bool, bool, bool),
 ) {
+    let (primary, hovered, enabled) = state;
     let rad = 4.0 * scale;
     let (bg, border, fg, bw) = if !enabled {
         (pal.key_top, pal.key_edge, pal.text_dim, scale)
@@ -369,12 +392,16 @@ fn compute_layout(st: &mut AppState, text: &mut TextEngine, w: u32, h: u32, scal
 
     let layouts = st.result.spec.layouts();
     let mut grp_rects = vec![RectF::default(); layouts.len()];
-    for (i, name) in layouts.iter().enumerate().rev() {
-        let lbl = if name.is_empty() { "?" } else { name }.to_uppercase();
-        let tw = text.measure_width(&lbl, 13.0, scale, FontRole::UiRegular) as f32;
-        let gw = (tw + 22.0 * scale).max(52.0 * scale);
+    let pill_gap = 4.0 * scale;
+    for (i, code) in layouts.iter().enumerate().rev() {
+        let lbl = layouts::layout_badge(code);
+        let tw = text.measure_width(&lbl, 13.0, scale, FontRole::UiBold) as f32;
+        let gw = (tw + 20.0 * scale).max(40.0 * scale);
         rx -= gw;
         grp_rects[i] = RectF::new(rx, btn_y, gw, btn_h);
+        if i > 0 {
+            rx -= pill_gap;
+        }
     }
     rx -= sp;
 
@@ -388,15 +415,20 @@ fn compute_layout(st: &mut AppState, text: &mut TextEngine, w: u32, h: u32, scal
         r
     };
 
-    let theme_btn = make_top_btn(&mut rx, "Theme ▾", false, 13.0, text);
+    let theme_lbl = theme_btn_label();
+    let theme_btn = make_top_btn(&mut rx, &theme_lbl, false, 13.0, text);
     let undo_btn = make_top_btn(&mut rx, "Undo", false, 13.0, text);
     let overlay_btn = make_top_btn(&mut rx, "Overlay…", false, 13.0, text);
     let restore_all_btn = make_top_btn(&mut rx, "Restore all…", false, 13.0, text);
     let new_btn = make_top_btn(&mut rx, "+ New shortcut", true, 15.0, text);
 
-    let search_w = 212.0 * scale;
-    rx -= search_w;
-    let search = RectF::new(rx.max(mx + 220.0 * scale), btn_y, search_w, btn_h);
+    let title_w = text.measure_width(&NAME.to_uppercase(), 20.0, scale, FontRole::UiBold) as f32
+        + (NAME.chars().count() as f32) * 3.0 * scale;
+    let min_search_x = mx + title_w.min(185.0 * scale) + 12.0 * scale;
+    let max_search_w = 212.0 * scale;
+    let avail_search_w = (rx - min_search_x).max(88.0 * scale);
+    let search_w = max_search_w.min(avail_search_w);
+    let search = RectF::new((rx - search_w).max(mx + 130.0 * scale), btn_y, search_w, btn_h);
     let clear_sz = 20.0 * scale;
     let search_clear = RectF::new(
         search.right() - clear_sz - 4.0 * scale,
@@ -511,15 +543,9 @@ fn paint_window(
     draw_spaced_text(
         surf,
         text,
-        mx,
-        my + t_asc,
-        st.rects.search.x as i32 - (10.0 * scale) as i32,
+        (mx, my + t_asc, st.rects.search.x as i32 - (10.0 * scale) as i32),
         &NAME.to_uppercase(),
-        20.0,
-        scale,
-        FontRole::UiBold,
-        (3.0 * scale).round() as i32,
-        pal.select,
+        (20.0, scale, FontRole::UiBold, (3.0 * scale).round() as i32, pal.select),
     );
     let summary = format!(
         "{} bindings · {} active · {} conflicts",
@@ -564,8 +590,9 @@ fn paint_window(
             st.rects.search_clear.x as i32 - 2
         };
         if st.search.is_empty() {
+            let ph = search_placeholder();
             let el = text.elide_right(
-                "Find: a key (alt+s) or what it does (terminal)",
+                &ph,
                 (right_lim - (sr.x as i32 + pad)).max(20),
                 12.5,
                 scale,
@@ -593,31 +620,56 @@ fn paint_window(
     }
 
     let hp = st.hover_pos;
-    draw_btn(surf, text, st.rects.new_btn, "+ New shortcut", scale, pal, true, st.rects.new_btn.contains(hp.0, hp.1), true);
-    draw_btn(surf, text, st.rects.restore_all_btn, "Restore all…", scale, pal, false, st.rects.restore_all_btn.contains(hp.0, hp.1), true);
-    draw_btn(surf, text, st.rects.overlay_btn, "Overlay…", scale, pal, false, st.rects.overlay_btn.contains(hp.0, hp.1), true);
+    draw_btn(surf, text, st.rects.new_btn, i18n::tr("+ New shortcut"), scale, pal, (true, st.rects.new_btn.contains(hp.0, hp.1), true));
+    draw_btn(surf, text, st.rects.restore_all_btn, i18n::tr("Restore all…"), scale, pal, (false, st.rects.restore_all_btn.contains(hp.0, hp.1), true));
+    draw_btn(surf, text, st.rects.overlay_btn, i18n::tr("Overlay…"), scale, pal, (false, st.rects.overlay_btn.contains(hp.0, hp.1), true));
     let undo_en = st.can_undo();
-    draw_btn(surf, text, st.rects.undo_btn, "Undo", scale, pal, false, st.rects.undo_btn.contains(hp.0, hp.1), undo_en);
-    draw_btn(surf, text, st.rects.theme_btn, "Theme ▾", scale, pal, false, st.rects.theme_btn.contains(hp.0, hp.1), true);
+    draw_btn(surf, text, st.rects.undo_btn, i18n::tr("Undo"), scale, pal, (false, st.rects.undo_btn.contains(hp.0, hp.1), undo_en));
+    let theme_lbl = theme_btn_label();
+    draw_btn(surf, text, st.rects.theme_btn, &theme_lbl, scale, pal, (false, st.rects.theme_btn.contains(hp.0, hp.1), true));
 
-    let layouts = st.result.spec.layouts();
-    for (i, name) in layouts.iter().enumerate() {
+    let layout_pairs = st.result.spec.layout_pairs();
+    let mut hovered_pill: Option<usize> = None;
+    for (i, (code, _)) in layout_pairs.iter().enumerate() {
         let Some(&gr) = st.rects.group_btns.get(i) else {
             continue;
         };
         let checked = i == st.canvas.group;
-        let lbl = if name.is_empty() { "?" } else { name }.to_uppercase();
-        surf.fill_rect(gr.x as i32, gr.y as i32, gr.w as i32, gr.h as i32, pal.key_bottom);
-        surf.stroke_rect(
-            gr.x as i32,
-            gr.y as i32,
-            gr.w as i32,
-            gr.h as i32,
-            scale.round().max(1.0) as i32,
-            if checked { pal.select } else { pal.key_edge },
-        );
-        let tw = text.measure_width(&lbl, 13.0, scale, FontRole::UiRegular);
-        let (asc, desc, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+        let hov = gr.contains(hp.0, hp.1);
+        if hov {
+            hovered_pill = Some(i);
+        }
+        let lbl = layouts::layout_badge(code);
+        let rad = 4.0 * scale;
+        if checked {
+            draw::fill_rrect(surf, gr, rad, pal.bg, 255);
+            draw::fill_rrect(surf, gr, rad, pal.mod_on_bg, pal.mod_on_alpha);
+            draw::stroke_rrect(surf, gr, rad, (1.8 * scale).max(scale), pal.select, 255);
+        } else {
+            draw::fill_rrect(surf, gr, rad, pal.key_bottom, 255);
+            draw::stroke_rrect(
+                surf,
+                gr,
+                rad,
+                scale,
+                if hov { pal.hover } else { pal.key_edge },
+                255,
+            );
+        }
+        let role = if checked {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        };
+        let tw = text.measure_width(&lbl, 13.0, scale, role);
+        let (asc, desc, _) = text.line_metrics(13.0, scale, role);
+        let fg = if checked {
+            pal.on_checked
+        } else if hov {
+            pal.text
+        } else {
+            pal.text_dim
+        };
         surf.draw_text(
             text,
             gr.x as i32 + (gr.w as i32 - tw) / 2,
@@ -626,8 +678,8 @@ fn paint_window(
             &lbl,
             13.0,
             scale,
-            FontRole::UiRegular,
-            if checked { pal.on_checked } else { pal.text_dim },
+            role,
+            fg,
         );
     }
 
@@ -716,20 +768,21 @@ fn paint_window(
             .filter(|b| is_shown(&b.state) && b.mods == st.canvas.layer)
             .collect();
         let layer_lbl = if st.canvas.layer.is_empty() {
-            "no modifier".to_string()
+            i18n::tr("no modifier").to_string()
         } else {
             combo::layer_name(&st.canvas.layer)
         };
         let mut cx = lr.x as i32;
         let max_x = lr.right() as i32;
-        cx += surf.draw_text(text, cx, ty, max_x, "Layer ", 12.5, scale, FontRole::UiRegular, pal.text);
+        let layer_prefix = format!("{} ", i18n::tr("Layer"));
+        cx += surf.draw_text(text, cx, ty, max_x, &layer_prefix, 12.5, scale, FontRole::UiRegular, pal.text);
         cx += surf.draw_text(text, cx, ty, max_x, &layer_lbl, 12.5, scale, FontRole::UiBold, pal.text);
         cx += surf.draw_text(
             text,
             cx,
             ty,
             max_x,
-            &format!(": {} bindings", layer_bs.len()),
+            &format!(": {} {}", layer_bs.len(), i18n::tr("bindings")),
             12.5,
             scale,
             FontRole::UiRegular,
@@ -746,7 +799,7 @@ fn paint_window(
                 cx,
                 ty,
                 max_x,
-                &format!("{} ", kind_text(kind)),
+                &format!("{} ", i18n::tr(kind_text(kind))),
                 12.5,
                 scale,
                 FontRole::UiRegular,
@@ -976,12 +1029,12 @@ fn paint_window(
         let edit_en = st.can_edit_current();
         let bind_en = st.can_bind_selected_key();
         let rest_en = st.can_restore_current();
-        draw_btn(surf, text, st.rects.edit_btn, "Edit shortcut…", scale, pal, edit_en, st.rects.edit_btn.contains(hp.0, hp.1), edit_en);
-        draw_btn(surf, text, st.rects.bind_btn, "Bind this key…", scale, pal, !edit_en && bind_en, st.rects.bind_btn.contains(hp.0, hp.1), bind_en);
-        draw_btn(surf, text, st.rects.restore_btn, "Restore default…", scale, pal, false, st.rects.restore_btn.contains(hp.0, hp.1), rest_en);
+        draw_btn(surf, text, st.rects.edit_btn, i18n::tr("Edit shortcut…"), scale, pal, (edit_en, st.rects.edit_btn.contains(hp.0, hp.1), edit_en));
+        draw_btn(surf, text, st.rects.bind_btn, i18n::tr("Bind this key…"), scale, pal, (!edit_en && bind_en, st.rects.bind_btn.contains(hp.0, hp.1), bind_en));
+        draw_btn(surf, text, st.rects.restore_btn, i18n::tr("Restore default…"), scale, pal, (false, st.rects.restore_btn.contains(hp.0, hp.1), rest_en));
     }
 
-    // 7. Hover tooltip over keyboard key
+    // 7. Hover tooltip over keyboard key or layout pill
     if let Some(ref hk) = st.canvas.hover_key {
         let lines = st.canvas.tooltip_lines(&st.result, hk);
         if !lines.is_empty() && st.rects.kb_area.contains(hp.0, hp.1) {
@@ -1030,6 +1083,36 @@ fn paint_window(
                 );
             }
         }
+    } else if let Some(pi) = hovered_pill {
+        if let (Some((code, variant)), Some(&gr)) = (layout_pairs.get(pi), st.rects.group_btns.get(pi)) {
+            let lpx = 12.0;
+            let pad = (8.0 * scale).round() as i32;
+            let msg = format!(
+                "{} — keyboard layout preview",
+                layouts::layout_display_name(code, variant)
+            );
+            let tw = text.measure_width(&msg, lpx, scale, FontRole::UiRegular);
+            let (asc, desc, _) = text.line_metrics(lpx, scale, FontRole::UiRegular);
+            let box_w = (tw + pad * 2).min(w as i32 - 16);
+            let box_h = (22.0 * scale).round() as i32 + pad;
+            let tx = (gr.right() as i32 - box_w).max(8).min(w as i32 - box_w - 8);
+            let ty = gr.bottom() as i32 + (6.0 * scale).round() as i32;
+            let tip_r = RectF::new(tx as f32, ty as f32, box_w as f32, box_h as f32);
+            draw::fill_rrect(surf, tip_r, 4.0 * scale, pal.tooltip_bg, 248);
+            draw::stroke_rrect(surf, tip_r, 4.0 * scale, scale, pal.select, 255);
+            let el = text.elide_right(&msg, box_w - pad * 2, lpx, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                tx + pad,
+                ty + (box_h + asc - desc.abs()) / 2,
+                tx + box_w - pad,
+                &el,
+                lpx,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+        }
     }
 }
 
@@ -1068,8 +1151,8 @@ fn execute_change(
                 title: "Change keys",
                 heading: "Confirm sensitive key change",
                 body: warn_body,
-                confirm_label: "Apply",
-                cancel_label: "Cancel",
+                confirm_label: i18n::t(MsgKey::Apply),
+                cancel_label: i18n::t(MsgKey::Cancel),
                 danger: true,
             },
             present_host,
@@ -1423,7 +1506,21 @@ fn open_shortcuts_help(
     );
 }
 
-fn key_ascii(ev: &KeyPressEvent, pkeys: &PhysicalKeys) -> Option<char> {
+fn key_input_char(
+    ev: &KeyPressEvent,
+    core_km: &CoreKeymap,
+    l3_mask: u16,
+    pkeys: &PhysicalKeys,
+) -> Option<char> {
+    if ev.state.intersects(KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4) {
+        return None;
+    }
+    if !core_km.is_empty() {
+        let sym = core_km.lookup_with_level3(ev.detail, ev.state.bits(), l3_mask);
+        if let Some(ch) = common_xkb::keysym_to_char(sym).filter(|c| !c.is_control()) {
+            return Some(ch);
+        }
+    }
     let shift = ev.state.contains(KeyButMask::SHIFT);
     let sym = pkeys.shifted_keysym(ev.detail, shift);
     if (0x20..=0x7E).contains(&sym) {
@@ -1435,6 +1532,7 @@ fn key_ascii(ev: &KeyPressEvent, pkeys: &PhysicalKeys) -> Option<char> {
 
 pub fn run_window(opts: LaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
 
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         eprintln!("{APP}: cannot connect to X display");
@@ -1445,6 +1543,12 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
 
     let result = readers::collect();
     let mut st = AppState::new(result, &opts);
+    if opts.group.is_none() {
+        if let Some(lg) = xkb::query_live_group(&conn) {
+            let max_g = st.result.spec.layouts().len().saturating_sub(1);
+            st.canvas.group = lg.min(max_g);
+        }
+    }
 
     let geom_store = WindowGeomStore::for_app("keybinder").ok();
     let def_w = (DEFAULT_W_LOGICAL * scale).round() as u32;
@@ -1490,7 +1594,10 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
     };
     let mut icons = IconLoader::new();
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
-    let pkeys = PhysicalKeys::from_connection(&conn);
+    let mut pkeys = PhysicalKeys::from_connection(&conn);
+    let xkb_event = common_xkb::enable_xkb_text_input(&conn);
+    let mut core_km = CoreKeymap::from_connection(&conn);
+    let mut l3_mask = common_xkb::level3_mask(&conn, &core_km);
 
     // Pre-map paint -> zero flash!
     paint_window(&mut surf, &mut text, &mut st, ww, wh, scale);
@@ -1518,6 +1625,11 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
 
     let mut dirty = false;
     let mut last_theme_poll = Instant::now();
+    // Following the shell theme is event driven: the theme file is watched, so an idle window
+    // makes no wakeups. Only when inotify is unavailable does it fall back to a slow re-read.
+    let follows_shell = |st: &AppState| st.theme_forced.is_none() && st.theme_choice == "follow";
+    let mut theme_watch =
+        FileWatcher::new(&[nfua_common_rs::theme::theme_file(), look::settings_file()]).ok();
 
     'main: loop {
         loop {
@@ -1554,6 +1666,7 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                     }
                 }
                 Event::MotionNotify(m) if m.event == win.window => {
+                    let prev_hp = st.hover_pos;
                     let px = m.event_x as f32;
                     let py = m.event_y as f32;
                     st.hover_pos = (px, py);
@@ -1569,7 +1682,9 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                     } else {
                         None
                     };
-                    if new_hk != st.canvas.hover_key || new_hk.is_some() {
+                    let pill_hit = st.rects.group_btns.iter().any(|r| r.contains(px, py));
+                    let prev_pill_hit = st.rects.group_btns.iter().any(|r| r.contains(prev_hp.0, prev_hp.1));
+                    if new_hk != st.canvas.hover_key || new_hk.is_some() || pill_hit != prev_pill_hit {
                         st.canvas.hover_key = new_hk;
                         dirty = true;
                     }
@@ -1635,13 +1750,13 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                             }
                         }
                         let items = vec![
-                            MenuItem::action("edit", "Edit shortcut…").with_enabled(st.can_edit_current()),
-                            MenuItem::action("bind", "Bind this key…").with_enabled(st.can_bind_selected_key()),
-                            MenuItem::action("restore", "Restore default…").with_enabled(st.can_restore_current()),
+                            MenuItem::action("edit", i18n::tr("Edit shortcut…")).with_enabled(st.can_edit_current()),
+                            MenuItem::action("bind", i18n::tr("Bind this key…")).with_enabled(st.can_bind_selected_key()),
+                            MenuItem::action("restore", i18n::tr("Restore default…")).with_enabled(st.can_restore_current()),
                             MenuItem::Separator,
-                            MenuItem::action("reload", "Reload bindings").with_shortcut("F5"),
-                            MenuItem::action("shortcuts", "Keyboard shortcuts…").with_shortcut("F1"),
-                            MenuItem::action("about", "About Key Binder…"),
+                            MenuItem::action("reload", i18n::tr("Reload bindings")).with_shortcut("F5"),
+                            MenuItem::action("shortcuts", i18n::tr("Keyboard shortcuts…")).with_shortcut("F1"),
+                            MenuItem::action("about", i18n::tr("About Key Binder…")),
                         ];
                         let light = st.pal.is_light;
                         let picked = {
@@ -1896,7 +2011,7 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                             st.selected_row = 0;
                             st.table_scroll = 0;
                             dirty = true;
-                        } else if let Some(ch) = key_ascii(&kp, &pkeys) {
+                        } else if let Some(ch) = key_input_char(&kp, &core_km, l3_mask, &pkeys) {
                             st.search.push(ch);
                             st.update_search_highlights();
                             st.selected_row = 0;
@@ -1937,19 +2052,28 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                         dirty = true;
                     }
                 }
+                Event::MappingNotify(_) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    core_km = CoreKeymap::from_connection(&conn);
+                    l3_mask = common_xkb::level3_mask(&conn, &core_km);
+                }
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
+                    pkeys = PhysicalKeys::from_connection(&conn);
+                    core_km = CoreKeymap::from_connection(&conn);
+                    l3_mask = common_xkb::level3_mask(&conn, &core_km);
+                }
                 _ => {}
             }
         }
 
-        // Poll live theme changes every 500 ms when following shell theme
-        if st.theme_forced.is_none()
-            && st.theme_choice == "follow"
-            && last_theme_poll.elapsed() >= THEME_POLL
-        {
+        // The shell theme (or the saved choice) changed: follow it.
+        let theme_event = theme_watch.as_mut().is_some_and(|w| !w.drain_changes().is_empty());
+        let theme_due = theme_watch.is_none() && last_theme_poll.elapsed() >= THEME_POLL_FALLBACK;
+        if follows_shell(&st) && (theme_event || theme_due) {
             last_theme_poll = Instant::now();
-            let want = look::wanted(Some("follow"));
-            if want != st.pal.mode_name() {
-                st.pal = look::palette_for(want);
+            let want_pal = look::effective_palette(Some("follow"), None);
+            if want_pal != st.pal {
+                st.pal = want_pal;
                 dirty = true;
             }
         }
@@ -1972,19 +2096,21 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
             }
             timeout_ms = (exp - now).as_millis().min(i32::MAX as u128) as i32 + 1;
         }
-        if st.theme_forced.is_none() && st.theme_choice == "follow" {
-            let left = THEME_POLL.saturating_sub(last_theme_poll.elapsed()).as_millis() as i32 + 1;
+        if follows_shell(&st) && theme_watch.is_none() {
+            let left = THEME_POLL_FALLBACK.saturating_sub(last_theme_poll.elapsed()).as_millis() as i32 + 1;
             timeout_ms = if timeout_ms < 0 { left } else { timeout_ms.min(left) };
         }
         let _ = conn.flush();
-        let fd = conn.stream().as_raw_fd();
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: theme_watch.as_ref().map_or(-1, FileWatcher::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
         unsafe {
-            libc::poll(&mut pfd, 1, timeout_ms);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
     }
 

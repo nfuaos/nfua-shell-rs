@@ -173,7 +173,7 @@ mod tests {
         let target = dir.join("theme.json");
         let ignored = dir.join("other.txt");
 
-        let mut watcher = FileWatcher::new(&[target.clone()]).unwrap();
+        let mut watcher = FileWatcher::new(std::slice::from_ref(&target)).unwrap();
 
         // Unrelated file should not trigger target.
         fs::write(&ignored, "hi").unwrap();
@@ -239,7 +239,7 @@ mod tests {
             fs::create_dir(&fresh).unwrap();
             fs::rename(&a, base.0.join(format!("old{round}"))).unwrap();
             fs::rename(&fresh, &a).unwrap();
-            assert_eq!(settle(&mut w), [ta.clone()], "round {round}");
+            assert_eq!(settle(&mut w), std::slice::from_ref(&ta), "round {round}");
 
             // The new folder is watched, the one moved away is not.
             fs::write(base.0.join(format!("old{round}/x.json")), "{}").unwrap();

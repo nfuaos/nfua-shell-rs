@@ -10,18 +10,26 @@
 //!     (crisp 8-bit greyscale AA + slight hinting, 1:1 with GTK/Qt).
 //! - Always shapes and lays out in physical device pixels (`phys_px = (logical_px * scale).round()`),
 //!   returning integer physical advances and hinted line widths so 200% HiDPI kerning stays exact.
-//! - Fixed-cap LRU glyph cache (512 entries) flushed cleanly on DPI or font-mode changes.
+//! - Fixed-cap Clock/LRU glyph cache (2048 entries) keyed by `(face_idx, glyph_id, phys_px, mode)`
+//!   with zero-copy `Arc<[u8]>` glyph alpha storage so switching `TextMode` preserves cached bitmaps.
 
 use crate::config;
 use crate::paths;
 use crate::theme::{self, FontSmoothing};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // Verified FreeType x86_64 Linux ABI offsets & constants
+const FT_FACE_FLAGS_OFFSET: usize = 16;
+const FT_FACE_NUM_FIXED_SIZES_OFFSET: usize = 56;
+const FT_FACE_AVAILABLE_SIZES_OFFSET: usize = 64;
 const FT_FACE_GLYPH_OFFSET: usize = 152;
 const FT_FACE_SIZE_OFFSET: usize = 160;
+const FT_BITMAP_SIZE_STRUCT_SIZE: usize = 32;
+const FT_BITMAP_SIZE_HEIGHT_OFFSET: usize = 0;
+const FT_BITMAP_SIZE_Y_PPEM_OFFSET: usize = 24;
 const FT_SIZE_METRICS_OFFSET: usize = 24;
 const FT_METRICS_ASCENDER_OFFSET: usize = 24;
 const FT_METRICS_DESCENDER_OFFSET: usize = 32;
@@ -31,17 +39,44 @@ const FT_SLOT_BITMAP_OFFSET: usize = 152;
 const FT_SLOT_BITMAP_LEFT_OFFSET: usize = 192;
 const FT_SLOT_BITMAP_TOP_OFFSET: usize = 196;
 
+const FT_FACE_FLAG_COLOR: libc::c_long = 1 << 14;
 const FT_LOAD_DEFAULT: i32 = 0;
 const FT_LOAD_MONOCHROME: i32 = 1 << 12; // 4096
 const FT_LOAD_TARGET_LIGHT: i32 = 1 << 16; // 65536
 const FT_LOAD_TARGET_MONO: i32 = 2 << 16; // 131072
+const FT_LOAD_COLOR: i32 = 1 << 20; // 1048576
 const FT_RENDER_MODE_NORMAL: u32 = 0;
 const FT_RENDER_MODE_MONO: u32 = 2;
 const FT_PIXEL_MODE_MONO: u8 = 1;
 const FT_PIXEL_MODE_GRAY: u8 = 2;
+const FT_PIXEL_MODE_BGRA: u8 = 7;
 
 const FC_MATCH_PATTERN: libc::c_int = 0;
-const GLYPH_CACHE_CAP: usize = 512;
+const GLYPH_CACHE_CAP: usize = 2048;
+const MAX_LOADED_FACES: usize = 64;
+
+const HB_DIRECTION_LTR: u32 = 4;
+const HB_DIRECTION_RTL: u32 = 5;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct HbGlyphInfo {
+    codepoint: u32,
+    mask: u32,
+    cluster: u32,
+    var1: u32,
+    var2: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct HbGlyphPosition {
+    x_advance: i32,
+    y_advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+    var: u32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -89,8 +124,29 @@ pub struct RasterGlyph {
     pub left: i32,
     pub top: i32,
     pub advance_phys: i32,
-    /// Alpha mask (`width * height` bytes). In `HardPixel` mode every byte is strictly `0` or `255`.
-    pub alpha: Vec<u8>,
+    /// Alpha mask (`width * height` bytes). In `HardPixel` mode every byte is strictly `0` or `255`
+    /// for monochrome/greyscale faces; color emoji faces also populate `bgra`.
+    pub alpha: Arc<[u8]>,
+    /// Premultiplied BGRA color bitmap (`width * height * 4` bytes) for `FT_PIXEL_MODE_BGRA` glyphs.
+    pub bgra: Option<Arc<[u8]>>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheSlot {
+    key: CacheKey,
+    glyph: RasterGlyph,
+    used: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ShapedChar {
+    ch: char,
+    face_idx: usize,
+    glyph_id: u32,
+    x_phys: i32,
+    y_offset_phys: i32,
+    advance_phys: i32,
+    raster: RasterGlyph,
 }
 
 #[derive(Debug, Clone)]
@@ -157,25 +213,39 @@ impl FcLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
             Some(Self {
                 handle: h,
-                init_load: sym!(c"FcInitLoadConfigAndFonts"),
-                name_parse: sym!(c"FcNameParse"),
-                config_sub: sym!(c"FcConfigSubstitute"),
-                default_sub: sym!(c"FcDefaultSubstitute"),
-                font_match: sym!(c"FcFontMatch"),
-                pattern_get_str: sym!(c"FcPatternGetString"),
-                pattern_destroy: sym!(c"FcPatternDestroy"),
-                config_destroy: sym!(c"FcConfigDestroy"),
+                init_load: sym!(c"FcInitLoadConfigAndFonts", unsafe extern "C" fn() -> *mut libc::c_void),
+                name_parse: sym!(c"FcNameParse", unsafe extern "C" fn(*const u8) -> *mut libc::c_void),
+                config_sub: sym!(
+                    c"FcConfigSubstitute",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_int) -> libc::c_int
+                ),
+                default_sub: sym!(c"FcDefaultSubstitute", unsafe extern "C" fn(*mut libc::c_void)),
+                font_match: sym!(
+                    c"FcFontMatch",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut libc::c_int) -> *mut libc::c_void
+                ),
+                pattern_get_str: sym!(
+                    c"FcPatternGetString",
+                    unsafe extern "C" fn(
+                        *const libc::c_void,
+                        *const libc::c_char,
+                        libc::c_int,
+                        *mut *const libc::c_char,
+                    ) -> libc::c_int
+                ),
+                pattern_destroy: sym!(c"FcPatternDestroy", unsafe extern "C" fn(*mut libc::c_void)),
+                config_destroy: sym!(c"FcConfigDestroy", unsafe extern "C" fn(*mut libc::c_void)),
             })
         }
     }
@@ -265,6 +335,391 @@ impl FcLib {
 impl Drop for FcLib {
     fn drop(&mut self) {
         unsafe {
+            libc::dlclose(self.handle);
+        }
+    }
+}
+
+/// Long-lived lazy Fontconfig session opened only when a glyph misses all preloaded faces.
+struct FcSession {
+    fc: FcLib,
+    cfg: *mut libc::c_void,
+}
+
+impl FcSession {
+    fn open() -> Option<Self> {
+        let fc = FcLib::open()?;
+        let cfg = fc.open_config()?;
+        Some(Self { fc, cfg })
+    }
+
+    fn resolve_for_char(&self, ch: char, bold: bool) -> Option<PathBuf> {
+        let weight = if bold { "bold" } else { "regular" };
+        for &fam in preferred_script_families(ch) {
+            if let Some(p) = self.fc.match_exact_family(self.cfg, fam, weight) {
+                return Some(p);
+            }
+            if bold {
+                if let Some(p) = self.fc.match_exact_family(self.cfg, fam, "regular") {
+                    return Some(p);
+                }
+            }
+        }
+        let cp = ch as u32;
+        if let Some(p) = self
+            .fc
+            .match_file_with(self.cfg, &format!("sans-serif:charset={cp:x}:weight={weight}"))
+        {
+            return Some(p);
+        }
+        if bold {
+            self.fc
+                .match_file_with(self.cfg, &format!("sans-serif:charset={cp:x}:weight=regular"))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for FcSession {
+    fn drop(&mut self) {
+        self.fc.close_config(self.cfg);
+    }
+}
+
+/// Preferred crisp Noto Sans families for major Unicode scripts so fontconfig selects
+/// modern OpenType-capable sans-serif faces instead of legacy FreeSerif/FreeSans fallbacks.
+fn preferred_script_families(ch: char) -> &'static [&'static str] {
+    match ch as u32 {
+        0x0530..=0x058F => &["Noto Sans Armenian"],
+        0x0590..=0x05FF => &["Noto Sans Hebrew"],
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            &["Noto Sans Arabic", "Noto Sans Arabic UI"]
+        }
+        0x0700..=0x074F => &["Noto Sans Syriac"],
+        0x0780..=0x07BF => &["Noto Sans Thaana"],
+        0x0900..=0x097F => &["Noto Sans Devanagari"],
+        0x0980..=0x09FF => &["Noto Sans Bengali"],
+        0x0A00..=0x0A7F => &["Noto Sans Gurmukhi"],
+        0x0A80..=0x0AFF => &["Noto Sans Gujarati"],
+        0x0B00..=0x0B7F => &["Noto Sans Oriya"],
+        0x0B80..=0x0BFF => &["Noto Sans Tamil"],
+        0x0C00..=0x0C7F => &["Noto Sans Telugu"],
+        0x0C80..=0x0CFF => &["Noto Sans Kannada"],
+        0x0D00..=0x0D7F => &["Noto Sans Malayalam"],
+        0x0D80..=0x0DFF => &["Noto Sans Sinhala"],
+        0x0E00..=0x0E7F => &["Noto Sans Thai"],
+        0x0E80..=0x0EFF => &["Noto Sans Lao"],
+        0x0F00..=0x0FFF => &["Noto Serif Tibetan", "Noto Sans Tibetan"],
+        0x1000..=0x109F => &["Noto Sans Myanmar"],
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF => &["Noto Sans Georgian"],
+        0x1200..=0x137F => &["Noto Sans Ethiopic"],
+        0x13A0..=0x13FF => &["Noto Sans Cherokee"],
+        0x1400..=0x167F => &["Noto Sans Canadian Aboriginal"],
+        0x1780..=0x17FF => &["Noto Sans Khmer"],
+        0x1800..=0x18AF => &["Noto Sans Mongolian"],
+        0x2D30..=0x2D7F => &["Noto Sans Tifinagh"],
+        0xA980..=0xA9DF => &["Noto Sans Javanese"],
+        _ => &[],
+    }
+}
+
+/// `true` for strong right-to-left alphabetic characters (Arabic, Persian, Urdu, Hebrew, Syriac, Thaana, N'Ko).
+/// Digits (`0-9`, Arabic-Indic digits) are intentionally excluded so numbers remain LTR.
+fn is_rtl_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+        return false;
+    }
+    matches!(
+        cp,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x07FF
+            | 0x08A0..=0x08FF
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+/// `true` for Unicode combining marks / zero-width joiners that must stick to the preceding run & face.
+fn is_combining_or_joiner(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC..=0x09CD
+            | 0x09D7
+            | 0x0A01..=0x0A03
+            | 0x0A3C..=0x0A4D
+            | 0x0A70..=0x0A71
+            | 0x0A81..=0x0A83
+            | 0x0ABC..=0x0ACD
+            | 0x0B01..=0x0B03
+            | 0x0B3C..=0x0B4D
+            | 0x0B55..=0x0B57
+            | 0x0B82
+            | 0x0BBE..=0x0BCD
+            | 0x0BD7
+            | 0x0C00..=0x0C04
+            | 0x0C3E..=0x0C4D
+            | 0x0C55..=0x0C56
+            | 0x0C81..=0x0C83
+            | 0x0CBC..=0x0CCD
+            | 0x0CD5..=0x0CD6
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D4D
+            | 0x0D57
+            | 0x0D81..=0x0D83
+            | 0x0DCA..=0x0DDF
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECD
+            | 0x0F71..=0x0F84
+            | 0x102B..=0x103E
+            | 0x17B4..=0x17D3
+            | 0x200C..=0x200D
+            | 0xFE00..=0xFE0F
+    )
+}
+
+/// `true` for zero-width variation selectors and invisible format characters that must never
+/// produce tofu glyphs or phantom blank advances on the simple shaping path.
+fn is_zero_width_ignorable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x200B | 0x200C | 0x200D | 0x2060 | 0xFE00..=0xFE0F | 0xFEFF
+    )
+}
+
+/// Area-averaged resampling of a FreeType premultiplied `FT_PIXEL_MODE_BGRA` bitmap.
+/// Returns `(alpha_mask, premultiplied_bgra)` sized `dst_w x dst_h`.
+unsafe fn resample_ft_bgra(
+    bm: &FtBitmapRaw,
+    dst_w: u32,
+    dst_h: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let sw = bm.width as usize;
+    let sh = bm.rows as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut alpha = vec![0u8; dw * dh];
+    let mut bgra = vec![0u8; dw * dh * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || bm.buffer.is_null() {
+        return (alpha, bgra);
+    }
+    let pitch = bm.pitch;
+    let row_ptr = |row: usize| -> *const u8 {
+        if pitch >= 0 {
+            bm.buffer.add(row * (pitch as usize))
+        } else {
+            bm.buffer.add(((sh - 1) - row) * ((-pitch) as usize))
+        }
+    };
+    if sw == dw && sh == dh {
+        for y in 0..dh {
+            let src = std::slice::from_raw_parts(row_ptr(y), sw * 4);
+            let dst_row = y * dw;
+            bgra[dst_row * 4..(dst_row + dw) * 4].copy_from_slice(src);
+            for x in 0..dw {
+                alpha[dst_row + x] = src[x * 4 + 3];
+            }
+        }
+        return (alpha, bgra);
+    }
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    for dy in 0..dh {
+        let sy0 = dy as f32 * sy_scale;
+        let sy1 = (dy + 1) as f32 * sy_scale;
+        let iy0 = (sy0.floor() as usize).min(sh - 1);
+        let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, sh);
+        for dx in 0..dw {
+            let sx0 = dx as f32 * sx_scale;
+            let sx1 = (dx + 1) as f32 * sx_scale;
+            let ix0 = (sx0.floor() as usize).min(sw - 1);
+            let ix1 = (sx1.ceil() as usize).clamp(ix0 + 1, sw);
+            let mut sb = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sr = 0.0f32;
+            let mut sa = 0.0f32;
+            let mut sw_tot = 0.0f32;
+            for iy in iy0..iy1 {
+                let wy = (sy1.min((iy + 1) as f32) - sy0.max(iy as f32)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let rptr = row_ptr(iy);
+                for ix in ix0..ix1 {
+                    let wx = (sx1.min((ix + 1) as f32) - sx0.max(ix as f32)).max(0.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let px = rptr.add(ix * 4);
+                    sb += *px as f32 * w;
+                    sg += *px.add(1) as f32 * w;
+                    sr += *px.add(2) as f32 * w;
+                    sa += *px.add(3) as f32 * w;
+                    sw_tot += w;
+                }
+            }
+            if sw_tot > 0.0 {
+                let a = (sa / sw_tot).round().clamp(0.0, 255.0) as u8;
+                let b = (sb / sw_tot).round().clamp(0.0, a as f32) as u8;
+                let g = (sg / sw_tot).round().clamp(0.0, a as f32) as u8;
+                let r = (sr / sw_tot).round().clamp(0.0, a as f32) as u8;
+                let di = dy * dw + dx;
+                alpha[di] = a;
+                let doff = di * 4;
+                bgra[doff] = b;
+                bgra[doff + 1] = g;
+                bgra[doff + 2] = r;
+                bgra[doff + 3] = a;
+            }
+        }
+    }
+    (alpha, bgra)
+}
+
+/// `true` when a character belongs to an RTL or complex OpenType script (Indic, Arabic/Persian,
+/// Hebrew, Thai/Lao, Tibetan, Myanmar, Khmer, Javanese, combining marks) that benefits from
+/// HarfBuzz GSUB/GPOS shaping. Fast-path Latin/Cyrillic/Greek/CJK stays 100% HarfBuzz-free.
+fn needs_complex_shaping(ch: char) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
+    let cp = ch as u32;
+    is_rtl_char(ch)
+        || matches!(
+            cp,
+            0x0300..=0x036F       // Combining Diacritical Marks
+            | 0x0900..=0x0DFF     // Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala
+            | 0x0E00..=0x0EFF     // Thai, Lao
+            | 0x0F00..=0x0FFF     // Tibetan
+            | 0x1000..=0x109F     // Myanmar
+            | 0x1780..=0x17FF     // Khmer
+            | 0x200C..=0x200D     // ZWNJ / ZWJ
+            | 0xA980..=0xA9DF     // Javanese
+        )
+}
+
+/// Thin lazy `dlopen("libharfbuzz.so.0")` shaper (opened only when a complex/RTL line is drawn).
+struct HbLib {
+    handle: *mut libc::c_void,
+    ft_font_create: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void,
+    ft_font_changed: unsafe extern "C" fn(*mut libc::c_void),
+    ft_font_set_load_flags: unsafe extern "C" fn(*mut libc::c_void, i32),
+    font_destroy: unsafe extern "C" fn(*mut libc::c_void),
+    buffer_destroy: unsafe extern "C" fn(*mut libc::c_void),
+    buffer_clear_contents: unsafe extern "C" fn(*mut libc::c_void),
+    buffer_add_utf8: unsafe extern "C" fn(*mut libc::c_void, *const libc::c_char, i32, u32, i32),
+    buffer_guess_segment_properties: unsafe extern "C" fn(*mut libc::c_void),
+    buffer_set_direction: unsafe extern "C" fn(*mut libc::c_void, u32),
+    shape: unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *const libc::c_void, u32),
+    buffer_get_glyph_infos: unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> *const HbGlyphInfo,
+    buffer_get_glyph_positions:
+        unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> *const HbGlyphPosition,
+    scratch_buf: *mut libc::c_void,
+}
+
+impl HbLib {
+    fn open() -> Option<Self> {
+        unsafe {
+            let h = libc::dlopen(c"libharfbuzz.so.0".as_ptr(), libc::RTLD_LAZY);
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = libc::dlsym(h, $name.as_ptr());
+                    if p.is_null() {
+                        libc::dlclose(h);
+                        return None;
+                    }
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
+                }};
+            }
+            let buffer_create =
+                sym!(c"hb_buffer_create", unsafe extern "C" fn() -> *mut libc::c_void);
+            let scratch_buf = buffer_create();
+            if scratch_buf.is_null() {
+                libc::dlclose(h);
+                return None;
+            }
+            Some(Self {
+                handle: h,
+                ft_font_create: sym!(
+                    c"hb_ft_font_create",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void
+                ),
+                ft_font_changed: sym!(c"hb_ft_font_changed", unsafe extern "C" fn(*mut libc::c_void)),
+                ft_font_set_load_flags: sym!(
+                    c"hb_ft_font_set_load_flags",
+                    unsafe extern "C" fn(*mut libc::c_void, i32)
+                ),
+                font_destroy: sym!(c"hb_font_destroy", unsafe extern "C" fn(*mut libc::c_void)),
+                buffer_destroy: sym!(c"hb_buffer_destroy", unsafe extern "C" fn(*mut libc::c_void)),
+                buffer_clear_contents: sym!(
+                    c"hb_buffer_clear_contents",
+                    unsafe extern "C" fn(*mut libc::c_void)
+                ),
+                buffer_add_utf8: sym!(
+                    c"hb_buffer_add_utf8",
+                    unsafe extern "C" fn(*mut libc::c_void, *const libc::c_char, i32, u32, i32)
+                ),
+                buffer_guess_segment_properties: sym!(
+                    c"hb_buffer_guess_segment_properties",
+                    unsafe extern "C" fn(*mut libc::c_void)
+                ),
+                buffer_set_direction: sym!(
+                    c"hb_buffer_set_direction",
+                    unsafe extern "C" fn(*mut libc::c_void, u32)
+                ),
+                shape: sym!(
+                    c"hb_shape",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *mut libc::c_void,
+                        *const libc::c_void,
+                        u32,
+                    )
+                ),
+                buffer_get_glyph_infos: sym!(
+                    c"hb_buffer_get_glyph_infos",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> *const HbGlyphInfo
+                ),
+                buffer_get_glyph_positions: sym!(
+                    c"hb_buffer_get_glyph_positions",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> *const HbGlyphPosition
+                ),
+                scratch_buf,
+            })
+        }
+    }
+}
+
+impl Drop for HbLib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.scratch_buf.is_null() {
+                (self.buffer_destroy)(self.scratch_buf);
+            }
             libc::dlclose(self.handle);
         }
     }
@@ -531,6 +986,7 @@ struct FtLib {
     done_face: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     done_ft: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     set_pixel_sizes: unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int,
+    select_size: unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
     get_char_index: unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32,
     load_glyph: unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int,
     render_glyph: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int,
@@ -544,17 +1000,19 @@ impl FtLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let init_ft: unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int =
-                sym!(c"FT_Init_FreeType");
+            let init_ft = sym!(
+                c"FT_Init_FreeType",
+                unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int
+            );
             let mut library: *mut libc::c_void = std::ptr::null_mut();
             if init_ft(&mut library) != 0 || library.is_null() {
                 libc::dlclose(h);
@@ -563,13 +1021,37 @@ impl FtLib {
             Some(Self {
                 handle: h,
                 library,
-                new_face: sym!(c"FT_New_Face"),
-                done_face: sym!(c"FT_Done_Face"),
-                done_ft: sym!(c"FT_Done_FreeType"),
-                set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
-                get_char_index: sym!(c"FT_Get_Char_Index"),
-                load_glyph: sym!(c"FT_Load_Glyph"),
-                render_glyph: sym!(c"FT_Render_Glyph"),
+                new_face: sym!(
+                    c"FT_New_Face",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const libc::c_char,
+                        libc::c_long,
+                        *mut *mut libc::c_void,
+                    ) -> libc::c_int
+                ),
+                done_face: sym!(c"FT_Done_Face", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                done_ft: sym!(c"FT_Done_FreeType", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                set_pixel_sizes: sym!(
+                    c"FT_Set_Pixel_Sizes",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int
+                ),
+                select_size: sym!(
+                    c"FT_Select_Size",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int) -> libc::c_int
+                ),
+                get_char_index: sym!(
+                    c"FT_Get_Char_Index",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32
+                ),
+                load_glyph: sym!(
+                    c"FT_Load_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int
+                ),
+                render_glyph: sym!(
+                    c"FT_Render_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int
+                ),
             })
         }
     }
@@ -588,9 +1070,19 @@ struct LoadedFace {
     ptr: *mut libc::c_void,
     path: PathBuf,
     last_phys_px: u32,
+    strike_scale: f32,
+    has_color: bool,
+    hb_font: *mut libc::c_void,
+    hb_px: u32,
+    hb_load_flags: i32,
 }
 
-/// Shared dual-mode FreeType + Fontconfig text engine.
+unsafe fn face_has_color(face_ptr: *mut libc::c_void) -> bool {
+    let flags = *(face_ptr.cast::<u8>().add(FT_FACE_FLAGS_OFFSET).cast::<libc::c_long>());
+    (flags & FT_FACE_FLAG_COLOR) != 0
+}
+
+/// Shared dual-mode FreeType + Fontconfig (+ lazy HarfBuzz) text engine.
 pub struct TextEngine {
     ft: FtLib,
     faces: Vec<LoadedFace>,
@@ -598,11 +1090,22 @@ pub struct TextEngine {
     ui_bold_idx: usize,
     mono_idx: usize,
     fallback_indices: Vec<usize>,
+    static_fallback_count: usize,
+    bold_fallback_indices: Vec<usize>,
     /// Lazy CJK face: `None` = not tried yet, `Some(None)` = none installed.
     cjk_face: Option<Option<usize>>,
+    /// Lazy Fontconfig session for dynamic per-script/per-codepoint fallback.
+    fc_cache: Option<Option<FcSession>>,
+    /// Negative cache for `(is_bold, codepoint)` pairs with no installed glyph.
+    missed_cps: HashSet<(bool, u32)>,
+    /// Lazy HarfBuzz shaper (opened only when an RTL or complex-script line is drawn).
+    hb: Option<Option<HbLib>>,
+    override_ui_family: Option<String>,
+    roles_sig: Option<crate::config::FileSig>,
     mode: TextMode,
-    cache: HashMap<CacheKey, RasterGlyph>,
-    lru: VecDeque<CacheKey>,
+    cache: HashMap<CacheKey, usize>,
+    slots: Vec<CacheSlot>,
+    clock_hand: usize,
 }
 
 impl TextEngine {
@@ -625,10 +1128,16 @@ impl TextEngine {
                 return None;
             }
             let idx = faces.len();
+            let has_color = unsafe { face_has_color(ptr) };
             faces.push(LoadedFace {
                 ptr,
                 path,
                 last_phys_px: 0,
+                strike_scale: 1.0,
+                has_color,
+                hb_font: std::ptr::null_mut(),
+                hb_px: 0,
+                hb_load_flags: 0,
             });
             Some(idx)
         };
@@ -644,8 +1153,10 @@ impl TextEngine {
                 }
             }
         }
+        let static_fallback_count = fallback_indices.len();
 
         let mode = TextMode::from(theme::font_smoothing());
+        let roles_sig = crate::config::signature(&paths::shell_file("font-roles.json"));
         Some(Self {
             ft,
             faces,
@@ -653,10 +1164,18 @@ impl TextEngine {
             ui_bold_idx,
             mono_idx,
             fallback_indices,
+            static_fallback_count,
+            bold_fallback_indices: Vec::new(),
             cjk_face: None,
+            fc_cache: None,
+            missed_cps: HashSet::new(),
+            hb: None,
+            override_ui_family: override_ui_family.map(str::to_string),
+            roles_sig,
             mode,
             cache: HashMap::with_capacity(GLYPH_CACHE_CAP),
-            lru: VecDeque::with_capacity(GLYPH_CACHE_CAP),
+            slots: Vec::with_capacity(GLYPH_CACHE_CAP),
+            clock_hand: 0,
         })
     }
 
@@ -664,23 +1183,30 @@ impl TextEngine {
         self.mode
     }
 
-    /// Update rendering mode (flushing cache if changed).
+    /// Update rendering mode (`mode` is part of [`CacheKey`], so switching preserves cached glyphs).
     pub fn set_mode(&mut self, mode: TextMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.flush_cache();
-        }
+        self.mode = mode;
     }
 
-    /// Re-read `~/.config/nfua/shell/fonts.json` and flush cache on mode change.
+    /// Re-read `~/.config/nfua/shell/fonts.json` and `font-roles.json`, reloading faces if
+    /// configured system font families changed.
     pub fn reload_smoothing(&mut self) {
+        let cur_roles = crate::config::signature(&paths::shell_file("font-roles.json"));
+        if cur_roles != self.roles_sig {
+            if let Some(fresh) = Self::new(self.override_ui_family.as_deref()) {
+                *self = fresh;
+                return;
+            }
+            self.roles_sig = cur_roles;
+        }
         self.set_mode(TextMode::from(theme::font_smoothing()));
     }
 
-    /// Drop all cached glyph bitmaps (call on DPI/scale or `fonts.json` change).
+    /// Drop all cached glyph bitmaps (call on DPI/scale or font face change).
     pub fn flush_cache(&mut self) {
         self.cache.clear();
-        self.lru.clear();
+        self.slots.clear();
+        self.clock_hand = 0;
     }
 
     pub fn cache_len(&self) -> usize {
@@ -703,10 +1229,56 @@ impl TextEngine {
     fn ensure_face_size(&mut self, face_idx: usize, phys_px: u32) {
         let px = phys_px.max(1);
         if self.faces[face_idx].last_phys_px != px {
-            unsafe {
-                let _ = (self.ft.set_pixel_sizes)(self.faces[face_idx].ptr, 0, px);
-            }
+            let face_ptr = self.faces[face_idx].ptr;
+            let strike_scale = unsafe {
+                if (self.ft.set_pixel_sizes)(face_ptr, 0, px) == 0 {
+                    1.0f32
+                } else {
+                    // Fixed-strike bitmap face (e.g. NotoColorEmoji.ttf): select the best strike
+                    // via FT_Select_Size and compute the scale factor to target `px`.
+                    let face_bytes = face_ptr.cast::<u8>();
+                    let num_fixed = *(face_bytes
+                        .add(FT_FACE_NUM_FIXED_SIZES_OFFSET)
+                        .cast::<libc::c_int>());
+                    let avail_ptr = *(face_bytes
+                        .add(FT_FACE_AVAILABLE_SIZES_OFFSET)
+                        .cast::<*const u8>());
+                    if num_fixed > 0 && !avail_ptr.is_null() {
+                        let mut best_ge: Option<(libc::c_int, i32)> = None;
+                        let mut largest: (libc::c_int, i32) = (0, 0);
+                        for i in 0..num_fixed {
+                            let entry = avail_ptr.add((i as usize) * FT_BITMAP_SIZE_STRUCT_SIZE);
+                            let h_raw = *(entry
+                                .add(FT_BITMAP_SIZE_HEIGHT_OFFSET)
+                                .cast::<i16>()) as i32;
+                            let y_ppem = *(entry
+                                .add(FT_BITMAP_SIZE_Y_PPEM_OFFSET)
+                                .cast::<libc::c_long>());
+                            let sh = if h_raw > 0 {
+                                h_raw
+                            } else {
+                                ((y_ppem + 32) >> 6).max(1) as i32
+                            };
+                            if sh >= px as i32 && best_ge.is_none_or(|(_, bh)| sh < bh) {
+                                best_ge = Some((i, sh));
+                            }
+                            if sh > largest.1 {
+                                largest = (i, sh);
+                            }
+                        }
+                        let (best_idx, best_h) = best_ge.unwrap_or(largest);
+                        if (self.ft.select_size)(face_ptr, best_idx) == 0 && best_h > 0 {
+                            (px as f32) / (best_h as f32)
+                        } else {
+                            1.0f32
+                        }
+                    } else {
+                        1.0f32
+                    }
+                }
+            };
             self.faces[face_idx].last_phys_px = px;
+            self.faces[face_idx].strike_scale = strike_scale;
         }
     }
 
@@ -731,10 +1303,13 @@ impl TextEngine {
         }
     }
 
-    /// Load a font face from `path` (deduplicated by path).
+    /// Load a font face from `path` (deduplicated by path, bounded at `MAX_LOADED_FACES`).
     fn load_face(&mut self, path: PathBuf) -> Option<usize> {
         if let Some(pos) = self.faces.iter().position(|f| f.path == path) {
             return Some(pos);
+        }
+        if self.faces.len() >= MAX_LOADED_FACES {
+            return None;
         }
         let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
         let mut ptr: *mut libc::c_void = std::ptr::null_mut();
@@ -742,10 +1317,16 @@ impl TextEngine {
         if rc != 0 || ptr.is_null() {
             return None;
         }
+        let has_color = unsafe { face_has_color(ptr) };
         self.faces.push(LoadedFace {
             ptr,
             path,
             last_phys_px: 0,
+            strike_scale: 1.0,
+            has_color,
+            hb_font: std::ptr::null_mut(),
+            hb_px: 0,
+            hb_load_flags: 0,
         });
         Some(self.faces.len() - 1)
     }
@@ -765,18 +1346,76 @@ impl TextEngine {
         matches!(self.cjk_face, Some(Some(_)))
     }
 
-    fn resolve_glyph(&mut self, role: FontRole, ch: char) -> (usize, u32) {
-        let (face, gid) = self.resolve_glyph_regular(role, ch);
-        if gid != 0 || !is_cjk_char(ch) {
-            return (face, gid);
+    /// Lazily resolve a font for `ch` via `libfontconfig` (opened only on first glyph miss).
+    fn resolve_dynamic_fallback(&mut self, ch: char, bold: bool) -> Option<(usize, u32)> {
+        if ch.is_control() || self.faces.len() >= MAX_LOADED_FACES {
+            return None;
         }
-        if let Some(cjk) = self.cjk_face_idx() {
-            let cgid = unsafe { (self.ft.get_char_index)(self.faces[cjk].ptr, ch as libc::c_ulong) };
-            if cgid != 0 {
-                return (cjk, cgid);
+        let cp = ch as u32;
+        if self.missed_cps.contains(&(bold, cp)) {
+            return None;
+        }
+        if self.fc_cache.is_none() {
+            self.fc_cache = Some(FcSession::open());
+        }
+        let path = self
+            .fc_cache
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|sess| sess.resolve_for_char(ch, bold));
+        if let Some(p) = path {
+            if let Some(idx) = self.load_face(p) {
+                let gid = unsafe { (self.ft.get_char_index)(self.faces[idx].ptr, cp as libc::c_ulong) };
+                if gid != 0 {
+                    if bold {
+                        if !self.bold_fallback_indices.contains(&idx) {
+                            self.bold_fallback_indices.push(idx);
+                        }
+                    } else if !self.fallback_indices.contains(&idx) {
+                        self.fallback_indices.push(idx);
+                    }
+                    return Some((idx, gid));
+                }
             }
         }
-        (face, gid)
+        self.missed_cps.insert((bold, cp));
+        None
+    }
+
+    fn resolve_glyph(&mut self, role: FontRole, ch: char) -> (usize, u32) {
+        let is_bold = matches!(role, FontRole::UiBold);
+        let (face, gid) = self.resolve_glyph_regular(role, ch);
+        if gid != 0 {
+            return (face, gid);
+        }
+        if is_cjk_char(ch) {
+            if let Some(cjk) = self.cjk_face_idx() {
+                let cgid =
+                    unsafe { (self.ft.get_char_index)(self.faces[cjk].ptr, ch as libc::c_ulong) };
+                if cgid != 0 {
+                    return (cjk, cgid);
+                }
+            }
+        }
+        // Dynamic per-script / per-codepoint fontconfig fallback (Tamil, Indic, Arabic, Thai, etc.).
+        if let Some(hit) = self.resolve_dynamic_fallback(ch, is_bold) {
+            return hit;
+        }
+        // If bold lookup didn't find a bold script face, check already-loaded dynamic regular fallbacks
+        // and try a regular dynamic lookup as last resort.
+        if is_bold {
+            let cp = ch as libc::c_ulong;
+            for &fb in &self.fallback_indices[self.static_fallback_count..] {
+                let fgid = unsafe { (self.ft.get_char_index)(self.faces[fb].ptr, cp) };
+                if fgid != 0 {
+                    return (fb, fgid);
+                }
+            }
+            if let Some(hit) = self.resolve_dynamic_fallback(ch, false) {
+                return hit;
+            }
+        }
+        (face, 0)
     }
 
     fn resolve_glyph_regular(&self, role: FontRole, ch: char) -> (usize, u32) {
@@ -786,13 +1425,27 @@ impl TextEngine {
         if gid != 0 {
             return (primary, gid);
         }
+        if matches!(role, FontRole::UiBold) {
+            for &fb in &self.bold_fallback_indices {
+                let fgid = unsafe { (self.ft.get_char_index)(self.faces[fb].ptr, cp) };
+                if fgid != 0 {
+                    return (fb, fgid);
+                }
+            }
+        }
         if primary != self.ui_regular_idx {
-            let gid_r = unsafe { (self.ft.get_char_index)(self.faces[self.ui_regular_idx].ptr, cp) };
+            let gid_r =
+                unsafe { (self.ft.get_char_index)(self.faces[self.ui_regular_idx].ptr, cp) };
             if gid_r != 0 {
                 return (self.ui_regular_idx, gid_r);
             }
         }
-        for &fb in &self.fallback_indices {
+        let search_slice = if matches!(role, FontRole::UiBold) {
+            &self.fallback_indices[..self.static_fallback_count]
+        } else {
+            &self.fallback_indices[..]
+        };
+        for &fb in search_slice {
             let fgid = unsafe { (self.ft.get_char_index)(self.faces[fb].ptr, cp) };
             if fgid != 0 {
                 return (fb, fgid);
@@ -808,17 +1461,24 @@ impl TextEngine {
             phys_px,
             mode: self.mode,
         };
-        if let Some(hit) = self.cache.get(&key) {
-            return hit.clone();
+        if let Some(&idx) = self.cache.get(&key) {
+            self.slots[idx].used = true;
+            return self.slots[idx].glyph.clone();
         }
 
         self.ensure_face_size(face_idx, phys_px);
-        let (load_flags, render_mode) = match self.mode {
-            TextMode::HardPixel => (
-                FT_LOAD_DEFAULT | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME,
-                FT_RENDER_MODE_MONO,
-            ),
-            TextMode::Smooth => (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT, FT_RENDER_MODE_NORMAL),
+        let has_color = self.faces[face_idx].has_color;
+        let strike_scale = self.faces[face_idx].strike_scale;
+        let (load_flags, render_mode) = if has_color {
+            (FT_LOAD_DEFAULT | FT_LOAD_COLOR, FT_RENDER_MODE_NORMAL)
+        } else {
+            match self.mode {
+                TextMode::HardPixel => (
+                    FT_LOAD_DEFAULT | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME,
+                    FT_RENDER_MODE_MONO,
+                ),
+                TextMode::Smooth => (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT, FT_RENDER_MODE_NORMAL),
+            }
         };
 
         let glyph = unsafe {
@@ -830,69 +1490,116 @@ impl TextEngine {
                     left: 0,
                     top: 0,
                     advance_phys: (phys_px / 2) as i32,
-                    alpha: Vec::new(),
+                    alpha: Arc::from([]),
+                    bgra: None,
                 }
             } else {
                 let slot_ptr = *(face_ptr.cast::<u8>().add(FT_FACE_GLYPH_OFFSET).cast::<*mut u8>());
-                let _ = (self.ft.render_glyph)(slot_ptr.cast(), render_mode);
+                let pre_bm = *(slot_ptr.add(FT_SLOT_BITMAP_OFFSET).cast::<FtBitmapRaw>());
+                if pre_bm.pixel_mode != FT_PIXEL_MODE_BGRA {
+                    let _ = (self.ft.render_glyph)(slot_ptr.cast(), render_mode);
+                }
                 let adv_x = *(slot_ptr.add(FT_SLOT_ADVANCE_OFFSET).cast::<libc::c_long>());
-                let advance_phys = ((adv_x + 32) >> 6) as i32;
-                let left = *(slot_ptr.add(FT_SLOT_BITMAP_LEFT_OFFSET).cast::<libc::c_int>());
-                let top = *(slot_ptr.add(FT_SLOT_BITMAP_TOP_OFFSET).cast::<libc::c_int>());
+                let raw_advance = ((adv_x + 32) >> 6) as i32;
+                let raw_left = *(slot_ptr.add(FT_SLOT_BITMAP_LEFT_OFFSET).cast::<libc::c_int>());
+                let raw_top = *(slot_ptr.add(FT_SLOT_BITMAP_TOP_OFFSET).cast::<libc::c_int>());
                 let bm = *(slot_ptr.add(FT_SLOT_BITMAP_OFFSET).cast::<FtBitmapRaw>());
                 let w = bm.width;
                 let h = bm.rows;
-                let mut alpha = vec![0u8; (w as usize) * (h as usize)];
-                if w > 0 && h > 0 && !bm.buffer.is_null() {
-                    let pitch = bm.pitch;
-                    for row in 0..h as usize {
-                        let row_ptr = if pitch >= 0 {
-                            bm.buffer.add(row * (pitch as usize))
-                        } else {
-                            bm.buffer.add(((h as usize - 1) - row) * ((-pitch) as usize))
-                        };
-                        match bm.pixel_mode {
-                            FT_PIXEL_MODE_MONO => {
-                                // Strictly 1-bit MSB-first unpacking -> ONLY 0 or 255!
-                                for col in 0..w as usize {
-                                    let byte = *row_ptr.add(col >> 3);
-                                    let bit = (byte >> (7 - (col & 7))) & 1;
-                                    alpha[row * (w as usize) + col] = if bit != 0 { 255 } else { 0 };
-                                }
-                            }
-                            FT_PIXEL_MODE_GRAY => {
-                                let src = std::slice::from_raw_parts(row_ptr, w as usize);
-                                let dst = &mut alpha[row * (w as usize)..(row + 1) * (w as usize)];
-                                if self.mode == TextMode::HardPixel {
-                                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                                        *d = if s >= 128 { 255 } else { 0 };
+                if bm.pixel_mode == FT_PIXEL_MODE_BGRA && w > 0 && h > 0 && !bm.buffer.is_null() {
+                    let (dst_w, dst_h, left, top, advance_phys) = if (strike_scale - 1.0).abs() > 1e-4 {
+                        let dw = ((w as f32) * strike_scale).round().max(1.0) as u32;
+                        let dh = ((h as f32) * strike_scale).round().max(1.0) as u32;
+                        let sl = ((raw_left as f32) * strike_scale).round() as i32;
+                        let st = ((raw_top as f32) * strike_scale).round() as i32;
+                        let sa = ((raw_advance as f32) * strike_scale).round().max(dw as f32) as i32;
+                        (dw, dh, sl, st, sa)
+                    } else {
+                        (w, h, raw_left, raw_top, raw_advance.max(w as i32))
+                    };
+                    let (alpha, bgra) = resample_ft_bgra(&bm, dst_w, dst_h);
+                    RasterGlyph {
+                        width: dst_w,
+                        height: dst_h,
+                        left,
+                        top,
+                        advance_phys,
+                        alpha: Arc::<[u8]>::from(alpha),
+                        bgra: Some(Arc::<[u8]>::from(bgra)),
+                    }
+                } else {
+                    let mut alpha = vec![0u8; (w as usize) * (h as usize)];
+                    if w > 0 && h > 0 && !bm.buffer.is_null() {
+                        let pitch = bm.pitch;
+                        for row in 0..h as usize {
+                            let row_ptr = if pitch >= 0 {
+                                bm.buffer.add(row * (pitch as usize))
+                            } else {
+                                bm.buffer.add(((h as usize - 1) - row) * ((-pitch) as usize))
+                            };
+                            match bm.pixel_mode {
+                                FT_PIXEL_MODE_MONO => {
+                                    // Strictly 1-bit MSB-first unpacking -> ONLY 0 or 255!
+                                    for col in 0..w as usize {
+                                        let byte = *row_ptr.add(col >> 3);
+                                        let bit = (byte >> (7 - (col & 7))) & 1;
+                                        alpha[row * (w as usize) + col] = if bit != 0 { 255 } else { 0 };
                                     }
-                                } else {
-                                    dst.copy_from_slice(src);
                                 }
+                                FT_PIXEL_MODE_GRAY => {
+                                    let src = std::slice::from_raw_parts(row_ptr, w as usize);
+                                    let dst = &mut alpha[row * (w as usize)..(row + 1) * (w as usize)];
+                                    if self.mode == TextMode::HardPixel {
+                                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                            *d = if s >= 128 { 255 } else { 0 };
+                                        }
+                                    } else {
+                                        dst.copy_from_slice(src);
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
-                }
-                RasterGlyph {
-                    width: w,
-                    height: h,
-                    left,
-                    top,
-                    advance_phys,
-                    alpha,
+                    RasterGlyph {
+                        width: w,
+                        height: h,
+                        left: raw_left,
+                        top: raw_top,
+                        advance_phys: raw_advance,
+                        alpha: Arc::<[u8]>::from(alpha),
+                        bgra: None,
+                    }
                 }
             }
         };
 
-        if self.cache.len() >= GLYPH_CACHE_CAP {
-            if let Some(evict) = self.lru.pop_front() {
-                self.cache.remove(&evict);
+        if self.slots.len() < GLYPH_CACHE_CAP {
+            let idx = self.slots.len();
+            self.slots.push(CacheSlot {
+                key,
+                glyph: glyph.clone(),
+                used: true,
+            });
+            self.cache.insert(key, idx);
+        } else {
+            loop {
+                if !self.slots[self.clock_hand].used {
+                    let old_key = self.slots[self.clock_hand].key;
+                    self.cache.remove(&old_key);
+                    self.slots[self.clock_hand] = CacheSlot {
+                        key,
+                        glyph: glyph.clone(),
+                        used: true,
+                    };
+                    self.cache.insert(key, self.clock_hand);
+                    self.clock_hand = (self.clock_hand + 1) % self.slots.len();
+                    break;
+                }
+                self.slots[self.clock_hand].used = false;
+                self.clock_hand = (self.clock_hand + 1) % self.slots.len();
             }
         }
-        self.lru.push_back(key);
-        self.cache.insert(key, glyph.clone());
         glyph
     }
 
@@ -908,6 +1615,336 @@ impl TextEngine {
         self.layout_line(text, logical_px, scale, role).width_phys
     }
 
+    fn ensure_hb_font(&mut self, face_idx: usize, phys_px: u32) -> Option<*mut libc::c_void> {
+        if self.hb.is_none() {
+            self.hb = Some(HbLib::open());
+        }
+        let load_flags = if self.faces[face_idx].has_color {
+            FT_LOAD_DEFAULT | FT_LOAD_COLOR
+        } else {
+            match self.mode {
+                TextMode::HardPixel => FT_LOAD_DEFAULT | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME,
+                TextMode::Smooth => FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT,
+            }
+        };
+        self.ensure_face_size(face_idx, phys_px);
+        let hb = self.hb.as_ref()?.as_ref()?;
+        let face = &mut self.faces[face_idx];
+        if face.hb_font.is_null() {
+            face.hb_font = unsafe { (hb.ft_font_create)(face.ptr, std::ptr::null_mut()) };
+            if face.hb_font.is_null() {
+                return None;
+            }
+            unsafe {
+                (hb.ft_font_set_load_flags)(face.hb_font, load_flags);
+                (hb.ft_font_changed)(face.hb_font);
+            }
+            face.hb_px = phys_px;
+            face.hb_load_flags = load_flags;
+        } else if face.hb_px != phys_px || face.hb_load_flags != load_flags {
+            unsafe {
+                (hb.ft_font_set_load_flags)(face.hb_font, load_flags);
+                (hb.ft_font_changed)(face.hb_font);
+            }
+            face.hb_px = phys_px;
+            face.hb_load_flags = load_flags;
+        }
+        Some(face.hb_font)
+    }
+
+    fn shape_line_chars(
+        &mut self,
+        text: &str,
+        logical_px: f32,
+        scale: f32,
+        role: FontRole,
+    ) -> (u32, f32, i32, i32, i32, i32, Vec<ShapedChar>) {
+        let scale = scale.max(0.5);
+        let phys_px = (logical_px * scale).round().max(1.0) as u32;
+        let primary = self.role_face_idx(role);
+        let (ascent_phys, descent_phys, line_height_phys) = self.face_metrics(primary, phys_px);
+
+        if text.chars().any(needs_complex_shaping) {
+            return self.shape_line_complex(
+                text,
+                phys_px,
+                scale,
+                role,
+                ascent_phys,
+                descent_phys,
+                line_height_phys,
+            );
+        }
+
+        let mut chars = Vec::with_capacity(text.chars().count());
+        let mut pen_x: i32 = 0;
+        let mut max_right: i32 = 0;
+
+        for ch in text.chars() {
+            if is_zero_width_ignorable(ch) {
+                chars.push(ShapedChar {
+                    ch,
+                    face_idx: primary,
+                    glyph_id: 0,
+                    x_phys: pen_x,
+                    y_offset_phys: 0,
+                    advance_phys: 0,
+                    raster: RasterGlyph {
+                        width: 0,
+                        height: 0,
+                        left: 0,
+                        top: 0,
+                        advance_phys: 0,
+                        alpha: Arc::from([]),
+                        bgra: None,
+                    },
+                });
+                continue;
+            }
+            let (face_idx, glyph_id) = self.resolve_glyph(role, ch);
+            let rg = self.rasterize_cached(face_idx, glyph_id, phys_px);
+            let x_phys = pen_x;
+            let adv = rg.advance_phys;
+            let ink_right = x_phys + rg.left + rg.width as i32;
+            let adv_right = x_phys + adv;
+            max_right = max_right.max(ink_right).max(adv_right);
+            pen_x += adv;
+            chars.push(ShapedChar {
+                ch,
+                face_idx,
+                glyph_id,
+                x_phys,
+                y_offset_phys: 0,
+                advance_phys: adv,
+                raster: rg,
+            });
+        }
+
+        let width_phys = max_right.max(pen_x).max(0);
+        (
+            phys_px,
+            scale,
+            ascent_phys,
+            descent_phys,
+            line_height_phys,
+            width_phys,
+            chars,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_line_complex(
+        &mut self,
+        text: &str,
+        phys_px: u32,
+        scale: f32,
+        role: FontRole,
+        ascent_phys: i32,
+        descent_phys: i32,
+        line_height_phys: i32,
+    ) -> (u32, f32, i32, i32, i32, i32, Vec<ShapedChar>) {
+        let items: Vec<(usize, char)> = text.char_indices().collect();
+        let n = items.len();
+        if n == 0 {
+            return (phys_px, scale, ascent_phys, descent_phys, line_height_phys, 0, Vec::new());
+        }
+
+        // 1. Directional classification (+1 = RTL, -1 = LTR, 0 = neutral).
+        let mut raw_dir = vec![0i8; n];
+        for (i, &(_, ch)) in items.iter().enumerate() {
+            raw_dir[i] = if is_rtl_char(ch) {
+                1
+            } else if is_combining_or_joiner(ch) {
+                if i > 0 { raw_dir[i - 1] } else { 0 }
+            } else if ch.is_alphanumeric()
+                || (!ch.is_whitespace() && !ch.is_ascii_punctuation() && ch != '·' && ch != '—' && ch != '–' && ch != '…')
+            {
+                -1
+            } else {
+                0
+            };
+        }
+        let mut is_rtl = vec![false; n];
+        for i in 0..n {
+            if raw_dir[i] == 1 {
+                is_rtl[i] = true;
+            } else if raw_dir[i] == 0 {
+                let prev_rtl = raw_dir[..i].iter().rev().find(|&&d| d != 0).copied() == Some(1);
+                let next_rtl = raw_dir[i + 1..].iter().find(|&&d| d != 0).copied() == Some(1);
+                is_rtl[i] = prev_rtl && next_rtl;
+            }
+        }
+
+        // 2. Per-character face resolution, keeping joiners/combining marks & intra-RTL spaces
+        //    on the same face so HarfBuzz shapes full syllables and multi-word RTL phrases intact.
+        let mut face_ids = vec![0usize; n];
+        for (i, &(_, ch)) in items.iter().enumerate() {
+            if i > 0 && matches!(ch, '\u{200C}' | '\u{200D}') {
+                face_ids[i] = face_ids[i - 1];
+                continue;
+            }
+            if i > 0 && is_rtl[i] && is_rtl[i - 1] && (ch == ' ' || ch.is_ascii_punctuation()) {
+                let prev_f = face_ids[i - 1];
+                let has = unsafe { (self.ft.get_char_index)(self.faces[prev_f].ptr, ch as libc::c_ulong) };
+                if has != 0 {
+                    face_ids[i] = prev_f;
+                    continue;
+                }
+            }
+            let (f, gid) = self.resolve_glyph(role, ch);
+            if gid == 0 && i > 0 && is_combining_or_joiner(ch) {
+                face_ids[i] = face_ids[i - 1];
+            } else {
+                face_ids[i] = f;
+            }
+        }
+
+        // 3. Group into contiguous (is_rtl, face_idx) runs and shape each run.
+        let mut chars = Vec::with_capacity(n);
+        let mut pen_x: i32 = 0;
+        let mut max_right: i32 = 0;
+
+        let mut run_start = 0usize;
+        while run_start < n {
+            let run_rtl = is_rtl[run_start];
+            let run_face = face_ids[run_start];
+            let mut run_end = run_start + 1;
+            while run_end < n && is_rtl[run_end] == run_rtl && face_ids[run_end] == run_face {
+                run_end += 1;
+            }
+            let byte_start = items[run_start].0;
+            let byte_end = if run_end < n { items[run_end].0 } else { text.len() };
+            let run_str = &text[byte_start..byte_end];
+            let use_hb = run_rtl || run_str.chars().any(needs_complex_shaping);
+
+            let mut shaped_via_hb = false;
+            if use_hb {
+                if let Some(hb_font) = self.ensure_hb_font(run_face, phys_px) {
+                    let shaped_raw: Vec<(u32, u32, i32, i32, i32)> = {
+                        let hb = self.hb.as_ref().unwrap().as_ref().unwrap();
+                        unsafe {
+                            (hb.buffer_clear_contents)(hb.scratch_buf);
+                            (hb.buffer_add_utf8)(
+                                hb.scratch_buf,
+                                run_str.as_ptr().cast(),
+                                run_str.len() as i32,
+                                0,
+                                run_str.len() as i32,
+                            );
+                            (hb.buffer_guess_segment_properties)(hb.scratch_buf);
+                            (hb.buffer_set_direction)(
+                                hb.scratch_buf,
+                                if run_rtl { HB_DIRECTION_RTL } else { HB_DIRECTION_LTR },
+                            );
+                            (hb.shape)(hb_font, hb.scratch_buf, std::ptr::null(), 0);
+                            let mut info_len: u32 = 0;
+                            let mut pos_len: u32 = 0;
+                            let infos = (hb.buffer_get_glyph_infos)(hb.scratch_buf, &mut info_len);
+                            let poss = (hb.buffer_get_glyph_positions)(hb.scratch_buf, &mut pos_len);
+                            let count = info_len.min(pos_len) as usize;
+                            let mut out = Vec::with_capacity(count);
+                            if count > 0 && !infos.is_null() && !poss.is_null() {
+                                let info_sl = std::slice::from_raw_parts(infos, count);
+                                let pos_sl = std::slice::from_raw_parts(poss, count);
+                                for k in 0..count {
+                                    out.push((
+                                        info_sl[k].codepoint,
+                                        info_sl[k].cluster,
+                                        pos_sl[k].x_advance,
+                                        pos_sl[k].x_offset,
+                                        pos_sl[k].y_offset,
+                                    ));
+                                }
+                            }
+                            out
+                        }
+                    };
+                    shaped_via_hb = true;
+                    let run_scale = self.faces[run_face].strike_scale;
+                    for (glyph_id, cluster, x_adv, x_off, y_off) in shaped_raw {
+                        let ch = run_str
+                            .get(cluster as usize..)
+                            .and_then(|s| s.chars().next())
+                            .unwrap_or(' ');
+                        if glyph_id == 0 && is_zero_width_ignorable(ch) {
+                            continue;
+                        }
+                        let rg = self.rasterize_cached(run_face, glyph_id, phys_px);
+                        let (adv, xo, yo) = if (run_scale - 1.0).abs() > 1e-4 {
+                            (
+                                ((((x_adv + 32) >> 6) as f32) * run_scale).round() as i32,
+                                ((((x_off + 32) >> 6) as f32) * run_scale).round() as i32,
+                                ((((y_off + 32) >> 6) as f32) * run_scale).round() as i32,
+                            )
+                        } else {
+                            ((x_adv + 32) >> 6, (x_off + 32) >> 6, (y_off + 32) >> 6)
+                        };
+                        let x_phys = pen_x + xo;
+                        let ink_right = x_phys + rg.left + rg.width as i32;
+                        let adv_right = pen_x + adv;
+                        max_right = max_right.max(ink_right).max(adv_right);
+                        pen_x += adv;
+                        chars.push(ShapedChar {
+                            ch,
+                            face_idx: run_face,
+                            glyph_id,
+                            x_phys,
+                            y_offset_phys: yo,
+                            advance_phys: adv,
+                            raster: rg,
+                        });
+                    }
+                }
+            }
+
+            if !shaped_via_hb {
+                let iter_indices: Box<dyn Iterator<Item = usize>> = if run_rtl {
+                    Box::new((run_start..run_end).rev())
+                } else {
+                    Box::new(run_start..run_end)
+                };
+                for idx in iter_indices {
+                    let ch = items[idx].1;
+                    if is_zero_width_ignorable(ch) {
+                        continue;
+                    }
+                    let glyph_id = unsafe {
+                        (self.ft.get_char_index)(self.faces[run_face].ptr, ch as libc::c_ulong)
+                    };
+                    let rg = self.rasterize_cached(run_face, glyph_id, phys_px);
+                    let x_phys = pen_x;
+                    let adv = rg.advance_phys;
+                    let ink_right = x_phys + rg.left + rg.width as i32;
+                    let adv_right = x_phys + adv;
+                    max_right = max_right.max(ink_right).max(adv_right);
+                    pen_x += adv;
+                    chars.push(ShapedChar {
+                        ch,
+                        face_idx: run_face,
+                        glyph_id,
+                        x_phys,
+                        y_offset_phys: 0,
+                        advance_phys: adv,
+                        raster: rg,
+                    });
+                }
+            }
+
+            run_start = run_end;
+        }
+
+        let width_phys = max_right.max(pen_x).max(0);
+        (
+            phys_px,
+            scale,
+            ascent_phys,
+            descent_phys,
+            line_height_phys,
+            width_phys,
+            chars,
+        )
+    }
+
     /// Layout a single line of text in physical device pixels (`phys_px = (logical_px * scale).round()`).
     pub fn layout_line(
         &mut self,
@@ -916,39 +1953,25 @@ impl TextEngine {
         scale: f32,
         role: FontRole,
     ) -> TextLayout {
-        let scale = scale.max(0.5);
-        let phys_px = (logical_px * scale).round().max(1.0) as u32;
-        let primary = self.role_face_idx(role);
-        let (ascent_phys, descent_phys, line_height_phys) = self.face_metrics(primary, phys_px);
+        let (phys_px, scale, ascent_phys, descent_phys, line_height_phys, width_phys, chars) =
+            self.shape_line_chars(text, logical_px, scale, role);
 
-        let mut glyphs = Vec::with_capacity(text.chars().count());
-        let mut pen_x: i32 = 0;
-        let mut max_right: i32 = 0;
+        let glyphs = chars
+            .into_iter()
+            .map(|sc| LayoutGlyph {
+                ch: sc.ch,
+                face_idx: sc.face_idx,
+                glyph_id: sc.glyph_id,
+                x_phys: sc.x_phys,
+                x_logical: sc.x_phys as f32 / scale,
+                advance_phys: sc.advance_phys,
+                left_phys: sc.raster.left,
+                top_phys: sc.raster.top,
+                width_phys: sc.raster.width,
+                height_phys: sc.raster.height,
+            })
+            .collect();
 
-        for ch in text.chars() {
-            let (face_idx, glyph_id) = self.resolve_glyph(role, ch);
-            let rg = self.rasterize_cached(face_idx, glyph_id, phys_px);
-            let x_phys = pen_x;
-            let ink_right = x_phys + rg.left + rg.width as i32;
-            let adv_right = x_phys + rg.advance_phys;
-            max_right = max_right.max(ink_right).max(adv_right);
-
-            glyphs.push(LayoutGlyph {
-                ch,
-                face_idx,
-                glyph_id,
-                x_phys,
-                x_logical: x_phys as f32 / scale,
-                advance_phys: rg.advance_phys,
-                left_phys: rg.left,
-                top_phys: rg.top,
-                width_phys: rg.width,
-                height_phys: rg.height,
-            });
-            pen_x += rg.advance_phys;
-        }
-
-        let width_phys = max_right.max(pen_x).max(0);
         TextLayout {
             glyphs,
             phys_px,
@@ -983,15 +2006,36 @@ impl TextEngine {
             return ell.to_string();
         }
         let budget = max_phys_w - ell_w;
-        let mut cut = 0usize;
-        for (i, g) in full.glyphs.iter().enumerate() {
-            let right = g.x_phys + g.advance_phys.max(g.left_phys + g.width_phys as i32);
-            if right <= budget {
-                cut = i + 1;
-            } else {
-                break;
+        let cut = if text.chars().any(needs_complex_shaping) {
+            let boundaries: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let mut lo = 0usize;
+            let mut hi = boundaries.len().saturating_sub(1);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let sub = &text[..boundaries[mid]];
+                if self.measure_width(sub, logical_px, scale, role) <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
             }
-        }
+            lo
+        } else {
+            let mut c = 0usize;
+            for (i, g) in full.glyphs.iter().enumerate() {
+                let right = g.x_phys + g.advance_phys.max(g.left_phys + g.width_phys as i32);
+                if right <= budget {
+                    c = i + 1;
+                } else {
+                    break;
+                }
+            }
+            c
+        };
         let mut out: String = text.chars().take(cut).collect();
         while out.ends_with(' ') {
             out.pop();
@@ -1019,17 +2063,58 @@ impl TextEngine {
         role: FontRole,
         color_rgb: (u8, u8, u8),
     ) -> i32 {
-        let layout = self.layout_line(text, logical_px, scale, role);
+        let (_, _, _, _, _, width_phys, chars) = self.shape_line_chars(text, logical_px, scale, role);
         let (cr, cg, cb) = color_rgb;
         let max_x = clip_max_x.min(buf_w as i32);
 
-        for g in &layout.glyphs {
-            let rg = self.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
+        for sc in chars {
+            let rg = &sc.raster;
             if rg.width == 0 || rg.height == 0 {
                 continue;
             }
-            let gx0 = origin_x + g.x_phys + rg.left;
-            let gy0 = baseline_y - rg.top;
+            let gx0 = origin_x + sc.x_phys + rg.left;
+            let gy0 = baseline_y - sc.y_offset_phys - rg.top;
+
+            if let Some(ref bgra) = rg.bgra {
+                for row in 0..rg.height as i32 {
+                    let dy = gy0 + row;
+                    if dy < 0 || dy >= buf_h as i32 {
+                        continue;
+                    }
+                    let src_row = (row as usize) * (rg.width as usize);
+                    let dst_row = (dy as usize) * (buf_w as usize);
+                    for col in 0..rg.width as i32 {
+                        let dx = gx0 + col;
+                        if dx < 0 || dx >= max_x {
+                            continue;
+                        }
+                        let so = (src_row + col as usize) * 4;
+                        let sa = bgra[so + 3];
+                        if sa == 0 {
+                            continue;
+                        }
+                        let sb = bgra[so];
+                        let sg = bgra[so + 1];
+                        let sr = bgra[so + 2];
+                        let off = (dst_row + dx as usize) * 4;
+                        if sa == 255 {
+                            buf[off] = sb;
+                            buf[off + 1] = sg;
+                            buf[off + 2] = sr;
+                            buf[off + 3] = 255;
+                        } else {
+                            let inv = 255u32 - sa as u32;
+                            buf[off] = (sb as u32 + (buf[off] as u32 * inv + 127) / 255).min(255) as u8;
+                            buf[off + 1] =
+                                (sg as u32 + (buf[off + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                            buf[off + 2] =
+                                (sr as u32 + (buf[off + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                            buf[off + 3] = 255;
+                        }
+                    }
+                }
+                continue;
+            }
 
             for row in 0..rg.height as i32 {
                 let dy = gy0 + row;
@@ -1066,12 +2151,22 @@ impl TextEngine {
                 }
             }
         }
-        layout.width_phys
+        width_phys
     }
 }
 
 impl Drop for TextEngine {
     fn drop(&mut self) {
+        if let Some(Some(ref hb)) = self.hb {
+            for f in &mut self.faces {
+                if !f.hb_font.is_null() {
+                    unsafe {
+                        (hb.font_destroy)(f.hb_font);
+                    }
+                    f.hb_font = std::ptr::null_mut();
+                }
+            }
+        }
         for f in &self.faces {
             unsafe {
                 let _ = (self.ft.done_face)(f.ptr);
@@ -1096,7 +2191,7 @@ mod tests {
         let mut total_ink = 0usize;
         for g in &layout.glyphs {
             let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
-            for &a in &rg.alpha {
+            for &a in rg.alpha.iter() {
                 assert!(
                     a == 0 || a == 255,
                     "HardPixel mode must emit strictly 0 or 255 alpha, got {a} on '{}'",
@@ -1118,7 +2213,7 @@ mod tests {
         let mut levels = HashSet::new();
         for g in &layout.glyphs {
             let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
-            for &a in &rg.alpha {
+            for &a in rg.alpha.iter() {
                 levels.insert(a);
             }
         }
@@ -1239,6 +2334,254 @@ mod tests {
                 "mono role must not default to dotted-zero DejaVuSansMono, got {}",
                 mp.display()
             );
+        }
+    }
+
+    #[test]
+    fn test_mode_switch_preserves_cache_and_arc_alpha_is_shared() {
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        eng.set_mode(TextMode::HardPixel);
+        let l1 = eng.layout_line("ABC", 12.0, 2.0, FontRole::UiRegular);
+        let n_hard = eng.cache_len();
+        assert!(n_hard >= 3);
+
+        // Switching mode does NOT flush cached HardPixel bitmaps; Smooth adds its own keys.
+        eng.set_mode(TextMode::Smooth);
+        assert_eq!(eng.cache_len(), n_hard);
+        let l2 = eng.layout_line("ABC", 12.0, 2.0, FontRole::UiRegular);
+        assert!(eng.cache_len() >= n_hard * 2);
+
+        // Arc<[u8]> shares the underlying allocation on repeated lookups.
+        let g_a = eng.rasterize_cached(l2.glyphs[0].face_idx, l2.glyphs[0].glyph_id, l2.phys_px);
+        let g_b = eng.rasterize_cached(l2.glyphs[0].face_idx, l2.glyphs[0].glyph_id, l2.phys_px);
+        assert!(Arc::ptr_eq(&g_a.alpha, &g_b.alpha));
+
+        eng.set_mode(TextMode::HardPixel);
+        let g_hard = eng.rasterize_cached(l1.glyphs[0].face_idx, l1.glyphs[0].glyph_id, l1.phys_px);
+        assert!(g_hard.alpha.iter().all(|&a| a == 0 || a == 255));
+        assert_eq!(GLYPH_CACHE_CAP, 2048);
+    }
+
+    #[test]
+    fn test_world_scripts_dynamic_fallback_zero_tofu_and_lazy_overhead() {
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        eng.set_mode(TextMode::HardPixel);
+
+        // Latin + Ukrainian Cyrillic must NEVER trigger lazy dynamic Fontconfig or HarfBuzz.
+        let _ = eng.layout_line("Hello Привіт є і ї ґ 1234", 12.0, 2.0, FontRole::UiRegular);
+        assert!(eng.fc_cache.is_none(), "dynamic fontconfig must stay lazy for Latin/Cyrillic");
+        assert!(eng.hb.is_none(), "HarfBuzz must stay lazy for Latin/Cyrillic");
+
+        let scripts = [
+            ("Tamil", "தமிழ் · அமைப்புகள் · மொழி · பயன்படுத்து"),
+            ("Punjabi", "ਪੰਜਾਬੀ · Punjabi"),
+            ("Gujarati", "ગુજરાતી · Gujarati"),
+            ("Marathi", "मराठी · Marathi"),
+            ("Telugu", "తెలుగు · Telugu"),
+            ("Kannada", "ಕನ್ನಡ · Kannada"),
+            ("Malayalam", "മലയാളം · Malayalam"),
+            ("Odia", "ଓଡ଼ିଆ · Odia"),
+            ("Bengali", "বাংলা · Bengali"),
+            ("Thai", "ไทย · Thai"),
+            ("Georgian", "ქართული · Georgian"),
+            ("Armenian", "Հայերեն · Armenian"),
+            ("Hebrew", "עברית · Hebrew"),
+            ("Persian", "فارسی · Persian"),
+            ("Arabic", "العربية · Arabic"),
+        ];
+
+        for (label, sample) in scripts {
+            for role in [FontRole::UiRegular, FontRole::UiBold] {
+                let layout = eng.layout_line(sample, 13.0, 2.0, role);
+                assert!(
+                    layout.width_phys > 20,
+                    "{label} ({role:?}) rendered zero width"
+                );
+                let mut ink = 0usize;
+                for g in &layout.glyphs {
+                    if !g.ch.is_whitespace() {
+                        assert_ne!(
+                            g.glyph_id, 0,
+                            "{label} ({role:?}) char '{}' (U+{:04X}) fell back to tofu",
+                            g.ch, g.ch as u32
+                        );
+                    }
+                    let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
+                    ink += rg.alpha.iter().filter(|&&a| a > 0).count();
+                }
+                assert!(ink > 30, "{label} ({role:?}) drew insufficient ink ({ink})");
+            }
+        }
+
+        // Verify Persian RTL visual ordering: in "فارسی · Persian", HarfBuzz emits visual
+        // glyphs left-to-right starting with the last logical letter ('ی') before 'ف',
+        // followed by 'P' of "Persian" to the right.
+        let persian = eng.layout_line("فارسی · Persian", 13.0, 2.0, FontRole::UiRegular);
+        let pos_yeh = persian.glyphs.iter().find(|g| g.ch == 'ی').map(|g| g.x_phys);
+        let pos_feh = persian.glyphs.iter().find(|g| g.ch == 'ف').map(|g| g.x_phys);
+        let pos_p = persian.glyphs.iter().find(|g| g.ch == 'P').map(|g| g.x_phys);
+        if let (Some(xy), Some(xf), Some(xp)) = (pos_yeh, pos_feh, pos_p) {
+            assert!(
+                xy < xf && xf < xp,
+                "expected visual RTL order ی({xy}) < ف({xf}) < P({xp})"
+            );
+        }
+
+        // Verify cluster-safe elision on Tamil & Persian strings never panics and fits budget.
+        for s in ["தமிழ் அமைப்புகள் பயன்படுத்து", "فارسی · Persian Language"] {
+            let el = eng.elide_right(s, 140, 13.0, 2.0, FontRole::UiRegular);
+            assert!(el.ends_with('…'), "expected ellipsis on {el:?}");
+            assert!(
+                eng.measure_width(&el, 13.0, 2.0, FontRole::UiRegular) <= 144,
+                "elided complex string exceeded budget: {el:?}"
+            );
+        }
+
+        // Verify ALL 111 catalog languages render their native name with ZERO tofu boxes!
+        for lang in crate::i18n::LOCALES {
+            let layout = eng.layout_line(lang.native_name, 13.0, 2.0, FontRole::UiRegular);
+            assert!(layout.width_phys > 0, "empty layout for {} ({})", lang.code, lang.english_name);
+            for g in &layout.glyphs {
+                if !g.ch.is_whitespace() && !matches!(g.ch, '\u{200C}' | '\u{200D}') {
+                    assert_ne!(
+                        g.glyph_id, 0,
+                        "Language {} ({}) native name {:?} had tofu on '{}' (U+{:04X})",
+                        lang.code, lang.english_name, lang.native_name, g.ch, g.ch as u32
+                    );
+                }
+            }
+        }
+
+        // Optional visual verification dump when NFUA_TEXT_PREVIEW_PPM is set.
+        if let Ok(out_path) = std::env::var("NFUA_TEXT_PREVIEW_PPM") {
+            let w: u32 = 1320;
+            let lines = [
+                (FontRole::UiRegular, "தமிழ் · Tamil — அமைப்புகள் · மொழி · பயன்படுத்து"),
+                (FontRole::UiBold, "Live shell preview: தமிழ் (Tamil)"),
+                (FontRole::UiRegular, "ਪੰਜਾਬੀ · Punjabi  |  ગુજરાતી · Gujarati  |  मराठी · Marathi"),
+                (FontRole::UiRegular, "తెలుగు · Telugu  |  ಕನ್ನಡ · Kannada  |  മലയാളം · Malayalam"),
+                (FontRole::UiRegular, "ଓଡ଼ିଆ · Odia  |  বাংলা · Bengali  |  ไทย · Thai  |  ქართული · Georgian"),
+                (FontRole::UiRegular, "नेपाली · Nepali  |  සිංහල · Sinhala  |  မြန်မာ · Burmese  |  ខ្មែរ · Khmer"),
+                (FontRole::UiRegular, "فارسی · Persian  |  العربية · Arabic  |  עברית · Hebrew"),
+                (FontRole::UiBold, "العربية · إعدادات النظام · اللغة · لوحة المفاتيح"),
+                (FontRole::UiRegular, "简体中文 · 日本語 · 한국어 · Українська (є і ї ґ)"),
+            ];
+            let row_h: u32 = 52;
+            let h: u32 = 24 + (lines.len() as u32) * row_h;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[0] = 0x18;
+                px[1] = 0x18;
+                px[2] = 0x18;
+                px[3] = 0xFF;
+            }
+            eng.set_mode(TextMode::HardPixel);
+            for (i, (role, line)) in lines.iter().enumerate() {
+                let by = 48 + (i as i32) * (row_h as i32);
+                eng.draw_line_bgra(&mut buf, w, h, 24, by, (w - 24) as i32, line, 13.5, 2.0, *role, (240, 240, 240));
+            }
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            ppm.reserve((w * h * 3) as usize);
+            for px in buf.as_chunks::<4>().0 {
+                ppm.push(px[2]);
+                ppm.push(px[1]);
+                ppm.push(px[0]);
+            }
+            let _ = std::fs::write(&out_path, ppm);
+        }
+    }
+
+    #[test]
+    fn test_color_emoji_fixed_strike_no_blank_gaps_and_zero_width_vs16() {
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        for mode in [TextMode::HardPixel, TextMode::Smooth] {
+            eng.set_mode(mode);
+            let sample = "🚀 Launch 🏗️ Build 🔥 Hot 👨‍💻 Dev";
+            let layout = eng.layout_line(sample, 13.0, 2.0, FontRole::UiRegular);
+            assert!(layout.width_phys > 100, "emoji line must have positive width");
+
+            // Variation selector U+FE0F must NEVER create phantom advance or tofu width.
+            for g in &layout.glyphs {
+                if g.ch == '\u{FE0F}' {
+                    assert_eq!(g.advance_phys, 0, "U+FE0F must have zero advance");
+                    assert_eq!(g.width_phys, 0, "U+FE0F must have zero ink width");
+                }
+            }
+
+            // Every color emoji in the string must render visible pixels (zero blank gaps)
+            // when an emoji font is installed, with reasonable scaled advance (~phys_px, not 136px!).
+            let emoji_chars = ['🚀', '🏗', '🔥'];
+            let mut drew_color = 0usize;
+            for ec in emoji_chars {
+                let g = layout
+                    .glyphs
+                    .iter()
+                    .find(|g| g.ch == ec)
+                    .unwrap_or_else(|| panic!("expected glyph entry for '{ec}'"));
+                assert!(
+                    g.advance_phys > 0 && g.advance_phys <= (layout.phys_px as i32) * 2,
+                    "emoji '{ec}' advance {} out of scaled range for phys_px={}",
+                    g.advance_phys,
+                    layout.phys_px
+                );
+                let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
+                let ink = rg.alpha.iter().filter(|&&a| a > 0).count();
+                assert!(
+                    ink > 20,
+                    "emoji '{ec}' ({mode:?}) rendered blank gap (ink={ink}, w={}, h={})",
+                    rg.width,
+                    rg.height
+                );
+                if rg.bgra.is_some() {
+                    drew_color += 1;
+                }
+            }
+            assert!(
+                drew_color > 0,
+                "expected at least one FT_PIXEL_MODE_BGRA color emoji glyph on system with NotoColorEmoji"
+            );
+
+            // Render to a BGRA buffer and verify non-background colored pixels are written!
+            let bw = (layout.width_phys + 40).max(200) as u32;
+            let bh = 64u32;
+            let mut buf = vec![0x20u8; (bw * bh * 4) as usize];
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            eng.draw_line_bgra(
+                &mut buf,
+                bw,
+                bh,
+                10,
+                42,
+                bw as i32,
+                "🚀🔥",
+                13.0,
+                2.0,
+                FontRole::UiRegular,
+                (0x20, 0x20, 0x20), // same as background so monochrome fallback would be invisible
+            );
+            let colorful = buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] != px[1] || px[1] != px[2])
+                .count();
+            assert!(
+                colorful > 30,
+                "draw_line_bgra ({mode:?}) must blend color emoji pixels (got {colorful} chromatic px)"
+            );
+
+            // Simple-path (no ZWJ) VS-16 check: U+FE0F has 0 advance and zero ink width.
+            let simple = eng.layout_line("🏗️ Build 🚀", 13.0, 2.0, FontRole::UiRegular);
+            for g in &simple.glyphs {
+                if g.ch == '\u{FE0F}' {
+                    assert_eq!(g.advance_phys, 0, "simple-path U+FE0F must have zero advance");
+                    assert_eq!(g.width_phys, 0, "simple-path U+FE0F must have zero ink width");
+                }
+            }
+            let el = eng.elide_right("🏗️ Build 🚀 Launch", 120, 13.0, 2.0, FontRole::UiRegular);
+            assert!(el.ends_with('…'), "emoji elision should end with ellipsis: {el:?}");
         }
     }
 }

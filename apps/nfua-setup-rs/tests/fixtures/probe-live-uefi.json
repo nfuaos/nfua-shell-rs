@@ -1,0 +1,39 @@
+{
+  "uefi": true,
+  "squashfs_path": "/cdrom/casper/filesystem.squashfs",
+  "squashfs_bytes": 3221225472,
+  "squashfs_unpacked_bytes": 9663676416,
+  "disks": [
+    {
+      "path": "/dev/nvme0n1", "name": "nvme0n1", "model": "Fast NVMe 1TB", "size_bytes": 1024209543168,
+      "transport": "nvme", "removable": false, "is_live_media": false, "is_active_root": false, "pttype": "gpt",
+      "partitions": [
+        {"path": "/dev/nvme0n1p1", "name": "nvme0n1p1", "size_bytes": 272629760, "fstype": "vfat", "label": "SYSTEM",
+         "partlabel": "EFI system partition", "mountpoint": null, "uuid": "1234-ABCD",
+         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "is_esp": true, "os_hint": "EFI system"},
+        {"path": "/dev/nvme0n1p3", "name": "nvme0n1p3", "size_bytes": 536870912000, "fstype": "ntfs", "label": "OS",
+         "partlabel": "Basic data partition", "mountpoint": null, "uuid": "01D9AAAA",
+         "parttype": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "is_esp": false, "os_hint": "NTFS data / other system",
+         "used_bytes": 180000000000},
+        {"path": "/dev/nvme0n1p4", "name": "nvme0n1p4", "size_bytes": 107374182400, "fstype": "ext4", "label": "arena",
+         "partlabel": "", "mountpoint": null, "uuid": "bbbb-2222",
+         "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4", "is_esp": false, "os_hint": "Linux file system",
+         "used_bytes": 25000000000}
+      ]
+    },
+    {
+      "path": "/dev/sdb", "name": "sdb", "model": "USB Stick", "size_bytes": 15376318464, "transport": "usb",
+      "removable": true, "is_live_media": true, "is_active_root": false, "pttype": "dos",
+      "partitions": [
+        {"path": "/dev/sdb1", "name": "sdb1", "size_bytes": 4294967296, "fstype": "iso9660", "label": "NFUA OS",
+         "partlabel": "", "mountpoint": "/cdrom", "uuid": "2026-12-01", "parttype": "0x0", "is_esp": false, "os_hint": "Live medium"}
+      ]
+    }
+  ],
+  "live_disk": "/dev/sdb",
+  "active_root_disk": null,
+  "gpu_vendor": "amd",
+  "ram_gb": 16.0,
+  "screen_res": [2560, 1440],
+  "safe_graphics": false
+}

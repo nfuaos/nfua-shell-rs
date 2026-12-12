@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::pulse::fake::{FakeServer, FakeState};
 use serde_json::Value;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -40,6 +41,8 @@ impl TestEnv {
         fs::create_dir_all(tmp.join("home/.config/nfua/shell")).unwrap();
         fs::create_dir_all(tmp.join("home/.config/nfua/taskbar")).unwrap();
         fs::create_dir_all(tmp.join("rt")).unwrap();
+        // Private, so the app never falls back to the shared runtime dir.
+        fs::set_permissions(tmp.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 
         fs::write(
             tmp.join("home/.config/nfua/shell/theme.json"),
@@ -326,7 +329,15 @@ fn test_taskbar_r13_strut_edges_modern_center_and_logo_state() {
     let get_val: Value = serde_json::from_slice(&get_out.stdout).unwrap();
     assert_eq!(get_val.as_str(), Some("bottom"));
 
-    // 2. Classic Normal exact Python Beta 1.3 geometry at 200% HiDPI (3840x2160)
+    // 2. Fresh-install default alignment is centered; switching to left matches exact Classic Normal 200% HiDPI geometry (3840x2160)
+    let g_def: Value = serde_json::from_str(&fs::read_to_string(env.geom()).unwrap()).unwrap();
+    assert_eq!(g_def["alignment"], "center");
+    assert!(env
+        .base_cmd(tb_bin)
+        .args(["--set", "alignment", "left"])
+        .status()
+        .unwrap()
+        .success());
     let g0: Value = serde_json::from_str(&fs::read_to_string(env.geom()).unwrap()).unwrap();
     assert_eq!(g0["rect"], serde_json::json!([0, 2080, 3840, 80]));
     assert_eq!(g0["parts"]["start"], serde_json::json!([0, 2080, 100, 80]));
@@ -927,36 +938,17 @@ fn test_usb_tray_icon_follows_the_drives_and_eject_uses_the_safe_path() {
     assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
 }
 
-/// Stand-in `pactl`: two outputs, streams from `streams.json`, every change only logged to `calls`,
-/// `subscribe` prints what the test appends to `events`.
-fn install_stand_in_pactl(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(dir).unwrap();
-    fs::write(
-        dir.join("sinks.json"),
-        r#"[{"index":1,"name":"out.speakers","description":"Speakers"},
-            {"index":2,"name":"out.headphones","description":"Headphones"}]"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("streams.json"),
-        r#"[{"index":40,"sink":1,"mute":false,"volume":{"mono":{"value_percent":"80%"}},
-            "properties":{"application.name":"Sample Browser","application.process.binary":"sample-browser"}}]"#,
-    )
-    .unwrap();
-    fs::write(dir.join("events"), "").unwrap();
-    fs::write(dir.join("calls"), "").unwrap();
-    let exe = dir.join("pactl");
-    fs::write(
-        &exe,
-        format!(
-            "#!/bin/sh\nD='{}'\ncase \"$*\" in\n  subscribe) exec tail -n 0 -s 0.05 -f \"$D/events\";;\n  get-default-sink) echo out.speakers;;\n  *'list sink-inputs') cat \"$D/streams.json\";;\n  *'list sinks') cat \"$D/sinks.json\";;\n  *) echo \"$*\" >> \"$D/calls\";;\nesac\n",
-            dir.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    exe
+/// Stand-in sound server: two outputs, one microphone, one playing app.
+fn start_stand_in_server(sock: &Path) -> FakeServer {
+    let mut st = FakeState::default();
+    st.server.default_sink = "out.speakers".into();
+    st.server.default_source = "in.mic".into();
+    st.add_sink(1, "out.speakers", "Speakers", 60);
+    st.add_sink(2, "out.headphones", "Headphones", 40);
+    st.add_source(3, "in.mic", "Microphone", 100, None);
+    st.add_sink_input(40, "Sample Browser", "sample-browser", 1, 80);
+    fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    FakeServer::start(sock, st).unwrap()
 }
 
 fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -970,19 +962,22 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 #[test]
 fn test_volume_flyout_routes_an_app_and_reapplies_it_to_new_streams() {
     let mut env = TestEnv::start();
-    let pa = env.tmp.join("pa");
-    let pactl = install_stand_in_pactl(&pa);
-    let calls = || fs::read_to_string(pa.join("calls")).unwrap();
+    let pulse_sock = env.tmp.join("pa/native");
+    let srv = start_stand_in_server(&pulse_sock);
+    let has = |what: &str| srv.log().iter().any(|l| l == what);
     let tb_bin = env!("CARGO_BIN_EXE_nfua-taskbar-rs");
     let child = env
         .base_cmd(tb_bin)
-        .env("NFUA_TASKBAR_PACTL", &pactl)
+        .env("NFUA_TASKBAR_PULSE", &pulse_sock)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     env.children.push(child);
     wait_for("taskbar start", || try_ask_sock(&env.sock(), "PING").as_deref() == Some("PONG"));
+    // One persistent, subscribed connection: no stream events while the flyout is closed.
+    wait_for("subscribe", || has("subscribe 0x8b"));
+    assert_eq!(srv.clients(), 1);
 
     let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
     let root = conn.setup().roots[snum].root;
@@ -991,8 +986,8 @@ fn test_volume_flyout_routes_an_app_and_reapplies_it_to_new_streams() {
         tree.children.into_iter().find_map(|w| {
             let a = conn.get_window_attributes(w).ok()?.reply().ok()?;
             let g = conn.get_geometry(w).ok()?.reply().ok()?;
-            // 200 %: classic flyout with one app row = 330 x (108 + 26 + 46) logical
-            (u8::from(a.map_state) == 2 && (g.width, g.height) == (660, 360)).then_some((g.x, g.y))
+            // 200 %: classic flyout with one app row and the microphone row.
+            (u8::from(a.map_state) == 2 && g.width == 660 && g.height > 300).then_some((g.x, g.y, g.height))
         })
     };
     let click = |x: i16, y: i16| {
@@ -1004,47 +999,206 @@ fn test_volume_flyout_routes_an_app_and_reapplies_it_to_new_streams() {
     };
     assert_eq!(ask_sock(&env.sock(), "MIXER"), "OK");
     wait_for("flyout", || flyout().is_some());
-    let (fx, fy) = flyout().unwrap();
+    let (fx, fy, _) = flyout().unwrap();
     std::thread::sleep(Duration::from_millis(100));
+    // Open: stream changes are subscribed too.
+    wait_for("open mask", || has("subscribe 0x28f"));
 
     // Mute by the icon, then the wheel over the app row: both only touch stream 40.
     click(fx + 54, fy + 106);
-    wait_for("mute", || calls().contains("set-sink-input-mute 40 1"));
+    wait_for("mute", || has("set-sink-input-mute 40 1"));
     conn.xtest_fake_input(BUTTON_PRESS_EVENT, 5, 0, root, fx + 300, fy + 106, 0).unwrap();
     conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 5, 0, root, fx + 300, fy + 106, 0).unwrap();
     conn.flush().unwrap();
-    wait_for("wheel", || calls().contains("set-sink-input-volume 40 75%"));
+    wait_for("wheel", || has("set-sink-input-volume 40 75%"));
+    wait_for("wheel unmutes", || has("set-sink-input-mute 40 0"));
 
     // Output selector (right of the name line), then "Headphones" = third row of the list.
     click(fx + 580, fy + 62);
     click(fx + 400, fy + 84 + 2 * 52 + 26);
-    wait_for("move", || calls().contains("move-sink-input 40 out.headphones"));
+    wait_for("move", || has("move-sink-input 40 out.headphones"));
     let routes = env.tmp.join("home/.config/nfua/sound/app-routing.json");
     let saved: Value = serde_json::from_str(&fs::read_to_string(&routes).unwrap()).unwrap();
     assert_eq!(saved, serde_json::json!({"sample-browser": "out.headphones"}));
 
-    // The app starts again: its new stream goes to the remembered output by itself.
-    fs::write(pa.join("calls"), "").unwrap();
-    wait_for("watcher start", || calls().contains("move-sink-input 40 out.headphones"));
-    let next = fs::read_to_string(pa.join("streams.json")).unwrap().replace("40", "41");
-    fs::write(pa.join("streams.json"), next).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let mut ev = fs::OpenOptions::new().append(true).open(pa.join("events")).unwrap();
-    writeln!(ev, "Event 'new' on sink-input #41").unwrap();
-    wait_for("reapply", || calls().contains("move-sink-input 41 out.headphones"));
+    // Closed again: the app starts a new stream, which goes to the remembered output by itself.
+    assert_eq!(ask_sock(&env.sock(), "MIXER"), "OK");
+    srv.clear_log();
+    let fresh = {
+        let mut st = srv.state();
+        st.add_sink_input(41, "Sample Browser", "sample-browser", 1, 80);
+        st.sink_inputs.retain(|s| s.index != 40);
+        st.log.clear();
+        41
+    };
+    srv.push_event(0x02, fresh);
+    wait_for("reapply", || has("move-sink-input 41 out.headphones"));
 
     // Output unplugged: nothing is moved, the choice stays saved.
-    fs::write(pa.join("calls"), "").unwrap();
-    fs::write(
-        pa.join("sinks.json"),
-        r#"[{"index":1,"name":"out.speakers","description":"Speakers"}]"#,
-    )
-    .unwrap();
-    writeln!(ev, "Event 'change' on server #0").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(calls(), "");
+    srv.clear_log();
+    srv.state().sinks.retain(|s| s.name != "out.headphones");
+    srv.push_event(0x80 | 0x10 | 7, u32::MAX);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(srv.log().iter().all(|l| !l.starts_with("move-sink-input")), "{:?}", srv.log());
     assert!(fs::read_to_string(&routes).unwrap().contains("out.headphones"));
 
+    // Volume changed by another app: the taskbar's tray state follows without polling.
+    srv.state().sinks[0].volume = vec![0x4000, 0x4000];
+    srv.push_event(0x10, 1);
+    wait_for("tray follows", || env.status(tb_bin)["volume"]["level"] == 25);
+
+    assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+}
+
+/// Voluntary context switches per thread of `pid` (thread name -> count).
+fn ctxt_by_thread(pid: u32) -> Vec<(String, u64)> {
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    let mut v: Vec<(String, u64)> = rd
+        .flatten()
+        .filter_map(|t| {
+            let st = fs::read_to_string(t.path().join("status")).ok()?;
+            let name = st.lines().find_map(|l| l.strip_prefix("Name:"))?.trim().to_string();
+            let n = st
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some((format!("{name}/{}", t.file_name().to_string_lossy()), n))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Child processes of `pid` (the old taskbar kept two `pactl subscribe` children).
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|t| fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| c.split_whitespace().filter_map(|n| n.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+#[test]
+fn test_sound_session_adds_no_idle_wakeups_no_children_and_opens_fast() {
+    let tb_bin = env!("CARGO_BIN_EXE_nfua-taskbar-rs");
+    let mut idle = Vec::new();
+    for with_audio in [false, true] {
+        let mut env = TestEnv::start();
+        let sock = env.tmp.join("pa/native");
+        let srv = start_stand_in_server(&sock);
+        let mut cmd = env.base_cmd(tb_bin);
+        if with_audio {
+            cmd.env("NFUA_TASKBAR_PULSE", &sock).env("NFUA_TASKBAR_TRACE_OPEN", "1");
+        }
+        let log = env.tmp.join("stderr.log");
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        // `prlimit` execs the taskbar, so the child's pid is the taskbar's.
+        let pid = child.id();
+        env.children.push(child);
+        wait_for("taskbar start", || try_ask_sock(&env.sock(), "PING").as_deref() == Some("PONG"));
+        if with_audio {
+            wait_for("subscribe", || srv.log().iter().any(|l| l == "subscribe 0x8b"));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        // The session lives on the main thread (its socket is in the main poll loop).
+        let main = |v: &[(String, u64)]| {
+            v.iter().find(|(n, _)| n.ends_with(&format!("/{pid}"))).map_or(0, |x| x.1)
+        };
+        let before = ctxt_by_thread(pid);
+        std::thread::sleep(Duration::from_secs(5));
+        let after = ctxt_by_thread(pid);
+        idle.push((main(&after).saturating_sub(main(&before)), after.len()));
+        assert!(children(pid).is_empty(), "no helper processes: {:?}", children(pid));
+        if with_audio {
+            assert_eq!(srv.clients(), 1, "one persistent connection");
+            assert_eq!(ask_sock(&env.sock(), "MIXER"), "OK");
+            wait_for("open trace", || {
+                fs::read_to_string(&log).unwrap_or_default().contains("volume flyout open")
+            });
+            let text = fs::read_to_string(&log).unwrap();
+            let line = text.lines().find(|l| l.contains("volume flyout open")).unwrap();
+            let query = line.split("query ").nth(1).and_then(|r| r.split(',').next()).unwrap();
+            let ms = if let Some(us) = query.strip_suffix("µs") {
+                us.parse::<f64>().unwrap() / 1000.0
+            } else if let Some(m) = query.strip_suffix("ms") {
+                m.parse::<f64>().unwrap()
+            } else {
+                query.trim_end_matches('s').parse::<f64>().unwrap() * 1000.0
+            };
+            assert!(ms < 10.0, "pipelined open query took {ms} ms ({line})");
+            assert!(children(pid).is_empty(), "opening spawns nothing");
+        }
+        assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
+    }
+    // Nothing happens on the server, so the subscribed socket never wakes the taskbar up, and
+    // the session runs no thread of its own.
+    // The run without the session may catch a stray wakeup of its own under load; the session
+    // must never add one.
+    assert!(idle[1].0 <= idle[0].0, "main-thread wakeups without/with the sound session: {idle:?}");
+    assert_eq!(idle[1].1, idle[0].1, "threads without/with the sound session: {idle:?}");
+}
+
+/// Showcase capture of the mixer flyout at native 4K / 200 % (lossless PNG, no scaling):
+/// `NFUA_SHOWCASE_DIR=/some/dir cargo test --test integration_taskbar showcase -- --ignored`.
+#[test]
+#[ignore]
+fn showcase_volume_flyout_png() {
+    let Some(out_dir) = std::env::var_os("NFUA_SHOWCASE_DIR").map(PathBuf::from) else { return };
+    let mut env = TestEnv::start();
+    let sock = env.tmp.join("pa/native");
+    let mut st = FakeState::default();
+    st.server.default_sink = "out.speakers".into();
+    st.server.default_source = "in.usb".into();
+    st.add_sink(1, "out.speakers", "Speakers", 42);
+    st.add_sink(2, "out.headphones", "USB Headphones", 60);
+    st.add_source(3, "in.usb", "USB Microphone", 85, None);
+    st.add_source(4, "in.webcam", "Webcam Microphone", 100, None);
+    for (i, (app, bin, pct)) in [("Media Player", "player", 70), ("Game", "game.exe", 100), ("Voice Chat", "voice", 55), ("Browser", "browser", 35)].iter().enumerate() {
+        st.add_sink_input(40 + i as u32, app, bin, if i == 2 { 2 } else { 1 }, *pct);
+    }
+    st.add_source_output(60, "Voice Chat", "voice", 3, 90);
+    fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let _srv = FakeServer::start(&sock, st).unwrap();
+    let tb_bin = env!("CARGO_BIN_EXE_nfua-taskbar-rs");
+    let child = env.base_cmd(tb_bin).env("NFUA_TASKBAR_PULSE", &sock).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    env.children.push(child);
+    wait_for("taskbar start", || try_ask_sock(&env.sock(), "PING").as_deref() == Some("PONG"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ask_sock(&env.sock(), "MIXER"), "OK");
+    let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[snum].root;
+    let find = || {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap();
+        tree.children.into_iter().find_map(|w| {
+            let a = conn.get_window_attributes(w).ok()?.reply().ok()?;
+            let g = conn.get_geometry(w).ok()?.reply().ok()?;
+            (u8::from(a.map_state) == 2 && g.width == 660 && g.height > 300).then_some((w, g.width, g.height))
+        })
+    };
+    wait_for("flyout", || find().is_some());
+    std::thread::sleep(Duration::from_millis(400));
+    let (w, width, height) = find().unwrap();
+    let img = conn
+        .get_image(x11rb::protocol::xproto::ImageFormat::Z_PIXMAP, w, 0, 0, width, height, !0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for px in img.data.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    fs::create_dir_all(&out_dir).unwrap();
+    let path = out_dir.join("volume-flyout-200.png");
+    let mut enc = png::Encoder::new(fs::File::create(&path).unwrap(), width as u32, height as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&rgb).unwrap();
     assert!(env.base_cmd(tb_bin).arg("--quit").status().unwrap().success());
 }
 
@@ -1257,6 +1411,9 @@ fn test_taskbar_drag_reorder_pinned_and_unpinned_persists_and_survives_refresh()
     wait_for("socket gone after quit", || try_ask_sock(&env.sock(), "PING").is_none());
     conn.change_property32(PropMode::REPLACE, root, a_cl, AtomEnum::WINDOW, &[])
         .unwrap();
+    for w in [w1, w2, w3] {
+        let _ = conn.destroy_window(w);
+    }
     conn.flush().unwrap();
 
     let tb_bin2 = env.spawn_taskbar();

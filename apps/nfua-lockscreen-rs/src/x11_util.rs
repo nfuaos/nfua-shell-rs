@@ -129,6 +129,10 @@ pub struct XGrabProbe {
 
 impl XGrabProbe {
     pub fn open(display: Option<&str>) -> Option<Self> {
+        #[cfg(test)]
+        if !crate::settings::test_fence::hidden_display(display) {
+            return None;
+        }
         let (conn, screen_num) = RustConnection::connect(display).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
         Some(Self { conn, root })
@@ -244,9 +248,22 @@ impl XssIdleProbe {
                 display,
                 root,
                 info,
-                close_display: std::mem::transmute(close_disp),
-                xfree: std::mem::transmute(xfree),
-                query_info: std::mem::transmute(query_info),
+                close_display: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+                >(close_disp),
+                xfree: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+                >(xfree),
+                query_info: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        libc::c_ulong,
+                        *mut XScreenSaverInfoRaw,
+                    ) -> libc::c_int,
+                >(query_info),
             })
         }
     }
@@ -254,7 +271,7 @@ impl XssIdleProbe {
     pub fn idle_ms(&self) -> u64 {
         unsafe {
             if (self.query_info)(self.display, self.root, self.info) != 0 {
-                (*self.info).idle as u64
+                (*self.info).idle
             } else {
                 0
             }
@@ -322,32 +339,57 @@ impl XkbMonitor {
                 return None;
             }
             macro_rules! sym {
-                ($s:literal) => {{
+                ($s:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $s.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let open_disp: unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void =
-                sym!(c"XOpenDisplay");
-            let conn_num: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int =
-                sym!(c"XConnectionNumber");
-            let select_details: unsafe extern "C" fn(
-                *mut libc::c_void,
-                libc::c_uint,
-                libc::c_uint,
-                libc::c_ulong,
-                libc::c_ulong,
-            ) -> libc::c_int = sym!(c"XkbSelectEventDetails");
-            let get_state = sym!(c"XkbGetState");
-            let lock_group = sym!(c"XkbLockGroup");
-            let flush: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int = sym!(c"XFlush");
-            let pending = sym!(c"XPending");
-            let next_event = sym!(c"XNextEvent");
-            let close_display = sym!(c"XCloseDisplay");
+            let open_disp = sym!(
+                c"XOpenDisplay",
+                unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void
+            );
+            let conn_num = sym!(
+                c"XConnectionNumber",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let select_details = sym!(
+                c"XkbSelectEventDetails",
+                unsafe extern "C" fn(
+                    *mut libc::c_void,
+                    libc::c_uint,
+                    libc::c_uint,
+                    libc::c_ulong,
+                    libc::c_ulong,
+                ) -> libc::c_int
+            );
+            let get_state = sym!(
+                c"XkbGetState",
+                unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, *mut XkbStateRec) -> libc::c_int
+            );
+            let lock_group = sym!(
+                c"XkbLockGroup",
+                unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, libc::c_uint) -> libc::c_int
+            );
+            let flush = sym!(
+                c"XFlush",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let pending = sym!(
+                c"XPending",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let next_event = sym!(
+                c"XNextEvent",
+                unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> libc::c_int
+            );
+            let close_display = sym!(
+                c"XCloseDisplay",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
 
             let c_disp = display_name.and_then(|s| CString::new(s).ok());
             let disp = open_disp(
@@ -425,7 +467,9 @@ impl Drop for XkbMonitor {
 // XInput2 raw pointer event selector on root window (works under xsecurelock grab!)
 // ---------------------------------------------------------------------------
 
-pub fn enable_xi2_raw_pointer(conn: &RustConnection, root: Window) -> bool {
+/// Raw pointer events, plus raw key presses / releases when `keys` is set (used only by the
+/// Ctrl+Shift layout switch; the keycodes are never stored or logged).
+pub fn enable_xi2_raw(conn: &RustConnection, root: Window, keys: bool) -> bool {
     if std::env::var("NFUA_LOCKSCREEN_TEST_NO_XI2")
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
@@ -442,9 +486,12 @@ pub fn enable_xi2_raw_pointer(conn: &RustConnection, root: Window) -> bool {
     if (rep.major_version, rep.minor_version) < (2, 1) {
         return false;
     }
-    let mask = XIEventMask::RAW_MOTION
+    let mut mask = XIEventMask::RAW_MOTION
         | XIEventMask::RAW_BUTTON_PRESS
         | XIEventMask::RAW_BUTTON_RELEASE;
+    if keys {
+        mask = mask | XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+    }
     let em = XiEventMask {
         deviceid: u16::from(xinput::Device::ALL_MASTER),
         mask: vec![mask],
@@ -684,13 +731,14 @@ pub fn notify_desktop(body: &str) {
     if crate::settings::in_hidden_test() {
         return;
     }
+    let summary = nfua_common_rs::i18n::tr("Lock screen");
     let mut cmd = Command::new("notify-send");
     cmd.args([
         "-a",
-        "Lock screen",
+        summary,
         "-i",
         "system-lock-screen",
-        "Lock screen",
+        summary,
         body,
     ])
     .stdin(Stdio::null())

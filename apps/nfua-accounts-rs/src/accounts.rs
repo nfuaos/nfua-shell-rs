@@ -2,11 +2,14 @@
 //! passwd/group database, and stage-2 helper (`io.github.nfuaos.Accounts1`) client.
 //! 1:1 parity with `nfua-accounts/accounts.py` + `helperclient.py`.
 
+use nfua_common_rs::i18n;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
@@ -40,7 +43,22 @@ pub const MODE_AT_LOGIN: i32 = 1;
 pub const MODE_NONE: i32 = 2;
 
 pub const POWERFUL_GROUPS: &[&str] = &[
-    "sudo", "admin", "adm", "shadow", "disk", "root", "docker", "lxd", "libvirt", "kvm",
+    "sudo",
+    "admin",
+    "adm",
+    "shadow",
+    "disk",
+    "root",
+    "docker",
+    "lxd",
+    "libvirt",
+    "kvm",
+    "nopasswdlogin",
+    "input",
+    "incus-admin",
+    "systemd-journal",
+    "kmem",
+    "wheel",
 ];
 
 pub fn type_name(account_type: i32) -> &'static str {
@@ -49,6 +67,10 @@ pub fn type_name(account_type: i32) -> &'static str {
     } else {
         "Standard user"
     }
+}
+
+pub fn type_display(account_type: i32) -> &'static str {
+    i18n::tr(type_name(account_type))
 }
 
 pub fn group_word(name: &str) -> &'static str {
@@ -74,8 +96,11 @@ pub fn group_word(name: &str) -> &'static str {
         "libvirt" => "Can manage virtual machines (libvirt)",
         "docker" => "Can control Docker (as powerful as root)",
         "lxd" => "Can control LXD containers (as powerful as root)",
+        "incus-admin" => "Can control Incus containers (as powerful as root)",
         "shadow" => "Can read password hashes",
         "disk" => "Can read and write whole disks directly",
+        "kmem" => "Can read kernel memory directly",
+        "wheel" => "Administrators (traditional Unix group): members may gain root privileges",
         "root" => "The root account's group",
         "systemd-journal" => "Can read the whole system journal",
         "nopasswdlogin" => "Can sign in without a password",
@@ -91,8 +116,29 @@ pub fn system_bus_address() -> String {
 }
 
 pub fn is_real_bus(address: &str) -> bool {
-    let first = address.split(',').next().unwrap_or("");
-    REAL_SYSTEM_BUS.contains(&first)
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for entry in trimmed.split(';') {
+        let entry = entry.trim();
+        let first = entry.split(',').next().unwrap_or("").trim();
+        if REAL_SYSTEM_BUS.contains(&first) {
+            return true;
+        }
+        if let Some((_, rest)) = entry.split_once(':') {
+            for kv in rest.split(',') {
+                if let Some(p) = kv.trim().strip_prefix("path=") {
+                    let p = p.trim();
+                    if p == "/run/dbus/system_bus_socket" || p == "/var/run/dbus/system_bus_socket"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Normalize a D-Bus error into `NotAuthorized: …` / `Dismissed: …` / `NoReply: …` / `ServiceUnknown: …` / `Failed: …`.
@@ -301,6 +347,8 @@ pub struct User {
     pub login_time: i64,
     pub groups: Vec<String>,
     pub signed_in: bool,
+    #[serde(default)]
+    pub has_processes: bool,
     pub me: bool,
     pub known: bool,
 }
@@ -335,6 +383,10 @@ impl User {
         }
     }
 
+    pub fn password_display(&self) -> &'static str {
+        i18n::tr(self.password_text())
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "name": self.name,
@@ -353,6 +405,7 @@ impl User {
             "shell": self.shell,
             "groups": self.groups,
             "signed_in": self.signed_in,
+            "has_processes": self.has_processes,
             "is_current_user": self.me,
             "system": self.system,
             "known_to_accountsservice": self.known,
@@ -627,6 +680,7 @@ fn user_from_props(
             login_time,
             groups: Vec::new(),
             signed_in: false,
+            has_processes: false,
             me: false,
             known: true,
         }
@@ -650,6 +704,7 @@ fn user_from_props(
             login_time: 0,
             groups: Vec::new(),
             signed_in: false,
+            has_processes: false,
             me: false,
             known: false,
         }
@@ -708,9 +763,8 @@ fn signed_in_uids(bus: &mut Bus, errors: &mut Vec<String>) -> HashSet<i64> {
             Ok(props) => {
                 let cls = prop_str(&props, "Class").unwrap_or_else(|| "user".into());
                 let st = prop_str(&props, "State").unwrap_or_default();
-                if matches!(cls.as_str(), "user" | "user-early" | "user-incomplete")
-                    && st != "closing"
-                {
+                // Count "closing" sessions too (linger/residual processes may still be active).
+                if is_active_user_session(&cls, &st) {
                     out.insert(i64::from(uid));
                 }
             }
@@ -720,6 +774,82 @@ fn signed_in_uids(bus: &mut Bus, errors: &mut Vec<String>) -> HashSet<i64> {
         }
     }
     out
+}
+
+pub fn is_active_user_session(class: &str, state: &str) -> bool {
+    let _ = state;
+    matches!(class, "user" | "user-early" | "user-incomplete")
+}
+
+pub fn proc_dir(stand_in: bool) -> PathBuf {
+    if stand_in {
+        if let Some(p) = env::var_os("NFUA_ACCOUNTS_PROC_DIR").filter(|s| !s.is_empty()) {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from("/proc")
+}
+
+fn parse_proc_status_uids(raw: &str) -> Vec<i64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest
+                .split_whitespace()
+                .filter_map(|s| s.parse::<i64>().ok())
+                .filter(|&u| u >= 0)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+pub fn active_process_uids_in(proc_root: &Path) -> HashSet<i64> {
+    let mut out = HashSet::new();
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) || name_str == "0" {
+            continue;
+        }
+        let base = ent.path();
+        match fs::read_to_string(base.join("status")) {
+            Ok(raw) => {
+                let uids = parse_proc_status_uids(&raw);
+                if uids.is_empty() {
+                    if let Ok(md) = fs::metadata(&base) {
+                        out.insert(i64::from(md.uid()));
+                    }
+                } else {
+                    for u in uids {
+                        out.insert(u);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                if let Ok(md) = fs::metadata(&base) {
+                    out.insert(i64::from(md.uid()));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn user_has_running_processes_in(uid: i64, proc_root: &Path) -> bool {
+    if uid < 0 {
+        return false;
+    }
+    active_process_uids_in(proc_root).contains(&uid)
+}
+
+pub fn user_has_running_processes(uid: i64, stand_in: bool) -> bool {
+    user_has_running_processes_in(uid, &proc_dir(stand_in))
 }
 
 /// Optional JSON mock fixture for safe tests & visual proof without touching real system accounts.
@@ -878,10 +1008,12 @@ pub fn read_state(bus: &mut Bus) -> State {
     }
     st.groups = groups;
 
-    // Sessions
+    // Sessions & running processes
     let uids = signed_in_uids(bus, &mut st.errors);
+    let proc_uids = active_process_uids_in(&proc_dir(st.stand_in));
     for u in &mut st.users {
         u.signed_in = uids.contains(&u.uid);
+        u.has_processes = proc_uids.contains(&u.uid);
         u.me = u.uid == myuid;
         if u.me {
             st.me_name = Some(u.name.clone());
@@ -917,4 +1049,47 @@ pub fn interesting_groups(groups: &[Group], show_all: bool) -> Vec<&Group> {
         .iter()
         .filter(|g| !g.personal() && (!g.builtin() || !group_word(&g.name).is_empty()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_closing_session_powerful_groups_and_proc_uid_detection() {
+        assert!(is_active_user_session("user", "closing"));
+        assert!(is_active_user_session("user-early", "closing"));
+        assert!(!is_active_user_session("greeter", "active"));
+
+        for g in [
+            "nopasswdlogin",
+            "input",
+            "incus-admin",
+            "systemd-journal",
+            "kmem",
+            "wheel",
+        ] {
+            assert!(POWERFUL_GROUPS.contains(&g), "missing powerful group: {g}");
+            assert!(!group_word(g).is_empty(), "missing description for: {g}");
+        }
+
+        assert!(is_real_bus("unix:path=/run/dbus/system_bus_socket"));
+        assert!(is_real_bus(
+            "unix:guid=1234,path=/run/dbus/system_bus_socket"
+        ));
+        assert!(is_real_bus("unix:path=/var/run/dbus/system_bus_socket"));
+        assert!(!is_real_bus("unix:path=/tmp/fake-standin-bus"));
+
+        let tmp = PathBuf::from(format!("/tmp/nfua-acc-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("4321")).unwrap();
+        fs::write(
+            tmp.join("4321/status"),
+            "Name:\tbash\nUid:\t1002\t1002\t1002\t1002\n",
+        )
+        .unwrap();
+        assert!(user_has_running_processes_in(1002, &tmp));
+        assert!(!user_has_running_processes_in(1003, &tmp));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

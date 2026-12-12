@@ -233,10 +233,9 @@ pub fn uri_to_local_path(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let path_enc = if rest.starts_with('/') {
         rest
-    } else if let Some(after_lh) = rest.strip_prefix("localhost/") {
-        return percent_decode(&format!("/{after_lh}"));
     } else {
-        return None;
+        let after_lh = rest.strip_prefix("localhost/")?;
+        return percent_decode(&format!("/{after_lh}"));
     };
     percent_decode(path_enc)
 }
@@ -292,7 +291,6 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
 
 fn command_basename(exec_attr: &str) -> String {
     let first = exec_attr
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("")

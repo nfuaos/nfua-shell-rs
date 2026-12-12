@@ -62,6 +62,8 @@ impl XvfbGuard {
         let _ = fs::create_dir_all(tmp_dir.join("home/.config/nfua/shell"));
         let _ = fs::create_dir_all(tmp_dir.join("home/.config/nfua/paint"));
         let _ = fs::create_dir_all(tmp_dir.join("rt"));
+        // Private, so the app never falls back to the shared runtime dir.
+        let _ = fs::set_permissions(tmp_dir.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let _ = fs::write(
             tmp_dir.join("home/.config/nfua/shell/theme.json"),
             r##"{"shell":"dark","apps":"dark","accent":"#0078d7"}"##,

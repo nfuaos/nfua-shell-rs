@@ -3,6 +3,8 @@
 
 pub const MAX_LEN: usize = 32;
 
+use nfua_common_rs::i18n;
+
 pub const RESERVED: &[&str] = &[
     "root",
     "daemon",
@@ -28,6 +30,8 @@ pub const RESERVED: &[&str] = &[
     "syslog",
     "polkitd",
     "lightdm",
+    "nfua-dm",
+    "_nfua-dm",
     "sshd",
     "administrator",
     "guest",
@@ -162,34 +166,43 @@ pub fn login_from(display: &str, taken: &[String]) -> String {
 /// Returns `None` when `name` is valid as a new sign-in name, else the plain reason.
 pub fn problem(name: &str, taken: &[String], groups: &[String]) -> Option<String> {
     if name.is_empty() {
-        return Some("Type a sign-in name.".into());
+        return Some(i18n::tr("Type a sign-in name.").into());
     }
     if name.len() > MAX_LEN {
-        return Some(format!(
-            "A sign-in name can be at most {MAX_LEN} characters long."
-        ));
+        return Some(if i18n::active_locale() == "en" {
+            format!("A sign-in name can be at most {MAX_LEN} characters long.")
+        } else {
+            format!("{} ({MAX_LEN})", i18n::tr("Sign-in name"))
+        });
     }
     if !is_valid_unix_name(name) {
         return Some(
-            "Use only small letters a-z, digits, - and _ in a sign-in name, starting with a letter \
-             (for example olena or anna_k)."
-                .into(),
+            i18n::tr(
+                "Use only small letters a-z, digits, - and _ in a sign-in name, starting with a letter (for example olena or anna_k).",
+            )
+            .into(),
         );
     }
     if RESERVED.contains(&name) {
-        return Some(format!(
-            "The name {name} is reserved for the system. Choose another one."
-        ));
+        return Some(if i18n::active_locale() == "en" {
+            format!("The name {name} is reserved for the system. Choose another one.")
+        } else {
+            format!("{name}: {}", i18n::tr("System"))
+        });
     }
     if taken.iter().any(|x| x == name) {
-        return Some(format!(
-            "The account {name} already exists. Choose another name."
-        ));
+        return Some(if i18n::active_locale() == "en" {
+            format!("The account {name} already exists. Choose another name.")
+        } else {
+            format!("{name}: {}", i18n::tr("Type a sign-in name."))
+        });
     }
     if groups.iter().any(|x| x == name) {
-        return Some(format!(
-            "A group called {name} already exists. Choose another name."
-        ));
+        return Some(if i18n::active_locale() == "en" {
+            format!("A group called {name} already exists. Choose another name.")
+        } else {
+            format!("{name}: {}", i18n::tr("Type a sign-in name."))
+        });
     }
     None
 }
@@ -197,16 +210,16 @@ pub fn problem(name: &str, taken: &[String], groups: &[String]) -> Option<String
 /// Returns `None` when `text` is valid as an account display name (GECOS full name).
 pub fn display_problem(text: &str) -> Option<String> {
     if text.trim().is_empty() {
-        return Some("Type a name.".into());
+        return Some(i18n::tr("Type a name.").into());
     }
     if text.chars().count() > 100 {
-        return Some("The name is too long (at most 100 characters).".into());
+        return Some(i18n::tr("The name is too long (at most 100 characters).").into());
     }
     if text
         .chars()
         .any(|c| matches!(c, ':' | ',' | '=' | '\n' | '\r' | '\t') || (c as u32) < 32)
     {
-        return Some("A name can't contain : , = or line breaks.".into());
+        return Some(i18n::tr("A name can't contain : , = or line breaks.").into());
     }
     None
 }
@@ -214,24 +227,36 @@ pub fn display_problem(text: &str) -> Option<String> {
 /// Returns `None` when `name` is valid as a new group name.
 pub fn group_problem(name: &str, taken_groups: &[String], _users: &[String]) -> Option<String> {
     if name.is_empty() {
-        return Some("Type a group name.".into());
+        return Some(i18n::tr("Type a group name.").into());
     }
     if name.len() > MAX_LEN {
-        return Some(format!(
-            "A group name can be at most {MAX_LEN} characters long."
-        ));
+        return Some(if i18n::active_locale() == "en" {
+            format!("A group name can be at most {MAX_LEN} characters long.")
+        } else {
+            format!("{} ({MAX_LEN})", i18n::tr("Group name"))
+        });
     }
     if !is_valid_unix_name(name) {
         return Some(
-            "Use only small letters a-z, digits, - and _ in a group name, starting with a letter."
-                .into(),
+            i18n::tr(
+                "Use only small letters a-z, digits, - and _ in a group name, starting with a letter.",
+            )
+            .into(),
         );
     }
     if taken_groups.iter().any(|x| x == name) {
-        return Some(format!("The group {name} already exists."));
+        return Some(if i18n::active_locale() == "en" {
+            format!("The group {name} already exists.")
+        } else {
+            format!("{name}: {}", i18n::tr("Type a group name."))
+        });
     }
     if RESERVED.contains(&name) {
-        return Some(format!("The name {name} is reserved for the system."));
+        return Some(if i18n::active_locale() == "en" {
+            format!("The name {name} is reserved for the system.")
+        } else {
+            format!("{name}: {}", i18n::tr("System"))
+        });
     }
     None
 }
@@ -287,6 +312,8 @@ mod tests {
         assert!(problem("alice", &[], &[]).is_none());
         assert!(problem("Alice", &[], &[]).is_some());
         assert!(problem("root", &[], &[]).is_some());
+        assert!(problem("nfua-dm", &[], &[]).is_some());
+        assert!(problem("_nfua-dm", &[], &[]).is_some());
         assert!(problem("alice", &["alice".into()], &[]).is_some());
         assert!(problem("devs", &[], &["devs".into()]).is_some());
         assert!(display_problem("Alice Smith").is_none());

@@ -31,13 +31,15 @@ use nfua_common_rs::cli;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::modern_ui::draw_card;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
-use nfua_common_rs::theme::{self, FontSmoothing};
+use nfua_common_rs::theme::FontSmoothing;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
@@ -56,12 +58,14 @@ use crate::actions::{
 };
 use crate::icons::draw_warning_triangle;
 use crate::modals::{
-    create_modal_window, destroy_modal, draw_button, keysym_to_ascii_char, show_message_modal,
-    wait_x11_event_timeout, wrap_lines, MODAL_IDLE_MS,
+    create_modal_window, destroy_modal, draw_button, draw_modal_section_header,
+    keysym_to_ascii_char, show_message_modal, wait_x11_event_timeout, wrap_lines, MODAL_IDLE_MS,
 };
 use crate::model::{format_gb, Disk, ItemRef, Layout, Source, GIB, MIB};
 use crate::palette::{load_palette, Palette};
-use crate::ui::{elide_dots, px, Rect};
+use crate::ui::{
+    elide_dots, fill_rounded_rect, px, stroke_rounded_rect, Rect,
+};
 
 pub const WRITER_APP: &str = "nfua-usbwriter";
 pub const WRITER_TITLE: &str = "USB Image Writer";
@@ -167,7 +171,7 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {
@@ -737,7 +741,7 @@ pub fn target_why(lay: &Layout, d: &Disk) -> Option<String> {
     None
 }
 
-pub fn targets<'a>(lay: &'a Layout) -> Vec<(&'a Disk, Option<String>)> {
+pub fn targets(lay: &Layout) -> Vec<(&Disk, Option<String>)> {
     lay.disks
         .iter()
         .map(|d| (d, target_why(lay, d)))
@@ -817,12 +821,14 @@ impl WritePlan {
         format!("{} ({})", self.disk.name(), self.disk.display_model())
     }
 
-    pub fn finger(&self) -> (String, String, String, u64, bool) {
+    pub fn finger(&self) -> (String, String, String, String, u64, Option<u64>, bool) {
         (
             self.disk.path.clone(),
             self.disk.serial.clone(),
             self.disk.wwn.clone(),
+            self.disk.ptuuid.clone(),
             self.disk.size,
+            self.disk.diskseq,
             self.disk.ro,
         )
     }
@@ -1461,17 +1467,24 @@ fn browse_for_image(start_dir: &str) -> Option<String> {
     };
 
     // 1. Prefer native NFUA OS File Dialog (`nfua-filedialog --open`)
+    let dlg_title = i18n::tr("Choose an image");
+    let flt_img = if i18n::current_locale() == "en" {
+        "Disk images|*.iso;*.img;*.raw;*.bin;*.xz;*.gz;*.bz2;*.zst".to_string()
+    } else {
+        format!("{}|*.iso;*.img;*.raw;*.bin;*.xz;*.gz;*.bz2;*.zst", i18n::tr("Images"))
+    };
+    let flt_all = format!("{}|*", i18n::tr("All files"));
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Choose an image",
+            dlg_title,
             "--dir",
             &dir,
             "--filter",
-            "Disk images|*.iso;*.img;*.raw;*.bin;*.xz;*.gz;*.bz2;*.zst",
+            &flt_img,
             "--filter",
-            "All files|*",
+            &flt_all,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1495,10 +1508,10 @@ fn browse_for_image(start_dir: &str) -> Option<String> {
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Choose an image",
+            &format!("--title={dlg_title}"),
             &format!("--filename={start_with_slash}"),
-            "--file-filter=Disk images | *.iso *.img *.raw *.bin *.xz *.gz *.bz2 *.zst",
-            "--file-filter=All files | *",
+            &format!("--file-filter={} | *.iso *.img *.raw *.bin *.xz *.gz *.bz2 *.zst", i18n::tr("Images")),
+            &format!("--file-filter={} | *", i18n::tr("All files")),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1518,9 +1531,9 @@ fn browse_for_image(start_dir: &str) -> Option<String> {
         .args([
             "--getopenfilename",
             &dir,
-            "*.iso *.img *.raw *.bin *.xz *.gz *.bz2 *.zst|Disk images",
+            &format!("*.iso *.img *.raw *.bin *.xz *.gz *.bz2 *.zst|{}", i18n::tr("Images")),
             "--title",
-            "Choose an image",
+            dlg_title,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1644,25 +1657,50 @@ struct WriterState {
     xdnd_hover: bool,
 }
 
+fn ui_image_summary(info: &ImageInfo) -> String {
+    if i18n::current_locale() == "en" {
+        return info.summary_line();
+    }
+    let mut bits = vec![
+        i18n::tr(info.kind.text()).to_string(),
+        info.size
+            .map(format_gb)
+            .unwrap_or_else(|| i18n::tr("unpacked size unknown").into()),
+    ];
+    if !info.compression.is_empty() {
+        bits.push(format!(".{} ({})", info.compression, format_gb(info.file_size)));
+    }
+    if !info.label.is_empty() {
+        bits.push(format!("{} {}", i18n::tr("Label:"), info.label));
+    }
+    if info.efi {
+        bits.push(i18n::tr("UEFI boot").into());
+    }
+    if info.kind == ImageKind::Iso {
+        bits.push(i18n::tr(FILES_WHY).into());
+    }
+    bits.join(", ")
+}
+
 impl WriterState {
     fn new() -> Self {
         Self {
             path_text: String::new(),
             image_info: None,
-            image_desc: "No image chosen.".into(),
+            image_desc: i18n::tr("No image chosen.").into(),
             image_error: false,
             sha_text: String::new(),
             hashing: false,
             layout: None,
             drives: Vec::new(),
             selected_drive: None,
-            drive_desc: "Only removable and USB drives can be written. The system disk and protected disks are never offered.".into(),
+            drive_desc: i18n::tr("Only removable and USB drives can be written. The system disk and protected disks are never offered.").into(),
             verify_after: true,
             eject_after: false,
             writing: false,
             phase: String::new(),
             progress_frac: 0.0,
-            status_text: "Ready.".into(),
+            status_text: i18n::tr("Ready").into(),
             can_eject: false,
             last_plan: None,
             last_result: None,
@@ -1683,19 +1721,19 @@ impl WriterState {
         self.image_info = None;
         self.image_error = false;
         if path.is_empty() {
-            self.image_desc = "No image chosen.".into();
+            self.image_desc = i18n::tr("No image chosen.").into();
             return false;
         }
         match inspect_image(path) {
             Ok(info) => {
                 self.path_text = info.path.clone();
-                self.image_desc = info.summary_line();
+                self.image_desc = ui_image_summary(&info);
                 self.image_error = info.kind == ImageKind::Iso;
                 self.image_info = Some(info);
                 true
             }
             Err(e) => {
-                self.image_desc = e;
+                self.image_desc = i18n::tr_dyn(&e).into_owned();
                 self.image_error = true;
                 false
             }
@@ -1747,14 +1785,18 @@ impl WriterState {
                 self.layout = None;
                 self.drives.clear();
                 self.selected_drive = None;
-                self.drive_desc = format!("Could not read the disks: {e}");
+                self.drive_desc = if i18n::current_locale() == "en" {
+                    format!("Could not read the disks: {e}")
+                } else {
+                    format!("{}: {e}", i18n::tr("Error"))
+                };
             }
         }
     }
 
     fn update_drive_desc(&mut self) {
         let Some(ref dev) = self.selected_drive else {
-            self.drive_desc = "Only removable and USB drives can be written. The system disk and protected disks are never offered.".into();
+            self.drive_desc = i18n::tr("Only removable and USB drives can be written. The system disk and protected disks are never offered.").into();
             return;
         };
         let Some(ref lay) = self.layout else {
@@ -1763,9 +1805,11 @@ impl WriterState {
         if let Ok(d) = find_disk_by_target(lay, dev) {
             let vols = volume_lines(lay, d);
             if vols.is_empty() {
-                self.drive_desc = "Now on it: no volumes".into();
-            } else {
+                self.drive_desc = i18n::tr("Now on it: no volumes").into();
+            } else if i18n::current_locale() == "en" {
                 self.drive_desc = format!("Now on it: {}", vols.join("; "));
+            } else {
+                self.drive_desc = format!("{}: {}", i18n::tr("Volumes"), vols.join("; "));
             }
         }
     }
@@ -1776,7 +1820,7 @@ impl WriterState {
                 return e.label.clone();
             }
         }
-        "No USB drive found: plug one in, then Refresh".into()
+        i18n::tr("No USB drive found: plug one in, then Refresh").into()
     }
 
     fn can_start(&self) -> bool {
@@ -1821,26 +1865,20 @@ fn draw_groupbox(
     scale: f32,
     pal: &Palette,
 ) {
-    let one = px(1, scale).max(1);
-    let lpx = 12.0f32;
-    let lm = text.layout_line(title, lpx, scale, FontRole::UiRegular);
-    let title_y = r.y + px(2, scale);
-    let box_top = title_y + lm.line_height_phys + px(4, scale);
-    let box_h = (r.bottom() - box_top).max(px(20, scale));
-    surf.draw_text(
+    draw_card(surf, r.x, r.y, r.w, r.h, scale, &pal.tok);
+    draw_modal_section_header(
+        surf,
         text,
-        r.x + px(14, scale),
-        title_y + lm.ascent_phys,
-        r.right() - px(8, scale),
+        r.x + px(12, scale),
+        r.y + px(8, scale),
+        r.right() - px(12, scale),
         title,
-        lpx,
         scale,
-        FontRole::UiRegular,
-        pal.text,
+        pal,
     );
-    surf.stroke_rect(r.x, box_top, r.w, box_h, one, pal.border);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_checkbox(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1855,18 +1893,18 @@ fn draw_checkbox(
     pal: &Palette,
 ) -> Rect {
     let one = px(1, scale).max(1);
-    let sz = px(14, scale);
+    let sz = px(15, scale);
+    let rad = px(4, scale);
     let lpx = 12.0f32;
     let lm = text.layout_line(label, lpx, scale, FontRole::UiRegular);
     let row_h = sz.max(lm.line_height_phys + px(2, scale));
     let by = y + (row_h - sz) / 2;
+    let box_r = Rect::new(x, by, sz, sz);
 
     if checked {
         let bg = if enabled { pal.accent } else { pal.border };
-        surf.fill_rect(x, by, sz, sz, bg);
-        surf.stroke_rect(x, by, sz, sz, one, bg);
-        // Crisp checkmark
-        let fg = theme::contrast_ink(bg);
+        fill_rounded_rect(surf, box_r, rad, bg);
+        let fg = if enabled { pal.on_accent } else { pal.disabled_text };
         let t = (one * 2).max(2);
         for i in 0..=(sz / 4) {
             surf.fill_rect(x + sz / 5 + i, by + sz / 2 + i, t, t, fg);
@@ -1879,12 +1917,11 @@ fn draw_checkbox(
             }
         }
     } else {
-        surf.fill_rect(x, by, sz, sz, pal.field_bg);
-        surf.stroke_rect(
-            x,
-            by,
-            sz,
-            sz,
+        fill_rounded_rect(surf, box_r, rad, pal.field_bg);
+        stroke_rounded_rect(
+            surf,
+            box_r,
+            rad,
             one,
             if hovered && enabled {
                 pal.accent
@@ -1902,6 +1939,7 @@ fn draw_checkbox(
     Rect::new(x, y, (max_x - x).max(sz), row_h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_radio(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1947,9 +1985,7 @@ fn draw_radio(
             let dist = (dx * dx + dy * dy).sqrt();
             let col = if dist > r_outer {
                 continue;
-            } else if dist >= r_inner {
-                ring_col
-            } else if checked && dist <= r_dot {
+            } else if dist >= r_inner || (checked && dist <= r_dot) {
                 ring_col
             } else {
                 fill_col
@@ -1979,15 +2015,25 @@ fn render_writer_window(
     let mut hits = WriterHits::default();
     let w = surf.width() as i32;
     let h = surf.height() as i32;
-    let pad = px(11, scale);
-    let gap = px(8, scale);
-    let in_pad = px(10, scale);
+    let pad = px(12, scale);
+    let gap = px(9, scale);
+    let in_pad = px(12, scale);
     let one = px(1, scale).max(1);
+    let two = px(2, scale).max(2);
+    let field_rad = px(8, scale);
     let lpx = 12.0f32;
     let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-    let field_h = (lm.line_height_phys + px(11, scale)).max(px(26, scale));
-    let btn_w = px(104, scale);
-    let title_block = lm.line_height_phys + px(6, scale);
+    let field_h = (lm.line_height_phys + px(11, scale)).max(px(27, scale));
+    let browse_lbl = i18n::tr("Browse...");
+    let sha_lbl = i18n::tr("Show SHA-256");
+    let refresh_lbl = i18n::tr("Refresh");
+    let btn_w = text
+        .layout_line(browse_lbl, lpx, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(sha_lbl, lpx, scale, FontRole::UiRegular).width_phys)
+        + px(24, scale);
+    let btn_w = btn_w.clamp(px(106, scale), px(185, scale));
+    let title_block = lm.line_height_phys + px(8, scale);
 
     surf.clear(pal.window);
 
@@ -2001,7 +2047,7 @@ fn render_writer_window(
     // ---------------------------------------------------------------- Image GroupBox
     let gi_h = title_block + in_pad + field_h + gap + lm.line_height_phys + gap + field_h + in_pad;
     let gi_r = Rect::new(pad, y, w - pad * 2, gi_h);
-    draw_groupbox(surf, text, gi_r, "Image", scale, pal);
+    draw_groupbox(surf, text, gi_r, i18n::tr("Image"), scale, pal);
 
     let ix = gi_r.x + in_pad;
     let iw = gi_r.w - in_pad * 2;
@@ -2013,24 +2059,19 @@ fn render_writer_window(
     hits.path_field = path_r;
     hits.browse_btn = browse_r;
 
-    surf.fill_rect(path_r.x, path_r.y, path_r.w, path_r.h, pal.field_bg);
-    surf.stroke_rect(
-        path_r.x,
-        path_r.y,
-        path_r.w,
-        path_r.h,
-        one,
-        if st.focus_path && !st.writing {
-            pal.accent
-        } else {
-            pal.field_border
-        },
-    );
+    let field_bdr = if st.focus_path && !st.writing {
+        pal.accent
+    } else {
+        pal.field_border
+    };
+    let field_bw = if st.focus_path && !st.writing { two } else { one };
+    fill_rounded_rect(surf, path_r, field_rad, pal.field_bg);
+    stroke_rounded_rect(surf, path_r, field_rad, field_bw, field_bdr);
     let path_ty = path_r.y + (path_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
     if st.path_text.is_empty() {
         let ph = elide_dots(
             text,
-            "An .iso or .img file (also .xz .gz .bz2 .zst)",
+            i18n::tr("An .iso or .img file (also .xz .gz .bz2 .zst)"),
             path_r.w - px(10, scale),
             lpx,
             scale,
@@ -2072,7 +2113,7 @@ fn render_writer_window(
         surf,
         text,
         browse_r,
-        "Browse...",
+        browse_lbl,
         !st.writing,
         st.hover == WriterHit::BrowseBtn,
         false,
@@ -2103,14 +2144,14 @@ fn render_writer_window(
     hits.sha_field = sha_r;
     hits.sha_btn = sha_btn_r;
 
-    surf.fill_rect(sha_r.x, sha_r.y, sha_r.w, sha_r.h, pal.dialog_bg);
-    surf.stroke_rect(sha_r.x, sha_r.y, sha_r.w, sha_r.h, one, pal.field_border);
+    fill_rounded_rect(surf, sha_r, field_rad, pal.card2_bg);
+    stroke_rounded_rect(surf, sha_r, field_rad, one, pal.field_border);
     let sha_ty = sha_r.y + (sha_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
     let (sha_disp, sha_col) = if st.sha_text.is_empty() {
         (
             elide_dots(
                 text,
-                "Compare it with the one on the download page",
+                i18n::tr("Compare it with the one on the download page"),
                 sha_r.w - px(10, scale),
                 lpx,
                 scale,
@@ -2146,7 +2187,7 @@ fn render_writer_window(
         surf,
         text,
         sha_btn_r,
-        "Show SHA-256",
+        sha_lbl,
         st.image_info.is_some() && !st.hashing,
         st.hover == WriterHit::ShaBtn,
         false,
@@ -2160,10 +2201,12 @@ fn render_writer_window(
     // ---------------------------------------------------------------- Drive GroupBox
     let gd_h = title_block + in_pad + field_h + gap + lm.line_height_phys + in_pad;
     let gd_r = Rect::new(pad, y, w - pad * 2, gd_h);
-    draw_groupbox(surf, text, gd_r, "Drive", scale, pal);
+    draw_groupbox(surf, text, gd_r, i18n::tr("Drive"), scale, pal);
 
     let mut dy = gd_r.y + title_block + in_pad;
-    let ref_w = px(78, scale);
+    let ref_w = (text.layout_line(refresh_lbl, lpx, scale, FontRole::UiRegular).width_phys
+        + px(24, scale))
+    .clamp(px(78, scale), px(150, scale));
     let combo_r = Rect::new(ix, dy, (iw - ref_w - gap).max(px(80, scale)), field_h);
     let ref_r = Rect::new(combo_r.right() + gap, dy, ref_w, field_h);
     hits.drive_combo = combo_r;
@@ -2172,15 +2215,18 @@ fn render_writer_window(
     let combo_bg = if st.hover == WriterHit::DriveCombo && !st.writing {
         pal.button_hover
     } else {
-        pal.button_bg
+        pal.field_bg
     };
-    surf.fill_rect(combo_r.x, combo_r.y, combo_r.w, combo_r.h, combo_bg);
-    surf.stroke_rect(
-        combo_r.x,
-        combo_r.y,
-        combo_r.w,
-        combo_r.h,
-        one,
+    fill_rounded_rect(surf, combo_r, field_rad, combo_bg);
+    stroke_rounded_rect(
+        surf,
+        combo_r,
+        field_rad,
+        if st.hover == WriterHit::DriveCombo && !st.writing {
+            two
+        } else {
+            one
+        },
         if st.hover == WriterHit::DriveCombo && !st.writing {
             pal.accent
         } else {
@@ -2220,7 +2266,7 @@ fn render_writer_window(
         surf,
         text,
         ref_r,
-        "Refresh",
+        refresh_lbl,
         !st.writing,
         st.hover == WriterHit::RefreshBtn,
         false,
@@ -2254,7 +2300,7 @@ fn render_writer_window(
     let opt_gap = px(5, scale);
     let go_h = title_block + in_pad + opt_row_h * 4 + opt_gap * 3 + in_pad;
     let go_r = Rect::new(pad, y, w - pad * 2, go_h);
-    draw_groupbox(surf, text, go_r, "Options", scale, pal);
+    draw_groupbox(surf, text, go_r, i18n::tr("Options"), scale, pal);
 
     let mut oy = go_r.y + title_block + in_pad;
     draw_radio(
@@ -2265,7 +2311,7 @@ fn render_writer_window(
         ix + iw,
         true,
         !st.writing,
-        "Image (exact copy): hybrid ISOs and disk images",
+        i18n::tr("Image (exact copy): hybrid ISOs and disk images"),
         scale,
         pal,
     );
@@ -2278,7 +2324,7 @@ fn render_writer_window(
         ix + iw,
         false,
         false,
-        "Files (for ISOs that are not hybrid)",
+        i18n::tr("Files (for ISOs that are not hybrid)"),
         scale,
         pal,
     );
@@ -2292,7 +2338,7 @@ fn render_writer_window(
         st.verify_after,
         !st.writing,
         st.hover == WriterHit::VerifyCheck,
-        "Verify after writing (read it back and compare)",
+        i18n::tr("Verify after writing (read it back and compare)"),
         scale,
         pal,
     );
@@ -2306,7 +2352,7 @@ fn render_writer_window(
         st.eject_after,
         !st.writing,
         st.hover == WriterHit::EjectAfterCheck,
-        "Eject drive when finished",
+        i18n::tr("Eject drive when finished"),
         scale,
         pal,
     );
@@ -2314,19 +2360,13 @@ fn render_writer_window(
     y = go_r.bottom() + gap;
 
     // ---------------------------------------------------------------- Progress Bar
-    let bar_h = px(19, scale);
+    let bar_h = px(10, scale);
     let bar_r = Rect::new(pad, y, w - pad * 2, bar_h);
-    surf.fill_rect(bar_r.x, bar_r.y, bar_r.w, bar_r.h, pal.field_bg);
-    surf.stroke_rect(bar_r.x, bar_r.y, bar_r.w, bar_r.h, one, pal.border);
-    let fill_w = (((bar_r.w - 2 * one).max(0) as f64) * st.progress_frac.clamp(0.0, 1.0)).round() as i32;
+    fill_rounded_rect(surf, bar_r, bar_h / 2, pal.usage_track);
+    let fill_w = ((bar_r.w as f64) * st.progress_frac.clamp(0.0, 1.0)).round() as i32;
     if fill_w > 0 {
-        surf.fill_rect(
-            bar_r.x + one,
-            bar_r.y + one,
-            fill_w,
-            (bar_r.h - 2 * one).max(1),
-            pal.accent,
-        );
+        let fr = Rect::new(bar_r.x, bar_r.y, fill_w.max(bar_h).min(bar_r.w), bar_h);
+        fill_rounded_rect(surf, fr, bar_h / 2, pal.accent);
     }
     y = bar_r.bottom() + gap;
 
@@ -2344,10 +2384,22 @@ fn render_writer_window(
         pal.text,
     );
 
-    // ---------------------------------------------------------------- Bottom Button Row
-    let b_w = px(78, scale);
-    let b_h = field_h;
-    let b_y = (h - pad - b_h).max(y + lm.line_height_phys + gap);
+    // ---------------------------------------------------------------- Pinned Footer Bar
+    let strip_h = px(48, scale);
+    let strip_y = (h - strip_h).max(y + lm.line_height_phys + gap);
+    surf.fill_rect(0, strip_y, w, h - strip_y, pal.toolbar_bg);
+    surf.fill_rect(0, strip_y, w, one, pal.border);
+    let start_lbl = i18n::tr("Start");
+    let eject_lbl = i18n::tr("Eject");
+    let close_lbl = if st.writing { i18n::tr("Cancel") } else { i18n::tr("Close") };
+    let b_w = [start_lbl, eject_lbl, close_lbl]
+        .iter()
+        .map(|s| text.layout_line(s, 12.0, scale, FontRole::UiBold).width_phys + px(26, scale))
+        .max()
+        .unwrap_or(px(82, scale))
+        .clamp(px(82, scale), px(156, scale));
+    let b_h = px(28, scale);
+    let b_y = strip_y + (strip_h - b_h) / 2;
     let close_r = Rect::new(w - pad - b_w, b_y, b_w, b_h);
     let eject_r = Rect::new(close_r.x - gap - b_w, b_y, b_w, b_h);
     let start_r = Rect::new(eject_r.x - gap - b_w, b_y, b_w, b_h);
@@ -2359,7 +2411,7 @@ fn render_writer_window(
         surf,
         text,
         start_r,
-        "Start",
+        start_lbl,
         st.can_start(),
         st.hover == WriterHit::StartBtn,
         true,
@@ -2371,7 +2423,7 @@ fn render_writer_window(
         surf,
         text,
         eject_r,
-        "Eject",
+        eject_lbl,
         st.can_eject && !st.writing,
         st.hover == WriterHit::EjectBtn,
         false,
@@ -2383,7 +2435,7 @@ fn render_writer_window(
         surf,
         text,
         close_r,
-        if st.writing { "Cancel" } else { "Close" },
+        close_lbl,
         true,
         st.hover == WriterHit::CloseBtn,
         false,
@@ -2418,6 +2470,7 @@ fn tail_fit(text: &mut TextEngine, s: &str, max_w: i32, lpx: f32, scale: f32) ->
 // Red Danger ConfirmErase Modal (1:1 with `writerwin.py` + `usbwriter-dark-confirm-typed.png`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_confirm_erase(
     conn: &RustConnection,
     screen_num: usize,
@@ -2428,7 +2481,7 @@ fn show_confirm_erase(
     pal: &Palette,
     on_host_expose: &mut dyn FnMut(),
 ) -> bool {
-    let w = px(520, scale) as u32;
+    let w = px(560, scale) as u32;
     let pad = px(14, scale);
     let one = px(1, scale).max(1);
     let lpx = 12.0f32;
@@ -2440,17 +2493,18 @@ fn show_confirm_erase(
         .info
         .size
         .map(format_gb)
-        .unwrap_or_else(|| "size unknown".into());
+        .unwrap_or_else(|| i18n::tr("Unknown").into());
     let img_line = format!(
-        "Image: {} ({}, {sz_txt})",
+        "{}: {} ({}, {sz_txt})",
+        i18n::tr("Image"),
         plan.info.name,
-        plan.info.kind.text()
+        i18n::tr(plan.info.kind.text())
     );
     let img_wrapped = wrap_lines(text, &img_line, inner_w, lpx, scale, FontRole::UiRegular);
 
     let mut bullet_lines: Vec<Vec<String>> = Vec::new();
     if plan.erased.is_empty() {
-        bullet_lines.push(vec!["(no volumes)".into()]);
+        bullet_lines.push(vec![i18n::tr("(no volumes)").into()]);
     } else {
         for e in &plan.erased {
             bullet_lines.push(wrap_lines(
@@ -2464,9 +2518,10 @@ fn show_confirm_erase(
         }
     }
     for extra in plan.warnings.iter().chain(plan.notes.iter()) {
+        let disp_extra = i18n::tr_dyn(extra);
         bullet_lines.push(wrap_lines(
             text,
-            extra,
+            &disp_extra,
             inner_w - px(16, scale),
             lpx,
             scale,
@@ -2489,10 +2544,10 @@ fn show_confirm_erase(
         + px(10, scale)
         + typed_h
         + px(36, scale))
-    .clamp(px(210, scale), px(520, scale)) as u32;
+    .clamp(px(210, scale), px(540, scale)) as u32;
 
     let Some((zwin, mut surf)) =
-        create_modal_window(conn, screen_num, parent, "Write Image", w, h)
+        create_modal_window(conn, screen_num, parent, i18n::tr("Write Image"), w, h)
     else {
         return false;
     };
@@ -2502,10 +2557,14 @@ fn show_confirm_erase(
     let mut typed = String::new();
     let mut hover: Option<u8> = None; // 1 = ok, 2 = cancel
 
+    let ok_lbl = i18n::tr("Erase and Write");
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_h = px(27, scale);
     let btn_y = h as i32 - pad - btn_h;
-    let cancel_w = px(82, scale);
-    let ok_w = px(116, scale);
+    let cancel_w = (text.layout_line(cancel_lbl, 12.0, scale, FontRole::UiBold).width_phys + px(26, scale))
+        .max(px(82, scale));
+    let ok_w = (text.layout_line(ok_lbl, 12.0, scale, FontRole::UiRegular).width_phys + px(26, scale))
+        .max(px(116, scale));
     let cancel_r = Rect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
     let ok_r = Rect::new(cancel_r.x - px(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
@@ -2523,22 +2582,37 @@ fn show_confirm_erase(
         let lm_b = text.layout_line("A", lpx, scale, FontRole::UiBold);
         let lm_r = text.layout_line("A", lpx, scale, FontRole::UiRegular);
         let htx = pad + ic_sz + px(12, scale);
+        let head_q = if i18n::current_locale() == "en" {
+            plan.question.clone()
+        } else {
+            format!(
+                "{}: {} ({})",
+                ok_lbl,
+                plan.disk.display_model(),
+                format_gb(plan.disk.size)
+            )
+        };
         surf.draw_text(
             text,
             htx,
             px(11, scale) + lm_b.ascent_phys,
             w as i32 - pad,
-            &plan.question,
+            &head_q,
             lpx,
             scale,
             FontRole::UiBold,
             pal.danger_text,
         );
-        let sub = format!(
-            "{}, {}. This cannot be undone.",
-            plan.disk.name(),
-            plan.disk.device_type()
-        );
+        let sub = if i18n::current_locale() == "en" {
+            format!("{}, {}. This cannot be undone.", plan.disk.name(), plan.disk.device_type())
+        } else {
+            format!(
+                "{}, {}. {}",
+                plan.disk.name(),
+                plan.disk.device_type(),
+                i18n::tr("This action cannot be undone.")
+            )
+        };
         surf.draw_text(
             text,
             htx,
@@ -2573,7 +2647,7 @@ fn show_confirm_erase(
             pad,
             y + lm_b.ascent_phys,
             w as i32 - pad,
-            "Erased:",
+            i18n::tr("Erased:"),
             lpx,
             scale,
             FontRole::UiBold,
@@ -2613,10 +2687,20 @@ fn show_confirm_erase(
         y += px(8, scale);
 
         if plan.typed {
-            let prompt = format!(
-                "This drive is larger than 64 GB. To continue, type {} below:",
-                plan.confirm_word
-            );
+            let prompt = if i18n::current_locale() == "en" {
+                format!(
+                    "This drive is larger than 64 GB. To continue, type {} below:",
+                    plan.confirm_word
+                )
+            } else {
+                format!(
+                    "(> 64 {}) {}{}{}",
+                    i18n::tr("GB"),
+                    i18n::tr("To continue, type "),
+                    plan.confirm_word,
+                    i18n::tr(" below:")
+                )
+            };
             surf.draw_text(
                 text,
                 pad,
@@ -2629,9 +2713,9 @@ fn show_confirm_erase(
                 pal.text,
             );
             y += lh + px(4, scale);
-            let fr = Rect::new(pad, y, inner_w, px(26, scale));
-            surf.fill_rect(fr.x, fr.y, fr.w, fr.h, pal.field_bg);
-            surf.stroke_rect(fr.x, fr.y, fr.w, fr.h, one, pal.accent);
+            let fr = Rect::new(pad, y, inner_w, px(28, scale));
+            fill_rounded_rect(surf, fr, px(8, scale), pal.field_bg);
+            stroke_rounded_rect(surf, fr, px(8, scale), one, pal.accent);
             let fty = fr.y + (fr.h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys;
             if typed.is_empty() {
                 surf.draw_text(
@@ -2667,7 +2751,7 @@ fn show_confirm_erase(
             surf,
             text,
             ok_r,
-            "Erase and Write",
+            ok_lbl,
             matches,
             hover == Some(1),
             false,
@@ -2679,7 +2763,7 @@ fn show_confirm_erase(
             surf,
             text,
             cancel_r,
-            "Cancel",
+            cancel_lbl,
             true,
             hover == Some(2),
             true,
@@ -2772,6 +2856,7 @@ fn show_confirm_erase(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_yes_no_modal(
     conn: &RustConnection,
     screen_num: usize,
@@ -2800,17 +2885,19 @@ fn show_yes_no_modal(
         FontRole::UiRegular,
     );
     let lh = px(17, scale);
-    let h = ((lines.len() as i32 * lh).max(ic_sz) + pad * 2 + px(44, scale))
-        .clamp(px(130, scale), px(300, scale)) as u32;
+    let strip_h = px(48, scale);
+    let h = ((lines.len() as i32 * lh).max(ic_sz) + pad * 2 + px(22, scale) + strip_h)
+        .clamp(px(150, scale), px(320, scale)) as u32;
 
     let Some((zwin, mut surf)) = create_modal_window(conn, screen_num, parent, title, w, h) else {
         return false;
     };
     let depth = conn.setup().roots[screen_num].root_depth;
     let pkeys = PhysicalKeys::from_connection(conn);
+    let one = px(1, scale).max(1);
 
-    let btn_h = px(26, scale);
-    let btn_y = h as i32 - pad - btn_h;
+    let btn_h = px(28, scale);
+    let btn_y = h as i32 - strip_h + (strip_h - btn_h) / 2;
     let no_w = (text
         .layout_line(no_label, lpx, scale, FontRole::UiRegular)
         .width_phys
@@ -2826,21 +2913,30 @@ fn show_yes_no_modal(
     let mut hover: Option<u8> = None;
 
     let render = |surf: &mut ShmSurface, text: &mut TextEngine, hover: Option<u8>| {
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
+        let card_r = Rect::new(
+            px(12, scale),
+            px(12, scale),
+            w as i32 - px(24, scale),
+            h as i32 - strip_h - px(24, scale),
+        );
+        draw_card(surf, card_r.x, card_r.y, card_r.w, card_r.h, scale, &pal.tok);
+        let cx = card_r.x + px(14, scale);
+        let cy = card_r.y + px(14, scale);
         if warn_icon {
-            draw_warning_triangle(surf, pad, pad, ic_sz);
+            draw_warning_triangle(surf, cx, cy, ic_sz);
         } else {
-            dialogs::draw_nfua_logo_3x3(surf, pad, pad, ic_sz);
+            dialogs::draw_nfua_logo_3x3(surf, cx, cy, ic_sz);
         }
         let lm = text.layout_line("A", lpx, scale, FontRole::UiRegular);
-        let tx = pad + ic_sz + px(12, scale);
-        let mut ty = pad;
+        let tx = cx + ic_sz + px(12, scale);
+        let mut ty = cy;
         for ln in &lines {
             surf.draw_text(
                 text,
                 tx,
                 ty + lm.ascent_phys,
-                w as i32 - pad,
+                card_r.right() - px(14, scale),
                 ln,
                 lpx,
                 scale,
@@ -2849,6 +2945,8 @@ fn show_yes_no_modal(
             );
             ty += lh;
         }
+        surf.fill_rect(0, h as i32 - strip_h, w as i32, strip_h, pal.toolbar_bg);
+        surf.fill_rect(0, h as i32 - strip_h, w as i32, one, pal.border);
         draw_button(
             surf,
             text,
@@ -2982,23 +3080,23 @@ fn show_about_usbwriter(
     on_host_expose: &mut dyn FnMut(),
 ) {
     let info = AboutInfo {
-        app_name: WRITER_TITLE,
+        app_name: i18n::tr(WRITER_TITLE),
         version: "0.1.0",
-        summary: "Write hybrid ISOs and raw disk images (.iso, .img, .raw, .xz, .gz, .bz2, .zst) safely to removable USB flash drives with live MB/s progress and SHA-256 verification.",
+        summary: i18n::tr("Write hybrid ISOs and raw disk images (.iso, .img, .raw, .xz, .gz, .bz2, .zst) safely to removable USB flash drives with live MB/s progress and SHA-256 verification."),
         bullets: &[
-            "Strictly filters to removable USB/SD drives; internal and running-system disks are never offered",
-            "Red danger confirmation with typed drive-model confirmation for drives larger than 64 GB",
-            "Uses UDisks2 Block.OpenForRestore / OpenForBackup with polkit authorization (never dd or sudo)",
-            "On-demand SHA-256 checksum display and post-write read-back byte verification",
+            i18n::tr("Strictly filters to removable USB/SD drives; internal and running-system disks are never offered"),
+            i18n::tr("Red danger confirmation with typed drive-model confirmation for drives larger than 64 GB"),
+            i18n::tr("Uses UDisks2 Block.OpenForRestore / OpenForBackup with polkit authorization (never dd or sudo)"),
+            i18n::tr("On-demand SHA-256 checksum display and post-write read-back byte verification"),
         ],
         shortcuts: &[
-            ("F5", "Refresh removable USB drives"),
-            ("Ctrl+V", "Paste image file path"),
-            ("Ctrl+C", "Copy SHA-256 or image path"),
-            ("F1", "About USB Image Writer"),
-            ("Esc", "Close window"),
+            ("F5", i18n::tr("Refresh removable USB drives")),
+            ("Ctrl+V", i18n::tr("Paste image file path")),
+            ("Ctrl+C", i18n::tr("Copy SHA-256 or image path")),
+            ("F1", i18n::tr("About USB Image Writer")),
+            ("Esc", i18n::tr("Close window")),
         ],
-        footer: "NFUA OS USB Image Writer (nfua-usbwriter)",
+        footer: i18n::tr("NFUA OS USB Image Writer (nfua-usbwriter)"),
     };
     dialogs::show_about_dialog(
         conn,
@@ -3023,6 +3121,7 @@ fn text_mode_for(s: FontSmoothing) -> TextMode {
 /// Run the standalone USB Image Writer 200% HiDPI X11 window (entry point for
 /// `nfua-usbwriter`, `nfua-diskmgmt --write-image`, and `nfua-diskmgmt --write-iso`).
 pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
+    i18n::reload_active_locale();
     let sock = writer_socket_path();
     let use_single_instance = !opts.standalone && opts.shot_path.is_none();
 
@@ -3095,10 +3194,10 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
     }
 
     let geom_store = WindowGeomStore::for_app(WRITER_APP).ok();
-    let default_w = px(520, scale) as u32;
-    let default_h = px(448, scale) as u32;
-    let min_w = px(480, scale) as u32;
-    let min_h = px(410, scale) as u32;
+    let default_w = px(580, scale) as u32;
+    let default_h = px(500, scale) as u32;
+    let min_w = px(520, scale) as u32;
+    let min_h = px(475, scale) as u32;
 
     let g = geom_store
         .as_ref()
@@ -3133,7 +3232,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
         }
     };
 
-    window_geom::set_window_title(&conn, zwin.window, WRITER_TITLE);
+    window_geom::set_window_title(&conn, zwin.window, i18n::tr(WRITER_TITLE));
     window_geom::set_wm_class(&conn, zwin.window, WRITER_APP, WRITER_APP);
     if let Some(ref xd) = xdnd {
         let _ = xd.advertise(&conn, zwin.window);
@@ -3150,7 +3249,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
         if opts.shot_modal.as_deref() == Some("writing") {
             st.writing = true;
             st.progress_frac = 0.42;
-            st.status_text = "Writing 1.68 GB of 4.00 GB \u{00b7} 31.2 MB/s \u{00b7} 1 min 14 s left".into();
+            st.status_text = i18n::tr("Writing 1.68 GB of 4.00 GB \u{00b7} 31.2 MB/s \u{00b7} 1 min 14 s left").into();
             let _ = render_writer_window(&mut surf, &mut text, &st, scale, &pal);
         }
         if let Some(parent) = shot_path.parent() {
@@ -3248,21 +3347,23 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                 } => {
                     st.phase = phase.clone();
                     if phase == "unmount" {
-                        st.status_text = "Unmounting...".into();
+                        st.status_text = i18n::tr("Unmounting...").into();
                     } else {
                         if total > 0 {
                             st.progress_frac = (done as f64 / total as f64).clamp(0.0, 1.0);
                         }
                         let verb = match phase.as_str() {
-                            "write" => "Writing",
-                            "flush" => "Finishing the write (flushing)",
-                            "verify" => "Verifying",
+                            "write" => i18n::tr("Writing"),
+                            "flush" => i18n::tr("Finishing the write (flushing)"),
+                            "verify" => i18n::tr("Verifying"),
                             other => other,
                         };
                         let mut bits = if phase == "flush" {
                             vec![format!("{verb}...")]
-                        } else {
+                        } else if i18n::current_locale() == "en" {
                             vec![format!("{verb} {} of {}", format_gb(done), format_gb(total))]
+                        } else {
+                            vec![format!("{verb}: {} / {}", format_gb(done), format_gb(total))]
                         };
                         let rt = rate_text(done, secs);
                         if !rt.is_empty() {
@@ -3279,7 +3380,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                 WorkerEvent::WriteFinished(res) => {
                     st.writing = false;
                     cancel_flag = None;
-                    st.status_text = res.message.clone();
+                    st.status_text = i18n::tr_dyn(&res.message).into_owned();
                     if res.ok {
                         st.progress_frac = 1.0;
                     }
@@ -3297,7 +3398,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                         if st.eject_after {
                             if let Some(dev) = written_dev.or_else(|| st.selected_drive.clone()) {
                                 st.can_eject = false;
-                                st.status_text = "Ejecting...".into();
+                                st.status_text = i18n::tr("Ejecting...").into();
                                 ejecting = true;
                                 let tx2 = tx.clone();
                                 let src2 = src.clone();
@@ -3314,19 +3415,23 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 let _ = surf.present(&conn, zwin.window, zwin.gc, depth);
                                 let _ = conn.flush();
                             };
-                            let prompt = format!(
-                                "{}\n\nEject the drive now?\nSafely unmounts partitions so you can unplug the drive.",
-                                res.message
-                            );
+                            let prompt = if i18n::current_locale() == "en" {
+                                format!(
+                                    "{}\n\nEject the drive now?\nSafely unmounts partitions so you can unplug the drive.",
+                                    res.message
+                                )
+                            } else {
+                                format!("{}\n\n{}?", i18n::tr_dyn(&res.message), i18n::tr("Eject"))
+                            };
                             if show_yes_no_modal(
                                 &conn,
                                 screen_num,
                                 zwin.window,
                                 &mut text,
-                                WRITER_TITLE,
+                                i18n::tr(WRITER_TITLE),
                                 &prompt,
-                                "Eject",
-                                "Not now",
+                                i18n::tr("Eject"),
+                                i18n::tr("Not now"),
                                 true,
                                 false,
                                 scale,
@@ -3335,7 +3440,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                             ) {
                                 if let Some(dev) = written_dev.or_else(|| st.selected_drive.clone()) {
                                     st.can_eject = false;
-                                    st.status_text = "Ejecting...".into();
+                                    st.status_text = i18n::tr("Ejecting...").into();
                                     ejecting = true;
                                     let tx2 = tx.clone();
                                     let src2 = src.clone();
@@ -3372,7 +3477,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                 }
                 WorkerEvent::Ejected { ok, msg } => {
                     ejecting = false;
-                    st.status_text = msg.clone();
+                    st.status_text = i18n::tr_dyn(&msg).into_owned();
                     if !ok {
                         let mut repaint_cb = || {
                             let _ = surf.present(&conn, zwin.window, zwin.gc, depth);
@@ -3383,7 +3488,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                             screen_num,
                             zwin.window,
                             &mut text,
-                            "Eject",
+                            i18n::tr("Eject"),
                             &msg,
                             None,
                             true,
@@ -3485,16 +3590,20 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 let _ = surf.present(&conn, zwin.window, zwin.gc, depth);
                                 let _ = conn.flush();
                             };
-                            let msg = format!("Stop writing? {NOT_USABLE}");
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Stop writing? {NOT_USABLE}")
+                            } else {
+                                format!("{}? {}", i18n::tr("Stop"), i18n::tr(NOT_USABLE))
+                            };
                             if show_yes_no_modal(
                                 &conn,
                                 screen_num,
                                 zwin.window,
                                 &mut text,
-                                WRITER_TITLE,
+                                i18n::tr(WRITER_TITLE),
                                 &msg,
-                                "Stop",
-                                "Keep writing",
+                                i18n::tr("Stop"),
+                                i18n::tr("Keep writing"),
                                 false,
                                 true,
                                 scale,
@@ -3503,7 +3612,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                             ) {
                                 if let Some(ref cf) = cancel_flag {
                                     cf.store(true, Ordering::Relaxed);
-                                    st.status_text = "Stopping...".into();
+                                    st.status_text = i18n::tr("Stopping...").into();
                                     need_repaint = true;
                                 }
                             }
@@ -3575,7 +3684,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                         WriterHit::ShaBtn if !st.hashing => {
                             if let Some(ref info) = st.image_info {
                                 st.hashing = true;
-                                st.sha_text = "Calculating...".into();
+                                st.sha_text = i18n::tr("Calculating...").into();
                                 let p = info.path.clone();
                                 let tx2 = tx.clone();
                                 thread::spawn(move || {
@@ -3596,14 +3705,14 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 items.push(
                                     MenuItem::action(
                                         "",
-                                        "No USB drive found: plug one in, then Refresh",
+                                        i18n::tr("No USB drive found: plug one in, then Refresh"),
                                     )
                                     .with_enabled(false),
                                 );
                             }
                             for d in &st.drives {
                                 let lbl = if let Some(ref why) = d.why_disabled {
-                                    format!("{} — {why}", d.label)
+                                    format!("{} \u{2014} {}", d.label, i18n::tr_dyn(why))
                                 } else {
                                     d.label.clone()
                                 };
@@ -3682,7 +3791,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 .or_else(|| st.selected_drive.clone());
                             if let Some(dev) = dev {
                                 st.can_eject = false;
-                                st.status_text = "Ejecting...".into();
+                                st.status_text = i18n::tr("Ejecting...").into();
                                 ejecting = true;
                                 let tx2 = tx.clone();
                                 let src2 = src.clone();
@@ -3702,16 +3811,20 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                     let _ = surf.present(&conn, zwin.window, zwin.gc, depth);
                                     let _ = conn.flush();
                                 };
-                                let msg = format!("Stop writing? {NOT_USABLE}");
+                                let msg = if i18n::current_locale() == "en" {
+                                    format!("Stop writing? {NOT_USABLE}")
+                                } else {
+                                    format!("{}? {}", i18n::tr("Stop"), i18n::tr(NOT_USABLE))
+                                };
                                 if show_yes_no_modal(
                                     &conn,
                                     screen_num,
                                     zwin.window,
                                     &mut text,
-                                    WRITER_TITLE,
+                                    i18n::tr(WRITER_TITLE),
                                     &msg,
-                                    "Stop",
-                                    "Keep writing",
+                                    i18n::tr("Stop"),
+                                    i18n::tr("Keep writing"),
                                     false,
                                     true,
                                     scale,
@@ -3720,7 +3833,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
                                 ) {
                                     if let Some(ref cf) = cancel_flag {
                                         cf.store(true, Ordering::Relaxed);
-                                        st.status_text = "Stopping...".into();
+                                        st.status_text = i18n::tr("Stopping...").into();
                                         need_repaint = true;
                                     }
                                 }
@@ -3896,13 +4009,18 @@ fn start_write_flow(
     let fresh_lay = match Layout::scan(src, false) {
         Ok(l) => l,
         Err(e) => {
+            let err_msg = if i18n::current_locale() == "en" {
+                format!("Could not read the disks: {e}")
+            } else {
+                format!("{}: {e}", i18n::tr("Error"))
+            };
             show_message_modal(
                 conn,
                 screen_num,
                 win,
                 text,
                 "Write Image",
-                &format!("Could not read the disks: {e}"),
+                &err_msg,
                 None,
                 true,
                 scale,
@@ -3954,7 +4072,7 @@ fn start_write_flow(
     }
 
     if !show_confirm_erase(conn, screen_num, win, text, &plan, scale, pal, &mut repaint_cb) {
-        st.status_text = "Not written.".into();
+        st.status_text = i18n::tr("Not written.").into();
         return;
     }
 
@@ -3964,9 +4082,9 @@ fn start_write_flow(
     st.last_result = None;
     st.progress_frac = 0.0;
     st.status_text = if !plan.unmounts.is_empty() {
-        "Unmounting...".into()
+        i18n::tr("Unmounting...").into()
     } else {
-        "Waiting for the password prompt...".into()
+        i18n::tr("Waiting for the password prompt...").into()
     };
 
     let cf = Arc::new(AtomicBool::new(false));

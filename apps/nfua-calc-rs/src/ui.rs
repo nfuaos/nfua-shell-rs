@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -19,6 +20,9 @@ use crate::engine::{
 };
 use crate::icons::{draw_circle_outline, draw_icon, fill_circle};
 use crate::settings::CalcSettings;
+
+type KeyCell<'a> = (&'a str, &'a str, Option<&'a str>, BtnKind, f32);
+type ProgToolItem<'a> = (&'a str, String, Option<&'a str>, i32, bool, bool);
 
 // ===========================================================================
 // Palette (NFUA OS Code C — Soft Fluent via `ModernTokens`)
@@ -37,13 +41,50 @@ pub struct Palette {
     pub disabled: (u8, u8, u8),
     pub key_disabled_bg: (u8, u8, u8),
     pub accent_light: (u8, u8, u8),
-    pub specular: (u8, u8, u8),
     pub track: (u8, u8, u8),
     pub danger_soft: (u8, u8, u8),
 }
 
 impl Palette {
     pub fn from_tokens(tok: ModernTokens) -> Self {
+        let accent_text_seed = if tok.is_light {
+            mix_rgb(tok.accent, (0, 0, 0), 0.12)
+        } else {
+            mix_rgb(tok.accent, (255, 255, 255), 0.18)
+        };
+        let mut accent_light = theme::ensure_visible_on_bg(accent_text_seed, tok.accent_soft, 4.5);
+        if theme::contrast_ratio_rgb(accent_light, tok.card) < 4.5 {
+            accent_light = theme::ensure_visible_on_bg(accent_light, tok.card, 4.5);
+        }
+        let ink_is_white = tok.accent_ink.0 > 128;
+        let eq_hover_cand = mix_rgb(
+            tok.accent,
+            (255, 255, 255),
+            if tok.is_light { 0.12 } else { 0.14 },
+        );
+        let eq_hover = if theme::contrast_ratio_rgb(tok.accent_ink, eq_hover_cand) >= 3.5 {
+            eq_hover_cand
+        } else {
+            mix_rgb(
+                tok.accent,
+                if ink_is_white { (0, 0, 0) } else { (255, 255, 255) },
+                0.10,
+            )
+        };
+        let eq_press_cand = mix_rgb(
+            tok.accent,
+            (0, 0, 0),
+            if tok.is_light { 0.14 } else { 0.18 },
+        );
+        let eq_press = if theme::contrast_ratio_rgb(tok.accent_ink, eq_press_cand) >= 3.5 {
+            eq_press_cand
+        } else {
+            mix_rgb(
+                tok.accent,
+                if ink_is_white { (0, 0, 0) } else { (255, 255, 255) },
+                0.10,
+            )
+        };
         if tok.is_light {
             Self {
                 tok,
@@ -51,13 +92,12 @@ impl Palette {
                 num_press: mix_rgb(tok.key_num, tok.border_strong, 0.50),
                 op_hover: mix_rgb(tok.key_op, tok.border, 0.65),
                 op_press: mix_rgb(tok.key_op, tok.border_strong, 0.55),
-                eq_hover: mix_rgb(tok.accent, (255, 255, 255), 0.12),
-                eq_press: mix_rgb(tok.accent, (0, 0, 0), 0.14),
+                eq_hover,
+                eq_press,
                 flat_press: mix_rgb(tok.hover, tok.border_strong, 0.45),
                 disabled: mix_rgb(tok.muted, tok.canvas, 0.45),
                 key_disabled_bg: mix_rgb(tok.key_op, tok.canvas, 0.50),
-                accent_light: mix_rgb(tok.accent, (0, 0, 0), 0.10),
-                specular: (255, 255, 255),
+                accent_light,
                 track: tok.sidebar,
                 danger_soft: mix_rgb(tok.card, tok.danger, 0.12),
             }
@@ -68,13 +108,12 @@ impl Palette {
                 num_press: mix_rgb(tok.hover, tok.card, 0.48),
                 op_hover: mix_rgb(tok.key_op, tok.hover, 0.82),
                 op_press: mix_rgb(tok.key_op, tok.canvas, 0.35),
-                eq_hover: mix_rgb(tok.accent, (255, 255, 255), 0.14),
-                eq_press: mix_rgb(tok.accent, (0, 0, 0), 0.18),
+                eq_hover,
+                eq_press,
                 flat_press: mix_rgb(tok.hover, tok.border_strong, 0.35),
                 disabled: mix_rgb(tok.muted, tok.canvas, 0.48),
                 key_disabled_bg: mix_rgb(tok.key_op, tok.canvas, 0.45),
-                accent_light: mix_rgb(tok.accent, (255, 255, 255), 0.18),
-                specular: mix_rgb(tok.key_num, (255, 255, 255), 0.08),
+                accent_light,
                 track: tok.sidebar,
                 danger_soft: mix_rgb(tok.card, tok.danger, 0.20),
             }
@@ -209,6 +248,24 @@ pub struct AppState {
     pub clip_has_content: bool,
 }
 
+pub fn category_label(cat: &str) -> &'static str {
+    match cat {
+        "Volume" => i18n::tr("Volume (measurement)"),
+        "Length" => i18n::tr("Length"),
+        "Weight and mass" => i18n::tr("Weight and mass"),
+        "Temperature" => i18n::tr("Temperature"),
+        "Energy" => i18n::tr("Energy"),
+        "Area" => i18n::tr("Area"),
+        "Speed" => i18n::tr("Speed"),
+        "Time" => i18n::tr("Time"),
+        "Power" => i18n::tr("Power (physics)"),
+        "Data" => i18n::tr("Data"),
+        "Pressure" => i18n::tr("Pressure"),
+        "Angle" => i18n::tr("Angle"),
+        _ => i18n::tr("Converter"),
+    }
+}
+
 impl AppState {
     pub fn from_settings(st: &CalcSettings, dark: bool) -> Self {
         let mut std_calc = StandardCalc::new();
@@ -293,12 +350,12 @@ impl AppState {
 
     pub fn title(&self) -> &str {
         match self.mode.as_str() {
-            "standard" => "Standard",
-            "scientific" => "Scientific",
-            "programmer" => "Programmer",
-            "currency" => "Currency",
-            "converter" => &self.conv.category,
-            _ => "Standard",
+            "standard" => i18n::tr("Standard"),
+            "scientific" => i18n::tr("Scientific"),
+            "programmer" => i18n::tr("Programmer"),
+            "currency" => i18n::tr("Currency"),
+            "converter" => category_label(&self.conv.category),
+            _ => i18n::tr("Standard"),
         }
     }
 
@@ -869,13 +926,13 @@ fn fit_logical_size(
 fn wrap_fit(
     text: &mut TextEngine,
     s: &str,
-    max_w_phys: i32,
-    max_h_phys: i32,
+    max_size: (i32, i32),
     start_logical: f32,
     min_logical: f32,
     scale: f32,
     role: FontRole,
 ) -> (f32, String) {
+    let (max_w_phys, max_h_phys) = max_size;
     let sz = fit_logical_size(text, s, max_w_phys, start_logical, min_logical, scale, role);
     if text.measure_width(s, sz, scale, role) <= max_w_phys || !s.contains(' ') {
         return (sz, s.to_string());
@@ -1118,9 +1175,6 @@ fn draw_key_button(
     if let Some(bc) = border_col {
         stroke_rounded_rect(surf, rx, ry, rw, rh, rad, bw, bc);
     }
-    if !pal.tok.is_light && kind == BtnKind::Num && enabled && !down && rw > rad * 2 + 4 {
-        surf.fill_rect(rx + rad, ry + bw, rw - rad * 2, bw, pal.specular);
-    }
     if checked_bar && matches!(kind, BtnKind::Op | BtnKind::Flat) {
         let ind_h = px(2.5, scale).max(2);
         let ind_w = (rw * 44 / 100)
@@ -1320,8 +1374,7 @@ fn draw_display(
     let (vsz, vtxt) = wrap_fit(
         text,
         value_text,
-        iw,
-        vr_h,
+        (iw, vr_h),
         max_val_logical,
         small,
         scale,
@@ -1363,7 +1416,7 @@ fn subscript_num(n: usize) -> String {
 /// Width of the header's History button (labelled on wide windows, icon only on narrow ones).
 fn history_pill_width(text: &mut TextEngine, labeled: bool, scale: f32) -> i32 {
     if labeled {
-        text.measure_width("History", 12.0, scale, FontRole::UiBold) + px(38.0, scale)
+        text.measure_width(i18n::tr("History"), 12.0, scale, FontRole::UiBold) + px(38.0, scale)
     } else {
         px(32.0, scale)
     }
@@ -1455,7 +1508,11 @@ pub fn render(
             action: HitAction::ToggleCompact, enabled: true, key_id: Some("ontop".into()),
         });
         if hov && !overlay_blocking {
-            tooltip = Some((hx + btn_sz / 2, hy + btn_sz + px(4.0, scale), "Back to full view (Alt+Down)"));
+            tooltip = Some((
+                hx + btn_sz / 2,
+                hy + btn_sz + px(4.0, scale),
+                i18n::tr("Back to full view (Alt+Down)"),
+            ));
         }
         hx += btn_sz + gap;
     }
@@ -1480,9 +1537,9 @@ pub fn render(
         });
         if hov && !overlay_blocking {
             let tip = if st.dark {
-                "Switch to Light theme"
+                i18n::tr("Switch to Light theme")
             } else {
-                "Switch to Dark theme"
+                i18n::tr("Switch to Dark theme")
             };
             tooltip = Some((tbx + btn_sz / 2, hy + btn_sz + px(4.0, scale), tip));
         }
@@ -1523,7 +1580,7 @@ pub fn render(
                 draw_icon(surf, "history", hbx + px(6.0, scale), hy, px(22.0, scale), btn_sz, scale, fg);
                 draw_aligned_text(
                     surf, text, hbx + px(28.0, scale), hy, h_w - px(34.0, scale), btn_sz,
-                    "History", 12.0, scale, FontRole::UiBold, fg, false,
+                    i18n::tr("History"), 12.0, scale, FontRole::UiBold, fg, false,
                 );
             } else {
                 draw_key_button(
@@ -1536,7 +1593,11 @@ pub fn render(
                 action: HitAction::ToggleOverlayHistory, enabled: true, key_id: Some("history".into()),
             });
             if hov && !overlay_blocking {
-                tooltip = Some((hbx + h_w / 2, hy + btn_sz + px(4.0, scale), "History (Ctrl+H)"));
+                tooltip = Some((
+                    hbx + h_w / 2,
+                    hy + btn_sz + px(4.0, scale),
+                    i18n::tr("History (Ctrl+H)"),
+                ));
             }
             right_x -= gap;
         }
@@ -1557,7 +1618,11 @@ pub fn render(
             action: HitAction::ToggleCompact, enabled: true, key_id: Some("ontop".into()),
         });
         if hov && !overlay_blocking {
-            tooltip = Some((obx + btn_sz / 2, hy + btn_sz + px(4.0, scale), "Keep on top (Alt+Up)"));
+            tooltip = Some((
+                obx + btn_sz / 2,
+                hy + btn_sz + px(4.0, scale),
+                i18n::tr("Keep on top (Alt+Up)"),
+            ));
         }
         right_x -= gap;
     } else if !st.compact && st.mode == "programmer" && right_x - btn_sz >= hx {
@@ -1578,7 +1643,11 @@ pub fn render(
             st.last_popup_anchor = (lbx, hy + btn_sz, btn_sz, btn_sz);
         }
         if hov && !overlay_blocking {
-            tooltip = Some((lbx + btn_sz / 2, hy + btn_sz + px(4.0, scale), "Programmer layout"));
+            tooltip = Some((
+                lbx + btn_sz / 2,
+                hy + btn_sz + px(4.0, scale),
+                i18n::tr("Programmer layout"),
+            ));
         }
         right_x -= gap;
     }
@@ -1592,14 +1661,19 @@ pub fn render(
     let avail_center = (right_x - hx).max(0);
     if mode_tabs {
         let seg_items_full = [
-            ("standard", "Standard", "mode_standard"),
-            ("scientific", "Scientific", "mode_scientific"),
-            ("programmer", "Programmer", "mode_programmer"),
+            ("standard", i18n::tr("Standard"), "mode_standard"),
+            ("scientific", i18n::tr("Scientific"), "mode_scientific"),
+            ("programmer", i18n::tr("Programmer"), "mode_programmer"),
         ];
+        let sci_short = if i18n::tr("Scientific") == "Scientific" {
+            "Sci"
+        } else {
+            i18n::tr("Scientific")
+        };
         let seg_items_short = [
-            ("standard", "Std", "mode_standard"),
-            ("scientific", "Sci", "mode_scientific"),
-            ("programmer", "Prog", "mode_programmer"),
+            ("standard", i18n::tr("Std"), "mode_standard"),
+            ("scientific", sci_short, "mode_scientific"),
+            ("programmer", i18n::tr("Prog"), "mode_programmer"),
         ];
         let seg_font = 11.5f32;
         let seg_pad = px(14.0, scale);
@@ -1655,7 +1729,8 @@ pub fn render(
                     pal.tok.muted
                 };
                 let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-                draw_centered_text(surf, text, sx, inner_y, sw, inner_h, lab, seg_font, scale, role, fg);
+                let ssz = fit_logical_size(text, lab, (sw - px(6.0, scale)).max(8), seg_font, 8.5, scale, role);
+                draw_centered_text(surf, text, sx, inner_y, sw, inner_h, lab, ssz, scale, role, fg);
                 hits.push(HitRect {
                     x: sx, y: seg_y, w: sw, h: seg_h,
                     action: HitAction::NavMode((*id).into()),
@@ -1681,7 +1756,7 @@ pub fn render(
             &title, tsz, scale, FontRole::UiBold, pal.tok.text, false,
         );
         if !st.compact && st.mode == "converter" {
-            let badge = "Converter";
+            let badge = i18n::tr("Converter");
             let bw_badge = text.measure_width(badge, 10.5, scale, FontRole::UiBold) + px(14.0, scale);
             let bx = hx + px(12.0, scale) + tw;
             if bx + bw_badge <= right_x {
@@ -1842,7 +1917,12 @@ fn render_standard(
     let disp_h = (rem * 3 / 13).max(disp_min);
     let key_h = (rem - disp_h).max(80);
 
-    let val_txt = st.std_calc.display();
+    let val_raw = st.std_calc.display();
+    let val_txt = if st.std_calc.error.is_some() {
+        i18n::tr_dyn(&val_raw).into_owned()
+    } else {
+        val_raw
+    };
     let expr_txt = st.std_calc.expression();
     st.last_display_rect =
         draw_display(surf, text, pal, scale, px0, py0, pw, disp_h, 44.0, 13.5, &val_txt, &expr_txt);
@@ -1859,7 +1939,7 @@ fn render_standard(
     }
 
     let kp_y = mem_y + mem_h + px(2.0, scale);
-    let rows: [[(&str, &str, Option<&str>, BtnKind, f32); 4]; 6] = [
+    let rows: [[KeyCell<'_>; 4]; 6] = [
         [
             ("pct", "%", None, BtnKind::Op, 0.32),
             ("ce", "CE", None, BtnKind::Op, 0.28),
@@ -1957,6 +2037,7 @@ fn draw_drop_button(
     rx: i32,
     ry: i32,
     rh: i32,
+    max_w: i32,
     label: &str,
     lead_icon: &str,
     enabled: bool,
@@ -1964,8 +2045,13 @@ fn draw_drop_button(
     hover: bool,
     down: bool,
 ) -> i32 {
-    let tw = drop_label_width(text, label, scale);
-    let w = tw + px(58.0, scale);
+    let nat_tw = drop_label_width(text, label, scale);
+    let nat_w = nat_tw + px(58.0, scale);
+    let w = nat_w.min(max_w.max(px(64.0, scale)));
+    let text_avail = (w - px(54.0, scale)).max(16);
+    let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+    let fsz = fit_logical_size(text, label, text_avail, 13.0, 9.0, scale, role);
+    let tw = text.measure_width(label, fsz, scale, role).min(text_avail);
     let bw = (1.0 * scale).round().max(1.0) as i32;
     let rad = ModernTokens::radius_px(pal.tok.r_pill, w, rh, scale);
     let bg = if !enabled {
@@ -1999,14 +2085,64 @@ fn draw_drop_button(
     stroke_rounded_rect(surf, rx, ry, w, rh, rad, bw, bcol);
     draw_icon(surf, lead_icon, rx + px(8.0, scale), ry, px(22.0, scale), rh, scale, fg);
     draw_aligned_text(
-        surf, text, rx + px(32.0, scale), ry, tw + px(4.0, scale), rh, label, 13.0, scale,
-        if active { FontRole::UiBold } else { FontRole::UiRegular }, fg, false,
+        surf, text, rx + px(32.0, scale), ry, tw + px(4.0, scale), rh, label, fsz, scale,
+        role, fg, false,
     );
     draw_icon(
         surf, "chevron", rx + px(32.0, scale) + tw + px(4.0, scale), ry, px(16.0, scale), rh,
         scale, fg,
     );
     w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_drop_tools_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    px0: i32,
+    pw: i32,
+    pad_x: i32,
+    gap: i32,
+    row_y: i32,
+    row_h: i32,
+    err: bool,
+    mx: i32,
+    my: i32,
+    pressed: Option<&str>,
+    tools: &[(&str, &str, &str, PopupKind)],
+    hits: &mut Vec<HitRect>,
+) {
+    let mut tx = px0 + pad_x;
+    let avail = (pw - 2 * pad_x - (tools.len().saturating_sub(1) as i32) * gap).max(128);
+    let nat_ws: Vec<i32> = tools
+        .iter()
+        .map(|(_, lab, _, _)| drop_button_width(text, lab, scale))
+        .collect();
+    let nat_sum: i32 = nat_ws.iter().sum();
+    for (idx, &(id, lab, ic, ref pk)) in tools.iter().enumerate() {
+        let cap_w = if nat_sum <= avail {
+            nat_ws[idx]
+        } else {
+            ((avail as i64 * nat_ws[idx] as i64) / nat_sum.max(1) as i64) as i32
+        };
+        let hov = !err && mx >= tx && mx < tx + cap_w && my >= row_y && my < row_y + row_h;
+        let down = !err && pressed == Some(id);
+        let active = st.popup == *pk;
+        let w_used = draw_drop_button(
+            surf, text, pal, scale, tx, row_y, row_h, cap_w, lab, ic, !err, active, hov, down,
+        );
+        if active {
+            st.last_popup_anchor = (tx, row_y + row_h + px(4.0, scale), w_used, row_h);
+        }
+        hits.push(HitRect {
+            x: tx, y: row_y, w: w_used, h: row_h,
+            action: HitAction::Key(id.into()), enabled: !err, key_id: Some(id.into()),
+        });
+        tx += w_used + gap;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2035,7 +2171,12 @@ fn render_scientific(
     let disp_h = (rem * 3 / 13).max(disp_min);
     let key_h = (rem - disp_h).max(100);
 
-    let val_txt = st.sci_calc.display();
+    let val_raw = st.sci_calc.display();
+    let val_txt = if st.sci_calc.error.is_some() {
+        i18n::tr_dyn(&val_raw).into_owned()
+    } else {
+        val_raw
+    };
     let expr_txt = st.sci_calc.expression();
     st.last_display_rect =
         draw_display(surf, text, pal, scale, px0, py0, pw, disp_h, 42.0, 13.5, &val_txt, &expr_txt);
@@ -2098,27 +2239,14 @@ fn render_scientific(
     // Tools row: Trigonometry + Function rounded pills
     let tools_y = mem_y + mem_h;
     let th = (tools_h - px(4.0, scale)).max(px(24.0, scale));
-    let mut tx = px0 + pad_x;
-    for (id, lab, ic, pk) in [
-        ("trig", "Trigonometry", "trig", PopupKind::SciTrig),
-        ("func", "Function", "function", PopupKind::SciFunc),
-    ] {
-        let est_w = drop_button_width(text, lab, scale);
-        let hov = !err && mx >= tx && mx < tx + est_w && my >= tools_y && my < tools_y + th;
-        let down = !err && pressed == Some(id);
-        let active = st.popup == pk;
-        let w_used = draw_drop_button(
-            surf, text, pal, scale, tx, tools_y, th, lab, ic, !err, active, hov, down,
-        );
-        if active {
-            st.last_popup_anchor = (tx, tools_y + th + px(4.0, scale), w_used, th);
-        }
-        hits.push(HitRect {
-            x: tx, y: tools_y, w: w_used, h: th,
-            action: HitAction::Key(id.into()), enabled: !err, key_id: Some(id.into()),
-        });
-        tx += w_used + gap;
-    }
+    let tools = [
+        ("trig", i18n::tr("Trigonometry"), "trig", PopupKind::SciTrig),
+        ("func", i18n::tr("Function"), "function", PopupKind::SciFunc),
+    ];
+    render_drop_tools_row(
+        surf, text, st, pal, scale, px0, pw, pad_x, gap, tools_y, th, err, mx, my, pressed,
+        &tools, hits,
+    );
 
     // 7x5 keypad
     let kp_y = tools_y + tools_h;
@@ -2129,7 +2257,7 @@ fn render_scientific(
         "(".to_string()
     };
     let s2 = st.sci_second;
-    let rows: [[(&str, &str, Option<&str>, BtnKind, f32); 5]; 7] = [
+    let rows: [[KeyCell<'_>; 5]; 7] = [
         [
             ("second", "2nd", None, BtnKind::Op, 0.30),
             ("pi", "π", None, BtnKind::Op, 0.36),
@@ -2258,7 +2386,12 @@ fn render_programmer(
     let disp_h = (rem * 2 / 12).max(disp_min);
     let pad_h = (rem - disp_h).max(100);
 
-    let val_txt = st.prog_calc.display();
+    let val_raw = st.prog_calc.display();
+    let val_txt = if st.prog_calc.error.is_some() {
+        i18n::tr_dyn(&val_raw).into_owned()
+    } else {
+        val_raw
+    };
     let expr_txt = st.prog_calc.expression();
     st.last_display_rect =
         draw_display(surf, text, pal, scale, px0, py0, pw, disp_h, 38.0, 13.5, &val_txt, &expr_txt);
@@ -2314,7 +2447,7 @@ fn render_programmer(
         let vx = rrx + px(56.0, scale);
         let vw = (rrw - px(64.0, scale)).max(20);
         let (sz, shown) = if i == 3 && bin_lines == 2 {
-            wrap_fit(text, &txt, vw, rh, 14.0, 9.5, scale, FontRole::UiRegular)
+            wrap_fit(text, &txt, (vw, rh), 14.0, 9.5, scale, FontRole::UiRegular)
         } else {
             (fit_logical_size(text, &txt, vw, 14.0, 7.0, scale, FontRole::UiRegular), txt)
         };
@@ -2336,7 +2469,7 @@ fn render_programmer(
     // Tool row 1 (rounded segmented strip)
     let tool_y = bases_y + bases_h;
     let t1_h = (tool_h - px(4.0, scale)).max(px(24.0, scale));
-    let mut tool_items: Vec<(&str, String, Option<&str>, i32, bool, bool)> = Vec::new();
+    let mut tool_items: Vec<ProgToolItem<'_>> = Vec::new();
     if st.prog_cur_layout != "bits" {
         tool_items.push(("keypad_full", String::new(), Some("keypad"), 1, true, st.prog_pad_index == 0));
         tool_items.push(("keypad_bits", String::new(), Some("bits"), 1, true, st.prog_pad_index == 1));
@@ -2382,27 +2515,14 @@ fn render_programmer(
     if !wide {
         let t2y = tool_y + tool_h;
         let t2h = (tool2_h - px(4.0, scale)).max(px(24.0, scale));
-        let mut tx = px0 + pad_x;
-        for (id, lab, ic, pk) in [
-            ("bitwise", "Bitwise", "bitwise", PopupKind::ProgBitwise),
-            ("bitshift", "Bit shift", "bitshift", PopupKind::ProgBitshift),
-        ] {
-            let est_w = drop_button_width(text, lab, scale);
-            let hov = !err && mx >= tx && mx < tx + est_w && my >= t2y && my < t2y + t2h;
-            let down = !err && pressed == Some(id);
-            let active = st.popup == pk;
-            let used = draw_drop_button(
-                surf, text, pal, scale, tx, t2y, t2h, lab, ic, !err, active, hov, down,
-            );
-            if active {
-                st.last_popup_anchor = (tx, t2y + t2h + px(4.0, scale), used, t2h);
-            }
-            hits.push(HitRect {
-                x: tx, y: t2y, w: used, h: t2h,
-                action: HitAction::Key(id.into()), enabled: !err, key_id: Some(id.into()),
-            });
-            tx += used + gap;
-        }
+        let tools2 = [
+            ("bitwise", i18n::tr("Bitwise"), "bitwise", PopupKind::ProgBitwise),
+            ("bitshift", i18n::tr("Bit shift"), "bitshift", PopupKind::ProgBitshift),
+        ];
+        render_drop_tools_row(
+            surf, text, st, pal, scale, px0, pw, pad_x, gap, t2y, t2h, err, mx, my, pressed,
+            &tools2, hits,
+        );
     }
 
     // Padrow: keypad and/or bitpad
@@ -2427,7 +2547,7 @@ fn render_programmer(
         } else {
             "(".to_string()
         };
-        let rows: [[(&str, &str, Option<&str>, BtnKind, f32); 5]; 6] = [
+        let rows: [[KeyCell<'_>; 5]; 6] = [
             [
                 ("A", "A", None, BtnKind::Num, 0.36),
                 ("lsh", lsh_lab, None, BtnKind::Op, 0.30),
@@ -2500,11 +2620,20 @@ fn render_programmer(
                 });
             }
             let shifts = [
-                ("arithmetic", "Arithmetic\nshift"),
-                ("logical", "Logical\nshift"),
-                ("rotate", "Rotate\ncircular"),
-                ("rotate_carry", "Rotate\nthrough carry"),
+                ("arithmetic", i18n::tr("Arithmetic\nshift")),
+                ("logical", i18n::tr("Logical\nshift")),
+                ("rotate", i18n::tr("Rotate\ncircular")),
+                ("rotate_carry", i18n::tr("Rotate\nthrough carry")),
             ];
+            let shift_fit_ref = shifts
+                .iter()
+                .map(|(_, l)| *l)
+                .max_by_key(|l| {
+                    l.split('\n')
+                        .map(|part| text.measure_width(part, 13.0, scale, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0)
+                });
             let shift_inner_h = (pad_h - pad_b - 3 * gap).max(24);
             let bx = kp_x + kp_left + inner_w / ncols + gap;
             let bx2 = kp_x + kp_left + (inner_w * 2) / ncols + gap;
@@ -2517,7 +2646,7 @@ fn render_programmer(
                 let hov = mx >= bx && mx < bx + bw && my >= by && my < by + bh;
                 draw_key_button(
                     surf, text, pal, scale, bx, by, bw, bh, lab, None,
-                    BtnKind::Op, 0.25, Some(13.0), Some("Rotate\nthrough carry"), true, chk,
+                    BtnKind::Op, 0.25, Some(13.0), shift_fit_ref, true, chk,
                     None, hov, false,
                 );
                 hits.push(HitRect {
@@ -2740,7 +2869,10 @@ fn render_converter(
     let kp_h = (rem - 2 * card_h).max(120);
 
     let vals = [st.conv.input_text(), st.conv.output_text()];
-    let units = [st.conv.src().to_string(), st.conv.dst().to_string()];
+    let units = [
+        i18n::tr_dyn(st.conv.src()).into_owned(),
+        i18n::tr_dyn(st.conv.dst()).into_owned(),
+    ];
     let cw = (pw - 2 * pad_x).max(32);
     let cx = px0 + pad_x;
     let mut y = py0 + top_pad;
@@ -2855,8 +2987,8 @@ fn render_currency(
         },
     ];
     let names = [
-        currency_name(&st.cur.src).to_string(),
-        currency_name(&st.cur.dst).to_string(),
+        i18n::tr_dyn(currency_name(&st.cur.src)).into_owned(),
+        i18n::tr_dyn(currency_name(&st.cur.dst)).into_owned(),
     ];
     let has_rec = st.cur.rec.is_some();
     let cw = (pw - 2 * pad_x).max(32);
@@ -2923,7 +3055,7 @@ fn render_currency(
     fill_rounded_rect(surf, cx, y, cw, info_h, r_info, pal.track);
     stroke_rounded_rect(surf, cx, y, cw, info_h, r_info, bw_stroke, pal.tok.border);
 
-    let link_txt = "Update rates";
+    let link_txt = i18n::tr("Update rates");
     let upd_w = text.measure_width(link_txt, 11.5, scale, FontRole::UiBold) + px(22.0, scale);
     let upd_h = px(28.0, scale);
     let upd_x = cx + cw - px(10.0, scale) - upd_w;
@@ -2964,25 +3096,26 @@ fn render_currency(
     let rate_l = st.cur.rate_line();
     let upd_l = if let Some(ref rec) = st.cur.rec {
         if !rec.date.is_empty() {
-            format!("Updated {}", rec.date)
+            let upd_word = i18n::tr("Updated (cached)").split_whitespace().next().unwrap_or("Updated");
+            format!("{upd_word} {}", rec.date)
         } else {
-            "Updated (cached)".to_string()
+            i18n::tr("Updated (cached)").to_string()
         }
     } else {
         String::new()
     };
     let err_l = match st.cur.status.as_str() {
-        "updating" => "Updating rates...",
+        "updating" => i18n::tr("Updating rates..."),
         "failed" => {
             if st.cur.rec.is_some() {
-                crate::engine::CURRENCY_ERR_UPDATE
+                i18n::tr(crate::engine::CURRENCY_ERR_UPDATE)
             } else {
-                crate::engine::CURRENCY_ERR_NONE
+                i18n::tr(crate::engine::CURRENCY_ERR_NONE)
             }
         }
         _ => {
             if st.cur.rec.is_none() {
-                crate::engine::CURRENCY_ERR_NONE
+                i18n::tr(crate::engine::CURRENCY_ERR_NONE)
             } else {
                 ""
             }
@@ -3024,7 +3157,7 @@ fn render_conv_keypad(
     flash: Option<&str>,
     hits: &mut Vec<HitRect>,
 ) {
-    let rows: [[(&str, &str, Option<&str>, BtnKind, f32); 3]; 5] = [
+    let rows: [[KeyCell<'_>; 3]; 5] = [
         [
             ("", "", None, BtnKind::Flat, 0.36),
             ("ce", "CE", None, BtnKind::Op, 0.28),
@@ -3137,9 +3270,9 @@ fn render_side_panel(
 
     if count == 0 {
         let msg = if is_hist {
-            "There's no history yet"
+            i18n::tr("There's no history yet")
         } else {
-            "There's nothing saved in memory"
+            i18n::tr("There's nothing saved in memory")
         };
         let mpad = px(16.0, scale);
         let msz = fit_logical_size(
@@ -3178,10 +3311,6 @@ fn render_side_panel(
             let card_bcol = if hov { pal.tok.border_strong } else { pal.tok.border };
             fill_rounded_rect(surf, cx, iy, cw, card_h, r_card, card_bg);
             stroke_rounded_rect(surf, cx, iy, cw, card_h, r_card, bw, card_bcol);
-            if !pal.tok.is_light && !hov && cw > r_card * 2 + 4 {
-                let spec = mix_rgb(pal.tok.card, (255, 255, 255), 0.06);
-                surf.fill_rect(cx + r_card, iy + bw, cw - r_card * 2, bw, spec);
-            }
 
             let ix = cx + px(12.0, scale);
             let iw = (cw - px(24.0, scale)).max(20);
@@ -3302,9 +3431,9 @@ fn render_side_panel(
     // Header content (docked segmented tabs OR overlay title + close pill)
     if docked {
         let tabs: Vec<(&str, &str)> = if st.has_history() {
-            vec![("history", "History"), ("memory", "Memory")]
+            vec![("history", i18n::tr("History")), ("memory", i18n::tr("Memory"))]
         } else {
-            vec![("memory", "Memory")]
+            vec![("memory", i18n::tr("Memory"))]
         };
         let pad_x = px(10.0, scale);
         let seg_h = px(30.0, scale);
@@ -3339,9 +3468,11 @@ fn render_side_panel(
             } else {
                 pal.tok.muted
             };
+            let t_role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+            let tsz = fit_logical_size(text, lab, (tw - px(8.0, scale)).max(12), 12.5, 9.0, scale, t_role);
             draw_centered_text(
-                surf, text, tx, iy, tw, ih, lab, 12.5, scale,
-                if active { FontRole::UiBold } else { FontRole::UiRegular }, fg,
+                surf, text, tx, iy, tw, ih, lab, tsz, scale,
+                t_role, fg,
             );
             hits.push(HitRect {
                 x: tx, y: seg_y, w: tw, h: seg_h,
@@ -3349,7 +3480,7 @@ fn render_side_panel(
             });
         }
     } else {
-        let title = if is_hist { "History" } else { "Memory" };
+        let title = if is_hist { i18n::tr("History") } else { i18n::tr("Memory") };
         draw_aligned_text(
             surf, text, rx + px(14.0, scale), ry, rw - px(54.0, scale), hdr_h,
             title, 14.5, scale, FontRole::UiBold, pal.tok.text, false,
@@ -3375,7 +3506,7 @@ fn render_side_panel(
 
     // Clear pill button at bottom right (when non-empty)
     if count > 0 {
-        let clear_lab = "Clear";
+        let clear_lab = i18n::tr("Clear");
         let clear_h = px(32.0, scale);
         let clear_w = text.measure_width(clear_lab, 12.5, scale, FontRole::UiBold) + px(42.0, scale);
         let trx = rx + rw - px(10.0, scale) - clear_w;
@@ -3417,10 +3548,6 @@ fn draw_popup_card(
     let r = ModernTokens::radius_px(pal.tok.r_card, w, h, scale);
     fill_rounded_rect(surf, x, y, w, h, r, pal.tok.card);
     stroke_rounded_rect(surf, x, y, w, h, r, bw, pal.tok.border_strong);
-    if !pal.tok.is_light && w > r * 2 + 4 {
-        let spec = mix_rgb(pal.tok.card, (255, 255, 255), 0.06);
-        surf.fill_rect(x + r, y + bw, w - r * 2, bw, spec);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3567,13 +3694,19 @@ fn render_popup(
         }
         PopupKind::ProgBitshift => {
             let rows = [
-                ("arithmetic", "Arithmetic shift"),
-                ("logical", "Logical shift"),
-                ("rotate", "Rotate circular shift"),
-                ("rotate_carry", "Rotate through carry circular shift"),
+                ("arithmetic", i18n::tr("Arithmetic shift")),
+                ("logical", i18n::tr("Logical shift")),
+                ("rotate", i18n::tr("Rotate circular shift")),
+                ("rotate_carry", i18n::tr("Rotate through carry circular shift")),
             ];
             let rh = px(38.0, scale);
-            let (x, y, w, h) = clamp_box(ax, ay, px(324.0, scale), rh * 4 + 2 * pad);
+            let max_lw = rows
+                .iter()
+                .map(|(_, lab)| text.measure_width(lab, 13.5, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(0);
+            let mw = (max_lw + px(58.0, scale)).max(px(324.0, scale));
+            let (x, y, w, h) = clamp_box(ax, ay, mw, rh * 4 + 2 * pad);
             draw_popup_card(surf, x, y, w, h, scale, pal);
             hits.push(HitRect { x, y, w, h, action: HitAction::PopupBody, enabled: true, key_id: None });
             for (i, (id, lab)) in rows.iter().enumerate() {
@@ -3591,13 +3724,19 @@ fn render_popup(
         }
         PopupKind::ProgLayouts => {
             let rows = [
-                ("auto", "Automatic (by width)"),
-                ("narrow", "Narrow (compact)"),
-                ("wide", "Wide: bitwise and shift keys"),
-                ("bits", "Wide with bit keypad"),
+                ("auto", i18n::tr("Automatic (by width)")),
+                ("narrow", i18n::tr("Narrow (compact)")),
+                ("wide", i18n::tr("Wide: bitwise and shift keys")),
+                ("bits", i18n::tr("Wide with bit keypad")),
             ];
             let rh = px(38.0, scale);
-            let (x, y, w, h) = clamp_box(ax, ay, px(304.0, scale), rh * 4 + 2 * pad);
+            let max_lw = rows
+                .iter()
+                .map(|(_, lab)| text.measure_width(lab, 13.5, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(0);
+            let mw = (max_lw + px(58.0, scale)).max(px(304.0, scale));
+            let (x, y, w, h) = clamp_box(ax, ay, mw, rh * 4 + 2 * pad);
             draw_popup_card(surf, x, y, w, h, scale, pal);
             hits.push(HitRect { x, y, w, h, action: HitAction::PopupBody, enabled: true, key_id: None });
             for (i, (id, lab)) in rows.iter().enumerate() {
@@ -3618,9 +3757,15 @@ fn render_popup(
             let cur = if which == 0 { st.conv.src() } else { st.conv.dst() };
             let rh = px(34.0, scale);
             let vis = names.len().min(10) as i32;
+            let max_uw = names
+                .iter()
+                .map(|n| text.measure_width(&i18n::tr_dyn(n), 14.0, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(0);
+            let want_w = (max_uw + px(48.0, scale)).clamp(px(240.0, scale), px(360.0, scale));
             let (x, y, w, h) = clamp_box(
                 ax, ay - rh * 2,
-                px(240.0, scale).max((win_w - px(20.0, scale)).min(px(320.0, scale))),
+                want_w.min((win_w - px(20.0, scale)).max(px(240.0, scale))),
                 vis * rh + 2 * pad,
             );
             draw_popup_card(surf, x, y, w, h, scale, pal);
@@ -3656,10 +3801,14 @@ fn render_popup(
                         bar_w / 2, pal.tok.accent,
                     );
                 }
+                let u_label = i18n::tr_dyn(name);
+                let u_role = if selected { FontRole::UiBold } else { FontRole::UiRegular };
+                let u_w = (rw_in - px(20.0, scale)).max(16);
+                let usz = fit_logical_size(text, &u_label, u_w, 14.0, 9.5, scale, u_role);
                 draw_aligned_text(
-                    surf, text, rx_in + px(14.0, scale), vt, rw_in - px(20.0, scale), vh,
-                    name, 14.0, scale,
-                    if selected { FontRole::UiBold } else { FontRole::UiRegular },
+                    surf, text, rx_in + px(14.0, scale), vt, u_w, vh,
+                    &u_label, usz, scale,
+                    u_role,
                     if selected { pal.accent_light } else { pal.tok.text }, false,
                 );
                 hits.push(HitRect {
@@ -3701,13 +3850,15 @@ fn render_popup(
         }
         PopupKind::CurPicker(which) => {
             let all = st.cur.codes();
-            let q = st.cur_search.trim().to_ascii_lowercase();
+            let q = st.cur_search.trim().to_lowercase();
             let shown: Vec<String> = all
                 .into_iter()
                 .filter(|c| {
+                    let en_name = currency_name(c);
                     q.is_empty()
-                        || currency_name(c).to_ascii_lowercase().contains(&q)
-                        || c.to_ascii_lowercase() == q
+                        || en_name.to_lowercase().contains(&q)
+                        || i18n::tr_dyn(en_name).to_lowercase().contains(&q)
+                        || c.to_lowercase() == q
                 })
                 .collect();
             let cur = if which == 0 { &st.cur.src } else { &st.cur.dst };
@@ -3729,7 +3880,7 @@ fn render_popup(
             fill_rounded_rect(surf, sx, sy, sw, search_h, r_in, pal.tok.canvas);
             stroke_rounded_rect(surf, sx, sy, sw, search_h, r_in, bw, pal.tok.accent);
             let (stxt, scol) = if st.cur_search.is_empty() {
-                ("Search currency...", pal.tok.muted)
+                (i18n::tr("Search currency..."), pal.tok.muted)
             } else {
                 (st.cur_search.as_str(), pal.tok.text)
             };
@@ -3769,10 +3920,14 @@ fn render_popup(
                         bar_w / 2, pal.tok.accent,
                     );
                 }
+                let cname = i18n::tr_dyn(currency_name(code));
+                let crole = if selected { FontRole::UiBold } else { FontRole::UiRegular };
+                let cw_avail = (rw_in - px(20.0, scale)).max(16);
+                let csz = fit_logical_size(text, &cname, cw_avail, 14.0, 9.5, scale, crole);
                 draw_aligned_text(
-                    surf, text, rx_in + px(14.0, scale), vt, rw_in - px(20.0, scale), vh,
-                    currency_name(code), 14.0, scale,
-                    if selected { FontRole::UiBold } else { FontRole::UiRegular },
+                    surf, text, rx_in + px(14.0, scale), vt, cw_avail, vh,
+                    &cname, csz, scale,
+                    crole,
                     if selected { pal.accent_light } else { pal.tok.text }, false,
                 );
                 hits.push(HitRect {
@@ -3814,13 +3969,18 @@ fn render_popup(
         }
         PopupKind::ContextMenu(cx, cy) => {
             let items = [
-                ("Copy", HitAction::CtxCopy, true),
-                ("Paste", HitAction::CtxPaste, st.clip_has_content),
-                ("About / Shortcuts (F1)", HitAction::CtxAbout, true),
+                (i18n::tr("Copy"), HitAction::CtxCopy, true),
+                (i18n::tr("Paste"), HitAction::CtxPaste, st.clip_has_content),
+                (i18n::tr("About / Shortcuts (F1)"), HitAction::CtxAbout, true),
             ];
             let rh = px(32.0, scale);
             let cpad = px(6.0, scale);
-            let mw = px(208.0, scale);
+            let max_lw = items
+                .iter()
+                .map(|(lab, _, _)| text.measure_width(lab, 13.5, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let mw = (max_lw + px(34.0, scale)).max(px(208.0, scale));
             let mh = rh * (items.len() as i32) + 2 * cpad;
             let (x, y, w, h) = clamp_box(cx, cy, mw, mh);
             draw_popup_card(surf, x, y, w, h, scale, pal);
@@ -3879,10 +4039,13 @@ fn draw_radio_row(
     if checked {
         fill_circle(surf, cx, cy, px(3.5, scale), pal.tok.accent);
     }
+    let rrole = if checked { FontRole::UiBold } else { FontRole::UiRegular };
+    let rmax_w = (rw - px(38.0, scale)).max(24);
+    let rsz = fit_logical_size(text, label, rmax_w, 13.5, 9.5, scale, rrole);
     draw_aligned_text(
-        surf, text, rx + px(34.0, scale), ry, rw - px(38.0, scale), rh,
-        label, 13.5, scale,
-        if checked { FontRole::UiBold } else { FontRole::UiRegular },
+        surf, text, rx + px(34.0, scale), ry, rmax_w, rh,
+        label, rsz, scale,
+        rrole,
         if checked { pal.accent_light } else { pal.tok.text }, false,
     );
 }
@@ -3964,11 +4127,12 @@ fn render_nav(
                 NavRow::Head(lbl) => {
                     draw_aligned_text(
                         surf, text, px(16.0, scale), cy, nw - px(24.0, scale), rh,
-                        lbl, 12.0, scale, FontRole::UiBold, pal.tok.muted, false,
+                        i18n::tr(lbl), 12.0, scale, FontRole::UiBold, pal.tok.muted, false,
                     );
                 }
                 NavRow::Mode(lbl, ic) => {
                     let low = lbl.to_ascii_lowercase();
+                    let disp = i18n::tr(lbl);
                     let sel = st.mode == low;
                     let rhov = mx >= row_x && mx < row_x + row_w && my >= vt && my < vb;
                     let r_item = ModernTokens::radius_px(pal.tok.r_tile, row_w, rh, scale);
@@ -3987,9 +4151,12 @@ fn render_nav(
                     }
                     let fg = if sel { pal.accent_light } else { pal.tok.text };
                     draw_icon(surf, ic, row_x + px(10.0, scale), cy, px(28.0, scale), rh, scale, fg);
+                    let nrole = if sel { FontRole::UiBold } else { FontRole::UiRegular };
+                    let nw_avail = (row_w - px(52.0, scale)).max(24);
+                    let nsz = fit_logical_size(text, disp, nw_avail, 14.0, 10.0, scale, nrole);
                     draw_aligned_text(
-                        surf, text, row_x + px(46.0, scale), cy, row_w - px(52.0, scale), rh,
-                        lbl, 14.0, scale, if sel { FontRole::UiBold } else { FontRole::UiRegular }, fg, false,
+                        surf, text, row_x + px(46.0, scale), cy, nw_avail, rh,
+                        disp, nsz, scale, nrole, fg, false,
                     );
                     hits.push(HitRect {
                         x: row_x, y: vt, w: row_w, h: vb - vt,
@@ -3997,6 +4164,7 @@ fn render_nav(
                     });
                 }
                 NavRow::Conv(cat) => {
+                    let disp = category_label(cat);
                     let sel = st.mode == "converter" && st.conv.category == *cat;
                     let rhov = mx >= row_x && mx < row_x + row_w && my >= vt && my < vb;
                     let r_item = ModernTokens::radius_px(pal.tok.r_tile, row_w, rh, scale);
@@ -4015,9 +4183,12 @@ fn render_nav(
                     }
                     let fg = if sel { pal.accent_light } else { pal.tok.text };
                     draw_icon(surf, "ruler", row_x + px(10.0, scale), cy, px(28.0, scale), rh, scale, fg);
+                    let crole = if sel { FontRole::UiBold } else { FontRole::UiRegular };
+                    let cw_avail = (row_w - px(52.0, scale)).max(24);
+                    let csz = fit_logical_size(text, disp, cw_avail, 14.0, 10.0, scale, crole);
                     draw_aligned_text(
-                        surf, text, row_x + px(46.0, scale), cy, row_w - px(52.0, scale), rh,
-                        cat, 14.0, scale, if sel { FontRole::UiBold } else { FontRole::UiRegular }, fg, false,
+                        surf, text, row_x + px(46.0, scale), cy, cw_avail, rh,
+                        disp, csz, scale, crole, fg, false,
                     );
                     hits.push(HitRect {
                         x: row_x, y: vt, w: row_w, h: vb - vt,
@@ -4071,7 +4242,7 @@ fn render_nav(
     );
     draw_aligned_text(
         surf, text, pad_x + btn_sz + px(10.0, scale), 0, nw - pad_x - btn_sz - px(16.0, scale), hdr_h,
-        "Calculator", 15.0, scale, FontRole::UiBold, pal.tok.text, false,
+        i18n::tr("Calculator"), 15.0, scale, FontRole::UiBold, pal.tok.text, false,
     );
     hits.push(HitRect {
         x: pad_x, y: btn_y, w: btn_sz, h: btn_sz,
@@ -4085,7 +4256,7 @@ fn render_nav(
     let lbl_h = px(18.0, scale);
     draw_aligned_text(
         surf, text, tpad, ty, nw - 2 * tpad, lbl_h,
-        "Theme", 12.0, scale, FontRole::UiBold, pal.tok.muted, false,
+        i18n::tr("Theme"), 12.0, scale, FontRole::UiBold, pal.tok.muted, false,
     );
     let pill_y = ty + lbl_h + px(6.0, scale);
     let pill_h = px(30.0, scale);
@@ -4099,9 +4270,9 @@ fn render_nav(
     let inner_ph = (pill_h - 2 * pin).max(8);
     let inner_py = pill_y + pin;
     let pills = [
-        ("auto", "Auto", "theme_auto"),
-        ("light", "Light", "theme_light"),
-        ("dark", "Dark", "theme_dark"),
+        ("auto", i18n::tr("Auto"), "theme_auto"),
+        ("light", i18n::tr("Light"), "theme_light"),
+        ("dark", i18n::tr("Dark"), "theme_dark"),
     ];
     for (i, (id, lab, kid)) in pills.iter().enumerate() {
         let bx = tpad + pin + (pills_avail * i as i32) / 3;
@@ -4122,9 +4293,11 @@ fn render_nav(
         } else {
             pal.tok.muted
         };
+        let trole = if active { FontRole::UiBold } else { FontRole::UiRegular };
+        let tsz = fit_logical_size(text, lab, (pwid - px(6.0, scale)).max(12), 12.0, 9.0, scale, trole);
         draw_centered_text(
-            surf, text, bx, inner_py, pwid, inner_ph, lab, 12.0, scale,
-            if active { FontRole::UiBold } else { FontRole::UiRegular }, fg,
+            surf, text, bx, inner_py, pwid, inner_ph, lab, tsz, scale,
+            trole, fg,
         );
         hits.push(HitRect {
             x: bx, y: pill_y, w: pwid, h: pill_h,
@@ -4143,9 +4316,12 @@ fn render_nav(
         fill_rounded_rect(surf, row_x, ay, row_w, ah, r_ab, pal.tok.hover);
     }
     draw_icon(surf, "info", row_x + px(10.0, scale), ay, px(28.0, scale), ah, scale, pal.tok.text);
+    let about_lbl = i18n::tr("About (F1)");
+    let about_avail = (row_w - px(52.0, scale)).max(24);
+    let about_sz = fit_logical_size(text, about_lbl, about_avail, 13.5, 10.0, scale, FontRole::UiRegular);
     draw_aligned_text(
-        surf, text, row_x + px(46.0, scale), ay, row_w - px(52.0, scale), ah,
-        "About (F1)", 13.5, scale, FontRole::UiRegular, pal.tok.text, false,
+        surf, text, row_x + px(46.0, scale), ay, about_avail, ah,
+        about_lbl, about_sz, scale, FontRole::UiRegular, pal.tok.text, false,
     );
     hits.push(HitRect {
         x: row_x, y: ay, w: row_w, h: ah,
@@ -4168,7 +4344,7 @@ fn render_about(
     mouse: (i32, i32),
     hits: &mut Vec<HitRect>,
 ) {
-    let dw = px(332.0, scale).min(win_w - px(16.0, scale)).max(240);
+    let dw = px(384.0, scale).min(win_w - px(16.0, scale)).max(240);
     let dh = px(432.0, scale).min(win_h - px(16.0, scale)).max(260);
     let x = (win_w - dw) / 2;
     let y = (win_h - dh) / 2;
@@ -4177,10 +4353,6 @@ fn render_about(
 
     fill_rounded_rect(surf, x, y, dw, dh, r_mod, pal.tok.card);
     stroke_rounded_rect(surf, x, y, dw, dh, r_mod, bw, pal.tok.border_strong);
-    if !pal.tok.is_light && dw > r_mod * 2 + 4 {
-        let spec = mix_rgb(pal.tok.card, (255, 255, 255), 0.06);
-        surf.fill_rect(x + r_mod, y + bw, dw - r_mod * 2, bw, spec);
-    }
     hits.push(HitRect { x, y, w: dw, h: dh, action: HitAction::PopupBody, enabled: true, key_id: None });
 
     let pad = px(18.0, scale);
@@ -4188,13 +4360,18 @@ fn render_about(
     // Canonical NFUA 3x3 sharp-corner emblem (Rule #1: strict 90 deg sharp corners)
     surf.draw_nfua_logo_3x3(x + pad, y + pad, logo_sz);
 
+    let title_lbl = i18n::tr("NFUA OS Calculator");
+    let title_avail = (dw - pad * 2 - logo_sz - px(12.0, scale)).max(40);
+    let title_sz = fit_logical_size(text, title_lbl, title_avail, 16.0, 11.5, scale, FontRole::UiBold);
     draw_aligned_text(
-        surf, text, x + pad + logo_sz + px(12.0, scale), y + pad, dw - pad * 2 - logo_sz,
-        px(20.0, scale), "NFUA OS Calculator", 16.0, scale, FontRole::UiBold, pal.tok.text, false,
+        surf, text, x + pad + logo_sz + px(12.0, scale), y + pad, title_avail,
+        px(20.0, scale), title_lbl, title_sz, scale, FontRole::UiBold, pal.tok.text, false,
     );
+    let sub_lbl = i18n::tr("Native Rust Engine · Soft Fluent");
+    let sub_sz = fit_logical_size(text, sub_lbl, title_avail, 12.0, 9.5, scale, FontRole::UiRegular);
     draw_aligned_text(
         surf, text, x + pad + logo_sz + px(12.0, scale), y + pad + px(20.0, scale),
-        dw - pad * 2 - logo_sz, px(16.0, scale), "Native Rust Engine · Soft Fluent", 12.0, scale,
+        title_avail, px(16.0, scale), sub_lbl, sub_sz, scale,
         FontRole::UiRegular, pal.tok.muted, false,
     );
 
@@ -4204,7 +4381,7 @@ fn render_about(
 
     draw_aligned_text(
         surf, text, x + pad, cy, dw - 2 * pad, px(20.0, scale),
-        "Keyboard Shortcuts", 13.5, scale, FontRole::UiBold, pal.tok.text, false,
+        i18n::tr("Keyboard Shortcuts"), 13.5, scale, FontRole::UiBold, pal.tok.text, false,
     );
     cy += px(24.0, scale);
 
@@ -4222,28 +4399,32 @@ fn render_about(
         ("F3 / F4 / F5 (Sci)", "DEG / RAD / GRAD"),
     ];
     let row_h = px(22.0, scale);
-    let key_col = px(106.0, scale);
+    let key_col = px(118.0, scale);
     let btn_area = px(52.0, scale);
     let desc_w = (dw - 2 * pad - key_col - px(4.0, scale)).max(40);
     for (k, desc) in shortcuts {
         if cy + row_h > y + dh - btn_area {
             break;
         }
-        let ksz = fit_logical_size(text, k, key_col, 11.0, 9.0, scale, FontRole::UiBold);
+        let kl = i18n::tr(k);
+        let dl = i18n::tr(desc);
+        let ksz = fit_logical_size(text, kl, key_col, 11.0, 8.5, scale, FontRole::UiBold);
         draw_aligned_text(
-            surf, text, x + pad, cy, key_col, row_h, k, ksz, scale,
+            surf, text, x + pad, cy, key_col, row_h, kl, ksz, scale,
             FontRole::UiBold, pal.accent_light, false,
         );
-        let dsz = fit_logical_size(text, desc, desc_w, 11.0, 9.0, scale, FontRole::UiRegular);
+        let dsz = fit_logical_size(text, dl, desc_w, 11.0, 8.5, scale, FontRole::UiRegular);
         draw_aligned_text(
             surf, text, x + pad + key_col + px(4.0, scale), cy,
-            desc_w, row_h, desc, dsz, scale,
+            desc_w, row_h, dl, dsz, scale,
             FontRole::UiRegular, pal.tok.text, false,
         );
         cy += row_h;
     }
 
-    let ok_w = px(92.0, scale);
+    let ok_lbl = i18n::tr("Close");
+    let ok_w = (text.measure_width(ok_lbl, 13.5, scale, FontRole::UiBold) + px(32.0, scale))
+        .max(px(92.0, scale));
     let ok_h = px(34.0, scale);
     let ok_x = x + dw - pad - ok_w;
     let ok_y = y + dh - pad - ok_h;
@@ -4254,7 +4435,7 @@ fn render_about(
         if hov { pal.eq_hover } else { pal.tok.accent },
     );
     draw_centered_text(
-        surf, text, ok_x, ok_y, ok_w, ok_h, "Close", 13.5, scale,
+        surf, text, ok_x, ok_y, ok_w, ok_h, ok_lbl, 13.5, scale,
         FontRole::UiBold, pal.tok.accent_ink,
     );
     hits.push(HitRect {

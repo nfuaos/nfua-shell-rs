@@ -4,10 +4,15 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface;
@@ -302,7 +307,7 @@ pub fn crop_bgra(
         }
     }
     // Ensure opaque alpha byte
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     (out, cw, ch)
@@ -345,7 +350,7 @@ pub fn encode_bgra_png(
                 return Err("source image out of bounds".into());
             }
             let src_row = &bgra[src_off..src_end];
-            for (d, s) in row_rgb.chunks_exact_mut(3).zip(src_row.chunks_exact(4)) {
+            for (d, s) in row_rgb.as_chunks_mut::<3>().0.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
                 d[0] = s[2];
                 d[1] = s[1];
                 d[2] = s[0];
@@ -359,30 +364,80 @@ pub fn encode_bgra_png(
     Ok(out)
 }
 
-/// Write `data` atomically to `path` (temp file in same folder + rename, creates parents).
+fn create_private_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, File), String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{prefix}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    Err(format!("cannot create unique temp file in {}", dir.display()))
+}
+
+fn replace_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let Ok(src_c) = std::ffi::CString::new(src.as_os_str().as_bytes()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"));
+    };
+    let Ok(dst_c) = std::ffi::CString::new(dst.as_os_str().as_bytes()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"));
+    };
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOSYS) {
+        fs::hard_link(src, dst)?;
+        let _ = fs::remove_file(src);
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Write `data` atomically to `path` (private `0600` `create_new` + `O_NOFOLLOW` temp + rename).
 pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     if path.is_dir() {
         return Err(format!("{} is a folder", path.display()));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+            p
         }
-    }
+        _ => Path::new("."),
+    };
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\0'))
         .unwrap_or("snip.png");
-    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
-    {
-        let mut f = File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        if let Err(e) = f.write_all(data) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("cannot write {}: {e}", path.display()));
-        }
-        let _ = f.sync_all();
+    let (tmp, mut f) = create_private_temp(parent, fname)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
     }
+    drop(f);
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot write {}: {e}", path.display())
@@ -443,7 +498,9 @@ pub fn write_new_snip_file(dir: &Path, prefix: &str, png: &[u8]) -> Result<PathB
                         // Expect HHMMSS_N
                         if body.len() >= 8 && body.as_bytes()[6] == b'_' {
                             if let Ok(num) = body[7..].parse::<u32>() {
-                                n = n.max(num.saturating_add(1));
+                                if num < u32::MAX - 1024 {
+                                    n = n.max(num + 1);
+                                }
                             }
                         }
                     }
@@ -452,24 +509,35 @@ pub fn write_new_snip_file(dir: &Path, prefix: &str, png: &[u8]) -> Result<PathB
         }
     }
 
-    loop {
+    let (tmp, mut f) = create_private_temp(dir, prefix)?;
+    if let Err(e) = f.write_all(png).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    drop(f);
+
+    for _ in 0..10_000 {
         let path = dir.join(format!("{prefix}_{stamp}_{n}.png"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                if let Err(e) = f.write_all(png) {
-                    drop(f);
-                    let _ = fs::remove_file(&path);
-                    return Err(format!("write {}: {e}", path.display()));
-                }
+        match replace_noreplace(&tmp, &path) {
+            Ok(()) => {
                 record_recent(&path);
                 return Ok(path);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                n = n.saturating_add(1);
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let Some(next) = n.checked_add(1) else {
+                    break;
+                };
+                n = next;
             }
-            Err(e) => return Err(format!("create {}: {e}", path.display())),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("create {}: {e}", path.display()));
+            }
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(format!("cannot allocate unique filename in {}", dir.display()))
 }
 
 /// Record a saved PNG in `$XDG_DATA_HOME/recently-used.xbel` (best-effort, isolated to
@@ -588,9 +656,12 @@ pub fn query_monitors(conn: &RustConnection, root: Window, scr_w: u32, scr_h: u3
     out
 }
 
-/// Resolve the target monitor for `--full` and save an atomic PNG.
+/// Default filename prefix for instant full-screen screenshots (`--quick-save`).
+pub const QUICK_SAVE_PREFIX: &str = "Screenshot";
+
+/// Resolve the target (or pointer-active) monitor and return its PNG-encoded pixels.
 #[allow(clippy::too_many_arguments)]
-pub fn do_full_shot(
+pub fn capture_full_monitor_png(
     conn: &RustConnection,
     root: Window,
     scr_w: u32,
@@ -598,9 +669,8 @@ pub fn do_full_shot(
     shm_ok: bool,
     at_arg: Option<&str>,
     mon_arg: Option<&str>,
-    out_path: &Path,
     png_quality: i64,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<u8>, String> {
     let mons = query_monitors(conn, root, scr_w, scr_h);
     let chosen = if let Some(name) = mon_arg {
         mons.iter()
@@ -647,9 +717,44 @@ pub fn do_full_shot(
     let png_bytes = encode_bgra_png(&bgra, chosen.w, 0, 0, chosen.w, chosen.h, png_quality)?;
     drop(bgra);
     shm_surface::trim_heap();
+    Ok(png_bytes)
+}
+
+/// Resolve the target monitor for `--full` and save an atomic PNG.
+#[allow(clippy::too_many_arguments)]
+pub fn do_full_shot(
+    conn: &RustConnection,
+    root: Window,
+    scr_w: u32,
+    scr_h: u32,
+    shm_ok: bool,
+    at_arg: Option<&str>,
+    mon_arg: Option<&str>,
+    out_path: &Path,
+    png_quality: i64,
+) -> Result<PathBuf, String> {
+    let png_bytes =
+        capture_full_monitor_png(conn, root, scr_w, scr_h, shm_ok, at_arg, mon_arg, png_quality)?;
     write_atomic_bytes(out_path, &png_bytes)?;
     record_recent(out_path);
     fs::canonicalize(out_path).or_else(|_| Ok(out_path.to_path_buf()))
+}
+
+/// Capture the active monitor and atomically save `Screenshot_YYYYMMDD_HHMMSS_N.png` into
+/// `save_dir` (creating the folder if missing). Returns `(saved_path, png_bytes)`.
+pub fn do_quick_save(
+    conn: &RustConnection,
+    root: Window,
+    scr_w: u32,
+    scr_h: u32,
+    shm_ok: bool,
+    save_dir: &Path,
+    png_quality: i64,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let png_bytes = capture_full_monitor_png(conn, root, scr_w, scr_h, shm_ok, None, None, png_quality)?;
+    let saved = write_new_snip_file(save_dir, QUICK_SAVE_PREFIX, &png_bytes)?;
+    let path = fs::canonicalize(&saved).unwrap_or(saved);
+    Ok((path, png_bytes))
 }
 
 /// Strip agent/harness variables before spawning desktop helper applications (`nfua-paint`, file manager).
@@ -658,11 +763,9 @@ pub fn clean_launch_env() -> Vec<(String, String)> {
 }
 
 /// Variables that must never leak from an agent/harness session or a launcher into the
-/// daemon or the apps it starts (same built-in prefixes as `paths::in_automation`).
+/// daemon or the apps it starts (same built-in hashed prefixes as `paths::in_automation`).
 pub fn is_agent_env_key(k: &str) -> bool {
-    k.starts_with("CLAUDE")
-        || k.starts_with("ANTIGRAVITY_")
-        || k.starts_with("AGY_")
+    nfua_common_rs::agent_gate::is_agent_env_key(k.as_bytes())
         || k == "SNIP_READY_FILE"
         || k == "SNIP_LAUNCHER"
 }
@@ -796,7 +899,17 @@ pub enum OcrOutcome {
 /// Resolve tesseract language argument (`"auto"` -> `"eng+ukr"` as installed).
 pub fn resolve_ocr_langs(setting_val: &str) -> Option<String> {
     if setting_val != "auto" {
-        return which("tesseract").map(|_| setting_val.to_string());
+        let trimmed = setting_val.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.starts_with('-')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+        {
+            return None;
+        }
+        return which("tesseract").map(|_| trimmed.to_string());
     }
     let tess = which("tesseract")?;
     let out = Command::new(tess)
@@ -826,7 +939,7 @@ pub fn encode_ocr_png(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let count = (w as usize) * (h as usize);
     let mut gray = vec![0u8; count];
     let mut sum: u64 = 0;
-    for (i, px) in bgra.chunks_exact(4).take(count).enumerate() {
+    for (i, px) in bgra.as_chunks::<4>().0.iter().take(count).enumerate() {
         let g = ((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114) / 1000) as u8;
         gray[i] = g;
         sum += g as u64;
@@ -889,26 +1002,29 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
         Err(e) => return OcrOutcome::Failed(e.to_string()),
     };
 
-    // Drain stdout on its own thread: a screen full of text can exceed the 64 KiB pipe
-    // buffer, and tesseract would then block on write forever while we wait for it to exit
-    // (the OCR would always end as "timed out" with the text lost).
-    let reader = child.stdout.take().map(|mut out| {
+    const MAX_OCR_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+    // Drain stdout and feed stdin on dedicated threads so neither a large output nor a
+    // stalled child ignoring stdin can hang past `timeout_ms`.
+    let mut reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
-            use std::io::Read;
             let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
+            let _ = out.take(MAX_OCR_STDOUT_BYTES).read_to_end(&mut buf);
             buf
         })
     });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&png_bytes);
-    }
+    let mut writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&png_bytes);
+        })
+    });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut reader = reader;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
+                if let Some(h) = writer.take() {
+                    let _ = h.join();
+                }
                 let raw = reader.take().and_then(|h| h.join().ok()).unwrap_or_default();
                 let stdout = String::from_utf8_lossy(&raw);
                 let mut lines: Vec<&str> = stdout.lines().map(|l| l.trim_end()).collect();
@@ -925,6 +1041,9 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = writer.take() {
+                        let _ = h.join();
+                    }
                     if let Some(h) = reader.take() {
                         let _ = h.join(); // pipe closed by the kill: returns at once
                     }
@@ -935,6 +1054,9 @@ pub fn run_ocr(bgra: &[u8], w: u32, h: u32, langs_setting: &str) -> OcrOutcome {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = writer.take() {
+                    let _ = h.join();
+                }
                 if let Some(h) = reader.take() {
                     let _ = h.join();
                 }

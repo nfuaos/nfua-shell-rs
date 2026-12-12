@@ -36,6 +36,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::shm_surface::{
@@ -136,11 +137,12 @@ fn stop_requested() -> bool {
     QUIT_SIGNAL.load(AtomicOrdering::SeqCst)
 }
 
-/// Files whose changes restyle the window: shell theme, shell fonts, region, user fontconfig.
+/// Files whose changes restyle the window: shell theme, shell fonts, shell locale, region, user fontconfig.
 fn look_watch_paths() -> Vec<PathBuf> {
     vec![
         nfua_common_rs::theme::theme_file(),
         nfua_common_rs::theme::fonts_file(),
+        nfua_common_rs::i18n::locale_file(),
         RegionFormat::config_file(),
         nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config)
             .join("fontconfig")
@@ -546,6 +548,7 @@ struct CommanderApp {
     active_op: Option<Arc<FileOpProgress>>,
     archive_cache: ArchiveCache,
     last_theme_check: Instant,
+    last_locale: String,
 }
 
 impl CommanderApp {
@@ -624,7 +627,17 @@ impl CommanderApp {
             active_op: None,
             archive_cache: ArchiveCache::default(),
             last_theme_check: Instant::now(),
+            last_locale: i18n::active_locale().to_string(),
         }
+    }
+
+    fn format_viewer_label(&self) -> String {
+        let fam = if crate::fonts::is_system_default_font(&self.settings.viewer_font_family) {
+            i18n::tr(crate::fonts::SYSTEM_DEFAULT_FONT)
+        } else {
+            self.settings.viewer_font_family.as_str()
+        };
+        format!("{fam} {} {}", self.settings.viewer_font_size, i18n::tr("pt"))
     }
 
     fn active_side(&self) -> Side {
@@ -820,8 +833,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        APP_NAME,
-                        &format!("Cannot open archive \"{arc_name}\":\n{msg}"),
+                        i18n::tr(APP_NAME),
+                        &format!("{}: \"{arc_name}\"\n{msg}", i18n::tr("Cannot read archive")),
                         repaint,
                     );
                     return;
@@ -856,13 +869,13 @@ impl CommanderApp {
                 &mut fonts.ui,
                 app.scale,
                 app.light,
-                APP_NAME,
+                i18n::tr(APP_NAME),
                 &msg,
                 repaint,
             );
         };
         if !is_browsable_archive(&arc_name) {
-            fail(self, fonts, repaint, format!("\"{arc_name}\" is not an archive type this app can unpack."));
+            fail(self, fonts, repaint, format!("{}: \"{arc_name}\"", i18n::tr("Unsupported")));
             return;
         }
         let top: Vec<String> = loop {
@@ -885,13 +898,23 @@ impl CommanderApp {
                     self.archive_cache.set_password(archive, pw);
                 }
                 Err(ArchiveError::Message(msg)) => {
-                    fail(self, fonts, repaint, format!("Cannot open archive \"{arc_name}\":\n{msg}"));
+                    fail(
+                        self,
+                        fonts,
+                        repaint,
+                        format!("{}: \"{arc_name}\"\n{msg}", i18n::tr("Cannot read archive")),
+                    );
                     return;
                 }
             }
         };
         if top.is_empty() {
-            fail(self, fonts, repaint, format!("\"{arc_name}\" is empty."));
+            fail(
+                self,
+                fonts,
+                repaint,
+                format!("\"{arc_name}\": {}", i18n::tr("archive is empty")),
+            );
             return;
         }
         // "Unpack multi-item archives into subfolder": loose files of a multi-item archive
@@ -901,8 +924,29 @@ impl CommanderApp {
         } else {
             dest
         };
+        if fs::symlink_metadata(&dest)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fail(
+                self,
+                fonts,
+                repaint,
+                format!(
+                    "{}: \"{}\"",
+                    i18n::tr("Refusing to unpack through symlink"),
+                    dest.display()
+                ),
+            );
+            return;
+        }
         if let Err(e) = fs::create_dir_all(&dest) {
-            fail(self, fonts, repaint, format!("Cannot create folder:\n{}\n\n{e}", dest.display()));
+            fail(
+                self,
+                fonts,
+                repaint,
+                format!("{}: \"{}\"\n{e}", i18n::tr("Failed"), dest.display()),
+            );
             return;
         }
         if let Some((tmp_root, staged)) =
@@ -933,7 +977,7 @@ impl CommanderApp {
             match extract_member_to_temp(archive_path, inner_path, pw.as_deref()) {
                 Ok(pair) => return Some(pair),
                 Err(ArchiveError::NeedPassword { wrong }) => {
-                    if let Some(new_pw) = dialogs_tools::show_password_dialog(
+                    let new_pw = dialogs_tools::show_password_dialog(
                         conn,
                         screen_num,
                         win,
@@ -943,11 +987,8 @@ impl CommanderApp {
                         &arc_name,
                         wrong,
                         repaint,
-                    ) {
-                        self.archive_cache.set_password(archive_path, new_pw);
-                    } else {
-                        return None;
-                    }
+                    )?;
+                    self.archive_cache.set_password(archive_path, new_pw);
                 }
                 Err(ArchiveError::Message(msg)) => {
                     dialogs::show_message_dialog(
@@ -957,8 +998,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        APP_NAME,
-                        &format!("Cannot extract from \"{arc_name}\":\n{msg}"),
+                        i18n::tr(APP_NAME),
+                        &format!("{}: \"{arc_name}\"\n{msg}", i18n::tr("Archive extraction failed")),
                         repaint,
                     );
                     return None;
@@ -988,7 +1029,7 @@ impl CommanderApp {
             match stage_members_for_copy(archive_path, inner_paths, base_inner_dir, pw.as_deref()) {
                 Ok(pair) => return Some(pair),
                 Err(ArchiveError::NeedPassword { wrong }) => {
-                    if let Some(new_pw) = dialogs_tools::show_password_dialog(
+                    let new_pw = dialogs_tools::show_password_dialog(
                         conn,
                         screen_num,
                         win,
@@ -998,11 +1039,8 @@ impl CommanderApp {
                         &arc_name,
                         wrong,
                         repaint,
-                    ) {
-                        self.archive_cache.set_password(archive_path, new_pw);
-                    } else {
-                        return None;
-                    }
+                    )?;
+                    self.archive_cache.set_password(archive_path, new_pw);
                 }
                 Err(ArchiveError::Message(msg)) => {
                     dialogs::show_message_dialog(
@@ -1012,8 +1050,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        APP_NAME,
-                        &format!("Cannot extract from \"{arc_name}\":\n{msg}"),
+                        i18n::tr(APP_NAME),
+                        &format!("{}: \"{arc_name}\"\n{msg}", i18n::tr("Archive extraction failed")),
                         repaint,
                     );
                     return None;
@@ -1075,7 +1113,11 @@ impl CommanderApp {
             let body = if errs.len() == 1 {
                 errs[0].clone()
             } else {
-                format!("{} error(s) occurred:\n{}", errs.len(), errs.iter().take(6).cloned().collect::<Vec<_>>().join("\n"))
+                format!(
+                    "{}\n{}",
+                    i18n::tr("One or more items could not be processed:"),
+                    errs.iter().take(6).cloned().collect::<Vec<_>>().join("\n")
+                )
             };
             dialogs::show_message_dialog(
                 conn,
@@ -1084,7 +1126,7 @@ impl CommanderApp {
                 &mut fonts.ui,
                 self.scale,
                 self.light,
-                APP_NAME,
+                i18n::tr(APP_NAME),
                 &body,
                 repaint,
             );
@@ -1370,11 +1412,184 @@ impl CommanderApp {
         };
         Self::spawn_detached(&args, cwd);
     }
+}
 
+fn has_desktop_trusted_xattr(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c"user.nfua.desktop.trusted".as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let val = String::from_utf8_lossy(&buf[..n as usize]);
+    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+fn is_exec_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn is_untrusted_desktop_file(path: &Path) -> bool {
+    let is_desktop = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    if !is_desktop {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if ["/run/media/", "/media/", "/mnt/", "/tmp/"]
+        .iter()
+        .any(|p| s.starts_with(p))
+    {
+        return true;
+    }
+    let home = nfua_common_rs::paths::home_dir();
+    let trusted_dirs = [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        home.join(".local/share/applications"),
+    ];
+    let in_trusted = trusted_dirs.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    !(in_trusted || (has_desktop_trusted_xattr(&resolved) && is_exec_file(&resolved)))
+}
+
+fn is_untrusted_appimage(path: &Path) -> bool {
+    let is_appimage = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+    if !is_appimage {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = nfua_common_rs::paths::home_dir();
+    let trusted = [home.join(".local/bin"), home.join("Applications")];
+    let in_trusted = trusted.iter().any(|d| {
+        let dc = fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        resolved.starts_with(&dc)
+    });
+    !(in_trusted && is_exec_file(&resolved))
+}
+
+fn format_clipboard_uri_list(paths: &[PathBuf]) -> String {
+    nfua_common_rs::xdnd::format_uri_list(paths)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string()
+}
+
+impl CommanderApp {
     fn open_file(&self, path: &Path) {
+        if is_untrusted_desktop_file(path) || is_untrusted_appimage(path) {
+            return;
+        }
         let dir = path.parent().unwrap_or_else(|| Path::new("/"));
         let args = vec!["xdg-open".to_string(), path.display().to_string()];
         Self::spawn_detached(&args, dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_file_confirmed(
+        &self,
+        path: &Path,
+        conn: &RustConnection,
+        screen_num: usize,
+        win: Window,
+        fonts: &mut RenderFonts,
+        repaint: &mut dyn FnMut(),
+    ) {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        if is_untrusted_desktop_file(path) {
+            let heading = format!("Run untrusted launcher \"{fname}\"?");
+            let opts = nfua_common_rs::dialogs::ConfirmOpts {
+                title: i18n::tr(APP_NAME),
+                heading: &heading,
+                body: "This .desktop launcher is outside trusted application folders. Only run it if you trust its source.",
+                confirm_label: i18n::tr("Run"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            };
+            if !nfua_common_rs::dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win,
+                &mut fonts.ui,
+                self.scale,
+                self.light,
+                &opts,
+                repaint,
+            ) {
+                return;
+            }
+            let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+            let args = vec!["xdg-open".to_string(), path.display().to_string()];
+            Self::spawn_detached(&args, dir);
+            return;
+        }
+        if is_untrusted_appimage(path) {
+            // Hand off to nfua-install if available; otherwise prompt explicitly before running.
+            let install_bin = nfua_common_rs::paths::resolve_applet_bin("nfua-install");
+            if install_bin.is_file()
+                && install_bin
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("nfua-install"))
+            {
+                let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+                let args = vec![
+                    install_bin.display().to_string(),
+                    path.display().to_string(),
+                ];
+                Self::spawn_detached(&args, dir);
+                return;
+            }
+            let heading = format!("Run AppImage \"{fname}\"?");
+            let opts = nfua_common_rs::dialogs::ConfirmOpts {
+                title: i18n::tr(APP_NAME),
+                heading: &heading,
+                body: "This AppImage is outside ~/.local/bin and ~/Applications. Only run it if you trust its source.",
+                confirm_label: i18n::tr("Run"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: true,
+            };
+            if !nfua_common_rs::dialogs::show_confirm_dialog(
+                conn,
+                screen_num,
+                win,
+                &mut fonts.ui,
+                self.scale,
+                self.light,
+                &opts,
+                repaint,
+            ) {
+                return;
+            }
+            let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+            let args = vec![path.display().to_string()];
+            Self::spawn_detached(&args, dir);
+            return;
+        }
+        self.open_file(path);
     }
 
     fn open_editor(&self, paths: &[PathBuf]) {
@@ -1448,11 +1663,7 @@ impl CommanderApp {
         paths: Vec<PathBuf>,
         cut: bool,
     ) {
-        let uri_list = paths
-            .iter()
-            .map(|p| format!("file://{}", p.display()))
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        let uri_list = format_clipboard_uri_list(&paths);
         clip.set_uri_list(conn, win, uri_list);
         self.clipboard_paths = paths;
         self.clipboard_cut = cut;
@@ -1692,11 +1903,8 @@ impl CommanderApp {
                             .map(|e| shell_quote(&e.name))
                             .unwrap_or_default();
                         let tgt = shell_quote(&self.panel(other).path.display().to_string());
-                        let expanded = raw_cmd
-                            .trim()
-                            .replace("%P", &shell_quote(&cwd.display().to_string()))
-                            .replace("%N", &cur)
-                            .replace("%T", &tgt);
+                        let cwd_q = shell_quote(&cwd.display().to_string());
+                        let expanded = expand_start_menu_cmd(raw_cmd, &cwd_q, &cur, &tgt);
                         Self::spawn_detached(&["bash".into(), "-c".into(), expanded], &cwd);
                     }
                 }
@@ -1777,10 +1985,7 @@ impl CommanderApp {
                                 fonts,
                                 &mut repaint,
                             ) {
-                                let viewer_label = format!(
-                                    "{} {} pt",
-                                    self.settings.viewer_font_family, self.settings.viewer_font_size
-                                );
+                                let viewer_label = self.format_viewer_label();
                                 dialogs::show_lister_dialog(
                                     conn,
                                     screen_num,
@@ -1799,10 +2004,7 @@ impl CommanderApp {
                             }
                         }
                     } else {
-                        let viewer_label = format!(
-                            "{} {} pt",
-                            self.settings.viewer_font_family, self.settings.viewer_font_size
-                        );
+                        let viewer_label = self.format_viewer_label();
                         dialogs::show_lister_dialog(
                             conn,
                             screen_num,
@@ -1849,8 +2051,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        APP_NAME,
-                        "Multi-Rename Tool is only available on real filesystem folders.",
+                        i18n::tr(APP_NAME),
+                        i18n::tr("Multi-Rename Tool is only available on real filesystem folders."),
                         &mut repaint,
                     );
                     return;
@@ -1920,8 +2122,8 @@ impl CommanderApp {
                                 &mut fonts.ui,
                                 self.scale,
                                 self.light,
-                                APP_NAME,
-                                "Put the cursor on a file (or mark two files) to compare by content.",
+                                i18n::tr(APP_NAME),
+                                i18n::tr("Put the cursor on a file (or mark two files) to compare by content."),
                                 &mut repaint,
                             );
                             None
@@ -1951,8 +2153,8 @@ impl CommanderApp {
                                         &mut fonts.ui,
                                         self.scale,
                                         self.light,
-                                        APP_NAME,
-                                        "No second file found in the opposite panel.\nPlace its cursor on the second file, or mark two files in this panel.",
+                                        i18n::tr(APP_NAME),
+                                        i18n::tr("No second file found in the opposite panel.\nPlace its cursor on the second file, or mark two files in this panel."),
                                         &mut repaint,
                                     );
                                     None
@@ -2026,8 +2228,8 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    "Edit new file",
-                    "New file name:",
+                    i18n::tr("Edit new file"),
+                    i18n::tr("New file name:"),
                     "new.txt",
                     true,
                     &mut repaint,
@@ -2062,17 +2264,17 @@ impl CommanderApp {
                             &mut fonts.ui,
                             self.scale,
                             self.light,
-                            APP_NAME,
-                            "Moving directly out of an archive is read-only. Use F5 Copy to extract.",
+                            i18n::tr(APP_NAME),
+                            i18n::tr("Moving directly out of an archive is read-only. Use F5 Copy to extract."),
                             &mut repaint,
                         );
                         return;
                     }
                     let dst_dir = self.panel(other).path.clone();
                     let prompt = if ents.len() == 1 {
-                        format!("Extract \"{}\" to:", ents[0].name)
+                        format!("{} \"{}\":", i18n::tr("Extract"), ents[0].name)
                     } else {
-                        format!("Extract {} item(s) from archive to:", ents.len())
+                        format!("{} ({}):", i18n::tr("Extract"), ents.len())
                     };
                     let initial = format!("{}/", dst_dir.display().to_string().trim_end_matches('/'));
                     if let Some(target_raw) = dialogs::show_text_input_dialog(
@@ -2082,7 +2284,7 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        "Extract from Archive",
+                        i18n::tr("Extract from Archive"),
                         &prompt,
                         &initial,
                         false,
@@ -2099,6 +2301,27 @@ impl CommanderApp {
                             self.panel(other).path.join(expanded)
                         };
                         let dest = normalize_path(&abs);
+                        if fs::symlink_metadata(&dest)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            dialogs::show_message_dialog(
+                                conn,
+                                screen_num,
+                                win,
+                                &mut fonts.ui,
+                                self.scale,
+                                self.light,
+                                i18n::tr(APP_NAME),
+                                &format!(
+                                    "{}: \"{}\"",
+                                    i18n::tr("Refusing to unpack through symlink"),
+                                    dest.display()
+                                ),
+                                &mut repaint,
+                            );
+                            return;
+                        }
                         if let Err(e) = fs::create_dir_all(&dest) {
                             dialogs::show_message_dialog(
                                 conn,
@@ -2107,8 +2330,8 @@ impl CommanderApp {
                                 &mut fonts.ui,
                                 self.scale,
                                 self.light,
-                                APP_NAME,
-                                &format!("Cannot create directory {}\n{e}", dest.display()),
+                                i18n::tr(APP_NAME),
+                                &format!("{}: \"{}\"\n{e}", i18n::tr("Failed"), dest.display()),
                                 &mut repaint,
                             );
                             return;
@@ -2146,9 +2369,9 @@ impl CommanderApp {
                 } else {
                     self.panel(other).path.clone()
                 };
-                let verb = if is_move { "Rename/move" } else { "Copy" };
+                let verb = if is_move { i18n::tr("Move") } else { i18n::tr("Copy") };
                 let (prompt, initial) = if ents.len() == 1 {
-                    let p = format!("{verb} \"{}\" to:", ents[0].name);
+                    let p = format!("{verb} \"{}\":", ents[0].name);
                     let init = if same_dir || (is_move && dst_dir == self.active_panel().path) {
                         dst_dir.join(&ents[0].name).display().to_string()
                     } else {
@@ -2157,7 +2380,7 @@ impl CommanderApp {
                     (p, init)
                 } else {
                     (
-                        format!("{verb} {} file(s)/dir(s) to:", ents.len()),
+                        format!("{verb} ({}):", ents.len()),
                         format!("{}/", dst_dir.display().to_string().trim_end_matches('/')),
                     )
                 };
@@ -2168,7 +2391,7 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    APP_NAME,
+                    i18n::tr(APP_NAME),
                     &prompt,
                     &initial,
                     same_dir,
@@ -2206,8 +2429,8 @@ impl CommanderApp {
                             &mut fonts.ui,
                             self.scale,
                             self.light,
-                            APP_NAME,
-                            &format!("Cannot create directory {}\n{e}", dest.display()),
+                            i18n::tr(APP_NAME),
+                            &format!("{}: \"{}\"\n{e}", i18n::tr("Failed"), dest.display()),
                             &mut repaint,
                         );
                         return;
@@ -2237,8 +2460,8 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    "New folder",
-                    "New folder (directory):",
+                    i18n::tr("New folder"),
+                    i18n::tr("New folder (directory):"),
                     &default,
                     false,
                     &mut repaint,
@@ -2259,8 +2482,8 @@ impl CommanderApp {
                                     &mut fonts.ui,
                                     self.scale,
                                     self.light,
-                                    APP_NAME,
-                                    &format!("Cannot create folder:\n{e}"),
+                                    i18n::tr(APP_NAME),
+                                    &format!("{}:\n{e}", i18n::tr("Failed")),
                                     &mut repaint,
                                 );
                             }
@@ -2271,7 +2494,7 @@ impl CommanderApp {
             "symlink" => {
                 if let Some(e) = self.active_panel().current_entry().filter(|x| !x.up).cloned() {
                     let def = self.panel(other).path.join(&e.name).display().to_string();
-                    let prompt = format!("Create a symbolic link to \"{}\" as:", e.name);
+                    let prompt = format!("{} \"{}\":", i18n::tr("Create link"), e.name);
                     if let Some(target_raw) = dialogs::show_text_input_dialog(
                         conn,
                         screen_num,
@@ -2279,7 +2502,7 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        "Create link",
+                        i18n::tr("Create link"),
                         &prompt,
                         &def,
                         false,
@@ -2302,8 +2525,8 @@ impl CommanderApp {
                                     &mut fonts.ui,
                                     self.scale,
                                     self.light,
-                                    APP_NAME,
-                                    &format!("Cannot create link:\n{ex}"),
+                                    i18n::tr(APP_NAME),
+                                    &format!("{}:\n{ex}", i18n::tr("Failed")),
                                     &mut repaint,
                                 );
                             } else {
@@ -2323,12 +2546,10 @@ impl CommanderApp {
                 let what = if ents.len() == 1 {
                     format!("\"{}\"", ents[0].name)
                 } else {
-                    format!("{} selected item(s)", ents.len())
+                    format!("{} ({})", i18n::tr("Items:").trim_end_matches(':'), ents.len())
                 };
                 if dialogs::show_delete_confirm(
-                    conn,
-                    screen_num,
-                    win,
+                    (conn, screen_num, win),
                     &mut fonts.ui,
                     self.scale,
                     self.light,
@@ -2377,8 +2598,8 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    "Pack files",
-                    &format!("Pack {} item(s) to archive (.zip, .tar.gz, .7z):", ents.len()),
+                    i18n::tr("Pack files"),
+                    &format!("{} ({}) (.zip, .tar.gz, .7z):", i18n::tr("Pack files"), ents.len()),
                     &def,
                     false,
                     &mut repaint,
@@ -2423,9 +2644,9 @@ impl CommanderApp {
                                 let err = String::from_utf8_lossy(&out.stderr).replace(&abs_s, &short);
                                 let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).take(2).collect();
                                 let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
-                                Some(format!("Packing failed (exit code {code}):\n{abs_s}\n\n{}", tail.join("\n")))
+                                Some(format!("{}: {code}\n{abs_s}\n\n{}", i18n::tr("Failed"), tail.join("\n")))
                             }
-                            Err(e) => Some(format!("Cannot run \"{prog}\" to create:\n{abs_s}\n\n{e}")),
+                            Err(e) => Some(format!("{}: \"{prog}\" → {abs_s}\n\n{e}", i18n::tr("Failed"))),
                         };
                         self.reload_panel(Side::Left, None);
                         self.reload_panel(Side::Right, None);
@@ -2437,7 +2658,7 @@ impl CommanderApp {
                                 &mut fonts.ui,
                                 self.scale,
                                 self.light,
-                                APP_NAME,
+                                i18n::tr(APP_NAME),
                                 msg.trim_end(),
                                 &mut repaint,
                             );
@@ -2458,8 +2679,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        "Unpack files",
-                        &format!("Unpack \"{}\" to:", e.name),
+                        i18n::tr("Unpack files"),
+                        &format!("{} \"{}\":", i18n::tr("Unpack files"), e.name),
                         &def,
                         false,
                         &mut repaint,
@@ -2551,8 +2772,12 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    if on { "Select files" } else { "Unselect files" },
-                    "Mask (separate with ;). End with / to include directories:",
+                    if on {
+                        i18n::tr("Select files")
+                    } else {
+                        i18n::tr("Unselect files")
+                    },
+                    i18n::tr("Mask (separate with ;). End with / to include directories:"),
                     &mask_init,
                     false,
                     &mut repaint,
@@ -2593,8 +2818,8 @@ impl CommanderApp {
                         &mut fonts.ui,
                         self.scale,
                         self.light,
-                        APP_NAME,
-                        "The directories contain the same files.",
+                        i18n::tr(APP_NAME),
+                        i18n::tr("The directories contain the same files."),
                         &mut repaint,
                     );
                 }
@@ -2738,8 +2963,8 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    "Connect to server",
-                    "URL (sftp://user@host/path, smb://host/share, ftp://…):",
+                    i18n::tr("Connect to server"),
+                    i18n::tr("URL (sftp://user@host/path, smb://host/share, ftp://…):"),
                     "sftp://",
                     false,
                     &mut repaint,
@@ -2925,8 +3150,8 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    "Editor",
-                    "Editor command used by F4:",
+                    i18n::tr("Editor"),
+                    i18n::tr("Editor command used by F4:"),
                     &cur,
                     false,
                     &mut repaint,
@@ -3003,10 +3228,7 @@ impl CommanderApp {
                     fonts,
                     repaint,
                 ) {
-                    let viewer_label = format!(
-                        "{} {} pt",
-                        self.settings.viewer_font_family, self.settings.viewer_font_size
-                    );
+                    let viewer_label = self.format_viewer_label();
                     dialogs::show_lister_dialog(
                         conn,
                         screen_num,
@@ -3040,7 +3262,7 @@ impl CommanderApp {
                 repaint,
             );
         } else {
-            self.open_file(&e.path);
+            self.open_file_confirmed(&e.path, conn, screen_num, win, fonts, repaint);
         }
     }
 
@@ -3065,7 +3287,7 @@ impl CommanderApp {
             return None;
         }
         if new.contains('/') || new == "." || new == ".." {
-            return Some(format!("\"{new}\" is not a valid name."));
+            return Some(format!("\"{new}\": {}", i18n::tr("not a valid name")));
         }
         let dst = ren
             .entry_path
@@ -3073,13 +3295,10 @@ impl CommanderApp {
             .unwrap_or_else(|| Path::new("/"))
             .join(new);
         if crate::fs_model::rename_would_replace(&ren.entry_path, &dst) {
-            return Some(format!(
-                "Cannot rename \"{}\": \"{new}\" already exists in this folder.",
-                ren.original
-            ));
+            return Some(format!("\"{new}\": {}", i18n::tr("already exists")));
         }
         if let Err(e) = fs::rename(&ren.entry_path, &dst) {
-            return Some(format!("Cannot rename \"{}\" to \"{new}\":\n{e}", ren.original));
+            return Some(format!("{}: \"{}\" → \"{new}\"\n{e}", i18n::tr("Failed"), ren.original));
         }
         self.reload_panel(Side::Left, if side == Side::Left { Some(new.to_string()) } else { None });
         self.reload_panel(Side::Right, if side == Side::Right { Some(new.to_string()) } else { None });
@@ -3483,7 +3702,7 @@ impl CommanderApp {
                     &mut fonts.ui,
                     self.scale,
                     self.light,
-                    APP_NAME,
+                    i18n::tr(APP_NAME),
                     &msg,
                     &mut repaint,
                 );
@@ -4162,9 +4381,9 @@ fn pack_command(target: &str, names: Vec<String>) -> (Vec<String>, bool) {
     let (mut v, appends): (Vec<String>, bool) = if low.ends_with(".zip") {
         (vec!["zip".into(), "-r".into(), "-y".into(), target.into(), "--".into()], true)
     } else if low.ends_with(".7z") {
-        (vec!["7z".into(), "a".into(), "-y".into(), target.into(), "--".into()], true)
+        (vec!["7z".into(), "a".into(), "-y".into(), "-spd".into(), target.into(), "--".into()], true)
     } else {
-        (vec!["tar".into(), "-caf".into(), target.into(), "--".into()], false)
+        (vec!["tar".into(), "--force-local".into(), "-caf".into(), target.into(), "--".into()], false)
     };
     v.extend(names);
     (v, appends)
@@ -4182,7 +4401,8 @@ fn spawn_transfer_op(
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -4192,6 +4412,8 @@ fn __nfua_orig_main() {
         Ok(None) => process::exit(OK),
         Err(code) => process::exit(code),
     };
+
+    i18n::reload_active_locale();
 
     let t0 = Instant::now();
     let mut settings = CommanderSettings::load();
@@ -4300,7 +4522,11 @@ fn __nfua_orig_main() {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "localhost".into());
     let user = env::var("USER").unwrap_or_else(|_| "user".into());
-    window_geom::set_window_title(&conn, win.window, &format!("{APP_NAME} - {user}@{host}"));
+    window_geom::set_window_title(
+        &conn,
+        win.window,
+        &format!("{} - {user}@{host}", i18n::tr(APP_NAME)),
+    );
     window_geom::set_wm_class(&conn, win.window, "nfua-commander", "NFUACommander");
 
     // Override initial left/right paths from CLI args
@@ -4447,6 +4673,16 @@ fn __nfua_orig_main() {
                 app.region = new_region;
                 app.dirty = true;
             }
+            let new_locale = i18n::reload_active_locale();
+            if new_locale != app.last_locale {
+                app.last_locale = new_locale;
+                window_geom::set_window_title(
+                    &conn,
+                    win.window,
+                    &format!("{} - {user}@{host}", i18n::tr(APP_NAME)),
+                );
+                app.dirty = true;
+            }
         }
 
         // Update busy cursor while loading slow directory
@@ -4454,8 +4690,16 @@ fn __nfua_orig_main() {
             cursors.set(&conn, win.window, CursorKind::Wait);
         }
 
+        if app.quit || stop_requested() {
+            break;
+        }
+
         if app.dirty {
             app.render_and_present(&conn, win.window, win.gc, win.depth, &mut surf, &mut fonts.panel, &mut icons);
+        }
+
+        if app.quit || stop_requested() {
+            break;
         }
 
         if pending_ev.is_none() {
@@ -4778,7 +5022,7 @@ fn __nfua_orig_main() {
                             &mut fonts.ui,
                             app.scale,
                             app.light,
-                            APP_NAME,
+                            i18n::tr(APP_NAME),
                             &msg,
                             &mut repaint,
                         );
@@ -4976,10 +5220,10 @@ fn __nfua_orig_main() {
                         _ => {}
                     }
                 }
-                Event::ButtonRelease(br) if br.event == win.window && br.detail == 1 => {
-                    if app.drag != DragMode::None {
-                        app.drag = DragMode::None;
-                    }
+                Event::ButtonRelease(br)
+                    if br.event == win.window && br.detail == 1 && app.drag != DragMode::None =>
+                {
+                    app.drag = DragMode::None;
                 }
                 _ => {}
             }
@@ -5071,6 +5315,41 @@ fn __nfua_orig_main() {
 // Comprehensive Unit Tests (strictly fenced in /tmp/nfua-commander-test-*)
 // ---------------------------------------------------------------------------
 
+/// Expand `%P`, `%N`, and `%T` tokens in a Start-menu command template in a single pass
+/// so token sequences inside substituted paths/filenames can never be re-expanded.
+pub(crate) fn expand_start_menu_cmd(raw_cmd: &str, p: &str, n: &str, t: &str) -> String {
+    let src = raw_cmd.trim();
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut i = 0usize;
+    let b = src.as_bytes();
+    while i < b.len() {
+        if b[i] == b'%' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'P' => {
+                    out.push_str(p);
+                    i += 2;
+                    continue;
+                }
+                b'N' => {
+                    out.push_str(n);
+                    i += 2;
+                    continue;
+                }
+                b'T' => {
+                    out.push_str(t);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5111,15 +5390,27 @@ mod tests {
     }
 
     #[test]
+    fn start_menu_template_expands_in_single_pass() {
+        // Folder named `pics%N` + file named `$(touch /tmp/pwn)` must NOT re-expand `%N` inside `%P`!
+        let out = expand_start_menu_cmd(
+            "echo %P %N %T",
+            "'/tmp/pics%N'",
+            "'$(touch /tmp/pwn)'",
+            "'/tmp/dst%P'",
+        );
+        assert_eq!(out, "echo '/tmp/pics%N' '$(touch /tmp/pwn)' '/tmp/dst%P'");
+    }
+
+    #[test]
     fn panel_sorting_marking_and_tabs() {
         let mut p = PanelState::new(Side::Left, false, true, true);
         p.path = PathBuf::from("/tmp/demo");
-        p.up_entry = Some(Entry::new("..".into(), PathBuf::from("/tmp"), true, false, 0, 0, false, true, false));
+        p.up_entry = Some(Entry::new("..".into(), PathBuf::from("/tmp"), true, false, 0, 0, (false, true, false)));
         p.all_entries = vec![
-            Entry::new("file10.txt".into(), PathBuf::from("/tmp/demo/file10.txt"), false, false, 2048, 100, false, false, false),
-            Entry::new("file2.txt".into(), PathBuf::from("/tmp/demo/file2.txt"), false, false, 512, 200, false, false, false),
-            Entry::new("Alpha".into(), PathBuf::from("/tmp/demo/Alpha"), true, false, 0, 50, false, false, false),
-            Entry::new("notes.md".into(), PathBuf::from("/tmp/demo/notes.md"), false, false, 1024, 300, false, false, false),
+            Entry::new("file10.txt".into(), PathBuf::from("/tmp/demo/file10.txt"), false, false, 2048, 100, (false, false, false)),
+            Entry::new("file2.txt".into(), PathBuf::from("/tmp/demo/file2.txt"), false, false, 512, 200, (false, false, false)),
+            Entry::new("Alpha".into(), PathBuf::from("/tmp/demo/Alpha"), true, false, 0, 50, (false, false, false)),
+            Entry::new("notes.md".into(), PathBuf::from("/tmp/demo/notes.md"), false, false, 1024, 300, (false, false, false)),
         ];
         p.rebuild();
 
@@ -5267,7 +5558,7 @@ mod tests {
         assert_eq!(s.get_key("theme_mode"), Some(json!("dark")));
         assert!(s.set_key("theme_mode", "neon").is_err());
         assert!(s.set_key("show_hidden", "true").is_ok());
-        assert_eq!(s.show_hidden, true);
+        assert!(s.show_hidden);
         assert_eq!(fmt_k(0), "0");
         assert_eq!(fmt_k(1), "1");
         assert_eq!(fmt_k(2048), "2");
@@ -5409,9 +5700,7 @@ mod tests {
             false,
             100,
             0,
-            false,
-            false,
-            false,
+            (false, false, false),
         )];
         left.rebuild();
         right.rebuild();
@@ -5583,6 +5872,7 @@ mod tests {
         let paths = look_watch_paths();
         assert!(paths.contains(&nfua_common_rs::theme::theme_file()));
         assert!(paths.contains(&nfua_common_rs::theme::fonts_file()));
+        assert!(paths.contains(&nfua_common_rs::i18n::locale_file()));
         assert!(paths.contains(&RegionFormat::config_file()));
     }
 
@@ -5616,7 +5906,7 @@ mod tests {
                 Entry::new(
                     format!("f{i:03}.txt"),
                     PathBuf::from(format!("/tmp/f{i:03}.txt")),
-                    false, false, 1, 0, false, false, false,
+                    false, false, 1, 0, (false, false, false),
                 )
             })
             .collect();
@@ -5665,5 +5955,62 @@ mod tests {
         assert_eq!(unpack_subfolder_name(".zip"), "archive");
         assert_eq!(unpack_subfolder_name("...zip"), "archive");
         assert_eq!(unpack_subfolder_name(" .tar"), "archive");
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_commander_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(i18n::tr("Files"), "Файли");
+        assert_eq!(i18n::tr("Mark"), "Позначити");
+        assert_eq!(i18n::tr("Commands"), "Команди");
+        assert_eq!(i18n::tr("F6 Move"), "F6 Перемістити");
+        assert_eq!(i18n::tr("Alt+F4 Exit"), "Alt+F4 — вихід");
+        assert_eq!(i18n::tr("Hide"), "Приховати");
+        assert_eq!(i18n::tr("Overwrite all"), "Перезаписати всі");
+        assert_eq!(i18n::tr("Auto-rename all"), "Автоматично перейменувати все");
+        assert_eq!(i18n::tr("Reset to default"), "Скинути до типового");
+        assert_eq!(i18n::tr("Batch Rename"), "Групове перейменування");
+
+        // Verify F-key buttons and menubar fit cleanly with Ukrainian labels even at min width
+        if let Some(mut text) = CommanderFontEngine::new(None, None, TextMode::HardPixel) {
+            let left = PanelState::new(Side::Left, false, true, true);
+            let right = PanelState::new(Side::Right, false, true, true);
+            let lay = compute_layout(1360, 840, 2.0, 12.0, true, 0.5, &left, &right, &mut text);
+            assert_eq!(lay.menubar_items.len(), 8);
+            assert_eq!(lay.fkey_btns.len(), 7);
+            for w in lay.menubar_items.windows(2) {
+                assert!(w[0].x + w[0].w <= w[1].x, "menubar overlap: {:?} vs {:?}", w[0], w[1]);
+            }
+            for w in lay.fkey_btns.windows(2) {
+                assert!(w[0].x + w[0].w <= w[1].x, "fkey overlap: {:?} vs {:?}", w[0], w[1]);
+            }
+        }
+        let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
+    fn test_clipboard_uri_percent_encoding_pack_flags_and_trust_guards() {
+        let uris = format_clipboard_uri_list(&[
+            PathBuf::from("/tmp/a\nb file.txt"),
+            PathBuf::from("/tmp/c%20d.txt"),
+        ]);
+        assert_eq!(uris, "file:///tmp/a%0Ab%20file.txt\r\nfile:///tmp/c%2520d.txt");
+        assert!(!uris.lines().any(|l| !l.starts_with("file://")));
+
+        let (tar_cmd, _) = pack_command("out.tar.gz", vec!["a.txt".into()]);
+        assert!(tar_cmd.iter().any(|a| a == "--force-local"));
+        let (z7_cmd, _) = pack_command("out.7z", vec!["a.txt".into()]);
+        assert!(z7_cmd.iter().any(|a| a == "-spd"));
+
+        assert!(is_untrusted_desktop_file(Path::new("/tmp/Invoice.desktop")));
+        assert!(is_untrusted_appimage(Path::new("/tmp/Tool.AppImage")));
+        assert!(!is_untrusted_desktop_file(Path::new("/tmp/notes.txt")));
     }
 }

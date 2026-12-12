@@ -1,0 +1,72 @@
+#!/bin/sh
+# NFUA OS "all drivers" start-up entry for the GRUB menus (written by nfua-bootctl install).
+# The lean start-up image holds only this computer's drivers. This entry starts the newest
+# kernel that has a full-driver image (/boot/nfua-initrd-full-<kver>, MODULES=most), so a disk
+# moved to other hardware still starts; the running system then rebuilds the lean image. After
+# a start that did not finish (recordfail), it is the default once, except under Secure Boot
+# for a kernel shim would refuse.
+set -e
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+# NFUA_GRUB_ROOT is empty on a real system; tests point it at a scratch tree.
+R="${NFUA_GRUB_ROOT:-}"
+. "$R$datarootdir/grub/grub-mkconfig_lib"
+
+kver="$(for f in "$R"/boot/nfua-initrd-full-*; do
+	[ -e "$f" ] || continue
+	k="${f#"$R"/boot/nfua-initrd-full-}"
+	case "$k" in
+	"" | [!A-Za-z0-9]* | *[!A-Za-z0-9._+~-]*) continue ;;
+	esac
+	[ -e "$R/boot/vmlinuz-$k" ] && echo "$k"
+done | version_sort -r | head -n 1)"
+[ -n "$kver" ] || exit 0
+
+if [ "x${GRUB_DEVICE_UUID}" = "x" ] || [ "x${GRUB_DISABLE_LINUX_UUID}" = "xtrue" ]; then
+	root_dev="${GRUB_DEVICE}"
+else
+	root_dev="UUID=${GRUB_DEVICE_UUID}"
+fi
+args="${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}"
+if [ "x${GRUB_FS}" = xbtrfs ]; then
+	rootsubvol="$(make_system_path_relative_to_its_root /)"
+	rootsubvol="${rootsubvol#/}"
+	if [ -n "$rootsubvol" ]; then
+		args="rootflags=subvol=${rootsubvol} ${args}"
+	fi
+fi
+kernel="$(make_system_path_relative_to_its_root "/boot/vmlinuz-$kver")"
+initrd="$(make_system_path_relative_to_its_root "/boot/nfua-initrd-full-$kver")"
+
+echo "menuentry 'NFUA OS (all drivers, $kver)' --class nfua --class os --id nfua-full {"
+echo "	recordfail"
+prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}" | grub_add_tab
+cat <<ENTRY
+	if [ -f "${kernel}" ]; then
+		if [ -f "${initrd}" ]; then
+			linux "${kernel}" root=${root_dev} ro ${args} nfua.boot=full
+			initrd "${initrd}"
+		fi
+	fi
+}
+ENTRY
+case "$kver" in
+*-generic)
+	cat <<'FALLBACK'
+if [ "${recordfail}" = 1 ]; then set default=nfua-full; fi
+FALLBACK
+	;;
+*)
+	cat <<'FALLBACK'
+if [ "${recordfail}" = 1 ]; then
+	if [ "${lockdown}" != y ]; then
+		if [ "${shim_lock}" != y ]; then
+			set default=nfua-full
+		fi
+	fi
+fi
+FALLBACK
+	;;
+esac

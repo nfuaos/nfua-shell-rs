@@ -47,7 +47,7 @@ pub struct Setting {
 }
 
 fn pad4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -180,6 +180,18 @@ pub struct Sources {
     pub default_smooth: bool,
     /// UI font family when `font_name` is empty.
     pub ui_family: Option<String>,
+    /// Monospace family from the `"mono"` role of `font-roles.json`.
+    pub mono_family: Option<String>,
+}
+
+/// One role of a `font-roles.json` map: `"mono": "Family"` or `"mono": {"family": "Family"}`.
+pub fn role_family(roles: &Map<String, Value>, role: &str) -> Option<String> {
+    let entry = roles.get(role)?;
+    entry
+        .as_str()
+        .or_else(|| entry.get("family").and_then(Value::as_str))
+        .map(clean)
+        .filter(|s| !s.is_empty())
 }
 
 impl Sources {
@@ -199,6 +211,7 @@ impl Sources {
             scale: read(paths::shell_file("scale.json"), previous.map(|p| &p.scale)),
             default_smooth: theme::font_smoothing().is_smooth(),
             ui_family: theme::ui_font_family(),
+            mono_family: role_family(&store::read(&theme::font_roles_file()), "mono"),
         }
     }
 
@@ -212,29 +225,30 @@ impl Sources {
         ]
     }
 
+    /// The session scale; an absurd or missing value is 1.0 (96 DPI), exactly as every app reads it.
     fn scale_factor(&self) -> f64 {
-        let raw = self.scale.get("scale");
-        raw.and_then(Value::as_f64)
-            .or_else(|| raw.and_then(Value::as_str).and_then(|s| s.trim().parse().ok()))
-            .filter(|v: &f64| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-            .clamp(1.0, 4.0)
+        nfua_common_rs::monitor_scale::shell_scale_of(&self.scale).unwrap_or(1.0)
     }
 }
 
-/// Everything to publish: XSETTINGS values and the X resources mirroring them.
+/// Everything to publish: XSETTINGS values, X resources mirroring them, and GTK/portal theme state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Desired {
     pub settings: Vec<(String, SettingValue)>,
     pub resources: Vec<(String, String)>,
+    pub dark: bool,
+    pub gtk_theme: String,
 }
 
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
 }
 
-/// Derive the published values. The scale is split the way toolkits expect it: the whole part
-/// is the window scaling factor, the rest goes into the DPI (150 % = factor 1 at 144 DPI).
+/// Derive the published values. XSETTINGS split the scale the way GTK expects it: the whole part
+/// is `Gdk/WindowScalingFactor`, the rest goes into `Xft/DPI` (150 % = factor 1 at 144 DPI,
+/// 200 % = factor 2 at 96 DPI). The `Xft.dpi` X resource carries the full scale instead
+/// (200 % = 192): its readers (Qt without `QT_*` env, Xft-only apps, GPUI, pkexec'd tools such as
+/// the installer that cannot see `scale.json`) have no window scaling factor to combine it with.
 pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
     let dark = src
         .theme
@@ -267,6 +281,11 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
         })
     };
     let gtk_theme = by_mode("gtk_theme", "gtk_theme_light", "gtk_theme_dark");
+    let gtk_theme_live = if cfg!(test) || paths::in_test() {
+        gtk_theme.clone()
+    } else {
+        resolve_installed_gtk_theme(&gtk_theme, dark)
+    };
     let icon_theme = by_mode("icon_theme", "icon_theme_light", "icon_theme_dark");
     let cursor_theme = clean(cfg.text("cursor_theme"));
     let cursor_size = match cfg.int("cursor_size") {
@@ -281,6 +300,7 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
         own => own.to_string(),
     };
     let font_name = clean(&font_name);
+    let mono_font_name = clean(&format!("{} 10", src.mono_family.as_deref().unwrap_or("Monospace")));
 
     let hinting = cfg.text("xft_hinting") != "off";
     let hint_style = match cfg.text("xft_hint_style") {
@@ -299,14 +319,24 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
         ("Xft/Hinting".into(), Int(hinting.into())),
         ("Xft/HintStyle".into(), Str(hint_style.clone())),
         ("Xft/RGBA".into(), Str(rgba.clone())),
-        ("Net/ThemeName".into(), Str(gtk_theme)),
+        ("Net/ThemeName".into(), Str(gtk_theme_live.clone())),
         ("Net/IconThemeName".into(), Str(icon_theme)),
         ("Gtk/CursorThemeName".into(), Str(cursor_theme.clone())),
         ("Gtk/CursorThemeSize".into(), Int(cursor_size)),
         ("Gtk/FontName".into(), Str(font_name)),
+        ("Gtk/MonospaceFontName".into(), Str(mono_font_name)),
         ("Gdk/WindowScalingFactor".into(), Int(factor as i32)),
         ("Gtk/EnableAnimations".into(), Int(cfg.flag("animations").into())),
+        ("Gtk/EnablePrimaryPaste".into(), Int(0)),
     ];
+    // Explicit `xsettings_extra` entries override built-in defaults (e.g. opting back in to
+    // middle-click primary paste or overriding the monospace font role).
+    if cfg.xsettings_extra.contains_key("Gtk/MonospaceFontName") {
+        settings.retain(|(n, _)| n != "Gtk/MonospaceFontName");
+    }
+    if cfg.xsettings_extra.contains_key("Gtk/EnablePrimaryPaste") {
+        settings.retain(|(n, _)| n != "Gtk/EnablePrimaryPaste");
+    }
     for (name, raw) in &cfg.xsettings_extra {
         let value = match raw {
             Value::Bool(b) => Some(Int((*b).into())),
@@ -324,7 +354,7 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
     }
 
     let resources = vec![
-        ("Xft.dpi".to_string(), format!("{}", (dpi * 100.0).round() / 100.0)),
+        ("Xft.dpi".to_string(), format!("{}", (dpi * factor * 100.0).round() / 100.0)),
         ("Xft.antialias".into(), u8::from(smooth).to_string()),
         ("Xft.hinting".into(), u8::from(hinting).to_string()),
         ("Xft.hintstyle".into(), hint_style),
@@ -332,7 +362,157 @@ pub fn desired(src: &Sources, cfg: &SessionConfig) -> Desired {
         ("Xcursor.theme".into(), cursor_theme),
         ("Xcursor.size".into(), cursor_size.to_string()),
     ];
-    Desired { settings, resources }
+    Desired {
+        settings,
+        resources,
+        dark,
+        gtk_theme: gtk_theme_live,
+    }
+}
+
+fn gtk_theme_installed(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return false;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut roots = vec![PathBuf::from("/usr/share/themes")];
+    if let Some(h) = home {
+        roots.push(h.join(".local/share/themes"));
+        roots.push(h.join(".themes"));
+    }
+    roots.iter().any(|r| r.join(name).is_dir())
+}
+
+fn resolve_installed_gtk_theme(wanted: &str, dark: bool) -> String {
+    if gtk_theme_installed(wanted) {
+        return wanted.to_string();
+    }
+    let fallbacks: &[&str] = if dark {
+        &["Arc-Dark", "Adwaita-dark", "Yaru-dark", "Breeze-Dark"]
+    } else {
+        &["Arc", "Adwaita", "Yaru", "Breeze"]
+    };
+    for cand in fallbacks {
+        if gtk_theme_installed(cand) {
+            return (*cand).to_string();
+        }
+    }
+    wanted.to_string()
+}
+
+/// Merge `gtk-theme-name` and `gtk-application-prefer-dark-theme` under `[Settings]` while
+/// preserving all other user keys/sections in `gtk-{3,4}.0/settings.ini`.
+fn merge_gtk_settings_ini(existing: &str, gtk_theme: &str, dark: bool) -> String {
+    let want_dark = if dark { "1" } else { "0" };
+    let mut out = String::new();
+    let mut in_settings = false;
+    let mut saw_settings = false;
+    let mut wrote_theme = false;
+    let mut wrote_dark = false;
+
+    for line in existing.lines() {
+        let trim = line.trim();
+        if trim.starts_with('[') && trim.ends_with(']') {
+            if in_settings {
+                if !wrote_theme {
+                    out.push_str(&format!("gtk-theme-name={gtk_theme}\n"));
+                    wrote_theme = true;
+                }
+                if !wrote_dark {
+                    out.push_str(&format!("gtk-application-prefer-dark-theme={want_dark}\n"));
+                    wrote_dark = true;
+                }
+            }
+            in_settings = trim == "[Settings]";
+            if in_settings {
+                saw_settings = true;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_settings {
+            if let Some((k, _)) = trim.split_once('=') {
+                match k.trim() {
+                    "gtk-theme-name" => {
+                        if !wrote_theme {
+                            out.push_str(&format!("gtk-theme-name={gtk_theme}\n"));
+                            wrote_theme = true;
+                        }
+                        continue;
+                    }
+                    "gtk-application-prefer-dark-theme" => {
+                        if !wrote_dark {
+                            out.push_str(&format!("gtk-application-prefer-dark-theme={want_dark}\n"));
+                            wrote_dark = true;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if !saw_settings {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("[Settings]\n");
+    }
+    if !wrote_theme {
+        out.push_str(&format!("gtk-theme-name={gtk_theme}\n"));
+    }
+    if !wrote_dark {
+        out.push_str(&format!("gtk-application-prefer-dark-theme={want_dark}\n"));
+    }
+    out
+}
+
+/// Sync NFUA OS Dark/Light mode into `gsettings` (`org.gnome.desktop.interface color-scheme` &
+/// `gtk-theme`) and `~/.config/gtk-{3,4}.0/settings.ini` so Chrome, Firefox, Electron, and GTK
+/// apps match the desktop theme on fresh installs and live theme switches.
+fn sync_portal_and_gtk_theme(dark: bool, gtk_theme: &str) {
+    if cfg!(test) || paths::in_test() || paths::in_automation() {
+        return;
+    }
+    let cfg_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    if let Some(root) = cfg_root {
+        for sub in ["gtk-3.0", "gtk-4.0"] {
+            let dir = root.join(sub);
+            let p = dir.join("settings.ini");
+            let prev = fs::read_to_string(&p).unwrap_or_default();
+            let next = merge_gtk_settings_ini(&prev, gtk_theme, dark);
+            if next != prev && fs::create_dir_all(&dir).is_ok() {
+                let tmp = dir.join(format!(".settings.ini.tmp.{}", std::process::id()));
+                if fs::write(&tmp, &next).is_ok() {
+                    let _ = fs::rename(&tmp, &p);
+                }
+            }
+        }
+    }
+    let scheme = if dark { "prefer-dark" } else { "default" }.to_string();
+    let theme_name = gtk_theme.to_string();
+    let _ = std::thread::Builder::new()
+        .name("xset-portal".into())
+        .spawn(move || {
+            for args in [
+                ["set", "org.gnome.desktop.interface", "color-scheme", &scheme],
+                ["set", "org.gnome.desktop.interface", "gtk-theme", &theme_name],
+            ] {
+                let _ = std::process::Command::new("gsettings")
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        });
 }
 
 /// Picture sizes listed in an Xcursor file's table of contents.
@@ -565,6 +745,7 @@ impl XSettingsServer {
         let msg = ClientMessageEvent::new(32, self.root, manager, [time, self.selection, window, 0, 0]);
         conn.send_event(false, self.root, EventMask::STRUCTURE_NOTIFY, msg)?;
         sync_resource_manager(conn, self.root, &want.resources)?;
+        sync_portal_and_gtk_theme(want.dark, &want.gtk_theme);
         conn.flush()?;
         Ok(())
     }
@@ -600,6 +781,7 @@ impl XSettingsServer {
         self.sources = fresh;
         self.store(conn, &want)?;
         sync_resource_manager(conn, self.root, &want.resources)?;
+        sync_portal_and_gtk_theme(want.dark, &want.gtk_theme);
         conn.flush()?;
         Ok(true)
     }
@@ -691,6 +873,7 @@ mod tests {
             scale: map(scale),
             default_smooth: true,
             ui_family: Some("Test Sans".into()),
+            mono_family: None,
         }
     }
 
@@ -746,9 +929,22 @@ mod tests {
         assert_eq!(*get(&d, "Net/ThemeName"), SettingValue::Str("Adwaita-dark".into()));
         assert_eq!(*get(&d, "Gtk/CursorThemeSize"), SettingValue::Int(64));
         assert_eq!(*get(&d, "Gtk/FontName"), SettingValue::Str("Test Sans 10".into()));
-        assert_eq!(res(&d, "Xft.dpi"), "96");
+        // Full scale in the X resource: no window scaling factor exists there.
+        assert_eq!(res(&d, "Xft.dpi"), "192");
         assert_eq!(res(&d, "Xcursor.size"), "64");
-        assert_eq!(d.settings.len(), 12);
+        assert_eq!(*get(&d, "Gtk/MonospaceFontName"), SettingValue::Str("Monospace 10".into()));
+        assert_eq!(*get(&d, "Gtk/EnablePrimaryPaste"), SettingValue::Int(0));
+        assert_eq!(d.settings.len(), 14);
+
+        let mut src = sources(json!({}), json!({}), json!({}));
+        src.mono_family = Some("Test Mono".into());
+        let d = desired(&src, &cfg);
+        assert_eq!(*get(&d, "Gtk/MonospaceFontName"), SettingValue::Str("Test Mono 10".into()));
+        let own = SessionConfig::from_map(&map(json!({
+            "xsettings_extra": {"Gtk/MonospaceFontName": "Own Mono 11"}
+        })));
+        let d = desired(&src, &own);
+        assert_eq!(*get(&d, "Gtk/MonospaceFontName"), SettingValue::Str("Own Mono 11".into()));
 
         let d = desired(
             &sources(json!({"apps": "light"}), json!({"smoothing": "on"}), json!({"scale": 1.5})),
@@ -760,6 +956,17 @@ mod tests {
         assert_eq!(*get(&d, "Net/ThemeName"), SettingValue::Str("Adwaita".into()));
         assert_eq!(res(&d, "Xft.dpi"), "144");
         assert_eq!(res(&d, "Xft.antialias"), "1");
+    }
+
+    #[test]
+    fn font_roles_map_to_families() {
+        let roles = map(json!({"ui": "Test Sans", "mono": {"family": " Test Mono "}, "bad": 3}));
+        assert_eq!(role_family(&roles, "ui").as_deref(), Some("Test Sans"));
+        assert_eq!(role_family(&roles, "mono").as_deref(), Some("Test Mono"));
+        assert_eq!(role_family(&roles, "bad"), None);
+        assert_eq!(role_family(&roles, "missing"), None);
+        assert_eq!(role_family(&map(json!({"mono": ""})), "mono"), None);
+        assert!(Sources::watched_files().contains(&theme::font_roles_file()));
     }
 
     #[test]
@@ -777,10 +984,12 @@ mod tests {
         assert_eq!(*get(&d, "Gtk/FontName"), SettingValue::Str("Mono 12".into()));
         assert_eq!(*get(&d, "Gtk/EnableAnimations"), SettingValue::Int(0));
         assert_eq!(*get(&d, "Xft/DPI"), SettingValue::Int(120 * 1024));
+        assert_eq!(res(&d, "Xft.dpi"), "120");
         assert_eq!(*get(&d, "Xft/HintStyle"), SettingValue::Str("hintnone".into()));
         assert_eq!(*get(&d, "Gtk/MenuImages"), SettingValue::Int(1));
         assert_eq!(*get(&d, "X/Accent"), SettingValue::Color([0, 0x8080, 0xffff, 0xffff]));
-        assert_eq!(d.settings.len(), 15);
+        assert_eq!(*get(&d, "Gtk/EnablePrimaryPaste"), SettingValue::Int(0));
+        assert_eq!(d.settings.len(), 17);
     }
 
     #[test]
@@ -837,5 +1046,24 @@ mod tests {
         assert_eq!(parse_color("#ff000080"), Some([0xffff, 0, 0, 0x8080]));
         assert_eq!(parse_color("ff0000"), None);
         assert_eq!(parse_color("#ff00"), None);
+    }
+
+    #[test]
+    fn gtk_settings_ini_merges_dark_and_theme_preserving_other_keys() {
+        let fresh = merge_gtk_settings_ini("", "Arc-Dark", true);
+        assert!(fresh.contains("[Settings]\n"));
+        assert!(fresh.contains("gtk-theme-name=Arc-Dark\n"));
+        assert!(fresh.contains("gtk-application-prefer-dark-theme=1\n"));
+
+        let existing = "[Settings]\ngtk-font-name=Sans 10\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=0\n";
+        let updated = merge_gtk_settings_ini(existing, "Arc-Dark", true);
+        assert!(updated.contains("gtk-font-name=Sans 10\n"));
+        assert!(updated.contains("gtk-theme-name=Arc-Dark\n"));
+        assert!(updated.contains("gtk-application-prefer-dark-theme=1\n"));
+        assert!(!updated.contains("Adwaita"));
+
+        let light = merge_gtk_settings_ini(&updated, "Arc", false);
+        assert!(light.contains("gtk-theme-name=Arc\n"));
+        assert!(light.contains("gtk-application-prefer-dark-theme=0\n"));
     }
 }

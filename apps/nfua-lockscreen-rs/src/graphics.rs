@@ -6,10 +6,13 @@
 //! beveled tactical fallback avatar, Ethernet/Power/Accessibility/Arrow vector glyphs, and
 //! software cursor matching `ui/lockui.py` 1:1.
 
-use crate::settings::{self, LockConfig};
+use crate::settings::{self, LockConfig, LockTheme, Rgb};
 use nfua_common_rs::config;
 use nfua_common_rs::icon_loader;
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::theme;
+use nfua_common_rs::themes_gallery::{self, WallpaperPresetHint};
 use serde_json::Value;
 use std::ffi::CString;
 use std::fs;
@@ -39,6 +42,14 @@ pub struct RgbaImage {
 // Wallpaper selection matching `lockui.py:picture_for`
 // ---------------------------------------------------------------------------
 
+/// Resolved backdrop layer source for curtain and blurred sign-in screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackdropSource {
+    Picture(PathBuf),
+    Solid(Rgb),
+    DefaultBlue,
+}
+
 pub fn desktop_wallpaper_file() -> Option<PathBuf> {
     let cfg = config::read(&settings::desktop_config_path());
     let img = cfg
@@ -54,6 +65,100 @@ pub fn desktop_wallpaper_file() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn preset_backdrop_hint(lock_theme: &LockTheme) -> Option<BackdropSource> {
+    let preset_id = lock_theme.active_preset.as_deref()?;
+    let preset = themes_gallery::find_theme(preset_id)?;
+    match preset.wallpaper_hint {
+        WallpaperPresetHint::SolidColor(rgb) => Some(BackdropSource::Solid(rgb)),
+        WallpaperPresetHint::StaticAsset(asset) => {
+            let p = PathBuf::from(themes_gallery::resolve_static_wallpaper_path(asset));
+            if p.is_file() {
+                Some(BackdropSource::Picture(p))
+            } else {
+                None
+            }
+        }
+        WallpaperPresetHint::LiveScene { .. } => None,
+    }
+}
+
+/// Inspect active `desktop/config.json` wallpaper mode (picture, solid color, live preset).
+pub fn desktop_backdrop_for(lock_theme: &LockTheme) -> Option<BackdropSource> {
+    let cfg = config::read(&settings::desktop_config_path());
+    let wp = cfg.get("wallpaper").and_then(Value::as_object)?;
+    let mode = wp
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "color" => {
+            if let Some(rgb) = wp
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(theme::hex_to_rgb)
+            {
+                return Some(BackdropSource::Solid(rgb));
+            }
+            preset_backdrop_hint(lock_theme)
+        }
+        "live" => preset_backdrop_hint(lock_theme)
+            .or_else(|| settings::resolve_fallback_picture().map(BackdropSource::Picture)),
+        "picture" | "" => {
+            if let Some(img) = wp.get("image").and_then(Value::as_str) {
+                if !img.trim().is_empty() {
+                    let p = settings::expand_user(img);
+                    if p.is_file() {
+                        return Some(BackdropSource::Picture(p));
+                    }
+                }
+            }
+            if mode == "picture" {
+                preset_backdrop_hint(lock_theme)
+                    .or_else(|| settings::resolve_fallback_picture().map(BackdropSource::Picture))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve effective lock backdrop honoring `LockConfig`, `desktop/config.json`, active
+/// `LockTheme` preset hints, and `nfua-crimson-chevron-4k` fallback before `DefaultBlue`.
+pub fn backdrop_for(
+    cfg: &LockConfig,
+    now_unix: Option<u64>,
+    explicit_bg: bool,
+    lock_theme: &LockTheme,
+) -> BackdropSource {
+    match cfg.background.as_str() {
+        "picture" => picture_for(cfg, now_unix)
+            .or_else(settings::resolve_fallback_picture)
+            .map(BackdropSource::Picture)
+            .unwrap_or(BackdropSource::DefaultBlue),
+        "wallpaper" => desktop_backdrop_for(lock_theme)
+            .or_else(|| preset_backdrop_hint(lock_theme))
+            .or_else(|| settings::resolve_fallback_picture().map(BackdropSource::Picture))
+            .unwrap_or(BackdropSource::DefaultBlue),
+        "slideshow" => picture_for(cfg, now_unix)
+            .or_else(settings::resolve_fallback_picture)
+            .map(BackdropSource::Picture)
+            .unwrap_or(BackdropSource::DefaultBlue),
+        _ => {
+            if explicit_bg {
+                BackdropSource::DefaultBlue
+            } else {
+                desktop_backdrop_for(lock_theme)
+                    .or_else(|| preset_backdrop_hint(lock_theme))
+                    .or_else(|| settings::resolve_fallback_picture().map(BackdropSource::Picture))
+                    .unwrap_or(BackdropSource::DefaultBlue)
+            }
+        }
+    }
 }
 
 pub fn slideshow_files(folder: &str) -> Vec<PathBuf> {
@@ -136,12 +241,12 @@ fn gdk_pixbuf_api() -> Option<&'static GdkPixbufApi> {
             return None;
         }
         macro_rules! sym {
-            ($name:literal) => {{
+            ($name:literal, $ty:ty) => {{
                 let p = libc::dlsym(h, $name.as_ptr());
                 if p.is_null() {
                     return None;
                 }
-                std::mem::transmute(p)
+                std::mem::transmute::<*mut libc::c_void, $ty>(p)
             }};
         }
         let free_err_ptr = libc::dlsym(h, c"g_error_free".as_ptr());
@@ -154,13 +259,34 @@ fn gdk_pixbuf_api() -> Option<&'static GdkPixbufApi> {
             >(free_err_ptr))
         };
         Some(GdkPixbufApi {
-            new_from_file: sym!(c"gdk_pixbuf_new_from_file"),
-            get_w: sym!(c"gdk_pixbuf_get_width"),
-            get_h: sym!(c"gdk_pixbuf_get_height"),
-            get_stride: sym!(c"gdk_pixbuf_get_rowstride"),
-            get_nch: sym!(c"gdk_pixbuf_get_n_channels"),
-            get_pixels: sym!(c"gdk_pixbuf_get_pixels"),
-            unref: sym!(c"g_object_unref"),
+            new_from_file: sym!(
+                c"gdk_pixbuf_new_from_file",
+                unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_void) -> *mut libc::c_void
+            ),
+            get_w: sym!(
+                c"gdk_pixbuf_get_width",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            ),
+            get_h: sym!(
+                c"gdk_pixbuf_get_height",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            ),
+            get_stride: sym!(
+                c"gdk_pixbuf_get_rowstride",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            ),
+            get_nch: sym!(
+                c"gdk_pixbuf_get_n_channels",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            ),
+            get_pixels: sym!(
+                c"gdk_pixbuf_get_pixels",
+                unsafe extern "C" fn(*mut libc::c_void) -> *const u8
+            ),
+            unref: sym!(
+                c"g_object_unref",
+                unsafe extern "C" fn(*mut libc::c_void)
+            ),
             free_err,
         })
     })
@@ -488,15 +614,14 @@ pub fn load_lock_picture(path: Option<&Path>, w: u32, h: u32) -> BgraImage {
     default_picture(w, h)
 }
 
-pub fn plain_signin_bg(w: u32, h: u32) -> BgraImage {
+pub fn solid_bgra(rgb: Rgb, w: u32, h: u32) -> BgraImage {
     let wu = w.max(1) as usize;
     let hu = h.max(1) as usize;
     let mut out = vec![0u8; wu * hu * 4];
-    // #0063b1 -> B=0xb1, G=0x63, R=0x00, A=0xff
-    for px in out.chunks_exact_mut(4) {
-        px[0] = 0xb1;
-        px[1] = 0x63;
-        px[2] = 0x00;
+    for px in out.as_chunks_mut::<4>().0 {
+        px[0] = rgb.2;
+        px[1] = rgb.1;
+        px[2] = rgb.0;
         px[3] = 255;
     }
     BgraImage {
@@ -504,6 +629,55 @@ pub fn plain_signin_bg(w: u32, h: u32) -> BgraImage {
         h: h.max(1),
         data: out,
     }
+}
+
+pub fn render_backdrop(source: &BackdropSource, w: u32, h: u32) -> BgraImage {
+    match source {
+        BackdropSource::Picture(p) => load_lock_picture(Some(p.as_path()), w, h),
+        BackdropSource::Solid(rgb) => solid_bgra(*rgb, w, h),
+        BackdropSource::DefaultBlue => default_picture(w, h),
+    }
+}
+
+/// True when the sampled average luminance of `img` indicates a light backdrop
+/// (e.g. Cozy Warm Cream / Sakura Pastel), so foreground text uses dark ink.
+pub fn backdrop_is_light(img: &BgraImage) -> bool {
+    let w = img.w as usize;
+    let h = img.h as usize;
+    if w == 0 || h == 0 || img.data.len() < w * h * 4 {
+        return false;
+    }
+    let cols = w.min(16);
+    let rows = h.min(16);
+    let mut lum_sum = 0.0f64;
+    let mut count = 0u32;
+    for ry in 0..rows {
+        let y = (ry * h) / rows;
+        for rx in 0..cols {
+            let x = (rx * w) / cols;
+            let idx = (y * w + x) * 4;
+            let r = f64::from(img.data[idx + 2]) / 255.0;
+            let g = f64::from(img.data[idx + 1]) / 255.0;
+            let b = f64::from(img.data[idx]) / 255.0;
+            lum_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+        }
+    }
+    count > 0 && (lum_sum / f64::from(count)) >= 0.45
+}
+
+pub fn plain_signin_bg_themed(lock_theme: &LockTheme, w: u32, h: u32) -> BgraImage {
+    let tint = modern_ui::mix_rgb(
+        lock_theme.canvas,
+        lock_theme.accent,
+        if lock_theme.is_light { 0.14 } else { 0.24 },
+    );
+    solid_bgra(tint, w, h)
+}
+
+#[allow(dead_code)]
+pub fn plain_signin_bg(w: u32, h: u32) -> BgraImage {
+    solid_bgra((0x00, 0x63, 0xb1), w, h)
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +808,7 @@ pub fn acrylic_blur(pic: &BgraImage, radius_px: f32) -> BgraImage {
     let mid = resize_bgra_bilinear(&small, (pic.w / 2).max(1), (pic.h / 2).max(1));
     let mut big = resize_bgra_bilinear(&mid, pic.w, pic.h);
     // Apply exact QColor(0, 0, 0, 56) dim scrim -> multiply by (255 - 56) / 255 = 199 / 255
-    for px in big.data.chunks_exact_mut(4) {
+    for px in big.data.as_chunks_mut::<4>().0 {
         px[0] = ((px[0] as u32 * 199) / 255) as u8;
         px[1] = ((px[1] as u32 * 199) / 255) as u8;
         px[2] = ((px[2] as u32 * 199) / 255) as u8;
@@ -1093,32 +1267,45 @@ pub fn stroke_rect_alpha(
 // ---------------------------------------------------------------------------
 
 /// Ethernet monitor glyph (`lockui.py:paint_network`), crossed with X when `net_up == false`.
-pub fn draw_network_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, net_up: bool, opacity: f32) {
+pub fn draw_network_icon_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    net_up: bool,
+    col: Rgb,
+    opacity: f32,
+) {
     let t = s.round().max(1.0) as i32;
     let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     let rx = (cx - 9.0 * s).round() as i32;
     let ry = (cy - 8.0 * s).round() as i32;
     let rw = (18.0 * s).round() as i32;
     let rh = (12.0 * s).round() as i32;
-    stroke_rect_alpha(surf, rx, ry, rw, rh, t, (255, 255, 255), a);
+    stroke_rect_alpha(surf, rx, ry, rw, rh, t, col, a);
     let stem_x = (cx - (t as f32) * 0.5).round() as i32;
     let stem_y = ry + rh;
     let stem_h = (4.0 * s).round().max(1.0) as i32;
-    surf.blend_rect(stem_x, stem_y, t, stem_h, (255, 255, 255), a);
+    surf.blend_rect(stem_x, stem_y, t, stem_h, col, a);
     let base_x = (cx - 5.0 * s).round() as i32;
     let base_w = (10.0 * s).round().max(1.0) as i32;
-    surf.blend_rect(base_x, stem_y + stem_h - t / 2, base_w, t, (255, 255, 255), a);
+    surf.blend_rect(base_x, stem_y + stem_h - t / 2, base_w, t, col, a);
     if !net_up {
         let qx = cx + 9.0 * s;
         let qy = cy + 7.0 * s;
         let w = (1.4 * s).round().max(1.0);
-        draw_line_aa(surf, qx - 3.0 * s, qy - 3.0 * s, qx + 3.0 * s, qy + 3.0 * s, w, (255, 255, 255), opacity);
-        draw_line_aa(surf, qx - 3.0 * s, qy + 3.0 * s, qx + 3.0 * s, qy - 3.0 * s, w, (255, 255, 255), opacity);
+        draw_line_aa(surf, qx - 3.0 * s, qy - 3.0 * s, qx + 3.0 * s, qy + 3.0 * s, w, col, opacity);
+        draw_line_aa(surf, qx - 3.0 * s, qy + 3.0 * s, qx + 3.0 * s, qy - 3.0 * s, w, col, opacity);
     }
 }
 
+#[allow(dead_code)]
+pub fn draw_network_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, net_up: bool, opacity: f32) {
+    draw_network_icon_col(surf, cx, cy, s, net_up, (255, 255, 255), opacity);
+}
+
 /// Power button glyph (`lockui.py:paint_power`): 300° arc + top vertical stem.
-pub fn draw_power_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+pub fn draw_power_icon_col(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, col: Rgb, opacity: f32) {
     let w = (1.4 * s).round().max(1.2);
     let half = w * 0.5;
     let r = 8.0 * s;
@@ -1142,15 +1329,20 @@ pub fn draw_power_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity:
             let ang_from_top = dx.atan2(-dy).abs();
             if ang_from_top >= gap_half {
                 let a = (ring_cov * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                blend_pixel(surf, px, py, (255, 255, 255), a);
+                blend_pixel(surf, px, py, col, a);
             }
         }
     }
-    draw_line_aa(surf, cx, cy - 10.0 * s, cx, cy - 1.0 * s, w, (255, 255, 255), opacity);
+    draw_line_aa(surf, cx, cy - 10.0 * s, cx, cy - 1.0 * s, w, col, opacity);
+}
+
+#[allow(dead_code)]
+pub fn draw_power_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+    draw_power_icon_col(surf, cx, cy, s, (255, 255, 255), opacity);
 }
 
 /// Accessibility / Ease of Access glyph: clean circular dial/ring with universal indicator mark.
-pub fn draw_a11y_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+pub fn draw_a11y_icon_col(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, col: Rgb, opacity: f32) {
     let w = (1.3 * s).round().max(1.2);
     let half = w * 0.5;
     let r = 8.5 * s;
@@ -1166,24 +1358,34 @@ pub fn draw_a11y_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: 
             let ring_cov = (half + 0.5 - (dist - r).abs()).clamp(0.0, 1.0);
             if ring_cov > 0.0 {
                 let a = (ring_cov * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                blend_pixel(surf, px, py, (255, 255, 255), a);
+                blend_pixel(surf, px, py, col, a);
             }
         }
     }
     // Universal figure inside circle (head + outstretched arms + torso + legs)
-    draw_circle_aa(surf, cx, cy - 4.2 * s, 1.5 * s, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx - 4.8 * s, cy - 1.2 * s, cx + 4.8 * s, cy - 1.2 * s, w, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx, cy - 1.2 * s, cx, cy + 2.2 * s, w, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx, cy + 2.0 * s, cx - 2.8 * s, cy + 5.8 * s, w, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx, cy + 2.0 * s, cx + 2.8 * s, cy + 5.8 * s, w, (255, 255, 255), opacity);
+    draw_circle_aa(surf, cx, cy - 4.2 * s, 1.5 * s, col, opacity);
+    draw_line_aa(surf, cx - 4.8 * s, cy - 1.2 * s, cx + 4.8 * s, cy - 1.2 * s, w, col, opacity);
+    draw_line_aa(surf, cx, cy - 1.2 * s, cx, cy + 2.2 * s, w, col, opacity);
+    draw_line_aa(surf, cx, cy + 2.0 * s, cx - 2.8 * s, cy + 5.8 * s, w, col, opacity);
+    draw_line_aa(surf, cx, cy + 2.0 * s, cx + 2.8 * s, cy + 5.8 * s, w, col, opacity);
+}
+
+#[allow(dead_code)]
+pub fn draw_a11y_icon(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+    draw_a11y_icon_col(surf, cx, cy, s, (255, 255, 255), opacity);
 }
 
 /// Submit arrow (`lockui.py:paint_field`): crisp right arrow `→`.
-pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+pub fn draw_submit_arrow_col(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, col: Rgb, opacity: f32) {
     let w = (1.3 * s).round().max(1.2);
-    draw_line_aa(surf, cx - 7.0 * s, cy, cx + 7.0 * s, cy, w, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx + 1.0 * s, cy - 6.0 * s, cx + 7.0 * s, cy, w, (255, 255, 255), opacity);
-    draw_line_aa(surf, cx + 1.0 * s, cy + 6.0 * s, cx + 7.0 * s, cy, w, (255, 255, 255), opacity);
+    draw_line_aa(surf, cx - 7.0 * s, cy, cx + 7.0 * s, cy, w, col, opacity);
+    draw_line_aa(surf, cx + 1.0 * s, cy - 6.0 * s, cx + 7.0 * s, cy, w, col, opacity);
+    draw_line_aa(surf, cx + 1.0 * s, cy + 6.0 * s, cx + 7.0 * s, cy, w, col, opacity);
+}
+
+#[allow(dead_code)]
+pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, s: f32, opacity: f32) {
+    draw_submit_arrow_col(surf, cx, cy, s, (255, 255, 255), opacity);
 }
 
 /// Software arrow cursor (`lockui.py:paint_cursor`): white arrow with black outline.

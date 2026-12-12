@@ -3,7 +3,7 @@
 //!
 //! Scans XDG application directories (`$XDG_DATA_HOME/applications`, Flatpak exports,
 //! `$XDG_DATA_DIRS/applications`), parses `.desktop` files honouring `OnlyShowIn`,
-//! `NotShowIn`, `NoDisplay`, `Hidden`, `TryExec`, `X-NFUA-Search`, localized `uk`/`ru`
+//! `NotShowIn`, `NoDisplay`, `Hidden`, `TryExec`, `X-NFUA-Search`, localized `uk`
 //! fields, and `[Desktop Action ...]` jump-list actions, and merges NFUA OS settings entries.
 
 use crate::config::env_override;
@@ -12,7 +12,11 @@ use nfua_common_rs::paths;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::CString;
 use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -138,8 +142,33 @@ fn unescape_desktop_val(v: &str) -> String {
     out
 }
 
+const MAX_DESKTOP_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_regular_nonblock_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is valid NUL-terminated; O_NONBLOCK avoids hanging on FIFOs/pipes.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened valid file descriptor.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(cap) as usize).min(65536));
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn parse_desktop_groups(path: &Path) -> HashMap<String, HashMap<String, String>> {
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = read_regular_nonblock_bounded(path, MAX_DESKTOP_FILE_BYTES) else {
         return HashMap::new();
     };
     let raw = String::from_utf8_lossy(&bytes);
@@ -228,12 +257,9 @@ fn strip_inline_field_codes(s: &str) -> String {
                     chars.next();
                     out.push('%');
                 }
-                Some(c)
-                    if matches!(
-                        c,
-                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' | 'k'
-                    ) =>
-                {
+                Some(
+                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' | 'k',
+                ) => {
                     chars.next();
                 }
                 _ => out.push('%'),
@@ -273,21 +299,54 @@ pub fn parse_exec_argv(exec: &str, name: &str, icon: &str, path: &str) -> Vec<St
     out
 }
 
-fn executable_exists(prog: &str) -> bool {
+fn executable_exists_in(
+    prog: &str,
+    home: &Path,
+    exe_dir: Option<&Path>,
+    path_var: &str,
+) -> bool {
     if prog.is_empty() {
         return false;
     }
     let p = Path::new(prog);
     if p.is_absolute() {
-        return p.exists();
+        return p.is_file();
     }
-    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(home.join(".local/bin"));
+    if let Some(ed) = exe_dir {
+        let pb = ed.to_path_buf();
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
     for dir in path_var.split(':').filter(|d| !d.is_empty()) {
-        if Path::new(dir).join(prog).exists() {
+        let pb = PathBuf::from(dir);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+    for d in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        let pb = PathBuf::from(d);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+    for dir in search_dirs {
+        if dir.join(prog).is_file() {
             return true;
         }
     }
     false
+}
+
+fn executable_exists(prog: &str) -> bool {
+    let home = paths::home_dir();
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let path_var = env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    executable_exists_in(prog, &home, exe_dir.as_deref(), &path_var)
 }
 
 fn program_exists(argv: &[String]) -> bool {
@@ -528,6 +587,39 @@ fn settings_alias(binary: &str) -> Option<(Option<&'static str>, &'static str)> 
             None,
             "rstrui system restore restore point restore points system protection",
         )),
+        "nfua-terminal" => Some((
+            None,
+            "cmd command prompt console terminal shell bash cli prompt",
+        )),
+        "nfua-explorer" => Some((
+            None,
+            "file explorer files folders this pc computer drives my computer",
+        )),
+        "nfua-settings" => Some((
+            None,
+            "settings control panel preferences system display audio network update",
+        )),
+        "nfua-calc" => Some((None, "calculator calc math hex converter")),
+        "nfua-notepad" => Some((None, "notepad text editor notes txt")),
+        "nfua-paint" => Some((None, "paint mspaint draw image editor crop picture")),
+        "nfua-snip" => Some((None, "snip snipping tool screenshot capture screen")),
+        "nfua-sound" => Some((None, "sound audio speakers volume mixer microphone mmsys")),
+        "nfua-devmgr" => Some((None, "device manager devmgmt hardware drivers gpu")),
+        "nfua-diskmgmt" => Some((None, "disk management diskmgmt partition format volume drive")),
+        "nfua-services" => Some((None, "services services.msc systemd daemons")),
+        "nfua-regedit" => Some((None, "registry editor regedit config keys")),
+        "nfua-sysprop" => Some((None, "system properties sysdm environment variables path computer name")),
+        "nfua-msinfo" => Some((None, "system information msinfo32 specs hardware cpu gpu ram bios")),
+        "nfua-programs" => Some((None, "programs and features add remove uninstall apps appwiz")),
+        "nfua-firewall" => Some((None, "firewall security ports ufw wf.msc")),
+        "nfua-clock" => Some((None, "clock timer stopwatch alarm")),
+        "nfua-update" => Some((None, "update upgrade system update check for updates")),
+        "nfua-games" => Some((None, "games game library steam proton launch")),
+        "nfua-syscheck" => Some((None, "syscheck stress test health benchmark burn")),
+        "nfua-cleanup" => Some((None, "disk cleanup clean space cache temp")),
+        "nfua-photoviewer" => Some((None, "photos photo viewer image gallery picture")),
+        "nfua-compmgmt" => Some((None, "computer management compmgmt.msc mmc admin tools")),
+        "nfua-accounts" => Some((None, "user accounts users password autologin netplwiz")),
         "galculator" => Some((None, "calculator calc")),
         "xfce4-taskmanager" => Some((None, "task manager processes")),
         "xfce4-terminal" => Some((None, "command prompt cmd console terminal")),
@@ -541,9 +633,16 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "set:display",
         "Display settings",
-        "resolution refresh rate hz monitor screen scale scaling dpi orientation",
-        "xfce4-display-settings",
+        "resolution refresh rate hz monitor screen scale scaling dpi orientation brightness",
+        "nfua-settings --page display",
         "preferences-desktop-display",
+    ),
+    (
+        "set:gpu-tuning",
+        "GPU Tuning",
+        "gpu tuning graphics vram floor clocks power limit watts powermizer anti jelly",
+        "nfua-settings --page gpu-tuning",
+        "video-display",
     ),
     (
         "set:sound",
@@ -556,7 +655,7 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
         "set:network",
         "Network & Internet",
         "wifi wi-fi ethernet vpn network adapter ip address dns proxy internet",
-        "nm-connection-editor",
+        "nfua-settings --page network",
         "network-workgroup",
     ),
     (
@@ -577,35 +676,66 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
         "set:personalization",
         "Themes and personalization",
         "theme colors fonts icons dark mode light mode wallpaper background",
-        "nfua-settings",
+        "nfua-settings --page personalization",
         "preferences-desktop-theme",
     ),
     (
         "set:date-time",
         "Date & time settings",
         "clock time zone timezone date format calendar",
-        "xfce4-settings-manager",
+        "nfua-settings --page date-time",
         "preferences-system-time",
     ),
     (
         "set:keyboard",
         "Keyboard settings",
         "shortcuts hotkeys layout language repeat delay typing",
-        "xfce4-keyboard-settings",
+        "nfua-settings --page keyboard",
         "preferences-desktop-keyboard",
     ),
     (
         "set:mouse",
         "Mouse & touchpad settings",
-        "pointer cursor speed touchpad scroll buttons",
-        "xfce4-mouse-settings",
+        "pointer cursor speed touchpad scroll buttons sensitivity polling",
+        "nfua-settings --page mouse",
         "preferences-desktop-peripherals",
     ),
 ];
 
-/// Query `nfua-settings --list-pages --json` when `NFUA_SEARCH_SETTINGS_BIN` is configured.
+fn find_settings_bin() -> Option<String> {
+    if let Some(override_bin) = env_override("SETTINGS_BIN") {
+        return (!override_bin.is_empty()).then_some(override_bin);
+    }
+    if cfg!(test) {
+        return None;
+    }
+    let local_bin = paths::home_dir().join(".local/bin/nfua-settings");
+    if local_bin.is_file() {
+        return Some(local_bin.to_string_lossy().into_owned());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nfua-settings");
+            if sibling.is_file() {
+                return Some(sibling.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for dir in std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        let cand = dir.join("nfua-settings");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Query `nfua-settings --list-pages --json` (auto-discovered on PATH or via `NFUA_SEARCH_SETTINGS_BIN`).
 fn load_external_settings_pages() -> Vec<CatalogItem> {
-    let Some(exe) = env_override("SETTINGS_BIN") else {
+    let Some(exe) = find_settings_bin() else {
         return Vec::new();
     };
     if !Path::new(&exe).is_file() {
@@ -904,6 +1034,7 @@ impl Catalog {
                 continue;
             }
             let kws: Vec<String> = kw_str.split_whitespace().map(String::from).collect();
+            let argv: Vec<String> = cmd.split_whitespace().map(String::from).collect();
             items.push(make_item(
                 "setting",
                 key.to_string(),
@@ -911,7 +1042,7 @@ impl Catalog {
                 "System settings".into(),
                 String::new(),
                 kws,
-                vec![cmd.to_string()],
+                argv,
                 icon.to_string(),
                 String::new(),
                 false,
@@ -1193,5 +1324,37 @@ mod tests {
             assert_eq!(parse_iso_timestamp(bad), 0.0, "{bad}");
         }
         assert_eq!(percent_decode("/tmp/hello%20world.txt"), "/tmp/hello world.txt");
+    }
+
+    #[test]
+    fn test_executable_exists_finds_local_bin_and_current_exe_sibling() {
+        let tmp = env::temp_dir().join(format!(
+            "nfua-searchd-exec-exists-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let local_bin = tmp.join(".local/bin");
+        let exe_dir = tmp.join("exe_dir");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::write(local_bin.join("nfua-calc"), "#!/bin/sh\n").unwrap();
+        fs::write(exe_dir.join("nfua-sibling-tool"), "#!/bin/sh\n").unwrap();
+
+        // Even when PATH omits ~/.local/bin (e.g. systemd user service), ~/.local/bin apps are found!
+        assert!(executable_exists_in("nfua-calc", &tmp, None, "/usr/bin:/bin"));
+        assert!(executable_exists_in(
+            "nfua-sibling-tool",
+            &tmp,
+            Some(&exe_dir),
+            "/usr/bin:/bin"
+        ));
+        assert!(!executable_exists_in(
+            "definitely-nonexistent-nfua-bin-xyz",
+            &tmp,
+            Some(&exe_dir),
+            "/usr/bin:/bin"
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

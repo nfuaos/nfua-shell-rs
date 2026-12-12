@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
@@ -39,7 +40,9 @@ use crate::snapshots::{self, LayoutSnapshot};
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_TAB: u32 = 0xff09;
 
-const CALCULATING: &str = "Calculating...";
+fn calculating_label() -> &'static str {
+    i18n::tr("Calculating...")
+}
 
 // ---------------------------------------------------------------------------
 // Palette & Primitive Drawing Helpers
@@ -570,23 +573,28 @@ pub fn show_file_properties_dialog(
             .to_string()
     } else {
         let (_, _, nf, nd) = item_ops::folder_stats_with_disk(paths_list, 25_000);
-        format!("{nf} Files, {nd} Folders")
+        format!(
+            "{nf} {}, {nd} {}",
+            i18n::tr("Files"),
+            i18n::tr("Folders")
+        )
     };
     let is_desktop = single && !is_dir && orig_name.to_ascii_lowercase().ends_with(".desktop");
     let has_shortcut_tab = single && (is_desktop || is_symlink);
 
     let title = if single {
+        let props_lbl = i18n::tr("Properties");
         if is_desktop {
             let disp = item_ops::read_desktop_entry_fields(&current_path)
                 .map(|f| f.name)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| orig_name.clone());
-            format!("{disp} Properties")
+            format!("{disp} — {props_lbl}")
         } else {
-            format!("{orig_name} Properties")
+            format!("{orig_name} — {props_lbl}")
         }
     } else {
-        "Multiple items Properties".into()
+        i18n::tr("Multiple items Properties").into()
     };
 
     let (logical_bytes, disk_bytes, nf, nd) = if is_dir || !single {
@@ -615,7 +623,7 @@ pub fn show_file_properties_dialog(
     let opens_with_lbl = open_apps
         .first()
         .map(|(n, _)| n.clone())
-        .unwrap_or_else(|| "System Default".into());
+        .unwrap_or_else(|| i18n::tr("System Default").into());
 
     let mut orig_desktop_fields = if is_desktop {
         item_ops::read_desktop_entry_fields(&current_path).unwrap_or_default()
@@ -656,16 +664,33 @@ pub fn show_file_properties_dialog(
         icons.load("text-x-generic", sp(32, scale) as u32).cloned()
     };
 
-    let mut tabs: Vec<&str> = vec!["General"];
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PropTab {
+        General,
+        Shortcut,
+        Permissions,
+        Sharing,
+    }
+
+    let mut tab_kinds: Vec<PropTab> = vec![PropTab::General];
     if has_shortcut_tab {
-        tabs.push("Shortcut");
+        tab_kinds.push(PropTab::Shortcut);
     }
     if single {
-        tabs.push("Permissions");
+        tab_kinds.push(PropTab::Permissions);
     }
     if single && is_dir {
-        tabs.push("Sharing");
+        tab_kinds.push(PropTab::Sharing);
     }
+    let tabs: Vec<&str> = tab_kinds
+        .iter()
+        .map(|k| match k {
+            PropTab::General => i18n::tr("General"),
+            PropTab::Shortcut => i18n::tr("Shortcut"),
+            PropTab::Permissions => i18n::tr("Permissions"),
+            PropTab::Sharing => i18n::tr("Sharing"),
+        })
+        .collect();
 
     let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &title, 462, 540, scale) else {
         return outcome;
@@ -713,7 +738,17 @@ pub fn show_file_properties_dialog(
         let body_h = h - body_y - sp(48, scale);
         let px = body_x + sp(2, scale);
         let pw = body_w - sp(4, scale);
-        let btn_w = sp(80, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let apply_lbl = i18n::tr("Apply");
+        let btn_pad = sp(20, scale);
+        let btn_w = [ok_lbl, cancel_lbl, apply_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + btn_pad)
+            .max()
+            .unwrap_or(0)
+            .max(sp(80, scale))
+            .min((w - pad * 2 - sp(16, scale)) / 3);
         let btn_h = sp(26, scale);
         let btn_y = h - sp(37, scale);
         let apply_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
@@ -767,9 +802,9 @@ pub fn show_file_properties_dialog(
             dlg.surf.fill_rect(body_x, body_y + body_h, body_w, t1, pal.rule);
 
             let mut y = body_y + sp(14, scale);
-            let cur_tab = tabs.get(active_tab).copied().unwrap_or("General");
+            let cur_tab = tab_kinds.get(active_tab).copied().unwrap_or(PropTab::General);
             match cur_tab {
-                "General" => {
+                PropTab::General => {
                     if let Some(ref pix) = ic_pix {
                         blit_icon_centered_alpha(&mut dlg.surf, px, y, sp(32, scale), pix, 255);
                     }
@@ -781,7 +816,25 @@ pub fn show_file_properties_dialog(
                     dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                     y += sp(11, scale);
 
-                    let val_x = px + sp(104, scale);
+                    let lbl_type = i18n::tr("Type:");
+                    let lbl_opens = i18n::tr("Opens with:");
+                    let lbl_loc = i18n::tr("Location:");
+                    let lbl_size = i18n::tr("Size:");
+                    let lbl_dsz = i18n::tr("Size on disk:");
+                    let lbl_cont = i18n::tr("Contains:");
+                    let lbl_mod = i18n::tr("Modified:");
+                    let lbl_acc = i18n::tr("Accessed:");
+                    let lbl_attr = i18n::tr("Attributes:");
+                    let lbl_csum = i18n::tr("Checksums:");
+                    let max_key_w = [
+                        lbl_type, lbl_opens, lbl_loc, lbl_size, lbl_dsz, lbl_cont, lbl_mod, lbl_acc,
+                        lbl_attr, lbl_csum,
+                    ]
+                    .into_iter()
+                    .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                    let val_x = px + (max_key_w + sp(12, scale)).clamp(sp(104, scale), sp(190, scale));
                     let type_str = if single {
                         let tn = item_ops::type_name(&orig_name, is_dir);
                         if is_dir {
@@ -791,21 +844,23 @@ pub fn show_file_properties_dialog(
                             format!("{tn} ({mime})")
                         }
                     } else {
-                        "Multiple Types".into()
+                        i18n::tr("Multiple Types").into()
                     };
                     let type_e = text.elide_right(&type_str, px + pw - val_x, 12.0, scale, FontRole::UiRegular);
-                    draw_text_top(&mut dlg.surf, text, "Type:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_type, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &type_e, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     if single && !is_dir {
-                        draw_text_top(&mut dlg.surf, text, "Opens with:", px, y + sp(1, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
-                        let ow_bw = sp(68, scale);
+                        draw_text_top(&mut dlg.surf, text, lbl_opens, px, y + sp(1, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        let open_btn_lbl = i18n::tr("Open");
+                        let ow_bw = (text.measure_width(open_btn_lbl, 12.0, scale, FontRole::UiRegular) + sp(18, scale))
+                            .max(sp(68, scale));
                         let ow_bh = sp(22, scale);
                         let ow_r = (px + pw - ow_bw, y - sp(2, scale), ow_bw, ow_bh);
                         let ow_e = text.elide_right(&opens_with_lbl, ow_r.0 - val_x - sp(6, scale), 12.0, scale, FontRole::UiRegular);
                         draw_text_top(&mut dlg.surf, text, &ow_e, val_x, y + sp(1, scale), ow_r.0 - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
-                        draw_button(&mut dlg.surf, text, &pal, ow_r, "Open", hover_id == 40, false, true, scale);
+                        draw_button(&mut dlg.surf, text, &pal, ow_r, open_btn_lbl, hover_id == 40, false, true, scale);
                         openwith_rect = Some(ow_r);
                         y += sp(24, scale);
                     }
@@ -816,28 +871,28 @@ pub fn show_file_properties_dialog(
                             if single {
                                 p.display().to_string()
                             } else {
-                                format!("All in {}", p.display())
+                                format!("{} {}", i18n::tr("All in"), p.display())
                             }
                         })
                         .unwrap_or_else(|| "/".into());
                     let loc_e = text.elide_right(&loc_str, px + pw - val_x, 12.0, scale, FontRole::UiRegular);
-                    draw_text_top(&mut dlg.surf, text, "Location:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_loc, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &loc_e, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     let sz_str = format!("{} ({})", item_ops::fmt_size(logical_bytes), item_ops::fmt_bytes_full(logical_bytes));
-                    draw_text_top(&mut dlg.surf, text, "Size:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_size, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &sz_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     let dsz_str = format!("{} ({})", item_ops::fmt_size(disk_bytes), item_ops::fmt_bytes_full(disk_bytes));
-                    draw_text_top(&mut dlg.surf, text, "Size on disk:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_dsz, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &dsz_str, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
                     if is_dir || !single {
-                        let cont = format!("{nf} Files, {nd} Folders");
-                        draw_text_top(&mut dlg.surf, text, "Contains:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        let cont = format!("{nf} {}, {nd} {}", i18n::tr("Files"), i18n::tr("Folders"));
+                        draw_text_top(&mut dlg.surf, text, lbl_cont, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         draw_text_top(&mut dlg.surf, text, &cont, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                         y += sp(22, scale);
                     }
@@ -847,37 +902,42 @@ pub fn show_file_properties_dialog(
                             y += sp(4, scale);
                             dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                             y += sp(11, scale);
-                            draw_text_top(&mut dlg.surf, text, "Modified:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, lbl_mod, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             draw_text_top(&mut dlg.surf, text, &item_ops::fmt_mtime(m.mtime()), val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                             y += sp(22, scale);
-                            draw_text_top(&mut dlg.surf, text, "Accessed:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, lbl_acc, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                             draw_text_top(&mut dlg.surf, text, &item_ops::fmt_mtime(m.atime()), val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                             y += sp(24, scale);
 
                             dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                             y += sp(11, scale);
-                            draw_text_top(&mut dlg.surf, text, "Attributes:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            draw_text_top(&mut dlg.surf, text, lbl_attr, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                            let ro_lbl = i18n::tr("Read-only");
+                            let ex_lbl = i18n::tr("Executable");
+                            let ro_w = text.measure_width(ro_lbl, 12.0, scale, FontRole::UiRegular) + sp(26, scale);
                             let ro_checked = (perm_bits & 0o222) == 0;
                             draw_checkbox(&mut dlg.surf, &pal, val_x, y + sp(1, scale), ro_checked, can_chmod, scale);
-                            draw_text_top(&mut dlg.surf, text, "Read-only", val_x + sp(20, scale), y, val_x + sp(112, scale), 12.0, scale, FontRole::UiRegular, pal.text);
-                            ro_rect = (val_x, y - sp(2, scale), sp(105, scale), sp(20, scale));
+                            let ex_x = (val_x + ro_w + sp(10, scale)).min(px + pw - sp(90, scale));
+                            draw_text_top(&mut dlg.surf, text, ro_lbl, val_x + sp(20, scale), y, ex_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
+                            ro_rect = (val_x, y - sp(2, scale), (ex_x - val_x - sp(4, scale)).max(sp(72, scale)), sp(20, scale));
 
-                            let ex_x = val_x + sp(118, scale);
                             let ex_checked = (perm_bits & 0o111) != 0;
                             draw_checkbox(&mut dlg.surf, &pal, ex_x, y + sp(1, scale), ex_checked, can_chmod, scale);
-                            draw_text_top(&mut dlg.surf, text, "Executable", ex_x + sp(20, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
-                            exec_rect = (ex_x, y - sp(2, scale), sp(110, scale), sp(20, scale));
+                            draw_text_top(&mut dlg.surf, text, ex_lbl, ex_x + sp(20, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
+                            exec_rect = (ex_x, y - sp(2, scale), (px + pw - ex_x).max(sp(72, scale)), sp(20, scale));
                             y += sp(28, scale);
 
                             if !is_dir && current_path.is_file() {
                                 dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                                 y += sp(11, scale);
-                                draw_text_top(&mut dlg.surf, text, "Checksums:", px, y + sp(3, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                                draw_text_top(&mut dlg.surf, text, lbl_csum, px, y + sp(3, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                                 let bh = sp(24, scale);
-                                let sr = (val_x, y, sp(92, scale), bh);
+                                let sha_bw = (text.measure_width("SHA-256", 12.0, scale, FontRole::UiRegular) + sp(20, scale)).max(sp(92, scale));
+                                let md5_bw = (text.measure_width("MD5", 12.0, scale, FontRole::UiRegular) + sp(20, scale)).max(sp(76, scale));
+                                let sr = (val_x, y, sha_bw, bh);
                                 draw_button(&mut dlg.surf, text, &pal, sr, "SHA-256", hover_id == 42, false, true, scale);
                                 sha_rect = Some(sr);
-                                let mr = (val_x + sp(100, scale), y, sp(76, scale), bh);
+                                let mr = (val_x + sha_bw + sp(8, scale), y, md5_bw, bh);
                                 draw_button(&mut dlg.surf, text, &pal, mr, "MD5", hover_id == 43, false, true, scale);
                                 md5_rect = Some(mr);
                                 y += sp(30, scale);
@@ -894,21 +954,35 @@ pub fn show_file_properties_dialog(
                         }
                     }
                 }
-                "Shortcut" => {
-                    let val_x = px + sp(118, scale);
+                PropTab::Shortcut => {
+                    let lbl_name = i18n::tr("Name:");
+                    let lbl_target_url = i18n::tr("Target URL:");
+                    let lbl_target_cmd = i18n::tr("Target / Command:");
+                    let lbl_start_in = i18n::tr("Start in:");
+                    let lbl_comment = i18n::tr("Comment:");
+                    let lbl_icon = i18n::tr("Icon:");
+                    let lbl_target = i18n::tr("Target:");
+                    let max_lbl_w = [
+                        lbl_name, lbl_target_url, lbl_target_cmd, lbl_start_in, lbl_comment, lbl_icon, lbl_target,
+                    ]
+                    .into_iter()
+                    .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                    let val_x = px + (max_lbl_w + sp(12, scale)).clamp(sp(118, scale), sp(195, scale));
                     let inp_w = px + pw - val_x;
                     let inp_h = sp(24, scale);
                     if is_desktop {
                         let fields_rows: Vec<(u8, &str, &str)> = vec![
-                            (10, "Name:", sc_fields.name.as_str()),
+                            (10, lbl_name, sc_fields.name.as_str()),
                             (
                                 11,
-                                if sc_fields.is_link { "Target URL:" } else { "Target / Command:" },
+                                if sc_fields.is_link { lbl_target_url } else { lbl_target_cmd },
                                 if sc_fields.is_link { sc_fields.url.as_str() } else { sc_fields.exec.as_str() },
                             ),
-                            (12, "Start in:", sc_fields.path.as_str()),
-                            (13, "Comment:", sc_fields.comment.as_str()),
-                            (14, "Icon:", sc_fields.icon.as_str()),
+                            (12, lbl_start_in, sc_fields.path.as_str()),
+                            (13, lbl_comment, sc_fields.comment.as_str()),
+                            (14, lbl_icon, sc_fields.icon.as_str()),
                         ];
                         for (fid, lbl, val) in fields_rows {
                             draw_text_top(&mut dlg.surf, text, lbl, px, y + sp(4, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
@@ -921,12 +995,14 @@ pub fn show_file_properties_dialog(
                             y += sp(4, scale);
                             dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                             y += sp(14, scale);
+                            let run_term_lbl = i18n::tr("Run in terminal");
                             draw_checkbox(&mut dlg.surf, &pal, val_x, y + sp(1, scale), sc_fields.terminal, allow_mutate, scale);
-                            draw_text_top(&mut dlg.surf, text, "Run in terminal", val_x + sp(22, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
-                            sc_term_rect = Some((val_x, y - sp(2, scale), sp(160, scale), sp(22, scale)));
+                            draw_text_top(&mut dlg.surf, text, run_term_lbl, val_x + sp(22, scale), y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
+                            let tw = text.measure_width(run_term_lbl, 12.0, scale, FontRole::UiRegular) + sp(28, scale);
+                            sc_term_rect = Some((val_x, y - sp(2, scale), tw.max(sp(160, scale)), sp(22, scale)));
                         }
                     } else if is_symlink {
-                        draw_text_top(&mut dlg.surf, text, "Target:", px, y + sp(4, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        draw_text_top(&mut dlg.surf, text, lbl_target, px, y + sp(4, scale), val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         let r = (val_x, y, inp_w, inp_h);
                         draw_input_field_sel(&mut dlg.surf, text, &pal, r, &link_target_text, focus_id == 15, field_all_selected, scale);
                         sc_rects.push((15, r));
@@ -935,22 +1011,32 @@ pub fn show_file_properties_dialog(
                             .parent()
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "/".into());
-                        draw_text_top(&mut dlg.surf, text, "Start in:", px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
+                        draw_text_top(&mut dlg.surf, text, lbl_start_in, px, y, val_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         let si_e = text.elide_right(&start_in, inp_w, 12.0, scale, FontRole::UiRegular);
                         draw_text_top(&mut dlg.surf, text, &si_e, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     }
                 }
-                "Permissions" => {
-                    let val_x = px + sp(104, scale);
+                PropTab::Permissions => {
+                    let lbl_owner = i18n::tr("Owner:");
+                    let lbl_group = i18n::tr("Group:");
+                    let lbl_mode = i18n::tr("Mode:");
+                    let row_lbls = [i18n::tr("Owner"), i18n::tr("Group"), i18n::tr("Others")];
+                    let max_row_w = [lbl_owner, lbl_group, lbl_mode, row_lbls[0], row_lbls[1], row_lbls[2]]
+                        .into_iter()
+                        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0);
+                    let col0 = px + (max_row_w + sp(14, scale)).max(sp(104, scale));
+                    let val_x = col0;
                     let cur_mode_full = meta.as_ref().map(|m| (m.mode() & !0o777) | perm_bits).unwrap_or(perm_bits);
                     let cur_mode_str = item_ops::filemode_string(cur_mode_full);
-                    draw_text_top(&mut dlg.surf, text, "Owner:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_owner, px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &owner_name, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
-                    draw_text_top(&mut dlg.surf, text, "Group:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_group, px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(&mut dlg.surf, text, &group_name, val_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
-                    draw_text_top(&mut dlg.surf, text, "Mode:", px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    draw_text_top(&mut dlg.surf, text, lbl_mode, px, y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
                     draw_text_top(
                         &mut dlg.surf,
                         text,
@@ -967,13 +1053,18 @@ pub fn show_file_properties_dialog(
                     dlg.surf.fill_rect(px, y, pw, t1, pal.rule);
                     y += sp(14, scale);
 
-                    let cols = ["Read", "Write", if is_dir { "Open" } else { "Execute" }];
-                    let col_x = [px + sp(104, scale), px + sp(188, scale), px + sp(272, scale)];
+                    let cols = [
+                        i18n::tr("Read"),
+                        i18n::tr("Write"),
+                        if is_dir { i18n::tr("Open") } else { i18n::tr("Execute") },
+                    ];
+                    let col_step = ((px + pw - col0) / 3).max(sp(78, scale));
+                    let col_x = [col0, col0 + col_step, col0 + col_step * 2];
                     for (ci, &cl) in cols.iter().enumerate() {
                         draw_text_top(&mut dlg.surf, text, cl, col_x[ci], y, px + pw, 12.0, scale, FontRole::UiBold, pal.text);
                     }
                     y += sp(26, scale);
-                    for (who, shift) in [("Owner", 6u32), ("Group", 3u32), ("Others", 0u32)] {
+                    for ((who, shift), _) in row_lbls.into_iter().zip([6u32, 3u32, 0u32]).zip(0..3) {
                         draw_text_top(&mut dlg.surf, text, who, px, y, col_x[0] - sp(8, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                         for (ci, bit) in [4u32, 2u32, 1u32].iter().enumerate() {
                             let mask = bit << shift;
@@ -987,7 +1078,7 @@ pub fn show_file_properties_dialog(
                         draw_text_top(
                             &mut dlg.surf,
                             text,
-                            "Only the file owner can modify permissions.",
+                            i18n::tr("Only the file owner can modify permissions."),
                             px,
                             y + sp(8, scale),
                             px + pw,
@@ -998,19 +1089,21 @@ pub fn show_file_properties_dialog(
                         );
                     }
                 }
-                "Sharing" => {
-                    draw_text_top(&mut dlg.surf, text, "Network File and Folder Sharing", px, y, px + pw, 12.5, scale, FontRole::UiBold, pal.text);
+                PropTab::Sharing => {
+                    draw_text_top(&mut dlg.surf, text, i18n::tr("Network File and Folder Sharing"), px, y, px + pw, 12.5, scale, FontRole::UiBold, pal.text);
                     let pe = text.elide_right(&current_path.display().to_string(), pw, 11.5, scale, FontRole::UiRegular);
                     draw_text_top(&mut dlg.surf, text, &pe, px, y + sp(26, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.text);
-                    draw_text_top(&mut dlg.surf, text, "Share this folder on your private network with Samba.", px, y + sp(48, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
-                    let bw = sp(156, scale);
+                    draw_text_top(&mut dlg.surf, text, i18n::tr("Share this folder on your private network with Samba."), px, y + sp(48, scale), px + pw, 11.5, scale, FontRole::UiRegular, pal.dim);
+                    let adv_lbl = i18n::tr("Advanced Sharing...");
+                    let bw = (text.measure_width(adv_lbl, 12.0, scale, FontRole::UiRegular) + sp(24, scale))
+                        .max(sp(156, scale))
+                        .min(pw);
                     let bh = sp(26, scale);
                     let sr = (px + pw - bw, y + sp(78, scale), bw, bh);
-                    draw_button(&mut dlg.surf, text, &pal, sr, "Advanced Sharing...", hover_id == 41, false, true, scale);
+                    draw_button(&mut dlg.surf, text, &pal, sr, adv_lbl, hover_id == 41, false, true, scale);
                     dlg.surf.fill_rect(px, y + sp(118, scale), pw, t1, pal.rule);
                     share_rect = Some(sr);
                 }
-                _ => {}
             }
 
             if !status_note.is_empty() {
@@ -1028,9 +1121,9 @@ pub fn show_file_properties_dialog(
                 );
             }
 
-            draw_button(&mut dlg.surf, text, &pal, ok_r, "OK", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, &pal, cancel_r, "Cancel", hover_id == 2, false, true, scale);
-            draw_button(&mut dlg.surf, text, &pal, apply_r, "Apply", hover_id == 3, false, is_dirty, scale);
+            draw_button(&mut dlg.surf, text, &pal, ok_r, ok_lbl, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, cancel_r, cancel_lbl, hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, apply_r, apply_lbl, hover_id == 3, false, is_dirty, scale);
 
             if !mapped {
                 dlg.show();
@@ -1062,17 +1155,16 @@ pub fn show_file_properties_dialog(
                     if fs::set_permissions(&*current_path, p).is_ok() {
                         *orig_mode = perm_bits;
                         outcome.perms_changed = true;
-                        note = "Permissions updated.".into();
+                        note = i18n::tr("Permissions updated.").into();
                     }
                 }
             }
-            if is_desktop && sc_fields != orig_desktop_fields {
-                if item_ops::write_desktop_entry_fields(current_path, sc_fields).is_ok() {
+            if is_desktop && sc_fields != orig_desktop_fields
+                && item_ops::write_desktop_entry_fields(current_path, sc_fields).is_ok() {
                     *orig_desktop_fields = sc_fields.clone();
                     outcome.shortcut_changed = true;
-                    note = "Shortcut updated.".into();
+                    note = i18n::tr("Shortcut updated.").into();
                 }
-            }
             if is_symlink {
                 let nt = link_target_text.trim();
                 if !nt.is_empty() && nt != orig_link_target.as_str() {
@@ -1081,7 +1173,7 @@ pub fn show_file_properties_dialog(
                         if fs::rename(&tmp, &*current_path).is_ok() {
                             *orig_link_target = nt.to_string();
                             outcome.shortcut_changed = true;
-                            note = "Link target updated.".into();
+                            note = i18n::tr("Link target updated.").into();
                         } else {
                             let _ = fs::remove_file(&tmp);
                         }
@@ -1099,14 +1191,14 @@ pub fn show_file_properties_dialog(
                             outcome.renamed = Some((current_path.clone(), dst.clone()));
                             *current_path = dst;
                             *orig_name = desired.to_string();
-                            note = "Renamed.".into();
+                            note = i18n::tr("Renamed.").into();
                         } else {
-                            note = format!("Could not rename to '{desired}'.");
+                            note = format!("{}: '{desired}'.", i18n::tr("Could not rename"));
                             rename_failed = true;
                         }
                     }
                     item_ops::RenamePlan::Conflict { name, .. } => {
-                        note = format!("'{name}' is already in use. Choose another name.");
+                        note = format!("'{name}' — {}", i18n::tr("This name is already in use"));
                         rename_failed = true;
                     }
                     item_ops::RenamePlan::Invalid(why) => {
@@ -1166,7 +1258,7 @@ pub fn show_file_properties_dialog(
                         drop(dlg);
                         repaint_parent();
                         return outcome;
-                    } else if ks == XK_TAB && is_desktop && tabs.get(active_tab) == Some(&"Shortcut") {
+                    } else if ks == XK_TAB && is_desktop && tab_kinds.get(active_tab) == Some(&PropTab::Shortcut) {
                         field_all_selected = false;
                         focus_id = match focus_id {
                             10 => 11,
@@ -1268,7 +1360,7 @@ pub fn show_file_properties_dialog(
                         active_tab = ti;
                         status_note.clear();
                         need_draw = true;
-                    } else if single && tabs.get(active_tab) == Some(&"General") && hit_rect(mx, my, name_rect) {
+                    } else if single && tab_kinds.get(active_tab) == Some(&PropTab::General) && hit_rect(mx, my, name_rect) {
                         focus_id = 1;
                         need_draw = true;
                     } else if single && can_chmod && hit_rect(mx, my, ro_rect) {
@@ -1290,18 +1382,18 @@ pub fn show_file_properties_dialog(
                             let _ = item_ops::launch_command_with_path(cmd, &current_path);
                         }
                     } else if sha_rect.is_some_and(|r| hit_rect(mx, my, r)) {
-                        sha256_str = CALCULATING.into();
+                        sha256_str = calculating_label().into();
                         sha_job = Some(ChecksumJob::start(&current_path, "sha256"));
                         need_draw = true;
                     } else if md5_rect.is_some_and(|r| hit_rect(mx, my, r)) {
-                        md5_str = CALCULATING.into();
+                        md5_str = calculating_label().into();
                         md5_job = Some(ChecksumJob::start(&current_path, "md5"));
                         need_draw = true;
                     } else if share_rect.is_some_and(|r| hit_rect(mx, my, r)) {
                         if item_ops::launch_sharing(&current_path, true) {
-                            status_note = "Opened Folder Sharing.".into();
+                            status_note = i18n::tr("Opened Folder Sharing.").into();
                         } else {
-                            status_note = "nfua-sharing is not installed.".into();
+                            status_note = i18n::tr("Folder Sharing helper is not installed.").into();
                         }
                         need_draw = true;
                     } else if sc_term_rect.is_some_and(|r| hit_rect(mx, my, r)) && allow_mutate {
@@ -1408,7 +1500,15 @@ pub fn show_recycle_bin_properties_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> bool {
     let pal = DlgPalette::current();
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Recycle Bin Properties", 480, 430, scale) else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Recycle Bin Properties"),
+        480,
+        430,
+        scale,
+    ) else {
         return false;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1441,16 +1541,16 @@ pub fn show_recycle_bin_properties_dialog(
         pol.max_mb = parse_mb_or(mb_text, pol.max_mb);
         *mb_text = pol.max_mb.to_string();
         if !allow_mutate {
-            *status = "Read-only session.".into();
+            *status = i18n::tr("Read-only session.").into();
             return;
         }
         match save_recycle_bin_policy(&cfg_path, pol) {
             Ok(()) => {
                 *dirty = false;
-                *status = "Settings saved.".into();
+                *status = i18n::tr("Settings saved.").into();
             }
             Err(e) => {
-                *status = format!("Save failed: {e}");
+                *status = format!("{} {e}", i18n::tr("Error:"));
             }
         }
     };
@@ -1482,10 +1582,23 @@ pub fn show_recycle_bin_properties_dialog(
         let confirm_r = (pad, confirm_y - sp(2, scale), w - pad * 2, sp(24, scale));
         let empty_y = confirm_y + sp(30, scale);
 
+        let empty_lbl = i18n::tr("Empty Recycle Bin");
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let apply_lbl = i18n::tr("Apply");
+        let empty_w = (text.measure_width(empty_lbl, 12.0, scale, FontRole::UiRegular) + sp(22, scale))
+            .max(sp(148, scale))
+            .min(w - pad * 2);
         let btn_h = sp(26, scale);
-        let btn_w = sp(78, scale);
+        let btn_w = [ok_lbl, cancel_lbl, apply_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+            .max()
+            .unwrap_or(0)
+            .max(sp(78, scale))
+            .min((w - pad * 2 - sp(16, scale)) / 3);
         let btn_y = h - sp(38, scale);
-        let empty_r = (pad, empty_y, sp(148, scale), btn_h);
+        let empty_r = (pad, empty_y, empty_w, btn_h);
         let apply_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
         let cancel_r = (apply_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
         let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
@@ -1500,7 +1613,7 @@ pub fn show_recycle_bin_properties_dialog(
         {
             emptying = None;
             stats_rx = start_stats();
-            status_note = "Recycle Bin emptied.".into();
+            status_note = i18n::tr("Recycle Bin emptied.").into();
             need_draw = true;
         }
         let count = stats.map_or(0, |(n, _)| n);
@@ -1528,34 +1641,47 @@ pub fn show_recycle_bin_properties_dialog(
             if let Some(ref pix) = ic_pix {
                 blit_icon_centered_alpha(&mut dlg.surf, pad, pad, sp(32, scale), pix, 255);
             }
-            draw_text_top(&mut dlg.surf, text, "Recycle Bin", pad + sp(44, scale), pad + sp(2, scale), w - pad, 14.0, scale, FontRole::UiBold, pal.text);
-            draw_text_top(&mut dlg.surf, text, "System Folder", pad + sp(44, scale), pad + sp(21, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Recycle Bin"), pad + sp(44, scale), pad + sp(2, scale), w - pad, 14.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("System Folder"), pad + sp(44, scale), pad + sp(21, scale), w - pad, 11.0, scale, FontRole::UiRegular, pal.dim);
             dlg.surf.fill_rect(pad, pad + header_h, w - pad * 2, t1, pal.rule);
 
             // Current stats
-            let val_x = pad + sp(96, scale);
-            let item_word = if count == 1 { "item" } else { "items" };
+            let lbl_contains = i18n::tr("Contains:");
+            let lbl_total = i18n::tr("Total size:");
+            let lbl_location = i18n::tr("Location:");
+            let max_lbl_w = [lbl_contains, lbl_total, lbl_location]
+                .into_iter()
+                .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let val_x = pad + (max_lbl_w + sp(12, scale)).clamp(sp(96, scale), sp(185, scale));
+            let items_lbl = i18n::tr("items");
+            let item_word = if count == 1 {
+                i18n::tr_dyn("item")
+            } else {
+                std::borrow::Cow::Borrowed(items_lbl)
+            };
             let (count_str, sz_str) = match stats {
                 Some((_, bytes)) => (
                     format!("{count} {item_word}"),
                     format!("{} ({})", item_ops::fmt_size(bytes), item_ops::fmt_bytes_full(bytes)),
                 ),
-                None => (CALCULATING.to_string(), CALCULATING.to_string()),
+                None => (calculating_label().to_string(), calculating_label().to_string()),
             };
-            draw_text_top(&mut dlg.surf, text, "Contains:", pad, stats_y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_contains, pad, stats_y, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_text_top(&mut dlg.surf, text, &count_str, val_x, stats_y, w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
-            draw_text_top(&mut dlg.surf, text, "Total size:", pad, stats_y + line_step, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_total, pad, stats_y + line_step, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_text_top(&mut dlg.surf, text, &sz_str, val_x, stats_y + line_step, w - pad, 12.0, scale, FontRole::UiRegular, pal.text);
 
             let loc = trash_dir.display().to_string();
             let loc_e = text.elide_right(&loc, w - pad - val_x, 11.5, scale, FontRole::UiRegular);
-            draw_text_top(&mut dlg.surf, text, "Location:", pad, stats_y + line_step * 2, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
+            draw_text_top(&mut dlg.surf, text, lbl_location, pad, stats_y + line_step * 2, val_x, 12.0, scale, FontRole::UiRegular, pal.dim);
             draw_text_top(&mut dlg.surf, text, &loc_e, val_x, stats_y + line_step * 2, w - pad, 11.5, scale, FontRole::UiRegular, pal.text);
 
             // Settings section
             dlg.surf.fill_rect(pad, sec_rule_y, w - pad * 2, t1, pal.rule);
-            draw_text_top(&mut dlg.surf, text, "Settings for selected location", pad, sec_head_y, w - pad, 12.0, scale, FontRole::UiBold, pal.text);
+            draw_text_top(&mut dlg.surf, text, i18n::tr("Settings for selected location"), pad, sec_head_y, w - pad, 12.0, scale, FontRole::UiBold, pal.text);
 
             // Radio 1: Custom size
             let custom_en = !pol.immediate;
@@ -1563,7 +1689,7 @@ pub fn show_recycle_bin_properties_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Custom size — Maximum size (MB):",
+                i18n::tr("Custom size — Maximum size (MB):"),
                 ctrl_x,
                 radio1_y,
                 w - pad,
@@ -1598,7 +1724,7 @@ pub fn show_recycle_bin_properties_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "MB",
+                i18n::tr("MB"),
                 plus_r.0 + plus_r.2 + sp(8, scale),
                 ctrl_y + sp(4, scale),
                 w - pad,
@@ -1610,10 +1736,17 @@ pub fn show_recycle_bin_properties_dialog(
 
             // Radio 2: Immediate delete (2 crisp lines so never clipped)
             draw_radio(&mut dlg.surf, &pal, pad, radio2_y + sp(2, scale), pol.immediate, true, scale);
+            let r2_l1 = text.elide_right(
+                i18n::tr("Don't move files to the Recycle Bin."),
+                w - pad - ctrl_x,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Don't move files to the Recycle Bin.",
+                &r2_l1,
                 ctrl_x,
                 radio2_y,
                 w - pad,
@@ -1622,10 +1755,17 @@ pub fn show_recycle_bin_properties_dialog(
                 FontRole::UiRegular,
                 pal.text,
             );
+            let r2_l2 = text.elide_right(
+                i18n::tr("Remove files immediately when deleted."),
+                w - pad - ctrl_x,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Remove files immediately when deleted.",
+                &r2_l2,
                 ctrl_x,
                 radio2_y + sp(16, scale),
                 w - pad,
@@ -1638,10 +1778,17 @@ pub fn show_recycle_bin_properties_dialog(
             // Delete confirmation checkbox
             dlg.surf.fill_rect(pad, confirm_rule_y, w - pad * 2, t1, pal.rule);
             draw_checkbox(&mut dlg.surf, &pal, pad, confirm_y + sp(2, scale), pol.confirm_trash, true, scale);
+            let conf_el = text.elide_right(
+                i18n::tr("Display delete confirmation dialog"),
+                w - pad - ctrl_x,
+                12.0,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Display delete confirmation dialog",
+                &conf_el,
                 ctrl_x,
                 confirm_y,
                 w - pad,
@@ -1652,7 +1799,7 @@ pub fn show_recycle_bin_properties_dialog(
             );
 
             // Empty Recycle Bin action + status note on same row
-            draw_button(&mut dlg.surf, text, &pal, empty_r, "Empty Recycle Bin", hover_id == 4, false, can_empty, scale);
+            draw_button(&mut dlg.surf, text, &pal, empty_r, empty_lbl, hover_id == 4, false, can_empty, scale);
             if !status_note.is_empty() {
                 let note_x = empty_r.0 + empty_r.2 + sp(12, scale);
                 let note_e = text.elide_right(&status_note, w - pad - note_x, 11.0, scale, FontRole::UiRegular);
@@ -1661,9 +1808,9 @@ pub fn show_recycle_bin_properties_dialog(
 
             // Bottom OK / Cancel / Apply row
             dlg.surf.fill_rect(pad, btn_y - sp(12, scale), w - pad * 2, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, &pal, ok_r, "OK", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, &pal, cancel_r, "Cancel", hover_id == 2, false, true, scale);
-            draw_button(&mut dlg.surf, text, &pal, apply_r, "Apply", hover_id == 3, false, dirty && allow_mutate, scale);
+            draw_button(&mut dlg.surf, text, &pal, ok_r, ok_lbl, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, cancel_r, cancel_lbl, hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, apply_r, apply_lbl, hover_id == 3, false, dirty && allow_mutate, scale);
 
             if !mapped {
                 dlg.show();
@@ -1892,26 +2039,26 @@ fn build_quick_look_body(path: &Path, icons: &mut IconLoader, max_img_px: u32) -
 
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let mut details = vec![
-        ("Name".into(), name.to_string()),
-        ("Type".into(), item_ops::type_name(name, is_dir)),
+        (i18n::tr("Name").into(), name.to_string()),
+        (i18n::tr("Type").into(), item_ops::type_name(name, is_dir)),
         (
-            "Location".into(),
+            i18n::tr("Location").into(),
             path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         ),
     ];
     if let Some(m) = meta {
         if !is_dir {
             details.push((
-                "Size".into(),
+                i18n::tr("Size").into(),
                 format!("{} ({})", item_ops::fmt_size(m.len()), item_ops::fmt_bytes_full(m.len())),
             ));
         }
-        details.push(("Modified".into(), item_ops::fmt_mtime(m.mtime())));
-        details.push(("Permissions".into(), item_ops::filemode_string(m.mode())));
+        details.push((i18n::tr("Modified").into(), item_ops::fmt_mtime(m.mtime())));
+        details.push((i18n::tr("Permissions").into(), item_ops::filemode_string(m.mode())));
     }
     let rating = item_ops::get_rating(path);
     if rating > 0 {
-        details.push(("Rating".into(), "★".repeat(rating as usize)));
+        details.push((i18n::tr("Rating").into(), "★".repeat(rating as usize)));
     }
     QuickLookBody::Generic { details }
 }
@@ -1936,7 +2083,15 @@ pub fn show_quick_look_dialog(
     }
     let pal = DlgPalette::current();
     let mut idx = start_idx.min(paths_list.len() - 1);
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Quick Look", 680, 520, scale) else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Quick Look"),
+        680,
+        520,
+        scale,
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -1949,7 +2104,10 @@ pub fn show_quick_look_dialog(
 
     loop {
         let cur_path = &paths_list[idx];
-        let fname = cur_path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
+        let fname = cur_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(i18n::tr("File"));
         let (w, h) = (dlg.w, dlg.h);
         let pad = sp(14, scale);
         let t1 = sp(1, scale).max(1);
@@ -1957,17 +2115,32 @@ pub fn show_quick_look_dialog(
         let ftr_h = sp(44, scale);
         let body_y = hdr_h + pad / 2;
         let body_h = h - body_y - ftr_h - pad / 2;
-        let btn_w = sp(86, scale);
+        let open_lbl = i18n::tr("Open");
+        let close_lbl = i18n::tr("Close");
+        let prev_lbl = i18n::tr("< Prev");
+        let next_lbl = i18n::tr("Next >");
+        let btn_w = [open_lbl, close_lbl]
+            .into_iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+            .max()
+            .unwrap_or(0)
+            .max(sp(86, scale));
+        let nav_w = [prev_lbl, next_lbl]
+            .into_iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+            .max()
+            .unwrap_or(0)
+            .max(sp(70, scale));
         let btn_h = sp(26, scale);
         let btn_y = h - pad - btn_h;
         let close_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
         let open_r = (close_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
-        let prev_r = (pad, btn_y, sp(70, scale), btn_h);
-        let next_r = (prev_r.0 + prev_r.2 + sp(6, scale), btn_y, sp(70, scale), btn_h);
+        let prev_r = (pad, btn_y, nav_w, btn_h);
+        let next_r = (prev_r.0 + prev_r.2 + sp(6, scale), btn_y, nav_w, btn_h);
 
         if need_draw {
             need_draw = false;
-            window_geom::set_window_title(conn, dlg.win, &format!("Quick Look — {fname}"));
+            window_geom::set_window_title(conn, dlg.win, &format!("{} — {fname}", i18n::tr("Quick Look")));
             dlg.surf.fill_rect(0, 0, w, h, pal.dialog);
             dlg.surf.fill_rect(0, 0, w, hdr_h, pal.tabrow);
             dlg.surf.fill_rect(0, hdr_h - t1, w, t1, pal.rule);
@@ -2047,7 +2220,12 @@ pub fn show_quick_look_dialog(
                     }
                     let mut ly = body_y + sp(24, scale);
                     let lx = pad + sp(104, scale);
-                    let vx = lx + sp(96, scale);
+                    let max_kw = details
+                        .iter()
+                        .map(|(k, _)| text.measure_width(&format!("{k}:"), 12.0, scale, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0);
+                    let vx = lx + (max_kw + sp(14, scale)).clamp(sp(96, scale), sp(190, scale));
                     for (k, v) in details {
                         draw_text_top(&mut dlg.surf, text, &format!("{k}:"), lx, ly, vx - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.dim);
                         let ve = text.elide_right(v, w - pad - vx - sp(12, scale), 12.0, scale, FontRole::UiRegular);
@@ -2058,11 +2236,11 @@ pub fn show_quick_look_dialog(
             }
 
             if paths_list.len() > 1 {
-                draw_button(&mut dlg.surf, text, &pal, prev_r, "< Prev", hover_id == 1, false, idx > 0, scale);
-                draw_button(&mut dlg.surf, text, &pal, next_r, "Next >", hover_id == 2, false, idx + 1 < paths_list.len(), scale);
+                draw_button(&mut dlg.surf, text, &pal, prev_r, prev_lbl, hover_id == 1, false, idx > 0, scale);
+                draw_button(&mut dlg.surf, text, &pal, next_r, next_lbl, hover_id == 2, false, idx + 1 < paths_list.len(), scale);
             }
-            draw_button(&mut dlg.surf, text, &pal, open_r, "Open", hover_id == 3, true, true, scale);
-            draw_button(&mut dlg.surf, text, &pal, close_r, "Close", hover_id == 4, false, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, open_r, open_lbl, hover_id == 3, true, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, close_r, close_lbl, hover_id == 4, false, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2192,7 +2370,10 @@ pub fn show_checksums_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<String> {
     let pal = DlgPalette::current();
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("File");
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(i18n::tr("File"));
     // Hashing a multi-GB file takes minutes: never on the desktop's X11 thread
     let jobs = [
         ChecksumJob::start(path, "sha256"),
@@ -2200,12 +2381,20 @@ pub fn show_checksums_dialog(
     ];
     let mut sums: [Option<Result<String, String>>; 2] = [None, None];
     let shown = |s: &Option<Result<String, String>>| match s {
-        None => CALCULATING.to_string(),
+        None => calculating_label().to_string(),
         Some(Ok(h)) => h.clone(),
-        Some(Err(e)) => format!("Error: {e}"),
+        Some(Err(e)) => format!("{} {e}", i18n::tr("Error:")),
     };
     let ready = |s: &Option<Result<String, String>>| matches!(s, Some(Ok(_)));
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, &format!("Checksums — {fname}"), 560, 224, scale) else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        &format!("{} — {fname}", i18n::tr("Checksums")),
+        560,
+        224,
+        scale,
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -2219,9 +2408,18 @@ pub fn show_checksums_dialog(
         let t1 = sp(1, scale).max(1);
         let btn_h = sp(26, scale);
         let btn_y = h - sp(38, scale);
-        let close_r = (w - pad - sp(84, scale), btn_y, sp(84, scale), btn_h);
-        let copy_sha_r = (pad, btn_y, sp(116, scale), btn_h);
-        let copy_md5_r = (copy_sha_r.0 + copy_sha_r.2 + sp(8, scale), btn_y, sp(96, scale), btn_h);
+        let copy_sha_lbl = i18n::tr("Copy SHA-256");
+        let copy_md5_lbl = i18n::tr("Copy MD5");
+        let close_lbl = i18n::tr("Close");
+        let close_bw = (text.measure_width(close_lbl, 12.0, scale, FontRole::UiRegular) + sp(22, scale))
+            .max(sp(84, scale));
+        let sha_bw = (text.measure_width(copy_sha_lbl, 12.0, scale, FontRole::UiRegular) + sp(22, scale))
+            .max(sp(116, scale));
+        let md5_bw = (text.measure_width(copy_md5_lbl, 12.0, scale, FontRole::UiRegular) + sp(22, scale))
+            .max(sp(96, scale));
+        let close_r = (w - pad - close_bw, btn_y, close_bw, btn_h);
+        let copy_sha_r = (pad, btn_y, sha_bw, btn_h);
+        let copy_md5_r = (copy_sha_r.0 + copy_sha_r.2 + sp(8, scale), btn_y, md5_bw, btn_h);
 
         for (sum, job) in sums.iter_mut().zip(&jobs) {
             if let Some(res) = job.poll() {
@@ -2252,9 +2450,9 @@ pub fn show_checksums_dialog(
             draw_text_top(&mut dlg.surf, text, &me, pad, y, w - pad, 11.0, scale, FontRole::Mono, pal.text);
 
             dlg.surf.fill_rect(pad, btn_y - sp(12, scale), w - pad * 2, t1, pal.rule);
-            draw_button(&mut dlg.surf, text, &pal, copy_sha_r, "Copy SHA-256", hover_id == 1, false, ready(&sums[0]), scale);
-            draw_button(&mut dlg.surf, text, &pal, copy_md5_r, "Copy MD5", hover_id == 2, false, ready(&sums[1]), scale);
-            draw_button(&mut dlg.surf, text, &pal, close_r, "Close", hover_id == 3, true, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, copy_sha_r, copy_sha_lbl, hover_id == 1, false, ready(&sums[0]), scale);
+            draw_button(&mut dlg.surf, text, &pal, copy_md5_r, copy_md5_lbl, hover_id == 2, false, ready(&sums[1]), scale);
+            draw_button(&mut dlg.surf, text, &pal, close_r, close_lbl, hover_id == 3, true, true, scale);
 
             if !mapped {
                 dlg.show();
@@ -2363,7 +2561,14 @@ pub fn show_path_prompt_dialog(
         let pad = sp(16, scale);
         let t1 = sp(1, scale).max(1);
         let inp_r = (pad, pad + sp(26, scale), w - pad * 2, sp(26, scale));
-        let btn_w = sp(86, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let btn_w = [ok_label, cancel_lbl]
+            .into_iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(22, scale))
+            .max()
+            .unwrap_or(0)
+            .max(sp(86, scale))
+            .min((w - pad * 3) / 2);
         let btn_h = sp(26, scale);
         let btn_y = h - sp(38, scale);
         let cancel_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
@@ -2376,7 +2581,7 @@ pub fn show_path_prompt_dialog(
             draw_input_field_sel(&mut dlg.surf, text, &pal, inp_r, &value, true, all_selected, scale);
             dlg.surf.fill_rect(pad, btn_y - sp(12, scale), w - pad * 2, t1, pal.rule);
             draw_button(&mut dlg.surf, text, &pal, ok_r, ok_label, hover_id == 1, true, !value.trim().is_empty(), scale);
-            draw_button(&mut dlg.surf, text, &pal, cancel_r, "Cancel", hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, &pal, cancel_r, cancel_lbl, hover_id == 2, false, true, scale);
             if !mapped {
                 dlg.show();
                 mapped = true;
@@ -2465,8 +2670,15 @@ pub fn show_layouts_manager_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> Option<LayoutSnapshot> {
     let pal = DlgPalette::current();
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Icon layouts", 700, 420, scale)
-    else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Icon layouts"),
+        700,
+        420,
+        scale,
+    ) else {
         return None;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -2499,7 +2711,17 @@ pub fn show_layouts_manager_dialog(
         let row_h = sp(24, scale);
         let visible_rows = ((list_r.3 - col_hdr_h) / row_h).max(1) as usize;
 
-        let btn_w = sp(84, scale);
+        let restore_lbl = i18n::tr("Restore");
+        let rename_lbl = i18n::tr("Rename...");
+        let delete_lbl = i18n::tr("Delete");
+        let close_lbl = i18n::tr("Close");
+        let btn_w = [restore_lbl, rename_lbl, delete_lbl, close_lbl]
+            .into_iter()
+            .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+            .max()
+            .unwrap_or(0)
+            .max(sp(84, scale))
+            .min((w - pad * 5) / 4);
         let gap = sp(8, scale);
         let restore_r = (pad, btn_y, btn_w, btn_h);
         let rename_r = (restore_r.0 + btn_w + gap, btn_y, btn_w, btn_h);
@@ -2509,10 +2731,17 @@ pub fn show_layouts_manager_dialog(
 
         if need_draw {
             dlg.surf.clear(pal.dialog);
+            let hint_el = text.elide_right(
+                i18n::tr("Saved icon layouts. Named layouts are kept; automatic ones keep the newest 20."),
+                w - pad * 2,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Saved icon layouts. Named layouts are kept; automatic ones keep the newest 20.",
+                &hint_el,
                 pad,
                 pad,
                 w - pad,
@@ -2543,7 +2772,7 @@ pub fn show_layouts_manager_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Name",
+                i18n::tr("Name"),
                 list_r.0 + sp(8, scale),
                 list_r.1 + sp(4, scale),
                 col_date_x - sp(4, scale),
@@ -2555,7 +2784,7 @@ pub fn show_layouts_manager_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Date",
+                i18n::tr("Date"),
                 col_date_x,
                 list_r.1 + sp(4, scale),
                 col_grid_x - sp(4, scale),
@@ -2567,7 +2796,7 @@ pub fn show_layouts_manager_dialog(
             draw_text_top(
                 &mut dlg.surf,
                 text,
-                "Grid",
+                i18n::tr("Grid"),
                 col_grid_x,
                 list_r.1 + sp(4, scale),
                 col_cnt_x - sp(4, scale),
@@ -2593,7 +2822,7 @@ pub fn show_layouts_manager_dialog(
                 draw_text_top(
                     &mut dlg.surf,
                     text,
-                    "(No saved icon layouts yet)",
+                    i18n::tr("(No saved icon layouts yet)"),
                     list_r.0 + sp(12, scale),
                     list_r.1 + col_hdr_h + sp(12, scale),
                     list_r.0 + list_r.2 - sp(8, scale),
@@ -2706,7 +2935,7 @@ pub fn show_layouts_manager_dialog(
                     let dy = by + (((gy + 0.5) * bh) / rows).round() as i32 - dot / 2;
                     dlg.surf.fill_rect(dx, dy, dot, dot, (255, 255, 255));
                 }
-                let cap = format!("{} icons ({}x{})", snap.count, snap.cols, snap.rows);
+                let cap = format!("{} {} ({}x{})", snap.count, i18n::tr("icons"), snap.cols, snap.rows);
                 draw_text_top(
                     &mut dlg.surf,
                     text,
@@ -2726,7 +2955,7 @@ pub fn show_layouts_manager_dialog(
                 text,
                 &pal,
                 restore_r,
-                "Restore",
+                restore_lbl,
                 hover_btn == 1,
                 true,
                 has_sel,
@@ -2737,7 +2966,7 @@ pub fn show_layouts_manager_dialog(
                 text,
                 &pal,
                 rename_r,
-                "Rename...",
+                rename_lbl,
                 hover_btn == 2,
                 false,
                 has_sel,
@@ -2748,7 +2977,7 @@ pub fn show_layouts_manager_dialog(
                 text,
                 &pal,
                 delete_r,
-                "Delete",
+                delete_lbl,
                 hover_btn == 3,
                 false,
                 has_sel,
@@ -2759,7 +2988,7 @@ pub fn show_layouts_manager_dialog(
                 text,
                 &pal,
                 close_r,
-                "Close",
+                close_lbl,
                 hover_btn == 4,
                 false,
                 true,
@@ -2875,10 +3104,10 @@ pub fn show_layouts_manager_dialog(
                                 dlg_win,
                                 text,
                                 scale,
-                                "Rename layout",
-                                "Layout name:",
+                                i18n::tr("Rename layout"),
+                                i18n::tr("Layout name:"),
                                 &cur_title,
-                                "Rename",
+                                i18n::tr("Rename"),
                                 &mut rep,
                             ) {
                                 let _ = snapshots::rename_snapshot(&mut snaps[sel], &new_name);
@@ -2995,8 +3224,15 @@ pub fn show_exe_installer_dialog(
         return ExeInstallerChoice::Cancel;
     }
     let pal = DlgPalette::current();
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Executable file", 520, 236, scale)
-    else {
+    let Ok(mut dlg) = ModalWin::open(
+        conn,
+        screen_num,
+        parent,
+        i18n::tr("Executable file"),
+        520,
+        236,
+        scale,
+    ) else {
         return ExeInstallerChoice::Cancel;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -3010,20 +3246,21 @@ pub fn show_exe_installer_dialog(
     } else {
         format!(".{}", ext.to_ascii_lowercase())
     };
-    let heading = format!("{filename} is a PC installer ({ext_dot})");
-    let body = format!(
-        "{filename} is a PC executable ({ext_dot}) rather than a native Linux app.\n\n\
-         Check App Installer for a native Linux version first, or run it via Steam Proton or WinBoat."
-    );
+    let heading = format!("{filename} — {} ({ext_dot})", i18n::tr("Executable file"));
+    let body = i18n::tr_dyn(
+        "This file is a PC executable rather than a native Linux app.\n\n\
+         Check App Installer for a native Linux version first, or run it via Steam Proton or WinBoat.",
+    )
+    .into_owned();
     let hint = if search_query.trim().is_empty() {
         None
     } else {
-        Some(format!("App Installer search: {}", search_query.trim()))
+        Some(format!("{}: {}", i18n::tr("App Installer"), search_query.trim()))
     };
 
-    let lbl_search = "Search in App Installer";
-    let lbl_open_with = "Open with...";
-    let lbl_cancel = "Cancel";
+    let lbl_search = i18n::tr("Search in App Installer");
+    let lbl_open_with = i18n::tr("Open with...");
+    let lbl_cancel = i18n::tr("Cancel");
 
     loop {
         let (w, h) = (dlg.w, dlg.h);

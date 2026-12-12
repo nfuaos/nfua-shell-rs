@@ -3,6 +3,7 @@
 //! Prefers `nfua-osd text <title> --sub <sub> --icon nfua-gamemode` when probed
 //! to support `text --help`, else falls back to a transient `notify-send`.
 
+use nfua_common_rs::i18n;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::env;
@@ -77,7 +78,7 @@ pub fn summary(r: &Value) -> String {
             parts.push(format!("game on CPUs {}", topo::span(&gcpus)));
         }
         if parts.is_empty() {
-            "nothing to free up".to_string()
+            i18n::tr("nothing to free up").to_string()
         } else {
             parts.join(" · ")
         }
@@ -85,8 +86,8 @@ pub fn summary(r: &Value) -> String {
         r.get("reason")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("everything runs normally again")
-            .to_string()
+            .map(|s| i18n::tr_dyn(s).into_owned())
+            .unwrap_or_else(|| i18n::tr("everything runs normally again").to_string())
     }
 }
 
@@ -106,9 +107,9 @@ pub fn show(r: &Value, settings: Option<&Value>) -> &'static str {
         return "";
     }
     let title = if r.get("on").and_then(Value::as_bool).unwrap_or(false) {
-        "Game Mode on"
+        i18n::tr("Game Mode on")
     } else {
-        "Game Mode off"
+        i18n::tr("Game Mode off")
     };
     let sub = summary(r);
     if let Some(cmd) = find_osd_cmd() {
@@ -124,9 +125,10 @@ pub fn show(r: &Value, settings: Option<&Value>) -> &'static str {
             return "osd";
         }
     }
+    let app_flag = format!("--app-name={}", i18n::tr("Game Mode"));
     let sent = Command::new("notify-send")
         .args([
-            "--app-name=Game Mode",
+            &app_flag,
             &format!("--icon={}", core::APP),
             "--expire-time=2500",
             "--hint=int:transient:1",

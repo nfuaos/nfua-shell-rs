@@ -483,7 +483,7 @@ pub fn elide_middle(
     let ell = "...";
     let mut best = ell.to_string();
     for total in (2..chars.len()).rev() {
-        let left = (total + 1) / 2;
+        let left = total.div_ceil(2);
         let right = total - left;
         let cand: String = chars[..left]
             .iter()

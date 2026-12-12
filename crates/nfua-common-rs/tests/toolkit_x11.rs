@@ -348,13 +348,24 @@ fn test_all_six_toolkit_modules_live_x11() {
         .unwrap();
         let mut cm = ClipboardManager::new(&c1).unwrap();
 
-        // Self-owner fast path test
-        cm.set_text(&c1, w1.window, "self-fast-path".into());
-        assert!(cm.has_owner(&c1, w1.window));
-        assert_eq!(
-            cm.read_text(&c1, w1.window, false, Duration::from_millis(50)),
-            Some("self-fast-path".to_string())
-        );
+    // Self-owner fast path test
+    cm.set_text(&c1, w1.window, "self-fast-path".into());
+    assert!(cm.has_owner(&c1, w1.window));
+    assert_eq!(
+        cm.read_text(&c1, w1.window, false, Duration::from_millis(50)),
+        Some("self-fast-path".to_string())
+    );
+
+    // Secret text fast path advertises x-kde-passwordManagerHint=secret
+    cm.set_secret_text(&c1, w1.window, "wifi-pass-987".into());
+    assert_eq!(
+        cm.read_text(&c1, w1.window, false, Duration::from_millis(50)),
+        Some("wifi-pass-987".to_string())
+    );
+    assert_eq!(
+        cm.read_target(&c1, w1.window, false, cm.password_manager_hint, Duration::from_millis(50)),
+        Some(b"secret".to_vec())
+    );
 
         // Now advertise rich text on CLIPBOARD and plain text on PRIMARY
         cm.set_rich(
@@ -409,7 +420,9 @@ fn test_all_six_toolkit_modules_live_x11() {
         )
         .expect("read TARGETS");
     let advertised: Vec<u32> = targets_raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     assert!(advertised.contains(&cm_reader.utf8_string));
@@ -671,7 +684,7 @@ fn test_all_six_toolkit_modules_live_x11() {
         // Unsaved changes
         surf.ensure_size(&conn, 872, 320);
         dialogs::render_unsaved_changes_into(&mut surf, &mut text, 2.0, light, "notes.txt", 0, None);
-        assert!(surf.pixels().chunks_exact(4).any(|p| p[0] != surf.pixels()[0]));
+        assert!(surf.pixels().as_chunks::<4>().0.iter().any(|p| p[0] != surf.pixels()[0]));
 
         // Confirm (normal & danger)
         let opts_norm = ConfirmOpts {
@@ -684,7 +697,7 @@ fn test_all_six_toolkit_modules_live_x11() {
         };
         surf.ensure_size(&conn, 920, 380);
         dialogs::render_confirm_into(&mut surf, &mut text, 2.0, light, &opts_norm, 0, None);
-        assert!(surf.pixels().chunks_exact(4).any(|p| p[2] != surf.pixels()[2]));
+        assert!(surf.pixels().as_chunks::<4>().0.iter().any(|p| p[2] != surf.pixels()[2]));
 
         let opts_danger = ConfirmOpts {
             title: "Danger Confirm",
@@ -716,7 +729,7 @@ fn test_all_six_toolkit_modules_live_x11() {
         // Verify sharp 3x3 NFUA logo is present inside rendered About dialog
         let mut saw_blue = false;
         let mut saw_yellow = false;
-        for px in surf.pixels().chunks_exact(4) {
+        for px in surf.pixels().as_chunks::<4>().0 {
             let rgb = (px[2], px[1], px[0]);
             if rgb == NFUA_LOGO_BLUE {
                 saw_blue = true;
@@ -751,7 +764,7 @@ fn test_all_six_toolkit_modules_live_x11() {
             0,
             false,
         );
-        assert!(surf.pixels().chunks_exact(4).any(|p| p[0] != surf.pixels()[0]));
+        assert!(surf.pixels().as_chunks::<4>().0.iter().any(|p| p[0] != surf.pixels()[0]));
     }
     surf.release(&conn);
 
@@ -824,7 +837,7 @@ fn test_all_six_toolkit_modules_live_x11() {
     assert_eq!(choice, UnsavedChoice::Cancel);
     assert!(parent_repaints >= 1, "on_parent_expose was not called on close");
 
-    let _ = window_geom::set_wm_class(&conn, zfw.window, "nfua-test", "nfua-test");
+    window_geom::set_wm_class(&conn, zfw.window, "nfua-test", "nfua-test");
     let _ = conn.free_gc(zfw.gc);
     let _ = conn.destroy_window(zfw.window);
     let _ = conn.flush();

@@ -16,6 +16,7 @@ use crate::widgets::{
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, UnsavedChoice};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
@@ -36,10 +37,95 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
-/// Logical width of the Add / Edit Macro Step dialog: wide enough for the full `Insert:` chip row.
-const STEP_DIALOG_W: i32 = 620;
-/// Logical width of the snippet editor dialog.
-const SNIPPET_DIALOG_W: i32 = 620;
+/// Logical width of the Add / Edit Macro Step dialog: wide enough for the full localized `Insert:` chip row.
+const STEP_DIALOG_W: i32 = 660;
+/// Logical width of the snippet editor dialog: wide enough for localized `Insert:` + chips.
+const SNIPPET_DIALOG_W: i32 = 660;
+
+fn tr_up_label() -> &'static str {
+    if i18n::current_locale() == "en" {
+        "Up"
+    } else {
+        let p = i18n::tr("Move Up");
+        if p != "Move Up" {
+            p
+        } else {
+            i18n::tr("Move up")
+        }
+    }
+}
+
+fn tr_down_label() -> &'static str {
+    if i18n::current_locale() == "en" {
+        "Down"
+    } else {
+        let p = i18n::tr("Move Down");
+        if p != "Move Down" {
+            p
+        } else {
+            i18n::tr("Move down")
+        }
+    }
+}
+
+fn display_step(step: &MacroStep) -> String {
+    let raw = model::describe_step(step);
+    if i18n::current_locale() == "en" {
+        return raw;
+    }
+    match step {
+        MacroStep::Delay { ms } => format!("DELAY  {ms} {}", i18n::tr("ms")),
+        MacroStep::Run {
+            command,
+            to_clipboard: true,
+            ..
+        } => format!("RUN    {command}{}", i18n::tr(" -> clipboard")),
+        _ => raw,
+    }
+}
+
+fn btn_width(text_eng: &mut TextEngine, label: &str, min_lpx: f32, scale: f32) -> i32 {
+    let tw = text_eng.measure_width(label, UI_LPX, scale, FontRole::UiRegular);
+    let min_px = sc(min_lpx, scale);
+    (tw + sc(widgets::BTN_PAD_LPX * 2.0 + 6.0, scale)).max(min_px)
+}
+
+fn wrap_info_lines(
+    text_eng: &mut TextEngine,
+    lines: &[String],
+    max_w: i32,
+    lpx: f32,
+    scale: f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lines {
+        if raw.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            let cand = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if !cur.is_empty() && text_eng.measure_width(&cand, lpx, scale, FontRole::UiRegular) > max_w {
+                out.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
 
 fn modal_events() -> EventMask {
     EventMask::EXPOSURE
@@ -122,58 +208,71 @@ fn screen_anchor_for_rect(conn: &RustConnection, root: Window, win: Window, r: U
 }
 
 fn scope_mode_label(mode: &str) -> &'static str {
-    match mode {
+    i18n::tr(match mode {
         "include" => "Only in matching windows (include)",
         "exclude" => "Except in matching windows (exclude)",
         _ => "Global (all windows)",
-    }
+    })
 }
 
 fn boundary_label(b: &str) -> &'static str {
-    match b {
+    i18n::tr(match b {
         "immediate" => "Immediate (expand as soon as typed)",
         _ => "End character (space, punctuation, Enter, Tab)",
-    }
+    })
 }
 
 fn send_mode_label(s: &str) -> &'static str {
-    match s {
+    i18n::tr(match s {
         "type" => "Type characters via XTest",
         _ => "Paste via clipboard (fast)",
-    }
+    })
 }
 
 fn expansion_mode_label(e: &str) -> &'static str {
-    match e {
+    i18n::tr(match e {
         "rotate" => "Rotating phrase list",
         _ => "Single template text",
-    }
+    })
 }
 
 fn step_type_label(t: &str) -> &'static str {
-    match t {
+    i18n::tr(match t {
         "key" => "Send Key Combo",
         "delay" => "Wait / Delay (10–10000 ms)",
         "focus_or_launch" => "Focus Window or Launch Command",
         "run" => "Run Command (no shell)",
         _ => "Paste Text (with template variables)",
-    }
+    })
+}
+
+/// Shared X11 / theme / font context passed to modal dialogs.
+pub struct ModalHost<'a> {
+    pub conn: &'a RustConnection,
+    pub screen_num: usize,
+    pub parent: Window,
+    pub text_eng: &'a mut TextEngine,
+    pub pal: &'a Palette,
+    pub scale: f32,
 }
 
 /// Simple native modal text prompt (Add/Edit Phrase, Import/Export file path).
 pub fn show_text_prompt(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
-    text_eng: &mut TextEngine,
-    pal: &Palette,
-    scale: f32,
+    host: ModalHost<'_>,
     clip: &mut ClipboardManager,
     title: &str,
     prompt: &str,
     initial: &str,
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<String> {
+    let ModalHost {
+        conn,
+        screen_num,
+        parent,
+        text_eng,
+        pal,
+        scale,
+    } = host;
     let Ok((win, gc, depth, wm_delete, w, h)) =
         open_modal_window(conn, screen_num, parent, title, 480, 158, scale)
     else {
@@ -189,15 +288,16 @@ pub fn show_text_prompt(
     let mut mouse = (-1i32, -1i32);
     let mut result: Option<String> = None;
 
-    let compute_layout = |w: i32, h: i32| {
+    let compute_layout = |text_eng: &mut TextEngine, w: i32, h: i32| {
         let pad = sc(16.0, scale);
         let row_h = sc(30.0, scale);
         let field_r = UiRect::new(pad, sc(44.0, scale), w - pad * 2, row_h);
-        let btn_w = sc(88.0, scale);
+        let ok_w = btn_width(text_eng, i18n::tr("OK"), 88.0, scale);
+        let cancel_w = btn_width(text_eng, i18n::tr("Cancel"), 88.0, scale);
         let btn_h = sc(30.0, scale);
         let btn_y = h - pad - btn_h;
-        let cancel_r = UiRect::new(w - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = UiRect::new(cancel_r.x - sc(8.0, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = UiRect::new(w - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = UiRect::new(cancel_r.x - sc(8.0, scale) - ok_w, btn_y, ok_w, btn_h);
         (field_r, ok_r, cancel_r)
     };
 
@@ -205,7 +305,7 @@ pub fn show_text_prompt(
                   text_eng: &mut TextEngine,
                   input: &mut TextInput,
                   mouse: (i32, i32)| {
-        let (field_r, ok_r, cancel_r) = compute_layout(w as i32, h as i32);
+        let (field_r, ok_r, cancel_r) = compute_layout(text_eng, w as i32, h as i32);
         surf.clear(pal.window);
         let (asc, _, _) = text_eng.line_metrics(UI_LPX, scale, FontRole::UiBold);
         let shown_p =
@@ -226,8 +326,7 @@ pub fn show_text_prompt(
             text_eng,
             pal,
             field_r,
-            true,
-            field_r.contains(mouse.0, mouse.1),
+            (true, field_r.contains(mouse.0, mouse.1)),
             scale,
         );
         draw_button(
@@ -235,7 +334,7 @@ pub fn show_text_prompt(
             text_eng,
             pal,
             ok_r,
-            "OK",
+            i18n::tr("OK"),
             BtnStyle::Primary,
             ok_r.contains(mouse.0, mouse.1),
             false,
@@ -247,7 +346,7 @@ pub fn show_text_prompt(
             text_eng,
             pal,
             cancel_r,
-            "Cancel",
+            i18n::tr("Cancel"),
             BtnStyle::Normal,
             cancel_r.contains(mouse.0, mouse.1),
             false,
@@ -276,7 +375,7 @@ pub fn show_text_prompt(
             }
             Event::MotionNotify(m) if m.event == win => {
                 mouse = (m.event_x as i32, m.event_y as i32);
-                let (field_r, ok_r, cancel_r) = compute_layout(w as i32, h as i32);
+                let (field_r, ok_r, cancel_r) = compute_layout(text_eng, w as i32, h as i32);
                 let kind = if field_r.contains(mouse.0, mouse.1) {
                     CursorKind::Text
                 } else if ok_r.contains(mouse.0, mouse.1) || cancel_r.contains(mouse.0, mouse.1) {
@@ -289,7 +388,7 @@ pub fn show_text_prompt(
             }
             Event::ButtonPress(bp) if bp.event == win && bp.detail == 1 => {
                 let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
-                let (field_r, ok_r, cancel_r) = compute_layout(w as i32, h as i32);
+                let (field_r, ok_r, cancel_r) = compute_layout(text_eng, w as i32, h as i32);
                 if ok_r.contains(mx, my) {
                     result = Some(input.text.clone());
                     break;
@@ -329,18 +428,23 @@ pub fn show_text_prompt(
 
 /// Clean modal alert/info dialog with single OK button.
 pub fn show_info_dialog(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
-    text_eng: &mut TextEngine,
-    pal: &Palette,
-    scale: f32,
+    host: ModalHost<'_>,
     title: &str,
     message: &str,
     danger: bool,
     on_parent_expose: &mut dyn FnMut(),
 ) {
-    let lines: Vec<String> = message.lines().map(ToString::to_string).collect();
+    let ModalHost {
+        conn,
+        screen_num,
+        parent,
+        text_eng,
+        pal,
+        scale,
+    } = host;
+    let raw_lines: Vec<String> = message.lines().map(ToString::to_string).collect();
+    let max_text_w = sc(540.0 - 60.0, scale).max(80);
+    let lines = wrap_info_lines(text_eng, &raw_lines, max_text_w, UI_LPX, scale);
     let vis_lines = lines.len().clamp(1, 18) as i32;
     let log_h = (108 + vis_lines * 20).clamp(164, 496);
     let Ok((win, gc, depth, wm_delete, w, h)) =
@@ -355,10 +459,11 @@ pub fn show_info_dialog(
     let mut cursors = CursorManager::new(conn, screen_num, scale);
     let mut mouse = (-1i32, -1i32);
 
+    let ok_w = btn_width(text_eng, i18n::tr("OK"), 88.0, scale);
     let ok_r = UiRect::new(
-        w as i32 - sc(16.0, scale) - sc(88.0, scale),
+        w as i32 - sc(16.0, scale) - ok_w,
         h as i32 - sc(14.0, scale) - sc(30.0, scale),
-        sc(88.0, scale),
+        ok_w,
         sc(30.0, scale),
     );
 
@@ -417,7 +522,7 @@ pub fn show_info_dialog(
             text_eng,
             pal,
             ok_r,
-            "OK",
+            i18n::tr("OK"),
             BtnStyle::Primary,
             ok_r.contains(mouse.0, mouse.1),
             false,
@@ -480,22 +585,25 @@ pub fn show_info_dialog(
 
 /// Add or edit one ordered macro step (1:1 with `editor.py::StepDialog`).
 pub fn show_step_dialog(
-    conn: &RustConnection,
-    screen_num: usize,
-    parent: Window,
-    text_eng: &mut TextEngine,
+    host: ModalHost<'_>,
     icons: &mut IconLoader,
-    pal: &Palette,
-    scale: f32,
     clip: &mut ClipboardManager,
     initial: Option<&MacroStep>,
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<MacroStep> {
-    let title = if initial.is_some() {
+    let ModalHost {
+        conn,
+        screen_num,
+        parent,
+        text_eng,
+        pal,
+        scale,
+    } = host;
+    let title = i18n::tr(if initial.is_some() {
         "Edit Macro Step"
     } else {
         "Add Macro Step"
-    };
+    });
     let Ok((win, gc, depth, wm_delete, w, h)) =
         open_modal_window(conn, screen_num, parent, title, STEP_DIALOG_W, 328, scale)
     else {
@@ -510,14 +618,16 @@ pub fn show_step_dialog(
     let mut wheel = WheelCoalescer::new();
 
     let mut step_type = initial.map(MacroStep::kind_str).unwrap_or("paste").to_string();
-    let mut paste_edit =
-        TextInput::multi("Text to paste (supports {date}, {time}, {clipboard}...)", false);
-    let mut key_edit = TextInput::single("e.g. Ctrl+Shift+V, Alt+Tab, Return", true);
+    let mut paste_edit = TextInput::multi(
+        i18n::tr("Text to paste (supports {date}, {time}, {clipboard}...)"),
+        false,
+    );
+    let mut key_edit = TextInput::single(i18n::tr("e.g. Ctrl+Shift+V, Alt+Tab, Return"), true);
     let mut delay_ms: i64 = 150;
-    let mut fol_class = TextInput::single("Target WM_CLASS (optional, e.g. code)", false);
-    let mut fol_title = TextInput::single("Target title substring/glob (optional)", false);
-    let mut fol_cmd = TextInput::single("Fallback launch command if not open (optional)", false);
-    let mut run_cmd = TextInput::single("Command executable and args (parsed without shell)", false);
+    let mut fol_class = TextInput::single(i18n::tr("Target WM_CLASS (optional, e.g. code)"), false);
+    let mut fol_title = TextInput::single(i18n::tr("Target title substring/glob (optional)"), false);
+    let mut fol_cmd = TextInput::single(i18n::tr("Fallback launch command if not open (optional)"), false);
+    let mut run_cmd = TextInput::single(i18n::tr("Command executable and args (parsed without shell)"), false);
     let mut run_timeout_tenths: i64 = 50; // 5.0 s
     let mut run_clip = false;
     let mut error_msg = String::new();
@@ -574,14 +684,17 @@ pub fn show_step_dialog(
 
     let build_layout = |text_eng: &mut TextEngine| -> StepLayout {
         let pad = sc(14.0, scale);
-        let lbl_w = sc(92.0, scale);
+        let lbl_w = (text_eng.measure_width(i18n::tr("Step Type:"), UI_LPX, scale, FontRole::UiRegular)
+            + sc(14.0, scale))
+        .max(sc(92.0, scale));
         let row_h = sc(30.0, scale);
         let fx = pad + lbl_w;
         let fw = w as i32 - fx - pad;
         let type_combo = UiRect::new(fx, pad, fw, row_h);
 
         let card_y = pad + row_h + sc(12.0, scale);
-        let btn_w = sc(88.0, scale);
+        let ok_w = btn_width(text_eng, i18n::tr("OK"), 88.0, scale);
+        let cancel_w = btn_width(text_eng, i18n::tr("Cancel"), 88.0, scale);
         let btn_h = sc(30.0, scale);
         let btn_y = h as i32 - pad - btn_h;
         let err_y = btn_y - sc(22.0, scale);
@@ -592,7 +705,20 @@ pub fn show_step_dialog(
         let page_y = card_y + inner_pad;
         let inner_x = page_card.x + inner_pad;
         let inner_w = (page_card.w - inner_pad * 2).max(120);
-        let ifx = inner_x + sc(86.0, scale);
+        let inner_lbl_w = [
+            i18n::tr("Key Combo:"),
+            i18n::tr("Delay:"),
+            "WM_CLASS:",
+            i18n::tr("Title:"),
+            i18n::tr("Command:"),
+            i18n::tr("Timeout:"),
+        ]
+        .iter()
+        .map(|s| text_eng.measure_width(s, UI_LPX, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+            + sc(14.0, scale);
+        let ifx = inner_x + inner_lbl_w.max(sc(86.0, scale));
         let ifw = (page_card.x + page_card.w - inner_pad - ifx).max(120);
 
         let paste_box = UiRect::new(inner_x, page_y, inner_w, sc(124.0, scale));
@@ -627,10 +753,21 @@ pub fn show_step_dialog(
             spin_btn,
             row_h,
         );
-        let run_clip_r = UiRect::new(ifx, to_y + row_h + gap, sc(220.0, scale), sc(24.0, scale));
+        let cb_sz = sc(16.0, scale);
+        let clip_w = (cb_sz
+            + sc(12.0, scale)
+            + text_eng.measure_width(
+                i18n::tr("Copy stdout to clipboard"),
+                UI_LPX,
+                scale,
+                FontRole::UiRegular,
+            ))
+        .max(sc(220.0, scale))
+        .min((page_card.x + page_card.w - inner_pad - ifx).max(sc(140.0, scale)));
+        let run_clip_r = UiRect::new(ifx, to_y + row_h + gap, clip_w, sc(24.0, scale));
 
-        let cancel_r = UiRect::new(w as i32 - pad - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = UiRect::new(cancel_r.x - sc(8.0, scale) - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = UiRect::new(w as i32 - pad - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = UiRect::new(cancel_r.x - sc(8.0, scale) - ok_w, btn_y, ok_w, btn_h);
 
         StepLayout {
             type_combo,
@@ -691,7 +828,14 @@ pub fn show_step_dialog(
                 );
             };
 
-        row_label(surf, text_eng, pad, lay.type_combo.y, lay.type_combo.h, "Step Type:");
+        row_label(
+            surf,
+            text_eng,
+            pad,
+            lay.type_combo.y,
+            lay.type_combo.h,
+            i18n::tr("Step Type:"),
+        );
         draw_combo(
             surf,
             text_eng,
@@ -714,12 +858,11 @@ pub fn show_step_dialog(
                     text_eng,
                     pal,
                     lay.paste_box,
-                    true,
-                    lay.paste_box.contains(mouse.0, mouse.1),
+                    (true, lay.paste_box.contains(mouse.0, mouse.1)),
                     scale,
                 );
                 let chip_y = lay.paste_box.y + lay.paste_box.h + sc(10.0, scale);
-                row_label(surf, text_eng, inner_x, chip_y, sc(26.0, scale), "Insert:");
+                row_label(surf, text_eng, inner_x, chip_y, sc(26.0, scale), i18n::tr("Insert:"));
                 for (v, cr) in &lay.chips {
                     let lbl = format!("{{{v}}}");
                     draw_button(
@@ -737,19 +880,32 @@ pub fn show_step_dialog(
                 }
             }
             "key" => {
-                row_label(surf, text_eng, inner_x, lay.key_box.y, lay.key_box.h, "Key Combo:");
+                row_label(
+                    surf,
+                    text_eng,
+                    inner_x,
+                    lay.key_box.y,
+                    lay.key_box.h,
+                    i18n::tr("Key Combo:"),
+                );
                 key_edit.draw(
                     surf,
                     text_eng,
                     pal,
                     lay.key_box,
-                    true,
-                    lay.key_box.contains(mouse.0, mouse.1),
+                    (true, lay.key_box.contains(mouse.0, mouse.1)),
                     scale,
                 );
             }
             "delay" => {
-                row_label(surf, text_eng, inner_x, lay.delay_val.y, lay.delay_val.h, "Delay:");
+                row_label(
+                    surf,
+                    text_eng,
+                    inner_x,
+                    lay.delay_val.y,
+                    lay.delay_val.h,
+                    i18n::tr("Delay:"),
+                );
                 draw_button(
                     surf,
                     text_eng,
@@ -771,7 +927,7 @@ pub fn show_step_dialog(
                     pal.tok.r_input,
                     scale,
                 );
-                let txt = format!("{delay_ms} ms");
+                let txt = format!("{delay_ms} {}", i18n::tr("ms"));
                 let tw = text_eng.measure_width(&txt, UI_LPX, scale, FontRole::Mono);
                 draw_text(
                     surf,
@@ -799,16 +955,16 @@ pub fn show_step_dialog(
             }
             "focus_or_launch" => {
                 row_label(surf, text_eng, inner_x, lay.fol_class_r.y, lay.fol_class_r.h, "WM_CLASS:");
-                fol_class.draw(surf, text_eng, pal, lay.fol_class_r, focus == 0, lay.fol_class_r.contains(mouse.0, mouse.1), scale);
-                row_label(surf, text_eng, inner_x, lay.fol_title_r.y, lay.fol_title_r.h, "Title:");
-                fol_title.draw(surf, text_eng, pal, lay.fol_title_r, focus == 1, lay.fol_title_r.contains(mouse.0, mouse.1), scale);
-                row_label(surf, text_eng, inner_x, lay.fol_cmd_r.y, lay.fol_cmd_r.h, "Command:");
-                fol_cmd.draw(surf, text_eng, pal, lay.fol_cmd_r, focus == 2, lay.fol_cmd_r.contains(mouse.0, mouse.1), scale);
+                fol_class.draw(surf, text_eng, pal, lay.fol_class_r, (focus == 0, lay.fol_class_r.contains(mouse.0, mouse.1)), scale);
+                row_label(surf, text_eng, inner_x, lay.fol_title_r.y, lay.fol_title_r.h, i18n::tr("Title:"));
+                fol_title.draw(surf, text_eng, pal, lay.fol_title_r, (focus == 1, lay.fol_title_r.contains(mouse.0, mouse.1)), scale);
+                row_label(surf, text_eng, inner_x, lay.fol_cmd_r.y, lay.fol_cmd_r.h, i18n::tr("Command:"));
+                fol_cmd.draw(surf, text_eng, pal, lay.fol_cmd_r, (focus == 2, lay.fol_cmd_r.contains(mouse.0, mouse.1)), scale);
             }
             _ => {
-                row_label(surf, text_eng, inner_x, lay.run_cmd_r.y, lay.run_cmd_r.h, "Command:");
-                run_cmd.draw(surf, text_eng, pal, lay.run_cmd_r, true, lay.run_cmd_r.contains(mouse.0, mouse.1), scale);
-                row_label(surf, text_eng, inner_x, lay.run_to_val.y, lay.run_to_val.h, "Timeout:");
+                row_label(surf, text_eng, inner_x, lay.run_cmd_r.y, lay.run_cmd_r.h, i18n::tr("Command:"));
+                run_cmd.draw(surf, text_eng, pal, lay.run_cmd_r, (true, lay.run_cmd_r.contains(mouse.0, mouse.1)), scale);
+                row_label(surf, text_eng, inner_x, lay.run_to_val.y, lay.run_to_val.h, i18n::tr("Timeout:"));
                 draw_button(
                     surf,
                     text_eng,
@@ -830,7 +986,7 @@ pub fn show_step_dialog(
                     pal.tok.r_input,
                     scale,
                 );
-                let txt = format!("{:.1} s", run_timeout_tenths as f64 / 10.0);
+                let txt = format!("{:.1} {}", run_timeout_tenths as f64 / 10.0, i18n::tr("s"));
                 let tw = text_eng.measure_width(&txt, UI_LPX, scale, FontRole::Mono);
                 draw_text(
                     surf,
@@ -867,11 +1023,20 @@ pub fn show_step_dialog(
                     true,
                     scale,
                 );
+                let clip_tx = lay.run_clip_r.x + cb_sz + sc(8.0, scale);
+                let clip_avail = (lay.page_card.x + lay.page_card.w - sc(12.0, scale) - clip_tx).max(20);
+                let clip_lbl = text_eng.elide_right(
+                    i18n::tr("Copy stdout to clipboard"),
+                    clip_avail,
+                    UI_LPX,
+                    scale,
+                    FontRole::UiRegular,
+                );
                 draw_text(
                     surf,
                     text_eng,
-                    "Copy stdout to clipboard",
-                    lay.run_clip_r.x + cb_sz + sc(8.0, scale),
+                    &clip_lbl,
+                    clip_tx,
                     lay.run_clip_r.y + (lay.run_clip_r.h - lh) / 2 + asc,
                     UI_LPX,
                     scale,
@@ -907,7 +1072,7 @@ pub fn show_step_dialog(
             text_eng,
             pal,
             lay.ok_r,
-            "OK",
+            i18n::tr("OK"),
             BtnStyle::Primary,
             lay.ok_r.contains(mouse.0, mouse.1),
             false,
@@ -919,7 +1084,7 @@ pub fn show_step_dialog(
             text_eng,
             pal,
             lay.cancel_r,
-            "Cancel",
+            i18n::tr("Cancel"),
             BtnStyle::Normal,
             lay.cancel_r.contains(mouse.0, mouse.1),
             false,
@@ -1251,13 +1416,13 @@ impl MacroDialogState {
             .cloned()
             .collect();
         let mut name_edit =
-            TextInput::single("Friendly name (e.g. Paste Formatted Stamp)", false);
+            TextInput::single(i18n::tr("Friendly name (e.g. Paste Formatted Stamp)"), false);
         let mut hotkey_edit =
-            TextInput::single("Modifier required: e.g. Ctrl+Alt+M, Super+Shift+K", true);
+            TextInput::single(i18n::tr("Modifier required: e.g. Ctrl+Alt+M, Super+Shift+K"), true);
         let mut scope_class =
-            TextInput::single("e.g. code, alacritty, *editor* (comma-separated)", false);
+            TextInput::single(i18n::tr("e.g. code, alacritty, *editor* (comma-separated)"), false);
         let mut scope_title =
-            TextInput::single("e.g. *Terminal*, Inbox* (comma-separated)", false);
+            TextInput::single(i18n::tr("e.g. *Terminal*, Inbox* (comma-separated)"), false);
         let mut enabled = true;
         let mut steps = Vec::new();
         let mut scope_mode = "global".to_string();
@@ -1311,7 +1476,11 @@ impl MacroDialogState {
             Ok(n) => n,
             Err(e) => {
                 self.conflict_is_err = true;
-                self.conflict_text = format!("Invalid hotkey: {e}");
+                self.conflict_text = if i18n::current_locale() == "en" {
+                    format!("Invalid hotkey: {e}")
+                } else {
+                    format!("{}: {}", i18n::tr("Invalid"), i18n::tr_dyn(&e.0))
+                };
                 return;
             }
         };
@@ -1334,10 +1503,18 @@ impl MacroDialogState {
         if let Some(hits) = rep.by_rule.get(&self.rule_id) {
             self.conflict_is_err = true;
             let msgs: Vec<&str> = hits.iter().map(|h| h.message.as_str()).collect();
-            self.conflict_text = format!("Conflict ({norm}): {}", msgs.join("; "));
+            self.conflict_text = if i18n::current_locale() == "en" {
+                format!("Conflict ({norm}): {}", msgs.join("; "))
+            } else {
+                format!("{} ({norm}): {}", i18n::tr("Conflict"), msgs.join("; "))
+            };
         } else {
             self.conflict_is_err = false;
-            self.conflict_text = format!("Valid hotkey: {norm} (no conflicts)");
+            self.conflict_text = if i18n::current_locale() == "en" {
+                format!("Valid hotkey: {norm} (no conflicts)")
+            } else {
+                format!("{norm} — {}", i18n::tr("No conflicts."))
+            };
         }
     }
 
@@ -1379,16 +1556,27 @@ struct MacroLayout {
     cancel_r: UiRect,
 }
 
-fn macro_layout(w: i32, h: i32, scale: f32) -> MacroLayout {
+fn macro_layout(w: i32, h: i32, text_eng: &mut TextEngine, scale: f32) -> MacroLayout {
     let pad = sc(14.0, scale);
-    let lbl_w = sc(58.0, scale);
+    let lbl_w = [i18n::tr("Name:"), i18n::tr("Hotkey:")]
+        .iter()
+        .map(|s| text_eng.measure_width(s, UI_LPX, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+        + sc(12.0, scale);
+    let lbl_w = lbl_w.max(sc(58.0, scale));
     let row_h = sc(28.0, scale);
     let gap = sc(8.0, scale);
     let fx = pad + lbl_w;
     let fw = w - fx - pad;
 
     let name_r = UiRect::new(fx, pad, fw, row_h);
-    let enabled_r = UiRect::new(fx, name_r.y + row_h + sc(6.0, scale), sc(126.0, scale), sc(22.0, scale));
+    let tog_w = sc(32.0, scale);
+    let en_w = (tog_w
+        + sc(12.0, scale)
+        + text_eng.measure_width(i18n::tr("Enabled"), UI_LPX, scale, FontRole::UiRegular))
+    .max(sc(126.0, scale));
+    let enabled_r = UiRect::new(fx, name_r.y + row_h + sc(6.0, scale), en_w, sc(22.0, scale));
     let hotkey_r = UiRect::new(fx, enabled_r.y + enabled_r.h + sc(6.0, scale), fw, row_h);
     let conflict_y = hotkey_r.y + row_h + sc(8.0, scale);
 
@@ -1402,32 +1590,56 @@ fn macro_layout(w: i32, h: i32, scale: f32) -> MacroLayout {
     let steps_list = UiRect::new(pad + inner_pad, list_y, w - (pad + inner_pad) * 2, list_h);
     let step_row_h = sc(26.0, scale);
     let sbtn_y = list_y + list_h + sc(10.0, scale);
-    let sbtn_w = sc(86.0, scale);
+    let sbtn_labels = [
+        i18n::tr("Add…"),
+        i18n::tr("Edit…"),
+        tr_up_label(),
+        tr_down_label(),
+        i18n::tr("Delete"),
+    ];
+    let sbtn_gap = sc(6.0, scale);
+    let max_row_w = (steps_group.w - inner_pad * 2).max(120);
+    let mut sbtn_ws: Vec<i32> = sbtn_labels
+        .iter()
+        .map(|l| btn_width(text_eng, l, 76.0, scale))
+        .collect();
+    let total_w: i32 = sbtn_ws.iter().sum::<i32>() + sbtn_gap * 4;
+    if total_w > max_row_w {
+        let avail_btns = (max_row_w - sbtn_gap * 4).max(100);
+        let sum_btns: i32 = sbtn_ws.iter().sum::<i32>().max(1);
+        for wref in &mut sbtn_ws {
+            *wref = ((*wref as i64 * avail_btns as i64) / sum_btns as i64) as i32;
+        }
+    }
     let mut step_btns = [UiRect::default(); 5];
+    let mut bx = pad + inner_pad;
     for (i, slot) in step_btns.iter_mut().enumerate() {
-        *slot = UiRect::new(
-            pad + inner_pad + i as i32 * (sbtn_w + sc(6.0, scale)),
-            sbtn_y,
-            sbtn_w,
-            btn_h,
-        );
+        *slot = UiRect::new(bx, sbtn_y, sbtn_ws[i], btn_h);
+        bx += sbtn_ws[i] + sbtn_gap;
     }
 
     let scope_y = steps_group.y + steps_group.h + sc(10.0, scale);
     let scope_h = sc(138.0, scale);
     let scope_group = UiRect::new(pad, scope_y, w - pad * 2, scope_h);
-    let slbl_w = sc(90.0, scale);
+    let slbl_w = [i18n::tr("Scope:"), "WM_CLASS:", i18n::tr("Window Title:")]
+        .iter()
+        .map(|s| text_eng.measure_width(s, UI_LPX, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+        + sc(12.0, scale);
+    let slbl_w = slbl_w.max(sc(90.0, scale));
     let sfx = pad + inner_pad + slbl_w;
     let sfw = w - pad - inner_pad - sfx;
     let scope_combo = UiRect::new(sfx, scope_y + sc(30.0, scale), sfw, row_h);
     let scope_class_r = UiRect::new(sfx, scope_combo.y + row_h + gap, sfw, row_h);
     let scope_title_r = UiRect::new(sfx, scope_class_r.y + row_h + gap, sfw, row_h);
 
-    let b_w = sc(88.0, scale);
+    let save_w = btn_width(text_eng, i18n::tr("Save"), 88.0, scale);
+    let cancel_w = btn_width(text_eng, i18n::tr("Cancel"), 88.0, scale);
     let b_h = sc(30.0, scale);
     let b_y = h - pad - b_h;
-    let cancel_r = UiRect::new(w - pad - b_w, b_y, b_w, b_h);
-    let save_r = UiRect::new(cancel_r.x - sc(8.0, scale) - b_w, b_y, b_w, b_h);
+    let cancel_r = UiRect::new(w - pad - cancel_w, b_y, cancel_w, b_h);
+    let save_r = UiRect::new(cancel_r.x - sc(8.0, scale) - save_w, b_y, save_w, b_h);
     let err_y = scope_group.y + scope_group.h + sc(6.0, scale);
 
     MacroLayout {
@@ -1460,7 +1672,7 @@ pub fn render_macro_dialog_into(
 ) {
     let w = surf.width() as i32;
     let h = surf.height() as i32;
-    let lay = macro_layout(w, h, scale);
+    let lay = macro_layout(w, h, text_eng, scale);
     let pad = sc(14.0, scale);
     let b1 = sc(1.0, scale).max(1);
     let (asc, _, lh) = text_eng.line_metrics(UI_LPX, scale, FontRole::UiRegular);
@@ -1471,7 +1683,7 @@ pub fn render_macro_dialog_into(
     draw_text(
         surf,
         text_eng,
-        "Name:",
+        i18n::tr("Name:"),
         pad,
         lay.name_r.y + (lay.name_r.h - lh) / 2 + asc,
         UI_LPX,
@@ -1484,8 +1696,7 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.name_r,
-        st.focus == 0,
-        lay.name_r.contains(mouse.0, mouse.1),
+        (st.focus == 0, lay.name_r.contains(mouse.0, mouse.1)),
         scale,
     );
 
@@ -1506,7 +1717,7 @@ pub fn render_macro_dialog_into(
     draw_text(
         surf,
         text_eng,
-        "Enabled",
+        i18n::tr("Enabled"),
         lay.enabled_r.x + tog_w + sc(8.0, scale),
         lay.enabled_r.y + (lay.enabled_r.h - lh) / 2 + asc,
         UI_LPX,
@@ -1519,7 +1730,7 @@ pub fn render_macro_dialog_into(
     draw_text(
         surf,
         text_eng,
-        "Hotkey:",
+        i18n::tr("Hotkey:"),
         pad,
         lay.hotkey_r.y + (lay.hotkey_r.h - lh) / 2 + asc,
         UI_LPX,
@@ -1532,8 +1743,7 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.hotkey_r,
-        st.focus == 1,
-        lay.hotkey_r.contains(mouse.0, mouse.1),
+        (st.focus == 1, lay.hotkey_r.contains(mouse.0, mouse.1)),
         scale,
     );
 
@@ -1573,7 +1783,7 @@ pub fn render_macro_dialog_into(
     }
 
     // Ordered Steps elevated card
-    draw_group_box(surf, text_eng, pal, lay.steps_group, "Ordered Steps", scale);
+    draw_group_box(surf, text_eng, pal, lay.steps_group, i18n::tr("Ordered Steps"), scale);
     draw_rounded_box(surf, lay.steps_list, pal.bar, pal.line, b1, pal.tok.r_input, scale);
 
     let list_pad = sc(4.0, scale);
@@ -1626,7 +1836,7 @@ pub fn render_macro_dialog_into(
                 pal.hover_list,
             );
         }
-        let line = format!("{}. {}", idx + 1, model::describe_step(step));
+        let line = format!("{}. {}", idx + 1, display_step(step));
         let shown = text_eng.elide_right(
             &line,
             (row_r.w - sc(16.0, scale)).max(12),
@@ -1672,7 +1882,13 @@ pub fn render_macro_dialog_into(
         None
     };
 
-    let sbtn_labels = ["Add…", "Edit…", "Up", "Down", "Delete"];
+    let sbtn_labels = [
+        i18n::tr("Add…"),
+        i18n::tr("Edit…"),
+        tr_up_label(),
+        tr_down_label(),
+        i18n::tr("Delete"),
+    ];
     for (i, r) in lay.step_btns.iter().enumerate() {
         let enabled = i == 0 || st.selected_step.is_some();
         let style = match i {
@@ -1695,12 +1911,12 @@ pub fn render_macro_dialog_into(
     }
 
     // Scope elevated card
-    draw_group_box(surf, text_eng, pal, lay.scope_group, "When window matches", scale);
+    draw_group_box(surf, text_eng, pal, lay.scope_group, i18n::tr("When window matches"), scale);
     let sx = lay.scope_group.x + sc(10.0, scale);
     draw_text(
         surf,
         text_eng,
-        "Scope:",
+        i18n::tr("Scope:"),
         sx,
         lay.scope_combo.y + (lay.scope_combo.h - lh) / 2 + asc,
         UI_LPX,
@@ -1735,14 +1951,13 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.scope_class_r,
-        st.focus == 2,
-        lay.scope_class_r.contains(mouse.0, mouse.1),
+        (st.focus == 2, lay.scope_class_r.contains(mouse.0, mouse.1)),
         scale,
     );
     draw_text(
         surf,
         text_eng,
-        "Window Title:",
+        i18n::tr("Window Title:"),
         sx,
         lay.scope_title_r.y + (lay.scope_title_r.h - lh) / 2 + asc,
         UI_LPX,
@@ -1755,8 +1970,7 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.scope_title_r,
-        st.focus == 3,
-        lay.scope_title_r.contains(mouse.0, mouse.1),
+        (st.focus == 3, lay.scope_title_r.contains(mouse.0, mouse.1)),
         scale,
     );
 
@@ -1780,7 +1994,7 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.save_r,
-        "Save",
+        i18n::tr("Save"),
         BtnStyle::Primary,
         lay.save_r.contains(mouse.0, mouse.1),
         false,
@@ -1792,7 +2006,7 @@ pub fn render_macro_dialog_into(
         text_eng,
         pal,
         lay.cancel_r,
-        "Cancel",
+        i18n::tr("Cancel"),
         BtnStyle::Normal,
         lay.cancel_r.contains(mouse.0, mouse.1),
         false,
@@ -1817,11 +2031,11 @@ pub fn show_macro_dialog(
     kb_bindings: &[KeybinderBinding],
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<MacroRule> {
-    let title = if rule.is_some() {
+    let title = i18n::tr(if rule.is_some() {
         "Edit Macro"
     } else {
         "New Macro"
-    };
+    });
     let Ok((win, gc, depth, wm_delete, w, h)) =
         open_modal_window(conn, screen_num, parent, title, 640, 572, scale)
     else {
@@ -1851,7 +2065,7 @@ pub fn show_macro_dialog(
             return UnsavedChoice::DontSave;
         }
         let doc_name = if st.name_edit.text.trim().is_empty() {
-            "Macro"
+            i18n::tr("Macro")
         } else {
             st.name_edit.text.trim()
         };
@@ -1912,7 +2126,7 @@ pub fn show_macro_dialog(
                         dirty = true;
                     }
                 } else {
-                    let lay = macro_layout(w as i32, h as i32, scale);
+                    let lay = macro_layout(w as i32, h as i32, text_eng, scale);
                     let kind = if lay.name_r.contains(mouse.0, mouse.1)
                         || lay.hotkey_r.contains(mouse.0, mouse.1)
                         || (st.scope_class.enabled && lay.scope_class_r.contains(mouse.0, mouse.1))
@@ -1934,7 +2148,7 @@ pub fn show_macro_dialog(
                 }
             }
             Event::ButtonPress(bp) if bp.event == win => {
-                let lay = macro_layout(w as i32, h as i32, scale);
+                let lay = macro_layout(w as i32, h as i32, text_eng, scale);
                 if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                     if dir < 0 {
                         st.steps_scroll = st.steps_scroll.saturating_add(1);
@@ -2039,13 +2253,8 @@ pub fn show_macro_dialog(
                                     let _ = surf.present(conn, win, gc, depth);
                                 };
                                 if let Some(updated) = show_step_dialog(
-                                    conn,
-                                    screen_num,
-                                    win,
-                                    text_eng,
+                                    ModalHost { conn, screen_num, parent: win, text_eng, pal, scale },
                                     icons,
-                                    pal,
-                                    scale,
                                     clip,
                                     Some(&existing),
                                     &mut rep,
@@ -2063,13 +2272,8 @@ pub fn show_macro_dialog(
                             let _ = surf.present(conn, win, gc, depth);
                         };
                         if let Some(new_st) = show_step_dialog(
-                            conn,
-                            screen_num,
-                            win,
-                            text_eng,
+                            ModalHost { conn, screen_num, parent: win, text_eng, pal, scale },
                             icons,
-                            pal,
-                            scale,
                             clip,
                             None,
                             &mut rep,
@@ -2089,13 +2293,8 @@ pub fn show_macro_dialog(
                                     let _ = surf.present(conn, win, gc, depth);
                                 };
                                 if let Some(updated) = show_step_dialog(
-                                    conn,
-                                    screen_num,
-                                    win,
-                                    text_eng,
+                                    ModalHost { conn, screen_num, parent: win, text_eng, pal, scale },
                                     icons,
-                                    pal,
-                                    scale,
                                     clip,
                                     Some(&existing),
                                     &mut rep,
@@ -2245,16 +2444,16 @@ impl SnippetDialogState {
             .filter(|r| r.id() != rid)
             .cloned()
             .collect();
-        let mut name_edit = TextInput::single("Friendly name (e.g. Work Email)", false);
-        let mut trigger_edit = TextInput::single("e.g. ;mail, ;sig, ;date", true);
+        let mut name_edit = TextInput::single(i18n::tr("Friendly name (e.g. Work Email)"), false);
+        let mut trigger_edit = TextInput::single(i18n::tr("e.g. ;mail, ;sig, ;date"), true);
         let mut template_edit = TextInput::multi(
-            "Expanded text (supports {date}, {time}, {datetime}, {iso_date}, {weekday}, {clipboard})",
+            i18n::tr("Expanded text (supports {date}, {time}, {datetime}, {iso_date}, {weekday}, {clipboard})"),
             false,
         );
         let mut scope_class =
-            TextInput::single("e.g. code, alacritty, *editor* (comma-separated)", false);
+            TextInput::single(i18n::tr("e.g. code, alacritty, *editor* (comma-separated)"), false);
         let mut scope_title =
-            TextInput::single("e.g. *Terminal*, Inbox* (comma-separated)", false);
+            TextInput::single(i18n::tr("e.g. *Terminal*, Inbox* (comma-separated)"), false);
 
         let mut enabled = true;
         let mut boundary = "endchar".to_string();
@@ -2351,10 +2550,10 @@ impl SnippetDialogState {
         if let Some(hits) = rep.by_rule.get(&self.rule_id) {
             self.conflict_is_err = true;
             let msgs: Vec<&str> = hits.iter().map(|h| h.message.as_str()).collect();
-            self.conflict_text = format!("Conflict: {}", msgs.join("; "));
+            self.conflict_text = format!("{}: {}", i18n::tr("Conflict"), msgs.join("; "));
         } else {
             self.conflict_is_err = false;
-            self.conflict_text = "No trigger conflicts detected".to_string();
+            self.conflict_text = i18n::tr("No trigger conflicts detected").to_string();
         }
     }
 
@@ -2411,60 +2610,128 @@ struct SnipLayout {
 
 fn snip_layout(w: i32, h: i32, text_eng: &mut TextEngine, scale: f32) -> SnipLayout {
     let pad = sc(14.0, scale);
-    let lbl_w = sc(78.0, scale);
+    let lbl_w = [
+        i18n::tr("Name:"),
+        i18n::tr("Trigger:"),
+        i18n::tr("Boundary:"),
+        i18n::tr("Options:"),
+        i18n::tr("Send Mode:"),
+        i18n::tr("Expansion:"),
+    ]
+    .iter()
+    .map(|s| text_eng.measure_width(s, UI_LPX, scale, FontRole::UiRegular))
+    .max()
+    .unwrap_or(0)
+        + sc(12.0, scale);
+    let lbl_w = lbl_w.max(sc(78.0, scale));
     let row_h = sc(28.0, scale);
     let gap = sc(6.0, scale);
     let fx = pad + lbl_w;
     let fw = w - fx - pad;
 
     let name_r = UiRect::new(fx, pad, fw, row_h);
-    let enabled_r = UiRect::new(fx, name_r.y + row_h + sc(6.0, scale), sc(126.0, scale), sc(22.0, scale));
+    let tog_w = sc(32.0, scale);
+    let en_w = (tog_w
+        + sc(12.0, scale)
+        + text_eng.measure_width(i18n::tr("Enabled"), UI_LPX, scale, FontRole::UiRegular))
+    .max(sc(126.0, scale));
+    let enabled_r = UiRect::new(fx, name_r.y + row_h + sc(6.0, scale), en_w, sc(22.0, scale));
     let trigger_r = UiRect::new(fx, enabled_r.y + enabled_r.h + sc(6.0, scale), fw, row_h);
     let boundary_r = UiRect::new(fx, trigger_r.y + row_h + gap, fw, row_h);
     let opt_y = boundary_r.y + row_h + gap;
-    let case_r = UiRect::new(fx, opt_y, sc(128.0, scale), sc(22.0, scale));
-    let delete_r = UiRect::new(fx + sc(136.0, scale), opt_y, sc(234.0, scale), sc(22.0, scale));
-    let send_r = UiRect::new(fx, opt_y + sc(26.0, scale), fw, row_h);
+    let cb_sz = sc(16.0, scale);
+    let case_w = (cb_sz
+        + sc(12.0, scale)
+        + text_eng.measure_width(i18n::tr("Case sensitive"), UI_LPX, scale, FontRole::UiRegular))
+    .max(sc(128.0, scale));
+    let del_w = (cb_sz
+        + sc(12.0, scale)
+        + text_eng.measure_width(
+            i18n::tr("Delete trigger before inserting"),
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+        ))
+    .max(sc(190.0, scale));
+    let case_r = UiRect::new(fx, opt_y, case_w.min(fw), sc(22.0, scale));
+    let wrap_opts = fx + case_r.w + sc(12.0, scale) + del_w > w - pad;
+    let delete_r = if wrap_opts {
+        UiRect::new(fx, opt_y + sc(24.0, scale), del_w.min(fw), sc(22.0, scale))
+    } else {
+        UiRect::new(
+            fx + case_r.w + sc(12.0, scale),
+            opt_y,
+            del_w.min((w - pad - (fx + case_r.w + sc(12.0, scale))).max(sc(80.0, scale))),
+            sc(22.0, scale),
+        )
+    };
+    let after_opt_y = delete_r.y + delete_r.h + sc(4.0, scale);
+    let send_r = UiRect::new(fx, after_opt_y, fw, row_h);
     let exp_r = UiRect::new(fx, send_r.y + row_h + gap, fw, row_h);
 
     let stack_y = exp_r.y + row_h + sc(8.0, scale);
-    let template_r = UiRect::new(pad, stack_y, w - pad * 2, sc(96.0, scale));
-    let chip_y = template_r.y + template_r.h + sc(8.0, scale);
     let chip_h = sc(26.0, scale);
+    let scope_h = sc(136.0, scale);
+    let save_w = btn_width(text_eng, i18n::tr("Save"), 88.0, scale);
+    let cancel_w = btn_width(text_eng, i18n::tr("Cancel"), 88.0, scale);
+    let b_h = sc(30.0, scale);
+    let b_y = h - pad - b_h;
+    let cancel_r = UiRect::new(w - pad - cancel_w, b_y, cancel_w, b_h);
+    let save_r = UiRect::new(cancel_r.x - sc(8.0, scale) - save_w, b_y, save_w, b_h);
+
+    let err_y = b_y - sc(22.0, scale);
+    let conflict_y = err_y - sc(18.0, scale);
+    let scope_y = (conflict_y - sc(8.0, scale) - scope_h).max(stack_y + sc(76.0, scale) + sc(18.0, scale) + chip_h);
+    let stack_h = (scope_y - sc(10.0, scale) - chip_h - sc(8.0, scale) - stack_y).clamp(sc(68.0, scale), sc(96.0, scale));
+
+    let template_r = UiRect::new(pad, stack_y, w - pad * 2, stack_h);
+    let chip_y = template_r.y + template_r.h + sc(8.0, scale);
     let chips = widgets::chip_row(text_eng, TEMPLATE_VARS, pad, chip_y, scale);
 
-    let phrases_list = UiRect::new(pad, stack_y, w - pad * 2, sc(96.0, scale));
+    let phrases_list = UiRect::new(pad, stack_y, w - pad * 2, stack_h);
     let phrase_row_h = sc(24.0, scale);
-    let pbtn_w = sc(84.0, scale);
+    let pbtn_labels = [
+        i18n::tr("Add…"),
+        i18n::tr("Edit…"),
+        tr_up_label(),
+        tr_down_label(),
+        i18n::tr("Remove"),
+    ];
+    let pbtn_gap = sc(6.0, scale);
+    let max_prow_w = (w - pad * 2).max(120);
+    let mut pbtn_ws: Vec<i32> = pbtn_labels
+        .iter()
+        .map(|l| btn_width(text_eng, l, 76.0, scale))
+        .collect();
+    let total_pw: i32 = pbtn_ws.iter().sum::<i32>() + pbtn_gap * 4;
+    if total_pw > max_prow_w {
+        let avail_pbtns = (max_prow_w - pbtn_gap * 4).max(100);
+        let sum_pbtns: i32 = pbtn_ws.iter().sum::<i32>().max(1);
+        for wref in &mut pbtn_ws {
+            *wref = ((*wref as i64 * avail_pbtns as i64) / sum_pbtns as i64) as i32;
+        }
+    }
     let mut phrase_btns = [UiRect::default(); 5];
+    let mut pbx = pad;
     for (i, slot) in phrase_btns.iter_mut().enumerate() {
-        *slot = UiRect::new(
-            pad + i as i32 * (pbtn_w + sc(6.0, scale)),
-            chip_y,
-            pbtn_w,
-            chip_h,
-        );
+        *slot = UiRect::new(pbx, chip_y, pbtn_ws[i], chip_h);
+        pbx += pbtn_ws[i] + pbtn_gap;
     }
 
-    let scope_y = chip_y + chip_h + sc(10.0, scale);
-    let scope_h = sc(136.0, scale);
     let scope_group = UiRect::new(pad, scope_y, w - pad * 2, scope_h);
     let inner_pad = sc(10.0, scale);
-    let slbl_w = sc(90.0, scale);
+    let slbl_w = [i18n::tr("Scope:"), "WM_CLASS:", i18n::tr("Window Title:")]
+        .iter()
+        .map(|s| text_eng.measure_width(s, UI_LPX, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+        + sc(12.0, scale);
+    let slbl_w = slbl_w.max(sc(90.0, scale));
     let sfx = pad + inner_pad + slbl_w;
     let sfw = w - pad - inner_pad - sfx;
     let scope_combo = UiRect::new(sfx, scope_y + sc(30.0, scale), sfw, row_h);
     let scope_class_r = UiRect::new(sfx, scope_combo.y + row_h + gap, sfw, row_h);
     let scope_title_r = UiRect::new(sfx, scope_class_r.y + row_h + gap, sfw, row_h);
-
-    let conflict_y = scope_group.y + scope_group.h + sc(8.0, scale);
-    let err_y = conflict_y + sc(18.0, scale);
-
-    let b_w = sc(88.0, scale);
-    let b_h = sc(30.0, scale);
-    let b_y = h - pad - b_h;
-    let cancel_r = UiRect::new(w - pad - b_w, b_y, b_w, b_h);
-    let save_r = UiRect::new(cancel_r.x - sc(8.0, scale) - b_w, b_y, b_w, b_h);
 
     SnipLayout {
         name_r,
@@ -2525,8 +2792,8 @@ pub fn render_snippet_dialog_into(
         );
     };
 
-    lbl(surf, text_eng, lay.name_r.y, lay.name_r.h, "Name:");
-    st.name_edit.draw(surf, text_eng, pal, lay.name_r, st.focus == 0, lay.name_r.contains(mouse.0, mouse.1), scale);
+    lbl(surf, text_eng, lay.name_r.y, lay.name_r.h, i18n::tr("Name:"));
+    st.name_edit.draw(surf, text_eng, pal, lay.name_r, (st.focus == 0, lay.name_r.contains(mouse.0, mouse.1)), scale);
 
     draw_toggle(
         surf,
@@ -2542,7 +2809,7 @@ pub fn render_snippet_dialog_into(
     draw_text(
         surf,
         text_eng,
-        "Enabled",
+        i18n::tr("Enabled"),
         lay.enabled_r.x + tog_w + sc(8.0, scale),
         lay.enabled_r.y + (lay.enabled_r.h - lh) / 2 + asc,
         UI_LPX,
@@ -2551,23 +2818,27 @@ pub fn render_snippet_dialog_into(
         pal.text,
     );
 
-    lbl(surf, text_eng, lay.trigger_r.y, lay.trigger_r.h, "Trigger:");
-    st.trigger_edit.draw(surf, text_eng, pal, lay.trigger_r, st.focus == 1, lay.trigger_r.contains(mouse.0, mouse.1), scale);
+    lbl(surf, text_eng, lay.trigger_r.y, lay.trigger_r.h, i18n::tr("Trigger:"));
+    st.trigger_edit.draw(surf, text_eng, pal, lay.trigger_r, (st.focus == 1, lay.trigger_r.contains(mouse.0, mouse.1)), scale);
 
-    lbl(surf, text_eng, lay.boundary_r.y, lay.boundary_r.h, "Boundary:");
+    lbl(surf, text_eng, lay.boundary_r.y, lay.boundary_r.h, i18n::tr("Boundary:"));
     draw_combo(surf, text_eng, pal, lay.boundary_r, boundary_label(&st.boundary), lay.boundary_r.contains(mouse.0, mouse.1), false, true, scale);
 
-    lbl(surf, text_eng, lay.case_r.y, lay.case_r.h, "Options:");
+    lbl(surf, text_eng, lay.case_r.y, lay.case_r.h, i18n::tr("Options:"));
     draw_checkbox(surf, pal, lay.case_r.x, lay.case_r.y + (lay.case_r.h - cb_sz) / 2, cb_sz, st.case_sensitive, lay.case_r.contains(mouse.0, mouse.1), true, scale);
-    draw_text(surf, text_eng, "Case sensitive", lay.case_r.x + cb_sz + sc(8.0, scale), lay.case_r.y + (lay.case_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
+    let case_tx = lay.case_r.x + cb_sz + sc(8.0, scale);
+    let case_shown = text_eng.elide_right(i18n::tr("Case sensitive"), (lay.case_r.x + lay.case_r.w - case_tx).max(16), UI_LPX, scale, FontRole::UiRegular);
+    draw_text(surf, text_eng, &case_shown, case_tx, lay.case_r.y + (lay.case_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
 
     draw_checkbox(surf, pal, lay.delete_r.x, lay.delete_r.y + (lay.delete_r.h - cb_sz) / 2, cb_sz, st.delete_trigger, lay.delete_r.contains(mouse.0, mouse.1), true, scale);
-    draw_text(surf, text_eng, "Delete trigger before inserting", lay.delete_r.x + cb_sz + sc(8.0, scale), lay.delete_r.y + (lay.delete_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
+    let del_tx = lay.delete_r.x + cb_sz + sc(8.0, scale);
+    let del_shown = text_eng.elide_right(i18n::tr("Delete trigger before inserting"), (lay.delete_r.x + lay.delete_r.w - del_tx).max(16), UI_LPX, scale, FontRole::UiRegular);
+    draw_text(surf, text_eng, &del_shown, del_tx, lay.delete_r.y + (lay.delete_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
 
-    lbl(surf, text_eng, lay.send_r.y, lay.send_r.h, "Send Mode:");
+    lbl(surf, text_eng, lay.send_r.y, lay.send_r.h, i18n::tr("Send Mode:"));
     draw_combo(surf, text_eng, pal, lay.send_r, send_mode_label(&st.send_mode), lay.send_r.contains(mouse.0, mouse.1), false, true, scale);
 
-    lbl(surf, text_eng, lay.exp_r.y, lay.exp_r.h, "Expansion:");
+    lbl(surf, text_eng, lay.exp_r.y, lay.exp_r.h, i18n::tr("Expansion:"));
     draw_combo(surf, text_eng, pal, lay.exp_r, expansion_mode_label(&st.expansion_mode), lay.exp_r.contains(mouse.0, mouse.1), false, true, scale);
 
     if st.expansion_mode == "rotate" {
@@ -2649,7 +2920,13 @@ pub fn render_snippet_dialog_into(
         } else {
             None
         };
-        let plabels = ["Add…", "Edit…", "Up", "Down", "Remove"];
+        let plabels = [
+            i18n::tr("Add…"),
+            i18n::tr("Edit…"),
+            tr_up_label(),
+            tr_down_label(),
+            i18n::tr("Remove"),
+        ];
         for (i, r) in lay.phrase_btns.iter().enumerate() {
             let en = i == 0 || st.selected_phrase.is_some();
             let style = match i {
@@ -2660,9 +2937,9 @@ pub fn render_snippet_dialog_into(
             draw_button(surf, text_eng, pal, *r, plabels[i], style, r.contains(mouse.0, mouse.1), false, en, scale);
         }
     } else {
-        st.template_edit.draw(surf, text_eng, pal, lay.template_r, st.focus == 2, lay.template_r.contains(mouse.0, mouse.1), scale);
+        st.template_edit.draw(surf, text_eng, pal, lay.template_r, (st.focus == 2, lay.template_r.contains(mouse.0, mouse.1)), scale);
         if let Some((_, first_cr)) = lay.chips.first() {
-            lbl(surf, text_eng, first_cr.y, first_cr.h, "Insert:");
+            lbl(surf, text_eng, first_cr.y, first_cr.h, i18n::tr("Insert:"));
         }
         for (v, cr) in &lay.chips {
             let tok = format!("{{{v}}}");
@@ -2670,14 +2947,14 @@ pub fn render_snippet_dialog_into(
         }
     }
 
-    draw_group_box(surf, text_eng, pal, lay.scope_group, "When window matches", scale);
+    draw_group_box(surf, text_eng, pal, lay.scope_group, i18n::tr("When window matches"), scale);
     let sx = lay.scope_group.x + sc(10.0, scale);
-    draw_text(surf, text_eng, "Scope:", sx, lay.scope_combo.y + (lay.scope_combo.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
+    draw_text(surf, text_eng, i18n::tr("Scope:"), sx, lay.scope_combo.y + (lay.scope_combo.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
     draw_combo(surf, text_eng, pal, lay.scope_combo, scope_mode_label(&st.scope_mode), lay.scope_combo.contains(mouse.0, mouse.1), false, true, scale);
     draw_text(surf, text_eng, "WM_CLASS:", sx, lay.scope_class_r.y + (lay.scope_class_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
-    st.scope_class.draw(surf, text_eng, pal, lay.scope_class_r, st.focus == 3, lay.scope_class_r.contains(mouse.0, mouse.1), scale);
-    draw_text(surf, text_eng, "Window Title:", sx, lay.scope_title_r.y + (lay.scope_title_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
-    st.scope_title.draw(surf, text_eng, pal, lay.scope_title_r, st.focus == 4, lay.scope_title_r.contains(mouse.0, mouse.1), scale);
+    st.scope_class.draw(surf, text_eng, pal, lay.scope_class_r, (st.focus == 3, lay.scope_class_r.contains(mouse.0, mouse.1)), scale);
+    draw_text(surf, text_eng, i18n::tr("Window Title:"), sx, lay.scope_title_r.y + (lay.scope_title_r.h - lh) / 2 + asc, UI_LPX, scale, FontRole::UiRegular, pal.text);
+    st.scope_title.draw(surf, text_eng, pal, lay.scope_title_r, (st.focus == 4, lay.scope_title_r.contains(mouse.0, mouse.1)), scale);
 
     if !st.conflict_text.is_empty() {
         let col = if st.conflict_is_err { pal.conflict } else { pal.ok };
@@ -2701,8 +2978,8 @@ pub fn render_snippet_dialog_into(
         draw_text(surf, text_eng, &shown, pad, lay.err_y + asc, UI_LPX, scale, FontRole::UiBold, pal.conflict);
     }
 
-    draw_button(surf, text_eng, pal, lay.save_r, "Save", BtnStyle::Primary, lay.save_r.contains(mouse.0, mouse.1), false, true, scale);
-    draw_button(surf, text_eng, pal, lay.cancel_r, "Cancel", BtnStyle::Normal, lay.cancel_r.contains(mouse.0, mouse.1), false, true, scale);
+    draw_button(surf, text_eng, pal, lay.save_r, i18n::tr("Save"), BtnStyle::Primary, lay.save_r.contains(mouse.0, mouse.1), false, true, scale);
+    draw_button(surf, text_eng, pal, lay.cancel_r, i18n::tr("Cancel"), BtnStyle::Normal, lay.cancel_r.contains(mouse.0, mouse.1), false, true, scale);
 }
 
 /// Interactive `SnippetDialog` modal matching `editor.py::SnippetDialog` 1:1.
@@ -2721,13 +2998,13 @@ pub fn show_snippet_dialog(
     kb_bindings: &[KeybinderBinding],
     on_parent_expose: &mut dyn FnMut(),
 ) -> Option<SnippetRule> {
-    let title = if rule.is_some() {
+    let title = i18n::tr(if rule.is_some() {
         "Edit Snippet"
     } else {
         "New Snippet"
-    };
+    });
     let Ok((win, gc, depth, wm_delete, w, h)) =
-        open_modal_window(conn, screen_num, parent, title, SNIPPET_DIALOG_W, 624, scale)
+        open_modal_window(conn, screen_num, parent, title, SNIPPET_DIALOG_W, 640, scale)
     else {
         return None;
     };
@@ -2754,7 +3031,7 @@ pub fn show_snippet_dialog(
             return UnsavedChoice::DontSave;
         }
         let doc_name = if st.name_edit.text.trim().is_empty() {
-            "Snippet"
+            i18n::tr("Snippet")
         } else {
             st.name_edit.text.trim()
         };
@@ -3030,8 +3307,12 @@ pub fn show_snippet_dialog(
                                 let _ = surf.present(conn, win, gc, depth);
                             };
                             if let Some(txt) = show_text_prompt(
-                                conn, screen_num, win, text_eng, pal, scale, clip,
-                                "Add Phrase", "Phrase (supports {date}, {time}, {clipboard}):", "", &mut rep,
+                                ModalHost { conn, screen_num, parent: win, text_eng, pal, scale },
+                                clip,
+                                i18n::tr("Add Phrase"),
+                                i18n::tr("Phrase (supports {date}, {time}, {clipboard}):"),
+                                "",
+                                &mut rep,
                             ) {
                                 if !txt.trim().is_empty() {
                                     st.phrases.push(txt);
@@ -3049,8 +3330,12 @@ pub fn show_snippet_dialog(
                                         let _ = surf.present(conn, win, gc, depth);
                                     };
                                     if let Some(txt) = show_text_prompt(
-                                        conn, screen_num, win, text_eng, pal, scale, clip,
-                                        "Edit Phrase", "Phrase:", &cur, &mut rep,
+                                        ModalHost { conn, screen_num, parent: win, text_eng, pal, scale },
+                                        clip,
+                                        i18n::tr("Edit Phrase"),
+                                        i18n::tr("Phrase:"),
+                                        &cur,
+                                        &mut rep,
                                     ) {
                                         if !txt.trim().is_empty() {
                                             st.phrases[row] = txt;
@@ -3178,25 +3463,49 @@ mod chip_layout_tests {
 
     #[test]
     fn snippet_dialog_chip_row_fits_inside_template_box() {
+        let _i18n_guard = crate::TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::current_locale();
         let mut eng = engine();
-        for scale in [1.0f32, 2.0] {
-            let w = sc(SNIPPET_DIALOG_W as f32, scale);
-            let lay = snip_layout(w, sc(624.0, scale), &mut eng, scale);
-            let (_, last) = lay.chips.last().unwrap();
-            assert!(last.x + last.w <= lay.template_r.x + lay.template_r.w, "scale {scale}");
+        for loc in ["en", "uk", "de"] {
+            let _ = i18n::set_active_locale(loc);
+            for scale in [1.0f32, 2.0] {
+                let w = sc(SNIPPET_DIALOG_W as f32, scale);
+                let lay = snip_layout(w, sc(640.0, scale), &mut eng, scale);
+                let (_, last) = lay.chips.last().unwrap();
+                assert!(
+                    last.x + last.w <= lay.template_r.x + lay.template_r.w,
+                    "locale {loc} scale {scale}"
+                );
+                assert!(lay.save_r.x + lay.save_r.w < lay.cancel_r.x);
+                assert!(lay.conflict_y > lay.scope_group.y + lay.scope_group.h);
+            }
         }
+        let _ = i18n::set_active_locale(prev);
     }
 
     #[test]
     fn step_dialog_chip_row_fits_inside_page_card() {
+        let _i18n_guard = crate::TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::current_locale();
         let mut eng = engine();
-        for scale in [1.0f32, 2.0] {
-            // Same geometry as the step dialog: 14 px outer pad + 12 px card padding per side.
-            let inner_x = sc(14.0, scale) + sc(12.0, scale);
-            let inner_right = sc(STEP_DIALOG_W as f32, scale) - inner_x;
-            let chips = widgets::chip_row(&mut eng, TEMPLATE_VARS, inner_x, 0, scale);
-            let (_, last) = chips.last().unwrap();
-            assert!(last.x + last.w <= inner_right, "scale {scale}: {} > {inner_right}", last.x + last.w);
+        for loc in ["en", "uk", "de"] {
+            let _ = i18n::set_active_locale(loc);
+            for scale in [1.0f32, 2.0] {
+                // Same geometry as the step dialog: 14 px outer pad + 12 px card padding per side.
+                let inner_x = sc(14.0, scale) + sc(12.0, scale);
+                let inner_right = sc(STEP_DIALOG_W as f32, scale) - inner_x;
+                let chips = widgets::chip_row(&mut eng, TEMPLATE_VARS, inner_x, 0, scale);
+                let (_, last) = chips.last().unwrap();
+                assert!(
+                    last.x + last.w <= inner_right,
+                    "locale {loc} scale {scale}: {} > {inner_right}",
+                    last.x + last.w
+                );
+                let mlay = macro_layout(sc(640.0, scale), sc(572.0, scale), &mut eng, scale);
+                assert!(mlay.step_btns[4].x + mlay.step_btns[4].w <= mlay.steps_group.x + mlay.steps_group.w);
+                assert!(mlay.save_r.x + mlay.save_r.w < mlay.cancel_r.x);
+            }
         }
+        let _ = i18n::set_active_locale(prev);
     }
 }

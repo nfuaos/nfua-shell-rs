@@ -154,8 +154,9 @@ impl Peer {
 
     pub fn targets(&self) -> Vec<String> {
         let (_, raw, _) = self.paste("TARGETS").expect("TARGETS");
-        raw.chunks_exact(4)
-            .map(|c| self.name(u32::from_ne_bytes(c.try_into().unwrap())))
+        raw.as_chunks::<4>().0
+            .iter()
+            .map(|c| self.name(u32::from_ne_bytes(*c)))
             .collect()
     }
 

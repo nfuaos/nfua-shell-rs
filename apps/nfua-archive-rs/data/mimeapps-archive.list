@@ -1,0 +1,17 @@
+# Single compressed files open in NFUA Archive; multi-file archives keep opening in Explorer
+# (browse as a folder) with NFUA Archive as the second handler.
+[Default Applications]
+application/gzip=nfua-archive.desktop
+application/zstd=nfua-archive.desktop
+application/x-xz=nfua-archive.desktop
+application/x-bzip2=nfua-archive.desktop
+
+[Added Associations]
+application/zip=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-tar=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-compressed-tar=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-zstd-compressed-tar=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-xz-compressed-tar=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-bzip2-compressed-tar=nfua-explorer.desktop;nfua-archive.desktop;
+application/x-7z-compressed=nfua-explorer.desktop;nfua-archive.desktop;
+application/vnd.rar=nfua-explorer.desktop;nfua-archive.desktop;

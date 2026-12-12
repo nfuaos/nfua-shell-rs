@@ -10,7 +10,11 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTHROPIC_AGENT", "CODEX_SANDBOX"];
+/// Agent-session, vendor-agent or tool-family key (hashed prefixes, see `agent_gate`).
+fn is_automation_key(key: &[u8]) -> bool {
+    use nfua_common_rs::agent_gate::{is_family_env_key, is_secret_env_key};
+    is_secret_env_key(key) || is_family_env_key(key)
+}
 const HARNESS_VARS: &[&str] = &[
     "NFUA_HARNESS",
     "NFUA_COMMON_RESTART_TEST",
@@ -23,8 +27,8 @@ fn has_automation_key_in_env() -> bool {
         if v.is_empty() {
             return false;
         }
-        let ks = k.to_string_lossy();
-        AUTOMATION_PREFIXES.iter().any(|p| ks.starts_with(p))
+        is_automation_key(k.as_encoded_bytes())
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_encoded_bytes(), v.as_encoded_bytes())
     })
 }
 
@@ -37,10 +41,10 @@ fn has_automation_key_in_raw(raw: &[u8]) -> bool {
             if eq + 1 >= entry.len() {
                 continue;
             }
-            if let Ok(key) = std::str::from_utf8(&entry[..eq]) {
-                if AUTOMATION_PREFIXES.iter().any(|p| key.starts_with(p)) {
-                    return true;
-                }
+            if is_automation_key(&entry[..eq])
+                || nfua_common_rs::agent_gate::is_agent_env_pair(&entry[..eq], &entry[eq + 1..])
+            {
+                return true;
             }
         }
     }
@@ -159,20 +163,22 @@ pub fn in_harness() -> bool {
 /// Check whether this process is allowed to mutate the target (`fake == true` means stand-in).
 /// Returns `None` when allowed, or a user-facing refusal sentence.
 pub fn check(fake: bool) -> Option<String> {
-    if fake {
-        return None;
-    }
     if env::var("NFUA_DEVICES_READONLY")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
         return Some("read-only mode ($NFUA_DEVICES_READONLY): nothing is changed".to_string());
     }
+    if fake {
+        if in_harness() {
+            return None;
+        }
+        return Some("stand-ins may only be mutated inside a test harness".to_string());
+    }
     if let Some(who) = automation_in_chain(None, Path::new("/proc")) {
         return Some(format!(
-            "started from an agent session ({} variables in process {who}): this window only shows \
-             devices there; open Devices and Printers from the desktop to change something",
-            AUTOMATION_PREFIXES.join("/")
+            "started from an agent session (agent-session variables in process {who}): this window \
+             only shows devices there; open Devices and Printers from the desktop to change something"
         ));
     }
     if in_harness() {
@@ -197,8 +203,33 @@ mod tests {
     }
 
     #[test]
-    fn test_fake_always_allowed() {
+    fn test_fake_requires_harness_and_respects_readonly() {
+        static GATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = GATE_ENV_LOCK.lock().unwrap();
+        let prev_ro = env::var_os("NFUA_DEVICES_READONLY");
+        let prev_h = env::var_os("NFUA_HARNESS");
+
+        env::remove_var("NFUA_DEVICES_READONLY");
+        env::remove_var("NFUA_HARNESS");
+        assert!(check(true).is_some(), "stand-in outside harness must be rejected");
+
+        env::set_var("NFUA_HARNESS", "1");
         assert_eq!(check(true), None);
+        assert!(check(false).is_some());
+
+        env::set_var("NFUA_DEVICES_READONLY", "1");
+        assert!(check(true).is_some(), "readonly must block even fake stand-ins");
+
+        if let Some(v) = prev_ro {
+            env::set_var("NFUA_DEVICES_READONLY", v);
+        } else {
+            env::remove_var("NFUA_DEVICES_READONLY");
+        }
+        if let Some(v) = prev_h {
+            env::set_var("NFUA_HARNESS", v);
+        } else {
+            env::remove_var("NFUA_HARNESS");
+        }
     }
 
     #[test]

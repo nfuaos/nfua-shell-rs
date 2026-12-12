@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
 
+use crate::mounts::{self, Probe};
 use crate::settings::{home_dir, pins_dir, searchd_socket_path, usage_path};
 
 pub type Rgb = (u8, u8, u8);
@@ -141,7 +143,10 @@ pub struct DesktopAction {
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
     pub id: String,
+    /// Display name in the UI language (`Name[ll]`, or the phrase table for built-in apps).
     pub name: String,
+    /// The untranslated `Name=`, kept so search matches it too.
+    pub name_en: String,
     pub generic: String,
     pub exec: String,
     pub icon: String,
@@ -149,6 +154,8 @@ pub struct DesktopApp {
     pub categories: Vec<String>,
     pub comment: String,
     pub keywords: String,
+    /// Untranslated GenericName / Comment / Keywords where the shown ones differ (search only).
+    pub search_alt: String,
     pub path: PathBuf,
     pub workdir: String,
     pub terminal: bool,
@@ -285,6 +292,7 @@ const NFUA_SYSTEM_IDS: &[&str] = &[
     "nfua-startmenu-control-panel.desktop",
     "nfua-explorer-this-pc.desktop",
     "nfua-explorer.desktop",
+    "nfua-terminal.desktop",
     "xfce4-terminal.desktop",
     "nfua-devices.desktop",
 ];
@@ -419,7 +427,7 @@ pub fn ordered_folder_apps<'a>(
         .iter()
         .filter(|a| a.id != "info.desktop" && a.category == category)
         .collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by_key(|a| name_sort_key(&a.name));
     let fkey = format!("/{category}");
     if let Some(saved) = folder_order.get(&fkey) {
         if !saved.is_empty() {
@@ -455,16 +463,16 @@ pub fn suggest_folder_name(app_ids: &[String], apps: &[DesktopApp]) -> String {
     if !sets.is_empty() {
         for (cat, lbl) in map {
             if sets.iter().all(|s| s.contains(cat)) {
-                return lbl.to_string();
+                return i18n::tr(lbl).to_string();
             }
         }
         for (cat, lbl) in map {
             if sets.iter().any(|s| s.contains(cat)) {
-                return lbl.to_string();
+                return i18n::tr(lbl).to_string();
             }
         }
     }
-    "New folder".to_string()
+    i18n::tr("New folder").to_string()
 }
 
 pub fn find_command(name: &str) -> Option<PathBuf> {
@@ -582,13 +590,183 @@ pub fn program_exists(exec_line: &str) -> bool {
     }
 }
 
+/// Largest `.desktop` file we read. Real entries are a few KiB; the biggest shipped ones
+/// (dozens of translations and actions) stay well under 64 KiB.
+pub const DESKTOP_FILE_MAX: u64 = 256 * 1024;
+
+/// Read a small regular text file without ever blocking or reading without bound.
+///
+/// Symlinks are followed, but FIFOs, sockets and devices are refused: once by `stat` so they
+/// are never even opened, and again by `fstat` on the opened fd so a swap in between cannot
+/// slip through. The open is non-blocking (a FIFO swapped in still cannot stall us), and at
+/// most `cap + 1` bytes are read so a file growing after the check is still caught.
+pub fn read_text_bounded(path: &Path, cap: u64) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let pre = fs::metadata(path).ok()?;
+    if !pre.is_file() || pre.len() > cap {
+        return None;
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let md = f.metadata().ok()?;
+    if !md.is_file() || md.len() > cap {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(md.len() as usize);
+    f.take(cap + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > cap {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// XDG desktop-file ID: the path below the `applications/` dir with `/` turned into `-`
+/// (`kde4/foo.desktop` -> `kde4-foo.desktop`).
+pub fn desktop_file_id(apps_dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(apps_dir).ok()?;
+    let parts = rel
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    (!parts.is_empty()).then(|| parts.join("-"))
+}
+
 pub fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
     parse_desktop_file_opts(path, false)
 }
 
+/// Parse a `.desktop` file whose ID is its file name (pins, explicit paths, top-level dirs).
 pub fn parse_desktop_file_opts(path: &Path, allow_hidden: bool) -> Option<DesktopApp> {
-    let raw = fs::read_to_string(path).ok()?;
     let id = path.file_name()?.to_string_lossy().to_string();
+    let raw = read_text_bounded(path, DESKTOP_FILE_MAX)?;
+    parse_desktop_entry(&raw, path, id, allow_hidden)
+}
+
+/// XDG `Key[locale]` suffixes for a UI language, best first: `pt-BR` -> `pt_BR`, `pt`;
+/// `zh-Hans` -> `zh_CN`, `zh`.
+pub fn desktop_locale_keys(code: &str) -> Vec<String> {
+    let mut parts = code.split(['-', '_']);
+    let lang = parts.next().unwrap_or("").to_ascii_lowercase();
+    if lang.is_empty() {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    for sub in parts {
+        let region = match (lang.as_str(), sub.to_ascii_lowercase().as_str()) {
+            ("zh", "hans") => Some("CN".to_string()),
+            ("zh", "hant") => Some("TW".to_string()),
+            (_, s) if s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                Some(s.to_ascii_uppercase())
+            }
+            _ => None,
+        };
+        if let Some(r) = region {
+            keys.push(format!("{lang}_{r}"));
+        }
+    }
+    keys.push(lang);
+    keys
+}
+
+/// Best localized value of one key seen so far: an exact match ranks by its position in the
+/// wanted list; a same-language variant (`Name[uk_UA]` for `uk`) is the last resort.
+#[derive(Default)]
+struct LocalizedValue {
+    best: Option<(usize, String)>,
+}
+
+impl LocalizedValue {
+    fn offer(&mut self, locale_tag: &str, value: &str, wanted: &[String]) {
+        if value.is_empty() || wanted.is_empty() {
+            return;
+        }
+        // `.encoding` never matters; a `@modifier` variant only matches a UI language with that
+        // modifier, and none of ours has one.
+        let tag = locale_tag.split('.').next().unwrap_or("");
+        if tag.contains('@') {
+            return;
+        }
+        let rank = if let Some(i) = wanted.iter().position(|w| w == tag) {
+            i
+        } else if tag.split('_').next() == wanted.last().map(String::as_str) {
+            wanted.len()
+        } else {
+            return;
+        };
+        if self.best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            self.best = Some((rank, value.to_string()));
+        }
+    }
+
+    fn take(self) -> Option<String> {
+        self.best.map(|(_, v)| v)
+    }
+}
+
+/// Launchers shipped with NFUA OS (`nfua-*` / `io.github.nfuaos.*` ids or an `nfua-*` command).
+/// Their English strings are in the shared phrase table, so they can be shown translated even
+/// when the `.desktop` file has no `Name[ll]`.
+pub fn is_builtin_launcher(id: &str, exec: &str) -> bool {
+    let id = id.strip_suffix(".desktop").unwrap_or(id);
+    id.starts_with("nfua-")
+        || id.starts_with("io.github.nfuaos.")
+        || exec_basename(exec).starts_with("nfua-")
+}
+
+/// `en` translated through the phrase table for `locale`, if it has an entry.
+fn phrase_for(locale: &str, en: &str) -> Option<String> {
+    if en.is_empty() {
+        return None;
+    }
+    match i18n::tr_dyn_locale(locale, en) {
+        std::borrow::Cow::Borrowed(t) if t != en => Some(t.to_string()),
+        _ => None,
+    }
+}
+
+/// Collation key for menu sorting by the displayed name: case-insensitive, with the Ukrainian
+/// letters Ґ, Є, І, Ї in alphabet order (plain code points put them after Я).
+pub fn name_sort_key(name: &str) -> Vec<u32> {
+    const UK: &str = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя";
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match UK.chars().position(|u| u == c) {
+            Some(i) => ('а' as u32) << 8 | i as u32,
+            None => (c as u32) << 8,
+        })
+        .collect()
+}
+
+pub fn parse_desktop_entry(
+    raw: &str,
+    path: &Path,
+    id: String,
+    allow_hidden: bool,
+) -> Option<DesktopApp> {
+    parse_desktop_entry_in(raw, path, id, allow_hidden, i18n::current_locale())
+}
+
+/// [`parse_desktop_entry`] for an explicit UI language (`uk`, `pt-BR`, ...).
+pub fn parse_desktop_entry_in(
+    raw: &str,
+    path: &Path,
+    id: String,
+    allow_hidden: bool,
+    locale: &str,
+) -> Option<DesktopApp> {
+    let wanted = desktop_locale_keys(locale);
+    let mut name_l = LocalizedValue::default();
+    let mut generic_l = LocalizedValue::default();
+    let mut comment_l = LocalizedValue::default();
+    let mut keywords_l = LocalizedValue::default();
+    let mut action_names_l: BTreeMap<String, LocalizedValue> = BTreeMap::new();
     let mut section = String::new();
     let mut name = String::new();
     let mut generic = String::new();
@@ -623,6 +801,29 @@ pub fn parse_desktop_file_opts(path: &Path, allow_hidden: bool) -> Option<Deskto
         };
         let key = k.trim();
         let val = v.trim();
+        let localized = key
+            .strip_suffix(']')
+            .and_then(|k| k.split_once('['));
+        if let Some((base, tag)) = localized {
+            if section == "Desktop Entry" {
+                let slot = match base {
+                    "Name" => &mut name_l,
+                    "GenericName" => &mut generic_l,
+                    "Comment" => &mut comment_l,
+                    "Keywords" => &mut keywords_l,
+                    _ => continue,
+                };
+                slot.offer(tag, val, &wanted);
+            } else if let Some(aid) = section.strip_prefix("Desktop Action ") {
+                if base == "Name" {
+                    action_names_l
+                        .entry(aid.to_string())
+                        .or_default()
+                        .offer(tag, val, &wanted);
+                }
+            }
+            continue;
+        }
         if section == "Desktop Entry" {
             match key {
                 "Type" => entry_type = val.to_string(),
@@ -704,10 +905,33 @@ pub fn parse_desktop_file_opts(path: &Path, allow_hidden: bool) -> Option<Deskto
         .filter(|s| !s.is_empty())
         .collect();
     let category = classify_category_for_app(&id, &categories);
+    // Shown strings: `Key[ll]` from the file, else (built-in launchers only) the phrase table.
+    let builtin = is_builtin_launcher(&id, &exec);
+    let show = |loc: LocalizedValue, en: &str| -> String {
+        loc.take()
+            .or_else(|| builtin.then(|| phrase_for(locale, en)).flatten())
+            .unwrap_or_else(|| en.to_string())
+    };
+    let name_en = name;
+    let name = show(name_l, &name_en);
+    let generic_shown = show(generic_l, &generic);
+    let comment_shown = show(comment_l, &comment);
+    let keywords_shown = keywords_l.take().unwrap_or_else(|| keywords.clone());
+    let search_alt = [
+        (&generic, &generic_shown),
+        (&comment, &comment_shown),
+        (&keywords, &keywords_shown),
+    ]
+    .iter()
+    .filter(|(en, shown)| en != shown && !en.is_empty())
+    .map(|(en, _)| en.replace(';', " "))
+    .collect::<Vec<_>>()
+    .join(" ");
     let mut actions = Vec::new();
     for aid in action_ids {
         if let Some((aname, aexec, aicon)) = action_sections.remove(&aid) {
             if !aname.is_empty() && !aexec.is_empty() {
+                let aname = show(action_names_l.remove(&aid).unwrap_or_default(), &aname);
                 actions.push(DesktopAction {
                     name: aname,
                     exec: aexec,
@@ -719,13 +943,15 @@ pub fn parse_desktop_file_opts(path: &Path, allow_hidden: bool) -> Option<Deskto
     Some(DesktopApp {
         id,
         name,
-        generic,
+        name_en,
+        generic: generic_shown,
         exec,
         icon,
         category,
         categories,
-        comment,
-        keywords,
+        comment: comment_shown,
+        keywords: keywords_shown,
+        search_alt,
         path: path.to_path_buf(),
         workdir,
         terminal,
@@ -733,7 +959,12 @@ pub fn parse_desktop_file_opts(path: &Path, allow_hidden: bool) -> Option<Deskto
     })
 }
 
-fn walk_desktop_dir(dir: &Path, depth: usize, seen: &mut HashMap<String, DesktopApp>) {
+fn walk_desktop_dir(
+    apps_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashMap<String, Option<DesktopApp>>,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -742,29 +973,32 @@ fn walk_desktop_dir(dir: &Path, depth: usize, seen: &mut HashMap<String, Desktop
     for p in entries {
         if p.is_dir() {
             if depth > 0 {
-                walk_desktop_dir(&p, depth - 1, seen);
+                walk_desktop_dir(apps_dir, &p, depth - 1, seen);
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("desktop") {
-            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            let Some(id) = desktop_file_id(apps_dir, &p) else {
                 continue;
             };
-            if seen.contains_key(fname) {
+            if seen.contains_key(&id) {
                 continue;
             }
-            if let Some(app) = parse_desktop_file_opts(&p, false) {
-                if program_exists(&app.exec) {
-                    seen.insert(app.id.clone(), app);
-                }
-            }
+            // Per XDG Desktop Entry spec, a higher-precedence `.desktop` file (e.g. Hidden=true
+            // or NoDisplay=true in ~/.local/share/applications) MUST shadow the same ID in
+            // lower-precedence directories such as /usr/share/applications. An unreadable
+            // entry (FIFO, device, oversized) still claims its ID so it shadows nothing below.
+            let parsed = read_text_bounded(&p, DESKTOP_FILE_MAX)
+                .and_then(|raw| parse_desktop_entry(&raw, &p, id.clone(), false))
+                .filter(|app| program_exists(&app.exec));
+            seen.insert(id, parsed);
         }
     }
 }
 
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
-    let mut seen: HashMap<String, DesktopApp> = HashMap::new();
+    let mut seen: HashMap<String, Option<DesktopApp>> = HashMap::new();
     for dir in xdg_application_dirs() {
         if dir.is_dir() {
-            walk_desktop_dir(&dir, 4, &mut seen);
+            walk_desktop_dir(&dir, &dir, 4, &mut seen);
         }
     }
     // Include Start Menu's own `Control Panel` launcher in `NFUA System` if present
@@ -772,16 +1006,14 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         if let Some(base) = root.parent() {
             let cp_desk = base.join("menus/applications/nfua-startmenu-control-panel.desktop");
             if cp_desk.is_file() && !seen.contains_key("nfua-startmenu-control-panel.desktop") {
-                if let Some(app) = parse_desktop_file_opts(&cp_desk, false) {
-                    if program_exists(&app.exec) {
-                        seen.insert(app.id.clone(), app);
-                    }
-                }
+                let parsed = parse_desktop_file_opts(&cp_desk, false)
+                    .filter(|app| program_exists(&app.exec));
+                seen.insert("nfua-startmenu-control-panel.desktop".to_string(), parsed);
             }
         }
     }
-    let mut apps: Vec<DesktopApp> = seen.into_values().collect();
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let mut apps: Vec<DesktopApp> = seen.into_values().flatten().collect();
+    apps.sort_by_key(|a| name_sort_key(&a.name));
     apps
 }
 
@@ -801,14 +1033,18 @@ pub fn load_pins() -> HashMap<String, DesktopApp> {
         if !(fname.starts_with("pin-") && fname.ends_with(".desktop")) {
             continue;
         }
-        if let Some(app) = parse_desktop_file_opts(&p, true) {
-            // Check X-NFUA-Pin-Path exists if explicitly specified
-            let target_ok = fs::read_to_string(&p)
-                .ok()
-                .and_then(|raw| {
-                    raw.lines()
-                        .find_map(|l| l.trim().strip_prefix("X-NFUA-Pin-Path="))
-                        .map(|t| t.trim().is_empty() || Path::new(t.trim()).exists())
+        let Some(raw) = read_text_bounded(&p, DESKTOP_FILE_MAX) else {
+            continue;
+        };
+        if let Some(app) = parse_desktop_entry(&raw, &p, fname.to_string(), true) {
+            // Drop a pin whose X-NFUA-Pin-Path target is gone. A target on a share is kept
+            // unchecked: this runs on every open, and a stat there can hang on an offline share.
+            let target_ok = raw
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("X-NFUA-Pin-Path="))
+                .map(|t| {
+                    let t = t.trim();
+                    t.is_empty() || !matches!(mounts::probe(Path::new(t)), Probe::Missing)
                 })
                 .unwrap_or(true);
             if target_ok {
@@ -865,26 +1101,28 @@ pub fn ordered_home_apps_from(
         let ua = usage.get(&a.id).copied().unwrap_or(0);
         let ub = usage.get(&b.id).copied().unwrap_or(0);
         ub.cmp(&ua)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| name_sort_key(&a.name).cmp(&name_sort_key(&b.name)))
     });
     recent.truncate(room);
 
-    // 2. Python MORE backfill (xfce4-terminal, calc, notepad, settings, paint, photoviewer)
-    let more_ids = [
-        "xfce4-terminal.desktop",
-        "nfua-calc.desktop",
-        "nfua-notepad.desktop",
-        "xfce-settings-manager.desktop",
-        "nfua-paint.desktop",
-        "nfua-photoviewer.desktop",
+    // 2. MORE backfill (terminal, calc, notepad, settings, paint, photoviewer). Each slot lists
+    //    alternatives in preference order; the first installed one wins, so a system with both
+    //    the NFUA and the legacy desktop's tool never gets two terminals / two settings apps.
+    let more_ids: [&[&str]; 6] = [
+        &["nfua-terminal.desktop", "xfce4-terminal.desktop"],
+        &["nfua-calc.desktop"],
+        &["nfua-notepad.desktop"],
+        &["nfua-settings.desktop", "xfce-settings-manager.desktop"],
+        &["nfua-paint.desktop"],
+        &["nfua-photoviewer.desktop"],
     ];
     let mut recent_ids: HashSet<&str> = recent.iter().map(|a| a.id.as_str()).collect();
     let target_backfill = room.min(4);
-    for mid in more_ids {
+    for alts in more_ids {
         if recent.len() >= target_backfill {
             break;
         }
-        if let Some(&app) = by_id.get(mid) {
+        if let Some(&app) = alts.iter().find_map(|mid| by_id.get(mid)) {
             if !used_ids.contains(&app.id)
                 && !hidden_ids.contains(&app.id)
                 && recent_ids.insert(app.id.as_str())
@@ -946,7 +1184,7 @@ pub fn app_sub_entries<'a>(
         Vec::new()
     };
 
-    kids.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    kids.sort_by_key(|a| name_sort_key(&a.name));
     let mut seen: HashSet<&str> = HashSet::new();
     let uniq: Vec<&'a DesktopApp> = kids
         .into_iter()
@@ -964,13 +1202,32 @@ pub fn installed_launcher_path(lid: &str) -> Option<PathBuf> {
     if !lid.ends_with(".desktop") || lid.contains('/') {
         return None;
     }
-    for dir in xdg_application_dirs() {
-        let p = dir.join(lid);
-        if p.is_file() {
-            return Some(p);
-        }
+    xdg_application_dirs()
+        .iter()
+        .find_map(|dir| resolve_desktop_id_in(dir, lid, 4))
+}
+
+/// Find the file for desktop-file ID `id` below `dir`, where each `-` may stand for a `/`
+/// (`kde4-foo.desktop` is `kde4-foo.desktop` or `kde4/foo.desktop`). Only real subdirs are
+/// descended, so this costs one `stat` per candidate dir.
+fn resolve_desktop_id_in(dir: &Path, id: &str, depth: usize) -> Option<PathBuf> {
+    let p = dir.join(id);
+    if p.is_file() {
+        return Some(p);
     }
-    None
+    if depth == 0 {
+        return None;
+    }
+    id.match_indices('-').find_map(|(i, _)| {
+        let (head, tail) = (&id[..i], &id[i + 1..]);
+        if head.is_empty() || tail.is_empty() || head == "." || head == ".." {
+            return None;
+        }
+        let sub = dir.join(head);
+        sub.is_dir()
+            .then(|| resolve_desktop_id_in(&sub, tail, depth - 1))
+            .flatten()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -998,10 +1255,20 @@ pub fn pin_id_for(target: &str) -> Option<String> {
     }
     let path = fs::canonicalize(target).ok()?;
     if target.ends_with(".desktop") {
-        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-            if let Some(inst) = installed_launcher_path(fname) {
+        let ids = xdg_application_dirs()
+            .into_iter()
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .filter_map(|d| desktop_file_id(&d, &path));
+        for id in path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .into_iter()
+            .chain(ids)
+        {
+            if let Some(inst) = installed_launcher_path(&id) {
                 if fs::canonicalize(inst).ok().as_deref() == Some(path.as_path()) {
-                    return Some(fname.to_string());
+                    return Some(id);
                 }
             }
         }
@@ -1027,7 +1294,7 @@ pub fn make_pin(target: &str) -> Option<String> {
         let app = parse_desktop_file(&path)?;
         (app.name, app.exec, app.icon)
     } else {
-        (base, format!("xdg-open {quoted}"), "text-x-generic".to_string())
+        (base, format!("xdg-open {quoted}"), recent_file_icon(&path).to_string())
     };
     let dir = pins_dir();
     let _ = fs::create_dir_all(&dir);
@@ -1083,11 +1350,133 @@ pub fn record_usage(app_id: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recent Items File-Type Icon Resolution (path / extension -> freedesktop icon + vector fallback)
+// ---------------------------------------------------------------------------
+
+/// Coarse file-type category used to pick a distinct icon for Recent Items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Pdf,
+    Code,
+    Document,
+    Other,
+}
+
+impl FileKind {
+    pub const ALL: [FileKind; 9] = [
+        FileKind::Folder,
+        FileKind::Image,
+        FileKind::Video,
+        FileKind::Audio,
+        FileKind::Archive,
+        FileKind::Pdf,
+        FileKind::Code,
+        FileKind::Document,
+        FileKind::Other,
+    ];
+
+    /// Classify a filesystem path: real directories are folders, everything else by extension.
+    pub fn from_path(path: &Path) -> Self {
+        if path.is_dir() {
+            return FileKind::Folder;
+        }
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(Self::from_extension)
+            .unwrap_or(FileKind::Other)
+    }
+
+    /// Classify by (case-insensitive) file extension, without the leading dot.
+    pub fn from_extension(ext: &str) -> Self {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "svg" | "avif" | "tif" | "tiff"
+            | "ico" => FileKind::Image,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "m4v" => FileKind::Video,
+            "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" => FileKind::Audio,
+            "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "7z" | "rar" | "bz2" | "iso" | "img"
+            | "deb" | "appimage" => FileKind::Archive,
+            "pdf" => FileKind::Pdf,
+            "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "hpp" | "sh" | "json" | "toml"
+            | "yaml" | "yml" | "xml" | "html" | "css" | "md" => FileKind::Code,
+            "txt" | "log" | "doc" | "docx" | "odt" | "rtf" => FileKind::Document,
+            _ => FileKind::Other,
+        }
+    }
+
+    /// Primary freedesktop icon name (distinct per category).
+    pub fn icon_name(self) -> &'static str {
+        self.icon_candidates()[0]
+    }
+
+    /// Theme icon names tried in priority order before the built-in vector fallback.
+    pub fn icon_candidates(self) -> &'static [&'static str] {
+        match self {
+            FileKind::Folder => &["folder", "inode-directory"],
+            FileKind::Image => &["image-x-generic", "image-png"],
+            FileKind::Video => &["video-x-generic"],
+            FileKind::Audio => &["audio-x-generic"],
+            FileKind::Archive => &["package-x-generic", "application-x-archive"],
+            FileKind::Pdf => &["application-pdf"],
+            FileKind::Code => &["text-x-script", "text-x-source"],
+            FileKind::Document => &["text-x-generic"],
+            FileKind::Other => &["application-octet-stream", "text-x-generic"],
+        }
+    }
+
+    /// Reverse lookup used by the shared icon painter (`draw_app_icon`).
+    pub fn from_icon_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.icon_name() == name)
+    }
+
+    /// Crisp, colourful built-in SVG used when the active icon theme lacks the icon.
+    pub fn fallback_svg(self) -> &'static str {
+        match self {
+            FileKind::Folder => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M3 7a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v2H3z" fill="#d49b2a"/><rect x="3" y="10" width="26" height="17" rx="2" fill="#f2c34b"/><rect x="3" y="10" width="26" height="2.5" rx="1" fill="#ffdf7a"/></svg>"##,
+            FileKind::Image => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="5" width="26" height="22" rx="3" fill="#0e7490"/><rect x="5" y="7" width="22" height="18" rx="1.5" fill="#bae6fd"/><circle cx="21.5" cy="12" r="2.6" fill="#facc15"/><path d="M5 25l7-9 5 6 3-3 7 6z" fill="#0d9488"/><path d="M12 16l5 6-3 3H5z" fill="#2563eb"/></svg>"##,
+            FileKind::Video => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="6" width="26" height="20" rx="3" fill="#7c3aed"/><g fill="#ede9fe"><rect x="5" y="8" width="3" height="3" rx=".5"/><rect x="5" y="14.5" width="3" height="3" rx=".5"/><rect x="5" y="21" width="3" height="3" rx=".5"/><rect x="24" y="8" width="3" height="3" rx=".5"/><rect x="24" y="14.5" width="3" height="3" rx=".5"/><rect x="24" y="21" width="3" height="3" rx=".5"/></g><path d="M13 11v10l8-5z" fill="#fff"/></svg>"##,
+            FileKind::Audio => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="3" width="26" height="26" rx="6" fill="#db2777"/><path d="M13 8l10-2v14.5a3.5 3 0 1 1-2-2.7V10l-6 1.2v11.3a3.5 3 0 1 1-2-2.7z" fill="#fff"/></svg>"##,
+            FileKind::Archive => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M4 10l4-5h16l4 5z" fill="#a16207"/><rect x="4" y="10" width="24" height="18" rx="2" fill="#ca8a04"/><rect x="14" y="10" width="4" height="18" fill="#fde68a"/><rect x="12.5" y="15" width="7" height="5" rx="1" fill="#78350f"/></svg>"##,
+            FileKind::Pdf => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#fff" stroke="#b91c1c" stroke-width="1.5"/><path d="M20 3v6h6" fill="#fecaca" stroke="#b91c1c" stroke-width="1.5"/><rect x="4" y="15" width="18" height="9" rx="1.5" fill="#dc2626"/><path d="M7 22v-5h2a1.5 1.5 0 0 1 0 3H7M12 17v5h1.5a2.5 2.5 0 0 0 0-5zM18 22v-5h3M18 19.5h2.5" fill="none" stroke="#fff" stroke-width="1.1"/></svg>"##,
+            FileKind::Code => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#1e293b"/><path d="M20 3v6h6z" fill="#475569"/><path d="M14 14l-4 4 4 4M19 14l4 4-4 4" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            FileKind::Document => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#fff" stroke="#2563eb" stroke-width="1.5"/><path d="M20 3v6h6" fill="#bfdbfe" stroke="#2563eb" stroke-width="1.5"/><path d="M10.5 14h11M10.5 18h11M10.5 22h7" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round"/></svg>"##,
+            FileKind::Other => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/><path d="M20 3v6h6" fill="#cbd5e1" stroke="#64748b" stroke-width="1.5"/></svg>"##,
+        }
+    }
+}
+
+/// Freedesktop icon name for a Recent Items entry (`image-x-generic`, `folder`, ...).
+pub fn recent_file_icon(path: &Path) -> &'static str {
+    FileKind::from_path(path).icon_name()
+}
+
 #[derive(Debug, Clone)]
 pub struct RecentFile {
     pub path: PathBuf,
     pub title: String,
     pub subtitle: String,
+    /// Decided once when the list is read, so painting never has to stat the path.
+    pub kind: FileKind,
+}
+
+impl RecentFile {
+    pub fn new(path: PathBuf, subtitle: String, kind: FileKind) -> Self {
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        Self {
+            path,
+            title,
+            subtitle,
+            kind,
+        }
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1111,80 +1500,145 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// `(path, mime type)` of every local `file://` bookmark in `recently-used.xbel`, in file order
+/// (oldest first).
+pub fn parse_xbel_bookmarks(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for chunk in raw.split("<bookmark ").skip(1) {
+        let body = chunk.split("</bookmark>").next().unwrap_or(chunk);
+        let Some(rest) = body.split_once("href=\"").map(|(_, r)| r) else {
+            continue;
+        };
+        let Some((uri, _)) = rest.split_once('"') else {
+            continue;
+        };
+        let Some(p) = xml_unescape(uri).strip_prefix("file://").map(percent_decode) else {
+            continue;
+        };
+        let mime = body
+            .split_once("mime-type type=\"")
+            .and_then(|(_, r)| r.split_once('"'))
+            .map(|(m, _)| xml_unescape(m))
+            .unwrap_or_default();
+        out.push((p, mime));
+    }
+    out
+}
+
+/// Recently used files for the menu, newest first.
+///
+/// This runs on every open, on the UI thread, so nothing on a share is ever stat'ed: an
+/// offline share would freeze the menu until the network timeout. Local entries are checked
+/// and dropped when gone. Entries on a share are listed as recorded, without a check, and
+/// their icon comes from the recorded type: hiding them while the share is offline would make
+/// the list change with the network state, the file nearly always still exists, and opening
+/// one that does not gives the opener's normal error. A late background check would instead
+/// make rows vanish under the pointer once the timeout fires.
 pub fn read_recent_files(limit: usize) -> Vec<RecentFile> {
+    read_recent_files_with(
+        &mounts::current(),
+        &paths::xdg_base(XdgKind::Data).join("recently-used.xbel"),
+        &home_dir().join("Documents"),
+        limit,
+    )
+}
+
+fn read_recent_files_with(
+    table: &mounts::MountTable,
+    xbel: &Path,
+    docs: &Path,
+    limit: usize,
+) -> Vec<RecentFile> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
     // 1. Standard XDG recently-used.xbel
-    let xbel = paths::xdg_base(XdgKind::Data).join("recently-used.xbel");
-    if let Ok(raw) = fs::read_to_string(&xbel) {
-        // Parse href="file://..." entries in reverse order (most recently added last in XBEL)
-        let mut uris = Vec::new();
-        for part in raw.split("href=\"file://").skip(1) {
-            if let Some((uri, _)) = part.split_once('"') {
-                uris.push(percent_decode(uri));
-            }
-        }
-        for p_str in uris.into_iter().rev() {
+    if let Some(raw) = read_text_bounded(xbel, 32 * 1024 * 1024) {
+        for (p_str, mime) in parse_xbel_bookmarks(&raw).into_iter().rev() {
             if out.len() >= limit {
                 break;
             }
             let p = PathBuf::from(&p_str);
-            if p.is_file() && seen.insert(p.clone()) {
-                let title = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p_str.clone());
-                let subtitle = p
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                out.push(RecentFile {
-                    path: p,
-                    title,
-                    subtitle,
-                });
+            if seen.contains(&p) {
+                continue;
             }
+            let kind = match mounts::probe_with(table, &p) {
+                Probe::Local(m) if m.is_dir() => FileKind::Folder,
+                Probe::Local(m) if m.is_file() => file_kind_by_name(&p),
+                Probe::Local(_) | Probe::Missing => continue,
+                Probe::Remote if mime == "inode/directory" => FileKind::Folder,
+                Probe::Remote => file_kind_by_name(&p),
+            };
+            seen.insert(p.clone());
+            let subtitle = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.push(RecentFile::new(p, subtitle, kind));
         }
     }
 
-    // 2. Fallback: local files in ~/Documents when XBEL has fewer entries
+    // 2. Fallback: local files in ~/Documents when XBEL has fewer entries. Skipped when
+    //    Documents itself is (or links to) a share.
     if out.len() < limit {
-        let docs = home_dir().join("Documents");
-        if let Ok(rd) = fs::read_dir(&docs) {
+        let rd = if mounts::probe_with(table, docs).is_dir() {
+            fs::read_dir(docs).ok()
+        } else {
+            None
+        };
+        if let Some(rd) = rd {
             let mut entries: Vec<_> = rd
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path();
-                    if p.is_file() {
-                        let mt = e.metadata().ok()?.modified().ok()?;
-                        Some((mt, p))
+                    let ft = e.file_type().ok()?;
+                    let meta = if ft.is_symlink() {
+                        match mounts::probe_with(table, &p) {
+                            Probe::Local(m) => m,
+                            _ => return None,
+                        }
+                    } else if ft.is_file() {
+                        e.metadata().ok()?
                     } else {
-                        None
-                    }
+                        return None;
+                    };
+                    meta.is_file().then_some(())?;
+                    Some((meta.modified().ok()?, p))
                 })
                 .collect();
-            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            entries.sort_by_key(|e| std::cmp::Reverse(e.0));
             for (_, p) in entries {
                 if out.len() >= limit {
                     break;
                 }
                 if seen.insert(p.clone()) {
-                    let title = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    out.push(RecentFile {
-                        path: p,
-                        title,
-                        subtitle: "Documents".into(),
-                    });
+                    let kind = file_kind_by_name(&p);
+                    out.push(RecentFile::new(p, i18n::t(MsgKey::Documents).into(), kind));
                 }
             }
         }
     }
     out
+}
+
+/// File kind from the name alone (for paths already known not to be directories).
+fn file_kind_by_name(path: &Path) -> FileKind {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(FileKind::from_extension)
+        .unwrap_or(FileKind::Other)
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,7 +1682,7 @@ const EMBEDDED_CPANEL_JSON: &str = r#"{
     {"id": "tray", "title": "Notification Area Icons", "category": "appearance", "target": {"app": "nfua-tray"}, "aliases": []},
     {"id": "datetime", "title": "Date and Time", "category": "clock", "target": {"settings": "dateandtime"}, "aliases": ["clock", "time zone"]},
     {"id": "region", "title": "Region", "category": "clock", "target": {"settings": "region"}, "aliases": []},
-    {"id": "ease", "title": "Ease of Access Center", "category": "ease", "target": {"app": "xfce4-accessibility-settings"}, "aliases": ["accessibility"]}
+    {"id": "ease", "title": "Ease of Access Center", "category": "ease", "target": {"settings": "a11y-vision"}, "aliases": ["accessibility"]}
   ]
 }"#;
 
@@ -1430,7 +1884,7 @@ fn load_cpanel_json_value(repo_roots: &[PathBuf]) -> Value {
         cands.push(r.join("nfua-common/nfua_common/data/cpanel.json"));
     }
     for p in cands {
-        if let Ok(raw) = fs::read_to_string(&p) {
+        if let Some(raw) = read_text_bounded(&p, 4 * 1024 * 1024) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 return v;
             }
@@ -1551,7 +2005,7 @@ pub fn load_control_panel() -> Vec<ControlPanelEntry> {
                 if !fid.ends_with(".desktop") || CP_XFCE_DUP_IDS.contains(&fid) {
                     continue;
                 }
-                let Ok(raw) = fs::read_to_string(&p) else {
+                let Some(raw) = read_text_bounded(&p, DESKTOP_FILE_MAX) else {
                     continue;
                 };
                 let is_cp_cat = raw.lines().any(|l| {
@@ -1566,7 +2020,7 @@ pub fn load_control_panel() -> Vec<ControlPanelEntry> {
                 if !is_cp_cat {
                     continue;
                 }
-                if let Some(a) = parse_desktop_file_opts(&p, true) {
+                if let Some(a) = parse_desktop_entry(&raw, &p, fid.to_string(), true) {
                     let nl = a.name.trim().to_lowercase();
                     if CP_XFCE_DUP_NAMES.contains(&nl.as_str()) || !program_exists(&a.exec) {
                         continue;
@@ -1631,12 +2085,11 @@ pub fn category_icon_slug(category: &str) -> &'static str {
         "help" | "education" => "help",
         "internet" | "network" | "nfua os links" => "internet",
         "multimedia" | "audiovideo" => "multimedia",
-        "office" => "office",
-        "settings" => "system",
-        "system" | "nfua administrative tools" | "administrative tools" => {
-            "nfua-administrative-tools"
-        }
+        "nfua administrative tools" | "administrative tools" => "nfua-administrative-tools",
         "nfua system" => "nfua-system",
+        "office" => "office",
+        "settings" => "settings",
+        "system" => "system",
         "lost & found" => "lost-and-found",
         "utilities" | "utility" | "accessories" | "science" | "science & math" => "utilities",
         _ => "utilities",
@@ -1742,6 +2195,20 @@ impl IconCache {
         self.loader.load(icon, target_px)
     }
 
+    /// Load a Recent Items file-type icon: active theme candidates first, then the built-in
+    /// colourful vector fallback so images/videos/etc. never collapse to a plain text sheet.
+    pub fn load_file_kind(&mut self, kind: FileKind, target_px: u32) -> Option<&IconPixmap> {
+        let key = (format!("#filekind:{kind:?}"), target_px);
+        if !self.link_cache.contains_key(&key) {
+            let found = self
+                .loader
+                .load_any(kind.icon_candidates(), target_px)
+                .or_else(|| icon_loader::decode_svg_bytes(kind.fallback_svg().as_bytes(), target_px));
+            self.link_cache.insert(key.clone(), found);
+        }
+        self.link_cache.get(&key).and_then(|o| o.as_ref())
+    }
+
     /// Load bundled NFUA OS Links SVG or active XDG theme icon (`web-browser`, `applications-games`, etc.).
     pub fn load_link_icon(&mut self, icon_name: &str, target_px: u32) -> Option<&IconPixmap> {
         let key = (icon_name.to_string(), target_px);
@@ -1758,7 +2225,8 @@ impl IconCache {
         self.link_cache.get(&key).and_then(|o| o.as_ref())
     }
 
-    /// Load category icon PNG (`<slug>-<colourway>_<px>.png`) from installed NFUA assets or IconLoader.
+    /// Load category icon: bundled NFUA OS 5.0 Titanium Neon SVGs first, then optional
+    /// disk assets (`resolve_category_icon_path`) and XDG icon theme fallback.
     pub fn load_category(
         &mut self,
         category: &str,
@@ -1768,8 +2236,12 @@ impl IconCache {
         let slug = category_icon_slug(category);
         let key = (format!("{slug}-{colourway}"), target_px);
         if !self.cat_cache.contains_key(&key) {
-            let mut found = resolve_category_icon_path(category, colourway, target_px)
-                .and_then(|p| icon_loader::decode_icon_file(&p, target_px));
+            let mut found = crate::category_icons::bundled_category_icon_svg(slug, colourway)
+                .and_then(|svg| icon_loader::decode_svg_bytes(svg.as_bytes(), target_px));
+            if found.is_none() {
+                found = resolve_category_icon_path(category, colourway, target_px)
+                    .and_then(|p| icon_loader::decode_icon_file(&p, target_px));
+            }
             if found.is_none() {
                 let fallback_name = match slug {
                     "development" => "applications-development",
@@ -1778,8 +2250,8 @@ impl IconCache {
                     "internet" => "applications-internet",
                     "multimedia" => "applications-multimedia",
                     "office" => "applications-office",
-                    "system" => "preferences-system",
-                    "nfua-administrative-tools" | "nfua-system" => "applications-system",
+                    "settings" => "preferences-system",
+                    "system" | "nfua-administrative-tools" | "nfua-system" => "applications-system",
                     "help" => "help-contents",
                     _ => "applications-utilities",
                 };
@@ -2154,11 +2626,11 @@ fn parse_searchd_item(item: &Value, default_cat: &str) -> Option<SearchHit> {
         };
         shorten_home_path(&parent)
     } else if kind == "setting" {
-        "Settings".into()
+        i18n::tr("Settings").into()
     } else if kind == "control" {
-        "Control Panel".into()
+        i18n::tr("Control Panel").into()
     } else if kind == "command" {
-        "Run command".into()
+        i18n::tr("Run command").into()
     } else {
         String::new()
     };
@@ -2420,7 +2892,7 @@ fn score_local_candidate(q: &str, qwords: &[&str], primary: &str, secondary: &st
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if s_words.iter().any(|w| *w == q) {
+    if s_words.contains(&q) {
         return 54;
     }
     if s_words.iter().any(|w| w.starts_with(q)) {
@@ -2480,29 +2952,42 @@ pub fn local_search(
     for app in apps {
         let exec_bin = exec_basename(&app.exec);
         let secondary = format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {}",
             app.generic,
             app.comment,
             app.keywords.replace(';', " "),
+            app.search_alt,
             exec_bin,
             app.id.strip_suffix(".desktop").unwrap_or(&app.id),
         );
-        let score = score_local_candidate(&q, &qwords, &app.name, &secondary);
+        // Both the shown and the untranslated name rank as the app's name.
+        let mut score = score_local_candidate(&q, &qwords, &app.name, &secondary);
+        if !app.name_en.is_empty() && app.name_en != app.name {
+            score = score.max(score_local_candidate(&q, &qwords, &app.name_en, &secondary));
+        }
         if score > 0 {
             scored_apps.push((score, app));
         }
     }
-    scored_apps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored_apps.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| name_sort_key(&a.1.name).cmp(&name_sort_key(&b.1.name)))
+    });
 
     let mut scored_settings: Vec<(i32, &NfuaSettingPage)> = Vec::new();
     for page in NFUA_SETTINGS_PAGES {
-        let secondary = format!("{} {} {}", page.subtitle, page.keywords, page.id);
-        let score = score_local_candidate(&q, &qwords, page.title, &secondary);
+        let title_tr = i18n::tr(page.title);
+        let sub_tr = i18n::tr(page.subtitle);
+        let secondary = format!(
+            "{} {} {} {} {}",
+            page.title, page.subtitle, sub_tr, page.keywords, page.id
+        );
+        let score = score_local_candidate(&q, &qwords, title_tr, &secondary);
         if score > 0 {
             scored_settings.push((score, page));
         }
     }
-    scored_settings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    scored_settings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(b.1.title)));
 
     let mut scored_cp: Vec<(i32, &ControlPanelEntry)> = Vec::new();
     for cp in cp_items {
@@ -2511,8 +2996,9 @@ pub fn local_search(
             .first()
             .and_then(|s| Path::new(s).file_name().and_then(|f| f.to_str()))
             .unwrap_or("");
-        let secondary = format!("{} {} {}", cp.keywords, cmd_bin, cp.id);
-        let score = score_local_candidate(&q, &qwords, &cp.name, &secondary);
+        let title_tr = i18n::tr_dyn(&cp.name);
+        let secondary = format!("{} {} {} {}", cp.name, cp.keywords, cmd_bin, cp.id);
+        let score = score_local_candidate(&q, &qwords, title_tr.as_ref(), &secondary);
         if score > 0 {
             scored_cp.push((score, cp));
         }
@@ -2524,7 +3010,7 @@ pub fn local_search(
         let sub = if !app.generic.is_empty() {
             app.generic.clone()
         } else {
-            app.category.clone()
+            i18n::tr_dyn(&app.category).into_owned()
         };
         raw.push(SearchHit {
             kind: "app".into(),
@@ -2546,8 +3032,8 @@ pub fn local_search(
         raw.push(SearchHit {
             kind: "setting".into(),
             group: "Settings".into(),
-            title: page.title.into(),
-            subtitle: page.subtitle.into(),
+            title: i18n::tr(page.title).into(),
+            subtitle: i18n::tr(page.subtitle).into(),
             path_or_id: format!("settings:{}", page.id),
             icon: page.icon.into(),
             argv: vec![bin, "--page".into(), page.id.into()],
@@ -2560,8 +3046,8 @@ pub fn local_search(
         raw.push(SearchHit {
             kind: "control".into(),
             group: "Control Panel".into(),
-            title: cp.name.clone(),
-            subtitle: "Control Panel".into(),
+            title: i18n::tr_dyn(&cp.name).into_owned(),
+            subtitle: i18n::tr("Control Panel").into(),
             path_or_id: cp.id.clone(),
             icon: cp.icon.clone(),
             argv: cp.cmd.clone(),
@@ -2575,6 +3061,21 @@ pub fn local_search(
 
 /// Merge live `nfua-searchd` hits with high-value local Settings / Control Panel / App hits
 /// that aren't already represented (e.g. `"greet"` finds both searchd files/folders AND Sign-in options).
+/// Show indexer app hits under the menu's own (possibly translated) app names: the indexer
+/// stores the untranslated `Name=`, the menu lists the same launcher in the UI language.
+pub fn localize_app_hits(hits: &mut [SearchHit], apps: &[DesktopApp]) {
+    for h in hits.iter_mut().filter(|h| h.kind == "app") {
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(h.path_or_id.trim()))
+        {
+            if app.name != h.title {
+                h.title = app.name.clone();
+            }
+        }
+    }
+}
+
 pub fn merge_searchd_and_local(
     searchd_hits: Vec<SearchHit>,
     local_hits: Vec<SearchHit>,
@@ -2600,15 +3101,30 @@ pub fn merge_searchd_and_local(
     organize_grouped_hits(combined, limit)
 }
 
+/// Terminal used to run `Terminal=true` entries: the NFUA terminal on a fresh install, the
+/// legacy desktop's terminal only when the NFUA one is missing from `PATH`.
+pub fn terminal_program() -> (String, &'static str) {
+    if let Some(p) = find_command("nfua-terminal") {
+        return (p.to_string_lossy().to_string(), "--");
+    }
+    ("xfce4-terminal".to_string(), "-x")
+}
+
+/// Build a command that runs `cmd args…` inside [`terminal_program`].
+pub fn terminal_command(cmd: &str, args: &[String]) -> Command {
+    let (term, flag) = terminal_program();
+    let mut c = Command::new(term);
+    c.arg(flag).arg(cmd).args(args);
+    c
+}
+
 /// Launch a `.desktop` `Exec=` line without a shell. Quoted arguments (`"a b"`, `'a b'` as
 /// written by [`make_pin`]) stay one argv entry; field codes (`%f`, `%U` …) are dropped.
 pub fn spawn_desktop_exec(exec: &str, workdir: &str, terminal: bool) {
     let parts = split_exec_tokens(exec);
     if let Some((cmd, args)) = parts.split_first() {
         let mut c = if terminal {
-            let mut tc = Command::new("xfce4-terminal");
-            tc.arg("-x").arg(cmd).args(args);
-            tc
+            terminal_command(cmd, args)
         } else {
             let mut nc = Command::new(cmd);
             nc.args(args);
@@ -2641,7 +3157,8 @@ pub fn spawn_desktop_exec_as_admin(exec: &str, workdir: &str, terminal: bool) {
         }
     }
     if terminal {
-        c.arg("xfce4-terminal").arg("-x").arg(cmd).args(args);
+        let (term, flag) = terminal_program();
+        c.arg(term).arg(flag).arg(cmd).args(args);
     } else {
         c.arg(cmd).args(args);
     }
@@ -2649,4 +3166,368 @@ pub fn spawn_desktop_exec_as_admin(exec: &str, workdir: &str, terminal: bool) {
         c.current_dir(workdir);
     }
     let _ = paths::spawn_reaped(&mut c);
+}
+
+#[cfg(test)]
+mod hidden_shadow_tests {
+    use super::*;
+
+    #[test]
+    fn user_hidden_override_shadows_system_desktop_entry() {
+        let base = env::temp_dir().join(format!("nfua-sm-shadow-{}", std::process::id()));
+        let user_dir = base.join("user");
+        let sys_dir = base.join("sys");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        fs::write(
+            user_dir.join("debian-xterm.desktop"),
+            "[Desktop Entry]\nType=Application\nName=debian-xterm.desktop\nHidden=true\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("debian-xterm.desktop"),
+            "[Desktop Entry]\nType=Application\nName=XTerm\nExec=/bin/true\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("visible-app.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Visible App\nExec=/bin/true\n",
+        )
+        .unwrap();
+
+        let mut seen: HashMap<String, Option<DesktopApp>> = HashMap::new();
+        walk_desktop_dir(&user_dir, &user_dir, 2, &mut seen);
+        walk_desktop_dir(&sys_dir, &sys_dir, 2, &mut seen);
+        let apps: Vec<DesktopApp> = seen.into_values().flatten().collect();
+
+        assert!(
+            apps.iter().all(|a| a.id != "debian-xterm.desktop"),
+            "Hidden=true in higher-precedence dir must shadow system entry"
+        );
+        assert!(apps.iter().any(|a| a.id == "visible-app.desktop"));
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod desktop_reader_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Foo\nExec=/bin/true\n";
+
+    fn scratch(tag: &str) -> PathBuf {
+        let base = env::temp_dir().join(format!("nfua-sm-reader-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// Run `f` on a thread and fail (instead of hanging the suite) if it blocks.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("desktop reader blocked")
+    }
+
+    fn walk(dir: &Path) -> HashMap<String, Option<DesktopApp>> {
+        let d = dir.to_path_buf();
+        within(move || {
+            let mut seen = HashMap::new();
+            walk_desktop_dir(&d, &d, 4, &mut seen);
+            seen
+        })
+    }
+
+    #[test]
+    fn fifo_named_desktop_does_not_block() {
+        let base = scratch("fifo");
+        let fifo = base.join("x.desktop");
+        let c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&fifo, base.join("via-link.desktop")).unwrap();
+        fs::write(base.join("ok.desktop"), ENTRY).unwrap();
+
+        let seen = walk(&base);
+        assert!(matches!(seen.get("x.desktop"), Some(None)), "FIFO must be skipped");
+        assert!(matches!(seen.get("via-link.desktop"), Some(None)));
+        assert!(matches!(seen.get("ok.desktop"), Some(Some(_))));
+        let f2 = fifo.clone();
+        assert!(within(move || read_text_bounded(&f2, DESKTOP_FILE_MAX)).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_and_device_entries_are_skipped() {
+        let base = scratch("big");
+        let mut big = String::from(ENTRY);
+        big.push_str(&format!("Comment={}\n", "x".repeat(DESKTOP_FILE_MAX as usize)));
+        fs::write(base.join("big.desktop"), big).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", base.join("zero.desktop")).unwrap();
+        let mut edge = String::from(ENTRY);
+        edge.push_str(&"#".repeat(DESKTOP_FILE_MAX as usize - edge.len()));
+        fs::write(base.join("edge.desktop"), &edge).unwrap();
+
+        let seen = walk(&base);
+        assert!(matches!(seen.get("big.desktop"), Some(None)), "oversized file must be skipped");
+        assert!(matches!(seen.get("zero.desktop"), Some(None)), "/dev/zero must be skipped");
+        assert!(matches!(seen.get("edge.desktop"), Some(Some(_))), "a file at the cap is fine");
+        assert!(read_text_bounded(Path::new("/dev/zero"), DESKTOP_FILE_MAX).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subdir_entries_use_the_xdg_desktop_file_id() {
+        let user = scratch("id-user");
+        let sys = scratch("id-sys");
+        fs::create_dir_all(sys.join("kde4")).unwrap();
+        fs::create_dir_all(sys.join("other")).unwrap();
+        fs::write(sys.join("kde4/foo.desktop"), ENTRY).unwrap();
+        fs::write(sys.join("kde4/same.desktop"), ENTRY).unwrap();
+        fs::write(sys.join("other/same.desktop"), ENTRY).unwrap();
+        fs::write(sys.join("kde4/hidden.desktop"), ENTRY).unwrap();
+        // A user override by ID shadows the system subdir entry with the same ID.
+        fs::write(
+            user.join("kde4-hidden.desktop"),
+            "[Desktop Entry]\nType=Application\nName=x\nHidden=true\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            desktop_file_id(&sys, &sys.join("kde4/foo.desktop")).as_deref(),
+            Some("kde4-foo.desktop")
+        );
+        let mut seen = HashMap::new();
+        walk_desktop_dir(&user, &user, 4, &mut seen);
+        walk_desktop_dir(&sys, &sys, 4, &mut seen);
+        let ids: HashSet<String> = seen.into_values().flatten().map(|a| a.id).collect();
+        assert!(ids.contains("kde4-foo.desktop"));
+        // Same file name in two subdirs: two distinct IDs, neither hides the other.
+        assert!(ids.contains("kde4-same.desktop") && ids.contains("other-same.desktop"));
+        assert!(!ids.contains("kde4-hidden.desktop"));
+        assert!(!ids.contains("foo.desktop"));
+
+        assert_eq!(
+            resolve_desktop_id_in(&sys, "kde4-foo.desktop", 4),
+            Some(sys.join("kde4/foo.desktop"))
+        );
+        assert_eq!(resolve_desktop_id_in(&sys, "kde4-nope.desktop", 4), None);
+        let _ = fs::remove_dir_all(&user);
+        let _ = fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn xbel_bookmarks_keep_order_mime_and_unescape() {
+        let raw = r#"<?xml version="1.0"?><xbel>
+<bookmark href="file:///home/u/a%20b.txt" added="1"><info><metadata><mime:mime-type type="text/plain"/></metadata></info></bookmark>
+<bookmark href="https://example.org/x" added="2"></bookmark>
+<bookmark href="file:///mnt/desktop/16TB%20Share/Films" added="3"><info><metadata><mime:mime-type type="inode/directory"/></metadata></info></bookmark>
+<bookmark href="file:///home/u/R&amp;D.pdf" added="4"></bookmark>
+</xbel>"#;
+        let got = parse_xbel_bookmarks(raw);
+        assert_eq!(
+            got,
+            vec![
+                ("/home/u/a b.txt".to_string(), "text/plain".to_string()),
+                ("/mnt/desktop/16TB Share/Films".to_string(), "inode/directory".to_string()),
+                ("/home/u/R&D.pdf".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_files_on_a_share_are_listed_without_a_stat() {
+        let base = scratch("recent");
+        fs::create_dir_all(base.join("home/Documents")).unwrap();
+        fs::create_dir_all(base.join("home/pics")).unwrap();
+        fs::write(base.join("home/notes.txt"), "x").unwrap();
+        fs::write(base.join("home/Documents/doc.odt"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("share/linked.mkv"), base.join("home/Documents/l.mkv"))
+            .unwrap();
+        let url = |p: &Path| format!("file://{}", p.display()).replace(' ', "%20");
+        let xbel = base.join("recently-used.xbel");
+        // The share dir does not exist at all, so any stat there would drop the entry.
+        fs::write(
+            &xbel,
+            format!(
+                r#"<xbel><bookmark href="{}"></bookmark>
+<bookmark href="{}"></bookmark>
+<bookmark href="{}"><mime:mime-type type="inode/directory"/></bookmark>
+<bookmark href="{}"></bookmark>
+<bookmark href="{}"></bookmark></xbel>"#,
+                url(&base.join("home/gone.txt")),
+                url(&base.join("home/notes.txt")),
+                url(&base.join("share/Films 2026")),
+                url(&base.join("share/clip.mp4")),
+                url(&base.join("home/pics")),
+            ),
+        )
+        .unwrap();
+        let table = mounts::MountTable::parse(&format!(
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:9 / {} rw - autofs systemd-1 rw\n",
+            base.join("share").display()
+        ));
+        let got = read_recent_files_with(&table, &xbel, &base.join("home/Documents"), 10);
+        let names: Vec<(&str, FileKind)> = got.iter().map(|f| (f.title.as_str(), f.kind)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("pics", FileKind::Folder),
+                ("clip.mp4", FileKind::Video),
+                ("Films 2026", FileKind::Folder),
+                ("notes.txt", FileKind::Document),
+                // From the Documents fallback; the symlink onto the share is not followed.
+                ("doc.odt", FileKind::Document),
+            ]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod localized_name_tests {
+    use super::*;
+
+    fn parse_in(file: &str, id: &str, locale: &str) -> DesktopApp {
+        parse_desktop_entry_in(
+            file,
+            Path::new("/nonexistent/app.desktop"),
+            id.to_string(),
+            true,
+            locale,
+        )
+        .expect("entry parses")
+    }
+
+    const EXPLORER: &str = "[Desktop Entry]\nType=Application\nName=File Explorer\n\
+        GenericName=File Explorer\nComment=Browse files, folders and drives\n\
+        Exec=nfua-explorer %U\nIcon=folder\n";
+
+    #[test]
+    fn builtin_app_without_name_uk_is_shown_in_ukrainian() {
+        let app = parse_in(EXPLORER, "nfua-explorer.desktop", "uk");
+        assert_eq!(app.name, "Провідник");
+        assert_eq!(app.name_en, "File Explorer");
+        assert_eq!(app.generic, "Провідник");
+        // Untranslated strings stay searchable.
+        assert!(app.search_alt.contains("File Explorer"), "{:?}", app.search_alt);
+        for (file, id, en) in [
+            ("Name=Calculator\nExec=nfua-calc\n", "nfua-calc.desktop", "Calculator"),
+            ("Name=Settings\nExec=nfua-settings\n", "nfua-settings.desktop", "Settings"),
+            ("Name=Task Manager\nExec=nfua-taskmgr\n", "nfua-taskmgr.desktop", "Task Manager"),
+            // Matched by command when the id isn't ours.
+            ("Name=Notepad\nExec=/usr/bin/nfua-notepad %F\n", "notes.desktop", "Notepad"),
+            ("Name=Calculator\nExec=calc\n", "io.github.nfuaos.Calc.desktop", "Calculator"),
+        ] {
+            let app = parse_in(&format!("[Desktop Entry]\nType=Application\n{file}"), id, "uk");
+            assert_ne!(app.name, en, "{id} stays English under Ukrainian");
+            assert_eq!(app.name, i18n::tr_locale("uk", en));
+            assert_eq!(app.name_en, en);
+        }
+    }
+
+    #[test]
+    fn name_uk_in_the_file_wins_and_third_party_apps_are_left_alone() {
+        let with_uk = format!("{EXPLORER}Name[uk]=Мій провідник\nComment[uk]=Файли\n");
+        let app = parse_in(&with_uk, "nfua-explorer.desktop", "uk");
+        assert_eq!(app.name, "Мій провідник");
+        assert_eq!(app.comment, "Файли");
+        assert!(app.search_alt.contains("Browse files"));
+
+        // A third-party app named like one of ours keeps its own (English) name...
+        let other = "[Desktop Entry]\nType=Application\nName=Settings\nExec=othersettings\n";
+        let app = parse_in(other, "org.example.Settings.desktop", "uk");
+        assert_eq!(app.name, "Settings");
+        assert!(app.search_alt.is_empty());
+        // ...unless it ships its own translation.
+        let app = parse_in(
+            &format!("{other}Name[uk_UA]=Налаштування прикладу\n"),
+            "org.example.Settings.desktop",
+            "uk",
+        );
+        assert_eq!(app.name, "Налаштування прикладу");
+    }
+
+    #[test]
+    fn english_ui_keeps_english_names() {
+        let with_uk = format!("{EXPLORER}Name[uk]=Мій провідник\n");
+        let app = parse_in(&with_uk, "nfua-explorer.desktop", "en");
+        assert_eq!(app.name, "File Explorer");
+        assert_eq!(app.name_en, "File Explorer");
+        assert!(app.search_alt.is_empty());
+    }
+
+    #[test]
+    fn locale_keys_follow_xdg_matching_order() {
+        assert_eq!(desktop_locale_keys("uk"), vec!["uk"]);
+        assert_eq!(desktop_locale_keys("pt-BR"), vec!["pt_BR", "pt"]);
+        assert_eq!(desktop_locale_keys("zh-Hans"), vec!["zh_CN", "zh"]);
+        let file = "[Desktop Entry]\nType=Application\nName=Viewer\nExec=viewer\n\
+            Name[pt_BR@x]=ignored-mod\nName[pt]=Visualizador PT\nName[pt_BR]=Visualizador BR\n";
+        assert_eq!(parse_in(file, "viewer.desktop", "pt-BR").name, "Visualizador BR");
+        assert_eq!(parse_in(file, "viewer.desktop", "pt").name, "Visualizador PT");
+        assert_eq!(parse_in(file, "viewer.desktop", "de").name, "Viewer");
+    }
+
+    #[test]
+    fn desktop_action_names_are_translated_too() {
+        let file = "[Desktop Entry]\nType=Application\nName=Viewer\nExec=viewer\nActions=new;\n\
+            [Desktop Action new]\nName=New window\nName[uk]=Нове вікно перегляду\nExec=viewer --new\n";
+        let app = parse_in(file, "viewer.desktop", "uk");
+        assert_eq!(app.actions[0].name, "Нове вікно перегляду");
+        let app = parse_in(file, "viewer.desktop", "en");
+        assert_eq!(app.actions[0].name, "New window");
+    }
+
+    #[test]
+    fn search_matches_both_names_and_shows_the_translated_one() {
+        let apps = vec![
+            parse_in(EXPLORER, "nfua-explorer.desktop", "uk"),
+            parse_in(
+                "[Desktop Entry]\nType=Application\nName=Calculator\nExec=nfua-calc\n",
+                "nfua-calc.desktop",
+                "uk",
+            ),
+        ];
+        for q in ["провід", "Провідник", "file explorer", "explorer"] {
+            let hits = local_search(&apps, &[], q, 10);
+            let first = hits.iter().find(|h| h.kind == "app").unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(first.title, "Провідник", "query {q:?}");
+            assert_eq!(first.path_or_id, "nfua-explorer.desktop");
+        }
+        let hits = local_search(&apps, &[], "calculator", 10);
+        assert_eq!(hits.iter().find(|h| h.kind == "app").unwrap().title, "Калькулятор");
+
+        // Indexer hits carry the untranslated name; the menu shows its own.
+        let mut sd = vec![SearchHit {
+            kind: "app".into(),
+            group: "Programs".into(),
+            title: "File Explorer".into(),
+            subtitle: String::new(),
+            path_or_id: "nfua-explorer.desktop".into(),
+            icon: String::new(),
+            argv: Vec::new(),
+            terminal: false,
+            searchd_key: String::new(),
+            from_searchd: true,
+        }];
+        localize_app_hits(&mut sd, &apps);
+        assert_eq!(sd[0].title, "Провідник");
+    }
+
+    #[test]
+    fn ukrainian_names_sort_in_alphabet_order() {
+        let mut names = vec!["Їжак", "Яблуко", "Ґанок", "Дім", "Інструменти", "Гра", "Єнот", "Жук", "Calc", "Йод"];
+        names.sort_by_key(|n| name_sort_key(n));
+        assert_eq!(
+            names,
+            vec!["Calc", "Гра", "Ґанок", "Дім", "Єнот", "Жук", "Інструменти", "Їжак", "Йод", "Яблуко"]
+        );
+        // Case-insensitive.
+        assert_eq!(name_sort_key("ПРОВІДНИК"), name_sort_key("провідник"));
+    }
 }

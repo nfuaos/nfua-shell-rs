@@ -40,6 +40,7 @@ const POWER_WORDS: &[&str] = &[
     "pm-suspend-hybrid",
     "telinit",
     "logoff",
+    "restart",
 ];
 
 const POWER_VERBS: &[&str] = &[
@@ -991,7 +992,12 @@ fn is_var_assign(word: &str) -> bool {
 }
 
 fn needs_shell(line: &str, words: &[String], ops: &[String]) -> bool {
-    if !ops.is_empty() || line.contains('`') || line.contains("$(") {
+    if !ops.is_empty()
+        || line.contains('`')
+        || line.contains("$(")
+        || line.contains("${")
+        || line.contains(['\n', '\r'])
+    {
         return true;
     }
     if let Some(first) = words.first() {
@@ -1059,19 +1065,80 @@ fn looks_like_duration(w: &str) -> bool {
     !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
+fn normalize_shell_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if !matches!(c, '\'' | '"' | '\\') {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    Path::new(&out)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&out)
+        .to_string()
+}
+
+fn is_shell_c_flag(flag: &str) -> bool {
+    if flag == "-c" {
+        return true;
+    }
+    flag.starts_with('-')
+        && !flag.starts_with("--")
+        && flag.len() >= 2
+        && flag[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        && flag[1..].contains('c')
+}
+
+fn shell_line_has_power(line: &str, depth: usize) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    let (words, _) = split_line(line);
+    if power_hit(&words, depth + 1) {
+        return true;
+    }
+    // Scan raw command-like segments including backticks, $(...), ${...}, and \quoted commands
+    for seg in line.split(['`', '(', ')', '{', '}', ';', '|', '&', '\n', '\r', '$']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let seg_words: Vec<String> = trimmed.split_whitespace().map(normalize_shell_token).collect();
+        if seg_words.is_empty() {
+            continue;
+        }
+        if seg_words.iter().any(|w| POWER_WORDS.contains(&w.as_str())) {
+            let head = seg_words[0].as_str();
+            if POWER_WORDS.contains(&head)
+                || seg_words
+                    .iter()
+                    .any(|w| WRAPPERS.contains(&w.as_str()) || SHELLS.contains(&w.as_str()))
+            {
+                return true;
+            }
+        }
+        if seg_words.iter().any(|w| POWER_CTL.contains(&w.as_str()))
+            && seg_words.iter().any(|w| POWER_VERBS.contains(&w.as_str()))
+        {
+            return true;
+        }
+        if seg_words.iter().any(|w| w == "init")
+            && seg_words.iter().any(|w| w == "0" || w == "6")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn power_hit(words: &[String], depth: usize) -> bool {
     let cmds = command_words(words);
     let names: Vec<String> = cmds
         .iter()
-        .map(|w| {
-            Path::new(w)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(w)
-                .to_ascii_lowercase()
-        })
+        .map(|w| normalize_shell_token(w))
         .collect();
-    let lowered: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let lowered: Vec<String> = words.iter().map(|w| normalize_shell_token(w)).collect();
 
     for n in &names {
         if POWER_WORDS.contains(&n.as_str()) {
@@ -1086,14 +1153,9 @@ fn power_hit(words: &[String], depth: usize) -> bool {
             return true;
         }
     }
-    let any_power_word = words.iter().any(|w| {
-        let b = Path::new(w)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(w)
-            .to_ascii_lowercase();
-        POWER_WORDS.contains(&b.as_str())
-    });
+    let any_power_word = words
+        .iter()
+        .any(|w| POWER_WORDS.contains(&normalize_shell_token(w).as_str()));
     if any_power_word
         && names
             .iter()
@@ -1102,15 +1164,24 @@ fn power_hit(words: &[String], depth: usize) -> bool {
         return true;
     }
     if depth < 3 {
-        for i in 0..words.len().saturating_sub(2) {
-            let b = Path::new(&words[i])
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&words[i]);
-            if SHELLS.contains(&b) && matches!(words[i + 1].as_str(), "-c" | "-lc" | "-ic") {
-                let (inner, _) = split_line(&words[i + 2]);
-                if power_hit(&inner, depth + 1) {
-                    return true;
+        for i in 0..words.len() {
+            let b = normalize_shell_token(&words[i]);
+            if SHELLS.contains(&b.as_str()) {
+                for j in (i + 1)..words.len() {
+                    if is_shell_c_flag(&words[j]) {
+                        for arg in &words[j + 1..] {
+                            if arg != "--" && !arg.starts_with('-') {
+                                if shell_line_has_power(arg, depth + 1) {
+                                    return true;
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if !words[j].starts_with('-') {
+                        break;
+                    }
                 }
             }
         }
@@ -1620,7 +1691,7 @@ fn known_name(line: &str, words: &[String], ctx: &mut Context, text: &str) -> Op
             if joined.starts_with("\\\\") || joined.starts_with("//") {
                 match smb_path(&joined, ctx) {
                     Ok(p) => argv.push(p),
-                    Err(fail) => return Some(fail),
+                    Err(fail) => return Some(*fail),
                 }
             } else {
                 argv.push(expand_path(unquote(&joined), ctx));
@@ -1701,11 +1772,11 @@ fn host_names(ctx: &Context) -> HashMap<String, String> {
     names
 }
 
-fn smb_path(text: &str, ctx: &Context) -> Result<String, ResolveResult> {
+fn smb_path(text: &str, ctx: &Context) -> Result<String, Box<ResolveResult>> {
     let t = unquote(text).replace('\\', "/");
     let stripped = t.trim_start_matches('/');
     if stripped.is_empty() || !t.starts_with("//") {
-        return Err(not_found(text, None));
+        return Err(Box::new(not_found(text, None)));
     }
     let mut segs = stripped.splitn(3, '/');
     let host = segs.next().unwrap_or("").to_ascii_lowercase();
@@ -1723,7 +1794,7 @@ fn smb_path(text: &str, ctx: &Context) -> Result<String, ResolveResult> {
         })
         .collect();
     if mounts.is_empty() {
-        return Err(not_found(text, None));
+        return Err(Box::new(not_found(text, None)));
     }
     let Some(share) = share_opt else {
         let parents: HashSet<String> = mounts
@@ -1737,7 +1808,7 @@ fn smb_path(text: &str, ctx: &Context) -> Result<String, ResolveResult> {
         if parents.len() == 1 {
             return Ok(parents.into_iter().next().unwrap());
         }
-        return Err(not_found(text, None));
+        return Err(Box::new(not_found(text, None)));
     };
     let share_low = share.to_ascii_lowercase();
     for (_h, s, mnt) in mounts {
@@ -1748,7 +1819,7 @@ fn smb_path(text: &str, ctx: &Context) -> Result<String, ResolveResult> {
             });
         }
     }
-    Err(not_found(text, None))
+    Err(Box::new(not_found(text, None)))
 }
 
 fn scheme_handler(scheme: &str, ctx: &mut Context) -> bool {
@@ -2087,7 +2158,7 @@ pub fn resolve(text: &str, ctx: &mut Context) -> ResolveResult {
                     }
                 }
             }
-            Err(fail) => fail,
+            Err(fail) => *fail,
         };
     }
 
@@ -2142,14 +2213,15 @@ pub fn resolve(text: &str, ctx: &mut Context) -> ResolveResult {
     }
     let shell = needs_shell(&line, &words, &ops);
 
-    // Power-word interception (even inside sudo / sh -c / shell pipelines)
+    // Power-word interception (even inside sudo / sh -c / shell pipelines / substitutions)
     let first_low = Path::new(&words[0])
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&words[0])
         .to_ascii_lowercase();
     let first_stem = first_low.rsplit_once('.').map(|(a, _)| a).unwrap_or(&first_low);
-    if !matches!(first_stem, "shutdown" | "logoff" | "restart") && power_hit(&words, 0) {
+    let allow_known_power_alias = !shell && matches!(first_stem, "shutdown" | "logoff" | "restart");
+    if !allow_known_power_alias && (power_hit(&words, 0) || (shell && shell_line_has_power(&line, 0))) {
         return power_res("box", ctx, text, &[]);
     }
 
@@ -2202,6 +2274,9 @@ pub fn resolve(text: &str, ctx: &mut Context) -> ResolveResult {
 
     // Shell line
     if shell {
+        if shell_line_has_power(&line, 0) {
+            return power_res("box", ctx, text, &[]);
+        }
         let cmds = command_words(&words);
         let head = cmds.first().map(String::as_str).unwrap_or(&words[0]);
         if SHELL_WORDS.contains(&head) || head.starts_with('(') || is_var_assign(head) {
@@ -2307,6 +2382,58 @@ pub fn quote_path(p: &str) -> String {
     format!("\"{p}\"")
 }
 
+fn is_elevated_result(res: &ResolveResult) -> bool {
+    if res.extra.get("elevated").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    const ELEVATION_TOOLS: &[&str] = &["pkexec", "sudo", "doas", "run0"];
+    const TERMINALS: &[&str] = &[
+        "nfua-terminal", "xfce4-terminal", "gnome-terminal", "konsole", "xterm",
+        "alacritty", "kitty", "wezterm", "foot", "tilix", "terminator",
+    ];
+    let mut i = 0usize;
+    while i < res.argv.len() {
+        let base = Path::new(&res.argv[i])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&res.argv[i])
+            .to_ascii_lowercase();
+        if ELEVATION_TOOLS.contains(&base.as_str()) {
+            return true;
+        }
+        if SHELLS.contains(&base.as_str()) {
+            for j in (i + 1)..res.argv.len() {
+                if is_shell_c_flag(&res.argv[j]) {
+                    if let Some(script) = res.argv.get(j + 1) {
+                        let (w, _) = split_line(script);
+                        if command_words(&w).iter().any(|c| {
+                            let cb = normalize_shell_token(c);
+                            ELEVATION_TOOLS.contains(&cb.as_str())
+                        }) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+            break;
+        }
+        if WRAPPERS.contains(&base.as_str()) || TERMINALS.contains(&base.as_str()) {
+            i += 1;
+            while i < res.argv.len()
+                && (res.argv[i].starts_with('-')
+                    || is_var_assign(&res.argv[i])
+                    || (base == "timeout" && looks_like_duration(&res.argv[i])))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    false
+}
+
 /// Launch a resolved result detached in a new session, honoring `NFUA_RUN_DRYRUN` / `force_dry_run`.
 pub fn launch_result(res: &ResolveResult, force_dry_run: bool) -> Result<(), String> {
     if res.argv.is_empty() {
@@ -2339,6 +2466,10 @@ pub fn launch_result(res: &ResolveResult, force_dry_run: bool) -> Result<(), Str
             }
         }
         return Ok(());
+    }
+
+    if nfua_common_rs::paths::in_automation() && is_elevated_result(res) {
+        return Err(crate::elevate::AUTOMATION_REFUSAL.into());
     }
 
     let mut cmd = Command::new(&res.argv[0]);
@@ -2422,5 +2553,55 @@ mod tests {
         assert_eq!(quote_path("/usr/bin/ls"), "/usr/bin/ls");
         assert_eq!(quote_path("/home/u/My Docs/a.txt"), "\"/home/u/My Docs/a.txt\"");
         assert_eq!(quote_path("/tmp/a$b"), "'/tmp/a$b'");
+    }
+
+    #[test]
+    fn test_laser41_shell_poweroff_and_launch_elevation_block() {
+        let mut ctx = Context::new();
+        for sneaky in [
+            "shutdown; true",
+            "reboot && echo hi",
+            "restart && echo hi",
+            "echo $(poweroff)",
+            "echo \"$(reboot)\"",
+            "echo `poweroff`",
+            "bash -ec 'poweroff'",
+            "sh -e -c 'systemctl poweroff'",
+            "FOO=${BAR:-1} && /sbin/shutdown -h now",
+        ] {
+            let r = resolve(sneaky, &mut ctx);
+            if r.ok {
+                assert_eq!(r.kind, "power", "must intercept {sneaky:?}, got {r:?}");
+                assert!(!r.argv.iter().any(|a| a.contains("poweroff") || a.contains("reboot")), "{sneaky:?}: {:?}", r.argv);
+            } else {
+                assert_eq!(r.kind, "unavailable", "must intercept {sneaky:?}, got {r:?}");
+            }
+        }
+
+        // Direct elevation / pkexec inside launch_result MUST fail in automation when not dry-run
+        let prev_dry = env::var("NFUA_RUN_DRYRUN").ok();
+        let prev_auto = env::var("NFUA_AUTOMATION").ok();
+        env::remove_var("NFUA_RUN_DRYRUN");
+        env::set_var("NFUA_AUTOMATION", "1");
+        let elev = ok_res(
+            "command",
+            vec!["pkexec".into(), "true".into()],
+            &ctx,
+            "pkexec true",
+            false,
+            Map::new(),
+        );
+        assert_eq!(launch_result(&elev, false).unwrap_err(), crate::elevate::AUTOMATION_REFUSAL);
+        let sh_sudo = ok_res(
+            "shell",
+            vec!["sh".into(), "-c".into(), "sudo true".into()],
+            &ctx,
+            "sh -c 'sudo true'",
+            false,
+            Map::new(),
+        );
+        assert_eq!(launch_result(&sh_sudo, false).unwrap_err(), crate::elevate::AUTOMATION_REFUSAL);
+        match prev_dry { Some(v) => env::set_var("NFUA_RUN_DRYRUN", v), None => env::remove_var("NFUA_RUN_DRYRUN") }
+        match prev_auto { Some(v) => env::set_var("NFUA_AUTOMATION", v), None => env::remove_var("NFUA_AUTOMATION") }
     }
 }

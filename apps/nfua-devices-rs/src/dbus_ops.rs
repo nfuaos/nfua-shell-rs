@@ -8,7 +8,7 @@
 
 use crate::cups::{UnitState, ALL_UNITS, ON_UNITS};
 use crate::gate;
-use nfua_common_rs::{config, paths};
+use nfua_common_rs::{config, i18n, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -47,21 +47,90 @@ const AVAHI_SERVER: &str = "org.freedesktop.Avahi.Server";
 const AVAHI_SERVER2: &str = "org.freedesktop.Avahi.Server2";
 const AVAHI_BROWSER: &str = "org.freedesktop.Avahi.ServiceBrowser";
 const AVAHI_TYPES: &[&str] = &["_ipps._tcp", "_ipp._tcp"];
+pub const MAX_FOUND_PRINTERS: usize = 64;
+
+fn raw_fake_bus_addr() -> Option<String> {
+    env::var(ENV_SYSTEM_BUS)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn is_real_system_bus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.starts_with("system:")
+    {
+        return true;
+    }
+    for entry in trimmed.split(';') {
+        let entry = entry.trim();
+        let first = entry.split(',').next().unwrap_or("").trim();
+        if matches!(
+            first,
+            "unix:path=/run/dbus/system_bus_socket"
+                | "unix:path=/var/run/dbus/system_bus_socket"
+                | "/run/dbus/system_bus_socket"
+                | "/var/run/dbus/system_bus_socket"
+        ) {
+            return true;
+        }
+        if let Some((_, rest)) = entry.split_once(':') {
+            for kv in rest.split(',') {
+                if let Some(p) = kv.trim().strip_prefix("path=") {
+                    let p = p.trim();
+                    if p == "/run/dbus/system_bus_socket" || p == "/var/run/dbus/system_bus_socket"
+                    {
+                        return true;
+                    }
+                    if let Ok(canon) = fs::canonicalize(p) {
+                        if canon == std::path::Path::new("/run/dbus/system_bus_socket")
+                            || canon == std::path::Path::new("/var/run/dbus/system_bus_socket")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn valid_fake_bus_addr() -> Option<String> {
+    if !gate::in_harness() {
+        return None;
+    }
+    let addr = raw_fake_bus_addr()?;
+    if addr.chars().any(char::is_control) || is_real_system_bus_address(&addr) {
+        return None;
+    }
+    Some(addr)
+}
 
 pub fn is_fake_bus() -> bool {
-    env::var(ENV_SYSTEM_BUS)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
+    valid_fake_bus_addr().is_some()
 }
 
 pub fn connect_system() -> Result<Connection, String> {
-    if let Ok(addr) = env::var(ENV_SYSTEM_BUS) {
-        if !addr.is_empty() {
-            return zbus::blocking::connection::Builder::address(addr.as_str())
-                .map_err(|e| format!("the stand-in bus cannot be reached: {e}"))?
-                .build()
-                .map_err(|e| format!("the stand-in bus cannot be reached: {e}"));
+    if let Some(raw) = raw_fake_bus_addr() {
+        if !gate::in_harness() {
+            return Err(
+                "stand-in system bus ($NFUA_DEVICES_SYSTEM_BUS) is only allowed inside a test harness"
+                    .to_string(),
+            );
         }
+        if raw.chars().any(char::is_control) || is_real_system_bus_address(&raw) {
+            return Err(
+                "stand-in system bus ($NFUA_DEVICES_SYSTEM_BUS) cannot target the real system bus"
+                    .to_string(),
+            );
+        }
+        return zbus::blocking::connection::Builder::address(raw.as_str())
+            .map_err(|e| format!("the stand-in bus cannot be reached: {e}"))?
+            .build()
+            .map_err(|e| format!("the stand-in bus cannot be reached: {e}"));
     }
     if gate::in_harness() {
         return Err("inside a test harness the real system bus is never used".to_string());
@@ -534,7 +603,8 @@ pub fn udisks_state() -> DisksState {
     };
 
     let mut raw_drives: HashMap<String, &HashMap<String, OwnedValue>> = HashMap::new();
-    let mut blocks: Vec<(String, &HashMap<String, HashMap<String, OwnedValue>>)> = Vec::new();
+    type UdisksIfaces<'a> = &'a HashMap<String, HashMap<String, OwnedValue>>;
+    let mut blocks: Vec<(String, UdisksIfaces<'_>)> = Vec::new();
     for (p, ifaces) in &objs {
         let ps = p.to_string();
         if let Some(d) = ifaces.get(UDISKS_DRIVE) {
@@ -876,7 +946,8 @@ pub fn merge_found(found: Vec<FoundPrinter>) -> Vec<FoundPrinter> {
         }
     }
     let mut list: Vec<FoundPrinter> = out.into_values().collect();
-    list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    list.sort_by_key(|a| a.name.to_ascii_lowercase());
+    list.truncate(MAX_FOUND_PRINTERS);
     list
 }
 
@@ -897,7 +968,7 @@ fn resolve_avahi_service(
             &(iface, proto, name, stype, domain, 0i32, 0u32),
         )
         .ok()?;
-    let (_i, _p, rname, rstype, _dom, host, _ap, address, port, txt, _flags): (
+    type AvahiServiceReply = (
         i32,
         i32,
         String,
@@ -909,23 +980,36 @@ fn resolve_avahi_service(
         u16,
         Vec<Vec<u8>>,
         u32,
-    ) = rep.body().deserialize().ok()?;
+    );
+    let (_i, _p, rname, rstype, _dom, host, _ap, address, port, txt, _flags): AvahiServiceReply =
+        rep.body().deserialize().ok()?;
     Some(build_found_entry(&rname, &rstype, &host, &address, port, &txt))
 }
 
 pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
     let conn = connect_system()?;
     if !has_owner(&conn, AVAHI_DEST) {
+        let _ = conn.close();
         return Err("the zero-config service (Avahi) does not run".to_string());
     }
 
-    let rule = zbus::MatchRule::builder()
+    let rule = match zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(AVAHI_BROWSER)
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None)
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(b) => b.build(),
+        Err(e) => {
+            let _ = conn.close();
+            return Err(e.to_string());
+        }
+    };
+    let iter = match zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(256)) {
+        Ok(it) => it,
+        Err(e) => {
+            let _ = conn.close();
+            return Err(e.to_string());
+        }
+    };
 
     let mut paths: HashSet<String> = HashSet::new();
     for &t in AVAHI_TYPES {
@@ -943,6 +1027,11 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
             }
         }
     }
+    if paths.is_empty() {
+        drop(iter);
+        let _ = conn.close();
+        return Ok(Vec::new());
+    }
 
     let mut items: HashMap<(String, String), (i32, i32, String)> = HashMap::new();
     let mut done: HashSet<String> = HashSet::new();
@@ -950,7 +1039,7 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
     let expected = paths.len();
     let paths_clone = paths.clone();
 
-    std::thread::spawn(move || {
+    let reader_handle = std::thread::spawn(move || {
         for msg_res in iter {
             let Ok(msg) = msg_res else { break };
             let path = msg
@@ -961,15 +1050,8 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
             if !paths_clone.contains(&path) {
                 continue;
             }
-            let is_done = matches!(
-                msg.header().member().map(|m| m.as_str()),
-                Some("AllForNow" | "Failure")
-            );
             if tx.send(msg).is_err() {
                 break;
-            }
-            if is_done {
-                // Receiver tracks total done count and drops rx when complete.
             }
         }
     });
@@ -994,7 +1076,10 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
                         if let Ok((iface, proto, sname, stype, domain, _flags)) =
                             msg.body().deserialize::<(i32, i32, String, String, String, u32)>()
                         {
-                            items.entry((sname, stype)).or_insert((iface, proto, domain));
+                            let key = (sname, stype);
+                            if items.contains_key(&key) || items.len() < MAX_FOUND_PRINTERS {
+                                items.entry(key).or_insert((iface, proto, domain));
+                            }
                         }
                     }
                     Some("AllForNow" | "Failure") => {
@@ -1007,6 +1092,7 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    drop(rx);
 
     for p in &paths {
         let _ = conn.call_method(Some(AVAHI_DEST), p.as_str(), Some(AVAHI_BROWSER), "Free", &());
@@ -1014,10 +1100,17 @@ pub fn avahi_browse(timeout: Duration) -> Result<Vec<FoundPrinter>, String> {
 
     let mut found = Vec::new();
     for ((name, stype), (iface, proto, domain)) in items {
+        if found.len() >= MAX_FOUND_PRINTERS {
+            break;
+        }
         if let Some(entry) = resolve_avahi_service(&conn, iface, proto, &name, &stype, &domain) {
             found.push(entry);
         }
     }
+
+    // Close the D-Bus socket so the reader thread unblocks from MessageIterator::next() and joins.
+    let _ = conn.close();
+    let _ = reader_handle.join();
     Ok(merge_found(found))
 }
 
@@ -1088,23 +1181,40 @@ pub fn mark_first_time(printers: &[FoundPrinter]) -> Vec<FoundPrinter> {
 }
 
 pub fn notify_body(p: &FoundPrinter, printing_on: bool, has_queue: bool) -> String {
-    let where_str = if p.usb { "on USB" } else { "on the network" };
-    if has_queue {
-        format!("Found {where_str} and set up: it is ready to print.")
-    } else if printing_on {
-        format!("Found {where_str}. Open {TITLE} to add it with one click.")
+    let where_key = if p.usb { "on USB" } else { "on the network" };
+    let title = i18n::tr(TITLE);
+    if i18n::current_locale() == "en" {
+        if has_queue {
+            format!("Found {where_key} and set up: it is ready to print.")
+        } else if printing_on {
+            format!("Found {where_key}. Open {title} to add it with one click.")
+        } else {
+            format!("Found {where_key}. Open {title} and turn on printing to use it.")
+        }
     } else {
-        format!("Found {where_str}. Open {TITLE} and turn on printing to use it.")
+        let where_tr = i18n::tr(where_key);
+        let found_tr = i18n::tr("Found");
+        if has_queue {
+            format!("{found_tr} ({where_tr}) — {}", i18n::tr("Ready"))
+        } else if printing_on {
+            format!("{found_tr} ({where_tr}) — {title}: {}", i18n::tr("Add this printer"))
+        } else {
+            format!(
+                "{found_tr} ({where_tr}) — {title}: {}",
+                i18n::tr("Turn on printing")
+            )
+        }
     }
 }
 
 pub fn send_notification(summary: &str, text: &str) -> u32 {
-    notify(summary, text, &["default", "Open"])
+    let open_lbl = i18n::tr("Open");
+    notify(summary, text, &["default", open_lbl])
 }
 
 /// A notification without an action, for processes that exit right after sending it.
 pub fn send_notification_plain(summary: &str, text: &str) -> u32 {
-    notify_full(TITLE, APP, summary, text, &[])
+    notify_full(i18n::tr(TITLE), APP, summary, text, &[])
 }
 
 /// A desktop notification with an explicit app name and icon name (e.g. hotplug toasts).
@@ -1118,7 +1228,7 @@ pub fn send_notification_with_icon(
 }
 
 fn notify(summary: &str, text: &str, actions: &[&str]) -> u32 {
-    notify_full(TITLE, APP, summary, text, actions)
+    notify_full(i18n::tr(TITLE), APP, summary, text, actions)
 }
 
 fn notify_full(
@@ -1170,7 +1280,11 @@ pub fn notify_printers_found(
     let new = mark_first_time(found);
     for p in &new {
         let k = printer_seen_key(p);
-        let summary = format!("Printer ready: {}", p.name);
+        let summary = if i18n::current_locale() == "en" {
+            format!("Printer ready: {}", p.name)
+        } else {
+            format!("{} ({}): {}", i18n::tr("Printer"), i18n::tr("Ready"), p.name)
+        };
         let text = notify_body(p, printing_on, queued_ids.contains(&k));
         send_notification(&summary, &text);
     }
@@ -1220,5 +1334,31 @@ mod tests {
         );
         assert!(e.usb);
         assert_eq!(e.uri, "ipp://localhost:60000/ipp/print");
+    }
+
+    #[test]
+    fn test_merge_found_caps_discovered_printers() {
+        let printers: Vec<FoundPrinter> = (0..(MAX_FOUND_PRINTERS + 20))
+            .map(|i| {
+                build_found_entry(
+                    &format!("NetPrinter-{i:03}"),
+                    "_ipp._tcp",
+                    "net.local.",
+                    "192.0.2.10",
+                    631,
+                    &[b"rp=ipp/print".to_vec()],
+                )
+            })
+            .collect();
+        let merged = merge_found(printers);
+        assert_eq!(merged.len(), MAX_FOUND_PRINTERS);
+    }
+
+    #[test]
+    fn test_real_bus_rejected_by_stand_in_validation() {
+        assert!(is_real_system_bus_address("unix:path=/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("unix:guid=abc,path=/var/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("system:foo"));
+        assert!(!is_real_system_bus_address("unix:path=/tmp/fake-devices-bus"));
     }
 }

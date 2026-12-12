@@ -262,14 +262,12 @@ pub fn fill_rounded_rect(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, 
 /// Stroke an antialiased rounded rectangle outline (`thickness` in physical pixels).
 pub fn stroke_rounded_rect(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     r: i32,
     thickness: i32,
     rgb: (u8, u8, u8),
 ) {
+    let (x, y, w, h) = rect;
     if w <= 0 || h <= 0 || thickness <= 0 {
         return;
     }
@@ -388,7 +386,7 @@ pub fn stroke_rounded_rect_clipped(
         return;
     }
     if y >= clip_y0 && y + h <= clip_y1 {
-        stroke_rounded_rect(surf, x, y, w, h, r, thickness, rgb);
+        stroke_rounded_rect(surf, (x, y, w, h), r, thickness, rgb);
         return;
     }
     let r = r.min(w / 2).min(h / 2).max(0);
@@ -593,6 +591,8 @@ pub fn draw_cube_icon(surf: &mut ShmSurface, x: i32, y: i32, size: i32, rgb: (u8
     draw_line(surf, cx, my, cx, by, st, rgb);
 }
 
+pub type CheckboxColors = ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8));
+
 /// Draw a crisp modern rounded checkbox (matching NFUA theme box_bg/box_border + accent tick).
 pub fn draw_checkbox(
     surf: &mut ShmSurface,
@@ -600,10 +600,9 @@ pub fn draw_checkbox(
     y: i32,
     size: i32,
     checked: bool,
-    box_bg: (u8, u8, u8),
-    box_bdr: (u8, u8, u8),
-    accent: (u8, u8, u8),
+    colors: CheckboxColors,
 ) {
+    let (box_bg, box_bdr, accent) = colors;
     let b = (size / 13).max(1);
     let r = (size as f32 * 0.24).round() as i32;
     if checked {
@@ -615,7 +614,7 @@ pub fn draw_checkbox(
         draw_line(surf, x as f32 + sf * 0.43, y as f32 + sf * 0.74, x as f32 + sf * 0.80, y as f32 + sf * 0.28, st, ink);
     } else {
         fill_rounded_rect(surf, x, y, size, size, r, box_bg);
-        stroke_rounded_rect(surf, x, y, size, size, r, b, box_bdr);
+        stroke_rounded_rect(surf, (x, y, size, size), r, b, box_bdr);
     }
 }
 
@@ -638,7 +637,7 @@ pub fn draw_procedural_app_icon(
         let dy = y + (sf * 0.20) as i32;
         let dw = (sf * 0.52) as i32;
         let dh = (sf * 0.60) as i32;
-        stroke_rounded_rect(surf, dx, dy, dw, dh, (sf * 0.06) as i32, (st.round() as i32).max(1), (255, 255, 255));
+        stroke_rounded_rect(surf, (dx, dy, dw, dh), (sf * 0.06) as i32, (st.round() as i32).max(1), (255, 255, 255));
         for row in 0..3 {
             let ly = dy + (dh as f32 * (0.28 + row as f32 * 0.22)) as i32;
             let lw = if row == 2 { (dw as f32 * 0.48) as i32 } else { (dw as f32 * 0.66) as i32 };

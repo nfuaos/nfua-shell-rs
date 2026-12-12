@@ -49,11 +49,11 @@ pub fn draw_icon(
     icons: &mut IconLoader,
     kind: RestoreIcon,
     slot_override: Option<&str>,
-    x: i32,
-    y: i32,
+    pos: (i32, i32),
     sz: i32,
     rgb: (u8, u8, u8),
 ) {
+    let (x, y) = pos;
     if sz < 6 {
         return;
     }

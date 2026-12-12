@@ -1,0 +1,33 @@
+# The package services of nfua-helperd: install, cleanup, restore. Started by the system bus on
+# the first call (SystemdService=nfua-helperd-pkg@<name>.service); the helper exits after 60 s
+# without requests.
+#
+# These run apt-get and dpkg, so every maintainer script of every package runs below them
+# (setuid helpers, AppArmor profile loads, module builds, 32-bit programs), and restore copies
+# and swaps whole systems with btrfs, rsync and mount. A tighter sandbox would break package
+# changes in ways nobody notices until an update fails half way, so only limits no package
+# script can need are set here:
+#   no NoNewPrivileges= (maintainer scripts may exec setuid programs and change AppArmor profiles),
+#   no system call filter beyond obsolete calls, no address family limit, no mount namespace
+#   (restore and install mount and swap subvolumes the whole system must see).
+# The other services use nfua-helperd@.service with a narrow capability set.
+
+[Unit]
+Description=NFUA OS package helper (%i)
+Documentation=man:nfua-helperd(8)
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/nfua/nfua-helperd --service %i
+Restart=no
+
+# Not given: reboot/kexec (a restore reboots through systemd, not the reboot call), setting the
+# clock and wake alarms. Everything else a package script may need stays.
+CapabilityBoundingSet=~CAP_SYS_BOOT CAP_SYS_TIME CAP_WAKE_ALARM
+AmbientCapabilities=
+SystemCallFilter=~@cpu-emulation @obsolete
+SystemCallErrorNumber=EPERM
+RestrictRealtime=yes
+KeyringMode=private
+UMask=0022
+LimitCORE=0

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -90,6 +91,13 @@ pub struct Game {
 }
 
 impl Game {
+    #[cfg(test)]
+    pub fn for_tests(source: &str, launch: Vec<String>) -> Self {
+        let mut g = launcher_game(format!("{source}:test"), source, "", "Test Game", String::new());
+        g.launch = launch;
+        g
+    }
+
     pub fn is_installed(&self) -> bool {
         self.installed || self.installing
     }
@@ -1404,6 +1412,16 @@ fn find_folder_prefix(folder: &Path) -> (String, String) {
     (String::new(), String::new())
 }
 
+fn is_executable_regular_file(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    (meta.permissions().mode() & 0o111) != 0
+}
+
 fn find_folder_launcher(folder: &Path, root: &Path) -> String {
     let fname = folder.file_name().and_then(|s| s.to_str()).unwrap_or("");
     for cand in [
@@ -1412,7 +1430,7 @@ fn find_folder_launcher(folder: &Path, root: &Path) -> String {
         folder.join("run.sh"),
         folder.join("start.sh"),
     ] {
-        if cand.is_file() {
+        if is_executable_regular_file(&cand) {
             return cand.to_string_lossy().into_owned();
         }
     }
@@ -1420,7 +1438,10 @@ fn find_folder_launcher(folder: &Path, root: &Path) -> String {
         let mut shs: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("sh"))
+            .filter(|p| {
+                p.extension().and_then(|s| s.to_str()) == Some("sh")
+                    && is_executable_regular_file(p)
+            })
             .collect();
         shs.sort();
         if let Some(first) = shs.into_iter().next() {
@@ -1789,7 +1810,9 @@ fn scan_local() -> (Vec<Game>, HashMap<String, String>) {
         "Utility", "System", "Network", "Settings", "AudioVideo", "Development", "Office",
         "Recorder",
     ];
+    let user_desktop_dir = nfua_common_rs::paths::home_dir().join("Desktop");
     for dir in desktop_dirs() {
+        let is_user_desktop = dir == user_desktop_dir;
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut files: Vec<PathBuf> = rd
             .flatten()
@@ -1799,6 +1822,10 @@ fn scan_local() -> (Vec<Game>, HashMap<String, String>) {
         files.sort();
         for path in files {
             if path.file_name().and_then(|s| s.to_str()) == Some("nfua-games.desktop") {
+                continue;
+            }
+            // Untrusted `.desktop` files dropped onto ~/Desktop require explicit +x approval.
+            if is_user_desktop && !is_executable_regular_file(&path) {
                 continue;
             }
             let Ok(txt) = fs::read_to_string(&path) else {
@@ -2645,11 +2672,16 @@ pub fn compose_launch_option(game: Option<&Game>) -> String {
     if lo.is_empty() || has_wrapper_str(lo) {
         return format!("{me} %command%");
     }
+    if lo.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0')) {
+        return format!("{me} %command%");
+    }
     let Ok(words) = store::shell_split(lo) else {
         return format!("{me} %command%");
     };
     let Some(pos) = words.iter().position(|w| w == "%command%") else {
-        return format!("{me} %command% {lo}");
+        let mut parts = vec![me, "%command%".into()];
+        parts.extend(words.iter().map(|w| sh_quote(w)));
+        return parts.join(" ");
     };
     let mut pre = words[..pos].to_vec();
     let post = &words[pos + 1..];
@@ -2697,7 +2729,9 @@ pub fn strip_ours_from_lo(text: &str) -> String {
 }
 
 pub fn automation_gate() -> Option<String> {
-    if env::vars().any(|(k, _)| k.starts_with("CLAUDE")) {
+    if nfua_common_rs::agent_gate::current_env_is_agent()
+        || !nfua_common_rs::agent_gate::agent_env_keys().is_empty()
+    {
         return Some(
             "This is an automation session: the Game Library only lists and plans here. Starting a game, a prefix tool or changing a setting of another program is refused."
                 .into(),
@@ -2766,7 +2800,10 @@ pub fn build_plan(g: &Game, prof: &GameProfile, snap: &LinksSnapshot) -> LaunchP
                 _ => {}
             }
         }
-        let needs_env = prof.fps_cap > 0
+        let needs_env = prof.fps_cap != 0
+            || prof.vsync != "default"
+            || !prof.preset.is_empty()
+            || prof.cpu_mode != "default"
             || prof.hud == "off"
             || prof.game_mode == "on"
             || !prof.env.is_empty()

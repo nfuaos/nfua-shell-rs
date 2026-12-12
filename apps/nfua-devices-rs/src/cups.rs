@@ -53,8 +53,31 @@ pub fn bin_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub fn is_system_bin_dir(dir: &Path) -> bool {
+    let check = |p: &Path| {
+        p == Path::new("/")
+            || p.starts_with("/usr")
+            || p.starts_with("/bin")
+            || p.starts_with("/sbin")
+            || p.starts_with("/lib")
+    };
+    if check(dir) {
+        return true;
+    }
+    match std::fs::canonicalize(dir) {
+        Ok(canon) => check(&canon),
+        Err(_) => true,
+    }
+}
+
 pub fn is_fake() -> bool {
-    bin_dir().is_some()
+    if !gate::in_harness() {
+        return false;
+    }
+    let Some(d) = bin_dir() else {
+        return false;
+    };
+    d.is_dir() && !is_system_bin_dir(&d)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -84,6 +107,18 @@ fn which_cmd(name: &str) -> Option<PathBuf> {
 
 pub fn resolve_cmd(name: &str) -> Result<PathBuf, String> {
     if let Some(d) = bin_dir() {
+        if !gate::in_harness() {
+            return Err(
+                "stand-in CUPS directory ($NFUA_DEVICES_CUPS_BIN) is only allowed inside a test harness"
+                    .to_string(),
+            );
+        }
+        if is_system_bin_dir(&d) {
+            return Err(
+                "stand-in CUPS directory ($NFUA_DEVICES_CUPS_BIN) cannot point to a system directory"
+                    .to_string(),
+            );
+        }
         let p = d.join(name);
         if !is_executable(&p) {
             return Err(format!("no stand-in {name}"));
@@ -706,8 +741,31 @@ pub fn printing_off() -> Result<(), String> {
     dbus_ops::systemd_printing_off()
 }
 
+pub fn queue_exists(name: &str) -> Result<bool, String> {
+    let qn = queue_name(name);
+    if qn.is_empty() {
+        return Ok(false);
+    }
+    if let Ok((0, out)) = run_cmd("lpstat", &["-e"]) {
+        if out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .any(|existing| existing.eq_ignore_ascii_case(&qn))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn add_printer(name: &str, uri: &str, info: &str) -> Result<String, String> {
     let qn = queue_name(name);
+    if queue_exists(&qn)? {
+        return Err(format!(
+            "A printer queue named {qn} already exists. Choose a different printer name."
+        ));
+    }
     let label = if info.is_empty() { name } else { info };
     let argv = plan_cmd("add-printer", &qn, uri, label, "", &[]).unwrap();
     change_cmd(&argv)
@@ -786,5 +844,14 @@ mod tests {
         for n in ["-x", "\u{0}-y", "\t-z"] {
             assert!(!queue_name(n).starts_with('-'), "{n}");
         }
+    }
+
+    #[test]
+    fn test_cups_bin_rejects_system_dirs() {
+        assert!(is_system_bin_dir(Path::new("/usr/bin")));
+        assert!(is_system_bin_dir(Path::new("/bin")));
+        assert!(is_system_bin_dir(Path::new("/usr/local/bin")));
+        assert!(is_system_bin_dir(Path::new("/sbin")));
+        assert!(!is_system_bin_dir(Path::new("/tmp")));
     }
 }

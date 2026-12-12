@@ -37,7 +37,7 @@ impl RgbaImage {
     pub fn to_pixmap(&self) -> Option<Pixmap> {
         let mut pm = Pixmap::new(self.width, self.height)?;
         let dst = pm.data_mut();
-        for (src_px, dst_px) in self.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in self.rgba.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
             let a = src_px[3] as u16;
             dst_px[0] = ((src_px[0] as u16 * a + 127) / 255) as u8;
             dst_px[1] = ((src_px[1] as u16 * a + 127) / 255) as u8;
@@ -51,7 +51,7 @@ impl RgbaImage {
         let mut out = Vec::with_capacity(2 + (self.width as usize) * (self.height as usize));
         out.push(self.width);
         out.push(self.height);
-        for px in self.rgba.chunks_exact(4) {
+        for px in self.rgba.as_chunks::<4>().0 {
             let argb = ((px[3] as u32) << 24)
                 | ((px[0] as u32) << 16)
                 | ((px[1] as u32) << 8)
@@ -73,12 +73,12 @@ pub fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(raw),
         png::ColorType::Rgb => {
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }
@@ -201,8 +201,10 @@ pub fn draw_image_scaled(
     let ox = x + (w - dw) * 0.5;
     let oy = y + (h - dh) * 0.5;
 
-    let mut paint = PixmapPaint::default();
-    paint.quality = tiny_skia::FilterQuality::Bicubic;
+    let paint = PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bicubic,
+        ..PixmapPaint::default()
+    };
     let tx = Transform::from_row(s, 0.0, 0.0, s, ox, oy);
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, tx, None);
 }

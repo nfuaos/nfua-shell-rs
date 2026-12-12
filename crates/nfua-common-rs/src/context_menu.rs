@@ -448,7 +448,7 @@ pub fn save_menu_png_themed(
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let src = surf.pixels();
     let mut rgba = vec![0u8; (geom.width as usize) * (geom.height as usize) * 4];
-    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -493,17 +493,244 @@ pub fn is_release_of(ev: &Event, button: u8) -> bool {
     matches!(ev, Event::ButtonRelease(r) if r.detail == button)
 }
 
+/// What the pointer is over inside an open menu (main popup or submenu), for [`MenuClickState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHit {
+    /// Outside both the main popup and the open submenu.
+    Outside,
+    /// An enabled `Action` row: the only kind of row a click can activate.
+    Action,
+    /// A `Submenu` row (opens on press / hover, never activates).
+    Submenu,
+    /// A separator, a disabled row, or padding inside a popup.
+    Inert,
+}
+
+/// What the modal menu loop must do after a pointer button event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuClickStep {
+    /// Keep the menu open.
+    Stay,
+    /// Activate the row under the pointer (only ever returned for [`MenuHit::Action`]).
+    Activate,
+    /// Close the menu without a choice.
+    Dismiss,
+}
+
+/// Button1..Button5 bits of an X event `state` (a mouse button is held down).
+const BUTTONS_HELD_MASK: u16 = 0x1f00;
+
+/// A release this soon after the menu opened, with no press on a row, is the release of the
+/// click that opened the menu (menubar title / right-click): it never activates or closes it.
+/// Long enough to cover a normal right-click's press-to-release time even when the menu maps
+/// under the pointer (a menu opened upward from a bottom taskbar).
+pub const MENU_OPEN_RELEASE_GUARD: Duration = Duration::from_millis(160);
+
+/// Logical px the held pointer must travel from where the menu opened before a press-drag
+/// counts as a deliberate drag onto a row (hand jitter during a click never does).
+pub const MENU_DRAG_THRESHOLD: i32 = 10;
+
+/// Strict Mouse-Down → Mouse-Up activation for popup menus:
+/// * a press (`on_press`) on an enabled `Action` row arms that button; the row activates ONLY on
+///   the release (`on_release`) of that same button while the pointer is still over an enabled row
+///   (dragging off and releasing cancels with no action);
+/// * the release of the click that opened the menu (even if held and dragged onto a row such as
+///   `Open`) NEVER activates a row or closes the menu — an item always requires its own fresh
+///   Mouse-Down → Mouse-Up click after the menu opens;
+/// * a press outside the menu dismisses at once.
+#[derive(Debug, Clone, Default)]
+pub struct MenuClickState {
+    armed_button: Option<u8>,
+}
+
+impl MenuClickState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A menu that opened with the pointer at root (`rx`, `ry`), on a display at `scale`.
+    pub fn opened_at(_rx: i32, _ry: i32, _scale: f32) -> Self {
+        Self::default()
+    }
+
+    /// The button armed by a press on a row, if any.
+    pub fn armed_button(&self) -> Option<u8> {
+        self.armed_button
+    }
+
+    /// Pointer motion while the menu is open (hover never arms an unpressed item).
+    pub fn on_motion(&mut self, _hit: MenuHit, _buttons_held: bool, _pos: (i32, i32), _since_open: Duration) {}
+
+    pub fn on_press(&mut self, button: u8, hit: MenuHit) -> MenuClickStep {
+        match hit {
+            MenuHit::Outside => {
+                self.armed_button = None;
+                MenuClickStep::Dismiss
+            }
+            MenuHit::Action => {
+                self.armed_button = Some(button);
+                MenuClickStep::Stay
+            }
+            MenuHit::Submenu | MenuHit::Inert => {
+                self.armed_button = None;
+                MenuClickStep::Stay
+            }
+        }
+    }
+
+    /// `since_open` = time since the menu was mapped.
+    pub fn on_release(&mut self, button: u8, hit: MenuHit, _since_open: Duration) -> MenuClickStep {
+        let Some(armed) = self.armed_button else {
+            // Unarmed release (trailing half of the click that opened the menu, even after dragging):
+            // NEVER activates an item or closes the menu!
+            return MenuClickStep::Stay;
+        };
+        if armed != button {
+            return MenuClickStep::Stay;
+        }
+        self.armed_button = None;
+        match hit {
+            MenuHit::Action => MenuClickStep::Activate,
+            MenuHit::Outside => MenuClickStep::Dismiss,
+            MenuHit::Submenu | MenuHit::Inert => MenuClickStep::Stay,
+        }
+    }
+}
+
+fn menu_row_at(y: i32, g: &MenuGeometry) -> Option<usize> {
+    g.row_rects.iter().position(|&(ry, rh)| y >= ry && y < ry + rh)
+}
+
+/// The open submenu as seen by [`classify_menu_point`]: (items, geometry, x, y).
+type SubView<'s> = Option<(&'s [MenuItem], &'s MenuGeometry, i32, i32)>;
+
+/// Classify root point (`rx`, `ry`) against the main popup at (`mx`, `my`) and the open
+/// submenu. Returns the hit kind, the action id (for [`MenuHit::Action`]) and the main-menu
+/// row index (when the point is on a main-menu row).
+fn classify_menu_point(
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    mx: i32,
+    my: i32,
+    sub: SubView<'_>,
+    rx: i32,
+    ry: i32,
+) -> (MenuHit, Option<String>, Option<usize>) {
+    if let Some((sitems, sgeom, sx, sy)) = sub {
+        if rx >= sx && rx < sx + sgeom.width as i32 && ry >= sy && ry < sy + sgeom.height as i32 {
+            return match menu_row_at(ry - sy, sgeom).map(|i| &sitems[i]) {
+                Some(MenuItem::Action { id, enabled: true, .. }) => (MenuHit::Action, Some(id.clone()), None),
+                _ => (MenuHit::Inert, None, None),
+            };
+        }
+    }
+    if rx >= mx && rx < mx + geom.width as i32 && ry >= my && ry < my + geom.height as i32 {
+        return match menu_row_at(ry - my, geom) {
+            Some(i) => match &items[i] {
+                MenuItem::Action { id, enabled: true, .. } => (MenuHit::Action, Some(id.clone()), Some(i)),
+                MenuItem::Submenu { .. } => (MenuHit::Submenu, None, Some(i)),
+                _ => (MenuHit::Inert, None, Some(i)),
+            },
+            None => (MenuHit::Inert, None, None),
+        };
+    }
+    (MenuHit::Outside, None, None)
+}
+
+fn defer_if_non_menu(
+    ev: &Event,
+    popup_win: Window,
+    sub_win: Option<Window>,
+    allow_expose: bool,
+    deferred: &mut Vec<Event>,
+) {
+    const MAX_DEFERRED: usize = 256;
+    if deferred.len() >= MAX_DEFERRED {
+        return;
+    }
+    let is_menu = |w: Window| w == popup_win || sub_win == Some(w);
+    let keep = match ev {
+        Event::Expose(e) => allow_expose && !is_menu(e.window),
+        Event::ClientMessage(e) => !is_menu(e.window),
+        Event::PropertyNotify(e) => !is_menu(e.window),
+        Event::ConfigureNotify(e) => !is_menu(e.event) && !is_menu(e.window),
+        Event::MapNotify(e) => !is_menu(e.event) && !is_menu(e.window),
+        Event::UnmapNotify(e) => !is_menu(e.event) && !is_menu(e.window),
+        Event::DestroyNotify(e) => !is_menu(e.event) && !is_menu(e.window),
+        Event::SelectionRequest(_) | Event::SelectionClear(_) => true,
+        _ => false,
+    };
+    if keep {
+        deferred.push(ev.clone());
+    }
+}
+
+fn replay_deferred_events(conn: &RustConnection, deferred: Vec<Event>) {
+    if deferred.is_empty() {
+        return;
+    }
+    for ev in deferred {
+        match ev {
+            Event::Expose(e) => {
+                let _ = conn.send_event(false, e.window, EventMask::EXPOSURE, e);
+            }
+            Event::ClientMessage(e) => {
+                let _ = conn.send_event(false, e.window, EventMask::NO_EVENT, e);
+            }
+            Event::PropertyNotify(e) => {
+                let _ = conn.send_event(false, e.window, EventMask::PROPERTY_CHANGE, e);
+            }
+            Event::ConfigureNotify(e) => {
+                let _ = conn.send_event(false, e.event, EventMask::STRUCTURE_NOTIFY, e);
+            }
+            Event::MapNotify(e) => {
+                let _ = conn.send_event(false, e.event, EventMask::STRUCTURE_NOTIFY, e);
+            }
+            Event::UnmapNotify(e) => {
+                let _ = conn.send_event(false, e.event, EventMask::STRUCTURE_NOTIFY, e);
+            }
+            Event::DestroyNotify(e) => {
+                let _ = conn.send_event(false, e.event, EventMask::STRUCTURE_NOTIFY, e);
+            }
+            Event::SelectionRequest(e) => {
+                let _ = conn.send_event(false, e.owner, EventMask::NO_EVENT, e);
+            }
+            Event::SelectionClear(e) => {
+                let _ = conn.send_event(false, e.owner, EventMask::NO_EVENT, e);
+            }
+            _ => {}
+        }
+    }
+    let _ = conn.flush();
+}
+
 /// Drain events until the `ButtonRelease` of `button` arrives (or `timeout` passes), while the
 /// caller still holds its pointer grab. Returns `true` if the release was swallowed.
 /// Call right before ungrabbing / unmapping a popup that closed on a `ButtonPress`.
 pub fn swallow_button_release(conn: &RustConnection, button: u8, timeout: Duration) -> bool {
+    swallow_button_release_collecting(conn, button, timeout, None, None)
+}
+
+fn swallow_button_release_collecting(
+    conn: &RustConnection,
+    button: u8,
+    timeout: Duration,
+    mut deferred: Option<(Window, &mut Vec<Event>)>,
+    sub_win: Option<Window>,
+) -> bool {
     let deadline = Instant::now() + timeout;
     let fd = conn.stream().as_raw_fd();
     loop {
+        if crate::lockwatch::has_live_lock_marker() {
+            return false;
+        }
         match conn.poll_for_event() {
             Ok(Some(ev)) => {
                 if is_release_of(&ev, button) {
                     return true;
+                }
+                if let Some((popup_win, ref mut q)) = deferred {
+                    defer_if_non_menu(&ev, popup_win, sub_win, true, q);
                 }
             }
             Ok(None) => {
@@ -580,16 +807,22 @@ pub enum MenuOutcome {
 pub enum PopupHostEvent {
     /// Host window received Expose, a child submenu closed, or the popup closed; re-present surface.
     Expose,
-    /// Periodic timer tick (~100 ms) while the popup is open so live host UI (e.g. graphs) keeps updating.
+    /// Periodic timer tick (100 ms by default, or the interval given to
+    /// [`show_popup_with_tick_interval`]) while the popup is open so live host UI keeps updating.
     Tick,
 }
+
+/// Callback invoked by popup menu loops on host expose or periodic tick.
+pub type PopupHostCallback<'a> = &'a mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader);
+
+type SubPopupState<'a> = (PopupMenuGuard<'a>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>);
 
 /// Modal X11 override-redirect context menu with explicit Light/Dark override AND an optional
 /// `on_host_expose` callback so uncomposited X11 host windows immediately re-present their
 /// backing surface whenever a submenu is closed/switched (zero ghost/stacked submenus!).
 #[allow(clippy::too_many_arguments)]
-pub fn show_context_menu_with_expose<'a>(
-    conn: &'a RustConnection,
+pub fn show_context_menu_with_expose(
+    conn: &RustConnection,
     screen_num: usize,
     text: &mut TextEngine,
     icons: &mut IconLoader,
@@ -625,8 +858,8 @@ pub fn show_context_menu_with_expose<'a>(
 /// `PopupHostEvent::Tick` (~100 ms via `poll(2)`) so live host UI (e.g. Task Manager graphs)
 /// keeps updating smoothly while the menu stays open, plus `PopupHostEvent::Expose` on expose/close.
 #[allow(clippy::too_many_arguments)]
-pub fn show_popup_with_tick<'a>(
-    conn: &'a RustConnection,
+pub fn show_popup_with_tick(
+    conn: &RustConnection,
     screen_num: usize,
     text: &mut TextEngine,
     icons: &mut IconLoader,
@@ -636,7 +869,7 @@ pub fn show_popup_with_tick<'a>(
     scale: f32,
     max_wait: Option<Duration>,
     light_override: Option<bool>,
-    on_host_event: Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>,
+    on_host_event: Option<PopupHostCallback<'_>>,
 ) -> Option<String> {
     match show_menubar_menu_with_tick(
         conn,
@@ -658,11 +891,126 @@ pub fn show_popup_with_tick<'a>(
     }
 }
 
+/// Default period of `PopupHostEvent::Tick` callbacks.
+pub const POPUP_TICK_DEFAULT: Duration = Duration::from_millis(100);
+/// Longest single `ppoll(2)` wait of the popup loop (bounds `max_wait` checks).
+const POPUP_MAX_POLL: Duration = Duration::from_millis(100);
+/// Shortest tick period (1 kHz): a garbage refresh rate never makes a popup spin faster.
+pub const POPUP_MIN_TICK: Duration = Duration::from_millis(1);
+
+/// When the modal popup loop delivers `PopupHostEvent::Tick` and how long it may sleep in `ppoll(2)`.
+#[derive(Debug, Clone, Copy)]
+pub struct PopupTicker {
+    interval: Option<Duration>,
+    /// Scheduled time of the last tick (advanced by whole intervals, so ticks do not drift).
+    last: Instant,
+}
+
+impl PopupTicker {
+    /// `interval`: tick period (clamped to [`POPUP_MIN_TICK`] ..= 1 s), `None` for no ticks at all.
+    pub fn new(interval: Option<Duration>, now: Instant) -> Self {
+        let interval = interval.map(|d| d.clamp(POPUP_MIN_TICK, Duration::from_secs(1)));
+        Self { interval, last: now }
+    }
+
+    pub fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    /// `ppoll(2)` timeout at `now` (nanosecond exact): until the next tick (at most 100 ms), never
+    /// past `deadline`. Zero means a tick (or the deadline) is already due.
+    pub fn wait(&self, now: Instant, deadline: Option<Instant>) -> Duration {
+        let mut wait = POPUP_MAX_POLL;
+        if let Some(iv) = self.interval {
+            wait = wait.min(iv.saturating_sub(now.saturating_duration_since(self.last)));
+        }
+        if let Some(d) = deadline {
+            wait = wait.min(d.saturating_duration_since(now));
+        }
+        wait
+    }
+
+    /// Calls `on_tick` once when a tick is due at `now`. Returns whether it fired. The next tick
+    /// is scheduled one interval after this one was due (not after `now`), so late wake-ups do
+    /// not stretch the rate; after a stall of over two intervals it restarts from `now`.
+    pub fn fire_if_due(&mut self, now: Instant, on_tick: impl FnOnce()) -> bool {
+        match self.interval {
+            Some(iv) if now.saturating_duration_since(self.last) >= iv => {
+                self.last = if now.saturating_duration_since(self.last) > iv.saturating_mul(2) {
+                    now
+                } else {
+                    self.last + iv
+                };
+                on_tick();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Sleeps in `ppoll(2)` on `fd` until it is readable or the ticker's timeout passes, then fires
+/// a due tick. Returns whether `fd` became readable.
+pub fn poll_fd_then_tick(fd: i32, ticker: &mut PopupTicker, deadline: Option<Instant>, on_tick: impl FnOnce()) -> bool {
+    let wait = ticker.wait(Instant::now(), deadline);
+    let mut readable = false;
+    if !wait.is_zero() {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = crate::display_hz::ppoll_ns(std::slice::from_mut(&mut pfd), Some(wait)).unwrap_or(0);
+        readable = n > 0 && (pfd.revents & libc::POLLIN) != 0;
+    }
+    ticker.fire_if_due(Instant::now(), on_tick);
+    readable
+}
+
+/// Modal X11 context menu like [`show_popup_with_tick`], but `on_host_event` gets
+/// `PopupHostEvent::Tick` every `tick` (e.g. a live wallpaper's 16-33 ms frame interval) so the
+/// host keeps animating behind the open menu at its own frame rate; `None` = no ticks.
+#[allow(clippy::too_many_arguments)]
+pub fn show_popup_with_tick_interval(
+    conn: &RustConnection,
+    screen_num: usize,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    root_x: i32,
+    root_y: i32,
+    scale: f32,
+    max_wait: Option<Duration>,
+    light_override: Option<bool>,
+    tick: Option<Duration>,
+    on_host_event: Option<PopupHostCallback<'_>>,
+) -> Option<String> {
+    match menubar_menu_loop(
+        conn,
+        screen_num,
+        text,
+        icons,
+        items,
+        root_x,
+        root_y,
+        scale,
+        max_wait,
+        light_override,
+        on_host_event,
+        &[],
+        usize::MAX,
+        tick,
+    ) {
+        MenuOutcome::Picked(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// Modal menubar dropdown that also returns `MenuOutcome::SwitchMenu(idx)` immediately when
 /// the mouse flies over another top-level menubar rect in `menubar_rects` (`(root_x, root_y, w, h)`).
 #[allow(clippy::too_many_arguments)]
-pub fn show_menubar_menu_with_expose<'a>(
-    conn: &'a RustConnection,
+pub fn show_menubar_menu_with_expose(
+    conn: &RustConnection,
     screen_num: usize,
     text: &mut TextEngine,
     icons: &mut IconLoader,
@@ -704,7 +1052,41 @@ pub fn show_menubar_menu_with_expose<'a>(
 /// so live host UI keeps updating while menus or submenus are open, while keeping mouse/keyboard
 /// interaction responsive at full refresh rate.
 #[allow(clippy::too_many_arguments)]
-pub fn show_menubar_menu_with_tick<'a>(
+pub fn show_menubar_menu_with_tick(
+    conn: &RustConnection,
+    screen_num: usize,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    root_x: i32,
+    root_y: i32,
+    scale: f32,
+    max_wait: Option<Duration>,
+    light_override: Option<bool>,
+    on_host_event: Option<PopupHostCallback<'_>>,
+    menubar_rects: &[(i32, i32, i32, i32)],
+    current_menu_idx: usize,
+) -> MenuOutcome {
+    menubar_menu_loop(
+        conn,
+        screen_num,
+        text,
+        icons,
+        items,
+        root_x,
+        root_y,
+        scale,
+        max_wait,
+        light_override,
+        on_host_event,
+        menubar_rects,
+        current_menu_idx,
+        Some(POPUP_TICK_DEFAULT),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menubar_menu_loop<'a>(
     conn: &'a RustConnection,
     screen_num: usize,
     text: &mut TextEngine,
@@ -715,11 +1097,12 @@ pub fn show_menubar_menu_with_tick<'a>(
     scale: f32,
     max_wait: Option<Duration>,
     light_override: Option<bool>,
-    mut on_host_event: Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>,
+    mut on_host_event: Option<PopupHostCallback<'_>>,
     menubar_rects: &[(i32, i32, i32, i32)],
     current_menu_idx: usize,
+    tick: Option<Duration>,
 ) -> MenuOutcome {
-    if items.is_empty() {
+    if items.is_empty() || crate::lockwatch::is_session_locked() {
         return MenuOutcome::Closed;
     }
     let screen = &conn.setup().roots[screen_num];
@@ -742,6 +1125,7 @@ pub fn show_menubar_menu_with_tick<'a>(
         EventMask::EXPOSURE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION,
     ) else {
         return MenuOutcome::Closed;
@@ -782,7 +1166,17 @@ pub fn show_menubar_menu_with_tick<'a>(
     // to survive right-click release / parent grab handoff races so Esc never goes dead.
     let mut _kbd_grab = None;
     let mut _ptr_grab = None;
-    for attempt in 0..5 {
+    for attempt in 0..15 {
+        if crate::lockwatch::has_live_lock_marker() {
+            drop(_ptr_grab);
+            drop(_kbd_grab);
+            drop(popup);
+            if let Some(cb) = on_host_event.as_deref_mut() {
+                cb(PopupHostEvent::Expose, text, icons);
+            }
+            shm_surface::trim_heap();
+            return MenuOutcome::Closed;
+        }
         if _kbd_grab.is_none() {
             _kbd_grab = KeyboardGrabGuard::acquire(conn, popup.win, true).ok().flatten();
         }
@@ -799,14 +1193,25 @@ pub fn show_menubar_menu_with_tick<'a>(
         if _kbd_grab.is_some() && _ptr_grab.is_some() {
             break;
         }
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(10));
+        if attempt < 14 {
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
+    if _ptr_grab.is_none() {
+        drop(_kbd_grab);
+        drop(popup);
+        if let Some(cb) = on_host_event.as_deref_mut() {
+            cb(PopupHostEvent::Expose, text, icons);
+        }
+        shm_surface::trim_heap();
+        return MenuOutcome::Closed;
+    }
+
+    let mut deferred_events: Vec<Event> = Vec::new();
 
     // Strictly at most ONE active child submenu window at any moment:
     // (guard, parent_idx, items, geom, x, y, hovered_idx)
-    let mut sub_popup: Option<(PopupMenuGuard<'_>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>)> = None;
+    let mut sub_popup: Option<SubPopupState<'_>> = None;
     let started = Instant::now();
     let mut result: Option<String> = None;
     let mut switch_to: Option<usize> = None;
@@ -819,10 +1224,10 @@ pub fn show_menubar_menu_with_tick<'a>(
             .map(|(i, _)| i)
     };
 
-    let close_sub = |sub: &mut Option<(PopupMenuGuard<'a>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>)>,
+    let close_sub = |sub: &mut Option<SubPopupState<'a>>,
                      text: &mut TextEngine,
                      icons: &mut IconLoader,
-                     host_cb: &mut Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>| {
+                     host_cb: &mut Option<PopupHostCallback<'_>>| {
         if sub.take().is_some() {
             // PopupMenuGuard::drop already unmapped, destroyed, and conn.sync()'d the old submenu!
             // Immediately repaint the uncomposited host window so zero ghost submenu pixels remain!
@@ -835,10 +1240,10 @@ pub fn show_menubar_menu_with_tick<'a>(
     let open_sub = |parent_idx: usize,
                     sub_items: &[MenuItem],
                     init_hov: Option<usize>,
-                    sub: &mut Option<(PopupMenuGuard<'a>, usize, Vec<MenuItem>, MenuGeometry, i32, i32, Option<usize>)>,
+                    sub: &mut Option<SubPopupState<'a>>,
                     text: &mut TextEngine,
                     icons: &mut IconLoader,
-                    host_cb: &mut Option<&mut dyn FnMut(PopupHostEvent, &mut TextEngine, &mut IconLoader)>| {
+                    host_cb: &mut Option<PopupHostCallback<'_>>| {
         if let Some((_, pidx, _, _, _, _, _)) = sub.as_ref() {
             if *pidx == parent_idx {
                 return;
@@ -898,12 +1303,35 @@ pub fn show_menubar_menu_with_tick<'a>(
         }
     };
 
-    let tick_interval = Duration::from_millis(100);
-    let mut last_tick = Instant::now();
+    let mut ticker = PopupTicker::new(tick, Instant::now());
+    let deadline = max_wait.map(|limit| started + limit);
     let x11_fd = conn.stream().as_raw_fd();
+    // Only an outside press that dismisses the menu leaves a release to swallow: items
+    // activate on ButtonRelease (mouse-up), so that release is already consumed.
     let mut pending_release: Option<u8> = None;
+    // Where the pointer really is as the menu opens (the requested position may be offset or
+    // clamped): a held press-drag measures its travel from here, so hand jitter during the
+    // opening right-click never counts as dragging onto the row under the pointer.
+    let (open_rx, open_ry) = conn
+        .query_pointer(screen.root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map_or((root_x, root_y), |p| (i32::from(p.root_x), i32::from(p.root_y)));
+    let mut click = MenuClickState::opened_at(open_rx, open_ry, scale);
+    let mut last_lock_check = Instant::now();
 
     'modal: loop {
+        if crate::lockwatch::has_live_lock_marker()
+            || (last_lock_check.elapsed() >= Duration::from_millis(80) && {
+                last_lock_check = Instant::now();
+                crate::lockwatch::is_session_locked()
+            })
+        {
+            result = None;
+            switch_to = None;
+            pending_release = None;
+            break 'modal;
+        }
         if let Some(limit) = max_wait {
             if started.elapsed() >= limit {
                 break;
@@ -926,12 +1354,29 @@ pub fn show_menubar_menu_with_tick<'a>(
                     } else if sub_popup.as_ref().is_some_and(|(sp, ..)| e.window == sp.win) {
                         need_sub_repaint = true;
                     } else if e.count == 0 {
-                        need_host_expose = true;
+                        if on_host_event.is_some() {
+                            need_host_expose = true;
+                        } else {
+                            defer_if_non_menu(
+                                &Event::Expose(e),
+                                popup.win,
+                                sub_popup.as_ref().map(|(sp, ..)| sp.win),
+                                true,
+                                &mut deferred_events,
+                            );
+                        }
                     }
                 }
                 Event::MotionNotify(e) => {
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
+                    // Press-drag-release: remember that a held button dragged onto a row.
+                    let buttons_held = u16::from(e.state) & BUTTONS_HELD_MASK != 0;
+                    if buttons_held {
+                        let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                        let hit = classify_menu_point(items, &geom, mx, my, sv, rx, ry).0;
+                        click.on_motion(hit, true, (rx, ry), started.elapsed());
+                    }
                     // Seamless menubar flyover (File <-> Options <-> View): immediately switch!
                     if !menubar_rects.is_empty() {
                         if let Some((midx, _)) = menubar_rects.iter().enumerate().find(|(i, &(bx, by, bw, bh))| {
@@ -987,37 +1432,44 @@ pub fn show_menubar_menu_with_tick<'a>(
                 Event::ButtonPress(e) => {
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
-                    // Whatever this press does (pick / dismiss), its release must stay ours.
-                    pending_release = Some(e.detail);
-                    if let Some((_, _, ref sitems, ref sgeom, sx, sy, _)) = sub_popup {
-                        if rx >= sx && rx < sx + sgeom.width as i32 && ry >= sy && ry < sy + sgeom.height as i32 {
-                            if let Some(i) = hit_row(ry - sy, sgeom) {
-                                if let MenuItem::Action { id, enabled: true, .. } = &sitems[i] {
-                                    result = Some(id.clone());
-                                }
-                            }
-                            break 'modal;
+                    let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                    let (hit, _, row) = classify_menu_point(items, &geom, mx, my, sv, rx, ry);
+                    if click.on_press(e.detail, hit) == MenuClickStep::Dismiss {
+                        // Click outside dismisses immediately; its release must stay ours.
+                        result = None;
+                        pending_release = Some(e.detail);
+                        break 'modal;
+                    }
+                    // An item press only arms it (activation happens on ButtonRelease);
+                    // a submenu row opens its submenu right away.
+                    if let Some(i) = row {
+                        if hovered != Some(i) {
+                            hovered = Some(i);
+                            need_repaint = true;
+                        }
+                        if let MenuItem::Submenu { items: sub_items, .. } = &items[i] {
+                            open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
                         }
                     }
-                    if rx >= mx && rx < mx + geom.width as i32 && ry >= my && ry < my + geom.height as i32 {
-                        if let Some(i) = hit_row(ry - my, &geom) {
-                            match &items[i] {
-                                MenuItem::Action { id, enabled: true, .. } => {
-                                    result = Some(id.clone());
-                                    break 'modal;
-                                }
-                                MenuItem::Submenu { items: sub_items, .. } => {
-                                    hovered = Some(i);
-                                    need_repaint = true;
-                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
-                                }
-                                _ => {}
-                            }
+                }
+                Event::ButtonRelease(e) => {
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                    let (hit, id, _) = classify_menu_point(items, &geom, mx, my, sv, rx, ry);
+                    match click.on_release(e.detail, hit, started.elapsed()) {
+                        MenuClickStep::Activate => {
+                            // The release already happened: nothing left to swallow.
+                            result = id;
+                            pending_release = None;
+                            break 'modal;
                         }
-                    } else {
-                        // Click outside dismisses immediately!
-                        result = None;
-                        break 'modal;
+                        MenuClickStep::Dismiss => {
+                            result = None;
+                            pending_release = None;
+                            break 'modal;
+                        }
+                        MenuClickStep::Stay => {}
                     }
                 }
                 Event::KeyPress(e) => {
@@ -1105,7 +1557,24 @@ pub fn show_menubar_menu_with_tick<'a>(
                         }
                     }
                 }
-                _ => {}
+                Event::DestroyNotify(e) if e.window == popup.win => {
+                    result = None;
+                    break 'modal;
+                }
+                Event::UnmapNotify(e) if e.window == popup.win => {
+                    result = None;
+                    break 'modal;
+                }
+                other => {
+                    let sub_win = sub_popup.as_ref().map(|(sp, ..)| sp.win);
+                    defer_if_non_menu(
+                        &other,
+                        popup.win,
+                        sub_win,
+                        on_host_event.is_none(),
+                        &mut deferred_events,
+                    );
+                }
             }
         }
         if need_host_expose {
@@ -1129,34 +1598,32 @@ pub fn show_menubar_menu_with_tick<'a>(
                 let _ = conn.flush();
             }
         }
-        if last_tick.elapsed() >= tick_interval {
-            last_tick = Instant::now();
+        // A tick that came due while events were handled fires now; then sleep until the next
+        // event or tick (a tick due on wake-up fires right after `poll` times out).
+        ticker.fire_if_due(Instant::now(), || {
             if let Some(cb) = on_host_event.as_deref_mut() {
                 cb(PopupHostEvent::Tick, text, icons);
             }
-        }
-        let mut wait_dur = tick_interval.saturating_sub(last_tick.elapsed());
-        if let Some(limit) = max_wait {
-            wait_dur = wait_dur.min(limit.saturating_sub(started.elapsed()));
-        }
-        if !wait_dur.is_zero() {
-            let wait_ms = (wait_dur.as_millis() as i32).clamp(1, 100);
-            let mut pfd = libc::pollfd {
-                fd: x11_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd, 1, wait_ms);
+        });
+        poll_fd_then_tick(x11_fd, &mut ticker, deadline, || {
+            if let Some(cb) = on_host_event.as_deref_mut() {
+                cb(PopupHostEvent::Tick, text, icons);
             }
-        }
+        });
     }
 
-    // Click-through guard: if the menu closed on a ButtonPress (item picked or outside click),
+    // Click-through guard: if the menu closed on a ButtonPress (outside click),
     // eat its trailing ButtonRelease while the pointer grab is still ours, so it never reaches
     // (and activates) the control under the pointer in the parent window.
+    let sub_win = sub_popup.as_ref().map(|(sp, ..)| sp.win);
     if let (Some(button), true) = (pending_release, _ptr_grab.is_some()) {
-        swallow_button_release(conn, button, Duration::from_millis(400));
+        swallow_button_release_collecting(
+            conn,
+            button,
+            Duration::from_millis(400),
+            Some((popup.win, &mut deferred_events)),
+            sub_win,
+        );
     }
     drop(_ptr_grab);
     drop(_kbd_grab);
@@ -1164,7 +1631,8 @@ pub fn show_menubar_menu_with_tick<'a>(
     // Explicitly tear down submenu + main popup BEFORE returning and immediately restore host window!
     drop(sub_popup);
     drop(popup);
-    if let Some(cb) = on_host_event.as_deref_mut() {
+    replay_deferred_events(conn, deferred_events);
+    if let Some(cb) = on_host_event {
         cb(PopupHostEvent::Expose, text, icons);
     }
     shm_surface::trim_heap();
@@ -1193,9 +1661,260 @@ mod tests {
         assert!(is_release_of(&rel3, 3));
     }
 
+    const LATE: Duration = Duration::from_millis(500);
+    const EARLY: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn test_press_on_action_arms_without_activating() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), Some(1));
+    }
+
+    #[test]
+    fn test_release_on_action_activates() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
+        assert_eq!(c.armed_button(), None);
+    }
+
+    #[test]
+    fn test_press_on_action_drag_off_release_does_not_activate() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        c.on_motion(MenuHit::Inert, true, (0, 40), LATE);
+        assert_eq!(c.on_release(1, MenuHit::Inert, LATE), MenuClickStep::Stay, "separator / disabled: stay open");
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Dismiss, "released outside: close, no pick");
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Submenu, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_press_outside_dismisses() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Outside), MenuClickStep::Dismiss);
+        assert_eq!(c.on_press(3, MenuHit::Outside), MenuClickStep::Dismiss);
+    }
+
+    #[test]
+    fn test_press_on_inert_or_submenu_stays_unarmed() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Inert), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), None);
+        assert_eq!(c.on_press(1, MenuHit::Submenu), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), None);
+        assert_eq!(c.on_release(1, MenuHit::Submenu, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_opening_click_release_keeps_menu_open() {
+        // Menubar title / right-click: the opening press's release arrives unarmed.
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_release(1, MenuHit::Outside, EARLY), MenuClickStep::Stay);
+        assert_eq!(c.on_release(3, MenuHit::Outside, LATE), MenuClickStep::Stay, "held without dragging: stay");
+        // Right-click menu opens under the pointer: a release on the first row without a drag stays.
+        assert_eq!(c.on_release(3, MenuHit::Action, EARLY), MenuClickStep::Stay);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        // Plain motion without a held button is hover, not a drag.
+        c.on_motion(MenuHit::Action, false, (400, 400), LATE);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_opening_drag_release_never_activates_without_fresh_press() {
+        // Right-clicking and dragging onto a row (e.g. `Open`) then releasing MUST NOT activate!
+        let mut c = MenuClickState::opened_at(100, 100, 1.0);
+        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Stay);
+        // Dragging onto a row then outside while still holding the opening click also keeps menu open.
+        c.on_motion(MenuHit::Action, true, (100, 140), LATE);
+        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Stay);
+        // Only a fresh Mouse-Down -> Mouse-Up on a row activates!
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
+    }
+
+    /// Right-click on a bottom taskbar: the menu opens upward with its last row
+    /// (`Taskbar settings`) right under the pointer at root (1200, 2150).
+    const TASKBAR_CLICK: (i32, i32) = (1200, 2150);
+    const fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    #[test]
+    fn test_taskbar_right_click_jitter_release_never_activates() {
+        let (x, y) = TASKBAR_CLICK;
+        for jitter in [(1, 0), (0, -1), (2, 1), (-3, 3), (3, -2)] {
+            let mut c = MenuClickState::opened_at(x, y, 1.0);
+            c.on_motion(MenuHit::Action, true, (x + jitter.0, y + jitter.1), ms(50));
+            let step = c.on_release(3, MenuHit::Action, ms(80));
+            assert_eq!(step, MenuClickStep::Stay, "jitter {jitter:?}: the opening right-click's release");
+            // The menu stays open; a clean left click on the row then picks it.
+            assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+            assert_eq!(c.on_release(1, MenuHit::Action, ms(600)), MenuClickStep::Activate);
+        }
+    }
+
+    #[test]
+    fn test_right_click_held_long_with_jitter_still_never_activates() {
+        // A slow right-click (held past the guard) that only jitters is still not a drag.
+        let (x, y) = TASKBAR_CLICK;
+        for scale in [1.0, 1.5, 2.0] {
+            let mut c = MenuClickState::opened_at(x, y, scale);
+            for (t, d) in [(40, 1), (120, 3), (200, -4), (300, 9)] {
+                c.on_motion(MenuHit::Action, true, (x + d, y - d.abs()), ms(t));
+            }
+            assert_eq!(c.on_release(3, MenuHit::Action, ms(350)), MenuClickStep::Stay, "scale {scale}");
+            assert_eq!(c.on_release(3, MenuHit::Outside, ms(400)), MenuClickStep::Stay, "scale {scale}");
+        }
+        // The threshold scales: 12 px is a drag at 1x but jitter at 2x (20 px threshold).
+        let mut hi = MenuClickState::opened_at(x, y, 2.0);
+        hi.on_motion(MenuHit::Action, true, (x, y - 12), ms(300));
+        assert_eq!(hi.on_release(3, MenuHit::Action, ms(350)), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_deliberate_opening_drag_onto_row_still_requires_fresh_click() {
+        let (x, y) = TASKBAR_CLICK;
+        let mut c = MenuClickState::opened_at(x, y, 1.0);
+        c.on_motion(MenuHit::Action, true, (x + 1, y), ms(50));
+        c.on_motion(MenuHit::Action, true, (x + 2, y - 40), ms(260));
+        assert_eq!(c.on_release(3, MenuHit::Action, ms(300)), MenuClickStep::Stay);
+        // A genuine press-then-release on the row activates it.
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, ms(400)), MenuClickStep::Activate);
+    }
+
+    #[test]
+    fn test_other_button_release_does_not_fire_armed_item() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
+    }
+
+    #[test]
+    fn test_classify_menu_point() {
+        let items = vec![
+            MenuItem::action("save_as", "Save As..."),
+            MenuItem::Separator,
+            MenuItem::submenu("More", vec![MenuItem::action("inner", "Inner")]),
+            MenuItem::action("off", "Off").with_enabled(false),
+        ];
+        let row = |y: i32, h: i32| (y, h);
+        let geom = MenuGeometry { width: 100, height: 80, row_rects: vec![row(2, 20), row(22, 6), row(28, 20), row(48, 20)] };
+        let sub_items = vec![MenuItem::action("inner", "Inner")];
+        let sgeom = MenuGeometry { width: 50, height: 24, row_rects: vec![row(2, 20)] };
+        let (mx, my) = (10, 10);
+        let c = |rx, ry, sub: SubView<'_>| classify_menu_point(&items, &geom, mx, my, sub, rx, ry);
+        assert_eq!(c(20, 15, None), (MenuHit::Action, Some("save_as".into()), Some(0)));
+        assert_eq!(c(20, 34, None), (MenuHit::Inert, None, Some(1)));
+        assert_eq!(c(20, 40, None), (MenuHit::Submenu, None, Some(2)));
+        assert_eq!(c(20, 60, None), (MenuHit::Inert, None, Some(3)));
+        assert_eq!(c(5, 5, None).0, MenuHit::Outside);
+        let sv: SubView<'_> = Some((sub_items.as_slice(), &sgeom, 108, 38));
+        assert_eq!(c(120, 45, sv), (MenuHit::Action, Some("inner".into()), None));
+        assert_eq!(c(120, 61, sv), (MenuHit::Inert, None, None));
+    }
+
+    fn pipe() -> (i32, i32) {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    #[test]
+    fn test_tick_fires_on_poll_timeout() {
+        let (r, w) = pipe();
+        let mut ticker = PopupTicker::new(Some(Duration::from_millis(16)), Instant::now());
+        let mut ticks = 0;
+        let t0 = Instant::now();
+        while ticks < 3 && t0.elapsed() < Duration::from_secs(2) {
+            // Nothing is ever written: every wake-up is a poll timeout.
+            assert!(!poll_fd_then_tick(r, &mut ticker, None, || ticks += 1));
+        }
+        assert_eq!(ticks, 3);
+        assert!(t0.elapsed() >= Duration::from_millis(45), "ticks keep their 16 ms pace");
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    #[test]
+    fn test_readable_fd_wakes_without_early_tick() {
+        let (r, w) = pipe();
+        assert_eq!(unsafe { libc::write(w, b"x".as_ptr().cast(), 1) }, 1);
+        let mut ticker = PopupTicker::new(Some(Duration::from_millis(500)), Instant::now());
+        let mut ticked = false;
+        assert!(poll_fd_then_tick(r, &mut ticker, None, || ticked = true));
+        assert!(!ticked, "an event is not a tick");
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
+    }
+
+    #[test]
+    fn test_ticker_wait_and_no_tick_mode() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let t = PopupTicker::new(Some(ms(16)), t0);
+        assert_eq!(t.wait(t0, None), ms(16));
+        assert_eq!(t.wait(t0 + ms(10), None), ms(6));
+        assert_eq!(t.wait(t0 + ms(20), None), Duration::ZERO, "overdue tick: no sleep");
+        assert_eq!(t.wait(t0, Some(t0 + ms(5))), ms(5), "deadline wins");
+        // Nanosecond waits: a 540 Hz frame is not rounded to a whole millisecond.
+        let fast = PopupTicker::new(Some(Duration::from_nanos(1_851_852)), t0);
+        assert_eq!(fast.wait(t0 + Duration::from_nanos(500_000), None), Duration::from_nanos(1_351_852));
+        // Default ticks stay 100 ms; no ticks still wakes for max_wait checks.
+        let d = PopupTicker::new(Some(POPUP_TICK_DEFAULT), t0);
+        assert_eq!(d.wait(t0, None), ms(100));
+        let mut off = PopupTicker::new(None, t0);
+        assert_eq!(off.wait(t0, None), ms(100));
+        assert!(!off.fire_if_due(t0 + Duration::from_secs(5), || panic!("no ticks without interval")));
+        // Silly intervals are clamped instead of spinning: 1 ms (1 kHz) .. 1 s.
+        assert_eq!(POPUP_MIN_TICK, ms(1));
+        for garbage in [Duration::ZERO, Duration::from_nanos(1), Duration::from_micros(10), Duration::from_nanos(250_000), Duration::from_nanos(999_999)] {
+            assert_eq!(PopupTicker::new(Some(garbage), t0).interval(), Some(POPUP_MIN_TICK), "{garbage:?}");
+        }
+        assert_eq!(PopupTicker::new(Some(ms(1)), t0).interval(), Some(ms(1)), "1000 Hz ticks are kept");
+        assert_eq!(PopupTicker::new(Some(Duration::from_secs(9)), t0).interval(), Some(Duration::from_secs(1)));
+        // A garbage interval cannot fire faster than the floor.
+        let mut spin = PopupTicker::new(Some(Duration::from_nanos(10)), t0);
+        let mut n = 0;
+        for k in 0..1000u64 {
+            spin.fire_if_due(t0 + Duration::from_micros(k), || n += 1);
+        }
+        assert!(n <= 1, "{n} ticks in 1 ms");
+    }
+
+    #[test]
+    fn test_ticker_schedule_does_not_drift() {
+        let t0 = Instant::now();
+        let iv = Duration::from_nanos(1_851_852);
+        let mut t = PopupTicker::new(Some(iv), t0);
+        let mut fired = 0u32;
+        // Every wake-up lands 40 µs late; the schedule still advances by whole intervals.
+        for k in 1..=1000u32 {
+            let now = t0 + iv * k + Duration::from_micros(40);
+            assert!(t.fire_if_due(now, || fired += 1), "tick {k}");
+        }
+        assert_eq!(fired, 1000);
+        assert_eq!(t.last, t0 + iv * 1000, "no accumulated wake-up lateness");
+        // A stall of more than two intervals restarts from now instead of bursting catch-up ticks.
+        let stalled = t0 + iv * 1000 + iv * 5;
+        assert!(t.fire_if_due(stalled, || {}));
+        assert_eq!(t.last, stalled);
+        assert!(!t.fire_if_due(stalled + iv / 2, || panic!("no burst after a stall")));
+    }
+
     #[test]
     fn test_menu_builder_and_selectability() {
-        let items = vec![
+        let items = [
             MenuItem::action("open", "Open").with_shortcut("Enter"),
             MenuItem::Separator,
             MenuItem::submenu("View", vec![MenuItem::action("details", "Details").with_mark(MenuMark::Radio)]),

@@ -7,7 +7,7 @@ use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "icon-families.json";
 pub const PROBE: u32 = 48;
@@ -377,7 +377,7 @@ pub fn variant_folder(data: &IconFamiliesData, fam: &Family, vid: &str) -> Optio
     None
 }
 
-fn portable_source(folder_path: &PathBuf, name: &str) -> String {
+fn portable_source(folder_path: &Path, name: &str) -> String {
     for r in assets::source_roots() {
         if let Ok(rr) = fs::canonicalize(&r) {
             if let Ok(rel) = folder_path.strip_prefix(&rr) {
@@ -388,11 +388,13 @@ fn portable_source(folder_path: &PathBuf, name: &str) -> String {
     folder_path.join(name).to_string_lossy().to_string()
 }
 
+pub type SlotChangePlan = (BTreeMap<String, Option<ChoiceEntry>>, Vec<String>);
+
 pub fn slot_changes(
     data: &IconFamiliesData,
     fam: &Family,
     vid: &str,
-) -> Result<(BTreeMap<String, Option<ChoiceEntry>>, Vec<String>), String> {
+) -> Result<SlotChangePlan, String> {
     let Some(v) = fam.variants.iter().find(|v| v.id == vid) else {
         return Err(format!("{} has no variant '{}'", fam.id, vid));
     };

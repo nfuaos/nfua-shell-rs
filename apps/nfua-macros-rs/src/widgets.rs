@@ -3,6 +3,7 @@
 
 use crate::theme_ui::{Palette, Rgb};
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -57,7 +58,9 @@ pub fn chip_row(
     y: i32,
     scale: f32,
 ) -> Vec<(String, UiRect)> {
-    let mut cx = x0 + text.measure_width("Insert:", UI_LPX, scale, FontRole::UiRegular) + sc(8.0, scale);
+    let mut cx = x0
+        + text.measure_width(i18n::tr("Insert:"), UI_LPX, scale, FontRole::UiRegular)
+        + sc(8.0, scale);
     let chip_h = sc(26.0, scale);
     let mut chips = Vec::new();
     for &v in vars {
@@ -90,7 +93,7 @@ pub fn sc(val: f32, scale: f32) -> i32 {
     (val * scale).round() as i32
 }
 
-/// Draw a Code C elevated card (`r_card` radius, crisp border, top specular hairline in dark mode).
+/// Draw a Code C elevated card (`r_card` radius, crisp border).
 pub fn draw_panel_card(surf: &mut ShmSurface, r: UiRect, scale: f32, pal: &Palette) {
     draw_card(surf, r.x, r.y, r.w, r.h, scale, &pal.tok);
 }
@@ -507,11 +510,14 @@ pub fn draw_group_box(
         bar_w / 2,
         pal.accent,
     );
+    let title_x = bar_x + bar_w + sc(7.0, scale);
+    let max_title_w = (r.x + r.w - sc(10.0, scale) - title_x).max(20);
+    let shown_title = text.elide_right(title, max_title_w, UI_LPX, scale, FontRole::UiBold);
     draw_text(
         surf,
         text,
-        title,
-        bar_x + bar_w + sc(7.0, scale),
+        &shown_title,
+        title_x,
         hdr_y + asc,
         UI_LPX,
         scale,
@@ -1004,10 +1010,10 @@ impl TextInput {
         text_eng: &mut TextEngine,
         pal: &Palette,
         r: UiRect,
-        focused: bool,
-        hovered: bool,
+        state: (bool, bool),
         scale: f32,
     ) {
+        let (focused, hovered) = state;
         let b1 = sc(1.0, scale).max(1);
         let bt = if focused && self.enabled {
             sc(2.0, scale).max(2)

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -88,12 +88,12 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
                 return Err("libssl.so.3 not available".into());
             }
             macro_rules! sym {
-                ($h:expr, $name:expr) => {{
+                ($h:expr, $name:expr, $ty:ty) => {{
                     let p = libc::dlsym($h, $name.as_ptr());
                     if p.is_null() {
                         return Err(format!("missing OpenSSL symbol {:?}", $name));
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut c_void, $ty>(p)
                 }};
             }
             let peer_sym = {
@@ -111,34 +111,138 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
             Ok(OpenSslFns {
                 _ssl_h: ssl_h,
                 _crypto_h: crypto_h,
-                tls_server_method: sym!(ssl_h, c"TLS_server_method"),
-                tls_client_method: sym!(ssl_h, c"TLS_client_method"),
-                ctx_new: sym!(ssl_h, c"SSL_CTX_new"),
-                ctx_free: sym!(ssl_h, c"SSL_CTX_free"),
-                ctx_use_cert_file: sym!(ssl_h, c"SSL_CTX_use_certificate_file"),
-                ctx_use_key_file: sym!(ssl_h, c"SSL_CTX_use_PrivateKey_file"),
-                ctx_set_verify: sym!(ssl_h, c"SSL_CTX_set_verify"),
-                ssl_new: sym!(ssl_h, c"SSL_new"),
-                ssl_free: sym!(ssl_h, c"SSL_free"),
-                ssl_set_fd: sym!(ssl_h, c"SSL_set_fd"),
-                ssl_accept: sym!(ssl_h, c"SSL_accept"),
-                ssl_connect: sym!(ssl_h, c"SSL_connect"),
-                ssl_read: sym!(ssl_h, c"SSL_read"),
-                ssl_write: sym!(ssl_h, c"SSL_write"),
-                ssl_shutdown: sym!(ssl_h, c"SSL_shutdown"),
-                ssl_get_error: sym!(ssl_h, c"SSL_get_error"),
-                ssl_pending: sym!(ssl_h, c"SSL_pending"),
-                ssl_get_peer_cert: std::mem::transmute(peer_sym),
-                x509_free: sym!(crypto_h, c"X509_free"),
-                i2d_x509: sym!(crypto_h, c"i2d_X509"),
-                x509_get_subject_name: sym!(crypto_h, c"X509_get_subject_name"),
-                x509_name_get_text_by_nid: sym!(crypto_h, c"X509_NAME_get_text_by_NID"),
-                x509_get_x509_pubkey: sym!(crypto_h, c"X509_get_X509_PUBKEY"),
-                i2d_x509_pubkey: sym!(crypto_h, c"i2d_X509_PUBKEY"),
-                bio_new_mem_buf: sym!(crypto_h, c"BIO_new_mem_buf"),
-                bio_free: sym!(crypto_h, c"BIO_free"),
-                pem_read_bio_x509: sym!(crypto_h, c"PEM_read_bio_X509"),
-                crypto_free: sym!(crypto_h, c"CRYPTO_free"),
+                tls_server_method: sym!(
+                    ssl_h,
+                    c"TLS_server_method",
+                    unsafe extern "C" fn() -> *const c_void
+                ),
+                tls_client_method: sym!(
+                    ssl_h,
+                    c"TLS_client_method",
+                    unsafe extern "C" fn() -> *const c_void
+                ),
+                ctx_new: sym!(
+                    ssl_h,
+                    c"SSL_CTX_new",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                ctx_free: sym!(ssl_h, c"SSL_CTX_free", unsafe extern "C" fn(*mut c_void)),
+                ctx_use_cert_file: sym!(
+                    ssl_h,
+                    c"SSL_CTX_use_certificate_file",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int
+                ),
+                ctx_use_key_file: sym!(
+                    ssl_h,
+                    c"SSL_CTX_use_PrivateKey_file",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int
+                ),
+                ctx_set_verify: sym!(
+                    ssl_h,
+                    c"SSL_CTX_set_verify",
+                    unsafe extern "C" fn(*mut c_void, c_int, Option<VerifyCb>)
+                ),
+                ssl_new: sym!(
+                    ssl_h,
+                    c"SSL_new",
+                    unsafe extern "C" fn(*mut c_void) -> *mut c_void
+                ),
+                ssl_free: sym!(ssl_h, c"SSL_free", unsafe extern "C" fn(*mut c_void)),
+                ssl_set_fd: sym!(
+                    ssl_h,
+                    c"SSL_set_fd",
+                    unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+                ),
+                ssl_accept: sym!(
+                    ssl_h,
+                    c"SSL_accept",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_connect: sym!(
+                    ssl_h,
+                    c"SSL_connect",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_read: sym!(
+                    ssl_h,
+                    c"SSL_read",
+                    unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int
+                ),
+                ssl_write: sym!(
+                    ssl_h,
+                    c"SSL_write",
+                    unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int
+                ),
+                ssl_shutdown: sym!(
+                    ssl_h,
+                    c"SSL_shutdown",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_get_error: sym!(
+                    ssl_h,
+                    c"SSL_get_error",
+                    unsafe extern "C" fn(*const c_void, c_int) -> c_int
+                ),
+                ssl_pending: sym!(
+                    ssl_h,
+                    c"SSL_pending",
+                    unsafe extern "C" fn(*const c_void) -> c_int
+                ),
+                ssl_get_peer_cert: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void,
+                >(peer_sym),
+                x509_free: sym!(crypto_h, c"X509_free", unsafe extern "C" fn(*mut c_void)),
+                i2d_x509: sym!(
+                    crypto_h,
+                    c"i2d_X509",
+                    unsafe extern "C" fn(*mut c_void, *mut *mut u8) -> c_int
+                ),
+                x509_get_subject_name: sym!(
+                    crypto_h,
+                    c"X509_get_subject_name",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                x509_name_get_text_by_nid: sym!(
+                    crypto_h,
+                    c"X509_NAME_get_text_by_NID",
+                    unsafe extern "C" fn(*mut c_void, c_int, *mut c_char, c_int) -> c_int
+                ),
+                x509_get_x509_pubkey: sym!(
+                    crypto_h,
+                    c"X509_get_X509_PUBKEY",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                i2d_x509_pubkey: sym!(
+                    crypto_h,
+                    c"i2d_X509_PUBKEY",
+                    unsafe extern "C" fn(*mut c_void, *mut *mut u8) -> c_int
+                ),
+                bio_new_mem_buf: sym!(
+                    crypto_h,
+                    c"BIO_new_mem_buf",
+                    unsafe extern "C" fn(*const c_void, c_int) -> *mut c_void
+                ),
+                bio_free: sym!(
+                    crypto_h,
+                    c"BIO_free",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                pem_read_bio_x509: sym!(
+                    crypto_h,
+                    c"PEM_read_bio_X509",
+                    unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                    ) -> *mut c_void
+                ),
+                crypto_free: sym!(
+                    crypto_h,
+                    c"CRYPTO_free",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int)
+                ),
             })
         })
         .as_ref()
@@ -196,7 +300,10 @@ unsafe fn extract_x509_info(fns: &OpenSslFns, x509: *mut c_void) -> (Vec<u8>, Ve
     (cert_der, spki_der, cn)
 }
 
-pub fn parse_pem_cert_info(pem_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Option<String>), String> {
+/// Parsed X.509 certificate DER, SPKI DER, and optional Common Name.
+pub type PemCertInfo = (Vec<u8>, Vec<u8>, Option<String>);
+
+pub fn parse_pem_cert_info(pem_bytes: &[u8]) -> Result<PemCertInfo, String> {
     let fns = openssl()?;
     unsafe {
         let bio = (fns.bio_new_mem_buf)(pem_bytes.as_ptr().cast(), pem_bytes.len() as c_int);
@@ -242,22 +349,53 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
 
-    let need_gen = if cert_path.exists() && key_path.exists() {
-        match fs::read(&cert_path).ok().and_then(|b| parse_pem_cert_info(&b).ok()) {
-            Some((der, spki, Some(cn))) if !der.is_empty() && !spki.is_empty() && cn == device_id => {
-                false
-            }
-            _ => true,
+    // Serialize concurrent cert generation across threads/processes to eliminate TOCTOU races.
+    let lock_path = dir.join(".cert.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open cert lock failed: {e}"))?;
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: Valid open file descriptor locked exclusively for the scope of cert init.
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "flock cert lock failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-    } else {
-        true
-    };
+    }
+
+    let need_gen = !(cert_path.exists()
+        && key_path.exists()
+        && matches!(
+            fs::read(&cert_path).ok().and_then(|b| parse_pem_cert_info(&b).ok()),
+            Some((der, spki, Some(cn))) if !der.is_empty() && !spki.is_empty() && cn == device_id
+        ));
 
     if need_gen {
-        let tmp_cert = dir.join(".cert.pem.tmp");
-        let tmp_key = dir.join(".key.pem.tmp");
-        let _ = fs::remove_file(&tmp_cert);
-        let _ = fs::remove_file(&tmp_key);
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_cert = dir.join(format!(".cert.pem.tmp.{pid}.{seq}"));
+        let tmp_key = dir.join(format!(".key.pem.tmp.{pid}.{seq}"));
+        // Pre-create private temp files with O_CREAT|O_EXCL and strict mode 0o600 before openssl writes.
+        let _ = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_key)
+            .map_err(|e| format!("create private tmp key failed: {e}"))?;
+        let _ = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_cert)
+            .map_err(|e| format!("create private tmp cert failed: {e}"))?;
         let subj = format!("/CN={device_id}/O=NFUA OS/OU=Phone Link");
         let status = Command::new("openssl")
             .args([
@@ -282,16 +420,30 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| format!("openssl req failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_key);
+                let _ = fs::remove_file(&tmp_cert);
+                format!("openssl req failed: {e}")
+            })?;
         if !status.status.success() {
+            let _ = fs::remove_file(&tmp_key);
+            let _ = fs::remove_file(&tmp_cert);
             let err = String::from_utf8_lossy(&status.stderr);
             return Err(format!("openssl cert generation failed: {}", err.trim()));
         }
         let _ = fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600));
         let _ = fs::set_permissions(&tmp_cert, fs::Permissions::from_mode(0o644));
-        fs::rename(&tmp_key, &key_path).map_err(|e| format!("rename key.pem: {e}"))?;
-        fs::rename(&tmp_cert, &cert_path).map_err(|e| format!("rename cert.pem: {e}"))?;
+        fs::rename(&tmp_key, &key_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_key);
+            let _ = fs::remove_file(&tmp_cert);
+            format!("rename key.pem: {e}")
+        })?;
+        fs::rename(&tmp_cert, &cert_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_cert);
+            format!("rename cert.pem: {e}")
+        })?;
     }
+    drop(lock_file);
 
     let pem_bytes = fs::read(&cert_path).map_err(|e| format!("read cert.pem: {e}"))?;
     let (cert_der, spki_der, _) = parse_pem_cert_info(&pem_bytes)?;
@@ -315,7 +467,7 @@ pub fn pinned_cert_path(dir: &Path, device_id: &str) -> PathBuf {
 
 pub fn save_pinned_cert(dir: &Path, device_id: &str, der: &[u8]) -> Result<(), String> {
     if der.is_empty() {
-        return Ok(());
+        return Err("refusing to pin empty peer certificate".into());
     }
     let p = pinned_cert_path(dir, device_id);
     if let Some(parent) = p.parent() {
@@ -619,5 +771,24 @@ mod tests {
         assert_eq!(k_a.len(), 8);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_concurrent_ensure_identity_cert_is_race_free() {
+        let dir = std::env::temp_dir().join(format!("nfua-pl-tls-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = model::new_device_id();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let d = dir.clone();
+            let id_c = id.clone();
+            handles.push(std::thread::spawn(move || ensure_identity_cert(&d, &id_c).unwrap()));
+        }
+        let bundles: Vec<CertBundle> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for b in &bundles[1..] {
+            assert_eq!(b.cert_der, bundles[0].cert_der, "all concurrent callers must converge on one cert");
+            assert_eq!(b.fingerprint, bundles[0].fingerprint);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

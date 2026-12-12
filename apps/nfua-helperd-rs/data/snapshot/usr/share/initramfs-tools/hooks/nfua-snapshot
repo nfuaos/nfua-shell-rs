@@ -1,0 +1,8 @@
+#!/bin/sh
+# NFUA OS: what a trial start of a snapshot needs in the initramfs.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+manual_add_modules btrfs overlay
+copy_exec /usr/libexec/nfua/nfua-snapshot /usr/libexec/nfua/nfua-snapshot

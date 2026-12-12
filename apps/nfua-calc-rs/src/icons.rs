@@ -122,6 +122,7 @@ pub fn fill_circle(surf: &mut ShmSurface, cx: i32, cy: i32, rad: i32, col: (u8, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_icon(
     surf: &mut ShmSurface,
     name: &str,

@@ -87,7 +87,7 @@ impl IconCache {
         let resolved = assets::resolve_slot_png(kind.slot_id(), size_px, kind != CleanupIcon::Warning)?;
         let mut pm = icon_loader::decode_icon_file(&resolved.path, size_px)?;
         if resolved.tint {
-            for px in pm.rgba.chunks_exact_mut(4) {
+            for px in pm.rgba.as_chunks_mut::<4>().0 {
                 let a = px[3];
                 if a > 0 {
                     px[0] = ((tint.0 as u16 * a as u16 + 127) / 255) as u8;
@@ -119,7 +119,7 @@ impl Canvas {
 
     fn into_pixmap(mut self) -> IconPixmap {
         // Convert straight alpha to premultiplied RGBA (expected by icon_loader::blit_rgba_to_bgra)
-        for px in self.rgba.chunks_exact_mut(4) {
+        for px in self.rgba.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
             px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
@@ -175,7 +175,8 @@ impl Canvas {
         self.draw_sdf(col, |x, y| sd_segment(x, y, x0, y0, x1, y1) - hw);
     }
 
-    fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, col: Rgb) {
+    fn stroke_rrect(&mut self, rect: (f32, f32, f32, f32), r: f32, sw: f32, col: Rgb) {
+        let (x, y, w, h) = rect;
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
         let hx = w * 0.5;
@@ -235,7 +236,7 @@ fn render_vector_icon(kind: CleanupIcon, size_px: u32, col: Rgb) -> IconPixmap {
         }
         CleanupIcon::Drive => {
             // Hard drive rectangle + bottom bay + LED dot
-            c.stroke_rrect(3.0, 5.5, 18.0, 13.0, 2.2, sw, col);
+            c.stroke_rrect((3.0, 5.5, 18.0, 13.0), 2.2, sw, col);
             c.line(3.5, 14.0, 20.5, 14.0, 1.4, col);
             c.fill_circle(17.2, 16.3, 1.0, col);
             c.line(6.0, 16.3, 10.5, 16.3, 1.4, col);
@@ -243,7 +244,7 @@ fn render_vector_icon(kind: CleanupIcon, size_px: u32, col: Rgb) -> IconPixmap {
         CleanupIcon::Trash => {
             // Lid + handle + tapered bin + two vertical ribs
             c.line(4.5, 6.2, 19.5, 6.2, sw, col);
-            c.stroke_rrect(9.0, 3.5, 6.0, 2.7, 1.0, 1.4, col);
+            c.stroke_rrect((9.0, 3.5, 6.0, 2.7), 1.0, 1.4, col);
             c.line(6.2, 6.4, 7.2, 19.6, sw, col);
             c.line(17.8, 6.4, 16.8, 19.6, sw, col);
             c.line(7.2, 19.6, 16.8, 19.6, sw, col);
@@ -263,7 +264,7 @@ fn render_vector_icon(kind: CleanupIcon, size_px: u32, col: Rgb) -> IconPixmap {
         }
         CleanupIcon::Pictures => {
             // Rounded square photo frame + mountain peaks + sun dot
-            c.stroke_rrect(3.4, 3.8, 17.2, 16.4, 2.2, sw, col);
+            c.stroke_rrect((3.4, 3.8, 17.2, 16.4), 2.2, sw, col);
             c.line(4.2, 18.6, 10.0, 12.6, 1.45, col);
             c.line(10.0, 12.6, 13.5, 15.8, 1.45, col);
             c.line(12.4, 14.8, 15.8, 11.4, 1.45, col);
@@ -285,8 +286,8 @@ fn render_vector_icon(kind: CleanupIcon, size_px: u32, col: Rgb) -> IconPixmap {
         }
         CleanupIcon::Crash => {
             // Bug icon: oval body + head + center spine + 6 legs
-            c.stroke_rrect(7.2, 7.8, 9.6, 12.2, 4.8, sw, col);
-            c.stroke_rrect(9.0, 4.4, 6.0, 4.2, 2.0, 1.4, col);
+            c.stroke_rrect((7.2, 7.8, 9.6, 12.2), 4.8, sw, col);
+            c.stroke_rrect((9.0, 4.4, 6.0, 4.2), 2.0, 1.4, col);
             c.line(12.0, 8.6, 12.0, 19.5, 1.3, col);
             c.line(7.2, 10.8, 3.6, 9.2, 1.4, col);
             c.line(7.0, 14.0, 3.4, 14.0, 1.4, col);
@@ -328,10 +329,10 @@ fn render_vector_icon(kind: CleanupIcon, size_px: u32, col: Rgb) -> IconPixmap {
         }
         CleanupIcon::Programs => {
             // 2x2 apps grid (strict 90-degree sharp corners)
-            c.stroke_rrect(3.5, 3.5, 7.4, 7.4, 0.0, sw, col);
-            c.stroke_rrect(13.1, 3.5, 7.4, 7.4, 0.0, sw, col);
-            c.stroke_rrect(3.5, 13.1, 7.4, 7.4, 0.0, sw, col);
-            c.stroke_rrect(13.1, 13.1, 7.4, 7.4, 0.0, sw, col);
+            c.stroke_rrect((3.5, 3.5, 7.4, 7.4), 0.0, sw, col);
+            c.stroke_rrect((13.1, 3.5, 7.4, 7.4), 0.0, sw, col);
+            c.stroke_rrect((3.5, 13.1, 7.4, 7.4), 0.0, sw, col);
+            c.stroke_rrect((13.1, 13.1, 7.4, 7.4), 0.0, sw, col);
         }
         CleanupIcon::Snapshots => {
             // History clock circle + counter-clockwise arrow + clock hands

@@ -75,6 +75,7 @@ impl Drop for PendingThumbGuard {
 }
 
 use nfua_common_rs::config;
+use nfua_common_rs::filmstrip;
 use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -132,18 +133,19 @@ pub fn explorer_folder_style() -> String {
     let raw = config::read(&p);
     let style = config::get_in(&raw, "folder_icons")
         .and_then(|v| v.as_str())
-        .unwrap_or("classic");
-    if style == "esports" {
-        "esports".into()
-    } else {
+        .unwrap_or("esports");
+    if style == "classic" {
         "classic".into()
+    } else {
+        "esports".into()
     }
 }
 
 /// Check whether Explorer's `folder_previews` setting is enabled (default `true` unless
 /// explicitly set to `false` in `~/.config/nfua/explorer/config.json`).
 pub fn explorer_folder_previews_enabled() -> bool {
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, bool)>>> = OnceLock::new();
+    type CacheState = Option<(PathBuf, Option<SystemTime>, bool)>;
+    static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
     let p = paths::app_dir(XdgKind::Config, "explorer")
         .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join("explorer"))
         .join("config.json");
@@ -363,7 +365,7 @@ pub fn blend_fill(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb:
     let stride = sw as usize * 4;
     let rows = surface.pixels_mut().chunks_exact_mut(stride);
     for row in rows.skip(y0 as usize).take((y1 - y0) as usize) {
-        for px in row[x0 as usize * 4..x1 as usize * 4].chunks_exact_mut(4) {
+        for px in row[x0 as usize * 4..x1 as usize * 4].as_chunks_mut::<4>().0 {
             // The fourth byte stays 255: every surface here is opaque.
             for (d, s) in px.iter_mut().zip(src) {
                 *d = ((s + u16::from(*d) * inv) / 255) as u8;
@@ -372,6 +374,7 @@ pub fn blend_fill(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn blend_stroke_rect(
     surface: &mut ShmSurface,
     x: i32,
@@ -608,7 +611,7 @@ impl LabelRasterScratch {
         // Most of the box is empty: find the ink once, then paint only that in every pass.
         self.ink.clear();
         for (sy, row) in scratch.chunks_exact(sw as usize * 4).enumerate() {
-            for (sx, px) in row.chunks_exact(4).enumerate() {
+            for (sx, px) in row.as_chunks::<4>().0.iter().enumerate() {
                 if px[0] != 0 {
                     self.ink.push((sx as i32, sy as i32, px[0]));
                 }
@@ -678,7 +681,7 @@ fn is_image_ext(ext: &str) -> bool {
     )
 }
 
-fn is_video_ext(ext: &str) -> bool {
+pub(crate) fn is_video_ext(ext: &str) -> bool {
     matches!(
         ext,
         "mp4"
@@ -804,11 +807,171 @@ fn thumb_cache_path(path: &Path, target_px: u32) -> PathBuf {
     thumbs_cache_dir().join(format!("{h:016x}_{mtime}_{target_px}.png"))
 }
 
-fn video_thumb_cache_path(path: &Path, target_px: u32) -> PathBuf {
+/// Cache file of a full-box filmstrip preview `strip_w` px wide (`vid4`: 4:3 strips filling
+/// both full cell width and full icon height; older caches are never read again).
+fn video_thumb_cache_path(path: &Path, strip_w: u32) -> PathBuf {
     let mtime = file_mtime_secs(path);
     let h = fnv1a64(path.to_string_lossy().as_bytes());
-    thumbs_cache_dir().join(format!("vid2_{h:016x}_{mtime}_{target_px}.png"))
+    thumbs_cache_dir().join(format!("vid4_{h:016x}_{mtime}_{strip_w}.png"))
 }
+
+/// Raster formats that get a real-pixel desktop preview (`svg` stays a square vector icon).
+pub fn is_raster_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+    )
+}
+
+/// Preview box of a desktop image thumbnail: as wide as the icon cell (minus 6 px each side, never
+/// narrower than the square icon) and exactly as tall as the icon. A 152 px cell with 96 px icons
+/// gives a 140×96 box, so a 16:9 screenshot renders 140×79 instead of a 96×54 stamp.
+pub fn image_thumb_box(cell_w_px: u32, icon_px: u32) -> (u32, u32) {
+    (cell_w_px.saturating_sub(12).max(icon_px), icon_px)
+}
+
+/// Largest `w × h` with the aspect ratio of `src_w × src_h` that fits `max_w × max_h` (no
+/// cropping; at least 1 px each way).
+pub fn fit_into_box(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (1, 1);
+    }
+    let s = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let w = ((src_w as f64 * s).round() as u32).clamp(1, max_w);
+    let h = ((src_h as f64 * s).round() as u32).clamp(1, max_h);
+    (w, h)
+}
+
+/// Area-average (box filter) resample of straight RGBA8 `sw × sh` to `dw × dh`: clean
+/// downscaling of screenshots without the shimmer of point/bilinear sampling.
+fn resample_rgba_area(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw_u, sh_u, dw_u, dh_u) = (sw as usize, sh as usize, dw.max(1) as usize, dh.max(1) as usize);
+    let mut out = vec![0u8; dw_u * dh_u * 4];
+    if sw_u == 0 || sh_u == 0 || src.len() < sw_u * sh_u * 4 {
+        return out;
+    }
+    for dy in 0..dh_u {
+        let y0 = dy * sh_u / dh_u;
+        let y1 = ((dy + 1) * sh_u / dh_u).max(y0 + 1).min(sh_u);
+        for dx in 0..dw_u {
+            let x0 = dx * sw_u / dw_u;
+            let x1 = ((dx + 1) * sw_u / dw_u).max(x0 + 1).min(sw_u);
+            // Alpha-weighted color so transparent pixels don't darken edges.
+            let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for y in y0..y1 {
+                let row = y * sw_u;
+                for x in x0..x1 {
+                    let o = (row + x) * 4;
+                    let pa = src[o + 3] as u64;
+                    r += src[o] as u64 * pa;
+                    g += src[o + 1] as u64 * pa;
+                    b += src[o + 2] as u64 * pa;
+                    a += pa;
+                    n += 1;
+                }
+            }
+            let o = (dy * dw_u + dx) * 4;
+            let ha = a / 2;
+            if let (Some(cr), Some(cg), Some(cb)) = (
+                (r + ha).checked_div(a),
+                (g + ha).checked_div(a),
+                (b + ha).checked_div(a),
+            ) {
+                out[o] = cr as u8;
+                out[o + 1] = cg as u8;
+                out[o + 2] = cb as u8;
+            }
+            out[o + 3] = ((a + n / 2) / n.max(1)) as u8;
+        }
+    }
+    out
+}
+
+/// Decode `path` fitted into `max_w × max_h`: PNG natively (no gdk-pixbuf needed), everything
+/// else (and PNGs the native decoder rejects) through gdk-pixbuf.
+fn decode_image_thumb_box(path: &Path, ext: &str, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if ext == "png" {
+        if let Some(src) = fs::read(path).ok().and_then(|b| icon_loader::decode_png_bytes_native(&b)) {
+            let (w, h) = fit_into_box(src.w, src.h, max_w, max_h);
+            let rgba = if (w, h) == (src.w, src.h) {
+                src.rgba
+            } else {
+                resample_rgba_area(&src.rgba, src.w, src.h, w, h)
+            };
+            return Some((w, h, rgba));
+        }
+    }
+    crate::wallpaper::decode_thumbnail_rgba_box(path, max_w, max_h)
+}
+
+/// Cache file of a wide desktop image preview fitted into `max_w × max_h` (`img2`: the box is part
+/// of the key, so the old square-fitted thumbnails are never read again).
+fn image_thumb_cache_path(path: &Path, max_w: u32, max_h: u32) -> PathBuf {
+    let mtime = file_mtime_secs(path);
+    let h = fnv1a64(path.to_string_lossy().as_bytes());
+    thumbs_cache_dir().join(format!("img2_{h:016x}_{mtime}_{max_w}x{max_h}.png"))
+}
+
+/// Decoded wide image previews keyed by cache file (path + mtime + box), `None` = undecodable.
+type ImageThumbMap = std::collections::HashMap<PathBuf, Option<Arc<IconPixmap>>>;
+static IMAGE_THUMBS: OnceLock<Mutex<ImageThumbMap>> = OnceLock::new();
+const IMAGE_THUMBS_MAX: usize = 512;
+
+/// Desktop image preview of `path` fitted (aspect kept, uncropped) into `max_w × max_h`, at its
+/// real size: unlike `IconLoader` pixmaps it is not padded into a square canvas, so callers know
+/// the exact rendered width/height. Decoded once to the disk cache, then kept in memory.
+pub fn load_image_thumb(path: &Path, max_w: u32, max_h: u32) -> Option<Arc<IconPixmap>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_raster_image_ext(&ext) || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let cache_p = image_thumb_cache_path(path, max_w, max_h);
+    let map = IMAGE_THUMBS.get_or_init(|| Mutex::new(ImageThumbMap::new()));
+    if let Some(hit) = map.lock().ok()?.get(&cache_p) {
+        return hit.clone();
+    }
+    if !cache_p.is_file() {
+        if let Some((tw, th, rgba)) = decode_image_thumb_box(path, &ext, max_w, max_h) {
+            let _ = write_rgba_png(&cache_p, tw, th, &rgba);
+        }
+    }
+    let pix = fs::read(&cache_p)
+        .ok()
+        .and_then(|b| icon_loader::decode_png_bytes_native(&b))
+        .filter(|p| p.w > 0 && p.h > 0 && p.w <= max_w.max(16) && p.h <= max_h.max(16))
+        .map(Arc::new);
+    let mut m = map.lock().ok()?;
+    if m.len() >= IMAGE_THUMBS_MAX {
+        m.clear();
+    }
+    m.insert(cache_p, pix.clone());
+    pix
+}
+
+/// Blit `icon` at its real size with its top-left at `(x, y)`, plus a 1 px translucent white
+/// hairline just outside it so dark previews stay distinct on dark wallpapers.
+pub fn blit_image_thumb_framed(surface: &mut ShmSurface, x: i32, y: i32, icon: &IconPixmap, opacity: u8) {
+    if icon.w == 0 || icon.h == 0 || opacity == 0 {
+        return;
+    }
+    let (w, h) = (icon.w as i32, icon.h as i32);
+    // `blit_icon_centered_alpha` centers in a `box_sz` square; an exact-fit box makes it a plain blit.
+    let side = w.max(h);
+    blit_icon_centered_alpha(surface, x - (side - w) / 2, y - (side - h) / 2, side, icon, opacity);
+    let a = ((IMAGE_FRAME_ALPHA as u32 * opacity as u32 + 127) / 255) as u8;
+    let white = (255, 255, 255);
+    blend_fill(surface, x - 1, y - 1, w + 2, 1, white, a);
+    blend_fill(surface, x - 1, y + h, w + 2, 1, white, a);
+    blend_fill(surface, x - 1, y, 1, h, white, a);
+    blend_fill(surface, x + w, y, 1, h, white, a);
+}
+
+/// Alpha of the image-preview hairline frame (`rgba(255,255,255,48)`).
+pub const IMAGE_FRAME_ALPHA: u8 = 48;
 
 fn folder_preview_cache_path(dir: &Path, folder_style: &str, target_px: u32) -> (PathBuf, u64) {
     let mtime = file_mtime_secs(dir);
@@ -852,46 +1015,6 @@ fn write_rgba_png(out_path: &Path, w: u32, h: u32, rgba: &[u8]) -> bool {
     } else {
         let _ = fs::remove_file(&tmp);
         false
-    }
-}
-
-/// Overlay crisp left and right filmstrip sprocket bars onto a video thumbnail
-/// (1:1 parity with Explorer's `overlay_filmstrip_edges`).
-pub fn overlay_filmstrip_edges(pix: &mut IconPixmap) {
-    let w = pix.w as i32;
-    let h = pix.h as i32;
-    if w < 24 || h < 20 {
-        return;
-    }
-    let bar_w = (w / 10).clamp(4, 14);
-    let hole_h = (bar_w - 2).max(2);
-    let hole_w = (bar_w - 2).max(2);
-    let step = (hole_h * 2).max(5);
-
-    let set_px = |rgba: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, a: u8| {
-        if x >= 0 && x < w && y >= 0 && y < h {
-            let idx = ((y * w + x) * 4) as usize;
-            if idx + 3 < rgba.len() {
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
-            }
-        }
-    };
-
-    for y in 0..h {
-        let in_hole_y = ((y + 1) % step) < hole_h;
-        for bx in 0..bar_w {
-            let in_hole_x = bx >= 1 && bx < 1 + hole_w;
-            let (r, g, b) = if in_hole_y && in_hole_x {
-                (225, 228, 234)
-            } else {
-                (22, 24, 28)
-            };
-            set_px(&mut pix.rgba, bx, y, r, g, b, 230);
-            set_px(&mut pix.rgba, w - 1 - bx, y, r, g, b, 230);
-        }
     }
 }
 
@@ -1244,9 +1367,43 @@ fn mark_empty_folder(dir: PathBuf, dir_mtime: u64) {
 }
 
 fn decode_ffmpeg_frame(src: &Path, sz: u32, vf: &str) -> Option<IconPixmap> {
-    let run_ffmpeg = |seek: &str| -> Option<IconPixmap> {
-        let out = Command::new("ffmpeg")
-            .args(["-loglevel", "error", "-nostdin", "-ss", seek, "-i"])
+    icon_loader::decode_png_bytes(&ffmpeg_frame_png(src, vf)?, sz)
+}
+
+/// One frame (at 1 s, else the first) of `src` through the filter `vf`, as PNG bytes.
+/// Verifies `src` is a regular file (never blocking on FIFOs/devices) and enforces a strict timeout.
+fn ffmpeg_frame_png(src: &Path, vf: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    // Guard against FIFOs, sockets, and devices before spawning ffmpeg.
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(src)
+        .ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    drop(f);
+
+    const MAX_THUMB_BYTES: usize = 16 * 1024 * 1024;
+    const FFMPEG_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let run_ffmpeg = |seek: &str| -> Option<Vec<u8>> {
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                seek,
+                "-i",
+            ])
             .arg(src)
             .args([
                 "-frames:v",
@@ -1262,12 +1419,58 @@ fn decode_ffmpeg_frame(src: &Path, sz: u32, vf: &str) -> Option<IconPixmap> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !out.status.success() || out.stdout.is_empty() {
+        let mut stdout = child.stdout.take()?;
+        let fd = stdout.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let deadline = Instant::now() + FFMPEG_TIMEOUT;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() + n > MAX_THUMB_BYTES {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if !ok || out.is_empty() {
             return None;
         }
-        icon_loader::decode_png_bytes(&out.stdout, sz)
+        Some(out)
     };
     run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))
 }
@@ -1301,7 +1504,8 @@ enum ThumbJob {
     Video {
         src: PathBuf,
         out_path: PathBuf,
-        target_px: u32,
+        /// Width of the widescreen filmstrip strip; its height follows from it.
+        strip_w: u32,
     },
     Folder {
         dir: PathBuf,
@@ -1316,17 +1520,13 @@ enum ThumbJob {
 fn run_thumb_job(job: ThumbJob) {
     let _pending = PendingThumbGuard;
     match job {
-        ThumbJob::Video {
-            src,
-            out_path,
-            target_px,
-        } => {
-            let sz = target_px.clamp(64, 256);
-            let vf = format!(
-                "scale={sz}:{sz}:force_original_aspect_ratio=increase,crop={sz}:{sz}:(iw-{sz})/2:(ih-{sz})/2"
-            );
-            if let Some(mut pix) = decode_ffmpeg_frame(&src, sz, &vf) {
-                overlay_filmstrip_edges(&mut pix);
+        ThumbJob::Video { src, out_path, strip_w } => {
+            let g = filmstrip::geometry_for_width(strip_w);
+            let vf = filmstrip::ffmpeg_frame_vf(&g);
+            // Decoded at its own 16:9 size: a fit-into-square decode would pad it.
+            let frame = ffmpeg_frame_png(&src, &vf).and_then(|b| icon_loader::decode_png_bytes_native(&b));
+            if let Some(frame) = frame {
+                let pix = filmstrip::compose(&frame, &g);
                 if write_rgba_png(&out_path, pix.w, pix.h, &pix.rgba) {
                     notify_thumb_ready();
                 }
@@ -1411,14 +1611,14 @@ fn enqueue_thumb_job(out_path: &Path, job: ThumbJob) {
     }
 }
 
-fn ensure_video_thumb_async(path: &Path, out_path: PathBuf, target_px: u32) {
+fn ensure_video_thumb_async(path: &Path, out_path: PathBuf, strip_w: u32) {
     let key = out_path.clone();
     enqueue_thumb_job(
         &key,
         ThumbJob::Video {
             src: path.to_path_buf(),
             out_path,
-            target_px,
+            strip_w,
         },
     );
 }
@@ -1447,6 +1647,7 @@ fn ensure_folder_preview_async(
 
 /// Resolve and load an icon into `IconLoader` (Explorer PNG pack first for built-ins/files/folders,
 /// `.desktop` `Icon=` via `IconLoader` first for launchers, then fallback pack).
+#[allow(clippy::too_many_arguments)]
 pub fn load_desktop_icon<'a>(
     icons: &'a mut IconLoader,
     explorer_icons: Option<&Path>,
@@ -1459,6 +1660,40 @@ pub fn load_desktop_icon<'a>(
     launcher_is_link: bool,
     path: Option<&Path>,
     target_px: u32,
+) -> Option<&'a IconPixmap> {
+    load_desktop_icon_ex(
+        icons,
+        explorer_icons,
+        folder_style,
+        trash_full,
+        thumbnails,
+        is_special,
+        is_dir,
+        launcher_icon,
+        launcher_is_link,
+        path,
+        target_px,
+        None,
+    )
+}
+
+/// `load_desktop_icon` with the width a video filmstrip preview may take: the grid passes the
+/// full icon-cell width (see `filmstrip::strip_width_for_cell`), so a 16:9 frame is not cramped
+/// into the square icon box. Every other icon ignores it.
+#[allow(clippy::too_many_arguments)]
+pub fn load_desktop_icon_ex<'a>(
+    icons: &'a mut IconLoader,
+    explorer_icons: Option<&Path>,
+    folder_style: &str,
+    trash_full: bool,
+    thumbnails: bool,
+    is_special: Option<&str>,
+    is_dir: bool,
+    launcher_icon: Option<&str>,
+    launcher_is_link: bool,
+    path: Option<&Path>,
+    target_px: u32,
+    video_strip_w: Option<u32>,
 ) -> Option<&'a IconPixmap> {
     if let Some(sp) = is_special {
         let stem = match sp {
@@ -1576,15 +1811,19 @@ pub fn load_desktop_icon<'a>(
                     }
                 }
             } else if is_video_ext(&ext) {
-                let cache_p = video_thumb_cache_path(p, target_px);
+                // Widescreen filmstrip: as wide as the caller allows (the whole icon cell on the
+                // desktop grid), else as wide as the square icon box.
+                let strip_w = filmstrip::geometry_for_width(video_strip_w.unwrap_or(target_px)).w;
+                let cache_p = video_thumb_cache_path(p, strip_w);
                 if cache_p.is_file() {
                     if let Some(s) = cache_p.to_str() {
-                        if icons.load(s, target_px).is_some() {
-                            return icons.load(s, target_px);
+                        // Loaded at its own width: the fit-into-square decode keeps it 1:1.
+                        if icons.load(s, strip_w).is_some() {
+                            return icons.load(s, strip_w);
                         }
                     }
                 } else {
-                    ensure_video_thumb_async(p, cache_p, target_px);
+                    ensure_video_thumb_async(p, cache_p, strip_w);
                 }
             }
         }
@@ -1705,43 +1944,84 @@ mod tests {
     }
 
     #[test]
-    fn test_overlay_filmstrip_edges_draws_bars_and_sprocket_holes() {
-        let mut pix = solid_pixmap(96, 96, 40, 180, 90);
-        overlay_filmstrip_edges(&mut pix);
+    fn test_wide_image_thumb_box_fits_without_cropping() {
+        // 200% desktop: 152 px cell, 96 px icons -> 140x96 preview box.
+        let (bw, bh) = image_thumb_box(152, 96);
+        assert_eq!((bw, bh), (140, 96));
+        let (fw, fh) = fit_into_box(1920, 1080, bw, bh);
+        assert_eq!((fw, fh), (140, 79), "16:9 fills the width");
+        assert_eq!(fit_into_box(1080, 1920, bw, bh), (54, 96), "9:16 keeps full height");
+        assert_eq!(fit_into_box(512, 512, bw, bh), (96, 96), "1:1 stays square");
+        // 140x79 vs the old 96x54 stamp: more than double the area.
+        assert!(fw * fh > 2 * 96 * 54);
+        // Never narrower than the square icon, even in a cramped cell.
+        assert_eq!(image_thumb_box(80, 96), (96, 96));
+        assert_eq!(fit_into_box(0, 10, 140, 96), (1, 1));
+    }
 
-        let w = pix.w as usize;
-        let bar_w = (96i32 / 10).clamp(4, 14) as usize;
-        assert!(bar_w >= 4);
+    #[test]
+    fn test_image_thumb_cache_key_includes_box_and_skips_old_square_cache() {
+        let p = Path::new("/tmp/nonexistent-shot.jpg");
+        let a = image_thumb_cache_path(p, 140, 96);
+        assert_ne!(a, image_thumb_cache_path(p, 96, 96));
+        assert_ne!(a, thumb_cache_path(p, 96));
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("img2_") && name.ends_with("_140x96.png"), "{name}");
+    }
 
-        let mut left_dark = 0usize;
-        let mut left_light = 0usize;
-        let mut right_dark = 0usize;
-        let mut right_light = 0usize;
-        for y in 0..96usize {
-            for x in 0..bar_w {
-                let li = (y * w + x) * 4;
-                let lr = (pix.rgba[li], pix.rgba[li + 1], pix.rgba[li + 2], pix.rgba[li + 3]);
-                if lr == (22, 24, 28, 230) {
-                    left_dark += 1;
-                } else if lr == (225, 228, 234, 230) {
-                    left_light += 1;
-                }
-                let rx = w - 1 - x;
-                let ri = (y * w + rx) * 4;
-                let rr = (pix.rgba[ri], pix.rgba[ri + 1], pix.rgba[ri + 2], pix.rgba[ri + 3]);
-                if rr == (22, 24, 28, 230) {
-                    right_dark += 1;
-                } else if rr == (225, 228, 234, 230) {
-                    right_light += 1;
-                }
-            }
+    #[test]
+    fn test_png_image_thumb_decodes_to_wide_box_with_exact_aspect() {
+        let base = std::env::temp_dir().join(format!(
+            "nfua-desktop-img-thumb-{}-{}",
+            std::process::id(),
+            TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for (name, sw, sh, want) in [
+            ("wide.png", 320u32, 180u32, (140u32, 79u32)),
+            ("tall.png", 180, 320, (54, 96)),
+            ("square.png", 200, 200, (96, 96)),
+        ] {
+            let p = base.join(name);
+            let rgba: Vec<u8> = (0..sw * sh).flat_map(|_| [20u8, 40, 200, 255]).collect();
+            assert!(write_rgba_png(&p, sw, sh, &rgba));
+            let (w, h, px) = decode_image_thumb_box(&p, "png", 140, 96).expect("decode");
+            assert_eq!((w, h), want, "{name}");
+            assert_eq!(px.len(), (w * h * 4) as usize);
+            // Uniform color survives the area resample (no cropping, no edge darkening).
+            assert_eq!(&px[..4], &[20, 40, 200, 255]);
+            assert_eq!(&px[px.len() - 4..], &[20, 40, 200, 255]);
         }
-        assert!(left_dark > 0 && left_light > 0, "left filmstrip must have dark bar + light sprocket holes");
-        assert!(right_dark > 0 && right_light > 0, "right filmstrip must have dark bar + light sprocket holes");
+        assert!(load_image_thumb(&base.join("missing.svg"), 140, 96).is_none(), "vector stays an icon");
+        let _ = fs::remove_dir_all(&base);
+    }
 
-        // Center video pixels must remain untouched
-        let ci = (48 * w + 48) * 4;
-        assert_eq!((pix.rgba[ci], pix.rgba[ci + 1], pix.rgba[ci + 2]), (40, 180, 90));
+    #[test]
+    fn test_image_thumb_frame_is_drawn_outside_the_picture() {
+        let mut surf = ShmSurface::new_offscreen(40, 30);
+        let black = IconPixmap { w: 20, h: 10, rgba: [0u8, 0, 0, 255].repeat(200) };
+        blit_image_thumb_framed(&mut surf, 10, 10, &black, 255);
+        let px = |s: &ShmSurface, x: usize, y: usize| {
+            let o = (y * s.width() as usize + x) * 4;
+            s.pixels()[o..o + 3].to_vec()
+        };
+        assert_eq!(px(&surf, 15, 15), vec![0, 0, 0], "picture pixels untouched");
+        let edge = px(&surf, 9, 15);
+        assert!(edge.iter().all(|&c| c >= 40), "hairline lightens the left edge: {edge:?}");
+        assert_eq!(px(&surf, 15, 9), px(&surf, 15, 20), "top and bottom hairlines match");
+        assert_eq!(px(&surf, 5, 5), vec![0, 0, 0], "nothing outside the frame");
+    }
+
+    #[test]
+    fn test_video_strip_cache_key_tracks_strip_width() {
+        let p = Path::new("/tmp/nonexistent-clip.mp4");
+        let a = video_thumb_cache_path(p, 146);
+        let b = video_thumb_cache_path(p, 70);
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("vid4_"), "older cache must never be reused: {name}");
+        assert!(name.ends_with("_146.png"));
     }
 
     #[test]
@@ -1807,7 +2087,7 @@ mod tests {
         let p = Path::new("/tmp/nfua_clip.mov");
         let vp = video_thumb_cache_path(p, 96);
         let vname = vp.file_name().unwrap().to_string_lossy();
-        assert!(vname.starts_with("vid2_") && vname.ends_with("_96.png"), "got {vname}");
+        assert!(vname.starts_with("vid4_") && vname.ends_with("_96.png"), "got {vname}");
 
         let (fp, _mt) = folder_preview_cache_path(Path::new("/tmp/nfua_dir"), "esports", 96);
         let fname = fp.file_name().unwrap().to_string_lossy();
@@ -1876,7 +2156,7 @@ mod tests {
         assert!(!out_empty.is_file());
         assert!(is_known_empty_folder(&empty, 456));
 
-        // 3. Video job with aspect-fill center-crop + filmstrip sprocket bars (when ffmpeg exists)
+        // 3. Widescreen filmstrip video job (when ffmpeg exists)
         let vid = base.join("clip.mov");
         let mk_vid = Command::new("ffmpeg")
             .args([
@@ -1898,33 +2178,35 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         if mk_vid && vid.is_file() {
-            let out_vid = base.join("vid2_out.png");
+            let out_vid = base.join("vid3_out.png");
             let vgen_before = video_thumb_generation();
             PENDING_THUMB_JOBS.fetch_add(1, Ordering::Relaxed);
             run_thumb_job(ThumbJob::Video {
                 src: vid.clone(),
                 out_path: out_vid.clone(),
-                target_px: 96,
+                strip_w: 146,
             });
             assert!(out_vid.is_file(), "video filmstrip PNG must be written");
             assert!(video_thumb_generation() > vgen_before, "VIDEO_THUMB_GEN must increment");
-            let vpix = icon_loader::decode_icon_file(&out_vid, 96).expect("decode video thumb");
-            // Aspect-fill center-crop must yield a full square 96x96 frame (never 96x54 letterboxed)
-            assert_eq!((vpix.w, vpix.h), (96, 96));
-            // Left bar pixel (x=0, y=0) must be dark filmstrip bar
-            assert_eq!((vpix.rgba[0], vpix.rgba[1], vpix.rgba[2]), (22, 24, 28));
-            // Right bar pixel (x=95, y=0) must be dark filmstrip bar
-            let r0 = 95 * 4;
-            assert_eq!((vpix.rgba[r0], vpix.rgba[r0 + 1], vpix.rgba[r0 + 2]), (22, 24, 28));
-            // Center pixel must be the green video frame
-            let c0 = (48 * 96 + 48) * 4;
-            assert!(
-                vpix.rgba[c0 + 1] > 140 && vpix.rgba[c0] < 80,
-                "expected green center frame, got ({},{},{})",
-                vpix.rgba[c0],
-                vpix.rgba[c0 + 1],
-                vpix.rgba[c0 + 2]
-            );
+            let vpix = icon_loader::decode_png_bytes_native(&fs::read(&out_vid).unwrap()).expect("decode video thumb");
+            // Widescreen strip: the full requested width, 16:9 frame between narrow bars.
+            let g = filmstrip::geometry_for_width(146);
+            assert_eq!((vpix.w, vpix.h), (146, g.h));
+            assert!(vpix.w > vpix.h, "video preview must be landscape, not a square crop");
+            let w = vpix.w as usize;
+            let px = |x: usize, y: usize| {
+                let o = (y * w + x) * 4;
+                (vpix.rgba[o], vpix.rgba[o + 1], vpix.rgba[o + 2], vpix.rgba[o + 3])
+            };
+            // Outer columns are dark opaque filmstrip bars.
+            assert_eq!(px(0, 0), (22, 24, 28, 255));
+            assert_eq!(px(w - 1, 0), (22, 24, 28, 255));
+            // The green 16:9 frame spans from bar to bar and top to bottom (nothing cropped away).
+            let gw = g.bar_w as usize;
+            for (x, y) in [(gw + 1, 1), (w - gw - 2, 1), (w / 2, g.h as usize / 2), (gw + 1, g.h as usize - 2)] {
+                let (r, gg, _, a) = px(x, y);
+                assert!(gg > 140 && r < 80 && a == 255, "expected green frame at {x},{y}, got {:?}", px(x, y));
+            }
         }
 
         let _ = fs::remove_dir_all(&base);

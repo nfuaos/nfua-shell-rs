@@ -31,7 +31,12 @@ pub const USAGE: &str = r#"Command line of Restore points (nfua-restore):
     nfua-restore --create DESCRIPTION         make a point now (password)
     nfua-restore --create --type driver|install|update|settings|manual --reason TEXT [--json]
                                               always ONE JSON line on stdout; progress goes to stderr
-    nfua-restore --restore ID [--yes]         restore at the next start (password); then restart the computer
+    nfua-restore --restore ID [--yes] [--now] restore at the next start (password); then restart the computer;
+                                              --now: btrfs, the snapshot becomes the system at once (one restart)
+    nfua-restore --describe ID                the helper's full record of a snapshot (JSON): whether the boot
+                                              menu can start it and what changed; read-only
+    nfua-restore --try-once ID|current        start a btrfs snapshot once as a read-only trial at the next start
+                                              (password); current = back to the current system
     nfua-restore --cancel-restore             forget a scheduled restore that has not started
     nfua-restore --delete ID... [--yes]       delete points (password)
     nfua-restore --pin ID | --unpin ID        a pinned point is never removed to make room
@@ -70,6 +75,8 @@ pub enum CliMode {
     Pin,
     Unpin,
     Configure,
+    TryOnce,
+    Describe,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +84,8 @@ pub struct ParsedArgs {
     pub mode: CliMode,
     pub json: bool,
     pub yes: bool,
+    /// `--restore ID --now`: instant restore.
+    pub now: bool,
     pub standalone: bool,
     pub args: Vec<String>,
     pub create_type: Option<String>,
@@ -90,6 +99,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
     let mut mode: Option<CliMode> = None;
     let mut json_flag = false;
     let mut yes_flag = false;
+    let mut now_flag = false;
     let mut standalone = false;
     let mut args: Vec<String> = Vec::new();
     let mut create_type: Option<String> = None;
@@ -119,6 +129,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
             "--standalone" => standalone = true,
             "--json" => json_flag = true,
             "--yes" => yes_flag = true,
+            "--now" => now_flag = true,
             "--shot" => {
                 let Some(p) = nxt else { return Err(2); };
                 shot = Some(p.to_string());
@@ -158,11 +169,13 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
                 }
                 i += 1;
             }
-            "--scan" | "--restore" | "--pin" | "--unpin" | "--create" => {
+            "--scan" | "--restore" | "--pin" | "--unpin" | "--create" | "--try-once" | "--describe" => {
                 let Some(val) = nxt else { return Err(2); };
                 mode = Some(match x {
                     "--scan" => CliMode::Scan,
                     "--restore" => CliMode::Restore,
+                    "--try-once" => CliMode::TryOnce,
+                    "--describe" => CliMode::Describe,
                     "--pin" => CliMode::Pin,
                     "--unpin" => CliMode::Unpin,
                     "--create" => CliMode::Create,
@@ -193,6 +206,9 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
     }
 
     let final_mode = mode.unwrap_or(CliMode::Window(WindowMode::Wizard));
+    if now_flag && final_mode != CliMode::Restore {
+        return Err(2);
+    }
     if (create_type.is_some() || description.is_some()) && final_mode != CliMode::Create {
         return Err(2);
     }
@@ -219,6 +235,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
         mode: final_mode,
         json: json_flag,
         yes: yes_flag,
+        now: now_flag,
         standalone,
         args,
         create_type,
@@ -331,8 +348,10 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
                 println!("No restore points.");
             } else {
                 for m in &pts {
+                    let label = m.label().map(|l| format!("  [{l}]")).unwrap_or_default();
+                    let good = if m.known_good() == Some(true) { "  [good start]" } else { "" };
                     println!(
-                        "{:<18} {:<16} {:<9} {}{}",
+                        "{:<18} {:<16} {:<9} {}{}{label}{good}",
                         m.id,
                         m.when_cli(),
                         m.r#type,
@@ -375,6 +394,20 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
                             rep.point.when_cli(),
                             rep.point.description
                         );
+                        if let Some(c) = &rep.apt_changed {
+                            let list = |k: &str| c.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+                            let row = |v: &Value| {
+                                v.as_array()
+                                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                                    .unwrap_or_default()
+                            };
+                            println!("What the update after this point changed:");
+                            for (k, word) in [("added", "added"), ("removed", "removed"), ("changed", "changed")] {
+                                for v in list(k) {
+                                    println!("  {word}: {}", row(&v));
+                                }
+                            }
+                        }
                         let empty = data::PkgDiff::default();
                         let d = rep.packages.as_ref().unwrap_or(&empty);
                         println!("Removed by the restore ({}):", d.removed.len());
@@ -400,6 +433,21 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
                     eprintln!("nfua-restore: {}", f.message);
                     Some(if f.kind == "Invalid" { 2 } else { 1 })
                 }
+            }
+        }
+        CliMode::Describe => {
+            let pid = parsed.args.first().map(String::as_str).unwrap_or("");
+            if !names::is_valid_id(pid) {
+                eprintln!("nfua-restore: --describe takes a restore point id");
+                return Some(2);
+            }
+            match RestoreClient::connect(None).and_then(|c| c.describe(pid)) {
+                Ok(v) => {
+                    let v = Value::Object(v);
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()));
+                    Some(0)
+                }
+                Err(e) => Some(report_service_error(parsed, &e)),
             }
         }
         CliMode::Plan => {
@@ -434,7 +482,8 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
         | CliMode::Delete
         | CliMode::Pin
         | CliMode::Unpin
-        | CliMode::Configure => {
+        | CliMode::Configure
+        | CliMode::TryOnce => {
             if let Some(why) = names::gate_refusal() {
                 if parsed.json && parsed.mode == CliMode::Create {
                     println!(
@@ -561,9 +610,36 @@ fn run_mutating(ctx: &Ctx, parsed: &ParsedArgs) -> i32 {
                 Ok(c) => c,
                 Err(e) => return report_service_error(parsed, &e),
             };
-            match client.restore::<fn(&str, f64, &str)>(pid, None) {
+            match client.restore_when::<fn(&str, f64, &str)>(pid, parsed.now, None) {
+                Ok(r) if r.get("done") == Some(&Value::Bool(true)) => {
+                    let undo = r.get("undo_label").and_then(Value::as_str).unwrap_or("");
+                    println!("Restored. The current system was kept as {undo}. Restart the computer to start the restored system.");
+                    0
+                }
                 Ok(_) => {
                     println!("The restore runs at the next start. Restart the computer to begin (save your work first).");
+                    0
+                }
+                Err(e) => report_service_error(parsed, &e),
+            }
+        }
+        CliMode::TryOnce => {
+            let pid = parsed.args.first().map(String::as_str).unwrap_or("");
+            if pid != "current" && !names::is_valid_id(pid) {
+                eprintln!("nfua-restore: --try-once takes a restore point id or current");
+                return 2;
+            }
+            let client = match RestoreClient::connect(None) {
+                Ok(c) => c,
+                Err(e) => return report_service_error(parsed, &e),
+            };
+            match client.boot_once(pid) {
+                Ok(_) if pid == "current" => {
+                    println!("The next start runs the current system.");
+                    0
+                }
+                Ok(_) => {
+                    println!("At the next start the computer runs this snapshot as a trial. Nothing changes on disk.");
                     0
                 }
                 Err(e) => report_service_error(parsed, &e),
@@ -737,5 +813,11 @@ mod tests {
 
         assert_eq!(parse(&s(&["--create", "--type", "undo", "--reason", "x"])).unwrap_err(), 2);
         assert_eq!(parse(&s(&["--unknown-flag"])).unwrap_err(), 2);
+        let p = parse(&s(&["--restore", "20261209-211400", "--now", "--yes"])).unwrap();
+        assert_eq!((p.mode, p.now, p.yes), (CliMode::Restore, true, true));
+        assert_eq!(parse(&s(&["--list", "--now"])).unwrap_err(), 2, "--now only goes with --restore");
+        let p = parse(&s(&["--try-once", "current"])).unwrap();
+        assert_eq!((p.mode, p.args), (CliMode::TryOnce, vec!["current".to_string()]));
+        assert_eq!(parse(&s(&["--describe", "20261209-211400"])).unwrap().mode, CliMode::Describe);
     }
 }

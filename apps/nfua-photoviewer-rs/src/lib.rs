@@ -35,6 +35,7 @@ use nfua_common_rs::config::{self, FileSig};
 use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
@@ -141,6 +142,8 @@ fn install_signals() {
     }
 }
 
+type GeometryOverride = (i32, i32, Option<(i32, i32)>);
+
 struct LaunchOpts {
     open_path: Option<PathBuf>,
     standalone: bool,
@@ -148,27 +151,39 @@ struct LaunchOpts {
     bench_json: bool,
     hold_ms: Option<u64>,
     theme_override: Option<ThemeMode>,
-    geometry_override: Option<(i32, i32, Option<(i32, i32)>)>,
+    geometry_override: Option<GeometryOverride>,
     force_info: Option<bool>,
     force_filmstrip: Option<bool>,
 }
 
-fn parse_file_arg(raw: &str) -> PathBuf {
+fn parse_file_arg(raw: &str) -> Option<PathBuf> {
     if let Some(rest) = raw.strip_prefix("file://") {
-        let stripped = rest
-            .strip_prefix("localhost")
-            .unwrap_or(rest);
-        return PathBuf::from(percent_decode(stripped));
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else {
+            let idx = rest.find('/')?;
+            let auth = &rest[..idx];
+            if !auth.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            &rest[idx..]
+        };
+        let decoded = percent_decode_bytes(path_part)?;
+        let s = String::from_utf8_lossy(&decoded).into_owned();
+        return Some(PathBuf::from(s));
+    }
+    if raw.contains('\0') {
+        return None;
     }
     let p = PathBuf::from(raw);
     if p.is_absolute() {
-        p
+        Some(p)
     } else {
-        env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+        Some(env::current_dir().map(|d| d.join(&p)).unwrap_or(p))
     }
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode_bytes(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -176,19 +191,25 @@ fn percent_decode(s: &str) -> String {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                 if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    if v == 0 {
+                        return None;
+                    }
                     out.push(v);
                     i += 3;
                     continue;
                 }
             }
         }
+        if bytes[i] == 0 {
+            return None;
+        }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    Some(out)
 }
 
-fn parse_geometry(s: &str) -> Option<(i32, i32, Option<(i32, i32)>)> {
+fn parse_geometry(s: &str) -> Option<GeometryOverride> {
     let (wh, pos) = match s.split_once('+') {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
@@ -242,10 +263,8 @@ fn parse_launch_opts(args: &[String]) -> LaunchOpts {
                 opts.geometry_override = parse_geometry(&args[i + 1]);
                 i += 1;
             }
-            _ if !a.starts_with('-') => {
-                if opts.open_path.is_none() {
-                    opts.open_path = Some(parse_file_arg(a));
-                }
+            _ if !a.starts_with('-') && opts.open_path.is_none() => {
+                opts.open_path = parse_file_arg(a);
             }
             _ => {}
         }
@@ -254,18 +273,56 @@ fn parse_launch_opts(args: &[String]) -> LaunchOpts {
     opts
 }
 
-/// Headline shown when a picture can't be opened: a file that is gone (moved or deleted by
-/// another program while the folder was open) or unreadable must not be called "damaged".
-fn open_error_headline(path: &Path) -> &'static str {
-    match fs::File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            "Photo Viewer can't find this picture. It may have been moved, renamed, or deleted."
-        }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            "Photo Viewer can't open this picture because you don't have permission to read it."
-        }
-        _ => "Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.",
+/// English or Ukrainian (for text the shared phrase table does not have).
+fn tl(en: &'static str, uk: &'static str) -> &'static str {
+    if i18n::current_locale() == "uk" {
+        uk
+    } else {
+        en
     }
+}
+
+/// Headline for a path that cannot be opened at all.
+fn unopenable_headline(u: &media::Unopenable) -> &'static str {
+    match u {
+        media::Unopenable::NotFound => i18n::tr(
+            "Photo Viewer can't find this picture. It may have been moved, renamed, or deleted.",
+        ),
+        media::Unopenable::NoPermission => i18n::tr(
+            "Photo Viewer can't open this picture because you don't have permission to read it.",
+        ),
+        media::Unopenable::BrokenLink => tl(
+            "Photo Viewer can't open this picture because it is a link to a file that no longer exists.",
+            "Переглядач фотографій не може відкрити це зображення: це посилання на файл, якого вже немає.",
+        ),
+        media::Unopenable::NotRegular => tl(
+            "Photo Viewer can't open this because it is not a file (it is a pipe, device, socket, or folder).",
+            "Переглядач фотографій не може це відкрити: це не файл, а канал, пристрій, сокет або тека.",
+        ),
+        media::Unopenable::Other(_) => damaged_headline(),
+    }
+}
+
+fn damaged_headline() -> &'static str {
+    i18n::tr("Photo Viewer can't open this picture because the file appears to be damaged, corrupted, or unsupported.")
+}
+
+/// Headline shown when a picture can't be opened: a file that is gone (moved or deleted by
+/// another program while the folder was open), a broken link, a pipe or device, or an
+/// unreadable file must not be called "damaged".
+fn open_error_headline(path: &Path) -> &'static str {
+    match media::check_openable(path) {
+        Err(u) => unopenable_headline(&u),
+        Ok(()) => damaged_headline(),
+    }
+}
+
+/// Where `abs` is in `files`: the same path first, else the same file reached another way.
+fn requested_index(files: &[PathBuf], abs: &Path) -> Option<usize> {
+    files.iter().position(|p| p == abs).or_else(|| {
+        let canon = fs::canonicalize(abs).ok()?;
+        files.iter().position(|p| fs::canonicalize(p).ok().as_ref() == Some(&canon))
+    })
 }
 
 /// Zoom factor for a zoom key: `+` / `=` and the numeric keypad `+` zoom in, `-` and the
@@ -408,6 +465,7 @@ struct ViewerApp {
     theme_override: Option<ThemeMode>,
     theme_sig: Option<FileSig>,
     fonts_sig: Option<FileSig>,
+    locale_sig: String,
 
     win_w: i32,
     win_h: i32,
@@ -425,6 +483,7 @@ struct ViewerApp {
     files: Vec<PathBuf>,
     index: usize,
     current_path: Option<PathBuf>,
+    image_path: Option<PathBuf>,
     image: Option<DecodedImage>,
     camera: CameraInfo,
     video_player: Option<MpvPlayer>,
@@ -501,6 +560,7 @@ impl ViewerApp {
         let dark_pal = Palette::dark(Some(pal.accent));
         let theme_sig = config::signature(&shell_theme::theme_file());
         let fonts_sig = config::signature(&shell_theme::fonts_file());
+        let locale_sig = i18n::reload_active_locale();
 
         let mut text = TextEngine::new(None).ok_or("FreeType TextEngine init failed")?;
         text.set_mode(match shell_theme::font_smoothing() {
@@ -590,7 +650,7 @@ impl ViewerApp {
             .map_err(|e| e.to_string())?;
 
         set_wm_class(&conn, win, APP_NAME, APP_NAME);
-        set_window_title(&conn, win, &atoms, WINDOW_TITLE_BASE);
+        set_window_title(&conn, win, &atoms, i18n::tr(WINDOW_TITLE_BASE));
         set_net_wm_icon(&conn, win, &atoms);
         // Advertise XDND v5 drop target BEFORE mapping the window!
         advertise_xdnd_aware(&conn, win, &atoms);
@@ -606,12 +666,8 @@ impl ViewerApp {
         set_wm_normal_hints(
             &conn,
             win,
-            wx,
-            wy,
-            win_w as u32,
-            win_h as u32,
-            dp(420, scale) as u32,
-            dp(300, scale) as u32,
+            (wx, wy, win_w as u32, win_h as u32),
+            (dp(420, scale) as u32, dp(300, scale) as u32),
             explicit_pos,
         );
         let _ = conn.configure_window(
@@ -668,6 +724,7 @@ impl ViewerApp {
             theme_override: opts.theme_override,
             theme_sig,
             fonts_sig,
+            locale_sig,
             win_w,
             win_h,
             last_normal_geo: [lx, ly, lw, lh],
@@ -683,6 +740,7 @@ impl ViewerApp {
             files: Vec::new(),
             index: 0,
             current_path: None,
+            image_path: None,
             image: None,
             camera: CameraInfo::default(),
             video_player: None,
@@ -732,7 +790,12 @@ impl ViewerApp {
             last_click_at: now - Duration::from_secs(1),
             last_click_pos: (0, 0),
             last_theme_poll: now,
-            theme_watch: FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok(),
+            theme_watch: FileWatcher::new(&[
+                shell_theme::theme_file(),
+                shell_theme::fonts_file(),
+                i18n::locale_file(),
+            ])
+            .ok(),
             can_paint,
             decode_ms: 0.0,
             first_paint_ms: 0.0,
@@ -743,7 +806,7 @@ impl ViewerApp {
             app.open_path_impl(p, true);
         } else {
             app.error_msg = Some((
-                "Open a picture with File > Open (Ctrl+O), or drop one here.".into(),
+                i18n::tr("Open a picture with File > Open (Ctrl+O), or drop one here.").into(),
                 String::new(),
             ));
         }
@@ -801,10 +864,9 @@ impl ViewerApp {
             return 1.0;
         };
         let cr = self.canvas_rect();
-        ((cr.w as f32 / img.w.max(1) as f32)
+        (cr.w as f32 / img.w.max(1) as f32)
             .min(cr.h as f32 / img.h.max(1) as f32)
-            .min(1.0))
-        .max(0.01)
+            .clamp(0.01, 1.0)
     }
 
     fn eff_zoom(&self) -> f32 {
@@ -928,6 +990,24 @@ impl ViewerApp {
         self.toast = Some((text.into(), Instant::now() + Duration::from_millis(ms)));
     }
 
+    fn sync_window_title(&self) {
+        let base = i18n::tr(WINDOW_TITLE_BASE);
+        let title = if let Some(ref p) = self.current_path {
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if fname.is_empty() {
+                base.to_string()
+            } else {
+                format!("{fname} - {base}")
+            }
+        } else {
+            base.to_string()
+        };
+        set_window_title(&self.conn, self.win, &self.atoms, &title);
+    }
+
     // -----------------------------------------------------------------------
     // Opening, Async Decode + Prefetch, Embedded Video, & Folder Navigation
     // -----------------------------------------------------------------------
@@ -973,14 +1053,15 @@ impl ViewerApp {
                 self.files.clear();
                 self.index = 0;
                 self.current_path = None;
+                self.image_path = None;
                 self.image = None;
                 self.loading_path = None;
                 self.camera = CameraInfo::default();
                 self.error_msg = Some((
-                    "There are no pictures in this folder.".into(),
+                    i18n::tr("There are no pictures in this folder.").into(),
                     abs.to_string_lossy().to_string(),
                 ));
-                set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+                self.sync_window_title();
                 return;
             }
             self.files = items;
@@ -992,17 +1073,16 @@ impl ViewerApp {
         let parent = abs.parent().map(Path::to_path_buf);
         if let Some(ref d) = parent {
             self.dir = Some(d.clone());
+            // The asked-for path is always in the list (see `list_folder_images`), so the
+            // viewer opens that very path, or shows why it can't, and never a neighbour.
             self.files = list_folder_images(d, Some(&abs), self.cfg.show_videos);
-            let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-            self.index = self
-                .files
-                .iter()
-                .position(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon)
-                .unwrap_or(0);
-            if self.files.is_empty() {
-                self.files.push(abs);
-                self.index = 0;
-            }
+            self.index = match requested_index(&self.files, &abs) {
+                Some(i) => i,
+                None => {
+                    self.files.insert(0, abs);
+                    0
+                }
+            };
         } else {
             self.files = vec![abs];
             self.index = 0;
@@ -1021,14 +1101,15 @@ impl ViewerApp {
             self.files.clear();
             self.index = 0;
             self.current_path = None;
+            self.image_path = None;
             self.image = None;
             self.loading_path = None;
             self.camera = CameraInfo::default();
             self.error_msg = Some((
-                "There are no pictures in this folder.".into(),
+                i18n::tr("There are no pictures in this folder.").into(),
                 d.to_string_lossy().to_string(),
             ));
-            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+            self.sync_window_title();
             return;
         }
         self.files = items;
@@ -1046,6 +1127,7 @@ impl ViewerApp {
 
     fn apply_decoded_image(
         &mut self,
+        path: PathBuf,
         img: DecodedImage,
         camera: CameraInfo,
         decode_ms: f64,
@@ -1059,6 +1141,7 @@ impl ViewerApp {
             None
         };
         let (iw, ih) = (img.w, img.h);
+        self.image_path = Some(path);
         self.image = Some(img);
         self.error_msg = None;
         self.loading_path = None;
@@ -1128,14 +1211,15 @@ impl ViewerApp {
         let mut dirty = false;
         for ev in events {
             match ev {
-                LoaderEvent::CurrentReady { gen, path, result } => {
+                LoaderEvent::Current { gen, path, result } => {
                     if gen == self.decode_gen && self.current_path.as_deref() == Some(path.as_path()) {
                         self.loading_path = None;
-                        match result {
+                        match *result {
                             Ok((img, cam, ms)) => {
-                                self.apply_decoded_image(img, cam, ms, false);
+                                self.apply_decoded_image(path, img, cam, ms, false);
                             }
                             Err(e) => {
+                                self.image_path = None;
                                 self.image = None;
                                 self.camera = CameraInfo::default();
                                 self.next_anim_at = None;
@@ -1148,7 +1232,7 @@ impl ViewerApp {
                         dirty = true;
                     }
                 }
-                LoaderEvent::VideoInfoReady { gen, path, info } => {
+                LoaderEvent::VideoInfo { gen, path, info } => {
                     if gen == self.decode_gen && self.current_path.as_deref() == Some(path.as_path()) {
                         if let Some(ref vi) = info {
                             if let Some(ref mut vp) = self.video_player {
@@ -1161,7 +1245,7 @@ impl ViewerApp {
                         dirty = true;
                     }
                 }
-                LoaderEvent::ThumbReady { path, thumb } => {
+                LoaderEvent::Thumb { path, thumb } => {
                     self.thumbs.insert(path, thumb);
                     if self.cfg.filmstrip {
                         dirty = true;
@@ -1191,32 +1275,42 @@ impl ViewerApp {
 
         let Some(path) = self.files.get(self.index).cloned() else {
             self.current_path = None;
+            self.image_path = None;
             self.image = None;
             self.loading_path = None;
             self.camera = CameraInfo::default();
-            self.error_msg = Some(("There are no more pictures in this folder.".into(), String::new()));
-            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+            self.error_msg = Some((
+                i18n::tr("There are no more pictures in this folder.").into(),
+                String::new(),
+            ));
+            self.sync_window_title();
             return;
         };
 
         self.current_path = Some(path.clone());
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        set_window_title(
-            &self.conn,
-            self.win,
-            &self.atoms,
-            &format!("{fname} - {WINDOW_TITLE_BASE}"),
-        );
+        self.sync_window_title();
 
         // Center filmstrip on selected item immediately (even before async decode finishes!)
         self.strip_offset_dp = -(self.index as f32 * 92.0 + 46.0);
         self.info_scroll_px = 0;
 
+        // Missing, a broken link, a pipe or a device: say so for this very path (never wait on
+        // it, never hand it to a decoder or to mpv).
+        if let Err(u) = media::check_openable(&path) {
+            self.image_path = None;
+            self.image = None;
+            self.camera = CameraInfo::default();
+            self.loading_path = None;
+            self.next_anim_at = None;
+            self.zoom_popup_open = false;
+            self.error_msg = Some((unopenable_headline(&u).into(), path.to_string_lossy().into_owned()));
+            self.schedule_prefetch();
+            return;
+        }
+
         // Video file: launch embedded `mpv --wid` cleanly in child viewport window!
         if is_video_path(&path) {
+            self.image_path = None;
             self.image = None;
             self.camera = CameraInfo::default();
             self.loading_path = None;
@@ -1239,7 +1333,10 @@ impl ViewerApp {
                     self.video_player = Some(vp);
                 }
                 Err(e) => {
-                    self.error_msg = Some(("Could not start embedded video player (mpv).".into(), e));
+                    self.error_msg = Some((
+                        i18n::tr("Could not start embedded video player (mpv).").into(),
+                        e,
+                    ));
                 }
             }
             self.loader.request_video_info(gen, path);
@@ -1249,7 +1346,7 @@ impl ViewerApp {
 
         // Image file: check LRU cache first for instant < 0.05 ms flip!
         if let Some((img, cam)) = self.loader.cache_get(&path) {
-            self.apply_decoded_image(img, cam, 0.0, keep_same_view);
+            self.apply_decoded_image(path, img, cam, 0.0, keep_same_view);
             self.schedule_prefetch();
             return;
         }
@@ -1260,10 +1357,11 @@ impl ViewerApp {
                 Ok(img) => {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let cam = read_camera_info(&path);
-                    self.loader.cache_put(path, img.clone(), cam.clone());
-                    self.apply_decoded_image(img, cam, ms, keep_same_view);
+                    self.loader.cache_put(path.clone(), img.clone(), cam.clone());
+                    self.apply_decoded_image(path, img, cam, ms, keep_same_view);
                 }
                 Err(e) => {
+                    self.image_path = None;
                     self.image = None;
                     self.camera = CameraInfo::default();
                     self.loading_path = None;
@@ -1333,6 +1431,17 @@ impl ViewerApp {
     fn rotate(&mut self, quarter_turns: i32) {
         // Ensure any just-completed async decode is applied before rotating!
         self.poll_loader();
+        if !can_rotate_loaded_image(
+            self.loading_path.is_some(),
+            self.image.is_some(),
+            self.current_path.as_deref(),
+            self.image_path.as_deref(),
+        ) {
+            if self.loading_path.is_some() || self.image_path != self.current_path {
+                self.flash(i18n::tr("Loading..."), 900);
+            }
+            return;
+        }
         let Some(ref mut img) = self.image else {
             return;
         };
@@ -1357,8 +1466,8 @@ impl ViewerApp {
         self.clamp_pan();
         match save_res {
             Ok(true) => {}
-            Ok(false) => self.flash("Turned on screen only", 1800),
-            Err(e) => self.flash(format!("Turned on screen only: {e}"), 2200),
+            Ok(false) => self.flash(i18n::tr("Turned on screen only"), 1800),
+            Err(e) => self.flash(format!("{}: {e}", i18n::tr("Turned on screen only")), 2200),
         }
     }
 
@@ -1368,10 +1477,10 @@ impl ViewerApp {
         };
         if horizontal {
             img.flip_h();
-            self.flash("Flipped on screen only", 1200);
+            self.flash(i18n::tr("Flipped on screen only"), 1200);
         } else {
             img.flip_v();
-            self.flash("Flipped on screen only", 1200);
+            self.flash(i18n::tr("Flipped on screen only"), 1200);
         }
     }
 
@@ -1382,7 +1491,7 @@ impl ViewerApp {
         if let Ok(png) = img.to_png_bytes() {
             self.clipboard
                 .set_image(&self.conn, self.win, &self.atoms, path, png);
-            self.flash("Copied", 900);
+            self.flash(i18n::tr("Copied"), 900);
         }
     }
 
@@ -1394,7 +1503,7 @@ impl ViewerApp {
                 &self.atoms,
                 p.to_string_lossy().to_string(),
             );
-            self.flash("Path copied", 900);
+            self.flash(i18n::tr("Path copied"), 900);
         }
     }
 
@@ -1405,7 +1514,7 @@ impl ViewerApp {
         let fname = p
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "this picture".into());
+            .unwrap_or_else(|| i18n::tr("this picture").into());
         self.modal = ModalState::DeleteConfirm { filename: fname };
     }
 
@@ -1418,8 +1527,8 @@ impl ViewerApp {
         // Already gone (deleted or moved by another program): nothing to put in the Recycle
         // Bin, so just drop it from the list instead of failing with "Could not delete".
         if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            self.drop_from_list(&path, "There are no more pictures in this folder.", "");
-            self.flash("This picture was already moved or deleted", 1800);
+            self.drop_from_list(&path, i18n::tr("There are no more pictures in this folder."), "");
+            self.flash(i18n::tr("This picture was already moved or deleted"), 1800);
             return;
         }
         match move_to_trash(&path) {
@@ -1430,13 +1539,13 @@ impl ViewerApp {
                 }
                 self.drop_from_list(
                     &path,
-                    "There are no more pictures in this folder.",
-                    "Ctrl+Z puts the deleted picture back.",
+                    i18n::tr("There are no more pictures in this folder."),
+                    i18n::tr("Ctrl+Z puts the deleted picture back."),
                 );
-                self.flash("Moved to the Recycle Bin — Ctrl+Z to undo", 1800);
+                self.flash(i18n::tr("Moved to the Recycle Bin — Ctrl+Z to undo"), 1800);
             }
             Err(e) => {
-                self.flash(format!("Could not delete: {e}"), 2200);
+                self.flash(format!("{}: {e}", i18n::tr("Failed")), 2200);
             }
         }
     }
@@ -1452,10 +1561,11 @@ impl ViewerApp {
         if self.files.is_empty() {
             self.index = 0;
             self.current_path = None;
+            self.image_path = None;
             self.image = None;
             self.loading_path = None;
             self.error_msg = Some((empty_title.into(), empty_hint.into()));
-            set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+            self.sync_window_title();
         } else {
             self.index = pos.min(self.files.len() - 1);
             self.load_current(false);
@@ -1470,24 +1580,20 @@ impl ViewerApp {
             UndoAction::Trash(entry) => match restore_from_trash(&entry) {
                 Ok(()) => {
                     self.open_path(&entry.orig_path);
-                    self.flash("Restored from Recycle Bin", 1100);
+                    self.flash(i18n::tr("Restored from Recycle Bin"), 1100);
                 }
                 Err(e) => {
-                    self.flash(format!("Could not restore: {e}"), 2000);
+                    self.flash(format!("{}: {e}", i18n::tr("Failed")), 2000);
                 }
             },
             UndoAction::Move { orig_path, moved_path } => {
-                let res = fs::rename(&moved_path, &orig_path).or_else(|_| {
-                    fs::copy(&moved_path, &orig_path)?;
-                    fs::remove_file(&moved_path)
-                });
-                match res {
+                match crate::media::rename_noreplace(&moved_path, &orig_path) {
                     Ok(()) => {
                         self.open_path(&orig_path);
-                        self.flash("Move undone", 1200);
+                        self.flash(i18n::tr("Move undone"), 1200);
                     }
                     Err(e) => {
-                        self.flash(format!("Could not undo move: {e}"), 2000);
+                        self.flash(format!("{}: {e}", i18n::tr("Failed")), 2000);
                     }
                 }
             }
@@ -1522,13 +1628,14 @@ impl ViewerApp {
                     if self.files.is_empty() {
                         self.index = 0;
                         self.current_path = None;
+                        self.image_path = None;
                         self.image = None;
                         self.loading_path = None;
                         self.error_msg = Some((
-                            "There are no more pictures in this folder.".into(),
-                            "Ctrl+Z moves the picture back.".into(),
+                            i18n::tr("There are no more pictures in this folder.").into(),
+                            i18n::tr("Ctrl+Z moves the picture back.").into(),
                         ));
-                        set_window_title(&self.conn, self.win, &self.atoms, WINDOW_TITLE_BASE);
+                        self.sync_window_title();
                     } else {
                         self.index = pos.min(self.files.len() - 1);
                         self.load_current(false);
@@ -1538,9 +1645,14 @@ impl ViewerApp {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("folder");
-                self.flash(format!("Moved to {folder_name} — Ctrl+Z to undo"), 1800);
+                let msg = if i18n::current_locale() == "en" {
+                    format!("Moved to {folder_name} — Ctrl+Z to undo")
+                } else {
+                    format!("{}: {folder_name} — {}", i18n::tr("Move"), i18n::tr("Undo (Ctrl+Z)"))
+                };
+                self.flash(msg, 1800);
             }
-            Err(e) => self.flash(format!("Move failed: {e}"), 2200),
+            Err(e) => self.flash(format!("{}: {e}", i18n::tr("Failed")), 2200),
         }
     }
 
@@ -1555,9 +1667,14 @@ impl ViewerApp {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("folder");
-                self.flash(format!("Copied to {folder_name}"), 1400);
+                let msg = if i18n::current_locale() == "en" {
+                    format!("Copied to {folder_name}")
+                } else {
+                    format!("{}: {folder_name}", i18n::tr("Copied"))
+                };
+                self.flash(msg, 1400);
             }
-            Err(e) => self.flash(format!("Copy failed: {e}"), 2200),
+            Err(e) => self.flash(format!("{}: {e}", i18n::tr("Failed")), 2200),
         }
     }
 
@@ -1600,7 +1717,7 @@ impl ViewerApp {
         if let Some(mut cmd) = find_paint_command() {
             cmd.push(path.to_string_lossy().to_string());
             spawn_detached(&cmd);
-            self.flash("Opening in Paint", 1200);
+            self.flash(i18n::tr("Opening in Paint"), 1200);
         }
     }
 
@@ -1631,7 +1748,7 @@ impl ViewerApp {
         if let Ok(out) = Command::new("zenity")
             .args([
                 "--file-selection",
-                "--title=Open",
+                &format!("--title={}", i18n::tr("Open")),
                 &format!("--filename={start}/"),
             ])
             .output()
@@ -1660,7 +1777,12 @@ impl ViewerApp {
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                "--title=Make a copy",
+                &format!(
+                    "--title={}",
+                    i18n::tr("Make a copy...")
+                        .trim_end_matches("...")
+                        .trim_end_matches('…')
+                ),
                 &format!("--filename={}", suggested.display()),
             ])
             .output()
@@ -1669,8 +1791,8 @@ impl ViewerApp {
                 let dst = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
                 if !dst.as_os_str().is_empty() && dst != *path {
                     match fs::copy(path, &dst) {
-                        Ok(_) => self.flash("Copy saved", 1200),
-                        Err(e) => self.flash(format!("Copy failed: {e}"), 2000),
+                        Ok(_) => self.flash(i18n::tr("Copy saved"), 1200),
+                        Err(e) => self.flash(format!("{}: {e}", i18n::tr("Failed")), 2000),
                     }
                 }
             }
@@ -1740,7 +1862,7 @@ impl ViewerApp {
         self.slide_paused = false;
         self.zoom = None;
         self.next_slide_at = Some(Instant::now() + Duration::from_millis(self.cfg.slideshow_speed as u64));
-        self.flash("Slide show — Esc to stop, Space to pause", 1600);
+        self.flash(i18n::tr("Slide show — Esc to stop, Space to pause"), 1600);
     }
 
     fn toggle_slideshow_pause(&mut self) {
@@ -1751,10 +1873,10 @@ impl ViewerApp {
         self.slide_paused = !self.slide_paused;
         if self.slide_paused {
             self.next_slide_at = None;
-            self.flash("Paused", 900);
+            self.flash(i18n::tr("Paused"), 900);
         } else {
             self.next_slide_at = Some(Instant::now() + Duration::from_millis(self.cfg.slideshow_speed as u64));
-            self.flash("Playing", 900);
+            self.flash(i18n::tr("Playing"), 900);
         }
     }
 
@@ -1889,14 +2011,22 @@ impl ViewerApp {
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        format!("Undo delete of {n}")
+                        if i18n::current_locale() == "en" {
+                            format!("Undo delete of {n}")
+                        } else {
+                            format!("{}: {} — {n}", i18n::tr("Undo"), i18n::tr("Delete"))
+                        }
                     }
                     UndoAction::Move { orig_path, .. } => {
                         let n = orig_path
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        format!("Undo move of {n}")
+                        if i18n::current_locale() == "en" {
+                            format!("Undo move of {n}")
+                        } else {
+                            format!("{}: {} — {n}", i18n::tr("Undo"), i18n::tr("Move"))
+                        }
                     }
                 });
                 build_file_menu(have, can_paint, undo_lbl.as_deref(), &self.folder_targets_cache)
@@ -2093,7 +2223,7 @@ impl ViewerApp {
             }
             "toggle_anim_pause" => {
                 self.anim_paused = !self.anim_paused;
-                self.flash(if self.anim_paused { "Paused" } else { "Playing" }, 900);
+                self.flash(i18n::tr(if self.anim_paused { "Paused" } else { "Playing" }), 900);
             }
             "help_about" => {
                 self.modal = ModalState::HelpAbout;
@@ -2129,7 +2259,12 @@ impl ViewerApp {
                     {
                         if let Some(argv) = expand_desktop_exec(&app.exec, &path) {
                             spawn_detached(&argv);
-                            self.flash(format!("Opening in {}", app.name), 1200);
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Opening in {}", app.name)
+                            } else {
+                                format!("{}: {}", i18n::tr("Open"), app.name)
+                            };
+                            self.flash(msg, 1200);
                         }
                     }
                 }
@@ -2195,7 +2330,7 @@ impl ViewerApp {
                 if let Some(ref mut vp) = self.video_player {
                     vp.toggle_pause();
                     let paused = vp.paused;
-                    self.flash(if paused { "Paused" } else { "Playing" }, 800);
+                    self.flash(i18n::tr(if paused { "Paused" } else { "Playing" }), 800);
                 } else {
                     self.start_slideshow();
                 }
@@ -2204,14 +2339,14 @@ impl ViewerApp {
                 if let Some(ref mut vp) = self.video_player {
                     vp.toggle_pause();
                     let paused = vp.paused;
-                    self.flash(if paused { "Paused" } else { "Playing" }, 800);
+                    self.flash(i18n::tr(if paused { "Paused" } else { "Playing" }), 800);
                 }
             }
             HitAction::VideoMute => {
                 if let Some(ref mut vp) = self.video_player {
                     vp.toggle_mute();
                     self.video_muted = vp.muted;
-                    self.flash(if self.video_muted { "Muted" } else { "Unmuted" }, 800);
+                    self.flash(i18n::tr(if self.video_muted { "Muted" } else { "Unmuted" }), 800);
                 }
             }
             HitAction::OverlayPlay => self.toggle_slideshow_pause(),
@@ -2321,6 +2456,7 @@ impl ViewerApp {
             json!(self.image.as_ref().map(|i| [i.w, i.h])),
         );
         st.insert("loading".into(), json!(self.loading_path.is_some()));
+        st.insert("error".into(), json!(self.error_msg.as_ref().map(|e| e.0.clone())));
         let is_video = self
             .current_path
             .as_deref()
@@ -2392,7 +2528,7 @@ impl ViewerApp {
             if let Some(rest) = trimmed.strip_prefix("OPEN\t") {
                 let p = rest.split('\t').next().unwrap_or("");
                 if !p.is_empty() {
-                    open_req = Some(parse_file_arg(p));
+                    open_req = parse_file_arg(p);
                 }
                 return Some("OK".into());
             }
@@ -2454,6 +2590,11 @@ impl ViewerApp {
             self.theme_watch
                 .is_none()
                 .then(|| self.last_theme_poll + Duration::from_millis(THEME_POLL_MS)),
+            // Deferred XDND drop waiting for XdndStatus: wake up to enforce 250 ms timeout.
+            self.xdnd_source
+                .as_ref()
+                .is_some_and(|s| s.has_pending_drop())
+                .then(|| now + Duration::from_millis(50)),
         ];
         earliest_deadline_ms(now, &deadlines)
     }
@@ -2484,6 +2625,12 @@ impl ViewerApp {
                 FontSmoothing::Off => TextMode::HardPixel,
                 FontSmoothing::On => TextMode::Smooth,
             });
+            changed = true;
+        }
+        let next_locale = i18n::reload_active_locale();
+        if next_locale != self.locale_sig {
+            self.locale_sig = next_locale;
+            self.sync_window_title();
             changed = true;
         }
         changed
@@ -2618,7 +2765,7 @@ impl ViewerApp {
                     }
                     Event::ClientMessage(cm) => {
                         if let Some(ref mut src) = self.xdnd_source {
-                            if src.handle_client_message(&cm) {
+                            if src.handle_client_message_with_conn(&self.conn, self.win, &cm) {
                                 continue;
                             }
                         }
@@ -2739,6 +2886,9 @@ impl ViewerApp {
             if self.poll_loader() {
                 dirty = true;
             }
+            if let Some(ref mut src) = self.xdnd_source {
+                src.poll_pending_drop(&self.conn);
+            }
             if let Some(ref mut vp) = self.video_player {
                 if vp.poll_ipc_state() {
                     dirty = true;
@@ -2852,7 +3002,7 @@ impl ViewerApp {
             if dist >= dp(8, self.scale) {
                 self.drag_out_pending = None;
                 if let (Some(ref mut src), Some(ref path)) = (&mut self.xdnd_source, &self.current_path) {
-                    src.begin(&self.conn, self.win, &[path.clone()], vec![self.win], x11rb::CURRENT_TIME);
+                    src.begin(&self.conn, self.win, std::slice::from_ref(path), vec![self.win], x11rb::CURRENT_TIME);
                     let (wx, wy) = window_client_origin(&self.conn, self.win, self.root);
                     let _ = src.update_motion(&self.conn, self.root, self.win, wx + mx, wy + my, x11rb::CURRENT_TIME);
                     self.dragging_out = true;
@@ -2907,7 +3057,7 @@ impl ViewerApp {
         }
 
         // Wheel events (Button4 = up, Button5 = down, Button6/7 = tilt sideways)
-        if matches!(detail, 4 | 5 | 6 | 7) {
+        if matches!(detail, 4..=7) {
             return self.handle_wheel(detail, mx, my, state);
         }
 
@@ -3212,6 +3362,15 @@ impl ViewerApp {
         }
 
         if is(XK_ESCAPE) {
+            if self.dragging_out {
+                self.dragging_out = false;
+                self.drag_out_pending = None;
+                if let Some(ref mut src) = self.xdnd_source {
+                    src.cancel(&self.conn, self.win);
+                }
+                self.cursors.set(&self.conn, self.win, CursorKind::Default);
+                return true;
+            }
             if self.zoom_popup_open {
                 self.zoom_popup_open = false;
                 return true;
@@ -3246,12 +3405,12 @@ impl ViewerApp {
             if let Some(ref mut vp) = self.video_player {
                 vp.toggle_pause();
                 let paused = vp.paused;
-                self.flash(if paused { "Paused" } else { "Playing" }, 900);
+                self.flash(i18n::tr(if paused { "Paused" } else { "Playing" }), 900);
             } else if self.slideshow {
                 self.toggle_slideshow_pause();
             } else if self.image.as_ref().is_some_and(|i| i.frames.len() > 1) {
                 self.anim_paused = !self.anim_paused;
-                self.flash(if self.anim_paused { "Paused" } else { "Playing" }, 900);
+                self.flash(i18n::tr(if self.anim_paused { "Paused" } else { "Playing" }), 900);
             }
             return true;
         }
@@ -3352,7 +3511,7 @@ impl ViewerApp {
                     vp.adjust_volume(5);
                     self.video_volume = vp.volume;
                     self.video_muted = vp.muted;
-                    self.flash(format!("Volume {}%", self.video_volume), 800);
+                    self.flash(format!("{} {}%", i18n::tr("Volume"), self.video_volume), 800);
                 } else {
                     self.step_anim_frame(-1);
                 }
@@ -3362,7 +3521,7 @@ impl ViewerApp {
                     vp.adjust_volume(-5);
                     self.video_volume = vp.volume;
                     self.video_muted = vp.muted;
-                    self.flash(format!("Volume {}%", self.video_volume), 800);
+                    self.flash(format!("{} {}%", i18n::tr("Volume"), self.video_volume), 800);
                 } else {
                     self.step_anim_frame(1);
                 }
@@ -3373,7 +3532,7 @@ impl ViewerApp {
             if let Some(ref mut vp) = self.video_player {
                 vp.toggle_mute();
                 self.video_muted = vp.muted;
-                self.flash(if self.video_muted { "Muted" } else { "Unmuted" }, 800);
+                self.flash(i18n::tr(if self.video_muted { "Muted" } else { "Unmuted" }), 800);
                 return true;
             }
         }
@@ -3451,11 +3610,13 @@ impl ViewerApp {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     install_signals();
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -3558,6 +3719,26 @@ fn __nfua_orig_main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Only allow rotating (and persisting rotation to disk) when an image is loaded for
+/// `current_path` and no background load is in flight — prevents rotating picture A's buffer onto
+/// picture B's path while navigating quickly.
+pub(crate) fn can_rotate_loaded_image(
+    loading: bool,
+    has_image: bool,
+    current_path: Option<&Path>,
+    image_path: Option<&Path>,
+) -> bool {
+    has_image && !loading && current_path.is_some() && image_path == current_path
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = i18n::set_active_locale(code);
+    g
 }
 
 #[cfg(test)]
@@ -3884,6 +4065,7 @@ mod tests {
 
     #[test]
     fn test_open_error_headline_missing_vs_damaged() {
+        let _lg = test_locale_guard("en");
         let dir = std::env::temp_dir().join(format!(
             "nfua-rust-lab-test-pv-headline-{}",
             std::process::id()
@@ -3902,6 +4084,89 @@ mod tests {
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
             assert!(open_error_headline(&locked).contains("permission"));
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mkfifo(p: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// `f` on its own thread; a hang (a FIFO opened for reading) fails instead of blocking.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("blocked on a FIFO")
+    }
+
+    #[test]
+    fn test_requested_path_is_never_swapped_for_a_neighbour() {
+        use crate::media::{check_openable, Unopenable};
+        let dir = std::env::temp_dir().join(format!("nfua-rust-lab-test-pv-requested-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // `corrupt.png` sorts first: the old code fell back to index 0 and showed it.
+        fs::write(dir.join("corrupt.png"), b"\x89PNG\r\n\x1a\n broken").unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(dir.join("good.png")).unwrap();
+        let missing = dir.join("missing.png");
+        let dangling = dir.join("dangling.png");
+        std::os::unix::fs::symlink(dir.join("nowhere.png"), &dangling).unwrap();
+        let looped = dir.join("loop.png");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let fifo = dir.join("fifo.png");
+        mkfifo(&fifo);
+        let good = dir.join("good.png");
+
+        assert_eq!(check_openable(&good), Ok(()));
+        assert_eq!(check_openable(&missing), Err(Unopenable::NotFound));
+        assert_eq!(check_openable(&dangling), Err(Unopenable::BrokenLink));
+        assert_eq!(check_openable(&looped), Err(Unopenable::BrokenLink));
+        let f = fifo.clone();
+        assert_eq!(within(move || check_openable(&f)), Err(Unopenable::NotRegular));
+        assert_eq!(within(|| check_openable(Path::new("/dev/zero"))), Err(Unopenable::NotRegular));
+        assert_eq!(check_openable(&dir), Err(Unopenable::NotRegular));
+
+        // The folder scan lists neither the FIFO nor the broken links (and never opens them).
+        let d = dir.clone();
+        let mut plain = within(move || list_folder_images(&d, None, true));
+        plain.sort();
+        assert_eq!(plain, vec![dir.join("corrupt.png"), good.clone()]);
+        // The asked-for path always gets its own slot in the list, and is the one chosen.
+        for req in [&missing, &dangling, &fifo, &good] {
+            let (d, r) = (dir.clone(), req.clone());
+            let files = within(move || list_folder_images(&d, Some(&r), true));
+            let i = requested_index(&files, req).expect("listed");
+            assert_eq!(&files[i], req);
+            assert_eq!(files.iter().filter(|p| p == &req).count(), 1);
+            assert!(files.contains(&good) && files.contains(&dir.join("corrupt.png")), "neighbours stay: {files:?}");
+        }
+        // Thumbnails and video probes never touch a FIFO either.
+        let f = fifo.clone();
+        assert!(within(move || crate::media::make_thumbnail(&f, 64, 64)).is_none());
+        let f = dir.join("fifo.mp4");
+        mkfifo(&f);
+        assert!(within(move || crate::media::probe_video_info(&f)).is_none());
+
+        {
+            let _lg = test_locale_guard("en");
+            assert!(open_error_headline(&missing).contains("can't find this picture"));
+            assert!(open_error_headline(&dangling).contains("link to a file that no longer exists"));
+            let f = fifo.clone();
+            let h = within(move || open_error_headline(&f));
+            assert!(h.contains("not a file"), "{h}");
+            assert!(open_error_headline(&dir.join("corrupt.png")).contains("damaged"));
+        }
+        {
+            let _lg = test_locale_guard("uk");
+            assert!(open_error_headline(&dangling).contains("посилання на файл, якого вже немає"));
+            let f = fifo.clone();
+            assert!(within(move || open_error_headline(&f)).contains("це не файл"));
+            let _ = i18n::set_active_locale("en");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4058,5 +4323,152 @@ mod tests {
         assert_eq!(word_wrap_cut("abc", 99), 3);
         // Leading space only: don't return 0.
         assert_eq!(word_wrap_cut(" abc", 2), 2);
+    }
+
+    #[test]
+    fn test_i18n_uk_photoviewer_labels() {
+        use nfua_common_rs::context_menu::MenuItem;
+        fn item_label(m: &MenuItem) -> &str {
+            match m {
+                MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => label.as_str(),
+                MenuItem::Separator => "",
+            }
+        }
+        let _lg = test_locale_guard("uk");
+        assert_eq!(i18n::tr(WINDOW_TITLE_BASE), "Переглядач фотографій");
+        assert_eq!(i18n::tr("Loading..."), "Завантаження...");
+        assert_eq!(crate::media::mime_for_ext("png").0, "Зображення PNG");
+        let fmenu = build_file_menu(true, true, None, &[]);
+        assert_eq!(item_label(&fmenu[0]), "Відкрити...");
+        assert_eq!(item_label(&build_view_menu(&ViewerConfig::default(), false, true)[0]), "Панель відомостей");
+        assert_eq!(item_label(&build_slideshow_menu(true, &ViewerConfig::default())[0]), "Відтворити");
+        let _ = i18n::set_active_locale("en");
+    }
+
+    #[test]
+    fn test_svg_blocks_external_href_and_svgz_gunzip_is_capped() {
+        let dir = env::temp_dir().join(format!("nfua-pv-sec-svg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. SVG with local file href AND /dev/zero must never hang or read local files.
+        let svg = dir.join("evil.svg");
+        fs::write(
+            &svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><image href="/dev/zero" width="64" height="64"/><image href="/etc/hostname" width="64" height="64"/><rect width="10" height="10" fill="#123456"/></svg>"##,
+        )
+        .unwrap();
+        let img = decode_image_file(&svg).expect("SVG should still rasterize safely without reading href");
+        assert!(img.is_svg);
+
+        // 2. Real gzipped SVG (.svgz) decodes cleanly via bounded in-process gunzip_capped.
+        let small_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="#0f0"/></svg>"##;
+        if let Ok(out) = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                if let Some(mut sin) = c.stdin.take() {
+                    let _ = sin.write_all(small_svg);
+                }
+                c.wait_with_output()
+            })
+        {
+            if out.status.success() {
+                let svgz = dir.join("ok.svgz");
+                fs::write(&svgz, &out.stdout).unwrap();
+                let dec = decode_image_file(&svgz).expect("valid .svgz should decode");
+                assert!(dec.is_svg);
+                assert_eq!(dec.display_size(), (32, 16));
+
+                // Gzip bomb check: compress 128 KiB zeros, verify cap of 64 KiB refuses cleanly.
+                let big = vec![b'A'; 128 * 1024];
+                if let Ok(bomb_out) = Command::new("gzip")
+                    .arg("-9c")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .and_then(|mut c| {
+                        use std::io::Write;
+                        if let Some(mut sin) = c.stdin.take() {
+                            let _ = sin.write_all(&big);
+                        }
+                        c.wait_with_output()
+                    })
+                {
+                    if bomb_out.status.success() {
+                        assert!(crate::media::gunzip_capped(&bomb_out.stdout, 64 * 1024).is_err());
+                        assert_eq!(
+                            crate::media::gunzip_capped(&bomb_out.stdout, 128 * 1024).unwrap().len(),
+                            128 * 1024
+                        );
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_regular_capped_refuses_fifo_and_dev_zero_and_caps_gif() {
+        assert!(crate::media::read_regular_capped(Path::new("/dev/zero"), 1024).is_err());
+        let dir = env::temp_dir().join(format!("nfua-pv-sec-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("pipe.png");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        if rc == 0 {
+            assert!(
+                crate::media::read_regular_capped(&fifo, 1024).is_err(),
+                "FIFO must be rejected non-blockingly"
+            );
+        }
+
+        // Oversized fake-dimension GIF header (width=30000 > MAX_GIF_DIM) must fail fast cleanly.
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&30_000u16.to_le_bytes());
+        gif.extend_from_slice(&30_000u16.to_le_bytes());
+        gif.push(0x80);
+        gif.push(0);
+        gif.push(0);
+        gif.extend_from_slice(&[0; 6]);
+        gif.push(0x3b);
+        let gif_p = dir.join("huge.gif");
+        fs::write(&gif_p, &gif).unwrap();
+        assert!(decode_image_file(&gif_p).is_err());
+
+        // rename_noreplace must refuse overwriting existing destination.
+        let src = dir.join("moved.png");
+        let dst = dir.join("orig.png");
+        fs::write(&src, b"NEW").unwrap();
+        fs::write(&dst, b"KEEP").unwrap();
+        assert!(crate::media::rename_noreplace(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"KEEP");
+        assert!(src.exists());
+
+        // Rotate path-match & loading gate.
+        let a = Path::new("/tmp/a.png");
+        let b = Path::new("/tmp/b.png");
+        assert!(!can_rotate_loaded_image(true, true, Some(a), Some(a)));
+        assert!(!can_rotate_loaded_image(false, true, Some(b), Some(a)));
+        assert!(can_rotate_loaded_image(false, true, Some(b), Some(b)));
+
+        // parse_file_arg strict local file:/// / file://localhost/ and NUL rejection.
+        assert_eq!(parse_file_arg("file:///tmp/a%20b.png"), Some(PathBuf::from("/tmp/a b.png")));
+        assert_eq!(parse_file_arg("file://localhost/tmp/ok.png"), Some(PathBuf::from("/tmp/ok.png")));
+        assert_eq!(parse_file_arg("file://remote.host/tmp/evil.png"), None);
+        assert_eq!(parse_file_arg("file:///tmp/bad%00.png"), None);
+
+        // open_error_headline never blocks on a FIFO.
+        if rc == 0 {
+            let _ = open_error_headline(&fifo);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

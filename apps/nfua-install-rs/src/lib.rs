@@ -17,13 +17,15 @@ mod geproton;
 mod icons;
 mod language;
 mod launch;
+mod licence;
 mod resolve_setup;
 mod rollback;
 mod steam;
+mod strings;
 mod ui;
 
 pub use autofix::{
-    apply_epic_nvidia_override, cleanup_removed_desktop_shortcuts, configure_discord_skip_host_update,
+    apply_epic_nvidia_override, cleanup_removed_desktop_shortcuts,
     configure_epic_gpu_rendering, epic_post_install, has_hardware_gpu, nvidia_driver_loaded,
     remove_epic_nvidia_override,
 };
@@ -289,10 +291,14 @@ fn run_packages_cli(argv: &[String]) -> i32 {
     let req = PlanRequest {
         op: "change".to_string(),
         packages: o.install.clone(),
+        versions: std::collections::BTreeMap::new(),
         remove: o.remove.clone(),
         deb: None,
+        deb_sha256: None,
         accept_remove: o.accept_remove.clone(),
         accept_downgrade: o.accept_downgrade.clone(),
+        licence_accepted: false,
+        licence_ask_live: false,
     };
     let plan = aptplan::simulate(&req);
     let red = aptplan::red_lines(&plan);
@@ -403,7 +409,7 @@ fn run_packages_cli(argv: &[String]) -> i32 {
     });
     match deb::call_helper_method("Run", &payload) {
         Ok(res) => {
-            let ok = res.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(true);
+            let ok = deb::helper_ok(&res);
             if ok {
                 // Same Epic post-install step as the window's install button, and its undo.
                 let home = paths::home_dir();
@@ -478,7 +484,7 @@ fn run_maker_updates_cli(check: bool, notify: bool, sync: bool, want_json: bool)
                     title: it.title.clone(),
                     installed: it.installed_version.clone().unwrap_or_default(),
                     new_version: None,
-                    why: "up to date".to_string(),
+                    why: "not checked (open App Installer > Updates to check upstream)".to_string(),
                 });
             }
         }
@@ -498,23 +504,27 @@ fn run_maker_updates_cli(check: bool, notify: bool, sync: bool, want_json: bool)
                 "new": r.new_version,
                 "why": r.why,
             })).collect::<Vec<_>>(),
-            "problems": [],
+            "problems": if rows.is_empty() {
+                Vec::<String>::new()
+            } else {
+                vec!["Maker upstream .deb update check is not implemented in CLI mode.".to_string()]
+            },
         });
         if want_json {
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else if rows.is_empty() {
-            println!("No newer version found.");
+            println!("No maker .deb apps installed.");
         } else {
             for r in &rows {
                 println!(
-                    "{:<24} {:<16} -> {}",
+                    "{:<24} {:<16} ({})",
                     r.title,
                     r.installed,
-                    r.new_version.as_deref().unwrap_or("up to date")
+                    r.new_version.as_deref().unwrap_or(r.why.as_str())
                 );
             }
         }
-        return 0;
+        return if rows.is_empty() { 0 } else { 1 };
     }
     let saved = auto_updates::saved_maker_updates();
     if want_json {
@@ -609,6 +619,8 @@ fn build_updates_list_json() -> serde_json::Value {
         "read_only": ro_reason.is_some(),
         "read_only_reason": ro_reason,
         "last_checked": last_checked,
+        "op": plan.op,
+        "nvidia_safe_promoted": plan.nvidia_safe_promoted,
         "sections": [
             {"id": "nfua", "name": "NFUA OS", "updates": nfua_rows},
             {"id": "ubuntu", "name": "Ubuntu", "updates": ubuntu_rows},
@@ -624,6 +636,7 @@ fn build_updates_list_json() -> serde_json::Value {
         "phased": plan.phased,
         "held": held,
         "autoremovable": plan.autoremovable,
+        "warnings": plan.warnings,
         "errors": plan.errors,
         "ok": plan.ok,
         "auto": {"enabled": auto_enabled, "installed": auto_enabled},
@@ -631,14 +644,74 @@ fn build_updates_list_json() -> serde_json::Value {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
+}
+
+/// Exit code of a CLI run whose reader closed stdout / stderr early (128 + SIGPIPE, like a shell).
+const BROKEN_PIPE_EXIT: i32 = 141;
+
+/// True for the panic `println!` / `eprintln!` raise when their stream's reader is gone.
+fn is_broken_pipe_print_panic(msg: &str) -> bool {
+    msg.starts_with("failed printing to std") && (msg.contains("Broken pipe") || msg.contains("os error 32"))
+}
+
+/// A caller (e.g. Settings) may close our stdout before we finish printing. `println!` then
+/// panics on `BrokenPipe`, and with `panic = "abort"` that is a SIGABRT core dump. Exit quietly
+/// instead; every other panic still goes through the previous hook unchanged.
+fn install_broken_pipe_guard() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if is_broken_pipe_print_panic(msg) {
+            std::process::exit(BROKEN_PIPE_EXIT);
+        }
+        prev(info);
+    }));
+}
+
+/// Pure CLI modes only talk to the terminal / pipes and `gdbus` children, never to sockets, so
+/// the default SIGPIPE action (quiet termination, no core) is safe and standard there. The GUI /
+/// IPC path keeps Rust's ignored SIGPIPE so a vanished socket peer is an error, not a kill.
+fn restore_default_sigpipe() {
+    // SAFETY: setting a signal disposition to SIG_DFL at startup, before any threads exist.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Modes that print and exit without the window or its single-instance socket.
+/// (`--install-ge-proton` opens the window, `--status` / `--quit` / `Other` may use the socket.)
+fn is_pure_cli_mode(mode: &ParsedCliMode) -> bool {
+    matches!(
+        mode,
+        ParsedCliMode::Version
+            | ParsedCliMode::Help
+            | ParsedCliMode::Updates(_)
+            | ParsedCliMode::Packages(_)
+            | ParsedCliMode::Language(_)
+            | ParsedCliMode::MakerUpdates { .. }
+            | ParsedCliMode::GeProton { .. }
+            | ParsedCliMode::CheckOnly { .. }
+    )
 }
 
 fn __nfua_orig_main() {
+    install_broken_pipe_guard();
     // Lossy: a non-UTF-8 argument (e.g. a file name) must not panic before the window opens.
     let args: Vec<String> = env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
 
-    match classify_cli_args(&args) {
+    let mode = classify_cli_args(&args);
+    if is_pure_cli_mode(&mode) {
+        restore_default_sigpipe();
+    }
+
+    match mode {
         ParsedCliMode::Version => {
             println!("{VERSION}");
             return;
@@ -726,15 +799,35 @@ fn __nfua_orig_main() {
                 "token": tok,
             });
             match deb::call_helper_run(&req) {
-                Ok(_) => {
+                Ok(res) if deb::helper_ok(&res) => {
                     let doc = build_updates_list_json();
+                    let sim_ok = doc["ok"].as_bool() == Some(true);
                     if json {
                         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                    } else {
+                    } else if sim_ok {
                         let total = doc["counts"]["total"].as_u64().unwrap_or(0);
                         println!("Checked for updates: {total} waiting");
+                    } else {
+                        let errs = doc["errors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                            .unwrap_or_else(|| "apt simulation failed".to_string());
+                        eprintln!("nfua-install --check: {errs}");
+                    }
+                    if !sim_ok {
+                        std::process::exit(1);
                     }
                     return;
+                }
+                Ok(res) => {
+                    let msg = deb::helper_error(&res, "Package list refresh failed.");
+                    eprintln!("nfua-install --check: {msg}");
+                    std::process::exit(1);
                 }
                 Err(e) => {
                     eprintln!("nfua-install --check: {e}");
@@ -841,10 +934,14 @@ fn __nfua_orig_main() {
                     if e.security { "  (security)" } else { "" }
                 );
             }
-            println!(
-                "{} update(s) waiting",
-                plan.updates_waiting()
-            );
+            if plan.stale_cache {
+                println!("Package list is out of date \u{2014} check for updates to refresh it.");
+            } else {
+                println!(
+                    "{} update(s) waiting",
+                    plan.updates_waiting()
+                );
+            }
         }
         std::process::exit(if plan.ok { 0 } else { 1 });
     }
@@ -1189,14 +1286,34 @@ fn __nfua_orig_main() {
                     "token": tok,
                 });
                 match deb::call_helper_run(&req) {
-                    Ok(_) => {
+                    Ok(res) if deb::helper_ok(&res) => {
                         let doc = build_updates_list_json();
+                        let sim_ok = doc["ok"].as_bool() == Some(true);
                         if want_json {
                             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                        } else {
+                        } else if sim_ok {
                             println!("Checked: {} update(s) waiting", doc["counts"]["total"].as_u64().unwrap_or(0));
+                        } else {
+                            let errs = doc["errors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                })
+                                .unwrap_or_else(|| "apt simulation failed".to_string());
+                            eprintln!("nfua-install --updates check: {errs}");
+                        }
+                        if !sim_ok {
+                            std::process::exit(1);
                         }
                         return;
+                    }
+                    Ok(res) => {
+                        let msg = deb::helper_error(&res, "Package list refresh failed.");
+                        eprintln!("nfua-install --updates check: {msg}");
+                        std::process::exit(1);
                     }
                     Err(e) => {
                         eprintln!("nfua-install --updates check: {e}");
@@ -1359,7 +1476,7 @@ fn __nfua_orig_main() {
             .cloned()
             .collect();
         if rest.is_empty() {
-            eprintln!("nfua-install-rs --plan: operation required (install, remove, purge, update, update-all, deb, autoremove)");
+            eprintln!("nfua-install-rs --plan: operation required (install, remove, purge, update, update-all, full-upgrade, deb, autoremove)");
             std::process::exit(2);
         }
         let op = rest[0].clone();
@@ -1545,10 +1662,18 @@ pub(crate) fn parse_ui_launch_args(args: &[String]) -> UiLaunchArgs {
                 page = PageId::from_arg(p);
             }
             "--entry" => {
-                if let Some(e) = args.get(i + 1) {
-                    initial_entry = Some(e.clone());
-                    page = PageId::Browse;
+                let mut entries = Vec::new();
+                while i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     i += 1;
+                    for part in args[i].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !entries.iter().any(|x| x == part) {
+                            entries.push(part.to_string());
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    initial_entry = Some(entries.join(","));
+                    page = PageId::Browse;
                 }
             }
             "--package" => {
@@ -1631,6 +1756,9 @@ pub(crate) fn build_ipc_handover_message(ui_args: &UiLaunchArgs) -> String {
         format!("SEARCH\t{clean}")
     } else if let Some(ref e) = ui_args.initial_entry {
         format!("ENTRY\t{e}")
+    } else if let Some(ref p) = ui_args.initial_package {
+        let clean = p.replace(['\t', '\r', '\n'], " ");
+        format!("PACKAGE\t{clean}")
     } else if ui_args.page != PageId::Browse {
         format!("PAGE {}", ui_args.page.as_str())
     } else {
@@ -1640,6 +1768,27 @@ pub(crate) fn build_ipc_handover_message(ui_args: &UiLaunchArgs) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broken_pipe_guard_matches_only_print_panics() {
+        assert!(super::is_broken_pipe_print_panic("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(super::is_broken_pipe_print_panic("failed printing to stderr: Broken pipe (os error 32)"));
+        assert!(!super::is_broken_pipe_print_panic("failed printing to stdout: No space left on device (os error 28)"));
+        assert!(!super::is_broken_pipe_print_panic("index out of bounds: Broken pipe"));
+    }
+
+    #[test]
+    fn sigpipe_default_only_for_pure_cli_modes() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pure = |v: &[&str]| super::is_pure_cli_mode(&super::classify_cli_args(&s(v)));
+        assert!(pure(&["--updates", "check"]));
+        assert!(pure(&["--version"]));
+        assert!(pure(&["--packages", "list"]));
+        assert!(!pure(&["--install-ge-proton"]));
+        assert!(!pure(&["--status"]));
+        assert!(!pure(&["--quit"]));
+        assert!(!pure(&[]));
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::fs;
@@ -1665,6 +1814,49 @@ mod tests {
         assert!(map["heldpkg"].essential);
         assert_eq!(dpkg::held_packages(&map), vec!["heldpkg".to_string()]);
         let _ = fs::remove_file(&tmp);
+    }
+
+    /// Real `apt-get -s upgrade --with-new-pkgs` output (APT 3, Ubuntu 26.04): most `Inst`
+    /// lines end with ordering annotations (`[]`, `[a:amd64 on b:amd64] ...`). Those lines used
+    /// to be dropped, so the Updates page under-counted (76 of 146 on the dev box).
+    pub(crate) const APT_SIM_UPGRADE_FIXTURE: &str = include_str!("../testdata/apt_sim_upgrade.txt");
+
+    #[test]
+    fn inst_lines_with_trailing_ordering_brackets_are_counted() {
+        let plan = aptplan::parse_simulation(APT_SIM_UPGRADE_FIXTURE, 0);
+        assert!(plan.ok, "errors: {:?}", plan.errors);
+        let ups: Vec<&str> = plan.upgrade.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(ups, ["eject", "fdisk", "libblkid1", "libblkid1:i386", "linux-image-generic"]);
+        let new: Vec<&str> = plan.install.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(new, ["linux-image-7.0.0-44-generic", "linux-headers-7.0.0-44"]);
+        // Matches apt's own summary line exactly: "5 upgraded, 2 newly installed".
+        assert_eq!(plan.upgrade.len(), plan.counts.upgraded);
+        assert_eq!(plan.install.len(), plan.counts.new);
+        assert_eq!(plan.updates_waiting(), 7);
+        let b = &plan.upgrade[2];
+        assert_eq!(b.from.as_deref(), Some("2.41.3-3ubuntu2.2"));
+        assert_eq!(b.version, "2.41.3-3ubuntu2.4");
+        assert_eq!(b.arch, "amd64");
+        assert!(b.security);
+        assert_eq!(plan.upgrade[3].arch, "i386");
+        assert_eq!(plan.install[1].arch, "all");
+        // Phased (deferred) and kept-back packages are never counted as waiting updates.
+        assert_eq!(plan.phased.len(), 5);
+        assert_eq!(plan.kept_back.len(), 3);
+        for n in plan.phased.iter().chain(&plan.kept_back) {
+            assert!(!ups.contains(&n.as_str()) && !new.contains(&n.as_str()), "{n} counted");
+        }
+    }
+
+    #[test]
+    fn up_to_date_simulation_reports_zero_waiting() {
+        let out = "Reading package lists...\nBuilding dependency tree...\nReading state information...\n\
+                   Calculating upgrade...\nThe following upgrades have been deferred due to phasing:\n  \
+                   libdrm2 libgbm1 mesa-libgallium\n0 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.\n";
+        let plan = aptplan::parse_simulation(out, 0);
+        assert!(plan.ok);
+        assert_eq!(plan.updates_waiting(), 0, "3 phased packages are not 3 updates");
+        assert_eq!(plan.phased, ["libdrm2", "libgbm1", "mesa-libgallium"]);
     }
 
     #[test]
@@ -1841,6 +2033,53 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
     }
 
     #[test]
+    fn stale_package_list_is_recognised_and_refreshed_before_installing() {
+        let stale = aptplan::parse_simulation(
+            "The following packages will be upgraded:\n  eject\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\nE: Can't find a source to download version '2.41.3-3ubuntu2.4' of 'eject:amd64'\n",
+            100,
+        );
+        assert!(!stale.ok);
+        assert!(stale.stale_cache, "only stale-list errors");
+        assert!(aptplan::is_stale_cache_message("E: Can't find a source to download version '1.0' of 'x:amd64'"));
+        assert!(aptplan::needs_cache_refresh(&stale));
+        assert_eq!(stale.to_json()["stale_cache"], serde_json::json!(true));
+
+        let mixed = aptplan::parse_simulation(
+            "E: Can't find a source to download version '1' of 'eject:amd64'\nE: Could not get lock /var/lib/dpkg/lock-frontend.\n",
+            100,
+        );
+        assert!(!mixed.stale_cache, "a real error is not hidden behind the stale hint");
+        let lock = aptplan::parse_simulation("E: Could not get lock /var/lib/dpkg/lock-frontend.\n", 100);
+        assert!(!lock.stale_cache && !aptplan::needs_cache_refresh(&lock));
+        let fine = aptplan::parse_simulation("0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", 0);
+        assert!(fine.ok && !fine.stale_cache);
+
+        // Installing all updates on that list refreshes it once and then succeeds.
+        let req = PlanRequest { op: "update-all".to_string(), ..Default::default() };
+        let refreshes = AtomicUsize::new(0);
+        let plan = aptplan::plan_with_auto_refresh(
+            &req,
+            |_| {
+                if refreshes.load(Ordering::SeqCst) == 0 {
+                    stale.clone()
+                } else {
+                    aptplan::parse_simulation(
+                        "Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n",
+                        0,
+                    )
+                }
+            },
+            || {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert!(plan.ok && plan.retried_after_refresh && !plan.stale_cache);
+        assert_eq!(plan.upgrade.len(), 1);
+    }
+
+    #[test]
     fn test_r39_needs_cache_refresh_triggers_and_ignores_unrelated() {
         let missing_cand = aptplan::parse_simulation(
             "Package obs-studio is not available, but is referred to by another package.\nE: Package 'obs-studio' has no installation candidate\n",
@@ -2004,6 +2243,14 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
                 text: "Unpacking audacity...".to_string(),
             })
         );
+        let t_line = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Transfer ('deadbeef01234567', '{\"done\":312400000,\"total\":820100000,\"rate\":38200000,\"eta\":13,\"files_done\":12,\"files_total\":40,\"workers\":4,\"active\":[]}')";
+        let Some(deb::HelperSignal::Transfer(t)) = deb::parse_gdbus_signal_line(t_line, tok) else { panic!("transfer not parsed") };
+        assert_eq!((t.done, t.files_total, t.eta), (312_400_000, 40, Some(13)));
+        assert_eq!(t.status_for("en"), "Downloading 12 of 40 · 312.4 of 820.1 MB · 38.2 MB/s · 13 s left");
+        assert_eq!(t.status_for("uk"), "Завантаження 12 з 40 · 312.4 з 820.1 МБ · 38.2 МБ/с · ще 13 с");
+        assert!((t.percent() - 38.09).abs() < 0.1);
+        let junk = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Transfer ('deadbeef01234567', 'not json')";
+        assert_eq!(deb::parse_gdbus_signal_line(junk, tok), None);
         let o_line = "/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Output ('deadbeef01234567', 'Setting up audacity (3.7.7)...')";
         assert_eq!(
             deb::parse_gdbus_signal_line(o_line, tok),
@@ -2011,6 +2258,71 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
         );
         // Mismatched token must be ignored cleanly
         assert_eq!(deb::parse_gdbus_signal_line(p_line, "other_token"), None);
+    }
+
+    #[test]
+    fn helper_question_signal_is_parsed_for_the_licence_answer() {
+        let tok = "deadbeef01234567";
+        // gdbus quotes a string holding an apostrophe with double quotes and escapes the inner ones.
+        let q_line = r#"/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Question ('deadbeef01234567', '1', "[{\"name\": \"msttcorefonts/accepted-mscorefonts-eula\", \"type\": \"boolean\", \"description\": \"Do you accept the publisher's licence \u00e9?\", \"licence\": true}]")"#;
+        let Some(deb::HelperSignal::Question { qid, questions }) = deb::parse_gdbus_signal_line(q_line, tok) else {
+            panic!("no question parsed");
+        };
+        assert_eq!(qid, "1");
+        let v: serde_json::Value = serde_json::from_str(&questions).unwrap();
+        assert_eq!(v[0]["description"], "Do you accept the publisher's licence \u{e9}?");
+        let (yes, names) = licence::answers(&questions, true);
+        assert_eq!(serde_json::Value::Object(yes), json!({"msttcorefonts/accepted-mscorefonts-eula": "true"}));
+        assert_eq!(names.len(), 1);
+        assert_eq!(serde_json::Value::Object(licence::answers(&questions, false).0)["msttcorefonts/accepted-mscorefonts-eula"], "false");
+        assert_eq!(deb::parse_gdbus_signal_line(q_line, "other_token"), None);
+        // The licence package's catalog entry routes its questions; a plain package does not.
+        let cat = CatalogStore::load(&HashMap::new());
+        let key = cat.resolve_entry("classic-web-fonts").unwrap();
+        let pkg = cat.get(&key).unwrap().pkg_id.clone();
+        let req = PlanRequest { op: "install".into(), packages: vec![pkg], ..Default::default() };
+        assert!(licence::wants_debconf(&req));
+        assert!(!licence::wants_debconf(&PlanRequest { op: "install".into(), packages: vec!["vlc".into()], ..Default::default() }));
+    }
+
+    #[test]
+    fn a_long_licence_note_survives_the_signal_line_and_is_shown_before_the_answer() {
+        // How `gdbus monitor` prints a string argument: double quotes when it holds an apostrophe,
+        // with backslashes and the quote escaped.
+        fn gv(s: &str) -> String {
+            let q = if s.contains('\'') { '"' } else { '\'' };
+            let mut o = String::from(q);
+            for c in s.chars() {
+                match c {
+                    '\\' => o.push_str("\\\\"),
+                    '\n' => o.push_str("\\n"),
+                    c if c == q => {
+                        o.push('\\');
+                        o.push(c);
+                    }
+                    c => o.push(c),
+                }
+            }
+            o.push(q);
+            o
+        }
+        let tok = "deadbeef01234567";
+        let text: String = (1..=80).map(|i| format!("{i}. The publisher's terms, \"quoted\" part {i}.\n\n")).collect();
+        let note = json!([{"name": "msttcorefonts/present-mscorefonts-eula", "type": "note",
+            "description": "EXAMPLE FONTS END-USER LICENSE AGREEMENT", "extended": text, "licence": false}])
+        .to_string();
+        let line = format!("/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Question ('{tok}', '1', {})", gv(&note));
+        let Some(deb::HelperSignal::Question { qid, questions }) = deb::parse_gdbus_signal_line(&line, tok) else {
+            panic!("no question parsed");
+        };
+        assert_eq!(qid, "1");
+        assert_eq!(questions, note, "the JSON comes through unchanged");
+        let mut seen = None;
+        let step = licence::question_step(&questions, "ttf-mscorefonts-installer", licence::LicenceMode::AskWhenShown, &mut seen);
+        assert_eq!(step, licence::QuestionStep::Answer(serde_json::Map::new(), Vec::new()), "the note keeps its default");
+        let doc = seen.expect("the text is kept for the licence question");
+        assert_eq!(doc.text, text);
+        assert_eq!(licence::display_paragraphs(&doc.text).iter().filter(|p| !p.is_empty()).count(), 80);
     }
 
     fn build_test_deb(dir: &Path, pkg: &str, version: &str, arch: &str) -> PathBuf {
@@ -2780,9 +3092,29 @@ End-Date: 2026-11-29  14:00:35
 
         let rev0 = rollback::build_history_revert_request(&entries[0]).unwrap();
         assert_eq!(rev0.op, "install");
-        assert!(rev0.packages.contains(&"curl:amd64=8.10.0-1".to_string()));
-        assert!(rev0.packages.contains(&"old-helper:amd64=1.2-1".to_string()));
+        assert!(rev0.packages.contains(&"curl:amd64".to_string()));
+        assert!(rev0.packages.contains(&"old-helper:amd64".to_string()));
+        assert_eq!(rev0.versions.get("curl:amd64").map(String::as_str), Some("8.10.0-1"));
+        assert_eq!(rev0.versions.get("old-helper:amd64").map(String::as_str), Some("1.2-1"));
         assert!(rev0.accept_downgrade.contains(&"curl".to_string()));
+        let cmd = aptplan::build_command(&rev0, true).unwrap();
+        assert!(cmd.contains(&"curl:amd64=8.10.0-1".to_string()));
+        assert!(cmd.contains(&"old-helper:amd64=1.2-1".to_string()));
+        // All shell/boot/LUKS critical packages are protected from removal.
+        for pkg in [
+            "nfua-shell-rs", "nfua-release", "nfua-keyring", "btrfs-progs", "cryptsetup",
+            "cryptsetup-initramfs", "initramfs-tools", "shim-signed", "grub-efi-amd64-signed",
+            "grub-efi-amd64-bin", "grub-pc", "grub-pc-bin", "grub2-common",
+        ] {
+            assert!(!aptplan::critical_packages([pkg]).is_empty(), "{pkg} must be SESSION_CRITICAL");
+        }
+        // Invalid version pins are rejected cleanly.
+        let mut bad_ver = rev0.clone();
+        bad_ver.versions.insert("curl:amd64".into(), "-bad;ver".into());
+        assert!(aptplan::build_command(&bad_ver, true).is_err());
+        let mut unlisted = rev0.clone();
+        unlisted.versions.insert("unlisted-pkg".into(), "1.0".into());
+        assert!(aptplan::build_command(&unlisted, true).is_err());
 
         // Older entry (pure install -> revert removes newly installed packages)
         assert_eq!(entries[1].install.len(), 3);
@@ -2986,6 +3318,36 @@ End-Date: 2026-11-29  14:00:35
     }
 
     #[test]
+    fn test_package_cli_flag_ipc_and_apt_search_focus() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let parsed = parse_ui_launch_args(&s(&["--page", "browse", "--package", "openssh-server"]));
+        assert_eq!(parsed.page, PageId::Browse);
+        assert_eq!(parsed.initial_package.as_deref(), Some("openssh-server"));
+        assert_eq!(build_ipc_handover_message(&parsed), "PACKAGE\topenssh-server");
+
+        let opts = LaunchOpts {
+            page: PageId::Browse,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: Some("openssh-server".to_string()),
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: Some(env::temp_dir().join("nfua-rust-lab-pkg-shot.png")),
+            shot_demo: None,
+            standalone: true,
+            cfg_path: env::temp_dir().join("nfua-rust-lab-pkg-cfg.json"),
+            sock_path: env::temp_dir().join("nfua-rust-lab-pkg.sock"),
+            keys: build_key_table(),
+        };
+        let st = ui::AppState::new(&opts, 2.0);
+        assert_eq!(st.page, PageId::Browse);
+        assert_eq!(st.search_text, "openssh-server");
+        assert!(st.search_active);
+    }
+
+    #[test]
     fn test_dry_run_epic_games_names_a_real_route_not_a_missing_tool() {
         let inst = HashMap::new();
         let cat = CatalogStore::load(&inst);
@@ -3049,13 +3411,302 @@ End-Date: 2026-11-29  14:00:35
         let dkms_inst = catalog::check_obs_diagnostics_with(&inst, false, true, false);
         assert!(dkms_inst.v4l2_ready);
 
-        // Discord catalog detail note mentions Updates tab
+        // Discord catalog detail note keeps Discord's updater active (never SKIP_HOST_UPDATE).
         let cat = CatalogStore::load(&HashMap::new());
         let discord = cat.get("prog:discord").expect("discord in catalog");
         let note = discord.note.as_deref().unwrap_or("");
         assert!(
-            note.contains("Updates tab"),
-            "Discord note should mention Updates tab: {note}"
+            !note.contains("SKIP_HOST_UPDATE"),
+            "Discord note must not advertise SKIP_HOST_UPDATE: {note}"
         );
+    }
+
+    #[test]
+    fn test_laser26_security_hardening() {
+        // 1. Strict gdbus reply parsing: parse errors and omitted `ok` never default to true.
+        assert_eq!(deb::parse_gdbus_reply("garbage")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{}',)")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{\"ok\": true}', 'extra')")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{\"ok\": true, \"rc\": 0}',)")["ok"], json!(true));
+        assert_eq!(deb::parse_gdbus_reply("(\"{\\\"ok\\\": true}\",)")["ok"], json!(true));
+        assert!(!deb::helper_ok(&json!({})));
+        assert!(deb::helper_ok(&json!({"ok": true})));
+
+        // 2. Empty host allowlist rejected strictly.
+        assert!(deb::validate_https_url("https://dl.google.com/a.deb", &[]).is_err());
+
+        // 3. Flag injection rejected in aptplan::build_command and valid_flatpak_id.
+        let bad_pkg = PlanRequest {
+            op: "install".to_string(),
+            packages: vec!["-o=APT::Update::Pre-Invoke::=id".to_string()],
+            ..Default::default()
+        };
+        assert!(aptplan::build_command(&bad_pkg, false).is_err());
+        assert!(aptplan::valid_flatpak_id("org.mozilla.firefox"));
+        assert!(!aptplan::valid_flatpak_id("--filesystem=host"));
+        assert!(!aptplan::valid_flatpak_id("not-an-id"));
+
+        // 4. TOCTOU deb_sha256 check refuses modified file or missing pinned digest.
+        let tmp = env::temp_dir().join(format!("nfua-rust-lab-toctou-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let deb_path = tmp.join("pkg.deb");
+        fs::write(&deb_path, b"original deb bytes").unwrap();
+        let (_, orig_sha) = deb::sha256_file(&deb_path).unwrap();
+        let dpath = deb_path.to_str().unwrap();
+        assert!(ui::AppState::verify_pinned_deb_before_helper(dpath, None).is_err());
+        assert_eq!(ui::AppState::verify_pinned_deb_before_helper(dpath, Some(&orig_sha)).unwrap(), orig_sha);
+        fs::write(&deb_path, b"swapped evil bytes").unwrap();
+        assert!(ui::AppState::verify_pinned_deb_before_helper(dpath, Some(&orig_sha)).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvidia_kernel_upgrade_safely_promotes_to_full_upgrade() {
+        // Real Ubuntu 26.04 scenario: linux-image-7.0.0-48-generic + held-back
+        // linux-modules-nvidia-595-open-generic & 595.112.07 driver packages where
+        // full-upgrade ONLY removes superseded linux-modules-nvidia-595-open-7.0.0-43-generic.
+        let upgrade_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following NEW packages will be installed:
+  linux-headers-7.0.0-48 linux-headers-7.0.0-48-generic linux-image-7.0.0-48-generic
+  linux-modules-7.0.0-48-generic
+The following packages have been kept back:
+  libnvidia-cfg1-595 libnvidia-common-595 libnvidia-compute-595 libnvidia-compute-595:i386
+  libnvidia-decode-595 libnvidia-decode-595:i386 libnvidia-encode-595 libnvidia-encode-595:i386
+  libnvidia-extra-595 libnvidia-fbc1-595 libnvidia-fbc1-595:i386 libnvidia-gl-595
+  libnvidia-gl-595:i386 linux-modules-nvidia-595-open-generic nvidia-compute-utils-595
+  nvidia-driver-595-open nvidia-kernel-common-595 nvidia-kernel-source-595-open
+  nvidia-utils-595 xserver-xorg-video-nvidia-595
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 4 newly installed, 0 to remove and 20 not upgraded.
+Inst linux-headers-7.0.0-48 (7.0.0-48.48 Ubuntu:26.04/resolute-updates [all])
+Inst linux-headers-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+";
+        let full_out = "\
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Calculating upgrade...
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic
+The following NEW packages will be installed:
+  linux-headers-7.0.0-48 linux-headers-7.0.0-48-generic linux-image-7.0.0-48-generic
+  linux-modules-7.0.0-48-generic linux-modules-nvidia-595-open-7.0.0-48-generic
+  nvidia-firmware-595-595.112.07
+The following packages will be upgraded:
+  libnvidia-gl-595 libnvidia-gl-595:i386 linux-image-generic
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open nvidia-kernel-common-595
+6 upgraded, 6 newly installed, 1 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Inst linux-headers-7.0.0-48 (7.0.0-48.48 Ubuntu:26.04/resolute-updates [all])
+Inst linux-headers-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-firmware-595-595.112.07 (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64]) []
+Inst nvidia-kernel-common-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+Inst libnvidia-gl-595:i386 [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [i386])
+Inst nvidia-driver-595-open [595.99.02-0ubuntu0.26.04.1] (595.112.07-0ubuntu0.26.04.1 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let mut up = aptplan::parse_simulation(upgrade_out, 0);
+        up.op = "update-all".to_string();
+        assert!(aptplan::should_probe_nvidia_full_upgrade(&up));
+
+        let promoted = aptplan::resolve_update_all_plan(up, || {
+            let mut fp = aptplan::parse_simulation(full_out, 0);
+            fp.op = "full-upgrade".to_string();
+            fp
+        });
+        assert!(promoted.ok);
+        assert!(promoted.nvidia_safe_promoted);
+        assert_eq!(promoted.op, "full-upgrade");
+        assert_eq!(promoted.updates_waiting(), 12);
+        assert_eq!(promoted.remove.len(), 1);
+        assert_eq!(promoted.remove[0].name, "linux-modules-nvidia-595-open-7.0.0-43-generic");
+        assert!(promoted.command.iter().any(|a| a == "full-upgrade"));
+        assert!(!promoted.command.iter().any(|a| a == "--no-remove"));
+        assert!(promoted
+            .install
+            .iter()
+            .any(|e| e.name == "linux-modules-nvidia-595-open-7.0.0-48-generic"));
+        assert!(promoted
+            .upgrade
+            .iter()
+            .any(|e| e.name == "linux-modules-nvidia-595-open-generic"));
+
+        // Verify UI modal carries promoted op="full-upgrade" and accept_remove into helper request.
+        let opts = LaunchOpts {
+            page: PageId::Updates,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: None,
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: env::temp_dir().join("nfua-rust-lab-nvidia-test-cfg.json"),
+            sock_path: env::temp_dir().join("nfua-rust-lab-nvidia-test.sock"),
+            keys: build_key_table(),
+        };
+        let mut st = ui::AppState::new(&opts, 2.0);
+        let req = PlanRequest {
+            op: "update-all".to_string(),
+            ..Default::default()
+        };
+        st.present_plan_modal(req, promoted, String::new(), None, None, None);
+        let modal = st.modal.take().expect("confirm modal");
+        match modal.kind {
+            ui::ModalKind::Confirm {
+                pending_req,
+                needs_red_tick,
+                lines,
+                ..
+            } => {
+                let pr = pending_req.expect("pending_req");
+                assert_eq!(pr.op, "full-upgrade");
+                assert_eq!(pr.accept_remove, vec!["linux-modules-nvidia-595-open-7.0.0-43-generic"]);
+                assert!(needs_red_tick, "removal must still be shown for user confirmation");
+                assert!(lines.iter().any(|l| l.text.contains("NVIDIA kernel driver updates")));
+            }
+            other => panic!("expected Confirm modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nvidia_unsafe_full_upgrade_removals_are_strictly_blocked() {
+        let upgrade_out = "\
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic
+The following packages have been kept back:
+  linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+The following packages will be upgraded:
+  linux-image-generic
+1 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+";
+        for forbidden in [
+            "xfwm4",
+            "firefox",
+            "nfua-desktop",
+            "linux-modules-nvidia-595-open-generic",
+            "nvidia-driver-595-open",
+        ] {
+            let mut up = aptplan::parse_simulation(upgrade_out, 0);
+            up.op = "update-all".to_string();
+            let full_out = format!(
+                "\
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic {forbidden}
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic linux-modules-nvidia-595-open-7.0.0-48-generic
+The following packages will be upgraded:
+  linux-image-generic linux-modules-nvidia-595-open-generic nvidia-driver-595-open
+3 upgraded, 2 newly installed, 2 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Remv {forbidden} [1.0]
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-modules-nvidia-595-open-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst nvidia-driver-595-open [595.99.02] (595.112.07 Ubuntu:26.04/resolute-updates [amd64])
+"
+            );
+            let res = aptplan::resolve_update_all_plan(up, || aptplan::parse_simulation(&full_out, 0));
+            assert!(!res.nvidia_safe_promoted, "removing {forbidden} MUST block promotion");
+            assert_eq!(res.op, "update-all");
+            assert_eq!(res.updates_waiting(), 2, "must stay on safe upgrade --with-new-pkgs plan");
+            assert!(
+                res.warnings.iter().any(|w| w.contains(forbidden)),
+                "must record safety warning naming {forbidden}: {:?}",
+                res.warnings
+            );
+        }
+
+        // Removing linux-modules-nvidia-*-7.0.0-43-generic WITHOUT installing a replacement module is also blocked.
+        let mut up = aptplan::parse_simulation(upgrade_out, 0);
+        up.op = "update-all".to_string();
+        let no_replacement_full = "\
+The following packages will be REMOVED:
+  linux-modules-nvidia-595-open-7.0.0-43-generic
+The following NEW packages will be installed:
+  linux-image-7.0.0-48-generic
+The following packages will be upgraded:
+  linux-image-generic nvidia-driver-595-open
+2 upgraded, 1 newly installed, 1 to remove and 0 not upgraded.
+Remv linux-modules-nvidia-595-open-7.0.0-43-generic [7.0.0-43.43]
+Inst linux-image-7.0.0-48-generic (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst linux-image-generic [7.0.0-43.43] (7.0.0-48.48 Ubuntu:26.04/resolute-updates [amd64])
+Inst nvidia-driver-595-open [595.99.02] (595.112.07 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let res = aptplan::resolve_update_all_plan(up, || {
+            aptplan::parse_simulation(no_replacement_full, 0)
+        });
+        assert!(!res.nvidia_safe_promoted, "removal without replacement module must be blocked");
+        assert_eq!(res.op, "update-all");
+    }
+
+    #[test]
+    fn normal_upgrade_without_held_nvidia_stays_upgrade_with_new_pkgs() {
+        let normal_out = "\
+The following packages will be upgraded:
+  eject fdisk
+2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+Inst fdisk [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])
+";
+        let mut up = aptplan::parse_simulation(normal_out, 0);
+        up.op = "update-all".to_string();
+        assert!(!aptplan::should_probe_nvidia_full_upgrade(&up));
+        let mut full_called = false;
+        let res = aptplan::resolve_update_all_plan(up, || {
+            full_called = true;
+            aptplan::AptPlan::default()
+        });
+        assert!(!full_called, "normal upgrades must never run full-upgrade probe");
+        assert!(!res.nvidia_safe_promoted);
+        assert_eq!(res.op, "update-all");
+        assert_eq!(res.updates_waiting(), 2);
+    }
+
+    #[test]
+    fn safe_nvidia_removal_allowlist_checks_versioned_packages_only() {
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-7.0.0-43-generic:amd64"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-objects-nvidia-595-open-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "linux-signatures-nvidia-7.0.0-43-generic"
+        ));
+        assert!(aptplan::is_safe_nvidia_replacement_removal(
+            "nvidia-firmware-595-595.99.02"
+        ));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal(
+            "linux-modules-nvidia-595-open-generic"
+        ));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("nvidia-driver-595-open"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("linux-image-7.0.0-43-generic"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("xfwm4"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("firefox"));
+        assert!(!aptplan::is_safe_nvidia_replacement_removal("nfua-desktop"));
     }
 }

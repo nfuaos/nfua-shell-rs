@@ -16,7 +16,7 @@ mod ui;
 
 use std::env;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{MenuItem, MenuMark, MenuOutcome};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
 use nfua_common_rs::paths;
@@ -208,12 +209,10 @@ fn open_log_key(
         old.stop();
     }
     state.selected_tree_key = key.to_string();
-    if record_history {
-        if state.history.get(state.hpos).map(String::as_str) != Some(key) {
-            state.history.truncate(state.hpos + 1);
-            state.history.push(key.to_string());
-            state.hpos = state.history.len() - 1;
-        }
+    if record_history && state.history.get(state.hpos).map(String::as_str) != Some(key) {
+        state.history.truncate(state.hpos + 1);
+        state.history.push(key.to_string());
+        state.hpos = state.history.len() - 1;
     }
     // Expand parent folders so selected key is visible
     let mut parent = state
@@ -240,7 +239,7 @@ fn open_log_key(
         state.search_cursor = state.filter.search.chars().count();
     }
 
-    state.store = EventStore::new();
+    state.store = EventStore::with_cap(max_load_events());
     state.view_rows.clear();
     state.level_counts = [0; 4];
     state.selected_view_row = None;
@@ -323,19 +322,26 @@ fn pick_open_saved_log(
     let dir_str = start_dir.to_string_lossy().into_owned();
     let theme_arg = if state.light { "light" } else { "dark" };
 
+    let dlg_title = i18n::tr("Open Saved Log");
+    let flt_logs = if i18n::current_locale() == "en" {
+        "Event Logs|*.journal;*.json;*.jsonl;*.log".to_string()
+    } else {
+        format!("{}|*.journal;*.json;*.jsonl;*.log", i18n::tr("Saved Logs"))
+    };
+    let flt_all = format!("{}|*", i18n::tr("All files"));
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--open",
             "--title",
-            "Open Saved Log",
+            dlg_title,
             "--dir",
             &dir_str,
             "--theme",
             theme_arg,
             "--filter",
-            "Event Logs|*.journal;*.json;*.jsonl;*.log",
+            &flt_logs,
             "--filter",
-            "All files|*",
+            &flt_all,
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -361,10 +367,10 @@ fn pick_open_saved_log(
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Open Saved Log",
+            &format!("--title={dlg_title}"),
             &format!("--filename={with_slash}"),
-            "--file-filter=Event Logs | *.journal *.json *.jsonl *.log",
-            "--file-filter=All files | *",
+            &format!("--file-filter={} | *.journal *.json *.jsonl *.log", i18n::tr("Saved Logs")),
+            &format!("--file-filter={} | *", i18n::tr("All files")),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -442,11 +448,12 @@ fn pick_save_events_path(
         .unwrap_or("events.csv");
     let theme_arg = if state.light { "light" } else { "dark" };
 
+    let disp_title = i18n::tr_dyn(title);
     if let Ok(out) = Command::new("nfua-filedialog")
         .args([
             "--save",
             "--title",
-            title,
+            &disp_title,
             "--dir",
             &dir_str,
             "--name",
@@ -482,7 +489,7 @@ fn pick_save_events_path(
             "--file-selection",
             "--save",
             "--confirm-overwrite",
-            &format!("--title={title}"),
+            &format!("--title={disp_title}"),
             &format!("--filename={def_str}"),
             "--file-filter=CSV (Comma Delimited) (*.csv) | *.csv",
             "--file-filter=Text (Tab Delimited) (*.txt) | *.txt",
@@ -546,42 +553,42 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
     let has_flt = is_log && state.filter.is_active();
     match idx {
         0 => vec![
-            MenuItem::action("open_saved", "Open Saved Log..."),
-            MenuItem::action("save_all", "Save All Events As...")
+            MenuItem::action("open_saved", i18n::tr("Open Saved Log...")),
+            MenuItem::action("save_all", i18n::tr("Save All Events As..."))
                 .with_shortcut("Ctrl+S")
                 .with_enabled(is_log),
             MenuItem::Separator,
-            MenuItem::action("exit", "Exit").with_shortcut("Alt+F4"),
+            MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Alt+F4"),
         ],
         1 => vec![
-            MenuItem::action("custom_view", "Create Custom View...").with_enabled(is_log),
+            MenuItem::action("custom_view", i18n::tr("Create Custom View...")).with_enabled(is_log),
             MenuItem::Separator,
-            MenuItem::action("filter", "Filter Current Log...")
+            MenuItem::action("filter", i18n::tr("Filter Current Log..."))
                 .with_shortcut("Ctrl+L")
                 .with_enabled(is_log),
-            MenuItem::action("clear_filter", "Clear Filter").with_enabled(has_flt),
-            MenuItem::action("find", "Find...")
+            MenuItem::action("clear_filter", i18n::tr("Clear Filter")).with_enabled(has_flt),
+            MenuItem::action("find", i18n::tr("Find..."))
                 .with_shortcut("Ctrl+F")
                 .with_enabled(is_log),
-            MenuItem::action("find_next", "Find Next")
+            MenuItem::action("find_next", i18n::tr("Find Next"))
                 .with_shortcut("F3")
                 .with_enabled(is_log && !state.find_last_query.is_empty()),
             MenuItem::Separator,
-            MenuItem::action("log_props", "Properties")
+            MenuItem::action("log_props", i18n::tr("Properties"))
                 .with_shortcut("Alt+Enter")
                 .with_enabled(is_log),
-            MenuItem::action("ev_props", "Event Properties")
+            MenuItem::action("ev_props", i18n::tr("Event Properties"))
                 .with_shortcut("Enter")
                 .with_enabled(has_ev),
-            MenuItem::action("copy_details", "Copy Details as Text")
+            MenuItem::action("copy_details", i18n::tr("Copy Details as Text"))
                 .with_shortcut("Ctrl+C")
                 .with_enabled(has_ev),
-            MenuItem::action("save_sel", "Save Selected Events...").with_enabled(has_ev),
+            MenuItem::action("save_sel", i18n::tr("Save Selected Events...")).with_enabled(has_ev),
             MenuItem::Separator,
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
         ],
         2 => {
-            let mut boot_items = vec![MenuItem::action("boot:all", "All boots").with_mark(
+            let mut boot_items = vec![MenuItem::action("boot:all", i18n::tr("All boots")).with_mark(
                 if state.active_boot.is_none() {
                     MenuMark::Radio
                 } else {
@@ -595,7 +602,7 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
                     .map(|(cur, _)| cur == &b.boot_id)
                     .unwrap_or(false);
                 boot_items.push(
-                    MenuItem::action(format!("boot:{}", b.boot_id), b.label()).with_mark(
+                    MenuItem::action(format!("boot:{}", b.boot_id), ui::boot_label_ui(b)).with_mark(
                         if checked {
                             MenuMark::Radio
                         } else {
@@ -605,19 +612,19 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
                 );
             }
             vec![
-                MenuItem::action("toggle_tree", "Console Tree").with_mark(if state.show_tree {
+                MenuItem::action("toggle_tree", i18n::tr("Console Tree")).with_mark(if state.show_tree {
                     MenuMark::Check
                 } else {
                     MenuMark::None
                 }),
-                MenuItem::action("toggle_actions", "Action Pane").with_mark(
+                MenuItem::action("toggle_actions", i18n::tr("Action Pane")).with_mark(
                     if state.show_actions {
                         MenuMark::Check
                     } else {
                         MenuMark::None
                     },
                 ),
-                MenuItem::action("toggle_preview", "Preview Pane").with_mark(
+                MenuItem::action("toggle_preview", i18n::tr("Preview Pane")).with_mark(
                     if state.show_preview {
                         MenuMark::Check
                     } else {
@@ -625,14 +632,14 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
                     },
                 ),
                 MenuItem::submenu(
-                    "Add/Remove Columns",
+                    i18n::tr("Add/Remove Columns"),
                     vec![
-                        MenuItem::action("col_user", "User").with_mark(if state.show_user_col {
+                        MenuItem::action("col_user", i18n::tr("User")).with_mark(if state.show_user_col {
                             MenuMark::Check
                         } else {
                             MenuMark::None
                         }),
-                        MenuItem::action("col_msg", "Message").with_mark(if state.show_msg_col {
+                        MenuItem::action("col_msg", i18n::tr("Message")).with_mark(if state.show_msg_col {
                             MenuMark::Check
                         } else {
                             MenuMark::None
@@ -641,23 +648,23 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
                 ),
                 MenuItem::Separator,
                 MenuItem::submenu(
-                    "Theme",
+                    i18n::tr("Theme"),
                     vec![
-                        MenuItem::action("theme:auto", "Follow system").with_mark(
+                        MenuItem::action("theme:auto", i18n::tr("Follow system")).with_mark(
                             if state.theme_pref == ThemePref::Auto {
                                 MenuMark::Radio
                             } else {
                                 MenuMark::None
                             },
                         ),
-                        MenuItem::action("theme:dark", "Dark").with_mark(
+                        MenuItem::action("theme:dark", i18n::tr("Dark")).with_mark(
                             if state.theme_pref == ThemePref::Dark {
                                 MenuMark::Radio
                             } else {
                                 MenuMark::None
                             },
                         ),
-                        MenuItem::action("theme:light", "Light").with_mark(
+                        MenuItem::action("theme:light", i18n::tr("Light")).with_mark(
                             if state.theme_pref == ThemePref::Light {
                                 MenuMark::Radio
                             } else {
@@ -667,10 +674,10 @@ fn build_menubar_items(state: &AppState, idx: usize) -> Vec<MenuItem> {
                     ],
                 ),
                 MenuItem::Separator,
-                MenuItem::submenu("Boot", boot_items),
+                MenuItem::submenu(i18n::tr("Boot"), boot_items),
             ]
         }
-        _ => vec![MenuItem::action("about", "About Event Viewer...").with_shortcut("F1")],
+        _ => vec![MenuItem::action("about", i18n::tr("About Event Viewer...")).with_shortcut("F1")],
     }
 }
 
@@ -707,7 +714,7 @@ fn execute_command(
         if bid == "all" {
             state.active_boot = None;
         } else if let Some(info) = state.boots.iter().find(|b| b.boot_id == bid) {
-            state.active_boot = Some((info.boot_id.clone(), info.short_label()));
+            state.active_boot = Some((info.boot_id.clone(), ui::boot_short_label_ui(info)));
         }
         let cur = state.selected_tree_key.clone();
         open_log_key(state, loader, &cur, false, true);
@@ -721,9 +728,9 @@ fn execute_command(
             let _ = cli_hooks::save_viewer_theme_pref(pref.as_str());
         }
         let msg = match pref {
-            ThemePref::Auto => "Theme: Follow system.",
-            ThemePref::Dark => "Theme: Dark.",
-            ThemePref::Light => "Theme: Light.",
+            ThemePref::Auto => i18n::tr("Theme: Follow system."),
+            ThemePref::Dark => i18n::tr("Theme: Dark."),
+            ThemePref::Light => i18n::tr("Theme: Light."),
         };
         state.set_status(msg);
         repaint(state, surf, text);
@@ -765,13 +772,13 @@ fn execute_command(
         "refresh" => {
             let cur = state.selected_tree_key.clone();
             open_log_key(state, loader, &cur, false, true);
-            state.set_status("Refreshed log.");
+            state.set_status(i18n::tr("Refreshed log."));
         }
         "clear_filter" | "clear" => {
             state.filter.clear();
             state.search_cursor = 0;
             state.recompute_view();
-            state.set_status("Filter cleared.");
+            state.set_status(i18n::tr("Filter cleared."));
         }
         "find" => {
             state.focus = FocusTarget::Search;
@@ -797,10 +804,18 @@ fn execute_command(
                 state.filter = f;
                 state.search_cursor = state.filter.search.chars().count();
                 state.recompute_view();
-                state.set_status(format!(
-                    "Filter applied ({} events shown).",
-                    journal::format_number(state.view_rows.len() as u64)
-                ));
+                if i18n::current_locale() == "en" {
+                    state.set_status(format!(
+                        "Filter applied ({} events shown).",
+                        journal::format_number(state.view_rows.len() as u64)
+                    ));
+                } else {
+                    state.set_status(format!(
+                        "{}: {}",
+                        i18n::tr("Events"),
+                        journal::format_number(state.view_rows.len() as u64)
+                    ));
+                }
             }
         }
         "log_props" | "props" => {
@@ -831,8 +846,8 @@ fn execute_command(
                 );
             }
             if let Some(txt) = copied {
-                clip.set_text(conn, win, txt);
-                state.set_status("Copied event details to clipboard.");
+                clip.set_text(conn, win, journal::redact_secrets(&txt));
+                state.set_status(i18n::tr("Copied event details to clipboard."));
             }
         }
         "copy_details" | "copy" => {
@@ -847,14 +862,14 @@ fn execute_command(
                     .unwrap_or(LogKind::System);
                 let txt = state.store.format_details_text(idx, &name, kind);
                 clip.set_text(conn, win, txt);
-                state.set_status("Copied event details to clipboard.");
+                state.set_status(i18n::tr("Copied event details to clipboard."));
             }
         }
         "copy_message" => {
             if let Some(idx) = state.current_event_idx() {
-                let msg = state.store.events[idx].message.clone();
+                let msg = journal::redact_secrets(&state.store.events[idx].message);
                 clip.set_text(conn, win, msg);
-                state.set_status("Copied event message to clipboard.");
+                state.set_status(i18n::tr("Copied event message to clipboard."));
             }
         }
         "save_all" | "saveall" => {
@@ -876,12 +891,24 @@ fn execute_command(
                 ) {
                     let fmt = journal::ExportFormat::from_path(&path);
                     match journal::export_events_fmt(&state.store, &state.view_rows, &path, fmt) {
-                        Ok(n) => state.set_status(format!(
-                            "Saved {} events to {}",
-                            journal::format_number(n as u64),
-                            path.display()
-                        )),
-                        Err(e) => state.set_status(format!("Export failed: {e}")),
+                        Ok(n) => {
+                            let s = if i18n::current_locale() == "en" {
+                                format!(
+                                    "Saved {} events to {}",
+                                    journal::format_number(n as u64),
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "{}: {} \u{2192} {}",
+                                    i18n::tr("Saved"),
+                                    journal::format_number(n as u64),
+                                    path.display()
+                                )
+                            };
+                            state.set_status(s);
+                        }
+                        Err(e) => state.set_status(format!("{}: {e}", i18n::tr("Error"))),
                     }
                 }
             }
@@ -906,8 +933,15 @@ fn execute_command(
                 ) {
                     let fmt = journal::ExportFormat::from_path(&path);
                     match journal::export_events_fmt(&state.store, &[idx], &path, fmt) {
-                        Ok(n) => state.set_status(format!("Saved {n} event to {}", path.display())),
-                        Err(e) => state.set_status(format!("Export failed: {e}")),
+                        Ok(n) => {
+                            let s = if i18n::current_locale() == "en" {
+                                format!("Saved {n} event to {}", path.display())
+                            } else {
+                                format!("{}: {n} \u{2192} {}", i18n::tr("Saved"), path.display())
+                            };
+                            state.set_status(s);
+                        }
+                        Err(e) => state.set_status(format!("{}: {e}", i18n::tr("Error"))),
                     }
                 }
             }
@@ -1004,7 +1038,7 @@ fn execute_command(
             };
             if let Some(p) = pick_open_saved_log(conn, screen_num, win, state, text, &mut rp) {
                 if !p.is_file() {
-                    state.set_status(format!("File not found: {}", p.display()));
+                    state.set_status(format!("{}: {}", i18n::tr("Not found"), p.display()));
                 } else {
                     let name = p
                         .file_name()
@@ -1056,9 +1090,9 @@ fn execute_command(
                 let _ = cli_hooks::save_viewer_theme_pref(next.as_str());
             }
             state.set_status(if state.light {
-                "Theme: Light."
+                i18n::tr("Theme: Light.")
             } else {
-                "Theme: Dark."
+                i18n::tr("Theme: Dark.")
             });
         }
         "about" => {
@@ -1171,6 +1205,114 @@ fn open_menubar_cascade(
     let _ = conn.flush();
 }
 
+fn in_test_harness() -> bool {
+    env::var("NFUA_EVENTVIEWER_TEST").ok().as_deref() == Some("1")
+        || ["NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY", "NFUA_COMMON_RESTART_TEST", "NFUA_COMMON_HIDDEN"]
+            .iter()
+            .any(|k| env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
+}
+
+fn ipc_allowed_export_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        paths::app_dir(paths::XdgKind::Data, APP_NAME)
+            .unwrap_or_else(|_| paths::home_dir().join(".local/share/nfua/eventviewer"))
+            .join("exports"),
+        paths::runtime_dir(),
+    ];
+    if in_test_harness() || cfg!(test) {
+        roots.push(env::temp_dir());
+    }
+    roots
+}
+
+fn resolve_safe_ipc_output_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    allowed_exts: &[&str],
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return Err("invalid_path".into());
+    }
+    let p = PathBuf::from(s);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("path_outside_allowed_dir".into());
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|&a| a == ext) {
+        return Err("unsupported_extension".into());
+    }
+    let fname = p
+        .file_name()
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| "invalid_filename".to_string())?;
+    let parent = p.parent().ok_or_else(|| "invalid_parent".to_string())?;
+
+    // Check symlink-resolved parent against canonicalized allowed roots (create exports dir if needed).
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| {
+            if !r.exists() && r.ends_with("exports") {
+                let _ = std::fs::create_dir_all(r);
+            }
+            std::fs::canonicalize(r).ok()
+        })
+        .collect();
+    if !parent.exists() {
+        if let Some(exp) = allowed_roots.first() {
+            if p.starts_with(exp) {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let canon_parent = std::fs::canonicalize(parent).map_err(|_| "parent_not_found".to_string())?;
+    if !canon_roots.iter().any(|r| canon_parent.starts_with(r)) {
+        return Err("path_outside_allowed_dir".into());
+    }
+    let target = canon_parent.join(fname);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("target_already_exists".into());
+    }
+    Ok(target)
+}
+
+fn save_shot_exclusive(surf: &ShmSurface, dst: &Path) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = dst.parent().ok_or_else(|| "invalid_parent".to_string())?;
+    let tmp = parent.join(format!(
+        ".nfua-ev-shot-{}-{}.png",
+        std::process::id(),
+        journal::now_usec()
+    ));
+    let _guard = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    drop(_guard);
+    if let Err(e) = surf.save_png(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = std::fs::hard_link(&tmp, dst);
+    let _ = std::fs::remove_file(&tmp);
+    link_res.map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_ipc_line(
     line: &str,
     conn: &RustConnection,
@@ -1208,6 +1350,7 @@ fn handle_ipc_line(
             "levels": state.filter.levels,
             "theme": if state.light { "light" } else { "dark" },
             "theme_pref": state.theme_pref.as_str(),
+            "ui_style": state.ui_style.as_str(),
             "width": state.width,
             "height": state.height,
             "scale": state.scale,
@@ -1310,20 +1453,31 @@ fn handle_ipc_line(
                 .unwrap_or(LogKind::System);
             let txt = state.store.format_details_text(idx, &name, kind);
             clip.set_text(conn, win, txt);
-            state.set_status("Copied event details to clipboard.");
+            state.set_status(i18n::tr("Copied event details to clipboard."));
             *need_paint = true;
             return "OK".into();
         }
         return "ERR no_selection".into();
     }
     if let Some(p_str) = trimmed.strip_prefix("EXPORT ") {
-        let p = PathBuf::from(p_str.trim());
+        if paths::in_automation() && !in_test_harness() {
+            return "ERR refused_in_automation".into();
+        }
+        let roots = ipc_allowed_export_roots();
+        let p = match resolve_safe_ipc_output_path(
+            p_str,
+            &roots,
+            &["csv", "txt", "tsv", "json", "jsonl"],
+        ) {
+            Ok(p) => p,
+            Err(e) => return format!("ERR {e}"),
+        };
         let is_txt = p
             .extension()
             .and_then(|s| s.to_str())
             .map(|e| e.eq_ignore_ascii_case("txt"))
             .unwrap_or(false);
-        return match journal::export_events(&state.store, &state.view_rows, &p, is_txt) {
+        return match journal::export_events_exclusive(&state.store, &state.view_rows, &p, is_txt) {
             Ok(n) => {
                 state.set_status(format!("Saved {n} events to {}", p.display()));
                 *need_paint = true;
@@ -1356,10 +1510,21 @@ fn handle_ipc_line(
         return format!("OK {}", if state.light { "light" } else { "dark" });
     }
     if let Some(p_str) = trimmed.strip_prefix("SHOT ") {
+        if !in_test_harness() && !cfg!(test) {
+            return "ERR disabled_outside_test_mode".into();
+        }
+        if paths::in_automation() && !in_test_harness() {
+            return "ERR refused_in_automation".into();
+        }
+        let shot_roots = [env::temp_dir(), paths::runtime_dir()];
+        let dst = match resolve_safe_ipc_output_path(p_str, &shot_roots, &["png"]) {
+            Ok(p) => p,
+            Err(e) => return format!("ERR {e}"),
+        };
         ui::render_app(state, surf, text);
         let _ = surf.present(conn, win, gc, depth);
         let _ = conn.flush();
-        return match surf.save_png(&PathBuf::from(p_str.trim())) {
+        return match save_shot_exclusive(surf, &dst) {
             Ok(()) => "OK".into(),
             Err(e) => format!("ERR {e}"),
         };
@@ -1368,6 +1533,7 @@ fn handle_ipc_line(
 }
 
 fn run_gui(opts: LaunchOpts) -> Result<(), String> {
+    i18n::reload_active_locale();
     install_signal_handlers();
 
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
@@ -1425,7 +1591,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
             | EventMask::LEAVE_WINDOW
             | EventMask::FOCUS_CHANGE,
     )?;
-    window_geom::set_window_title(&conn, win.window, "Event Viewer");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("Event Viewer"));
     window_geom::set_wm_class(&conn, win.window, "nfua-eventviewer", "nfua-eventviewer");
 
     if let Some(host_xid) = opts.embed_into {
@@ -1526,7 +1692,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                         got_any = true;
                     }
                     Ok(LoaderMsg::Live(ev)) => {
-                        state.store.push_raw(ev);
+                        state.store.push_raw(*ev);
                         got_any = true;
                     }
                     Ok(LoaderMsg::Done) => {
@@ -1595,12 +1761,14 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
             last_cfg_poll = Instant::now();
             let ns = config::signature(&theme::theme_file());
             let fs = config::signature(&theme::fonts_file());
-            if ns != theme_sig || fs != fonts_sig {
+            let next_style = theme::effective_ui_style(APP_NAME);
+            if ns != theme_sig || fs != fonts_sig || next_style != state.ui_style {
                 theme_sig = ns;
                 fonts_sig = fs;
                 let cur = theme::current_theme();
                 state.system_light = cur.mode(ThemeTarget::Apps) == ThemeMode::Light;
                 state.light = state.theme_pref.resolve_light(state.system_light);
+                state.ui_style = next_style;
                 state.accent_hex = cur.accent.clone();
                 text.set_mode(TextMode::from(cur.font_smoothing));
                 need_paint = true;
@@ -1741,31 +1909,36 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             let _ = conn.flush();
                             let mut items = vec![
-                                MenuItem::action("ev_props", "Event Properties").with_shortcut("Enter"),
+                                MenuItem::action("ev_props", i18n::tr("Event Properties")).with_shortcut("Enter"),
                                 MenuItem::Separator,
-                                MenuItem::action("copy_details", "Copy Details as Text").with_shortcut("Ctrl+C"),
-                                MenuItem::action("copy_message", "Copy Message"),
-                                MenuItem::action("save_sel", "Save Selected Events..."),
+                                MenuItem::action("copy_details", i18n::tr("Copy Details as Text")).with_shortcut("Ctrl+C"),
+                                MenuItem::action("copy_message", i18n::tr("Copy Message")),
+                                MenuItem::action("save_sel", i18n::tr("Save Selected Events...")),
                             ];
                             if let Some(idx) = state.current_event_idx() {
                                 let src = state.store.source(idx).to_string();
                                 let eid = state.store.events[idx].eid;
+                                let (lbl_all, lbl_eid) = if i18n::current_locale() == "en" {
+                                    (
+                                        format!("All events from {src}"),
+                                        format!("Event {eid} from {src}"),
+                                    )
+                                } else {
+                                    (
+                                        format!("{}: {src}", i18n::tr("All")),
+                                        format!("{} {eid}: {src}", i18n::tr("Event")),
+                                    )
+                                };
                                 items.push(MenuItem::submenu(
-                                    "Ignore in tray notifications",
+                                    i18n::tr("Ignore in tray notifications"),
                                     vec![
-                                        MenuItem::action(
-                                            format!("ignore_all:{src}"),
-                                            format!("All events from {src}"),
-                                        ),
-                                        MenuItem::action(
-                                            format!("ignore_eid:{eid}:{src}"),
-                                            format!("Event {eid} from {src}"),
-                                        ),
+                                        MenuItem::action(format!("ignore_all:{src}"), lbl_all),
+                                        MenuItem::action(format!("ignore_eid:{eid}:{src}"), lbl_eid),
                                     ],
                                 ));
                             }
                             items.push(MenuItem::Separator);
-                            items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                            items.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
                             let picked = {
                                 let mut rp = || {
                                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -1809,23 +1982,23 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             let _ = conn.flush();
                             let is_log = state.is_log_selected();
                             let has_flt = is_log && state.filter.is_active();
-                            let mut items = vec![MenuItem::action("open_saved", "Open Saved Log...")];
+                            let mut items = vec![MenuItem::action("open_saved", i18n::tr("Open Saved Log..."))];
                             if is_log {
-                                items.push(MenuItem::action("custom_view", "Create Custom View..."));
+                                items.push(MenuItem::action("custom_view", i18n::tr("Create Custom View...")));
                                 if k.starts_with("custom:") {
                                     items.push(MenuItem::action(
                                         "delete_custom_view",
-                                        "Delete Custom View",
+                                        i18n::tr("Delete Custom View"),
                                     ));
                                 }
-                                items.push(MenuItem::action("filter", "Filter Current Log...").with_shortcut("Ctrl+L"));
-                                items.push(MenuItem::action("clear_filter", "Clear Filter").with_enabled(has_flt));
-                                items.push(MenuItem::action("log_props", "Properties").with_shortcut("Alt+Enter"));
-                                items.push(MenuItem::action("find", "Find...").with_shortcut("Ctrl+F"));
-                                items.push(MenuItem::action("save_all", "Save All Events As...").with_shortcut("Ctrl+S"));
+                                items.push(MenuItem::action("filter", i18n::tr("Filter Current Log...")).with_shortcut("Ctrl+L"));
+                                items.push(MenuItem::action("clear_filter", i18n::tr("Clear Filter")).with_enabled(has_flt));
+                                items.push(MenuItem::action("log_props", i18n::tr("Properties")).with_shortcut("Alt+Enter"));
+                                items.push(MenuItem::action("find", i18n::tr("Find...")).with_shortcut("Ctrl+F"));
+                                items.push(MenuItem::action("save_all", i18n::tr("Save All Events As...")).with_shortcut("Ctrl+S"));
                             }
                             items.push(MenuItem::Separator);
-                            items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                            items.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
                             let picked = {
                                 let mut rp = || {
                                     let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -1962,12 +2135,12 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                                 (tr.y + tr.h) as i16,
                             );
                             let presets = [
-                                ("time:any", "Any time", TimeRange::AnyTime),
-                                ("time:1h", "Last hour", TimeRange::LastHour),
-                                ("time:12h", "Last 12 hours", TimeRange::Last12Hours),
-                                ("time:24h", "Last 24 hours", TimeRange::Last24Hours),
-                                ("time:7d", "Last 7 days", TimeRange::Last7Days),
-                                ("time:30d", "Last 30 days", TimeRange::Last30Days),
+                                ("time:any", i18n::tr("Any time"), TimeRange::AnyTime),
+                                ("time:1h", i18n::tr("Last hour"), TimeRange::LastHour),
+                                ("time:12h", i18n::tr("Last 12 hours"), TimeRange::Last12Hours),
+                                ("time:24h", i18n::tr("Last 24 hours"), TimeRange::Last24Hours),
+                                ("time:7d", i18n::tr("Last 7 days"), TimeRange::Last7Days),
+                                ("time:30d", i18n::tr("Last 30 days"), TimeRange::Last30Days),
                             ];
                             let items: Vec<MenuItem> = presets
                                 .iter()
@@ -2200,7 +2373,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             );
                             match key.as_str() {
                                 "boot" => {
-                                    let mut items = vec![MenuItem::action("boot:all", "All boots")
+                                    let mut items = vec![MenuItem::action("boot:all", i18n::tr("All boots"))
                                         .with_mark(if state.active_boot.is_none() {
                                             MenuMark::Radio
                                         } else {
@@ -2215,7 +2388,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                                         items.push(
                                             MenuItem::action(
                                                 format!("boot:{}", b.boot_id),
-                                                b.label(),
+                                                ui::boot_label_ui(b),
                                             )
                                             .with_mark(if ch {
                                                 MenuMark::Radio
@@ -2263,7 +2436,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                                     }
                                 }
                                 "help" => {
-                                    let items = vec![MenuItem::action("about", "About Event Viewer...")
+                                    let items = vec![MenuItem::action("about", i18n::tr("About Event Viewer..."))
                                         .with_shortcut("F1")];
                                     let picked = {
                                         let mut rp = || {
@@ -2285,9 +2458,9 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                                 }
                                 "copy" => {
                                     let items = vec![
-                                        MenuItem::action("copy_details", "Copy Details as Text")
+                                        MenuItem::action("copy_details", i18n::tr("Copy Details as Text"))
                                             .with_shortcut("Ctrl+C"),
-                                        MenuItem::action("copy_message", "Copy Message"),
+                                        MenuItem::action("copy_message", i18n::tr("Copy Message")),
                                     ];
                                     let picked = {
                                         let mut rp = || {
@@ -2622,10 +2795,18 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
             }
         }
 
+        if should_quit || SIG_QUIT.load(Ordering::Relaxed) {
+            break;
+        }
+
         if need_paint {
             ui::render_app(&mut state, &mut surf, &mut text);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
+        }
+
+        if should_quit || SIG_QUIT.load(Ordering::Relaxed) {
+            break;
         }
 
         // Wait via poll(2) on X11 + IPC fds for sub-millisecond wakeup and 0.0% idle CPU
@@ -2699,10 +2880,12 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if let Some(code) = cli_hooks::try_run_cli_hook(&args) {
@@ -2747,7 +2930,7 @@ mod tests {
         let theme_sub = view_items
             .iter()
             .find_map(|it| match it {
-                MenuItem::Submenu { label, items, .. } if label == "Theme" => Some(items),
+                MenuItem::Submenu { label, items, .. } if label == i18n::tr("Theme") => Some(items),
                 _ => None,
             })
             .expect("View menu must contain Theme submenu");
@@ -2759,7 +2942,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, vec!["Follow system", "Dark", "Light"]);
+        assert_eq!(
+            labels,
+            vec![
+                i18n::tr("Follow system"),
+                i18n::tr("Dark"),
+                i18n::tr("Light"),
+            ]
+        );
     }
 
     #[test]
@@ -2871,15 +3061,7 @@ mod tests {
         }
 
         // 3. Table column headers (even WITH sort arrow active!)
-        let headers = [
-            "Level",
-            "Date and Time",
-            "Source",
-            "Event ID",
-            "Task Category",
-            "User",
-            "Message",
-        ];
+        let headers = ui::event_column_headers();
         for (i, hdr) in headers.iter().enumerate() {
             let cw = spx(st.col_widths[i]);
             let avail = (cw - spx(18)) - spx(6);
@@ -2893,7 +3075,7 @@ mod tests {
 
         // 4. Time Range dropdown presets
         for tr in TimeRange::PRESETS {
-            let lbl = tr.label();
+            let lbl = ui::time_range_label_ui(*tr);
             let time_text_w =
                 text.measure_width(&lbl, ui::UI_LPX * 0.92, sc, FontRole::UiRegular);
             let time_w = spx(118).max(time_text_w + spx(26)).min(spx(220));
@@ -3089,7 +3271,7 @@ mod tests {
         let strip = ui::Rect::new(body.x, body.y, body.w, row_h / 2 - 2);
         let px = band_pixels(&surf, strip);
         let mut colours = std::collections::HashSet::new();
-        for c in px.chunks_exact(4) {
+        for c in px.as_chunks::<4>().0 {
             colours.insert((c[0], c[1], c[2]));
         }
         assert!(
@@ -3163,5 +3345,66 @@ mod tests {
         assert_eq!(store.host_display(1), journal::local_hostname());
         let txt = store.format_details_text(0, "System", LogKind::System);
         assert!(txt.contains("Computer:      remote-box"), "{txt}");
+    }
+
+    #[test]
+    fn test_nfua5_filter_pills_severity_badges_and_corner_styles_render_dark_and_light() {
+        use nfua_common_rs::theme::UiStyle;
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        for light in [false, true] {
+            for style in [UiStyle::Modern, UiStyle::Classic] {
+                let mut st = AppState::new(false, 2560, 1600, 2.0, light, "#0078d7".into());
+                st.ui_style = style;
+                for (i, lvl) in [
+                    journal::CRITICAL,
+                    journal::ERROR,
+                    journal::WARNING,
+                    journal::INFORMATION,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut ev = qa_event(i, "nfua-host", &format!("Payload line 1 for sev {lvl}\nPayload line 2"));
+                    ev.level = lvl;
+                    st.store.push_raw(ev);
+                }
+                st.recompute_view();
+                let mut surf = ShmSurface::new_offscreen(2560, 1600);
+                ui::render_app(&mut st, &mut surf, &mut text);
+                assert!(st.hits.iter().any(|(_, h)| matches!(h, ui::HitTarget::SevAll)));
+                for lvl in [journal::CRITICAL, journal::ERROR, journal::WARNING, journal::INFORMATION] {
+                    assert!(
+                        st.hits.iter().any(|(_, h)| *h == ui::HitTarget::SevToggle(lvl)),
+                        "missing severity filter pill {lvl}"
+                    );
+                }
+                assert!(st.preview_msg_rect.w > 200 && st.preview_msg_rect.h > 80);
+                assert!(st.table_rect.w > 200 && st.table_rect.h > 100);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ipc_path_restriction_rejects_escape_and_existing_targets() {
+        let roots = ipc_allowed_export_roots();
+        assert!(resolve_safe_ipc_output_path("/etc/passwd", &roots, &["csv"]).is_err());
+        assert!(resolve_safe_ipc_output_path("relative.csv", &roots, &["csv"]).is_err());
+        assert!(resolve_safe_ipc_output_path("/tmp/../etc/x.csv", &roots, &["csv"]).is_err());
+        assert!(resolve_safe_ipc_output_path("/tmp/ok.sh", &roots, &["csv"]).is_err());
+
+        let fresh = env::temp_dir().join(format!("nfua-ev-ipc-fresh-{}.csv", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
+        let prev_h = env::var_os("NFUA_HARNESS");
+        env::set_var("NFUA_HARNESS", "1");
+        let roots_h = ipc_allowed_export_roots();
+        assert!(resolve_safe_ipc_output_path(fresh.to_str().unwrap(), &roots_h, &["csv"]).is_ok());
+        std::fs::write(&fresh, "occupied").unwrap();
+        assert!(resolve_safe_ipc_output_path(fresh.to_str().unwrap(), &roots_h, &["csv"]).is_err());
+        let _ = std::fs::remove_file(&fresh);
+        if let Some(v) = prev_h {
+            env::set_var("NFUA_HARNESS", v);
+        } else {
+            env::remove_var("NFUA_HARNESS");
+        }
     }
 }

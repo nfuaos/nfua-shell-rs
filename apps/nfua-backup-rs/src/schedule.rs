@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nfua_common_rs::{config, paths};
+use nfua_common_rs::{config, i18n, paths};
 
 use crate::conditions::which;
 use crate::fmt_util::{now_unix, LocalTm};
@@ -330,5 +330,33 @@ pub fn describe(s: &BackupSettings) -> String {
             format!("Every {} at {}", DAY_NAMES[idx], s.schedule_time)
         }
         _ => "Off: back up only when you choose Back up now".to_string(),
+    }
+}
+
+/// Localized schedule summary for the GUI. Keeps [`describe`] canonical for CLI/JSON/tests.
+pub fn describe_display(s: &BackupSettings) -> String {
+    if i18n::current_locale() == "en" {
+        return describe(s);
+    }
+    match s.schedule.as_str() {
+        "off" => i18n::tr("Off: back up only when you choose Back up now").to_string(),
+        "hourly" => {
+            let mm = s.schedule_time.split_once(':').map(|(_, m)| m).unwrap_or("00");
+            format!("{} (:{mm})", i18n::tr("Every hour"))
+        }
+        "daily" => format!("{} · {}", i18n::tr("Daily"), s.schedule_time),
+        "weekly" => {
+            let idx = DAYS
+                .iter()
+                .position(|&d| d == s.schedule_day.as_str())
+                .unwrap_or(0);
+            format!(
+                "{} ({}) · {}",
+                i18n::tr("Weekly"),
+                i18n::tr(DAY_NAMES[idx]),
+                s.schedule_time
+            )
+        }
+        _ => i18n::tr("Off: back up only when you choose Back up now").to_string(),
     }
 }

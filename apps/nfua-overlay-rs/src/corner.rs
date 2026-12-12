@@ -5,10 +5,13 @@
 
 use std::path::Path;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use serde_json::{json, Value};
+#[cfg(test)]
+use x11rb::protocol::xproto::Rectangle;
 
 use crate::draw;
 use crate::gpu::{GpuStats, SysSampler};
@@ -57,18 +60,25 @@ impl SplashSpec {
                 .join(" \u{00b7} ")
         };
 
+        let en = i18n::current_locale() == "en";
         match kind {
             "recording_started" => {
                 let stop_hint = if key_rec.is_empty() {
                     String::new()
-                } else {
+                } else if en {
                     format!("{key_rec} to stop")
+                } else {
+                    format!("{} ({key_rec})", i18n::tr("Capturing video"))
                 };
                 let sub = join_non_empty(&[game.to_string(), stop_hint]);
                 Self {
                     kind: kind.into(),
-                    title: "Recording started".into(),
-                    subtitle: if sub.is_empty() { "Capturing video".into() } else { sub },
+                    title: i18n::tr("Recording started").to_string(),
+                    subtitle: if sub.is_empty() {
+                        i18n::tr("Capturing video").to_string()
+                    } else {
+                        sub
+                    },
                     tone: "rec".into(),
                     icon: "record".into(),
                 }
@@ -78,22 +88,33 @@ impl SplashSpec {
                 let sub = join_non_empty(&[dur, filename.to_string()]);
                 Self {
                     kind: kind.into(),
-                    title: "Recording saved".into(),
-                    subtitle: if sub.is_empty() { "Saved to clips folder".into() } else { sub },
+                    title: i18n::tr("Recording saved").to_string(),
+                    subtitle: if sub.is_empty() {
+                        i18n::tr("Saved to clips folder").to_string()
+                    } else {
+                        sub
+                    },
                     tone: "good".into(),
                     icon: "record".into(),
                 }
             }
             "replay_saved" => {
                 let dur = secs
-                    .map(|s| format!("Last {}", settings::format_length_text(s)))
-                    .unwrap_or_else(|| "Replay clip".into());
+                    .map(|s| {
+                        format!(
+                            "{} {}",
+                            i18n::tr("Last"),
+                            settings::format_length_text(s)
+                        )
+                    })
+                    .unwrap_or_else(|| i18n::tr("Replay clip").to_string());
                 let sub = join_non_empty(&[dur, filename.to_string()]);
+                let s_unit = i18n::tr("s");
                 Self {
                     kind: kind.into(),
                     title: match secs {
-                        Some(s) => format!("Replay saved ({s}s)"),
-                        None => "Replay saved".into(),
+                        Some(s) => format!("{} ({s}{s_unit})", i18n::tr("Replay saved")),
+                        None => i18n::tr("Replay saved").to_string(),
                     },
                     subtitle: sub,
                     tone: "good".into(),
@@ -102,21 +123,25 @@ impl SplashSpec {
             }
             "replay_saving" => Self {
                 kind: kind.into(),
-                title: "Saving replay\u{2026}".into(),
+                title: i18n::tr("Saving replay\u{2026}").to_string(),
                 subtitle: game.to_string(),
                 tone: "good".into(),
                 icon: "replay".into(),
             },
             "replay_on" => {
                 let sub = if waiting {
-                    "Armed \u{00b7} starts when a game is in front".into()
+                    i18n::tr("Armed \u{00b7} starts when a game is in front").to_string()
                 } else {
                     let s = secs.unwrap_or(cfg.replay_seconds);
-                    format!("Keeping the last {}", settings::format_length_text(s))
+                    if en {
+                        format!("Keeping the last {}", settings::format_length_text(s))
+                    } else {
+                        format!("{} {}", i18n::tr("Last"), settings::format_length_text(s))
+                    }
                 };
                 Self {
                     kind: kind.into(),
-                    title: "Instant Replay ON".into(),
+                    title: i18n::tr("Instant Replay ON").to_string(),
                     subtitle: sub,
                     tone: "good".into(),
                     icon: "replay".into(),
@@ -124,16 +149,16 @@ impl SplashSpec {
             }
             "replay_off" => Self {
                 kind: kind.into(),
-                title: "Instant Replay OFF".into(),
-                subtitle: "Instant replay stopped".into(),
+                title: i18n::tr("Instant Replay OFF").to_string(),
+                subtitle: i18n::tr("Instant replay stopped").to_string(),
                 tone: "muted".into(),
                 icon: "replay".into(),
             },
             "screenshot_saved" => Self {
                 kind: kind.into(),
-                title: "Screenshot saved".into(),
+                title: i18n::tr("Screenshot saved").to_string(),
                 subtitle: if filename.is_empty() {
-                    "Saved to Screenshots".into()
+                    i18n::tr("Saved to Screenshots").to_string()
                 } else {
                     filename.to_string()
                 },
@@ -142,19 +167,21 @@ impl SplashSpec {
             },
             "mic_muted" => Self {
                 kind: kind.into(),
-                title: "Mic muted".into(),
+                title: i18n::tr("Mic muted").to_string(),
                 subtitle: if key_mic.is_empty() {
-                    "Microphone muted in clips".into()
-                } else {
+                    i18n::tr("Microphone muted in clips").to_string()
+                } else if en {
                     format!("Press {key_mic} to unmute")
+                } else {
+                    format!("{} ({key_mic})", i18n::tr("Microphone muted in clips"))
                 },
                 tone: "warn".into(),
                 icon: "mic_off".into(),
             },
             "mic_live" => Self {
                 kind: kind.into(),
-                title: "Mic live".into(),
-                subtitle: "Microphone active in clips".into(),
+                title: i18n::tr("Mic live").to_string(),
+                subtitle: i18n::tr("Microphone active in clips").to_string(),
                 tone: "good".into(),
                 icon: "mic".into(),
             },
@@ -162,14 +189,20 @@ impl SplashSpec {
                 let label = data.get("label").and_then(Value::as_str).unwrap_or("");
                 let stop_hint = if key_bench.is_empty() {
                     String::new()
-                } else {
+                } else if en {
                     format!("{key_bench} to stop")
+                } else {
+                    format!("{} ({key_bench})", i18n::tr("Logging frame times"))
                 };
                 let sub = join_non_empty(&[label.to_string(), stop_hint]);
                 Self {
                     kind: kind.into(),
-                    title: "Benchmark started".into(),
-                    subtitle: if sub.is_empty() { "Logging frame times".into() } else { sub },
+                    title: i18n::tr("Benchmark started").to_string(),
+                    subtitle: if sub.is_empty() {
+                        i18n::tr("Logging frame times").to_string()
+                    } else {
+                        sub
+                    },
                     tone: "accent".into(),
                     icon: "hud".into(),
                 }
@@ -178,17 +211,23 @@ impl SplashSpec {
                 let avg = data.get("avg_fps").and_then(Value::as_str);
                 let low1 = data.get("low1_fps").and_then(Value::as_str);
                 let sub = match (avg, low1) {
-                    (Some(a), Some(l)) => format!("{a} avg \u{00b7} 1% low {l}"),
-                    (Some(a), None) => format!("{a} avg FPS"),
+                    (Some(a), Some(l)) => {
+                        if en {
+                            format!("{a} avg \u{00b7} 1% low {l}")
+                        } else {
+                            format!("{}: {a} \u{00b7} {}: {l}", i18n::tr("Avg FPS"), i18n::tr("1% Low"))
+                        }
+                    }
+                    (Some(a), None) => format!("{a} {}", i18n::tr("Avg FPS")),
                     _ => data
                         .get("subtitle")
                         .and_then(Value::as_str)
-                        .unwrap_or("Run saved to Benchmarks")
-                        .to_string(),
+                        .map(|s| i18n::tr_dyn(s).into_owned())
+                        .unwrap_or_else(|| i18n::tr("Run saved to Benchmarks").to_string()),
                 };
                 Self {
                     kind: kind.into(),
-                    title: "Benchmark saved".into(),
+                    title: i18n::tr("Benchmark saved").to_string(),
                     subtitle: sub,
                     tone: "good".into(),
                     icon: "hud".into(),
@@ -199,13 +238,13 @@ impl SplashSpec {
                 title: data
                     .get("title")
                     .and_then(Value::as_str)
-                    .unwrap_or(kind)
-                    .to_string(),
+                    .map(|s| i18n::tr_dyn(s).into_owned())
+                    .unwrap_or_else(|| kind.to_string()),
                 subtitle: data
                     .get("subtitle")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+                    .map(|s| i18n::tr_dyn(s).into_owned())
+                    .unwrap_or_default(),
                 tone: data
                     .get("tone")
                     .and_then(Value::as_str)
@@ -230,7 +269,7 @@ impl SplashSpec {
         };
         let text_w = tw_t.max(tw_s);
         let raw_w = s(10.0) + s(4.0).max(3) + s(10.0) + s(28.0) + s(10.0) + text_w + s(16.0);
-        let w = raw_w.clamp(s(232.0), s(436.0));
+        let w = raw_w.clamp(s(232.0), s(480.0));
         let h = s(50.0);
         (w as u32, h as u32)
     }
@@ -238,14 +277,12 @@ impl SplashSpec {
     pub fn place(
         &self,
         corner: &str,
-        scr_x: i32,
-        scr_y: i32,
-        scr_w: i32,
-        scr_h: i32,
-        w: i32,
-        h: i32,
+        scr: (i32, i32, i32, i32),
+        size: (i32, i32),
         scale: f32,
     ) -> (i32, i32) {
+        let (scr_x, scr_y, scr_w, scr_h) = scr;
+        let (w, h) = size;
         let s = |v: f32| (v * scale).round() as i32;
         let (eff_corner, below) = if corner == "off" {
             ("top-right", s(12.0))
@@ -327,7 +364,8 @@ impl SplashSpec {
         let (sa, sd, slh) = text.line_metrics(10.0, scale, FontRole::UiRegular);
         let _ = (td, sd);
         if self.subtitle.is_empty() {
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 x,
                 (h - tlh) / 2 + ta,
@@ -341,7 +379,8 @@ impl SplashSpec {
         } else {
             let block_h = tlh + s(1.0) + slh;
             let ty = (h - block_h) / 2;
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 x,
                 ty + ta,
@@ -352,7 +391,8 @@ impl SplashSpec {
                 FontRole::UiBold,
                 tok.text,
             );
-            surf.draw_text(
+            draw::draw_text_fit(
+                surf,
                 text,
                 x,
                 ty + tlh + s(1.0) + sa,
@@ -425,7 +465,7 @@ impl CornerHudState {
         self.tick = self.tick.wrapping_add(1);
         let base_ft = 1000.0 / monitor_hz.max(60.0);
         let t = self.tick as f32;
-        let spike = if self.tick > 5 && self.tick % 29 == 0 {
+        let spike = if self.tick > 5 && self.tick.is_multiple_of(29) {
             1.8
         } else {
             0.0
@@ -523,13 +563,13 @@ fn build_hud_rows(
             v.push((num_or_dash(gpu.and_then(|g| g.temp)), "\u{00b0}C".into()));
         }
         if has("gpu_clock") {
-            v.push((num_or_dash(gpu.and_then(|g| g.clock_mhz)), "MHz".into()));
+            v.push((num_or_dash(gpu.and_then(|g| g.clock_mhz)), i18n::tr("MHz").into()));
         }
         if has("gpu_power") {
             v.push((num_or_dash(gpu.and_then(|g| g.power)), "W".into()));
         }
         rows.push(HudRow {
-            label: "GPU".into(),
+            label: i18n::tr("GPU").into(),
             kind: "gpu",
             vals: v,
         });
@@ -540,7 +580,7 @@ fn build_hud_rows(
             v.push((num_or_dash(sys.cpu_temp_c), "\u{00b0}C".into()));
         }
         rows.push(HudRow {
-            label: "CPU".into(),
+            label: i18n::tr("CPU").into(),
             kind: "cpu",
             vals: v,
         });
@@ -552,24 +592,24 @@ fn build_hud_rows(
         rows.push(HudRow {
             label: "VRAM".into(),
             kind: "vram",
-            vals: vec![(used_gib, "GiB".into())],
+            vals: vec![(used_gib, i18n::tr("GiB").into())],
         });
     }
     if has("ram") {
         rows.push(HudRow {
-            label: "RAM".into(),
+            label: i18n::tr("RAM").into(),
             kind: "ram",
-            vals: vec![(format!("{:.1}", sys.ram_used_gib), "GiB".into())],
+            vals: vec![(format!("{:.1}", sys.ram_used_gib), i18n::tr("GiB").into())],
         });
     }
     if has("fps") || has("frametime") {
         let mut v = Vec::new();
         if has("fps") {
-            v.push((hud_st.fps.to_string(), "FPS".into()));
+            v.push((hud_st.fps.to_string(), i18n::tr("FPS").into()));
         }
         if has("frametime") {
             let ft = hud_st.frames_ms.last().copied().unwrap_or(6.25);
-            v.push((format!("{ft:.1}"), "ms".into()));
+            v.push((format!("{ft:.1}"), i18n::tr("ms").into()));
         }
         rows.push(HudRow {
             label: if m.hud_compact { "VK" } else { "VULKAN" }.into(),
@@ -581,21 +621,21 @@ fn build_hud_rows(
         rows.push(HudRow {
             label: "AVG".into(),
             kind: "text",
-            vals: vec![(hud_st.avg_fps.to_string(), "FPS".into())],
+            vals: vec![(hud_st.avg_fps.to_string(), i18n::tr("FPS").into())],
         });
     }
     if has("low1") {
         rows.push(HudRow {
             label: "1%".into(),
             kind: "text",
-            vals: vec![(hud_st.low1_fps.to_string(), "FPS".into())],
+            vals: vec![(hud_st.low1_fps.to_string(), i18n::tr("FPS").into())],
         });
     }
     if has("low01") {
         rows.push(HudRow {
             label: "0.1%".into(),
             kind: "text",
-            vals: vec![(hud_st.low01_fps.to_string(), "FPS".into())],
+            vals: vec![(hud_st.low01_fps.to_string(), i18n::tr("FPS").into())],
         });
     }
     rows
@@ -626,14 +666,12 @@ pub fn measure_corner_hud(
 
 pub fn place_corner_hud(
     cfg: &OverlaySettings,
-    scr_x: i32,
-    scr_y: i32,
-    scr_w: i32,
-    scr_h: i32,
-    w: i32,
-    h: i32,
+    scr: (i32, i32, i32, i32),
+    size: (i32, i32),
     scale: f32,
 ) -> (i32, i32) {
+    let (scr_x, scr_y, scr_w, scr_h) = scr;
+    let (w, h) = size;
     let s = |v: f32| (v * scale).round() as i32;
     let m = s(12.0);
     let ox = cfg.hud_offset_x as i32;
@@ -652,6 +690,122 @@ pub fn place_corner_hud(
         scr_y + m + oy
     };
     (x, y)
+}
+
+/// Convert a dragged HUD screen coordinate `(x, y)` back into `(hud_position, hud_offset_x, hud_offset_y)`
+/// so `place_corner_hud` reproduces `(x, y)` cleanly.
+pub fn hud_placement_from_coords(
+    scr: (i32, i32, i32, i32),
+    pos: (i32, i32),
+    size: (i32, i32),
+    scale: f32,
+) -> (String, i64, i64) {
+    let (scr_x, scr_y, scr_w, scr_h) = scr;
+    let (w, h) = size;
+    let (nx, ny) = pos;
+    let m = (12.0 * scale).round() as i32;
+    let cx = nx + w / 2;
+    let cy = ny + h / 2;
+    let right = cx >= scr_x + scr_w / 2;
+    let bottom = cy >= scr_y + scr_h / 2;
+    let corner = match (bottom, right) {
+        (false, false) => "top-left",
+        (false, true) => "top-right",
+        (true, false) => "bottom-left",
+        (true, true) => "bottom-right",
+    };
+    let ox = if right {
+        scr_x + scr_w - w - m - nx
+    } else {
+        nx - scr_x - m
+    }
+    .clamp(0, 4000) as i64;
+    let oy = if bottom {
+        scr_y + scr_h - h - m - ny
+    } else {
+        ny - scr_y - m
+    }
+    .clamp(0, 4000) as i64;
+    (corner.to_string(), ox, oy)
+}
+
+/// Alias for [`hud_placement_from_coords`] used by the interactive HUD preview drag-to-place flow.
+pub fn coords_to_hud_offset(
+    scr: (i32, i32, i32, i32),
+    pos: (i32, i32),
+    size: (i32, i32),
+    scale: f32,
+) -> (String, i64, i64) {
+    hud_placement_from_coords(scr, pos, size, scale)
+}
+
+/// Build an X11 `ClipOrdering::YX_BANDED` run-length-encoded `Vec<Rectangle>` mask
+/// from a BGRA32 buffer's alpha channel (`pixels[i * 4 + 3] >= alpha_threshold`).
+/// Coalesces horizontal runs per row AND consecutive vertical rows with identical span lists.
+#[cfg(test)]
+pub fn build_shape_rects_from_alpha(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    alpha_threshold: u8,
+) -> Vec<Rectangle> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || width > i16::MAX as u32 || height > i16::MAX as u32 {
+        return Vec::new();
+    }
+    let needed = match w.checked_mul(h).and_then(|px| px.checked_mul(4)) {
+        Some(n) if pixels.len() >= n => n,
+        _ => return Vec::new(),
+    };
+    let pixels = &pixels[..needed];
+
+    let mut out: Vec<Rectangle> = Vec::new();
+    let mut prev_spans: Vec<(i16, u16)> = Vec::new();
+    let mut row_spans: Vec<(i16, u16)> = Vec::new();
+    let mut band_start_idx: usize = 0;
+
+    for y in 0..h {
+        row_spans.clear();
+        let row_off = y * w * 4;
+        let mut x = 0usize;
+        while x < w {
+            if pixels[row_off + x * 4 + 3] >= alpha_threshold {
+                let x0 = x;
+                x += 1;
+                while x < w && pixels[row_off + x * 4 + 3] >= alpha_threshold {
+                    x += 1;
+                }
+                row_spans.push((x0 as i16, (x - x0) as u16));
+            } else {
+                x += 1;
+            }
+        }
+
+        if row_spans.is_empty() {
+            prev_spans.clear();
+            continue;
+        }
+
+        if row_spans == prev_spans {
+            for r in &mut out[band_start_idx..] {
+                r.height = r.height.saturating_add(1);
+            }
+        } else {
+            band_start_idx = out.len();
+            let y_i16 = y as i16;
+            for &(sx, sw) in &row_spans {
+                out.push(Rectangle {
+                    x: sx,
+                    y: y_i16,
+                    width: sw,
+                    height: 1,
+                });
+            }
+            std::mem::swap(&mut prev_spans, &mut row_spans);
+        }
+    }
+    out
 }
 
 /// Render the live Performance HUD matching `hudpreview.py` / MangoHud exact colors and layout.
@@ -702,30 +856,40 @@ pub fn render_corner_hud_area(
 
     // Always render the in-game Performance HUD in C6 Titanium Neon dark armor for max contrast.
     let hud_tok = ModernTokens::from_mode_accent(false, &nfua_common_rs::theme::current_theme().accent);
-    let alpha_t = (m.hud_opacity as f32 / 100.0).clamp(0.0, 1.0);
-    let bg_rgb = mix_rgb(hud_tok.card2, hud_tok.canvas, 0.35 + alpha_t * 0.65);
-    let r_card = ModernTokens::radius_px(hud_tok.r_card, w, h, scale);
-    surf.clear(hud_tok.canvas);
-    draw::draw_armor_card(
-        surf,
-        0,
-        0,
-        w,
-        h,
-        r_card,
-        bg_rgb,
-        hud_tok.border_strong,
-        bw,
-        true,
-        false,
-    );
+    let eff_opacity = cfg.hud_opacity.clamp(0, 100);
+    let transparent = settings::is_transparent_backdrop(&m.hud_backdrop) || eff_opacity <= 0;
+    if transparent {
+        let stride_bytes = (surf.width() as usize) * 4;
+        let clear_bytes = (h as usize).saturating_mul(stride_bytes);
+        let buf = surf.pixels_mut();
+        let cap = clear_bytes.min(buf.len());
+        buf[..cap].fill(0);
+    } else {
+        let alpha_t = (eff_opacity as f32 / 100.0).clamp(0.0, 1.0);
+        let bg_rgb = mix_rgb(hud_tok.card2, hud_tok.canvas, 0.35 + alpha_t * 0.65);
+        let r_card = ModernTokens::radius_px(hud_tok.r_card, w, h, scale);
+        surf.fill_rect(0, 0, w, h, hud_tok.canvas);
+        draw::draw_armor_card(
+            surf,
+            0,
+            0,
+            w,
+            h,
+            r_card,
+            bg_rgb,
+            hud_tok.border_strong,
+            bw,
+            true,
+            false,
+        );
+    }
 
     let fs = (13.5 * (m.hud_scale as f32 / 100.0)).clamp(9.0, 26.0);
     let unit_fs = (fs * 0.62).max(7.5);
     let pad = s(fs * 0.65);
     let lh = s(fs * if m.hud_compact { 1.2 } else { 1.4 });
     let text_col = theme::hex(&m.hud_text_colour);
-    let outline = m.hud_outline;
+    let outline = m.hud_outline || transparent;
     let fps_only = on == ["fps"];
 
     let (ba, _bd, _) = text.line_metrics(fs, scale, FontRole::UiBold);
@@ -794,17 +958,21 @@ pub fn render_corner_hud_area(
     if on.contains(&"frame_graph") && !hud_st.frames_ms.is_empty() {
         let ft_col = hud_label_colour("frametime", &m.hud_labels, hud_tok.accent, text_col);
         let hdr_y = cy - s(fs * 0.15);
-        draw::draw_text_outlined(
-            surf, text, pad, hdr_y, w - pad, "Frametime", unit_fs, scale, FontRole::UiRegular, ft_col, outline,
-        );
         let min_ft = hud_st
             .frames_ms
             .iter()
             .copied()
             .fold(f32::INFINITY, f32::min);
         let max_ft = hud_st.frames_ms.iter().copied().fold(0.0f32, f32::max);
-        let mm = format!("min: {min_ft:.1}ms, max: {max_ft:.1}ms");
+        let ms_unit = i18n::tr("ms");
+        let mm = format!("min: {min_ft:.1}{ms_unit}, max: {max_ft:.1}{ms_unit}");
         let mmw = text.measure_width(&mm, unit_fs, scale, FontRole::UiRegular);
+        let ft_lbl = i18n::tr("Frametime");
+        let ft_avail = (w - pad - mmw - s(6.0) - pad).max(s(24.0));
+        let ft_fit = text.elide_right(ft_lbl, ft_avail, unit_fs, scale, FontRole::UiRegular);
+        draw::draw_text_outlined(
+            surf, text, pad, hdr_y, w - pad - mmw - s(4.0), &ft_fit, unit_fs, scale, FontRole::UiRegular, ft_col, outline,
+        );
         draw::draw_text_outlined(
             surf,
             text,
@@ -819,23 +987,56 @@ pub fn render_corner_hud_area(
             outline,
         );
         let gy = hdr_y + s(4.0);
-        let gh = (h - pad - gy).max(s(18.0));
+        let gh = (h - pad - gy).max(s(18.0)).min((h - gy).max(1));
         let gw = (w - pad * 2).max(s(60.0));
-        // C6 Titanium Neon frametime graph well
-        let gr = ModernTokens::radius_px(6, gw, gh, scale);
-        fill_rounded_rect(surf, pad, gy, gw, gh, gr, hud_tok.sidebar);
-        stroke_rounded_rect(surf, pad, gy, gw, gh, gr, bw, hud_tok.border);
+        if !transparent {
+            // C6 Titanium Neon frametime graph well
+            let gr = ModernTokens::radius_px(6, gw, gh, scale);
+            fill_rounded_rect(surf, pad, gy, gw, gh, gr, hud_tok.sidebar);
+            stroke_rounded_rect(surf, pad, gy, gw, gh, gr, bw, hud_tok.border);
+        }
         let n = hud_st.frames_ms.len();
         let hi = 20.0f32.max(max_ft * 1.2);
         let bars = on.contains(&"histogram");
         if bars {
-            let bw = (gw as f32 / n as f32).max(1.0);
+            let bw_f = (gw as f32 / n as f32).max(1.0);
+            if transparent {
+                let halo = s(1.0).max(1);
+                for (i, &v) in hud_st.frames_ms.iter().enumerate() {
+                    let bh = ((v / hi).clamp(0.0, 1.0) * (gh - 2) as f32).round() as i32;
+                    let bx = pad + (i as f32 * bw_f).round() as i32;
+                    let rw = (bw_f - 0.5).max(1.0) as i32;
+                    let by = gy + gh - 1 - bh;
+                    let hx0 = (bx - halo).max(0);
+                    let hy0 = (by - halo).max(0);
+                    let hx1 = (bx + rw + halo).min(w);
+                    let hy1 = (by + bh + halo).min(h);
+                    surf.fill_rect(hx0, hy0, hx1 - hx0, hy1 - hy0, (0, 0, 0));
+                }
+            }
             for (i, &v) in hud_st.frames_ms.iter().enumerate() {
                 let bh = ((v / hi).clamp(0.0, 1.0) * (gh - 2) as f32).round() as i32;
-                let bx = pad + (i as f32 * bw).round() as i32;
-                surf.fill_rect(bx, gy + gh - 1 - bh, (bw - 0.5).max(1.0) as i32, bh, ft_col);
+                let bx = pad + (i as f32 * bw_f).round() as i32;
+                surf.fill_rect(bx, gy + gh - 1 - bh, (bw_f - 0.5).max(1.0) as i32, bh, ft_col);
             }
         } else if n >= 2 {
+            let line_w = if transparent {
+                sf(1.35).max(1.4)
+            } else {
+                sf(1.1).max(1.2)
+            };
+            if transparent {
+                let halo_w = line_w + sf(2.0).max(2.0);
+                for i in 1..n {
+                    let x0 = pad as f32 + (gw - 2) as f32 * ((i - 1) as f32 / (n - 1) as f32) + 1.0;
+                    let y0 = (gy + gh - 1) as f32
+                        - (gh - 2) as f32 * (hud_st.frames_ms[i - 1] / hi).clamp(0.0, 1.0);
+                    let x1 = pad as f32 + (gw - 2) as f32 * (i as f32 / (n - 1) as f32) + 1.0;
+                    let y1 = (gy + gh - 1) as f32
+                        - (gh - 2) as f32 * (hud_st.frames_ms[i] / hi).clamp(0.0, 1.0);
+                    draw::draw_line(surf, x0, y0, x1, y1, halo_w, (0, 0, 0));
+                }
+            }
             for i in 1..n {
                 let x0 = pad as f32 + (gw - 2) as f32 * ((i - 1) as f32 / (n - 1) as f32) + 1.0;
                 let y0 = (gy + gh - 1) as f32
@@ -843,7 +1044,7 @@ pub fn render_corner_hud_area(
                 let x1 = pad as f32 + (gw - 2) as f32 * (i as f32 / (n - 1) as f32) + 1.0;
                 let y1 = (gy + gh - 1) as f32
                     - (gh - 2) as f32 * (hud_st.frames_ms[i] / hi).clamp(0.0, 1.0);
-                draw::draw_line(surf, x0, y0, x1, y1, sf(1.1).max(1.2), ft_col);
+                draw::draw_line(surf, x0, y0, x1, y1, line_w, ft_col);
             }
         }
     }
@@ -905,7 +1106,7 @@ impl StatusPillSpec {
         let st = self.status_text();
         if self.mic_open {
             if self.mic_muted {
-                format!("{st} \u{00b7} MIC OFF")
+                format!("{st} \u{00b7} {}", i18n::tr("MIC OFF"))
             } else {
                 format!("{st} \u{00b7} MIC")
             }
@@ -931,7 +1132,11 @@ impl StatusPillSpec {
         let mut w = pad_x + dot_d + s(7.0) + text.measure_width(&st, 11.0, scale, FontRole::UiBold) + pad_x;
         if self.mic_open {
             let sep = " \u{00b7} ";
-            let word = if self.mic_muted { "MIC OFF" } else { "MIC" };
+            let word = if self.mic_muted {
+                i18n::tr("MIC OFF")
+            } else {
+                "MIC"
+            };
             w += text.measure_width(sep, 10.0, scale, FontRole::UiRegular)
                 + s(13.0)
                 + s(4.0)
@@ -944,14 +1149,12 @@ impl StatusPillSpec {
     pub fn place(
         &self,
         corner: &str,
-        scr_x: i32,
-        scr_y: i32,
-        scr_w: i32,
-        scr_h: i32,
-        w: i32,
-        h: i32,
+        scr: (i32, i32, i32, i32),
+        size: (i32, i32),
         scale: f32,
     ) -> (i32, i32) {
+        let (scr_x, scr_y, scr_w, scr_h) = scr;
+        let (w, h) = size;
         let m = (12.0 * scale).round() as i32;
         let x = if corner.contains("left") {
             scr_x + m
@@ -1066,7 +1269,11 @@ impl StatusPillSpec {
                 surf.blit_icon(x, (h - ic.h as i32) / 2, ic);
             }
             x += ic_sz + s(4.0);
-            let word = if self.mic_muted { "MIC OFF" } else { "MIC" };
+            let word = if self.mic_muted {
+                i18n::tr("MIC OFF")
+            } else {
+                "MIC"
+            };
             surf.draw_text(
                 text,
                 x,
@@ -1116,6 +1323,7 @@ mod hud_state_tests {
 
     #[test]
     fn test_hud_rows_never_invent_sensor_values() {
+        let _guard = crate::test_locale_guard("en");
         let cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let m = HudModel::from_settings(&cfg);
         let on = ["gpu_load", "gpu_temp", "gpu_clock", "gpu_power", "vram", "cpu_load", "cpu_temp"];

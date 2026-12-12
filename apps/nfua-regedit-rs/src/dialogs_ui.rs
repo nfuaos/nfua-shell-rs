@@ -8,9 +8,10 @@ use crate::registry::JournalEntry;
 use crate::ui::{draw_text_input, pt_in, FindOptions, Palette, TextInput};
 use crate::values::{self, DialogKind, GVal, Val};
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::modern_ui;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
-    XK_SPACE, XK_TAB, XK_UP,
+    XK_SPACE, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::window_geom;
@@ -68,6 +69,7 @@ impl<'a> ModalWindow<'a> {
         w: u32,
         h: u32,
     ) -> Result<Self, String> {
+        crate::i18n::reload();
         let screen = &ctx.conn.setup().roots[ctx.screen_num];
         let depth = screen.root_depth;
         let scr_w = screen.width_in_pixels as i32;
@@ -115,16 +117,14 @@ impl<'a> ModalWindow<'a> {
             &[ctx.wm_delete],
         );
         if !ctx.wm_icon.is_empty() {
-            if let Ok(ic_atom) = ctx.conn.intern_atom(false, b"_NET_WM_ICON").and_then(|c| Ok(c.reply())) {
-                if let Ok(rep) = ic_atom {
-                    let _ = ctx.conn.change_property32(
-                        PropMode::REPLACE,
-                        zfw.window,
-                        rep.atom,
-                        AtomEnum::CARDINAL,
-                        ctx.wm_icon,
-                    );
-                }
+            if let Ok(Ok(rep)) = ctx.conn.intern_atom(false, b"_NET_WM_ICON").map(|c| c.reply()) {
+                let _ = ctx.conn.change_property32(
+                    PropMode::REPLACE,
+                    zfw.window,
+                    rep.atom,
+                    AtomEnum::CARDINAL,
+                    ctx.wm_icon,
+                );
             }
         }
         let mut surf = ShmSurface::new(ctx.conn);
@@ -213,7 +213,7 @@ fn draw_txt(
     surf.draw_text(text, x, y, clip, label, px, scale, role, rgb);
 }
 
-/// Draw a classic rectangular dialog button (2px accent border when default).
+/// Draw a modern pill/rounded dialog button (or crisp sharp rectangle in Classic mode).
 #[allow(clippy::too_many_arguments)]
 fn draw_button(
     surf: &mut ShmSurface,
@@ -226,27 +226,55 @@ fn draw_button(
     scale: f32,
     pal: &Palette,
 ) {
+    draw_button_toned(surf, text_eng, rect, label, enabled, hovered, is_default, false, scale, pal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button_toned(
+    surf: &mut ShmSurface,
+    text_eng: &mut TextEngine,
+    rect: (i32, i32, i32, i32),
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+    is_default: bool,
+    danger_fill: bool,
+    scale: f32,
+    pal: &Palette,
+) {
     let (x, y, w, h) = rect;
     let px1 = scale.round().max(1.0) as i32;
-    let bg = if !enabled {
-        pal.window
+    let r = pal.pill_rad(w, h, scale);
+    let (bg, border, fg) = if !enabled {
+        (pal.window, pal.border, pal.btn_disabled_text)
+    } else if danger_fill {
+        let base = pal.danger_band;
+        let fill = if hovered { modern_ui::mix_rgb(base, (255, 255, 255), 0.14) } else { base };
+        (fill, fill, (255, 255, 255))
+    } else if is_default {
+        let fill = if hovered {
+            modern_ui::mix_rgb(pal.accent, pal.on_accent, 0.12)
+        } else {
+            pal.accent
+        };
+        (fill, fill, pal.on_accent)
     } else if hovered {
-        pal.btn_hover
+        (pal.btn_hover, pal.border_strong, pal.text)
     } else {
-        pal.btn
+        (pal.btn, pal.btn_border, pal.text)
     };
-    surf.fill_rect(x, y, w, h, bg);
-    if is_default && enabled {
-        surf.stroke_rect(x, y, w, h, (px1 * 2).max(2), pal.accent);
+    modern_ui::fill_rounded_rect(surf, x, y, w, h, r, bg);
+    modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, px1, border);
+    let role = if (is_default || danger_fill) && enabled {
+        FontRole::UiBold
     } else {
-        surf.stroke_rect(x, y, w, h, px1, pal.btn_border);
-    }
-    let fg = if enabled { pal.text } else { pal.btn_disabled_text };
-    let tw = text_eng.measure_width(label, 12.0, scale, FontRole::UiRegular);
-    let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
+        FontRole::UiRegular
+    };
+    let tw = text_eng.measure_width(label, 12.0, scale, role);
+    let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, role);
     let tx = x + (w - tw) / 2;
     let ty = y + (h - lh) / 2 + asc;
-    draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, FontRole::UiRegular, fg);
+    draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, role, fg);
 }
 
 /// Draw a radio button circle + label.
@@ -283,7 +311,7 @@ fn draw_radio(
     draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, FontRole::UiRegular, pal.text);
 }
 
-/// Draw a checkbox square + label.
+/// Draw a checkbox square (rounded in Modern, sharp in Classic) + label.
 #[allow(clippy::too_many_arguments)]
 fn draw_checkbox(
     surf: &mut ShmSurface,
@@ -298,8 +326,9 @@ fn draw_checkbox(
     let sz = (14.0 * scale).round() as i32;
     let px1 = scale.round().max(1.0) as i32;
     let by = y + ((20.0 * scale).round() as i32 - sz) / 2;
+    let r = pal.rad(4, sz, sz, scale);
     if checked {
-        surf.fill_rect(x, by, sz, sz, pal.accent);
+        modern_ui::fill_rounded_rect(surf, x, by, sz, sz, r, pal.accent);
         // Crisp checkmark
         let thick = (1.6 * scale).round().max(1.0) as i32;
         let x1 = x + (sz as f32 * 0.22) as i32;
@@ -311,8 +340,8 @@ fn draw_checkbox(
         draw_seg(surf, x1, y1, x2, y2, thick, pal.on_accent);
         draw_seg(surf, x2, y2, x3, y3, thick, pal.on_accent);
     } else {
-        surf.fill_rect(x, by, sz, sz, pal.field);
-        surf.stroke_rect(x, by, sz, sz, px1, pal.text_dim);
+        modern_ui::fill_rounded_rect(surf, x, by, sz, sz, r, pal.field);
+        modern_ui::stroke_rounded_rect(surf, x, by, sz, sz, r, px1, pal.border_strong);
     }
     let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
     let tx = x + sz + (6.0 * scale).round() as i32;
@@ -329,7 +358,7 @@ fn draw_seg(surf: &mut ShmSurface, x0: i32, y0: i32, x1: i32, y1: i32, thick: i3
     }
 }
 
-/// Draw a group box frame with top-left title text.
+/// Draw a group box card with top-left title text.
 #[allow(clippy::too_many_arguments)]
 fn draw_group_box(
     surf: &mut ShmSurface,
@@ -343,12 +372,15 @@ fn draw_group_box(
     let px1 = scale.round().max(1.0) as i32;
     let (asc, _desc, lh) = text_eng.line_metrics(11.5, scale, FontRole::UiRegular);
     let top_y = y + lh / 2;
-    surf.stroke_rect(x, top_y, w, (h - lh / 2).max(2), px1, pal.line);
-    let tw = text_eng.measure_width(title, 11.5, scale, FontRole::UiRegular);
+    let gh = (h - lh / 2).max(2);
+    let r = pal.tile_rad(w, gh, scale);
+    modern_ui::fill_rounded_rect(surf, x, top_y, w, gh, r, pal.tree);
+    modern_ui::stroke_rounded_rect(surf, x, top_y, w, gh, r, px1, pal.line);
+    let tw = text_eng.measure_width(title, 11.5, scale, FontRole::UiBold);
     let tx = x + (8.0 * scale).round() as i32;
-    let pad = (3.0 * scale).round() as i32;
+    let pad = (4.0 * scale).round() as i32;
     surf.fill_rect(tx - pad, y, tw + pad * 2, lh, pal.dialog);
-    draw_txt(surf, text_eng, tx, y + asc, title, 11.5, scale, FontRole::UiRegular, pal.text);
+    draw_txt(surf, text_eng, tx, y + asc, title, 11.5, scale, FontRole::UiBold, pal.text_dim);
 }
 
 /// The full keyboard map (every layout group, AltGr level) used to decode typed text.
@@ -526,8 +558,35 @@ pub fn show_message_dialog(ctx: &mut DialogCtx<'_>, opts: &MsgOpts<'_>) -> Optio
     let margin = s(12);
     let gap = s(8);
     let icon_sz = s(32);
-    let body_w = s(420);
-    let win_w = (margin * 2 + icon_sz + s(12) + body_w) as u32;
+    let danger_banner = crate::i18n::tr("WARNING: this is a protected setting of this PC");
+    let mut min_win_w = margin * 2 + icon_sz + s(12) + s(420);
+    if opts.kind == MsgKind::Danger {
+        let bw_need = ctx.text.measure_width(danger_banner, 12.0, scale, FontRole::UiBold) + margin * 2 + s(20);
+        min_win_w = min_win_w.max(bw_need);
+    }
+    if let Some(word) = opts.confirm_word {
+        let (p1, p3) = crate::i18n::format_confirm_prompt(word);
+        let p_need = margin * 2
+            + icon_sz
+            + s(12)
+            + ctx.text.measure_width(p1, 12.0, scale, FontRole::UiRegular)
+            + ctx.text.measure_width(word, 12.0, scale, FontRole::UiBold)
+            + ctx.text.measure_width(p3, 12.0, scale, FontRole::UiRegular)
+            + s(8);
+        min_win_w = min_win_w.max(p_need);
+    }
+    let total_btn_w: i32 = opts
+        .buttons
+        .iter()
+        .enumerate()
+        .map(|(i, (lbl, _))| {
+            let tw = ctx.text.measure_width(lbl, 12.0, scale, FontRole::UiRegular);
+            (tw + s(24)).max(s(75)) + if i > 0 { s(8) } else { 0 }
+        })
+        .sum();
+    min_win_w = min_win_w.max(total_btn_w + margin * 2);
+    let body_w = (min_win_w - margin * 2 - icon_sz - s(12)).max(s(420));
+    let win_w = min_win_w as u32;
 
     let main_role = if opts.kind == MsgKind::Danger {
         FontRole::UiBold
@@ -615,15 +674,15 @@ pub fn show_message_dialog(ctx: &mut DialogCtx<'_>, opts: &MsgOpts<'_>) -> Optio
         modal.surf.clear(pal.dialog);
         let mut y = margin;
         if opts.kind == MsgKind::Danger {
-            modal
-                .surf
-                .fill_rect(margin, y, win_w as i32 - margin * 2, band_h, pal.danger_band);
+            let bw = win_w as i32 - margin * 2;
+            let br = pal.tile_rad(bw, band_h, scale);
+            modern_ui::fill_rounded_rect(&mut modal.surf, margin, y, bw, band_h, br, pal.danger_band);
             let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
             draw_txt(&mut modal.surf, 
                 text,
-                margin + s(8),
+                margin + s(10),
                 y + (band_h - lh) / 2 + asc,
-                "WARNING: this is a protected setting of this PC",
+                danger_banner,
                 12.0,
                 scale,
                 FontRole::UiBold,
@@ -673,8 +732,7 @@ pub fn show_message_dialog(ctx: &mut DialogCtx<'_>, opts: &MsgOpts<'_>) -> Optio
         if let Some(word) = opts.confirm_word {
             ty += s(6);
             let (asc_p, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            let p1 = "To go on, type ";
-            let p3 = " below:";
+            let (p1, p3) = crate::i18n::format_confirm_prompt(word);
             draw_txt(&mut modal.surf, text, tx, ty + asc_p, p1, 12.0, scale, FontRole::UiRegular, pal.text);
             let w1 = text.measure_width(p1, 12.0, scale, FontRole::UiRegular);
             draw_txt(&mut modal.surf, 
@@ -717,7 +775,8 @@ pub fn show_message_dialog(ctx: &mut DialogCtx<'_>, opts: &MsgOpts<'_>) -> Optio
             .unwrap_or(true);
         for (idx, ((label, ans), &rect)) in opts.buttons.iter().zip(btn_rects.iter()).enumerate() {
             let enabled = *ans != "yes" || yes_ok;
-            draw_button(
+            let is_danger_yes = opts.kind == MsgKind::Danger && *ans == "yes";
+            draw_button_toned(
                 &mut modal.surf,
                 text,
                 rect,
@@ -725,6 +784,7 @@ pub fn show_message_dialog(ctx: &mut DialogCtx<'_>, opts: &MsgOpts<'_>) -> Optio
                 enabled,
                 hovered_btn == Some(idx),
                 *ans == default_id,
+                is_danger_yes,
                 scale,
                 pal,
             );
@@ -837,12 +897,12 @@ pub fn show_edit_value_dialog(
     note: Option<&str>,
 ) -> Option<Val> {
     let kind = val.dialog_kind();
-    let title = match kind {
+    let title = crate::i18n::tr(match kind {
         DialogKind::String | DialogKind::Double | DialogKind::GVariant => "Edit String",
         DialogKind::Bool | DialogKind::Dword => "Edit DWORD (32-bit) Value",
         DialogKind::Qword => "Edit QWORD (64-bit) Value",
         DialogKind::Multi => "Edit Multi-String",
-    };
+    });
 
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
@@ -865,7 +925,8 @@ pub fn show_edit_value_dialog(
         DialogKind::Multi => String::new(),
     };
 
-    let name_in = TextInput::new(if name.is_empty() { "(Default)" } else { name });
+    let default_name = crate::i18n::tr("(Default)");
+    let name_in = TextInput::new(if name.is_empty() { default_name } else { name });
     let mut data_in = TextInput::new(initial_data);
     data_in.select_all();
 
@@ -884,18 +945,39 @@ pub fn show_edit_value_dialog(
     let mut multi_col: usize = multi_lines.first().map(|l| l.chars().count()).unwrap_or(0);
 
     let hint = if kind == DialogKind::Bool {
-        "This is a boolean: 1 = true, 0 = false.".to_string()
+        crate::i18n::tr("This is a boolean: 1 = true, 0 = false.").to_string()
     } else {
-        val.tooltip()
+        let raw_tip = val.tooltip();
+        crate::i18n::tr_dyn_or(&raw_tip).into_owned()
     };
-    let full_note = match (hint.is_empty(), note) {
+    let note_tr = note.map(|n| crate::i18n::tr_dyn_or(n).into_owned());
+    let full_note = match (hint.is_empty(), note_tr.as_deref()) {
         (true, None) => String::new(),
         (false, None) => hint,
         (true, Some(n)) => n.to_string(),
         (false, Some(n)) => format!("{hint}\n{n}"),
     };
 
-    let win_w = s(380) as u32;
+    let lbl_val_name = crate::i18n::tr("Value name:");
+    let lbl_val_data = crate::i18n::tr("Value data:");
+    let lbl_base = crate::i18n::tr("Base");
+    let lbl_hex = crate::i18n::tr("Hexadecimal");
+    let lbl_dec = crate::i18n::tr("Decimal");
+    let lbl_ok = crate::i18n::tr("OK");
+    let lbl_cancel = crate::i18n::tr("Cancel");
+
+    let ok_tw = ctx.text.measure_width(lbl_ok, 12.0, scale, FontRole::UiBold);
+    let cancel_tw = ctx.text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular);
+    let btn_w = (ok_tw.max(cancel_tw) + s(24)).max(s(78));
+    let mut min_w = s(380).max(margin * 2 + btn_w * 2 + s(8));
+    if is_num {
+        let base_title_w = ctx.text.measure_width(lbl_base, 11.5, scale, FontRole::UiBold) + s(24);
+        let hex_w = ctx.text.measure_width(lbl_hex, 12.0, scale, FontRole::UiRegular) + s(38);
+        let dec_w = ctx.text.measure_width(lbl_dec, 12.0, scale, FontRole::UiRegular) + s(38);
+        let base_min_w = base_title_w.max(hex_w).max(dec_w).max(s(134));
+        min_w = min_w.max(margin * 2 + s(222) + base_min_w);
+    }
+    let win_w = min_w as u32;
     let note_lines = if full_note.is_empty() {
         Vec::new()
     } else {
@@ -934,7 +1016,6 @@ pub fn show_edit_value_dialog(
     let hex_radio_rect = (base_rect.0 + s(10), base_rect.1 + s(18), base_rect.2 - s(16), s(20));
     let dec_radio_rect = (base_rect.0 + s(10), base_rect.1 + s(40), base_rect.2 - s(16), s(20));
 
-    let btn_w = s(78);
     let btn_y = win_h as i32 - margin - btn_h;
     let cancel_rect = (win_w as i32 - margin - btn_w, btn_y, btn_w, btn_h);
     let ok_rect = (cancel_rect.0 - s(8) - btn_w, btn_y, btn_w, btn_h);
@@ -955,7 +1036,7 @@ pub fn show_edit_value_dialog(
             text,
             margin,
             margin + asc,
-            "Value name:",
+            lbl_val_name,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -977,7 +1058,7 @@ pub fn show_edit_value_dialog(
             text,
             margin,
             data_top + asc,
-            "Value data:",
+            lbl_val_data,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -985,12 +1066,9 @@ pub fn show_edit_value_dialog(
         );
         if is_multi {
             let px1 = scale.round().max(1.0) as i32;
-            modal
-                .surf
-                .fill_rect(data_rect.0, data_rect.1, data_rect.2, data_rect.3, pal.field);
-            modal
-                .surf
-                .stroke_rect(data_rect.0, data_rect.1, data_rect.2, data_rect.3, px1, pal.accent);
+            let r = pal.input_rad(data_rect.2, data_rect.3, scale);
+            modern_ui::fill_rounded_rect(&mut modal.surf, data_rect.0, data_rect.1, data_rect.2, data_rect.3, r, pal.field);
+            modern_ui::stroke_rounded_rect(&mut modal.surf, data_rect.0, data_rect.1, data_rect.2, data_rect.3, r, (1.5 * scale).round().max(1.0) as i32, pal.accent);
             let pad = s(5);
             let line_h = lh + s(3);
             let max_vis = ((data_rect.3 - pad * 2) / line_h).max(1) as usize;
@@ -1038,14 +1116,14 @@ pub fn show_edit_value_dialog(
                 pal,
             );
             if is_num {
-                draw_group_box(&mut modal.surf, text, base_rect, "Base", scale, pal);
+                draw_group_box(&mut modal.surf, text, base_rect, lbl_base, scale, pal);
                 draw_radio(
                     &mut modal.surf,
                     text,
                     hex_radio_rect.0,
                     hex_radio_rect.1,
                     hex_base,
-                    "Hexadecimal",
+                    lbl_hex,
                     scale,
                     pal,
                 );
@@ -1055,7 +1133,7 @@ pub fn show_edit_value_dialog(
                     dec_radio_rect.0,
                     dec_radio_rect.1,
                     !hex_base,
-                    "Decimal",
+                    lbl_dec,
                     scale,
                     pal,
                 );
@@ -1084,7 +1162,7 @@ pub fn show_edit_value_dialog(
             &mut modal.surf,
             text,
             ok_rect,
-            "OK",
+            lbl_ok,
             true,
             hovered_btn == Some(0),
             true,
@@ -1095,7 +1173,7 @@ pub fn show_edit_value_dialog(
             &mut modal.surf,
             text,
             cancel_rect,
-            "Cancel",
+            lbl_cancel,
             true,
             hovered_btn == Some(1),
             false,
@@ -1126,7 +1204,7 @@ pub fn show_edit_value_dialog(
                 let n = values::parse_int(&data_in.text, "u", base)?;
                 if n != 0 && n != 1 {
                     return Err(values::BadValue(
-                        "This value is a boolean: type 1 (true) or 0 (false).".into(),
+                        crate::i18n::tr("This value is a boolean: type 1 (true) or 0 (false).").into(),
                     ));
                 }
                 Ok(Val::of_gval(GVal::Bool(n != 0)))
@@ -1256,13 +1334,14 @@ pub fn show_edit_value_dialog(
                                     modal.present();
                                 },
                             };
+                            let err_msg = crate::i18n::tr_dyn_or(&err.0).into_owned();
                             show_message_dialog(
                                 &mut err_ctx,
                                 &MsgOpts {
                                     title,
-                                    text: &err.0,
+                                    text: &err_msg,
                                     kind: MsgKind::Warning,
-                                    buttons: &[("OK", "ok")],
+                                    buttons: &[(lbl_ok, "ok")],
                                     detail: None,
                                     default_ans: Some("ok"),
                                     confirm_word: None,
@@ -1329,13 +1408,14 @@ pub fn show_edit_value_dialog(
                                     modal.present();
                                 },
                             };
+                            let err_msg = crate::i18n::tr_dyn_or(&err.0).into_owned();
                             show_message_dialog(
                                 &mut err_ctx,
                                 &MsgOpts {
                                     title,
-                                    text: &err.0,
+                                    text: &err_msg,
                                     kind: MsgKind::Warning,
-                                    buttons: &[("OK", "ok")],
+                                    buttons: &[(lbl_ok, "ok")],
                                     detail: None,
                                     default_ans: Some("ok"),
                                     confirm_word: None,
@@ -1540,10 +1620,30 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let margin = s(12);
-    let win_w = s(400) as u32;
+    let lbl_what = crate::i18n::tr("Find what:");
+    let lbl_look = crate::i18n::tr("Look at");
+    let lbl_keys = crate::i18n::tr("Keys");
+    let lbl_vals = crate::i18n::tr("Values");
+    let lbl_data = crate::i18n::tr("Data");
+    let lbl_whole = crate::i18n::tr("Match whole string only");
+    let lbl_next = crate::i18n::tr("Find Next");
+    let lbl_cancel = crate::i18n::tr("Cancel");
+
+    let next_tw = ctx.text.measure_width(lbl_next, 12.0, scale, FontRole::UiBold);
+    let cancel_tw = ctx.text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular);
+    let btn_w = (next_tw.max(cancel_tw) + s(24)).max(s(88));
+    let lab_w = ctx.text.measure_width(lbl_what, 12.0, scale, FontRole::UiRegular) + s(8);
+    let whole_tw = ctx.text.measure_width(lbl_whole, 12.0, scale, FontRole::UiRegular);
+    let keys_tw = ctx.text.measure_width(lbl_keys, 12.0, scale, FontRole::UiRegular);
+    let vals_tw = ctx.text.measure_width(lbl_vals, 12.0, scale, FontRole::UiRegular);
+    let data_tw = ctx.text.measure_width(lbl_data, 12.0, scale, FontRole::UiRegular);
+    let look_tw = ctx.text.measure_width(lbl_look, 11.5, scale, FontRole::UiBold);
+    let chk_min_w = s(44) + whole_tw.max(keys_tw).max(vals_tw).max(data_tw).max(look_tw);
+    let left_w = (lab_w + s(130)).max(chk_min_w).max(s(278));
+    let win_w = (margin * 2 + left_w + s(10) + btn_w).max(s(400)) as u32;
     let win_h = s(185) as u32;
 
-    let Ok(mut modal) = ModalWindow::create(ctx, "Find", win_w, win_h) else {
+    let Ok(mut modal) = ModalWindow::create(ctx, crate::i18n::tr("Find"), win_w, win_h) else {
         return None;
     };
 
@@ -1555,14 +1655,11 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
     let mut whole = initial.whole;
     let mut hovered_btn: Option<usize> = None;
 
-    let btn_w = s(88);
     let btn_h = s(26);
     let btn_x = win_w as i32 - margin - btn_w;
     let next_rect = (btn_x, margin, btn_w, btn_h);
     let cancel_rect = (btn_x, margin + btn_h + s(6), btn_w, btn_h);
 
-    let left_w = btn_x - margin - s(10);
-    let lab_w = ctx.text.measure_width("Find what:", 12.0, scale, FontRole::UiRegular) + s(8);
     let input_rect = (margin + lab_w, margin, (left_w - lab_w).max(s(120)), s(24));
     let grp_rect = (margin, margin + s(32), left_w, s(92));
     let chk_keys = (grp_rect.0 + s(10), grp_rect.1 + s(18), grp_rect.2 - s(20), s(22));
@@ -1585,7 +1682,7 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
             text,
             margin,
             input_rect.1 + (input_rect.3 - lh) / 2 + asc,
-            "Find what:",
+            lbl_what,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -1593,17 +1690,17 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
         );
         draw_text_input(&mut modal.surf, text, input_rect, what, true, false, None, scale, pal);
 
-        draw_group_box(&mut modal.surf, text, grp_rect, "Look at", scale, pal);
-        draw_checkbox(&mut modal.surf, text, chk_keys.0, chk_keys.1, keys, "Keys", scale, pal);
-        draw_checkbox(&mut modal.surf, text, chk_vals.0, chk_vals.1, values, "Values", scale, pal);
-        draw_checkbox(&mut modal.surf, text, chk_data.0, chk_data.1, data, "Data", scale, pal);
+        draw_group_box(&mut modal.surf, text, grp_rect, lbl_look, scale, pal);
+        draw_checkbox(&mut modal.surf, text, chk_keys.0, chk_keys.1, keys, lbl_keys, scale, pal);
+        draw_checkbox(&mut modal.surf, text, chk_vals.0, chk_vals.1, values, lbl_vals, scale, pal);
+        draw_checkbox(&mut modal.surf, text, chk_data.0, chk_data.1, data, lbl_data, scale, pal);
         draw_checkbox(
             &mut modal.surf,
             text,
             chk_whole.0,
             chk_whole.1,
             whole,
-            "Match whole string only",
+            lbl_whole,
             scale,
             pal,
         );
@@ -1613,7 +1710,7 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
             &mut modal.surf,
             text,
             next_rect,
-            "Find Next",
+            lbl_next,
             can_find,
             hovered_btn == Some(0),
             true,
@@ -1624,7 +1721,7 @@ pub fn show_find_dialog(ctx: &mut DialogCtx<'_>, initial: &FindOptions) -> Optio
             &mut modal.surf,
             text,
             cancel_rect,
-            "Cancel",
+            lbl_cancel,
             true,
             hovered_btn == Some(1),
             false,
@@ -1776,7 +1873,14 @@ pub fn show_prompt_dialog(
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let margin = s(12);
-    let win_w = s(380) as u32;
+    let cancel_label = crate::i18n::tr("Cancel");
+    let ok_tw = ctx.text.measure_width(ok_label, 12.0, scale, FontRole::UiBold);
+    let cancel_tw = ctx.text.measure_width(cancel_label, 12.0, scale, FontRole::UiRegular);
+    let btn_w = (ok_tw.max(cancel_tw) + s(24)).max(s(78));
+    let lbl_tw = ctx.text.measure_width(label, 12.0, scale, FontRole::UiRegular);
+    let win_w = (margin * 2 + btn_w * 2 + s(8))
+        .max(lbl_tw + margin * 2)
+        .max(s(380)) as u32;
     let win_h = s(112) as u32;
     let Ok(mut modal) = ModalWindow::create(ctx, title, win_w, win_h) else {
         return None;
@@ -1784,7 +1888,6 @@ pub fn show_prompt_dialog(
     let mut input = TextInput::new(initial);
     input.select_all();
     let input_rect = (margin, margin + s(20), win_w as i32 - margin * 2, s(24));
-    let btn_w = s(78);
     let btn_h = s(26);
     let by = win_h as i32 - margin - btn_h;
     let cancel_rect = (win_w as i32 - margin - btn_w, by, btn_w, btn_h);
@@ -1797,7 +1900,7 @@ pub fn show_prompt_dialog(
         draw_txt(&mut modal.surf, text, margin, margin + asc, label, 12.0, scale, FontRole::UiRegular, pal.text);
         draw_text_input(&mut modal.surf, text, input_rect, input, true, false, None, scale, pal);
         draw_button(&mut modal.surf, text, ok_rect, ok_label, !input.text.trim().is_empty(), hov == Some(0), true, scale, pal);
-        draw_button(&mut modal.surf, text, cancel_rect, "Cancel", true, hov == Some(1), false, scale, pal);
+        draw_button(&mut modal.surf, text, cancel_rect, cancel_label, true, hov == Some(1), false, scale, pal);
     };
 
     paint(&mut modal, ctx.text, ctx.pal, &input, hovered);
@@ -1872,14 +1975,19 @@ pub fn show_remove_favorites_dialog(ctx: &mut DialogCtx<'_>, names: &[String]) -
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let margin = s(12);
-    let win_w = s(340) as u32;
+    let lbl_ok = crate::i18n::tr("OK");
+    let lbl_cancel = crate::i18n::tr("Cancel");
+    let lbl_prompt = crate::i18n::tr("Select Favorite(s):");
+    let ok_tw = ctx.text.measure_width(lbl_ok, 12.0, scale, FontRole::UiBold);
+    let cancel_tw = ctx.text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular);
+    let btn_w = (ok_tw.max(cancel_tw) + s(24)).max(s(78));
+    let win_w = (margin * 2 + btn_w * 2 + s(8)).max(s(340)) as u32;
     let win_h = s(240) as u32;
-    let Ok(mut modal) = ModalWindow::create(ctx, "Remove Favorites", win_w, win_h) else {
+    let Ok(mut modal) = ModalWindow::create(ctx, crate::i18n::tr("Remove Favorites"), win_w, win_h) else {
         return None;
     };
     let list_rect = (margin, margin + s(20), win_w as i32 - margin * 2, s(156));
     let row_h = s(20);
-    let btn_w = s(78);
     let btn_h = s(26);
     let by = win_h as i32 - margin - btn_h;
     let cancel_rect = (win_w as i32 - margin - btn_w, by, btn_w, btn_h);
@@ -1892,25 +2000,30 @@ pub fn show_remove_favorites_dialog(ctx: &mut DialogCtx<'_>, names: &[String]) -
         modal.surf.clear(pal.dialog);
         let px1 = scale.round().max(1.0) as i32;
         let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-        draw_txt(&mut modal.surf, text, margin, margin + asc, "Select Favorite(s):", 12.0, scale, FontRole::UiRegular, pal.text);
-        modal.surf.fill_rect(list_rect.0, list_rect.1, list_rect.2, list_rect.3, pal.field);
+        draw_txt(&mut modal.surf, text, margin, margin + asc, lbl_prompt, 12.0, scale, FontRole::UiRegular, pal.text);
+        let r = pal.tile_rad(list_rect.2, list_rect.3, scale);
+        modern_ui::fill_rounded_rect(&mut modal.surf, list_rect.0, list_rect.1, list_rect.2, list_rect.3, r, pal.field);
         for (idx, name) in names.iter().enumerate() {
             let ry = list_rect.1 + px1 + idx as i32 * row_h;
             if ry + row_h > list_rect.1 + list_rect.3 - px1 {
                 break;
             }
             let fg = if sel.contains(&idx) {
-                modal.surf.fill_rect(list_rect.0 + px1, ry, list_rect.2 - px1 * 2, row_h, pal.row_sel);
+                let pr = pal.rad(5, list_rect.2 - s(8), row_h - s(2), scale);
+                modern_ui::fill_rounded_rect(&mut modal.surf, list_rect.0 + s(4), ry + s(1), list_rect.2 - s(8), row_h - s(2), pr, pal.row_sel);
                 pal.row_sel_text
             } else {
+                if idx % 2 == 1 {
+                    modal.surf.fill_rect(list_rect.0 + px1, ry, list_rect.2 - px1 * 2, row_h, pal.row_alt);
+                }
                 pal.field_text
             };
-            let el = text.elide_right(name, list_rect.2 - s(10), 12.0, scale, FontRole::UiRegular);
-            draw_txt(&mut modal.surf, text, list_rect.0 + s(5), ry + (row_h - lh) / 2 + asc, &el, 12.0, scale, FontRole::UiRegular, fg);
+            let el = text.elide_right(name, list_rect.2 - s(14), 12.0, scale, FontRole::UiRegular);
+            draw_txt(&mut modal.surf, text, list_rect.0 + s(8), ry + (row_h - lh) / 2 + asc, &el, 12.0, scale, FontRole::UiRegular, fg);
         }
-        modal.surf.stroke_rect(list_rect.0, list_rect.1, list_rect.2, list_rect.3, px1, pal.field_border);
-        draw_button(&mut modal.surf, text, ok_rect, "OK", !sel.is_empty(), hov == Some(0), true, scale, pal);
-        draw_button(&mut modal.surf, text, cancel_rect, "Cancel", true, hov == Some(1), false, scale, pal);
+        modern_ui::stroke_rounded_rect(&mut modal.surf, list_rect.0, list_rect.1, list_rect.2, list_rect.3, r, px1, pal.field_border);
+        draw_button(&mut modal.surf, text, ok_rect, lbl_ok, !sel.is_empty(), hov == Some(0), true, scale, pal);
+        draw_button(&mut modal.surf, text, cancel_rect, lbl_cancel, true, hov == Some(1), false, scale, pal);
     };
 
     paint(&mut modal, ctx.text, ctx.pal, &selected, hovered);
@@ -1993,7 +2106,7 @@ pub fn show_remove_favorites_dialog(ctx: &mut DialogCtx<'_>, names: &[String]) -
 
 fn shorten(opt: Option<&str>, max_chars: usize) -> String {
     let Some(s) = opt else {
-        return "(none)".into();
+        return crate::i18n::tr("(none)").into();
     };
     let count = s.chars().count();
     if count <= max_chars {
@@ -2010,19 +2123,32 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let margin = s(12);
-    let win_w = s(780) as u32;
+    let lbl_undo = crate::i18n::tr("Undo last change");
+    let lbl_close = crate::i18n::tr("Close");
+    let btn_h = s(26);
+    let close_w = (ctx.text.measure_width(lbl_close, 12.0, scale, FontRole::UiBold) + s(24)).max(s(80));
+    let undo_w = (ctx.text.measure_width(lbl_undo, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(136));
+    let win_w = (margin * 2 + close_w + s(8) + undo_w + s(40)).max(s(780)) as u32;
     let win_h = s(400) as u32;
-    let Ok(mut modal) = ModalWindow::create(ctx, "Changes", win_w, win_h) else {
+    let Ok(mut modal) = ModalWindow::create(ctx, crate::i18n::tr("Changes"), win_w, win_h) else {
         return false;
     };
 
-    let btn_h = s(26);
-    let close_w = s(80);
-    let undo_w = s(136);
+    let (_, _, lh_intro) = ctx.text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let intro_lines = wrap_text(
+        ctx.text,
+        crate::i18n::tr("Every change made with the Registry Editor, newest first. The old value was saved before each change; Undo puts back the newest change that is not undone yet."),
+        win_w as i32 - margin * 2,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+    );
+    let intro_h = (intro_lines.len() as i32 * (lh_intro + s(2))).max(s(28));
     let by = win_h as i32 - margin - btn_h;
     let close_rect = (win_w as i32 - margin - close_w, by, close_w, btn_h);
     let undo_rect = (close_rect.0 - s(8) - undo_w, by, undo_w, btn_h);
-    let table_rect = (margin, margin + s(38), win_w as i32 - margin * 2, by - margin - s(48));
+    let table_y = margin + intro_h + s(8);
+    let table_rect = (margin, table_y, win_w as i32 - margin * 2, (by - margin - table_y).max(s(100)));
     let hdr_h = s(22);
     let row_h = s(20);
 
@@ -2033,24 +2159,29 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
             String::new()
         } else if e.done == Some(false) {
             let tag = match e.state.as_deref() {
-                Some("rolled_back") => "rolled back",
-                Some("partial") => "partial",
-                _ => "failed",
+                Some("rolled_back") => crate::i18n::tr("rolled back"),
+                Some("partial") => crate::i18n::tr("partial"),
+                _ => crate::i18n::tr("failed"),
             };
-            format!(" ({tag}: {})", e.error.as_deref().unwrap_or(""))
+            let err_tr = crate::i18n::tr_dyn_or(e.error.as_deref().unwrap_or(""));
+            format!(" ({tag}: {err_tr})")
         } else {
-            " (not finished)".into()
+            format!(" ({})", crate::i18n::tr("not finished"))
         };
-        let undone = if e.undone_by.is_some() { " (undone)" } else { "" };
+        let undone = if e.undone_by.is_some() {
+            format!(" ({})", crate::i18n::tr("undone"))
+        } else {
+            String::new()
+        };
         if let Some(first) = e.rows.first() {
             let name_col = if e.rows.len() > 1 {
-                format!("{} (+{} more)", first.name, e.rows.len() - 1)
+                format!("{} ({})", first.name, crate::i18n::plural_more(e.rows.len() - 1))
             } else {
                 first.name.clone()
             };
             rows.push([
                 e.time.clone(),
-                format!("{}{}{}", e.what, undone, state),
+                format!("{}{}{}", crate::i18n::change_what_tr(&e.what), undone, state),
                 first.path.clone(),
                 name_col,
                 shorten(first.old.as_deref(), 40),
@@ -2062,21 +2193,20 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
     let mut scroll_y: i32 = 0;
     let mut hovered: Option<usize> = None;
     let cols_w = [s(125), s(115), s(210), s(110), s(95), s(95)];
-    let headers = ["Time", "Change", "Key", "Name", "Old", "New"];
+    let headers = [
+        crate::i18n::tr("Time"),
+        crate::i18n::tr("Change"),
+        crate::i18n::tr("Key"),
+        crate::i18n::tr("Name"),
+        crate::i18n::tr("Old"),
+        crate::i18n::tr_col_new(),
+    ];
 
     let paint = |modal: &mut ModalWindow<'_>, text: &mut TextEngine, pal: &Palette, scroll_y: i32, hov: Option<usize>| {
         modal.surf.clear(pal.dialog);
         let px1 = scale.round().max(1.0) as i32;
         let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-        let intro = wrap_text(
-            text,
-            "Every change made with the Registry Editor, newest first. The old value was saved before each change; Undo puts back the newest change that is not undone yet.",
-            win_w as i32 - margin * 2,
-            11.5,
-            scale,
-            FontRole::UiRegular,
-        );
-        for (i, line) in intro.iter().enumerate() {
+        for (i, line) in intro_lines.iter().enumerate() {
             draw_txt(&mut modal.surf, 
                 text,
                 margin,
@@ -2089,7 +2219,9 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
             );
         }
 
-        modal.surf.fill_rect(table_rect.0, table_rect.1, table_rect.2, table_rect.3, pal.table);
+        let tr = pal.tile_rad(table_rect.2, table_rect.3, scale);
+        modern_ui::fill_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, pal.table);
+        modal.surf.fill_rect(table_rect.0 + px1, table_rect.1 + px1, table_rect.2 - px1 * 2, hdr_h, pal.table_header);
         let mut cx = table_rect.0 + px1;
         for (ci, &hlabel) in headers.iter().enumerate() {
             draw_txt(&mut modal.surf, 
@@ -2099,7 +2231,7 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
                 hlabel,
                 11.5,
                 scale,
-                FontRole::UiRegular,
+                FontRole::UiBold,
                 pal.text_dim,
             );
             cx += cols_w[ci];
@@ -2116,6 +2248,9 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
             let ry = body_top + idx as i32 * row_h - scroll_y;
             if ry + row_h > body_bot {
                 break;
+            }
+            if idx % 2 == 1 {
+                modal.surf.fill_rect(table_rect.0 + px1, ry, table_rect.2 - px1 * 2, row_h, pal.row_alt);
             }
             let mut rx = table_rect.0 + px1;
             for (ci, cell) in r.iter().enumerate() {
@@ -2134,10 +2269,10 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
                 rx += cols_w[ci];
             }
         }
-        modal.surf.stroke_rect(table_rect.0, table_rect.1, table_rect.2, table_rect.3, px1, pal.border);
+        modern_ui::stroke_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, px1, pal.border);
 
-        draw_button(&mut modal.surf, text, undo_rect, "Undo last change", !rows.is_empty(), hov == Some(0), false, scale, pal);
-        draw_button(&mut modal.surf, text, close_rect, "Close", true, hov == Some(1), true, scale, pal);
+        draw_button(&mut modal.surf, text, undo_rect, lbl_undo, !rows.is_empty(), hov == Some(0), false, scale, pal);
+        draw_button(&mut modal.surf, text, close_rect, lbl_close, true, hov == Some(1), true, scale, pal);
     };
 
     paint(&mut modal, ctx.text, ctx.pal, scroll_y, hovered);
@@ -2195,10 +2330,8 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
             }
             Event::KeyPress(k) if k.event == modal.win => {
                 let ks = ctx.pkeys.shifted_keysym(k.detail, k.state.contains(KeyButMask::SHIFT));
-                if ks == XK_ESCAPE || ks == XK_RETURN || ks == XK_TAB {
-                    if ks != XK_TAB {
-                        return false;
-                    }
+                if ks == XK_ESCAPE || ks == XK_RETURN {
+                    return false;
                 }
             }
             _ => {}
@@ -2214,6 +2347,7 @@ pub struct ImportRowPreview {
     pub old: Option<String>,
     pub new: String,
     pub note: String,
+    pub is_protected: bool,
 }
 
 pub fn show_import_preview_dialog(
@@ -2224,44 +2358,54 @@ pub fn show_import_preview_dialog(
     let scale = ctx.scale;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let margin = s(12);
-    let win_w = s(740) as u32;
+    let lbl_import = crate::i18n::tr("Import");
+    let lbl_cancel = crate::i18n::tr("Cancel");
+    let btn_h = s(26);
+    let imp_tw = ctx.text.measure_width(lbl_import, 12.0, scale, FontRole::UiBold);
+    let can_tw = ctx.text.measure_width(lbl_cancel, 12.0, scale, FontRole::UiRegular);
+    let btn_w = (imp_tw.max(can_tw) + s(24)).max(s(82));
+    let win_w = (margin * 2 + btn_w * 2 + s(40)).max(s(740)) as u32;
     let win_h = s(380) as u32;
-    let Ok(mut modal) = ModalWindow::create(ctx, "Import Registry File", win_w, win_h) else {
+    let Ok(mut modal) = ModalWindow::create(ctx, crate::i18n::tr("Import Registry File"), win_w, win_h) else {
         return false;
     };
 
-    let btn_h = s(26);
-    let btn_w = s(82);
+    let intro = crate::i18n::format_import_intro(filename, rows.len());
+    let (_, _, lh_intro) = ctx.text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let wrapped = wrap_text(ctx.text, &intro, win_w as i32 - margin * 2, 11.5, scale, FontRole::UiRegular);
+    let intro_h = (wrapped.len() as i32 * (lh_intro + s(2))).max(s(26));
     let by = win_h as i32 - margin - btn_h;
     let cancel_rect = (win_w as i32 - margin - btn_w, by, btn_w, btn_h);
     let import_rect = (cancel_rect.0 - s(8) - btn_w, by, btn_w, btn_h);
-    let table_rect = (margin, margin + s(34), win_w as i32 - margin * 2, by - margin - s(44));
+    let table_y = margin + intro_h + s(8);
+    let table_rect = (margin, table_y, win_w as i32 - margin * 2, (by - margin - table_y).max(s(100)));
     let hdr_h = s(22);
     let row_h = s(20);
     let cols_w = [s(220), s(110), s(115), s(115), s(150)];
-    let headers = ["Key", "Name", "Old", "New", "Note"];
+    let headers = [
+        crate::i18n::tr("Key"),
+        crate::i18n::tr("Name"),
+        crate::i18n::tr("Old"),
+        crate::i18n::tr_col_new(),
+        crate::i18n::tr("Note"),
+    ];
     let mut scroll_y: i32 = 0;
     let mut hovered: Option<usize> = None;
-
-    let intro = format!(
-        "{filename} changes {} value{}. Nothing has been written yet; the old values go to the undo journal first.",
-        rows.len(),
-        if rows.len() == 1 { "" } else { "s" }
-    );
 
     let paint = |modal: &mut ModalWindow<'_>, text: &mut TextEngine, pal: &Palette, scroll_y: i32, hov: Option<usize>| {
         modal.surf.clear(pal.dialog);
         let px1 = scale.round().max(1.0) as i32;
         let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-        let wrapped = wrap_text(text, &intro, win_w as i32 - margin * 2, 11.5, scale, FontRole::UiRegular);
         for (i, line) in wrapped.iter().enumerate() {
             draw_txt(&mut modal.surf, text, margin, margin + i as i32 * (lh + s(2)) + asc, line, 11.5, scale, FontRole::UiRegular, pal.text);
         }
 
-        modal.surf.fill_rect(table_rect.0, table_rect.1, table_rect.2, table_rect.3, pal.table);
+        let tr = pal.tile_rad(table_rect.2, table_rect.3, scale);
+        modern_ui::fill_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, pal.table);
+        modal.surf.fill_rect(table_rect.0 + px1, table_rect.1 + px1, table_rect.2 - px1 * 2, hdr_h, pal.table_header);
         let mut cx = table_rect.0 + px1;
         for (ci, &hlabel) in headers.iter().enumerate() {
-            draw_txt(&mut modal.surf, text, cx + s(4), table_rect.1 + (hdr_h - lh) / 2 + asc, hlabel, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            draw_txt(&mut modal.surf, text, cx + s(4), table_rect.1 + (hdr_h - lh) / 2 + asc, hlabel, 11.5, scale, FontRole::UiBold, pal.text_dim);
             cx += cols_w[ci];
             if ci + 1 < headers.len() {
                 modal.surf.fill_rect(cx - px1, table_rect.1 + px1, px1, hdr_h, pal.header_line);
@@ -2277,6 +2421,9 @@ pub fn show_import_preview_dialog(
             if ry + row_h > body_bot {
                 break;
             }
+            if idx % 2 == 1 {
+                modal.surf.fill_rect(table_rect.0 + px1, ry, table_rect.2 - px1 * 2, row_h, pal.row_alt);
+            }
             let cells = [
                 r.path.as_str(),
                 r.name.as_str(),
@@ -2288,7 +2435,7 @@ pub fn show_import_preview_dialog(
             for (ci, cell) in cells.iter().enumerate() {
                 let cw = cols_w[ci] - s(8);
                 let el = text.elide_right(cell, cw.max(1), 11.5, scale, FontRole::UiRegular);
-                let fg = if ci == 4 && r.note.starts_with("PROTECTED") {
+                let fg = if ci == 4 && r.is_protected {
                     pal.danger_text
                 } else {
                     pal.table_text
@@ -2297,10 +2444,10 @@ pub fn show_import_preview_dialog(
                 rx += cols_w[ci];
             }
         }
-        modal.surf.stroke_rect(table_rect.0, table_rect.1, table_rect.2, table_rect.3, px1, pal.border);
+        modern_ui::stroke_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, px1, pal.border);
 
-        draw_button(&mut modal.surf, text, import_rect, "Import", true, hov == Some(0), true, scale, pal);
-        draw_button(&mut modal.surf, text, cancel_rect, "Cancel", true, hov == Some(1), false, scale, pal);
+        draw_button(&mut modal.surf, text, import_rect, lbl_import, true, hov == Some(0), true, scale, pal);
+        draw_button(&mut modal.surf, text, cancel_rect, lbl_cancel, true, hov == Some(1), false, scale, pal);
     };
 
     paint(&mut modal, ctx.text, ctx.pal, scroll_y, hovered);

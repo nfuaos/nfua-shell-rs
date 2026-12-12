@@ -135,15 +135,13 @@ fn apply_rounded_shape(conn: &RustConnection, win: u32, w: u32, h: u32, radius: 
 /// Draw rounded pill background + crisp border into `surf`.
 fn draw_rounded_pill_box(
     surf: &mut ShmSurface,
-    x0: i32,
-    y0: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     radius: i32,
     border: i32,
     bg: (u8, u8, u8),
     border_col: (u8, u8, u8),
 ) {
+    let (x0, y0, w, h) = rect;
     let r = radius.min(w / 2).min(h / 2).max(0);
     let rf = r as f32;
     let bw = surf.width() as i32;
@@ -364,21 +362,28 @@ pub fn measure_pill(text_eng: &mut TextEngine, label: &str, scale: f32) -> (u32,
     (w, h)
 }
 
-/// Paint one pill into `surf` at `(ox, oy)` with size `(w, h)`.
+/// Paint one pill into `surf` at `origin` `(ox, oy)` with `size` `(w, h)`.
 pub fn paint_pill_at(
     surf: &mut ShmSurface,
     text_eng: &mut TextEngine,
     state: PillState,
     text: &str,
-    ox: i32,
-    oy: i32,
-    w: u32,
-    h: u32,
+    origin: (i32, i32),
+    size: (u32, u32),
     scale: f32,
 ) {
+    let (ox, oy) = origin;
+    let (w, h) = size;
     let radius = (6.0 * scale).round() as i32;
     let border = (1.0 * scale).round().max(1.0) as i32;
-    draw_rounded_pill_box(surf, ox, oy, w as i32, h as i32, radius, border, PILL_BG, PILL_BORDER);
+    draw_rounded_pill_box(
+        surf,
+        (ox, oy, w as i32, h as i32),
+        radius,
+        border,
+        PILL_BG,
+        PILL_BORDER,
+    );
 
     let pad_l = (14.0 * scale).round() as i32;
     let icon_sz = (16.0 * scale).round() as i32;
@@ -388,7 +393,7 @@ pub fn paint_pill_at(
     draw_state_icon(surf, text_eng, state, ix, iy, icon_sz, scale);
 
     let label = if text.is_empty() {
-        state.default_text().to_string()
+        crate::i18n::pill_default_text(state).to_string()
     } else {
         truncate_pill_text(text)
     };
@@ -419,6 +424,7 @@ enum StdinMsg {
 
 /// Run the live X11 status pill reading state commands from stdin (exact match to `osd.py`).
 pub fn run_osd() -> i32 {
+    crate::i18n::reload();
     shm_surface::configure_glibc_allocator();
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         eprintln!("nfua-voice --osd: cannot connect to X11 display");
@@ -547,6 +553,7 @@ pub fn run_osd() -> i32 {
                 }
             }
             Ok(StdinMsg::Line(raw)) => {
+                crate::i18n::reload();
                 let line = raw.trim();
                 if line == "quit" {
                     break;
@@ -566,9 +573,9 @@ pub fn run_osd() -> i32 {
                     continue;
                 };
                 let label = if rest.is_empty() {
-                    state.default_text().to_string()
+                    crate::i18n::pill_default_text(state).to_string()
                 } else {
-                    truncate_pill_text(rest)
+                    truncate_pill_text(&crate::i18n::translate_osd_label(rest))
                 };
                 let (pw, ph) = measure_pill(&mut text_eng, &label, scale);
                 let wa = x11::workarea(conn, root, full_rect);
@@ -589,7 +596,7 @@ pub fn run_osd() -> i32 {
                 }
                 surf.ensure_size(conn, pw, ph);
                 surf.clear(PILL_BG);
-                paint_pill_at(&mut surf, &mut text_eng, state, &label, 0, 0, pw, ph, scale);
+                paint_pill_at(&mut surf, &mut text_eng, state, &label, (0, 0), (pw, ph), scale);
                 if !visible {
                     let _ = conn.map_window(win);
                     visible = true;
@@ -620,6 +627,7 @@ pub fn run_osd() -> i32 {
 
 /// Render a 200% HiDPI proof PNG of the 5 pill states stacked cleanly (matching `shots/pill-states.png`).
 pub fn render_pill_proof_sheet(out_path: &Path) -> Result<(), String> {
+    crate::i18n::reload();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
@@ -639,13 +647,23 @@ pub fn render_pill_proof_sheet(out_path: &Path) -> Result<(), String> {
         ),
     ];
 
+    let labels: Vec<String> = samples
+        .iter()
+        .map(|&(st, txt)| {
+            if txt.is_empty() {
+                crate::i18n::pill_default_text(st).to_string()
+            } else {
+                truncate_pill_text(&crate::i18n::translate_osd_label(txt))
+            }
+        })
+        .collect();
+
     let mut sizes = Vec::new();
     let mut max_w = 0u32;
     let gap_y = (16.0 * scale).round() as u32;
     let margin = (24.0 * scale).round() as u32;
     let mut total_h = margin * 2;
-    for (i, &(st, txt)) in samples.iter().enumerate() {
-        let label = if txt.is_empty() { st.default_text() } else { txt };
+    for (i, label) in labels.iter().enumerate() {
         let (pw, ph) = measure_pill(&mut text_eng, label, scale);
         max_w = max_w.max(pw);
         total_h += ph;
@@ -662,10 +680,10 @@ pub fn render_pill_proof_sheet(out_path: &Path) -> Result<(), String> {
     surf.clear((12, 12, 14));
 
     let mut y = margin as i32;
-    for (i, &(st, txt)) in samples.iter().enumerate() {
+    for (i, &(st, _)) in samples.iter().enumerate() {
         let (pw, ph) = sizes[i];
         let x = ((total_w - pw) / 2) as i32;
-        paint_pill_at(&mut surf, &mut text_eng, st, txt, x, y, pw, ph, scale);
+        paint_pill_at(&mut surf, &mut text_eng, st, &labels[i], (x, y), (pw, ph), scale);
         y += ph as i32 + gap_y as i32;
     }
     surf.save_png(out_path)?;

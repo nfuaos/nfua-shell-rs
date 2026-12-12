@@ -1,7 +1,7 @@
 //! `.deb` & `.AppImage` inspection, pure-Rust SHA-256, and `io.github.nfuaos.Install1`
 //! D-Bus polkit helper bridge.
 //!
-//! Strictly refuses any privileged D-Bus write call inside automation sessions (`CLAUDE*` etc.).
+//! Strictly refuses any privileged D-Bus write call inside automation sessions (agent-session env).
 
 use std::collections::HashMap;
 use std::env;
@@ -116,7 +116,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         sha256_compress(&mut h, chunk);
     }
     format!(
@@ -205,7 +205,7 @@ pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
         }
         rem.extend_from_slice(&buf[..n]);
         let full = (rem.len() / 64) * 64;
-        for chunk in rem[..full].chunks_exact(64) {
+        for chunk in rem[..full].as_chunks::<64>().0 {
             sha256_compress(&mut h, chunk);
         }
         rem.drain(..full);
@@ -216,7 +216,7 @@ pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
         rem.push(0);
     }
     rem.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in rem.chunks_exact(64) {
+    for chunk in rem.as_chunks::<64>().0 {
         sha256_compress(&mut h, chunk);
     }
     Ok((
@@ -404,13 +404,14 @@ pub fn extract_https_host(url: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Strictly validate that `url` is `https://` and (when `allowed_hosts` is non-empty) on one of
-/// the maker's listed hosts. Returns the validated lowercase hostname.
+/// Strictly validate that `url` is `https://` on one of the maker's listed hosts.
+/// Rejects empty host allowlists so callers cannot accidentally bypass host pinning.
 pub fn validate_https_url(url: &str, allowed_hosts: &[String]) -> Result<String, String> {
+    if allowed_hosts.is_empty() {
+        return Err("Refusing download: allowed HTTPS host list is empty.".to_string());
+    }
     let host = extract_https_host(url)?;
-    if !allowed_hosts.is_empty()
-        && !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-    {
+    if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(format!(
             "Refusing download from {host}: not one of the maker's listed HTTPS hosts."
         ));
@@ -830,6 +831,56 @@ fn safe_deb_filename(raw: &str) -> String {
     }
 }
 
+/// Abort a download that has delivered less than this many bytes per second for
+/// [`STALL_SECS`] (network dropped mid-download, captive portal, dead mirror) instead of
+/// hanging until the user gives up.
+pub(crate) const STALL_BYTES_PER_SEC: &str = "512";
+pub(crate) const STALL_SECS: &str = "60";
+
+/// Turn a failed `curl` run into a sentence a person can act on.
+///
+/// `what` names the thing being downloaded ("Google Chrome", "the Steam client"); `code` is
+/// curl's exit code and `detail` its last `curl: (N) ...` stderr line, if any.
+pub fn download_error_message(what: &str, code: Option<i32>, detail: &str) -> String {
+    let detail = detail.trim();
+    let detail = detail
+        .strip_prefix("curl:")
+        .map(|d| d.trim_start())
+        .map(|d| d.strip_prefix('(').and_then(|r| r.split_once(')')).map_or(d, |(_, rest)| rest.trim()))
+        .unwrap_or(detail);
+    let reason = match code {
+        Some(5 | 6) => "the server's address could not be looked up, so this PC looks offline. \
+                        Check the network connection (Wi-Fi or cable) and try again."
+            .to_string(),
+        Some(7) => "the server could not be reached. Check the network connection and try again; \
+                    if it keeps failing, the maker's server may be down for a while."
+            .to_string(),
+        Some(28) => "the connection timed out or stalled. Check the network connection and try again.".to_string(),
+        Some(18 | 52 | 55 | 56) => "the connection dropped during the download. Try again.".to_string(),
+        Some(35 | 51 | 58 | 59 | 60 | 77 | 83 | 90 | 91) => {
+            "a secure connection to the server could not be made. Check that the date and time \
+             are correct, then try again."
+                .to_string()
+        }
+        Some(22) => {
+            let http = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+            format!(
+                "the server refused the download{http}. The file may have moved; try again later \
+                 or check App Installer for updates."
+            )
+        }
+        Some(23) => "the file could not be saved. Free some disk space and try again.".to_string(),
+        Some(47) => "the server redirected too many times. Try again later.".to_string(),
+        Some(63) => "the file is larger than expected and was not downloaded.".to_string(),
+        Some(c) => {
+            let d = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            format!("the download stopped (error {c}{d}). Check the network connection and try again.")
+        }
+        None => "the download was interrupted. Try again.".to_string(),
+    };
+    format!("{what} could not be downloaded: {reason}")
+}
+
 pub(crate) fn curl_fetch_text(
     url: &str,
     allowed_hosts: &[String],
@@ -866,12 +917,10 @@ pub(crate) fn curl_fetch_text(
         .output()
         .map_err(|e| format!("Could not run curl: {e}"))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("Could not fetch metadata from {url}.")
-        } else {
-            err
-        });
+        let err = String::from_utf8_lossy(&out.stderr);
+        let last = err.lines().rev().find(|l| l.trim().starts_with("curl:")).unwrap_or("");
+        let host = extract_https_host(url).unwrap_or_else(|_| "the server".to_string());
+        return Err(download_error_message(&format!("Release information from {host}"), out.status.code(), last));
     }
     if out.stdout.len() as u64 > max_bytes {
         return Err("Metadata response exceeded safety size limit.".to_string());
@@ -904,7 +953,20 @@ where
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled.".to_string());
     }
+    let is_github_route = spec
+        .digest
+        .as_ref()
+        .is_some_and(|d| d.kind == "github-release")
+        || (spec.digest.is_none() && derive_github_releases_api(&spec.url).is_some());
     let mut allowed_hosts = spec.hosts.clone();
+    if is_github_route && allowed_hosts.is_empty() {
+        allowed_hosts = vec![
+            "api.github.com".to_string(),
+            "github.com".to_string(),
+            "objects.githubusercontent.com".to_string(),
+            "release-assets.githubusercontent.com".to_string(),
+        ];
+    }
     validate_https_url(&spec.url, &allowed_hosts)?;
 
     // Resolve final download URL + optional SHA-256 checksum
@@ -1027,6 +1089,10 @@ where
             "5",
             "--connect-timeout",
             "20",
+            "--speed-limit",
+            STALL_BYTES_PER_SEC,
+            "--speed-time",
+            STALL_SECS,
             "--max-filesize",
             &MAX_DEB_BYTES.to_string(),
             "-A",
@@ -1133,11 +1199,7 @@ where
 
     if !status.success() {
         let _ = fs::remove_dir_all(&temp_dir);
-        return Err(if last_err.is_empty() {
-            format!("Download of {app_title} failed (curl exited with {status}).")
-        } else {
-            last_err
-        });
+        return Err(download_error_message(app_title, status.code(), &last_err));
     }
 
     // Verify final effective redirect URL stayed strictly HTTPS on allowed hosts
@@ -1274,6 +1336,64 @@ pub enum HelperSignal {
         text: String,
     },
     Output(String),
+    /// A package asks something while it is set up (`questions` = the helper's JSON list).
+    Question { qid: String, questions: String },
+    /// Byte counts of the helper's parallel download (Install1 1.4+).
+    Transfer(TransferInfo),
+}
+
+/// One `Transfer` signal: real bytes on disk, the rate over the last second, files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransferInfo {
+    pub done: u64,
+    pub total: u64,
+    pub rate: u64,
+    pub eta: Option<u64>,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub workers: u64,
+}
+
+impl TransferInfo {
+    /// The signal's JSON; `None` when it is not an object.
+    pub fn parse(text: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        v.is_object().then(|| Self {
+            done: n("done"),
+            total: n("total"),
+            rate: n("rate"),
+            eta: v.get("eta").and_then(Value::as_u64),
+            files_done: n("files_done"),
+            files_total: n("files_total"),
+            workers: n("workers"),
+        })
+    }
+
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.done as f64 * 100.0 / self.total as f64).min(100.0) as f32 }
+    }
+
+    /// `Downloading 12 of 40 · 312.4 of 820.1 MB · 38.2 MB/s · 13 s left` in the active language.
+    pub fn status(&self) -> String {
+        self.status_for(nfua_common_rs::i18n::current_locale())
+    }
+
+    /// The status line for `locale`.
+    pub fn status_for(&self, locale: &str) -> String {
+        let mb = |b: u64| format!("{:.1}", b as f64 / 1e6);
+        let tr = |en| crate::strings::tr_dyn_locale(locale, en);
+        let mut t = tr("Downloading {files_done} of {files_total} · {done} of {total} MB · {rate} MB/s")
+            .replace("{files_done}", &self.files_done.to_string())
+            .replace("{files_total}", &self.files_total.to_string())
+            .replace("{done}", &mb(self.done))
+            .replace("{total}", &mb(self.total))
+            .replace("{rate}", &mb(self.rate));
+        if let Some(e) = self.eta {
+            t.push_str(&tr(" · {eta} s left").replace("{eta}", &e.to_string()));
+        }
+        t
+    }
 }
 
 /// Parse one GVariant tuple item list from `gdbus monitor` (single-quoted strings and numbers).
@@ -1299,6 +1419,15 @@ fn parse_gvariant_args(inner: &str) -> Vec<String> {
                         b'n' => s.push('\n'),
                         b't' => s.push('\t'),
                         b'r' => s.push('\r'),
+                        b'u' if i + 5 <= bytes.len() && inner.is_char_boundary(i + 5) => {
+                            match u32::from_str_radix(&inner[i + 1..i + 5], 16).ok().and_then(char::from_u32) {
+                                Some(c) => {
+                                    s.push(c);
+                                    i += 4;
+                                }
+                                None => s.push('u'),
+                            }
+                        }
                         other => s.push(other as char),
                     }
                     i += 1;
@@ -1358,8 +1487,55 @@ pub fn parse_gdbus_signal_line(line: &str, expected_token: &str) -> Option<Helpe
             })
         }
         "Output" if args.len() >= 2 => Some(HelperSignal::Output(args[1].clone())),
+        "Question" if args.len() >= 3 => Some(HelperSignal::Question {
+            qid: args[1].clone(),
+            questions: args[2].clone(),
+        }),
+        "Transfer" if args.len() >= 2 => TransferInfo::parse(&args[1]).map(HelperSignal::Transfer),
         _ => None,
     }
+}
+
+/// Strictly check if a parsed helper D-Bus reply succeeded (`ok == true`).
+pub fn helper_ok(res: &Value) -> bool {
+    res.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+/// Extract a human-readable error message from a failed helper D-Bus reply.
+pub fn helper_error(res: &Value, fallback: &str) -> String {
+    res.get("error")
+        .or_else(|| res.get("note"))
+        .or_else(|| res.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Strictly parse `gdbus call` output (`('{"ok": true, ...}',)`) into a JSON object.
+/// Defaults `ok` to `false` if omitted or invalid, and NEVER fabricates `"ok": true` on parse error.
+pub fn parse_gdbus_reply(stdout: &str) -> Value {
+    let trimmed = stdout.trim();
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim().trim_end_matches(',').trim();
+        if inner.starts_with('\'') || inner.starts_with('"') {
+            let args = parse_gvariant_args(inner);
+            if args.len() == 1 {
+                if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&args[0]) {
+                    if !matches!(map.get("ok"), Some(Value::Bool(_))) {
+                        map.insert("ok".to_string(), json!(false));
+                    }
+                    return Value::Object(map);
+                }
+            }
+        }
+    }
+    json!({
+        "ok": false,
+        "error": "The system helper returned an unreadable reply.",
+        "raw": trimmed,
+    })
 }
 
 /// Call `io.github.nfuaos.Install1.Run` over system D-Bus via `gdbus` (polkit-authorized).
@@ -1489,18 +1665,36 @@ where
         return Err(translate_dbus_error(&err));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // gdbus prints `('{"ok": true, ...}',)`
-    if let Some(start) = stdout.find('{') {
-        if let Some(end) = stdout.rfind('}') {
-            let unescaped = stdout[start..=end]
-                .replace("\\\"", "\"")
-                .replace("\\'", "'");
-            if let Ok(val) = serde_json::from_str::<Value>(&unescaped) {
-                return Ok(val);
-            }
-        }
+    Ok(parse_gdbus_reply(&stdout))
+}
+
+/// Answer a `Question` of a running job (`answers` = JSON object of question name to value).
+pub fn answer_helper_question(token: &str, qid: &str, answers: &str) -> bool {
+    if token.is_empty() || aptplan::automation_refusal().is_some() || !helper_installed() {
+        return false;
     }
-    Ok(json!({"ok": true, "raw": stdout.trim()}))
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--system",
+            "--timeout",
+            "30",
+            "--dest",
+            BUS_NAME,
+            "--object-path",
+            OBJ_PATH,
+            "--method",
+            &format!("{IFACE}.Answer"),
+            token,
+            qid,
+            answers,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("true"))
+        .unwrap_or(false)
 }
 
 /// Request cancellation of an in-flight `io.github.nfuaos.Install1` job by token.
@@ -1546,5 +1740,40 @@ pub fn translate_dbus_error(raw: &str) -> String {
         "The system helper reported an unexpected error.".to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod download_error_tests {
+    use super::download_error_message;
+
+    #[test]
+    fn offline_and_network_failures_say_what_to_do() {
+        let m = download_error_message("Google Chrome", Some(6), "curl: (6) Could not resolve host: dl.google.com");
+        assert!(m.starts_with("Google Chrome could not be downloaded:"), "{m}");
+        assert!(m.contains("offline") && m.contains("network connection"), "{m}");
+        assert!(!m.contains("curl"), "no tool jargon: {m}");
+
+        let m = download_error_message("The Steam client", Some(7), "");
+        assert!(m.contains("could not be reached") && m.contains("try again"), "{m}");
+        assert!(download_error_message("Discord", Some(28), "").contains("timed out or stalled"));
+        assert!(download_error_message("Discord", Some(56), "").contains("dropped"));
+        assert!(download_error_message("Discord", Some(60), "").contains("date and time"));
+        assert!(download_error_message("Discord", Some(23), "").contains("disk space"));
+        assert!(download_error_message("Discord", None, "").contains("interrupted"));
+    }
+
+    #[test]
+    fn server_errors_keep_the_useful_part_of_the_detail() {
+        let m = download_error_message(
+            "Epic Games Store",
+            Some(22),
+            "curl: (22) The requested URL returned error: 404",
+        );
+        assert!(m.contains("(The requested URL returned error: 404)"), "{m}");
+        assert!(m.contains("try again later"), "{m}");
+        let m = download_error_message("OBS Studio", Some(92), "curl: (92) HTTP/2 stream 1 was not closed cleanly");
+        assert!(m.contains("error 92: HTTP/2 stream 1 was not closed cleanly"), "{m}");
+        assert!(!m.contains("curl:"), "{m}");
     }
 }

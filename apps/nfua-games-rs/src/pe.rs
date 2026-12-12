@@ -85,8 +85,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn decode_utf16le(bytes: &[u8]) -> String {
     let mut u16s = Vec::with_capacity(bytes.len() / 2);
-    for ch in bytes.chunks_exact(2) {
-        let v = u16::from_le_bytes([ch[0], ch[1]]);
+    for ch in bytes.as_chunks::<2>().0 {
+        let v = u16::from_le_bytes(*ch);
         if v == 0 {
             break;
         }
@@ -420,7 +420,7 @@ impl PeFile {
         if imgs.is_empty() {
             return None;
         }
-        imgs.sort_by(|a, b| (b.0 * b.1, b.2).cmp(&(a.0 * a.1, a.2)));
+        imgs.sort_by_key(|a| std::cmp::Reverse((a.0 * a.1, a.2)));
         if imgs[0].3.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Some(("png", imgs[0].3.clone()));
         }
@@ -723,8 +723,8 @@ fn msi_info(path: &Path) -> BTreeMap<String, String> {
     for i in 0..nfat.min(109) {
         let sec = u32_le(&hdr, 0x4C + i * 4);
         let blob = read_sector(&mut f, sec);
-        for c in blob.chunks_exact(4) {
-            fat.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for c in blob.as_chunks::<4>().0 {
+            fat.push(u32::from_le_bytes(*c));
         }
     }
 
@@ -745,7 +745,7 @@ fn msi_info(path: &Path) -> BTreeMap<String, String> {
 
     let dirs = read_chain(&mut f, dir_start, 2 * 1024 * 1024);
     let mut entries = Vec::new();
-    for chunk in dirs.chunks_exact(128) {
+    for chunk in dirs.as_chunks::<128>().0 {
         let nl = u16_le(chunk, 0x40) as usize;
         let name = if nl >= 2 {
             decode_utf16le(&chunk[..(nl - 2).min(64)])
@@ -773,8 +773,10 @@ fn msi_info(path: &Path) -> BTreeMap<String, String> {
             let mini = read_chain(&mut f, root_start, root_size);
             let mf_blob = read_chain(&mut f, minifat_start, 1024 * 1024);
             let minifat: Vec<u32> = mf_blob
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
             let mut cur = *start;
             let mut seen = HashSet::new();

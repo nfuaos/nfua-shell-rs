@@ -9,10 +9,13 @@
 //!   and lingering launcher expiry (`active_game_pids`).
 //! - Per-app tiers (Freeze via cgroup unit or SIGSTOP, Lower via low CPUs + `CPUWeight=idle`, Leave).
 //! - CPU topology split & exact rollback (`split_now` / `unsplit` with P0-4 inherited-mask guard).
+//! - Strict enforcement on every tick (drifted masks re-pinned, `re_enforced`), reversible-only
+//!   nice tuning (`renice_now` / `restore_nices`) and `--status` enforcement telemetry.
 //! - AUD-84 crash-safe pre-freeze persistence + fsync + missing/corrupt state recovery.
 //! - Mode journal (`modes.log`, `mode_at`, `mode_between`), `--run` refcounting, reminders,
 //!   and `nfua-syscheck --preflight --json` advisory hook.
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::protected;
 use serde_json::{json, Map, Value};
@@ -28,7 +31,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::x11_probe::WindowMap;
-use crate::{feedback, jobs, mangolog, sys, tiers, topo, x11_probe};
+use crate::{feedback, focus, jobs, mangolog, sys, tiers, topo, x11_probe};
 
 pub const APP: &str = "nfua-gamemode";
 pub const ID: &str = "gamemode";
@@ -111,6 +114,18 @@ pub const GAME_HELPER_COMM: &[&str] = &[
 
 pub const AUDIO_EXEMPT: &[&str] = &["pipewire", "pipewire-pulse", "wireplumber"];
 
+/// Voice/audio/streaming apps exempt from `BG_NICE=10` (nice 10 maps them to
+/// `CLASS_BATCH_BG` under `nfua-sched`).
+pub const VOICE_AUDIO_NICE_EXEMPT: &[&str] = &[
+    "discord",
+    "vesktop",
+    "mumble",
+    "obs",
+    "easyeffects",
+];
+
+pub const VOICE_AUDIO_NICE_EXEMPT_PREFIX: &[&str] = &["discord", "vesktop", "teamspeak"];
+
 const INTERPRETERS: &[&str] = &[
     "python", "perl", "ruby", "node", "bash", "sh", "dash", "java", "lua",
 ];
@@ -142,7 +157,8 @@ pub fn in_harness() -> bool {
         .any(|k| env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
 }
 
-/// True when running inside an AI agent / automation session (mirrors `nfua_common.automation`).
+/// True when running inside an agent / automation session (mirrors `nfua_common.automation`;
+/// built-in prefixes are hashed in `agent_gate`, extra plain ones come from `automation.txt`).
 pub fn agent_session() -> bool {
     if env::var("NFUA_AUTOMATION")
         .map(|v| !v.is_empty() && v != "0")
@@ -150,11 +166,10 @@ pub fn agent_session() -> bool {
     {
         return true;
     }
-    let mut prefixes: Vec<String> = vec![
-        "CLAUDE".to_string(),
-        "ANTIGRAVITY_".to_string(),
-        "AGY_".to_string(),
-    ];
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
+        return true;
+    }
+    let mut prefixes: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
         if !over.is_empty() {
@@ -310,6 +325,10 @@ pub fn state_path() -> PathBuf {
     runtime_dir().join("state.json")
 }
 
+pub fn sched_path() -> PathBuf {
+    runtime_dir().join("sched.json")
+}
+
 pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
@@ -346,6 +365,8 @@ pub fn default_settings() -> Value {
         "bench": Value::Null,
         "osd": true,
         "focus_assist": true,
+        "auto_focus_dnd": true,
+        "auto_pause_wallpaper": true,
         "disable_compositor": true,
         "cpu_performance_governor": true,
         "process_nice": -10,
@@ -356,6 +377,10 @@ pub fn default_settings() -> Value {
 
 pub const CPU_MODE_HELP: &str =
     "CPUs for the game: auto (by the CPU's layout), manual (your CPU map), off (no split)";
+pub const AUTO_FOCUS_DND_HELP: &str =
+    "Automatically toggle Action Center Focus Mode for active games and fullscreen creator apps";
+pub const AUTO_PAUSE_WALLPAPER_HELP: &str =
+    "Pause animated desktop live wallpaper while Focus Mode is active";
 
 pub fn read_settings() -> Value {
     let raw_val: Value = fs::read_to_string(settings_path())
@@ -433,33 +458,87 @@ pub fn write_settings(d: &Value) {
     let _ = sys::write_atomic_fsync(&p, bytes.as_bytes());
 }
 
-pub fn get_setting(key: &str) -> Result<Value, String> {
-    if key != "cpu_mode" {
-        return Err(format!("unknown setting {key}"));
+fn parse_bool_word(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
     }
-    Ok(read_settings()
-        .get("cpu_mode")
-        .cloned()
-        .unwrap_or_else(|| json!("auto")))
+}
+
+pub fn get_setting(key: &str) -> Result<Value, String> {
+    let s = read_settings();
+    match key {
+        "cpu_mode" => Ok(s.get("cpu_mode").cloned().unwrap_or_else(|| json!("auto"))),
+        "auto_focus_dnd" | "auto_pause_wallpaper" => {
+            Ok(s.get(key).cloned().unwrap_or(Value::Bool(true)))
+        }
+        _ => Err(format!("unknown setting {key}")),
+    }
 }
 
 pub fn set_setting(key: &str, value: &str) -> Result<String, String> {
-    if key != "cpu_mode" {
-        return Err(format!("unknown setting {key}"));
-    }
-    if !topo::MODES.contains(&value) {
-        return Err(format!("{key}: one of {}", topo::MODES.join(", ")));
-    }
     let mut d = read_settings();
-    if let Some(obj) = d.as_object_mut() {
-        obj.insert(key.to_string(), json!(value));
+    match key {
+        "cpu_mode" => {
+            if !topo::MODES.contains(&value) {
+                return Err(format!("{key}: one of {}", topo::MODES.join(", ")));
+            }
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(key.to_string(), json!(value));
+            }
+            write_settings(&d);
+            if read_state().get("on").and_then(Value::as_bool).unwrap_or(false) {
+                Ok(i18n::tr("Game Mode is on: the new CPU choice applies the next time it turns on").into())
+            } else {
+                Ok(i18n::tr("applies when Game Mode turns on").into())
+            }
+        }
+        "auto_focus_dnd" | "auto_pause_wallpaper" => {
+            let b = parse_bool_word(value)
+                .ok_or_else(|| format!("{key}: expected true or false"))?;
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(key.to_string(), json!(b));
+            }
+            write_settings(&d);
+            Ok(i18n::tr("saved").into())
+        }
+        _ => Err(format!("unknown setting {key}")),
     }
-    write_settings(&d);
-    if read_state().get("on").and_then(Value::as_bool).unwrap_or(false) {
-        Ok("Game Mode is on: the new CPU choice applies the next time it turns on".into())
-    } else {
-        Ok("applies when Game Mode turns on".into())
+}
+
+/// True when `nfua-sched` is actively loaded as the kernel `sched_ext` scheduler.
+/// Honors `NFUA_GAMEMODE_TEST_SCHED_EXT=0|1` so unit/integration tests stay deterministic.
+pub fn is_nfua_sched_active() -> bool {
+    if let Ok(over) = env::var("NFUA_GAMEMODE_TEST_SCHED_EXT") {
+        match over.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" => return true,
+            "0" | "false" | "off" => return false,
+            _ => {}
+        }
     }
+    let state = fs::read_to_string("/sys/kernel/sched_ext/state")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if state != "enabled" {
+        return false;
+    }
+    let ops = fs::read_to_string("/sys/kernel/sched_ext/root/ops")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    ops == "nfua_sched"
+}
+
+pub fn sched_ext_delegated_with(settings: &Value, sched_active: bool) -> bool {
+    let mode = settings
+        .get("cpu_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    mode == "auto" && sched_active
+}
+
+pub fn sched_ext_delegated_for(settings: &Value) -> bool {
+    sched_ext_delegated_with(settings, is_nfua_sched_active())
 }
 
 pub fn cpu_choice(settings: Option<&Value>) -> topo::Topology {
@@ -577,37 +656,165 @@ fn read_bytes(path: &str) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
+/// Launcher / runtime markers that only a game process carries: one of these
+/// alone makes a process a game. `(name, rule)`: rule `Some` = the value must be
+/// exactly that, `None` = any value except empty / "0".
+const GAME_ENV_STRONG: &[(&str, Option<&str>)] = &[
+    ("SteamGameId", None),
+    ("SteamAppId", None),
+    ("STEAM_COMPAT_APP_ID", None),
+    ("STEAM_COMPAT_DATA_PATH", None),
+    ("WINEPREFIX", None),
+    ("NFUA_GAMEMODE_GAME", Some("1")),
+    ("HEROIC_APP_NAME", None),
+    ("LUTRIS_GAME_UUID", None),
+    ("UMU_ID", None),
+    ("PROTON_VERB", None),
+];
+
+/// Graphics / Wine tuning variables a user may also export session-wide. They
+/// count only when this daemon's own environment does not carry the same
+/// `NAME=value` (else every desktop app would turn into a "game").
+const GAME_ENV_WEAK: &[(&str, Option<&str>)] = &[
+    ("DXVK_STATE_CACHE_PATH", None),
+    ("VKD3D_CONFIG", None),
+    ("GAMEMODERUNEXEC", None),
+    ("WINEFSYNC", None),
+    ("WINEESYNC", None),
+    ("WINELOADER", None),
+    ("PROTON_LOG", None),
+    ("MANGOHUD", Some("1")),
+];
+
+fn env_rule_hit(item: &[u8], rules: &[(&str, Option<&str>)]) -> bool {
+    let Some(eq) = item.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    let (name, val) = (&item[..eq], &item[eq + 1..]);
+    rules.iter().any(|(n, rule)| {
+        n.as_bytes() == name
+            && match rule {
+                Some(exact) => val == exact.as_bytes(),
+                None => !val.is_empty() && val != b"0",
+            }
+    })
+}
+
+/// The weak game markers present in this process's own environment.
+pub fn own_env_baseline() -> BTreeSet<Vec<u8>> {
+    env::vars_os()
+        .filter_map(|(k, v)| {
+            let mut item = k.as_encoded_bytes().to_vec();
+            item.push(b'=');
+            item.extend_from_slice(v.as_encoded_bytes());
+            env_rule_hit(&item, GAME_ENV_WEAK).then_some(item)
+        })
+        .collect()
+}
+
+/// Game check on a raw `/proc/<pid>/environ` (NUL-separated) with no baseline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_game_env(env_bytes: &[u8]) -> bool {
-    for item in env_bytes.split(|&b| b == 0) {
-        if let Some(v) = item.strip_prefix(b"SteamGameId=") {
-            if !v.is_empty() && v != b"0" {
-                return true;
-            }
-        } else if let Some(v) = item.strip_prefix(b"WINEPREFIX=") {
-            if !v.is_empty() {
-                return true;
-            }
-        } else if item == b"NFUA_GAMEMODE_GAME=1" {
-            return true;
-        } else if let Some(v) = item.strip_prefix(b"HEROIC_APP_NAME=") {
-            if !v.is_empty() {
-                return true;
-            }
-        } else if let Some(v) = item.strip_prefix(b"LUTRIS_GAME_UUID=") {
-            if !v.is_empty() {
-                return true;
-            }
-        } else if let Some(v) = item.strip_prefix(b"UMU_ID=") {
-            if !v.is_empty() {
-                return true;
-            }
-        } else if let Some(v) = item.strip_prefix(b"PROTON_VERB=") {
-            if !v.is_empty() {
-                return true;
-            }
-        }
+    is_game_env_with(env_bytes, &BTreeSet::new())
+}
+
+/// Game check with a baseline: weak markers equal to one in `baseline` are ignored.
+pub fn is_game_env_with(env_bytes: &[u8], baseline: &BTreeSet<Vec<u8>>) -> bool {
+    env_bytes.split(|&b| b == 0).any(|item| {
+        env_rule_hit(item, GAME_ENV_STRONG)
+            || (env_rule_hit(item, GAME_ENV_WEAK) && !baseline.contains(item))
+    })
+}
+
+/// Windows programs that run next to a game but are not the game: Wine system
+/// processes, store clients, launchers and crash reporters (lower-case file names).
+pub const EXE_NOT_GAME: &[&str] = &[
+    "wineserver",
+    "wineboot.exe",
+    "services.exe",
+    "winedevice.exe",
+    "plugplay.exe",
+    "svchost.exe",
+    "rpcss.exe",
+    "explorer.exe",
+    "tabtip.exe",
+    "conhost.exe",
+    "start.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "steamerrorreporter.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "battle.net.exe",
+    "agent.exe",
+    "launcher.exe",
+    "crashhandler.exe",
+    "crashpad_handler.exe",
+    "crashreporter.exe",
+    "unitycrashhandler64.exe",
+    "unitycrashhandler32.exe",
+    "winemenubuilder.exe",
+    "rundll32.exe",
+    "cmd.exe",
+    "regedit.exe",
+    "msiexec.exe",
+    "iexplore.exe",
+];
+
+fn exe_base(arg: &str) -> String {
+    let norm = arg.replace('\\', "/");
+    Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// A Windows game binary run through Wine / Proton: `argv[0]` (or `comm`) ends in
+/// `.exe` and is not one of the helpers in [`EXE_NOT_GAME`] / [`is_game_helper`].
+pub fn is_game_exe(comm: &str, argv: &[String]) -> bool {
+    let a0 = argv.first().map(|a| exe_base(a)).unwrap_or_default();
+    let c = comm.trim().to_ascii_lowercase();
+    let name = if a0.ends_with(".exe") {
+        a0
+    } else if c.ends_with(".exe") {
+        c
+    } else {
+        return false;
+    };
+    if name.len() <= 4 || EXE_NOT_GAME.contains(&name.as_str()) {
+        return false;
     }
-    false
+    // Installers, updaters, launchers and crash reporters are never the game.
+    if ["setup", "install", "unins", "redist", "vc_redist", "dxsetup"]
+        .iter()
+        .any(|w| name.starts_with(w))
+        || ["launcher", "crash", "updater", "helper", "reporter"]
+            .iter()
+            .any(|w| name.contains(w))
+    {
+        return false;
+    }
+    !is_game_helper(comm, argv)
+}
+
+/// The full game decision for one process (blocklist always wins).
+pub fn detect_game(
+    comm: &str,
+    argv: &[String],
+    exe: &str,
+    env_bytes: &[u8],
+    lists: (&[String], &[String]),
+    baseline: &BTreeSet<Vec<u8>>,
+) -> bool {
+    let (allowlist, blocklist) = lists;
+    if match_list_entry(comm, argv, exe, blocklist) {
+        return false;
+    }
+    comm == "cs2"
+        || match_list_entry(comm, argv, exe, allowlist)
+        || is_game_env_with(env_bytes, baseline)
+        || is_game_exe(comm, argv)
 }
 
 pub fn is_game_helper(comm: &str, argv: &[String]) -> bool {
@@ -669,7 +876,7 @@ fn match_list_entry(comm: &str, argv: &[String], exe: &str, list: &[String]) -> 
     false
 }
 
-fn settings_game_lists() -> (Vec<String>, Vec<String>) {
+pub fn settings_game_lists() -> (Vec<String>, Vec<String>) {
     let s = read_settings();
     let get_vec = |k: &str| -> Vec<String> {
         s.get(k)
@@ -730,6 +937,7 @@ pub fn processes(cached: bool) -> BTreeMap<u32, Proc> {
     let mut out = BTreeMap::new();
     let mut live = BTreeSet::new();
     let (allowlist, blocklist) = settings_game_lists();
+    let baseline = own_env_baseline();
 
     let young_ticks: f64 = if cached {
         let up = read_text("/proc/uptime")
@@ -829,9 +1037,14 @@ pub fn processes(cached: bool) -> BTreeMap<u32, Proc> {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         let env_raw = read_bytes(&format!("/proc/{pid}/environ")).unwrap_or_default();
-        let blocked = match_list_entry(&comm, &argv, &exe, &blocklist);
-        let allowed = match_list_entry(&comm, &argv, &exe, &allowlist);
-        let game = !blocked && (comm == "cs2" || allowed || is_game_env(&env_raw));
+        let game = detect_game(
+            &comm,
+            &argv,
+            &exe,
+            &env_raw,
+            (&allowlist, &blocklist),
+            &baseline,
+        );
 
         let proc_info = Proc {
             pid,
@@ -1109,6 +1322,38 @@ pub fn never_pinned(p: &Proc) -> bool {
     protected::classify_by_names(p.pid, &p.comm, &p.argv) == protected::Protection::Critical
 }
 
+fn matches_voice_audio_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    AUDIO_EXEMPT.iter().any(|&a| l == a)
+        || VOICE_AUDIO_NICE_EXEMPT.iter().any(|&a| l == a)
+        || VOICE_AUDIO_NICE_EXEMPT_PREFIX
+            .iter()
+            .any(|&pre| l.starts_with(pre))
+}
+
+/// True for audio/voice/streaming apps that must never be reniced to `BG_NICE` (nice 10).
+pub fn nice_exempt_audio_voice(p: &Proc) -> bool {
+    if matches_voice_audio_name(&p.comm) {
+        return true;
+    }
+    if let Some(base) = Path::new(&p.exe).file_name().and_then(|s| s.to_str()) {
+        if matches_voice_audio_name(base) {
+            return true;
+        }
+    }
+    if let Some(a0) = p.argv.first() {
+        if let Some(base) = Path::new(a0).file_name().and_then(|s| s.to_str()) {
+            if matches_voice_audio_name(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn shell_program(p: &Proc) -> bool {
     if p.comm.starts_with("nfua-") {
         return true;
@@ -1155,8 +1400,8 @@ pub fn kept(p: &Proc) -> bool {
 pub fn sound_pids() -> BTreeMap<u32, String> {
     let mut out = BTreeMap::new();
     for (kind, why) in [
-        ("sink-inputs", "playing sound"),
-        ("source-outputs", "using the microphone"),
+        ("sink-inputs", i18n::tr("playing sound")),
+        ("source-outputs", i18n::tr("using the microphone")),
     ] {
         let Ok(r) = Command::new("pactl")
             .args(["-f", "json", "list", kind])
@@ -1196,7 +1441,7 @@ pub fn sound_pids() -> BTreeMap<u32, String> {
 pub fn clipboard_pids() -> BTreeMap<u32, String> {
     x11_probe::clipboard_owner_pids()
         .into_keys()
-        .map(|pid| (pid, "holds the clipboard".to_string()))
+        .map(|pid| (pid, i18n::tr("holds the clipboard").to_string()))
         .collect()
 }
 
@@ -1348,18 +1593,32 @@ fn busy_reason(pids: &BTreeSet<u32>, busy: &BTreeMap<u32, String>) -> String {
     String::new()
 }
 
-fn build_app_entry(
-    idx: &tiers::DesktopIndex,
+struct AppEntrySpec<'a> {
+    idx: &'a tiers::DesktopIndex,
     key: String,
-    cls: &str,
+    cls: &'a str,
     pids: BTreeSet<u32>,
     windows: usize,
-    busy: &BTreeMap<u32, String>,
-    procs: &BTreeMap<u32, Proc>,
+    busy: &'a BTreeMap<u32, String>,
+    procs: &'a BTreeMap<u32, Proc>,
     title: String,
-    names: &[String],
+    names: &'a [String],
     background: bool,
-) -> Value {
+}
+
+fn build_app_entry(spec: AppEntrySpec<'_>) -> Value {
+    let AppEntrySpec {
+        idx,
+        key,
+        cls,
+        pids,
+        windows,
+        busy,
+        procs,
+        title,
+        names,
+        background,
+    } = spec;
     let others: Vec<u32> = procs
         .keys()
         .copied()
@@ -1503,18 +1762,18 @@ pub fn apps(
             .find(|(_, t)| !t.is_empty())
             .map(|(_, t)| t.clone())
             .unwrap_or_default();
-        let entry = build_app_entry(
-            &idx,
-            key.clone(),
+        let entry = build_app_entry(AppEntrySpec {
+            idx: &idx,
+            key: key.clone(),
             cls,
             pids,
-            a.windows.len(),
-            &busy,
+            windows: a.windows.len(),
+            busy: &busy,
             procs,
             title,
-            &[cls.to_string(), key.clone()],
-            false,
-        );
+            names: &[cls.to_string(), key.clone()],
+            background: false,
+        });
         let i = out.len();
         if let Some(u) = entry.get("unit").and_then(Value::as_str) {
             if !u.is_empty() {
@@ -1577,7 +1836,7 @@ pub fn apps(
         .collect();
     for (scope, mut pids) in bg {
         let sc_l = scope.to_ascii_lowercase();
-        let meta = idx.app_meta(&[scope.clone()]);
+        let meta = idx.app_meta(std::slice::from_ref(&scope));
         let disp = friendly_name(&meta, &scope, &scope);
         let mut match_idx = name_to_idx.get(&sc_l).copied();
         if match_idx.is_none() && !disp.is_empty() {
@@ -1625,18 +1884,18 @@ pub fn apps(
             format!("{scope} (background)")
         };
         have.insert(bg_key.clone());
-        let entry = build_app_entry(
-            &idx,
-            bg_key,
-            &scope,
+        let entry = build_app_entry(AppEntrySpec {
+            idx: &idx,
+            key: bg_key,
+            cls: &scope,
             pids,
-            0,
-            &busy,
+            windows: 0,
+            busy: &busy,
             procs,
-            "running without a window".into(),
-            &[scope.clone()],
-            true,
-        );
+            title: i18n::tr("running without a window").into(),
+            names: std::slice::from_ref(&scope),
+            background: true,
+        });
         let i = out.len();
         name_to_idx.entry(sc_l).or_insert(i);
         if let Some(n) = entry.get("name").and_then(Value::as_str) {
@@ -1769,24 +2028,72 @@ fn json_u32_vec(v: Option<&Value>) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, only_new: bool) -> usize {
+/// What one enforcement pass found and did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SplitStats {
+    /// Threads whose CPU mask was changed in this pass.
+    pub moved: usize,
+    /// Of `moved`: threads already pinned earlier that had drifted off their CPUs.
+    pub re_enforced: usize,
+    /// Game threads now sitting exactly on the game CPUs.
+    pub pinned_game_threads: usize,
+    /// Background threads now kept off the game CPUs (rest / low CPUs).
+    pub pinned_bg_threads: usize,
+}
+
+/// Where a process belongs while Game Mode is on (`None` = left alone).
+fn wanted_cpus<'a>(
+    pid: u32,
+    games: &BTreeSet<u32>,
+    low: &BTreeSet<u32>,
+    split: bool,
+    sets: (&'a BTreeSet<usize>, &'a BTreeSet<usize>, &'a BTreeSet<usize>),
+) -> Option<(&'a BTreeSet<usize>, bool)> {
+    let (game_cpus, rest_cpus, low_cpus) = sets;
+    if games.contains(&pid) {
+        split.then_some((game_cpus, true))
+    } else if low.contains(&pid) {
+        Some((low_cpus, false))
+    } else if split {
+        Some((rest_cpus, false))
+    } else {
+        None
+    }
+}
+
+fn pid_tree_set(state: &Value, key: &str, procs: &BTreeMap<u32, Proc>, kids: &HashMap<u32, Vec<u32>>) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for r in json_u32_vec(state.get(key)) {
+        if procs.contains_key(&r) {
+            out.extend(tree(r, kids));
+        }
+    }
+    out
+}
+
+/// Pin every thread to where it belongs: game threads onto the game CPUs,
+/// lowered apps onto the low CPUs, everything else off the game CPUs.
+///
+/// Every pass re-reads each thread's mask (`sched_getaffinity`, read-only) and
+/// calls `sched_setaffinity` only when it differs, so a game engine or a
+/// background app that resets its own mask, or a thread born on the wrong CPUs,
+/// is put back on the next tick. `track` remembers seen threads so drift of an
+/// already-pinned thread is counted as `re_enforced`.
+pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, track: bool) -> SplitStats {
+    if state
+        .get("sched_ext_delegated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return SplitStats::default();
+    }
     let default_topo = topo::choose(&json!({}), Some(sys::num_cpus()), None);
     let all_cpus = &default_topo.cpus;
     let games = game_pids(Some(procs));
     let kids = children_map(procs);
 
-    let mut leave = BTreeSet::new();
-    for r in json_u32_vec(state.get("leave_pids")) {
-        if procs.contains_key(&r) {
-            leave.extend(tree(r, &kids));
-        }
-    }
-    let mut low = BTreeSet::new();
-    for r in json_u32_vec(state.get("low_pids")) {
-        if procs.contains_key(&r) {
-            low.extend(tree(r, &kids));
-        }
-    }
+    let leave = pid_tree_set(state, "leave_pids", procs, &kids);
+    let mut low = pid_tree_set(state, "low_pids", procs, &kids);
     for x in &leave {
         low.remove(x);
     }
@@ -1805,36 +2112,32 @@ pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, only_new: bool)
         state["masks"] = json!({});
     }
     let saved = state["masks"].as_object_mut().unwrap();
-    let mut moved = 0usize;
+    let mut out = SplitStats::default();
 
     for (&pid, proc_info) in procs {
-        let want: Option<&BTreeSet<usize>> = if games.contains(&pid) {
-            if split { Some(&game_cpus) } else { None }
-        } else if low.contains(&pid) {
-            Some(&low_cpus)
-        } else if split {
-            Some(&rest_cpus)
-        } else {
-            None
+        let Some((want, is_game)) =
+            wanted_cpus(pid, &games, &low, split, (&game_cpus, &rest_cpus, &low_cpus))
+        else {
+            continue;
         };
-        let Some(want) = want else { continue };
         if never_pinned(proc_info) {
             continue;
         }
+        let counts_bg = !is_game && want != all_cpus;
         for tid in tids(pid) {
-            if only_new {
-                let already = with_pcache(|c| !c.tids.entry(pid).or_default().insert(tid));
-                if already {
-                    continue;
-                }
-            }
+            let seen_before = track && with_pcache(|c| !c.tids.entry(pid).or_default().insert(tid));
             let Some(cur) = get_aff(tid) else { continue };
             if &cur == want {
+                if is_game {
+                    out.pinned_game_threads += 1;
+                } else if counts_bg {
+                    out.pinned_bg_threads += 1;
+                }
                 continue;
             }
             let key = tid.to_string();
             if !saved.contains_key(&key) {
-                let record = if own_sets.iter().any(|s| *s == &cur) && started_after(pid, tid, since)
+                let record = if own_sets.contains(&&cur) && started_after(pid, tid, since)
                 {
                     all_cpus.iter().copied().collect::<Vec<_>>()
                 } else {
@@ -1843,11 +2146,239 @@ pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, only_new: bool)
                 saved.insert(key, json!(record));
             }
             if sys::set_affinity(tid, want) {
-                moved += 1;
+                out.moved += 1;
+                if seen_before {
+                    out.re_enforced += 1;
+                }
+                if is_game {
+                    out.pinned_game_threads += 1;
+                } else if counts_bg {
+                    out.pinned_bg_threads += 1;
+                }
             }
         }
     }
-    moved
+    out
+}
+
+// ------------------------------------------------------------------ priorities (nice)
+
+/// Nice value given to lowered and heavy background threads while Game Mode is on.
+pub const BG_NICE: i32 = 10;
+/// CPU use (share of one CPU between two ticks) that makes a background daemon "heavy".
+pub const HEAVY_CPU_SHARE: f64 = 0.20;
+
+/// The nice a game thread aims for: the `process_nice` setting (0 to -20),
+/// limited to what this process may set (`floor`).
+pub fn game_nice_target(settings: &Value, floor: i32) -> i32 {
+    let want = settings
+        .get("process_nice")
+        .and_then(Value::as_i64)
+        .unwrap_or(-10)
+        .clamp(-20, 0) as i32;
+    want.max(floor)
+}
+
+/// Whether a thread at `cur` may be moved to `target` now AND moved back to
+/// `cur` later by this unprivileged process. A nice change that could not be
+/// undone at Game Mode off is never made.
+pub fn nice_change_ok(cur: i32, target: i32, floor: i32) -> bool {
+    cur != target && cur.min(target) >= floor
+}
+
+struct HeavyState {
+    last: HashMap<u32, (String, u64)>,
+    at: Option<Instant>,
+}
+
+static HEAVY: Mutex<Option<HeavyState>> = Mutex::new(None);
+
+/// Background processes (not games, not kept, not left alone by the user) that
+/// used at least [`HEAVY_CPU_SHARE`] of one CPU since the previous call.
+pub fn heavy_pids(procs: &BTreeMap<u32, Proc>, skip: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut g = HEAVY.lock().unwrap();
+    let hs = g.get_or_insert_with(|| HeavyState {
+        last: HashMap::new(),
+        at: None,
+    });
+    let elapsed = hs.at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let budget = elapsed * sys::clk_tck() * HEAVY_CPU_SHARE;
+    let mut out = BTreeSet::new();
+    let mut next = HashMap::with_capacity(procs.len());
+    for (&pid, p) in procs {
+        if let Some((start, j)) = hs.last.get(&pid) {
+            if *start == p.start_ticks
+                && elapsed > 0.5
+                && p.jiffies.saturating_sub(*j) as f64 >= budget
+                && !skip.contains(&pid)
+                && !kept(p)
+                && !never_pinned(p)
+                && !nice_exempt_audio_voice(p)
+            {
+                out.insert(pid);
+            }
+        }
+        next.insert(pid, (p.start_ticks.clone(), p.jiffies));
+    }
+    hs.last = next;
+    hs.at = Some(Instant::now());
+    out
+}
+
+/// Forget the CPU-use history (Game Mode turned off).
+pub fn clear_heavy() {
+    *HEAVY.lock().unwrap() = None;
+}
+
+/// Set nices for one pass: game threads to [`game_nice_target`], lowered and
+/// heavy background threads to [`BG_NICE`]. Each first change saves the
+/// thread's original nice in `state["nices"]` for [`restore_nices`]. Returns
+/// the number of background threads now held at the lowered nice.
+pub fn renice_now(
+    state: &mut Value,
+    procs: &BTreeMap<u32, Proc>,
+    heavy: &BTreeSet<u32>,
+    settings: &Value,
+    floor: i32,
+) -> usize {
+    let games = game_pids(Some(procs));
+    let kids = children_map(procs);
+    let leave = pid_tree_set(state, "leave_pids", procs, &kids);
+    let mut bg = pid_tree_set(state, "low_pids", procs, &kids);
+    bg.extend(heavy.iter().copied());
+    for x in leave.iter().chain(games.iter()) {
+        bg.remove(x);
+    }
+    let game_target = game_nice_target(settings, floor);
+
+    if !state.get("nices").map(Value::is_object).unwrap_or(false) {
+        state["nices"] = json!({});
+    }
+    let saved = state["nices"].as_object_mut().unwrap();
+    let mut held = 0usize;
+    for (&pid, p) in procs {
+        let (target, kind) = if games.contains(&pid) {
+            if is_game_helper(&p.comm, &p.argv) {
+                continue;
+            }
+            (game_target, "game")
+        } else if bg.contains(&pid) {
+            if never_pinned(p) || shell_program(p) || nice_exempt_audio_voice(p) {
+                continue;
+            }
+            (BG_NICE, "bg")
+        } else {
+            continue;
+        };
+        for tid in tids(pid) {
+            let key = tid.to_string();
+            let Some(cur) = sys::get_nice(tid) else { continue };
+            if let Some(rec) = saved.get(&key) {
+                // Already handled: put back a drifted value, count it.
+                let set = rec.get("set").and_then(Value::as_i64).map(|v| v as i32);
+                if set == Some(target) && cur != target {
+                    let _ = sys::set_nice(tid, target);
+                }
+                if kind == "bg" {
+                    held += 1;
+                }
+                continue;
+            }
+            // Games only ever go up in priority, background only down.
+            let better = if kind == "game" { cur > target } else { cur < target };
+            if !better || !nice_change_ok(cur, target, floor) {
+                continue;
+            }
+            if sys::set_nice(tid, target).is_ok() {
+                saved.insert(
+                    key,
+                    json!({"pid": pid, "orig": cur, "set": target, "kind": kind}),
+                );
+                if kind == "bg" {
+                    held += 1;
+                }
+            }
+        }
+    }
+    held
+}
+
+/// Put every saved nice back. A thread is touched only while it still belongs to
+/// the recorded process and still has the value Game Mode gave it (a recycled
+/// TID or a value the user changed meanwhile is left alone).
+pub fn restore_nices(state: &mut Value) -> usize {
+    let saved = state
+        .get("nices")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut n = 0usize;
+    for (key, rec) in &saved {
+        let (Ok(tid), Some(pid), Some(orig), Some(set)) = (
+            key.parse::<u32>(),
+            rec.get("pid").and_then(Value::as_u64),
+            rec.get("orig").and_then(Value::as_i64),
+            rec.get("set").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        if !Path::new(&format!("/proc/{pid}/task/{tid}")).exists() {
+            continue;
+        }
+        if sys::get_nice(tid) == Some(set as i32) && sys::set_nice(tid, orig as i32).is_ok() {
+            n += 1;
+        }
+    }
+    state["nices"] = json!({});
+    n
+}
+
+/// Count of background threads Game Mode holds at a lowered nice.
+pub fn reniced_bg(state: &Value) -> usize {
+    state
+        .get("nices")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.values()
+                .filter(|r| r.get("kind").and_then(Value::as_str) == Some("bg"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ enforcement telemetry
+
+pub fn enforce_path() -> PathBuf {
+    runtime_dir().join("enforce.json")
+}
+
+pub fn read_enforce() -> Value {
+    fs::read_to_string(enforce_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Record one enforcement pass (runtime folder, no fsync: it is only telemetry).
+/// Written only when a number changed, so a steady tick costs no disk write.
+pub fn note_enforce(stats: &SplitStats, reniced: usize, reset: bool) {
+    let old = if reset { json!({}) } else { read_enforce() };
+    let total = old.get("re_enforced").and_then(Value::as_u64).unwrap_or(0) + stats.re_enforced as u64;
+    let new = json!({
+        "re_enforced": total,
+        "pinned_game_threads": stats.pinned_game_threads,
+        "pinned_bg_threads": stats.pinned_bg_threads,
+        "reniced_bg": reniced,
+    });
+    let same = ["re_enforced", "pinned_game_threads", "pinned_bg_threads", "reniced_bg"]
+        .iter()
+        .all(|k| old.get(*k) == new.get(*k));
+    if !same {
+        let mut v = new;
+        v["at"] = json!(now_epoch());
+        let _ = fs::write(enforce_path(), serde_json::to_string(&v).unwrap_or_default());
+    }
 }
 
 pub fn unsplit(state: &mut Value) -> usize {
@@ -2273,6 +2804,40 @@ pub fn write_state(d: &Value) {
     let _ = sys::write_atomic_fsync(&p, bytes.as_bytes());
 }
 
+/// Filter out helper/crash-reporter processes (`GAME_HELPER_COMM`) before exporting
+/// `game_pids` to `nfua-sched` via `sched.json`.
+pub fn filter_game_pids_for_sched(
+    pids: &BTreeSet<u32>,
+    procs: &BTreeMap<u32, Proc>,
+) -> Vec<u32> {
+    pids.iter()
+        .copied()
+        .filter(|pid| {
+            procs
+                .get(pid)
+                .map(|p| !is_game_helper(&p.comm, &p.argv))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn write_sched_state_to(path: &Path, on: bool, game_pids: &[u32]) {
+    let payload = if on {
+        json!({"on": true, "game_pids": game_pids})
+    } else {
+        json!({"on": false, "game_pids": []})
+    };
+    let bytes = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"on\":false,\"game_pids\":[]}".into());
+    let _ = sys::write_atomic_fsync(path, bytes.as_bytes());
+}
+
+/// Atomically write the tiny `<runtime_dir>/sched.json` consumed by `nfua-sched`
+/// containing ONLY `{"on": <bool>, "game_pids": [...]}`.
+pub fn write_sched_state(on: bool, game_pids: &[u32]) {
+    write_sched_state_to(&sched_path(), on, game_pids);
+}
+
 pub fn journal(on: bool, detail: &Value) {
     let line = format!(
         "{:.3} {} {}\n",
@@ -2385,24 +2950,26 @@ pub fn off_if_token(token: &str, reason: &str) -> Value {
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: nothing changed",
+            "say": i18n::tr("automation session: nothing changed"),
         });
     }
-    let (res, paused) = {
+    let (res, paused, did_off) = {
         let _lk = sys::FileLock::lock_blocking(&lock_file_path());
         let st = read_state();
         if st.get("on").and_then(Value::as_bool).unwrap_or(false)
             && st.get("watch_token").and_then(Value::as_str) == Some(token)
         {
-            off_locked(reason)
+            let (r, p) = off_locked(reason);
+            (r, p, true)
         } else {
             (
                 json!({
                     "ok": true,
                     "on": st.get("on").and_then(Value::as_bool).unwrap_or(false),
-                    "say": "not this watcher's Game Mode",
+                    "say": i18n::tr("not this watcher's Game Mode"),
                 }),
                 None,
+                false,
             )
         }
     };
@@ -2410,6 +2977,9 @@ pub fn off_if_token(token: &str, reason: &str) -> Value {
         if !p.is_empty() {
             jobs::resume_all(&p, &read_settings());
         }
+    }
+    if did_off {
+        let _ = focus::disengage();
     }
     res
 }
@@ -2431,12 +3001,15 @@ pub fn plan(settings_opt: Option<&Value>) -> Value {
     let lower = chosen(&al, settings, tiers::LOWER);
     let games: Vec<u32> = game_pids(Some(&procs)).into_iter().collect();
     let cpu = cpu_choice(Some(settings));
+    let delegated = sched_ext_delegated_for(settings);
+    let effective_split = !delegated && cpu.split;
     json!({
         "apps": al,
         "freeze": keys,
         "lower": lower,
         "tiers": tier_map(&al, settings),
-        "split": cpu.split,
+        "split": effective_split,
+        "sched_ext_delegated": delegated,
         "game_pids": games,
         "game_running": !games.is_empty(),
         "game_cpus": cpu.game.iter().copied().collect::<Vec<_>>(),
@@ -2485,12 +3058,12 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: planned only, nothing changed",
+            "say": i18n::tr("automation session: planned only, nothing changed"),
             "plan": p,
         });
     }
 
-    let (keys, low_keys, split_flag, n_frozen, moved) = {
+    let (keys, low_keys, split_flag, delegated, n_frozen, moved, focus_state) = {
         let _lk = sys::FileLock::lock_blocking(&lock_file_path());
         let mut st = read_state();
         let procs = processes(false);
@@ -2540,6 +3113,8 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
 
         let now = now_epoch();
         let cpu = cpu_choice(Some(settings));
+        let delegated = sched_ext_delegated_for(settings);
+        let effective_split = !delegated && cpu.split;
         let planned_units: Vec<String> = unit_keys
             .iter()
             .filter_map(|k| by.get(k)?.get("unit")?.as_str().map(String::from))
@@ -2566,8 +3141,10 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         } else {
             now
         };
+        let cur_games = game_pids(Some(&procs));
+        let sched_games = filter_game_pids_for_sched(&cur_games, &procs);
         let game_seen = st.get("game_seen").and_then(Value::as_bool).unwrap_or(false)
-            || !game_pids(Some(&procs)).is_empty();
+            || !cur_games.is_empty();
 
         let mut kept_map = Map::new();
         for a in &al {
@@ -2607,7 +3184,8 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         if let Some(obj) = st.as_object_mut() {
             obj.insert("on".into(), json!(true));
             obj.insert("since".into(), json!(since));
-            obj.insert("split".into(), json!(cpu.split));
+            obj.insert("split".into(), json!(effective_split));
+            obj.insert("sched_ext_delegated".into(), json!(delegated));
             obj.insert("cpu_kind".into(), json!(cpu.kind));
             obj.insert(
                 "game_cpus".into(),
@@ -2624,6 +3202,10 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             obj.insert("apps".into(), json!(keys));
             obj.insert("lowered".into(), json!(low_keys));
             obj.insert("game_seen".into(), json!(game_seen));
+            obj.insert(
+                "game_pids".into(),
+                json!(cur_games.iter().copied().collect::<Vec<_>>()),
+            );
             obj.insert("game_last".into(), json!(now));
             obj.insert("reminded".into(), json!(now));
             obj.insert("kept".into(), Value::Object(kept_map));
@@ -2658,8 +3240,19 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             })
             .collect();
         lower_units(&low_unit_list, &mut st);
-        let moved = split_now(&mut st, &procs, false);
-        if moved > 0 || !low_unit_list.is_empty() {
+        let stats = if delegated {
+            SplitStats::default()
+        } else {
+            split_now(&mut st, &procs, false)
+        };
+        let moved = stats.moved;
+        clear_heavy();
+        let _ = heavy_pids(&procs, &BTreeSet::new());
+        let nices_before = st.get("nices").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+        let reniced = renice_now(&mut st, &procs, &BTreeSet::new(), settings, sys::nice_floor());
+        let nices_after = st.get("nices").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+        note_enforce(&stats, reniced, true);
+        if moved > 0 || !low_unit_list.is_empty() || nices_after != nices_before {
             write_state(&st);
         }
 
@@ -2700,8 +3293,18 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
             obj.remove("planned_units");
         }
         write_state(&st);
+        write_sched_state(true, &sched_games);
 
-        (keys, low_keys, cpu.split, n, moved)
+        let win_details = x11_probe::window_details();
+        let focus_target = focus::detect_focus_target(&procs, &win_details, settings, true, now)
+            .unwrap_or(focus::FocusTarget {
+                profile: focus::FocusProfile::Manual,
+                app: "manual".to_string(),
+                pid: None,
+            });
+        let focus_state = focus::engage(&focus_target, settings);
+
+        (keys, low_keys, effective_split, delegated, n, moved, focus_state)
     };
 
     let paused = jobs::pause_all(settings);
@@ -2731,7 +3334,9 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         parts.push(format!("{} lowered", low_keys.len()));
     }
     if split_flag {
-        parts.push("game on its own CPUs".to_string());
+        parts.push(i18n::tr("game on its own CPUs").to_string());
+    } else if delegated {
+        parts.push(i18n::tr("Auto (NFUA Scheduler)").to_string());
     }
     let mut out = json!({
         "ok": true,
@@ -2740,7 +3345,10 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         "apps": keys,
         "lowered": low_keys,
         "moved_threads": moved,
-        "say": format!("Game Mode on: {}", parts.join(", ")),
+        "sched_ext_delegated": delegated,
+        "focus_profile": focus_state.profile.map(focus::FocusProfile::as_str),
+        "auto_focus_active": focus_state.active,
+        "say": format!("{}: {}", i18n::tr("Game Mode on"), parts.join(", ")),
     });
     if let Some(pf) = preflight(Duration::from_millis(220)) {
         out["preflight"] = pf;
@@ -2769,10 +3377,14 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
     let mut n = restore_units(&mut st) + thaw(&mut st);
     n += thaw_stopped_apps(None, None, &tracked, &tracked_units, &extra_keys);
     let back = unsplit(&mut st);
+    let nices_back = restore_nices(&mut st);
+    clear_heavy();
+    let _ = fs::remove_file(enforce_path());
     let was = st.get("on").and_then(Value::as_bool).unwrap_or(false) || n > 0 || back > 0;
     let paused = st.get("paused_jobs").and_then(Value::as_object).cloned();
 
     write_state(&json!({"on": false}));
+    write_sched_state(false, &[]);
     if was {
         journal(
             false,
@@ -2780,22 +3392,25 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
                 "reason": reason,
                 "thawed": n,
                 "restored": back,
+                "nices_restored": nices_back,
                 "resumed": paused.clone().unwrap_or_default(),
             }),
         );
     }
 
+    let display_reason = i18n::tr_dyn(reason).into_owned();
     let say = if reason == "user" {
-        "Game Mode off".to_string()
+        i18n::tr("Game Mode off").to_string()
     } else {
-        format!("Game Mode off ({reason})")
+        format!("{} ({display_reason})", i18n::tr("Game Mode off"))
     };
     let res = json!({
         "ok": true,
         "on": false,
         "thawed": n,
         "restored_threads": back,
-        "reason": if reason == "user" { "" } else { reason },
+        "restored_nices": nices_back,
+        "reason": if reason == "user" { String::new() } else { display_reason },
         "say": say,
     });
     (res, paused)
@@ -2806,7 +3421,7 @@ pub fn off(reason: &str, force_dry: bool) -> Value {
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: nothing changed",
+            "say": i18n::tr("automation session: nothing changed"),
         });
     }
     let (res, paused) = {
@@ -2818,6 +3433,7 @@ pub fn off(reason: &str, force_dry: bool) -> Value {
             jobs::resume_all(&p, &read_settings());
         }
     }
+    let _ = focus::disengage();
     res
 }
 
@@ -2850,21 +3466,29 @@ pub fn tick(full_override: Option<bool>) -> Value {
     let now = now_epoch();
     let (games, has_window, cpu_active) = active_game_pids(&procs, None, now);
 
-    let full = {
+    // Kept for the tick counter / game-set history; enforcement no longer skips
+    // threads between full passes.
+    let _full = {
         let mut ts = TICK_STATE.lock().unwrap();
         ts.n += 1;
         let f = full_override
-            .unwrap_or_else(|| ts.n % FULL_EVERY == 0 || ts.games.as_ref() != Some(&games));
+            .unwrap_or_else(|| ts.n.is_multiple_of(FULL_EVERY) || ts.games.as_ref() != Some(&games));
         ts.games = Some(games.clone());
         f
     };
 
     let settings = read_settings();
+    let win_details = x11_probe::window_details();
+    let _ = focus::sync(&procs, &win_details, &settings, true, &[], now);
     if !games.is_empty() {
         let game_seen = st.get("game_seen").and_then(Value::as_bool).unwrap_or(false);
+        let prev_gpids: BTreeSet<u32> = json_u32_vec(st.get("game_pids")).into_iter().collect();
         let gwl = st.get("game_window_last").and_then(Value::as_f64).unwrap_or(0.0);
         let gl = st.get("game_last").and_then(Value::as_f64).unwrap_or(0.0);
-        if !game_seen || (has_window && now - gwl > 60.0) || ((has_window || cpu_active) && now - gl > 60.0)
+        if !game_seen
+            || prev_gpids != games
+            || (has_window && now - gwl > 60.0)
+            || ((has_window || cpu_active) && now - gl > 60.0)
         {
             let _lk = sys::FileLock::lock_blocking(&lock_file_path());
             let mut st2 = read_state();
@@ -2872,6 +3496,7 @@ pub fn tick(full_override: Option<bool>) -> Value {
                 return st2;
             }
             st2["game_seen"] = json!(true);
+            st2["game_pids"] = json!(games.iter().copied().collect::<Vec<_>>());
             if has_window {
                 st2["game_window_last"] = json!(now);
             }
@@ -2879,6 +3504,8 @@ pub fn tick(full_override: Option<bool>) -> Value {
                 st2["game_last"] = json!(now);
             }
             write_state(&st2);
+            let sched_games = filter_game_pids_for_sched(&games, &procs);
+            write_sched_state(true, &sched_games);
         }
         if !has_window {
             let cur = read_state();
@@ -2894,37 +3521,50 @@ pub fn tick(full_override: Option<bool>) -> Value {
         feedback::show(&r, Some(&settings));
         return read_state();
     } else {
+        if !json_u32_vec(st.get("game_pids")).is_empty() {
+            write_sched_state(true, &[]);
+        }
         remind(&st, &settings, Some(now), false);
     }
 
+    // Strict enforcement on every tick: masks and nices are re-checked for every
+    // thread (read-only first), and only drifted ones are written back.
+    // When delegated to `nfua-sched` (`auto` mode), skip hard `sched_setaffinity` pinning
+    // while keeping nice tuning, Focus Assist, and `sched.json` export active.
     let st_now = read_state();
     let has_split = st_now.get("split").and_then(Value::as_bool).unwrap_or(false);
     let has_low = !json_u32_vec(st_now.get("low_pids")).is_empty();
-    if has_split || has_low {
-        let _lk = sys::FileLock::lock_blocking(&lock_file_path());
-        let mut st2 = read_state();
-        if st2.get("on").and_then(Value::as_bool).unwrap_or(false) {
-            if full {
-                with_pcache(|c| c.tids.clear());
-            }
-            let before_n = st2
-                .get("masks")
-                .and_then(Value::as_object)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            split_now(&mut st2, &procs, true);
-            let after_n = st2
-                .get("masks")
-                .and_then(Value::as_object)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if after_n != before_n {
-                write_state(&st2);
-            }
-        }
+    let delegated = st_now
+        .get("sched_ext_delegated")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| sched_ext_delegated_for(&settings));
+    let _lk = sys::FileLock::lock_blocking(&lock_file_path());
+    let mut st2 = read_state();
+    if !st2.get("on").and_then(Value::as_bool).unwrap_or(false) {
         return st2;
     }
-    st_now
+    let stats = if !delegated && (has_split || has_low) {
+        split_now(&mut st2, &procs, true)
+    } else {
+        SplitStats::default()
+    };
+    let skip: BTreeSet<u32> = {
+        let kids = children_map(&procs);
+        let mut s = pid_tree_set(&st2, "leave_pids", &procs, &kids);
+        s.extend(games.iter().copied());
+        s
+    };
+    let heavy = heavy_pids(&procs, &skip);
+    let nices_before = st2.get("nices").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+    let masks_before = st_now.get("masks").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+    let reniced = renice_now(&mut st2, &procs, &heavy, &settings, sys::nice_floor());
+    let nices_after = st2.get("nices").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+    let masks_after = st2.get("masks").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
+    if masks_after != masks_before || nices_after != nices_before {
+        write_state(&st2);
+    }
+    note_enforce(&stats, reniced, false);
+    st2
 }
 
 // ------------------------------------------------------------------ --run helpers
@@ -3043,7 +3683,7 @@ pub fn remind(st: &Value, settings: &Value, now_opt: Option<f64>, window_only: b
     let body = format!(
         "No game has run for {mins} minutes, and {n} process(es) are still frozen. Win+G or `{APP} --off` turns Game Mode off."
     );
-    notify("Game Mode is still on", &body);
+    notify(i18n::tr("Game Mode is still on"), &body);
     let _lk = sys::FileLock::lock_blocking(&lock_file_path());
     let mut st2 = read_state();
     if st2.get("on").and_then(Value::as_bool).unwrap_or(false) {
@@ -3054,9 +3694,10 @@ pub fn remind(st: &Value, settings: &Value, now_opt: Option<f64>, window_only: b
 }
 
 pub fn notify(title: &str, body: &str) {
+    let app_flag = format!("--app-name={}", i18n::tr("Game Mode"));
     let _ = Command::new("notify-send")
         .args([
-            "--app-name=Game Mode",
+            &app_flag,
             &format!("--icon={APP}"),
             title,
             body,
@@ -3069,11 +3710,14 @@ pub fn notify(title: &str, body: &str) {
 
 pub fn status() -> Value {
     let st = read_state();
-    let cpu_mode = read_settings()
+    let settings = read_settings();
+    let cpu_mode = settings
         .get("cpu_mode")
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_string();
+    let policy = focus::FocusPolicy::from_settings(&settings);
+    let fstate = focus::read_focus_state();
     let frozen_n = st
         .get("frozen")
         .and_then(Value::as_array)
@@ -3084,23 +3728,122 @@ pub fn status() -> Value {
         .and_then(Value::as_object)
         .map(|m| m.len())
         .unwrap_or(0);
+    let on = st.get("on").and_then(Value::as_bool).unwrap_or(false);
+    let procs = processes(false);
+    let games = game_pids(Some(&procs));
+    let split = st.get("split").and_then(Value::as_bool).unwrap_or(false);
+    let sched_ext_delegated = if on {
+        st.get("sched_ext_delegated")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| sched_ext_delegated_for(&settings))
+    } else {
+        sched_ext_delegated_for(&settings)
+    };
+    let default_topo = topo::choose(&json!({}), Some(sys::num_cpus()), None);
+    let game_cpus = json_cpu_set(st.get("game_cpus"), &default_topo.game);
+    let rest_cpus = json_cpu_set(st.get("rest_cpus"), &default_topo.rest);
+    let live = live_enforcement(&procs, &games, on && split, &game_cpus);
+    let enf = read_enforce();
+    let cpu_list = |s: &BTreeSet<usize>| -> Value {
+        if on && split {
+            json!(s.iter().copied().collect::<Vec<_>>())
+        } else {
+            json!([])
+        }
+    };
+    let floor = sys::nice_floor();
     json!({
-        "on": st.get("on").and_then(Value::as_bool).unwrap_or(false),
+        "on": on,
+        "detected_games": live.games,
+        "game_cpus": cpu_list(&game_cpus),
+        "rest_cpus": cpu_list(&rest_cpus),
+        "pinned_game_threads": live.pinned_game_threads,
+        "pinned_bg_threads": if on { enf.get("pinned_bg_threads").cloned().unwrap_or(json!(0)) } else { json!(0) },
+        "reniced_bg": reniced_bg(&st),
+        "re_enforced": if on { enf.get("re_enforced").cloned().unwrap_or(json!(0)) } else { json!(0) },
+        "enforced_at": enf.get("at").cloned().unwrap_or(Value::Null),
+        "nice_floor": floor,
+        "nice_note": if floor > 0 {
+            i18n::tr("background apps keep their priority: this account may not undo a lowered priority (raise the nice limit to allow it)")
+        } else {
+            ""
+        },
         "since": st.get("since").cloned().unwrap_or(Value::Null),
         "apps": st.get("apps").cloned().unwrap_or_else(|| json!([])),
         "frozen": frozen_n,
         "split": st.get("split").and_then(Value::as_bool).unwrap_or(false),
+        "sched_ext_delegated": sched_ext_delegated,
         "cpu_mode": cpu_mode,
-        "settings": {"cpu_mode": cpu_mode},
+        "focus_profile": fstate.profile.map(focus::FocusProfile::as_str),
+        "focus_profile_label": fstate.profile.map(focus::FocusProfile::label),
+        "auto_focus_active": fstate.active,
+        "auto_focus_app": if fstate.active && !fstate.app.is_empty() { Value::String(fstate.app) } else { Value::Null },
+        "auto_focus_dnd": policy.auto_focus_dnd,
+        "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+        "settings": {
+            "cpu_mode": cpu_mode,
+            "auto_focus_dnd": policy.auto_focus_dnd,
+            "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+        },
         "saved_masks": saved_masks,
         "may_act": may_act(),
         "kept": st.get("kept").cloned().unwrap_or_else(|| json!({})),
         "watcher": watcher_alive(Some(&st)),
         "lowered": st.get("lowered").cloned().unwrap_or_else(|| json!([])),
         "frozen_units": st.get("frozen_units").cloned().unwrap_or_else(|| json!([])),
-        "game_running": !game_pids(None).is_empty(),
+        "game_running": !games.is_empty(),
         "logs": logs_dir().to_string_lossy().to_string(),
     })
+}
+
+struct LiveEnforcement {
+    games: Vec<Value>,
+    pinned_game_threads: usize,
+}
+
+/// Read-only look at the detected game processes: thread count and how many
+/// threads sit exactly on the game CPUs right now.
+fn live_enforcement(
+    procs: &BTreeMap<u32, Proc>,
+    games: &BTreeSet<u32>,
+    check_pins: bool,
+    game_cpus: &BTreeSet<usize>,
+) -> LiveEnforcement {
+    let mut out = LiveEnforcement {
+        games: Vec::new(),
+        pinned_game_threads: 0,
+    };
+    for &pid in games {
+        let Some(p) = procs.get(&pid) else { continue };
+        if is_game_helper(&p.comm, &p.argv) {
+            continue;
+        }
+        let t = tids(pid);
+        let pinned = if check_pins {
+            t.iter()
+                .filter(|&&tid| sys::get_affinity(tid).as_ref() == Some(game_cpus))
+                .count()
+        } else {
+            0
+        };
+        out.pinned_game_threads += pinned;
+        let name = p
+            .argv
+            .first()
+            .and_then(|a| {
+                let norm = a.replace('\\', "/");
+                Path::new(&norm).file_name()?.to_str().map(String::from)
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| p.comm.clone());
+        out.games.push(json!({
+            "pid": pid,
+            "name": name,
+            "threads": t.len(),
+            "pinned_threads": pinned,
+        }));
+    }
+    out
 }
 
 pub fn results() -> Value {
@@ -3112,4 +3855,109 @@ pub fn results() -> Value {
         "runs": rs,
         "compare": cmp,
     })
+}
+
+#[cfg(test)]
+mod p3_synergy_tests {
+    use super::*;
+
+    fn mk_proc(pid: u32, comm: &str, argv: &[&str], exe: &str, game: bool) -> Proc {
+        Proc {
+            pid,
+            ppid: 1,
+            comm: comm.into(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            exe: exe.into(),
+            state: 'S',
+            game,
+            jiffies: 100,
+            start_ticks: "100".into(),
+        }
+    }
+
+    #[test]
+    fn sched_ext_delegation_respects_cpu_mode() {
+        assert!(sched_ext_delegated_with(&json!({"cpu_mode": "auto"}), true));
+        assert!(sched_ext_delegated_with(&json!({}), true));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "auto"}), false));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "manual"}), true));
+        assert!(!sched_ext_delegated_with(&json!({"cpu_mode": "off"}), true));
+
+        // split_now short-circuits cleanly when state carries sched_ext_delegated: true
+        let mut st = json!({"on": true, "split": true, "sched_ext_delegated": true});
+        let procs = BTreeMap::new();
+        assert_eq!(split_now(&mut st, &procs, true), SplitStats::default());
+    }
+
+    #[test]
+    fn sched_json_filters_game_helpers_and_writes_tiny_payload() {
+        let mut procs = BTreeMap::new();
+        procs.insert(100, mk_proc(100, "dota2", &["/games/dota2"], "/games/dota2", true));
+        procs.insert(101, mk_proc(101, "wineserver", &["wineserver"], "/usr/bin/wineserver", true));
+        procs.insert(
+            102,
+            mk_proc(102, "explorer.exe", &[r"C:\sys32\explorer.exe"], "/usr/bin/wine", true),
+        );
+        procs.insert(
+            103,
+            mk_proc(
+                103,
+                "crashpad_handle",
+                &["/games/crashpad_handler"],
+                "/games/crashpad_handler",
+                true,
+            ),
+        );
+        procs.insert(104, mk_proc(104, "Overwatch.exe", &[r"C:\Overwatch.exe"], "/usr/bin/wine", true));
+
+        let raw: BTreeSet<u32> = [100, 101, 102, 103, 104].into();
+        let filtered = filter_game_pids_for_sched(&raw, &procs);
+        assert_eq!(filtered, vec![100, 104]);
+
+        let tmp = env::temp_dir().join(format!("nfua-gm-sched-json-{}.json", std::process::id()));
+        write_sched_state_to(&tmp, true, &filtered);
+        let txt = fs::read_to_string(&tmp).unwrap();
+        assert!(txt.len() < 256, "sched.json must stay tiny: {txt}");
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(v, json!({"on": true, "game_pids": [100, 104]}));
+
+        write_sched_state_to(&tmp, false, &filtered);
+        let v_off: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
+        assert_eq!(v_off, json!({"on": false, "game_pids": []}));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn voice_and_audio_apps_exempt_from_bg_nice() {
+        for (comm, exe) in [
+            ("Discord", "/opt/discord/Discord"),
+            ("discord", "/usr/bin/discord"),
+            ("vesktop", "/usr/bin/vesktop"),
+            ("teamspeak3", "/opt/ts3/teamspeak3"),
+            ("TeamSpeak", "/opt/ts/teamspeak5"),
+            ("mumble", "/usr/bin/mumble"),
+            ("obs", "/usr/bin/obs"),
+            ("easyeffects", "/usr/bin/easyeffects"),
+            ("pipewire", "/usr/bin/pipewire"),
+        ] {
+            let p = mk_proc(500, comm, &[exe], exe, false);
+            assert!(nice_exempt_audio_voice(&p), "{comm} must be exempt from BG_NICE");
+        }
+        let bg = mk_proc(501, "indexer", &["/usr/bin/indexer"], "/usr/bin/indexer", false);
+        assert!(!nice_exempt_audio_voice(&bg));
+    }
+
+    #[test]
+    fn topo_layout_cache_avoids_reparsing_sysfs() {
+        let _ = topo::Layout::read(None);
+        let misses_before = topo::layout_cache_misses();
+        let _ = topo::Layout::read(None);
+        let _ = topo::choose(&json!({}), Some(sys::num_cpus()), None);
+        let _ = topo::choose(&json!({}), Some(sys::num_cpus()), None);
+        assert_eq!(
+            topo::layout_cache_misses(),
+            misses_before,
+            "repeated topo reads must hit cache without re-parsing /sys"
+        );
+    }
 }

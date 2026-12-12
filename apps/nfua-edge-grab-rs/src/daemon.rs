@@ -41,6 +41,19 @@ fn clamp_card(v: u32) -> i32 {
     v.min(0xFFFF) as i32
 }
 
+/// True when `_NET_WM_NAME` identifies `nfua-wm` (which handles resize grips and snapping natively).
+fn is_nfua_wm_name(raw: &[u8]) -> bool {
+    let name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+    name == b"nfua-wm"
+}
+
+/// True when edge-grab should gate (`XI_RawMotion` off, strip hidden):
+/// either `nfua-wm` is the active WM, root `_NFUA_FULLSCREEN_ACTIVE == 1`, or the EWMH active window
+/// covers a monitor / has `_NET_WM_STATE_FULLSCREEN`.
+fn should_gate_active(nfua_wm_active: bool, fs_prop_active: bool, ewmh_fullscreen: bool) -> bool {
+    nfua_wm_active || fs_prop_active || ewmh_fullscreen
+}
+
 struct Atoms {
     client_list: Atom,
     allowed: Atom,
@@ -68,12 +81,16 @@ struct Atoms {
     net_fe: Atom,
     supported: Atom,
     cm: Atom,
+    fullscreen_active: Atom,
+    supporting_wm_check: Atom,
+    wm_name: Atom,
+    utf8_string: Atom,
 }
 
 impl Atoms {
     fn intern(conn: &RustConnection, screen_num: usize) -> Result<Self, String> {
         let cm_name = format!("_NET_WM_CM_S{screen_num}");
-        let names: [&[u8]; 26] = [
+        let names: [&[u8]; 30] = [
             b"_NET_CLIENT_LIST",
             b"_NET_WM_ALLOWED_ACTIONS",
             b"_NET_WM_ACTION_RESIZE",
@@ -100,6 +117,10 @@ impl Atoms {
             b"_NET_FRAME_EXTENTS",
             b"_NET_SUPPORTED",
             cm_name.as_bytes(),
+            b"_NFUA_FULLSCREEN_ACTIVE",
+            b"_NET_SUPPORTING_WM_CHECK",
+            b"_NET_WM_NAME",
+            b"UTF8_STRING",
         ];
         let mut cookies = Vec::with_capacity(names.len());
         for &n in &names {
@@ -136,6 +157,10 @@ impl Atoms {
             net_fe: a[23],
             supported: a[24],
             cm: a[25],
+            fullscreen_active: a[26],
+            supporting_wm_check: a[27],
+            wm_name: a[28],
+            utf8_string: a[29],
         })
     }
 }
@@ -319,11 +344,13 @@ struct Daemon {
     mons: Vec<Rect>,
     mon_wa: Vec<Rect>,
 
-    // Fullscreen / monitor-covering gate (Perf P0-2)
+    // Fullscreen / monitor-covering gate (Perf P0-2) & nfua-wm pause
     active_win: Window,
     active_frame: Window,
     gated: Option<bool>,
     xi_selected: Option<bool>,
+    nfua_wm_active: bool,
+    fs_prop_active: bool,
 
     // resizable() 128-entry LRU cache
     res_cache: [ResEntry; RES_CACHE_CAP],
@@ -1339,10 +1366,116 @@ impl Daemon {
         };
     }
 
-    // ---- Fullscreen / monitor-covering gate (Perf P0-2) ----
+    // ---- Fullscreen / monitor-covering gate (Perf P0-2) & nfua-wm pause ----
+
+    fn set_root_event_mask(&self, paused: bool) {
+        let mask = if paused {
+            EventMask::PROPERTY_CHANGE
+        } else {
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE
+        };
+        let _ = self.conn.change_window_attributes(
+            self.root,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+        );
+    }
+
+    fn read_fullscreen_active(&self) -> bool {
+        let Ok(rep) = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms.fullscreen_active,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(())
+        else {
+            return false;
+        };
+        rep.type_ == Atom::from(AtomEnum::CARDINAL)
+            && rep.format == 32
+            && rep.value32().and_then(|mut it| it.next()) == Some(1)
+    }
+
+    fn detect_nfua_wm(&self) -> bool {
+        let Ok(root_rep) = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms.supporting_wm_check,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(())
+        else {
+            return false;
+        };
+        let Some(check_win) = root_rep.value32().and_then(|mut it| it.next()) else {
+            return false;
+        };
+        if check_win == 0 {
+            return false;
+        }
+        // Per EWMH, check_win must also carry _NET_SUPPORTING_WM_CHECK pointing to itself.
+        let Ok(self_rep) = self
+            .conn
+            .get_property(
+                false,
+                check_win,
+                self.atoms.supporting_wm_check,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(())
+        else {
+            return false;
+        };
+        if self_rep.value32().and_then(|mut it| it.next()) != Some(check_win) {
+            return false;
+        }
+        let Ok(name_rep) = self
+            .conn
+            .get_property(
+                false,
+                check_win,
+                self.atoms.wm_name,
+                AtomEnum::ANY,
+                0,
+                64,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(())
+        else {
+            return false;
+        };
+        if name_rep.format != 8
+            || (name_rep.type_ != self.atoms.utf8_string
+                && name_rep.type_ != Atom::from(AtomEnum::STRING))
+        {
+            return false;
+        }
+        is_nfua_wm_name(&name_rep.value)
+    }
 
     fn set_xi_mask(&mut self, on: bool) {
         if self.xi_selected == Some(on) {
+            return;
+        }
+        if self.xi_selected.is_none() && !on {
+            self.xi_selected = Some(false);
             return;
         }
         let mask = if on {
@@ -1356,7 +1489,7 @@ impl Daemon {
             &self.conn,
             self.root,
             &[XiMaskStruct {
-                deviceid: 2, // XIAllMasterDevices
+                deviceid: 1, // XIAllMasterDevices
                 mask: vec![mask],
             }],
         );
@@ -1364,7 +1497,74 @@ impl Daemon {
         self.xi_selected = Some(on);
     }
 
+    fn apply_gate(&mut self, want: bool, reason: &str) {
+        if self.gated != Some(want) {
+            let was = self.gated;
+            self.gated = Some(want);
+            if want {
+                self.pending = false;
+                self.drag_moved = false;
+                self.drag.active = false;
+                self.preview.hide(&self.conn);
+                self.zone_lost(reason);
+                self.hide();
+                self.set_xi_mask(false);
+                if self.debug > 0 {
+                    eprintln!(
+                        "{reason} gate on: 0x{:x}, raw motion unselected",
+                        self.active_win
+                    );
+                }
+            } else {
+                self.set_xi_mask(true);
+                if was == Some(true) {
+                    self.dirty = true;
+                    self.pending = true;
+                }
+                if self.debug > 0 {
+                    eprintln!(
+                        "{reason} gate off: 0x{:x}, raw motion selected",
+                        self.active_win
+                    );
+                }
+            }
+        }
+    }
+
+    fn wm_check_update(&mut self) {
+        let now = self.detect_nfua_wm();
+        if now == self.nfua_wm_active {
+            return;
+        }
+        self.nfua_wm_active = now;
+        if now {
+            self.snap.candidate = None;
+            self.snap.check_ms = 0.0;
+            self.stuck_check_ms = 0.0;
+            self.keep_until = 0.0;
+            self.hint_stripped = false;
+            self.tracks.clear();
+            self.kids.clear();
+            self.frames.clear();
+            self.clist.clear();
+            self.set_root_event_mask(true);
+            self.apply_gate(true, "nfua-wm");
+            let _ = self.conn.flush();
+        } else {
+            self.set_root_event_mask(false);
+            self.borders_apply();
+            self.tracks_sync();
+            self.wa_refresh();
+            self.fs_prop_active = self.read_fullscreen_active();
+            self.active_update();
+            let _ = self.conn.flush();
+        }
+    }
+
     fn active_is_gated(&mut self) -> bool {
+        if should_gate_active(self.nfua_wm_active, self.fs_prop_active, false) {
+            return true;
+        }
         let aw = self.active_win;
         if aw == 0 || aw == self.root || self.is_own_win(aw) {
             return false;
@@ -1454,6 +1654,10 @@ impl Daemon {
     }
 
     fn active_update(&mut self) {
+        if self.nfua_wm_active {
+            self.apply_gate(true, "nfua-wm");
+            return;
+        }
         let prev = self.active_win;
         let w = self.read_active();
         if w != prev {
@@ -1485,37 +1689,7 @@ impl Daemon {
         }
 
         let want = self.active_is_gated();
-        if self.gated != Some(want) {
-            let was = self.gated;
-            self.gated = Some(want);
-            if want {
-                self.pending = false;
-                self.drag_moved = false;
-                self.drag.active = false;
-                self.preview.hide(&self.conn);
-                self.zone_lost("fullscreen");
-                self.hide();
-                self.set_xi_mask(false);
-                if self.debug > 0 {
-                    eprintln!(
-                        "fullscreen gate on: 0x{:x}, raw motion unselected",
-                        self.active_win
-                    );
-                }
-            } else {
-                self.set_xi_mask(true);
-                if was == Some(true) {
-                    self.dirty = true;
-                    self.pending = true;
-                }
-                if self.debug > 0 {
-                    eprintln!(
-                        "fullscreen gate off: 0x{:x}, raw motion selected",
-                        self.active_win
-                    );
-                }
-            }
-        }
+        self.apply_gate(want, "fullscreen");
     }
 
     // ---- Snap Assist (v5) ----
@@ -1938,6 +2112,15 @@ impl Daemon {
     // ---- Main event dispatch ----
 
     fn handle_event(&mut self, ev: Event, serial: u64) {
+        if let Event::PropertyNotify(ref pn) = ev {
+            if pn.window == self.root && pn.atom == self.atoms.supporting_wm_check {
+                self.wm_check_update();
+                return;
+            }
+        }
+        if self.nfua_wm_active {
+            return;
+        }
         match ev {
             Event::XinputRawButtonPress(re) => {
                 if re.detail == 1 {
@@ -2065,6 +2248,9 @@ impl Daemon {
                 } else if pn.atom == self.atoms.supported {
                     self.borders_apply();
                 } else if pn.atom == self.atoms.active_window {
+                    self.active_update();
+                } else if pn.atom == self.atoms.fullscreen_active {
+                    self.fs_prop_active = self.read_fullscreen_active();
                     self.active_update();
                 }
             }
@@ -2349,6 +2535,8 @@ pub fn run_daemon() -> i32 {
         active_frame: 0,
         gated: None,
         xi_selected: None,
+        nfua_wm_active: false,
+        fs_prop_active: false,
         res_cache: [ResEntry::default(); RES_CACHE_CAP],
         res_stamp: 0,
         snap,
@@ -2357,15 +2545,19 @@ pub fn run_daemon() -> i32 {
         hint_stripped: false,
     };
 
-    d.borders_apply();
-    let _ = d.conn.change_window_attributes(
-        d.root,
-        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-            .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
-    );
-    d.tracks_sync();
-    d.wa_refresh();
-    d.active_update();
+    // Subscribe to root property changes first so WM handovers during startup cannot be missed.
+    d.set_root_event_mask(true);
+    d.nfua_wm_active = d.detect_nfua_wm();
+    if d.nfua_wm_active {
+        d.apply_gate(true, "nfua-wm");
+    } else {
+        d.set_root_event_mask(false);
+        d.borders_apply();
+        d.tracks_sync();
+        d.wa_refresh();
+        d.fs_prop_active = d.read_fullscreen_active();
+        d.active_update();
+    }
     let _ = d.conn.flush();
     d.pending = false;
 
@@ -2418,7 +2610,7 @@ pub fn run_daemon() -> i32 {
                 if cm > 0.0 {
                     if t >= cm {
                         d.keep_check(i);
-                    } else if keep_next_ms.map_or(true, |cur| cm < cur) {
+                    } else if keep_next_ms.is_none_or(|cur| cm < cur) {
                         keep_next_ms = Some(cm);
                     }
                 }
@@ -2521,7 +2713,7 @@ pub fn run_daemon() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_card;
+    use super::{clamp_card, is_nfua_wm_name, should_gate_active};
 
     #[test]
     fn test_clamp_card_bounds_hostile_cardinals() {
@@ -2533,5 +2725,21 @@ mod tests {
         // Worst-case frame arithmetic stays far from i32 overflow.
         let w = 0xFFFF + 2 * 0xFFFF;
         assert!(w - clamp_card(u32::MAX) - clamp_card(u32::MAX) > i32::MIN);
+    }
+
+    #[test]
+    fn test_nfua_wm_detection_and_gate_predicates() {
+        assert!(is_nfua_wm_name(b"nfua-wm"));
+        assert!(is_nfua_wm_name(b"nfua-wm\0"));
+        assert!(!is_nfua_wm_name(b"Xfwm4"));
+        assert!(!is_nfua_wm_name(b"nfua-wm-other"));
+        assert!(!is_nfua_wm_name(b""));
+
+        // Any of nfua-wm active, _NFUA_FULLSCREEN_ACTIVE == 1, or EWMH fullscreen gates edge-grab.
+        assert!(!should_gate_active(false, false, false));
+        assert!(should_gate_active(true, false, false));
+        assert!(should_gate_active(false, true, false));
+        assert!(should_gate_active(false, false, true));
+        assert!(should_gate_active(true, true, true));
     }
 }

@@ -15,6 +15,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, MenuItem, MenuMark,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer, PING, PONG};
@@ -136,7 +137,7 @@ impl Drop for SignalGuard {
 }
 
 enum WorkerMsg {
-    Tile(u64, Tile),
+    Tile(u64, Box<Tile>),
     Finished(u64),
 }
 
@@ -159,7 +160,7 @@ fn set_window_icon(conn: &RustConnection, win: Window, loader: &mut IconLoader) 
         if let Some(pix) = loader.load("nfua-security", sz) {
             data.push(pix.w);
             data.push(pix.h);
-            for ch in pix.rgba.chunks_exact(4) {
+            for ch in pix.rgba.as_chunks::<4>().0 {
                 let argb = ((ch[3] as u32) << 24)
                     | ((ch[0] as u32) << 16)
                     | ((ch[1] as u32) << 8)
@@ -304,7 +305,7 @@ impl SecurityApp {
             let _ = checks::run_all(None, &probe_clone, |tile| {
                 let mut t = tile.clone();
                 t.dismissed = checks::is_dismissed(&t, &dis);
-                let _ = tx.send(WorkerMsg::Tile(gen, t));
+                let _ = tx.send(WorkerMsg::Tile(gen, Box::new(t)));
                 wake();
             });
             let _ = tx.send(WorkerMsg::Finished(gen));
@@ -319,7 +320,7 @@ impl SecurityApp {
             match msg {
                 WorkerMsg::Tile(g, mut tile) if g == self.gen => {
                     tile.dismissed = checks::is_dismissed(&tile, &self.app_settings.dismissed);
-                    self.tiles.insert(tile.id.clone(), tile);
+                    self.tiles.insert(tile.id.clone(), *tile);
                     changed = true;
                 }
                 WorkerMsg::Finished(g) if g == self.gen => {
@@ -360,27 +361,33 @@ impl SecurityApp {
         if ok {
             self.opened_at = Some(Instant::now());
             let clean = act.label.replace("Open ", "");
-            self.say(
-                area_name.as_deref(),
-                format!("Opened {clean}. Security checks again when you come back."),
-            );
+            let msg = if i18n::current_locale() == "en" {
+                format!("Opened {clean}. Security checks again when you come back.")
+            } else {
+                let clean_tr = render::tr_display(&clean);
+                format!("{}: {clean_tr}.", i18n::tr("Opened"))
+            };
+            self.say(area_name.as_deref(), msg);
         } else {
+            let text_tr = render::tr_display(&text);
             let extra = if !self.gate_text.is_empty() {
                 launch::argv_of(act, &self.probe)
                     .map(|argv| {
-                        format!(
-                            "\nWould open: {}",
-                            launch::display_argv(
-                                &argv,
-                                self.probe.env.get("HOME").map(String::as_str)
-                            )
-                        )
+                        let cmd = launch::display_argv(
+                            &argv,
+                            self.probe.env.get("HOME").map(String::as_str),
+                        );
+                        if i18n::current_locale() == "en" {
+                            format!("\nWould open: {cmd}")
+                        } else {
+                            format!("\n{}: {cmd}", i18n::tr("Open"))
+                        }
                     })
                     .unwrap_or_default()
             } else {
                 String::new()
             };
-            self.say(area_name.as_deref(), format!("{text}{extra}"));
+            self.say(area_name.as_deref(), format!("{text_tr}{extra}"));
         }
     }
 
@@ -499,8 +506,28 @@ impl SecurityApp {
                 let Ok(raw) = serde_json::from_str::<Value>(json_text) else {
                     return ("ERR usage: SET key <json>".into(), false);
                 };
+                let val = if key == "dismissed" {
+                    let probe = Probe::new();
+                    match settings::resolve_dismissed_value(&raw, |area| {
+                        let t = self
+                            .tiles
+                            .get(area)
+                            .cloned()
+                            .unwrap_or_else(|| checks::run_one(area, &probe));
+                        matches!(
+                            t.state.as_str(),
+                            checks::WARN | checks::OFF | checks::UNKNOWN
+                        )
+                        .then(|| checks::fingerprint(&t))
+                    }) {
+                        Ok(v) => v,
+                        Err(e) => return (format!("ERR dismissed: {}", e.replace('\n', " ")), false),
+                    }
+                } else {
+                    raw
+                };
                 let mut ch = Map::new();
-                ch.insert(key.to_string(), raw);
+                ch.insert(key.to_string(), val);
                 match settings::save_changes(&ch) {
                     Ok(saved) => {
                         self.app_settings = settings::load();
@@ -522,11 +549,31 @@ impl SecurityApp {
                 }
             }
             if let Some(rest) = line.strip_prefix("SETMANY ") {
-                let Ok(Value::Object(raw_map)) = serde_json::from_str::<Value>(rest) else {
+                let Ok(Value::Object(mut raw_map)) = serde_json::from_str::<Value>(rest) else {
                     return ("ERR usage: SETMANY <json object>".into(), false);
                 };
                 if raw_map.is_empty() {
                     return ("ERR usage: SETMANY <json object>".into(), false);
+                }
+                if let Some(raw_dis) = raw_map.get("dismissed").cloned() {
+                    let probe = Probe::new();
+                    match settings::resolve_dismissed_value(&raw_dis, |area| {
+                        let t = self
+                            .tiles
+                            .get(area)
+                            .cloned()
+                            .unwrap_or_else(|| checks::run_one(area, &probe));
+                        matches!(
+                            t.state.as_str(),
+                            checks::WARN | checks::OFF | checks::UNKNOWN
+                        )
+                        .then(|| checks::fingerprint(&t))
+                    }) {
+                        Ok(v) => {
+                            raw_map.insert("dismissed".into(), v);
+                        }
+                        Err(e) => return (format!("ERR dismissed: {}", e.replace('\n', " ")), false),
+                    }
                 }
                 match settings::save_changes(&raw_map) {
                     Ok(saved) => {
@@ -607,6 +654,7 @@ fn idle_poll_timeout_ms(ipc_clients: usize, theme_watched: bool) -> libc::c_int 
 }
 
 pub fn run_gui(opts: GuiOptions) -> i32 {
+    let _ = i18n::reload_active_locale();
     // 1. Single-instance lock & IPC socket (unless --standalone or --shot)
     let use_ipc = !opts.standalone && opts.shot_path.is_none();
     let sock_path = ipc::socket_path(APP, false);
@@ -721,7 +769,7 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, zfw.window, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, zfw.window, i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, zfw.window, APP, DISPLAY_NAME);
     set_window_icon(&conn, zfw.window, &mut icon_loader);
 
@@ -748,10 +796,16 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
     // Kick off concurrent read-only checks immediately
     app.refresh();
 
-    // Shell theme / font smoothing changes wake the loop through inotify, so the idle
+    let locale_path = i18n::locale_file();
+    let mut last_locale = i18n::active_locale();
+    // Shell theme / font smoothing / locale changes wake the loop through inotify, so the idle
     // loop can block indefinitely instead of stat-polling every 250 ms.
-    let mut theme_watch =
-        FileWatcher::new(&[shell_theme::theme_file(), shell_theme::fonts_file()]).ok();
+    let mut theme_watch = FileWatcher::new(&[
+        shell_theme::theme_file(),
+        shell_theme::fonts_file(),
+        locale_path.clone(),
+    ])
+    .ok();
 
     let mut quit = false;
     let mut dirty = false;
@@ -805,9 +859,19 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
             break;
         }
 
-        // Check live shell theme / font smoothing changes
-        if let Some(ref mut w) = theme_watch {
-            w.drain_changes();
+        // Check live shell theme / font smoothing / locale changes
+        let locale_event = if let Some(ref mut w) = theme_watch {
+            w.drain_changes().contains(&locale_path)
+        } else {
+            true
+        };
+        if locale_event {
+            let new_loc = i18n::reload_active_locale();
+            if new_loc != last_locale {
+                last_locale = new_loc;
+                window_geom::set_window_title(&conn, zfw.window, i18n::tr(DISPLAY_NAME));
+                dirty = true;
+            }
         }
         if app.theme_cache.refresh() {
             text.reload_smoothing();
@@ -903,15 +967,24 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                             | HitTarget::TileDismissBtn(ref area),
                         ) = hit_clone
                         {
+                            let open_lbl = if i18n::current_locale() == "en" {
+                                format!("Open {}", checks::title_of(area))
+                            } else {
+                                format!(
+                                    "{} {}",
+                                    i18n::tr("Open"),
+                                    i18n::tr(checks::title_of(area))
+                                )
+                            };
                             items.push(MenuItem::action(
                                 format!("open:{area}"),
-                                format!("Open {}", checks::title_of(area)),
+                                open_lbl,
                             ));
                             if let Some(t) = app.tiles.get(area) {
                                 if let Some(ref fix) = t.fix {
                                     items.push(MenuItem::action(
                                         format!("fix:{area}"),
-                                        fix.label.clone(),
+                                        render::tr_display(&fix.label).into_owned(),
                                     ));
                                 }
                                 if matches!(
@@ -920,14 +993,20 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                                 ) {
                                     items.push(MenuItem::action(
                                         format!("dismiss:{area}"),
-                                        if t.dismissed { "Restore" } else { "Dismiss" },
+                                        if t.dismissed {
+                                            i18n::tr("Restore")
+                                        } else {
+                                            i18n::tr("Dismiss")
+                                        },
                                     ));
                                 }
                             }
                             items.push(MenuItem::Separator);
                         }
-                        items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
-                        items.push(MenuItem::action("about", "About NFUA Security"));
+                        items.push(
+                            MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
+                        );
+                        items.push(MenuItem::action("about", i18n::tr("About NFUA Security")));
 
                         let light = app.is_light();
                         let mut repaint_cb = || {
@@ -1014,10 +1093,15 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                                         }
                                     };
                                     let items = vec![
-                                        MenuItem::action("follow", "Follow the Apps Setting")
-                                            .with_mark(mark("follow")),
-                                        MenuItem::action("light", "Light").with_mark(mark("light")),
-                                        MenuItem::action("dark", "Dark").with_mark(mark("dark")),
+                                        MenuItem::action(
+                                            "follow",
+                                            i18n::tr("Follow the Apps Setting"),
+                                        )
+                                        .with_mark(mark("follow")),
+                                        MenuItem::action("light", i18n::tr("Light"))
+                                            .with_mark(mark("light")),
+                                        MenuItem::action("dark", i18n::tr("Dark"))
+                                            .with_mark(mark("dark")),
                                     ];
                                     let light = app.is_light();
                                     let mut repaint_cb = || {
@@ -1038,6 +1122,7 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                                         Some(&mut repaint_cb),
                                     ) {
                                         if let Some(why) = safety::gate() {
+                                            let why_tr = render::tr_display(&why);
                                             dialogs::show_confirm_dialog(
                                                 &conn,
                                                 screen_num,
@@ -1046,11 +1131,11 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                                                 scale,
                                                 light,
                                                 &ConfirmOpts {
-                                                    title: DISPLAY_NAME,
-                                                    heading: "Read-only session",
-                                                    body: &why,
-                                                    confirm_label: "OK",
-                                                    cancel_label: "Close",
+                                                    title: i18n::tr(DISPLAY_NAME),
+                                                    heading: i18n::tr("Read-only session"),
+                                                    body: &why_tr,
+                                                    confirm_label: i18n::tr("OK"),
+                                                    cancel_label: i18n::tr("Close"),
                                                     danger: false,
                                                 },
                                                 &mut repaint_cb,
@@ -1179,12 +1264,10 @@ pub fn run_gui(opts: GuiOptions) -> i32 {
                                 dirty = true;
                             }
                         }
-                        XK_RETURN => {
-                            if app.page != "home" {
-                                let p = app.page.clone();
-                                app.open_fix(&p);
-                                dirty = true;
-                            }
+                        XK_RETURN if app.page != "home" => {
+                            let p = app.page.clone();
+                            app.open_fix(&p);
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -1360,6 +1443,14 @@ fn show_about(
     light: bool,
     repaint_cb: &mut dyn FnMut(),
 ) {
+    let esc_desc = if i18n::current_locale() == "en" {
+        "Return to Home from an area page".to_string()
+    } else {
+        format!("{} \u{2192} {}", i18n::tr("Go back"), i18n::tr("Home"))
+    };
+    let b1 = i18n::tr("Read-only checks for firewall, updates, restore points, backup, encryption, Secure Boot, account, and firmware");
+    let b2 = i18n::tr("Opens the owning system app for any changes; never modifies the system itself");
+    let b3 = i18n::tr("One-click warning dismissal and automatic re-check on return");
     dialogs::show_about_dialog(
         conn,
         screen_num,
@@ -1368,17 +1459,13 @@ fn show_about(
         scale,
         light,
         &AboutInfo {
-            app_name: DISPLAY_NAME,
+            app_name: i18n::tr(DISPLAY_NAME),
             version: VERSION,
-            summary: "Shows whether this PC is protected across key system areas and opens the app that manages each setting.",
-            bullets: &[
-                "Read-only checks for firewall, updates, restore points, backup, encryption, Secure Boot, account, and firmware",
-                "Opens the owning system app for any changes; never modifies the system itself",
-                "One-click warning dismissal and automatic re-check on return",
-            ],
+            summary: i18n::tr("Shows whether this PC is protected across key system areas and opens the app that manages each setting."),
+            bullets: &[b1, b2, b3],
             shortcuts: &[
-                ("F5", "Check all security areas again"),
-                ("Esc", "Return to Home from an area page"),
+                ("F5", i18n::tr("Check all security areas again")),
+                ("Esc", &esc_desc),
             ],
             footer: "NFUA OS",
         },

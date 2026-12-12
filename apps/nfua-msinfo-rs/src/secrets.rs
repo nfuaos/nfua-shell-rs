@@ -8,8 +8,6 @@ pub const HIDDEN: &str = "(hidden: looks like a secret)";
 pub const HIDDEN_PART: &str = "(hidden)";
 pub const EMBED_MIN: usize = 6;
 
-const AGENT_PREFIXES: &[&str] = &["CLAUDE", "ANTIGRAVITY_", "AGY_"];
-
 const DEVICE_PATHS: &[&str] = &[
     "/dev/",
     "/media/",
@@ -35,16 +33,14 @@ const SYSTEMD_UNIT_TLDS: &[&str] = &[
     "swap",
 ];
 
-/// True when the environment variable name belongs to an automation/agent session.
-/// Matches `nfua_common.automation.is_marker(name) || is_marker(name.upper())`.
+/// True when the environment variable name belongs to an automation/agent session or names a
+/// vendor credential (hashed prefixes, see `agent_gate`), in any letter case.
 pub fn session_var(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
     let up = name.to_ascii_uppercase();
-    AGENT_PREFIXES
-        .iter()
-        .any(|p| name.starts_with(p) || up.starts_with(p))
+    nfua_common_rs::agent_gate::is_secret_env_key(up.as_bytes())
 }
 
 fn contains_word_bound_underscore(hay: &str, needle: &str) -> bool {

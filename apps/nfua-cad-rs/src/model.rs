@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::protected::Protection;
 
 use crate::hang::Row;
@@ -83,6 +84,18 @@ pub const POWER_ROWS: &[(&str, &str, Option<char>)] = &[
 
 pub const MAX_ROWS: usize = 5;
 
+/// Main page: the five actions as one row of square tiles (logical px).
+pub const TILE_W: i32 = 128;
+pub const TILE_H: i32 = 112;
+pub const TILE_GAP: i32 = 12;
+/// Troubleshoot page: one tile per row in a centred column (logical px).
+pub const LIST_W: i32 = 440;
+pub const LIST_H: i32 = 40;
+pub const LIST_STRIDE: i32 = 46;
+/// Header with the 3x3 emblem and the screen title (logical px from the monitor top).
+pub const HEADER_TOP: i32 = 18;
+pub const HEADER_H: i32 = 44;
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -101,13 +114,26 @@ impl Item {
     }
 }
 
+/// One open confirmation at a time: the size difference between the variants does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum ConfirmKind {
+    Process {
+        row: Row,
+        has_group: bool,
+        no_end: bool,
+    },
+    Action {
+        button_id: &'static str,
+        button_label: &'static str,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfirmState {
-    pub row: Row,
+    pub kind: ConfirmKind,
     pub title: String,
     pub lines: Vec<String>,
-    pub has_group: bool,
-    pub no_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +160,8 @@ pub struct Model {
     pub pressed: Option<String>,
     pub mods: HashSet<u32>,
     pub footer: bool,
+    /// "Switch user" can work (display manager probe said yes). Disabled until then.
+    pub switch_ok: bool,
 }
 
 impl Model {
@@ -161,6 +189,7 @@ impl Model {
             pressed: None,
             mods: HashSet::new(),
             footer: true,
+            switch_ok: false,
         };
         m.reset();
         m
@@ -200,8 +229,25 @@ impl Model {
 
     fn col(&self) -> (i32, i32) {
         let (mx, _my, mw, _mh) = self.mon;
-        let w = self.px(360);
+        let w = self.px(LIST_W);
         (mx + (mw - w) / 2, w)
+    }
+
+    /// Left edge of the main page's tile row.
+    fn tile_row_x(&self) -> i32 {
+        let (mx, _my, mw, _mh) = self.mon;
+        let n = MAIN_LINKS.len() as i32;
+        let total = n * self.px(TILE_W) + (n - 1) * self.px(TILE_GAP);
+        mx + (mw - total) / 2
+    }
+
+    /// Header strip (emblem + title), shown on every page but pick mode.
+    pub fn header_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.page == "pick" {
+            return None;
+        }
+        let (mx, my, mw, _mh) = self.mon;
+        Some((mx, my + self.px(HEADER_TOP), mw, self.px(HEADER_H)))
     }
 
     fn panel_h(&self, n: usize) -> i32 {
@@ -224,12 +270,11 @@ impl Model {
     /// `(rows_on_screen, top_of_links, cancel_y)` — exact 1:1 port of `Model._geometry()`.
     fn geometry(&self, page: &str) -> (usize, i32, i32) {
         let (_mx, my, _mw, mh) = self.mon;
-        let n_links = if page == "main" {
-            MAIN_LINKS.len()
+        let block = if page == "main" {
+            self.px(TILE_H) + self.px(6)
         } else {
-            TROUBLE_LINKS.len()
-        } as i32;
-        let block = n_links * self.px(46);
+            TROUBLE_LINKS.len() as i32 * self.px(LIST_STRIDE)
+        };
         let below = self.below_links(page);
         let shift = if page == "troubleshoot" {
             self.px(30)
@@ -286,7 +331,11 @@ impl Model {
             return None;
         }
         let (mx, my, mw, _mh) = self.mon;
-        let w = self.px(820);
+        let w = if i18n::current_locale() == "en" {
+            self.px(820)
+        } else {
+            self.px(920).min(mw - self.px(40))
+        };
         let n = self.rows.len().min(self.rows_fit());
         Some((mx + (mw - w) / 2, my + self.px(70), w, self.panel_h(n)))
     }
@@ -304,28 +353,44 @@ impl Model {
         }
         if self.page == "confirm" {
             if let Some(ref c) = self.confirm {
-                let bw = self.px(140);
                 let bh = self.px(36);
                 let gap = self.px(12);
-                let mut ids: Vec<(&str, &str)> = vec![
-                    ("confirm:end", "End task"),
-                    ("confirm:force", "Force kill"),
-                ];
-                if c.has_group {
-                    ids.push(("confirm:game", "Kill game"));
+                let mut ids: Vec<(&str, &str, bool)> = Vec::new();
+                match &c.kind {
+                    ConfirmKind::Process {
+                        has_group, no_end, ..
+                    } => {
+                        ids.push(("confirm:end", "End task", !*no_end));
+                        ids.push(("confirm:force", "Force kill", true));
+                        if *has_group {
+                            ids.push(("confirm:game", "Kill game", true));
+                        }
+                    }
+                    ConfirmKind::Action {
+                        button_id,
+                        button_label,
+                    } => {
+                        ids.push((button_id, button_label, true));
+                    }
                 }
-                ids.push(("confirm:cancel", "Cancel"));
+                ids.push(("confirm:cancel", "Cancel", true));
+                let bw = if i18n::current_locale() == "en" {
+                    self.px(140)
+                } else {
+                    self.px(184)
+                        .min(((mw - self.px(48)) / (ids.len() as i32)) - gap)
+                };
                 let total = (ids.len() as i32) * bw + ((ids.len() as i32) - 1) * gap;
                 let x = mx + (mw - total) / 2;
                 let y = my + mh / 2 + self.px(40);
-                for (i, (iid, label)) in ids.into_iter().enumerate() {
+                for (i, (iid, label, enabled)) in ids.into_iter().enumerate() {
                     items.push(Item {
                         id: iid.to_string(),
                         kind: "button",
                         rect: (x + (i as i32) * (bw + gap), y, bw, bh),
-                        label: label.to_string(),
+                        label: i18n::tr(label).to_string(),
                         accel: None,
-                        enabled: !(iid == "confirm:end" && c.no_end),
+                        enabled,
                         row: None,
                     });
                 }
@@ -338,7 +403,11 @@ impl Model {
                 let r = &self.rows[i];
                 let ry = y0 + self.px(52) + ((i - self.top) as i32) * self.px(56);
                 let bh = self.px(32);
-                let bw = self.px(104);
+                let bw = if i18n::current_locale() == "en" {
+                    self.px(104)
+                } else {
+                    self.px(148)
+                };
                 let gap = self.px(8);
                 let mut bx = x0 + w0 - self.px(16);
                 let enabled = r.protection != Protection::Critical && r.state != "gone";
@@ -350,7 +419,7 @@ impl Model {
                         id: format!("game:{i}"),
                         kind: "button",
                         rect: (bx, ry + self.px(10), bw, bh),
-                        label: "Kill game".into(),
+                        label: i18n::tr("Kill game").into(),
                         accel: None,
                         enabled,
                         row: Some(i),
@@ -362,7 +431,7 @@ impl Model {
                     id: format!("force:{i}"),
                     kind: "button",
                     rect: (bx, ry + self.px(10), bw, bh),
-                    label: "Force kill".into(),
+                    label: i18n::tr("Force kill").into(),
                     accel: None,
                     enabled,
                     row: Some(i),
@@ -373,7 +442,7 @@ impl Model {
                     id: format!("end:{i}"),
                     kind: "button",
                     rect: (bx, ry + self.px(10), bw, bh),
-                    label: "End task".into(),
+                    label: i18n::tr("End task").into(),
                     accel: None,
                     enabled,
                     row: Some(i),
@@ -394,45 +463,62 @@ impl Model {
         } else {
             "troubleshoot"
         });
+        let tx = self.tile_row_x();
         for (i, &(iid, label, acc)) in links.iter().enumerate() {
+            let rect = if self.page == "main" {
+                let x = tx + (i as i32) * (self.px(TILE_W) + self.px(TILE_GAP));
+                (x, top, self.px(TILE_W), self.px(TILE_H))
+            } else {
+                (cx, top + (i as i32) * self.px(LIST_STRIDE), cw, self.px(LIST_H))
+            };
             items.push(Item {
                 id: iid.to_string(),
                 kind: "link",
-                rect: (cx, top + (i as i32) * self.px(46), cw, self.px(40)),
-                label: label.to_string(),
+                rect,
+                label: i18n::tr(label).to_string(),
                 accel: acc,
-                enabled: true,
+                enabled: iid != "switch" || self.switch_ok,
                 row: None,
             });
         }
 
         if self.page == "main" {
+            let corner_w = if i18n::current_locale() == "en" {
+                self.px(200)
+            } else {
+                self.px(270)
+            };
             items.push(Item {
                 id: "troubleshoot".into(),
                 kind: "corner",
                 rect: (
                     mx + self.px(24),
                     my + mh - self.px(64),
-                    self.px(200),
+                    corner_w,
                     self.px(40),
                 ),
-                label: "Troubleshoot \u{25b8}".into(),
+                label: format!("{} \u{25b8}", i18n::tr("Troubleshoot")),
                 accel: Some('r'),
                 enabled: true,
                 row: None,
             });
         }
 
+        let cancel_w = if i18n::current_locale() == "en" {
+            self.px(160)
+        } else {
+            self.px(190)
+        };
         items.push(Item {
             id: "cancel".into(),
             kind: "button",
             rect: (
-                mx + (mw - self.px(120)) / 2,
+                mx + (mw - cancel_w) / 2,
                 cancel_y,
-                self.px(120),
-                self.px(34),
+                cancel_w,
+                self.px(36),
             ),
-            label: "Cancel".into(),
+            label: i18n::tr("Cancel").into(),
             accel: None,
             enabled: true,
             row: None,
@@ -448,13 +534,17 @@ impl Model {
                     self.px(48),
                     self.px(48),
                 ),
-                label: "Power".into(),
+                label: i18n::tr("Power").into(),
                 accel: Some('u'),
                 enabled: true,
                 row: None,
             });
             if self.power_open {
-                let pw = self.px(260);
+                let pw = if i18n::current_locale() == "en" {
+                    self.px(260)
+                } else {
+                    self.px(320).min(mw - self.px(48))
+                };
                 let ph = self.px(40);
                 let px_ = mx + mw - self.px(24) - pw;
                 let py = my + mh - self.px(80) - (POWER_ROWS.len() as i32) * ph - self.px(8);
@@ -463,7 +553,7 @@ impl Model {
                         id: iid.to_string(),
                         kind: "menu",
                         rect: (px_, py + self.px(4) + (i as i32) * ph, pw, ph),
-                        label: label.to_string(),
+                        label: i18n::tr(label).to_string(),
                         accel: acc,
                         enabled: true,
                         row: None,
@@ -498,7 +588,11 @@ impl Model {
         let last_link = items.iter().rev().find(|it| it.kind == "link")?;
         let (_x, y, _w, h) = last_link.rect;
         let (mx, _my, mw, _mh) = self.mon;
-        let ww = self.px(760);
+        let ww = if i18n::current_locale() == "en" {
+            self.px(760)
+        } else {
+            self.px(860).min(mw - self.px(40))
+        };
         Some((mx + (mw - ww) / 2, y + h + self.px(28), ww, self.px(56)))
     }
 
@@ -611,16 +705,16 @@ impl Model {
         self.focus_visible = true;
     }
 
-    /// Switch to the confirm page for `cf`, focusing `primary`. Clears any status line
-    /// left by an earlier action: a stale "no process was signalled" / "Could not start"
-    /// under the new question read as if the pending choice had already run.
-    pub fn open_confirm(&mut self, cf: ConfirmState, primary: &str) {
+    /// Switch to the confirm page for `cf`, defaulting focus to `confirm:cancel` (safe `No`
+    /// default so accidental Enter/Space never confirms a destructive action). Clears any status
+    /// line left by an earlier action.
+    pub fn open_confirm(&mut self, cf: ConfirmState, _primary: &str) {
         self.confirm = Some(cf);
         self.page = "confirm";
         self.power_open = false;
         self.hover = None;
         self.status.clear();
-        self.focus_to(primary, true);
+        self.focus_to("confirm:cancel", true);
     }
 
     pub fn focus_to(&mut self, iid: &str, visible: bool) {
@@ -841,7 +935,8 @@ impl Model {
         self.activate(target)
     }
 
-    fn row_of_focus(&self) -> Option<usize> {
+    /// Row the one-key E / F / G accelerators act on (badged in the panel).
+    pub fn row_of_focus(&self) -> Option<usize> {
         if let Some(it) = self.find(&self.focus) {
             if it.row.is_some() {
                 return it.row;
@@ -1071,20 +1166,46 @@ mod tests {
         m.hover = Some("lock".into());
         m.open_confirm(
             ConfirmState {
-                row,
+                kind: ConfirmKind::Process {
+                    row,
+                    has_group: false,
+                    no_end: false,
+                },
                 title: "End Hung App?".into(),
                 lines: vec![],
-                has_group: false,
-                no_end: false,
             },
             "confirm:force",
         );
         assert_eq!(m.page, "confirm");
         assert!(m.status.is_empty());
         assert_eq!(m.hover, None);
-        assert_eq!(m.focus, "confirm:force");
+        assert_eq!(m.focus, "confirm:cancel");
         assert!(m.focus_visible);
         assert!(m.find("confirm:force").is_some());
+        assert!(m.find("confirm:cancel").is_some());
+    }
+
+    #[test]
+    fn test_action_confirm_layout_and_safe_default_focus() {
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        m.open_confirm(
+            ConfirmState {
+                kind: ConfirmKind::Action {
+                    button_id: "confirm:shutdown",
+                    button_label: "Shut down",
+                },
+                title: "Shut down?".into(),
+                lines: vec!["All open apps will be closed.".into()],
+            },
+            "confirm:shutdown",
+        );
+        assert_eq!(m.page, "confirm");
+        assert_eq!(m.focus, "confirm:cancel");
+        assert!(m.find("confirm:shutdown").is_some());
+        assert!(m.find("confirm:cancel").is_some());
+        assert!(m.find("confirm:end").is_none());
+        // Pressing Enter immediately activates safe Cancel, not Shut down.
+        assert_eq!(m.key(XK_RETURN, true), Some("confirm:cancel".to_string()));
     }
 
     #[test]
@@ -1096,5 +1217,46 @@ mod tests {
         assert!(m.focus_visible);
         // One key 'f' activates force:0
         assert_eq!(m.key(b'f' as u32, true), Some("force:0".to_string()));
+    }
+
+    #[test]
+    fn test_main_tile_row_header_and_mouse_up_drag_off() {
+        for &(w, h, sc) in &[(3840, 2160, 2.0f32), (1920, 1080, 1.0), (1366, 768, 1.0), (1280, 720, 1.0)] {
+            let mut m = Model::new(w, h, sc, None);
+            m.set_rows(vec![mk_row(1, "Hung Game", 3001, true, Protection::None)]);
+            let tiles: Vec<Item> = m.layout().into_iter().filter(|it| it.kind == "link").collect();
+            assert_eq!(tiles.len(), MAIN_LINKS.len());
+            for (a, b) in tiles.iter().zip(tiles.iter().skip(1)) {
+                assert_eq!(a.rect.1, b.rect.1, "one row on {w}x{h}");
+                assert_eq!(a.rect.2, a.rect.3 + m.px(TILE_W - TILE_H), "tile size on {w}x{h}");
+                assert!(a.rect.0 + a.rect.2 < b.rect.0, "tiles overlap on {w}x{h}");
+            }
+            let first = tiles[0].rect;
+            let last = tiles[tiles.len() - 1].rect;
+            assert!(first.0 >= 0 && last.0 + last.2 <= w, "row fits {w}x{h}");
+            let (_hx, hy, _hw, hh) = m.header_rect().unwrap();
+            let (_px, py, _pw, ph) = m.panel_rect().unwrap();
+            assert!(hy + hh <= py, "header clears the panel on {w}x{h}");
+            assert!(py + ph <= first.1, "panel clears the tiles on {w}x{h}");
+        }
+
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        let lock = m.find("lock").unwrap();
+        let (cx, cy) = (lock.rect.0 + lock.rect.2 / 2, lock.rect.1 + lock.rect.3 / 2);
+        // Press arms only; dragging off and releasing elsewhere cancels.
+        m.press(cx, cy);
+        assert_eq!(m.pressed.as_deref(), Some("lock"));
+        assert_eq!(m.release(cx, cy - m.px(400)), None);
+        assert_eq!(m.pressed, None);
+        // Press + release on the same tile fires on the release.
+        m.press(cx, cy);
+        assert_eq!(m.release(cx, cy), Some("lock".to_string()));
+        // Pressing one tile and releasing on another fires neither.
+        let tm = m.find("taskmgr").unwrap();
+        m.press(cx, cy);
+        assert_eq!(m.release(tm.rect.0 + 4, tm.rect.1 + 4), None);
+        // Header is hidden in pick mode.
+        m.page = "pick";
+        assert!(m.header_rect().is_none());
     }
 }

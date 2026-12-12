@@ -1,0 +1,13 @@
+[package]
+name = "nfua-sched-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "nfua-sched"
+path = "src/main.rs"
+
+[dependencies]
+nfua-common-rs = { path = "../../crates/nfua-common-rs" }

@@ -4,11 +4,14 @@
 //! both SMT threads of a physical core always land on the same side.
 //! Honors `$NFUA_GAMEMODE_SYS` (fake `/sys` tree in tests) and `$NFUA_GAMEMODE_CPUINFO`.
 
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::sys;
 
@@ -103,13 +106,93 @@ pub struct Layout {
     pub model: String,
 }
 
+fn cpuinfo_path() -> PathBuf {
+    env::var_os("NFUA_GAMEMODE_CPUINFO")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/proc/cpuinfo"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutCacheKey {
+    sys_root: PathBuf,
+    cpuinfo_path: PathBuf,
+    online_raw: Option<String>,
+    fallback_ncpu: Option<usize>,
+    locale: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChooseCacheKey {
+    layout_key: LayoutCacheKey,
+    cpu_mode: String,
+    manual_json: String,
+}
+
+static LAYOUT_CACHE: Mutex<Option<(LayoutCacheKey, Layout)>> = Mutex::new(None);
+static CHOOSE_CACHE: Mutex<Option<(ChooseCacheKey, Topology)>> = Mutex::new(None);
+static LAYOUT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub fn layout_cache_misses() -> u64 {
+    LAYOUT_CACHE_MISSES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_layout_cache() {
+    if let Ok(mut g) = LAYOUT_CACHE.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = CHOOSE_CACHE.lock() {
+        *g = None;
+    }
+}
+
+fn current_layout_key(ncpu: Option<usize>) -> (LayoutCacheKey, PathBuf, PathBuf) {
+    let root = sys_root();
+    let base = root.join("devices").join("system").join("cpu");
+    let online_raw = read_trim(&base.join("online"));
+    let fallback_ncpu = if online_raw.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+        None
+    } else {
+        ncpu
+    };
+    let key = LayoutCacheKey {
+        sys_root: root.clone(),
+        cpuinfo_path: cpuinfo_path(),
+        online_raw,
+        fallback_ncpu,
+        locale: i18n::current_locale(),
+    };
+    (key, root, base)
+}
+
 impl Layout {
     pub fn read(ncpu: Option<usize>) -> Self {
-        let root = sys_root();
-        let base = root.join("devices").join("system").join("cpu");
-        let parsed = read_trim(&base.join("online"))
-            .map(|s| parse_list(&s))
-            .unwrap_or_default();
+        let (key, root, base) = current_layout_key(ncpu);
+        if let Ok(guard) = LAYOUT_CACHE.lock() {
+            if let Some((ref cached_key, ref cached_lay)) = *guard {
+                if *cached_key == key {
+                    return cached_lay.clone();
+                }
+            }
+        }
+        LAYOUT_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let lay = Self::read_uncached(&root, &base, key.online_raw.as_deref(), ncpu);
+        if let Ok(mut guard) = LAYOUT_CACHE.lock() {
+            *guard = Some((key, lay.clone()));
+        }
+        lay
+    }
+
+    fn read_uncached(
+        root: &Path,
+        base: &Path,
+        online_raw: Option<&str>,
+        ncpu: Option<usize>,
+    ) -> Self {
+        let parsed = online_raw.map(parse_list).unwrap_or_default();
         let cpus = if !parsed.is_empty() {
             parsed
         } else {
@@ -151,12 +234,12 @@ impl Layout {
             x3d_mode: String::new(),
             model: String::new(),
         };
-        lay.groups = lay.read_cache_groups(&base);
-        let (p, e, how) = lay.read_hybrid(&root, &base);
+        lay.groups = lay.read_cache_groups(base);
+        let (p, e, how) = lay.read_hybrid(root, base);
         lay.p = p;
         lay.e = e;
         lay.hybrid_how = how;
-        lay.x3d_mode = read_x3d_mode(&root);
+        lay.x3d_mode = read_x3d_mode(root);
         lay.model = read_model();
         lay
     }
@@ -248,7 +331,7 @@ impl Layout {
         if !pc.is_empty() && !ec.is_empty() {
             let wp = self.whole(&pc);
             let rest: BTreeSet<usize> = self.cpus.difference(&wp).copied().collect();
-            return (wp, rest, "core types".to_string());
+            return (wp, rest, i18n::tr("core types").to_string());
         }
         let has_core_types = core_dir.is_dir() && atom_dir.is_dir();
         let mut checks: Vec<(&str, &str, f64)> = vec![("cpu_capacity", "core capacity", 1.2)];
@@ -281,7 +364,7 @@ impl Layout {
             let p = self.whole(&raw_p);
             let e: BTreeSet<usize> = self.cpus.difference(&p).copied().collect();
             if !p.is_empty() && !e.is_empty() {
-                return (p, e, how.to_string());
+                return (p, e, i18n::tr(how).to_string());
             }
         }
         (BTreeSet::new(), BTreeSet::new(), String::new())
@@ -323,10 +406,7 @@ fn read_x3d_mode(root: &Path) -> String {
 }
 
 fn read_model() -> String {
-    let path = env::var_os("NFUA_GAMEMODE_CPUINFO")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/proc/cpuinfo"));
+    let path = cpuinfo_path();
     if let Ok(text) = fs::read_to_string(&path) {
         for line in text.lines() {
             if line.starts_with("model name") {
@@ -410,7 +490,7 @@ pub fn auto(lay: &Layout) -> Topology {
         }
         if ncores > 4 && e.len() >= 3 {
             let need_e = 6usize.saturating_sub(p.len()).max(1);
-            let bg_count = (e.len() - 1).min(e.len().saturating_sub(need_e).min(4).max(2));
+            let bg_count = (e.len() - 1).min(e.len().saturating_sub(need_e).clamp(2, 4));
             let mut rest = BTreeSet::new();
             for c in &e[e.len() - bg_count..] {
                 rest.extend(c.iter().copied());
@@ -521,18 +601,18 @@ pub fn auto(lay: &Layout) -> Topology {
     }
 
     if ncores > 4 {
-        let bg_count = 2.max((ncores + 3) / 4);
+        let bg_count = 2.max(ncores.div_ceil(4));
         let mut rest = BTreeSet::new();
         for c in &lay.cores[ncores - bg_count..] {
             rest.extend(c.iter().copied());
         }
         let game: BTreeSet<usize> = cpus.difference(&rest).copied().collect();
         let head = if lay.groups.len() <= 1 {
-            "One cache group".to_string()
+            i18n::tr("One cache group").to_string()
         } else {
             format!("{} small cache groups", lay.groups.len())
         };
-        let smt_note = if smt { ", both threads each" } else { "" };
+        let smt_note = if smt { i18n::tr(", both threads each") } else { "" };
         return Topology {
             low: low_cpus(lay, &rest),
             reason: format!(
@@ -561,7 +641,7 @@ pub fn auto(lay: &Layout) -> Topology {
         reason: format!(
             "{}{}: too few to split (Manual can still do it)",
             cores_text(ncores, "core"),
-            if smt { " with SMT" } else { "" },
+            if smt { i18n::tr(" with SMT") } else { "" },
         ),
         _layout: lay.clone(),
     }
@@ -586,11 +666,48 @@ pub fn manual_game(settings: &Value, lay: &Layout) -> BTreeSet<usize> {
 }
 
 pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> Topology {
-    let lay = layout.unwrap_or_else(|| Layout::read(ncpu));
     let mode = settings
         .get("cpu_mode")
         .and_then(Value::as_str)
         .unwrap_or("auto");
+    let cache_key = if layout.is_none() {
+        let (layout_key, _, _) = current_layout_key(ncpu);
+        let manual_json = if mode == "manual" {
+            settings
+                .get("manual_game")
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ck = ChooseCacheKey {
+            layout_key,
+            cpu_mode: mode.to_string(),
+            manual_json,
+        };
+        if let Ok(guard) = CHOOSE_CACHE.lock() {
+            if let Some((ref prev_key, ref prev_topo)) = *guard {
+                if *prev_key == ck {
+                    return prev_topo.clone();
+                }
+            }
+        }
+        Some(ck)
+    } else {
+        None
+    };
+
+    let lay = layout.unwrap_or_else(|| Layout::read(ncpu));
+    let out = choose_with_layout(settings, mode, lay);
+    if let Some(ck) = cache_key {
+        if let Ok(mut guard) = CHOOSE_CACHE.lock() {
+            *guard = Some((ck, out.clone()));
+        }
+    }
+    out
+}
+
+fn choose_with_layout(settings: &Value, mode: &str, lay: Layout) -> Topology {
     let a = auto(&lay);
     if mode == "off" {
         return Topology {
@@ -600,7 +717,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
             low: a.low,
             split: false,
             kind: "off".into(),
-            reason: "Off: the game shares all CPUs".into(),
+            reason: i18n::tr("Off: the game shares all CPUs").into(),
             _layout: lay,
         };
     }
@@ -633,7 +750,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
                 low: a.low,
                 split: false,
                 kind: "manual".into(),
-                reason: "Manual: every core is ticked, so nothing is left for the background and the game shares all CPUs (untick at least one core)".into(),
+                reason: i18n::tr("Manual: every core is ticked, so nothing is left for the background and the game shares all CPUs (untick at least one core)").into(),
                 _layout: lay,
             };
         }
@@ -644,7 +761,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
             low: a.low,
             split: false,
             kind: "manual".into(),
-            reason: "Manual: no game cores chosen yet (tick them in the CPU map)".into(),
+            reason: i18n::tr("Manual: no game cores chosen yet (tick them in the CPU map)").into(),
             _layout: lay,
         };
     }

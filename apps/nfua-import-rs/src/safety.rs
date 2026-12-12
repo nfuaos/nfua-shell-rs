@@ -19,11 +19,11 @@ pub fn in_automation() -> bool {
     {
         return true;
     }
-    let mut prefixes: Vec<String> = vec![
-        "CLAUDE".into(),
-        "ANTIGRAVITY_".into(),
-        "AGY_".into(),
-    ];
+    // Built-in agent-session prefixes are hashed (see `agent_gate`); the list adds extras.
+    if nfua_common_rs::agent_gate::current_env_is_agent() {
+        return true;
+    }
+    let mut prefixes: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
         if !over.is_empty() {

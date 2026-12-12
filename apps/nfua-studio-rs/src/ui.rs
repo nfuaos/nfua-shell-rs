@@ -25,9 +25,14 @@ use crate::guide;
 use crate::iconlook::{self, IconFamiliesData};
 use crate::modern_palette::{self, MODERN_COLOR_SLOTS};
 use crate::presets;
-use crate::scene::{self, PropKind, Scene};
-use crate::theme::{draw_txt, draw_txt_clipped, hex, hex_to_hsl, Palette, Rgb};
+use crate::scene::{self, tr_choice_value, PropKind, Scene};
+use crate::start_logo::{
+    self, PreviewOverlay, StartBrush, StartLogoAnim, StartLogoState, StartRuleBy, RULE_EXAMPLES,
+    QUICK_SWATCHES, START_LOGO_PRESETS,
+};
+use crate::theme::{draw_txt, draw_txt_clipped, hex, hex_to_hsl, ui_radius, Palette, Rgb};
 use crate::userlayer::ChoiceEntry;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::modern_ui::{self, ModernPaletteId};
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -44,6 +49,7 @@ pub const MIN_H_LOG: u32 = 540;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageId {
+    StartLogo,
     Presets,
     Desktop,
     Icons,
@@ -52,6 +58,7 @@ pub enum PageId {
 impl PageId {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::StartLogo => "start-logo",
             Self::Presets => "presets",
             Self::Desktop => "desktop",
             Self::Icons => "icons",
@@ -60,6 +67,7 @@ impl PageId {
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s {
+            "start-logo" | "start_logo" | "start" => Some(Self::StartLogo),
             "presets" => Some(Self::Presets),
             "desktop" => Some(Self::Desktop),
             "icons" => Some(Self::Icons),
@@ -271,6 +279,31 @@ pub enum HitTarget {
     IconPickFolder,
     IconReset,
     IconRestart(String),
+    // Start Button Designer page
+    StartLogoCellPaint(usize),
+    StartLogoSwatch(usize),
+    StartLogoBrushKind(u8),
+    StartLogoHexField,
+    StartLogoFillAll,
+    StartLogoResetDefault,
+    StartLogoMirror,
+    StartLogoCycleHoverColor,
+    StartLogoPreset(usize),
+    StartLogoToggleHoverGlow,
+    StartLogoToggleEffects,
+    StartLogoGlowStrengthSlider,
+    StartLogoAnimMode(StartLogoAnim),
+    StartLogoPreviewMode(PreviewOverlay),
+    StartLogoPreviewStripStart,
+    StartLogoPreviewBarTheme(i8),
+    StartLogoToggleAdvanced,
+    StartLogoToggleBindRule,
+    StartLogoRuleMatchBy(StartRuleBy),
+    StartLogoRuleWhenToggle,
+    StartLogoRuleValueField,
+    StartLogoQuickRule(usize),
+    StartLogoApply,
+    StartLogoReload,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +327,8 @@ pub enum ActiveField {
     ModernSlotHex(String),
     PropHex(String, String),
     PropFont(String, String),
+    StartLogoHex,
+    StartLogoRuleValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +405,14 @@ pub struct StudioView {
     pub grid_scroll: i32,
     pub detail_scroll: i32,
     pub tiles_painted: u64,
+
+    // Start Button Designer page state
+    pub start_logo: StartLogoState,
+    pub start_logo_advanced_open: bool,
+    pub start_left_scroll: i32,
+    pub start_right_scroll: i32,
+    pub start_glow_drag: Option<Rect>,
+    pub start_paint_drag: bool,
 
     // Shared UI interaction
     pub hover: Option<HitTarget>,
@@ -448,6 +491,12 @@ impl StudioView {
             grid_scroll: 0,
             detail_scroll: 0,
             tiles_painted: 0,
+            start_logo: StartLogoState::load(),
+            start_logo_advanced_open: false,
+            start_left_scroll: 0,
+            start_right_scroll: 0,
+            start_glow_drag: None,
+            start_paint_drag: false,
             hover: None,
             active_field: ActiveField::None,
             field_buf: String::new(),
@@ -516,9 +565,9 @@ impl StudioView {
             if let Some(card) = VISUAL_THEMES.get(idx) {
                 if card.preset_name.is_none() {
                     return Some((
-                        card.title.to_string(),
-                        card.desc.to_string(),
-                        "Curated",
+                        i18n::tr(card.title).to_string(),
+                        i18n::tr(card.desc).to_string(),
+                        i18n::tr("Curated"),
                         theme_card_preset(card),
                         false,
                     ));
@@ -526,18 +575,24 @@ impl StudioView {
             }
         }
         let cur = self.current_preset()?;
-        let name = cur
+        let raw_name = cur
             .data
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("Preset")
-            .to_string();
+            .unwrap_or("Preset");
+        let name = if cur.builtin {
+            i18n::tr_dyn(raw_name).into_owned()
+        } else {
+            raw_name.to_string()
+        };
         let mut sub_bits = Vec::new();
         if cur.builtin {
-            if name == presets::DEFAULT_NAME {
-                sub_bits.push("Signature dark shell, blue accent, and default icons.".to_string());
+            if raw_name == presets::DEFAULT_NAME {
+                sub_bits.push(
+                    i18n::tr("Signature dark shell, blue accent, and default icons.").to_string(),
+                );
             } else {
-                sub_bits.push("Built-in curated icon look.".to_string());
+                sub_bits.push(i18n::tr("Built-in curated icon look.").to_string());
             }
         } else {
             if let Some(a) = cur
@@ -546,7 +601,7 @@ impl StudioView {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                sub_bits.push(format!("By {a}"));
+                sub_bits.push(format!("{}: {a}", i18n::tr("Author")));
             }
             if let Some(m) = cur
                 .data
@@ -554,13 +609,13 @@ impl StudioView {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                sub_bits.push(format!("Saved {m}"));
+                sub_bits.push(format!("{} {m}", i18n::tr("Saved")));
             }
             if sub_bits.is_empty() {
-                sub_bits.push("Saved user appearance preset.".to_string());
+                sub_bits.push(i18n::tr("Saved user appearance preset.").to_string());
             }
         }
-        let badge = if cur.builtin { "Built-in" } else { "Saved" };
+        let badge = i18n::tr(if cur.builtin { "Built-in" } else { "Saved" });
         Some((name, sub_bits.join(" · "), badge, cur.data.clone(), !cur.builtin))
     }
 
@@ -681,14 +736,33 @@ impl StudioView {
             if !bad.is_empty() {
                 let head: Vec<String> = bad.iter().take(4).cloned().collect();
                 let ell = if bad.len() > 4 { " ..." } else { "" };
-                parts.push(format!("Problems: {}{ell}", head.join("; ")));
+                parts.push(format!("{}: {}{ell}", i18n::tr("Problems"), head.join("; ")));
             }
         }
         parts.join("  ")
     }
 
+    pub fn ui_rad(&self, modern_px: i32, scale: f32) -> i32 {
+        ui_radius(self.live_ui_style, modern_px, scale)
+    }
+
+    pub fn pill_rad(&self, h_px: i32) -> i32 {
+        if self.live_ui_style.is_modern() {
+            h_px / 2
+        } else {
+            0
+        }
+    }
+
     fn active_toast_text(&self) -> &str {
         match self.page {
+            PageId::StartLogo => {
+                if !self.start_logo.status.is_empty() {
+                    &self.start_logo.status
+                } else {
+                    &self.status_msg
+                }
+            }
             PageId::Presets => {
                 if !self.presets_status.is_empty() {
                     &self.presets_status
@@ -739,6 +813,8 @@ impl StudioView {
 
     fn scroll_field(&mut self, name: &str) -> Option<&mut i32> {
         Some(match name {
+            "start_logo_left" => &mut self.start_left_scroll,
+            "start_logo_right" => &mut self.start_right_scroll,
             "presets_main" => &mut self.presets_main_scroll,
             "preset_list" => &mut self.preset_list_scroll,
             "preset_tree" => &mut self.preset_tree_scroll,
@@ -824,6 +900,7 @@ impl StudioView {
 
         // Render page body FIRST so scrollable content can never bleed over the top header or bottom toast!
         match self.page {
+            PageId::StartLogo => self.render_start_logo_page(surf, text, pal, scale, body),
             PageId::Presets => self.render_presets_page(surf, text, icons, pal, scale, body),
             PageId::Desktop => self.render_live_page(surf, text, pal, scale, body),
             PageId::Icons => self.render_icons_page(surf, text, icons, pal, scale, body),
@@ -834,7 +911,12 @@ impl StudioView {
 
         // 1. Compact Menu bar (File | Edit | View | Help)
         surf.fill_rect(0, y, w, mb_h, pal.header);
-        let menus = ["File", "Edit", "View", "Help"];
+        let menus = [
+            i18n::tr("File"),
+            i18n::tr("Edit"),
+            i18n::tr("View"),
+            i18n::tr("Help"),
+        ];
         let mut mx = sc(8);
         let menu_px = 11.5_f32;
         let (_, _, mlh) = text.line_metrics(menu_px, scale, FontRole::UiRegular);
@@ -909,40 +991,49 @@ impl StudioView {
         let title_px = 14.5_f32;
         let (_, _, tlh) = text.line_metrics(title_px, scale, FontRole::UiBold);
         let title_x = logo_x + logo_sz + sc(10);
+        let studio_title = i18n::tr("Studio");
         draw_txt(
             surf,
             text,
             title_x,
             y + (header_h - tlh) / 2,
-            "Studio",
+            studio_title,
             title_px,
             scale,
             FontRole::UiBold,
             pal.text,
         );
-        let title_w = text.measure_width("Studio", title_px, scale, FontRole::UiBold);
+        let title_w = text.measure_width(studio_title, title_px, scale, FontRole::UiBold);
         let brand_right = title_x + title_w + sc(14);
 
         // Right-side global action pills: Roll back + Save current look
         let ro = self.gate_text.is_some() || self.presets_busy;
         let has_backup = !presets::backups().is_empty();
         let compact_hdr = w < sc(1040);
-        let rb_label = if compact_hdr {
+        let rb_label = i18n::tr(if compact_hdr {
             "Roll back"
         } else {
             "Roll back last apply"
-        };
-        let save_label = if compact_hdr {
+        });
+        let save_label = i18n::tr(if compact_hdr {
             "Save look"
         } else {
             "Save current look"
-        };
+        });
         let hdr_pill_h = sc(30);
         let hdr_pill_y = y + (header_h - hdr_pill_h) / 2;
         let save_tw = text.measure_width(save_label, 11.5, scale, FontRole::UiBold);
-        let save_w = save_tw + sc(34);
+        let mut save_w = save_tw + sc(34);
         let rb_tw = text.measure_width(rb_label, 11.5, scale, FontRole::UiRegular);
-        let rb_w = rb_tw + sc(34);
+        let mut rb_w = rb_tw + sc(34);
+        let min_tabs_reserve = sc(240);
+        let max_actions_w = (w - brand_right - min_tabs_reserve - sc(26)).max(sc(140));
+        if save_w + sc(8) + rb_w > max_actions_w {
+            let each_max = (max_actions_w - sc(8)) / 2;
+            let total_req = save_w + rb_w;
+            save_w = (save_w * max_actions_w / total_req.max(1)).max(each_max.min(save_w));
+            rb_w = (max_actions_w - sc(8) - save_w).max(sc(64));
+        }
 
         let save_x = w - sc(14) - save_w;
         let rb_x = save_x - sc(8) - rb_w;
@@ -986,31 +1077,85 @@ impl StudioView {
             save_target,
         );
 
-        // Centered (or gracefully positioned) Segmented Pill Tab Switcher
-        let tabs: &[(PageId, &str)] = if self.dev {
+        // Centered (or gracefully positioned) Segmented Tab Switcher
+        let full_tabs: &[(PageId, &str)] = if self.dev {
             &[
-                (PageId::Icons, "Icons"),
-                (PageId::Presets, "Presets"),
-                (PageId::Desktop, "Desktop"),
+                (PageId::Icons, i18n::tr("Icons")),
+                (PageId::StartLogo, i18n::tr("Start Button")),
+                (PageId::Presets, i18n::tr("Presets")),
+                (PageId::Desktop, i18n::tr("Desktop")),
             ]
         } else {
             &[
-                (PageId::Presets, "Themes & Presets"),
-                (PageId::Desktop, "Desktop & Bar"),
-                (PageId::Icons, "Icons"),
+                (PageId::StartLogo, i18n::tr("Start Button")),
+                (PageId::Presets, i18n::tr("Themes & Presets")),
+                (PageId::Desktop, i18n::tr("Desktop & Bar")),
+                (PageId::Icons, i18n::tr("Icons")),
             ]
         };
-        let tab_px = 11.5_f32;
-        let (_, _, tab_lh) = text.line_metrics(tab_px, scale, FontRole::UiBold);
-        let pad_x = if compact_hdr { sc(12) } else { sc(16) };
-        let tab_ws: Vec<i32> = tabs
-            .iter()
-            .map(|(_, lbl)| text.measure_width(lbl, tab_px, scale, FontRole::UiBold) + pad_x * 2)
-            .collect();
+        let compact_tabs: &[(PageId, &str)] = if self.dev {
+            full_tabs
+        } else {
+            &[
+                (PageId::StartLogo, i18n::tr("Start Button")),
+                (PageId::Presets, i18n::tr("Presets")),
+                (PageId::Desktop, i18n::tr("Desktop")),
+                (PageId::Icons, i18n::tr("Icons")),
+            ]
+        };
+        let avail_tabs_w = (right_actions_left - brand_right).max(sc(180));
         let track_pad = sc(3);
         let seg_gap = sc(2);
-        let total_tabs_w: i32 =
-            tab_ws.iter().sum::<i32>() + seg_gap * (tabs.len() as i32 - 1) + track_pad * 2;
+        let mut active_tabs = full_tabs;
+        let mut tab_px = 11.5_f32;
+        let mut tab_ws: Vec<i32> = Vec::new();
+        let mut total_tabs_w = 0;
+        let mut fitted = false;
+        for cand_tabs in [full_tabs, compact_tabs] {
+            for candidate_px in [11.5_f32, 10.5, 9.5] {
+                for cand_pad in [sc(14), sc(10), sc(7), sc(5)] {
+                    let ws: Vec<i32> = cand_tabs
+                        .iter()
+                        .map(|(_, lbl)| {
+                            text.measure_width(lbl, candidate_px, scale, FontRole::UiBold) + cand_pad * 2
+                        })
+                        .collect();
+                    let tot = ws.iter().sum::<i32>() + seg_gap * (cand_tabs.len() as i32 - 1) + track_pad * 2;
+                    active_tabs = cand_tabs;
+                    tab_px = candidate_px;
+                    tab_ws = ws;
+                    total_tabs_w = tot;
+                    if tot <= avail_tabs_w {
+                        fitted = true;
+                        break;
+                    }
+                }
+                if fitted {
+                    break;
+                }
+            }
+            if fitted {
+                break;
+            }
+        }
+        if !fitted && total_tabs_w > avail_tabs_w {
+            let max_sum = (avail_tabs_w - seg_gap * (active_tabs.len() as i32 - 1) - track_pad * 2).max(sc(120));
+            let cur_sum: i32 = tab_ws.iter().sum::<i32>().max(1);
+            let mut adj: Vec<i32> = tab_ws
+                .iter()
+                .map(|&tw| ((tw as i64 * max_sum as i64 / cur_sum as i64) as i32).max(sc(28)))
+                .collect();
+            let diff: i32 = adj.iter().sum::<i32>() - max_sum;
+            if diff > 0 {
+                if let Some(last) = adj.last_mut() {
+                    *last = (*last - diff).max(sc(24));
+                }
+            }
+            tab_ws = adj;
+            total_tabs_w = tab_ws.iter().sum::<i32>() + seg_gap * (active_tabs.len() as i32 - 1) + track_pad * 2;
+        }
+        let tabs = active_tabs;
+        let (_, _, tab_lh) = text.line_metrics(tab_px, scale, FontRole::UiBold);
         let track_h = sc(34);
         let track_y = y + (header_h - track_h) / 2;
         let ideal_x = (w - total_tabs_w) / 2;
@@ -1018,8 +1163,25 @@ impl StudioView {
             .min(right_actions_left - total_tabs_w)
             .max(brand_right);
 
-        draw::fill_pill(surf, track_x, track_y, total_tabs_w, track_h, pal.panel_elevated);
-        draw::stroke_pill(surf, track_x, track_y, total_tabs_w, track_h, b1, pal.line);
+        draw::fill_rounded_rect(
+            surf,
+            track_x,
+            track_y,
+            total_tabs_w,
+            track_h,
+            self.pill_rad(track_h),
+            pal.panel_elevated,
+        );
+        draw::stroke_rounded_rect(
+            surf,
+            track_x,
+            track_y,
+            total_tabs_w,
+            track_h,
+            self.pill_rad(track_h),
+            b1,
+            pal.line,
+        );
 
         let mut tx = track_x + track_pad;
         for (&(pid, label), &tw_box) in tabs.iter().zip(tab_ws.iter()) {
@@ -1027,9 +1189,9 @@ impl StudioView {
             let tr = Rect::new(tx, track_y + track_pad, tw_box, track_h - track_pad * 2);
             let hovered = self.hover.as_ref() == Some(&HitTarget::Tab(pid));
             if active {
-                draw::fill_pill(surf, tr.x, tr.y, tr.w, tr.h, pal.accent);
+                draw::fill_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, self.pill_rad(tr.h), pal.accent);
             } else if hovered {
-                draw::fill_pill(surf, tr.x, tr.y, tr.w, tr.h, pal.hover);
+                draw::fill_rounded_rect(surf, tr.x, tr.y, tr.w, tr.h, self.pill_rad(tr.h), pal.hover);
             }
             let role = if active {
                 FontRole::UiBold
@@ -1043,13 +1205,15 @@ impl StudioView {
             } else {
                 pal.text_dim
             };
-            let tw = text.measure_width(label, tab_px, scale, role);
-            draw_txt(
+            let el = text.elide_right(label, (tr.w - sc(6)).max(8), tab_px, scale, role);
+            let tw = text.measure_width(&el, tab_px, scale, role);
+            draw_txt_clipped(
                 surf,
                 text,
                 tr.x + (tr.w - tw) / 2,
                 tr.y + (tr.h - tab_lh) / 2,
-                label,
+                tr.x + tr.w - sc(2),
+                &el,
                 tab_px,
                 scale,
                 role,
@@ -1124,6 +1288,1555 @@ impl StudioView {
     }
 
     // -----------------------------------------------------------------------
+    // Page 0: Start Button Designer (Interactive 3×3 Grid + 1:1 Taskbar Strip + Presets)
+    // -----------------------------------------------------------------------
+    fn render_start_logo_page(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &Palette,
+        scale: f32,
+        area: Rect,
+    ) {
+        let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+        let b1 = (1.0 * scale).round().max(1.0) as i32;
+        let pad = sc(12);
+        let gap = sc(12);
+        let inner_w = (area.w - pad * 2).max(sc(400));
+        let left_w = (inner_w * 52 / 100).max(sc(280));
+        let right_w = (inner_w - left_w - gap).max(sc(260));
+        let card_h = (area.h - pad * 2).max(sc(200));
+
+        let left_card = Rect::new(area.x + pad, area.y + pad, left_w, card_h);
+        let right_card = Rect::new(left_card.x + left_card.w + gap, area.y + pad, right_w, card_h);
+        let card_rad = self.ui_rad(10, scale);
+
+        self.render_start_logo_left_card(surf, text, pal, scale, area, left_card, card_rad, b1);
+        self.render_start_logo_right_card(surf, text, pal, scale, area, right_card, card_rad, b1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_start_logo_left_card(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &Palette,
+        scale: f32,
+        area: Rect,
+        card: Rect,
+        card_rad: i32,
+        b1: i32,
+    ) {
+        let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+        let compact = card.h < sc(520);
+        let cp = if compact { sc(10) } else { sc(16) };
+        draw::fill_rounded_rect(surf, card.x, card.y, card.w, card.h, card_rad, pal.panel);
+        self.scroll_regions.push((card, "start_logo_left"));
+
+        // Save outside-card bands so scrolled inner content never leaks over header/footer
+        let top_guard = draw::SavedBand::save(surf, card.x, area.y, card.w, card.y - area.y + sc(8));
+        let bot_guard = draw::SavedBand::save(
+            surf,
+            card.x,
+            card.y + card.h - sc(8),
+            card.w,
+            (area.y + area.h - (card.y + card.h - sc(8))).max(0),
+        );
+
+        let clip = Rect::new(
+            card.x + b1,
+            card.y + sc(8),
+            (card.w - b1 * 2).max(10),
+            (card.h - sc(16)).max(10),
+        );
+        let ix = card.x + cp;
+        let iw = (card.w - cp * 2).max(sc(180));
+        let mut cy = card.y + cp - self.start_left_scroll;
+
+        // 1. Clean Plain-English Header (strict 90° corners enforced silently in rendering!)
+        let (_, _, h_lh) = text.line_metrics(14.5, scale, FontRole::UiBold);
+        let designer_el = text.elide_right(
+            i18n::tr("Start Button Designer"),
+            iw,
+            14.5,
+            scale,
+            FontRole::UiBold,
+        );
+        draw_txt(
+            surf,
+            text,
+            ix,
+            cy,
+            &designer_el,
+            14.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        cy += h_lh + sc(if compact { 2 } else { 4 });
+
+        let (_, _, sub_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        let sub = text.elide_right(
+            i18n::tr("Pick a preset or click any square to paint your own 3×3 logo."),
+            iw,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        draw_txt(surf, text, ix, cy, &sub, 10.5, scale, FontRole::UiRegular, pal.text_dim);
+        cy += sub_lh + sc(if compact { 8 } else { 16 });
+
+        // 2. Painter Stage: Tactile 3×3 Grid Canvas (Left) | Friendly Brush & Colors (Right)
+        let dark_bar = self.start_logo.preview_bar_dark.unwrap_or(!pal.is_light);
+        let bar_bg: Rgb = if dark_bar { (0x10, 0x12, 0x16) } else { (0xe6, 0xe9, 0xef) };
+        let bar_ink: Rgb = if dark_bar { (0xff, 0xff, 0xff) } else { (0x18, 0x18, 0x18) };
+
+        let canvas_sz = if compact {
+            (iw * 32 / 100).clamp(sc(124), sc(146))
+        } else {
+            (iw * 35 / 100).clamp(sc(140), sc(220))
+        };
+        let stage_r = Rect::new(ix, cy, canvas_sz, canvas_sz);
+        let stage_gap = if iw >= sc(460) { sc(18) } else { sc(12) };
+        let tools_x = stage_r.x + stage_r.w + stage_gap;
+        let tools_w = (ix + iw - tools_x).max(sc(130));
+
+        // 3×3 Interactive Canvas Backdrop + Optional Glow Preview
+        let backdrop_rad = self.ui_rad(8, scale);
+        draw::fill_rounded_rect(surf, stage_r.x, stage_r.y, stage_r.w, stage_r.h, backdrop_rad, bar_bg);
+        draw::stroke_rounded_rect(surf, stage_r.x, stage_r.y, stage_r.w, stage_r.h, backdrop_rad, b1, pal.border);
+
+        let (eff_sq, eff_glow) =
+            start_logo::resolve_effective_preview(&self.start_logo, dark_bar, pal.accent);
+        if let Some((gc, gstr)) = eff_glow {
+            start_logo::draw_start_radial_glow(
+                surf,
+                [stage_r.x + 2, stage_r.y + 2, stage_r.w - 4, stage_r.h - 4],
+                gc,
+                gstr,
+            );
+        }
+
+        // Strict 90° sharp corner cells (`surf.fill_rect` / `surf.stroke_rect`, rx = 0 ALWAYS!)
+        let cpad = sc(16);
+        let cgap = sc(10);
+        let cell_sz = ((stage_r.w - cpad * 2 - cgap * 2) / 3).max(sc(24));
+        let grid_span = cell_sz * 3 + cgap * 2;
+        let gx0 = stage_r.x + (stage_r.w - grid_span) / 2;
+        let gy0 = stage_r.y + (stage_r.h - grid_span) / 2;
+
+        let brush_col = self
+            .start_logo
+            .brush
+            .as_square()
+            .resolve_rgb(bar_ink, pal.accent, Some(bar_ink), true, dark_bar)
+            .unwrap_or(pal.accent);
+
+        for (idx, fill_opt) in eff_sq.iter().enumerate() {
+            let row = (idx / 3) as i32;
+            let col = (idx % 3) as i32;
+            let cr = Rect::new(
+                gx0 + col * (cell_sz + cgap),
+                gy0 + row * (cell_sz + cgap),
+                cell_sz,
+                cell_sz,
+            );
+            let hov = self.hover.as_ref() == Some(&HitTarget::StartLogoCellPaint(idx));
+
+            // Strict 90° sharp corners (rx = 0): pure axis-aligned fill_rect & stroke_rect
+            if let Some(fill_rgb) = *fill_opt {
+                surf.fill_rect(cr.x, cr.y, cr.w, cr.h, fill_rgb);
+                let rim = if dark_bar {
+                    draw::mix_rgb(fill_rgb, (255, 255, 255), 0.16)
+                } else {
+                    draw::mix_rgb(fill_rgb, (0, 0, 0), 0.16)
+                };
+                surf.stroke_rect(cr.x, cr.y, cr.w, cr.h, b1, rim);
+            } else {
+                // Erased square: clean subtle recess + centered guide dot so it remains clickable
+                let recess = if dark_bar { (0x1a, 0x1d, 0x24) } else { (0xd4, 0xd9, 0xe2) };
+                surf.fill_rect(cr.x, cr.y, cr.w, cr.h, recess);
+                let guide_bd = if dark_bar { (0x3c, 0x43, 0x52) } else { (0x98, 0xa2, 0xb3) };
+                surf.stroke_rect(cr.x, cr.y, cr.w, cr.h, b1, guide_bd);
+                let d_sz = sc(4).max(3);
+                surf.fill_rect(
+                    cr.x + (cr.w - d_sz) / 2,
+                    cr.y + (cr.h - d_sz) / 2,
+                    d_sz,
+                    d_sz,
+                    guide_bd,
+                );
+            }
+
+            if hov {
+                let ring_c = shell_theme::ensure_visible_on_bg(brush_col, bar_bg, 3.0);
+                surf.stroke_rect(
+                    cr.x - sc(2),
+                    cr.y - sc(2),
+                    cr.w + sc(4),
+                    cr.h + sc(4),
+                    (b1 * 2).max(2),
+                    ring_c,
+                );
+            }
+
+            self.push_hit_clipped(cr, clip, HitTarget::StartLogoCellPaint(idx), true);
+        }
+
+        // Right Side beside Grid: Friendly Brush & Color Picker + Quick Actions
+        let mut ty = cy;
+        let (_, _, slh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+        let bc_lbl = i18n::tr("Brush & Colors");
+        let bc_w = text.measure_width(bc_lbl, 11.5, scale, FontRole::UiBold);
+        let bc_el = text.elide_right(bc_lbl, tools_w, 11.5, scale, FontRole::UiBold);
+        draw_txt(surf, text, tools_x, ty, &bc_el, 11.5, scale, FontRole::UiBold, pal.text);
+        let brush_desc = self.start_logo.brush.describe();
+        let bdw = text.measure_width(&brush_desc, 10.0, scale, FontRole::UiBold);
+        if bdw + bc_w + sc(22) <= tools_w {
+            let mut tx_r = tools_x + tools_w - bdw;
+            if let StartBrush::Color(c_rgb) = self.start_logo.brush {
+                let sw_dot = sc(10);
+                tx_r -= sw_dot + sc(5);
+                draw::fill_rounded_rect(
+                    surf,
+                    tx_r,
+                    ty + (slh - sw_dot) / 2,
+                    sw_dot,
+                    sw_dot,
+                    self.ui_rad(3, scale),
+                    c_rgb,
+                );
+                draw::stroke_rounded_rect(
+                    surf,
+                    tx_r,
+                    ty + (slh - sw_dot) / 2,
+                    sw_dot,
+                    sw_dot,
+                    self.ui_rad(3, scale),
+                    b1,
+                    crate::modern_palette::swatch_edge(c_rgb, pal.box_border),
+                );
+                tx_r += sw_dot + sc(5);
+            }
+            let (_, _, dlh) = text.line_metrics(10.0, scale, FontRole::UiBold);
+            draw_txt(
+                surf,
+                text,
+                tx_r,
+                ty + (slh - dlh) / 2,
+                &brush_desc,
+                10.0,
+                scale,
+                FontRole::UiBold,
+                pal.accent,
+            );
+        }
+        ty += slh + sc(8);
+
+        // 4 Friendly Brush Pills: Color | Accent | Auto Ink | Erase
+        let brush_modes: [(u8, &str, bool); 4] = [
+            (0, i18n::tr("Color"), matches!(self.start_logo.brush, StartBrush::Color(_))),
+            (1, i18n::tr("Accent"), self.start_logo.brush == StartBrush::Accent),
+            (2, i18n::tr("Auto Ink"), self.start_logo.brush == StartBrush::Ink),
+            (4, i18n::tr("Erase"), self.start_logo.brush == StartBrush::Off),
+        ];
+        let bm_gap = sc(5);
+        let bm_avail = (tools_w - bm_gap * 3).max(sc(80));
+        let bm_eq = bm_avail / 4;
+        let eq_fits = brush_modes
+            .iter()
+            .all(|(_, lbl, act)| {
+                let role = if *act { FontRole::UiBold } else { FontRole::UiRegular };
+                text.measure_width(lbl, 11.0, scale, role) + sc(10) <= bm_eq
+            });
+        let bm_ws: [i32; 4] = if eq_fits {
+            [bm_eq; 4]
+        } else {
+            let weights: [i32; 4] = std::array::from_fn(|i| {
+                let role = if brush_modes[i].2 { FontRole::UiBold } else { FontRole::UiRegular };
+                (text.measure_width(brush_modes[i].1, 11.0, scale, role) + sc(12)).max(sc(34))
+            });
+            let wsum: i32 = weights.iter().sum::<i32>().max(1);
+            let mut widths: [i32; 4] = std::array::from_fn(|i| {
+                ((weights[i] as i64 * bm_avail as i64 / wsum as i64) as i32).max(sc(28))
+            });
+            let delta: i32 = widths.iter().sum::<i32>() - bm_avail;
+            widths[3] = (widths[3] - delta).max(sc(24));
+            widths
+        };
+        let bm_h = sc(if compact { 22 } else { 26 });
+        let mut bm_x = tools_x;
+        for ((kind, lbl, act), bw) in brush_modes.into_iter().zip(bm_ws) {
+            let br = Rect::new(bm_x, ty, bw, bm_h);
+            self.draw_pill_button_clipped(
+                surf,
+                text,
+                pal,
+                scale,
+                br,
+                clip,
+                lbl,
+                if act { PillStyle::Primary } else { PillStyle::Secondary },
+                true,
+                HitTarget::StartLogoBrushKind(kind),
+            );
+            bm_x += bw + bm_gap;
+        }
+        ty += bm_h + sc(if compact { 6 } else { 9 });
+
+        // 12 Curated Color Swatches (2 rows × 6 cols)
+        let sw_cols = 6i32;
+        let sw_gap = sc(5);
+        let sw_w = (tools_w - sw_gap * (sw_cols - 1)) / sw_cols;
+        let sw_h = sc(if compact { 21 } else { 27 });
+        let sw_rad = self.ui_rad(5, scale);
+        for (idx, (_, rgb)) in QUICK_SWATCHES.iter().enumerate() {
+            let r = idx as i32 / sw_cols;
+            let c = idx as i32 % sw_cols;
+            let sr = Rect::new(
+                tools_x + c * (sw_w + sw_gap),
+                ty + r * (sw_h + sw_gap),
+                sw_w,
+                sw_h,
+            );
+            let selected = self.start_logo.brush == StartBrush::Color(*rgb);
+            let tgt = HitTarget::StartLogoSwatch(idx);
+            let hov = self.hover.as_ref() == Some(&tgt);
+            draw::fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, sw_rad, *rgb);
+            draw::stroke_rounded_rect(
+                surf,
+                sr.x,
+                sr.y,
+                sr.w,
+                sr.h,
+                sw_rad,
+                if selected { (b1 * 2).max(2) } else { b1 },
+                if selected || hov {
+                    pal.accent
+                } else {
+                    crate::modern_palette::swatch_edge(*rgb, pal.box_border)
+                },
+            );
+            self.push_hit_clipped(sr, clip, tgt, true);
+        }
+        ty += 2 * sw_h + sw_gap + sc(if compact { 6 } else { 9 });
+
+        // Custom Color Row (swatch + hex box + plain-English label)
+        let hex_h = sc(if compact { 22 } else { 26 });
+        let sw_prev_w = hex_h;
+        let preview_col = match self.start_logo.brush {
+            StartBrush::Color(c) => c,
+            _ => hex(&self.start_logo.custom_hex),
+        };
+        draw::fill_rounded_rect(surf, tools_x, ty, sw_prev_w, hex_h, self.ui_rad(5, scale), preview_col);
+        draw::stroke_rounded_rect(
+            surf,
+            tools_x,
+            ty,
+            sw_prev_w,
+            hex_h,
+            self.ui_rad(5, scale),
+            b1,
+            crate::modern_palette::swatch_edge(preview_col, pal.box_border),
+        );
+        let hex_focused = self.active_field == ActiveField::StartLogoHex;
+        let hex_val = if hex_focused {
+            self.field_buf.clone()
+        } else {
+            self.start_logo.custom_hex.to_ascii_uppercase()
+        };
+        let hint_str = i18n::tr("Custom color");
+        let hint_w = text.measure_width(hint_str, 10.0, scale, FontRole::UiRegular);
+        let show_hint = tools_w > sc(220);
+        let field_w = (tools_w - sw_prev_w - sc(8) - if show_hint { hint_w + sc(10) } else { 0 })
+            .max(sc(90));
+        let hex_r = Rect::new(tools_x + sw_prev_w + sc(6), ty, field_w, hex_h);
+        self.draw_text_field_clipped(
+            surf,
+            text,
+            pal,
+            scale,
+            hex_r,
+            clip,
+            &hex_val,
+            "#38bdf8",
+            true,
+            hex_focused,
+            HitTarget::StartLogoHexField,
+        );
+        if show_hint && hex_r.x + hex_r.w + sc(8) + hint_w <= tools_x + tools_w {
+            let (_, _, hlh) = text.line_metrics(10.0, scale, FontRole::UiRegular);
+            draw_txt(
+                surf,
+                text,
+                hex_r.x + hex_r.w + sc(8),
+                ty + (hex_h - hlh) / 2,
+                hint_str,
+                10.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+        }
+        ty += hex_h + sc(if compact { 6 } else { 10 });
+
+        // Quick Actions (1 clean row of 3 equal buttons): Fill All | Mirror | Reset
+        let qt_gap = sc(6);
+        let qt_w = (tools_w - qt_gap * 2) / 3;
+        let qt_h = sc(if compact { 23 } else { 28 });
+        let quick_tools: [(&str, HitTarget); 3] = [
+            (i18n::tr("Fill All"), HitTarget::StartLogoFillAll),
+            (i18n::tr("Mirror"), HitTarget::StartLogoMirror),
+            (i18n::tr("Reset"), HitTarget::StartLogoResetDefault),
+        ];
+        for (i, (lbl, tgt)) in quick_tools.into_iter().enumerate() {
+            let tr = Rect::new(tools_x + i as i32 * (qt_w + qt_gap), ty, qt_w, qt_h);
+            self.draw_pill_button_clipped(
+                surf,
+                text,
+                pal,
+                scale,
+                tr,
+                clip,
+                lbl,
+                PillStyle::Secondary,
+                true,
+                tgt,
+            );
+        }
+
+        cy = stage_r.y.max(ty + qt_h);
+        if stage_r.y + stage_r.h > cy {
+            cy = stage_r.y + stage_r.h;
+        }
+        cy += sc(if compact { 10 } else { 18 });
+
+        // 3. ONE Big, Gorgeous Live Taskbar Preview inside a calm elevated sub-card
+        let pbox_rad = self.ui_rad(8, scale);
+        let ppad = sc(if compact { 10 } else { 14 });
+        let hdr_h = sc(26);
+        let ov_h = sc(if compact { 23 } else { 26 });
+        let (_, _, cap_lh) = text.line_metrics(10.0, scale, FontRole::UiRegular);
+        let overhead_h = ppad * 2 + hdr_h + sc(10) + ov_h + sc(12) + sc(10) + cap_lh;
+        // Slim ~14–16 lpx sky peek above the 50 lpx (or 44 lpx compact) taskbar bar
+        let showcase_h = if compact { sc(58) } else { sc(66) };
+        let pbox_h = overhead_h + showcase_h;
+        let pbox = Rect::new(ix, cy, iw, pbox_h);
+        draw::fill_rounded_rect(surf, pbox.x, pbox.y, pbox.w, pbox.h, pbox_rad, pal.panel_elevated);
+        draw::stroke_rounded_rect(surf, pbox.x, pbox.y, pbox.w, pbox.h, pbox_rad, b1, pal.line);
+
+        let px = pbox.x + ppad;
+        let pw = (pbox.w - ppad * 2).max(sc(140));
+        let mut py = pbox.y + ppad;
+
+        // Clean Dark Bar | Light Bar segmented toggle right in the header
+        let bar_seg_items = [
+            (i18n::tr("Dark Bar"), dark_bar, true, HitTarget::StartLogoPreviewBarTheme(1)),
+            (i18n::tr("Light Bar"), !dark_bar, true, HitTarget::StartLogoPreviewBarTheme(0)),
+        ];
+        let seg_pad = sc(11);
+        let est_seg_w = text.measure_width(bar_seg_items[0].0, 10.5, scale, FontRole::UiBold)
+            + text.measure_width(bar_seg_items[1].0, 10.5, scale, FontRole::UiBold)
+            + seg_pad * 4
+            + sc(8);
+        let (_, _, pt_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+        let pv_title_avail = (pw - est_seg_w - sc(8)).max(sc(40));
+        let pv_title_el = text.elide_right(
+            i18n::tr("Live Taskbar Preview"),
+            pv_title_avail,
+            12.0,
+            scale,
+            FontRole::UiBold,
+        );
+        draw_txt(
+            surf,
+            text,
+            px,
+            py + (hdr_h - pt_lh) / 2,
+            &pv_title_el,
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        self.draw_segmented_pills_clipped(
+            surf,
+            text,
+            pal,
+            scale,
+            clip,
+            px + pw,
+            py,
+            hdr_h,
+            true,
+            &bar_seg_items,
+        );
+        py += hdr_h + sc(10);
+
+        // 5 Friendly State Chips: Normal | Hover | Timer | Recording | Game
+        let ov_gap = sc(5);
+        let ov_w = (pw - ov_gap * (PreviewOverlay::FRIENDLY.len() as i32 - 1))
+            / PreviewOverlay::FRIENDLY.len() as i32;
+        for (i, ov) in PreviewOverlay::FRIENDLY.into_iter().enumerate() {
+            let active = self.start_logo.preview_overlay == ov;
+            let r = Rect::new(px + i as i32 * (ov_w + ov_gap), py, ov_w, ov_h);
+            self.draw_pill_button_clipped(
+                surf,
+                text,
+                pal,
+                scale,
+                r,
+                clip,
+                ov.label(),
+                if active { PillStyle::Primary } else { PillStyle::Secondary },
+                true,
+                HitTarget::StartLogoPreviewMode(ov),
+            );
+        }
+        py += ov_h + sc(12);
+
+        // Generous Desktop-Edge Live Taskbar Showcase (1 crisp 1:1 taskbar strip!)
+        let [sbx, sby, sbw, sbh] = start_logo::render_live_taskbar_showcase(
+            surf,
+            text,
+            pal,
+            (px, py, pw, showcase_h),
+            self.ui_rad(7, scale),
+            &self.start_logo,
+            dark_bar,
+            scale,
+        );
+        self.push_hit_clipped(
+            Rect::new(sbx, sby, sbw, sbh),
+            clip,
+            HitTarget::StartLogoPreviewStripStart,
+            true,
+        );
+        py += showcase_h + sc(10);
+
+        // Friendly 1-line caption describing the live preview state
+        let cap_text = self.start_logo.preview_overlay.preview_caption(
+            self.start_logo.logo_effects,
+            self.start_logo.anim,
+            self.start_logo.hover_glow,
+        );
+        let dot_r = sc(3).max(3) as f32;
+        let dot_col = if self.start_logo.preview_overlay == PreviewOverlay::Idle {
+            pal.text_dim
+        } else {
+            pal.accent
+        };
+        draw::fill_circle(surf, (px + sc(4)) as f32, (py + cap_lh / 2) as f32, dot_r, dot_col);
+        let cap_el = text.elide_right(cap_text, (pw - sc(16)).max(40), 10.0, scale, FontRole::UiRegular);
+        draw_txt(
+            surf,
+            text,
+            px + sc(14),
+            py,
+            &cap_el,
+            10.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        cy += pbox_h + cp;
+
+        self.note_scroll_extent("start_logo_left", card, cy, self.start_left_scroll);
+        top_guard.restore(surf);
+        bot_guard.restore(surf);
+        draw::stroke_rounded_rect(surf, card.x, card.y, card.w, card.h, card_rad, b1, pal.border);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_start_logo_right_card(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &Palette,
+        scale: f32,
+        area: Rect,
+        card: Rect,
+        card_rad: i32,
+        b1: i32,
+    ) {
+        let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+        let compact = card.h < sc(520);
+        let cp = if compact { sc(10) } else { sc(16) };
+        let ro = self.gate_text.is_some();
+        draw::fill_rounded_rect(surf, card.x, card.y, card.w, card.h, card_rad, pal.panel);
+        let footer_h = if compact { sc(46) } else { sc(54) };
+        let body_card = Rect::new(card.x, card.y, card.w, (card.h - footer_h).max(sc(80)));
+        self.scroll_regions.push((body_card, "start_logo_right"));
+
+        let top_guard = draw::SavedBand::save(surf, card.x, area.y, card.w, card.y - area.y + sc(8));
+
+        let clip = Rect::new(
+            card.x + b1,
+            card.y + sc(8),
+            (card.w - b1 * 2).max(10),
+            (card.h - footer_h - sc(10)).max(10),
+        );
+        let ix = card.x + cp;
+        let iw = (card.w - cp * 2).max(sc(180));
+        let mut cy = card.y + cp - self.start_right_scroll;
+        let dark_bar = self.start_logo.preview_bar_dark.unwrap_or(!pal.is_light);
+
+        // Card 1 — Quick Styles (9 curated presets in a crisp 3×3 grid)
+        let (_, _, h_lh) = text.line_metrics(14.5, scale, FontRole::UiBold);
+        let cnt_lbl = format!(
+            "{} {}",
+            START_LOGO_PRESETS.len(),
+            i18n::tr("Presets").to_lowercase()
+        );
+        let cw_b = text.measure_width(&cnt_lbl, 9.5, scale, FontRole::UiBold) + sc(14);
+        let qs_el = text.elide_right(
+            i18n::tr("Quick Styles"),
+            (iw - cw_b - sc(8)).max(sc(60)),
+            14.5,
+            scale,
+            FontRole::UiBold,
+        );
+        draw_txt(
+            surf,
+            text,
+            ix,
+            cy,
+            &qs_el,
+            14.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        let bh_b = sc(18);
+        let (_, _, clh_b) = text.line_metrics(9.5, scale, FontRole::UiBold);
+        draw::fill_rounded_rect(
+            surf,
+            ix + iw - cw_b,
+            cy + (h_lh - bh_b) / 2,
+            cw_b,
+            bh_b,
+            self.pill_rad(bh_b),
+            pal.chip_bg,
+        );
+        draw_txt(
+            surf,
+            text,
+            ix + iw - cw_b + sc(7),
+            cy + (h_lh - clh_b) / 2,
+            &cnt_lbl,
+            9.5,
+            scale,
+            FontRole::UiBold,
+            pal.text_dim,
+        );
+        cy += h_lh + sc(if compact { 6 } else { 10 });
+
+        let pcols = 3i32;
+        let pgap = if compact || iw < sc(400) { sc(5) } else { sc(8) };
+        let pcard_w = (iw - pgap * (pcols - 1)) / pcols;
+        let pcard_h = if compact || iw < sc(400) { sc(44) } else { sc(60) };
+        let pcard_rad = self.ui_rad(8, scale);
+        let (_, _, pt_lh) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        let (_, _, ps_lh) = text.line_metrics(9.5, scale, FontRole::UiRegular);
+
+        for (i, preset) in START_LOGO_PRESETS.iter().enumerate() {
+            let row = i as i32 / pcols;
+            let col = i as i32 % pcols;
+            let pr = Rect::new(
+                ix + col * (pcard_w + pgap),
+                cy + row * (pcard_h + pgap),
+                pcard_w,
+                pcard_h,
+            );
+            let sel = self.start_logo.selected_preset == Some(i);
+            let tgt = HitTarget::StartLogoPreset(i);
+            let hov = self.hover.as_ref() == Some(&tgt);
+            let bg = if sel {
+                pal.tile_sel
+            } else if hov {
+                pal.tile_hover
+            } else {
+                pal.panel_elevated
+            };
+            let bd = if sel {
+                pal.accent
+            } else if hov {
+                pal.field_border
+            } else {
+                pal.border
+            };
+            draw::fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, pcard_rad, bg);
+            draw::stroke_rounded_rect(
+                surf,
+                pr.x,
+                pr.y,
+                pr.w,
+                pr.h,
+                pcard_rad,
+                if sel { (b1 * 2).max(2) } else { b1 },
+                bd,
+            );
+
+            // Strict 90° sharp 3×3 thumbnail (`rx = 0`)
+            let th_sz = if pcard_h <= sc(46) { sc(28) } else { sc(42) };
+            let th_pad = if pcard_h <= sc(46) { sc(6) } else { sc(9) };
+            let th_x = pr.x + th_pad;
+            let th_y = pr.y + (pr.h - th_sz) / 2;
+            start_logo::draw_preset_tile_emblem(
+                surf,
+                (th_x, th_y, th_sz, th_sz),
+                preset,
+                dark_bar,
+                pal.accent,
+            );
+            surf.stroke_rect(th_x, th_y, th_sz, th_sz, b1, pal.line);
+
+            let tx = th_x + th_sz + th_pad;
+            let taw = (pr.x + pr.w - tx - sc(6)).max(sc(24));
+            let name_el = text.elide_right(i18n::tr(preset.name), taw, 10.5, scale, FontRole::UiBold);
+            let tag_el = text.elide_right(i18n::tr(preset.tagline), taw, 9.5, scale, FontRole::UiRegular);
+            let text_block_h = pt_lh + sc(2) + ps_lh;
+            let ty0 = pr.y + (pr.h - text_block_h) / 2;
+            draw_txt(surf, text, tx, ty0, &name_el, 10.5, scale, FontRole::UiBold, pal.text);
+            draw_txt(
+                surf,
+                text,
+                tx,
+                ty0 + pt_lh + sc(2),
+                &tag_el,
+                9.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+            self.push_hit_clipped(pr, clip, tgt, true);
+        }
+        let prows = (START_LOGO_PRESETS.len() as i32 + pcols - 1) / pcols;
+        cy += prows * (pcard_h + pgap) + sc(if compact { 6 } else { 14 });
+
+        // Card 2 — Glow & Animation (Only 4 friendly controls!)
+        let box_rad = self.ui_rad(8, scale);
+        let bpad = sc(if compact { 8 } else { 14 });
+        let g_gap1 = sc(if compact { 6 } else { 12 });
+        let g_gap2 = sc(if compact { 6 } else { 14 });
+        let row1_h = sc(if compact { 24 } else { 28 });
+        let sl_h = sc(if compact { 20 } else { 22 });
+        let row3_h = sc(if compact { 24 } else { 28 });
+        let row4_h = sc(if compact { 28 } else { 32 });
+        let (_, _, s_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+        let (_, _, row_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        let (_, _, sub_lh) = text.line_metrics(9.5, scale, FontRole::UiRegular);
+
+        let eff_h = bpad * 2 + s_lh + g_gap1 + row1_h + g_gap1 + sl_h + g_gap2 + row3_h + g_gap2 + row4_h;
+        let eff_r = Rect::new(ix, cy, iw, eff_h);
+        draw::fill_rounded_rect(surf, eff_r.x, eff_r.y, eff_r.w, eff_r.h, box_rad, pal.panel_elevated);
+        draw::stroke_rounded_rect(surf, eff_r.x, eff_r.y, eff_r.w, eff_r.h, box_rad, b1, pal.line);
+
+        let ex = eff_r.x + bpad;
+        let ew = (eff_r.w - bpad * 2).max(sc(140));
+        let mut ey = eff_r.y + bpad;
+        draw_txt(
+            surf,
+            text,
+            ex,
+            ey,
+            i18n::tr("Glow & Animation"),
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        ey += s_lh + g_gap1;
+
+        // Control 1: Hover Glow toggle + Glow Color swatch
+        let gc_rgb = self.start_logo.hover_glow_colour.resolve_rgb(pal.accent);
+        let gc_name = self.start_logo.hover_glow_colour.label();
+        let gc_tw = text.measure_width(&gc_name, 10.5, scale, FontRole::UiBold);
+        let gc_pill_w = (gc_tw + sc(30)).clamp(sc(84), (ew * 42 / 100).max(sc(84)));
+        let gc_pill_h = sc(24);
+        let gc_r = Rect::new(ex + ew - gc_pill_w, ey + (row1_h - gc_pill_h) / 2, gc_pill_w, gc_pill_h);
+
+        let sw_w = sc(36);
+        let sw_h = sc(19);
+        let hg_lbl = i18n::tr("Hover Glow");
+        let hg_max_w = (gc_r.x - ex - sw_w - sc(18)).max(sc(40));
+        let hg_el = text.elide_right(hg_lbl, hg_max_w, 10.5, scale, FontRole::UiRegular);
+        let hg_lw = text.measure_width(&hg_el, 10.5, scale, FontRole::UiRegular);
+        draw_txt(
+            surf,
+            text,
+            ex,
+            ey + (row1_h - row_lh) / 2,
+            &hg_el,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        self.draw_toggle_switch(
+            surf,
+            pal,
+            scale,
+            Rect::new(ex + hg_lw + sc(10), ey + (row1_h - sw_h) / 2, sw_w, sw_h),
+            self.start_logo.hover_glow,
+            true,
+            HitTarget::StartLogoToggleHoverGlow,
+        );
+
+        let gc_hov = self.hover.as_ref() == Some(&HitTarget::StartLogoCycleHoverColor);
+        draw::fill_rounded_rect(
+            surf,
+            gc_r.x,
+            gc_r.y,
+            gc_r.w,
+            gc_r.h,
+            self.pill_rad(gc_pill_h),
+            if gc_hov { pal.hover } else { pal.panel },
+        );
+        draw::stroke_rounded_rect(
+            surf,
+            gc_r.x,
+            gc_r.y,
+            gc_r.w,
+            gc_r.h,
+            self.pill_rad(gc_pill_h),
+            b1,
+            if gc_hov { pal.accent } else { pal.border },
+        );
+        let sw_box = sc(11);
+        draw::fill_rounded_rect(
+            surf,
+            gc_r.x + sc(8),
+            gc_r.y + (gc_pill_h - sw_box) / 2,
+            sw_box,
+            sw_box,
+            self.ui_rad(3, scale),
+            gc_rgb,
+        );
+        draw::stroke_rounded_rect(
+            surf,
+            gc_r.x + sc(8),
+            gc_r.y + (gc_pill_h - sw_box) / 2,
+            sw_box,
+            sw_box,
+            self.ui_rad(3, scale),
+            b1,
+            crate::modern_palette::swatch_edge(gc_rgb, pal.box_border),
+        );
+        let (_, _, glh) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        let gc_txt_el = text.elide_right(&gc_name, (gc_r.w - sc(27)).max(sc(20)), 10.5, scale, FontRole::UiBold);
+        draw_txt(
+            surf,
+            text,
+            gc_r.x + sc(23),
+            gc_r.y + (gc_pill_h - glh) / 2,
+            &gc_txt_el,
+            10.5,
+            scale,
+            FontRole::UiBold,
+            if self.start_logo.hover_glow { pal.text } else { pal.text_dim },
+        );
+        self.push_hit_clipped(gc_r, clip, HitTarget::StartLogoCycleHoverColor, true);
+
+        let g_lbl = i18n::tr("Glow Color");
+        let g_lw = text.measure_width(g_lbl, 10.0, scale, FontRole::UiRegular);
+        let left_end = ex + hg_lw + sc(10) + sw_w + sc(12);
+        if gc_r.x - g_lw - sc(8) >= left_end {
+            let (_, _, gl_lh) = text.line_metrics(10.0, scale, FontRole::UiRegular);
+            draw_txt(
+                surf,
+                text,
+                gc_r.x - g_lw - sc(8),
+                ey + (row1_h - gl_lh) / 2,
+                g_lbl,
+                10.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+        }
+        ey += row1_h + g_gap1;
+
+        // Control 2: Strength slider (0–100%)
+        let g_frac = self.start_logo.hover_glow_strength as f32 / 100.0;
+        self.draw_start_pct_slider(
+            surf,
+            text,
+            pal,
+            scale,
+            clip,
+            Rect::new(ex, ey, ew, sl_h),
+            i18n::tr("Strength"),
+            &format!("{}%", self.start_logo.hover_glow_strength),
+            g_frac,
+            self.start_logo.hover_glow || self.start_logo.pattern_glow_on,
+            HitTarget::StartLogoGlowStrengthSlider,
+        );
+        ey += sl_h + g_gap2;
+
+        // Control 3: Motion segmented pill (Off | Pulse | Breathe)
+        let motion_lbl = i18n::tr("Motion");
+        let motion_items: Vec<(&str, bool, bool, HitTarget)> = StartLogoAnim::ALL
+            .into_iter()
+            .map(|m| (m.label(), self.start_logo.anim == m, true, HitTarget::StartLogoAnimMode(m)))
+            .collect();
+        let seg_pad = sc(11);
+        let seg_est_w: i32 = motion_items
+            .iter()
+            .map(|(l, ..)| text.measure_width(l, 10.5, scale, FontRole::UiBold) + seg_pad * 2)
+            .sum::<i32>()
+            + sc(10);
+        let motion_el = text.elide_right(
+            motion_lbl,
+            (ew - seg_est_w - sc(8)).max(sc(30)),
+            10.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        draw_txt(
+            surf,
+            text,
+            ex,
+            ey + (row3_h - row_lh) / 2,
+            &motion_el,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        self.draw_segmented_pills_clipped(
+            surf,
+            text,
+            pal,
+            scale,
+            clip,
+            ex + ew,
+            ey,
+            row3_h,
+            true,
+            &motion_items,
+        );
+        ey += row3_h + g_gap2;
+
+        // Control 4: Live Reactions toggle ("React to timers, recording & mic")
+        let lr_avail = (ew - sw_w - sc(12)).max(sc(80));
+        let lr_title = i18n::tr("Live Reactions");
+        let lr_sub = text.elide_right(
+            &i18n::tr_dyn("React to timers, recording & mic"),
+            lr_avail,
+            9.5,
+            scale,
+            FontRole::UiRegular,
+        );
+        let (_, _, lr_lh) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        draw_txt(
+            surf,
+            text,
+            ex,
+            ey,
+            lr_title,
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        draw_txt(
+            surf,
+            text,
+            ex,
+            ey + lr_lh + sc(1),
+            &lr_sub,
+            9.5,
+            scale,
+            FontRole::UiRegular,
+            pal.text_dim,
+        );
+        self.draw_toggle_switch(
+            surf,
+            pal,
+            scale,
+            Rect::new(ex + ew - sw_w, ey + (row4_h - sw_h) / 2, sw_w, sw_h),
+            self.start_logo.logo_effects,
+            true,
+            HitTarget::StartLogoToggleEffects,
+        );
+
+        cy += eff_h + sc(if compact { 8 } else { 14 });
+
+        // Collapsible Disclosure Row: Advanced: App-Specific Rules ▸ (collapsed by default)
+        let adv_h = sc(if compact { 30 } else { 36 });
+        let adv_r = Rect::new(ix, cy, iw, adv_h);
+        let adv_hov = self.hover.as_ref() == Some(&HitTarget::StartLogoToggleAdvanced);
+        draw::fill_rounded_rect(
+            surf,
+            adv_r.x,
+            adv_r.y,
+            adv_r.w,
+            adv_r.h,
+            box_rad,
+            if adv_hov { pal.hover } else { pal.panel_elevated },
+        );
+        draw::stroke_rounded_rect(
+            surf,
+            adv_r.x,
+            adv_r.y,
+            adv_r.w,
+            adv_r.h,
+            box_rad,
+            b1,
+            if adv_hov || self.start_logo_advanced_open { pal.border } else { pal.line },
+        );
+        let adv_lbl = i18n::tr(if self.start_logo_advanced_open {
+            "Advanced: App-Specific Rules ▾"
+        } else {
+            "Advanced: App-Specific Rules ▸"
+        });
+        let (_, _, adv_lh) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        let has_active_rule =
+            self.start_logo.bind_rule_enabled && !self.start_logo.rule_value.trim().is_empty();
+        let badge_reserve = if has_active_rule { sc(124) } else { sc(16) };
+        let adv_el = text.elide_right(
+            adv_lbl,
+            (adv_r.w - badge_reserve).max(sc(80)),
+            10.5,
+            scale,
+            FontRole::UiBold,
+        );
+        let adv_lw = text.measure_width(&adv_el, 10.5, scale, FontRole::UiBold);
+        draw_txt(
+            surf,
+            text,
+            adv_r.x + sc(12),
+            adv_r.y + (adv_h - adv_lh) / 2,
+            &adv_el,
+            10.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
+        if has_active_rule {
+            let badge_txt = format!("{}: {}", i18n::tr("Active"), self.start_logo.rule_value.trim());
+            let bw = (text.measure_width(&badge_txt, 9.5, scale, FontRole::UiBold) + sc(14)).min(sc(120));
+            let bh = sc(18);
+            let bx = adv_r.x + adv_r.w - bw - sc(10);
+            let by = adv_r.y + (adv_h - bh) / 2;
+            draw::fill_rounded_rect(surf, bx, by, bw, bh, self.pill_rad(bh), pal.accent_soft);
+            let b_el = text.elide_right(&badge_txt, bw - sc(10), 9.5, scale, FontRole::UiBold);
+            draw_txt(
+                surf,
+                text,
+                bx + sc(6),
+                by + (bh - sub_lh) / 2,
+                &b_el,
+                9.5,
+                scale,
+                FontRole::UiBold,
+                pal.accent,
+            );
+        } else {
+            let hint_avail = adv_r.w - adv_lw - sc(36);
+            if hint_avail >= sc(48) {
+                let raw_hint = i18n::tr(if adv_r.w >= sc(460) {
+                    "e.g. Crimson logo while OBS or Steam is running"
+                } else {
+                    "e.g. Crimson while OBS runs"
+                });
+                let hint_el = text.elide_right(raw_hint, hint_avail, 9.5, scale, FontRole::UiRegular);
+                let ow = text.measure_width(&hint_el, 9.5, scale, FontRole::UiRegular);
+                draw_txt(
+                    surf,
+                    text,
+                    adv_r.x + adv_r.w - ow - sc(12),
+                    adv_r.y + (adv_h - sub_lh) / 2,
+                    &hint_el,
+                    9.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
+        }
+        self.push_hit_clipped(adv_r, clip, HitTarget::StartLogoToggleAdvanced, true);
+        cy += adv_h;
+
+        if self.start_logo_advanced_open {
+            cy += sc(8);
+            let rw_est = (iw - bpad * 2).max(sc(140));
+            let preserved = self.start_logo.existing_rules.len();
+            let pnote = if preserved == 0 {
+                String::new()
+            } else {
+                format!("{preserved} {}", i18n::tr("Saved").to_lowercase())
+            };
+            let pn_w = if pnote.is_empty() {
+                0
+            } else {
+                text.measure_width(&pnote, 9.5, scale, FontRole::UiRegular) + sc(8)
+            };
+            let qp_lbl = i18n::tr("Examples:");
+            let qp_w = text.measure_width(qp_lbl, 9.5, scale, FontRole::UiRegular);
+            let mut ex_positions: Vec<(usize, i32, i32, i32, &str)> = Vec::with_capacity(RULE_EXAMPLES.len());
+            let mut sim_x = if rw_est >= sc(380) { qp_w + sc(6) } else { 0 };
+            let mut sim_y = 0i32;
+            let ex_h = sc(22);
+            let ex_vgap = sc(6);
+            for (i, ex) in RULE_EXAMPLES.iter().enumerate() {
+                let ex_lbl = i18n::tr(ex.label);
+                let qw = (text.measure_width(ex_lbl, 10.5, scale, FontRole::UiRegular) + sc(14)).min(rw_est);
+                if sim_x > 0 && sim_x + qw > rw_est {
+                    sim_x = 0;
+                    sim_y += ex_h + ex_vgap;
+                }
+                ex_positions.push((i, sim_x, sim_y, qw, ex_lbl));
+                sim_x += qw + sc(5);
+            }
+            let pnote_on_same_row = !pnote.is_empty() && sim_x + pn_w <= rw_est;
+            let ex_block_h = if pnote.is_empty() || pnote_on_same_row {
+                sim_y + ex_h
+            } else {
+                sim_y + ex_h + ex_vgap + sub_lh
+            };
+            let rule_h = bpad * 2 + sc(22) + sc(10) + sc(24) + sc(10) + ex_block_h;
+            let rule_r = Rect::new(ix, cy, iw, rule_h);
+            draw::fill_rounded_rect(surf, rule_r.x, rule_r.y, rule_r.w, rule_r.h, box_rad, pal.panel_elevated);
+            draw::stroke_rounded_rect(surf, rule_r.x, rule_r.y, rule_r.w, rule_r.h, box_rad, b1, pal.line);
+
+            let rx = rule_r.x + bpad;
+            let rw = (rule_r.w - bpad * 2).max(sc(140));
+            let mut ry = rule_r.y + bpad;
+
+            let enable_lbl = i18n::tr(if rw >= sc(360) {
+                "Use this logo automatically"
+            } else {
+                "Auto-switch"
+            });
+            let enable_el = text.elide_right(
+                enable_lbl,
+                (rw - sw_w - sc(12)).max(sc(60)),
+                10.5,
+                scale,
+                FontRole::UiBold,
+            );
+            let elw = text.measure_width(&enable_el, 10.5, scale, FontRole::UiBold);
+            draw_txt(
+                surf,
+                text,
+                rx,
+                ry + (sc(22) - row_lh) / 2,
+                &enable_el,
+                10.5,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            );
+            self.draw_toggle_switch(
+                surf,
+                pal,
+                scale,
+                Rect::new(rx + rw - sw_w, ry + (sc(22) - sw_h) / 2, sw_w, sw_h),
+                self.start_logo.bind_rule_enabled,
+                true,
+                HitTarget::StartLogoToggleBindRule,
+            );
+            let when_lbl = self.start_logo.rule_when.label();
+            let when_w = text.measure_width(when_lbl, 10.5, scale, FontRole::UiRegular) + sc(18);
+            if rx + elw + sc(8) + when_w <= rx + rw - sw_w - sc(8) {
+                self.draw_pill_button_clipped(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    Rect::new(rx + rw - sw_w - sc(8) - when_w, ry, when_w, sc(22)),
+                    clip,
+                    when_lbl,
+                    PillStyle::Secondary,
+                    self.start_logo.bind_rule_enabled,
+                    HitTarget::StartLogoRuleWhenToggle,
+                );
+            }
+            ry += sc(22) + sc(10);
+
+            // Friendly Match By pills ("App Name" | "Command" | "Window") + App name input
+            let by_gap = sc(4);
+            let min_val_w = sc(74);
+            let max_by_tot = (rw - by_gap * 2 - sc(8) - min_val_w).max(sc(90));
+            let mut by_ws: Vec<i32> = StartRuleBy::ALL
+                .iter()
+                .map(|b| text.measure_width(b.label(), 10.5, scale, FontRole::UiBold) + sc(16))
+                .collect();
+            let mut by_tot = by_ws.iter().sum::<i32>() + by_gap * (by_ws.len() as i32 - 1);
+            if by_tot > max_by_tot {
+                let target_sum = (max_by_tot - by_gap * (by_ws.len() as i32 - 1)).max(sc(72));
+                let cur_sum: i32 = by_ws.iter().sum::<i32>().max(1);
+                by_ws = by_ws
+                    .iter()
+                    .map(|&bw| ((bw as i64 * target_sum as i64 / cur_sum as i64) as i32).max(sc(24)))
+                    .collect();
+                by_tot = by_ws.iter().sum::<i32>() + by_gap * (by_ws.len() as i32 - 1);
+            }
+            let mut bx_cur = rx;
+            for (by_kind, bw) in StartRuleBy::ALL.into_iter().zip(by_ws) {
+                let active = self.start_logo.rule_by == by_kind;
+                self.draw_pill_button_clipped(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    Rect::new(bx_cur, ry, bw, sc(24)),
+                    clip,
+                    by_kind.label(),
+                    if active { PillStyle::Primary } else { PillStyle::Secondary },
+                    true,
+                    HitTarget::StartLogoRuleMatchBy(by_kind),
+                );
+                bx_cur += bw + by_gap;
+            }
+            let val_x = rx + by_tot + sc(8);
+            let val_w = (rx + rw - val_x).max(sc(60));
+            let rule_focused = self.active_field == ActiveField::StartLogoRuleValue;
+            let rule_disp = if rule_focused {
+                self.field_buf.clone()
+            } else {
+                self.start_logo.rule_value.clone()
+            };
+            self.draw_text_field_clipped(
+                surf,
+                text,
+                pal,
+                scale,
+                Rect::new(val_x, ry, val_w, sc(24)),
+                clip,
+                &rule_disp,
+                i18n::tr("e.g. steam, obs, discord"),
+                true,
+                rule_focused,
+                HitTarget::StartLogoRuleValueField,
+            );
+            ry += sc(24) + sc(10);
+
+            // 1-click Example Presets (wrap cleanly across rows) + optional preserved rules note
+            if rw >= sc(380) {
+                draw_txt(
+                    surf,
+                    text,
+                    rx,
+                    ry + (sc(22) - sub_lh) / 2,
+                    qp_lbl,
+                    9.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
+            for &(i, px_off, py_off, qw, ex_lbl) in &ex_positions {
+                let ex = &RULE_EXAMPLES[i];
+                let is_active = self.start_logo.bind_rule_enabled
+                    && self.start_logo.rule_value.eq_ignore_ascii_case(ex.value)
+                    && self.start_logo.selected_preset == Some(ex.preset_idx);
+                self.draw_pill_button_clipped(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    Rect::new(rx + px_off, ry + py_off, qw, ex_h),
+                    clip,
+                    ex_lbl,
+                    if is_active { PillStyle::OutlineAccent } else { PillStyle::Secondary },
+                    true,
+                    HitTarget::StartLogoQuickRule(i),
+                );
+            }
+            if !pnote.is_empty() {
+                let tw = text.measure_width(&pnote, 9.5, scale, FontRole::UiRegular);
+                let py_note = if pnote_on_same_row {
+                    ry + sim_y + (ex_h - sub_lh) / 2
+                } else {
+                    ry + sim_y + ex_h + ex_vgap
+                };
+                draw_txt(
+                    surf,
+                    text,
+                    rx + rw - tw,
+                    py_note,
+                    &pnote,
+                    9.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
+            cy += rule_h;
+        }
+        cy += cp;
+
+        self.note_scroll_extent("start_logo_right", body_card, cy, self.start_right_scroll);
+        top_guard.restore(surf);
+
+        // Clear Pinned Bottom Action Bar (Ready / Unsaved changes + Revert + Apply to Taskbar)
+        let foot_y = card.y + card.h - footer_h;
+        draw::fill_rounded_rect(surf, card.x, foot_y, card.w, footer_h, card_rad, pal.panel);
+        surf.fill_rect(card.x + b1, foot_y, card.w - b1 * 2, footer_h / 2, pal.panel);
+        surf.fill_rect(ix, foot_y, iw, b1, pal.line);
+
+        let act_h = sc(32);
+        let act_y = foot_y + (footer_h - act_h) / 2;
+        let revert_lbl = i18n::tr("Revert");
+        let apply_lbl = i18n::tr("Apply to Taskbar");
+        let mut revert_w = (text.measure_width(revert_lbl, 11.0, scale, FontRole::UiRegular) + sc(24)).max(sc(72));
+        let mut apply_w = (text.measure_width(apply_lbl, 11.0, scale, FontRole::UiBold) + sc(26)).max(sc(120));
+        let max_btns = (iw - sc(56)).max(sc(140));
+        if revert_w + sc(8) + apply_w > max_btns {
+            let req = (revert_w + apply_w).max(1);
+            revert_w = (revert_w * (max_btns - sc(8)) / req).max(sc(56));
+            apply_w = (max_btns - sc(8) - revert_w).max(sc(80));
+        }
+        let apply_x = ix + iw - apply_w;
+        let revert_x = apply_x - sc(8) - revert_w;
+
+        let (dot_col, dirty_txt, txt_col) = if ro {
+            (pal.text_dim, i18n::tr("Preview only"), pal.text_dim)
+        } else if self.start_logo.dirty {
+            (pal.accent, i18n::tr("Unsaved changes"), pal.text)
+        } else {
+            (pal.good, i18n::tr("Ready"), pal.text_dim)
+        };
+        let dot_r = sc(4).max(3) as f32;
+        draw::fill_circle(
+            surf,
+            (ix + sc(5)) as f32,
+            (act_y + act_h / 2) as f32,
+            dot_r,
+            dot_col,
+        );
+        let max_status_w = (revert_x - ix - sc(22)).max(sc(20));
+        let el_st = text.elide_right(dirty_txt, max_status_w, 10.5, scale, FontRole::UiRegular);
+        let (_, _, st_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        draw_txt(
+            surf,
+            text,
+            ix + sc(16),
+            act_y + (act_h - st_lh) / 2,
+            &el_st,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            txt_col,
+        );
+
+        let foot_clip = Rect::new(card.x, foot_y, card.w, footer_h);
+        self.draw_pill_button_clipped(
+            surf,
+            text,
+            pal,
+            scale,
+            Rect::new(revert_x, act_y, revert_w, act_h),
+            foot_clip,
+            revert_lbl,
+            PillStyle::Secondary,
+            true,
+            HitTarget::StartLogoReload,
+        );
+        self.draw_pill_button_clipped(
+            surf,
+            text,
+            pal,
+            scale,
+            Rect::new(apply_x, act_y, apply_w, act_h),
+            foot_clip,
+            apply_lbl,
+            PillStyle::Primary,
+            !ro,
+            HitTarget::StartLogoApply,
+        );
+        draw::stroke_rounded_rect(surf, card.x, card.y, card.w, card.h, card_rad, b1, pal.border);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_segmented_pills_clipped(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &Palette,
+        scale: f32,
+        clip: Rect,
+        anchor_x: i32,
+        y: i32,
+        h: i32,
+        right_align: bool,
+        items: &[(&str, bool, bool, HitTarget)],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+        let b1 = (1.0 * scale).round().max(1.0) as i32;
+        let seg_px = 10.5_f32;
+        let (_, _, slh) = text.line_metrics(seg_px, scale, FontRole::UiBold);
+        let seg_pad = sc(11);
+        let track_pad = sc(3);
+        let seg_gap = sc(2);
+        let ws: Vec<i32> = items
+            .iter()
+            .map(|(lbl, _, _, _)| text.measure_width(lbl, seg_px, scale, FontRole::UiBold) + seg_pad * 2)
+            .collect();
+        let track_w = ws.iter().sum::<i32>() + seg_gap * (items.len() as i32 - 1) + track_pad * 2;
+        let track_x = if right_align { anchor_x - track_w } else { anchor_x };
+        let track_rad = self.pill_rad(h);
+        draw::fill_rounded_rect(surf, track_x, y, track_w, h, track_rad, pal.panel);
+        draw::stroke_rounded_rect(surf, track_x, y, track_w, h, track_rad, b1, pal.line);
+
+        let mut sx = track_x + track_pad;
+        for ((lbl, active, enabled, tgt), seg_w) in items.iter().zip(ws) {
+            let sr = Rect::new(sx, y + track_pad, seg_w, h - track_pad * 2);
+            let seg_rad = self.pill_rad(sr.h);
+            let hov = *enabled && self.hover.as_ref() == Some(tgt);
+            if *active {
+                draw::fill_rounded_rect(
+                    surf,
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    seg_rad,
+                    if *enabled { pal.accent } else { pal.button_disabled },
+                );
+            } else if hov {
+                draw::fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, seg_rad, pal.hover);
+            }
+            let role = if *active { FontRole::UiBold } else { FontRole::UiRegular };
+            let tw = text.measure_width(lbl, seg_px, scale, role);
+            draw_txt(
+                surf,
+                text,
+                sr.x + (sr.w - tw) / 2,
+                sr.y + (sr.h - slh) / 2,
+                lbl,
+                seg_px,
+                scale,
+                role,
+                if !*enabled {
+                    pal.text_disabled
+                } else if *active {
+                    pal.accent_ink
+                } else if hov {
+                    pal.text
+                } else {
+                    pal.text_dim
+                },
+            );
+            self.push_hit_clipped(sr, clip, tgt.clone(), *enabled);
+            sx += seg_w + seg_gap;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_start_pct_slider(
+        &mut self,
+        surf: &mut ShmSurface,
+        text: &mut TextEngine,
+        pal: &Palette,
+        scale: f32,
+        clip: Rect,
+        r: Rect,
+        label: &str,
+        readout: &str,
+        frac: f32,
+        enabled: bool,
+        target: HitTarget,
+    ) -> Rect {
+        let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
+        let b1 = (1.0 * scale).round().max(1.0) as i32;
+        let frac = frac.clamp(0.0, 1.0);
+        let lbl_w = text
+            .measure_width(label, 10.5, scale, FontRole::UiRegular)
+            .max(sc(42))
+            + sc(8);
+        let val_w = (text.measure_width("100%", 10.0, scale, FontRole::UiBold) + sc(6)).max(sc(38));
+        let (_, _, lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        draw_txt(
+            surf,
+            text,
+            r.x,
+            r.y + (r.h - lh) / 2,
+            label,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            if enabled { pal.text_dim } else { pal.text_disabled },
+        );
+        let sl_r = Rect::new(
+            r.x + lbl_w,
+            r.y,
+            (r.w - lbl_w - val_w - sc(6)).max(sc(60)),
+            r.h,
+        );
+        let track_h = sc(6);
+        let track_y = sl_r.y + (sl_r.h - track_h) / 2;
+        let track_rad = self.pill_rad(track_h);
+        draw::fill_rounded_rect(surf, sl_r.x, track_y, sl_r.w, track_h, track_rad, pal.chip_bg);
+        let fill_w = ((sl_r.w as f32) * frac).round() as i32;
+        if fill_w > 0 {
+            draw::fill_rounded_rect(
+                surf,
+                sl_r.x,
+                track_y,
+                fill_w.max(sc(4)),
+                track_h,
+                track_rad,
+                if enabled { pal.accent } else { pal.button_disabled },
+            );
+        }
+        draw::stroke_rounded_rect(surf, sl_r.x, track_y, sl_r.w, track_h, track_rad, b1, pal.border);
+
+        let kr = sc(6) as f32;
+        let kx = sl_r.x as f32 + kr + (sl_r.w as f32 - kr * 2.0).max(0.0) * frac;
+        let ky = sl_r.y as f32 + sl_r.h as f32 * 0.5;
+        if self.live_ui_style.is_modern() {
+            draw::fill_circle(surf, kx, ky, kr, if enabled { (255, 255, 255) } else { pal.text_disabled });
+            draw::stroke_circle(
+                surf,
+                kx,
+                ky,
+                kr,
+                (1.5 * scale).max(1.5),
+                if enabled { pal.accent } else { pal.border },
+            );
+        } else {
+            let ksz = sc(10);
+            surf.fill_rect(
+                (kx - ksz as f32 * 0.5).round() as i32,
+                (ky - ksz as f32 * 0.5).round() as i32,
+                ksz,
+                ksz,
+                if enabled { (255, 255, 255) } else { pal.text_disabled },
+            );
+            surf.stroke_rect(
+                (kx - ksz as f32 * 0.5).round() as i32,
+                (ky - ksz as f32 * 0.5).round() as i32,
+                ksz,
+                ksz,
+                b1,
+                if enabled { pal.accent } else { pal.border },
+            );
+        }
+
+        let rtw = text.measure_width(readout, 10.0, scale, FontRole::UiBold);
+        draw_txt(
+            surf,
+            text,
+            r.x + r.w - rtw,
+            r.y + (r.h - lh) / 2,
+            readout,
+            10.0,
+            scale,
+            FontRole::UiBold,
+            if enabled { pal.text } else { pal.text_disabled },
+        );
+        self.push_hit_clipped(sl_r, clip, target, enabled);
+        sl_r
+    }
+
+    // -----------------------------------------------------------------------
     // Page 1: Themes & Presets (Visual Theme Gallery + Icon Look Studio + Inspector)
     // -----------------------------------------------------------------------
     fn render_presets_page(
@@ -1162,19 +2875,20 @@ impl StudioView {
 
         // Section 1 Header: Theme Gallery
         if cy + sc(26) > main_r.y && cy < main_r.y + main_r.h {
+            let tg_lbl = i18n::tr("Theme Gallery");
             draw_txt(
                 surf,
                 text,
                 main_r.x,
                 cy,
-                "Theme Gallery",
+                tg_lbl,
                 14.0,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
-            let gw = text.measure_width("Theme Gallery", 14.0, scale, FontRole::UiBold);
-            let sub = "One-click looks · Automatic backup before apply";
+            let gw = text.measure_width(tg_lbl, 14.0, scale, FontRole::UiBold);
+            let sub = i18n::tr("One-click looks · Automatic backup before apply");
             let sub_avail = (main_r.w - gw - sc(14)).max(0);
             if sub_avail > sc(120) {
                 let sub_el = text.elide_right(sub, sub_avail, 11.0, scale, FontRole::UiRegular);
@@ -1245,7 +2959,7 @@ impl StudioView {
 
                 // Active emerald green pill badge in top-right of mockup
                 if is_active {
-                    let badge_txt = "Active";
+                    let badge_txt = i18n::tr("Active");
                     let btw = text.measure_width(badge_txt, 9.5, scale, FontRole::UiBold);
                     let (_, _, blh) = text.line_metrics(9.5, scale, FontRole::UiBold);
                     let bw = btw + sc(20);
@@ -1279,11 +2993,13 @@ impl StudioView {
 
                 // Card Footer: Title + 1-click Apply pill + Friendly 1-line description
                 let foot_y = mock_r.y + mock_r.h + sc(8);
-                let apply_w = sc(54);
+                let apply_lbl = i18n::tr("Apply");
+                let apply_w = (text.measure_width(apply_lbl, 11.0, scale, FontRole::UiBold) + sc(22))
+                    .clamp(sc(54), ((cr.w - mpad * 2) * 48 / 100).max(sc(54)));
                 let apply_h = sc(22);
                 let apply_r = Rect::new(cr.x + cr.w - mpad - apply_w, foot_y - sc(1), apply_w, apply_h);
                 let title_avail = (apply_r.x - (cr.x + mpad) - sc(6)).max(sc(40));
-                let title_el = text.elide_right(card.title, title_avail, 12.0, scale, FontRole::UiBold);
+                let title_el = text.elide_right(i18n::tr(card.title), title_avail, 12.0, scale, FontRole::UiBold);
                 draw_txt(
                     surf,
                     text,
@@ -1309,7 +3025,7 @@ impl StudioView {
                     scale,
                     apply_r,
                     main_r,
-                    "Apply",
+                    apply_lbl,
                     apply_style,
                     !ro,
                     HitTarget::ThemeCardApply(i),
@@ -1318,7 +3034,7 @@ impl StudioView {
                 // 1-line friendly description
                 let desc_y = foot_y + sc(25);
                 let desc_el = text.elide_right(
-                    card.desc,
+                    i18n::tr(card.desc),
                     cr.w - mpad * 2,
                     10.5,
                     scale,
@@ -1345,26 +3061,40 @@ impl StudioView {
         if !families.is_empty() {
             let sec_h = sc(30);
             if cy + sec_h > main_r.y && cy < main_r.y + main_r.h {
+                // Right-aligned Apply Icon Look (vivid accent pill) + Save as preset... (outline pill)
+                let save_lbl = i18n::tr("Save as preset...");
+                let apply_lbl = i18n::tr("Apply Icon Look");
+                let mut save_bw = text.measure_width(save_lbl, 11.0, scale, FontRole::UiRegular) + sc(22);
+                let mut apply_bw = text.measure_width(apply_lbl, 11.0, scale, FontRole::UiBold) + sc(24);
+                let max_btn_tot = (main_r.w * 64 / 100).max(sc(160));
+                if save_bw + sc(8) + apply_bw > max_btn_tot {
+                    let req = (save_bw + apply_bw).max(1);
+                    let avail = max_btn_tot - sc(8);
+                    save_bw = (save_bw * avail / req).max(sc(72));
+                    apply_bw = (avail - save_bw).max(sc(80));
+                }
+                let bh = sc(28);
+                let by = cy + (sec_h - bh) / 2;
+                let apply_x = main_r.x + main_r.w - apply_bw;
+                let save_x = apply_x - sc(8) - save_bw;
+                let ql_el = text.elide_right(
+                    i18n::tr("Quick Icon Look"),
+                    (save_x - main_r.x - sc(8)).max(sc(60)),
+                    14.0,
+                    scale,
+                    FontRole::UiBold,
+                );
                 draw_txt(
                     surf,
                     text,
                     main_r.x,
                     cy + (sec_h - h_lh) / 2,
-                    "Quick Icon Look",
+                    &ql_el,
                     14.0,
                     scale,
                     FontRole::UiBold,
                     pal.text,
                 );
-                // Right-aligned Apply Icon Look (vivid accent pill) + Save as preset... (outline pill)
-                let save_lbl = "Save as preset...";
-                let apply_lbl = "Apply Icon Look";
-                let save_bw = text.measure_width(save_lbl, 11.0, scale, FontRole::UiRegular) + sc(24);
-                let apply_bw = text.measure_width(apply_lbl, 11.0, scale, FontRole::UiBold) + sc(26);
-                let bh = sc(28);
-                let by = cy + (sec_h - bh) / 2;
-                let apply_x = main_r.x + main_r.w - apply_bw;
-                let save_x = apply_x - sc(8) - save_bw;
                 self.draw_pill_button_clipped(
                     surf,
                     text,
@@ -1419,7 +3149,7 @@ impl StudioView {
                         .get(&fam.id)
                         .and_then(|o| o.as_deref());
                     let dirty_look = sel_vid.as_deref() != cur_vid && self.look_now.contains_key(&fam.id);
-                    let sel_title = match sel_vid.as_deref() {
+                    let sel_title_raw = match sel_vid.as_deref() {
                         Some(vid) => fam
                             .variants
                             .iter()
@@ -1428,6 +3158,7 @@ impl StudioView {
                             .unwrap_or("Custom picks"),
                         None => "Custom picks",
                     };
+                    let sel_title = i18n::tr_dyn(sel_title_raw);
                     let enabled = !ro && (fam.kind == "slots" || self.look_now.contains_key(&fam.id));
                     let hov = enabled && self.hover.as_ref() == Some(&HitTarget::LookCombo(fam.id.clone()));
 
@@ -1476,7 +3207,8 @@ impl StudioView {
                     // Family title + rounded selector dropdown on right
                     let rx = prev_x + prev_sz + sc(10);
                     let rw = (cr.x + cr.w - rx - sc(10)).max(sc(80));
-                    let title_el = text.elide_right(&fam.title, rw - sc(12), 11.0, scale, FontRole::UiBold);
+                    let title_tr = i18n::tr_dyn(&fam.title);
+                    let title_el = text.elide_right(&title_tr, rw - sc(12), 11.0, scale, FontRole::UiBold);
                     draw_txt(
                         surf,
                         text,
@@ -1505,7 +3237,7 @@ impl StudioView {
                         scale,
                         combo_r,
                         main_r,
-                        sel_title,
+                        &sel_title,
                         enabled,
                         HitTarget::LookCombo(fam.id.clone()),
                     );
@@ -1529,29 +3261,38 @@ impl StudioView {
         // --- Saved Looks Header + Compact +Save & Import Pills ---
         let sh_h = sc(26);
         let (_, _, slh) = text.line_metrics(12.5, scale, FontRole::UiBold);
+        let imp_lbl = i18n::tr("Import...");
+        let save_sm_lbl = i18n::tr("+ Save");
+        let imp_w = text.measure_width(imp_lbl, 10.5, scale, FontRole::UiRegular) + sc(18);
+        let new_w = text.measure_width(save_sm_lbl, 10.5, scale, FontRole::UiBold) + sc(18);
+        let bh_sm = sc(24);
+        let imp_x = ix + iw - imp_w;
+        let new_x = imp_x - sc(6) - new_w;
+        let saved_hdr_el = text.elide_right(
+            i18n::tr("Saved Looks"),
+            (new_x - ix - sc(6)).max(sc(40)),
+            12.5,
+            scale,
+            FontRole::UiBold,
+        );
         draw_txt(
             surf,
             text,
             ix,
             iy + (sh_h - slh) / 2,
-            "Saved Looks",
+            &saved_hdr_el,
             12.5,
             scale,
             FontRole::UiBold,
             pal.text,
         );
-        let imp_w = text.measure_width("Import...", 10.5, scale, FontRole::UiRegular) + sc(18);
-        let new_w = text.measure_width("+ Save", 10.5, scale, FontRole::UiBold) + sc(18);
-        let bh_sm = sc(24);
-        let imp_x = ix + iw - imp_w;
-        let new_x = imp_x - sc(6) - new_w;
         self.draw_pill_button(
             surf,
             text,
             pal,
             scale,
             Rect::new(new_x, iy + (sh_h - bh_sm) / 2, new_w, bh_sm),
-            "+ Save",
+            save_sm_lbl,
             PillStyle::OutlineAccent,
             !ro,
             HitTarget::PresetNew,
@@ -1562,7 +3303,7 @@ impl StudioView {
             pal,
             scale,
             Rect::new(imp_x, iy + (sh_h - bh_sm) / 2, imp_w, bh_sm),
-            "Import...",
+            imp_lbl,
             PillStyle::Secondary,
             !ro,
             HitTarget::PresetImport,
@@ -1635,14 +3376,22 @@ impl StudioView {
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("Preset");
-                let badge_w = if p.builtin { sc(52) } else { 0 };
+                let disp_name = if p.builtin {
+                    i18n::tr_dyn(raw_name).into_owned()
+                } else {
+                    raw_name.to_string()
+                };
+                let bi_lbl = i18n::tr("Built-in");
+                let btw = text.measure_width(bi_lbl, 9.5, scale, FontRole::UiRegular);
+                let bi_bdg_w = (btw + sc(14)).max(sc(46));
+                let badge_w = if p.builtin { bi_bdg_w + sc(6) } else { 0 };
                 let name_avail = (rr.w - sc(32) - badge_w).max(sc(40));
                 let role = if sel {
                     FontRole::UiBold
                 } else {
                     FontRole::UiRegular
                 };
-                let el = text.elide_right(raw_name, name_avail, 11.5, scale, role);
+                let el = text.elide_right(&disp_name, name_avail, 11.5, scale, role);
                 draw_txt(
                     surf,
                     text,
@@ -1655,16 +3404,15 @@ impl StudioView {
                     pal.text,
                 );
                 if p.builtin {
-                    let bdg = Rect::new(rr.x + rr.w - sc(50), rr.y + (rr.h - sc(18)) / 2, sc(46), sc(18));
+                    let bdg = Rect::new(rr.x + rr.w - bi_bdg_w - sc(4), rr.y + (rr.h - sc(18)) / 2, bi_bdg_w, sc(18));
                     draw::fill_pill(surf, bdg.x, bdg.y, bdg.w, bdg.h, pal.chip_bg);
                     let (_, _, blh) = text.line_metrics(9.5, scale, FontRole::UiRegular);
-                    let bw = text.measure_width("Built-in", 9.5, scale, FontRole::UiRegular);
                     draw_txt(
                         surf,
                         text,
-                        bdg.x + (bdg.w - bw) / 2,
+                        bdg.x + (bdg.w - btw) / 2,
                         bdg.y + (bdg.h - blh) / 2,
-                        "Built-in",
+                        bi_lbl,
                         9.5,
                         scale,
                         FontRole::UiRegular,
@@ -1803,15 +3551,18 @@ impl StudioView {
 
             // Primary Action Row: Vivid Apply Look + Compare with now
             let act_h = sc(30);
-            let cmp_w = (text.measure_width("Compare", 11.5, scale, FontRole::UiRegular) + sc(26)).max(sc(92));
-            let apply_w = (iw - cmp_w - sc(8)).max(sc(100));
+            let cmp_lbl = i18n::tr("Compare");
+            let apply_look_lbl = i18n::tr("Apply Look");
+            let cmp_w = (text.measure_width(cmp_lbl, 11.5, scale, FontRole::UiRegular) + sc(24))
+                .clamp(sc(86), (iw * 45 / 100).max(sc(86)));
+            let apply_w = (iw - cmp_w - sc(8)).max(sc(90));
             self.draw_pill_button(
                 surf,
                 text,
                 pal,
                 scale,
                 Rect::new(ix, iy, apply_w, act_h),
-                "Apply Look",
+                apply_look_lbl,
                 PillStyle::Primary,
                 !ro,
                 HitTarget::PresetApply,
@@ -1822,7 +3573,7 @@ impl StudioView {
                 pal,
                 scale,
                 Rect::new(ix + apply_w + sc(8), iy, cmp_w, act_h),
-                "Compare",
+                cmp_lbl,
                 PillStyle::Secondary,
                 !self.presets_busy,
                 HitTarget::PresetCompare,
@@ -1831,11 +3582,11 @@ impl StudioView {
 
             // Secondary Management Action Pills (fit neatly on one row across 300..436 logical px)
             let sec_actions: [(&str, bool, PillStyle, HitTarget); 5] = [
-                ("Duplicate", !ro && !using_card_only, PillStyle::Secondary, HitTarget::PresetDuplicate),
-                ("Edit", own && !ro, PillStyle::Secondary, HitTarget::PresetEdit),
-                ("Rename", own && !ro, PillStyle::Secondary, HitTarget::PresetRename),
-                ("Export", !self.presets_busy && !using_card_only, PillStyle::Secondary, HitTarget::PresetExport),
-                ("Delete", own && !ro, PillStyle::Danger, HitTarget::PresetDelete),
+                (i18n::tr("Duplicate"), !ro && !using_card_only, PillStyle::Secondary, HitTarget::PresetDuplicate),
+                (i18n::tr("Edit"), own && !ro, PillStyle::Secondary, HitTarget::PresetEdit),
+                (i18n::tr("Rename"), own && !ro, PillStyle::Secondary, HitTarget::PresetRename),
+                (i18n::tr("Export"), !self.presets_busy && !using_card_only, PillStyle::Secondary, HitTarget::PresetExport),
+                (i18n::tr("Delete"), own && !ro, PillStyle::Danger, HitTarget::PresetDelete),
             ];
             let sgap = sc(5);
             let sw = (iw - sgap * 4) / 5;
@@ -1855,7 +3606,7 @@ impl StudioView {
             }
             iy += sh + sc(10);
 
-            // Expandable "Details & Diff" Toggle Header
+            // Expandable "Details" Toggle Header
             let parts_count = data
                 .get("parts")
                 .and_then(Value::as_object)
@@ -1874,22 +3625,34 @@ impl StudioView {
                 if tog_hov { pal.hover } else { pal.panel_elevated },
             );
             draw::stroke_rounded_rect(surf, tog_r.x, tog_r.y, tog_r.w, tog_r.h, sc(7), b1, pal.line);
-            let arrow = if self.show_preset_details { "▾" } else { "▸" };
-            let tog_lbl = format!("{arrow}  Details & Diff  ({parts_count} parts)");
+            let det_head = i18n::tr(if self.show_preset_details {
+                "▾  Details"
+            } else {
+                "▸  Details"
+            });
+            let tog_lbl = format!("{det_head}  ({parts_count})");
+            let diff_badge_reserve = if self.compare_now.is_some() { sc(84) } else { sc(16) };
+            let tog_el = text.elide_right(
+                &tog_lbl,
+                (tog_r.w - diff_badge_reserve).max(sc(60)),
+                11.0,
+                scale,
+                FontRole::UiBold,
+            );
             draw_txt(
                 surf,
                 text,
                 tog_r.x + sc(10),
                 tog_r.y + (tog_h - row_lh) / 2,
-                &tog_lbl,
+                &tog_el,
                 11.0,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
             if self.compare_now.is_some() {
-                let d_lbl = "Live diff";
-                let dw = text.measure_width(d_lbl, 9.5, scale, FontRole::UiBold) + sc(14);
+                let d_lbl = i18n::tr_dyn("Live diff");
+                let dw = text.measure_width(&d_lbl, 9.5, scale, FontRole::UiBold) + sc(14);
                 let dr = Rect::new(tog_r.x + tog_r.w - dw - sc(6), tog_r.y + sc(5), dw, sc(18));
                 draw::fill_pill(surf, dr.x, dr.y, dr.w, dr.h, pal.good_bg);
                 let (_, _, dlh) = text.line_metrics(9.5, scale, FontRole::UiBold);
@@ -1898,7 +3661,7 @@ impl StudioView {
                     text,
                     dr.x + sc(7),
                     dr.y + (dr.h - dlh) / 2,
-                    d_lbl,
+                    &d_lbl,
                     9.5,
                     scale,
                     FontRole::UiBold,
@@ -1934,7 +3697,7 @@ impl StudioView {
                     text,
                     tree_r.x + sc(8),
                     tree_r.y + (hdr_h - hlh) / 2,
-                    "Setting",
+                    i18n::tr("Setting"),
                     10.5,
                     scale,
                     FontRole::UiBold,
@@ -1945,7 +3708,7 @@ impl StudioView {
                     text,
                     tree_r.x + col0_w + sc(6),
                     tree_r.y + (hdr_h - hlh) / 2,
-                    "Preset",
+                    i18n::tr("Preset"),
                     10.5,
                     scale,
                     FontRole::UiBold,
@@ -1957,7 +3720,7 @@ impl StudioView {
                         text,
                         tree_r.x + col0_w + col1_w + sc(6),
                         tree_r.y + (hdr_h - hlh) / 2,
-                        "Now",
+                        i18n::tr("Now"),
                         10.5,
                         scale,
                         FontRole::UiBold,
@@ -1999,7 +3762,7 @@ impl StudioView {
                             } else {
                                 "▸ "
                             };
-                            let ptitle = format!("{arr}{}", presets::part_title(pid));
+                            let ptitle = format!("{arr}{}", presets::tr_part_title(pid));
                             let pt_el = text.elide_right(&ptitle, col0_w - sc(8), 10.5, scale, FontRole::UiBold);
                             draw_txt(
                                 surf,
@@ -2014,9 +3777,9 @@ impl StudioView {
                             );
                             if pid == "icons" {
                                 let summary = if vals.is_empty() {
-                                    "All defaults".to_string()
+                                    i18n::tr("All defaults").to_string()
                                 } else {
-                                    format!("{} custom", vals.len())
+                                    format!("{} {}", vals.len(), i18n::tr("Custom").to_lowercase())
                                 };
                                 let el = text.elide_right(&summary, col1_w - sc(8), 10.5, scale, FontRole::UiRegular);
                                 draw_txt(
@@ -2140,28 +3903,16 @@ impl StudioView {
         // --- Header Row: Title + 1-Click Shell Style: Classic | Modern Segmented Toggle ---
         let hdr_h = sc(30);
         if cy + hdr_h > main_r.y && cy < main_r.y + main_r.h {
-            draw_txt(
-                surf,
-                text,
-                main_r.x,
-                cy + (hdr_h - h_lh) / 2,
-                "Modern Design & Palette",
-                14.0,
-                scale,
-                FontRole::UiBold,
-                pal.text,
-            );
-
             // Right-aligned Shell Style: Classic | Modern toggle
             let style_opts: [(UiStyle, &str); 2] = [
-                (UiStyle::Classic, "Classic"),
-                (UiStyle::Modern, "Modern"),
+                (UiStyle::Classic, i18n::tr("Classic")),
+                (UiStyle::Modern, i18n::tr("Modern")),
             ];
             let seg_px = 10.5_f32;
             let (_, _, slh) = text.line_metrics(seg_px, scale, FontRole::UiBold);
             let seg_pad = sc(12);
-            let sw0 = text.measure_width("Classic", seg_px, scale, FontRole::UiBold) + seg_pad * 2;
-            let sw1 = text.measure_width("Modern", seg_px, scale, FontRole::UiBold) + seg_pad * 2;
+            let sw0 = text.measure_width(style_opts[0].1, seg_px, scale, FontRole::UiBold) + seg_pad * 2;
+            let sw1 = text.measure_width(style_opts[1].1, seg_px, scale, FontRole::UiBold) + seg_pad * 2;
             let track_pad = sc(3);
             let seg_gap = sc(2);
             let track_w = sw0 + sw1 + seg_gap + track_pad * 2;
@@ -2169,8 +3920,23 @@ impl StudioView {
             let track_x = main_r.x + main_r.w - track_w;
             let track_y = cy + (hdr_h - track_h) / 2;
 
-            let title_w = text.measure_width("Modern Design & Palette", 14.0, scale, FontRole::UiBold);
-            let lbl = "Shell Style:";
+            let mp_title = i18n::tr("Modern Design & Palette");
+            let mp_avail = (track_x - main_r.x - sc(10)).max(sc(40));
+            let mp_el = text.elide_right(mp_title, mp_avail, 14.0, scale, FontRole::UiBold);
+            draw_txt(
+                surf,
+                text,
+                main_r.x,
+                cy + (hdr_h - h_lh) / 2,
+                &mp_el,
+                14.0,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            );
+
+            let title_w = text.measure_width(&mp_el, 14.0, scale, FontRole::UiBold);
+            let lbl = i18n::tr("Shell Style:");
             let lbl_w = text.measure_width(lbl, 11.0, scale, FontRole::UiRegular);
             let (_, _, llh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
             if track_x - lbl_w - sc(8) > main_r.x + title_w + sc(8) {
@@ -2311,7 +4077,7 @@ impl StudioView {
                 // Active emerald green pill badge on top-right
                 let mut right_limit = cr.x + cr.w - cpad;
                 if is_active {
-                    let btxt = "Active";
+                    let btxt = i18n::tr("Active");
                     let btw = text.measure_width(btxt, 9.5, scale, FontRole::UiBold);
                     let bw = btw + sc(20);
                     let bh = sc(17);
@@ -2343,8 +4109,9 @@ impl StudioView {
                 let name_x = cr.x + cpad + code_w + sc(6);
                 let name_avail = (right_limit - name_x).max(sc(30));
                 let (_, _, nlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+                let pal_disp = i18n::tr_dyn(pid.display_name());
                 let name_el =
-                    text.elide_right(pid.display_name(), name_avail, 11.5, scale, FontRole::UiBold);
+                    text.elide_right(&pal_disp, name_avail, 11.5, scale, FontRole::UiBold);
                 draw_txt(
                     surf,
                     text,
@@ -2445,63 +4212,75 @@ impl StudioView {
             let mut iy = cc_r.y + cc_pad;
 
             // Custom Colors Header + Count Pill + 1-Click Reset Palette Colors Pill
+            let reset_lbl = i18n::tr("Reset Palette Colors");
+            let reset_w = (text.measure_width(reset_lbl, 11.0, scale, FontRole::UiRegular) + sc(22))
+                .min((inner_cc_w * 42 / 100).max(sc(90)));
+            let reset_h = sc(24);
+            let reset_x = cx0 + inner_cc_w - reset_w;
+            let reset_y = iy + (cc_hdr_h - reset_h) / 2;
+
+            let cc_title = i18n::tr("Custom Colors");
+            let ov_count = self.live_custom_colors.len();
+            let badge_str = if ov_count > 0 {
+                format!("{ov_count} {}", i18n::tr("Custom").to_lowercase())
+            } else {
+                i18n::tr("Palette defaults").to_string()
+            };
+            let (_, _, bdg_lh) = text.line_metrics(9.5, scale, FontRole::UiBold);
+            let bdg_w = text.measure_width(&badge_str, 9.5, scale, FontRole::UiBold) + sc(16);
+            let cc_title_max = (reset_x - bdg_w - cx0 - sc(16)).max(sc(60));
+            let cc_title_el = text.elide_right(cc_title, cc_title_max, 12.5, scale, FontRole::UiBold);
             let (_, _, ch_lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
             draw_txt(
                 surf,
                 text,
                 cx0,
                 iy + (cc_hdr_h - ch_lh) / 2,
-                "Custom Colors",
+                &cc_title_el,
                 12.5,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
-            let title_w = text.measure_width("Custom Colors", 12.5, scale, FontRole::UiBold);
-            let ov_count = self.live_custom_colors.len();
-            let badge_str = if ov_count > 0 {
-                format!("{ov_count} custom")
-            } else {
-                "Palette defaults".to_string()
-            };
-            let (_, _, bdg_lh) = text.line_metrics(9.5, scale, FontRole::UiBold);
-            let bdg_w = text.measure_width(&badge_str, 9.5, scale, FontRole::UiBold) + sc(16);
+            let title_w = text.measure_width(&cc_title_el, 12.5, scale, FontRole::UiBold);
             let bdg_h = sc(18);
             let bdg_x = cx0 + title_w + sc(8);
             let bdg_y = iy + (cc_hdr_h - bdg_h) / 2;
-            draw::fill_pill(
-                surf,
-                bdg_x,
-                bdg_y,
-                bdg_w,
-                bdg_h,
-                if ov_count > 0 { pal.accent_soft } else { pal.chip_bg },
-            );
-            draw_txt(
-                surf,
-                text,
-                bdg_x + sc(8),
-                bdg_y + (bdg_h - bdg_lh) / 2,
-                &badge_str,
-                9.5,
-                scale,
-                FontRole::UiBold,
-                if ov_count > 0 { pal.accent } else { pal.text_dim },
-            );
+            let bdg_avail = (reset_x - bdg_x - sc(6)).max(0);
+            if bdg_avail >= sc(40) {
+                let bdg_draw_w = bdg_w.min(bdg_avail);
+                let bdg_el = text.elide_right(&badge_str, (bdg_draw_w - sc(14)).max(sc(16)), 9.5, scale, FontRole::UiBold);
+                draw::fill_pill(
+                    surf,
+                    bdg_x,
+                    bdg_y,
+                    bdg_draw_w,
+                    bdg_h,
+                    if ov_count > 0 { pal.accent_soft } else { pal.chip_bg },
+                );
+                draw_txt(
+                    surf,
+                    text,
+                    bdg_x + sc(8),
+                    bdg_y + (bdg_h - bdg_lh) / 2,
+                    &bdg_el,
+                    9.5,
+                    scale,
+                    FontRole::UiBold,
+                    if ov_count > 0 { pal.accent } else { pal.text_dim },
+                );
+            }
 
-            let reset_lbl = "Reset Palette Colors";
-            let reset_w = text.measure_width(reset_lbl, 11.0, scale, FontRole::UiRegular) + sc(22);
-            let reset_h = sc(24);
-            let reset_x = cx0 + inner_cc_w - reset_w;
-            let reset_y = iy + (cc_hdr_h - reset_h) / 2;
-            if pal.is_light && reset_x - (bdg_x + bdg_w) > sc(120) {
+            let dark_note = i18n::tr("Dark palette slots");
+            let dark_note_w = text.measure_width(dark_note, 10.0, scale, FontRole::UiRegular);
+            if pal.is_light && reset_x - (bdg_x + bdg_w) > dark_note_w + sc(16) {
                 let (_, _, nl_h) = text.line_metrics(10.0, scale, FontRole::UiRegular);
                 draw_txt(
                     surf,
                     text,
                     bdg_x + bdg_w + sc(8),
                     iy + (cc_hdr_h - nl_h) / 2,
-                    "Dark palette slots",
+                    dark_note,
                     10.0,
                     scale,
                     FontRole::UiRegular,
@@ -2588,7 +4367,7 @@ impl StudioView {
                     // Label + uppercase hex
                     let tx = sw_x + sw_sz + sc(8);
                     let tavail = (sr.x + sr.w - tx - sc(12)).max(sc(24));
-                    let lbl_el = text.elide_right(slot.label, tavail, 10.5, scale, FontRole::UiBold);
+                    let lbl_el = text.elide_right(slot.display_label(), tavail, 10.5, scale, FontRole::UiBold);
                     draw_txt(
                         surf,
                         text,
@@ -2662,25 +4441,26 @@ impl StudioView {
                     let right_w = (ed_r.x + ed_r.w - ep - right_x).max(sc(120));
 
                     let slot_lbl = modern_palette::slot_spec(&sel_key)
-                        .map(|s| s.label)
+                        .map(|s| s.display_label())
                         .unwrap_or(sel_key.as_str());
                     let cur_hex = self.effective_modern_slot_hex(&sel_key);
 
                     // Left column: Title + Swatch + Hex input + Reset/Done buttons
                     let (_, _, etlh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-                    let ed_title = format!("Edit {slot_lbl}");
+                    let ed_title = format!("{} {slot_lbl}", i18n::tr("Edit"));
+                    let ed_el = text.elide_right(&ed_title, left_w, 11.5, scale, FontRole::UiBold);
                     draw_txt(
                         surf,
                         text,
                         left_x,
                         ed_r.y + ep,
-                        &ed_title,
+                        &ed_el,
                         11.5,
                         scale,
                         FontRole::UiBold,
                         pal.text,
                     );
-                    let etw = text.measure_width(&ed_title, 11.5, scale, FontRole::UiBold);
+                    let etw = text.measure_width(&ed_el, 11.5, scale, FontRole::UiBold);
                     let kh_avail = (left_w - etw - sc(8)).max(0);
                     if kh_avail > sc(30) {
                         let (_, _, kh_h) = text.line_metrics(9.5, scale, FontRole::UiRegular);
@@ -2742,7 +4522,9 @@ impl StudioView {
                     let act_y = ed_r.y + ed_r.h - ep - sc(24);
                     let can_reset = !ro
                         && (sel_key == "accent" || self.live_custom_colors.contains_key(&sel_key));
-                    let done_w = sc(58);
+                    let done_lbl = i18n::tr("Done");
+                    let done_w = (text.measure_width(done_lbl, 11.0, scale, FontRole::UiBold) + sc(20))
+                        .clamp(sc(58), (left_w / 2).max(sc(58)));
                     let rst_w = (left_w - done_w - sc(6)).max(sc(72));
                     self.draw_pill_button_clipped(
                         surf,
@@ -2751,7 +4533,7 @@ impl StudioView {
                         scale,
                         Rect::new(left_x, act_y, rst_w, sc(24)),
                         main_r,
-                        "Reset slot",
+                        i18n::tr("Reset slot"),
                         PillStyle::Secondary,
                         can_reset,
                         HitTarget::ModernSlotReset(sel_key.clone()),
@@ -2763,7 +4545,7 @@ impl StudioView {
                         scale,
                         Rect::new(left_x + rst_w + sc(6), act_y, done_w, sc(24)),
                         main_r,
-                        "Done",
+                        done_lbl,
                         PillStyle::OutlineAccent,
                         true,
                         HitTarget::ModernSlotClose,
@@ -2772,11 +4554,17 @@ impl StudioView {
                     // Right column: 3 Anti-aliased HSL Gradient Sliders
                     let (h_deg, s_pct, l_pct) = hex_to_hsl(&cur_hex);
                     let sliders: [(&str, char, f32, f32, String); 3] = [
-                        ("Hue", 'h', h_deg, 359.0, format!("{}°", h_deg.round() as i32)),
-                        ("Sat", 's', s_pct, 100.0, format!("{}%", s_pct.round() as i32)),
-                        ("Light", 'l', l_pct, 100.0, format!("{}%", l_pct.round() as i32)),
+                        (i18n::tr("Hue"), 'h', h_deg, 359.0, format!("{}°", h_deg.round() as i32)),
+                        (i18n::tr("Saturation"), 's', s_pct, 100.0, format!("{}%", s_pct.round() as i32)),
+                        (i18n::tr("Lightness"), 'l', l_pct, 100.0, format!("{}%", l_pct.round() as i32)),
                     ];
-                    let lbl_w = sc(38);
+                    let lbl_w = sliders
+                        .iter()
+                        .map(|(l, ..)| text.measure_width(l, 10.5, scale, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(sc(38))
+                        .clamp(sc(38), (right_w / 2).max(sc(38)))
+                        + sc(6);
                     let val_w = sc(36);
                     let mut sy = ed_r.y + ep + sc(6);
                     let row_step = sc(32);
@@ -2788,12 +4576,13 @@ impl StudioView {
                             (right_w - lbl_w - val_w - sc(6)).max(sc(60)),
                             sc(22),
                         );
+                        let sl_el = text.elide_right(sl_lbl, (lbl_w - sc(4)).max(sc(20)), 10.5, scale, FontRole::UiRegular);
                         draw_txt(
                             surf,
                             text,
                             right_x,
                             sy + (sc(22) - s_lh) / 2,
-                            sl_lbl,
+                            &sl_el,
                             10.5,
                             scale,
                             FontRole::UiRegular,
@@ -2882,31 +4671,82 @@ impl StudioView {
         draw::stroke_rounded_rect(surf, top_r.x, top_r.y, top_r.w, top_r.h, sc(9), b1, pal.border);
 
         let (_, _, olh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        let mut ox = top_r.x + sc(12);
-        let lbl_ov = "Overlays:";
+        let live_lbl = i18n::tr("Live sync to desktop");
+        let live_tw = text
+            .measure_width(live_lbl, 11.5, scale, FontRole::UiRegular)
+            .min((top_r.w * 36 / 100).max(sc(90)));
+        let sw_w = sc(38);
+        let sw_h = sc(20);
+        let sw_total = live_tw + sc(10) + sw_w;
+        let sw_x = top_r.x + top_r.w - sc(12) - sw_total;
+        let (_, _, llh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+        let live_el = text.elide_right(live_lbl, live_tw, 11.5, scale, FontRole::UiRegular);
         draw_txt(
             surf,
             text,
-            ox,
-            top_r.y + (top_h - olh) / 2,
-            lbl_ov,
-            11.0,
+            sw_x,
+            top_r.y + (top_h - llh) / 2,
+            &live_el,
+            11.5,
             scale,
             FontRole::UiRegular,
-            pal.text_dim,
+            if !ro { pal.text } else { pal.text_disabled },
         );
-        ox += text.measure_width(lbl_ov, 11.0, scale, FontRole::UiRegular) + sc(10);
+        self.draw_toggle_switch(
+            surf,
+            pal,
+            scale,
+            Rect::new(sw_x + live_tw + sc(10), top_r.y + (top_h - sw_h) / 2, sw_w, sw_h),
+            self.live_sync_on,
+            !ro,
+            HitTarget::LiveCheckSync,
+        );
+
+        let mut ox = top_r.x + sc(12);
+        let max_ox = sw_x - sc(10);
+        let lbl_ov = i18n::tr("Overlays:");
+        let lbl_ov_w = text.measure_width(lbl_ov, 11.0, scale, FontRole::UiRegular);
+        if ox + lbl_ov_w + sc(10) < max_ox {
+            draw_txt(
+                surf,
+                text,
+                ox,
+                top_r.y + (top_h - olh) / 2,
+                lbl_ov,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+            ox += lbl_ov_w + sc(10);
+        }
 
         let overlays = [
-            ("Start menu", self.canvas.show_start, HitTarget::LiveCheckStart),
-            ("Notifications", self.canvas.show_notes, HitTarget::LiveCheckNotes),
-            ("Task switcher", self.canvas.show_alttab, HitTarget::LiveCheckAlttab),
+            (i18n::tr("Start menu"), self.canvas.show_start, HitTarget::LiveCheckStart),
+            (i18n::tr("Notifications"), self.canvas.show_notes, HitTarget::LiveCheckNotes),
+            (i18n::tr("Task switcher"), self.canvas.show_alttab, HitTarget::LiveCheckAlttab),
         ];
         let chip_h = sc(26);
         let chip_y = top_r.y + (top_h - chip_h) / 2;
-        for (lbl, active, tgt) in overlays {
-            let tw = text.measure_width(lbl, 11.0, scale, FontRole::UiRegular);
-            let cw = tw + sc(26);
+        let ov_gap = sc(6);
+        let ov_ws: Vec<i32> = overlays
+            .iter()
+            .map(|(lbl, _, _)| text.measure_width(lbl, 11.0, scale, FontRole::UiBold) + sc(26))
+            .collect();
+        let ov_sum: i32 = ov_ws.iter().sum::<i32>().max(1);
+        let ov_total: i32 = ov_sum + ov_gap * 2;
+        let ov_avail = (max_ox - ox).max(sc(90));
+        for ((lbl, active, tgt), raw_cw) in overlays.into_iter().zip(ov_ws) {
+            let cw = if ov_total > ov_avail {
+                ((raw_cw as i64 * (ov_avail - ov_gap * 2).max(sc(60)) as i64)
+                    / ov_sum as i64) as i32
+            } else {
+                raw_cw
+            }
+            .max(sc(34));
+            if ox + cw > max_ox {
+                break;
+            }
             let cr = Rect::new(ox, chip_y, cw, chip_h);
             let hov = self.hover.as_ref() == Some(&tgt);
             let bg = if active {
@@ -2926,15 +4766,17 @@ impl StudioView {
                 sc(3) as f32,
                 if active { pal.accent } else { pal.text_faint },
             );
+            let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+            let lbl_el = text.elide_right(lbl, (cr.w - sc(24)).max(sc(10)), 11.0, scale, role);
             draw_txt(
                 surf,
                 text,
                 cr.x + sc(18),
                 cr.y + (cr.h - olh) / 2,
-                lbl,
+                &lbl_el,
                 11.0,
                 scale,
-                if active { FontRole::UiBold } else { FontRole::UiRegular },
+                role,
                 if active { pal.accent } else { pal.text },
             );
             self.hits.push(HitBox {
@@ -2942,37 +4784,8 @@ impl StudioView {
                 target: tgt,
                 enabled: true,
             });
-            ox += cw + sc(8);
+            ox += cw + ov_gap;
         }
-
-        // Right-aligned Live Sync toggle switch
-        let live_lbl = "Live sync to desktop";
-        let live_tw = text.measure_width(live_lbl, 11.5, scale, FontRole::UiRegular);
-        let sw_w = sc(38);
-        let sw_h = sc(20);
-        let sw_total = live_tw + sc(10) + sw_w;
-        let sw_x = top_r.x + top_r.w - sc(12) - sw_total;
-        let (_, _, llh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-        draw_txt(
-            surf,
-            text,
-            sw_x,
-            top_r.y + (top_h - llh) / 2,
-            live_lbl,
-            11.5,
-            scale,
-            FontRole::UiRegular,
-            if !ro { pal.text } else { pal.text_disabled },
-        );
-        self.draw_toggle_switch(
-            surf,
-            pal,
-            scale,
-            Rect::new(sw_x + live_tw + sc(10), top_r.y + (top_h - sw_h) / 2, sw_w, sw_h),
-            self.live_sync_on,
-            !ro,
-            HitTarget::LiveCheckSync,
-        );
 
         // 2. Bottom Action Bar Card
         let bot_h = sc(44);
@@ -3009,28 +4822,30 @@ impl StudioView {
             pal.border,
         );
 
-        let qbar_h = sc(34);
         let quick_els: &[(&str, &str)] = &[
-            ("title", "Title bar"),
-            ("taskbar", "Taskbar"),
-            ("taskbuttons", "Buttons"),
-            ("border", "Border"),
-            ("startmenu", "Start"),
-            ("notes", "Notifications"),
-            ("desktopicons", "Icons"),
-            ("wallpaper", "Wallpaper"),
+            ("title", i18n::tr("Title bar")),
+            ("taskbar", i18n::tr("Taskbar")),
+            ("taskbuttons", i18n::tr("Buttons")),
+            ("border", i18n::tr("Border")),
+            ("startmenu", i18n::tr("Start menu")),
+            ("notes", i18n::tr("Notifications")),
+            ("desktopicons", i18n::tr("Icons")),
+            ("wallpaper", i18n::tr("Wallpaper")),
         ];
-        let mut qx = canvas_card.x + sc(10);
-        let qy = canvas_card.y + sc(6);
+        let q_start_x = canvas_card.x + sc(10);
+        let q_max_x = canvas_card.x + canvas_card.w - sc(8);
+        let mut qx = q_start_x;
+        let mut qy = canvas_card.y + sc(6);
         let qph = sc(22);
         let is_active = |eid: &str| {
             self.canvas.selected == eid
                 || (eid == "title" && (self.canvas.selected == "titletext" || self.canvas.selected == "close"))
         };
-        // In a narrow window the last tabs (Wallpaper) used to vanish: tighten the padding,
-        // then the font, until the whole row fits.
-        let q_avail = canvas_card.x + canvas_card.w - sc(8) - qx;
+        // In a narrow window or longer translations, tighten font/padding until one row fits,
+        // or cleanly wrap onto 2 rows so every tab (including Icons & Wallpaper) stays clickable!
+        let q_avail = (q_max_x - q_start_x).max(sc(100));
         let mut q_fit = (10.5_f32, sc(16), sc(5));
+        let mut q_single_row = false;
         'fit: for size in [10.5_f32, 10.0, 9.5] {
             let widths: Vec<i32> = quick_els
                 .iter()
@@ -3042,18 +4857,28 @@ impl StudioView {
             for (pad, gap) in [(sc(16), sc(5)), (sc(12), sc(4)), (sc(8), sc(3))] {
                 q_fit = (size, pad, gap);
                 if pill_row_width(&widths, pad, gap) <= q_avail {
+                    q_single_row = true;
                     break 'fit;
                 }
             }
         }
-        let (q_size, q_pad, q_gap) = q_fit;
+        let (q_size, q_pad, q_gap) = if q_single_row {
+            q_fit
+        } else {
+            (10.0_f32, sc(12), sc(4))
+        };
         let (_, _, qlh) = text.line_metrics(q_size, scale, FontRole::UiRegular);
+        let row_step_y = qph + sc(4);
+        let mut q_rows = 1_i32;
         for &(eid, elbl) in quick_els {
             let active = is_active(eid);
-            let tw = text.measure_width(elbl, q_size, scale, if active { FontRole::UiBold } else { FontRole::UiRegular });
-            let pw = tw + q_pad;
-            if qx + pw > canvas_card.x + canvas_card.w - sc(8) {
-                break;
+            let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+            let tw = text.measure_width(elbl, q_size, scale, role);
+            let pw = (tw + q_pad).min(q_avail);
+            if qx + pw > q_max_x && qx > q_start_x {
+                qx = q_start_x;
+                qy += row_step_y;
+                q_rows += 1;
             }
             let pr = Rect::new(qx, qy, pw, qph);
             let tgt = HitTarget::LiveSelectElement(eid.to_string());
@@ -3065,15 +4890,17 @@ impl StudioView {
             } else {
                 draw::fill_pill(surf, pr.x, pr.y, pr.w, pr.h, pal.panel_elevated);
             }
-            draw_txt(
+            let el_txt = text.elide_right(elbl, (pr.w - sc(6)).max(sc(10)), q_size, scale, role);
+            draw_txt_clipped(
                 surf,
                 text,
                 pr.x + q_pad / 2,
                 pr.y + (pr.h - qlh) / 2,
-                elbl,
+                pr.x + pr.w - sc(2),
+                &el_txt,
                 q_size,
                 scale,
-                if active { FontRole::UiBold } else { FontRole::UiRegular },
+                role,
                 if active { pal.accent_ink } else { pal.text_dim },
             );
             self.hits.push(HitBox {
@@ -3083,6 +4910,7 @@ impl StudioView {
             });
             qx += pw + q_gap;
         }
+        let qbar_h = sc(6) + q_rows * qph + (q_rows - 1) * sc(4) + sc(6);
         surf.fill_rect(
             canvas_card.x + b1,
             canvas_card.y + qbar_h,
@@ -3121,36 +4949,48 @@ impl StudioView {
 
         let spec = scene::element_spec(&self.canvas.selected);
         let (_, _, st_lh) = text.line_metrics(13.5, scale, FontRole::UiBold);
-        draw_txt(
-            surf,
-            text,
-            sx,
-            sy,
-            spec.title,
-            13.5,
-            scale,
-            FontRole::UiBold,
-            pal.text,
-        );
         let pend = self.scene.pending_count();
-        if pend > 0 {
-            let plbl = format!("{pend} unsaved");
-            let pw = text.measure_width(&plbl, 9.5, scale, FontRole::UiBold) + sc(14);
+        let pend_reserve = if pend > 0 {
+            let plbl = format!("{pend} · {}", i18n::tr("Unsaved Changes"));
+            let pw = (text.measure_width(&plbl, 9.5, scale, FontRole::UiBold) + sc(14))
+                .min((sw_in * 48 / 100).max(sc(60)));
             let pr = Rect::new(sx + sw_in - pw, sy + sc(1), pw, sc(18));
             draw::fill_pill(surf, pr.x, pr.y, pr.w, pr.h, pal.accent_soft);
             let (_, _, plh) = text.line_metrics(9.5, scale, FontRole::UiBold);
+            let pel = text.elide_right(&plbl, (pr.w - sc(10)).max(sc(20)), 9.5, scale, FontRole::UiBold);
             draw_txt(
                 surf,
                 text,
                 pr.x + sc(7),
                 pr.y + (pr.h - plh) / 2,
-                &plbl,
+                &pel,
                 9.5,
                 scale,
                 FontRole::UiBold,
                 pal.accent,
             );
-        }
+            pw + sc(8)
+        } else {
+            0
+        };
+        let spec_title_el = text.elide_right(
+            spec.tr_title(),
+            (sw_in - pend_reserve).max(sc(50)),
+            13.5,
+            scale,
+            FontRole::UiBold,
+        );
+        draw_txt(
+            surf,
+            text,
+            sx,
+            sy,
+            &spec_title_el,
+            13.5,
+            scale,
+            FontRole::UiBold,
+            pal.text,
+        );
         sy += st_lh + sc(6);
 
         let mut notes: Vec<String> = Vec::new();
@@ -3161,16 +5001,16 @@ impl StudioView {
                     .readable
                     .get(p.part)
                     .and_then(|r| r.as_ref().err())
-                    .map(|s| s.as_str())
-                    .unwrap_or("not installed");
-                let msg = format!("{}: {why}", presets::part_title(p.part));
+                    .map(|s| i18n::tr_dyn(s).into_owned())
+                    .unwrap_or_else(|| i18n::tr("not installed").to_string());
+                let msg = format!("{}: {why}", presets::tr_part_title(p.part));
                 if !notes.contains(&msg) {
                     notes.push(msg);
                 }
             }
         }
         if ro {
-            notes.push("Preview only in automation session.".into());
+            notes.push(i18n::tr("Preview only in automation session.").into());
         }
         if !notes.is_empty() {
             // Each note is its own sentence ("Window frames: not installed. Preview only ...").
@@ -3182,15 +5022,9 @@ impl StudioView {
             let lines = draw_wrapped_text(
                 surf,
                 text,
-                sx,
-                sy,
-                sw_in,
-                2,
+                (sx, sy, sw_in, 2),
                 &ntxt,
-                10.5,
-                scale,
-                FontRole::UiRegular,
-                pal.text_dim,
+                (10.5, scale, FontRole::UiRegular, pal.text_dim),
             );
             sy += lines * sc(15) + sc(6);
         }
@@ -3215,7 +5049,7 @@ impl StudioView {
                         let tsw_w = sc(38);
                         let tsw_h = sc(20);
                         let lbl_el = text.elide_right(
-                            prop.label,
+                            prop.tr_label(),
                             (row_r.w - tsw_w - sc(10)).max(sc(40)),
                             11.5,
                             scale,
@@ -3253,7 +5087,7 @@ impl StudioView {
                 _ => {
                     // Property label above control
                     if py >= insp_r.y && py + sc(18) <= insp_r.y + insp_r.h {
-                        let el = text.elide_right(prop.label, insp_r.w, 11.0, scale, FontRole::UiRegular);
+                        let el = text.elide_right(prop.tr_label(), insp_r.w, 11.0, scale, FontRole::UiRegular);
                         draw_txt(
                             surf,
                             text,
@@ -3275,8 +5109,16 @@ impl StudioView {
                     let cr = Rect::new(insp_r.x, py, insp_r.w, sc(28));
                     if cr.y >= insp_r.y && cr.y + cr.h <= insp_r.y + insp_r.h {
                         let cur_s = val.as_str().unwrap_or("");
-                        // Use sleek 1-click segmented pills when <= 3 short options!
-                        if choices.len() <= 3 && choices.iter().all(|c| c.len() <= 10) {
+                        let n = choices.len().max(1) as i32;
+                        let seg_w = (cr.w - sc(4)) / n;
+                        let pill_fits = choices.len() <= 3
+                            && choices.iter().all(|c| {
+                                let disp = tr_choice_value(c);
+                                text.measure_width(&disp, 11.0, scale, FontRole::UiBold) + sc(8)
+                                    <= seg_w
+                            });
+                        // Use sleek 1-click segmented pills when <= 3 options fit comfortably!
+                        if pill_fits {
                             draw::fill_rounded_rect(
                                 surf,
                                 cr.x,
@@ -3287,8 +5129,6 @@ impl StudioView {
                                 pal.panel_elevated,
                             );
                             draw::stroke_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, sc(8), b1, pal.line);
-                            let n = choices.len().max(1) as i32;
-                            let seg_w = (cr.w - sc(4)) / n;
                             for (ci, &opt) in choices.iter().enumerate() {
                                 let sr = Rect::new(
                                     cr.x + sc(2) + ci as i32 * seg_w,
@@ -3321,14 +5161,17 @@ impl StudioView {
                                     draw::fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, sc(6), pal.hover);
                                 }
                                 let role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
-                                let tw = text.measure_width(opt, 11.0, scale, role);
+                                let opt_disp = tr_choice_value(opt);
+                                let opt_el = text.elide_right(&opt_disp, (sr.w - sc(6)).max(sc(8)), 11.0, scale, role);
+                                let tw = text.measure_width(&opt_el, 11.0, scale, role);
                                 let (_, _, slh2) = text.line_metrics(11.0, scale, role);
-                                draw_txt(
+                                draw_txt_clipped(
                                     surf,
                                     text,
                                     sr.x + (sr.w - tw) / 2,
                                     sr.y + (sr.h - slh2) / 2,
-                                    opt,
+                                    sr.x + sr.w - sc(2),
+                                    &opt_el,
                                     11.0,
                                     scale,
                                     role,
@@ -3343,6 +5186,7 @@ impl StudioView {
                                 self.push_hit_clipped(sr, insp_r, tgt, editable);
                             }
                         } else {
+                            let cur_disp = tr_choice_value(cur_s);
                             self.draw_combo_clipped(
                                 surf,
                                 text,
@@ -3350,7 +5194,7 @@ impl StudioView {
                                 scale,
                                 cr,
                                 insp_r,
-                                cur_s,
+                                &cur_disp,
                                 editable,
                                 HitTarget::PropChoice(prop.part.into(), prop.key.into()),
                             );
@@ -3364,7 +5208,9 @@ impl StudioView {
                         let num_s = if let Some(n) = val.as_i64() {
                             n.to_string()
                         } else {
-                            val.as_str().unwrap_or("auto").to_string()
+                            val.as_str()
+                                .map(|s| tr_choice_value(s).into_owned())
+                                .unwrap_or_else(|| tr_choice_value("auto").into_owned())
                         };
                         self.draw_spinbox(
                             surf,
@@ -3403,12 +5249,19 @@ impl StudioView {
                     if opt_r.y >= insp_r.y && opt_r.y + opt_r.h <= insp_r.y + insp_r.h {
                         let tsw_w = sc(34);
                         let tsw_h = sc(18);
+                        let own_lbl = text.elide_right(
+                            i18n::tr("Use theme's default colour"),
+                            (opt_r.w - tsw_w - sc(8)).max(sc(40)),
+                            11.0,
+                            scale,
+                            FontRole::UiRegular,
+                        );
                         draw_txt(
                             surf,
                             text,
                             opt_r.x,
                             opt_r.y + (opt_r.h - lh) / 2,
-                            "Use theme's default colour",
+                            &own_lbl,
                             11.0,
                             scale,
                             FontRole::UiRegular,
@@ -3474,7 +5327,9 @@ impl StudioView {
                     py += sc(36);
                 }
                 PropKind::File => {
-                    let bw = sc(80);
+                    let browse_lbl = i18n::tr("Browse...");
+                    let bw = (text.measure_width(browse_lbl, 11.0, scale, FontRole::UiRegular) + sc(22))
+                        .clamp(sc(76), (insp_r.w * 42 / 100).max(sc(76)));
                     let fr = Rect::new(insp_r.x, py, (insp_r.w - bw - sc(6)).max(sc(60)), sc(28));
                     let br = Rect::new(fr.x + fr.w + sc(6), py, bw, sc(28));
                     if fr.y >= insp_r.y && fr.y + fr.h <= insp_r.y + insp_r.h {
@@ -3500,7 +5355,7 @@ impl StudioView {
                             scale,
                             br,
                             insp_r,
-                            "Browse...",
+                            browse_lbl,
                             PillStyle::Secondary,
                             editable && !ro,
                             HitTarget::PropBrowse(prop.part.into(), prop.key.into()),
@@ -3520,13 +5375,37 @@ impl StudioView {
         let by = bot_r.y + (bot_r.h - bh) / 2;
 
         let left_btns: [(&str, bool, HitTarget); 3] = [
-            ("Undo", !self.scene.undo_stack.is_empty(), HitTarget::LiveUndo),
-            ("Redo", !self.scene.redo_stack.is_empty(), HitTarget::LiveRedo),
-            ("Read again", !busy, HitTarget::LiveReload),
+            (i18n::tr("Undo"), !self.scene.undo_stack.is_empty(), HitTarget::LiveUndo),
+            (i18n::tr("Redo"), !self.scene.redo_stack.is_empty(), HitTarget::LiveRedo),
+            (i18n::tr("Read again"), !busy, HitTarget::LiveReload),
         ];
+        let apply_lbl = i18n::tr("Apply to desktop");
+        let save_lbl = i18n::tr("Save as preset...");
+        let rb_lbl = i18n::tr("Roll back");
+
+        let mut left_ws: Vec<i32> = left_btns
+            .iter()
+            .map(|(lbl, _, _)| (text.measure_width(lbl, 11.0, scale, FontRole::UiRegular) + sc(24)).max(sc(64)))
+            .collect();
+        let mut apply_w = text.measure_width(apply_lbl, 11.5, scale, FontRole::UiBold) + sc(28);
+        let mut save_w = text.measure_width(save_lbl, 11.0, scale, FontRole::UiRegular) + sc(24);
+        let mut rb_w = text.measure_width(rb_lbl, 11.0, scale, FontRole::UiRegular) + sc(24);
+
+        let gap_b = sc(6);
+        let avail_all = (bot_r.w - sc(24) - gap_b * 4 - sc(12)).max(sc(200));
+        let sum_all: i32 = left_ws.iter().sum::<i32>() + apply_w + save_w + rb_w;
+        if sum_all > avail_all {
+            let scale_w = |w0: i32| ((w0 as i64 * avail_all as i64 / sum_all.max(1) as i64) as i32).max(sc(40));
+            for lw in &mut left_ws {
+                *lw = scale_w(*lw);
+            }
+            apply_w = scale_w(apply_w);
+            save_w = scale_w(save_w);
+            rb_w = scale_w(rb_w);
+        }
+
         let mut bx = bot_r.x + sc(10);
-        for (lbl, en, tgt) in left_btns {
-            let bw = (text.measure_width(lbl, 11.0, scale, FontRole::UiRegular) + sc(24)).max(sc(64));
+        for ((lbl, en, tgt), bw) in left_btns.into_iter().zip(left_ws) {
             self.draw_pill_button(
                 surf,
                 text,
@@ -3538,21 +5417,14 @@ impl StudioView {
                 en,
                 tgt,
             );
-            bx += bw + sc(6);
+            bx += bw + gap_b;
         }
 
-        let apply_lbl = "Apply to desktop";
-        let apply_w = text.measure_width(apply_lbl, 11.5, scale, FontRole::UiBold) + sc(28);
-        let save_lbl = "Save as preset...";
-        let save_w = text.measure_width(save_lbl, 11.0, scale, FontRole::UiRegular) + sc(24);
-        let rb_lbl = "Roll back";
-        let rb_w = text.measure_width(rb_lbl, 11.0, scale, FontRole::UiRegular) + sc(24);
-
         let rx_apply = bot_r.x + bot_r.w - sc(10) - apply_w;
-        let rx_save = rx_apply - sc(8) - save_w;
-        let rx_rb = rx_save - sc(8) - rb_w;
+        let rx_save = rx_apply - gap_b - save_w;
+        let rx_rb = rx_save - gap_b - rb_w;
 
-        if rx_rb > bx + sc(4) {
+        if rx_rb > bx + sc(2) {
             self.draw_pill_button(
                 surf,
                 text,
@@ -3565,7 +5437,7 @@ impl StudioView {
                 HitTarget::LiveRollback,
             );
         }
-        if rx_save > bx + sc(4) {
+        if rx_save > bx + sc(2) {
             self.draw_pill_button(
                 surf,
                 text,
@@ -3629,7 +5501,8 @@ impl StudioView {
             *app_counts.entry((s.area.clone(), s.app.clone())).or_insert(0) += 1;
         }
         let total_vis = vis_all.len();
-        let tree_areas: Vec<(String, String, Vec<(String, String)>)> = self
+        type TreeArea = (String, String, Vec<(String, String)>);
+        let tree_areas: Vec<TreeArea> = self
             .catalog
             .areas()
             .into_iter()
@@ -3645,12 +5518,14 @@ impl StudioView {
         let row_h = sc(30);
         let mut ty = left_r.y + sc(10) - self.tree_scroll;
         if ty >= left_r.y && ty + sc(16) <= left_r.y + left_r.h {
+            let cat_hdr = i18n::tr("Categories").to_uppercase();
+            let cat_el = text.elide_right(&cat_hdr, (left_r.w - sc(24)).max(sc(40)), 9.5, scale, FontRole::UiBold);
             draw_txt(
                 surf,
                 text,
                 left_r.x + sc(14),
                 ty,
-                "CATEGORIES",
+                &cat_el,
                 9.5,
                 scale,
                 FontRole::UiBold,
@@ -3670,15 +5545,17 @@ impl StudioView {
             } else if root_hov {
                 draw::fill_rounded_rect(surf, root_r.x, root_r.y, root_r.w, root_r.h, sc(7), pal.hover);
             }
+            let r_role = if root_sel { FontRole::UiBold } else { FontRole::UiRegular };
+            let r_el = text.elide_right(i18n::tr("All icons"), (root_r.w - sc(44)).max(sc(40)), ui_px, scale, r_role);
             draw_txt(
                 surf,
                 text,
                 root_r.x + sc(12),
                 root_r.y + (root_r.h - lh) / 2,
-                "All icons",
+                &r_el,
                 ui_px,
                 scale,
-                if root_sel { FontRole::UiBold } else { FontRole::UiRegular },
+                r_role,
                 pal.text,
             );
             draw_count_badge(surf, text, pal, scale, root_r, total_vis, root_sel);
@@ -3686,7 +5563,7 @@ impl StudioView {
         }
         ty += row_h;
 
-        for (akey, atitle, kids) in &tree_areas {
+        for (akey, _atitle, kids) in &tree_areas {
             let ac = area_counts.get(akey).copied().unwrap_or(0);
             if !self.dev && ac == 0 {
                 continue;
@@ -3720,7 +5597,8 @@ impl StudioView {
                     self.push_hit_clipped(tri_r, left_r, HitTarget::AreaExpand(akey.clone()), true);
                 }
                 let role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
-                let lbl = text.elide_right(atitle, (ar.w - sc(56)).max(sc(40)), ui_px, scale, role);
+                let atitle_tr = catalog::tr_area_title(akey);
+                let lbl = text.elide_right(atitle_tr, (ar.w - sc(56)).max(sc(40)), ui_px, scale, role);
                 draw_txt(
                     surf,
                     text,
@@ -3760,7 +5638,8 @@ impl StudioView {
                             draw::fill_rounded_rect(surf, kr.x, kr.y, kr.w, kr.h, sc(6), pal.hover);
                         }
                         let role = if ksel { FontRole::UiBold } else { FontRole::UiRegular };
-                        let lbl = text.elide_right(app_t, (kr.w - sc(44)).max(sc(30)), 11.0, scale, role);
+                        let app_tr = i18n::tr_dyn(app_t);
+                        let lbl = text.elide_right(&app_tr, (kr.w - sc(44)).max(sc(30)), 11.0, scale, role);
                         draw_txt(
                             surf,
                             text,
@@ -3783,7 +5662,19 @@ impl StudioView {
 
         // --- CENTER: Search Pill + Segmented Filter + Elevated Icon Grid ---
         let mpad = sc(12);
-        let flt_w = if self.dev { sc(150) } else { sc(136) };
+        let f_all = i18n::tr("All");
+        let f_cus = i18n::tr("Custom");
+        let flt_w = if self.dev {
+            let flt_label = catalog::tr_filter_text(&self.filter);
+            (text.measure_width(flt_label, 11.0, scale, FontRole::UiRegular) + sc(34))
+                .clamp(sc(140), (mid_r.w * 46 / 100).max(sc(140)))
+        } else {
+            let half_req = text
+                .measure_width(f_all, 10.5, scale, FontRole::UiBold)
+                .max(text.measure_width(f_cus, 10.5, scale, FontRole::UiBold))
+                + sc(16);
+            (half_req * 2 + sc(6)).clamp(sc(132), (mid_r.w * 48 / 100).max(sc(132)))
+        };
         let search_r = Rect::new(
             mid_r.x + mpad,
             mid_r.y + mpad,
@@ -3815,8 +5706,9 @@ impl StudioView {
             mag_sz,
             pal.text_dim,
         );
+        let search_ph = i18n::tr("Search icons (name, place, app)...");
         let s_show = if search_disp.is_empty() && !search_focused {
-            "Search icons (name, place, app)..."
+            search_ph
         } else {
             &search_disp
         };
@@ -3877,13 +5769,13 @@ impl StudioView {
         // Filter control: Segmented All / Custom pills in user mode, Combo in --dev mode
         let flt_r = Rect::new(search_r.x + search_r.w + sc(8), mid_r.y + mpad, flt_w, sc(30));
         if self.dev {
-            let flt_label = catalog::filter_text(&self.filter);
+            let flt_label = catalog::tr_filter_text(&self.filter);
             self.draw_combo(surf, text, pal, scale, flt_r, flt_label, true, HitTarget::IconFilterCombo);
         } else {
             draw::fill_pill(surf, flt_r.x, flt_r.y, flt_r.w, flt_r.h, pal.panel_elevated);
             draw::stroke_pill(surf, flt_r.x, flt_r.y, flt_r.w, flt_r.h, b1, pal.line);
             let half = (flt_r.w - sc(6)) / 2;
-            for (fi, (fk, flbl)) in [("all", "All"), ("user", "Custom")].iter().enumerate() {
+            for (fi, (fk, flbl)) in [("all", f_all), ("user", f_cus)].iter().enumerate() {
                 let sr = Rect::new(
                     flt_r.x + sc(3) + fi as i32 * half,
                     flt_r.y + sc(3),
@@ -3899,14 +5791,16 @@ impl StudioView {
                     draw::fill_pill(surf, sr.x, sr.y, sr.w, sr.h, pal.hover);
                 }
                 let role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
-                let tw = text.measure_width(flbl, 10.5, scale, role);
+                let flbl_el = text.elide_right(flbl, (sr.w - sc(6)).max(sc(10)), 10.5, scale, role);
+                let tw = text.measure_width(&flbl_el, 10.5, scale, role);
                 let (_, _, flh) = text.line_metrics(10.5, scale, role);
-                draw_txt(
+                draw_txt_clipped(
                     surf,
                     text,
                     sr.x + (sr.w - tw) / 2,
                     sr.y + (sr.h - flh) / 2,
-                    flbl,
+                    sr.x + sr.w - sc(2),
+                    &flbl_el,
                     10.5,
                     scale,
                     role,
@@ -3922,24 +5816,35 @@ impl StudioView {
 
         let shown_slots: Vec<catalog::Slot> = self.visible_slots().into_iter().cloned().collect();
         let counts = self.catalog.counts(&self.choices);
-        let cnt_text = if self.dev {
-            let un = counts.get("current").copied().unwrap_or(0)
-                + counts.get("thirdparty").copied().unwrap_or(0)
-                + counts.get("fallback").copied().unwrap_or(0)
-                + counts.get("none").copied().unwrap_or(0);
-            format!(
-                "{} shown · {} total ({} custom, {} unassigned, {} stand-in)",
-                shown_slots.len(),
-                counts.get("slots").copied().unwrap_or(0),
-                counts.get("user").copied().unwrap_or(0),
-                un,
-                counts.get("fallback").copied().unwrap_or(0),
-            )
+        let cnt_text = if i18n::current_locale() == "en" {
+            if self.dev {
+                let un = counts.get("current").copied().unwrap_or(0)
+                    + counts.get("thirdparty").copied().unwrap_or(0)
+                    + counts.get("fallback").copied().unwrap_or(0)
+                    + counts.get("none").copied().unwrap_or(0);
+                format!(
+                    "{} shown · {} total ({} custom, {} unassigned, {} stand-in)",
+                    shown_slots.len(),
+                    counts.get("slots").copied().unwrap_or(0),
+                    counts.get("user").copied().unwrap_or(0),
+                    un,
+                    counts.get("fallback").copied().unwrap_or(0),
+                )
+            } else {
+                format!(
+                    "{} icons shown · {} customized",
+                    shown_slots.len(),
+                    counts.get("user").copied().unwrap_or(0)
+                )
+            }
         } else {
+            let total_c = counts.get("slots").copied().unwrap_or(0);
+            let user_c = counts.get("user").copied().unwrap_or(0);
             format!(
-                "{} icons shown · {} customized",
+                "{} / {total_c} {} · {user_c} {}",
                 shown_slots.len(),
-                counts.get("user").copied().unwrap_or(0)
+                i18n::tr("Icons").to_lowercase(),
+                i18n::tr("Custom icons").to_lowercase(),
             )
         };
         let cnt_y = search_r.y + search_r.h + sc(8);
@@ -4043,7 +5948,7 @@ impl StudioView {
                     .map(|(_, t)| t.to_string())
                     .unwrap_or_else(|| slot.id.clone())
             } else {
-                slot.friendly_name()
+                slot.display_friendly_name()
             };
             let n_role = if sel { FontRole::UiBold } else { FontRole::UiRegular };
             let n_el = text.elide_right(&name, tr.w - sc(12), 10.5, scale, n_role);
@@ -4059,7 +5964,7 @@ impl StudioView {
                 n_role,
                 pal.text,
             );
-            let a_el = text.elide_right(&slot.app_title, tr.w - sc(12), 9.5, scale, FontRole::UiRegular);
+            let a_el = text.elide_right(&slot.display_app_title(), tr.w - sc(12), 9.5, scale, FontRole::UiRegular);
             let aw = text.measure_width(&a_el, 9.5, scale, FontRole::UiRegular);
             draw_txt(
                 surf,
@@ -4097,12 +6002,19 @@ impl StudioView {
             .cloned();
 
         let Some(slot) = slot_opt else {
+            let empty_el = text.elide_right(
+                i18n::tr("Select an icon to inspect"),
+                dw,
+                13.0,
+                scale,
+                FontRole::UiBold,
+            );
             draw_txt(
                 surf,
                 text,
                 dx,
                 dy,
-                "Select an icon to inspect",
+                &empty_el,
                 13.0,
                 scale,
                 FontRole::UiBold,
@@ -4130,22 +6042,22 @@ impl StudioView {
         let title_str = if self.dev {
             slot.id.clone()
         } else {
-            slot.friendly_name()
+            slot.display_friendly_name()
         };
         let t_el = text.elide_right(&title_str, hw, 13.5, scale, FontRole::UiBold);
         draw_txt(surf, text, hx, dy + sc(2), &t_el, 13.5, scale, FontRole::UiBold, pal.text);
 
-        let sub = format!("{} · {}", slot.app_title, catalog::area_title(&slot.area));
+        let sub = format!("{} · {}", slot.display_app_title(), catalog::tr_area_title(&slot.area));
         let s_el = text.elide_right(&sub, hw, 11.0, scale, FontRole::UiRegular);
         draw_txt(surf, text, hx, dy + sc(22), &s_el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
 
         let st = slot.state(&self.choices);
         let st_lbl = if self.dev {
-            catalog::state_text(st)
+            catalog::tr_state_text(st)
         } else if st == "user" {
-            "Custom icon"
+            i18n::tr("Custom icon")
         } else {
-            "Default icon"
+            i18n::tr("Default icon")
         };
         let st_w = text.measure_width(st_lbl, 9.5, scale, FontRole::UiBold) + sc(20);
         let st_r = Rect::new(hx, dy + sc(39), st_w.min(hw), sc(18));
@@ -4172,18 +6084,13 @@ impl StudioView {
         );
         dy += hero_sz + sc(14);
 
+        let where_tr = i18n::tr_dyn(&slot.where_text);
         let wlines = draw_wrapped_text(
             surf,
             text,
-            dx,
-            dy,
-            dw,
-            3,
-            &slot.where_text,
-            11.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
+            (dx, dy, dw, 3),
+            &where_tr,
+            (11.0, scale, FontRole::UiRegular, pal.text_dim),
         );
         dy += wlines * sc(16) + sc(10);
 
@@ -4193,9 +6100,21 @@ impl StudioView {
         } else {
             vec![16, 32, 48]
         };
+        let light_name = i18n::tr("Light");
+        let dark_name = i18n::tr("Dark");
+        let tag_col_w = [
+            format!("{light_name} 200%"),
+            format!("{dark_name} 200%"),
+        ]
+        .iter()
+        .map(|s| text.measure_width(s, 9.5, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(sc(60))
+        .clamp(sc(60), (dw * 40 / 100).max(sc(60)))
+            + sc(16);
         for (band_idx, &(band_bg, band_fg, band_name)) in [
-            (pal.preview_light_bg, pal.preview_light_fg, "Light"),
-            (pal.preview_dark_bg, pal.preview_dark_fg, "Dark"),
+            (pal.preview_light_bg, pal.preview_light_fg, light_name),
+            (pal.preview_dark_bg, pal.preview_dark_fg, dark_name),
         ]
         .iter()
         .enumerate()
@@ -4219,18 +6138,19 @@ impl StudioView {
                 } else {
                     format!("{band_name} 200%")
                 };
+                let tag_el = text.elide_right(&tag, (tag_col_w - sc(12)).max(sc(30)), 9.5, scale, FontRole::UiBold);
                 draw_txt(
                     surf,
                     text,
                     dx + sc(10),
                     row_y + (row_h - sc(14)) / 2,
-                    &tag,
+                    &tag_el,
                     9.5,
                     scale,
                     FontRole::UiBold,
                     band_fg,
                 );
-                let mut px = dx + sc(78);
+                let mut px = dx + tag_col_w;
                 for &z in &preview_sizes {
                     let dev_z = z * mult;
                     let draw_px = (dev_z as i32).min(sc(46));
@@ -4292,25 +6212,19 @@ impl StudioView {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&c.source);
-                format!("Using custom icon: {base}")
+                format!("{}: {base}", i18n::tr("Custom icon"))
             } else {
-                "Custom icon file missing; showing default icon.".to_string()
+                i18n::tr("Custom icon file missing; showing default icon.").to_string()
             }
         } else {
-            format!("Using the default {} icon.", slot.app_title)
+            format!("{} — {}", i18n::tr("Default icon"), slot.display_app_title())
         };
         let dl = draw_wrapped_text(
             surf,
             text,
-            dx,
-            dy,
-            dw,
-            2,
+            (dx, dy, dw, 2),
             &draws_txt,
-            11.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
+            (11.0, scale, FontRole::UiRegular, pal.text_dim),
         );
         dy += dl * sc(16) + sc(10);
 
@@ -4318,7 +6232,11 @@ impl StudioView {
         let ro = self.gate_text.is_some();
         let bh = sc(30);
         let gap_b = sc(6);
-        let b3w = sc(66);
+        let ch_lbl = i18n::tr("Change icon...");
+        let fld_lbl = i18n::tr("From folder...");
+        let rst_lbl = i18n::tr("Reset");
+        let b3w = (text.measure_width(rst_lbl, 11.0, scale, FontRole::UiRegular) + sc(22))
+            .clamp(sc(66), (dw * 30 / 100).max(sc(66)));
         let rem = (dw - b3w - gap_b * 2).max(sc(120));
         let b1w = rem / 2;
         let b2w = rem - b1w;
@@ -4329,7 +6247,7 @@ impl StudioView {
             scale,
             Rect::new(dx, dy, b1w, bh),
             right_r,
-            "Change icon...",
+            ch_lbl,
             PillStyle::Primary,
             !ro,
             HitTarget::IconChange,
@@ -4341,7 +6259,7 @@ impl StudioView {
             scale,
             Rect::new(dx + b1w + gap_b, dy, b2w, bh),
             right_r,
-            "From folder...",
+            fld_lbl,
             PillStyle::Secondary,
             !ro,
             HitTarget::IconPickFolder,
@@ -4353,7 +6271,7 @@ impl StudioView {
             scale,
             Rect::new(dx + b1w + b2w + gap_b * 2, dy, b3w, bh),
             right_r,
-            "Reset",
+            rst_lbl,
             PillStyle::Danger,
             ch.is_some() && !ro,
             HitTarget::IconReset,
@@ -4362,35 +6280,36 @@ impl StudioView {
 
         // Apply note + optional Restart pill
         let (how_kind, app_id_opt) = applymod::how(&slot, &self.shell_table);
-        let apply_txt = match how_kind {
-            Some("restart") => format!(
-                "{} stays loaded — restart it to apply a new icon.",
-                slot.app_title
-            ),
-            Some("next-start") => format!("Shown next time {} starts.", slot.app_title),
-            _ if slot.folder.is_none() => {
-                "Shared symbol — apps show the new icon next time they start.".to_string()
+        let app_disp = slot.display_app_title();
+        let apply_txt = if i18n::current_locale() == "en" {
+            match how_kind {
+                Some("restart") => format!(
+                    "{app_disp} stays loaded — restart it to apply a new icon."
+                ),
+                Some("next-start") => format!("Shown next time {app_disp} starts."),
+                _ if slot.folder.is_none() => {
+                    "Shared symbol — apps show the new icon next time they start.".to_string()
+                }
+                _ => String::new(),
             }
-            _ => String::new(),
+        } else {
+            match how_kind {
+                Some("restart") => format!("{app_disp}: {}", i18n::tr("Restart required to apply")),
+                _ => String::new(),
+            }
         };
         if !apply_txt.is_empty() {
             let al = draw_wrapped_text(
                 surf,
                 text,
-                dx,
-                dy,
-                dw,
-                2,
+                (dx, dy, dw, 2),
                 &apply_txt,
-                10.5,
-                scale,
-                FontRole::UiRegular,
-                pal.text_dim,
+                (10.5, scale, FontRole::UiRegular, pal.text_dim),
             );
             dy += al * sc(15) + sc(8);
         }
         if let (Some("restart"), Some(aid)) = (how_kind, app_id_opt) {
-            let rlbl = format!("Restart {}", slot.app_title);
+            let rlbl = format!("{} {app_disp}", i18n::tr("Restart"));
             let rw = text.measure_width(&rlbl, 11.0, scale, FontRole::UiRegular) + sc(26);
             self.draw_pill_button_clipped(
                 surf,
@@ -4415,28 +6334,30 @@ impl StudioView {
                 text,
                 dx,
                 dy,
-                "Guidelines",
+                i18n::tr("Guidelines"),
                 12.0,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
             dy += lh + sc(6);
-            let kw = sc(76);
-            for (k, v) in guide::guidelines(&slot) {
-                draw_txt(surf, text, dx, dy, k, 10.5, scale, FontRole::UiBold, pal.text);
+            let rows = guide::guidelines(&slot);
+            let kw = rows
+                .iter()
+                .map(|(k, _)| text.measure_width(k, 10.5, scale, FontRole::UiBold))
+                .max()
+                .unwrap_or(sc(68))
+                .clamp(sc(68), (dw * 46 / 100).max(sc(68)))
+                + sc(10);
+            for (k, v) in rows {
+                let k_el = text.elide_right(k, (kw - sc(6)).max(sc(30)), 10.5, scale, FontRole::UiBold);
+                draw_txt(surf, text, dx, dy, &k_el, 10.5, scale, FontRole::UiBold, pal.text);
                 let vl = draw_wrapped_text(
                     surf,
                     text,
-                    dx + kw,
-                    dy,
-                    (dw - kw).max(sc(80)),
-                    3,
+                    (dx + kw, dy, (dw - kw).max(sc(80)), 3),
                     &v,
-                    10.5,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.text_dim,
+                    (10.5, scale, FontRole::UiRegular, pal.text_dim),
                 );
                 dy += vl * sc(15) + sc(4);
             }
@@ -4516,9 +6437,10 @@ impl StudioView {
             }
         };
 
-        draw::fill_pill(surf, r.x, r.y, r.w, r.h, bg);
+        let prad = self.pill_rad(r.h);
+        draw::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, prad, bg);
         if let Some(bd) = border {
-            draw::stroke_pill(surf, r.x, r.y, r.w, r.h, b1, bd);
+            draw::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, prad, b1, bd);
         }
         let ui_px = 11.0_f32;
         let el = text.elide_right(label, (r.w - (12.0 * scale).round() as i32).max(1), ui_px, scale, role);
@@ -4580,9 +6502,10 @@ impl StudioView {
                 ),
             }
         };
-        draw::fill_pill(surf, r.x, r.y, r.w, r.h, bg);
+        let prad = self.pill_rad(r.h);
+        draw::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, prad, bg);
         if let Some(bd) = border {
-            draw::stroke_pill(surf, r.x, r.y, r.w, r.h, b1, bd);
+            draw::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, prad, b1, bd);
         }
         let ic_sz = sc(13);
         let ui_px = 11.5_f32;
@@ -4638,14 +6561,16 @@ impl StudioView {
         } else {
             pal.button
         };
-        draw::fill_pill(surf, r.x, r.y, r.w, r.h, track_bg);
+        let sw_rad = self.pill_rad(r.h);
+        draw::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, sw_rad, track_bg);
         if !checked {
-            draw::stroke_pill(
+            draw::stroke_rounded_rect(
                 surf,
                 r.x,
                 r.y,
                 r.w,
                 r.h,
+                sw_rad,
                 b1,
                 if enabled { pal.border } else { pal.line },
             );
@@ -4664,7 +6589,17 @@ impl StudioView {
         } else {
             pal.text
         };
-        draw::fill_circle(surf, cx, cy, knob_r, knob_col);
+        if self.live_ui_style.is_modern() {
+            draw::fill_circle(surf, cx, cy, knob_r, knob_col);
+        } else {
+            let ksz = (r.h - sc(6)).max(6);
+            let kx = if checked {
+                r.x + r.w - sc(3) - ksz
+            } else {
+                r.x + sc(3)
+            };
+            surf.fill_rect(kx, r.y + (r.h - ksz) / 2, ksz, ksz, knob_col);
+        }
         self.hits.push(HitBox {
             rect: r,
             target,
@@ -4703,7 +6638,7 @@ impl StudioView {
         let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
         let b1 = (1.0 * scale).round().max(1.0) as i32;
         let hov = enabled && self.hover.as_ref() == Some(&target);
-        let rad = sc(7);
+        let rad = self.ui_rad(7, scale);
         draw::fill_rounded_rect(
             surf,
             r.x,
@@ -4803,7 +6738,7 @@ impl StudioView {
     ) {
         let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
         let b1 = (1.0 * scale).round().max(1.0) as i32;
-        let rad = sc(7);
+        let rad = self.ui_rad(7, scale);
         draw::fill_rounded_rect(
             surf,
             r.x,
@@ -4877,7 +6812,7 @@ impl StudioView {
     ) {
         let sc = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
         let b1 = (1.0 * scale).round().max(1.0) as i32;
-        let rad = sc(7);
+        let rad = self.ui_rad(7, scale);
         let btn_w = sc(30);
         draw::fill_rounded_rect(
             surf,
@@ -5000,7 +6935,7 @@ impl StudioView {
                 scale,
                 eye_r,
                 clip,
-                "Eyedropper",
+                i18n::tr("Eyedropper"),
                 PillStyle::Secondary,
                 enabled,
                 HitTarget::PropEyedropper(part.into(), key.into()),
@@ -5009,22 +6944,29 @@ impl StudioView {
 
         let (h_deg, s_pct, l_pct) = hex_to_hsl(hex_val);
         let sliders: [(&str, char, f32, f32, bool); 3] = [
-            ("Hue", 'h', h_deg, 359.0, enabled),
-            ("Saturation", 's', s_pct, 100.0, enabled),
-            ("Lightness", 'l', l_pct, 100.0, enabled),
+            (i18n::tr("Hue"), 'h', h_deg, 359.0, enabled),
+            (i18n::tr("Saturation"), 's', s_pct, 100.0, enabled),
+            (i18n::tr("Lightness"), 'l', l_pct, 100.0, enabled),
         ];
         let mut sy = y0 + sw_sz + sc(8);
-        let lbl_w = sc(70);
+        let lbl_w = sliders
+            .iter()
+            .map(|(l, ..)| text.measure_width(l, 10.5, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(sc(66))
+            .clamp(sc(66), (total_w * 42 / 100).max(sc(66)))
+            + sc(6);
         let (_, _, lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
         for (lbl, ch, val, max_v, sl_en) in sliders {
             let sr = Rect::new(clip.x + lbl_w, sy, (total_w - lbl_w - sc(2)).max(sc(60)), sc(18));
             if sr.y >= clip.y && sr.y + sr.h <= clip.y + clip.h {
+                let lbl_el = text.elide_right(lbl, (lbl_w - sc(6)).max(sc(24)), 10.5, scale, FontRole::UiRegular);
                 draw_txt(
                     surf,
                     text,
                     clip.x,
                     sy + (sc(18) - lh) / 2,
-                    lbl,
+                    &lbl_el,
                     10.5,
                     scale,
                     FontRole::UiRegular,
@@ -5306,9 +7248,15 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
         let apps = mode.get("apps").and_then(Value::as_str).unwrap_or("dark");
         let shell = mode.get("shell").and_then(Value::as_str).unwrap_or(apps);
         let lbl = if apps == shell {
-            format!("Mode: {}", capitalize(apps))
+            format!("{} {}", i18n::tr("Mode:"), tr_choice_value(apps))
         } else {
-            format!("Apps: {} · Shell: {}", capitalize(apps), capitalize(shell))
+            format!(
+                "{}: {} · {} {}",
+                i18n::tr("Apps"),
+                tr_choice_value(apps),
+                i18n::tr("Shell:"),
+                tr_choice_value(shell)
+            )
         };
         chips.push(SummaryChip {
             label: lbl,
@@ -5324,11 +7272,11 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
     if let Some(acc) = parts.get("accent").and_then(Value::as_object) {
         match acc.get("accent").and_then(Value::as_str) {
             Some(h) => chips.push(SummaryChip {
-                label: format!("Accent: {}", h.to_ascii_uppercase()),
+                label: format!("{}: {}", i18n::tr("Accent"), h.to_ascii_uppercase()),
                 swatch: Some(hex(h)),
             }),
             None => chips.push(SummaryChip {
-                label: "Accent: Default Blue".into(),
+                label: i18n::tr("Accent: Default Blue").into(),
                 swatch: Some(hex("#0078d7")),
             }),
         }
@@ -5338,7 +7286,7 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
         .and_then(Value::as_str)
     {
         chips.push(SummaryChip {
-            label: format!("Accent: {}", ac.to_ascii_uppercase()),
+            label: format!("{}: {}", i18n::tr("Accent"), ac.to_ascii_uppercase()),
             swatch: Some(hex(ac)),
         });
     }
@@ -5347,25 +7295,25 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
     if let Some(tb) = parts.get("taskbar").and_then(Value::as_object) {
         let mut bits = Vec::new();
         if let Some(st) = tb.get("style").and_then(Value::as_str) {
-            bits.push(capitalize(st));
+            bits.push(tr_choice_value(st));
         }
         if let Some(al) = tb.get("alignment").and_then(Value::as_str) {
             if al != "left" || bits.is_empty() {
-                bits.push(capitalize(al));
+                bits.push(tr_choice_value(al));
             }
         }
         if tb.get("accent").and_then(Value::as_bool) == Some(true) {
-            bits.push("Accent tint".into());
+            bits.push(i18n::tr("Accent tint").into());
         }
         if let Some(edge) = tb.get("edge").and_then(Value::as_str) {
             if edge != "bottom" {
-                bits.push(capitalize(edge));
+                bits.push(tr_choice_value(edge));
             }
         }
         let lbl = if bits.is_empty() {
-            "Taskbar: Custom".into()
+            i18n::tr("Taskbar: Custom").into()
         } else {
-            format!("Bar: {}", bits.join(" · "))
+            format!("{}: {}", i18n::tr("Taskbar"), bits.join(" · "))
         };
         chips.push(SummaryChip {
             label: lbl,
@@ -5378,15 +7326,15 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
         for (fid, val) in look {
             if let Some(v) = val.as_str() {
                 let short_k = match fid.as_str() {
-                    "apps" => "Apps",
-                    "folders" => "Folders",
-                    "startcats" => "Menu",
-                    "settings" => "Settings",
-                    "startbutton" => "Start",
+                    "apps" => i18n::tr("Apps"),
+                    "folders" => i18n::tr("Folders"),
+                    "startcats" => i18n::tr("Menu"),
+                    "settings" => i18n::tr("Settings"),
+                    "startbutton" => i18n::tr("Start menu"),
                     other => other,
                 };
                 chips.push(SummaryChip {
-                    label: format!("{short_k}: {}", capitalize(v)),
+                    label: format!("{short_k}: {}", i18n::tr_dyn(&capitalize(v))),
                     swatch: None,
                 });
             }
@@ -5396,9 +7344,9 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
     // 5. Icons count (clean summary — NEVER "0 icons (every icon bac...")
     if let Some(ic) = parts.get("icons").and_then(Value::as_object) {
         let lbl = if ic.is_empty() {
-            "Icons: Default".into()
+            format!("{}: {}", i18n::tr("Icons"), i18n::tr("Default"))
         } else {
-            format!("Icons: {} custom", ic.len())
+            format!("{}: {} {}", i18n::tr("Icons"), ic.len(), i18n::tr("Custom").to_lowercase())
         };
         chips.push(SummaryChip {
             label: lbl,
@@ -5410,12 +7358,12 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
     if let Some(fr) = parts.get("frames").and_then(Value::as_object) {
         if fr.get("accent_border").and_then(Value::as_bool) == Some(true) {
             chips.push(SummaryChip {
-                label: "Frames: Accent border".into(),
+                label: i18n::tr("Frames: Accent border").into(),
                 swatch: None,
             });
         } else if !fr.is_empty() {
             chips.push(SummaryChip {
-                label: "Frames: Custom".into(),
+                label: i18n::tr("Frames: Custom").into(),
                 swatch: None,
             });
         }
@@ -5426,9 +7374,9 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
         let any_set = ft.values().any(|v| !v.is_null());
         chips.push(SummaryChip {
             label: if any_set {
-                "Fonts: Custom".into()
+                i18n::tr("Fonts: Custom").into()
             } else {
-                "Fonts: Default".into()
+                i18n::tr("Fonts: Default").into()
             },
             swatch: None,
         });
@@ -5439,7 +7387,7 @@ fn extract_summary_chips(data: &Value) -> Vec<SummaryChip> {
         let sw = wp.get("color").and_then(Value::as_str).map(hex);
         let mode = wp.get("mode").and_then(Value::as_str).unwrap_or("color");
         chips.push(SummaryChip {
-            label: format!("Wallpaper: {}", capitalize(mode)),
+            label: format!("{}: {}", i18n::tr("Wallpaper"), tr_choice_value(mode)),
             swatch: sw,
         });
     }
@@ -5457,7 +7405,7 @@ fn capitalize(s: &str) -> String {
 
 fn friendly_part_value(v: &Value) -> String {
     if v.is_null() {
-        return "Default".into();
+        return i18n::tr("Default").into();
     }
     presets::show_value(v)
 }
@@ -5465,16 +7413,12 @@ fn friendly_part_value(v: &Value) -> String {
 pub fn draw_wrapped_text(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
-    x: i32,
-    y: i32,
-    max_w: i32,
-    max_lines: i32,
+    bounds: (i32, i32, i32, i32),
     s: &str,
-    px: f32,
-    scale: f32,
-    role: FontRole,
-    col: Rgb,
+    style: (f32, f32, FontRole, Rgb),
 ) -> i32 {
+    let (x, y, max_w, max_lines) = bounds;
+    let (px, scale, role, col) = style;
     if s.is_empty() || max_w <= 8 {
         return 0;
     }
@@ -5510,7 +7454,7 @@ pub fn draw_wrapped_text(
 }
 
 fn tint_pixmap(mut pix: IconPixmap, col: Rgb) -> IconPixmap {
-    for px in pix.rgba.chunks_exact_mut(4) {
+    for px in pix.rgba.as_chunks_mut::<4>().0 {
         px[0] = col.0;
         px[1] = col.1;
         px[2] = col.2;

@@ -13,11 +13,6 @@ pub struct Palette {
     pub accent: Rgb,
     pub tile_rec: Rgb,
     pub tile_rec_border: Rgb,
-    pub tile_open: Rgb,
-    pub mic_on_bg: Rgb,
-    pub mic_on_border: Rgb,
-    pub mic_off_bg: Rgb,
-    pub mic_off_border: Rgb,
     pub rec_badge_fg: Rgb,
     pub heading: Rgb,
     pub text_disabled: Rgb,
@@ -39,9 +34,6 @@ impl Palette {
     pub fn from_tokens(tok: ModernTokens) -> Self {
         let light = tok.is_light;
         let tile_rec = mix_rgb(tok.card, tok.danger, if light { 0.14 } else { 0.28 });
-        let tile_open = mix_rgb(tok.card, tok.accent, if light { 0.10 } else { 0.18 });
-        let mic_on_bg = mix_rgb(tok.card, tok.success, if light { 0.13 } else { 0.20 });
-        let mic_off_bg = mix_rgb(tok.card, tok.danger, if light { 0.13 } else { 0.22 });
         let rec_badge_fg = if light {
             mix_rgb(tok.danger, (0, 0, 0), 0.35)
         } else {
@@ -55,11 +47,6 @@ impl Palette {
             accent: tok.accent,
             tile_rec,
             tile_rec_border: tok.danger,
-            tile_open,
-            mic_on_bg,
-            mic_on_border: tok.success,
-            mic_off_bg,
-            mic_off_border: tok.danger,
             rec_badge_fg,
             heading: tok.text,
             text_disabled,
@@ -78,4 +65,36 @@ impl Palette {
             _ => self.accent,
         }
     }
+}
+
+/// Ensure foreground `fg` meets WCAG AA (`>= 4.5:1`) against `bg`.
+pub fn ensure_aa_fg(fg: Rgb, bg: Rgb) -> Rgb {
+    theme::ensure_visible_on_bg(fg, bg, 4.5)
+}
+
+/// High-contrast secondary/muted label on `bg` (lifted above `>= 5.5:1` so thin strokes stay crisp).
+#[cfg(test)]
+pub fn muted_aa(tok: &ModernTokens, bg: Rgb) -> Rgb {
+    let base = mix_rgb(tok.muted, tok.text, 0.35);
+    theme::ensure_visible_on_bg(base, bg, 5.5)
+}
+
+/// Compute a solid pill `(bg, fg)` pair guaranteed to reach `>= 4.6:1` WCAG AA contrast.
+pub fn solid_pill_pair(desired_bg: Rgb) -> (Rgb, Rgb) {
+    let ink = theme::contrast_ink(desired_bg);
+    if theme::contrast_ratio_rgb(ink, desired_bg) >= 4.6 {
+        return (desired_bg, ink);
+    }
+    let toward = if ink == (255, 255, 255) {
+        (0, 0, 0)
+    } else {
+        (255, 255, 255)
+    };
+    for step in 1..=20 {
+        let cand = mix_rgb(desired_bg, toward, step as f32 / 20.0);
+        if theme::contrast_ratio_rgb(ink, cand) >= 4.6 {
+            return (cand, ink);
+        }
+    }
+    (desired_bg, ink)
 }

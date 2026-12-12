@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{PhysicalKeys, XK_ESCAPE, XK_RETURN};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use serde_json::{json, Map, Value};
@@ -241,7 +242,8 @@ pub fn show_folder_options_dialog(
     repaint_parent: &mut dyn FnMut(),
 ) -> FolderOptionsOutcome {
     let mut outcome = FolderOptionsOutcome::default();
-    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, "Folder Options", 460, 520, scale) else {
+    let title_lbl = i18n::tr("Folder Options");
+    let Ok(mut dlg) = ModalWin::open(conn, screen_num, parent, title_lbl, 460, 520, scale) else {
         return outcome;
     };
     let pkeys = PhysicalKeys::from_connection(conn);
@@ -254,7 +256,16 @@ pub fn show_folder_options_dialog(
     let mut need_draw = true;
     let mut mapped = false;
 
-    let tab_labels = ["General", "View", "Search"];
+    let tab_labels_cow = [
+        i18n::tr("General"),
+        i18n::tr("View"),
+        i18n::tr("Search"),
+    ];
+    let tab_labels: [&str; 3] = [
+        tab_labels_cow[0],
+        tab_labels_cow[1],
+        tab_labels_cow[2],
+    ];
 
     #[derive(Default)]
     struct OptHit {
@@ -275,12 +286,20 @@ pub fn show_folder_options_dialog(
         let body_y = tab_y + tab_h;
         let body_w = w - pad * 2;
         let body_h = h - body_y - sp(48, scale);
-        let btn_w = sp(80, scale);
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let apply_lbl = i18n::tr("Apply");
+        let mut bw = |lbl: &str| {
+            sp(80, scale).max(text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + sp(20, scale))
+        };
         let btn_h = sp(26, scale);
         let btn_y = h - sp(38, scale);
-        let apply_r = (w - pad - btn_w, btn_y, btn_w, btn_h);
-        let cancel_r = (apply_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
-        let ok_r = (cancel_r.0 - sp(8, scale) - btn_w, btn_y, btn_w, btn_h);
+        let apply_w = bw(apply_lbl);
+        let cancel_w = bw(cancel_lbl);
+        let ok_w = bw(ok_lbl);
+        let apply_r = (w - pad - apply_w, btn_y, apply_w, btn_h);
+        let cancel_r = (apply_r.0 - sp(8, scale) - cancel_w, btn_y, cancel_w, btn_h);
+        let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
 
         let dirty = cur.has_changes(&base);
 
@@ -310,10 +329,13 @@ pub fn show_folder_options_dialog(
 
             match OptionsTab::from_index(active_tab) {
                 OptionsTab::General => {
-                    draw_section(&mut dlg.surf, text, "Open File Explorer to", &mut y);
+                    let s_open = i18n::tr("Open File Explorer to");
+                    draw_section(&mut dlg.surf, text, s_open, &mut y);
+                    let open_pc = i18n::tr("My PC");
+                    let open_qa = i18n::tr("Fast Access");
                     for (id, val, lbl) in [
-                        (101, "this_pc", "My PC"),
-                        (102, "quick_access", "Quick access"),
+                        (101, "this_pc", open_pc),
+                        (102, "quick_access", open_qa),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -326,10 +348,13 @@ pub fn show_folder_options_dialog(
                     }
                     y += sp(10, scale);
 
-                    draw_section(&mut dlg.surf, text, "Browse folders", &mut y);
+                    let s_browse = i18n::tr("Browse folders");
+                    draw_section(&mut dlg.surf, text, s_browse, &mut y);
+                    let b_same = i18n::tr("Open each folder in the same window");
+                    let b_new = i18n::tr("Open each folder in its own window");
                     for (id, new_win, lbl) in [
-                        (103, false, "Open each folder in the same window"),
-                        (104, true, "Open each folder in its own window"),
+                        (103, false, b_same),
+                        (104, true, b_new),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -342,10 +367,13 @@ pub fn show_folder_options_dialog(
                     }
                     y += sp(10, scale);
 
-                    draw_section(&mut dlg.surf, text, "Mouse & Tabs", &mut y);
+                    let s_mouse = i18n::tr("Mouse & Tabs");
+                    draw_section(&mut dlg.surf, text, s_mouse, &mut y);
+                    let m_up = i18n::tr("Double-click empty space to go up a folder");
+                    let m_rest = i18n::tr("Restore previous folder tabs at launch");
                     for (id, checked, lbl) in [
-                        (105, cur.double_click_up, "Double-click empty space to go up a folder"),
-                        (106, cur.restore_session, "Restore previous folder tabs at launch"),
+                        (105, cur.double_click_up, m_up),
+                        (106, cur.restore_session, m_rest),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -358,20 +386,30 @@ pub fn show_folder_options_dialog(
                     }
                     y += sp(10, scale);
 
-                    draw_section(&mut dlg.surf, text, "Privacy", &mut y);
+                    let s_priv = i18n::tr("Privacy");
+                    draw_section(&mut dlg.surf, text, s_priv, &mut y);
+                    let clr_lbl = if history_cleared {
+                        i18n::tr("Cleared")
+                    } else {
+                        i18n::tr("Clear")
+                    };
+                    let clr_w = sp(82, scale)
+                        .max(text.measure_width(clr_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
+                    let clr_desc = i18n::tr("Clear recent files and address bar history");
+                    let clr_desc_el = text.elide_right(clr_desc.as_ref(), (pw - clr_w - sp(12, scale)).max(sp(80, scale)), 12.0, scale, FontRole::UiRegular);
                     draw_text_top(
                         &mut dlg.surf,
                         text,
-                        "Clear recent files and address bar history",
+                        &clr_desc_el,
                         px + sp(4, scale),
                         y + sp(5, scale),
-                        px + pw - sp(92, scale),
+                        px + pw - clr_w - sp(10, scale),
                         12.0,
                         scale,
                         FontRole::UiRegular,
                         pal.text,
                     );
-                    let clr_r = (px + pw - sp(82, scale), y, sp(82, scale), sp(26, scale));
+                    let clr_r = (px + pw - clr_w, y, clr_w, sp(26, scale));
                     draw_button(
                         &mut dlg.surf,
                         text,
@@ -380,7 +418,7 @@ pub fn show_folder_options_dialog(
                         clr_r.1,
                         clr_r.2,
                         clr_r.3,
-                        if history_cleared { "Cleared" } else { "Clear" },
+                        clr_lbl,
                         hover_id == 107,
                         false,
                         !history_cleared,
@@ -389,11 +427,14 @@ pub fn show_folder_options_dialog(
                     hits.push(OptHit { id: 107, r: clr_r });
                 }
                 OptionsTab::View => {
-                    draw_section(&mut dlg.surf, text, "Folder views", &mut y);
+                    let s_fv = i18n::tr("Folder views");
+                    draw_section(&mut dlg.surf, text, s_fv, &mut y);
+                    let fv_hint = i18n::tr("Apply the current folder view to all folders, or reset saved views.");
+                    let fv_hint_el = text.elide_right(fv_hint.as_ref(), pw - sp(4, scale), 11.5, scale, FontRole::UiRegular);
                     draw_text_top(
                         &mut dlg.surf,
                         text,
-                        "Apply the current folder view to all folders, or reset saved views.",
+                        &fv_hint_el,
                         px + sp(2, scale),
                         y,
                         px + pw,
@@ -403,8 +444,12 @@ pub fn show_folder_options_dialog(
                         pal.dim,
                     );
                     y += sp(22, scale);
-                    let fw = sp(132, scale);
-                    let rw = sp(116, scale);
+                    let af_lbl = i18n::tr("Apply to Folders");
+                    let rf_lbl = i18n::tr("Reset Folders");
+                    let fw = sp(132, scale)
+                        .max(text.measure_width(af_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
+                    let rw = sp(116, scale)
+                        .max(text.measure_width(rf_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
                     let af_r = (px + pw - fw - rw - sp(8, scale), y, fw, sp(26, scale));
                     let rf_r = (px + pw - rw, y, rw, sp(26, scale));
                     draw_button(
@@ -415,7 +460,7 @@ pub fn show_folder_options_dialog(
                         af_r.1,
                         af_r.2,
                         af_r.3,
-                        "Apply to Folders",
+                        af_lbl,
                         hover_id == 201,
                         false,
                         can_apply_to_folders,
@@ -429,7 +474,7 @@ pub fn show_folder_options_dialog(
                         rf_r.1,
                         rf_r.2,
                         rf_r.3,
-                        "Reset Folders",
+                        rf_lbl,
                         hover_id == 202,
                         false,
                         true,
@@ -439,10 +484,13 @@ pub fn show_folder_options_dialog(
                     hits.push(OptHit { id: 202, r: rf_r });
                     y += sp(36, scale);
 
-                    draw_section(&mut dlg.surf, text, "Advanced settings", &mut y);
+                    let s_adv = i18n::tr("Advanced settings");
+                    draw_section(&mut dlg.surf, text, s_adv, &mut y);
+                    let h_no = i18n::tr("Don't show hidden files, folders, or drives");
+                    let h_yes = i18n::tr("Show hidden files, folders, and drives");
                     for (id, val, lbl) in [
-                        (203, false, "Don't show hidden files, folders, or drives"),
-                        (204, true, "Show hidden files, folders, and drives"),
+                        (203, false, h_no),
+                        (204, true, h_yes),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -454,13 +502,19 @@ pub fn show_folder_options_dialog(
                         y += row_h;
                     }
                     y += sp(4, scale);
+                    let l_ext = i18n::tr("Show file name extensions");
+                    let l_ff = i18n::tr("Keep folders on top when sorting");
+                    let l_prev = i18n::tr("Show folder content previews on icons");
+                    let l_conf = i18n::tr("Confirm before moving items to Recycle Bin");
+                    let l_nav = i18n::tr("Show navigation pane");
+                    let l_empty = i18n::tr("Hide empty drives");
                     for (id, checked, lbl) in [
-                        (205, cur.show_ext, "Show file name extensions"),
-                        (206, cur.folders_first, "Keep folders on top when sorting"),
-                        (207, cur.folder_previews, "Show folder content previews on icons"),
-                        (208, cur.confirm_trash, "Confirm before moving items to Recycle Bin"),
-                        (209, cur.nav_visible, "Show navigation pane"),
-                        (210, cur.hide_empty_drives, "Hide empty drives"),
+                        (205, cur.show_ext, l_ext),
+                        (206, cur.folders_first, l_ff),
+                        (207, cur.folder_previews, l_prev),
+                        (208, cur.confirm_trash, l_conf),
+                        (209, cur.nav_visible, l_nav),
+                        (210, cur.hide_empty_drives, l_empty),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -473,11 +527,19 @@ pub fn show_folder_options_dialog(
                     }
                 }
                 OptionsTab::Search => {
-                    draw_section(&mut dlg.surf, text, "How to search", &mut y);
+                    let s_how = i18n::tr("How to search");
+                    draw_section(&mut dlg.surf, text, s_how, &mut y);
+                    let l_idx = if i18n::active_locale() == "en" {
+                        "Use nfua-searchd index when searching"
+                    } else {
+                        i18n::tr("Search Indexer")
+                    };
+                    let l_cont = i18n::tr("Search inside file contents (plain text files)");
+                    let l_shid = i18n::tr("Show hidden and system files in search results");
                     for (id, checked, lbl) in [
-                        (301, cur.index_search, "Use nfua-searchd index when searching"),
-                        (302, cur.search_contents, "Search inside file contents (plain text files)"),
-                        (303, cur.search_hidden, "Show hidden and system files in search results"),
+                        (301, cur.index_search, l_idx),
+                        (302, cur.search_contents, l_cont),
+                        (303, cur.search_hidden, l_shid),
                     ] {
                         let r = (px, y, pw, row_h);
                         if hover_id == id {
@@ -492,7 +554,9 @@ pub fn show_folder_options_dialog(
             }
 
             // Restore Defaults button at bottom-right of tab body
-            let rd_w = sp(128, scale);
+            let rd_lbl = i18n::tr("Restore Defaults");
+            let rd_w = sp(128, scale)
+                .max(text.measure_width(rd_lbl.as_ref(), 12.0, scale, FontRole::UiRegular) + sp(20, scale));
             let rd_r = (px + pw - rd_w, body_y + body_h - sp(36, scale), rd_w, sp(26, scale));
             draw_button(
                 &mut dlg.surf,
@@ -502,7 +566,7 @@ pub fn show_folder_options_dialog(
                 rd_r.1,
                 rd_r.2,
                 rd_r.3,
-                "Restore Defaults",
+                rd_lbl,
                 hover_id == 90,
                 false,
                 true,
@@ -526,9 +590,9 @@ pub fn show_folder_options_dialog(
             }
 
             // OK / Cancel / Apply bottom bar
-            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, "OK", hover_id == 1, true, true, scale);
-            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, "Cancel", hover_id == 2, false, true, scale);
-            draw_button(&mut dlg.surf, text, pal, apply_r.0, apply_r.1, apply_r.2, apply_r.3, "Apply", hover_id == 3, false, dirty, scale);
+            draw_button(&mut dlg.surf, text, pal, ok_r.0, ok_r.1, ok_r.2, ok_r.3, ok_lbl, hover_id == 1, true, true, scale);
+            draw_button(&mut dlg.surf, text, pal, cancel_r.0, cancel_r.1, cancel_r.2, cancel_r.3, cancel_lbl, hover_id == 2, false, true, scale);
+            draw_button(&mut dlg.surf, text, pal, apply_r.0, apply_r.1, apply_r.2, apply_r.3, apply_lbl, hover_id == 3, false, dirty, scale);
 
             if !mapped {
                 dlg.show();
@@ -582,7 +646,7 @@ pub fn show_folder_options_dialog(
                         on_apply(&cur);
                         base = cur.clone();
                         outcome.applied_values = Some(cur.clone());
-                        status_msg = "Settings applied.".into();
+                        status_msg = i18n::tr("Settings applied.").to_owned();
                         repaint_parent();
                         need_draw = true;
                     } else if let Some(h) = hits.iter().find(|h| hit_rect(mx, my, h.r)) {
@@ -597,17 +661,29 @@ pub fn show_folder_options_dialog(
                                 on_clear_history();
                                 history_cleared = true;
                                 outcome.cleared_history = true;
-                                status_msg = "Explorer history cleared.".into();
+                                status_msg = if i18n::active_locale() == "en" {
+                                    "Explorer history cleared.".into()
+                                } else {
+                                    i18n::tr("Cleared").to_owned()
+                                };
                             }
                             201 if can_apply_to_folders => {
                                 on_apply_to_folders();
                                 outcome.applied_to_folders = true;
-                                status_msg = "Applied current view to all folders.".into();
+                                status_msg = if i18n::active_locale() == "en" {
+                                    "Applied current view to all folders.".into()
+                                } else {
+                                    i18n::tr("Settings applied.").to_owned()
+                                };
                             }
                             202 => {
                                 on_reset_folders();
                                 outcome.reset_folders = true;
-                                status_msg = "Remembered folder views reset.".into();
+                                status_msg = if i18n::active_locale() == "en" {
+                                    "Remembered folder views reset.".into()
+                                } else {
+                                    i18n::tr("Settings applied.").to_owned()
+                                };
                             }
                             203 => cur.show_hidden = false,
                             204 => cur.show_hidden = true,
@@ -622,7 +698,11 @@ pub fn show_folder_options_dialog(
                             303 => cur.search_hidden = !cur.search_hidden,
                             90 => {
                                 cur.restore_tab_defaults(OptionsTab::from_index(active_tab));
-                                status_msg = "Defaults restored (click Apply or OK).".into();
+                                status_msg = if i18n::active_locale() == "en" {
+                                    "Defaults restored (click Apply or OK).".into()
+                                } else {
+                                    i18n::tr("Restore Defaults").to_owned()
+                                };
                             }
                             _ => {}
                         }

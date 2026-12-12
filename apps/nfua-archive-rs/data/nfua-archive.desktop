@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=NFUA Archive
+Name[uk]=NFUA Archive
+GenericName=Archive viewer
+GenericName[uk]=Перегляд архівів
+Comment=Open, test and extract archives
+Comment[uk]=Відкриття, перевірка та видобування архівів
+Exec=nfua-archive %f
+Icon=package-x-generic
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-tar;application/x-compressed-tar;application/x-zstd-compressed-tar;application/x-xz-compressed-tar;application/x-bzip2-compressed-tar;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/gzip;application/zstd;application/x-xz;application/x-bzip2;

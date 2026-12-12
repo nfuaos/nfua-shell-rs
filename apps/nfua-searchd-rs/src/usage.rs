@@ -78,7 +78,7 @@ impl UsageStore {
 
     fn save(&self) {
         if let Ok(text) = serde_json::to_string(&self.data) {
-            let _ = config::atomic_write_text(&self.path, &text);
+            let _ = config::atomic_write_private(&self.path, &text);
         }
     }
 

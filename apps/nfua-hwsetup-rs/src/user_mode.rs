@@ -287,7 +287,7 @@ impl<'a> UserInstaller<'a> {
             "Type=Application".to_string(),
             "NoDisplay=true".to_string(),
             "StartupNotify=false".to_string(),
-            "OnlyShowIn=XFCE;".to_string(),
+            "OnlyShowIn=NFUA;XFCE;".to_string(),
             "Name=Hardware setup: integrated GPU render node".to_string(),
             "Comment=Keeps Chromium-based apps on the integrated GPU (nfua-hwsetup)".to_string(),
             format!("Exec={exec_cmd}"),

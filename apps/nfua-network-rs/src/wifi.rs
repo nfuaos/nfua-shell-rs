@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use zbus::zvariant::{OwnedValue, Value};
 
 pub const BANDS: &[(&str, &str)] = &[("", "Any available"), ("bg", "2.4 GHz"), ("a", "5 GHz")];
@@ -111,17 +110,12 @@ pub fn generate_uuid_v4() -> String {
             return s.to_string();
         }
     }
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x1234_5678_9abc_def0);
-    seed ^= (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut b = [0u8; 16];
-    for slot in &mut b {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *slot = (seed >> 56) as u8;
+    if csprng_fill(&mut b).is_err() {
+        use std::io::Read;
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut b);
+        }
     }
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -274,18 +268,56 @@ pub fn hotspot_profile_raw(name: &str, password: &str, band: &str, iface: &str) 
     raw
 }
 
+fn csprng_fill(buf: &mut [u8]) -> Result<(), ()> {
+    let mut off = 0;
+    while off < buf.len() {
+        // SAFETY: `buf[off..]` is valid writable slice of `len - off` bytes.
+        let n = unsafe {
+            libc::getrandom(
+                buf[off..].as_mut_ptr().cast(),
+                buf.len() - off,
+                0,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+        } else if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(());
+        } else {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 pub fn random_password(n: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5eed1234);
-    seed ^= (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let limit = 256 - (256 % ALPHABET.len());
     let mut out = String::with_capacity(n);
-    for _ in 0..n {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let idx = ((seed >> 33) as usize) % ALPHABET.len();
-        out.push(ALPHABET[idx] as char);
+    let mut buf = [0u8; 64];
+    while out.len() < n {
+        if csprng_fill(&mut buf).is_err() {
+            // Fallback to /dev/urandom rather than predictable timestamp/PID PRNG.
+            use std::io::Read;
+            let Ok(mut f) = fs::File::open("/dev/urandom") else {
+                break;
+            };
+            if f.read_exact(&mut buf).is_err() {
+                break;
+            }
+        }
+        for &b in &buf {
+            if (b as usize) < limit {
+                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
     }
     out
 }
@@ -447,5 +479,15 @@ mod tests {
         assert_eq!(powersave_of_word("enable"), Some(PS_ENABLE));
         assert_eq!(powersave_of_word("default"), Some(PS_DEFAULT));
         assert_eq!(powersave_word(PS_DISABLE), "off");
+    }
+
+    #[test]
+    fn test_random_password_uses_csprng_and_valid_alphabet() {
+        let p1 = random_password(16);
+        let p2 = random_password(16);
+        assert_eq!(p1.len(), 16);
+        assert_eq!(p2.len(), 16);
+        assert_ne!(p1, p2);
+        assert!(p1.bytes().all(|b| b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(&b)));
     }
 }

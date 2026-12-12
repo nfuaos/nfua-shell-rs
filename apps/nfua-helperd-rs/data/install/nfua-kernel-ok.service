@@ -1,0 +1,18 @@
+# NFUA OS: remember that the running kernel started this system fine. The kernel pruner keeps such
+# kernels as the way back. Started by nfua-kernel-ok.timer; it records only when the same check that
+# blesses a start for the boot menu passes (a graphical session or the login screen is really up, the
+# display manager is not crash-looping). Not yet = it fails and is asked again a little later.
+[Unit]
+Description=Remember that this kernel starts NFUA OS fine
+After=graphical.target
+ConditionPathExists=/proc/sys/kernel/osrelease
+StartLimitIntervalSec=900
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nfua/nfua-helperd --kernel-boot-ok
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle

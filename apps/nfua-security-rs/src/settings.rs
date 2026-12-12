@@ -68,6 +68,9 @@ pub fn parse_dismissed(val: &Value) -> Result<BTreeMap<String, String>, String> 
                 if !is_known_area(k) {
                     return Err(format!("unknown area {k:?}"));
                 }
+                if fp.is_empty() || fp == "*" {
+                    return Err(format!("dismissed {k:?} needs a specific warning fingerprint"));
+                }
                 out.insert(k.clone(), fp.to_string());
             }
             Ok(out)
@@ -142,6 +145,24 @@ pub fn parse_theme(val: &Value) -> Result<String, String> {
         }
     }
     Err(format!("must be one of: {}", THEME_CHOICES.join(", ")))
+}
+
+pub fn resolve_dismissed_value(
+    val: &Value,
+    mut resolve_area: impl FnMut(&str) -> Option<String>,
+) -> Result<Value, String> {
+    let map = parse_dismissed(val)?;
+    let mut obj = Map::new();
+    for (area, fp) in map {
+        if fp == "*" {
+            if let Some(concrete) = resolve_area(&area) {
+                obj.insert(area, Value::String(concrete));
+            }
+        } else {
+            obj.insert(area, Value::String(fp));
+        }
+    }
+    Ok(Value::Object(obj))
 }
 
 pub fn parse_key(key: &str, val: &Value) -> Result<Value, String> {
@@ -308,6 +329,9 @@ mod tests {
 
         assert!(parse_dismissed(&json!("nonsense")).is_err());
         assert!(parse_dismissed(&json!({"badarea": "*"})).is_err());
+        assert!(parse_dismissed(&json!({"firewall": "*"})).is_err());
+        let resolved = resolve_dismissed_value(&json!("firewall,updates"), |a| Some(format!("warn:{a}"))).unwrap();
+        assert_eq!(resolved, json!({"firewall": "warn:firewall", "updates": "warn:updates"}));
     }
 
     #[test]

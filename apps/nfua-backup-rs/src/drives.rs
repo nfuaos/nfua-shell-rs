@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -109,7 +111,7 @@ pub fn mounts() -> Vec<MountEntry> {
             source: unescape_mount(right[1]),
         });
     }
-    out.sort_by(|a, b| b.mount.len().cmp(&a.mount.len()));
+    out.sort_by_key(|a| std::cmp::Reverse(a.mount.len()));
     out
 }
 
@@ -319,12 +321,22 @@ pub fn space_bytes(path: &Path) -> Option<(u64, u64)> {
 
 /// Test whether hard links work inside `folder` (honoring `$NFUA_BACKUP_NOLINKS`).
 pub fn links_work(folder: &Path) -> bool {
+    static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
     if env::var_os("NFUA_BACKUP_NOLINKS").is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    let a = folder.join(".nfua-link-test-a");
-    let b = folder.join(".nfua-link-test-b");
-    let ok = fs::write(&a, b"x").is_ok() && fs::hard_link(&a, &b).is_ok();
+    let pid = std::process::id();
+    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let a = folder.join(format!(".nfua-link-test-{pid}-{seq}-a"));
+    let b = folder.join(format!(".nfua-link-test-{pid}-{seq}-b"));
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&a)
+        .is_ok();
+    let ok = created && fs::hard_link(&a, &b).is_ok();
     let _ = fs::remove_file(&a);
     let _ = fs::remove_file(&b);
     ok

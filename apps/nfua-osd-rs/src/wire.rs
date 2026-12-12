@@ -166,15 +166,34 @@ pub struct OsdSettings {
     pub nightlight_schedule: String,
     pub nightlight_from: String,
     pub nightlight_to: String,
+    pub nightlight_lat: Option<f64>,
+    pub nightlight_lon: Option<f64>,
     pub nightlight_fade_ms: i64,
     pub airplane_key: String,
     pub position: String,
 }
 
+fn parse_coord(v: Option<&Value>, min: f64, max: f64) -> Option<f64> {
+    let n = v.and_then(|val| {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })?;
+    if n.is_finite() && (min..=max).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 impl OsdSettings {
     pub fn load() -> Self {
         let keys = key_table();
-        let disk = config::read(&config_file());
+        let mut disk = config::read(&config_file());
+        for k in ["nightlight_lat", "nightlight_lon"] {
+            if let Some(n) = disk.get(k).and_then(Value::as_f64) {
+                disk.insert(k.to_string(), Value::String(n.to_string()));
+            }
+        }
         let eff = keys.effective(&disk);
         Self::from_effective(&eff)
     }
@@ -230,6 +249,8 @@ impl OsdSettings {
             .and_then(Value::as_str)
             .unwrap_or("07:00")
             .to_string();
+        let nightlight_lat = parse_coord(eff.get("nightlight_lat"), -90.0, 90.0);
+        let nightlight_lon = parse_coord(eff.get("nightlight_lon"), -180.0, 180.0);
         let nightlight_fade_ms = eff
             .get("nightlight_fade_ms")
             .and_then(Value::as_i64)
@@ -257,6 +278,8 @@ impl OsdSettings {
             nightlight_schedule,
             nightlight_from,
             nightlight_to,
+            nightlight_lat,
+            nightlight_lon,
             nightlight_fade_ms,
             airplane_key,
             position,

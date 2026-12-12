@@ -23,6 +23,7 @@ use crate::dialogs::UiCtx;
 use crate::shares::{Conf, VerdictLevel};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::shm_surface;
 use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget};
@@ -125,6 +126,8 @@ fn cmd_list(as_json: bool) -> i32 {
     } else {
         println!("Network discovery (wsdd): not installed");
     }
+    let mdns: shares::MdnsState = serde_json::from_value(st["mdns"].clone()).unwrap_or_default();
+    println!("Network announcement (mDNS): {}", mdns.summary());
     let prot = st["password_protected"].as_bool().unwrap_or(true);
     let m2g = st["map_to_guest"].as_str().unwrap_or("never");
     println!(
@@ -482,6 +485,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 
 fn __nfua_orig_main() -> ExitCode  {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let code = dispatch(&args);
     ExitCode::from((code & 0xff) as u8)
@@ -509,6 +513,37 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn test_mdns_announcement_state_is_read_without_touching_it() {
+        let dir = make_temp_dir("mdns");
+        let file = dir.join("services").join("smb.service");
+        let none = shares::mdns_state_at(&file);
+        assert_eq!(none, shares::MdnsState::default());
+        assert_eq!(none.summary(), "mDNS daemon not installed");
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let off = shares::mdns_state_at(&file);
+        assert_eq!(off, shares::MdnsState { installed: true, advertised: false, foreign: false });
+        assert!(off.summary().starts_with("off"));
+
+        let ours = format!(
+            "<?xml version=\"1.0\" standalone='no'?>\n<!-- {} (_smb._tcp) -->\n<service-group>\n  <name replace-wildcards=\"yes\">%h</name>\n  <service>\n    <type>_smb._tcp</type>\n    <port>445</port>\n  </service>\n</service-group>\n",
+            shares::MDNS_MARK
+        );
+        fs::write(&file, &ours).unwrap();
+        let on = shares::mdns_state_at(&file);
+        assert!(on.installed && on.advertised && !on.foreign);
+        assert_eq!(on.summary(), "on (_smb._tcp, port 445)");
+        assert_eq!(fs::read_to_string(&file).unwrap(), ours, "reading never rewrites the file");
+
+        fs::write(&file, "<service-group><name>by hand</name></service-group>\n").unwrap();
+        let foreign = shares::mdns_state_at(&file);
+        assert!(foreign.installed && !foreign.advertised && foreign.foreign);
+        let v = serde_json::to_value(foreign).unwrap();
+        assert_eq!(v, json!({"installed": true, "advertised": false, "foreign": true}));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -581,11 +616,34 @@ mod tests {
         let smb = dir.join("smb.conf");
         fs::write(&smb, "[global]\n").unwrap();
         let conf = Conf::load(Some(&smb));
-        for bad in ["a\u{7f}b", "a\u{85}b", "tab\tname", "line\nbreak", "a,b"] {
+        for bad in [
+            "a\u{7f}b",
+            "a\u{85}b",
+            "tab\tname",
+            "line\nbreak",
+            "a,b",
+            "-flag",
+            "--help",
+        ] {
             assert!(shares::name_problem(bad, &conf, &[], &[]).is_some(), "{bad:?}");
         }
+        assert!(shares::comment_problem("-leading-dash").is_some());
+        assert!(shares::comment_problem("--option").is_some());
+        assert!(shares::comment_problem("normal comment").is_none());
+        assert!(shares::delete_share("-flag", &conf).is_err());
         assert_eq!(shares::clean_name("Фото\u{7f}\u{9b}\n 2026"), "Фото 2026");
         assert_eq!(shares::clean_name("\u{1}\u{7f}"), "Share");
+        assert_eq!(shares::clean_name("--bad-folder"), "bad-folder");
+        assert_eq!(shares::clean_name("---"), "Share");
+
+        for uk in [false, true] {
+            let (title, desc, badge) = crate::cpl::security_policy_copy(uk);
+            assert!(!title.is_empty());
+            assert!(!badge.is_empty());
+            assert!(!desc.contains("signing enforced"), "must not falsely claim SMB 2/3 signing is enforced");
+            assert!(desc.contains("hosts allow"));
+            assert!(!crate::cpl::file_sharing_copy(uk).is_empty());
+        }
         // Non-UTF-8 paths and line breaks in a path never reach `net usershare add`.
         let raw = std::ffi::OsStr::from_bytes(b"/tmp/bad\xff\xfename");
         assert!(shares::share_path_arg(Path::new(raw)).is_err());
@@ -753,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_gate_blocks_under_claude_on_real_conf() {
+    fn test_write_gate_blocks_in_agent_session_on_real_conf() {
         let _g = ENV_LOCK.lock().unwrap();
         let old_smb = env::var_os("NFUA_SHARING_SMBCONF");
         let old_cl = env::var_os("CLAUDE_CODE_TEST");
@@ -761,7 +819,7 @@ mod tests {
         env::set_var("CLAUDE_CODE_TEST", "1");
 
         let gate = shares::write_gate();
-        assert!(gate.is_some(), "real smb.conf MUST be gated under CLAUDE*");
+        assert!(gate.is_some(), "real smb.conf MUST be gated in an agent session");
 
         // Private smb.conf is writable for isolated test sandboxes
         let dir = make_temp_dir("gate");
@@ -811,13 +869,28 @@ mod tests {
             protected: false,
         };
         let steps = build_save_plan(want, init, Some(false));
-        assert_eq!(steps.len(), 6);
+        assert_eq!(steps.len(), 7);
         assert!(matches!(steps[0], SaveStep::RootBool("SetPasswordProtected", false)));
         assert!(matches!(steps[1], SaveStep::UserGuests(true)));
         assert!(matches!(steps[2], SaveStep::UserPublic(true)));
         assert!(matches!(steps[3], SaveStep::RootBool("SetFileSharing", true)));
-        assert!(matches!(steps[4], SaveStep::RootBool("SetDiscovery", true)));
-        assert!(matches!(steps[5], SaveStep::Firewall(true)));
+        assert!(matches!(steps[4], SaveStep::FirewallFileSharing(true)));
+        assert!(matches!(steps[5], SaveStep::RootBool("SetDiscovery", true)));
+        assert!(matches!(steps[6], SaveStep::FirewallDiscovery(true)));
+
+        // Turning on Discovery ONLY must NOT schedule FirewallFileSharing (SMB 445).
+        let disc_only = build_save_plan(
+            SwitchState { discovery: true, ..init },
+            init,
+            Some(false),
+        );
+        assert_eq!(
+            disc_only,
+            vec![
+                SaveStep::RootBool("SetDiscovery", true),
+                SaveStep::FirewallDiscovery(true),
+            ]
+        );
 
         // Turning password protection ON reverses guests -> root order
         let steps_on = build_save_plan(
@@ -828,6 +901,41 @@ mod tests {
         assert_eq!(steps_on.len(), 2);
         assert!(matches!(steps_on[0], SaveStep::UserGuests(false)));
         assert!(matches!(steps_on[1], SaveStep::RootBool("SetPasswordProtected", true)));
+
+        // Preflight blocks Sharing1 when no Private network exists.
+        let mut sharing_calls: Vec<(String, bool)> = Vec::new();
+        let out_no_priv = dbus_client::run_save_steps_with(
+            vec![SaveStep::RootBool("SetFileSharing", true), SaveStep::FirewallFileSharing(true)],
+            || Ok(false),
+            |m, v| {
+                sharing_calls.push((m.into(), v));
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(!out_no_priv.errors.is_empty());
+        assert!(sharing_calls.is_empty(), "Sharing1 must not be enabled without a Private network");
+
+        // Rollback disables Sharing1 when Firewall1 fails.
+        let mut rb_calls: Vec<(String, bool)> = Vec::new();
+        let out_rb = dbus_client::run_save_steps_with(
+            vec![SaveStep::RootBool("SetFileSharing", true), SaveStep::FirewallFileSharing(true)],
+            || Ok(true),
+            |m, v| {
+                rb_calls.push((m.into(), v));
+                Ok(())
+            },
+            |_, _| Err("The firewall change was cancelled.".into()),
+            |_| Ok(()),
+        );
+        assert!(out_rb.errors.is_empty());
+        assert_eq!(out_rb.fw_errors.len(), 1);
+        assert_eq!(
+            rb_calls,
+            vec![("SetFileSharing".into(), true), ("SetFileSharing".into(), false)],
+            "Sharing1 must roll back when Firewall1 fails"
+        );
     }
 
     #[test]
@@ -1077,5 +1185,237 @@ mod tests {
             env::remove_var("HOME");
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_share_access_badge_labels() {
+        let ro = shares::Share {
+            name: "Media".into(),
+            path: "/tmp/media".into(),
+            comment: String::new(),
+            acl: vec![(shares::EVERYONE.into(), 'R')],
+            guest_ok: false,
+            file: PathBuf::new(),
+        };
+        assert_eq!(cpl::share_access_badge(&ro), ("Read-only", false));
+
+        let rw = shares::Share {
+            name: "Drop".into(),
+            path: "/tmp/drop".into(),
+            comment: String::new(),
+            acl: vec![(shares::EVERYONE.into(), 'F')],
+            guest_ok: false,
+            file: PathBuf::new(),
+        };
+        assert_eq!(cpl::share_access_badge(&rw), ("Read & Write", true));
+    }
+
+    #[test]
+    fn test_cpl_hero_folder_cards_and_corner_styles() {
+        use crate::cpl::{render_cpl_frame, CplState, SwitchState};
+        use crate::shares::{Share, UnitInfo, UnitStates};
+        use crate::theme_pal::{px, CornerStyle, Palette};
+        use nfua_common_rs::icon_loader::IconLoader;
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons_ld = IconLoader::new();
+
+        for (light, smbd_active, corners) in [
+            (false, true, CornerStyle::Rounded),
+            (false, false, CornerStyle::Sharp),
+            (true, true, CornerStyle::Rounded),
+            (true, false, CornerStyle::Sharp),
+        ] {
+            let pal = Palette::for_mode_with_corners(light, "#3898ff", corners);
+            let scale = 2.0f32;
+            let w = px(820, scale);
+            let h = px(720, scale);
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let st = CplState {
+                host: "NFUA-NODE".into(),
+                addrs: vec!["192.168.1.50".into()],
+                units: UnitStates {
+                    smbd: UnitInfo {
+                        installed: true,
+                        active: smbd_active,
+                        enabled: smbd_active,
+                        ..UnitInfo::default()
+                    },
+                    wsdd: UnitInfo {
+                        installed: true,
+                        active: smbd_active,
+                        enabled: smbd_active,
+                        ..UnitInfo::default()
+                    },
+                    nmbd: UnitInfo::default(),
+                },
+                initial: Some(SwitchState {
+                    discovery: smbd_active,
+                    filesharing: smbd_active,
+                    public: false,
+                    protected: true,
+                }),
+                wanted: Some(SwitchState {
+                    discovery: smbd_active,
+                    filesharing: smbd_active,
+                    public: false,
+                    protected: true,
+                }),
+                shares: vec![
+                    Share {
+                        name: "Docs".into(),
+                        path: "/srv/docs".into(),
+                        comment: String::new(),
+                        acl: vec![(shares::EVERYONE.into(), 'R')],
+                        guest_ok: false,
+                        file: PathBuf::new(),
+                    },
+                    Share {
+                        name: "Exchange".into(),
+                        path: "/srv/exchange".into(),
+                        comment: String::new(),
+                        acl: vec![(shares::EVERYONE.into(), 'F')],
+                        guest_ok: false,
+                        file: PathBuf::new(),
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let mut scroll_y = 0;
+            let hit = render_cpl_frame(
+                &mut surf,
+                &mut text,
+                &mut icons_ld,
+                &st,
+                w,
+                h,
+                &mut scroll_y,
+                -1,
+                -1,
+                scale,
+                &pal,
+            );
+            assert!(hit.add_share_btn.w > 0 && hit.add_share_btn.h > 0);
+            assert_eq!(hit.share_rows.len(), 2);
+            for row in &hit.share_rows {
+                assert!(row.copy_btn.w > 0);
+                assert!(row.adv_btn.w > 0);
+                assert!(row.stop_btn.w > 0);
+                assert!(row.copy_btn.right() <= row.adv_btn.x);
+                assert!(row.adv_btn.right() <= row.stop_btn.x);
+            }
+
+            // Hero card top-left corner pixel: Sharp draws border, Rounded leaves cp_page
+            let hero_x = px(22, scale);
+            let hero_y = px(68, scale) + px(16, scale);
+            let idx = (hero_y as usize * w as usize + hero_x as usize) * 4;
+            let px_col = (surf.pixels()[idx + 2], surf.pixels()[idx + 1], surf.pixels()[idx]);
+            if corners == CornerStyle::Sharp {
+                assert_ne!(px_col, pal.cp_page, "sharp hero card corner must be drawn");
+            } else {
+                assert_eq!(px_col, pal.cp_page, "rounded hero card outer corner must remain canvas");
+            }
+        }
+    }
+
+    struct LocaleReset(&'static str);
+    impl Drop for LocaleReset {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(self.0);
+        }
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_cpl_render_and_widths() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let prev = i18n::current_locale();
+        let _guard = LocaleReset(prev);
+        i18n::set_active_locale("uk").unwrap();
+
+        assert!(dialogs::tr_text("Account Unknown (S-1-22-1-9999)").contains("Невідомий"));
+        assert!(dialogs::tr_text("Only a folder on this PC can be shared.").contains("Спільний доступ"));
+        assert!(dialogs::tr_trouble_text("TEST-PC").contains("TEST-PC"));
+
+        use crate::cpl::{render_cpl_frame, CplState, SwitchState};
+        use crate::shares::{Share, UnitInfo, UnitStates};
+        use crate::theme_pal::{px, Palette};
+        use nfua_common_rs::icon_loader::IconLoader;
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons_ld = IconLoader::new();
+        let pal = Palette::for_mode(false, "#3898ff");
+        let scale = 2.0f32;
+        let w = px(820, scale);
+        let h = px(720, scale);
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let st = CplState {
+            host: "NFUA-NODE".into(),
+            addrs: vec!["192.168.1.50".into()],
+            units: UnitStates {
+                smbd: UnitInfo {
+                    installed: true,
+                    active: true,
+                    enabled: true,
+                    ..UnitInfo::default()
+                },
+                wsdd: UnitInfo {
+                    installed: true,
+                    active: false,
+                    enabled: false,
+                    ..UnitInfo::default()
+                },
+                nmbd: UnitInfo::default(),
+            },
+            initial: Some(SwitchState {
+                discovery: false,
+                filesharing: true,
+                public: false,
+                protected: true,
+            }),
+            wanted: Some(SwitchState {
+                discovery: false,
+                filesharing: true,
+                public: false,
+                protected: false,
+            }),
+            shares: vec![Share {
+                name: "Docs".into(),
+                path: "/srv/docs".into(),
+                comment: String::new(),
+                acl: vec![(shares::EVERYONE.into(), 'R')],
+                guest_ok: true,
+                file: PathBuf::new(),
+            }],
+            ..Default::default()
+        };
+        let mut scroll_y = 0;
+        let hit = render_cpl_frame(
+            &mut surf,
+            &mut text,
+            &mut icons_ld,
+            &st,
+            w,
+            h,
+            &mut scroll_y,
+            -1,
+            -1,
+            scale,
+            &pal,
+        );
+        assert!(hit.add_share_btn.w > 0 && hit.add_share_btn.right() <= w);
+        assert!(hit.save_btn.right() <= hit.cancel_btn.x);
+        assert_eq!(hit.share_rows.len(), 1);
+        let row = &hit.share_rows[0];
+        assert!(row.copy_btn.right() <= row.adv_btn.x);
+        assert!(row.adv_btn.right() <= row.stop_btn.x);
     }
 }

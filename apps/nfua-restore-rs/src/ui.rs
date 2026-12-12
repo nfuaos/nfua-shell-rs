@@ -11,6 +11,7 @@
 //! - Scan for affected programs modal (`ScanDialog`): 3 grouped package tables + kernels + notes
 //! - Restore result dialog (`--result-dialog`, `--after-sign-in` with display wait/retry)
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::paths as common_paths;
@@ -51,6 +53,7 @@ use crate::data::{self, Ctx, PointMeta, ScanReport};
 use crate::dbus_client::{self, RestoreClient, ServiceError};
 use crate::icons::{self, RestoreIcon};
 use crate::names;
+use crate::strings;
 use crate::widgets::{
     self, ButtonStyle, Palette, Rect, HEADING_LPX, SMALL_LPX, UI_LPX,
 };
@@ -111,10 +114,10 @@ impl ActiveView {
     pub fn window_title(self) -> &'static str {
         match self {
             Self::WizardWelcome | Self::WizardList | Self::WizardConfirm | Self::Scan | Self::Result => {
-                names::WIZARD
+                i18n::tr(names::WIZARD)
             }
-            Self::Create => "System Protection",
-            Self::Configure => "System Protection for the system disk",
+            Self::Create => i18n::tr("System Protection"),
+            Self::Configure => i18n::tr("System Protection for the system disk"),
         }
     }
 }
@@ -296,6 +299,8 @@ pub struct AppState {
     pub quit: bool,
     pub force_light: Option<bool>,
 }
+
+pub(crate) type WorkerDone = (WorkerOp, Result<Map<String, Value>, ServiceError>);
 
 impl AppState {
     pub fn new(
@@ -628,7 +633,7 @@ impl AppState {
         });
     }
 
-    pub(crate) fn poll_worker(&mut self) -> Option<(WorkerOp, Result<Map<String, Value>, ServiceError>)> {
+    pub(crate) fn poll_worker(&mut self) -> Option<WorkerDone> {
         let mut finished = None;
         if let Some(ref rx) = self.worker_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -646,11 +651,15 @@ impl AppState {
                         {
                             if phase == "copy" || phase == "restore" {
                                 *pc_slot = Some(percent.clamp(0.0, 100.0));
-                                *note_slot = format!("Copying the system files: {} %", percent as i32);
+                                *note_slot = if i18n::current_locale() == "en" {
+                                    format!("Copying the system files: {} %", percent as i32)
+                                } else {
+                                    format!("{}: {} %", i18n::tr("Copying"), percent as i32)
+                                };
                             } else if phase == "measure" {
-                                *note_slot = "Measuring the space used".into();
+                                *note_slot = i18n::tr("Measuring the space used").into();
                             } else if !text.is_empty() {
-                                *note_slot = text;
+                                *note_slot = i18n::tr_dyn(&text).into_owned();
                             }
                         }
                     }
@@ -735,21 +744,56 @@ pub fn render_app(
     }
 }
 
+struct BtnSpec<'a> {
+    id: HitId,
+    rect: Rect,
+    label: &'a str,
+    enabled: bool,
+    default: bool,
+    icon: Option<RestoreIcon>,
+    tooltip: Option<String>,
+}
+
+fn measure_btn_w(
+    text: &mut TextEngine,
+    label: &str,
+    has_icon: bool,
+    min_lpx: i32,
+    scale: f32,
+) -> i32 {
+    let lw = text
+        .layout_line(label, UI_LPX, scale, FontRole::UiRegular)
+        .width_phys;
+    let icon_extra = if has_icon {
+        widgets::spx(16 + 5, scale)
+    } else {
+        0
+    };
+    (lw + icon_extra + widgets::spx(18, scale)).max(widgets::spx(min_lpx, scale))
+}
+
+fn tr_opt(s: Option<&'static str>) -> Option<String> {
+    s.map(|msg| i18n::tr(msg).to_string())
+}
+
 fn push_btn(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     icons: &mut IconLoader,
     state: &mut AppState,
     pal: &Palette,
-    id: HitId,
-    rect: Rect,
-    label: &str,
-    enabled: bool,
-    default: bool,
-    icon: Option<RestoreIcon>,
-    tooltip: Option<String>,
     scale: f32,
+    spec: BtnSpec<'_>,
 ) {
+    let BtnSpec {
+        id,
+        rect,
+        label,
+        enabled,
+        default,
+        icon,
+        tooltip,
+    } = spec;
     let hovered = state.hovered == Some(id) && !state.is_overlay_active();
     let pressed = state.pressed == Some(id) && !state.is_overlay_active();
     widgets::draw_button(
@@ -806,8 +850,7 @@ fn render_wizard(
                 icons,
                 RestoreIcon::History,
                 Some("restore.app"),
-                icon_x,
-                icon_y,
+                (icon_x, icon_y),
                 icon_sz,
                 pal.accent,
             );
@@ -822,7 +865,7 @@ fn render_wizard(
                 col_x,
                 cy,
                 col_w,
-                "Restore system files and settings",
+                i18n::tr("Restore system files and settings"),
                 HEADING_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -835,7 +878,7 @@ fn render_wizard(
                 col_x,
                 cy,
                 col_w,
-                "System Restore can help fix problems that might be making your computer run slowly or stop responding.\n\nSystem Restore does not change your documents, pictures or other personal files. Programs and drivers installed after the restore point you pick might be removed.",
+                i18n::tr("System Restore can help fix problems that might be making your computer run slowly or stop responding.\n\nSystem Restore does not change your documents, pictures or other personal files. Programs and drivers installed after the restore point you pick might be removed."),
                 UI_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -850,7 +893,7 @@ fn render_wizard(
                     pal,
                     col_x,
                     cy,
-                    "Undo the last restore",
+                    i18n::tr("Undo the last restore"),
                     state.undo_selected,
                     true,
                     state.hovered == Some(HitId::RadioUndo),
@@ -863,10 +906,18 @@ fn render_wizard(
                     tooltip: None,
                 });
                 cy += r1.h + widgets::spx(4, scale);
-                let desc = format!(
-                    "    Goes back to how the system was before the restore of {}.",
-                    undo.when_ui()
-                );
+                let desc = if i18n::current_locale() == "en" {
+                    format!(
+                        "    Goes back to how the system was before the restore of {}.",
+                        undo.when_ui()
+                    )
+                } else {
+                    format!(
+                        "    {}: {}",
+                        i18n::tr("Undo the last restore"),
+                        undo.when_ui()
+                    )
+                };
                 cy = widgets::draw_wrapped(
                     surf,
                     text,
@@ -886,7 +937,7 @@ fn render_wizard(
                     pal,
                     col_x,
                     cy,
-                    "Choose a restore point",
+                    i18n::tr("Choose a restore point"),
                     !state.undo_selected,
                     true,
                     state.hovered == Some(HitId::RadioChoose),
@@ -909,10 +960,18 @@ fn render_wizard(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| pid.to_string());
                 let desc_s = matched.map(|p| p.description.as_str()).unwrap_or("");
+                let desc_tr = i18n::tr_dyn(desc_s);
                 cy += widgets::spx(12, scale);
-                let msg = format!(
-                    "A restore to {when_s} ({desc_s}) is scheduled for the next start."
-                );
+                let msg = if i18n::current_locale() == "en" {
+                    format!(
+                        "A restore to {when_s} ({desc_s}) is scheduled for the next start."
+                    )
+                } else {
+                    format!(
+                        "{}: {when_s} ({desc_tr})",
+                        i18n::tr("Scheduled")
+                    )
+                };
                 cy = widgets::draw_wrapped(
                     surf,
                     text,
@@ -926,7 +985,8 @@ fn render_wizard(
                     pal.warn_text,
                 );
                 cy += widgets::spx(6, scale);
-                let bw = widgets::spx(195, scale);
+                let cancel_pend_lbl = i18n::tr("Cancel the scheduled restore");
+                let bw = measure_btn_w(text, cancel_pend_lbl, false, 195, scale).min(col_w);
                 let bh = widgets::spx(24, scale);
                 let enabled = !state.pending_cancelled && state.gate.is_none();
                 push_btn(
@@ -935,14 +995,16 @@ fn render_wizard(
                     icons,
                     state,
                     pal,
-                    HitId::CancelPending,
-                    Rect::new(col_x, cy, bw, bh),
-                    "Cancel the scheduled restore",
-                    enabled,
-                    false,
-                    None,
-                    state.gate.map(ToString::to_string),
                     scale,
+                    BtnSpec {
+                        id: HitId::CancelPending,
+                        rect: Rect::new(col_x, cy, bw, bh),
+                        label: cancel_pend_lbl,
+                        enabled,
+                        default: false,
+                        icon: None,
+                        tooltip: tr_opt(state.gate),
+                    },
                 );
                 cy += bh;
             }
@@ -955,14 +1017,15 @@ fn render_wizard(
                     col_x,
                     cy,
                     col_w,
-                    "No restore points have been made on the system disk. Turn on system protection with the button below, then create a point (System Properties > System Protection > Create, or Create a restore point in Search).",
+                    i18n::tr("No restore points have been made on the system disk. Turn on system protection with the button below, then create a point (System Properties > System Protection > Create, or Create a restore point in Search)."),
                     UI_LPX,
                     scale,
                     FontRole::UiRegular,
                     pal.warn_text,
                 );
                 cy += widgets::spx(6, scale);
-                let bw = widgets::spx(198, scale);
+                let cfg_lbl = i18n::tr("Configure system protection...");
+                let bw = measure_btn_w(text, cfg_lbl, false, 198, scale).min(col_w);
                 let bh = widgets::spx(24, scale);
                 push_btn(
                     surf,
@@ -970,15 +1033,21 @@ fn render_wizard(
                     icons,
                     state,
                     pal,
-                    HitId::OpenConfigure,
-                    Rect::new(col_x, cy, bw, bh),
-                    "Configure system protection...",
-                    true,
-                    false,
-                    None,
-                    None,
                     scale,
+                    BtnSpec {
+                        id: HitId::OpenConfigure,
+                        rect: Rect::new(col_x, cy, bw, bh),
+                        label: cfg_lbl,
+                        enabled: true,
+                        default: false,
+                        icon: None,
+                        tooltip: None,
+                    },
                 );
+                cy += bh;
+            }
+            if cy + widgets::spx(8, scale) > div_y {
+                state.content_min_h = cy + widgets::spx(8, scale) + strip_h;
             }
         }
         ActiveView::WizardList => {
@@ -990,14 +1059,19 @@ fn render_wizard(
                 m_page,
                 cy,
                 content_w,
-                "Restore your computer to the state it was in before the selected event",
+                i18n::tr("Restore your computer to the state it was in before the selected event"),
                 HEADING_LPX,
                 scale,
                 FontRole::UiRegular,
                 pal.accent,
             );
             cy += widgets::spx(4, scale);
-            let tz_line = format!("Time zone: {}", state.tz_name);
+            let tz_display = if state.tz_name == "local time" {
+                i18n::tr("local time")
+            } else {
+                state.tz_name.as_str()
+            };
+            let tz_line = format!("{}: {}", i18n::tr("Time zone"), tz_display);
             cy = widgets::draw_wrapped(
                 surf,
                 text,
@@ -1027,7 +1101,7 @@ fn render_wizard(
                     pal,
                     m_page,
                     cb_y,
-                    "Show more restore points",
+                    i18n::tr("Show more restore points"),
                     state.show_more,
                     true,
                     state.hovered == Some(HitId::ShowMore),
@@ -1041,7 +1115,8 @@ fn render_wizard(
                 });
             }
 
-            let scan_w = widgets::spx(178, scale);
+            let scan_lbl = i18n::tr("Scan for affected programs");
+            let scan_w = measure_btn_w(text, scan_lbl, false, 178, scale);
             let scan_h = widgets::spx(24, scale);
             let scan_rect = Rect::new(w - m_page - scan_w, action_y, scan_w, scan_h);
             let has_sel = state.selected_wizard_point().is_some();
@@ -1051,14 +1126,16 @@ fn render_wizard(
                 icons,
                 state,
                 pal,
-                HitId::ScanBtn,
-                scan_rect,
-                "Scan for affected programs",
-                has_sel,
-                false,
-                None,
-                None,
                 scale,
+                BtnSpec {
+                    id: HitId::ScanBtn,
+                    rect: scan_rect,
+                    label: scan_lbl,
+                    enabled: has_sel,
+                    default: false,
+                    icon: None,
+                    tooltip: None,
+                },
             );
         }
         ActiveView::WizardConfirm => {
@@ -1070,7 +1147,7 @@ fn render_wizard(
                 m_page,
                 cy,
                 content_w,
-                "Confirm your restore point",
+                i18n::tr("Confirm your restore point"),
                 HEADING_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -1083,7 +1160,7 @@ fn render_wizard(
                 m_page,
                 cy,
                 content_w,
-                "Your computer will be restored to the state it was in before the event in the Description field below.",
+                i18n::tr("Your computer will be restored to the state it was in before the event in the Description field below."),
                 UI_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -1092,13 +1169,27 @@ fn render_wizard(
             cy += widgets::spx(6, scale);
 
             let (when_s, desc_s, type_s) = if let Some(ref m) = state.chosen {
-                (m.when_ui(), m.description.as_str(), m.r#type.as_str())
+                (
+                    m.when_ui(),
+                    i18n::tr_dyn(&m.description).into_owned(),
+                    i18n::tr_dyn(&m.r#type).into_owned(),
+                )
             } else {
-                (String::new(), "", "")
+                (String::new(), String::new(), String::new())
             };
-            let summary = format!(
-                "Time:  {when_s}\nDescription:  {desc_s} ({type_s})\nDrive:  the system disk (personal folders, other drives and the EFI system partition are not changed)"
-            );
+            let summary = if i18n::current_locale() == "en" {
+                format!(
+                    "Time:  {when_s}\nDescription:  {desc_s} ({type_s})\nDrive:  the system disk (personal folders, other drives and the EFI system partition are not changed)"
+                )
+            } else {
+                format!(
+                    "{}  {when_s}\n{}  {desc_s} ({type_s})\n{}  {}",
+                    i18n::tr("Time:"),
+                    i18n::tr("Description:"),
+                    i18n::tr("Drive:"),
+                    i18n::tr("System Protection for the system disk")
+                )
+            };
             cy = widgets::draw_wrapped(
                 surf,
                 text,
@@ -1113,7 +1204,8 @@ fn render_wizard(
             );
             cy += widgets::spx(8, scale);
 
-            let scan_w = widgets::spx(178, scale);
+            let scan_lbl = i18n::tr("Scan for affected programs");
+            let scan_w = measure_btn_w(text, scan_lbl, false, 178, scale);
             let scan_h = widgets::spx(24, scale);
             push_btn(
                 surf,
@@ -1121,25 +1213,38 @@ fn render_wizard(
                 icons,
                 state,
                 pal,
-                HitId::ScanBtn,
-                Rect::new(m_page, cy, scan_w, scan_h),
-                "Scan for affected programs",
-                state.chosen.is_some(),
-                false,
-                None,
-                None,
                 scale,
+                BtnSpec {
+                    id: HitId::ScanBtn,
+                    rect: Rect::new(m_page, cy, scan_w, scan_h),
+                    label: scan_lbl,
+                    enabled: state.chosen.is_some(),
+                    default: false,
+                    icon: None,
+                    tooltip: None,
+                },
             );
             cy += scan_h + widgets::spx(10, scale);
 
-            let pk_prefix = if let Some((rem, add, chg)) = state.confirm_scan_counts {
-                format!("{rem} program(s) and driver(s) removed, {add} put back, {chg} changed to an earlier version. ")
+            let warn_msg = if i18n::current_locale() == "en" {
+                let pk_prefix = if let Some((rem, add, chg)) = state.confirm_scan_counts {
+                    format!("{rem} program(s) and driver(s) removed, {add} put back, {chg} changed to an earlier version. ")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{pk_prefix}The computer restarts, restores the system files while it starts, and restarts once more. Save your files and close your programs before you continue. A restore point of the current system is made first, so you can undo this restore."
+                )
             } else {
-                String::new()
+                let mut parts = Vec::new();
+                if let Some((rem, add, chg)) = state.confirm_scan_counts {
+                    parts.push(format!("{rem} / {add} / {chg}"));
+                }
+                parts.push(i18n::tr("The computer restarts, restores the system files at the start, then restarts once more.").to_string());
+                parts.push(i18n::tr("Save your files and close your programs first.").to_string());
+                parts.push(i18n::tr("A restore point of the current system is made first, so you can undo the restore.").to_string());
+                parts.join(" ")
             };
-            let warn_msg = format!(
-                "{pk_prefix}The computer restarts, restores the system files while it starts, and restarts once more. Save your files and close your programs before you continue. A restore point of the current system is made first, so you can undo this restore."
-            );
 
             let pad = widgets::spx(12, scale);
             let ic_sz = widgets::spx(32, scale);
@@ -1155,6 +1260,9 @@ fn render_wizard(
             );
             let box_h = (text_h + pad * 2).max(ic_sz + pad * 2);
             let box_rect = Rect::new(m_page, cy, content_w, box_h);
+            if box_rect.y + box_rect.h + widgets::spx(8, scale) > div_y {
+                state.content_min_h = box_rect.y + box_rect.h + widgets::spx(8, scale) + strip_h;
+            }
             surf.stroke_rect(
                 box_rect.x,
                 box_rect.y,
@@ -1168,8 +1276,7 @@ fn render_wizard(
                 icons,
                 RestoreIcon::WarningTriangle,
                 None,
-                box_rect.x + pad,
-                box_rect.y + pad,
+                (box_rect.x + pad, box_rect.y + pad),
                 ic_sz,
                 pal.critical,
             );
@@ -1200,13 +1307,25 @@ fn render_wizard(
 
     // Bottom button strip: < Back | Next > (or [shield] Finish) | Cancel
     let btn_h = widgets::spx(24, scale);
-    let btn_w = widgets::spx(85, scale);
+    let back_lbl = if i18n::current_locale() == "en" {
+        Cow::Borrowed("< Back")
+    } else {
+        Cow::Owned(format!("< {}", i18n::tr("Back")))
+    };
+    let finish_lbl = i18n::tr("Finish");
+    let next_lbl = i18n::tr("Next >");
+    let cancel_lbl = i18n::tr("Cancel");
+    let mid_lbl = if state.view == ActiveView::WizardConfirm { finish_lbl } else { next_lbl };
+    let mid_has_icon = state.view == ActiveView::WizardConfirm;
+    let back_w = measure_btn_w(text, &back_lbl, false, 85, scale);
+    let mid_w = measure_btn_w(text, mid_lbl, mid_has_icon, 85, scale);
+    let cancel_w = measure_btn_w(text, cancel_lbl, false, 85, scale);
     let gap = widgets::spx(7, scale);
     let by = div_y + (strip_h - btn_h) / 2;
 
-    let cancel_rect = Rect::new(w - m_outer - btn_w, by, btn_w, btn_h);
-    let mid_rect = Rect::new(cancel_rect.x - gap - btn_w, by, btn_w, btn_h);
-    let back_rect = Rect::new(mid_rect.x - gap - btn_w, by, btn_w, btn_h);
+    let cancel_rect = Rect::new(w - m_outer - cancel_w, by, cancel_w, btn_h);
+    let mid_rect = Rect::new(cancel_rect.x - gap - mid_w, by, mid_w, btn_h);
+    let back_rect = Rect::new(mid_rect.x - gap - back_w, by, back_w, btn_h);
 
     let back_en = state.view != ActiveView::WizardWelcome;
     push_btn(
@@ -1215,14 +1334,16 @@ fn render_wizard(
         icons,
         state,
         pal,
-        HitId::Back,
-        back_rect,
-        "< Back",
-        back_en,
-        false,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::Back,
+            rect: back_rect,
+            label: &back_lbl,
+            enabled: back_en,
+            default: false,
+            icon: None,
+            tooltip: None,
+        },
     );
 
     if state.view == ActiveView::WizardConfirm {
@@ -1234,14 +1355,16 @@ fn render_wizard(
             icons,
             state,
             pal,
-            HitId::Finish,
-            mid_rect,
-            "Finish",
-            finish_en,
-            true,
-            Some(RestoreIcon::Shield),
-            why.map(ToString::to_string),
             scale,
+            BtnSpec {
+                id: HitId::Finish,
+                rect: mid_rect,
+                label: finish_lbl,
+                enabled: finish_en,
+                default: true,
+                icon: Some(RestoreIcon::Shield),
+                tooltip: tr_opt(why),
+            },
         );
     } else {
         let next_en = match state.view {
@@ -1255,14 +1378,16 @@ fn render_wizard(
             icons,
             state,
             pal,
-            HitId::Next,
-            mid_rect,
-            "Next >",
-            next_en,
-            true,
-            None,
-            None,
             scale,
+            BtnSpec {
+                id: HitId::Next,
+                rect: mid_rect,
+                label: next_lbl,
+                enabled: next_en,
+                default: true,
+                icon: None,
+                tooltip: None,
+            },
         );
     }
 
@@ -1272,14 +1397,16 @@ fn render_wizard(
         icons,
         state,
         pal,
-        HitId::Cancel,
-        cancel_rect,
-        "Cancel",
-        true,
-        false,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::Cancel,
+            rect: cancel_rect,
+            label: cancel_lbl,
+            enabled: true,
+            default: false,
+            icon: None,
+            tooltip: None,
+        },
     );
 }
 
@@ -1312,15 +1439,25 @@ fn render_wizard_table(
     let content_w = (inner_w - sb_w).max(1);
 
     // Column widths matching Qt QTreeWidget (`resizeColumnToContents(0)`, stretch 1 & 2)
+    let hdr_date = i18n::tr("Date and Time");
+    let hdr_desc = i18n::tr("Description");
+    let hdr_type = i18n::tr("Type");
     let sample_date_w = text
         .layout_line("09/22/2026 00:13", UI_LPX, scale, FontRole::UiRegular)
-        .width_phys;
+        .width_phys
+        .max(text.layout_line(hdr_date, UI_LPX, scale, FontRole::UiRegular).width_phys);
     let c0_w = (sample_date_w + widgets::spx(30, scale))
         .max(widgets::spx(138, scale))
         .min(content_w / 2);
     let rem = (content_w - c0_w).max(20);
-    let c1_w = (rem * 54) / 100;
-    let c2_w = rem - c1_w;
+    let type_min = text
+        .layout_line(i18n::tr("Scheduled"), UI_LPX, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(hdr_type, UI_LPX, scale, FontRole::UiRegular).width_phys)
+        + widgets::spx(20, scale);
+    let mut c2_w = (rem - (rem * 54) / 100).max(type_min.min(rem / 2));
+    let c1_w = (rem - c2_w).max(20);
+    c2_w = rem - c1_w;
 
     // Header bar
     widgets::fill_vgrad(
@@ -1335,9 +1472,9 @@ fn render_wizard_table(
     let hdr_base = inner_y + (hdr_h + hdr_sample.ascent_phys - hdr_sample.descent_phys) / 2;
     let pad = widgets::spx(5, scale);
     let cols = [
-        (inner_x, c0_w, "Date and Time"),
-        (inner_x + c0_w, c1_w, "Description"),
-        (inner_x + c0_w + c1_w, c2_w, "Type"),
+        (inner_x, c0_w, hdr_date),
+        (inner_x + c0_w, c1_w, hdr_desc),
+        (inner_x + c0_w + c1_w, c2_w, hdr_type),
     ];
     for (ci, &(cx, cw, label)) in cols.iter().enumerate() {
         if ci > 0 {
@@ -1391,7 +1528,7 @@ fn render_wizard_table(
 
         let ic_x = inner_x + widgets::spx(4, scale);
         let ic_y = ry + (row_h - ic_sz) / 2;
-        icons::draw_icon(surf, icons, RestoreIcon::History, None, ic_x, ic_y, ic_sz, pal.text);
+        icons::draw_icon(surf, icons, RestoreIcon::History, None, (ic_x, ic_y), ic_sz, pal.text);
 
         let base = ry + (row_h + hdr_sample.ascent_phys - hdr_sample.descent_phys) / 2;
         let when_s = m.when_ui();
@@ -1414,8 +1551,9 @@ fn render_wizard_table(
             pal.text,
         );
 
+        let desc_tr = i18n::tr_dyn(&m.description);
         let desc_elided = text.elide_right(
-            &m.description,
+            &desc_tr,
             c1_w - pad * 2,
             UI_LPX,
             scale,
@@ -1433,8 +1571,9 @@ fn render_wizard_table(
             pal.text,
         );
 
+        let type_tr = i18n::tr_dyn(&m.r#type);
         let type_elided = text.elide_right(
-            &m.r#type,
+            &type_tr,
             c2_w - pad * 2,
             UI_LPX,
             scale,
@@ -1518,7 +1657,7 @@ fn render_create(
         m,
         cy,
         content_w,
-        "Create a restore point",
+        i18n::tr("Create a restore point"),
         HEADING_LPX,
         scale,
         FontRole::UiRegular,
@@ -1531,7 +1670,7 @@ fn render_create(
         m,
         cy,
         content_w,
-        "Type a description to help you find the restore point. The current date and time are added to it automatically.",
+        i18n::tr("Type a description to help you find the restore point. The current date and time are added to it automatically."),
         UI_LPX,
         scale,
         FontRole::UiRegular,
@@ -1579,7 +1718,7 @@ fn render_create(
             m,
             cy,
             content_w,
-            w_str,
+            i18n::tr(w_str),
             UI_LPX,
             scale,
             FontRole::UiRegular,
@@ -1588,32 +1727,39 @@ fn render_create(
     }
 
     let btn_h = widgets::spx(24, scale);
-    let btn_w = widgets::spx(92, scale);
+    let create_lbl = i18n::tr("Create");
+    let cancel_lbl = i18n::tr("Cancel");
+    let create_w = measure_btn_w(text, create_lbl, true, 92, scale);
+    let cancel_w = measure_btn_w(text, cancel_lbl, false, 92, scale);
     let gap = widgets::spx(7, scale);
     let by = h - m - btn_h;
     // The reason text must end above the button row (it ran under Create / Cancel).
     state.content_min_h = text_end + widgets::spx(8, scale) + btn_h + m;
 
     if show_cfg {
+        let cfg_lbl = i18n::tr("Configure...");
+        let cfg_w = measure_btn_w(text, cfg_lbl, false, 98, scale);
         push_btn(
             surf,
             text,
             icons,
             state,
             pal,
-            HitId::CreateConfigureBtn,
-            Rect::new(m, by, widgets::spx(98, scale), btn_h),
-            "Configure...",
-            true,
-            false,
-            None,
-            None,
             scale,
+            BtnSpec {
+                id: HitId::CreateConfigureBtn,
+                rect: Rect::new(m, by, cfg_w, btn_h),
+                label: cfg_lbl,
+                enabled: true,
+                default: false,
+                icon: None,
+                tooltip: None,
+            },
         );
     }
 
-    let cancel_rect = Rect::new(w - m - btn_w, by, btn_w, btn_h);
-    let create_rect = Rect::new(cancel_rect.x - gap - btn_w, by, btn_w, btn_h);
+    let cancel_rect = Rect::new(w - m - cancel_w, by, cancel_w, btn_h);
+    let create_rect = Rect::new(cancel_rect.x - gap - create_w, by, create_w, btn_h);
     let create_en = why.is_none()
         && !state.create_desc.trim().is_empty()
         && state.creating_token.is_none()
@@ -1625,14 +1771,16 @@ fn render_create(
         icons,
         state,
         pal,
-        HitId::CreateBtn,
-        create_rect,
-        "Create",
-        create_en,
-        true,
-        Some(RestoreIcon::Shield),
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::CreateBtn,
+            rect: create_rect,
+            label: create_lbl,
+            enabled: create_en,
+            default: true,
+            icon: Some(RestoreIcon::Shield),
+            tooltip: tr_opt(why),
+        },
     );
     push_btn(
         surf,
@@ -1640,23 +1788,25 @@ fn render_create(
         icons,
         state,
         pal,
-        HitId::Cancel,
-        cancel_rect,
-        "Cancel",
-        true,
-        false,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::Cancel,
+            rect: cancel_rect,
+            label: cancel_lbl,
+            enabled: true,
+            default: false,
+            icon: None,
+            tooltip: None,
+        },
     );
 }
 
 /// The dim note above Configure's OK / Cancel / Apply row ("" when there is none).
 fn configure_note(state: &AppState) -> &'static str {
     if let Some(w_str) = state.mutation_refusal() {
-        w_str
+        i18n::tr(w_str)
     } else if !state.cfg_enabled && !state.points.is_empty() {
-        "Turning protection off keeps the existing points; delete them with Delete all."
+        i18n::tr("Turning protection off keeps the existing points; delete them with Delete all.")
     } else {
         ""
     }
@@ -1676,22 +1826,27 @@ fn render_configure(
     let content_w = w - m * 2;
     let pad = widgets::spx(12, scale);
 
-    // GroupBox 1: Restore Settings
+    // GroupBox 1: Restore Settings (dynamic height if intro/checkbox wraps extra lines)
     let g1_y = m;
-    let g1_h = widgets::spx(158, scale);
+    let gx = m + pad;
+    let gw = content_w - pad * 2;
+    let intro1 = i18n::tr("With system protection on, you can undo unwanted changes by going back to an earlier point in time.");
+    let intro1_h = widgets::measure_wrapped_height(text, gw, intro1, UI_LPX, scale, FontRole::UiRegular);
+    let sample_row_h = widgets::spx(13, scale).max(text.layout_line("Ag", UI_LPX, scale, FontRole::UiRegular).line_height_phys);
+    let combo_h = widgets::spx(22, scale);
+    let g1_needed_h = widgets::spx(22 + 6 + 4 + 5 + 6 + 10, scale) + intro1_h + sample_row_h * 3 + combo_h;
+    let g1_h = g1_needed_h.max(widgets::spx(158, scale));
     let g1 = Rect::new(m, g1_y, content_w, g1_h);
-    widgets::draw_groupbox(surf, text, pal, g1, "Restore Settings", scale);
+    widgets::draw_groupbox(surf, text, pal, g1, i18n::tr("Restore Settings"), scale);
 
     let mut cy = g1.y + widgets::spx(22, scale);
-    let gx = g1.x + pad;
-    let gw = g1.w - pad * 2;
     cy = widgets::draw_wrapped(
         surf,
         text,
         gx,
         cy,
         gw,
-        "With system protection on, you can undo unwanted changes by going back to an earlier point in time.",
+        intro1,
         UI_LPX,
         scale,
         FontRole::UiRegular,
@@ -1705,7 +1860,7 @@ fn render_configure(
         pal,
         gx,
         cy,
-        "Turn on system protection",
+        i18n::tr("Turn on system protection"),
         state.cfg_enabled,
         true,
         state.hovered == Some(HitId::ProtOn),
@@ -1725,7 +1880,7 @@ fn render_configure(
         pal,
         gx,
         cy,
-        "Disable system protection",
+        i18n::tr("Disable system protection"),
         !state.cfg_enabled,
         true,
         state.hovered == Some(HitId::ProtOff),
@@ -1745,7 +1900,7 @@ fn render_configure(
         pal,
         gx,
         cy,
-        "Make a restore point before installs, updates and driver changes",
+        i18n::tr("Make a restore point before installs, updates and driver changes"),
         state.cfg_auto_before,
         true,
         state.hovered == Some(HitId::AutoBefore),
@@ -1759,9 +1914,8 @@ fn render_configure(
     });
     cy += cb_before.h + widgets::spx(6, scale);
 
-    let sched_lbl = "Scheduled restore points:";
+    let sched_lbl = i18n::tr("Scheduled restore points:");
     let sl = text.layout_line(sched_lbl, UI_LPX, scale, FontRole::UiRegular);
-    let combo_h = widgets::spx(22, scale);
     let base_s = cy + (combo_h + sl.ascent_phys - sl.descent_phys) / 2;
     surf.draw_text(
         text,
@@ -1774,16 +1928,26 @@ fn render_configure(
         FontRole::UiRegular,
         pal.text,
     );
+    let max_sched_w = SCHEDULE_LABELS
+        .iter()
+        .map(|&l| text.layout_line(i18n::tr(l), UI_LPX, scale, FontRole::UiRegular).width_phys)
+        .max()
+        .unwrap_or(0);
+    let combo_w = (max_sched_w + widgets::spx(30, scale))
+        .max(widgets::spx(96, scale))
+        .min((gw - sl.width_phys - widgets::spx(8, scale)).max(widgets::spx(64, scale)));
     let combo_rect = Rect::new(
         gx + sl.width_phys + widgets::spx(8, scale),
         cy,
-        widgets::spx(96, scale),
+        combo_w,
         combo_h,
     );
-    let sched_txt = SCHEDULE_LABELS
-        .get(state.cfg_schedule_idx)
-        .copied()
-        .unwrap_or("None");
+    let sched_txt = i18n::tr(
+        SCHEDULE_LABELS
+            .get(state.cfg_schedule_idx)
+            .copied()
+            .unwrap_or("None"),
+    );
     widgets::draw_combobox(
         surf,
         text,
@@ -1803,18 +1967,34 @@ fn render_configure(
 
     // GroupBox 2: Disk Space Usage
     let g2_y = g1.y + g1.h + widgets::spx(8, scale);
-    let g2_h = widgets::spx(84, scale);
+    let spin_h = widgets::spx(22, scale);
+    let not_meas = i18n::tr("not measured yet");
+    let usage_str = if i18n::current_locale() == "en" {
+        format!(
+            "Current usage: {} of {}.  Free: {}; {} always stays free.",
+            names::fmt_size(state.used_bytes, not_meas),
+            names::fmt_size(Some(state.disk_total), not_meas),
+            names::fmt_size(Some(state.disk_free), not_meas),
+            names::fmt_size(Some(state.disk_floor), not_meas),
+        )
+    } else {
+        format!(
+            "{}: {} / {}.  {}: {} ({} — {}).",
+            i18n::tr("Disk Space Usage"),
+            names::fmt_size(state.used_bytes, not_meas),
+            names::fmt_size(Some(state.disk_total), not_meas),
+            i18n::tr("Free"),
+            names::fmt_size(Some(state.disk_free), not_meas),
+            i18n::tr("Always"),
+            names::fmt_size(Some(state.disk_floor), not_meas),
+        )
+    };
+    let usage_h = widgets::measure_wrapped_height(text, gw, &usage_str, UI_LPX, scale, FontRole::UiRegular);
+    let g2_h = (widgets::spx(22 + 8 + 10, scale) + usage_h + spin_h).max(widgets::spx(84, scale));
     let g2 = Rect::new(m, g2_y, content_w, g2_h);
-    widgets::draw_groupbox(surf, text, pal, g2, "Disk Space Usage", scale);
+    widgets::draw_groupbox(surf, text, pal, g2, i18n::tr("Disk Space Usage"), scale);
 
     let mut cy2 = g2.y + widgets::spx(22, scale);
-    let usage_str = format!(
-        "Current usage: {} of {}.  Free: {}; {} always stays free.",
-        names::fmt_size(state.used_bytes, "not measured yet"),
-        names::fmt_size(Some(state.disk_total), "not measured yet"),
-        names::fmt_size(Some(state.disk_free), "not measured yet"),
-        names::fmt_size(Some(state.disk_floor), "not measured yet"),
-    );
     cy2 = widgets::draw_wrapped(
         surf,
         text,
@@ -1829,9 +2009,8 @@ fn render_configure(
     );
     cy2 += widgets::spx(8, scale);
 
-    let spin_h = widgets::spx(22, scale);
     let spin_w = widgets::spx(64, scale);
-    let max_lbl = "Max usage (%):";
+    let max_lbl = i18n::tr("Max usage (%):");
     let ml = text.layout_line(max_lbl, UI_LPX, scale, FontRole::UiRegular);
     let sbase = cy2 + (spin_h + ml.ascent_phys - ml.descent_phys) / 2;
     surf.draw_text(
@@ -1877,32 +2056,34 @@ fn render_configure(
         tooltip: None,
     });
 
+    // Right side: Keep at most: [10] points (compute first so left side never collides with it)
+    let pts_lbl = if i18n::current_locale() == "en" { "points" } else { "" };
+    let pl = text.layout_line(pts_lbl, UI_LPX, scale, FontRole::UiRegular);
+    let keep_lbl = i18n::tr("Keep at most:");
+    let kl = text.layout_line(keep_lbl, UI_LPX, scale, FontRole::UiRegular);
+    let pts_x = g2.x + g2.w - pad - pl.width_phys;
+    let pts_gap = if pts_lbl.is_empty() { 0 } else { widgets::spx(6, scale) };
+    let keep_spin_rect = Rect::new(pts_x - pts_gap - spin_w, cy2, spin_w, spin_h);
+    let keep_lbl_x = keep_spin_rect.x - widgets::spx(6, scale) - kl.width_phys;
+
     let pct_words = if state.cfg_max_pct > 0 {
         let lim = ((state.disk_total as u128 * state.cfg_max_pct as u128) / 100) as u64;
         format!(" = {}", names::fmt_size(Some(lim), ""))
     } else {
-        " no limit".into()
+        i18n::tr(" no limit").to_string()
     };
+    let pct_max_r = (keep_lbl_x - widgets::spx(8, scale)).max(max_spin_rect.x + max_spin_rect.w + widgets::spx(10, scale));
     surf.draw_text(
         text,
         max_spin_rect.x + max_spin_rect.w + widgets::spx(4, scale),
         sbase,
-        g2.x + g2.w - widgets::spx(195, scale),
+        pct_max_r,
         &pct_words,
         UI_LPX,
         scale,
         FontRole::UiRegular,
         pal.text,
     );
-
-    // Right side: Keep at most: [10] points
-    let pts_lbl = "points";
-    let pl = text.layout_line(pts_lbl, UI_LPX, scale, FontRole::UiRegular);
-    let keep_lbl = "Keep at most:";
-    let kl = text.layout_line(keep_lbl, UI_LPX, scale, FontRole::UiRegular);
-    let pts_x = g2.x + g2.w - pad - pl.width_phys;
-    let keep_spin_rect = Rect::new(pts_x - widgets::spx(6, scale) - spin_w, cy2, spin_w, spin_h);
-    let keep_lbl_x = keep_spin_rect.x - widgets::spx(6, scale) - kl.width_phys;
 
     surf.draw_text(
         text,
@@ -1944,17 +2125,19 @@ fn render_configure(
         cursor: CursorKind::Text,
         tooltip: None,
     });
-    surf.draw_text(
-        text,
-        pts_x,
-        sbase,
-        g2.x + g2.w - pad + widgets::spx(2, scale),
-        pts_lbl,
-        UI_LPX,
-        scale,
-        FontRole::UiRegular,
-        pal.text,
-    );
+    if !pts_lbl.is_empty() {
+        surf.draw_text(
+            text,
+            pts_x,
+            sbase,
+            g2.x + g2.w - pad + widgets::spx(2, scale),
+            pts_lbl,
+            UI_LPX,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+    }
 
     // GroupBox 3: Restore points (4 columns)
     let btn_h = widgets::spx(24, scale);
@@ -1973,7 +2156,7 @@ fn render_configure(
     state.content_min_h = g3_y + g3_min_h + widgets::spx(4, scale) + (h - note_y);
     let g3_h = (note_y - g3_y - widgets::spx(4, scale)).max(g3_min_h);
     let g3 = Rect::new(m, g3_y, content_w, g3_h);
-    widgets::draw_groupbox(surf, text, pal, g3, "Restore points", scale);
+    widgets::draw_groupbox(surf, text, pal, g3, i18n::tr("Restore points"), scale);
 
     let tb_x = g3.x + pad;
     let tb_y = g3.y + widgets::spx(22, scale);
@@ -1998,8 +2181,16 @@ fn render_configure(
             .cfg_selected
             .iter()
             .all(|&i| state.points.get(i).is_some_and(|p| p.pinned));
-    let pin_label = if all_pinned { "Unpin" } else { "Pin" };
-    let small_bw = widgets::spx(86, scale);
+    let pin_label = if all_pinned {
+        i18n::tr("Unpin")
+    } else {
+        i18n::tr("Pin")
+    };
+    let del_label = i18n::tr("Delete");
+    let del_all_label = i18n::tr("Delete all");
+    let pin_w = measure_btn_w(text, pin_label, false, 86, scale);
+    let del_w = measure_btn_w(text, del_label, true, 86, scale);
+    let del_all_w = measure_btn_w(text, del_all_label, false, 86, scale);
     let gap = widgets::spx(7, scale);
 
     push_btn(
@@ -2008,14 +2199,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::PinBtn,
-        Rect::new(tb_x, row_btn_y, small_bw, btn_h),
-        pin_label,
-        why.is_none() && has_sel && !state.worker_busy,
-        false,
-        None,
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::PinBtn,
+            rect: Rect::new(tb_x, row_btn_y, pin_w, btn_h),
+            label: pin_label,
+            enabled: why.is_none() && has_sel && !state.worker_busy,
+            default: false,
+            icon: None,
+            tooltip: tr_opt(why),
+        },
     );
     push_btn(
         surf,
@@ -2023,14 +2216,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::DeleteBtn,
-        Rect::new(tb_x + small_bw + gap, row_btn_y, small_bw, btn_h),
-        "Delete",
-        why.is_none() && has_sel && !state.worker_busy,
-        false,
-        Some(RestoreIcon::Shield),
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::DeleteBtn,
+            rect: Rect::new(tb_x + pin_w + gap, row_btn_y, del_w, btn_h),
+            label: del_label,
+            enabled: why.is_none() && has_sel && !state.worker_busy,
+            default: false,
+            icon: Some(RestoreIcon::Shield),
+            tooltip: tr_opt(why),
+        },
     );
     push_btn(
         surf,
@@ -2038,14 +2233,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::DeleteAllBtn,
-        Rect::new(tb_x + tb_w - small_bw, row_btn_y, small_bw, btn_h),
-        "Delete all",
-        why.is_none() && !state.points.is_empty() && !state.worker_busy,
-        false,
-        None,
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::DeleteAllBtn,
+            rect: Rect::new(tb_x + tb_w - del_all_w, row_btn_y, del_all_w, btn_h),
+            label: del_all_label,
+            enabled: why.is_none() && !state.points.is_empty() && !state.worker_busy,
+            default: false,
+            icon: None,
+            tooltip: tr_opt(why),
+        },
     );
 
     // Dim note line
@@ -2065,9 +2262,15 @@ fn render_configure(
     }
 
     // Bottom strip: OK (default), Cancel, Apply
-    let apply_rect = Rect::new(w - m - small_bw, bottom_strip_y, small_bw, btn_h);
-    let cancel_rect = Rect::new(apply_rect.x - gap - small_bw, bottom_strip_y, small_bw, btn_h);
-    let ok_rect = Rect::new(cancel_rect.x - gap - small_bw, bottom_strip_y, small_bw, btn_h);
+    let ok_lbl = i18n::tr("OK");
+    let cancel_lbl = i18n::tr("Cancel");
+    let apply_lbl = i18n::tr("Apply");
+    let ok_w = measure_btn_w(text, ok_lbl, false, 86, scale);
+    let cancel_w = measure_btn_w(text, cancel_lbl, false, 86, scale);
+    let apply_w = measure_btn_w(text, apply_lbl, false, 86, scale);
+    let apply_rect = Rect::new(w - m - apply_w, bottom_strip_y, apply_w, btn_h);
+    let cancel_rect = Rect::new(apply_rect.x - gap - cancel_w, bottom_strip_y, cancel_w, btn_h);
+    let ok_rect = Rect::new(cancel_rect.x - gap - ok_w, bottom_strip_y, ok_w, btn_h);
 
     push_btn(
         surf,
@@ -2075,14 +2278,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::OkBtn,
-        ok_rect,
-        "OK",
-        true,
-        true,
-        None,
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::OkBtn,
+            rect: ok_rect,
+            label: ok_lbl,
+            enabled: true,
+            default: true,
+            icon: None,
+            tooltip: tr_opt(why),
+        },
     );
     push_btn(
         surf,
@@ -2090,14 +2295,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::Cancel,
-        cancel_rect,
-        "Cancel",
-        true,
-        false,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::Cancel,
+            rect: cancel_rect,
+            label: cancel_lbl,
+            enabled: true,
+            default: false,
+            icon: None,
+            tooltip: None,
+        },
     );
     push_btn(
         surf,
@@ -2105,14 +2312,16 @@ fn render_configure(
         icons,
         state,
         pal,
-        HitId::ApplyBtn,
-        apply_rect,
-        "Apply",
-        why.is_none() && !state.worker_busy,
-        false,
-        None,
-        why.map(ToString::to_string),
         scale,
+        BtnSpec {
+            id: HitId::ApplyBtn,
+            rect: apply_rect,
+            label: apply_lbl,
+            enabled: why.is_none() && !state.worker_busy,
+            default: false,
+            icon: None,
+            tooltip: tr_opt(why),
+        },
     );
 }
 
@@ -2143,17 +2352,30 @@ fn render_configure_table(
     let content_w = (inner_w - sb_w).max(1);
 
     // 4 columns: Date and Time | Description | Type | Kept (auto-sized to never clip dates/types)
+    let hdr_date = i18n::tr("Date and Time");
+    let hdr_desc = i18n::tr("Description");
+    let hdr_type = i18n::tr("Type");
+    let hdr_kept = i18n::tr("Kept");
+    let pinned_lbl = i18n::tr("Pinned");
     let sample_date_w = text
         .layout_line("09/22/2026 00:13", UI_LPX, scale, FontRole::UiRegular)
-        .width_phys;
+        .width_phys
+        .max(text.layout_line(hdr_date, UI_LPX, scale, FontRole::UiRegular).width_phys);
     let sample_type_w = text
-        .layout_line("Scheduled", UI_LPX, scale, FontRole::UiRegular)
-        .width_phys;
+        .layout_line(i18n::tr("Scheduled"), UI_LPX, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(hdr_type, UI_LPX, scale, FontRole::UiRegular).width_phys);
+    let sample_kept_w = text
+        .layout_line(pinned_lbl, UI_LPX, scale, FontRole::UiRegular)
+        .width_phys
+        .max(text.layout_line(hdr_kept, UI_LPX, scale, FontRole::UiRegular).width_phys);
     let c0_w = (sample_date_w + widgets::spx(30, scale))
         .max(widgets::spx(138, scale))
         .min(content_w / 3);
     let c2_w = (sample_type_w + widgets::spx(18, scale)).max(widgets::spx(78, scale));
-    let c3_w = widgets::spx(108, scale).min(content_w / 4);
+    let c3_w = (sample_kept_w + widgets::spx(18, scale))
+        .max(widgets::spx(108, scale))
+        .min(content_w / 3);
     let c1_w = (content_w - c0_w - c2_w - c3_w).max(widgets::spx(100, scale));
 
     widgets::fill_vgrad(
@@ -2169,10 +2391,10 @@ fn render_configure_table(
     let pad = widgets::spx(5, scale);
 
     let cols = [
-        (inner_x, c0_w, "Date and Time"),
-        (inner_x + c0_w, c1_w, "Description"),
-        (inner_x + c0_w + c1_w, c2_w, "Type"),
-        (inner_x + c0_w + c1_w + c2_w, c3_w, "Kept"),
+        (inner_x, c0_w, hdr_date),
+        (inner_x + c0_w, c1_w, hdr_desc),
+        (inner_x + c0_w + c1_w, c2_w, hdr_type),
+        (inner_x + c0_w + c1_w + c2_w, c3_w, hdr_kept),
     ];
     for (ci, &(cx, cw, label)) in cols.iter().enumerate() {
         if ci > 0 {
@@ -2227,7 +2449,7 @@ fn render_configure_table(
         } else {
             RestoreIcon::History
         };
-        icons::draw_icon(surf, icons, icon, None, ic_x, ic_y, ic_sz, pal.text);
+        icons::draw_icon(surf, icons, icon, None, (ic_x, ic_y), ic_sz, pal.text);
 
         let base = ry + (row_h + hdr_sample.ascent_phys - hdr_sample.descent_phys) / 2;
         let when_s = m.when_ui();
@@ -2249,7 +2471,8 @@ fn render_configure_table(
             FontRole::UiRegular,
             pal.text,
         );
-        let d_el = text.elide_right(&m.description, c1_w - pad * 2, UI_LPX, scale, FontRole::UiRegular);
+        let desc_tr = i18n::tr_dyn(&m.description);
+        let d_el = text.elide_right(&desc_tr, c1_w - pad * 2, UI_LPX, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             inner_x + c0_w + pad,
@@ -2261,7 +2484,8 @@ fn render_configure_table(
             FontRole::UiRegular,
             pal.text,
         );
-        let t_el = text.elide_right(&m.r#type, c2_w - pad * 2, UI_LPX, scale, FontRole::UiRegular);
+        let type_tr = i18n::tr_dyn(&m.r#type);
+        let t_el = text.elide_right(&type_tr, c2_w - pad * 2, UI_LPX, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             inner_x + c0_w + c1_w + pad,
@@ -2279,7 +2503,7 @@ fn render_configure_table(
                 inner_x + c0_w + c1_w + c2_w + pad,
                 base,
                 inner_x + content_w - pad,
-                "Pinned",
+                pinned_lbl,
                 UI_LPX,
                 scale,
                 FontRole::UiRegular,
@@ -2348,9 +2572,12 @@ fn render_scan(
     let Some(rep) = state.scan_report.clone() else {
         return;
     };
+    let desc_tr = i18n::tr_dyn(&rep.point.description);
     let hdr = format!(
-        "Description:  {}\nDate:  {}",
-        rep.point.description,
+        "{}  {}\n{}  {}",
+        i18n::tr("Description:"),
+        desc_tr,
+        i18n::tr("Date:"),
         rep.point.when_ui()
     );
     cy = widgets::draw_wrapped(
@@ -2368,16 +2595,25 @@ fn render_scan(
     cy += widgets::spx(6, scale);
 
     let btn_h = widgets::spx(24, scale);
-    let btn_w = widgets::spx(86, scale);
+    let close_lbl = i18n::tr("Close");
+    let btn_w = measure_btn_w(text, close_lbl, false, 86, scale);
     let close_y = h - m - btn_h;
 
     let k_list = if rep.kernels_then.is_empty() {
-        "none found".into()
+        i18n::tr("none found").into()
     } else {
         rep.kernels_then.join(", ")
     };
-    let k_line = format!("Kernels in the point: {k_list}.  {}", rep.boot_loader);
-    let notes = scan_display_notes(&rep.notes);
+    let boot_tr = i18n::tr_dyn(&rep.boot_loader);
+    let k_line = if i18n::current_locale() == "en" {
+        format!("Kernels in the point: {k_list}.  {boot_tr}")
+    } else {
+        format!("{}: {k_list}.  {boot_tr}", i18n::tr("Kernel"))
+    };
+    let notes: Vec<Cow<'_, str>> = scan_display_notes(&rep.notes)
+        .into_iter()
+        .map(i18n::tr_dyn)
+        .collect();
     // Footer height from the measured text (a fixed height cut off the warnings).
     let mut footer_h = widgets::measure_wrapped_height(
         text,
@@ -2411,7 +2647,8 @@ fn render_scan(
     let empty = data::PkgDiff::default();
     let diff = rep.packages.as_ref().unwrap_or(&empty);
 
-    let sections: [(&str, &[&str], Vec<Vec<String>>); 3] = [
+    type ScanSection<'a> = (&'a str, &'a [&'a str], Vec<Vec<String>>);
+    let sections: [ScanSection<'_>; 3] = [
         (
             "Programs and drivers that will be deleted:",
             &["Name", "Version now"],
@@ -2440,7 +2677,8 @@ fn render_scan(
 
     for (si, (title, headers, rows)) in sections.iter().enumerate() {
         let g = Rect::new(m, cy, content_w, group_h);
-        widgets::draw_groupbox(surf, text, pal, g, title, scale);
+        widgets::draw_groupbox(surf, text, pal, g, i18n::tr(title), scale);
+        let tr_headers: Vec<&str> = headers.iter().map(|&h| i18n::tr(h)).collect();
         let pad = widgets::spx(10, scale);
         let tb = Rect::new(
             g.x + pad,
@@ -2461,7 +2699,7 @@ fn render_scan(
             icons,
             pal,
             tb,
-            headers,
+            &tr_headers,
             rows,
             state.scan_scroll[si],
             scale,
@@ -2487,7 +2725,7 @@ fn render_scan(
         pal.text,
     );
     fy += widgets::spx(4, scale);
-    for note in notes {
+    for note in &notes {
         fy = widgets::draw_wrapped(
             surf,
             text,
@@ -2509,14 +2747,16 @@ fn render_scan(
         icons,
         state,
         pal,
-        HitId::ScanClose,
-        Rect::new(w - m - btn_w, close_y, btn_w, btn_h),
-        "Close",
-        true,
-        true,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::ScanClose,
+            rect: Rect::new(w - m - btn_w, close_y, btn_w, btn_h),
+            label: close_lbl,
+            enabled: true,
+            default: true,
+            icon: None,
+            tooltip: None,
+        },
     );
 }
 
@@ -2612,7 +2852,7 @@ fn render_scan_table(
             ix + pad,
             base,
             ix + iw - pad,
-            "None detected",
+            i18n::tr("None detected"),
             UI_LPX,
             scale,
             FontRole::UiRegular,
@@ -2633,7 +2873,7 @@ fn render_scan_table(
             if ci == 0 {
                 let ic_x = rcx + widgets::spx(4, scale);
                 let ic_y = ry + (row_h - ic_sz) / 2;
-                icons::draw_icon(surf, icons, RestoreIcon::Package, None, ic_x, ic_y, ic_sz, pal.text);
+                icons::draw_icon(surf, icons, RestoreIcon::Package, None, (ic_x, ic_y), ic_sz, pal.text);
                 let el = text.elide_right(
                     cell,
                     cw - ic_sz - widgets::spx(12, scale),
@@ -2724,7 +2964,7 @@ fn render_result(
         RestoreIcon::ErrorCircle
     };
     let ic_col = if ok { pal.accent } else { pal.critical };
-    icons::draw_icon(surf, icons, icon, None, m, m, ic_sz, ic_col);
+    icons::draw_icon(surf, icons, icon, None, (m, m), ic_sz, ic_col);
 
     let col_x = m + ic_sz + widgets::spx(10, scale);
     let col_w = (w - col_x - m).max(widgets::spx(160, scale));
@@ -2737,7 +2977,7 @@ fn render_result(
             col_x,
             cy,
             col_w,
-            "System Restore completed successfully.",
+            i18n::tr("System Restore completed successfully."),
             HEADING_LPX,
             scale,
             FontRole::UiRegular,
@@ -2753,9 +2993,18 @@ fn render_result(
             .map(|p| p.description.as_str())
             .or_else(|| r.get("description").and_then(Value::as_str))
             .unwrap_or("");
-        let body = format!(
-            "The system has been restored to {when_s} ({desc}). Your documents have not been affected."
-        );
+        let desc_tr = i18n::tr_dyn(desc);
+        let body = if i18n::current_locale() == "en" {
+            format!(
+                "The system has been restored to {when_s} ({desc}). Your documents have not been affected."
+            )
+        } else {
+            format!(
+                "{} {when_s} ({desc_tr}). {}",
+                i18n::tr("System Restore completed successfully."),
+                i18n::tr("Your personal files (documents, pictures, settings in your home folder) are not changed.")
+            )
+        };
         cy = widgets::draw_wrapped(
             surf,
             text,
@@ -2773,7 +3022,7 @@ fn render_result(
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .map(ToString::to_string)
+                        .map(|s| i18n::tr_dyn(s).into_owned())
                         .unwrap_or_else(|| v.to_string())
                 })
                 .collect();
@@ -2800,7 +3049,7 @@ fn render_result(
             col_x,
             cy,
             col_w,
-            "System Restore did not complete successfully.",
+            i18n::tr("System Restore did not complete successfully."),
             HEADING_LPX,
             scale,
             FontRole::UiRegular,
@@ -2808,13 +3057,14 @@ fn render_result(
         );
         cy += widgets::spx(6, scale);
         let msg = r.get("message").and_then(Value::as_str).unwrap_or("");
+        let msg_tr = i18n::tr_dyn(msg);
         widgets::draw_wrapped(
             surf,
             text,
             col_x,
             cy,
             col_w,
-            msg,
+            &msg_tr,
             UI_LPX,
             scale,
             FontRole::UiRegular,
@@ -2825,37 +3075,44 @@ fn render_result(
     let btn_h = widgets::spx(24, scale);
     let by = h - m - btn_h;
     if ok && r.get("undo_id").and_then(Value::as_str).is_some() {
+        let undo_lbl = i18n::tr("Undo this restore...");
+        let undo_w = measure_btn_w(text, undo_lbl, true, 154, scale);
         push_btn(
             surf,
             text,
             icons,
             state,
             pal,
-            HitId::ResultUndo,
-            Rect::new(m, by, widgets::spx(154, scale), btn_h),
-            "Undo this restore...",
-            true,
-            false,
-            Some(RestoreIcon::Undo),
-            None,
             scale,
+            BtnSpec {
+                id: HitId::ResultUndo,
+                rect: Rect::new(m, by, undo_w, btn_h),
+                label: undo_lbl,
+                enabled: true,
+                default: false,
+                icon: Some(RestoreIcon::Undo),
+                tooltip: None,
+            },
         );
     }
-    let close_w = widgets::spx(90, scale);
+    let close_lbl = i18n::tr("Close");
+    let close_w = measure_btn_w(text, close_lbl, false, 90, scale);
     push_btn(
         surf,
         text,
         icons,
         state,
         pal,
-        HitId::ResultClose,
-        Rect::new(w - m - close_w, by, close_w, btn_h),
-        "Close",
-        true,
-        true,
-        None,
-        None,
         scale,
+        BtnSpec {
+            id: HitId::ResultClose,
+            rect: Rect::new(w - m - close_w, by, close_w, btn_h),
+            label: close_lbl,
+            enabled: true,
+            default: true,
+            icon: None,
+            tooltip: None,
+        },
     );
 }
 
@@ -2957,7 +3214,8 @@ fn render_overlay_modal(
                 );
             }
 
-            let btn_w = widgets::spx(84, scale);
+            let cancel_lbl = i18n::tr("Cancel");
+            let btn_w = measure_btn_w(text, cancel_lbl, false, 84, scale);
             let btn_h = widgets::spx(24, scale);
             let cr = Rect::new(mx + mw - pad - btn_w, my + mh - pad - btn_h, btn_w, btn_h);
             widgets::draw_button(
@@ -2966,7 +3224,7 @@ fn render_overlay_modal(
                 icons,
                 pal,
                 cr,
-                "Cancel",
+                cancel_lbl,
                 ButtonStyle {
                     enabled: true,
                     default: false,
@@ -3042,7 +3300,7 @@ fn render_overlay_modal(
             );
             cy += widgets::spx(8, scale);
             let ic_col = if is_error { pal.critical } else { pal.accent };
-            icons::draw_icon(surf, icons, icon, None, mx + pad, cy, ic_sz, ic_col);
+            icons::draw_icon(surf, icons, icon, None, (mx + pad, cy), ic_sz, ic_col);
             let tx = mx + pad + ic_sz + widgets::spx(10, scale);
             let by_end = widgets::draw_wrapped(
                 surf,
@@ -3071,7 +3329,8 @@ fn render_overlay_modal(
                 );
             }
 
-            let btn_w = widgets::spx(84, scale);
+            let ok_lbl = i18n::tr("OK");
+            let btn_w = measure_btn_w(text, ok_lbl, false, 84, scale);
             let btn_h = widgets::spx(24, scale);
             let ok_r = Rect::new(mx + mw - pad - btn_w, my + mh - pad - btn_h, btn_w, btn_h);
             widgets::draw_button(
@@ -3080,7 +3339,7 @@ fn render_overlay_modal(
                 icons,
                 pal,
                 ok_r,
-                "OK",
+                ok_lbl,
                 ButtonStyle {
                     enabled: true,
                     default: true,
@@ -3284,6 +3543,7 @@ impl Drop for StopSignals {
 }
 
 pub fn run_gui(parsed: &ParsedArgs) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     // Block SIGTERM / SIGINT / SIGHUP before any helper thread (D-Bus, worker) starts, so
     // every thread inherits the mask and the signals arrive on `stop`.
@@ -3490,9 +3750,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
     let mut caret_on = true;
     let mut last_blink = Instant::now();
     let mut last_theme_poll = Instant::now();
-    // Theme / font-smoothing live reload: inotify on the two config files, so an idle window
+    // Theme / font-smoothing / locale live reload: inotify on the config files, so an idle window
     // sleeps in poll(2) with no timeout. Without inotify it falls back to a timed check.
-    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
+    let mut last_locale_sig = file_sig(&i18n::locale_file());
     let mut last_view = state.view;
     // (view that grew the window, height before it grew): the scan page shares the
     // wizard's window, which gets its own height back when the scan closes.
@@ -3537,6 +3798,13 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                 pal = Palette::from_snapshot(theme_cache.snapshot(), state.force_light);
                 dirty = true;
             }
+            let cur_locale_sig = file_sig(&i18n::locale_file());
+            if cur_locale_sig != last_locale_sig {
+                last_locale_sig = cur_locale_sig;
+                let _ = i18n::reload_active_locale();
+                window_geom::set_window_title(&conn, win.window, state.view.window_title());
+                dirty = true;
+            }
         }
 
         // Caret blink on Create view
@@ -3567,6 +3835,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
             dirty = true;
         }
 
+        if state.quit {
+            break;
+        }
+
         if dirty {
             render_app(
                 &mut surf,
@@ -3589,6 +3861,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                     let _ = conn.flush();
                 }
             }
+        }
+
+        if state.quit {
+            break;
         }
 
         // Sleep until X11 / theme / signal input arrives. x11rb's own queue is checked first:
@@ -3700,10 +3976,10 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                             state.pointer_y = py;
                             if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                                 // Spin boxes / combo step once per notch; lists scroll on every event.
-                                if !wheel_is_discrete(&state, px, py) || wheel.accept(dir, bp.time) {
-                                    if handle_wheel(&mut state, px, py, dir) {
-                                        dirty = true;
-                                    }
+                                if (!wheel_is_discrete(&state, px, py) || wheel.accept(dir, bp.time))
+                                    && handle_wheel(&mut state, px, py, dir)
+                                {
+                                    dirty = true;
                                 }
                             } else if bp.detail == 1 {
                                 let mut hit_sb = false;
@@ -4029,7 +4305,7 @@ fn handle_window_close(state: &mut AppState) {
     {
         if !*stopping {
             *stopping = true;
-            *note = "Stopping...".into();
+            *note = i18n::tr("Stopping...").into();
             let t = tok.clone();
             thread::spawn(move || {
                 if let Ok(c) = RestoreClient::connect(None) {
@@ -4164,7 +4440,7 @@ fn handle_click(
                 .iter()
                 .enumerate()
                 .map(|(i, &lbl)| {
-                    let it = MenuItem::action(i.to_string(), lbl);
+                    let it = MenuItem::action(i.to_string(), i18n::tr(lbl));
                     if i == state.cfg_schedule_idx {
                         it.with_mark(MenuMark::Radio)
                     } else {
@@ -4289,11 +4565,26 @@ fn trigger_finish(
         return;
     }
     let Some(m) = state.chosen.clone() else { return };
-    let body = format!(
-        "Restore to {} ({}): programs installed after it are removed.\n\nSave your work: the computer restarts twice.",
-        m.when_ui(),
-        m.description
-    );
+    let desc_tr = i18n::tr_dyn(&m.description);
+    // A btrfs helper makes the snapshot the system at once: one restart instead of two.
+    let instant = !state.standalone && RestoreClient::connect(None).is_ok_and(|c| c.instant_restore());
+    let loc = i18n::current_locale();
+    let body = if strings::has_own_words(loc) {
+        let template = if instant {
+            "Restore to {when} ({desc}): programs installed after it are removed. Your files, games, logs and accounts stay. The current system is kept as an archived broken system, so you can undo.\n\nSave your work: the computer restarts once."
+        } else {
+            "Restore to {when} ({desc}): programs installed after it are removed.\n\nSave your work: the computer restarts twice."
+        };
+        strings::fill(loc, template, &m.when_ui(), &desc_tr)
+    } else {
+        format!(
+            "{}: {} ({desc_tr})\n\n{}\n\n{}",
+            i18n::tr("Restore"),
+            m.when_ui(),
+            i18n::tr("Programs and drivers installed after this point are removed; ones removed after it come back."),
+            i18n::tr("Save your files and close your programs first.")
+        )
+    };
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
     };
@@ -4305,11 +4596,11 @@ fn trigger_finish(
         scale,
         pal.light,
         &ConfirmOpts {
-            title: names::WIZARD,
-            heading: "Once started, System Restore cannot be interrupted until it has finished. Do you want to continue?",
+            title: i18n::tr(names::WIZARD),
+            heading: i18n::tr("Once started, System Restore cannot be interrupted until it has finished. Do you want to continue?"),
             body: &body,
-            confirm_label: "Yes, restore",
-            cancel_label: "No",
+            confirm_label: i18n::tr("Yes, restore"),
+            cancel_label: i18n::tr("No"),
             danger: true,
         },
         &mut repaint,
@@ -4319,12 +4610,20 @@ fn trigger_finish(
     }
     if state.standalone {
         state.overlay = OverlayModal::Message {
-            title: names::WIZARD.into(),
-            body: format!(
-                "Standalone preview: would schedule restore to {} ({}). No system changes were made.",
-                m.when_ui(),
-                m.description
-            ),
+            title: i18n::tr(names::WIZARD).into(),
+            body: if i18n::current_locale() == "en" {
+                format!(
+                    "Standalone preview: would schedule restore to {} ({}). No system changes were made.",
+                    m.when_ui(),
+                    m.description
+                )
+            } else {
+                format!(
+                    "{}: {} ({desc_tr})",
+                    i18n::tr("Restore"),
+                    m.when_ui()
+                )
+            },
             detail: None,
             icon: RestoreIcon::OkCircle,
             is_error: false,
@@ -4334,8 +4633,9 @@ fn trigger_finish(
     let pid = m.id.clone();
     state.spawn_worker(WorkerOp::Restore(m), move |tx| {
         let c = RestoreClient::connect(None)?;
-        c.restore(
+        c.restore_when(
             &pid,
+            instant,
             Some(move |ph: &str, pc: f64, tx_s: &str| {
                 let _ = tx.send(WorkerEvent::Progress {
                     phase: ph.into(),
@@ -4379,8 +4679,8 @@ fn trigger_create(state: &mut AppState) {
         let detail = format!("{}, {}", pt.description, pt.when_ui());
         state.points.insert(0, pt);
         state.overlay = OverlayModal::Message {
-            title: "System Protection".into(),
-            body: "The restore point was created successfully.".into(),
+            title: i18n::tr("System Protection").into(),
+            body: i18n::tr("The restore point was created successfully.").into(),
             detail: Some(detail),
             icon: RestoreIcon::OkCircle,
             is_error: false,
@@ -4391,8 +4691,8 @@ fn trigger_create(state: &mut AppState) {
     let tok = names::new_token();
     state.creating_token = Some(tok.clone());
     state.overlay = OverlayModal::Progress {
-        title: "System Protection".into(),
-        words: "Creating a restore point...".into(),
+        title: i18n::tr("System Protection").into(),
+        words: i18n::tr("Creating a restore point...").into(),
         note: String::new(),
         percent: None,
         token: Some(tok.clone()),
@@ -4469,12 +4769,17 @@ fn trigger_delete(
         .filter(|p| ids.contains(&p.id) && p.pinned)
         .count();
     let mut red_lines = vec![
-        "Deleted restore points cannot be brought back. You will not be able to undo system changes made before the newest point you keep.".to_string(),
+        i18n::tr("Deleted restore points cannot be brought back. You will not be able to undo system changes made before the newest point you keep.").to_string(),
     ];
+    let en_loc = i18n::current_locale() == "en";
     if pinned_cnt > 0 {
-        red_lines.push(format!(
-            "{pinned_cnt} of them are pinned (kept on purpose)."
-        ));
+        if en_loc {
+            red_lines.push(format!(
+                "{pinned_cnt} of them are pinned (kept on purpose)."
+            ));
+        } else {
+            red_lines.push(format!("{}: {pinned_cnt}", i18n::tr("Pinned")));
+        }
     }
     if state
         .pending
@@ -4482,12 +4787,14 @@ fn trigger_delete(
         .and_then(|p| p.get("id").and_then(Value::as_str))
         .is_some_and(|pid| ids.iter().any(|x| x == pid))
     {
-        red_lines.push("The restore scheduled for the next start is cancelled with it.".into());
+        red_lines.push(i18n::tr("The restore scheduled for the next start is cancelled with it.").into());
     }
     let heading = if everything {
-        "Delete all restore points on the system disk?".into()
-    } else {
+        i18n::tr("Delete all restore points on the system disk?").into()
+    } else if en_loc {
         format!("Delete {} restore point(s)?", ids.len())
+    } else {
+        format!("{} ({})?", i18n::tr("Delete"), ids.len())
     };
     let body = red_lines.join("\n\n");
     let mut repaint = || {
@@ -4501,11 +4808,11 @@ fn trigger_delete(
         scale,
         pal.light,
         &ConfirmOpts {
-            title: "System Protection",
+            title: i18n::tr("System Protection"),
             heading: &heading,
             body: &body,
-            confirm_label: "Delete",
-            cancel_label: "Cancel",
+            confirm_label: i18n::tr("Delete"),
+            cancel_label: i18n::tr("Cancel"),
             danger: true,
         },
         &mut repaint,
@@ -4564,10 +4871,18 @@ fn trigger_apply_configure(
     }
     if ch.get("enabled").and_then(Value::as_bool) == Some(true) && state.points.is_empty() {
         let sys_sz = state.disk_total.saturating_sub(state.disk_free);
-        let body = format!(
-            "The first restore point is a full copy of the system files (about {} here); later points only store what changed.",
-            names::fmt_size(Some(sys_sz), "")
-        );
+        let body = if i18n::current_locale() == "en" {
+            format!(
+                "The first restore point is a full copy of the system files (about {} here); later points only store what changed.",
+                names::fmt_size(Some(sys_sz), "")
+            )
+        } else {
+            format!(
+                "{} (~{}).",
+                i18n::tr("the first point is a full copy of the system (everything but personal folders)"),
+                names::fmt_size(Some(sys_sz), "")
+            )
+        };
         let mut repaint = || {
             let _ = surf.present(conn, win, gc, depth);
         };
@@ -4579,11 +4894,11 @@ fn trigger_apply_configure(
             scale,
             pal.light,
             &ConfirmOpts {
-                title: "System Protection",
-                heading: "Turn on system protection?",
+                title: i18n::tr("System Protection"),
+                heading: i18n::tr("Turn on system protection?"),
                 body: &body,
-                confirm_label: "Turn on",
-                cancel_label: "Cancel",
+                confirm_label: i18n::tr("Turn on"),
+                cancel_label: i18n::tr("Cancel"),
                 danger: true,
             },
             &mut repaint,
@@ -4643,8 +4958,8 @@ fn handle_worker_done(
                     );
                     state.reload_data();
                     state.overlay = OverlayModal::Message {
-                        title: "System Protection".into(),
-                        body: "The restore point was created successfully.".into(),
+                        title: i18n::tr("System Protection").into(),
+                        body: i18n::tr("The restore point was created successfully.").into(),
                         detail: Some(format!("{desc}, {when_s}")),
                         icon: RestoreIcon::OkCircle,
                         is_error: false,
@@ -4652,8 +4967,8 @@ fn handle_worker_done(
                 }
                 Err(e) => {
                     state.overlay = OverlayModal::Message {
-                        title: names::WIZARD.into(),
-                        body: e.words(),
+                        title: i18n::tr(names::WIZARD).into(),
+                        body: i18n::tr_dyn(&e.words()).into_owned(),
                         detail: None,
                         icon: RestoreIcon::ErrorCircle,
                         is_error: true,
@@ -4662,11 +4977,19 @@ fn handle_worker_done(
             }
         }
         WorkerOp::Restore(m) => match res {
-            Ok(_) => {
-                let heading = format!(
-                    "The restore to {} runs when the computer starts. Restart now?",
-                    m.when_ui()
-                );
+            Ok(r) => {
+                let done_now = r.get("done").and_then(serde_json::Value::as_bool) == Some(true);
+                let loc = i18n::current_locale();
+                let heading = if strings::has_own_words(loc) {
+                    let template = if done_now {
+                        "The system was restored to {when}. Restart now to start it?"
+                    } else {
+                        "The restore to {when} runs when the computer starts. Restart now?"
+                    };
+                    strings::fill(loc, template, &m.when_ui(), "")
+                } else {
+                    format!("{} ({})?", i18n::tr("Restart now"), m.when_ui())
+                };
                 let mut repaint = || {
                     let _ = surf.present(conn, win, gc, depth);
                 };
@@ -4678,11 +5001,11 @@ fn handle_worker_done(
                     scale,
                     pal.light,
                     &ConfirmOpts {
-                        title: names::WIZARD,
+                        title: i18n::tr(names::WIZARD),
                         heading: &heading,
-                        body: "Save your files and close your programs first.",
-                        confirm_label: "Restart now",
-                        cancel_label: "Restart later",
+                        body: i18n::tr("Save your files and close your programs first."),
+                        confirm_label: i18n::tr("Restart now"),
+                        cancel_label: i18n::tr("Restart later"),
                         danger: true,
                     },
                     &mut repaint,
@@ -4695,8 +5018,8 @@ fn handle_worker_done(
                 } else {
                     state.reload_data();
                     state.overlay = OverlayModal::Message {
-                        title: names::WIZARD.into(),
-                        body: "The restore runs at the next start of the computer. To cancel it, open System Restore again.".into(),
+                        title: i18n::tr(names::WIZARD).into(),
+                        body: i18n::tr("The restore runs at the next start of the computer. To cancel it, open System Restore again.").into(),
                         detail: None,
                         icon: RestoreIcon::History,
                         is_error: false,
@@ -4705,8 +5028,8 @@ fn handle_worker_done(
             }
             Err(e) => {
                 state.overlay = OverlayModal::Message {
-                    title: names::WIZARD.into(),
-                    body: e.words(),
+                    title: i18n::tr(names::WIZARD).into(),
+                    body: i18n::tr_dyn(&e.words()).into_owned(),
                     detail: None,
                     icon: RestoreIcon::ErrorCircle,
                     is_error: true,
@@ -4720,8 +5043,8 @@ fn handle_worker_done(
             }
             Err(e) => {
                 state.overlay = OverlayModal::Message {
-                    title: names::WIZARD.into(),
-                    body: e.words(),
+                    title: i18n::tr(names::WIZARD).into(),
+                    body: i18n::tr_dyn(&e.words()).into_owned(),
                     detail: None,
                     icon: RestoreIcon::ErrorCircle,
                     is_error: true,
@@ -4746,8 +5069,8 @@ fn handle_worker_done(
             }
             Err(e) => {
                 state.overlay = OverlayModal::Message {
-                    title: names::WIZARD.into(),
-                    body: e.words(),
+                    title: i18n::tr(names::WIZARD).into(),
+                    body: i18n::tr_dyn(&e.words()).into_owned(),
                     detail: None,
                     icon: RestoreIcon::ErrorCircle,
                     is_error: true,
@@ -4758,8 +5081,8 @@ fn handle_worker_done(
             Ok(_) => state.reload_data(),
             Err(e) => {
                 state.overlay = OverlayModal::Message {
-                    title: names::WIZARD.into(),
-                    body: e.words(),
+                    title: i18n::tr(names::WIZARD).into(),
+                    body: i18n::tr_dyn(&e.words()).into_owned(),
                     detail: None,
                     icon: RestoreIcon::ErrorCircle,
                     is_error: true,
@@ -4779,7 +5102,7 @@ fn handle_right_click(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     icons: &mut IconLoader,
-    mut clipboard: Option<&mut ClipboardManager>,
+    clipboard: Option<&mut ClipboardManager>,
     state: &mut AppState,
     pal: &Palette,
     scale: f32,
@@ -4805,27 +5128,32 @@ fn handle_right_click(
 
     let mut items = Vec::new();
     if let Some(ref pt) = point_for_menu {
-        items.push(MenuItem::action("scan", "Scan for affected programs"));
+        items.push(MenuItem::action("scan", i18n::tr("Scan for affected programs")));
         items.push(MenuItem::Separator);
         if state.view == ActiveView::Configure {
             let can_mut = state.mutation_refusal().is_none() && !state.worker_busy;
             items.push(
-                MenuItem::action("pin", if pt.pinned { "Unpin" } else { "Pin" })
+                MenuItem::action("pin", if pt.pinned { i18n::tr("Unpin") } else { i18n::tr("Pin") })
                     .with_enabled(can_mut),
             );
             items.push(
-                MenuItem::action("delete", "Delete")
+                MenuItem::action("delete", i18n::tr("Delete"))
                     .with_danger()
                     .with_enabled(can_mut),
             );
             items.push(MenuItem::Separator);
         }
-        items.push(MenuItem::action("copy_desc", "Copy description"));
-        items.push(MenuItem::action("copy_id", "Copy point ID"));
+        let copy_desc_lbl = if i18n::current_locale() == "en" {
+            "Copy description".into()
+        } else {
+            format!("{}: {}", i18n::tr("Copy"), i18n::tr("Description"))
+        };
+        items.push(MenuItem::action("copy_desc", copy_desc_lbl));
+        items.push(MenuItem::action("copy_id", i18n::tr("Copy point ID")));
         items.push(MenuItem::Separator);
     }
-    items.push(MenuItem::action("shortcuts", "Keyboard Shortcuts").with_shortcut("F1"));
-    items.push(MenuItem::action("about", "About System Restore"));
+    items.push(MenuItem::action("shortcuts", i18n::tr("Keyboard Shortcuts")).with_shortcut("F1"));
+    items.push(MenuItem::action("about", i18n::tr("About System Restore")));
 
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
@@ -4860,12 +5188,12 @@ fn handle_right_click(
             );
         }
         "copy_desc" => {
-            if let (Some(pt), Some(clip)) = (point_for_menu, clipboard.as_deref_mut()) {
+            if let (Some(pt), Some(clip)) = (point_for_menu, clipboard) {
                 clip.set_text(conn, win, pt.description);
             }
         }
         "copy_id" => {
-            if let (Some(pt), Some(clip)) = (point_for_menu, clipboard.as_deref_mut()) {
+            if let (Some(pt), Some(clip)) = (point_for_menu, clipboard) {
                 clip.set_text(conn, win, pt.id);
             }
         }
@@ -4894,6 +5222,11 @@ fn show_restore_about(
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
     };
+    let cancel_close = if i18n::current_locale() == "en" {
+        Cow::Borrowed("Cancel / Close")
+    } else {
+        Cow::Owned(format!("{} / {}", i18n::tr("Cancel"), i18n::tr("Close")))
+    };
     dialogs::show_about_dialog(
         conn,
         screen_num,
@@ -4902,19 +5235,19 @@ fn show_restore_about(
         scale,
         light,
         &AboutInfo {
-            app_name: "NFUA System Restore",
+            app_name: i18n::tr("NFUA System Restore"),
             version: names::VERSION,
-            summary: "Restore system files and settings to an earlier point without changing personal files.",
+            summary: i18n::tr("Restore system files and settings to an earlier point without changing personal files."),
             bullets: &[
-                "Supports ext4 hard-link snapshots and btrfs @ subvolumes",
-                "Boot-time restore with automatic Undo point creation",
-                "Scan for affected programs and drivers before restoring",
+                i18n::tr("Supports ext4 hard-link snapshots and btrfs @ subvolumes"),
+                i18n::tr("Boot-time restore with automatic Undo point creation"),
+                i18n::tr("Scan for affected programs and drivers before restoring"),
             ],
             shortcuts: &[
-                ("Enter", "Next / Finish / OK"),
-                ("Esc", "Cancel / Close"),
-                ("Alt+S", "Scan for affected programs"),
-                ("F1", "Keyboard Shortcuts"),
+                ("Enter", i18n::tr("Next / Finish / OK")),
+                ("Esc", &cancel_close),
+                ("Alt+S", i18n::tr("Scan for affected programs")),
+                ("F1", i18n::tr("Keyboard Shortcuts")),
             ],
             footer: "NFUA OS",
         },
@@ -4937,6 +5270,11 @@ fn show_restore_shortcuts(
     let mut repaint = || {
         let _ = surf.present(conn, win, gc, depth);
     };
+    let close_cancel = if i18n::current_locale() == "en" {
+        Cow::Borrowed("Close dialog / cancel")
+    } else {
+        Cow::Owned(format!("{} / {}", i18n::tr("Close"), i18n::tr("Cancel")))
+    };
     dialogs::show_shortcuts_dialog(
         conn,
         screen_num,
@@ -4944,26 +5282,26 @@ fn show_restore_shortcuts(
         text,
         scale,
         light,
-        "System Restore Shortcuts",
+        i18n::tr("System Restore Shortcuts"),
         &[
             (
-                "Navigation",
+                i18n::tr("Navigation"),
                 &[
-                    ("Enter / Alt+N", "Next step or confirm"),
-                    ("Alt+B", "Previous step"),
-                    ("Up / Down", "Select restore point"),
-                    ("Home / End", "Jump to first / last point"),
-                    ("Esc", "Close dialog / cancel"),
+                    ("Enter / Alt+N", i18n::tr("Next step or confirm")),
+                    ("Alt+B", i18n::tr("Previous step")),
+                    (i18n::tr("Up / Down"), i18n::tr("Select restore point")),
+                    ("Home / End", i18n::tr("Jump to first / last point")),
+                    ("Esc", &close_cancel),
                 ],
             ),
             (
-                "Actions",
+                i18n::tr("Actions"),
                 &[
-                    ("Alt+S", "Scan for affected programs"),
-                    ("Alt+M", "Toggle Show more restore points"),
-                    ("Alt+F", "Finish and schedule restore"),
-                    ("Right-click", "Row context menu"),
-                    ("F1", "Keyboard shortcuts"),
+                    ("Alt+S", i18n::tr("Scan for affected programs")),
+                    ("Alt+M", i18n::tr("Toggle Show more restore points")),
+                    ("Alt+F", i18n::tr("Finish and schedule restore")),
+                    (i18n::tr("Right-click"), i18n::tr("Row context menu")),
+                    ("F1", i18n::tr("Keyboard shortcuts")),
                 ],
             ),
         ],
@@ -4981,7 +5319,7 @@ fn handle_key(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     _icons: &mut IconLoader,
-    mut clipboard: Option<&mut ClipboardManager>,
+    clipboard: Option<&mut ClipboardManager>,
     phys_keys: &PhysicalKeys,
     state: &mut AppState,
     pal: &Palette,
@@ -5023,7 +5361,7 @@ fn handle_key(
             return;
         }
         if ctrl && (base_sym == b'v' as u32 || base_sym == b'V' as u32) {
-            if let Some(clip) = clipboard.as_deref_mut() {
+            if let Some(clip) = clipboard {
                 if let Some(pasted) = clip.read_text(conn, win, false, Duration::from_millis(200)) {
                     let clean: String = pasted
                         .chars()
@@ -5251,9 +5589,45 @@ fn insert_into_create(state: &mut AppState, s: &str) {
     state.create_desc = chars.into_iter().collect();
 }
 
+fn file_sig(p: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(p).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    struct TestLocaleGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_code: String,
+        prev_env: Option<OsString>,
+    }
+
+    impl Drop for TestLocaleGuard {
+        fn drop(&mut self) {
+            match &self.prev_env {
+                Some(v) => env::set_var("NFUA_LOCALE_FILE", v),
+                None => env::remove_var("NFUA_LOCALE_FILE"),
+            }
+            let _ = i18n::set_active_locale(&self.prev_code);
+        }
+    }
+
+    fn test_locale_guard(code: &str) -> TestLocaleGuard {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_code = i18n::active_locale();
+        let prev_env = env::var_os("NFUA_LOCALE_FILE");
+        let _ = i18n::set_active_locale(code);
+        TestLocaleGuard {
+            _lock: lock,
+            prev_code,
+            prev_env,
+        }
+    }
 
     fn demo_state(view: ActiveView) -> AppState {
         let root = env::temp_dir().join(format!("nfua-restore-ui-test-{}", std::process::id()));
@@ -5314,6 +5688,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_all_views() {
+        let _g = test_locale_guard("uk");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        assert_eq!(ActiveView::WizardWelcome.window_title(), "Відновлення системи");
+        assert_eq!(ActiveView::Create.window_title(), "Захист системи");
+        let mut icons = IconLoader::new();
+        let cache = ThemeCache::new();
+        let pal = Palette::from_snapshot(cache.snapshot(), Some(false));
+        for view in [
+            ActiveView::WizardWelcome,
+            ActiveView::WizardList,
+            ActiveView::WizardConfirm,
+            ActiveView::Create,
+            ActiveView::Configure,
+            ActiveView::Scan,
+            ActiveView::Result,
+        ] {
+            let mut st = demo_state(view);
+            if view == ActiveView::WizardConfirm {
+                if let Some(p) = st.points.first().cloned() {
+                    st.prepare_confirm(p);
+                }
+            } else if view == ActiveView::Scan {
+                if let Some(p) = st.points.first().cloned() {
+                    st.scan_report = Some(data::standalone_demo_scan(&p));
+                }
+            }
+            let (lw, lh) = view.default_logical_size();
+            let mut surf = ShmSurface::new_offscreen(lw * 2, lh * 2);
+            render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0, true);
+            assert!(!st.hits.is_empty());
         }
     }
 

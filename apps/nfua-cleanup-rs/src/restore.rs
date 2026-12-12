@@ -66,8 +66,7 @@ fn why_from_stderr(stderr: &str) -> String {
     let last = stderr
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .unwrap_or("");
     let prefix = format!("{COMMAND}: ");
     last.strip_prefix(&prefix).unwrap_or(last).to_string()

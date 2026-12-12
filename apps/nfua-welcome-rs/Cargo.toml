@@ -7,8 +7,8 @@ authors.workspace = true
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+image.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 x11rb = { workspace = true, features = ["xkb"] }
-zbus.workspace = true

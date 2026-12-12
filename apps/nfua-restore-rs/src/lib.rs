@@ -6,6 +6,7 @@ mod data;
 mod dbus_client;
 mod icons;
 mod names;
+mod strings;
 mod typing;
 mod ui;
 mod widgets;
@@ -13,11 +14,15 @@ mod widgets;
 use std::env;
 use std::process;
 
+use nfua_common_rs::i18n;
+
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let argv: Vec<String> = env::args().skip(1).collect();
     let parsed = match cli::parse(&argv) {
         Ok(p) => p,

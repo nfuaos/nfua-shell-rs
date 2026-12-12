@@ -143,18 +143,20 @@ impl LruCache {
     }
 }
 
+pub type CurrentDecodeResult = Result<(DecodedImage, CameraInfo, f64), String>;
+
 pub enum LoaderEvent {
-    CurrentReady {
+    Current {
         gen: u64,
         path: PathBuf,
-        result: Result<(DecodedImage, CameraInfo, f64), String>,
+        result: Box<CurrentDecodeResult>,
     },
-    VideoInfoReady {
+    VideoInfo {
         gen: u64,
         path: PathBuf,
         info: Option<VideoInfo>,
     },
-    ThumbReady {
+    Thumb {
         path: PathBuf,
         thumb: Option<ThumbPixmap>,
     },
@@ -408,10 +410,10 @@ fn primary_worker_loop(shared: Arc<SharedState>) {
         // Check LRU cache first (prefetch worker may have just finished it!)
         if let Ok(mut c) = shared.cache.lock() {
             if let Some((img, cam)) = c.get(&path) {
-                shared.push_event(LoaderEvent::CurrentReady {
+                shared.push_event(LoaderEvent::Current {
                     gen,
                     path,
-                    result: Ok((img, cam, 0.0)),
+                    result: Box::new(Ok((img, cam, 0.0))),
                 });
                 continue;
             }
@@ -429,10 +431,10 @@ fn primary_worker_loop(shared: Arc<SharedState>) {
         }
         // Only deliver to UI if still the latest generation (stale decodes stay cached in LRU!)
         if gen == shared.latest_gen.load(Ordering::SeqCst) {
-            shared.push_event(LoaderEvent::CurrentReady {
+            shared.push_event(LoaderEvent::Current {
                 gen,
                 path,
-                result: res,
+                result: Box::new(res),
             });
         }
     }
@@ -484,7 +486,7 @@ fn bg_worker_loop(shared: Arc<SharedState>) {
                 }
                 let info = probe_video_info(&path);
                 if gen == shared.latest_gen.load(Ordering::SeqCst) {
-                    shared.push_event(LoaderEvent::VideoInfoReady { gen, path, info });
+                    shared.push_event(LoaderEvent::VideoInfo { gen, path, info });
                 }
             }
             BgJob::Thumb { path, box_w, box_h } => {
@@ -492,7 +494,7 @@ fn bg_worker_loop(shared: Arc<SharedState>) {
                 if let Ok(mut inf) = shared.inflight_thumbs.lock() {
                     inf.remove(&path);
                 }
-                shared.push_event(LoaderEvent::ThumbReady { path, thumb });
+                shared.push_event(LoaderEvent::Thumb { path, thumb });
             }
         }
     }

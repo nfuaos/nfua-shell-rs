@@ -11,6 +11,11 @@ pub const BRIDGE_RULE: &str = "/etc/udev/rules.d/80-nfua-hybrid-gpu-bridge-pm.ru
 pub const DGPU_PM_RULE: &str = "/etc/udev/rules.d/80-nfua-hybrid-dgpu-pm.rules";
 pub const NVIDIA_SLEEP_MODPROBE: &str = "/etc/modprobe.d/60-nfua-nvidia-sleep.conf";
 pub const NVIDIA_SLEEP_MARK: &str = "# nfua-hwsetup, NVIDIA sleep memory preservation";
+pub const NVIDIA_SUSPEND_UNITS: &[&str] = &[
+    "nvidia-suspend.service",
+    "nvidia-hibernate.service",
+    "nvidia-resume.service",
+];
 pub const NVIDIA_SLEEP_DIRS: &[&str] = &[
     "/etc/modprobe.d",
     "/usr/lib/modprobe.d",
@@ -120,8 +125,11 @@ pub const POLKIT_POLICY_BYTES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?
 "#;
 
 pub const PRIME_RUN_BYTES: &[u8] = br#"#!/bin/sh
-# NFUA OS: run a program on the discrete NVIDIA GPU via PRIME render offload.
-exec env __NV_PRIME_RENDER_OFFLOAD=1 __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only -- "$@"
+# NFUA OS: run a program on the discrete GPU via PRIME render offload (NVIDIA or Mesa).
+if [ -e /proc/driver/nvidia/version ] || [ -d /sys/module/nvidia ] || [ -d /sys/module/nvidia_drm ]; then
+    exec env __NV_PRIME_RENDER_OFFLOAD=1 __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only -- "$@"
+fi
+exec env DRI_PRIME=1 -- "$@"
 "#;
 
 pub const DISPATCHER_WRAPPER_BYTES: &[u8] = br#"#!/bin/sh
@@ -443,6 +451,23 @@ pub fn xconf_plan(h: &HybridReport) -> PartPlan {
     p
 }
 
+/// Unattended `--boot` plan for X11 `AutoAddGPU off`: never written automatically on Mesa hybrid
+/// laptops, because external monitors wired to the discrete GPU would stay dark until reboot.
+/// Users can still opt in explicitly with `nfua-hwsetup --system`.
+pub fn boot_xconf_plan(h: &HybridReport) -> PartPlan {
+    let mut p = xconf_plan(h);
+    if p.install {
+        p.install = false;
+        p.files.clear();
+        p.warnings.clear();
+        p.why = "unattended --boot does not write AutoAddGPU off on Mesa hybrid laptops \
+                 (external monitors wired to the discrete GPU would stay dark until reboot); \
+                 use nfua-hwsetup --system to opt in explicitly"
+            .to_string();
+    }
+    p
+}
+
 pub fn bridge_plan(h: &HybridReport, rule_now: Option<&str>) -> PartPlan {
     let mut p = PartPlan::empty(
         "bridge",
@@ -669,6 +694,7 @@ pub fn nvidia_sleep_text(undo: &str) -> Vec<u8> {
 pub fn nvidia_sleep_plan(
     h: &HybridReport,
     own: Option<(&str, &str)>,
+    missing_units: &[String],
     undo: &str,
 ) -> PartPlan {
     let mut p = PartPlan::empty(
@@ -691,9 +717,18 @@ pub fn nvidia_sleep_plan(
         );
         return p;
     }
+    if !missing_units.is_empty() {
+        p.why = format!(
+            "NVIDIA suspend unit(s) missing or not enabled ({}): skipping \
+             NVreg_PreserveVideoMemoryAllocations so suspend/resume cannot hang",
+            missing_units.join(", ")
+        );
+        return p;
+    }
     p.install = true;
     p.why = format!(
-        "GPU on the nvidia driver ({}) without NVreg_PreserveVideoMemoryAllocations",
+        "GPU on the nvidia driver ({}) with NVIDIA suspend units enabled and no \
+         NVreg_PreserveVideoMemoryAllocations configured",
         nv.join(", ")
     );
     p.files.push(PlannedFile {

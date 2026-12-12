@@ -119,6 +119,42 @@ fn own_nvreg_sleep(root: &str) -> Option<(String, String)> {
     None
 }
 
+fn unit_exists_and_enabled(root: &str, unit: &str) -> bool {
+    let has_unit = distro_mode::UNIT_DIRS
+        .iter()
+        .any(|d| fs::symlink_metadata(distro_mode::at(root, &format!("/{d}/{unit}"))).is_ok());
+    if !has_unit {
+        return false;
+    }
+    if let Ok(target) = fs::read_link(distro_mode::at(root, &format!("/etc/systemd/system/{unit}")))
+    {
+        if target == Path::new("/dev/null") {
+            return false;
+        }
+    }
+    for base in distro_mode::UNIT_DIRS {
+        if let Ok(rd) = fs::read_dir(distro_mode::at(root, base)) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (name.ends_with(".wants") || name.ends_with(".requires"))
+                    && fs::symlink_metadata(entry.path().join(unit)).is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn missing_nvidia_suspend_units(root: &str) -> Vec<String> {
+    plan::NVIDIA_SUSPEND_UNITS
+        .iter()
+        .filter(|u| !unit_exists_and_enabled(root, u))
+        .map(|u| (*u).to_string())
+        .collect()
+}
+
 fn dgpu_controls(root: &str, h: &HybridReport) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if h.verdict != "hybrid" {
@@ -255,13 +291,14 @@ pub fn plan_boot(root: &str, env: &EnvMap) -> (HybridReport, NicReport, Vec<Part
     let dgpu_now = distro_mode::read_text(&distro_mode::at(root, plan::DGPU_PM_RULE));
     let own_nv = own_nvreg_sleep(root);
     let own_nv_ref = own_nv.as_ref().map(|(f, l)| (f.as_str(), l.as_str()));
+    let missing_nv_units = missing_nvidia_suspend_units(root);
     let ctrls = dgpu_controls(root, &h);
 
     let parts = vec![
-        plan::xconf_plan(&h),
+        plan::boot_xconf_plan(&h),
         plan::bridge_plan(&h, bridge_now.as_deref()),
         plan::dgpu_pm_plan(&h, &ctrls, dgpu_now.as_deref(), UNDO),
-        plan::nvidia_sleep_plan(&h, own_nv_ref, UNDO),
+        plan::nvidia_sleep_plan(&h, own_nv_ref, &missing_nv_units, UNDO),
         boot_route_plan(root, &n),
         skel_vaapi_plan(root, &h),
     ];

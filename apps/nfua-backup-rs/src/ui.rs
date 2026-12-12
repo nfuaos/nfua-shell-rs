@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -13,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::fmt_util::{
     fmt_date, fmt_datetime, fmt_int, fmt_num_dec, fmt_size, fmt_time, fmt_vtime, fmt_when_text,
 };
+use crate::profile_sync::ProfileSummary;
 use crate::repo::{ChildEntry, VersionRow};
 use crate::schedule;
 use crate::settings::{BackupSettings, DAYS, DAY_NAMES, MY_FILES, SETTINGS_EXTRA};
@@ -97,6 +99,8 @@ pub enum UiHit {
     MenuBar(usize), // 0=File, 1=View, 2=Help
     NavItem(usize),
     // Page: Home
+    BtnExportProfile,
+    BtnImportProfile,
     LinkLocation,
     LinkType,
     LinkContents,
@@ -149,6 +153,7 @@ pub enum UiHit {
     BtnRestoreOriginal,
     BtnRestoreToFolder,
     BtnRestoreSettingsDate,
+    BtnCancelRestore,
     // Page: Versions
     VersionsSearchInput,
     VersionsSearchClear,
@@ -256,11 +261,16 @@ pub struct AppState {
     pub running_pid: Option<u32>,
     pub child_running: bool,
     pub busy_restore: bool,
+    /// A restore (unpack, plan or copy) runs on a worker and can be cancelled.
+    pub restore_job: bool,
     pub last_message: String,
 
     // Home page
     pub home_scroll: i32,
     pub home_max_scroll: i32,
+    pub profile_summary: Option<ProfileSummary>,
+    pub profile_status: String,
+    pub profile_status_is_error: bool,
 
     // What page
     pub what_scroll: i32,
@@ -345,9 +355,13 @@ impl AppState {
             running_pid: None,
             child_running: false,
             busy_restore: false,
+            restore_job: false,
             last_message: String::new(),
             home_scroll: 0,
             home_max_scroll: 0,
+            profile_summary: None,
+            profile_status: String::new(),
+            profile_status_is_error: false,
             what_scroll: 0,
             what_max_scroll: 0,
             custom_selected: None,
@@ -514,9 +528,15 @@ impl AppState {
                     "warnings" => "missing warnings",
                     _ => "",
                 };
+                let st_tr = match sn.status.as_str() {
+                    "ok" => i18n::tr("Complete").to_lowercase(),
+                    "warnings" => i18n::tr("Missing").to_lowercase(),
+                    _ => String::new(),
+                };
                 vtime.contains(&needle)
                     || sn.name.to_ascii_lowercase().contains(&needle)
                     || status_label.contains(&needle)
+                    || (!st_tr.is_empty() && st_tr.contains(&needle))
             })
             .map(|(i, _)| i)
             .collect()
@@ -671,6 +691,32 @@ pub fn wrap_lines_with(s: &str, max_w: i32, measure: &mut dyn FnMut(&str) -> i32
 }
 
 /// Render the entire window frame into `surf` and return hit-test layout.
+fn display_my_file_name(folder: &str) -> &str {
+    match folder {
+        "Documents" => i18n::t(MsgKey::Documents),
+        "Pictures" => i18n::t(MsgKey::Pictures),
+        "Music" => i18n::t(MsgKey::Music),
+        "Videos" => i18n::t(MsgKey::Videos),
+        "Desktop" => i18n::t(MsgKey::Desktop),
+        "Downloads" => i18n::t(MsgKey::Downloads),
+        _ => folder,
+    }
+}
+
+fn localized_count_items(count: usize) -> String {
+    if i18n::current_locale() == "en" {
+        if count == 1 {
+            "1 item selected".to_string()
+        } else {
+            format!("{count} items selected")
+        }
+    } else if count == 1 {
+        i18n::tr("1 item selected").to_string()
+    } else {
+        i18n::format_items_count(i18n::current_locale(), count)
+    }
+}
+
 pub fn render(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -684,7 +730,14 @@ pub fn render(
     let b1 = px1(scale);
 
     let mb_h = px(24.0, scale);
-    let nav_w = px(196.0, scale);
+    let max_nav_txt_w = PAGES
+        .iter()
+        .map(|&(_, title)| text.measure_width(i18n::tr(title), 12.0, scale, FontRole::UiBold))
+        .max()
+        .unwrap_or(0);
+    let nav_w = (max_nav_txt_w + px(54.0, scale))
+        .max(px(196.0, scale))
+        .min(px(270.0, scale));
 
     // 1. Canvas background
     surf.clear(pal.window);
@@ -745,7 +798,7 @@ pub fn render(
     let item_stride = px(30.0, scale);
     let pill_inset_x = px(8.0, scale);
     let pill_inset_y = px(1.0, scale);
-    let pill_rx = px(6.0, scale);
+    let pill_rx = pal.radius(6.0, scale);
     let mut ny = nav_y + px(10.0, scale);
 
     for (idx, &(_, title)) in PAGES.iter().enumerate() {
@@ -777,7 +830,7 @@ pub fn render(
                 ind_w,
                 ind_h,
             );
-            fill_rounded_rect(surf, ind_r, ind_w / 2, pal.accent);
+            fill_rounded_rect(surf, ind_r, pal.radius(999.0, scale), pal.accent);
         } else if is_hov {
             fill_rounded_rect(surf, pill_rect, pill_rx, pal.nav_hover);
         }
@@ -830,7 +883,8 @@ pub fn render(
             FontRole::UiRegular
         };
         let avail_w = (pill_rect.x + pill_rect.w - txt_x - px(6.0, scale)).max(20);
-        let shown = text.elide_right(title, avail_w, 12.0, scale, role);
+        let disp_title = i18n::tr(title);
+        let shown = text.elide_right(disp_title, avail_w, 12.0, scale, role);
         draw_text_vcenter(surf, text, &shown, txt_x, pill_rect.y, pill_rect.h, 12.0, scale, role, txt_col);
 
         layout.hits.push(HitTarget {
@@ -847,13 +901,13 @@ pub fn render(
     let footer_y = h - footer_h - px(12.0, scale);
     if footer_y > ny + px(16.0, scale) {
         let foot_r = Rect::new(pill_inset_x, footer_y, nav_w - pill_inset_x * 2, footer_h);
-        fill_rounded_rect_bordered(surf, foot_r, px(7.0, scale), pal.box_bg, pal.box_line, b1);
+        fill_rounded_rect_bordered(surf, foot_r, pal.radius(7.0, scale), pal.box_bg, pal.box_line, b1);
         let (dot_col, st_title, st_sub) = if state.is_busy_backup() {
-            (pal.accent, "Backing up", "In progress")
+            (pal.accent, i18n::tr("Backing up"), i18n::tr("In progress"))
         } else if state.settings.target.is_empty() {
-            (pal.amber, "Setup needed", "No drive chosen")
+            (pal.amber, i18n::tr("Setup needed"), i18n::tr("No drive chosen"))
         } else if state.target_resolved.is_err() {
-            (pal.amber, "Drive offline", "Reconnect drive")
+            (pal.amber, i18n::tr("Drive offline"), i18n::tr("Reconnect drive"))
         } else if state
             .run_state
             .get("last")
@@ -864,15 +918,15 @@ pub fn render(
         {
             (
                 pal.good,
-                "Protected",
+                i18n::tr("Protected"),
                 if state.settings.schedule != "off" {
-                    "Auto schedule on"
+                    i18n::tr("Auto schedule on")
                 } else {
-                    "Manual backups"
+                    i18n::tr("Manual backups")
                 },
             )
         } else {
-            (pal.accent, "Ready", "Destination set")
+            (pal.accent, i18n::tr("Ready"), i18n::tr("Destination set"))
         };
         let dot_r = px(4.0, scale).max(3);
         let dot_cx = foot_r.x + px(12.0, scale) + dot_r;
@@ -889,7 +943,11 @@ pub fn render(
     // 4. Top Menubar (painted last so scrolled content is cleanly masked)
     surf.fill_rect(0, 0, w, mb_h, pal.menubar);
     surf.fill_rect(0, mb_h - b1, w, b1, pal.line);
-    let menu_labels = ["File", "View", "Help"];
+    let menu_labels = [
+        i18n::tr("File"),
+        i18n::t(MsgKey::View),
+        i18n::t(MsgKey::Help),
+    ];
     let mut mx = px(6.0, scale);
     for (idx, lbl) in menu_labels.iter().enumerate() {
         let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular);
@@ -900,7 +958,7 @@ pub fn render(
             || matches!(state.hover_hit, Some(UiHit::MenuBar(i)) if i == idx);
         if active {
             let pill = Rect::new(rect.x, px(2.0, scale), rect.w, (rect.h - px(4.0, scale)).max(4));
-            fill_rounded_rect(surf, pill, px(4.0, scale), pal.hover);
+            fill_rounded_rect(surf, pill, pal.radius(4.0, scale), pal.hover);
         }
         draw_text_vcenter(
             surf,
@@ -964,14 +1022,15 @@ fn draw_page_header(
     y += px(8.0, scale);
 
     if let Some(ref gate) = state.gate_text {
+        let gate_disp = i18n::tr_dyn(gate);
         let (_, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
         let pad_x = px(12.0, scale);
         let pad_y = px(8.0, scale);
-        let lines = wrap_lines(text, gate, 11.5, scale, FontRole::UiRegular, (max_w - pad_x * 2).max(40));
+        let lines = wrap_lines(text, &gate_disp, 11.5, scale, FontRole::UiRegular, (max_w - pad_x * 2).max(40));
         let bh = lines.len() as i32 * (lh + px(2.0, scale)) + pad_y * 2;
         if in_view(y, bh, area) {
             let br = Rect::new(x, y, max_w, bh);
-            fill_rounded_rect_bordered(surf, br, px(7.0, scale), pal.danger_bg, pal.danger_border, b1);
+            fill_rounded_rect_bordered(surf, br, pal.radius(7.0, scale), pal.danger_bg, pal.danger_border, b1);
             let mut gy = y + pad_y;
             for ln in &lines {
                 draw_text_top(surf, text, ln, x + pad_x, gy, 11.5, scale, FontRole::UiRegular, pal.warn);
@@ -1024,12 +1083,12 @@ fn render_page_home(
         scale,
         b1,
         view,
-        "Back up",
+        i18n::tr("Back up"),
         None,
         area.y - scroll,
     );
 
-    let card_rx = px(8.0, scale);
+    let card_rx = pal.radius(10.0, scale);
     let pad_x = px(16.0, scale);
     let pad_y = px(13.0, scale);
     let card_gap = px(10.0, scale);
@@ -1039,6 +1098,26 @@ fn render_page_home(
     let s = &state.settings;
     let busy = state.is_busy_backup();
     let narrow = max_w < px(520.0, scale);
+
+    // ---------------------------------------------------------------------
+    // Card 0: Portable OS Profile (1-File Home)
+    // ---------------------------------------------------------------------
+    y = render_portable_profile_card(
+        surf,
+        text,
+        state,
+        pal,
+        scale,
+        b1,
+        view,
+        x,
+        y,
+        max_w,
+        pad_x,
+        pad_y,
+        card_rx,
+        layout,
+    ) + card_gap;
 
     // ---------------------------------------------------------------------
     // Card 1: Hero Backup Status Card
@@ -1058,15 +1137,19 @@ fn render_page_home(
             .unwrap_or(0.0)
             .clamp(0.0, 100.0);
         let sub = if phase == "waiting" {
-            run_obj
+            let raw = run_obj
                 .and_then(|r| r.get("why"))
                 .and_then(Value::as_str)
-                .unwrap_or("Waiting for conditions to clear...")
-                .to_string()
+                .unwrap_or("Waiting for conditions to clear...");
+            i18n::tr_dyn(raw).into_owned()
         } else if phase == "starting" || phase == "counting" {
-            "Scanning folders and counting files...".to_string()
+            i18n::tr("Scanning folders and counting files...").to_string()
         } else {
-            let mut t = format!("Backing up: {}%", fmt_num_dec(pct, 0));
+            let mut t = if i18n::current_locale() == "en" {
+                format!("Backing up: {}%", fmt_num_dec(pct, 0))
+            } else {
+                format!("{}: {}%", i18n::tr("Backing up"), fmt_num_dec(pct, 0))
+            };
             if let Some(rate) = run_obj.and_then(|r| r.get("rate")).and_then(Value::as_str) {
                 if !rate.is_empty() {
                     t.push_str(&format!("  ·  {rate}"));
@@ -1074,54 +1157,111 @@ fn render_page_home(
             }
             if let Some(eta) = run_obj.and_then(|r| r.get("eta")).and_then(Value::as_str) {
                 if !eta.is_empty() && eta != "0:00:00" {
-                    t.push_str(&format!("  ·  {eta} remaining"));
+                    if i18n::current_locale() == "en" {
+                        t.push_str(&format!("  ·  {eta} remaining"));
+                    } else {
+                        t.push_str(&format!("  ·  {eta}"));
+                    }
                 }
             }
             t
         };
-        (HeroKind::Running, "Backing up", "Backup in progress".to_string(), sub)
+        (
+            HeroKind::Running,
+            i18n::tr("Backing up"),
+            i18n::tr("Backup in progress").to_string(),
+            sub,
+        )
     } else if s.target.is_empty() {
         (
             HeroKind::SetupNeeded,
-            "Setup needed",
-            "Choose a backup drive to get started".to_string(),
-            "Pick an external drive or folder to keep your files and settings safe.".to_string(),
+            i18n::tr("Setup needed"),
+            i18n::tr("Choose a backup drive to get started").to_string(),
+            i18n::tr("Pick an external drive or folder to keep your files and settings safe.")
+                .to_string(),
         )
     } else if let Err(ref why) = state.target_resolved {
         (
             HeroKind::Offline,
-            "Drive offline",
-            "Backup destination is not connected".to_string(),
-            why.clone(),
+            i18n::tr("Drive offline"),
+            i18n::tr("Backup destination is not connected").to_string(),
+            i18n::tr_dyn(why).into_owned(),
         )
     } else if let Some(l) = last_obj {
         if l.get("done").and_then(Value::as_bool).unwrap_or(false) {
-            let when = fmt_when_text(l.get("finished").and_then(Value::as_f64));
+            let fin = l.get("finished").and_then(Value::as_f64);
+            let when = if fin.is_some_and(|t| t > 0.0) {
+                fmt_when_text(fin)
+            } else {
+                i18n::tr("Never").to_string()
+            };
             let wcnt = l.get("warnings").and_then(Value::as_u64).unwrap_or(0);
-            let mut sub = format!("Last backup: {when}");
+            let mut sub = if i18n::current_locale() == "en" {
+                format!("Last backup: {when}")
+            } else {
+                format!("{}: {when}", i18n::tr("Backup"))
+            };
             if wcnt > 0 {
-                sub.push_str(&format!(" ({wcnt} unreadable)"));
+                if i18n::current_locale() == "en" {
+                    sub.push_str(&format!(" ({wcnt} unreadable)"));
+                } else {
+                    sub.push_str(&format!(" ({wcnt} — {})", i18n::tr("some files could not be read")));
+                }
             }
             if let Some(ref nxt) = next_str {
-                sub.push_str(&format!("  ·  Next: {nxt}"));
+                if i18n::current_locale() == "en" {
+                    sub.push_str(&format!("  ·  Next: {nxt}"));
+                } else {
+                    sub.push_str(&format!("  ·  {}: {nxt}", i18n::t(MsgKey::Next)));
+                }
             }
-            (HeroKind::Protected, "Protected", "Your files are backed up".to_string(), sub)
+            (
+                HeroKind::Protected,
+                i18n::tr("Protected"),
+                i18n::tr("Your files are backed up").to_string(),
+                sub,
+            )
         } else {
-            let when = fmt_when_text(l.get("finished").and_then(Value::as_f64));
-            let why = l.get("why").and_then(Value::as_str).unwrap_or("Unknown error");
+            let fin = l.get("finished").and_then(Value::as_f64);
+            let when = if fin.is_some_and(|t| t > 0.0) {
+                fmt_when_text(fin)
+            } else {
+                i18n::tr("Never").to_string()
+            };
+            let why = i18n::tr_dyn(
+                l.get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Unknown error"),
+            );
             (
                 HeroKind::Failed,
-                "Needs attention",
-                "Last backup did not finish".to_string(),
+                i18n::tr("Needs attention"),
+                i18n::tr("Last backup did not finish").to_string(),
                 format!("{when}: {why}"),
             )
         }
     } else {
         let sub = match next_str {
-            Some(ref nxt) => format!("Destination connected  ·  Next scheduled: {nxt}"),
-            None => "Destination connected. Click Back up now to create your first snapshot.".to_string(),
+            Some(ref nxt) => {
+                if i18n::current_locale() == "en" {
+                    format!("Destination connected  ·  Next scheduled: {nxt}")
+                } else {
+                    format!(
+                        "{}  ·  {}: {nxt}",
+                        i18n::tr("Destination set"),
+                        i18n::t(MsgKey::Next)
+                    )
+                }
+            }
+            None => i18n::tr("Destination connected. Click Back up now to create your first snapshot.")
+                .to_string(),
         };
-        (HeroKind::Ready, "Ready", "Ready for your first backup".to_string(), sub)
+        (
+            HeroKind::Ready,
+            i18n::tr("Ready"),
+            i18n::tr("Ready for your first backup").to_string(),
+            sub,
+        )
     };
 
     let (tone_fg, tone_bg, tone_border) = match hero_kind {
@@ -1134,11 +1274,11 @@ fn render_page_home(
     let icon_box = px(46.0, scale);
     let cta_h = px(32.0, scale);
     let cta_label = if busy {
-        "Stop backup"
+        i18n::tr("Stop backup")
     } else if s.target.is_empty() {
-        "Choose destination..."
+        i18n::tr("Choose destination...")
     } else {
-        "Back up now"
+        i18n::tr("Back up now")
     };
     let cta_w = (text.measure_width(cta_label, 12.0, scale, FontRole::UiBold) + px(28.0, scale))
         .max(px(116.0, scale));
@@ -1191,7 +1331,7 @@ fn render_page_home(
         // Large status icon badge
         let ib_y = hero_r.y + pad_y + (top_row_h - icon_box) / 2;
         let ib_r = Rect::new(hero_r.x + pad_x, ib_y, icon_box, icon_box);
-        fill_rounded_rect_bordered(surf, ib_r, px(10.0, scale), tone_bg, tone_border, b1);
+        fill_rounded_rect_bordered(surf, ib_r, pal.radius(10.0, scale), tone_bg, tone_border, b1);
         let ic_cx = ib_r.x + ib_r.w / 2;
         let ic_cy = ib_r.y + ib_r.h / 2;
         let ic_sz = px(24.0, scale);
@@ -1208,7 +1348,7 @@ fn render_page_home(
 
         // Badge + Headline + Subtitle
         let mut ty = hero_r.y + pad_y + (top_row_h - text_block_h).max(0) / 2;
-        draw_pill_badge(surf, text, scale, b1, text_col_x, ty, badge_h, badge_text, tone_fg, tone_bg, tone_border);
+        draw_pill_badge(surf, text, pal, scale, b1, text_col_x, ty, badge_h, badge_text, tone_fg, tone_bg, tone_border);
         ty += badge_h + px(5.0, scale);
         for ln in &head_lines {
             draw_text_top(surf, text, ln, text_col_x, ty, 15.0, scale, FontRole::UiBold, pal.heading);
@@ -1310,11 +1450,12 @@ fn render_page_home(
                 .clamp(0.0, 100.0);
             let bar_h = px(8.0, scale).max(6);
             let bar_r = Rect::new(hero_r.x + pad_x, extra_y, hero_r.w - pad_x * 2, bar_h);
-            fill_rounded_rect(surf, bar_r, bar_h / 2, pal.bar_bg);
+            let bar_rx = pal.radius(999.0, scale);
+            fill_rounded_rect(surf, bar_r, bar_rx, pal.bar_bg);
             let fill_w = ((bar_r.w as f64) * (pct / 100.0)).round() as i32;
             if fill_w > 0 {
                 let fw = fill_w.max(bar_h).min(bar_r.w);
-                fill_rounded_rect(surf, Rect::new(bar_r.x, bar_r.y, fw, bar_h), bar_h / 2, pal.accent);
+                fill_rounded_rect(surf, Rect::new(bar_r.x, bar_r.y, fw, bar_h), bar_rx, pal.accent);
             }
             extra_y += bar_h;
         }
@@ -1324,7 +1465,7 @@ fn render_page_home(
             extra_y += px(10.0, scale);
             let notice_h = msg_lines.len() as i32 * (body_lh + px(2.0, scale)) + px(12.0, scale);
             let nr = Rect::new(hero_r.x + pad_x, extra_y, hero_r.w - pad_x * 2, notice_h);
-            fill_rounded_rect_bordered(surf, nr, px(6.0, scale), pal.amber_bg, pal.amber_border, b1);
+            fill_rounded_rect_bordered(surf, nr, pal.radius(6.0, scale), pal.amber_bg, pal.amber_border, b1);
             let mut my = nr.y + px(6.0, scale);
             for ln in &msg_lines {
                 draw_text_top(surf, text, ln, nr.x + px(8.0, scale), my, 11.5, scale, FontRole::UiRegular, pal.amber);
@@ -1338,10 +1479,18 @@ fn render_page_home(
     // Card 2: Destination & Storage Card
     // ---------------------------------------------------------------------
     let sm_btn_h = px(26.0, scale);
-    let loc_btn_w = text.measure_width("Change location...", 11.5, scale, FontRole::UiRegular) + px(20.0, scale);
-    let type_btn_w = text.measure_width("Change type...", 11.5, scale, FontRole::UiRegular) + px(20.0, scale);
-    let dest_h = if narrow {
-        px(130.0, scale)
+    let dest_title = i18n::tr("Destination & Storage");
+    let loc_btn_lbl = i18n::tr("Change location...");
+    let type_btn_lbl = i18n::tr("Change type...");
+    let loc_btn_w = text.measure_width(loc_btn_lbl, 11.5, scale, FontRole::UiRegular) + px(20.0, scale);
+    let type_btn_w = text.measure_width(type_btn_lbl, 11.5, scale, FontRole::UiRegular) + px(20.0, scale);
+    let ic_sz_d = px(15.0, scale);
+    let dest_title_w = text.measure_width(dest_title, 13.0, scale, FontRole::UiBold);
+    let narrow_dest = narrow
+        || (pad_x * 2 + ic_sz_d + px(8.0, scale) + dest_title_w + px(12.0, scale) + loc_btn_w + px(8.0, scale) + type_btn_w
+            > max_w);
+    let dest_h = if narrow_dest {
+        px(132.0, scale)
     } else {
         px(102.0, scale)
     };
@@ -1352,29 +1501,28 @@ fn render_page_home(
         let mut dy = dest_r.y + pad_y;
 
         // Title + Type pill badge
-        let ic_sz = px(15.0, scale);
-        draw_icon_drive(surf, dx, dy + (sm_btn_h - ic_sz) / 2, ic_sz, pal.text_dim, (scale * 1.35).max(1.2));
-        let title_x = dx + ic_sz + px(8.0, scale);
-        draw_text_vcenter(surf, text, "Destination & Storage", title_x, dy, sm_btn_h, 13.0, scale, FontRole::UiBold, pal.heading);
-        let title_w = text.measure_width("Destination & Storage", 13.0, scale, FontRole::UiBold);
-        let badge_x = title_x + title_w + px(10.0, scale);
+        draw_icon_drive(surf, dx, dy + (sm_btn_h - ic_sz_d) / 2, ic_sz_d, pal.text_dim, (scale * 1.35).max(1.2));
+        let title_x = dx + ic_sz_d + px(8.0, scale);
+        draw_text_vcenter(surf, text, dest_title, title_x, dy, sm_btn_h, 13.0, scale, FontRole::UiBold, pal.heading);
+        let badge_x = title_x + dest_title_w + px(10.0, scale);
         let (kind_lbl, k_fg, k_bg, k_bd) = if s.kind == "encrypted" {
-            ("Encrypted archive", pal.accent, pal.accent_bg, pal.accent_border)
+            (i18n::tr("Encrypted archive"), pal.accent, pal.accent_bg, pal.accent_border)
         } else {
-            ("Plain folders", pal.text_dim, pal.chip_bg, pal.chip_border)
+            (i18n::tr("Plain folders"), pal.text_dim, pal.chip_bg, pal.chip_border)
         };
         let kb_h = px(20.0, scale);
-        let right_edge_top = if narrow {
+        let kb_w = text.measure_width(kind_lbl, 10.5, scale, FontRole::UiBold) + px(14.0, scale);
+        let right_edge_top = if narrow_dest {
             dest_r.x + dest_r.w - pad_x
         } else {
             dest_r.x + dest_r.w - pad_x - loc_btn_w - type_btn_w - px(16.0, scale)
         };
-        if badge_x + px(90.0, scale) <= right_edge_top {
-            draw_pill_badge(surf, text, scale, b1, badge_x, dy + (sm_btn_h - kb_h) / 2, kb_h, kind_lbl, k_fg, k_bg, k_bd);
+        if badge_x + kb_w <= right_edge_top {
+            draw_pill_badge(surf, text, pal, scale, b1, badge_x, dy + (sm_btn_h - kb_h) / 2, kb_h, kind_lbl, k_fg, k_bg, k_bd);
         }
 
         // Action buttons (Change location... / Change type...)
-        let (b_loc_r, b_type_r) = if narrow {
+        let (b_loc_r, b_type_r) = if narrow_dest {
             let by_btns = dy + sm_btn_h + px(6.0, scale);
             (
                 Rect::new(dx, by_btns, loc_btn_w, sm_btn_h),
@@ -1395,7 +1543,7 @@ fn render_page_home(
             scale,
             b1,
             b_loc_r,
-            "Change location...",
+            loc_btn_lbl,
             11.5,
             false,
             true,
@@ -1415,7 +1563,7 @@ fn render_page_home(
             scale,
             b1,
             b_type_r,
-            "Change type...",
+            type_btn_lbl,
             11.5,
             false,
             true,
@@ -1429,11 +1577,11 @@ fn render_page_home(
             enabled: true,
         });
 
-        dy += sm_btn_h + px(if narrow { 38.0 } else { 8.0 }, scale);
+        dy += sm_btn_h + px(if narrow_dest { 38.0 } else { 8.0 }, scale);
 
         // Path text
         let loc_val = if s.target.is_empty() {
-            "No backup destination selected yet".to_string()
+            i18n::tr("No backup destination selected yet").to_string()
         } else if let Some(lbl) = state
             .remembered
             .get("label")
@@ -1462,7 +1610,8 @@ fn render_page_home(
         // Storage capacity bar
         let bar_h = px(7.0, scale).max(5);
         let bar_r = Rect::new(dx, dy, path_w, bar_h);
-        fill_rounded_rect(surf, bar_r, bar_h / 2, pal.bar_bg);
+        let cap_rx = pal.radius(999.0, scale);
+        fill_rounded_rect(surf, bar_r, cap_rx, pal.bar_bg);
 
         let (left_cap, right_cap) = match (state.free_bytes, state.total_bytes) {
             (Some(free), Some(total)) if total > 0 => {
@@ -1478,19 +1627,32 @@ fn render_page_home(
                 let fw = ((bar_r.w as f64) * used_ratio).round() as i32;
                 if fw > 0 {
                     let fw_clamped = fw.max(bar_h).min(bar_r.w);
-                    fill_rounded_rect(surf, Rect::new(bar_r.x, bar_r.y, fw_clamped, bar_h), bar_h / 2, fill_col);
+                    fill_rounded_rect(surf, Rect::new(bar_r.x, bar_r.y, fw_clamped, bar_h), cap_rx, fill_col);
                 }
-                (
-                    format!("{} free of {}", fmt_size(free), fmt_size(total)),
-                    format!("{}% used", (used_ratio * 100.0).round() as u32),
-                )
+                if i18n::current_locale() == "en" {
+                    (
+                        format!("{} free of {}", fmt_size(free), fmt_size(total)),
+                        format!("{}% used", (used_ratio * 100.0).round() as u32),
+                    )
+                } else {
+                    (
+                        format!("{}: {} / {}", i18n::tr("Free"), fmt_size(free), fmt_size(total)),
+                        format!("{}: {}%", i18n::tr("Used"), (used_ratio * 100.0).round() as u32),
+                    )
+                }
             }
-            (Some(free), _) => (format!("{} free", fmt_size(free)), String::new()),
+            (Some(free), _) => {
+                if i18n::current_locale() == "en" {
+                    (format!("{} free", fmt_size(free)), String::new())
+                } else {
+                    (format!("{}: {}", i18n::tr("Free"), fmt_size(free)), String::new())
+                }
+            }
             _ => (
                 if s.target.is_empty() {
-                    "Choose a drive to see available storage space".to_string()
+                    i18n::tr("Choose a drive to see available storage space").to_string()
                 } else {
-                    "Storage info unavailable while drive is disconnected".to_string()
+                    i18n::tr("Storage info unavailable while drive is disconnected").to_string()
                 },
                 String::new(),
             ),
@@ -1538,10 +1700,12 @@ fn render_page_home(
         let hdr_h = px(24.0, scale);
         let ic_sz = px(14.0, scale);
         draw_icon_folder(surf, ix, iy + (hdr_h - ic_sz) / 2, ic_sz, pal.accent, (scale * 1.35).max(1.2));
-        draw_text_vcenter(surf, text, "What's included", ix + ic_sz + px(7.0, scale), iy, hdr_h, 13.0, scale, FontRole::UiBold, pal.heading);
-
-        let edit_w = text.measure_width("Edit folders", 11.0, scale, FontRole::UiRegular) + px(18.0, scale);
+        let edit_lbl = i18n::tr("Edit folders");
+        let edit_w = text.measure_width(edit_lbl, 11.0, scale, FontRole::UiRegular) + px(18.0, scale);
         let edit_r = Rect::new(inc_r.x + inc_r.w - pad_x - edit_w, iy, edit_w, hdr_h);
+        let inc_title_avail = (edit_r.x - (ix + ic_sz + px(7.0, scale)) - px(8.0, scale)).max(30);
+        let inc_title_shown = text.elide_right(i18n::tr("What's included"), inc_title_avail, 13.0, scale, FontRole::UiBold);
+        draw_text_vcenter(surf, text, &inc_title_shown, ix + ic_sz + px(7.0, scale), iy, hdr_h, 13.0, scale, FontRole::UiBold, pal.heading);
         draw_button_sized(
             surf,
             text,
@@ -1549,7 +1713,7 @@ fn render_page_home(
             scale,
             b1,
             edit_r,
-            "Edit folders",
+            edit_lbl,
             11.0,
             false,
             true,
@@ -1567,20 +1731,24 @@ fn render_page_home(
         // Build folder pills
         let mut pills: Vec<String> = Vec::new();
         if s.everything {
-            pills.push("Entire Home folder".to_string());
+            pills.push(i18n::tr("Entire Home folder").to_string());
         } else {
             for f in &s.my_files {
-                pills.push(f.clone());
+                pills.push(display_my_file_name(f).to_string());
             }
             if s.settings {
-                pills.push("Settings".to_string());
+                pills.push(i18n::t(MsgKey::Settings).to_string());
             }
         }
         if !s.custom.is_empty() {
-            pills.push(format!("+{} custom", s.custom.len()));
+            if i18n::current_locale() == "en" {
+                pills.push(format!("+{} custom", s.custom.len()));
+            } else {
+                pills.push(format!("+{} {}", s.custom.len(), i18n::tr("Custom").to_lowercase()));
+            }
         }
         if pills.is_empty() {
-            draw_text_top(surf, text, "Nothing selected yet", ix, iy + px(2.0, scale), 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            draw_text_top(surf, text, i18n::tr("Nothing selected yet"), ix, iy + px(2.0, scale), 11.5, scale, FontRole::UiRegular, pal.text_dim);
         } else {
             let chip_h = px(22.0, scale);
             let chip_gap_x = px(5.0, scale);
@@ -1595,7 +1763,11 @@ fn render_page_home(
                     row += 1;
                     if row >= 2 {
                         let rem = pills.len() - pi;
-                        let more = format!("+{rem} more");
+                        let more = if i18n::current_locale() == "en" {
+                            format!("+{rem} more")
+                        } else {
+                            format!("+{rem} {}", i18n::tr("More").to_lowercase())
+                        };
                         let mw = text.measure_width(&more, 11.0, scale, FontRole::UiRegular) + px(14.0, scale);
                         if cx + mw <= max_cx {
                             draw_chip(surf, text, pal, scale, b1, Rect::new(cx, cy, mw, chip_h), &more);
@@ -1629,10 +1801,12 @@ fn render_page_home(
             if s.schedule != "off" { pal.good } else { pal.text_dim },
             (scale * 1.35).max(1.2),
         );
-        draw_text_vcenter(surf, text, "Schedule", sx + ic_sz + px(7.0, scale), sy, hdr_h, 13.0, scale, FontRole::UiBold, pal.heading);
-
-        let cfg_w = text.measure_width("Configure", 11.0, scale, FontRole::UiRegular) + px(18.0, scale);
+        let cfg_lbl = i18n::tr("Configure");
+        let cfg_w = text.measure_width(cfg_lbl, 11.0, scale, FontRole::UiRegular) + px(18.0, scale);
         let cfg_r = Rect::new(sch_r.x + sch_r.w - pad_x - cfg_w, sy, cfg_w, hdr_h);
+        let sch_title_avail = (cfg_r.x - (sx + ic_sz + px(7.0, scale)) - px(8.0, scale)).max(30);
+        let sch_title_shown = text.elide_right(i18n::tr("Schedule"), sch_title_avail, 13.0, scale, FontRole::UiBold);
+        draw_text_vcenter(surf, text, &sch_title_shown, sx + ic_sz + px(7.0, scale), sy, hdr_h, 13.0, scale, FontRole::UiBold, pal.heading);
         draw_button_sized(
             surf,
             text,
@@ -1640,7 +1814,7 @@ fn render_page_home(
             scale,
             b1,
             cfg_r,
-            "Configure",
+            cfg_lbl,
             11.0,
             false,
             true,
@@ -1656,25 +1830,29 @@ fn render_page_home(
         sy += hdr_h + px(10.0, scale);
 
         let (s_lbl, s_fg, s_bg, s_bd) = if s.schedule != "off" {
-            ("Automatic", pal.good, pal.good_bg, pal.good_border)
+            (i18n::tr("Automatic"), pal.good, pal.good_bg, pal.good_border)
         } else {
-            ("Manual only", pal.text_dim, pal.chip_bg, pal.chip_border)
+            (i18n::tr("Manual only"), pal.text_dim, pal.chip_bg, pal.chip_border)
         };
         let sb_h = px(20.0, scale);
-        draw_pill_badge(surf, text, scale, b1, sx, sy, sb_h, s_lbl, s_fg, s_bg, s_bd);
+        draw_pill_badge(surf, text, pal, scale, b1, sx, sy, sb_h, s_lbl, s_fg, s_bg, s_bd);
         sy += sb_h + px(7.0, scale);
 
         let sched_w = (sch_r.w - pad_x * 2).max(60);
         let desc_short = if s.schedule == "off" {
-            "Back up only when you click Back up now".to_string()
+            i18n::tr("Back up only when you click Back up now").to_string()
         } else {
-            schedule::describe(s)
+            schedule::describe_display(s)
         };
         let shown_d = text.elide_right(&desc_short, sched_w, 11.5, scale, FontRole::UiRegular);
         draw_text_top(surf, text, &shown_d, sx, sy, 11.5, scale, FontRole::UiRegular, pal.text);
         if let Some(ref nxt) = next_str {
             sy += body_lh + px(3.0, scale);
-            let ntxt = format!("Next run: {nxt}");
+            let ntxt = if i18n::current_locale() == "en" {
+                format!("Next run: {nxt}")
+            } else {
+                format!("{}: {nxt}", i18n::t(MsgKey::Next))
+            };
             let shown_n = text.elide_right(&ntxt, sched_w, 11.0, scale, FontRole::UiRegular);
             draw_text_top(surf, text, &shown_n, sx, sy, 11.0, scale, FontRole::UiRegular, pal.text_dim);
         }
@@ -1698,7 +1876,7 @@ fn render_page_home(
         let mut qy = qr_r.y + pad_y;
         let ic_sz = px(14.0, scale);
         draw_icon_restore(surf, qx + ic_sz / 2, qy + h2_lh / 2, ic_sz, pal.accent, (scale * 1.35).max(1.2));
-        draw_text_top(surf, text, "Quick Restore", qx + ic_sz + px(7.0, scale), qy, 13.0, scale, FontRole::UiBold, pal.heading);
+        draw_text_top(surf, text, i18n::tr("Quick Restore"), qx + ic_sz + px(7.0, scale), qy, 13.0, scale, FontRole::UiBold, pal.heading);
         qy += h2_lh + px(10.0, scale);
 
         let inner_w = qr_r.w - pad_x * 2;
@@ -1722,8 +1900,8 @@ fn render_page_home(
             scale,
             b1,
             t1,
-            "Restore my files...",
-            "Browse snapshots and bring back files",
+            i18n::tr("Restore my files..."),
+            i18n::tr("Browse snapshots and bring back files"),
             true,
             true,
             state.hover_hit == Some(UiHit::BtnRestoreMyFiles),
@@ -1744,8 +1922,8 @@ fn render_page_home(
             scale,
             b1,
             t2,
-            "Restore settings...",
-            "Roll back desktop & app configuration",
+            i18n::tr("Restore settings..."),
+            i18n::tr("Roll back desktop & app configuration"),
             false,
             can_mut,
             state.hover_hit == Some(UiHit::BtnRestoreSettingsHome),
@@ -1791,6 +1969,312 @@ fn render_page_home(
     }
 }
 
+/// Sleek elevated NFUA OS 5.0 "Portable OS Profile (1-File Home)" card at the top of
+/// the Home page, honoring Dark/Light + Cozy Warm `modern_colors` + Rounded/Sharp `UiStyle`.
+#[allow(clippy::too_many_arguments)]
+fn render_portable_profile_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    state: &AppState,
+    pal: &Palette,
+    scale: f32,
+    b1: i32,
+    view: Rect,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    pad_x: i32,
+    pad_y: i32,
+    card_rx: i32,
+    layout: &mut LayoutInfo,
+) -> i32 {
+    let (_, _, title_lh) = text.line_metrics(14.0, scale, FontRole::UiBold);
+    let (_, _, body_lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let (_, _, meta_lh) = text.line_metrics(11.0, scale, FontRole::UiBold);
+
+    let ps = state.profile_summary.as_ref();
+    let sec_count = ps.map(|s| s.section_count).unwrap_or(0);
+    let ready_badge = if i18n::current_locale() == "en" {
+        if sec_count == 1 {
+            "1 section ready".to_string()
+        } else {
+            format!("{sec_count} sections ready")
+        }
+    } else if sec_count == 1 {
+        i18n::tr("1 section ready").to_string()
+    } else {
+        format!("{} ({sec_count})", i18n::tr("Section"))
+    };
+
+    let title = i18n::tr("Portable OS Profile (1-File Home)");
+    let subtitle = i18n::tr("Carry your NFUA OS theme, wallpaper, layout, shortcuts, and locale anywhere in 1 file.");
+    let meta_line = if let Some(s) = ps {
+        let style_lbl = if s.ui_style == "modern" {
+            i18n::tr("Rounded")
+        } else {
+            i18n::tr("Sharp")
+        };
+        if i18n::current_locale() == "en" {
+            format!(
+                "Theme: {} ({style_lbl})  ·  Language: {}  ·  Wallpaper: {}",
+                s.theme_name, s.language, s.wallpaper_mode
+            )
+        } else {
+            format!(
+                "{}: {} ({style_lbl})  ·  {}: {}  ·  {}: {}",
+                i18n::tr("Theme"),
+                s.theme_name,
+                i18n::t(MsgKey::Language),
+                s.language,
+                i18n::tr("Wallpaper"),
+                s.wallpaper_mode
+            )
+        }
+    } else {
+        i18n::tr("Captures shell theme, frames, desktop, taskbar, Start menu, WM, locale & shortcuts.").to_string()
+    };
+
+    let icon_sz = px(42.0, scale);
+    let text_x = x + pad_x + icon_sz + px(14.0, scale);
+    let text_w = (x + max_w - pad_x - text_x).max(120);
+
+    let badge_h = px(19.0, scale);
+    let badge_w = text.measure_width(&ready_badge, 10.5, scale, FontRole::UiBold) + px(14.0, scale);
+    let title_w = text.measure_width(title, 14.0, scale, FontRole::UiBold);
+    let inline_badge = title_w + px(10.0, scale) + badge_w <= text_w;
+
+    let title_lines = wrap_lines(text, title, 14.0, scale, FontRole::UiBold, text_w);
+    let sub_lines = wrap_lines(text, subtitle, 11.5, scale, FontRole::UiRegular, text_w);
+    let meta_lines = wrap_lines(text, &meta_line, 11.0, scale, FontRole::UiBold, text_w);
+
+    let mut top_h = title_lines.len() as i32 * (title_lh + px(2.0, scale));
+    if !inline_badge {
+        top_h += px(4.0, scale) + badge_h;
+    }
+    top_h += px(3.0, scale)
+        + sub_lines.len() as i32 * (body_lh + px(2.0, scale))
+        + px(3.0, scale)
+        + meta_lines.len() as i32 * (meta_lh + px(2.0, scale));
+    let top_row_h = icon_sz.max(top_h);
+
+    let btn_h = px(30.0, scale);
+    let exp_lbl = i18n::tr("Export Home Profile…");
+    let imp_lbl = i18n::tr("Import Profile…");
+    let exp_w = (text.measure_width(exp_lbl, 11.5, scale, FontRole::UiBold) + px(26.0, scale))
+        .max(px(146.0, scale));
+    let imp_w = (text.measure_width(imp_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale))
+        .max(px(116.0, scale));
+    let btn_gap = px(8.0, scale);
+    let stack_btns = exp_w + btn_gap + imp_w > (max_w - pad_x * 2);
+
+    let status_lines = if !state.profile_status.is_empty() {
+        wrap_lines(
+            text,
+            &state.profile_status,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            (max_w - pad_x * 2 - px(16.0, scale)).max(80),
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut card_h = pad_y + top_row_h + px(11.0, scale);
+    if stack_btns {
+        card_h += btn_h * 2 + px(6.0, scale);
+    } else {
+        card_h += btn_h;
+    }
+    if !status_lines.is_empty() {
+        card_h += px(10.0, scale)
+            + status_lines.len() as i32 * (body_lh + px(2.0, scale))
+            + px(10.0, scale);
+    }
+    card_h += pad_y;
+
+    let card_r = Rect::new(x, y, max_w, card_h);
+    if in_view(card_r.y, card_r.h, view) {
+        let card_bg = mix_rgb(pal.box_bg, pal.accent, if pal.light { 0.04 } else { 0.08 });
+        fill_rounded_rect_bordered(surf, card_r, card_rx, card_bg, pal.accent_border, b1);
+
+        // Icon badge
+        let ib_y = card_r.y + pad_y + (top_row_h - icon_sz) / 2;
+        let ib_r = Rect::new(card_r.x + pad_x, ib_y, icon_sz, icon_sz);
+        fill_rounded_rect_bordered(
+            surf,
+            ib_r,
+            pal.radius(10.0, scale),
+            pal.accent_bg,
+            pal.accent_border,
+            b1,
+        );
+        draw_icon_home_profile(
+            surf,
+            ib_r.x + ib_r.w / 2,
+            ib_r.y + ib_r.h / 2,
+            px(21.0, scale),
+            pal.accent,
+            (scale * 1.75).max(1.5),
+        );
+
+        // Title + Ready badge + Subtitle + Summary
+        let mut ty = card_r.y + pad_y + (top_row_h - top_h).max(0) / 2;
+        for (i, ln) in title_lines.iter().enumerate() {
+            draw_text_top(surf, text, ln, text_x, ty, 14.0, scale, FontRole::UiBold, pal.heading);
+            if i == 0 && inline_badge {
+                let bx = text_x + text.measure_width(ln, 14.0, scale, FontRole::UiBold) + px(10.0, scale);
+                draw_pill_badge(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    b1,
+                    bx,
+                    ty + (title_lh - badge_h) / 2,
+                    badge_h,
+                    &ready_badge,
+                    pal.accent,
+                    pal.accent_bg,
+                    pal.accent_border,
+                );
+            }
+            ty += title_lh + px(2.0, scale);
+        }
+        if !inline_badge {
+            ty += px(2.0, scale);
+            draw_pill_badge(
+                surf,
+                text,
+                pal,
+                scale,
+                b1,
+                text_x,
+                ty,
+                badge_h,
+                &ready_badge,
+                pal.accent,
+                pal.accent_bg,
+                pal.accent_border,
+            );
+            ty += badge_h + px(2.0, scale);
+        }
+        ty += px(3.0, scale);
+        for ln in &sub_lines {
+            draw_text_top(surf, text, ln, text_x, ty, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            ty += body_lh + px(2.0, scale);
+        }
+        ty += px(3.0, scale);
+        for ln in &meta_lines {
+            draw_text_top(surf, text, ln, text_x, ty, 11.0, scale, FontRole::UiBold, pal.text);
+            ty += meta_lh + px(2.0, scale);
+        }
+
+        // Pill action buttons row
+        let mut by = card_r.y + pad_y + top_row_h + px(11.0, scale);
+        let btn_x0 = if !stack_btns && exp_w + btn_gap + imp_w <= text_w {
+            text_x
+        } else {
+            card_r.x + pad_x
+        };
+        let (r_exp, r_imp) = if stack_btns {
+            let full_w = (card_r.w - pad_x * 2).max(120);
+            (
+                Rect::new(card_r.x + pad_x, by, full_w, btn_h),
+                Rect::new(card_r.x + pad_x, by + btn_h + px(6.0, scale), full_w, btn_h),
+            )
+        } else {
+            (
+                Rect::new(btn_x0, by, exp_w, btn_h),
+                Rect::new(btn_x0 + exp_w + btn_gap, by, imp_w, btn_h),
+            )
+        };
+
+        draw_pill_button(
+            surf,
+            text,
+            pal,
+            scale,
+            b1,
+            r_exp,
+            exp_lbl,
+            true,
+            true,
+            state.hover_hit == Some(UiHit::BtnExportProfile),
+            state.pressed_hit == Some(UiHit::BtnExportProfile),
+        );
+        layout.hits.push(HitTarget {
+            rect: clip_rect(r_exp, view),
+            hit: UiHit::BtnExportProfile,
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+
+        let can_mut = state.can_mutate();
+        draw_pill_button(
+            surf,
+            text,
+            pal,
+            scale,
+            b1,
+            r_imp,
+            imp_lbl,
+            false,
+            can_mut,
+            state.hover_hit == Some(UiHit::BtnImportProfile),
+            state.pressed_hit == Some(UiHit::BtnImportProfile),
+        );
+        layout.hits.push(HitTarget {
+            rect: clip_rect(r_imp, view),
+            hit: UiHit::BtnImportProfile,
+            cursor: CursorKind::Pointer,
+            enabled: can_mut,
+        });
+
+        if !stack_btns {
+            let right_note = i18n::tr("Zero secrets · portable ~/");
+            let rn_w = text.measure_width(right_note, 10.5, scale, FontRole::UiRegular);
+            let rn_x = card_r.x + card_r.w - pad_x - rn_w;
+            if rn_x > r_imp.x + r_imp.w + px(12.0, scale) {
+                draw_text_vcenter(
+                    surf,
+                    text,
+                    right_note,
+                    rn_x,
+                    by,
+                    btn_h,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
+            by += btn_h;
+        } else {
+            by += btn_h * 2 + px(6.0, scale);
+        }
+
+        if !status_lines.is_empty() {
+            by += px(10.0, scale);
+            let nh = status_lines.len() as i32 * (body_lh + px(2.0, scale)) + px(10.0, scale);
+            let nr = Rect::new(card_r.x + pad_x, by, card_r.w - pad_x * 2, nh);
+            let (nbg, nbd, nfg) = if state.profile_status_is_error {
+                (pal.danger_bg, pal.danger_border, pal.warn)
+            } else {
+                (pal.good_bg, pal.good_border, pal.good)
+            };
+            fill_rounded_rect_bordered(surf, nr, pal.radius(6.0, scale), nbg, nbd, b1);
+            let mut sy = nr.y + px(5.0, scale);
+            for ln in &status_lines {
+                draw_text_top(surf, text, ln, nr.x + px(8.0, scale), sy, 11.0, scale, FontRole::UiRegular, nfg);
+                sy += body_lh + px(2.0, scale);
+            }
+        }
+    }
+
+    y + card_h
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_restore_action_tile(
     surf: &mut ShmSurface,
@@ -1822,14 +2306,14 @@ fn draw_restore_action_tile(
     } else {
         pal.box_line
     };
-    fill_rounded_rect_bordered(surf, r, px(7.0, scale), bg, border, b1);
+    fill_rounded_rect_bordered(surf, r, pal.radius(7.0, scale), bg, border, b1);
 
     let badge_sz = px(32.0, scale);
     let bx = r.x + px(10.0, scale);
     let by = r.y + (r.h - badge_sz) / 2;
     let badge_bg = if enabled { pal.accent_bg } else { pal.chip_bg };
     let icon_col = if enabled { pal.accent } else { pal.text_disabled };
-    fill_rounded_rect(surf, Rect::new(bx, by, badge_sz, badge_sz), px(7.0, scale), badge_bg);
+    fill_rounded_rect(surf, Rect::new(bx, by, badge_sz, badge_sz), pal.radius(7.0, scale), badge_bg);
     let ic_sz = px(15.0, scale);
     let stroke = (scale * 1.45).max(1.3);
     if is_files {
@@ -1906,7 +2390,7 @@ fn render_page_what(
     let view = Rect::new(area.x, area.y, (area.w - sb_w).max(100), area.h);
     let scroll = state.what_scroll.max(0);
 
-    let card_rx = px(8.0, scale);
+    let card_rx = pal.radius(10.0, scale);
     let pad_x = px(16.0, scale);
     let pad_y = px(13.0, scale);
     let card_gap = px(10.0, scale);
@@ -1922,8 +2406,8 @@ fn render_page_what(
         scale,
         b1,
         view,
-        "What to back up",
-        Some("Choose which folders, settings, and exclusions are included in each snapshot."),
+        i18n::tr("What to back up"),
+        Some(i18n::tr("Choose which folders, settings, and exclusions are included in each snapshot.")),
         area.y - scroll,
     );
 
@@ -1932,7 +2416,7 @@ fn render_page_what(
     // Card 1: Back up entire Home folder toggle
     let tog_w = px(38.0, scale);
     let tog_h = px(20.0, scale);
-    let all_sub = "Includes everything in your home folder (caches, trash, game libraries, and VM disks are skipped).";
+    let all_sub = i18n::tr("Includes everything in your home folder (caches, trash, game libraries, and VM disks are skipped).");
     let all_sub_w = (max_w - pad_x * 2 - tog_w - px(16.0, scale)).max(80);
     let all_sub_lines = wrap_lines(text, all_sub, 11.5, scale, FontRole::UiRegular, all_sub_w);
     let all_h = pad_y
@@ -1945,7 +2429,7 @@ fn render_page_what(
         let bd = if everything { pal.accent_border } else { pal.box_line };
         fill_rounded_rect_bordered(surf, all_r, card_rx, pal.box_bg, bd, b1);
         let mut ty = all_r.y + pad_y;
-        draw_text_top(surf, text, "Back up entire Home folder", all_r.x + pad_x, ty, 13.0, scale, FontRole::UiBold, pal.heading);
+        draw_text_top(surf, text, i18n::tr("Back up entire Home folder"), all_r.x + pad_x, ty, 13.0, scale, FontRole::UiBold, pal.heading);
         ty += h2_lh + px(3.0, scale);
         for ln in &all_sub_lines {
             draw_text_top(surf, text, ln, all_r.x + pad_x, ty, 11.5, scale, FontRole::UiRegular, pal.text_dim);
@@ -1977,22 +2461,29 @@ fn render_page_what(
     if in_view(my_r.y, my_r.h, view) {
         fill_rounded_rect_bordered(surf, my_r, card_rx, pal.box_bg, pal.box_line, b1);
         let mut cy = my_r.y + pad_y;
-        draw_text_top(surf, text, "Personal folders", my_r.x + pad_x, cy, 13.0, scale, FontRole::UiBold, pal.heading);
+        let pf_lbl = i18n::tr("Personal folders");
+        draw_text_top(surf, text, pf_lbl, my_r.x + pad_x, cy, 13.0, scale, FontRole::UiBold, pal.heading);
         if everything {
-            let tw = text.measure_width("Personal folders", 13.0, scale, FontRole::UiBold);
-            draw_pill_badge(
-                surf,
-                text,
-                scale,
-                b1,
-                my_r.x + pad_x + tw + px(10.0, scale),
-                cy - px(1.0, scale),
-                px(19.0, scale),
-                "Included via Entire Home",
-                pal.accent,
-                pal.accent_bg,
-                pal.accent_border,
-            );
+            let tw = text.measure_width(pf_lbl, 13.0, scale, FontRole::UiBold);
+            let badge_lbl = i18n::tr("Included via Entire Home");
+            let bw = text.measure_width(badge_lbl, 10.5, scale, FontRole::UiBold) + px(14.0, scale);
+            let bx = my_r.x + pad_x + tw + px(10.0, scale);
+            if bx + bw <= my_r.x + my_r.w - pad_x {
+                draw_pill_badge(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    b1,
+                    bx,
+                    cy - px(1.0, scale),
+                    px(19.0, scale),
+                    badge_lbl,
+                    pal.accent,
+                    pal.accent_bg,
+                    pal.accent_border,
+                );
+            }
         }
         cy += h2_lh + px(10.0, scale);
 
@@ -2023,7 +2514,7 @@ fn render_page_what(
                 pal.box_line
             };
             if in_view(fr.y, fr.h, view) {
-                fill_rounded_rect_bordered(surf, fr, px(7.0, scale), bg, bd, b1);
+                fill_rounded_rect_bordered(surf, fr, pal.radius(7.0, scale), bg, bd, b1);
                 let ic_sz = px(15.0, scale);
                 let ic_x = fr.x + px(10.0, scale);
                 let ic_y = fr.y + (fr.h - ic_sz) / 2;
@@ -2051,7 +2542,7 @@ fn render_page_what(
                 } else {
                     fr.y + (fr.h - t_lh - h_lh - px(1.0, scale)) / 2
                 };
-                let shown_f = text.elide_right(folder, tw, 12.0, scale, FontRole::UiBold);
+                let shown_f = text.elide_right(display_my_file_name(folder), tw, 12.0, scale, FontRole::UiBold);
                 draw_text_top(
                     surf,
                     text,
@@ -2091,8 +2582,12 @@ fn render_page_what(
 
     // Card 3: Program & Desktop Settings
     let chk_h = px(24.0, scale);
-    let extra_rows = ((SETTINGS_EXTRA.len() + 1) / 2) as i32;
-    let set_hdr_h = h2_lh + px(3.0, scale) + body_lh;
+    let extra_rows = SETTINGS_EXTRA.len().div_ceil(2) as i32;
+    let set_title = i18n::tr("Program & desktop settings");
+    let set_sub = i18n::tr("Includes ~/.config, app launchers, fonts, and sign-in dotfiles.");
+    let set_sub_w = (max_w - pad_x * 2 - tog_w - px(16.0, scale)).max(80);
+    let set_sub_lines = wrap_lines(text, set_sub, 11.5, scale, FontRole::UiRegular, set_sub_w);
+    let set_hdr_h = h2_lh + px(3.0, scale) + set_sub_lines.len() as i32 * (body_lh + px(2.0, scale));
     let set_h = pad_y + set_hdr_h + px(12.0, scale) + extra_rows * (chk_h + px(6.0, scale)) + pad_y;
     let set_r = Rect::new(x, y, max_w, set_h);
     if in_view(set_r.y, set_r.h, view) {
@@ -2102,7 +2597,7 @@ fn render_page_what(
         draw_text_top(
             surf,
             text,
-            "Program & desktop settings",
+            set_title,
             set_r.x + pad_x,
             sy,
             13.0,
@@ -2110,17 +2605,21 @@ fn render_page_what(
             FontRole::UiBold,
             if set_en { pal.heading } else { pal.text_disabled },
         );
-        draw_text_top(
-            surf,
-            text,
-            "Includes ~/.config, app launchers, fonts, and sign-in dotfiles.",
-            set_r.x + pad_x,
-            sy + h2_lh + px(3.0, scale),
-            11.5,
-            scale,
-            FontRole::UiRegular,
-            if set_en { pal.text_dim } else { pal.text_disabled },
-        );
+        let mut ssy = sy + h2_lh + px(3.0, scale);
+        for ln in &set_sub_lines {
+            draw_text_top(
+                surf,
+                text,
+                ln,
+                set_r.x + pad_x,
+                ssy,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                if set_en { pal.text_dim } else { pal.text_disabled },
+            );
+            ssy += body_lh + px(2.0, scale);
+        }
         let set_sw_r = Rect::new(
             set_r.x + set_r.w - pad_x - tog_w,
             sy + (set_hdr_h - tog_h) / 2,
@@ -2165,7 +2664,7 @@ fn render_page_what(
                     scale,
                     b1,
                     rr,
-                    title,
+                    i18n::tr(title),
                     checked,
                     extra_en,
                     state.hover_hit == Some(UiHit::ChkSettingsExtra(i)),
@@ -2183,9 +2682,22 @@ fn render_page_what(
 
     // Card 4: Additional custom folders (modern rows with inline remove pills)
     let row_item_h = px(30.0, scale);
-    let add_f_w = text.measure_width("+ Add folder...", 11.5, scale, FontRole::UiBold) + px(22.0, scale);
+    let add_f_lbl = i18n::tr("+ Add folder...");
+    let add_f_w = text.measure_width(add_f_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale);
+    let cust_empty_lines = if state.settings.custom.is_empty() {
+        wrap_lines(
+            text,
+            i18n::tr("No additional folders added. Click \"+ Add folder...\" to include custom paths."),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            (max_w - pad_x * 2).max(80),
+        )
+    } else {
+        Vec::new()
+    };
     let cust_body_h = if state.settings.custom.is_empty() {
-        px(24.0, scale)
+        (cust_empty_lines.len() as i32 * (body_lh + px(2.0, scale))).max(px(24.0, scale))
     } else {
         (state.settings.custom.len() as i32) * (row_item_h + px(6.0, scale)) - px(6.0, scale)
     };
@@ -2194,7 +2706,7 @@ fn render_page_what(
     if in_view(cust_r.y, cust_r.h, view) {
         fill_rounded_rect_bordered(surf, cust_r, card_rx, pal.box_bg, pal.box_line, b1);
         let mut cy = cust_r.y + pad_y;
-        draw_text_vcenter(surf, text, "Additional folders", cust_r.x + pad_x, cy, btn_h, 13.0, scale, FontRole::UiBold, pal.heading);
+        draw_text_vcenter(surf, text, i18n::tr("Additional folders"), cust_r.x + pad_x, cy, btn_h, 13.0, scale, FontRole::UiBold, pal.heading);
         let add_btn_r = Rect::new(cust_r.x + cust_r.w - pad_x - add_f_w, cy, add_f_w, btn_h);
         draw_button_sized(
             surf,
@@ -2203,7 +2715,7 @@ fn render_page_what(
             scale,
             b1,
             add_btn_r,
-            "+ Add folder...",
+            add_f_lbl,
             11.5,
             false,
             true,
@@ -2219,24 +2731,26 @@ fn render_page_what(
         cy += btn_h + px(10.0, scale);
 
         if state.settings.custom.is_empty() {
-            draw_text_vcenter(
-                surf,
-                text,
-                "No additional folders added. Click \"+ Add folder...\" to include custom paths.",
-                cust_r.x + pad_x,
-                cy,
-                px(24.0, scale),
-                11.5,
-                scale,
-                FontRole::UiRegular,
-                pal.text_dim,
-            );
+            for ln in &cust_empty_lines {
+                draw_text_top(
+                    surf,
+                    text,
+                    ln,
+                    cust_r.x + pad_x,
+                    cy,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                cy += body_lh + px(2.0, scale);
+            }
         } else {
             let rm_w = px(26.0, scale);
             for (idx, path) in state.settings.custom.iter().enumerate() {
                 let rr = Rect::new(cust_r.x + pad_x, cy, cust_r.w - pad_x * 2, row_item_h);
                 if in_view(rr.y, rr.h, view) {
-                    fill_rounded_rect_bordered(surf, rr, px(6.0, scale), pal.card_elevated, pal.box_line, b1);
+                    fill_rounded_rect_bordered(surf, rr, pal.radius(6.0, scale), pal.card_elevated, pal.box_line, b1);
                     let ic_sz = px(13.0, scale);
                     draw_icon_folder(surf, rr.x + px(10.0, scale), rr.y + (rr.h - ic_sz) / 2, ic_sz, pal.accent, (scale * 1.3).max(1.2));
                     let tx = rr.x + px(10.0, scale) + ic_sz + px(8.0, scale);
@@ -2247,7 +2761,7 @@ fn render_page_what(
 
                     let hov_rm = state.hover_hit == Some(UiHit::RemoveCustomAt(idx));
                     if hov_rm {
-                        fill_rounded_rect(surf, rm_r, px(5.0, scale), pal.danger_bg);
+                        fill_rounded_rect(surf, rm_r, pal.radius(5.0, scale), pal.danger_bg);
                     }
                     surf.draw_x_mark(
                         rm_r.x,
@@ -2272,7 +2786,7 @@ fn render_page_what(
     y += cust_h + card_gap;
 
     // Card 5: Exclusions (input + wrapped chips with inline remove)
-    let hint = "Skip matching names or paths, e.g. *.iso or Downloads/old/ (leading / is from home).";
+    let hint = i18n::tr("Skip matching names or paths, e.g. *.iso or Downloads/old/ (leading / is from home).");
     let hint_lines = wrap_lines(text, hint, 11.5, scale, FontRole::UiRegular, max_w - pad_x * 2);
     // Pre-calculate exclusion chip rows
     let chip_h = px(24.0, scale);
@@ -2311,7 +2825,7 @@ fn render_page_what(
         fill_rounded_rect_bordered(surf, ex_r, card_rx, pal.box_bg, pal.box_line, b1);
         let mut ey = ex_r.y + pad_y;
         let ex_x = ex_r.x + pad_x;
-        draw_text_top(surf, text, "Exclusions", ex_x, ey, 13.0, scale, FontRole::UiBold, pal.heading);
+        draw_text_top(surf, text, i18n::tr("Exclusions"), ex_x, ey, 13.0, scale, FontRole::UiBold, pal.heading);
         ey += h2_lh + px(4.0, scale);
         for ln in &hint_lines {
             draw_text_top(surf, text, ln, ex_x, ey, 11.5, scale, FontRole::UiRegular, pal.text_dim);
@@ -2319,7 +2833,9 @@ fn render_page_what(
         }
         ey += px(8.0, scale);
 
-        let add_e_w = px(72.0, scale);
+        let add_lbl = i18n::tr("Add");
+        let add_e_w = (text.measure_width(add_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale))
+            .max(px(72.0, scale));
         let edit_w = (inner_ex_w - add_e_w - px(8.0, scale)).max(80);
         let edit_r = Rect::new(ex_x, ey, edit_w, btn_h);
         let add_e_r = Rect::new(edit_r.x + edit_r.w + px(8.0, scale), ey, add_e_w, btn_h);
@@ -2331,7 +2847,7 @@ fn render_page_what(
             b1,
             edit_r,
             &state.exclude_input,
-            "Add pattern (e.g. *.iso, build/)...",
+            i18n::tr("Add pattern (e.g. *.iso, build/)..."),
             false,
             state.exclude_input_focused,
         );
@@ -2348,7 +2864,7 @@ fn render_page_what(
             scale,
             b1,
             add_e_r,
-            "Add",
+            add_lbl,
             11.5,
             true,
             true,
@@ -2364,12 +2880,12 @@ fn render_page_what(
         ey += btn_h + px(10.0, scale);
 
         if state.settings.excludes.is_empty() {
-            draw_text_top(surf, text, "No custom exclusions configured.", ex_x, ey, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            draw_text_top(surf, text, i18n::tr("No custom exclusions configured."), ex_x, ey, 11.5, scale, FontRole::UiRegular, pal.text_dim);
         } else {
             for (idx, rx_off, ry_off, cw) in chip_positions {
                 let cr = Rect::new(ex_x + rx_off, ey + ry_off, cw, chip_h);
                 if in_view(cr.y, cr.h, view) {
-                    fill_rounded_rect_bordered(surf, cr, px(6.0, scale), pal.chip_bg, pal.chip_border, b1);
+                    fill_rounded_rect_bordered(surf, cr, pal.radius(6.0, scale), pal.chip_bg, pal.chip_border, b1);
                     let pat = &state.settings.excludes[idx];
                     let shown = text.elide_right(pat, (cr.w - chip_rm_w - px(10.0, scale)).max(16), 11.5, scale, FontRole::UiRegular);
                     draw_text_vcenter(surf, text, &shown, cr.x + px(8.0, scale), cr.y, cr.h, 11.5, scale, FontRole::UiRegular, pal.text);
@@ -2377,7 +2893,7 @@ fn render_page_what(
                     let rm_r = Rect::new(cr.x + cr.w - chip_rm_w - px(2.0, scale), cr.y + px(2.0, scale), chip_rm_w, cr.h - px(4.0, scale));
                     let hov = state.hover_hit == Some(UiHit::RemoveExcludeAt(idx));
                     if hov {
-                        fill_rounded_rect(surf, rm_r, px(4.0, scale), pal.danger_bg);
+                        fill_rounded_rect(surf, rm_r, pal.radius(4.0, scale), pal.danger_bg);
                     }
                     surf.draw_x_mark(
                         rm_r.x,
@@ -2401,10 +2917,23 @@ fn render_page_what(
     y += ex_h + card_gap;
 
     // Card 6: Size Estimate Bar
-    let est_w = px(152.0, scale);
+    let est_lbl = if state.estimating {
+        i18n::tr("Estimating...")
+    } else {
+        i18n::tr("Estimate backup size")
+    };
+    let est_w = (text.measure_width(est_lbl, 11.5, scale, FontRole::UiRegular) + px(24.0, scale))
+        .max(px(152.0, scale));
     let est_txt_w = (max_w - pad_x * 2 - est_w - px(12.0, scale)).max(80);
     let est_lines = if state.estimate_text.is_empty() {
-        vec!["Calculate how many files and bytes the next backup will copy.".to_string()]
+        wrap_lines(
+            text,
+            i18n::tr("Calculate how many files and bytes the next backup will copy."),
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            est_txt_w,
+        )
     } else {
         wrap_lines(text, &state.estimate_text, 11.5, scale, FontRole::UiRegular, est_txt_w)
     };
@@ -2427,7 +2956,7 @@ fn render_page_what(
             scale,
             b1,
             est_r,
-            if state.estimating { "Estimating..." } else { "Estimate backup size" },
+            est_lbl,
             11.5,
             false,
             est_en,
@@ -2443,7 +2972,10 @@ fn render_page_what(
 
         let mut ety = est_card_r.y + (est_card_r.h - est_text_h) / 2;
         let etx = est_r.x + est_r.w + px(12.0, scale);
-        let col = if state.estimate_text.contains("NOT ENOUGH ROOM") {
+        let no_room_tr = i18n::tr(" NOT ENOUGH ROOM.").trim();
+        let col = if state.estimate_text.contains("NOT ENOUGH ROOM")
+            || (!no_room_tr.is_empty() && state.estimate_text.contains(no_room_tr))
+        {
             pal.warn
         } else if state.estimate_text.is_empty() {
             pal.text_dim
@@ -2519,12 +3051,12 @@ fn render_page_schedule(
         scale,
         b1,
         view,
-        "Schedule",
-        Some("Run backups automatically on a user timer. Scheduled backups wait while Game Mode or power saving is on, or while the backup drive is away."),
+        i18n::tr("Schedule"),
+        Some(i18n::tr("Run backups automatically on a user timer. Scheduled backups wait while Game Mode or power saving is on, or while the backup drive is away.")),
         area.y - scroll,
     );
 
-    let card_rx = px(8.0, scale);
+    let card_rx = pal.radius(10.0, scale);
     let pad_x = px(16.0, scale);
     let pad_y = px(14.0, scale);
     let card_gap = px(10.0, scale);
@@ -2536,7 +3068,20 @@ fn render_page_schedule(
     let tog_w = px(42.0, scale);
     let tog_h = px(22.0, scale);
     let seg_h = px(32.0, scale);
-    let master_hdr_h = h2_lh + px(3.0, scale) + body_lh;
+    let status_sub = if sched_on {
+        i18n::tr("Enabled — backups run automatically in the background.")
+    } else {
+        i18n::tr("Disabled — backups only run when you click Back up now.")
+    };
+    let status_sub_lines = wrap_lines(
+        text,
+        status_sub,
+        11.5,
+        scale,
+        FontRole::UiRegular,
+        (max_w - pad_x * 2 - tog_w - px(12.0, scale)).max(80),
+    );
+    let master_hdr_h = h2_lh + px(3.0, scale) + status_sub_lines.len() as i32 * (body_lh + px(2.0, scale));
     let c1_h = pad_y + master_hdr_h + px(14.0, scale) + body_lh + px(6.0, scale) + seg_h + pad_y;
     let c1_r = Rect::new(x, y, max_w, c1_h);
     if in_view(c1_r.y, c1_r.h, view) {
@@ -2545,13 +3090,12 @@ fn render_page_schedule(
 
         let mut cy = c1_r.y + pad_y;
         let cx = c1_r.x + pad_x;
-        draw_text_top(surf, text, "Automatic backups", cx, cy, 13.5, scale, FontRole::UiBold, pal.heading);
-        let status_sub = if sched_on {
-            "Enabled — backups run automatically in the background."
-        } else {
-            "Disabled — backups only run when you click Back up now."
-        };
-        draw_text_top(surf, text, status_sub, cx, cy + h2_lh + px(3.0, scale), 11.5, scale, FontRole::UiRegular, pal.text_dim);
+        draw_text_top(surf, text, i18n::tr("Automatic backups"), cx, cy, 13.5, scale, FontRole::UiBold, pal.heading);
+        let mut sy_sub = cy + h2_lh + px(3.0, scale);
+        for ln in &status_sub_lines {
+            draw_text_top(surf, text, ln, cx, sy_sub, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            sy_sub += body_lh + px(2.0, scale);
+        }
 
         let tr = Rect::new(
             c1_r.x + c1_r.w - pad_x - tog_w,
@@ -2571,17 +3115,17 @@ fn render_page_schedule(
         surf.fill_rect(cx, cy, c1_r.w - pad_x * 2, b1, pal.line);
         cy += px(8.0, scale);
 
-        draw_text_top(surf, text, "Frequency", cx, cy, 11.5, scale, FontRole::UiBold, pal.text_dim);
+        draw_text_top(surf, text, i18n::tr("Frequency"), cx, cy, 11.5, scale, FontRole::UiBold, pal.text_dim);
         cy += body_lh + px(5.0, scale);
 
         // Segmented Frequency Pills: Hourly | Daily | Weekly
         let seg_track_r = Rect::new(cx, cy, c1_r.w - pad_x * 2, seg_h);
-        fill_rounded_rect_bordered(surf, seg_track_r, px(7.0, scale), pal.seg_track, pal.box_line, b1);
+        fill_rounded_rect_bordered(surf, seg_track_r, pal.radius(7.0, scale), pal.seg_track, pal.box_line, b1);
 
         let freqs = [
-            (1usize, "hourly", "Every hour"),
-            (2usize, "daily", "Daily"),
-            (3usize, "weekly", "Weekly"),
+            (1usize, "hourly", i18n::tr("Every hour")),
+            (2usize, "daily", i18n::tr("Daily")),
+            (3usize, "weekly", i18n::tr("Weekly")),
         ];
         let inset = px(3.0, scale);
         let seg_inner_w = seg_track_r.w - inset * 2;
@@ -2597,9 +3141,9 @@ fn render_page_schedule(
             let is_sel = state.draft_schedule == key;
             let is_hov = state.hover_hit == Some(UiHit::RadioSched(radio_idx));
             if is_sel {
-                fill_rounded_rect_bordered(surf, sr, px(5.0, scale), pal.seg_active, pal.accent_border, b1);
+                fill_rounded_rect_bordered(surf, sr, pal.radius(5.0, scale), pal.seg_active, pal.accent_border, b1);
             } else if is_hov {
-                fill_rounded_rect(surf, sr, px(5.0, scale), pal.nav_hover);
+                fill_rounded_rect(surf, sr, pal.radius(5.0, scale), pal.nav_hover);
             }
             let role = if is_sel { FontRole::UiBold } else { FontRole::UiRegular };
             let fg = if is_sel {
@@ -2609,8 +3153,9 @@ fn render_page_schedule(
             } else {
                 pal.text_dim
             };
-            let tw = text.measure_width(label, 12.0, scale, role);
-            draw_text_vcenter(surf, text, label, sr.x + (sr.w - tw) / 2, sr.y, sr.h, 12.0, scale, role, fg);
+            let shown_seg = text.elide_right(label, (sr.w - px(8.0, scale)).max(16), 12.0, scale, role);
+            let tw = text.measure_width(&shown_seg, 12.0, scale, role);
+            draw_text_vcenter(surf, text, &shown_seg, sr.x + (sr.w - tw) / 2, sr.y, sr.h, 12.0, scale, role, fg);
             layout.hits.push(HitTarget {
                 rect: clip_rect(sr, view),
                 hit: UiHit::RadioSched(radio_idx),
@@ -2629,18 +3174,34 @@ fn render_page_schedule(
         fill_rounded_rect_bordered(surf, c2_r, card_rx, pal.box_bg, pal.box_line, b1);
         let cx = c2_r.x + pad_x;
         let inner_w = c2_r.w - pad_x * 2;
-        let ctrl_w = px(148.0, scale);
+        let wait_unit = if i18n::current_locale() == "en" {
+            "minutes".to_string()
+        } else {
+            i18n::tr("Minutes").to_lowercase()
+        };
+        let wait_sample = format!("1440 {wait_unit}");
+        let max_day_w = DAY_NAMES
+            .iter()
+            .map(|&d| text.measure_width(i18n::tr(d), 11.5, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0)
+            + px(36.0, scale);
+        let max_wait_w = text.measure_width(&wait_sample, 12.0, scale, FontRole::UiRegular) + px(40.0, scale);
+        let ctrl_w = px(148.0, scale)
+            .max(max_day_w)
+            .max(max_wait_w)
+            .min((inner_w / 2).max(px(148.0, scale)));
         let spin_h = px(28.0, scale);
         let mut ry = c2_r.y + pad_y;
 
         // Row 1: Run time
         let time_en = sched_on;
         let time_sub = if state.draft_schedule == "hourly" {
-            "Minute of each hour (24-hour clock)"
+            i18n::tr("Minute of each hour (24-hour clock)")
         } else {
-            "Preferred start time (24-hour clock)"
+            i18n::tr("Preferred start time (24-hour clock)")
         };
-        draw_setting_row_labels(surf, text, pal, scale, cx, ry, row_h, inner_w - ctrl_w - px(12.0, scale), "Run time", time_sub, time_en);
+        draw_setting_row_labels(surf, text, pal, scale, cx, ry, row_h, inner_w - ctrl_w - px(12.0, scale), i18n::tr("Run time"), time_sub, time_en);
         let time_rect = Rect::new(cx + inner_w - ctrl_w, ry + (row_h - spin_h) / 2, ctrl_w, spin_h);
         let (up_r, dn_r) = draw_spinbox(
             surf,
@@ -2665,10 +3226,10 @@ fn render_page_schedule(
 
         // Row 2: Day of week
         let day_en = state.draft_schedule == "weekly";
-        draw_setting_row_labels(surf, text, pal, scale, cx, ry, row_h, inner_w - ctrl_w - px(12.0, scale), "Day of week", "Used when schedule is set to Weekly", day_en);
+        draw_setting_row_labels(surf, text, pal, scale, cx, ry, row_h, inner_w - ctrl_w - px(12.0, scale), i18n::tr("Day of week"), i18n::tr("Used when schedule is set to Weekly"), day_en);
         let day_idx = DAYS.iter().position(|&d| d == state.draft_day.as_str()).unwrap_or(0);
         let day_rect = Rect::new(cx + inner_w - ctrl_w, ry + (row_h - spin_h) / 2, ctrl_w, spin_h);
-        draw_combobox(surf, text, pal, scale, b1, day_rect, DAY_NAMES[day_idx], day_en, state.hover_hit == Some(UiHit::SchedDayCombo));
+        draw_combobox(surf, text, pal, scale, b1, day_rect, i18n::tr(DAY_NAMES[day_idx]), day_en, state.hover_hit == Some(UiHit::SchedDayCombo));
         layout.sched_day_rect = Some(day_rect);
         layout.hits.push(HitTarget { rect: clip_rect(day_rect, view), hit: UiHit::SchedDayCombo, cursor: CursorKind::Pointer, enabled: day_en });
         ry += row_h;
@@ -2684,12 +3245,12 @@ fn render_page_schedule(
             ry,
             row_h,
             inner_w - ctrl_w - px(12.0, scale),
-            "Wait up to",
-            "Wait for backup drive, Game Mode, or power saving",
+            i18n::tr("Wait up to"),
+            i18n::tr("Wait for backup drive, Game Mode, or power saving"),
             true,
         );
         let wait_rect = Rect::new(cx + inner_w - ctrl_w, ry + (row_h - spin_h) / 2, ctrl_w, spin_h);
-        let wait_txt = format!("{} minutes", state.draft_wait_minutes);
+        let wait_txt = format!("{} {wait_unit}", state.draft_wait_minutes);
         let (wup_r, wdn_r) = draw_spinbox(
             surf,
             text,
@@ -2721,8 +3282,8 @@ fn render_page_schedule(
             ry,
             row_h,
             inner_w - tog_w - px(12.0, scale),
-            "Backup notifications",
-            "Show a notification when a backup finishes or fails",
+            i18n::tr("Backup notifications"),
+            i18n::tr("Show a notification when a backup finishes or fails"),
             true,
         );
         let n_sw_r = Rect::new(cx + inner_w - tog_w, ry + (row_h - tog_h) / 2, tog_w, tog_h);
@@ -2750,13 +3311,21 @@ fn render_page_schedule(
         || preview_s.wait_minutes != state.settings.wait_minutes
         || preview_s.notify != state.settings.notify;
 
-    let save_w = px(128.0, scale);
+    let save_lbl = i18n::tr("Save schedule");
+    let save_w = (text.measure_width(save_lbl, 12.0, scale, FontRole::UiBold) + px(28.0, scale))
+        .max(px(128.0, scale));
     let save_h = px(32.0, scale);
     let sum_txt_w = (max_w - pad_x * 2 - save_w - px(16.0, scale)).max(120);
-    let summary_main = schedule::describe(&preview_s);
+    let summary_main = schedule::describe_display(&preview_s);
     let summary_next = schedule::next_run(&preview_s, None)
-        .map(|nxt| format!("Next scheduled run: {}", fmt_datetime(nxt)))
-        .unwrap_or_else(|| "Timer inactive while automatic backups are off.".to_string());
+        .map(|nxt| {
+            if i18n::current_locale() == "en" {
+                format!("Next scheduled run: {}", fmt_datetime(nxt))
+            } else {
+                format!("{}: {}", i18n::t(MsgKey::Next), fmt_datetime(nxt))
+            }
+        })
+        .unwrap_or_else(|| i18n::tr("Timer inactive while automatic backups are off.").to_string());
     let main_lines = wrap_lines(text, &summary_main, 12.5, scale, FontRole::UiBold, sum_txt_w);
     let next_lines = wrap_lines(text, &summary_next, 11.5, scale, FontRole::UiRegular, sum_txt_w);
     let txt_h = main_lines.len() as i32 * (h2_lh + px(2.0, scale))
@@ -2790,12 +3359,13 @@ fn render_page_schedule(
             draw_pill_badge(
                 surf,
                 text,
+                pal,
                 scale,
                 b1,
                 sx,
                 sy,
                 px(19.0, scale),
-                "Unsaved changes",
+                i18n::tr("Unsaved changes"),
                 pal.amber,
                 pal.amber_bg,
                 pal.amber_border,
@@ -2816,7 +3386,7 @@ fn render_page_schedule(
             scale,
             b1,
             btn_r,
-            "Save schedule",
+            save_lbl,
             true,
             can_save,
             state.hover_hit == Some(UiHit::BtnSaveSchedule),
@@ -2929,23 +3499,21 @@ fn render_page_restore(
         scale,
         b1,
         area,
-        "Restore files",
+        i18n::tr("Restore files"),
         None,
         area.y,
     );
     let (_, _, body_lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let card_rx = px(8.0, scale);
+    let card_rx = pal.radius(10.0, scale);
     let m_bot = px(14.0, scale);
 
     // Top search / filter + selection badge bar
     let bar_h = px(30.0, scale);
     let sel_cnt = state.tree_selected.len();
     let sel_badge = if sel_cnt == 0 {
-        "All files in snapshot".to_string()
-    } else if sel_cnt == 1 {
-        "1 item selected".to_string()
+        i18n::tr("All files in snapshot").to_string()
     } else {
-        format!("{sel_cnt} items selected")
+        localized_count_items(sel_cnt)
     };
     let sel_bw = text.measure_width(&sel_badge, 11.0, scale, FontRole::UiBold) + px(18.0, scale);
     let search_w = (max_w - sel_bw - px(10.0, scale)).max(px(160.0, scale));
@@ -2958,7 +3526,7 @@ fn render_page_restore(
         b1,
         search_r,
         &state.restore_filter,
-        "Filter files or folders in this snapshot...",
+        i18n::tr("Filter files or folders in this snapshot..."),
         state.restore_filter_focused,
         state.hover_hit == Some(UiHit::RestoreSearchClear),
         |clr_r| {
@@ -2995,6 +3563,7 @@ fn render_page_restore(
     draw_pill_badge(
         surf,
         text,
+        pal,
         scale,
         b1,
         x + max_w - sel_bw,
@@ -3055,9 +3624,9 @@ fn render_page_restore(
 
     if state.versions.is_empty() {
         let empty_msg = if state.versions_ready {
-            "No snapshots found"
+            i18n::tr("No snapshots found")
         } else {
-            "Loading snapshots..."
+            i18n::tr("Loading snapshots...")
         };
         let ew = text.measure_width(empty_msg, 11.5, scale, FontRole::UiRegular);
         draw_text_vcenter(
@@ -3087,7 +3656,7 @@ fn render_page_restore(
                     pal.card_elevated
                 };
                 let bd = if is_sel { pal.accent_border } else { pal.box_line };
-                fill_rounded_rect_bordered(surf, rr, px(6.0, scale), bg, bd, b1);
+                fill_rounded_rect_bordered(surf, rr, pal.radius(6.0, scale), bg, bd, b1);
 
                 // Timeline dot
                 let dot_r = px(3.5, scale).max(3);
@@ -3112,7 +3681,16 @@ fn render_page_restore(
                 let shown_d = text.elide_right(&date_lbl, avail_w, 11.5, scale, FontRole::UiBold);
                 draw_text_top(surf, text, &shown_d, tx, rr.y + px(7.0, scale), 11.5, scale, FontRole::UiBold, pal.text);
 
-                let meta = format!("{} files · {}", fmt_int(sn.files as i64), fmt_size(sn.bytes));
+                let meta = if i18n::current_locale() == "en" {
+                    format!("{} files · {}", fmt_int(sn.files as i64), fmt_size(sn.bytes))
+                } else {
+                    format!(
+                        "{}: {} · {}",
+                        i18n::tr("Files"),
+                        fmt_int(sn.files as i64),
+                        fmt_size(sn.bytes)
+                    )
+                };
                 let shown_m = text.elide_right(&meta, avail_w, 10.5, scale, FontRole::UiRegular);
                 draw_text_top(surf, text, &shown_m, tx, rr.y + px(24.0, scale), 10.5, scale, FontRole::UiRegular, pal.text_dim);
 
@@ -3127,6 +3705,11 @@ fn render_page_restore(
         }
     }
     // Pane 1 Header
+    let snap_hdr = if i18n::current_locale() == "en" {
+        format!("Snapshots ({})", state.versions.len())
+    } else {
+        format!("{} ({})", i18n::tr("Snapshot"), state.versions.len())
+    };
     draw_pane_header(
         surf,
         text,
@@ -3135,7 +3718,7 @@ fn render_page_restore(
         b1,
         left_rect,
         pane_hdr_h,
-        &format!("Snapshots ({})", state.versions.len()),
+        &snap_hdr,
     );
 
     // 2. Middle Pane: Breadcrumb + File Browser
@@ -3154,13 +3737,13 @@ fn render_page_restore(
 
     if flat.is_empty() {
         let msg = if !state.restore_filter.trim().is_empty() && state.filter_searching {
-            "Searching this snapshot..."
+            i18n::tr("Searching this snapshot...")
         } else if !state.restore_filter.trim().is_empty() {
-            "No files match your filter"
+            i18n::tr("No files match your filter")
         } else if state.versions.is_empty() {
-            "Pick a snapshot to browse files"
+            i18n::tr("Pick a snapshot to browse files")
         } else {
-            "Loading files..."
+            i18n::tr("Loading files...")
         };
         let mw = text.measure_width(msg, 11.5, scale, FontRole::UiRegular);
         draw_text_vcenter(
@@ -3185,9 +3768,9 @@ fn render_page_restore(
                 let is_sel = state.tree_selected.contains(&node.rel);
                 let is_hov = state.hover_hit == Some(UiHit::TreeRow(idx));
                 if is_sel {
-                    fill_rounded_rect(surf, rr, px(5.0, scale), pal.selected);
+                    fill_rounded_rect(surf, rr, pal.radius(5.0, scale), pal.selected);
                 } else if is_hov {
-                    fill_rounded_rect(surf, rr, px(5.0, scale), pal.hover_list);
+                    fill_rounded_rect(surf, rr, pal.radius(5.0, scale), pal.hover_list);
                 }
 
                 let ix = rr.x + px(6.0, scale) + (node.depth as i32) * indent_step;
@@ -3240,6 +3823,8 @@ fn render_page_restore(
                 let avail_w = (rr.x + rr.w - txt_x - size_w - px(6.0, scale)).max(20);
                 let disp_lbl = if filtering {
                     node.rel.replace('/', " › ")
+                } else if node.depth == 0 && (node.rel == "home" || node.rel == "root") {
+                    i18n::tr_dyn(&node.label).into_owned()
                 } else {
                     node.label.clone()
                 };
@@ -3270,11 +3855,18 @@ fn render_page_restore(
         }
     }
     let breadcrumb = if let (1, Some(rel)) = (state.tree_selected.len(), state.tree_selected.iter().next()) {
-        rel.replace("home", "Home").replace('/', " › ")
+        let home_lbl = i18n::t(MsgKey::Home);
+        if rel == "home" {
+            home_lbl.to_string()
+        } else if let Some(rest) = rel.strip_prefix("home/") {
+            format!("{home_lbl} › {}", rest.replace('/', " › "))
+        } else {
+            rel.replace('/', " › ")
+        }
     } else if state.tree_selected.len() > 1 {
-        format!("{} items selected", state.tree_selected.len())
+        localized_count_items(state.tree_selected.len())
     } else {
-        "Snapshot contents".to_string()
+        i18n::tr("Snapshot contents").to_string()
     };
     draw_pane_header(surf, text, pal, scale, b1, mid_rect, pane_hdr_h, &breadcrumb);
 
@@ -3291,7 +3883,7 @@ fn render_page_restore(
     if state.preview_text.is_empty() && state.preview_image.is_none() {
         let hint_lines = wrap_lines(
             text,
-            "Select a file or folder to view details and preview its contents.",
+            i18n::tr("Select a file or folder to view details and preview its contents."),
             11.5,
             scale,
             FontRole::UiRegular,
@@ -3332,7 +3924,7 @@ fn render_page_restore(
                 let final_h = dst_h.min(avail_h);
                 if final_h > 4 {
                     let mut bgra = vec![0u8; img.rgba.len()];
-                    for (src_px, dst_px) in img.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+                    for (src_px, dst_px) in img.rgba.as_chunks::<4>().0.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
                         dst_px[0] = src_px[2];
                         dst_px[1] = src_px[1];
                         dst_px[2] = src_px[0];
@@ -3352,7 +3944,7 @@ fn render_page_restore(
             }
         }
     }
-    draw_pane_header(surf, text, pal, scale, b1, right_rect, pane_hdr_h, "Preview");
+    draw_pane_header(surf, text, pal, scale, b1, right_rect, pane_hdr_h, i18n::tr("Preview"));
 
     y += split_h + px(10.0, scale);
 
@@ -3364,14 +3956,16 @@ fn render_page_restore(
     let mut by = bot_r.y + bot_pad;
 
     // Conflict policy row
-    let conf_lbl = "If a file already exists:";
+    let conf_lbl = i18n::tr("If a file already exists:");
     let conf_lw = text.measure_width(conf_lbl, 11.5, scale, FontRole::UiRegular) + px(10.0, scale);
     draw_text_vcenter(surf, text, conf_lbl, bx, by, combo_h, 11.5, scale, FontRole::UiRegular, pal.text_dim);
     let conf_rect = Rect::new(bx + conf_lw, by, (bw - conf_lw).max(120), combo_h);
-    let conf_text = CONFLICT_OPTIONS
-        .get(state.conflict_idx)
-        .map(|(_, t)| *t)
-        .unwrap_or(CONFLICT_OPTIONS[0].1);
+    let conf_text = i18n::tr(
+        CONFLICT_OPTIONS
+            .get(state.conflict_idx)
+            .map(|(_, t)| *t)
+            .unwrap_or(CONFLICT_OPTIONS[0].1),
+    );
     draw_combobox(
         surf,
         text,
@@ -3395,24 +3989,54 @@ fn render_page_restore(
     // Restore buttons row (prominent accent Restore selected + secondary actions)
     let can_mut = state.can_mutate();
     let orig_lbl = if state.tree_selected.is_empty() {
-        "Restore snapshot"
+        i18n::tr("Restore snapshot")
     } else {
-        "Restore selected"
+        i18n::tr("Restore selected")
     };
+    let to_lbl = i18n::tr("Restore to folder...");
+    let set_lbl = i18n::tr("Restore settings...");
     let btn_gap = px(8.0, scale);
-    let w_orig = px(144.0, scale).min((bw - btn_gap * 2) / 3);
-    let w_to = px(148.0, scale).min((bw - btn_gap * 2) / 3);
-    let w_set = px(154.0, scale).min(bw - w_orig - w_to - btn_gap * 2);
+    let mw_orig = (text.measure_width(orig_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale))
+        .max(px(144.0, scale));
+    let mw_to = (text.measure_width(to_lbl, 11.5, scale, FontRole::UiRegular) + px(22.0, scale))
+        .max(px(148.0, scale));
+    let mw_set = (text.measure_width(set_lbl, 11.5, scale, FontRole::UiRegular) + px(22.0, scale))
+        .max(px(154.0, scale));
+    let sum_btn_w = mw_orig + mw_to + mw_set + btn_gap * 2;
+    let (w_orig, w_to, w_set) = if sum_btn_w <= bw {
+        (mw_orig, mw_to, mw_set)
+    } else {
+        let avail_b = (bw - btn_gap * 2).max(90);
+        let w1 = (mw_orig * avail_b) / (mw_orig + mw_to + mw_set).max(1);
+        let w2 = (mw_to * avail_b) / (mw_orig + mw_to + mw_set).max(1);
+        (w1, w2, avail_b - w1 - w2)
+    };
 
     let b_orig = Rect::new(bx, by, w_orig, btn_h);
     let b_to = Rect::new(b_orig.x + b_orig.w + btn_gap, by, w_to, btn_h);
     let b_set = Rect::new(b_to.x + b_to.w + btn_gap, by, w_set, btn_h);
 
-    for (rect, label, is_primary, hit) in [
-        (b_orig, orig_lbl, true, UiHit::BtnRestoreOriginal),
-        (b_to, "Restore to folder...", false, UiHit::BtnRestoreToFolder),
-        (b_set, "Restore settings...", false, UiHit::BtnRestoreSettingsDate),
-    ] {
+    // While a restore runs, its Cancel button takes the place of the three actions.
+    let cancel_lbl = i18n::t(MsgKey::Cancel);
+    let b_cancel = Rect::new(
+        bx,
+        by,
+        (text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale))
+            .max(px(144.0, scale))
+            .min(bw),
+        btn_h,
+    );
+    let row: Vec<(Rect, &str, bool, UiHit)> = if state.restore_job {
+        vec![(b_cancel, cancel_lbl, true, UiHit::BtnCancelRestore)]
+    } else {
+        vec![
+            (b_orig, orig_lbl, true, UiHit::BtnRestoreOriginal),
+            (b_to, to_lbl, false, UiHit::BtnRestoreToFolder),
+            (b_set, set_lbl, false, UiHit::BtnRestoreSettingsDate),
+        ]
+    };
+    for (rect, label, is_primary, hit) in row {
+        let can_mut = can_mut || hit == UiHit::BtnCancelRestore;
         draw_button_sized(
             surf,
             text,
@@ -3483,11 +4107,11 @@ fn render_page_versions(
         scale,
         b1,
         area,
-        "Older versions",
-        Some("Each snapshot is a full copy of that date; unchanged files are shared automatically."),
+        i18n::tr("Older versions"),
+        Some(i18n::tr("Each snapshot is a full copy of that date; unchanged files are shared automatically.")),
         area.y,
     );
-    let card_rx = px(8.0, scale);
+    let card_rx = pal.radius(10.0, scale);
     let pad_x = px(16.0, scale);
     let pad_y = px(12.0, scale);
     let (_, _, h2_lh) = text.line_metrics(13.0, scale, FontRole::UiBold);
@@ -3503,20 +4127,31 @@ fn render_page_versions(
 
     let rx = ret_r.x + pad_x;
     let mut ry = ret_r.y + pad_y;
-    draw_text_top(surf, text, "Automatic retention", rx, ry, 13.0, scale, FontRole::UiBold, pal.heading);
-    let note = "Applied automatically after each backup";
+    let ret_title = i18n::tr("Automatic retention");
+    draw_text_top(surf, text, ret_title, rx, ry, 13.0, scale, FontRole::UiBold, pal.heading);
+    let note = i18n::tr("Applied automatically after each backup");
+    let ret_tw = text.measure_width(ret_title, 13.0, scale, FontRole::UiBold);
     let note_w = text.measure_width(note, 11.0, scale, FontRole::UiRegular);
-    if ret_r.w - pad_x * 2 > note_w + px(150.0, scale) {
+    if ret_r.w - pad_x * 2 > ret_tw + note_w + px(16.0, scale) {
         draw_text_top(surf, text, note, ret_r.x + ret_r.w - pad_x - note_w, ry + px(1.0, scale), 11.0, scale, FontRole::UiRegular, pal.text_dim);
     }
     ry += h2_lh + px(10.0, scale);
 
-    let keeps = [
-        ("Newest versions", format!("{} versions", state.settings.keep_last)),
-        ("One per day", format!("{} days", state.settings.keep_daily)),
-        ("One per week", format!("{} weeks", state.settings.keep_weekly)),
-        ("One per month", format!("{} months", state.settings.keep_monthly)),
-    ];
+    let keeps = if i18n::current_locale() == "en" {
+        [
+            (i18n::tr("Newest versions"), format!("{} versions", state.settings.keep_last)),
+            (i18n::tr("One per day"), format!("{} days", state.settings.keep_daily)),
+            (i18n::tr("One per week"), format!("{} weeks", state.settings.keep_weekly)),
+            (i18n::tr("One per month"), format!("{} months", state.settings.keep_monthly)),
+        ]
+    } else {
+        [
+            (i18n::tr("Newest versions"), state.settings.keep_last.to_string()),
+            (i18n::tr("One per day"), format!("{} {}", state.settings.keep_daily, i18n::tr("Days").to_lowercase())),
+            (i18n::tr("One per week"), format!("{} {}", state.settings.keep_weekly, i18n::tr("Weeks").to_lowercase())),
+            (i18n::tr("One per month"), state.settings.keep_monthly.to_string()),
+        ]
+    };
     let col_gap = px(20.0, scale);
     let col_w = (ret_r.w - pad_x * 2 - col_gap) / 2;
     let spin_w = px(124.0, scale).min((col_w / 2).max(px(90.0, scale)));
@@ -3565,10 +4200,15 @@ fn render_page_versions(
 
     // Top bar: Snapshot count + Filter input
     let visible = state.visible_versions();
-    let hist_title = format!("Snapshot history ({})", visible.len());
+    let hist_title = if i18n::current_locale() == "en" {
+        format!("Snapshot history ({})", visible.len())
+    } else {
+        format!("{} ({})", i18n::tr("History"), visible.len())
+    };
+    let hist_tw = text.measure_width(&hist_title, 13.0, scale, FontRole::UiBold);
     draw_text_vcenter(surf, text, &hist_title, tx, tbl_card.y, top_bar_h, 13.0, scale, FontRole::UiBold, pal.heading);
 
-    let search_w = px(210.0, scale).min((tw - px(160.0, scale)).max(px(120.0, scale)));
+    let search_w = px(210.0, scale).min((tw - hist_tw - px(16.0, scale)).max(px(120.0, scale)));
     let search_h = px(26.0, scale);
     let search_r = Rect::new(
         tbl_card.x + tbl_card.w - pad_x - search_w,
@@ -3584,7 +4224,7 @@ fn render_page_versions(
         b1,
         search_r,
         &state.versions_filter,
-        "Filter by date or status...",
+        i18n::tr("Filter by date or status..."),
         state.versions_filter_focused,
         state.hover_hit == Some(UiHit::VersionsSearchClear),
         |clr_r| {
@@ -3615,17 +4255,29 @@ fn render_page_versions(
     let hdr_y = tbl_card.y + top_bar_h;
     surf.fill_rect(tbl_card.x + b1, hdr_y, tbl_card.w - b1 * 2, b1, pal.line);
 
-    let col_res_w = px(102.0, scale);
-    let col_files_w = px(62.0, scale);
-    let col_size_w = px(78.0, scale);
-    let col_new_w = px(94.0, scale);
+    let st_comp_lbl = i18n::tr("Complete");
+    let st_unk_lbl = i18n::tr("Unknown");
+    let hdr_status = i18n::tr("Status");
+    let hdr_files = i18n::tr("Files");
+    let hdr_size = i18n::tr("Size");
+    let hdr_new = i18n::tr("New Data");
+    let col_res_w = px(102.0, scale)
+        .max(text.measure_width(st_comp_lbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale))
+        .max(text.measure_width(st_unk_lbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale))
+        .max(text.measure_width(hdr_status, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
+    let col_files_w = px(62.0, scale)
+        .max(text.measure_width(hdr_files, 11.0, scale, FontRole::UiBold) + px(12.0, scale));
+    let col_size_w = px(78.0, scale)
+        .max(text.measure_width(hdr_size, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
+    let col_new_w = px(94.0, scale)
+        .max(text.measure_width(hdr_new, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
     let col_date_w = (tw - col_res_w - col_files_w - col_size_w - col_new_w).max(px(130.0, scale));
     let cols = [
-        ("Date & Time", col_date_w),
-        ("Status", col_res_w),
-        ("Files", col_files_w),
-        ("Size", col_size_w),
-        ("New Data", col_new_w),
+        (i18n::tr("Date & Time"), col_date_w),
+        (hdr_status, col_res_w),
+        (hdr_files, col_files_w),
+        (hdr_size, col_size_w),
+        (hdr_new, col_new_w),
     ];
 
     let mut cx = tx;
@@ -3651,11 +4303,11 @@ fn render_page_versions(
 
     if visible.is_empty() {
         let empty = if !state.versions_filter.trim().is_empty() {
-            "No snapshots match your filter."
+            i18n::tr("No snapshots match your filter.")
         } else if state.versions_ready {
-            "No backups recorded on this destination yet."
+            i18n::tr("No backups recorded on this destination yet.")
         } else {
-            "Reading backup snapshots..."
+            i18n::tr("Reading backup snapshots...")
         };
         let ew = text.measure_width(empty, 12.0, scale, FontRole::UiRegular);
         draw_text_vcenter(
@@ -3671,6 +4323,8 @@ fn render_page_versions(
             pal.text_dim,
         );
     } else {
+        let latest_lbl = i18n::tr("Latest");
+        let latest_pill_w = text.measure_width(latest_lbl, 10.5, scale, FontRole::UiBold) + px(14.0, scale);
         let mut vry = body_clip.y + px(4.0, scale) - state.table_scroll;
         for orig_idx in visible {
             let sn = &state.versions[orig_idx];
@@ -3679,15 +4333,15 @@ fn render_page_versions(
                 let is_sel = state.table_selected == Some(orig_idx);
                 let is_hov = state.hover_hit == Some(UiHit::VersionTableRow(orig_idx));
                 if is_sel {
-                    fill_rounded_rect_bordered(surf, rr, px(6.0, scale), pal.selected, pal.accent_border, b1);
+                    fill_rounded_rect_bordered(surf, rr, pal.radius(6.0, scale), pal.selected, pal.accent_border, b1);
                 } else if is_hov {
-                    fill_rounded_rect(surf, rr, px(6.0, scale), pal.hover_list);
+                    fill_rounded_rect(surf, rr, pal.radius(6.0, scale), pal.hover_list);
                 }
 
                 // Column 0: Date & Time (+ Latest pill on orig_idx == 0)
                 let mut col_x = tx;
                 let date_str = fmt_vtime(sn.time, &sn.name);
-                let latest_w = if orig_idx == 0 { px(48.0, scale) } else { 0 };
+                let latest_w = if orig_idx == 0 { latest_pill_w + px(6.0, scale) } else { 0 };
                 let shown_d = text.elide_right(&date_str, (col_date_w - latest_w - px(8.0, scale)).max(24), 11.5, scale, FontRole::UiBold);
                 draw_text_vcenter(surf, text, &shown_d, col_x, rr.y, rr.h, 11.5, scale, FontRole::UiBold, pal.text);
                 if orig_idx == 0 {
@@ -3697,12 +4351,13 @@ fn render_page_versions(
                         draw_pill_badge(
                             surf,
                             text,
+                            pal,
                             scale,
                             b1,
                             col_x + dw + px(6.0, scale),
                             rr.y + (rr.h - bh) / 2,
                             bh,
-                            "Latest",
+                            latest_lbl,
                             pal.accent,
                             pal.accent_bg,
                             pal.accent_border,
@@ -3713,12 +4368,19 @@ fn render_page_versions(
 
                 // Column 1: Status Pill Badge
                 let (st_txt, st_fg, st_bg, st_bd) = match sn.status.as_str() {
-                    "ok" => ("Complete".to_string(), pal.good, pal.good_bg, pal.good_border),
-                    "warnings" => (format!("{} missing", sn.warnings), pal.amber, pal.amber_bg, pal.amber_border),
-                    _ => ("Unknown".to_string(), pal.text_dim, pal.chip_bg, pal.chip_border),
+                    "ok" => (st_comp_lbl.to_string(), pal.good, pal.good_bg, pal.good_border),
+                    "warnings" => {
+                        let s = if i18n::current_locale() == "en" {
+                            format!("{} missing", sn.warnings)
+                        } else {
+                            format!("{} — {}", sn.warnings, i18n::tr("Missing").to_lowercase())
+                        };
+                        (s, pal.amber, pal.amber_bg, pal.amber_border)
+                    }
+                    _ => (st_unk_lbl.to_string(), pal.text_dim, pal.chip_bg, pal.chip_border),
                 };
                 let bh = px(19.0, scale);
-                draw_pill_badge(surf, text, scale, b1, col_x, rr.y + (rr.h - bh) / 2, bh, &st_txt, st_fg, st_bg, st_bd);
+                draw_pill_badge(surf, text, pal, scale, b1, col_x, rr.y + (rr.h - bh) / 2, bh, &st_txt, st_fg, st_bg, st_bd);
                 col_x += col_res_w;
 
                 // Columns 2..4: Files, Size, New Data
@@ -3749,7 +4411,9 @@ fn render_page_versions(
     surf.fill_rect(tbl_card.x + b1, foot_y, tbl_card.w - b1 * 2, b1, pal.line);
 
     let inspect_en = state.table_selected_index().is_some();
-    let insp_w = px(130.0, scale);
+    let insp_lbl = i18n::tr("Browse files...");
+    let insp_w = (text.measure_width(insp_lbl, 11.5, scale, FontRole::UiRegular) + px(22.0, scale))
+        .max(px(130.0, scale));
     let insp_r = Rect::new(tx, foot_y + (footer_h - btn_h) / 2, insp_w, btn_h);
     draw_button_sized(
         surf,
@@ -3758,7 +4422,7 @@ fn render_page_versions(
         scale,
         b1,
         insp_r,
-        "Browse files...",
+        insp_lbl,
         11.5,
         false,
         inspect_en,
@@ -3772,7 +4436,9 @@ fn render_page_versions(
         enabled: inspect_en,
     });
 
-    let del_w = px(132.0, scale);
+    let del_lbl = i18n::tr("Delete version...");
+    let del_w = (text.measure_width(del_lbl, 11.5, scale, FontRole::UiBold) + px(22.0, scale))
+        .max(px(132.0, scale));
     let del_r = Rect::new(
         tbl_card.x + tbl_card.w - pad_x - del_w,
         foot_y + (footer_h - btn_h) / 2,
@@ -3789,7 +4455,7 @@ fn render_page_versions(
         scale,
         b1,
         del_r,
-        "Delete version...",
+        del_lbl,
         can_del,
         state.hover_hit == Some(UiHit::BtnDeleteVersion),
         state.pressed_hit == Some(UiHit::BtnDeleteVersion),
@@ -3871,6 +4537,7 @@ pub fn draw_text_vcenter(
 fn draw_pill_badge(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
+    pal: &Palette,
     scale: f32,
     b1: i32,
     x: i32,
@@ -3884,7 +4551,7 @@ fn draw_pill_badge(
     let tw = text.measure_width(label, 10.5, scale, FontRole::UiBold);
     let w = tw + px(14.0, scale);
     let r = Rect::new(x, y, w, h);
-    fill_rounded_rect_bordered(surf, r, h / 2, bg, border, b1);
+    fill_rounded_rect_bordered(surf, r, pal.radius(999.0, scale), bg, border, b1);
     draw_text_vcenter(surf, text, label, r.x + px(7.0, scale), r.y, r.h, 10.5, scale, FontRole::UiBold, fg);
 }
 
@@ -3898,7 +4565,7 @@ fn draw_chip(
     r: Rect,
     label: &str,
 ) {
-    fill_rounded_rect_bordered(surf, r, px(5.0, scale), pal.chip_bg, pal.chip_border, b1);
+    fill_rounded_rect_bordered(surf, r, pal.radius(5.0, scale), pal.chip_bg, pal.chip_border, b1);
     let shown = text.elide_right(label, (r.w - px(10.0, scale)).max(12), 11.0, scale, FontRole::UiRegular);
     let tw = text.measure_width(&shown, 11.0, scale, FontRole::UiRegular);
     draw_text_vcenter(
@@ -3942,7 +4609,13 @@ fn draw_pill_switch(
     } else {
         (r.x + pad) as f32 + knob_r
     };
-    let knob_col = if enabled { pal.toggle_knob } else { pal.text_dim };
+    let knob_col = if !enabled {
+        pal.text_dim
+    } else if checked {
+        pal.toggle_knob
+    } else {
+        pal.toggle_off_knob
+    };
     fill_circle_aa(surf, cx, cy, knob_r, knob_col);
 }
 
@@ -3964,6 +4637,37 @@ pub fn draw_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn draw_pill_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    b1: i32,
+    r: Rect,
+    label: &str,
+    default_btn: bool,
+    enabled: bool,
+    hover: bool,
+    pressed: bool,
+) {
+    draw_button_inner(
+        surf,
+        text,
+        pal,
+        scale,
+        b1,
+        r,
+        label,
+        11.5,
+        default_btn,
+        enabled,
+        hover,
+        pressed,
+        pal.radius(999.0, scale),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_button_sized(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -3978,7 +4682,39 @@ fn draw_button_sized(
     hover: bool,
     pressed: bool,
 ) {
-    let rx = px(6.0, scale);
+    draw_button_inner(
+        surf,
+        text,
+        pal,
+        scale,
+        b1,
+        r,
+        label,
+        font_px,
+        default_btn,
+        enabled,
+        hover,
+        pressed,
+        pal.radius(6.0, scale),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button_inner(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    b1: i32,
+    r: Rect,
+    label: &str,
+    font_px: f32,
+    default_btn: bool,
+    enabled: bool,
+    hover: bool,
+    pressed: bool,
+    rx: i32,
+) {
     let (bg, border, fg, role) = if default_btn && enabled {
         let b = if pressed {
             pal.accent_pressed
@@ -3987,7 +4723,7 @@ fn draw_button_sized(
         } else {
             pal.accent
         };
-        (b, b, (0xff, 0xff, 0xff), FontRole::UiBold)
+        (b, b, pal.accent_ink, FontRole::UiBold)
     } else {
         let b = if !enabled {
             pal.box_disabled_bg
@@ -4028,7 +4764,7 @@ fn draw_danger_button(
     hover: bool,
     pressed: bool,
 ) {
-    let rx = px(6.0, scale);
+    let rx = pal.radius(6.0, scale);
     let (bg, border, fg) = if !enabled {
         (pal.box_disabled_bg, pal.button_border_disabled, pal.text_disabled)
     } else if pressed {
@@ -4068,15 +4804,16 @@ pub fn draw_checkbox(
             pal.window,
         )
     } else if checked {
-        (if hover { pal.accent_hover } else { pal.accent }, pal.accent, (0xff, 0xff, 0xff))
+        let fill = if hover { pal.accent_hover } else { pal.accent };
+        (fill, pal.accent, nfua_common_rs::theme::contrast_ink(fill))
     } else {
         (
             pal.box_ctrl_bg,
             if hover { pal.accent } else { pal.box_border },
-            (0xff, 0xff, 0xff),
+            pal.accent_ink,
         )
     };
-    fill_rounded_rect_bordered(surf, br, px(4.0, scale), fill, border, b1);
+    fill_rounded_rect_bordered(surf, br, pal.radius(4.0, scale), fill, border, b1);
     if checked {
         draw_checkmark(surf, br.x, br.y, box_sz, (scale * 1.8).max(1.5), check_col);
     }
@@ -4157,7 +4894,7 @@ pub fn draw_spinbox(
     up_pressed: bool,
     dn_pressed: bool,
 ) -> (Rect, Rect) {
-    let rx = px(6.0, scale);
+    let rx = pal.radius(6.0, scale);
     let bw = px(22.0, scale);
     let bg = if enabled { pal.field } else { pal.box_disabled_bg };
     let border = if focused && enabled {
@@ -4199,7 +4936,7 @@ pub fn draw_spinbox(
             (up_r.w - b1 * 4).max(2),
             (up_r.h - b1 * 3).max(2),
         );
-        fill_rounded_rect(surf, ir, px(3.0, scale), up_bg);
+        fill_rounded_rect(surf, ir, pal.radius(3.0, scale), up_bg);
     }
     if enabled && (dn_hover || dn_pressed) {
         let ir = Rect::new(
@@ -4208,7 +4945,7 @@ pub fn draw_spinbox(
             (dn_r.w - b1 * 4).max(2),
             (dn_r.h - b1 * 3).max(2),
         );
-        fill_rounded_rect(surf, ir, px(3.0, scale), dn_bg);
+        fill_rounded_rect(surf, ir, pal.radius(3.0, scale), dn_bg);
     }
 
     let div_col = if enabled { pal.line } else { pal.button_border_disabled };
@@ -4256,7 +4993,7 @@ pub fn draw_combobox(
     } else {
         pal.field_border
     };
-    fill_rounded_rect_bordered(surf, r, px(6.0, scale), bg, border, b1);
+    fill_rounded_rect_bordered(surf, r, pal.radius(6.0, scale), bg, border, b1);
     let fg = if enabled { pal.field_text } else { pal.text_disabled };
     let arrow_w = px(20.0, scale);
     let shown = text.elide_right(val_text, (r.w - arrow_w - px(12.0, scale)).max(16), 11.5, scale, FontRole::UiRegular);
@@ -4301,7 +5038,7 @@ fn draw_text_input_placeholder(
 ) {
     let border = if focused { pal.field_border_focus } else { pal.field_border };
     let stroke = if focused { (b1 * 2).min(px(2.0, scale)).max(1) } else { b1 };
-    fill_rounded_rect_bordered(surf, r, px(6.0, scale), pal.field, border, stroke);
+    fill_rounded_rect_bordered(surf, r, pal.radius(6.0, scale), pal.field, border, stroke);
     let tx = r.x + px(8.0, scale);
     let max_w = (r.w - px(16.0, scale)).max(10);
     if val.is_empty() && !placeholder.is_empty() {
@@ -4312,18 +5049,22 @@ fn draw_text_input_placeholder(
         }
         return;
     }
-    let display = if password_mask {
-        "•".repeat(val.chars().count())
+    let bullets;
+    let display: &str = if password_mask {
+        bullets = "•".repeat(val.chars().count());
+        &bullets
     } else {
-        val.to_string()
+        val
     };
-    let shown = text.elide_right(&display, max_w, 11.5, scale, FontRole::UiRegular);
+    let mut shown = text.elide_right(display, max_w, 11.5, scale, FontRole::UiRegular);
     draw_text_vcenter(surf, text, &shown, tx, r.y, r.h, 11.5, scale, FontRole::UiRegular, pal.field_text);
     if focused {
         let cw = text.measure_width(&shown, 11.5, scale, FontRole::UiRegular);
         let cx = (tx + cw).min(r.x + r.w - px(6.0, scale));
         surf.fill_rect(cx, r.y + px(5.0, scale), b1.max(1), (r.h - px(10.0, scale)).max(4), pal.field_text);
     }
+    // A shown password must not linger in a freed buffer.
+    crate::secret::wipe_string(&mut shown);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4342,7 +5083,7 @@ fn draw_search_input<F: FnMut(Rect)>(
 ) {
     let border = if focused { pal.field_border_focus } else { pal.field_border };
     let stroke = if focused { (b1 * 2).min(px(2.0, scale)).max(1) } else { b1 };
-    fill_rounded_rect_bordered(surf, r, px(6.0, scale), pal.field, border, stroke);
+    fill_rounded_rect_bordered(surf, r, pal.radius(6.0, scale), pal.field, border, stroke);
 
     let ic_sz = px(12.0, scale);
     draw_icon_search(
@@ -4374,7 +5115,7 @@ fn draw_search_input<F: FnMut(Rect)>(
         }
         let clr_r = Rect::new(r.x + r.w - clr_w - px(2.0, scale), r.y + px(3.0, scale), clr_w, r.h - px(6.0, scale));
         if clear_hover {
-            fill_rounded_rect(surf, clr_r, px(4.0, scale), pal.hover);
+            fill_rounded_rect(surf, clr_r, pal.radius(4.0, scale), pal.hover);
         }
         surf.draw_x_mark(clr_r.x, clr_r.y, clr_r.w, clr_r.h, px(5.0, scale), b1.max(1), pal.text_dim);
         on_clear_rect(clr_r);
@@ -4431,7 +5172,9 @@ fn draw_vscrollbar(
 // =========================================================================
 
 #[inline]
-fn blend_px(buf: &mut [u8], stride: usize, bw: i32, bh: i32, px: i32, py: i32, rgb: Rgb, alpha: f32) {
+fn blend_px(buf: &mut [u8], stride: usize, size: (i32, i32), pos: (i32, i32), rgb: Rgb, alpha: f32) {
+    let (bw, bh) = size;
+    let (px, py) = pos;
     if px < 0 || py < 0 || px >= bw || py >= bh || alpha <= 0.002 {
         return;
     }
@@ -4501,7 +5244,7 @@ pub fn stroke_rounded_rect(surf: &mut ShmSurface, r: Rect, rx: i32, stroke: i32,
                 let inner = (0.5 - (d + sf)).clamp(0.0, 1.0);
                 let a = (outer - inner).clamp(0.0, 1.0);
                 if a > 0.002 {
-                    blend_px(buf, stride, bw, bh, px, py, border, a);
+                    blend_px(buf, stride, (bw, bh), (px, py), border, a);
                 }
             }
         }
@@ -4583,7 +5326,7 @@ pub fn fill_rounded_rect_bordered(
                     continue;
                 }
                 if st == 0 {
-                    blend_px(buf, stride, bw, bh, px, py, fill, outer);
+                    blend_px(buf, stride, (bw, bh), (px, py), fill, outer);
                 } else {
                     let inner = (0.5 - (d + sf)).clamp(0.0, 1.0);
                     let col = if inner >= 0.996 {
@@ -4593,7 +5336,7 @@ pub fn fill_rounded_rect_bordered(
                     } else {
                         mix_rgb(border, fill, inner)
                     };
-                    blend_px(buf, stride, bw, bh, px, py, col, outer);
+                    blend_px(buf, stride, (bw, bh), (px, py), col, outer);
                 }
             }
         }
@@ -4616,7 +5359,7 @@ fn fill_circle_aa(surf: &mut ShmSurface, cx: f32, cy: f32, r: f32, rgb: Rgb) {
             let dist = dx.hypot(dy);
             let a = (r + 0.5 - dist).clamp(0.0, 1.0);
             if a > 0.002 {
-                blend_px(buf, stride, bw, bh, px, py, rgb, a);
+                blend_px(buf, stride, (bw, bh), (px, py), rgb, a);
             }
         }
     }
@@ -4640,7 +5383,7 @@ fn stroke_circle_aa(surf: &mut ShmSurface, cx: f32, cy: f32, r: f32, thick: f32,
             let dist = (dx.hypot(dy) - r).abs();
             let a = (half + 0.5 - dist).clamp(0.0, 1.0);
             if a > 0.002 {
-                blend_px(buf, stride, bw, bh, px, py, rgb, a);
+                blend_px(buf, stride, (bw, bh), (px, py), rgb, a);
             }
         }
     }
@@ -4674,7 +5417,7 @@ fn draw_line_aa(surf: &mut ShmSurface, x0: f32, y0: f32, x1: f32, y1: f32, thick
             let dist = dx.hypot(dy);
             let a = (half + 0.5 - dist).clamp(0.0, 1.0);
             if a > 0.002 {
-                blend_px(buf, stride, bw, bh, px, py, rgb, a);
+                blend_px(buf, stride, (bw, bh), (px, py), rgb, a);
             }
         }
     }
@@ -4891,6 +5634,32 @@ fn draw_icon_chevron_right(surf: &mut ShmSurface, cx: i32, cy: i32, sz: i32, rgb
     let w = sz as f32 * 0.25;
     draw_line_aa(surf, fcx - w, fcy - h, fcx + w, fcy, stroke, rgb);
     draw_line_aa(surf, fcx + w, fcy, fcx - w, fcy + h, stroke, rgb);
+}
+
+fn draw_icon_home_profile(surf: &mut ShmSurface, cx: i32, cy: i32, sz: i32, rgb: Rgb, stroke: f32) {
+    let fcx = cx as f32;
+    let fcy = cy as f32;
+    let r = sz as f32 * 0.44;
+    let roof = [
+        (fcx - r, fcy - r * 0.05),
+        (fcx, fcy - r * 0.90),
+        (fcx + r, fcy - r * 0.05),
+    ];
+    draw_polyline_aa(surf, &roof, false, stroke, rgb);
+    let walls = [
+        (fcx - r * 0.72, fcy - r * 0.25),
+        (fcx - r * 0.72, fcy + r * 0.85),
+        (fcx + r * 0.72, fcy + r * 0.85),
+        (fcx + r * 0.72, fcy - r * 0.25),
+    ];
+    draw_polyline_aa(surf, &walls, false, stroke, rgb);
+    let door = [
+        (fcx - r * 0.24, fcy + r * 0.85),
+        (fcx - r * 0.24, fcy + r * 0.22),
+        (fcx + r * 0.24, fcy + r * 0.22),
+        (fcx + r * 0.24, fcy + r * 0.85),
+    ];
+    draw_polyline_aa(surf, &door, false, stroke * 0.9, rgb);
 }
 
 fn draw_icon_chevron_down(surf: &mut ShmSurface, cx: i32, cy: i32, sz: i32, rgb: Rgb, stroke: f32) {

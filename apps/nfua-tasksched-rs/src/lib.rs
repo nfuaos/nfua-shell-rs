@@ -1,6 +1,7 @@
 //! NFUA OS Task Scheduler (`nfua-tasksched-rs`) — 1:1 native Rust rewrite of `nfua-tasksched`.
 
 mod dialogs;
+mod i18n;
 mod model;
 mod sched;
 mod theme_ts;
@@ -226,10 +227,12 @@ fn list_tasks(as_json: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
 }
 
 fn __nfua_orig_main() {
+    crate::i18n::reload();
     // `env::args()` panics on a non-UTF-8 argument; decode lossily instead.
     let mut args: Vec<String> = env::args_os()
         .skip(1)

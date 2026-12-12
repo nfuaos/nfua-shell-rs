@@ -2,6 +2,9 @@
 //!
 //! No passive grab fires then, but raw XInput2 events still reach the root window. A press that also
 //! arrives as an ordinary key event is dropped here, so every press counts exactly once.
+//!
+//! The layout switcher of [`crate::keyboard`] needs raw presses, releases and button presses on the
+//! same window and device set; one selection here serves both, so neither turns the other's off.
 
 use std::collections::VecDeque;
 
@@ -13,7 +16,12 @@ const XI_ALL_MASTER_DEVICES: u16 = 1;
 
 #[derive(Debug, Default)]
 pub struct RawKeys {
+    /// Raw presses are wanted by a hotkey.
     watching: bool,
+    /// Raw presses, releases and button presses are wanted by the layout switcher.
+    switching: bool,
+    /// The mask the server has now.
+    selected: XIEventMask,
     /// Raw presses whose ordinary event may still be queued behind them.
     waiting: VecDeque<KeyPressEvent>,
     /// Keycode and time of the last press handed out by [`Self::take`].
@@ -21,9 +29,33 @@ pub struct RawKeys {
 }
 
 impl RawKeys {
-    /// Start or stop watching raw key presses. Nothing is watched without a hotkey that needs it.
+    /// Start or stop watching raw key presses for hotkeys. Nothing is watched without a hotkey that needs
+    /// it (or the layout switcher).
     pub fn watch(&mut self, conn: &RustConnection, root: Window, on: bool) {
-        if on == self.watching {
+        self.select(conn, root, on, self.switching);
+    }
+
+    /// Start or stop the raw events of the layout switcher.
+    pub fn watch_switch(&mut self, conn: &RustConnection, root: Window, on: bool) {
+        self.select(conn, root, self.watching, on);
+    }
+
+    /// The one XI2 selection both users share.
+    pub fn mask_for(hotkeys: bool, switch: bool) -> XIEventMask {
+        let mut mask = XIEventMask::default();
+        if hotkeys || switch {
+            mask |= XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+        }
+        if switch {
+            mask |= XIEventMask::RAW_BUTTON_PRESS;
+        }
+        mask
+    }
+
+    fn select(&mut self, conn: &RustConnection, root: Window, hotkeys: bool, switch: bool) {
+        let mask = Self::mask_for(hotkeys, switch);
+        if mask == self.selected {
+            (self.watching, self.switching) = (hotkeys, switch);
             return;
         }
         // Before XInput 2.1 grabs hide raw events too.
@@ -31,23 +63,35 @@ impl RawKeys {
         if version.is_none_or(|v| (v.major_version, v.minor_version) < (2, 1)) {
             return;
         }
-        let mask = if on { XIEventMask::RAW_KEY_PRESS } else { XIEventMask::default() };
-        let mask = xinput::EventMask { deviceid: XI_ALL_MASTER_DEVICES, mask: vec![mask] };
-        if xinput::xi_select_events(conn, root, &[mask]).is_ok_and(|c| c.check().is_ok()) {
-            self.watching = on;
+        let sel = xinput::EventMask { deviceid: XI_ALL_MASTER_DEVICES, mask: vec![mask] };
+        if xinput::xi_select_events(conn, root, &[sel]).is_ok_and(|c| c.check().is_ok()) {
+            (self.watching, self.switching, self.selected) = (hotkeys, switch, mask);
         }
+    }
+
+    /// Raw events for the layout switcher are selected.
+    pub fn switching(&self) -> bool {
+        self.switching
     }
 
     pub fn watching(&self) -> bool {
         self.watching
     }
 
-    /// Remember a raw press with the modifiers held now.
+    /// Raw events of any kind are selected now.
+    pub fn selected(&self) -> bool {
+        self.selected != XIEventMask::default()
+    }
+
+    /// Remember a raw press with `state`, the modifiers that were down when it happened (taken from
+    /// the raw event stream, in event order). Returns the server's modifier mask now (low 8 bits),
+    /// which callers only use to forget modifier keys whose release was missed.
     ///
     /// The server queues both events of one press together, so this round trip also guarantees that
     /// the ordinary one, if there is any, has arrived before the event queue runs dry.
-    pub fn press(&mut self, conn: &RustConnection, root: Window, detail: u8, time: u32) {
-        let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else { return };
+    pub fn press(&mut self, conn: &RustConnection, root: Window, detail: u8, time: u32, state: u16) -> Option<u16> {
+        let p = conn.query_pointer(root).ok().and_then(|c| c.reply().ok())?;
+        let now = u16::from(p.mask) & 0xff;
         self.waiting.push_back(KeyPressEvent {
             response_type: KEY_PRESS_EVENT,
             detail,
@@ -60,9 +104,10 @@ impl RawKeys {
             root_y: p.root_y,
             event_x: p.root_x,
             event_y: p.root_y,
-            state: p.mask,
+            state: state.into(),
             same_screen: true,
         });
+        Some(now)
     }
 
     /// An ordinary press arrived. `false` when it was handled as a raw one before: a frozen keyboard
@@ -108,5 +153,17 @@ mod tests {
         assert!(raw.ordinary(23, 260), "the next press is a new one");
         assert_eq!(raw.take().map(|k| (k.detail, k.time)), Some((9, 180)));
         assert!(raw.take().is_none());
+    }
+
+    #[test]
+    fn one_selection_serves_hotkeys_and_the_layout_switcher() {
+        assert_eq!(RawKeys::mask_for(false, false), XIEventMask::default());
+        assert_eq!(
+            RawKeys::mask_for(true, false),
+            XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE
+        );
+        let all = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE | XIEventMask::RAW_BUTTON_PRESS;
+        assert_eq!(RawKeys::mask_for(false, true), all);
+        assert_eq!(RawKeys::mask_for(true, true), all, "the switcher never drops the hotkeys' presses");
     }
 }

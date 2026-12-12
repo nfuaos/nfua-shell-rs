@@ -130,6 +130,11 @@ fn setup_sandbox(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     fs::create_dir_all(cfg.join("nfua/settings")).unwrap();
     fs::create_dir_all(data.join("nfua/bench")).unwrap();
     fs::create_dir_all(&rt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     fs::write(
         cfg.join("nfua/shell/theme.json"),
@@ -253,7 +258,11 @@ fn test_cli_hooks_and_list_pages_contract() {
     let bu = run(&["--bench-update"]);
     assert!(bu.status.success());
     let bj: Value = serde_json::from_slice(&bu.stdout).unwrap();
-    assert!(bj["parse_ms"].as_f64().unwrap_or(9999.0) < 500.0);
+    // The dpkg/list scan stays fast; the count itself comes from APT's own simulation.
+    assert!(bj["scan_ms"].as_f64().unwrap_or(9999.0) < 500.0);
+    assert!(bj["pending_updates"].is_u64());
+    let src = bj["source"].as_str().unwrap_or("");
+    assert!(src.starts_with("apt-get -s") || src.starts_with("package lists"), "{src}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -269,6 +278,8 @@ fn test_settings_pages_shots_and_live_xtest_interaction() {
     // 1. Verify all major 200% HiDPI page renders via --shot (Dark + Light)
     for (flag, val, fname) in [
         ("--page", "home", "home.png"),
+        ("--page", "display", "display.png"),
+        ("--page", "language", "language.png"),
         ("--page", "background", "bg.png"),
         ("--page", "colours", "colours.png"),
         ("--page", "themes-icons", "themes.png"),
@@ -477,13 +488,33 @@ fn saved_per_monitor_layout_is_planned_and_never_applied_in_a_harness() {
     assert!(
         plan.contains(
             "xrandr --output DP-1 --mode 3840x2160 --rate 60.00 --scale 1x1 --pos 0x0 \
-             --output HDMI-1 --mode 1920x1080 --rate 60.00 --scale 2x2 --pos 3840x0 --panning 3840x2160+3840+0"
+             --output HDMI-1 --mode 1920x1080 --rate 60.00 --scale 2x2 --filter bilinear --pos 3840x0 \
+             --panning 3840x2160+3840+0"
         ),
         "{plan}"
     );
     fake("3840x2160+3840+0");
-    assert!(run(&["--apply-display-mode", "--dry-run"]).starts_with("Already shown"));
+    let same = run(&["--apply-display-mode", "--dry-run"]);
+    assert!(same.starts_with("Dry run: already at saved display mode") && same.contains("zero HDMI re-sync"), "{same}");
+    // Mixed scales are set up by the session: the Xorg snippet is not offered for them.
+    assert!(run(&["--sync-display-xorg", "--dry-run"]).is_empty());
     assert!(run(&["--apply-display-mode"]).starts_with("Refused"));
+
+    // Native mode: both monitors 1:1 is exactly what is wanted, so the sign-in switches nothing,
+    // and nothing would ever scale or filter the main display.
+    fs::write(root.join("home/.config/nfua/shell/display-scales.json"), r#"{"version":1,"mode":"native"}"#).unwrap();
+    fake("1920x1080+3840+0");
+    let native = run(&["--apply-display-mode", "--dry-run"]);
+    assert!(native.starts_with("Dry run: already at saved display mode") && native.contains("zero HDMI re-sync"), "{native}");
+    fake("3840x2160+3840+0");
+    let back = run(&["--apply-display-mode", "--dry-run"]);
+    assert!(back.contains("--output DP-1 --mode 3840x2160 --rate 60.00 --scale 1x1 --pos 0x0"), "{back}");
+    assert!(back.contains("--output HDMI-1 --mode 1920x1080 --rate 60.00 --scale 1x1 --pos 3840x0 --panning 0x0"), "{back}");
+    // One native monitor: the request the helper would get, nothing sent.
+    fs::write(&saved, format!(r#"{{"backend":"nvidia","monitors":[{}]}}"#, entry("DP-1", 3840, 2160, 2.0, 0).replace("60.0", "143.99"))).unwrap();
+    let sync = run(&["--sync-display-xorg", "--dry-run"]);
+    assert!(sync.starts_with("Dry-run: would call io.github.nfuaos.Gpu1.ApplyDisplayXorg("), "{sync}");
+    assert!(sync.contains(r#""driver":"nvidia""#) && sync.contains(r#""output":"DP-1""#) && sync.contains(r#""rate":143.99"#), "{sync}");
     let calls = fs::read_to_string(&log).unwrap();
     assert!(calls.lines().all(|l| l.starts_with("--verbose")), "only reads: {calls}");
     fs::remove_dir_all(&root).unwrap();
@@ -633,5 +664,53 @@ fn test_mouse_properties_independent_instance_and_tabs() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// `--hdr-session-command PROGRAM ARGS…`: the program's own flags (`-h`, `--help`,
+/// `--sync-display-xorg`) never reach Settings, and with HDR off the answer is a JSON descriptor
+/// with nothing to run (no display is even probed: `DISPLAY` points nowhere).
+#[test]
+fn hdr_session_command_owns_the_program_arguments_and_is_inert_while_off() {
+    let (tmp, cfg, data, rt, sock) = setup_sandbox("hdrcmd");
+    let bin = env!("CARGO_BIN_EXE_nfua-settings-rs");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("NFUA_SETTINGS_SERVER", &sock)
+            .env("NFUA_SETTINGS_DRY_RUN", "1")
+            .env("DISPLAY", ":339")
+            .output()
+            .expect("run bin")
+    };
+    for args in [
+        &["--hdr-session-command", "game", "-h"][..],
+        &["--hdr-session-command", "game", "-w", "2560", "-h", "1440", "--help", "--sync-display-xorg", "--version"][..],
+    ] {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let j: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{args:?} printed no JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)));
+        assert_eq!(j["enabled"], false);
+        assert_eq!(j["ready"], false);
+        assert_eq!(j["argv"], serde_json::json!([]));
+        assert_eq!(j["reason"], "HDR is off. Turn on Use HDR in Settings, Display.");
+    }
+    // Turned on in the stand-in config: still nothing runnable without a display, gamescope, or
+    // an HDR10 panel, and the reason says which.
+    fs::write(cfg.join("nfua/settings/hdr.json"), r#"{"enabled":true}"#).unwrap();
+    let j: Value = serde_json::from_slice(&run(&["--hdr-session-command", "game", "-h"]).stdout).unwrap();
+    assert_eq!(j["enabled"], true);
+    if j["ready"] == false {
+        assert_eq!(j["argv"], serde_json::json!([]));
+        assert!(j["reason"].is_string());
+    }
+    // And `--help` lists it.
+    let help = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    assert!(help.contains("--hdr-session-command [PROGRAM ARGS...]"), "{help}");
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -34,8 +34,10 @@ struct CachedIcon {
     rgba: Vec<u8>,
 }
 
+type IconKey = (Glyph, i32, bool, bool, (u8, u8, u8));
+
 pub struct IconCache {
-    map: HashMap<(Glyph, i32, bool, bool), CachedIcon>,
+    map: HashMap<IconKey, CachedIcon>,
 }
 
 impl IconCache {
@@ -61,7 +63,7 @@ impl IconCache {
         enabled: bool,
     ) {
         let sz = size.max(8);
-        let key = (glyph, sz, pal.light, enabled);
+        let key = (glyph, sz, pal.light, enabled, pal.accent);
         let icon = self
             .map
             .entry(key)
@@ -496,7 +498,7 @@ fn render_icon(glyph: Glyph, size: i32, pal: &Palette, enabled: bool) -> CachedI
         }
         Glyph::Help => {
             c.fill_circle(8.0 * u, 8.0 * u, 6.6 * u, accent);
-            let w = (255, 255, 255);
+            let w = if enabled { pal.on_accent } else { pal.glyph_dim };
             let lw = (1.4 * u).max(1.2);
             c.draw_line(6.2 * u, 5.6 * u, 7.2 * u, 4.4 * u, lw, w);
             c.draw_line(7.2 * u, 4.4 * u, 9.0 * u, 4.4 * u, lw, w);
@@ -549,7 +551,7 @@ fn render_icon(glyph: Glyph, size: i32, pal: &Palette, enabled: bool) -> CachedI
     }
 
     if !enabled && matches!(glyph, Glyph::Service | Glyph::Shield) {
-        for px in c.rgba.chunks_exact_mut(4) {
+        for px in c.rgba.as_chunks_mut::<4>().0 {
             px[3] = ((px[3] as u32 * 110) / 255) as u8;
         }
     }

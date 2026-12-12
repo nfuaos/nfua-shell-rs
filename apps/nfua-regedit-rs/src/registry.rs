@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ pub const HEADER: &str = "NFUA Registry Editor Version 1.0";
 
 pub type KeyPath = Vec<String>;
 pub type RegOp = (KeyPath, String, Option<Val>);
+pub type UndoPlanResult = Result<(Option<JournalEntry>, Vec<RegOp>, Vec<JournalRow>), RegError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreId {
@@ -145,39 +147,403 @@ pub fn parse_path(text: &str) -> KeyPath {
     parts
 }
 
-/// Strict read-only session gate:
-/// - `NFUA_REGEDIT_READONLY=1` always forces read-only.
-/// - Any `CLAUDE*`, `ANTIGRAVITY_*`, `AGY_*`, or `NFUA_AUTOMATION` variable in THIS process's
-///   own environment on the real session bus (or when `DBUS_SESSION_BUS_ADDRESS` is unset)
-///   enforces read-only mode so automated agent sessions never mutate real desktop settings.
-/// - A private test bus (not containing `/run/user/<uid>/bus`) stays writable for tests.
-pub fn session_guard() -> Option<String> {
-    if env::var("NFUA_REGEDIT_READONLY")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-    {
-        return Some("Started read-only (NFUA_REGEDIT_READONLY).".into());
+/// Maximum `.reg` import file size (8 MiB) to prevent memory exhaustion on huge/special files.
+pub const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a `.reg` import file safely: require a regular file and enforce [`MAX_IMPORT_BYTES`].
+pub fn read_import_file(path: &Path) -> Result<String, RegError> {
+    let meta = fs::metadata(path).map_err(|e| RegError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(RegError::Refused(
+            format!("{}: not a regular file.", path.display()),
+            None,
+        ));
     }
-    let has_agent_env = env::vars().any(|(k, v)| {
-        !v.is_empty()
-            && (k.starts_with("CLAUDE")
-                || k.starts_with("ANTIGRAVITY_")
-                || k.starts_with("AGY_")
-                || (k == "NFUA_AUTOMATION" && v != "0"))
-    });
-    if !has_agent_env {
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(RegError::Refused(
+            format!(
+                "{}: import file is too large (max {} MiB).",
+                path.display(),
+                MAX_IMPORT_BYTES / (1024 * 1024)
+            ),
+            None,
+        ));
+    }
+    let file = File::open(path).map_err(|e| RegError::Io(e.to_string()))?;
+    let opened_meta = file.metadata().map_err(|e| RegError::Io(e.to_string()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(RegError::Refused(
+            format!("{}: not a regular file.", path.display()),
+            None,
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(MAX_IMPORT_BYTES) as usize).saturating_add(1));
+    file.take(MAX_IMPORT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| RegError::Io(e.to_string()))?;
+    if (buf.len() as u64) > MAX_IMPORT_BYTES {
+        return Err(RegError::Refused(
+            format!(
+                "{}: import file is too large (max {} MiB).",
+                path.display(),
+                MAX_IMPORT_BYTES / (1024 * 1024)
+            ),
+            None,
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| RegError::Bad(BadValue(format!("{}: not valid UTF-8.", path.display()))))
+}
+
+/// Built-in agent-session, vendor-credential and tool-family prefixes (hashed, see `agent_gate`).
+fn is_builtin_agent_key(k: &str) -> bool {
+    nfua_common_rs::agent_gate::is_secret_env_key(k.as_bytes())
+        || nfua_common_rs::agent_gate::is_family_env_key(k.as_bytes())
+}
+
+fn automation_prefixes() -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut cand = vec![PathBuf::from("/usr/share/nfua/automation.txt")];
+    if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
+        if !over.is_empty() {
+            cand.push(PathBuf::from(over));
+        }
+    }
+    for path in cand {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                let body = line.split('#').next().unwrap_or("").trim();
+                if let Some(rest) = body.strip_prefix("prefix ") {
+                    let p = rest.trim();
+                    if !p.is_empty() && !prefixes.iter().any(|x| x == p) {
+                        prefixes.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    prefixes
+}
+
+fn env_vars_have_agent<'a, I>(vars: I, extra_prefixes: &[String]) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    for (k, v) in vars {
+        if v.is_empty() {
+            continue;
+        }
+        if (k == "NFUA_AUTOMATION" && v != "0")
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
+            return true;
+        }
+        if is_builtin_agent_key(k) || extra_prefixes.iter().any(|p| k.starts_with(p.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_blob_has_agent(data: &[u8], extra_prefixes: &[String]) -> bool {
+    let mut pairs = Vec::new();
+    for entry in data.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        let (k, v) = s.split_once('=').unwrap_or((s.as_ref(), ""));
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    env_vars_have_agent(
+        pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        extra_prefixes,
+    )
+}
+
+fn is_user_systemd(base: &Path) -> bool {
+    let Ok(stat) = fs::read_to_string(base.join("stat")) else {
+        return false;
+    };
+    let Some((comm_part, after)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    let comm = comm_part.split_once('(').map(|(_, c)| c).unwrap_or("");
+    let ppid = after
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    if ppid != 1 || comm != "systemd" {
+        return false;
+    }
+    let Ok(cmd) = fs::read(base.join("cmdline")) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
+    args.len() >= 2
+        && (args[0] == b"/usr/lib/systemd/systemd" || args[0] == b"/lib/systemd/systemd")
+        && args[1] == b"--user"
+}
+
+pub fn in_automation_strict() -> bool {
+    if paths::in_automation() {
+        return true;
+    }
+    let extra = automation_prefixes();
+    if env::vars().any(|(k, v)| env_vars_have_agent([(k.as_str(), v.as_str())], &extra)) {
+        return true;
+    }
+    // Fail-closed ancestor /proc/<ppid>/environ walk stopping cleanly at PID 1 or systemd --user.
+    // SAFETY: `getppid()` and `geteuid()` have no preconditions.
+    let mut pid = unsafe { libc::getppid() };
+    // SAFETY: `geteuid()` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if pid <= 0 {
+        return true;
+    }
+    let mut seen = std::collections::HashSet::new();
+    while pid > 1 {
+        if !seen.insert(pid) || seen.len() >= 128 {
+            return true;
+        }
+        let base = Path::new("/proc").join(pid.to_string());
+        match fs::read(base.join("environ")) {
+            Ok(data) => {
+                if env_blob_has_agent(&data, &extra) {
+                    return true;
+                }
+            }
+            Err(_) => {
+                if uid == 0 {
+                    return true;
+                }
+                if is_user_systemd(&base) {
+                    return false;
+                }
+                match fs::metadata(&base) {
+                    Ok(meta) if meta.uid() == uid => return true,
+                    Err(_) => return true,
+                    _ => {}
+                }
+            }
+        }
+        let Ok(stat) = fs::read_to_string(base.join("stat")) else {
+            return true;
+        };
+        let Some(after) = stat.rsplit_once(')').map(|(_, r)| r) else {
+            return true;
+        };
+        let Some(ppid) = after
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            return true;
+        };
+        if ppid <= 0 {
+            return true;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+fn extract_unix_socket_path(addr: &str) -> Option<&str> {
+    if addr.is_empty() || addr.contains('\0') || addr.contains(';') {
         return None;
     }
-    let addr = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
-    let uid = paths::real_uid();
-    let real_bus = format!("/run/user/{uid}/bus");
-    if addr.is_empty() || addr.contains(&real_bus) {
-        return Some(
-            "Started from an automated session on the real desktop: read-only. An automation session never edits real settings; changes are the user's own."
-                .into(),
-        );
+    let rest = addr.strip_prefix("unix:")?;
+    for part in rest.split(',') {
+        if let Some(p) = part.strip_prefix("path=") {
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
     }
     None
+}
+
+fn is_system_or_user_bus_prefix(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/run/user/")
+        || s.starts_with("/run/dbus/")
+        || s.starts_with("/var/run/dbus/")
+}
+
+fn is_genuine_private_test_bus(addr: &str, sys_bus: Option<&str>) -> bool {
+    let Some(sock_str) = extract_unix_socket_path(addr) else {
+        return false;
+    };
+    let sock = Path::new(sock_str);
+    if !sock.is_absolute() || is_system_or_user_bus_prefix(sock) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(sock) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return false;
+    }
+    // SAFETY: `geteuid()` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(sock) else {
+        return false;
+    };
+    if is_system_or_user_bus_prefix(&canon) {
+        return false;
+    }
+    if let Some(sys_addr) = sys_bus.and_then(extract_unix_socket_path) {
+        if Path::new(sys_addr) == sock
+            || fs::canonicalize(sys_addr).ok().as_ref() == Some(&canon)
+        {
+            return false;
+        }
+    }
+    if let Ok(def_sys) = fs::canonicalize("/run/dbus/system_bus_socket") {
+        if canon == def_sys {
+            return false;
+        }
+    }
+    true
+}
+
+fn real_passwd_home() -> Option<PathBuf> {
+    let uid = paths::real_uid();
+    let mut buf = vec![0u8; 4096];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd`, `buf`, and `res` are valid pointers sized by `buf.len()`.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc != 0 || res.is_null() {
+        return None;
+    }
+    // SAFETY: `getpwuid_r` initialized `pwd` and `pw_dir` points into `buf`.
+    let dir_ptr = unsafe { (*res).pw_dir };
+    if dir_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is a valid NUL-terminated C string.
+    let cs = unsafe { std::ffi::CStr::from_ptr(dir_ptr) };
+    let s = cs.to_str().ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+fn resolve_no_follow_missing(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for s in suffix.into_iter().rev() {
+                base.push(s);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
+fn is_storage_isolated_from(real_home: &Path, home: &Path, config_dir: &Path, journal_dir: &Path) -> bool {
+    let real_canon = resolve_no_follow_missing(real_home);
+    let home_canon = resolve_no_follow_missing(home);
+    if home_canon == real_canon {
+        return false;
+    }
+    let real_cfg = real_canon.join(".config");
+    let real_data = real_canon.join(".local/share");
+    let cfg_canon = resolve_no_follow_missing(config_dir);
+    let jnl_canon = resolve_no_follow_missing(journal_dir);
+    !cfg_canon.starts_with(&real_cfg) && !jnl_canon.starts_with(&real_data)
+}
+
+struct GuardEnv<'a> {
+    readonly_env: Option<&'a str>,
+    has_automation: bool,
+    in_test: bool,
+    dbus_addr: &'a str,
+    sys_bus: Option<&'a str>,
+    real_home: Option<&'a Path>,
+    cur_home: &'a Path,
+    config_dir: &'a Path,
+    journal_dir: &'a Path,
+}
+
+fn session_guard_with(g: &GuardEnv<'_>) -> Option<String> {
+    if g.readonly_env.map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
+        return Some("Started read-only (NFUA_REGEDIT_READONLY).".into());
+    }
+    if !g.has_automation {
+        return None;
+    }
+    let private_bus = is_genuine_private_test_bus(g.dbus_addr, g.sys_bus);
+    let isolated = g
+        .real_home
+        .map(|rh| is_storage_isolated_from(rh, g.cur_home, g.config_dir, g.journal_dir))
+        .unwrap_or(false);
+    if g.in_test && private_bus && isolated {
+        return None;
+    }
+    Some(
+        "Started from an automated session on the real desktop: read-only. An automation session never edits real settings; changes are the user's own."
+            .into(),
+    )
+}
+
+/// Strict read-only session gate:
+/// - `NFUA_REGEDIT_READONLY=1` always forces read-only.
+/// - Any automation marker in this process, `/proc/<ppid>/environ` ancestors, or `automation.txt`
+///   enforces read-only mode UNLESS inside a genuine test harness (`in_test`) with a real private
+///   session bus socket and storage isolated from the real user's home/config/journal.
+pub fn session_guard() -> Option<String> {
+    let ro = env::var("NFUA_REGEDIT_READONLY").ok();
+    let has_auto = in_automation_strict();
+    let in_test = paths::in_test();
+    let dbus_addr = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let sys_bus = env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+    let real_home = real_passwd_home();
+    let cur_home = stores::home_dir();
+    let config_dir = env::var_os("NFUA_REGEDIT_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| stores::config_home().join("nfua"));
+    let journal_dir = journal_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cur_home.join(".local/share/nfua/regedit"));
+    session_guard_with(&GuardEnv {
+        readonly_env: ro.as_deref(),
+        has_automation: has_auto,
+        in_test,
+        dbus_addr: &dbus_addr,
+        sys_bus: sys_bus.as_deref(),
+        real_home: real_home.as_deref(),
+        cur_home: &cur_home,
+        config_dir: &config_dir,
+        journal_dir: &journal_dir,
+    })
 }
 
 // ====================================================================== Journal
@@ -771,8 +1137,16 @@ impl Registry {
                 return Some(why);
             }
         }
-        if sid == StoreId::Apps && sub.len() != 1 {
-            return Some("Open one app's key to change its options.".into());
+        if sid == StoreId::Apps {
+            if sub.len() != 1 {
+                return Some("Open one app's key to change its options.".into());
+            }
+            if !self.apps.is_test_override && in_automation_strict() {
+                return Some(
+                    "Started from an automated session on the real desktop: read-only. An automation session never edits real settings; changes are the user's own."
+                        .into(),
+                );
+            }
         }
         if sid == StoreId::Dconf && !stores::dconf_writer_ok() {
             return Some("dconf-service is not installed: dconf is read-only here.".into());
@@ -802,8 +1176,51 @@ impl Registry {
         }
     }
 
+    /// Canonical strings to evaluate against guard rules, checking NFUA JSON keys both with
+    /// and without the `.json` suffix (a `.json` file next to a folder of the same stem carries
+    /// `.json` in its key name; otherwise it omits `.json`).
+    fn canonical_variants(&self, path: &[String], name: Option<&str>) -> Vec<String> {
+        let primary = self.canonical(path, name);
+        let mut out = vec![primary];
+        let Some((StoreId::Nfua, sub)) = self.resolve(path) else {
+            return out;
+        };
+        let mut stripped: Vec<String> = sub
+            .iter()
+            .map(|s| s.strip_suffix(".json").unwrap_or(s).to_string())
+            .collect();
+        if let Some(n) = name {
+            stripped.push(n.to_string());
+        }
+        let no_json = format!("{}:{}", StoreId::Nfua.id_str(), stripped.join("/"));
+        if !out.contains(&no_json) {
+            out.push(no_json);
+        }
+        if let crate::nfua_config::Place::File { inner, .. } = self.nfua.place(&sub) {
+            if sub.len() > inner.len() {
+                let idx = sub.len() - inner.len() - 1;
+                let mut with_json = sub.clone();
+                if !with_json[idx].ends_with(".json") {
+                    with_json[idx].push_str(".json");
+                }
+                if let Some(n) = name {
+                    with_json.push(n.to_string());
+                }
+                let cand = format!("{}:{}", StoreId::Nfua.id_str(), with_json.join("/"));
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+        out
+    }
+
     pub fn guard_value(&self, path: &[String], name: &str) -> Option<&'static Rule> {
-        guards::rule_for(&self.canonical(path, Some(name)))
+        guards::worst(
+            self.canonical_variants(path, Some(name))
+                .iter()
+                .map(|c| guards::rule_for(c)),
+        )
     }
 
     pub fn subtree_values(&mut self, path: &[String]) -> Vec<(KeyPath, String, Val)> {
@@ -823,9 +1240,13 @@ impl Registry {
         let vals: Vec<String> = self
             .subtree_values(path)
             .into_iter()
-            .map(|(p, n, _)| self.canonical(&p, Some(&n)))
+            .flat_map(|(p, n, _)| self.canonical_variants(&p, Some(&n)))
             .collect();
-        guards::rule_for_key(&self.canonical(path, None), &vals)
+        guards::worst(
+            self.canonical_variants(path, None)
+                .iter()
+                .map(|c| guards::rule_for_key(c, &vals)),
+        )
     }
 
     pub fn check(&self, ops: &[RegOp]) -> Result<Vec<&'static Rule>, RegError> {
@@ -843,7 +1264,7 @@ impl Registry {
                 }
             }
         }
-        warns.sort_by(|a, b| b.level.cmp(&a.level));
+        warns.sort_by_key(|w| std::cmp::Reverse(w.level));
         Ok(warns)
     }
 
@@ -1207,11 +1628,7 @@ impl Registry {
         Ok(r)
     }
 
-    pub fn delete_key(
-        &mut self,
-        path: &[String],
-        force_red: bool,
-    ) -> Result<Option<JournalEntry>, RegError> {
+    fn check_delete_key_allowed(&mut self, path: &[String]) -> Result<Option<&'static Rule>, RegError> {
         if Self::is_fixed_key(path) || Self::is_mount_root(path) {
             return Err(RegError::Refused(
                 "This key is part of the registry's own layout and cannot be deleted.".into(),
@@ -1225,8 +1642,16 @@ impl Registry {
             ));
         }
         self.refuse_file_root(path, "deleted")?;
+        self.key_check(path)
+    }
+
+    pub fn delete_key(
+        &mut self,
+        path: &[String],
+        force_red: bool,
+    ) -> Result<Option<JournalEntry>, RegError> {
+        self.check_delete_key_allowed(path)?;
         let ops = self.key_ops_delete(path);
-        self.key_check(path)?;
         self.pending
             .retain(|p| !(p.len() >= path.len() && p[..path.len()] == *path));
         if ops.is_empty() {
@@ -1298,7 +1723,7 @@ impl Registry {
     pub fn undo_plan(
         &mut self,
         entry: Option<JournalEntry>,
-    ) -> Result<(Option<JournalEntry>, Vec<RegOp>, Vec<JournalRow>), RegError> {
+    ) -> UndoPlanResult {
         let Some(e) = entry.or_else(journal_last_undoable) else {
             return Ok((None, Vec::new(), Vec::new()));
         };
@@ -1397,6 +1822,12 @@ impl Registry {
     }
 
     pub fn import_plan(&mut self, text: &str) -> Result<(Vec<RegOp>, Vec<String>), BadValue> {
+        if (text.len() as u64) > MAX_IMPORT_BYTES {
+            return Err(BadValue(format!(
+                "Import text is too large (max {} MiB).",
+                MAX_IMPORT_BYTES / (1024 * 1024)
+            )));
+        }
         let mut lines = text.lines();
         let first = lines
             .next()
@@ -1420,9 +1851,26 @@ impl Registry {
             if line.starts_with('[') && line.ends_with(']') {
                 let inner = &line[1..line.len() - 1];
                 if let Some(del_target) = inner.strip_prefix('-') {
-                    let p = parse_path(del_target);
-                    if self.exists(&p) {
-                        ops.extend(self.key_ops_delete(&p));
+                    let raw_p = parse_path(del_target);
+                    if !raw_p
+                        .first()
+                        .map(|h| HIVES.contains(&h.as_str()))
+                        .unwrap_or(false)
+                    {
+                        problems.push(format!("line {line_no}: unknown key {inner}"));
+                    } else {
+                        let p = match self.find_path(&raw_p) {
+                            (found, None) => found,
+                            _ => raw_p,
+                        };
+                        match self.check_delete_key_allowed(&p) {
+                            Ok(_) => {
+                                if self.exists(&p) {
+                                    ops.extend(self.key_ops_delete(&p));
+                                }
+                            }
+                            Err(e) => problems.push(format!("line {line_no}: {e}")),
+                        }
                     }
                     cur = None;
                 } else {
@@ -1484,6 +1932,7 @@ impl Registry {
 
     // ------------------------------------------------------------ Find
 
+    #[allow(clippy::too_many_arguments)]
     pub fn find(
         &mut self,
         needle: &str,
@@ -1988,5 +2437,141 @@ pub(crate) mod tests {
         reg.readonly = Some("Started read-only (test).".into());
         let why = reg.import_blocked_reason(&[(hkcu, "b".into(), v)]).unwrap();
         assert!(why.contains("read-only"), "{why}");
+    }
+
+    #[test]
+    fn session_guard_blocks_spoofed_bus_and_real_home_writes() {
+        let dir = env::temp_dir().join(format!("nfua-regedit-sg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let iso_home = dir.join("iso-home");
+        let iso_cfg = iso_home.join(".config/nfua");
+        let iso_jnl = iso_home.join(".local/share/nfua/regedit");
+        fs::create_dir_all(&iso_cfg).unwrap();
+        fs::create_dir_all(&iso_jnl).unwrap();
+        let real_home = PathBuf::from("/home/tester");
+
+        // Fake / missing bus socket does NOT unlock automation.
+        assert!(session_guard_with(&GuardEnv {
+            readonly_env: None,
+            has_automation: true,
+            in_test: true,
+            dbus_addr: "unix:path=/tmp/nonexistent-regedit-bus",
+            sys_bus: None,
+            real_home: Some(&real_home),
+            cur_home: &iso_home,
+            config_dir: &iso_cfg,
+            journal_dir: &iso_jnl,
+        })
+        .is_some());
+
+        // Real unix listener socket in temp dir (non-symlink), but pointing at real_home -> still blocked.
+        let sock_path = dir.join("priv-bus.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let bus_addr = format!("unix:path={},guid=0", sock_path.display());
+        assert!(session_guard_with(&GuardEnv {
+            readonly_env: None,
+            has_automation: true,
+            in_test: true,
+            dbus_addr: &bus_addr,
+            sys_bus: None,
+            real_home: Some(&real_home),
+            cur_home: &real_home,
+            config_dir: &real_home.join(".config/nfua"),
+            journal_dir: &real_home.join(".local/share/nfua/regedit"),
+        })
+        .is_some());
+
+        // Symlink bus socket -> rejected even with isolated home.
+        let sym_bus = dir.join("sym-bus.sock");
+        std::os::unix::fs::symlink(&sock_path, &sym_bus).unwrap();
+        let sym_addr = format!("unix:path={}", sym_bus.display());
+        assert!(session_guard_with(&GuardEnv {
+            readonly_env: None,
+            has_automation: true,
+            in_test: true,
+            dbus_addr: &sym_addr,
+            sys_bus: None,
+            real_home: Some(&real_home),
+            cur_home: &iso_home,
+            config_dir: &iso_cfg,
+            journal_dir: &iso_jnl,
+        })
+        .is_some());
+
+        // Without in_test -> still blocked.
+        assert!(session_guard_with(&GuardEnv {
+            readonly_env: None,
+            has_automation: true,
+            in_test: false,
+            dbus_addr: &bus_addr,
+            sys_bus: None,
+            real_home: Some(&real_home),
+            cur_home: &iso_home,
+            config_dir: &iso_cfg,
+            journal_dir: &iso_jnl,
+        })
+        .is_some());
+
+        // Genuine isolated harness + real private bus + isolated storage -> allowed.
+        assert_eq!(
+            session_guard_with(&GuardEnv {
+                readonly_env: None,
+                has_automation: true,
+                in_test: true,
+                dbus_addr: &bus_addr,
+                sys_bus: None,
+                real_home: Some(&real_home),
+                cur_home: &iso_home,
+                config_dir: &iso_cfg,
+                journal_dir: &iso_jnl,
+            }),
+            None
+        );
+
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_match_with_and_without_json_suffix_and_import_delete_shares_checks() {
+        let (mut reg, sb) = sandbox("json_del");
+        // Create sibling folder wm/config/ next to wm/config.json so key becomes "config.json".
+        fs::create_dir_all(sb.root.join("wm/config")).unwrap();
+        fs::write(sb.root.join("wm/config/extra.json"), r#"{"x": 1}"#).unwrap();
+        reg.refresh();
+        let p_dot_json = parse_path("HKCU\\Software\\NFUA\\wm\\config.json");
+        assert!(reg.nfua.has_key(&["wm".into(), "config.json".into()]));
+        assert_eq!(
+            reg.guard_value(&p_dot_json, "selective_composite_auto").map(|r| r.level),
+            Some(GuardLevel::Critical)
+        );
+        assert_eq!(
+            reg.guard_key(&p_dot_json).map(|r| r.level),
+            Some(GuardLevel::Critical)
+        );
+
+        // [-KEY] import shares Delete-Key checks: blocks fixed/mount/folder/file-root keys.
+        for bad_target in [
+            "HKEY_CURRENT_USER\\Software\\NFUA",
+            "HKEY_CURRENT_USER\\Software\\NFUA\\calc",
+            "HKEY_CURRENT_USER\\Software\\NFUA\\calc\\settings",
+            "HKEY_CURRENT_USER\\Software\\NFUA\\wm\\config.json",
+        ] {
+            let txt = format!("{HEADER}\n[-{bad_target}]\n");
+            let (_ops, probs) = reg.import_plan(&txt).unwrap();
+            assert!(!probs.is_empty(), "expected refusal for [-{bad_target}]");
+        }
+        // Deleting a legitimate JSON subkey via [-KEY] still works.
+        let sub_del = format!("{HEADER}\n[-HKEY_CURRENT_USER\\Software\\NFUA\\calc\\settings\\view]\n");
+        let (ops, probs) = reg.import_plan(&sub_del).unwrap();
+        assert!(probs.is_empty(), "{probs:?}");
+        assert!(!ops.is_empty());
+
+        // read_import_file enforces MAX_IMPORT_BYTES and regular-file check.
+        let big = sb.dir.join("big.reg");
+        let f = File::create(&big).unwrap();
+        f.set_len(MAX_IMPORT_BYTES + 1).unwrap();
+        assert!(read_import_file(&big).is_err());
+        assert!(read_import_file(Path::new("/dev/zero")).is_err());
     }
 }

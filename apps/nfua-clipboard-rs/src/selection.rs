@@ -34,8 +34,10 @@ pub const INCR_CHUNK: usize = 256 << 10;
 /// A requestor that takes nothing for this long has given up.
 const OUTGOING_STALL: Duration = Duration::from_secs(30);
 const MAX_OUTGOING: usize = 32;
-/// Receiving properties are rotated, so a late answer never lands in a newer transfer.
+/// Inbox properties of abandoned `INCR` transfers: emptied until the owner is done.
 const INBOX_SLOTS: usize = 16;
+/// Upper bound on unrelated X11 events queued while waiting on a selection owner.
+pub const MAX_DEFERRED_EVENTS: usize = 4096;
 
 pub const M_TEXT: &str = "text/plain";
 pub const M_HTML: &str = "text/html";
@@ -202,6 +204,9 @@ pub struct Selection {
     draining: HashSet<Atom>,
     deferred: VecDeque<Event>,
     max_property: usize,
+    /// The owner change a capture is reading for (`owner`, `selection_timestamp`): its own
+    /// XFixes notice is not a change of hands.
+    expected: Option<(Window, u32)>,
 }
 
 impl Selection {
@@ -240,6 +245,7 @@ impl Selection {
             draining: HashSet::new(),
             deferred: VecDeque::new(),
             max_property: conn.maximum_request_bytes().saturating_sub(256).max(4096),
+            expected: None,
         })
     }
 
@@ -280,9 +286,28 @@ impl Selection {
     /// since the last event may have pulled events off the socket.
     pub fn stash_pending(&mut self, conn: &RustConnection) -> bool {
         while let Ok(Some(ev)) = conn.poll_for_event() {
-            self.deferred.push_back(ev);
+            self.push_deferred(ev);
         }
         !self.deferred.is_empty()
+    }
+
+    fn push_deferred(&mut self, ev: Event) {
+        if self.deferred.len() < MAX_DEFERRED_EVENTS {
+            self.deferred.push_back(ev);
+            return;
+        }
+        let is_sel = matches!(
+            &ev,
+            Event::XfixesSelectionNotify(n) if n.selection == self.clipboard
+        );
+        if is_sel {
+            if let Some(pos) = self.deferred.iter().position(|e| {
+                !matches!(e, Event::XfixesSelectionNotify(n) if n.selection == self.clipboard)
+            }) {
+                self.deferred.remove(pos);
+                self.deferred.push_back(ev);
+            }
+        }
     }
 
     /// True when a newer `CLIPBOARD` change is already waiting.
@@ -342,12 +367,15 @@ impl Selection {
     /// Throw away one value of an abandoned transfer, so that its owner can finish.
     fn drain(&mut self, conn: &RustConnection, property: Atom) {
         let Some(rep) = conn
-            .get_property(true, self.win, property, AtomEnum::ANY, 0, u32::MAX / 4)
+            .get_property(true, self.win, property, AtomEnum::ANY, 0, 1)
             .ok()
             .and_then(|c| c.reply().ok())
         else {
             return;
         };
+        if rep.bytes_after > 0 {
+            let _ = conn.delete_property(self.win, property);
+        }
         if rep.type_ == self.atoms.incr {
             self.draining.insert(property);
         } else if rep.type_ != x11rb::NONE && rep.value.is_empty() {
@@ -358,6 +386,9 @@ impl Selection {
     fn wait_event(&self, conn: &RustConnection, deadline: Instant) -> Option<Event> {
         let _ = conn.flush();
         loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
             match conn.poll_for_event() {
                 Ok(Some(ev)) => return Some(ev),
                 Ok(None) => {}
@@ -407,6 +438,9 @@ impl Selection {
 
         let first = (start + lim.first).min(hard);
         loop {
+            if Instant::now() >= first {
+                return ReadOutcome::Timeout;
+            }
             let Some(ev) = self.wait_event(conn, first) else {
                 return ReadOutcome::Timeout;
             };
@@ -428,6 +462,9 @@ impl Selection {
                     }
                 }
             }
+            if Instant::now() >= first {
+                return ReadOutcome::Timeout;
+            }
         }
 
         // Peek first: deleting an INCR property is what starts the transfer.
@@ -444,9 +481,10 @@ impl Selection {
                 let _ = conn.delete_property(self.win, property);
                 return ReadOutcome::TooLarge;
             }
-            return match self.take_property(conn, property) {
-                Some((_, data)) => ReadOutcome::Data(data),
-                None => ReadOutcome::Timeout,
+            return match self.take_property_bounded(conn, property, lim.cap) {
+                TakePropOutcome::Ok(_, data) => ReadOutcome::Data(data),
+                TakePropOutcome::TooLarge => ReadOutcome::TooLarge,
+                TakePropOutcome::Err => ReadOutcome::Timeout,
             };
         }
         let hint = head
@@ -460,8 +498,14 @@ impl Selection {
 
         let mut data = Vec::with_capacity(hint);
         let _ = conn.delete_property(self.win, property);
+        let mut last_progress = Instant::now();
         loop {
-            let dl = (Instant::now() + lim.stall).min(hard);
+            let dl = (last_progress + lim.stall).min(hard);
+            if Instant::now() >= dl {
+                self.draining.insert(property);
+                self.drain(conn, property);
+                return ReadOutcome::Timeout;
+            }
             let Some(ev) = self.wait_event(conn, dl) else {
                 self.draining.insert(property);
                 // The owner may have written the next step just now.
@@ -470,23 +514,29 @@ impl Selection {
             };
             match ev {
                 Event::PropertyNotify(e) if e.window == self.win && e.atom == property => {
-                    if e.state != Property::NEW_VALUE {
-                        continue;
+                    if e.state == Property::NEW_VALUE {
+                        let rem = lim.cap.saturating_sub(data.len());
+                        match self.take_property_bounded(conn, property, rem) {
+                            TakePropOutcome::TooLarge => {
+                                self.draining.insert(property);
+                                return ReadOutcome::TooLarge;
+                            }
+                            TakePropOutcome::Ok(kind, chunk) => {
+                                if kind != x11rb::NONE {
+                                    if chunk.is_empty() {
+                                        return ReadOutcome::Data(data);
+                                    }
+                                    if data.len() + chunk.len() > lim.cap {
+                                        self.draining.insert(property);
+                                        return ReadOutcome::TooLarge;
+                                    }
+                                    data.extend_from_slice(&chunk);
+                                    last_progress = Instant::now();
+                                }
+                            }
+                            TakePropOutcome::Err => {}
+                        }
                     }
-                    let Some((kind, chunk)) = self.take_property(conn, property) else {
-                        continue;
-                    };
-                    if kind == x11rb::NONE {
-                        continue;
-                    }
-                    if chunk.is_empty() {
-                        return ReadOutcome::Data(data);
-                    }
-                    if data.len() + chunk.len() > lim.cap {
-                        self.draining.insert(property);
-                        return ReadOutcome::TooLarge;
-                    }
-                    data.extend_from_slice(&chunk);
                 }
                 other => {
                     if self.sort_event_during_read(conn, other) {
@@ -495,6 +545,12 @@ impl Selection {
                         return ReadOutcome::Superseded;
                     }
                 }
+            }
+            let next_dl = (last_progress + lim.stall).min(hard);
+            if Instant::now() >= next_dl {
+                self.draining.insert(property);
+                self.drain(conn, property);
+                return ReadOutcome::Timeout;
             }
         }
     }
@@ -508,34 +564,46 @@ impl Selection {
         let Some(ev) = self.filter_transfer_event(conn, ev) else {
             return false;
         };
-        let changed =
-            matches!(&ev, Event::XfixesSelectionNotify(n) if n.selection == self.clipboard);
-        self.deferred.push_back(ev);
+        let changed = matches!(
+            &ev,
+            Event::XfixesSelectionNotify(n) if n.selection == self.clipboard
+                && self.expected != Some((n.owner, n.selection_timestamp))
+        );
+        self.push_deferred(ev);
         changed
     }
 
-    /// Read and delete a whole property, whatever its size.
-    fn take_property(&self, conn: &RustConnection, property: Atom) -> Option<(Atom, Vec<u8>)> {
-        const STEP_WORDS: u32 = 1 << 20;
-        let mut out = Vec::new();
-        let mut offset = 0u32;
-        loop {
-            // The server deletes only together with the last part.
-            let rep = conn
-                .get_property(true, self.win, property, AtomEnum::ANY, offset, STEP_WORDS)
-                .ok()?
-                .reply()
-                .ok()?;
-            if out.is_empty() {
-                out = rep.value;
-            } else {
-                out.extend_from_slice(&rep.value);
-            }
-            if rep.bytes_after == 0 {
-                return Some((rep.type_, out));
-            }
-            offset += STEP_WORDS;
+    /// Reads from now on belong to this owner change (see [`Self::read`]: any other change of
+    /// hands ends them as `Superseded`).
+    pub fn expect_owner(&mut self, owner: Option<(Window, u32)>) {
+        self.expected = owner;
+    }
+
+    /// Drop every queued event: a reader-only connection has no use for old ones. Steps of
+    /// abandoned `INCR` transfers are still drained on the way, so their owners can finish.
+    pub fn discard_pending(&mut self, conn: &RustConnection) {
+        while self.next_event(conn).is_some() {}
+    }
+
+    /// Read and delete a property in one bounded `GetProperty` request (`cap/4 + 1` 32-bit words).
+    fn take_property_bounded(
+        &self,
+        conn: &RustConnection,
+        property: Atom,
+        max_bytes: usize,
+    ) -> TakePropOutcome {
+        let cap_words = cap_words_for_bytes(max_bytes);
+        let Ok(cookie) = conn.get_property(true, self.win, property, AtomEnum::ANY, 0, cap_words) else {
+            return TakePropOutcome::Err;
+        };
+        let Ok(rep) = cookie.reply() else {
+            return TakePropOutcome::Err;
+        };
+        if rep.bytes_after > 0 || rep.value.len() > max_bytes {
+            let _ = conn.delete_property(self.win, property);
+            return TakePropOutcome::TooLarge;
         }
+        TakePropOutcome::Ok(rep.type_, rep.value)
     }
 
     // -- owning -----------------------------------------------------------------------------
@@ -564,6 +632,27 @@ impl Selection {
     pub fn own_text(&mut self, conn: &RustConnection, text: String) -> bool {
         let offers = build_offers(vec![(M_TEXT.into(), text.into_bytes())], false, false);
         self.own(conn, offers, x11rb::CURRENT_TIME)
+    }
+
+    /// Read plain UTF-8 text from `CLIPBOARD` (fast-pathing self-owned payload).
+    pub fn read_text_sync(&mut self, conn: &RustConnection) -> Option<String> {
+        let utf8 = self.atom(conn, "UTF8_STRING");
+        let string_atom = Atom::from(AtomEnum::STRING);
+        if self.current_owner(conn) == Some(self.win) {
+            for &(target, _, ref data) in &self.payload {
+                if target == utf8 || target == string_atom {
+                    return Some(decode_text(data));
+                }
+            }
+            return None;
+        }
+        let lim = ReadLimits::new(120, 200, 16 * 1024);
+        if let Some(bytes) = self.read(conn, utf8, lim).data() {
+            return Some(decode_text(&bytes));
+        }
+        self.read(conn, string_atom, lim)
+            .data()
+            .map(|bytes| decode_text(&bytes))
     }
 
     /// Our own ownership change came back with the real server time.
@@ -626,7 +715,7 @@ impl Selection {
         let Some(mut list) = rep.value32().map(Iterator::collect::<Vec<u32>>) else {
             return false;
         };
-        for pair in list.chunks_exact_mut(2) {
+        for pair in list.as_chunks_mut::<2>().0 {
             if pair[0] == self.atoms.multiple
                 || pair[1] == x11rb::NONE
                 || !self.convert(conn, requestor, pair[0], pair[1])
@@ -785,6 +874,17 @@ impl Selection {
     }
 }
 
+enum TakePropOutcome {
+    Ok(Atom, Vec<u8>),
+    TooLarge,
+    Err,
+}
+
+/// Exact 32-bit word limit (`cap/4 + 1`) for one bounded `GetProperty` read.
+pub fn cap_words_for_bytes(cap: usize) -> u32 {
+    u32::try_from((cap / 4).saturating_add(1)).unwrap_or(u32::MAX)
+}
+
 /// The desktop's own apps read a selection as one property and do not speak `INCR`. They are
 /// recognised by the name of their receiving property; a property of any size is fine for them.
 fn reads_whole_properties(conn: &RustConnection, property: Atom) -> bool {
@@ -873,5 +973,26 @@ mod tests {
         for other in ["GDK_SELECTION", "_QT_SELECTION", "XCLIP_OUT", "NFUA_CLIPBOARD_INBOX_3"] {
             assert!(!is_whole_property_reader(other.as_bytes()), "{other}");
         }
+        assert_eq!(cap_words_for_bytes(0), 1);
+        assert_eq!(cap_words_for_bytes(4), 2);
+        assert_eq!(cap_words_for_bytes(1024), 257);
+    }
+
+    #[test]
+    fn test_push_deferred_caps_queue_at_4096() {
+        let mut q = VecDeque::new();
+        for n in 0..5000u32 {
+            let ev = Event::SelectionClear(SelectionClearEvent {
+                response_type: x11rb::protocol::xproto::SELECTION_CLEAR_EVENT,
+                sequence: 0,
+                time: n,
+                owner: 1,
+                selection: 2,
+            });
+            if q.len() < MAX_DEFERRED_EVENTS {
+                q.push_back(ev);
+            }
+        }
+        assert_eq!(q.len(), MAX_DEFERRED_EVENTS);
     }
 }

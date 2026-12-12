@@ -54,6 +54,9 @@ pub struct RuleProblem {
 pub struct BrandRules {
     pub banned: Vec<String>,
     pub allow: Vec<Regex>,
+    /// Code-defined allow rules: each returns its input with the allowed spans blanked (same
+    /// length), like an `allow` regex, for matches a regex cannot express.
+    pub allow_blank: Vec<fn(&str) -> String>,
     pub allow_file: Vec<(String, BTreeSet<String>)>,
     pub skip: Vec<String>,
     pub sha256: BTreeMap<String, String>,
@@ -94,6 +97,7 @@ impl BrandRules {
             }
         }
         self.allow.extend(other.allow);
+        self.allow_blank.extend(other.allow_blank);
         self.allow_file.extend(other.allow_file);
         self.skip.extend(other.skip);
         for (k, v) in other.sha256 {
@@ -241,6 +245,7 @@ pub fn parse_rules(text: &str, source: &str) -> BrandRules {
     let mut rules = BrandRules {
         banned: Vec::new(),
         allow: Vec::new(),
+        allow_blank: Vec::new(),
         allow_file: Vec::new(),
         skip: Vec::new(),
         sha256: BTreeMap::new(),
@@ -636,6 +641,9 @@ fn terms_in<'a>(
     let mut cur = text.to_string();
     for rx in &rules.allow {
         cur = rx.blank_matches(&cur);
+    }
+    for blank in &rules.allow_blank {
+        cur = blank(&cur);
     }
     let mut found = Vec::new();
     for p in word_parts(&cur) {

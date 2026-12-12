@@ -114,7 +114,7 @@ impl Sandbox {
         env.insert("NFUA_HARNESS".into(), "1".into());
         env.insert("NFUA_CLEANUP_UNAME".into(), "6.8.0-50-generic".into());
         if !clean_env {
-            env.insert("CLAUDE_SESSION".into(), "1".into());
+            env.insert("NFUA_AGENT_READONLY".into(), "1".into());
         }
         for (k, v) in extra_env {
             env.insert((*k).to_string(), (*v).to_string());
@@ -238,15 +238,15 @@ fn test_guard_rejects_hostile_roots_and_paths() {
     ];
     for bad in bad_roots {
         assert!(
-            Fence::new(&[bad.clone()], Some(&h), &[], &r).is_err(),
+            Fence::new(std::slice::from_ref(&bad), Some(&h), &[], &r).is_err(),
             "hostile root must be refused: {bad}"
         );
     }
 
     // Protected path refusal
-    assert!(Fence::new(&[th.clone()], Some(&h), &[format!("{h}/.cache")], &r).is_err());
+    assert!(Fence::new(std::slice::from_ref(&th), Some(&h), &[format!("{h}/.cache")], &r).is_err());
 
-    let fence = Fence::new(&[th.clone()], Some(&h), &[], &r).expect("valid root");
+    let fence = Fence::new(std::slice::from_ref(&th), Some(&h), &[], &r).expect("valid root");
     assert!(fence.allows(&format!("{th}/large/a.png")));
     assert!(!fence.allows(&format!("{h}/Desktop/notes.txt")));
     let bad_paths = vec![
@@ -283,7 +283,7 @@ fn test_guard_symlinks_swap_dirs_and_dev() {
     symlink(sb.home.join("Desktop"), th_path.join("to-desktop")).unwrap();
     symlink(th_path.join("large/a.png"), th_path.join("inner-link")).unwrap();
 
-    let mut fence = Fence::new(&[th.clone()], Some(&h), &[], &r).unwrap();
+    let mut fence = Fence::new(std::slice::from_ref(&th), Some(&h), &[], &r).unwrap();
 
     // Links leading out refused
     assert!(fence
@@ -314,19 +314,13 @@ fn test_guard_symlinks_swap_dirs_and_dev() {
     assert!(fence
         .remove_empty_dir::<fn(&libc::stat) -> bool>(&th, None)
         .is_err());
-    assert_eq!(
-        fence
-            .remove_empty_dir::<fn(&libc::stat) -> bool>(&format!("{th}/large"), None)
-            .unwrap(),
-        false
-    );
+    assert!(!fence
+        .remove_empty_dir::<fn(&libc::stat) -> bool>(&format!("{th}/large"), None)
+        .unwrap());
     fs::create_dir_all(th_path.join("empty")).unwrap();
-    assert_eq!(
-        fence
-            .remove_empty_dir::<fn(&libc::stat) -> bool>(&format!("{th}/empty"), None)
-            .unwrap(),
-        true
-    );
+    assert!(fence
+        .remove_empty_dir::<fn(&libc::stat) -> bool>(&format!("{th}/empty"), None)
+        .unwrap());
 
     // Device mismatch refuses removal
     if let Some(d) = fence.dev.get_mut(&th) {
@@ -351,6 +345,7 @@ fn test_automation_gate_refuses_clean_and_sense_writes() {
         "ANTIGRAVITY_AGENT",
         "AGY_TEST",
         "NFUA_AUTOMATION",
+        "NFUA_AGENT_READONLY",
     ] {
         let ctx = sb.ctx(true, &[(var, "1")]);
         assert!(gate::refusal(Some(&ctx.env)).is_some(), "expected refusal for {var}");
@@ -523,7 +518,7 @@ fn test_xdg_desktop_cache_is_fenced_and_greyed() {
 fn test_storage_sense_old_trash_and_settings() {
     let sb = Sandbox::new("sense");
     let ctx = sb.ctx(true, &[]);
-    assert_eq!(sense::load_settings(&ctx).storage_sense, false);
+    assert!(!sense::load_settings(&ctx).storage_sense);
 
     // Plant one old trash item (DeletionDate 40 days ago) and one recent (2 days ago)
     let files = sb.home.join(".local/share/Trash/files");
@@ -632,7 +627,7 @@ fn test_icons_and_theme_palettes() {
     for ic in all {
         let pm = cache.get(ic, 32, dark.text);
         assert_eq!((pm.w, pm.h), (32, 32));
-        assert!(pm.rgba.chunks_exact(4).any(|px| px[3] > 0), "empty icon {ic:?}");
+        assert!(pm.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "empty icon {ic:?}");
     }
 }
 
@@ -765,7 +760,7 @@ fn w2_walk_skips_non_utf8_names_and_counts_truthfully() {
         }
     }
 
-    let fence = Fence::new(&[th.clone()], Some(&h), &[], &r).unwrap();
+    let fence = Fence::new(std::slice::from_ref(&th), Some(&h), &[], &r).unwrap();
     let (_freed, count, _problems) = fence.remove_tree(&format!("{th}/normal")).unwrap();
     assert_eq!(count, 1, "only the addressable file is counted as removed");
     assert!(!th_path.join("normal/a.png").exists());
@@ -807,4 +802,128 @@ fn w2_storage_sense_exec_line_quoting_is_injection_safe() {
     for hostile in ["a\nb", "x\ty", "p\rq"] {
         assert!(!exec_quote(hostile).contains(['\n', '\t', '\r']), "raw control char kept");
     }
+}
+
+#[test]
+fn w6_bind_mount_in_mountinfo_is_never_walked_or_deleted() {
+    let sb = Sandbox::new("bind_mount");
+    let th_path = sb.home.join(".cache/thumbnails");
+    let bind_dir = th_path.join("bind_docs");
+    let bind_file = bind_dir.join("secret.txt");
+    let safe_file = th_path.join("large/ok.png");
+    sb.put_file(&bind_file, 2048);
+    sb.put_file(&safe_file, 2048);
+
+    // Record bind_docs as a same-FS mountpoint in <proc>/self/mountinfo
+    let mut mi = fs::read_to_string(sb.proc.join("self/mountinfo")).unwrap();
+    mi.push_str(&format!(
+        "99 21 0:21 /home/user/Documents {} rw,relatime - ext4 /dev/nvme0n1p2 rw\n",
+        bind_dir.display()
+    ));
+    fs::write(sb.proc.join("self/mountinfo"), mi).unwrap();
+
+    let ctx = sb.ctx(true, &[]);
+    let (_, scan) = categories::scan_one("thumbnails", &ctx);
+    assert!(scan.items.iter().any(|p| p.ends_with("ok.png")));
+    assert!(!scan.items.iter().any(|p| p.contains("bind_docs")));
+
+    let res = categories::clean_run::<fn(&str, u64)>(
+        &ctx,
+        &["thumbnails".into()],
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(bind_file.is_file(), "file inside bind mount must stay intact");
+    assert!(!safe_file.exists(), "normal cache file should be cleaned");
+    assert_eq!(res[0].files, 1);
+
+    // Direct Fence removal of bind-mounted path must refuse
+    let fence = ctx.fence(&[th_path.to_string_lossy().into_owned()], false).unwrap();
+    assert!(fence
+        .remove_file::<fn(&libc::stat) -> bool>(&bind_file.to_string_lossy(), None)
+        .is_err());
+    assert!(fence.remove_tree(&bind_dir.to_string_lossy()).is_err());
+    assert!(bind_file.is_file());
+}
+
+#[test]
+fn w6_config_protected_and_overlapping_xdg_ignored_and_unknown_home_refused() {
+    let sb = Sandbox::new("xdg_overlap");
+    let dot_config = sb.home.join(".config");
+    let dot_local = sb.home.join(".local");
+    let dot_share = sb.home.join(".local/share");
+    sb.put_file(&dot_config.join("fontconfig/fonts.conf"), 1024);
+    sb.put_file(&dot_share.join("nfua/keep.log"), 1024);
+
+    // XDG_CACHE_HOME pointing at ~/.config or ~/.local must be ignored
+    let ctx_cfg = sb.ctx(
+        true,
+        &[
+            ("XDG_CACHE_HOME", &dot_config.to_string_lossy()),
+            ("XDG_STATE_HOME", &dot_local.to_string_lossy()),
+        ],
+    );
+    assert_eq!(
+        ctx_cfg.cache_home(),
+        format!("{}/.cache", sb.home.display())
+    );
+    assert_eq!(
+        ctx_cfg.state_home(),
+        format!("{}/.local/state", sb.home.display())
+    );
+
+    // Even direct Fence::fence protects ~/.config
+    assert!(ctx_cfg
+        .fence(&[dot_config.to_string_lossy().into_owned()], false)
+        .is_err());
+    assert!(dot_config.join("fontconfig/fonts.conf").is_file());
+    assert!(dot_share.join("nfua/keep.log").is_file());
+
+    // Unknown HOME refuses user categories
+    let mut ctx_no_home = sb.ctx(true, &[]);
+    ctx_no_home.home = None;
+    let (_, scan) = categories::scan_one("thumbnails", &ctx_no_home);
+    assert!(!scan.available);
+    assert!(scan.reason.contains("home"));
+    let res = categories::clean_run::<fn(&str, u64)>(
+        &ctx_no_home,
+        &["thumbnails".into(), "temp".into()],
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res[0].files, 0);
+    assert_eq!(res[1].files, 0);
+    assert!(ctx_no_home
+        .fence(&[sb.root.join("tmp").to_string_lossy().into_owned()], false)
+        .is_err());
+}
+
+#[test]
+fn test_kernel_rows_come_from_the_helpers_plan() {
+    let plan = serde_json::json!({
+        "running": "7.3.8-nfua2", "plan_id": "x",
+        "kernels": [
+            {"abi": "7.3.8-nfua2", "keep": true, "why": ["running", "newest-nfua"], "packages": ["linux-image-7.3.8-nfua2"], "bytes": 300},
+            {"abi": "7.0.0-48-generic", "keep": true, "why": ["newest-signed-generic", "secure-boot-fallback"], "packages": ["linux-image-7.0.0-48-generic"], "bytes": 200},
+            {"abi": "7.0.14-nfua2", "keep": false, "why": [], "packages": ["linux-image-7.0.14-nfua2", "linux-headers-7.0.14-nfua2"], "bytes": 100},
+            {"abi": "7.0.0-30-generic", "keep": false, "why": [], "packages": [], "bytes": 0}
+        ],
+        "refuse": null
+    });
+    let r = categories::scan_from_plan(&plan);
+    assert!(r.available);
+    assert_eq!(r.items, vec!["7.0.14-nfua2 (2 packages)".to_string()]);
+    assert_eq!(r.extra["offered"], 100);
+    let rows = r.options["kernels"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "a kernel with nothing left to remove is not listed");
+    assert_eq!(rows[0]["blocked"], true);
+    assert_eq!(rows[0]["why"], "This is the kernel running now.");
+    assert_eq!(rows[1]["blocked"], true);
+    assert_eq!(rows[2]["blocked"], false);
+    let refused = categories::scan_from_plan(&serde_json::json!({"refuse": {"code": "restore-pending", "text": "a restore is waiting"}}));
+    assert!(!refused.available && refused.reason == "a restore is waiting");
 }

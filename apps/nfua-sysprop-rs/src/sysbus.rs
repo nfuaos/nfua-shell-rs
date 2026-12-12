@@ -8,7 +8,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
@@ -27,6 +31,8 @@ pub const AUTOMATION_GATE: &str = concat!(
 pub struct ServiceError {
     pub kind: String,
     pub message: String,
+    /// Technical lines shown under the message (unit state, the bus error).
+    pub detail: Vec<String>,
 }
 
 impl ServiceError {
@@ -34,8 +40,47 @@ impl ServiceError {
         Self {
             kind: kind.into(),
             message: message.into(),
+            detail: Vec::new(),
         }
     }
+
+    pub fn with_detail(mut self, line: impl Into<String>) -> Self {
+        self.detail.push(line.into());
+        self
+    }
+}
+
+/// Longest wait for a query (no password dialog).
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest wait for a change: the password dialog plus the change itself.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest wait for a start or stop job of a unit to finish.
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(20);
+/// What a call that ran out of time reports.
+pub const NO_ANSWER: &str = "The system did not answer in time.";
+
+/// Runs `fut` to completion, or gives up with a `TimedOut` I/O error after `limit`.
+pub fn bounded<T>(fut: impl Future<Output = zbus::Result<T>>, limit: Duration) -> zbus::Result<T> {
+    let mut fut = pin!(fut);
+    let mut timer = async_io::Timer::after(limit);
+    async_io::block_on(std::future::poll_fn(|cx| {
+        if let Poll::Ready(r) = fut.as_mut().poll(cx) {
+            return Poll::Ready(r);
+        }
+        if std::pin::Pin::new(&mut timer).poll(cx).is_ready() {
+            return Poll::Ready(Err(timed_out()));
+        }
+        Poll::Pending
+    }))
+}
+
+fn timed_out() -> zbus::Error {
+    zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(std::io::ErrorKind::TimedOut, NO_ANSWER)))
+}
+
+/// The call ran out of time ([`bounded`]).
+pub fn is_timeout(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 impl fmt::Display for ServiceError {
@@ -59,17 +104,14 @@ pub fn in_harness() -> bool {
         .any(|k| env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
 }
 
-/// Strict automation detection: checks `nfua_common_rs::paths::in_automation()` plus
-/// standard agent prefixes (`CLAUDE`, `ANTHROPIC_`, `ANTIGRAVITY_`).
+/// Strict automation detection: checks `nfua_common_rs::paths::in_automation()` plus the
+/// agent-session and vendor-agent prefixes (hashed, see `agent_gate`).
 pub fn in_automation() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| {
-        !v.is_empty()
-            && (k.starts_with("CLAUDE")
-                || k.starts_with("ANTHROPIC_")
-                || k.starts_with("ANTIGRAVITY_"))
+    env::vars_os().any(|(k, v)| {
+        !v.is_empty() && nfua_common_rs::agent_gate::is_secret_env_key(k.as_encoded_bytes())
     })
 }
 
@@ -146,7 +188,20 @@ fn connect_bus(user: bool) -> Result<Connection, ServiceError> {
     res.map_err(|e| ServiceError::new("Bus", e.to_string()))
 }
 
+/// The system bus (or the stand-in bus); refused inside a test harness.
+pub fn system_connection() -> Result<Connection, ServiceError> {
+    connect_bus(false)
+}
+
+/// A well-known name on the system bus is owned or can be bus-activated.
+pub fn system_name_available(name: &str) -> bool {
+    connect_bus(false).is_ok_and(|c| dbus_has_name(&c, name))
+}
+
 fn map_zbus_err(e: zbus::Error, err_prefix: Option<&str>) -> ServiceError {
+    if is_timeout(&e) {
+        return ServiceError::new("NoReply", NO_ANSWER);
+    }
     if let zbus::Error::MethodError(name, detail, _) = &e {
         let remote = name.as_str();
         let msg = detail.clone().unwrap_or_else(|| remote.to_string());
@@ -176,6 +231,9 @@ fn map_zbus_err(e: zbus::Error, err_prefix: Option<&str>) -> ServiceError {
     ServiceError::new("Bus", e.to_string())
 }
 
+/// One method call with a bounded wait: [`QUERY_TIMEOUT`], or [`CHANGE_TIMEOUT`] when polkit may
+/// show its password dialog (`interactive`).
+#[allow(clippy::too_many_arguments)]
 fn call_typed<B, R>(
     conn: &Connection,
     dest: &str,
@@ -192,22 +250,17 @@ where
 {
     let proxy = zbus::blocking::Proxy::new(conn, dest, path, iface)
         .map_err(|e| map_zbus_err(e, err_prefix))?;
-    if interactive {
-        let out: Option<R> = proxy
-            .call_with_flags(
-                method,
-                zbus::proxy::MethodFlags::AllowInteractiveAuth.into(),
-                body,
-            )
-            .map_err(|e| map_zbus_err(e, err_prefix))?;
-        out.ok_or_else(|| ServiceError::new("NoReply", "empty D-Bus reply"))
+    let (flags, limit) = if interactive {
+        (zbus::proxy::MethodFlags::AllowInteractiveAuth.into(), CHANGE_TIMEOUT)
     } else {
-        proxy
-            .call(method, body)
-            .map_err(|e| map_zbus_err(e, err_prefix))
-    }
+        (Default::default(), QUERY_TIMEOUT)
+    };
+    let out: Option<R> = bounded(proxy.inner().call_with_flags(method, flags, body), limit)
+        .map_err(|e| map_zbus_err(e, err_prefix))?;
+    out.ok_or_else(|| ServiceError::new("NoReply", "empty D-Bus reply"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_void<B>(
     conn: &Connection,
     dest: &str,
@@ -221,44 +274,35 @@ fn call_void<B>(
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    let proxy = zbus::blocking::Proxy::new(conn, dest, path, iface)
-        .map_err(|e| map_zbus_err(e, err_prefix))?;
-    if interactive {
-        let _: Option<()> = proxy
-            .call_with_flags(
-                method,
-                zbus::proxy::MethodFlags::AllowInteractiveAuth.into(),
-                body,
-            )
-            .map_err(|e| map_zbus_err(e, err_prefix))?;
-        Ok(())
-    } else {
-        let _: () = proxy
-            .call(method, body)
-            .map_err(|e| map_zbus_err(e, err_prefix))?;
-        Ok(())
-    }
+    call_typed::<_, ()>(conn, dest, path, iface, method, body, interactive, err_prefix)
 }
 
 fn dbus_has_name(conn: &Connection, name: &str) -> bool {
-    if let Ok(reply) = conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "NameHasOwner",
-        &(name,),
-    ) {
+    let bus = |method: &'static str| {
+        conn.inner().call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            method,
+            &(),
+        )
+    };
+    let owned = bounded(
+        conn.inner().call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &(name,),
+        ),
+        QUERY_TIMEOUT,
+    );
+    if let Ok(reply) = owned {
         if let Ok(true) = reply.body().deserialize::<bool>() {
             return true;
         }
     }
-    if let Ok(reply) = conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "ListActivatableNames",
-        &(),
-    ) {
+    if let Ok(reply) = bounded(bus("ListActivatableNames"), QUERY_TIMEOUT) {
         if let Ok(names) = reply.body().deserialize::<Vec<String>>() {
             return names.iter().any(|n| n == name);
         }
@@ -595,6 +639,7 @@ impl SystemdClient {
         Ok(all)
     }
 
+    /// Queue a start job; returns once systemd accepted it (not when the unit runs).
     pub fn start(&self, unit: &str) -> Result<(), ServiceError> {
         let conn = connect_bus(self.user)?;
         let _: OwnedObjectPath = call_typed(
@@ -610,21 +655,41 @@ impl SystemdClient {
         Ok(())
     }
 
-    pub fn stop(&self, unit: &str) -> Result<(), ServiceError> {
+    /// Start `unit` and wait (at most [`JOB_TIMEOUT`]) until it is really active.
+    pub fn start_and_wait(&self, unit: &str) -> Result<(), ServiceError> {
+        self.run_job("StartUnit", unit, true)
+    }
+
+    /// Stop `unit` and wait (at most [`JOB_TIMEOUT`]) until it is really down.
+    pub fn stop_and_wait(&self, unit: &str) -> Result<(), ServiceError> {
+        self.run_job("StopUnit", unit, false)
+    }
+
+    fn run_job(&self, method: &str, unit: &str, want_active: bool) -> Result<(), ServiceError> {
         let conn = connect_bus(self.user)?;
-        let _: OwnedObjectPath = call_typed(
+        let job: OwnedObjectPath = call_typed(
             &conn,
             "org.freedesktop.systemd1",
             "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager",
-            "StopUnit",
+            method,
             &(unit, "replace"),
             true,
             None,
         )?;
-        Ok(())
+        let t0 = Instant::now();
+        wait_for_job(
+            unit,
+            want_active,
+            JOB_TIMEOUT,
+            || unit_snapshot(&conn, unit, &job),
+            || t0.elapsed(),
+            || std::thread::sleep(Duration::from_millis(100)),
+        )
     }
 
+    /// Enable the unit file, then make systemd reload. A failed reload is reported as
+    /// `ReloadFailed`: the unit file is already enabled then.
     pub fn enable(&self, unit: &str) -> Result<(), ServiceError> {
         let conn = connect_bus(self.user)?;
         let units = vec![unit];
@@ -638,19 +703,10 @@ impl SystemdClient {
             true,
             None,
         )?;
-        let _ = call_void(
-            &conn,
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "Reload",
-            &(),
-            true,
-            None,
-        );
-        Ok(())
+        reload(&conn)
     }
 
+    /// Disable the unit file, then make systemd reload (a failed reload is `ReloadFailed`).
     pub fn disable(&self, unit: &str) -> Result<(), ServiceError> {
         let conn = connect_bus(self.user)?;
         let units = vec![unit];
@@ -664,18 +720,143 @@ impl SystemdClient {
             true,
             None,
         )?;
-        let _ = call_void(
-            &conn,
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "Reload",
-            &(),
-            true,
-            None,
-        );
-        Ok(())
+        reload(&conn)
     }
+}
+
+/// What systemd says after a unit file change was saved.
+pub const RELOAD_FAILED: &str = "The change was saved, but systemd did not reload its settings.";
+
+fn reload(conn: &Connection) -> Result<(), ServiceError> {
+    call_void(
+        conn,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "Reload",
+        &(),
+        true,
+        None,
+    )
+    .map_err(|e| ServiceError::new("ReloadFailed", RELOAD_FAILED).with_detail(format!("{}: {}", e.kind, e.message)))
+}
+
+/// One look at a unit while its job runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitSnapshot {
+    /// The job object still exists.
+    pub job_running: bool,
+    pub active: String,
+    pub sub: String,
+    /// The unit's `Result` (`success`, `exit-code`, `timeout`, ...).
+    pub result: String,
+}
+
+/// Where a start / stop job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobVerdict {
+    Pending,
+    Done,
+    Failed,
+    TimedOut,
+}
+
+/// Decide from one snapshot. A start is done once the unit is `active`; a stop once it is
+/// `inactive` or `failed`. A finished job that did not get there failed.
+pub fn judge_job(want_active: bool, snap: &UnitSnapshot, timed_out: bool) -> JobVerdict {
+    let reached = if want_active {
+        snap.active == "active"
+    } else {
+        matches!(snap.active.as_str(), "inactive" | "failed")
+    };
+    if reached {
+        JobVerdict::Done
+    } else if (want_active && snap.active == "failed") || !snap.job_running {
+        JobVerdict::Failed
+    } else if timed_out {
+        JobVerdict::TimedOut
+    } else {
+        JobVerdict::Pending
+    }
+}
+
+pub const START_FAILED: &str = "The service did not start.";
+pub const STOP_FAILED: &str = "The service did not stop.";
+pub const START_SLOW: &str = "The service did not finish starting in time.";
+pub const STOP_SLOW: &str = "The service did not finish stopping in time.";
+
+/// Poll `snapshot` until the job is done, failed, or `limit` has passed.
+pub fn wait_for_job(
+    unit: &str,
+    want_active: bool,
+    limit: Duration,
+    mut snapshot: impl FnMut() -> Result<UnitSnapshot, ServiceError>,
+    mut elapsed: impl FnMut() -> Duration,
+    mut pause: impl FnMut(),
+) -> Result<(), ServiceError> {
+    loop {
+        let snap = snapshot()?;
+        let line = || {
+            let result = if snap.result.is_empty() { String::new() } else { format!(", result: {}", snap.result) };
+            format!("{unit}: {} ({}{result})", snap.active, snap.sub)
+        };
+        match judge_job(want_active, &snap, elapsed() >= limit) {
+            JobVerdict::Pending => pause(),
+            JobVerdict::Done => return Ok(()),
+            JobVerdict::Failed => {
+                let msg = if want_active { START_FAILED } else { STOP_FAILED };
+                return Err(ServiceError::new("Failed", msg).with_detail(line()));
+            }
+            JobVerdict::TimedOut => {
+                let msg = if want_active { START_SLOW } else { STOP_SLOW };
+                return Err(ServiceError::new("Timeout", msg).with_detail(line()));
+            }
+        }
+    }
+}
+
+/// The job and unit state right now (system or user bus).
+fn unit_snapshot(conn: &Connection, unit: &str, job: &OwnedObjectPath) -> Result<UnitSnapshot, ServiceError> {
+    // The job first: once it is gone, the unit state read next is the final one.
+    let job_running = call_typed::<_, OwnedValue>(
+        conn,
+        "org.freedesktop.systemd1",
+        job.as_str(),
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &("org.freedesktop.systemd1.Job", "State"),
+        false,
+        None,
+    )
+    .is_ok();
+    let path: OwnedObjectPath = call_typed(
+        conn,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "LoadUnit",
+        &(unit,),
+        false,
+        None,
+    )?;
+    let get_all = |iface: &str| {
+        call_typed::<_, HashMap<String, OwnedValue>>(
+            conn,
+            "org.freedesktop.systemd1",
+            path.as_str(),
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            &(iface,),
+            false,
+            None,
+        )
+    };
+    let props = get_all("org.freedesktop.systemd1.Unit")?;
+    let kind = if unit.ends_with(".socket") { "Socket" } else { "Service" };
+    let result = get_all(&format!("org.freedesktop.systemd1.{kind}"))
+        .map(|p| prop_str(&p, "Result"))
+        .unwrap_or_default();
+    Ok(UnitSnapshot { job_running, active: prop_str(&props, "ActiveState"), sub: prop_str(&props, "SubState"), result })
 }
 
 pub fn prop_str(props: &HashMap<String, OwnedValue>, key: &str) -> String {
@@ -707,8 +888,106 @@ mod tests {
         env::remove_var("NFUA_HARNESS");
     }
 
+    fn snap(job_running: bool, active: &str) -> UnitSnapshot {
+        UnitSnapshot { job_running, active: active.into(), sub: "x".into(), result: String::new() }
+    }
+
     #[test]
-    fn test_claude_automation_gate() {
+    fn job_verdicts_for_start_and_stop() {
+        use JobVerdict::*;
+        // Start: active is done; failed or a finished job short of active is a failure.
+        assert_eq!(judge_job(true, &snap(true, "activating"), false), Pending);
+        assert_eq!(judge_job(true, &snap(true, "active"), false), Done);
+        assert_eq!(judge_job(false, &snap(false, "inactive"), true), Done, "done wins over the clock");
+        assert_eq!(judge_job(true, &snap(false, "active"), false), Done);
+        assert_eq!(judge_job(true, &snap(true, "failed"), false), Failed);
+        assert_eq!(judge_job(true, &snap(false, "inactive"), false), Failed);
+        assert_eq!(judge_job(true, &snap(false, "activating"), false), Failed, "auto-restart loop, no job");
+        assert_eq!(judge_job(true, &snap(true, "activating"), true), TimedOut);
+        // Stop: inactive or failed is down.
+        assert_eq!(judge_job(false, &snap(true, "deactivating"), false), Pending);
+        assert_eq!(judge_job(false, &snap(true, "failed"), false), Done);
+        assert_eq!(judge_job(false, &snap(false, "active"), false), Failed, "started again");
+        assert_eq!(judge_job(false, &snap(true, "deactivating"), true), TimedOut);
+    }
+
+    #[test]
+    fn job_wait_polls_until_done_failed_or_out_of_time() {
+        let run = |want: bool, seq: Vec<UnitSnapshot>, limit_polls: u32| {
+            let mut seq = seq.into_iter();
+            let mut last = None;
+            let polls = std::cell::Cell::new(0u32);
+            let mut paused = 0u32;
+            let r = wait_for_job(
+                "ssh.service",
+                want,
+                Duration::from_secs(20),
+                || {
+                    polls.set(polls.get() + 1);
+                    let s = seq.next().or(last.clone()).unwrap();
+                    last = Some(s.clone());
+                    Ok(s)
+                },
+                || Duration::from_secs(if polls.get() >= limit_polls { 20 } else { 0 }),
+                || paused += 1,
+            );
+            (r, paused)
+        };
+        let (r, paused) = run(true, vec![snap(true, "activating"), snap(true, "activating"), snap(false, "active")], 99);
+        assert!(r.is_ok());
+        assert_eq!(paused, 2);
+        // The unit failed: the real state comes through.
+        let mut failed = snap(false, "failed");
+        failed.sub = "failed".into();
+        failed.result = "exit-code".into();
+        let (r, _) = run(true, vec![snap(true, "activating"), failed], 99);
+        let e = r.unwrap_err();
+        assert_eq!((e.kind.as_str(), e.message.as_str()), ("Failed", START_FAILED));
+        assert_eq!(e.detail, ["ssh.service: failed (failed, result: exit-code)"]);
+        // Never finishes: bounded.
+        let (r, paused) = run(true, vec![snap(true, "activating")], 5);
+        let e = r.unwrap_err();
+        assert_eq!((e.kind.as_str(), e.message.as_str()), ("Timeout", START_SLOW));
+        assert_eq!(paused, 4);
+        let (r, _) = run(false, vec![snap(true, "deactivating")], 3);
+        assert_eq!(r.unwrap_err().message, STOP_SLOW);
+        // The bus fails mid-wait: that error, at once.
+        let r = wait_for_job("x", true, Duration::from_secs(1), || Err(ServiceError::new("Bus", "gone")), || Duration::ZERO, || {});
+        assert_eq!(r.unwrap_err().kind, "Bus");
+    }
+
+    #[test]
+    fn bounded_calls_give_up_on_a_silent_service() {
+        let Some(bus) = crate::test_bus::PrivateBus::start() else {
+            eprintln!("dbus-daemon not available: skipped");
+            return;
+        };
+        // Owns a name, never answers.
+        let silent = bus.connect();
+        silent.request_name("io.github.nfuaos.Silent1").unwrap();
+        let conn = bus.connect();
+        let proxy = zbus::blocking::Proxy::new(&conn, "io.github.nfuaos.Silent1", "/x", "io.github.nfuaos.Silent1").unwrap();
+        let t0 = Instant::now();
+        let r: zbus::Result<String> = bounded(proxy.inner().call("Get", &()), Duration::from_millis(200));
+        let e = r.unwrap_err();
+        assert!(is_timeout(&e), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        let mapped = map_zbus_err(e, None);
+        assert_eq!((mapped.kind.as_str(), mapped.message.as_str()), ("NoReply", NO_ANSWER));
+        // A quick answer passes through unchanged.
+        let ask = async {
+            let reply = conn
+                .inner()
+                .call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "NameHasOwner", &("io.github.nfuaos.Silent1",))
+                .await?;
+            reply.body().deserialize::<bool>()
+        };
+        assert!(bounded(ask, Duration::from_secs(5)).unwrap());
+        drop(silent);
+    }
+
+    #[test]
+    fn test_agent_automation_gate() {
         let prev_bus = env::var_os("NFUA_SYSPROP_BUS_ADDRESS");
         env::remove_var("NFUA_SYSPROP_BUS_ADDRESS");
         env::set_var("CLAUDE_CODE_TEST_MARKER", "1");

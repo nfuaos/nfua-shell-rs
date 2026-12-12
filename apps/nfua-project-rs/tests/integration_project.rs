@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::shm_surface::{
-    PhysicalKeys, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SUPER_L, XK_UP,
+    PhysicalKeys, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_RIGHT, XK_SUPER_L, XK_UP,
 };
 use x11rb::protocol::xproto::{
     BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
@@ -252,6 +252,17 @@ fn xtest_key_tap(conn: &RustConnection, kc: u8) {
     let _ = conn.sync();
 }
 
+/// Centre of a `[x, y, w, h]` root-coordinate rect from `STATUS` (`tile_rects`, ...).
+fn rect_center(v: &serde_json::Value) -> (i16, i16) {
+    let a: Vec<i64> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("rect expected, got {v}"))
+        .iter()
+        .map(|n| n.as_i64().unwrap())
+        .collect();
+    ((a[0] + a[2] / 2) as i16, (a[1] + a[3] / 2) as i16)
+}
+
 fn xtest_click(conn: &RustConnection, x: i16, y: i16) {
     let _ = xtest::fake_input(conn, MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, x, y, 0);
     let _ = conn.sync();
@@ -361,13 +372,15 @@ fn test_live_x11_xtest_keyboard_navigation_super_p_and_apply() {
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(get_status(&sock)["selected"], "pc");
 
-    // Down -> duplicate
-    xtest_key_tap(&conn, kc_down);
+    // 2x2 grid: [1 pc][2 duplicate] / [3 extend][4 second]
+    let kc_right = pkeys.code_for_keysym(XK_RIGHT).expect("Right keycode");
+    // Right -> duplicate
+    xtest_key_tap(&conn, kc_right);
     assert!(wait_until(1000, || get_status(&sock)["selected"] == "duplicate"));
 
-    // Down -> extend
+    // Down -> second (row below)
     xtest_key_tap(&conn, kc_down);
-    assert!(wait_until(1000, || get_status(&sock)["selected"] == "extend"));
+    assert!(wait_until(1000, || get_status(&sock)["selected"] == "second"));
 
     // Up -> duplicate
     xtest_key_tap(&conn, kc_up);
@@ -406,6 +419,19 @@ fn test_live_x11_xtest_keyboard_navigation_super_p_and_apply() {
     assert!(wait_until(1000, || get_status(&sock)["visible"] == false));
     assert_eq!(get_status(&sock)["last"], "closed");
 
+    // 1-key pick: digit 2 applies Duplicate at once (no Enter needed).
+    let kc_2 = pkeys.code_for_keysym(0x0032).expect("2 keycode");
+    assert!(matches!(
+        ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
+        AskResult::Reply(ref r) if r == "OK"
+    ));
+    std::thread::sleep(Duration::from_millis(60));
+    xtest_key_tap(&conn, kc_2);
+    assert!(wait_until(1500, || get_status(&sock)["visible"] == false));
+    let st = get_status(&sock);
+    assert_eq!(st["last"], "kept", "{st}");
+    assert_eq!(st["choice"], "duplicate", "{st}");
+
     let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
     if let Some(mut c) = daemon.0.take() {
         let _ = c.wait();
@@ -422,14 +448,41 @@ fn test_live_x11_xtest_mouse_clicks_rate_pill_and_click_outside() {
     let mut daemon = spawn_daemon(&xvfb.disp, &home, &cfg, &rt, &sock, &mock_xr);
     let (conn, _) = RustConnection::connect(Some(&xvfb.disp)).expect("connect Xvfb");
 
-    // Panel at 200% scale on 3840x2160 sits at x = 3120..3840, y = 0..2160.
-    // Tile 3 ("Second screen only"): logical y = 279..351 -> physical y = 558..702.
+    // Panel at 200% scale on 3840x2160 sits at x = 3120..3840; STATUS reports root rects.
     assert!(matches!(
         ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
-    xtest_click(&conn, 3400, 630);
+    let st = get_status(&sock);
+    assert!(
+        st["monitors"].as_str().unwrap_or("").contains("HDMI-0: 3840\u{d7}2160 @ "),
+        "monitor badges: {st}"
+    );
+    let (t0x, t0y) = rect_center(&st["tile_rects"][0]);
+    let (t1x, t1y) = rect_center(&st["tile_rects"][1]);
+    assert!(t0y == t1y && t0x < t1x && t0x > 3120, "2x2 grid row: {st}");
+
+    // Drag-off cancel: press on tile 1, move to tile 2, release -> nothing applied, still open.
+    let _ = xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, t0x, t0y, 0);
+    let _ = conn.sync();
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = xtest::fake_input(&conn, BUTTON_PRESS_EVENT, 1, 0, x11rb::NONE, 0, 0, 0);
+    let _ = conn.sync();
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, x11rb::NONE, t1x, t1y, 0);
+    let _ = conn.sync();
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = xtest::fake_input(&conn, BUTTON_RELEASE_EVENT, 1, 0, x11rb::NONE, 0, 0, 0);
+    let _ = conn.sync();
+    std::thread::sleep(Duration::from_millis(120));
+    let st = get_status(&sock);
+    assert_eq!(st["visible"], true, "drag-off must not apply: {st}");
+    assert!(fs::read_to_string(&log_file).unwrap_or_default().lines().all(|l| !l.contains("--off")));
+
+    // Tile 4 ("Second screen only") on release over the same tile.
+    let (sx, sy) = rect_center(&st["tile_rects"][3]);
+    xtest_click(&conn, sx, sy);
     assert!(wait_until(1500, || get_status(&sock)["visible"] == false));
     let calls = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
@@ -439,14 +492,14 @@ fn test_live_x11_xtest_mouse_clicks_rate_pill_and_click_outside() {
         "expected Second screen only xrandr call, got: {calls}"
     );
 
-    // Re-open and click "120 Hz" refresh rate pill (logical y = 383.5..407.5 -> phys y = 790;
-    // pill 0 "60 Hz" is x=40..150, pill 1 "120 Hz" is x=162..290 -> root x = 3120 + 220 = 3340)
+    // Re-open and click the "120 Hz" refresh rate pill (pill 1).
     assert!(matches!(
         ipc::ask(&sock, "SHOW", Duration::from_secs(5)),
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
-    xtest_click(&conn, 3340, 790);
+    let (rx, ry) = rect_center(&get_status(&sock)["rate_rects"][1]);
+    xtest_click(&conn, rx, ry);
     assert!(wait_until(1500, || get_status(&sock)["visible"] == false));
     let calls2 = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
@@ -494,9 +547,9 @@ fn test_single_display_detect_and_standalone_shot() {
     std::thread::sleep(Duration::from_millis(60));
 
     // Plug in second monitor in mock state, then click "Detect" button
-    // (logical y ~ 452..480 -> phys y ~ 930, x = 3120 + 100 = 3220)
+    let (dx, dy) = rect_center(&get_status(&sock)["detect_rect"]);
     fs::write(&state_file, "two").unwrap();
-    xtest_click(&conn, 3220, 930);
+    xtest_click(&conn, dx, dy);
     assert!(wait_until(1500, || get_status(&sock)["displays"] == 2));
     assert_eq!(get_status(&sock)["choice"], "pc");
     let calls = fs::read_to_string(&log_file).unwrap_or_default();
@@ -537,6 +590,29 @@ fn test_single_display_detect_and_standalone_shot() {
     assert_eq!(info["displays"], 2);
     assert_eq!(info["choice"], "pc");
     assert!(shot.is_file() && fs::metadata(&shot).unwrap().len() > 2000);
+    assert!(info["monitors"].as_str().unwrap_or("").contains(" Hz"), "{info}");
+
+    // --shot FILE --theme light renders the Light palette and says so.
+    for mode in ["light", "dark"] {
+        let themed = tmp.join(format!("standalone-{mode}.png"));
+        let out = Command::new("prlimit")
+            .args(["--core=1:1", bin, "--dry-run", "--shot", themed.to_str().unwrap(), "--theme", mode])
+            .env("DISPLAY", &xvfb.disp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_RUNTIME_DIR", &rt)
+            .env("QT_SCREEN_SCALE_FACTORS", "2")
+            .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+            .env("NFUA_PROJECT_XRANDR", &mock_xr)
+            .output()
+            .expect("run themed --shot");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&out.stdout).expect("themed shot json");
+        assert_eq!(info["theme"], mode);
+        assert!(themed.is_file() && fs::metadata(&themed).unwrap().len() > 2000);
+    }
+    let bad = Command::new(bin).args(["--shot", "/dev/null", "--theme", "purple"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -612,8 +688,7 @@ sys.exit(0)
         AskResult::Reply(ref r) if r == "OK"
     ));
     std::thread::sleep(Duration::from_millis(60));
-    xtest_key_tap(&conn, kc_down);
-    xtest_key_tap(&conn, kc_down);
+    xtest_key_tap(&conn, kc_down); // 2x2 grid: pc -> extend (row below)
     assert!(wait_until(1000, || get_status(&sock)["selected"] == "extend"));
     xtest_key_tap(&conn, kc_ret);
 

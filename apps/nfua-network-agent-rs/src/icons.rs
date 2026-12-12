@@ -97,60 +97,95 @@ fn stroke_circle(
 
 fn draw_wired_base(pm: &mut Pixmap, ink: (u8, u8, u8), variant: u8, tf: Transform) {
     // variant: 0 = wired, 1 = wired-warn, 2 = disconnected
-    let paint = make_paint(ink, 255);
-    let st = Stroke {
-        width: 1.8,
-        line_cap: LineCap::Butt,
-        line_join: LineJoin::Miter,
-        ..Default::default()
+    // Use crisp integer-snapped bars for the horizontal/vertical monitor + RJ45 plug geometry
+    // so 100%-150% icons (16-24 px) stay razor-sharp with zero fractional anti-alias blur.
+    let szi = pm.width() as i32;
+    let sf = szi as f32;
+    let fill_px = |pm: &mut Pixmap, x0: i32, y0: i32, w: i32, h: i32, col: (u8, u8, u8)| {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let rx0 = x0.max(0);
+        let ry0 = y0.max(0);
+        let rx1 = (x0 + w).min(pw);
+        let ry1 = (y0 + h).min(ph);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let data = pm.data_mut();
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let off = ((y * pw + x) as usize) * 4;
+                data[off] = col.0;
+                data[off + 1] = col.1;
+                data[off + 2] = col.2;
+                data[off + 3] = 255;
+            }
+        }
     };
 
-    let mut pb = PathBuilder::new();
-    pb.move_to(10.4, 12.8);
-    pb.line_to(10.4, 4.8);
-    pb.line_to(28.4, 4.8);
-    match variant {
-        0 => {
-            pb.line_to(28.4, 19.2);
-            pb.line_to(15.0, 19.2);
-        }
-        1 => {
-            pb.line_to(28.4, 18.4);
-            add_line(&mut pb, 15.0, 19.2, 23.2, 19.2);
-        }
-        _ => {
-            pb.line_to(28.4, 18.2);
-            add_line(&mut pb, 15.0, 19.2, 22.4, 19.2);
-        }
+    let t = (sf / 16.0).round().max(1.0) as i32;
+    let tp = if szi >= 30 { 2 } else { 1 };
+    let plug_x0 = (sf * 0.10).round().max(1.0) as i32;
+    let plug_y0 = (sf * 0.48).round() as i32;
+    let plug_h = ((sf * 0.28).round() as i32).max(3 * t + 2);
+    let min_plug_w = 2 * t + 2 * tp + 3;
+    let mut plug_w = ((sf * 0.28).round() as i32).max(min_plug_w);
+    if (plug_w - t) % 2 != 0 {
+        plug_w += 1;
     }
-    add_line(&mut pb, 19.4, 19.2, 19.4, 24.2);
-    let stand_x2 = match variant {
-        0 => 23.2,
-        1 => 20.6,
-        _ => 19.6,
-    };
-    add_line(&mut pb, 15.6, 24.2, stand_x2, 24.2);
-    // RJ45 plug rectangle + cable
-    if let Some(r) = Rect::from_xywh(3.6, 15.2, 8.0, 8.4) {
-        pb.push_rect(r);
-    }
-    add_line(&mut pb, 7.6, 23.6, 7.6, 28.0);
-    if let Some(path) = pb.finish() {
-        pm.stroke_path(&path, &paint, &st, tf, None);
-    }
+    let plug_x1 = plug_x0 + plug_w;
+    let plug_y1 = (plug_y0 + plug_h).min(szi - 2 * t);
+    let cord_x = plug_x0 + (plug_w - t) / 2;
+    let cord_y1 = (sf * 0.90).round().min(sf) as i32;
 
-    // RJ45 pins (stroke-width 1.3)
-    let mut pins = PathBuilder::new();
-    add_line(&mut pins, 6.3, 15.2, 6.3, 18.2);
-    add_line(&mut pins, 8.9, 15.2, 8.9, 18.2);
-    let pin_st = Stroke {
-        width: 1.3,
-        line_cap: LineCap::Butt,
-        ..Default::default()
+    let mon_x0 = (sf * 0.32).round() as i32;
+    let mon_y0 = (sf * 0.14).round().max(1.0) as i32;
+    let mon_x1 = (sf * 0.90).round().min(sf - 1.0) as i32;
+    let mon_y1 = (sf * 0.62).round() as i32;
+    let gap = t.max(1);
+
+    // Monitor top, right (clipped slightly for badge variants), left above plug, bottom right of plug
+    fill_px(pm, mon_x0, mon_y0, mon_x1 - mon_x0, t, ink);
+    let right_y1 = if variant == 0 { mon_y1 } else { (mon_y1 - t).max(mon_y0 + t) };
+    fill_px(pm, mon_x1 - t, mon_y0, t, right_y1 - mon_y0, ink);
+    let mon_left_y1 = (plug_y0 - gap).max(mon_y0 + t);
+    fill_px(pm, mon_x0, mon_y0, t, mon_left_y1 - mon_y0, ink);
+    let mon_bot_x0 = (plug_x1 + gap).min(mon_x1 - t);
+    let mon_bot_x1 = match variant {
+        0 => mon_x1,
+        1 => (sf * 0.72).round() as i32,
+        _ => (sf * 0.70).round() as i32,
     };
-    if let Some(path) = pins.finish() {
-        pm.stroke_path(&path, &paint, &pin_st, tf, None);
-    }
+    fill_px(pm, mon_bot_x0, mon_y1 - t, (mon_bot_x1 - mon_bot_x0).max(0), t, ink);
+
+    // Monitor neck & foot
+    let neck_x = mon_x0 + (mon_x1 - mon_x0 - t) / 2;
+    let foot_y = (sf * 0.76).round() as i32;
+    fill_px(pm, neck_x, mon_y1, t, (foot_y - mon_y1).max(t), ink);
+    let foot_x0 = (sf * 0.48).round() as i32;
+    let foot_x1 = match variant {
+        0 => (sf * 0.74).round() as i32,
+        1 => (sf * 0.64).round() as i32,
+        _ => (sf * 0.61).round() as i32,
+    };
+    fill_px(pm, foot_x0, foot_y, (foot_x1 - foot_x0).max(t), t, ink);
+
+    // RJ45 plug frame, symmetric pins, and bottom cable
+    fill_px(pm, plug_x0, plug_y0, plug_w, t, ink);
+    fill_px(pm, plug_x0, plug_y1 - t, plug_w, t, ink);
+    fill_px(pm, plug_x0, plug_y0, t, plug_y1 - plug_y0, ink);
+    fill_px(pm, plug_x1 - t, plug_y0, t, plug_y1 - plug_y0, ink);
+    let pin_span = plug_w - 2 * t;
+    let side_gap = ((pin_span - 2 * tp) / 3).max(1);
+    let pin1_x = plug_x0 + t + side_gap;
+    let pin2_x = plug_x1 - t - side_gap - tp;
+    let pin_h = ((plug_y1 - plug_y0 - 2 * t) / 2).max(1);
+    fill_px(pm, pin1_x, plug_y0 + t, tp, pin_h, ink);
+    fill_px(pm, pin2_x, plug_y0 + t, tp, pin_h, ink);
+    fill_px(pm, cord_x, plug_y1, t, (cord_y1 - plug_y1).max(t), ink);
 
     if variant == 1 {
         // Amber alert triangle
@@ -480,14 +515,14 @@ pub fn draw_eye_icon(
 /// Crisp NFUA checkbox (blue accent fill + white checkmark when checked, matching `agent-wifi-retry-*.png`).
 pub fn draw_checkbox(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
+    pos: (i32, i32),
     size_px: i32,
     checked: bool,
     enabled: bool,
     accent: (u8, u8, u8),
     light: bool,
 ) {
+    let (x, y) = pos;
     let sz = size_px.max(10);
     let border_t = (sz / 14).max(1);
     if checked {

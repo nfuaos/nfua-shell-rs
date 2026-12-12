@@ -1,6 +1,7 @@
 //! Agent-session gate for external app launches, settings writes, and real history.
 //! Mirrors `nfua_bench/safety.py` + `nfua_common/automation.py` (reads prefix list from data file).
 
+use nfua_common_rs::i18n;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CStr;
@@ -49,9 +50,7 @@ fn load_automation_meta() -> (Vec<String>, String) {
         }
     }
 
-    if !prefixes.iter().any(|p| p == "ANTIGRAVITY_") {
-        prefixes.push("ANTIGRAVITY_".to_string());
-    }
+    // The built-in agent-session prefixes are matched by hash in `agent_gate` (always on).
     (prefixes, label)
 }
 
@@ -71,17 +70,21 @@ pub fn gate_message(keys: &[String]) -> String {
 
 pub fn dry_run_message(label: &str, cmd: &str) -> String {
     let (_, auto_lbl) = load_automation_meta();
-    let mut chars = auto_lbl.chars();
+    let auto_loc = i18n::tr_dyn(&auto_lbl);
+    let mut chars = auto_loc.chars();
     let cap = match chars.next() {
         Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-        None => "Agent session".to_string(),
+        None => i18n::tr("Agent session").to_string(),
     };
-    format!("{cap} dry-run: would open {label} ({cmd}).")
+    format!("{cap}: {label} ({cmd}).")
 }
 
 pub fn is_marker_key(key: &str) -> bool {
     let (prefixes, _) = load_automation_meta();
-    key == "NFUA_AUTOMATION" || prefixes.iter().any(|p| key.starts_with(p.as_str()))
+    key == "NFUA_AUTOMATION"
+        || key == nfua_common_rs::agent_gate::READONLY_VAR
+        || nfua_common_rs::agent_gate::is_agent_env_key(key.as_bytes())
+        || prefixes.iter().any(|p| key.starts_with(p.as_str()))
 }
 
 fn marker_keys_in_map(env_map: &HashMap<String, String>) -> Vec<String> {
@@ -89,7 +92,7 @@ fn marker_keys_in_map(env_map: &HashMap<String, String>) -> Vec<String> {
         .keys()
         .filter(|k| is_marker_key(k))
         .filter(|k| {
-            if k.as_str() == "NFUA_AUTOMATION" {
+            if k.as_str() == "NFUA_AUTOMATION" || k.as_str() == nfua_common_rs::agent_gate::READONLY_VAR {
                 env_map
                     .get(*k)
                     .map(|v| !v.is_empty() && v != "0")
@@ -114,7 +117,7 @@ pub fn gate_env(env_map: &HashMap<String, String>) -> Option<String> {
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
-        return Some("Read-only mode ($NFUA_BENCH_READONLY): nothing is changed.".to_string());
+        return Some(i18n::tr("Read-only mode ($NFUA_BENCH_READONLY): nothing is changed.").to_string());
     }
     None
 }
@@ -194,7 +197,9 @@ pub fn can_save_history(history_path: &Path) -> bool {
 /// Fail-closed check of `/proc/<pid>/environ` for Unix socket callers.
 pub fn gate_pid(pid: u32) -> Option<String> {
     if pid == 0 {
-        return Some("Could not tell who asked (missing process id): nothing is changed.".into());
+        return Some(
+            i18n::tr("Could not tell who asked (missing process id): nothing is changed.").into(),
+        );
     }
     let raw = match fs::read(format!("/proc/{pid}/environ")) {
         Ok(b) => b,
@@ -211,8 +216,13 @@ pub fn gate_pid(pid: u32) -> Option<String> {
             continue;
         }
         let key_bytes = entry.split(|&b| b == b'=').next().unwrap_or(entry);
+        let value = entry.get(key_bytes.len() + 1..).unwrap_or(b"");
         let key = String::from_utf8_lossy(key_bytes).into_owned();
-        if key == "NFUA_AUTOMATION" || prefixes.iter().any(|p| key.starts_with(p.as_str())) {
+        if key == "NFUA_AUTOMATION"
+            || nfua_common_rs::agent_gate::is_agent_env_key(key_bytes)
+            || nfua_common_rs::agent_gate::is_agent_env_pair(key_bytes, value)
+            || prefixes.iter().any(|p| key.starts_with(p.as_str()))
+        {
             found.push(key);
         }
     }

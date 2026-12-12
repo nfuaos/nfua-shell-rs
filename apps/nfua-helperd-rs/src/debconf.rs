@@ -43,9 +43,11 @@ impl Question {
     fn public(&self, name: &str) -> Value {
         let kind = if self.get("type").is_empty() { "note" } else { self.get("type") };
         let choices: Vec<&str> = self.get("choices").split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
+        // Never expose existing/default values of password questions over the system bus.
+        let default_val = if kind == "password" { "" } else { self.get("value") };
         json!({
             "name": name, "type": kind, "description": self.text("description"),
-            "extended": self.text("extended_description"), "choices": choices, "default": self.get("value"),
+            "extended": self.text("extended_description"), "choices": choices, "default": default_val,
             "licence": self.licence(name),
         })
     }
@@ -166,10 +168,13 @@ impl Debconf {
                             let answer = answers.get(&n).cloned();
                             let answered = answer.is_some();
                             q.fields.extend(answer.map(|a| ("value".to_string(), a)));
+                            let kind = q.get("type");
+                            // Never record secret answers in completed job question history.
+                            let recorded_answer = if kind == "password" { String::new() } else { q.get("value").into() };
                             self.state().asked.push(Asked {
-                                kind: q.get("type").into(),
+                                kind: kind.into(),
                                 licence: q.licence(&n),
-                                answer: q.get("value").into(),
+                                answer: recorded_answer,
                                 name: n,
                                 answered,
                             });
@@ -265,8 +270,10 @@ pub mod tests {
         last.trim().into()
     }
 
-    fn server(dir: &Path, wait: u64, here: bool) -> (Arc<Debconf>, Arc<Mutex<Vec<(String, String)>>>) {
-        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    type SeenQuestions = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn server(dir: &Path, wait: u64, here: bool) -> (Arc<Debconf>, SeenQuestions) {
+        let seen: SeenQuestions = Arc::default();
         let s = seen.clone();
         let ask: Ask = Box::new(move |q, t| s.lock().unwrap().push((q.into(), t.into())));
         let d = Debconf::start(dir, "0123456789abcdef0", Duration::from_secs(wait), ask, Box::new(move || here)).unwrap();
@@ -308,5 +315,48 @@ pub mod tests {
             assert!(a.licence && !a.answered && a.answer == "false");
             d.stop();
         }
+    }
+
+    #[test]
+    fn password_defaults_and_answers_are_redacted_while_still_delivered_to_package() {
+        let r = temp_root("dc-pw");
+        let (d, seen) = server(&r.path("/run"), 30, true);
+        let (path, me) = (d.path.clone(), d.clone());
+        let t = std::thread::spawn(move || {
+            let s = UnixStream::connect(&path).unwrap();
+            let (mut out, mut from) = (s.try_clone().unwrap(), BufReader::new(s));
+            let mut last = String::new();
+            for l in [
+                "DATA pkg/secret type password",
+                "DATA pkg/secret description Enter passphrase",
+                "SET pkg/secret prefilled-secret",
+                "INPUT high pkg/secret",
+                "GO",
+                "GET pkg/secret",
+            ] {
+                out.write_all(format!("{l}\n").as_bytes()).unwrap();
+                last.clear();
+                from.read_line(&mut last).unwrap();
+                assert!(last.starts_with('0'), "{l}");
+            }
+            last.trim().to_string()
+        });
+        while !me.waiting() || seen.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (qid, text) = seen.lock().unwrap()[0].clone();
+        let q: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(q[0]["type"], "password");
+        assert_eq!(q[0]["default"], "");
+        assert!(!text.contains("prefilled-secret"));
+        assert!(d.take(&qid, Answers::from([("pkg/secret".into(), "user-secret".into())])));
+        // Package still receives the real answer via GET.
+        assert_eq!(t.join().unwrap(), "0 user-secret");
+        // Recorded history redacts the password answer.
+        let asked = d.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].answered);
+        assert_eq!(asked[0].answer, "");
+        d.stop();
     }
 }

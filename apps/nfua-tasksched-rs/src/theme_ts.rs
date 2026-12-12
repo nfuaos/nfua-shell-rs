@@ -1,9 +1,12 @@
 //! Modern dark & light palettes, rounded-surface primitives, and crisp vector glyphs
 //! for NFUA OS Task Scheduler (`nfua-tasksched-rs`).
 
+#[cfg(test)]
+use nfua_common_rs::modern_ui::ModernPaletteId;
+use nfua_common_rs::modern_ui::{self, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 
 pub type Rgb = (u8, u8, u8);
 
@@ -50,10 +53,13 @@ pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 #[derive(Debug, Clone, Copy)]
 pub struct TsPalette {
     pub light: bool,
+    pub rounded: bool,
     pub canvas: Rgb,
     pub card: Rgb,
     pub card_hover: Rgb,
     pub card_selected: Rgb,
+    pub row_alt: Rgb,
+    pub panel: Rgb,
     pub sidebar: Rgb,
     pub code_bg: Rgb,
     pub hairline: Rgb,
@@ -69,10 +75,9 @@ pub struct TsPalette {
     pub input_border: Rgb,
     pub btn_bg: Rgb,
     pub btn_hover: Rgb,
-    pub scroll_track: Rgb,
     pub scroll_thumb: Rgb,
     pub toggle_off: Rgb,
-    pub toggle_knob: Rgb,
+    pub toggle_off_knob: Rgb,
     // Semantic status & source badge tokens
     pub emerald: Rgb,
     pub emerald_bg: Rgb,
@@ -93,111 +98,178 @@ pub struct TsPalette {
 }
 
 impl TsPalette {
+    pub fn radius(&self, lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.rounded {
+            ModernTokens::radius_px(lpx, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
     pub fn for_mode(mode: ThemeMode, accent_hex: &str) -> Self {
-        let raw = theme::hex_to_rgb(accent_hex).unwrap_or((0x00, 0x78, 0xd7));
-        // Checked against the canvas (light) / button surface (dark), the closest one per mode
-        let bg = match mode {
-            ThemeMode::Dark => (0x1b, 0x20, 0x2b),
-            ThemeMode::Light => (0xf5, 0xf6, 0xf8),
+        Self::for_style(mode, UiStyle::Modern, accent_hex)
+    }
+
+    #[cfg(test)]
+    pub fn for_style(mode: ThemeMode, style: UiStyle, accent_hex: &str) -> Self {
+        let is_light = mode == ThemeMode::Light;
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, is_light, accent_hex);
+        Self::from_tokens(tok, style)
+    }
+
+    pub fn for_style_live(mode: ThemeMode, style: UiStyle, accent_hex: &str) -> Self {
+        let is_light = mode == ThemeMode::Light;
+        let tok = ModernTokens::from_mode_accent(is_light, accent_hex);
+        Self::from_tokens(tok, style)
+    }
+
+    fn from_tokens(tok: ModernTokens, style: UiStyle) -> Self {
+        let rounded = style.is_modern();
+        let pill_fg = |fg: Rgb, bg: Rgb, card: Rgb| -> Rgb {
+            let mut c = theme::ensure_visible_on_bg(fg, bg, 4.6);
+            if theme::contrast_ratio_rgb(c, card) < 4.6 {
+                c = theme::ensure_visible_on_bg(c, card, 4.6);
+            }
+            c
         };
-        let accent = theme::ensure_visible_on_bg(raw, bg, 3.5);
-        let on_accent = theme::contrast_ink(accent);
-        match mode {
-            ThemeMode::Dark => {
-                let card = (0x12, 0x15, 0x1c);
-                let accent_hover = mix_rgb(accent, (255, 255, 255), 0.14);
-                let accent_soft = mix_rgb(card, accent, 0.16);
-                Self {
-                    light: false,
-                    canvas: (0x06, 0x07, 0x09),
-                    card,
-                    card_hover: (0x24, 0x2b, 0x3a),
-                    card_selected: mix_rgb(card, accent, 0.14),
-                    sidebar: (0x0c, 0x0e, 0x13),
-                    code_bg: (0x06, 0x07, 0x09),
-                    hairline: (0x2c, 0x34, 0x45),
-                    hairline_strong: (0x4a, 0x57, 0x72),
-                    text: (0xff, 0xff, 0xff),
-                    text_dim: (0x8f, 0x9b, 0xb0),
-                    // 4.5:1+ on canvas / card / buttons (was 3.0-3.9:1)
-                    text_muted: (0x80, 0x8c, 0xa2),
-                    accent,
-                    accent_hover,
-                    on_accent,
-                    accent_soft,
-                    input_bg: (0x0c, 0x0e, 0x13),
-                    input_border: (0x2c, 0x34, 0x45),
-                    btn_bg: (0x1b, 0x20, 0x2b),
-                    btn_hover: (0x24, 0x2b, 0x3a),
-                    scroll_track: (0x06, 0x07, 0x09),
-                    scroll_thumb: (0x4a, 0x57, 0x72),
-                    toggle_off: (0x2c, 0x34, 0x45),
-                    toggle_knob: (0xff, 0xff, 0xff),
-                    emerald: (0x22, 0xc5, 0x5e),
-                    emerald_bg: (0x0d, 0x26, 0x19),
-                    emerald_fg: (0x22, 0xc5, 0x5e),
-                    crimson: (0xef, 0x44, 0x44),
-                    crimson_bg: (0x2b, 0x11, 0x16),
-                    crimson_fg: (0xef, 0x44, 0x44),
-                    amber: (0xf5, 0x9e, 0x0b),
-                    amber_bg: (0x2a, 0x1f, 0x0c),
-                    amber_fg: (0xf5, 0x9e, 0x0b),
-                    cyan: (0x38, 0xbd, 0xf8),
-                    cyan_bg: (0x0e, 0x23, 0x33),
-                    cyan_fg: (0x7d, 0xd3, 0xfc),
-                    violet_bg: (0x22, 0x16, 0x33),
-                    violet_fg: (0xc4, 0x8b, 0xfa),
-                    muted_bg: (0x1b, 0x20, 0x2b),
-                    muted_fg: (0x8f, 0x9b, 0xb0),
+        let off_knob = modern_ui::toggle_off_knob(&tok);
+        if !tok.is_light {
+            let card = tok.card;
+            let accent = tok.accent;
+            let accent_hover = mix_rgb(accent, (255, 255, 255), 0.14);
+            let accent_soft = tok.accent_soft;
+            let btn_bg = tok.card2;
+            let muted_bg = tok.card2;
+            let mut text_dim = mix_rgb(tok.muted, tok.text, 0.20);
+            if theme::contrast_ratio_rgb(text_dim, card) < 5.4 {
+                text_dim = theme::ensure_visible_on_bg(text_dim, card, 5.4);
+            }
+            if theme::contrast_ratio_rgb(text_dim, btn_bg) < 5.2 {
+                text_dim = theme::ensure_visible_on_bg(text_dim, btn_bg, 5.2);
+            }
+            let mut text_muted = mix_rgb(text_dim, card, 0.14);
+            for surf in [btn_bg, card, tok.canvas] {
+                if theme::contrast_ratio_rgb(text_muted, surf) < 4.55 {
+                    text_muted = theme::ensure_visible_on_bg(text_muted, surf, 4.6);
                 }
             }
-            ThemeMode::Light => {
-                let card = (0xff, 0xff, 0xff);
-                let accent_hover = mix_rgb(accent, (0, 0, 0), 0.12);
-                let accent_soft = mix_rgb(card, accent, 0.11);
-                Self {
-                    light: true,
-                    canvas: (0xf5, 0xf6, 0xf8),
-                    card,
-                    card_hover: (0xf1, 0xf4, 0xf8),
-                    card_selected: mix_rgb(card, accent, 0.09),
-                    sidebar: (0xff, 0xff, 0xff),
-                    code_bg: (0xf2, 0xf4, 0xf7),
-                    hairline: (0xdf, 0xe3, 0xe8),
-                    hairline_strong: (0xc6, 0xcd, 0xd7),
-                    text: (0x11, 0x18, 0x27),
-                    text_dim: (0x4b, 0x55, 0x63),
-                    // 4.5:1+ on every light surface incl. muted pills (was 4.1-4.8:1)
-                    text_muted: (0x5f, 0x66, 0x73),
-                    accent,
-                    accent_hover,
-                    on_accent,
-                    accent_soft,
-                    input_bg: (0xff, 0xff, 0xff),
-                    input_border: (0xcf, 0xd6, 0xe0),
-                    btn_bg: (0xf3, 0xf4, 0xf6),
-                    btn_hover: (0xe5, 0xe7, 0xeb),
-                    scroll_track: (0xf5, 0xf6, 0xf8),
-                    scroll_thumb: (0xc6, 0xcd, 0xd7),
-                    toggle_off: (0xcb, 0xd5, 0xe1),
-                    toggle_knob: (0xff, 0xff, 0xff),
-                    emerald: (0x16, 0xa3, 0x4a),
-                    emerald_bg: (0xdc, 0xfc, 0xe7),
-                    emerald_fg: (0x15, 0x80, 0x3d),
-                    crimson: (0xdc, 0x26, 0x26),
-                    crimson_bg: (0xfe, 0xe2, 0xe2),
-                    crimson_fg: (0xb9, 0x1c, 0x1c),
-                    amber: (0xd9, 0x77, 0x06),
-                    amber_bg: (0xfe, 0xf3, 0xc7),
-                    amber_fg: (0xb4, 0x53, 0x09),
-                    cyan: (0x02, 0x84, 0xc7),
-                    cyan_bg: (0xe0, 0xf2, 0xfe),
-                    cyan_fg: (0x03, 0x69, 0xa1),
-                    violet_bg: (0xf3, 0xe8, 0xff),
-                    violet_fg: (0x6d, 0x28, 0xd9),
-                    muted_bg: (0xe9, 0xec, 0xf0),
-                    muted_fg: (0x4b, 0x55, 0x63),
+            let emerald_bg = mix_rgb(card, tok.success, 0.16);
+            let crimson_bg = mix_rgb(card, tok.danger, 0.18);
+            let amber_bg = mix_rgb(card, tok.warning, 0.18);
+            let cyan_bg = mix_rgb(card, (0x38, 0xbd, 0xf8), 0.16);
+            let violet_bg = mix_rgb(card, (0xa8, 0x55, 0xf7), 0.18);
+            Self {
+                light: false,
+                rounded,
+                canvas: tok.canvas,
+                card,
+                card_hover: tok.hover,
+                card_selected: mix_rgb(card, accent, 0.14),
+                row_alt: mix_rgb(card, tok.canvas, 0.35),
+                panel: tok.card2,
+                sidebar: tok.sidebar,
+                code_bg: mix_rgb(tok.canvas, card, 0.35),
+                hairline: tok.border,
+                hairline_strong: tok.border_strong,
+                text: tok.text,
+                text_dim,
+                text_muted,
+                accent,
+                accent_hover,
+                on_accent: tok.accent_ink,
+                accent_soft,
+                input_bg: tok.sidebar,
+                input_border: tok.border,
+                btn_bg,
+                btn_hover: tok.hover,
+                scroll_thumb: tok.border_strong,
+                toggle_off: tok.border_strong,
+                toggle_off_knob: off_knob,
+                emerald: tok.success,
+                emerald_bg,
+                emerald_fg: pill_fg((0x4a, 0xde, 0x80), emerald_bg, card),
+                crimson: tok.danger,
+                crimson_bg,
+                crimson_fg: pill_fg((0xfc, 0xa5, 0xa5), crimson_bg, card),
+                amber: tok.warning,
+                amber_bg,
+                amber_fg: pill_fg((0xfc, 0xd3, 0x4d), amber_bg, card),
+                cyan: (0x38, 0xbd, 0xf8),
+                cyan_bg,
+                cyan_fg: pill_fg((0x7d, 0xd3, 0xfc), cyan_bg, card),
+                violet_bg,
+                violet_fg: pill_fg((0xc4, 0x8b, 0xfa), violet_bg, card),
+                muted_bg,
+                muted_fg: text_dim,
+            }
+        } else {
+            let card = tok.card;
+            let accent = tok.accent;
+            let accent_hover = mix_rgb(accent, (0, 0, 0), 0.12);
+            let accent_soft = tok.accent_soft;
+            let btn_bg = tok.card2;
+            let muted_bg = tok.card2;
+            let mut text_dim = mix_rgb(tok.muted, tok.text, 0.25);
+            for surf in [card, btn_bg, muted_bg, tok.canvas] {
+                if theme::contrast_ratio_rgb(text_dim, surf) < 5.4 {
+                    text_dim = theme::ensure_visible_on_bg(text_dim, surf, 5.4);
                 }
+            }
+            let mut text_muted = mix_rgb(text_dim, card, 0.16);
+            for surf in [muted_bg, btn_bg, card, tok.canvas] {
+                if theme::contrast_ratio_rgb(text_muted, surf) < 4.55 {
+                    text_muted = theme::ensure_visible_on_bg(text_muted, surf, 4.6);
+                }
+            }
+            let emerald_bg = mix_rgb(card, tok.success, 0.14);
+            let crimson_bg = mix_rgb(card, tok.danger, 0.12);
+            let amber_bg = mix_rgb(card, tok.warning, 0.15);
+            let cyan_bg = mix_rgb(card, (0x02, 0x84, 0xc7), 0.13);
+            let violet_bg = mix_rgb(card, (0x7c, 0x3a, 0xed), 0.12);
+            Self {
+                light: true,
+                rounded,
+                canvas: tok.canvas,
+                card,
+                card_hover: tok.hover,
+                card_selected: mix_rgb(card, accent, 0.09),
+                row_alt: tok.card2,
+                panel: tok.card2,
+                sidebar: tok.sidebar,
+                code_bg: tok.card2,
+                hairline: tok.border,
+                hairline_strong: tok.border_strong,
+                text: tok.text,
+                text_dim,
+                text_muted,
+                accent,
+                accent_hover,
+                on_accent: tok.accent_ink,
+                accent_soft,
+                input_bg: tok.card,
+                input_border: tok.border_strong,
+                btn_bg,
+                btn_hover: tok.hover,
+                scroll_thumb: tok.border_strong,
+                toggle_off: tok.border_strong,
+                toggle_off_knob: off_knob,
+                emerald: tok.success,
+                emerald_bg,
+                emerald_fg: pill_fg((0x15, 0x80, 0x3d), emerald_bg, card),
+                crimson: tok.danger,
+                crimson_bg,
+                crimson_fg: pill_fg((0xb9, 0x1c, 0x1c), crimson_bg, card),
+                amber: tok.warning,
+                amber_bg,
+                amber_fg: pill_fg((0xb4, 0x53, 0x09), amber_bg, card),
+                cyan: (0x02, 0x84, 0xc7),
+                cyan_bg,
+                cyan_fg: pill_fg((0x03, 0x69, 0xa1), cyan_bg, card),
+                violet_bg,
+                violet_fg: pill_fg((0x6d, 0x28, 0xd9), violet_bg, card),
+                muted_bg,
+                muted_fg: text_dim,
             }
         }
     }
@@ -442,6 +514,22 @@ pub fn fill_triangle(
     }
 }
 
+/// Draw elevated NFUA 5.0 card (rounded or sharp per `pal.rounded`).
+pub fn draw_card(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scale: f32,
+    pal: &TsPalette,
+) {
+    let r = pal.radius(12, w, h, scale);
+    let bw = px(1, scale).max(1);
+    fill_rounded_rect(surf, x, y, w, h, r, pal.card);
+    stroke_rounded_rect(surf, x, y, w, h, r, bw, pal.hairline);
+}
+
 /// Draw modern pill toggle switch (`on` = emerald/accent right thumb, `off` = muted left thumb).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_toggle_switch(
@@ -455,7 +543,7 @@ pub fn draw_toggle_switch(
     hovered: bool,
     pal: &TsPalette,
 ) {
-    let r = h / 2;
+    let r = if pal.rounded { h / 2 } else { 0 };
     let track = if !enabled {
         pal.muted_bg
     } else if on {
@@ -471,18 +559,30 @@ pub fn draw_toggle_switch(
     };
     fill_rounded_rect(surf, x, y, w, h, r, track);
     let pad = (h / 7).max(2);
-    let kr = ((h - pad * 2) as f32) * 0.5;
-    let kcx = if on {
-        (x + w - pad) as f32 - kr
+    let knob = if !enabled {
+        pal.text_muted
+    } else if on {
+        theme::contrast_ink(track)
     } else {
-        (x + pad) as f32 + kr
+        pal.toggle_off_knob
     };
-    let kcy = y as f32 + h as f32 * 0.5;
-    let knob = if enabled { pal.toggle_knob } else { pal.text_muted };
-    fill_circle(surf, kcx, kcy, kr, Some(knob), None);
+    if pal.rounded {
+        let kr = ((h - pad * 2) as f32) * 0.5;
+        let kcx = if on {
+            (x + w - pad) as f32 - kr
+        } else {
+            (x + pad) as f32 + kr
+        };
+        let kcy = y as f32 + h as f32 * 0.5;
+        fill_circle(surf, kcx, kcy, kr, Some(knob), None);
+    } else {
+        let ks = (h - pad * 2).max(4);
+        let kx = if on { x + w - pad - ks } else { x + pad };
+        surf.fill_rect(kx, y + pad, ks, ks, knob);
+    }
 }
 
-/// Draw a modern rounded pill badge (optional leading dot) and return its rendered width.
+/// Draw a modern rounded/sharp pill badge (optional leading dot) and return its rendered width.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill_badge(
     surf: &mut ShmSurface,
@@ -497,14 +597,16 @@ pub fn draw_pill_badge(
     border: Option<Rgb>,
     lpx: f32,
     scale: f32,
+    rounded: bool,
 ) -> i32 {
     let pad_x = px(8, scale);
     let dot_space = if dot.is_some() { px(11, scale) } else { 0 };
     let tw = measure_text(text, label, FontRole::UiBold, lpx, scale);
     let w = pad_x * 2 + dot_space + tw;
-    fill_rounded_rect(surf, x, y, w, h, h / 2, bg);
+    let rad = if rounded { h / 2 } else { 0 };
+    fill_rounded_rect(surf, x, y, w, h, rad, bg);
     if let Some(bc) = border {
-        stroke_rounded_rect(surf, x, y, w, h, h / 2, px(1, scale).max(1), bc);
+        stroke_rounded_rect(surf, x, y, w, h, rad, px(1, scale).max(1), bc);
     }
     if let Some(dc) = dot {
         fill_circle(
@@ -551,7 +653,7 @@ pub fn draw_checkbox(
     enabled: bool,
     pal: &TsPalette,
 ) {
-    let r = (size / 4).max(2);
+    let r = if pal.rounded { (size / 4).max(2) } else { 0 };
     let bdr = (size / 12).max(1);
     if !enabled {
         let fill = if checked { pal.text_muted } else { pal.muted_bg };
@@ -806,5 +908,16 @@ mod contrast_tests {
             assert!(cr(p.text, p.card) > cr(p.text_dim, p.card));
             assert!(cr(p.text_dim, p.card) > cr(p.text_muted, p.card));
         }
+    }
+
+    #[test]
+    fn corner_style_rounded_and_sharp_radii() {
+        let rounded = TsPalette::for_style(ThemeMode::Dark, UiStyle::Modern, "#0078d7");
+        let sharp = TsPalette::for_style(ThemeMode::Dark, UiStyle::Classic, "#0078d7");
+        assert!(rounded.rounded);
+        assert!(!sharp.rounded);
+        assert!(rounded.radius(12, 400, 200, 2.0) > 0);
+        assert_eq!(sharp.radius(12, 400, 200, 2.0), 0);
+        assert_eq!(sharp.radius(999, 120, 32, 2.0), 0);
     }
 }

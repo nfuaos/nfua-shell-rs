@@ -524,13 +524,14 @@ pub fn draw_nav_pill(
         stroke_rounded_rect(surf, rect.x, rect.y, rect.w, rect.h, rad, bw, bdr);
         let bar_w = px(pal.tok.accent_bar_w as f32, scale).max(3);
         let bar_h = (rect.h - px(12.0, scale)).max(px(10.0, scale));
+        let bar_rad = if pal.corners.is_sharp() { 0 } else { bar_w / 2 };
         fill_rounded_rect(
             surf,
             rect.x + px(3.0, scale),
             rect.y + (rect.h - bar_h) / 2,
             bar_w,
             bar_h,
-            bar_w / 2,
+            bar_rad,
             pal.accent,
         );
     } else if hovered {
@@ -542,9 +543,7 @@ pub fn draw_nav_pill(
     } else {
         FontRole::UiRegular
     };
-    let fg = if active {
-        pal.text
-    } else if hovered {
+    let fg = if active || hovered {
         pal.text
     } else {
         pal.text_dim
@@ -559,7 +558,8 @@ pub fn draw_nav_pill(
         let cy = rect.y + (rect.h - ch) / 2;
         let bg = if active { pal.accent } else { pal.tok.card2 };
         let cfg = if active { pal.accent_ink } else { pal.text_dim };
-        fill_rounded_rect(surf, cx, cy, cw, ch, ch / 2, bg);
+        let badge_rad = pal.radius(pal.tok.r_pill, cw, ch, scale);
+        fill_rounded_rect(surf, cx, cy, cw, ch, badge_rad, bg);
         draw_text_vcenter(
             surf,
             text_engine,
@@ -621,7 +621,7 @@ pub fn draw_chip(
     let bw = px(1.0, scale).max(1);
 
     let (bg, bdr, dot_col, fg) = if active {
-        let base_col = if powerful { pal.accent } else { pal.tok.success };
+        let base_col = if powerful { pal.tok.danger } else { pal.tok.success };
         let fill = if hovered && enabled {
             mix_rgb(pal.tok.card, base_col, if pal.light { 0.22 } else { 0.30 })
         } else {
@@ -635,12 +635,18 @@ pub fn draw_chip(
         } else {
             pal.tok.card2
         };
-        let border = if hovered && enabled {
+        let border = if powerful {
+            mix_rgb(pal.tok.border, pal.tok.danger, 0.45)
+        } else if hovered && enabled {
             pal.tok.border_strong
         } else {
             pal.tok.border
         };
-        let dot_c = mix_rgb(pal.tok.muted, pal.tok.card2, 0.35);
+        let dot_c = if powerful {
+            mix_rgb(pal.tok.danger, pal.tok.card2, 0.20)
+        } else {
+            mix_rgb(pal.tok.muted, pal.tok.card2, 0.35)
+        };
         (
             fill,
             border,
@@ -799,7 +805,7 @@ pub fn draw_checkbox(
     let box_sz = px(16.0, scale);
     let row_h = px(22.0, scale);
     let t = px(1.0, scale).max(1);
-    let rad = ModernTokens::radius_px(5, box_sz, box_sz, scale);
+    let rad = pal.radius(5, box_sz, box_sz, scale);
     let by = y + (row_h - box_sz) / 2;
     let bdr = if !enabled {
         pal.tok.border
@@ -1001,7 +1007,7 @@ pub fn draw_group_box(
     );
 }
 
-/// Draw a sleek **Code C** `14 lpx` modal dialog frame with crisp border & dark specular rim.
+/// Draw a sleek **Code C** `14 lpx` modal dialog frame with crisp border.
 pub fn draw_modal_frame(
     surf: &mut ShmSurface,
     x: i32,
@@ -1015,10 +1021,6 @@ pub fn draw_modal_frame(
     let bw = px(1.0, scale).max(1);
     fill_rounded_rect(surf, x, y, w, h, rad, pal.tok.card);
     stroke_rounded_rect(surf, x, y, w, h, rad, bw, pal.tok.border_strong);
-    if !pal.light && w > rad * 2 + 4 {
-        let spec = mix_rgb(pal.tok.card, (255, 255, 255), 0.12);
-        surf.fill_rect(x + rad, y + bw, w - rad * 2, bw, spec);
-    }
 }
 
 #[cfg(test)]

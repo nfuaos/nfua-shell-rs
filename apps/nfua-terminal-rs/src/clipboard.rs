@@ -160,16 +160,14 @@ impl X11Clipboard {
                 {
                     served_prop = prop;
                 }
-            } else if req.target == self.atom_utf8
+            } else if (req.target == self.atom_utf8
                 || req.target == Atom::from(AtomEnum::STRING)
-                || req.target == self.atom_text
-            {
-                if conn
+                || req.target == self.atom_text)
+                && conn
                     .change_property8(PropMode::REPLACE, req.requestor, prop, req.target, bytes)
                     .is_ok()
-                {
-                    served_prop = prop;
-                }
+            {
+                served_prop = prop;
             }
         }
 

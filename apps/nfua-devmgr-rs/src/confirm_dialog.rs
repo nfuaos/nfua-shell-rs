@@ -13,6 +13,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
 };
@@ -22,6 +23,7 @@ use nfua_common_rs::window_geom;
 use crate::devctl::{Assessment, DISABLE_WARNING, PERSIST_NOTE, REVERT_SECONDS, TYPED_WORD};
 use crate::icons::IconCache;
 use crate::theme::Palette;
+use crate::ui::{draw_ellipsized, fill_round_rect, stroke_round_rect};
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_KP_ENTER: u32 = 0xff8d;
@@ -167,7 +169,7 @@ pub fn show_confirm_disable_dialog(
     let pad = px(12, scale);
     let icon_sz = px(32, scale);
     let col_x = pad + icon_sz + px(12, scale);
-    let dlg_w = px(420, scale);
+    let dlg_w = px(460, scale);
     let text_w = dlg_w - col_x - pad;
 
     let reds: Vec<&str> = assess
@@ -184,20 +186,29 @@ pub fn show_confirm_disable_dialog(
         .collect();
 
     // Pre-wrap text blocks to compute exact dialog height
-    let lead_lines = wrap_lines(text, DISABLE_WARNING, text_w, lpx, scale, FontRole::UiRegular);
+    let lead_lines = wrap_lines(text, i18n::tr(DISABLE_WARNING), text_w, lpx, scale, FontRole::UiRegular);
     let mut red_blocks: Vec<Vec<String>> = reds
         .iter()
-        .map(|r| wrap_lines(text, &sentence_bullet(r), text_w, lpx, scale, FontRole::UiRegular))
+        .map(|r| wrap_lines(text, &sentence_bullet(i18n::tr_dyn(r).as_ref()), text_w, lpx, scale, FontRole::UiRegular))
         .collect();
     if assess.revert {
-        let rev_txt = format!(
-            "A keyboard or mouse stops with it. You then have {REVERT_SECONDS} seconds to choose Keep with what still works; with no answer the device is enabled again by itself."
-        );
+        let rev_txt = if i18n::current_locale() == "en" {
+            format!(
+                "A keyboard or mouse stops with it. You then have {REVERT_SECONDS} seconds to choose Keep with what still works; with no answer the device is enabled again by itself."
+            )
+        } else {
+            format!(
+                "{REVERT_SECONDS} {}: {} / {}",
+                i18n::tr("Seconds").to_lowercase(),
+                i18n::tr("Keep change"),
+                i18n::tr("Revert")
+            )
+        };
         red_blocks.push(wrap_lines(text, &rev_txt, text_w, lpx, scale, FontRole::UiRegular));
     }
     let plain_blocks: Vec<Vec<String>> = plains
         .iter()
-        .map(|r| wrap_lines(text, &sentence_bullet(r), text_w, lpx, scale, FontRole::UiRegular))
+        .map(|r| wrap_lines(text, &sentence_bullet(i18n::tr_dyn(r).as_ref()), text_w, lpx, scale, FontRole::UiRegular))
         .collect();
     let has_net_chk = !assess.net_mounts.is_empty();
     let net_chk_text = if has_net_chk {
@@ -207,13 +218,22 @@ pub fn show_confirm_disable_dialog(
             .map(|(mp, _)| mp.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Unmount the network shares first ({mps})")
+        if i18n::current_locale() == "en" {
+            format!("Unmount the network shares first ({mps})")
+        } else {
+            format!("{} ({mps})", i18n::tr("Unmount"))
+        }
     } else {
         String::new()
     };
+    let persist_full = if i18n::current_locale() == "en" {
+        format!("{PERSIST_NOTE} Your password is asked next.")
+    } else {
+        i18n::tr(PERSIST_NOTE).to_string()
+    };
     let persist_lines = wrap_lines(
         text,
-        &format!("{PERSIST_NOTE} Your password is asked next."),
+        &persist_full,
         text_w,
         lpx,
         scale,
@@ -222,11 +242,14 @@ pub fn show_confirm_disable_dialog(
 
     let gap = px(8, scale);
     let mut content_h = pad + lead_lines.len() as i32 * line_h + gap;
-    if !reds.is_empty() {
-        content_h += line_h + gap / 2;
-    }
-    for b in &red_blocks {
-        content_h += b.len() as i32 * line_h + gap;
+    if !reds.is_empty() || !red_blocks.is_empty() {
+        if !reds.is_empty() {
+            content_h += line_h + gap / 2;
+        }
+        for b in &red_blocks {
+            content_h += b.len() as i32 * line_h + gap;
+        }
+        content_h += px(18, scale);
     }
     for b in &plain_blocks {
         content_h += b.len() as i32 * line_h + gap;
@@ -236,10 +259,10 @@ pub fn show_confirm_disable_dialog(
     }
     content_h += persist_lines.len() as i32 * line_h + gap;
     if assess.typed {
-        content_h += px(26, scale) + gap;
+        content_h += px(30, scale) + gap;
     }
-    let btn_h = px(24, scale);
-    let dlg_h = (content_h + btn_h + px(14, scale)).max(px(170, scale));
+    let btn_h = px(28, scale);
+    let dlg_h = (content_h + btn_h + pad * 2 + px(4, scale)).max(px(188, scale));
 
     let (wx, wy) = center_over_parent(conn, screen_num, parent, dlg_w as u32, dlg_h as u32);
     let ev_mask = EventMask::EXPOSURE
@@ -289,48 +312,64 @@ pub fn show_confirm_disable_dialog(
                  input_rect: &mut Rect| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
-        surf.clear(pal.dialog_strip);
+        let b1 = px(1, scale).max(1);
+        surf.clear(pal.window);
         let warn_ic = icons.tool("warning_big", icon_sz as u32, true, pal).clone();
         warn_ic.blit_to(surf, pad, pad);
 
         let mut y = pad;
         let ascent = px(13, scale);
         for ln in &lead_lines {
-            surf.draw_text(text, col_x, y + ascent, w - pad, ln, lpx, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, col_x, y + ascent, w - pad, ln, lpx, scale, FontRole::UiBold, pal.text);
             y += line_h;
         }
         y += gap;
 
-        if !reds.is_empty() {
-            surf.draw_text(
-                text,
-                col_x,
-                y + ascent,
-                w - pad,
-                "On this PC:",
-                lpx,
-                scale,
-                FontRole::UiBold,
-                pal.warn_red,
-            );
-            y += line_h + gap / 2;
-        }
-        for b in &red_blocks {
-            for ln in b {
+        if !reds.is_empty() || !red_blocks.is_empty() {
+            let mut rlines = 0i32;
+            for b in &red_blocks {
+                rlines += b.len() as i32;
+            }
+            let rbox_h = (if !reds.is_empty() { line_h + gap / 2 } else { 0 })
+                + rlines * line_h
+                + (red_blocks.len().saturating_sub(1) as i32) * gap
+                + px(16, scale);
+            let rrad = pal.tile_rad(text_w, rbox_h, scale);
+            fill_round_rect(surf, col_x, y, text_w, rbox_h, rrad, pal.danger_bg);
+            stroke_round_rect(surf, col_x, y, text_w, rbox_h, rrad, b1, pal.danger_border);
+            let mut ry = y + px(8, scale);
+            if !reds.is_empty() {
                 surf.draw_text(
                     text,
-                    col_x,
-                    y + ascent,
-                    w - pad,
-                    ln,
+                    col_x + px(10, scale),
+                    ry + ascent,
+                    col_x + text_w - px(8, scale),
+                    i18n::tr("On this PC:"),
                     lpx,
                     scale,
-                    FontRole::UiRegular,
-                    pal.warn_red,
+                    FontRole::UiBold,
+                    pal.danger_fg,
                 );
-                y += line_h;
+                ry += line_h + gap / 2;
             }
-            y += gap;
+            for b in &red_blocks {
+                for ln in b {
+                    surf.draw_text(
+                        text,
+                        col_x + px(10, scale),
+                        ry + ascent,
+                        col_x + text_w - px(8, scale),
+                        ln,
+                        lpx,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.danger_fg,
+                    );
+                    ry += line_h;
+                }
+                ry += gap;
+            }
+            y += rbox_h + gap;
         }
         for b in &plain_blocks {
             for ln in b {
@@ -340,7 +379,7 @@ pub fn show_confirm_disable_dialog(
             y += gap;
         }
         if has_net_chk {
-            let box_sz = px(13, scale);
+            let box_sz = px(14, scale);
             let by = y + (px(20, scale) - box_sz) / 2;
             *chk_rect = Rect {
                 x: col_x,
@@ -348,11 +387,30 @@ pub fn show_confirm_disable_dialog(
                 w: text_w,
                 h: px(20, scale),
             };
-            surf.fill_rect(col_x, by, box_sz, box_sz, pal.box_bg);
-            surf.stroke_rect(col_x, by, box_sz, box_sz, px(1, scale).max(1), pal.box_border);
+            let crad = pal.rad(4, box_sz, box_sz, scale);
+            fill_round_rect(surf, col_x, by, box_sz, box_sz, crad, pal.box_bg);
+            stroke_round_rect(
+                surf,
+                col_x,
+                by,
+                box_sz,
+                box_sz,
+                crad,
+                b1,
+                if unmount_net { pal.accent } else { pal.box_border },
+            );
             if unmount_net {
                 let m = px(3, scale).max(2);
-                surf.fill_rect(col_x + m, by + m, box_sz - 2 * m, box_sz - 2 * m, pal.accent);
+                let inner = box_sz - 2 * m;
+                fill_round_rect(
+                    surf,
+                    col_x + m,
+                    by + m,
+                    inner,
+                    inner,
+                    pal.rad(2, inner, inner, scale),
+                    pal.accent,
+                );
             }
             surf.draw_text(
                 text,
@@ -368,18 +426,22 @@ pub fn show_confirm_disable_dialog(
             y += px(22, scale) + gap;
         }
         for ln in &persist_lines {
-            surf.draw_text(text, col_x, y + ascent, w - pad, ln, lpx, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, col_x, y + ascent, w - pad, ln, lpx, scale, FontRole::UiRegular, pal.text_dim);
             y += line_h;
         }
         y += gap;
 
         if assess.typed {
-            let prompt = format!("Type  {TYPED_WORD}  to confirm:");
+            let prompt = if i18n::current_locale() == "en" {
+                format!("Type  {TYPED_WORD}  to confirm:")
+            } else {
+                format!("{}{TYPED_WORD}:", i18n::tr("To continue, type "))
+            };
             let pw = text.measure_width(&prompt, lpx, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 col_x,
-                y + px(16, scale),
+                y + px(17, scale),
                 w - pad,
                 &prompt,
                 lpx,
@@ -388,47 +450,70 @@ pub fn show_confirm_disable_dialog(
                 pal.text,
             );
             let ix = col_x + pw + px(8, scale);
-            let iw = px(120, scale).min(w - pad - ix);
-            let ih = px(22, scale);
+            let iw = px(124, scale).min(w - pad - ix);
+            let ih = px(26, scale);
             *input_rect = Rect {
                 x: ix,
                 y,
                 w: iw,
                 h: ih,
             };
-            surf.fill_rect(ix, y, iw, ih, pal.field);
-            let bcol = if focus == 2 {
+            let irad = pal.input_rad(iw, ih, scale);
+            let matched = typed.trim().eq_ignore_ascii_case(TYPED_WORD);
+            fill_round_rect(surf, ix, y, iw, ih, irad, pal.field);
+            let bcol = if matched {
+                pal.ok_fg
+            } else if focus == 2 {
                 pal.field_border_focus
             } else {
                 pal.field_border
             };
-            surf.stroke_rect(ix, y, iw, ih, px(1, scale).max(1), bcol);
-            let tx = ix + px(4, scale);
+            stroke_round_rect(
+                surf,
+                ix,
+                y,
+                iw,
+                ih,
+                irad,
+                if focus == 2 || matched { px(2, scale).max(2) } else { b1 },
+                bcol,
+            );
+            let tx = ix + px(7, scale);
             let drawn = surf.draw_text(
                 text,
                 tx,
-                y + px(16, scale),
-                ix + iw - px(4, scale),
+                y + px(17, scale),
+                ix + iw - px(6, scale),
                 typed,
                 lpx,
                 scale,
-                FontRole::UiRegular,
+                FontRole::Mono,
                 pal.field_text,
             );
             if focus == 2 {
                 surf.fill_rect(
-                    (tx + drawn).min(ix + iw - px(4, scale)),
-                    y + px(3, scale),
-                    px(1, scale).max(1),
-                    ih - px(6, scale),
-                    pal.field_text,
+                    (tx + drawn).min(ix + iw - px(6, scale)),
+                    y + px(5, scale),
+                    b1,
+                    ih - px(10, scale),
+                    pal.accent,
                 );
             }
         }
 
-        // Bottom buttons: [Yes] [No] (No is default!)
-        let bw = px(75, scale);
-        let by = h - pad - btn_h;
+        // Bottom chrome strip + buttons: [Yes] [No] (No is default!)
+        let strip_h = btn_h + pad * 2;
+        let sy = h - strip_h;
+        surf.fill_rect(0, sy, w, strip_h, pal.chrome);
+        surf.fill_rect(0, sy, w, b1, pal.border);
+        let yes_lbl = i18n::tr("Yes");
+        let no_lbl = i18n::tr("No");
+        let bw = text
+            .measure_width(yes_lbl, 11.5, scale, FontRole::UiRegular)
+            .max(text.measure_width(no_lbl, 11.5, scale, FontRole::UiBold))
+            + px(28, scale);
+        let bw = bw.max(px(82, scale));
+        let by = sy + (strip_h - btn_h) / 2;
         let nx = w - pad - bw;
         let yx = nx - px(8, scale) - bw;
         *yes_rect = Rect {
@@ -449,7 +534,7 @@ pub fn show_confirm_disable_dialog(
             surf,
             text,
             *yes_rect,
-            "Yes",
+            yes_lbl,
             yes_ok,
             false,
             focus == 1,
@@ -461,7 +546,7 @@ pub fn show_confirm_disable_dialog(
             surf,
             text,
             *no_rect,
-            "No",
+            no_lbl,
             true,
             true,
             focus == 0,
@@ -490,8 +575,7 @@ pub fn show_confirm_disable_dialog(
     let _ = conn.flush();
 
     let mut result = ConfirmResult::Cancelled;
-    loop {
-        let Ok(ev) = conn.wait_for_event() else { break };
+    while let Ok(ev) = conn.wait_for_event() {
         let mut dirty = false;
         match ev {
             Event::Expose(e) => {
@@ -637,9 +721,9 @@ pub fn show_keep_change_dialog(
     let pad = px(12, scale);
     let icon_sz = px(32, scale);
     let col_x = pad + icon_sz + px(12, scale);
-    let dlg_w = px(400, scale);
-    let dlg_h = px(136, scale);
-    let btn_h = px(24, scale);
+    let dlg_w = px(416, scale);
+    let dlg_h = px(154, scale);
+    let btn_h = px(28, scale);
     let text_w = dlg_w - col_x - pad;
 
     let (wx, wy) = center_over_parent(conn, screen_num, parent, dlg_w as u32, dlg_h as u32);
@@ -661,7 +745,7 @@ pub fn show_keep_change_dialog(
     ) else {
         return KeepResult::Revert;
     };
-    setup_modal_atoms(conn, zw.window, parent, "Device Manager");
+    setup_modal_atoms(conn, zw.window, parent, i18n::tr("Device Manager"));
 
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, dlg_w as u32, dlg_h as u32);
@@ -684,13 +768,22 @@ pub fn show_keep_change_dialog(
                  rev_rect: &mut Rect| {
         let w = surf.width() as i32;
         let h = surf.height() as i32;
-        surf.clear(pal.dialog_strip);
+        surf.clear(pal.window);
         let q_ic = icons.tool("question_big", icon_sz as u32, true, pal).clone();
         q_ic.blit_to(surf, pad, pad);
 
-        let body = format!(
-            "{dev_name} is disabled.\n\nDo you want to keep this change? If you do nothing, the device is enabled again in {left} seconds."
-        );
+        let body = if i18n::current_locale() == "en" {
+            format!(
+                "{dev_name} is disabled.\n\nDo you want to keep this change? If you do nothing, the device is enabled again in {left} seconds."
+            )
+        } else {
+            format!(
+                "{dev_name} — {}.\n\n{} ({left} {})",
+                i18n::tr("Disabled"),
+                i18n::tr("Keep change"),
+                i18n::tr("Seconds").to_lowercase()
+            )
+        };
         let lines = wrap_lines(text, &body, text_w, lpx, scale, FontRole::UiRegular);
         let ascent = px(13, scale);
         let mut y = pad;
@@ -700,7 +793,13 @@ pub fn show_keep_change_dialog(
             }
             y += line_h;
         }
-        let bw = px(90, scale);
+        let keep_lbl = i18n::tr("Keep change");
+        let rev_lbl = i18n::tr("Revert");
+        let bw = text
+            .measure_width(keep_lbl, 11.5, scale, FontRole::UiRegular)
+            .max(text.measure_width(rev_lbl, 11.5, scale, FontRole::UiBold))
+            + px(24, scale);
+        let bw = bw.max(px(96, scale));
         let by = h - pad - btn_h;
         let rx = w - pad - bw;
         let kx = rx - px(8, scale) - bw;
@@ -720,7 +819,7 @@ pub fn show_keep_change_dialog(
             surf,
             text,
             *keep_rect,
-            "Keep change",
+            keep_lbl,
             true,
             false,
             focus == 1,
@@ -732,7 +831,7 @@ pub fn show_keep_change_dialog(
             surf,
             text,
             *rev_rect,
-            "Revert",
+            rev_lbl,
             true,
             true,
             focus == 0,
@@ -917,35 +1016,49 @@ fn draw_modal_button(
     pal: &Palette,
     scale: f32,
 ) {
-    let bg = if !enabled {
-        pal.button
-    } else if hovered {
-        pal.button_hover_dialog
+    let rad = pal.pill_rad(r.w, r.h, scale);
+    let b1 = px(1, scale).max(1);
+    let (bg, border, fg, role) = if !enabled {
+        (pal.chrome, pal.button_border_disabled, pal.disabled_text, FontRole::UiRegular)
+    } else if is_default {
+        (
+            if hovered { pal.accent_border } else { pal.accent },
+            pal.accent,
+            pal.accent_text,
+            FontRole::UiBold,
+        )
     } else {
-        pal.button
+        (
+            if hovered { pal.button_hover_dialog } else { pal.button },
+            if focused {
+                pal.accent
+            } else if hovered {
+                pal.border_strong
+            } else {
+                pal.button_border
+            },
+            pal.text,
+            FontRole::UiRegular,
+        )
     };
-    let border = if !enabled {
-        pal.button_border_disabled
-    } else if is_default || focused {
-        pal.button_default_border
-    } else if hovered {
-        pal.button_border_hover
-    } else {
-        pal.button_border
-    };
-    let bw = if (is_default || focused) && enabled {
-        px(2, scale).max(2)
-    } else {
-        px(1, scale).max(1)
-    };
-    surf.fill_rect(r.x, r.y, r.w, r.h, bg);
-    surf.stroke_rect(r.x, r.y, r.w, r.h, bw, border);
-    let lpx = 12.0f32;
-    let tw = text.measure_width(label, lpx, scale, FontRole::UiRegular);
-    let tx = r.x + (r.w - tw) / 2;
-    let ty = r.y + (r.h + px(9, scale)) / 2;
-    let fg = if enabled { pal.text } else { pal.disabled_text };
-    surf.draw_text(text, tx, ty, r.x + r.w - 4, label, lpx, scale, FontRole::UiRegular, fg);
+    fill_round_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
+    if !is_default || !enabled {
+        stroke_round_rect(
+            surf,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            rad,
+            if focused && enabled { px(2, scale).max(2) } else { b1 },
+            border,
+        );
+    }
+    let lpx = 11.5f32;
+    let tw = text.measure_width(label, lpx, scale, role);
+    let tx = r.x + ((r.w - tw) / 2).max(px(6, scale));
+    let ty = r.y + (r.h + px(8, scale)) / 2;
+    draw_ellipsized(surf, text, tx, ty, (r.w - px(10, scale)).max(8), label, lpx, scale, role, fg);
 }
 
 /// Interactive confirmation dialog for Driver Switch, Roll Back Driver, or Firmware Update.
@@ -1007,19 +1120,21 @@ pub fn show_plan_confirm_dialog(
     let pad = px(14, scale);
     let b1 = px(1, scale).max(1);
     let lpx = 12.0f32;
-    let btn_w = px(110, scale);
+    let cancel_lbl = i18n::tr(if allow_confirm { "Cancel" } else { "Close" });
+    let ok_w = (text.measure_width(confirm_label, 11.5, scale, FontRole::UiBold) + px(28, scale)).max(px(110, scale));
+    let cancel_w = (text.measure_width(cancel_lbl, 11.5, scale, FontRole::UiBold) + px(28, scale)).max(px(100, scale));
     let btn_h = px(28, scale);
     let btn_y = ch as i32 - pad - btn_h;
     let cancel_r = Rect {
-        x: cw as i32 - pad - btn_w,
+        x: cw as i32 - pad - cancel_w,
         y: btn_y,
-        w: btn_w,
+        w: cancel_w,
         h: btn_h,
     };
     let ok_r = Rect {
-        x: cancel_r.x - px(8, scale) - btn_w,
+        x: cancel_r.x - px(8, scale) - ok_w,
         y: btn_y,
-        w: btn_w,
+        w: ok_w,
         h: btn_h,
     };
     let mut hover: Option<u8> = None;
@@ -1047,27 +1162,26 @@ pub fn show_plan_confirm_dialog(
     let max_scroll = (total_h - box_h).max(0);
 
     let paint = |surf: &mut ShmSurface, text: &mut TextEngine, scroll_y: i32, hover: Option<u8>| {
-        surf.clear(pal.dialog);
+        surf.clear(pal.window);
         surf.draw_text(
             text,
             pad,
             pad + px(16, scale),
             cw as i32 - pad,
             heading,
-            13.0,
+            13.5,
             scale,
             FontRole::UiBold,
             pal.text,
         );
         let box_x = pad;
         let box_w = cw as i32 - pad * 2;
-        surf.fill_rect(box_x, box_y, box_w, box_h, pal.window);
-        surf.stroke_rect(box_x, box_y, box_w, box_h, b1, pal.border);
+        pal.draw_card(surf, box_x, box_y, box_w, box_h, scale);
 
         let mut cy = box_y + px(8, scale) - scroll_y;
         for (is_red, ln) in &content_lines {
             if cy + row_h >= box_y + b1 && cy <= box_y + box_h - px(4, scale) {
-                let col = if *is_red { (0xe0, 0x45, 0x45) } else { pal.text };
+                let col = if *is_red { pal.danger_fg } else { pal.text };
                 let role = if *is_red { FontRole::UiBold } else { FontRole::UiRegular };
                 surf.draw_text(
                     text,
@@ -1100,7 +1214,7 @@ pub fn show_plan_confirm_dialog(
             surf,
             text,
             cancel_r,
-            if allow_confirm { "Cancel" } else { "Close" },
+            cancel_lbl,
             true,
             !allow_confirm,
             false,
@@ -1119,12 +1233,9 @@ pub fn show_plan_confirm_dialog(
     let _ = conn.flush();
 
     let mut accepted = false;
-    'dlg: loop {
+    'dlg: while let Ok(first) = conn.wait_for_event() {
         // Nothing here is time-based: block until the next X event (no idle wakeups),
         // then handle everything already queued.
-        let Ok(first) = conn.wait_for_event() else {
-            break;
-        };
         let mut next = Some(first);
         while let Some(ev) = next.take().or_else(|| conn.poll_for_event().ok().flatten()) {
             match ev {

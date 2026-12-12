@@ -115,6 +115,42 @@ const USB_NO_DRIVER_NEEDED: &[&str] = &["11"];
 // Text / ID helpers
 // ---------------------------------------------------------------------------
 
+pub fn sanitize_hw_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        // Strip ANSI CSI / ESC sequences so crafted USB/sysfs strings cannot inject terminal escapes.
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while let Some(&nc) = it.peek() {
+                    it.next();
+                    if ('\x40'..='\x7e').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Strip Unicode bidi overrides/isolates & formatting controls.
+        if matches!(
+            c,
+            '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push(' ');
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn decode_enc(s: &str) -> String {
     if s.is_empty() {
         return String::new();
@@ -133,7 +169,7 @@ pub fn decode_enc(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    sanitize_hw_str(&String::from_utf8_lossy(&out))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -201,7 +237,7 @@ fn strip_vendor_suffix(v: &str) -> String {
             let prefix = &s[..s.len() - suf.len()];
             if prefix.ends_with(' ') || prefix.ends_with(',') || prefix.ends_with('.') {
                 s = prefix
-                    .trim_end_matches(|c: char| c == ' ' || c == ',' || c == '.')
+                    .trim_end_matches([' ', ',', '.'])
                     .to_string();
                 break;
             }
@@ -438,11 +474,14 @@ impl IdsDb {
                         break;
                     }
                 }
-            } else if in_vendor && b.get(1) != Some(&b'\t') {
-                if b.len() >= 7 && b[1..5].eq_ignore_ascii_case(db) && b[5] == b' ' {
-                    dname = line[5..].trim().to_string();
-                    break;
-                }
+            } else if in_vendor
+                && b.get(1) != Some(&b'\t')
+                && b.len() >= 7
+                && b[1..5].eq_ignore_ascii_case(db)
+                && b[5] == b' '
+            {
+                dname = line[5..].trim().to_string();
+                break;
             }
         }
         let res = (vname, dname);
@@ -732,14 +771,19 @@ impl Source {
     }
 
     pub fn kernel_log(&self, pattern: &str, limit: usize) -> Vec<(String, String)> {
+        let clean = sanitize_kernel_log_pattern(pattern);
+        if clean.is_empty() {
+            return Vec::new();
+        }
         let lines: Vec<String> = if self.fake {
             self.read_large("/kernel.log")
                 .unwrap_or_default()
                 .lines()
-                .filter(|l| l.contains(pattern))
+                .filter(|l| l.contains(&clean))
                 .map(String::from)
                 .collect()
         } else {
+            let escaped = escape_pcre2_literal(&clean);
             Command::new("journalctl")
                 .args([
                     "-k",
@@ -749,7 +793,7 @@ impl Source {
                     "-o",
                     "short-iso",
                     "-g",
-                    pattern,
+                    &escaped,
                 ])
                 .env("LC_ALL", "C")
                 .env("SYSTEMD_COLORS", "0")
@@ -1579,32 +1623,39 @@ impl Scan {
     }
 
     fn usb_name(&mut self, r: &UdevRec) -> (String, String) {
-        let mut vendor = decode_enc(r.props.get("ID_VENDOR_ENC").map(String::as_str).unwrap_or(""));
+        let mut vendor = sanitize_hw_str(&decode_enc(
+            r.props.get("ID_VENDOR_ENC").map(String::as_str).unwrap_or(""),
+        ));
         if vendor.is_empty() {
             vendor = r
                 .props
                 .get("ID_VENDOR_FROM_DATABASE")
-                .cloned()
+                .map(|s| sanitize_hw_str(s))
                 .unwrap_or_default();
         }
-        let mut model = decode_enc(r.props.get("ID_MODEL_ENC").map(String::as_str).unwrap_or(""));
+        let mut model = sanitize_hw_str(&decode_enc(
+            r.props.get("ID_MODEL_ENC").map(String::as_str).unwrap_or(""),
+        ));
         if model.is_empty()
             || (model.len() == 4 && model.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             if let Some(m) = r.props.get("ID_MODEL_FROM_DATABASE") {
-                if !m.is_empty() {
-                    model = m.clone();
+                let clean = sanitize_hw_str(m);
+                if !clean.is_empty() {
+                    model = clean;
                 }
             }
         }
         if let Some(am) = self.src.attr(&r.path, "product") {
-            if !am.is_empty() {
-                model = am;
+            let clean = sanitize_hw_str(&am);
+            if !clean.is_empty() {
+                model = clean;
             }
         }
         if let Some(av) = self.src.attr(&r.path, "manufacturer") {
-            if !av.is_empty() {
-                vendor = av;
+            let clean = sanitize_hw_str(&av);
+            if !clean.is_empty() {
+                vendor = clean;
             }
         }
         if model.is_empty() {
@@ -2091,18 +2142,20 @@ impl Scan {
         for idx in input_indices {
             let r = self.recs[idx].clone();
             let p = &r.path;
-            let raw_name = r
-                .props
-                .get("NAME")
-                .map(|s| s.trim_matches('"').trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| self.src.attr(p, "name"))
-                .unwrap_or_default();
+            let raw_name = sanitize_hw_str(
+                &r.props
+                    .get("NAME")
+                    .map(|s| s.trim_matches('"').trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.src.attr(p, "name"))
+                    .unwrap_or_default(),
+            );
             let mut name = dedupe_words(&raw_name);
             if name.is_empty() {
                 name = "Input device".into();
             }
-            let virtual_dev = p.starts_with("/devices/virtual/");
+            let is_bt = r.props.get("ID_BUS").map(String::as_str) == Some("bluetooth");
+            let virtual_dev = p.starts_with("/devices/virtual/") && !is_bt;
             let is_kbd = r.props.get("ID_INPUT_KEYBOARD").map(String::as_str) == Some("1");
             let is_mouse = r.props.get("ID_INPUT_MOUSE").map(String::as_str) == Some("1")
                 || r.props.get("ID_INPUT_TOUCHPAD").map(String::as_str) == Some("1")
@@ -3608,6 +3661,25 @@ pub fn details(scan: &Scan, dev: &Device) -> Vec<(String, Vec<String>)> {
     rows
 }
 
+/// Strip control characters and cap length for `journalctl -g` search patterns.
+pub fn sanitize_kernel_log_pattern(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
+/// Escape an untrusted device string as a literal PCRE2 pattern for `journalctl -g`
+/// so malicious USB/BT HID descriptors cannot inject regex backtracking (ReDoS).
+pub fn escape_pcre2_literal(raw: &str) -> String {
+    let clean = sanitize_kernel_log_pattern(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let inner = clean.replace("\\E", "\\E\\\\E\\Q");
+    format!("\\Q{inner}\\E")
+}
+
 pub fn events_for_device(scan: &Scan, dev: &Device) -> Vec<(String, String)> {
     let dp = dev.devpath.as_deref().unwrap_or("");
     let b = basename(dp);
@@ -3754,4 +3826,25 @@ fn file_mtime_date(path: &Path) -> String {
         }
     }
     format!("{:02}/{:02}/{:04}", tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900)
+}
+
+#[cfg(test)]
+mod pcre2_tests {
+    use super::*;
+
+    #[test]
+    fn escape_pcre2_literal_blocks_redos_and_breakout() {
+        assert_eq!(escape_pcre2_literal(""), "");
+        assert_eq!(escape_pcre2_literal("\n\r\t\x00"), "");
+        assert_eq!(
+            escape_pcre2_literal("input: (a+)+$"),
+            "\\Qinput: (a+)+$\\E"
+        );
+        assert_eq!(
+            escape_pcre2_literal("foo\\E(a+)+\\Qbar\nbaz"),
+            "\\Qfoo\\E\\\\E\\Q(a+)+\\Qbarbaz\\E"
+        );
+        let long = "x".repeat(400);
+        assert_eq!(sanitize_kernel_log_pattern(&long).len(), 256);
+    }
 }

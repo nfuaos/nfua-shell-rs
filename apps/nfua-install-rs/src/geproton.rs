@@ -114,12 +114,8 @@ const SHA512_K: [u64; 80] = [
 
 fn sha512_compress(state: &mut [u64; 8], block: &[u8]) {
     let mut w = [0u64; 80];
-    for i in 0..16 {
-        let o = i * 8;
-        w[i] = u64::from_be_bytes([
-            block[o], block[o + 1], block[o + 2], block[o + 3],
-            block[o + 4], block[o + 5], block[o + 6], block[o + 7],
-        ]);
+    for (slot, ch) in w[..16].iter_mut().zip(block.as_chunks::<8>().0) {
+        *slot = u64::from_be_bytes(*ch);
     }
     for i in 16..80 {
         let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
@@ -173,7 +169,7 @@ pub fn sha512_bytes(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(128) {
+    for chunk in padded.as_chunks::<128>().0 {
         sha512_compress(&mut h, chunk);
     }
     format!(
@@ -202,7 +198,7 @@ pub fn sha512_file(path: &Path) -> Result<String, String> {
         }
         rem.extend_from_slice(&buf[..n]);
         let full = (rem.len() / 128) * 128;
-        for chunk in rem[..full].chunks_exact(128) {
+        for chunk in rem[..full].as_chunks::<128>().0 {
             sha512_compress(&mut h, chunk);
         }
         rem.drain(..full);
@@ -213,7 +209,7 @@ pub fn sha512_file(path: &Path) -> Result<String, String> {
         rem.push(0);
     }
     rem.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in rem.chunks_exact(128) {
+    for chunk in rem.as_chunks::<128>().0 {
         sha512_compress(&mut h, chunk);
     }
     Ok(format!(
@@ -733,6 +729,10 @@ where
             "5",
             "--connect-timeout",
             "20",
+            "--speed-limit",
+            deb::STALL_BYTES_PER_SEC,
+            "--speed-time",
+            deb::STALL_SECS,
             "--max-filesize",
             &MAX_TAR_BYTES.to_string(),
             "-A",
@@ -808,11 +808,7 @@ where
     };
     if !status.success() {
         let _ = fs::remove_file(&part);
-        return Err(if last_err.is_empty() {
-            format!("GE-Proton download failed (curl exited with {status}).")
-        } else {
-            last_err
-        });
+        return Err(deb::download_error_message(&rel.tag, status.code(), &last_err));
     }
 
     on_progress(None, "Verifying SHA-512 checksum...".to_string());

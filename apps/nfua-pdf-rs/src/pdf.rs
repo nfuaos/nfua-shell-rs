@@ -8,6 +8,32 @@ pub const MIN_ZOOM: f32 = 0.25;
 /// Smallest zoom of Fit Width / Fit Page, so a page still fits a small window.
 pub const MIN_FIT_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 4.0;
+/// Hard ceiling on hits returned by a single document search to avoid OOM/UI stalls.
+pub const MAX_MATCHES: usize = 10_000;
+/// Maximum characters retained in sanitized PDF titles / window labels.
+pub const MAX_TITLE_CHARS: usize = 256;
+
+/// Sanitize an untrusted PDF metadata label: remove C0/C1 control chars and Unicode bidi
+/// override / isolate marks, trim surrounding whitespace, and cap length in characters.
+pub fn sanitize_pdf_label(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Largest page raster ever requested (a portrait A4/Letter page at 400 % on a 200 % desktop fits).
 pub const MAX_RASTER_PX: f32 = 60_000_000.0;
 /// Neighbour pages above this size are not prefetched.
@@ -94,8 +120,7 @@ pub fn parse_pdfinfo(out: &str) -> Option<PdfInfo> {
             }
         } else if title.is_none() {
             if let Some(v) = line.strip_prefix("Title:") {
-                let clean: String = v.trim().chars().filter(|c| !c.is_control()).collect();
-                title = Some(clean);
+                title = Some(sanitize_pdf_label(v, MAX_TITLE_CHARS));
             }
         }
     }
@@ -180,7 +205,7 @@ pub fn parse_ppm_p6(data: &[u8]) -> Option<Pixmap> {
     let rgb_len = w.checked_mul(h)?.checked_mul(3)?;
     let rgb = data.get(pos + 1..)?.get(..rgb_len)?;
     let mut bgra = vec![255u8; rgb_len / 3 * 4];
-    for (d, s) in bgra.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+    for (d, s) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0.iter()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -196,7 +221,7 @@ pub fn parse_ppm_p6(data: &[u8]) -> Option<Pixmap> {
 /// Flip the lightness of every pixel and keep its hue (white paper turns black, red stays red).
 /// Applying it twice restores the original exactly, so cached pages toggle in place.
 pub fn invert_bgra(buf: &mut [u8]) {
-    for p in buf.chunks_exact_mut(4) {
+    for p in buf.as_chunks_mut::<4>().0 {
         let hi = i32::from(p[0].max(p[1]).max(p[2]));
         let lo = i32::from(p[0].min(p[1]).min(p[2]));
         let shift = 255 - hi - lo; // keeps every channel inside 0..=255
@@ -215,7 +240,7 @@ pub fn rotate_cw(pix: Pixmap, quarters: u8) -> Pixmap {
     let (w, h) = (pix.w as usize, pix.h as usize);
     let (dw, dh) = if quarters == 2 { (w, h) } else { (h, w) };
     let mut out = vec![255u8; pix.bgra.len()];
-    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+    for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (dx, dy) = (i % dw, i / dw);
         let (sx, sy) = match quarters {
             1 => (dy, h - 1 - dx),
@@ -404,20 +429,34 @@ pub fn parse_bbox_pages(out: &str) -> Vec<PageWords> {
     pages
 }
 
-/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace).
-pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
+/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace),
+/// bounded by [`MAX_MATCHES`] and cancellable between/within pages. Returns `None` if cancelled.
+pub fn search_words_cancellable(
+    pages: &[PageWords],
+    query: &str,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Vec<Match>> {
     let needle = fold_text(query);
     if needle.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut hits = Vec::new();
     for (i, page) in pages.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
         for (start, _) in page.text.match_indices(&needle) {
+            if hits.len() >= MAX_MATCHES {
+                return Some(hits);
+            }
+            if hits.len() % 256 == 0 && cancelled() {
+                return None;
+            }
             let end = start + needle.len();
-            let rects = page
-                .words
+            let first = page.words.partition_point(|(_, e, _)| *e <= start);
+            let rects = page.words[first..]
                 .iter()
-                .filter(|(s, e, _)| *s < end && *e > start)
+                .take_while(|(s, _, _)| *s < end)
                 .map(|(_, _, r)| *r)
                 .collect();
             hits.push(Match {
@@ -426,7 +465,13 @@ pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
             });
         }
     }
-    hits
+    Some(hits)
+}
+
+/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace), capped
+/// at [`MAX_MATCHES`].
+pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
+    search_words_cancellable(pages, query, || false).unwrap_or_default()
 }
 
 /// Map a box in points on a `page_pt`-sized page into `0.0..=1.0` page fractions after the
@@ -455,6 +500,8 @@ struct CachedPage {
     page: u32,
     generation: u64,
     rotation: u8,
+    /// Unrotated pixel size the raster was requested at.
+    target: (u32, u32),
     pix: Pixmap,
 }
 
@@ -464,10 +511,13 @@ struct CachedPage {
 /// are refused on insert. Those already cached only serve as a stretched preview.
 pub struct PageCache {
     max_pages: usize,
+    /// Hard ceiling: the rasters held never add up to more.
     max_bytes: usize,
     generation: u64,
     /// Least recently used first.
     entries: Vec<CachedPage>,
+    /// A current raster of an on-screen page had to go to make room (its page needs a new plan).
+    dropped_visible: bool,
 }
 
 impl PageCache {
@@ -477,6 +527,7 @@ impl PageCache {
             max_bytes,
             generation: 1,
             entries: Vec::new(),
+            dropped_visible: false,
         }
     }
 
@@ -501,10 +552,32 @@ impl PageCache {
             .any(|e| e.page == page && e.generation == self.generation)
     }
 
-    /// Store a raster. Returns `false` when it belongs to an older generation. `viewed` is the
-    /// page on screen: it and its direct neighbours are never evicted.
-    pub fn insert(&mut self, generation: u64, rotation: u8, page: u32, pix: Pixmap, viewed: u32) -> bool {
-        if generation != self.generation {
+    /// Store a raster requested at its own (unrotated) pixel size. See [`Self::insert_target`].
+    pub fn insert(&mut self, generation: u64, rotation: u8, page: u32, pix: Pixmap, keep: (u32, u32)) -> bool {
+        let target = if rotation % 2 == 1 { (pix.h, pix.w) } else { (pix.w, pix.h) };
+        self.insert_target(generation, rotation, page, target, pix, keep)
+    }
+
+    /// Store a raster that was requested at `target` (unrotated pixels). Returns `false` when it
+    /// belongs to an older generation or alone is larger than the byte ceiling.
+    ///
+    /// `keep` is the inclusive range of pages on screen: those go last, and the page limit grows
+    /// to the visible count so a zoomed-out view of many tiny pages always settles (the render
+    /// plan stops prefetching once it reaches the page limit).
+    /// Over budget, the victim is an older-generation raster first, then the page farthest from
+    /// the viewport, then the least recently used one. The byte ceiling is never exceeded: when
+    /// only on-screen pages are left, their stale previews go first, then the largest other
+    /// on-screen raster (reported by [`Self::take_dropped_visible`]).
+    pub fn insert_target(
+        &mut self,
+        generation: u64,
+        rotation: u8,
+        page: u32,
+        target: (u32, u32),
+        pix: Pixmap,
+        keep: (u32, u32),
+    ) -> bool {
+        if generation != self.generation || pix.bgra.len() > self.max_bytes {
             return false;
         }
         self.entries.retain(|e| e.page != page);
@@ -512,24 +585,72 @@ impl PageCache {
             page,
             generation,
             rotation,
+            target,
             pix,
         });
-        while self.entries.len() > self.max_pages || self.bytes() > self.max_bytes {
-            let evictable = |e: &CachedPage| e.page.abs_diff(viewed) > 1;
+        let (first, last) = (keep.0.min(keep.1), keep.0.max(keep.1));
+        let distance = |p: u32| first.saturating_sub(p).max(p.saturating_sub(last));
+        let max_pages = self.max_pages.max((last - first) as usize + 1);
+        let mut bytes = self.bytes();
+        while self.entries.len() > max_pages || bytes > self.max_bytes {
             let current = self.generation;
             let victim = self
                 .entries
                 .iter()
-                .position(|e| evictable(e) && e.generation != current)
-                .or_else(|| self.entries.iter().position(evictable));
+                .enumerate()
+                .filter(|(_, e)| distance(e.page) > 0)
+                .max_by(|(ia, a), (ib, b)| {
+                    let ka = (a.generation != current, distance(a.page));
+                    let kb = (b.generation != current, distance(b.page));
+                    // Equal keys: the least recently used (lower index) wins.
+                    ka.cmp(&kb).then(ib.cmp(ia))
+                })
+                .map(|(i, _)| i);
             match victim {
                 Some(i) => {
-                    self.entries.remove(i);
+                    bytes -= self.entries.remove(i).pix.bgra.len();
                 }
                 None => break,
             }
         }
+        // Still over the ceiling with only on-screen pages left: never keep more than allowed.
+        while bytes > self.max_bytes {
+            let current = self.generation;
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.page != page)
+                .max_by(|(ia, a), (ib, b)| {
+                    let ka = (a.generation != current, a.pix.bgra.len());
+                    let kb = (b.generation != current, b.pix.bgra.len());
+                    ka.cmp(&kb).then(ib.cmp(ia))
+                })
+                .map(|(i, _)| i);
+            let Some(i) = victim else { break };
+            let gone = self.entries.remove(i);
+            self.dropped_visible |= gone.generation == current;
+            bytes -= gone.pix.bgra.len();
+        }
         true
+    }
+
+    /// Requested size of the current raster of `page`, if there is one.
+    pub fn current_target(&self, page: u32) -> Option<(u32, u32)> {
+        self.entries
+            .iter()
+            .find(|e| e.page == page && e.generation == self.generation)
+            .map(|e| e.target)
+    }
+
+    /// Whether an on-screen raster was dropped to make room since the last call.
+    pub fn take_dropped_visible(&mut self) -> bool {
+        std::mem::take(&mut self.dropped_visible)
+    }
+
+    /// Bytes held by all rasters.
+    pub fn bytes_used(&self) -> usize {
+        self.bytes()
     }
 
     /// Best raster for `page` (marked as recently used): `true` if it is exact, `false` for a
@@ -547,5 +668,310 @@ impl PageCache {
 
     fn bytes(&self) -> usize {
         self.entries.iter().map(|e| e.pix.bgra.len()).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Continuous multi-page document layout
+// ---------------------------------------------------------------------------
+
+/// Vertical position and pixel dimensions of one page in document space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageGeom {
+    /// 1-based page number.
+    pub page: u32,
+    /// Document-space top Y in device pixels (includes top outer margin).
+    pub y: i64,
+    /// Page width in device pixels.
+    pub w: i32,
+    /// Page height in device pixels.
+    pub h: i32,
+}
+
+/// Stacked vertical layout of all pages in a document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocLayout {
+    pub pages: Vec<PageGeom>,
+    /// Total document height in device pixels (including top and bottom outer margins).
+    pub total_h: i64,
+    /// Width of the widest page in device pixels (excluding horizontal margins).
+    pub max_page_w: i32,
+    /// Outer margin around the document in device pixels.
+    pub margin: i32,
+    /// Vertical gap between consecutive pages in device pixels.
+    pub gap: i32,
+}
+
+impl DocLayout {
+    /// Build a continuous stacked vertical layout from each page's `(width, height)` in pixels.
+    pub fn build(page_dims: impl IntoIterator<Item = (i32, i32)>, margin: i32, gap: i32) -> Self {
+        let margin = margin.max(0);
+        let gap = gap.max(0);
+        let mut pages = Vec::new();
+        let mut y = i64::from(margin);
+        let mut max_page_w = 0i32;
+        for (i, (w, h)) in page_dims.into_iter().enumerate() {
+            let (w, h) = (w.max(1), h.max(1));
+            if i > 0 {
+                y += i64::from(gap);
+            }
+            pages.push(PageGeom {
+                page: i as u32 + 1,
+                y,
+                w,
+                h,
+            });
+            y += i64::from(h);
+            max_page_w = max_page_w.max(w);
+        }
+        let total_h = if pages.is_empty() {
+            0
+        } else {
+            y + i64::from(margin)
+        };
+        Self {
+            pages,
+            total_h,
+            max_page_w,
+            margin,
+            gap,
+        }
+    }
+
+    /// Geometry of 1-based `page`.
+    pub fn page(&self, page: u32) -> Option<PageGeom> {
+        self.pages.get(page.saturating_sub(1) as usize).copied()
+    }
+
+    /// Maximum `(scroll_x, scroll_y)` for a viewport of `(vp_w, vp_h)` pixels.
+    /// A 1-pixel rounding margin prevents a fitted page from becoming scrollable.
+    pub fn max_scroll(&self, vp_w: i32, vp_h: i32) -> (i32, i64) {
+        if self.pages.is_empty() {
+            return (0, 0);
+        }
+        let extra_x = self.max_page_w + 2 * self.margin - vp_w;
+        let max_x = if extra_x <= 1 { 0 } else { extra_x };
+        let extra_y = self.total_h - i64::from(vp_h);
+        let max_y = if extra_y <= 1 { 0 } else { extra_y };
+        (max_x, max_y)
+    }
+
+    /// Document Y that maps to `vp.y`. When the entire document fits inside the viewport,
+    /// returns a negative/shifted offset that vertically centres the document stack.
+    pub fn effective_scroll_y(&self, scroll_y: i64, vp_h: i32) -> i64 {
+        let (_, max_y) = self.max_scroll(1, vp_h);
+        if max_y == 0 && !self.pages.is_empty() {
+            let m = i64::from(self.margin);
+            let content_h = (self.total_h - 2 * m).max(0);
+            m - (i64::from(vp_h) - content_h) / 2
+        } else {
+            scroll_y.clamp(0, max_y)
+        }
+    }
+
+    /// Screen X of a page of width `page_w`, centred horizontally in the viewport or scroll canvas.
+    pub fn page_x(&self, page_w: i32, vp_x: i32, vp_w: i32, scroll_x: i32) -> i32 {
+        let (max_x, _) = self.max_scroll(vp_w, 1);
+        if max_x == 0 {
+            vp_x + (vp_w - page_w) / 2
+        } else {
+            vp_x + self.margin + (self.max_page_w - page_w) / 2 - scroll_x
+        }
+    }
+
+    /// Inclusive 1-based `(first, last)` range of pages intersecting the viewport (expanded by `pad` px).
+    pub fn visible_range(&self, eff_scroll_y: i64, vp_h: i32, pad: i32) -> Option<(u32, u32)> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let p = i64::from(pad.max(0));
+        let top = eff_scroll_y - p;
+        let bot = eff_scroll_y + i64::from(vp_h.max(1)) + p;
+        let first = self.pages.partition_point(|g| g.y + i64::from(g.h) <= top);
+        let end = self.pages.partition_point(|g| g.y < bot);
+        (first < end).then_some((first as u32 + 1, end as u32))
+    }
+
+    /// 1-based page covering the largest portion of the viewport (tie-broken by proximity to
+    /// viewport centre), with clean top/bottom edge snapping.
+    pub fn current_page(&self, scroll_y: i64, vp_h: i32) -> u32 {
+        if self.pages.is_empty() {
+            return 1;
+        }
+        let (_, max_y) = self.max_scroll(1, vp_h);
+        if max_y > 0 {
+            if scroll_y <= 0 {
+                return 1;
+            }
+            if scroll_y >= max_y {
+                return self.pages.len() as u32;
+            }
+        }
+        let eff = self.effective_scroll_y(scroll_y, vp_h);
+        let view_top = eff;
+        let view_bot = eff + i64::from(vp_h.max(1));
+        let center = view_top + i64::from(vp_h.max(1)) / 2;
+        if let Some((first, last)) = self.visible_range(eff, vp_h, 0) {
+            let mut best_page = first;
+            let mut best_overlap = -1i64;
+            let mut best_dist = i64::MAX;
+            for p in first..=last {
+                let g = self.pages[(p - 1) as usize];
+                let overlap = (g.y + i64::from(g.h)).min(view_bot) - g.y.max(view_top);
+                let dist = (g.y + i64::from(g.h) / 2 - center).abs();
+                if overlap > best_overlap || (overlap == best_overlap && dist < best_dist) {
+                    best_overlap = overlap;
+                    best_dist = dist;
+                    best_page = p;
+                }
+            }
+            return best_page;
+        }
+        self.anchor_at(center).map_or(1, |(p, _)| p)
+    }
+
+    /// Map a document Y coordinate to `(1-based page, relative_y in 0.0..=1.0)` for zoom anchoring.
+    pub fn anchor_at(&self, doc_y: i64) -> Option<(u32, f64)> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let idx = self.pages.partition_point(|g| g.y + i64::from(g.h) <= doc_y);
+        if idx == 0 {
+            let g = self.pages[0];
+            let rel = ((doc_y - g.y) as f64 / f64::from(g.h.max(1))).clamp(0.0, 1.0);
+            return Some((g.page, rel));
+        }
+        if idx >= self.pages.len() {
+            return Some((self.pages.len() as u32, 1.0));
+        }
+        let g = self.pages[idx];
+        if doc_y >= g.y {
+            let rel = ((doc_y - g.y) as f64 / f64::from(g.h.max(1))).clamp(0.0, 1.0);
+            Some((g.page, rel))
+        } else {
+            let prev = self.pages[idx - 1];
+            if doc_y - (prev.y + i64::from(prev.h)) <= g.y - doc_y {
+                Some((prev.page, 1.0))
+            } else {
+                Some((g.page, 0.0))
+            }
+        }
+    }
+
+    /// Vertical scroll offset that brings the top of 1-based `page` cleanly into view.
+    pub fn page_scroll_y(&self, page: u32, vp_h: i32) -> i64 {
+        if page <= 1 || self.pages.is_empty() {
+            return 0;
+        }
+        let (_, max_y) = self.max_scroll(1, vp_h);
+        let idx = (page as usize - 1).min(self.pages.len() - 1);
+        let g = self.pages[idx];
+        (g.y - i64::from(self.gap)).clamp(0, max_y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_title_sanitization_caps_len_and_strips_bidi_overrides() {
+        let evil = format!("Safe\u{202e}fdp.exe\u{202c}\u{2066}\x07Title {}", "A".repeat(400));
+        let clean = sanitize_pdf_label(&evil, MAX_TITLE_CHARS);
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{202c}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert_eq!(clean.chars().count(), MAX_TITLE_CHARS);
+
+        let dump = format!(
+            "Title:          \u{202e}evil.exe\u{202c} {}\nPages:          2\nPage size:      612 x 792 pts\n",
+            "B".repeat(300)
+        );
+        let info = parse_pdfinfo(&dump).unwrap();
+        assert_eq!(info.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(!info.title.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn test_search_words_caps_matches_uses_partition_point_and_cancels() {
+        let mut pw = PageWords::default();
+        for n in 0..10_200 {
+            pw.push("hit", [n as f32, 0.0, n as f32 + 1.0, 10.0]);
+        }
+        let pages = [pw];
+        let hits = search_words(&pages, "hit");
+        assert_eq!(hits.len(), MAX_MATCHES);
+        assert_eq!(hits[0].rects, vec![[0.0, 0.0, 1.0, 10.0]]);
+        assert_eq!(hits[99].rects, vec![[99.0, 0.0, 100.0, 10.0]]);
+
+        let mut checks = 0usize;
+        let aborted = search_words_cancellable(&pages, "hit", || {
+            checks += 1;
+            checks > 2
+        });
+        assert!(aborted.is_none());
+    }
+
+    #[test]
+    fn test_doc_layout_vertical_stack_mixed_sizes_and_centering() {
+        let layout = DocLayout::build([(800, 1000), (1200, 700), (600, 900)], 16, 12);
+        assert_eq!(layout.pages.len(), 3);
+        assert_eq!(layout.pages[0], PageGeom { page: 1, y: 16, w: 800, h: 1000 });
+        assert_eq!(layout.pages[1], PageGeom { page: 2, y: 1028, w: 1200, h: 700 });
+        assert_eq!(layout.pages[2], PageGeom { page: 3, y: 1740, w: 600, h: 900 });
+        assert_eq!(layout.total_h, 1740 + 900 + 16);
+        assert_eq!(layout.max_page_w, 1200);
+
+        // Viewport wider than widest page: no horizontal scroll, each page centred.
+        assert_eq!(layout.max_scroll(1400, 800), (0, layout.total_h - 800));
+        assert_eq!(layout.page_x(800, 0, 1400, 0), 300);
+        assert_eq!(layout.page_x(1200, 0, 1400, 0), 100);
+
+        // Viewport narrower than widest page: horizontal scroll spans widest page, narrower pages centred in canvas.
+        assert_eq!(layout.max_scroll(1000, 800), (1200 + 32 - 1000, layout.total_h - 800));
+        assert_eq!(layout.page_x(1200, 0, 1000, 0), 16);
+        assert_eq!(layout.page_x(800, 0, 1000, 0), 16 + 200);
+        assert_eq!(layout.page_x(1200, 0, 1000, 100), 16 - 100);
+    }
+
+    #[test]
+    fn test_doc_layout_visible_range_current_page_and_anchor_on_500_pages() {
+        let dims = std::iter::repeat_n((800, 1000), 500);
+        let layout = DocLayout::build(dims, 32, 24);
+        let vp_h = 900;
+        let expected_h = 32 + 500 * 1000 + 499 * 24 + 32;
+        assert_eq!(layout.total_h, expected_h);
+        let (_, max_y) = layout.max_scroll(1000, vp_h);
+        assert_eq!(max_y, expected_h - i64::from(vp_h));
+
+        // Top and bottom edges map to page 1 and page 500.
+        assert_eq!(layout.current_page(0, vp_h), 1);
+        assert_eq!(layout.current_page(max_y, vp_h), 500);
+
+        // Jump to page 250 lands right at page 250 with no previous page sliver.
+        let y250 = layout.page_scroll_y(250, vp_h);
+        let g250 = layout.page(250).unwrap();
+        assert_eq!(y250, g250.y - 24);
+        assert_eq!(layout.current_page(y250, vp_h), 250);
+        assert_eq!(layout.visible_range(y250, vp_h, 0), Some((250, 250)));
+
+        // Crossing boundary from page 250 into page 251: visible range includes both, current_page flips at midpoint.
+        let boundary = g250.y + 1000 - i64::from(vp_h) / 2;
+        assert_eq!(layout.visible_range(boundary, vp_h, 0), Some((250, 251)));
+        assert_eq!(layout.current_page(boundary - 20, vp_h), 250);
+        assert_eq!(layout.current_page(boundary + 40, vp_h), 251);
+
+        // Anchor math preserves exact page & fractional offset.
+        let (ap, rel) = layout.anchor_at(g250.y + 250).unwrap();
+        assert_eq!(ap, 250);
+        assert!((rel - 0.25).abs() < 1e-6);
+
+        // Empty layout never panics.
+        let empty = DocLayout::default();
+        assert_eq!(empty.max_scroll(800, 600), (0, 0));
+        assert_eq!(empty.visible_range(0, 600, 0), None);
+        assert_eq!(empty.current_page(0, 600), 1);
+        assert_eq!(empty.anchor_at(100), None);
     }
 }

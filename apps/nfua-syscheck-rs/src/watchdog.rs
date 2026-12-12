@@ -280,12 +280,16 @@ pub fn run_watchdog(dry_run: bool, fullscreen_override: Option<bool>) -> Watchdo
         names.join(", ")
     );
     if !dry_run && !sysroot::is_mocked() && which_exists("notify-send") {
+        crate::i18n::reload();
+        let app_arg = format!("--app-name={}", crate::i18n::tr("System Check"));
+        let summary = crate::i18n::tr("System Check advisory");
+        let body = crate::i18n::watchdog_advisory_tr(candidates.len(), &names);
         let _ = Command::new("notify-send")
             .args([
-                "--app-name=System Check",
+                &app_arg,
                 "--icon=nfua-syscheck",
-                "System Check advisory",
-                &msg,
+                summary,
+                &body,
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

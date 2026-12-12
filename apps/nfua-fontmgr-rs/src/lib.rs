@@ -26,6 +26,7 @@ use crate::viewer_ui::FontViewerWin;
 use nfua_common_rs::cli;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -80,7 +81,8 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
 
-fn __nfua_orig_main() -> ExitCode  {
+fn __nfua_orig_main() -> ExitCode {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
@@ -317,6 +319,7 @@ fn abs_decoded(raw: &str) -> PathBuf {
 }
 
 fn run_shot(parsed: &ParsedArgs, out_png: &Path) -> Result<(), String> {
+    i18n::reload_active_locale();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
@@ -403,11 +406,13 @@ fn run_gui(
     mut server: Option<LineServer>,
     keys: cli::KeyTable,
 ) -> Result<(), String> {
+    i18n::reload_active_locale();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
 
     let mut theme_cache = ThemeCache::new();
+    let mut theme_sig = config::signature(&theme::theme_file());
     let snap = theme_cache.snapshot().clone();
     let mut pal = Palette::from_mode(
         parsed.theme_override.unwrap_or(snap.apps_mode),
@@ -734,7 +739,8 @@ fn run_gui(
                     }
                     if let Some(vi) = viewers.iter().position(|v| v.window_id() == e.event) {
                         if e.detail == 1 {
-                            let (dirty, inst) = viewers[vi].handle_button_press(
+                            let before_inst = viewers[vi].installs;
+                            let (dirty, db_changed) = viewers[vi].handle_button_press(
                                 &conn,
                                 screen_num,
                                 x,
@@ -750,8 +756,10 @@ fn run_gui(
                             if dirty {
                                 viewer_dirty[vi] = true;
                             }
-                            if inst {
-                                installed_this_run += 1;
+                            if viewers[vi].installs > before_inst {
+                                installed_this_run += viewers[vi].installs - before_inst;
+                            }
+                            if db_changed {
                                 any_installed = true;
                             }
                         }
@@ -814,14 +822,7 @@ fn run_gui(
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
                 }
-                Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
-                    phys_keys = PhysicalKeys::from_connection(&conn);
-                    text_keys = xkb::CoreKeymap::from_connection(&conn);
-                    level3 = xkb::level3_mask(&conn, &text_keys);
-                }
-                Event::Unknown(ref raw)
-                    if xkb_event.is_some_and(|code| xkb::is_xkb_keymap_change(raw, code)) =>
-                {
+                ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     phys_keys = PhysicalKeys::from_connection(&conn);
                     text_keys = xkb::CoreKeymap::from_connection(&conn);
                     level3 = xkb::level3_mask(&conn, &text_keys);
@@ -1074,7 +1075,10 @@ fn run_gui(
         if let Some(ref mut w) = watcher {
             let hits = w.drain_changes();
             if !hits.is_empty() {
-                if theme_cache.refresh() {
+                let next_sig = config::signature(&theme::theme_file());
+                let file_changed = next_sig != theme_sig;
+                theme_sig = next_sig;
+                if theme_cache.refresh() || file_changed {
                     let snap = theme_cache.snapshot();
                     pal = Palette::from_mode(
                         parsed.theme_override.unwrap_or(snap.apps_mode),
@@ -1129,7 +1133,7 @@ fn run_gui(
             }
         }
         if x_lost {
-            return Err("X11 connection lost".into());
+            return Err(i18n::tr("X11 connection lost").into());
         }
         if should_quit || (folder.is_none() && viewers.is_empty()) {
             break;

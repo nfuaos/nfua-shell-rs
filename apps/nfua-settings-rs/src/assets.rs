@@ -162,7 +162,7 @@ impl SettingsAssets {
                 let sh = surf.height();
                 if dimmed {
                     let mut faded = pix.clone();
-                    for ch in faded.rgba.chunks_exact_mut(4) {
+                    for ch in faded.rgba.as_chunks_mut::<4>().0 {
                         ch[3] = ((ch[3] as u32 * 90) / 255) as u8;
                     }
                     blit_rgba_to_bgra(surf.pixels_mut(), sw, sh, dx, dy, &faded);
@@ -892,14 +892,14 @@ pub fn draw_update_status_glyph(
             pm.stroke_path(&chk, &paint, &st, Transform::identity(), None);
         }
     } else {
-        // Dual sync arrows circle (matching G_SYNC 0xE895)
+        // Dual sync arrows circle (matching settings-update.svg: circular arcs + filled triangular arrowheads)
         let cx = s * 0.5;
         let cy = s * 0.5;
         let r = s * 0.36;
         let mut pb = PathBuilder::new();
-        // Top arc
-        for i in 0..=24 {
-            let a = std::f32::consts::PI * (1.10 + 0.80 * (i as f32 / 24.0));
+        // Top arc (1.09π -> 1.81π)
+        for i in 0..=28 {
+            let a = std::f32::consts::PI * (1.09 + 0.72 * (i as f32 / 28.0));
             let px = cx + r * a.cos();
             let py = cy + r * a.sin();
             if i == 0 {
@@ -908,9 +908,9 @@ pub fn draw_update_status_glyph(
                 pb.line_to(px, py);
             }
         }
-        // Bottom arc
-        for i in 0..=24 {
-            let a = std::f32::consts::PI * (0.10 + 0.80 * (i as f32 / 24.0));
+        // Bottom arc (0.09π -> 0.81π)
+        for i in 0..=28 {
+            let a = std::f32::consts::PI * (0.09 + 0.72 * (i as f32 / 28.0));
             let px = cx + r * a.cos();
             let py = cy + r * a.sin();
             if i == 0 {
@@ -919,15 +919,26 @@ pub fn draw_update_status_glyph(
                 pb.line_to(px, py);
             }
         }
-        // Arrowheads
-        pb.move_to(cx + r * 0.82, cy - r * 0.46);
-        pb.line_to(cx + r * 0.96, cy - r * 0.24);
-        pb.line_to(cx + r * 0.70, cy - r * 0.20);
-        pb.move_to(cx - r * 0.82, cy + r * 0.46);
-        pb.line_to(cx - r * 0.96, cy + r * 0.24);
-        pb.line_to(cx - r * 0.70, cy + r * 0.20);
-        if let Some(path) = pb.finish() {
-            pm.stroke_path(&path, &paint, &st, Transform::identity(), None);
+        if let Some(arc_path) = pb.finish() {
+            pm.stroke_path(&arc_path, &paint, &st, Transform::identity(), None);
+        }
+
+        // Crisp filled razor-sharp triangular arrowheads (exact settings-update.svg geometry)
+        let mut tri_pb = PathBuilder::new();
+        for sign in [1.0f32, -1.0f32] {
+            tri_pb.move_to(cx + sign * 1.047 * r, cy - sign * 0.235 * r);
+            tri_pb.line_to(cx + sign * 1.021 * r, cy - sign * 0.871 * r);
+            tri_pb.line_to(cx + sign * 0.468 * r, cy - sign * 0.499 * r);
+            tri_pb.close();
+        }
+        if let Some(tri_path) = tri_pb.finish() {
+            pm.fill_path(
+                &tri_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
     blit_skia_pixmap(surf, x, y, &pm);
@@ -1037,8 +1048,40 @@ mod tests {
             let s = p.to_string_lossy().into_owned();
             let pix = assets.icons.load(&s, 64).expect("decode settings-system.svg");
             assert_eq!(pix.w, 64);
-            let nonzero = pix.rgba.chunks_exact(4).filter(|c| c[3] > 0).count();
+            let nonzero = pix.rgba.as_chunks::<4>().0.iter().filter(|c| c[3] > 0).count();
             assert!(nonzero > 50, "SVG should have visible stroke pixels, got {nonzero}");
         }
+    }
+
+    #[test]
+    fn test_update_status_glyph_filled_arrowheads() {
+        let sz = 88u32;
+        let mut surf = ShmSurface::new_offscreen(sz, sz);
+        surf.clear((0, 0, 0));
+        let col = (0x00, 0x78, 0xd7);
+        draw_update_status_glyph(&mut surf, 0, 0, sz as i32, false, col);
+
+        let px = |x: i32, y: i32| -> (u8, u8, u8) {
+            let off = ((y as u32 * sz + x as u32) * 4) as usize;
+            let p = surf.pixels();
+            (p[off + 2], p[off + 1], p[off])
+        };
+
+        let s = sz as f32;
+        let cx = s * 0.5;
+        let cy = s * 0.5;
+        let r = s * 0.36;
+        // Centroids of top & bottom filled triangular arrowheads must be solidly filled (not hollow chevrons)
+        for sign in [1.0f32, -1.0f32] {
+            let mx = (cx + sign * (1.047 + 1.021 + 0.468) * r / 3.0).round() as i32;
+            let my = (cy - sign * (0.235 + 0.871 + 0.499) * r / 3.0).round() as i32;
+            assert_eq!(
+                px(mx, my),
+                col,
+                "arrowhead centroid ({mx}, {my}) must be filled with glyph color"
+            );
+        }
+        // Center stays clear
+        assert_eq!(px(44, 44), (0, 0, 0));
     }
 }

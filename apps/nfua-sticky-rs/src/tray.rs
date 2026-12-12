@@ -16,6 +16,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use nfua_common_rs::i18n;
 use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection as BusConn;
 use zbus::blocking::fdo::DBusProxy;
@@ -27,6 +28,8 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str, Value as ZValue};
 
 pub const MENU_ID_NEW: i32 = 1;
+type SniToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
+type DbusMenuLayout = (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>));
 pub const MENU_ID_LIST: i32 = 2;
 pub const MENU_ID_SHOW_ALL: i32 = 3;
 pub const MENU_ID_SEP: i32 = 4;
@@ -135,7 +138,7 @@ pub fn build_dbusmenu_root() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValu
         make_item(
             MENU_ID_NEW,
             vec![
-                ("label", OwnedValue::from(Str::from("New Note"))),
+                ("label", OwnedValue::from(Str::from(i18n::tr("New Note")))),
                 ("enabled", OwnedValue::from(true)),
                 ("visible", OwnedValue::from(true)),
             ],
@@ -143,7 +146,7 @@ pub fn build_dbusmenu_root() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValu
         make_item(
             MENU_ID_LIST,
             vec![
-                ("label", OwnedValue::from(Str::from("Notes List"))),
+                ("label", OwnedValue::from(Str::from(i18n::tr("Notes List")))),
                 ("enabled", OwnedValue::from(true)),
                 ("visible", OwnedValue::from(true)),
             ],
@@ -151,7 +154,7 @@ pub fn build_dbusmenu_root() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValu
         make_item(
             MENU_ID_SHOW_ALL,
             vec![
-                ("label", OwnedValue::from(Str::from("Show All"))),
+                ("label", OwnedValue::from(Str::from(i18n::tr("Show All")))),
                 ("enabled", OwnedValue::from(true)),
                 ("visible", OwnedValue::from(true)),
             ],
@@ -166,7 +169,7 @@ pub fn build_dbusmenu_root() -> (i32, HashMap<String, OwnedValue>, Vec<OwnedValu
         make_item(
             MENU_ID_QUIT,
             vec![
-                ("label", OwnedValue::from(Str::from("Quit"))),
+                ("label", OwnedValue::from(Str::from(i18n::tr("Quit")))),
                 ("enabled", OwnedValue::from(true)),
                 ("visible", OwnedValue::from(true)),
             ],
@@ -216,7 +219,7 @@ impl StickySniObject {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        "Sticky Notes".into()
+        i18n::tr("Sticky Notes").to_owned()
     }
 
     #[zbus(property)]
@@ -276,8 +279,8 @@ impl StickySniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
-        (String::new(), Vec::new(), "Sticky Notes".into(), String::new())
+    fn tool_tip(&self) -> SniToolTip {
+        (String::new(), Vec::new(), i18n::tr("Sticky Notes").to_owned(), String::new())
     }
 
     fn activate(&self, _x: i32, _y: i32) {
@@ -336,7 +339,7 @@ impl StickyDbusMenu {
         _parent_id: i32,
         _recursion_depth: i32,
         _property_names: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> DbusMenuLayout {
         (1, build_dbusmenu_root())
     }
 

@@ -102,7 +102,7 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<
         return None;
     }
     let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);

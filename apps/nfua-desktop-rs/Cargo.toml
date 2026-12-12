@@ -12,4 +12,6 @@ libc.workspace = true
 png.workspace = true
 serde_json.workspace = true
 # `xkb`: announce XKB so key events carry the active layout group (typing Ukrainian).
-x11rb = { workspace = true, features = ["xkb"] }
+# `screensaver`: query MIT-SCREEN-SAVER idle time for the built-in live screensaver.
+# `present`: hardware VBlank-locked pacing (`PresentNotifyMSC`) for tear/judder-free live wallpapers.
+x11rb = { workspace = true, features = ["xkb", "randr", "screensaver", "present", "dri3", "sync"] }

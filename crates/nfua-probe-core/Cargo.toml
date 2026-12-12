@@ -1,0 +1,11 @@
+[package]
+name = "nfua-probe-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "OS-independent core of the NFUA Latency Probe: polling statistics, the proof card and the online validation contract"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

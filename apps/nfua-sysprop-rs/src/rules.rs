@@ -18,10 +18,6 @@ pub const ERR_PREFIX: &str = "io.github.nfuaos.SysProp1.Error.";
 pub const SAFE_ENV_NAMES: &[&str] = &[
     "LANG",
     "TZ",
-    "JAVA_HOME",
-    "EDITOR",
-    "VISUAL",
-    "PAGER",
     "TERM",
     "COLORTERM",
     "NO_COLOR",
@@ -71,6 +67,10 @@ pub const LOADER_NAMES: &[&str] = &[
     "RUBYOPT",
     "NODE_OPTIONS",
     "JAVA_TOOL_OPTIONS",
+    "JAVA_HOME",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
 ];
 
 pub const ESSENTIAL_PATH: &[&str] = &["/usr/bin", "/bin"];
@@ -364,10 +364,7 @@ pub fn display_value(name: &str, value: &str) -> String {
 /// conversation ids and tokens, so the session list leaves them out.
 pub fn is_agent_session_var(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
-    up == "AI_AGENT"
-        || ["CLAUDE", "ANTHROPIC_", "ANTIGRAVITY_", "AGY_"]
-            .iter()
-            .any(|p| up.starts_with(p))
+    up == "AI_AGENT" || nfua_common_rs::agent_gate::is_secret_env_key(up.as_bytes())
 }
 
 /// Rows of "Variables of this session": (name, value as shown, where it comes from), sorted
@@ -384,7 +381,7 @@ pub fn session_source_rows(
             (k.clone(), display_value(k, v), from)
         })
         .collect();
-    rows.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    rows.sort_by_key(|a| a.0.to_uppercase());
     rows
 }
 
@@ -425,7 +422,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -434,7 +431,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -1173,9 +1170,14 @@ mod tests {
             None
         );
         assert_eq!(risk("PATH", None, true), Some(RiskKind::Path));
-        assert_eq!(risk("EDITOR", Some("nano"), true), None);
+        for risky_var in ["EDITOR", "VISUAL", "PAGER", "JAVA_HOME"] {
+            assert_eq!(risk(risky_var, Some("/tmp/x"), true), Some(RiskKind::Loader), "{risky_var}");
+            assert!(!is_safe_env_name(risky_var), "{risky_var}");
+        }
+        assert_eq!(risk("TZ", Some("UTC"), true), None);
         assert!(is_safe_env_name("LANG"));
         assert!(is_safe_env_name("LC_ALL"));
+        assert!(is_safe_env_name("TZ"));
         assert!(!is_safe_env_name("LD_PRELOAD"));
     }
 
@@ -1253,7 +1255,7 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
             ("CLAUDECODE", "1"),
             ("CLAUDE_SESSION", "x"),
             ("ANTHROPIC_API_KEY", "sk-ant-0123456789"),
-            ("ANTIGRAVITY_CONVERSATION_ID", "8317c6bb-5b38-4782-95a8-619c316b3f50"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "00000000-1111-2222-3333-444444444444"),
             ("AGY_REQUIRE_AUTH", "1"),
             ("AI_AGENT", "agent"),
             ("SECRET_SESSION_PASSWORD", "hunter2"),

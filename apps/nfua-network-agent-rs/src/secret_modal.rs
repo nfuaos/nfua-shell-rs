@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DELETE, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE,
     XK_TAB,
@@ -206,7 +207,7 @@ impl SecretModalView {
                 pad_x,
                 y + body_asc,
                 pw - pad_x,
-                "The password was not accepted. Enter it again.",
+                i18n::tr("The password was not accepted. Enter it again."),
                 12.5,
                 scale,
                 FontRole::UiRegular,
@@ -216,12 +217,13 @@ impl SecretModalView {
         }
 
         // Compute form label column width so User name & password labels align cleanly
+        let user_lbl = format!("{}:", i18n::tr("User name"));
         let mut lbl_w = 0i32;
         if !self.req.username.is_empty() {
-            lbl_w = lbl_w.max(text.measure_width("User name:", 12.5, scale, FontRole::UiRegular));
+            lbl_w = lbl_w.max(text.measure_width(&user_lbl, 12.5, scale, FontRole::UiRegular));
         }
         for f in &self.fields {
-            let l = format!("{}:", f.label);
+            let l = format!("{}:", i18n::tr_dyn(&f.label));
             lbl_w = lbl_w.max(text.measure_width(&l, 12.5, scale, FontRole::UiRegular));
         }
         let field_x = pad_x + lbl_w + s(8);
@@ -234,7 +236,7 @@ impl SecretModalView {
                 pad_x,
                 y + body_asc,
                 field_x - s(4),
-                "User name:",
+                &user_lbl,
                 12.5,
                 scale,
                 FontRole::UiRegular,
@@ -261,7 +263,7 @@ impl SecretModalView {
         let inp_h = s(26);
         for idx in 0..self.fields.len() {
             y += s(10);
-            let ltxt = format!("{}:", self.fields[idx].label);
+            let ltxt = format!("{}:", i18n::tr_dyn(&self.fields[idx].label));
             surf.draw_text(
                 text,
                 pad_x,
@@ -363,15 +365,14 @@ impl SecretModalView {
         let cb_y = y + (s(20) - cb_sz) / 2;
         draw_checkbox(
             surf,
-            pad_x,
-            cb_y,
+            (pad_x, cb_y),
             cb_sz,
             self.remember && can_save,
             can_save,
             accent,
             light,
         );
-        let cb_lbl = "Remember it (kept in your keyring)";
+        let cb_lbl = i18n::tr("Remember it (kept in your keyring)");
         surf.draw_text(
             text,
             pad_x + cb_sz + s(8),
@@ -403,7 +404,7 @@ impl SecretModalView {
                 pad_x,
                 y + body_asc,
                 pw - pad_x,
-                "This connection is set to ask every time.",
+                i18n::tr("This connection is set to ask every time."),
                 12.5,
                 scale,
                 FontRole::UiRegular,
@@ -428,19 +429,24 @@ impl SecretModalView {
         }
 
         // 6. Bottom-right Connect (default with 2px accent border) + Cancel buttons
-        let btn_w = s(88);
+        let connect_lbl = i18n::tr("Connect");
+        let cancel_lbl = i18n::tr("Cancel");
+        let cw = text.measure_width(connect_lbl, 12.5, scale, FontRole::UiRegular);
+        let xw = text.measure_width(cancel_lbl, 12.5, scale, FontRole::UiRegular);
+        let con_w = (cw + s(24)).max(s(88));
+        let can_w = (xw + s(24)).max(s(88));
         let btn_h = s(28);
         let btn_y = ph - s(14) - btn_h;
         let can_rect = PhysRect {
-            x: pw - pad_x - btn_w,
+            x: pw - pad_x - can_w,
             y: btn_y,
-            w: btn_w,
+            w: can_w,
             h: btn_h,
         };
         let con_rect = PhysRect {
-            x: can_rect.x - s(8) - btn_w,
+            x: can_rect.x - s(8) - con_w,
             y: btn_y,
-            w: btn_w,
+            w: con_w,
             h: btn_h,
         };
 
@@ -453,13 +459,12 @@ impl SecretModalView {
             if con_hov { btn_hov } else { btn_bg },
         );
         surf.stroke_rect(con_rect.x, con_rect.y, con_rect.w, con_rect.h, s(2).max(1), accent);
-        let cw = text.measure_width("Connect", 12.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             con_rect.x + (con_rect.w - cw) / 2,
             con_rect.y + (con_rect.h - body_lh) / 2 + body_asc,
             con_rect.x + con_rect.w - s(4),
-            "Connect",
+            connect_lbl,
             12.5,
             scale,
             FontRole::UiRegular,
@@ -482,13 +487,12 @@ impl SecretModalView {
             s(1).max(1),
             if can_hov { accent } else { btn_bdr },
         );
-        let xw = text.measure_width("Cancel", 12.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             can_rect.x + (can_rect.w - xw) / 2,
             can_rect.y + (can_rect.h - body_lh) / 2 + body_asc,
             can_rect.x + can_rect.w - s(4),
-            "Cancel",
+            cancel_lbl,
             12.5,
             scale,
             FontRole::UiRegular,

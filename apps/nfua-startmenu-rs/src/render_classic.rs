@@ -1,5 +1,9 @@
 //! Exact 1:1 Classic 2-Column Start Menu renderer (Dark + Light + Black left-pane modes).
 
+use std::borrow::Cow;
+
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -12,8 +16,8 @@ use crate::catalog::{
 use crate::flyout::FlyoutKind;
 use crate::gfx::{
     blend_rgb, draw_app_icon, draw_category_icon, draw_classic_magnifier, draw_link_icon,
-    draw_rounded_rect, draw_search_input_text, draw_stops_vgradient, draw_text_centered_v,
-    draw_triangle, draw_vertical_gradient, SearchTextMetrics,
+    draw_rgb_stops_vgradient, draw_rounded_rect, draw_search_input_text, draw_stops_vgradient,
+    draw_text_centered_v, draw_triangle, draw_vertical_gradient, SearchTextMetrics,
 };
 use crate::settings::{display_user_raw, MenuSettings};
 
@@ -132,6 +136,7 @@ impl HitBox {
 #[derive(Clone, Copy)]
 pub struct ClassicPalette {
     pub is_light_left: bool,
+    pub accent: Rgb,
     pub left_bg: Rgb,
     pub left_text: Rgb,
     pub left_dim: Rgb,
@@ -153,6 +158,10 @@ pub struct ClassicPalette {
     pub ring: Rgb,
     pub glyph_handle: Rgb,
     pub band: Option<(Rgb, Rgb)>,
+    pub scroll_track: Rgb,
+    pub scroll_handle: Rgb,
+    pub scroll_handle_hot: Rgb,
+    pub search_hdr: Rgb,
     pub right_bg: Rgb,
     pub right_text: Rgb,
     pub right_hot: Rgb,
@@ -164,15 +173,36 @@ pub struct ClassicPalette {
     pub pane_rim: Rgb,
     pub btn_stops: [(f32, u8); 4],
     pub btn_hot_stops: [(f32, u8); 4],
+    pub btn_rgb_stops: Option<[(f32, Rgb); 4]>,
+    pub btn_hot_rgb_stops: Option<[(f32, Rgb); 4]>,
     pub btn_side: Rgb,
     pub btn_side_hot: Rgb,
     pub btn_top: Rgb,
     pub btn_top_hot: Rgb,
     pub btn_bottom: Rgb,
     pub btn_box: Rgb,
+    pub flyout_right_bg: Rgb,
+    pub flyout_right_border: Rgb,
+    pub flyout_right_fg: Rgb,
+    pub flyout_right_dis: Rgb,
+    pub flyout_right_sep: Rgb,
+    pub flyout_right_sel: Rgb,
+    pub flyout_right_sel_border: Rgb,
+    pub flyout_left_border: Rgb,
+    pub flyout_left_dis: Rgb,
 }
 
+#[cfg(test)]
 pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -> ClassicPalette {
+    build_classic_palette_with_tokens(mode, left_setting, accent, None)
+}
+
+pub fn build_classic_palette_with_tokens(
+    mode: ThemeMode,
+    left_setting: &str,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+) -> ClassicPalette {
     let dark_shell = mode == ThemeMode::Dark;
     let left_mode = match left_setting {
         "light" => "light",
@@ -276,9 +306,10 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
         }
     };
 
-    if dark_shell {
+    let mut pal = if dark_shell {
         ClassicPalette {
             is_light_left,
+            accent,
             left_bg,
             left_text,
             left_dim,
@@ -300,6 +331,10 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             ring,
             glyph_handle,
             band,
+            scroll_track: if is_light_left { (0xf0, 0xf0, 0xf0) } else { left_bg },
+            scroll_handle: if is_light_left { (0xcd, 0xcd, 0xcd) } else { (0x4f, 0x4f, 0x4f) },
+            scroll_handle_hot: if is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) },
+            search_hdr: if is_light_left { (0x1e, 0x32, 0x87) } else { left_dim },
             right_bg: (0x22, 0x22, 0x22),
             right_text: (0xff, 0xff, 0xff),
             right_hot: (0x11, 0x11, 0x11),
@@ -311,16 +346,34 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             pane_rim: (0x7c, 0x7c, 0x7c),
             btn_stops: [(0.0, 80), (0.06, 63), (0.55, 24), (1.0, 27)],
             btn_hot_stops: [(0.0, 120), (0.06, 96), (0.55, 52), (1.0, 58)],
+            btn_rgb_stops: None,
+            btn_hot_rgb_stops: None,
             btn_side: (0x57, 0x57, 0x57),
             btn_side_hot: (0x96, 0x96, 0x96),
             btn_top: (0x8a, 0x8a, 0x8a),
             btn_top_hot: (0xbe, 0xbe, 0xbe),
             btn_bottom: (0x3c, 0x3c, 0x3c),
             btn_box: (0x14, 0x14, 0x14),
+            flyout_right_bg: (0x23, 0x23, 0x23),
+            flyout_right_border: (0x5a, 0x5a, 0x5a),
+            flyout_right_fg: (0xff, 0xff, 0xff),
+            flyout_right_dis: (0x8a, 0x8a, 0x8a),
+            flyout_right_sep: (0x3c, 0x3c, 0x3c),
+            flyout_right_sel: (0x38, 0x38, 0x38),
+            flyout_right_sel_border: (0x7a, 0x7a, 0x7a),
+            flyout_left_border: if is_light_left {
+                (0x97, 0x97, 0x97)
+            } else if left_mode == "black" {
+                (0xa0, 0xa0, 0xa0)
+            } else {
+                (0x4a, 0x4a, 0x4a)
+            },
+            flyout_left_dis: if is_light_left { (0x8a, 0x8a, 0x8a) } else { (0x9a, 0x9a, 0x9a) },
         }
     } else {
         ClassicPalette {
             is_light_left,
+            accent,
             left_bg,
             left_text,
             left_dim,
@@ -342,6 +395,10 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             ring,
             glyph_handle,
             band,
+            scroll_track: if is_light_left { (0xf0, 0xf0, 0xf0) } else { left_bg },
+            scroll_handle: if is_light_left { (0xcd, 0xcd, 0xcd) } else { (0x4f, 0x4f, 0x4f) },
+            scroll_handle_hot: if is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) },
+            search_hdr: if is_light_left { (0x1e, 0x32, 0x87) } else { left_dim },
             right_bg: (0xe6, 0xe6, 0xe6),
             right_text: (0x00, 0x00, 0x00),
             right_hot: (0xcc, 0xe8, 0xff),
@@ -353,14 +410,172 @@ pub fn build_classic_palette(mode: ThemeMode, left_setting: &str, accent: Rgb) -
             pane_rim: (0xc0, 0xc0, 0xc0),
             btn_stops: [(0.0, 252), (0.06, 245), (0.55, 230), (1.0, 224)],
             btn_hot_stops: [(0.0, 236), (0.06, 228), (0.55, 208), (1.0, 212)],
+            btn_rgb_stops: None,
+            btn_hot_rgb_stops: None,
             btn_side: (0xad, 0xad, 0xad),
             btn_side_hot: (0x7a, 0x7a, 0x7a),
             btn_top: (0xff, 0xff, 0xff),
             btn_top_hot: (0xf0, 0xf0, 0xf0),
             btn_bottom: (0xbc, 0xbc, 0xbc),
             btn_box: (0x7a, 0x7a, 0x7a),
+            flyout_right_bg: (0xff, 0xff, 0xff),
+            flyout_right_border: (0x97, 0x97, 0x97),
+            flyout_right_fg: (0x00, 0x00, 0x00),
+            flyout_right_dis: (0x6d, 0x6d, 0x6d),
+            flyout_right_sep: (0xd0, 0xd0, 0xd0),
+            flyout_right_sel: (0xcc, 0xe8, 0xff),
+            flyout_right_sel_border: (0x99, 0xd1, 0xff),
+            flyout_left_border: if is_light_left {
+                (0x97, 0x97, 0x97)
+            } else if left_mode == "black" {
+                (0xa0, 0xa0, 0xa0)
+            } else {
+                (0x4a, 0x4a, 0x4a)
+            },
+            flyout_left_dis: if is_light_left { (0x8a, 0x8a, 0x8a) } else { (0x9a, 0x9a, 0x9a) },
+        }
+    };
+
+    if let Some(tok) = tokens {
+        // Right pane, power button, outer chrome, and flyouts always adopt the 1-click theme.
+        let r_bg = if tok.is_light { tok.sidebar } else { tok.canvas };
+        let (btn_norm, btn_hot) = if tok.is_light {
+            (
+                [
+                    (0.0, mix_rgb(tok.card, (0xff, 0xff, 0xff), 0.35)),
+                    (0.06, tok.card),
+                    (0.55, tok.card2),
+                    (1.0, mix_rgb(tok.card2, tok.sidebar, 0.45)),
+                ],
+                [
+                    (0.0, mix_rgb(tok.card, tok.accent, 0.12)),
+                    (0.06, mix_rgb(tok.card2, tok.accent, 0.18)),
+                    (0.55, mix_rgb(tok.hover, tok.accent, 0.22)),
+                    (1.0, mix_rgb(tok.hover, tok.accent, 0.16)),
+                ],
+            )
+        } else {
+            (
+                [
+                    (0.0, tok.card2),
+                    (0.06, mix_rgb(tok.card2, tok.card, 0.40)),
+                    (0.55, tok.canvas),
+                    (1.0, mix_rgb(tok.canvas, tok.card, 0.35)),
+                ],
+                [
+                    (0.0, mix_rgb(tok.hover, tok.accent, 0.18)),
+                    (0.06, tok.hover),
+                    (0.55, tok.card2),
+                    (1.0, mix_rgb(tok.card2, tok.accent, 0.12)),
+                ],
+            )
+        };
+        let mut r_text = theme::ensure_visible_on_bg(tok.text, r_bg, 4.5);
+        for (_, btn_col) in [&btn_norm[1], &btn_norm[2], &btn_hot[2]] {
+            if theme::contrast_ratio_rgb(r_text, *btn_col) < 4.5 {
+                r_text = theme::ensure_visible_on_bg(r_text, *btn_col, 4.5);
+            }
+        }
+        pal.right_bg = r_bg;
+        pal.right_text = r_text;
+        pal.right_hot = if tok.is_light {
+            mix_rgb(r_bg, tok.accent, 0.16)
+        } else {
+            tok.hover
+        };
+        pal.right_hot_border = mix_rgb(r_bg, tok.accent, 0.55);
+        pal.right_sep = tok.border;
+        pal.small_arrow = r_text;
+        pal.frame_out = tok.border_strong;
+        pal.frame_in = if tok.is_light {
+            mix_rgb(r_bg, (0xff, 0xff, 0xff), 0.60)
+        } else {
+            tok.border
+        };
+        pal.pane_rim = tok.border;
+        pal.btn_rgb_stops = Some(btn_norm);
+        pal.btn_hot_rgb_stops = Some(btn_hot);
+        pal.btn_side = tok.border;
+        pal.btn_side_hot = mix_rgb(tok.border_strong, tok.accent, 0.45);
+        pal.btn_top = if tok.is_light {
+            mix_rgb(tok.card, (0xff, 0xff, 0xff), 0.70)
+        } else {
+            tok.border_strong
+        };
+        pal.btn_top_hot = mix_rgb(pal.btn_top, tok.accent, 0.35);
+        pal.btn_bottom = tok.border;
+        pal.btn_box = tok.border_strong;
+
+        pal.flyout_right_bg = tok.card;
+        pal.flyout_right_border = tok.border_strong;
+        pal.flyout_right_fg = theme::ensure_visible_on_bg(tok.text, tok.card, 4.5);
+        pal.flyout_right_dis = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+        pal.flyout_right_sep = tok.border;
+        pal.flyout_right_sel = if tok.is_light {
+            mix_rgb(tok.card, tok.accent, 0.14)
+        } else {
+            tok.accent_soft
+        };
+        pal.flyout_right_sel_border = mix_rgb(tok.card, tok.accent, 0.55);
+
+        // Left pane adopts the 1-click theme whenever left_theme follows shell polarity
+        // (or matches the active theme's light/dark polarity).
+        let follow_or_matching =
+            left_mode != "black" && (left_setting == "follow" || is_light_left == tok.is_light);
+        if follow_or_matching {
+            let l_bg = if is_light_left { tok.canvas } else { tok.card };
+            let f_bg = if is_light_left { tok.card } else { tok.sidebar };
+            let l_text = theme::ensure_visible_on_bg(tok.text, l_bg, 4.5);
+            let l_dim = theme::ensure_visible_on_bg(tok.muted, l_bg, 4.5);
+            let hl_top = mix_rgb(l_bg, tok.accent, 0.10);
+            let hl_bottom = mix_rgb(l_bg, tok.accent, 0.20);
+            let hl_border = mix_rgb(l_bg, tok.accent, 0.50);
+            let l_sel = if is_light_left {
+                hl_bottom
+            } else {
+                mix_rgb(l_bg, tok.accent, 0.24)
+            };
+            let mut eff_text = l_text;
+            if theme::contrast_ratio_rgb(eff_text, l_sel) < 4.5 {
+                eff_text = theme::ensure_visible_on_bg(eff_text, l_sel, 4.5);
+            }
+            pal.accent = theme::ensure_visible_on_bg(tok.accent, l_bg, 3.5);
+            pal.left_bg = l_bg;
+            pal.left_text = eff_text;
+            pal.left_dim = l_dim;
+            pal.left_arrow =
+                theme::ensure_visible_on_bg(mix_rgb(eff_text, l_dim, 0.35), l_bg, 3.5);
+            pal.left_line = tok.border;
+            pal.left_border = tok.border_strong;
+            pal.hl_top = hl_top;
+            pal.hl_bottom = hl_bottom;
+            pal.hl_border = hl_border;
+            pal.left_sel = l_sel;
+            pal.left_sel_border = mix_rgb(l_bg, tok.accent, 0.72);
+            pal.dragline = theme::ensure_visible_on_bg(tok.accent, l_bg, 3.0);
+            pal.field_bg = f_bg;
+            pal.field_text = theme::ensure_visible_on_bg(tok.text, f_bg, 4.5);
+            pal.field_placeholder = theme::ensure_visible_on_bg(tok.muted, f_bg, 4.5);
+            pal.field_dk = tok.border_strong;
+            pal.field_lt = tok.border;
+            pal.field_focus = Some(theme::ensure_visible_on_bg(tok.accent, l_bg, 3.0));
+            pal.ring = theme::ensure_visible_on_bg(tok.accent, f_bg, 3.0);
+            pal.glyph_handle = theme::ensure_visible_on_bg(tok.muted, f_bg, 3.0);
+            pal.band = if is_light_left {
+                Some((mix_rgb(l_bg, r_bg, 0.5), r_bg))
+            } else {
+                None
+            };
+            pal.scroll_track = l_bg;
+            pal.scroll_handle = tok.border;
+            pal.scroll_handle_hot = tok.border_strong;
+            pal.search_hdr = theme::ensure_visible_on_bg(tok.accent, l_bg, 4.5);
+            pal.flyout_left_border = tok.border_strong;
+            pal.flyout_left_dis = l_dim;
         }
     }
+
+    pal
 }
 
 fn draw_left_highlight(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, scale: f32) {
@@ -379,7 +594,7 @@ fn draw_left_pressed(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, p
     if pal.is_light_left {
         let p_top = blend_rgb(pal.hl_top, pal.hl_border, 0.28);
         let p_bot = blend_rgb(pal.hl_bottom, pal.hl_border, 0.34);
-        let p_bdr = blend_rgb(pal.hl_border, (0x20, 0x45, 0x7a), 0.30);
+        let p_bdr = blend_rgb(pal.hl_border, pal.left_text, 0.30);
         draw_rounded_rect(surface, x, y, w, h, 3.0 * scale, p_bot, Some((p_bdr, 1.0)));
         draw_vertical_gradient(surface, x + 2, y + 2, (w - 4).max(1), (h - 4).max(1), p_top, p_bot);
     } else {
@@ -396,6 +611,7 @@ fn draw_left_drag_source(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i3
     surface.stroke_rect(x, y, w, h, 1, bdr);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_drop_insertion_line(
     surface: &mut ShmSurface,
     x: i32,
@@ -420,6 +636,7 @@ fn draw_drop_insertion_line(
     surface.fill_rect(lx + lw - cap_w, cap_y, cap_w, cap_h, col);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_classic(
     surface: &mut ShmSurface,
@@ -449,7 +666,70 @@ pub fn paint_classic(
     search_metrics: &mut SearchTextMetrics,
     out_scrollbar: &mut Option<VScrollbar>,
 ) {
-    let pal = build_classic_palette(theme_mode, &cfg.left_theme, accent);
+    paint_classic_with_tokens(
+        surface,
+        engine,
+        icons,
+        cfg,
+        theme_mode,
+        accent,
+        None,
+        scale,
+        page,
+        search_query,
+        search_cursor,
+        search_sel,
+        search_hits,
+        pinned_apps,
+        recent_apps,
+        all_apps,
+        expanded_category,
+        scroll_offset,
+        selected_idx,
+        hover_idx,
+        pressed_idx,
+        drag_vis,
+        active_flyout,
+        dragging_scrollbar,
+        false,
+        hit_boxes,
+        search_metrics,
+        out_scrollbar,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_classic_with_tokens(
+    surface: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+    page: PageMode,
+    search_query: &str,
+    search_cursor: usize,
+    search_sel: Option<(usize, usize)>,
+    search_hits: &[SearchHit],
+    pinned_apps: &[DesktopApp],
+    recent_apps: &[DesktopApp],
+    all_apps: &[DesktopApp],
+    expanded_category: Option<&str>,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    drag_vis: &ClassicDragVisual,
+    active_flyout: Option<&FlyoutKind>,
+    dragging_scrollbar: bool,
+    power_confirm_armed: bool,
+    hit_boxes: &mut Vec<HitBox>,
+    search_metrics: &mut SearchTextMetrics,
+    out_scrollbar: &mut Option<VScrollbar>,
+) {
+    let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
     let w = surface.width() as i32;
     let h = surface.height() as i32;
     let p = |v: i32| (v as f32 * scale).round() as i32;
@@ -726,6 +1006,7 @@ pub fn paint_classic(
                         let ix = list_x + p(4);
                         let iy = cy + (row_h - ico) / 2;
                         draw_category_icon(surface, icons, cat, &cfg.category_icons, ix, iy, ico);
+                        let cat_label = i18n::tr_dyn(cat);
                         draw_text_centered_v(
                             surface,
                             engine,
@@ -733,7 +1014,7 @@ pub fn paint_classic(
                             cy,
                             row_h,
                             list_x + eff_w - p(16),
-                            cat,
+                            cat_label.as_ref(),
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
@@ -797,7 +1078,7 @@ pub fn paint_classic(
                             cy,
                             row_h,
                             list_x + eff_w - p(16),
-                            "NFUA OS Links",
+                            i18n::tr("NFUA OS Links"),
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
@@ -831,7 +1112,7 @@ pub fn paint_classic(
                             cy,
                             row_h,
                             list_x + eff_w - p(6),
-                            link.label,
+                            i18n::tr(link.label),
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
@@ -893,13 +1174,11 @@ pub fn paint_classic(
                 ) {
                     let sb_idx = hit_boxes.len();
                     let active = dragging_scrollbar || hover_idx == Some(sb_idx);
-                    let track_col = if pal.is_light_left { (0xf0, 0xf0, 0xf0) } else { pal.left_bg };
+                    let track_col = pal.scroll_track;
                     let handle_col = if active {
-                        if pal.is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) }
-                    } else if pal.is_light_left {
-                        (0xcd, 0xcd, 0xcd)
+                        pal.scroll_handle_hot
                     } else {
-                        (0x4f, 0x4f, 0x4f)
+                        pal.scroll_handle
                     };
                     surface.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, track_col);
                     surface.fill_rect(sb.track_x + 1, sb.thumb_y, sb.track_w - 2, sb.thumb_h, handle_col);
@@ -919,9 +1198,14 @@ pub fn paint_classic(
             let row_h = p(cfg.row_list.max(26));
             let hdr_h = p(22);
             let ico = p(cfg.icon_list);
-            let hdr_col = if pal.is_light_left { (0x1e, 0x32, 0x87) } else { pal.left_dim };
+            let hdr_col = pal.search_hdr;
 
             if search_hits.is_empty() {
+                let no_matches = if i18n::active_locale() == "en" {
+                    format!("No matches for \"{search_query}\"")
+                } else {
+                    format!("{}: \"{search_query}\"", i18n::tr("No matches"))
+                };
                 draw_text_centered_v(
                     surface,
                     engine,
@@ -929,7 +1213,7 @@ pub fn paint_classic(
                     list_y,
                     hdr_h,
                     list_x + list_w - p(6),
-                    &format!("No matches for \"{search_query}\""),
+                    &no_matches,
                     sm_lpx,
                     scale,
                     FontRole::UiBold,
@@ -948,7 +1232,12 @@ pub fn paint_classic(
                     while end < search_hits.len() && search_hits[end].group.as_str() == g {
                         end += 1;
                     }
-                    let g_label = if g.is_empty() { "Results" } else { g };
+                    let g_label: Cow<'_, str> = match g {
+                        "" => Cow::Borrowed(i18n::tr("Results")),
+                        "Settings" => Cow::Borrowed(i18n::t(MsgKey::Settings)),
+                        "Files" => Cow::Borrowed(i18n::t(MsgKey::Files)),
+                        other => i18n::tr_dyn(other),
+                    };
                     rows.push(SearchRow::Header(format!("{g_label} ({})", end - i)));
                     for hit in &search_hits[i..end] {
                         rows.push(SearchRow::Hit(hit));
@@ -1083,17 +1372,11 @@ pub fn paint_classic(
                     ) {
                         let sb_idx = hit_boxes.len();
                         let active = dragging_scrollbar || hover_idx == Some(sb_idx);
-                        let track_col = if pal.is_light_left {
-                            (0xf0, 0xf0, 0xf0)
-                        } else {
-                            pal.left_bg
-                        };
+                        let track_col = pal.scroll_track;
                         let handle_col = if active {
-                            if pal.is_light_left { (0x98, 0x98, 0x98) } else { (0x7a, 0x7a, 0x7a) }
-                        } else if pal.is_light_left {
-                            (0xcd, 0xcd, 0xcd)
+                            pal.scroll_handle_hot
                         } else {
-                            (0x4f, 0x4f, 0x4f)
+                            pal.scroll_handle
                         };
                         surface.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, track_col);
                         surface.fill_rect(sb.track_x + 1, sb.thumb_y, sb.track_w - 2, sb.thumb_h, handle_col);
@@ -1130,6 +1413,11 @@ pub fn paint_classic(
         5.0 * scale,
         pal.left_arrow,
     );
+    let toggle_lbl = if is_home {
+        i18n::tr("All Programs")
+    } else {
+        i18n::t(MsgKey::Back)
+    };
     draw_text_centered_v(
         surface,
         engine,
@@ -1137,7 +1425,7 @@ pub fn paint_classic(
         allp_y,
         allp_h,
         list_x + list_w - p(4),
-        if is_home { "All Programs" } else { "Back" },
+        toggle_lbl,
         f_lpx,
         scale,
         FontRole::UiRegular,
@@ -1173,6 +1461,7 @@ pub fn paint_classic(
 
     let stx = sb_x0 + p(6);
     let st_max_x = sb_x0 + sb_w - p(22);
+    let search_ph = i18n::tr("Search programs and files");
     let scroll_x = draw_search_input_text(
         surface,
         engine,
@@ -1181,14 +1470,14 @@ pub fn paint_classic(
         sb_h,
         st_max_x,
         search_query,
-        "Search programs and files",
+        search_ph,
         search_cursor,
         search_sel,
         f_lpx,
         scale,
         pal.field_text,
         pal.field_placeholder,
-        accent,
+        pal.accent,
         true,
         5,
     );
@@ -1214,29 +1503,30 @@ pub fn paint_classic(
         HitCursor::Text,
     ));
 
-    // 7. Right Pane (exact 10 rows + 2 separators matching `StartMenu.__init__`)
+    // 7. Right Pane (11 rows + 2 separators matching `StartMenu.__init__`)
     let rx = p(rx_log);
     let rw = p(right_w_log).min(w - rx - 1);
     let user_raw = display_user_raw();
     let entries: Vec<Option<(&str, bool, HitAction)>> = vec![
         Some((user_raw.as_str(), false, HitAction::RightItem("user".into()))),
-        Some(("Documents", false, HitAction::RightItem("Documents".into()))),
-        Some(("Pictures", false, HitAction::RightItem("Pictures".into()))),
-        Some(("Downloads", false, HitAction::RightItem("Downloads".into()))),
+        Some((right_item_display_label("Documents"), false, HitAction::RightItem("Documents".into()))),
+        Some((right_item_display_label("Pictures"), false, HitAction::RightItem("Pictures".into()))),
+        Some((right_item_display_label("Videos"), false, HitAction::RightItem("Videos".into()))),
+        Some((right_item_display_label("Downloads"), false, HitAction::RightItem("Downloads".into()))),
         None,
-        Some(("Recent Items", true, HitAction::RecentItemsMenu)),
-        Some(("My PC", false, HitAction::RightItem("My PC".into()))),
+        Some((right_item_display_label("Recent Items"), true, HitAction::RecentItemsMenu)),
+        Some((right_item_display_label("My PC"), false, HitAction::RightItem("My PC".into()))),
         None,
-        Some(("Control Panel", true, HitAction::ControlPanelMenu)),
-        Some(("Settings", false, HitAction::RightItem("Settings".into()))),
-        Some(("Uninstall a program", false, HitAction::RightItem("Uninstall a program".into()))),
-        Some(("Run...", false, HitAction::RightItem("Run...".into()))),
+        Some((right_item_display_label("Control Panel"), true, HitAction::ControlPanelMenu)),
+        Some((right_item_display_label("Settings"), false, HitAction::RightItem("Settings".into()))),
+        Some((right_item_display_label("Uninstall a program"), false, HitAction::RightItem("Uninstall a program".into()))),
+        Some((right_item_display_label("Run..."), false, HitAction::RightItem("Run...".into()))),
     ];
 
-    let n_rows = 10i32;
-    let n_seps = 2i32;
+    let n_rows = entries.iter().filter(|e| e.is_some()).count() as i32;
+    let n_seps = entries.iter().filter(|e| e.is_none()).count() as i32;
     let avail_right_log = (bottom_y_log - 6 - n_seps * 4 - 2).max(n_rows * 20);
-    let r_row_log = (cfg.row_height.min(36).max(32))
+    let r_row_log = cfg.row_height.clamp(32, 36)
         .min(avail_right_log / n_rows)
         .max(20);
     let mut ry_log = 6i32;
@@ -1295,7 +1585,30 @@ pub fn paint_classic(
     }
 
     // 8. Exact Framed Split Power Button (`Shut down | ▸`)
-    let shut_w_log = (right_w_log - 66).max(85);
+    let p_base_label = match cfg.power_button.as_str() {
+        "restart" => i18n::t(MsgKey::Restart),
+        "sleep" => i18n::t(MsgKey::Sleep),
+        "lock" => i18n::t(MsgKey::Lock),
+        "logoff" => i18n::t(MsgKey::SignOut),
+        _ => i18n::t(MsgKey::ShutDown),
+    };
+    let p_label_owned;
+    let p_label: &str = if power_confirm_armed {
+        p_label_owned = format!("{p_base_label}?");
+        &p_label_owned
+    } else {
+        p_base_label
+    };
+    let base_shut_w_log = (right_w_log - 66).max(85);
+    let max_shut_w_log = (right_w_log - 27).max(base_shut_w_log);
+    let needed_shut_w_log = engine
+        .as_mut()
+        .map(|e| {
+            let tw = e.measure_width(p_label, f_lpx, scale, FontRole::UiRegular);
+            ((tw as f32 / scale).ceil() as i32) + 17
+        })
+        .unwrap_or(base_shut_w_log);
+    let shut_w_log = needed_shut_w_log.clamp(base_shut_w_log, max_shut_w_log);
     let p_x = p(rx_log + 1);
     let p_y = p(bottom_y_log + 1);
     let main_w = p(shut_w_log);
@@ -1306,13 +1619,27 @@ pub fn paint_classic(
     let main_idx = hit_boxes.len();
     let main_pressed = !is_dragging && pressed_idx == Some(main_idx) && hover_idx == Some(main_idx);
     let main_hot = !is_dragging && (hover_idx == Some(main_idx) || selected_idx == Some(main_idx));
-    draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, main_pressed, &pal);
-    let p_label = match cfg.power_button.as_str() {
-        "restart" => "Restart",
-        "sleep" => "Sleep",
-        "lock" => "Lock",
-        "logoff" => "Log off",
-        _ => "Shut down",
+    if power_confirm_armed {
+        let fill = if main_pressed {
+            (0x9b, 0x1d, 0x12)
+        } else if main_hot {
+            (0xd4, 0x35, 0x26)
+        } else {
+            (0xbd, 0x28, 0x1a)
+        };
+        let x0 = p_x + 1;
+        let y0 = p_y + 1;
+        let bw = (main_w - 2).max(4);
+        let bh = (p_h - 2).max(4);
+        surface.fill_rect(x0, y0, bw, bh, fill);
+        surface.stroke_rect(x0, y0, bw, bh, 1, (0x7f, 0x15, 0x0d));
+    } else {
+        draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, main_pressed, &pal);
+    }
+    let p_text_col = if power_confirm_armed {
+        (0xff, 0xff, 0xff)
+    } else {
+        pal.right_text
     };
     draw_text_centered_v(
         surface,
@@ -1324,8 +1651,12 @@ pub fn paint_classic(
         p_label,
         f_lpx,
         scale,
-        FontRole::UiRegular,
-        pal.right_text,
+        if power_confirm_armed {
+            FontRole::UiBold
+        } else {
+            FontRole::UiRegular
+        },
+        p_text_col,
     );
     hit_boxes.push(HitBox::new(
         p_x,
@@ -1359,6 +1690,24 @@ pub fn paint_classic(
     ));
 }
 
+/// Localized display label for a Classic Start Menu right-column item key.
+pub fn right_item_display_label(key: &str) -> &'static str {
+    match key {
+        "Documents" => i18n::t(MsgKey::Documents),
+        "Pictures" => i18n::t(MsgKey::Pictures),
+        "Videos" => i18n::t(MsgKey::Videos),
+        "Downloads" => i18n::t(MsgKey::Downloads),
+        "Recent Items" => i18n::tr("Recent Items"),
+        "My PC" => i18n::tr("My PC"),
+        "Control Panel" => i18n::tr("Control Panel"),
+        "Settings" => i18n::t(MsgKey::Settings),
+        "Uninstall a program" => i18n::tr("Uninstall a program"),
+        "Run..." => i18n::tr("Run..."),
+        _ => "",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_glass_button(
     surface: &mut ShmSurface,
     x: i32,
@@ -1373,20 +1722,37 @@ fn draw_glass_button(
     let y0 = y + 1;
     let bw = (w - 2).max(4);
     let bh = (h - 2).max(4);
-    let pressed_stops: [(f32, u8); 4] = [
-        (pal.btn_stops[0].0, pal.btn_stops[0].1.saturating_sub(18)),
-        (pal.btn_stops[1].0, pal.btn_stops[1].1.saturating_sub(16)),
-        (pal.btn_stops[2].0, pal.btn_stops[2].1.saturating_sub(10)),
-        (pal.btn_stops[3].0, pal.btn_stops[3].1.saturating_sub(8)),
-    ];
-    let stops = if pressed {
-        &pressed_stops
-    } else if hot {
-        &pal.btn_hot_stops
+    if let (Some(rgb_norm), Some(rgb_hot)) = (pal.btn_rgb_stops, pal.btn_hot_rgb_stops) {
+        let rgb_pressed: [(f32, Rgb); 4] = [
+            (rgb_norm[0].0, blend_rgb((0, 0, 0), rgb_norm[0].1, 0.14)),
+            (rgb_norm[1].0, blend_rgb((0, 0, 0), rgb_norm[1].1, 0.12)),
+            (rgb_norm[2].0, blend_rgb((0, 0, 0), rgb_norm[2].1, 0.08)),
+            (rgb_norm[3].0, blend_rgb((0, 0, 0), rgb_norm[3].1, 0.06)),
+        ];
+        let stops = if pressed {
+            &rgb_pressed
+        } else if hot {
+            &rgb_hot
+        } else {
+            &rgb_norm
+        };
+        draw_rgb_stops_vgradient(surface, x0, y0, bw, bh, stops);
     } else {
-        &pal.btn_stops
-    };
-    draw_stops_vgradient(surface, x0, y0, bw, bh, stops);
+        let pressed_stops: [(f32, u8); 4] = [
+            (pal.btn_stops[0].0, pal.btn_stops[0].1.saturating_sub(18)),
+            (pal.btn_stops[1].0, pal.btn_stops[1].1.saturating_sub(16)),
+            (pal.btn_stops[2].0, pal.btn_stops[2].1.saturating_sub(10)),
+            (pal.btn_stops[3].0, pal.btn_stops[3].1.saturating_sub(8)),
+        ];
+        let stops = if pressed {
+            &pressed_stops
+        } else if hot {
+            &pal.btn_hot_stops
+        } else {
+            &pal.btn_stops
+        };
+        draw_stops_vgradient(surface, x0, y0, bw, bh, stops);
+    }
     let side = if hot || pressed { pal.btn_side_hot } else { pal.btn_side };
     let top = if pressed {
         pal.btn_bottom

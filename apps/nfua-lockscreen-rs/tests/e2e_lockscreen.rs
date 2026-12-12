@@ -81,6 +81,23 @@ impl Drop for XvfbGuard {
     }
 }
 
+/// The lock screen binary with an empty environment: only `PATH`, a private `HOME` / XDG tree
+/// under `dir` and the harness marker. Inherited `DISPLAY`, `XAUTHORITY`, session bus and
+/// `XDG_RUNTIME_DIR` never reach the child, so it cannot see the live session.
+fn fenced(bin: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("cfg"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("NFUA_LOCKSCREEN_RUNTIME_DIR", dir)
+        .env("NFUA_HARNESS", "1");
+    cmd
+}
+
 #[test]
 fn test_binary_cli_and_demo_refuses_display0() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-lockscreen-rs"));
@@ -89,27 +106,21 @@ fn test_binary_cli_and_demo_refuses_display0() {
     fs::create_dir_all(&dir).unwrap();
 
     // --demo MUST refuse DISPLAY=:0!
-    let out = Command::new(&bin)
+    // Only the refusal is checked: the display string is rejected before any connection.
+    let out = fenced(&bin, &dir)
         .args(["--demo", "lock"])
         .env("DISPLAY", ":0")
-        .env("HOME", &dir)
         .output()
         .expect("run --demo :0");
     assert!(!out.status.success(), "--demo must refuse DISPLAY=:0");
 
     // --version
-    let ver = Command::new(&bin).arg("--version").output().unwrap();
+    let ver = fenced(&bin, &dir).arg("--version").output().unwrap();
     assert!(ver.status.success());
     assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1.0");
 
     // --status with isolated HOME/XDG
-    let st = Command::new(&bin)
-        .arg("--status")
-        .env("HOME", &dir)
-        .env("XDG_CONFIG_HOME", dir.join("cfg"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .output()
+    let st = fenced(&bin, &dir).arg("--status").output()
         .unwrap();
     assert!(st.status.success());
     let json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
@@ -146,13 +157,9 @@ fn test_saver_auth_socket_protocol_e2e_on_xvfb() {
     conn.map_window(host_win).unwrap();
     conn.sync().unwrap();
 
-    let mut saver = Command::new(&bin)
+    let mut saver = fenced(&bin, &dir)
         .arg("--saver")
         .env("DISPLAY", &xvfb.disp)
-        .env("HOME", &dir)
-        .env("XDG_CONFIG_HOME", dir.join("cfg"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("NFUA_LOCKSCREEN_RUNTIME_DIR", &dir)
         .env("NFUA_LOCK_UI_SOCK", &sock)
         .env("XSCREENSAVER_WINDOW", host_win.to_string())
         .env("NFUA_SCALE_FACTOR", "1")

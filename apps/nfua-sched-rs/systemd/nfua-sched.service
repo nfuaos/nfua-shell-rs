@@ -1,0 +1,29 @@
+[Unit]
+Description=NFUA OS Native sched_ext CPU Scheduler
+Documentation=https://nfuaos.org
+After=local-fs.target nvidia-persistenced.service
+ConditionPathExists=/sys/kernel/sched_ext/state
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nfua-sched --mode balanced
+Restart=on-failure
+RestartSec=2
+OOMScoreAdjust=-900
+Nice=0
+CapabilityBoundingSet=CAP_BPF CAP_SYS_ADMIN CAP_PERFMON CAP_SYS_RESOURCE CAP_DAC_READ_SEARCH CAP_SYS_NICE
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/run/nfua-sched /run/nfua-sched-pub -/sys/devices/system/cpu/cpufreq -/dev/cpu_dma_latency
+RuntimeDirectory=nfua-sched nfua-sched-pub
+RuntimeDirectoryMode=0700
+# Keep the fence / IRQ recovery state across a crash restart.
+RuntimeDirectoryPreserve=restart
+
+[Install]
+WantedBy=multi-user.target

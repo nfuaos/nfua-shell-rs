@@ -308,6 +308,7 @@ pub fn command_on_path(name: &str) -> bool {
 /// Move `id` either onto the taskbar (`shown = true`, at optional `insert_index` among visible bar IDs)
 /// or into overflow (`shown = false`, at optional `overflow_index` among hidden IDs), updating both
 /// `tray_shown` and `tray_order` cleanly (matching Python `tray.py` `move_icon()` 1:1).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_tray_move(
     all_active_ids: &[String],
     bar_ids_before: &[String],

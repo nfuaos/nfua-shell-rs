@@ -7,6 +7,7 @@ mod card;
 mod graphics;
 mod history;
 mod privacy;
+mod proof_card;
 mod safety;
 mod scoring;
 mod settings;
@@ -17,6 +18,7 @@ mod ui;
 mod upload;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::theme::{self, ThemeTarget};
 use serde_json::{json, Map, Value};
@@ -38,6 +40,8 @@ NFUA Performance Index (`nfua-bench`, NFUA-IDX v3.0).
     nfua-bench --compare [--json]            compare latest run vs previous run in history
     nfua-bench --export-card OUT.png [--run-id ID]
                                              export privacy-safe 1200x675 PNG Flex Card
+    nfua-bench --export-proof-card OUT.png [--run-id ID] [--json]
+                                             export privacy-safe 1600x900 lossless PNG Proof Card
     nfua-bench --export-json OUT.json [--run-id ID]
                                              export sanitized leaderboard JSON (zero network)
     nfua-bench --status | --get KEY | --set KEY=VALUE | --keys [--json]
@@ -130,6 +134,7 @@ fn stopped_state() -> Map<String, Value> {
 }
 
 fn run_main(args: &[String]) -> i32 {
+    i18n::reload_active_locale();
     let as_json = args.iter().any(|a| a == "--json");
 
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
@@ -221,9 +226,12 @@ fn run_main(args: &[String]) -> i32 {
                 if as_json {
                     dump(&json!({"comparable": false, "runs": runs.len(), "reason": reason}));
                 } else if runs.len() >= 2 {
-                    println!("Need at least 2 compatible runs in history (Quick vs Full cannot be compared).");
+                    println!(
+                        "{}",
+                        i18n::tr("Quick vs Full runs cannot be compared.")
+                    );
                 } else {
-                    println!("Need at least 2 runs in history to compare.");
+                    println!("{}", i18n::tr("Need at least 2 runs in history to compare."));
                 }
                 return 1;
             }
@@ -271,7 +279,7 @@ fn run_main(args: &[String]) -> i32 {
         };
         let Some(run) = run else {
             return fail(
-                "no benchmark run available to export (run --run --json first)",
+                i18n::tr("no benchmark run available to export (run --run --json first)"),
                 1,
                 false,
             );
@@ -282,6 +290,56 @@ fn run_main(args: &[String]) -> i32 {
         }
         println!("{out_path}");
         return 0;
+    }
+
+    if args.iter().any(|a| a == "--export-proof-card") {
+        if let Some(bad) = unknown_flag(args, &["--json"], &["--export-proof-card", "--run-id"]) {
+            return fail(&format!("unknown argument {bad}"), 2, as_json);
+        }
+        let out_path = match opt(args, "--export-proof-card", as_json) {
+            Ok(Some(p)) => p,
+            Ok(None) => return fail("--export-proof-card needs an output path", 2, as_json),
+            Err(rc) => return rc,
+        };
+        let run_id = match opt(args, "--run-id", as_json) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let run = match run_id.as_deref() {
+            Some(id) => history::find_run(id),
+            None => history::latest(),
+        };
+        let data = proof_card::collect_proof_data(run.as_ref(), &[]);
+        match proof_card::save_proof_png(&data, Path::new(&out_path), &[]) {
+            Ok(saved) => {
+                if as_json {
+                    let avg_ms = if data.cold_launches.is_empty() {
+                        0.0
+                    } else {
+                        data.cold_launches.iter().map(|c| c.ms).sum::<f64>()
+                            / data.cold_launches.len() as f64
+                    };
+                    dump(&json!({
+                        "ok": true,
+                        "path": saved.display().to_string(),
+                        "width": proof_card::PROOF_W,
+                        "height": proof_card::PROOF_H,
+                        "grade": data.grade.as_str(),
+                        "score": data.score,
+                        "avg_cold_launch_ms": (avg_ms * 100.0).round() / 100.0,
+                        "compositor_off": data.compositor_off,
+                        "cpu": data.cpu,
+                        "gpu": data.gpu,
+                        "ram": data.ram,
+                        "display": data.display,
+                    }));
+                } else {
+                    println!("{}", saved.display());
+                }
+                return 0;
+            }
+            Err(e) => return fail(&e, 1, as_json),
+        }
     }
 
     if args.iter().any(|a| a == "--export-json") {
@@ -303,7 +361,7 @@ fn run_main(args: &[String]) -> i32 {
         };
         let Some(run) = run else {
             return fail(
-                "no benchmark run available to export (run --run --json first)",
+                i18n::tr("no benchmark run available to export (run --run --json first)"),
                 1,
                 false,
             );
@@ -339,7 +397,8 @@ fn run_main(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -904,11 +963,27 @@ mod tests {
             2
         );
         assert_eq!(run_main(&["--export-card".into(), "--quick".into()]), 2);
+        assert_eq!(run_main(&["--export-proof-card".into(), "--quick".into()]), 2);
         assert_eq!(run_main(&["--compare".into(), "--json".into()]), 1);
         assert_eq!(
             run_main(&["--export-card".into(), tmp.join("x.png").to_string_lossy().into()]),
             1
         );
+
+        let proof_out = tmp.join("cli-proof.png");
+        assert_eq!(
+            run_main(&[
+                "--export-proof-card".into(),
+                proof_out.to_string_lossy().into(),
+                "--json".into(),
+            ]),
+            0
+        );
+        let proof_bytes = std::fs::read(&proof_out).unwrap();
+        assert_eq!(&proof_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let pw = u32::from_be_bytes(proof_bytes[16..20].try_into().unwrap());
+        let ph = u32::from_be_bytes(proof_bytes[20..24].try_into().unwrap());
+        assert_eq!((pw, ph), (1600, 900));
 
         let st = stopped_state();
         assert_eq!(st["index_version"], "NFUA-IDX v3.0");
@@ -937,5 +1012,66 @@ mod tests {
         assert!(bench_core::run_storage(true, &tmp.join("does-not-exist"), &cancel).is_err());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "DO-NOT-OVERWRITE");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_bench_i18n_uk_and_en_render_and_cards() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let prev = i18n::current_locale();
+        struct Reset(&'static str);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(self.0);
+            }
+        }
+        let _reset = Reset(prev);
+
+        let _ = i18n::set_active_locale("en");
+        assert_eq!(i18n::tr(settings::DISPLAY_NAME), "NFUA Performance Index");
+        assert_eq!(i18n::tr("Benchmark"), "Benchmark");
+
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(i18n::tr(settings::DISPLAY_NAME), "Індекс швидкодії NFUA");
+        assert_eq!(i18n::tr("History & Compare"), "Історія та порівняння");
+        assert_eq!(i18n::tr("Tiers & Guide"), "Рівні та довідник");
+
+        // Render UI at minimum viewport size (1000x640 logical = 2000x1280 at 2x)
+        // plus Flex Card + Proof Card in Ukrainian to verify zero panics and zero bounds issues.
+        let sample_res = json!({
+            "total_elo": 2680,
+            "tier": "Esports PC",
+            "world_percentile": 8,
+            "specs": {
+                "cpu": "Ryzen 9 5950X",
+                "gpu": "RTX 4070 Ti",
+                "ram": "64 GB RAM",
+                "storage": "NVMe SSD",
+                "display": "3840x2160 @ 160 Hz",
+                "os": "NFUA OS"
+            },
+            "categories": {
+                "cpu_single": {"elo": 2500, "summary": "5100 MOPS"},
+                "cpu_multi": {"elo": 2700, "summary": "98000 MOPS"},
+                "memory": {"elo": 2600, "summary": "62 GB/s"},
+                "graphics_3d": {"elo": 2850, "summary": "950 MPix/s"},
+                "storage": {"elo": 2700, "summary": "7200 MB/s"},
+                "desktop_media": {"elo": 2550, "summary": "1100 fps"}
+            },
+            "flex_tags": [
+                {"id": "ram-millionaire", "label": "RAM Millionaire", "tone": "flex"},
+                {"id": "dedicated-breaker", "label": "Dedicated Breaker", "tone": "flex"}
+            ],
+            "weakest": {
+                "balanced": true,
+                "label": "Balanced System",
+                "tip": "All 6 hardware channels are closely matched within a tight Elo band."
+            }
+        });
+        let flex_pm = card::render_pixmap(&sample_res, None, &[]).expect("uk flex card");
+        assert_eq!((flex_pm.width(), flex_pm.height()), (card::CARD_W, card::CARD_H));
+
+        let proof_data = proof_card::collect_proof_data(Some(&sample_res), &[]);
+        let proof_pm = proof_card::render_proof_pixmap(&proof_data, &[]).expect("uk proof card");
+        assert_eq!((proof_pm.width(), proof_pm.height()), (proof_card::PROOF_W, proof_card::PROOF_H));
     }
 }

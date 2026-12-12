@@ -875,7 +875,7 @@ pub fn import_xfdesktop_from_dir(
             candidates.push((mtime, p));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, p) in candidates {
         let Ok(text) = fs::read_to_string(&p) else {

@@ -1,0 +1,7 @@
+{
+  "mode": {"type": "erase_disk", "disk": "/dev/sdb"},
+  "account": {"full_name": "", "username": "root", "password": "", "hostname": "bad host", "autologin": false},
+  "region": {"locale": "en_US.UTF-8", "timezone": "UTC", "kb_layout": "us"},
+  "uefi": true,
+  "squashfs_path": "/cdrom/casper/filesystem.squashfs"
+}

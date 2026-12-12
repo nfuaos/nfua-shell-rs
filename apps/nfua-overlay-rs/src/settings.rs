@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -32,7 +33,7 @@ pub const HOTKEY_ACTIONS: &[&str] = &[
 
 pub fn hotkey_default(action: &str) -> &'static str {
     match action {
-        "panel" => "Alt+Z",
+        "panel" => "Alt+Shift+Z",
         "save_replay" => "Alt+F10",
         "replay" => "Alt+Shift+F10",
         "record" => "Alt+F9",
@@ -48,7 +49,7 @@ pub fn hotkey_default(action: &str) -> &'static str {
 
 /// Readable row title for a hotkey action (the raw names are config keys, not UI text).
 pub fn hotkey_title(action: &str) -> &'static str {
-    match action {
+    let en = match action {
         "panel" => "Overlay panel",
         "save_replay" => "Save replay",
         "replay" => "Instant replay",
@@ -60,7 +61,8 @@ pub fn hotkey_title(action: &str) -> &'static str {
         "hud_reset" => "Reset HUD stats",
         "bench" => "Benchmark",
         _ => "",
-    }
+    };
+    if en.is_empty() { "" } else { i18n::tr(en) }
 }
 
 /// The other action already bound to `combo` (case-insensitive), if any.
@@ -77,7 +79,7 @@ pub fn hotkey_conflict(cfg: &OverlaySettings, action: &str, combo: &str) -> Opti
 }
 
 pub fn hotkey_help(action: &str) -> &'static str {
-    match action {
+    let en = match action {
         "panel" => "open / close the overlay panel",
         "save_replay" => "save the instant replay",
         "replay" => "instant replay on / off",
@@ -89,7 +91,8 @@ pub fn hotkey_help(action: &str) -> &'static str {
         "hud_reset" => "start the average and the 1 % / 0.1 % lows again (in the game)",
         "bench" => "start / stop a benchmark run",
         _ => "",
-    }
+    };
+    if en.is_empty() { "" } else { i18n::tr(en) }
 }
 
 pub fn config_dir() -> PathBuf {
@@ -126,6 +129,39 @@ pub fn state_json_path() -> PathBuf {
 
 pub fn bench_state_path() -> PathBuf {
     runtime_dir().join("bench.json")
+}
+
+static KEY_HELPER_IN_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn key_helper_flag_path() -> PathBuf {
+    runtime_dir().join("key_helper.active")
+}
+
+pub fn set_key_helper_active(active: bool) {
+    KEY_HELPER_IN_PROCESS.store(active, std::sync::atomic::Ordering::SeqCst);
+    let p = key_helper_flag_path();
+    if active {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, std::process::id().to_string());
+    } else {
+        let _ = fs::remove_file(p);
+    }
+}
+
+pub fn key_helper_active() -> bool {
+    if KEY_HELPER_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(key_helper_flag_path()) else {
+        return false;
+    };
+    let pid = raw.trim();
+    !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && Path::new("/proc").join(pid).exists()
 }
 
 pub fn mango_conf_path() -> PathBuf {
@@ -188,7 +224,7 @@ pub fn key_table() -> KeyTable {
     );
     t.insert(
         "fps",
-        KeySpec::word("60", &["30", "60", "120"], "frames per second captured"),
+        KeySpec::word("60", &["30", "60", "120", "160"], "frames per second captured"),
     );
     t.insert(
         "resolution",
@@ -316,6 +352,14 @@ pub fn key_table() -> KeyTable {
         ),
     );
     t.insert(
+        "hud_full_preset",
+        KeySpec::word(
+            "pro",
+            &["pro", "detailed", "custom"],
+            "remembered full Performance overlay preset for Alt+R cycling",
+        ),
+    );
+    t.insert(
         "hud_items",
         KeySpec::text(
             "fps,avg,low1,low01,frametime,frame_graph,gpu_load,gpu_temp,gpu_power,vram,throttling,cpu_load,cpu_temp,ram",
@@ -353,6 +397,14 @@ pub fn key_table() -> KeyTable {
     t.insert(
         "hud_opacity",
         KeySpec::int(40, 0, 100, "Performance overlay background opacity in %"),
+    );
+    t.insert(
+        "hud_backdrop",
+        KeySpec::word(
+            "transparent",
+            &["transparent", "card"],
+            "Performance overlay backdrop: transparent (letters only) or card (solid dark box)",
+        ),
     );
     t.insert(
         "hud_layout",
@@ -449,12 +501,14 @@ pub struct OverlaySettings {
     pub fps_cap_last: i64,
     pub hotkeys_enabled: bool,
     pub hud_preset: String,
+    pub hud_full_preset: String,
     pub hud_items: String,
     pub hud_position: String,
     pub hud_offset_x: i64,
     pub hud_offset_y: i64,
     pub hud_scale: i64,
     pub hud_opacity: i64,
+    pub hud_backdrop: String,
     pub hud_layout: String,
     pub hud_outline: bool,
     pub hud_labels: String,
@@ -471,7 +525,10 @@ impl OverlaySettings {
 
     pub fn from_path(path: &Path) -> Self {
         let keys = key_table();
-        let stored = config::read(path);
+        let mut stored = config::read(path);
+        if let Some(n) = stored.get("fps").and_then(Value::as_i64) {
+            stored.insert("fps".to_string(), Value::String(n.to_string()));
+        }
         let mut eff = keys.effective(&stored);
         let replay = ReplayConfig::resolve(&stored, &eff);
         replay.write_into(&mut eff);
@@ -483,7 +540,7 @@ impl OverlaySettings {
         };
         let int_of = |k: &str, d: i64| eff.get(k).and_then(Value::as_i64).unwrap_or(d);
         let bool_of = |k: &str, d: bool| eff.get(k).and_then(Value::as_bool).unwrap_or(d);
-        let fps_val = str_of("fps", "60").parse::<i64>().unwrap_or(60).clamp(30, 120);
+        let fps_val = str_of("fps", "60").parse::<i64>().unwrap_or(60).clamp(30, 160);
 
         Self {
             backend: str_of("backend", "auto"),
@@ -517,6 +574,19 @@ impl OverlaySettings {
             fps_cap_last: int_of("fps_cap_last", 0),
             hotkeys_enabled: bool_of("hotkeys_enabled", false),
             hud_preset: str_of("hud_preset", "pro"),
+            hud_full_preset: {
+                let cur_p = str_of("hud_preset", "pro");
+                if matches!(cur_p.as_str(), "pro" | "detailed" | "custom") {
+                    cur_p
+                } else {
+                    let stored_full = str_of("hud_full_preset", "pro");
+                    if matches!(stored_full.as_str(), "pro" | "detailed" | "custom") {
+                        stored_full
+                    } else {
+                        "pro".to_string()
+                    }
+                }
+            },
             hud_items: str_of(
                 "hud_items",
                 "fps,avg,low1,low01,frametime,frame_graph,gpu_load,gpu_temp,gpu_power,vram,throttling,cpu_load,cpu_temp,ram",
@@ -526,6 +596,7 @@ impl OverlaySettings {
             hud_offset_y: int_of("hud_offset_y", 0),
             hud_scale: int_of("hud_scale", 100),
             hud_opacity: int_of("hud_opacity", 40),
+            hud_backdrop: str_of("hud_backdrop", "transparent"),
             hud_layout: str_of("hud_layout", "vertical"),
             hud_outline: bool_of("hud_outline", true),
             hud_labels: str_of("hud_labels", "classic"),
@@ -562,6 +633,10 @@ impl OverlaySettings {
         (ew, eh)
     }
 
+    pub fn is_transparent_backdrop(&self) -> bool {
+        is_transparent_backdrop(&self.hud_backdrop)
+    }
+
     pub fn key_for(&self, action: &str) -> String {
         let k = format!("key_{action}");
         self.raw
@@ -572,18 +647,83 @@ impl OverlaySettings {
     }
 }
 
+pub fn is_transparent_backdrop(val: &str) -> bool {
+    !val.trim().eq_ignore_ascii_case("card")
+}
+
+/// Effective Performance HUD mode (`"off"`, `"minimal"`, or `"full"`).
+pub fn hud_mode_of(cfg: &OverlaySettings) -> &'static str {
+    if cfg.hud_start != "shown" {
+        "off"
+    } else if cfg.hud_preset == "minimal" {
+        "minimal"
+    } else {
+        "full"
+    }
+}
+
+/// Compute the settings patch and next mode for `Alt+R` / Tile 3 (`off -> minimal -> full -> off`).
+pub fn cycle_hud_mode_patch(cfg: &OverlaySettings) -> (Map<String, Value>, &'static str) {
+    let mut m = Map::new();
+    match hud_mode_of(cfg) {
+        "off" => {
+            if matches!(cfg.hud_preset.as_str(), "pro" | "detailed" | "custom") {
+                m.insert("hud_full_preset".into(), json!(cfg.hud_preset));
+            }
+            m.insert("hud_preset".into(), json!("minimal"));
+            m.insert("hud_start".into(), json!("shown"));
+            (m, "minimal")
+        }
+        "minimal" => {
+            let full = if matches!(cfg.hud_full_preset.as_str(), "pro" | "detailed" | "custom") {
+                cfg.hud_full_preset.as_str()
+            } else {
+                "pro"
+            };
+            m.insert("hud_preset".into(), json!(full));
+            m.insert("hud_start".into(), json!("shown"));
+            (m, "full")
+        }
+        _ => {
+            if matches!(cfg.hud_preset.as_str(), "pro" | "detailed" | "custom") {
+                m.insert("hud_full_preset".into(), json!(cfg.hud_preset));
+            }
+            m.insert("hud_start".into(), json!("hidden"));
+            (m, "off")
+        }
+    }
+}
+
 pub fn apply_settings(updates: Map<String, Value>) -> Result<(), String> {
+    apply_settings_at(&settings_path(), &mango_conf_path(), updates)
+}
+
+pub fn apply_settings_at(
+    cfg_path: &Path,
+    mango_path: &Path,
+    updates: Map<String, Value>,
+) -> Result<(), String> {
     let keys = key_table();
     let mut validated = keys.parse_many(&updates)?;
     if let Some((k, v)) = replay::mirrored_seconds(&validated) {
         validated.insert(k.to_string(), v);
     }
-    config::merge_write(&settings_path(), &validated, &[], false).map_err(|e| e.to_string())?;
+    if let Some(p) = validated.get("hud_preset").and_then(Value::as_str) {
+        if matches!(p, "pro" | "detailed" | "custom") && !validated.contains_key("hud_full_preset")
+        {
+            validated.insert("hud_full_preset".into(), json!(p));
+        }
+    }
+    config::merge_write(cfg_path, &validated, &[], false).map_err(|e| e.to_string())?;
     let touches_hud = validated.keys().any(|k| {
-        k.starts_with("hud_") || matches!(k.as_str(), "key_fps" | "key_hud_reset" | "key_bench")
+        k.starts_with("hud_")
+            || matches!(
+                k.as_str(),
+                "hotkeys_enabled" | "key_fps" | "key_hud_reset" | "key_bench"
+            )
     });
     if touches_hud {
-        let _ = write_mango_conf(None);
+        let _ = write_mango_conf_at(cfg_path, mango_path, None);
     }
     Ok(())
 }
@@ -695,13 +835,13 @@ fn in_agent_env() -> bool {
     if paths::in_automation() {
         return true;
     }
-    env::vars().any(|(k, v)| !v.is_empty() && k.starts_with("CLAUDE"))
+    nfua_common_rs::agent_gate::current_env_is_agent()
 }
 
 /// Read-only gate reason matching `nfua_overlay/gate.py`:
 /// - `--dry-run` is always interactive (never invokes real capture).
 /// - `$NFUA_OVERLAY_READONLY=1` forces read-only mode.
-/// - Agent sessions (`CLAUDE*`, `ANTIGRAVITY_*`, `NFUA_AUTOMATION`) are gated read-only
+/// - Agent sessions (agent-session env prefixes, see `agent_gate`; `NFUA_AUTOMATION`) are gated read-only
 ///   UNLESS running an explicit stand-in recorder (`$NFUA_OVERLAY_RECORDER` / `$NFUA_OVERLAY_GSR`)
 ///   on a private hidden test display (`:100+`), so tests never record `:0`.
 pub fn readonly_reason(dry_run: bool) -> Option<String> {
@@ -713,13 +853,16 @@ pub fn readonly_reason(dry_run: bool) -> Option<String> {
         .unwrap_or(false)
     {
         return Some(
-            "Read-only mode ($NFUA_OVERLAY_READONLY): nothing is captured or changed.".to_string(),
+            i18n::tr("Read-only mode ($NFUA_OVERLAY_READONLY): nothing is captured or changed.")
+                .to_string(),
         );
     }
     if in_agent_env() && !(has_recorder_override() && is_hidden_test_display()) {
         return Some(
-            "Started from an automated session: the overlay only reports here. Start it yourself to capture."
-                .to_string(),
+            i18n::tr(
+                "Started from an automated session: the overlay only reports here. Start it yourself to capture.",
+            )
+            .to_string(),
         );
     }
     None
@@ -732,9 +875,9 @@ pub fn is_dry_run(cli_dry_run: bool) -> bool {
             .unwrap_or(false)
 }
 
-const MANGO_BEGIN: &str =
+pub(crate) const MANGO_BEGIN: &str =
     "# --- NFUA Overlay: start (managed; the lines below up to the end mark are rewritten) ---";
-const MANGO_END: &str = "# --- NFUA Overlay: end ---";
+pub(crate) const MANGO_END: &str = "# --- NFUA Overlay: end ---";
 
 pub fn mango_key(text: &str) -> String {
     if text.is_empty() {
@@ -776,21 +919,26 @@ pub fn merge_mango_text(
     ours: &[String],
     live: Option<&BenchSettings>,
 ) -> String {
+    let lines: Vec<&str> = old.lines().collect();
     let mut outside: Vec<String> = Vec::new();
-    let mut in_block = false;
-    for ln in old.lines() {
-        let t = ln.trim();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
         if t == MANGO_BEGIN {
-            in_block = true;
+            if let Some(rel_end) = lines[i + 1..].iter().position(|ln| ln.trim() == MANGO_END) {
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+            // Orphan BEGIN without a matching END: drop only the marker line so user keys stay intact.
+            i += 1;
             continue;
         }
         if t == MANGO_END {
-            in_block = false;
+            i += 1;
             continue;
         }
-        if !in_block {
-            outside.push(ln.to_string());
-        }
+        outside.push(lines[i].to_string());
+        i += 1;
     }
     if let Some(b) = live {
         let entries: [(&str, Option<String>); 3] = [
@@ -864,21 +1012,28 @@ pub fn merge_mango_text(
 }
 
 pub fn write_mango_conf(live: Option<&BenchSettings>) -> Result<PathBuf, String> {
-    let p = mango_conf_path();
-    if let Some(parent) = p.parent() {
+    write_mango_conf_at(&settings_path(), &mango_conf_path(), live)
+}
+
+pub fn write_mango_conf_at(
+    cfg_path: &Path,
+    mango_path: &Path,
+    live: Option<&BenchSettings>,
+) -> Result<PathBuf, String> {
+    if let Some(parent) = mango_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let old = fs::read_to_string(&p).ok();
-    let s = OverlaySettings::load();
+    let old = fs::read_to_string(mango_path).ok();
+    let s = OverlaySettings::from_path(cfg_path);
     let ours = crate::hud::block_lines(&s);
     let text = merge_mango_text(old.as_deref().unwrap_or(""), &ours, live);
     if old.as_deref() == Some(text.as_str()) {
-        return Ok(p);
+        return Ok(mango_path.to_path_buf());
     }
-    let tmp = p.with_extension("conf.nfua-overlay.tmp");
+    let tmp = mango_path.with_extension("conf.nfua-overlay.tmp");
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
-    Ok(p)
+    fs::rename(&tmp, mango_path).map_err(|e| e.to_string())?;
+    Ok(mango_path.to_path_buf())
 }
 
 pub fn format_mmss(sec: i64) -> String {
@@ -890,26 +1045,75 @@ pub fn format_mmss(sec: i64) -> String {
     }
 }
 
+/// Short localized minute unit derived from the `"1 min"` catalog entry when non-English.
+pub fn unit_min() -> &'static str {
+    if i18n::current_locale() == "en" {
+        return "min";
+    }
+    let one_min = i18n::tr("1 min");
+    if let Some(rest) = one_min.strip_prefix("1 ") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    "min"
+}
+
 pub fn format_length_text(sec: i64) -> String {
     let sec = sec.max(0);
+    let s_unit = i18n::tr("s");
+    let min_unit = unit_min();
     if sec < 60 {
-        format!("{sec} s")
+        format!("{sec} {s_unit}")
     } else if sec % 60 == 0 {
-        format!("{} min", sec / 60)
+        format!("{} {min_unit}", sec / 60)
     } else {
-        format!("{} min {} s", sec / 60, sec % 60)
+        format!("{} {min_unit} {} {s_unit}", sec / 60, sec % 60)
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.0} MB", b / MIB)
-    } else {
-        format!("{:.0} KB", (b / 1024.0).max(1.0))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_json(body: &str) -> OverlaySettings {
+        let dir = env::temp_dir().join(format!(
+            "nfua-overlay-fps-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        fs::write(&p, body).unwrap();
+        let cfg = OverlaySettings::from_path(&p);
+        let _ = fs::remove_dir_all(&dir);
+        cfg
+    }
+
+    #[test]
+    fn test_fps_supports_160_and_numeric_json_values() {
+        let table = key_table();
+        assert_eq!(table.get("fps").unwrap().effective(Some(&serde_json::json!("160"))), serde_json::json!("160"));
+
+        let s160 = load_json(r#"{"fps": "160"}"#);
+        assert_eq!(s160.fps, 160);
+
+        let n160 = load_json(r#"{"fps": 160}"#);
+        assert_eq!(n160.fps, 160);
+        assert_eq!(n160.replay.fps, 160);
+
+        let n120 = load_json(r#"{"fps": 120}"#);
+        assert_eq!(n120.fps, 120);
+        assert_eq!(n120.replay.fps, 120);
+
+        let n30 = load_json(r#"{"fps": 30}"#);
+        assert_eq!(n30.fps, 30);
+
+        let invalid = load_json(r#"{"fps": 999}"#);
+        assert_eq!(invalid.fps, 60);
     }
 }

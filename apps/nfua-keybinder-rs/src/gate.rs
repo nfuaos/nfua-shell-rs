@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn real_home() -> PathBuf {
+pub fn real_home() -> PathBuf {
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
         if !pw.is_null() && !(*pw).pw_dir.is_null() {
@@ -27,7 +27,8 @@ fn realpath_lossy(p: &Path) -> PathBuf {
 }
 
 pub fn agent_vars() -> Vec<String> {
-    let mut prefixes: Vec<String> = vec!["CLAUDE".into(), "ANTIGRAVITY_".into()];
+    // Built-in agent-session prefixes are hashed (see `agent_gate`); the list adds extras.
+    let mut prefixes: Vec<String> = Vec::new();
     let mut candidates = Vec::new();
     if let Ok(over) = env::var("NFUA_AUTOMATION_FILE") {
         if !over.is_empty() {
@@ -58,7 +59,9 @@ pub fn agent_vars() -> Vec<String> {
         found.push("NFUA_AUTOMATION".into());
     }
     for (k, v) in env::vars() {
-        if !v.is_empty() && prefixes.iter().any(|p| k.starts_with(p.as_str())) {
+        if (!v.is_empty() && prefixes.iter().any(|p| k.starts_with(p.as_str())))
+            || nfua_common_rs::agent_gate::is_agent_env_pair(k.as_bytes(), v.as_bytes())
+        {
             found.push(k);
         }
     }
@@ -72,7 +75,7 @@ pub fn stand_in_problems(needs_display: bool) -> Vec<String> {
     let uid = unsafe { libc::getuid() };
     let bus = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
     let real_bus = format!("/run/user/{uid}/bus");
-    if bus.is_empty() || bus.contains(&real_bus) || bus.contains("nonexistent") {
+    if bus.is_empty() || bus.contains("nonexistent") || bus_is_real(&bus, Path::new(&real_bus)) {
         out.push("the session bus is the real one (or none)".into());
     }
 
@@ -93,16 +96,53 @@ pub fn stand_in_problems(needs_display: bool) -> Vec<String> {
 
     if needs_display {
         let disp = env::var("DISPLAY").unwrap_or_default();
-        let num = disp
-            .rsplit_once(':')
-            .map(|(_, r)| r.split('.').next().unwrap_or(""))
-            .unwrap_or("");
-        let ok_num = num.parse::<u32>().map(|n| n >= 100).unwrap_or(false);
-        if !ok_num {
+        if !matches!(hidden_display_number(&disp), Some(n) if n >= 100) {
             out.push(format!("the X display {disp:?} is not a hidden test screen"));
         }
     }
     out
+}
+
+/// The display number of a local `DISPLAY` value, or `None` for anything that is not plainly
+/// `:N`, `:N.S`, `unix:N` or `unix:N.S` with decimal digits.
+///
+/// Socket paths (`/tmp/.X11-unix/X0:100`), host names (`host:100`, `localhost:100`), protocol
+/// prefixes (`tcp/host:100`) and other shapes are refused: Xlib and xcb read those in their own
+/// ways, so the number after the last colon does not say which server they reach.
+pub fn hidden_display_number(disp: &str) -> Option<u32> {
+    let rest = disp.strip_prefix("unix").unwrap_or(disp);
+    let rest = rest.strip_prefix(':')?;
+    let (num, screen) = match rest.split_once('.') {
+        Some((n, s)) => (n, Some(s)),
+        None => (rest, None),
+    };
+    let digits = |t: &str| !t.is_empty() && t.len() <= 9 && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(num) || screen.is_some_and(|s| !digits(s)) {
+        return None;
+    }
+    num.parse().ok()
+}
+
+/// Whether any address of a D-Bus address list reaches `real_bus`: a plain substring match,
+/// `runtime=yes` (the real runtime folder), or a `path=` that resolves to the same socket
+/// (`/run/user/1000//bus`, `/run/user/1000/./bus`, symlinks).
+fn bus_is_real(addresses: &str, real_bus: &Path) -> bool {
+    let real_s = real_bus.to_string_lossy();
+    if addresses.contains(real_s.as_ref()) {
+        return true;
+    }
+    let real_canon = realpath_lossy(real_bus);
+    addresses.split(';').any(|addr| {
+        let params = addr.split_once(':').map(|(_, p)| p).unwrap_or("");
+        params.split(',').any(|kv| match kv.split_once('=') {
+            Some(("runtime", "yes")) => true,
+            Some(("path", p)) => {
+                let canon = realpath_lossy(Path::new(p));
+                canon == real_canon || canon == real_bus
+            }
+            _ => false,
+        })
+    })
 }
 
 pub fn writes_allowed(needs_display: bool) -> (bool, String) {
@@ -112,12 +152,10 @@ pub fn writes_allowed(needs_display: bool) -> (bool, String) {
     }
     let bad = stand_in_problems(needs_display);
     if !bad.is_empty() {
-        let head: Vec<&str> = found.iter().take(3).map(String::as_str).collect();
         return (
             false,
             format!(
-                "started from an automation session ({}): Key Binder only reads here ({}); the user makes changes in the window",
-                head.join(", "),
+                "started from an automation session: Key Binder only reads here ({}); the user makes changes in the window",
                 bad.join("; ")
             ),
         );

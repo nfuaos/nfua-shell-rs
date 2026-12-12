@@ -1,17 +1,25 @@
 //! Offline keyboard map compilation via `dlopen("libxkbcommon.so.0")`.
 //! 1:1 port of `nfua_keybinder/xkb.py`.
 
+use crate::layouts::{self, dead_keysym_glyph, sanitize_layout_pairs, xkb_compile_alias};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::io::IoSlice;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::errors::ParseError;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Window};
+use x11rb::rust_connection::RustConnection;
+use x11rb::x11_utils::TryParse;
 
 pub const RULES_DIR: &str = "/usr/share/X11/xkb/rules";
 pub const ENV_SPEC: &str = "NFUA_KEYBINDER_XKB";
+pub const ENV_ETC_KEYBOARD: &str = "NFUA_KEYBINDER_ETC_KEYBOARD";
+const ETC_KEYBOARD_PATH: &str = "/etc/default/keyboard";
 
 #[repr(C)]
 struct XkbRuleNames {
@@ -54,32 +62,87 @@ impl XkbLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
             Some(Self {
                 _handle: h,
-                context_new: sym!(c"xkb_context_new"),
-                context_unref: sym!(c"xkb_context_unref"),
-                keymap_new_from_names: sym!(c"xkb_keymap_new_from_names"),
-                keymap_unref: sym!(c"xkb_keymap_unref"),
-                keymap_min_keycode: sym!(c"xkb_keymap_min_keycode"),
-                keymap_max_keycode: sym!(c"xkb_keymap_max_keycode"),
-                keymap_key_get_name: sym!(c"xkb_keymap_key_get_name"),
-                keymap_num_layouts_for_key: sym!(c"xkb_keymap_num_layouts_for_key"),
-                keymap_num_levels_for_key: sym!(c"xkb_keymap_num_levels_for_key"),
-                keymap_key_get_syms_by_level: sym!(c"xkb_keymap_key_get_syms_by_level"),
-                keymap_num_layouts: sym!(c"xkb_keymap_num_layouts"),
-                keymap_layout_get_name: sym!(c"xkb_keymap_layout_get_name"),
-                keysym_get_name: sym!(c"xkb_keysym_get_name"),
-                keysym_to_utf8: sym!(c"xkb_keysym_to_utf8"),
-                keysym_from_name: sym!(c"xkb_keysym_from_name"),
+                context_new: sym!(
+                    c"xkb_context_new",
+                    unsafe extern "C" fn(libc::c_int) -> *mut libc::c_void
+                ),
+                context_unref: sym!(
+                    c"xkb_context_unref",
+                    unsafe extern "C" fn(*mut libc::c_void)
+                ),
+                keymap_new_from_names: sym!(
+                    c"xkb_keymap_new_from_names",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const XkbRuleNames,
+                        libc::c_int,
+                    ) -> *mut libc::c_void
+                ),
+                keymap_unref: sym!(
+                    c"xkb_keymap_unref",
+                    unsafe extern "C" fn(*mut libc::c_void)
+                ),
+                keymap_min_keycode: sym!(
+                    c"xkb_keymap_min_keycode",
+                    unsafe extern "C" fn(*mut libc::c_void) -> u32
+                ),
+                keymap_max_keycode: sym!(
+                    c"xkb_keymap_max_keycode",
+                    unsafe extern "C" fn(*mut libc::c_void) -> u32
+                ),
+                keymap_key_get_name: sym!(
+                    c"xkb_keymap_key_get_name",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> *const libc::c_char
+                ),
+                keymap_num_layouts_for_key: sym!(
+                    c"xkb_keymap_num_layouts_for_key",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> u32
+                ),
+                keymap_num_levels_for_key: sym!(
+                    c"xkb_keymap_num_levels_for_key",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> u32
+                ),
+                keymap_key_get_syms_by_level: sym!(
+                    c"xkb_keymap_key_get_syms_by_level",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        u32,
+                        u32,
+                        u32,
+                        *mut *const u32,
+                    ) -> libc::c_int
+                ),
+                keymap_num_layouts: sym!(
+                    c"xkb_keymap_num_layouts",
+                    unsafe extern "C" fn(*mut libc::c_void) -> u32
+                ),
+                keymap_layout_get_name: sym!(
+                    c"xkb_keymap_layout_get_name",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> *const libc::c_char
+                ),
+                keysym_get_name: sym!(
+                    c"xkb_keysym_get_name",
+                    unsafe extern "C" fn(u32, *mut libc::c_char, libc::size_t) -> libc::c_int
+                ),
+                keysym_to_utf8: sym!(
+                    c"xkb_keysym_to_utf8",
+                    unsafe extern "C" fn(u32, *mut libc::c_char, libc::size_t) -> libc::c_int
+                ),
+                keysym_from_name: sym!(
+                    c"xkb_keysym_from_name",
+                    unsafe extern "C" fn(*const libc::c_char, libc::c_int) -> u32
+                ),
             })
         }
     }
@@ -124,20 +187,23 @@ pub fn keysym_name(sym: u32) -> Option<String> {
     }
 }
 
-fn sym_char(l: &XkbLib, sym: u32) -> String {
+fn sym_char(l: &XkbLib, sym: u32, sname: Option<&str>) -> String {
     let mut buf = [0i8; 16];
     unsafe {
         let n = (l.keysym_to_utf8)(sym, buf.as_mut_ptr(), buf.len());
-        if n <= 0 {
-            return String::new();
-        }
-        let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
-        if !s.is_empty() && s.chars().all(|c| !c.is_control() && !c.is_whitespace()) {
-            s
-        } else {
-            String::new()
+        if n > 0 {
+            let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+            if !s.is_empty() && s.chars().all(|c| !c.is_control() && !c.is_whitespace()) {
+                return s;
+            }
         }
     }
+    if let Some(nm) = sname {
+        if let Some(glyph) = dead_keysym_glyph(nm) {
+            return glyph.to_string();
+        }
+    }
+    String::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -171,18 +237,59 @@ impl Spec {
         variant: Option<&str>,
         options: Option<&str>,
     ) -> Self {
+        let raw_layouts: Vec<&str> = layout.unwrap_or("").split(',').collect();
+        let raw_variants: Vec<&str> = variant.unwrap_or("").split(',').collect();
+        let (clean_l, clean_v) = sanitize_layout_pairs(&raw_layouts, &raw_variants);
+        let joined_v = if clean_v.iter().all(|v| v.is_empty()) {
+            String::new()
+        } else {
+            clean_v.join(",")
+        };
         Self {
             rules: rules.filter(|s| !s.is_empty()).unwrap_or("evdev").into(),
             model: model.filter(|s| !s.is_empty()).unwrap_or("pc105").into(),
-            layout: layout.filter(|s| !s.is_empty()).unwrap_or("us").into(),
-            variant: variant.unwrap_or("").into(),
-            options: options.unwrap_or("").into(),
+            layout: clean_l.join(","),
+            variant: joined_v,
+            options: options.unwrap_or("").trim().into(),
             origin: "default".into(),
         }
     }
 
     pub fn layouts(&self) -> Vec<String> {
-        self.layout.split(',').map(String::from).collect()
+        let out: Vec<String> = self
+            .layout
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if out.is_empty() {
+            vec!["us".into()]
+        } else {
+            out
+        }
+    }
+
+    pub fn variants(&self) -> Vec<String> {
+        let layouts = self.layouts();
+        let mut out: Vec<String> = self
+            .variant
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .collect();
+        out.resize(layouts.len(), String::new());
+        out
+    }
+
+    pub fn layout_pairs(&self) -> Vec<(String, String)> {
+        self.layouts().into_iter().zip(self.variants()).collect()
+    }
+
+    pub fn badges(&self) -> Vec<String> {
+        self.layouts()
+            .iter()
+            .map(|c| layouts::layout_badge(c))
+            .collect()
     }
 
     pub fn option_list(&self) -> Vec<String> {
@@ -206,6 +313,7 @@ impl Spec {
             "layout": self.layout,
             "variant": self.variant,
             "options": self.option_list(),
+            "badges": self.badges(),
             "origin": self.origin,
         })
     }
@@ -253,9 +361,233 @@ pub fn parse_env(text: &str) -> Spec {
     )
 }
 
+/// Parse X11 `_XKB_RULES_NAMES` root window property bytes (5 NUL-terminated parts).
+pub fn parse_rules_names_bytes(bytes: &[u8]) -> Option<Spec> {
+    let parts: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).trim().to_string())
+        .collect();
+    let layout = parts.get(2).map(String::as_str).unwrap_or("").trim();
+    if layout.split(',').all(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let mut s = Spec::new(
+        parts.first().map(String::as_str),
+        parts.get(1).map(String::as_str),
+        Some(layout),
+        parts.get(3).map(String::as_str),
+        parts.get(4).map(String::as_str),
+    );
+    s.origin = "display".into();
+    Some(s)
+}
+
+/// Parse `~/.config/nfua/session/keyboard.json`.
+pub fn parse_keyboard_json(text: &str) -> Option<Spec> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let layouts: Vec<String> = v
+        .get("layouts")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if layouts.is_empty() {
+        return None;
+    }
+    let variants: Vec<String> = v
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|x| x.as_str().unwrap_or("").trim().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let model = v.get("model").and_then(Value::as_str).unwrap_or("");
+    let opts: Vec<String> = v
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut s = Spec::new(
+        None,
+        (!model.trim().is_empty()).then_some(model),
+        Some(&layouts.join(",")),
+        (!variants.is_empty()).then_some(variants.join(",")).as_deref(),
+        (!opts.is_empty()).then_some(opts.join(",")).as_deref(),
+    );
+    s.origin = "session".into();
+    Some(s)
+}
+
+/// Parse Xfce `xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml`.
+pub fn parse_xfce_keyboard_xml(text: &str) -> Option<Spec> {
+    let mut props = BTreeMap::new();
+    crate::readers::parse_channel_xml_str(text, &mut props);
+    let get = |k: &str| props.get(k).map(|v| v.trim().to_string());
+    if get("/Default/XkbDisable").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
+    let layout = get("/Default/XkbLayout").unwrap_or_default();
+    if layout.split(',').all(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let variant = get("/Default/XkbVariant");
+    let model = get("/Default/XkbModel");
+    let mut opts = Vec::new();
+    for (k, v) in &props {
+        if k.starts_with("/Default/XkbOptions/") {
+            for item in v.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+                if !opts.iter().any(|x| x == item) {
+                    opts.push(item.to_string());
+                }
+            }
+        }
+    }
+    let opts_str = (!opts.is_empty()).then_some(opts.join(","));
+    let mut s = Spec::new(
+        None,
+        model.as_deref(),
+        Some(&layout),
+        variant.as_deref(),
+        opts_str.as_deref(),
+    );
+    s.origin = "xfconf".into();
+    Some(s)
+}
+
+/// Parse `/etc/default/keyboard` (`XKBLAYOUT=...`, `XKBVARIANT=...`, `XKBMODEL=...`, `XKBOPTIONS=...`).
+pub fn parse_etc_default_keyboard(text: &str) -> Option<Spec> {
+    let mut vals: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        vals.insert(key.to_string(), val.to_string());
+    }
+    let layout = vals.get("XKBLAYOUT").map(String::as_str).unwrap_or("");
+    if layout.split(',').all(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let mut s = Spec::new(
+        None,
+        vals.get("XKBMODEL").map(String::as_str),
+        Some(layout),
+        vals.get("XKBVARIANT").map(String::as_str),
+        vals.get("XKBOPTIONS").map(String::as_str),
+    );
+    s.origin = "system".into();
+    Some(s)
+}
+
+/// Pure multi-source XKB discovery resolver (testable without live X11 or host filesystem).
+pub fn query_names_from(
+    env_spec: Option<&str>,
+    rules_names_bytes: Option<&[u8]>,
+    setxkbmap_stdout: Option<&str>,
+    keyboard_json: Option<&str>,
+    xfce_xml: Option<&str>,
+    etc_keyboard: Option<&str>,
+) -> Spec {
+    if let Some(val) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut s = parse_env(val);
+        s.origin = "environment".into();
+        return s;
+    }
+    if let Some(bytes) = rules_names_bytes {
+        if let Some(s) = parse_rules_names_bytes(bytes) {
+            return s;
+        }
+    }
+    if let Some(out) = setxkbmap_stdout {
+        if out.contains("layout") {
+            let mut s = parse_query(out);
+            s.origin = "display".into();
+            return s;
+        }
+    }
+    if let Some(js) = keyboard_json {
+        if let Some(s) = parse_keyboard_json(js) {
+            return s;
+        }
+    }
+    if let Some(xml) = xfce_xml {
+        if let Some(s) = parse_xfce_keyboard_xml(xml) {
+            return s;
+        }
+    }
+    if let Some(etc) = etc_keyboard {
+        if let Some(s) = parse_etc_default_keyboard(etc) {
+            return s;
+        }
+    }
+    Spec::default()
+}
+
+fn query_x11_rules_names(disp: &str) -> Option<Vec<u8>> {
+    let (conn, screen_num) = RustConnection::connect(Some(disp)).ok()?;
+    let root: Window = conn.setup().roots.get(screen_num)?.root;
+    let atom = conn
+        .intern_atom(true, b"_XKB_RULES_NAMES")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if atom == 0 {
+        return None;
+    }
+    let rep = conn
+        .get_property(false, root, atom, AtomEnum::STRING, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    (!rep.value.is_empty()).then_some(rep.value)
+}
+
+fn xdg_config_home_dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".config")
+        })
+}
+
+fn config_home_is_redirected() -> bool {
+    let Ok(xdg) = env::var("XDG_CONFIG_HOME") else {
+        return false;
+    };
+    if xdg.is_empty() {
+        return false;
+    }
+    let real_cfg = crate::gate::real_home().join(".config");
+    let p1 = fs::canonicalize(&xdg).unwrap_or_else(|_| PathBuf::from(&xdg));
+    let p2 = fs::canonicalize(&real_cfg).unwrap_or(real_cfg);
+    p1 != p2
+}
+
 pub fn query_names(display: Option<&str>) -> Spec {
     if let Ok(env_val) = env::var(ENV_SPEC) {
-        if !env_val.is_empty() {
+        if !env_val.trim().is_empty() {
             let mut s = parse_env(&env_val);
             s.origin = "environment".into();
             return s;
@@ -263,23 +595,124 @@ pub fn query_names(display: Option<&str>) -> Spec {
     }
     let disp = display
         .map(String::from)
-        .or_else(|| env::var("DISPLAY").ok().filter(|s| !s.is_empty()));
-    if let Some(d) = disp {
-        if let Ok(out) = Command::new("setxkbmap")
-            .args(["-display", &d, "-query"])
-            .output()
-        {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("layout") {
-                    let mut s = parse_query(&stdout);
-                    s.origin = "display".into();
-                    return s;
-                }
-            }
+        .or_else(|| env::var("DISPLAY").ok())
+        .filter(|s| !s.is_empty());
+    let rules_bytes = disp.as_deref().and_then(query_x11_rules_names);
+    if let Some(ref bytes) = rules_bytes {
+        if let Some(s) = parse_rules_names_bytes(bytes) {
+            return s;
         }
     }
-    Spec::default()
+    let setxkbmap_out = disp.as_deref().and_then(|d| {
+        crate::xkbapply::run_cmd("setxkbmap", &["-display".into(), d.into(), "-query".into()], None)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    });
+    if let Some(ref out) = setxkbmap_out {
+        if out.contains("layout") {
+            let mut s = parse_query(out);
+            s.origin = "display".into();
+            return s;
+        }
+    }
+
+    let cfg_home = xdg_config_home_dir();
+    let kbd_json = fs::read_to_string(cfg_home.join("nfua/session/keyboard.json")).ok();
+    let xfce_xml =
+        fs::read_to_string(cfg_home.join("xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml"))
+            .ok();
+    let etc_kbd = if let Some(over) = env::var_os(ENV_ETC_KEYBOARD).filter(|v| !v.is_empty()) {
+        fs::read_to_string(over).ok()
+    } else if !config_home_is_redirected() {
+        fs::read_to_string(ETC_KEYBOARD_PATH).ok()
+    } else {
+        None
+    };
+
+    query_names_from(
+        None,
+        rules_bytes.as_deref(),
+        setxkbmap_out.as_deref(),
+        kbd_json.as_deref(),
+        xfce_xml.as_deref(),
+        etc_kbd.as_deref(),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct XkbGetStateReplyRaw {
+    group: u8,
+}
+
+impl TryParse for XkbGetStateReplyRaw {
+    fn try_parse(value: &[u8]) -> Result<(Self, &[u8]), ParseError> {
+        if value.len() < 32 {
+            return Err(ParseError::InsufficientData);
+        }
+        Ok((
+            Self {
+                group: value[12] & 0x03,
+            },
+            &value[32..],
+        ))
+    }
+}
+
+struct XkbUseExtensionReplyRaw {
+    supported: bool,
+}
+
+impl TryParse for XkbUseExtensionReplyRaw {
+    fn try_parse(value: &[u8]) -> Result<(Self, &[u8]), ParseError> {
+        if value.len() < 32 {
+            return Err(ParseError::InsufficientData);
+        }
+        Ok((Self { supported: value[1] != 0 }, &value[32..]))
+    }
+}
+
+/// Reusable live XKB group reader (`XkbUseExtension` once, `XkbGetState` per poll).
+#[derive(Debug, Clone, Copy)]
+pub struct XkbGroupReader {
+    major_opcode: u8,
+}
+
+impl XkbGroupReader {
+    pub fn new(conn: &RustConnection) -> Option<Self> {
+        let ext = conn.query_extension(b"XKEYBOARD").ok()?.reply().ok()?;
+        if !ext.present {
+            return None;
+        }
+        let op = ext.major_opcode;
+        let use_ext: [u8; 8] = [op, 0, 2, 0, 1, 0, 0, 0];
+        let use_rep = conn
+            .send_request_with_reply::<XkbUseExtensionReplyRaw>(&[IoSlice::new(&use_ext)], Vec::new())
+            .ok()?
+            .reply()
+            .ok()?;
+        if !use_rep.supported {
+            return None;
+        }
+        Some(Self { major_opcode: op })
+    }
+
+    pub fn current_group(self, conn: &RustConnection) -> Option<usize> {
+        let dev = 0x0100u16.to_ne_bytes(); // UseCoreKbd
+        let get_state: [u8; 8] = [self.major_opcode, 4, 2, 0, dev[0], dev[1], 0, 0];
+        let rep = conn
+            .send_request_with_reply::<XkbGetStateReplyRaw>(&[IoSlice::new(&get_state)], Vec::new())
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(usize::from(rep.group))
+    }
+}
+
+/// Query the currently locked XKB group index (`0..=3`) on an active X11 connection.
+/// Returns `None` if the XKEYBOARD extension is unavailable.
+pub fn query_live_group(conn: &RustConnection) -> Option<usize> {
+    XkbGroupReader::new(conn)?.current_group(conn)
 }
 
 pub type KeyLevels = Vec<Vec<(Option<String>, String)>>;
@@ -289,6 +722,7 @@ pub struct Keymap {
     pub keys: BTreeMap<String, KeyLevels>,
     pub codes: HashMap<String, u32>,
     pub layout_names: Vec<String>,
+    pub layout_codes: Vec<String>,
     sym_index: HashMap<u32, Vec<(usize, usize, String)>>,
 }
 
@@ -297,9 +731,15 @@ impl Keymap {
         let Some(l) = lib() else {
             return Err("libxkbcommon.so.0 not available".into());
         };
+        let layout_codes = spec.layouts();
+        let compile_layout_str: String = layout_codes
+            .iter()
+            .map(|c| xkb_compile_alias(c))
+            .collect::<Vec<_>>()
+            .join(",");
         let c_rules = CString::new(spec.rules.as_str()).map_err(|e| e.to_string())?;
         let c_model = CString::new(spec.model.as_str()).map_err(|e| e.to_string())?;
-        let c_layout = CString::new(spec.layout.as_str()).map_err(|e| e.to_string())?;
+        let c_layout = CString::new(compile_layout_str.as_str()).map_err(|e| e.to_string())?;
         let c_variant = CString::new(spec.variant.as_str()).map_err(|e| e.to_string())?;
         let c_options = CString::new(spec.options.as_str()).map_err(|e| e.to_string())?;
 
@@ -355,7 +795,7 @@ impl Keymap {
                         if count > 0 && !syms_ptr.is_null() {
                             let sym = *syms_ptr;
                             let sname = keysym_name(sym);
-                            let ch = sym_char(l, sym);
+                            let ch = sym_char(l, sym, sname.as_deref());
                             if sname.is_some() {
                                 any_sym = true;
                             }
@@ -396,6 +836,7 @@ impl Keymap {
             keys,
             codes,
             layout_names,
+            layout_codes,
             sym_index,
         })
     }
@@ -406,11 +847,27 @@ impl Keymap {
         g.get(level).and_then(|(s, _)| s.as_deref())
     }
 
+    pub fn exact_sym(&self, key: &str, group: usize, level: usize) -> Option<&str> {
+        let groups = self.keys.get(key)?;
+        let g = groups.get(group)?;
+        g.get(level).and_then(|(s, _)| s.as_deref())
+    }
+
     pub fn char_at(&self, key: &str, group: usize, level: usize) -> &str {
         let Some(groups) = self.keys.get(key) else {
             return "";
         };
         let Some(g) = groups.get(group).or_else(|| groups.first()) else {
+            return "";
+        };
+        g.get(level).map(|(_, c)| c.as_str()).unwrap_or("")
+    }
+
+    pub fn exact_char_at(&self, key: &str, group: usize, level: usize) -> &str {
+        let Some(groups) = self.keys.get(key) else {
+            return "";
+        };
+        let Some(g) = groups.get(group) else {
             return "";
         };
         g.get(level).map(|(_, c)| c.as_str()).unwrap_or("")
@@ -447,7 +904,8 @@ impl Keymap {
 }
 
 pub fn keymap(spec: &Spec) -> Result<Keymap, String> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String, String, String, String), Keymap>>> =
+    type KeymapCacheKey = (String, String, String, String, String);
+    static CACHE: OnceLock<Mutex<HashMap<KeymapCacheKey, Keymap>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = spec.cache_key();

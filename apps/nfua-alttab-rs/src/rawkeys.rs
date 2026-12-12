@@ -66,7 +66,7 @@ impl RawKeys {
     }
 
     /// Whether the event returned last was a press only seen as a raw event.
-    pub fn from_raw(&self) -> bool {
+    pub fn is_from_raw(&self) -> bool {
         self.from_raw
     }
 

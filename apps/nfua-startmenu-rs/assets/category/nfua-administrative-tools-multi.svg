@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="goldQ" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="redQ" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="55%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#991b1b"/>
+    </linearGradient>
+    <linearGradient id="shRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#b45309"/>
+    </linearGradient>
+    <clipPath id="shieldClip">
+      <path d="M32,5.0 L55.5,12.8 V30.4 C55.5,44.6 45.4,55.0 32,60.0 C18.6,55.0 8.5,44.6 8.5,30.4 V12.8 Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#shieldClip)">
+    <rect x="8" y="4" width="24" height="27.2" fill="url(#goldQ)"/>
+    <rect x="32" y="4" width="24" height="27.2" fill="url(#redQ)"/>
+    <rect x="8" y="31.2" width="24" height="29.5" fill="url(#redQ)"/>
+    <rect x="32" y="31.2" width="24" height="29.5" fill="url(#goldQ)"/>
+  </g>
+  <path d="M32,5.0 L55.5,12.8 V30.4 C55.5,44.6 45.4,55.0 32,60.0 C18.6,55.0 8.5,44.6 8.5,30.4 V12.8 Z" fill="none" stroke="#450a0a" stroke-width="3.6" stroke-linejoin="round"/>
+  <path d="M32,5.0 L55.5,12.8 V30.4 C55.5,44.6 45.4,55.0 32,60.0 C18.6,55.0 8.5,44.6 8.5,30.4 V12.8 Z" fill="none" stroke="url(#shRim)" stroke-width="2.0" stroke-linejoin="round"/>
+  <!-- Bold precision wrench + elevated bolt emblem -->
+  <path d="M18.9,19.4 L25.6,26.1 L22.3,29.3 L15.6,22.6 C14.6,26.2 15.9,30.1 19.0,32.3 C21.4,33.9 24.5,33.9 26.9,32.5 L40.1,45.7 L44.6,41.1 L31.5,28.0 C32.8,25.6 32.8,22.5 31.2,20.0 C29.0,16.9 25.0,15.7 18.9,19.4 Z" fill="#450a0a" stroke="#450a0a" stroke-width="2.8" stroke-linejoin="round"/>
+  <path d="M18.9,19.4 L25.6,26.1 L22.3,29.3 L15.6,22.6 C14.6,26.2 15.9,30.1 19.0,32.3 C21.4,33.9 24.5,33.9 26.9,32.5 L40.1,45.7 L44.6,41.1 L31.5,28.0 C32.8,25.6 32.8,22.5 31.2,20.0 C29.0,16.9 25.0,15.7 18.9,19.4 Z" fill="#fffbeb"/>
+  <polygon points="44.8,14.0 39.0,22.9 43.3,22.9 40.9,30.5 49.2,20.7 44.5,20.7" fill="#fef08a" stroke="#450a0a" stroke-width="1.4" stroke-linejoin="round"/>
+</svg>

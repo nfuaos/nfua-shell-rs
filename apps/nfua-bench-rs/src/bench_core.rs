@@ -4,10 +4,10 @@
 //!   1. `cpu_single` — Deterministic mixed integer/FP/bitmix loop on 1 thread.
 //!   2. `cpu_multi`  — Same kernel scaled across `sched_getaffinity` CPUs with post-warmup start barrier + throttle check.
 //!   3. `memory`     — Multi-thread (up to 16T) synchronized 64B streaming triad bandwidth (GB/s)
-//!                     + time-bounded Sattolo pointer chase (256 MB full / 32 MB quick, 2MB-aligned + MADV_HUGEPAGE).
+//!      + time-bounded Sattolo pointer chase (256 MB full / 32 MB quick, 2MB-aligned + MADV_HUGEPAGE).
 //!   4. `storage`    — Safe temp file (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`, `O_DIRECT` w/ `fsync` fallback,
-//!                     immediately unlinked while open so even SIGKILL leaves zero orphans),
-//!                     QD8 striped sequential R/W, QD1 & QD32 4K random R/W IOPS.
+//!      immediately unlinked while open so even SIGKILL leaves zero orphans),
+//!      QD8 striped sequential R/W, QD1 & QD32 4K random R/W IOPS.
 
 use serde_json::{json, Map, Value};
 use std::ffi::CString;
@@ -42,7 +42,7 @@ fn cpu_kernel(seed: u64, rounds: u64) -> u64 {
         b = b.rotate_left(19) ^ c;
         c = c.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ a;
         a ^= c >> 17;
-        b = b.wrapping_add((a & 0xffff).wrapping_mul(0x45d9_f3b));
+        b = b.wrapping_add((a & 0xffff).wrapping_mul(0x045d_9f3b));
         x = x * 1.0000001192092896 + y * 1e-7;
         y = y * 0.9999999403953552 + ((a & 15) as f64) * 1e-9;
         if (i & 4095) == 4095 {
@@ -836,10 +836,8 @@ fn run_qd32_phase(
                 }
             }
         }
-        if is_write && !direct && first_err.is_empty() {
-            if unsafe { libc::fdatasync(fd) } != 0 {
-                first_err = format!("qd32 fdatasync failed: {}", std::io::Error::last_os_error());
-            }
+        if is_write && !direct && first_err.is_empty() && unsafe { libc::fdatasync(fd) } != 0 {
+            first_err = format!("qd32 fdatasync failed: {}", std::io::Error::last_os_error());
         }
         (t0.elapsed().as_secs_f64(), tot, acc, first_err)
     });
